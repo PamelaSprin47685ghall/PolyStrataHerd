@@ -110,6 +110,17 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 | `dflash2`（Q4_K_M 草稿） | `9b0eac15851c4cb0562c21cbeb8edc14`（`build-dflash2`） | **结构上打不赢 `none`**：128/512 token、重复与非重复 prompt、rows 3/4、EVERY 1/3，一律 0.877–0.92×。 |
 | 叠加 `turboquant-kv + dflash2` | `1de183ff`（两模块同二进制） | **不是净收益**：turbo 在 512 只值 +2.7%，dflash 付 −8%，叠加约 −6%。 |
 
+### 一句话结论与最优部署参数（2026-11-28）
+
+**生产最优 = `turboquant-kv` 单开（不叠加 dflash2）。** 最优部署参数：
+
+```
+HERD_MODULES=turboquant-kv
+--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0
+```
+
+理由一行版：turboquant 绝对吞吐 78–79.5 tok/s 与语域无关、长上下文 decode 1.24–1.38× / prefill 1.22×；`none` 只在高重复短文本靠 copy drafter 的运气偶尔领先（中文编码最多 +6.6%），长上下文大输；dflash2 任何语域净负、叠加更差。注意：3-bit V 非逐位无损（输出从第 1 token 可与 none 分叉，但 KL/top1 验收通过、统计无退化）；逐位可复现性场景用 `none`。262k 满载尚未用 D12 二进制复测（旧超时记录来自已废弃的标量二进制）。
+
 - **turboquant 的赢面在长上下文**：D12 把 decode 从旧 split 路径的 0.9328 提到 1.24–1.38×，prefill 保持 1.22×；短序列 512 也有 1.027× 的真实领先。
 - **dflash2 的败因不是可调参数**：草稿 6 层全是 `causal=false`、`window=2048`，每个 query 必须看全部已提交 key，`layers` 对 ctx 严格线性（斜率 **0.0215 ms/行**，ctx=508 时 `forward=17 ms` 与 `ROWS` 无关）；再加每轮约 7 ms 固定 launch 税。而 `none` 自带的 copy drafter 在 Sage 上命中 **51–72%** 且零草稿成本；DFlash2 草稿命中虽达 64%（q1=0.571），仍被每轮固定成本吃掉。
 - 两者**不可叠加成净收益**，责任 100% 在 dflash2 一侧。
@@ -120,7 +131,7 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 - `tools/verify_modules.py`：**18/18 PASS**。
 - `git -C third_party/upstream status --porcelain`：**0 行改动**。
 - **Git 提交状态**：`main` 已有多轮提交（v2 战役：`24b42e8`/`d65f498` 记录四方 A/B 与 turboquant D12；`de04e93`/`e0f8e6c`/`84f7322` 记录 dflash2 的窗口门控、reserve 修复与 512-token 裁决）。提交身份用 `git -c user.name='PolyStrataHerd' -c user.email='herd@localhost'`（全局未配置）。
-- **当前服务状态**：已停止（RX 6800 显存已释放回空闲基线 ~102 MB，端口 `8080` 空闲）；可按第 3 节命令以 `runtime/sage-a1p5/strata-sage-a1p5.json`（`--max-context 32768 --batch 2 --kv q8_0 --vram-reserve-mib 1024`）随时重新拉起。引擎日志 `/tmp/sage-poly-engine.log`，服务端日志 `/tmp/sage-serve.log`。
+- **当前服务状态**：已停止（RX 6800 显存已释放回空闲基线 ~102 MB，端口 `8080` 空闲）；可按第 3 节命令以 `runtime/sage-a1p5/strata-sage-a1p5.json`（`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`，`HERD_MODULES` 默认 `turboquant-kv`）随时重新拉起。引擎日志 `/tmp/sage-poly-engine.log`，服务端日志 `/tmp/sage-serve.log`。
 
 ### RX 6800 官方零补丁实测基线（OpenAI SSE `/v1/chat/completions`，`temperature=0`，完整 511 间隔）
 
