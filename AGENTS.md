@@ -100,14 +100,26 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 
 ---
 
-## 4. 当前交付状态与实测基线（2026-11-26）
+## 4. 当前交付状态与实测基线（2026-11-28）
+
+### 最终裁决（v2 优化战役，2026-11-28）
+
+| 模块 | 二进制 md5（构建树） | 裁决 |
+|---|---|---|
+| `turboquant-kv`（D12 融合 decode kernel） | `b7dcae63311b1f399b8f3941c347f417`（`build-turbo`） | **打赢裸跑**：65k decode 1.24–1.38×、65k prefill 1.22×、512 单流 1.027×（两种顺序一致，first8 逐位相同，`ctest -R turbo3` 3/3）；双并发 512 为 0.964–1.001（跟随专家槽噪声）。 |
+| `dflash2`（Q4_K_M 草稿） | `9b0eac15851c4cb0562c21cbeb8edc14`（`build-dflash2`） | **结构上打不赢 `none`**：128/512 token、重复与非重复 prompt、rows 3/4、EVERY 1/3，一律 0.877–0.92×。 |
+| 叠加 `turboquant-kv + dflash2` | `1de183ff`（两模块同二进制） | **不是净收益**：turbo 在 512 只值 +2.7%，dflash 付 −8%，叠加约 −6%。 |
+
+- **turboquant 的赢面在长上下文**：D12 把 decode 从旧 split 路径的 0.9328 提到 1.24–1.38×，prefill 保持 1.22×；短序列 512 也有 1.027× 的真实领先。
+- **dflash2 的败因不是可调参数**：草稿 6 层全是 `causal=false`、`window=2048`，每个 query 必须看全部已提交 key，`layers` 对 ctx 严格线性（斜率 **0.0215 ms/行**，ctx=508 时 `forward=17 ms` 与 `ROWS` 无关）；再加每轮约 7 ms 固定 launch 税。而 `none` 自带的 copy drafter 在 Sage 上命中 **51–72%** 且零草稿成本；DFlash2 草稿命中虽达 64%（q1=0.571），仍被每轮固定成本吃掉。
+- 两者**不可叠加成净收益**，责任 100% 在 dflash2 一侧。
 
 ### 验证状态
 - `build/upstream/strata-poly`：`22,077,312` B，已编好且链接 `herd::core`（ELF `[12] herd_modules`、`[13] herd_seams` 均为 anchor-only）。
 - `ctest --test-dir build -R herd`：**4/4 PASS**（`herd.module_loader`、`herd.seams`、`herd.registry`、`herd.orphan_seam`）。
 - `tools/verify_modules.py`：**18/18 PASS**。
 - `git -C third_party/upstream status --porcelain`：**0 行改动**。
-- **Git 提交状态**：当前仓库在 `main` 分支尚未创建首次 commit（`.gitmodules` 与 `third_party/upstream` 已 `git add`，其余骨架文件处于 untracked 状态）；下一任动工修改前建议先完成 v1 基准 commit。
+- **Git 提交状态**：`main` 已有多轮提交（v2 战役：`24b42e8`/`d65f498` 记录四方 A/B 与 turboquant D12；`de04e93`/`e0f8e6c`/`84f7322` 记录 dflash2 的窗口门控、reserve 修复与 512-token 裁决）。提交身份用 `git -c user.name='PolyStrataHerd' -c user.email='herd@localhost'`（全局未配置）。
 - **当前服务状态**：已停止（RX 6800 显存已释放回空闲基线 ~102 MB，端口 `8080` 空闲）；可按第 3 节命令以 `runtime/sage-a1p5/strata-sage-a1p5.json`（`--max-context 32768 --batch 2 --kv q8_0 --vram-reserve-mib 1024`）随时重新拉起。引擎日志 `/tmp/sage-poly-engine.log`，服务端日志 `/tmp/sage-serve.log`。
 
 ### RX 6800 官方零补丁实测基线（OpenAI SSE `/v1/chat/completions`，`temperature=0`，完整 511 间隔）
@@ -199,22 +211,30 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 `runtime/sage-a1p5/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`。
 `scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES=none`（零补丁基线）；需要 TurboQuant 形态时显式设 `HERD_MODULES=turboquant-kv`（3-bit，质量已达标 top-1 9/9，但本部署 262144 下无净显存收益，见 §4「TurboQuant 3-bit 净收益」）。
 
-## 5. 下一阶段优化切入点（v2+ 功能包路线，均须不改上游）
+## 5. 下一阶段优化切入点（v2+，均须不改上游）
 
-v1 已证明底子可行且中英文输出连贯。基于上述实测数据，下一任优先排查与落地以下单卡优化（按性价比排序）：
+> 2026-11-28 更新：v2 战役的 turboquant / dflash2 结论见 §4「最终裁决」。本节只列**仍未回答**的事项。
 
-1. **消除 `--batch 2` 的 61 个专家溢出（10179 → 10240）**：
-   - `--batch 1` 100% 专家常驻显存时单流达 **84.12 tok/s**；`--batch 2` 在 `--vram-reserve-mib 1024` 下仅溢出 61/10240（0.6%）专家就令单流跌至 ~70 tok/s。先评估显存余量、KV 池与专家预算（`--vram-reserve-mib` / `--expert-gpu-reserve-mib`），必要时用 feature module 精细化显存分配策略。
-2. **定位并压低双并发下的 TTFT 串行毛刺（2.5s / 7.0s）**：
-   - 双并发实测稳态解码 p50 间隔仅 **14.8 ms/流**（理论双流稳态合集 ~135 tok/s），但整段端到端吞吐被长达 2.5 s 与 7.0 s 的 TTFT 拉低至 62.46 tok/s（日志见双并发启动阶段多次 2 秒级 prefill/切槽开销）。先剖析 `engine/src/poly/main.cpp` 的 `BGEN`/`BCO` 调度与图捕获逻辑，再决定是配置/协议驱动优化还是 L2 seam。
-3. **用 `rocprofv3` 拿到 `strata-poly` 在 gfx1030 上的真实 GPU Kernel 账本**：
-   - 1.42 GB/tok 理论带宽下界（RX 6800 512 GB/s）约 2.78 ms/tok；当前 84.12 tok/s 对应 11.89 ms/tok。用 `sudo -n -u kunweiz ... rocprofv3 --kernel-trace --stats` 拆清 Gated-DeltaNet（无 MMA）、MoE 路由专家、`output.weight` Q8_0、草稿核对与图调度各自占比，锁定最大热路径后再立项对应的 `features/<name>/` 模块。
-4. **任何新功能模块接入流程**：
+### 已答复（不要再当新任务）
+
+1. **`--batch 2` 的 61 专家溢出已解**：`--vram-reserve-mib 512 --expert-gpu-reserve-mib 0` 让 10240/10240 专家全驻留；这同时是 dflash2 armed 能工作的前提（缺 `--expert-gpu-reserve-mib 0` 会少 46 槽，并让每轮多付 ~15 ms 专家重载——这正是历史「捕获簿记 15.5 ms」误诊的根源）。
+2. **gfx1030 的 GPU kernel 账本已拆**：`rocprofv3` 证明长 prefill 热点在 `resident_fused_split`（47.5%），`attention_chunk_kernel` 不在热点里；优化因此落在 D12 融合 kernel 而非 barrier 微调。
+3. **专家全驻留后单流回到 ~84 tok/s 量级**（此前误归因于硬件上限）。
+
+### 仍开放（按价值）
+
+1. **turboquant 长上下文双并发（65k/131k）与 262136 满载复测**：D12 融合 kernel 只在单流 65k 与 512 上验收；262k 满载旧记录（59.7% 超时）来自标量旧二进制，不可外推，需用 `b7dcae63` 重测。双并发 65k/131k 仍走 `ov_split_seqs`（~0.93 量级），融合路径未覆盖。
+2. **双并发 TTFT 串行毛刺（2.5s / 7.0s）**：稳态 p50 仅 14.8 ms/流，但端到端被长 TTFT 拉低至 62.46 tok/s；`engine/src/poly/main.cpp` 的 `BGEN`/`BCO` 调度与图捕获是入口，再决定是配置/协议驱动还是 L2 seam。
+3. **dflash2 的 token ~270 精度分叉（仅出现在高度重复输出上）未裁决**：证据指向「`none` 自身输出已成周期序列、相位一移就全不同」而非 dflash2 状态损坏；判据未做（同配置重跑看分叉位置是否固定 + `ROWS=2` 是否仍在 270 分叉）。
+4. **dflash2 唯一理论翻盘杠杆（仓库外）**：把草稿命中 q 从 0.64 提到 0.8+（草稿模型与 Sage 的对齐），需外部训练；仓库内调度已到地板（固定 ~7 ms launch + 0.0215 ms/行）。
+5. **任何新功能模块接入流程**：
    - 新建 `features/<name>/CMakeLists.txt` 调用 `herd_declare_feature(...)`，并在 `features/CMakeLists.txt` 按依赖顺序注册；
    - 同步更新 `tools/verify_modules.py` 的选择器断言（从空集扩展为覆盖新模块）；
    - 交付必须附带：关闭模块时的逐位一致对比、开启模块时的数值精度验收（KL + top1）、以及 512 tok × 511 间隔的 A/B 实测。
 
-### DFlash2 草稿（Q4_K_M）现状
+### DFlash2 草稿（Q4_K_M）现状（最终裁决，2026-11-28）
+
+> **结论：在 Sage-A1P5 上结构上打不赢 `none`（0.877–0.92×，跨 128/512 token、重复与非重复 prompt、rows 3/4、EVERY 1/3）。** 历史 `1.114×/1.108×` 已作废——那几轮 DFlash2 因 46 专家槽缺口被 `arm_rows` 永久 `disable`，从未真正草稿。下方旧段保留作历史，以本段裁决为准。
 
 草稿模型 `/home/kunweiz/models/dflash2-qwen36-35b-a3b/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf`（architecture=dflash，6 层，file_type 15），词表与 Sage 的 248320 条逐字节相同，loader 14 项几何断言全过。
 
@@ -224,4 +244,6 @@ v1 已证明底子可行且中英文输出连贯。基于上述实测数据，�
 - 负结果：GPU selector 因每候选同步比 CPU 慢（29.66 vs 41.81 tok/s），需显式 `HERD_DFLASH2_SELECTOR=gpu` 才启用；workspace 复用对短样本无改善。
 - **2026-11-27 PROFILE 实测**（`features/dflash2/VERIFICATION.md`）：短 ctx（22→52）每轮 `context` 0.89–1.38 ms、`output_copy` 0.08–0.19 ms、`layers` 15.6–22.3 ms ⇒ **草稿 KV 增量缓存不做**（ctx 侧仅占 forward 5–8%）；2047 前缀 `context` 58.2 ms，但 `layers` 535 ms（87%），缓存救不了长前缀。固定项 `logits` 6.1 + `selector_other` 10.9 ms 才是下一步。
 
-- 未完成：草稿 KV 增量缓存（已实测否决，见上）、图模式捕获、`--batch 2` 双并发、512 token 与双并发的正式验收、KL/top1 独立对照。详见 `features/dflash2/VERIFICATION.md`。
+- **已交付的净收益（即使打不赢）**：`arm_rows` 的 `retryable` 修复（专家未全上卡时只跳过本轮、不再永久 disable——这是所有历史测量作废的根因）；`CommittedRows::adopt()` 一次性 `reserve(capacity_)`（512 token 下 `commit` 33.6 → 0.38 ms/轮）；`kSafeWindow=4` 消除 `FORCE_T=5` 状态分叉；`HERD_DFLASH2_EVERY=N` 稀疏投机（512 最优 N=3）；生产配置 `--vram-reserve-mib 512 --expert-gpu-reserve-mib 0 HERD_DFLASH2_WARMUP_ROUNDS=0`（10240/10240 专家、零 arm skip、accept 0.62）。
+- 接线已扩为 8 条 seam（新增 `dflash2.choose`，修 `DraftPolicy::choose` 的限窗缺陷）。
+- 未完成：token ~270 精度分叉裁决（见 §5）、`--batch 2` 双并发。详见 `features/dflash2/VERIFICATION.md` 第八/九轮。
