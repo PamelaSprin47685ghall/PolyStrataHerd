@@ -78,3 +78,20 @@ armed 必须 `--batch 0` 且 `--no-graphs`；启动时若不满足会禁用自�
 ## 上游
 
 `git -C third_party/upstream status --porcelain` 为空；全部改动位于 `features/dflash2`。
+
+## PROFILE 分段实测（2026-11-27）
+
+真实 prompt（`/tmp/tqbench/long_ids.json`，由真实中文文本编码；取前 22 / 前 2047 个 token），temperature=0，`HERD_MODULES=dflash2` + `HERD_DFLASH2_CHECKPOINT=/home/kunweiz/models/dflash2-qwen36-35b-a3b/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf` + `HERD_DFLASH2_PROFILE=1`，`--serve --batch 0 --no-graphs --max-context 4096 --kv q8_0 --vram-reserve-mib 1024`，经 `sudo -n -u kunweiz` 运行。日志 `/tmp/dfprobe/{short,long}.{out,log}`；加载 11.3 / 12.0 s（页缓存热）。
+
+| 组 | prompt | GEN | `context` ms | `layers` ms | `output_copy` ms | `forward` ms | `logits` ms | `selector_other` ms | 每轮 total ms | 引擎自报 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| short | 22 tok（ctx 22→52） | 32 | 0.89–1.38（首轮 3.64） | 15.6–22.3 | 0.08–0.19 | 17.1–23.8 | 6.0–14.7 | 10.8–11.0 | 34.4–48.9 | 32 token / 796 ms = 40.2 tok/s；drafts accepted 19 of 46 |
+| long | 2047 tok | 8 | 58.2（首轮 106.7） | 535–537 | 0.16–0.19 | 596–642 | 6.2–14.0 | 11.2–11.3 | 613–667 | 8 token / 1658 ms = 4.8 tok/s；drafts accepted 6 of 7 |
+
+判据（按 `features/dflash2` 设计备忘录第 7 节）：
+
+1. **短 ctx 下 `context + output_copy` 稳态 1.0–1.4 ms < 3 ms ⇒ 不做增量 KV 缓存**。forward 的主体是 `layers`（15.6–22.3 ms），ctx 侧只占 5–8%；缓存省不到大头。
+2. **2047 token 前缀下 `context` 稳态 58.2 ms（≥ 15 ms），且随 ctx 近似线性膨胀**：ctx 52→2047 涨 42.9×，批数 7→256 涨 36.6×。⇒ 缓存对长前缀是必要条件，单独记一条。
+3. 但长前缀下 `layers` 也从 22.3 ms 涨到 535 ms（24×），占 forward 的 87%。KV 缓存不消除 attention 对全部 key 的扫描，所以即使 `context` 归零，2047 前缀下每轮仍约 555 ms。**缓存救不了长前缀草稿**；长前缀要提速得先解决 attention 与 block 侧的 ctx 依赖。
+
+未测：`none` 基线同提示的逐位对照（本轮只跑 armed 配置，没有 A/B 出力一致性）；sort 未单独打印，`selector_other` 是 selector projection 与 sort 的合计。

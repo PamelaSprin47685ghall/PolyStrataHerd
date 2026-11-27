@@ -265,4 +265,26 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 - `resident_values`（短缓存 < 512 key 或 `heads/kv_heads > 8` 的三 kernel 路径）与 `attention_chunk_kernel`（`attend_chunk`）仍按 query head 各解一次 V。前者在正常生产上下文（key ≥ 512）不执行；后者在 2000-token prompt 的 rocprofv3 账上未进前 14。两者的 kv_head 归并需另行实测占比后再做。
 - 未做 512-token 单流/双并发的交错多轮复测；未测满 262144。
 
+## 512-token 单流复测（2026-11-27，kv_head 归并后二进制）
+
+命令：`/tmp/dfprobe/kv512.py`（复制 `/tmp/tqbench/repeat.py`，仅改输出路径）。22-token 真实 prompt（`814,20139,3069,264,417,39100,13205,1141,2521,86844,20569,11,321,1204,264,6507,16494,942,310,279,3578,13`）、`GEN 512`、`--serve --batch 2 --max-context 262144 --kv q8_0 --vram-reserve-mib 1024`，`sudo -n -u kunweiz`，`HERD_MODULES` 交替 `none` / `turboquant-kv`，3 轮交错（每轮独立进程，间隔 5 s）。结果 `/tmp/dfprobe/kv512.json`，日志 `/tmp/dfprobe/kv512-r{1..6}-*.log`。二进制 md5 `bcb76879b0b361750851351900912bce`，23,747,968 B。
+
+| 轮 | `none` decode tok/s | `turboquant-kv` decode tok/s | tq/none |
+|---|---:|---:|---:|
+| 1 | 75.94 | 60.54 | 0.7972 |
+| 2 | 73.73 | 61.27 | 0.8310 |
+| 3 | 76.16 | 61.68 | 0.8099 |
+
+- 均值：`none` 75.28 tok/s（极差 2.43），`turboquant-kv` 61.16 tok/s（极差 1.14）；比值 0.797–0.831，均值 0.812 ⇒ **-18.8%**。
+- 间隔 ms（mean / p50 / p95）：`none` 13.17/13.73/18.75、13.56/13.78/20.45、13.13/13.75/18.43；`turboquant-kv` 16.52/17.56/21.64、16.32/17.51/21.51、16.21/17.54/21.30。
+- 前 8 token 三组 `none` 与三组 `turboquant-kv` 全部一致：`271, 248068, 198, 8160, 579, 264, 7047, 1817`。
+- VRAM 峰值 15378–15413 MiB；启动日志报 10240/10240 专家全驻留（11.5 GiB），本次**无专家溢出**。
+
+### 归因未定，不得当作归并的代价
+
+- 历史 `turboquant-kv` 512-token 值为 69.62 tok/s（`none` 74.59，比值 0.9335，-6.65%，改前二进制 `5395055c…`）。本次 61.16 与之差 12 个百分点。
+- 路径事实：`attend()` 的 `key_launch = pos + tokens`（`attention.hip:411`），新 kernel 仅在 `key_launch ≥ 512` 时启用（`attention.hip:421`）。512-token 生成里 pos 只从 22 走到 533，因此只有最后 23 步（pos ≥ 511）进入 `resident_fused_split`。**23 步无法解释整段 12% 的差**。
+- 因此本次 -18.8% 只表示「当前二进制 + 这条 22-token prompt + 全专家驻留」下 tq 的代价，**不是 kv_head 归并的测量结论**。要与历史 -6.65% 归因，需「旧二进制 vs 新二进制、同一 prompt、同机同轮」的对照，未做。
+- 未测：双并发 512 token；`--max-context 32768/65536`；满 262144。
+
 
