@@ -1,0 +1,112 @@
+# Turbo3 KV for the pinned PolyStrata Qwen35 engine (HIP only).
+herd_declare_feature(turboquant-kv
+    OPTION HERD_FEATURE_TURBOQUANT_KV
+    DEFAULT OFF
+    SUMMARY "Turbo3 KV cache for Qwen35 on HIP"
+    OBJECTS src/seams.cpp src/turbo3.hip src/attention.hip
+    PRIVATE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
+                         ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
+                         ${HERD_UPSTREAM_ENGINE_DIR}/include
+    LINK_PRIVATE strata_hip_runtime
+    HOOK_UPSTREAM_TUS src/poly/qwen35.cpp src/poly/engine.cpp)
+
+if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
+    if(NOT STRATA_ENABLE_HIP OR NOT TARGET strata-poly)
+        message(FATAL_ERROR "turboquant-kv requires the HIP strata-poly target")
+    endif()
+    target_compile_options(herd_feature_turboquant-kv PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
+    set_target_properties(herd_feature_turboquant-kv PROPERTIES CXX_STANDARD 20 HIP_STANDARD 17)
+    set_source_files_properties(src/turbo3.hip src/attention.hip PROPERTIES LANGUAGE HIP)
+    if(HERD_BUILD_TESTS)
+        # Diagnostic hooks are absent from production feature builds.
+        target_compile_definitions(herd_feature_turboquant-kv PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
+        add_executable(herd-turbo3-codec-test tests/turbo3_codec_test.cpp src/turbo3.hip)
+        target_include_directories(herd-turbo3-codec-test PRIVATE include tests)
+        target_link_libraries(herd-turbo3-codec-test PRIVATE hip::host)
+        add_test(NAME herd.turbo3_codec COMMAND herd-turbo3-codec-test)
+        add_executable(herd-turbo3-attention-test tests/turbo3_attention_test.cpp src/attention.hip)
+        target_include_directories(herd-turbo3-attention-test PRIVATE include tests)
+        target_link_libraries(herd-turbo3-attention-test PRIVATE hip::host)
+        target_compile_definitions(herd-turbo3-attention-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
+        add_test(NAME herd.turbo3_attention COMMAND herd-turbo3-attention-test)
+
+        # Model-dependent numerical diagnostic; kept out of ctest because it
+        # needs an external GGUF and several minutes of GPU model loading.
+        get_target_property(_poly_sources strata-poly SOURCES)
+        set(_quality_engine_sources)
+        foreach(_source IN LISTS _poly_sources)
+            if(NOT _source STREQUAL "src/poly/main.cpp")
+                list(APPEND _quality_engine_sources "${HERD_UPSTREAM_ENGINE_DIR}/${_source}")
+            endif()
+        endforeach()
+        set_source_files_properties(
+            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels.cu
+            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels_dsv4.cu
+            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/inkling2.cu
+            PROPERTIES LANGUAGE HIP)
+        add_executable(herd-sage-logits tests/sage_logits.cpp ${_quality_engine_sources})
+        set_source_files_properties(
+            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/engine.cpp
+            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/qwen35.cpp
+            PROPERTIES COMPILE_OPTIONS "-fno-inline;-fpatchable-function-entry=16")
+        target_include_directories(herd-sage-logits PRIVATE ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
+                                                          ${HERD_UPSTREAM_ENGINE_DIR}/include)
+        target_link_libraries(herd-sage-logits PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+                                                      roc::hipblas strata_hip_runtime Threads::Threads)
+        if(hipblas_VERSION VERSION_LESS "1.0")
+            find_package(rocblas CONFIG REQUIRED)
+            target_link_libraries(herd-sage-logits PRIVATE roc::rocblas)
+        endif()
+        herd_attach_features(herd-sage-logits)
+
+        # Explicit model-dependent diagnostic: not registered with ctest and
+        # never linked into the production binary. It needs a free GPU.
+        add_executable(herd-dflash2-capture-test
+            ${CMAKE_SOURCE_DIR}/features/dflash2/taps/tests/engine_capture_test.cpp
+            ${CMAKE_SOURCE_DIR}/features/dflash2/taps/src/engine_capture.cpp
+            ${CMAKE_SOURCE_DIR}/features/dflash2/taps/src/taps.hip
+            ${_quality_engine_sources})
+        target_compile_options(herd-dflash2-capture-test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
+        target_include_directories(herd-dflash2-capture-test PRIVATE
+            ${CMAKE_SOURCE_DIR}/features/dflash2/taps/include
+            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly ${HERD_UPSTREAM_ENGINE_DIR}/include)
+        target_link_libraries(herd-dflash2-capture-test PRIVATE
+            strata_poly_mmq strata_kernels strata_spec strata_quant
+            roc::hipblas strata_hip_runtime Threads::Threads)
+        if(hipblas_VERSION VERSION_LESS "1.0")
+            target_link_libraries(herd-dflash2-capture-test PRIVATE roc::rocblas)
+        endif()
+        herd_attach_features(herd-dflash2-capture-test)
+
+        # Isolated one-window DFlash2 diagnostic; never linked to the service.
+        set(_df ${CMAKE_SOURCE_DIR}/features/dflash2)
+        add_executable(herd-dflash2-integrated-test
+            ${_df}/taps/tests/integrated_test.cpp
+            ${_df}/taps/src/engine_capture.cpp ${_df}/taps/src/taps.hip
+            ${_df}/loader/src/loader.cpp ${_df}/selector/src/selector.cpp
+            ${_df}/driver/src/window_driver.cpp ${_df}/driver/src/engine_window.cpp
+            ${_df}/forward/model/src/model.cpp ${_df}/forward/model/src/gguf_weights.cpp
+            ${_df}/forward/model/src/gguf_provider.cpp ${_df}/forward/model/src/context_gpu.cpp
+            ${_df}/forward/model/src/forward_gpu.cpp ${_df}/forward/model/src/draft_output.cpp
+            ${_df}/forward/model/src/proposal.cpp ${_df}/forward/model/src/proposal_gpu.cpp
+            ${_df}/forward/projection/src/projection.cpp
+            ${_df}/forward/conv/src/dynamic_conv.cpp ${_df}/forward/conv/src/dynamic_conv_gpu.hip
+            ${_df}/forward/attention/src/attention.cpp ${_df}/forward/attention/src/attention_gpu.hip
+            ${_df}/forward/elementwise/src/elementwise.hip ${_quality_engine_sources})
+        set_source_files_properties(${_df}/forward/projection/src/projection.cpp PROPERTIES LANGUAGE HIP)
+        target_compile_options(herd-dflash2-integrated-test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
+        target_compile_features(herd-dflash2-integrated-test PRIVATE cxx_std_20)
+        target_include_directories(herd-dflash2-integrated-test PRIVATE
+            ${_df}/taps/include ${_df}/loader/include ${_df}/selector/include ${_df}/driver/include
+            ${_df}/forward/model/include ${_df}/forward/projection/include ${_df}/forward/conv/include
+            ${_df}/forward/attention/include ${_df}/forward/elementwise/include
+            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly ${HERD_UPSTREAM_ENGINE_DIR}/include)
+        target_link_libraries(herd-dflash2-integrated-test PRIVATE
+            strata_poly_mmq strata_kernels strata_spec strata_quant
+            roc::hipblas strata_hip_runtime Threads::Threads)
+        if(hipblas_VERSION VERSION_LESS "1.0")
+            target_link_libraries(herd-dflash2-integrated-test PRIVATE roc::rocblas)
+        endif()
+        herd_attach_features(herd-dflash2-integrated-test)
+    endif()
+endif()

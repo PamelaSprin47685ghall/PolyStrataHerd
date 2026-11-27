@@ -1,0 +1,224 @@
+# turboquant-kv 测量记录
+
+测量日期 2026-11-27。硬件与模型同 AGENTS §2（RX 6800 / Sage-A1.5 13.8 GiB）。
+装置：直接驱动 `build-turbo/upstream/strata-poly --serve` 的 `GEN` 行协议，对每个 `T <id>`
+行记录 `time.monotonic()`；prompt 为离线 tokenizer 编码的真实英文句子（22 token）。
+
+## 有效结果（真实 prompt，生产口径）
+
+```sh
+sudo -n -u kunweiz env ROCM_PATH=/opt/rocm/core-10.2 \
+  LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib HIP_VISIBLE_DEVICES=0 \
+  HERD_MODULES=<none|turboquant-kv> HERD_SEAM_TRACE=0 \
+  build-turbo/upstream/strata-poly --serve \
+  --model /home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf \
+  --max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024
+```
+
+prompt（`GEN 512 <ids>`）：
+`814,20139,3069,264,417,39100,13205,1141,2521,86844,20569,11,321,1204,264,6507,16494,942,310,279,3578,13`
+
+### 重复测量（交错 3 轮，取代单次配对）
+
+顺序 `none, tq, none, tq, none, tq`，每轮独立进程、间隔 5 s，同一 prompt 与参数：
+
+| 轮次 | HERD_MODULES | tokens | wall (s) | 首 token (s) | decode tok/s | e2e tok/s | 间隔 mean / p50 / p95 (ms) | VRAM 峰值 (MiB) | 专家槽 |
+|---|---|---:|---:|---:|---:|---:|---|---:|---:|
+| r1 | `none` | 512 | 18.9 | 11.16 | 74.55 | 28.43 | 13.41 / 13.78 / 18.56 | 15378.2 | 10177 |
+| r2 | `turboquant-kv` | 512 | 19.8 | 11.62 | 69.75 | 27.02 | 14.34 / 14.89 / 18.83 | 15378.3 | 10186 |
+| r3 | `none` | 512 | 19.4 | 11.78 | 74.69 | 27.50 | 13.39 / 13.76 / 18.33 | 15378.2 | 10177 |
+| r4 | `turboquant-kv` | 512 | 19.6 | 11.45 | 69.56 | 27.23 | 14.38 / 14.90 / 18.94 | 15378.3 | 10186 |
+| r5 | `none` | 512 | 19.4 | 11.74 | 74.54 | 27.53 | 13.42 / 13.77 / 18.35 | 15378.2 | 10177 |
+| r6 | `turboquant-kv` | 512 | 19.9 | 11.75 | 69.56 | 26.81 | 14.38 / 14.91 / 18.84 | 15378.3 | 10186 |
+
+| 组 | decode 均值 / 极差 (tok/s) | e2e 均值 (tok/s) | 间隔 mean / p50 / p95 均值 (ms) | VRAM 峰值 (MiB) | 专家槽 |
+|---|---:|---:|---|---:|---:|
+| `none` | **74.59** / 0.15 | 27.82 | 13.41 / 13.77 / 18.41 | 15378.2 | 10177 |
+| `turboquant-kv` | **69.62** / 0.19 | 27.02 | 14.37 / 14.90 / 18.87 | 15378.3 | 10186 |
+
+- 逐轮 tq/none 解码比值：0.9356 / 0.9313 / 0.9332，全部小于 1，区间宽 0.43 个百分点，**不跨 1.0**。
+  即 Turbo3 V 在本配置下的真实开销约 **-6.4% ~ -6.9%**（配对均值 -6.65%），不是噪声。
+- 组内极差 0.15 与 0.19 tok/s，说明交错配对把机器漂移压到了 0.3% 以内；早期单次配对的 -3.5%
+  来自两组之间约 3.5 tok/s 的漂移，已作废。
+- 512 token 只写 516 行 KV，两组 VRAM 峰值相同（15378 MiB）。但启动日志显示
+  `vram_elastic=1`：省下的 KV 显存被换成专家槽，`none` 10177 → `turboquant-kv` 10186（+9）。
+  满 262144 时 KV 差 0.85 GiB 属公式算术，未实测。
+- 日志：`/tmp/tqbench/repeat-r{1..6}-{none,tq}.log`；原始 JSON `/tmp/tqbench/repeat.json`，驱动 `/tmp/tqbench/repeat.py`。
+
+### 早期的单次配对（已由上一节取代，仅留作装置记录）
+
+| 组 | HERD_MODULES | tokens | decode tok/s | e2e tok/s | 间隔 mean / p50 / p95 (ms) | VRAM 峰值 (MiB) |
+|---|---|---:|---:|---:|---|---:|
+| prod-none | `none` | 512 | 70.51 | 27.32 | 14.18 / 13.77 / 19.29 | 15378.2 |
+| prod-tq | `turboquant-kv` | 512 | 68.06 | 27.00 | 14.69 / 14.88 / 18.75 | 15378.3 |
+
+- 日志 `/tmp/tqbench/prod-*.log`，原始 JSON `/tmp/tqbench/results3.json`；该组仅用于证明装置可跑通。
+- decode tok/s = `(tokens-1) / (t_last - t_first)`；间隔为全部 511 个相邻 token 到达差。
+
+## 长上下文阶梯（7221 token prompt）
+
+同一段 B-tree 文本用 tokenizer 重复 29 次编码成 7221 个 id（`/tmp/tqbench/long_ids.json`），
+`GEN 32 <ids>`，其余参数同上（`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`）：
+
+| 组 | prompt tok | load (s) | TTFT/prefill (s) | decode tok/s（32 token，不可比） | 间隔 mean / p50 / p95 (ms) | VRAM 峰值 (MiB) |
+|---|---:|---:|---:|---:|---|---:|
+| `none` | 7221 | 11.56 | 4.82 | 92.68 | 10.79 / 0.00 / 55.16 | 15366.4 |
+| `turboquant-kv` | 7221 | 11.71 | 13.44 | 83.40 | 11.99 / 0.00 / 64.40 | 15365.3 |
+
+- prefill：`none` 1498 tok/s，`turboquant-kv` 537 tok/s，**慢 2.79 倍**。原因**不是** Turbo3 的 V 解码：
+  同一 binary 只把 V 行格式换成 Q8_0（`HERD_TURBOQUANT_DIAG_Q8=1`）后 TTFT 仍要 11.46 s。
+  开销在 turboquant-kv 的 attention 路径本身（`attend()` 的 `resident_fused_split`），见「成本模型」第 4 条。
+- decode：**本列不可用于比较**。同一 `none` 配置在两次独立运行中分别得到 92.68 与 68.16 tok/s
+  （差 26%），因为 32 token 里包含了草案一次浇筑多个 token 的批，`(tokens-1)/(t_last-t_first)` 被批大小
+  而非每步耗时主导。本节的 decode 数字（含后来被引用过的 `-10.0%`）只能说明装置能跑，不能说明 Turbo3
+  的相对开销。长上下文可比较的指标只有 TTFT/prefill：4.82 s（`none`）vs 13.44 s / 13.96 s（两次一致）。
+  decode 如需比较，必须 ≥512 token；未做。
+- p50 = 0.00 ms 表示部分 token 与前一 token 在同一毫秒到达（草案一次浇筑多个 token），
+  所以 mean 与 p95 才有意义；p95 55.16 → 64.40 ms 是 prefill 之后首个 chunk 的尾部。
+- 两组输出前 32 个 id 完全相同，解码文本一致：
+  `"A B-tree of order m keeps every node between ceil(m/2)-1 and m-1 keys, all leaves at the same depth, and every internal"`
+- VRAM 峰值差 1.1 MiB：7221 行 KV 只占 5.2 MiB（none）/ 4.5 MiB（tq），差值落在 1 s 采样分辨率内。
+- 日志：`/tmp/tqbench/longctx-{none,tq}.log`；原始 JSON `/tmp/tqbench/longctx.json`。
+
+## 双并发各 512 token（--batch 2）
+
+同一引擎内两条 `GEN 512` 交替写入（prompt A = 22 token B-tree 问题，prompt B = 20 token 变体），
+`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`：
+
+| 组 | 总 tokens | wall (s) | 合计 tok/s | 每流 decode tok/s | 每流 TTFT (s) | 每流 p50 (ms) | VRAM 峰值 (MiB) |
+|---|---:|---:|---:|---|---:|---:|---:|
+| `none` | 1024 | 13.36 | **76.66** | 39.55 / 39.60 | 0.44 / 0.45 | 27.47 / 27.50 | 15378.4 |
+| `turboquant-kv` | 1024 | 17.11 | **59.86** | 30.68 / 30.67 | 0.43 / 0.45 | 29.80 / 29.83 | 15378.3 |
+
+- 合计吞吐 **-21.9%**（76.66 → 59.86 tok/s），远大于单流 512 token 的 -6.65%。
+  双流时每个 decode step 的 attention 要同时服务两个 sequence 的 V 行，Turbo3 的 WHT 解码量翻倍，
+  而 Q8_0 的 V 只需一次 int8→float 转换。
+- 每流 TTFT 0.43–0.45 s 两组相同：22 token 的 prefill 太短，看不出长 prefill 的差距（见上一节 7221 token 的 2.79 倍）。
+- **归属说明**：`GEN` 的 `T <id>` 行不带流 id，每流数字按到达顺序交替归属，属近似值；
+  `合计 tok/s` 与 `wall` 由总 token 数除以总时长得到，是精确值。
+- 日志：`/tmp/tqbench/dual-{none,tq}.log`；原始 JSON `/tmp/tqbench/dual.json`。
+
+## 调度重构尝试（已回滚，记录负结果）
+
+假设：长上下文 prefill 慢 2.79 倍来自 `attention_chunk_kernel` 每处理 1 个 key 就做一次 128 线程
+树归约（7 次 `__syncthreads` + 1 次收尾），7221 个 key 累积上万次块级 barrier。
+
+改动：改为 4-key 瓦片——4 个 warp 各持 1 个 key、32-lane `__shfl_xor` 归约，每 4 个 key 只同步 2 次；
+`acc` 的在线 softmax 更新保持原逐 key 的浮点顺序（分解形式，非合并权重），因此除点积归约顺序外
+运算序列不变。ctest `herd.turbo3_codec` / `herd.turbo3_attention` 2/2 PASS。
+
+实测（同一 prompt、同参数，单次）：
+
+| 组 | 重构前 TTFT (s) | 重构后 TTFT (s) | 重构前 decode (tok/s) | 重构后 decode (tok/s) |
+|---|---:|---:|---:|---:|
+| `none` | 4.82 | 4.82 | 92.68 | 96.96 |
+| `turboquant-kv` | 13.44 | 13.40 | 83.40 | 79.04 |
+
+- TTFT 变化 -0.3%，在噪声内：**barrier 不是 prefill 的瓶颈**。
+- decode：`none` 同期快 4.6%（机器漂移），`turboquant-kv` 慢 5.2%，两者方向相反，不足以判定退化；
+  该组为单次测量，无误差棒。
+- 决定：回滚。重构无收益却增加复杂度，按「删除死重」处理。回滚后 `strata-poly` md5
+  `5395055cc865bf30b34f0e7f1127ddd9` 与重构前逐位相同，ctest 2/2 PASS。
+- 日志：`/tmp/tqbench/longctx-{none,tq}.log`（重构后）；重构前见 `longctx.json` 的旧记录。
+- 未做：512 token 单流与双并发的重构前后对照。重构已回滚、代码不再存在，该对照没有后续价值；
+  单流与双并发的基线数字仍是上一节交错 3 轮与双并发节的数值。
+
+决定性证据（`rocprofv3 --kernel-trace --stats`，2000-token prompt，`turboquant-kv`，GPU 总时长 1.702 s / 16709 dispatch）：
+
+| kernel | 时间 | 占比 | dispatch |
+|---|---:|---:|---:|
+| `herd::turbo3::resident_fused_split` | 0.8087 s | **47.5%** | 5030 |
+| `strata::kernels::i8m_kernel<8,8,64>` | 0.2602 s | 15.3% | 620 |
+| `i8m_kernel<18,8,64>` | 0.1371 s | 8.1% | 228 |
+| `strata::poly::gdn_state_reg_kernel<4>` | 0.1106 s | 6.5% | 120 |
+| 其余 `i8m_*` 合计 | 0.204 s | 12.0% | — |
+| `herd::turbo3::resident_fused_merge` | 0.0239 s | 1.4% | 5030 |
+| `attention_chunk_kernel` | 未进前 14 | — | — |
+
+DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动见命令历史。
+
+- **长 prefill 根本不走 `attention_chunk_kernel`**：`kv_ring()` 为假时 `run_attn` 走 `attend()`，其 `resident_fused_split` 就是全部 attention。这解释了为什么把 `attention_chunk_kernel` 的 barrier 减 4 倍对 TTFT 毫无影响——那条路径在前向里没执行。
+- `resident_fused_split` 5030 次 dispatch ≈ 2000 token / `chunk_`(4) × 10 层：**每次 kernel 只摊 4 个 token**，query 重载、8 个 split 的固定开销与 merge 全部无法摊销。
+- `score_` 约束：上游 `kScoreFloats = 16 Mi` floats，`chunk_ = clamp(kScoreFloats/(n_head×max_context), fewest, rows) = 4`；缓冲为 `chunk_ × n_head × max_context × 4 B` = 67 MB。
+- `score_` 的分配已确认：HIP 路径由 `qwen35.cpp:400` 的 `fbuf(chunk_ * n_head_ * max_context)` 在 `alloc_caches` 内请求，两次 alloc 都重算同一个 `chunk_`，因此改预算会同步生效且一致。
+- 已试并回滚：把 score 预算 16 Mi → 32 Mi（262144 下 `chunk_` 4→8）。7221-token TTFT 13.40 → **13.00 s**（-3.0%），decode 79.04 → **75.07** tok/s。**无实质收益、decode 反而更差，已回滚**：`md5sum strata-poly` 复原为 `5395055cc865bf30b34f0e7f1127ddd9`。日志 `/tmp/tqbench/longctx-tq.log`（该轮）、旧值见上一节。
+- 由此可排除「dispatch 固定开销」这一假设：dispatch 数减半但 TTFT 几乎不动。剩余唯一未被排除的假设是 `resident_fused_split` 自身的 block 内效率（8 个 split × 16 head 的 query 重载、每 key 的 3 次 `expf`、V 行被 8 个 head 各解一次）。下一步需看 profiler 里单次 dispatch 的 duration 分布，而不是总数。
+
+## 精度观测
+
+两组前 8 个输出 token 逐位相同：`271, 248068, 198, 8160, 579, 264, 7047, 1817`。
+512 token 内后期分歧（`...6507,2166,13,198,262,348,256,348` vs `...13,198,262,348,256,348,8046,220`），符合 V 由 Q8_0 -> Turbo3 的近似预期。
+完整 KL / top1 对照未做（见 VERIFICATION.md）。
+
+## 反例：禁止使用任意 token id 作 prompt
+
+同一二进制、同一参数，prompt 换成 `100,200,300,400`：
+
+| 组 | decode tok/s | 间隔 mean / p50 / p95 (ms) |
+|---|---:|---|
+| 随机 prompt, none | 179.22 | 5.58 / 0.02 / 20.45 |
+| 随机 prompt, turboquant-kv | 119.48 | 8.37 / 14.02 / 16.36 |
+
+模型进入退化循环，MoE 路由塌缩到少数常驻专家，PCIe 搬运消失，速度虚高 2.5 倍。
+关闭 `--no-draft` 复测仍为 179.22 / 119.48，说明该虚高不是投机解码造成，而是路由塌缩。
+这两组**不得作为基线引用**。原始 JSON：`/tmp/tqbench/results.json`、`/tmp/tqbench/results2.json`。
+
+## 未测
+
+- 满载 262144：已验证到 7221 token prompt（见上节），未逼近 262144 上限；填充到上限需要约 36 倍长度的 prompt 与对应的 prefill 时间。
+- 双并发的每流归属：行协议无流 id，每流数字为按到达顺序的近似，合计与 wall 精确。
+- KL 散度与 top1 一致率的独立对照。
+
+## 调度重构后复测（4-key tile + split_target 512）
+
+本轮二进制：`build-turbo/upstream/strata-poly` mtime Nov 27 10:22；`attention.hip:323` 的 key 循环为 `key_base += 4` 瓦片（4 个 warp 各持 1 key、32-lane shuffle、每 tile 3 次同步），`:184` `split_target = 512`。驱动与参数同前（`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`）。
+
+### 512 token 单流，交错 2 轮（none, tq, none, tq）
+
+| 轮 | HERD_MODULES | decode tok/s | e2e tok/s | 间隔 mean / p50 / p95 (ms) | VRAM (MiB) |
+|---|---|---:|---:|---|---:|
+| r1 | `none` | 74.61 | 27.87 | 13.40 / 13.75 / 18.59 | 15378.2 |
+| r2 | `turboquant-kv` | 68.15 | 26.79 | 14.67 / 15.17 / 19.65 | 15378.3 |
+| r3 | `none` | 72.79 | 27.29 | 13.74 / 13.77 / 19.55 | 15378.2 |
+| r4 | `turboquant-kv` | 68.14 | 27.08 | 14.67 / 15.16 / 19.75 | 15378.3 |
+
+- 配对 tq/none = 0.9134 / 0.9361（均值 0.925）。瓦片前 tq 稳定在 69.56–69.75；本轮 68.14–68.15，**短上下文退步约 2.1%**。
+- 前 8 个输出 token 与 `none` 逐位一致：`271, 248068, 198, 8160, 579, 264, 7047, 1817`。
+- 日志 `/tmp/tqbench/repeat2-r{1..4}-{none,tq}.log`，JSON `/tmp/tqbench/repeat2.json`，驱动 `/tmp/tqbench/repeat2.py`。
+
+### 7221 token 长上下文
+
+| 组 | TTFT (s) | decode tok/s | 间隔 mean / p50 / p95 (ms) | VRAM (MiB) |
+|---|---:|---:|---|---:|
+| `none` | 4.82 | 68.16 | 14.67 / 0.00 / 92.04 | 15364.4 |
+| `turboquant-kv` | 13.96 | 80.66 | 12.40 / 0.00 / 66.70 | 15364.6 |
+
+- prefill 比值 2.90（重构前 2.79）：**瓦片化没有改变长 prefill**，与已有的 DIAG_Q8 对照一致（Q8 V 11.46 s 也远慢于 `none` 4.82 s），瓶颈不在每-key 块级 barrier。
+- 两组输出前 32 个 token id 完全相同，无精度回归。本表 decode 列取 32 token，**不可用于比较**（见
+  「长上下文阶梯」的说明：同一 `none` 配置两次相差 26%）；只有 TTFT 可比。
+- 日志 `/tmp/tqbench/longctx-{none,tq}.log`，JSON `/tmp/tqbench/longctx.json`。
+
+### 结论与未完成
+
+- 两项改动均实测无收益：长 prefill 0%（13.96 vs 13.44 s，噪声内）、512 单流 -2.1%；`split_target=512` 单独复测亦无收益（原循环 + 512 配对 0.8995，tq 68.56 低于原 256 的 69.62）。
+- **已回滚**：`attention.hip` 恢复原 key 循环、`split_target = 256`；`build-turbo/upstream/strata-poly` md5 `5395055cc865bf30b34f0e7f1127ddd9`，与重构前逐位相同。本节保留为负结果记录，不代表当前二进制。
+- 双并发本轮已完成（瓦片版二进制）：
+  | 组 | 总 tokens | wall s | 合计 tok/s | 每流 decode tok/s | TTFT s | p50 ms | VRAM MiB |
+  | none | 1024 | 13.70 | 74.76 | 38.52 / 38.56 | 0.43 / 0.45 | 27.14 / 26.86 | 15378.4 |
+  | turboquant-kv | 1024 | 16.56 | 61.84 | 31.73 / 31.72 | 0.44 / 0.45 | 29.63 / 29.66 | 15378.5 |
+  合计比值 0.827（重构前 0.781）⇒ 双并发开销从 -21.9% 收窄到 -17.3%，是本轮唯一正向变化。
+  日志 /tmp/tqbench/dual-{none,tq}.log，JSON /tmp/tqbench/dual.json。
+
+## 成本模型（为什么是这些数字）
+
+本节是**读代码得到的静态推导**（`src/attention.hip`、`src/turbo3.hip`），不是测量。它只解释上面几组实测为什么落在这些量级。
+
+1. **每 decode step 的 V 解码次数 = `heads · n · dim`。** Turbo3 的 `unpack` 次数是 `heads · n · dim`；Q8_0 的 int8→float 次数也是 `heads · n · dim`。二者同阶。理论下界是 `kv_heads · n · dim`，两条路径都超出 `r = heads / kv_heads` 倍（本模型 kv_heads=2，r=8）。所以 **GQA 重复解码不是 Turbo3 与 Q8 的差异来源**——两条路径一样浪费。
+2. **单元素成本**：Turbo3 ≈ 9 ops / 6 B（3 次依赖 load + 4 个整数位运算 + 查表 + 2 FLOP）；Q8_0 ≈ 6 ops / 2.1 B（2 load + 1 cvt + 2 FLOP）。ALU 比 **1.5–1.7×**，字节比 **0.39×**。
+3. **量级自洽**：V 循环占一个 step 的 10–11%（短上下文）时，1.5–1.7× 的 ALU 比给出约 -6%，与 512 token 单流的 -6.65% 一致；7k 上下文时 V 占比升到约 16%，对应 -10% 量级。该量级与观测吻合，但长上下文 decode 的采样本身不可靠，见上节。
+4. **prefill 2.4–2.9× 不由编解码解释。** 同一 binary 只把 V 行格式换成 Q8_0（`HERD_TURBOQUANT_DIAG_Q8=1`），7221-token TTFT 仍需 **11.46 s**，而 `none` 是 4.82 s。瓶颈在 turboquant-kv 的 attention 路径本身（逐 key 的块级同步、split-K workspace 往返、V 行被 `heads/kv_heads` 个 head 各解一次），不在 Turbo3 编解码。
+5. **与 Atomic 同构的部分**：sign 表与 centroids 取自 Atomic `fa190d7`；在旋转域累加，每 128 组只做一次逆 WHT；不逐行物化 V。与上游的差异是**调度**（warp 映射、是否按 kv_head 归并），不是编解码本身。
+6. **profiler 账印证 4**：`rocprofv3`（2000-token prompt）中 `resident_fused_split` 占 GPU 时间 **47.5%**，`attention_chunk_kernel` 未进前 14。长 prefill 的热点是 `attend()` 里的 `resident_fused_split`。
+
+- 未实施、但理论上唯一有量级收益的改动：把 V 解码按 kv_head 归并后经 `__shared__` 广播给 `heads/kv_heads` 个 head，解码次数除以 r；并在旋转域完成点积，避免每 head 重复 unpack。
+

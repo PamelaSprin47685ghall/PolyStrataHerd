@@ -1,0 +1,172 @@
+# PolyStrataHerd — Agent Handoff & Operating Rules
+
+本文件是 `/home/kunweiz/PolyStrataHerd` 的权威交接文档与工程约束。接手本仓库的下一任 agent 必须先完整阅读本文件及 `.agent/skills/feature-modules/SKILL.md`。
+
+---
+
+## 1. 硬性红线（绝不可违背）
+
+1. **一字不改上游**：`third_party/upstream` 是只读 git submodule（`https://github.com/simplexai-labs/PolyStrata`，pinned @ `d62dfacbe185dfbb447e79c5fb1091ae189afc64`）。禁止对其做任何源码编辑或本地提交；每次交付前必须确认 `git -C third_party/upstream status --porcelain` 输出为空。
+2. **四层无环架构**（详见 `cmake/HerdFeatureModule.cmake` 与 `.agent/skills/feature-modules/SKILL.md`）：
+   - **L0**：`third_party/upstream/engine` + `Dobby`（`FetchContent` 固定 `5dfc8546954ce3b3198132ab13fddb89ee92cdd7` + `tools/patch-dobby.sh`）
+   - **L1**：`modules/`（当前 v1 预留，纯库层，不得依赖 L2）
+   - **L2**：`features/`（`features/core` 零上游头文件依赖；新增优化均作为独立 `features/<name>/` 功能模块，通过 `herd_declare_feature(...)` 统一声明开关、源码、依赖、测试与 `HOOK_UPSTREAM_TUS`）
+   - **L3**：最终可执行产品通过 `herd_attach_features(<executable>)` 显式挂载（当前挂载 `strata-poly` 与 `strata`；严禁挂载到 `STATIC`/`OBJECT` 库，严禁创建 `herd::features` INTERFACE 聚合目标）
+3. **7 道 Chesterton 栅栏（禁止“顺手简化”）**：
+   - 只靠 linker section 生效的模块必须用 `OBJECT` 库，绝不用 `STATIC`（无符号引用会被链接器裁掉）。
+   - 描述符节使用 `[1]` 数组 + `aligned(8)` + null anchor + `HERD_ATTR_RETAIN`。
+   - 全进程唯一 `constructor(102)` 安装器；严禁放回 `constructor(101)` 注册器。
+   - 内核使用无动态初始化的 `std::atomic<bool>` 自旋锁，严禁命名空间 `std::mutex`。
+   - 上游 hook 编译选项（`-fno-inline -fpatchable-function-entry=16`）按 TU 属主目录施加（`herd_apply_upstream_hook_flags`）。
+   - `herd_declare_feature` / `herd_add_test` 必填参数必须用 `DEFINED` 与空串判断，禁止 `if(NOT VAR)`（合法 `DEFAULT OFF` 会误报）。
+   - 未解析到的目标符号或未知 module owner 必须 fail-closed（`abort` 或具名拒绝），禁止静默 no-op。
+4. **精度与验收规矩**：
+   - v1 为**零补丁官方基线**（不声明任何补丁 feature，二进制仅含 null anchor，`HERD_SEAM_TRACE=1` 必须打印 `[herd] no seams in this image; nothing to install`）。
+   - 后续新增任何优化功能模块：开关关闭（`HERD_MODULES=none` 或禁用该模块）必须与官方零补丁版**逐位一致**；开启时必须通过数值验收（KL 散度与 top1 一致率门槛），禁止为了提速故意降低精度或跳过必要计算。
+   - 性能验收必须采用完整口径（单流及双并发各 512 token、全部 511 个 token 间隔，不挑段、不剪冷启动）。
+
+---
+
+## 2. 本机硬件、模型资产与已知陷阱
+
+### 硬件与工具链
+- **GPU**：1 × AMD RX 6800（Navi21，`gfx1030`，16 GiB / 15.99 GiB VRAM，512 GB/s，wave32，无 MFMA/WMMA，hipBLASLt 无 gfx1030 核）
+- **CPU**：Intel Xeon E5-2603（4 核 1.80 GHz，单 socket）
+- **ROCm**：`/opt/rocm/core-10.2`（HIP 7.17 + AMD clang 24；CMake 配置位于 `/opt/rocm/core-10.2/lib/cmake/{hip,hipblas,rocblas}`）；另装有 `/opt/rocm-7.2.4`
+- **构建与剖析**：CMake 4.2.3、Ninja 1.13.2、GCC 15.2.0、Python 3.14.4、`rocprofv3`、`rocprof-sys-run`、`amd-smi`
+
+### 目标模型
+- **权重文件**：`/home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf`（14,841,232,768 B ≈ 13.822 GiB；来源 `Heitor0408/SAGE-A1P5-DERISKED-GSQ-RCO-GGUF`）
+- **架构**：`qwen35moe`（Qwen3.6-35B-A3B → Sage-A1.5），40 层混合架构 = **10 层 Full Attention GQA**（`head_dim=256`, `kv_heads=2`，每 token `q8_0` KV 仅 544 B/行）+ **30 层 Gated-DeltaNet Linear Attention**；256 路由专家 top-8 + 1 共享专家；vocab `248320`（`bos=248044`, `eos=248046`）。
+- **量化构成**（733 张量，`strata-poly` 全部支持）：`Q8_0` 311（骨干锁定）、`F32` 301（norm/ssm/router）、`IQ3_XXS` 75、`IQ3_S` 26、`Q2_K` 15、`IQ2_S` 2、`IQ2_XS` 2、`Q5_K` 1。
+- **0 MTP 张量**：转换前已刻意剥离 `model-mtp.safetensors`（省 ~1.5 GiB）；`strata-poly` 原生无需 MTP 权重即可运行，并自带轻量草稿预测。
+- **离线 Tokenizer**：已由上游脚本从 GGUF 离线提取并校验通过（16/16 往返 0 失败），存放于 `runtime/sage-a1p5/tokenizer`（`/runtime/` 已在 `.gitignore` 中忽略，可随时重建）：
+  ```sh
+  PYTHONPATH=third_party/upstream/terminal python3 third_party/upstream/terminal/tools/strata_tokenizer.py \
+      --gguf /home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf \
+      --out runtime/sage-a1p5 --check
+  ```
+
+### 已踩过的坑（务必注意）
+1. **`/dev/kfd` 权限陷阱**：`/dev/kfd` 与 `/dev/dri/renderD128` 属 `root:render`，非特权子 shell 直接运行 GPU 二进制无法打开设备。本机必须通过 `sudo -n -u kunweiz` 启动（并显式保留 `ROCM_PATH=/opt/rocm/core-10.2`、`LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib`、`HIP_VISIBLE_DEVICES=0`），启动后检查 `/sys/class/drm/card1/device/mem_info_vram_used` 应升至 ~15 GiB（空闲基线约 102 MB）。
+2. **`CMAKE_HIP_ARCHITECTURES=gfx1030` 必填**：上游 `hip_backend.cmake` 在为空时强制默认 `gfx1100`，编出的二进制会在 RX 6800 上被运行时拒载。根 `CMakeLists.txt` 已设默认 `gfx1030` 并自动探测 ROCm CMake prefix。
+3. **`STRATA_BUILD_TESTS=OFF`**：上游测试集包含大量 `.cu` 单元，完整构建耗时极长；日常构建只编 `strata-poly` 与 `herd` 测试目标。
+4. **Dobby 补丁双文件**：`tools/patch-dobby.sh` 相对调用同目录 `tools/patch-dobby-process-map.py`，缺一不可。若需离线复用已打补丁的 Dobby 源码树，可传 `-DFETCHCONTENT_SOURCE_DIR_DOBBY=$PWD/build/_deps/dobby-src`（会跳过 `PATCH_COMMAND`）。
+5. **服务前端协议与参数**：
+   - `strata-poly --serve` 走 stdin/stdout 行协议（`GEN <max_new> <id,id,...>`），**不是** HTTP 服务器；OpenAI/Anthropic HTTP 接口由纯标准库前端 `third_party/upstream/terminal/serve/server.py` 提供（仅 `strata_tokenizer.py` 依赖已安装的 `regex` 包）。
+   - `server.py` 启动参数必须传 `--engine strata`（不是 `--engine poly`）；前端通过配置 JSON 中 `exe` 文件名 `strata-poly` 自动识别 poly 引擎。
+6. **冷启动加载耗时 ~152–155 s**：`server.py` 启动时会触发 `oomd_pacer` 清理 15 GB 文件页缓存再装载 10,240 个专家至显存，实测需要约 152–155 秒进入 `/health` 200 就绪态。等待轮询超时至少留 200 秒，**不要误判为卡死**。
+7. **`herd-probe` 的 GCC IPA 坑（已修复，勿回退）**：`features/core/probes/herd_smoke_seams.cpp` 里的 stand-in 函数必须保留 `extern "C"`、足够大的非空函数体（供 near-branch trampoline 重定位）、`std::atomic<std::size_t>` 跨边界变量，以及通过 `volatile` 函数指针调用（防止同 TU 下 GCC IPA 将常量返回值折叠掉）。
+
+---
+
+## 3. 常用命令速查
+
+### 配置、编译与验证
+```sh
+cmake -S . -B build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
+      -DCMAKE_PREFIX_PATH=/opt/rocm/core-10.2 \
+      -DSTRATA_ENABLE_HIP=ON \
+      -DSTRATA_BUILD_POLY=ON \
+      -DSTRATA_BUILD_TESTS=OFF \
+      -DHERD_BUILD_TESTS=ON
+
+cmake --build build --target herd-module-loader-test herd-registry-test herd-orphan-seam-test herd-probe -j4
+ctest --test-dir build -R herd --output-on-failure          # 应 4/4 PASS
+PYTHONDONTWRITEBYTECODE=1 python3 tools/verify_modules.py   # 应 18/18 PASS
+
+cmake --build build --target strata-poly -j4
+readelf -S build/upstream/strata-poly | grep -E 'herd_modules|herd_seams'
+HERD_SEAM_TRACE=1 ./build/upstream/strata-poly --help | head -5
+```
+
+### 服务启停与检查
+```sh
+# 后台启动（默认读取 runtime/sage-a1p5/strata-sage-a1p5.json，监听 127.0.0.1:8080）
+setsid nohup sudo -n -u kunweiz /home/kunweiz/PolyStrataHerd/scripts/serve-sage-a1p5.sh \
+    > /tmp/sage-serve.log 2>&1 < /dev/null &
+
+# 检查状态与接口
+curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8080/v1/models
+cat /sys/class/drm/card1/device/mem_info_vram_used
+tail -20 /tmp/sage-poly-engine.log
+
+# 停止服务
+pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null || true
+```
+
+---
+
+## 4. 当前交付状态与实测基线（2026-11-26）
+
+### 验证状态
+- `build/upstream/strata-poly`：`22,077,312` B，已编好且链接 `herd::core`（ELF `[12] herd_modules`、`[13] herd_seams` 均为 anchor-only）。
+- `ctest --test-dir build -R herd`：**4/4 PASS**（`herd.module_loader`、`herd.seams`、`herd.registry`、`herd.orphan_seam`）。
+- `tools/verify_modules.py`：**18/18 PASS**。
+- `git -C third_party/upstream status --porcelain`：**0 行改动**。
+- **Git 提交状态**：当前仓库在 `main` 分支尚未创建首次 commit（`.gitmodules` 与 `third_party/upstream` 已 `git add`，其余骨架文件处于 untracked 状态）；下一任动工修改前建议先完成 v1 基准 commit。
+- **当前服务状态**：已停止（RX 6800 显存已释放回空闲基线 ~102 MB，端口 `8080` 空闲）；可按第 3 节命令以 `runtime/sage-a1p5/strata-sage-a1p5.json`（`--max-context 32768 --batch 2 --kv q8_0 --vram-reserve-mib 1024`）随时重新拉起。引擎日志 `/tmp/sage-poly-engine.log`，服务端日志 `/tmp/sage-serve.log`。
+
+### RX 6800 官方零补丁实测基线（OpenAI SSE `/v1/chat/completions`，`temperature=0`，完整 511 间隔）
+
+| 引擎与配置（`--kv q8_0 --vram-reserve-mib 1024`） | 显存常驻专家 | 场景 | 解码速率 (tok/s) | 端到端有效速率 (tok/s) | 间隔均值 / p50 / p95 (ms) |
+| --- | --- | --- | ---: | ---: | --- |
+| 对照：`atomic-engine-herd` `llama-server` (`-np 1 -c 65536`) | 全层 GPU | 单请求稳态 | 63.45 | — | 15.76 / — / — |
+| `PolyStrataHerd` `--batch 1 --max-context 65536` | 10240 / 10240 (100%) | 单请求 512 tok | **84.12** | 59.01 | 11.89 / 12.83 / 17.89 |
+| `PolyStrataHerd` `--batch 2 --max-context 65536` | 10179 / 10240 (99.4%) | 单请求 512 tok | 70.62 | 61.32 | 14.16 / 13.11 / 18.36 |
+| `PolyStrataHerd` `--batch 2 --max-context 65536` | 10179 / 10240 (99.4%) | 双并发各 512 tok | **91.34**（37.18 + 54.16） | 62.46（wall 16.40s） | 双流 p50 14.83–14.84 ms |
+| `PolyStrataHerd` `--batch 2 --max-context 32768` | 10179 / 10240 (99.4%) | 单请求 512 tok | 69.77 | 60.16 | 14.33 / 13.21 / 18.10 |
+| `PolyStrataHerd` `--batch 2 --max-context 32768` | 10179 / 10240 (99.4%) | 双并发各 512 tok | **89.44**（36.09 + 53.35） | 61.04（wall 16.78s） | 双流 p50 14.81–14.83 ms |
+
+---
+
+### TurboQuant（Turbo3 V + Q8_0 K）实测基线
+
+真实 prompt（22 token B-tree 问题）512 token 输出，`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`，RX 6800：
+
+| HERD_MODULES | decode tok/s | e2e tok/s | 间隔 mean / p50 / p95 (ms) | VRAM 峰值 |
+|---|---:|---:|---|---:|
+| `none` | 74.59（74.55 / 74.69 / 74.54） | 27.82 | 13.41 / 13.77 / 18.41 | 15378 MiB，10177 专家槽 |
+| `turboquant-kv` | 69.62（69.75 / 69.56 / 69.56） | 27.02 | 14.37 / 14.90 / 18.87 | 15378 MiB，10186 专家槽 |
+
+- 交错 3 轮（`none, tq, none, tq, none, tq`）配对，组内极差 0.15 / 0.19 tok/s；逐轮 tq/none 比值 0.9356 / 0.9313 / 0.9332，**不跨 1.0**，真实开销 **-6.4% ~ -6.9%**（均值 -6.65%）。早期单次配对的 -3.5% 由组间 3.5 tok/s 漂移造成，已作废。
+- 前 8 个输出 token 两组逐位一致。
+- 512 token 下两组 VRAM 峰值相同：`vram_elastic=1` 把省下的 KV 换成了专家槽（10177 → 10186）。满 262144 的 0.85 GiB 收益为公式算术，未实测。明细见 `features/turboquant-kv/MEASUREMENTS.md`。
+- **长上下文代价**（7221 token prompt，同参数）：TTFT 4.82 → 13.44 s（prefill 1498 → 537 tok/s，慢 2.79 倍），输出前 32 个 token 两组完全一致。32-token 的 decode 采样不可靠（同一 `none` 配置两次测得 92.68 与 68.16，差 26%），不作比较；可靠指标只有 TTFT/prefill。满 262144 仍未测。
+- **双并发代价**（`--batch 2`，两条 × 512 token）：合计 76.66 → 59.86 tok/s（**-21.9%**），每流 39.55 → 30.68 tok/s；两流 TTFT 均 0.43–0.45 s。双流下 attention 同时服务两个 sequence，Turbo3 解码量翻倍，开销远大于单流的 -6.65%。每流数字按到达顺序近似归属，合计与 wall 精确。瓦片版复测（10:22 二进制）：合计 74.76 → 61.84 tok/s（-17.3%），每流 38.5 → 31.7 tok/s，双并发开销收窄 4.6 个百分点，但单流退步 2.1%，净收益不成立。
+- **长 prefill 的真因已定位；瓦片化实测无收益**：把 `attention_chunk_kernel` 的每 key 一次块级 barrier 改成 4-key 瓦片（32-lane shuffle 归约，acc 保持逐 key 原浮点顺序）后，7221-token TTFT 13.44 → 13.40 s（噪声内），说明 barrier 不是瓶颈。该瓦片化在 10:22 重新落地并编译（`attention.hip:323` `key_base += 4`、`:184` `split_target = 512`）：复测 7221-token TTFT 13.96 s（无收益），512 单流 68.15 / 68.14 vs `none` 74.61 / 72.79（比瓦片前的 69.6 退步约 2.1%），前 8 与 32 个 token 均与 `none` 逐位一致。结论：**无收益，已回滚**——`attention.hip` 恢复原 key 循环与 `split_target = 256`，`strata-poly` md5 `5395055cc865bf30b34f0e7f1127ddd9` 与重构前逐位相同；负结果与数字保留在 `MEASUREMENTS.md`。路径事实：`kv_ring()` 为假时长 prefill 走 `attend()`，其 `resident_fused_split` 承担全部 attention；`attention_chunk_kernel` 不在热点里，改它的 barrier 注定无效。决定性对照（同一 binary、只换 V 行格式）：`none` TTFT 4.82 s / 96.96 tok/s；`turboquant-kv` + Q8 V（`HERD_TURBOQUANT_DIAG_Q8=1`）11.46 s / 83.11；Turbo3 V 13.40 s / 79.04。**unpack 只占额外开销 1.94 s（23%）**；同一 Q8 行格式下仍比上游原生 attention 慢 2.38×，但 profiler 显示差额不在 `attention_chunk_kernel`（长 prefill 不执行它），而在 `resident_fused_split` 的 dispatch 粒度。`rocprofv3` 已定案（2000-token prompt，GPU 总 1.702 s / 16709 dispatch）：`resident_fused_split` **47.5%**（n=5030）、`resident_fused_merge` 1.4%（n=5030）、上游 MoE `i8m_*` 合计约 34%、`gdn_state_reg` 6.5%；`attention_chunk_kernel` **不在前 14**——长 prefill 根本不走它，所以改它的 barrier 注定无效。5030 ≈ 2000 token / `chunk_`(4) × 10 层：每次 `attend` 只摊 4 个 token，固定开销无法摊销。**唯一杠杆是提高 `chunk_`**，但它被 `score_ = chunk_ × n_head × max_context × 4 B` 约束（上游 `kScoreFloats = 16 Mi` floats）；`chunk_` 4→8 需 67→134 MB，当前 VRAM 余量约 991 MiB，可行，但必须先确认 morph 的 `alloc_caches` 是否分配 `score_`（它替换了上游 `qwen35.cpp:280-285`）。
+- **成本模型**（推导见 `MEASUREMENTS.md`）：Turbo3 与 Q8 的 V 解码次数同阶（均为 `heads·n·dim`，理论下界 `kv_heads·n·dim`，两者同超 `heads/kv_heads` 倍），差异只在单元素成本（ALU 1.5–1.7× / 字节 0.39×）；长上下文 decode 的 32-token 采样不可比，只有 TTFT 可比。
+- **测量禁忌**：prompt 不能用任意 token id。`100,200,300,400` 使模型退化、路由塌缩，测出 179 vs 119 tok/s 的虚高（差 2.5 倍）。必须用 tokenizer 编码真实文本。
+
+### 262144 生产配置
+
+`runtime/sage-a1p5/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`。
+`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES=turboquant-kv`，即直接启动就是 262144 + TurboQuant 形态；回到零补丁基线设 `HERD_MODULES=none`。
+
+## 5. 下一阶段优化切入点（v2+ 功能包路线，均须不改上游）
+
+v1 已证明底子可行且中英文输出连贯。基于上述实测数据，下一任优先排查与落地以下单卡优化（按性价比排序）：
+
+1. **消除 `--batch 2` 的 61 个专家溢出（10179 → 10240）**：
+   - `--batch 1` 100% 专家常驻显存时单流达 **84.12 tok/s**；`--batch 2` 在 `--vram-reserve-mib 1024` 下仅溢出 61/10240（0.6%）专家就令单流跌至 ~70 tok/s。先评估显存余量、KV 池与专家预算（`--vram-reserve-mib` / `--expert-gpu-reserve-mib`），必要时用 feature module 精细化显存分配策略。
+2. **定位并压低双并发下的 TTFT 串行毛刺（2.5s / 7.0s）**：
+   - 双并发实测稳态解码 p50 间隔仅 **14.8 ms/流**（理论双流稳态合集 ~135 tok/s），但整段端到端吞吐被长达 2.5 s 与 7.0 s 的 TTFT 拉低至 62.46 tok/s（日志见双并发启动阶段多次 2 秒级 prefill/切槽开销）。先剖析 `engine/src/poly/main.cpp` 的 `BGEN`/`BCO` 调度与图捕获逻辑，再决定是配置/协议驱动优化还是 L2 seam。
+3. **用 `rocprofv3` 拿到 `strata-poly` 在 gfx1030 上的真实 GPU Kernel 账本**：
+   - 1.42 GB/tok 理论带宽下界（RX 6800 512 GB/s）约 2.78 ms/tok；当前 84.12 tok/s 对应 11.89 ms/tok。用 `sudo -n -u kunweiz ... rocprofv3 --kernel-trace --stats` 拆清 Gated-DeltaNet（无 MMA）、MoE 路由专家、`output.weight` Q8_0、草稿核对与图调度各自占比，锁定最大热路径后再立项对应的 `features/<name>/` 模块。
+4. **任何新功能模块接入流程**：
+   - 新建 `features/<name>/CMakeLists.txt` 调用 `herd_declare_feature(...)`，并在 `features/CMakeLists.txt` 按依赖顺序注册；
+   - 同步更新 `tools/verify_modules.py` 的选择器断言（从空集扩展为覆盖新模块）；
+   - 交付必须附带：关闭模块时的逐位一致对比、开启模块时的数值精度验收（KL + top1）、以及 512 tok × 511 间隔的 A/B 实测。
+
+### DFlash2 草稿（Q4_K_M）现状
+
+草稿模型 `/home/kunweiz/models/dflash2-qwen36-35b-a3b/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf`（architecture=dflash，6 层，file_type 15），词表与 Sage 的 248320 条逐字节相同，loader 14 项几何断言全过。
+
+- 接线：`features/dflash2` 已挂载到 `strata-poly`；`HERD_MODULES=dflash2` 安装 7 条 seam；仅当 `HERD_DFLASH2_CHECKPOINT` 非空才 armed，armed 要求 `--batch 0 --no-graphs`，未 armed 时零行为改变。补丁点：`Engine::eval`、`Engine::window`、`Engine::keep`、`Engine::read`、`Qwen35::layer_tail`、`SuffixDrafter::propose/reset`；捕获环按绝对 position 打标签，容量 2048 行 × 8 层 × 2048 float。
+- 正确性：真实 Sage + 真实草稿、32 token、`temperature=0` 语义，开启/关闭输出 `cmp` 字节一致；接受率 proposed=27 accepted=18 = 66.7%。
+- 速度：同一提示 32 token，关闭 77.42–77.48 tok/s，开启 46.69 tok/s（早期版本 19.38）。草稿 33.8 ms/轮（forward 16.0、logits 6.1、projection 5.5、sort 5.1），每轮 2.46 token，盈亏平衡需 ≤18.8 ms/轮，当前仍慢约 1.8 倍。**尚不可作为生产加速启用。**
+- 负结果：GPU selector 因每候选同步比 CPU 慢（29.66 vs 41.81 tok/s），需显式 `HERD_DFLASH2_SELECTOR=gpu` 才启用；workspace 复用对短样本无改善。
+- 未完成：草稿 KV 增量缓存、图模式捕获、`--batch 2` 双并发、512 token 与双并发的正式验收、KL/top1 独立对照。详见 `features/dflash2/VERIFICATION.md`。

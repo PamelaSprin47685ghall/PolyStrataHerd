@@ -1,0 +1,453 @@
+#include "attention_gpu.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+
+namespace herd::turbo3 {
+namespace {
+
+// Atomic Engine fa190d7: packed signs for its 128-element rotation.
+__device__ __constant__ unsigned sign1[4] = {
+    0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u
+};
+__device__ __constant__ unsigned sign2[4] = {
+    0x16ACEE90u, 0x3F628FDCu, 0xB7A5357Au, 0xBEA56562u
+};
+// Atomic Engine fa190d7 Turbo3 centroid table.
+__device__ __constant__ float centroids[8] = {
+    -0.190207f, -0.118786f, -0.066822f, -0.021663f,
+     0.021663f,  0.066822f,  0.118786f,  0.190207f
+};
+
+__device__ __forceinline__ float signed_value(float x, const unsigned* signs, int i) {
+    return ((signs[i >> 5] >> (i & 31)) & 1u) ? -x : x;
+}
+
+__device__ __forceinline__ float unpack(const unsigned char* block, int i) {
+    // Every block starts on a two-byte boundary, even for successive rows.
+    const float norm = __half2float(*reinterpret_cast<const __half*>(block));
+    const unsigned index = ((block[2 + i / 4] >> (2 * (i % 4))) & 3u) |
+                           (((block[34 + i / 8] >> (i % 8)) & 1u) << 2);
+    return norm * centroids[index];
+}
+
+// All 128 threads participate, and data contains a single 128-element group.
+__device__ void hadamard(float* data, int lane) {
+    for (int step = 1; step < 128; step <<= 1) {
+        const float a = data[lane];
+        const float b = data[lane ^ step];
+        __syncthreads();
+        data[lane] = (lane & step) ? b - a : a + b;
+        __syncthreads();
+    }
+}
+
+// A device position may be outside the cache, including near INT64 limits.
+__device__ __forceinline__ int64_t visible_keys(int64_t pos, int64_t delta, int capacity) {
+    return pos >= int64_t(capacity) - delta ? capacity :
+           pos <= -delta ? 0 : pos + delta;
+}
+
+// Resident Q8-key path: 32 logical score lanes match Qwen35's per8 path.
+__global__ void resident_scores(const float* query, const unsigned char* keys, float* score,
+                                int heads, int kv_heads, int64_t pos, bool whole,
+                                const long long* at, int max_keys, int stride, int first,
+                                int total, int key_launch, float scale) {
+    const int lane = threadIdx.x % 32;
+    const int64_t key = int64_t(blockIdx.x) * 8 + threadIdx.x / 32;
+    const int head = blockIdx.y, row = blockIdx.z;
+    const int64_t base_pos = at ? *at : pos;
+    const int64_t end = visible_keys(base_pos, whole ? int64_t(total) : int64_t(first) + row + 1,
+                                     at ? max_keys : key_launch);
+    if (key >= key_launch || key >= end) return;
+    const int kh = head / (heads / kv_heads);
+    const int64_t width = int64_t(kv_heads) * 256;
+    const unsigned char* kr = keys + int64_t(key) * (width + width / 16);
+    const int8_t* codes = reinterpret_cast<const int8_t*>(kr) + int64_t(kh) * 256;
+    const __half* scales = reinterpret_cast<const __half*>(kr + width) + int64_t(kh) * 8;
+    const float* q = query + (int64_t(first + row) * heads + head) * 256;
+    float v = 0.0f;
+    for (int step = 0; step < 2; ++step) {
+        const int j = step * 128 + lane * 4;
+        const float d = __half2float(scales[j / 32]);
+        for (int i = 0; i < 4; ++i) {
+            const float x = float(codes[j + i]) * d;
+            v += q[j + i] * x;
+        }
+    }
+    for (int off = 16; off; off >>= 1) v += __shfl_xor(v, off, 32);
+    if (!lane) score[(int64_t(row) * heads + head) * stride + key] = v * scale;
+}
+
+__global__ void resident_softmax(float* score, int heads, int64_t pos,
+                                 bool whole, const long long* at, int max_keys,
+                                 int stride, int first, int total) {
+    __shared__ float part[8];
+    const int tid = threadIdx.x, head = blockIdx.x, row = blockIdx.y;
+    const int64_t p = at ? *at : pos;
+    const int64_t n = visible_keys(p, whole ? int64_t(total) : int64_t(first) + row + 1,
+                                   at ? max_keys : stride);
+    float* weights = score + (int64_t(row) * heads + head) * stride;
+    float mx = -INFINITY;
+    for (int64_t j = tid; j < n; j += 256) mx = fmaxf(mx, weights[j]);
+    for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+    if ((tid & 31) == 0) part[tid / 32] = mx;
+    __syncthreads();
+    mx = part[0];
+    for (int k = 1; k < 8; ++k) mx = fmaxf(mx, part[k]);
+    __syncthreads();
+    float sum = 0.0f;
+    for (int64_t j = tid; j < n; j += 256) {
+        weights[j] = mx == -INFINITY ? 0.0f : expf(weights[j] - mx);
+        sum += weights[j];
+    }
+    for (int off = 16; off; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if ((tid & 31) == 0) part[tid / 32] = sum;
+    __syncthreads();
+    sum = 0.0f;
+    for (int k = 0; k < 8; ++k) sum += part[k];
+    __syncthreads();
+    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (int64_t j = tid; j < n; j += 256) weights[j] *= inv;
+}
+
+// Turbo3 values remain in the rotated domain while accumulating; linearity
+// moves the inverse transform out of the key loop. Q8 diagnostic values stay
+// in their original basis.
+__global__ void resident_values(const unsigned char* values, const float* score, float* output,
+                                int heads, int kv_heads, int64_t pos, bool whole,
+                                const long long* at, int max_keys, int stride,
+                                int first, int total, bool q8_values) {
+    const int tid = threadIdx.x, lane = tid % 32, share = tid / 32;
+    const int head = blockIdx.x, row = blockIdx.y, group = blockIdx.z;
+    const int kh = head / (heads / kv_heads);
+    const int64_t width = int64_t(kv_heads) * 256;
+    const int64_t p = at ? *at : pos;
+    const int64_t n = visible_keys(p, whole ? int64_t(total) : int64_t(first) + row + 1,
+                                   at ? max_keys : stride);
+    const float* weights = score + (int64_t(row) * heads + head) * stride;
+    __shared__ float partial[32][128];
+    float sums[4] = {};
+    for (int64_t k = share; k < n; k += 32) {
+        for (int j = 0; j < 4; ++j) {
+            const int d = lane + j * 32;
+            float x;
+            if (q8_values) {
+                const unsigned char* vr = values + k * (width + width / 16);
+                const int8_t* codes = reinterpret_cast<const int8_t*>(vr) + int64_t(kh) * 256;
+                const __half* scales = reinterpret_cast<const __half*>(vr + width) + int64_t(kh) * 8;
+                x = float(codes[group * 128 + d]) * __half2float(scales[group * 4 + d / 32]);
+            } else {
+                const unsigned char* block = values + (k * kv_heads + kh) * 100 + group * 50;
+                x = unpack(block, d);
+            }
+            sums[j] += weights[k] * x;
+        }
+    }
+    for (int j = 0; j < 4; ++j) partial[share][lane + j * 32] = sums[j];
+    __syncthreads();
+    if (tid < 128) {
+        float sum = partial[0][tid];
+        for (int s = 1; s < 32; ++s) sum += partial[s][tid];
+        partial[0][tid] = q8_values ? sum : signed_value(sum, sign2, tid);
+    }
+    __syncthreads();
+    if (!q8_values) {
+        for (int step = 1; step < 128; step <<= 1) {
+            float a = 0.0f, b = 0.0f;
+            if (tid < 128) { a = partial[0][tid]; b = partial[0][tid ^ step]; }
+            __syncthreads();
+            if (tid < 128) partial[0][tid] = (tid & step) ? b - a : a + b;
+            __syncthreads();
+        }
+    }
+    if (tid < 128) {
+        float sum = partial[0][tid];
+        if (!q8_values) sum = signed_value(sum * 0.08838834764831845f, sign1, tid);
+        output[(int64_t(first + row) * heads + head) * 256 + group * 128 + tid] = sum;
+    }
+}
+
+// Each 256-thread block owns one query/head and one contiguous key split.
+// Eight 32-lane groups score eight keys concurrently; the block then updates
+// a stable online softmax and 256 rotated-domain value accumulators together.
+// A workspace record is [maximum, sum, 256 unnormalized value sums].
+constexpr int split_record = 258;
+constexpr int split_target = 256;
+
+__global__ void resident_fused_split(const float* query, const unsigned char* keys,
+                                     const unsigned char* values, float* workspace,
+                                     int heads, int kv_heads, int64_t pos, bool whole,
+                                     const long long* at, int stride,
+                                     int first, int total, int key_launch,
+                                     int split_width, float scale) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
+    const int split = blockIdx.x, head = blockIdx.y, row = blockIdx.z;
+    const int kh = head / (heads / kv_heads);
+    const int64_t width = int64_t(kv_heads) * 256;
+    const int64_t p = at ? *at : pos;
+    const int64_t delta = whole ? total : first + int64_t(row) + 1;
+    const int64_t n = visible_keys(p, delta, key_launch);
+    const int64_t begin = int64_t(split) * split_width;
+    const int64_t end = begin + split_width < n ? begin + split_width : n;
+    const float* q = query + (int64_t(first + row) * heads + head) * 256;
+    __shared__ float scores[8], weights[8], old_weight, running_max, denominator;
+    if (tid == 0) { running_max = -INFINITY; denominator = 0.0f; }
+    float acc = 0.0f;
+    for (int64_t base = begin; base < end; base += 8) {
+        const int64_t key = base + warp;
+        float dot = 0.0f;
+        if (key < end) {
+            const unsigned char* kr = keys + key * (width + width / 16);
+            const int8_t* codes = reinterpret_cast<const int8_t*>(kr) + int64_t(kh) * 256;
+            const __half* scales = reinterpret_cast<const __half*>(kr + width) + int64_t(kh) * 8;
+            for (int j = lane; j < 256; j += 32)
+                dot += q[j] * float(codes[j]) * __half2float(scales[j / 32]);
+            for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
+        }
+        if (lane == 0) scores[warp] = key < end ? dot * scale : -INFINITY;
+        __syncthreads();
+        if (tid == 0) {
+            float mx = running_max;
+            for (int i = 0; i < 8; ++i) mx = fmaxf(mx, scores[i]);
+            old_weight = running_max == -INFINITY ? 0.0f : expf(running_max - mx);
+            float sum = denominator * old_weight;
+            for (int i = 0; i < 8; ++i) {
+                weights[i] = scores[i] == -INFINITY ? 0.0f : expf(scores[i] - mx);
+                sum += weights[i];
+            }
+            running_max = mx;
+            denominator = sum;
+        }
+        __syncthreads();
+        acc *= old_weight;
+        for (int i = 0; i < 8 && base + i < end; ++i) {
+            const unsigned char* block = values + ((base + i) * kv_heads + kh) * 100 + (tid / 128) * 50;
+            acc += weights[i] * unpack(block, tid & 127);
+        }
+        // Protect weights and scores before the next batch overwrites them.
+        __syncthreads();
+    }
+    float* record = workspace + (int64_t(row) * heads + head) * stride + int64_t(split) * split_record;
+    if (tid == 0) { record[0] = running_max; record[1] = denominator; }
+    record[2 + tid] = acc;
+}
+
+// Merge split softmax states with the log-sum-exp identity, then perform one
+// inverse WHT per 128-value group, not one transform per key or split.
+__global__ void resident_fused_merge(const float* workspace, float* output,
+                                     int heads, int stride, int first, int splits) {
+    const int tid = threadIdx.x, head = blockIdx.x, row = blockIdx.y;
+    const float* records = workspace + (int64_t(row) * heads + head) * stride;
+    __shared__ float mx, denom, rotated[256];
+    if (tid == 0) {
+        float m = -INFINITY;
+        for (int s = 0; s < splits; ++s) m = fmaxf(m, records[int64_t(s) * split_record]);
+        float sum = 0.0f;
+        for (int s = 0; s < splits; ++s) {
+            const float* r = records + int64_t(s) * split_record;
+            if (r[1] > 0.0f) sum += r[1] * expf(r[0] - m);
+        }
+        mx = m; denom = sum;
+    }
+    __syncthreads();
+    float sum = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float* r = records + int64_t(s) * split_record;
+        if (r[1] > 0.0f) sum += r[2 + tid] * expf(r[0] - mx);
+    }
+    rotated[tid] = signed_value(sum, sign2, tid & 127);
+    __syncthreads();
+    for (int step = 1; step < 128; step <<= 1) {
+        const float a = rotated[tid], b = rotated[tid ^ step];
+        __syncthreads();
+        rotated[tid] = (tid & step) ? b - a : a + b;
+        __syncthreads();
+    }
+    output[(int64_t(first + row) * heads + head) * 256 + tid] = denom > 0.0f
+        ? signed_value(rotated[tid] * (0.08838834764831845f / denom), sign1, tid & 127)
+        : 0.0f;
+}
+
+__global__ void attention_chunk_kernel(const float* query, const unsigned char* keys,
+                                       const unsigned char* values, float* output,
+                                       float* ml, int dim, int heads, int kv_heads,
+                                       int64_t pos, int tokens, bool whole,
+                                       int64_t key_first, int key_count,
+                                       bool first, bool last, float scale, bool q8_values) {
+    const int lane = threadIdx.x;
+    const int head = blockIdx.x;
+    const int row = blockIdx.y;
+    const int groups = dim / 128;
+    const int kv_head = head / (heads / kv_heads);
+    const int64_t state = static_cast<int64_t>(row) * heads + head;
+    const int64_t base = state * dim;
+    const int64_t limit = pos + (whole ? tokens - 1 : row);
+    const int64_t distance = limit >= key_first ? limit - key_first : -1;
+    const int64_t visible = distance < 0 ? 0 :
+                            distance >= key_count ? key_count : distance + 1;
+
+    extern __shared__ float shared[];
+    float* q = shared;
+    float* acc = q + dim;
+    float* scratch = acc + dim;
+    for (int g = 0; g < groups; ++g) {
+        const int j = g * 128 + lane;
+        q[j] = query[base + j];
+        acc[j] = first ? 0.0f : output[base + j];
+    }
+    __syncthreads();
+
+    float running_max = first ? -INFINITY : ml[state * 2];
+    float denominator = first ? 0.0f : ml[state * 2 + 1];
+    for (int64_t key = 0; key < visible; ++key) {
+        const int64_t block_base = (key * kv_heads + kv_head) * groups * 50;
+        const int64_t width = int64_t(kv_heads) * dim;
+        const unsigned char* key_row = keys + key * (width + width / 16);
+        const int8_t* codes = reinterpret_cast<const int8_t*>(key_row) + int64_t(kv_head) * dim;
+        const __half* scales = reinterpret_cast<const __half*>(key_row + width) + int64_t(kv_head) * (dim / 32);
+        float dot = 0.0f;
+        for (int g = 0; g < groups; ++g) {
+            const int j = g * 128 + lane;
+            dot += q[j] * static_cast<float>(codes[j]) * __half2float(scales[j / 32]);
+        }
+        scratch[lane] = dot;
+        __syncthreads();
+        for (int stride = 64; stride > 0; stride >>= 1) {
+            if (lane < stride) scratch[lane] += scratch[lane + stride];
+            __syncthreads();
+        }
+        const float score = scratch[0] * scale;
+        const float next_max = fmaxf(running_max, score);
+        const float old_weight = expf(running_max - next_max);
+        const float new_weight = expf(score - next_max);
+        denominator = denominator * old_weight + new_weight;
+        running_max = next_max;
+        for (int g = 0; g < groups; ++g) {
+            const int j = g * 128 + lane;
+            float value;
+            if (q8_values) {
+                const unsigned char* value_row = values + key * (width + width / 16);
+                const int8_t* value_codes = reinterpret_cast<const int8_t*>(value_row) + int64_t(kv_head) * dim;
+                const __half* value_scales = reinterpret_cast<const __half*>(value_row + width) + int64_t(kv_head) * (dim / 32);
+                value = float(value_codes[j]) * __half2float(value_scales[j / 32]);
+            } else {
+                value = unpack(values + block_base + g * 50, lane);
+            }
+            acc[j] = acc[j] * old_weight + value * new_weight;
+        }
+        __syncthreads();
+    }
+    if (lane == 0) {
+        ml[state * 2] = running_max;
+        ml[state * 2 + 1] = denominator;
+    }
+    for (int g = 0; g < groups; ++g) {
+        const int j = g * 128 + lane;
+        if (last && q8_values) {
+            output[base + j] = denominator > 0.0f ? acc[j] / denominator : 0.0f;
+        } else if (last) {
+            acc[j] = signed_value(acc[j], sign2, lane);
+            __syncthreads();
+            hadamard(acc + g * 128, lane);
+            output[base + j] = denominator > 0.0f
+                ? signed_value(acc[j] * (0.08838834764831845f / denominator), sign1, lane)
+                : 0.0f;
+            __syncthreads();
+        } else {
+            output[base + j] = acc[j];
+        }
+    }
+}
+
+}  // namespace
+
+void attend(const float* query, const void* keys, const void* values,
+            float* output, int dim, int heads, int kv_heads, int64_t pos,
+            int tokens, bool whole, const long long* at, int max_keys,
+            float scale, void* stream, bool q8_values, float* score, int chunk, int score_stride) {
+#if !defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
+    if (q8_values) { std::fprintf(stderr, "Q8 values require a diagnostic build\n"); std::abort(); }
+#endif
+    if (!query || !keys || !values || !output || !score || tokens <= 0 || chunk <= 0 || score_stride <= 0 ||
+        heads <= 0 || kv_heads <= 0 || dim != 256 || heads % kv_heads != 0 ||
+        (at && (max_keys <= 0 || max_keys > score_stride)) ||
+        (!at && (pos < 0 || pos > int64_t(score_stride) - tokens))) {
+        std::fprintf(stderr, "herd::turbo3::attend: unsupported shape or invalid arguments (requires dim=256)\n");
+        std::abort();
+    }
+    const int key_launch = at ? max_keys : int(pos + tokens);
+    const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    for (int first = 0; first < tokens;) {
+        const int count = std::min(chunk, tokens - first);
+        // Records are private to each query/head and must fit its score row.
+        // Very short caches, or rows without space for two records, retain the
+        // existing three-kernel path (also used for Q8 diagnostic values).
+        const int splits = std::min(score_stride / split_record,
+                                    int((int64_t(key_launch) + split_target - 1) / split_target));
+        if (!q8_values && key_launch >= 512 && splits >= 2) {
+            const int split_width = int((int64_t(key_launch) + splits - 1) / splits);
+            hipLaunchKernelGGL(resident_fused_split, dim3(splits, heads, count), dim3(256), 0, s,
+                               query, static_cast<const unsigned char*>(keys),
+                               static_cast<const unsigned char*>(values), score, heads, kv_heads,
+                               pos, whole, at, score_stride, first, tokens, key_launch,
+                               split_width, scale);
+            hipLaunchKernelGGL(resident_fused_merge, dim3(heads, count), dim3(256), 0, s,
+                               score, output, heads, score_stride, first, splits);
+        } else {
+            hipLaunchKernelGGL(resident_scores, dim3((int64_t(key_launch) + 7) / 8, heads, count), dim3(256), 0, s,
+                               query, static_cast<const unsigned char*>(keys), score, heads, kv_heads,
+                               pos, whole, at, max_keys, score_stride, first, tokens, key_launch, scale);
+            hipLaunchKernelGGL(resident_softmax, dim3(heads, count), dim3(256), 0, s,
+                               score, heads, pos, whole, at, max_keys, score_stride, first, tokens);
+            hipLaunchKernelGGL(resident_values, dim3(heads, count, 2), dim3(1024), 0, s,
+                               static_cast<const unsigned char*>(values), score, output, heads, kv_heads,
+                               pos, whole, at, max_keys, score_stride, first, tokens, q8_values);
+        }
+        const hipError_t error = hipGetLastError();
+        if (error != hipSuccess) {
+            std::fprintf(stderr, "herd::turbo3::attend: HIP launch failed: %s\n", hipGetErrorString(error));
+            std::abort();
+        }
+        first += count;
+    }
+}
+
+void attend_chunk(const float* q, const void* k, const void* v, float* out,
+                  float* ml, int dim, int heads, int kv_heads, int64_t pos,
+                  int tokens, bool whole, int64_t key_first, int key_count,
+                  bool first, bool last, float scale, void* stream, bool q8_values) {
+#if !defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
+    if (q8_values) { std::fprintf(stderr, "Q8 values require a diagnostic build\n"); std::abort(); }
+#endif
+    if (!q || !out || !ml || (key_count > 0 && (!k || !v)) ||
+        tokens <= 0 || heads <= 0 || kv_heads <= 0 || dim <= 0 ||
+        dim % 128 != 0 || heads % kv_heads != 0 || key_count < 0 ||
+        key_first < 0 || pos < 0 ||
+        pos > std::numeric_limits<int64_t>::max() - (tokens - 1) ||
+        key_first > std::numeric_limits<int64_t>::max() - key_count) {
+        std::fprintf(stderr, "herd::turbo3::attend_chunk: invalid arguments\n");
+        std::abort();
+    }
+    const size_t shared_bytes = (static_cast<size_t>(dim) * 2 + 128) * sizeof(float);
+    hipLaunchKernelGGL(attention_chunk_kernel, dim3(heads, tokens), dim3(128),
+                       shared_bytes, reinterpret_cast<hipStream_t>(stream), q,
+                       static_cast<const unsigned char*>(k),
+                       static_cast<const unsigned char*>(v), out, ml, dim, heads,
+                       kv_heads, pos, tokens, whole, key_first, key_count,
+                       first, last, scale, q8_values);
+    const hipError_t error = hipGetLastError();
+    if (error != hipSuccess) {
+        std::fprintf(stderr, "herd::turbo3::attend_chunk: HIP launch failed: %s\n",
+                     hipGetErrorString(error));
+        std::abort();
+    }
+}
+
+}  // namespace herd::turbo3
