@@ -375,7 +375,7 @@ rocprofv3 --pmc SQ_WAVES SQ_INSTS_VALU SQ_INSTS_SALU SQ_INSTS_LDS SQ_INSTS_VMEM 
 
 - dispatch 数两轮均为 650，wave 数相同 ⇒ grid 未变，只是每 wave 的工作变少。
 - \`GRBM_GUI_ACTIVE\` 降到 **0.647×**，与 rocprof 下的 prefill 3145 → 3006 ms 方向一致（真实无 instrument 的降幅更大：3145 → 1670 ms）。
-- **\`SQ_INSTS_VALU\` 与 \`SQ_INSTS_SALU\` 在复采 pass 里为 0**，属 \`--replay-mode kernel\` 多组计数器丢失（\`SQ_INSTS_LDS\` 与 \`GRBM_GUI_ACTIVE\` 有值），因此**不能**把它读作「VALU/SALU 归零」；这两项需换单组 PMC 或 application replay 重采。
+- 多组复采里 \`SQ_INSTS_VALU\` 与 \`SQ_INSTS_SALU\` 为 0，属 \`--replay-mode kernel\` 的计数器组丢失，**不能**读作「归零」。改用单组 PMC 重采（\`--pmc SQ_INSTS_VALU SQ_INSTS_SALU\`）后拿到：**\`SQ_INSTS_SALU\` 43,700,057,638 → 2,407,567,831（0.055×，降 18 倍）**；\`SQ_INSTS_VALU\` 在该版本仍为 0（该计数器采不到，原因未定），\`SQ_WAVES\` 亦为 0。SALU 降 18× 与 \`GRBM_GUI_ACTIVE\` 0.647×、真实 prefill 3145 → 1670 ms 三者方向一致：修复主要削掉了标量地址/索引开销（\`scales[t]\` 与 \`stage[warp][j]\` 的 64-bit 寻址由每 head 重复改为每批一次）。
 - \`SQ_INSTS_LDS\` 反而 +8%：说明编译器原本已把 \`stage[warp][j]\` 的读提升到 head 循环外（LDS 本来就不是每 head 重复 8 次），本轮真正的收益来自 \`__half2float(scales[t])\` 由每 head 8 次降为每批 8 次（VALU），以及由此缩短的依赖链。这一条修正了「LDS 读 8→1」的原假设。
 
 - 512-token 单流 decode（判据 c）：\`none\` 75.1 tok/s、\`turboquant-kv\` 157.3 tok/s，前 8 token 一致。**tq 这一格不可比**：22-token prompt + GEN 512 会复现已记录的 Turbo3 输出退化 + 上游 copy 预测（与 /tq-split-gate 的运行同因），157.3 tok/s 是退化文本上的草稿全中，不是 decode 速率。结构性依据更强：decode 走 \`tokens == 1\` 的三 kernel 路径（\`resident_scores\`/\`resident_softmax\`/\`resident_values\`），本轮只改 \`resident_fused_split\`（\`tokens >= 2\`），故 decode 不受影响。
