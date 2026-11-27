@@ -160,7 +160,7 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 - PMC（rocprofv3，2000-token、\`--max-context 32768\`、650 dispatch）：VALU per wave-cycle **0.018**、SALU/VALU **0.581**、LDS/VALU 0.150、VMEM/VALU ≈0；VGPR 48 / LDS 9,216 B ⇒ 不是 occupancy、不是 LDS 带宽、不是 global 带宽，是**依赖停顿 + SALU 过重**。
 - 修复：score 段把每批 key 的 8 个 K 值与 8 个 scales 读进 \`kreg[8]/sreg[8]\`，8 个 head 复用；乘加顺序与 shfl 树不变 ⇒ 逐位等价。LDS 读与 \`__half2float\` 各降 8×。
 - 实测：2000-token（32768 档）3145 → **1670 ms** vs none 1449（2.170× → **1.152×**）；7221-token（262144 档）12076 → **9278 ms** vs none 4714（2.495× → **1.968×**）。两档 8 token 均逐位一致；ctest 2/2；md5 \`30e49ed0\`。
-- 剩余：262144 档未达 1.5×，差额来自 \`score_\` 64 MiB 的缓存行为；下一步 \`chunk_\` 4→8/16。
+- ~~剩余：262144 档未达 1.5×，差额来自 \`score_\` 64 MiB 的缓存行为；下一步 \`chunk_\` 4→8/16。~~ **已更正并修复（2026-11-27）**：真正变量是 \`chunk_\` 随 \`max_context\` 反比缩小（\`seams.cpp:84\` 的 \`16<<20\` 预算：32768→32、262144→4；同一 2000-token prompt 的 dispatch 数 650 vs 5030）。预算提到 \`128<<20\` floats（\`score_\` 512 MiB）后 262144 下 \`chunk_\`=32：7221-token prefill **1.968× → 1.521×**（9278 → 7181 ms；none 4721 ms），32768 档 1.152× → 1.124×，8 token 逐位一致，\`ctest\` 2/2，md5 \`0b8b23ab\`。判据 ≤1.5× 差 0.02；\`score_\` 512 MiB 对专家槽的代价见 MEASUREMENTS「chunk_ 预算的代价与满载验收」。
 
 ### 3-bit prefill 慢 2.5× 的归因（2026-11-27，双配置 kernel 账本）
 
@@ -169,7 +169,7 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 - attention：`none` = `attn_softmax_block_kernel` 51.8 ms + `Cijk_Alik_Bljk_HSS` 510.9 ms + `Cijk_Ailk_Bljk_HSS` 264.6 ms = **827.3 ms**；`turboquant-kv` = `resident_fused_split` 5,026.4 ms + `resident_fused_merge` 83.5 ms = **5,109.9 ms**。
 - 非 attention 的其余 kernel 逐一对应、差 <1%（如 `i8m_kernel<8,8>` 924.9 vs 930.1 ms，n 均为 2170）。GPU 总差 4.270 s vs attention 差 4.283 s ⇒ **100% 的额外时间在 attention**；dispatch 固定开销只占 ~3 ms。
 - 每 MAC：`none` 3.1 ps vs 3-bit 19.1 ps（**6.18×**）。机制：`none` 的 prefill 读 prepared fp16 K 并走 Tensile GEMM；3-bit 在同一内循环里做标量解包（int8→float、3-bit 索引→查表→符号→norm）再 FMA。
-- `max_context` 耦合：32768 时 prefill 1.816×，262144 时 2.495–2.521×；差额来自 `score_` 缓冲 8 MiB vs 64 MiB 的缓存行为，不是 attention 计算量。做优化必须同时验证这两个档。
+- \`max_context\` 耦合：32768 时 prefill 1.816×，262144 时 2.495–2.521×。当时归因为 \`score_\` 缓冲 8 vs 64 MiB 的缓存行为，**该归因已被证伪**（见上一条修复）。做优化必须同时验证这两个档。
 - 优化候选（未实施）：(1) prefill 前把 V/K 预解包成 fp16 临时缓冲（每层 7221 token 7.4 MiB、262144 时 2.68 GiB 按层复用），attention 只读 fp16，理论可把 5.11 s 拉回接近 0.83 s；(2) `chunk_` 4→8/16（dispatch 与 shared 复用，受 `score_` 64→128 MiB 约束）；(3) 旧 per-head kernel 对照；(4) K/V 解包分 warp。
 - 明细与两份账本见 `features/turboquant-kv/MEASUREMENTS.md`「3-bit prefill 归因」。
 

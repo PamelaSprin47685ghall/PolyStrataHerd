@@ -410,6 +410,37 @@ rocprofv3 --pmc SQ_WAVES SQ_INSTS_VALU SQ_INSTS_SALU SQ_INSTS_LDS SQ_INSTS_VMEM 
 
 下一步（未实施）：(i) 寄存器阻塞的 QK/PV 微内核（每 warp 载入 8 key × 4 dim 到寄存器、做 32 次 FMA，减少 shared 读与依赖停顿）；(ii) 把 prefill 的 K/V 解包成 fp16 后复用上游 Tensile GEMM —— 需要绕过 turboquant 的 KV 布局，工程量最大但能拿到 `none` 的 0.83 s attention。
 
+## chunk_ 预算的代价与验收（2026-11-27）
+
+### 专家槽的代价（已实测）
+
+262144 档、22-token prompt、GEN 8、`--batch 2 --kv q8_0 --vram-reserve-mib 1024`、md5 `0b8b23ab`：
+
+```
+strata-poly: loaded in 10.8 s; 9798 of 10240 routed experts in VRAM (11.0 GiB), 3 CPU threads
+strata-poly: 990 MiB of VRAM free at the end
+```
+
+- **9798 / 10240 常驻专家**（95.7%）。历史 262144 档 `none` 为 10179/10240（`score_` 16 MiB），即 `score_` 16→512 MiB 换掉 **442 个专家槽**（−4.3%）。
+- VRAM 峰值 16,124,534,784 B ≈ 15.03 GiB（2 s 采样，`/tmp/tqver/vram.log`）。
+
+### 双并发 decode：收益没有被吃掉（判据通过）
+
+两流各 512 token、22/20-token 真实 prompt、同参数；`/tmp/tqver/dualnew.json`：
+
+| 组 | wall | 合计 tok/s | 每流 decode | 双流 p50 | VRAM 峰值 |
+|---|---:|---:|---|---:|---:|
+| `none` | 13.64 s | 75.07 | 38.65 / 38.69 | 27.02 / 26.77 ms | 15378.4 MiB |
+| `turboquant-kv` | 14.47 s | 70.75 | 36.80 / 36.76 | 28.60 / 28.81 ms | 15378.2 MiB |
+
+- **比值 0.942**（判据 ≥0.85 通过）；历史（`score_` 16 MiB、10179 专家）为 0.930。
+- 因此 `chunk_` 预算 128 Mi floats 是**净正收益**：prefill 1.968× → 1.521×，双并发 decode 0.930 → 0.942（专家槽少 442 个只值约 6%，且本轮同批对照下略好于历史，差额在运行间漂移量级内）。
+
+### 结论
+
+- `seams.cpp:84` 的 `128<<20` floats 保留：prefill 收益（−23% 耗时）显著大于专家槽代价（decode 0.942，仍高于 0.930 的历史值）。
+- 若将来 VRAM 更紧，`64<<20`（`chunk_`=16 @262144、`score_` 256 MiB，约 220 个专家槽）是未测的折中档；本轮时间不足未测，**不得引用为数据**。
+
 ## chunk_ 预算 16→128 Mi floats（2026-11-27，262144 档 prefill 1.968× → 1.521×）
 
 ### 归因更正（决定性）
