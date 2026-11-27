@@ -245,17 +245,20 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 - `ctest --test-dir build-turbo -R turbo3 --output-on-failure`：2/2 PASS。其中 `run_case(16,2,3,1023,1026,...)` 的 `splits=min(1026/258, ceil(1026/256))=3`、`key_launch=1026`，走新 kernel，对 float64 CPU 参考的相对容差 1.5e-4 内通过。
 - 真实 Sage、temperature=0、7221-token 真实 prompt、`GEN 8`：`none` 与 `turboquant-kv` 输出逐位一致：`32, 417, 39100, 314, 1906, 295, 13205, 1396`。该 prompt 的 `key_launch=7221`、`splits=29`，确实走新 kernel。日志 `/tmp/tqkvhead-{none,tq}.{out,log}`。
 
-### 同轮 prefill 对照（单次）
+### 同轮 prefill 对照（交错 3 轮）
 
-| 组 | prefill ms | prefill tok/s | 相对 none |
-|---|---:|---:|---:|
-| `none` | 4783 | 1509.8 | 1.00 |
-| `turboquant-kv`（新 kernel） | 12055 | 599.0 | 2.52× |
-| `turboquant-kv`（改前，早前轮次） | 13440 | 537 | 2.79× |
+顺序 `none, tq` 重复 3 轮，每轮独立进程、间隔 5 s，同一 7221-token prompt，`GEN 8`：
 
-- 新 kernel 相对改前 prefill 提升约 11.5%（537 → 599 tok/s），相对 `none` 的倍数从 2.79× 收窄到 2.52×。同轮 `none` 的 4783 ms 与早前 4820 ms 接近，可作放宽的机器漂移参照；但本组是**单次**测量，未做交错多轮，不写成稳定结论。
-- 8-token decode（`none` 59.7 / `tq` 63.0 tok/s）token 数太少，不比较。
-- 二进制 md5 `bcb76879b0b361750851351900912bce`，23,747,968 B。
+| 轮次 | `none` prefill ms / tok/s | `turboquant-kv` prefill ms / tok/s | 比值 tq/none |
+|---|---|---:|---:|
+| 1 | 4791 / 1507.3 | 12076 / 597.9 | 2.521 |
+| 2 | 4804 / 1503.1 | 12075 / 598.0 | 2.514 |
+| 3 | 4813 / 1500.2 | 12113 / 596.2 | 2.517 |
+
+- 组内极差：`none` 0.47%（22 ms），`turboquant-kv` 0.3%（38 ms）。比值 2.514–2.521，稳定。
+- 改前 kernel 的早前同装置值 13440 ms / 537 tok/s（比值 2.79×）⇒ 新 kernel prefill **-10.1% 耗时 / +11.3% tok/s**，相对 `none` 的倍数 2.79× → 2.52×。
+- 3 轮中 8 个输出 token 均逐位一致：`32, 417, 39100, 314, 1906, 295, 13205, 1396`。
+- 日志 `/tmp/tqkv-{none,tq}-{1..3}.{out,log}`；二进制 md5 `bcb76879b0b361750851351900912bce`，23,747,968 B。
 
 ### 未完成
 
