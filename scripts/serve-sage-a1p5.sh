@@ -16,6 +16,11 @@ export HERD_SEAM_TRACE="${HERD_SEAM_TRACE:-1}"
 # 0.060 vs 1.000 for the 3-bit layout).  It still costs 2.49x prefill time and
 # ~0.81x dual-stream decode, so the zero-patch baseline stays the default.  Set
 # HERD_MODULES=turboquant-kv to trade those for ~1.0 GiB less KV at 262144.
+# Net value at max_context 262144 (2026-11-27): the 3-bit V saving (860 MiB)
+# is offset by the 512 MiB score_ budget and the KV pool is allocated lazily, so
+# experts drop 10179 -> 9798 while prefill costs 1.52x and full 262k does not
+# finish.  Keep the zero-patch baseline; enable turboquant-kv only when memory,
+# not latency, is the binding constraint.
 export HERD_MODULES="${HERD_MODULES:-none}"
 export PYTHONPATH="$ROOT/third_party/upstream/terminal${PYTHONPATH:+:$PYTHONPATH}"
 

@@ -677,6 +677,24 @@ Teacher-forced logits（`herd-sage-logits`，22-token prompt + 8 decode token = 
 - 命令与产物：`/tmp/tqqual/run.sh`；输出 `/tmp/tqqual/{A,B,C}.out`、日志 `/tmp/tqqual/{A,B,C}.log`；logits `/tmp/tqqual/logits-{none,tq,q8v}.bin`。
 - 未测：更长的 2047-token prompt 下退化起点、`--batch 1`、以及 Turbo3 质心表重训或 V 改 4-bit 的替代方案。
 
+## TurboQuant 3-bit 净收益核算（2026-11-27）
+
+基准：262144 上下文、`--batch 2 --kv q8_0 --vram-reserve-mib 1024`、10 层 full attention、kv_heads=2、head_dim=256、md5 `e5238b5c`。
+
+| 项 | 字节 | 兑现时机 |
+|---|---|---:|
+| (a) V 行 Q8_0→3-bit 省（344 B/token/layer） | **860.0 MiB** @262144 | 随上下文逐 token 增长才兑现 |
+| (b) `score_` 64→512 MiB（chunk_ 4→32） | **+448 MiB** | 加载时一次性 |
+| (c) 名义净省 (a)−(b) | 412.0 MiB | 仅当 KV 池按 max_context 预分配 |
+| (d) 实测专家槽 | 10179 → **9798**（−381） | 加载时 |
+| (e) 隐含每槽 (448+41.6)/381 | 1.067 MiB | — |
+
+关键事实：加载时 VRAM 只差 **+41.6 MiB**（14.97 → 15.01 GiB），而 `score_` 多占 448 MiB ⇒ **KV 池随上下文懒分配，加载时没有 KV 可省**。因此 (a) 的 860 MiB 在专家已装载后才逐步释放，无法再换成专家槽；(c) 的 412 MiB 名义净省运行时表现为更多空闲 VRAM，不提升常驻专家数。
+
+代价：prefill 7,221 token **1.521×**（7181 vs 4721 ms）；262k 满载**不可用**（1750 s 只到 59.7%、90.2 tok/s）；双并发各 512 本轮 **0.824**（none 75.55 / tq 62.28 tok/s、每流 32.21/32.22、p50 28.8/29.06 ms），与 α_l2 轮的 0.942（70.75/75.07）差异大 ⇒ 单项不稳定，需交错多轮才能定论。
+
+结论：在 262144 + 16 GiB 这份部署上，**3-bit TurboQuant 的净显存收益无法兑现，只留下延迟代价**。值得的情形只有两种：(i) KV 池必须按 max_context 预分配且 `none` 会 OOM——本机 262,136 满载 `none` 完成后仍余 980 MiB，未发生；(ii) 把 `score_` 预算降回 64 Mi（`chunk_`=4）：名义净省回到 860 MiB、专家槽回到 10179，但 prefill 回到 1.97×。
+
 ## V 行最小二乘尺度（2026-11-27）
 
 ### 推导
