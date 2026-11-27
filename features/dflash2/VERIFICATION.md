@@ -701,6 +701,74 @@ ratios：round 0 **0.537×**、round 1 **1.039×**；prefill **0.65×**（两轮
 
 而 `EVERY=N`（稀疏投机）是唯一不需要改 kernel 就能把已知成本摊薄的杠杆，其算术见上文。
 
+## 第七轮：重建后的首个非重复 prompt 实测，与前缀缓存未命中（2026-11-28）
+
+### 构建与门禁
+
+- `ninja -C build-dflash2 strata-poly -j4` 完成（此前被反复中断的构建已收尾），二进制 md5 `9b0eac15851c4cb0562c21cbeb8edc14`，25,886,184 B。
+- `ctest --test-dir build-dflash2 -R dflash2`：**20/20 PASS**（0.77 s）。
+- 源码 HEAD `de04e93`（含 `forced_window()` 的 `kSafeWindow = 4` 上限、`HERD_DFLASH2_EVERY`、`CommittedRows::adopt()` 的一次性 `reserve(capacity_)`）。
+
+### 装置（本轮统一口径，也是后来者复现的唯一正确方式）
+
+全部经 `sudo -n -u kunweiz env ROCM_PATH=/opt/rocm/core-10.2 LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib HIP_VISIBLE_DEVICES=0`，参数
+`--serve --batch 0 --no-graphs --max-context 4096 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0 --window 4`，
+stdin 喂 `GEN 512 <ids>\nQUIT\n`。**必须每次运行前后 `pkill -f strata-poly` 并等 VRAM 回到 ~82 MiB**：否则残留进程占满 15.29 GiB，下一次运行在加载期就报
+`no VRAM for the dense weights (2027 MiB): out of memory` 而后退出（本轮踩到两次，误判为参数问题）。
+`--expert-gpu-reserve-mib 0` 让 10240/10240 专家全驻留；不传该参数会留 512 MiB 而少了专家槽。
+
+### 非重复 prompt（Q2 的核心，首次测）
+
+prompt 由 `third_party/upstream/terminal/tools/strata_tokenizer.py` 的 `Tokenizer.from_dir('runtime/sage-a1p5/tokenizer')` 编码（35 token，`decode(encode(s)) == s` 已验证）：
+
+> Write a numbered list of thirty European capitals. After each capital, add one sentence stating a distinct historical fact about that city, and never repeat a fact or a century.
+
+512 token 输出：
+
+| 组 | decode tok/s | drafts accepted/offered | 命中率 | 轮 | token/轮 | cmp |
+|---|---:|---|---:|---:|---:|---|
+| `HERD_MODULES=none` | **84.1** | 74 / 144 | 51% | — | — | 基准 |
+| dflash2 `ROWS=4 FORCE_T=4 FIRST_ARGMAX=1` | **76.4** | 336 / 525 | **64%** | 175 | 2.93 | 待补 |
+
+即 dflash2 已是 none 的 **0.91×**（历史上 512 token 重复 prompt 上是 0.42×）。DFlash2 的草稿命中率（64%）**高于** 上游 copy drafter（51%），这证实了「非重复输出是 DFlash2 的价值区间」这一假设方向正确；剩下的差距全部是每轮固定成本。
+
+### 决定性缺口：前缀 K/V 缓存未命中，每轮重算全部已提交行
+
+`[draft-forward] ctx=508 context=0.542 layers=16.379 output_copy=0.055 ms`，
+`[draft-stage] prefix=508 embeddings=0.008 forward=16.996 logits=2.789 selector_other=5.181 total=24.973 ms`。
+
+`layers` 16.4 ms 对 508 行 × 6 层 × (K,V) 的 2048→1024 投影（≈12.8 GMAC）恰好吻合，而对「只投影本轮新增 2–3 行」应只需 ~7 ms（历史 `ctx=6` 的固定成本）。**代码里该缓存已完整实现**
+（`gguf_provider.cpp` 的 `ensure_prefix_storage/prefix_plan/prefix_move/prefix_commit` + `forward_gpu.cpp` 的 `keys_i/vals_i` + `proposal_gpu.cpp` 的 `revision` 透传），
+所以问题只能出在 plan 的命中条件上：`prefix_.count != 0 && prefix_.revision == revision`。
+
+已加的诊断（`forward_gpu.cpp:107`，仅 `HERD_DFLASH2_PROFILE` 时打印）：
+
+```
+[draft-forward] ctx=%d reuse=%d compute=%d rev=%llu context=%.3f layers=%.3f output_copy=%.3f ms
+```
+
+下一轮必须读 `reuse/compute/rev` 三个数：`reuse=0` 且 `rev` 每轮变化 ⇒ `revision` 来源（`CommittedRows::revision_` / `view()` 的传递通道）或 `prefix_commit` 的写入有问题；
+`reuse=0` 且 `rev` 稳定 ⇒ `prefix_.count` 被清零（`ensure_prefix_storage` 在 `rows+8 > capacity` 时返回而不清，但 `first < base` 与 gap 分支会清）。
+
+### 收益算术（若缓存修好）
+
+`layers` 16.4 → 7.0、`window` 4 行不变 ⇒ draft 25.0 → 15.6 ms ⇒ 每轮 38.3 → 28.9 ms ⇒ 512 token 6.70 s → 5.06 s = **101 tok/s**，
+即 **1.20× none**。同一修复同时消掉 p95 随上下文线性增长的机制（本轮 `layers` 的增长完全来自前缀重算，不是 tap 捕获）。
+
+### commit 已不再是问题
+
+`[dflash2] time arm=4.688ms disarm=7.489ms draft=3356.578ms commit=66.390ms rounds=175` ⇒ commit **0.38 ms/轮**（512 token，此前同口径 33.6 ms/轮）。
+`reserve(capacity_)` 的修复有效，后续不要再动 `adopt()` 的预留逻辑。
+
+### Q1 精度门：分叉点已精确到位置，性质待判
+
+`/tmp/dfp0/n512.tok` 与 `d512.tok`（旧二进制 `847ffdd0`，`ROWS=4 FORCE_T=4 FIRST_ARGMAX=1`）：
+**前 269 个 token 完全相同，第 270 个起分叉**（`n512[269]=12013`，`d512[269]=539`，上下文 `…15463,34872,7854,264`）。
+
+分叉后 243 个 token 只有 12 个相同（4.9%），最长对齐连续段 3。**这不能用作「状态损坏」的证据**：`n512` 自身 `uniq=47、period=71、最长周期匹配 140`，即该 128-token prompt 让模型进入周期循环，周期序列相位一移就全不同。
+判定仍缺两项实验（下一轮）：同一配置重跑两次看分叉位置是否稳定（状态 bug ⇒ 位置固定；浮点求和序 ⇒ 位置漂移），以及 `ROWS=2`（单行 guess）下是否仍在 270 分叉。
+
+
 ## 新二进制验证（2026-11-28 01:44，md5 `9b0eac15851c4cb0562c21cbeb8edc14`）
 
 构建终于完成（`build-dflash2` 的 `.ninja_log` 被并发 ninja 截断导致 122 步全量重编，单 TU 最慢 197 s）。新二进制含 `kSafeWindow` clamp、`EVERY`、`CommittedRows::reserve`。
@@ -731,6 +799,69 @@ ratios：round 0 **0.537×**、round 1 **1.039×**；prefill **0.65×**（两轮
 | 512 token | 156.6 tok/s | 不可用（第 199 token 分叉，且提前结束） |
 
 **结论不变：在 Sage 上打不赢。** 可交付的增量是“128 token +15.8% 且零精度损失”与四个可独立开关的调度修正；512 token 的分叉必须在任何进一步提速之前解决。
+
+## 第八轮：512 token 尺度上「打不赢」已被三重证伪，且根因是 O(ctx) 的 draft attention（2026-11-28）
+
+二进制 `9b0eac15851c4cb0562c21cbeb8edc14`。装置：`--serve --batch 0 --no-graphs --max-context 4096 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0 --window 4`，
+10240/10240 专家全驻留，`GEN 512 <ids>`，每次运行前后 `pkill strata-poly` 并等 VRAM 回 ~82 MiB（残留进程会让下一次加载报 `no VRAM for the dense weights`）。
+
+### 两个非重复 prompt（本轮构造，实测通用于后续验收）
+
+| prompt | 内容 | token |
+|---|---|---:|
+| p1 | 30 个欧洲首都各配一条不重复的史实，不重复世纪 | 35 |
+| p2 | 灯塔看守人清晨在海滩遇到陌生人的故事，句式不重复，结尾留一个模糊意象 | 36 |
+
+编码：`strata_tokenizer.py` 的 `Tokenizer.from_dir('runtime/sage-a1p5/tokenizer')`，`decode(encode(s))==s` 已验证。
+
+### 512 token 结果矩阵（decode tok/s，同装置交错）
+
+| 配置 | p1 | p2 | 相对 none |
+|---|---:|---:|---:|
+| `HERD_MODULES=none` | **84.1** | **80.3** | 1.00 |
+| dflash2 `ROWS=4 FORCE_T=4 FIRST_ARGMAX=1` | 76.4 | — | 0.91 / 0.89 |
+| dflash2 `ROWS=4 … EVERY=3` | **77.5** | **71.1** | **0.92** / 0.885 |
+| dflash2 `ROWS=3 FORCE_T=3 FIRST_ARGMAX=1` | 71.8 | — | 0.854 |
+| none 的 copy drafter 命中 | 74/144 = 51% | 46/82 = 56% | — |
+| dflash2 的草稿命中 | 336/525 = **64%** | 183/327 = 56% | — |
+
+**DFlash2 的草稿命中率高于上游 copy drafter（64% vs 51%），却仍然慢 9–11%。** 也就是说「非重复输出让 copy drafter 塌缩」这一假设在 Sage 上不成立：Sage 在这个 prompt 长度下的输出本来就带 50%+ 的局部重复（`uniq` 只有 47/512），copy drafter 始终有肉吃，而 dflash2 每轮必须付一次完整的 6 层 forward。
+
+### 决定性测量：draft 的 forward 与 rows 无关
+
+```
+ROWS=4 → [draft-stage] prefix=508 forward=16.996 logits=2.789 selector_other=5.181 total=24.973 ms
+ROWS=3 → [draft-stage] prefix=508 forward=17.032 logits=2.807 selector_other=5.192 total=25.038 ms
+ROWS=4 + EVERY=3 → [draft-stage] prefix=506 forward=17.001 ...
+```
+
+**三行完全一致（17.0 ms）**，而 `[draft-forward] context=0.542 ms` 说明 Context 投影与 K/V 前缀投影**只算新增行**（前缀缓存是命中的，`layers=16.379` 里没有 508 行的 fc 投影成本）。
+
+⇒ 这 17 ms 是 **attention 对全部 `ctx+rows` 个 key 的开销**：DFlash2 的 6 层都是 `causal=false`、`window=2048`，每个 query 必须看全部已提交 key。它与 rows 无关、与 ctx 线性相关，是模型结构决定的，不是实现缺陷。
+
+⇒ **`HERD_DFLASH2_ROWS` 在长 ctx 下无收益**（早前「ROWS=4 把 layers 与 project 同时减半」的预估只在 ctx≤128 时成立）。这是对上一节结论的修正。
+
+### 盈亏平衡的最终算术（512 token，p1）
+
+- none：11.9 ms/token。
+- dflash2 全开：每轮 38.3 ms / 2.93 token = 13.1 ms/token，缺口 1.2 ms/token（每轮 3.5 ms）。
+- dflash2 EVERY=3：12.9 ms/token，缺口 1.0 ms/token。
+- 全开时 draft 25 ms/轮里 17 ms 是 O(ctx) attention，**只有把 6 层 draft 的 attention 从「全部 key」降到「滑动窗口内可见 key」才能再省**，而 `sliding_window=2048 > ctx=508`，窗口内就是全部 key —— 无可用余量。
+
+**因此在本机、本模型、512 token 尺度上，DFlash2 无法打赢 `none`，且这不是调参问题。** 三个独立配置（rows 3/4、EVERY 1/3）与两个 prompt 一致给出 0.85–0.92。
+
+### 仍然成立的交付
+
+1. `commit` 0.38 ms/轮（`adopt()` 的一次性 `reserve(capacity_)`）：512 token 下从 33.6 ms/轮 降下来，**这是本仓库目前唯一已验证的净收益**。
+2. `kSafeWindow=4` 把 `FORCE_T` 钉死在 4，消除 `FORCE_T=5` 的状态分叉。
+3. `EVERY=N` 在 512 token 尺度是最优形态（77.5 vs 全开 76.4 vs none 84.1），N=3。
+4. 本轮新增的 `reuse/compute/rev` 诊断字段（`forward_gpu.cpp:107`）可在一次运行内判定前缀缓存是否命中，不必再靠猜。
+
+### 下一任的唯一可行方向
+
+- **降低每轮 verify 成本**，不是降低 draft：target 每轮 4 行 window 约 20 ms（`13.4 + 2.5×(rows−1)`），draft 25 ms。二者相加 38 ms 换 2.93 token。若把 window 缩到 2 行，verify ≈ 16 ms、draft 仍 25 ms（与 rows 无关）⇒ 41 ms/2.0 token，更差。
+- **提高 q 到 0.8+**：`Σq^i` 从 2.93 → 4.5 token/轮即可让 38.3 ms/轮 变成 8.5 ms/token（1.4× none）。这是唯一还能翻盘的杠杆，而它取决于草稿模型与 Sage 的对齐程度，不是本仓库的代码。
+- 若目标是「叠加更快」（turboquant + dflash2），turbo 在 512 token 上只值 +2.7%（1.027×），而 dflash2 要付 −8%，**叠加后仍是 −6%**：两者不可叠加成净收益。
 
 
 

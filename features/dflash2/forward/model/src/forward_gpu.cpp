@@ -5,6 +5,7 @@
 #include <dflash2/dynamic_conv_gpu.hpp>
 #include <dflash2/elementwise_gpu.hpp>
 #include <hip/hip_runtime.h>
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -103,7 +104,7 @@ std::vector<float> forward_gpu(const ModelWeights& m,const GgufMatrixProvider& p
  p.prefix_commit(plan,ctx,ctx?cp[0]:int64_t(0),revision);
  double layers_ms=profile?elapsed():0;
  gpu::rms_norm_heads(hidden.p,rows,1,h,p.constant(m.output_norm.data(),size_t(h)*sizeof(float)),m.epsilon,s); std::vector<float> result(nr); check(hipMemcpyAsync(result.data(),hidden.p,nr*sizeof(float),hipMemcpyDeviceToHost,s)); check(hipStreamSynchronize(s));
- if(profile) std::fprintf(stderr,"[draft-forward] ctx=%d context=%.3f layers=%.3f output_copy=%.3f ms\n",ctx,context_ms,layers_ms,elapsed());
+ if(profile) std::fprintf(stderr,"[draft-forward] ctx=%d reuse=%d compute=%d rev=%llu context=%.3f layers=%.3f output_copy=%.3f ms\n",ctx,plan.reuse,plan.compute,(unsigned long long)revision,context_ms,layers_ms,elapsed());
  return result;
 }
 }
