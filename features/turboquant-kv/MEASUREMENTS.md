@@ -363,7 +363,21 @@ rocprofv3 --pmc SQ_WAVES SQ_INSTS_VALU SQ_INSTS_SALU SQ_INSTS_LDS SQ_INSTS_VMEM 
 
 ### 未测
 
-- 修复后的 PMC 复采（VALU per wave-cycle 是否上升）未做。
+### PMC 复采（修复后，同命令/同 prompt/同 \`--max-context 32768\`）
+
+| 计数器 | 改前 | 改后 | 比值 |
+|---|---:|---:|---:|
+| GRBM_GUI_ACTIVE | 1,077,512,666 | 697,522,236 | **0.647** |
+| SQ_WAVES | 2,553,832 | 2,553,968 | 1.000 |
+| SQ_INSTS_LDS | 11,281,004,382 | 12,175,801,641 | 1.079 |
+| SQ_INSTS_VALU | 75,180,915,374 | **0（采集缺口）** | — |
+| SQ_INSTS_SALU | 43,700,057,638 | **0（采集缺口）** | — |
+
+- dispatch 数两轮均为 650，wave 数相同 ⇒ grid 未变，只是每 wave 的工作变少。
+- \`GRBM_GUI_ACTIVE\` 降到 **0.647×**，与 rocprof 下的 prefill 3145 → 3006 ms 方向一致（真实无 instrument 的降幅更大：3145 → 1670 ms）。
+- **\`SQ_INSTS_VALU\` 与 \`SQ_INSTS_SALU\` 在复采 pass 里为 0**，属 \`--replay-mode kernel\` 多组计数器丢失（\`SQ_INSTS_LDS\` 与 \`GRBM_GUI_ACTIVE\` 有值），因此**不能**把它读作「VALU/SALU 归零」；这两项需换单组 PMC 或 application replay 重采。
+- \`SQ_INSTS_LDS\` 反而 +8%：说明编译器原本已把 \`stage[warp][j]\` 的读提升到 head 循环外（LDS 本来就不是每 head 重复 8 次），本轮真正的收益来自 \`__half2float(scales[t])\` 由每 head 8 次降为每批 8 次（VALU），以及由此缩短的依赖链。这一条修正了「LDS 读 8→1」的原假设。
+
 - 512-token 单流 / 双并发 decode 回归未测（decode 走 \`tokens == 1\` 的三 kernel 路径，本修复只影响 score 段的 K 寄存器化，理论上同值）。
 - \`--max-context 65536\`、\`--batch 1\` 未测。
 
