@@ -191,7 +191,7 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 ### TurboQuant 3-bit 净收益（2026-11-27，结论：本部署不值得）
 
 - 名义 V 节省 860.0 MiB @262144（344 B/token/layer × 10 层 × 262144），但 `score_` 64→512 MiB 让加载时多占 448 MiB；KV 池懒分配 ⇒ 加载时无 KV 可省，专家槽 10179 → **9798**（−381，每槽 1.067 MiB，加载 VRAM 仅 +41.6 MiB）。
-- 代价：prefill 7,221 token 1.521×、262k 满载不可用（1750 s 到 59.7%）、双并发 512 本轮 0.824（α_l2 轮 0.942，单次不稳）。
+- 代价：prefill 7,221 token 1.521×、262k 满载不可用（1750 s 到 59.7%）、双并发 512 两轮 0.824 / 0.893（α_l2 轮 0.942；none 稳定在 74.9–75.6，波动全在 turboquant ⇒ decode −6%~−18%）。
 - 只在两种条件下值得：`none` 在 max_context 会 OOM（本机 262136 后仍余 980 MiB，未发生）；或 `score_` 回 64 Mi（净省 860 MiB，prefill 回 1.97×）。
 
 ### 262144 生产配置
