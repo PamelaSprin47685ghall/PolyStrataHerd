@@ -25,6 +25,8 @@ ctest --test-dir build-turbo -R 'turbo3' --output-on-failure
 | Long context on real weights | MEASURED to 7221 tokens | `--max-context 262144` loads and runs; a 7221-token prompt gives TTFT 4.82 s (`none`) vs 13.44 s (`turboquant-kv`), decode 92.68 vs 83.40 tok/s, and both emit the same 32 tokens. A full 262144 fill stays open. Table in `MEASUREMENTS.md`. |
 | Throughput and 511-interval percentiles | MEASURED | 512 tokens, single stream, interleaved 3 rounds: 74.59 vs 69.62 tok/s, per-round ratios 0.9356 / 0.9313 / 0.9332; dual stream: 76.66 vs 59.86 tok/s combined. Mean/p50/p95 and log paths in `MEASUREMENTS.md`. |
 | VRAM footprint | DERIVED ONLY | 744 B/row × 10 layers × 262144 ≈ 1.82 GiB from the row formulas in `README.md`; no measurement |
+| kv_head-merged split path | PASS (unit + real-weights tokens) | `resident_fused_split` now decodes each key's V row once per kv head into shared memory (`v_rows[8][256]`, 8 KiB) and reuses it for all 8 query heads. `ctest -R turbo3` 2/2 PASS, including the `max_keys=1026` GQA case that reaches the split path. Real Sage + real prompt of 7221 tokens, `GEN 8`: output ids `32, 417, 39100, 314, 1906, 295, 13205, 1396` are identical for `none` and `turboquant-kv`. Same-run prefill 4783 ms (1509.8 tok/s) vs 12055 ms (599.0 tok/s); the old kernel measured 13.44 s (537 tok/s) in an earlier run. Single run, not interleaved. |
+| Per-head V decode on the short-cache and chunk paths | NOT CHANGED | `resident_values` (three-kernel path used below 512 keys or heads/kv_heads > 8) and `attention_chunk_kernel` still decode V once per query head. Their share of runtime is not measured for this revision. |
 
 ## Why some rows stay open
 

@@ -222,3 +222,44 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 
 - 未实施、但理论上唯一有量级收益的改动：把 V 解码按 kv_head 归并后经 `__shared__` 广播给 `heads/kv_heads` 个 head，解码次数除以 r；并在旋转域完成点积，避免每 head 重复 unpack。
 
+## kv_head 归并（2026-11-27）
+
+### 改动
+
+`src/attention.hip` 的 `resident_fused_split` 由「一个 block 服务一个 query head」改为「一个 block 服务同一 kv_head 的全部 query head」：grid 从 `dim3(splits, heads, count)` 变成 `dim3(splits, kv_heads, count)`，每轮先把本批 8 个 key 的 V 行解码一次到 `__shared__ float v_rows[8][256]`（8 KiB），再由所有 query head 从同一份 float 做乘加。`attend()` 仅在 `heads/kv_heads ∈ [2, 8]` 时选新 kernel；超出该范围或 Q8 诊断值仍走原路径。
+
+### 理论 V 解码次数
+
+| 路径 | 改前 | 改后 |
+|---|---|---|
+| `resident_fused_split`（key_launch ≥ 512） | `n_cell × heads × 256` = `n_cell × 16 × 256` | `n_cell × kv_heads × 256` = `n_cell × 2 × 256` |
+
+本模型 `heads=16, kv_heads=2, head_dim=256` ⇒ 降幅 8×。K 的解码仍按 query head 重复 8 次（未改）。
+
+### shared 内存
+
+`v_rows[8][256]` = 8192 B；`scores/weights` 各 8×8 float = 256 B；`old_weight/running_max/denominator` 各 8 float = 96 B；合计约 8.8 KiB/block。`acc[8]` 在寄存器。
+
+### 等价性
+
+- `ctest --test-dir build-turbo -R turbo3 --output-on-failure`：2/2 PASS。其中 `run_case(16,2,3,1023,1026,...)` 的 `splits=min(1026/258, ceil(1026/256))=3`、`key_launch=1026`，走新 kernel，对 float64 CPU 参考的相对容差 1.5e-4 内通过。
+- 真实 Sage、temperature=0、7221-token 真实 prompt、`GEN 8`：`none` 与 `turboquant-kv` 输出逐位一致：`32, 417, 39100, 314, 1906, 295, 13205, 1396`。该 prompt 的 `key_launch=7221`、`splits=29`，确实走新 kernel。日志 `/tmp/tqkvhead-{none,tq}.{out,log}`。
+
+### 同轮 prefill 对照（单次）
+
+| 组 | prefill ms | prefill tok/s | 相对 none |
+|---|---:|---:|---:|
+| `none` | 4783 | 1509.8 | 1.00 |
+| `turboquant-kv`（新 kernel） | 12055 | 599.0 | 2.52× |
+| `turboquant-kv`（改前，早前轮次） | 13440 | 537 | 2.79× |
+
+- 新 kernel 相对改前 prefill 提升约 11.5%（537 → 599 tok/s），相对 `none` 的倍数从 2.79× 收窄到 2.52×。同轮 `none` 的 4783 ms 与早前 4820 ms 接近，可作放宽的机器漂移参照；但本组是**单次**测量，未做交错多轮，不写成稳定结论。
+- 8-token decode（`none` 59.7 / `tq` 63.0 tok/s）token 数太少，不比较。
+- 二进制 md5 `bcb76879b0b361750851351900912bce`，23,747,968 B。
+
+### 未完成
+
+- `resident_values`（短缓存 < 512 key 或 `heads/kv_heads > 8` 的三 kernel 路径）与 `attention_chunk_kernel`（`attend_chunk`）仍按 query head 各解一次 V。前者在正常生产上下文（key ≥ 512）不执行；后者在 2000-token prompt 的 rocprofv3 账上未进前 14。两者的 kv_head 归并需另行实测占比后再做。
+- 未做 512-token 单流/双并发的交错多轮复测；未测满 262144。
+
+

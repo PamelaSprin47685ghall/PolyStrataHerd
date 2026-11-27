@@ -174,12 +174,14 @@ __global__ void resident_values(const unsigned char* values, const float* score,
     }
 }
 
-// Each 256-thread block owns one query/head and one contiguous key split.
-// Eight 32-lane groups score eight keys concurrently; the block then updates
-// a stable online softmax and 256 rotated-domain value accumulators together.
 // A workspace record is [maximum, sum, 256 unnormalized value sums].
 constexpr int split_record = 258;
 constexpr int split_target = 256;
+// GQA: one block owns every query head that reads the same kv head, so each
+// key's V row decodes once into shared memory and is reused by all of them.
+// The upstream shape is heads/kv_heads == 8; larger groups keep the per-head
+// split kernel instead of silently dropping work.
+constexpr int kHeadsPerKvMax = 8;
 
 __global__ void resident_fused_split(const float* query, const unsigned char* keys,
                                      const unsigned char* values, float* workspace,
@@ -188,55 +190,79 @@ __global__ void resident_fused_split(const float* query, const unsigned char* ke
                                      int first, int total, int key_launch,
                                      int split_width, float scale) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
-    const int split = blockIdx.x, head = blockIdx.y, row = blockIdx.z;
-    const int kh = head / (heads / kv_heads);
+    const int split = blockIdx.x, kh = blockIdx.y, row = blockIdx.z;
+    const int hpb = heads / kv_heads, head0 = kh * hpb;
     const int64_t width = int64_t(kv_heads) * 256;
     const int64_t p = at ? *at : pos;
     const int64_t delta = whole ? total : first + int64_t(row) + 1;
     const int64_t n = visible_keys(p, delta, key_launch);
     const int64_t begin = int64_t(split) * split_width;
     const int64_t end = begin + split_width < n ? begin + split_width : n;
-    const float* q = query + (int64_t(first + row) * heads + head) * 256;
-    __shared__ float scores[8], weights[8], old_weight, running_max, denominator;
-    if (tid == 0) { running_max = -INFINITY; denominator = 0.0f; }
-    float acc = 0.0f;
+    __shared__ float scores[8][kHeadsPerKvMax], weights[8][kHeadsPerKvMax];
+    __shared__ float old_weight[kHeadsPerKvMax], running_max[kHeadsPerKvMax];
+    __shared__ float denominator[kHeadsPerKvMax];
+    __shared__ float v_rows[8][256];
+    float acc[kHeadsPerKvMax];
+    if (tid < hpb) { running_max[tid] = -INFINITY; denominator[tid] = 0.0f; }
+    for (int h = 0; h < hpb; ++h) acc[h] = 0.0f;
+    __syncthreads();
     for (int64_t base = begin; base < end; base += 8) {
-        const int64_t key = base + warp;
-        float dot = 0.0f;
-        if (key < end) {
-            const unsigned char* kr = keys + key * (width + width / 16);
-            const int8_t* codes = reinterpret_cast<const int8_t*>(kr) + int64_t(kh) * 256;
-            const __half* scales = reinterpret_cast<const __half*>(kr + width) + int64_t(kh) * 8;
-            for (int j = lane; j < 256; j += 32)
-                dot += q[j] * float(codes[j]) * __half2float(scales[j / 32]);
-            for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
-        }
-        if (lane == 0) scores[warp] = key < end ? dot * scale : -INFINITY;
-        __syncthreads();
-        if (tid == 0) {
-            float mx = running_max;
-            for (int i = 0; i < 8; ++i) mx = fmaxf(mx, scores[i]);
-            old_weight = running_max == -INFINITY ? 0.0f : expf(running_max - mx);
-            float sum = denominator * old_weight;
-            for (int i = 0; i < 8; ++i) {
-                weights[i] = scores[i] == -INFINITY ? 0.0f : expf(scores[i] - mx);
-                sum += weights[i];
-            }
-            running_max = mx;
-            denominator = sum;
-        }
-        __syncthreads();
-        acc *= old_weight;
+        // Decode the eight V rows of this batch once; every query head of the
+        // kv head reads the same floats, and the multiply-add sequence per
+        // (head, dim) stays key-ascending exactly as before.
         for (int i = 0; i < 8 && base + i < end; ++i) {
-            const unsigned char* block = values + ((base + i) * kv_heads + kh) * 100 + (tid / 128) * 50;
-            acc += weights[i] * unpack(block, tid & 127);
+            const unsigned char* block = values + ((base + i) * kv_heads + kh) * 100;
+            v_rows[i][tid] = unpack(block + (tid / 128) * 50, tid & 127);
         }
-        // Protect weights and scores before the next batch overwrites them.
+        __syncthreads();
+        // One warp per key; the warp loops the block's query heads in turn.
+        const int64_t key = base + warp;
+        for (int h = 0; h < hpb; ++h) {
+            float dot = 0.0f;
+            if (key < end) {
+                const unsigned char* kr = keys + key * (width + width / 16);
+                const int8_t* codes = reinterpret_cast<const int8_t*>(kr) + int64_t(kh) * 256;
+                const __half* scales = reinterpret_cast<const __half*>(kr + width) + int64_t(kh) * 8;
+                const float* q = query + (int64_t(first + row) * heads + head0 + h) * 256;
+                for (int j = lane; j < 256; j += 32)
+                    dot += q[j] * float(codes[j]) * __half2float(scales[j / 32]);
+                for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
+            }
+            if (lane == 0) scores[warp][h] = key < end ? dot * scale : -INFINITY;
+        }
+        __syncthreads();
+        // One thread per query head keeps each head's softmax recurrence in
+        // its original order; heads never share a reduction.
+        if (tid < hpb) {
+            const int h = tid;
+            float mx = running_max[h];
+            for (int i = 0; i < 8; ++i) mx = fmaxf(mx, scores[i][h]);
+            old_weight[h] = running_max[h] == -INFINITY ? 0.0f : expf(running_max[h] - mx);
+            float sum = denominator[h] * old_weight[h];
+            for (int i = 0; i < 8; ++i) {
+                weights[i][h] = scores[i][h] == -INFINITY ? 0.0f : expf(scores[i][h] - mx);
+                sum += weights[i][h];
+            }
+            running_max[h] = mx;
+            denominator[h] = sum;
+        }
+        __syncthreads();
+        for (int h = 0; h < hpb; ++h) acc[h] *= old_weight[h];
+        for (int i = 0; i < 8 && base + i < end; ++i)
+            for (int h = 0; h < hpb; ++h) acc[h] += weights[i][h] * v_rows[i][tid];
+        // Protect weights, scores, and v_rows before the next batch overwrites them.
         __syncthreads();
     }
-    float* record = workspace + (int64_t(row) * heads + head) * stride + int64_t(split) * split_record;
-    if (tid == 0) { record[0] = running_max; record[1] = denominator; }
-    record[2 + tid] = acc;
+    if (tid == 0)
+        for (int h = 0; h < hpb; ++h) {
+            float* record = workspace + (int64_t(row) * heads + head0 + h) * stride + int64_t(split) * split_record;
+            record[0] = running_max[h];
+            record[1] = denominator[h];
+        }
+    for (int h = 0; h < hpb; ++h) {
+        float* record = workspace + (int64_t(row) * heads + head0 + h) * stride + int64_t(split) * split_record;
+        record[2 + tid] = acc[h];
+    }
 }
 
 // Merge split softmax states with the log-sum-exp identity, then perform one
@@ -391,9 +417,11 @@ void attend(const float* query, const void* keys, const void* values,
         // existing three-kernel path (also used for Q8 diagnostic values).
         const int splits = std::min(score_stride / split_record,
                                     int((int64_t(key_launch) + split_target - 1) / split_target));
-        if (!q8_values && key_launch >= 512 && splits >= 2) {
+        const int heads_per_kv = heads / kv_heads;
+        if (!q8_values && key_launch >= 512 && splits >= 2 &&
+            heads_per_kv >= 2 && heads_per_kv <= kHeadsPerKvMax) {
             const int split_width = int((int64_t(key_launch) + splits - 1) / splits);
-            hipLaunchKernelGGL(resident_fused_split, dim3(splits, heads, count), dim3(256), 0, s,
+            hipLaunchKernelGGL(resident_fused_split, dim3(splits, kv_heads, count), dim3(256), 0, s,
                                query, static_cast<const unsigned char*>(keys),
                                static_cast<const unsigned char*>(values), score, heads, kv_heads,
                                pos, whole, at, score_stride, first, tokens, key_launch,
