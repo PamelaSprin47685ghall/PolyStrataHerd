@@ -266,7 +266,7 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 ### 未完成
 
 - `resident_values`（短缓存 < 512 key 或 `heads/kv_heads > 8` 的三 kernel 路径）与 `attention_chunk_kernel`（`attend_chunk`）仍按 query head 各解一次 V。前者在正常生产上下文（key ≥ 512）不执行；后者在 2000-token prompt 的 rocprofv3 账上未进前 14。两者的 kv_head 归并需另行实测占比后再做。
-- 未做 512-token 单流/双并发的交错多轮复测；未测满 262144。
+- 未做 512-token 单流/双并发的交错多轮复测；~~未测满 262144~~ **已于 2026-11-27 实测**，见「满载 262144 验收」（none PASS 217.6 tok/s，turboquant 1750 s 截断）。
 
 ## 512-token 单流复测（2026-11-27，kv_head 归并后二进制）
 
