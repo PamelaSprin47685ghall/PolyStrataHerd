@@ -379,6 +379,8 @@ attention 明细：
 
 ## V 位宽 3→4 bit（2026-11-27）
 
+> 按用户方向决定回退：不改位宽，专攻 3-bit 的 prefill 性能。本节保留为历史。
+
 ### 格式
 
 - `Block` 由 `__half norm`（2 B）+ `qs[32]+qh[16]`（48 B，3-bit）改为 `__half norm` + `qs[64]`（64 B，每字节 2 个 4-bit 索引，低半字节在前）= **66 B/128 dim**；`static_assert(sizeof(Block)==66)`。256-dim 头 100 → **132 B**；K 仍为 Q8_0 行（544 B/行为 32 dim），未改。
