@@ -141,6 +141,14 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 - **成本模型**（推导见 `MEASUREMENTS.md`）：Turbo3 与 Q8 的 V 解码次数同阶（均为 `heads·n·dim`，理论下界 `kv_heads·n·dim`，两者同超 `heads/kv_heads` 倍），差异只在单元素成本（ALU 1.5–1.7× / 字节 0.39×）；长上下文 decode 的 32-token 采样不可比，只有 TTFT 可比。
 - **测量禁忌**：prompt 不能用任意 token id。`100,200,300,400` 使模型退化、路由塌缩，测出 179 vs 119 tok/s 的虚高（差 2.5 倍）。必须用 tokenizer 编码真实文本。
 
+### kv_head 归并（2026-11-27）
+
+`features/turboquant-kv/src/attention.hip` 的 `resident_fused_split` 改为一个 block 服务同一 kv_head 的全部 query head（grid `dim3(splits, kv_heads, count)`），每 key 的 V 行解码一次到 `__shared__ float v_rows[8][256]`（8 KiB）再广播；V 解码次数 `n_cell × heads × 256` → `n_cell × kv_heads × 256`（16/2 时 8×）。K 仍按 head 重复解码。
+
+- 7221-token prefill，交错 3 轮：none 4791/4804/4813 ms，tq 12076/12075/12113 ms，比值 2.514–2.521（改前 13440 ms / 2.79×）⇒ **-10.1% 耗时 / +11.3% tok/s**；8 token 逐位一致。
+- 512-token 单流 decode，交错 3 轮：none 75.28 / tq 61.16 tok/s（比值 0.797–0.831，**-18.8%**），前 8 token 逐位一致；与历史 -6.65% 的 12 点差额**归因未定**（新 kernel 只影响 `key_launch ≥ 512` 的最后 23 步，不足以解释）。
+- 未归并：`resident_values`（key < 512 的三 kernel 路径）与 `attention_chunk_kernel`；未测双并发 512、满 262144。
+
 ### 262144 生产配置
 
 `runtime/sage-a1p5/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`。
@@ -169,4 +177,6 @@ v1 已证明底子可行且中英文输出连贯。基于上述实测数据，�
 - 正确性：真实 Sage + 真实草稿、32 token、`temperature=0` 语义，开启/关闭输出 `cmp` 字节一致；接受率 proposed=27 accepted=18 = 66.7%。
 - 速度：同一提示 32 token，关闭 77.42–77.48 tok/s，开启 46.69 tok/s（早期版本 19.38）。草稿 33.8 ms/轮（forward 16.0、logits 6.1、projection 5.5、sort 5.1），每轮 2.46 token，盈亏平衡需 ≤18.8 ms/轮，当前仍慢约 1.8 倍。**尚不可作为生产加速启用。**
 - 负结果：GPU selector 因每候选同步比 CPU 慢（29.66 vs 41.81 tok/s），需显式 `HERD_DFLASH2_SELECTOR=gpu` 才启用；workspace 复用对短样本无改善。
-- 未完成：草稿 KV 增量缓存、图模式捕获、`--batch 2` 双并发、512 token 与双并发的正式验收、KL/top1 独立对照。详见 `features/dflash2/VERIFICATION.md`。
+- **2026-11-27 PROFILE 实测**（`features/dflash2/VERIFICATION.md`）：短 ctx（22→52）每轮 `context` 0.89–1.38 ms、`output_copy` 0.08–0.19 ms、`layers` 15.6–22.3 ms ⇒ **草稿 KV 增量缓存不做**（ctx 侧仅占 forward 5–8%）；2047 前缀 `context` 58.2 ms，但 `layers` 535 ms（87%），缓存救不了长前缀。固定项 `logits` 6.1 + `selector_other` 10.9 ms 才是下一步。
+
+- 未完成：草稿 KV 增量缓存（已实测否决，见上）、图模式捕获、`--batch 2` 双并发、512 token 与双并发的正式验收、KL/top1 独立对照。详见 `features/dflash2/VERIFICATION.md`。
