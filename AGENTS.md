@@ -197,7 +197,7 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 ### 262144 生产配置
 
 `runtime/sage-a1p5/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`。
-`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES=turboquant-kv`，即直接启动就是 262144 + TurboQuant 形态；回到零补丁基线设 `HERD_MODULES=none`。
+`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES=none`（零补丁基线）；需要 TurboQuant 形态时显式设 `HERD_MODULES=turboquant-kv`（3-bit，质量已达标 top-1 9/9，但本部署 262144 下无净显存收益，见 §4「TurboQuant 3-bit 净收益」）。
 
 ## 5. 下一阶段优化切入点（v2+ 功能包路线，均须不改上游）
 
