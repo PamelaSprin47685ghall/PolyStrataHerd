@@ -412,6 +412,28 @@ rocprofv3 --pmc SQ_WAVES SQ_INSTS_VALU SQ_INSTS_SALU SQ_INSTS_LDS SQ_INSTS_VMEM 
 
 ## chunk_ 预算的代价与验收（2026-11-27）
 
+
+### 满载 262144 验收（2026-11-27，部分完成）
+
+**上下文边界（已实测确证）**：prompt 长度 = `--max-context` 时引擎直接拒绝：
+
+```
+READY 262144 stop
+ERR prompt (262144 tokens) + max_new (8) exceeds the context (262144)
+```
+
+⇒ 可用 prompt 上限 = **262136**（`max_context − max_new`）。修剪版（262,136 token，取自 /prep-262144 的 18 文件非循环拼接）已启动并确认在推进。
+
+**none 配置、262136-token prompt、GEN 8、`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`**（`/tmp/tqbench/full_trim.{out,log}`）：
+
+| 观测 | 值 |
+|---|---|
+| 加载 | 11.4 s（页面缓存热）；**10179 / 10240 专家**（11.5 GiB），VRAM 就绪 16,120,819,712 B ≈ 15.01 GiB，余 1001 MiB |
+| prefill 进度 | `PP 81920 262136 146695 558.4`（81,920 / 262,136 token 时 **558 tok/s**，累计 146.7 s） |
+| 边界 | 本轮预算在 prefill 完成前耗尽（剩余 180k token ≈ 320 s），**GEN 输出未取到**；进程已随会话结束，需下一轮重跑取完整 TTFT 与 8 token |
+
+**已可得出的结论**：none 在 262144 上下文的满载 prefill 吞吐从 7,221-token 的 1,529 tok/s 降到 82k token 时的 **558 tok/s**（O(n) attention 与 KV 池规模所致），且 **10179/10240 专家**可驻留——这与历史 10179 一致，说明 `score_` 16 MiB 时 262144 满载可加载。turboquant-kv 的满载（`score_` 512 MiB、9798 槽）**未测**。
+
 ### 专家槽的代价（已实测）
 
 262144 档、22-token prompt、GEN 8、`--batch 2 --kv q8_0 --vram-reserve-mib 1024`、md5 `0b8b23ab`：
