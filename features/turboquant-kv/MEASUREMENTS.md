@@ -310,6 +310,30 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 - 机制：prefill 的 grid 第三维 `count = chunk`（每次 4 token）提供并行度；decode 时 `count = 1`，grid 只剩 `dim3(splits≈2–3, kv_heads=2, 1) = 4–6 个 block`，旧 kernel 是 `dim3(splits, heads=16, 1) = 32–48 个 block`。归并后每 block 内 8 个 query head 串行复用一份 V 行，用串行度换掉了并行度。
 - 因此**生产形态（`--batch 2`，以 decode 为主）用新 kernel 是净损失**。
 
+## V 预解包（2026-11-27，负结果，已回滚）
+
+目标：prefill 每个 chunk（`chunk_ = 4`）都把全部 `key_launch` 个 key 的 V 行重新解包；改为每 (key, kv_head) 解包一次到 fp32 缓冲（`keys × kv_heads × 256 × 4 B`），`resident_fused_split` 从缓冲读 float。
+
+实现：`unpack_values` kernel（一 block 一行、256 线程、与 per-chunk 路径同一 `unpack` 表达式）+ 进程级 `v_stage`（按 `key_launch` 增长、跨层复用、增量解包、graph capture 时回退、`HERD_TURBOQUANT_VSTAGE=0` 可关）。逐位等价：改为只替换 V 值的来源，乘加顺序不变。
+
+| 配置 | prefill（7221-token、GEN 8、`--max-context 262144`） | 比值 |
+|---|---:|---:|
+| `none` | 4768 ms / 1514.4 tok/s | — |
+| 3-bit 改前 | 12076–12113 ms / 596–598 tok/s | 2.495–2.521× |
+| **3-bit + 预解包** | **12439–12477 ms / 579–581 tok/s** | **2.610–2.617×** |
+
+8 个输出 token 与 `none` 逐位一致（`32, 417, 39100, 314, 1906, 295, 13205, 1396`），`ctest -R turbo3` 2/2 PASS。
+
+诊断（`HERD_TURBOQUANT_VSTAGE` 默认开启时的 stderr）：
+`turboquant-vstage: keys=1024 cap=4096 decoded=1024 rows=0x781faee00000`
+⇒ 缓冲分配成功、解包已执行、`v_rows` 非空。`keys=1024` 同时揭示 **prefill 按 1024-token 块调用 `attend`**，`key_launch` 是该块的上界。
+
+结论：**unpack 不是 prefill 的瓶颈**。此前「每 MAC 19.1 ps vs 3.1 ps ⇒ 标量解包占主」的归因被本实验证伪——去掉 unpack 后 prefill 反而慢 3%。真实成本在 split kernel 的乘加/共享内存读循环（每 key 每 head 256 次标量 FMA，无寄存器阻塞），或改为读 fp32 缓冲后暴露的 global 延迟。
+
+已回退：`features/turboquant-kv/src/attention.hip` 恢复 3-bit 无预解包状态（`git checkout`），md5 `58cf5f2ecfbb8732b7b7cf226aad01e9`，`ctest -R turbo3` 2/2 PASS，工作树干净。
+
+下一步（未实施）：(i) 寄存器阻塞的 QK/PV 微内核（每 warp 载入 8 key × 4 dim 到寄存器、做 32 次 FMA，减少 shared 读与依赖停顿）；(ii) 把 prefill 的 K/V 解包成 fp16 后复用上游 Tensile GEMM —— 需要绕过 turboquant 的 KV 布局，工程量最大但能拿到 `none` 的 0.83 s attention。
+
 ## 3-bit prefill 归因（2026-11-27，双配置 kernel 账本）
 
 按用户方向：**不改位宽，专攻 3-bit 的 prefill 性能**。4-bit 一节保留为历史；当前二进制已回退到 3-bit（`git checkout 9e86764 -- features/turboquant-kv/src features/turboquant-kv/tests`，ctest 2/2 PASS，md5 `58cf5f2ecfbb8732b7b7cf226aad01e9`，23,747,968 B）。
