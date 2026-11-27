@@ -160,8 +160,8 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 - `Block` 50 → **66 B/128 dim**（2 B fp16 norm + 64 B 4-bit 索引），256-dim 头 100 → 132 B，K 仍 Q8_0。16 级 Lloyd-Max 码本（SQNR 20.18 dB，比 3-bit 的 14.62 dB 高 5.57 dB）；WHT/符号表/attention 乘加顺序未改。
 - Teacher-forced 9 样本：mean KL 0.00426（3-bit 0.00591）、max 0.01234（0.02644）、top-1 **9/9**（8/9）⇒ PASS。
 - 512-token 贪心：uniq 155、最优周期 9、匹配率 **0.060**、最长连续 8（3-bit 为 1.000 / 457）⇒ **period-55 完全周期退化已消除**；仍与 `none` 第 4 token 分叉（单步误差，不再级联）。
-- 性能：7221-token prefill 2.492×（3-bit 2.495×，+32% V 解码量无额外代价）、单流 512 decode 0.927（3-bit 0.930）。`ctest -R turbo3` 2/2 PASS；md5 `cd727c85ce5183702efd8e03efc0d60d`。
-- `scripts/serve-sage-a1p5.sh` 默认仍为 `none`：4-bit 是质量修复，但生产默认值的切换需先补双并发 512 与满 262144 实测。
+- 性能：7221-token prefill 2.492×（3-bit 2.495×，+32% V 解码量在 prefill 无额外代价）、单流 512 decode 0.927、**双并发合计 0.806–0.811（2 轮；3-bit 为 0.930）**——132 B/头 V 行在双流带宽压力下代价更大，这是质量的直接价格。`ctest -R turbo3` 2/2 PASS；md5 `cd727c85ce5183702efd8e03efc0d60d`。
+- `scripts/serve-sage-a1p5.sh` 默认仍为 `none`：4-bit 修复了质量，但双并发 decode 代价 -19%，切换生产默认值需要明确接受该代价并补满 262144 实测。
 
 ### 262144 生产配置
 
