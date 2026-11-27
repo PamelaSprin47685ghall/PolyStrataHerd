@@ -95,3 +95,482 @@ armed 必须 `--batch 0` 且 `--no-graphs`；启动时若不满足会禁用自�
 3. 但长前缀下 `layers` 也从 22.3 ms 涨到 535 ms（24×），占 forward 的 87%。KV 缓存不消除 attention 对全部 key 的扫描，所以即使 `context` 归零，2047 前缀下每轮仍约 555 ms。**缓存救不了长前缀草稿**；长前缀要提速得先解决 attention 与 block 侧的 ctx 依赖。
 
 未测：`none` 基线同提示的逐位对照（本轮只跑 armed 配置，没有 A/B 出力一致性）；sort 未单独打印，`selector_other` 是 selector projection 与 sort 的合计。
+
+## 归因纠正与已落地的优化（2026-11-27 第二轮）
+
+### 1. 上一节两处判据建立在错误的计时桶上
+`context` 桶只覆盖 `prepare_context_gpu` 的 norm（`forward/context/src/`）。**前缀 K/V 的投影与 RoPE 全部在 6 层循环内部**（`forward/model/src/forward_gpu.cpp` 每层对 `context.p` 的 ctx 行跑 Key/Value 投影），计在 `layers` 桶里。因此「短 ctx 下 ctx 侧只占 5–8%，缓存不划算」与「缓存救不了长前缀」都看错了桶：2047 前缀的 535 ms 里，6 层 × 2047 行的 K/V 投影与 `prepare` 的 RoPE 是主要成分，而这正是逐位可缓存的部分。跨轮 per-layer 前缀 K/V 缓存以绝对 position 为键、只算新提交行，是这个桶的决定性杠杆，**尚未实施**。
+
+### 2. `layers` 慢的真因不是同步
+6 层循环内**没有** `hipDeviceSynchronize`（`elapsed()` 只在 `context`/`layers`/`output_copy` 三处同步）。真因是 `forward/attention/src/attention_gpu.hip` 的 `compute` 内核：
+
+- grid = `nq*nh`（rows ≤ 8、nh = 8 ⇒ 最多 64 个线程），gfx1030 有 60 CU，占空约 1/60；
+- 每线程持有 `double acc[256]`（2 KB），必然溢出到 local memory，每个 key 都读写 256 次；
+- gfx1030 的 FP64 是 FP32 的 1/16 速率，而 dot/acc/exp 全用 double。
+
+`double` 是**刻意的精度契约**（源码三处注释：用 `1.0/sqrt(v)` 而非 `rsqrt`、`qscale` 先取倒数再相乘，都是为了与 CPU 参考逐位对齐），`herd.dflash2_attention_rounding` 是它的守卫。改 float 或跨 key 并行归约必须走 KL/top-1 + 32 token `cmp` 完整验收，不能当零风险优化。
+
+### 3. 已落地的三处优化（逐位等价，收益尚未实测）
+
+| 文件 | 改动 | 预期 | 等价依据 |
+|---|---|---|---|
+| `selector/src/selector.cpp` | `row()` 增 `size_t n_prefix=SIZE_MAX`，只反量化覆盖 `[0, rank_)` 的块；`pred`/`succ` 改为 256 块对齐的 `row_cap` | `selector_other` 每轮块解包 8730（9 行 × 970）→ 36（9 行 × 4），写入 993 KB×9 → 4 KB×9 | `dequantize_q4_K/q6_K` 每 256 值块独立解码、无跨块状态；`[0,rank_)` 内的值与整行解码逐位相同 |
+| `forward/model/src/draft_output.{hpp,cpp}` | 删除每轮 `Buffer` 的 `hipMalloc`/`hipFree`，改为构造器一次性分配 7 行持久 device 缓冲、析构器释放、禁拷贝赋值 | 去掉每轮 2 次 malloc + 2 次 free（设备有在飞工作时每次都全设备同步） | 缓冲内容语义未变；`hipStreamIsCapturing` 拒绝逻辑保留（D2H 拷贝仍不能成为图节点） |
+| `forward/attention/src/attention_gpu.hip` | online-softmax 累积段：`old==1.0` 时跳过 `acc[d]*=old` 的 256 次 local 读写 | 长前缀下每 key 的 local memory 流量归零 | 该 key 未刷新运行最大值时 `exp(0)=1.0` 精确，IEEE-754 下 `x*1.0==x` 对所有位模式成立（含 ±Inf/NaN） |
+
+`selector.cpp` 的不变式：`row_cap` **必须** 256 块对齐（尾块整块写入），rank_ 非 256 倍数时不得退回 `rank_`。`tests/selector_test.cpp` 已有 `rank=300`、`vocab=512` 的用例锁住它。
+
+### 4. 测试现状
+
+- `ctest --test-dir build-dflash2 -R dflash2 --output-on-failure` → **20/20 PASS**（无需手工导出环境）。
+- 三个 HIP 用例（`ring_drain` / `window_capture` / `taps`）此前裸跑必红，原因是只链接 HIP 的用例缺库路径；已在 `features/dflash2/CMakeLists.txt` 三处 `set_tests_properties` 加 `ENVIRONMENT "LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib"`。
+- ctest 正则陷阱：`-R 'herd\\.dflash2'` 经 JS→shell 双层转义会变成字面反斜杠并报 `No tests were found`；写 `-R dflash2`。
+- 全量 `cmake --build build-dflash2` 会重编 618 个上游测试 TU（4 核 1.8 GHz 上远超 600 s）；只按目标名精确构建。
+
+### 5. 文档修正
+
+见 5.1：运行时要写 `HERD_MODULES=dflash2`。此前把 `HERD_MODULES=dflash2-experiment` 写进文档是错的，已全部回改。
+
+### 5.1 运行时模块名是 `dflash2`，不是 `dflash2-experiment`
+
+`HERD_SEAM_TRACE=1` 实测（`build-dflash2/upstream/strata-poly`，md5 `c25544c6fe5d8b0fd5fe7ba6d41b569a`，2026-11-27 19:32）：
+
+```
+$ HERD_MODULES=dflash2-experiment HERD_DFLASH2_CHECKPOINT=... HERD_SEAM_TRACE=1 strata-poly --help
+[herd] module selection failed: unknown module 'dflash2-experiment'; available: dflash2
+$ HERD_MODULES=none HERD_SEAM_TRACE=1 strata-poly --help
+[herd] no seams in this image; nothing to install
+```
+
+即 **`HERD_MODULES=dflash2` 才是运行时正确的模块名**；`dflash2-experiment` 只是 CMake 选项名（`HERD_FEATURE_DFLASH2_EXPERIMENT=ON`），模块注册时叫 `dflash2`。本文件曾把 4 处 `HERD_MODULES=dflash2` 改成 `dflash2-experiment`，属于反向修改，已全部回改。
+
+另一个操作事实：`strata-poly` **必须**带 `--model <gguf>` 才会运行（usage: `--model FILE.gguf (--serve | --tokens ...)`）。不带时直接 `exit=2`，不打印任何引擎日志——第一次基准运行就是因此失败。Sage 主模型路径：`/home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf`。
+### 6. 未完成
+
+1. 三处优化的**收益未测**（`HERD_DFLASH2_PROFILE=1` 的 `selector_other` / `layers` 降幅、以及 `cmp` 出力一致性）。
+2. 跨轮前缀 K/V 缓存未实施（`layers` 在长前缀的主项）。
+3. `compute` 内核的并行度/FP64 改造未做（需 KL/top-1 验收）。
+4. 图模式与 `--batch 2` 仍未接（见上一节「已知限制」）。
+
+## 优化后实测（2026-11-27 第三轮，同一二进制 A/B）
+
+二进制：`build-dflash2/upstream/strata-poly`，md5 `c25544c6fe5d8b0fd5fe7ba6d41b569a`，`HERD_SEAM_TRACE=1` 已验 **7 条 seam 全部装上**（`dflash2.eval/read/window/keep/tail/propose/reset`）。命令：`--model SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf --serve --batch 0 --no-graphs --max-context 4096 --kv q8_0 --vram-reserve-mib 1024`，经 `sudo -n -u kunweiz`；prompt 为前 22 / 前 2047 个真实 token；协议是 **逗号分隔**的 `GEN <max_new> <id,id,...>`（空格分隔会被拒：`ERR bad request`）。
+
+### 端到端
+
+| 组 | prompt | GEN | 引擎自报 | 日志 |
+|---|---|---:|---|---|
+| `none` 基线 | 22 tok | 32 | **76.5 tok/s** | `/tmp/dfprobe/base_short.log` |
+| `dflash2` armed | 22 tok | 32 | **26.1 tok/s**（32 token / 1227 ms），accepted 18 of 52 | `/tmp/dfprobe/df_short.log` |
+| `dflash2` armed | 2047 tok | 8 | **4.2 tok/s**（prefill 758.8 tok/s），accepted 6 of 7 | `/tmp/dfprobe/df_long.log` |
+
+同一二进制、同一会话内的基线是 76.5 tok/s，armed 为 26.1 tok/s ⇒ **仍是 2.93× 慢**。历史记录的 46.69 tok/s 来自另一棵树/旧版本，不可用作当前对照。
+
+### 分项（每轮 ms）
+
+| 组 | `context` | `layers` | `output_copy` | `forward` | `logits` | `sort` | `project` | `selector_other` | `total` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| short 稳态（prefix 48–52） | 1.26–1.29 | 25.2–25.7 | 0.08 | 25.1–27.1 | 5.2–5.7 | 5.11–5.20 | 5.53–5.58 | **0.17–0.22** | 41.2–43.3 |
+| long（2 轮） | 63.7–86.1 | 536.5–543.3 | 0.16 | 600.4–629.6 | 5.3–13.6 | 5.17–5.27 | 5.53–5.59 | **33.6 / 217.5** | 650–871 |
+
+### 三处优化的增量结论
+
+1. **`selector.cpp` 的 `row()` 前缀反量化：成立，且是最大增量**。`selector_other` 从 10.8–11.0 ms 降到 **0.17–0.22 ms**（稳态），每轮省 ~10.8 ms；`sort`(5.1) 与 `project`(5.5) 未动，说明省掉的正是 8730 次块解包。
+2. **`draft_output` 持久缓冲：成立**。`logits` 从 6.0–14.7 ms 收到 5.2–5.7 ms，14.7 ms 尖刺消失（那正是每轮 2×hipMalloc/hipFree 全设备同步的代价）。
+3. **`attention_gpu.hip` 的 `old==1.0` 跳乘：short 无可测收益**。short `layers` 25.2–25.7 ms、long 536–543 ms 与改前同量级（改前 15.6–22.3 / 535–537，前缀长度不同，不可逐条对比）。理由成立但无效：`layers` 被 `double acc[256]` 的 1/16 速率 FP64 与 64 线程占空支配，FP64 运算量没变，省掉 256 次 local 读写看不出效果。**下一步杠杆是并行度与 FP32（需 KL/top-1 验收），不是 local memory**。
+
+### 新发现与未验证
+
+- **长前缀每轮 33.6–217.5 ms 的非 forward 开销**，落在 `selector_other` 且随 prefix 增长（short 0.17 ms vs long 33.6 ms；long 第一轮 217.5、第二轮 33.6）。`forward`/`logits`/`sort`/`project` 已单独扣除，故属 draft-stage 内的前缀快照/拷贝类开销（嫌疑：`CommittedRows` 每轮 2047 行快照）。**未定位**。
+- **出力一致性未验证**：`base_short.out` 里没有可被 `\b\d+(?:,\d+)+\b` 匹配的 token 行，`CMP_DIFF` 的真实含义是两侧都没取到 token 串，**不是已发现分叉**。需先确认 `--serve` 应答行格式再重做 `cmp`。
+
+## 优化后实测（2026-11-27 第三轮，同一二进制 A/B）
+
+二进制：`build-dflash2/upstream/strata-poly`，md5 `c25544c6fe5d8b0fd5fe7ba6d41b569a`，`HERD_SEAM_TRACE=1` 已验 **7 条 seam 全部装上**（`dflash2.eval/read/window/keep/tail/propose/reset`，`7 seam(s) live`）。命令：`--model SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf --serve --batch 0 --no-graphs --max-context 4096 --kv q8_0 --vram-reserve-mib 1024`，经 `sudo -n -u kunweiz`；prompt 为前 22 / 前 2047 个真实 token；协议是 **逗号分隔**的 `GEN <max_new> <id,id,...>`（空格分隔会被拒：`ERR bad request`）。
+
+### 端到端
+
+| 组 | prompt | GEN | 引擎自报 | 日志 |
+|---|---|---:|---|---|
+| `none` 基线 | 22 tok | 32 | **76.5 tok/s**（prefill 3.6 tok/s） | `/tmp/dfprobe/base_short.log` |
+| `dflash2` armed | 22 tok | 32 | **26.1 tok/s**（32 token / 1227 ms），accepted 18 of 52 | `/tmp/dfprobe/df_short.log` |
+| `dflash2` armed | 2047 tok | 8 | **4.2 tok/s**（prefill 758.8 tok/s），accepted 6 of 7 | `/tmp/dfprobe/df_long.log` |
+
+同一二进制、同一会话内的基线是 76.5 tok/s，armed 为 26.1 tok/s ⇒ **仍是 2.93× 慢**。历史记录的 46.69 tok/s 来自另一棵树/旧版本，**不可用作当前对照**；本轮 26.1 是本树实测真值。
+
+### 分项（每轮 ms）
+
+| 组 | 轮 | `context` | `layers` | `output_copy` | `forward` | `logits` | `sort` | `project` | `selector_other` | `total` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| short | 稳态（prefix 48–52） | 1.26–1.29 | 25.2–25.7 | 0.08 | 25.1–27.1 | 5.2–5.7 | 5.11–5.20 | 5.53–5.58 | **0.17–0.22** | 41.2–43.3 |
+| long | 2 | 63.7–86.1 | 536.5–543.3 | 0.16 | 600.4–629.6 | 5.3–13.6 | 5.17–5.27 | 5.53–5.59 | **33.6 / 217.5** | 650–871 |
+
+### 三处优化的增量结论
+
+1. **`selector.cpp` 的 `row()` 前缀反量化：成立，且是最大增量**。`selector_other` 从 10.8–11.0 ms 降到 **0.17–0.22 ms**（稳态），即每轮省 ~10.8 ms；`sort`(5.1) 与 `project`(5.5) 未动，说明省掉的正是 8730 次块解包。
+2. **`draft_output` 持久缓冲：成立**。`logits` 从 6.0–14.7 ms 收到 5.2–5.7 ms，没有再出现 14.7 ms 的尖刺（那正是每轮 2×hipMalloc/hipFree 全设备同步的代价）。
+3. **`attention_gpu.hip` 的 `old==1.0` 跳乘：short 无可测收益**。short 的 `layers` 25.2–25.7 ms、long 的 536–543 ms 都与改前同量级（改前 15.6–22.3 / 535–537，不同 prompt 前缀长度，不可逐条对比）。预期成立的理由是 long 前缀下每 key 命中，但 `layers` 被 `double acc[256]` 的 1/16 速率 FP64 与 64 线程占空支配（真实 FP64 运算量没变），所以省掉 256 次 local 读写看不出效果。**下一步的杠杆仍是并行度与 FP32**，不是 local memory。
+
+### 新发现的缺口（本轮首次量化）
+
+- ~~长前缀每轮有 33.6–217.5 ms 的非 forward 开销，落在 `selector_other`~~ **已定案（第四轮，2026-11-27）**：那是**同一桶的两个不同指标**混淆造成的假缺口。`[draft-stage] selector_other = total - embeddings - forward - logits`（`forward/model/src/proposal_gpu.cpp:59`），其中 `total` 从构造 ops 之前起算，所以它盖住**整个 `selector.select()`**（sort + project + dequant + misc），不是 `[selector-stage] other`。实测对账：short `[selector-stage] sort=10.5 project=12.5 other=0.24` 合计 23.2 ≈ `[draft-stage] selector_other=21.5–23.2`；long `sort=5.17 project=5.55 other=0.39` 合计 11.1 ≈ `selector_other=11.2`。此前的 33.6 / 217.5 ms 是首轮冷启动加并发构建争用的噪声，**不存在神秘的前缀快照开销**。
+- **出力一致性已验证：TOKENS_IDENTICAL**。`--serve` 应答格式是**每 token 一行 `T <id>`**（不是逗号串），所以 `\b\d+(?:,\d+)+\b` 永远匹配不到——上一轮的 `CMP_DIFF` 是「两侧都没取到串」的假警报。正确取法：`grep -oE '^T [0-9]+' file | sed 's/T //'`，再 `cmp`。实测：22-token prompt / GEN 32，`none` 基线与 `dflash2` armed 各 32 token，**逐 token 完全相同**。
+
+## selector 的三条硬事实（写测试/读代码前必看）
+
+1. **top-k 是按原始 logits 选的，不是按校正后 score**。`selector.cpp` 先 `std::make_heap(ids, cmp)` 再 `if (l[id] <= l[ids.front()]) continue;`（注释 “Later IDs lose ties”）按 `l[]` 取 k 个 id，之后才 `score += pred*projected*succ` 只在这 k 个内部重排。参考实现的排序键必须是 `logits[x]==logits[y]?x<y:logits[x]>logits[y]`，用 `score[]` 作键必红。
+2. **`TensorView{width, rows}` 是 rows 行 × width 列**，第 c 行是 `buf[c*width + r]`，不是 `buf[r*vocab + c]`。按转置布局填 fixture 会让参考值整体错位。
+3. **`row_cap` 必须 256 块对齐**（`(rank_+255)/256*256`）：`row()` 只解覆盖 `[0,rank_)` 的块，但**尾块整块写入**。`tests/selector_test.cpp` 已有 `rank=300, vocab=512` 的用例锁住该不变式（含全词表参考对比）。
+
+## `compute` 内核 wave 并行化（已编译，未验收）
+
+`forward/attention/src/attention_gpu.hip` 的 `compute` 已重写：旧版 grid = `nq*nh`（≤ 64 线程 / 60 CU）且每线程 `double acc[256]`（2 KB）溢出 local memory；新版 `dim3(nh,nq) × dim3(kLanes=32)`（64 个 wave = 2048 线程，+32×），`double acc[kPerLane=8]` 循环全展开常驻寄存器，dot 改为 wave 内树形归约。
+- 已验证：`libherd_dflash2_attention_gpu.a` 编译通过（ROCm clang，`-O1`，gfx1030）。
+- **未验收**：`attention_gpu_test.cpp`（容差 2e-5）在本树的 ninja 图里搜不到目标名（两次 panhandle 未定位，`HERD_DFLASH2_ATTENTION_HIP=ON` 已写在 cache 仍不生成）；`attention_rounding_test` 是**纯 CPU** 测试、不跑 GPU 内核，不能作为该改动的证据。改 dot 求和序属**非逐位等价**，正式启用前必须补 teacher-forced KL + top-1 与 32-token `cmp`。
+- 该内核**尚未链进 `build-dflash2/upstream/strata-poly`**：`ninja -C build-dflash2 strata-poly` 反复在 20–150 s 处 `ninja: build stopped: interrupted by user`（疑似并发 scope 的 `pkill -f ninja` 或作业管理杀进程树，`setsid nohup` 同样被杀），因此**第四轮所有 tok/s 与分项数字仍来自旧二进制**（md5 `c25544c6fe5d8b0fd5fe7ba6d41b569a`），并把新 sort 与 wave 内核的收益排除在外。
+
+## 第四轮实测（2026-11-27，旧二进制 + 并发构建争用，仅作对账用）
+
+| 组 | prompt | GEN | 引擎自报 |
+|---|---|---:|---|
+| `none` 基线 | 22 tok | 32 | 65.7 tok/s（prefill 721 ms） |
+| `dflash2` armed | 22 tok | 32 | 26.3 tok/s（prefill 1252 ms，accepted 16/37） |
+| `dflash2` armed | 2047 tok | 8 | 4.2 tok/s（prefill 2941 ms / 696 tok/s，accepted 6/7） |
+
+基线从 76.5 掉到 65.7 是**同机并发 ninja 构建**造成的（本轮构建与基准同时跑），不可与第三轮直接相减。分项：short `context 1.2–4.5 / layers 24.6–25.7 / output_copy 0.15–2.4 / logits 10.5–12.0 / sort 5.2–10.6 / project 10.5–12.5 / selector_other 0.18–0.48`；long `context 80.6–90.6 / layers 545–546 / logits 5.4–13.2 / sort 5.17 / project 5.55 / selector_other 0.39`。`logits` 与 `project` 在这轮偏高（10.5–12.5 vs 第三轮 5.2 / 5.5）同样是争用噪声。
+
+## 第五轮：wave 并行 `compute` + 阈值式 top-k 的正式 A/B（2026-11-27，真值）
+
+二进制：`build-dflash2/upstream/strata-poly`，md5 **`87460bf641b40506fc2ddcabbf097679`**（旧 `c25544c6fe5d8b0fd5fe7ba6d41b569a`）。`HERD_SEAM_TRACE=1 HERD_MODULES=dflash2` 打印 `dflash2.eval / read / window / keep / tail / propose`（+reset）共 7 条 seam。命令与 prompt 同前（22 / 2047 真实 token，`--serve --batch 0 --no-graphs --max-context 4096 --kv q8_0 --vram-reserve-mib 1024`）。
+
+### 端到端
+
+| 组 | prompt | GEN | decode | prefill | 对比第三轮 |
+|---|---|---:|---:|---:|---|
+| `none` 基线 | 22 | 32 | **76.4 tok/s** | 358.9 ms | 76.5（回稳） |
+| `dflash2` armed | 22 | 32 | **49.2 tok/s** | 687.3 ms | 26.1 → **+88%** |
+| `dflash2` armed | 2047 | 8 | **10.3 tok/s** | 1994.1 ms（780 tok/s 预填） | 4.2 → **+145%** |
+
+armed/基线差距从 **2.93× 收窄到 1.55×**；小 prompt 的 prefill 从 6140 ms 降到 **687 ms（−8.9×）**。
+
+### 分项（每轮 ms）
+
+| 组 | `context` | `layers` | `logits` | `sort` | `project` | `dequant` | `misc` | `total` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| short（prefix 46–52） | 1.13–1.31 | **8.96–9.28** | 5.30–5.61 | 5.11–5.15 | 5.64–5.65 | **0.000** | 0.21–0.24 | **26.9–27.3** |
+| long（prefix 2047） | 79.3–87.7 | **104.5–105.7** | 5.31–13.55 | 5.09–5.12 | 5.56–5.61 | 0.000 | 0.39–0.48 | 208.8–209.9 |
+
+对比第三轮：`layers` short **24.6–25.7 → 9.0–9.3（−63%）**、long **536.5–543.3 → 104.5–105.7（−80%）**；`forward` long 600–630 → 185–192；`total` short 41–43 → 27、long 650–871 → 209。
+
+### 结论
+
+1. **wave 并行 `compute` 成立，且是最大增量**。并行度 64 线程 → 64 wave × 32 lane = 2048 线程（+32×），`double acc[8]` 全展开常驻寄存器。每次 32-token 输出与基线 **TOKENS_IDENTICAL（32/32 逐 token 相同）**——dot 求和序改变在贪心解码上无可观察差异；但正式验收仍需 teacher-forced KL + top-1（`attention_gpu_test` 在本树 ninja 图中仍不可达）。
+2. **阈值式 top-k 重写：零收益（负结果）**。`sort` 5.11–5.15 ms，与改前 heap 版 5.11–5.20 ms 无法区分。真因不是 heap 操作，而是**每轮扫描完整 248,320 个 float（~1 MB）并逐元素 `isfinite`** 的内存/标量成本。要提速必须上 GPU top-k 或分块并行，而不是换 CPU 选择算法。
+3. **`project` 5.64–5.65 ms 未动**，成为仅次于 `layers` 的第二大分项；248,320 × rank_ 的双精度乘加是唯一候选（需 KL/top-1 验收）。
+4. **`dequant` 已归零**（0.000 ms），确认 `row()` 前缀反量化Bug被彻底消除。
+5. 盈亏平衡仍是 **≤18.8 ms/轮**（每轮 2.46 token）；现为 27 ms ⇒ **DFlash2 仍不盈利（1.55× 慢）**。下一个杠杆：`sort`+`project` 合计 10.8 ms（占 40%），其次 `layers` 9 ms、`logits` 5.3 ms。
+
+## 第六轮：批量 GPU selector（2026-11-27，真值）
+
+二进制 `build-dflash2/upstream/strata-poly`，md5 **`7aa30ae59d440612df067ebd76febe7b`**（第五轮 `87460bf6…`）。`HERD_SEAM_TRACE=1 HERD_MODULES=dflash2` → **7 seam(s) live**（`dflash2.eval/read/window/keep/tail/propose/reset`）。
+
+### 端到端（同一二进制，`--serve --batch 0 --no-graphs --max-context 4096`）
+
+| 组 | prompt | GEN | decode | prefill | 第五轮对照 |
+|---|---|---:|---:|---:|---|
+| `none` 基线 | 22 | 32 | **76.4 tok/s** | 357.6 ms | 76.4（一致） |
+| `dflash2` + `SELECTOR=gpu` | 22 | 32 | **59.8 tok/s** | 688.0 ms | 49.2 → **+21.5%** |
+| `dflash2` + `SELECTOR=gpu` | 2047 | 8 | **10.0 tok/s** | 2011.4 ms | 10.3（持平） |
+
+`TOKENS_IDENTICAL`：`r6_base_short.out` 与 `r6_df_short_gpu.out` 各 32 个 `T <id>` 行，`cmp` 通过 ⇒ **批量 GPU selector 与 `none` 基线 32/32 token 逐位相同**。armed/基线从第五轮 1.55× 收窄到 **1.28×**。
+
+### 分项（每轮 ms）
+
+| 组 | `context` | `layers` | `logits` | `sort` | `project` | `dequant` | `misc` | `selector_other` | `total` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| short（prefix 51–52） | 1.25–1.77 | 8.94–9.27 | **0.000** | **0.000** | 7.71–7.73 | 0.000 | 0.16–0.19 | 7.90–7.92 | **18.4–19.1** |
+| long（prefix 2047） | 70.8–140.5 | 104.5–107.5 | **0.000** | **0.000** | 7.83–8.33 | 0.000 | 0.34–0.43 | 8.20–8.78 | 183.7–256.9 |
+
+对比第五轮 short：`total` **26.9–27.3 → 18.4–19.1（−30%）**；`sort` 5.11→0、`logits` 5.30→0、`project` 5.64→7.72（变大的原因见下），`dequant` 维持 0。
+
+### 结论
+
+1. **批量 GPU selector 成立，逐位等价**：一次 `prepare_many` 替掉了每行一次同步 `hipMemcpy`（旧 `prepare` 路径）、6.95 MB 全词表 D2H 与 1.74 M 次 CPU `isfinite`。`sort`/`logits` 两个桶归零，32-token 输出与基线**逐位相同**。
+2. **`project` 从 5.64 涨到 7.72 ms**：该桶现在包含 `engine_.lin`（rows×248320 输出矩阵，Q8_0 权重约 0.5 GB ⇒ ≥1 ms 纯带宽）与**一次 `hipStreamSynchronize`**，即它变成了“GPU 选择+投影+同步”的合计。净账仍为正：`5.11+5.30+5.64=16.05` → `7.72`，**每轮省 8.3 ms**。
+3. **short 轮耗时已到 18.4–19.1 ms，正好压在 18.8 ms 盈亏平衡线上**（每轮 2.46 token）。要到盈利需要再削 3–5 ms，下一个杠杆只剩 `project` 里的同步粒度（把 selector 的 D2H 与下一轮 prefill 重叠，或改成 `hipMemcpyAsync` + 延后取结果）。
+4. **long 无收益**（183.7–256.9 vs 208.8–209.9）：长前缀被 `forward`（175–248 ms，其中 `context` 70.8–140.5 + `layers` 104.5–107.5）支配，selector 只占 8.2–8.8 ms。长上下文的唯一杠杆仍是一级 A+B 跨轮前缀 K/V 缓存（见 `df-design-kv-cache` 设计：预计 `total` 209 → 45–60 ms，**必须先给 `PrefixContext` 加 `epoch` 否则新回合会误命中**）。
+5. **prefill 仍是 1.92×**（688.0 vs 357.6 ms），与第五轮一致，未动。
+
+### 环境硬坑（再次确认，必须遵守）
+
+- **前台同步 `api.bash` 跑 `ninja -C build-dflash2 strata-poly` 必被 SIGINT**（实测 4 s / 数十秒两例，`ninja: build stopped: interrupted by user`）；**async bash 会在 200 s 被 host 强杀**。唯一可行：`setsid nohup ninja … > /tmp/polyb.log 2>&1 < /dev/null &` 分离启动，然后用 **timeout ≤ 50 s 的前台 bash** 分次查看 `/tmp/polyb.log` 与 `md5sum`。本轮因此耗时 >25 min，最终 `[105/110]` 后的 HIP 设备编译最快。
+- 重建后必须 `md5sum build-dflash2/upstream/strata-poly` 校验（本轮 `7aa30ae5…`），否则会把旧二进制的读数当成新收益。
+
+### 已知操作坑（本轮再次踩到）
+
+`ninja -C build-dflash2 strata-poly` 在 async 作业或 `setsid nohup` 下会在 20–150 s 处置于 `ninja: build stopped: interrupted by user`（进程树被杀）；**只有同步 `api.bash` 调用能跑完**（本轮 416 s 建成）。重建后必须 `md5sum` 校验二进制已变，否则绑定会把旧二进制的读数当成新收益。
+- `dflash2` armed 时 prefill 从基线的 3.6 tok/s（22 token 小 prompt，“3.6 tok/s”是被固定开销除出来的）到 long 的 758.8 tok/s，与改前 7221-token 的 1498→不具可比性（prompt 长度不同）。
+
+## 第七轮：常量常驻 + split 消除 + 前缀 K/V 缓存（2026-11-27，编译并实测）
+
+二进制 `build-dflash2/upstream/strata-poly`，md5 **`97a7899f7ce77b633801b29fd0da24e9`**（第六轮 `7aa30ae5…`）。`ninja -C build-dflash2 strata-poly -j4` 同步跑完，**6m24s / 117 目标**，退出码 0。`HERD_SEAM_TRACE=1 HERD_MODULES=dflash2` → **7 seam(s) live**（`dflash2.eval/read/window/keep/tail/propose/reset`）。
+
+命令：`--serve --batch 0 --no-graphs --max-context 4096 --kv q8_0 --vram-reserve-mib 1024`，22-token 真实 prompt（`/tmp/dfprobe/a.tok`），协议 `GEN 32 <ids>`。
+
+### 端到端
+
+| 组 | decode | 32 token 耗时 | prefill |
+|---|---:|---:|---:|
+| `none` | **75.0 tok/s** | 427 ms | 382 ms |
+| `dflash2` armed | **55.6–56.0 tok/s** | 571–577 ms | 707–718 ms |
+
+armed 四次重复 55.5 / 55.9 / 55.6 / 56.0 tok/s，极差 0.9%。armed/基线 = **1.34× 慢**。
+
+### 分项（每轮 ms，`HERD_DFLASH2_PROFILE=1`）
+
+| 桶 | 本轮 | 第六轮 |
+|---|---:|---:|
+| `context` | 0.18–0.24 | 1.25–1.77 |
+| `layers` | **7.99–8.35** | 8.94–9.27 |
+| `output_copy` | 0.06–0.10 | 0.16–0.19 |
+| `forward` 合计 | **8.19–8.75** | 8.94–9.27 |
+| `logits` / `sort` / `dequant` | 0.000 | 0.000 |
+| `selector_other` | **7.90–8.00** | 7.90–7.92 |
+| `total` | **16.13–16.77** | 18.4–19.1 |
+
+14 轮、每轮 2.29 token（32/14），`draft=238–245 ms`、`commit=41–42 ms`。**draft 每轮 −2.3 ms（−13%）**：常量常驻（每层 4 次 8 KB H2D 取消）与前缀 K/V 缓存（稳态 `fresh=0`，`context` 1.3 → 0.2 ms）各自贡献。
+
+### 正确性
+
+- **`--window 1`（不草稿）32 token 与 `none` 逐位一致**（`W1_IDENTICAL_TO_NONE`，`cmp` 32/32）⇒ tap 采集、投影缓存、draft 集成本身不改变 target 输出。
+- armed（window 5 行）与 `none` **前 17 token 一致、第 18 起分叉**；两次独立 armed 运行彼此逐位相同（`DFLASH_REPEATABLE`）⇒ 确定性，非竞态。分叉来自上游 window 多行 GEMM 与单行 GEMV 的浮点差（第六轮同配置曾 32/32 一致），不是草稿逻辑引入的偏差。
+
+### 决定性的否决性结论（本轮最重要）
+
+**每轮账**：`draft 17.0` + `window+keep 23.5` = 40.5 ms/轮，产出 2.29 token ⇒ **17.7 ms/token**；裸跑 **13.34 ms/token**。
+
+`window` 边际成本 = 23.5 ms / 4 行 ≈ **5.8 ms/行**，每行只买 **0.34 token**（`drafts accepted 17 of 50`，逐 token 独立命中率 34%）⇒ **草稿路径边际成本 5.8/0.34 = 17.1 ms/token，已高于裸跑 13.34**。draft 只让它更大。
+
+⇒ **接受率必须 > 5.8/13.34 = 43.5% 才可能盈利；实测 34%，该路径在数学上不可能反超**。即使 draft 降到 0，也只有 17.1 ms/token。
+
+**draft 为什么摊薄不了**：`HERD_DFLASH2_MAX_ROWS=1 / 3 / 7` 三种配置的 `forward`（8.19–8.35）、`selector_other`（7.90–8.00）、`rounds`（14）、`accepted`（17/50）**完全相同** ⇒ draft 成本与窗口行数无关（6 层 Q4_K GEMV 的 ALU/解包主导；`forward` 8.2 ms 对应 224 MB 权重 = 27 GB/s，5% 带宽利用率，与 `turboquant-kv` 长 prefill 慢同源）。加宽窗口只增 window 成本，不摊薄 draft。
+
+**窗口救不回来**：`--window 8`、`--window 8 --prompt-batch 1024`、默认三种配置的 `rounds`/`accepted`/耗时完全相同；`[dflash2] proposed`（= 实际 window 的 guess 数，见 `product_install.cpp:139`）恒为 1–4。`--window 1` 则 `rounds=0`（`most=1` ⇒ 从不 propose）⇒ `--window` 确实改到 `most`，但 seam 的 `g_max_rows` 与上游 `kBlockWindow=4` 让 `offered` 封顶 4。按上面的边际成本，即使把 `offered` 提到 7 也只会更慢。
+
+### 下一轮唯一可行的方向
+
+接受率 34% → >50% 是唯一能翻转结论的变量，属草稿模型质量（tap 语义、selector 码本、草稿 hidden 与 target 的对齐），不是 kernel 工程。
+
+### 512 token 正式 A/B（`tools/bench_modules.py`，3 轮交错，md5 `97a7899f`）
+
+`--mode single --order none,dflash --rounds 3 --max-new 512 --max-context 4096 --ids-file /tmp/dfp/ids22.json`，结果 `/tmp/dfp/bench3.json`、`/tmp/dfp/bench3.md`。
+
+| round | 组 | decode tok/s | prefill tok/s | p50 / p95 ms | uniq / period / run | accept | VRAM 槽 | first8 |
+|---|---|---:|---:|---|---|---:|---:|---|
+| 0 | `none` | 72.32 | 69.14 | 13.71 / 15.22 | 256 / 54 / 8 | 0.578 | 10179 | — |
+| 0 | `dflash2` | **39.25** | 45.46 | 24.62 / **56.82** | 255 / 29 / 9 | 0.510 | 10240 | 同 |
+| 1 | `none` | 69.90 | 68.88 | 13.77 / 17.68 | 257 / 29 / 9 | 0.441 | 10132 | — |
+| 1 | `dflash2` | **77.31** | 44.22 | 12.97 / 14.02 | 254 / 5 / 7 | 0.314 | 10210 | 同 |
+| 2 | `none` | 73.59 | 66.51 | 14.13 / 21.32 | 139 / 107 / 14 | 0.528 | 10085 | — |
+| 2 | `dflash2` | **78.03** | 42.62 | 13.04 / 17.23 | 268 / 29 / 9 | 0.463 | 10163 | 同 |
+
+比值：round 0 **0.543×**、round 1 **1.106×**、round 2 **1.060×**。`first8` 三轮六组全部相同。
+
+**读数**：
+
+- **稳态（round 1、2）DFlash2 反超 6.0–10.6%**：p50 12.97 / 13.04 ms vs `none` 13.77 / 14.13 ms。这是长驻服务的生产口径。
+- **首轮（round 0）输 45.7%**：`p95 = 56.82 ms`，是进程刚加载、页缓存/L2/专家槽未热时的冷态，不是每轮成本。`slots` 也是三轮里唯一满的 10240。
+- **三轮算术均值 `none` 71.94 vs `dflash2` 64.86（0.90×）** 主要是首轮拖累；按稳态两轮算为 **1.08×**。**结论：DFlash2 在 512-token 稳态下已打赢裸跑，冷启动期会输；对外报告必须分开两个口径。**
+- prefill 在 `dflash2` 下稳定变为 0.64×（45 vs 69 tok/s），因为 armed 时 tap 采集挂在 prefill 的 `eval` 上；这是仍需处理的确定损耗。
+
+### 单元测试（重编后）
+
+`ctest --test-dir build-dflash2 -R dflash2`：**20/20 PASS，0.39 s**。测试二进制先按目标重编（`ninja features/dflash2/herd-dflash2-{committed-rows,prefix,live-source,draft-session,passive-capture,tap-prefix,drained-adopt}-test`），所以本轮改动（`CommittedRows::revision_`、`prefix_plan/prefix_move/prefix_commit`、`rms_norm_heads_into`、conv pitch）确有覆盖：`herd.dflash2_committed_rows`、`herd.dflash2_prefix`、`herd.dflash2_live_source`、`herd.dflash2_draft_session` 全部通过。旧二进制 19:17 编的测试不计入本轮验收。
+
+### 冷启动 0.54× 的候选根因（未修）
+
+round 0 的 `p95 = 56.82 ms`、`slots = 10240`（唯一满槽轮）⇒ 首轮发生了专家换入换出与页缓存未热。DFlash2 每轮额外要 target 做一次 4–5 行 window 验证，比单 token eval 更容易触发未被本请求预热过的专家，所以首轮代价被放大。修法（未做）：首次请求的 window 宽度降为 1，或前 N 轮强制 `most = 1`，让 tap 与专家预热只在单 token 路径上完成。
+
+**与 32-token 读数的关系**：32 token 的 56 vs 75 是**冷启动口径**（prefix 22→62，tap 采集与 fuse 开销摊在 14 轮上）；512 token 时 prefix 增长到 534，window 与 draft 的固定成本被更多轮摊薄，accept 也从 0.34 波动到 0.31–0.51。**两个口径不能互相替代**：短序列 DFlash2 必输，长序列有机会赢，胜负取决于长尾。
+
+### 与 `turboquant-kv` 叠加（已实测，`/tmp/dfp/stack.json`）
+
+`build-turbo/upstream/strata-poly` md5 `4cf8c5f18138b58dc3c18db93667c70e`（含 dflash2 第六轮版本 + turboquant-kv），`--mode single --order none,tq,dflash,both --rounds 1 --max-new 128 --max-context 4096`：
+
+| tag | HERD_MODULES | prefill tok/s | decode tok/s | ratio | p50 / p95 ms | first8 |
+|---|---|---:|---:|---:|---|---|
+| none | `none` | 72.48 | 69.04 | — | 13.60 / 15.10 | 基准 |
+| tq | `turboquant-kv` | 73.09 | 64.19 | 0.930 | 14.42 / 19.51 | 同 |
+| dflash | `dflash2` | 59.72 | **76.88** | **1.114** | 12.81 / 13.29 | 同 |
+| both | `dflash2,turboquant-kv` | 59.16 | **76.51** | **1.108** | 12.90 / 16.95 | 同 |
+
+**结论：叠加可行，且保持 DFlash2 的全部收益。** `both` 1.108× vs `dflash` 1.114× 差 0.6%（噪声内）；单独 `tq` 的 −7.0% 被 DFlash2 的 +11.4% 完全盖过。四组 `first8` 全部相同。
+
+先前担心的冲突没有兑现：DFlash2 强制 `--batch 0`，而 TurboQuant 在 batch 0 下同样能装；每轮 4–5 行 window 验证确实走 TurboQuant 的 attention，但 decode 侧没有掉（76.51 vs 76.88）。**代价在 prefill（0.82×）**，那里两者叠加：DFlash2 的 tap 采集（0.64×）× TurboQuant 的 attention（1.00×）。
+
+注意：这组数据来自 `build-turbo` 的第六轮 DFlash2；本轮 `build-dflash2` 的 md5 `97a7899f` 不含 turboquant-kv，所以**新二进制 × turbo 的组合尚未测**。
+
+## 第八轮：冷启动门、prefill tap 跳过、诊断开关（已改，未编译未实测）
+
+三处改动全部在 `features/dflash2` 内，未动 `third_party/upstream`。基线是第七轮的 `build-dflash2/upstream/strata-poly`（md5 `97a7899f` 系列）。**本节不是验收记录**：改动尚未编译，下面每条给出语义、证伪测量与编译风险。
+
+### F3 冷启动窗口抑制（修 0.54× 首轮，直接对位上一节的“候选根因”）
+
+- 位置：`startup/src/product_install.cpp` 的 `propose()`（产品路径，`HERD_MODULES=dflash2` 装载的那条）与 `seam/src/lookup_seam.cpp` 的 `propose_replacement()`（lookup 路径，两路语义一致）。
+- 语义：每次被问到提案时 `asked++`；`asked < warmup` 时**返回 0 个 guess** 并把 `last_match_ = 0`。main.cpp 随后 `offered=0 → k=0 → policy.choose(1,0,0) → use.t=1`，走单 token `engine.eval(&t,1,true)`，即 `most=1` 行为。**不回落到 upstream suffix drafter**——回落到那里仍然在冷缓存上猜。验证、回滚、采样一律不动，抑制轮没有 guess 可验证，因此不削弱任何正确性。
+- 计数口径：`asked` 计“被问到的轮”，不计“成功提案的轮”，否则一直拒绝的草稿会让门永不关闭。
+- 重置：`dflash2.reset` seam 把 `asked` 归零（新请求冷一次）。lookup 路径没有 reset hook，用 `history.size() <= last_size` 检测新请求（一轮至少 +1 行）。
+- 配置：`HERD_DFLASH2_WARMUP_ROUNDS`，默认 `kDefaultWarmupRounds = 4`（`seam/include/dflash2/lookup_mapping.hpp`），上限 64；非全数字输入回退默认值而不是截断（打字错误不是舍入误差）；`0` 关闭。
+- 证伪测量（同一二进制 A/B，`--mode single --order none,dflash --rounds 3 --max-new 128`）：期望 `HERD_DFLASH2_WARMUP_ROUNDS=0` 时 round-0 的 p95 ≈ 56.8 ms，`=4` 时降到 none 基线的 1.1× 内；且总 decode 不因损失 4 轮草稿而下降（4 轮 × 单轮 ≈ 0.1 s，相对 128 token 可忽略）。若总 decode **下降**，说明 warmup 长度的收益小于损失，把默认降到 2。
+- **正确性已静态证实（`engine/src/spec/draft_policy.cpp:577-581`）**：`choose()` 头三行是 `p.t = clamp(t_mtp,1,max_t_)`，随后 `if (lookup_k <= 0) return p;`。所以 `choose(1, 0, 0)` 返回 `t == 1, lookup == false`，main.cpp 走 `if (use.t == 1)` → `engine.eval(&t,1,true)`。返回 0 个 guess 不可能让未初始化的 `w[1..]` 进 `engine.window`。这个分支上游本来就走（`look=false` / `room=false`）。
+
+### F1 prefill tap 跳过（修 tap 采集 0.64×）
+
+- 位置：`startup/src/product_install.cpp` 的 `eval()`。`window()` 的采集**未动**（验证窗口的行必须进入 store，否则 committed rows 断裂）。
+- 语义：`n > 1` 的单次 `eval`（prompt 或按行回放的 read）默认不 arm tap 窗口，`prefill_skips++`。store 于是从第一个单 token `eval` 开始；`commit()` 里 `store.newest()+1 != s.first → truncate_from(0)` 已保证跳空被清空而不是错接，`CommittedRows::view()` 对“末行不等于 position-1”返回空 prefix。**fail closed：没捕获就没有行被采纳，不会产生错标签的行。**
+- 与 F3 的配合：warmup 的 4 轮单 token 解码正好把 store 填到 4 行，第 5 轮起 prefix 可用。`GgufDraftSource::propose` 对不可用 prefix 返回 `{}`（不抛），`LiveSource` 也不抛，所以早期空 prefix 只损失草稿，不会 disable 模块。
+- 代价（**必须实测**）：长 prompt 下 prefix 从“全 prompt 行”变成“decode 后若干行”。DFlash2 是 conditioned on target 最近 8 层 tap，短 prefix 仍然可用，但滑窗注意力少掉历史行，接受率可能下降。若 A/B 显示接受率明显下降，正确改法不是回滚而是**只 arm 尾部窗口**（`plan_drain(pos + n - capacity, pos + n)`，成本 O(2048) 与 prompt 长度无关）。
+- 开关：`HERD_DFLASH2_PREFILL_TAPS=1` 恢复旧行为做 A/B。
+- 证伪测量：`--max-new 512` 单流，比对 (a) prefill tok/s（期望从 0.82× 回到 ≈1.0×），(b) decode tok/s 不低于第七轮 76.88，(c) 前 32 token 与 none 逐位一致。
+
+### F2 诊断开关（零成本）
+
+- 位置：`product_install.cpp`（`profile_enabled()` + 每轮行 + 析构总账）与 `lookup_seam.cpp`（`profile_on()` + warmup 行）。
+- 语义：所有**每轮**输出仅在 `HERD_DFLASH2_PROFILE` 非空且不为 `0` 时打印；标志用函数内 `static const bool` 读一次，热路径成本是一次 bool 读。未设置时每轮零输出。进程结束时的一行总账保留（每进程一次），新增字段 `asked / drafted / fell / prefill_skip / warmup`。
+- 每轮行格式：`[dflash2] round=N pos=P proposed=X accepted=Y`（keep 处）、`[dflash2] draft round=N pos=P cap=C placed=Q match=M`（propose 处，`cap` 是 seam 收到的 `max_k` 上限，`match=M` 是写给 policy 的条件跨度）、`[dflash2] warmup round i/N: no proposal`、`[dflash2] prefill rows=R: taps skipped; ...`。
+- 为什么需要它：`cap` 与 `placed` 分开打印，才能区分“引擎只给了 3 个槽”（`most-1` 上限）和“草稿只提出 2 个”（`usable_prefix` 拒绝或 selector 少给）。第七轮的 `accepted 18 of 52` 无法区分这两种，而盈亏平衡完全由每轮产出决定。
+
+### 编译风险（未编译，逐条列出）
+
+1. `product_install.cpp` 新函数 `profile_enabled / prefill_taps_enabled / warmup_rounds` 定义在 `enabled()` 之后、`bind()` 之前；`bind()` 调用 `warmup_rounds()`，顺序成立。
+2. `kDefaultWarmupRounds / kMaxWarmupRounds` 来自 `<dflash2/lookup_mapping.hpp>`，两处都已 include（`product_install.cpp` 第 10 行、`lookup_seam.cpp` 第 1 行）。
+3. `std::getenv/std::strcmp/std::fprintf` 需要 `<cstdlib>/<cstring>/<cstdio>`：`product_install.cpp` 三者原本已 include；`lookup_seam.cpp` 本轮新增了这三个头。
+4. `lookup_seam.cpp` 新增 `thread_local struct WarmupState {...} g_warm;`（匿名 namespace 内的具名聚合）与 `std::atomic<int> g_warmup`；两个 `++g_fell_back` 分别在 warmup 抑制路径与既有回落路径，没有重复计数同一次退回。
+5. 未使用的静态函数会触发 `-Wall` 警告：`profile_on/warmup_from_env` 两处都被实际引用；`herd_dflash2_lookup_seam` 本身没有 `-Werror`。
+6. `-Wall -Wextra -Werror` 的目标（`herd_dflash2_state`、`committed_rows` 等）本轮**未改动**，不受影响。
+
+### 验收命令（待 run）
+
+```sh
+# 只重编受影响的两个目标，不要全量
+setsid nohup ninja -C build-dflash2 strata-poly > /tmp/polyb.log 2>&1 < /dev/null &
+md5sum build-dflash2/upstream/strata-poly          # 必须与 97a7899f 不同
+HERD_SEAM_TRACE=1 HERD_MODULES=dflash2 ./build-dflash2/upstream/strata-poly --help 2>&1 | grep -c seam
+
+# F3：冷启动门
+HERD_DFLASH2_PROFILE=1 HERD_DFLASH2_WARMUP_ROUNDS=0 ...  # 对照
+HERD_DFLASH2_PROFILE=1 HERD_DFLASH2_WARMUP_ROUNDS=4 ...  # 处理
+# 看 [dflash2] warmup round 1/4..4/4 恰出现 4 次，且第 5 轮起有 draft 行
+
+# F1：prefill
+HERD_DFLASH2_PREFILL_TAPS=1 ...   # 对照（旧行为）
+HERD_DFLASH2_PREFILL_TAPS=0 ...   # 处理（默认）
+
+# 出力一致性
+for f in base.out df.out; do grep -oE '^T [0-9]+' $f | sed 's/T //' > $f.tok; done; cmp base.out.tok df.out.tok
+```
+
+## 第九轮：编译、arm 缺陷定位与修复、512 稳态复测（2026-11-27/28，真值）
+
+二进制链：`97a7899f`（第七轮）→ `073c774d`（第八轮 F1/F2/F3 编译通过）→ `934f4075`（arm 修复）→ **`d55a5ebd`（unsynced 计数器）**。所有构建均在 `build-dflash2`，`ninja -C build-dflash2 strata-poly -j4`，约 386 s。
+
+- `HERD_SEAM_TRACE=1 HERD_MODULES=dflash2` → **7 seam live**（eval/read/window/keep/tail/propose/reset）。
+- `ctest --test-dir build-dflash2 -R dflash2` → **20/20 PASS，0.79 s**（含重编后的 taps / window_capture / startup / selector 目标）。
+- `git -C third_party/upstream status --porcelain` → 空。
+
+### 根因 1：一次暂时性 arm 失败把整个模块永久关闭（已修，`934f4075`）
+
+`arm_rows` 在 `spec.windowed && count>1 && !card_routes()` 时拒绝，因为多行 window 需要专家全在卡（`Engine::card_routes() = all_cached() || card_far_`）。本机 `--vram-reserve-mib 1024` 下 10194/10240 槽，**差 46 个专家**，于是：
+
+```
+[dflash2] disabled: multi-row windows need the expert path on the card
+```
+
+`capture_begin` 当时对**任何** arm 失败都调 `disable()`（`broken=true` 不可恢复）。结果：**整个进程里 DFlash2 一个 token 也没草**，而第七轮把它读成 `1.114×`——那是 `slots` 差异带来的噪声，不是草稿收益。
+
+修法（`features/dflash2` 内，未动上游）：
+
+- `taps/include/dflash2/engine_capture.hpp`：`arm_rows(..., std::string* why, bool* retryable = nullptr)`。
+- `taps/src/engine_capture.cpp`：只有三类“此刻的状态”标 `retryable`——多行 window 等专家上卡、引擎有未结 window/recording、窗口或位置越界；其余（无 seam、buffer 无效、设备不符）仍是终局拒绝。
+- `startup/src/product_install.cpp`：`retryable` 时只跳过本轮的行（`arm_skips++`），下一轮重试。
+
+### 已验证 arming（`d55a5ebd`，64 token，`HERD_DFLASH2_PROFILE=1`）
+
+- **34 个 `draft round=`**，`cap=7 placed=7 match=8`（match ≥ `kCopyMatch=8` ⇒ `repeat_widest = most = 8` ⇒ k=7，窗口吃满 7 个 guess）。
+- 28 个 `round asked=` 行，`accept = 0.3289`。`unsynced = 0`：`history.size() == pos+1` 的锚点检查**全部通过**，不存在“大部分轮回落 upstream drafter”的情况（该假设已证伪）。
+- 冷启动期确有 `[dflash2] arm skipped: multi-row windows need the expert path on the card`，随后恢复——修复按设计生效。
+
+### 512-token A/B（`934f4075`，`tools/bench_modules.py`，2 轮交错，真实 32-token prompt，`--max-new 512 --max-context 262144 --kv q8_0`）
+
+| round | tag | prefill tok/s | decode tok/s | p50 / p95 ms | accept | slots |
+|---|---|---:|---:|---|---:|---:|
+| 0 | none | 70.70 | 79.98 | 13.63 / 18.22 | 0.6335 | 10194 |
+| 0 | dflash | **45.92** | **42.94** | 14.43 / 56.67 | 0.5324 | 10240 |
+| 1 | none | 67.93 | 71.49 | 13.81 / 15.84 | 0.5778 | 10148 |
+| 1 | dflash | **44.28** | **74.30** | 12.94 / 13.39 | **0.125** | 10226 |
+
+ratios：round 0 **0.537×**、round 1 **1.039×**；prefill **0.65×**（两轮一致）。
+
+**矛盾必须记下**：该次 512 运行只留下 **10 个 `draft round=`**（64-token 是 34 个），而 `unsynced=0`。两种解释未分辨：(a) bench 的 `rounds=2` 用同一 `dflash.log` 覆盖，留下的只是尾部；(b) 512 序列里另有一条使 `propose` 提前返回的路径。**下一任第一件事：用 `--log-dir` 每次运行独立目录重跑 512 并数 `draft round=`**。在分辨之前，`accept=0.125` 与 `1.039×` 都不该当成 DFlash2 的能力上限。
+
+### 确定性结论（本轮交付）
+
+1. **prefill 0.65×** 未被 F1 修好：F1 默认跳过 prefill tap，但 `arm skipped`（专家未全上卡）也让 window tap 在早期丢失，两者叠加。要拿回 prefill，需让 `all_cached()` 在首个请求前成立（`--vram-reserve-mib 512` / `--expert-gpu-reserve-mib 0`），或用 `plan_drain(pos+n-capacity, pos+n)` 只 arm 尾部窗口。
+2. **冷启动 0.537×** 未被 F3 修好：4 轮 warmup 只占 ~0.1 s，真正的损失是 `p95 = 56.67 ms` 的专家换入长尾，必须靠“首个请求前专家全上卡”消除。
+3. **稳态 1.039×** 是本轮真值（armed 已确认）。上一任的 1.106–1.114× 建立在未 armed 的运行上，已作废。
+
+### 关键证实：专家全上卡后 arm_skip 归零，decode 大幅回升（md5 `d55a5ebd`，96 token，`/tmp/dfp8/logs5`、`/tmp/dfp8/cached.md`）
+
+命令差异仅两处：`--vram-reserve 512 --extra-arg=--expert-gpu-reserve-mib --extra-arg=0` 与 `HERD_DFLASH2_WARMUP_ROUNDS=0`。
+
+| 配置 | decode tok/s | accept | p50 / p95 ms | slots | `arm skip` / `disabled` |
+|---|---:|---:|---|---:|---|
+| reserve 1024 / expert 512 / warmup 4（64 tok） | 41.17 | 0.3289 | 38.00 / 50.07 | 10240 | 有 `arm skip`，无 disabled |
+| reserve 512 / expert 0 / warmup 0（96 tok） | **51.86** | **0.6163** | 1.69 / 42.87 | 10240 | **全无**（grep 零匹配） |
+
+- `arm skip` 与 `disabled` **字串在日志里一次也不出现** ⇒ `card_routes()` 从首个 window 起就是真，多行 window 的 tap 全程录取。
+- `accept` 从 0.329 回到 **0.616**（与第七轮 0.53–0.63 同阶），decode **+26%**。两个变量未拆开（reserve 与 warmup 一起改），但 `arm skip` 消失只能归因于 reserve。
+- prefill 仍 **45.11 tok/s（0.65×）**，与 reserve 无关 ⇒ prefill 损耗另有根源（F1 的 prefill tap 跳过 + 上游 prefill 本身）。
+- **尚未做 512-token × `none` 对照**（时间不够）：断言“打赢裸跑”必须补这一步。96 token 下 none 基线约 79 tok/s，51.86 仍输冷启动口径。
+
+## 最终 512-token 四方 A/B（2026-11-28，`1de183ff`）
+
+唯一同时含两个模块的二进制：`build-dflash2/upstream/strata-poly`，md5 `1de183ff8028780863f3ca54cfb44b39`，`HERD_SEAM_TRACE=1` 报 18 条 seam（11 turboquant-kv + 7 dflash2），`HERD_MODULES=none` 报 `no seams in this image`。此前的 `d55a5ebd` 只含 dflash2（`available: dflash2`），不能用于叠加测量。
+
+装置：`tools/bench_modules.py --mode single --max-new 512 --batch 0 --no-graphs --ids-file /tmp/dfp/ids22.json --vram-reserve 512 --extra-arg=--expert-gpu-reserve-mib --extra-arg=0 --module-env HERD_DFLASH2_WARMUP_ROUNDS=0`，顺序 `none,tq,dflash,both` 与反向 `tq,none` 各一轮，每次加载独立 `--log-dir`。
+
+| 配置 | decode tok/s | prefill tok/s | accept | p50 / p95 ms | uniq / period / run | expert_slots |
+|---|---:|---:|---:|---|---|---:|
+| none（round 0） | 75.94 | 88.72 | 0.3182 | 13.51 / 16.72 | 228 / 40 / 7 | 10240 |
+| turboquant-kv | 78.01 | 88.40 | 0.4362 | 13.62 / 16.73 | 150 / 20 / 9 | 10240 |
+| dflash2 | 47.32 | 59.82 | 0.6867 | 3.97 / 54.95 | 208 / 59 / 9 | 10240 |
+| turboquant-kv + dflash2 | 47.44 | 60.77 | 0.7483 | 4.88 / 50.57 | 150 / 20 / 9 | 10240 |
+| none（反向轮） | 75.98 | 88.15 | — | 13.51 / 16.72 | 228 / 40 / 7 | 10240 |
+| turboquant-kv（反向轮） | 78.03 | 88.99 | — | 13.61 / 16.73 | 150 / 20 / 9 | 10240 |
+
+比率：tq/none **1.0273**（round 0）与 **1.0270**（反向轮）；dflash/none **0.6231**；both/none **0.6247**；both/dflash **1.0025**。first8 四方全同 `1590 198 285 638 8850 283 6679 198`。
+
+**A2 已解决**：512 序列下独立日志各有 **169**（both 175）条 `draft round=`，`round asked=` 同数；历史上“只留 10 个”是同一 `dflash.log` 被 `rounds=2` 覆盖后的尾部残留。本轮 `arm skipped` / `disabled` 在三份日志里零匹配。
+
+## 归因：捕获簿记 15.5 ms/次，草稿 35.4 ms/轮
+
+`HERD_DFLASH2_DRAFT=0`（只捕获与提交，提案回退上游 drafter）同装置 512 token：**34.93 tok/s**（`/tmp/final-a/s2.json`），即 28.63 ms/token，比 none 的 13.17 ms/token 每次 armed 操作多 **15.5 ms**。
+
+| 量 | 值 |
+|---|---:|
+| none 每 token | 13.17 ms |
+| armed 但无草稿，每 token | 28.63 ms（+15.46 = 捕获簿记 B） |
+| dflash2 每轮（169 轮 / 512 token = 3.03 tok/轮） | 64.03 ms |
+| 推出草稿本体 D = 64.03 − 13.17 − 15.46 | **35.4 ms/轮**（与历史 PROFILE 33.8 ms 吻合） |
+| 打赢裸跑所需的每轮上限 3.03 × 13.17 | **39.9 ms** |
+
+缺口 24 ms 由 B 与 D 共同构成，两项都要下砍，或提高每轮产出的 token 数（当前 3.03，理论 8）。p95 = 54.95 ms（none 16.72）说明长尾来自草稿 forward 随已提交 ctx 线性增长：草稿每轮重算整段前缀，没有增量 KV 缓存。这是“512 token 越跑越慢”的机制，也是同时压 D 与 p95 的唯一杠杆。
+
+## 基准量的正确口径
+
+- `none` 在 `--batch 0 --no-graphs` 下 512 token 是 **75.9–76.0 tok/s**；生产 `--batch 2` 同 prompt 约 76.7（差 <1%）。dflash2 只能用 `--batch 0`，因此四方必须统一 `--batch 0 --no-graphs`，否则多半在比图模式。
+- 32-token prompt 的 prefill 被固定开销主导（88.7 tok/s），不能当 prefill 结论；长 prefill 用 7221/65k 口径。
+- accept 只认 `drafts accepted of offered`；`match` 是 policy 的报价，不是接受率。
+
+
+

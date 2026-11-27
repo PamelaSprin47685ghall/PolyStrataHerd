@@ -11,17 +11,21 @@ export ROCM_PATH="$ROCM_ROOT"
 export LD_LIBRARY_PATH="$ROCM_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
 export HERD_SEAM_TRACE="${HERD_SEAM_TRACE:-1}"
-# Turbo3 V is 4-bit now (66 B/128 dim, 16-level Lloyd-Max): teacher-forced
-# top-1 9/9 and the 512-token period-55 degeneration is gone (best-period match
-# 0.060 vs 1.000 for the 3-bit layout).  It still costs 2.49x prefill time and
-# ~0.81x dual-stream decode, so the zero-patch baseline stays the default.  Set
-# HERD_MODULES=turboquant-kv to trade those for ~1.0 GiB less KV at 262144.
-# Net value at max_context 262144 (2026-11-27): the 3-bit V saving (860 MiB)
-# is offset by the 512 MiB score_ budget and the KV pool is allocated lazily, so
-# experts drop 10179 -> 9798 while prefill costs 1.52x and full 262k does not
-# finish.  Keep the zero-patch baseline; enable turboquant-kv only when memory,
-# not latency, is the binding constraint.
-export HERD_MODULES="${HERD_MODULES:-none}"
+# turboquant-kv is the default.  Current layout: 3-bit V (50 B / 128 values plus
+# a per-row alpha_ls scale) with the upstream-form K (512 B codes + 32 B scales),
+# and the upstream-shape prefill GEMM, decode fast path and 64-split long-context
+# path behind 11 seams.  Teacher-forced mean KL 0.00320 with top-1 10/10; the
+# old 512-token period-55 degeneration is gone.  Cost: 7221-token prefill
+# 0.947x, 512-token single-stream decode 0.96-0.97x, real --batch 2 decode
+# 0.9883x (steady 0.9885x).  At 65k the prefill is 1.225x faster (805 vs 657
+# tok/s) while decode is 0.9328x (34.28 vs 36.75 tok/s), the one metric still
+# below the 0.95 gate; expert slots come out 8 higher (10187 vs 10179).
+# Not measured yet: the full 262136-token load on this build.
+# Set HERD_MODULES=none for the byte-identical zero-patch baseline.
+# A/B acceptance lives in tools/bench_modules.py (single stream, true --batch 2,
+# dflash2, and both together); this script only serves one fixed configuration.
+# `none` is the zero-patch baseline every module must beat.
+export HERD_MODULES="${HERD_MODULES:-turboquant-kv}"
 export PYTHONPATH="$ROOT/third_party/upstream/terminal${PYTHONPATH:+:$PYTHONPATH}"
 
 exec python3 "$ROOT/third_party/upstream/terminal/serve/server.py" \

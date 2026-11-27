@@ -1,4 +1,7 @@
 #include <dflash2/window_driver.hpp>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -18,7 +21,18 @@ Verification WindowDriver::verify(int32_t anchor, const std::vector<int32_t>& ca
     // Even a failed window may have changed GPU/recurrent state. Never guess
     // whether it is safe to continue after an exception or contract violation.
     poisoned_ = true;
+    // HERD_DFLASH2_PROFILE measures the half of a round the drafter does not
+    // own: the target's own forward over the whole window plus the pick and the
+    // keep. Without it, the only round costs on record are the draft stage's,
+    // and a break-even comparison prices the window by inference instead of by
+    // measurement. The clock runs only when the variable is set, so a normal
+    // round pays one getenv per window.
+    const bool profile = std::getenv("HERD_DFLASH2_PROFILE") != nullptr;
+    using Clock = std::chrono::steady_clock;
+    const auto begin = profile ? Clock::now() : Clock::time_point{};
     target_.window(tokens.data(), int(tokens.size()));
+    const double window_ms = profile
+        ? std::chrono::duration<double, std::milli>(Clock::now() - begin).count() : 0.0;
     if (target_.position() != pos) throw std::logic_error("dflash2 target window: window advanced position");
     int accepted = 0;
     int32_t next = target_.pick(0);
@@ -35,6 +49,10 @@ Verification WindowDriver::verify(int32_t anchor, const std::vector<int32_t>& ca
             // The engine is settled, but the shown token is still absent from
             // it. To resume this sequence, use that token as the next anchor and
             // retain the sampler history; do not emit it again.
+            if (profile)
+                std::fprintf(stderr, "[draft-window] rows=%d guessed=%d accepted=%d verify=%.3f total=%.3f ms early=1\n",
+                             int(tokens.size()), int(candidates.size()), accepted, window_ms,
+                             std::chrono::duration<double, std::milli>(Clock::now() - begin).count());
             return {accepted, next, true, true};
         }
         ++accepted;
@@ -44,6 +62,10 @@ Verification WindowDriver::verify(int32_t anchor, const std::vector<int32_t>& ca
     if (target_.position() != pos + accepted + 1)
         throw std::logic_error("dflash2 target window: keep advanced wrong number of rows");
     poisoned_ = false;
+    if (profile)
+        std::fprintf(stderr, "[draft-window] rows=%d guessed=%d accepted=%d verify=%.3f total=%.3f ms\n",
+                     int(tokens.size()), int(candidates.size()), accepted, window_ms,
+                     std::chrono::duration<double, std::milli>(Clock::now() - begin).count());
     return {accepted, next, target_.is_end(next), false};
 }
 }

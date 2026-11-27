@@ -8,17 +8,27 @@ it never half-arms.
 ## Build and mount
 
 ```sh
-cmake -S . -B build -G Ninja -DHERD_FEATURE_TURBOQUANT_KV=ON ...
-cmake --build build --target strata-poly -j4
-HERD_MODULES=turboquant-kv ./build/upstream/strata-poly --help
+cmake -S . -B build-turbo -G Ninja -DHERD_FEATURE_TURBOQUANT_KV=ON ...
+cmake --build build-turbo --target strata-poly -j4
+HERD_MODULES=turboquant-kv ./build-turbo/upstream/strata-poly --help   # -> 11 seam(s) live
+HERD_MODULES=none           ./build-turbo/upstream/strata-poly --help   # -> no seams in this image
 ```
 
-`herd_declare_feature(turboquant-kv, OPTION HERD_FEATURE_TURBOQUANT_KV, DEFAULT OFF,
-OBJECTS src/seams.cpp src/turbo3.hip src/attention.hip,
-LINK_PRIVATE strata_hip_runtime,
-HOOK_UPSTREAM_TUS src/poly/qwen35.cpp src/poly/engine.cpp)`
+```cmake
+herd_declare_feature(turboquant-kv
+    OPTION HERD_FEATURE_TURBOQUANT_KV
+    DEFAULT OFF
+    SUMMARY "Turbo3 KV cache for Qwen35 on HIP"
+    OBJECTS src/seams.cpp src/turbo3.hip src/attention.hip src/attention_overhaul.hip
+    PRIVATE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
+                         ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
+                         ${HERD_UPSTREAM_ENGINE_DIR}/include
+    LINK_PRIVATE strata_hip_runtime
+    HOOK_UPSTREAM_TUS src/poly/qwen35.cpp src/poly/engine.cpp)
+```
 
 The module is an `OBJECT` library: it takes effect through linker sections only.
+Nothing links `roc::hipblas` — the own GEMM path does not need it.
 
 ## Armed conditions (fail-closed)
 
@@ -35,20 +45,49 @@ silently:
 | `n_kv` | must be > 0 |
 | `n_head % n_kv` | must be 0 |
 
+## Source layout
+
+| File | Owns |
+|---|---|
+| `src/seams.cpp` | the 11 seams; `alloc_caches` (split K), the `score_` budget (`size_t(16) << 20` floats), `attn_rows` batching. No math. |
+| `src/turbo3.hip` | Turbo3 V encode/store/gather: `alpha_ls` row scale, ±1 sign tables, WHT128, 8-level Lloyd-Max. 50 B / 128 values. |
+| `src/gemm_turbo3.cuh` | Verbatim copy of upstream `hip_prefill_gemm.cuh`; only the A-operand load changes (`ra[i] = centroid[q] * norm`, rotated domain, no WHT). |
+| `src/attention.hip` | Decode fast path: `ov_score_fast` / `ov_softmax_fast` / `ov_value_fast` + `inverse_wht_rows`; `ov_split` / `ov_merge` for long context. |
+| `src/attention_overhaul.hip` | `attend_prefill_turbo3` GEMM prefill, `attend_seqs_turbo3` + `ov_split_seqs` / `ov_merge_seqs` (batched multi-sequence), `ov_merge_core`. |
+| `tests/` | CPU float64 oracle and the contract tests. |
+
+`src/attention_overhaul.hip` is in the `OBJECTS` list and is compiled as HIP
+(`set_source_files_properties(... PROPERTIES LANGUAGE HIP)`); leaving it out of the
+list breaks the overhaul test with `undefined symbol: inverse_wht_rows`.
+
 ## Row layout
 
 `width = n_kv * head_dim = 2 * 256 = 512`.
 
 | part | bytes per row | layout |
 |---|---:|---|
-| K | 544 | `width` int8 codes + `width/32` FP16 scales (Q8_0) |
-| V | 200 | `width/128 * 50` (Turbo3) |
+| K | 544 | **two allocations**: `k_codes` 512 B int8 + `k_scales` 32 B FP16 (Q8_0), `kv_rs_ = 0`, non-strided — the upstream `qwen35.cpp:255-266` shape |
+| V | 200 | `width/128 * 50` (Turbo3, 50 B/128 values) |
 | K+V | 744 | |
+
+The split K layout is not cosmetic: a single 544 B interleaved row makes
+`strided = kq8.rs || kq8.ss || vq8.rs || vq8.ss` true and closes both the `own`
+and the `f32` fast paths in `attend_batch`.
 
 Full-attention layers = 10. At a 262144-token context the caches take
 `744 * 10 * 262144 = 1.82 GiB`, against `1088 * 10 * 262144 = 2.66 GiB` for a
 Q8_0 K and V pair. Both numbers are arithmetic from the row layout, not
-measurements.
+measurements. Measured at load: `expert_slots` 10187 vs 10179 (**+8**).
+
+## Which kernel path runs when
+
+| Situation | Path |
+|---|---|
+| short prompt, `tokens >= 2` (prefill) | `attend_prefill_turbo3` → `gemm_q8<true>` for K, `gemm_turbo3_values` for V, one deferred inverse WHT in `ov_finish` |
+| per-token decode | `ov_score_fast` + `ov_softmax_fast` + `ov_value_fast`, one `inverse_wht_rows` |
+| long context | `ov_split` (64 splits max, target 32) + `ov_merge` (`__shfl_xor` single-warp reduction) |
+| `--batch 2` with two live slots | `attend_seqs_turbo3` + `ov_split_seqs` / `ov_merge_seqs`, `grid.z = seqs.n` — **wired, never yet reached by a production benchmark** |
+| cold ring segment | `kv_ring()` + `acct_chunk` / `attend_chunk` |
 
 ## Seams
 
@@ -68,10 +107,6 @@ measurements.
 | load_extra | extra load |
 | prefetch_layer | empty by design: copies run on the compute stream and never enter the upstream Q8 staging buffer |
 
-`kv_ring()` keeps a device ring plus a host copy (`h_k_codes` / `h_v_codes`,
-`max_context` rows each); `streamed_attn` copies a cold segment through
-`q4_stage` and then runs `attend_chunk`.
-
 ## Diagnostics (test-only builds)
 
 Available only when the module is built with `HERD_TURBOQUANT_TEST_DIAGNOSTICS=1`:
@@ -84,27 +119,40 @@ Neither is a product switch.
 ## How to measure
 
 There is no benchmark script in `tools/`. Drive the engine directly and timestamp
-every output line:
+every output line.
 
-1. Encode a real prompt with the offline tokenizer, not arbitrary ids. Arbitrary
-   ids send the model into a degenerate loop, the routed experts collapse onto a
-   few cached ones, and decode looks 2.5x faster than it is (measured: 179 vs 70.5
-   tok/s on the same binary and flags).
+1. **Encode a real prompt with the offline tokenizer, never arbitrary ids.** Arbitrary ids
+   send the model into a degenerate loop, the routed experts collapse onto a few cached
+   ones, and decode looks 2.5x faster than it is (measured: 179 vs 70.5 tok/s on the same
+   binary and flags).
    ```sh
    PYTHONPATH=third_party/upstream/terminal/tools python3 -c "import sys; sys.path.insert(0,'third_party/upstream/terminal/tools'); from strata_tokenizer import Tokenizer; t=Tokenizer.from_dir('runtime/sage-a1p5/tokenizer'); print(','.join(map(str,t.encode('Explain why a B-tree keeps its height logarithmic, and how a split propagates to the root.'))))"
    ```
-2. Start the engine under the pinned ROCm environment and write `GEN 512 <ids>` to
-   stdin; record `time.monotonic()` for every `T <id>` line.
+2. **Start the engine under the pinned ROCm environment.** A non-privileged shell cannot
+   open `/dev/kfd`; go through `sudo -n -u kunweiz` and keep the ROCm paths.
    ```sh
    sudo -n -u kunweiz env ROCM_PATH=/opt/rocm/core-10.2 \
      LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib HIP_VISIBLE_DEVICES=0 \
-     HERD_MODULES=turboquant-kv ./build-turbo/upstream/strata-poly --serve \
+     HERD_MODULES=turboquant-kv HERD_SEAM_TRACE=0 \
+     ./build-turbo/upstream/strata-poly --serve \
      --model /home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf \
      --max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024
    ```
-3. Report the mean, p50 and p95 of all 511 intervals, decode tok/s from
-   `(tokens-1) / (t_last - t_first)` (line buffering makes per-line deltas
-   bimodal: a burst arrives in one read), and the peak of
-   `/sys/class/drm/card1/device/mem_info_vram_used`.
+3. **Single stream**: write `GEN 512 <ids>` and timestamp every `T <id>` line. Report the
+   mean, p50 and p95 of all 511 intervals, decode tok/s from
+   `(tokens-1) / (t_last - t_first)` (line buffering makes per-line deltas bimodal: a burst
+   arrives in one read), and the peak of `/sys/class/drm/card1/device/mem_info_vram_used`.
+4. **Two streams — only `BGEN` is concurrent.** Two `GEN` lines are served one after the
+   other; that is a serial pair, not a batch. For real concurrency send
+   `BGEN <slot> <max_new> <ids>` back to back for slots 0 and 1, then read
+   `BT <slot> <id>` / `BDONE <slot> <produced> <finish> <ms>`. `BADM` is **engine output**;
+   a client that sends `BADM` gets `ERR expected: GEN <max_new> ...`.
+   Driver: `/tmp/tqbench/bench_badm_dual.py` (see `MEASUREMENTS.md`).
+5. **Always report `uniq`, the best period and whether the first 8 tokens are bit-identical**
+   next to tok/s. The model's own copy predictor accepts degenerate drafts, so a
+   self-reported tok/s can be pure fiction (historic 152.9 tok/s with a perfect period-55
+   loop, 408 of 414 drafts accepted).
+6. **`rocprofv3`: send `QUIT`, then `p.wait(timeout=60)`.** A SIGTERM leaves rocpd
+   unflushed and the database has 0 dispatches.
 
-Results live in `MEASUREMENTS.md`.
+Results live in `MEASUREMENTS.md`; test status in `VERIFICATION.md`.

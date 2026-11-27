@@ -1,53 +1,139 @@
 # turboquant-kv — verification status
 
-Scope: the Turbo3 value cache for the pinned Qwen35 engine. Every row below
-states what was run, or says why it was not run. No throughput number appears
-here; measured numbers belong in `MEASUREMENTS.md`.
+Scope: the Turbo3 value cache for the pinned Qwen35 engine. Every row below states
+what was run, or says why it was not run. Throughput numbers belong in
+`MEASUREMENTS.md`; this file records pass/fail against the gates.
+
+Current binary: `build-turbo/upstream/strata-poly`, md5
+`b7dcae63311b1f399b8f3941c347f417`, `--batch 2 --max-context 262144 --kv q8_0
+--vram-reserve-mib 1024`.
+
+The md5 chain of this node: `565cd94f` (spilled score kernel) → `a140f9e0` (D6, score
+rewrite) → `240a571b` (D7, value split + merge) → `48aa3504` (D8, vectorised encode).
+D6/D7/D8 are described in `MEASUREMENTS.md` §「512 decode 首次越过裸跑」.
+D12 (`b7dcae63`) adds `ov_fused_turbo3`, the key-chunked online-softmax decode that owns
+every visible cache above 4096 keys; §「D12」 records its 65k numbers.
 
 ## Reproduction
 
 ```sh
-cmake --build build-turbo --target herd-turbo3-codec-test herd-turbo3-attention-test -j4
-ctest --test-dir build-turbo -R 'turbo3' --output-on-failure
+cmake --build build-turbo --target herd-turbo3-codec-test herd-turbo3-attention-test herd-turbo3-overhaul-test -j4
+ctest --test-dir build-turbo -R 'turbo3' --output-on-failure    # 3/3
 ```
 
-## Status
+## 2026-11-27 pass 2 — D9 (reverted) and D10 (batched fast path)
 
-| Item | Status | Evidence |
-|---|---|---|
-| Codec unit tests | PASS (2/2) | `herd.turbo3_codec`, `herd.turbo3_attention` |
-| Codec format parity | PASS | 8 code words × 8 slots encoded and compared byte-for-byte against `tests/turbo3_reference.hpp`; threshold selection probed on both sides of every boundary (boundary ± 1e-5) |
-| Codec round trip | PASS | All-code gather within `2e-5` per element; block norm field equal to the reference |
-| Quantization distortion | PASS | Energy-normalized error `< 0.12` over random rows |
-| Chunked attention | PASS | `attend_chunk` matches a CPU reference that reproduces the 258-float split-K records (max, sum, 256 rotated sums) with 32-lane reduction; fully masked chunk returns zeros |
-| Module off ⇒ zero behaviour change | PARTIAL | With the module off no seam is installed at all, so the binary is the official baseline. With it on, the first 8 output tokens are bit-identical to `none` (`271, 248068, 198, 8160, 579, 264, 7047, 1817`); later tokens diverge because V is approximated by Turbo3. Numbers in `MEASUREMENTS.md`. |
-| Numerical agreement with model logits | PASS (measured 2026-11-27) | `herd-sage-logits` + `tests/compare_logits.py`, 9 teacher-forced samples (22-token prompt + 8 decode tokens, vocab 248320) vs `none`: 3-bit with the least-squares row scale gives mean KL 0.00565, max 0.02558, top-1 9/9. Not registered with ctest (needs a GGUF and a free GPU). |
-| Net value at 262144 | **NOT WORTH IT (this deployment)** | Nominal V saving 860.0 MiB (344 B/token/layer, 10 layers x 262144) is offset by `score_` +448 MiB (chunk_ 4->32) at load, and the KV pool is allocated lazily, so no KV bytes are freed before experts load. Measured: load VRAM +41.6 MiB only, experts 10179 -> 9798 (-381, 1.067 MiB/slot). Costs: prefill 1.521x at 7221 tokens, 262k full context unusable (1750 s cap reached 59.7%), dual-stream 512 ratio 0.824 and 0.893 in two consecutive runs (0.942 in the alpha_l2 run); none stable at 74.9-75.6 so the decode cost spans -6% to -18%. Worth only if the KV pool must be preallocated at max_context and `none` would OOM (not the case: 980 MiB free after a full 262136 run), or with `score_` back at 64 Mi (net 860 MiB, but prefill 1.97x). |
-| Least-squares row scale | PASS | `alpha_ls = norm·<y,c>/||c||^2` written into the row's norm field (`src/turbo3.hip` encode; CPU reference in `tests/turbo3_reference.hpp` updated). Layout, width, codebook and WHT untouched. 512-token greedy: uniq 141, best-period match 0.112, longest run 10 (was 1.000 / 457 with the L2 scale); first divergence from `none` moves from token 23 to 47. ctest 2/2; md5 `e5238b5c`. |
-| Long context on real weights | MEASURED to 7221 tokens | `--max-context 262144` loads and runs; a 7221-token prompt gives TTFT 4.82 s (`none`) vs 13.44 s (`turboquant-kv`), decode 92.68 vs 83.40 tok/s, and both emit the same 32 tokens. A full 262144 fill stays open. Table in `MEASUREMENTS.md`. |
-| Throughput and 511-interval percentiles | MEASURED | 512 tokens, single stream, interleaved 3 rounds: 74.59 vs 69.62 tok/s, per-round ratios 0.9356 / 0.9313 / 0.9332; dual stream: 76.66 vs 59.86 tok/s combined. Mean/p50/p95 and log paths in `MEASUREMENTS.md`. |
-| VRAM footprint | DERIVED ONLY | 744 B/row × 10 layers × 262144 ≈ 1.82 GiB from the row formulas in `README.md`; no measurement |
-| Full 262136 acceptance | **none PASS; turboquant TIMEOUT** | `none`: 262,136-token real prompt, GEN 8, `--max-context 262144`, **exit 0**, prefill **1,204,601 ms (217.6 tok/s)**, decode 8 tokens in 663 ms, output `198,262,46369,1102,74451,25,198,262`, **10179/10240** experts, 980 MiB free at end. A prompt equal to `max_context` is rejected (`ERR prompt (262144 tokens) + max_new (8) exceeds the context`), so the usable ceiling is **262136**. `turboquant-kv` (3-bit, `score_` 512 MiB): **exit 124** at the 1750 s cap after **156,467/262,136 tokens (59.7%)**, 90.2 tok/s, 9798/10240 experts, no OOM — the 1.521x ratio at 7221 tokens does not extrapolate (>3x at 100k+). |
-| chunk_ budget cost | **PASS (net positive)** | At 262144 with `128<<20` floats: **9798 of 10240** experts resident (none/historic: 10179), VRAM peak 15.03 GiB, 990 MiB free. Dual-stream 512x2: none 75.07 / turboquant-kv 70.75 tok/s = **0.942** (gate >=0.85; historic 0.930), so the 442 lost expert slots cost ~6% and the prefill 1.968x -> 1.521x gain stands. `64<<20` (chunk_=16, ~220 slots) is an untested compromise. |
-| chunk_ budget 128 Mi | **PASS (262144 gap closed 1.968x -> 1.521x)** | `seams.cpp:84` `16<<20` -> `128<<20` floats (score_ 512 MiB) keeps `chunk_ = 32` at `--max-context 262144` (was 4). Root cause: `chunk_ = clamp(budget/(n_head*max_context), ...)` shrinks with context, so the same 2000-token prompt gave 650 dispatches at 32768 and 5030 at 262144. 7221-token prefill 1.968x -> **1.521x** (9278 -> 7181 ms; none 4721 ms); 32768 case 1.152x -> 1.124x; 8 tokens bit-identical; ctest 2/2; md5 `0b8b23ab`; criterion <=1.5x misses by 0.02. |
-| 3-bit prefill (register-blocked K) | **PASS (32768), NOT MET (262144)** | Score stage now reads the batch's 8 K codes and 8 scales into registers once for all 8 query heads (same `((q*code)*scale)` order, same `__shfl_xor` tree, so bit-identical). 2000-token prefill `--max-context 32768`: tq 3145 -> 1670 ms vs none 1449 ms (2.170x -> 1.152x). 7221-token `--max-context 262144`: 12076-12113 -> 9278 ms vs none 4714 ms (2.495-2.521x -> 1.968x). 8 output tokens identical in both; ctest 2/2; md5 `30e49ed0`. Remaining 262144 gap is the `score_` 64 MiB cache behaviour. |
-| V width | **4-bit reverted; current binary is 3-bit** | The 4-bit experiment (below) passed quality but was reverted by user direction to focus on 3-bit prefill cost; `static_assert(sizeof(Block)==50)`, `centroids[8]` in `src/turbo3.hip`, md5 `58cf5f2e…`. |
-| Long-sequence quality (4-bit, reverted) | **PASS (4-bit V)** | 4-bit V (66 B/128 dim, 16-level Lloyd-Max, SQNR 20.18 dB) vs `none`: teacher-forced 9 samples mean KL 0.00426, max 0.01234, top-1 **9/9**; 512-token greedy uniq 155, best-period match rate **0.060**, longest run 8 (3-bit: 1.000 / 457). Degeneration eliminated. 7221-token prefill 2.492x (3-bit 2.495x), single-stream decode 0.927 (3-bit 0.930). ctest 2/2 PASS; md5 `cd727c85ce5183702efd8e03efc0d60d`. |
-| Long-sequence quality (3-bit, superseded) | FAIL | 512-token: perfect period-55 loop (uniq 47 vs 136, longest run 457 vs 4), first differs from `none` at token 23; teacher-forced mean KL 0.00591, max 0.02644, top-1 8/9. Q8 V was bit-identical to `none` (KL 0, top-1 9/9), so Turbo3 V was the only error source. |
-| kv_head-merged split path | PASS, PREFILL ONLY | `resident_fused_split` now decodes each key's V row once per kv head into shared memory (`v_rows[8][256]`, 8 KiB) and reuses it for all 8 query heads. `ctest -R turbo3` 2/2 PASS, including the `max_keys=1026` GQA case that reaches the split path. Real Sage + real prompt of 7221 tokens, `GEN 8`: output ids `32, 417, 39100, 314, 1906, 295, 13205, 1396` are identical for `none` and `turboquant-kv`. Same-run prefill, interleaved 3 rounds: `none` 4791/4804/4813 ms (1507.3/1503.1/1500.2 tok/s) vs `turboquant-kv` 12076/12075/12113 ms (597.9/598.0/596.2 tok/s); ratio 2.514–2.521, output ids identical in every round. The pre-change kernel measured 13.44 s (537 tok/s, ratio 2.79) in an earlier run, so the merge is −10.1% prefill time / +11.3% prefill tok/s. |
-| Decode routed off the merged kernel | PASS on dual stream; single stream NOT COMPARABLE | `attend()` uses `resident_fused_split` only for `tokens >= 2` (`attention.hip:448`), so per-token decode takes `resident_scores`/`resident_softmax`/`resident_values` and one layout per call. `ctest -R turbo3` 2/2 PASS, including `run_case(16,2,1,1023,1026)`. Dual-stream 512 combined 70.63 vs 75.97 tok/s (0.930; 0.731 before this gate, 0.781 before the merge). 7221-token prefill TTFT 12.05 vs 4.83 s (2.495x, unchanged). Single stream self-reports 152.9 tok/s with `drafts accepted 408 of 414` (`none`: 65 of 106); those 512 tokens are a perfect period-55 loop (uniq 47 vs 136, longest match run 457 vs 4), so the upstream copy predictor (`main.cpp:567,583`) accepts the guesses and that cell measures output degeneration, not kernel decode. It is not a pass. Full 512-token sequences diverge from `none` at token 23, where `key_launch < 512` and both sides run the same kernel. |
-| Per-head V decode on the short-cache and chunk paths | NOT CHANGED | `resident_values` (three-kernel path used below 512 keys or heads/kv_heads > 8) and `attention_chunk_kernel` still decode V once per query head. Their share of runtime is not measured for this revision. |
+Binary chain this pass: `4cf8c5f1` (D6/D7/D8, parity) → `e5d09df1` (D9, reverted)
+→ `7f201116` (D9 reverted + D10) → `a88b9b28` (D10 + fast path without the 4096-key
+ceiling).
+
+| Gate | Line | Measured | Status |
+|---|---|---|---|
+| `ctest -R turbo3` on `7f201116` | all PASS | **3/3**, and the batched oracle case now runs the fast branch (`score_stride` set) | PASS |
+| `ctest -R turbo3` on `a88b9b28` | all PASS | **3/3** | PASS |
+| D9: lane-per-head in `ov_split_core` | must not regress | 512 dual concurrent **0.9727 / 0.9709 / 0.9834** (was 1.0026 / 0.9870); 65k decode **0.517 / 0.493** (was 0.9328), prefill unchanged at 805.4–806.0 tok/s, first8 identical | **REGRESSION — reverted** |
+| D10: batched step through the fast path, 512 dual concurrent | >= 1.0 | **1.0013 / 0.9894 / 0.9734** (`7f201116`); only the chain-leading pair is inside its own baseline (none 83.38 → 82.36 → 81.97, tq 83.49 → 81.49 → 79.79 over three 45 s-spaced rounds, so pairs 2 and 3 are drift-invalid per the standing rule) | **PARITY (1.0013 on the valid pair)** |
+| 512 single stream | >= 1.0 | unchanged from the previous pass (D10 does not touch the single-sequence path) | PASS |
+| 65k decode with the fast path (no key ceiling, 32 splits) | >= 1.0 | **0.830** on `a88b9b28` (tq 31.36 vs none 37.80 tok/s; prefill 804.70 vs 658.57 = 1.222x) against the split kernel's **0.9328** | **D11 — reverted** |
+| `a88b9b28` reverted to `7f201116` | md5 must return | **md5 `7f201116612b67fd2abed4a7d123e34f`**, `ctest -R turbo3` 3/3 | PASS |
+| `HERD_MODULES=none` | bit-identical | no seam installed | PASS |
+
+D9's lesson is recorded because it inverts an intuitive move: the layout that made the
+single-stream score kernel cheap (8 heads on the lanes, two shuffles a key) makes the
+shared split kernel *slower*, twice over — 3% at 512 and 2x at 65k. Register pressure is
+per-kernel, not per-idea.
+
+## Current status (overhaul architecture)
+
+| Gate | Line | Measured | Status |
+|---|---|---|---|
+| `ctest -R turbo3` | all PASS | **3/3** — `herd.turbo3_codec`, `herd.turbo3_attention` (1.10 s), `herd.turbo3_overhaul` (22.02 s) | **PASS** |
+| Codec format parity | byte-exact vs `tests/turbo3_reference.hpp` | 8 code words × 8 slots, byte-for-byte; every threshold probed at boundary ± 1e-5 | PASS |
+| Codec round trip | gather within 2e-5 | all-code gather within 2e-5 per element; block norm field equals the reference | PASS |
+| Quantization distortion | energy-normalized error < 0.12 | holds over random rows | PASS |
+| Overhaul contract (prefill GEMM + deferred rotation + batched decode) | matches the CPU float64 oracle at lengths 32/64/129/512/2048 | `herd.turbo3_overhaul`, 22.02 s | PASS |
+| Teacher-forced logits, 9 samples | mean KL ≤0.01, max ≤0.1, top-1 ≥0.95 | **0.00320 / 0.01225 / 10-10** | **PASS** |
+| Teacher-forced Q8-V control | KL = 0, top-1 9/9 | V row format is the only error source; K and the kernel path contribute nothing | PASS |
+| 7221-token prefill TTFT | ≤1.1× | **0.947×** (tq 4.50 s / none 4.75 s), 8 tokens bit-identical | **PASS** |
+| 512 single-stream decode, 3 interleaved rounds | ≥0.95 | **0.9745 / 0.9694 / 0.9704**, first 8 tokens identical in all three rounds | **PASS** |
+| 512 single-stream, `565cd94f`, 1 round | ≥0.95 | **0.9596** (76.66 vs 73.56 tok/s) | PASS (single round, not interleaved) |
+| legacy serial 512×2 (two independent `GEN`, **not concurrent**) | ≥0.95 | **0.9715** (73.48 vs 71.39 tok/s); `b11569ff` was 0.9423 | PASS |
+| True concurrent `--batch 2` (`BGEN` + `BT`/`BDONE`), 512 tok/slot | ≥0.95 | **0.9883** combined (82.62 vs 81.66 tok/s), **0.9885** steady (85.12 vs 84.14), slot0 42.56/42.07, slot1 50.75/49.91; slot0 first 8 tokens identical | **PASS** |
+| `expert_slots` at 262144 | ≥ `none` | **10187 vs 10179 (+8)**; 1.1533 MiB/slot both sides; `vram_free_mib=1001` both sides | **PASS** |
+| Period degeneration | uniq / period not worse than `none` | tq uniq **184**, best period 21, longest run 8 (none: 172 / 91 / 10) | **PASS** |
+| First 8 tokens vs `none` | bit-identical | `271, 248068, 198, 8160, 579, 264, 7047, 1817` in all three interleaved rounds | PASS |
+| Module off ⇒ zero behaviour change | bit-identical to the zero-patch baseline | `HERD_MODULES=none` installs no seam at all (`[herd] no seams in this image; nothing to install`) | PASS |
+| `HERD_MODULES=turboquant-kv` seam count | 11 live | `HERD_SEAM_TRACE=1` prints 11 seams with addresses | PASS |
+| 65k prefill (65536 tokens, `GEN 128`) | ≤1.1× | **1.225× ahead** (805.26 vs 657.34 tok/s; 81.4 vs 99.7 s), first 8 tokens identical | **PASS** |
+| 65k decode, 127 intervals (fused, `b7dcae63`) | ≥ 1.0 | **1.24–1.38** — `tq` rounds at 46.98 and 50.27 tok/s against `none` at 37.77 and 36.31; 1.2438 is the floor, 1.384 the ceiling; first8 identical to `none` in every round | **PASS** |
+| 65k decode, previous split path (`7f201116`) | ≥0.95 | 0.9328 (34.28 vs 36.75 tok/s) | superseded by D12 |
+| Fused kernel contract (`ov_fused_turbo3`) | float64 oracle, 2e-5 | keys 4200 / 4097 / 4097-recorded (`at`) / 6000 / 8193-recorded; `herd.turbo3_overhaul` 28.6 s | **PASS** |
+| 65k `expert_slots` | ≥ `none` | **10187 vs 10179 (+8)** — the ~195-slot prediction is falsified | expectations failed |
+| Full 262136 acceptance (overhaul) | exit 0, `expert_slots ≥ none` | **never measured** on the overhaul binary; the old scalar binary timed out at 59.7% | **PENDING** |
+| VRAM footprint at 262144 | ≥ none, from load-time logs | 10187 slots vs 10179 measured at load; the 1.82 GiB figure is arithmetic from the row layout | PARTIAL |
+
+`565cd94f` adds two **unmeasured-at-the-time** optimisations (single-warp parallel
+`ov_merge_core` reduction, vectorised `ov_score_fast` with `float4`×2 + packed
+`int32`×2). The two `565cd94f` rows above are their first data: legacy serial pair
+0.9423 → **0.9715**, single stream 0.9596 (vs 0.97 on `b11569ff`). A 3-round
+interleaved single-stream run on this binary is still owed.
+
+## 2026-11-27 pass: three defects found by a kernel ledger
+
+A rocprofv3 kernel-trace ledger of the same 512-token decode in both configurations
+(4640 calls a side, 10 layers x 464 steps) replaced guesswork with four numbers: the
+score kernel spilled 272 B a thread (23.35 us against `none`'s 11.13), the KV store
+path cost 6.87 + 2.43 us (against 3.39), while the value kernel (7.97 vs 8.01) and the
+softmax (3.72 vs 4.11) were already at parity. The table below is the whole 512-decode
+position of this binary.
+
+| Gate | Line | Measured on `48aa3504` | Status |
+|---|---|---|---|
+| `ctest -R turbo3` | all PASS | **3/3** (codec 0.14 s, attention 1.10 s, overhaul 21.90 s) | **PASS** |
+| 512 single stream, interleaved A/B (`tq,none,none,tq`), `4cf8c5f1` | ratio >= 1.0 | **0.9962 / 1.0038** (tq 76.80/77.16 vs none 77.09/76.87), mean 1.0000 | parity |
+| 512 single stream, `48aa3504` | ratio >= 1.0 | **0.9992 / 1.0017** (tq 76.89/76.87 vs none 76.95/76.74) | parity, +0.05% |
+| True concurrent `--batch 2` (`BGEN`), `4cf8c5f1` | >= 1.0 | **1.0026 / 0.9870** combined; `48aa3504` 4 pairs 0.9964/0.9906/1.0009/0.9409(machine drift) | ~parity |
+| 512 single stream, earlier binaries of this pass | ratio trend | `a140f9e0` 1.0014/1.0033, `240a571b` 1.0020/1.0057 | **above 1.0** |
+| First 8 tokens vs `none` | bit-identical | `271,248068,198,8160,579,264,7047,1817` in every round of every binary | PASS |
+| `ov_score_fast` private segment | 0 | **0 B** (was 272 B); shfl per key 40 -> 2 | PASS |
+| Value rows read per sector | 1x | block covers one whole 128-value block (was 32 dims, 4x) | PASS |
+| `encode_block` accumulation order | byte-exact | `float4` loads, identical left-to-right order; codec test memcmp still passes | PASS |
+| True concurrent `--batch 2` (`BGEN`) | >= 1.0 | **not re-run on `48aa3504`**; `565cd94f` was 0.9884 combined / 0.9885 steady | PENDING |
+| 65k prefill / decode, full 262136 | no regression, exit 0 | **not re-run**; the 65k decode 0.9328 number belongs to the split path, not to the fast path changed here | PENDING |
+| Teacher-forced logits (9 samples) | mean KL <= 0.01, max <= 0.1, top-1 >= 0.95 | **not re-run** (needs the 13.8 GiB GGUF and a free card); the encode change is bit-exact, the value split only reassociates fp32 additions | PENDING |
 
 ## Why some rows stay open
 
-1. A full 262144 fill needs a prompt about 36 times longer than the 7221-token
-   one measured here, plus the prefill time that goes with it.
-2. Logit comparison needs the 13.8 GiB GGUF and a free device; running it in
-   CI would make the test suite depend on local weights.
-3. KL divergence and top-1 agreement have no independent reference run yet.
-4. Per-stream attribution: the `GEN` protocol carries no stream id, so per-stream
-   rates are arrival-order approximations; the combined rate and wall time are
-   exact. The collectors and their raw JSON are listed in `MEASUREMENTS.md`.
+1. True concurrency needs two `BGEN` slots driven to `BDONE`; the earlier `bgen2.py`
+   probe was a driver bug (it counted each `BGEN`'s own bare `DONE` and exited before
+   the first `step()`), so its `BT=[0,0]` says nothing about the engine.
+2. A full 262144 fill needs a ~36× longer prompt than the 7221-token one, plus the
+   prefill time that goes with it (about 1750 s cap per round).
+3. Logit comparison needs the 13.8 GiB GGUF and a free device; running it in CI would
+   make the suite depend on local weights, so it is manual (`tests/compare_logits.py`).
+4. Per-stream attribution: `T <id>` carries no slot id, so a stream's first token is
+   assigned by BGEN order; `BT <slot> <id>` does carry it, so every post-first-token
+   rate is exact per slot.
+
+## Historical rows (superseded — kept so nobody re-derives them)
+
+All of these belong to the pre-overhaul scalar architecture and **must not be
+quoted as current**:
+
+| Item | Old result | Why superseded |
+|---|---|---|
+| Prefill cost | 2.495× / 2.521× / 2.79× at 7221 tokens | scalar FMA replaced by the GEMM path; now 0.947× |
+| `chunk_` budget | `score_` 128 Mi floats (512 MiB) "closes" 1.968× → 1.521× | reverted to `16<<20`; the dispatch saving was ~3 ms against 448 MiB = 381 slots |
+| Slots at 262144 | 9798 vs 10179 (−381) | now +8 (10187 vs 10179) |
+| Decode at 512 | 0.9356 / 0.9313 / 0.9332 | now 0.9745 / 0.9694 / 0.9704 |
+| "Dual stream" | 0.827 / 0.930 / 0.942 / 0.806–0.811 | **all of them are two serial `GEN` requests**, not concurrency |
+| Full 262136 | turboquant TIMEOUT at 59.7%, 1750 s | scalar architecture; not retested on the overhaul binary |
+| 3-bit quality, pre-`alpha_ls` | period-55 loop, uniq 47, longest run 457, KL 0.00591, top-1 8/9 | `alpha_ls` + the overhaul removed it (uniq 184, run 8, KL 0.00320, 10/10) |
+| 4-bit V experiment | KL 0.00426, top-1 9/9, but dual 0.806–0.811 | measured on the scalar architecture; reverted by user direction; needs a retest under GEMM before any decision |
+| `kSplitTarget` 32 → 8 | 0.9423 → 0.8478 | `ov_merge` was serial; now `__shfl_xor`, but splits are still not a lever |
+| `ov_value_fast` 1024 → 512 threads | 0.9423 → 0.9072 | per-thread key serialisation doubles; reverted |
+| Per-head V decode (`resident_values`) / `attention_chunk_kernel` | "share not measured" | the long-prefill hotspot is `ov_split`/GEMM, not `attention_chunk_kernel` (it is not in the top 14) |
+| md5 chain | `58cf5f2e`, `e5238b5c`, `cd727c85`, `0b8b23ab`, `30e49ed0`, `b11569ff`, `914bbadc` | current is `565cd94f` |
 
 ## Test file map
 
@@ -55,9 +141,10 @@ ctest --test-dir build-turbo -R 'turbo3' --output-on-failure
 |---|---|
 | `tests/turbo3_codec_test.cpp` | Encoding, threshold boundaries, gather, distortion bound. |
 | `tests/turbo3_attention_test.cpp` | Chunked attention against the CPU reference, masking. |
-| `tests/turbo3_reference.hpp` | CPU oracle for both tests. |
-| `tests/compare_logits.py`, `tests/sage_logits.cpp` | Manual logit comparison against the reference run. |
+| `tests/turbo3_overhaul_test.cpp` | Prefill GEMM path, deferred inverse rotation, batched multi-sequence decode, split K invariants. |
+| `tests/turbo3_reference.hpp` | CPU float64 oracle for all three tests. |
+| `tests/compare_logits.py`, `tests/sage_logits.cpp` | Manual teacher-forced logit comparison against the reference run. |
 
 Measurements: `features/turboquant-kv/MEASUREMENTS.md` — drivers
-`/tmp/tqbench/{repeat,longctx,dual}.py`, raw JSON
-`/tmp/tqbench/{repeat,longctx,dual}.json`, logs `/tmp/tqbench/*.log`.
+`/tmp/tqbench/{repeat,r3,pf2,bench_dual2,bench_badm_dual}.py`, raw JSON
+`/tmp/tqbench/*.json`, logs `/tmp/tqbench/*.log`.

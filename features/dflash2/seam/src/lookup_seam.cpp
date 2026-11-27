@@ -38,6 +38,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 // The one private field the seam writes. The macro makes this translation unit
@@ -61,6 +64,41 @@ std::atomic<int> g_max_rows{0};
 std::atomic<unsigned long> g_calls{0};
 std::atomic<unsigned long> g_drafted{0};
 std::atomic<unsigned long> g_fell_back{0};
+std::atomic<int> g_warmup{0};
+
+// Per-thread cold-start gate. A request is served by one thread here, so the
+// counter belongs to the thread rather than to the process: two requests on
+// two threads must not share one warmup budget.
+struct WarmupState {
+    int asked = 0;
+    std::size_t last_size = 0;
+    bool seeded = false;
+};
+thread_local WarmupState g_warm;
+
+// Read once: the gate is consulted on every round, so a per-call getenv would
+// put a string scan on the decode path.
+bool profile_on() noexcept {
+    static const bool on = [] {
+        const char* p = std::getenv("HERD_DFLASH2_PROFILE");
+        return p != nullptr && p[0] != '\0' && std::strcmp(p, "0") != 0;
+    }();
+    return on;
+}
+
+// kDefaultWarmupRounds when unset; a value that is not all digits falls back to
+// the default rather than being clamped, because a typo is not a rounding error.
+int warmup_from_env() noexcept {
+    const char* p = std::getenv("HERD_DFLASH2_WARMUP_ROUNDS");
+    if (p == nullptr || p[0] == '\0') return kDefaultWarmupRounds;
+    int value = 0;
+    for (const char* q = p; *q != '\0'; ++q) {
+        if (*q < '0' || *q > '9') return kDefaultWarmupRounds;
+        if (value > kMaxWarmupRounds) return kMaxWarmupRounds;
+        value = value * 10 + (*q - '0');
+    }
+    return value < kMaxWarmupRounds ? value : kMaxWarmupRounds;
+}
 
 // The entry the round calls, as the static linker resolved it: this translation
 // unit links into the same image as the engine, so no dlsym and no mangled name
@@ -109,6 +147,27 @@ int propose_replacement(strata::spec::SuffixDrafter* self, int max_k, int32_t* o
 
     const int cap = std::min(max_k, g_max_rows.load(std::memory_order_relaxed));
     const std::vector<int32_t>& history = self->history();
+    // A new request shows as a history that did not grow since the last round:
+    // one round adds at least its anchor. The gate then closes again, because
+    // the target's caches are cold once more.
+    if (!g_warm.seeded || history.size() <= g_warm.last_size) g_warm.asked = 0;
+    g_warm.seeded = true;
+    g_warm.last_size = history.size();
+    // Cold start: no proposal, and the stated match is zero so the policy prices
+    // this as the one-row round it is. Returning zero is deliberate - falling
+    // back to the upstream suffix drafter would still spend a round guessing on a
+    // cold cache, which is what this gate exists to avoid. Verification is never
+    // weakened: a suppressed round has no guess to verify.
+    const int warmup = g_warmup.load(std::memory_order_relaxed);
+    if (warmup > 0 && g_warm.asked < warmup) {
+        ++g_warm.asked;
+        self->last_match_ = 0;
+        ++g_fell_back;
+        if (profile_on())
+            std::fprintf(stderr, "[dflash2] lookup warmup round %d/%d: no proposal\n", g_warm.asked, warmup);
+        return 0;
+    }
+    ++g_warm.asked;
     if (cap > 0 && !history.empty()) {
         // The round is about to verify `anchor` plus what follows it, so the
         // anchor is the last committed token and the window starts there.
@@ -140,10 +199,16 @@ bool install_lookup_seam(DraftSource& source, int max_rows, std::string* why) {
 
     g_source.store(&source, std::memory_order_release);
     g_max_rows.store(max_rows, std::memory_order_relaxed);
+    g_warmup.store(warmup_from_env(), std::memory_order_relaxed);
     void* original = nullptr;
     if (DobbyHook(target, herd::raw(&propose_replacement), &original) != 0 || original == nullptr) {
         g_source.store(nullptr, std::memory_order_release);
         g_max_rows.store(0, std::memory_order_relaxed);
+        // The gate is disarmed with the source: a half-installed seam must not
+        // leave a warmup budget behind that a later install would inherit.
+        g_warmup.store(0, std::memory_order_relaxed);
+        g_warm.asked = 0;
+        g_warm.seeded = false;
         return fail("DobbyHook failed: the entry is not patchable in this image");
     }
     // Published last: a round that runs between the patch and this store takes
@@ -156,6 +221,9 @@ void uninstall_lookup_seam() {
     if (g_original == nullptr) return;
     g_source.store(nullptr, std::memory_order_release);
     g_max_rows.store(0, std::memory_order_relaxed);
+    g_warmup.store(0, std::memory_order_relaxed);
+    g_warm.asked = 0;
+    g_warm.seeded = false;
     if (void* const target = propose_entry()) DobbyDestroy(target);
     g_original = nullptr;
 }

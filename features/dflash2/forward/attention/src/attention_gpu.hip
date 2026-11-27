@@ -30,11 +30,20 @@ __device__ double inverse_norm(const float* x, int dim, double eps) {
     // and this build does not pin the compiler's floating-point flags.
     return v>0 ? 1.0/sqrt(v) : 0;
 }
-// One thread owns a query head row. Keep the running value sum in double,
-// matching the CPU reference's final float conversion. Online and two-pass
-// softmax, and host and device math, can still produce different results.
-// The fixed array limits supported head dimensions to 256.
+// Keep the running value sum in double, matching the CPU reference's final
+// float conversion. Online and two-pass softmax, and host and device math,
+// can still produce different results. The fixed array limits supported head
+// dimensions to 256.
 constexpr int kMaxDim = 256;
+// One wave owns a query head row and each lane holds its slice of the head
+// dimension in registers. The previous shape ran one thread per (row, head)
+// with a 256-element accumulator in local memory: at most 64 threads in the
+// whole grid, so roughly 1/60 of the device's lanes were busy, every key
+// streamed 2 KiB of accumulator through local memory, and every multiply ran
+// at the FP64 rate. Now a (row, head) pair is one wave and the accumulator
+// slice stays in registers.
+constexpr int kLanes = 32;
+constexpr int kPerLane = (kMaxDim + kLanes - 1) / kLanes;
 
 // Normalize and rotate each head once. A key is shared by many query heads;
 // recomputing its rotary coordinates inside every dot product is redundant.
@@ -54,12 +63,18 @@ __global__ void prepare(const float* input, const float* weights, const int64_t*
 __global__ void compute(const float* q,const float* k,const float* v,int nq,int nk,int nh,int nkh,int dim,
                         const float* qw,const float* kw,const int64_t* qp,const int64_t* kp,
                         float eps,int rot,float theta,bool causal,int window,float* out) {
-    int t=blockIdx.x*blockDim.x+threadIdx.x;
-    if(t>=nq*nh) return;
-    int r=t/nh,h=t%nh,kh=h/(nh/nkh);
-    const float* x=q+size_t(t)*dim; float* y=out+size_t(t)*dim;
-    double acc[kMaxDim];
-    for(int d=0;d<dim;++d) acc[d]=0;
+    const int h=blockIdx.x, r=blockIdx.y, lane=threadIdx.x, kh=h/(nh/nkh);
+    const float* x=q+(size_t(r)*nh+h)*dim; float* y=out+(size_t(r)*nh+h)*dim;
+    // Each lane owns dims lane, lane+kLanes, ... -- at most eight values for
+    // a 256-wide head. The slice stays in registers, so a key costs no local
+    // memory traffic at all.
+    float xv[kPerLane];
+    #pragma unroll
+    for(int i=0;i<kPerLane;++i) { const int d=lane+kLanes*i; xv[i]=d<dim?x[d]:0.0f; }
+    double acc[kPerLane];
+    #pragma unroll
+    for(int i=0;i<kPerLane;++i) acc[i]=0.0;
+    __shared__ double red[kLanes];
     double mx=-INFINITY, sum=0;
     // The reference multiplies the dot product by the double reciprocal of
     // sqrt(dim); dividing by sqrt(dim) is not the same rounding. Compute the
@@ -77,12 +92,22 @@ __global__ void compute(const float* q,const float* k,const float* v,int nq,int 
         // like a valid answer; the CPU reference throws here. A kernel cannot
         // throw, so it traps and the next stream synchronization reports it.
         if(a<0 || b<0) { __builtin_trap(); return; }
+        // Every lane of the wave reads the same a and b and, once the dot is
+        // reduced, the same score, so these branches are wave-uniform and the
+        // reductions below always meet the whole wave.
         if(causal && b>a) continue;
         if(window>0) { uint64_t dist=a>=b?uint64_t(a)-uint64_t(b):uint64_t(b)-uint64_t(a); if(dist>=uint64_t(window)) continue; }
         const float* z=k+(size_t(j)*nkh+kh)*dim;
         double dot=0;
-        for(int d=0;d<dim;++d) dot+=double(x[d])*double(z[d]);
-        double score=dot*qscale;
+        #pragma unroll
+        for(int i=0;i<kPerLane;++i) { const int d=lane+kLanes*i; if(d<dim) dot+=double(xv[i])*double(z[d]); }
+        // Tree-sum across the wave. This is the one rounding the change is
+        // allowed to alter: the score's low bit. acc[d] below still rescales
+        // and adds in ascending key order with the same double arithmetic, so
+        // every output element keeps the old accumulation exactly.
+        red[lane]=dot; __syncwarp();
+        for(int off=kLanes/2;off>0;off>>=1) { if(lane<off) red[lane]+=red[lane+off]; __syncwarp(); }
+        double score=red[0]*qscale;
         if(isnan(score) || score == -INFINITY) continue;
         if(score == INFINITY) { poisoned=true; continue; }
         double m=fmax(mx,score), old=isfinite(mx)?exp(mx-m):0, w=exp(score-m);
@@ -97,18 +122,26 @@ __global__ void compute(const float* q,const float* k,const float* v,int nq,int 
         const float* vv=v+(size_t(j)*nkh+kh)*dim;
         // A new maximum can also make every prior contribution underflow.
         // Reset rather than multiply a potentially non-finite sum by zero.
-        if(old==0.0) for(int d=0;d<dim;++d) acc[d]=0.0;
-        if(w==0.0) for(int d=0;d<dim;++d) acc[d]*=old;
-        else if(old==0.0) for(int d=0;d<dim;++d) acc[d]=w*double(vv[d]);
-        else for(int d=0;d<dim;++d) acc[d]=acc[d]*old+w*double(vv[d]);
+        if(old==0.0) { for(int i=0;i<kPerLane;++i) acc[i]=0.0; }
+        // old is exactly 1.0 whenever this key did not raise the running
+        // maximum, and multiplying by 1.0 is the identity for every bit
+        // pattern, infinities and NaN included. Skipping that multiplication
+        // therefore changes no result, and a long prefix spends almost every
+        // key in that branch.
+        if(w==0.0) { if(old!=1.0) { for(int i=0;i<kPerLane;++i) acc[i]*=old; } }
+        else if(old==1.0) { for(int i=0;i<kPerLane;++i) { const int d=lane+kLanes*i; if(d<dim) acc[i]+=w*double(vv[d]); } }
+        else if(old==0.0) { for(int i=0;i<kPerLane;++i) { const int d=lane+kLanes*i; if(d<dim) acc[i]=w*double(vv[d]); } }
+        else { for(int i=0;i<kPerLane;++i) { const int d=lane+kLanes*i; if(d<dim) acc[i]=acc[i]*old+w*double(vv[d]); } }
         mx=m;
     }
     // The CPU reference zeroes a row whose denominator is not positive. Match
     // it, so a non-finite sum cannot emit an unnormalized accumulation; a
     // poisoned row is zeroed for the same reason the reference's infinite
     // maximum zeroes it.
-    if(!poisoned && sum>0) for(int d=0;d<dim;++d) y[d]=float(acc[d]/sum);
-    else for(int d=0;d<dim;++d) y[d]=0.0f;
+    for(int i=0;i<kPerLane;++i) {
+        const int d=lane+kLanes*i;
+        if(d<dim) y[d]=(!poisoned && sum>0)?float(acc[i]/sum):0.0f;
+    }
 }
 }
 void attention_with_workspace(const float* q,const float* k,const float* v,int nq,int nk,int nh,int nkh,int dim,
@@ -129,7 +162,7 @@ void attention_with_workspace(const float* q,const float* k,const float* v,int n
     hipLaunchKernelGGL(prepare,dim3((count+127)/128),dim3(128),0,s,q,qw,qp,nq,nh,dim,rot,theta,eps,prepared);
     const int keys=nk*nkh;
     if(keys) hipLaunchKernelGGL(prepare,dim3((keys+127)/128),dim3(128),0,s,k,kw,kp,nk,nkh,dim,rot,theta,eps,prepared+qvalues);
-    hipLaunchKernelGGL(compute,dim3((count+127)/128),dim3(128),0,s,
+    hipLaunchKernelGGL(compute,dim3(nh,nq),dim3(kLanes),0,s,
                        prepared,prepared+qvalues,v,nq,nk,nh,nkh,dim,qw,kw,qp,kp,eps,rot,theta,causal,window,out);
     const hipError_t err=hipGetLastError();
     if(err!=hipSuccess) throw std::runtime_error(std::string("DFlash2 GPU attention: ")+hipGetErrorString(err));

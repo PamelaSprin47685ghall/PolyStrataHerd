@@ -250,7 +250,8 @@ if(HERD_BUILD_TESTS)
         "${DFLASH2_DIR}/taps/include")
     target_link_libraries(herd-dflash2-ring-drain-test PRIVATE herd_dflash2_taps hip::host)
     add_test(NAME herd.dflash2_ring_drain COMMAND herd-dflash2-ring-drain-test)
-    set_tests_properties(herd.dflash2_ring_drain PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(herd.dflash2_ring_drain PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib")
 endif()
 
 # Explicit diagnostic adapters only: neither installs a seam or changes the
@@ -372,6 +373,8 @@ if(HERD_BUILD_TESTS)
         target_compile_options(herd-dflash2-window-capture-test PRIVATE -Wall -Wextra -Werror)
     endif()
     add_test(NAME herd.dflash2_window_capture COMMAND herd-dflash2-window-capture-test)
+    set_tests_properties(herd.dflash2_window_capture PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib")
 
     # Exercise graph replay, device epoch/status, drain and accepted-row adoption
     # together on a HIP device; no engine hook or model is required.
@@ -381,7 +384,8 @@ if(HERD_BUILD_TESTS)
     target_link_libraries(herd-dflash2-taps-test PRIVATE
         herd_dflash2_graph_window_device herd_dflash2_taps hip::host)
     add_test(NAME herd.dflash2_taps COMMAND herd-dflash2-taps-test)
-    set_tests_properties(herd.dflash2_taps PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(herd.dflash2_taps PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib")
 endif()
 
 # The two halves the drafter borrows from the target, owned in one place so the

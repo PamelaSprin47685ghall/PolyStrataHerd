@@ -35,10 +35,20 @@ std::unique_ptr<Engine> open_turbo(const Options& o) {
     if (!dynamic_cast<Qwen35*>(engine.get())) throw std::runtime_error("turboquant-kv: engine is not Qwen35");
     return engine;
 }
-size_t key_row_size(const Qwen35* e) {
-    const size_t width = size_t(e->n_kv_) * size_t(e->head_dim_);
-    return width + width / 32 * sizeof(uint16_t);
+
+// The key cache is two arrays, as the engine's own Q8_0 cache is: codes_row bytes of
+// int8 codes a row and scales_row bytes of FP16 scales a row.  A pair of them is what
+// store_q8_at() writes and what Kvq8{codes, scales, 0, 0} reads, so every attention path
+// that takes Kvq8 sees rs = ss = 0: neither strided, and both the FP32 gemm_q8 shape and
+// the half path stay open.  One interleaved 544-byte row would close them both.
+size_t codes_row(const Qwen35* e) { return size_t(e->n_kv_) * size_t(e->head_dim_); }
+size_t scales_row(const Qwen35* e) {
+    return size_t(e->n_kv_) * (size_t(e->head_dim_) / 32) * sizeof(uint16_t);
 }
+// Only the diagnostic Q8 value cache uses an interleaved row: store_key() writes
+// width int8 codes followed by width/32 FP16 scales in the one row it is given.
+size_t key_row_size(const Qwen35* e) { return codes_row(e) + scales_row(e); }
+
 bool diag_q8() {
 #if defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
     // Cache the selection: cache layout must not change during an engine's lifetime.
@@ -52,18 +62,29 @@ bool diag_q8() {
 #endif
 }
 bool value_q8(const Qwen35*, const Block&) { return diag_q8(); }
-size_t value_row_size(const Qwen35* e, bool q8) { return q8 ? key_row_size(e) : size_t(e->n_kv_) * size_t(e->head_dim_) / 128 * 50; }
+// Turbo3 V rows are 50 bytes per 128 values, so n_kv * head_dim / 128 blocks a row.
+size_t value_row_size(const Qwen35* e, bool q8) {
+    return q8 ? key_row_size(e) : size_t(e->n_kv_) * size_t(e->head_dim_) / 128 * 50;
+}
+
 void store_value(const float* input, void* cache, int width, int64_t pos, int n,
                  const long long* at, void* stream, bool q8) {
     if (q8) herd::turbo3::store_key(input, cache, width, pos, n, at, 0, stream);
     else herd::turbo3::store(input, cache, width, pos, n, at, 0, stream);
 }
+
 void alloc_caches(Qwen35* e) {
     if (e->opt_.kv_format != KvFmt::kQ8_0) throw std::runtime_error("turboquant-kv requires --kv q8_0");
     if (e->head_dim_ != 256 || e->n_kv_ <= 0)
         throw std::runtime_error("turboquant-kv requires head_dim 256 and positive KV heads");
     if (e->n_head_ <= 0 || e->n_head_ % e->n_kv_)
         throw std::runtime_error("turboquant-kv requires positive attention heads divisible by KV heads");
+    // The streamed cache keeps one row of keys and one of values on the card and the rest in
+    // pinned RAM, and its attention reads those staged rows.  The paths below (split key
+    // arrays, the GEMM prompt batch, split-K decode) are not wired for it, and a silent
+    // fallback would read the wrong rows, so refuse the combination outright.
+    if (e->kv_ring() > 0)
+        throw std::runtime_error("turboquant-kv does not support --kv-resident: use a resident cache");
     const size_t past = size_t(3) * e->conv_dim_, state = size_t(e->v_heads_) * e->s_dim_ * e->s_dim_;
     float* st = e->state_;
     for (int il = 0; il < (int)e->blocks_.size(); ++il) {
@@ -71,32 +92,26 @@ void alloc_caches(Qwen35* e) {
         if (!e->runs(il)) continue;
         if (b.gdn) { b.past = st; st += past; b.s = st; st += state; }
         else {
-            b.k_codes = static_cast<int8_t*>(e->kv_alloc(key_row_size(e), 1));
-            const size_t vr = value_row_size(e, value_q8(e, b));
-            b.v_codes = static_cast<int8_t*>(e->kv_alloc(vr, 1));
-            if (e->kv_ring() && !e->axes_) {
-                b.h_k_codes = static_cast<int8_t*>(e->hmalloc(size_t(e->opt_.max_context) * key_row_size(e), "Q8 host keys"));
-                b.h_v_codes = static_cast<int8_t*>(e->hmalloc(size_t(e->opt_.max_context) * vr, "host values"));
-            }
+            b.k_codes = static_cast<int8_t*>(e->kv_alloc(codes_row(e), 1));
+            b.k_scales = static_cast<uint16_t*>(e->kv_alloc(scales_row(e), 1));
+            b.v_codes = static_cast<int8_t*>(e->kv_alloc(value_row_size(e, value_q8(e, b)), 1));
         }
     }
     const size_t fewest = e->mask_ >= 0 ? std::min(e->opt_.window, e->rows_) : 1;
-    // chunk_ shrinks with max_context while score_ grows with it: at 262144 the
-    // upstream 16 Mi-float budget yields chunk_ = 4, so every launch covers four
-    // tokens and all per-launch work repeats eight times more often than the
-    // 32768 case (chunk_ = 32).  Two runs of the same 2000-token prompt measured
-    // 650 vs 5030 resident_fused_split dispatches and prefill 1.152x vs 1.968x
-    // of none.  Spend 128 Mi floats (512 MiB) to keep chunk_ = 32 at 262144.
-    e->chunk_ = int(std::clamp<size_t>((size_t(128) << 20) / (size_t(e->n_head_) * e->opt_.max_context), fewest, size_t(e->rows_)));
+    // 16 Mi floats, the engine's own budget: chunk_ = 4 at 262144, so score_ costs 64 MiB.
+    // Raising it to 128 Mi floats to keep chunk_ = 32 bought a dispatch count (5030 -> 650)
+    // measured at about 3 ms, and paid 438 MiB of the scratch arena, which is the expert
+    // cache's arena too: 10179 resident experts became 9798, and the trace showed +142
+    // Engine::moe_add() calls per 64 tokens (axpy in the eager section, each after a
+    // 0.5 ms stall) for +0.91 ms/token.  The smaller budget is upstream's own and costs
+    // only launches, so it stays.
+    e->chunk_ = int(std::clamp<size_t>((size_t(16) << 20) / (size_t(e->n_head_) * e->opt_.max_context),
+                                       fewest, size_t(e->rows_)));
     if (e->axes_) return;
-    if (e->kv_ring()) {
-        e->q4_stage_srows_ = e->kv_stage_rows();
-        e->q4_stage_k_ = static_cast<block_q4_0*>(e->dmalloc(size_t(e->q4_stage_srows_) * key_row_size(e), "Q8 streamed key stage"));
-        e->q4_stage_v_ = static_cast<block_q4_0*>(e->dmalloc(size_t(e->q4_stage_srows_) * value_row_size(e, diag_q8()), "streamed value stage"));
-    }
     e->axes_ = static_cast<int32_t*>(e->dmalloc(size_t(e->rows_) * 3 * sizeof(int32_t), "a call's rotary positions"));
     e->h_axes_.resize(size_t(e->rows_) * 3);
 }
+
 #if defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
 // Test-only synchronous snapshot of the actual V input and the actual cache
 // immediately after its store. Graph capture cannot accommodate host copies.
@@ -169,6 +184,15 @@ void diagnose_values(Qwen35* e, Block& b, int64_t pos, int n,
 #else
 void diagnose_values(Qwen35*, Block&, int64_t, int, const float*, const void*, int64_t, const long long*, bool) {}
 #endif
+
+// The key rows go through the engine's own Q8_0 store (the same call qwen35.cpp makes),
+// so the codes and the scales land exactly where store_q8_at() and Kvq8 expect them.
+void store_key_rows(const float* input, int8_t* codes, uint16_t* scales, int width, int64_t pos, int n,
+                    const long long* at, void* stream, size_t rs) {
+    if (at) store_q8_at(input, codes, scales, width, at, n, 0, stream, rs);
+    else store_q8(input, codes, scales, width, pos, n, stream, rs);
+}
+
 void attn_store(Qwen35* e, Block& b, int64_t pos, int n) {
     int64_t first;
     const int32_t* axes = e->turns(pos, n, &first);
@@ -177,87 +201,125 @@ void attn_store(Qwen35* e, Block& b, int64_t pos, int n) {
     head_norm_rope(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
                    e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
     const int width = e->n_kv_ * e->head_dim_;
-    const int ring = e->kv_ring();
     const bool q8 = value_q8(e, b);
-    if (!ring) {
-        herd::turbo3::store_key(e->k_, b.k_codes, width, pos, n, at, 0, e->st_);
-        store_value(e->v_, b.v_codes, width, pos, n, at, e->st_, q8);
-        diagnose_values(e, b, pos, n, e->v_, b.v_codes, pos, at, q8);
-        return;
-    }
-    if (at) throw std::logic_error("turboquant-kv: streamed attention cannot be graph recorded");
-    const size_t kr = key_row_size(e), vr = value_row_size(e, q8);
-    for (int i = 0; i < n;) {
-        const int slot = int((pos + i) % ring);
-        const int m = std::min(n - i, ring - slot);
-        herd::turbo3::store_key(e->k_ + size_t(i) * width, b.k_codes, width, slot, m, nullptr, 0, e->st_);
-        store_value(e->v_ + size_t(i) * width, b.v_codes, width, slot, m, nullptr, e->st_, q8);
-        diagnose_values(e, b, pos + i, m, e->v_ + size_t(i) * width, b.v_codes, slot, nullptr, q8);
-        ck(cudaMemcpyAsync(b.h_k_codes + size_t(pos + i) * kr, b.k_codes + size_t(slot) * kr,
-                           size_t(m) * kr, cudaMemcpyDeviceToHost, cs(e->st_)), "Q8 save ring keys");
-        ck(cudaMemcpyAsync(b.h_v_codes + size_t(pos + i) * vr, b.v_codes + size_t(slot) * vr,
-                           size_t(m) * vr, cudaMemcpyDeviceToHost, cs(e->st_)), "save ring values");
-        i += m;
-    }
+    store_key_rows(e->k_, b.k_codes, b.k_scales, width, pos, n, at, e->st_, e->kv_rs_);
+    store_value(e->v_, b.v_codes, width, pos, n, at, e->st_, q8);
+    diagnose_values(e, b, pos, n, e->v_, b.v_codes, pos, at, q8);
 }
+
+// Floats one step row claims in the scratch: its split records, or the two score
+// planes the short-context fast path stages when the visible cache is small enough
+// for them.  One function so the pre-scan and the assignment cannot disagree.
+static size_t row_floats(const Qwen35* e, int m, int keys) {
+    const size_t heads = size_t(e->n_head_);
+    const size_t records = size_t(m) * heads * size_t(herd::turbo3::split_record_floats(keys));
+    if (keys > 4096) return records;
+    int splits = (keys + 127) / 128;
+    if (splits < 1) splits = 1;
+    if (splits > 8) splits = 8;
+    const size_t fast = size_t(2) * size_t(m) * heads * size_t(keys) +
+                        size_t(m) * heads * size_t(splits * 258);
+    return fast > records ? fast : records;
+}
+
+// A step's rows, each of its own sequence: every row's turn and store in one launch each
+// (head_norm_rope_rows, store_q8_rows, turbo3::store_rows), then every sequence's attention
+// in one launch (turbo3::attend_seqs_turbo3), as the engine does with attend_seqs().
 void attn_rows(Qwen35* e, Block& b, int, int n) {
+    const long long* at = e->at_;
     e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
     e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
     const size_t kv = size_t(e->n_kv_) * e->head_dim_, hq = size_t(e->n_head_) * e->head_dim_;
     const float scale = 1.f / std::sqrt(float(e->head_dim_));
     const bool q8 = value_q8(e, b);
+    // The batched path needs one private split-record block a sequence; when the
+    // scratch cannot hold them the per-sequence loop below still runs, only slower.
+    const size_t score_floats = size_t(e->chunk_) * size_t(e->n_head_) * size_t(e->opt_.max_context);
+    size_t score_need = 0;
     for (int i = 0, m; i < n; i += m) {
         const auto& r = e->rows_of_[i];
         m = i + 1 < n && e->rows_of_[i + 1].seq == r.seq ? 2 : 1;
-        const long long* at = e->at_ + 2 * i;
+        const int64_t keep = e->pos_;
+        e->pos_ = r.pos;
+        const int sized = e->room(m);
+        e->pos_ = keep;
+        // A token owns its own split records, so a step of m rows needs m of them.
+        // The short-context fast path also stages two score planes, so the row is
+        // sized for whichever of the two is larger and a path switch needs no copy.
+        score_need += row_floats(e, m, sized);
+    }
+    if (!q8 && at && n <= RowCaches::kMax && score_need <= score_floats) {
+        head_norm_rope_rows(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
+                            e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+        head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
+                            e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+        RowCaches keys;
+        herd::turbo3::Turbo3RowCaches vals;
+        for (int r = 0; r < n; ++r) {
+            keys.codes[r] = static_cast<int8_t*>(e->seq_buf(e->rows_of_[r].seq, b.k_codes));
+            keys.scales[r] = static_cast<uint16_t*>(e->seq_buf(e->rows_of_[r].seq, b.k_scales));
+            vals.blocks[r] = e->seq_buf(e->rows_of_[r].seq, b.v_codes);
+        }
+        store_q8_rows(e->k_, keys, (int)kv, at, n, e->st_);
+        herd::turbo3::store_rows(e->v_, vals, (int)kv, n, at, e->st_);
+        herd::turbo3::Turbo3Seqs seqs;
+        float* score_at = e->score_;
+        for (int i = 0, m; i < n; i += m) {
+            const auto& r = e->rows_of_[i];
+            m = i + 1 < n && e->rows_of_[i + 1].seq == r.seq ? 2 : 1;
+            const int64_t keep = e->pos_;
+            e->pos_ = r.pos;
+            const int sized = e->room(m);
+            e->pos_ = keep;
+            auto& row = seqs.row[seqs.n++];
+            row.q = e->q_ + i * hq;
+            row.out = e->att_ + i * hq;
+            row.k_codes = keys.codes[i];
+            row.k_scales = keys.scales[i];
+            row.v_blocks = static_cast<const uint8_t*>(vals.blocks[i]);
+            row.at = at + 2 * i;
+            row.keys = sized;
+            row.tokens = m;
+            const size_t floats = row_floats(e, m, sized);
+            row.score = score_at;
+            row.wt = nullptr;
+            row.score_stride = int(floats / size_t(e->n_head_));
+            score_at += floats;
+        }
+        herd::turbo3::attend_seqs_turbo3(seqs, e->head_dim_, e->n_head_, e->n_kv_, scale, e->st_);
+        mul_sigmoid(e->att_, e->qg_ + e->head_dim_, e->head_dim_, n * e->n_head_, 2 * e->head_dim_, false, e->st_);
+        e->lin(b.wo, e->att_, e->ao_, n);
+        return;
+    }
+    // The diagnostic Q8 value cache, or more rows than RowCaches holds: a sequence at a time.
+    for (int i = 0, m; i < n; i += m) {
+        const auto& r = e->rows_of_[i];
+        m = i + 1 < n && e->rows_of_[i + 1].seq == r.seq ? 2 : 1;
+        const long long* ai = at + 2 * i;
         head_norm_rope(e->qg_ + 2 * i * hq, 2 * e->head_dim_, fp(b.q_norm), e->q_ + i * hq,
-                       e->head_dim_, e->n_head_, e->n_rot_, e->theta_scale_, 0, m, e->rms_eps_, e->st_, nullptr, nullptr, e->sections_, at + 1);
+                       e->head_dim_, e->n_head_, e->n_rot_, e->theta_scale_, 0, m, e->rms_eps_, e->st_, nullptr,
+                       nullptr, e->sections_, ai + 1);
         head_norm_rope(e->kraw_ + i * kv, e->head_dim_, fp(b.k_norm), e->k_ + i * kv,
-                       e->head_dim_, e->n_kv_, e->n_rot_, e->theta_scale_, 0, m, e->rms_eps_, e->st_, nullptr, nullptr, e->sections_, at + 1);
-        void* keys = e->seq_buf(r.seq, b.k_codes);
-        void* vals = e->seq_buf(r.seq, b.v_codes);
-        herd::turbo3::store_key(e->k_ + i * kv, keys, int(kv), r.pos, m, at, 0, e->st_);
-        store_value(e->v_ + i * kv, vals, int(kv), r.pos, m, at, e->st_, q8);
-        diagnose_values(e, b, r.pos, m, e->v_ + i * kv, vals, r.pos, at, q8);
-        const int64_t keep = e->pos_; e->pos_ = r.pos;
-        const int room = e->room(m); e->pos_ = keep;
-        herd::turbo3::attend(e->q_ + i * hq, keys, vals, e->att_ + i * hq,
-                             e->head_dim_, e->n_head_, e->n_kv_, r.pos, m, false, at, room, scale, e->st_, q8,
-                             e->score_, e->chunk_, e->opt_.max_context);
+                       e->head_dim_, e->n_kv_, e->n_rot_, e->theta_scale_, 0, m, e->rms_eps_, e->st_, nullptr,
+                       nullptr, e->sections_, ai + 1);
+        auto* kc = static_cast<int8_t*>(e->seq_buf(r.seq, b.k_codes));
+        auto* ks = static_cast<uint16_t*>(e->seq_buf(r.seq, b.k_scales));
+        void* vc = e->seq_buf(r.seq, b.v_codes);
+        store_key_rows(e->k_ + i * kv, kc, ks, (int)kv, r.pos, m, ai, e->st_, e->kv_rs_);
+        store_value(e->v_ + i * kv, vc, (int)kv, r.pos, m, ai, e->st_, q8);
+        diagnose_values(e, b, r.pos, m, e->v_ + i * kv, vc, r.pos, ai, q8);
+        const int64_t keep = e->pos_;
+        e->pos_ = r.pos;
+        const int room = e->room(m);
+        e->pos_ = keep;
+        herd::turbo3::attend_split_k_decode(e->q_ + i * hq, kc, ks, static_cast<const uint8_t*>(vc),
+                                            e->att_ + i * hq, e->head_dim_, e->n_head_, e->n_kv_, r.pos, m, false,
+                                            scale, e->st_, q8, e->score_, 0, e->opt_.max_context, ai, room);
     }
     mul_sigmoid(e->att_, e->qg_ + e->head_dim_, e->head_dim_, n * e->n_head_, 2 * e->head_dim_, false, e->st_);
     e->lin(b.wo, e->att_, e->ao_, n);
 }
-void streamed_attn(Qwen35* e, Block& b, int64_t pos, int n, bool whole) {
-    const int ring = e->kv_ring();
-    const int64_t end = pos + n, cold = std::max<int64_t>(0, end - ring);
-    const bool q8 = value_q8(e, b);
-    const size_t kr = key_row_size(e), vr = value_row_size(e, q8);
-    const float scale = 1.f / std::sqrt(float(e->head_dim_));
-    bool first = true;
-    for (int64_t p = 0; p < end;) {
-        const void* keys;
-        const void* vals;
-        int count;
-        if (p < cold) {
-            count = int(std::min<int64_t>(cold - p, e->q4_stage_srows_));
-            ck(cudaMemcpyAsync(e->q4_stage_k_, b.h_k_codes + size_t(p) * kr, size_t(count) * kr,
-                               cudaMemcpyHostToDevice, cs(e->st_)), "Q8 stage keys");
-            ck(cudaMemcpyAsync(e->q4_stage_v_, b.h_v_codes + size_t(p) * vr, size_t(count) * vr,
-                               cudaMemcpyHostToDevice, cs(e->st_)), "stage values");
-            keys = e->q4_stage_k_; vals = e->q4_stage_v_;
-        } else {
-            const int slot = int(p % ring);
-            count = int(std::min<int64_t>(end - p, ring - slot));
-            keys = b.k_codes + size_t(slot) * kr;
-            vals = b.v_codes + size_t(slot) * vr;
-        }
-        herd::turbo3::attend_chunk(e->q_, keys, vals, e->att_, e->part_ml_, e->head_dim_, e->n_head_,
-                                    e->n_kv_, pos, n, whole, p, count, first, p + count == end, scale, e->st_, q8);
-        first = false;
-        p += count;
-    }
-}
+
 void run_attn(Qwen35* e, Block& b, int il, int64_t pos, int n, bool whole) {
     if (e->rows_of_) { attn_rows(e, b, il, n); return; }
     int64_t first;
@@ -267,61 +329,60 @@ void run_attn(Qwen35* e, Block& b, int il, int64_t pos, int n, bool whole) {
     head_norm_rope(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
                    e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
     attn_store(e, b, pos, n);
-    if (e->kv_ring()) streamed_attn(e, b, pos, n, whole);
-    else herd::turbo3::attend(e->q_, b.k_codes, b.v_codes, e->att_, e->head_dim_, e->n_head_, e->n_kv_,
-                              pos, n, whole, at, at ? e->room(n) : 0, 1.f / std::sqrt(float(e->head_dim_)), e->st_, value_q8(e, b),
-                              e->score_, e->chunk_, e->opt_.max_context);
+    const float scale = 1.f / std::sqrt(float(e->head_dim_));
+    const size_t score_floats = size_t(e->chunk_) * size_t(e->n_head_) * size_t(e->opt_.max_context);
+    const bool q8 = value_q8(e, b);
+    if (n >= kStageRows) {
+        // A prompt batch, through the FP32 gemm_q8 shape the engine's own own-path uses: the
+        // keys are multiplied as codes (no dequantise step, no workspace) and the values as
+        // centroids in the rotated basis, with one inverse rotation on the output.
+        if (at) throw std::logic_error("turboquant-kv: a recorded prompt batch is not supported");
+        if (q8) throw std::logic_error("turboquant-kv: the Q8 value diagnostic cannot run a prompt batch");
+        herd::turbo3::attend_prefill_turbo3(e->q_, b.k_codes, b.k_scales, reinterpret_cast<const uint8_t*>(b.v_codes),
+                                            e->att_, e->head_dim_, e->n_head_, e->n_kv_, pos, n, whole, scale,
+                                            e->mask_ >= 0 ? e->opt_.window : 0, 0, false, e->blas_, e->score_,
+                                            score_floats, nullptr, 0, e->st_);
+    } else {
+        herd::turbo3::attend_split_k_decode(e->q_, b.k_codes, b.k_scales, reinterpret_cast<const uint8_t*>(b.v_codes),
+                                            e->att_, e->head_dim_, e->n_head_, e->n_kv_, pos, n, whole, scale,
+                                            e->st_, q8, e->score_, 0, e->opt_.max_context, at,
+                                            at ? e->room(n) : 0);
+    }
     mul_sigmoid(e->att_, e->qg_ + e->head_dim_, e->head_dim_, n * e->n_head_, 2 * e->head_dim_, false, e->st_);
     e->lin(b.wo, e->att_, e->ao_, n);
 }
 void attn(Qwen35* e, Block& b, int il, int64_t pos, int n) { run_attn(e, b, il, pos, n, false); }
 void attn_block(Qwen35* e, Block& b, int il, int64_t pos, int n) { run_attn(e, b, il, pos, n, true); }
+
 size_t card_row_bytes(const Qwen35* e) {
     size_t bytes = 0;
     for (size_t il = 0; il < e->blocks_.size(); ++il) {
         const auto& b = e->blocks_[il];
-        if (!b.gdn && e->runs(int(il))) bytes += key_row_size(e) + value_row_size(e, value_q8(e, b));
+        if (!b.gdn && e->runs(int(il)))
+            bytes += codes_row(e) + scales_row(e) + value_row_size(e, value_q8(e, b));
     }
     return bytes;
 }
+
 void save_card_rows(Qwen35* e, int64_t first, int64_t n, uint8_t* dst) {
     if (diag_q8()) throw std::logic_error("turboquant-kv: Q8 diagnostic sessions cannot be saved");
     if (first < 0 || n < 0 || first > e->opt_.max_context || n > e->opt_.max_context - first)
         throw std::logic_error("turboquant-kv save_rows: rows outside context");
     ck(cudaStreamSynchronize(cs(e->st_)), "turboquant-kv save rows");
-    const size_t kr = key_row_size(e), kb = size_t(n) * kr;
+    const size_t cr = codes_row(e), sr = scales_row(e);
+    const size_t cb = size_t(n) * cr, sb = size_t(n) * sr;
     if (!n) return;
     for (const auto& b : e->blocks_) if (b.k_codes) {
         const size_t vr = value_row_size(e, value_q8(e, b)), vb = size_t(n) * vr;
-        if (e->kv_ring()) {
-            std::memcpy(dst, b.h_k_codes + size_t(first) * kr, kb); dst += kb;
-            std::memcpy(dst, b.h_v_codes + size_t(first) * vr, vb); dst += vb;
-        } else {
-            ck(cudaMemcpy(dst, b.k_codes + size_t(first) * kr, kb, cudaMemcpyDeviceToHost), "turboquant-kv save keys"); dst += kb;
-            ck(cudaMemcpy(dst, b.v_codes + size_t(first) * vr, vb, cudaMemcpyDeviceToHost), "turboquant-kv save values"); dst += vb;
-        }
+        ck(cudaMemcpy(dst, b.k_codes + size_t(first) * cr, cb, cudaMemcpyDeviceToHost), "turboquant-kv save key codes"); dst += cb;
+        ck(cudaMemcpy(dst, b.k_scales + size_t(first) * (sr / sizeof(uint16_t)), sb, cudaMemcpyDeviceToHost), "turboquant-kv save key scales"); dst += sb;
+        ck(cudaMemcpy(dst, b.v_codes + size_t(first) * vr, vb, cudaMemcpyDeviceToHost), "turboquant-kv save values"); dst += vb;
     }
 }
-void sync_hot_ring(Qwen35* e, int64_t end) {
-    const int ring = e->kv_ring();
-    if (!ring || end <= 0) return;
-    e->cover(end);
-    const size_t kr = key_row_size(e);
-    for (const auto& b : e->blocks_) if (b.k_codes) {
-        const size_t vr = value_row_size(e, value_q8(e, b));
-        for (int64_t p = std::max<int64_t>(0, end - ring); p < end;) {
-            const int slot = int(p % ring);
-            const int n = int(std::min<int64_t>(end - p, ring - slot));
-            ck(cudaMemcpyAsync(b.k_codes + size_t(slot) * kr, b.h_k_codes + size_t(p) * kr,
-                               size_t(n) * kr, cudaMemcpyHostToDevice, cs(e->st_)), "Q8 restore keys");
-            ck(cudaMemcpyAsync(b.v_codes + size_t(slot) * vr, b.h_v_codes + size_t(p) * vr,
-                               size_t(n) * vr, cudaMemcpyHostToDevice, cs(e->st_)), "restore values");
-            p += n;
-        }
-    }
-}
-void load_extra(Qwen35* e, const uint8_t*, int64_t pos) { sync_hot_ring(e, pos); }
+
+void load_extra(Qwen35*, const uint8_t*, int64_t) { /* a resident cache has nothing to stage */ }
 void prefetch_layer(Qwen35*, int, int) { /* Copies on the compute stream, never upstream Q8 staging. */ }
+
 void load_card_rows(Qwen35* e, const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
     if (diag_q8()) throw std::logic_error("turboquant-kv: Q8 diagnostic sessions cannot be restored");
     if (from < 0 || count < 0 || first < from || n < 0 || first - from > count ||
@@ -329,22 +390,19 @@ void load_card_rows(Qwen35* e, const uint8_t* src, int64_t from, int64_t count, 
         throw std::logic_error("turboquant-kv load_rows: rows outside saved range");
     e->cover(first + n);
     ck(cudaStreamSynchronize(cs(e->st_)), "turboquant-kv load rows");
-    const size_t kr = key_row_size(e);
-    const size_t kb = size_t(n) * kr, ks = size_t(first - from) * kr, ka = size_t(count) * kr;
+    const size_t cr = codes_row(e), sr = scales_row(e);
+    const size_t cb = size_t(n) * cr, cs = size_t(first - from) * cr, ca = size_t(count) * cr;
+    const size_t sb = size_t(n) * sr, ss = size_t(first - from) * sr, sa = size_t(count) * sr;
     if (!n) return;
     for (const auto& b : e->blocks_) if (b.k_codes) {
         const size_t vr = value_row_size(e, value_q8(e, b));
         const size_t vb = size_t(n) * vr, vs = size_t(first - from) * vr, va = size_t(count) * vr;
-        if (e->kv_ring()) {
-            std::memcpy(b.h_k_codes + size_t(first) * kr, src + ks, kb); src += ka;
-            std::memcpy(b.h_v_codes + size_t(first) * vr, src + vs, vb); src += va;
-        } else {
-            ck(cudaMemcpy(b.k_codes + size_t(first) * kr, src + ks, kb, cudaMemcpyHostToDevice), "turboquant-kv load keys"); src += ka;
-            ck(cudaMemcpy(b.v_codes + size_t(first) * vr, src + vs, vb, cudaMemcpyHostToDevice), "turboquant-kv load values"); src += va;
-        }
+        ck(cudaMemcpy(b.k_codes + size_t(first) * cr, src + cs, cb, cudaMemcpyHostToDevice), "turboquant-kv load key codes"); src += ca;
+        ck(cudaMemcpy(b.k_scales + size_t(first) * (sr / sizeof(uint16_t)), src + ss, sb, cudaMemcpyHostToDevice), "turboquant-kv load key scales"); src += sa;
+        ck(cudaMemcpy(b.v_codes + size_t(first) * vr, src + vs, vb, cudaMemcpyHostToDevice), "turboquant-kv load values"); src += va;
     }
-    if (e->kv_ring()) sync_hot_ring(e, first + n);
 }
+
 void* origins[11] = {};
 int register_seams() {
     struct Entry { const char* name; const char* symbol; void* replacement; };

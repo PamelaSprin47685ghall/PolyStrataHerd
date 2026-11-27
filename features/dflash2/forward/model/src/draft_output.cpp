@@ -13,13 +13,9 @@ namespace {
 void check(hipError_t e) {
     if (e != hipSuccess) throw std::runtime_error(std::string("DFlash2 target token IO: ") + hipGetErrorString(e));
 }
-struct Buffer {
-    float* ptr = nullptr;
-    explicit Buffer(size_t n) { check(hipMalloc(&ptr, n * sizeof(float))); }
-    ~Buffer() { if (ptr) (void)hipFree(ptr); }
-    Buffer(const Buffer&) = delete;
-    Buffer& operator=(const Buffer&) = delete;
-};
+// logits() rejects more than this many rows; the scratch below is sized once
+// for the largest accepted proposal.
+constexpr int kMaxLogitRows = 7;
 }
 TargetTokenIO::TargetTokenIO(strata::poly::Engine& e) : engine_(e) {
     if (e.next_ || e.n_embd_ != 2048 || e.n_vocab_ != 248320 || !e.tok_embd_ || !e.output_.p)
@@ -42,6 +38,20 @@ TargetTokenIO::TargetTokenIO(strata::poly::Engine& e) : engine_(e) {
         throw std::invalid_argument("DFlash2 target token IO: requires a single-stream target");
     if (e.embed_scale() != 1.0f)
         throw std::invalid_argument("DFlash2 target token IO: target scales its embeddings");
+    check(hipMalloc(&device_hidden_, size_t(kMaxLogitRows) * size_t(e.n_embd_) * sizeof(float)));
+    try {
+        check(hipMalloc(&device_logits_, size_t(kMaxLogitRows) * size_t(e.n_vocab_) * sizeof(float)));
+    } catch (...) {
+        (void)hipFree(device_hidden_);
+        device_hidden_ = nullptr;
+        throw;
+    }
+}
+TargetTokenIO::~TargetTokenIO() {
+    if (device_logits_) (void)hipFree(device_logits_);
+    if (device_hidden_) (void)hipFree(device_hidden_);
+    device_logits_ = nullptr;
+    device_hidden_ = nullptr;
 }
 void TargetTokenIO::embeddings(const int32_t* ids, int rows, float* out) const {
     if (!ids || !out || rows < 1 || rows > 8)
@@ -57,24 +67,42 @@ std::vector<float> TargetTokenIO::logits(const float* hidden, int rows) const {
     if (!hidden || rows < 1 || rows > 7)
         throw std::invalid_argument("DFlash2 target token IO: invalid output arguments");
     auto stream = static_cast<hipStream_t>(engine_.st_);
-    // hipMalloc cannot be issued inside a stream capture, and this call site owns
-    // its own scratch. Refuse up front with a named error instead of letting the
-    // allocation fail inside a graph that the caller believes is being captured.
+    // The scratch is allocated once in the constructor, but the device-to-host
+    // copy below still cannot become a graph node. Refuse up front with a named
+    // error instead of failing inside a capture the caller believes is running.
     hipStreamCaptureStatus capturing = hipStreamCaptureStatusNone;
     check(hipStreamIsCapturing(stream, &capturing));
     if (capturing != hipStreamCaptureStatusNone)
         throw std::logic_error("DFlash2 target token IO: engine stream is capturing a graph");
     const size_t hn = size_t(rows) * engine_.n_embd_;
     const size_t ln = size_t(rows) * engine_.n_vocab_;
-    Buffer x(hn), logits(ln);
-    check(hipMemcpyAsync(x.ptr, hidden, hn * sizeof(float), hipMemcpyHostToDevice, stream));
-    engine_.lin(engine_.output_, x.ptr, logits.ptr, rows);
+    check(hipMemcpyAsync(device_hidden_, hidden, hn * sizeof(float), hipMemcpyHostToDevice, stream));
+    engine_.lin(engine_.output_, device_hidden_, device_logits_, rows);
     // DFlash2's output multiplier defaults to one and it has no softcap.
     std::vector<float> host(ln);
-    check(hipMemcpyAsync(host.data(), logits.ptr, ln * sizeof(float), hipMemcpyDeviceToHost, stream));
+    check(hipMemcpyAsync(host.data(), device_logits_, ln * sizeof(float), hipMemcpyDeviceToHost, stream));
     check(hipStreamSynchronize(stream));
     for (float value : host)
         if (!std::isfinite(value)) throw std::runtime_error("DFlash2 target token IO: nonfinite logits");
     return host;
+}
+// The batched selector consumes the device logits directly, so this entry
+// stops before the host copy: a seven-row proposal would otherwise move
+// 6.95 MB over PCIe and scan it for finiteness on one thread per round.
+void TargetTokenIO::logits_device(const float* hidden, int rows, const float** device_logits,
+    const float** device_hidden, void** stream) const {
+    if (!hidden || !device_logits || !device_hidden || !stream || rows < 1 || rows > 7)
+        throw std::invalid_argument("DFlash2 target token IO: invalid output arguments");
+    auto s = static_cast<hipStream_t>(engine_.st_);
+    hipStreamCaptureStatus capturing = hipStreamCaptureStatusNone;
+    check(hipStreamIsCapturing(s, &capturing));
+    if (capturing != hipStreamCaptureStatusNone)
+        throw std::logic_error("DFlash2 target token IO: engine stream is capturing a graph");
+    const size_t hn = size_t(rows) * engine_.n_embd_;
+    check(hipMemcpyAsync(device_hidden_, hidden, hn * sizeof(float), hipMemcpyHostToDevice, s));
+    engine_.lin(engine_.output_, device_hidden_, device_logits_, rows);
+    *device_logits = device_logits_;
+    *device_hidden = device_hidden_;
+    *stream = engine_.st_;
 }
 }

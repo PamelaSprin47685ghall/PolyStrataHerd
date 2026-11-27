@@ -1,6 +1,8 @@
 #include <dflash2/committed_rows.hpp>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -11,10 +13,24 @@ constexpr size_t kRowFloats = size_t(kTapLayers) * size_t(kTapWidth);
 
 std::string at(int64_t position) { return std::to_string(position); }
 
+// One counter for the whole process. A store built for a new request, or rebuilt
+// after a rollback, must never hand out a number an earlier history used: a
+// drafter caches projected prefix rows under that number and would serve rows
+// from the previous history to the new one, at positions that look correct.
+std::atomic<uint64_t> g_revision{0};
+
+uint64_t fresh_revision() noexcept {
+    const uint64_t next = g_revision.fetch_add(1, std::memory_order_relaxed) + 1;
+    // Zero means "no generation" to a consumer, so it is never handed out even
+    // if the counter wraps.
+    return next == 0 ? g_revision.fetch_add(1, std::memory_order_relaxed) + 1 : next;
+}
+
 }  // namespace
 
 CommittedRows::CommittedRows(int capacity, int view_limit)
-    : capacity_(capacity), view_limit_(view_limit > 0 ? view_limit : capacity) {
+    : capacity_(capacity), view_limit_(view_limit > 0 ? view_limit : capacity),
+      revision_(fresh_revision()) {
     if (capacity < 1)
         throw std::invalid_argument("DFlash2 committed rows: capacity must be at least one row, got " +
                                     std::to_string(capacity));
@@ -157,6 +173,9 @@ PrefixContext CommittedRows::view(int64_t position) const {
     context.features = rows_.data() + size_t(begin) * kRowFloats;
     context.positions = view_positions_.data();
     context.rows = rows;
+    // The generation travels with the rows: a consumer that keeps its own copy
+    // of projected prefix rows can only reuse them while this number matches.
+    context.revision = revision_;
     return context;
 }
 
@@ -169,8 +188,13 @@ void CommittedRows::truncate_from(int64_t position) {
             break;
         }
     }
+    if (keep == tags_.size()) return;   // nothing rolled back, so nothing changed
     tags_.resize(keep);
     rows_.resize(keep * kRowFloats);
+    // A rolled-back position may be adopted again with different features once
+    // the engine decodes the same span from a different state. The generation is
+    // what keeps a cache from serving the old rows for the new ones.
+    revision_ = fresh_revision();
 }
 
 void CommittedRows::forget_before(int64_t position) {

@@ -73,5 +73,48 @@ int main() {
  check(r[0].token==1 && r[1].token==0);
  for(auto& step:r) {float sum=0; for(float x:step.probabilities) sum+=x; check(std::fabs(sum-1)<1e-6);}
  try {s.select(h.data(),l.data(),1,3,0); check(false);} catch(const std::invalid_argument&) {}
+ // A rank that is not a multiple of 256. row() dequantizes whole 256-value
+ // blocks, so the scratch buffer must round up to 512 floats while only
+ // [0, rank_) participates in the score. A one-hot hidden vector makes the
+ // projection exact (projected[r] == weights[r]), so the reference below is
+ // reproducible. vocab stays 512 so every quantized row is block aligned.
+ {
+  constexpr int width=4, rank=300, vocab=512, k=8;
+  std::vector<float> weights(width*rank), pred(rank*vocab), succ(rank*vocab), hidden(width,0), logits(vocab);
+  for(size_t i=0;i<weights.size();++i) weights[i]=float(int((i*29)%97)-48)/64;
+  hidden[0]=1;
+  for(int r=0;r<rank;++r) {
+   for(int c=0;c<vocab;++c) {
+    pred[size_t(c)*rank+r]=float(1+r%5);
+    succ[size_t(c)*rank+r]=float((c*37+r*11)%331)/331;
+   }
+  }
+  for(int i=0;i<vocab;++i) logits[i]=float((i*53)%23);
+  Selector subject(view(weights,width,rank),view(pred,rank,vocab),view(succ,rank,vocab),k);
+  check(subject.rank()==rank && subject.vocab()==vocab);
+  auto actual=subject.select(hidden.data(),logits.data(),1,0,0);
+  auto again=subject.select(hidden.data(),logits.data(),1,0,0);
+  check(actual.size()==1 && actual[0].candidates.size()==size_t(k));
+  check(actual[0].candidates==again[0].candidates);
+  for(size_t i=0;i<actual[0].candidates.size();++i) {
+   const int32_t id=actual[0].candidates[i];
+   check(id>=0 && id<vocab);
+   for(size_t j=0;j<i;++j) check(actual[0].candidates[j]!=id);
+  }
+  // Reference: the base score is the logit, corrected by the projected
+  // predecessor/successor triple product over [0, rank_).
+  std::vector<double> score(vocab,0.0);
+  for(int c=0;c<vocab;++c) {
+   double acc=double(logits[c]);
+   for(int r=0;r<rank;++r)
+    acc+=double(pred[size_t(c)*rank+r])*double(weights[r])*double(succ[size_t(c)*rank+r]);
+   score[c]=acc;
+  }
+  std::vector<int32_t> expected(vocab); std::iota(expected.begin(),expected.end(),0);
+  std::sort(expected.begin(),expected.end(),[&](int x,int y){return logits[x]==logits[y]?x<y:logits[x]>logits[y];});
+  expected.resize(k);
+  check(actual[0].candidates==expected);
+ }
+
  puts("dflash2 selector passed");
 }

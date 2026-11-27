@@ -4,6 +4,7 @@ herd_declare_feature(turboquant-kv
     DEFAULT OFF
     SUMMARY "Turbo3 KV cache for Qwen35 on HIP"
     OBJECTS src/seams.cpp src/turbo3.hip src/attention.hip
+    src/attention_overhaul.hip
     PRIVATE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
                          ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
                          ${HERD_UPSTREAM_ENGINE_DIR}/include
@@ -16,19 +17,32 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
     endif()
     target_compile_options(herd_feature_turboquant-kv PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
     set_target_properties(herd_feature_turboquant-kv PROPERTIES CXX_STANDARD 20 HIP_STANDARD 17)
-    set_source_files_properties(src/turbo3.hip src/attention.hip PROPERTIES LANGUAGE HIP)
+    set_source_files_properties(src/turbo3.hip src/attention.hip
+    src/attention_overhaul.hip PROPERTIES LANGUAGE HIP)
     if(HERD_BUILD_TESTS)
         # Diagnostic hooks are absent from production feature builds.
         target_compile_definitions(herd_feature_turboquant-kv PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_executable(herd-turbo3-codec-test tests/turbo3_codec_test.cpp src/turbo3.hip)
-        target_include_directories(herd-turbo3-codec-test PRIVATE include tests)
+        target_include_directories(herd-turbo3-codec-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-turbo3-codec-test PRIVATE hip::host)
+        target_compile_definitions(herd-turbo3-codec-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.turbo3_codec COMMAND herd-turbo3-codec-test)
-        add_executable(herd-turbo3-attention-test tests/turbo3_attention_test.cpp src/attention.hip)
-        target_include_directories(herd-turbo3-attention-test PRIVATE include tests)
+        add_executable(herd-turbo3-attention-test tests/turbo3_attention_test.cpp src/attention.hip
+    src/attention_overhaul.hip src/turbo3.hip)
+        target_include_directories(herd-turbo3-attention-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-turbo3-attention-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo3-attention-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.turbo3_attention COMMAND herd-turbo3-attention-test)
+        # Overhaul contract: split Q8_0 K + Turbo3 V, GEMM prefill with one
+        # deferred inverse rotation, batched multi-sequence decode, and the
+        # single-launch multi-sequence V store. Expectations come from the
+        # CPU float64 oracle only; no model file and no engine state.
+        add_executable(herd-turbo3-overhaul-test tests/turbo3_overhaul_test.cpp src/attention.hip
+    src/attention_overhaul.hip src/turbo3.hip)
+        target_include_directories(herd-turbo3-overhaul-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_link_libraries(herd-turbo3-overhaul-test PRIVATE hip::host)
+        target_compile_definitions(herd-turbo3-overhaul-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
+        add_test(NAME herd.turbo3_overhaul COMMAND herd-turbo3-overhaul-test)
 
         # Model-dependent numerical diagnostic; kept out of ctest because it
         # needs an external GGUF and several minutes of GPU model loading.

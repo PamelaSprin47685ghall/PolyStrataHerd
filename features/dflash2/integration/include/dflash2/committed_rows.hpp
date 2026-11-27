@@ -119,6 +119,14 @@ public:
     // generation it used to hold, because a new generation may start there.
     uint64_t epoch() const noexcept { return tags_.empty() ? 0 : epoch_; }
 
+    // The history generation this store stands for, or 0 when it holds no rows.
+    // A drafter that caches projected prefix rows across rounds compares this
+    // number: it changes on every rollback and never repeats within a process,
+    // so a cache entry made for one history can never be served to another.
+    // Appending rows and forgetting rows no block can still see leave it
+    // unchanged, because neither changes what a stored position holds.
+    uint64_t revision() const noexcept { return tags_.empty() ? 0 : revision_; }
+
     // Drops every row at or after `position`, because the engine rolled that far
     // back. Kept separate from adopt() so a caller cannot roll back by forgetting
     // to copy: an explicit call is the only way history shrinks.
@@ -146,6 +154,10 @@ private:
     // multi-megabyte allocation on the drafter's step path.
     mutable std::vector<int64_t> view_positions_;
     mutable uint64_t epoch_ = 0;
+    // Only truncate_from() moves it: a rolled-back position may be adopted again
+    // with different features, and a cache keyed on the position alone would
+    // serve the rolled-back ones.
+    uint64_t revision_ = 0;
 };
 
 }  // namespace herd::dflash2

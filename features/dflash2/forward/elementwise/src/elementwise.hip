@@ -66,6 +66,32 @@ __global__ void add_kernel(float* dst, const float* src, int64_t count) {
         dst[i] += src[i];
 }
 
+// The in-place kernel above, with the destination split from the source. The
+// reduction, its tree order and the scale expression are copied line for line: a
+// caller that normalizes out of a residual buffer must get the same bits it would
+// have got from the in-place entry.
+__global__ void rms_norm_into_kernel(const float* x, float* out, const float* weight, int dim, float eps) {
+    const int64_t block = int64_t(blockIdx.x);
+    const float* p = x + block * dim;
+    float* q = out + block * dim;
+    __shared__ double shared[256];
+    double square = 0.0;
+    for (int i = int(threadIdx.x); i < dim; i += int(blockDim.x)) {
+        const double v = double(p[i]);
+        square += v * v;
+    }
+    shared[threadIdx.x] = square;
+    __syncthreads();
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+        if (int(threadIdx.x) < stride) shared[threadIdx.x] += shared[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const double variance = shared[0] / double(dim);
+    const double scale = variance + double(eps) > 0.0 ? 1.0 / sqrt(variance + double(eps)) : 0.0;
+    for (int i = int(threadIdx.x); i < dim; i += int(blockDim.x))
+        q[i] = float(double(p[i]) * scale * double(weight[i]));
+}
+
 void rms_norm_heads(float* x, int rows, int heads, int dim, const float* weight, float eps,
                     void* stream) {
     if (rows < 0 || heads <= 0 || dim <= 0)
@@ -78,6 +104,22 @@ void rms_norm_heads(float* x, int rows, int heads, int dim, const float* weight,
     const int threads = 256;
     hipLaunchKernelGGL(rms_norm_kernel, dim3(unsigned(int64_t(rows) * heads)), dim3(unsigned(threads)),
                        0, as_stream(stream), x, weight, dim, eps);
+    check(hipGetLastError(), "rms_norm launch");
+}
+
+void rms_norm_heads_into(const float* x, float* out, int rows, int heads, int dim,
+                         const float* weight, float eps, void* stream) {
+    if (rows < 0 || heads <= 0 || dim <= 0)
+        throw std::invalid_argument("DFlash2 elementwise: invalid rms_norm shape");
+    if (!(eps >= 0.0f) || !std::isfinite(eps))
+        throw std::invalid_argument("DFlash2 elementwise: invalid eps");
+    if (rows == 0) return;
+    if (!x) throw std::invalid_argument("DFlash2 elementwise: null x");
+    if (!out) throw std::invalid_argument("DFlash2 elementwise: null out");
+    if (!weight) throw std::invalid_argument("DFlash2 elementwise: null weight");
+    const int threads = 256;
+    hipLaunchKernelGGL(rms_norm_into_kernel, dim3(unsigned(int64_t(rows) * heads)), dim3(unsigned(threads)),
+                       0, as_stream(stream), x, out, weight, dim, eps);
     check(hipGetLastError(), "rms_norm launch");
 }
 

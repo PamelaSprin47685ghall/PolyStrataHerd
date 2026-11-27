@@ -29,9 +29,16 @@ std::vector<SelectorStep> select_proposals(const ProposalOps& ops, const Selecto
     // Official DFlash selects the last block_size-1 hidden rows, not the
     // anchor row: output row i predicts the token at first+i+1.
     const float* candidate_states = state.data() + hidden;
-    auto logits = ops.logits(candidate_states, rows - 1);
-    if (logits.size() != size_t(rows - 1) * vocab)
-        throw std::runtime_error("DFlash2 proposal: bad logits shape");
-    return selector.select(candidate_states, logits.data(), rows - 1, anchor, temperature, uniforms);
+    // A batched accelerator reads the target's own device logits, so the host
+    // copy of the whole vocabulary is never materialised on that path.
+    std::vector<float> logits;
+    const float* host_logits = nullptr;
+    if (!selector.has_prepare_batch()) {
+        logits = ops.logits(candidate_states, rows - 1);
+        if (logits.size() != size_t(rows - 1) * vocab)
+            throw std::runtime_error("DFlash2 proposal: bad logits shape");
+        host_logits = logits.data();
+    }
+    return selector.select(candidate_states, host_logits, rows - 1, anchor, temperature, uniforms);
 }
 }

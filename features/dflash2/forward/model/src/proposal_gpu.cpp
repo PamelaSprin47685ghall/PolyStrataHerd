@@ -12,7 +12,7 @@ std::vector<SelectorStep> propose_diagnostic(TargetTokenIO& target,
     const ModelWeights& weights, const GgufMatrixProvider& matrices,
     const Selector& selector, const float* features, int context_rows,
     const int64_t* context_positions, int32_t anchor, int64_t first,
-    int rows, float temperature, const float* uniforms) {
+    int rows, float temperature, const float* uniforms, const uint64_t revision) {
     if (weights.hidden != 2048 || weights.taps != 8 || weights.layers.size() != 6 ||
         context_rows < 0 || (context_rows && (!features || !context_positions)))
         throw std::invalid_argument("DFlash2 proposal: invalid model or context");
@@ -43,7 +43,7 @@ std::vector<SelectorStep> propose_diagnostic(TargetTokenIO& target,
     ops.forward = [&](const std::vector<float>& embeddings, const std::vector<int64_t>& pos) {
         const auto begin = profile ? Clock::now() : Clock::time_point{};
         auto result = forward_gpu(weights, matrices, visible_features, visible, visible_positions,
-                           embeddings.data(), int(pos.size()), pos.data());
+                           embeddings.data(), int(pos.size()), pos.data(), revision);
         if (profile) forward_ms += std::chrono::duration<double, std::milli>(Clock::now()-begin).count();
         return result;
     };

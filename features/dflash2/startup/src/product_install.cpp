@@ -54,19 +54,63 @@ struct Runtime {
     int count = 0;
     bool pending = false;
     bool broken = false;
+    // Diagnostics and the cold-start gate. `asked` counts every round that asked
+    // for a proposal, suppressed ones included, so the gate closes after the
+    // configured number of rounds rather than after that many successful drafts.
+    unsigned long asked = 0, warmup = 0, drafted = 0, fell = 0, prefill_skips = 0, arm_skips = 0, unsynced = 0;
     bool proposing = false;
     int proposed = 0;
     int64_t proposal_pos = -1;
     std::vector<int32_t> proposal;
     std::vector<float> rows;
     std::vector<TapTag> host_tags;
-    ~Runtime() { std::fprintf(stderr, "[dflash2] time arm=%.3fms disarm=%.3fms draft=%.3fms commit=%.3fms rounds=%lu\n", arm_ms, disarm_ms, draft_ms, commit_ms, rounds); source.reset(); assembly.reset(); if (storage) hipFree(storage); if (tags) hipFree(tags); if (status) hipFree(status); }
+    ~Runtime() { std::fprintf(stderr, "[dflash2] time arm=%.3fms disarm=%.3fms draft=%.3fms commit=%.3fms rounds=%lu asked=%lu drafted=%lu fell=%lu prefill_skip=%lu arm_skip=%lu unsynced=%lu warmup=%lu\n", arm_ms, disarm_ms, draft_ms, commit_ms, rounds, asked, drafted, fell, prefill_skips, arm_skips, unsynced, warmup); source.reset(); assembly.reset(); if (storage) hipFree(storage); if (tags) hipFree(tags); if (status) hipFree(status); }
 };
 thread_local std::unique_ptr<Runtime> runtime;
 thread_local bool inside_read = false;
 thread_local bool saw_read_eval = false;
 thread_local bool nested = false;
 bool enabled() { const char* p = std::getenv("HERD_DFLASH2_CHECKPOINT"); return p && *p; }
+// Diagnostics are opt-in and read once: the round asks this flag on every
+// proposal, so a per-call getenv would put a string scan on the decode path.
+bool profile_enabled() {
+    static const bool on = [] {
+        const char* p = std::getenv("HERD_DFLASH2_PROFILE");
+        return p != nullptr && p[0] != '\0' && std::strcmp(p, "0") != 0;
+    }();
+    return on;
+}
+// Prefill taps are off by default. One eval covering more than one row is the
+// prompt (or a read replayed row-major), and arming the tap window there pays a
+// whole prompt's writes for rows only the first decode round could consume. The
+// store refuses a gap anyway: commit() truncates it when the next adopted row
+// does not follow the newest one, so a prefix that begins at the first
+// single-token eval is shorter, never wrong. Fail closed: prefill captures
+// nothing. HERD_DFLASH2_PREFILL_TAPS=1 restores the old behaviour for an A/B.
+bool prefill_taps_enabled() {
+    static const bool on = [] {
+        const char* p = std::getenv("HERD_DFLASH2_PREFILL_TAPS");
+        return p != nullptr && p[0] != '\0' && std::strcmp(p, "0") != 0;
+    }();
+    return on;
+}
+// Cold-start suppression, in rounds that asked for a proposal. 0 disables it; a
+// value that is not all digits falls back to the default rather than being
+// clamped, because a typo is not a rounding error.
+int warmup_rounds() {
+    static const int configured = [] {
+        const char* p = std::getenv("HERD_DFLASH2_WARMUP_ROUNDS");
+        if (p == nullptr || p[0] == '\0') return kDefaultWarmupRounds;
+        int value = 0;
+        for (const char* q = p; *q != '\0'; ++q) {
+            if (*q < '0' || *q > '9') return kDefaultWarmupRounds;
+            if (value > kMaxWarmupRounds) return kMaxWarmupRounds;
+            value = value * 10 + (*q - '0');
+        }
+        return value < kMaxWarmupRounds ? value : kMaxWarmupRounds;
+    }();
+    return configured;
+}
 void disable(Runtime& s, const char* why) { if (!s.broken) std::fprintf(stderr,"[dflash2] disabled: %s\n",why); s.broken = true; s.pending = false; s.proposal.clear(); }
 Runtime* bind(Engine* e) {
     if (!enabled()) return nullptr;
@@ -74,6 +118,7 @@ Runtime* bind(Engine* e) {
     if (runtime) return runtime.get();
     auto s = std::make_unique<Runtime>();
     s->engine = e;
+    s->warmup = static_cast<unsigned long>(warmup_rounds());
     if (e->opt_.batch != 0 || e->opt_.graphs || e->split_) { std::fprintf(stderr,"[dflash2] disabled: requires --batch 0 --no-graphs and one device\n"); return nullptr; }
     if (hipMalloc(&s->storage, size_t(capacity) * kTapRowFloats * sizeof(float)) != hipSuccess ||
         hipMalloc(&s->tags, size_t(capacity) * kTapLayers * sizeof(TapTag)) != hipSuccess ||
@@ -91,8 +136,18 @@ bool capture_begin(Runtime& s, int n, bool windowed) {
     s.first = s.engine->pos(); s.count = n;
     std::string why;
     const auto start = Runtime::Clock::now();
-    const bool ok = arm_rows(*s.engine,{n,windowed,++s.epoch},s.storage,s.tags,capacity,s.status,&why);
+    bool retryable = false;
+    const bool ok = arm_rows(*s.engine,{n,windowed,++s.epoch},s.storage,s.tags,capacity,s.status,&why,&retryable);
     s.arm_ms += std::chrono::duration<double, std::milli>(Runtime::Clock::now() - start).count();
+    // A refusal that the next round can lift costs this round's rows, not the
+    // module. Disabling on it made a 46-slot expert shortfall look like a
+    // permanently unsupported target, and every later number measured a module
+    // that was not armed at all.
+    if (!ok && retryable) {
+        ++s.arm_skips;
+        if (profile_enabled()) std::fprintf(stderr,"[dflash2] arm skipped: %s\n",why.c_str());
+        return false;
+    }
     if (!ok) { disable(s,why.c_str()); return false; }
     return true;
 }
@@ -126,7 +181,13 @@ void eval(Engine* e,const int32_t* t,int n,bool logits) {
     if (nested) { orig_eval(e,t,n,logits); return; }
     if (inside_read) saw_read_eval = true;
     Runtime* s = bind(e);
-    bool armed = s && capture_begin(*s,n,false);
+    const bool prefill = n > 1 && !prefill_taps_enabled();
+    if (s && prefill) {
+        ++s->prefill_skips;
+        if (profile_enabled())
+            std::fprintf(stderr, "[dflash2] prefill rows=%d: taps skipped; the store starts at the first single-token eval\n", n);
+    }
+    bool armed = s && !prefill && capture_begin(*s,n,false);
     nested = true;
     try { orig_eval(e,t,n,logits); } catch (...) { nested = false; if (armed) { std::string why; disarm_rows(s->status,&why); disable(*s,"target eval failed"); } throw; }
     nested = false;
@@ -146,7 +207,7 @@ void keep(Engine* e,int n) {
     Runtime* s = runtime && runtime->engine == e ? runtime.get() : nullptr;
     orig_keep(e,n);
     if (!s) return;
-    if (s->proposing) std::fprintf(stderr,"[dflash2] pos=%lld proposed=%d accepted=%d\n",(long long)s->proposal_pos,s->proposed,std::max(0,n-1));
+    if (s->proposing && profile_enabled()) std::fprintf(stderr,"[dflash2] round asked=%lu drafted=%lu pos=%lld proposed=%d accepted=%d\n",s->asked,s->rounds,(long long)s->proposal_pos,s->proposed,std::max(0,n-1));
     s->proposing = false; s->proposal.clear(); s->proposal_pos = -1;
     if (s->pending) { s->pending = false; commit(*s,n); }
 }
@@ -159,7 +220,9 @@ bool read(Engine* e,const int32_t* t,int n,const Engine::Mark* m,int nm,const st
     return ok;
 }
 void reset(strata::spec::SuffixDrafter* self) {
-    if (runtime) { runtime->proposal.clear(); runtime->proposal_pos=-1; }
+    // A reset begins a new request: the target's caches are cold again, so the
+    // cold-start gate closes once more. The proposal is dropped with it.
+    if (runtime) { runtime->proposal.clear(); runtime->proposal_pos=-1; runtime->asked = 0; }
     orig_reset(self);
 }
 int propose(strata::spec::SuffixDrafter* self,int max_k,int32_t* out) {
@@ -167,20 +230,44 @@ int propose(strata::spec::SuffixDrafter* self,int max_k,int32_t* out) {
     if (!s || s->broken || !self || !out || max_k <= 0) return orig_propose(self,max_k,out);
     const auto& h = self->history();
     const int64_t pos = s->engine->pos();
-    if (h.empty() || int64_t(h.size()) != pos+1) return orig_propose(self,max_k,out);
+    if (h.empty() || int64_t(h.size()) != pos+1) {
+        // The suffix drafter's own history is the only place a round's committed
+        // tokens are replayed from; a mismatch means this round cannot be
+        // anchored, and every such round falls back to the upstream drafter. That
+        // is the difference between a round DFlash2 guessed and a round it never
+        // saw, so it is counted rather than left to be inferred from silence.
+        ++s->unsynced;
+        if (profile_enabled())
+            std::fprintf(stderr, "[dflash2] unsynced history=%zu pos=%lld: upstream drafter\n", h.size(), (long long)pos);
+        return orig_propose(self,max_k,out);
+    }
+    // Cold start: no proposal, and the stated match is zero so the policy prices
+    // this as the one-row round it is. Returning zero is deliberate: falling back
+    // to the upstream suffix drafter would still spend a round guessing on a cold
+    // cache, which is what this gate exists to avoid.
+    if (s->asked++ < s->warmup) {
+        self->last_match_ = 0;
+        ++s->fell;
+        if (profile_enabled()) std::fprintf(stderr, "[dflash2] warmup round %lu/%lu: no proposal\n", s->asked, s->warmup);
+        return 0;
+    }
     try {
         const char* draft = std::getenv("HERD_DFLASH2_DRAFT");
-        if (draft && std::strcmp(draft, "0") == 0) return orig_propose(self,max_k,out);
+        if (draft && std::strcmp(draft, "0") == 0) { ++s->fell; return orig_propose(self,max_k,out); }
         const auto start = Runtime::Clock::now();
         auto p = s->source->propose(h.back(),pos,std::min(max_k,7));
         s->draft_ms += std::chrono::duration<double, std::milli>(Runtime::Clock::now() - start).count();
         ++s->rounds;
         int placed = place_rows(p,max_k,out);
-        if (!placed) return orig_propose(self,max_k,out);
+        ++s->drafted;
+        if (!placed) { ++s->fell; return orig_propose(self,max_k,out); }
+        if (profile_enabled())
+            std::fprintf(stderr, "[dflash2] draft round=%lu pos=%lld cap=%d placed=%d match=%d\n",
+                         s->rounds, (long long)pos, std::min(max_k, 7), placed, match_for_rows(placed));
         self->last_match_ = match_for_rows(placed);
         s->proposal = std::move(p); s->proposal_pos = pos;
         return placed;
-    } catch (const std::exception& ex) { disable(*s,ex.what()); return orig_propose(self,max_k,out); }
+    } catch (const std::exception& ex) { ++s->fell; disable(*s,ex.what()); return orig_propose(self,max_k,out); }
 }
 int register_seams() {
     struct Entry { const char* name; const char* symbol; void* replacement; void** original; };

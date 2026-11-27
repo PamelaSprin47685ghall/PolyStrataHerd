@@ -28,11 +28,19 @@ GgufDraftSource::GgufDraftSource(TargetTokenIO& target, const std::string& check
     if (backend && std::strcmp(backend, "gpu") == 0) {
         selector_gpu_ = std::make_shared<SelectorGpuContext>(selector_.projection_weights().data(),
             selector_.rank(), selector_.hidden_size(), selector_.vocab(), config.top_k);
-        selector_.set_prepare([gpu = selector_gpu_](const float* logits, const float* hidden,
-                              std::vector<int32_t>& ids, std::vector<float>& projection) {
-            auto result = gpu->prepare(logits, hidden);
-            ids = std::move(result.candidates);
-            projection = std::move(result.projection);
+        // One call per proposal, not one per row: the top-k, the raw-logit
+        // gather and the projection all run on the device buffers the target
+        // just produced, and only the 28 KB of results come back.
+        selector_.set_prepare_batch([this](const float* hidden, int positions, Selector::Batch& batch) {
+            const float* dlogits = nullptr;
+            const float* dhidden = nullptr;
+            void* stream = nullptr;
+            target_.logits_device(hidden, positions, &dlogits, &dhidden, &stream);
+            auto narrow = selector_gpu_->prepare_many(dlogits, dhidden, positions, stream);
+            batch.positions = positions;
+            batch.ids = std::move(narrow.ids);
+            batch.logits = std::move(narrow.logits);
+            batch.projection = std::move(narrow.projection);
         });
     }
     if (!provider_) throw std::invalid_argument("DFlash2 draft source: missing prefix provider");
@@ -66,7 +74,7 @@ std::vector<int32_t> GgufDraftSource::propose(const int32_t anchor, const int64_
     }
     const std::vector<SelectorStep> steps = propose_diagnostic(
         target_, weights_, matrices_, selector_, prefix.features, prefix.rows,
-        prefix.positions, anchor, position, rows, temperature_, uniforms);
+        prefix.positions, anchor, position, rows, temperature_, uniforms, prefix.revision);
     std::vector<int32_t> guesses;
     guesses.reserve(size_t(max_rows));
     for (const SelectorStep& step : steps) {

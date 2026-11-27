@@ -64,8 +64,14 @@ struct ArmSpec {
     bool windowed;
     uint64_t epoch;
 };
+/// `retryable`, when given, is set on a refusal that names a condition of the
+/// moment - the experts are still arriving on the card, a window is open, or
+/// the block is past the engine's capacity. The same call can succeed in a
+/// later round, so a caller must skip that round's rows instead of disabling
+/// the capture. Every other refusal is final.
 bool arm_rows(strata::poly::Engine& engine, ArmSpec spec, float* storage, TapTag* tags,
-              int capacity, uint32_t* status, std::string* why) noexcept;
+              int capacity, uint32_t* status, std::string* why,
+              bool* retryable = nullptr) noexcept;
 bool disarm_rows(uint32_t* status, std::string* why) noexcept;
 bool rows_armed() noexcept;
 }

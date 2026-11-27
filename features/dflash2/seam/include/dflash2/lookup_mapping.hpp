@@ -32,6 +32,15 @@ inline constexpr int kLookupMaxRows = 7;
 // the target outputs.
 inline constexpr int kConditioningSpan = 8;
 
+// Cold-start suppression: the rounds after arming, and after a reset (which
+// begins a new request), run against a cold expert set and cold pages. A draft
+// forward there buys a guess the target rejects for a reason the drafter cannot
+// fix, so the round runs as the one-row round instead - the round main.cpp
+// already takes when `most` resolves to 1, with no guess to verify. The seam
+// owns the gate, so verification and rollback stay exactly upstream's.
+inline constexpr int kDefaultWarmupRounds = 4;
+inline constexpr int kMaxWarmupRounds = 64;
+
 // Copies the rows of a proposal that fit `max_k` slots and returns how many it
 // placed. Zero means the drafter had nothing to say: the caller must then run
 // the upstream suffix drafter rather than offer an empty window, because an

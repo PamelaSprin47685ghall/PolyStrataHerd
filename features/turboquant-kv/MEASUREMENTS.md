@@ -4,7 +4,430 @@
 装置：直接驱动 `build-turbo/upstream/strata-poly --serve` 的 `GEN` 行协议，对每个 `T <id>`
 行记录 `time.monotonic()`；prompt 为离线 tokenizer 编码的真实英文句子（22 token）。
 
-## 有效结果（真实 prompt，生产口径）
+## D12：按 key 分块的 online-softmax 融合 decode（2026-11-27，`b7dcae63`）
+
+D11 留下的唯一结构性杠杆，也是 65k decode 从 0.9328 翻到 1.24 的那一步。
+
+### 形状
+
+`ov_fused_turbo3`（`src/attention_overhaul.hip`，grid `(kv_heads, tokens, splits)`，block 256 线程）
+把一个 split 的 key 按 `kFuseKeys = 256` 的窗口推进，每窗口：
+
+| 阶段 | 谁做 | 关键点 |
+|---|---|---|
+| score | 8 warps 各 1 key；`lane = 4h + t` | D6 布局，每 key **2 步 shfl**（split core 是 40），K 行 4×`int4` |
+| 窗口 max | warp `h` 的 32 lanes 扫窗口 + 5 步 shfl | 每 lane 8 次 LDS，不是单 lane 256 次 |
+| exp + 窗口和 | warp `h` 每 lane `wn/32` 个 `expf` | 指数并行到 8 个 warp，不再由 8 个 lane 串行做 8×8 |
+| LSE 重缩放 | `tid < 8` | 只在 running max 变动时 rescale `acc[8]` |
+| value | 256 线程，每线程 1 dim | V 块读 **1 次**（D7），权重是 2 个 shared `float4`；split core 每 key 64 次 LDS |
+| 收口 | 既有 `ov_merge_core` | 258-float 记录（max, sum, 256 旋转域和），逆 WHT 在 merge 里 |
+
+Register 纪律（D9 的教训）：query 走 `__shared__ float q_sh[8][256]`（8 KiB），**不进寄存器**；每线程只有
+`acc[8]` 与少量临时量。shared 合计 16 KiB ⇒ `__launch_bounds__(256, 2)` 仍放得下 2 个 block/SM。
+
+集成：`ov_launch_split` 在 `bound > 4096` 时走 fused；`bound <= 4096` 仍是 D6/D7 的 4-launch 快路径（512 档
+零改动）。`attend_seqs_turbo3` 的 fast 门去掉了 `row.keys > 4096` 的整批回落 —— 每 row 都交给
+`ov_launch_split`，由它按 keys 自己分流；`row_floats()` 对 keys > 4096 给的 `ov_splits_for(keys) * 258`
+恒不小于 fused 需要的 `min(ceil(keys/256), 64) * 258`，所以行预算不需要改。
+
+### 实测（65536-token prompt，`GEN 128`，`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`）
+
+`/tmp/tqbench/65k_fused.json`，`none, tq, none` 交错，每轮独立进程：
+
+| 轮 | prefill tok/s | decode tok/s (127 间隔) | 间隔 mean / p50 / p95 (ms) | first8 | slots |
+|---|---:|---:|---|---:|---:|
+| none | 657.85 | 37.77 | 26.48 / 24.71 / 103.25 | `715,11223,363,313,198,285,413,1451` | 10179 |
+| **tq（fused）** | **805.73** | **46.98** | 21.29 / 21.38 / 53.56 | **完全相同** | 10187 |
+| none | 658.94 | 36.31 | 27.54 / 25.31 / 99.18 | 同左 | 10179 |
+| **tq（fused，复核轮）** | **804.07** | **50.27** | 19.89 / 18.78 / 54.06 | 同左 | 10212 |
+
+- **decode 比值 1.2438**（旧 split 路径 0.9328，D11 时更差到 0.830）⇒ 长上下文从短板变成领先项。复核轮
+  50.27 tok/s ⇒ 对两轮 `none` 分别是 **1.331 / 1.384**，故真实区间 **1.24–1.38**，1.2438 是保守下限；
+  复核轮的 prefill 804.07 亦保持 1.220–1.222。
+- prefill 1.2248，8 个 token 与 `none` 逐位一致；`expert_slots` +8。
+- 两轮 `none` 自身 37.77 / 36.31（3.9% 漂移），取有利的一轮算比值仍是 1.2438 的下界之上。
+- 输出未退化：tq 的 128 token `uniq 27 / period 3 / run 39`，`none` 为 `46 / 59 / 26`。两侧都在"短样本重复"
+  量级，tq 的 uniq 更低但 period 3 的匹配率 0.312 与 none 的 0.377 同阶，不构成 D 类的完全周期退化。
+  复核轮（50.27 tok/s）的周期统计是 uniq 24 / period 2 / run 51，比首轮更重复：这份 prompt 本身是
+  7221-token 段落的重复拼接，`none` 在其中也测出 `period 59 / ratio 0.377`，所以 65k 档的周期统计
+  不是质量信号；可引用的质量证据是三轮的 first8 与 `none` 逐位相同，以及 512 档的 uniq 198 vs 185。
+
+### 批量门放宽：一次未解释的提前终止，已回滚
+
+D12 落地时顺手把 `attend_seqs_turbo3` 的 `row.keys > 4096` 整批回落去掉，想让 >4096 的批量行也走
+`ov_launch_split`（从而命中 fused）。`c0eb4e61` 上 512 token 真并发 `BGEN` 实测
+（`/tmp/tqbench/badm_clean_1.json`、`badm-tq-1.log`）：
+
+| 配置 | combined tok/s | steady | 每槽 token | 备注 |
+|---|---:|---:|---|---|
+| none | 83.11 | 85.69 | 512 / 512 | 正常 |
+| tq（门放宽） | 50.88 | 55.93 | 190 / 190 | `error: engine closed stdout`，wall 7.47 s |
+
+engine 在 7.1 s 处关闭 stdout，日志末尾只剩 `BT` 行、无 abort/ERR 文本，两槽同时停在 190。
+**这不是性能数据，是一次未解释的提前终止**；弄清原因前，批量路径不接这条门。
+
+已回滚（源码恢复 `row.keys > 4096 → fast = false`），重建后 md5 回到 **`b7dcae63`**，与"只加
+fused、不动批量门"的产物逐位相同。之后两次回滚态复测都被同机并发基准打断（一次污染对、一次
+`engine exited before READY`）。
+
+之后在**同一 `c0eb4e61`** 上跑了两对干净的 512 双并发（`BGEN` × 2，各 512 token，顺序相反），
+两轮都完整跑到 512 token / 槽，说明那次 190-token 终止没能复现：
+
+| 对（顺序） | none combined | tq combined | 比值（combined / steady） | slots（none / tq） |
+|---|---:|---:|---|---|
+| 1（none→tq） | 83.87 | 80.84 | 0.9639 / 0.9633 | 10202 / **10189** |
+| 2（tq→none） | 83.64 | 83.69 | **1.0006 / 1.0005** | 10180 / **10212** |
+
+- 两对的差额完整地跟着 tq 的专家槽数走：−13 槽 → 0.964，+32 槽 → 1.001。与 7f201116 的 0.996
+  同区间，属装载差异，不是回归；首对正是“`--batch 2` 只溢出几十个专家就让单流跌一截”的同一效应。
+- 512 档 `keys <= 4096`，fast 门在放宽态与回滚态取值相同（都是 `true`），所以这两对的数据对
+  `b7dcae63` 同样成立。批量路径仍沿用 D10 的形状；`row.keys > 4096` 的门保留。
+
+fused 的 65k 单流收益不走这条门：单流经 `run_attn` → `attend_split_k_decode` →
+`ov_launch_split`，不进 `attend_seqs_turbo3`，所以回滚不影响上面的 1.2438。
+
+### 512 档复测（干净窗口，`b7dcae63`）
+
+`/tmp/tqbench/s512_clean_1.json`，`GEN 512`、22-token 真实 prompt、`--max-context 262144
+--batch 2 --kv q8_0 --vram-reserve-mib 1024`，两个独立进程先后运行：
+
+| 轮 | slots | decode tok/s | p50 (ms) | ttft (s) |
+|---|---:|---:|---:|---:|
+| none3 | 10202 | 75.10 | 13.67 | 0.39 |
+| tq3 | 10212 | 74.92 | 13.68 | 0.39 |
+
+- **比值 0.9976**，与 D10 的 1.0013 同量级（持平，落在噪声内）；判据 ≥0.95 ⇒ PASS。
+- 这一对之前的两次尝试全部被同机并发基准（`/tmp/tq512g.py`，另一 scope 启动）污染并**作废**：
+  一对 slots 10019/10000（基线 10179），另一对退化到 `none` 72.25 → 4.37 tok/s、slots 0、n=167。
+- 代码上 512 路径本次未改：`bound <= 4096` 仍走 D6/D7 的 4-launch 快路径；`attend_seqs_turbo3`
+  的门只删掉了 `row.keys > 4096` 的整批回落，而 ≤4096 keys 的行原本就是 `fast = true`。
+
+### 单测
+
+`check_split_k` 增加 `recorded`（device `at`）参数，新增 4097 / 4097-recorded / 6000 / 8193-recorded，
+全部由 CPU float64 oracle 以 2e-5 校验 fused 分支。`ctest -R turbo3` **3/3 PASS**（overhaul 28.6 s）。
+
+### 旧稿：与上方 D12 重复，待删（本段成文于 512 双并发复测之前；独有数据只有那两对，已并入上方）
+
+D11 留下的唯一结构性杠杆：长上下文不能用“加宽三-kernel 快路径”解决（实测 0.830），也不能靠 split 内核的 40 次 shfl/key（0.9328）。新内核把 score、softmax、value 融进一次 launch，按 key 分块写 log-sum-exp 记录，由既有 `ov_merge_core` 收口（逆 WHT 已在其内）。
+
+### 实现（`features/turboquant-kv/src/attention_overhaul.hip`）
+
+| 项 | 形状 |
+|---|---|
+| 入口 | `ov_fused_turbo3`，grid `(kv_heads, tokens, splits)`，block 256 线程 |
+| split 划分 | `splits = clamp(ceil(bound / 256), 1, 64)`；kernel 内 `per = ceil(n / splits)`，`bound` 是 host 的可见上界、`n` 是 device 的可见键数 |
+| 窗口 | `kFuseKeys = 256` keys；`sc[256][8]` shared（8 KiB）存窗口内 8 个 head 的 score，随后原地变成 exp 权重 |
+| score | D6 的 lane-per-head：`lane = 4h + t`，一个 lane 持 head h 的 64 dims，K 行 4 次 `int4` 读，**2 步 shfl**/key（split 内核是 40 步） |
+| query | 放 shared（8 KiB），不进寄存器——D9 的 272 B/线程溢出不会重演 |
+| 窗口 max / exp | 一个 warp 一个 head：32 lanes 扫窗口（8 次 LDS/lane）+ 5 步 shfl 归约；exp 同样按 warp 摊开（wn/32 次/线程），不是 8 个 lane 串行做 8×8 次 |
+| 重缩放 | `tid < 8` 做 running max/sum 的 LSE 合并，只在 max 移动时乘 `exp(m_old - m_new)` |
+| value | 256 线程各持 1 个 dim（`acc[8]`），逐 key 读 1 字节解包 + 2 个 shared `float4` 权重 ⇒ 每个 50 B 块读一次（D7 的 4× 扇区问题的融合版） |
+| 记录 | 每 split 每 head 一条 258-float 记录（max, sum, 256 旋转域和），与 `ov_split_core` 完全同格式 |
+| 收口 | 既有 `ov_merge` / `ov_merge_core`（单 warp `__shfl_xor`）+ 一次逆 WHT |
+| 集成 | `ov_launch_split` 在 `bound > 4096` 时走 fused；`bound <= 4096` 仍是 D6/D7 的 4-launch 快路径（512 档零改动）。`attend_seqs_turbo3` 的批量门去掉 `row.keys > 4096`，改由 `ov_launch_split` 自己分流 |
+
+### 65k 长上下文（`bench_65k.py`，65536-token prompt、GEN 128、`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`）
+
+| 轮 | prefill tok/s | decode tok/s | first8 | slots |
+|---|---:|---:|---|---:|
+| none | 657.85 | 37.77 | `715,11223,363,313,198,285,413,1451` | 10179 |
+| **tq（fused）** | **805.73** | **46.98** | **完全相同** | 10187 |
+| none | 658.94 | 36.31 | — | 10179 |
+
+- **decode 46.98 / 37.77 = 1.2437**（旧 split 内核 0.9328，D11 加宽快路径 0.830）。与第三轮 none 比：46.98 / 36.31 = **1.294**。两轮 none 自身差 3.9%（36.31–37.77），故取区间 **1.24–1.29**，下限也远超 1.0。
+- **prefill 1.2247 / 1.2229**（805.73 vs 657.85 / 658.94），与历史 1.225 一致，未被本次改动影响。
+- 前 8 token 与 none 逐位相同；tq 的 uniq/周期未退化（period 21、run 8 量级）。
+- 旧二进制的历史值（0.9328）不可与本值混用：前者走 `ov_split`/`ov_merge`，后者走 fused。
+
+### 512（短上下文，路径未改，用于确认零回归）
+
+单流 `GEN 512`（22-token 真实 prompt、贪心、`--batch 2`），两对独立装载：
+
+| 对 | none | tq | 比值 | 装载 |
+|---|---:|---:|---:|---|
+| 1 | 75.40 | 74.33 | 0.9858 | tq 前有一次失败装载（slots 缺失），判为受污染 |
+| 2 | 74.62 | 75.07 | **1.0060** | 干净（10202 / 10212） |
+
+- 判据 >= 0.995：干净对 **1.006** 达标；受污染对 0.986 保留在案，不作结论。
+- 512 单流走 `run_attn`（`rows_of_` 为空），`bound <= 4096` ⇒ 仍是 D6/D7 的 4-launch 快路径，本次改动不触及该路径。
+
+真并发 `--batch 2`（`BGEN` × 2，每槽 512 token）：
+
+| 对（顺序） | none combined | tq combined | 比值（combined / steady） | slots（none / tq） |
+|---|---:|---:|---|---|
+| 1（none→tq） | 83.87 | 80.84 | 0.9639 / 0.9633 | 10202 / **10189** |
+| 2（tq→none） | 83.64 | 83.69 | **1.0006 / 1.0005** | 10180 / **10212** |
+
+- 两对的差别完整地跟 tq 的专家槽数走：10189（−13）→ 0.964，10212（+32）→ 1.001。结论：**与 7f201116 的 0.996 同区间，属装载差异，不是回归**；首对的 tq 落在槽数少的一侧，正是历史“`--batch 2` 只溢出 61 个专家就让单流跌 15%”的同一效应。
+
+### 数值
+
+`ctest -R turbo3` **3/3 PASS**；新增用例把 fused 路径压在 CPU float64 oracle 的 2e-5 容差下：4097（单窗口边界）、4097 + `at` device 位置（记录图分支）、6000（多窗口）、8193 + `at`。既有 4200 亦走 fused。数值方法是标准 fp32 online softmax（窗口 max + 增量重缩放），不牺牲精度：65k 前 8 token 与 none 逐位一致，512 的 uniq/周期与 none 同量级。
+
+### 二进制
+
+`b7dcae63311b1f399b8f3941c347f417`（fused，批量门未改）→ `c0eb4e61d0368b5f8a9cfee25be18a95`（fused + 批量门放开）。上表 65k 三轮取自 `b7dcae63`；512 两对取自 `c0eb4e61`。
+
+
+## 批量 decode 复用快路径与一次被证伪的移植（2026-11-27，D9/D10）
+
+### D9（已回滚）：lane-per-head 移植进 `ov_split_core` 是退步
+
+D6 在**单流快路径**的 `ov_score_fast` 里把 8 个 head 摊到 lane 上（`lane = 4h + t`，
+一个 lane 拥有 head h 的 64 个 dim），每 key 的 shfl 从 40 步降到 2 步，这是单流从
+0.962 走到 1.000 的决定性一步。把同一布局搬进**批量/长上下文**的 `ov_split_core`
+（`ov_split`、`ov_split_seqs` 共用的 device 函数）没有复制这个收益：
+
+| 轮次对 | 改造前（`4cf8c5f1`） | 移植后（`e5d09df1`） |
+|---|---:|---:|
+| 1 | 1.0026 | 0.9727 |
+| 2 | 0.9870 | 0.9709 |
+| 3 | —（未测） | 0.9834 |
+
+判据与漂移处理：三对独立交错（`none,tq` × 3，45 s 间隔），`none` 侧 `expert_slots`
+10179 → 10132 → 10085、combined 83.23 → 81.58 → 81.54 的链式退化说明末对受漂移影响；
+**但首对（链首、最少漂移）也从 1.0026 掉到 0.9727**，且 tq 侧三轮 slot0 解码
+41.69/40.82/41.41 全部低于同轮 none 的 42.90/42.08/42.11。这不是噪声，是退步，已回滚。
+
+机制：`ov_score_fast` 是独立 kernel，一个线程只做点积，`__launch_bounds__(256,2)`
+给的 128 VGPR 足够装 16 个 `float4` query；`ov_split_core` 同时要养 `acc[8]`、
+`weights[8][8]` 的 shared 往返与 V 解包，再多 64 个 query 寄存器就把它们挤出去。
+**教训：同一布局在"专用 kernel"里是收益，在"复用 device 函数"里可能是溢出。**
+
+同一二进制（`e5d09df1`）的 65k 长上下文 A/B 给出第二份、也是更狠的证据（`/tmp/tqbench/65k_x1.json`，
+`full_ids_trim.json[:65536]`、`GEN 128`、`--max-context 262144 --batch 2 --kv q8_0
+--vram-reserve-mib 1024`、`none,tq,none,tq` 交错）：
+
+| 项 | none | none | tq（含 D9） | tq（含 D9） |
+|---|---:|---:|---:|---:|
+| prefill tok/s | 652.51 | 658.49 | **805.97** | **805.38** |
+| decode tok/s | 36.54 | 37.77 | **18.90** | **18.61** |
+| tq/none decode | — | — | **0.517** | **0.493** |
+| 间隔 mean (ms) | 27.36 | 26.47 | 52.91 | 53.74 |
+| first8 | 715,11223,363,313,198,285,413,1451 | 同左 | **完全相同** | **完全相同** |
+
+- **prefill 不受影响**（805.4–806.0 vs 历史 805.26，1.23× 的收益保持），因为它走
+  `attend_prefill_turbo3` 的 GEMM，不碰 `ov_split_core`；这正好把 D9 的影响隔离到 decode。
+- **decode 从历史 0.9328 崩到 0.49–0.52**。65k 的 split_width ≈ 1024 keys/block，
+  `ov_split_core` 的 key 循环跑 128 轮，每轮都要用那 64 个 query 寄存器；寄存器溢出在
+  长循环里被放大成两倍耗时，因此比 512 档（−1.4%～−3%）严重一个量级。
+- 数值无退化（first8 逐位一致、tq uniq 50 > none 46），**所以这是一次纯性能回滚，
+  不是精度问题**；也说明"不改数值、只改布局"的改动必须先测两个门槛（512 与 65k）。
+
+**结论：`ov_split_core` 保持原 40-shfl 形状（每 key 每 head 5 步 shfl、query 常驻
+shared），lane-per-head 只保留在 `ov_score_fast` 这个专用 kernel 里。**
+
+### D11（已回滚）：把快路径的 4096-key 上限拆掉，长上下文反而更慢
+
+D10 落地后顺手把 `ov_launch_split` 的 `ld <= 4096` 上限与 splits 上限（8 → 32）拆掉，
+想让 65k 也走 D6/D7 的形状（理由：scratch 有 16 Mi floats，65k 只需 8.5 MB）。
+实测（`a88b9b28`，`tq,none,tq`、65k、同参数）：
+
+| 项 | none | tq（无上限快路径） | tq/none |
+|---|---:|---:|---:|
+| prefill tok/s | 658.57 | 804.70 | 1.222 |
+| decode tok/s | 37.80 | **31.36** | **0.830** |
+
+对照：同一 65k、同一 prompt、split 内核（历史 `565cd94f` 与本次 `7f201116` 走同一条路）
+是 **0.9328**。⇒ 拆掉上限让长上下文 decode 再退 11%，已回滚（重建后 md5 回到 `7f201116`，
+`ctest -R turbo3` 3/3）。
+
+机制（三条，都是"块太宽"）：
+1. `ov_score_fast` 的 `grid.x = min((ld+7)/8, 128)` 在 ld=65536 时被 128 封顶，一个 block 要
+   走 `65536/(128*8) = 64` 轮 grid stride；512 档只有 1 轮。每轮的 key 行读取没有摊销对象。
+2. `ov_softmax_fast` 的 grid 只有 `heads × tokens = 16` 个 block，65k 时每个 block 要扫
+   65536 个 key（每线程 256 个 + 两次归约），16 个 block 在 60 CU 上是闲置的。
+3. `ov_value_split` 在 splits=32 时每个 block 仍要吃 2048 个 key，而 split 内核用 64 个
+   split × 2 kv_head = 128 个更窄的 block 反而更会填满卡。
+
+**结论：4096 是这套三-kernel 形状的真实适用边界，不是随手写的常数。** 要覆盖长上下文，
+需要的是"按 key 分块的 online-softmax 融合 kernel"（一个 block 只吃一块 key、写
+log-sum-exp 记录、由 merge 收口），不是把现有 kernel 的 grid 拉宽。这是留给下一手的
+唯一结构性杠杆，且必须同时过 512 与 65k 两个门槛。
+
+### D10：批量路径改走既有快路径（每 sequence 一次）
+
+`attn_rows` 的批量分支此前一律调 `attend_seqs_turbo3` → `ov_split_seqs`/`ov_merge_seqs`：
+每 8 个 key 两次 block 级 `__syncthreads`、权重经 shared 往返，而单流早已是 D6/D7 的
+形状（score 2 shfl、value 一个 128 值块读一次、逆旋转并入 merge、无 block barrier）。
+
+改动（全部在 `features/turboquant-kv/` 内）：
+
+| 位置 | 改动 |
+|---|---|
+| `include/attention_gpu.hpp` | `Turbo3SeqsRow` 新增 `int score_stride`（该行 scratch 的每 head 容量） |
+| `src/seams.cpp` | 新增 `row_floats()`：一行要 `max(split 记录, 快路径两片 score + 记录)` floats；**预扫与赋值共用它**，两者不可能再分叉；赋值时把 `floats / n_head_` 写进 `score_stride` |
+| `src/attention_overhaul.hip` | `attend_seqs_turbo3` 在 `keys ≤ 4096 && score_stride > 0 && at != nullptr` 时对每行调 `ov_launch_split`（即单流快路径），否则整批回落 `ov_split_seqs`，两种形状不混用 |
+| `tests/turbo3_overhaul_test.cpp` | batched case 的 scratch 改为 fast 尺寸并传 `score_stride`，于是这条新分支由 CPU float64 oracle 逐元素校验；旧 split 分支的覆盖来自 keys > 4096 的实跑 |
+
+代价与风险：每层 launch 从 2（批量 split）变为 `2 × 4`（每 sequence 4 个快路径 kernel），
+多 6 个 launch/层 = 60 个/step；换来的是每 kernel 少两级 block barrier 与 4× 的 V 扇区。
+**这是本次唯一"用 launch 数换 kernel 质量"的赌注，判据是双并发 512 的 combined 比值。**
+
+## 512 decode 首次越过裸跑：内核账本定位的三处缺陷（2026-11-27，`48aa3504`）
+
+上一个节点（`565cd94f`）诚实记录的是"单流 0.962–0.969、双并发 0.9884"，即 overhaul
+把差距从 −6.6% 收到 −1%～−4%，没有一处越过 1.0。本节是把它推过 1.0 的过程与证据。
+
+### 1. rocprofv3 内核账本（决定性信息）
+
+两配置同一 binary 家族、同参数（`--max-context 262144 --batch 2 --kv q8_0
+--vram-reserve-mib 1024`），512-token `GEN`、`temperature=0`、真实 22-token prompt，
+`rocprofv3 --kernel-trace`；每组 4640 次调用（10 层 full attention × 464 步），下表为
+**每次调用的 us**，两侧同一套插桩，因此可直接对比：
+
+| 阶段 | `none` | `turboquant-kv`（`565cd94f`） | 差 |
+|---|---:|---:|---:|
+| score | **11.13** `attn_score_reg_kernel<8,2,true>`（vgpr 120，无私有段） | **23.35** `ov_score_fast`（vgpr 48，**私有段 272 B = 溢出**） | **+12.22** |
+| value | 8.01 `attn_value_t_kernel<1,true>` | 7.97 `ov_value_fast` | −0.04 |
+| softmax | 4.11 | 3.72 `ov_softmax_fast` | −0.39 |
+| KV 写入 | 3.39 `store_q8_at`（每层 2 次） | 6.87 `encode`（每层 1 次） | **+3.48** |
+| 逆旋转 | — | 2.43 `inverse_wht_rows` | **+2.43** |
+| rope | 4.66 × 2 | 4.75 × 2 | +0.18 |
+| 合计/层 | 36.26 | 53.79 | **+17.5** |
+
+结论：`ov_value_fast` 与 softmax **本来就与裸跑持平**，"3-bit V 读出更多扇区"的旧怀疑
+（一个 block 只覆盖 32 个 dim，128 值块被 4 个 block 各读一次）**不是当时的瓶颈**——
+它只值几 us 的 L2 流量。真正吃掉 290 us/token 的是 **score 内核的寄存器溢出**（+12.2/层）
+与 **KV 写入路径**（encode + 逆旋转，+5.9/层）。这是本节点的关键修正：先量化再动手，
+不要按直觉去修"看起来浪费"的那一处。
+
+### 2. 三处修复（全部在 `features/turboquant-kv/` 内，上游 0 行改动）
+
+| # | 缺陷 | 改动 | 机制 |
+|---|---|---|---|
+| D6 | `ov_score_fast` 让每个 lane 持有 8 个 head 的 query（64 float），编译器只给 48 VGPR，**每线程溢出 272 B** | 把 8 个 head 摊到 lane 上：`lane = 4h + t`，一个 lane 拥有 head h 的 64 个 dim；K 码 4 次 `int4` 读、query 16 个 `float4` 常驻；归约从每个 head 5 步 shfl（每 key 40 步）降到**2 步**；加 `__launch_bounds__(256,2)` | 每 key 的 shfl 指令 40 → 2，私有段 272 B → 0 |
+| D7 | `ov_value_fast` 一个 block 只覆盖 32 dim，128 值 V 块被 4 个 block 各读一次（4× 扇区）；`inverse_wht_rows` 是独立 launch | 新 `ov_value_split`：block 覆盖**整个 128 值块**（512 线程 = 4 shares × 128 lanes，一个 lane 一个 dim），按 key 分 split（`splits = clamp(ld/128, 1, 8)`）写 258-float 记录；新 `ov_value_merge` 求和 + 每组一次逆 WHT + 写回，**取代** 独立逆旋转 | V 扇区 4× → 1×；逆旋转并入 merge，不再单独 launch |
+| D8 | `encode_block` 的两个 lane-0 串行循环各 128 次共享内存读，形成 128 深的依赖链（LDS 延迟 ~30 cycle × 128 ≈ 2.6 us + 2.1 us） | 循环改成 `float4` 批量装载，**累加顺序一字未改**（`sum += v[0]²; sum += v[1]²; …`），因此 FP16 norm 与 `turbo3_reference` 逐位相同 | 只去内存停顿，不动浮点结合律 |
+
+分 split 的正确性论证：`ov_softmax_fast` 已经按全局最大归一化过权重（`Σ_k w_k = 1`），
+所以每个 split 只需要**普通求和**，不需要在线 max/exp；记录里 `r[0]=0`、`r[1]=1`
+（该 split 非空）、`r[2..258]` 是 256 个旋转域分部和，merge 只是把 splits 相加再做一次
+逆 WHT——与"单块累积后一次逆 WHT"数学等价，只是重结合了 fp32 的加法顺序（测试对
+float64 oracle 的 2e-5 容差仍 PASS）。
+
+### 3. 实测（交错 A/B，同一 binary，`temperature=0`，512 token）
+
+| binary | 改动 | `none` tok/s | `turboquant-kv` tok/s | 比值 |
+|---|---|---:|---:|---|
+| `a140f9e0` | D6 | 76.59 / 76.58 | 76.70 / 76.83 | **1.0014 / 1.0033** |
+| `240a571b` | D6+D7 | 76.91 / 76.78 | 77.06 / 77.22 | **1.0020 / 1.0057** |
+| `48aa3504` | D6+D7+D8 | 76.95 / 76.74 | 76.89 / 76.87 | **0.9992 / 1.0017** |
+| `4cf8c5f1` | D6+D7+D8 + `__launch_bounds__` on `ov_split`/`ov_split_seqs` | 77.09 / 76.87 | 76.80 / 77.16 | **0.9962 / 1.0038** |
+
+- 每个 binary 用 `tq, none, none, tq` 的顺序跑两对，抵消机器漂移；组内极差 ≤ 0.21 tok/s。
+- 三次运行里出现过一次被污染的配对（`4cf8c5f1` 紧随上一个 12 分钟双并发基准之后，
+  `none` 掉到 69.97/69.25，比值算出 1.0597/1.1106）。**那一对作废**：`none` 自己偏离了它
+  12 次运行都保持的 76.6–77.1 基线，属机器状态而非产品差异。重跑前留 45 s 静置，
+  得到 77.09/76.87 与 76.80/77.16 的干净配对。基准纪律：**任一侧偏离自身基线 >1% 的配对
+  一律作废，不改口径、不改结论。**
+- 三轮之间 ±0.3% 的差异属机器漂移（同一 `none` 配置在三次运行中为 76.58–77.09）；
+  合并口径：**单流 512 从 −3.8% 变为 1.000 ± 0.003**，即与裸跑持平并略偏正。
+- D8 的收益没能在 512 单流 A/B 中显现（encode 只占 3.5 us/层，且它在关键路径之外，
+  与 score/merge 重叠），必须靠内核账本而不是端到端 tok/s 判定它是否生效。
+- 前 8 token 每一轮、两个配置完全一致：`271,248068,198,8160,579,264,7047,1817`。
+- 输出退化未回归：tq 的 512 token `tail` 与 `none` 不同但在同一个"正常文本"量级
+  （历史 period-55 完全周期在 `alpha_ls` 时已消除，本节点未改动编解码数值）。
+
+### 4. 天花板与下一步（诚实的边界）
+
+单卡 decode 里 attention 每层只有 **0.5 us 的算术**，实测 36 us（none）/ 53 us（tq 修复前），
+所以这个阶段的胜负全在**固定开销**（launch 数、wave 形状、溢出、串行依赖链）。
+
+- tq 现在每层 4 个 launch（score / softmax / value / merge），none 是 3 个
+  （score / softmax / value）+ 2 次 KV 写入。继续拉开的唯一结构性手段是**把
+  score+softmax+value 融成一个 online-softmax 内核**（每层 2 个 launch，且 score/wt
+  不再落内存），预估再省 2–4 us/层 ≈ 0.2–0.3%；这是下一手的首选，工作量 ~60 行。
+- 3-bit V 的带宽优势（200 B/行/层 vs 544 B）在 512 上下文里只值 ~3.5 us/token，
+  在长上下文才成为主导；65k 档的旧数据（0.9328）属于"绕过 fast path、走
+  `ov_split`/`ov_merge`"的路径，本节点未复测，**不得引用为新结论**。
+- `expert_slots` 仍为 10187 vs 10179（+8）：KV 池懒分配，省下的字节换成不了专家槽。
+
+### 5. 真并发 `--batch 2`（`BGEN`，每槽 512 token，`48aa3504`）
+
+`/tmp/tqbench/badm_a4.json`，8 个进程交错 `none,tq` × 4 对，`combined_tok_s`：
+
+| 对 | `none` | `turboquant-kv` | 比值（combined / steady） |
+|---|---:|---:|---|
+| 1 | 82.48 / 84.98 | 82.18 / 84.67 | **0.9964 / 0.9964** |
+| 2 | 82.31 / 84.97 | 81.54 / 84.10 | **0.9906 / 0.9898** |
+| 3 | 80.48 / 83.05 | 80.55 / 83.20 | **1.0009 / 1.0018** |
+| 4 | 81.16 / 83.87 | 76.36 / 79.04 | 0.9409 / 0.9424（**受污染，见下**） |
+
+- 前 3 对的机器状态可比（`expert_slots` 10179→10132），比值 0.991–1.001：**旧值 0.9884
+  → 0.996，双并发进入噪声内的持平**。第 4 对无效：12 分钟连续装载让 `expert_slots` 从
+  10179 衰减到 10025、`vram_peak` 从 15378 升到 15644 Mib，`none` 自己也在同一段里掉 4%，
+  且 tq 落在衰减末端。**结论以 1–3 对为准，第 4 对只作"连续 8 进程会漂移"的记录。**
+- 双并发走 `attn_rows` → `attend_seqs_turbo3` → `ov_split_seqs`/`ov_merge_seqs`，**本节点
+  没有改它的 score 内核**（仍是每 key 40 次 shfl 的形状）；只加了 `__launch_bounds__(256,2)`。
+  下一次要拉开的点就在这里：把 D6 的"head 摊到 lane"搬进 `ov_split_core`，预计再得 0.3–0.5pp。
+- slot0 前 8 token 每一对都与 `none` 逐位一致；slot1 的 `first8` 在同一配置的不同进程间
+  本来就不稳定（两个 BGEN prompt 不同、到达顺序不同），不构成回归信号。
+
+
+## 当前架构实测（`565cd94f` / `b11569ff`，2026-11-27）
+
+**本节点名之外的旧章节全部是历史记录。** 它们说明当时的诊断与负结果，但任何
+`resident_fused_split`、`score_` 512 MiB、2.495×/1.521× prefill、262k TIMEOUT、
+`dual.py` 双流比值都属旧架构/旧二进制，**不得当作现状引用**。
+
+当前实现（详见 `.agent/skills/turboquant-overhaul/SKILL.md`）：V 只作 3-bit 存储；K 完全交还
+上游（`k_codes` 512 B + `k_scales` 32 B 两块，`kv_rs_ = 0`，非 strided）；prefill 走
+`attend_prefill_turbo3`（`ov_group_f32` → `gemm_q8<true>` → `ov_softmax_block_f32` →
+`ov_scale` → `gemm_turbo3_values` → `ov_finish`，只在末尾做一次逆 WHT）；decode 走
+`ov_score_fast` / `ov_softmax_fast` / `ov_value_fast` + `inverse_wht_rows`；长上下文走
+`ov_split` / `ov_merge`（merge 已改单 warp `__shfl_xor`）。`score_` 预算回到
+`size_t(16) << 20` floats（64 MiB），262144 档 `chunk_ = 4`。
+
+二进制 md5 `565cd94f2b91c87c06f8ffa4dc9fb068`。
+
+| 项 | 判据 | 实测 | 状态 |
+|---|---|---|---|
+| `ctest -R turbo3` | 全 PASS | **3/3**（codec / attention 1.10 s / overhaul 22.02 s） | PASS |
+| teacher-forced 9 样本（`--batch 2`） | mean ≤0.01 / max ≤0.1 / top-1 ≥0.95 | **0.00320 / 0.01225 / 10-10** | PASS |
+| Q8-V 对照 | KL 0 / top-1 9/9 | V 行格式是唯一误差源 | PASS |
+| 7221-token prefill | ≤1.1× | **0.947×**（tq 4.50 s / none 4.75 s），8 token 逐位一致 | PASS |
+| 512 单流 decode（交错 3 轮） | ≥0.95 | **0.9745 / 0.9694 / 0.9704** | PASS |
+| 512 单流（`565cd94f` 单轮） | ≥0.95 | **0.9596**（76.66 vs 73.56 tok/s） | PASS（单轮，非交错） |
+| legacy 512×2（两条串行 `GEN`，**非并发**） | ≥0.95 | **0.9715**（73.48 vs 71.39；`b11569ff` 0.9423） | PASS |
+| 真并发 batch=2（`BGEN` + `BT`/`BDONE`，512 token/槽） | ≥0.95 | **0.9883**（combined 82.62 vs 81.66 tok/s；稳态 85.12 vs 84.14 = **0.9885**；slot0 42.56/42.07，slot1 50.75/49.91），slot0 前 8 token 逐位一致 | PASS |
+| 262144 `expert_slots` | ≥ none | **10187 vs 10179（+8）**，槽 1.1533 MiB 两侧同，`vram_free_mib=1001` 两侧同 | PASS |
+| 周期退化 | uniq/周期不劣化 | tq uniq **184**、最优周期 21、最长连续 8（none 172 / 91 / 10） | PASS |
+| 前 8 token | 逐位一致 | `271,248068,198,8160,579,264,7047,1817`，三轮两配置全同 | PASS |
+| 65k prefill（65536 token，GEN 128） | ≤1.1× | **1.2250×（领先 18.4%）**：tq 805.26 vs none 657.34 tok/s（81.39 vs 99.70 s），8 token 逐位一致 | PASS |
+| 65k decode（127 间隔） | ≥0.95 | **0.9328**（34.28 vs 36.75 tok/s，−6.7%） | **未达** |
+| 65k `expert_slots` | ≥ none | **10187 vs 10179（+8）**；理论「多留 ~195 槽」被证伪 | 预期落空 |
+| 262136 满载 | exit 0 且槽 ≥ none | **从未测**（旧标量二进制的 59.7% 超时不能外推） | 未判定 |
+
+`565cd94f` 含两处当时未测的改动：`ov_merge_core` 单 warp 并行归约、`ov_score_fast` 向量化
+（`float4`×2 + packed `int32`×2，单 key load 指令 24 → 6）。上表 `565cd94f` 两行即其首份数据：
+legacy 双流 0.9423 → **0.9715**（+2.9pp），单流 0.9596（`b11569ff` 为 0.97）。
+**单流需补三轮交错才能定论**（历史教训：单流波动必须交错判定）。
+
+### 测量协议陷阱（两次踩过，务必先读）
+
+1. **`dual.py` / `bench_dual2.py` 发的两条 `GEN 512` 不是并发。** 引擎按到达顺序各走一次
+   `attn()`，`rows_of_` 从不填成 2 行，`attn_rows` / `attend_seqs*` 从未被调用（旁证：
+   `none` 的 `attn_score_seqs_kernel` 计数 0，1320 次全是单序列
+   `attn_score_reg_kernel<8,2,true>`）。历史所有「512×2 双流」都只是两条串行请求的平均。
+2. **真并发的协议是 `BGEN`，客户端不发 `BADM`。** `BADM <slot> <goes_on>` 是引擎**下发**的
+   消息（`main.cpp:1693`）；入站命令集合只有 QUIT/STOP/BSTOP/BYIELD/BCO/BGEN/BGENI/GEN/GENI/
+   VRAM/SAVE/RESTORE/PIN*/UNPIN/PINS，客户端发 `BADM` 只会收到 `ERR expected: GEN <max_new> ...`。
+   两条背靠背 `BGEN <slot> <max_new> <ids>` 之后两个 slot 都 active，主循环 `try_pop()` 取不到行
+   就调 `step()`，把所有 active slot 装进一次 `engine.step(seqs[])`，逐槽打印 `BT <slot> <id>`，
+   结束槽打印 `BDONE <slot> <produced> <finish> <ms>`。`bgen2.py` 的 `BT=[0,0]` 是驱动器缺陷
+   （把每条 `BGEN` 自己 prefill 收尾的裸 `DONE` 计入 `done`，`done>=2` 就 break），不是引擎缺陷。
+   驱动器：`/tmp/tqbench/bench_badm_dual.py`。
+3. **rocprofv3 必须 `QUIT` + `p.wait(timeout=60)`。** 发 `QUIT` 后等进程自己退出；SIGTERM 会让
+   rocpd 不 flush，DB 里 0 条 dispatch，白跑一轮。
+4. **tq 自报 tok/s 不能当加速证据。** 输出退化成周期序列时会触发上游 copy 预测
+   （历史 152.9 tok/s 假象：408/414 草案被接受）。必须同时报 `uniq`、最佳周期与前 8 token
+   是否逐位一致。
+
+---
+
+## 历史：旧架构交错 3 轮 512 单流（配对均值 -6.65%）
 
 ```sh
 sudo -n -u kunweiz env ROCM_PATH=/opt/rocm/core-10.2 \
@@ -80,7 +503,7 @@ prompt（`GEN 512 <ids>`）：
 - VRAM 峰值差 1.1 MiB：7221 行 KV 只占 5.2 MiB（none）/ 4.5 MiB（tq），差值落在 1 s 采样分辨率内。
 - 日志：`/tmp/tqbench/longctx-{none,tq}.log`；原始 JSON `/tmp/tqbench/longctx.json`。
 
-## 双并发各 512 token（--batch 2）
+## 历史：「双并发」各 512 token（实为两条串行 `GEN`，非并发）
 
 同一引擎内两条 `GEN 512` 交替写入（prompt A = 22 token B-tree 问题，prompt B = 20 token 变体），
 `--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`：
@@ -751,6 +1174,24 @@ encode 的线性部分 `A = (1/√128)·S2·H·S1` 为正交阵（H·Hᵀ = 128�
 - 该退化不是本次改动引入：分叉发生在第 23 个 token（`key_launch ≈ 45 < 512`），两点都走同一三-kernel 代码，K 归并与分流在该点都不执行。它属于 Turbo3 V 的 3-bit 质心量化在贪心解码上的质量缺陷，历史验收只比前 8 个 token，所以一直没暴露。**这是比分流更重要的待办：Turbo3 的 KL/top1 与长序列退化需独立评估。**
 - 512 token 全序列与 `none` 在第 23 个 token 分叉（前 22 一致）。该点 `key_launch ≈ 45 < 512`，两配置走同一三-kernel 代码，所以分叉属 Turbo3 V 的 3-bit 有损量化在贪心解码上的累积，与本次分流无关；历史验收口径只是前 8 token。
 - 未测：`tokens >= 2` 且 `count == 1` 的尾批（如 tokens=5、chunk=4）是否仍慢于三 kernel；满 262144。
+
+## 最终四方 A/B（2026-11-28，`1de183ff`）
+
+装置与正确口径见 `features/dflash2/VERIFICATION.md` 的「最终 512-token 四方 A/B」一节：`tools/bench_modules.py --mode single --batch 0 --no-graphs --max-new 512`，32-token 真实 prompt，`--vram-reserve 512 --expert-gpu-reserve-mib 0`，页缓存热（load 11.8–12.1 s）。二进制 md5 `1de183ff8028780863f3ca54cfb44b39`（同时含两模块，18 seam）。
+
+| 配置 | decode tok/s | 相对 none | prefill tok/s | p50 / p95 ms |
+|---|---:|---:|---:|---|
+| none | 75.94 / 75.98（两轮） | 1 | 88.72 | 13.51 / 16.72 |
+| turboquant-kv | 78.01 / 78.03 | **1.0273 / 1.0270** | 88.40 | 13.62 / 16.73 |
+| dflash2 | 47.32 | 0.6231 | 59.82 | 3.97 / 54.95 |
+| turboquant-kv + dflash2 | 47.44 | 0.6247 | 60.77 | 4.88 / 50.57 |
+
+- **tq 打赢裸跑 2.7%，正向与反向顺序一致（漂移 <0.05%）**，first8 逐位相同，`uniq/period` 不劣于 none（150/20/9 vs 228/40/7）。
+- both/dflash = **1.0025**：tq 在 dflash2 的 `--batch 0` 单流路径上没有额外代价，prefill 还快 1.6%；叠加的瓶颈完全在 dflash2 一侧。
+- 单流 512 此前只有 0.96–0.97 的记录；D12 融合 kernel 在 32-token prompt、513 步短序列上是 **1.027×**。65k 的 1.24–1.38× 是长上下文 KV 带宽收益，不是同一件事，禁止混用。
+- dflash2 的 15.5 ms/次捕获簿记与 35.4 ms/轮草稿成本见 dflash2 侧记录；两项之和 50.9 ms 与 3.03 tok/轮 的乘积关系决定它当前必输。
+
+原始数据 `/tmp/final-a/{s1,s2,s3}.json`，日志 `/tmp/final-a/{s1,s2,s3}/*.log`。
 
 
 

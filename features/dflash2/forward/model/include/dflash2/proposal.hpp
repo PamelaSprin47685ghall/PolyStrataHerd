@@ -21,7 +21,8 @@ std::vector<SelectorStep> propose_diagnostic(TargetTokenIO& target,
     const ModelWeights& weights, const GgufMatrixProvider& matrices,
     const Selector& selector, const float* features, int context_rows,
     const int64_t* context_positions, int32_t anchor, int64_t first_position,
-    int block_rows, float temperature, const float* uniforms = nullptr);
+    int block_rows, float temperature, const float* uniforms = nullptr,
+    uint64_t revision = 0);
 
 // Callback seam for testing block and selector orchestration independently of
 // a loaded target. Each callback must return row-major data of the given shape.

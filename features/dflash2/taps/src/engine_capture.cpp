@@ -155,12 +155,19 @@ bool refuse(std::string* why, const char* text) noexcept {
     try { *why = text; } catch (...) {}
     return false;
 }
+// A refusal that a later round can lift: it names the state of the moment, not
+// a property of the image or the buffers.
+bool refuse_retry(std::string* why, bool* retryable, const char* text) noexcept {
+    if (retryable != nullptr) *retryable = true;
+    return refuse(why, text);
+}
 } // namespace
 
 bool rows_armed() noexcept { return armed_live; }
 
 bool arm_rows(Engine& engine, ArmSpec spec, float* storage, TapTag* tags, int capacity,
-              uint32_t* status, std::string* why) noexcept {
+              uint32_t* status, std::string* why, bool* retryable) noexcept {
+    if (retryable != nullptr) *retryable = false;
     if (!original) return refuse(why, "the layer-tail seam is not installed");
     auto* e = dynamic_cast<Qwen35*>(&engine);
     if (!e || !storage || !tags || !status || spec.count < 1 || capacity < spec.count)
@@ -171,12 +178,15 @@ bool arm_rows(Engine& engine, ArmSpec spec, float* storage, TapTag* tags, int ca
         e->n_layer_ != 40 || e->lo_ != 0 || e->hi_ != e->n_layer_ || e->pos_ < 0)
         return refuse(why, "requires the single-card non-graph Qwen35");
     if (e->win_ != 0 || e->windowed_ || e->recording_ || e->halves_)
-        return refuse(why, "the engine has an outstanding window or is recording");
+        return refuse_retry(why, retryable, "the engine has an outstanding window or is recording");
     if (spec.count > (spec.windowed ? e->max_window() : e->max_rows()) ||
         e->pos_ > e->opt_.max_context - int64_t(spec.count))
-        return refuse(why, "window or position outside the engine capacity");
+        return refuse_retry(why, retryable, "window or position outside the engine capacity");
+    // The expert path moves onto the card while the first requests run, so this
+    // is a state of the moment: the same window arms once all_cached() turns
+    // true. Disabling here cost the whole module on a 46-slot shortfall.
     if (spec.windowed && spec.count > 1 && !e->card_routes())
-        return refuse(why, "multi-row windows need the expert path on the card");
+        return refuse_retry(why, retryable, "multi-row windows need the expert path on the card");
     int device = -1;
     if (hipGetDevice(&device) != hipSuccess || device != e->device_)
         return refuse(why, "the capture does not run on the engine's device");

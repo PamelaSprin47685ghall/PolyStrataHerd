@@ -21,6 +21,13 @@ struct PrefixContext {
     int rows = 0;
     int taps = 0;
     int hidden = 0;
+    // The history generation these rows belong to. It is 0 when the provider
+    // cannot name one, which a consumer reads as "no row here may be reused":
+    // a drafter that keeps its own device copy of projected prefix rows must
+    // recompute all of them. A provider that can name one increases it whenever
+    // the same position could come to hold different features (a rollback),
+    // and never reuses a value for a different request.
+    uint64_t revision = 0;
 };
 
 // Whether `prefix` can be used for a block that starts at `position`.

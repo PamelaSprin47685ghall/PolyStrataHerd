@@ -1,0 +1,1091 @@
+// The overhaul's attention entry points. attention.hip keeps the resident kernels
+// the existing tests exercise; this translation unit adds the three shapes the
+// redesign needs and touches nothing there, so it cannot regress it.
+//
+//   attend_prefill_turbo3   upstream attend_batch's own block loop, with the value
+//                           product's A operand read as Turbo3 blocks in the
+//                           rotated basis and one inverse rotation per output row.
+//   attend_split_k_decode   split-K records per kv head: the value stage adds no
+//                           block-wide reduction of the key loop, and each V row
+//                           decodes once for every query head of its kv head.
+//   attend_seqs_turbo3      the same path for every sequence of a batched step.
+
+#include "attention_gpu.hpp"
+#include "turbo3_gpu.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+// After the HIP headers: the header-only GEMM spells __half and the launch macros.
+#include "gemm_turbo3.cuh"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+
+namespace herd::turbo3 {
+namespace {
+
+__device__ __constant__ unsigned ov_sign1[4] = {
+    0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u
+};
+__device__ __constant__ unsigned ov_sign2[4] = {
+    0x16ACEE90u, 0x3F628FDCu, 0xB7A5357Au, 0xBEA56562u
+};
+__device__ __constant__ float ov_centroids[8] = {
+    -0.190207f, -0.118786f, -0.066822f, -0.021663f,
+    0.021663f, 0.066822f, 0.118786f, 0.190207f
+};
+constexpr int kRecord = 258;       // maximum, exponential sum, 256 rotated value sums
+// Keys a split covers when the scratch allows it.  Shortening it to 8 was measured
+// and is a loss: 512 keys then run 64 splits a kv head, and ov_merge walks those
+// records serially on 16 blocks, so its 8.0 us at 16 splits against ov_split's
+// 34.5 us turned into roughly 32 us against 12 -- dual stream 0.9237 to 0.8478.
+// The split count is not the lever; ov_merge's one-block-a-head serial log-sum-exp
+// is, and it has to be fixed before the splits can move.
+constexpr int kSplitTarget = 32;
+constexpr int kHeadsPerKvMax = 8;  // the group width the merged value kernel serves
+// A ceiling on splits: 64 splits of a kv head already run 128 blocks over a 60-CU
+// card, and 64 * kRecord floats a head is 16,512, so a full-context decode of two
+// sequences needs 2 MiB of a 64 MiB scratch. Without the ceiling the record demand
+// grew as 8 * keys and a 262144-key decode asked for more scratch than exists.
+constexpr int kMaxSplits = 64;
+// Keys a fused block scores into shared memory before its value pass.  A window costs
+// 8 KiB of scores beside the 8 KiB of queries, so two blocks still fit a workgroup's
+// 64 KiB, and every exponential of the window spreads over a warp a head instead of
+// eight lanes doing all of them.
+constexpr int kFuseKeys = 256;
+constexpr float kUnit = 0.08838834764831845f;  // 1 / sqrt(128)
+
+// A launch check is a driver round trip, and one per layer was measured as host
+// stalls between graph replays; production keeps it to the argument checks.
+#if defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
+inline void ov_check(const char* what) {
+    const hipError_t error = hipGetLastError();
+    if (error != hipSuccess) {
+        std::fprintf(stderr, "herd::turbo3::%s: HIP launch failed: %s\n", what, hipGetErrorString(error));
+        std::abort();
+    }
+}
+#else
+inline void ov_check(const char*) {}
+#endif
+
+// A row's split records: one kRecord block a split, as many splits as its key
+// count wants at kSplitTarget keys each, and never fewer bytes than the keys.
+// Host and device: the launches decide a split count with them, and the batched
+// kernels pick the same numbers for the same shape.
+__host__ __device__ inline int ov_splits_for(int keys) {
+    const int by_keys = (keys + kSplitTarget - 1) / kSplitTarget;
+    const int capped = by_keys < kMaxSplits ? by_keys : kMaxSplits;
+    return capped < 1 ? 1 : capped;
+}
+
+__host__ __device__ inline int ov_row_stride(int keys) {
+    // A row's record block is exactly its splits' records.  The old max(keys, ...)
+    // form asked for one float a key, i.e. 16 Mi floats a token at 262144 keys, which
+    // is the whole scratch for a single token.
+    return ov_splits_for(keys) * kRecord;
+}
+
+__device__ __forceinline__ float ov_signed(float x, const unsigned* signs, int i) {
+    return ((signs[i >> 5] >> (i & 31)) & 1u) ? -x : x;
+}
+
+// One 50-byte block: centroid[index] * norm, which is the value in the rotated
+// basis. Nothing here rotates; the caller does that once per output row.
+__device__ __forceinline__ float ov_unpack(const unsigned char* block, int i) {
+    const float norm = __half2float(*reinterpret_cast<const __half*>(block));
+    const unsigned index = ((block[2 + i / 4] >> (2 * (i % 4))) & 3u) |
+                           (((block[34 + i / 8] >> (i % 8)) & 1u) << 2);
+    return norm * ov_centroids[index];
+}
+
+__device__ __forceinline__ int64_t ov_visible(int64_t pos, int64_t delta, int capacity) {
+    return pos >= int64_t(capacity) - delta ? capacity :
+           pos <= -delta ? 0 : pos + delta;
+}
+
+// A token's first visible key and how many it sees, with the window and the
+// whole-block rule of attend(). last < 0 means "as far as the token goes".
+__device__ __forceinline__ void ov_rows(int64_t pos, int64_t tok, int window, int64_t last,
+                                        int64_t* lo, int64_t* end) {
+    const int64_t p = pos + tok;
+    *lo = (window > 0 && p >= int64_t(window)) ? p - int64_t(window) + 1 : 0;
+    *end = last >= 0 ? last : p;
+}
+
+// ---- prefill -----------------------------------------------------------------
+
+// q and out are [tokens][heads][dim]; the grouped copy is [group][token * per + h][dim],
+// which is the layout gemm_q8's columns and the softmax's rows use.
+__device__ __forceinline__ int ov_group_index(int idx, int n_head, int kv_heads, int tokens) {
+    const int per = n_head / kv_heads;
+    const int t = idx / n_head, head = idx - t * n_head;
+    const int g = head / per, h = head - g * per;
+    return (g * tokens + t) * per + h;
+}
+
+__global__ void ov_group_f32(const float* src, float* dst, int dim, int n_head, int kv_heads, int tokens) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    dst[size_t(ov_group_index(blockIdx.y, n_head, kv_heads, tokens)) * dim + i] =
+        src[size_t(blockIdx.y) * dim + i];
+}
+
+// A block's scores [group][n][ld] become its unnormalized weights; top, sum and
+// shrink carry the running maximum, the sum accumulated so far, and the factor
+// the earlier values shrink by. One thread per (group, token, head) keeps each
+// recurrence in its original order.
+__global__ void ov_softmax_block_f32(const float* score, float* weight, int n_keys, int ld,
+                                     int64_t row0, int64_t pos, int first, int window, int tokens,
+                                     int per, int64_t last, float* top, float* sum, float* shrink,
+                                     bool fresh) {
+    __shared__ float part[8];
+    const int tid = threadIdx.x;
+    const int tok = first + (blockIdx.x % (tokens * per)) / per;
+    int64_t lo, end;
+    ov_rows(pos, tok, window, last, &lo, &end);
+    const int j0 = lo > row0 ? int(lo - row0) : 0;
+    const int j1 = end - row0 + 1 < n_keys ? int(end - row0 + 1) : n_keys;
+    const float* row = score + size_t(blockIdx.x) * ld;
+    float* w = weight + size_t(blockIdx.x) * ld;
+    float mx = -INFINITY;
+    for (int j = j0 + tid; j < j1; j += blockDim.x) mx = fmaxf(mx, row[j]);
+    for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+    if ((tid & 31) == 0) part[tid / 32] = mx;
+    __syncthreads();
+    // blockDim.x / 32 warps write part, not eight: reading part[4..7] of a 128-thread
+    // block summed uninitialised shared memory and zeroed every weight.
+    const int warps = int(blockDim.x) / 32;
+    mx = part[0];
+    for (int k = 1; k < warps; ++k) mx = fmaxf(mx, part[k]);
+    __syncthreads();
+    const float before = fresh ? -INFINITY : top[blockIdx.x];
+    const float now = fmaxf(before, mx);
+    float s = 0.0f;
+    for (int j = tid; j < n_keys; j += blockDim.x) {
+        const float e = (j >= j0 && j < j1) ? (row[j] == -INFINITY ? 0.0f : expf(row[j] - now)) : 0.0f;
+        w[j] = e;
+        s += e;
+    }
+    for (int off = 16; off; off >>= 1) s += __shfl_xor(s, off, 32);
+    if ((tid & 31) == 0) part[tid / 32] = s;
+    __syncthreads();
+    s = 0.0f;
+    for (int k = 0; k < warps; ++k) s += part[k];
+    if (tid != 0) return;
+    const float f = mx == -INFINITY ? 1.0f : expf(before - now);
+    top[blockIdx.x] = now;
+    sum[blockIdx.x] = (fresh ? 0.0f : sum[blockIdx.x] * f) + s;
+    shrink[blockIdx.x] = f;
+}
+
+__global__ void ov_scale(float* out, const float* factor, int dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    const float f = factor[blockIdx.y];
+    if (f == 1.0f) return;
+    out[size_t(blockIdx.y) * dim + i] *= f;
+}
+
+// One block per (grouped column): that column's head has dim values, and the
+// block's threads cover them two 128-value groups at a time. The unnormalized
+// weighted sum inverse-rotates here, once per output row instead of once per
+// key, divides by the accumulated softmax sum, and lands in the caller's
+// [token][head][dim] layout.
+__global__ void ov_finish(const float* og, const float* sum, float* out, int dim, int heads,
+                          int per, int cols, int first) {
+    __shared__ float lane_buf[2][128];
+    const int tid = threadIdx.x;
+    const int grp = tid >> 7, lane = tid & 127;
+    if (grp * 128 + lane >= dim) return;
+    const int idx = blockIdx.x;
+    const int g = idx / cols, rem = idx - g * cols;
+    const int t = rem / per, h = rem - t * per;
+    const int head = g * per + h;
+    const float denom = sum[idx];
+    const size_t src = size_t(idx) * dim + size_t(grp) * 128 + lane;
+    lane_buf[grp][lane] = denom > 0.0f ? ov_signed(og[src], ov_sign2, lane) : 0.0f;
+    __syncthreads();
+    for (int step = 1; step < 128; step <<= 1) {
+        const float a = lane_buf[grp][lane], b = lane_buf[grp][lane ^ step];
+        __syncthreads();
+        lane_buf[grp][lane] = (lane & step) ? b - a : a + b;
+        __syncthreads();
+    }
+    const float v = denom > 0.0f ? ov_signed(lane_buf[grp][lane] * kUnit, ov_sign1, lane) / denom : 0.0f;
+    out[(size_t(first + t) * heads + head) * dim + size_t(grp) * 128 + lane] = v;
+}
+
+
+// ---- short-context decode: the three launches of the fp16 path -----------------
+
+// Scores.  A warp scores one key for every query head of its kv head, the queries
+// in registers, so the key's K row is read once for the group and nothing is staged.
+// grid.x walks the keys eight at a time (a grid stride, so the launch never depends
+// on a position the host cannot read), grid.y the kv heads, grid.z the tokens.
+// The eight heads of the group sit on the lanes instead of on a register array: lane
+// 4*h + t holds head h's 64 query values t*64..t*64+63, so all eight dots of a key
+// reduce at once with two shuffle steps and the thread needs 64 registers, not 64 per
+// head.  Without __launch_bounds__ the compiler capped this at 48 VGPRs and spilled
+// 272 B a thread, which measured 23.35 us a layer against the fp16 path's 11.13;
+// (256, 2) grants 128 a thread and the spill goes away.
+__global__ void __launch_bounds__(256, 2)
+    ov_score_fast(const float* __restrict__ query, const int8_t* __restrict__ k_codes,
+                  const uint16_t* __restrict__ k_scales, float* __restrict__ score,
+                  int heads, int kv_heads, int64_t pos, const long long* __restrict__ at,
+                  int room, int tokens, int first, bool whole, float scale, int ld) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int kh = blockIdx.y, tok = blockIdx.z;
+    const int hpb = heads / kv_heads, head0 = kh * hpb;
+    const int width = kv_heads * 256;
+    const int64_t p = at ? *at : pos;
+    const int64_t delta = whole ? int64_t(tokens) : int64_t(first) + int64_t(tok) + 1;
+    const int64_t span = ov_visible(p, delta, room);
+    const int64_t lo = p + delta > int64_t(room) ? p + delta - int64_t(room) : 0;
+    // This lane's head and the 64 dimensions it owns.  The fast path is gated on
+    // heads == kv_heads * 8, so hpb is 8 and four lanes serve each head.
+    const int h = lane >> 2, t = lane & 3;
+    const int d0 = t * 64;
+    // The query slice in registers: sixteen float4 loads, once for the whole key loop.
+    float4 q[16];
+    {
+        const float4* q4 = reinterpret_cast<const float4*>(
+            query + (int64_t(first + tok) * heads + head0 + h) * 256 + d0);
+        for (int i = 0; i < 16; ++i) q[i] = q4[i];
+    }
+    for (int64_t k0 = int64_t(blockIdx.x) * 8; k0 < span; k0 += int64_t(gridDim.x) * 8) {
+        const int64_t key = k0 + warp;
+        if (key >= span) break;
+        const int64_t row = lo + key;
+        // The 64 codes this lane needs are sixteen contiguous bytes, and the two
+        // 32-value scales that cover them are adjacent halves.
+        const int8_t* codes = k_codes + row * (long long) width + int64_t(kh) * 256 + d0;
+        const uint16_t* scales = k_scales + row * (long long) (width / 32) + int64_t(kh) * 8 + t * 2;
+        // Sixty-four codes are four int4 loads, one 32-bit word per float4 of query.
+        int4 cw[4];
+        for (int i = 0; i < 4; ++i) cw[i] = *reinterpret_cast<const int4*>(codes + i * 16);
+        const int32_t packed[16] = {cw[0].x, cw[0].y, cw[0].z, cw[0].w, cw[1].x, cw[1].y,
+                                    cw[1].z, cw[1].w, cw[2].x, cw[2].y, cw[2].z, cw[2].w,
+                                    cw[3].x, cw[3].y, cw[3].z, cw[3].w};
+        const float s0 = __half2float(*reinterpret_cast<const __half*>(scales));
+        const float s1 = __half2float(*reinterpret_cast<const __half*>(scales + 1));
+        float dot = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            const float s = i < 8 ? s0 : s1;
+            const int32_t c = packed[i];
+            const float4 qq = q[i];
+            dot += (qq.x * float(int8_t(c & 0xff)) + qq.y * float(int8_t((c >> 8) & 0xff)) +
+                    qq.z * float(int8_t((c >> 16) & 0xff)) + qq.w * float(int8_t((c >> 24) & 0xff))) * s;
+        }
+        // The four lanes of a head are adjacent, so two shuffles finish the dot.
+        dot += __shfl_xor(dot, 1, 32);
+        dot += __shfl_xor(dot, 2, 32);
+        if (t == 0)
+            score[int64_t(tok) * heads * ld + int64_t(head0 + h) * ld + key] = dot * scale;
+    }
+}
+
+// Softmax in place, and the weights transposed to [group][token][key][8] so the value
+// kernel reads one key's eight of them as two float4 loads.
+__global__ void ov_softmax_fast(float* __restrict__ score, float* __restrict__ wt, int heads,
+                                int kv_heads, int64_t pos, const long long* __restrict__ at,
+                                int room, int tokens, int first, bool whole, int ld) {
+    __shared__ float part[8];
+    const int tid = threadIdx.x;
+    const int head = blockIdx.x, tok = blockIdx.y;
+    const int hpb = heads / kv_heads, kh = head / hpb, h = head - kh * hpb;
+    const int64_t p = at ? *at : pos;
+    const int64_t delta = whole ? int64_t(tokens) : int64_t(first) + int64_t(tok) + 1;
+    const int64_t span = ov_visible(p, delta, room);
+    float* row = score + int64_t(tok) * heads * ld + int64_t(head) * ld;
+    float mx = -INFINITY;
+    for (int j = tid; j < span; j += blockDim.x) mx = fmaxf(mx, row[j]);
+    for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+    if ((tid & 31) == 0) part[tid / 32] = mx;
+    __syncthreads();
+    const int warps = int(blockDim.x) / 32;
+    mx = part[0];
+    for (int k = 1; k < warps; ++k) mx = fmaxf(mx, part[k]);
+    __syncthreads();
+    float s = 0.0f;
+    for (int j = tid; j < span; j += blockDim.x) {
+        const float e = mx == -INFINITY ? 0.0f : expf(row[j] - mx);
+        row[j] = e;
+        s += e;
+    }
+    for (int off = 16; off; off >>= 1) s += __shfl_xor(s, off, 32);
+    if ((tid & 31) == 0) part[tid / 32] = s;
+    __syncthreads();
+    s = 0.0f;
+    for (int k = 0; k < warps; ++k) s += part[k];
+    const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+    float* o = wt + (int64_t(kh) * tokens + int64_t(tok)) * ld * 8 + int64_t(h);
+    for (int j = tid; j < span; j += blockDim.x) o[int64_t(j) * 8] = row[j] * inv;
+}
+
+// Values.  One block owns one complete 128-value Turbo3 block of a kv head for a token,
+// so the fifty bytes are read exactly once; the previous shape (a block per thirty-two
+// dims) read the same block from four blocks, 4x the sectors.  The result is the rotated
+// basis; ov_value_merge sums the splits and inverse-rotates once.
+__global__ void __launch_bounds__(512, 2)
+    ov_value_split(const float* __restrict__ wt, const unsigned char* __restrict__ v_blocks,
+                             float* __restrict__ rec, int heads, int kv_heads, int64_t pos,
+                             const long long* __restrict__ at, int room, int tokens, int first,
+                             bool whole, int ld, int splits, int stride) {
+    // Four shares of 128 lanes, a lane owns one dimension of this 128-value block, so
+    // the fifty bytes are read once instead of once per thirty-two-dimension tile.
+    __shared__ float share[8][4][128];
+    const int lane = threadIdx.x & 127, s = threadIdx.x >> 7;
+    const int kh = blockIdx.x >> 1, g = blockIdx.x & 1;   // dim group of 128 values
+    const int tok = blockIdx.y, split = blockIdx.z;
+    const int d = g * 128 + lane;
+    const int qs_idx = 2 + (lane >> 2), qs_sh = 2 * (lane & 3);
+    const int qh_idx = 34 + (lane >> 3), qh_bit = lane & 7;
+    const int64_t p = at ? *at : pos;
+    const int64_t delta = whole ? int64_t(tokens) : int64_t(first) + int64_t(tok) + 1;
+    const int64_t span = ov_visible(p, delta, room);
+    const int64_t lo = p + delta > int64_t(room) ? p + delta - int64_t(room) : 0;
+    // The split's key range, as a fixed share of the visible span so every split owns
+    // keys it can accumulate without a cross-block reduction of its softmax state.
+    const int64_t per_split = (span + splits - 1) / splits;
+    const int64_t k_begin = int64_t(split) * per_split;
+    const int64_t k_end = k_begin + per_split < span ? k_begin + per_split : span;
+    const float* w = wt + (int64_t(kh) * tokens + int64_t(tok)) * ld * 8;
+    float acc[8];
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    for (int64_t k = k_begin + s; k < k_end; k += 4) {
+        const unsigned char* blk = v_blocks + ((lo + k) * kv_heads + kh) * 2 * 50 + g * 50;
+        const float norm = __half2float(*reinterpret_cast<const __half*>(blk));
+        const int index = ((blk[qs_idx] >> qs_sh) & 3) | (((blk[qh_idx] >> qh_bit) & 1) << 2);
+        const float x = norm * ov_centroids[index];
+        const float4 a = *reinterpret_cast<const float4*>(w + k * 8);
+        const float4 b = *reinterpret_cast<const float4*>(w + k * 8 + 4);
+        acc[0] += a.x * x; acc[1] += a.y * x; acc[2] += a.z * x; acc[3] += a.w * x;
+        acc[4] += b.x * x; acc[5] += b.y * x; acc[6] += b.z * x; acc[7] += b.w * x;
+    }
+    for (int i = 0; i < 8; ++i) share[i][s][lane] = acc[i];
+    __syncthreads();
+    if (s == 0) {
+        for (int i = 0; i < 8; ++i) {
+            const float sum = (share[i][0][lane] + share[i][1][lane]) +
+                              (share[i][2][lane] + share[i][3][lane]);
+            rec[(int64_t(tok) * heads + int64_t(kh) * 8 + i) * stride + int64_t(split) * kRecord +
+                2 + d] = sum;
+        }
+        if (d == 0) {
+            float* hdr = rec + (int64_t(tok) * heads + int64_t(kh) * 8) * stride + int64_t(split) * kRecord;
+            for (int i = 0; i < 8; ++i) {
+                float* r = hdr + int64_t(i) * stride;
+                r[0] = 0.0f;                        // no max: the weights are normalized
+                r[1] = k_end > k_begin ? 1.0f : 0.0f; // this split contributed values
+            }
+        }
+    }
+}
+
+// Sums a token's split records — plain addition, because ov_softmax_fast already
+// normalized the weights and a split's record needs no maximum or exponential — then
+// inverse-rotates each 128-value group once and writes the [token][head][dim] layout.
+// This replaces the separate inverse_wht_rows launch of the fp16-shaped path.
+__global__ void ov_value_merge(const float* __restrict__ rec, float* __restrict__ out, int heads,
+                               int stride, int first, int splits) {
+    __shared__ float buf[2][128];
+    const int tid = threadIdx.x;
+    const int head = blockIdx.x, row = blockIdx.y;
+    const int grp = tid >> 7, lane = tid & 127;
+    const int d = grp * 128 + lane;
+    const float* base = rec + (int64_t(row) * heads + head) * stride;
+    float acc = 0.0f;
+    for (int s = 0; s < splits; ++s) acc += base[int64_t(s) * kRecord + 2 + d];
+    buf[grp][lane] = ov_signed(acc, ov_sign2, lane);
+    __syncthreads();
+    for (int step = 1; step < 128; step <<= 1) {
+        const float a = buf[grp][lane], b = buf[grp][lane ^ step];
+        __syncthreads();
+        buf[grp][lane] = (lane & step) ? b - a : a + b;
+        __syncthreads();
+    }
+    out[(int64_t(first + row) * heads + head) * 256 + d] = ov_signed(buf[grp][lane] * kUnit, ov_sign1, lane);
+}
+
+// The fused decode: one block scores a window of keys, exponentiates it once in
+// parallel, accumulates the rotated value sums of the same window, and emits the same
+// 258-float log-sum-exp record ov_merge_core already consumes.  It replaces the
+// score -> softmax -> value -> rotate pipeline above 4096 keys, where that pipeline
+// stops paying (D11: 0.830 against the split core's 0.9328), and it replaces the split
+// core's forty shuffles and sixty-four shared loads a key with two shuffles and sixteen.
+//
+// The layout is deliberately not the resident one: the query lives in shared memory
+// (D9: sixteen float4 of query in registers beside acc[8] spilled 272 B a thread and
+// halved 65k decode), and the window's scores live in shared so a warp owns a head and
+// each exponential is evaluated wn/32 times a thread, not eight times by eight lanes.
+__global__ void __launch_bounds__(256, 2)
+    ov_fused_turbo3(const float* __restrict__ query, const int8_t* __restrict__ k_codes,
+                    const uint16_t* __restrict__ k_scales, const unsigned char* __restrict__ v_blocks,
+                    float* __restrict__ rec, int heads, int kv_heads, int64_t pos,
+                    const long long* __restrict__ at, int room, int tokens, int first,
+                    bool whole, float scale, int splits, int stride) {
+    // [window][head] scores: eight floats a key, so the value pass reads a key's eight
+    // weights as two aligned float4 loads and a lane's write is a bank-clean row.
+    __shared__ float sc[kFuseKeys][kHeadsPerKvMax];
+    __shared__ float q_sh[kHeadsPerKvMax][256];
+    __shared__ float wmax[kHeadsPerKvMax], wsum[kHeadsPerKvMax];
+    __shared__ float omax[kHeadsPerKvMax], osum[kHeadsPerKvMax], factor[kHeadsPerKvMax];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int hpb = heads / kv_heads;
+    const int kh = blockIdx.x, tok = blockIdx.y, split = blockIdx.z;
+    const int head0 = kh * hpb;
+    const int width = kv_heads * 256;
+    const int per_head = width / 128;
+    const int64_t p = at ? *at : pos;
+    const int64_t delta = whole ? int64_t(tokens) : int64_t(first) + int64_t(tok) + 1;
+    const int64_t n = ov_visible(p, delta, room);
+    const int64_t lo = p + delta > int64_t(room) ? p + delta - int64_t(room) : 0;
+    const int64_t per = (n + splits - 1) / splits;
+    const int64_t begin = int64_t(split) * per;
+    const int64_t end = begin + per < n ? begin + per : n;
+
+    for (int i = tid; i < hpb * 256; i += 256)
+        q_sh[i >> 8][i & 255] =
+            query[(int64_t(first + tok) * heads + head0 + (i >> 8)) * 256 + (i & 255)];
+    if (tid < hpb) {
+        wmax[tid] = -INFINITY;
+        wsum[tid] = 0.0f;
+    }
+    float acc[kHeadsPerKvMax];
+    for (int h = 0; h < hpb; ++h) acc[h] = 0.0f;
+    __syncthreads();
+
+    for (int64_t win = begin; win < end; win += kFuseKeys) {
+        const int wn = int(end - win < kFuseKeys ? end - win : kFuseKeys);
+        // Score: warp w owns keys win + w, win + w + 8, ...; lane 4*h + t owns head h's
+        // sixty-four values t*64..t*64+63, so one key's eight dots land on thirty-two
+        // lanes and reduce with two shuffles.  The K row is four int4 loads.
+        for (int i = warp; i < wn; i += 8) {
+            const int64_t key = win + i;
+            const int h = lane >> 2, t = lane & 3;
+            const int8_t* codes = k_codes + key * (long long)width + int64_t(kh) * 256 + t * 64;
+            const uint16_t* scales = k_scales + key * (long long)(width / 32) + int64_t(kh) * 8 + t * 2;
+            int4 cw[4];
+            for (int j = 0; j < 4; ++j) cw[j] = *reinterpret_cast<const int4*>(codes + j * 16);
+            const int32_t pk[16] = {cw[0].x, cw[0].y, cw[0].z, cw[0].w, cw[1].x, cw[1].y,
+                                    cw[1].z, cw[1].w, cw[2].x, cw[2].y, cw[2].z, cw[2].w,
+                                    cw[3].x, cw[3].y, cw[3].z, cw[3].w};
+            const float s0 = __half2float(*reinterpret_cast<const __half*>(scales));
+            const float s1 = __half2float(*reinterpret_cast<const __half*>(scales + 1));
+            float dot = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const int32_t c = pk[j];
+                const float4 qq = *reinterpret_cast<const float4*>(&q_sh[h][t * 64 + j * 4]);
+                const float s = j < 8 ? s0 : s1;
+                dot += (qq.x * float(int8_t(c & 0xff)) + qq.y * float(int8_t((c >> 8) & 0xff)) +
+                        qq.z * float(int8_t((c >> 16) & 0xff)) + qq.w * float(int8_t((c >> 24) & 0xff))) * s;
+            }
+            dot += __shfl_xor(dot, 1, 32);
+            dot += __shfl_xor(dot, 2, 32);
+            if (t == 0) sc[i][h] = dot * scale;
+        }
+        __syncthreads();
+        // The window's maximum: a warp owns a head and its thirty-two lanes scan the
+        // window, so this is eight shared reads a lane, not two hundred and fifty-six.
+        if (warp < hpb) {
+            float mx = -INFINITY;
+            for (int i = lane; i < wn; i += 32) mx = fmaxf(mx, sc[i][warp]);
+            for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+            if (lane == 0) omax[warp] = mx;
+        }
+        __syncthreads();
+        if (warp < hpb) {
+            float s = 0.0f;
+            for (int i = lane; i < wn; i += 32) {
+                const float e = expf(sc[i][warp] - omax[warp]);
+                sc[i][warp] = e;
+                s += e;
+            }
+            for (int off = 16; off; off >>= 1) s += __shfl_xor(s, off, 32);
+            if (lane == 0) osum[warp] = s;
+        }
+        __syncthreads();
+        // Rescale the running state onto the merged maximum before this window's
+        // values enter it, and only when the maximum actually moved.
+        if (tid < hpb) {
+            const float mo = omax[tid], mn = fmaxf(wmax[tid], mo);
+            const float f = wmax[tid] == -INFINITY ? 0.0f : expf(wmax[tid] - mn);
+            factor[tid] = f;
+            wmax[tid] = mn;
+            wsum[tid] = wsum[tid] * f + (osum[tid] > 0.0f ? osum[tid] * expf(mo - mn) : 0.0f);
+        }
+        __syncthreads();
+        for (int h = 0; h < hpb; ++h) acc[h] *= factor[h];
+        // Values: a thread owns one dimension of the group, so the fifty-byte Turbo3
+        // block is read once and its value multiplies the window's eight weights.
+        for (int i = 0; i < wn; ++i) {
+            const float x = ov_unpack(v_blocks + ((lo + win + i) * kv_heads + kh) *
+                                                     (per_head / kv_heads) * 50 +
+                                     int64_t(tid / 128) * 50, tid & 127);
+            const float4 a = *reinterpret_cast<const float4*>(&sc[i][0]);
+            const float4 b = *reinterpret_cast<const float4*>(&sc[i][4]);
+            acc[0] += a.x * x; acc[1] += a.y * x; acc[2] += a.z * x; acc[3] += a.w * x;
+            acc[4] += b.x * x; acc[5] += b.y * x; acc[6] += b.z * x; acc[7] += b.w * x;
+        }
+        __syncthreads();
+    }
+    if (tid < hpb) {
+        float* record = rec + (int64_t(tok) * heads + head0 + tid) * stride + int64_t(split) * kRecord;
+        record[0] = wmax[tid];
+        record[1] = wsum[tid];
+    }
+    for (int h = 0; h < hpb; ++h) {
+        float* record = rec + (int64_t(tok) * heads + head0 + h) * stride + int64_t(split) * kRecord;
+        record[2 + tid] = acc[h];
+    }
+}
+
+// ---- decode ------------------------------------------------------------------
+
+// A split's record is its maximum, its exponential sum and 256 rotated value sums.
+// One block owns every query head that reads the same kv head, so a key's K row
+// and its Turbo3 V blocks are read once for all of them; the softmax recurrence
+// stays per head in its original order.
+__device__ void ov_split_core(const float* query, const int8_t* k_codes,
+                              const uint16_t* k_scales, const unsigned char* v_blocks,
+                              float* workspace, int heads, int kv_heads, int64_t p,
+                              int64_t delta, int room, int stride, int first, int total,
+                              int split_width, float scale, bool q8_values, int split,
+                              int kh, int row) {
+    (void) total;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
+    const int hpb = heads / kv_heads, head0 = kh * hpb;
+    const int width = kv_heads * 256;
+    const int per_head = width / 128;   // 50-byte groups a row: kv_heads * 2
+    const int64_t n = ov_visible(p, delta, room);
+    const int64_t begin = int64_t(split) * split_width;
+    const int64_t end = begin + split_width < n ? begin + split_width : n;
+    __shared__ float scores[8][kHeadsPerKvMax], weights[8][kHeadsPerKvMax];
+    __shared__ float old_weight[kHeadsPerKvMax], running_max[kHeadsPerKvMax];
+    __shared__ float denominator[kHeadsPerKvMax];
+    // The queries stay in shared memory for the whole key loop.  Reading them from
+    // global once a key cost eight floats a head a key of L1 traffic that competed
+    // with the K row, on the one path where every block is short of work already.
+    __shared__ float q_sh[kHeadsPerKvMax][256];
+    float acc[kHeadsPerKvMax];
+    if (tid < hpb) { running_max[tid] = -INFINITY; denominator[tid] = 0.0f; }
+    for (int h = 0; h < hpb; ++h) acc[h] = 0.0f;
+    for (int h = 0; h < hpb; ++h)
+        q_sh[h][tid] = query[(int64_t(first + row) * heads + head0 + h) * 256 + tid];
+    __syncthreads();
+    for (int64_t base = begin; base < end; base += 8) {
+        const int64_t key = base + warp;
+        const bool live = key < end;
+        float kreg[8], sreg[8];
+        if (live) {
+            // A warp is one key of the batch, and a lane's eight values are the eight
+            // 32-element groups, so the scale of group t is exactly scales[t]: the row
+            // is read straight from the cache with no staging copy and no barrier.
+            const int8_t* codes = k_codes + key * (long long) width + int64_t(kh) * 256;
+            const uint16_t* scales = k_scales + key * (long long)(width / 32) + int64_t(kh) * 8;
+            for (int t = 0; t < 8; ++t) kreg[t] = float(codes[lane + t * 32]);
+            for (int t = 0; t < 8; ++t) sreg[t] = __half2float(*reinterpret_cast<const __half*>(scales + t));
+        }
+        float dots[kHeadsPerKvMax];
+        for (int h = 0; h < hpb; ++h) {
+            float dot = 0.0f;
+            if (live) {
+                for (int t = 0; t < 8; ++t) dot += (q_sh[h][lane + t * 32] * kreg[t]) * sreg[t];
+                for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
+            }
+            dots[h] = dot;
+        }
+        // Lanes 0..hpb-1 each write one head's score, so the block stops serialising
+        // eight stores through lane 0.  The lane-per-head layout that made the fast
+        // path's score kernel cheap was measured here too and is a loss: D9 reverted it.
+        if (lane < hpb) scores[warp][lane] = live ? dots[lane] * scale : -INFINITY;
+        __syncthreads();
+        if (tid < hpb) {
+            const int h = tid;
+            float mx = running_max[h];
+            for (int i = 0; i < 8; ++i) mx = fmaxf(mx, scores[i][h]);
+            old_weight[h] = running_max[h] == -INFINITY ? 0.0f : expf(running_max[h] - mx);
+            float sum = denominator[h] * old_weight[h];
+            for (int i = 0; i < 8; ++i) {
+                weights[i][h] = scores[i][h] == -INFINITY ? 0.0f : expf(scores[i][h] - mx);
+                sum += weights[i][h];
+            }
+            running_max[h] = mx;
+            denominator[h] = sum;
+        }
+        // The eight warps above read stage[warp][...] as K codes; every other thread
+        // has already run past its own reads and would start writing V values into
+        // the same shared rows. Without this barrier a warp could pick up another
+        // key's decoded V float where it expects an int8 code, which poisons the
+        // score and, through the softmax recurrence, every later batch.
+        __syncthreads();
+        float value[8];
+        for (int i = 0; i < 8 && base + i < end; ++i) {
+            if (q8_values) {
+                // The diagnostic Q8 value row: width codes then width/32 scales.
+                const unsigned char* vrow = v_blocks + (base + i) * (long long)(width + width / 16);
+                const int8_t* vc = reinterpret_cast<const int8_t*>(vrow) + int64_t(kh) * 256;
+                const __half* vs = reinterpret_cast<const __half*>(vrow + width) + int64_t(kh) * 8;
+                value[i] = float(vc[tid]) * __half2float(vs[tid >> 5]);
+            } else {
+                value[i] = ov_unpack(v_blocks + ((base + i) * kv_heads + kh) * (per_head / kv_heads) * 50 +
+                                     int64_t(tid / 128) * 50, tid & 127);
+            }
+        }
+        for (int h = 0; h < hpb; ++h) acc[h] *= old_weight[h];
+        for (int i = 0; i < 8 && base + i < end; ++i)
+            for (int h = 0; h < hpb; ++h) acc[h] += weights[i][h] * value[i];
+        __syncthreads();
+    }
+    if (tid < hpb) {
+        float* record = workspace + (int64_t(row) * heads + head0 + tid) * stride + int64_t(split) * kRecord;
+        record[0] = running_max[tid];
+        record[1] = denominator[tid];
+    }
+    for (int h = 0; h < hpb; ++h) {
+        float* record = workspace + (int64_t(row) * heads + head0 + h) * stride + int64_t(split) * kRecord;
+        record[2 + tid] = acc[h];
+    }
+}
+
+// Merge split states with the log-sum-exp identity, then one inverse rotation per
+// 128-value group of the output row rather than one per key or per split.
+__device__ void ov_merge_core(const float* records, float* out, int splits, bool q8_values) {
+    const int tid = threadIdx.x;
+    __shared__ float mx, denom, rotated[256];
+    // One warp scans the splits and shfl-reduces, so a long-context merge walks its
+    // sixty-four records two-deep instead of serially on a single thread.  This is
+    // the cost that made a shorter kSplitTarget a net loss when it was measured.
+    float m = -INFINITY, total = 0.0f;
+    if (tid < 32) {
+        for (int s = tid; s < splits; s += 32) m = fmaxf(m, records[int64_t(s) * kRecord]);
+        for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 32));
+        for (int s = tid; s < splits; s += 32) {
+            const float* r = records + int64_t(s) * kRecord;
+            if (r[1] > 0.0f) total += r[1] * expf(r[0] - m);
+        }
+        for (int off = 16; off; off >>= 1) total += __shfl_xor(total, off, 32);
+    }
+    if (tid == 0) {
+        mx = m;
+        denom = total;
+    }
+    __syncthreads();
+    float acc = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float* r = records + int64_t(s) * kRecord;
+        if (r[1] > 0.0f) acc += r[2 + tid] * expf(r[0] - mx);
+    }
+    if (q8_values) {
+        out[tid] = denom > 0.0f ? acc / denom : 0.0f;
+        return;
+    }
+    rotated[tid] = ov_signed(acc, ov_sign2, tid & 127);
+    __syncthreads();
+    for (int step = 1; step < 128; step <<= 1) {
+        const float a = rotated[tid], b = rotated[tid ^ step];
+        __syncthreads();
+        rotated[tid] = (tid & step) ? b - a : a + b;
+        __syncthreads();
+    }
+    // One reciprocal for the block, and a finite one: a denormal denominator would make
+    // kUnit / denom infinite and a zero accumulator row would then be 0 * inf.
+    const float inv = denom > 1e-30f ? kUnit / denom : 0.0f;
+    out[tid] = ov_signed(rotated[tid] * inv, ov_sign1, tid & 127);
+}
+
+// A split's records for one sequence, at the blocks the merge below reads: the
+// grid carries the split and the kv head, blockIdx.z the token of the call.
+// Two blocks a CU (128 VGPR a thread) so the score stage's per-head queries and the
+// value stage's per-key weights both stay in registers; the same cap the fast path needs.
+__global__ void __launch_bounds__(256, 2)
+    ov_split(const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+                         const unsigned char* v_blocks, float* workspace,
+                         int heads, int kv_heads, int64_t pos, bool whole,
+                         const long long* at, int room, int stride,
+                         int first, int total, int split_width, float scale,
+                         bool q8_values) {
+    const int row = blockIdx.z;
+    const int64_t p = at ? *at : pos;
+    const int64_t delta = whole ? int64_t(total) : int64_t(first) + int64_t(row) + 1;
+    ov_split_core(query, k_codes, k_scales, v_blocks, workspace, heads, kv_heads, p, delta,
+                  room, stride, first, total, split_width, scale, q8_values, blockIdx.x,
+                  blockIdx.y, row);
+}
+
+__global__ void ov_merge(const float* workspace, float* output, int heads, int stride,
+                         int first, int splits, bool q8_values) {
+    const int head = blockIdx.x, row = blockIdx.y;
+    ov_merge_core(workspace + (int64_t(row) * heads + head) * stride,
+                  output + (int64_t(first + row) * heads + head) * 256, splits, q8_values);
+}
+
+// Every sequence of a batched step in one launch pair: blockIdx.z is the sequence,
+// so two sequences cost the launches one does. The token rides in blockIdx.y beside
+// the kv head, and a sequence narrower than the widest one just returns early.
+__global__ void __launch_bounds__(256, 2)
+    ov_split_seqs(Turbo3Seqs seqs, int heads, int kv_heads, float scale) {
+    const int r = blockIdx.z;
+    const Turbo3SeqsRow row = seqs.row[r];
+    const int kh = blockIdx.y % kv_heads, tok = blockIdx.y / kv_heads;
+    // An empty sequence is not launched for, but a caller may hand one over; without
+    // this guard it would write a -INFINITY maximum and a zero denominator, and the
+    // merge would then compute exp(-inf - (-inf)) = NaN.
+    if (tok >= row.tokens || row.keys <= 0) return;
+    const int splits = ov_splits_for(row.keys);
+    if (blockIdx.x >= splits) return;
+    const int split_width = int((int64_t(row.keys) + splits - 1) / splits);
+    // delta below carries tok + 1, so p is the sequence's first position and nothing
+    // else: adding tok here would count the token twice.
+    const int64_t p = row.at ? *row.at : int64_t(row.keys) - int64_t(row.tokens);
+    ov_split_core(row.q, row.k_codes, row.k_scales, row.v_blocks, row.score, heads, kv_heads,
+                  p, int64_t(tok) + 1, row.keys, ov_row_stride(row.keys), 0, row.tokens,
+                  split_width, scale, false, blockIdx.x, kh, tok);
+}
+
+__global__ void ov_merge_seqs(Turbo3Seqs seqs, int heads) {
+    const int r = blockIdx.z;
+    const Turbo3SeqsRow row = seqs.row[r];
+    const int head = blockIdx.x, tok = blockIdx.y;
+    if (tok >= row.tokens || row.keys <= 0) return;
+    const int stride = ov_row_stride(row.keys);
+    ov_merge_core(row.score + (int64_t(tok) * heads + head) * stride,
+                  row.out + (int64_t(tok) * heads + head) * 256, ov_splits_for(row.keys),
+                  false);
+}
+
+// The gate and the record budget of the merged path, shared by the single and the
+// batched entry point so both pick the same splits for the same shape.
+struct OvPlan {
+    int room;
+    int splits;
+    int split_width;
+};
+
+OvPlan ov_plan(const long long* at, int64_t pos, int tokens, int max_keys, int score_stride,
+               int chunk) {
+    OvPlan plan{};
+    plan.room = at ? max_keys : (max_keys > 0 ? max_keys : int(pos + tokens));
+    const int capacity = std::max(1, score_stride / kRecord);
+    const int want = chunk > 0 && chunk < capacity ? chunk : capacity;
+    const int by_keys = int((int64_t(plan.room) + kSplitTarget - 1) / kSplitTarget);
+    plan.splits = std::max(1, std::min(std::min(want, by_keys), kMaxSplits));
+    plan.split_width = int((int64_t(plan.room) + plan.splits - 1) / plan.splits);
+    return plan;
+}
+
+void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+                     const unsigned char* v_blocks, float* output, int heads, int kv_heads,
+                     int64_t pos, int tokens, bool whole, float scale, void* stream,
+                     bool q8_values, float* score, int score_stride,
+                     const long long* at, int max_keys, int chunk, int first) {
+    const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    // A short context takes the launches the fp16 path takes, plus one inverse
+    // rotation per output row: the queries stay in registers, the weights transpose
+    // into the scratch so a key's eight of them are two float4 loads, and a Turbo3
+    // block is read once for all eight queries of the group.  Measured against the
+    // split-and-merge path at 64-token dual stream: 34.5 + 8.0 us a layer became the
+    // fp16 path's 11.0 + 3.8 + 5.7 plus about 2 us of rotation.  The split path below
+    // stays for long contexts, where these per-head scores no longer fit the scratch
+    // and its 128 blocks are what saturates the card.
+    if (!q8_values && heads == kv_heads * 8) {
+        // The gate keeps its 4096-key ceiling: lifting it measured worse than the split
+        // kernel it replaces (D11), so the scratch test below is a second filter, not
+        // the only one.
+        const int room = at ? max_keys : (max_keys > 0 ? max_keys : int(pos + tokens));
+        const int bound = at ? room : std::min(room, int(pos) + tokens);
+        const int ld = bound > 0 ? bound : 1;
+        const int per_token = heads * ld;
+        if (bound > 0 && ld <= 4096 &&
+            2 * int64_t(tokens) * per_token <= int64_t(heads) * int64_t(score_stride)) {
+            float* wt = score + int64_t(tokens) * per_token;
+            const int gx = std::min((ld + 7) / 8, 128);
+            ov_score_fast<<<dim3(gx, kv_heads, tokens), dim3(256), 0, s>>>(
+                query, k_codes, k_scales, score, heads, kv_heads, pos, at, room, tokens,
+                first, whole, scale, ld);
+            ov_softmax_fast<<<dim3(heads, tokens), dim3(256), 0, s>>>(
+                score, wt, heads, kv_heads, pos, at, room, tokens, first, whole, ld);
+            // Splits buy the value stage its blocks back (four a token otherwise) while
+            // the records stay a plain sum: one 258-float record a split a head.
+            const int splits = std::min(std::max((ld + 127) / 128, 1), 8);
+            const int stride = splits * kRecord;
+            float* rec = wt + int64_t(tokens) * per_token;
+            if (int64_t(tokens) * per_token * 2 + int64_t(tokens) * heads * stride <=
+                int64_t(heads) * int64_t(score_stride)) {
+                ov_value_split<<<dim3(kv_heads * 2, tokens, splits), dim3(512), 0, s>>>(
+                    wt, v_blocks, rec, heads, kv_heads, pos, at, room, tokens, first, whole, ld,
+                    splits, stride);
+                ov_value_merge<<<dim3(heads, tokens), dim3(256), 0, s>>>(rec, output, heads, stride,
+                                                                        first, splits);
+                ov_check("attend_split_k_decode");
+                return;
+            }
+        }
+        // Long contexts take one fused launch pair: a block owns a split and walks its
+        // keys kFuseKeys at a time, so the grid carries ceil(keys / kFuseKeys) x
+        // kv_heads blocks and parallelism grows with the key count instead of the fast
+        // path's 128-block ceiling.  D11 measured the widened fast path at 0.830 and
+        // this shape's own split core at 0.9328 on 65k decode; the two-shuffle score and
+        // the fused weight reuse are what this shape adds.
+        if (bound > 4096) {
+            const int splits =
+                std::min(std::max((bound + kFuseKeys - 1) / kFuseKeys, 1), kMaxSplits);
+            const int stride = splits * kRecord;
+            if (int64_t(tokens) * heads * stride <= int64_t(heads) * int64_t(score_stride)) {
+                ov_fused_turbo3<<<dim3(kv_heads, tokens, splits), dim3(256), 0, s>>>(
+                    query, k_codes, k_scales, v_blocks, score, heads, kv_heads, pos, at, room,
+                    tokens, first, whole, scale, splits, stride);
+                ov_merge<<<dim3(heads, tokens), dim3(256), 0, s>>>(score, output, heads, stride,
+                                                                  first, splits, false);
+                ov_check("attend_split_k_decode");
+                return;
+            }
+        }
+    }
+    const OvPlan plan = ov_plan(at, pos, tokens, max_keys, score_stride, chunk);
+    // One record block is its splits' records and nothing else.  Passing the cache
+    // capacity as the row stride made (row * heads + head) * max_context floats: the
+    // 21 tokens of one short prompt asked for 336 MiB of a 64 MiB scratch and the
+    // first real prompt faulted the card.  With this stride the same call needs
+    // 21 * 16 * 258 floats, 339 KiB, which fits the card's L2 instead of DRAM.
+    const int rec_stride = plan.splits * kRecord;
+    // The caller's scratch holds at least heads * score_stride floats, so that many
+    // records' worth of tokens fit one launch pair; the rest go in further pairs.
+    const int cap = std::max(1, score_stride / rec_stride);
+    for (int t0 = 0; t0 < tokens; t0 += cap) {
+        const int c = std::min(cap, tokens - t0);
+        const int t_first = first + t0;
+        ov_split<<<dim3(plan.splits, kv_heads, c), dim3(256), 0, s>>>(
+            query, k_codes, k_scales, v_blocks, score, heads, kv_heads, pos, whole, at,
+            plan.room, rec_stride, t_first, tokens, plan.split_width, scale, q8_values);
+        ov_merge<<<dim3(heads, c), dim3(256), 0, s>>>(
+            score, output, heads, rec_stride, t_first, plan.splits, q8_values);
+    }
+}
+
+}  // namespace
+
+int split_record_floats(int keys) { return ov_row_stride(keys); }
+
+void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
+                           const uint16_t* k_scales, const uint8_t* v_blocks,
+                           float* output, int dim, int heads, int kv_heads,
+                           int64_t pos, int rows, bool whole, float scale,
+                           int window, int ring, bool use_blas, void* blas,
+                           float* score, size_t score_floats, void* work,
+                           size_t work_halves, void* stream) {
+    // Both backends run the header-only FP32 product: it measured 8.4% faster
+    // than the half backend on this card and needs neither hipBLAS nor a staged
+    // copy of the cache, so use_blas and blas change nothing here.
+    (void) use_blas;
+    (void) blas;
+    if (!query || !k_codes || !k_scales || !v_blocks || !output || !score ||
+        rows <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads != 0 || dim != 256 ||
+        window < 0 || ring < 0 || pos < 0) {
+        std::fprintf(stderr, "herd::turbo3::attend_prefill_turbo3: unsupported shape or invalid arguments\n");
+        std::abort();
+    }
+    const int per = heads / kv_heads, width = kv_heads * dim;
+    const int groups_per_row = width / 128;
+    const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    const size_t qres = std::max<size_t>(size_t(8) << 20, size_t(16) * heads * dim);
+    const size_t cells = ((score_floats > qres ? score_floats - qres : 0) / 2) & ~size_t(3);
+    if (cells == 0 || 2 * cells > score_floats) {
+        std::fprintf(stderr, "herd::turbo3::attend_prefill_turbo3: score_floats %zu is too small\n", score_floats);
+        std::abort();
+    }
+    float* weight32 = score + cells;
+    float* qg32 = score + 2 * cells;
+    const long long last = whole ? pos + rows - 1 : -1;
+    // A row of the chunk needs a grouped copy of its queries and grouped results of
+    // heads*dim floats each, both inside qres, so qres / (2 * heads * dim) rows cap
+    // a chunk; the workspace neither restricts nor is touched.
+    (void) work;
+    (void) work_halves;
+    const size_t rows_cap =
+        std::max<size_t>(1, qres / (size_t(2) * heads * dim + size_t(3) * heads + 4));
+    for (int first = 0, c = 0; first < rows; first += c) {
+        c = int(std::min({size_t(rows - first), size_t(65535 / heads), cells / size_t(heads),
+                          std::max<size_t>(16, (size_t(8) << 20) / (size_t(heads) * dim * sizeof(float))),
+                          rows_cap}));
+        if (c < 1) c = 1;
+        if (c > 65535 / heads) c = 65535 / heads;
+        const long long p0 = pos + first;
+        const long long lo0 = window > 0 && p0 >= window ? p0 - window + 1 : 0;
+        const int n_keys = int((whole ? last : p0 + c - 1) - lo0) + 1;
+        const size_t cols_rows = size_t(c) * heads;
+        // The grouped queries and the grouped results both live in the scratch's
+        // third region, which holds qres floats: two rows of heads*dim floats plus
+        // the three running arrays.  Nothing needs the engine's attend_batch
+        // workspace, so a caller passes none and one is never allocated for it.
+        float* og = qg32 + cols_rows * dim;
+        float* top = og + cols_rows * dim;
+        float* sum = top + cols_rows;
+        float* shrink = sum + cols_rows;
+        const long long cols = (long long) c * per;
+        ov_group_f32<<<dim3((dim + 255) / 256, unsigned(cols_rows)), dim3(256), 0, s>>>(
+            query + size_t(first) * heads * dim, qg32, dim, heads, kv_heads, c);
+        // A block's scores and weights take cols * mp floats, mp = (m + 3) & ~3, so the
+        // block must be a multiple of four as well as of sixteen: a ragged block wrote
+        // past the scratch it was given and over the grouped queries.
+        const int fit = int(cells / cols_rows);
+        int block = fit > 16 ? fit & ~15 : fit;
+        if (block > 3) block &= ~3;
+        for (int k0 = 0, m = 0; k0 < n_keys; k0 += m) {
+            const long long row = ring > 0 ? (lo0 + k0) % ring : lo0 + k0;
+            m = int(std::min<long long>(std::min<long long>(block, n_keys - k0),
+                                        ring > 0 ? ring - row : n_keys));
+            if (m < 1) m = 1;
+            const int mp = (m + 3) & ~3;
+            hip_prefill_gemm::Args as{};
+            as.codes = k_codes;
+            as.scales = k_scales;
+            as.row0 = row;
+            as.width = width;
+            as.dim = dim;
+            as.B = qg32;
+            as.b_stride = cols * dim;
+            as.ldb = dim;
+            as.C = score;
+            as.c_stride = cols * mp;
+            as.ldc = mp;
+            as.M = m;
+            as.N = int(cols);
+            as.K = dim;
+            as.alpha = scale;
+            as.accumulate = 0;
+            hip_prefill_gemm::gemm_q8<true><<<dim3((int(cols) + 127) / 128, (m + 127) / 128, kv_heads),
+                                             dim3(256), 0, s>>>(as);
+            ov_softmax_block_f32<<<dim3(unsigned(c * heads)), dim3(128), 0, s>>>(
+                score, weight32, m, mp, lo0 + k0, pos, first, window, c, per, last,
+                top, sum, shrink, k0 == 0);
+            if (k0 > 0)
+                ov_scale<<<dim3((dim + 255) / 256, unsigned(c * heads)), dim3(256), 0, s>>>(og, shrink, dim);
+            prefill_gemm::ArgsValues av{};
+            av.blocks = v_blocks;
+            av.row0 = row;
+            av.width = width;
+            av.dim = dim;
+            av.rb = groups_per_row * 50;
+            av.B = weight32;
+            av.b_stride = cols * mp;
+            av.ldb = mp;
+            av.C = og;
+            av.c_stride = cols * dim;
+            av.ldc = dim;
+            av.M = dim;
+            av.N = int(cols);
+            av.K = m;
+            av.alpha = 1.0f;
+            av.accumulate = k0 > 0 ? 1 : 0;
+            prefill_gemm::gemm_turbo3_values<<<dim3((int(cols) + 127) / 128, (dim + 127) / 128, kv_heads),
+                                                    dim3(256), 0, s>>>(av);
+            ov_check("attend_prefill_turbo3");
+        }
+        // One block per (group, grouped column): kv_heads * cols == c * heads blocks,
+        // which is the same flat index the softmax and the GEMM's columns use.
+        ov_finish<<<dim3(unsigned(cols) * unsigned(kv_heads)), dim3(256), 0, s>>>(
+            og, sum, output, dim, heads, per, int(cols), first);
+        ov_check("attend_prefill_turbo3");
+    }
+}
+
+void attend_split_k_decode(const float* query, const int8_t* k_codes,
+                           const uint16_t* k_scales, const uint8_t* v_blocks,
+                           float* output, int dim, int heads, int kv_heads,
+                           int64_t pos, int tokens, bool whole, float scale,
+                           void* stream, bool q8_values, float* score,
+                           int chunk, int score_stride,
+                           const long long* at, int max_keys) {
+#if !defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
+    if (q8_values) { std::fprintf(stderr, "Q8 values require a diagnostic build\n"); std::abort(); }
+#endif
+    if (!query || !k_codes || !k_scales || !v_blocks || !output || !score || tokens <= 0 ||
+        heads <= 0 || kv_heads <= 0 || dim != 256 || heads % kv_heads != 0 ||
+        heads / kv_heads < 1 || heads / kv_heads > kHeadsPerKvMax || score_stride < kRecord ||
+        (!at && pos < 0) || (at && max_keys <= 0) ||
+        (!at && max_keys > 0 && int64_t(pos) + tokens > int64_t(max_keys))) {
+        std::fprintf(stderr, "herd::turbo3::attend_split_k_decode: unsupported shape or invalid arguments\n");
+        std::abort();
+    }
+    ov_launch_split(query, k_codes, k_scales, v_blocks, output, heads, kv_heads, pos, tokens,
+                    whole, scale, stream, q8_values, score, score_stride, at, max_keys, chunk, 0);
+    ov_check("attend_split_k_decode");
+}
+
+void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
+                        int kv_heads, float scale, void* stream) {
+    if (seqs.n < 1 || seqs.n > Turbo3Seqs::kMax || heads <= 0 || kv_heads <= 0 ||
+        dim != 256 || heads % kv_heads != 0 || heads / kv_heads < 1 ||
+        heads / kv_heads > kHeadsPerKvMax) {
+        std::fprintf(stderr, "herd::turbo3::attend_seqs_turbo3: unsupported shape or invalid arguments\n");
+        std::abort();
+    }
+    // One launch pair for the whole batch: blockIdx.z is the sequence, so two
+    // sequences cost the launches one does and the host submits nothing per row.
+    // A row that is absent or empty of tokens is skipped here and by the early
+    // return inside both kernels.
+    // Short contexts take the single-sequence fast path once per row: its score
+    // kernel reduces with two shuffles (D6), its value stage reads each 128-value
+    // block once and folds the inverse rotation into a plain-sum merge (D7), and it
+    // keeps the split kernel's per-eight-key block barriers out of the step.
+    //
+    // The 4096-key ceiling stays, and it is load-bearing twice over.  D11 measured the
+    // *widened* fast pipeline at 0.830 against the split kernel's 0.9328.  Then a
+    // batched step whose rows pass the ceiling would reach ov_fused_turbo3 through
+    // ov_launch_split, and a 512-token dual BGEN run measured there ended with the
+    // engine closing stdout after 190 tokens a slot (0.61 combined against none 83.11),
+    // so the batch keeps its own verified shape until someone measures that door open.
+    // The fused kernel's own 65k single-stream evidence is independent of this gate:
+    // that path never enters attend_seqs_turbo3.
+    bool fast = seqs.n > 0;
+    for (int r = 0; r < seqs.n && fast; ++r) {
+        const Turbo3SeqsRow& row = seqs.row[r];
+        if (row.tokens <= 0 || row.keys <= 0) continue;
+        if (row.keys > 4096 || row.score_stride <= 0 || row.at == nullptr) fast = false;
+    }
+    if (fast) {
+        for (int r = 0; r < seqs.n; ++r) {
+            const Turbo3SeqsRow& row = seqs.row[r];
+            if (row.tokens <= 0 || row.keys <= 0) continue;
+            // pos is the fallback only: every row here carries a device position.
+            ov_launch_split(row.q, row.k_codes, row.k_scales, row.v_blocks, row.out, heads,
+                            kv_heads, int64_t(row.keys) - int64_t(row.tokens), row.tokens, false,
+                            scale, stream, false, row.score, row.score_stride, row.at, row.keys,
+                            0, 0);
+        }
+        return;
+    }
+    int max_splits = 1, max_tokens = 1;
+    for (int r = 0; r < seqs.n; ++r) {
+        const Turbo3SeqsRow& row = seqs.row[r];
+        if (!row.q || !row.out || !row.k_codes || !row.k_scales || !row.v_blocks ||
+            row.tokens <= 0 || row.keys <= 0) {
+            continue;   // an empty row of the batch is not an error
+        }
+        // A row needs its own record block: the split states of one sequence are
+        // private to it, and inventing a shared block would silently mix them.
+        if (!row.score) {
+            std::fprintf(stderr, "herd::turbo3::attend_seqs_turbo3: row %d needs its score records\n", r);
+            std::abort();
+        }
+        const int splits = ov_splits_for(row.keys);
+        if (splits > max_splits) max_splits = splits;
+        if (row.tokens > max_tokens) max_tokens = row.tokens;
+    }
+    hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    ov_split_seqs<<<dim3(unsigned(max_splits), unsigned(kv_heads) * unsigned(max_tokens),
+                         unsigned(seqs.n)), dim3(256), 0, s>>>(seqs, heads, kv_heads, scale);
+    ov_check("attend_seqs_turbo3");
+    ov_merge_seqs<<<dim3(unsigned(heads), unsigned(max_tokens), unsigned(seqs.n)),
+                    dim3(256), 0, s>>>(seqs, heads);
+    ov_check("attend_seqs_turbo3");
+}
+
+}  // namespace herd::turbo3
