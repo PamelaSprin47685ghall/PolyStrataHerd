@@ -863,6 +863,48 @@ ROWS=4 + EVERY=3 → [draft-stage] prefix=506 forward=17.001 ...
 - **提高 q 到 0.8+**：`Σq^i` 从 2.93 → 4.5 token/轮即可让 38.3 ms/轮 变成 8.5 ms/token（1.4× none）。这是唯一还能翻盘的杠杆，而它取决于草稿模型与 Sage 的对齐程度，不是本仓库的代码。
 - 若目标是「叠加更快」（turboquant + dflash2），turbo 在 512 token 上只值 +2.7%（1.027×），而 dflash2 要付 −8%，**叠加后仍是 −6%**：两者不可叠加成净收益。
 
+### 窗口参数的公平性已核
+
+`none --window 8`（默认）在 p1 上是 **84.2 tok/s，drafts accepted 74/144**，与 `--window 4` 的 84.1 / 74/144 **完全相同**：上游 copy drafter 在 `match < kCopyMatch` 时自己就把窗口限到 `min(most, 4)`，所以 `--window 4` 不削弱基线，本轮全部对照公平。
+
+### 复现清单（一次不落地照做即可）
+
+```sh
+# 1. 编码 prompt（decode(encode)==s 已验证）
+python3 -c "import importlib.util,sys; s=importlib.util.spec_from_file_location('st','third_party/upstream/terminal/tools/strata_tokenizer.py'); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); t=m.Tokenizer.from_dir('runtime/sage-a1p5/tokenizer'); open('/tmp/dfq/p1.ids','w').write('\n'.join(map(str,t.encode(open('/tmp/dfq/p1.txt').read())))+'\n')"
+# 2. 生成 stdin
+printf 'GEN 512 %s\nQUIT\n' "$(paste -sd, /tmp/dfq/p1.ids)" > /tmp/dfq/p1.gen
+# 3. 每次运行前必须清卡（残留进程占 15.29 GiB 会让下一次在加载期 OOM）
+pkill -TERM -f strata-poly; sleep 3; pkill -KILL -f strata-poly; sleep 2
+cat /sys/class/drm/card1/device/mem_info_vram_used   # 必须回到 ~82649088
+# 4. 运行
+sudo -n -u kunweiz env ROCM_PATH=/opt/rocm/core-10.2 LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib \
+  HIP_VISIBLE_DEVICES=0 HERD_MODULES=dflash2 \
+  HERD_DFLASH2_CHECKPOINT=/home/kunweiz/models/dflash2-qwen36-35b-a3b/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf \
+  HERD_DFLASH2_ROWS=4 HERD_DFLASH2_FORCE_T=4 HERD_DFLASH2_EVERY=3 HERD_DFLASH2_FIRST_ARGMAX=1 \
+  HERD_DFLASH2_WARMUP_ROUNDS=0 HERD_DFLASH2_PROFILE=1 \
+  build-dflash2/upstream/strata-poly --model /home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf \
+  --serve --batch 0 --no-graphs --max-context 4096 --kv q8_0 --vram-reserve-mib 512 \
+  --expert-gpu-reserve-mib 0 --window 4 < /tmp/dfq/p1.gen > /tmp/dfq/d.out 2> /tmp/dfq/d.log
+grep -E 'generated in|dflash2\] time|draft-stage' /tmp/dfq/d.log
+```
+
+`--vram-reserve-mib 512 --expert-gpu-reserve-mib 0` 是本机让 10240/10240 专家全驻留的唯一组合；不传后一个参数会留在 512 MiB 并少 46 个专家槽，那会让每轮多付 15 ms 的专家重载（历史误诊的根源）。
+`ninja -C build-dflash2 strata-poly` 若要重编：**用同步 bash 调用**，后台化会被 290 s 上限杀掉；HIP TU 单块最慢 197 s，改 `forward_gpu.cpp` 一件就要 ~200 s + 链接。
+
+### O(ctx) 的直接斜率（同一 prompt，两个生成长度）
+
+| 生成长度 | ctx | none | dflash2 | 比 | `layers` | dflash2 命中 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 126 | **88.7** | **77.8** | 0.877 | 8.172 ms | 81/141 = 57% |
+| 512 | 508 | **84.1** | **76.4** | 0.908 | 16.379 ms | 336/525 = 64% |
+
+斜率 `(16.379 − 8.172) / (508 − 126) = 0.0215 ms/行`，与 ctx 严格线性，而 `context` 投影恒为 0.54–0.65 ms（只算新增行）。
+⇒ **draft 的成本 = 固定 ~7 ms（6 层 × 每层 ~30 次 launch）+ 0.0215 ms × ctx**，与 rows、与草稿条数无关。
+
+短输出反而更不利：none 在 128 token 上 copy 命中 72%（长输出 51%），所以 dflash2 在 128 token 只有 0.877。
+**因此「短上下文是 DFlash2 的价值区间」也不成立** —— 真正决定胜负的是 none 的 copy 命中率，而 Sage 在本机任何 prompt 长度下都给到 51–72%。
+
 
 
 
