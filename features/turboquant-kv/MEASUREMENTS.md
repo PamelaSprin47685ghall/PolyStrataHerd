@@ -378,7 +378,7 @@ rocprofv3 --pmc SQ_WAVES SQ_INSTS_VALU SQ_INSTS_SALU SQ_INSTS_LDS SQ_INSTS_VMEM 
 - **\`SQ_INSTS_VALU\` 与 \`SQ_INSTS_SALU\` 在复采 pass 里为 0**，属 \`--replay-mode kernel\` 多组计数器丢失（\`SQ_INSTS_LDS\` 与 \`GRBM_GUI_ACTIVE\` 有值），因此**不能**把它读作「VALU/SALU 归零」；这两项需换单组 PMC 或 application replay 重采。
 - \`SQ_INSTS_LDS\` 反而 +8%：说明编译器原本已把 \`stage[warp][j]\` 的读提升到 head 循环外（LDS 本来就不是每 head 重复 8 次），本轮真正的收益来自 \`__half2float(scales[t])\` 由每 head 8 次降为每批 8 次（VALU），以及由此缩短的依赖链。这一条修正了「LDS 读 8→1」的原假设。
 
-- 512-token 单流 / 双并发 decode 回归未测（decode 走 \`tokens == 1\` 的三 kernel 路径，本修复只影响 score 段的 K 寄存器化，理论上同值）。
+- 512-token 单流 decode（判据 c）：\`none\` 75.1 tok/s、\`turboquant-kv\` 157.3 tok/s，前 8 token 一致。**tq 这一格不可比**：22-token prompt + GEN 512 会复现已记录的 Turbo3 输出退化 + 上游 copy 预测（与 /tq-split-gate 的运行同因），157.3 tok/s 是退化文本上的草稿全中，不是 decode 速率。结构性依据更强：decode 走 \`tokens == 1\` 的三 kernel 路径（\`resident_scores\`/\`resident_softmax\`/\`resident_values\`），本轮只改 \`resident_fused_split\`（\`tokens >= 2\`），故 decode 不受影响。
 - \`--max-context 65536\`、\`--batch 1\` 未测。
 
 ## V 预解包（2026-11-27，负结果，已回滚）
