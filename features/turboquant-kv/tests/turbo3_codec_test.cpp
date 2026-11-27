@@ -30,9 +30,9 @@ void copy_from(void *d, const void *s, size_t n) { check(hipMemcpy(d,s,n,hipMemc
 
 void run_format_cases() {
     // Probe both sides of every Atomic threshold, and equality in the oracle.
-    constexpr int threshold_rows=7*2, code_rows=8*8, rows=threshold_rows+code_rows;
+    constexpr int threshold_rows=15*2, code_rows=16*16, rows=threshold_rows+code_rows;
     std::vector<float> input(rows*128), gathered(128);
-    for (int i=0;i<7;++i) {
+    for (int i=0;i<15;++i) {
         const float boundary=turbo3_reference::midpoints[i];
         require(turbo3_reference::index(std::nextafter(boundary, -INFINITY))==i,
                 "threshold lower side");
@@ -47,8 +47,8 @@ void run_format_cases() {
     }
     // Each of the eight indices in every high-plane bit position.
     // Use one target coordinate per unit vector.
-    for (int code=0;code<8;++code) for (int slot=0;slot<8;++slot) {
-        float *x=input.data()+(threshold_rows+code*8+slot)*128;
+    for (int code=0;code<16;++code) for (int slot=0;slot<16;++slot) {
+        float *x=input.data()+(threshold_rows+code*16+slot)*128;
         const float c=turbo3_reference::centroids[code];
         const float rest=std::sqrt((1.0f-c*c)/127.0f);
         std::fill(x,x+128,rest);
@@ -62,18 +62,17 @@ void run_format_cases() {
     herd::turbo3::store(din.p,cache.p,128,0,rows,nullptr,0,nullptr);
     check(hipDeviceSynchronize(),"format store synchronize");
     copy_from(actual.data(),cache.p,actual.size());
-    for (int i=0;i<7;++i) for (int side=0;side<2;++side) {
+    for (int i=0;i<15;++i) for (int side=0;side<2;++side) {
         const uint8_t *b=actual.data()+(2*i+side)*turbo3_reference::bytes;
-        const int index=(b[2]&3) | ((b[34]&1)<<2);
+        const int index=b[2]&15;
         require(index==i+side,"GPU threshold selection");
     }
-    for (int code=0;code<8;++code) for (int slot=0;slot<8;++slot) {
-        const uint8_t *b=actual.data()+(threshold_rows+code*8+slot)*turbo3_reference::bytes;
-        const int index=((b[2+slot/4]>>(2*(slot%4)))&3) |
-                        (((b[34+slot/8]>>(slot%8))&1)<<2);
+    for (int code=0;code<16;++code) for (int slot=0;slot<16;++slot) {
+        const uint8_t *b=actual.data()+(threshold_rows+code*16+slot)*turbo3_reference::bytes;
+        const int index=(b[2+slot/2]>>((slot%2)*4))&15;
         require(index==code,"Turbo3 bit-plane packing");
     }
-    const int row=threshold_rows+7*8+7;
+    const int row=threshold_rows+15*16+15;
     const uint8_t *block=actual.data()+row*turbo3_reference::bytes;
     uint8_t reference[turbo3_reference::bytes];
     turbo3_reference::encode(input.data()+row*128,reference);
@@ -84,16 +83,15 @@ void run_format_cases() {
     std::fill(reference,reference+turbo3_reference::bytes,0);
     reference[0]=0; reference[1]=0x3c; // FP16 1.0
     for (int i=0;i<128;++i) {
-        const int code=(i+i/8)%8;
-        reference[2+i/4] |= uint8_t((code&3)<<(2*(i%4)));
-        reference[34+i/8] |= uint8_t((code>>2)<<(i%8));
+        const int code=(i+i/8)%16;
+        reference[2+i/2] |= uint8_t((code&15)<<((i%2)*4));
     }
     copy_to(cache.p,reference,sizeof reference);
     herd::turbo3::gather(cache.p,dout.p,128,0,1,nullptr);
     check(hipDeviceSynchronize(),"format gather synchronize");
     copy_from(gathered.data(),dout.p,128*sizeof(float));
     float decoded[128];
-    for (int i=0;i<128;++i) decoded[i]=turbo3_reference::centroids[(i+i/8)%8];
+    for (int i=0;i<128;++i) decoded[i]=turbo3_reference::centroids[(i+i/8)%16];
     turbo3_reference::wht(decoded,true);
     for (int i=0;i<128;++i)
         require(std::fabs(gathered[i]-decoded[i])<2e-5f,"all-code gather");

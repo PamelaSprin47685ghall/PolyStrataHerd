@@ -7,14 +7,18 @@
 
 namespace turbo3_reference {
 constexpr int values = 128;
-constexpr int bytes = 50;
-constexpr float centroids[8] = {
-    -0.190207f, -0.118786f, -0.066822f, -0.021663f,
-     0.021663f,  0.066822f,  0.118786f,  0.190207f
+constexpr int bytes = 66;
+constexpr float centroids[16] = {
+    -0.236085253f, -0.176638749f, -0.136559678f, -0.104832337f,
+    -0.077886394f, -0.053665824f, -0.031243261f, -0.010162168f,
+     0.010470113f,  0.031551077f,  0.053827894f,  0.078026885f,
+     0.105005797f,  0.136559678f,  0.176638749f,  0.236085253f
 };
-constexpr float midpoints[7] = {
-    -0.154496f, -0.092804f, -0.044243f, 0.000000f,
-     0.044243f,  0.092804f,  0.154496f
+constexpr float midpoints[15] = {
+    -0.206362001f, -0.156599214f, -0.120696007f, -0.091359366f,
+    -0.065776109f, -0.042454542f, -0.020702715f,  0.000153972f,
+     0.021010595f,  0.042689485f,  0.065927390f,  0.091516341f,
+     0.120782738f,  0.156599214f,  0.206362001f
 };
 constexpr float s1[128] = {
  -1,1,1,-1,-1,1,-1,1,-1,-1,1,1,1,1,1,1,1,-1,1,-1,1,-1,-1,1,1,1,-1,1,1,-1,-1,-1,
@@ -72,8 +76,8 @@ inline void decode_key(const uint8_t* src, float* dst, int width) {
     }
 }
 inline int index(float x) {
-    for (int i=0;i<7;++i) if (x<midpoints[i]) return i;
-    return 7;
+    for (int i=0;i<15;++i) if (x<midpoints[i]) return i;
+    return 15;
 }
 inline void encode(const float *src, uint8_t *dst) {
     float x[values], sum=0;
@@ -85,8 +89,7 @@ inline void encode(const float *src, uint8_t *dst) {
     float recon=0;
     for (int i=0;i<values;++i) {
         int q=index(x[i]);
-        dst[2+i/4] |= static_cast<uint8_t>((q&3)<<((i%4)*2));
-        dst[34+i/8] |= static_cast<uint8_t>((q>>2)<<(i%8));
+        dst[2+i/2] |= static_cast<uint8_t>((q&15)<<((i%2)*4));
         recon+=centroids[q]*centroids[q];
     }
     recon=std::sqrt(recon);
@@ -96,8 +99,7 @@ inline void encode(const float *src, uint8_t *dst) {
 inline void decode(const uint8_t *src, float *dst) {
     const float norm=from_half(static_cast<uint16_t>(src[0] | (src[1]<<8)));
     for (int i=0;i<values;++i) {
-        int q=((src[2+i/4]>>((i%4)*2))&3) |
-              (((src[34+i/8]>>(i%8))&1)<<2);
+        int q=(src[2+i/2]>>((i%2)*4))&15;
         dst[i]=centroids[q]*norm;
     }
     wht(dst,true);

@@ -20,9 +20,11 @@ __device__ __constant__ unsigned sign2[4] = {
     0x16ACEE90u, 0x3F628FDCu, 0xB7A5357Au, 0xBEA56562u
 };
 // Atomic Engine fa190d7 Turbo3 centroid table.
-__device__ __constant__ float centroids[8] = {
-    -0.190207f, -0.118786f, -0.066822f, -0.021663f,
-     0.021663f,  0.066822f,  0.118786f,  0.190207f
+__device__ __constant__ float centroids[16] = {
+    -0.236085253f, -0.176638749f, -0.136559678f, -0.104832337f,
+    -0.077886394f, -0.053665824f, -0.031243261f, -0.010162168f,
+     0.010470113f,  0.031551077f,  0.053827894f,  0.078026885f,
+     0.105005797f,  0.136559678f,  0.176638749f,  0.236085253f
 };
 
 __device__ __forceinline__ float signed_value(float x, const unsigned* signs, int i) {
@@ -32,8 +34,7 @@ __device__ __forceinline__ float signed_value(float x, const unsigned* signs, in
 __device__ __forceinline__ float unpack(const unsigned char* block, int i) {
     // Every block starts on a two-byte boundary, even for successive rows.
     const float norm = __half2float(*reinterpret_cast<const __half*>(block));
-    const unsigned index = ((block[2 + i / 4] >> (2 * (i % 4))) & 3u) |
-                           (((block[34 + i / 8] >> (i % 8)) & 1u) << 2);
+    const unsigned index = (block[2 + i / 2] >> (4 * (i % 2))) & 15u;
     return norm * centroids[index];
 }
 
@@ -144,7 +145,7 @@ __global__ void resident_values(const unsigned char* values, const float* score,
                 const __half* scales = reinterpret_cast<const __half*>(vr + width) + int64_t(kh) * 8;
                 x = float(codes[group * 128 + d]) * __half2float(scales[group * 4 + d / 32]);
             } else {
-                const unsigned char* block = values + (k * kv_heads + kh) * 100 + group * 50;
+                const unsigned char* block = values + (k * kv_heads + kh) * 132 + group * 66;
                 x = unpack(block, d);
             }
             sums[j] += weights[k] * x;
@@ -259,8 +260,8 @@ __global__ void resident_fused_split(const float* query, const unsigned char* ke
         // barrier below publishes both the weights and the decoded rows, so
         // the batch still costs four barriers.
         for (int i = 0; i < 8 && base + i < end; ++i) {
-            const unsigned char* block = values + ((base + i) * kv_heads + kh) * 100;
-            stage[i][tid] = unpack(block + (tid / 128) * 50, tid & 127);
+            const unsigned char* block = values + ((base + i) * kv_heads + kh) * 132;
+            stage[i][tid] = unpack(block + (tid / 128) * 66, tid & 127);
         }
         __syncthreads();
         for (int h = 0; h < hpb; ++h) acc[h] *= old_weight[h];
@@ -350,7 +351,7 @@ __global__ void attention_chunk_kernel(const float* query, const unsigned char* 
     float running_max = first ? -INFINITY : ml[state * 2];
     float denominator = first ? 0.0f : ml[state * 2 + 1];
     for (int64_t key = 0; key < visible; ++key) {
-        const int64_t block_base = (key * kv_heads + kv_head) * groups * 50;
+        const int64_t block_base = (key * kv_heads + kv_head) * groups * 66;
         const int64_t width = int64_t(kv_heads) * dim;
         const unsigned char* key_row = keys + key * (width + width / 16);
         const int8_t* codes = reinterpret_cast<const int8_t*>(key_row) + int64_t(kv_head) * dim;
@@ -381,7 +382,7 @@ __global__ void attention_chunk_kernel(const float* query, const unsigned char* 
                 const __half* value_scales = reinterpret_cast<const __half*>(value_row + width) + int64_t(kv_head) * (dim / 32);
                 value = float(value_codes[j]) * __half2float(value_scales[j / 32]);
             } else {
-                value = unpack(values + block_base + g * 50, lane);
+                value = unpack(values + block_base + g * 66, lane);
             }
             acc[j] = acc[j] * old_weight + value * new_weight;
         }

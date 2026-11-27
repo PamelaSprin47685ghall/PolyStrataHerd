@@ -155,6 +155,14 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 - Teacher-forced 9 样本 logits：Turbo3 V vs `none` mean KL **0.00591**、max 0.02644、top-1 **8/9**（0.95 阈值不过）；Q8 V vs `none` **KL 0、top-1 9/9 逐位相同**。
 - 结论：**Turbo3 V 是唯一误差源**，K（Q8_0）与 kernel 路径零贡献；单步误差小但贪心级联成周期退化。`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES` 已改为 `none`；省约 0.85 GiB KV 需显式 `HERD_MODULES=turboquant-kv` 并接受质量风险。明细见 `features/turboquant-kv/MEASUREMENTS.md`。
 
+### V 位宽 3→4 bit（2026-11-27，Turbo3 质量修复）
+
+- `Block` 50 → **66 B/128 dim**（2 B fp16 norm + 64 B 4-bit 索引），256-dim 头 100 → 132 B，K 仍 Q8_0。16 级 Lloyd-Max 码本（SQNR 20.18 dB，比 3-bit 的 14.62 dB 高 5.57 dB）；WHT/符号表/attention 乘加顺序未改。
+- Teacher-forced 9 样本：mean KL 0.00426（3-bit 0.00591）、max 0.01234（0.02644）、top-1 **9/9**（8/9）⇒ PASS。
+- 512-token 贪心：uniq 155、最优周期 9、匹配率 **0.060**、最长连续 8（3-bit 为 1.000 / 457）⇒ **period-55 完全周期退化已消除**；仍与 `none` 第 4 token 分叉（单步误差，不再级联）。
+- 性能：7221-token prefill 2.492×（3-bit 2.495×，+32% V 解码量无额外代价）、单流 512 decode 0.927（3-bit 0.930）。`ctest -R turbo3` 2/2 PASS；md5 `cd727c85ce5183702efd8e03efc0d60d`。
+- `scripts/serve-sage-a1p5.sh` 默认仍为 `none`：4-bit 是质量修复，但生产默认值的切换需先补双并发 512 与满 262144 实测。
+
 ### 262144 生产配置
 
 `runtime/sage-a1p5/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`。

@@ -4,7 +4,7 @@
 
 namespace herd::turbo3 {
 
-// Device buffers contain rows of width floats and width/128 50-byte blocks.
+// Device buffers contain rows of width floats and width/128 66-byte blocks.
 // at, when non-null, is a device pointer to the first destination position.
 // ring wraps store positions only; gather reads consecutive physical positions.
 // Calls enqueue on the supplied HIP stream and abort on invalid host arguments

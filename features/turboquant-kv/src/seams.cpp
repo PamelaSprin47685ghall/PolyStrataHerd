@@ -52,7 +52,7 @@ bool diag_q8() {
 #endif
 }
 bool value_q8(const Qwen35*, const Block&) { return diag_q8(); }
-size_t value_row_size(const Qwen35* e, bool q8) { return q8 ? key_row_size(e) : size_t(e->n_kv_) * size_t(e->head_dim_) / 128 * 50; }
+size_t value_row_size(const Qwen35* e, bool q8) { return q8 ? key_row_size(e) : size_t(e->n_kv_) * size_t(e->head_dim_) / 128 * 66; }
 void store_value(const float* input, void* cache, int width, int64_t pos, int n,
                  const long long* at, void* stream, bool q8) {
     if (q8) herd::turbo3::store_key(input, cache, width, pos, n, at, 0, stream);

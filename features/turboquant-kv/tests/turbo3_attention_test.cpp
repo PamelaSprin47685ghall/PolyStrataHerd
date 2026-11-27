@@ -75,9 +75,8 @@ void run_case(int heads, int kv_heads, int tokens, int pos, int max_keys,
         std::fill(b,b+turbo3_reference::bytes,0);
         b[0]=0; b[1]=0x3c; // FP16 norm = 1
         for (int i=0;i<128;++i) {
-            const int code=(i+i/8)%8;
-            b[2+i/4] |= static_cast<unsigned char>((code&3)<<(2*(i%4)));
-            b[34+i/8] |= static_cast<unsigned char>((code>>2)<<(i%8));
+            const int code=(i+i/8)%16;
+            b[2+i/2] |= static_cast<unsigned char>((code&15)<<((i%2)*4));
             decoded_v[i]=turbo3_reference::centroids[code];
         }
         turbo3_reference::wht(decoded_v.data(),true);

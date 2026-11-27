@@ -310,6 +310,52 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 - 机制：prefill 的 grid 第三维 `count = chunk`（每次 4 token）提供并行度；decode 时 `count = 1`，grid 只剩 `dim3(splits≈2–3, kv_heads=2, 1) = 4–6 个 block`，旧 kernel 是 `dim3(splits, heads=16, 1) = 32–48 个 block`。归并后每 block 内 8 个 query head 串行复用一份 V 行，用串行度换掉了并行度。
 - 因此**生产形态（`--batch 2`，以 decode 为主）用新 kernel 是净损失**。
 
+## V 位宽 3→4 bit（2026-11-27）
+
+### 格式
+
+- `Block` 由 `__half norm`（2 B）+ `qs[32]+qh[16]`（48 B，3-bit）改为 `__half norm` + `qs[64]`（64 B，每字节 2 个 4-bit 索引，低半字节在前）= **66 B/128 dim**；`static_assert(sizeof(Block)==66)`。256-dim 头 100 → **132 B**；K 仍为 Q8_0 行（544 B/行为 32 dim），未改。
+- 码本：16 级 Lloyd-Max（4001 点网格、60 轮、单位方差高斯、sigma=1/sqrt(128) 尺度），MSE 0.00959222 / SQNR 20.18 dB；3-bit 现有表为 MSE 0.03454922 / 14.62 dB（已达 8 级理论极限），即 **+5.57 dB**。
+- `nearest` 二分由 7 个中点扩到 15 个；encode 的打包由 `qs[32] 4×2-bit + qh[16] 8×1-bit` 改为 `qs[64] 2×4-bit`；decode 索引读取同步改。WHT、符号表、norm 校正、attention kernel 的乘加顺序均未改。
+- 行大小记账：`seams.cpp` 的 `value_row_size` 由 `/128*50` 改为 `/128*66`；`attention.hip` 的全部 V 行偏移 100→132、50→66（`resident_values`、`resident_fused_split`、`resident_fused_merge` 三处）。
+
+### 质量验收（`--batch 2 --max-context 262144 --kv q8_0 --vram-reserve-mib 1024`）
+
+Teacher-forced 9 样本（22-token 真实 prompt + 8 decode token，vocab 248320）：
+
+| 配置 | mean KL | max KL | top-1 | 判定 |
+|---|---:|---:|---:|---|
+| 3-bit V（改前） | 0.00591 | 0.02644 | 8/9 | FAIL（0.95 门槛） |
+| **4-bit V** | **0.00426** | **0.01234** | **9/9** | **PASS** |
+
+512-token 贪心（同一 prompt，temperature=0）：
+
+| 配置 | 与 `none` 首个分叉 | uniq | 最优周期 | 匹配率 | 最长连续匹配 |
+|---|---:|---:|---:|---:|---:|
+| `none` | — | 136 | 91 | 0.088 | 29 |
+| 3-bit V | 第 23 token | 47 | 55 | **1.000** | **457** |
+| **4-bit V** | 第 4 token | 155 | 9 | **0.060** | **8** |
+
+- 3-bit 的 period-55 完全周期退化**已消除**（匹配率 1.000 → 0.060，最长 457 → 8）。
+- 4-bit 仍有数值偏差：与 `none` 第 4 token 分叉（比 3-bit 的第 23 更早），但不再级联成周期。属贪心对单步误差的正常敏感，不是质量崩塌。
+
+### 性能
+
+| 场景 | `none` | 4-bit V | 比值 | 3-bit V 参照 |
+|---|---:|---:|---:|---:|
+| 7221-token prefill | 4812 ms / 1500.7 tok/s | 11993 ms / 602.1 tok/s | 2.492× | 2.495× |
+| 单流 GEN 512 decode | 74.0 tok/s | 68.6 tok/s | 0.927 | 0.930（分流后） |
+
+- prefill 比值与 3-bit 相同（2.492 vs 2.495），**4-bit 的 +32% V 解码量在 prefill 里无额外代价**；7221-token 前 8 token 与 `none` 逐位一致。
+- 显存：V 部分 250 → 330 MiB/序列（262144 × 10 层 × 100/132 B）；仍远低于 Q8 V 的 1360 MiB。
+- 单测 `ctest -R turbo3`：**2/2 PASS**（含 `max_keys=1026` 走归并、`tokens=1` 走三 kernel 的用例）。二进制 `build-turbo/upstream/strata-poly` md5 `cd727c85ce5183702efd8e03efc0d60d`，23,747,968 B。
+
+### 未测
+
+- 双并发各 512 的 4-bit 对照（单流 0.927 已测）。
+- 满 262144 填充；2047+ 前缀的退化起点。
+- 5-bit（32 级，82 B/128 dim，理论 +10.41 dB）未实现——4-bit 已达 top-1 9/9，无必要。
+
 ## Turbo3 V 长序列退化定位（2026-11-27）
 
 同一 prompt（`/tmp/tqbench/long_ids.json` 前 22 token）、`GEN 512`、`temperature=0`、`--batch 2 --max-context 262144 --kv q8_0 --vram-reserve-mib 1024`、`build-turbo/upstream/strata-poly` md5 `58cf5f2ecfbb8732b7b7cf226aad01e9`，三配置各一个独立进程、间隔 5 s：
