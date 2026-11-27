@@ -155,7 +155,18 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 - Teacher-forced 9 样本 logits：Turbo3 V vs `none` mean KL **0.00591**、max 0.02644、top-1 **8/9**（0.95 阈值不过）；Q8 V vs `none` **KL 0、top-1 9/9 逐位相同**。
 - 结论：**Turbo3 V 是唯一误差源**，K（Q8_0）与 kernel 路径零贡献；单步误差小但贪心级联成周期退化。`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES` 已改为 `none`；省约 0.85 GiB KV 需显式 `HERD_MODULES=turboquant-kv` 并接受质量风险。明细见 `features/turboquant-kv/MEASUREMENTS.md`。
 
-### V 位宽 3→4 bit（2026-11-27，Turbo3 质量修复）
+### 3-bit prefill 慢 2.5× 的归因（2026-11-27，双配置 kernel 账本）
+
+- 参数：7221-token 真实 prompt、`GEN 8`、`--max-context 32768 --batch 2 --kv q8_0 --vram-reserve-mib 1024`、`rocprofv3 --kernel-trace --stats`；两配置同二进制（3-bit，md5 `58cf5f2e`）、8 token 全同。
+- GPU 总：`none` 3.830 s / 22,960 dispatch；`turboquant-kv` 8.100 s / 24,066。
+- attention：`none` = `attn_softmax_block_kernel` 51.8 ms + `Cijk_Alik_Bljk_HSS` 510.9 ms + `Cijk_Ailk_Bljk_HSS` 264.6 ms = **827.3 ms**；`turboquant-kv` = `resident_fused_split` 5,026.4 ms + `resident_fused_merge` 83.5 ms = **5,109.9 ms**。
+- 非 attention 的其余 kernel 逐一对应、差 <1%（如 `i8m_kernel<8,8>` 924.9 vs 930.1 ms，n 均为 2170）。GPU 总差 4.270 s vs attention 差 4.283 s ⇒ **100% 的额外时间在 attention**；dispatch 固定开销只占 ~3 ms。
+- 每 MAC：`none` 3.1 ps vs 3-bit 19.1 ps（**6.18×**）。机制：`none` 的 prefill 读 prepared fp16 K 并走 Tensile GEMM；3-bit 在同一内循环里做标量解包（int8→float、3-bit 索引→查表→符号→norm）再 FMA。
+- `max_context` 耦合：32768 时 prefill 1.816×，262144 时 2.495–2.521×；差额来自 `score_` 缓冲 8 MiB vs 64 MiB 的缓存行为，不是 attention 计算量。做优化必须同时验证这两个档。
+- 优化候选（未实施）：(1) prefill 前把 V/K 预解包成 fp16 临时缓冲（每层 7221 token 7.4 MiB、262144 时 2.68 GiB 按层复用），attention 只读 fp16，理论可把 5.11 s 拉回接近 0.83 s；(2) `chunk_` 4→8/16（dispatch 与 shared 复用，受 `score_` 64→128 MiB 约束）；(3) 旧 per-head kernel 对照；(4) K/V 解包分 warp。
+- 明细与两份账本见 `features/turboquant-kv/MEASUREMENTS.md`「3-bit prefill 归因」。
+
+### V 位宽 3→4 bit（2026-11-27，Turbo3 质量修复；已按用户方向回退至 3-bit）
 
 - `Block` 50 → **66 B/128 dim**（2 B fp16 norm + 64 B 4-bit 索引），256-dim 头 100 → 132 B，K 仍 Q8_0。16 级 Lloyd-Max 码本（SQNR 20.18 dB，比 3-bit 的 14.62 dB 高 5.57 dB）；WHT/符号表/attention 乘加顺序未改。
 - Teacher-forced 9 样本：mean KL 0.00426（3-bit 0.00591）、max 0.01234（0.02644）、top-1 **9/9**（8/9）⇒ PASS。

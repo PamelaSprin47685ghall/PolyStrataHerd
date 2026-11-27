@@ -310,6 +310,73 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 - 机制：prefill 的 grid 第三维 `count = chunk`（每次 4 token）提供并行度；decode 时 `count = 1`，grid 只剩 `dim3(splits≈2–3, kv_heads=2, 1) = 4–6 个 block`，旧 kernel 是 `dim3(splits, heads=16, 1) = 32–48 个 block`。归并后每 block 内 8 个 query head 串行复用一份 V 行，用串行度换掉了并行度。
 - 因此**生产形态（`--batch 2`，以 decode 为主）用新 kernel 是净损失**。
 
+## 3-bit prefill 归因（2026-11-27，双配置 kernel 账本）
+
+按用户方向：**不改位宽，专攻 3-bit 的 prefill 性能**。4-bit 一节保留为历史；当前二进制已回退到 3-bit（`git checkout 9e86764 -- features/turboquant-kv/src features/turboquant-kv/tests`，ctest 2/2 PASS，md5 `58cf5f2ecfbb8732b7b7cf226aad01e9`，23,747,968 B）。
+
+### 参数
+
+7221-token 真实 prompt（`/tmp/tqbench/long_ids.json`）、`GEN 8`、`--max-context 32768 --batch 2 --kv q8_0 --vram-reserve-mib 1024`、`rocprofv3 --kernel-trace --stats`。两配置同 prompt、同二进制、间隔 3 s；8 个输出 token 完全相同（`32, 417, 39100, 314, 1906, 295, 13205, 1396`）。
+
+### 两份账本
+
+| | `none` | `turboquant-kv`（3-bit V） |
+|---|---:|---:|
+| GPU 总时间 | 3.830 s | 8.100 s |
+| dispatch 总数 | 22,960 | 24,066 |
+| attention 部分 | 827.3 ms | 5,109.9 ms |
+| 非 attention 部分 | 3.003 s | 2.991 s |
+
+attention 明细：
+
+| `none` | 时间 | n | `turboquant-kv` | 时间 | n |
+|---|---:|---:|---|---:|---:|
+| `attn_softmax_block_kernel` | 51.8 ms | 510 | `resident_fused_split` | 5,026.4 ms | 2,280 |
+| `Cijk_Alik_Bljk_HSS`（Tensile GEMM，QK） | 510.9 ms | 510 | `resident_fused_merge` | 83.5 ms | 2,280 |
+| `Cijk_Ailk_Bljk_HSS`（Tensile GEMM，PV） | 264.6 ms | 500 | — | — | — |
+| **合计** | **827.3 ms** | | **合计** | **5,109.9 ms** | |
+
+非 attention 的其余 kernel 逐一对应且差 <1%：`i8m_kernel<8,8>` 924.9 vs 930.1 ms（n=2170 两侧相同）、`gdn_state_reg_kernel<4>` 393.3 vs 394.8、`i8m_kernel<18,8>` 494.7 vs 495.1、`i8m_kernel<21,8>` 181.2 vs 181.7、`gemm_tile_kernel<32,64,4,4>` 67.2 vs 68.1。⇒ 测量噪声可忽略，差额全部在 attention。
+
+### 差额构成
+
+- GPU 总差：8.100 − 3.830 = **4.270 s**；attention 差：5,109.9 − 827.3 = **4.283 s**。两者吻合到 0.3%，即 **100% 的额外 GPU 时间来自 attention**（`resident_fused_split` 占 tq 总 GPU 的 62.1%）。
+- dispatch 差：24,066 − 22,960 = 1,106 次（attention 侧 4,560 vs 1,520）。按每次固定开销 ~3 µs 计约 3.3 ms，**不足以解释 4.28 s**；主因是每元素成本。
+
+### 每元素成本
+
+因果 attention 的乘加数：pair = 7221×7222/2 = 26.07 M，× kv_heads 2 × head_dim 256 × 2（K 与 V 各一次乘加）= **26.7 G MAC**，10 层 full attention 已含在 pair 的层数口径中按层重复（本表按每层独立计：26.07 M × 10 层 × 2 × 256 × 2 = 267 G MAC）。
+
+| | 时间 | 每 MAC |
+|---|---:|---:|
+| `none`（fp16 prepared K + Q8 V，Tensile/softmax 三 kernel） | 827.3 ms | 3.1 ps |
+| `turboquant-kv`（Q8_0 K + 3-bit V，每元素运行时解包） | 5,109.9 ms | 19.1 ps |
+| 倍数 | 6.18× | 6.18× |
+
+机制：`none` 的 prefill attention 读的是**已 prepared 的 fp16 K**（上游 `attn_softmax_block_kernel` + 两次 Tensile GEMM，硬件友好的矩阵乘），V 由 GEMM 直接处理；`turboquant-kv` 在同一内循环里对每个元素做 `int8→float`（K）与 `3-bit 索引→查表→乘符号→乘 norm`（V）的标量解包，再做 FMA。计算量相同，**指令数与字节效率差约 6×**。
+
+### 墙钟与 max_context 的耦合
+
+| `--max-context` | `none` prefill | `turboquant-kv` prefill | 比值 |
+|---|---:|---:|---:|
+| 32768（本轮） | 5,109 ms / 1413.5 tok/s | 9,278 ms / 778.3 tok/s | **1.816×** |
+| 262144（历史） | 4,791–4,813 ms / 1500–1507 tok/s | 12,076–12,113 ms / 596–598 tok/s | **2.495–2.521×** |
+
+⇒ 262144 与 32768 之间的 0.68× 差额不在 attention 计算量，而在 `score_` 缓冲尺寸（`chunk_ × n_head × max_context × 4 B`：16.8 M floats = 64 MiB vs 8 MiB）导致的缓存/带宽行为。**做 prefill 优化时必须在这一维上验证，不能只用 32768 的比值外推。**
+
+### 优化候选（按预期收益/风险，均未实施）
+
+1. **V/K 预解包 pass（最高预期收益）**：prefill 的每次 forward 前，把本层要用的 V（3-bit）与 K（Q8_0）解码成 fp16 临时缓冲（`n_cell × kv_heads × 256 × 2 B`：7221 token 时 7.4 MiB/层，262144 时 268 MiB/层 × 10 层 = 2.68 GiB，需按层复用单缓冲），attention 内循环只读 fp16。理论把 attention 从 5.11 s 拉回接近 `none` 的 0.83 s + 一次 unpack pass（按 267 G 元素 / 13.8 Tops ≈ 0.02 s 量级，上界远低于 4.28 s）。需改 `seams.cpp` 的 alloc 与 `attention.hip` 的 `attend` 入口，不改 KV 存储格式。
+2. **增大 `chunk_`（4→8/16）**：dispatch 2,280 → ~1,140/570，并扩大 shared 复用窗口；但本轮账本显示 dispatch 固定开销只占 ~3 ms，收益主要在缓存行为。约束：`score_ = chunk_ × n_head × max_context × 4 B`，262144 下 4→8 需 64 → 128 MiB，当前 VRAM 余量约 991 MiB，可行；须先确认 morph 的 `alloc_caches` 是否分配 `score_`。
+3. **prefill 用旧 per-head split kernel 的 A/B**：grid 大 8×，但 unpack 次数也多 8×，理论不优于 (1)；只作为 (1) 落地前的对照基线。
+4. **K 与 V 解包分到不同 warp/阶段**：减少 shared 争用，收益上限受 ALU 总量约束。
+
+### 未测
+
+- 上述四个候选均未实施、未测收益。
+- 262144 下的双配置账本（本轮为控制 rocprofv3 开销用 32768；两者的比值差已在上表列出，但 262144 的 kernel 分解未取）。
+- `--batch 1`、`--max-context 65536`。
+
 ## V 位宽 3→4 bit（2026-11-27）
 
 ### 格式

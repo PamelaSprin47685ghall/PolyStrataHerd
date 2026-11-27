@@ -22,30 +22,25 @@ __device__ __constant__ int8_t s2[128] = {
  1,-1,1,-1,-1,-1,-1,1,-1,1,-1,1,-1,-1,1,1,-1,1,-1,1,1,-1,1,-1,-1,-1,-1,1,-1,-1,1,-1,
  1,-1,1,1,1,-1,-1,1,-1,1,-1,1,1,-1,-1,1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,-1,-1,-1,1,-1
 };
-// 16-level Lloyd-Max for a unit-variance Gaussian source, scaled by
-// 1/sqrt(128) to match the post-WHT component variance.  Computed with a
-// 4001-point grid, 60 iterations (MSE 0.00959222, SQNR 20.18 dB).
-__device__ __constant__ float centroids[16] = {
-    -0.236085253f, -0.176638749f, -0.136559678f, -0.104832337f,
-    -0.077886394f, -0.053665824f, -0.031243261f, -0.010162168f,
-     0.010470113f,  0.031551077f,  0.053827894f,  0.078026885f,
-     0.105005797f,  0.136559678f,  0.176638749f,  0.236085253f
+// Atomic Engine fa190d7: Lloyd-Max centroids and decision boundaries.
+__device__ __constant__ float centroids[8] = {
+    -0.190207f, -0.118786f, -0.066822f, -0.021663f,
+     0.021663f,  0.066822f,  0.118786f,  0.190207f
 };
-__device__ __constant__ float midpoints[15] = {
-    -0.206362001f, -0.156599214f, -0.120696007f, -0.091359366f,
-    -0.065776109f, -0.042454542f, -0.020702715f,  0.000153972f,
-     0.021010595f,  0.042689485f,  0.065927390f,  0.091516341f,
-     0.120782738f,  0.156599214f,  0.206362001f
+__device__ __constant__ float midpoints[7] = {
+    -0.154496f, -0.092804f, -0.044243f, 0.000000f,
+     0.044243f,  0.092804f,  0.154496f
 };
 
 struct Block {
     __half norm;
-    uint8_t qs[64];   // two 4-bit indices per byte, low nibble first
+    uint8_t qs[32];
+    uint8_t qh[16];
 };
-static_assert(sizeof(Block) == 66, "Turbo4 block layout");
+static_assert(sizeof(Block) == 50, "Turbo3 block layout");
 
 __device__ int nearest(float x) {
-    int lo = 0, hi = 15;
+    int lo = 0, hi = 7;
     while (lo < hi) {
         const int mid = (lo + hi) / 2;
         if (x < midpoints[mid]) hi = mid;
@@ -99,9 +94,16 @@ __global__ void encode(const float* input, Block* cache, int width, int64_t pos,
     const int idx = nearest(v[lane] * (0.08838834764831845f * s2[lane]));
     indices[lane] = idx;
     __syncthreads();
-    if (lane < 64) {
-        const int i = 2*lane;
-        dst->qs[lane] = static_cast<uint8_t>((indices[i] & 15) | (indices[i+1] << 4));
+    if (lane < 32) {
+        const int i = 4*lane;
+        dst->qs[lane] = (indices[i] & 3) | ((indices[i+1] & 3) << 2) |
+                        ((indices[i+2] & 3) << 4) | ((indices[i+3] & 3) << 6);
+    }
+    if (lane < 16) {
+        const int i = 8*lane;
+        uint8_t high = 0;
+        for (int j = 0; j < 8; ++j) high |= (indices[i+j] >> 2) << j;
+        dst->qh[lane] = high;
     }
     if (lane == 0) {
         float sum = 0.0f;
@@ -144,7 +146,8 @@ __global__ void decode(const Block* cache, float* output, int width, int64_t fir
     if (row >= rows) return;
     const int group = item % groups;
     const Block* src = cache + (first + row) * groups + group;
-    const int idx = (src->qs[lane / 2] >> (4 * (lane % 2))) & 15;
+    const int idx = ((src->qs[lane/4] >> (2*(lane%4))) & 3) |
+                    (((src->qh[lane/8] >> (lane%8)) & 1) << 2);
     __shared__ float v[128];
     v[lane] = centroids[idx] * __half2float(src->norm) * s2[lane];
     __syncthreads();
