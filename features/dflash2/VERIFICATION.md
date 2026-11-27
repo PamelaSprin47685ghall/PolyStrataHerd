@@ -908,3 +908,68 @@ grep -E 'generated in|dflash2\] time|draft-stage' /tmp/dfq/d.log
 
 
 
+
+## 第十轮：真实编码 prompt（F# 二分搜索）——用户挑战的对照（2026-11-28）
+
+前一轮的"非重复 prompt"（首都列表、灯塔故事）被用户指为无效对照：它们是散文，输出仍有 50%+ 局部重复，是 copy drafter 的主场，而本部署的实际用途是编码。本轮改用真实编码任务重测。
+
+### 装置
+
+- 二进制 `build-dflash2/upstream/strata-poly` md5 **`9b0eac15851c4cb0562c21cbeb8edc14`**（同时含 turboquant D12 + dflash2）。
+- `--serve --batch 0 --no-graphs --max-context 4096 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0 --window 4`，10240/10240 专家全驻留，加载 11.8 s。
+- prompt（20 token，`codec.py` 编码，roundtrip 通过）：
+  `Write a binary search function in F# with proper type signatures, then explain how the recursion works.`
+- `GEN 512`，每次运行前 `pkill strata-poly` 并确认 VRAM 回到 82,649,088 B。
+- dflash2 开关：`ROWS=4 FORCE_T=4 FIRST_ARGMAX=1 WARMUP_ROUNDS=0 PROFILE=1`。
+
+### 结果（两轮独立，完全确定，无漂移）
+
+| 配置 | r1 | r2 | 均值 | 比值 vs none | copy drafter 命中 |
+|---|---:|---:|---:|---:|---:|
+| `none` | 76.3 | 76.4 | **76.35** | 1.000 | **21/66 = 31.8%** |
+| `turboquant-kv` | 78.1 | 78.3 | **78.20** | **1.024** | 41/82 = 50.0% |
+| `dflash2` | 72.8 | 74.0 | **73.40** | **0.961** | **330/543 = 60.8%** |
+| `turboquant-kv,dflash2` | 69.0 | — | 69.00 | 0.904 | 323/564 = 57.3% |
+
+### 本轮回答的三个问题
+
+1. **用户的挑战成立**：copy drafter 在真实编码输出上只命中 **31.8%**（散文 prompt 是 51–72%），dflash2 的草稿命中 **60.8%**，接近两倍。差距因此从散文口径的 0.877–0.908 收窄到 **0.961**。
+2. **但仍未翻盘**：dflash2 每轮 38.4 ms 产出 2.83 token（181 轮 / 512 token），而 none 是 13.1 ms/token。缺口来自每轮固定成本：`[draft-stage] forward=16.661 logits=2.835 selector_other=5.212 total=24.715 ms`，其中 `layers=16.388 ms` 是 6 层对 508 个已提交 key 的 O(ctx) attention（0.0215 ms/行），与 ROWS、与命中率都无关。
+3. **turboquant 在编码任务上同样稳定领先 2.4%**（78.20 vs 76.35），与 512 散文口径的 1.027 一致——融合 kernel 的收益与文本类型无关。叠加仍是负值（0.904），叠加损失全部来自 dflash2。
+
+### 精度：两个模块在这里性质完全不同
+
+| 配置 | uniq | 最优周期 / 最长连续 | 与 none 逐 token 相同 | 首个分叉 |
+|---|---:|---|---:|---:|
+| `none`（两次） | 212 | 34 / 7 | 512/512（自身可复现） | — |
+| `dflash2`（两次） | 212 | 34 / 7 | **512/512 逐位相同** | 无 |
+| `turboquant-kv`（两次） | 203 | 30 / 9 | 2/512 | **第 1 个 token** |
+| `turboquant-kv,dflash2` | 202 | 94 / 21 | 4/512 | 第 1 个 token |
+
+- **dflash2 是逐位无损的**：草稿只影响提交速度，最终 token 由 target 验证，512 token 与 `none` 完全一致（两轮均可复现）。
+- **turboquant-kv 从第 1 个 token 就与 `none` 分叉**：这是 3-bit V 量化的固有数值误差（第 23/88 token 分叉的历史记录是散文 prompt；编码 prompt 上误差一开始就足以改变 argmax）。统计上未见退化（uniq 203 vs 212、周期 30/9 vs 34/7 同阶），但**它不是无损的**——部署时若要逐位可复现性，必须用 `HERD_MODULES=none`。
+- 结论不得含糊：**turboquant 用可度量的 token 级差异换 2.4% 速度**；dflash2 无精度代价但慢 3.9%。
+
+### 完整输出（none，512 token 前段）
+
+```fsharp
+/// Performs a binary search on a sorted array.
+/// Returns the index of the target element if found, otherwise -1.
+let rec binarySearch (arr: int[]) (target: int) (low: int) (high: int) : int =
+    if low > high then
+        -1
+    else
+        let mid = low + (high - low) / 2
+        let midValue = arr.[mid]
+        if midValue = target then mid
+        elif target < midValue then binarySearch arr target low (mid - 1)
+        else binarySearch arr target (mid + 1) high
+```
+
+输出是真实、正确的 F# 实现（含整数溢出说明），不是退化重复。
+
+### 对 §4 裁决的修正
+
+- dflash2 的败因**不是**「Sage 输出总在重复、copy drafter 总有肉吃」——编码任务上 copy drafter 只吃 31.8%。败因是**草稿每轮的 O(ctx) attention 固定成本**，与命中率无关。这一条比上一轮的表述更准确，应替换。
+- turboquant 的 1.02–1.03× 在两个语域（散文、编码）上均可复现，是其最稳的交付。
+
