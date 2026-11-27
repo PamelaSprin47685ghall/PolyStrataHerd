@@ -324,7 +324,8 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 | 单流 GEN 512（引擎自报） | 74.1 / 74.0 tok/s | 152.9 / 151.5 tok/s | **2.06×** | ≈0.93 | **不可比，见下** |
 
 - 双并发：wall 13.48 s vs 14.50 s；每流 39.07/39.12 → 36.28/36.31 tok/s；双流 p50 26.98 → 27.27 ms；草稿接受 `69 of 133` → `59 of 135`，两侧同量级。
-- 单流 `turboquant-kv` 的 152.9 tok/s 与 `drafts accepted 408 of 414` 同时出现（`none` 为 `65 of 106`）。这不是 kernel 解码速率，而是草稿近乎全被接受后的等效吞吐；本二进制双并发的 tq 草稿接受是 `59 of 135`。因此单流这一格**不能当作分流判据，也未解释**：需单独查「单流 + `--batch 2` 下草稿核对为何接受 98.6%」。
+- 单流 `turboquant-kv` 的 152.9 tok/s 与 `drafts accepted 408 of 414` 同时出现（`none` 为 `65 of 106`）。**已定位**：tq 这一轮的 512 个输出 token 退化成完全周期序列——`uniq=47`（none 136）、`best_period=55`、该周期匹配率 `1.000`、最长连续匹配 457 步（none：period 30、匹配率 0.054、最长 4）。上游的重复/复制预测（`main.cpp:567` `repeats.propose`、`:583` `blocks = engine.drafts() && room && !(k == widest-1 && policy.lookup_rate(match) >= 0.9)`）在周期文本上几乎全中，于是草稿被直接采用。因此这一格测的是**输出退化 + 上游 copy 快速路径**，不是 kernel 解码速率，也不是分流的效果。
+- 该退化不是本次改动引入：分叉发生在第 23 个 token（`key_launch ≈ 45 < 512`），两点都走同一三-kernel 代码，K 归并与分流在该点都不执行。它属于 Turbo3 V 的 3-bit 质心量化在贪心解码上的质量缺陷，历史验收只比前 8 个 token，所以一直没暴露。**这是比分流更重要的待办：Turbo3 的 KL/top1 与长序列退化需独立评估。**
 - 512 token 全序列与 `none` 在第 23 个 token 分叉（前 22 一致）。该点 `key_launch ≈ 45 < 512`，两配置走同一三-kernel 代码，所以分叉属 Turbo3 V 的 3-bit 有损量化在贪心解码上的累积，与本次分流无关；历史验收口径只是前 8 token。
 - 未测：`tokens >= 2` 且 `count == 1` 的尾批（如 tokens=5、chunk=4）是否仍慢于三 kernel；满 262144。
 
