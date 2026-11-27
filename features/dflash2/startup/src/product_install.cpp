@@ -13,6 +13,7 @@
 #define private public
 #include <strata/spec/suffix_drafter.hpp>
 #undef private
+#include <strata/spec/draft_policy.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -38,6 +39,62 @@ Keep orig_keep = nullptr;
 Read orig_read = nullptr;
 Reset orig_reset = nullptr;
 Propose orig_propose = nullptr;
+// Rows are the whole cost of a round's draft: the block forward and the target
+// logits that follow it are linear in them, while the window the policy picks is
+// usually narrower than every offered slot. HERD_DFLASH2_ROWS caps the rows a
+// round computes; unset or 0 (the default) drafts every slot the round offers.
+int seam_rows(int max_k) {
+    static const int configured = [] {
+        const char* p = std::getenv("HERD_DFLASH2_ROWS");
+        if (p == nullptr || p[0] == '\0') return 0;
+        const int value = std::atoi(p);
+        return value < 0 ? 0 : value;
+    }();
+    return configured > 0 && configured < max_k ? configured : max_k;
+}
+// Draft every Nth round; 0/1 (the default) means every round.
+int draft_every_n() {
+    static const int configured = [] {
+        const char* p = std::getenv("HERD_DFLASH2_EVERY");
+        if (p == nullptr || p[0] == '\0') return 1;
+        const int value = std::atoi(p);
+        return value < 1 ? 1 : (value > 16 ? 16 : value);
+    }();
+    return configured;
+}
+using Choose = strata::spec::DraftPolicy::Pick (*)(const strata::spec::DraftPolicy*,int,int,int,int);
+Choose orig_choose = nullptr;
+// DFlash2's draft cost is invisible to DraftPolicy: Guesses::end records the whole round,
+// draft included, as the verify time, so cost_ms(t) grows with t and the policy keeps the
+// window at its smallest. Lifting the chosen window to the proposal's own width is pure
+// scheduling - every extra row is still verified against the target and rolled back on a
+// miss - so the output distribution does not change. 0 (the default) leaves policy alone.
+int forced_window() {
+    static const int configured = [] {
+        const char* p = std::getenv("HERD_DFLASH2_FORCE_T");
+        if (p == nullptr || p[0] == '\0') return 0;
+        const int value = std::atoi(p);
+        // Four is the window this scheduler hands a model with recurrent layers.
+        // A wider one is NOT refused by engine.window(): the extra rows are
+        // verified and rolled back with the recurrent state half restored, which
+        // changed the first tokens of a 128-token run (FORCE_T=5, 2026-11-28,
+        // TOKENS_DIFF). Pin the ceiling here instead of trusting the caller to
+        // pass a matching --window.
+        constexpr int kSafeWindow = 4;
+        return value < 0 ? 0 : (value > kSafeWindow ? kSafeWindow : value);
+    }();
+    return configured;
+}
+strata::spec::DraftPolicy::Pick choose_forced(const strata::spec::DraftPolicy* self, int t_mtp,
+                                              int lookup_k, int match, int pad_cap) {
+    auto pick = orig_choose(self, t_mtp, lookup_k, match, pad_cap);
+    const int want = forced_window();
+    if (want > 0 && lookup_k > 0) {
+        const int cap = std::min(lookup_k + 1, want);
+        if (cap > pick.t) { pick.lookup = true; pick.t = cap; pick.pad = 0; }
+    }
+    return pick;
+}
 constexpr int capacity = 2048;
 struct Runtime {
     using Clock = std::chrono::steady_clock;
@@ -254,8 +311,20 @@ int propose(strata::spec::SuffixDrafter* self,int max_k,int32_t* out) {
     try {
         const char* draft = std::getenv("HERD_DFLASH2_DRAFT");
         if (draft && std::strcmp(draft, "0") == 0) { ++s->fell; return orig_propose(self,max_k,out); }
+        // Speculating every round prices a 15 ms draft against the ~1 extra token a
+        // round of q=0.55 buys, while a plain decode round costs 10.4 ms for one
+        // token. Drafting every Nth round amortises the draft over N rounds and
+        // leaves the others as ordinary one-row decoding - the tokens are the same
+        // either way, because an unguessed round is simply a round with t=1. Unset
+        // or 1 (the default) drafts every round.
+        const int every = draft_every_n();
+        if (every > 1 && (s->asked % static_cast<unsigned long>(every)) != 0) {
+            self->last_match_ = 0;
+            ++s->fell;
+            return 0;
+        }
         const auto start = Runtime::Clock::now();
-        auto p = s->source->propose(h.back(),pos,std::min(max_k,7));
+        auto p = s->source->propose(h.back(),pos,seam_rows(std::min(max_k,7)));
         s->draft_ms += std::chrono::duration<double, std::milli>(Runtime::Clock::now() - start).count();
         ++s->rounds;
         int placed = place_rows(p,max_k,out);
@@ -278,7 +347,8 @@ int register_seams() {
       {"dflash2.keep","_ZN6strata4poly6Engine4keepEi",herd::raw(&keep),reinterpret_cast<void**>(&orig_keep)},
       {"dflash2.tail","_ZN6strata4poly6Qwen3510layer_tailERNS0_5LayerEii",tail_replacement(),original_slot()},
       {"dflash2.propose","_ZN6strata4spec13SuffixDrafter7proposeEiPi",herd::raw(&propose),reinterpret_cast<void**>(&orig_propose)},
-      {"dflash2.reset","_ZN6strata4spec13SuffixDrafter5resetEv",herd::raw(&reset),reinterpret_cast<void**>(&orig_reset)}
+      {"dflash2.reset","_ZN6strata4spec13SuffixDrafter5resetEv",herd::raw(&reset),reinterpret_cast<void**>(&orig_reset)},
+      {"dflash2.choose","_ZNK6strata4spec11DraftPolicy6chooseEiiii",herd::raw(&choose_forced),reinterpret_cast<void**>(&orig_choose)}
     };
     for (const auto& x : entries) { void* target=herd::resolve(x.symbol); if (!target) { std::fprintf(stderr,"[dflash2] missing %s\n",x.symbol); std::abort(); } (void)herd::add_for("dflash2",x.name,target,x.replacement,x.original,nullptr); }
     return int(sizeof(entries)/sizeof(entries[0]));

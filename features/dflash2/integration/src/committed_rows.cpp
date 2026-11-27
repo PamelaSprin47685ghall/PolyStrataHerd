@@ -112,8 +112,13 @@ void CommittedRows::adopt(const float* rows, const TapTag* tags, int count, uint
         const size_t keep_old = visible < room ? visible : room;
         drop = tags_.size() > keep_old ? tags_.size() - keep_old : 0;
     }
-    tags_.reserve(total - drop);
-    rows_.reserve((total - drop) * kRowFloats);
+    // Reserve the store's whole capacity, not just this copy's size. A reserve that
+    // only covers the rows after this insert reallocates on the very next round, and
+    // with 8 taps of 2048 floats that reallocation copies tens of megabytes on the
+    // decode path: measured `commit` 1.5 ms/round at 128 tokens against 13.2 ms/round
+    // at 512, where the store holds ~500 rows.
+    tags_.reserve(static_cast<size_t>(capacity_));
+    rows_.reserve(static_cast<size_t>(capacity_) * kRowFloats);
     if (drop != 0) {
         tags_.erase(tags_.begin(), tags_.begin() + static_cast<std::ptrdiff_t>(drop));
         rows_.erase(rows_.begin(), rows_.begin() + static_cast<std::ptrdiff_t>(drop * kRowFloats));

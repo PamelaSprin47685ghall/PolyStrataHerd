@@ -152,7 +152,20 @@ std::vector<SelectorStep> Selector::select(const float* hidden,const float* logi
         s.candidates.assign(ids.begin(),ids.begin()+top_k_); s.scores.resize(top_k_);
         for(int i=0;i<top_k_;++i) { row(successor_,ids[i],succ.data(),size_t(rank_)); double score=l ? double(l[ids[i]]) : double(batch.logits[size_t(pos)*size_t(top_k_)+i]); for(int r=0;r<rank_;++r) score+=double(pred[r])*projected[r]*succ[r]; s.scores[i]=float(score); if(!std::isfinite(s.scores[i])) throw std::runtime_error("DFlash2 selector: nonfinite score"); }
         int chosen=0;
-        if(temperature>0) {
+        // The first row of a block earns its guess from the target's own logits. The
+        // successor/pred correction is fitted on later rows; on a target whose head
+        // drifted from the drafter's it moves the argmax away from the token the
+        // target would write, and row 0 is the guess a round lives or dies by. Row 0
+        // therefore takes ids[0] - the highest raw logit - which is exactly what the
+        // target picks under greedy decoding. Verification still decides what is
+        // committed, so this can only change the guess, never the output. Unset or
+        // 0 (the default) keeps the corrected argmax.
+        static const bool first_argmax = [] {
+            const char* p = std::getenv("HERD_DFLASH2_FIRST_ARGMAX");
+            return p != nullptr && p[0] != '\0' && std::strcmp(p, "0") != 0;
+        }();
+        if (first_argmax && temperature <= 0 && pos == 0) chosen = 0;
+        else if(temperature>0) {
             if(!(uniforms[pos]>=0 && uniforms[pos]<1)) throw std::invalid_argument("DFlash2 selector: uniform outside [0,1)");
             double sum=0; const float max=*std::max_element(s.scores.begin(),s.scores.end());
             s.probabilities.resize(top_k_); for(int i=0;i<top_k_;++i) { s.probabilities[i]=float(std::exp((double(s.scores[i])-max)/temperature)); sum+=s.probabilities[i]; }

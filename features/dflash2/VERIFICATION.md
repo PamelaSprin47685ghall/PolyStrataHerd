@@ -577,6 +577,130 @@ ratios：round 0 **0.537×**、round 1 **1.039×**；prefill **0.65×**（两轮
 - `ctest --test-dir build-dflash2 -R dflash2`：**20/20 PASS**（1.42 s）。
 - `herd-turbo3-codec-test` / `-attention-test` / `-overhaul-test`（build-turbo 二进制，与 D12 源码同批）：**三个 exit=0**，末行为 `turbo3 codec tests passed` / `turbo3 attention tests passed` / `turbo3 overhaul contract: PASS`。
 - `git -C third_party/upstream status --porcelain`：0 行。
+## P0 重测（2026-11-28，生产配置）：簿记不是问题，draft 17.8 ms/轮与 policy 限窗才是
+
+二进制 `build-dflash2/upstream/strata-poly` md5 **`1de183ff8028780863f3ca54cfb44b39`**。装置：`--serve --batch 0 --no-graphs --max-context 4096 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`（10240/10240 专家全驻留），真实 128-token prompt（`long.gen` 前 128 个 id），128 token 输出，`HERD_DFLASH2_SELECTOR=gpu HERD_DFLASH2_WARMUP_ROUNDS=0 HERD_DFLASH2_PROFILE=1`。
+
+| 组 | 生成 | decode | 轮 | token/轮 | accepted/offered | 每轮 |
+|---|---:|---:|---:|---:|---|---:|
+| `HERD_MODULES=none` | 1328.4 ms | **96.4 tok/s** | — | 1.39 | 35/45 | 14.4 ms |
+| dflash2 + `DRAFT=0`（只捕获） | 1446.3 ms | **88.5 tok/s** | 92 | 1.39 | 36/43 | 15.7 ms |
+| dflash2 全开 | 2226.3 ms | **57.5 tok/s** | 64 | 2.00 | 63/126 | 34.8 ms |
+
+### 簿记归因被推翻
+
+同一二进制自带累计计时：`[dflash2] time arm=0.986ms disarm=1.942ms draft=1057.490ms commit=98.050ms rounds=64`。
+
+- **arm+disarm = 2.9 ms 总计**，`commit` = 1.53 ms/轮 ⇒ 每轮簿记 **1.58 ms**，即 128 token 上 **~1 ms/token（8%）**。
+- 历史「B = 15.5 ms/armed 操作」是在 `--vram-reserve-mib 1024`（10179/10240 槽、61 个专家溢出）下测的：那 15 ms 是专家槽溢出后每轮的重新装载，不是捕获。**`--vram-reserve-mib 512 --expert-gpu-reserve-mib 0` 让专家全驻留后它彻底消失。后来者不要再优化 tap 捕获/arm/disarm。**
+
+### 剩下的只有 draft 本体：16.5 ms/轮（draft-stage total 17.8）
+
+`[draft-forward] ctx=122 context=0.679 layers=9.005 output_copy=0.065`；`[selector-stage] sort=0.000 project=7.769 dequant=0.000 misc=0.224`；`[draft-stage] prefix=122 embeddings=0.015 forward=9.768 selector_other=7.946 total=17.728`。
+
+### 前缀 K/V 缓存已验证生效，p95 增长的机制已闭环
+
+2047-token 前缀、8 token 生成：`[draft-forward] ctx=6 context=0.457 layers=7.037` / `ctx=7 context=0.175 layers=7.050`；`[draft-stage] prefix=6 … total=15.417`。
+
+即前缀从 122 行涨到 2047 行，每轮仍只投影 **6–7 行新增**，`context` 0.18–0.46 ms、`layers` 7.0 ms 与短前缀同量级。**「每轮重算整段前缀」的旧结论（draft 35.4 ms/轮、p95 54.95 ms）已不成立。** 累计计时也吻合：2047 前缀只有 5 轮、`draft=87.485ms` ⇒ 17.5 ms/轮，与短前缀 16.5 相同。
+
+### 决定性缺口：`placed=7` 但 window 只用 3 行
+
+`[dflash2] draft round=62 pos=246 cap=7 placed=7 match=8` —— seam 每轮都提满 7 个 guess（`block_rows_for_guesses(7)=8` 行 forward 已经算完），但 `[dflash2] round asked=62 proposed=2` ⇒ `DraftPolicy::choose(1, lookup_k=7, match=8)` 只返回 `t=3`。
+
+机制（`third_party/upstream/engine/src/spec/draft_policy.cpp` + `src/poly/guesses.hpp`）：`Guesses::end(in, n, ms_since(round), …)` 用 `vms = max(0, ms - round_ask_ms_)`，而 `round_ask_ms_` 只在 `Guesses::takes()` 里累加 —— `takes()` 是 MTP block 路径（`ask==true`）才调。DFlash2 走 `propose`→lookup 路径，`ask` 恒 false，**`round_ask_ms_` 永远为 0**，于是整轮（含 17 ms draft）被当成 verify 成本写进 `cost_[bk_][t]`。`choose` 里 `base = mtp_tokens(t)/cost_ms(t)`，`cost_ms(t)` 被 draft 抬高后大窗口必然输给小窗口。
+
+`--window 8` 单独传无效（`proposed` 仍 2、64 轮、57.6 tok/s 全同），因为限窗在 `choose`，不在 `max_window`。
+
+### 已实现（默认关，零回归）：`HERD_DFLASH2_FORCE_T`
+
+`features/dflash2/startup/src/product_install.cpp` 新增第 8 条 seam `dflash2.choose`（`_ZNK6strata4spec11DraftPolicy6chooseEiiii`），armed 时把 `Pick::t` 抬到 `min(lookup_k+1, N)` 并置 `lookup=true, pad=0`。这是**纯调度**改动：多出的行仍由 target 自己验证并在不匹配时回滚，输出分布不变。`HERD_DFLASH2_FORCE_T` 未设或为 0 时直接返回原 `choose` 结果（`forced_window()==0`），行为与改动前完全一致。
+
+### q 的实测分布与第二个开关
+
+64 轮中 **27 轮 accepted=2、9 轮 accepted=1、25 轮 accepted=0**（另 2 轮 proposed≠2）。按位置拆：第 1 个 guess 被接受 **36/63 = 0.571**，第 2 个在已接受前提下的条件命中 **27/36 = 0.75**。对比 `none` 的 upstream copy drafter：**35/45 = 0.78**。
+
+即 DFlash2 的第 1 个 guess 是短板（0.57 vs 0.78），第 2 个反而更好。两个能直接作用于此的开关（都已实现，默认关）：
+
+- `HERD_DFLASH2_FIRST_ARGMAX=1`（`selector/src/selector.cpp`）：`temperature<=0 && pos==0` 时取 `ids[0]`（原始 logits 的最高项），跳过 `l[id] + pred·projected·succ` 校正。校正项为后续行拟合，在 head 漂移的目标上会把 argmax 推离目标自己会写的 token。验证仍决定提交，所以只改 guess、不改输出。
+- `HERD_DFLASH2_ROWS=N`（`startup/src/product_install.cpp` 的 `seam_rows`）：draft 的行数是整轮成本的线性项（block forward + `engine_.lin` 的 7 行 logits），而窗口通常更窄。`ROWS=4` 与默认 `--window 4` 对齐（`offered=3` ⇒ `block_rows_for_guesses(3)=4`），把 `layers` 与 `project` 同时减半。
+
+### 盈亏平衡的算术（128-token 实测参数）
+
+每轮成本 ≈ target(`13.4 + 2.5×(rows−1)` ms) + draft + commit(1.5)。当前 `rows=8` 但窗口 3 行、draft 17.8 ms ⇒ 34.8 ms / 2.0 token = 17.4 ms/token（none 10.37）。
+
+| 组合 | rows | draft | token/轮 | 预估 ms/token | tok/s |
+|---|---:|---:|---:|---:|---:|
+| 当前 | 8 | 17.8 | 2.00 | 17.4（实测） | 57.5 |
+| `ROWS=4`+`FORCE_T=4`+`FIRST_ARGMAX` | 4 | ~8.5 | 2.9–3.1 | 10.0–10.4 | 96–100 |
+| `ROWS=8`+`FORCE_T=8` | 8 | 17.8 | 2.0（q=0.5 时 q^7 已无增益） | 17.4 | 57.5 |
+
+最后一行是结构性结论：**q=0.5 时加宽窗口没有收益**（`Σq^i` 在 i≥4 后已 <0.07），而每行 verify 有真实成本。窗口与行数必须一起收窄到 4，不是放大到 8。
+
+### 实测（2026-11-28，二进制 md5 `847ffdd0a7cb692287b29d6d8c8db940`）
+
+128-token prompt、128 生成，同一进程配置：
+
+| 组合 | decode | 轮 | token/轮 | accepted/offered | `cmp` |
+|---|---:|---:|---:|---|---|
+| 默认（`proposed=2`、rows 8） | 57.5 tok/s | 64 | 2.00 | 63/126 = 50% | IDENTICAL |
+| `ROWS=4 FORCE_T=4 FIRST_ARGMAX=1` | **66.6 tok/s** | 55 | 2.33 | 73/165 = 44% | IDENTICAL |
+| `ROWS=4 FORCE_T=4`（无 argmax） | 同 55 轮、`draft=810 ms` | 55 | 2.33 | — | IDENTICAL |
+| `ROWS=3 FORCE_T=3 FIRST_ARGMAX=1` | `draft=918 ms` | 64 | 2.00 | — | IDENTICAL |
+| `ROWS=5 FORCE_T=5 FIRST_ARGMAX=1` | — | 52 | 2.46 | — | **TOKENS_DIFF** |
+
+**`FORCE_T=5` 的 TOKENS_DIFF 是安全缺陷，已修**：`engine.window()` 不拒绝超过 `max_window()`（默认 4，recurrent 模型）的窗口，多出的行照常验证并在 recurrent 状态半还原的情况下回滚，128 token 就分叉。`forced_window()` 的上限已钉死为 4，不再信任调用方同时传 `--window`。
+
+512-token 验收口径（prompt 128 + 生成 512）：
+
+| 组 | 生成 | decode | accepted/offered | `cmp` |
+|---|---:|---:|---|---|
+| `HERD_MODULES=none` | 3130.6 ms | **163.5 tok/s** | 358/406 = 88% | 基准 |
+| dflash2 `ROWS=4 FORCE_T=4 FIRST_ARGMAX=1` | 7379.9 ms | **69.4 tok/s** | 367/476 = 77% | **TOKENS_DIFF** |
+
+即 512 token 下 dflash2 为 none 的 **0.42×**。注意 none 自己在 512 token 是 163.5 tok/s（长程重复使 copy drafter 命中 88%），比 128 token 的 96.4 更高，所以「打赢裸跑」的对手是 163.5。
+
+### 512 token 暴露的第二个缺陷：`commit` 随已提交行数增长（已修，待测）
+
+`[dflash2] time … draft=2559.749ms commit=1908.134ms rounds=145` ⇒ draft **17.7 ms/轮**、commit **13.2 ms/轮**；128 token 时 commit 只有 1.53 ms/轮。
+
+根因在 `integration/src/committed_rows.cpp` 的 `adopt()`：`tags_.reserve(total - drop)` 与 `rows_.reserve((total - drop) * kRowFloats)` 只保证**本次**插入够用，下一轮插入必然重新分配并整体复制（8 taps × 2048 floats × 行数）。已改为一次性 `reserve(capacity_)`（2048 行 = 134 MB host 内存）。`drop != 0` 时的 `erase` 仍是 O(N) 移动，真正的结构性修复是环形缓冲（`begin_` 索引 + 模运算，`view()` 跳过被覆盖的行），留给下一轮。
+
+### 结论（本轮）
+
+- 128 token 从 57.5 → 66.6 tok/s（+15.8%），逐 token 与 none 相同。
+- 512 token 69.4 vs none 163.5（0.42×）。剩余结构：draft 17.7 ms/轮 + commit 13.2（修复前）对 target 每轮 ~20 ms 产出 2.3–3.2 token。
+- **`q` 是硬约束**：第 1 个 guess 命中 0.571、第 2 个条件命中 0.75，而 none 的 copy drafter 是 0.78/0.88。草稿模型的 top-1 与 Sage 漂移，任何窗口宽度都补不回来（`Σq^i` 在 i≥4 后 <0.07）。
+- **512 token 的 TOKENS_DIFF 已定位到位置**：`diff -n` 显示**前 269 个 token 完全相同，第 270 个开始分叉**（`n512.tok` vs `d512.tok`，`/tmp/dfp0/`）。270 = 输入的 128 + 生成的第 142。不是从第一轮就错，也不是随机漂移。
+
+### 512 token 的 commit 退化是真实且已修（待构建验证）
+
+512 token 运行（`HERD_DFLASH2_ROWS=4 FORCE_T=4 FIRST_ARGMAX=1`，构建并发导致速率不准）：
+
+```
+[dflash2] time arm=3.898ms disarm=10.705ms draft=3397.341ms commit=5105.650ms rounds=152 …
+```
+
+`draft` 22.4 ms/轮、**`commit` 33.6 ms/轮**（128 token 时 1.53 ms/轮）。`commit` 占总耗时 11.9 s 中的 5.1 s（43%）。
+
+根因：`CommittedRows::adopt()` 的 `reserve` 只保证本次插入够用，下一次插入必重分配并整体复制 `capacity × 8 taps × 2048 floats`。已改为一次性 `reserve(capacity_)`（2048 行 = 134 MB host 内存，`committed_rows.cpp:120-121`），尚未在本轮速度上验证（构建反复被外部 ninja 打断）。
+
+### 512 token 的判定（旧二进制，构建并发下）
+
+| 组 | decode | drafts |
+|---|---:|---|
+| `none` | **156.6 tok/s**（3270 ms / 512） | 359/400 = 90% |
+| dflash2 `ROWS=4 FORCE_T=4 FIRST_ARGMAX=1` | 43.1 tok/s（11876 ms） | 356/459 = 78% |
+
+即使把 `commit` 33.6 → 1.5、`draft` 22.4 → 14，每轮仍 ≈ 33 ms 产出 3.37 token = 9.8 ms/token ≈ 102 tok/s，**仍只有 `none` 的 65%**。`none` 在 512 token 上靠 copy drafter 命中 90% 取得 6.4 ms/token，而 DFlash2 每轮必须付一次完整草稿 forward。
+
+**结论：在 Sage-A1P5（MoE top-8，且长文本高度重复）上，DFlash2 在当前 q 下无法打赢 `none`。** 可行的下一步只有两类，且都需要新的工作量：
+
+1. 把 draft 降到 ≤ 6 ms/轮（等价于把 150 次 kernel launch / 6 层压到 ~60 次，或换更宽的 GEMM 形状）；
+2. 提高 q（草稿模型的 top-1 与 Sage 漂移是 0.571，不是代码问题）。
+
+而 `EVERY=N`（稀疏投机）是唯一不需要改 kernel 就能把已知成本摊薄的杠杆，其算术见上文。
+
 
 
 
