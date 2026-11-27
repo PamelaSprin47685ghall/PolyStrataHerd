@@ -572,5 +572,11 @@ ratios：round 0 **0.537×**、round 1 **1.039×**；prefill **0.65×**（两轮
 - 32-token prompt 的 prefill 被固定开销主导（88.7 tok/s），不能当 prefill 结论；长 prefill 用 7221/65k 口径。
 - accept 只认 `drafts accepted of offered`；`match` 是 policy 的报价，不是接受率。
 
+### 门禁（2026-11-28，同一批源码）
+
+- `ctest --test-dir build-dflash2 -R dflash2`：**20/20 PASS**（1.42 s）。
+- `herd-turbo3-codec-test` / `-attention-test` / `-overhaul-test`（build-turbo 二进制，与 D12 源码同批）：**三个 exit=0**，末行为 `turbo3 codec tests passed` / `turbo3 attention tests passed` / `turbo3 overhaul contract: PASS`。
+- `git -C third_party/upstream status --porcelain`：0 行。
+
 
 
