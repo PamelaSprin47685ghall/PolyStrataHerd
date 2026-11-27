@@ -713,7 +713,7 @@ encode 的线性部分 `A = (1/√128)·S2·H·S1` 为正交阵（H·Hᵀ = 128�
 
 ### 状态
 
-`ctest --test-dir build-turbo -R turbo3` **2/2 PASS**；二进制 `build-turbo/upstream/strata-poly` md5 `e5238b5c25a27e7d1a884ab32d870be1`。prefill 与双并发的性能回归本轮未测（encode 多 128 次乘加/行，历史上 encode pass 仅 3–4 ms）；**未测项**：7221 prefill 262144 档比值、双并发 512 比值。
+`ctest --test-dir build-turbo -R turbo3` **2/2 PASS**；二进制 `build-turbo/upstream/strata-poly` md5 `e5238b5c25a27e7d1a884ab32d870be1`。性能回归（7221-token、`--max-context 262144`、GEN 8）：`turboquant-kv` prefill **7190 ms / 1004.4 tok/s**，与 α_l2 时的 7181 ms / 1005.6 tok/s 相同（差 0.1%，噪声内）⇒ encode 多出的 128 次乘加无代价；8 token 与 `none` 逐位一致。**未测**：双并发 512 比值。
 
 ## decode 分流（2026-11-27）
 
