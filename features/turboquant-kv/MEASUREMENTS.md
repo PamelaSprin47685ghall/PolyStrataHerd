@@ -285,6 +285,30 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 - 历史 `turboquant-kv` 512-token 值为 69.62 tok/s（`none` 74.59，比值 0.9335，-6.65%，改前二进制 `5395055c…`）。本次 61.16 与之差 12 个百分点。
 - 路径事实：`attend()` 的 `key_launch = pos + tokens`（`attention.hip:411`），新 kernel 仅在 `key_launch ≥ 512` 时启用（`attention.hip:421`）。512-token 生成里 pos 只从 22 走到 533，因此只有最后 23 步（pos ≥ 511）进入 `resident_fused_split`。**23 步无法解释整段 12% 的差**。
 - 因此本次 -18.8% 只表示「当前二进制 + 这条 22-token prompt + 全专家驻留」下 tq 的代价，**不是 kv_head 归并的测量结论**。要与历史 -6.65% 归因，需「旧二进制 vs 新二进制、同一 prompt、同机同轮」的对照，未做。
-- 未测：双并发 512 token；`--max-context 32768/65536`；满 262144。
+- 未测：`--max-context 32768/65536`；满 262144。
+
+### 双并发各 512 token（同二进制）
+
+`/tmp/dfprobe/dual_new.py`（复制 `/tmp/tqbench/dual.py`，仅改输出路径）：固定两条 22/20-token 真实 prompt、`GEN 512 × 2`、`--batch 2 --max-context 262144 --kv q8_0 --vram-reserve-mib 1024`，none 与 tq 各一次，间隔 5 s。结果 `/tmp/dfprobe/dualnew.json`，日志 `/tmp/dfprobe/dualnew-*.log`。
+
+| 组 | wall s | 合计 tok/s | 每流 decode tok/s | TTFT s | 双流 p50 / p95 ms |
+|---|---:|---:|---|---:|---|
+| none | 13.50 | 75.86 | 39.16 / 39.21 | 0.45 / 0.47 | 27.0 / 32.8 |
+| turboquant-kv | 18.48 | 55.43（-26.9%） | 28.36 / 28.35 | 0.44 / 0.45 | 34.2 / 39.7 |
+
+历史（改前二进制 `5395055c…`，同脚本同参数）：none 76.66 / tq 59.86（-21.9%），每流 39.55 → 30.68。新二进制 none 75.86（-1.0%）、tq 55.43（-7.4%）。
+
+### 归因：收益在 prefill，代价在 decode
+
+| 场景 | 新二进制 tq/none | 改前 |
+|---|---:|---:|
+| 7221-token prefill（耗时） | 2.52× | 2.79× |
+| 单流 512 decode | 0.797–0.831 | 0.9335 |
+| 双并发 512 decode（合计） | 0.731 | 0.781 |
+
+- 方向一致：kv_head 归并让 **prefill 变快**（-10.1% 耗时），让 **decode 变慢**。
+- 机制：prefill 的 grid 第三维 `count = chunk`（每次 4 token）提供并行度；decode 时 `count = 1`，grid 只剩 `dim3(splits≈2–3, kv_heads=2, 1) = 4–6 个 block`，旧 kernel 是 `dim3(splits, heads=16, 1) = 32–48 个 block`。归并后每 block 内 8 个 query head 串行复用一份 V 行，用串行度换掉了并行度。
+- 因此**生产形态（`--batch 2`，以 decode 为主）用新 kernel 是净损失**。可行改法（未实施未测）：`attend()` 按 `tokens` 分流——`tokens == 1`（纯 decode）走旧 per-head split kernel，`tokens >= 2`（prefill/chunk）走 kv_head 归并。
+
 
 
