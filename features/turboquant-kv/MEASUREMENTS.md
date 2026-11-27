@@ -310,6 +310,31 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 - 机制：prefill 的 grid 第三维 `count = chunk`（每次 4 token）提供并行度；decode 时 `count = 1`，grid 只剩 `dim3(splits≈2–3, kv_heads=2, 1) = 4–6 个 block`，旧 kernel 是 `dim3(splits, heads=16, 1) = 32–48 个 block`。归并后每 block 内 8 个 query head 串行复用一份 V 行，用串行度换掉了并行度。
 - 因此**生产形态（`--batch 2`，以 decode 为主）用新 kernel 是净损失**。
 
+## Turbo3 V 长序列退化定位（2026-11-27）
+
+同一 prompt（`/tmp/tqbench/long_ids.json` 前 22 token）、`GEN 512`、`temperature=0`、`--batch 2 --max-context 262144 --kv q8_0 --vram-reserve-mib 1024`、`build-turbo/upstream/strata-poly` md5 `58cf5f2ecfbb8732b7b7cf226aad01e9`，三配置各一个独立进程、间隔 5 s：
+
+| 配置 | 不同 token | 最优周期 | 周期匹配率 | 最长连续匹配 | 与 `none` 首个分叉 |
+|---|---:|---:|---:|---:|---:|
+| A `HERD_MODULES=none` | 136 | 91 | 0.088 | 29 | — |
+| B `turboquant-kv`（Turbo3 V + Q8 K） | 47 | 55 | **1.000** | **457** | 第 23 token |
+| C `turboquant-kv` + `HERD_TURBOQUANT_DIAG_Q8=1`（Q8 V + Q8 K） | 215 | 120 | 0.064 | 22 | 第 88 token |
+
+Teacher-forced logits（`herd-sage-logits`，22-token prompt + 8 decode token = 9 样本，vocab 248320，`tests/compare_logits.py`，阈值 mean KL ≤ 0.01 / max KL ≤ 0.1 / top-1 ≥ 0.95）：
+
+| 对照 | mean KL | max KL | top-1 | 判定 |
+|---|---:|---:|---:|---|
+| B vs A | 0.00591 | 0.02644 | 8/9 = 0.889 | FAIL |
+| C vs A | **0** | **0** | **9/9** | PASS |
+
+结论：
+
+- **Turbo3 V 是唯一误差源。** C 与 A 的 logits 逐位相同（KL = 0）——K（Q8_0 行）、attention kernel、V 的解码路径本身都不引入任何数值差异，只有 Turbo3 的 V 行近似会。
+- 单步误差不大（mean KL 0.0059、9 步里 8 步 top-1 一致），但贪心解码会级联：第 23 个 token 选错后进入高重复吸引子，512 token 退化成 period-55 完全周期序列；上游复制预测（`main.cpp:567,583`）因此在周期文本上几乎全中（`drafts accepted 408 of 414`），把退化放大成 152.9 tok/s 的假速率。
+- 生产决策：`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES` 改为 `none`。需要省约 0.85 GiB KV 时显式设 `HERD_MODULES=turboquant-kv`，并接受退化风险。
+- 命令与产物：`/tmp/tqqual/run.sh`；输出 `/tmp/tqqual/{A,B,C}.out`、日志 `/tmp/tqqual/{A,B,C}.log`；logits `/tmp/tqqual/logits-{none,tq,q8v}.bin`。
+- 未测：更长的 2047-token prompt 下退化起点、`--batch 1`、以及 Turbo3 质心表重训或 V 改 4-bit 的替代方案。
+
 ## decode 分流（2026-11-27）
 
 `attend()` 的归并门槛加入 `tokens >= 2`（`attention.hip:448`）：逐 token 的 decode 走旧三 kernel 路径（`resident_scores` / `resident_softmax` / `resident_values`），prefill 与 guess block（`tokens >= 2`）仍走 kv_head 归并。分流键是 `tokens` 而不是 `count`，因为归并的 258-float record 与三 kernel 的 per-key 行共用同一个 `score` 缓冲，一次调用只能有一种布局。

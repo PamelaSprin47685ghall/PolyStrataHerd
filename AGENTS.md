@@ -149,6 +149,12 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 - 512-token 单流 decode，交错 3 轮：none 75.28 / tq 61.16 tok/s（比值 0.797–0.831，**-18.8%**），前 8 token 逐位一致；与历史 -6.65% 的 12 点差额**归因未定**（新 kernel 只影响 `key_launch ≥ 512` 的最后 23 步，不足以解释）。
 - **归因（2026-11-27）**：归并让 prefill 变快、decode 变慢。prefill 的 grid 第三维 `count = chunk`（4 token）提供并行度；decode 时 `count = 1`，grid 只剩 4–6 个 block（旧 kernel 32–48）。**生产形态（decode 为主）用新 kernel 是净损失**。**已分流（2026-11-27）**：`attend()` 只在 `tokens >= 2` 时用归并 kernel（`attention.hip:448`），逐 token decode 回三 kernel 路径；双并发 512 合计 70.63/75.97 = **0.930**（回归版 0.731、改前 0.781），7221-token prefill TTFT 12.05/4.83 = 2.495× 保持；单流 tq 自报 152.9 tok/s **不是 kernel 速率**：那 512 token 退化成 period-55 完全周期序列（uniq 47 vs none 136、最长匹配 457 步），上游 copy 预测（`main.cpp:567,583`）因此接受 408/414 草稿。属 Turbo3 V 的 3-bit 量化质量缺陷（分叉在第 23 token、`key_launch < 512`，与分流/K 归并无关），已列为独立待办；`resident_values` 与 `attention_chunk_kernel` 仍未归并。
 
+### Turbo3 V 长序列退化（2026-11-27，已定位）
+
+- 三配置 512 token（22-token 真实 prompt、`temperature=0`、`--batch 2`）：`none` 不同 token 136 / 最长周期匹配 29；`turboquant-kv`（Turbo3 V）不同 token 47 / **period-55 匹配率 1.000 / 最长 457**，第 23 token 起与 `none` 分叉；`HERD_TURBOQUANT_DIAG_Q8=1`（Q8 V）不同 token 215 / 最长 22，第 88 token 才分叉。
+- Teacher-forced 9 样本 logits：Turbo3 V vs `none` mean KL **0.00591**、max 0.02644、top-1 **8/9**（0.95 阈值不过）；Q8 V vs `none` **KL 0、top-1 9/9 逐位相同**。
+- 结论：**Turbo3 V 是唯一误差源**，K（Q8_0）与 kernel 路径零贡献；单步误差小但贪心级联成周期退化。`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES` 已改为 `none`；省约 0.85 GiB KV 需显式 `HERD_MODULES=turboquant-kv` 并接受质量风险。明细见 `features/turboquant-kv/MEASUREMENTS.md`。
+
 ### 262144 生产配置
 
 `runtime/sage-a1p5/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`。
