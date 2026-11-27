@@ -260,6 +260,9 @@ int main() {
     // boundaries. The same float64 reference checks every output component;
     // these cases do not assume a particular split size or reduction order.
     run_case(16,2,1,0,1,false,false,false,false);
+    // One token over a long cache: past the merged kernel's key gate, decode
+    // must take the per-head split path, whose grid keeps count=1 harmless.
+    run_case(16,2,1,1023,1026,false,false,false,false);
     run_case(16,2,3,127,130,false,false,false,false);
     run_case(16,2,3,255,258,true,false,false,false);
     run_case(16,2,3,511,514,false,false,false,true);

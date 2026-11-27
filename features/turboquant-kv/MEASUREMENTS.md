@@ -308,7 +308,25 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 
 - 方向一致：kv_head 归并让 **prefill 变快**（-10.1% 耗时），让 **decode 变慢**。
 - 机制：prefill 的 grid 第三维 `count = chunk`（每次 4 token）提供并行度；decode 时 `count = 1`，grid 只剩 `dim3(splits≈2–3, kv_heads=2, 1) = 4–6 个 block`，旧 kernel 是 `dim3(splits, heads=16, 1) = 32–48 个 block`。归并后每 block 内 8 个 query head 串行复用一份 V 行，用串行度换掉了并行度。
-- 因此**生产形态（`--batch 2`，以 decode 为主）用新 kernel 是净损失**。可行改法（未实施未测）：`attend()` 按 `tokens` 分流——`tokens == 1`（纯 decode）走旧 per-head split kernel，`tokens >= 2`（prefill/chunk）走 kv_head 归并。
+- 因此**生产形态（`--batch 2`，以 decode 为主）用新 kernel 是净损失**。
+
+## decode 分流（2026-11-27）
+
+`attend()` 的归并门槛加入 `tokens >= 2`（`attention.hip:448`）：逐 token 的 decode 走旧三 kernel 路径（`resident_scores` / `resident_softmax` / `resident_values`），prefill 与 guess block（`tokens >= 2`）仍走 kv_head 归并。分流键是 `tokens` 而不是 `count`，因为归并的 258-float record 与三 kernel 的 per-key 行共用同一个 `score` 缓冲，一次调用只能有一种布局。
+
+- 单测：`ctest --test-dir build-turbo -R turbo3` 2/2 PASS，新增 `run_case(16,2,1,1023,1026,...)`（tokens=1、key_launch=1024、hpb=8；改前进归并，分流后必须走三 kernel）。
+- 二进制 md5 `58cf5f2ecfbb8732b7b7cf226aad01e9`，23,747,968 B；脚本 `/tmp/tqgate/measure.py`、`/tmp/tqgate/one.py`，日志 `/tmp/tqgate/*.log`。
+
+| 场景 | none | turboquant-kv | 比值 | 判据 | 结论 |
+|---|---:|---:|---:|---|---|
+| 7221-token prefill TTFT | 4.83 s | 12.05 s | 2.495× | ≈2.52 | 保持 |
+| 双并发各 512 合计 | 75.97 tok/s | 70.63 tok/s | **0.930** | ≈0.78 | 恢复（回归版 0.731） |
+| 单流 GEN 512（引擎自报） | 74.1 / 74.0 tok/s | 152.9 / 151.5 tok/s | **2.06×** | ≈0.93 | **不可比，见下** |
+
+- 双并发：wall 13.48 s vs 14.50 s；每流 39.07/39.12 → 36.28/36.31 tok/s；双流 p50 26.98 → 27.27 ms；草稿接受 `69 of 133` → `59 of 135`，两侧同量级。
+- 单流 `turboquant-kv` 的 152.9 tok/s 与 `drafts accepted 408 of 414` 同时出现（`none` 为 `65 of 106`）。这不是 kernel 解码速率，而是草稿近乎全被接受后的等效吞吐；本二进制双并发的 tq 草稿接受是 `59 of 135`。因此单流这一格**不能当作分流判据，也未解释**：需单独查「单流 + `--batch 2` 下草稿核对为何接受 98.6%」。
+- 512 token 全序列与 `none` 在第 23 个 token 分叉（前 22 一致）。该点 `key_launch ≈ 45 < 512`，两配置走同一三-kernel 代码，所以分叉属 Turbo3 V 的 3-bit 有损量化在贪心解码上的累积，与本次分流无关；历史验收口径只是前 8 token。
+- 未测：`tokens >= 2` 且 `count == 1` 的尾批（如 tokens=5、chunk=4）是否仍慢于三 kernel；满 262144。
 
 
 

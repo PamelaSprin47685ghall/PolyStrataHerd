@@ -178,9 +178,9 @@ __global__ void resident_values(const unsigned char* values, const float* score,
 constexpr int split_record = 258;
 constexpr int split_target = 256;
 // GQA: one block owns every query head that reads the same kv head, so each
-// key's V row decodes once into shared memory and is reused by all of them.
-// The upstream shape is heads/kv_heads == 8; larger groups keep the per-head
-// split kernel instead of silently dropping work.
+// key's K codes and V row decode once into shared memory and are reused by
+// all of them.  The upstream shape is heads/kv_heads == 8; larger groups keep
+// the per-head split kernel instead of silently dropping work.
 constexpr int kHeadsPerKvMax = 8;
 
 __global__ void resident_fused_split(const float* query, const unsigned char* keys,
@@ -201,31 +201,38 @@ __global__ void resident_fused_split(const float* query, const unsigned char* ke
     __shared__ float scores[8][kHeadsPerKvMax], weights[8][kHeadsPerKvMax];
     __shared__ float old_weight[kHeadsPerKvMax], running_max[kHeadsPerKvMax];
     __shared__ float denominator[kHeadsPerKvMax];
-    __shared__ float v_rows[8][256];
+    // One staging buffer serves both passes.  It holds the batch's decoded K
+    // codes during the score pass, then the same batch's decoded V rows during
+    // the value pass; the two never overlap in time, so a single 8 KiB array
+    // covers both and the block's shared-memory footprint (and occupancy)
+    // matches the V-only kernel it replaces.
+    __shared__ float stage[8][256];
     float acc[kHeadsPerKvMax];
     if (tid < hpb) { running_max[tid] = -INFINITY; denominator[tid] = 0.0f; }
     for (int h = 0; h < hpb; ++h) acc[h] = 0.0f;
     __syncthreads();
     for (int64_t base = begin; base < end; base += 8) {
-        // Decode the eight V rows of this batch once; every query head of the
-        // kv head reads the same floats, and the multiply-add sequence per
-        // (head, dim) stays key-ascending exactly as before.
+        // Decode each key's K codes once.  Every query head of this kv head
+        // reads the same integers, so the per-head reload and int8 conversion
+        // disappear; the scale stays a per-dim half read inside the dot.
         for (int i = 0; i < 8 && base + i < end; ++i) {
-            const unsigned char* block = values + ((base + i) * kv_heads + kh) * 100;
-            v_rows[i][tid] = unpack(block + (tid / 128) * 50, tid & 127);
+            const unsigned char* kr = keys + (base + i) * (width + width / 16);
+            const int8_t* codes = reinterpret_cast<const int8_t*>(kr) + int64_t(kh) * 256;
+            stage[i][tid] = float(codes[tid]);
         }
         __syncthreads();
         // One warp per key; the warp loops the block's query heads in turn.
+        // The multiply-add stays ((q * code) * scale) in key/dim order, so the
+        // result is bit-identical to the per-head decode it replaces.
         const int64_t key = base + warp;
         for (int h = 0; h < hpb; ++h) {
             float dot = 0.0f;
             if (key < end) {
                 const unsigned char* kr = keys + key * (width + width / 16);
-                const int8_t* codes = reinterpret_cast<const int8_t*>(kr) + int64_t(kh) * 256;
                 const __half* scales = reinterpret_cast<const __half*>(kr + width) + int64_t(kh) * 8;
                 const float* q = query + (int64_t(first + row) * heads + head0 + h) * 256;
                 for (int j = lane; j < 256; j += 32)
-                    dot += q[j] * float(codes[j]) * __half2float(scales[j / 32]);
+                    dot += (q[j] * stage[warp][j]) * __half2float(scales[j / 32]);
                 for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
             }
             if (lane == 0) scores[warp][h] = key < end ? dot * scale : -INFINITY;
@@ -246,11 +253,21 @@ __global__ void resident_fused_split(const float* query, const unsigned char* ke
             running_max[h] = mx;
             denominator[h] = sum;
         }
+        // The score pass no longer needs the K codes, so decode this batch's
+        // V rows into the same staging buffer.  Only the hpb softmax threads
+        // were busy above; all threads fill one dim here, and the single
+        // barrier below publishes both the weights and the decoded rows, so
+        // the batch still costs four barriers.
+        for (int i = 0; i < 8 && base + i < end; ++i) {
+            const unsigned char* block = values + ((base + i) * kv_heads + kh) * 100;
+            stage[i][tid] = unpack(block + (tid / 128) * 50, tid & 127);
+        }
         __syncthreads();
         for (int h = 0; h < hpb; ++h) acc[h] *= old_weight[h];
         for (int i = 0; i < 8 && base + i < end; ++i)
-            for (int h = 0; h < hpb; ++h) acc[h] += weights[i][h] * v_rows[i][tid];
-        // Protect weights, scores, and v_rows before the next batch overwrites them.
+            for (int h = 0; h < hpb; ++h) acc[h] += weights[i][h] * stage[i][tid];
+        // Protect weights, scores, and the staging buffer before the next
+        // batch overwrites them.
         __syncthreads();
     }
     if (tid == 0)
@@ -418,7 +435,17 @@ void attend(const float* query, const void* keys, const void* values,
         const int splits = std::min(score_stride / split_record,
                                     int((int64_t(key_launch) + split_target - 1) / split_target));
         const int heads_per_kv = heads / kv_heads;
-        if (!q8_values && key_launch >= 512 && splits >= 2 &&
+        // Decode enters this gate once per token.  The merged kernel's grid is
+        // (splits, kv_heads, count) and count is one there, so it offers 4-6
+        // blocks where the per-head path offers 32-48: interleaved runs
+        // measured single-stream decode at 0.797-0.831 of none (0.9335 before
+        // the merge) and dual-stream at 0.731 (0.781 before).  Prefill and
+        // guess blocks pass several tokens, count feeds the grid, and the
+        // merge measured 2.514-2.521 of none on a 7,221-token prompt (2.79
+        // before).  Splitting on tokens and not on count keeps one layout per
+        // call: the merge's 258-float records and the three-kernel path's
+        // per-key rows share the same score buffer.
+        if (!q8_values && tokens >= 2 && key_launch >= 512 && splits >= 2 &&
             heads_per_kv >= 2 && heads_per_kv <= kHeadsPerKvMax) {
             const int split_width = int((int64_t(key_launch) + splits - 1) / splits);
             hipLaunchKernelGGL(resident_fused_split, dim3(splits, kv_heads, count), dim3(256), 0, s,

@@ -147,7 +147,7 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 
 - 7221-token prefill，交错 3 轮：none 4791/4804/4813 ms，tq 12076/12075/12113 ms，比值 2.514–2.521（改前 13440 ms / 2.79×）⇒ **-10.1% 耗时 / +11.3% tok/s**；8 token 逐位一致。
 - 512-token 单流 decode，交错 3 轮：none 75.28 / tq 61.16 tok/s（比值 0.797–0.831，**-18.8%**），前 8 token 逐位一致；与历史 -6.65% 的 12 点差额**归因未定**（新 kernel 只影响 `key_launch ≥ 512` 的最后 23 步，不足以解释）。
-- **归因（2026-11-27）**：归并让 prefill 变快、decode 变慢。prefill 的 grid 第三维 `count = chunk`（4 token）提供并行度；decode 时 `count = 1`，grid 只剩 4–6 个 block（旧 kernel 32–48）。**生产形态（decode 为主）用新 kernel 是净损失**。待办：`attend()` 按 `tokens` 分流（`tokens == 1` 走旧 per-head split kernel），未实施未测；`resident_values` 与 `attention_chunk_kernel` 仍未归并。
+- **归因（2026-11-27）**：归并让 prefill 变快、decode 变慢。prefill 的 grid 第三维 `count = chunk`（4 token）提供并行度；decode 时 `count = 1`，grid 只剩 4–6 个 block（旧 kernel 32–48）。**生产形态（decode 为主）用新 kernel 是净损失**。**已分流（2026-11-27）**：`attend()` 只在 `tokens >= 2` 时用归并 kernel（`attention.hip:448`），逐 token decode 回三 kernel 路径；双并发 512 合计 70.63/75.97 = **0.930**（回归版 0.731、改前 0.781），7221-token prefill TTFT 12.05/4.83 = 2.495× 保持；单流 tq 自报 152.9 tok/s 因草稿接受 408/414（none 65/106）**不可比**、未解释；`resident_values` 与 `attention_chunk_kernel` 仍未归并。
 
 ### 262144 生产配置
 
