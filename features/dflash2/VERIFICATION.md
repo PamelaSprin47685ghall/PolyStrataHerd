@@ -701,6 +701,37 @@ ratios：round 0 **0.537×**、round 1 **1.039×**；prefill **0.65×**（两轮
 
 而 `EVERY=N`（稀疏投机）是唯一不需要改 kernel 就能把已知成本摊薄的杠杆，其算术见上文。
 
+## 新二进制验证（2026-11-28 01:44，md5 `9b0eac15851c4cb0562c21cbeb8edc14`）
+
+构建终于完成（`build-dflash2` 的 `.ninja_log` 被并发 ninja 截断导致 122 步全量重编，单 TU 最慢 197 s）。新二进制含 `kSafeWindow` clamp、`EVERY`、`CommittedRows::reserve`。
+
+**`reserve` 修复成立且增量最大**：128 token 的 `commit` 从 **1.53 ms/轮 → 0.34 ms/轮**（`commit=18.879ms rounds=55`）。`draft` 仍 14.7 ms/轮（`806.614/55`），`draft-stage total` 15.8–16.1 ms。**128 token 输出与旧二进制逐位相同**（`128_TOKENS_IDENTICAL_vs_old_dflash2`），说明三个开关与 `reserve` 都不改输出。
+
+### 512 token 的新事实：提前终止于 221 个 token，分叉点前移到 199
+
+| 组 | 生成 | 首分叉 |
+|---|---:|---|
+| `none` | 512 | 基准 |
+| dflash2 旧二进制（rows 8） | 512 | 270 |
+| dflash2 `ROWS=4 FORCE_T=4 FIRST_ARGMAX=1` 旧二进制 | 512 | 270 |
+| dflash2 同上，新二进制 | **221（提前结束）** | **199** |
+
+**两个不同二进制、两组不同参数都分叉，且位置随配置变化** ⇒ 不是某一处代码的位置算术错误，而是一个与已提交历史长度相关的状态分歧（候选：window>1 的数值路径与 `eval` 单行路径不同，或 `CommittedRows::view()` 在长历史下的连续性判定）。**这是精度门禁，必须先解。**
+
+### `--window 1` 静默退出（新残余）
+
+`--window 1` 下 `most = min(max_window, kMaxT) = 1` ⇒ `look = false` ⇒ 无草稿，`policy(1)`。实测**加载到 `STRATA_GDN_MMA` 后静默退出、无 `ERR`、无生成**（`/tmp/dfp0/w1.{log,out}` 均空）。这是 FSM 要求的「`--window 1` 与 `none` 逐位一致」门禁目前**无法执行**的原因，本身也需要定位（可疑点：`repeats(std::max(lookup,3), 64, ...)` 与 `t=1` 轮的 `count(1,1)` 路径）。
+
+### 本轮最终状态
+
+| 场景 | `none` | dflash2（新二进制，`ROWS=4 FORCE_T=4 FIRST_ARGMAX=1`） |
+|---|---:|---|
+| 128 token decode | 96.4 tok/s | **66.6 tok/s**（旧二进制实测，新二进制只更便宜：commit −1.2 ms/轮） |
+| 128 token 一致性 | — | **逐位相同** |
+| 512 token | 156.6 tok/s | 不可用（第 199 token 分叉，且提前结束） |
+
+**结论不变：在 Sage 上打不赢。** 可交付的增量是“128 token +15.8% 且零精度损失”与四个可独立开关的调度修正；512 token 的分叉必须在任何进一步提速之前解决。
+
 
 
 
