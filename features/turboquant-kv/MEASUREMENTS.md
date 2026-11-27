@@ -332,6 +332,8 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 
 已回退：`features/turboquant-kv/src/attention.hip` 恢复 3-bit 无预解包状态（`git checkout`），md5 `58cf5f2ecfbb8732b7b7cf226aad01e9`，`ctest -R turbo3` 2/2 PASS，工作树干净。
 
+机制补充（由 `keys=1024` 与「预解包无收益」共同推出）：prefill 分 1024-token 块，每块 `count = 256` 个 chunk，每个 chunk 都重读该块全部 key 的 V。改为 fp32 后每 key 的字节数从 100 B 涨到 1024 B（10×），而 prefill 时间只涨 3% ⇒ **V 阶段受带宽/延迟约束，不受解包 ALU 约束**；这也解释了为什么去掉 unpack 没有收益：把 ALU 换成 10× 字节的 fload 只是换了同量级的成本。真正的改进必须降低「每 chunk 重读全部 key」这一结构（GEMM 式寄存器阻塞或复用上游 Tensile），而不是降低单次解码成本。
+
 下一步（未实施）：(i) 寄存器阻塞的 QK/PV 微内核（每 warp 载入 8 key × 4 dim 到寄存器、做 32 次 FMA，减少 shared 读与依赖停顿）；(ii) 把 prefill 的 K/V 解包成 fp16 后复用上游 Tensile GEMM —— 需要绕过 turboquant 的 KV 布局，工程量最大但能拿到 `none` 的 0.83 s attention。
 
 ## 3-bit prefill 归因（2026-11-27，双配置 kernel 账本）
