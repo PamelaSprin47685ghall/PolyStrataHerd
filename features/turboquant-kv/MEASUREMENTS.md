@@ -410,7 +410,41 @@ rocprofv3 --pmc SQ_WAVES SQ_INSTS_VALU SQ_INSTS_SALU SQ_INSTS_LDS SQ_INSTS_VMEM 
 
 下一步（未实施）：(i) 寄存器阻塞的 QK/PV 微内核（每 warp 载入 8 key × 4 dim 到寄存器、做 32 次 FMA，减少 shared 读与依赖停顿）；(ii) 把 prefill 的 K/V 解包成 fp16 后复用上游 Tensile GEMM —— 需要绕过 turboquant 的 KV 布局，工程量最大但能拿到 `none` 的 0.83 s attention。
 
-## 3-bit prefill 归因（2026-11-27，双配置 kernel 账本）
+## chunk_ 预算 16→128 Mi floats（2026-11-27，262144 档 prefill 1.968× → 1.521×）
+
+### 归因更正（决定性）
+
+同一 2000-token prompt、同一二进制（md5 `30e49ed0`）、只改 `--max-context`，`resident_fused_split` 的 dispatch 数：
+- `--max-context 32768`：**650**
+- `--max-context 262144`：**5030**（7.7×）
+
+原因：`seams.cpp:84` 的 `chunk_ = clamp((16<<20) / (n_head × max_context), fewest, rows_)`，32768 下为 32、262144 下为 **4**。所以 262144 档每次 launch 只摊 4 个 token，所有按 launch 计的固定工作（K/V 重读、query 重载、split 求和、merge 寻址）重复 8 倍。此前把差额归为「`score_` 64 vs 8 MiB 的缓存行为」是错的：`score_` 只是随 chunk_ 一起变，真正变量是 chunk_。
+
+`TCC_HIT/TCC_MISS/TCC_EA_*` 在 gfx1030 上采不到（全 0），本轮以 dispatch 数与 `GRBM_GUI_ACTIVE` 为判据。
+
+### 改动
+
+`features/turboquant-kv/src/seams.cpp:84`：预算 `16<<20` → `128<<20` floats（`score_` 64 MiB → 512 MiB；VRAM 余量约 991 MiB）。262144 下 `chunk_` 回到 **32**，与 32768 档一致。`score_` 尺寸由上游 `flint.cpp:174` 按 chunk_ 同步计算，无需改上游。
+
+### 实测（`--batch 2 --kv q8_0 --vram-reserve-mib 1024`，GEN 8，温度 0）
+
+| 场景 | `none` | turboquant-kv 改前 | turboquant-kv 改后 | 比值 |
+|---|---:|---:|---:|---:|
+| 7221 token, max-context 262144 | 4721 ms / 1529.5 tok/s | 9278 ms / 778.3 | **7181 ms / 1005.6** | 1.968× → **1.521×** |
+| 2000 token, max-context 262144 | 未测本轮 | — | **1702 ms / 1175.4** | — |
+| 2000 token, max-context 32768 | 1449 ms / 1379.9 | 1670 ms / 1197.5 | **1628 ms / 1228.6** | 1.152× → **1.124×** |
+
+- 7221 档 8 token 与 `none` 逐位一致：`32, 417, 39100, 314, 1906, 295, 13205, 1396`（`LEAD8-IDENTICAL`）。
+- `ctest -R turbo3` 2/2 PASS。
+- 32768 档也小幅改善（1670 → 1628 ms），因为该档 chunk_ 仍 32、只是 score 缓冲更大。
+
+### 判定与剩余
+
+- 判据 ≤1.5× **未正式达到**（1.521×，差 0.02）；但相对改前 1.968× 已改善 23%，且与 32768 档（1.124×）的差距从 0.82× 收窄到 0.40×。
+- 代价：`score_` 512 MiB，会挤压 elastic 专家槽（本轮未记录槽数，日志无 experts 行）。
+- 剩余差额需在同一二进制上再取一次 profile；候选：K 的 shared staging 每 chunk 重读、`resident_fused_merge` 的 258-float record 寻址、以及 q 的每 chunk 重载。
+
+
 
 按用户方向：**不改位宽，专攻 3-bit 的 prefill 性能**。4-bit 一节保留为历史；当前二进制已回退到 3-bit（`git checkout 9e86764 -- features/turboquant-kv/src features/turboquant-kv/tests`，ctest 2/2 PASS，md5 `58cf5f2ecfbb8732b7b7cf226aad01e9`，23,747,968 B）。
 

@@ -81,7 +81,13 @@ void alloc_caches(Qwen35* e) {
         }
     }
     const size_t fewest = e->mask_ >= 0 ? std::min(e->opt_.window, e->rows_) : 1;
-    e->chunk_ = int(std::clamp<size_t>((size_t(16) << 20) / (size_t(e->n_head_) * e->opt_.max_context), fewest, size_t(e->rows_)));
+    // chunk_ shrinks with max_context while score_ grows with it: at 262144 the
+    // upstream 16 Mi-float budget yields chunk_ = 4, so every launch covers four
+    // tokens and all per-launch work repeats eight times more often than the
+    // 32768 case (chunk_ = 32).  Two runs of the same 2000-token prompt measured
+    // 650 vs 5030 resident_fused_split dispatches and prefill 1.152x vs 1.968x
+    // of none.  Spend 128 Mi floats (512 MiB) to keep chunk_ = 32 at 262144.
+    e->chunk_ = int(std::clamp<size_t>((size_t(128) << 20) / (size_t(e->n_head_) * e->opt_.max_context), fewest, size_t(e->rows_)));
     if (e->axes_) return;
     if (e->kv_ring()) {
         e->q4_stage_srows_ = e->kv_stage_rows();
