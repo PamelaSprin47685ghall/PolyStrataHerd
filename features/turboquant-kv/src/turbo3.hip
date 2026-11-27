@@ -78,6 +78,7 @@ __global__ void encode(const float* input, Block* cache, int width, int64_t pos,
     __shared__ float v[128];
     __shared__ float norm;
     __shared__ uint8_t indices[128];
+    __shared__ float yq[128];
     const float x = input[row * width + group * 128 + lane];
     v[lane] = x;
     __syncthreads();
@@ -91,7 +92,8 @@ __global__ void encode(const float* input, Block* cache, int width, int64_t pos,
     v[lane] = v[lane] * inv * s1[lane];
     __syncthreads();
     hadamard(v, lane);
-    const int idx = nearest(v[lane] * (0.08838834764831845f * s2[lane]));
+    yq[lane] = v[lane] * (0.08838834764831845f * s2[lane]);
+    const int idx = nearest(yq[lane]);
     indices[lane] = idx;
     __syncthreads();
     if (lane < 32) {
@@ -106,13 +108,17 @@ __global__ void encode(const float* input, Block* cache, int width, int64_t pos,
         dst->qh[lane] = high;
     }
     if (lane == 0) {
-        float sum = 0.0f;
-        for (int i = 0; i < 128; ++i) {
-            const float c = centroids[indices[i]];
-            sum += c*c;
-        }
-        const float recon = sqrtf(sum);
-        dst->norm = __float2half(recon > 1e-10f ? norm / recon : norm);
+float sum = 0.0f, dot = 0.0f;
+    for (int i = 0; i < 128; ++i) {
+        const float c = centroids[indices[i]];
+        sum += c*c;
+        dot += yq[i] * c;
+    }
+    // Least-squares optimal reconstruction scale: alpha = <y,c>/||c||^2,
+    // stored in the norm field; fall back to the L2 scale on degenerate rows.
+    dst->norm = __float2half(dot > 0.0f && sum > 1e-20f
+                                 ? norm * dot / sum
+                                 : (sum > 1e-10f ? norm / sqrtf(sum) : norm));
     }
 }
 

@@ -677,6 +677,44 @@ Teacher-forced logits（`herd-sage-logits`，22-token prompt + 8 decode token = 
 - 命令与产物：`/tmp/tqqual/run.sh`；输出 `/tmp/tqqual/{A,B,C}.out`、日志 `/tmp/tqqual/{A,B,C}.log`；logits `/tmp/tqqual/logits-{none,tq,q8v}.bin`。
 - 未测：更长的 2047-token prompt 下退化起点、`--batch 1`、以及 Turbo3 质心表重训或 V 改 4-bit 的替代方案。
 
+## V 行最小二乘尺度（2026-11-27）
+
+### 推导
+
+encode 的线性部分 `A = (1/√128)·S2·H·S1` 为正交阵（H·Hᵀ = 128·I），故 `y = A x / norm`、`x̂ = norm'·Aᵀc`。最小化 `‖x − α·Aᵀc‖²` 得
+
+`α_ls = ⟨x, Aᵀc⟩ / ‖Aᵀc‖² = norm·⟨y, c⟩ / ‖c‖²`
+
+原实现存 `α_l2 = norm / ‖c‖`（`recon = √Σc²`），仅在 y ∝ c 时相等；实测 `‖y‖ = 1`、`‖c‖ ≈ 0.332`，故 α_l2 系统性偏大。fp16 安全（α_ls ∈ [0,3]·norm，与 α_l2 = 3.01·norm 同量级）。
+
+### 改动（不改位宽、行大小 50 B、质心表、WHT/符号表、attention kernel）
+
+`src/turbo3.hip` encode：新增 `__shared__ float yq[128]`；`nearest` 的实参先落到 `yq[lane]`；`lane==0` 段同时求 `Σc²` 与 `dot = Σ yq[i]·c_i`，存 `dst->norm = dot > 0 && sum > 1e-20 ? norm·dot/sum : (sum > 1e-10 ? norm/√sum : norm)`（dot ≤ 0 退回 L2 尺度以避符号翻转）。decode 一字未改。`tests/turbo3_reference.hpp` 的 CPU 参考实现同步为 α_ls（否则 codec 的 1-ULP norm 断言失败）。
+
+### 质量（teacher-forced 9 样本 = 22-token prompt + 8 decode token，vocab 248320）
+
+| 配置 | mean KL | max KL | top-1 |
+|---|---:|---:|---:|
+| 3-bit α_l2（改前） | 0.00591 | 0.02644 | 8/9 |
+| **3-bit α_ls** | **0.00565** | **0.02558** | **9/9** |
+
+判据 mean ≤ 0.01 / max ≤ 0.1 / top-1 ≥ 0.95 ⇒ **PASS**。top-1 首次达到 9/9。
+
+### 512-token 贪心（temperature=0、22-token 真实 prompt、`--batch 2 --max-context 262144 --kv q8_0 --vram-reserve-mib 1024`）
+
+| 配置 | 与 none 首个分叉 | uniq | 最优周期 | 匹配率 | 最长连续匹配 |
+|---|---:|---:|---:|---:|---:|
+| `none` | — | 136 | 91 | 0.088 | 29 |
+| 3-bit α_l2（改前） | 第 23 | 47 | 55 | **1.000** | **457** |
+| **3-bit α_ls** | **第 47** | **141** | 38 | **0.112** | **10** |
+
+- period-55 完全周期（匹配率 1.000、最长 457）消失；匹配率 0.112、最长 10，与 `none` 同量级。
+- 分叉点从第 23 后移到第 47，前 8 token 与 `none` 逐位一致。
+
+### 状态
+
+`ctest --test-dir build-turbo -R turbo3` **2/2 PASS**；二进制 `build-turbo/upstream/strata-poly` md5 `e5238b5c25a27e7d1a884ab32d870be1`。prefill 与双并发的性能回归本轮未测（encode 多 128 次乘加/行，历史上 encode pass 仅 3–4 ms）；**未测项**：7221 prefill 262144 档比值、双并发 512 比值。
+
 ## decode 分流（2026-11-27）
 
 `attend()` 的归并门槛加入 `tokens >= 2`（`attention.hip:448`）：逐 token 的 decode 走旧三 kernel 路径（`resident_scores` / `resident_softmax` / `resident_values`），prefill 与 guess block（`tokens >= 2`）仍走 kv_head 归并。分流键是 `tokens` 而不是 `count`，因为归并的 258-float record 与三 kernel 的 per-key 行共用同一个 `score` 缓冲，一次调用只能有一种布局。

@@ -82,15 +82,17 @@ inline void encode(const float *src, uint8_t *dst) {
     for (float &v:x) v*=inv;
     wht(x);
     std::memset(dst,0,bytes);
-    float recon=0;
+    float recon=0, dot=0;
     for (int i=0;i<values;++i) {
         int q=index(x[i]);
         dst[2+i/4] |= static_cast<uint8_t>((q&3)<<((i%4)*2));
         dst[34+i/8] |= static_cast<uint8_t>((q>>2)<<(i%8));
         recon+=centroids[q]*centroids[q];
+        dot+=x[i]*centroids[q];
     }
-    recon=std::sqrt(recon);
-    uint16_t h=to_half(recon>1e-10f ? norm/recon : norm);
+    // Least-squares optimal scale <y,c>/||c||^2, matching the GPU encoder.
+    uint16_t h=to_half(dot>0.0f && recon>1e-20f ? norm*dot/recon
+                     : (recon>1e-10f ? norm/std::sqrt(recon) : norm));
     dst[0]=static_cast<uint8_t>(h); dst[1]=static_cast<uint8_t>(h>>8);
 }
 inline void decode(const uint8_t *src, float *dst) {
