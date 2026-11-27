@@ -181,6 +181,13 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 - 性能：7221-token prefill 2.492×（3-bit 2.495×，+32% V 解码量在 prefill 无额外代价）、单流 512 decode 0.927、**双并发合计 0.806–0.811（2 轮；3-bit 为 0.930）**——132 B/头 V 行在双流带宽压力下代价更大，这是质量的直接价格。`ctest -R turbo3` 2/2 PASS；md5 `cd727c85ce5183702efd8e03efc0d60d`。
 - `scripts/serve-sage-a1p5.sh` 默认仍为 `none`：4-bit 修复了质量，但双并发 decode 代价 -19%，切换生产默认值需要明确接受该代价并补满 262144 实测。
 
+### 满载 262144 验收（2026-11-27）
+
+- 上下文上限：prompt 长度 = `--max-context` 会被拒（`ERR prompt (262144 tokens) + max_new (8) exceeds the context`），可用上限 **262136**。
+- `none`（默认）/262,136-token 真实 prompt/GEN 8：**exit 0**，prefill **1,204,601 ms = 217.6 tok/s**，decode 8 token 663 ms，输出 `198,262,46369,1102,74451,25,198,262`，**10179/10240 专家**，末余 980 MiB，整进程 wall 1224.8 s。吞吐随长度衰减：82k→558 tok/s、210k→265、262k→218。
+- `turboquant-kv`（3-bit、`score_` 512 MiB）：**exit 124**（1750 s 上限），prefill 到 **156,467/262,136（59.7%）**、90.2 tok/s、9798/10240 专家、无 OOM。⇒ **7k 时的 1.521× 不能外推到长上下文**：turboquant 在 102,400 token 时实测 137.5 tok/s，而 `none` 在 81,920 时 558.4、209,715 时 264.7（不同进度点，非同点对照；插值未实测），10 万量级的差距约 3–4×。262k 满载只能用 `none`。
+- 未测：turboquant 完整满载 TTFT、32k/64k 档的比值曲线（划定适用区间所需）。
+
 ### 262144 生产配置
 
 `runtime/sage-a1p5/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`。

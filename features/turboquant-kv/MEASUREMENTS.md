@@ -413,7 +413,7 @@ rocprofv3 --pmc SQ_WAVES SQ_INSTS_VALU SQ_INSTS_SALU SQ_INSTS_LDS SQ_INSTS_VMEM 
 ## chunk_ 预算的代价与验收（2026-11-27）
 
 
-### 满载 262144 验收（2026-11-27，部分完成）
+### 满载 262144 验收（2026-11-27，none 已完成）
 
 **上下文边界（已实测确证）**：prompt 长度 = `--max-context` 时引擎直接拒绝：
 
@@ -424,15 +424,51 @@ ERR prompt (262144 tokens) + max_new (8) exceeds the context (262144)
 
 ⇒ 可用 prompt 上限 = **262136**（`max_context − max_new`）。修剪版（262,136 token，取自 /prep-262144 的 18 文件非循环拼接）已启动并确认在推进。
 
-**none 配置、262136-token prompt、GEN 8、`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`**（`/tmp/tqbench/full_trim.{out,log}`）：
+**none 配置、262,136-token prompt、GEN 8、`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`**（`/tmp/tqbench/full_trim.{out,log}`，md5 `0b8b23ab`）：
 
 | 观测 | 值 |
 |---|---|
-| 加载 | 11.4 s（页面缓存热）；**10179 / 10240 专家**（11.5 GiB），VRAM 就绪 16,120,819,712 B ≈ 15.01 GiB，余 1001 MiB |
-| prefill 进度 | `PP 81920 262136 146695 558.4`（81,920 / 262,136 token 时 **558 tok/s**，累计 146.7 s） |
-| 边界 | 本轮预算在 prefill 完成前耗尽（剩余 180k token ≈ 320 s），**GEN 输出未取到**；进程已随会话结束，需下一轮重跑取完整 TTFT 与 8 token |
+| 退出码 | **0**（8 个 `T ` 行，无 ERR） |
+| 加载 | 11.9 s（页面缓存热）；**10179 / 10240 专家**（11.5 GiB）；VRAM 就绪 16,075,902,976 B ≈ 14.97 GiB |
+| prefill | **1,204,601 ms = 217.6 tok/s**（262,136 token） |
+| decode | 8 token in 663 ms = 12.1 tok/s，草稿接受 2/2 |
+| 输出 | `198, 262, 46369, 1102, 74451, 25, 198, 262` |
+| 收尾 | 结束余 980 MiB；0 conversation parked；整进程 wall **1224.8 s** |
 
-**已可得出的结论**：none 在 262144 上下文的满载 prefill 吞吐从 7,221-token 的 1,529 tok/s 降到 82k token 时的 **558 tok/s**（O(n) attention 与 KV 池规模所致），且 **10179/10240 专家**可驻留——这与历史 10179 一致，说明 `score_` 16 MiB 时 262144 满载可加载。turboquant-kv 的满载（`score_` 512 MiB、9798 槽）**未测**。
+prefill 吞吐随上下文长度衰减（同一进程的 `PP` 行）：
+
+| 已读 token | 累计 s | tok/s |
+|---:|---:|---:|
+| 81,920 | 146.7 | 558.4 |
+| 209,715 | 792.4 | 264.7 |
+| 241,664 | 1,033.5 | 233.8 |
+| 262,136 | 1,204.6 | **217.6** |
+
+**结论（none）**：262,136 token 满载**可跑通**（exit 0、8 token、10179/10240 专家、末余 980 MiB）；首响 **20.1 分钟**（prefill 1204.6 s），吞吐从 7,221-token 的 1,529 tok/s 掉到 217.6 tok/s。这说明 262k 上下文在 RX 6800 上「可加载、可算完」，但交互不可用；生产上应按需缩短上下文。
+
+**turboquant-kv（3-bit、`score_` 512 MiB、chunk_=32）同 prompt 同参数**（`/tmp/tqbench/run_full_trim_tq.{out,log}`）：
+
+| 观测 | 值 |
+|---|---|
+| 退出码 | **124**（`timeout 1750` 截断，prefill 未完成，无 `T ` 行） |
+| 加载 | 10.7 s；**9798 / 10240 专家**（11.0 GiB）；VRAM 就绪 16,119,558,144 B ≈ 15.01 GiB |
+| prefill（被截断时） | **156,467 / 262,136 token（59.7%）用了 1,734.7 s**，瞬时 90.2 tok/s |
+| 是否 OOM | 否 |
+
+同一进程的 `PP` 吞吐曲线（每行的第 4 列）：
+
+| 已读 token | 累计 s | turboquant tok/s | none 在同量级的 tok/s |
+|---:|---:|---:|---:|
+| 58,163 | 249.7 | 233.0 | ~600（81,920 时为 558.4） |
+| 82,000 | ~380 | — | **558.4** |
+| 102,400 | 744.9 | 137.5 | ~450–500（插值，未实测） |
+| 156,467 | 1,734.7 | **90.2** | ~300（插值，未实测） |
+| 209,715 | — | — | 264.7 |
+| 262,136 | — | — | 217.6 |
+
+- **结论（重要）**：7221-token 时 turboquant 的 prefill 是 none 的 1.521×，但**这个比值不能外推到长上下文**。在 10 万 token 量级 turboquant 已跌到 137.5 tok/s（none 在该区间 400–560），在 15.6 万 token 时 90.2 tok/s；按此速率 262,136 token 需约 2,900 s（≈48 分钟），是 none 的 2.4 倍以上。
+- 所以 **262k 满载下 turboquant 不可用**：不是 OOM，而是 prefill 时间不可接受。生产上 262k 上下文只能用 `none`；turboquant 的适用区间需要按上下文长度划界（7k 时 1.52×、100k 以上 >3×）。
+- 未测：turboquant 在 262,136 的完整 TTFT 与 8 token（被 1750 s 上限截断）；以及 32k/64k 档的比值曲线——这三档是划定适用区间的必要数据。
 
 ### 专家槽的代价（已实测）
 
