@@ -310,6 +310,63 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 - 机制：prefill 的 grid 第三维 `count = chunk`（每次 4 token）提供并行度；decode 时 `count = 1`，grid 只剩 `dim3(splits≈2–3, kv_heads=2, 1) = 4–6 个 block`，旧 kernel 是 `dim3(splits, heads=16, 1) = 32–48 个 block`。归并后每 block 内 8 个 query head 串行复用一份 V 行，用串行度换掉了并行度。
 - 因此**生产形态（`--batch 2`，以 decode 为主）用新 kernel 是净损失**。
 
+## resident_fused_split PMC 与寄存器阻塞修复（2026-11-27）
+
+### PMC 采集（rocprofv3，同二进制 3-bit 无预解包，md5 \`58cf5f2e\`）
+
+命令：2000-token 真实 prompt、\`GEN 8\`、\`--max-context 32768 --batch 2 --kv q8_0 --vram-reserve-mib 1024\`：
+
+\`\`\`sh
+rocprofv3 --pmc SQ_WAVES SQ_INSTS_VALU SQ_INSTS_SALU SQ_INSTS_LDS SQ_INSTS_VMEM GRBM_GUI_ACTIVE \\
+  --kernel-trace --kernel-include-regex resident_fused_split \\
+  --replay-mode kernel --kernel-replay-beta-enabled -f csv -o /tmp/pmc/tq -- strata-poly ...
+\`\`\`
+
+聚合（650 个 dispatch，kernel 属性 VGPR 48 / SGPR 128 / LDS 9,216 B / workgroup 256）：
+
+| 计数器 | 总量 |
+|---|---:|
+| GRBM_GUI_ACTIVE（活跃 CU-cycle） | 1,077,512,666 |
+| SQ_WAVES | 2,553,832 |
+| SQ_INSTS_VALU | 75,180,915,374 |
+| SQ_INSTS_SALU | 43,700,057,638 |
+| SQ_INSTS_LDS | 11,281,004,382 |
+| SQ_INSTS_VMEM | ≈0 |
+
+派生：waves/dispatch 3,929；cycles/CU 1,657,712；**VALU per wave-cycle 0.018**（每 55 cycle 才发一条 VALU）；**SALU/VALU 0.581**；LDS/VALU 0.150；VMEM/VALU ≈0；总指令/wave 50,967。
+
+### 判定
+
+- **不是 H1（occupancy）**：LDS 9,216 B、VGPR 48 ⇒ 每 CU 可驻 7 blocks = 56 waves，waves/dispatch 3,929 也远超「1–2 wave」。
+- **不是 H3（LDS 带宽）**：LDS/VALU 仅 0.15。
+- **不是 H4（global 延迟）**：VMEM/VALU ≈ 0（q/scales 由 L2 命中，计数上不成为压力）。
+- **是 H2（依赖/串行停顿）+ SALU 过重**：VALU 每 wave-cycle 0.018，同时 SALU 达 VALU 的 58%（64-bit 地址运算、循环控制、\`key < end\` 分支）。score 段每 head 的 \`dot\` 是 8 长 FMA 依赖链 + 5 次 \`__shfl_xor\`（每次约 10–20 cycle），8 个 head 串行；每批 4 次 \`__syncthreads\`，softmax 段只有 8 个线程活跃、其余 248 线程空等。
+
+### 修复（已实施，逐位等价）
+
+\`attention.hip\` 的 score 段：把本批 key 的 8 个 K 值与 8 个 scales **读进寄存器一次**（\`kreg[8]\`、\`sreg[8]\`），8 个 query head 复用。每 head 的乘加仍是 \`dot += (q[lane + t*32] * kreg[t]) * sreg[t]\`，t = 0..7 顺序与 \`__shfl_xor 16..1\` 归约树逐字不变 ⇒ 逐位等价；LDS 读 8→1、\`__half2float\` 8→1 per key。未动 barrier 数、shared 布局、V 阶段、merge、decode。
+
+### 实测（\`--batch 2 --kv q8_0 --vram-reserve-mib 1024\`，GEN 8）
+
+| prompt | 档 | \`none\` | 3-bit 改前 | 3-bit 改后 | 比值改前 → 改后 |
+|---|---:|---:|---:|---:|---:|
+| 2000 token | 32768 | 1449 ms / 1379.9 tok/s | 3145 ms / 635.9 tok/s | **1670 ms / 1197.5 tok/s** | 2.170× → **1.152×** |
+| 7221 token | 262144 | 4714 ms / 1531.7 tok/s | 12076–12113 ms / 596–598 tok/s | **9278 ms / 778.3 tok/s** | 2.495–2.521× → **1.968×** |
+
+- 两个档的 8 个输出 token 均与 \`none\` 逐位一致（2000 档 \`2357,1881,27551,1212,14,17,7060,16\`；7221 档 \`32,417,39100,314,1906,295,13205,1396\`）。
+- \`ctest --test-dir build-turbo -R turbo3\`：**2/2 PASS**（1.24 s）。二进制 md5 \`30e49ed078f0650fd848dfc4effe4468\`，字节数不变 23,747,968。
+- 2000 档 prefill **-47%**（3145 → 1670 ms），262144 档 **-23%**（12076 → 9278 ms）。
+
+### 剩余瓶颈
+
+判据「≤1.5×」在 262144 档未达（1.968×），而 32768 档已达 1.152×。两档差 0.8× 与改前观察一致：来自 \`score_\` 缓冲 64 MiB（\`chunk_ × n_head × max_context × 4 B\`）的缓存行为，与 attention 计算量无关。下一步应针对 \`chunk_\` 4→8/16（\`score_\` 64→128 MiB，VRAM 余量约 991 MiB）或减小 score 缓冲的元素宽度；本轮未实施。
+
+### 未测
+
+- 修复后的 PMC 复采（VALU per wave-cycle 是否上升）未做。
+- 512-token 单流 / 双并发 decode 回归未测（decode 走 \`tokens == 1\` 的三 kernel 路径，本修复只影响 score 段的 K 寄存器化，理论上同值）。
+- \`--max-context 65536\`、\`--batch 1\` 未测。
+
 ## V 预解包（2026-11-27，负结果，已回滚）
 
 目标：prefill 每个 chunk（`chunk_ = 4`）都把全部 `key_launch` 个 key 的 V 行重新解包；改为每 (key, kv_head) 解包一次到 fp32 缓冲（`keys × kv_heads × 256 × 4 B`），`resident_fused_split` 从缓冲读 float。

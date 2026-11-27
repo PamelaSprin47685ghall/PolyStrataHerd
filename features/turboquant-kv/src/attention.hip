@@ -225,17 +225,28 @@ __global__ void resident_fused_split(const float* query, const unsigned char* ke
         // The multiply-add stays ((q * code) * scale) in key/dim order, so the
         // result is bit-identical to the per-head decode it replaces.
         const int64_t key = base + warp;
+        // Register-block the key's decoded codes and its eight scales once for
+        // the whole head loop.  The multiply-add sequence per head stays
+        // ((q[t] * code[t]) * scale[t]) in t = 0..7 order with the same
+        // __shfl_xor tree, so the result is bit-identical; only the number of
+        // LDS reads and half->float conversions drops eightfold.
+        float kreg[8], sreg[8];
+        const bool live = key < end;
+        if (live) {
+            for (int t = 0; t < 8; ++t) kreg[t] = stage[warp][lane + t * 32];
+            const unsigned char* kr = keys + key * (width + width / 16);
+            const __half* scales = reinterpret_cast<const __half*>(kr + width) + int64_t(kh) * 8;
+            for (int t = 0; t < 8; ++t) sreg[t] = __half2float(scales[t]);
+        }
         for (int h = 0; h < hpb; ++h) {
             float dot = 0.0f;
-            if (key < end) {
-                const unsigned char* kr = keys + key * (width + width / 16);
-                const __half* scales = reinterpret_cast<const __half*>(kr + width) + int64_t(kh) * 8;
+            if (live) {
                 const float* q = query + (int64_t(first + row) * heads + head0 + h) * 256;
-                for (int j = lane; j < 256; j += 32)
-                    dot += (q[j] * stage[warp][j]) * __half2float(scales[j / 32]);
+                for (int t = 0; t < 8; ++t)
+                    dot += (q[lane + t * 32] * kreg[t]) * sreg[t];
                 for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
             }
-            if (lane == 0) scores[warp][h] = key < end ? dot * scale : -INFINITY;
+            if (lane == 0) scores[warp][h] = live ? dot * scale : -INFINITY;
         }
         __syncthreads();
         // One thread per query head keeps each head's softmax recurrence in

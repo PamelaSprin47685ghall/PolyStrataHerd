@@ -155,6 +155,13 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 - Teacher-forced 9 样本 logits：Turbo3 V vs `none` mean KL **0.00591**、max 0.02644、top-1 **8/9**（0.95 阈值不过）；Q8 V vs `none` **KL 0、top-1 9/9 逐位相同**。
 - 结论：**Turbo3 V 是唯一误差源**，K（Q8_0）与 kernel 路径零贡献；单步误差小但贪心级联成周期退化。`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES` 已改为 `none`；省约 0.85 GiB KV 需显式 `HERD_MODULES=turboquant-kv` 并接受质量风险。明细见 `features/turboquant-kv/MEASUREMENTS.md`。
 
+### 3-bit prefill PMC 归因与寄存器阻塞修复（2026-11-27）
+
+- PMC（rocprofv3，2000-token、\`--max-context 32768\`、650 dispatch）：VALU per wave-cycle **0.018**、SALU/VALU **0.581**、LDS/VALU 0.150、VMEM/VALU ≈0；VGPR 48 / LDS 9,216 B ⇒ 不是 occupancy、不是 LDS 带宽、不是 global 带宽，是**依赖停顿 + SALU 过重**。
+- 修复：score 段把每批 key 的 8 个 K 值与 8 个 scales 读进 \`kreg[8]/sreg[8]\`，8 个 head 复用；乘加顺序与 shfl 树不变 ⇒ 逐位等价。LDS 读与 \`__half2float\` 各降 8×。
+- 实测：2000-token（32768 档）3145 → **1670 ms** vs none 1449（2.170× → **1.152×**）；7221-token（262144 档）12076 → **9278 ms** vs none 4714（2.495× → **1.968×**）。两档 8 token 均逐位一致；ctest 2/2；md5 \`30e49ed0\`。
+- 剩余：262144 档未达 1.5×，差额来自 \`score_\` 64 MiB 的缓存行为；下一步 \`chunk_\` 4→8/16。
+
 ### 3-bit prefill 慢 2.5× 的归因（2026-11-27，双配置 kernel 账本）
 
 - 参数：7221-token 真实 prompt、`GEN 8`、`--max-context 32768 --batch 2 --kv q8_0 --vram-reserve-mib 1024`、`rocprofv3 --kernel-trace --stats`；两配置同二进制（3-bit，md5 `58cf5f2e`）、8 token 全同。
