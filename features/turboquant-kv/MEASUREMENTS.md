@@ -139,8 +139,11 @@ DB：`/tmp/tqprof/jykj-Precision-T7600/344893_results.db`；存储 21 s；驱动
 
 - **长 prefill 根本不走 `attention_chunk_kernel`**：`kv_ring()` 为假时 `run_attn` 走 `attend()`，其 `resident_fused_split` 就是全部 attention。这解释了为什么把 `attention_chunk_kernel` 的 barrier 减 4 倍对 TTFT 毫无影响——那条路径在前向里没执行。
 - `resident_fused_split` 5030 次 dispatch ≈ 2000 token / `chunk_`(4) × 10 层：**每次 kernel 只摊 4 个 token**，query 重载、8 个 split 的固定开销与 merge 全部无法摊销。
-- `score_` 约束：上游 `kScoreFloats = 16 Mi` floats，`chunk_ = clamp(kScoreFloats/(n_head×max_context), fewest, rows) = 4`；缓冲为 `chunk_ × n_head × max_context × 4 B` = 67 MB。
-- `score_` 的分配已确认：HIP 路径由 `qwen35.cpp:400` 的 `fbuf(chunk_ * n_head_ * max_context)` 在 `alloc_caches` 内请求，两次 alloc 都重算同一个 `chunk_`，因此改预算会同步生效且一致。
+- `score_` 约束（**两分法，2026-11-27 更正**）：
+  - **分配字节数** = `chunk_ × n_head × max_context × 4 B`（上游 `flint.cpp:174-175`：`score_n_ = chunk_ * n_head_ * max_context; score_ = fbuf(score_n_)`；HIP 路径同一式，262144 下 4 × 16 × 262144 × 4 B = 67 MB）。
+  - **传给 `attend` 的 `score_stride` 参数** = `max_context`（`seams.cpp:220` 与 `:267` 调用 `attend(..., e->score_, e->chunk_, e->opt_.max_context)`），因此 `splits = min(score_stride / 258, ceil(key_launch / 256))` 中第一项在 262144 下为 1016，**splits 只由 key_launch 决定、与 chunk_ 无关**。
+  - **`chunk_` 的最终写入者是 feature module**：`seams.cpp:84` 的 morph（`turboquant-kv.alloc_caches`，seams.cpp:61/:347）按 `clamp((16<<20) / (n_head × max_context), fewest, rows)` 写入；改预算（`16<<20` → `32<<20`）即同步改 score_ 尺寸，无需改上游。
+- 上一版此处写作「`score_` 的分配已确认：HIP 路径由 `qwen35.cpp:400` 的 `fbuf(...)` 在 `alloc_caches` 内请求」——分配式正确，但把 `score_stride` 误当 `chunk_ × n_head × max_context`；本更正不改变任何实测数字。
 - 已试并回滚：把 score 预算 16 Mi → 32 Mi（262144 下 `chunk_` 4→8）。7221-token TTFT 13.40 → **13.00 s**（-3.0%），decode 79.04 → **75.07** tok/s。**无实质收益、decode 反而更差，已回滚**：`md5sum strata-poly` 复原为 `5395055cc865bf30b34f0e7f1127ddd9`。日志 `/tmp/tqbench/longctx-tq.log`（该轮）、旧值见上一节。
 - 由此可排除「dispatch 固定开销」这一假设：dispatch 数减半但 TTFT 几乎不动。剩余唯一未被排除的假设是 `resident_fused_split` 自身的 block 内效率（8 个 split × 16 head 的 query 重载、每 key 的 3 次 `expf`、V 行被 8 个 head 各解一次）。下一步需看 profiler 里单次 dispatch 的 duration 分布，而不是总数。
 
