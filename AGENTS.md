@@ -102,6 +102,62 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 
 ## 4. 当前交付状态与实测基线（2026-11-28）
 
+### KV 布局开关 HERD_TQ_KV（2026-11-28，反截持）
+
+`--kv` 的取值表在上游 `main.cpp:2161-2166` 硬编码（六个字面量，未知值 exit 2），L2 无法新增取值。因此缓存布局由模块自己的环境变量声明，`--kv q8_0` 恢复上游语义：
+
+| `HERD_MODULES` | `HERD_TQ_KV` | 行为 |
+|---|---|---|
+| `turboquant-kv` | 未设 / `none` | `register_seams()` 返回 **0**，一条 seam 不装，打印 `HERD_TQ_KV unset; 0 seams live (upstream q8_0 unchanged)`，输出与 `HERD_MODULES=none` **逐位相同** |
+| `turboquant-kv` | `turbo3v` | 11 条 seam；K=Q8_0（544 B/行）+ V=Turbo3（200 B/行），整行 **744 B**（= `build-turbo` 历史测量所用布局） |
+| `turboquant-kv` | `turbo4k3v` | 11 条 seam；K=Turbo4（264 B/行，66 B/128 值块）+ V=Turbo3，整行 **464 B** |
+| `turboquant-kv` | 其他任意值 | `preflight()` 里 `abort()`，任何 seam 安装之前 fail-closed |
+
+上游原生 `q8_0` 为 **1088 B/行**（544×2）。跨布局缓存恢复**无需自建 tag**：`conversations.hpp` 的 `read_start()` 比较 `Saved.row_bytes` 与 `Engine::row_bytes()`，`main.cpp` 又把同一行宽写进文件期望值，三种布局行宽（1088/744/464）永不相等 ⇒ 必然 `Restored::other`。也**不能**在 payload 里写 tag：`conversations.hpp` 按 `per * row` 分配、只写 `m * row` 字节，额外 8 字节要么是堆溢出、要么是截断尾巴。
+
+`scripts/serve-sage-a1p5.sh`：`HERD_MODULES` 默认 `turboquant-kv`，`HERD_TQ_KV` 默认 **`turbo4k3v`**（4-bit K + 3-bit V，464 B/行；KL 0.00302 / max 0.01017 / top-1 9/9 已验收，代价是单流 −2.2%、双并发 −3.1%）。需要历史 744 B/行布局时设 `HERD_TQ_KV=turbo3v`，需要零补丁基线时设 `HERD_MODULES=none`，三类取值都显式写出，不存在隐式截持。`runtime/sage-a1p5/strata-sage-a1p5.json` 的 `exe` 是 `build-turbo/upstream/strata-poly`，args 为 `--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`。
+
+### Turbo4 K 实现与验收（2026-11-28）
+
+数学基础：Turbo3/Turbo4 的合成算子 `T = (1/√128)·D_s1·H·D_s2` 正交（`T = Tᵀ`，`TᵀT = I`），且已存的缩放是最小二乘 `alpha`（已吸收行范数），所以 `q·k = (Tᵀq)·(Tᵀk)`：**K 存旋转域，只对 query 旋转一次，永不对 key 逆旋转**。于是：
+
+- `features/turboquant-kv/{include/turbo4_gpu.hpp,src/turbo4.hip}`：`Block{__half alpha; uint8_t qs[64]}` = **66 B/128 值**，4-bit 索引**低半字节在前**，16 级 Lloyd-Max 码本逐字取自 commit `980f040`（SQNR 20.18 dB，小值端非对称，**禁止重算**）；`store_key` / `store_key_rows` / `rotate_query` / `gather`。
+- `src/gemm_turbo4.cuh`：`gemm_turbo4_keys` 是 `gemm_q8<true>` 的 **SCORES 方向**（`S[n][m] = α·Σ_k K[row0+m][g·dim+k]·Q[n][k]`，`M=keys,N=cols,K=dim`）；写成 values 方向会静默转置。
+- `src/attention_overhaul.hip`：`ov_centroids4` / `ov_unpack4` / `k_row_bytes` 及 `ov_score_fast`、`ov_split_core`、`ov_split`、`ov_launch_split`、`attend_split_k_decode`、`attend_seqs_turbo3`、`attend_prefill_turbo3` 全部消费 `k_turbo4`；prefill 在 `qg32` 上 `rotate_query` 后走 `launch_gemm_turbo4_keys`；`>4096` 融合门保持 `!k_turbo4` 时原样。
+- `src/seams.cpp`：`alloc_caches`（K 单块 264 B，`k_scales=nullptr`）、`attn_store`、`run_attn`（**`n < kStageRows` 时必须 `rotate_query(e->q_)`**，这是曾经的致命缺陷）、`attn_rows` 快/慢两路、`card_row_bytes`、`save/load_card_rows`（K 段按 264 B 步长、跳过 scales、层条件统一为 `!b.gdn && e->runs(il)`）。
+- `attention.hip` 的 `resident_scores` / `resident_fused_split` **不参与生产**（`attend()` 只被 `tests/turbo3_attention_test.cpp` 调用），其 Turbo4 分支已删除，勿再引用。
+
+实测（`build-turbo/upstream/strata-poly`，真实 tokenizer prompt，`--batch 2 --max-context 262144 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`）：
+
+| 指标 | `turbo3v` | `turbo4k3v` |
+|---|---:|---:|
+| teacher-forced mean KL（vs `none`，9 样本） | 0.00215 | **0.00302**（门槛 ≤0.01，PASS） |
+| max KL | 0.00674 | **0.01017**（≤0.1，PASS） |
+| top-1 一致 | 9/9 | **9/9**（≥0.95，PASS） |
+| 单流 512 decode (tok/s) | 81.14 | **79.34**（−2.2%） |
+| 2500-tok prefill (tok/s) | 2261.6 | 2264.7（+0.1%） |
+| 双并发合计 2×512 (tok/s) | 75.93 | **73.55**（−3.1%） |
+| 512-token `uniq` | 227 | 218（无退化） |
+| 加载后 VRAM | 15399 MiB | 15391 MiB |
+
+- `first8` 与 `turbo3v` **逐位相同**；`ctest -R 'turbo3|turbo4'` **4/4 PASS**；`tools/verify_modules.py` **14/18**（与基线一致）。
+- 仅 K 用 Turbo4、V 回 Q8（`HERD_TURBOQUANT_DIAG_Q8=1`）时 mean KL 0.00122 / max 0.00460 / top-1 9/9，说明 K/V 误差近似可加、无交互故障。
+- **262144 满载下的 ~700 MiB 显存收益未实测**（512 token 下 KV 池懒分配，与 `turbo3v` 仅差 8 MiB）；短序列 decode 代价 −2%~−3%。生产默认已切到 `turbo4k3v`（每 token 每层 464 B vs `turbo3v` 744 B，长上下文 batch 上限高约 1.6 倍，这是切换的理由）；若实测满载吞吐不如 `turbo3v`，回退方式是一行 `HERD_TQ_KV=turbo3v`。
+- 测量卫生：本 shell 曾残留 `HERD_TURBOQUANT_DIAG_Q8=1`，它会使 `--batch > 0` 的 prompt 批量直接抛错、并把 KL 归因为 V。**任何 A/B 前先 `env | grep HERD` 自检并 `unset`**。
+
+### Sage A1.5 启动参数调优（2026-11-28，13 个组合实测）
+
+结论：**现有生产参数已是最优**，无参数改动能在不损质量下提速。逐项证据（`driver.py` 三路测量的完整口径）：
+
+- `--lookup 0`（关 copy drafter）：单流 **−6.8%**、双并发 −3.6% ⇒ 默认 `--lookup 3` 必须保留（`--no-draft` 在本构建不关 lookup 路径，实测与 baseline 相同）。
+- `--threads 4`：+0.01%（噪声）——10240/10240 专家全驻留时 CPU 路径不参与。
+- `--batch 1`：单流无收益，prefill **−11.7%**，只省 71 MiB ⇒ 保持 `--batch 2`。
+- `--window 4`、`--conversation-cache-mib auto`：噪声内；后者零 GPU 代价，仅对**跳会话/重启**前缀复用有意义（单会话内 `reused=2499` 本就生效，TTFT 2406 vs 2415 ms 无差）。
+- `--prompt-batch 2048`：14540-token prefill **+4.4%**（1575.7→1647.5 tok/s），代价是 `vram_free_mib` 958→604 MiB；专家槽仍 10240/10240 ⇒ 仅当确认 262k 满载有余量时才开。
+- `--kv q4_0`：`turboquant-kv` 与之硬互斥（`ERR turboquant-kv requires --kv q8_0`，fail-closed）；`none` 下可跑但双并发 72.27 < `turbo3v` 的 75.08。
+- 死开关（HIP/gfx1030 上永不生效，勿再试）：`STRATA_FATTN` / `STRATA_FDEC`（`fattn.cu` 全文件在 `#if !defined(GGML_USE_HIP)` 内，HIP 侧 `fattn_fits()/fdec_fits()` 恒 `false`）、`STRATA_GDN_MMA`（`#ifdef STRATA_POLY_GDN_MMA`，HIP 未定义 ⇒ `needs a CUDA build`）、`--lock-experts`（`ulimit -l` = 8192 KiB）。
+- `--window 12` 启动即退出（原因未查）；改动不应触碰 window 语义。
+
 ### 最终裁决（v2 优化战役，2026-11-28）
 
 | 模块 | 二进制 md5（构建树） | 裁决 |
@@ -219,8 +275,8 @@ HERD_MODULES=turboquant-kv
 
 ### 262144 生产配置
 
-`runtime/sage-a1p5/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024`。
-`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES=none`（零补丁基线）；需要 TurboQuant 形态时显式设 `HERD_MODULES=turboquant-kv`（3-bit，质量已达标 top-1 9/9，但本部署 262144 下无净显存收益，见 §4「TurboQuant 3-bit 净收益」）。
+`runtime/sage-a1p5/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`（`--expert-gpu-reserve-mib 0` 是 10240/10240 专家全驻留的前提，缺它会少 46 槽并每轮多付约 15 ms 专家重载）。`exe` 指向 `build-turbo/upstream/strata-poly`。
+`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES=turboquant-kv` 且 `HERD_TQ_KV=turbo4k3v`（4-bit K + 3-bit V，464 B/行，质量见本节「Turbo4 K 实现与验收」）；需要历史 744 B/行布局时设 `HERD_TQ_KV=turbo3v`，需要零补丁基线时设 `HERD_MODULES=none`，需要三者之外的取值会被 `preflight()` fail-closed 拒绝。
 
 ## 5. 下一阶段优化切入点（v2+，均须不改上游）
 

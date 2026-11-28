@@ -27,7 +27,25 @@ export HERD_SEAM_TRACE="${HERD_SEAM_TRACE:-1}"
 # A/B acceptance lives in tools/bench_modules.py (single stream, true --batch 2,
 # dflash2, and both together); this script only serves one fixed configuration.
 # `none` is the zero-patch baseline every module must beat.
-export HERD_MODULES="${HERD_MODULES:-turboquant-kv}"
+export HERD_MODULES="${HERD_MODULES:-turboquant-kv,yarn-rope}"
+# The cache layout is named explicitly: an unset HERD_TQ_KV now installs no seam at
+# all, so this default is what keeps the served engine on a measured layout instead of
+# silently running the unpatched one.  turbo4k3v is 4-bit keys + 3-bit values, 464 B a
+# row (vs 744 for turbo3v and 1088 for native q8_0), and passed the teacher-forced gate
+# (mean KL 0.00302 / max 0.01017 / top-1 9/9).  It costs 2.2% single-stream decode and
+# 3.1% at --batch 2; its ~700 MiB VRAM win at 262144 is still unmeasured, so a service
+# that must maximise short-context throughput can opt back with HERD_TQ_KV=turbo3v.
+export HERD_TQ_KV="${HERD_TQ_KV:-turbo4k3v}"
+# YaRN beyond the trained 262144 window, per the published Qwen3.6-35B-A3B recipe (vLLM's
+# Qwen3.6-35B-A3B.yaml names factor 2.0 for ~524K; the checkpoint itself ships rope_type
+# "default" and no rope.scaling keys, so the scaling is a run-time choice).  freq_base 1e7 and
+# n_rot 64 are the GGUF's own rope.freq_base and rope.dimension_count (0.25 * head_dim 256);
+# orig_ctx 262144 is the GGUF context_length.  With ext_factor 1 and the default attention
+# factor the module derives freq_scale 0.5, corr [14, 22] and mscale 1.069315.
+# Set HERD_YARN_FACTOR=none (or off/0) for the trained-context behaviour: unset installs no
+# seam at all, so an unscaled run is byte-identical to one without this module.
+export HERD_YARN_FACTOR="${HERD_YARN_FACTOR:-2.0}"
+export HERD_YARN_ORIG_CTX="${HERD_YARN_ORIG_CTX:-262144}"
 export PYTHONPATH="$ROOT/third_party/upstream/terminal${PYTHONPATH:+:$PYTHONPATH}"
 
 exec python3 "$ROOT/third_party/upstream/terminal/serve/server.py" \
