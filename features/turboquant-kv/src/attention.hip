@@ -37,7 +37,7 @@ __device__ __forceinline__ float unpack(const unsigned char* block, int i) {
     return norm * centroids[index];
 }
 
-// All 128 threads participate, and data contains a single 128-element group.
+
 __device__ void hadamard(float* data, int lane) {
     for (int step = 1; step < 128; step <<= 1) {
         const float a = data[lane];

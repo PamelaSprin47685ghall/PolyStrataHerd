@@ -3,7 +3,7 @@ herd_declare_feature(turboquant-kv
     OPTION HERD_FEATURE_TURBOQUANT_KV
     DEFAULT OFF
     SUMMARY "Turbo3 KV cache for Qwen35 on HIP"
-    OBJECTS src/seams.cpp src/turbo3.hip src/attention.hip
+    OBJECTS src/seams.cpp src/turbo3.hip src/turbo4.hip src/attention.hip
     src/attention_overhaul.hip
     PRIVATE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
                          ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
@@ -17,7 +17,7 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
     endif()
     target_compile_options(herd_feature_turboquant-kv PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
     set_target_properties(herd_feature_turboquant-kv PROPERTIES CXX_STANDARD 20 HIP_STANDARD 17)
-    set_source_files_properties(src/turbo3.hip src/attention.hip
+    set_source_files_properties(src/turbo3.hip src/turbo4.hip src/attention.hip
     src/attention_overhaul.hip PROPERTIES LANGUAGE HIP)
     if(HERD_BUILD_TESTS)
         # Diagnostic hooks are absent from production feature builds.
@@ -27,8 +27,17 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         target_link_libraries(herd-turbo3-codec-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo3-codec-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.turbo3_codec COMMAND herd-turbo3-codec-test)
+        # Turbo4 K codec: 66-byte blocks, low nibble first, and the analysis operator's
+        # inner-product invariance.  Expectations come from the CPU oracle only.
+        add_executable(herd-turbo4-codec-test tests/turbo4_codec_test.cpp src/turbo4.hip)
+        target_include_directories(herd-turbo4-codec-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_link_libraries(herd-turbo4-codec-test PRIVATE hip::host)
+        target_compile_definitions(herd-turbo4-codec-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
+        add_test(NAME herd.turbo4_codec COMMAND herd-turbo4-codec-test)
+        # attention_overhaul.hip now calls herd::turbo4::rotate_query for the Turbo4 key
+        # layout, so every target that compiles it must also compile src/turbo4.hip.
         add_executable(herd-turbo3-attention-test tests/turbo3_attention_test.cpp src/attention.hip
-    src/attention_overhaul.hip src/turbo3.hip)
+    src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip)
         target_include_directories(herd-turbo3-attention-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-turbo3-attention-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo3-attention-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
@@ -38,7 +47,7 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         # single-launch multi-sequence V store. Expectations come from the
         # CPU float64 oracle only; no model file and no engine state.
         add_executable(herd-turbo3-overhaul-test tests/turbo3_overhaul_test.cpp src/attention.hip
-    src/attention_overhaul.hip src/turbo3.hip)
+    src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip)
         target_include_directories(herd-turbo3-overhaul-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-turbo3-overhaul-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo3-overhaul-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)

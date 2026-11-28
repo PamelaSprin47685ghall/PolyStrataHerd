@@ -65,6 +65,10 @@ struct Turbo3SeqsRow {
     // Floats of score the row owns, divided by heads: the capacity the short-context
     // fast path tests before it stages its two score planes.  The split path ignores it.
     int score_stride = 0;
+    // K rows are Turbo4 blocks (width / 128 * 66 bytes, 4-bit indices in the
+    // rotated basis) when set: k_codes then holds them and k_scales is
+    // ignored, so a null k_scales is legal only in this mode.
+    bool k_turbo4 = false;
 };
 
 struct Turbo3Seqs {
@@ -92,7 +96,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                            int64_t pos, int rows, bool whole, float scale,
                            int window, int ring, bool use_blas, void* blas,
                            float* score, size_t score_floats, void* work,
-                           size_t work_halves, void* stream);
+                           size_t work_halves, void* stream, bool k_turbo4 = false);
 
 // Floats of split-K records one head of a keys-long sequence needs, i.e. the
 // size of one Turbo3Seqs row's score buffer divided by heads. A caller sizes
@@ -120,6 +124,7 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
                            int64_t pos, int tokens, bool whole, float scale,
                            void* stream, bool q8_values, float* score,
                            int chunk, int score_stride,
-                           const long long* at = nullptr, int max_keys = 0);
+                           const long long* at = nullptr, int max_keys = 0,
+                           bool k_turbo4 = false);
 
 }  // namespace herd::turbo3
