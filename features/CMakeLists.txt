@@ -6,6 +6,13 @@ add_subdirectory(turboquant-kv)
 # works under HERD_MODULES=none as well.  Unset HERD_YARN_FACTOR installs no seam.
 add_subdirectory(yarn-rope)
 add_subdirectory(dflash2)
+# Large host blocks (the 63 MiB conversation checkpoint) are reused instead of munmapped: one such munmap blocks
+# the main thread for 1.7-2.0 s on this GPU.  Only spill.cpp's array allocations are redirected; the rest of the
+# process keeps the ordinary allocator.
+add_subdirectory(stable-checkpoint)
+# Resident experts keep their host pages: trim()'s advisory drops made the next answer's first
+# prefill wait ~1.8 s when requests arrived back to back on this card.
+add_subdirectory(resident-trim)
 
 if(COMMAND herd_finalize_features)
     herd_finalize_features()

@@ -27,7 +27,23 @@ export HERD_SEAM_TRACE="${HERD_SEAM_TRACE:-1}"
 # A/B acceptance lives in tools/bench_modules.py (single stream, true --batch 2,
 # dflash2, and both together); this script only serves one fixed configuration.
 # `none` is the zero-patch baseline every module must beat.
-export HERD_MODULES="${HERD_MODULES:-turboquant-kv,yarn-rope}"
+# Default modules: those compiled into this build.  The selector refuses an unknown
+# name, so the default is derived from the image instead of assuming every module was
+# configured; a module that is not in the binary is simply not requested.  An explicit
+# HERD_MODULES (including `none`) always wins, and requesting a module the binary does
+# not carry still fails loudly in the selector, as it should.
+if [ -z "${HERD_MODULES+set}" ]; then
+  HERD_MODULES="turboquant-kv,yarn-rope"
+  _sage_exe="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["exe"])' "$CONFIG" 2>/dev/null || true)"
+  if [ -n "$_sage_exe" ] && [ -f "$_sage_exe" ]; then
+    for _sage_mod in stable-checkpoint resident-trim; do
+      if grep -qa -- "$_sage_mod" "$_sage_exe" 2>/dev/null; then
+        HERD_MODULES="$HERD_MODULES,$_sage_mod"
+      fi
+    done
+  fi
+  export HERD_MODULES
+fi
 # The cache layout is named explicitly: an unset HERD_TQ_KV now installs no seam at
 # all, so this default is what keeps the served engine on a measured layout instead of
 # silently running the unpatched one.  turbo4k3v is 4-bit keys + 3-bit values, 464 B a
