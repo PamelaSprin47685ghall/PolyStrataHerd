@@ -1193,5 +1193,20 @@ encode 的线性部分 `A = (1/√128)·S2·H·S1` 为正交阵（H·Hᵀ = 128�
 
 原始数据 `/tmp/final-a/{s1,s2,s3}.json`，日志 `/tmp/final-a/{s1,s2,s3}/*.log`。
 
+## score 缓冲预算 16<<20 → 128<<20 复测与回退（2026-11-29）
+
+`features/turboquant-kv/src/seams.cpp` 的 `chunk_` 预算由 `16<<20` floats（64 MiB）提高到 `128<<20`（512 MiB），运行参数 `--max-context 524288 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`，经 HTTP 接口实测：
+
+| 指标 | 64 MiB | 512 MiB |
+|---|---:|---:|
+| prefill 3250 tok | 1750.4 tok/s | 1751.7 tok/s |
+| decode 128 tok（两轮） | 71.0 / 73.9 tok/s | 71.1 / 74.0 tok/s |
+| 启动后显存 | 15.04 GiB | 15.48 GiB（+449 MiB） |
+| 专家槽 | 10240/10240 | 10240/10240 |
+
+`chunk_` 由 2 提到 16（attention dispatch 数约 /8），prefill 与 decode 均在噪声内（+0.07% / +0.1%），**零收益**。显存 +449 MiB 直接压缩 524288 满载的 KV 余量（启动后只剩约 0.48 GiB）。判定：**已回退**到 `16<<20`，二进制 md5 恢复 `a14a50673feb7ef7365416dab695d7b0`。
+
+历史 262144 下同一预算曾把 7221-token prefill 从 1.968× 拉到 1.521×（见上）；本次 524288 复测没有复现该收益，原因未查——怀疑当前二进制已含 D12 融合 kernel，dispatch 开销不再是 prefill 瓶颈，也可能与 prompt 长度（3250 vs 7221）和测量口径有关。后续若要提速长 prefill，不要重复这条路径，优先降 `--max-context`（chunk_ 免费变大）或改融合 kernel。
+
 
 
