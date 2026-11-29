@@ -749,7 +749,7 @@ honest absence, not a fake draft.
 - `keep(n)` restoring thirty layers of Gated-DeltaNet recurrent state is the
   mechanism the single-sequence round relies on once a lookup window is cut
   short. It is **not** running in the shipped service: the configuration at
-  `runtime/sage-a1p5/strata-sage-a1p5.json` passes `"--batch", "2"`, which
+  `configs/strata-sage-a1p5.json` passes `"--batch", "2"`, which
   decodes through the slot loop and never enters `Session::run`, so that round -
   and with it `keep()`'s rollback - has run only in the host tests below and on
   a `--batch 1` command line. Its cost and exactness are read from the source
@@ -842,7 +842,7 @@ Those contracts must be designed and verified before installing the lookup seam.
 
 Two facts a wiring delivery must respect, both measured here:
 
-- **The production command line disables the seam.** `runtime/sage-a1p5/strata-sage-a1p5.json:6`
+- **The production command line disables the seam.** `configs/strata-sage-a1p5.json:6`
   passes `"--batch", "2"`, which decodes through the slot loop that holds no
   `SuffixDrafter`. The seam would install and stay at zero calls. A serving
   delivery must run `--batch 1 --lookup 7` instead. That is not expected to be a

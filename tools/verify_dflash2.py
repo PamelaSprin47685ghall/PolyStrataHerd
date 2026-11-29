@@ -39,7 +39,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG = ROOT / "runtime/sage-a1p5/strata-sage-a1p5.json"
+DEFAULT_CONFIG = ROOT / "configs/strata-sage-a1p5.json"
 MIB = 1024 * 1024
 
 BLOCKERS = [

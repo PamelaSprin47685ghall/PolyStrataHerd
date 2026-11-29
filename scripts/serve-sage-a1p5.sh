@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CONFIG="${SAGE_CONFIG:-$ROOT/runtime/sage-a1p5/strata-sage-a1p5.json}"
+CONFIG="${SAGE_CONFIG:-$ROOT/configs/strata-sage-a1p5.json}"
 HOST="${SAGE_HOST:-127.0.0.1}"
 PORT="${SAGE_PORT:-8080}"
 ROCM_ROOT="${ROCM_PATH:-/opt/rocm/core-10.2}"

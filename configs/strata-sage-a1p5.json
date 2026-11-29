@@ -1,0 +1,18 @@
+{
+  "exe": "/home/kunweiz/PolyStrataHerd/build-turbo/upstream/strata-poly",
+  "args": [
+    "--model", "/home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf",
+    "--max-context", "524288",
+    "--batch", "2",
+    "--kv", "q8_0",
+    "--vram-reserve-mib", "512",
+    "--expert-gpu-reserve-mib", "0"
+  ],
+  "tokenizer": "/home/kunweiz/PolyStrataHerd/runtime/sage-a1p5/tokenizer",
+  "model_name": "sage-a1p5",
+  "log": "/tmp/sage-poly-engine.log",
+  "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+  "answer_room": false,
+  "reasoning_budget_tokens": 0,
+  "fit_max_tokens": true
+}

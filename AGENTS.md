@@ -84,7 +84,7 @@ HERD_SEAM_TRACE=1 ./build/upstream/strata-poly --help | head -5
 
 ### 服务启停与检查
 ```sh
-# 后台启动（默认读取 runtime/sage-a1p5/strata-sage-a1p5.json，监听 127.0.0.1:8080）
+# 后台启动（默认读取 configs/strata-sage-a1p5.json，监听 127.0.0.1:8080）
 setsid nohup sudo -n -u kunweiz /home/kunweiz/PolyStrataHerd/scripts/serve-sage-a1p5.sh \
     > /tmp/sage-serve.log 2>&1 < /dev/null &
 
@@ -115,7 +115,7 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 
 上游原生 `q8_0` 为 **1088 B/行**（544×2）。跨布局缓存恢复**无需自建 tag**：`conversations.hpp` 的 `read_start()` 比较 `Saved.row_bytes` 与 `Engine::row_bytes()`，`main.cpp` 又把同一行宽写进文件期望值，三种布局行宽（1088/744/464）永不相等 ⇒ 必然 `Restored::other`。也**不能**在 payload 里写 tag：`conversations.hpp` 按 `per * row` 分配、只写 `m * row` 字节，额外 8 字节要么是堆溢出、要么是截断尾巴。
 
-`scripts/serve-sage-a1p5.sh`：`HERD_MODULES` 默认 `turboquant-kv`，`HERD_TQ_KV` 默认 **`turbo4k3v`**（4-bit K + 3-bit V，464 B/行；KL 0.00302 / max 0.01017 / top-1 9/9 已验收，代价是单流 −2.2%、双并发 −3.1%）。需要历史 744 B/行布局时设 `HERD_TQ_KV=turbo3v`，需要零补丁基线时设 `HERD_MODULES=none`，三类取值都显式写出，不存在隐式截持。`runtime/sage-a1p5/strata-sage-a1p5.json` 的 `exe` 是 `build-turbo/upstream/strata-poly`，args 为 `--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`。
+`scripts/serve-sage-a1p5.sh`：`HERD_MODULES` 默认 `turboquant-kv`，`HERD_TQ_KV` 默认 **`turbo4k3v`**（4-bit K + 3-bit V，464 B/行；KL 0.00302 / max 0.01017 / top-1 9/9 已验收，代价是单流 −2.2%、双并发 −3.1%）。需要历史 744 B/行布局时设 `HERD_TQ_KV=turbo3v`，需要零补丁基线时设 `HERD_MODULES=none`，三类取值都显式写出，不存在隐式截持。`configs/strata-sage-a1p5.json` 的 `exe` 是 `build-turbo/upstream/strata-poly`，args 为 `--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`。
 
 ### Turbo4 K 实现与验收（2026-11-28）
 
@@ -187,7 +187,7 @@ HERD_MODULES=turboquant-kv
 - `tools/verify_modules.py`：**18/18 PASS**。
 - `git -C third_party/upstream status --porcelain`：**0 行改动**。
 - **Git 提交状态**：`main` 已有多轮提交（v2 战役：`24b42e8`/`d65f498` 记录四方 A/B 与 turboquant D12；`de04e93`/`e0f8e6c`/`84f7322` 记录 dflash2 的窗口门控、reserve 修复与 512-token 裁决）。提交身份用 `git -c user.name='PolyStrataHerd' -c user.email='herd@localhost'`（全局未配置）。
-- **当前服务状态**：已停止（RX 6800 显存已释放回空闲基线 ~102 MB，端口 `8080` 空闲）；可按第 3 节命令以 `runtime/sage-a1p5/strata-sage-a1p5.json`（`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`，`HERD_MODULES` 默认 `turboquant-kv`）随时重新拉起。引擎日志 `/tmp/sage-poly-engine.log`，服务端日志 `/tmp/sage-serve.log`。
+- **当前服务状态**：已停止（RX 6800 显存已释放回空闲基线 ~102 MB，端口 `8080` 空闲）；可按第 3 节命令以 `configs/strata-sage-a1p5.json`（`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`，`HERD_MODULES` 默认 `turboquant-kv`）随时重新拉起。引擎日志 `/tmp/sage-poly-engine.log`，服务端日志 `/tmp/sage-serve.log`。
 
 ### RX 6800 官方零补丁实测基线（OpenAI SSE `/v1/chat/completions`，`temperature=0`，完整 511 间隔）
 
@@ -275,7 +275,7 @@ HERD_MODULES=turboquant-kv
 
 ### 262144 生产配置
 
-`runtime/sage-a1p5/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`（`--expert-gpu-reserve-mib 0` 是 10240/10240 专家全驻留的前提，缺它会少 46 槽并每轮多付约 15 ms 专家重载）。`exe` 指向 `build-turbo/upstream/strata-poly`。
+`configs/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`（`--expert-gpu-reserve-mib 0` 是 10240/10240 专家全驻留的前提，缺它会少 46 槽并每轮多付约 15 ms 专家重载）。`exe` 指向 `build-turbo/upstream/strata-poly`。
 `scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES=turboquant-kv` 且 `HERD_TQ_KV=turbo4k3v`（4-bit K + 3-bit V，464 B/行，质量见本节「Turbo4 K 实现与验收」）；需要历史 744 B/行布局时设 `HERD_TQ_KV=turbo3v`，需要零补丁基线时设 `HERD_MODULES=none`，需要三者之外的取值会被 `preflight()` fail-closed 拒绝。
 
 ## 5. 下一阶段优化切入点（v2+，均须不改上游）

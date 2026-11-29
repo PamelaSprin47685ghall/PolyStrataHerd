@@ -68,7 +68,7 @@ PYTHONPATH=third_party/upstream/terminal python3 third_party/upstream/terminal/t
 ```
 
 The local Sage launcher selects `turboquant-kv` by default. The deployed
-`runtime/sage-a1p5/strata-sage-a1p5.json` uses the Turbo build and 262144
+`configs/strata-sage-a1p5.json` uses the Turbo build and 262144
 context. The pre-deployment configuration is saved as
 `runtime/sage-a1p5/strata-sage-a1p5.pre-turbo.json`; use that file with
 `SAGE_CONFIG=... HERD_MODULES=none` to roll back after stopping the service.
