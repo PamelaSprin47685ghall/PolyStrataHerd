@@ -80,7 +80,6 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
             find_package(rocblas CONFIG REQUIRED)
             target_link_libraries(herd-sage-logits PRIVATE roc::rocblas)
         endif()
-        herd_attach_features(herd-sage-logits)
 
         # Explicit model-dependent diagnostic: not registered with ctest and
         # never linked into the production binary. It needs a free GPU.
@@ -99,7 +98,6 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         if(hipblas_VERSION VERSION_LESS "1.0")
             target_link_libraries(herd-dflash2-capture-test PRIVATE roc::rocblas)
         endif()
-        herd_attach_features(herd-dflash2-capture-test)
 
         # Isolated one-window DFlash2 diagnostic; never linked to the service.
         set(_df ${CMAKE_SOURCE_DIR}/features/dflash2)
@@ -130,6 +128,5 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         if(hipblas_VERSION VERSION_LESS "1.0")
             target_link_libraries(herd-dflash2-integrated-test PRIVATE roc::rocblas)
         endif()
-        herd_attach_features(herd-dflash2-integrated-test)
     endif()
 endif()

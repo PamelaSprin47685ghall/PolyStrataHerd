@@ -1,0 +1,39 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "wip-sage",
+      "displayName": "PolyStrataHerd Sage / gfx1030",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/wip-sage",
+      "cacheVariables": {
+        "HERD_CANONICAL_SAGE": "ON",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "/usr/bin/gcc",
+        "CMAKE_CXX_COMPILER": "/usr/bin/g++",
+        "CMAKE_HIP_COMPILER": "/opt/rocm/core-10.2/lib/llvm/bin/clang++",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1030",
+        "CMAKE_PREFIX_PATH": "/opt/rocm/core-10.2",
+        "HERD_FEATURES": "turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,dflash2-experiment,kv-p1-trace",
+        "HERD_ATTACH_SEAMS": "ON",
+        "HERD_BUILD_UPSTREAM": "ON",
+        "HERD_BUILD_TESTS": "ON",
+        "HERD_BUILD_DFLASH2": "ON",
+        "BUILD_TESTING": "ON",
+        "STRATA_ENABLE_HIP": "ON",
+        "STRATA_BUILD_POLY": "ON",
+        "STRATA_BUILD_TESTS": "OFF",
+        "HERD_SAW_ENABLE_HIP": "ON",
+        "HERD_LEAPQUANT_HIP_REFERENCE": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "wip-sage",
+      "configurePreset": "wip-sage",
+      "targets": ["strata-poly"]
+    }
+  ]
+}

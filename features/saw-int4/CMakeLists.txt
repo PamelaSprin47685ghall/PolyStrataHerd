@@ -1,7 +1,5 @@
-cmake_minimum_required(VERSION 3.21)
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
-  project(herd_saw_research LANGUAGES CXX)
-  include(CTest)
+  message(FATAL_ERROR "Configure this checkout from its root with cmake --preset wip-sage")
 endif()
 
 # Algorithm-only target. It is not a runtime descriptor or seam owner.

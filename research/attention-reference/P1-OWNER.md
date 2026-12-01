@@ -1,5 +1,8 @@
 # Private P1 Sage SAW owner
 
+The configure options below record the historical experiment. To build a
+current private target, use the root wip-sage preset; see [HANDOFF.md](../../HANDOFF.md).
+
 This diagnostic is deliberately not a deployment path. The dedicated
 `herd-p1-sage-logits` entry admits one local Sage model, batch zero, text only,
 128 total rows, resident, no graph, draft, alternate attention or window. Build

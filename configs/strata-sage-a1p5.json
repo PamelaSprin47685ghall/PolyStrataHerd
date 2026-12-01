@@ -1,5 +1,5 @@
 {
-  "exe": "/home/kunweiz/PolyStrataHerd/build-turbo/upstream/strata-poly",
+  "exe": "/home/kunweiz/PolyStrataHerd/build/wip-sage/upstream/strata-poly",
   "args": [
     "--model", "/home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf",
     "--max-context", "524288",

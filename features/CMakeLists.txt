@@ -14,35 +14,12 @@ add_subdirectory(stable-checkpoint)
 # prefill wait ~1.8 s when requests arrived back to back on this card.
 add_subdirectory(resident-trim)
 
-option(HERD_BUILD_KV_P1_TRACE "Allow a private P1 trace build" OFF)
-if(HERD_BUILD_KV_P1_TRACE)
-    if(NOT STRATA_ENABLE_HIP OR NOT TARGET strata-poly OR NOT HERD_ATTACH_SEAMS)
-        message(FATAL_ERROR "KV P1 trace requires a private HIP strata-poly image with seams attached")
-    endif()
+if(STRATA_ENABLE_HIP AND TARGET strata-poly AND TARGET dobby_static)
+    # Private executables share the root graph; only their explicit targets
+    # link their entry points. No private wrapper reaches normal strata-poly.
     add_subdirectory(kv-runtime/p1-trace)
-endif()
-
-option(HERD_BUILD_BFLA_STAGE1_REPLAY "Allow the isolated BFLA Stage1 observer replay" OFF)
-if(HERD_BUILD_BFLA_STAGE1_REPLAY)
-    if(NOT STRATA_ENABLE_HIP OR NOT TARGET strata-poly OR NOT TARGET dobby_static)
-        message(FATAL_ERROR "BFLA Stage1 replay requires a private HIP build and Dobby")
-    endif()
     add_subdirectory(bfla-v2/private)
-endif()
-
-option(HERD_BUILD_LEAP_GDN_PAIR_REPLAY "Allow isolated Leap GDN pair observation" OFF)
-if(HERD_BUILD_LEAP_GDN_PAIR_REPLAY)
-    if(NOT STRATA_ENABLE_HIP OR NOT TARGET strata-poly OR NOT TARGET dobby_static)
-        message(FATAL_ERROR "Leap GDN pair replay requires a private HIP build and Dobby")
-    endif()
     add_subdirectory(leapquant-v3/private)
-endif()
-
-option(HERD_BUILD_HACHI_CAPTURE_REPLAY "Allow isolated HachiWare native capture replay" OFF)
-if(HERD_BUILD_HACHI_CAPTURE_REPLAY)
-    if(NOT STRATA_ENABLE_HIP OR NOT TARGET strata-poly OR NOT TARGET dobby_static)
-        message(FATAL_ERROR "HachiWare capture replay requires a private HIP build and Dobby")
-    endif()
     add_subdirectory(hachiware/private)
 endif()
 

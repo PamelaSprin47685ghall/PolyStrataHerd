@@ -19,29 +19,17 @@ block-sparse attention on the **same** quantized K/V with causal masking,
 and exercise accepted-prefix publication across a LeapQuant window boundary
 without exposing rejected HachiWare rows. These are not live engine tests.
 
-## Run the suite
+## Run the references
 
-CPU only (no model, upstream build, ROCm, or Dobby):
+They are named test targets of the single root build. From the repository root:
 
-    cmake -S research/attention-reference -B /tmp/herd-attention-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release
-    cmake --build /tmp/herd-attention-cpu
-    ctest --test-dir /tmp/herd-attention-cpu --output-on-failure
-    python3 tools/polystrata_baseline_test.py
-    python3 tools/bench_modules_test.py
+    cmake --preset wip-sage
+    bash tools/delivery_smoke.sh
 
-The original attached mathematical oracle is preserved as design_oracle.py
-and needs NumPy. It is an independent CPU fixture, not an implementation of
-the published algorithms or the engine.
-
-To add the two device tests on jykj, configure another directory with:
-
-    -DHERD_SAW_ENABLE_HIP=ON -DHERD_LEAPQUANT_HIP_REFERENCE=ON
-    -DCMAKE_HIP_ARCHITECTURES=gfx1030
-    -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.2/lib/llvm/bin/amdclang++
-    -DCMAKE_PREFIX_PATH=/opt/rocm/core-10.2
-
-Use an authorized render user and an idle card. A skipped test is not a pass.
-The production build, launcher, config, and upstream submodule are unchanged.
+The smoke test runs only host tests; it neither loads the model nor executes a
+GPU kernel. Device witnesses are also targets in this same configuration;
+they require an authorized render user and an idle card to run.
+The original NumPy design oracle is independent of the engine.
 
 See [BASELINE-ASSETS.md](BASELINE-ASSETS.md) for exact model and build assets,
 [CALLMAP.md](CALLMAP.md) for the pinned engine boundaries and first live

@@ -1,7 +1,7 @@
-# Standalone compile/link witness. No root CMake registration, native hook or serving.
-cmake_minimum_required(VERSION 3.24)
-project(HerdBflaStage3Hip LANGUAGES CXX HIP)
-find_package(hip CONFIG REQUIRED)
+# Device witness in the root build. No native hook or serving.
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    message(FATAL_ERROR "Configure this checkout from its root with cmake --preset wip-sage")
+endif()
 add_executable(herd-bfla-stage3-q8-hip-witness EXCLUDE_FROM_ALL witness.hip q8_full_device.hip)
 target_include_directories(herd-bfla-stage3-q8-hip-witness PRIVATE "../../include")
 set_target_properties(herd-bfla-stage3-q8-hip-witness PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED YES)

@@ -13,8 +13,25 @@
 # Version 1 declares no feature. The binary therefore carries the module and
 # seam sections with only their null anchors, and behaves exactly like the
 # official engine: zero patches, zero behavioural difference.
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.25)
+if(NOT HERD_CANONICAL_SAGE OR NOT CMAKE_BINARY_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/build/wip-sage")
+    message(FATAL_ERROR "Use the single root configuration: cmake --preset wip-sage")
+endif()
 project(polystrata-herd VERSION 0.1.0 LANGUAGES C CXX)
+
+set(_herd_sage_features "turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,dflash2-experiment,kv-p1-trace")
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1030"
+   OR NOT CMAKE_GENERATOR STREQUAL "Ninja"
+   OR NOT CMAKE_C_COMPILER STREQUAL "/usr/bin/gcc" OR NOT CMAKE_CXX_COMPILER STREQUAL "/usr/bin/g++"
+   OR NOT CMAKE_HIP_COMPILER STREQUAL "/opt/rocm/core-10.2/lib/llvm/bin/clang++"
+   OR NOT HERD_FEATURES STREQUAL _herd_sage_features OR NOT STRATA_ENABLE_HIP
+   OR NOT HERD_ATTACH_SEAMS OR NOT HERD_BUILD_UPSTREAM OR NOT HERD_BUILD_TESTS OR NOT BUILD_TESTING
+   OR NOT HERD_BUILD_DFLASH2
+   OR NOT STRATA_BUILD_POLY OR STRATA_BUILD_TESTS
+   OR NOT HERD_SAW_ENABLE_HIP OR NOT HERD_LEAPQUANT_HIP_REFERENCE)
+    message(FATAL_ERROR "The wip-sage preset's toolchain, feature graph and tests are one configuration")
+endif()
+unset(_herd_sage_features)
 
 # The engine is C++20 throughout; the herd runtime is C++17-compatible.
 set(CMAKE_CXX_STANDARD 20)
@@ -51,6 +68,13 @@ FetchContent_Declare(dobby
     GIT_TAG        5dfc8546954ce3b3198132ab13fddb89ee92cdd7
     GIT_SHALLOW    FALSE
     PATCH_COMMAND  sh "${CMAKE_CURRENT_SOURCE_DIR}/tools/patch-dobby.sh")
+if(NOT FETCHCONTENT_SOURCE_DIR_DOBBY AND EXISTS "${CMAKE_SOURCE_DIR}/build/_deps/dobby-src/.git")
+    execute_process(COMMAND git -C "${CMAKE_SOURCE_DIR}/build/_deps/dobby-src" rev-parse HEAD
+        OUTPUT_VARIABLE _herd_local_dobby OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_herd_local_dobby STREQUAL "5dfc8546954ce3b3198132ab13fddb89ee92cdd7")
+        set(FETCHCONTENT_SOURCE_DIR_DOBBY "${CMAKE_SOURCE_DIR}/build/_deps/dobby-src")
+    endif()
+endif()
 set(DOBBY_GENERATE_SHARED OFF CACHE BOOL "" FORCE)
 set(DOBBY_DEBUG           OFF CACHE BOOL "" FORCE)
 set(NearBranch            ON  CACHE BOOL "" FORCE)
@@ -105,12 +129,26 @@ endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/HerdFeatureModule.cmake")
 add_subdirectory(features)
 herd_apply_upstream_hook_flags(UPSTREAM_DIR "${HERD_UPSTREAM_ENGINE_DIR}")
+add_subdirectory(research/attention-reference)
 
 # Layer 3. An OBJECT feature only reaches a final executable: attaching it to a
 # static or object library is refused by herd_attach_features for that reason.
 if(HERD_ATTACH_SEAMS AND COMMAND herd_attach_features)
     if(TARGET strata-poly)
         herd_attach_features(strata-poly)
+    endif()
+    # A leaf target may be declared before another feature. Resolve attachment
+    # only once the complete list is known, and keep private features explicit.
+    foreach(_image herd-sage-logits herd-dflash2-capture-test)
+        if(TARGET ${_image})
+            herd_attach_features(${_image})
+        endif()
+    endforeach()
+    if(TARGET herd-p1-sage-logits)
+        herd_attach_features(herd-p1-sage-logits MODULES kv-p1-trace)
+    endif()
+    if(TARGET herd-dflash2-integrated-test)
+        herd_attach_features(herd-dflash2-integrated-test MODULES dflash2-experiment)
     endif()
     if(TARGET strata)
         # The Qwen35 TurboQuant seam targets strata-poly's private symbols;

@@ -1,5 +1,9 @@
 #pragma once
 
+// TODO(HachiWare-integration): Transition all readers of a physical KV group,
+// including snapshots and restore, before retiring/reclaiming its old backing.
+// The selected-head proof leaves the dense allocation and other readers live.
+
 #include "q57_next_read.hpp"
 #include "q57_resident_provider.hpp"
 #include <atomic>

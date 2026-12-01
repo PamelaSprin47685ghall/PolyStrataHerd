@@ -2,6 +2,10 @@
 
 本文件是 `/home/kunweiz/PolyStrataHerd` 的权威交接文档与工程约束。接手本仓库的下一任 agent 必须先完整阅读本文件及 `.agent/skills/feature-modules/SKILL.md`。
 
+当前构建与接手入口见 [HANDOFF.md](HANDOFF.md)。只使用根目录
+`cmake --preset wip-sage`，操作历史里的旧构建目录、历史零模块镜像
+和独立回放构建命令均只是证据来源，不是本分支的可选编译配置。
+
 ---
 
 ## 1. 硬性红线（绝不可违背）

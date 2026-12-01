@@ -1,5 +1,9 @@
 #pragma once
 
+// TODO(LeapQuant-integration): Bind an independently owned inactive native
+// checkpoint and prove all aliases retired, or build recurrence consuming the
+// packed state directly. The private splice does not own native checkpoints.
+
 #include "cold_archive.hpp"
 #include "cold_stock_splice_plan.hpp"
 

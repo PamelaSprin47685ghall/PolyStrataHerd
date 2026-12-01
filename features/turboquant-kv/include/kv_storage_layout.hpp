@@ -1,5 +1,10 @@
 #pragma once
 
+// TODO(SAW-K4V4): Implement real H16/G256 K4+V4 store and attention, then use
+// this layout in the one native owner. Reject restore before copying bytes
+// unless the saved codec identity matches; do not expose a selector until the
+// ordinary engine's ON/OFF and restore/append behavior are verified.
+
 #include <cstddef>
 #include <cstdint>
 #include <limits>

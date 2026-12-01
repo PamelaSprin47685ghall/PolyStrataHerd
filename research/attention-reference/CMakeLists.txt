@@ -1,17 +1,7 @@
-# A separate build keeps reference providers outside the product link and
-# requires neither upstream, model weights, nor Dobby for the CPU checks.
-cmake_minimum_required(VERSION 3.24)
-project(HerdAttentionReference LANGUAGES CXX)
-include(CTest)
-set(HERD_BUILD_TESTS "${BUILD_TESTING}")
-set(CMAKE_CXX_EXTENSIONS OFF)
-find_package(Threads REQUIRED)
-option(HERD_SAW_ENABLE_HIP "Build the offline SAW gfx1030 witness" OFF)
-option(HERD_LEAPQUANT_HIP_REFERENCE "Build the offline LeapQuant gfx1030 witness" OFF)
-if(HERD_SAW_ENABLE_HIP OR HERD_LEAPQUANT_HIP_REFERENCE)
-    set(STRATA_ENABLE_HIP ON)
-    enable_language(HIP)
-    find_package(hip CONFIG REQUIRED)
+# Reference providers are ordinary targets in the root build, but never
+# registry modules or dependencies of the product executable.
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    message(FATAL_ERROR "Configure this checkout from its root with cmake --preset wip-sage")
 endif()
 set(herd_features "${CMAKE_CURRENT_SOURCE_DIR}/../../features")
 foreach(name IN ITEMS kv-runtime saw-int4 bfla-v2 hachiware leapquant-v3)

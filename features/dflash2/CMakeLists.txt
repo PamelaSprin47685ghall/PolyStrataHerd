@@ -509,6 +509,7 @@ if(HERD_BUILD_TESTS)
 endif()
 
 herd_declare_feature(dflash2-experiment
+    PRIVATE_IMAGE
     OPTION HERD_FEATURE_DFLASH2_EXPERIMENT DEFAULT OFF
     SUMMARY "Experimental single-sequence DFlash2 integration"
     OBJECTS startup/src/product_install.cpp
@@ -657,34 +658,8 @@ if(HERD_BUILD_DFLASH2_SMOKE)
     target_include_directories(herd-dflash2-gguf-cpu-smoke PRIVATE "${DFLASH2_UPSTREAM_INCLUDE}")
     target_link_libraries(herd-dflash2-gguf-cpu-smoke PRIVATE herd_dflash2_model herd_dflash2_loader)
 
-    # The upstream libraries are linked as targets, never as translated sources: a
-    # second copy of platform/memory.cpp here would collide with strata_core at link
-    # time. An already-built tree can point at its archives instead, so the smoke
-    # does not force a full upstream rebuild; no path is guessed.
-    set(HERD_DFLASH2_CORE_ARCHIVE "" CACHE FILEPATH
-        "Prebuilt libstrata_core.a (skips rebuilding upstream for the smoke)")
-    set(HERD_DFLASH2_KERNELS_ARCHIVE "" CACHE FILEPATH
-        "Prebuilt libstrata_kernels.a (skips rebuilding upstream for the smoke)")
-    set(DFLASH2_UPSTREAM_LIBS "")
-    if(HERD_DFLASH2_CORE_ARCHIVE AND HERD_DFLASH2_KERNELS_ARCHIVE)
-        foreach(pair "core;${HERD_DFLASH2_CORE_ARCHIVE}" "kernels;${HERD_DFLASH2_KERNELS_ARCHIVE}")
-            list(GET pair 0 name)
-            list(LENGTH pair n)
-            if(n EQUAL 2)
-                list(GET pair 1 path)
-                if(NOT EXISTS "${path}")
-                    message(FATAL_ERROR "herd: prebuilt upstream archive not found: ${path}")
-                endif()
-                add_library(herd_dflash2_prebuilt_${name} STATIC IMPORTED GLOBAL)
-                set_target_properties(herd_dflash2_prebuilt_${name} PROPERTIES IMPORTED_LOCATION "${path}")
-                list(APPEND DFLASH2_UPSTREAM_LIBS herd_dflash2_prebuilt_${name})
-            endif()
-        endforeach()
-    elseif(TARGET strata_core AND TARGET strata_kernels)
-        list(APPEND DFLASH2_UPSTREAM_LIBS strata_core strata_kernels)
-    else()
-        message(STATUS "herd: dflash2 smoke skipped; no upstream targets and no prebuilt archives given")
-    endif()
+    # Only libraries built by the root profile may back this diagnostic.
+    set(DFLASH2_UPSTREAM_LIBS strata_core strata_kernels)
 
     if(DFLASH2_UPSTREAM_LIBS)
         add_executable(herd-dflash2-gguf-smoke
@@ -739,3 +714,41 @@ endif()
 #
 # So this feature stays a library and a diagnostic. The modules above are linked
 # into tests only; nothing here reaches the shipped binary.
+
+
+# Component checks formerly had their own configure projects. Keep the
+# tests, but link the same libraries the root graph supplies to the driver.
+if(HERD_BUILD_TESTS)
+    function(_herd_dflash2_component_test name source)
+        string(REPLACE "_" "-" target "herd-dflash2-${name}-test")
+        add_executable(${target} "${DFLASH2_DIR}/${source}")
+        target_link_libraries(${target} PRIVATE ${ARGN})
+        add_test(NAME herd.dflash2_${name} COMMAND ${target})
+    endfunction()
+    _herd_dflash2_component_test(loader loader/tests/loader_test.cpp herd_dflash2_loader strata_artifact)
+    _herd_dflash2_component_test(attention forward/attention/tests/attention_test.cpp herd_dflash2_attention)
+    _herd_dflash2_component_test(attention_zero_weight forward/attention/tests/attention_zero_weight_test.cpp herd_dflash2_attention)
+    _herd_dflash2_component_test(conv forward/conv/tests/dynamic_conv_test.cpp herd_dflash2_conv)
+    _herd_dflash2_component_test(model forward/model/tests/model_test.cpp herd_dflash2_model)
+    _herd_dflash2_component_test(sampling sampling/tests/sampling_rows_test.cpp herd_dflash2_sampling)
+    _herd_dflash2_component_test(state state/tests/state_test.cpp herd_dflash2_state)
+    _herd_dflash2_component_test(window driver/tests/window_driver_test.cpp herd_dflash2_driver)
+    _herd_dflash2_component_test(proposal forward/model/tests/proposal_test.cpp herd_dflash2_proposal)
+    _herd_dflash2_component_test(selector_quant selector/tests/selector_quant_test.cpp herd_dflash2_selector strata_artifact)
+    target_include_directories(herd-dflash2-selector-quant-test PRIVATE "${DFLASH2_UPSTREAM_INCLUDE}")
+    _herd_dflash2_component_test(tap_validate taps/tests/tap_validate_test.cpp hip::host)
+    target_include_directories(herd-dflash2-tap-validate-test PRIVATE "${DFLASH2_DIR}/taps/src")
+
+    _herd_dflash2_component_test(attention_gpu forward/attention/tests/attention_gpu_test.cpp herd_dflash2_attention_gpu)
+    _herd_dflash2_component_test(conv_gpu forward/conv/tests/dynamic_conv_gpu_test.cpp herd_dflash2_conv herd_dflash2_conv_gpu)
+    _herd_dflash2_component_test(elementwise forward/elementwise/tests/elementwise_gpu_test.cpp herd_dflash2_elementwise)
+    _herd_dflash2_component_test(projection forward/projection/tests/projection_test.cpp herd_dflash2_projection strata_kernels)
+    target_include_directories(herd-dflash2-projection-test PRIVATE "${DFLASH2_UPSTREAM_INCLUDE}")
+    foreach(source forward/attention/tests/attention_gpu_test.cpp forward/conv/tests/dynamic_conv_gpu_test.cpp
+                   forward/elementwise/tests/elementwise_gpu_test.cpp forward/projection/tests/projection_test.cpp)
+        set_source_files_properties("${DFLASH2_DIR}/${source}" PROPERTIES LANGUAGE HIP)
+    endforeach()
+    foreach(name attention_gpu conv_gpu elementwise projection)
+        set_tests_properties(herd.dflash2_${name} PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+    endforeach()
+endif()

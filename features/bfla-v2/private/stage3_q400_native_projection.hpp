@@ -1,4 +1,8 @@
 #pragma once
+
+// TODO(BFLA-integration): Replace the private projection witness with native
+// pre-work span skipping. The existing halo/packed-copy variants lost to stock;
+// do not attach an implementation that still performs dense attention first.
 // Compile-only private bridge. No driver, launch, or enable switch.
 #include "qwen35_stage3_pregate.hpp"
 #include "stage3_q400_detached_projection.hpp"

@@ -5,10 +5,10 @@ PolyStrataHerd is a clean-room overlay on a pinned, **unmodified** checkout of
 feature-module architecture — an ELF-descriptor registry, a selection graph, and
 one installer — without editing a single upstream line.
 
-Version 1 defaults to **no active feature**. The optional `turboquant-kv`
-module replaces Qwen35's attention V cache with Turbo3 and retains Q8 keys when explicitly built
-and selected; it never edits the pinned upstream checkout. `HERD_FEATURES=none`
-keeps the official engine path.
+The `turboquant-kv` module changes cache representation only when selected and
+armed. The named service profile and a direct engine run with no active
+modules use the same compiled executable. The pinned upstream checkout is
+not modified.
 
 ## Layers
 
@@ -23,36 +23,26 @@ L3  products        attach features themselves via herd_attach_features(<executa
 loader, and the registry. It includes no upstream header and links no product
 library — the probe TU in `features/core/probes/` names only its own functions.
 
-## Configure and build (RX 6800 / gfx1030)
+## Build (single Sage/gfx1030 profile)
+
+From the repository root:
 
 ```sh
-cmake -S . -B build -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
-      -DCMAKE_PREFIX_PATH=/opt/rocm/core-10.2 \
-      -DSTRATA_ENABLE_HIP=ON \
-      -DSTRATA_BUILD_POLY=ON \
-      -DSTRATA_BUILD_TESTS=OFF
-cmake --build build --target strata-poly
+cmake --preset wip-sage
+cmake --build --preset wip-sage
+bash tools/delivery_smoke.sh
 ```
 
-`CMAKE_HIP_ARCHITECTURES` must be set by the superproject: the engine defaults to
-`gfx1100` when it is empty, and a binary built for another architecture is refused
-at runtime. `STRATA_BUILD_TESTS=OFF` is the default here because the upstream suite
-compiles the whole GPU tree; enable it only for a host-only subset.
-
-The engine calls `find_package(hip CONFIG REQUIRED)`, and ROCm keeps its config
-files under `<prefix>/lib/cmake/{hip,hipblas,rocblas}`. When ROCm lives outside a
-default prefix, configure stops with "Could not find a package configuration file
-provided by hip". The root `CMakeLists.txt` probes `$ROCM_PATH`, `/opt/rocm`,
-`/opt/rocm/core-*` and `/opt/rocm-*` and appends the first one that carries
-`lib/cmake/hip/hip-config.cmake`, so no extra flag is needed on this machine; a
-`-DCMAKE_PREFIX_PATH=<rocm root>` or `-Dhip_DIR=<root>/lib/cmake/hip` still wins.
+The preset is the only first-party configure entry. It builds the normal engine
+at `build/wip-sage/upstream/strata-poly`. Reference tests and private replay
+executables are named targets in that same build, not separate configurations.
+The private entry wrappers are not linked into normal `strata-poly`.
+See [HANDOFF.md](HANDOFF.md) for the exact boundaries and remaining work.
 
 Run a local GGUF directly (no packaging, no SHA-256 gate):
 
 ```sh
-./build/upstream/strata-poly --model /home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf \
+./build/wip-sage/upstream/strata-poly --model /home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf \
     --max-context 32768 --batch 2 --kv q8_0 --vram-reserve-mib 1024
 ```
 
@@ -79,7 +69,7 @@ pre-deployment configuration is saved as
 
 ## Turbo3 KV (HIP)
 
-Build with `-DHERD_FEATURES=turboquant-kv`, then launch `strata-poly` with
+In the canonical build, launch `strata-poly` with
 `HERD_MODULES=turboquant-kv` and `--kv q8_0`. The latter selects the upstream
 Qwen35 cache path; the module stores keys in Q8 and values in Turbo3 and uses
 its own attention kernel.
@@ -109,8 +99,8 @@ top-1 agreement. These diagnostics require a HIP build with
 
 ## Long-context research
 
-The SAW-INT4, block-sparse, HachiWare, and LeapQuant references have an
-[isolated test entry point](research/attention-reference/README.md).
+The SAW-INT4, block-sparse, HachiWare, and LeapQuant references have
+[named test targets](research/attention-reference/README.md) in the root build.
 They are not runtime-selectable features and are not linked into the default
 service. See that page for validation evidence and remaining gates.
 
@@ -119,7 +109,7 @@ For runtime integration requirements and the currently deferred paths, see
 The focused CPU-only reference smoke test is:
 
 ```sh
-bash tools/delivery_smoke.sh /tmp/herd-delivery-cpu
+bash tools/delivery_smoke.sh
 ```
 
 It does not start the engine, load weights, or enable experimental routes.
@@ -128,7 +118,7 @@ A pass is not engine integration, delivery, or performance acceptance.
 ## Verification
 
 ```sh
-ctest --test-dir build -R herd --output-on-failure
+ctest --test-dir build/wip-sage -R herd --output-on-failure
 PYTHONDONTWRITEBYTECODE=1 python3 tools/verify_modules.py
 ```
 
@@ -139,9 +129,8 @@ discipline, retain and fail-closed fences, and feature-selector behavior.
 
 Expected v1 invariants:
 
-- `HERD_FEATURES=default` leaves `turboquant-kv` disabled by default.
-- With `HERD_FEATURES=none`, both `herd_modules` and `herd_seams` contain only their anchors.
-- `HERD_SEAM_TRACE=1` prints `no seams in this image; nothing to install` when no module is linked.
+- The canonical image includes established runtime-selectable modules; private replay wrappers are excluded.
+- Set `HERD_MODULES=none` and omit independent opt-in environment overrides for the no-active-module control. This is a runtime control, not a separate build.
 - `ctest -R herd` covers the module loader, registry, orphan seam and probe; an enabled HIP build also adds Turbo3 codec and attention tests.
 
 ## Environment

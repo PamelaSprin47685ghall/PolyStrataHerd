@@ -149,7 +149,7 @@ endfunction()
 
 function(herd_declare_feature name)
     cmake_parse_arguments(HF
-        ""
+        "PRIVATE_IMAGE"
         "OPTION;DEFAULT;SUMMARY"
         "DEPENDS;OBJECTS;API_SOURCES;PUBLIC_INCLUDE_DIRS;PRIVATE_INCLUDE_DIRS;LINK_PUBLIC;LINK_PRIVATE;API_LINK_PUBLIC;API_LINK_PRIVATE;COMPILE_DEFINITIONS;HOOK_UPSTREAM_TUS"
         ${ARGN})
@@ -283,7 +283,9 @@ function(herd_declare_feature name)
                 CXX_STANDARD 17
                 CXX_STANDARD_REQUIRED YES
                 CXX_EXTENSIONS NO)
-            set_property(GLOBAL APPEND PROPERTY HERD_ENABLED_FEATURE_TARGETS ${_feat})
+            if(NOT HF_PRIVATE_IMAGE)
+                set_property(GLOBAL APPEND PROPERTY HERD_ENABLED_FEATURE_TARGETS ${_feat})
+            endif()
         endif()
 
         set_property(GLOBAL APPEND PROPERTY HERD_ENABLED_FEATURE_NAMES ${name})

@@ -1,5 +1,6 @@
 # Private diagnostic image only. No cache provider.
 herd_declare_feature(kv-p1-trace
+    PRIVATE_IMAGE
     OPTION HERD_FEATURE_KV_P1_TRACE DEFAULT OFF
     SUMMARY "Private native attention call and packed-cache diagnostics"
     OBJECTS trace.cpp
@@ -8,7 +9,6 @@ herd_declare_feature(kv-p1-trace
     HOOK_UPSTREAM_TUS src/poly/qwen35.cpp src/poly/engine.cpp)
 if(HERD_FEATURE_KV_P1_TRACE_ENABLED)
     target_compile_options(herd_feature_kv-p1-trace PRIVATE -fno-access-control)
-    target_link_options(strata-poly PRIVATE LINKER:--wrap=main)
 endif()
 
 if(HERD_FEATURE_KV_P1_TRACE_ENABLED)
@@ -59,7 +59,6 @@ if(HERD_FEATURE_KV_P1_TRACE_ENABLED)
         target_link_libraries(herd-p1-sage-logits PRIVATE roc::rocblas)
     endif()
     target_link_options(herd-p1-sage-logits PRIVATE LINKER:--wrap=main)
-    herd_attach_features(herd-p1-sage-logits MODULES kv-p1-trace)
 
     # Native-only offline baseline. Deliberately no module objects, Dobby
     # attach, main wrapper, owner or serving path. Excluded from normal builds.

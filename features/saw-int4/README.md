@@ -18,17 +18,16 @@ or KV lifecycle; its visible prefix is an explicit caller argument, and
 its one-workgroup-per-query reduction is a correctness baseline, not a
 long-context optimization. It does no runtime device selection.
 
-Standalone CPU verification:
+Reference verification from the repository root:
 
 ```sh
-cmake -S features/saw-int4 -B /tmp/herd-saw-cpu
-cmake --build /tmp/herd-saw-cpu -j4
-ctest --test-dir /tmp/herd-saw-cpu --output-on-failure
+cmake --preset wip-sage
+cmake --build --preset wip-sage --target herd-saw-reference-test
+ctest --test-dir build/wip-sage -R '^herd.saw_reference$' --output-on-failure
 ```
 
-Add `-DHERD_SAW_ENABLE_HIP=ON` and specify the intended HIP compiler,
-`CMAKE_HIP_ARCHITECTURES=gfx1030`, and ROCm install when building the HIP
-witness. Run it only on a permitted device. Its stream must complete and
+The same preset already includes the gfx1030 HIP witness target. Run it
+only on a permitted device. Its stream must complete and
 all synchronous launch errors plus asynchronous status records must be
 checked before the caller exposes results. Valid rows may be partial on
 failure, so a caller must not publish the batch. The reference comparison

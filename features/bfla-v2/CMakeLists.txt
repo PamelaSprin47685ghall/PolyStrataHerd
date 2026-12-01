@@ -1,7 +1,5 @@
-cmake_minimum_required(VERSION 3.16)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  project(BlockSparseReference LANGUAGES CXX)
-  enable_testing()
+  message(FATAL_ERROR "Configure this checkout from its root with cmake --preset wip-sage")
 endif()
 
 add_library(herd-block-sparse-reference STATIC src/reference.cpp)
