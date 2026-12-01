@@ -1,0 +1,4 @@
+<|im_start|>user
+Explain why a week with the same total rainfall can affect a garden differently depending on when it rains.<|im_end|>
+<|im_start|>assistant
+The timing matters because soil can absorb water only so quickly. A single downpour can produce runoff, while several gentle showers give water time to soak into the root zone. Temperature, wind, and the soil's starting moisture also affect how much water remains available.

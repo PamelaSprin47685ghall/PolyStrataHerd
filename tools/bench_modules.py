@@ -214,7 +214,8 @@ class Engine:
         self.info["cmd"] = cmd
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, bufsize=1)
-        threading.Thread(target=self._reader, daemon=True).start()
+        self._reader_thread = threading.Thread(target=self._reader, daemon=True)
+        self._reader_thread.start()
         threading.Thread(target=self._sampler, daemon=True).start()
         return self.await_ready()
 
@@ -258,10 +259,28 @@ class Engine:
             self.send("QUIT")
         except Exception:
             pass
+        # The upstream frontend sends QUIT and then closes stdin. Mirror that
+        # contract so the engine's line reader can observe EOF and exit.
+        try:
+            self.proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+        self.info["teardown"] = "quit"
         try:
             self.proc.wait(timeout=120)   # SIGTERM would leave rocprof/rocpd unflushed
         except subprocess.TimeoutExpired:
+            self.info["teardown"] = "kill-after-quit-timeout"
             self.proc.kill()
+            self.proc.wait()
+        self.info["returncode"] = self.proc.returncode
+        if self.proc.returncode != 0:
+            self.info.setdefault("error", "engine teardown: %s (exit %s)" %
+                                 (self.info["teardown"], self.proc.returncode))
+        # The reader reached EOF when the process closed stdout. Retire its
+        # pipe without leaving an unread file descriptor across rounds.
+        self._reader_thread.join(timeout=2)
+        if not self._reader_thread.is_alive():
+            self.proc.stdout.close()
         self.log.close()
         self.info["vram_peak_mib"] = self.peak
 
@@ -314,12 +333,17 @@ def run_single(args, spec: Spec, ids: list) -> dict:
         if line.startswith("ERR") or line.startswith("FATAL"):
             eng.info["error"] = line
             break
+    wall = time.monotonic() - t_send
+    if done is None:
+        eng.info.setdefault("error", "missing DONE before request timeout")
+    elif done["generated"] != len(toks):
+        eng.info.setdefault("error", "DONE token count does not match observed T lines")
     eng.finish()
     iv = [(b - a) * 1000.0 for a, b in zip(ts, ts[1:])]
     out = {"tokens": len(toks), "first8": toks[:8], "ttft_s": round(ts[0] - t_send, 3) if ts else None,
            "wall_decode_tok_s": round((len(ts) - 1) / (ts[-1] - ts[0]), 2) if len(ts) > 2 else None,
            "interval_ms": iq_stats(iv), "period": period_stats(toks), "done": done,
-           "client_wall_s": round(time.monotonic() - t_send, 2)}
+           "client_wall_s": round(wall, 2)}
     if done and done["prompt_ms"] > 0 and done["prompt_tokens"]:
         out["prefill_tok_s"] = round(1000.0 * done["prompt_tokens"] / done["prompt_ms"], 2)
     if done and done["decode_ms"] > 0:
@@ -400,6 +424,15 @@ def run_dual(args, spec: Spec, prompt_a: list, prompt_b: list) -> dict:
             eng.info["error"] = line
             break
     wall = time.monotonic() - t_send
+    if any(s["bdone"] is None for s in slots.values()):
+        eng.info.setdefault("error", "missing BDONE before request timeout")
+    if len(first) != 2:
+        eng.info.setdefault("error", "expected two untargeted first-token T lines")
+    for slot, state in slots.items():
+        if state["badm"] is None:
+            eng.info.setdefault("error", "missing BADM for slot %d" % slot)
+        if state["bdone"] and state["bdone"]["produced"] != len(state["ids"]) + 1:
+            eng.info.setdefault("error", "BDONE token count does not match slot %d" % slot)
     eng.finish()
     per, starts, ends, n_bt = [], [], [], 0
     for i, (now, tok) in enumerate(first[:2]):

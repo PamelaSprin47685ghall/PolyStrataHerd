@@ -67,9 +67,13 @@ PYTHONPATH=third_party/upstream/terminal python3 third_party/upstream/terminal/t
 ./scripts/serve-sage-a1p5.sh
 ```
 
-The local Sage launcher selects `turboquant-kv` by default. The deployed
-`configs/strata-sage-a1p5.json` uses the Turbo build and 262144
-context. The pre-deployment configuration is saved as
+The local Sage launcher selects Turbo4 K / Turbo3 V and YaRN factor 2.0
+by default. It also requests stable-checkpoint and resident-trim when their
+names are found in the configured binary. The checked-in
+`configs/strata-sage-a1p5.json` selects the Turbo build, batch 2 and a
+524288-token limit. This is a configured ceiling, not a measured full-load
+capacity or a guarantee of two concurrent 524288-token requests. The
+pre-deployment configuration is saved as
 `runtime/sage-a1p5/strata-sage-a1p5.pre-turbo.json`; use that file with
 `SAGE_CONFIG=... HERD_MODULES=none` to roll back after stopping the service.
 
@@ -102,6 +106,24 @@ arguments under `HERD_MODULES=none` and `HERD_MODULES=turboquant-kv`;
 `features/turboquant-kv/tests/compare_logits.py` compares the files' KL and
 top-1 agreement. These diagnostics require a HIP build with
 `HERD_BUILD_TESTS=ON` and the model file.
+
+## Long-context research
+
+The SAW-INT4, block-sparse, HachiWare, and LeapQuant references have an
+[isolated test entry point](research/attention-reference/README.md).
+They are not runtime-selectable features and are not linked into the default
+service. See that page for validation evidence and remaining gates.
+
+For runtime integration requirements and the currently deferred paths, see
+[the integration checkpoint](research/DELIVERY-CHECKPOINT.md).
+The focused CPU-only reference smoke test is:
+
+```sh
+bash tools/delivery_smoke.sh /tmp/herd-delivery-cpu
+```
+
+It does not start the engine, load weights, or enable experimental routes.
+A pass is not engine integration, delivery, or performance acceptance.
 
 ## Verification
 

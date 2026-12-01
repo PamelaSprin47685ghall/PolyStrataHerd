@@ -1,0 +1,4 @@
+<|im_start|>user
+A box has a fair coin and a coin with two heads. I choose one equally at random, flip it twice, and see two heads. Explain how likely the selected coin is to be fair.<|im_end|>
+<|im_start|>assistant
+Start with equal prior probabilities. A fair coin produces two heads with probability one quarter, while the two headed coin always produces two heads. The two joint probabilities are one eighth and one half. Dividing the first by their sum gives one fifth.

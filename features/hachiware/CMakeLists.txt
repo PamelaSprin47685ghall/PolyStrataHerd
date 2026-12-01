@@ -1,0 +1,23 @@
+# Host-only bounded CPU differential reference. Not a selectable runtime feature.
+find_package(Threads REQUIRED)
+add_library(herd_hachiware_reference STATIC src/reference.cpp)
+target_compile_features(herd_hachiware_reference PUBLIC cxx_std_17)
+target_include_directories(herd_hachiware_reference PUBLIC include)
+target_link_libraries(herd_hachiware_reference PUBLIC Threads::Threads)
+if(HERD_BUILD_TESTS)
+    add_executable(herd-hachiware-reference-test tests/reference_test.cpp)
+    target_link_libraries(herd-hachiware-reference-test PRIVATE herd_hachiware_reference)
+    add_test(NAME herd.hachiware_reference COMMAND herd-hachiware-reference-test)
+    add_executable(herd-hachiware-factorized-head-bank-test tests/factorized_head_bank_test.cpp)
+    target_include_directories(herd-hachiware-factorized-head-bank-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../kv-runtime/include")
+    target_compile_features(herd-hachiware-factorized-head-bank-test PRIVATE cxx_std_20)
+    target_link_libraries(herd-hachiware-factorized-head-bank-test PRIVATE herd_hachiware_reference)
+    add_test(NAME herd.hachiware_factorized_head_bank COMMAND herd-hachiware-factorized-head-bank-test)
+    add_executable(herd-hachiware-q57-next-read-test tests/q57_next_read_test.cpp)
+    target_include_directories(herd-hachiware-q57-next-read-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../kv-runtime/include")
+    target_compile_features(herd-hachiware-q57-next-read-test PRIVATE cxx_std_20)
+    target_link_libraries(herd-hachiware-q57-next-read-test PRIVATE herd_hachiware_reference)
+    add_test(NAME herd.hachiware_q57_next_read COMMAND herd-hachiware-q57-next-read-test)
+endif()
