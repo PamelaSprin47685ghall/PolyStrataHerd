@@ -15,7 +15,7 @@
         "CMAKE_HIP_COMPILER": "/opt/rocm/core-10.2/lib/llvm/bin/clang++",
         "CMAKE_HIP_ARCHITECTURES": "gfx1030",
         "CMAKE_PREFIX_PATH": "/opt/rocm/core-10.2",
-        "HERD_FEATURES": "turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,dflash2-experiment,kv-p1-trace",
+        "HERD_FEATURES":"turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,dflash2-experiment,kv-p1-trace,leapquant-v3",
         "HERD_ATTACH_SEAMS": "ON",
         "HERD_BUILD_UPSTREAM": "ON",
         "HERD_BUILD_TESTS": "ON",

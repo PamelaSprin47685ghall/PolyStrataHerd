@@ -1,3 +1,37 @@
+# LeapQuant V3: formal L2 feature. The OBJECT library declares the in-place
+# compressed GDN seam and materialises only when its seam sources exist AND the
+# feature is enabled, so a checkout that has not yet landed them still configures
+# (the feature then simply contributes no seam). DEFAULT OFF: no behaviour change.
+set(_leapquant_seam_args "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/seams.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gdn_leap.hip")
+  set(_leapquant_seam_args
+      OBJECTS src/seams.cpp src/gdn_leap.hip
+      PRIVATE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
+                          ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
+                          ${HERD_UPSTREAM_ENGINE_DIR}/include
+      LINK_PRIVATE strata_hip_runtime
+      HOOK_UPSTREAM_TUS src/poly/qwen35.cpp)
+endif()
+herd_declare_feature(leapquant-v3
+    OPTION HERD_FEATURE_LEAPQUANT_V3
+    DEFAULT OFF
+    SUMMARY "LeapQuant V3 in-place compressed GDN recurrence seam"
+    ${_leapquant_seam_args})
+if(HERD_FEATURE_LEAPQUANT_V3_ENABLED AND TARGET herd_feature_leapquant-v3)
+  target_compile_options(herd_feature_leapquant-v3 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
+  set_target_properties(herd_feature_leapquant-v3 PROPERTIES CXX_STANDARD 20 HIP_STANDARD 17)
+  set_source_files_properties(src/gdn_leap.hip PROPERTIES LANGUAGE HIP)
+  if(HERD_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/gdn_leap_gpu_test.cpp")
+    add_executable(herd-leapquant-gdn-gpu-test tests/gdn_leap_gpu_test.cpp src/gdn_leap.hip)
+    target_include_directories(herd-leapquant-gdn-gpu-test PRIVATE include
+        ${HERD_UPSTREAM_ENGINE_DIR}/src/poly ${HERD_UPSTREAM_ENGINE_DIR}/include)
+    target_link_libraries(herd-leapquant-gdn-gpu-test PRIVATE hip::host)
+    add_test(NAME herd.leapquant_gdn_gpu COMMAND herd-leapquant-gdn-gpu-test)
+    set_tests_properties(herd.leapquant_gdn_gpu PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+endif()
+
 add_library(herd_leapquant_reference STATIC src/window.cpp)
 target_include_directories(herd_leapquant_reference PUBLIC include)
 target_compile_features(herd_leapquant_reference PUBLIC cxx_std_17)
@@ -29,6 +63,16 @@ if(HERD_BUILD_TESTS)
   target_compile_features(herd-leapquant-cold-stock-splice-plan-test PRIVATE cxx_std_20)
   target_link_libraries(herd-leapquant-cold-stock-splice-plan-test PRIVATE herd_leapquant_reference)
   add_test(NAME herd.leapquant_cold_stock_splice_plan COMMAND herd-leapquant-cold-stock-splice-plan-test)
+  add_executable(herd-leapquant-layer-set-archive-test tests/layer_set_archive_test.cpp)
+  target_compile_features(herd-leapquant-layer-set-archive-test PRIVATE cxx_std_20)
+  target_include_directories(herd-leapquant-layer-set-archive-test PRIVATE private)
+  target_link_libraries(herd-leapquant-layer-set-archive-test PRIVATE herd_leapquant_reference)
+  add_test(NAME herd.leapquant_layer_set_archive COMMAND herd-leapquant-layer-set-archive-test)
+  add_executable(herd-leapquant-layer-set-owner-test tests/layer_set_owner_test.cpp)
+  target_compile_features(herd-leapquant-layer-set-owner-test PRIVATE cxx_std_20)
+  target_include_directories(herd-leapquant-layer-set-owner-test PRIVATE private)
+  target_link_libraries(herd-leapquant-layer-set-owner-test PRIVATE herd_leapquant_reference)
+  add_test(NAME herd.leapquant_layer_set_owner COMMAND herd-leapquant-layer-set-owner-test)
 endif()
 
 option(HERD_LEAPQUANT_HIP_REFERENCE "Compile the standalone LeapQuant HIP primitives" OFF)

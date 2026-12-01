@@ -1,0 +1,108 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace herd::vmm {
+
+// Pure C++ handle to a contiguous GPU virtual address reservation backed by
+// independently mapped physical chunks (default 64 KiB on 4 KiB-granularity
+// ROCm devices). Keeps exact linear row arithmetic `base + row * row_bytes`
+// while allowing interior row ranges to be physically unmapped and returned to
+// the GPU driver via hole-punching, and cleanly remapped on reuse.
+class VmmKvPlane {
+public:
+    VmmKvPlane() = default;
+    ~VmmKvPlane() noexcept;
+
+    VmmKvPlane(const VmmKvPlane&) = delete;
+    VmmKvPlane& operator=(const VmmKvPlane&) = delete;
+
+    VmmKvPlane(VmmKvPlane&& other) noexcept;
+    VmmKvPlane& operator=(VmmKvPlane&& other) noexcept;
+
+    // Query device VMM support and reserve contiguous VA for `max_rows * row_bytes`
+    // rounded up to chunk granularity. Returns false cleanly if VMM is unsupported
+    // or reservation fails (leaving the object empty).
+    bool reserve(std::size_t max_rows, std::size_t row_bytes, int device = 0);
+
+    // Ensure every chunk overlapping [first_row, end_row) is physically mapped,
+    // page-table settled, and zero-initialized on `stream` when newly mapped.
+    // Re-maps chunks previously punched by punch_hole(), so a sealed prefix can be
+    // reconstructed in place; a whole remapped chunk is defined-zero, so a later
+    // partial unseal never decodes stale VRAM. Returns true on success (including
+    // empty range), false on OOM/error.
+    bool ensure_mapped(std::size_t first_row, std::size_t end_row, void* stream);
+
+    // Unmap and release all chunks STRICTLY contained inside [first_row, end_row).
+    // Boundary chunks partially shared with live rows outside [first_row, end_row)
+    // are never touched. Returns physical bytes freed in this call.
+    //
+    // `already_synced` defaults to false: `stream` is synchronized first, unless
+    // the caller already quiesced every prior use of these rows on it. Passing
+    // true lets a multi-layer seal hoist one sync instead of one per layer.
+    std::size_t punch_hole(std::size_t first_row, std::size_t end_row, void* stream,
+                           bool already_synced = false);
+
+    // True iff every chunk overlapping [first_row, end_row) is currently mapped.
+    // Empty range returns true; out-of-bounds or unreserved returns false.
+    bool is_range_mapped(std::size_t first_row, std::size_t end_row) const noexcept;
+
+    // Highest exclusive row boundary, at most max_rows(), such that every chunk
+    // overlapping [start_row, result) is mapped. Returns start_row when the chunk
+    // covering it is unmapped, max_rows() when the mapped run reaches the end, and
+    // 0 for an unreserved plane. Exposes the exact first row of an unmapped 2 MiB
+    // chunk frontier for post-seal decode and HIP Graph replay safety.
+    std::size_t mapped_end_row_from(std::size_t start_row) const noexcept;
+
+    // True iff any chunk overlapping [0, end_row) is currently unmapped. Empty
+    // range returns false; an unreserved plane returns true.
+    bool has_hole_before(std::size_t end_row) const noexcept;
+
+    // Mirror the mapped topology of `src` over [0, end_row) into `this`: map the
+    // dst chunks `src` has, unmap the dst chunks `src` lacks, then device-copy each
+    // shared chunk. Newly mapped dst chunks are zero-filled before the copy, so a
+    // mid-copy failure leaves defined zeros instead of uninitialized VRAM, and no
+    // chunk is ever silently skipped or partially copied. Dst chunks at or beyond
+    // end_row are released so no stale tail keeps physical memory. Never touches
+    // unmapped VA.
+    bool copy_mapped_from(const VmmKvPlane& src, std::size_t end_row, void* stream);
+
+    // Unmap and release all mapped handles and free the VA reservation. Idempotent.
+    void release() noexcept;
+
+    void* data() const noexcept { return va_; }
+    bool valid() const noexcept { return va_ != nullptr; }
+    int device() const noexcept { return device_; }
+
+    std::size_t mapped_bytes() const noexcept { return mapped_chunks_ * chunk_bytes_; }
+    std::size_t total_punched_bytes() const noexcept { return total_punched_bytes_; }
+    std::size_t reserved_bytes() const noexcept { return reserved_bytes_; }
+    std::size_t chunk_bytes() const noexcept { return chunk_bytes_; }
+    std::size_t row_bytes() const noexcept { return row_bytes_; }
+    std::size_t max_rows() const noexcept { return max_rows_; }
+    std::size_t mapped_chunks() const noexcept { return mapped_chunks_; }
+    std::size_t punched_chunks() const noexcept { return punched_chunks_; }
+
+private:
+    bool map_chunk_indices(const std::vector<std::size_t>& indices, bool zero_fill, void* stream);
+
+    void* va_ = nullptr;
+    int device_ = 0;
+    std::size_t max_rows_ = 0;
+    std::size_t row_bytes_ = 0;
+    std::size_t chunk_bytes_ = 0;
+    std::size_t reserved_bytes_ = 0;
+    std::size_t mapped_chunks_ = 0;
+    std::size_t punched_chunks_ = 0;
+    std::size_t total_punched_bytes_ = 0;
+    // Encodes hipMemGenericAllocationHandle_t (0 == unmapped).
+    std::vector<std::uint64_t> handles_;
+};
+
+// Returns true iff `device` supports HIP Virtual Memory Management and writes
+// the minimum allocation granularity (when `out_min_granularity` is non-null).
+bool query_vmm_support(int device = 0, std::size_t* out_min_granularity = nullptr) noexcept;
+
+}  // namespace herd::vmm

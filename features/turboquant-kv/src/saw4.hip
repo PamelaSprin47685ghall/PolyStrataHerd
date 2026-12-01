@@ -1,0 +1,464 @@
+#include "saw4_gpu.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+
+namespace herd::saw4 {
+namespace {
+
+constexpr int kMaxGridX = 2147483647;
+constexpr int kCodesBytesPerGroup = kSawGroupDim / 2;  // 64 B per 128-dim half-head
+constexpr float kInvSqrt128 = 0.08838834764831845f;    // 1 / sqrt(128)
+
+// Exact same 128-element Rademacher WHT signs as turbo3.hip / turbo4.hip (Atomic Engine fa190d7):
+//   Forward (analysis): T_fwd = (1/sqrt(128)) * D_s2 * H_128 * D_s1
+//   Inverse (synthesis): T_inv = T_fwd^T = (1/sqrt(128)) * D_s1 * H_128 * D_s2
+__device__ __constant__ int8_t kSign1[128] = {
+ -1,1,1,-1,-1,1,-1,1,-1,-1,1,1,1,1,1,1,1,-1,1,-1,1,-1,-1,1,1,1,-1,1,1,-1,-1,-1,
+ -1,1,1,-1,1,1,-1,1,-1,1,1,-1,-1,1,-1,1,1,1,1,-1,-1,-1,-1,-1,1,-1,1,1,1,1,-1,1,
+ -1,-1,1,-1,-1,-1,1,-1,-1,-1,1,-1,-1,-1,1,1,1,-1,-1,1,1,1,-1,-1,1,1,-1,1,1,-1,1,-1,
+ -1,1,1,-1,1,-1,1,-1,1,1,1,1,-1,1,-1,1,1,-1,1,1,-1,-1,-1,-1,-1,1,1,-1,1,1,-1,1
+};
+__device__ __constant__ int8_t kSign2[128] = {
+  1,1,1,1,-1,1,1,-1,1,-1,-1,-1,1,-1,-1,-1,1,1,-1,-1,1,-1,1,-1,1,-1,-1,1,-1,1,1,1,
+  1,1,-1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,1,1,-1,1,-1,1,1,1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,1,
+  1,-1,1,-1,-1,-1,-1,1,-1,1,-1,1,-1,-1,1,1,-1,1,-1,1,1,-1,1,-1,-1,-1,-1,1,-1,-1,1,-1,
+  1,-1,1,1,1,-1,-1,1,-1,1,-1,1,1,-1,-1,1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,-1,-1,-1,1,-1
+};
+
+// Fixed pre-committed MSE clipping multipliers for uniform [-7, 7] quantization of
+// 128-dim Gaussianized (H128-rotated) coordinates. Three are peak-anchored
+// (stored step = peak * mult / 7); the fourth is rms-anchored (Max-1960 Gaussian optimum,
+// stored step = kRmsStepMult * rms) and wins on mild-excess-kurtosis heads where peak/7
+// over-clips the bulk. Selection is MSE-min over all candidates, so it can never regress.
+__device__ __constant__ double kCandMult[3] = {1.0, 0.85, 0.72};
+constexpr double kRmsStepMult = 0.3356;   // Max-1960 optimal uniform step ~ 0.3356 * rms
+constexpr int kPeakCandidates = 3;
+constexpr int kNumCandidates = kPeakCandidates + 1;
+
+// One 128-thread workgroup per 128-element half-head. Shared memory keeps the WHT
+// independent of hardware wave size (wave32 and wave64).
+__device__ __forceinline__ void hadamard128(float* v, int lane) {
+    for (int h = 1; h < 128; h *= 2) {
+        const int base = (lane / h) * (2 * h) + (lane % h);
+        if (lane < 64) {
+            const float a = v[base];
+            const float b = v[base + h];
+            v[base] = a + b;
+            v[base + h] = a - b;
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ double round_even_f64(double x) {
+    const double i = floor(x);
+    const double frac = x - i;
+    return i + (frac > 0.5 || (frac == 0.5 && fmod(i, 2.0) != 0.0) ? 1.0 : 0.0);
+}
+
+// Rounds a strictly positive scale candidate x to IEEE-754 binary16 (round-to-nearest-even),
+// clamped to [0x0001, 0x7bff] so stored scales are strictly positive and finite.
+__device__ __forceinline__ uint16_t scale_to_f16_bits(double x) {
+    if (!isfinite(x)) return 0x7bffu;
+    if (x <= 0.0) return 0x0001u;
+    int e = 0;
+    frexp(x, &e);
+    --e;
+    if (e > 15) return 0x7bffu;
+    if (e < -14) {
+        double s = round_even_f64(ldexp(x, 24));
+        if (s < 1.0) s = 1.0;
+        const uint32_t bits = static_cast<uint32_t>(s);
+        if (bits > 0x03ffu) return 0x0400u;
+        return static_cast<uint16_t>(bits);
+    }
+    uint32_t sig = static_cast<uint32_t>(round_even_f64(ldexp(x, 10 - e)));
+    const uint32_t hidden = 1u << 10;
+    if (sig == hidden * 2u) {
+        ++e;
+        sig = hidden;
+    }
+    if (e > 15) return 0x7bffu;
+    return static_cast<uint16_t>((static_cast<uint32_t>(e + 15) << 10) | (sig - hidden));
+}
+
+__device__ __forceinline__ int quantize_s4(float y, float stored_scale) {
+    float mag = fabsf(y) / stored_scale;
+    if (mag > 7.0f) mag = 7.0f;
+    int q = static_cast<int>(rintf(mag));
+    if (q > 7) q = 7;
+    return (y < 0.0f) ? -q : q;
+}
+
+// Encodes one 128-dim half-head into 64 code bytes + 1 FP16 scale using forward 128-pt
+// Rademacher WHT (T_fwd) and fixed 4-candidate MSE-optimal clipping (3 peak-anchored +
+// 1 rms-anchored; argmin over all four, so the rms candidate can never regress MSE).
+__device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_scale, int lane) {
+    __shared__ float v[kSawGroupDim];
+    __shared__ float y_buf[kSawGroupDim];
+    __shared__ uint8_t s_q[kSawGroupDim];
+    __shared__ uint16_t s_scale_bits;
+    __shared__ int s_bad;
+
+    if (lane == 0) s_bad = 0;
+    const float raw = src[lane];
+    v[lane] = raw * static_cast<float>(kSign1[lane]);
+    __syncthreads();
+    if (!isfinite(raw)) atomicOr(&s_bad, 1);
+    __syncthreads();
+
+    if (s_bad == 0) {
+        hadamard128(v, lane);
+        const float y = v[lane] * (kInvSqrt128 * static_cast<float>(kSign2[lane]));
+        y_buf[lane] = y;
+        if (!isfinite(y)) atomicOr(&s_bad, 1);
+    }
+    __syncthreads();
+
+    // Non-finite input anywhere in the half-head (raw or post-WHT) fails closed:
+    // store FP16 +Inf sentinel scale 0x7c00 and all-zero codes for this half-head.
+    if (s_bad != 0) {
+        if (lane == 0) {
+            *dst_scale = 0x7c00u;
+        }
+        if ((reinterpret_cast<uintptr_t>(dst_codes) & 3u) == 0u) {
+            if (lane < 16) reinterpret_cast<uint32_t*>(dst_codes)[lane] = 0u;
+        } else if (lane < kCodesBytesPerGroup) {
+            dst_codes[lane] = 0u;
+        }
+        return;
+    }
+
+    // ---- Parallel (all 128 lanes) peak / rms / 4-candidate MSE ----
+    // Peak uses an exact block max (order-independent, bit-identical to the old serial loop).
+    // rms and per-candidate MSE use deterministic balanced (tree) double reductions that are
+    // wave-size independent and avoid gfx1030 double-shuffle codegen risk; all 128 lanes work
+    // instead of a 512-op lane-0 serial loop.
+    __shared__ double s_tree[kSawGroupDim];
+    __shared__ double s_err[kNumCandidates][kSawGroupDim];
+
+    v[lane] = fabsf(y_buf[lane]);
+    __syncthreads();
+    for (int s = kSawGroupDim >> 1; s > 0; s >>= 1) {
+        if (lane < s) v[lane] = fmaxf(v[lane], v[lane + s]);
+        __syncthreads();
+    }
+    const float peak = v[0];
+
+    uint16_t best_bits = 0x3c00u;  // all-zero half-head -> scale 1.0, all codes 0
+    if (peak != 0.0f) {
+        const double dy = static_cast<double>(y_buf[lane]);
+        s_tree[lane] = dy * dy;
+        __syncthreads();
+        for (int s = kSawGroupDim >> 1; s > 0; s >>= 1) {
+            if (lane < s) s_tree[lane] += s_tree[lane + s];
+            __syncthreads();
+        }
+        const double rms = sqrt(s_tree[0] / static_cast<double>(kSawGroupDim));
+
+        uint16_t cand_bits[kNumCandidates];
+        float cand_stored[kNumCandidates];
+        for (int c = 0; c < kPeakCandidates; ++c) {
+            cand_bits[c] = scale_to_f16_bits((static_cast<double>(peak) * kCandMult[c]) / 7.0);
+        }
+        cand_bits[kPeakCandidates] = scale_to_f16_bits(kRmsStepMult * rms);
+        for (int c = 0; c < kNumCandidates; ++c) {
+            cand_stored[c] = __half2float(__ushort_as_half(cand_bits[c]));
+            const int qi = quantize_s4(y_buf[lane], cand_stored[c]);
+            const double d = dy - static_cast<double>(qi) * static_cast<double>(cand_stored[c]);
+            s_err[c][lane] = d * d;
+        }
+        __syncthreads();
+        for (int s = kSawGroupDim >> 1; s > 0; s >>= 1) {
+            if (lane < s) {
+                for (int c = 0; c < kNumCandidates; ++c) s_err[c][lane] += s_err[c][lane + s];
+            }
+            __syncthreads();
+        }
+        best_bits = cand_bits[0];
+        double best_err = s_err[0][0];
+        for (int c = 1; c < kNumCandidates; ++c) {
+            if (s_err[c][0] < best_err) {
+                best_err = s_err[c][0];
+                best_bits = cand_bits[c];
+            }
+        }
+    }
+    if (lane == 0) {
+        *dst_scale = best_bits;
+        s_scale_bits = best_bits;
+    }
+    __syncthreads();
+
+    const float stored = __half2float(__ushort_as_half(s_scale_bits));
+    const int q = quantize_s4(y_buf[lane], stored);
+    // q is strictly in [-7, 7]; nibble 0x8 (-8) can never be emitted.
+    s_q[lane] = static_cast<uint8_t>(static_cast<unsigned>(q) & 0xFu);
+    __syncthreads();
+
+    if ((reinterpret_cast<uintptr_t>(dst_codes) & 3u) == 0u) {
+        if (lane < 16) {
+            const int base = lane * 8;
+            const uint32_t b0 = static_cast<uint32_t>(s_q[base + 0]) |
+                                (static_cast<uint32_t>(s_q[base + 1]) << 4);
+            const uint32_t b1 = static_cast<uint32_t>(s_q[base + 2]) |
+                                (static_cast<uint32_t>(s_q[base + 3]) << 4);
+            const uint32_t b2 = static_cast<uint32_t>(s_q[base + 4]) |
+                                (static_cast<uint32_t>(s_q[base + 5]) << 4);
+            const uint32_t b3 = static_cast<uint32_t>(s_q[base + 6]) |
+                                (static_cast<uint32_t>(s_q[base + 7]) << 4);
+            reinterpret_cast<uint32_t*>(dst_codes)[lane] =
+                b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+    } else if (lane < kCodesBytesPerGroup) {
+        const int base = lane * 2;
+        dst_codes[lane] = static_cast<uint8_t>(s_q[base] | (s_q[base + 1] << 4));
+    }
+}
+
+__global__ void encode_kernel(const float* input, uint8_t* codes, uint16_t* scales,
+                              int width, int64_t pos, int rows, const long long* at) {
+    const int lane = threadIdx.x;
+    const int groups = width / kSawGroupDim;
+    const int64_t item = blockIdx.x;
+    const int64_t row = item / groups;
+    if (row >= rows) return;
+    const int group = static_cast<int>(item % groups);
+    const int64_t target = (at ? static_cast<int64_t>(*at) : pos) + row;
+    if (target < 0) __builtin_trap();
+    const int64_t group_slot = target * groups + group;
+    encode_half(input + row * width + group * kSawGroupDim,
+                codes + group_slot * kCodesBytesPerGroup,
+                scales + group_slot,
+                lane);
+}
+
+__global__ void encode_rows_kernel(const float* input, RowCaches caches, int width,
+                                   int rows, const long long* at) {
+    const int lane = threadIdx.x;
+    const int groups = width / kSawGroupDim;
+    const int64_t item = blockIdx.x;
+    const int64_t row = item / groups;
+    if (row >= rows) return;
+    const int group = static_cast<int>(item % groups);
+    const int64_t target = static_cast<int64_t>(at[2 * row]);
+    if (target < 0) __builtin_trap();
+    const int64_t group_slot = target * groups + group;
+    encode_half(input + row * width + group * kSawGroupDim,
+                static_cast<uint8_t*>(caches.codes[row]) + group_slot * kCodesBytesPerGroup,
+                caches.scales[row] + group_slot,
+                lane);
+}
+
+// Forward 128-pt Rademacher WHT (T_fwd = (1/sqrt(128)) * D_s2 * H_128 * D_s1),
+// bit-identical to turbo4.hip's analysis() kernel.
+__global__ void rotate_h128_kernel(float* x, int width, int rows) {
+    const int lane = threadIdx.x;
+    const int groups = width / kSawGroupDim;
+    const int64_t item = blockIdx.x;
+    const int64_t row = item / groups;
+    if (row >= rows) return;
+    const int group = static_cast<int>(item % groups);
+    float* p = x + row * width + group * kSawGroupDim;
+    __shared__ float v[kSawGroupDim];
+    v[lane] = p[lane] * static_cast<float>(kSign1[lane]);
+    __syncthreads();
+    hadamard128(v, lane);
+    p[lane] = v[lane] * (kInvSqrt128 * static_cast<float>(kSign2[lane]));
+}
+
+template <bool INVERSE_WHT>
+__global__ void decode_kernel(const uint8_t* codes, const uint16_t* scales, float* output,
+                              int width, int64_t first, int rows) {
+    const int lane = threadIdx.x;
+    const int groups = width / kSawGroupDim;
+    const int64_t item = blockIdx.x;
+    const int64_t row = item / groups;
+    if (row >= rows) return;
+    const int group = static_cast<int>(item % groups);
+    const int64_t group_slot = (first + row) * groups + group;
+    const float scale = __half2float(__ushort_as_half(scales[group_slot]));
+    const uint8_t byte = codes[group_slot * kCodesBytesPerGroup + (lane >> 1)];
+    const uint32_t nib = (static_cast<uint32_t>(byte) >> (4 * (lane & 1))) & 0xFu;
+    const int q = static_cast<int>(nib << 28) >> 28;
+    const float val = static_cast<float>(q) * scale;
+    if constexpr (INVERSE_WHT) {
+        __shared__ float v[kSawGroupDim];
+        v[lane] = val * static_cast<float>(kSign2[lane]);
+        __syncthreads();
+        hadamard128(v, lane);
+        output[row * width + group * kSawGroupDim + lane] =
+            v[lane] * (kInvSqrt128 * static_cast<float>(kSign1[lane]));
+    } else {
+        output[row * width + group * kSawGroupDim + lane] = val;
+    }
+}
+
+#if defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
+void check_launch() {
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        std::fprintf(stderr, "SAW4 HIP launch failed: %s\n", hipGetErrorString(err));
+        std::abort();
+    }
+}
+#else
+inline void check_launch() {}
+#endif
+
+inline bool valid_f16_scale(uint16_t bits) noexcept {
+    // Must be strictly positive and finite: sign bit 0, non-zero magnitude, exponent != 31.
+    return (bits & 0x8000u) == 0u && (bits & 0x7fffu) != 0u && (bits & 0x7c00u) != 0x7c00u;
+}
+
+void store_impl(const float* input, void* codes, uint16_t* scales, int width,
+                int64_t pos, int rows, const long long* at, void* stream) {
+    if (width <= 0 || (width % kHeadDim) != 0 || rows < 0 || (!at && pos < 0) ||
+        (rows && (!input || !codes || !scales)) ||
+        static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
+        std::fprintf(stderr, "SAW4: invalid store arguments\n");
+        std::abort();
+    }
+    if (!rows) return;
+    const int blocks = rows * (width / kSawGroupDim);
+    hipLaunchKernelGGL(encode_kernel, dim3(blocks), dim3(kSawGroupDim), 0,
+                       reinterpret_cast<hipStream_t>(stream), input,
+                       static_cast<uint8_t*>(codes), scales, width, pos, rows, at);
+    check_launch();
+}
+
+void store_rows_impl(const float* input, const RowCaches& caches, int width,
+                     int rows, const long long* at, void* stream) {
+    if (width <= 0 || (width % kHeadDim) != 0 || rows < 0 || rows > RowCaches::kMax ||
+        (rows && (!input || !at)) ||
+        static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
+        std::fprintf(stderr, "SAW4: invalid row store arguments\n");
+        std::abort();
+    }
+    for (int r = 0; r < rows; ++r) {
+        if (!caches.codes[r] || !caches.scales[r]) {
+            std::fprintf(stderr, "SAW4: null row cache\n");
+            std::abort();
+        }
+    }
+    if (!rows) return;
+    const int blocks = rows * (width / kSawGroupDim);
+    hipLaunchKernelGGL(encode_rows_kernel, dim3(blocks), dim3(kSawGroupDim), 0,
+                       reinterpret_cast<hipStream_t>(stream), input, caches, width, rows, at);
+    check_launch();
+}
+
+void gather_impl(const void* codes, const uint16_t* scales, float* output, int width,
+                 int64_t first, int rows, void* stream, bool inverse_wht) {
+    if (width <= 0 || (width % kHeadDim) != 0 || rows < 0 || first < 0 ||
+        (rows && (!codes || !scales || !output)) ||
+        static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
+        std::fprintf(stderr, "SAW4: invalid gather arguments\n");
+        std::abort();
+    }
+    if (!rows) return;
+    const int blocks = rows * (width / kSawGroupDim);
+    if (inverse_wht) {
+        hipLaunchKernelGGL(decode_kernel<true>, dim3(blocks), dim3(kSawGroupDim), 0,
+                           reinterpret_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(codes), scales, output,
+                           width, first, rows);
+    } else {
+        hipLaunchKernelGGL(decode_kernel<false>, dim3(blocks), dim3(kSawGroupDim), 0,
+                           reinterpret_cast<hipStream_t>(stream),
+                           static_cast<const uint8_t*>(codes), scales, output,
+                           width, first, rows);
+    }
+    check_launch();
+}
+
+}  // namespace
+
+bool validate_host_plane_bytes(const uint8_t* codes, const uint8_t* scale_bytes,
+                               int kv_heads, int rows) noexcept {
+    if (kv_heads <= 0 || rows < 0) return false;
+    if (rows == 0) return true;
+    if (!codes || !scale_bytes) return false;
+    const size_t h = static_cast<size_t>(kv_heads);
+    const size_t r = static_cast<size_t>(rows);
+    if (r > std::numeric_limits<size_t>::max() / h) return false;
+    const size_t total_heads = r * h;
+    if (total_heads > std::numeric_limits<size_t>::max() / kCodesBytesPerHead) return false;
+    if (total_heads > std::numeric_limits<size_t>::max() / kSawScalesPerHead) return false;
+    const size_t total_scales = total_heads * kSawScalesPerHead;
+    if (total_scales > std::numeric_limits<size_t>::max() / kScaleBytesPerGroup) return false;
+
+    for (size_t s_idx = 0; s_idx < total_scales; ++s_idx) {
+        uint16_t s = 0;
+        std::memcpy(&s, scale_bytes + s_idx * kScaleBytesPerGroup, sizeof(s));
+        if (!valid_f16_scale(s)) return false;
+    }
+    const size_t total_code_bytes = total_heads * kCodesBytesPerHead;
+    for (size_t b = 0; b < total_code_bytes; ++b) {
+        const uint8_t v = codes[b];
+        if ((v & 0x0Fu) == 0x08u || (v & 0xF0u) == 0x80u) return false;
+    }
+    return true;
+}
+
+bool validate_host_plane(const uint8_t* codes, const uint16_t* scales,
+                         int kv_heads, int rows) noexcept {
+    return validate_host_plane_bytes(
+        codes, reinterpret_cast<const uint8_t*>(scales), kv_heads, rows);
+}
+
+void store_key(const float* input, void* k_codes, uint16_t* k_scales, int width,
+               int64_t pos, int rows, const long long* at, void* stream) {
+    store_impl(input, k_codes, k_scales, width, pos, rows, at, stream);
+}
+
+void store_value(const float* input, void* v_codes, uint16_t* v_scales, int width,
+                 int64_t pos, int rows, const long long* at, void* stream) {
+    store_impl(input, v_codes, v_scales, width, pos, rows, at, stream);
+}
+
+void store_key_rows(const float* input, const RowCaches& caches, int width,
+                    int rows, const long long* at, void* stream) {
+    store_rows_impl(input, caches, width, rows, at, stream);
+}
+
+void store_value_rows(const float* input, const RowCaches& caches, int width,
+                      int rows, const long long* at, void* stream) {
+    store_rows_impl(input, caches, width, rows, at, stream);
+}
+
+void rotate_query_h128(float* x, int width, int rows, void* stream) {
+    if (width <= 0 || (width % kSawGroupDim) != 0 || rows < 0 || (rows && !x)) {
+        std::fprintf(stderr, "SAW4: invalid rotate_query_h128 arguments\n");
+        std::abort();
+    }
+    const int groups = width / kSawGroupDim;
+    if (static_cast<int64_t>(rows) * groups > kMaxGridX) {
+        std::fprintf(stderr, "SAW4: rotate_query_h128 grid overflow\n");
+        std::abort();
+    }
+    if (!rows) return;
+    hipLaunchKernelGGL(rotate_h128_kernel, dim3(rows * groups), dim3(kSawGroupDim), 0,
+                       reinterpret_cast<hipStream_t>(stream), x, width, rows);
+    check_launch();
+}
+
+void gather_key(const void* codes, const uint16_t* scales, float* output, int width,
+                int64_t first, int rows, void* stream, bool inverse_wht) {
+    gather_impl(codes, scales, output, width, first, rows, stream, inverse_wht);
+}
+
+void gather_value(const void* codes, const uint16_t* scales, float* output, int width,
+                  int64_t first, int rows, void* stream, bool inverse_wht) {
+    gather_impl(codes, scales, output, width, first, rows, stream, inverse_wht);
+}
+
+}  // namespace herd::saw4

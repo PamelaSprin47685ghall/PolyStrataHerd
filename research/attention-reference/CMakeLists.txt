@@ -4,9 +4,15 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     message(FATAL_ERROR "Configure this checkout from its root with cmake --preset wip-sage")
 endif()
 set(herd_features "${CMAKE_CURRENT_SOURCE_DIR}/../../features")
-foreach(name IN ITEMS kv-runtime saw-int4 bfla-v2 hachiware leapquant-v3)
+foreach(name IN ITEMS kv-runtime saw-int4 bfla-v2 hachiware)
     add_subdirectory("${herd_features}/${name}" "${CMAKE_CURRENT_BINARY_DIR}/${name}")
 endforeach()
+# leapquant-v3 is a formal feature under features/CMakeLists.txt; only add its
+# plain reference targets here when the feature tree has not defined them yet,
+# so the reference library and host tests are never configured twice.
+if(NOT TARGET herd_leapquant_reference)
+    add_subdirectory("${herd_features}/leapquant-v3" "${CMAKE_CURRENT_BINARY_DIR}/leapquant-v3")
+endif()
 
 if(BUILD_TESTING)
     add_executable(herd-attention-providers-test providers_test.cpp)

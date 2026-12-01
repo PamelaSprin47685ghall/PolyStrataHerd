@@ -1,0 +1,483 @@
+#include "vmm_kv_plane.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
+namespace herd::vmm {
+namespace {
+
+static_assert(sizeof(hipMemGenericAllocationHandle_t) <= sizeof(std::uint64_t),
+              "hipMemGenericAllocationHandle_t must fit in uint64_t");
+
+constexpr std::size_t kPreferredMinChunkBytes = 65536;  // 64 KiB
+constexpr std::size_t kSettleBytes = std::size_t(4) << 20;
+
+template <typename H>
+inline std::uint64_t encode_handle(H h) noexcept {
+    if constexpr (std::is_pointer_v<H>) {
+        return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(h));
+    } else {
+        return static_cast<std::uint64_t>(h);
+    }
+}
+
+template <typename H = hipMemGenericAllocationHandle_t>
+inline H decode_handle(std::uint64_t raw) noexcept {
+    if constexpr (std::is_pointer_v<H>) {
+        return reinterpret_cast<H>(static_cast<std::uintptr_t>(raw));
+    } else {
+        return static_cast<H>(raw);
+    }
+}
+
+inline std::size_t align_up(std::size_t value, std::size_t align) noexcept {
+    const std::size_t rem = value % align;
+    return rem == 0 ? value : value + (align - rem);
+}
+
+inline std::size_t ceil_div(std::size_t num, std::size_t den) noexcept {
+    return (num == 0) ? 0 : (1 + (num - 1) / den);
+}
+
+inline bool mul_overflows(std::size_t a, std::size_t b, std::size_t& out) noexcept {
+    if (a != 0 && b > (std::numeric_limits<std::size_t>::max)() / a) return true;
+    out = a * b;
+    return false;
+}
+
+inline hipMemAllocationProp make_device_prop(int device) noexcept {
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = device;
+    return prop;
+}
+
+inline hipMemAccessDesc make_rw_access(int device) noexcept {
+    hipMemAccessDesc access{};
+    access.location.type = hipMemLocationTypeDevice;
+    access.location.id = device;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    return access;
+}
+
+struct DeviceGuard {
+    int prev_device = -1;
+    bool switched = false;
+
+    explicit DeviceGuard(int target) noexcept {
+        if (hipGetDevice(&prev_device) == hipSuccess && prev_device != target) {
+            if (hipSetDevice(target) == hipSuccess) {
+                switched = true;
+            }
+        }
+    }
+
+    ~DeviceGuard() noexcept {
+        if (switched && prev_device >= 0) {
+            (void)hipSetDevice(prev_device);
+        }
+    }
+};
+
+// Chesterton fence from upstream Engine::vmm_settle() (engine.cpp:1188-1204):
+// On Linux ROCm, hipMemMap queues async SDMA page-table updates that user-mode
+// compute queues do not wait for. A 4 MiB hipMalloc+hipFree forces KFD to
+// synchronize queued page-table updates and flush the GPU TLB before any kernel
+// accesses the newly mapped pages.
+void vmm_settle(int device) noexcept {
+#if !defined(_WIN32)
+    static const bool settle_off = []() noexcept {
+        const char* v = std::getenv("STRATA_VMM_SETTLE");
+        return v != nullptr && v[0] == '0';
+    }();
+    if (settle_off) return;
+
+    DeviceGuard guard(device);
+    void* p = nullptr;
+    if (hipMalloc(&p, kSettleBytes) == hipSuccess) {
+        (void)hipFree(p);
+    } else {
+        (void)hipGetLastError();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+#else
+    (void)device;
+#endif
+}
+
+inline void* chunk_ptr(void* base, std::size_t chunk_index, std::size_t chunk_bytes) noexcept {
+    return static_cast<std::uint8_t*>(base) + chunk_index * chunk_bytes;
+}
+
+}  // namespace
+
+bool query_vmm_support(int device, std::size_t* out_min_granularity) noexcept {
+    int supported = 0;
+    if (hipDeviceGetAttribute(&supported, hipDeviceAttributeVirtualMemoryManagementSupported, device) != hipSuccess ||
+        supported == 0) {
+        (void)hipGetLastError();
+        return false;
+    }
+    const hipMemAllocationProp prop = make_device_prop(device);
+    std::size_t gran_rec = 0;
+    if (hipMemGetAllocationGranularity(&gran_rec, &prop, hipMemAllocationGranularityRecommended) != hipSuccess ||
+        gran_rec == 0) {
+        (void)hipGetLastError();
+        if (hipMemGetAllocationGranularity(&gran_rec, &prop, hipMemAllocationGranularityMinimum) != hipSuccess ||
+            gran_rec == 0) {
+            (void)hipGetLastError();
+            return false;
+        }
+    }
+    if (out_min_granularity != nullptr) {
+        *out_min_granularity = gran_rec;
+    }
+    return true;
+}
+
+VmmKvPlane::~VmmKvPlane() noexcept {
+    release();
+}
+
+VmmKvPlane::VmmKvPlane(VmmKvPlane&& other) noexcept
+    : va_(std::exchange(other.va_, nullptr)),
+      device_(std::exchange(other.device_, 0)),
+      max_rows_(std::exchange(other.max_rows_, 0)),
+      row_bytes_(std::exchange(other.row_bytes_, 0)),
+      chunk_bytes_(std::exchange(other.chunk_bytes_, 0)),
+      reserved_bytes_(std::exchange(other.reserved_bytes_, 0)),
+      mapped_chunks_(std::exchange(other.mapped_chunks_, 0)),
+      punched_chunks_(std::exchange(other.punched_chunks_, 0)),
+      total_punched_bytes_(std::exchange(other.total_punched_bytes_, 0)),
+      handles_(std::move(other.handles_)) {}
+
+VmmKvPlane& VmmKvPlane::operator=(VmmKvPlane&& other) noexcept {
+    if (this == &other) return *this;
+    release();
+    va_ = std::exchange(other.va_, nullptr);
+    device_ = std::exchange(other.device_, 0);
+    max_rows_ = std::exchange(other.max_rows_, 0);
+    row_bytes_ = std::exchange(other.row_bytes_, 0);
+    chunk_bytes_ = std::exchange(other.chunk_bytes_, 0);
+    reserved_bytes_ = std::exchange(other.reserved_bytes_, 0);
+    mapped_chunks_ = std::exchange(other.mapped_chunks_, 0);
+    punched_chunks_ = std::exchange(other.punched_chunks_, 0);
+    total_punched_bytes_ = std::exchange(other.total_punched_bytes_, 0);
+    handles_ = std::move(other.handles_);
+    return *this;
+}
+
+bool VmmKvPlane::reserve(std::size_t max_rows, std::size_t row_bytes, int device) {
+    release();
+    if (max_rows == 0 || row_bytes == 0 || device < 0) return false;
+
+    std::size_t gran_min = 0;
+    if (!query_vmm_support(device, &gran_min)) return false;
+
+    const std::size_t chunk_bytes = align_up((std::max)(kPreferredMinChunkBytes, gran_min), gran_min);
+    std::size_t raw_bytes = 0;
+    if (mul_overflows(max_rows, row_bytes, raw_bytes)) return false;
+    if (raw_bytes > (std::numeric_limits<std::size_t>::max)() - chunk_bytes) return false;
+    const std::size_t reserved = align_up(raw_bytes, chunk_bytes);
+    const std::size_t num_chunks = reserved / chunk_bytes;
+
+    DeviceGuard guard(device);
+    void* va = nullptr;
+    if (hipMemAddressReserve(&va, reserved, chunk_bytes, nullptr, 0) != hipSuccess || va == nullptr) {
+        (void)hipGetLastError();
+        return false;
+    }
+
+    va_ = va;
+    device_ = device;
+    max_rows_ = max_rows;
+    row_bytes_ = row_bytes;
+    chunk_bytes_ = chunk_bytes;
+    reserved_bytes_ = reserved;
+    mapped_chunks_ = 0;
+    punched_chunks_ = 0;
+    total_punched_bytes_ = 0;
+    handles_.assign(num_chunks, 0);
+    return true;
+}
+
+bool VmmKvPlane::map_chunk_indices(const std::vector<std::size_t>& indices, bool zero_fill, void* stream) {
+    if (indices.empty()) return true;
+    if (va_ == nullptr) return false;
+
+    DeviceGuard guard(device_);
+    const hipMemAllocationProp prop = make_device_prop(device_);
+    const hipMemAccessDesc access = make_rw_access(device_);
+
+    std::vector<std::size_t> newly_mapped;
+    newly_mapped.reserve(indices.size());
+
+    auto rollback = [&]() noexcept {
+        for (std::size_t idx : newly_mapped) {
+            if (handles_[idx] != 0) {
+                void* ptr = chunk_ptr(va_, idx, chunk_bytes_);
+                (void)hipMemUnmap(ptr, chunk_bytes_);
+                (void)hipMemRelease(decode_handle(handles_[idx]));
+                handles_[idx] = 0;
+                --mapped_chunks_;
+            }
+        }
+        (void)hipGetLastError();
+    };
+
+    for (std::size_t idx : indices) {
+        if (idx >= handles_.size()) {
+            rollback();
+            return false;
+        }
+        if (handles_[idx] != 0) continue;
+
+        hipMemGenericAllocationHandle_t handle{};
+        if (hipMemCreate(&handle, chunk_bytes_, &prop, 0) != hipSuccess) {
+            rollback();
+            return false;
+        }
+        void* ptr = chunk_ptr(va_, idx, chunk_bytes_);
+        if (hipMemMap(ptr, chunk_bytes_, 0, handle, 0) != hipSuccess) {
+            (void)hipMemRelease(handle);
+            rollback();
+            return false;
+        }
+        if (hipMemSetAccess(ptr, chunk_bytes_, &access, 1) != hipSuccess) {
+            (void)hipMemUnmap(ptr, chunk_bytes_);
+            (void)hipMemRelease(handle);
+            rollback();
+            return false;
+        }
+        handles_[idx] = encode_handle(handle);
+        ++mapped_chunks_;
+        newly_mapped.push_back(idx);
+    }
+
+    if (newly_mapped.empty()) return true;
+
+    // Settle ROCm Linux VMM page tables before issuing any stream memset/kernel.
+    vmm_settle(device_);
+
+    if (zero_fill) {
+        const hipStream_t hip_stream = reinterpret_cast<hipStream_t>(stream);
+        for (std::size_t idx : newly_mapped) {
+            void* ptr = chunk_ptr(va_, idx, chunk_bytes_);
+            if (hipMemsetAsync(ptr, 0, chunk_bytes_, hip_stream) != hipSuccess) {
+                (void)hipGetLastError();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool VmmKvPlane::ensure_mapped(std::size_t first_row, std::size_t end_row, void* stream) {
+    if (end_row <= first_row) return true;
+    if (va_ == nullptr || end_row > max_rows_) return false;
+
+    const std::size_t byte_begin = first_row * row_bytes_;
+    const std::size_t byte_end = end_row * row_bytes_;
+    const std::size_t c_begin = byte_begin / chunk_bytes_;
+    const std::size_t c_end = ceil_div(byte_end, chunk_bytes_);
+
+    std::vector<std::size_t> missing;
+    for (std::size_t c = c_begin; c < c_end; ++c) {
+        if (handles_[c] == 0) missing.push_back(c);
+    }
+    return map_chunk_indices(missing, /*zero_fill=*/true, stream);
+}
+
+std::size_t VmmKvPlane::punch_hole(std::size_t first_row, std::size_t end_row, void* stream,
+                                   bool already_synced) {
+    if (va_ == nullptr || end_row <= first_row) return 0;
+    if (first_row >= max_rows_) return 0;
+    const std::size_t clamped_end = (std::min)(end_row, max_rows_);
+    if (clamped_end <= first_row) return 0;
+
+    // Strict interior chunks only: never unmap a chunk shared with live rows.
+    const std::size_t byte_begin = first_row * row_bytes_;
+    const std::size_t byte_end = clamped_end * row_bytes_;
+    const std::size_t c_begin = ceil_div(byte_begin, chunk_bytes_);
+    const std::size_t c_end = byte_end / chunk_bytes_;
+    if (c_begin >= c_end) return 0;
+
+    bool any_live = false;
+    for (std::size_t c = c_begin; c < c_end; ++c) {
+        if (handles_[c] != 0) {
+            any_live = true;
+            break;
+        }
+    }
+    if (!any_live) return 0;
+
+    DeviceGuard guard(device_);
+    if (!already_synced) {
+        const hipStream_t hip_stream = reinterpret_cast<hipStream_t>(stream);
+        if (hipStreamSynchronize(hip_stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return 0;
+        }
+    }
+
+    std::size_t freed_bytes = 0;
+    for (std::size_t c = c_begin; c < c_end; ++c) {
+        if (handles_[c] == 0) continue;
+        void* ptr = chunk_ptr(va_, c, chunk_bytes_);
+        const hipMemGenericAllocationHandle_t h = decode_handle(handles_[c]);
+        (void)hipMemUnmap(ptr, chunk_bytes_);
+        (void)hipMemRelease(h);
+        handles_[c] = 0;
+        --mapped_chunks_;
+        ++punched_chunks_;
+        total_punched_bytes_ += chunk_bytes_;
+        freed_bytes += chunk_bytes_;
+    }
+    return freed_bytes;
+}
+
+bool VmmKvPlane::is_range_mapped(std::size_t first_row, std::size_t end_row) const noexcept {
+    if (end_row <= first_row) return true;
+    if (va_ == nullptr || end_row > max_rows_) return false;
+
+    const std::size_t byte_begin = first_row * row_bytes_;
+    const std::size_t byte_end = end_row * row_bytes_;
+    const std::size_t c_begin = byte_begin / chunk_bytes_;
+    const std::size_t c_end = ceil_div(byte_end, chunk_bytes_);
+    for (std::size_t c = c_begin; c < c_end; ++c) {
+        if (handles_[c] == 0) return false;
+    }
+    return true;
+}
+
+std::size_t VmmKvPlane::mapped_end_row_from(std::size_t start_row) const noexcept {
+    if (va_ == nullptr || handles_.empty()) return 0;
+    if (start_row >= max_rows_) return max_rows_;
+
+    // Row arithmetic mirrors reserve(): max_rows_ * row_bytes_ was overflow-checked.
+    const std::size_t c_begin = (start_row * row_bytes_) / chunk_bytes_;
+    if (c_begin >= handles_.size()) return max_rows_;
+
+    std::size_t c = c_begin;
+    while (c < handles_.size() && handles_[c] != 0) ++c;
+    if (c >= handles_.size()) return max_rows_;
+
+    // First row of the first unmapped chunk; may sit at or before start_row when
+    // the covering chunk itself is unmapped.
+    const std::size_t hole_row = (c * chunk_bytes_) / row_bytes_;
+    if (hole_row <= start_row) return start_row;
+    return (std::min)(hole_row, max_rows_);
+}
+
+bool VmmKvPlane::has_hole_before(std::size_t end_row) const noexcept {
+    if (end_row == 0) return false;
+    if (va_ == nullptr || handles_.empty()) return true;
+    const std::size_t clamped_end = (std::min)(end_row, max_rows_);
+    if (clamped_end == 0) return false;
+
+    const std::size_t c_end = ceil_div(clamped_end * row_bytes_, chunk_bytes_);
+    const std::size_t c_hi = (std::min)(c_end, handles_.size());
+    for (std::size_t c = 0; c < c_hi; ++c) {
+        if (handles_[c] == 0) return true;
+    }
+    return false;
+}
+
+bool VmmKvPlane::copy_mapped_from(const VmmKvPlane& src, std::size_t end_row, void* stream) {
+    if (this == &src) return true;
+    if (va_ == nullptr || src.va_ == nullptr) return false;
+    if (row_bytes_ != src.row_bytes_ || chunk_bytes_ != src.chunk_bytes_ || device_ != src.device_) {
+        return false;
+    }
+    if (handles_.size() != src.handles_.size()) return false;
+    if (end_row > max_rows_ || end_row > src.max_rows_) return false;
+
+    const std::size_t c_end = (end_row == 0) ? 0 : ceil_div(end_row * row_bytes_, chunk_bytes_);
+
+    std::vector<std::size_t> to_map;
+    std::vector<std::size_t> to_unmap;
+    std::vector<std::size_t> to_copy;
+
+    for (std::size_t c = 0; c < c_end; ++c) {
+        if (src.handles_[c] != 0) {
+            if (handles_[c] == 0) to_map.push_back(c);
+            to_copy.push_back(c);
+        } else if (handles_[c] != 0) {
+            to_unmap.push_back(c);
+        }
+    }
+    // Also unmap any stale chunks beyond end_row in `this` to keep topology clean.
+    for (std::size_t c = c_end; c < handles_.size(); ++c) {
+        if (handles_[c] != 0) to_unmap.push_back(c);
+    }
+
+    // Zero-fill newly mapped chunks: a mid-copy failure then leaves defined zeros
+    // rather than uninitialized VRAM that a later decode could read as live KV.
+    if (!map_chunk_indices(to_map, /*zero_fill=*/true, stream)) return false;
+
+    DeviceGuard guard(device_);
+    const hipStream_t hip_stream = reinterpret_cast<hipStream_t>(stream);
+
+    if (!to_unmap.empty()) {
+        if (hipStreamSynchronize(hip_stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+        for (std::size_t c : to_unmap) {
+            if (handles_[c] == 0) continue;
+            void* ptr = chunk_ptr(va_, c, chunk_bytes_);
+            const hipMemGenericAllocationHandle_t h = decode_handle(handles_[c]);
+            (void)hipMemUnmap(ptr, chunk_bytes_);
+            (void)hipMemRelease(h);
+            handles_[c] = 0;
+            --mapped_chunks_;
+        }
+    }
+
+    for (std::size_t c : to_copy) {
+        void* dst_p = chunk_ptr(va_, c, chunk_bytes_);
+        const void* src_p = chunk_ptr(src.va_, c, src.chunk_bytes_);
+        if (hipMemcpyAsync(dst_p, src_p, chunk_bytes_, hipMemcpyDeviceToDevice, hip_stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+    }
+    return true;
+}
+
+void VmmKvPlane::release() noexcept {
+    if (va_ != nullptr) {
+        DeviceGuard guard(device_);
+        for (std::size_t c = 0; c < handles_.size(); ++c) {
+            if (handles_[c] == 0) continue;
+            void* ptr = chunk_ptr(va_, c, chunk_bytes_);
+            const hipMemGenericAllocationHandle_t h = decode_handle(handles_[c]);
+            (void)hipMemUnmap(ptr, chunk_bytes_);
+            (void)hipMemRelease(h);
+            handles_[c] = 0;
+        }
+        (void)hipMemAddressFree(va_, reserved_bytes_);
+        (void)hipGetLastError();
+    }
+    va_ = nullptr;
+    device_ = 0;
+    max_rows_ = 0;
+    row_bytes_ = 0;
+    chunk_bytes_ = 0;
+    reserved_bytes_ = 0;
+    mapped_chunks_ = 0;
+    punched_chunks_ = 0;
+    total_punched_bytes_ = 0;
+    handles_.clear();
+}
+
+}  // namespace herd::vmm

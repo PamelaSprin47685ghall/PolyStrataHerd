@@ -13,6 +13,10 @@ add_subdirectory(stable-checkpoint)
 # Resident experts keep their host pages: trim()'s advisory drops made the next answer's first
 # prefill wait ~1.8 s when requests arrived back to back on this card.
 add_subdirectory(resident-trim)
+# LeapQuant V3 is a formal L2 feature (in-place compressed GDN recurrence seam).
+# It declares no feature dependency; its OBJECT library materialises only once
+# its seam sources land, so a checkout without them still configures.
+add_subdirectory(leapquant-v3)
 
 if(STRATA_ENABLE_HIP AND TARGET strata-poly AND TARGET dobby_static)
     # Private executables share the root graph; only their explicit targets

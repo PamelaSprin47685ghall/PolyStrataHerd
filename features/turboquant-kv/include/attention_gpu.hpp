@@ -51,6 +51,21 @@ void attend_chunk(const float* q, const void* k, const void* v, float* out,
 // points on the device at the first position (null makes pos the first
 // position, as in attend()). score and wt may be null; when non-null, score
 // holds chunk * heads * score_stride floats of split-K records.
+enum class KvCodec : int {
+    kTurbo3V = 0,
+    kTurbo4K3V = 1,
+    kSaw4K4V = 2,
+};
+
+struct KeySpan {
+    int k0;
+    int m;
+};
+
+inline constexpr KvCodec effective_codec(KvCodec codec, bool k_turbo4) noexcept {
+    return (codec == KvCodec::kTurbo3V && k_turbo4) ? KvCodec::kTurbo4K3V : codec;
+}
+
 struct Turbo3SeqsRow {
     const float* q;
     float* out;
@@ -69,6 +84,11 @@ struct Turbo3SeqsRow {
     // rotated basis) when set: k_codes then holds them and k_scales is
     // ignored, so a null k_scales is legal only in this mode.
     bool k_turbo4 = false;
+    // Per-128-dim half-head FP16 V scales (row stride kv_heads * 2) for SAW-K4V4 v2; null otherwise.
+    // K scales in SAW-K4V4 v2 likewise use row stride kv_heads * 2 (both K and V are in the
+    // 128-pt Rademacher WHT rotated domain).
+    const uint16_t* v_scales = nullptr;
+    KvCodec codec = KvCodec::kTurbo3V;
 };
 
 struct Turbo3Seqs {
@@ -90,13 +110,20 @@ struct Turbo3Seqs {
 // opaque handle attend_batch takes and may be null with either backend: a null
 // handle means "create and keep one here", so a caller never has to own the
 // engine's handle to ask for the half backend.
+//
+// When spans is non-null and num_spans > 0, only the key ranges [lo0 + span.k0,
+// lo0 + span.k0 + span.m) are evaluated (sub-chunked to scratch capacity), with
+// ring == 0 required. When spans is null or num_spans == 0, the dense full loop runs.
 void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                            const uint16_t* k_scales, const uint8_t* v_blocks,
                            float* output, int dim, int heads, int kv_heads,
                            int64_t pos, int rows, bool whole, float scale,
                            int window, int ring, bool use_blas, void* blas,
                            float* score, size_t score_floats, void* work,
-                           size_t work_halves, void* stream, bool k_turbo4 = false);
+                           size_t work_halves, void* stream, bool k_turbo4 = false,
+                           const uint16_t* v_scales = nullptr,
+                           KvCodec codec = KvCodec::kTurbo3V,
+                           const KeySpan* spans = nullptr, int num_spans = 0);
 
 // Floats of split-K records one head of a keys-long sequence needs, i.e. the
 // size of one Turbo3Seqs row's score buffer divided by heads. A caller sizes
@@ -125,6 +152,8 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
                            void* stream, bool q8_values, float* score,
                            int chunk, int score_stride,
                            const long long* at = nullptr, int max_keys = 0,
-                           bool k_turbo4 = false);
+                           bool k_turbo4 = false,
+                           const uint16_t* v_scales = nullptr,
+                           KvCodec codec = KvCodec::kTurbo3V);
 
 }  // namespace herd::turbo3

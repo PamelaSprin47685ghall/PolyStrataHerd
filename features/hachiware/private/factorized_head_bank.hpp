@@ -1,5 +1,6 @@
 #pragma once
 #include "capture_bound_factors.hpp"
+#include "factor_packet_format.hpp"
 
 namespace herd::hachiware::sage {
 
@@ -43,6 +44,20 @@ public:
         if (!wrote) return std::nullopt;
         return FactorizedHeadBank(bridge,ticket.sequence,source.epoch,index,query,
                                   bridge.acquire_bank(),std::move(retained));
+    }
+
+    // Fail-closed format gate in front of publish(): a packet that does not match
+    // the expected KV layout / model / rotary / channels / rank is refused BEFORE
+    // publish() runs, so a live bank is never mutated by a mismatched packet. Kept as
+    // a separate entry point so the existing publish() signature and tests are intact.
+    static std::optional<FactorizedHeadBank> publish_with_format(
+            const FactorPacketFormat& packet, const ExpectedPacketFormat& expected,
+            CaptureBridge& bridge, const PublicationTicket& ticket,
+            const std::shared_ptr<const ActiveBank>& old,
+            const RetainedPositions& selected, const FactorSource& source,
+            std::size_t rank_k, std::size_t rank_v) {
+        if (validate_packet(packet, expected) != PacketReject::none) return std::nullopt;
+        return publish(bridge, ticket, old, selected, source, rank_k, rank_v);
     }
 
     // A reader acquires while serialized with the bridge and then owns

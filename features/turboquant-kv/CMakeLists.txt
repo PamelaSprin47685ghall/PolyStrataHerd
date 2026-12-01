@@ -4,7 +4,8 @@ herd_declare_feature(turboquant-kv
     DEFAULT OFF
     SUMMARY "Turbo3 KV cache for Qwen35 on HIP"
     OBJECTS src/seams.cpp src/turbo3.hip src/turbo4.hip src/attention.hip
-    src/attention_overhaul.hip
+    src/attention_overhaul.hip src/saw4.hip src/bfla_prefill.hip src/hachi_attention.hip
+    src/vmm_kv_plane.hip
     PRIVATE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
                          ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
                          ${HERD_UPSTREAM_ENGINE_DIR}/include
@@ -18,7 +19,8 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
     target_compile_options(herd_feature_turboquant-kv PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
     set_target_properties(herd_feature_turboquant-kv PROPERTIES CXX_STANDARD 20 HIP_STANDARD 17)
     set_source_files_properties(src/turbo3.hip src/turbo4.hip src/attention.hip
-    src/attention_overhaul.hip PROPERTIES LANGUAGE HIP)
+    src/attention_overhaul.hip src/saw4.hip src/bfla_prefill.hip src/hachi_attention.hip
+    src/vmm_kv_plane.hip PROPERTIES LANGUAGE HIP)
     if(HERD_BUILD_TESTS)
         # Diagnostic hooks are absent from production feature builds.
         target_compile_definitions(herd_feature_turboquant-kv PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
@@ -34,10 +36,39 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         target_link_libraries(herd-turbo4-codec-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo4-codec-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.turbo4_codec COMMAND herd-turbo4-codec-test)
-        # attention_overhaul.hip now calls herd::turbo4::rotate_query for the Turbo4 key
-        # layout, so every target that compiles it must also compile src/turbo4.hip.
+        # SAW-K4V4 codec: 130-byte rows (128 packed nibbles + FP16 scale a physical head),
+        # H16 Sylvester rotation with no sign table, and the reserved nibble 0x8 rejected.
+        # Expectations come from the CPU oracle only.
+        add_executable(herd-saw4-codec-test tests/saw4_codec_test.cpp src/saw4.hip)
+        target_include_directories(herd-saw4-codec-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_link_libraries(herd-saw4-codec-test PRIVATE hip::host)
+        target_compile_definitions(herd-saw4-codec-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
+        add_test(NAME herd.saw4_codec COMMAND herd-saw4-codec-test)
+        # BFLA V2 zero-copy block index: causal/mandatory invariants, span merge, and a
+        # retained-mass check on a peaked synthetic prompt. No model file and no engine state.
+        add_executable(herd-bfla-prefill-test tests/bfla_prefill_test.cpp src/bfla_prefill.hip)
+        target_include_directories(herd-bfla-prefill-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_link_libraries(herd-bfla-prefill-test PRIVATE hip::host)
+        add_test(NAME herd.bfla_prefill COMMAND herd-bfla-prefill-test)
+        # HachiWare: sparse-retained decode must equal dense over kept blocks + sink + recent,
+        # for SAW and Turbo4 caches. CPU-oracle expectations only; carries the full attention
+        # overhaul so it can reuse attend_prefill_turbo3's KeySpan path.
+        add_executable(herd-hachi-attention-test tests/hachi_attention_test.cpp src/hachi_attention.hip
+    src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip src/saw4.hip)
+        target_include_directories(herd-hachi-attention-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_link_libraries(herd-hachi-attention-test PRIVATE hip::host)
+        add_test(NAME herd.hachi_attention COMMAND herd-hachi-attention-test)
+        # L2 HIP VMM sparse KV plane: 64 KiB hole-punching, survivor bit-exactness,
+        # mapped-only copy, remap after punch, and zero-leak cleanup.
+        add_executable(herd-vmm-kv-plane-test tests/vmm_kv_plane_test.cpp src/vmm_kv_plane.hip)
+        target_include_directories(herd-vmm-kv-plane-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_link_libraries(herd-vmm-kv-plane-test PRIVATE hip::host)
+        add_test(NAME herd.vmm_kv_plane COMMAND herd-vmm-kv-plane-test)
+        # attention_overhaul.hip now calls herd::turbo4::rotate_query and the herd::saw4
+        # store/rotate/attention, so every target that compiles it must also compile
+        # src/turbo4.hip and src/saw4.hip.
         add_executable(herd-turbo3-attention-test tests/turbo3_attention_test.cpp src/attention.hip
-    src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip)
+    src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip src/saw4.hip)
         target_include_directories(herd-turbo3-attention-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-turbo3-attention-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo3-attention-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
@@ -47,7 +78,7 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         # single-launch multi-sequence V store. Expectations come from the
         # CPU float64 oracle only; no model file and no engine state.
         add_executable(herd-turbo3-overhaul-test tests/turbo3_overhaul_test.cpp src/attention.hip
-    src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip)
+    src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip src/saw4.hip)
         target_include_directories(herd-turbo3-overhaul-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-turbo3-overhaul-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo3-overhaul-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)

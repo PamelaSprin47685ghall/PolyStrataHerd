@@ -17,8 +17,10 @@
 #include <hip/hip_runtime.h>
 
 // After the HIP headers: the header-only GEMM spells __half and the launch macros.
+#include "gemm_saw4.cuh"
 #include "gemm_turbo3.cuh"
 #include "gemm_turbo4.cuh"
+#include "saw4_gpu.hpp"
 #include "turbo4_gpu.hpp"
 
 #include <algorithm>
@@ -54,11 +56,6 @@ __device__ __constant__ float ov_centroids4[16] = {
      0.010470113f,  0.031551077f,  0.053827894f,  0.078026885f,
      0.105005797f,  0.136559678f,  0.176638749f,  0.236085253f
 };
-// Bytes a K row occupies in either format.  Turbo4 packs width/128 blocks of 66
-// bytes; Q8_0 is width int8 codes then width/32 FP16 scales.
-__host__ __device__ __forceinline__ int k_row_bytes(int width, bool k_turbo4) {
-    return k_turbo4 ? (width / 128) * 66 : width + width / 16;
-}
 // q is the lane's first value offset inside the row (kv head's 256-value half
 // included).  128 values a block, so a caller that keeps its eight or sixty-four
 // values inside one 128-value group reads a single block.
@@ -67,6 +64,24 @@ __device__ __forceinline__ float ov_unpack4(const unsigned char* row, int j) {
     const int i = j & 127;
     const unsigned q = (b[2 + (i >> 1)] >> (4 * (i & 1))) & 15u;
     return __half2float(*reinterpret_cast<const __half*>(b)) * ov_centroids4[q];
+}
+
+__host__ __device__ __forceinline__ KvCodec ov_effective_codec(KvCodec codec, bool k_turbo4) {
+    return (codec == KvCodec::kTurbo3V && k_turbo4) ? KvCodec::kTurbo4K3V : codec;
+}
+
+__device__ __forceinline__ int ov_s4_unpack_nib(unsigned nib) {
+    return static_cast<int>(nib << 28) >> 28;
+}
+
+__device__ __forceinline__ float ov_unpack_saw4_at(const unsigned char* codes,
+                                                   const uint16_t* scales,
+                                                   int64_t row, int kv_heads, int kh, int d) {
+    const unsigned char byte = codes[(row * kv_heads + kh) * 128 + (d >> 1)];
+    const unsigned nib = (byte >> ((d & 1) << 2)) & 15u;
+    const float s = __half2float(*reinterpret_cast<const __half*>(
+        scales + (row * kv_heads + kh) * 2 + (d >> 7)));
+    return float(ov_s4_unpack_nib(nib)) * s;
 }
 constexpr int kRecord = 258;       // maximum, exponential sum, 256 rotated value sums
 // Keys a split covers when the scratch allows it.  Shortening it to 8 was measured
@@ -268,7 +283,7 @@ __global__ void __launch_bounds__(256, 2)
                   const uint16_t* __restrict__ k_scales, float* __restrict__ score,
                   int heads, int kv_heads, int64_t pos, const long long* __restrict__ at,
                   int room, int tokens, int first, bool whole, float scale, int ld,
-                  bool k_turbo4) {
+                  int codec_id) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int kh = blockIdx.y, tok = blockIdx.z;
     const int hpb = heads / kv_heads, head0 = kh * hpb;
@@ -292,10 +307,31 @@ __global__ void __launch_bounds__(256, 2)
         const int64_t key = k0 + warp;
         if (key >= span) break;
         const int64_t row = lo + key;
-        // The 64 codes this lane needs are sixteen contiguous bytes, and the two
-        // 32-value scales that cover them are adjacent halves.
+        // This lane's 64 codes are sixteen contiguous bytes; with SAW v2's G128 half-head
+        // scales, dims [0,128) use scale 0 of the physical head and dims [128,256) use scale 1,
+        // so the two lanes of a half-head pair share one scale index (t >> 1).
         float dot = 0.0f;
-        if (k_turbo4) {
+        if (codec_id == int(KvCodec::kSaw4K4V)) {
+            const uint32_t* wp = reinterpret_cast<const uint32_t*>(
+                reinterpret_cast<const unsigned char*>(k_codes) +
+                (row * kv_heads + kh) * 128 + t * 32);
+            const float ks = __half2float(*reinterpret_cast<const __half*>(
+                k_scales + (row * kv_heads + kh) * 2 + (t >> 1)));
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t w = wp[j];
+                const float4 qa = q[j * 2];
+                const float4 qb = q[j * 2 + 1];
+                dot += qa.x * float(ov_s4_unpack_nib(w & 15u))
+                     + qa.y * float(ov_s4_unpack_nib((w >> 4) & 15u))
+                     + qa.z * float(ov_s4_unpack_nib((w >> 8) & 15u))
+                     + qa.w * float(ov_s4_unpack_nib((w >> 12) & 15u))
+                     + qb.x * float(ov_s4_unpack_nib((w >> 16) & 15u))
+                     + qb.y * float(ov_s4_unpack_nib((w >> 20) & 15u))
+                     + qb.z * float(ov_s4_unpack_nib((w >> 24) & 15u))
+                     + qb.w * float(ov_s4_unpack_nib((w >> 28) & 15u));
+            }
+            dot *= ks;
+        } else if (codec_id == int(KvCodec::kTurbo4K3V)) {
             // d0 is 0/64/128/192 and kh * 256 is a multiple of 256, so the lane's
             // sixty-four values sit whole inside one 128-value block at nibble
             // offset 0 or 64: one 32-byte read, one block scale, sixteen float4s.
@@ -388,7 +424,8 @@ __global__ void __launch_bounds__(512, 2)
     ov_value_split(const float* __restrict__ wt, const unsigned char* __restrict__ v_blocks,
                              float* __restrict__ rec, int heads, int kv_heads, int64_t pos,
                              const long long* __restrict__ at, int room, int tokens, int first,
-                             bool whole, int ld, int splits, int stride) {
+                             bool whole, int ld, int splits, int stride,
+                             const uint16_t* __restrict__ v_scales, bool v_saw4) {
     // Four shares of 128 lanes, a lane owns one dimension of this 128-value block, so
     // the fifty bytes are read once instead of once per thirty-two-dimension tile.
     __shared__ float share[8][4][128];
@@ -411,10 +448,15 @@ __global__ void __launch_bounds__(512, 2)
     float acc[8];
     for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
     for (int64_t k = k_begin + s; k < k_end; k += 4) {
-        const unsigned char* blk = v_blocks + ((lo + k) * kv_heads + kh) * 2 * 50 + g * 50;
-        const float norm = __half2float(*reinterpret_cast<const __half*>(blk));
-        const int index = ((blk[qs_idx] >> qs_sh) & 3) | (((blk[qh_idx] >> qh_bit) & 1) << 2);
-        const float x = norm * ov_centroids[index];
+        float x;
+        if (v_saw4) {
+            x = ov_unpack_saw4_at(v_blocks, v_scales, lo + k, kv_heads, kh, d);
+        } else {
+            const unsigned char* blk = v_blocks + ((lo + k) * kv_heads + kh) * 2 * 50 + g * 50;
+            const float norm = __half2float(*reinterpret_cast<const __half*>(blk));
+            const int index = ((blk[qs_idx] >> qs_sh) & 3) | (((blk[qh_idx] >> qh_bit) & 1) << 2);
+            x = norm * ov_centroids[index];
+        }
         const float4 a = *reinterpret_cast<const float4*>(w + k * 8);
         const float4 b = *reinterpret_cast<const float4*>(w + k * 8 + 4);
         acc[0] += a.x * x; acc[1] += a.y * x; acc[2] += a.z * x; acc[3] += a.w * x;
@@ -443,7 +485,6 @@ __global__ void __launch_bounds__(512, 2)
 // Sums a token's split records — plain addition, because ov_softmax_fast already
 // normalized the weights and a split's record needs no maximum or exponential — then
 // inverse-rotates each 128-value group once and writes the [token][head][dim] layout.
-// This replaces the separate inverse_wht_rows launch of the fp16-shaped path.
 __global__ void ov_value_merge(const float* __restrict__ rec, float* __restrict__ out, int heads,
                                int stride, int first, int splits) {
     __shared__ float buf[2][128];
@@ -466,22 +507,15 @@ __global__ void ov_value_merge(const float* __restrict__ rec, float* __restrict_
 }
 
 // The fused decode: one block scores a window of keys, exponentiates it once in
-// parallel, accumulates the rotated value sums of the same window, and emits the same
-// 258-float log-sum-exp record ov_merge_core already consumes.  It replaces the
-// score -> softmax -> value -> rotate pipeline above 4096 keys, where that pipeline
-// stops paying (D11: 0.830 against the split core's 0.9328), and it replaces the split
-// core's forty shuffles and sixty-four shared loads a key with two shuffles and sixteen.
-//
-// The layout is deliberately not the resident one: the query lives in shared memory
-// (D9: sixteen float4 of query in registers beside acc[8] spilled 272 B a thread and
-// halved 65k decode), and the window's scores live in shared so a warp owns a head and
-// each exponential is evaluated wn/32 times a thread, not eight times by eight lanes.
+// parallel, accumulates the value sums of the same window, and emits the same
+// 258-float log-sum-exp record ov_merge_core already consumes.
 __global__ void __launch_bounds__(256, 2)
     ov_fused_turbo3(const float* __restrict__ query, const int8_t* __restrict__ k_codes,
                     const uint16_t* __restrict__ k_scales, const unsigned char* __restrict__ v_blocks,
                     float* __restrict__ rec, int heads, int kv_heads, int64_t pos,
                     const long long* __restrict__ at, int room, int tokens, int first,
-                    bool whole, float scale, int splits, int stride) {
+                    bool whole, float scale, int splits, int stride,
+                    const uint16_t* __restrict__ v_scales, bool is_saw4) {
     // [window][head] scores: eight floats a key, so the value pass reads a key's eight
     // weights as two aligned float4 loads and a lane's write is a bank-clean row.
     __shared__ float sc[kFuseKeys][kHeadsPerKvMax];
@@ -517,26 +551,49 @@ __global__ void __launch_bounds__(256, 2)
         const int wn = int(end - win < kFuseKeys ? end - win : kFuseKeys);
         // Score: warp w owns keys win + w, win + w + 8, ...; lane 4*h + t owns head h's
         // sixty-four values t*64..t*64+63, so one key's eight dots land on thirty-two
-        // lanes and reduce with two shuffles.  The K row is four int4 loads.
+        // lanes and reduce with two shuffles.
         for (int i = warp; i < wn; i += 8) {
             const int64_t key = win + i;
             const int h = lane >> 2, t = lane & 3;
-            const int8_t* codes = k_codes + key * (long long)width + int64_t(kh) * 256 + t * 64;
-            const uint16_t* scales = k_scales + key * (long long)(width / 32) + int64_t(kh) * 8 + t * 2;
-            int4 cw[4];
-            for (int j = 0; j < 4; ++j) cw[j] = *reinterpret_cast<const int4*>(codes + j * 16);
-            const int32_t pk[16] = {cw[0].x, cw[0].y, cw[0].z, cw[0].w, cw[1].x, cw[1].y,
-                                    cw[1].z, cw[1].w, cw[2].x, cw[2].y, cw[2].z, cw[2].w,
-                                    cw[3].x, cw[3].y, cw[3].z, cw[3].w};
-            const float s0 = __half2float(*reinterpret_cast<const __half*>(scales));
-            const float s1 = __half2float(*reinterpret_cast<const __half*>(scales + 1));
             float dot = 0.0f;
-            for (int j = 0; j < 16; ++j) {
-                const int32_t c = pk[j];
-                const float4 qq = *reinterpret_cast<const float4*>(&q_sh[h][t * 64 + j * 4]);
-                const float s = j < 8 ? s0 : s1;
-                dot += (qq.x * float(int8_t(c & 0xff)) + qq.y * float(int8_t((c >> 8) & 0xff)) +
-                        qq.z * float(int8_t((c >> 16) & 0xff)) + qq.w * float(int8_t((c >> 24) & 0xff))) * s;
+            if (is_saw4) {
+                const int64_t row_idx = lo + key;
+                const uint32_t* wp = reinterpret_cast<const uint32_t*>(
+                    reinterpret_cast<const unsigned char*>(k_codes) +
+                    (row_idx * kv_heads + kh) * 128 + t * 32);
+                const float ks = __half2float(*reinterpret_cast<const __half*>(
+                    k_scales + (row_idx * kv_heads + kh) * 2 + (t >> 1)));
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t w = wp[j];
+                    const float4 qa = *reinterpret_cast<const float4*>(&q_sh[h][t * 64 + j * 8]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&q_sh[h][t * 64 + j * 8 + 4]);
+                    dot += qa.x * float(ov_s4_unpack_nib(w & 15u))
+                         + qa.y * float(ov_s4_unpack_nib((w >> 4) & 15u))
+                         + qa.z * float(ov_s4_unpack_nib((w >> 8) & 15u))
+                         + qa.w * float(ov_s4_unpack_nib((w >> 12) & 15u))
+                         + qb.x * float(ov_s4_unpack_nib((w >> 16) & 15u))
+                         + qb.y * float(ov_s4_unpack_nib((w >> 20) & 15u))
+                         + qb.z * float(ov_s4_unpack_nib((w >> 24) & 15u))
+                         + qb.w * float(ov_s4_unpack_nib((w >> 28) & 15u));
+                }
+                dot *= ks;
+            } else {
+                const int8_t* codes = k_codes + key * (long long)width + int64_t(kh) * 256 + t * 64;
+                const uint16_t* scales = k_scales + key * (long long)(width / 32) + int64_t(kh) * 8 + t * 2;
+                int4 cw[4];
+                for (int j = 0; j < 4; ++j) cw[j] = *reinterpret_cast<const int4*>(codes + j * 16);
+                const int32_t pk[16] = {cw[0].x, cw[0].y, cw[0].z, cw[0].w, cw[1].x, cw[1].y,
+                                        cw[1].z, cw[1].w, cw[2].x, cw[2].y, cw[2].z, cw[2].w,
+                                        cw[3].x, cw[3].y, cw[3].z, cw[3].w};
+                const float s0 = __half2float(*reinterpret_cast<const __half*>(scales));
+                const float s1 = __half2float(*reinterpret_cast<const __half*>(scales + 1));
+                for (int j = 0; j < 16; ++j) {
+                    const int32_t c = pk[j];
+                    const float4 qq = *reinterpret_cast<const float4*>(&q_sh[h][t * 64 + j * 4]);
+                    const float s = j < 8 ? s0 : s1;
+                    dot += (qq.x * float(int8_t(c & 0xff)) + qq.y * float(int8_t((c >> 8) & 0xff)) +
+                            qq.z * float(int8_t((c >> 16) & 0xff)) + qq.w * float(int8_t((c >> 24) & 0xff))) * s;
+                }
             }
             dot += __shfl_xor(dot, 1, 32);
             dot += __shfl_xor(dot, 2, 32);
@@ -574,12 +631,14 @@ __global__ void __launch_bounds__(256, 2)
         }
         __syncthreads();
         for (int h = 0; h < hpb; ++h) acc[h] *= factor[h];
-        // Values: a thread owns one dimension of the group, so the fifty-byte Turbo3
-        // block is read once and its value multiplies the window's eight weights.
+        // Values: a thread owns one dimension of the group, so the value block is read
+        // once and its value multiplies the window's eight weights.
         for (int i = 0; i < wn; ++i) {
-            const float x = ov_unpack(v_blocks + ((lo + win + i) * kv_heads + kh) *
-                                                     (per_head / kv_heads) * 50 +
-                                     int64_t(tid / 128) * 50, tid & 127);
+            const float x = is_saw4
+                ? ov_unpack_saw4_at(v_blocks, v_scales, lo + win + i, kv_heads, kh, tid)
+                : ov_unpack(v_blocks + ((lo + win + i) * kv_heads + kh) *
+                                           (per_head / kv_heads) * 50 +
+                            int64_t(tid / 128) * 50, tid & 127);
             const float4 a = *reinterpret_cast<const float4*>(&sc[i][0]);
             const float4 b = *reinterpret_cast<const float4*>(&sc[i][4]);
             acc[0] += a.x * x; acc[1] += a.y * x; acc[2] += a.z * x; acc[3] += a.w * x;
@@ -609,7 +668,7 @@ __device__ void ov_split_core(const float* query, const int8_t* k_codes,
                               float* workspace, int heads, int kv_heads, int64_t p,
                               int64_t delta, int room, int stride, int first, int total,
                               int split_width, float scale, bool q8_values, int split,
-                              int kh, int row, bool k_turbo4) {
+                              int kh, int row, const uint16_t* v_scales, int codec_id) {
     (void) total;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
     const int hpb = heads / kv_heads, head0 = kh * hpb;
@@ -639,7 +698,19 @@ __device__ void ov_split_core(const float* query, const int8_t* k_codes,
             // A warp is one key of the batch, and a lane's eight values are the eight
             // 32-element groups, so the scale of group t is exactly scales[t]: the row
             // is read straight from the cache with no staging copy and no barrier.
-            if (k_turbo4) {
+            if (codec_id == int(KvCodec::kSaw4K4V)) {
+                const unsigned char* krow = reinterpret_cast<const unsigned char*>(k_codes) +
+                                            (key * kv_heads + kh) * 128;
+                const uint16_t* ks_pair = k_scales + (key * kv_heads + kh) * 2;
+                const float ks0 = __half2float(*reinterpret_cast<const __half*>(ks_pair));
+                const float ks1 = __half2float(*reinterpret_cast<const __half*>(ks_pair + 1));
+                for (int t = 0; t < 8; ++t) {
+                    const int d = lane + t * 32;
+                    const unsigned nib = (krow[d >> 1] >> ((d & 1) << 2)) & 15u;
+                    kreg[t] = float(ov_s4_unpack_nib(nib));
+                    sreg[t] = (t < 4) ? ks0 : ks1;
+                }
+            } else if (codec_id == int(KvCodec::kTurbo4K3V)) {
                 // A lane's eight values are lane + t*32, so they span both of the kv
                 // head's 128-value blocks.  The block scale is folded into kreg and
                 // sreg stays 1.0f, which keeps the three-way multiply below in the
@@ -698,6 +769,8 @@ __device__ void ov_split_core(const float* query, const int8_t* k_codes,
                 const int8_t* vc = reinterpret_cast<const int8_t*>(vrow) + int64_t(kh) * 256;
                 const __half* vs = reinterpret_cast<const __half*>(vrow + width) + int64_t(kh) * 8;
                 value[i] = float(vc[tid]) * __half2float(vs[tid >> 5]);
+            } else if (codec_id == int(KvCodec::kSaw4K4V)) {
+                value[i] = ov_unpack_saw4_at(v_blocks, v_scales, base + i, kv_heads, kh, tid);
             } else {
                 value[i] = ov_unpack(v_blocks + ((base + i) * kv_heads + kh) * (per_head / kv_heads) * 50 +
                                      int64_t(tid / 128) * 50, tid & 127);
@@ -721,7 +794,7 @@ __device__ void ov_split_core(const float* query, const int8_t* k_codes,
 
 // Merge split states with the log-sum-exp identity, then one inverse rotation per
 // 128-value group of the output row rather than one per key or per split.
-__device__ void ov_merge_core(const float* records, float* out, int splits, bool q8_values) {
+__device__ void ov_merge_core(const float* records, float* out, int splits, bool skip_wht) {
     const int tid = threadIdx.x;
     __shared__ float mx, denom, rotated[256];
     // One warp scans the splits and shfl-reduces, so a long-context merge walks its
@@ -747,7 +820,7 @@ __device__ void ov_merge_core(const float* records, float* out, int splits, bool
         const float* r = records + int64_t(s) * kRecord;
         if (r[1] > 0.0f) acc += r[2 + tid] * expf(r[0] - mx);
     }
-    if (q8_values) {
+    if (skip_wht) {
         out[tid] = denom > 0.0f ? acc / denom : 0.0f;
         return;
     }
@@ -775,20 +848,20 @@ __global__ void __launch_bounds__(256, 2)
                          int heads, int kv_heads, int64_t pos, bool whole,
                          const long long* at, int room, int stride,
                          int first, int total, int split_width, float scale,
-                         bool q8_values, bool k_turbo4) {
+                         bool q8_values, const uint16_t* v_scales, int codec_id) {
     const int row = blockIdx.z;
     const int64_t p = at ? *at : pos;
     const int64_t delta = whole ? int64_t(total) : int64_t(first) + int64_t(row) + 1;
     ov_split_core(query, k_codes, k_scales, v_blocks, workspace, heads, kv_heads, p, delta,
                   room, stride, first, total, split_width, scale, q8_values, blockIdx.x,
-                  blockIdx.y, row, k_turbo4);
+                  blockIdx.y, row, v_scales, codec_id);
 }
 
 __global__ void ov_merge(const float* workspace, float* output, int heads, int stride,
-                         int first, int splits, bool q8_values) {
+                         int first, int splits, bool skip_wht) {
     const int head = blockIdx.x, row = blockIdx.y;
     ov_merge_core(workspace + (int64_t(row) * heads + head) * stride,
-                  output + (int64_t(first + row) * heads + head) * 256, splits, q8_values);
+                  output + (int64_t(first + row) * heads + head) * 256, splits, skip_wht);
 }
 
 // Every sequence of a batched step in one launch pair: blockIdx.z is the sequence,
@@ -804,14 +877,15 @@ __global__ void __launch_bounds__(256, 2)
     // merge would then compute exp(-inf - (-inf)) = NaN.
     if (tok >= row.tokens || row.keys <= 0) return;
     const int splits = ov_splits_for(row.keys);
-    if (blockIdx.x >= splits) return;
+    if (int(blockIdx.x) >= splits) return;
     const int split_width = int((int64_t(row.keys) + splits - 1) / splits);
     // delta below carries tok + 1, so p is the sequence's first position and nothing
     // else: adding tok here would count the token twice.
     const int64_t p = row.at ? *row.at : int64_t(row.keys) - int64_t(row.tokens);
+    const int cid = int(ov_effective_codec(row.codec, row.k_turbo4));
     ov_split_core(row.q, row.k_codes, row.k_scales, row.v_blocks, row.score, heads, kv_heads,
                   p, int64_t(tok) + 1, row.keys, ov_row_stride(row.keys), 0, row.tokens,
-                  split_width, scale, false, blockIdx.x, kh, tok, row.k_turbo4);
+                  split_width, scale, false, blockIdx.x, kh, tok, row.v_scales, cid);
 }
 
 __global__ void ov_merge_seqs(Turbo3Seqs seqs, int heads) {
@@ -820,9 +894,11 @@ __global__ void ov_merge_seqs(Turbo3Seqs seqs, int heads) {
     const int head = blockIdx.x, tok = blockIdx.y;
     if (tok >= row.tokens || row.keys <= 0) return;
     const int stride = ov_row_stride(row.keys);
+    // All non-diagnostic codecs (Turbo3V, Turbo4K3V, SAW4K4V v2) keep V in the same
+    // 128-pt Rademacher WHT rotated domain, so every sequence runs the inverse WHT.
     ov_merge_core(row.score + (int64_t(tok) * heads + head) * stride,
                   row.out + (int64_t(tok) * heads + head) * 256, ov_splits_for(row.keys),
-                  false);
+                  /*skip_wht=*/false);
 }
 
 // The gate and the record budget of the merged path, shared by the single and the
@@ -850,16 +926,14 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
                      int64_t pos, int tokens, bool whole, float scale, void* stream,
                      bool q8_values, float* score, int score_stride,
                      const long long* at, int max_keys, int chunk, int first,
-                     bool k_turbo4) {
-      const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+                     const uint16_t* v_scales, KvCodec eff) {
+    const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    const int cid = int(eff);
+    const bool is_saw4 = (eff == KvCodec::kSaw4K4V);
+    const bool skip_wht = q8_values;
     // A short context takes the launches the fp16 path takes, plus one inverse
-    // rotation per output row: the queries stay in registers, the weights transpose
-    // into the scratch so a key's eight of them are two float4 loads, and a Turbo3
-    // block is read once for all eight queries of the group.  Measured against the
-    // split-and-merge path at 64-token dual stream: 34.5 + 8.0 us a layer became the
-    // fp16 path's 11.0 + 3.8 + 5.7 plus about 2 us of rotation.  The split path below
-    // stays for long contexts, where these per-head scores no longer fit the scratch
-    // and its 128 blocks are what saturates the card.
+    // rotation per output row (Turbo3V, Turbo4K3V, and SAW4K4V v2 all keep V in
+    // the 128-pt Rademacher WHT rotated domain).
     if (!q8_values && heads == kv_heads * 8) {
         // The gate keeps its 4096-key ceiling: lifting it measured worse than the split
         // kernel it replaces (D11), so the scratch test below is a second filter, not
@@ -874,7 +948,7 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
             const int gx = std::min((ld + 7) / 8, 128);
             ov_score_fast<<<dim3(gx, kv_heads, tokens), dim3(256), 0, s>>>(
                 query, k_codes, k_scales, score, heads, kv_heads, pos, at, room, tokens,
-                first, whole, scale, ld, k_turbo4);
+                first, whole, scale, ld, cid);
             ov_softmax_fast<<<dim3(heads, tokens), dim3(256), 0, s>>>(
                 score, wt, heads, kv_heads, pos, at, room, tokens, first, whole, ld);
             // Splits buy the value stage its blocks back (four a token otherwise) while
@@ -886,46 +960,32 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
                 int64_t(heads) * int64_t(score_stride)) {
                 ov_value_split<<<dim3(kv_heads * 2, tokens, splits), dim3(512), 0, s>>>(
                     wt, v_blocks, rec, heads, kv_heads, pos, at, room, tokens, first, whole, ld,
-                    splits, stride);
+                    splits, stride, v_scales, is_saw4);
                 ov_value_merge<<<dim3(heads, tokens), dim3(256), 0, s>>>(rec, output, heads, stride,
                                                                         first, splits);
                 ov_check("attend_split_k_decode");
                 return;
             }
         }
-        // Long contexts take one fused launch pair: a block owns a split and walks its
-        // keys kFuseKeys at a time, so the grid carries ceil(keys / kFuseKeys) x
-        // kv_heads blocks and parallelism grows with the key count instead of the fast
-        // path's 128-block ceiling.  D11 measured the widened fast path at 0.830 and
-        // this shape's own split core at 0.9328 on 65k decode; the two-shuffle score and
-        // the fused weight reuse are what this shape adds.
-        // The fused pair still decodes K as Q8_0 only; a Turbo4 cache stops at the
-        // split core below instead of reading a 544-byte Q8 row out of 264-byte
-        // blocks, which would be silent garbage rather than a slow answer.
-        if (!k_turbo4 && bound > 4096) {
+        // Long contexts take one fused launch pair for Q8/Turbo3V and SAW-K4V4; Turbo4K3V
+        // continues to use the split core below (keeping its exact verified path).
+        if ((eff == KvCodec::kTurbo3V || is_saw4) && bound > 4096) {
             const int splits =
                 std::min(std::max((bound + kFuseKeys - 1) / kFuseKeys, 1), kMaxSplits);
             const int stride = splits * kRecord;
             if (int64_t(tokens) * heads * stride <= int64_t(heads) * int64_t(score_stride)) {
                 ov_fused_turbo3<<<dim3(kv_heads, tokens, splits), dim3(256), 0, s>>>(
                     query, k_codes, k_scales, v_blocks, score, heads, kv_heads, pos, at, room,
-                    tokens, first, whole, scale, splits, stride);
+                    tokens, first, whole, scale, splits, stride, v_scales, is_saw4);
                 ov_merge<<<dim3(heads, tokens), dim3(256), 0, s>>>(score, output, heads, stride,
-                                                                  first, splits, false);
+                                                                  first, splits, /*skip_wht=*/false);
                 ov_check("attend_split_k_decode");
                 return;
             }
         }
     }
     const OvPlan plan = ov_plan(at, pos, tokens, max_keys, score_stride, chunk);
-    // One record block is its splits' records and nothing else.  Passing the cache
-    // capacity as the row stride made (row * heads + head) * max_context floats: the
-    // 21 tokens of one short prompt asked for 336 MiB of a 64 MiB scratch and the
-    // first real prompt faulted the card.  With this stride the same call needs
-    // 21 * 16 * 258 floats, 339 KiB, which fits the card's L2 instead of DRAM.
     const int rec_stride = plan.splits * kRecord;
-    // The caller's scratch holds at least heads * score_stride floats, so that many
-    // records' worth of tokens fit one launch pair; the rest go in further pairs.
     const int cap = std::max(1, score_stride / rec_stride);
     for (int t0 = 0; t0 < tokens; t0 += cap) {
         const int c = std::min(cap, tokens - t0);
@@ -933,9 +993,9 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
         ov_split<<<dim3(plan.splits, kv_heads, c), dim3(256), 0, s>>>(
             query, k_codes, k_scales, v_blocks, score, heads, kv_heads, pos, whole, at,
             plan.room, rec_stride, t_first, tokens, plan.split_width, scale, q8_values,
-            k_turbo4);
+            v_scales, cid);
         ov_merge<<<dim3(heads, c), dim3(256), 0, s>>>(
-            score, output, heads, rec_stride, t_first, plan.splits, q8_values);
+            score, output, heads, rec_stride, t_first, plan.splits, skip_wht);
     }
 }
 
@@ -949,17 +1009,21 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                            int64_t pos, int rows, bool whole, float scale,
                            int window, int ring, bool use_blas, void* blas,
                            float* score, size_t score_floats, void* work,
-                           size_t work_halves, void* stream, bool k_turbo4) {
-      // Both backends run the header-only FP32 product: it measured 8.4% faster
-      // than the half backend on this card and needs neither hipBLAS nor a staged
-      // copy of the cache, so use_blas and blas change nothing here.
-      (void) use_blas;
-      (void) blas;
-      // A Turbo4 K row carries its own scale inside every block, so k_scales is a
-      // legal null there and only the Q8_0 product needs it.
-      if (!query || !k_codes || (!k_turbo4 && !k_scales) || !v_blocks || !output || !score ||
+                           size_t work_halves, void* stream, bool k_turbo4,
+                           const uint16_t* v_scales, KvCodec codec,
+                           const KeySpan* spans, int num_spans) {
+    (void) use_blas;
+    (void) blas;
+    const KvCodec eff = ov_effective_codec(codec, k_turbo4);
+    const bool is_saw4 = (eff == KvCodec::kSaw4K4V);
+    const bool is_turbo4 = (eff == KvCodec::kTurbo4K3V);
+    const bool need_k_scales = !is_turbo4;
+    const bool need_v_scales = is_saw4;
+    if (!query || !k_codes || (need_k_scales && !k_scales) || !v_blocks ||
+        (need_v_scales && !v_scales) || !output || !score ||
         rows <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads != 0 || dim != 256 ||
-        window < 0 || ring < 0 || pos < 0) {
+        window < 0 || ring < 0 || pos < 0 ||
+        (spans != nullptr && num_spans > 0 && ring > 0)) {
         std::fprintf(stderr, "herd::turbo3::attend_prefill_turbo3: unsupported shape or invalid arguments\n");
         std::abort();
     }
@@ -975,9 +1039,6 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
     float* weight32 = score + cells;
     float* qg32 = score + 2 * cells;
     const long long last = whole ? pos + rows - 1 : -1;
-    // A row of the chunk needs a grouped copy of its queries and grouped results of
-    // heads*dim floats each, both inside qres, so qres / (2 * heads * dim) rows cap
-    // a chunk; the workspace neither restricts nor is touched.
     (void) work;
     (void) work_halves;
     const size_t rows_cap =
@@ -992,10 +1053,6 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
         const long long lo0 = window > 0 && p0 >= window ? p0 - window + 1 : 0;
         const int n_keys = int((whole ? last : p0 + c - 1) - lo0) + 1;
         const size_t cols_rows = size_t(c) * heads;
-        // The grouped queries and the grouped results both live in the scratch's
-        // third region, which holds qres floats: two rows of heads*dim floats plus
-        // the three running arrays.  Nothing needs the engine's attend_batch
-        // workspace, so a caller passes none and one is never allocated for it.
         float* og = qg32 + cols_rows * dim;
         float* top = og + cols_rows * dim;
         float* sum = top + cols_rows;
@@ -1003,31 +1060,27 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
         const long long cols = (long long) c * per;
         ov_group_f32<<<dim3((dim + 255) / 256, unsigned(cols_rows)), dim3(256), 0, s>>>(
             query + size_t(first) * heads * dim, qg32, dim, heads, kv_heads, c);
-        // Turbo4 keys stay in the encoder's rotated basis, so the queries that meet
-        // them are rotated once here: T^T = kUnit * D_s2 * H * D_s1 is orthogonal, so
-        // (T^T q) . (T^T k) == q . k and no key is ever inverse-rotated.  qg32's only
-        // consumer is the score product below, and every key block of this chunk
-        // reuses the same rotated copy, so this is one pass per chunk, not per block.
-        if (k_turbo4)
+        // Each rotated codec applies its own exported analysis operator, so the frame
+        // the query lands in is the same one its store wrote, by construction rather
+        // than by assuming the two implementations stay bit-identical.
+        if (is_saw4) {
+            herd::saw4::rotate_query_h128(qg32, dim, int(cols_rows), stream);
+        } else if (is_turbo4) {
             herd::turbo4::rotate_query(qg32, dim, int(cols_rows), stream);
-        // A block's scores and weights take cols * mp floats, mp = (m + 3) & ~3, so the
-        // block must be a multiple of four as well as of sixteen: a ragged block wrote
-        // past the scratch it was given and over the grouped queries.
+        }
         const int fit = int(cells / cols_rows);
         int block = fit > 16 ? fit & ~15 : fit;
         if (block > 3) block &= ~3;
-        for (int k0 = 0, m = 0; k0 < n_keys; k0 += m) {
+        if (block < 1) block = 1;
+
+        auto run_key_subblock = [&](int k0, int m, bool first_iter) {
             const long long row = ring > 0 ? (lo0 + k0) % ring : lo0 + k0;
-            m = int(std::min<long long>(std::min<long long>(block, n_keys - k0),
-                                        ring > 0 ? ring - row : n_keys));
-            if (m < 1) m = 1;
             const int mp = (m + 3) & ~3;
-            if (k_turbo4) {
-                // The score product is S[n][m] = alpha * sum_k K[row0 + m][g*dim + k] * Q[n][k]:
-                // keys on the free row axis, the contraction over dim, exactly as
-                // gemm_q8<true> defines it, with the Q8 code/scale pair swapped for the
-                // Turbo4 block array.  No Q8 Args is built on this path, so a null
-                // k_scales never reaches an argument block.
+            if (is_saw4) {
+                launch_gemm_saw4_keys(reinterpret_cast<const uint8_t*>(k_codes), k_scales, qg32,
+                                      score, m, int(cols), dim, kv_heads, int(row), dim, mp,
+                                      scale, s);
+            } else if (is_turbo4) {
                 herd::turbo4::prefill_gemm::ArgsKeys4 ah{};
                 ah.blocks = reinterpret_cast<const unsigned char*>(k_codes);
                 ah.row0 = row;
@@ -1069,32 +1122,65 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
             }
             ov_softmax_block_f32<<<dim3(unsigned(c * heads)), dim3(128), 0, s>>>(
                 score, weight32, m, mp, lo0 + k0, pos, first, window, c, per, last,
-                top, sum, shrink, k0 == 0);
-            if (k0 > 0)
+                top, sum, shrink, first_iter);
+            if (!first_iter)
                 ov_scale<<<dim3((dim + 255) / 256, unsigned(c * heads)), dim3(256), 0, s>>>(og, shrink, dim);
-            prefill_gemm::ArgsValues av{};
-            av.blocks = v_blocks;
-            av.row0 = row;
-            av.width = width;
-            av.dim = dim;
-            av.rb = groups_per_row * 50;
-            av.B = weight32;
-            av.b_stride = cols * mp;
-            av.ldb = mp;
-            av.C = og;
-            av.c_stride = cols * dim;
-            av.ldc = dim;
-            av.M = dim;
-            av.N = int(cols);
-            av.K = m;
-            av.alpha = 1.0f;
-            av.accumulate = k0 > 0 ? 1 : 0;
-            prefill_gemm::gemm_turbo3_values<<<dim3((int(cols) + 127) / 128, (dim + 127) / 128, kv_heads),
-                                                    dim3(256), 0, s>>>(av);
+            if (is_saw4) {
+                launch_gemm_saw4_values(v_blocks, v_scales, weight32, og, dim, int(cols), m,
+                                        kv_heads, int(row), mp, dim, first_iter ? 0 : 1, s);
+            } else {
+                prefill_gemm::ArgsValues av{};
+                av.blocks = v_blocks;
+                av.row0 = row;
+                av.width = width;
+                av.dim = dim;
+                av.rb = groups_per_row * 50;
+                av.B = weight32;
+                av.b_stride = cols * mp;
+                av.ldb = mp;
+                av.C = og;
+                av.c_stride = cols * dim;
+                av.ldc = dim;
+                av.M = dim;
+                av.N = int(cols);
+                av.K = m;
+                av.alpha = 1.0f;
+                av.accumulate = first_iter ? 0 : 1;
+                prefill_gemm::gemm_turbo3_values<<<dim3((int(cols) + 127) / 128, (dim + 127) / 128, kv_heads),
+                                                        dim3(256), 0, s>>>(av);
+            }
             ov_check("attend_prefill_turbo3");
+        };
+
+        bool ran_sparse = false;
+        if (spans != nullptr && num_spans > 0) {
+            bool first_iter = true;
+            for (int si = 0; si < num_spans; ++si) {
+                const int sk0 = spans[si].k0;
+                if (sk0 < 0 || sk0 >= n_keys) continue;
+                const int sm_total = std::min(spans[si].m, n_keys - sk0);
+                if (sm_total <= 0) continue;
+                for (int off = 0, m = 0; off < sm_total; off += m) {
+                    const int k0 = sk0 + off;
+                    const long long row = ring > 0 ? (lo0 + k0) % ring : lo0 + k0;
+                    m = int(std::min<long long>(std::min<long long>(block, sm_total - off),
+                                                ring > 0 ? ring - row : sm_total - off));
+                    if (m < 1) m = 1;
+                    run_key_subblock(k0, m, first_iter);
+                    first_iter = false;
+                }
+            }
+            ran_sparse = !first_iter;
         }
-        // One block per (group, grouped column): kv_heads * cols == c * heads blocks,
-        // which is the same flat index the softmax and the GEMM's columns use.
+        if (!ran_sparse) {
+            for (int k0 = 0, m = 0; k0 < n_keys; k0 += m) {
+                const long long row = ring > 0 ? (lo0 + k0) % ring : lo0 + k0;
+                m = int(std::min<long long>(std::min<long long>(block, n_keys - k0),
+                                            ring > 0 ? ring - row : n_keys));
+                if (m < 1) m = 1;
+                run_key_subblock(k0, m, k0 == 0);
+            }
+        }
         ov_finish<<<dim3(unsigned(cols) * unsigned(kv_heads)), dim3(256), 0, s>>>(
             og, sum, output, dim, heads, per, int(cols), first);
         ov_check("attend_prefill_turbo3");
@@ -1107,29 +1193,33 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
                            int64_t pos, int tokens, bool whole, float scale,
                            void* stream, bool q8_values, float* score,
                            int chunk, int score_stride,
-                           const long long* at, int max_keys, bool k_turbo4) {
+                           const long long* at, int max_keys, bool k_turbo4,
+                           const uint16_t* v_scales, KvCodec codec) {
 #if !defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
     if (q8_values) { std::fprintf(stderr, "Q8 values require a diagnostic build\n"); std::abort(); }
 #endif
-    // A Turbo4 K row carries its own scale, so k_scales is a legal null there.
-    if (!query || !k_codes || (!k_turbo4 && !k_scales) || !v_blocks || !output || !score || tokens <= 0 ||
+    const KvCodec eff = ov_effective_codec(codec, k_turbo4);
+    const bool is_saw4 = (eff == KvCodec::kSaw4K4V);
+    const bool is_turbo4 = (eff == KvCodec::kTurbo4K3V);
+    if (!query || !k_codes || (!is_turbo4 && !k_scales) || !v_blocks ||
+        (is_saw4 && (!v_scales || q8_values)) || !output || !score || tokens <= 0 ||
         heads <= 0 || kv_heads <= 0 || dim != 256 || heads % kv_heads != 0 ||
         heads / kv_heads < 1 || heads / kv_heads > kHeadsPerKvMax || score_stride < kRecord ||
         (!at && pos < 0) || (at && max_keys <= 0) ||
         (!at && max_keys > 0 && int64_t(pos) + tokens > int64_t(max_keys))) {
         std::fprintf(stderr,
                      "herd::turbo3::attend_split_k_decode: unsupported shape or invalid arguments"
-                     " (q=%d k=%d ks=%d v=%d o=%d s=%d tok=%d heads=%d kv=%d dim=%d per=%d ss=%d"
-                     " at=%d max_keys=%d turbo4=%d)\n",
+                     " (q=%d k=%d ks=%d v=%d vs=%d o=%d s=%d tok=%d heads=%d kv=%d dim=%d per=%d ss=%d"
+                     " at=%d max_keys=%d codec=%d q8=%d)\n",
                      query != nullptr, k_codes != nullptr, k_scales != nullptr, v_blocks != nullptr,
-                     output != nullptr, score != nullptr, tokens, heads, kv_heads, dim,
+                     v_scales != nullptr, output != nullptr, score != nullptr, tokens, heads, kv_heads, dim,
                      kv_heads > 0 ? heads / kv_heads : -1, score_stride, at != nullptr, max_keys,
-                     int(k_turbo4));
+                     int(eff), int(q8_values));
         std::abort();
     }
     ov_launch_split(query, k_codes, k_scales, v_blocks, output, heads, kv_heads, pos, tokens,
                     whole, scale, stream, q8_values, score, score_stride, at, max_keys, chunk, 0,
-                    k_turbo4);
+                    v_scales, eff);
     ov_check("attend_split_k_decode");
 }
 
@@ -1141,23 +1231,6 @@ void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
         std::fprintf(stderr, "herd::turbo3::attend_seqs_turbo3: unsupported shape or invalid arguments\n");
         std::abort();
     }
-    // One launch pair for the whole batch: blockIdx.z is the sequence, so two
-    // sequences cost the launches one does and the host submits nothing per row.
-    // A row that is absent or empty of tokens is skipped here and by the early
-    // return inside both kernels.
-    // Short contexts take the single-sequence fast path once per row: its score
-    // kernel reduces with two shuffles (D6), its value stage reads each 128-value
-    // block once and folds the inverse rotation into a plain-sum merge (D7), and it
-    // keeps the split kernel's per-eight-key block barriers out of the step.
-    //
-    // The 4096-key ceiling stays, and it is load-bearing twice over.  D11 measured the
-    // *widened* fast pipeline at 0.830 against the split kernel's 0.9328.  Then a
-    // batched step whose rows pass the ceiling would reach ov_fused_turbo3 through
-    // ov_launch_split, and a 512-token dual BGEN run measured there ended with the
-    // engine closing stdout after 190 tokens a slot (0.61 combined against none 83.11),
-    // so the batch keeps its own verified shape until someone measures that door open.
-    // The fused kernel's own 65k single-stream evidence is independent of this gate:
-    // that path never enters attend_seqs_turbo3.
     bool fast = seqs.n > 0;
     for (int r = 0; r < seqs.n && fast; ++r) {
         const Turbo3SeqsRow& row = seqs.row[r];
@@ -1168,23 +1241,24 @@ void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
         for (int r = 0; r < seqs.n; ++r) {
             const Turbo3SeqsRow& row = seqs.row[r];
             if (row.tokens <= 0 || row.keys <= 0) continue;
-            // pos is the fallback only: every row here carries a device position.
+            const KvCodec eff = ov_effective_codec(row.codec, row.k_turbo4);
             ov_launch_split(row.q, row.k_codes, row.k_scales, row.v_blocks, row.out, heads,
                             kv_heads, int64_t(row.keys) - int64_t(row.tokens), row.tokens, false,
                             scale, stream, false, row.score, row.score_stride, row.at, row.keys,
-                            0, 0, row.k_turbo4);
+                            0, 0, row.v_scales, eff);
         }
         return;
     }
     int max_splits = 1, max_tokens = 1;
     for (int r = 0; r < seqs.n; ++r) {
         const Turbo3SeqsRow& row = seqs.row[r];
-        if (!row.q || !row.out || !row.k_codes || (!row.k_turbo4 && !row.k_scales) || !row.v_blocks ||
-            row.tokens <= 0 || row.keys <= 0) {
+        const KvCodec eff = ov_effective_codec(row.codec, row.k_turbo4);
+        const bool is_saw4 = (eff == KvCodec::kSaw4K4V);
+        const bool is_turbo4 = (eff == KvCodec::kTurbo4K3V);
+        if (!row.q || !row.out || !row.k_codes || (!is_turbo4 && !row.k_scales) || !row.v_blocks ||
+            (is_saw4 && !row.v_scales) || row.tokens <= 0 || row.keys <= 0) {
             continue;   // an empty row of the batch is not an error
         }
-        // A row needs its own record block: the split states of one sequence are
-        // private to it, and inventing a shared block would silently mix them.
         if (!row.score) {
             std::fprintf(stderr, "herd::turbo3::attend_seqs_turbo3: row %d needs its score records\n", r);
             std::abort();

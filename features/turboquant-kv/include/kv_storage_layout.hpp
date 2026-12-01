@@ -1,9 +1,14 @@
 #pragma once
 
-// TODO(SAW-K4V4): Implement real H16/G256 K4+V4 store and attention, then use
-// this layout in the one native owner. Reject restore before copying bytes
-// unless the saved codec identity matches; do not expose a selector until the
-// ordinary engine's ON/OFF and restore/append behavior are verified.
+// SAW-K4V4 v2 (H128 Rademacher WHT / G128, 528 B/layer/token) is implemented in
+// this owner: K and V each keep a packed 4-bit code plane plus a separate FP16
+// scale plane (2 scales per 256-dim physical head, one per 128-dim half-head),
+// and BOTH K and V rotate into the exact Turbo 128-pt Rademacher WHT frame
+// T_fwd = (1/sqrt(128)) * D_s2 * H128 * D_s1. A restore validates every host
+// plane (all positive, finite FP16 half-head scales; no reserved nibble 0x8)
+// before a single byte is copied, and the unique 528 B row width is the layout
+// identity (distinct from 1088/744/464/520), so a blob of another layout can
+// never be restored here.
 
 #include <cstddef>
 #include <cstdint>
@@ -19,7 +24,7 @@ enum class Format : unsigned {
     turbo4k_turbo3v_v1,
     q8k_q8v_diagnostic,
     turbo4k_q8v_diagnostic,
-    saw_h16_g256_k4v4_f16_v1
+    saw_h128_g128_k4v4_f16_v2
 };
 struct Planes {
     std::size_t key_codes;   // includes scales when the key codec interleaves
@@ -45,10 +50,11 @@ constexpr std::optional<Layout> describe(Format f,int kv_heads,int dim) noexcept
     case Format::turbo4k_turbo3v_v1: return Layout{f,{132*h,0,100*h,0},true};
     case Format::q8k_q8v_diagnostic: return Layout{f,{256*h,16*h,272*h,0},false};
     case Format::turbo4k_q8v_diagnostic: return Layout{f,{132*h,0,272*h,0},false};
-    case Format::saw_h16_g256_k4v4_f16_v1:
+    case Format::saw_h128_g128_k4v4_f16_v2:
         if (kv_heads!=2) return std::nullopt;
-        // K and V each have two independent H16/G256 physical rows per token.
-        return Layout{f,{128*h,2*h,128*h,2*h},false};
+        // K and V each have two 128-dim half-head FP16 scales (4 B/head) and
+        // 128 B of packed 4-bit codes per physical head -> 528 B/layer/token.
+        return Layout{f,{128*h,4*h,128*h,4*h},true};
     }
     return std::nullopt;
 }

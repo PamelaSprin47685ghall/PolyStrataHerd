@@ -79,7 +79,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_EXE = ROOT / "build-turbo/upstream/strata-poly"
+DEFAULT_EXE = ROOT / "build/wip-sage/upstream/strata-poly"
 DEFAULT_GGUF = Path("/home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf")
 DEFAULT_DRAFT = Path("/home/kunweiz/models/dflash2-qwen36-35b-a3b/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf")
 DEFAULT_TOKENIZER = ROOT / "runtime/sage-a1p5/tokenizer"
@@ -106,10 +106,66 @@ class Spec:
     notes: tuple = ()
 
 
+# Environment keys this driver owns.  Every arm writes all of them, so a layout
+# chosen by one arm can never leak into the next through the invoking shell.
+MANAGED_ENV = ("HERD_TQ_KV", "HERD_BFLA", "HERD_HACHI", "HERD_LEAP")
+ENV_OFF = "none"
+
+# Keys that must be scrubbed from the invoking shell before an arm runs.  A leaked
+# diagnostic (HERD_TURBOQUANT_DIAG_Q8 makes any batch>0 prompt throw), a YaRN factor,
+# or the seam trace silently changes the path an arm measures, so `env -u KEY` clears
+# each one; an explicit assignment below still wins for the keys an arm sets on purpose.
+UNSET_ENV = ("HERD_TURBOQUANT_DIAG_Q8", "HERD_TURBOQUANT_DIAG_V", "HERD_DIAG_LAYERS",
+             "HERD_YARN_FACTOR", "HERD_YARN_ORIG_CTX", "HERD_SEAM_TRACE",
+             "HERD_TQ_KV", "HERD_BFLA", "HERD_HACHI", "HERD_LEAP",
+             "HERD_HACHI_RANK", "HERD_HACHI_MIN_KEYS", "HERD_HACHI_SINK",
+             "HERD_HACHI_RECENT", "HERD_HACHI_EB_RATIO", "HERD_HACHI_AUTO_ROUTE",
+             "HERD_HACHI_SCB_HEAD", "HERD_HACHI_EB_HEAD", "HERD_HACHI_RANK_K", "HERD_HACHI_RANK_V",
+             "HERD_LEAP_WINDOW", "HERD_LEAP_RANK", "HERD_LEAP_PREFILL_COMPACT",
+             "HERD_BFLA_RATIO", "HERD_BFLA_MIN_KEYS", "HERD_BFLA_TAIL",
+             "HERD_MODULES")
+
+
+def arm_env(spec: Spec) -> list:
+    """The `KEY=VALUE` list for one arm, with every managed key stated.
+
+    A managed key the arm does not choose is written as `none`, the upstream
+    spelling for "off".  Stating it every time makes the arm independent of
+    whatever the parent shell exported: `none` runs with both keys off rather
+    than unset-but-inherited.
+    """
+    env = {key: ENV_OFF for key in MANAGED_ENV}
+    env.update(spec.env)
+    return ["%s=%s" % item for item in env.items()]
+
+
 def specs(draft: Path) -> dict:
     return {
         "none": Spec("none", "none", {}),
-        "tq": Spec("tq", "turboquant-kv", {}),
+        "tq": Spec("tq", "turboquant-kv", {},
+                   notes=("HERD_TQ_KV none, so zero seams: the unpatched turboquant owner",)),
+        "tq4k3v": Spec("tq4k3v", "turboquant-kv", {"HERD_TQ_KV": "turbo4k3v"},
+                       notes=("4-bit K + 3-bit V, 464 B/row; the current production default",)),
+        "tq3v": Spec("tq3v", "turboquant-kv", {"HERD_TQ_KV": "turbo3v"},
+                     notes=("Q8 K + 3-bit V, 744 B/row; the historical layout",)),
+        "saw": Spec("saw", "turboquant-kv", {"HERD_TQ_KV": "saw4k4v"},
+                    notes=("SAW-K4V4 H16/G256, 520 B/row; K-only rotation, no inverse WHT on output",)),
+        "saw_bfla": Spec("saw_bfla", "turboquant-kv", {"HERD_TQ_KV": "saw4k4v", "HERD_BFLA": "1"},
+                         notes=("SAW-K4V4 rows plus the BFLA prefill selector",)),
+        "tq4k3v_bfla": Spec("tq4k3v_bfla", "turboquant-kv",
+                            {"HERD_TQ_KV": "turbo4k3v", "HERD_BFLA": "1"},
+                            notes=("4-bit K + 3-bit V rows plus the BFLA prefill selector",)),
+        "tq4k3v_hachi": Spec("tq4k3v_hachi", "turboquant-kv",
+                             {"HERD_TQ_KV": "turbo4k3v", "HERD_HACHI": "1"},
+                             notes=("4-bit K + 3-bit V rows plus HachiWare SCB/EB decode",)),
+        "leap": Spec("leap", "leapquant-v3", {"HERD_LEAP": "1"},
+                     notes=("LeapQuant V3 in-place compressed GDN recurrence",)),
+        "all4": Spec("all4", "turboquant-kv,leapquant-v3",
+                     {"HERD_TQ_KV": "saw4k4v", "HERD_BFLA": "1", "HERD_HACHI": "1", "HERD_LEAP": "1"},
+                     notes=("SAW-K4V4 + BFLA + HachiWare + LeapQuant all on at once",)),
+        "all4_tq4": Spec("all4_tq4", "turboquant-kv,leapquant-v3",
+                         {"HERD_TQ_KV": "turbo4k3v", "HERD_BFLA": "1", "HERD_HACHI": "1", "HERD_LEAP": "1"},
+                         notes=("Turbo4K3V + BFLA + HachiWare + LeapQuant all on at once",)),
         "dflash": Spec("dflash", "dflash2", {"HERD_DFLASH2_CHECKPOINT": str(draft)}, batch=0,
                       notes=("dflash2 arms only with --batch 0 --no-graphs",)),
         "both": Spec("both", "dflash2,turboquant-kv", {"HERD_DFLASH2_CHECKPOINT": str(draft)}, batch=0,
@@ -186,10 +242,15 @@ class Engine:
         env = ["ROCM_PATH=%s" % ROCM, "LD_LIBRARY_PATH=%s/lib" % ROCM,
                "HIP_VISIBLE_DEVICES=%s" % self.args.hip_visible, "HERD_SEAM_TRACE=0",
                "HERD_MODULES=%s" % self.spec.modules]
-        env += ["%s=%s" % kv for kv in self.spec.env.items()]
+        env += arm_env(self.spec)
         if self.args.module_env:
             env += self.args.module_env
-        cmd = ["sudo", "-n", "-u", RUN_AS, "env"] + env + [
+        # `env -u KEY` first clears any leaked parent-shell key; the assignments after
+        # it (including arm_env and --module-env) decide every managed key explicitly.
+        cmd = ["sudo", "-n", "-u", RUN_AS, "env"]
+        for key in UNSET_ENV:
+            cmd += ["-u", key]
+        cmd += env + [
             str(self.args.exe), "--serve", "--model", str(self.args.gguf),
             "--max-context", str(self.args.max_context), "--batch", str(batch),
             "--kv", self.args.kv, "--vram-reserve-mib", str(self.args.vram_reserve)]
@@ -582,7 +643,9 @@ def markdown(runs: list, pairs: dict, meta: dict) -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=["single", "dual"], default="single")
-    ap.add_argument("--order", default="none,tq", help="comma list of none | tq | dflash | both")
+    ap.add_argument("--order", default="none,tq",
+                    help="comma list of none | tq | tq4k3v | tq3v | saw | saw_bfla | tq4k3v_bfla | "
+                         "tq4k3v_hachi | leap | all4 | all4_tq4 | dflash | both")
     ap.add_argument("--rounds", type=int, default=1, help="interleave the order this many times")
     ap.add_argument("--exe", type=Path, default=DEFAULT_EXE)
     ap.add_argument("--gguf", type=Path, default=DEFAULT_GGUF)

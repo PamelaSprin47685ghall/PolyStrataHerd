@@ -1,0 +1,99 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace herd::saw4 {
+
+// Herd-SAW-S4/v2 (H128 Rademacher WHT + G128 + MSE clipping, 528 B/layer/token @ kv_heads == 2):
+//   - K and V are stored symmetrically in the exact 128-pt Rademacher WHT frame used by
+//     Turbo4/Turbo3: T_fwd = (1/sqrt(128)) * D_s2 * H_128 * D_s1 (apply s1, WHT128, s2/sqrt(128)),
+//     with inverse T_inv = T_fwd^T = (1/sqrt(128)) * D_s1 * H_128 * D_s2.
+//   - Each 256-dim physical head splits into kSawScalesPerHead == 2 half-heads of
+//     kSawGroupDim == 128 dims (half 0 = dims 0..127, half 1 = dims 128..255).
+//   - Code plane: 128 packed signed 4-bit code bytes per physical head (low nibble first,
+//     range [-7, 7], nibble 0x8 reserved/forbidden).
+//   - Scale plane: 2 IEEE-754 binary16 scales per physical head (4 B/head), indexed as
+//     scales[(row * kv_heads + kh) * kSawScalesPerHead + half].
+//   - Non-finite input in any half-head fails closed by writing FP16 +Inf sentinel 0x7c00
+//     to that half's scale and zero codes for that half.
+//
+// Device pointers and stream follow turbo3_gpu.hpp / turbo4_gpu.hpp conventions so pure C++
+// translation units (such as seams.cpp) can include this header without HIP headers.
+constexpr int kHeadDim = 256;
+constexpr int kSawGroupDim = 128;
+constexpr int kSawScalesPerHead = 2;
+constexpr int kHadamardBlock = kSawGroupDim;
+constexpr int kGroup = kSawGroupDim;
+constexpr int kCodesBytesPerHead = 128;
+constexpr int kScaleBytesPerGroup = 2;
+constexpr int kScaleBytesPerHead = kSawScalesPerHead * kScaleBytesPerGroup;
+
+inline constexpr int row_code_bytes(int width) noexcept {
+    return (width / kHeadDim) * kCodesBytesPerHead;
+}
+
+inline constexpr int row_scale_count(int width) noexcept {
+    return (width / kHeadDim) * kSawScalesPerHead;
+}
+
+inline constexpr int row_scale_bytes(int width) noexcept {
+    return (width / kHeadDim) * kScaleBytesPerHead;
+}
+
+// Validates a host-resident SAW-S4/v2 plane (K or V) before Engine::cover() or any H2D copy.
+// Rejects any non-positive, zero, Inf, or NaN FP16 half-head scale (only [0x0001, 0x7bff]
+// allowed across all rows * kv_heads * 2 scales) and any reserved S4 nibble 0x8 (-8).
+bool validate_host_plane(const uint8_t* codes, const uint16_t* scales,
+                         int kv_heads, int rows) noexcept;
+
+// Same validation when scales live in an unaligned byte buffer (e.g. saved archive payload).
+bool validate_host_plane_bytes(const uint8_t* codes, const uint8_t* scale_bytes,
+                               int kv_heads, int rows) noexcept;
+
+// Encodes rows consecutive post-RoPE K rows ([rows, width], width % 256 == 0) using
+// 128-pt Rademacher WHT (T_fwd), per-half-head G128 FP16 scales with fixed 4-candidate
+// (3 peak-anchored + 1 rms-anchored) MSE-optimal clipping, and zero-LUT uniform signed
+// 4-bit codes in [-7, 7].
+// When at is non-null, it is a device pointer to the first destination row (ignoring pos).
+void store_key(const float* input, void* k_codes, uint16_t* k_scales, int width,
+               int64_t pos, int rows, const long long* at, void* stream);
+
+// Encodes rows consecutive V rows ([rows, width], width % 256 == 0) using the exact same
+// 128-pt Rademacher WHT (T_fwd) + G128 MSE-optimal uniform S4 codec as store_key.
+void store_value(const float* input, void* v_codes, uint16_t* v_scales, int width,
+                 int64_t pos, int rows, const long long* at, void* stream);
+
+// Destination K or V caches of up to kMax sequences, matching Turbo4RowCaches / RowCaches::kMax.
+struct RowCaches {
+    static constexpr int kMax = 32;
+    void* codes[kMax] = {};
+    uint16_t* scales[kMax] = {};
+};
+using Saw4RowCaches = RowCaches;
+
+// Multi-sequence K/V store in one launch. input is [rows, width] and at[2 * r] is
+// sequence r's destination row (the engine's pairing), producing bytes identical to
+// store_key() / store_value() called per sequence.
+void store_key_rows(const float* input, const RowCaches& caches, int width,
+                    int rows, const long long* at, void* stream);
+
+void store_value_rows(const float* input, const RowCaches& caches, int width,
+                      int rows, const long long* at, void* stream);
+
+// Applies the forward 128-pt Rademacher WHT (T_fwd = (1/sqrt(128)) * D_s2 * H_128 * D_s1)
+// in place to rows consecutive rows of width floats (width > 0 and width % 128 == 0,
+// e.g. n_head * 256). Because T_fwd is orthogonal (T_fwd^T * T_fwd = I),
+// (T_fwd q) . (T_fwd k) == q . k.
+void rotate_query_h128(float* x, int width, int rows, void* stream);
+
+// Reference dequantization for K/V planes: decodes rows physical rows starting at first,
+// applying inverse 128-pt Rademacher WHT (T_inv = T_fwd^T = (1/sqrt(128)) * D_s1 * H_128 * D_s2)
+// by default (set inverse_wht = false to read back rotated-domain values directly).
+void gather_key(const void* codes, const uint16_t* scales, float* output, int width,
+                int64_t first, int rows, void* stream, bool inverse_wht = true);
+
+void gather_value(const void* codes, const uint16_t* scales, float* output, int width,
+                  int64_t first, int rows, void* stream, bool inverse_wht = true);
+
+}  // namespace herd::saw4

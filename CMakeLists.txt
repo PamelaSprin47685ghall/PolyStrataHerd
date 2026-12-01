@@ -19,7 +19,7 @@ if(NOT HERD_CANONICAL_SAGE OR NOT CMAKE_BINARY_DIR STREQUAL "${CMAKE_CURRENT_SOU
 endif()
 project(polystrata-herd VERSION 0.1.0 LANGUAGES C CXX)
 
-set(_herd_sage_features "turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,dflash2-experiment,kv-p1-trace")
+set(_herd_sage_features "turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,dflash2-experiment,kv-p1-trace,leapquant-v3")
 if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1030"
    OR NOT CMAKE_GENERATOR STREQUAL "Ninja"
    OR NOT CMAKE_C_COMPILER STREQUAL "/usr/bin/gcc" OR NOT CMAKE_CXX_COMPILER STREQUAL "/usr/bin/g++"
