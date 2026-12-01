@@ -20,6 +20,7 @@
 #include <turbo3_gpu.hpp>
 #include <turbo4_gpu.hpp>
 #include <attention_gpu.hpp>
+#include <kv_storage_layout.hpp>
 
 namespace {
 using namespace strata::poly;
@@ -88,13 +89,6 @@ TqKv tq_kv() {
 }
 bool is_turbo4() { return tq_kv() == TqKv::kTurbo4K3V; }
 
-// Bytes of one layer's key row.  Turbo4 keys are width/128 blocks of 66 bytes with the
-// block scale inside them, so the Q8 pair (codes + scales) becomes one array.
-size_t key_row_bytes(const Qwen35* e) {
-    return is_turbo4() ? size_t(e->n_kv_) * size_t(e->head_dim_) / 128 * herd::turbo4::kBlockBytes
-                       : codes_row(e) + scales_row(e);
-}
-
 // No layout tag is written into a saved blob, because the row width already carries the
 // layout and upstream compares it before a byte of payload is trusted: conversations.hpp
 // read_start() rejects the file when Saved.row_bytes != Engine::row_bytes(), and main.cpp
@@ -120,8 +114,14 @@ bool diag_q8() {
 }
 bool value_q8(const Qwen35*, const Block&) { return diag_q8(); }
 // Turbo3 V rows are 50 bytes per 128 values, so n_kv * head_dim / 128 blocks a row.
-size_t value_row_size(const Qwen35* e, bool q8) {
-    return q8 ? key_row_size(e) : size_t(e->n_kv_) * size_t(e->head_dim_) / 128 * 50;
+herd::turbo_kv::Layout storage_layout(const Qwen35* e) {
+    using F=herd::turbo_kv::Format;
+    const bool diagnostic=diag_q8();
+    const auto f=is_turbo4() ? (diagnostic?F::turbo4k_q8v_diagnostic:F::turbo4k_turbo3v_v1)
+                              : (diagnostic?F::q8k_q8v_diagnostic:F::q8k_turbo3v_v1);
+    const auto layout=herd::turbo_kv::describe(f,e->n_kv_,e->head_dim_);
+    if (!layout) throw std::logic_error("turboquant-kv unsupported storage geometry");
+    return *layout;
 }
 
 void store_value(const float* input, void* cache, int width, int64_t pos, int n,
@@ -142,6 +142,7 @@ void alloc_caches(Qwen35* e) {
     // fallback would read the wrong rows, so refuse the combination outright.
     if (e->kv_ring() > 0)
         throw std::runtime_error("turboquant-kv does not support --kv-resident: use a resident cache");
+    const auto planes=storage_layout(e).planes;
     const size_t past = size_t(3) * e->conv_dim_, state = size_t(e->v_heads_) * e->s_dim_ * e->s_dim_;
     float* st = e->state_;
     for (int il = 0; il < (int)e->blocks_.size(); ++il) {
@@ -149,16 +150,10 @@ void alloc_caches(Qwen35* e) {
         if (!e->runs(il)) continue;
         if (b.gdn) { b.past = st; st += past; b.s = st; st += state; }
         else {
-            if (is_turbo4()) {
-                // One array of 4-bit blocks; the Q8 scale array does not exist, and every
-                // reader of k_scales is behind is_turbo4() here.
-                b.k_codes = static_cast<int8_t*>(e->kv_alloc(key_row_bytes(e), 1));
-                b.k_scales = nullptr;
-            } else {
-                b.k_codes = static_cast<int8_t*>(e->kv_alloc(codes_row(e), 1));
-                b.k_scales = static_cast<uint16_t*>(e->kv_alloc(scales_row(e), 1));
-            }
-            b.v_codes = static_cast<int8_t*>(e->kv_alloc(value_row_size(e, value_q8(e, b)), 1));
+            b.k_codes = static_cast<int8_t*>(e->kv_alloc(planes.key_codes, 1));
+            b.k_scales = planes.key_scales
+                ? static_cast<uint16_t*>(e->kv_alloc(planes.key_scales, 1)) : nullptr;
+            b.v_codes = static_cast<int8_t*>(e->kv_alloc(planes.value_codes, 1));
         }
     }
     const size_t fewest = e->mask_ >= 0 ? std::min(e->opt_.window, e->rows_) : 1;
@@ -460,69 +455,66 @@ void attn(Qwen35* e, Block& b, int il, int64_t pos, int n) { run_attn(e, b, il, 
 void attn_block(Qwen35* e, Block& b, int il, int64_t pos, int n) { run_attn(e, b, il, pos, n, true); }
 
 size_t card_row_bytes(const Qwen35* e) {
-    size_t bytes = 0;
-    for (size_t il = 0; il < e->blocks_.size(); ++il) {
-        const auto& b = e->blocks_[il];
-        // key_row_bytes() is the Q8 pair (544) for turbo3v and one 4-bit block array
-        // (264) for turbo4k3v, so the reported size follows the layout that is live.
-        if (!b.gdn && e->runs(int(il)))
-            bytes += key_row_bytes(e) + value_row_size(e, value_q8(e, b));
-    }
+    const auto row=storage_layout(e).planes.row_bytes();
+    size_t bytes=0;
+    for (size_t il=0;il<e->blocks_.size();++il)
+        if (!e->blocks_[il].gdn && e->runs(int(il))) bytes+=row;
     return bytes;
 }
 
-void save_card_rows(Qwen35* e, int64_t first, int64_t n, uint8_t* dst) {
-    if (diag_q8()) throw std::logic_error("turboquant-kv: Q8 diagnostic sessions cannot be saved");
-    if (first < 0 || n < 0 || first > e->opt_.max_context || n > e->opt_.max_context - first)
+void save_card_rows(Qwen35* e,int64_t first,int64_t n,uint8_t* dst) {
+    const auto layout=storage_layout(e);
+    if (!layout.native_saved) throw std::logic_error("turboquant-kv: this layout cannot use native Saved");
+    // Precheck all intervals before touching the destination.
+    const auto p=layout.planes;
+    herd::turbo_kv::Rows k{},ks{},v{};
+    const auto context=e->opt_.max_context;
+    if (!herd::turbo_kv::row_slice(context,first,n,first,n,p.key_codes,k) ||
+        !herd::turbo_kv::row_slice(context,first,n,first,n,p.key_scales,ks) ||
+        !herd::turbo_kv::row_slice(context,first,n,first,n,p.value_codes,v) ||
+        (n && !dst))
         throw std::logic_error("turboquant-kv save_rows: rows outside context");
     ck(cudaStreamSynchronize(cs(e->st_)), "turboquant-kv save rows");
-    // One row of a layer is key_row_bytes() plus its value row.  A 4-bit key row is one
-    // block array with no scale array beside it, so the key copy takes that stride and
-    // the scale copy is skipped rather than striding a null pointer.  The layer loop
-    // takes the same condition card_row_bytes() sums with, so the blob's stride and the
-    // size it reports upstream cannot disagree.
-    const bool k4 = is_turbo4();
-    const size_t kr = k4 ? key_row_bytes(e) : codes_row(e);
-    const size_t sr = k4 ? 0 : scales_row(e);
-    const size_t kb = size_t(n) * kr, sb = size_t(n) * sr;
     if (!n) return;
-    for (size_t il = 0; il < e->blocks_.size(); ++il) {
-        const auto& b = e->blocks_[il];
+    const auto copy=[&](const void* base,herd::turbo_kv::Rows r) {
+        if (!r.copy_bytes) return;
+        ck(cudaMemcpy(dst,static_cast<const uint8_t*>(base)+r.device_offset,
+                      r.copy_bytes,cudaMemcpyDeviceToHost), "turboquant-kv save plane");
+        dst+=r.archive_plane_bytes;
+    };
+    for (size_t il=0;il<e->blocks_.size();++il) {
+        const auto& b=e->blocks_[il];
         if (b.gdn || !e->runs(int(il)) || !b.k_codes) continue;
-        const size_t vr = value_row_size(e, value_q8(e, b)), vb = size_t(n) * vr;
-        ck(cudaMemcpy(dst, b.k_codes + size_t(first) * kr, kb, cudaMemcpyDeviceToHost), "turboquant-kv save key rows"); dst += kb;
-        if (!k4) {
-            ck(cudaMemcpy(dst, b.k_scales + size_t(first) * (sr / sizeof(uint16_t)), sb, cudaMemcpyDeviceToHost), "turboquant-kv save key scales"); dst += sb;
-        }
-        ck(cudaMemcpy(dst, b.v_codes + size_t(first) * vr, vb, cudaMemcpyDeviceToHost), "turboquant-kv save values"); dst += vb;
+        copy(b.k_codes,k); copy(b.k_scales,ks); copy(b.v_codes,v);
     }
 }
+void load_extra(Qwen35*,const uint8_t*,int64_t) { /* resident cache: nothing to stage */ }
+void prefetch_layer(Qwen35*,int,int) { /* resident cache: never native Q8 staging */ }
 
-void load_extra(Qwen35*, const uint8_t*, int64_t) { /* a resident cache has nothing to stage */ }
-void prefetch_layer(Qwen35*, int, int) { /* Copies on the compute stream, never upstream Q8 staging. */ }
-
-void load_card_rows(Qwen35* e, const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
-    if (diag_q8()) throw std::logic_error("turboquant-kv: Q8 diagnostic sessions cannot be restored");
-    e->cover(first + n);
+void load_card_rows(Qwen35* e,const uint8_t* src,int64_t from,int64_t count,int64_t first,int64_t n) {
+    const auto layout=storage_layout(e);
+    if (!layout.native_saved) throw std::logic_error("turboquant-kv: this layout cannot use native Saved");
+    const auto p=layout.planes;
+    herd::turbo_kv::Rows k{},ks{},v{};
+    const auto context=e->opt_.max_context;
+    if (!herd::turbo_kv::row_slice(context,from,count,first,n,p.key_codes,k) ||
+        !herd::turbo_kv::row_slice(context,from,count,first,n,p.key_scales,ks) ||
+        !herd::turbo_kv::row_slice(context,from,count,first,n,p.value_codes,v) ||
+        (n && !src))
+        throw std::logic_error("turboquant-kv load_rows: invalid source or destination interval");
+    e->cover(first+n);
     ck(cudaStreamSynchronize(cs(e->st_)), "turboquant-kv load rows");
-    // Mirrors save_card_rows(): a 4-bit key row is one block array of key_row_bytes()
-    // with no scale array, so the key copy uses that stride and no scale copy happens.
-    const bool k4 = is_turbo4();
-    const size_t kr = k4 ? key_row_bytes(e) : codes_row(e);
-    const size_t sr = k4 ? 0 : scales_row(e);
-    const size_t kb = size_t(n) * kr, ks = size_t(first - from) * kr, ka = size_t(count) * kr;
-    const size_t sb = size_t(n) * sr, ss = size_t(first - from) * sr, sa = size_t(count) * sr;
     if (!n) return;
-    for (size_t il = 0; il < e->blocks_.size(); ++il) {
-        const auto& b = e->blocks_[il];
+    const auto copy=[&](void* base,herd::turbo_kv::Rows r) {
+        if (!r.copy_bytes) return;
+        ck(cudaMemcpy(static_cast<uint8_t*>(base)+r.device_offset,src+r.archive_offset,
+                      r.copy_bytes,cudaMemcpyHostToDevice), "turboquant-kv load plane");
+        src+=r.archive_plane_bytes;
+    };
+    for (size_t il=0;il<e->blocks_.size();++il) {
+        const auto& b=e->blocks_[il];
         if (b.gdn || !e->runs(int(il)) || !b.k_codes) continue;
-        const size_t vr = value_row_size(e, value_q8(e, b));
-        const size_t vb = size_t(n) * vr, vs = size_t(first - from) * vr, va = size_t(count) * vr;
-        ck(cudaMemcpy(b.k_codes + size_t(first) * kr, src + ks, kb, cudaMemcpyHostToDevice), "turboquant-kv load key rows"); src += ka;
-        if (!k4) {
-            ck(cudaMemcpy(b.k_scales + size_t(first) * (sr / sizeof(uint16_t)), src + ss, sb, cudaMemcpyHostToDevice), "turboquant-kv load key scales"); src += sa;
-        }
-        ck(cudaMemcpy(b.v_codes + size_t(first) * vr, src + vs, vb, cudaMemcpyHostToDevice), "turboquant-kv load values"); src += va;
+        copy(b.k_codes,k); copy(b.k_scales,ks); copy(b.v_codes,v);
     }
 }
 
