@@ -81,22 +81,14 @@
 
 ### 配置、编译与验证
 ```sh
-cmake -S . -B build -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
-      -DCMAKE_PREFIX_PATH=/opt/rocm/core-10.2 \
-      -DSTRATA_ENABLE_HIP=ON \
-      -DSTRATA_BUILD_POLY=ON \
-      -DSTRATA_BUILD_TESTS=OFF \
-      -DHERD_BUILD_TESTS=ON
-
-cmake --build build --target herd-module-loader-test herd-registry-test herd-orphan-seam-test herd-probe -j4
-ctest --test-dir build -R herd --output-on-failure          # 应 4/4 PASS
+cmake --preset wip-sage
+cmake --build --preset wip-sage
+cmake --build build/wip-sage --target herd-module-loader-test herd-registry-test herd-orphan-seam-test herd-probe -j4
+ctest --test-dir build/wip-sage -R '^herd\.(module_loader|seams|registry|orphan_seam)$' --output-on-failure
 PYTHONDONTWRITEBYTECODE=1 python3 tools/verify_modules.py   # 应 18/18 PASS
 
-cmake --build build --target strata-poly -j4
-readelf -S build/upstream/strata-poly | grep -E 'herd_modules|herd_seams'
-HERD_SEAM_TRACE=1 ./build/upstream/strata-poly --help | head -5
+readelf -S build/wip-sage/upstream/strata-poly | grep -E 'herd_modules|herd_seams'
+HERD_SEAM_TRACE=1 ./build/wip-sage/upstream/strata-poly --help | head -5
 ```
 
 ### 服务启停与检查
@@ -126,13 +118,16 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 | `HERD_MODULES` | `HERD_TQ_KV` | 行为 |
 |---|---|---|
 | `turboquant-kv` | 未设 / `none` | `register_seams()` 返回 **0**，一条 seam 不装，打印 `HERD_TQ_KV unset; 0 seams live (upstream q8_0 unchanged)`，输出与 `HERD_MODULES=none` **逐位相同** |
-| `turboquant-kv` | `turbo3v` | 11 条 seam；K=Q8_0（544 B/行）+ V=Turbo3（200 B/行），整行 **744 B**（= `build-turbo` 历史测量所用布局） |
-| `turboquant-kv` | `turbo4k3v` | 11 条 seam；K=Turbo4（264 B/行，66 B/128 值块）+ V=Turbo3，整行 **464 B** |
+| `turboquant-kv` | `turbo3v` | 基础 11 条 seam；K=Q8_0（544 B/行）+ V=Turbo3（200 B/行），整行 **744 B**（历史布局） |
+| `turboquant-kv` | `turbo4k3v` | 基础 11 条 seam；K=Turbo4（264 B/行，66 B/128 值块）+ V=Turbo3，整行 **464 B** |
+| `turboquant-kv` | `saw4k4v` | 基础 11 条 seam；K/V 均为 4-bit，整行 **528 B** |
 | `turboquant-kv` | 其他任意值 | `preflight()` 里 `abort()`，任何 seam 安装之前 fail-closed |
+
+seam 数随配置和版本变化：当前未启用为 0、基础为 11，BFLA 增至 13，Hachi 增至 14；旧版本可能显示 12，不能固定断言单一数量。
 
 上游原生 `q8_0` 为 **1088 B/行**（544×2）。跨布局缓存恢复**无需自建 tag**：`conversations.hpp` 的 `read_start()` 比较 `Saved.row_bytes` 与 `Engine::row_bytes()`，`main.cpp` 又把同一行宽写进文件期望值，三种布局行宽（1088/744/464）永不相等 ⇒ 必然 `Restored::other`。也**不能**在 payload 里写 tag：`conversations.hpp` 按 `per * row` 分配、只写 `m * row` 字节，额外 8 字节要么是堆溢出、要么是截断尾巴。
 
-`scripts/serve-sage-a1p5.sh`：`HERD_MODULES` 默认 `turboquant-kv`，`HERD_TQ_KV` 默认 **`turbo4k3v`**（4-bit K + 3-bit V，464 B/行；KL 0.00302 / max 0.01017 / top-1 9/9 已验收，代价是单流 −2.2%、双并发 −3.1%）。需要历史 744 B/行布局时设 `HERD_TQ_KV=turbo3v`，需要零补丁基线时设 `HERD_MODULES=none`，三类取值都显式写出，不存在隐式截持。`configs/strata-sage-a1p5.json` 的 `exe` 是 `build-turbo/upstream/strata-poly`，args 为 `--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`。
+`scripts/serve-sage-a1p5.sh` 默认选择 `turboquant-kv` 和 `HERD_TQ_KV=turbo4k3v`。`configs/strata-sage-a1p5.json` 的 `exe` 是 `build/wip-sage/upstream/strata-poly`，args 为 `--max-context 524288 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`；该上限不是满载容量的实测保证。
 
 ### Turbo4 K 实现与验收（2026-11-28）
 
@@ -144,7 +139,7 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 - `src/seams.cpp`：`alloc_caches`（K 单块 264 B，`k_scales=nullptr`）、`attn_store`、`run_attn`（**`n < kStageRows` 时必须 `rotate_query(e->q_)`**，这是曾经的致命缺陷）、`attn_rows` 快/慢两路、`card_row_bytes`、`save/load_card_rows`（K 段按 264 B 步长、跳过 scales、层条件统一为 `!b.gdn && e->runs(il)`）。
 - `attention.hip` 的 `resident_scores` / `resident_fused_split` **不参与生产**（`attend()` 只被 `tests/turbo3_attention_test.cpp` 调用），其 Turbo4 分支已删除，勿再引用。
 
-实测（`build-turbo/upstream/strata-poly`，真实 tokenizer prompt，`--batch 2 --max-context 262144 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`）：
+历史实测（当时的 Turbo 构建二进制，非当前 `build/wip-sage`，真实 tokenizer prompt，`--batch 2 --max-context 262144 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`）：
 
 | 指标 | `turbo3v` | `turbo4k3v` |
 |---|---:|---:|
@@ -179,7 +174,7 @@ pkill -TERM -f 'serve/server.py'; sleep 3; pkill -9 -f 'strata-poly' 2>/dev/null
 
 | 模块 | 二进制 md5（构建树） | 裁决 |
 |---|---|---|
-| `turboquant-kv`（D12 融合 decode kernel） | `b7dcae63311b1f399b8f3941c347f417`（`build-turbo`） | **打赢裸跑**：65k decode 1.24–1.38×、65k prefill 1.22×、512 单流 1.027×（两种顺序一致，first8 逐位相同，`ctest -R turbo3` 3/3）；双并发 512 为 0.964–1.001（跟随专家槽噪声）。 |
+| `turboquant-kv`（D12 融合 decode kernel） | `b7dcae63311b1f399b8f3941c347f417`（历史 Turbo 构建） | **打赢裸跑**：65k decode 1.24–1.38×、65k prefill 1.22×、512 单流 1.027×（两种顺序一致，first8 逐位相同，`ctest -R turbo3` 3/3）；双并发 512 为 0.964–1.001（跟随专家槽噪声）。 |
 | `dflash2`（Q4_K_M 草稿） | `9b0eac15851c4cb0562c21cbeb8edc14`（`build-dflash2`） | **结构上打不赢 `none`**：128/512 token、重复与非重复 prompt、rows 3/4、EVERY 1/3，一律 0.877–0.92×。 |
 | 叠加 `turboquant-kv + dflash2` | `1de183ff`（两模块同二进制） | **不是净收益**：turbo 在 512 只值 +2.7%，dflash 付 −8%，叠加约 −6%。 |
 
@@ -198,13 +193,13 @@ HERD_MODULES=turboquant-kv
 - **dflash2 的败因不是可调参数**：草稿 6 层全是 `causal=false`、`window=2048`，每个 query 必须看全部已提交 key，`layers` 对 ctx 严格线性（斜率 **0.0215 ms/行**，ctx=508 时 `forward=17 ms` 与 `ROWS` 无关）；再加每轮约 7 ms 固定 launch 税。而 `none` 自带的 copy drafter 在 Sage 上命中 **51–72%** 且零草稿成本；DFlash2 草稿命中虽达 64%（q1=0.571），仍被每轮固定成本吃掉。
 - 两者**不可叠加成净收益**，责任 100% 在 dflash2 一侧。
 
-### 验证状态
+### 历史验证状态（2026-11-28）
 - `build/upstream/strata-poly`：`22,077,312` B，已编好且链接 `herd::core`（ELF `[12] herd_modules`、`[13] herd_seams` 均为 anchor-only）。
 - `ctest --test-dir build -R herd`：**4/4 PASS**（`herd.module_loader`、`herd.seams`、`herd.registry`、`herd.orphan_seam`）。
 - `tools/verify_modules.py`：**18/18 PASS**。
 - `git -C third_party/upstream status --porcelain`：**0 行改动**。
 - **Git 提交状态**：`main` 已有多轮提交（v2 战役：`24b42e8`/`d65f498` 记录四方 A/B 与 turboquant D12；`de04e93`/`e0f8e6c`/`84f7322` 记录 dflash2 的窗口门控、reserve 修复与 512-token 裁决）。提交身份用 `git -c user.name='PolyStrataHerd' -c user.email='herd@localhost'`（全局未配置）。
-- **当前服务状态**：已停止（RX 6800 显存已释放回空闲基线 ~102 MB，端口 `8080` 空闲）；可按第 3 节命令以 `configs/strata-sage-a1p5.json`（`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`，`HERD_MODULES` 默认 `turboquant-kv`）随时重新拉起。引擎日志 `/tmp/sage-poly-engine.log`，服务端日志 `/tmp/sage-serve.log`。
+- **2026-11-28 服务记录**：当时服务已停止，配置为 `--max-context 262144`；当前服务配置见下方「当前生产配置」。引擎日志 `/tmp/sage-poly-engine.log`，服务端日志 `/tmp/sage-serve.log`。
 
 ### RX 6800 官方零补丁实测基线（OpenAI SSE `/v1/chat/completions`，`temperature=0`，完整 511 间隔）
 
@@ -290,10 +285,9 @@ HERD_MODULES=turboquant-kv
 - 代价：prefill 7,221 token 1.521×、262k 满载不可用（1750 s 到 59.7%）、双并发 512 两轮 0.824 / 0.893（α_l2 轮 0.942；none 稳定在 74.9–75.6，波动全在 turboquant ⇒ decode −6%~−18%）。
 - 只在两种条件下值得：`none` 在 max_context 会 OOM（本机 262136 后仍余 980 MiB，未发生）；或 `score_` 回 64 Mi（净省 860 MiB，prefill 回 1.97×）。
 
-### 262144 生产配置
+### 当前生产配置
 
-`configs/strata-sage-a1p5.json`：`--max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`（`--expert-gpu-reserve-mib 0` 是 10240/10240 专家全驻留的前提，缺它会少 46 槽并每轮多付约 15 ms 专家重载）。`exe` 指向 `build-turbo/upstream/strata-poly`。
-`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES=turboquant-kv` 且 `HERD_TQ_KV=turbo4k3v`（4-bit K + 3-bit V，464 B/行，质量见本节「Turbo4 K 实现与验收」）；需要历史 744 B/行布局时设 `HERD_TQ_KV=turbo3v`，需要零补丁基线时设 `HERD_MODULES=none`，需要三者之外的取值会被 `preflight()` fail-closed 拒绝。
+`configs/strata-sage-a1p5.json` 使用 `build/wip-sage/upstream/strata-poly` 和 `--max-context 524288 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`。这是配置上限，非满载验收。`scripts/serve-sage-a1p5.sh` 默认 `HERD_MODULES=turboquant-kv` 且 `HERD_TQ_KV=turbo4k3v`；可选 `turbo3v`、`saw4k4v` 或关闭布局，未知值 fail-closed。
 
 ## 5. 下一阶段优化切入点（v2+，均须不改上游）
 

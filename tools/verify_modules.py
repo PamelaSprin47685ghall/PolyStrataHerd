@@ -60,7 +60,16 @@ CMAKE_KEYWORDS = {
 
 CMAKE_VALUE_KEYWORDS = {"OPTION", "DEFAULT", "SUMMARY"}
 
-SKIP_DIRS = {".git", "third_party", "build", "build-asan-full"}
+# Generated build trees. This checkout keeps several side-by-side configure
+# directories (build-cap, build-graph, build-ring, ...), and their generated
+# CMakeFiles/*.cmake reference files that only exist inside that tree. Those are
+# build artifacts, not repository sources, so every walk skips them.
+SKIP_DIRS = {".git", "third_party", "build"}
+
+
+def skipped_dir(name: str) -> bool:
+    return name in SKIP_DIRS or name.startswith("build-")
+
 
 LEGACY_DOC_ALLOWLIST = {
     ".agent/skills/feature-modules/SKILL.md",
@@ -112,7 +121,7 @@ def rel(path: Path, root: Path) -> str:
 
 def walk_files(root: Path, suffixes: set[str] | None = None) -> Iterable[Path]:
     for base, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        dirs[:] = [d for d in dirs if not skipped_dir(d)]
         for name in files:
             p = Path(base) / name
             if suffixes is not None and p.suffix.lower() not in suffixes:
@@ -227,6 +236,52 @@ def extract_call_blocks(text: str, name: str) -> list[str]:
     return blocks
 
 
+def command_spans(text: str) -> list[tuple[str, int, int]]:
+    """Return (name, start, end) spans for `name(...)` calls on their own line."""
+    spans: list[tuple[str, int, int]] = []
+    for match in re.finditer(r"(?m)^[ \t]*([A-Za-z_][A-Za-z0-9_]*)\s*\(", text):
+        name = match.group(1)
+        start = match.end() - 1
+        depth = 0
+        in_string = False
+        escaped = False
+        for i in range(start, len(text)):
+            c = text[i]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    in_string = False
+                continue
+            if c == '"':
+                in_string = True
+            elif c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    spans.append((name, match.start(), i + 1))
+                    break
+    return spans
+
+
+def blank_command_bodies(text: str, names: set[str]) -> str:
+    """Blank the given commands wholesale, preserving line numbers.
+
+    message(...) bodies are prose. features/dflash2/CMakeLists.txt names
+    spec/suffix_drafter.cpp while explaining a seam, and a prose sentence is not
+    a file reference.
+    """
+    out = text
+    for name, start, end in reversed(command_spans(text)):
+        if name.lower() not in names:
+            continue
+        out = out[:start] + "\n" * out[start:end].count("\n") + out[end:]
+    return out
+
+
 def split_top_level(text: str) -> list[str]:
     parts: list[str] = []
     depth = 0
@@ -280,6 +335,8 @@ class FeatureDecl:
     default: bool
     summary: str
     path: Path
+    objects: list[str] = field(default_factory=list)
+    private_image: bool = False
 
 
 @dataclass
@@ -292,7 +349,10 @@ class ModuleDecl:
 
 def parse_feature_decls(root: Path, report: Report) -> dict[str, FeatureDecl]:
     decls: dict[str, FeatureDecl] = {}
-    for cmake_file in sorted((root / "features").glob("*/CMakeLists.txt")):
+    # Feature directories nest: features/kv-runtime/p1-trace declares
+    # kv-p1-trace, and features/dflash2/{startup,taps} own descriptors. A
+    # single-level glob missed both and reported their modules as undeclared.
+    for cmake_file in sorted((root / "features").rglob("CMakeLists.txt")):
         text = strip_cmake_comments(read_text(cmake_file))
         for block in extract_call_blocks(text, "herd_declare_feature"):
             try:
@@ -312,12 +372,17 @@ def parse_feature_decls(root: Path, report: Report) -> dict[str, FeatureDecl]:
                 elif current:
                     values[current].append(tok)
             default = (values.get("DEFAULT", ["OFF"])[0] == "ON")
+            # PRIVATE_IMAGE is a one-value keyword, so it lands under no current
+            # keyword unless it opens the call: detect it before the token walk.
+            private_image = re.search(r"\bPRIVATE_IMAGE\b", block) is not None
             decls[name] = FeatureDecl(
                 name=name,
                 depends=values.get("DEPENDS", []),
                 default=default,
                 summary=" ".join(values.get("SUMMARY", [])),
                 path=cmake_file,
+                objects=values.get("OBJECTS", []),
+                private_image=private_image,
             )
     return decls
 
@@ -339,9 +404,39 @@ def extract_requires_from_cpp(cpp_text: str, arg: str) -> list[str]:
     return []
 
 
+def resolve_string_token(cpp_text: str, token: str) -> str:
+    """Resolve a descriptor name that may be a literal or a named constant.
+
+    features/kv-runtime/p1-trace declares `constexpr char module[] =
+    "kv-p1-trace";` and passes `module` to HERD_MODULE. Reading the argument as
+    a raw identifier made that module look undeclared, so the constant's
+    initializer is followed. An unresolvable token is returned unchanged: the
+    manifest check then reports the real disagreement instead of hiding it.
+    """
+    token = token.strip()
+    quoted = re.fullmatch(r"\"((?:\\.|[^\"\\])*)\"", token)
+    if quoted:
+        return quoted.group(1)
+    if not re.fullmatch(r"[A-Za-z_]\w*", token):
+        return token
+    match = re.search(
+        r"\b(?:constexpr|const)\s+(?:[A-Za-z_]\w*(?:::\w+)*\s+)*\**\s*"
+        + re.escape(token)
+        + r"\s*(?:\[\s*\])?\s*=\s*\"((?:\\.|[^\"\\])*)\"",
+        cpp_text,
+    )
+    return match.group(1) if match else token
+
+
 def parse_module_decls(root: Path) -> dict[str, ModuleDecl]:
     decls: dict[str, ModuleDecl] = {}
-    for cpp in sorted((root / "features").glob("*/src/*.cpp")):
+    # Descriptors are compiled source, not test fixtures: they live under
+    # features/<feature>/**/src/*.cpp (dflash2's in startup/src and taps/src)
+    # or directly in the feature directory (kv-runtime/p1-trace/trace.cpp).
+    # Test files define throwaway probe descriptors, so they are excluded.
+    for cpp in sorted((root / "features").rglob("*.cpp")):
+        if "tests" in cpp.relative_to(root / "features").parts:
+            continue
         # Descriptor names are string literals: keep them. Comments are removed,
         # but blanking strings would parse every name as the empty string.
         text = sanitize_cpp(read_text(cpp), blank_strings=False)
@@ -349,7 +444,7 @@ def parse_module_decls(root: Path) -> dict[str, ModuleDecl]:
             parts = split_top_level(block)
             if len(parts) < 5:
                 continue
-            name = unquote(parts[1])
+            name = resolve_string_token(text, parts[1])
             requires = extract_requires_from_cpp(text, parts[3])
             default = parts[4].strip() == "true"
             decls[name] = ModuleDecl(name=name, requires=requires, default=default, path=cpp)
@@ -477,7 +572,11 @@ def check_cmake_file_refs(root: Path, report: Report) -> None:
         {p for p in walk_files(root) if p.name == "CMakeLists.txt" or p.suffix == ".cmake"}
         - {p for p in walk_files(root) if "third_party" in p.parts}
     )
-    file_re = re.compile(r"[A-Za-z0-9_./+@-]+\.(?:cmake\.in|cmake|cpp|cc|cxx|c|hpp|hxx|h)(?![A-Za-z0-9_])")
+    # A reference starts at a token boundary: not inside a ${...} expansion
+    # (whose value may end in a path separator) and not in the tail of one.
+    file_re = re.compile(
+        r"(?<![A-Za-z0-9_$/.+@{}-])[A-Za-z0-9_./+@-]+\.(?:cmake\.in|cmake|cpp|cc|cxx|c|hpp|hxx|h)(?![A-Za-z0-9_])"
+    )
 
     def collect_hook_tus(text: str) -> set[str]:
         hook_tokens: set[str] = set()
@@ -507,10 +606,27 @@ def check_cmake_file_refs(root: Path, report: Report) -> None:
         text = strip_cmake_comments(read_text(path))
         hook_tokens = collect_hook_tus(text)
         pattern_tokens = collect_pattern_tokens(text)
+        # Prose and match patterns are not paths: drop message() bodies and the
+        # right-hand side of MATCHES before looking for file references.
+        scannable = re.sub(r'\bMATCHES\s+"(?:\\.|[^"\\])*"', "MATCHES", blank_command_bodies(text, {"message"}))
+        # These CMake directory variables have known roots. Expose their literal
+        # suffixes to the same existence check as ordinary source references.
+        scannable = re.sub(
+            r"\$\{CMAKE_(?:CURRENT_SOURCE_DIR|CURRENT_LIST_DIR|SOURCE_DIR)\}/",
+            "",
+            scannable,
+        )
+        # A call that builds its arguments from a variable prefix, e.g.
+        # herd_add_private_cpu_check(... "$<source>") with
+        # add_executable("../../features/${source}"), is resolved against that
+        # literal prefix; the token alone is relative to features/.
+        prefixes = sorted(
+            {m.group(1) for m in re.finditer(r'"([^"$]*)\$\{', text) if m.group(1)}
+        )
         refs: list[str] = []
         for m in re.finditer(r"\badd_subdirectory\s*\(\s*([^\s\)]+)", text):
             refs.append(m.group(1).strip().strip('"'))
-        refs.extend(m.group(0) for m in file_re.finditer(text))
+        refs.extend(m.group(0) for m in file_re.finditer(scannable))
         for token in refs:
             if token in hook_tokens or token in pattern_tokens:
                 continue
@@ -521,6 +637,7 @@ def check_cmake_file_refs(root: Path, report: Report) -> None:
             if Path(token).name.startswith(("ggml-", "llama-", "dobby")):
                 continue
             candidates = [path.parent / token, root / token, root / "third_party/upstream/engine" / token]
+            candidates.extend(path.parent / prefix / token for prefix in prefixes)
             if not any(c.exists() for c in candidates):
                 r.add(False, f"{rel(path, root)}: missing referenced path {token}")
     if not cmake_files:
@@ -532,8 +649,11 @@ def check_no_legacy_patches(root: Path, report: Report, allow_legacy: bool) -> N
     patches = root / "patches"
     if patches.exists() and not allow_legacy:
         r.add(False, "patches/ still exists; rerun with --allow-legacy-patches during transition")
-    script_path = Path(__file__).resolve()
-    cmake_suffixes = {".cmake", ".txt"}
+    # The verifier's own text contains the banned literal, so the copy that
+    # belongs to the root being checked is exempt. Comparing against
+    # __file__ instead would flag the target root's own script whenever
+    # --root points at an independent checkout.
+    script_path = (root / "tools/verify_modules.py").resolve()
     for path in walk_files(root):
         rp = rel(path, root)
         if path.resolve() == script_path or rp in LEGACY_DOC_ALLOWLIST:
@@ -626,21 +746,58 @@ def check_elf_fences(root: Path, report: Report) -> None:
         if missing:
             r.add(False, f"{anchor} declaration lost: {', '.join(missing)}")
 
+
+def feature_module_binding(
+    features: dict[str, FeatureDecl],
+    modules: dict[str, ModuleDecl],
+) -> dict[str, ModuleDecl]:
+    """Map each declared feature to the descriptor that owns it.
+
+    An ordinary feature and its descriptor share a name. A PRIVATE_IMAGE
+    feature is declared differently on purpose: herd_declare_feature() keeps its
+    OBJECT library out of HERD_ENABLED_FEATURE_TARGETS, so no product attaches
+    it and HERD_FEATURES cannot select it into a shipped image; its own private
+    image links the objects explicitly. The runtime name therefore belongs to
+    that private image, not to the CMake feature, and is bound through the
+    OBJECTS sources that compile the descriptor. Every other shape must still
+    agree by name.
+    """
+    bound: dict[str, ModuleDecl] = {}
+    for name, decl in features.items():
+        mod = modules.get(name)
+        if mod is not None:
+            bound[name] = mod
+            continue
+        if not decl.private_image:
+            continue
+        sources: set[Path] = set()
+        for obj in decl.objects:
+            if "$" in obj:
+                continue
+            sources.add((decl.path.parent / obj).resolve())
+        matches = [m for m in modules.values() if m.path.resolve() in sources]
+        if len(matches) == 1:
+            bound[name] = matches[0]
+    return bound
+
+
 def check_manifest_and_dag(root: Path, report: Report) -> tuple[dict[str, FeatureDecl], dict[str, ModuleDecl]]:
     r = report.result("manifest_and_dag_sync")
     features = parse_feature_decls(root, report)
     modules = parse_module_decls(root)
     if not features:
         pass  # version 1 declares no feature; the empty set is a legal configuration
+    bound = feature_module_binding(features, modules)
     for name, decl in features.items():
-        mod = modules.get(name)
+        mod = bound.get(name)
         if mod is None:
             r.add(False, f"{rel(decl.path, root)}: declared feature '{name}' has no HERD_MODULE")
             continue
         if set(decl.depends) != set(mod.requires):
             r.add(False, f"{name}: CMake DEPENDS {decl.depends} != C++ requires {mod.requires}")
+    owned = {(m.path, m.name) for m in bound.values()}
     for name, mod in modules.items():
-        if name not in features:
+        if (mod.path, mod.name) not in owned:
             r.add(False, f"{rel(mod.path, root)}: HERD_MODULE '{name}' has no herd_declare_feature")
     graph = {name: decl.depends for name, decl in features.items()}
     for name, deps in graph.items():
@@ -663,10 +820,18 @@ def check_default_enabled_sync(
     if not features:
         pass  # version 1 declares no feature; the empty set is a legal configuration
         return
+    bound = feature_module_binding(features, modules)
     for name, decl in sorted(features.items()):
-        mod = modules.get(name)
+        mod = bound.get(name)
         if mod is None:
             r.add(False, f"{name}: missing HERD_MODULE declaration")
+            continue
+        if modules.get(name) is None:
+            # Bound through a PRIVATE_IMAGE's OBJECTS sources: CMake DEFAULT
+            # decides whether that private image's objects are built at all,
+            # while default_enabled decides whether the image arms the module
+            # once linked. The two are separate decisions for a private image
+            # and are deliberately not forced to be equal.
             continue
         if decl.default != mod.default:
             r.add(
@@ -885,6 +1050,129 @@ def check_dependency_direction(root: Path, report: Report) -> None:
             r.add(False, "root CMakeLists.txt has trailing if(TARGET tq_reader_*) retrofit block")
 
 
+INCLUDE_DIR_KEYWORDS = {"PUBLIC_INCLUDE_DIRS", "PRIVATE_INCLUDE_DIRS", "include_directories",
+                        "target_include_directories"}
+
+
+def expand_cmake_dir(token: str, root: Path, here: Path, local: dict[str, str]) -> Path | None:
+    """Resolve one include-path token the way CMake would for this file."""
+    token = token.strip().strip('"')
+    if not token or token.startswith("$<"):
+        return None
+    # Scope keywords are uppercase in this tree; a lower-case `private` is the
+    # directory features/leapquant-v3/private, not the PRIVATE keyword.
+    if token in {"PUBLIC", "PRIVATE", "INTERFACE", "SYSTEM", "AFTER", "BEFORE"}:
+        return None
+
+    def substitute(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in local:
+            return local[name]
+        if name == "CMAKE_CURRENT_SOURCE_DIR" or name == "CMAKE_CURRENT_LIST_DIR":
+            return str(here)
+        if name in {"PROJECT_SOURCE_DIR", "CMAKE_SOURCE_DIR", "CMAKE_CURRENT_LIST_DIR"}:
+            return str(root)
+        if name == "HERD_UPSTREAM_DIR":
+            return str(root / "third_party/upstream")
+        if name == "HERD_UPSTREAM_ENGINE_DIR":
+            return str(root / "third_party/upstream/engine")
+        return match.group(0)
+
+    expanded = token
+    for _ in range(5):
+        if "${" not in expanded:
+            break
+        expanded = re.sub(r"\$\{([A-Za-z0-9_]+)\}", substitute, expanded)
+    if "${" in expanded or "$<" in expanded:
+        return None
+    candidate = Path(expanded)
+    if not candidate.is_absolute():
+        candidate = here / candidate
+    try:
+        candidate = candidate.resolve()
+    except OSError:
+        return None
+    return candidate if candidate.is_dir() else None
+
+
+def cmake_include_roots(root: Path) -> list[Path]:
+    """Include roots the build files actually hand the compiler.
+
+    Private and reference targets reach headers through three shapes the
+    directory-name heuristic never saw: the pinned engine's src/poly and
+    include trees, sibling feature includes such as ../../kv-runtime/p1-trace,
+    and a feature's own private/ directory. Each is declared in a
+    target_include_directories() or a feature's *_INCLUDE_DIRS list, so the
+    declared lists are what get resolved here.
+    """
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for cmake in sorted(walk_files(root)):
+        if cmake.name != "CMakeLists.txt" and cmake.suffix != ".cmake":
+            continue
+        text = strip_cmake_comments(read_text(cmake))
+        local: dict[str, str] = {}
+        for m in re.finditer(r'(?m)^\s*set\s*\(\s*([A-Za-z0-9_]+)\s+"?([^"\s\)]+)"?\s*\)', text):
+            local[m.group(1)] = m.group(2)
+        tokens: list[str] = []
+        for m in re.finditer(r"target_include_directories\s*\(([^)]*)\)", text):
+            tokens.extend(m.group(1).split())
+        for keyword in INCLUDE_DIR_KEYWORDS:
+            for m in re.finditer(r"\b" + keyword + r"\b([^)]*)", text):
+                body = m.group(1)
+                tokens.extend(re.split(r"\s+", body))
+        for token in tokens:
+            resolved = expand_cmake_dir(token, root, cmake.parent, local)
+            if resolved is None or resolved in seen:
+                continue
+            seen.add(resolved)
+            roots.append(resolved)
+    return roots
+
+
+def brace_balance(clean: str) -> tuple[int, list[tuple[int, str]]]:
+    """Brace depth over a TU, tracking each #if/#else/#endif branch separately.
+
+    Counting the text linearly is wrong for a guarded function pair, e.g.
+    features/hachiware/private/qwen35_capture_observer.cpp declares
+    eval_impl(...) { under the diagnostics branch and eval(...) { under the
+    #else; only one of the two opens in any configuration. Each branch is
+    measured from the depth at its #if, and every branch must end at the same
+    depth, which is the depth after #endif.
+    """
+    depth = 0
+    frames: list[dict] = []
+    problems: list[tuple[int, str]] = []
+    for lineno, line in enumerate(clean.splitlines(), 1):
+        s = line.strip()
+        if re.match(r"^#\s*(if|ifdef|ifndef)\b", s):
+            frames.append({"base": depth, "ends": [], "else": False, "line": lineno})
+            continue
+        if re.match(r"^#\s*(else|elif)\b", s) and frames:
+            frame = frames[-1]
+            frame["ends"].append(depth)
+            frame["else"] = frame["else"] or bool(re.match(r"^#\s*else\b", s))
+            depth = frame["base"]
+            continue
+        if re.match(r"^#\s*endif\b", s) and frames:
+            frame = frames.pop()
+            frame["ends"].append(depth)
+            if not frame["else"]:
+                # The implicit "no branch taken" alternative ends where #if began.
+                frame["ends"].append(frame["base"])
+            if len(set(frame["ends"])) > 1:
+                problems.append(
+                    (frame["line"], f"#if/#else branches leave different brace depths {frame['ends']}")
+                )
+            depth = frame["ends"][-1]
+            continue
+        depth += s.count("{") - s.count("}")
+        if depth < 0:
+            problems.append((lineno, "extra '}'"))
+            depth = 0
+    return depth, problems
+
+
 def check_cxx(root: Path, report: Report) -> None:
     r = report.result("cxx_includes_and_balance")
     source_files = list(walk_files(root / "features", SOURCE_SUFFIXES)) if (root / "features").exists() else []
@@ -894,14 +1182,18 @@ def check_cxx(root: Path, report: Report) -> None:
             source_files.extend(walk_files(base, SOURCE_SUFFIXES))
     if not source_files:
         r.add(False, "no feature source files found")
-    include_roots = [p for p in walk_files(root / "features", {""})]  # replaced below
-    include_roots = []
+    include_roots: list[Path] = []
     for base in [root / "features", root / "modules"]:
         if base.exists():
             for d, dirs, _files in os.walk(base):
-                dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
+                dirs[:] = [x for x in dirs if not skipped_dir(x)]
                 if Path(d).name == "include":
                     include_roots.append(Path(d))
+    # Declared include directories are what the compiler is actually given;
+    # the directory-name pass above cannot see the engine's src/poly tree or a
+    # sibling feature's shared headers.
+    for extra in cmake_include_roots(root):
+        include_roots.append(extra)
     for path in sorted(set(source_files)):
         text = sanitize_cpp(read_text(path), blank_strings=False)
         for m in re.finditer(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', text, re.M):
@@ -922,7 +1214,6 @@ def check_cxx(root: Path, report: Report) -> None:
                 r.add(False, f"{rel(path, root)}: unresolved include {kind}{inc}{'>' if kind == '<' else '\"'}")
         clean = sanitize_cpp(read_text(path), blank_strings=True)
         if_depth = 0
-        brace_depth = 0
         for lineno, line in enumerate(clean.splitlines(), 1):
             s = line.strip()
             if re.match(r"^#\s*(if|ifdef|ifndef)\b", s):
@@ -932,12 +1223,11 @@ def check_cxx(root: Path, report: Report) -> None:
                 if if_depth < 0:
                     r.add(False, f"{rel(path, root)}:{lineno}: unmatched #endif")
                     if_depth = 0
-            brace_depth += s.count("{") - s.count("}")
-            if brace_depth < 0:
-                r.add(False, f"{rel(path, root)}:{lineno}: extra '}}'")
-                brace_depth = 0
         if if_depth != 0:
             r.add(False, f"{rel(path, root)}: unbalanced preprocessor (depth {if_depth})")
+        brace_depth, problems = brace_balance(clean)
+        for lineno, message in problems:
+            r.add(False, f"{rel(path, root)}:{lineno}: {message}")
         if brace_depth != 0:
             r.add(False, f"{rel(path, root)}: unbalanced braces (depth {brace_depth})")
 
@@ -1125,7 +1415,7 @@ def check_attach_target_type_discipline(root: Path, report: Report) -> None:
 
     targets: dict[str, tuple[str, str]] = {}
     for cmake in sorted(root.rglob("CMakeLists.txt")):
-        if any(part in SKIP_DIRS for part in cmake.parts):
+        if any(skipped_dir(part) for part in cmake.parts):
             continue
         text = strip_cmake_comments(read_text(cmake))
         for m in re.finditer(r"\badd_(library|executable)\s*\(\s*([^\s\)]+)([^)]*)\)", text, re.I):
@@ -1341,7 +1631,7 @@ def check_standalone_upstream_paths(root: Path, report: Report) -> None:
     for path in sorted(modules.rglob("*")):
         if path.suffix not in {".cmake", ".txt"} and path.name != "CMakeLists.txt":
             continue
-        if any(part in SKIP_DIRS for part in path.parts):
+        if any(skipped_dir(part) for part in path.parts):
             continue
         text = strip_cmake_comments(read_text(path))
         for i, line in enumerate(text.splitlines(), 1):

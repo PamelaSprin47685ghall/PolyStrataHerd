@@ -29,7 +29,7 @@ if(HERD_FEATURE_KV_P1_TRACE_ENABLED)
         target_include_directories(herd-p1-dense-q8-hip-test PRIVATE "${saw_root}/include")
         set_target_properties(herd-p1-dense-q8-hip-test PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED YES)
         add_test(NAME herd.p1_dense_q8_hip COMMAND herd-p1-dense-q8-hip-test)
-        set_tests_properties(herd.p1_dense_q8_hip PROPERTIES LABELS gpu)
+        set_tests_properties(herd.p1_dense_q8_hip PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
     endif()
 endif()
 

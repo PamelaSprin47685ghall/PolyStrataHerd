@@ -52,6 +52,7 @@ struct ArgsKeys4 {
     int M, N, K;         // M = keys, N = columns, K = dim
     float alpha;
     int accumulate;
+    const int* rows;
 };
 
 // O[n][d] (+)= alpha * sum_k K4[row0 + k][g*dim + d] * B[n][k], with K4 read as Turbo4 blocks in the rotated basis.
@@ -102,7 +103,7 @@ __global__ void __launch_bounds__(kThreads) gemm_turbo4_keys(const ArgsKeys4 a) 
         const int base = pos_in_row & 127;
         if (FULL || (a_ok && k0 + 8 * lhalf + 8 <= a.K)) {
             // Turbo4 block: a two-byte least-squares scale, then 64 bytes of two four-bit indices (low nibble first).
-            const int r = a.row0 + (a_ok ? m : 0);
+            const long long r = a.rows ? a.rows[m] : a.row0 + m;
             const unsigned char* tp = a.blocks + r * (long long) a.rb + blk * 66;
             const float alpha = __half2float(*reinterpret_cast<const __half*>(tp));
             const unsigned char* q4 = tp + 2;

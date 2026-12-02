@@ -121,12 +121,8 @@ struct SpinGuard {
 };
 SpinLock g_slot_lock;
 
-// BFLA V2 zero-copy prefill sparsity, opt-in through HERD_BFLA. The post-RoPE bounding-box
-// block index is kept per (engine, bound sequence, Full-Attention layer) and is only built
-// or read when enabled; with HERD_BFLA unset/off nothing is allocated and no path is entered.
-// Tables are never destroyed on purpose (no engine-close hook; freeing GPU buffers from a
-// static destructor after runtime teardown would crash). On a fresh engine open (!e->axes_),
-// alloc_caches resets every slot entry matching that Engine* to defeat address reuse.
+// The opt-in BFLA post-RoPE prototype index is owned per bound sequence and
+// full-attention layer. The engine teardown seam releases its device buffers.
 const herd::bfla::Config& bfla_cfg() {
     static const herd::bfla::Config c = herd::bfla::parse_config_from_env();
     return c;
@@ -197,6 +193,8 @@ struct HachiSlotSet {
     std::vector<herd::hachi::LayerState> layers;
     std::vector<HachiLayerObs> obs;
 };
+
+bool value_q8(const Qwen35*, const Block&);
 std::unordered_map<BflaSlotKey, HachiSlotSet*, BflaSlotHash>& hachi_table() {
     static auto* table = new std::unordered_map<BflaSlotKey, HachiSlotSet*, BflaSlotHash>();
     return *table;
@@ -417,9 +415,19 @@ void hachi_rewind(Qwen35* e, Block& b, size_t il, int64_t pos) {
     auto* set = hachi_find(e);
     if (!set || il >= set->layers.size()) return;
     auto& hs = set->layers[il];
-    if (!hs.sealed) return;
+    auto& obs = set->obs[il];
+    if (pos == 0) obs.clear_meta();
+    else if (pos > 0 && pos < obs.end_pos) {
+        const bool multiaxis = obs.saw_multiaxis;
+        obs.clear_meta();
+        obs.saw_multiaxis = multiaxis;
+    }
+    if (!hs.sealed || pos < 0 || pos >= hs.seal_end) return;
+    // Recorded decode embeds seal geometry, routing and pointers, not just the
+    // sealed flag. A later seal can change any of them even in the same room.
+    if (e->opt_.graphs) e->drop_recordings();
     if (pos == 0) { hs.reset(); return; }
-    if (pos < 0 || pos >= hs.seal_end) return;
+    if (!vmm_engine_enabled(e)) { hs.reset(); return; }
     if (pos > hs.sink) {
         std::fprintf(stderr, "[herd-hachi] fatal: cannot rewind into physically punched EB middle (sink=%d < pos=%lld < seal_end=%lld)\n",
                      hs.sink, static_cast<long long>(pos), static_cast<long long>(hs.seal_end));
@@ -444,7 +452,7 @@ int head_key_turbo(const Qwen35* ce, int il, int n) {
     const int orig = original_head_key(ce, il, n);
     auto* e = const_cast<Qwen35*>(ce);
     auto& b = e->blocks_[size_t(il)];
-    if (b.gdn || !vmm_engine_enabled(e)) return orig;
+    if (b.gdn || e->opt_.batch != 0) return orig;
     if (e->recording_ && !e->direct_) {
         std::fprintf(stderr, "[herd-hachi] fatal: head_key called during graph capture\n");
         std::abort();
@@ -455,8 +463,18 @@ int head_key_turbo(const Qwen35* ce, int il, int n) {
         std::abort();
     }
     hachi_rewind(e, b, size_t(il), pos);
-    auto* set = hachi_find(e, 0);
-    const bool sealed = set && size_t(il) < set->layers.size() && set->layers[size_t(il)].sealed && pos > 0;
+    auto* set = hachi_find(e);
+    const bool sealed = set && set->layers[size_t(il)].sealed;
+    const bool pending = !sealed && set && n < kStageRows && e->kv_ring() == 0 &&
+        !value_q8(e, b) && e->n_kv_ == 2 && pos + n >= hachi_cfg().min_seal_keys;
+    if (orig < 0 || orig > (INT_MAX - 2) / 3) {
+        std::fprintf(stderr, "[herd-hachi] fatal: graph key overflow\n");
+        std::abort();
+    }
+    // Do not replay an existing dense recording on the call that must seal.
+    if (pending && e->opt_.graphs) e->rec_off_ = std::max(e->rec_off_, 1);
+    const int key = orig * 3 + (sealed ? 1 : pending ? 2 : 0);
+    if (!vmm_engine_enabled(e)) return key;
     auto* vset = vmm_find(e, 0);
     if (!vset || size_t(il) >= vset->layers.size()) {
         std::fprintf(stderr, "[herd-hachi] fatal: missing VMM frontier\n");
@@ -472,11 +490,7 @@ int head_key_turbo(const Qwen35* ce, int il, int n) {
     };
     if (needs_map(lp.k_codes) || needs_map(lp.k_scales) || needs_map(lp.v_codes) || needs_map(lp.v_scales))
         vmm_ensure_layer_mapped(e, 0, size_t(il), size_t(pos), map_end, e->st_);
-    if (orig < 0 || orig > (INT_MAX - 1) / 2) {
-        std::fprintf(stderr, "[herd-hachi] fatal: graph key overflow\n");
-        std::abort();
-    }
-    return orig * 2 + (sealed ? 1 : 0);
+    return key;
 }
 
 void* vmm_seq_plane_ptr(Qwen35* e, int seq, size_t layer_idx, int kind, void* fallback) {
@@ -817,7 +831,7 @@ void store_key_rows(const float* input, int8_t* codes, uint16_t* scales, int wid
 }
 
 void attn_store(Qwen35* e, Block& b, int64_t pos, int n) {
-    if (vmm_engine_enabled(e) && !e->recording_)
+    if (hachi_cfg().enabled && !e->recording_)
         hachi_rewind(e, b, size_t(&b - e->blocks_.data()), pos);
     int64_t first;
     const int32_t* axes = e->turns(pos, n, &first);
@@ -825,10 +839,7 @@ void attn_store(Qwen35* e, Block& b, int64_t pos, int n) {
     if (hachi_cfg().enabled && !at) {
         if (auto* set = hachi_find(e)) {
             const size_t il = size_t(&b - e->blocks_.data());
-            if (il < set->obs.size()) {
-                if (pos == 0) set->obs[il].clear_meta();
-                if (axes) set->obs[il].saw_multiaxis = true;
-            }
+            if (il < set->obs.size() && axes) set->obs[il].saw_multiaxis = true;
         }
     }
     e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
@@ -838,7 +849,7 @@ void attn_store(Qwen35* e, Block& b, int64_t pos, int n) {
     const bool q8 = value_q8(e, b);
     if (vmm_engine_enabled(e) && !at && pos >= 0 && n > 0) {
         const size_t layer_idx = size_t(&b - e->blocks_.data());
-        // VMM is used only without graphs; map the rows before their store.
+        // Eager stores map every destination row before writing it.
         const size_t extra = e->opt_.graphs ? size_t(2048) : size_t(0);
         const size_t end_map = std::min(size_t(e->opt_.max_context), size_t(pos + n) + extra);
         vmm_ensure_layer_mapped(e, e->bound(), layer_idx, size_t(pos), end_map, e->st_);
@@ -854,9 +865,8 @@ void attn_store(Qwen35* e, Block& b, int64_t pos, int n) {
     }
     // The V diagnostic decodes Turbo3/Q8 value rows; SAW rows have a different codec.
     if (!is_saw4()) diagnose_values(e, b, pos, n, e->v_, b.v_codes, pos, at, q8);
-    // BFLA V2: maintain outward-rounded FP16 [k_min, k_max] boxes over post-RoPE K before
-    // rotation/quantization. Skipped during HIP Graph recording (at != nullptr), which causes
-    // subsequent prefill checks (idx.indexed < pos + n) to fall back to dense cleanly.
+    // Build prototypes from the original post-RoPE keys. Recorded appends
+    // leave a gap; a subsequent prefill with a stale index takes the dense path.
     if (bfla_cfg().enabled && !at) {
         if (auto* set = bfla_find(e)) {
             const size_t il = size_t(&b - e->blocks_.data());
@@ -869,25 +879,6 @@ void attn_store(Qwen35* e, Block& b, int64_t pos, int n) {
                     herd::bfla::update_index_f32(idx, e->k_, int(pos), n, e->n_kv_, e->head_dim_, e->st_);
                 } else {
                     idx.reset();
-                }
-            }
-        }
-    }
-    // HachiWare (B1/B2 fix): any non-graph store at pos == 0 OR overwriting inside a sealed
-    // prefix [0, seal_end) or cached obs_q range invalidates metadata without freeing buffers.
-    if (hachi_cfg().enabled && !at) {
-        if (auto* set = hachi_find(e)) {
-            const size_t il = size_t(&b - e->blocks_.data());
-            if (il < set->layers.size()) {
-                auto& hs = set->layers[il];
-                if (pos == 0 || (hs.sealed && pos < hs.seal_end)) hs.reset();
-            }
-            if (il < set->obs.size()) {
-                auto& ho = set->obs[il];
-                if (ho.count > 0 && pos > 0 && pos < ho.end_pos) {
-                    const bool saw_multiaxis = ho.saw_multiaxis;
-                    ho.clear_meta();
-                    ho.saw_multiaxis = saw_multiaxis;
                 }
             }
         }
@@ -1149,13 +1140,6 @@ void hachi_record_prefill_obs(Qwen35* e, Block& b, size_t layer_idx, int64_t pos
     ho.count = obs_n;
     ho.start_pos = pos + n - obs_n;
     ho.end_pos = pos + n;
-    // Engine::graph_room() decrements rec_off_ at the start of run() BEFORE record() checks
-    // (rec_off_ > 0), so rec_off_ = 2 skips exactly the first decode step's capture (letting
-    // all 10 layers execute eagerly to seal + VMM hole-punch), then restores full HIP Graph
-    // capture & replay on the very next decode step!
-    if (e->opt_.graphs && (pos + n) >= hachi_cfg().min_seal_keys && e->rec_off_ < 2) {
-        e->rec_off_ = 2;
-    }
 }
 
 // Seal ONCE at the first non-capture decode step where (pos + n) >= min_seal_keys, covering
@@ -1194,6 +1178,8 @@ void hachi_try_seal_decode(Qwen35* e, Block& b, size_t layer_idx, int64_t pos, i
                             obs_q_rot, obs_n, e->n_head_, scale, rope,
                             use_cached ? int(ho->start_pos) : int(actual_pos));
     if (hs.sealed) {
+        // Keep obs_q capacity for the next prefill on this slot; resets invalidate
+        // the cached history, not the backing storage.
         if (bfla_trace())
             std::fprintf(stderr,
                 "[herd-hachi] sealed layer=%zu pos=%lld rK=%d rV=%d eb=%d/%d obs=%d cached=%d scb_h=%d eb_h=%d evK=%g evV=%g eb_mass=%g pre_rope=%d\n",
@@ -1207,22 +1193,27 @@ void hachi_try_seal_decode(Qwen35* e, Block& b, size_t layer_idx, int64_t pos, i
         if (vmm_engine_enabled(e) && herd::hachi::can_safely_punch(hs, e->n_kv_)) {
             if (auto* vset = vmm_find(e, e->bound()); vset && layer_idx < vset->layers.size()) {
                 auto& lp = vset->layers[layer_idx];
-                const size_t punched = lp.punch_hole(0, size_t(hs.seal_end), e->st_);
+                const bool trace = bfla_trace();
+                const size_t seal_end = size_t(hs.seal_end);
+                const size_t punched = lp.punch_hole(0, seal_end, e->st_);
+                const size_t mapped_before_tail = trace ? lp.mapped_bytes() : 0;
                 // Pre-map post-seal decode tail [seal_end, seal_end + tail_pad) for HIP Graph safety.
                 const size_t tail_pad = 4096;
-                const size_t tail_end = std::min(size_t(e->opt_.max_context), size_t(hs.seal_end) + tail_pad);
-                if (size_t(hs.seal_end) < tail_end) {
-                    if (!lp.ensure_mapped(size_t(hs.seal_end), tail_end, e->st_))
+                const size_t tail_end = std::min(size_t(e->opt_.max_context), seal_end + tail_pad);
+                if (seal_end < tail_end) {
+                    if (!lp.ensure_mapped(seal_end, tail_end, e->st_))
                         { std::fprintf(stderr, "turboquant-kv: VmmKvPlane tail pre-map failed\n"); std::abort(); }
                 }
-                const size_t hachi_bytes = hs.allocated_bytes();
-                const long long net_saved =
-                    static_cast<long long>(punched) - static_cast<long long>(hachi_bytes);
-                if (bfla_trace()) {
+                if (trace) {
+                    const size_t mapped_after = lp.mapped_bytes();
+                    const size_t tail_mapped = mapped_after - mapped_before_tail;
+                    const size_t hachi_bytes = hs.allocated_bytes();
+                    const long long net_saved = static_cast<long long>(punched) -
+                        static_cast<long long>(hachi_bytes) - static_cast<long long>(tail_mapped);
                     std::fprintf(stderr,
-                        "[herd-hachi] vmm punch layer=%zu range=[0,%lld) punched=%zuB hachi=%zuB net_saved=%lldB mapped_after=%zuB\n",
-                        layer_idx, static_cast<long long>(hs.seal_end), punched, hachi_bytes,
-                        net_saved, lp.mapped_bytes());
+                        "[herd-hachi] vmm punch layer=%zu range=[0,%zu) punched=%zuB tail=[%zu,%zu) tail_mapped=%zuB hachi=%zuB net_saved=%lldB mapped_after=%zuB\n",
+                        layer_idx, seal_end, punched, seal_end, tail_end, tail_mapped,
+                        hachi_bytes, net_saved, mapped_after);
                 }
             }
         }
@@ -1272,14 +1263,13 @@ void run_attn(Qwen35* e, Block& b, int il, int64_t pos, int n, bool whole) {
                                                 nullptr, 0, e->st_, is_turbo4(), b.v_scales, codec, spans,
                                                 nspans);
         };
-        // BFLA V2: strict streaming-causal zero-copy block sparsity. Gated purely by
-        // ABSOLUTE position cur >= bcfg.min_keys (rounded up to kQueryAlign), so with
-        // protected_tail == 0 every token makes the exact same dense/sparse and span decision
-        // regardless of prompt chunking or any appended suffix.
+        // BFLA plans share one strictly causal query window per absolute alignment
+        // tile; at the start of an engine chunk only its available rows can be read.
+        // A protected prompt suffix always uses dense attention.
         bool sparse_done = false;
         const auto& bcfg = bfla_cfg();
-        const int tail = std::min(n, std::max(bcfg.protected_tail, 0));
-        const int n_sparse = n - tail;
+        const int n_sparse = herd::bfla::sparse_prompt_rows(n, bcfg.protected_tail);
+        const int tail = n - n_sparse;
         const int64_t sparse_end = pos + n_sparse;
         const int64_t align = herd::bfla::kQueryAlign;
         const int64_t min_keys = std::max<int64_t>(bcfg.min_keys, 0);
@@ -1381,9 +1371,8 @@ void run_attn(Qwen35* e, Block& b, int il, int64_t pos, int n, bool whole) {
             herd::saw4::rotate_query_h128(e->q_, e->n_head_ * e->head_dim_, n, e->st_);
         else if (is_turbo4())
             herd::turbo4::rotate_query(e->q_, e->n_head_ * e->head_dim_, n, e->st_);
-        // HachiWare: seal ONCE at the true prompt-end boundary (seal_end = pos) using the
-        // cached prefill-end rotated obs_q (or rotated e->q_ fallback), then immediately
-        // attend via sealed SCB/EB + exact sink/tail merged online softmax.
+        // Seal after storing the final prompt row, then attend over the self-contained
+        // prefix and any live tail.
         bool hachi_done = false;
         if (hachi_cfg().enabled && !q8 && e->kv_ring() == 0) {
             hachi_try_seal_decode(e, b, layer_idx, pos, n, scale);
@@ -1577,8 +1566,7 @@ int register_seams() {
         (void)herd::add_for("turboquant-kv", entries[i].name, target, entries[i].replacement, origin, nullptr);
     }
     int count = int(std::size(entries));
-    // copy_seq is not part of the core seam set: it is only useful to keep the BFLA index
-    // honest, so it installs solely when BFLA is on (the off path keeps exactly 11 seams).
+    // Both optional features need sequence-copy and engine teardown tracking.
     if (bfla_cfg().enabled || hachi_cfg().enabled) {
         void* target = herd::resolve("_ZN6strata4poly6Engine8copy_seqEii");
         if (!target) {
@@ -1598,6 +1586,8 @@ int register_seams() {
         (void)herd::add_for("turboquant-kv", "turboquant-kv.head_key", head_key,
                             herd::raw(&head_key_turbo), reinterpret_cast<void**>(&original_head_key), nullptr);
         ++count;
+    }
+    if (bfla_cfg().enabled || hachi_cfg().enabled) {
         void* dtor = herd::resolve("_ZN6strata4poly6Qwen35D1Ev");
         if (!dtor) dtor = herd::resolve("_ZN6strata4poly6Qwen35D2Ev");
         if (!dtor) {
@@ -1633,5 +1623,5 @@ void preflight() { std::fprintf(stderr, "turboquant-kv requires a HIP build of s
 int register_seams() { return 0; }
 }
 #endif
-HERD_MODULE(turboquant_kv, "turboquant-kv", "Q8 key and Turbo3 value Qwen35 KV cache", nullptr, false,
+HERD_MODULE(turboquant_kv, "turboquant-kv", "Compressed Qwen35 KV cache and long-context attention on HIP", nullptr, false,
             preflight, register_seams, nullptr)

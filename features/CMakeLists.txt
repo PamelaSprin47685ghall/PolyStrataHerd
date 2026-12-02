@@ -27,11 +27,14 @@ if(STRATA_ENABLE_HIP AND TARGET strata-poly AND TARGET dobby_static)
     add_subdirectory(hachiware/private)
 endif()
 
+# Probes are diagnostics: declare them before the feature set is finalized so a
+# probe that ever declares a feature (or adds an enabled target) is part of the
+# validated graph rather than silently arriving after it.
+add_subdirectory(probes)
+
 if(COMMAND herd_finalize_features)
     herd_finalize_features()
 endif()
 if(COMMAND herd_print_feature_manifest)
     herd_print_feature_manifest()
 endif()
-
-add_subdirectory(probes)

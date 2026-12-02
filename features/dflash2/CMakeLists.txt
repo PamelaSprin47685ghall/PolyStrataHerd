@@ -250,8 +250,8 @@ if(HERD_BUILD_TESTS)
         "${DFLASH2_DIR}/taps/include")
     target_link_libraries(herd-dflash2-ring-drain-test PRIVATE herd_dflash2_taps hip::host)
     add_test(NAME herd.dflash2_ring_drain COMMAND herd-dflash2-ring-drain-test)
-    set_tests_properties(herd.dflash2_ring_drain PROPERTIES SKIP_RETURN_CODE 77
-        ENVIRONMENT "LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib")
+    set_tests_properties(herd.dflash2_ring_drain PROPERTIES LABELS gpu RESOURCE_LOCK gpu
+        SKIP_RETURN_CODE 77 ENVIRONMENT "LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib")
 endif()
 
 # Explicit diagnostic adapters only: neither installs a seam or changes the
@@ -384,8 +384,8 @@ if(HERD_BUILD_TESTS)
     target_link_libraries(herd-dflash2-taps-test PRIVATE
         herd_dflash2_graph_window_device herd_dflash2_taps hip::host)
     add_test(NAME herd.dflash2_taps COMMAND herd-dflash2-taps-test)
-    set_tests_properties(herd.dflash2_taps PROPERTIES SKIP_RETURN_CODE 77
-        ENVIRONMENT "LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib")
+    set_tests_properties(herd.dflash2_taps PROPERTIES LABELS gpu RESOURCE_LOCK gpu
+        SKIP_RETURN_CODE 77 ENVIRONMENT "LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib")
 endif()
 
 # The two halves the drafter borrows from the target, owned in one place so the
@@ -749,6 +749,6 @@ if(HERD_BUILD_TESTS)
         set_source_files_properties("${DFLASH2_DIR}/${source}" PROPERTIES LANGUAGE HIP)
     endforeach()
     foreach(name attention_gpu conv_gpu elementwise projection)
-        set_tests_properties(herd.dflash2_${name} PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+        set_tests_properties(herd.dflash2_${name} PROPERTIES LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77)
     endforeach()
 endif()

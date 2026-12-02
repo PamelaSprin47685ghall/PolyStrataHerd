@@ -6,11 +6,9 @@
 
 namespace herd::vmm {
 
-// Pure C++ handle to a contiguous GPU virtual address reservation backed by
-// independently mapped physical chunks (default 64 KiB on 4 KiB-granularity
-// ROCm devices). Keeps exact linear row arithmetic `base + row * row_bytes`
-// while allowing interior row ranges to be physically unmapped and returned to
-// the GPU driver via hole-punching, and cleanly remapped on reuse.
+// Contiguous GPU VA backed by independently mapped chunks using the device's
+// recommended allocation granularity (2 MiB on RX 6800). Row offsets are exact
+// bytes: rows may straddle chunks and only wholly dead chunks can be punched.
 class VmmKvPlane {
 public:
     VmmKvPlane() = default;
@@ -37,7 +35,8 @@ public:
 
     // Unmap and release all chunks STRICTLY contained inside [first_row, end_row).
     // Boundary chunks partially shared with live rows outside [first_row, end_row)
-    // are never touched. Returns physical bytes freed in this call.
+    // are never touched. Reservation padding past max_rows() is not live.
+    // Returns physical bytes freed in this call.
     //
     // `already_synced` defaults to false: `stream` is synchronized first, unless
     // the caller already quiesced every prior use of these rows on it. Passing
@@ -101,8 +100,8 @@ private:
     std::vector<std::uint64_t> handles_;
 };
 
-// Returns true iff `device` supports HIP Virtual Memory Management and writes
-// the minimum allocation granularity (when `out_min_granularity` is non-null).
+// Returns true iff `device` supports HIP VMM. The legacy output parameter
+// receives the recommended allocation granularity (minimum only as fallback).
 bool query_vmm_support(int device = 0, std::size_t* out_min_granularity = nullptr) noexcept;
 
 }  // namespace herd::vmm

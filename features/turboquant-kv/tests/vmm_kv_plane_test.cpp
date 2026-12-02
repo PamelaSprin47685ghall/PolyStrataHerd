@@ -85,6 +85,83 @@ void verify_gpu_rows_zero(const herd::vmm::VmmKvPlane& plane, std::size_t first_
     }
 }
 
+void test_codec_planes(std::size_t chunk, void* stage, hipStream_t stream) {
+    // Code planes and separate scale planes at the engine's two-KV-head width.
+    const struct { const char* name; std::size_t strides[4]; } codecs[] = {
+        {"SAW4", {256, 8, 256, 8}},
+        {"Turbo4K3V", {264, 0, 200, 0}},
+        {"Turbo3V", {512, 32, 200, 0}},
+    };
+    constexpr std::uint32_t salt = 0x7d36be21u;
+    const auto close_vram = [](std::size_t a, std::size_t b) {
+        return (a < b ? b - a : a - b) <= (256u << 10);
+    };
+    for (const auto& codec : codecs) {
+        for (const std::size_t n : {16384u, 65536u, 262144u}) {
+            std::size_t interior = 0, full = 0;
+            for (const auto stride : codec.strides) {
+                if (!stride) continue;
+                const auto before = query_free_vram();
+                herd::vmm::VmmKvPlane plane;
+                require(plane.reserve(n, stride), "reserve codec plane");
+                require(plane.ensure_mapped(0, n, stream), "map codec plane");
+                std::vector<std::uint8_t> survivor, boundary;
+                fill_host_rows(survivor, 0, 1, stride, salt);
+                check_hip(hipMemcpyAsync(plane.data(), survivor.data(), stride,
+                                         hipMemcpyHostToDevice, stream), "write survivor");
+                const std::size_t first_row = 1, end_row = n - 1;
+                const std::size_t first_byte = chunk;
+                const std::size_t end_byte = ((end_row * stride) / chunk) * chunk;
+                const std::size_t expected = end_byte > first_byte ? end_byte - first_byte : 0;
+                auto* data = static_cast<std::uint8_t*>(plane.data());
+                if (expected) {
+                    check_hip(hipMemsetAsync(data + first_byte, 0x5a, expected, stream), "dirty hole");
+                    const auto crossing = first_byte / stride;
+                    fill_host_rows(boundary, crossing, 1, stride, salt);
+                    check_hip(hipMemcpyAsync(data + crossing * stride, boundary.data(), stride,
+                                             hipMemcpyHostToDevice, stream), "write straddling row");
+                }
+                check_hip(hipStreamSynchronize(stream), "retire codec writes");
+                const auto before_punch = query_free_vram();
+                require(plane.punch_hole(first_row, end_row, stream) == expected, "exact interior bytes");
+                require(plane.mapped_bytes() == plane.reserved_bytes() - expected,
+                        "only complete interior chunks became unmapped");
+                require(close_vram(query_free_vram(), before_punch + expected), "physical interior bytes");
+                interior += expected;
+                if (expected) {
+                    const auto crossing = first_byte / stride;
+                    require(plane.mapped_end_row_from(0) == crossing, "byte-exact frontier");
+                    require(!plane.is_range_mapped(crossing, crossing + 1), "partially mapped row not live");
+                    require(plane.ensure_mapped(crossing, crossing + 1, stream), "remap straddling row");
+                    std::vector<std::uint8_t> got(stride);
+                    check_hip(hipMemcpyAsync(got.data(), data + crossing * stride, stride,
+                                             hipMemcpyDeviceToHost, stream), "read straddling row");
+                    check_hip(hipStreamSynchronize(stream), "sync remapped byte check");
+                    for (std::size_t i = 0; i < stride; ++i)
+                        require(got[i] == (crossing * stride + i < first_byte ? boundary[i] : 0),
+                                "live side retained, newly mapped side cleared");
+                }
+                verify_gpu_rows(plane, 0, 1, salt, stage, stream, "codec sink survives");
+                require(plane.ensure_mapped(0, n, stream), "restore whole plane");
+                const auto rounded = plane.reserved_bytes();
+                const auto before_full = query_free_vram();
+                require(plane.punch_hole(0, n, stream) == rounded, "full punch includes dead padding");
+                require(plane.mapped_bytes() == 0, "full punch leaves no live chunk");
+                require(close_vram(query_free_vram(), before_full + rounded), "physical full punch bytes");
+                full += rounded;
+                require(plane.ensure_mapped(n - 1, n, stream), "remap terminal row");
+                const auto terminal_chunks = (n * stride - 1) / chunk - ((n - 1) * stride) / chunk + 1;
+                require(plane.mapped_bytes() == terminal_chunks * chunk,
+                        "terminal remap restores only chunks intersecting the terminal row");
+                verify_gpu_rows_zero(plane, n - 1, 1, stage, stream, "terminal row cleared");
+                plane.release();
+                require(close_vram(query_free_vram(), before), "codec remap must not leak");
+            }
+            std::printf("%s N=%zu: interior=%zu B full=%zu B\n", codec.name, n, interior, full);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -297,6 +374,7 @@ int main() {
                                 static_cast<std::ptrdiff_t>(free_after_release);
     std::printf("INFO: post-release free delta vs baseline=%td B\n", leak);
     require(leak <= static_cast<std::ptrdiff_t>(256u << 10), "release must return all physical VRAM (zero leak)");
+    test_codec_planes(gran_min, d_stage, stream);
 
     check_hip(hipFree(d_stage), "hipFree d_stage");
     check_hip(hipStreamDestroy(stream), "hipStreamDestroy");

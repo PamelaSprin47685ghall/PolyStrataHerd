@@ -61,5 +61,12 @@ class Sidecar(unittest.TestCase):
 
 
 if __name__=="__main__":
+    # The exporter is a separate C++ executable and the default build preset
+    # builds the product only, so its absence is a skip: this file measures the
+    # sidecar against a verified V1 log and has nothing to say without it.
+    # EXIT 77 is CTest's SKIP_RETURN_CODE for this test.
     EXE=sys.argv.pop(1)
+    if not Path(EXE).is_file():
+        print(f"herd: q400 heads v2 roundtrip skipped; helper not built: {EXE}", file=sys.stderr)
+        raise SystemExit(77)
     unittest.main()

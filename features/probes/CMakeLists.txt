@@ -1,10 +1,12 @@
 # Diagnostic probes are never shipped and never link a product. The directory
 # exists so the CET discipline check has a target to inspect, and so a future
 # probe lands beside the features it explains instead of inside them.
+#
+# One switch: HERD_BUILD_PROBE, declared in the root CMakeLists.txt. This
+# directory used to carry a second, separate option, so -DHERD_BUILD_PROBE=OFF
+# still built it and turning the second one on did nothing for herd-probe.
 
-option(HERD_BUILD_PROBES "Build diagnostic probes (never shipped)" OFF)
-
-if(NOT HERD_BUILD_PROBES)
+if(NOT HERD_BUILD_PROBE)
     return()
 endif()
 

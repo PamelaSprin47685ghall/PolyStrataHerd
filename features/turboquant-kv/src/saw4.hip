@@ -103,7 +103,7 @@ __device__ __forceinline__ int quantize_s4(float y, float stored_scale) {
 // 1 rms-anchored; argmin over all four, so the rms candidate can never regress MSE).
 __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_scale, int lane) {
     __shared__ float v[kSawGroupDim];
-    __shared__ float y_buf[kSawGroupDim];
+    __shared__ uint16_t cand_bits[kNumCandidates];
     __shared__ uint8_t s_q[kSawGroupDim];
     __shared__ uint16_t s_scale_bits;
     __shared__ int s_bad;
@@ -115,14 +115,13 @@ __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_
     if (!isfinite(raw)) atomicOr(&s_bad, 1);
     __syncthreads();
 
+    float y = 0.0f;
     if (s_bad == 0) {
         hadamard128(v, lane);
-        const float y = v[lane] * (kInvSqrt128 * static_cast<float>(kSign2[lane]));
-        y_buf[lane] = y;
+        y = v[lane] * (kInvSqrt128 * static_cast<float>(kSign2[lane]));
         if (!isfinite(y)) atomicOr(&s_bad, 1);
     }
     __syncthreads();
-
     // Non-finite input anywhere in the half-head (raw or post-WHT) fails closed:
     // store FP16 +Inf sentinel scale 0x7c00 and all-zero codes for this half-head.
     if (s_bad != 0) {
@@ -145,7 +144,7 @@ __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_
     __shared__ double s_tree[kSawGroupDim];
     __shared__ double s_err[kNumCandidates][kSawGroupDim];
 
-    v[lane] = fabsf(y_buf[lane]);
+    v[lane] = fabsf(y);
     __syncthreads();
     for (int s = kSawGroupDim >> 1; s > 0; s >>= 1) {
         if (lane < s) v[lane] = fmaxf(v[lane], v[lane + s]);
@@ -155,7 +154,7 @@ __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_
 
     uint16_t best_bits = 0x3c00u;  // all-zero half-head -> scale 1.0, all codes 0
     if (peak != 0.0f) {
-        const double dy = static_cast<double>(y_buf[lane]);
+        const double dy = static_cast<double>(y);
         s_tree[lane] = dy * dy;
         __syncthreads();
         for (int s = kSawGroupDim >> 1; s > 0; s >>= 1) {
@@ -164,16 +163,17 @@ __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_
         }
         const double rms = sqrt(s_tree[0] / static_cast<double>(kSawGroupDim));
 
-        uint16_t cand_bits[kNumCandidates];
-        float cand_stored[kNumCandidates];
-        for (int c = 0; c < kPeakCandidates; ++c) {
-            cand_bits[c] = scale_to_f16_bits((static_cast<double>(peak) * kCandMult[c]) / 7.0);
-        }
-        cand_bits[kPeakCandidates] = scale_to_f16_bits(kRmsStepMult * rms);
+        // Every lane scores the same candidates. Convert each scale to the
+        // exact binary16 format once, rather than doing 128 identical FP64
+        // exponent and rounding calculations per candidate.
+        if (lane < kPeakCandidates)
+            cand_bits[lane] = scale_to_f16_bits((static_cast<double>(peak) * kCandMult[lane]) / 7.0);
+        if (lane == kPeakCandidates) cand_bits[lane] = scale_to_f16_bits(kRmsStepMult * rms);
+        __syncthreads();
         for (int c = 0; c < kNumCandidates; ++c) {
-            cand_stored[c] = __half2float(__ushort_as_half(cand_bits[c]));
-            const int qi = quantize_s4(y_buf[lane], cand_stored[c]);
-            const double d = dy - static_cast<double>(qi) * static_cast<double>(cand_stored[c]);
+            const float stored = __half2float(__ushort_as_half(cand_bits[c]));
+            const int qi = quantize_s4(y, stored);
+            const double d = dy - static_cast<double>(qi) * static_cast<double>(stored);
             s_err[c][lane] = d * d;
         }
         __syncthreads();
@@ -183,12 +183,14 @@ __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_
             }
             __syncthreads();
         }
-        best_bits = cand_bits[0];
-        double best_err = s_err[0][0];
-        for (int c = 1; c < kNumCandidates; ++c) {
-            if (s_err[c][0] < best_err) {
-                best_err = s_err[c][0];
-                best_bits = cand_bits[c];
+        if (lane == 0) {
+            best_bits = cand_bits[0];
+            double best_err = s_err[0][0];
+            for (int c = 1; c < kNumCandidates; ++c) {
+                if (s_err[c][0] < best_err) {
+                    best_err = s_err[c][0];
+                    best_bits = cand_bits[c];
+                }
             }
         }
     }
@@ -199,7 +201,7 @@ __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_
     __syncthreads();
 
     const float stored = __half2float(__ushort_as_half(s_scale_bits));
-    const int q = quantize_s4(y_buf[lane], stored);
+    const int q = quantize_s4(y, stored);
     // q is strictly in [-7, 7]; nibble 0x8 (-8) can never be emitted.
     s_q[lane] = static_cast<uint8_t>(static_cast<unsigned>(q) & 0xFu);
     __syncthreads();

@@ -16,6 +16,7 @@
 
 #include "../include/attention_gpu.hpp"
 #include "../include/turbo3_gpu.hpp"
+#include "../include/turbo4_gpu.hpp"
 #include "../include/saw4_gpu.hpp"
 #include "turbo3_reference.hpp"
 
@@ -568,11 +569,11 @@ void check_prefill_spans(int rows, int64_t pos) {
         }
 }
 
-void check_prefill_spans_saw(int rows, int64_t pos) {
+void check_prefill_disjoint(int rows, int64_t pos, bool turbo4 = false) {
     constexpr int heads = 16, kv_heads = 2;
     const int capacity = int(pos) + rows + 8;
     SawLayer L;
-    build_saw_layer(L, capacity, heads, kv_heads, unsigned(rows * 59 + pos * 19));
+    if (!turbo4) build_saw_layer(L, capacity, heads, kv_heads, unsigned(rows * 59 + pos * 19));
     const float scale = 1.0f / std::sqrt(float(kDim));
     const size_t nq = size_t(rows) * heads * kDim;
     std::mt19937 rng(0x5b3u + unsigned(rows));
@@ -581,45 +582,85 @@ void check_prefill_spans_saw(int rows, int64_t pos) {
     for (float &x : q) x = normal(rng);
 
     Device<float> dq(nq), dout(nq + 2 * size_t(kGuard)), dscore(kScoreFloats);
-    Device<uint8_t> dkc(L.k_codes.size()), dvc(L.v_codes.size());
-    Device<uint16_t> dks(L.k_scales.size()), dvs(L.v_scales.size());
+    const int width = kv_heads * kDim;
+    const size_t k_bytes = turbo4 ? size_t(capacity) * (width / 128) * 66 : L.k_codes.size();
+    const size_t v_bytes = turbo4 ? size_t(capacity) * (width / 128) * 50 : L.v_codes.size();
+    Device<uint8_t> dkc(k_bytes), dvc(v_bytes);
+    Device<uint16_t> dks(std::max<size_t>(1, L.k_scales.size())), dvs(std::max<size_t>(1, L.v_scales.size()));
     upload(dq.p, q.data(), nq * sizeof(float));
-    upload(dkc.p, L.k_codes.data(), L.k_codes.size());
-    upload(dvc.p, L.v_codes.data(), L.v_codes.size());
-    upload(dks.p, L.k_scales.data(), L.k_scales.size() * sizeof(uint16_t));
-    upload(dvs.p, L.v_scales.data(), L.v_scales.size() * sizeof(uint16_t));
+    if (turbo4) {
+        const size_t values = size_t(capacity) * width;
+        std::vector<float> input(values), decoded(values);
+        Device<float> src(values), recon(values);
+        for (auto& x : input) x = normal(rng);
+        upload(src.p, input.data(), values * sizeof(float));
+        herd::turbo4::store_key(src.p, dkc.p, width, 0, capacity, nullptr, nullptr);
+        herd::turbo4::gather(dkc.p, recon.p, width, 0, capacity, nullptr);
+        download(decoded.data(), recon.p, values * sizeof(float));
+        L.k_dec.assign(decoded.begin(), decoded.end());
+        for (auto& x : input) x = normal(rng);
+        upload(src.p, input.data(), values * sizeof(float));
+        herd::turbo3::store(src.p, dvc.p, width, 0, capacity, nullptr, 0, nullptr);
+        herd::turbo3::gather(dvc.p, recon.p, width, 0, capacity, nullptr);
+        download(decoded.data(), recon.p, values * sizeof(float));
+        L.v_dec.assign(decoded.begin(), decoded.end());
+    } else {
+        upload(dkc.p, L.k_codes.data(), k_bytes);
+        upload(dvc.p, L.v_codes.data(), v_bytes);
+        upload(dks.p, L.k_scales.data(), L.k_scales.size() * sizeof(uint16_t));
+        upload(dvs.p, L.v_scales.data(), L.v_scales.size() * sizeof(uint16_t));
+    }
 
     fill(dout, nq + 2 * size_t(kGuard), kGuardValue);
-    herd::turbo3::attend_prefill_turbo3(
-        dq.p, reinterpret_cast<const int8_t *>(dkc.p), dks.p, dvc.p, dout.p + kGuard, kDim,
-        heads, kv_heads, pos, rows, /*whole=*/false, scale, 0, 0, false, nullptr, dscore.p,
-        kScoreFloats, nullptr, 0, nullptr, /*k_turbo4=*/false, dvs.p,
-        herd::turbo3::KvCodec::kSaw4K4V);
-    hip_check(hipDeviceSynchronize(), "saw span dense sync");
-    std::vector<float> dense(nq);
-    download(dense.data(), dout.p + kGuard, nq * sizeof(float));
-
+    // Include a missing middle range and a second hole that crosses the
+    // causal boundary of early query rows. Retained positions are not their
+    // packed offsets, even for the short, unaligned last GEMM tile.
     const int n_keys = int(pos) + rows;
-    std::vector<herd::turbo3::KeySpan> spans;
     const int third = n_keys / 3;
-    if (third > 0) spans.push_back({0, third});
-    if (n_keys - third > 0) spans.push_back({third, n_keys - third});
+    const int later = n_keys - 13;
+    std::vector<herd::turbo3::KeySpan> spans;
+    if (turbo4) {
+        // More than one launch descriptor, with an odd-length final tile.
+        for (int k = 0; k < later; k += 2) spans.push_back({k, 1});
+        spans.push_back({later, 13});
+    } else {
+        spans = {{0, third}, {third + 7, later - third - 11}, {later, 13}};
+    }
 
-    fill(dout, nq + 2 * size_t(kGuard), kGuardValue);
     herd::turbo3::attend_prefill_turbo3(
-        dq.p, reinterpret_cast<const int8_t *>(dkc.p), dks.p, dvc.p, dout.p + kGuard, kDim,
-        heads, kv_heads, pos, rows, /*whole=*/false, scale, 0, 0, false, nullptr, dscore.p,
-        kScoreFloats, nullptr, 0, nullptr, /*k_turbo4=*/false, dvs.p,
-        herd::turbo3::KvCodec::kSaw4K4V, spans.data(), int(spans.size()));
-    hip_check(hipDeviceSynchronize(), "saw span covered sync");
-    std::vector<float> got(nq);
-    download(got.data(), dout.p + kGuard, nq * sizeof(float));
-    for (size_t i = 0; i < nq; ++i)
-        if (!close_enough(double(got[i]), double(dense[i]), 1e-5)) {
-            std::fprintf(stderr, "saw span parity: index %zu got %.9g dense %.9g\n", i,
-                         double(got[i]), double(dense[i]));
-            std::exit(1);
-        }
+        dq.p, reinterpret_cast<const int8_t *>(dkc.p), turbo4 ? nullptr : dks.p,
+        dvc.p, dout.p + kGuard, kDim, heads, kv_heads, pos, rows, /*whole=*/false,
+        scale, 0, 0, false, nullptr, dscore.p, kScoreFloats, nullptr, 0, nullptr,
+        /*k_turbo4=*/false, turbo4 ? nullptr : dvs.p,
+        turbo4 ? herd::turbo3::KvCodec::kTurbo4K3V : herd::turbo3::KvCodec::kSaw4K4V,
+        spans.data(), int(spans.size()));
+    hip_check(hipDeviceSynchronize(), "disjoint span sync");
+    std::vector<float> got(nq + 2 * size_t(kGuard));
+    download(got.data(), dout.p, got.size() * sizeof(float));
+    check_guards("disjoint prefill spans", got, nq);
+
+    // Pack the *decoded* rows for the independent CPU oracle, preserving
+    // each query's original absolute causal cutoff.
+    SawLayer packed;
+    packed.kv_heads = kv_heads;
+    for (const auto& span : spans) {
+        const size_t a = size_t(span.k0) * width;
+        const size_t b = size_t(span.k0 + span.m) * width;
+        packed.k_dec.insert(packed.k_dec.end(), L.k_dec.begin() + a, L.k_dec.begin() + b);
+        packed.v_dec.insert(packed.v_dec.end(), L.v_dec.begin() + a, L.v_dec.begin() + b);
+        packed.capacity += span.m;
+    }
+    const size_t q_stride = size_t(heads) * kDim;
+    std::vector<double> want;
+    for (int t = 0; t < rows; ++t) {
+        int visible = 0;
+        for (const auto& span : spans)
+            visible += std::clamp(int(pos) + t + 1 - span.k0, 0, span.m);
+        oracle_saw(packed, q.data() + t * q_stride, heads, kv_heads, visible, 0, scale, want);
+        for (size_t d = 0; d < q_stride; ++d)
+            require(close_enough(got[kGuard + t * q_stride + d], want[d], kTolerance),
+                    "disjoint prefill must use physical rows and honor causality");
+    }
 }
 
 // ------------------------------------------------------------- (b) sequences
@@ -938,10 +979,7 @@ void check_seqs_saw(int count, const std::vector<int> &keys, const std::vector<i
 }  // namespace
 
 int main() {
-    // SAW-K4V4 v2 attention cases run unconditionally: the SAW attention branches in
-    // attention_overhaul.hip are part of this milestone, so a regression here is caught by
-    // the default ctest. check_prefill_saw/check_split_k_saw/check_prefill_spans_saw cover
-    // the dense/rotated/split/KeySpan paths; check_seqs_saw covers the multi-sequence launch.
+    // Cover dense and packed-span prefill, split decode, and batched decode.
     check_prefill_saw(32, 0, false, 0);
     check_prefill_saw(130, 257, false, 0);
     check_prefill_saw(513, 0, false, 0);
@@ -953,8 +991,9 @@ int main() {
     check_split_k_saw(8193);
     check_prefill_spans(513, 0);
     check_prefill_spans(130, 257);
-    check_prefill_spans_saw(513, 0);
-    check_prefill_spans_saw(130, 257);
+    check_prefill_disjoint(513, 0);
+    check_prefill_disjoint(130, 257);
+    check_prefill_disjoint(19, 301, true);
     check_seqs_saw(2, {17, 613}, {1, 1});
     check_seqs_saw(4, {17, 33, 129, 613}, {2, 1, 1, 2});
 

@@ -101,19 +101,14 @@ struct Turbo3Seqs {
 // keys below pos + (whole ? rows : t + 1), clipped to the window when window is
 // positive; ring wraps key positions modulo ring as attend_batch does.
 //
-// use_blas false accumulates in FP32 through the header-only gemm_q8 shape and
-// needs no work buffer. use_blas true takes the half GEMM backend and stages
-// rows in work, whose work_halves halves split into the K half and the V half
-// (2048 rows of width values each is the upstream size). score carries the
-// upstream split of score_floats floats: two thirds of the cells for scores,
-// one third for the FP16 weights, plus the grouped-query area. blas is the
-// opaque handle attend_batch takes and may be null with either backend: a null
-// handle means "create and keep one here", so a caller never has to own the
-// engine's handle to ask for the half backend.
+// Compressed K/V are read directly by the FP32 GEMMs. Score and weight tiles
+// share the caller's score buffer with the query and output workspace. The
+// legacy use_blas, blas and work arguments do not select a separate backend.
 //
-// When spans is non-null and num_spans > 0, only the key ranges [lo0 + span.k0,
-// lo0 + span.k0 + span.m) are evaluated (sub-chunked to scratch capacity), with
-// ring == 0 required. When spans is null or num_spans == 0, the dense full loop runs.
+// Nonempty spans must be sorted, disjoint, and used with ring == 0. For each
+// query chunk they select ranges relative to its first visible key (absolute
+// positions when window == 0); the per-query causal mask still applies. A
+// chunk with no intersecting ranges falls back to dense attention.
 void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                            const uint16_t* k_scales, const uint8_t* v_blocks,
                            float* output, int dim, int heads, int kv_heads,

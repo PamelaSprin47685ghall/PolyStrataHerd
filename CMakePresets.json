@@ -34,6 +34,13 @@
       "name": "wip-sage",
       "configurePreset": "wip-sage",
       "targets": ["strata-poly"]
+    },
+    {
+      "name": "wip-sage-tests",
+      "displayName": "PolyStrataHerd Sage / full test graph",
+      "description": "Opt-in: builds every test target the wip-sage configuration declares, including the Python witnesses' helper executables. The canonical preset builds the product only.",
+      "configurePreset": "wip-sage",
+      "targets": ["all"]
     }
   ]
 }

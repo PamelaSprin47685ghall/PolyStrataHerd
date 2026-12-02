@@ -49,7 +49,6 @@ find_package(Threads REQUIRED)
 option(HERD_BUILD_UPSTREAM "Configure the pinned upstream engine" ON)
 option(HERD_BUILD_TESTS "Build herd unit and contract tests" ON)
 option(HERD_BUILD_PROBE "Build herd-probe, the seam smoke test" ON)
-option(HERD_BUILD_MODULES "Build the self-developed libraries and drivers" OFF)
 option(HERD_SEAMS_WERROR "Treat feature-module warnings as errors" OFF)
 option(HERD_ATTACH_SEAMS "Attach enabled feature modules to product binaries" ON)
 

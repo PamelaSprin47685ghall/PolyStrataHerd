@@ -96,6 +96,32 @@ __device__ __forceinline__ float block_sum_128(float v, float* part) {
     __syncthreads();
     return ans;
 }
+// Reduce the key and query products together, sharing the cross-wave barriers.
+__device__ __forceinline__ void block_sum_pair_128(float& a, float& b, float* part_a, float* part_b) {
+    const int lane = threadIdx.x & (warpSize - 1);
+    const int warp = threadIdx.x / warpSize;
+    const int nwarps = kHeadDim / warpSize;
+    for (int off = warpSize >> 1; off > 0; off >>= 1) {
+        a += __shfl_xor(a, off, warpSize);
+        b += __shfl_xor(b, off, warpSize);
+    }
+    if (lane == 0) { part_a[warp] = a; part_b[warp] = b; }
+    __syncthreads();
+    if (warp == 0) {
+        float x = lane < nwarps ? part_a[lane] : 0.0f;
+        float y = lane < nwarps ? part_b[lane] : 0.0f;
+        for (int off = warpSize >> 1; off > 0; off >>= 1) {
+            x += __shfl_xor(x, off, warpSize);
+            y += __shfl_xor(y, off, warpSize);
+        }
+        if (lane == 0) { part_a[0] = x; part_b[0] = y; }
+    }
+    __syncthreads();
+    a = part_a[0];
+    b = part_b[0];
+    __syncthreads();
+}
+
 
 __device__ __forceinline__ int block_any_128(int flag, int* s_flag) {
     if (threadIdx.x == 0) *s_flag = 0;
@@ -399,7 +425,7 @@ __device__ __forceinline__ void upgrade_fp32_head_to_compact(const float* __rest
         } else {
             const float sc = (gmax[g] > 0.0f) ? (gmax[g] / 127.0f) : 1.0f;
             gbits[g] = dev_bits_half(sc);
-            if (!(dev_half_bits(gbits[g]) > 0.0f)) gbits[g] = dev_bits_half(1.0f);
+            if (gbits[g] == 0u) gbits[g] = 1u;  // Smallest positive FP16 subnormal.
             const float stored = dev_half_bits(gbits[g]);
             ginv[g] = (stored == 0.0f) ? 0.0f : (1.0f / stored);
         }
@@ -631,7 +657,7 @@ __device__ __forceinline__ bool commit_window_head_inplace(PackedHead* ph, std::
         } else {
             const float sc = (gmax[g] > 0.0f) ? (gmax[g] / 127.0f) : 1.0f;
             gbits[g] = dev_bits_half(sc);
-            if (!(dev_half_bits(gbits[g]) > 0.0f)) gbits[g] = dev_bits_half(1.0f);
+            if (gbits[g] == 0u) gbits[g] = 1u;  // Preserve representable tiny residuals.
             const float stored = dev_half_bits(gbits[g]);
             ginv[g] = (stored == 0.0f) ? 0.0f : (1.0f / stored);
         }
@@ -696,6 +722,7 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
     __shared__ float s_cv_k[kMaxRank];
     __shared__ float s_cv_q[kMaxRank];
     __shared__ float s_part[4];
+    __shared__ float s_part_q[4];
     __shared__ int s_flag;
     __shared__ float s_maxnorm;
     __shared__ int s_argrow;
@@ -752,16 +779,18 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
         compute_suffix_decays(ph, m, s_p);
 
         for (std::uint32_t r = 0; r < active_rank; ++r) {
-            const float dk = block_sum_128(ph->comp_v[r][tid] * s_kn[tid], s_part);
-            const float dq = block_sum_128(ph->comp_v[r][tid] * s_qn[tid], s_part);
+            float dk = ph->comp_v[r][tid] * s_kn[tid];
+            float dq = ph->comp_v[r][tid] * s_qn[tid];
+            block_sum_pair_128(dk, dq, s_part, s_part_q);
             if (tid == 0) {
                 s_cv_k[r] = dk;
                 s_cv_q[r] = dq;
             }
         }
         for (std::uint32_t t = 0; t < m; ++t) {
-            const float dk = block_sum_128(ph->journal[t].k[tid] * s_kn[tid], s_part);
-            const float dq = block_sum_128(ph->journal[t].k[tid] * s_qn[tid], s_part);
+            float dk = ph->journal[t].k[tid] * s_kn[tid];
+            float dq = ph->journal[t].k[tid] * s_qn[tid];
+            block_sum_pair_128(dk, dq, s_part, s_part_q);
             if (tid == 0) {
                 s_jdot_k[t] = dk;
                 s_jdot_q[t] = dq;

@@ -135,6 +135,8 @@ void test_reconstruct_and_gather() {
         close(rows.keys[i], expected[0]);
         close(rows.keys[i + 1], expected[1]);
         close(rows.values[i], v.elements[4 * i + 2]);
+        close(std::hypot(rows.keys[i], rows.keys[i + 1]),
+              std::hypot(k.elements[4 * i + 2], k.elements[4 * i + 3]));
         close(rows.values[i + 1], v.elements[4 * i + 3]);
     }
     reject([&] { (void)reconstruct_active(factors, {5, 1}, 1, positions, {3}, 10, rope); });
@@ -152,6 +154,12 @@ void test_reconstruct_and_gather() {
           kept.values == std::vector<double>({-4, -1}), "gather did not preserve row identity");
     const auto more = gather_eb_rows(eb, order, {0, 7}, 3, 10);
     check(more.positions == std::vector<TokenId>({0, 3, 7}), "did not skip evicted positions");
+    // When mandatory IDs fill κ, even a retained higher-affinity row is excluded.
+    check(gather_retained(order, eb.positions, {3, 7}, 2, 10) ==
+          std::vector<TokenId>({3, 7}), "optional row exceeded mandatory-filled budget");
+    // Budget bigger than the surviving population must not invent replacements.
+    check(gather_eb_rows(eb, order, {7}, 6, 10).positions == eb.positions,
+          "EB budget above surviving coverage must return exactly the survivors");
     reject([&] { (void)gather_retained(order, eb.positions, {1}, 2, 10); });
     reject([&] { (void)gather_retained({0, 7}, eb.positions, {}, 3, 10); });
     reject([&] { (void)gather_retained(order, eb.positions, {0, 7}, 1, 10); });

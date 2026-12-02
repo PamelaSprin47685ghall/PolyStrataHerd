@@ -39,6 +39,7 @@ struct ArgsSaw4 {
     int M, N, K;               // SCORES: (m, cols, dim); VALUES: (dim, cols, m)
     float alpha;
     int accumulate;
+    const int* rows;           // optional mapping from packed tile index to physical row
 };
 
 __device__ __forceinline__ int decode_s4_nibble(uint32_t nib) {
@@ -99,7 +100,7 @@ __global__ void __launch_bounds__(kThreads) gemm_saw4_kernel(const ArgsSaw4 a) {
     [[maybe_unused]] float key_scale1 = 0.0f;
     if constexpr (SCORES) {
         if (a_ok) {
-            const long long r = a.row0 + key_m;
+            const long long r = a.rows ? a.rows[key_m] : a.row0 + key_m;
             ap_scores = a.codes + r * a.code_row_bytes + head_byte_ofs + 4 * lhalf;
             const long long s_base = (r * a.kv_heads + g) * 2;
             key_scale0 = __half2float(__ushort_as_half(a.scales[s_base + 0]));
@@ -107,7 +108,9 @@ __global__ void __launch_bounds__(kThreads) gemm_saw4_kernel(const ArgsSaw4 a) {
         }
     }
 
-    [[maybe_unused]] const long long val_trow = a.row0 + (tid >> 4);
+    [[maybe_unused]] const auto value_row = [&](int key) -> long long {
+        return a.rows ? a.rows[key] : a.row0 + key;
+    };
     [[maybe_unused]] const int val_byte_ofs = a_ok ? (val_d >> 1) : 0;
     [[maybe_unused]] const int val_half = m0 >> 7;
 
@@ -161,7 +164,7 @@ __global__ void __launch_bounds__(kThreads) gemm_saw4_kernel(const ArgsSaw4 a) {
         } else {
             const int key = k0 + (tid >> 4);
             if constexpr (FULL) {
-                const long long r = val_trow + k0;
+                const long long r = value_row(key);
                 const uint32_t w = *reinterpret_cast<const uint32_t*>(
                     a.codes + r * a.code_row_bytes + head_byte_ofs + val_byte_ofs);
                 const float s = __half2float(__ushort_as_half(
@@ -169,14 +172,14 @@ __global__ void __launch_bounds__(kThreads) gemm_saw4_kernel(const ArgsSaw4 a) {
                 unpack_saw4_8(w, s, ra);
             } else {
                 if (key < a.K && a_ok && val_d + 8 <= a.M) {
-                    const long long r = val_trow + k0;
+                    const long long r = value_row(key);
                     const uint32_t w = *reinterpret_cast<const uint32_t*>(
                         a.codes + r * a.code_row_bytes + head_byte_ofs + val_byte_ofs);
                     const float s = __half2float(__ushort_as_half(
                         a.scales[(r * a.kv_heads + g) * 2 + val_half]));
                     unpack_saw4_8(w, s, ra);
                 } else if (key < a.K && a_ok) {
-                    const long long r = val_trow + k0;
+                    const long long r = value_row(key);
                     const uint8_t* p = a.codes + r * a.code_row_bytes + head_byte_ofs + val_byte_ofs;
                     const float s = __half2float(__ushort_as_half(
                         a.scales[(r * a.kv_heads + g) * 2 + val_half]));
@@ -302,7 +305,7 @@ static inline void launch_gemm_saw4_keys(
     int ldb,
     int ldc,
     float alpha,
-    hipStream_t stream) {
+    hipStream_t stream, const int* rows) {
     if (m <= 0 || cols <= 0 || dim <= 0 || kv_heads <= 0) return;
     saw4_prefill_detail::ArgsSaw4 a{};
     a.codes = k_codes;
@@ -322,6 +325,7 @@ static inline void launch_gemm_saw4_keys(
     a.K = dim;
     a.alpha = alpha;
     a.accumulate = 0;
+    a.rows = rows;
     const dim3 grid((cols + hip_prefill_gemm::BN - 1) / hip_prefill_gemm::BN,
                     (m + hip_prefill_gemm::BM - 1) / hip_prefill_gemm::BM,
                     kv_heads);
@@ -342,7 +346,7 @@ static inline void launch_gemm_saw4_values(
     int ldb,
     int ldc,
     int accumulate,
-    hipStream_t stream) {
+    hipStream_t stream, const int* rows) {
     if (m <= 0 || cols <= 0 || dim <= 0 || kv_heads <= 0) return;
     saw4_prefill_detail::ArgsSaw4 a{};
     a.codes = v_codes;
@@ -362,6 +366,7 @@ static inline void launch_gemm_saw4_values(
     a.K = m;
     a.alpha = 1.0f;
     a.accumulate = accumulate;
+    a.rows = rows;
     const dim3 grid((cols + hip_prefill_gemm::BN - 1) / hip_prefill_gemm::BN,
                     (dim + hip_prefill_gemm::BM - 1) / hip_prefill_gemm::BM,
                     kv_heads);

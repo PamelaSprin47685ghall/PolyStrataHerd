@@ -38,6 +38,7 @@ struct ArgsValues {
     int M, N, K;         // M = dim, N = columns, K = keys
     float alpha;
     int accumulate;
+    const int* rows;
 };
 
 // O[n][d] (+)= alpha * sum_k V[row0 + k][g*dim + d] * B[n][k], with V read as Turbo3 blocks in the rotated basis.
@@ -70,7 +71,6 @@ __global__ void __launch_bounds__(kThreads) gemm_turbo3_values(const ArgsValues 
     const int gd = gofs + (a_ok ? d : 0);   // row-local first value, a multiple of 8
     const int blk = gd >> 7;                // 8 divides 128, so all eight are in this block
     const int base = gd & 127;
-    const long long trow = a.row0 + (tid >> 4);
 
     auto load = [&](auto full_tag, int k0) {
         constexpr bool FULL = decltype(full_tag)::value;
@@ -86,7 +86,8 @@ __global__ void __launch_bounds__(kThreads) gemm_turbo3_values(const ArgsValues 
         }
         const int key = k0 + (tid >> 4);
         if (FULL || (key < a.K && a_ok)) {
-            const unsigned char* tp = a.blocks + (trow + k0) * (long long) a.rb + blk * 50;
+            const long long row = a.rows ? a.rows[key] : a.row0 + key;
+            const unsigned char* tp = a.blocks + row * a.rb + blk * 50;
             const float norm = __half2float(*reinterpret_cast<const __half*>(tp));
             const unsigned char* qs = tp + 2;    // 32 bytes of two-bit indices
             const unsigned char* qh = tp + 34;   // 16 bytes of the third bit

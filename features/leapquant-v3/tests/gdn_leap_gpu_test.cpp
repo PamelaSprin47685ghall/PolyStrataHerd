@@ -241,6 +241,13 @@ void test_env_config() {
     Config c0 = parse_config_from_env();
     require(!c0.enabled && c0.window == 12 && c0.rank == 4, "unset defaults (window=12 rank=4)");
 
+    setenv("HERD_LEAP", "", 1);
+    setenv("HERD_LEAP_WINDOW", "1", 1);
+    setenv("HERD_LEAP_RANK", "0", 1);
+    Config empty = parse_config_from_env();
+    require(!empty.enabled && empty.window == 1 && empty.rank == 0,
+            "empty toggle remains disabled with valid boundary overrides");
+
     setenv("HERD_LEAP", "off", 1);
     require(!parse_config_from_env().enabled, "off disabled");
     setenv("HERD_LEAP", "none", 1);
@@ -311,6 +318,58 @@ void test_zero_init_40_steps_compact() {
     const double s_err = rel_l2_finite(mat_fp32, ref_sf);
     std::printf("PASS: materialize compact->FP32, state rel_l2=%.6g\n", s_err);
     require(s_err < 2.5e-3, "materialized state drift must stay below 2.5e-3");
+
+    // The same prefill split across calls must preserve the window phase and result.
+    DevBuf<float> chunk_qkv(in.qkv.size()), chunk_a(in.alpha.size()), chunk_b(in.beta.size());
+    DevBuf<float> chunk_s(d_s.n), chunk_out(d_out.n);
+    upload(chunk_qkv.p, in.qkv); upload(chunk_a.p, in.alpha); upload(chunk_b.p, in.beta);
+    hip_check(hipMemset(chunk_s.p, 0, chunk_s.n * sizeof(float)), "zero chunk state");
+    const std::size_t row_n = (2 * std::size_t(k_heads) + n_head) * kHeadDim;
+    const std::size_t d_inner = std::size_t(n_head) * kHeadDim;
+    for (int first = 0; first < total_steps;) {
+        const int count = std::min(7, total_steps - first);
+        leap_gdn_step(chunk_qkv.p + first * row_n, chunk_a.p + first * n_head,
+                      chunk_b.p + first * n_head, d_dt.p, d_avec.p, chunk_s.p,
+                      d_z.p + first * d_inner, d_on.p, chunk_out.p + first * d_inner,
+                      kHeadDim, n_head, k_heads, count, norm_eps, nullptr, nullptr, 0, 0u, cfg);
+        first += count;
+    }
+    hip_check(hipDeviceSynchronize(), "chunk prefill sync");
+    std::vector<float> chunk_result(chunk_out.n), chunk_state(chunk_s.n);
+    download(chunk_result, chunk_out.p); download(chunk_state, chunk_s.p);
+    require(chunk_result == got_out, "chunked prefill output must match continuous prefill");
+    require(std::memcmp(chunk_state.data(), raw_s.data(), raw_s.size() * sizeof(float)) == 0,
+            "chunked prefill state must match continuous prefill");
+    require(rel_l2_finite(chunk_result, ref_out) < 2.5e-3, "chunked prefill output drift");
+    std::printf("PASS: chunked compact prefill versus FP32 reference and continuous state\n");
+}
+
+void test_full_journal_on_entry() {
+    constexpr int heads = 1;
+    const StepInputs in = make_inputs(heads, heads, 1, 9090u);
+    PackedHead full{};
+    full.hdr.magic = kPackMagic; full.hdr.rank = kMaxRank; full.hdr.j_count = kMaxWindow;
+    for (auto& row : full.group_scale) for (auto& scale : row) scale = 0x3c00u;
+    for (auto& entry : full.journal) entry.decay = 1.0f;
+    DevBuf<float> full_s(kPackedHeadFloats), empty_s(kPackedHeadFloats);
+    hip_check(hipMemcpy(full_s.p, &full, sizeof(full), hipMemcpyHostToDevice), "upload full journal");
+    hip_check(hipMemset(empty_s.p, 0, sizeof(full)), "zero comparison state");
+    DevBuf<float> q(in.qkv.size()), a(in.alpha.size()), b(in.beta.size()), dt(in.dt.size()),
+                  av(in.a.size()), z(in.z.size()), on(in.o_norm.size()), out(kHeadDim);
+    upload(dt.p, in.dt); upload(av.p, in.a); upload(z.p, in.z); upload(on.p, in.o_norm);
+    auto run = [&](float* state) {
+        upload(q.p, in.qkv); upload(a.p, in.alpha); upload(b.p, in.beta);
+        leap_gdn_step(q.p, a.p, b.p, dt.p, av.p, state, z.p, on.p, out.p,
+                      kHeadDim, heads, heads, 1, 1e-6f, nullptr, nullptr, 0, 0u, Config{true, 12, 4});
+        hip_check(hipDeviceSynchronize(), "full journal sync");
+        std::vector<float> result(kHeadDim); download(result, out.p); return result;
+    };
+    const auto full_out = run(full_s.p);
+    const auto empty_out = run(empty_s.p);
+    require(full_out == empty_out, "full zero journal commit must preserve output");
+    std::vector<float> state(kPackedHeadFloats); download(state, full_s.p);
+    verify_packed_invariants(state, heads, 1u);
+    std::printf("PASS: full journal committed before append\n");
 }
 
 void test_fp32_upgrade_and_scratch_roundtrip() {
@@ -377,6 +436,21 @@ void test_fp32_upgrade_and_scratch_roundtrip() {
     const double err = rel_l2_finite(got_out, ref_out);
     std::printf("PASS: FP32->compact->scratch->compact + 20 steps (rank-4), output rel_l2=%.6g\n", err);
     require(err < 5e-3, "FP32 upgrade round-trip output drift too large");
+}
+
+void test_tiny_residual_scale() {
+    std::vector<float> input(kFp32HeadFloats, 0.0f);
+    input[0] = 1e-6f;
+    DevBuf<float> src(input.size()), compact(kPackedHeadFloats), dst(input.size());
+    upload(src.p, input);
+    leap_gdn_upgrade_from_fp32(src.p, compact.p, 1, kHeadDim, Config{true, 12, 0}, nullptr);
+    leap_gdn_materialize(compact.p, dst.p, 1, kHeadDim, nullptr);
+    hip_check(hipDeviceSynchronize(), "tiny residual sync");
+    std::vector<float> result(input.size());
+    download(result, dst.p);
+    require(result[0] > 0.0f && std::abs(result[0] - input[0]) < 3e-8f,
+            "FP16 scale underflow must not erase a representable tiny residual");
+    std::printf("PASS: tiny residual survives scale underflow\n");
 }
 
 void test_rank_sweep() {
@@ -673,7 +747,9 @@ int main() {
     }
 
     test_zero_init_40_steps_compact();
+    test_full_journal_on_entry();
     test_fp32_upgrade_and_scratch_roundtrip();
+    test_tiny_residual_scale();
     test_rank_sweep();
     test_batched_seqs_parity();
     test_snap_rollback_across_window_commit();

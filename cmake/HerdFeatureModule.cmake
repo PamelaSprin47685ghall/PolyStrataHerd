@@ -22,9 +22,16 @@ endif()
 # Disable x86 CET endbr64 emission on targets containing Dobby replacement
 # functions or indirect trampoline entry points. CET is x86/x86_64 only;
 # passing -fcf-protection=none on ARM64/aarch64 fails compilation.
+# An INTERFACE library owns only INTERFACE usage requirements, so it cannot take
+# the PRIVATE form that every compiled target needs.
 function(_herd_apply_cet_flag target)
+    get_target_property(_herd_cet_type ${target} TYPE)
+    set(_herd_cet_scope PRIVATE)
+    if(_herd_cet_type STREQUAL "INTERFACE_LIBRARY")
+        set(_herd_cet_scope INTERFACE)
+    endif()
     if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
-        target_compile_options(${target} PRIVATE -fcf-protection=none)
+        target_compile_options(${target} ${_herd_cet_scope} -fcf-protection=none)
     endif()
 endfunction()
 

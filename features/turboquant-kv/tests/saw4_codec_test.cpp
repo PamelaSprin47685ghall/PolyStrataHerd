@@ -703,11 +703,17 @@ void test_edge_cases_zero_subnormal_overflow_negative() {
     for (int b = 0; b < row_code_bytes(kWidth); ++b) {
         require(kc[b] == 0u, "zero row codes == 0");
     }
-    // Check no forbidden 0x8 nibble anywhere in row 3.
-    const uint8_t* r3 = kc.data() + 3 * row_code_bytes(kWidth);
-    for (int i = 0; i < kWidth; ++i) {
-        (void)unpack_nibble(r3, i);
-    }
+    // Nonzero offset distinguishes row/half addressing and inverse scale use:
+    // gather the huge peak and all-negative rows, not the zero prefix.
+    DeviceBuf<float> d_out(2 * kWidth);
+    gather_value(d_vc.p, d_vs.p, d_out.p, kWidth, 2, 2, nullptr);
+    std::vector<float> decoded(2 * kWidth);
+    download(decoded.data(), d_out.p, decoded.size() * sizeof(float));
+    const auto expected = decode_cpu_f64(kc.data() + 2 * row_code_bytes(kWidth),
+        ks.data() + 2 * scales_per_row, kWidth, 2, true);
+    for (size_t i = 0; i < decoded.size(); ++i)
+        require(std::abs(decoded[i] - expected[i]) <= 1e-5 * std::max(1.0, std::abs(expected[i])),
+                "extreme/nonzero-offset gather matches inverse oracle");
 
     std::printf("PASS: edge cases (zero, subnormal, overflow, all-negative)\n");
 }
@@ -770,6 +776,13 @@ void test_nonfinite_fail_closed() {
     }
     require(!validate_host_plane(kc.data(), ks.data(), kKvHeads, kRows), "nonfinite K rejected");
     require(!validate_host_plane(vc.data(), vs.data(), kKvHeads, kRows), "nonfinite V rejected");
+    DeviceBuf<float> d_out(kWidth);
+    gather_key(d_kc.p, d_ks.p, d_out.p, kWidth, 0, 1, nullptr);
+    std::vector<float> decoded(kWidth);
+    download(decoded.data(), d_out.p, decoded.size() * sizeof(float));
+    for (int i = 0; i < kWidth; ++i)
+        require(i < kSawGroupDim ? !std::isfinite(decoded[i]) : std::isfinite(decoded[i]),
+                "gather propagates a poisoned half-head without poisoning siblings");
     std::printf("PASS: non-finite (NaN/Inf) fail-closed half-head sentinel\n");
 }
 

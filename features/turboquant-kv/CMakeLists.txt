@@ -1,8 +1,8 @@
-# Turbo3 KV for the pinned PolyStrata Qwen35 engine (HIP only).
+# Compressed KV and attention for the pinned PolyStrata Qwen35 engine (HIP only).
 herd_declare_feature(turboquant-kv
     OPTION HERD_FEATURE_TURBOQUANT_KV
     DEFAULT OFF
-    SUMMARY "Turbo3 KV cache for Qwen35 on HIP"
+    SUMMARY "Compressed Qwen35 KV cache and long-context attention on HIP"
     OBJECTS src/seams.cpp src/turbo3.hip src/turbo4.hip src/attention.hip
     src/attention_overhaul.hip src/saw4.hip src/bfla_prefill.hip src/hachi_attention.hip
     src/vmm_kv_plane.hip
@@ -36,16 +36,15 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         target_link_libraries(herd-turbo4-codec-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo4-codec-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.turbo4_codec COMMAND herd-turbo4-codec-test)
-        # SAW-K4V4 codec: 130-byte rows (128 packed nibbles + FP16 scale a physical head),
-        # H16 Sylvester rotation with no sign table, and the reserved nibble 0x8 rejected.
-        # Expectations come from the CPU oracle only.
+        # SAW-K4V4: 132 bytes per physical head per plane, H128/G128 rotation and
+        # scaling, and reserved nibble 0x8 rejection against a CPU oracle.
         add_executable(herd-saw4-codec-test tests/saw4_codec_test.cpp src/saw4.hip)
         target_include_directories(herd-saw4-codec-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-saw4-codec-test PRIVATE hip::host)
         target_compile_definitions(herd-saw4-codec-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.saw4_codec COMMAND herd-saw4-codec-test)
-        # BFLA V2 zero-copy block index: causal/mandatory invariants, span merge, and a
-        # retained-mass check on a peaked synthetic prompt. No model file and no engine state.
+        # BFLA compact index: causal and mandatory support, partial updates, and
+        # non-finite fallback. No model file or engine state.
         add_executable(herd-bfla-prefill-test tests/bfla_prefill_test.cpp src/bfla_prefill.hip)
         target_include_directories(herd-bfla-prefill-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-bfla-prefill-test PRIVATE hip::host)
@@ -54,7 +53,7 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         # for SAW and Turbo4 caches. CPU-oracle expectations only; carries the full attention
         # overhaul so it can reuse attend_prefill_turbo3's KeySpan path.
         add_executable(herd-hachi-attention-test tests/hachi_attention_test.cpp src/hachi_attention.hip
-    src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip src/saw4.hip)
+    src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip src/saw4.hip src/vmm_kv_plane.hip)
         target_include_directories(herd-hachi-attention-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-hachi-attention-test PRIVATE hip::host)
         add_test(NAME herd.hachi_attention COMMAND herd-hachi-attention-test)
@@ -83,6 +82,10 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         target_link_libraries(herd-turbo3-overhaul-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo3-overhaul-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.turbo3_overhaul COMMAND herd-turbo3-overhaul-test)
+        set_tests_properties(
+            herd.turbo3_codec herd.turbo4_codec herd.saw4_codec herd.bfla_prefill
+            herd.hachi_attention herd.vmm_kv_plane herd.turbo3_attention herd.turbo3_overhaul
+            PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
 
         # Model-dependent numerical diagnostic; kept out of ctest because it
         # needs an external GGUF and several minutes of GPU model loading.

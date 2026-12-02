@@ -8,11 +8,15 @@ it never half-arms.
 ## Build and mount
 
 ```sh
-cmake -S . -B build-turbo -G Ninja -DHERD_FEATURE_TURBOQUANT_KV=ON ...
-cmake --build build-turbo --target strata-poly -j4
-HERD_MODULES=turboquant-kv ./build-turbo/upstream/strata-poly --help   # -> 11 seam(s) live
-HERD_MODULES=none           ./build-turbo/upstream/strata-poly --help   # -> no seams in this image
+cmake --preset wip-sage
+cmake --build --preset wip-sage
+HERD_MODULES=turboquant-kv HERD_TQ_KV=turbo3v HERD_SEAM_TRACE=1 ./build/wip-sage/upstream/strata-poly --help
+HERD_MODULES=none ./build/wip-sage/upstream/strata-poly --help
 ```
+
+The seam count is configuration-dependent: 0 when unarmed, 11 for the base
+layout, 13 with BFLA, and 14 with Hachi. Earlier revisions can report 12;
+do not treat a fixed count as the contract.
 
 ```cmake
 herd_declare_feature(turboquant-kv
@@ -49,7 +53,7 @@ silently:
 
 | File | Owns |
 |---|---|
-| `src/seams.cpp` | the 11 seams; `alloc_caches` (split K), the `score_` budget (`size_t(16) << 20` floats), `attn_rows` batching. No math. |
+| `src/seams.cpp` | base and optional seams; cache allocation, attention and checkpoint integration. |
 | `src/turbo3.hip` | Turbo3 V encode/store/gather: `alpha_ls` row scale, ±1 sign tables, WHT128, 8-level Lloyd-Max. 50 B / 128 values. |
 | `src/gemm_turbo3.cuh` | Verbatim copy of upstream `hip_prefill_gemm.cuh`; only the A-operand load changes (`ra[i] = centroid[q] * norm`, rotated domain, no WHT). |
 | `src/attention.hip` | Decode fast path: `ov_score_fast` / `ov_softmax_fast` / `ov_value_fast` + `inverse_wht_rows`; `ov_split` / `ov_merge` for long context. |
@@ -91,7 +95,8 @@ measurements. Measured at load: `expert_slots` 10187 vs 10179 (**+8**).
 
 ## Seams
 
-`origins[11]`, all resolved against upstream mangled symbols:
+The base has 11 upstream seam sites (`origins[11]`); optional BFLA and Hachi
+add shared copy and teardown hooks, and Hachi adds a head-key hook.
 
 | seam | upstream site |
 |---|---|
@@ -133,10 +138,10 @@ every output line.
    ```sh
    sudo -n -u kunweiz env ROCM_PATH=/opt/rocm/core-10.2 \
      LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib HIP_VISIBLE_DEVICES=0 \
-     HERD_MODULES=turboquant-kv HERD_SEAM_TRACE=0 \
-     ./build-turbo/upstream/strata-poly --serve \
+     HERD_MODULES=turboquant-kv HERD_TQ_KV=turbo3v HERD_SEAM_TRACE=0 \
+     ./build/wip-sage/upstream/strata-poly --serve \
      --model /home/kunweiz/models/SAGE-A1P5-DERISKED-TRUE-RCO-13.8GiB.gguf \
-     --max-context 262144 --batch 2 --kv q8_0 --vram-reserve-mib 1024
+     --max-context 524288 --batch 2 --kv q8_0 --vram-reserve-mib 1024
    ```
 3. **Single stream**: write `GEN 512 <ids>` and timestamp every `T <id>` line. Report the
    mean, p50 and p95 of all 511 intervals, decode tok/s from

@@ -73,36 +73,39 @@ if(HERD_BUILD_TESTS)
         target_link_libraries(herd-probe PRIVATE
             herd::module_selector dobby_static ${CMAKE_DL_LIBS} Threads::Threads)
         add_test(NAME herd.seams COMMAND herd-probe)
-
-        # Needs the registry still open when main() starts, so auto-install is off.
-        add_executable(herd-registry-test tests/herd_registry_test.cpp)
-        target_compile_features(herd-registry-test PRIVATE cxx_std_17)
-        target_compile_options(herd-registry-test PRIVATE
-            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>)
-        if(COMMAND _herd_apply_cet_flag)
-            _herd_apply_cet_flag(herd-registry-test)
-        elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
-            target_compile_options(herd-registry-test PRIVATE -fcf-protection=none)
-        endif()
-        target_link_libraries(herd-registry-test PRIVATE
-            herd::core dobby_static ${CMAKE_DL_LIBS} Threads::Threads)
-        add_test(NAME herd.registry COMMAND herd-registry-test)
-        set_tests_properties(herd.registry PROPERTIES ENVIRONMENT "HERD_NO_AUTOLOAD=1")
-
-        # Own image: a successful install in the parent would abort on the orphan
-        # descriptor before the child could be observed.
-        add_executable(herd-orphan-seam-test tests/herd_orphan_seam_test.cpp)
-        target_compile_features(herd-orphan-seam-test PRIVATE cxx_std_17)
-        target_compile_options(herd-orphan-seam-test PRIVATE
-            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>)
-        if(COMMAND _herd_apply_cet_flag)
-            _herd_apply_cet_flag(herd-orphan-seam-test)
-        elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
-            target_compile_options(herd-orphan-seam-test PRIVATE -fcf-protection=none)
-        endif()
-        target_link_libraries(herd-orphan-seam-test PRIVATE
-            herd::core dobby_static ${CMAKE_DL_LIBS} Threads::Threads)
-        add_test(NAME herd.orphan_seam COMMAND herd-orphan-seam-test)
-        set_tests_properties(herd.orphan_seam PROPERTIES ENVIRONMENT "HERD_NO_AUTOLOAD=1")
     endif()
+
+    # The registry and orphan-seam contracts are not probe diagnostics: a
+    # configure with -DHERD_BUILD_PROBE=OFF must still register them, or the
+    # gate silently loses two of its only tests over the loader's selection.
+    # Needs the registry still open when main() starts, so auto-install is off.
+    add_executable(herd-registry-test tests/herd_registry_test.cpp)
+    target_compile_features(herd-registry-test PRIVATE cxx_std_17)
+    target_compile_options(herd-registry-test PRIVATE
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>)
+    if(COMMAND _herd_apply_cet_flag)
+        _herd_apply_cet_flag(herd-registry-test)
+    elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
+        target_compile_options(herd-registry-test PRIVATE -fcf-protection=none)
+    endif()
+    target_link_libraries(herd-registry-test PRIVATE
+        herd::core dobby_static ${CMAKE_DL_LIBS} Threads::Threads)
+    add_test(NAME herd.registry COMMAND herd-registry-test)
+    set_tests_properties(herd.registry PROPERTIES ENVIRONMENT "HERD_NO_AUTOLOAD=1")
+
+    # Own image: a successful install in the parent would abort on the orphan
+    # descriptor before the child could be observed.
+    add_executable(herd-orphan-seam-test tests/herd_orphan_seam_test.cpp)
+    target_compile_features(herd-orphan-seam-test PRIVATE cxx_std_17)
+    target_compile_options(herd-orphan-seam-test PRIVATE
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>)
+    if(COMMAND _herd_apply_cet_flag)
+        _herd_apply_cet_flag(herd-orphan-seam-test)
+    elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
+        target_compile_options(herd-orphan-seam-test PRIVATE -fcf-protection=none)
+    endif()
+    target_link_libraries(herd-orphan-seam-test PRIVATE
+        herd::core dobby_static ${CMAKE_DL_LIBS} Threads::Threads)
+    add_test(NAME herd.orphan_seam COMMAND herd-orphan-seam-test)
+    set_tests_properties(herd.orphan_seam PROPERTIES ENVIRONMENT "HERD_NO_AUTOLOAD=1")
 endif()

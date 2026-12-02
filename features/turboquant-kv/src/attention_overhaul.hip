@@ -180,25 +180,54 @@ __global__ void ov_group_f32(const float* src, float* dst, int dim, int n_head, 
         src[size_t(blockIdx.y) * dim + i];
 }
 
+// Small, by-value launch descriptor: only row indices are materialized, not KV.
+constexpr int kMapRows = 32768;
+struct SparseRows {
+    KeySpan runs[128];  // physical start and exclusive packed end
+    int count;
+};
+
+__global__ void ov_map_rows(int* rows, int n, SparseRows map) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    int lo = 0, hi = map.count - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;
+        if (j < map.runs[mid].m) hi = mid;
+        else lo = mid + 1;
+    }
+    rows[j] = map.runs[lo].k0 + (j - (lo ? map.runs[lo - 1].m : 0));
+}
+
+__device__ int ov_key_bound(const int* rows, int n, int64_t bound) {
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;
+        if (rows[mid] < bound) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
 // A block's scores [group][n][ld] become its unnormalized weights; top, sum and
 // shrink carry the running maximum, the sum accumulated so far, and the factor
 // the earlier values shrink by. One thread per (group, token, head) keeps each
 // recurrence in its original order.
-__global__ void ov_softmax_block_f32(const float* score, float* weight, int n_keys, int ld,
+__global__ void ov_softmax_block_f32(float* weight, int n_keys, int ld,
                                      int64_t row0, int64_t pos, int first, int window, int tokens,
                                      int per, int64_t last, float* top, float* sum, float* shrink,
-                                     bool fresh) {
+                                     bool fresh, const int* rows) {
     __shared__ float part[8];
     const int tid = threadIdx.x;
     const int tok = first + (blockIdx.x % (tokens * per)) / per;
     int64_t lo, end;
     ov_rows(pos, tok, window, last, &lo, &end);
-    const int j0 = lo > row0 ? int(lo - row0) : 0;
-    const int j1 = end - row0 + 1 < n_keys ? int(end - row0 + 1) : n_keys;
-    const float* row = score + size_t(blockIdx.x) * ld;
+    const int j0 = rows ? ov_key_bound(rows, n_keys, lo) : (lo > row0 ? int(lo - row0) : 0);
+    const int j1 = rows ? ov_key_bound(rows, n_keys, end + 1) :
+        (end - row0 + 1 < n_keys ? int(end - row0 + 1) : n_keys);
     float* w = weight + size_t(blockIdx.x) * ld;
     float mx = -INFINITY;
-    for (int j = j0 + tid; j < j1; j += blockDim.x) mx = fmaxf(mx, row[j]);
+    for (int j = j0 + tid; j < j1; j += blockDim.x) mx = fmaxf(mx, w[j]);
     for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 32));
     if ((tid & 31) == 0) part[tid / 32] = mx;
     __syncthreads();
@@ -207,12 +236,14 @@ __global__ void ov_softmax_block_f32(const float* score, float* weight, int n_ke
     const int warps = int(blockDim.x) / 32;
     mx = part[0];
     for (int k = 1; k < warps; ++k) mx = fmaxf(mx, part[k]);
+    // All waves finish reading both the maximum scratch and the score row
+    // before either is reused for the weight/sum stage.
     __syncthreads();
     const float before = fresh ? -INFINITY : top[blockIdx.x];
     const float now = fmaxf(before, mx);
     float s = 0.0f;
     for (int j = tid; j < n_keys; j += blockDim.x) {
-        const float e = (j >= j0 && j < j1) ? (row[j] == -INFINITY ? 0.0f : expf(row[j] - now)) : 0.0f;
+        const float e = (j >= j0 && j < j1) ? (w[j] == -INFINITY ? 0.0f : expf(w[j] - now)) : 0.0f;
         w[j] = e;
         s += e;
     }
@@ -1021,34 +1052,40 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
     const bool need_v_scales = is_saw4;
     if (!query || !k_codes || (need_k_scales && !k_scales) || !v_blocks ||
         (need_v_scales && !v_scales) || !output || !score ||
-        rows <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads != 0 || dim != 256 ||
-        window < 0 || ring < 0 || pos < 0 ||
-        (spans != nullptr && num_spans > 0 && ring > 0)) {
+        rows <= 0 || heads <= 0 || heads > 65535 || kv_heads <= 0 ||
+        heads % kv_heads != 0 || dim != 256 ||
+        window < 0 || ring < 0 || pos < 0 || pos > INT_MAX - rows ||
+        num_spans < 0 || (num_spans > 0 && (!spans || ring > 0))) {
         std::fprintf(stderr, "herd::turbo3::attend_prefill_turbo3: unsupported shape or invalid arguments\n");
         std::abort();
+    }
+    for (int i = 0; i < num_spans; ++i) {
+        if (spans[i].k0 < 0 || spans[i].m <= 0 ||
+            (i && int64_t(spans[i - 1].k0) + spans[i - 1].m > spans[i].k0)) {
+            std::fprintf(stderr, "herd::turbo3: sparse key spans must be sorted and disjoint\n");
+            std::abort();
+        }
     }
     const int per = heads / kv_heads, width = kv_heads * dim;
     const int groups_per_row = width / 128;
     const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const size_t qres = std::max<size_t>(size_t(8) << 20, size_t(16) * heads * dim);
-    const size_t cells = ((score_floats > qres ? score_floats - qres : 0) / 2) & ~size_t(3);
-    if (cells == 0 || 2 * cells > score_floats) {
+    const size_t cells = (score_floats > qres ? score_floats - qres : 0) & ~size_t(3);
+    if (cells < size_t(heads) * 4) {
         std::fprintf(stderr, "herd::turbo3::attend_prefill_turbo3: score_floats %zu is too small\n", score_floats);
         std::abort();
     }
-    float* weight32 = score + cells;
-    float* qg32 = score + 2 * cells;
+    float* qg32 = score + cells;
     const long long last = whole ? pos + rows - 1 : -1;
     (void) work;
     (void) work_halves;
+    const bool map_spans = num_spans > 1 && (is_saw4 || is_turbo4);
     const size_t rows_cap =
-        std::max<size_t>(1, qres / (size_t(2) * heads * dim + size_t(3) * heads + 4));
+        (qres - (map_spans ? kMapRows : 0)) / (size_t(2) * heads * dim + size_t(3) * heads);
     for (int first = 0, c = 0; first < rows; first += c) {
-        c = int(std::min({size_t(rows - first), size_t(65535 / heads), cells / size_t(heads),
+        c = int(std::min({size_t(rows - first), size_t(65535 / heads), cells / (size_t(heads) * 4),
                           std::max<size_t>(16, (size_t(8) << 20) / (size_t(heads) * dim * sizeof(float))),
                           rows_cap}));
-        if (c < 1) c = 1;
-        if (c > 65535 / heads) c = 65535 / heads;
         const long long p0 = pos + first;
         const long long lo0 = window > 0 && p0 >= window ? p0 - window + 1 : 0;
         const int n_keys = int((whole ? last : p0 + c - 1) - lo0) + 1;
@@ -1057,6 +1094,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
         float* top = og + cols_rows * dim;
         float* sum = top + cols_rows;
         float* shrink = sum + cols_rows;
+        auto* mapped_rows = reinterpret_cast<int*>(shrink + cols_rows);
         const long long cols = (long long) c * per;
         ov_group_f32<<<dim3((dim + 255) / 256, unsigned(cols_rows)), dim3(256), 0, s>>>(
             query + size_t(first) * heads * dim, qg32, dim, heads, kv_heads, c);
@@ -1068,18 +1106,16 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
         } else if (is_turbo4) {
             herd::turbo4::rotate_query(qg32, dim, int(cols_rows), stream);
         }
-        const int fit = int(cells / cols_rows);
-        int block = fit > 16 ? fit & ~15 : fit;
-        if (block > 3) block &= ~3;
-        if (block < 1) block = 1;
+        const int fit = int(std::min(cells / cols_rows, size_t(INT_MAX)));
+        const int block = fit >= 16 ? fit & ~15 : fit & ~3;
 
-        auto run_key_subblock = [&](int k0, int m, bool first_iter) {
+        auto run_key_subblock = [&](int k0, int m, bool first_iter, const int* mapping = nullptr) {
             const long long row = ring > 0 ? (lo0 + k0) % ring : lo0 + k0;
             const int mp = (m + 3) & ~3;
             if (is_saw4) {
                 launch_gemm_saw4_keys(reinterpret_cast<const uint8_t*>(k_codes), k_scales, qg32,
                                       score, m, int(cols), dim, kv_heads, int(row), dim, mp,
-                                      scale, s);
+                                      scale, s, mapping);
             } else if (is_turbo4) {
                 herd::turbo4::prefill_gemm::ArgsKeys4 ah{};
                 ah.blocks = reinterpret_cast<const unsigned char*>(k_codes);
@@ -1098,6 +1134,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                 ah.K = dim;
                 ah.alpha = scale;
                 ah.accumulate = 0;
+                ah.rows = mapping;
                 herd::turbo4::prefill_gemm::launch_gemm_turbo4_keys(ah, kv_heads, stream);
             } else {
                 hip_prefill_gemm::Args as{};
@@ -1121,13 +1158,13 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                                                  dim3(256), 0, s>>>(as);
             }
             ov_softmax_block_f32<<<dim3(unsigned(c * heads)), dim3(128), 0, s>>>(
-                score, weight32, m, mp, lo0 + k0, pos, first, window, c, per, last,
-                top, sum, shrink, first_iter);
+                score, m, mp, lo0 + k0, pos, first, window, c, per, last,
+                top, sum, shrink, first_iter, mapping);
             if (!first_iter)
                 ov_scale<<<dim3((dim + 255) / 256, unsigned(c * heads)), dim3(256), 0, s>>>(og, shrink, dim);
             if (is_saw4) {
-                launch_gemm_saw4_values(v_blocks, v_scales, weight32, og, dim, int(cols), m,
-                                        kv_heads, int(row), mp, dim, first_iter ? 0 : 1, s);
+                launch_gemm_saw4_values(v_blocks, v_scales, score, og, dim, int(cols), m,
+                                        kv_heads, int(row), mp, dim, first_iter ? 0 : 1, s, mapping);
             } else {
                 prefill_gemm::ArgsValues av{};
                 av.blocks = v_blocks;
@@ -1135,7 +1172,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                 av.width = width;
                 av.dim = dim;
                 av.rb = groups_per_row * 50;
-                av.B = weight32;
+                av.B = score;
                 av.b_stride = cols * mp;
                 av.ldb = mp;
                 av.C = og;
@@ -1146,6 +1183,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                 av.K = m;
                 av.alpha = 1.0f;
                 av.accumulate = first_iter ? 0 : 1;
+                av.rows = mapping;
                 prefill_gemm::gemm_turbo3_values<<<dim3((int(cols) + 127) / 128, (dim + 127) / 128, kv_heads),
                                                         dim3(256), 0, s>>>(av);
             }
@@ -1153,13 +1191,37 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
         };
 
         bool ran_sparse = false;
-        if (spans != nullptr && num_spans > 0) {
+        if (num_spans > 0) {
             bool first_iter = true;
+            SparseRows map{};
+            int mapped = 0;
+            const int limit = std::min(block, kMapRows);
+            auto flush_map = [&] {
+                if (!mapped) return;
+                if (map.count == 1) {
+                    run_key_subblock(int(map.runs[0].k0 - lo0), mapped, first_iter);
+                } else {
+                    ov_map_rows<<<dim3((mapped + 255) / 256), dim3(256), 0, s>>>(mapped_rows, mapped, map);
+                    run_key_subblock(0, mapped, first_iter, mapped_rows);
+                }
+                first_iter = false;
+                map.count = 0;
+                mapped = 0;
+            };
             for (int si = 0; si < num_spans; ++si) {
                 const int sk0 = spans[si].k0;
-                if (sk0 < 0 || sk0 >= n_keys) continue;
+                if (sk0 >= n_keys) break;
                 const int sm_total = std::min(spans[si].m, n_keys - sk0);
-                if (sm_total <= 0) continue;
+                if (map_spans) {
+                    for (int off = 0; off < sm_total;) {
+                        const int m = std::min(limit - mapped, sm_total - off);
+                        mapped += m;
+                        map.runs[map.count++] = {int(lo0 + sk0 + off), mapped};
+                        off += m;
+                        if (mapped == limit || map.count == int(std::size(map.runs))) flush_map();
+                    }
+                    continue;
+                }
                 for (int off = 0, m = 0; off < sm_total; off += m) {
                     const int k0 = sk0 + off;
                     const long long row = ring > 0 ? (lo0 + k0) % ring : lo0 + k0;
@@ -1170,6 +1232,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                     first_iter = false;
                 }
             }
+            flush_map();
             ran_sparse = !first_iter;
         }
         if (!ran_sparse) {

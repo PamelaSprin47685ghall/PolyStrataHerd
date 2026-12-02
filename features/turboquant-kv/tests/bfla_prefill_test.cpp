@@ -82,16 +82,35 @@ void run() {
     require(plan_prefill_spans_f32(other, cfg, dq.p, q_start, anchor, end, heads, kv, dim, changed, nullptr, nullptr, nullptr), "suffix selection");
     require(same(spans, changed), "future keys change prefix support");
 
-    // Strict past-4 causality: mutating a future query row (position > anchor)
-    // or any row below q_start must not change the plan - the kernel reads
-    // only [anchor-3, anchor].
-    std::vector<float> queries2 = queries;
-    for (int d = 0; d < dim; ++d) queries2[(size_t(0) * heads + 0) * dim + d] = 12345.f;
-    Device dq2(queries2.size());
-    check(hipMemcpy(dq2.p, queries2.data(), queries2.size() * sizeof(float), hipMemcpyHostToDevice));
-    std::vector<KeySpan> changed_q;
-    require(plan_prefill_spans_f32(other, cfg, dq2.p, q_start, anchor, end, heads, kv, dim, changed_q, nullptr, nullptr, nullptr), "future-query causality selection");
-    require(same(spans, changed_q), "future query must not affect causal plan");
+    // The fifth query lies after the anchor. Poisoning it must not affect
+    // the plan or force a non-finite fallback.
+    auto future_queries = queries;
+    future_queries.resize(size_t(q_win + 1) * heads * dim, std::numeric_limits<float>::quiet_NaN());
+    Device dq_future(future_queries.size());
+    check(hipMemcpy(dq_future.p, future_queries.data(), future_queries.size() * sizeof(float), hipMemcpyHostToDevice));
+    require(plan_prefill_spans_f32(idx, cfg, dq_future.p, q_start, anchor, end, heads, kv, dim,
+            changed, nullptr, nullptr, nullptr) && same(spans, changed), "future query changed prefix support");
+
+    // At anchor+16, a poisoned key in the current, partially visible block
+    // must not enter ranking. It is not a completed prefix block.
+    keys[size_t(anchor) * stride] = std::numeric_limits<float>::quiet_NaN();
+    check(hipMemcpy(dk.p, keys.data(), keys.size() * sizeof(float), hipMemcpyHostToDevice));
+    other.reset();
+    update_index_f32(other, dk.p, 0, end, kv, dim, nullptr);
+    require(plan_prefill_spans_f32(other, cfg, dq.p, end, end, end + 1, heads, kv, dim,
+            changed, nullptr, nullptr, nullptr), "partial current block excluded from ranking");
+    require(!changed.empty() && changed.back().k0 + changed.back().m == end + 1,
+            "one-row segment cannot retain future rows");
+    keys[size_t(anchor) * stride] = 10000.f;
+
+    // Make the last sparse segment straddle the protected-tail boundary.
+    constexpr int sparse_end = anchor + 7;
+    require(anchor + sparse_prompt_rows(135, cfg.protected_tail) == sparse_end &&
+            sparse_prompt_rows(127, cfg.protected_tail) == 0, "protected suffix boundary");
+    require(plan_prefill_spans_f32(idx, cfg, dq.p, q_start, anchor, sparse_end, heads, kv, dim,
+            changed, nullptr, nullptr, nullptr), "short final sparse segment");
+    require(changed.back().k0 + changed.back().m == sparse_end,
+            "support ends before protected queries");
 
     // A nonconstant partial sub-block straddles the incremental split at row 3001.
     for (int t = 2976; t < 3008; ++t)
@@ -109,10 +128,10 @@ void run() {
     std::vector<KeySpan> inc;
     require(plan_prefill_spans_f32(incremental, cfg, dq.p, q_start, anchor, end, heads, kv, dim, inc, nullptr, nullptr, nullptr), "incremental selection");
     require(same(changed, inc), "incremental differs from single-shot");
-    const size_t mean_count = size_t((end + kSubBlockSize - 1) / kSubBlockSize) * stride;
-    std::vector<std::uint16_t> whole_means(mean_count), chunked_means(mean_count);
-    check(hipMemcpy(whole_means.data(), other.d_sub_means, mean_count * sizeof(std::uint16_t), hipMemcpyDeviceToHost));
-    check(hipMemcpy(chunked_means.data(), incremental.d_sub_means, mean_count * sizeof(std::uint16_t), hipMemcpyDeviceToHost));
+    const size_t prototype_bytes = size_t(end / kSubBlockSize) * kv * kPrototypeBytes;
+    std::vector<std::uint8_t> whole_means(prototype_bytes), chunked_means(prototype_bytes);
+    check(hipMemcpy(whole_means.data(), other.d_sub_means, prototype_bytes, hipMemcpyDeviceToHost));
+    check(hipMemcpy(chunked_means.data(), incremental.d_sub_means, prototype_bytes, hipMemcpyDeviceToHost));
     require(whole_means == chunked_means, "incremental prototype differs from single-shot");
     incremental.invalidate_from(2048);
     require(!plan_prefill_spans_f32(incremental, cfg, dq.p, q_start, anchor, end, heads, kv, dim, inc, nullptr, nullptr, nullptr), "rewind must fail closed");
@@ -120,16 +139,15 @@ void run() {
     require(plan_prefill_spans_f32(incremental, cfg, dq.p, q_start, anchor, end, heads, kv, dim, inc, nullptr, nullptr, nullptr), "rebuild after rewind");
     require(same(changed, inc), "rewind rebuild differs");
 
-    // VRAM budget: completed prototypes cost 1024 B per 64-token block per
-    // physical head == 2048 B per 128 tokens per head (kept from V4).
+    // Verify actual allocation accounting, independent of the quantized data.
     const size_t active_bytes = size_t(kv) * dim * sizeof(float);
     const size_t score_bytes = size_t(incremental.cap_scores) * sizeof(float);
     const size_t bytes = incremental.allocated_bytes();
     require(incremental.cap_blocks > 0, "index capacity is allocated");
     const size_t per_block_head = (bytes - active_bytes - score_bytes) /
         (size_t(incremental.cap_blocks) * size_t(kv));
-    require(per_block_head == size_t(kSubBlocksPerBlock) * dim * 2, "prototype bytes per block per head");
-    require(per_block_head * 2 <= 2048, "index is at least 2x smaller than 2048 B per 128 tokens per head");
+    require(per_block_head == size_t(kSubBlocksPerBlock) * (dim + sizeof(float)),
+            "one signed byte per dimension and one FP32 step per prototype");
 
     // --- Ratio-K budget regression: sink 4x64 + recent 8x64 sit INSIDE k_m ---
     {

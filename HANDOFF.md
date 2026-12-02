@@ -31,6 +31,101 @@ bash tools/delivery_smoke.sh
 `runtime.hpp:83` 的只读 `nodiscard`）。已跑真机 RX 6800 V4 真实物理显存回收实测（见下方
 「真机实测」与 checkpoint）；未改服务默认、未重启部署服务。
 
+## 最终验收（当前状态；上方与 V4/V5 各节的 md5、`14/18` 均为历史轮次记录）
+
+原始证据：`/tmp/polystrata_final_e2e/{none,bfla_no_hachi,all4}.log` + `summary.json`
+（同一二进制、逐请求 `DONE` 与逐 token 墙钟）。
+
+- 二进制：`build/wip-sage/upstream/strata-poly` md5 `8f4d349f0cea12d1f6d292759131bbfe`；
+  `cmake --build build/wip-sage --target strata-poly -j4` 无待办、exit 0。
+- 上游：`git -C third_party/upstream status --porcelain` 为空，HEAD
+  `d62dfacbe185dfbb447e79c5fb1091ae189afc64`（零改上游）。
+- 运行卫生：RX 6800 空闲基线显存 `101,982,208 B`（本卡复测仍为该值），无残留 `strata-poly`；
+  三臂 `exit 0` 后的终态显存分别为 `none` `128,573,440 B`、`bfla_no_hachi` `101,982,208 B`、
+  `all4` `101,982,208 B`（仅 `none` 未完全回到基线，如实记录，不作「三臂均回基线」的断言）。
+- **自动门禁 88/88 PASS**：`tools/verify_modules.py` **18/18**、`tools/bench_modules_test.py` 8/8、
+  baseline 4/4、TurboQuant GPU 8/8、LeapQuant 23/23、HachiWare 23/23、core/BFLA 4/4；
+  另 3/3 关模块 0-seam 检查（`none`=0、`bfla_no_hachi`=17、`all4`=18 = 14 `turboquant-kv` + 4 `leapquant-v3`，零冲突）。
+
+真机 16K 三臂（RX 6800，`--max-context 32768 --kv q8_0 --vram-reserve-mib 512
+--expert-gpu-reserve-mib 0 --batch 0`；每臂 `GEN 16` → `GEN 1` 预热 → `GEN 16`，`reused=0` 全程重读 16,384 token）：
+
+| 臂 | 冷 prefill (ms) | 冷 decode (ms → tok/s) | 冷 drafts | 暖 prefill (ms) | 暖 decode (ms → tok/s) | 暖 drafts | READY VRAM (B) | 冷活动 (B) | 暖活动 (B) | 退出终态 (B) |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `none` | 11489.8 | 129.5 → 123.55212355212355 | 14/14 | 13707.8 | 171.2 → 93.45794392523365 | 13/18 | 16375607296 | 16398147584 | 16398213120 | 128573440 |
+| `bfla_no_hachi` | 13129.5 | 346.9 → 46.122801960219086 | 14/14 | 15544.2 | 440.7 → 36.30587701384162 | 13/18 | 16097964032 | 16166207488 | 16166273024 | 101982208 |
+| `all4` | 16717.4 | 568.5 → 28.14423922603342 | 14/14 | 18727.4 | 743.8 → 21.511158913686476 | 13/18 | 15929851904 | 16105189376 | 16105283584 | 101982208 |
+
+- VRAM 换算（与上表同一字节数，2 位小数）：READY 15,617.01 / 15,352.21 / 15,191.89 MiB；
+  冷活动 15,638.49 / 15,417.30 / 15,359.11 MiB；暖活动 15,638.55 / 15,417.36 / 15,359.20 MiB；
+  退出终态 122.62 / 97.26 / 97.26 MiB；空闲基线 `101,982,208 B` = 97.26 MiB。
+- 三臂冷、暖两次 `GEN 16` 的 **first16 全部与 native 逐位一致**
+  （`2,18202,2495,450,39,13936,9306,288,558,220,113927,271,550,220,124843,101706`）；
+  每臂冷/暖两条 `DONE` 行的 16 个 token 完全相同，`reused=0`（全程重读 16,384 token）。
+- **同条件对比（冷对冷、暖对暖；基线为 K-027 同一 16K 协议、Split-K 之前，
+  `/tmp/polystrata_t059_verify/all4.json`）**：`all4` 冷
+  `21.598272138228946 → 28.14423922603342 tok/s`（+30.3%）、暖
+  `14.751982297621243 → 21.511158913686476 tok/s`（+45.8%）。K-029 曾把暖 `21.511` 与冷 `21.598`
+  直接相比而判负；配对同条件后冷、暖两个条件均为改善。更早的预热记录
+  `15.163002274450339 tok/s`（`/tmp/polystrata_t059_verify/no_graph_evict/all4.json`）对本次暖
+  `21.511` 为 +41.9%；冷 `28.144` 对旧预热 `15.163` 的 +85.6% 属跨条件，不作提速结论。
+- **prefill**：`all4` `16717.4 ms`（冷）/ `18727.4 ms`（暖）对历史生产日志 `24.857 s` 为
+  −32.7% / −24.7%，但配对同条件仍是 `none` `11489.8 ms` 的 1.45×、`none` 暖 `13707.8 ms` 的 1.37×
+  ⇒ 未达生产速度，`all4` 保持 opt-in。
+- `all4` 相对 `none`：READY −445,755,392 B（−425.11 MiB）、冷活动 −292,958,208 B（−279.39 MiB）、
+  暖活动 −292,929,536 B（−279.36 MiB）。
+
+**粗大误差修复（本轮已完成并复验）**
+
+- `K-012` LeapQuant：FP16 残差尺度下溢——原先被舍入成 0 的 scale 又被替换成 1，抹掉了本可表示的
+  小值；改为保留下溢后的可表示值并补 GPU 回归。`K-020` 受控 A/B（固定输入、每步重建状态、
+  5 预热 + 60 次 HIP event、正/反两序）确认只保留 paired reduction 与两处 FP16 修正（`readout.hip` 未改）；
+  LeapQuant 23/23 CTest 通过，GPU 输出 rel_l2 `0.00100165` / state rel_l2 `0.00194163`。
+- `K-014` HachiWare：INT8 收窄前先饱和、非法观察窗几何直接拒绝驱逐、删除不可达的 Q8-V unseal 路径；
+  FP64 稠密重建 rank 80/96 最大误差 `6.60e-8`（`n_rot=64`）/ `8.15e-8`（`n_rot=256`）。
+- `K-025`/`K-027` HachiWare：rewind 后仍可能命中嵌入旧封存几何/路由/指针的录制图键，unseal 一步
+  又可能复用普通稠密图绕过直接封存。修复在 `features/turboquant-kv/src/seams.cpp:425-429`
+  （rewind 丢弃封存相关录制）与 `:465-476`（区分 dense / seal-pending / sealed 图键），并把 SCB 均值
+  与 EB 打分中的跨块无序 FP32 累加改为固定顺序归约（`hachi_attention.hip:347-390, 525-543,
+  2256-2262, 2312-2319`）。回归 `hachi_attention_test.cpp:933-1019`（初始映射上 seal+punch 另一份
+  payload，再 reset/remap/re-prefill/reseal 三次逐字节比对）实测
+  `PASS: cold and remapped Hachi reseals decode bit-exactly`；上述三臂即其冷/暖一致性的活体验证。
+
+**论文复杂度削减（本轮已完成）**
+
+- `K-013` BFLA 打包稀疏 prefill：同 tile 内 80 次 QK + 80 次 WV 调度并为 1+1（16 Q × 16,384 键、
+  保留 5,120、80 个不连续 run），稀疏注意力 `5.074 → 0.902 ms`（**5.63×**）；单 tile 聚合
+  `QK 2.943 → 0.065 ms`、`WV 0.888 → 0.769 ms`、合计 `3.831 → 0.835 ms`（`score_means`
+  `38.945 → 35.718 µs`，端到端规划中位 `374.048 → 368.918 µs`）。BFLA 原型改 INT8 有符号子块均值：
+  `32 → 16.25 B/token`（16K `524,288 → 266,240 B`、64K `2,097,152 → 1,064,960 B`、
+  256K `8,388,608 → 4,259,840 B`，10 层 `80 → 40.625 MiB`）；实测 16K 含 score scratch 的分配
+  `542,720 → 282,624 B`。score 与 weight 共用同一 tile，5,120 键 × 16 Q × 16 heads 口径
+  `10 → 5 MiB`（另有界行映射：本例 20 KiB、上限 128 KiB），引擎分配上限不变。codec 行宽不变
+  （SAW 528 / Turbo3V+Q8K 744 / Turbo4K3V 464 vs native Q8 1,088 B/token/层）。
+- `K-014` HachiWare 封存工作区：`17,106,944 → 2,623,488 B/层`（17.11 → 2.62 MB，**−84.7%**），
+  compact payload 5,367,936 B 不变（dense 逻辑 8,650,752 B）；16K 暖封存中位 `277.163 → 265.263 ms`、
+  GPU decode `26.627 → 24.421 ms`（单层隔离测量，不是 Sage TTFT 或服务吞吐）。
+- `K-028` HachiWare Split-K FlashDecoding：`O(N) → O(N/S + log S)` 且保持确定性有序合并；
+  4K `59.961 → 5.770 ms`/10 层步（**10.39×**）、16K `243.356 → 22.364 ms`（**10.88×**），
+  单 slice 共享工作区 524,256 B、两槽合计 1,048,512 B（< 1 MiB）。
+- `K-011`/`K-020` LeapQuant：合并 key/query 块归约后的受控固定输入 A/B/C（A=`67e81b9` 基线、
+  B=仅加两处 FP16 修正、C=当前核），首序/反序 decode `A 0.032111/0.031617`、`B 0.031933/0.036825`、
+  `C 0.034638/0.030247 ms`；prefill `A 4.433128/4.432358`、`B 4.745153/4.742823`、
+  `C 4.611852/4.611438 ms`。decode 属轮次噪声，prefill C 快于 B、慢于 A——如实保留，不外推。
+
+**诚实残留（未关闭）**
+
+- `T-019` HachiWare 的 `HERD_HACHI_AUTO_ROUTE` 只是**运行期路由控制**（比较两物理头的 SCB
+  解释方差与 EB 保留率），不消费离线校准分数、不认证 calibrated map、也不实现论文的 anchor
+  refresh 与 active budget；离线校准/held-out 评估仍未做。
+- `T-032` prompt 末 token（prompt-terminus）的封存/规划边界口径仍是开放项，本轮未重测、未裁决。
+- `T-035` LeapQuant 论文 Eq.7 key-row smoothing 的 §8.2 消融门未做：须先有 smoothing on/off 与
+  量化轴/粒度消融才谈格式或质量结论（存储代价为 128 FP16 key-row 因子 `+256 B/head`，
+  41,024 → 41,280 B/head，+0.624%）。
+- `T-063` 16K 稠密 SAW4 的 top-2 logit 间距窄（`2` 与 `271` 之间 margin 很小），
+  确定性/边界容错仍需专门证据。
+- 生产默认不变：`HERD_MODULES=turboquant-kv`、`HERD_TQ_KV=turbo4k3v`，BFLA/Hachi/Leap 仍 opt-in。
+
 ## 当前可用与未完成
 
 - **正常产品**：保留 TurboQuant、YaRN、检查点缓冲池和专家常驻策略；
@@ -46,7 +141,8 @@ bash tools/delivery_smoke.sh
   1.56481→**0.24341**，SAW 则反超现网默认 24–33%），v4 一轮**把净 VRAM 节省从 0 做到真实可测**
   （`--batch 2` 启动省 **134.04 MiB**；16K `all4` 活动显存省 **254.90 MiB**，其中 10 层 VMM
   hole-punch 净 KV 省 **+28.83 MiB**）。
-  四合一 `HERD_SEAM_TRACE=1` 报 **17 条 seam = 13（turboquant-kv）+ 4（leapquant-v3）零冲突**；
+  四合一 `HERD_SEAM_TRACE=1` 报 **18 条 seam = 14（turboquant-kv，含 `head_key`）+ 4（leapquant-v3）零冲突**
+  （Hachi 关的 `bfla_no_hachi` 为 17 条 = 13 + 4）；
   所有非法开关值 `bogus` 及 `saw4k4v+HERD_TURBOQUANT_DIAG_Q8=1` 均 `SIGABRT(134)` fail-closed。
 - **SAW-K4V4 v2**：`Format::saw_h128_g128_k4v4_f16_v2`，**528 B/层/token**（K、V 同在 128 点
   Rademacher WHT 旋转域；每物理头 2 个 FP16 scale 即 G128；固定 3 候选 MSE 裁剪；禁码 `0x8`；
@@ -316,8 +412,8 @@ HERD_BFLA=1 HERD_HACHI=1 HERD_LEAP=1`，4608-token，`--max-context 16384 --batc
 6. **长 prefill 的派发病态点仍真实存在。** `--max-context 262144` 下 `chunk_=4`，16K/32K
    长 prefill 会被 dispatch 拖慢（记录在案）；BFLA 在长上下文的真实加速比需在 `chunk_` 正常
    的 32K 档单独实测，不能用 262144 档的慢样本外推。
-7. **零冲突 seam 是四功能共存的前提。** 四功能只靠 **单一 KV owner + 单一 GDN owner、17 条互斥 seam**
-   共存（13 在 `turboquant-kv`、4 在 `leapquant-v3`），共享的 `copy_seq` 只作失效通知而不各装一套。
+7. **零冲突 seam 是四功能共存的前提。** 四功能只靠 **单一 KV owner + 单一 GDN owner、17/18 条互斥 seam**
+   共存（Hachi 关/开：13/14 在 `turboquant-kv`、4 在 `leapquant-v3`），共享的 `copy_seq` 只作失效通知而不各装一套。
    **v4 起「原位压缩换的是带宽、不是显存」这条已被打破**：HachiWare 用 INT8 SCB + compact EB +
    L2 `VmmKvPlane` 的 2 MiB VMM hole-punch 把已封存中段 KV 物理返还驱动；LeapQuant 用
    `Qwen35::recurrent_floats()` 压缩步长让 30 层 GDN 状态按更小 stride 分配。真机实测

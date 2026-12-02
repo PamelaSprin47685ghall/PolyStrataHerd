@@ -4,9 +4,10 @@ Scope: the Turbo3 value cache for the pinned Qwen35 engine. Every row below stat
 what was run, or says why it was not run. Throughput numbers belong in
 `MEASUREMENTS.md`; this file records pass/fail against the gates.
 
-Current binary: `build-turbo/upstream/strata-poly`, md5
-`b7dcae63311b1f399b8f3941c347f417`, `--batch 2 --max-context 262144 --kv q8_0
---vram-reserve-mib 1024`.
+Canonical binary: `build/wip-sage/upstream/strata-poly`; the service profile
+configures `--batch 2 --max-context 524288 --kv q8_0 --vram-reserve-mib 512`.
+The historical measurements below used a different binary and 262144 context;
+they do not establish full-load capacity for the current profile.
 
 The md5 chain of this node: `565cd94f` (spilled score kernel) → `a140f9e0` (D6, score
 rewrite) → `240a571b` (D7, value split + merge) → `48aa3504` (D8, vectorised encode).
@@ -17,8 +18,8 @@ every visible cache above 4096 keys; §「D12」 records its 65k numbers.
 ## Reproduction
 
 ```sh
-cmake --build build-turbo --target herd-turbo3-codec-test herd-turbo3-attention-test herd-turbo3-overhaul-test -j4
-ctest --test-dir build-turbo -R 'turbo3' --output-on-failure    # 3/3
+cmake --build build/wip-sage --target herd-turbo3-codec-test herd-turbo3-attention-test herd-turbo3-overhaul-test -j4
+ctest --test-dir build/wip-sage -R 'turbo3' --output-on-failure
 ```
 
 ## 2026-11-27 pass 2 — D9 (reverted) and D10 (batched fast path)
@@ -43,7 +44,7 @@ single-stream score kernel cheap (8 heads on the lanes, two shuffles a key) make
 shared split kernel *slower*, twice over — 3% at 512 and 2x at 65k. Register pressure is
 per-kernel, not per-idea.
 
-## Current status (overhaul architecture)
+## Historical status (overhaul architecture)
 
 | Gate | Line | Measured | Status |
 |---|---|---|---|
@@ -63,7 +64,7 @@ per-kernel, not per-idea.
 | Period degeneration | uniq / period not worse than `none` | tq uniq **184**, best period 21, longest run 8 (none: 172 / 91 / 10) | **PASS** |
 | First 8 tokens vs `none` | bit-identical | `271, 248068, 198, 8160, 579, 264, 7047, 1817` in all three interleaved rounds | PASS |
 | Module off ⇒ zero behaviour change | bit-identical to the zero-patch baseline | `HERD_MODULES=none` installs no seam at all (`[herd] no seams in this image; nothing to install`) | PASS |
-| `HERD_MODULES=turboquant-kv` seam count | 11 live | `HERD_SEAM_TRACE=1` prints 11 seams with addresses | PASS |
+| Historical `HERD_MODULES=turboquant-kv` seam count | 11 live | The then-current configuration printed 11; counts are dynamic: 0 unarmed, 11 base, 13 with BFLA, 14 with Hachi; earlier revisions can show 12 | PASS (historical) |
 | 65k prefill (65536 tokens, `GEN 128`) | ≤1.1× | **1.225× ahead** (805.26 vs 657.34 tok/s; 81.4 vs 99.7 s), first 8 tokens identical | **PASS** |
 | 65k decode, 127 intervals (fused, `b7dcae63`) | ≥ 1.0 | **1.24–1.38** — `tq` rounds at 46.98 and 50.27 tok/s against `none` at 37.77 and 36.31; 1.2438 is the floor, 1.384 the ceiling; first8 identical to `none` in every round | **PASS** |
 | 65k decode, previous split path (`7f201116`) | ≥0.95 | 0.9328 (34.28 vs 36.75 tok/s) | superseded by D12 |

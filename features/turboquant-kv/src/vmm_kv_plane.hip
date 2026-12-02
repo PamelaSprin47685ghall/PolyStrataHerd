@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <thread>
@@ -118,6 +119,25 @@ inline void* chunk_ptr(void* base, std::size_t chunk_index, std::size_t chunk_by
     return static_cast<std::uint8_t*>(base) + chunk_index * chunk_bytes;
 }
 
+// After unmapping, there is no safe way to report the chunk as mapped or to
+// reuse its VA while losing ownership of the handle. Fail closed on driver
+// release errors, including errors on cleanup paths that cannot report failure.
+void release_handle(hipMemGenericAllocationHandle_t handle) noexcept {
+    const auto err = hipMemRelease(handle);
+    if (err != hipSuccess) {
+        std::fprintf(stderr, "VmmKvPlane: hipMemRelease: %s\n", hipGetErrorString(err));
+        std::abort();
+    }
+}
+
+void unmap_for_cleanup(void* ptr, std::size_t bytes) noexcept {
+    const auto err = hipMemUnmap(ptr, bytes);
+    if (err != hipSuccess) {
+        std::fprintf(stderr, "VmmKvPlane: cleanup hipMemUnmap: %s\n", hipGetErrorString(err));
+        std::abort();
+    }
+}
+
 }  // namespace
 
 bool query_vmm_support(int device, std::size_t* out_min_granularity) noexcept {
@@ -189,10 +209,13 @@ bool VmmKvPlane::reserve(std::size_t max_rows, std::size_t row_bytes, int device
     if (raw_bytes > (std::numeric_limits<std::size_t>::max)() - chunk_bytes) return false;
     const std::size_t reserved = align_up(raw_bytes, chunk_bytes);
     const std::size_t num_chunks = reserved / chunk_bytes;
+    // Allocate host metadata before acquiring the VA reservation.
+    handles_.assign(num_chunks, 0);
 
     DeviceGuard guard(device);
     void* va = nullptr;
     if (hipMemAddressReserve(&va, reserved, chunk_bytes, nullptr, 0) != hipSuccess || va == nullptr) {
+        handles_.clear();
         (void)hipGetLastError();
         return false;
     }
@@ -206,7 +229,6 @@ bool VmmKvPlane::reserve(std::size_t max_rows, std::size_t row_bytes, int device
     mapped_chunks_ = 0;
     punched_chunks_ = 0;
     total_punched_bytes_ = 0;
-    handles_.assign(num_chunks, 0);
     return true;
 }
 
@@ -218,15 +240,12 @@ bool VmmKvPlane::map_chunk_indices(const std::vector<std::size_t>& indices, bool
     const hipMemAllocationProp prop = make_device_prop(device_);
     const hipMemAccessDesc access = make_rw_access(device_);
 
-    std::vector<std::size_t> newly_mapped;
-    newly_mapped.reserve(indices.size());
-
     auto rollback = [&]() noexcept {
-        for (std::size_t idx : newly_mapped) {
+        for (std::size_t idx : indices) {
             if (handles_[idx] != 0) {
                 void* ptr = chunk_ptr(va_, idx, chunk_bytes_);
-                (void)hipMemUnmap(ptr, chunk_bytes_);
-                (void)hipMemRelease(decode_handle(handles_[idx]));
+                unmap_for_cleanup(ptr, chunk_bytes_);
+                release_handle(decode_handle(handles_[idx]));
                 handles_[idx] = 0;
                 --mapped_chunks_;
             }
@@ -235,11 +254,7 @@ bool VmmKvPlane::map_chunk_indices(const std::vector<std::size_t>& indices, bool
     };
 
     for (std::size_t idx : indices) {
-        if (idx >= handles_.size()) {
-            rollback();
-            return false;
-        }
-        if (handles_[idx] != 0) continue;
+        // Callers supply only missing indices.
 
         hipMemGenericAllocationHandle_t handle{};
         if (hipMemCreate(&handle, chunk_bytes_, &prop, 0) != hipSuccess) {
@@ -248,32 +263,31 @@ bool VmmKvPlane::map_chunk_indices(const std::vector<std::size_t>& indices, bool
         }
         void* ptr = chunk_ptr(va_, idx, chunk_bytes_);
         if (hipMemMap(ptr, chunk_bytes_, 0, handle, 0) != hipSuccess) {
-            (void)hipMemRelease(handle);
+            release_handle(handle);
             rollback();
             return false;
         }
         if (hipMemSetAccess(ptr, chunk_bytes_, &access, 1) != hipSuccess) {
-            (void)hipMemUnmap(ptr, chunk_bytes_);
-            (void)hipMemRelease(handle);
+            unmap_for_cleanup(ptr, chunk_bytes_);
+            release_handle(handle);
             rollback();
             return false;
         }
         handles_[idx] = encode_handle(handle);
         ++mapped_chunks_;
-        newly_mapped.push_back(idx);
     }
-
-    if (newly_mapped.empty()) return true;
 
     // Settle ROCm Linux VMM page tables before issuing any stream memset/kernel.
     vmm_settle(device_);
 
     if (zero_fill) {
         const hipStream_t hip_stream = reinterpret_cast<hipStream_t>(stream);
-        for (std::size_t idx : newly_mapped) {
+        for (std::size_t idx : indices) {
             void* ptr = chunk_ptr(va_, idx, chunk_bytes_);
             if (hipMemsetAsync(ptr, 0, chunk_bytes_, hip_stream) != hipSuccess) {
-                (void)hipGetLastError();
+                // Earlier clears on this stream must retire before rollback.
+                if (hipStreamSynchronize(hip_stream) != hipSuccess) std::abort();
+                rollback();
                 return false;
             }
         }
@@ -308,7 +322,8 @@ std::size_t VmmKvPlane::punch_hole(std::size_t first_row, std::size_t end_row, v
     const std::size_t byte_begin = first_row * row_bytes_;
     const std::size_t byte_end = clamped_end * row_bytes_;
     const std::size_t c_begin = ceil_div(byte_begin, chunk_bytes_);
-    const std::size_t c_end = byte_end / chunk_bytes_;
+    // At the reservation end any rounded-up padding shares no live row.
+    const std::size_t c_end = clamped_end == max_rows_ ? handles_.size() : byte_end / chunk_bytes_;
     if (c_begin >= c_end) return 0;
 
     bool any_live = false;
@@ -334,8 +349,11 @@ std::size_t VmmKvPlane::punch_hole(std::size_t first_row, std::size_t end_row, v
         if (handles_[c] == 0) continue;
         void* ptr = chunk_ptr(va_, c, chunk_bytes_);
         const hipMemGenericAllocationHandle_t h = decode_handle(handles_[c]);
-        (void)hipMemUnmap(ptr, chunk_bytes_);
-        (void)hipMemRelease(h);
+        if (hipMemUnmap(ptr, chunk_bytes_) != hipSuccess) {
+            (void)hipGetLastError();
+            break;
+        }
+        release_handle(h);
         handles_[c] = 0;
         --mapped_chunks_;
         ++punched_chunks_;
@@ -371,8 +389,7 @@ std::size_t VmmKvPlane::mapped_end_row_from(std::size_t start_row) const noexcep
     while (c < handles_.size() && handles_[c] != 0) ++c;
     if (c >= handles_.size()) return max_rows_;
 
-    // First row of the first unmapped chunk; may sit at or before start_row when
-    // the covering chunk itself is unmapped.
+    // Floor, not ceil: the row straddling a byte boundary is not wholly mapped.
     const std::size_t hole_row = (c * chunk_bytes_) / row_bytes_;
     if (hole_row <= start_row) return start_row;
     return (std::min)(hole_row, max_rows_);
@@ -436,8 +453,11 @@ bool VmmKvPlane::copy_mapped_from(const VmmKvPlane& src, std::size_t end_row, vo
             if (handles_[c] == 0) continue;
             void* ptr = chunk_ptr(va_, c, chunk_bytes_);
             const hipMemGenericAllocationHandle_t h = decode_handle(handles_[c]);
-            (void)hipMemUnmap(ptr, chunk_bytes_);
-            (void)hipMemRelease(h);
+            if (hipMemUnmap(ptr, chunk_bytes_) != hipSuccess) {
+                (void)hipGetLastError();
+                return false;
+            }
+            release_handle(h);
             handles_[c] = 0;
             --mapped_chunks_;
         }
@@ -461,12 +481,15 @@ void VmmKvPlane::release() noexcept {
             if (handles_[c] == 0) continue;
             void* ptr = chunk_ptr(va_, c, chunk_bytes_);
             const hipMemGenericAllocationHandle_t h = decode_handle(handles_[c]);
-            (void)hipMemUnmap(ptr, chunk_bytes_);
-            (void)hipMemRelease(h);
+            unmap_for_cleanup(ptr, chunk_bytes_);
+            release_handle(h);
             handles_[c] = 0;
         }
-        (void)hipMemAddressFree(va_, reserved_bytes_);
-        (void)hipGetLastError();
+        const auto err = hipMemAddressFree(va_, reserved_bytes_);
+        if (err != hipSuccess) {
+            std::fprintf(stderr, "VmmKvPlane: hipMemAddressFree: %s\n", hipGetErrorString(err));
+            std::abort();
+        }
     }
     va_ = nullptr;
     device_ = 0;

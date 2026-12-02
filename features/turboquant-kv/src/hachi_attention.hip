@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -11,22 +12,48 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace herd::hachi {
+
+struct DecodeWorkspace {
+    hipStream_t stream;
+    void* data = nullptr;
+    size_t capacity = 0;
+};
+
 namespace {
 
 constexpr int kHeadDim = 256;
 constexpr int kMaxRank = 256;
 constexpr int kTile = 16;
 constexpr int kChunkRows = 32;
+constexpr int kGramSlabRows = 2048;
 constexpr int kMaxObsQueries = 16;                 // observation-window cap (seal cost guard)
 constexpr uint16_t kHalfNanBits = 0x7e00u;         // canonical quiet NaN sentinel
 constexpr float kTurboUnit = 0.08838834764831845f; // 1 / sqrt(128)
+
+struct DecodePartial {
+    float weighted_v[kHeadDim];
+    float max_score;
+    float sum;
+};
+
+// Dedicated slices let independent capture/replay streams overlap without
+// events or shared writes. The total budget holds across streams and devices.
+constexpr size_t kDecodeWorkspaceSlots = 2;
+constexpr size_t kDecodePartialCapacity = (size_t(1) << 20) /
+    (kDecodeWorkspaceSlots * sizeof(DecodePartial));
+constexpr size_t kDecodeWorkspaceBytes = kDecodePartialCapacity * sizeof(DecodePartial);
+constexpr int kMaxDecodeSplits = 16;
+constexpr int kDecodeRowsPerSplit = 128;
 
 // Single-EB-head compact row strides per supported KV codec.
 // All three codecs lay out physical heads contiguously within each row, so row `r`,
@@ -271,22 +298,12 @@ __device__ __forceinline__ float hc_block_max256(float v, int d, float* warp_buf
 }
 
 // ============================================================================
-// Seal kernels: streaming 256x256 Gram (G_K, G_V), EB scoring, projection
-// ============================================================================
-
-// ============================================================================
-// EB causal scoring kernels (R4)
-// ============================================================================
-
-// ============================================================================
 // Seal kernels: centered streaming Gram (G_K, G_V), EB scoring, projection
 // ============================================================================
 
-// Computes upper-triangle 16x16 tiles of symmetric 256x256 CENTERED Gram matrices
-// G_K = (X_K - mu_K)^T (X_K - mu_K) (grid.z == 0) and G_V analogously
-// (grid.z == 1) for scb_head over rows [sink, sink + mid_len), mirroring each
-// upper tile to the lower half. Zero atomic contention, zero large intermediate
-// sample buffers. mu_k/mu_v are FP32[256] device column means.
+// Centered Gram, in upper-triangle 16x16 tiles mirrored to the lower half.
+// Plane 0 is K and plane 1 is V. Pre-RoPE K can be supplied one slab at a
+// time; all slabs share the global means and accumulate in stream order.
 __global__ void hachi_gram_kernel(const int8_t* __restrict__ k_codes,
                                   const uint16_t* __restrict__ k_scales,
                                   const unsigned char* __restrict__ v_blocks,
@@ -294,11 +311,12 @@ __global__ void hachi_gram_kernel(const int8_t* __restrict__ k_codes,
                                   float* __restrict__ g_k, float* __restrict__ g_v,
                                   const float* __restrict__ mu_k, const float* __restrict__ mu_v,
                                   int kv_heads, int scb_head, int sink, int mid_len,
-                                  int codec_id, const float* __restrict__ mid_k_pre = nullptr) {
+                                  int codec_id, const float* __restrict__ mid_k_pre,
+                                  int first_plane, bool add) {
     const int tx = blockIdx.x;  // 0..15 (col tile)
     const int ty = blockIdx.y;  // 0..15 (row tile)
     if (ty > tx) return;
-    const int is_v = blockIdx.z;  // 0 = K, 1 = V
+    const int is_v = first_plane + blockIdx.z;
 
     const int tid = threadIdx.x;  // 0..255
     const int lr = tid >> 4;      // 0..15
@@ -321,12 +339,12 @@ __global__ void hachi_gram_kernel(const int8_t* __restrict__ k_codes,
                 const int dc = tx * kTile + lc;
                 if (is_v == 0) {
                     const float kvv = mid_k_pre
-                        ? mid_k_pre[(size_t(sink) + base + r - size_t(sink)) * kHeadDim + dr]
+                        ? mid_k_pre[(size_t(base) + r) * kHeadDim + dr]
                         : hc_unpack_k(k_codes, k_scales, phys, kv_heads, scb_head, dr, codec_id);
                     s_row[r][lc] = kvv - mu_k[dr];
                     s_col[r][lc] = (tx == ty) ? s_row[r][lc]
                                               : (mid_k_pre
-                                                     ? mid_k_pre[(size_t(sink) + base + r - size_t(sink)) * kHeadDim + dc]
+                                                     ? mid_k_pre[(size_t(base) + r) * kHeadDim + dc]
                                                      : hc_unpack_k(k_codes, k_scales, phys, kv_heads, scb_head, dc, codec_id)) - mu_k[dc];
                 } else {
                     s_row[r][lc] = hc_unpack_v(v_blocks, v_scales, phys, kv_heads, scb_head, dr, codec_id) - mu_v[dr];
@@ -343,84 +361,70 @@ __global__ void hachi_gram_kernel(const int8_t* __restrict__ k_codes,
     }
 
     float* dst = (is_v == 0) ? g_k : g_v;
+    if (add) acc += dst[d_row * kHeadDim + d_col];
     dst[d_row * kHeadDim + d_col] = acc;
     if (tx != ty) {
         dst[d_col * kHeadDim + d_row] = acc;
     }
 }
 
-// Streaming column-mean kernel (R1): accumulates per-column sums of (optionally
-// Pre-RoPE-un-rotated) K and V over [sink, sink + mid_len) with cross-block atomicSum,
-// then divides by mid_len. Pre-RoPE path happens in the caller via a TEMPORARY
-// elementwise transform of the Gram-input buffer: for each row, unpack K -> T_inv ->
-// inverse Neox RoPE -> host accumulates. That transform is performed by
-// hachi_mid_unpack_pre_kernel (one block per row) instead of an elementwise pre-pass,
-// so this kernel stays a simple streaming accumulator.
-//
-// Grid: (mid_len blocks, 256 threads). Each block handles one mid row; all blocks
-// atomicAdd into out_mu (size 256 floats, zeroed before launch).
-__global__ void hachi_mu_accum_kernel(const int8_t* __restrict__ k_codes,
-                                      const uint16_t* __restrict__ k_scales,
-                                      const unsigned char* __restrict__ v_blocks,
-                                      const uint16_t* __restrict__ v_scales,
-                                      float* __restrict__ out_mu_k,
-                                      float* __restrict__ out_mu_v,
-                                      int kv_heads, int head, int sink,
-                                      int mid_len, int codec_id) {
-    const int m = blockIdx.x;  // chunk index chunk_idx
-    const int tid = threadIdx.x;
-    if (m >= mid_len) return;
-    const int64_t phys = int64_t(sink) + m;
-    const float kv = hc_unpack_k(k_codes, k_scales, phys, kv_heads, head, tid, codec_id);
-    const float vv = hc_unpack_v(v_blocks, v_scales, phys, kv_heads, head, tid, codec_id);
-    atomicAdd(out_mu_k + tid, kv / float(mid_len));
-    atomicAdd(out_mu_v + tid, vv / float(mid_len));
+constexpr int kMeanRows = 32;
+
+// Fixed row groups and a fixed merge order: unordered floating-point atomics
+// perturb the centered Gram and can change the quantized factors on reseal.
+template <bool PreRope>
+__global__ void hachi_mean_partials(const int8_t* k_codes, const uint16_t* k_scales,
+                                    const unsigned char* v_blocks, const uint16_t* v_scales,
+                                    float* partials, int kv_heads, int head, int sink,
+                                    int mid_len, int n_rot, float theta_scale, int codec_id) {
+    const int first = int(blockIdx.x) * kMeanRows;
+    const int end = min(first + kMeanRows, mid_len);
+    const int d = threadIdx.x;
+    float k = 0.0f, v = 0.0f;
+    __shared__ float row[kHeadDim];
+    for (int i = first; i < end; ++i) {
+        const int64_t phys = int64_t(sink) + i;
+        const float kd = hc_unpack_k(k_codes, k_scales, phys, kv_heads, head, d, codec_id);
+        if constexpr (PreRope) {
+            row[d] = kd;
+            __syncthreads();
+            if (codec_id != int(herd::turbo3::KvCodec::kTurbo3V))
+                hc_wht_double128(row, d, true);
+            hc_rope_invert(row, d, n_rot, theta_scale, phys);
+            __syncthreads();
+            k += row[d];
+            __syncthreads();
+        } else {
+            k += kd;
+        }
+        v += hc_unpack_v(v_blocks, v_scales, phys, kv_heads, head, d, codec_id);
+    }
+    const size_t base = size_t(blockIdx.x) * (2 * kHeadDim) + d;
+    partials[base] = k;
+    partials[base + kHeadDim] = v;
 }
 
-// Streaming column-mean for V only (used when Pre-RoPE un-touches K): accumulates
-// per-column sums of V over [sink, sink + mid_len) with cross-block atomicSum.
-__global__ void hachi_mu_v_only_kernel(const unsigned char* __restrict__ v_blocks,
-                                       const uint16_t* __restrict__ v_scales,
-                                       float* __restrict__ out_mu_v,
-                                       int kv_heads, int head, int sink, int mid_len,
-                                       int codec_id) {
-    const int m = blockIdx.x;
-    const int tid = threadIdx.x;
-    if (m >= mid_len) return;
-    const int64_t phys = int64_t(sink) + m;
-    const float vv = hc_unpack_v(v_blocks, v_scales, phys, kv_heads, head, tid, codec_id);
-    atomicAdd(out_mu_v + tid, vv / float(mid_len));
-}
-__global__ void hachi_mu_k_pre_kernel(const int8_t* __restrict__ k_codes,
-                                      const uint16_t* __restrict__ k_scales,
-                                      float* __restrict__ out_mu_k,
-                                      int kv_heads, int head, int sink, int mid_len,
-                                      int n_rot, float theta_scale, int codec_id) {
-    const int m = blockIdx.x;
-    const int tid = threadIdx.x;
-    if (m >= mid_len) return;
-    const int64_t phys = int64_t(sink) + m;
-    __shared__ float rec[kHeadDim];
-    rec[tid] = hc_unpack_k(k_codes, k_scales, phys, kv_heads, head, tid, codec_id);
-    __syncthreads();
-    if (codec_id != int(herd::turbo3::KvCodec::kTurbo3V))
-        hc_wht_double128(rec, tid, true);
-    hc_rope_invert(rec, tid, n_rot, theta_scale, phys);
-    __syncthreads();
-    atomicAdd(out_mu_k + tid, rec[tid] / float(mid_len));
+__global__ void hachi_merge_means(const float* partials, float* mk, float* mv,
+                                  int groups, int mid_len) {
+    const int d = threadIdx.x;
+    float k = 0.0f, v = 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        const size_t base = size_t(g) * (2 * kHeadDim) + d;
+        k += partials[base];
+        v += partials[base + kHeadDim];
+    }
+    mk[d] = k / float(mid_len);
+    mv[d] = v / float(mid_len);
 }
 
-// Pre-RoPE K unpack kernel (R3 seal path): one block per mid row writes the
-// T_inv + R(-p) normalized K into out_pre[m][256] (FP32, temporary seal scratch
-// consumed by the Pre-RoPE Gram variant and freed after eigensolve).
+// Unpack pre-RoPE keys for one bounded Gram slab.
 __global__ void hachi_mid_k_pre_kernel(const int8_t* __restrict__ k_codes,
                                        const uint16_t* __restrict__ k_scales,
                                        float* __restrict__ out_pre,
-                                       int kv_heads, int head, int sink, int mid_len,
+                                       int kv_heads, int head, int sink,
                                        int n_rot, float theta_scale, int codec_id) {
     const int m = blockIdx.x;
     const int tid = threadIdx.x;
-    if (m >= mid_len) return;
     const int64_t phys = int64_t(sink) + m;
     __shared__ float rec[kHeadDim];
     rec[tid] = hc_unpack_k(k_codes, k_scales, phys, kv_heads, head, tid, codec_id);
@@ -488,6 +492,10 @@ __global__ void hachi_eb_tile_stats(const float* obs_q, int obs_start,
         for (int r = first; r < end; ++r) {
             const float k = hc_unpack_k(k_codes, k_scales, r, kv_heads, eb_head, d, codec_id);
             const float score = hc_block_sum256(q * k, d, warp_buf) * scale;
+            if (!isfinite(score)) {
+                if (d == 0) stats = {NAN, NAN};
+                break;
+            }
             if (d == 0) {
                 if (stats.sum == 0.0f) stats = {score, 1.0f};
                 else if (score > stats.max)
@@ -507,6 +515,8 @@ __global__ void hachi_eb_merge_stats(const EbStats* partials, EbStats* stats, in
         EbStats total{-INFINITY, 0.0f};
         for (int tile = 0; tile < kEbTiles; ++tile)
             total = eb_merge(total, partials[(size_t(w) * kEbTiles + tile) * hpb + h]);
+        // A non-finite tile must remain invalid even if fmax ignores NaN.
+        if (!isfinite(total.sum)) total = {NAN, NAN};
         stats[size_t(w) * hpb + h] = total;
     }
 }
@@ -534,25 +544,34 @@ __global__ void hachi_eb_accumulate_scores(const float* obs_q, int obs_start,
             const float score = hc_block_sum256(q * k, d, warp_buf) * scale;
             if (d == 0) {
                 const EbStats total = stats[size_t(w) * hpb + h];
-                if (total.sum > 0.0f && isfinite(total.sum) && isfinite(total.max)) {
-                    const float p = expf(score - total.max) / total.sum;
-                    if (isfinite(p)) best = fmaxf(best, p);
+                if (!isfinite(total.sum) || !isfinite(score)) best = NAN;
+                else if (total.sum > 0.0f && isfinite(best)) {
+                    best = fmaxf(best, expf(score - total.max) / total.sum);
                 }
             }
         }
-        if (d == 0 && best > 0.0f) atomicAdd(&scores[i], best);
+        if (d == 0) scores[size_t(w) * mid_len + i] = best;
     }
+}
+
+__global__ void hachi_eb_merge_scores(const float* partials, float* scores, int obs_n,
+                                      int mid_len, int sink, int obs_start, int seal_end) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= mid_len) return;
+    float score = 0.0f;
+    for (int w = 0; w < obs_n; ++w) {
+        if (sink + i < eb_causal_limit(obs_start, w, seal_end))
+            score += partials[size_t(w) * mid_len + i];
+    }
+    scores[i] = score;
 }
 
 // Projects cached SCB rows [sink, sink + mid_len) into per-row symmetric INT8 low-rank
 // factors with FP16 row scales (R1 whitened formulation):
 //   pk[c] = sum_d (X_K[i, d] - mu_K[d]) * (V_K[d, c] / col_scale_K[c])
 //   pv[c] = sum_d (X_V[i, d] - mu_V[d]) * (V_V[d, c] / col_scale_V[c])
-// col_scale[c] = sqrt(max(eig[c], 1e-12) / mid_len) is derived from the
-// right-basis column norms col_norm[c]: basis columns are orthonormal before
-// scaling, so eig[c] = (col_norm[c] * (something))^2? Actually col_scale is
-// supplied directly (computed as row RMS of the raw reconstruction). Each
-// pk[c] column is then unit-RMS O(1) and quantizes to INT8 over [-127, 127].
+// col_scale[c] is the square root of the corresponding Gram variance divided
+// by mid_len, with a positive floor. Non-null whitened components have unit RMS.
 // The scaled right basis B[c] = V * col_scale is stored in d_vk/d_vv, so
 // reconstruction is Xc ≈ A * B^T with B[d][c] = V[d][c] * col_scale[c].
 // Non-finite inputs fail-closed by writing kHalfNanBits (0x7e00) to the row scale.
@@ -596,8 +615,8 @@ __global__ void hachi_project_kernel(const int8_t* __restrict__ k_codes,
     {
         float pk = 0.0f;
         if (tid < rank_k) {
-            const float inv_cs = 1.0f / (cs_k[tid] * cs_k[tid]);
-            for (int d = 0; d < kHeadDim; ++d) pk += sk[d] * vk[d * rank_k + tid] * inv_cs;
+            for (int d = 0; d < kHeadDim; ++d) pk += sk[d] * vk[d * rank_k + tid];
+            pk /= cs_k[tid] * cs_k[tid];
         }
         const float bad = (tid < rank_k && !isfinite(pk)) ? 1.0f : 0.0f;
         const bool any_bad = hc_block_sum256(bad, tid, warp_buf) > 0.0f;
@@ -621,10 +640,8 @@ __global__ void hachi_project_kernel(const int8_t* __restrict__ k_codes,
             }
             if (tid == 0) ak_scale[i] = __half_as_ushort(sc_h);
             if (tid < rank_k) {
-                int qi = int(rintf(pk / sc));
-                if (qi > 127) qi = 127;
-                else if (qi < -127) qi = -127;
-                ak_q[int64_t(i) * rank_k + tid] = int8_t(qi);
+                const float qi = rintf(pk / sc);
+                ak_q[int64_t(i) * rank_k + tid] = int8_t(fminf(127.0f, fmaxf(-127.0f, qi)));
             }
         }
     }
@@ -633,8 +650,8 @@ __global__ void hachi_project_kernel(const int8_t* __restrict__ k_codes,
     {
         float pv = 0.0f;
         if (tid < rank_v) {
-            const float inv_cs = 1.0f / (cs_v[tid] * cs_v[tid]);
-            for (int d = 0; d < kHeadDim; ++d) pv += sv[d] * vv[d * rank_v + tid] * inv_cs;
+            for (int d = 0; d < kHeadDim; ++d) pv += sv[d] * vv[d * rank_v + tid];
+            pv /= cs_v[tid] * cs_v[tid];
         }
         const float bad = (tid < rank_v && !isfinite(pv)) ? 1.0f : 0.0f;
         const bool any_bad = hc_block_sum256(bad, tid, warp_buf) > 0.0f;
@@ -658,10 +675,8 @@ __global__ void hachi_project_kernel(const int8_t* __restrict__ k_codes,
             }
             if (tid == 0) av_scale[i] = __half_as_ushort(sc_h);
             if (tid < rank_v) {
-                int qi = int(rintf(pv / sc));
-                if (qi > 127) qi = 127;
-                else if (qi < -127) qi = -127;
-                av_q[int64_t(i) * rank_v + tid] = int8_t(qi);
+                const float qi = rintf(pv / sc);
+                av_q[int64_t(i) * rank_v + tid] = int8_t(fminf(127.0f, fmaxf(-127.0f, qi)));
             }
         }
     }
@@ -711,10 +726,8 @@ __global__ void hachi_gather_eb_kernel(const int8_t* __restrict__ k_codes,
 // Fast deterministic host subspace iteration + Rayleigh-Ritz on 256x256 Gram
 // ============================================================================
 
-// Exact full-rank orthonormal basis: scaled 256-point Hadamard (norm 1/16) with
-// deterministic column sign flips. Exactly orthonormal in binary floating point, so a
-// rank-256 seal is an identity transform up to the FP16 storage of A and exposes any
-// transposed index or projection error immediately.
+// Exactly orthonormal in binary floating point: a full-rank seal tests the
+// projection and reconstruction indices with only INT8 storage error.
 void compute_full_rank_basis_256(std::vector<float>& V_out) {
     V_out.assign(size_t(kHeadDim) * size_t(kHeadDim), 0.0f);
     for (int d = 0; d < kHeadDim; ++d) {
@@ -786,17 +799,21 @@ void compute_top_eigenvectors_256(const float* G, int r, std::vector<float>& V_o
     // Oversample subspace (min(256, r+32)) for faster convergence.
     const int p = std::min(kHeadDim, r + 32);
 
-    // Check matrix Frobenius norm; all-zero matrix yields zero basis cleanly.
-    double g_norm2 = 0.0;
-    for (int i = 0; i < kHeadDim * kHeadDim; ++i) g_norm2 += double(G[i]) * double(G[i]);
-    if (!(g_norm2 > 0.0) || !std::isfinite(g_norm2)) return;
+    // Scale G before subspace iteration so the QR/Jacobi tolerances do not
+    // depend on the input amplitude. The all-zero matrix has no active basis.
+    double g_scale = 0.0;
+    for (int d = 0; d < kHeadDim; ++d)
+        g_scale = std::max(g_scale, double(G[size_t(d) * kHeadDim + d]));
+    if (!(g_scale > 0.0)) return;
 
     // Column-major storage Q[col * 256 + row] makes dot products and MGS sequential.
     std::vector<double> Q(size_t(p) * kHeadDim, 0.0);
     std::vector<double> Y(size_t(p) * kHeadDim, 0.0);
     // Accumulate each output column with contiguous axpy updates. G is symmetric,
     // so G[k, :] is also G[:, k]. Convert once, not once per product.
-    const std::vector<double> gram(G, G + size_t(kHeadDim) * kHeadDim);
+    std::vector<double> gram(G, G + size_t(kHeadDim) * kHeadDim);
+    const double inv_scale = 1.0 / g_scale;
+    for (double& v : gram) v *= inv_scale;
     const auto apply_gram = [&](int cols) {
         for (int c = 0; c < cols; ++c) {
             const double* qc = Q.data() + size_t(c) * kHeadDim;
@@ -887,7 +904,7 @@ void compute_top_eigenvectors_256(const float* G, int r, std::vector<float>& V_o
 
     double diag_scale = 0.0;
     for (int i = 0; i < active; ++i) diag_scale = std::max(diag_scale, std::abs(B[size_t(i) * active + i]));
-    const double tol = 1e-12 * std::max(1.0, diag_scale);
+    const double tol = 1e-12 * diag_scale;
 
     for (int sweep = 0; sweep < 15; ++sweep) {
         double max_off = 0.0;
@@ -946,8 +963,9 @@ void compute_top_eigenvectors_256(const float* G, int r, std::vector<float>& V_o
     const int take = std::min(r, active);
     for (int col = 0; col < take; ++col) {
         const int idx = order[size_t(col)];
-        const double eig = B[size_t(idx) * active + idx];
-        if (!(eig > 1e-18)) continue;  // leave nullspace columns zero
+        const double normalized_eig = B[size_t(idx) * active + idx];
+        if (!(normalized_eig > 1e-18)) continue;  // leave nullspace columns zero
+        const double eig = normalized_eig * g_scale;
         if (e_out) (*e_out)[size_t(col)] = float(eig);
         if (col_scale_out) {
             (*col_scale_out)[size_t(col)] = float(std::sqrt(std::max(eig, 1e-12) / double(mid_len)));
@@ -973,16 +991,8 @@ void compute_top_eigenvectors_256(const float* G, int r, std::vector<float>& V_o
 // Unseal kernels (R5)
 // ============================================================================
 
-// Writes a valid encoded ZERO block for one (row, kh, half) into the target codec:
-//   SAW4:  FP16 scale = 1.0 (0x3c00), all 64 code bytes = 0 (nibble 0 = integer 0).
-//   Turbo4: FP16 norm = 1.0, qs bytes = 0x88 (centroid index 8 is the smallest
-//           positive centroid 0.0105; a flat 0x88 byte gives value ~~0.0105*norm
-//           which is measurably closer to exact zero than NaN / 0xFF garbage).
-// For Turbo4 an exact zero is unattainable because centroids never equal zero,
-// so 0x88 * norm = 0.0105 is the minimal non-zero; the header/P1 invariant forbids
-// the 0x7c00 NaN sentinel and the 0x8 nibble instead, so this is the correct fallback.
-//   Q8_0 (Turbo3 K): 8 int8 codes = 0, FP16 scale = smallest positive denormal.
-// Scales are never 0x7c00 / NaN.
+// Exact encoded zero: zero codes for SAW/Q8, or zero norm for Turbo codebooks.
+// SAW's code 0x8 and non-finite sentinel scales are never emitted here.
 __device__ __forceinline__ void hc_write_zero_for_codec(uint8_t* kc, uint16_t* ks,
                                                         uint8_t* vb, uint16_t* vs,
                                                         int64_t row, int kv_heads, int kh,
@@ -1128,7 +1138,6 @@ __global__ void hachi_unseal_mid_kernel(
         av = float(d_av_q[int64_t(m) * rank_v + tid]) *
              __half2float(__ushort_as_half(d_av_scale[m]));
     }
-    __syncthreads();
     __shared__ float arow_k[kMaxRank];
     __shared__ float arow_v[kMaxRank];
     if (tid < rank_k) arow_k[tid] = ak;
@@ -1420,8 +1429,7 @@ __global__ void hachi_unseal_mid_kernel(
         if (lane == 0 && vs) {
             vs[slot * 2 + half] = scale_bits;
         }
-    } else if (codec_id == int(herd::turbo3::KvCodec::kTurbo4K3V) ||
-               codec_id == int(herd::turbo3::KvCodec::kTurbo3V)) {
+    } else {
         // Turbo3 V: 3-bit Lloyd-Max per 128-dim block. Same pack as turbo3.hip
         // encode_block: qs[32], qh[16]; norm from least-squares alpha.
         const int half = tid >> 7;
@@ -1484,35 +1492,6 @@ __global__ void hachi_unseal_mid_kernel(
             uint8_t* b = vb + (slot * 2 + half) * 50;
             b[2 + 32 + lane] = high;
         }
-    } else {
-        // Q8_0 V diagnostic: per 32-dim group like K.
-        const int grp = tid >> 5;
-        const int i32 = tid & 31;
-        __shared__ float grp_blk[256];
-        grp_blk[tid] = vwork[tid];
-        __syncthreads();
-        __shared__ float grp_scale;
-        constexpr int kGroups = 8;
-        for (int g = 0; g < kGroups; ++g) {
-            if (grp == g && i32 == 0) {
-                float a = 0.0f;
-                for (int i = 0; i < 32; ++i) a = fmaxf(a, fabsf(grp_blk[g * 32 + i]));
-                grp_scale = a / 127.0f;
-            }
-            __syncthreads();
-            if (grp == g && vb) {
-                const float sc = grp_scale;
-                int8_t code = 0;
-                if (sc > 0.0f) {
-                    float v = rintf(grp_blk[g * 32 + i32] / sc);
-                    if (v > 127.0f) v = 127.0f;
-                    if (v < -127.0f) v = -127.0f;
-                    code = int8_t(v);
-                }
-                vb[slot * 272 + g * 32 + i32] = uint8_t(code);
-            }
-            __syncthreads();
-        }
     }
 }
 
@@ -1521,6 +1500,40 @@ __global__ void hachi_unseal_mid_kernel(
 // ============================================================================
 
 
+__device__ __forceinline__ void hc_finish_decode(float ud, float l, float* out, int d) {
+    // The numerator stays in the codec's rotated V basis until all rows merge.
+    __shared__ float sq[kHeadDim];
+    sq[d] = hc_signed(ud, hc_sign2, d & 127);
+    __syncthreads();
+    for (int step = 1; step < 128; step <<= 1) {
+        const float a = sq[d];
+        const float b = sq[d ^ step];
+        __syncthreads();
+        sq[d] = (d & step) ? (b - a) : (a + b);
+        __syncthreads();
+    }
+    const float inv = !isfinite(l) ? NAN : (l > 1e-30f ? kTurboUnit / l : 0.0f);
+    out[d] = hc_signed(sq[d] * inv, hc_sign1, d & 127);
+}
+
+// Half-open ranges tile each row source independently. In particular, sparse
+// retained EB rows are split by index, not by their potentially clustered positions.
+__device__ __forceinline__ int64_t hc_split_offset(int64_t rows, int part, int splits) {
+    return rows * part / splits;
+}
+
+__device__ __forceinline__ int hc_eb_visible(const int32_t* rows, int kept, int64_t vis) {
+    if (rows[kept - 1] < vis) return kept;
+    int lo = 0, hi = kept;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (rows[mid] < vis) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+template <bool Split>
 __global__ void hachi_decode_kernel(
     const float* __restrict__ query,
     const int8_t* __restrict__ k_codes,
@@ -1542,9 +1555,13 @@ __global__ void hachi_decode_kernel(
     const uint8_t* __restrict__ d_eb_k_codes, const uint16_t* __restrict__ d_eb_k_scales,
     const uint8_t* __restrict__ d_eb_v_blocks, const uint16_t* __restrict__ d_eb_v_scales,
     const uint8_t* __restrict__ d_exact_k_codes, const uint16_t* __restrict__ d_exact_k_scales,
-    const uint8_t* __restrict__ d_exact_v_blocks, const uint16_t* __restrict__ d_exact_v_scales) {
+    const uint8_t* __restrict__ d_exact_v_blocks, const uint16_t* __restrict__ d_exact_v_scales,
+    DecodePartial* __restrict__ partials) {
     const int head = blockIdx.x;
-    const int tok = blockIdx.y;
+    const int tok = Split ? blockIdx.z : blockIdx.y;
+    const int split = Split ? blockIdx.y : 0;
+    const int splits = Split ? gridDim.y : 1;
+    const int64_t query_row = int64_t(tok) * heads + head;
     const int d = threadIdx.x;  // 0..255
     const int hpb = heads / kv_heads;
     const int kh = head / hpb;
@@ -1553,15 +1570,16 @@ __global__ void hachi_decode_kernel(
     const int64_t delta = whole ? int64_t(tokens) : int64_t(tok + 1);
     const int64_t vis = hc_visible(p, delta, room);
 
-    float* out_row = output + (int64_t(tok) * heads + head) * kHeadDim;
-    if (vis <= 0) {
+    float* out_row = output + query_row * kHeadDim;
+    if (!Split && vis <= 0) {
         out_row[d] = 0.0f;
         return;
     }
 
-    const float qd = query[(int64_t(tok) * heads + head) * kHeadDim + d];
+    const float qd = query[query_row * kHeadDim + d];
     __shared__ float warp_buf[9];
-    __shared__ float sq[kHeadDim];
+    auto begin = [&](int64_t rows) { return hc_split_offset(rows, split, splits); };
+    auto end = [&](int64_t rows) { return hc_split_offset(rows, split + 1, splits); };
 
     float m = -INFINITY;
     float l = 0.0f;
@@ -1576,7 +1594,7 @@ __global__ void hachi_decode_kernel(
         const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
         const float w = expf(s - m_new);
         const float vd = hc_unpack_v(vb, vs, row, kv_heads, kh, d, codec_id);
-        l = l * alpha + w;
+        l = isfinite(s) ? l * alpha + w : NAN;
         ud = ud * alpha + w * vd;
         m = m_new;
     };
@@ -1593,7 +1611,7 @@ __global__ void hachi_decode_kernel(
     const int64_t mid_end = vis < mid_full_end ? vis : mid_full_end;
 
     // 1. Exact sink [0, min(sink, vis)) — reads self-contained d_exact_* so chunk 0 can be VMM punched!
-    for (int64_t row = 0; row < sink_end; ++row) {
+    for (int64_t row = begin(sink_end); row < end(sink_end); ++row) {
         if (has_exact_buf)
             step_exact_buf(ex_kc, d_exact_k_scales, d_exact_v_blocks, d_exact_v_scales, row);
         else
@@ -1604,132 +1622,87 @@ __global__ void hachi_decode_kernel(
     // Both SCB and EB read EXCLUSIVELY from LayerState's compact self-contained buffers,
     // NEVER touching the original KV planes in [sink, sink + mid_len).
     if (mid_end > mid_beg) {
-        if (kh == scb_head && scb_rank_k > 0 && scb_rank_v > 0 &&
-            d_vk && d_vv && d_ak_q && d_ak_scale && d_av_q && d_av_scale) {
+        const int mid_vis = int(mid_end - mid_beg);
+        const int first = begin(mid_vis), last = end(mid_vis);
+        const bool scb = kh == scb_head && scb_rank_k > 0 && scb_rank_v > 0 &&
+                         d_vk && d_vv && d_ak_q && d_ak_scale && d_av_q && d_av_scale;
+        if (scb && first < last) {
             const bool use_rope = (rope_n_rot > 0 && rope_n_rot <= 256 && (rope_n_rot % 2 == 0) &&
                                    rope_theta_scale > 0.0f && rope_theta_scale < 1.0f);
             __shared__ float q_pre[kHeadDim];
             __shared__ float q_nope_proj[kMaxRank];
-            __shared__ float mu_k_shared[kHeadDim];
-            __shared__ float mu_v_shared[kHeadDim];
-            float qmu = 0.0f;
-            {
-                const int n_rot_use = use_rope ? rope_n_rot : 0;
-                if (d_mu_k) mu_k_shared[d] = d_mu_k[d];
-                else mu_k_shared[d] = 0.0f;
-                if (d_mu_v) mu_v_shared[d] = d_mu_v[d];
-                else mu_v_shared[d] = 0.0f;
-                // Scalar centering overlap: q . mu_k over the projection domain
-                // (all dims without RoPE; NoPE dims with RoPE). Kept OUTSIDE
-                // q_nope_proj so it is not scaled by the sum of INT8 factors
-                // row-by-row; added back once to the token score so the score
-                // equals <q, K_i> exactly.
-                qmu = 0.0f;
-                if (use_rope) {
-                    q_pre[d] = qd;
-                    __syncthreads();
-                    if (codec_id != int(herd::turbo3::KvCodec::kTurbo3V))
-                        hc_wht_double128(q_pre, d, true);
-                    if (d < scb_rank_k) {
-                        float qnope = 0.0f;
-                        for (int k = n_rot_use; k < kHeadDim; ++k) {
-                            qnope += q_pre[k] * d_vk[k * scb_rank_k + d];
-                        }
-                        q_nope_proj[d] = qnope;
-                    }
-                    {
-                        float acc_mu = 0.0f;
-                        for (int k = n_rot_use; k < kHeadDim; ++k) {
-                            acc_mu += q_pre[k] * mu_k_shared[k];
-                        }
-                        qmu = acc_mu;
-                    }
-                } else {
-                    q_pre[d] = qd;
-                    __syncthreads();
-                    if (d < scb_rank_k) {
-                        float qproj = 0.0f;
-                        for (int k = 0; k < kHeadDim; ++k) {
-                            qproj += q_pre[k] * d_vk[k * scb_rank_k + d];
-                        }
-                        q_nope_proj[d] = qproj;
-                    }
-                    {
-                        float acc_mu = 0.0f;
-                        for (int k = 0; k < kHeadDim; ++k) acc_mu += q_pre[k] * mu_k_shared[k];
-                        qmu = acc_mu;
-                    }
-                }
-            }
-            // Pre-compute u_low[] init: SCB V merge accumulates weighted scores below.
-            __shared__ float u_low[kMaxRank];
-            if (d < scb_rank_v) u_low[d] = 0.0f;
+            const int n_rot = use_rope ? rope_n_rot : 0;
+            q_pre[d] = qd;
             __syncthreads();
+            if (use_rope && codec_id != int(herd::turbo3::KvCodec::kTurbo3V))
+                hc_wht_double128(q_pre, d, true);
+            if (d < scb_rank_k) {
+                float proj = 0.0f;
+                for (int k = n_rot; k < kHeadDim; ++k)
+                    proj += q_pre[k] * d_vk[k * scb_rank_k + d];
+                q_nope_proj[d] = proj;
+            }
+            const float mu_k = d_mu_k ? d_mu_k[d] : 0.0f;
+            const float qmu = hc_block_sum256(d >= n_rot ? q_pre[d] * mu_k : 0.0f,
+                                              d, warp_buf);
+            const float theta_step = d < n_rot / 2 ? powf(rope_theta_scale, float(d)) : 0.0f;
+            float u_low_d = 0.0f;
+            bool bad_score = false;
+            __shared__ float u_low[kMaxRank];
+            __shared__ float arow_k[kMaxRank];
+            __shared__ float krow[kHeadDim];
 
-            // ---- SCB token loop over [sink, mid_end) ----
+            // ---- SCB token loop over this split's visible middle rows ----
             // Token score uses A = (X - mu) * V / col_scale stored as INT8 unit-RMS
             // factors; decode projection is (q . B) = q . (V * col_scale) on NoPE dims
             // plus an explicit RoPE reconstruction for dims [0..n_rot).
-            // Both kk and vv sides carry the centering via mu_k / mu_v, folded exactly once
-            // into the score (subtracted into q_nope_proj) and the V output (added once
-            // after merge).
+            // The NoPE mean is qmu; the RoPE mean is inside krow before rotating.
+            // Never project the rotated dimensions a second time via q_nope_proj.
             float m_scb = -INFINITY;
             float l_scb = 0.0f;
-            const int mid_vis = int(mid_end - mid_beg);
-            for (int i = 0; i < mid_vis; ++i) {
-                // Load one row's INT8 factors into shared arrays.
-                __shared__ float arow_k[kMaxRank];
-                __shared__ float arow_v[kMaxRank];
-                if (d < scb_rank_k) {
-                    arow_k[d] = float(d_ak_q[int64_t(i) * scb_rank_k + d]) *
-                                __half2float(__ushort_as_half(d_ak_scale[i]));
-                }
-                if (d < scb_rank_v) {
-                    arow_v[d] = float(d_av_q[int64_t(i) * scb_rank_v + d]) *
-                                __half2float(__ushort_as_half(d_av_scale[i]));
-                }
-                __syncthreads();
-                float dot;
+            for (int i = first; i < last; ++i) {
+                const float ak = d < scb_rank_k
+                    ? float(d_ak_q[int64_t(i) * scb_rank_k + d]) *
+                          __half2float(__ushort_as_half(d_ak_scale[i]))
+                    : 0.0f;
+                float prod = d < scb_rank_k ? q_nope_proj[d] * ak : 0.0f;
                 if (use_rope) {
-                    __shared__ float krow[kHeadDim];
-                    // Reconstruct ONLY RoPE dims [0..n_rot) from (B * A) + mu_k[RoPE] then
-                    // forward-rotate R(+p). NoPE contribution is already in q_nope_proj.
-                    if (d < rope_n_rot) {
+                    if (d < scb_rank_k) arow_k[d] = ak;
+                    __syncthreads();
+                    if (d < n_rot) {
                         float sum = 0.0f;
-                        for (int c = 0; c < scb_rank_k; ++c) sum += arow_k[c] * d_vk[d * scb_rank_k + c];
-                        krow[d] = sum + mu_k_shared[d];
+                        for (int c = 0; c < scb_rank_k; ++c)
+                            sum += arow_k[c] * d_vk[d * scb_rank_k + c];
+                        krow[d] = sum + mu_k;
                     }
                     __syncthreads();
-                    if (d < rope_n_rot) {
-                        hc_rope_forward(krow, d, rope_n_rot, rope_theta_scale,
-                                        int64_t(sink) + i);
+                    // The score reduction retires both reads before the next row
+                    // can overwrite krow. Pair owners never write rotated K to LDS.
+                    const int half = n_rot / 2;
+                    if (d < half) {
+                        float sn, cs;
+                        sincosf(float(int64_t(sink) + i) * theta_step, &sn, &cs);
+                        prod += q_pre[d] * (krow[d] * cs - krow[d + half] * sn)
+                              + q_pre[d + half] * (krow[d] * sn + krow[d + half] * cs);
                     }
-                    __syncthreads();
-                    float prod = 0.0f;
-                    if (d < scb_rank_k) {
-                        prod = q_nope_proj[d] * arow_k[d];
-                    }
-                    float t = 0.0f;
-                    if (d < rope_n_rot) t = q_pre[d] * krow[d];
-                    dot = hc_block_sum256(prod + t, d, warp_buf);
-                } else {
-                    const float sk_row = __half2float(__ushort_as_half(d_ak_scale[i]));
-                    const float prod = (d < scb_rank_k)
-                        ? q_nope_proj[d] * (float(d_ak_q[int64_t(i) * scb_rank_k + d]) * sk_row)
-                        : 0.0f;
-                    dot = hc_block_sum256(prod, d, warp_buf);
                 }
+                const float dot = hc_block_sum256(prod, d, warp_buf);
                 const float s = (dot + qmu) * scale;
+                bad_score |= !isfinite(s);
                 const float m_new = fmaxf(m_scb, s);
                 const float alpha = (m_scb == -INFINITY) ? 0.0f : expf(m_scb - m_new);
                 const float w = expf(s - m_new);
                 l_scb = l_scb * alpha + w;
                 if (d < scb_rank_v) {
-                    u_low[d] = u_low[d] * alpha + w * arow_v[d];
+                    const float av = float(d_av_q[int64_t(i) * scb_rank_v + d]) *
+                                     __half2float(__ushort_as_half(d_av_scale[i]));
+                    u_low_d = u_low_d * alpha + w * av;
                 }
                 m_scb = m_new;
-                __syncthreads();
             }
+            if (d < scb_rank_v) u_low[d] = u_low_d;
+            __syncthreads();
+            if (bad_score) l = NAN;
 
             if (l_scb > 0.0f) {
                 float u_scb_d = 0.0f;
@@ -1741,7 +1714,7 @@ __global__ void hachi_decode_kernel(
                 // already the SCB-local unnormalized numerator, so do NOT divide
                 // it by l_scb here. The centering term contributes once per SCB
                 // token and therefore carries the SCB denominator l_scb.
-                if (d_mu_v) u_scb_d += l_scb * mu_v_shared[d];
+                if (d_mu_v) u_scb_d += l_scb * d_mu_v[d];
                 const float m_new = fmaxf(m, m_scb);
                 const float a_exact = (m == -INFINITY) ? 0.0f : expf(m - m_new);
                 const float a_scb = expf(m_scb - m_new);
@@ -1749,11 +1722,10 @@ __global__ void hachi_decode_kernel(
                 l = l * a_exact + l_scb * a_scb;
                 m = m_new;
             }
-        } else if (kh == eb_head && eb_kept > 0 && d_eb_rows && d_eb_k_codes && d_eb_v_blocks) {
+        } else if (!scb && kh == eb_head && eb_kept > 0 && d_eb_rows && d_eb_k_codes && d_eb_v_blocks) {
             const int8_t* eb_kc = reinterpret_cast<const int8_t*>(d_eb_k_codes);
-            for (int j = 0; j < eb_kept; ++j) {
-                const int64_t row = int64_t(d_eb_rows[j]);
-                if (row >= vis) break;  // d_eb_rows is sorted ascending; block-uniform exit.
+            const int kept = hc_eb_visible(d_eb_rows, eb_kept, vis);
+            for (int j = begin(kept), last = end(kept); j < last; ++j) {
                 const float kd = hc_unpack_k(eb_kc, d_eb_k_scales, int64_t(j), 1, 0, d, codec_id);
                 const float dot = hc_block_sum256(qd * kd, d, warp_buf);
                 const float s = dot * scale;
@@ -1761,12 +1733,12 @@ __global__ void hachi_decode_kernel(
                 const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
                 const float w = expf(s - m_new);
                 const float vd = hc_unpack_v(d_eb_v_blocks, d_eb_v_scales, int64_t(j), 1, 0, d, codec_id);
-                l = l * alpha + w;
+                l = isfinite(s) ? l * alpha + w : NAN;
                 ud = ud * alpha + w * vd;
                 m = m_new;
             }
-        } else {
-            for (int64_t row = mid_beg; row < mid_end; ++row) {
+        } else if (!scb) {
+            for (int64_t row = mid_beg + first; row < mid_beg + last; ++row) {
                 step_exact(row);
             }
         }
@@ -1774,8 +1746,10 @@ __global__ void hachi_decode_kernel(
 
     // 3a. Exact sealed recent [sink + mid_len, min(seal_end, vis)) from self-contained d_exact_*.
     const int64_t sealed_end = mid_full_end + int64_t(exact_recent);
-    const int64_t recent_end = vis < sealed_end ? vis : sealed_end;
-    for (int64_t row = mid_full_end; row < recent_end; ++row) {
+    const int64_t recent_rows = vis <= mid_full_end ? 0 :
+        (vis < sealed_end ? vis : sealed_end) - mid_full_end;
+    for (int64_t row = mid_full_end + begin(recent_rows);
+         row < mid_full_end + end(recent_rows); ++row) {
         if (has_exact_buf)
             step_exact_buf(ex_kc, d_exact_k_scales, d_exact_v_blocks, d_exact_v_scales,
                            int64_t(sink) + (row - mid_full_end));
@@ -1783,24 +1757,98 @@ __global__ void hachi_decode_kernel(
             step_exact(row);
     }
     // 3b. Newly decoded post-seal tail [seal_end, vis) from live KV planes.
-    for (int64_t row = sealed_end; row < vis; ++row) {
+    const int64_t tail_rows = vis <= sealed_end ? 0 : vis - sealed_end;
+    for (int64_t row = sealed_end + begin(tail_rows); row < sealed_end + end(tail_rows); ++row) {
         step_exact(row);
     }
 
-    // 4. Normalize and apply the single inverse 128-pt Rademacher WHT. SAW v2 values are
-    // stored in exactly the same rotated basis as Turbo3/Turbo4 values, so one shared
-    // epilogue serves every codec (matching attention_overhaul.hip::ov_merge_core).
-    sq[d] = hc_signed(ud, hc_sign2, d & 127);
-    __syncthreads();
-    for (int step = 1; step < 128; step <<= 1) {
-        const float a = sq[d];
-        const float b = sq[d ^ step];
-        __syncthreads();
-        sq[d] = (d & step) ? (b - a) : (a + b);
-        __syncthreads();
+    if constexpr (Split) {
+        auto& partial = partials[query_row * splits + split];
+        partial.weighted_v[d] = ud;
+        if (d == 0) {
+            partial.max_score = m;
+            partial.sum = l;
+        }
+    } else {
+        hc_finish_decode(ud, l, out_row, d);
     }
-    const float inv = (l > 1e-30f) ? (kTurboUnit / l) : 0.0f;
-    out_row[d] = hc_signed(sq[d] * inv, hc_sign1, d & 127);
+}
+
+__global__ void hachi_decode_merge_kernel(const DecodePartial* __restrict__ partials,
+                                          float* __restrict__ output, int splits) {
+    const int64_t row = int64_t(blockIdx.y) * gridDim.x + blockIdx.x;
+    const int d = threadIdx.x;
+    const auto* part = partials + row * splits;
+    float m = -INFINITY, l = 0.0f, ud = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float sum = part[s].sum;
+        if (sum == 0.0f) continue;  // Empty: do not evaluate exp(-inf - -inf).
+        if (!isfinite(sum)) {
+            l = NAN;
+            break;
+        }
+        const float m_new = fmaxf(m, part[s].max_score);
+        const float a = m == -INFINITY ? 0.0f : expf(m - m_new);
+        const float b = expf(part[s].max_score - m_new);
+        ud = ud * a + part[s].weighted_v[d] * b;
+        l = l * a + sum * b;
+        m = m_new;
+    }
+    hc_finish_decode(ud, l, output + row * kHeadDim, d);
+}
+
+std::shared_ptr<DecodeWorkspace> acquire_decode_workspace(hipStream_t stream) {
+    // The per-thread stream handle does not identify a unique stream.
+    if (stream == hipStreamPerThread) return {};
+    struct Entry {
+        int device = -1;
+        hipStream_t stream = nullptr;
+        std::weak_ptr<DecodeWorkspace> workspace;
+    };
+    struct Pool {
+        std::mutex mutex;
+        std::array<Entry, kDecodeWorkspaceSlots> slots;
+    };
+    static const auto pool = std::make_shared<Pool>();
+    int device;
+    hip_require(hipGetDevice(&device), "get decode workspace device");
+    const std::lock_guard lock(pool->mutex);
+    Entry* free_slot = nullptr;
+    for (auto& slot : pool->slots) {
+        if (slot.device == device && slot.stream == stream) {
+            if (auto ws = slot.workspace.lock()) return ws;
+        } else if (slot.device < 0 && !free_slot) {
+            free_slot = &slot;
+        }
+    }
+    if (!free_slot) return {};
+
+    // Keep the slot occupied through hipFree, even if a concurrent seal sees
+    // the weak pointer expire. A leased pointer never moves across reseals.
+    auto ws = std::shared_ptr<DecodeWorkspace>(new DecodeWorkspace{stream},
+        [owner = pool, free_slot](DecodeWorkspace* ptr) {
+            if (!ptr->data) { delete ptr; return; }
+            (void)hipFree(ptr->data);
+            delete ptr;
+            const std::lock_guard guard(owner->mutex);
+            *free_slot = {};
+        });
+    hip_require(hipMalloc(&ws->data, kDecodeWorkspaceBytes), "malloc shared Hachi decode workspace");
+    ws->capacity = kDecodePartialCapacity;
+    *free_slot = {device, stream, ws};
+    return ws;
+}
+
+int decode_split_count(int64_t visible, int heads, int tokens, size_t partial_capacity) {
+    if (visible <= kDecodeRowsPerSplit) return 1;
+    const size_t rows = size_t(heads) * tokens;
+    const int capacity = int(partial_capacity / rows);
+    return std::clamp(int(1 + (visible - 1) / kDecodeRowsPerSplit), 1,
+                      std::max(1, std::min(capacity, kMaxDecodeSplits)));
+}
+
+int64_t decode_visible_bound(int64_t pos, int tokens, int room) {
+    return std::clamp(pos, -int64_t(tokens), int64_t(room) - tokens) + tokens;
 }
 
 // Strict integer/float env parsers for fail-closed preflight.
@@ -1833,46 +1881,35 @@ float parse_float_env(const char* name, float def_val, float min_exclusive, floa
 // Deterministic EB selection: descending score, ascending row, then stored ascending.
 void select_eb_rows(const float* scores, int mid_len, int sink, float keep_ratio,
                     std::vector<int32_t>& rows_out) {
-    int keep = int(std::ceil(double(mid_len) * double(keep_ratio)));
-    if (keep_ratio >= 1.0f) keep = mid_len;
-    keep = std::max(std::min(16, mid_len), std::min(keep, mid_len));
-
-    std::vector<int> idx(static_cast<size_t>(mid_len));
-    std::iota(idx.begin(), idx.end(), 0);
-    auto cmp_score = [&](int a, int b) {
-        const float sa = std::isfinite(scores[size_t(a)]) ? scores[size_t(a)] : -INFINITY;
-        const float sb = std::isfinite(scores[size_t(b)]) ? scores[size_t(b)] : -INFINITY;
-        if (sa != sb) return sa > sb;
-        return a < b;
+    const int keep = std::max(16, int(std::ceil(double(mid_len) * double(keep_ratio))));
+    rows_out.resize(size_t(mid_len));
+    std::iota(rows_out.begin(), rows_out.end(), int32_t(sink));
+    auto cmp_score = [&](int32_t a, int32_t b) {
+        const float sa = scores[size_t(a - sink)], sb = scores[size_t(b - sink)];
+        return sa == sb ? a < b : sa > sb;
     };
     if (keep < mid_len) {
-        std::nth_element(idx.begin(), idx.begin() + keep, idx.end(), cmp_score);
-        idx.resize(size_t(keep));
+        std::nth_element(rows_out.begin(), rows_out.begin() + keep, rows_out.end(), cmp_score);
+        rows_out.resize(size_t(keep));
+        std::sort(rows_out.begin(), rows_out.end());
     }
-    std::sort(idx.begin(), idx.end());
-    rows_out.assign(static_cast<size_t>(keep), 0);
-    for (int j = 0; j < keep; ++j) rows_out[size_t(j)] = int32_t(sink + idx[size_t(j)]);
 }
 
 // 5-tap average pooling (SnapKV average pooling) along the middle rows (radius 2),
 // so the local context window of a high-attention row survives alongside the row itself.
 // Input scores are causal probabilities; output is the mean over [i-2, i+2] clipped.
 void pool5_avg(std::vector<float>& scores, int mid_len) {
-    if (mid_len <= 0) return;
-    std::vector<float> src(scores.begin(), scores.begin() + mid_len);
+    // Keep the two overwritten original inputs in registers. Sum in the same
+    // left-to-right order as out-of-place pooling (including clipped edges).
+    float prev2 = 0.0f, prev = 0.0f;
     for (int i = 0; i < mid_len; ++i) {
-        const int lo = std::max(0, i - 2);
         const int hi = std::min(mid_len - 1, i + 2);
-        double sum = 0.0;
-        int cnt = 0;
-        for (int k = lo; k <= hi; ++k) {
-            const float v = src[size_t(k)];
-            if (std::isfinite(v)) {
-                sum += double(v);
-                ++cnt;
-            }
-        }
-        scores[size_t(i)] = (cnt > 0) ? float(sum / double(cnt)) : 0.0f;
+        const float current = scores[size_t(i)];
+        double sum = double(prev2) + prev;
+        for (int k = i; k <= hi; ++k) sum += double(scores[size_t(k)]);
+        scores[size_t(i)] = float(sum / (hi - std::max(0, i - 2) + 1));
+        prev2 = prev;
+        prev = current;
     }
 }
 
@@ -1918,9 +1955,9 @@ Config parse_config_from_env() {
     cfg.eb_keep_ratio = parse_float_env("HERD_HACHI_EB_RATIO", cfg.eb_keep_ratio, 0.0f, 1.0f);
     cfg.scb_head = parse_int_env("HERD_HACHI_SCB_HEAD", cfg.scb_head, -1, 1);
     cfg.eb_head = parse_int_env("HERD_HACHI_EB_HEAD", cfg.eb_head, -1, 1);
-    // HERD_HACHI_AUTO_ROUTE: explicit 0/1 (or off/on/none) wins; otherwise auto_route
-    // defaults to true iff both head overrides are unset (paper default for production),
-    // while programmatic callers keep false unless they opt in.
+    // Runtime routing-control heuristic, not the paper's offline semantic calibration
+    // (design §7.1–7.2). Explicit 0/1 wins; otherwise enable it only without head
+    // overrides. Programmatic callers must opt in.
     {
         const char* raw = std::getenv("HERD_HACHI_AUTO_ROUTE");
         if (raw && raw[0] != '\0') {
@@ -2006,7 +2043,8 @@ LayerState::LayerState(LayerState&& other) noexcept
       d_exact_k_codes(other.d_exact_k_codes),
       d_exact_k_scales(other.d_exact_k_scales),
       d_exact_v_blocks(other.d_exact_v_blocks),
-      d_exact_v_scales(other.d_exact_v_scales) {
+      d_exact_v_scales(other.d_exact_v_scales),
+      decode_workspace(std::move(other.decode_workspace)) {
     other.sealed = false;
     other.seal_end = 0;
     other.sink = 0;
@@ -2114,6 +2152,7 @@ LayerState& LayerState::operator=(LayerState&& other) noexcept {
     d_exact_k_scales = other.d_exact_k_scales;
     d_exact_v_blocks = other.d_exact_v_blocks;
     d_exact_v_scales = other.d_exact_v_scales;
+    decode_workspace = std::move(other.decode_workspace);
 
     other.sealed = false;
     other.seal_end = 0;
@@ -2186,6 +2225,10 @@ size_t LayerState::allocated_bytes() const {
     return total;
 }
 
+size_t LayerState::decode_workspace_bytes() const noexcept {
+    return decode_workspace ? decode_workspace->capacity * sizeof(DecodePartial) : 0;
+}
+
 void LayerState::reset() {
     // Metadata only: device buffers stay allocated so a HIP Graph that captured this
     // LayerState's pointers never replays against freed memory.
@@ -2225,6 +2268,7 @@ void LayerState::release() {
     if (d_exact_k_scales) { (void)hipFree(d_exact_k_scales); d_exact_k_scales = nullptr; }
     if (d_exact_v_blocks) { (void)hipFree(d_exact_v_blocks); d_exact_v_blocks = nullptr; }
     if (d_exact_v_scales) { (void)hipFree(d_exact_v_scales); d_exact_v_scales = nullptr; }
+    decode_workspace.reset();
     sealed = false;
     seal_end = 0;
     sink = 0;
@@ -2267,6 +2311,11 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
     if (!k_codes || !v_blocks) return false;
     if (codec == herd::turbo3::KvCodec::kSaw4K4V && (!k_scales || !v_scales)) return false;
     if (codec == herd::turbo3::KvCodec::kTurbo3V && !k_scales) return false;
+    if (codec != herd::turbo3::KvCodec::kSaw4K4V &&
+        codec != herd::turbo3::KvCodec::kTurbo4K3V &&
+        codec != herd::turbo3::KvCodec::kTurbo3V) return false;
+    if (cfg.eb_head >= 0 && (!(cfg.eb_keep_ratio > 0.0f) || cfg.eb_keep_ratio > 1.0f))
+        return false;
     if (cfg.scb_head < -1 || cfg.scb_head >= kv_heads ||
         cfg.eb_head < -1 || cfg.eb_head >= kv_heads) {
         return false;
@@ -2286,8 +2335,9 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
     const bool want_eb = cfg.eb_head >= 0;
     if (!want_scb && !want_eb) return false;
 
-    const bool use_obs = want_eb && obs_q_rot != nullptr && obs_q_count > 0 &&
-                         heads > 0 && (heads % kv_heads) == 0 && scale > 0.0f;
+    const bool use_obs = want_eb && obs_q_rot != nullptr && obs_q_count > 0;
+    if (use_obs && (heads <= 0 || (heads % kv_heads) != 0 ||
+                    !std::isfinite(scale) || scale <= 0.0f)) return false;
     const int obs_n = use_obs ? std::min(obs_q_count, kMaxObsQueries) : 0;
     const int ops = (obs_pos_start >= 0) ? obs_pos_start : int(seal_end) - obs_n;
 
@@ -2321,15 +2371,17 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
         }
     } workspace{s};
     const size_t gram_cells = size_t(kHeadDim) * kHeadDim;
+    const int mean_groups = 1 + (mid_len - 1) / kMeanRows;
+    const size_t mean_cells = size_t(mean_groups) * 2 * kHeadDim;
+    const size_t slab_cells = use_rope_input ? size_t(std::min(mid_len, kGramSlabRows)) * kHeadDim : 0;
     const size_t gram_phase = want_scb
-        ? 2 * (gram_cells + kHeadDim) + (use_rope_input ? size_t(mid_len) * kHeadDim : 0)
-        : 0;
+        ? 2 * (gram_cells + kHeadDim) + std::max(mean_cells, slab_cells) : 0;
     const int hpb = use_obs ? heads / kv_heads : 0;
     const size_t obs_cells = size_t(obs_n) * hpb;
     // Place typed stats first so the score plane follows all complete records.
     const size_t stats_cells = (kEbTiles + 1) * obs_cells;
     static_assert(sizeof(EbStats) == 2 * sizeof(float) && alignof(EbStats) == alignof(float));
-    const size_t eb_phase = want_eb ? 2 * stats_cells + size_t(mid_len) : 0;
+    const size_t eb_phase = want_eb ? 2 * stats_cells + size_t(obs_n + 1) * mid_len : 0;
     const size_t projection_phase = want_scb ? size_t(rank_k + rank_v) : 0;
     hip_require(hipMalloc(&workspace.data,
                           std::max({gram_phase, eb_phase, projection_phase}) * sizeof(float)),
@@ -2341,7 +2393,7 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
         float* const gv = gk + gram_cells;
         float* const mk = gv + gram_cells;
         float* const mv = mk + kHeadDim;
-        float* const mid_k = use_rope_input ? mv + kHeadDim : nullptr;
+        float* const phase = mv + kHeadDim;
         auto& key = factors[head][0];
         auto& value = factors[head][1];
         key.gram.resize(gram_cells);
@@ -2350,29 +2402,34 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
         value.mean.resize(kHeadDim);
         constexpr size_t mean_bytes = size_t(kHeadDim) * sizeof(float);
         workspace.pending = true;
-        hip_require(hipMemsetAsync(mk, 0, 2 * mean_bytes, s), "clear seal means");
+        const auto means = use_rope_input ? hachi_mean_partials<true> : hachi_mean_partials<false>;
+        means<<<dim3(mean_groups), dim3(kHeadDim), 0, s>>>(
+            k_codes, k_scales, v_blocks, v_scales, phase, kv_heads, head, cfg.sink,
+            mid_len, rope_params.n_rot, rope_params.theta_scale, codec_id);
+        hip_require(hipGetLastError(), "hachi_mean_partials launch");
+        hachi_merge_means<<<1, kHeadDim, 0, s>>>(phase, mk, mv, mean_groups, mid_len);
+        hip_require(hipGetLastError(), "hachi_merge_means launch");
+        const auto enqueue_tile_gram = [&](int sink, int rows, int plane, int planes,
+                                           const float* pre, bool add) {
+            hachi_gram_kernel<<<dim3(kHeadDim / kTile, kHeadDim / kTile, planes), dim3(256), 0, s>>>(
+                k_codes, k_scales, v_blocks, v_scales, gk, gv, mk, mv,
+                kv_heads, head, sink, rows, codec_id, pre, plane, add);
+            hip_require(hipGetLastError(), "hachi_gram_kernel launch");
+        };
+        if (use_rope_input) enqueue_tile_gram(cfg.sink, mid_len, 1, 1, nullptr, false);
         if (use_rope_input) {
-            hachi_mid_k_pre_kernel<<<dim3(mid_len), dim3(kHeadDim), 0, s>>>(
-                k_codes, k_scales, mid_k, kv_heads, head, cfg.sink, mid_len,
-                rope_params.n_rot, rope_params.theta_scale, codec_id);
-            hip_require(hipGetLastError(), "hachi_mid_k_pre_kernel launch");
-            hachi_mu_k_pre_kernel<<<dim3(mid_len), dim3(kHeadDim), 0, s>>>(
-                k_codes, k_scales, mk, kv_heads, head, cfg.sink, mid_len,
-                rope_params.n_rot, rope_params.theta_scale, codec_id);
-            hip_require(hipGetLastError(), "hachi_mu_k_pre_kernel launch");
-            hachi_mu_v_only_kernel<<<dim3(mid_len), dim3(kHeadDim), 0, s>>>(
-                v_blocks, v_scales, mv, kv_heads, head, cfg.sink, mid_len, codec_id);
-            hip_require(hipGetLastError(), "hachi_mu_v_only_kernel launch");
+            for (int first = 0; first < mid_len;) {
+                const int rows = std::min(kGramSlabRows, mid_len - first);
+                hachi_mid_k_pre_kernel<<<dim3(rows), dim3(kHeadDim), 0, s>>>(
+                    k_codes, k_scales, phase, kv_heads, head, cfg.sink + first,
+                    rope_params.n_rot, rope_params.theta_scale, codec_id);
+                hip_require(hipGetLastError(), "hachi_mid_k_pre_kernel slab launch");
+                enqueue_tile_gram(cfg.sink + first, rows, 0, 1, phase, first != 0);
+                first += rows;
+            }
         } else {
-            hachi_mu_accum_kernel<<<dim3(mid_len), dim3(kHeadDim), 0, s>>>(
-                k_codes, k_scales, v_blocks, v_scales, mk, mv,
-                kv_heads, head, cfg.sink, mid_len, codec_id);
-            hip_require(hipGetLastError(), "hachi_mu_accum_kernel launch");
+            enqueue_tile_gram(cfg.sink, mid_len, 0, 2, nullptr, false);
         }
-        hachi_gram_kernel<<<dim3(kHeadDim / kTile, kHeadDim / kTile, 2), dim3(256), 0, s>>>(
-            k_codes, k_scales, v_blocks, v_scales, gk, gv, mk, mv,
-            kv_heads, head, cfg.sink, mid_len, codec_id, mid_k);
-        hip_require(hipGetLastError(), "hachi_gram_kernel launch");
         constexpr size_t gram_bytes = size_t(kHeadDim) * kHeadDim * sizeof(float);
         hip_require(hipMemcpyAsync(key.gram.data(), gk, gram_bytes, hipMemcpyDeviceToHost, s), "D2H gk");
         hip_require(hipMemcpyAsync(value.gram.data(), gv, gram_bytes, hipMemcpyDeviceToHost, s), "D2H gv");
@@ -2394,7 +2451,6 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
         if (use_obs) {
             auto* const partials = reinterpret_cast<EbStats*>(scratch);
             auto* const stats = partials + kEbTiles * obs_cells;
-            hip_require(hipMemsetAsync(d_scores, 0, size_t(mid_len) * sizeof(float), s), "clear EB scores");
             const dim3 tiles(obs_n, kEbTiles);
             hachi_eb_tile_stats<<<tiles, dim3(256), 0, s>>>(
                 obs_q_rot, ops, k_codes, k_scales, partials, heads, kv_heads,
@@ -2402,10 +2458,14 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
             hip_require(hipGetLastError(), "EB tile stats launch");
             hachi_eb_merge_stats<<<dim3(obs_n), dim3(32), 0, s>>>(partials, stats, hpb);
             hip_require(hipGetLastError(), "EB merge stats launch");
+            float* const row_partials = d_scores + mid_len;
             hachi_eb_accumulate_scores<<<tiles, dim3(256), 0, s>>>(
-                obs_q_rot, ops, k_codes, k_scales, stats, d_scores, heads, kv_heads,
+                obs_q_rot, ops, k_codes, k_scales, stats, row_partials, heads, kv_heads,
                 head, cfg.sink, mid_len, int(seal_end), scale, codec_id);
-            hip_require(hipGetLastError(), "EB accumulate scores launch");
+            hip_require(hipGetLastError(), "EB partial scores launch");
+            hachi_eb_merge_scores<<<1 + (mid_len - 1) / 256, 256, 0, s>>>(
+                row_partials, d_scores, obs_n, mid_len, cfg.sink, ops, int(seal_end));
+            hip_require(hipGetLastError(), "EB merge scores launch");
         } else {
             hachi_eb_energy_kernel<<<dim3(mid_len), dim3(256), 0, s>>>(
                 k_codes, k_scales, v_blocks, v_scales, d_scores,
@@ -2437,7 +2497,7 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
                                             &f.col_scale, mid_len);
                 const double kept = std::accumulate(f.eig.begin(), f.eig.end(), 0.0);
                 if (!std::isfinite(kept)) return;
-                f.explained = trace > 0.0 ? float(kept / trace) : 0.0f;
+                f.explained = trace > 0.0 ? std::clamp(float(kept / trace), 0.0f, 1.0f) : 1.0f;
                 valid[task] = true;
             } catch (...) {
                 errors[task] = std::current_exception();
@@ -2468,15 +2528,13 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
         for (int head = first; head < end; ++head) {
             auto& scores = per_head_eb_scores[head];
             auto& rows = per_head_eb_rows[head];
+            if (!std::all_of(scores.begin(), scores.end(), [](float v) { return std::isfinite(v); }))
+                return false;
             if (use_obs) pool5_avg(scores, mid_len);
             select_eb_rows(scores.data(), mid_len, cfg.sink, cfg.eb_keep_ratio, rows);
             double total = 0.0, kept = 0.0;
-            for (float v : scores)
-                if (std::isfinite(v)) total += double(v);
-            for (int32_t row : rows) {
-                const float v = scores[size_t(row - cfg.sink)];
-                if (std::isfinite(v)) kept += double(v);
-            }
+            for (float v : scores) total += double(v);
+            for (int32_t row : rows) kept += double(scores[size_t(row - cfg.sink)]);
             eb_mass_valid_by_head[head] = total > 0.0;
             eb_mass_by_head[head] = total > 0.0 ? float(kept / total) : 0.0f;
         }
@@ -2722,6 +2780,9 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
 
     // Retire all reads before the caller can punch holes in the original KV planes.
     workspace.wait("seal project sync");
+    // Keep the first workspace alive across reseals, even if a different stream
+    // seals this state later. Existing graphs can still encode its address.
+    if (!st.decode_workspace) st.decode_workspace = acquire_decode_workspace(s);
 
     st.sealed = true;
     st.seal_end = seal_end;
@@ -2752,14 +2813,16 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
     return true;
 }
 
-bool decode_layer(const LayerState& st, const float* query,
+namespace {
+
+bool decode_layer_impl(const LayerState& st, const float* query,
                   const int8_t* k_codes, const uint16_t* k_scales,
                   const unsigned char* v_blocks, const uint16_t* v_scales,
                   float* output, int dim, int heads, int kv_heads,
                   int64_t pos, int tokens, bool whole, float scale,
                   const long long* at, int max_keys,
                   herd::turbo3::KvCodec codec, void* stream,
-                  const RoPEParams& rope_params_in) {
+                  const RoPEParams& rope_params_in, int requested_splits) {
     const int rope_n = st.rope_n_rot;
     const float rope_theta = st.rope_theta_scale;
     // Sealed geometry lives in LayerState; an ACTIVE caller-supplied rope_params must
@@ -2771,7 +2834,6 @@ bool decode_layer(const LayerState& st, const float* query,
                      "herd::hachi::decode_layer: rope_params mismatch with sealed geometry\n");
         return false;
     }
-    (void)rope_params_in;
     if (!st.sealed) return false;
     if (st.codec != codec) return false;
     if (dim != kHeadDim || kv_heads != 2 || heads <= 0 || (heads % kv_heads) != 0 || tokens <= 0) {
@@ -2782,26 +2844,76 @@ bool decode_layer(const LayerState& st, const float* query,
     if (codec == herd::turbo3::KvCodec::kTurbo3V && !k_scales) return false;
     if (st.scb_head < 0 && st.eb_head < 0) return false;
 
-    const int room = at ? max_keys : (max_keys > 0 ? max_keys : int(pos + tokens));
+    if (!std::isfinite(scale) || scale <= 0.0f) return false;
+    if (max_keys <= 0 && (at || pos > int64_t(std::numeric_limits<int>::max()) - tokens ||
+                          pos <= -int64_t(tokens))) return false;
+    const int room = max_keys > 0 ? max_keys : int(pos + tokens);
     if (room <= 0) return false;
 
     const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    hachi_decode_kernel<<<dim3(heads, tokens), dim3(256), 0, s>>>(
-        query, k_codes, k_scales, v_blocks, v_scales, output,
-        heads, kv_heads, pos, tokens, whole, scale, at, room, int(codec),
-        st.sink, st.mid_len, st.exact_recent,
-        st.scb_rank_k, st.scb_rank_v, st.scb_head, st.eb_head,
-        st.eb_kept, st.d_vk, st.d_vv, st.d_ak_q, st.d_ak_scale, st.d_av_q, st.d_av_scale,
-        st.d_mu_k, st.d_mu_v, rope_n, rope_theta,
-        st.d_eb_rows, st.d_eb_k_codes, st.d_eb_k_scales, st.d_eb_v_blocks, st.d_eb_v_scales,
-        st.d_exact_k_codes, st.d_exact_k_scales, st.d_exact_v_blocks, st.d_exact_v_scales);
-    const hipError_t err = hipGetLastError();
+    const auto& ws = st.decode_workspace;
+    auto* partials = ws && ws->stream == s ? static_cast<DecodePartial*>(ws->data) : nullptr;
+    // A recorded graph keeps this launch shape as its device frontier advances.
+    const int64_t visible = at ? room : decode_visible_bound(pos, tokens, room);
+    const int splits = requested_splits > 0 ? requested_splits :
+        (partials ? decode_split_count(visible, heads, tokens, ws->capacity) : 1);
+    if (splits > 1 && (!partials || splits > kMaxDecodeSplits ||
+        size_t(heads) * tokens > ws->capacity / splits))
+        return false;
+
+    auto launch = [&](auto split_tag, dim3 grid) {
+        hachi_decode_kernel<decltype(split_tag)::value><<<grid, dim3(256), 0, s>>>(
+            query, k_codes, k_scales, v_blocks, v_scales, output,
+            heads, kv_heads, pos, tokens, whole, scale, at, room, int(codec),
+            st.sink, st.mid_len, st.exact_recent,
+            st.scb_rank_k, st.scb_rank_v, st.scb_head, st.eb_head,
+            st.eb_kept, st.d_vk, st.d_vv, st.d_ak_q, st.d_ak_scale, st.d_av_q, st.d_av_scale,
+            st.d_mu_k, st.d_mu_v, rope_n, rope_theta,
+            st.d_eb_rows, st.d_eb_k_codes, st.d_eb_k_scales, st.d_eb_v_blocks, st.d_eb_v_scales,
+            st.d_exact_k_codes, st.d_exact_k_scales, st.d_exact_v_blocks, st.d_exact_v_scales,
+            partials);
+    };
+    if (splits == 1) launch(std::false_type{}, dim3(heads, tokens));
+    else launch(std::true_type{}, dim3(heads, splits, tokens));
+    hipError_t err = hipGetLastError();
+    if (err == hipSuccess && splits > 1) {
+        hachi_decode_merge_kernel<<<dim3(heads, tokens), dim3(256), 0, s>>>(partials, output, splits);
+        err = hipGetLastError();
+    }
     if (err != hipSuccess) {
         std::fprintf(stderr, "herd::hachi::decode_layer: HIP launch failed: %s\n",
                      hipGetErrorString(err));
         return false;
     }
     return true;
+}
+
+}  // namespace
+
+bool decode_layer(const LayerState& st, const float* query,
+                  const int8_t* k_codes, const uint16_t* k_scales,
+                  const unsigned char* v_blocks, const uint16_t* v_scales,
+                  float* output, int dim, int heads, int kv_heads,
+                  int64_t pos, int tokens, bool whole, float scale,
+                  const long long* at, int max_keys,
+                  herd::turbo3::KvCodec codec, void* stream,
+                  const RoPEParams& rope_params) {
+    return decode_layer_impl(st, query, k_codes, k_scales, v_blocks, v_scales, output,
+                             dim, heads, kv_heads, pos, tokens, whole, scale, at, max_keys,
+                             codec, stream, rope_params, 0);
+}
+
+// Explicit split count for differential tests; production uses the bounded heuristic.
+bool decode_layer_with_splits(const LayerState& st, const float* query,
+                  const int8_t* k_codes, const uint16_t* k_scales,
+                  const unsigned char* v_blocks, const uint16_t* v_scales,
+                  float* output, int dim, int heads, int kv_heads,
+                  int64_t pos, int tokens, bool whole, float scale,
+                  const long long* at, int max_keys, herd::turbo3::KvCodec codec,
+                  void* stream, const RoPEParams& rope_params, int splits) {
+    return decode_layer_impl(st, query, k_codes, k_scales, v_blocks, v_scales, output,
+                             dim, heads, kv_heads, pos, tokens, whole, scale, at, max_keys,
+                             codec, stream, rope_params, splits);
 }
 
 bool unseal_layer(const LayerState& st, void* k_codes_mut, uint16_t* k_scales_mut,

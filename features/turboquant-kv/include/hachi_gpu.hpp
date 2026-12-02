@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace herd::hachi {
 
@@ -17,16 +18,16 @@ namespace herd::hachi {
 //     K/V ranks (scb_rank_k, scb_rank_v <= 256), where B = V * col_scale and A has
 //     unit-RMS columns across all r dimensions.
 //     Setting scb_head == -1 disables SCB cleanly (for EB-only ablation).
-//   - EB head (eb_head): middle history rows are scored by zero-scratch strict-causal
-//     two-pass query-aware observation-window attention (atomicAdd sum across obs_q and
-//     GQA heads + 5-tap AvgPool1d) when rotated observation queries are supplied, or by
+//   - EB head (eb_head): middle history rows are scored by tiled strict-causal
+//     observation-window softmax (sum across observations of max within each GQA
+//     group, followed by 5-tap AvgPool1d) when rotated queries are supplied, or by
 //     static KV energy fallback otherwise. Selected rows are physically gathered into
 //     compact self-contained EB arrays, decoupling [0, seal_end) from original KV planes
 //     so callers can VMM hole-punch 2 MiB chunks from chunk 0 immediately upon sealing.
 //     Setting eb_head == -1 disables EB cleanly (for SCB-only ablation).
-//   - Dynamic semantic head routing (auto_route): when true and kv_heads == 2 with both
-//     heads >= 0, seal_layer evaluates err_scb(h) + err_eb(1-h) across both head
-//     assignments and picks the minimum-error routing per layer (0 B extra VRAM).
+//   - Runtime routing-control (auto_route): with both heads enabled, compares
+//     relative regrets from SCB explained variance and EB retained score mass.
+//     This is not the paper's offline semantic calibration (design §7.1–7.2).
 //   - Exact sink [0, sink) and exact recent [sink + mid_len, seal_end) are copied into
 //     self-contained d_exact_* buffers; post-seal tail [seal_end, vis) is read live.
 //
@@ -42,7 +43,7 @@ struct Config {
     float eb_keep_ratio = 0.50f;
     int scb_head = 0;
     int eb_head = 1;
-    // Dynamic per-layer semantic head routing. Default false for programmatic callers
+    // Runtime per-layer routing-control. Default false for programmatic callers
     // and fixed-head unit tests; parse_config_from_env() sets it to true when
     // HERD_HACHI_AUTO_ROUTE is unset and both HERD_HACHI_SCB_HEAD and HERD_HACHI_EB_HEAD
     // are unset, or honors explicit HERD_HACHI_AUTO_ROUTE=0|1.
@@ -93,6 +94,8 @@ inline constexpr bool rope_params_active(const RoPEParams& rp) noexcept {
 //   HERD_HACHI_EB_HEAD    (-1..1; -1 disables EB)
 //   HERD_HACHI_AUTO_ROUTE (0/off/none or 1/on; when unset, true iff both HEAD envs unset)
 Config parse_config_from_env();
+
+struct DecodeWorkspace;
 
 struct LayerState {
     bool sealed = false;
@@ -165,6 +168,10 @@ struct LayerState {
     uint8_t* d_exact_v_blocks = nullptr;
     uint16_t* d_exact_v_scales = nullptr;
 
+    // Transient partials leased from the bounded decode pool and shared by layers
+    // sealed on the same device/stream. Retained across reset for graph replay.
+    std::shared_ptr<DecodeWorkspace> decode_workspace;
+
     LayerState() = default;
     ~LayerState();
     LayerState(const LayerState&) = delete;
@@ -172,8 +179,10 @@ struct LayerState {
     LayerState(LayerState&& other) noexcept;
     LayerState& operator=(LayerState&& other) noexcept;
 
-    // Exact live GPU bytes currently allocated across all buffers in this LayerState.
+    // Exact live GPU bytes for persistent KV, excluding shared decode scratch.
     size_t allocated_bytes() const;
+    // Bytes in this stream's shared slice (not a per-layer allocation), or zero.
+    size_t decode_workspace_bytes() const noexcept;
     // Marks sealed metadata invalid while preserving allocated GPU buffers for reuse
     // (HIP Graph capture/replay safe: never calls hipFree).
     void reset();
@@ -185,7 +194,7 @@ struct LayerState {
 // across all 3 supported KV layouts (kSaw4K4V v2, kTurbo4K3V, kTurbo3V).
 // When obs_q_rot != nullptr && obs_q_count > 0, obs_q_rot holds rotated observation
 // queries in cache K domain with shape [obs_q_count, heads, dim], enabling strict-causal
-// query-aware SnapKV observation-window EB scoring (atomicAdd + 5-tap AvgPool1d).
+// observation-window EB scoring (max across GQA, sum across observations, and 5-tap AvgPool1d).
 // obs_pos_start < 0 defaults to int(seal_end) - min(obs_q_count, 16).
 // rope_params (default inactive) enables Pre-RoPE K SVD + hybrid decode when active.
 bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
@@ -201,6 +210,9 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
 // sink [0, sink) and exact recent/tail [sink + mid_len, vis).
 // Supports both host pos (at == nullptr) and device-resident recorded position
 // (at != nullptr, HIP Graph capture/replay safe).
+// For split decode, capture and replay on the owning seal stream and serialize
+// submissions there, as for shared KV writes. Other streams and layers without
+// a scratch lease use the one-CTA-per-query-head path.
 // Query must already be in the cache's K domain (128-pt Rademacher WHT rotated for
 // SAW v2 and Turbo4K3V, unrotated for Q8/Turbo3V), matching attend_split_k_decode().
 // Sealed RoPE geometry is stored in LayerState (rope_params is accepted for signature

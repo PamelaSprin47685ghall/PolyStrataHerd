@@ -190,6 +190,9 @@ if(BUILD_TESTING)
         add_test(NAME herd.bfla_q400_heads_v2_roundtrip
             COMMAND "${Python3_EXECUTABLE}" -B "${herd_features}/bfla-v2/tests/stage3_q400_heads_v2_test.py"
                 "$<TARGET_FILE:herd-bfla-q400_heads_v2-test>")
+        # The exporter is built on demand by the opt-in test build preset; a
+        # product-only build must record this as skipped, not as a crash.
+        set_tests_properties(herd.bfla_q400_heads_v2_roundtrip PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME herd.hachiware_first_lease_v1_receipt
             COMMAND "${Python3_EXECUTABLE}" -B "${herd_features}/hachiware/private/check_first_lease_test.py")
         add_test(NAME herd.leapquant_split_input_contract

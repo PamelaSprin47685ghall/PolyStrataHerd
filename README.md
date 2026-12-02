@@ -60,7 +60,7 @@ PYTHONPATH=third_party/upstream/terminal python3 third_party/upstream/terminal/t
 The local Sage launcher selects Turbo4 K / Turbo3 V and YaRN factor 2.0
 by default. It also requests stable-checkpoint and resident-trim when their
 names are found in the configured binary. The checked-in
-`configs/strata-sage-a1p5.json` selects the Turbo build, batch 2 and a
+`configs/strata-sage-a1p5.json` selects `build/wip-sage/upstream/strata-poly`, batch 2 and a
 524288-token limit. This is a configured ceiling, not a measured full-load
 capacity or a guarantee of two concurrent 524288-token requests. The
 pre-deployment configuration is saved as
