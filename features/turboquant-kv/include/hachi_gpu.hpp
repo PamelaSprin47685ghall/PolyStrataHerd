@@ -13,10 +13,11 @@ namespace herd::hachi {
 // KV compression inside the single Softmax KV owner (features/turboquant-kv).
 //   - SCB head (scb_head): middle history [sink, seal_end - recent) is column-centered
 //     (d_mu_k[256], d_mu_v[256], +2 KiB/layer) and projected in the whitened top-r
-//     Gram eigenspace (optionally Pre-RoPE on [0..n_rot) for K) into symmetric per-row
+//     Gram eigenspace (only the NoPE suffix for K) into symmetric per-row
 //     INT8 factors (A_K_q, A_K_scale, B_K) and (A_V_q, A_V_scale, B_V) with independent
 //     K/V ranks (scb_rank_k, scb_rank_v <= 256), where B = V * col_scale and A has
-//     unit-RMS columns across all r dimensions.
+//     unit-RMS columns across all r dimensions. The post-RoPE prefix has its own
+//    separate plane and never enters the eigensolve.
 //     Setting scb_head == -1 disables SCB cleanly (for EB-only ablation).
 //   - EB head (eb_head): middle history rows are scored by tiled strict-causal
 //     observation-window softmax (sum across observations of max within each GQA
@@ -40,7 +41,9 @@ struct Config {
     int recent = 128;
     int scb_rank_k = 80;
     int scb_rank_v = 96;
-    float eb_keep_ratio = 0.50f;
+    // Zero uses observation-gated 30–50% retention (50% without observations).
+    // Positive ratios are explicit and bypass adaptation.
+    float eb_keep_ratio = 0.0f;
     int scb_head = 0;
     int eb_head = 1;
     // Runtime per-layer routing-control. Default false for programmatic callers
@@ -50,14 +53,8 @@ struct Config {
     bool auto_route = false;
 };
 
-// Pre-RoPE SVD geometry. Upstream Qwen35 exposes `int n_rot_` and
-// `float theta_scale_ = powf(rope.freq_base, -2.0f / n_rot_)` (no freq_base /
-// freq_scale / yarn fields on Qwen35; multi-axis is detected via axes != nullptr).
-// Active iff n_rot > 0 && n_rot <= 256 && (n_rot % 2 == 0) && theta_scale > 0 &&
-// theta_scale < 1. Neox pairing is (j, j + n_rot/2), j in [0, n_rot/2),
-// turn = p * theta_scale^j; forward y[j] = x0*cos - x1*sin,
-// y[j+half] = x0*sin + x1*cos; inverse x0 = y0*cos + y1*sin,
-// x1 = -y0*sin + y1*cos. Dims [n_rot..255] are untouched NoPE.
+// Model RoPE geometry. K and Q already carry positional rotation.
+// theta_scale remains part of the caller ABI and geometry compatibility check.
 struct RoPEParams {
     int n_rot = 0;
     float theta_scale = 0.0f;
@@ -89,17 +86,40 @@ inline constexpr bool rope_params_active(const RoPEParams& rp) noexcept {
 //   HERD_HACHI_RANK_V     (1..256; overrides scb_rank_v)
 //   HERD_HACHI_SINK       (>= 0)
 //   HERD_HACHI_RECENT     (>= 16)
-//   HERD_HACHI_EB_RATIO   ((0, 1])
+//   HERD_HACHI_EB_KEEP    ((0, 1]; otherwise uses observation-gated retention)
+//   HERD_HACHI_EB_RATIO   (legacy name for HERD_HACHI_EB_KEEP)
 //   HERD_HACHI_SCB_HEAD   (-1..1; -1 disables SCB)
 //   HERD_HACHI_EB_HEAD    (-1..1; -1 disables EB)
 //   HERD_HACHI_AUTO_ROUTE (0/off/none or 1/on; when unset, true iff both HEAD envs unset)
 Config parse_config_from_env();
+
+// Byte stride of the mixed-precision post-RoPE prefix.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr int rope_code_bytes(int dims) noexcept { return (dims / 128) * 64 + dims % 128; }
+
+// SCB rows are packed in panels of 32: [panel][rank word][row][byte].
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr size_t factor_code_offset(int row, int rank, int dim) noexcept {
+    return ((size_t(row / 32) * ((rank + 3) / 4) + dim / 4) * 32 + row % 32) * 4 + dim % 4;
+}
+constexpr size_t factor_code_bytes(int rows, int rank) noexcept {
+    return ((size_t(rows) + 31) / 32) * ((rank + 3) / 4) * 128;
+}
+
+constexpr size_t rope_payload_bytes(int rows, int dims) noexcept {
+    return dims == 64 ? factor_code_bytes(rows, dims) : size_t(rows) * rope_code_bytes(dims);
+}
 
 struct DecodeWorkspace;
 
 struct LayerState {
     bool sealed = false;
     int64_t seal_end = 0;
+    int64_t initial_seal_end = 0;  // immutable graph split geometry
     int sink = 0;
     int mid_len = 0;
     int scb_rank_k = 0;
@@ -145,13 +165,14 @@ struct LayerState {
     // Compact whitened INT8 SCB buffers (1 B/elem + 2 B FP16 scale per mid row).
     // d_vk / d_vv store scaled right bases B = V * col_scale; d_ak_q / d_av_q store
     // unit-RMS whitened INT8 projections A = (X - mu) * V / col_scale.
-    float* d_vk = nullptr;           // [256 * scb_rank_k], row-major [d][r]
+    float* d_vk = nullptr;           // [(256 - rope_n_rot) * scb_rank_k], row-major [d][r]
     float* d_vv = nullptr;           // [256 * scb_rank_v], row-major [d][r]
-    int8_t* d_ak_q = nullptr;        // INT8 [mid_len * scb_rank_k], row-major [i][r]
+    int8_t* d_ak_q = nullptr;        // INT8 [mid_len * scb_rank_k], panel-major
     uint16_t* d_ak_scale = nullptr;  // FP16 [mid_len]
-    int8_t* d_av_q = nullptr;        // INT8 [mid_len * scb_rank_v], row-major [i][r]
+    int8_t* d_av_q = nullptr;        // INT8 [mid_len * scb_rank_v], panel-major
     uint16_t* d_av_scale = nullptr;  // FP16 [mid_len]
-    // V5: exactly +2048 B/layer for centered SCB column means (FP32[256] each).
+    // FP32[256] each. The NoPE mean occupies the first (256 - rope_n_rot)
+    // K entries; the remaining entries are seal-time finite-input checks.
     float* d_mu_k = nullptr;
     float* d_mu_v = nullptr;
 
@@ -171,6 +192,14 @@ struct LayerState {
     // Transient partials leased from the bounded decode pool and shared by layers
     // sealed on the same device/stream. Retained across reset for graph replay.
     std::shared_ptr<DecodeWorkspace> decode_workspace;
+    int* d_seal_end = nullptr;    // stream-ordered cutoff for recorded decodes
+
+    // Post-RoPE SCB K prefix: complete 128-wide groups use packed nibbles
+    // (retaining original bytes and frame for SAW); a partial group uses INT8
+    // in the original coordinates. Each group has one FP16 scale.
+    uint8_t* d_rope_codes = nullptr;
+    uint16_t* d_rope_scales = nullptr;
+    int cap_rope_dims = 0;
 
     LayerState() = default;
     ~LayerState();
@@ -186,9 +215,27 @@ struct LayerState {
     // Marks sealed metadata invalid while preserving allocated GPU buffers for reuse
     // (HIP Graph capture/replay safe: never calls hipFree).
     void reset();
+    // Reopen only an exact-recent suffix; the prefix, pointers, and graph
+    // split geometry are unchanged. Must run on the decode stream.
+    void rewind_recent(int64_t pos, void* stream);
     // Frees all device allocations and resets metadata and capacities.
     void release();
 };
+
+// An unsuccessful seal may be retried at a later complete BO frontier only
+// if the physical VRAM admission check declined it.
+enum class SealDecline { Other, VramBudget };
+
+struct SealRetry {
+    int64_t next_end = 0;
+    bool ready(int64_t end) const noexcept { return end >= next_end; }
+};
+
+// First exclusive row count that wholly covers one more backing object.
+constexpr size_t next_punch_boundary(size_t seal_end, size_t row_bytes, size_t bo_bytes) {
+    const size_t byte_boundary = (seal_end * row_bytes / bo_bytes + 1) * bo_bytes;
+    return byte_boundary / row_bytes + (byte_boundary % row_bytes != 0);
+}
 
 // Seals middle history [cfg.sink, seal_end - cfg.recent) of one Full-Attention layer
 // across all 3 supported KV layouts (kSaw4K4V v2, kTurbo4K3V, kTurbo3V).
@@ -196,7 +243,7 @@ struct LayerState {
 // queries in cache K domain with shape [obs_q_count, heads, dim], enabling strict-causal
 // observation-window EB scoring (max across GQA, sum across observations, and 5-tap AvgPool1d).
 // obs_pos_start < 0 defaults to int(seal_end) - min(obs_q_count, 16).
-// rope_params (default inactive) enables Pre-RoPE K SVD + hybrid decode when active.
+// rope_params (default inactive) enables Split-RoPE K storage when active.
 bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
                 const unsigned char* v_blocks, const uint16_t* v_scales,
                 int dim, int kv_heads, int64_t seal_end,
@@ -204,17 +251,23 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
                 const float* obs_q_rot = nullptr, int obs_q_count = 0,
                 int heads = 16, float scale = 0.0625f,
                 const RoPEParams& rope_params = RoPEParams{},
-                int obs_pos_start = -1);
+                int obs_pos_start = -1, SealDecline* declined = nullptr);
 
 // Decodes tokens rows of attention using the sealed SCB/EB state merged with exact
 // sink [0, sink) and exact recent/tail [sink + mid_len, vis).
 // Supports both host pos (at == nullptr) and device-resident recorded position
 // (at != nullptr, HIP Graph capture/replay safe).
-// For split decode, capture and replay on the owning seal stream and serialize
-// submissions there, as for shared KV writes. Other streams and layers without
-// a scratch lease use the one-CTA-per-query-head path.
+// For up to eight query tokens and eight query heads per KV head, Split-K
+// shares each cache scan across the group. Capture and replay on the owning
+// seal stream and serialize submissions there, as for shared KV writes. Other
+// streams and layers without a scratch lease use the one-CTA-per-query path.
+// Split-K launch sizing is fixed by the seal, not by whether the frontier
+// comes from the host or the device. At the same frontier, eager and captured
+// submissions on the owning stream use the same reduction tree.
 // Query must already be in the cache's K domain (128-pt Rademacher WHT rotated for
 // SAW v2 and Turbo4K3V, unrotated for Q8/Turbo3V), matching attend_split_k_decode().
+// Both Q and cached K already carry the model's positional RoPE. Decode never
+// applies a position-dependent rotation.
 // Sealed RoPE geometry is stored in LayerState (rope_params is accepted for signature
 // symmetry and validated if active).
 bool decode_layer(const LayerState& st, const float* query,
@@ -228,7 +281,7 @@ bool decode_layer(const LayerState& st, const float* query,
 
 // True when the compact middle is self-contained for both physical heads.
 inline bool can_safely_punch(const LayerState& st, int kv_heads) noexcept {
-    const bool scb_enabled = st.scb_rank_k > 0 && st.scb_rank_v > 0 &&
+    const bool scb_enabled = st.scb_rank_v > 0 && (st.scb_rank_k > 0 || st.rope_n_rot == 256) &&
                              st.scb_head >= 0 && st.scb_head < kv_heads;
     const bool eb_enabled = st.eb_kept > 0 && st.eb_head >= 0 && st.eb_head < kv_heads;
     return st.sealed && st.mid_len > 0 && scb_enabled && eb_enabled &&
@@ -236,11 +289,10 @@ inline bool can_safely_punch(const LayerState& st, int kv_heads) noexcept {
 }
 
 // Writes only [map_begin, map_end) in the already-mapped original KV planes.
-// Lossless ranges: exact sink [0, sink) and exact recent
-// [seal_end - exact_recent, seal_end). The middle is not a lossless dense
-// prefix: SCB rows are reconstructed and re-encoded, dropped EB rows become
-// encoded zeros, and retained EB rows are copied verbatim. Uncompressed heads
-// are not written within the middle. Does not read the target KV planes.
+// Exact sink/recent and retained EB are copied verbatim; SCB rows are
+// reconstructed and re-encoded. When EB dropped rows, middle ranges are
+// rejected before writing: dense attention has no per-head absence mask.
+// Uncompressed heads are not written in the middle; target planes are not read.
 bool unseal_layer(const LayerState& st, void* k_codes_mut, uint16_t* k_scales_mut,
                   unsigned char* v_blocks_mut, uint16_t* v_scales_mut,
                   int dim, int kv_heads, herd::turbo3::KvCodec codec,

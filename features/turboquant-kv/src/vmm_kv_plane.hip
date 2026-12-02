@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -115,6 +117,24 @@ void vmm_settle(int device) noexcept {
 #endif
 }
 
+struct PlaneRegistry {
+    std::mutex mutex;
+    std::map<const void*, const VmmKvPlane*> planes;
+};
+
+PlaneRegistry& registry() {
+    // Reservations are owned by engine instances and destroyed before process exit.
+    static PlaneRegistry instance;
+    return instance;
+}
+
+void move_registration(const void* address, const VmmKvPlane* to) noexcept {
+    if (!address) return;
+    auto& r = registry();
+    const std::lock_guard lock(r.mutex);
+    r.planes.find(address)->second = to;
+}
+
 inline void* chunk_ptr(void* base, std::size_t chunk_index, std::size_t chunk_bytes) noexcept {
     return static_cast<std::uint8_t*>(base) + chunk_index * chunk_bytes;
 }
@@ -178,7 +198,7 @@ VmmKvPlane::VmmKvPlane(VmmKvPlane&& other) noexcept
       mapped_chunks_(std::exchange(other.mapped_chunks_, 0)),
       punched_chunks_(std::exchange(other.punched_chunks_, 0)),
       total_punched_bytes_(std::exchange(other.total_punched_bytes_, 0)),
-      handles_(std::move(other.handles_)) {}
+      handles_(std::move(other.handles_)) { move_registration(va_, this); }
 
 VmmKvPlane& VmmKvPlane::operator=(VmmKvPlane&& other) noexcept {
     if (this == &other) return *this;
@@ -193,6 +213,7 @@ VmmKvPlane& VmmKvPlane::operator=(VmmKvPlane&& other) noexcept {
     punched_chunks_ = std::exchange(other.punched_chunks_, 0);
     total_punched_bytes_ = std::exchange(other.total_punched_bytes_, 0);
     handles_ = std::move(other.handles_);
+    move_registration(va_, this);
     return *this;
 }
 
@@ -220,110 +241,131 @@ bool VmmKvPlane::reserve(std::size_t max_rows, std::size_t row_bytes, int device
         return false;
     }
 
-    va_ = va;
-    device_ = device;
-    max_rows_ = max_rows;
-    row_bytes_ = row_bytes;
-    chunk_bytes_ = chunk_bytes;
-    reserved_bytes_ = reserved;
-    mapped_chunks_ = 0;
-    punched_chunks_ = 0;
-    total_punched_bytes_ = 0;
+    try {
+        auto& r = registry();
+        const std::lock_guard lock(r.mutex);
+        r.planes.emplace(va, this);
+        va_ = va;
+        device_ = device;
+        max_rows_ = max_rows;
+        row_bytes_ = row_bytes;
+        chunk_bytes_ = chunk_bytes;
+        reserved_bytes_ = reserved;
+    } catch (...) {
+        if (hipMemAddressFree(va, reserved) != hipSuccess) std::abort();
+        handles_.clear();
+        throw;
+    }
     return true;
 }
 
-bool VmmKvPlane::map_chunk_indices(const std::vector<std::size_t>& indices, bool zero_fill, void* stream) {
-    if (indices.empty()) return true;
-    if (va_ == nullptr) return false;
-
-    DeviceGuard guard(device_);
-    const hipMemAllocationProp prop = make_device_prop(device_);
-    const hipMemAccessDesc access = make_rw_access(device_);
-
-    auto rollback = [&]() noexcept {
-        for (std::size_t idx : indices) {
-            if (handles_[idx] != 0) {
-                void* ptr = chunk_ptr(va_, idx, chunk_bytes_);
-                unmap_for_cleanup(ptr, chunk_bytes_);
-                release_handle(decode_handle(handles_[idx]));
-                handles_[idx] = 0;
-                --mapped_chunks_;
-            }
+bool VmmKvPlane::map_chunks(const std::vector<Mapping>& missing, void* stream) {
+    if (missing.empty()) return true;
+    const int device = missing.front().plane->device_;
+    DeviceGuard guard(device);
+    const hipMemAllocationProp prop = make_device_prop(device);
+    const hipMemAccessDesc access = make_rw_access(device);
+    std::size_t made = 0;
+    const auto rollback = [&]() noexcept {
+        while (made) {
+            const auto [plane, idx] = missing[--made];
+            unmap_for_cleanup(chunk_ptr(plane->va_, idx, plane->chunk_bytes_), plane->chunk_bytes_);
+            release_handle(decode_handle(plane->handles_[idx]));
+            plane->handles_[idx] = 0;
+            --plane->mapped_chunks_;
         }
         (void)hipGetLastError();
     };
 
-    for (std::size_t idx : indices) {
-        // Callers supply only missing indices.
-
+    for (const auto [plane, idx] : missing) {
+        const auto bytes = plane->chunk_bytes_;
         hipMemGenericAllocationHandle_t handle{};
-        if (hipMemCreate(&handle, chunk_bytes_, &prop, 0) != hipSuccess) {
+        if (hipMemCreate(&handle, bytes, &prop, 0) != hipSuccess) {
             rollback();
             return false;
         }
-        void* ptr = chunk_ptr(va_, idx, chunk_bytes_);
-        if (hipMemMap(ptr, chunk_bytes_, 0, handle, 0) != hipSuccess) {
+        void* ptr = chunk_ptr(plane->va_, idx, bytes);
+        if (hipMemMap(ptr, bytes, 0, handle, 0) != hipSuccess) {
             release_handle(handle);
             rollback();
             return false;
         }
-        if (hipMemSetAccess(ptr, chunk_bytes_, &access, 1) != hipSuccess) {
-            unmap_for_cleanup(ptr, chunk_bytes_);
+        if (hipMemSetAccess(ptr, bytes, &access, 1) != hipSuccess) {
+            unmap_for_cleanup(ptr, bytes);
             release_handle(handle);
             rollback();
             return false;
         }
-        handles_[idx] = encode_handle(handle);
-        ++mapped_chunks_;
+        plane->handles_[idx] = encode_handle(handle);
+        ++plane->mapped_chunks_;
+        ++made;
     }
 
-    // Settle ROCm Linux VMM page tables before issuing any stream memset/kernel.
-    vmm_settle(device_);
-
-    if (zero_fill) {
-        const hipStream_t hip_stream = reinterpret_cast<hipStream_t>(stream);
-        for (std::size_t idx : indices) {
-            void* ptr = chunk_ptr(va_, idx, chunk_bytes_);
-            if (hipMemsetAsync(ptr, 0, chunk_bytes_, hip_stream) != hipSuccess) {
-                // Earlier clears on this stream must retire before rollback.
-                if (hipStreamSynchronize(hip_stream) != hipSuccess) std::abort();
-                rollback();
-                return false;
-            }
+    // Settle all ROCm Linux VMM page tables before issuing any stream clear.
+    vmm_settle(device);
+    const auto hip_stream = reinterpret_cast<hipStream_t>(stream);
+    for (const auto [plane, idx] : missing) {
+        const auto bytes = plane->chunk_bytes_;
+        if (hipMemsetAsync(chunk_ptr(plane->va_, idx, bytes), 0, bytes, hip_stream) != hipSuccess) {
+            if (hipStreamSynchronize(hip_stream) != hipSuccess) std::abort();
+            rollback();
+            return false;
         }
     }
     return true;
 }
 
 bool VmmKvPlane::ensure_mapped(std::size_t first_row, std::size_t end_row, void* stream) {
-    if (end_row <= first_row) return true;
-    if (va_ == nullptr || end_row > max_rows_) return false;
+    VmmKvPlane* plane = this;
+    return ensure_mapped(&plane, 1, first_row, end_row, stream);
+}
 
-    const std::size_t byte_begin = first_row * row_bytes_;
-    const std::size_t byte_end = end_row * row_bytes_;
-    const std::size_t c_begin = byte_begin / chunk_bytes_;
-    const std::size_t c_end = ceil_div(byte_end, chunk_bytes_);
-
-    std::vector<std::size_t> missing;
-    for (std::size_t c = c_begin; c < c_end; ++c) {
-        if (handles_[c] == 0) missing.push_back(c);
+bool VmmKvPlane::ensure_mapped(VmmKvPlane* const* planes, std::size_t count,
+                               std::size_t first_row, std::size_t end_row, void* stream) {
+    if (end_row <= first_row || count == 0) return true;
+    std::vector<Mapping> missing;
+    for (std::size_t i = 0; i < count; ++i) {
+        auto* plane = planes[i];
+        if (!plane->va_ || end_row > plane->max_rows_ || plane->device_ != planes[0]->device_) return false;
+        const auto bytes = plane->chunk_bytes_;
+        const auto first = first_row * plane->row_bytes_ / bytes;
+        const auto end = ceil_div(end_row * plane->row_bytes_, bytes);
+        for (auto c = first; c < end; ++c)
+            if (plane->handles_[c] == 0) missing.push_back({plane, c});
     }
-    return map_chunk_indices(missing, /*zero_fill=*/true, stream);
+    return map_chunks(missing, stream);
+}
+
+void VmmKvPlane::punch_indices(std::size_t first_row, std::size_t end_row,
+                               std::size_t& first, std::size_t& end) const noexcept {
+    first = end = 0;
+    const std::size_t clamped_end = (std::min)(end_row, max_rows_);
+    if (!va_ || clamped_end <= first_row) return;
+    first = ceil_div(first_row * row_bytes_, chunk_bytes_);
+    // At the reservation end any rounded-up padding shares no live row.
+    end = clamped_end == max_rows_ ? handles_.size() : clamped_end * row_bytes_ / chunk_bytes_;
+}
+
+std::size_t VmmKvPlane::punchable_bytes(std::size_t first_row, std::size_t end_row) const noexcept {
+    std::size_t first, end, live = 0;
+    punch_indices(first_row, end_row, first, end);
+    for (auto c = first; c < end; ++c) live += handles_[c] != 0;
+    return live * chunk_bytes_;
+}
+
+std::size_t VmmKvPlane::missing_bytes(std::size_t first_row, std::size_t end_row) const noexcept {
+    if (!va_ || end_row <= first_row || end_row > max_rows_) return 0;
+    const auto first = first_row * row_bytes_ / chunk_bytes_;
+    const auto end = ceil_div(end_row * row_bytes_, chunk_bytes_);
+    std::size_t missing = 0;
+    for (auto c = first; c < end; ++c) missing += handles_[c] == 0;
+    return missing * chunk_bytes_;
 }
 
 std::size_t VmmKvPlane::punch_hole(std::size_t first_row, std::size_t end_row, void* stream,
                                    bool already_synced) {
-    if (va_ == nullptr || end_row <= first_row) return 0;
-    if (first_row >= max_rows_) return 0;
-    const std::size_t clamped_end = (std::min)(end_row, max_rows_);
-    if (clamped_end <= first_row) return 0;
-
-    // Strict interior chunks only: never unmap a chunk shared with live rows.
-    const std::size_t byte_begin = first_row * row_bytes_;
-    const std::size_t byte_end = clamped_end * row_bytes_;
-    const std::size_t c_begin = ceil_div(byte_begin, chunk_bytes_);
-    // At the reservation end any rounded-up padding shares no live row.
-    const std::size_t c_end = clamped_end == max_rows_ ? handles_.size() : byte_end / chunk_bytes_;
+    std::size_t c_begin, c_end;
+    punch_indices(first_row, end_row, c_begin, c_end);
     if (c_begin >= c_end) return 0;
 
     bool any_live = false;
@@ -361,6 +403,23 @@ std::size_t VmmKvPlane::punch_hole(std::size_t first_row, std::size_t end_row, v
         freed_bytes += chunk_bytes_;
     }
     return freed_bytes;
+}
+
+SealBudget seal_budget(const void* const* bases, std::size_t count,
+                       std::size_t seal_end, std::size_t tail_rows) {
+    auto& r = registry();
+    const std::lock_guard lock(r.mutex);
+    SealBudget result;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto it = r.planes.find(bases[i]);
+        if (it == r.planes.end()) continue;
+        const auto& plane = *it->second;
+        result.uses_vmm = true;
+        if (seal_end > plane.max_rows()) continue;
+        result.released += plane.punchable_bytes(0, seal_end);
+        result.tail += plane.missing_bytes(seal_end, seal_end + (std::min)(tail_rows, plane.max_rows() - seal_end));
+    }
+    return result;
 }
 
 bool VmmKvPlane::is_range_mapped(std::size_t first_row, std::size_t end_row) const noexcept {
@@ -420,13 +479,13 @@ bool VmmKvPlane::copy_mapped_from(const VmmKvPlane& src, std::size_t end_row, vo
 
     const std::size_t c_end = (end_row == 0) ? 0 : ceil_div(end_row * row_bytes_, chunk_bytes_);
 
-    std::vector<std::size_t> to_map;
+    std::vector<Mapping> to_map;
     std::vector<std::size_t> to_unmap;
     std::vector<std::size_t> to_copy;
 
     for (std::size_t c = 0; c < c_end; ++c) {
         if (src.handles_[c] != 0) {
-            if (handles_[c] == 0) to_map.push_back(c);
+            if (handles_[c] == 0) to_map.push_back({this, c});
             to_copy.push_back(c);
         } else if (handles_[c] != 0) {
             to_unmap.push_back(c);
@@ -439,7 +498,7 @@ bool VmmKvPlane::copy_mapped_from(const VmmKvPlane& src, std::size_t end_row, vo
 
     // Zero-fill newly mapped chunks: a mid-copy failure then leaves defined zeros
     // rather than uninitialized VRAM that a later decode could read as live KV.
-    if (!map_chunk_indices(to_map, /*zero_fill=*/true, stream)) return false;
+    if (!map_chunks(to_map, stream)) return false;
 
     DeviceGuard guard(device_);
     const hipStream_t hip_stream = reinterpret_cast<hipStream_t>(stream);
@@ -476,6 +535,11 @@ bool VmmKvPlane::copy_mapped_from(const VmmKvPlane& src, std::size_t end_row, vo
 
 void VmmKvPlane::release() noexcept {
     if (va_ != nullptr) {
+        auto& r = registry();
+        {
+            const std::lock_guard lock(r.mutex);
+            r.planes.erase(va_);
+        }
         DeviceGuard guard(device_);
         for (std::size_t c = 0; c < handles_.size(); ++c) {
             if (handles_[c] == 0) continue;

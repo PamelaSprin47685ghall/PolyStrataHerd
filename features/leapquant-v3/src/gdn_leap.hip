@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace herd::leapquant {
 
@@ -64,13 +65,6 @@ __device__ __forceinline__ std::uint16_t dev_bits_half(float v) {
     return static_cast<std::uint16_t>(__half_as_ushort(__float2half_rn(v)));
 }
 
-// Header self-consistency: a slot carrying kPackMagic must have a journal count and a
-// rank that this build can decode.  A mismatch is corruption, never a silent clamp.
-__device__ __forceinline__ bool head_header_ok(const PackedHead* ph) {
-    return ph->hdr.j_count <= static_cast<std::uint32_t>(kMaxWindow) &&
-           ph->hdr.rank <= static_cast<std::uint32_t>(kMaxRank);
-}
-
 __device__ __forceinline__ float dev_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
@@ -96,62 +90,6 @@ __device__ __forceinline__ float block_sum_128(float v, float* part) {
     __syncthreads();
     return ans;
 }
-// Reduce the key and query products together, sharing the cross-wave barriers.
-__device__ __forceinline__ void block_sum_pair_128(float& a, float& b, float* part_a, float* part_b) {
-    const int lane = threadIdx.x & (warpSize - 1);
-    const int warp = threadIdx.x / warpSize;
-    const int nwarps = kHeadDim / warpSize;
-    for (int off = warpSize >> 1; off > 0; off >>= 1) {
-        a += __shfl_xor(a, off, warpSize);
-        b += __shfl_xor(b, off, warpSize);
-    }
-    if (lane == 0) { part_a[warp] = a; part_b[warp] = b; }
-    __syncthreads();
-    if (warp == 0) {
-        float x = lane < nwarps ? part_a[lane] : 0.0f;
-        float y = lane < nwarps ? part_b[lane] : 0.0f;
-        for (int off = warpSize >> 1; off > 0; off >>= 1) {
-            x += __shfl_xor(x, off, warpSize);
-            y += __shfl_xor(y, off, warpSize);
-        }
-        if (lane == 0) { part_a[0] = x; part_b[0] = y; }
-    }
-    __syncthreads();
-    a = part_a[0];
-    b = part_b[0];
-    __syncthreads();
-}
-
-
-__device__ __forceinline__ int block_any_128(int flag, int* s_flag) {
-    if (threadIdx.x == 0) *s_flag = 0;
-    __syncthreads();
-    if (flag) atomicOr(s_flag, 1);
-    __syncthreads();
-    const int ans = *s_flag;
-    __syncthreads();
-    return ans;
-}
-
-// Deterministic block-wide argmax over per-thread scores (Design §8.2).  Ties resolve to
-// the lowest thread index (== row id).  Returns kHeadDim when every score is non-positive
-// or non-finite, so the caller can fall back to a zero start vector without OOB work.
-__device__ __forceinline__ int block_argmax_row(float score, float* s_maxnorm, int* s_argrow) {
-    if (threadIdx.x == 0) {
-        *s_maxnorm = 0.0f;
-        *s_argrow = kHeadDim;
-    }
-    __syncthreads();
-    if (score > 0.0f && isfinite(score)) {
-        atomicMax(reinterpret_cast<unsigned*>(s_maxnorm), __float_as_uint(score));
-    }
-    __syncthreads();
-    if (score > 0.0f && isfinite(score) && score == *s_maxnorm) {
-        atomicMin(s_argrow, static_cast<int>(threadIdx.x));
-    }
-    __syncthreads();
-    return *s_argrow;
-}
 
 // Mirrors upstream kernels.cu:2910 snap_of verbatim.
 __device__ __forceinline__ float* leap_snap_of(float* snap, std::size_t stride, unsigned snaps, int row) {
@@ -160,8 +98,19 @@ __device__ __forceinline__ float* leap_snap_of(float* snap, std::size_t stride, 
                : nullptr;
 }
 
-// Mirrors upstream gdn_norm_kernel verbatim (dim == 128).
-__global__ void leap_gdn_norm_kernel(float* __restrict__ qkv, int k_heads, std::size_t row_n, float norm_eps) {
+__device__ __forceinline__ void leap_gdn_gate(float* alpha, float* beta, const float* dt, const float* a,
+                                              int h, std::size_t at) {
+    const float g = alpha[at] + dt[h];
+    alpha[at] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
+    beta[at] = dev_sigmoid(beta[at]);
+}
+
+// Keep upstream's normalization order. Verify also prepares its gates in
+// the same launch, without changing the order of the recurrence and snaps.
+template <bool Gates = false>
+__global__ void leap_gdn_norm_kernel(float* __restrict__ qkv, int k_heads, std::size_t row_n, float norm_eps,
+                                      float* alpha = nullptr, float* beta = nullptr, const float* dt = nullptr,
+                                      const float* a = nullptr, int heads = 0) {
     __shared__ float part[4];
     const int hk = blockIdx.x % k_heads;
     const int j = threadIdx.x;
@@ -174,6 +123,11 @@ __global__ void leap_gdn_norm_kernel(float* __restrict__ qkv, int k_heads, std::
     const float ks = block_sum_128(k * k, part);
     *qp = q / sqrtf(qs + norm_eps) * (1.0f / sqrtf(float(kHeadDim)));
     *kp = k / sqrtf(ks + norm_eps);
+    if constexpr (Gates) {
+        const std::size_t row = blockIdx.x / k_heads;
+        for (int h = hk + j * k_heads; h < heads; h += kHeadDim * k_heads)
+            leap_gdn_gate(alpha, beta, dt, a, h, row * heads + h);
+    }
 }
 
 // Mirrors upstream gdn_gates_kernel verbatim.
@@ -182,10 +136,7 @@ __global__ void leap_gdn_gates_kernel(float* __restrict__ alpha, float* __restri
                                       int n_head, int n) {
     const int at = blockIdx.x * blockDim.x + threadIdx.x;
     if (at >= n) return;
-    const int h = at % n_head;
-    const float g = alpha[at] + dt[h];
-    alpha[at] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
-    beta[at] = dev_sigmoid(beta[at]);
+    leap_gdn_gate(alpha, beta, dt, a, at % n_head, at);
 }
 
 // Mirrors upstream gdn_out_kernel verbatim (dim == 128).
@@ -199,506 +150,386 @@ __global__ void leap_gdn_out_kernel(float* __restrict__ out, const float* __rest
     out[at] = o / sqrtf(os / float(kHeadDim) + norm_eps) * o_norm[threadIdx.x] * (gate * dev_sigmoid(gate));
 }
 
-// Compute suffix decay products p[0..m] where p[m] = 1 and p[t] = p[t+1] * journal[t].decay.
-__device__ __forceinline__ void compute_suffix_decays(const PackedHead* ph, std::uint32_t m, float* s_p) {
-    if (threadIdx.x == 0) {
-        s_p[m] = 1.0f;
-        for (int t = int(m) - 1; t >= 0; --t) {
-            s_p[t] = s_p[t + 1] * ph->journal[t].decay;
+// Eight adjacent lanes own one value row. Each lane holds sixteen keys in
+// registers and reads one aligned INT8 vector and one FP16 scale pair.
+constexpr int kTileKeys = 16;
+constexpr int kRowLanes = kHeadDim / kTileKeys;
+constexpr int kStateThreads = kHeadDim * kRowLanes;
+constexpr int kDecodeThreads = kDecodeRows * kRowLanes;
+
+template <int Lanes = kRowLanes>
+__device__ __forceinline__ float tile_sum(float x) {
+    for (int off = Lanes / 2; off; off /= 2) x += __shfl_xor(x, off, Lanes);
+    return x;
+}
+
+__device__ __forceinline__ float unpack_code(std::uint32_t word, int byte, unsigned signs, int key) {
+    const int low = (word >> (8 * byte)) & 0xffu;
+    return float(low - int(((signs >> key) & 1u) << 8));
+}
+
+// Four consecutive wave partials for a column are contiguous. Swizzling
+// the column makes the eight writer lanes use different LDS banks.
+__device__ __forceinline__ int partial_column(int column) {
+    return column ^ (column / kTileKeys);
+}
+
+// Shared storage is reused across factors and commits.
+struct CommitTile {
+    PackedHeadHeader header;
+    float u[kMaxRank][kHeadDim];
+    float v[kMaxRank][kHeadDim];
+    float vec[kHeadDim];
+    float norms[kHeadDim];
+    alignas(16) float partial[kStateThreads / (32 * 4)][kHeadDim][4];
+    int start;
+};
+
+// Select the highest finite norm, then the lowest row on ties.
+__device__ __forceinline__ void commit_start(CommitTile& t) {
+    const unsigned row = threadIdx.x;
+    auto score = [&](unsigned j) {
+        return (static_cast<unsigned long long>(__float_as_uint(t.norms[j])) << 32) | (kHeadDim - 1 - j);
+    };
+    if (row < 32) {
+        auto best = score(row);
+        for (unsigned j = row + 32; j < kHeadDim; j += 32) {
+            const auto candidate = score(j);
+            if (candidate > best) best = candidate;
         }
+        for (int off = 16; off; off /= 2) {
+            const auto candidate = __shfl_xor(best, off, 32);
+            if (candidate > best) best = candidate;
+        }
+        if (row == 0) t.start = (best >> 32) ? kHeadDim - 1 - int(std::uint32_t(best)) : -1;
     }
+}
+
+template <bool Resume>
+__device__ __forceinline__ void commit_window(PackedHead* ph, float (&c)[kTileKeys],
+                                               int rank, CommitTile& t) {
+    // All waves must finish consuming the old bank before it can be overwritten.
     __syncthreads();
-}
-
-// Sum over all 128 elements of row `tid` of scale*code*v, i.e. the (tid) row of B*v.
-__device__ __forceinline__ float row_residual_dot(const PackedHead* ph, int tid, const float* v) {
-    const std::uint32_t* res_u32 = reinterpret_cast<const std::uint32_t*>(ph->residual[tid]);
-    float acc = 0.0f;
-    for (int w = 0; w < 32; ++w) {
-        const std::uint32_t word = res_u32[w];
-        const int base = w * 4;
-        const float sc = dev_half_bits(ph->group_scale[tid][w]);
-        const float seg = float(static_cast<std::int8_t>(word & 0xFFu)) * v[base + 0] +
-                          float(static_cast<std::int8_t>((word >> 8) & 0xFFu)) * v[base + 1] +
-                          float(static_cast<std::int8_t>((word >> 16) & 0xFFu)) * v[base + 2] +
-                          float(static_cast<std::int8_t>((word >> 24) & 0xFFu)) * v[base + 3];
-        acc += sc * seg;
-    }
-    return acc;
-}
-
-// Upgrade a fresh zero-initialized compact head slot (exact kPackedHeadFloats words)
-// to a valid LQV5HEAD header + unit group scales.  Returns false if any word in the
-// compact slot is non-zero without carrying kPackMagic (fail-closed against corruption).
-//
-// NOTE: __forceinline__ is REQUIRED on gfx1030/ROCm 7.17 (AMD clang 24) to avoid
-// nested fastcc __shared__ miscompilation at -O2/-O3.
-__device__ __forceinline__ bool init_zero_compact_head(float* head_slot, int target_rank, int* s_flag) {
+    constexpr int lanes = kRowLanes;
     const int tid = threadIdx.x;
-    const int active_rank = (target_rank < 0) ? 0 : (target_rank > kMaxRank ? kMaxRank : target_rank);
-    const std::uint32_t* words = reinterpret_cast<const std::uint32_t*>(head_slot);
-    int nz = 0;
-    for (std::size_t idx = static_cast<std::size_t>(tid); idx < kPackedHeadFloats; idx += kHeadDim) {
-        if (words[idx] != 0u) {
-            nz = 1;
-            break;
-        }
-    }
-    if (block_any_128(nz, s_flag) != 0) {
-        return false;
-    }
+    const int j = tid / lanes, g = tid % lanes, i0 = g * kTileKeys;
+    constexpr int groups = kTileKeys / kGroupDim;
 
-    PackedHead* ph = reinterpret_cast<PackedHead*>(head_slot);
-    const std::uint16_t one = dev_bits_half(1.0f);
-    for (int g = 0; g < kGroupsPerRow; ++g) {
-        ph->group_scale[tid][g] = one;
-    }
-    if (tid == 0) {
-        ph->hdr.magic = kPackMagic;
-        ph->hdr.j_count = 0u;
-        ph->hdr.rank = static_cast<std::uint32_t>(active_rank);
-    }
-    __syncthreads();
-    return true;
-}
-
-// Compress a full 128x128 FP32 matrix (raw[j*128+i]) into a separate compact PackedHead
-// buffer (`ph`).  `raw` and `ph` must not alias.
-// __forceinline__ guards against ROCm 7.17 / clang 24 gfx1030 nested-fastcc miscompile.
-__device__ __forceinline__ void upgrade_fp32_head_to_compact(const float* __restrict__ raw,
-                                                             PackedHead* __restrict__ ph,
-                                                             int target_rank,
-                                                             float* s_u, float* s_v,
-                                                             float (*s_new_u)[kHeadDim],
-                                                             float (*s_new_v)[kHeadDim],
-                                                             float* s_part, int* s_flag,
-                                                             float* s_maxnorm, int* s_argrow) {
-    const int tid = threadIdx.x;
-    const int active_rank = (target_rank < 0) ? 0 : (target_rank > kMaxRank ? kMaxRank : target_rank);
-
-    int nz = 0;
-    const float* my_row = raw + std::size_t(tid) * kHeadDim;
-    for (int i = 0; i < kHeadDim; ++i) {
-        if (my_row[i] != 0.0f) {
-            nz = 1;
-            break;
-        }
-    }
-    const int any_nz = block_any_128(nz, s_flag);
-
-    if (!any_nz) {
-        const std::uint16_t one = dev_bits_half(1.0f);
-        for (int g = 0; g < kGroupsPerRow; ++g) ph->group_scale[tid][g] = one;
-        std::uint32_t* dst_res = reinterpret_cast<std::uint32_t*>(ph->residual[tid]);
-        for (int w = 0; w < 32; ++w) dst_res[w] = 0u;
-        for (int r = 0; r < kMaxRank; ++r) {
-            ph->comp_u[r][tid] = 0.0f;
-            ph->comp_v[r][tid] = 0.0f;
-        }
-        std::uint32_t* raw_dst = reinterpret_cast<std::uint32_t*>(ph);
-        const std::size_t j_begin = offsetof(PackedHead, journal) / sizeof(std::uint32_t);
-        for (std::size_t idx = j_begin + static_cast<std::size_t>(tid); idx < kPackedHeadFloats; idx += kHeadDim) {
-            raw_dst[idx] = 0u;
-        }
-        if (tid == 0) {
-            ph->hdr.magic = kPackMagic;
-            ph->hdr.j_count = 0u;
-            ph->hdr.rank = static_cast<std::uint32_t>(active_rank);
-        }
-        __syncthreads();
-        return;
-    }
-
-    for (int r = 0; r < kMaxRank; ++r) {
-        s_new_u[r][tid] = 0.0f;
-        s_new_v[r][tid] = 0.0f;
-    }
-    __syncthreads();
-
-    for (int r = 0; r < active_rank; ++r) {
-        // Design §8.2: deterministic max-norm-row start tightens the 4-step power iteration.
-        float row_res_norm = 0.0f;
-        bool finite_row = true;
-        for (int i = 0; i < kHeadDim; ++i) {
-            float approx = 0.0f;
-            for (int q = 0; q < r; ++q) approx += s_new_u[q][tid] * s_new_v[q][i];
-            const float res = my_row[i] - approx;
-            if (!isfinite(res)) {
-                finite_row = false;
-                break;
-            }
-            row_res_norm += res * res;
-        }
-        if (!finite_row) row_res_norm = 0.0f;
-        const int jstar = block_argmax_row(row_res_norm, s_maxnorm, s_argrow);
-        if (jstar < kHeadDim) {
-            float approx = 0.0f;
-            for (int q = 0; q < r; ++q) approx += s_new_u[q][jstar] * s_new_v[q][tid];
-            const float rj = raw[std::size_t(jstar) * kHeadDim + tid] - approx;
-            s_v[tid] = isfinite(rj) ? rj : 0.0f;
-        } else {
-            s_v[tid] = 0.0f;
-        }
-        __syncthreads();
-        for (int q = 0; q < r; ++q) {
-            const float proj = block_sum_128(s_v[tid] * s_new_v[q][tid], s_part);
-            s_v[tid] -= proj * s_new_v[q][tid];
-            __syncthreads();
-        }
-        const float vn0 = sqrtf(block_sum_128(s_v[tid] * s_v[tid], s_part));
-        if (vn0 <= 1e-12f) continue;
-        s_v[tid] /= vn0;
-        __syncthreads();
-
-        bool degenerate = false;
-        for (int it = 0; it < 4; ++it) {
-            float dots[kMaxRank];
-            for (int q = 0; q < r; ++q) {
-                dots[q] = block_sum_128(s_new_v[q][tid] * s_v[tid], s_part);
-            }
-            float u_val = 0.0f;
-            for (int i = 0; i < kHeadDim; ++i) u_val += my_row[i] * s_v[i];
-            for (int q = 0; q < r; ++q) u_val -= s_new_u[q][tid] * dots[q];
-            const float un = sqrtf(block_sum_128(u_val * u_val, s_part));
-            if (un <= 1e-12f || !isfinite(un)) {
-                degenerate = true;
-                break;
-            }
-            s_u[tid] = u_val / un;
-            __syncthreads();
-
-            float udots[kMaxRank];
-            for (int q = 0; q < r; ++q) {
-                udots[q] = block_sum_128(s_new_u[q][tid] * s_u[tid], s_part);
-            }
-            float v_val = 0.0f;
-            for (int j = 0; j < kHeadDim; ++j) v_val += raw[std::size_t(j) * kHeadDim + tid] * s_u[j];
-            for (int q = 0; q < r; ++q) v_val -= s_new_v[q][tid] * udots[q];
-            const float vn = sqrtf(block_sum_128(v_val * v_val, s_part));
-            if (vn <= 1e-12f || !isfinite(vn)) {
-                degenerate = true;
-                break;
-            }
-            s_v[tid] = v_val / vn;
-            __syncthreads();
-        }
-
-        if (!degenerate) {
-            float dots[kMaxRank];
-            for (int q = 0; q < r; ++q) {
-                dots[q] = block_sum_128(s_new_v[q][tid] * s_v[tid], s_part);
-            }
-            float u_final = 0.0f;
-            for (int i = 0; i < kHeadDim; ++i) u_final += my_row[i] * s_v[i];
-            for (int q = 0; q < r; ++q) u_final -= s_new_u[q][tid] * dots[q];
-            s_new_u[r][tid] = isfinite(u_final) ? u_final : 0.0f;
-            s_new_v[r][tid] = isfinite(s_v[tid]) ? s_v[tid] : 0.0f;
-            __syncthreads();
-        }
-    }
-
-    float gmax[kGroupsPerRow];
-    int gbad[kGroupsPerRow];
-    for (int g = 0; g < kGroupsPerRow; ++g) {
-        gmax[g] = 0.0f;
-        gbad[g] = 0;
-    }
-    for (int i = 0; i < kHeadDim; ++i) {
-        float approx = 0.0f;
-        for (int r = 0; r < kMaxRank; ++r) approx += s_new_u[r][tid] * s_new_v[r][i];
-        const float res = my_row[i] - approx;
-        const int g = i >> 2;
-        if (!isfinite(res)) {
-            gbad[g] = 1;
-        } else {
-            const float a = fabsf(res);
-            if (a > gmax[g]) gmax[g] = a;
-        }
-    }
-
-    float ginv[kGroupsPerRow];
-    std::uint16_t gbits[kGroupsPerRow];
-    for (int g = 0; g < kGroupsPerRow; ++g) {
-        if (gbad[g]) {
-            gbits[g] = kHalfNanBits;
-            ginv[g] = 0.0f;
-        } else {
-            const float sc = (gmax[g] > 0.0f) ? (gmax[g] / 127.0f) : 1.0f;
-            gbits[g] = dev_bits_half(sc);
-            if (gbits[g] == 0u) gbits[g] = 1u;  // Smallest positive FP16 subnormal.
-            const float stored = dev_half_bits(gbits[g]);
-            ginv[g] = (stored == 0.0f) ? 0.0f : (1.0f / stored);
-        }
-    }
-
-    std::uint32_t* dst_res = reinterpret_cast<std::uint32_t*>(ph->residual[tid]);
-    for (int w = 0; w < 32; ++w) {
-        std::uint32_t word = 0u;
-        const int base = w * 4;
-        const int g = w;
+    for (int r = 0; r < rank; ++r) {
+        float ss = 0.0f;
 #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const int i = base + b;
-            float approx = 0.0f;
-            for (int r = 0; r < kMaxRank; ++r) approx += s_new_u[r][tid] * s_new_v[r][i];
-            const float res = my_row[i] - approx;
-            int q = 0;
-            if (gbad[g] == 0 && isfinite(res)) {
-                float f = rintf(res * ginv[g]);
-                if (f > 127.0f) f = 127.0f;
-                if (f < -127.0f) f = -127.0f;
-                q = static_cast<int>(f);
-            }
-            word |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q))) << (b * 8);
+        for (int i = 0; i < kTileKeys; ++i) ss = fmaf(c[i], c[i], ss);
+        ss = tile_sum<lanes>(ss);
+        if (g == 0) t.norms[j] = isfinite(ss) && ss > 1e-24f ? ss : 0.0f;
+        __syncthreads();
+        commit_start(t);
+        __syncthreads();
+        if (t.start < 0) {
+            if (tid < kHeadDim) t.u[r][tid] = t.v[r][tid] = 0.0f;
+            continue;
         }
-        dst_res[w] = word;
+        const float inv = rsqrtf(t.norms[t.start]);
+        if (j == t.start) {
+#pragma unroll
+            for (int i = 0; i < kTileKeys; ++i) t.vec[i0 + i] = c[i] * inv;
+        }
+        __syncthreads();
+        // RᵀR / max_row_norm² has spectral radius in [1,128]. Scaling
+        // each transpose product this way avoids overflow before the final
+        // normalization. Refine both dominant and weaker factors before
+        // quantizing the residual from an arbitrary FP32 input.
+        for (int iter = 0; iter < 3; ++iter) {
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kTileKeys; ++i)
+                dot = fmaf(isfinite(c[i]) ? c[i] : 0.0f, t.vec[i0 + i], dot);
+            dot = tile_sum<lanes>(dot) * inv;
+#pragma unroll
+            for (int i = 0; i < kTileKeys; ++i) {
+                float v = isfinite(c[i]) ? dot * (c[i] * inv) : 0.0f;
+                for (int off = lanes; off < warpSize; off *= 2)
+                    v += __shfl_xor(v, off, warpSize);
+                if ((tid & (warpSize - 1)) < lanes)
+                    t.partial[tid / (warpSize * 4)][partial_column(i0 + i)][(tid / warpSize) % 4] = v;
+            }
+            __syncthreads();
+            if (tid < kHeadDim) {
+                // Keep the original f32 summation order for the codec.
+                const int column = partial_column(tid);
+                float sum = 0.0f;
+                for (int wave = 0; wave < kStateThreads / (warpSize * 4); ++wave) {
+                    float4 p;
+                    __builtin_memcpy(&p, t.partial[wave][column], sizeof(p));
+                    sum += p.x;
+                    sum += p.y;
+                    sum += p.z;
+                    sum += p.w;
+                }
+                t.vec[tid] = sum;
+            }
+            __syncthreads();
+        }
+        if (tid < kHeadDim) {
+            float v = t.vec[tid] * t.vec[tid];
+            for (int off = warpSize / 2; off; off /= 2) v += __shfl_xor(v, off, warpSize);
+            if (tid % warpSize == 0) t.norms[tid / warpSize] = v;
+        }
+        __syncthreads();
+        if (tid < kHeadDim) {
+            float sum = 0.0f;
+            for (int i = 0; i < kHeadDim / warpSize; ++i) sum += t.norms[i];
+            t.vec[tid] *= sum > 1e-24f && isfinite(sum) ? rsqrtf(sum) : 0.0f;
+        }
+        __syncthreads();
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kTileKeys; ++i)
+            dot = fmaf(isfinite(c[i]) ? c[i] : 0.0f, t.vec[i0 + i], dot);
+        const float projected = tile_sum<lanes>(dot);
+        const float u = isfinite(projected) ? projected : 0.0f;
+        if (g == 0) t.u[r][j] = u;
+        if (tid < kHeadDim) t.v[r][tid] = t.vec[tid];
+#pragma unroll
+        for (int i = 0; i < kTileKeys; ++i) c[i] = fmaf(-u, t.vec[i0 + i], c[i]);
+        // t.vec is reused for the next factor; all lanes must finish reading.
+        __syncthreads();
     }
-    for (int g = 0; g < kGroupsPerRow; ++g) ph->group_scale[tid][g] = gbits[g];
-    for (int r = 0; r < kMaxRank; ++r) {
-        ph->comp_u[r][tid] = s_new_u[r][tid];
-        ph->comp_v[r][tid] = s_new_v[r][tid];
+    // Degenerate factors can skip the barriers at the end of the loop.
+    // Publish their zero factors before any wave reconstructs the tile.
+    __syncthreads();
+
+    // Reduce each slice independently so prefill and journal commits use the
+    // same scale geometry. Non-finite elements only poison their own groups.
+    __shared__ float smooth[kDecodeSlices][kHeadDim], inv_smooth[kDecodeSlices][kHeadDim];
+    const int slice = j / kDecodeRows;
+#pragma unroll
+    for (int i = 0; i < kTileKeys; ++i) {
+        float a = isfinite(c[i]) ? fabsf(c[i]) : 0.0f;
+        a += __shfl_xor(a, 8, 32);
+        a += __shfl_xor(a, 16, 32);
+        if (tid % 32 < kRowLanes) t.partial[tid / 128][i0 + i][(tid / 32) % 4] = a;
     }
-    std::uint32_t* raw_dst = reinterpret_cast<std::uint32_t*>(ph);
-    const std::size_t j_begin = offsetof(PackedHead, journal) / sizeof(std::uint32_t);
-    for (std::size_t idx = j_begin + static_cast<std::size_t>(tid); idx < kPackedHeadFloats; idx += kHeadDim) {
-        raw_dst[idx] = 0u;
+    __syncthreads();
+    if (tid < kDecodeSlices * kHeadDim) {
+        const int s = tid / kHeadDim, i = tid % kHeadDim;
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += t.partial[2 * s + w / 4][i][w % 4];
+        const auto bits = dev_bits_half(sqrtf(sum / kDecodeRows + 1e-12f));
+        ph->smooth[s][i] = bits;
+        smooth[s][i] = dev_half_bits(bits);
+        inv_smooth[s][i] = 1.0f / smooth[s][i];
     }
-    if (tid == 0) {
-        ph->hdr.magic = kPackMagic;
-        ph->hdr.j_count = 0u;
-        ph->hdr.rank = static_cast<std::uint32_t>(active_rank);
+    __syncthreads();
+
+    std::uint16_t sign = 0u;
+    auto* codes = ph->residual[j] + i0;
+    auto* scales = ph->group_scale[j] + g * groups;
+#pragma unroll
+    for (int group = 0; group < groups; ++group) {
+        float amax = 0.0f;
+        bool finite = true;
+#pragma unroll
+        for (int b = 0; b < kGroupDim; ++b) {
+            const int i = group * kGroupDim + b;
+            c[i] *= inv_smooth[slice][i0 + i];
+            const float x = c[i];
+            finite &= isfinite(x);
+            amax = fmaxf(amax, fabsf(x));
+        }
+        // Fit the scalar to the initial absmax codes before rounding it to
+        // FP16. This minimizes squared reconstruction error for those codes.
+        float step = amax > 0.0f ? amax / 255.0f : 1.0f;
+        if (finite && amax > 0.0f) {
+            float xq = 0.0f, qq = 0.0f;
+            const float inv = 1.0f / step;
+#pragma unroll
+            for (int b = 0; b < kGroupDim; ++b) {
+                const float x = c[group * kGroupDim + b];
+                const float q = rintf(x * inv);
+                xq = fmaf(x, q, xq);
+                qq = fmaf(q, q, qq);
+            }
+            step = xq / qq;
+        }
+        std::uint16_t bits = finite ? dev_bits_half(step) : kHalfNanBits;
+        if (bits == 0u) bits = 1u;  // Preserve representable tiny residuals (K-012).
+        const float sc = dev_half_bits(bits);
+        const float inv = __fdividef(1.0f, sc);
+#pragma unroll
+        for (int b = 0; b < kGroupDim; ++b) {
+            const int i = group * kGroupDim + b;
+            const int q = finite ? int(fminf(255.0f, fmaxf(-255.0f, rintf(c[i] * inv)))) : 0;
+            codes[i] = static_cast<std::uint8_t>(q);
+            sign |= std::uint16_t(q < 0) << i;
+            if constexpr (Resume) c[i] = (sc * float(q)) * smooth[slice][i0 + i];
+        }
+        scales[group] = bits;
     }
+    ph->residual_sign[j][g] = sign;
+    for (int r = 0; r < rank; ++r) {
+        if (tid < kHeadDim) {
+            ph->comp_u[r][tid] = t.u[r][tid];
+            ph->comp_v[r][tid] = t.v[r][tid];
+        }
+#pragma unroll
+        for (int i = 0; i < kTileKeys; ++i) {
+            if constexpr (Resume) c[i] = fmaf(t.u[r][j], t.v[r][i0 + i], c[i]);
+        }
+    }
+    if (tid < kHeadDim) {
+        for (int r = rank; r < kMaxRank; ++r) ph->comp_u[r][tid] = ph->comp_v[r][tid] = 0.0f;
+    }
+    if (tid == 0) ph->hdr.rank = static_cast<std::uint32_t>(rank);
+    // A following commit may reuse journal[0] and the shared factor tile.
     __syncthreads();
 }
 
-// Commit active window journal[0..m-1] into Boundary in place inside the 41,024 B slot.
-// __forceinline__ avoids gfx1030 nested-fastcc backend miscompilation at -O2/-O3.
-__device__ __forceinline__ bool commit_window_head_inplace(PackedHead* ph, std::uint32_t m, int target_rank,
-                                           float* s_u, float* s_v, float* s_su,
-                                           float (*s_new_u)[kHeadDim], float (*s_new_v)[kHeadDim],
-                                           float* s_p, float* s_jdot, float* s_old_dot, float* s_part,
-                                           float* s_maxnorm, int* s_argrow) {
-    (void)s_su;
-    const int tid = threadIdx.x;
-    if (!head_header_ok(ph)) {
-        return false;
-    }
-    const std::uint32_t old_rank = ph->hdr.rank;
-    const int active_rank = (target_rank < 0) ? 0 : (target_rank > kMaxRank ? kMaxRank : target_rank);
-
-    compute_suffix_decays(ph, m, s_p);
-
-    for (int r = 0; r < kMaxRank; ++r) {
-        s_new_u[r][tid] = 0.0f;
-        s_new_v[r][tid] = 0.0f;
-    }
-    __syncthreads();
-
-    const float p0 = s_p[0];
-
-    // One residual evaluator shared by the Design §8.2 max-norm-row start and the final
-    // quantization, so both see bit-identical residuals.
-    auto eval_residual_row = [&](int row, int i) -> float {
-        const std::uint32_t* res_u32 = reinterpret_cast<const std::uint32_t*>(ph->residual[row]);
-        const std::uint32_t word = res_u32[i >> 2];
-        const std::int8_t old_q = static_cast<std::int8_t>((word >> ((i & 3) * 8)) & 0xFFu);
-        const float sc = dev_half_bits(ph->group_scale[row][i >> 2]);
-        float val = p0 * sc * float(old_q);
-        for (std::uint32_t rr = 0; rr < old_rank; ++rr)
-            val += p0 * ph->comp_u[rr][row] * ph->comp_v[rr][i];
-        for (std::uint32_t t = 0; t < m; ++t)
-            val += s_p[t + 1] * ph->journal[t].d[row] * ph->journal[t].k[i];
-        for (int rr = 0; rr < kMaxRank; ++rr)
-            val -= s_new_u[rr][row] * s_new_v[rr][i];
-        return val;
-    };
-
-    auto matvec_Mv = [&](int cur_r) -> float {
-        for (std::uint32_t rr = 0; rr < old_rank; ++rr) {
-            const float d = block_sum_128(ph->comp_v[rr][tid] * s_v[tid], s_part);
-            if (tid == 0) s_old_dot[rr] = d;
-        }
-        for (std::uint32_t t = 0; t < m; ++t) {
-            const float d = block_sum_128(ph->journal[t].k[tid] * s_v[tid], s_part);
-            if (tid == 0) s_jdot[t] = d;
-        }
-        float defl[kMaxRank];
-        for (int q = 0; q < cur_r; ++q) {
-            defl[q] = block_sum_128(s_new_v[q][tid] * s_v[tid], s_part);
-        }
-        __syncthreads();
-
-        const float bv = row_residual_dot(ph, tid, s_v);
-        float acc = p0 * bv;
-        for (std::uint32_t rr = 0; rr < old_rank; ++rr) acc += p0 * ph->comp_u[rr][tid] * s_old_dot[rr];
-        for (std::uint32_t t = 0; t < m; ++t) {
-            acc += s_p[t + 1] * s_jdot[t] * ph->journal[t].d[tid];
-        }
-        for (int q = 0; q < cur_r; ++q) acc -= s_new_u[q][tid] * defl[q];
-        return acc;
-    };
-
-    auto matvec_MTu = [&](int cur_r) -> float {
-        for (std::uint32_t rr = 0; rr < old_rank; ++rr) {
-            const float d = block_sum_128(ph->comp_u[rr][tid] * s_u[tid], s_part);
-            if (tid == 0) s_old_dot[rr] = d;
-        }
-        for (std::uint32_t t = 0; t < m; ++t) {
-            const float d = block_sum_128(ph->journal[t].d[tid] * s_u[tid], s_part);
-            if (tid == 0) s_jdot[t] = d;
-        }
-        float defl[kMaxRank];
-        for (int q = 0; q < cur_r; ++q) {
-            defl[q] = block_sum_128(s_new_u[q][tid] * s_u[tid], s_part);
-        }
-        __syncthreads();
-
-        const int gt = tid >> 2;
-        float btu = 0.0f;
-        for (int j = 0; j < kHeadDim; ++j) {
-            const float sc = dev_half_bits(ph->group_scale[j][gt]);
-            btu += s_u[j] * sc * float(ph->residual[j][tid]);
-        }
-        float acc = p0 * btu;
-        for (std::uint32_t rr = 0; rr < old_rank; ++rr) acc += p0 * s_old_dot[rr] * ph->comp_v[rr][tid];
-        for (std::uint32_t t = 0; t < m; ++t) {
-            acc += s_p[t + 1] * s_jdot[t] * ph->journal[t].k[tid];
-        }
-        for (int q = 0; q < cur_r; ++q) acc -= s_new_v[q][tid] * defl[q];
-        return acc;
-    };
-
-    for (int r = 0; r < active_rank; ++r) {
-        // Design §8.2: deterministic max-norm-row start from the current residual.
-        float row_res_norm = 0.0f;
-        bool finite_row = true;
-        for (int i = 0; i < kHeadDim; ++i) {
-            const float res = eval_residual_row(tid, i);
-            if (!isfinite(res)) {
-                finite_row = false;
-                break;
-            }
-            row_res_norm += res * res;
-        }
-        if (!finite_row) row_res_norm = 0.0f;
-        const int jstar = block_argmax_row(row_res_norm, s_maxnorm, s_argrow);
-        if (jstar < kHeadDim) {
-            const float rj = eval_residual_row(jstar, tid);
-            s_v[tid] = isfinite(rj) ? rj : 0.0f;
-        } else {
-            s_v[tid] = 0.0f;
-        }
-        __syncthreads();
-        for (int q = 0; q < r; ++q) {
-            const float proj = block_sum_128(s_v[tid] * s_new_v[q][tid], s_part);
-            s_v[tid] -= proj * s_new_v[q][tid];
-            __syncthreads();
-        }
-        const float vn0 = sqrtf(block_sum_128(s_v[tid] * s_v[tid], s_part));
-        if (vn0 <= 1e-12f) continue;
-        s_v[tid] /= vn0;
-        __syncthreads();
-
-        bool degenerate = false;
-        for (int it = 0; it < 4; ++it) {
-            const float u_val = matvec_Mv(r);
-            const float un = sqrtf(block_sum_128(u_val * u_val, s_part));
-            if (un <= 1e-12f || !isfinite(un)) {
-                degenerate = true;
-                break;
-            }
-            s_u[tid] = u_val / un;
-            __syncthreads();
-
-            const float v_val = matvec_MTu(r);
-            const float vn = sqrtf(block_sum_128(v_val * v_val, s_part));
-            if (vn <= 1e-12f || !isfinite(vn)) {
-                degenerate = true;
-                break;
-            }
-            s_v[tid] = v_val / vn;
-            __syncthreads();
-        }
-
-        if (!degenerate) {
-            const float u_final = matvec_Mv(r);
-            s_new_u[r][tid] = isfinite(u_final) ? u_final : 0.0f;
-            s_new_v[r][tid] = isfinite(s_v[tid]) ? s_v[tid] : 0.0f;
-            __syncthreads();
-        }
-    }
-
-    // Residuals now come from eval_residual_row (defined above), shared by the
-    // Design §8.2 max-norm-row start and the quantization fill below.
-
-    float gmax[kGroupsPerRow];
-    int gbad[kGroupsPerRow];
-    for (int g = 0; g < kGroupsPerRow; ++g) {
-        gmax[g] = 0.0f;
-        gbad[g] = 0;
-    }
-    for (int i = 0; i < kHeadDim; ++i) {
-        const float res = eval_residual_row(tid, i);
-        const int g = i >> 2;
-        if (!isfinite(res)) {
-            gbad[g] = 1;
-        } else {
-            const float a = fabsf(res);
-            if (a > gmax[g]) gmax[g] = a;
-        }
-    }
-
-    float ginv[kGroupsPerRow];
-    std::uint16_t gbits[kGroupsPerRow];
-    for (int g = 0; g < kGroupsPerRow; ++g) {
-        if (gbad[g]) {
-            gbits[g] = kHalfNanBits;
-            ginv[g] = 0.0f;
-        } else {
-            const float sc = (gmax[g] > 0.0f) ? (gmax[g] / 127.0f) : 1.0f;
-            gbits[g] = dev_bits_half(sc);
-            if (gbits[g] == 0u) gbits[g] = 1u;  // Preserve representable tiny residuals.
-            const float stored = dev_half_bits(gbits[g]);
-            ginv[g] = (stored == 0.0f) ? 0.0f : (1.0f / stored);
-        }
-    }
-
-    std::uint32_t packed[32];
-    for (int w = 0; w < 32; ++w) {
-        const int base = w * 4;
-        const int g = w;
-        std::uint32_t out_w = 0u;
+__device__ __forceinline__ void update_tile(float (&c)[kTileKeys], const float* k, float dc, float d) {
 #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const float res = eval_residual_row(tid, base + b);
-            int q = 0;
-            if (gbad[g] == 0 && isfinite(res)) {
-                float f = rintf(res * ginv[g]);
-                if (f > 127.0f) f = 127.0f;
-                if (f < -127.0f) f = -127.0f;
-                q = static_cast<int>(f);
-            }
-            out_w |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q))) << (b * 8);
+    for (int i = 0; i < kTileKeys; ++i) c[i] = fmaf(k[i], d, dc * c[i]);
+}
+
+// All threads in a head agree on whether a blank header needs this scan.
+__device__ __forceinline__ bool zero_slot(const float* slot) {
+    const auto* words = reinterpret_cast<const std::uint32_t*>(slot);
+    bool nz = false;
+    for (int i = threadIdx.x; i < int(kPackedHeadFloats); i += blockDim.x) nz |= words[i] != 0u;
+    return !__syncthreads_or(nz);
+}
+
+__device__ __forceinline__ uint4 load_codes(const std::uint8_t* src) {
+    if ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0)
+        return *reinterpret_cast<const uint4*>(src);
+    uint4 codes;
+    __builtin_memcpy(&codes, src, sizeof(codes));
+    return codes;
+}
+
+__device__ __forceinline__ void load_boundary(const PackedHead* ph, float (&c)[kTileKeys],
+                                            int rank, int m, int j) {
+    const int i0 = threadIdx.x % kRowLanes * kTileKeys;
+    const uint4 bytes = load_codes(ph->residual[j] + i0);
+    const unsigned sign = ph->residual_sign[j][i0 / kTileKeys];
+    std::uint64_t halves;
+    __builtin_memcpy(&halves, ph->group_scale[j] + i0 / kGroupDim, sizeof(halves));
+    const std::uint32_t words[] = {bytes.x, bytes.y, bytes.z, bytes.w};
+    uint4 factors[2];
+    __builtin_memcpy(&factors, ph->smooth[j / kDecodeRows] + i0, sizeof(factors));
+    const std::uint32_t smooth[] = {factors[0].x, factors[0].y, factors[0].z, factors[0].w,
+                                   factors[1].x, factors[1].y, factors[1].z, factors[1].w};
+#pragma unroll
+    for (int i = 0; i < kTileKeys; ++i) {
+        const float sc = dev_half_bits(std::uint16_t(halves >> (16 * (i / kGroupDim))));
+        const float ci = dev_half_bits(std::uint16_t(smooth[i / 2] >> (16 * (i % 2))));
+        c[i] = (sc * unpack_code(words[i / 4], i % 4, sign, i)) * ci;
+    }
+    for (int r = 0; r < rank; ++r) {
+        const float u = ph->comp_u[r][j];
+#pragma unroll
+        for (int i = 0; i < kTileKeys; ++i) c[i] = fmaf(u, ph->comp_v[r][i0 + i], c[i]);
+    }
+    for (int r = 0; r < m; ++r) {
+        const auto& entry = ph->journal[r];
+        const float d = dev_half_bits(entry.d[j]);
+#pragma unroll
+        for (int i = 0; i < kTileKeys; ++i)
+            c[i] = fmaf(dev_half_bits(entry.k[i0 + i]), d, ph->decay[r] * c[i]);
+    }
+}
+
+template <bool Resume>
+__device__ __forceinline__ void leap_quantize_slice(PackedHead* ph, float (&c)[kTileKeys],
+                                                   const float* inv, const float* smooth, int j, int i0) {
+    std::uint16_t sign = 0u;
+#pragma unroll 2
+    for (int group = 0; group < kTileKeys / kGroupDim; ++group) {
+        float amax = 0.0f;
+        bool finite = true;
+#pragma unroll
+        for (int b = 0; b < kGroupDim; ++b) {
+            const int i = group * kGroupDim + b;
+            c[i] *= inv[i0 + i];
+            finite &= isfinite(c[i]);
+            amax = fmaxf(amax, fabsf(c[i]));
         }
-        packed[w] = out_w;
+        auto bits = finite ? dev_bits_half(amax > 0.0f ? amax / 255.0f : 1.0f) : kHalfNanBits;
+        if (bits == 0u) bits = 1u;
+        const float scale = dev_half_bits(bits);
+        const float inv_scale = __fdividef(1.0f, scale);
+        std::uint32_t codes = 0u;
+#pragma unroll
+        for (int b = 0; b < kGroupDim; ++b) {
+            const int i = group * kGroupDim + b;
+            const auto code = finite ? int(fminf(255.0f, fmaxf(-255.0f, rintf(c[i] * inv_scale)))) : 0;
+            codes |= (static_cast<std::uint32_t>(code) & 0xffu) << (b * 8);
+            sign |= std::uint16_t(code < 0) << i;
+            if constexpr (Resume) c[i] = (scale * float(code)) * smooth[i0 + i];
+        }
+        __builtin_memcpy(ph->residual[j] + i0 + group * kGroupDim, &codes, sizeof(codes));
+        ph->group_scale[j][i0 / kGroupDim + group] = bits;
     }
+    ph->residual_sign[j][i0 / kTileKeys] = sign;
+}
 
+// The sequential verification walk uses the same slice-local codec as skinny
+// decode. All output rows have a resident tile, but each group of 32 rows
+// uses its own Eq.7 reduction. Shared conversion from arbitrary FP32 still
+// uses the head-wide power fit.
+template <bool Resume>
+__device__ __forceinline__ void leap_commit_recent(PackedHead* ph, float (&c)[kTileKeys],
+    const float* k, float d, float dc, int m, int rank, CommitTile& tile) {
+    constexpr int rows = kDecodeRows;
+    const int tid = threadIdx.x, lane = tid % kRowLanes, i0 = lane * kTileKeys;
+    const int j = tid / kRowLanes, slice = j / rows;
+    const int recent = min(rank, m + 1);
+    // Capture older factors and journal rows before overwriting any of them.
     __syncthreads();
-
-    std::uint32_t* dst_res = reinterpret_cast<std::uint32_t*>(ph->residual[tid]);
-    for (int w = 0; w < 32; ++w) dst_res[w] = packed[w];
-    for (int g = 0; g < kGroupsPerRow; ++g) ph->group_scale[tid][g] = gbits[g];
-    for (int r = 0; r < kMaxRank; ++r) {
-        ph->comp_u[r][tid] = s_new_u[r][tid];
-        ph->comp_v[r][tid] = s_new_v[r][tid];
-    }
-    if (tid == 0) {
-        ph->hdr.magic = kPackMagic;
-        ph->hdr.j_count = 0u;
-        ph->hdr.rank = static_cast<std::uint32_t>(active_rank);
+    for (int r = 0; r < recent; ++r) {
+        const int at = m - recent + 1 + r;
+        float weight = at == m ? 1.0f : dc;
+        for (int i = at + 1; i < m; ++i) weight *= ph->decay[i];
+        const float u = weight * (at == m ? d : dev_half_bits(ph->journal[at].d[j]));
+        if (lane == 0) tile.u[r][j] = u;
+        if (tid < kHeadDim) tile.v[r][tid] = at == m ? k[tid] : dev_half_bits(ph->journal[at].k[tid]);
     }
     __syncthreads();
-    return true;
+    for (int r = 0; r < recent; ++r) {
+        const float u = tile.u[r][j];
+#pragma unroll
+        for (int i = 0; i < kTileKeys; ++i) c[i] = fmaf(-u, tile.v[r][i0 + i], c[i]);
+    }
+    __shared__ float inv[kDecodeSlices][kHeadDim], smooth[4][kHeadDim];
+#pragma unroll
+    for (int i = 0; i < kTileKeys; ++i) {
+        float a = isfinite(c[i]) ? fabsf(c[i]) : 0.0f;
+        a += __shfl_xor(a, 8, 32);
+        a += __shfl_xor(a, 16, 32);
+        if (tid % 32 < kRowLanes) tile.partial[tid / 128][i0 + i][(tid / 32) % 4] = a;
+    }
+    __syncthreads();
+    if (tid < kDecodeSlices * kHeadDim) {
+        const int s = tid / kHeadDim, i = tid % kHeadDim;
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += tile.partial[2 * s + w / 4][i][w % 4];
+        const auto bits = dev_bits_half(sqrtf(sum / rows + 1e-12f));
+        ph->smooth[s][i] = bits;
+        smooth[s][i] = dev_half_bits(bits);
+        inv[s][i] = 1.0f / smooth[s][i];
+    }
+    __syncthreads();
+    leap_quantize_slice<Resume>(ph, c, inv[slice], smooth[slice], j, i0);
+    for (int r = 0; r < recent; ++r) {
+        if (tid < kHeadDim) { ph->comp_u[r][tid] = tile.u[r][tid]; ph->comp_v[r][tid] = tile.v[r][tid]; }
+        if constexpr (Resume) {
+#pragma unroll
+            for (int i = 0; i < kTileKeys; ++i) c[i] = fmaf(tile.u[r][j], tile.v[r][i0 + i], c[i]);
+        }
+    }
+    if (tid < kHeadDim) for (int r = recent; r < kMaxRank; ++r) ph->comp_u[r][tid] = ph->comp_v[r][tid] = 0.0f;
+    if (tid == 0) ph->hdr.rank = recent;
+    __syncthreads();
 }
 
 __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict__ qkv,
@@ -708,173 +539,102 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
                                          float* __restrict__ out,
                                          int h, int n_head, int k_heads, int rows,
                                          float* __restrict__ snap, std::size_t stride, unsigned snaps,
-                                         int window, int target_rank) {
-    __shared__ float s_kn[kHeadDim];
-    __shared__ float s_qn[kHeadDim];
-    __shared__ float s_u[kHeadDim];
-    __shared__ float s_v[kHeadDim];
-    __shared__ float s_su[kHeadDim];
-    __shared__ float s_new_u[kMaxRank][kHeadDim];
-    __shared__ float s_new_v[kMaxRank][kHeadDim];
-    __shared__ float s_p[kMaxWindow + 1];
-    __shared__ float s_jdot_k[kMaxWindow];
-    __shared__ float s_jdot_q[kMaxWindow];
-    __shared__ float s_cv_k[kMaxRank];
-    __shared__ float s_cv_q[kMaxRank];
-    __shared__ float s_part[4];
-    __shared__ float s_part_q[4];
-    __shared__ int s_flag;
-    __shared__ float s_maxnorm;
-    __shared__ int s_argrow;
+                                         int window, int target_rank, CommitTile& tile) {
+    constexpr int lanes = kRowLanes, tile_keys = kTileKeys;
+    const int tid = threadIdx.x;
+    const int j = tid / lanes, g = tid % lanes, i0 = g * tile_keys;
+    const std::size_t keys = std::size_t(kHeadDim) * k_heads;
+    const std::size_t inner = std::size_t(kHeadDim) * n_head;
+    const std::size_t row_n = 2 * keys + inner;
+    float* slot = s_layer + std::size_t(h) * kPackedHeadFloats;
+    auto* ph = reinterpret_cast<PackedHead*>(slot);
 
-    const int tid = threadIdx.x;  // 0..127 = value/output dimension j
-    const int hk = h % k_heads;
-    const std::size_t keys = std::size_t(kHeadDim) * static_cast<std::size_t>(k_heads);
-    const std::size_t d_inner = std::size_t(kHeadDim) * static_cast<std::size_t>(n_head);
-    const std::size_t row_n = 2 * keys + d_inner;
-
-    float* head_slot = s_layer + std::size_t(h) * kPackedHeadFloats;
-    PackedHead* ph = reinterpret_cast<PackedHead*>(head_slot);
-
-    // Compact head slots are allocated at kPackedHeadBytes (41,024 B): a zero-initialized
-    // slot upgrades cleanly in place; a non-zero slot lacking kPackMagic is corrupt and
-    // fails closed without ever reading past kPackedHeadFloats.
-    if (ph->hdr.magic != kPackMagic) {
-        if (!init_zero_compact_head(head_slot, target_rank, &s_flag)) {
-            for (int row = 0; row < rows; ++row) {
-                out[std::size_t(row) * d_inner + std::size_t(h) * kHeadDim + tid] = __int_as_float(0x7fc00000);
-            }
-            return;
-        }
+    if (tid == 0) tile.header = ph->hdr;
+    __syncthreads();
+    const PackedHeadHeader header = tile.header;
+    const bool fresh = header.magic != kPackMagic;
+    bool invalid = false;
+    if (fresh) {
+        invalid = !zero_slot(slot);
+    } else {
+        invalid = header.j_count >= kMaxWindow || header.rank > kMaxRank;
     }
-    if (!head_header_ok(ph)) {
-        for (int row = 0; row < rows; ++row) {
-            out[std::size_t(row) * d_inner + std::size_t(h) * kHeadDim + tid] = __int_as_float(0x7fc00000);
-        }
+    if (invalid) {
+        if (g == 0) for (int row = 0; row < rows; ++row)
+            out[std::size_t(row) * inner + h * kHeadDim + j] = __int_as_float(0x7fc00000);
         return;
     }
 
-    std::uint32_t m = ph->hdr.j_count;
-    if (m >= static_cast<std::uint32_t>(window)) {
-        if (!commit_window_head_inplace(ph, m, target_rank, s_u, s_v, s_su, s_new_u, s_new_v,
-                                        s_p, s_jdot_k, s_cv_k, s_part, &s_maxnorm, &s_argrow)) {
-            for (int row = 0; row < rows; ++row) {
-                out[std::size_t(row) * d_inner + std::size_t(h) * kHeadDim + tid] = __int_as_float(0x7fc00000);
-            }
-            return;
+    int m = fresh ? 0 : int(header.j_count);
+    const int rank = fresh ? target_rank : int(header.rank);
+    float c[tile_keys]{};
+    if (fresh) {
+        if (tid == 0) { ph->hdr.magic = kPackMagic; ph->hdr.rank = rank; }
+        if (tid < kHeadDim) for (auto& sm : ph->smooth) sm[tid] = dev_bits_half(1.0f);
+#pragma unroll
+        for (int group = 0; group < tile_keys / kGroupDim; ++group)
+            ph->group_scale[j][i0 / kGroupDim + group] = dev_bits_half(1.0f);
+    } else {
+        load_boundary(ph, c, rank, m, j);
+        if (m >= window) {
+            commit_window<true>(ph, c, target_rank, tile);
+            m = 0;
         }
-        m = 0u;
     }
 
+    const int hk = h % k_heads;
     for (int row = 0; row < rows; ++row) {
         const float* x = qkv + std::size_t(row) * row_n;
-        s_qn[tid] = x[std::size_t(hk) * kHeadDim + tid];
-        s_kn[tid] = x[keys + std::size_t(hk) * kHeadDim + tid];
-        const float v_j = x[2 * keys + std::size_t(h) * kHeadDim + tid];
+        const float* q = x + hk * kHeadDim + i0;
+        const float* k = q + keys;
+        const float v = x[2 * keys + h * kHeadDim + j];
         const float dc = decay[std::size_t(row) * n_head + h];
         const float be = share[std::size_t(row) * n_head + h];
-        __syncthreads();
-
-        const std::uint32_t active_rank = ph->hdr.rank;
-        compute_suffix_decays(ph, m, s_p);
-
-        for (std::uint32_t r = 0; r < active_rank; ++r) {
-            float dk = ph->comp_v[r][tid] * s_kn[tid];
-            float dq = ph->comp_v[r][tid] * s_qn[tid];
-            block_sum_pair_128(dk, dq, s_part, s_part_q);
-            if (tid == 0) {
-                s_cv_k[r] = dk;
-                s_cv_q[r] = dq;
-            }
+        float sk = 0.0f;
+#pragma unroll
+        for (int i = 0; i < tile_keys; ++i) sk = fmaf(dc * c[i], k[i], sk);
+        const bool boundary = m + 1 == window;
+        const float raw_delta = (v - tile_sum<lanes>(sk)) * be;
+        const auto half_delta = boundary ? 0u : dev_bits_half(raw_delta);
+        const float d = boundary ? raw_delta : dev_half_bits(half_delta);
+#pragma unroll
+        for (int i = 0; i < tile_keys; ++i) {
+            const float key = boundary ? k[i] : dev_half_bits(dev_bits_half(k[i]));
+            c[i] = fmaf(key, d, dc * c[i]);
         }
-        for (std::uint32_t t = 0; t < m; ++t) {
-            float dk = ph->journal[t].k[tid] * s_kn[tid];
-            float dq = ph->journal[t].k[tid] * s_qn[tid];
-            block_sum_pair_128(dk, dq, s_part, s_part_q);
-            if (tid == 0) {
-                s_jdot_k[t] = dk;
-                s_jdot_q[t] = dq;
-            }
-        }
-        const float kn_dot_qn = block_sum_128(s_kn[tid] * s_qn[tid], s_part);
-        __syncthreads();
+        float o = 0.0f;
+#pragma unroll
+        for (int i = 0; i < tile_keys; ++i) o = fmaf(c[i], q[i], o);
+        o = tile_sum<lanes>(o);
 
-        const std::uint32_t* res_u32 = reinterpret_cast<const std::uint32_t*>(ph->residual[tid]);
-        float bk = 0.0f;
-        float bq = 0.0f;
-        for (int w = 0; w < 32; ++w) {
-            const std::uint32_t word = res_u32[w];
-            const int base = w * 4;
-            const float sc = dev_half_bits(ph->group_scale[tid][w]);
-            const float q0 = float(static_cast<std::int8_t>(word & 0xFFu));
-            const float q1 = float(static_cast<std::int8_t>((word >> 8) & 0xFFu));
-            const float q2 = float(static_cast<std::int8_t>((word >> 16) & 0xFFu));
-            const float q3 = float(static_cast<std::int8_t>((word >> 24) & 0xFFu));
-            const float segk = q0 * s_kn[base + 0] + q1 * s_kn[base + 1] + q2 * s_kn[base + 2] + q3 * s_kn[base + 3];
-            const float segq = q0 * s_qn[base + 0] + q1 * s_qn[base + 1] + q2 * s_qn[base + 2] + q3 * s_qn[base + 3];
-            bk += sc * segk;
-            bq += sc * segq;
-        }
-        for (std::uint32_t r = 0; r < active_rank; ++r) {
-            const float cu = ph->comp_u[r][tid];
-            bk += cu * s_cv_k[r];
-            bq += cu * s_cv_q[r];
+        if (g == 0) out[std::size_t(row) * inner + h * kHeadDim + j] = o;
+        if (boundary) {
+            // The resident tile already includes this row; there is no need
+            // to publish a journal entry that the commit immediately retires.
+            if (row + 1 < rows) leap_commit_recent<true>(ph, c, k - i0, d, dc, m, target_rank, tile);
+            else leap_commit_recent<false>(ph, c, k - i0, d, dc, m, target_rank, tile);
+            m = 0;
+        } else {
+            auto& entry = ph->journal[m];
+            if (g == 0) entry.d[j] = half_delta;
+            if (tid < kHeadDim) entry.k[tid] = dev_bits_half(x[keys + hk * kHeadDim + tid]);
+            if (tid == 0) ph->decay[m] = dc;
+            ++m;
         }
 
-        const float p0 = s_p[0];
-        float mk = p0 * bk;
-        float mq = p0 * bq;
-        for (std::uint32_t t = 0; t < m; ++t) {
-            const float dj = s_p[t + 1] * ph->journal[t].d[tid];
-            mk += dj * s_jdot_k[t];
-            mq += dj * s_jdot_q[t];
-        }
-
-        const float sk = dc * mk;
-        const float d_j = (v_j - sk) * be;
-        const float out_j = dc * mq + kn_dot_qn * d_j;
-        out[std::size_t(row) * d_inner + std::size_t(h) * kHeadDim + tid] = out_j;
-
-        ph->journal[m].k[tid] = s_kn[tid];
-        ph->journal[m].d[tid] = d_j;
-        if (tid == 0) {
-            ph->journal[m].decay = dc;
-        }
-        ++m;
-        __syncthreads();
-
-        if (m >= static_cast<std::uint32_t>(window)) {
-            if (!commit_window_head_inplace(ph, m, target_rank, s_u, s_v, s_su, s_new_u, s_new_v,
-                                            s_p, s_jdot_k, s_cv_k, s_part, &s_maxnorm, &s_argrow)) {
-                for (int rr = row; rr < rows; ++rr) {
-                    out[std::size_t(rr) * d_inner + std::size_t(h) * kHeadDim + tid] = __int_as_float(0x7fc00000);
-                }
-                return;
-            }
-            m = 0u;
-        }
-
-        float* snap_layer = leap_snap_of(snap, stride, snaps, row);
-        if (snap_layer != nullptr) {
+        if (float* mirror = leap_snap_of(snap, stride, snaps, row)) {
             if (tid == 0) ph->hdr.j_count = m;
             __syncthreads();
-            const std::uint32_t* src_u32 = reinterpret_cast<const std::uint32_t*>(head_slot);
-            std::uint32_t* dst_u32 = reinterpret_cast<std::uint32_t*>(
-                snap_layer + std::size_t(h) * kPackedHeadFloats);
-            for (std::size_t idx = static_cast<std::size_t>(tid); idx < kPackedHeadFloats; idx += kHeadDim) {
-                dst_u32[idx] = src_u32[idx];
-            }
+            auto* dst = reinterpret_cast<std::uint32_t*>(mirror + std::size_t(h) * kPackedHeadFloats);
+            const auto* src = reinterpret_cast<const std::uint32_t*>(slot);
+            for (int at = tid; at < int(kPackedHeadFloats); at += kStateThreads) dst[at] = src[at];
             __syncthreads();
         }
     }
-
-    if (tid == 0) {
-        ph->hdr.j_count = m;
-    }
-    __syncthreads();
+    if (tid == 0) ph->hdr.j_count = m;
 }
 
-__global__ void leap_gdn_state_kernel(const float* __restrict__ qkv,
+__global__ void __launch_bounds__(kStateThreads) leap_gdn_state_kernel(const float* __restrict__ qkv,
                                       const float* __restrict__ decay,
                                       const float* __restrict__ share,
                                       float* __restrict__ s,
@@ -884,11 +644,325 @@ __global__ void leap_gdn_state_kernel(const float* __restrict__ qkv,
                                       int window, int target_rank) {
     const int h = blockIdx.x;
     if (h >= n_head) return;
+    __shared__ CommitTile tile;
     leap_gdn_state_head_body(qkv, decay, share, s, out, h, n_head, k_heads, rows,
-                             snap, stride, snaps, window, target_rank);
+                             snap, stride, snaps, window, target_rank, tile);
 }
 
-__global__ void leap_gdn_state_seqs_kernel(const float* __restrict__ qkv,
+// Each slice writes disjoint value rows. A release/acquire arrival chain
+// elects the last CTA to normalize the head and retire or publish its journal.
+// No CTA waits for another CTA to become resident.
+__device__ __forceinline__ void leap_skinny_slice(
+    const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
+    PackedHead* ph, PackedHeadHeader header, float* __restrict__ out, int h, int k_heads, int window, float* boundary_delta) {
+    __shared__ float factor_k[kMaxRank + kMaxWindow - 1], factor_q[kMaxRank + kMaxWindow - 1];
+    __shared__ float decay_suffix[kMaxWindow];
+    __shared__ float sq_key[kHeadDim], sk_key[kHeadDim], kq_sum;
+    const int g = threadIdx.x % kRowLanes, i0 = g * kTileKeys;
+    const int j = (blockIdx.x % kDecodeSlices) * (kDecodeThreads / kRowLanes) + threadIdx.x / kRowLanes;
+    const int hk = h % k_heads;
+    const float* q = qkv + hk * kHeadDim + i0;
+    const float* k = q + k_heads * kHeadDim;
+    const float dc = decay[h];
+    // Project each right vector once per slice, rather than replaying every
+    // journal entry for every value row of the dense tile.
+    if (threadIdx.x < kHeadDim) {
+        const int i = threadIdx.x;
+        const float ci = dev_half_bits(ph->smooth[(blockIdx.x % kDecodeSlices)][i]);
+        const int col = partial_column(i);
+        sq_key[col] = ci * qkv[hk * kHeadDim + i];
+        sk_key[col] = ci * qkv[(hk + k_heads) * kHeadDim + i];
+    }
+    const int r = threadIdx.x / kRowLanes;
+    const int m = header.j_count, rank = header.rank;
+    if (threadIdx.x < 32 && m != 0) {
+        const int lane = threadIdx.x;
+        float x = lane < m ? ph->decay[lane] : 1.0f;
+#pragma unroll
+        for (int step = 1; step < kMaxWindow; step *= 2) {
+            const float y = __shfl_down(x, step, 32);
+            if (lane + step < 32) x *= y;
+        }
+        if (lane <= m) decay_suffix[lane] = x;
+    } else if (threadIdx.x == 0) decay_suffix[0] = 1.0f;
+    if (r < rank + m) {
+        float sk = 0.0f, sq = 0.0f;
+        if (r < rank) {
+            const float* rhs = ph->comp_v[r] + i0;
+#pragma unroll
+            for (int i = 0; i < kTileKeys; ++i) {
+                sk = fmaf(rhs[i], k[i], sk);
+                sq = fmaf(rhs[i], q[i], sq);
+            }
+        } else {
+            uint4 v[2];
+            __builtin_memcpy(v, ph->journal[r - rank].k + i0, sizeof(v));
+            const std::uint32_t pair[] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
+#pragma unroll
+            for (int i = 0; i < kTileKeys; ++i) {
+                const float val = dev_half_bits(std::uint16_t(pair[i / 2] >> (16 * (i % 2))));
+                sk = fmaf(val, k[i], sk);
+                sq = fmaf(val, q[i], sq);
+            }
+        }
+        sk = tile_sum(sk);
+        sq = tile_sum(sq);
+        if (g == 0) {
+            factor_k[r] = sk;
+            factor_q[r] = sq;
+        }
+    }
+    const bool boundary = m + 1 == window;
+    if (r == 0) {
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kTileKeys; ++i) {
+            const float key = boundary ? k[i] : dev_half_bits(dev_bits_half(k[i]));
+            dot = fmaf(key, q[i], dot);
+        }
+        dot = tile_sum(dot);
+        if (g == 0) kq_sum = dot;
+    }
+    const uint4 bytes = load_codes(ph->residual[j] + i0);
+    const unsigned sign = ph->residual_sign[j][i0 / kTileKeys];
+    const std::uint32_t words[] = {bytes.x, bytes.y, bytes.z, bytes.w};
+    const auto* scales = ph->group_scale[j] + i0 / kGroupDim;
+    __syncthreads();
+    float sk = 0.0f, o = 0.0f;
+#pragma unroll
+    for (int group = 0; group < kTileKeys / kGroupDim; ++group) {
+        float skg = 0.0f, og = 0.0f;
+#pragma unroll
+        for (int i = group * kGroupDim; i < (group + 1) * kGroupDim; ++i) {
+            const float c = unpack_code(words[i / 4], i % 4, sign, i);
+            const int col = partial_column(i0 + i);
+            skg = fmaf(c, sk_key[col], skg);
+            og = fmaf(c, sq_key[col], og);
+        }
+        const float scale = dev_half_bits(scales[group]);
+        sk = fmaf(scale, skg, sk);
+        o = fmaf(scale, og, o);
+    }
+    sk *= decay_suffix[0];
+    o *= decay_suffix[0];
+    if (g < rank) {
+        const float u = ph->comp_u[g][j] * decay_suffix[0];
+        sk = fmaf(u, factor_k[g], sk);
+        o = fmaf(u, factor_q[g], o);
+    }
+    for (int i = g; i < m; i += kRowLanes) {
+        const float dj = decay_suffix[i + 1] * dev_half_bits(ph->journal[i].d[j]);
+        sk = fmaf(dj, factor_k[rank + i], sk);
+        o = fmaf(dj, factor_q[rank + i], o);
+    }
+    sk = tile_sum(sk);
+    o = tile_sum(o);
+    if (g == 0) {
+        const float v = qkv[(2 * k_heads + h) * kHeadDim + j];
+        const float raw_delta = (v - dc * sk) * share[h];
+        const auto half_delta = boundary ? 0u : dev_bits_half(raw_delta);
+        const float d = boundary ? raw_delta : dev_half_bits(half_delta);
+        out[h * kHeadDim + j] = fmaf(d, kq_sum, dc * o);
+        if (boundary) boundary_delta[threadIdx.x / kRowLanes] = d;
+        else {
+            ph->journal[m].d[j] = half_delta;
+            ph->journal[m].k[j] = dev_bits_half(qkv[(hk + k_heads) * kHeadDim + j]);
+        }
+    }
+}
+
+// The recent key directions are already known at a journal boundary.
+// Each CTA owns complete value rows, including their packed residuals.
+__device__ __forceinline__ void leap_finish_slice(
+    PackedHead* ph, const float* k, float dc, int m, int rank, int old_rank, const float* boundary_delta) {
+    const int tid = threadIdx.x, lane = tid % kRowLanes, i0 = lane * kTileKeys;
+    const int slice = blockIdx.x % kDecodeSlices;
+    constexpr int rows = kDecodeThreads / kRowLanes;
+    const int row = tid / kRowLanes, j = slice * rows + row;
+    __shared__ float gain[kMaxRank];
+    __shared__ alignas(16) float partial[kDecodeThreads / (32 * 4)][kHeadDim][4];
+    __shared__ float inv[kHeadDim];
+    float c[kTileKeys];
+    load_boundary(ph, c, old_rank, 0, j);
+    // The latest updates are retained as factors, so do not reconstruct
+    // those outer products only to subtract them again.
+    const int recent = min(rank, m + 1);
+    const int replay = min(m, m + 1 - recent);
+    for (int r = 0; r < replay; ++r) {
+        const auto& entry = ph->journal[r];
+        const float delta = dev_half_bits(entry.d[j]);
+        const float a = ph->decay[r];
+#pragma unroll
+        for (int i = 0; i < kTileKeys; ++i) c[i] = fmaf(dev_half_bits(entry.k[i0 + i]), delta, a * c[i]);
+    }
+    float tail = dc;
+    for (int r = replay; r < m; ++r) tail *= ph->decay[r];
+    const float d = boundary_delta[row];
+    if (recent == 0) update_tile(c, k + i0, dc, d);
+    else
+#pragma unroll
+        for (int i = 0; i < kTileKeys; ++i) c[i] *= tail;
+    if (tid < recent) {
+        const int at = m - recent + 1 + tid;
+        float w = at == m ? 1.0f : dc;
+        for (int i = at + 1; i < m; ++i) w *= ph->decay[i];
+        gain[tid] = w;
+    }
+    __syncthreads();
+    for (int r = 0; r < recent; ++r) {
+        const int at = m - recent + 1 + r;
+        const float u = gain[r] * (at == m ? d : dev_half_bits(ph->journal[at].d[j]));
+        if (lane == 0) ph->comp_u[r][j] = u;
+    }
+    if (lane == 0) for (int r = recent; r < kMaxRank; ++r) ph->comp_u[r][j] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kTileKeys; ++i) {
+        float a = isfinite(c[i]) ? fabsf(c[i]) : 0.0f;
+        a += __shfl_xor(a, 8, 32);
+        a += __shfl_xor(a, 16, 32);
+        if (tid % 32 < kRowLanes)
+            partial[tid / 128][partial_column(i0 + i)][tid / 32 % 4] = a;
+    }
+    __syncthreads();
+    if (tid < kHeadDim) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kDecodeThreads / (32 * 4); ++w) {
+            float4 p;
+            __builtin_memcpy(&p, partial[w][partial_column(tid)], sizeof(p));
+            sum += p.x;
+            sum += p.y;
+            sum += p.z;
+            sum += p.w;
+        }
+        const auto bits = dev_bits_half(sqrtf(sum / rows + 1e-12f));
+        ph->smooth[slice][tid] = bits;
+        inv[tid] = 1.0f / dev_half_bits(bits);
+    }
+    __syncthreads();
+    leap_quantize_slice<false>(ph, c, inv, nullptr, j, i0);
+}
+
+// Fuse Q/K normalization and gates; only exceptional heads need repair.
+// Keeping repair here avoids pulling the dense codec into the skinny kernel.
+template <int Threads>
+__global__ void __launch_bounds__(Threads) leap_gdn_prepare_heads(
+    float* state, float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+    int heads, int keys, int window, int rank, float eps) {
+    const int h = blockIdx.x, tid = threadIdx.x;
+    if (h < keys) {
+        __shared__ float qsum[4], ksum[4];
+        float q = 0.0f, k = 0.0f;
+        if (tid < kHeadDim) {
+            q = qkv[h * kHeadDim + tid];
+            k = qkv[(h + keys) * kHeadDim + tid];
+            const float qs = tile_sum<32>(q * q), ks = tile_sum<32>(k * k);
+            if (tid % 32 == 0) { qsum[tid / 32] = qs; ksum[tid / 32] = ks; }
+        }
+        __syncthreads();
+        if (tid < kHeadDim) {
+            const float qs = (qsum[0] + qsum[2]) + (qsum[1] + qsum[3]);
+            const float ks = (ksum[0] + ksum[2]) + (ksum[1] + ksum[3]);
+            qkv[h * kHeadDim + tid] = q / sqrtf(qs + eps) * (1.0f / sqrtf(float(kHeadDim)));
+            qkv[(h + keys) * kHeadDim + tid] = k / sqrtf(ks + eps);
+        }
+    }
+    if (h >= heads) return;
+    if (tid == 0) leap_gdn_gate(alpha, beta, dt, a, h, h);
+    auto* ph = reinterpret_cast<PackedHead*>(state + std::size_t(h) * kPackedHeadFloats);
+    const auto header = ph->hdr;
+    if (header.magic == kPackMagic) {
+        if constexpr (Threads == kHeadDim) return;
+        // No repair is needed for either a ready head or an invalid header.
+        // Invalid headers are poisoned by the readout without touching their slots.
+        if (header.j_count < static_cast<unsigned>(window) || header.j_count >= kMaxWindow ||
+            header.rank > kMaxRank) return;
+    }
+    if (header.magic != kPackMagic) {
+        if (!zero_slot(reinterpret_cast<const float*>(ph))) return;
+        if (tid == 0) ph->hdr = {kPackMagic, 0, static_cast<unsigned>(rank)};
+        if (tid < kHeadDim) for (auto& sm : ph->smooth) sm[tid] = dev_bits_half(1.0f);
+        for (int i = tid; i < kHeadDim * kGroupsPerRow; i += Threads)
+            ph->group_scale[i / kGroupsPerRow][i % kGroupsPerRow] = dev_bits_half(1.0f);
+    } else if constexpr (Threads == kStateThreads) {
+        __shared__ CommitTile tile;
+        float c[kTileKeys];
+        load_boundary(ph, c, header.rank, header.j_count, tid / kRowLanes);
+        commit_window<false>(ph, c, rank, tile);
+        if (tid == 0) ph->hdr.j_count = 0;
+    }
+}
+
+__global__ void __launch_bounds__(kDecodeThreads) leap_gdn_skinny_kernel(
+    const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
+    float* __restrict__ state, float* __restrict__ out, int k_heads, int window, int rank,
+    const float* __restrict__ z, const float* __restrict__ o_norm, float eps) {
+    const int h = blockIdx.x / kDecodeSlices, tid = threadIdx.x;
+    auto* ph = reinterpret_cast<PackedHead*>(state + std::size_t(h) * kPackedHeadFloats);
+    const auto header = ph->hdr;
+    const bool ready = header.magic == kPackMagic && header.j_count < static_cast<unsigned>(window) &&
+                       header.rank <= kMaxRank;
+    if (!ready) {
+        const int slice = blockIdx.x % kDecodeSlices;
+        if (tid < kHeadDim / kDecodeSlices)
+            out[h * kHeadDim + slice * (kHeadDim / kDecodeSlices) + tid] = __int_as_float(0x7fc00000);
+        return;
+    }
+    const bool boundary = header.j_count + 1 == static_cast<unsigned>(window);
+    __shared__ float boundary_delta[kDecodeRows];
+    leap_skinny_slice(qkv, decay, share, ph, header, out, h, k_heads, window, boundary_delta);
+    if (boundary) {
+        __syncthreads();
+        const float* k = qkv + (k_heads + h % k_heads) * kHeadDim;
+        leap_finish_slice(ph, k, decay[h], header.j_count, rank, header.rank, boundary_delta);
+    }
+
+    __shared__ bool last;
+    __syncthreads();
+    if (tid == 0)
+        last = __hip_atomic_fetch_add(&ph->arrivals, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+               kDecodeSlices - 1;
+    __syncthreads();
+    if (!last) return;
+    // The next stream operation, including SAVE/RESTORE, sees a zero counter.
+    if (tid == 0) ph->arrivals = 0;
+
+    if (boundary) {
+        const float* k = qkv + (k_heads + h % k_heads) * kHeadDim;
+        const int m = header.j_count;
+        const int recent = min(rank, m + 1);
+        if (tid < kHeadDim) {
+            for (int r = 0; r < recent; ++r) {
+                const int at = m - recent + 1 + r;
+                ph->comp_v[r][tid] = at == m ? k[tid] : dev_half_bits(ph->journal[at].k[tid]);
+            }
+            for (int r = recent; r < kMaxRank; ++r) ph->comp_v[r][tid] = 0.0f;
+        }
+        if (tid == 0) {
+            ph->hdr.j_count = 0;
+            ph->hdr.rank = recent;
+        }
+    } else if (tid == 0) {
+        ph->decay[header.j_count] = decay[h];
+        ph->hdr.j_count = header.j_count + 1;
+    }
+    __shared__ float parts[4];
+    const int at = h * kHeadDim + tid;
+    float o = 0.0f;
+    if (tid < kHeadDim) {
+        o = out[at];
+        const float square = tile_sum<32>(o * o);
+        if (tid % 32 == 0) parts[tid / 32] = square;
+    }
+    __syncthreads();
+    if (tid < kHeadDim) {
+        const float sum = (parts[0] + parts[1]) + (parts[2] + parts[3]);
+        const float gate = z[at];
+        out[at] = o / sqrtf(sum / float(kHeadDim) + eps) * o_norm[tid] * (gate * dev_sigmoid(gate));
+    }
+}
+
+__global__ void __launch_bounds__(kStateThreads) leap_gdn_state_seqs_kernel(const float* __restrict__ qkv,
                                            const float* __restrict__ decay,
                                            const float* __restrict__ share,
                                            const SeqBatch seqs,
@@ -907,96 +981,310 @@ __global__ void leap_gdn_state_seqs_kernel(const float* __restrict__ qkv,
     const float* sh = share + row0 * n_head;
     float* o = out + row0 * d_inner;
     const unsigned sn = seqs.snap[k] ? 1u : 0u;
+    __shared__ CommitTile tile;
     leap_gdn_state_head_body(q, dc, sh, seqs.state[k], o, h, n_head, k_heads, seqs.rows[k],
-                             seqs.snap[k], 0u, sn, window, target_rank);
+                             seqs.snap[k], 0u, sn, window, target_rank, tile);
 }
 
-__global__ void leap_upgrade_from_fp32_kernel(const float* __restrict__ src_fp32,
-                                              float* __restrict__ dst_compact,
-                                              int v_heads, int target_rank) {
-    __shared__ float s_u[kHeadDim];
-    __shared__ float s_v[kHeadDim];
-    __shared__ float s_new_u[kMaxRank][kHeadDim];
-    __shared__ float s_new_v[kMaxRank][kHeadDim];
-    __shared__ float s_part[4];
-    __shared__ int s_flag;
-    __shared__ float s_maxnorm;
-    __shared__ int s_argrow;
-
-    const int h = blockIdx.x;
-    if (h >= v_heads) return;
-    const float* raw = src_fp32 + std::size_t(h) * kFp32HeadFloats;
-    PackedHead* ph = reinterpret_cast<PackedHead*>(dst_compact + std::size_t(h) * kPackedHeadFloats);
-    upgrade_fp32_head_to_compact(raw, ph, target_rank, s_u, s_v, s_new_u, s_new_v, s_part, &s_flag,
-                                 &s_maxnorm, &s_argrow);
-}
-
-__global__ void leap_materialize_kernel(const float* __restrict__ src_compact,
-                                        float* __restrict__ dst_fp32,
-                                        int v_heads) {
-    __shared__ float s_p[kMaxWindow + 1];
-    __shared__ int s_flag;
-    const int h = blockIdx.x;
+__global__ void __launch_bounds__(kStateThreads) leap_upgrade_from_fp32_kernel(
+    const float* __restrict__ src_fp32, float* __restrict__ dst_compact, int target_rank) {
+    __shared__ CommitTile tile;
     const int tid = threadIdx.x;
-    if (h >= v_heads) return;
+    const float* src = src_fp32 + std::size_t(blockIdx.x) * kFp32HeadFloats + tid * kTileKeys;
+    auto* ph = reinterpret_cast<PackedHead*>(dst_compact + std::size_t(blockIdx.x) * kPackedHeadFloats);
+    float c[kTileKeys];
+#pragma unroll
+    for (int i = 0; i < kTileKeys; ++i) c[i] = src[i];
+    commit_window<false>(ph, c, target_rank, tile);
+    if (tid == 0) {
+        ph->hdr.magic = kPackMagic;
+        ph->hdr.j_count = 0;
+    }
+    auto* words = reinterpret_cast<std::uint32_t*>(ph);
+    for (int i = offsetof(PackedHead, journal) / sizeof(*words) + tid;
+         i < int(offsetof(PackedHead, residual_sign) / sizeof(*words)); i += kStateThreads) words[i] = 0;
+    if (tid == 0) ph->arrivals = 0;
+}
 
-    const float* src_head = src_compact + std::size_t(h) * kPackedHeadFloats;
-    float* dst_head = dst_fp32 + std::size_t(h) * kFp32HeadFloats;
-    const PackedHead* ph = reinterpret_cast<const PackedHead*>(src_head);
-    float* dst_row = dst_head + std::size_t(tid) * kHeadDim;
+__global__ void __launch_bounds__(kStateThreads) leap_materialize_kernel(
+    const float* __restrict__ src_compact, float* __restrict__ dst_fp32) {
+    const int tid = threadIdx.x;
+    const float* src = src_compact + std::size_t(blockIdx.x) * kPackedHeadFloats;
+    float* dst = dst_fp32 + std::size_t(blockIdx.x) * kFp32HeadFloats + tid * kTileKeys;
+    const auto* ph = reinterpret_cast<const PackedHead*>(src);
+    const PackedHeadHeader header = ph->hdr;
+    float c[kTileKeys]{};
+    if (header.magic == kPackMagic && header.j_count < kMaxWindow && header.rank <= kMaxRank) {
+        load_boundary(ph, c, header.rank, header.j_count, tid / kRowLanes);
+    } else if (header.magic == kPackMagic || !zero_slot(src)) {
+#pragma unroll
+        for (int i = 0; i < kTileKeys; ++i) c[i] = __int_as_float(0x7fc00000);
+    }
+#pragma unroll
+    for (int i = 0; i < kTileKeys; ++i) dst[i] = c[i];
+}
 
-    if (ph->hdr.magic != kPackMagic) {
-        // Fresh zero-initialized compact slot materializes to all zeros; non-zero
-        // uninitialized slot without magic fails closed with NaN.
-        const std::uint32_t* words = reinterpret_cast<const std::uint32_t*>(src_head);
-        int nz = 0;
-        for (std::size_t idx = static_cast<std::size_t>(tid); idx < kPackedHeadFloats; idx += kHeadDim) {
-            if (words[idx] != 0u) {
-                nz = 1;
-                break;
+// D(t,s) is the product of alpha[s+1..t]; D(t,-1) includes alpha[0].
+// Solve (I + L)d = beta * (V - D(t,-1) K S_in), where
+// L[t,s] = beta[t] D(t,s) dot(K[t], K[s]) for s < t. Apply the same
+// solved increments to the readout and the carried state. Multiplying
+// intervals directly (not dividing prefixes) preserves exact resets.
+constexpr int kWyRows = 64;
+constexpr int kWyHalf = 32;
+constexpr int kWyChunks = 4;
+constexpr int kWyValues = 32;
+constexpr int kWyThreads = 256;
+constexpr int kWyGramThreads = 128;
+constexpr int kWyPanel = 16;
+constexpr int kWyGramPanel = 32;
+
+struct WyChunk {
+    // Three 32x32 tiles, indexed by (target half, source half):
+    // (0,0), (1,0), (1,1). Target time is contiguous in the solve.
+    float2 dots[3][kWyHalf][kWyHalf];
+    float prefix[kWyRows];
+    float carry[kWyRows];
+};
+
+__global__ void __launch_bounds__(kWyGramThreads) leap_wy_coefficients(
+    const float* __restrict__ qkv, const float* __restrict__ alpha, const float* __restrict__ beta,
+    WyChunk* __restrict__ coeff, int rows, int heads, int keys) {
+    constexpr int D = kHeadDim, H = kWyHalf;
+    __shared__ union {
+        struct { float q[kWyGramPanel][H + 1], k[kWyGramPanel][H + 1], rhs[kWyGramPanel][H + 1]; } gram;
+        float decay[kWyRows][H];
+    } tile_data;
+    __shared__ float alpha_tile[kWyRows];
+    const int hk = blockIdx.x, first = blockIdx.y * kWyRows;
+    const int tid = threadIdx.x, tile = blockIdx.z;
+    const int tbase = tile == 0 ? 0 : H, sbase = tile == 2 ? H : 0;
+    const int count = min(rows - first, kWyRows);
+    if (tbase >= count || hk >= heads) return;
+    const int width = (2 * keys + heads) * D;
+    // Each wave accumulates an 8-source x 32-target register tile.
+    const int t0 = tid % 8, s0 = (tid % 32) / 8 + (tid / 32) * 8;
+    float kk[2][4]{}, qk[2][4]{};
+    for (int start = 0; start < D; start += kWyGramPanel) {
+        for (int i = tid; i < H * kWyGramPanel; i += kWyGramThreads) {
+            const int r = i / kWyGramPanel, x = i % kWyGramPanel;
+            const int t = tbase + r, s = sbase + r;
+            float qi = 0.0f, ki = 0.0f, ri = 0.0f;
+            if (t < count) {
+                const auto* src = qkv + std::size_t(first + t) * width + hk * D + start + x;
+                qi = src[0];
+                ki = src[keys * D];
+            }
+            if (sbase == tbase) ri = ki;
+            else if (s < count)
+                ri = qkv[std::size_t(first + s) * width + (keys + hk) * D + start + x];
+            tile_data.gram.q[x][r] = qi;
+            tile_data.gram.k[x][r] = ki;
+            tile_data.gram.rhs[x][r] = ri;
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (int x = 0; x < kWyGramPanel; ++x) {
+            const float a = tile_data.gram.rhs[x][s0], b = tile_data.gram.rhs[x][s0 + 4];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int r = t0 + 8 * t;
+                const float v = tile_data.gram.k[x][r], u = tile_data.gram.q[x][r];
+                kk[0][t] = fmaf(a, v, kk[0][t]);
+                kk[1][t] = fmaf(b, v, kk[1][t]);
+                qk[0][t] = fmaf(a, u, qk[0][t]);
+                qk[1][t] = fmaf(b, u, qk[1][t]);
             }
         }
-        const float fill = (block_any_128(nz, &s_flag) == 0) ? 0.0f : __int_as_float(0x7fc00000);
-        for (int i = 0; i < kHeadDim; ++i) dst_row[i] = fill;
-        return;
+        __syncthreads();
     }
-    if (!head_header_ok(ph)) {
-        for (int i = 0; i < kHeadDim; ++i) dst_row[i] = __int_as_float(0x7fc00000);
-        return;
-    }
-
-    const std::uint32_t m = ph->hdr.j_count;
-    const std::uint32_t rank = ph->hdr.rank;
-    compute_suffix_decays(ph, m, s_p);
-
-    const float p0 = s_p[0];
-    float cu[kMaxRank];
-    for (int r = 0; r < kMaxRank; ++r) {
-        cu[r] = (static_cast<std::uint32_t>(r) < rank) ? (p0 * ph->comp_u[r][tid]) : 0.0f;
-    }
-    float jd[kMaxWindow];
-    for (std::uint32_t t = 0; t < m; ++t) {
-        jd[t] = s_p[t + 1] * ph->journal[t].d[tid];
-    }
-
-    const std::uint32_t* res_u32 = reinterpret_cast<const std::uint32_t*>(ph->residual[tid]);
-    for (int w = 0; w < 32; ++w) {
-        const std::uint32_t word = res_u32[w];
-        const int base = w * 4;
-        const float sc = dev_half_bits(ph->group_scale[tid][w]);
-#pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const int i = base + b;
-            const std::int8_t q = static_cast<std::int8_t>((word >> (b * 8)) & 0xFFu);
-            float val = p0 * sc * float(q);
-            for (std::uint32_t r = 0; r < rank; ++r) val += cu[r] * ph->comp_v[r][i];
-            for (std::uint32_t t = 0; t < m; ++t) val += jd[t] * ph->journal[t].k[i];
-            dst_row[i] = val;
+    // GQA repeats Q and K across several value heads. Apply each head's
+    // gates to the shared dot products instead of recomputing its Gram tile.
+    for (int h = hk; h < heads; h += keys) {
+        auto& w = coeff[blockIdx.y * heads + h];
+        if (tid < count) alpha_tile[tid] = alpha[(first + tid) * heads + h];
+        __syncthreads();
+        if (tid < H && tbase + tid < count) {
+            const int tr = tbase + tid;
+            float d = 1.0f;
+            for (int sr = tr; sr >= 0; --sr) {
+                if (sr >= sbase) tile_data.decay[sr][tid] = d;
+                if (tile != 1 && tr == count - 1) w.carry[sr] = d;
+                d *= alpha_tile[sr];
+            }
+            if (tile != 1) w.prefix[tr] = d;
         }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int tr = tbase + t0 + 8 * t;
+            if (tr >= count) break;
+            const float b = beta[(first + tr) * heads + h];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int sr = sbase + s0 + 4 * j;
+                if (sr > tr) continue;
+                const float d = tile_data.decay[sr][tr - tbase];
+                w.dots[tile][sr - sbase][tr - tbase] = {
+                    sr == tr ? 0.0f : kk[j][t] * (b * d), qk[j][t] * d};
+            }
+        }
+        __syncthreads();
     }
 }
 
-// Persistent 2 MiB FP32 scratch buffer for Qwen35::gdn_block_pass, guarded by a
+union WyTile {
+    struct {
+        float q[kWyPanel][kWyRows], k[kWyPanel][kWyRows];
+    } project;
+    float2 solve[kWyHalf][kWyHalf];
+    float carry[kWyHalf][kWyRows];
+};
+
+// The same wave owns its four value rows in both half-chunks, so the
+// inter-half dependency is also a wave shuffle, not an LDS round-trip.
+template <bool Full>
+__global__ void __launch_bounds__(kWyThreads) leap_wy_state(
+    const float* __restrict__ qkv, const float* __restrict__ beta, const WyChunk* __restrict__ coeff,
+    float* __restrict__ fp32, float* __restrict__ out, int rows, int heads, int keys) {
+    constexpr int C = kWyRows, H = kWyHalf, D = kHeadDim, V = kWyValues, P = kWyPanel;
+    __shared__ WyTile tile;
+    __shared__ float state[V][D], delta[V][C];
+    const int tid = threadIdx.x, lane = tid % H, wave = tid / H;
+    const int h = blockIdx.x, first_j = blockIdx.y * V, hk = h % keys;
+    const int width = (2 * keys + heads) * D, inner = heads * D;
+    float* dst = fp32 + (std::size_t(h) * D + first_j) * D;
+    for (int i = tid; i < V * D; i += kWyThreads) state[i / D][(i % D) ^ (i / D)] = dst[i];
+    for (int first = 0; first < rows; first += C) {
+        const int count = Full ? C : min(rows - first, C);
+        const bool second = count > H;
+        const auto& w = coeff[(first / C) * heads + h];
+        float d[2][4]{}, o[2][4]{};
+        for (int start = 0; start < D; start += P) {
+            for (int i = tid; i < (second ? C : H) * P; i += kWyThreads) {
+                const int t = i / P, x = i % P;
+                float q = 0.0f, k = 0.0f;
+                if (t < count) {
+                    const auto* src = qkv + std::size_t(first + t) * width + hk * D + start + x;
+                    q = src[0];
+                    k = src[keys * D];
+                }
+                tile.project.q[x][t ^ (x * 2)] = q;
+                tile.project.k[x][t ^ (x * 2)] = k;
+            }
+            __syncthreads();
+#pragma unroll 4
+            for (int x = 0; x < P; ++x) {
+                const int t = lane ^ (x * 2);
+                const float k0 = tile.project.k[x][t], q0 = tile.project.q[x][t];
+                const float k1 = second ? tile.project.k[x][H + t] : 0.0f;
+                const float q1 = second ? tile.project.q[x][H + t] : 0.0f;
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    const int j = wave * 4 + v;
+                    const float f = state[j][(start + x) ^ j];
+                    d[0][v] = fmaf(f, k0, d[0][v]);
+                    o[0][v] = fmaf(f, q0, o[0][v]);
+                    if (second) {
+                        d[1][v] = fmaf(f, k1, d[1][v]);
+                        o[1][v] = fmaf(f, q1, o[1][v]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = half * H + lane;
+            if (r >= count) continue;
+            const float* v = qkv + std::size_t(first + r) * width + 2 * keys * D + h * D + first_j + wave * 4;
+            const float p = w.prefix[r], b = beta[(first + r) * heads + h];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                d[half][j] = (v[j] - p * d[half][j]) * b;
+                o[half][j] *= p;
+            }
+        }
+        auto solve = [&](auto tile_id) {
+            constexpr int stripe = decltype(tile_id)::value, target = stripe != 0, source = stripe == 2;
+            for (int i = tid; i < H * H; i += kWyThreads) {
+                const int s = i / H, t = i % H;
+                tile.solve[s][t] = s + source * H <= t + target * H && t + target * H < count
+                    ? w.dots[stripe][s][t] : float2{0.0f, 0.0f};
+            }
+            __syncthreads();
+            const int end = min(count - source * H, H);
+            for (int s = 0; s < end; ++s) {
+                const auto a = tile.solve[s][lane];
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    const float ds = __shfl(d[source][v], s, H);
+                    d[target][v] = fmaf(-a.x, ds, d[target][v]);
+                    o[target][v] = fmaf(a.y, ds, o[target][v]);
+                }
+            }
+            __syncthreads();
+        };
+        solve(std::integral_constant<int, 0>{});
+        if (second) {
+            solve(std::integral_constant<int, 1>{});
+            solve(std::integral_constant<int, 2>{});
+        }
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = half * H + lane;
+            if (r >= count) continue;
+            const float g = w.carry[r];
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                const int j = wave * 4 + v;
+                delta[j][r ^ j] = g * d[half][v];
+                out[std::size_t(first + r) * inner + h * D + first_j + j] = o[half][v];
+            }
+        }
+        __syncthreads();
+        // S_out = prefix(last) * S_in + K^T (D(last,t) * d).
+        const int x0 = tid % 8 + (wave / 4) * 32;
+        const int j0 = (lane / 8) + (wave % 4) * 8;
+        const float past = w.prefix[count - 1];
+        for (int start = 0; start < D; start += C) {
+            float f[2][4];
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                f[0][x] = past * state[j0][(start + x0 + x * 8) ^ j0];
+                f[1][x] = past * state[j0 + 4][(start + x0 + x * 8) ^ (j0 + 4)];
+            }
+            for (int half = 0; half * H < count; ++half) {
+                const int limit = min(count - half * H, H);
+                for (int i = tid; i < limit * C; i += kWyThreads) {
+                    const int t = i / C, x = i % C;
+                    tile.carry[t][x] = qkv[std::size_t(first + half * H + t) * width + (keys + hk) * D + start + x];
+                }
+                __syncthreads();
+#pragma unroll 4
+                for (int t = 0; t < limit; ++t) {
+                    const int r = half * H + t;
+                    const float a = delta[j0][r ^ j0], b = delta[j0 + 4][r ^ (j0 + 4)];
+#pragma unroll
+                    for (int x = 0; x < 4; ++x) {
+                        const float k = tile.carry[t][x0 + x * 8];
+                        f[0][x] = fmaf(a, k, f[0][x]);
+                        f[1][x] = fmaf(b, k, f[1][x]);
+                    }
+                }
+                __syncthreads();
+            }
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                state[j0][(start + x0 + x * 8) ^ j0] = f[0][x];
+                state[j0 + 4][(start + x0 + x * 8) ^ (j0 + 4)] = f[1][x];
+            }
+            __syncthreads();
+        }
+    }
+    for (int i = tid; i < V * D; i += kWyThreads) dst[i] = state[i / D][(i % D) ^ (i / D)];
+}
+
+// Persistent one-layer FP32 state and fixed-size WY coefficient scratch, guarded by a
 // trivially-initialized atomic spinlock (Chesterton fence #4: zero std::mutex).
 std::atomic<bool> g_fp32_scratch_lock{false};
 std::atomic<std::uintptr_t> g_fp32_scratch_owner{0};
@@ -1050,17 +1338,27 @@ void leap_gdn_step(
     const int window = std::max(1, std::min(kMaxWindow, cfg.window));
     const int rank = std::max(0, std::min(kMaxRank, cfg.rank));
     const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(n_head)) * std::size_t(kHeadDim);
-    const int gates = rows * n_head;
     const unsigned sn = snap ? snaps : 0u;
     const hipStream_t st = as_stream(stream);
 
-    leap_gdn_norm_kernel<<<static_cast<unsigned>(rows * k_heads), kHeadDim, 0, st>>>(
-        qkv, k_heads, row_n, norm_eps);
-    leap_gdn_gates_kernel<<<grid_div(gates, 256), 256, 0, st>>>(alpha, beta, dt, a, n_head, gates);
-    leap_gdn_state_kernel<<<static_cast<unsigned>(n_head), kHeadDim, 0, st>>>(
-        qkv, alpha, beta, s, out, n_head, k_heads, rows, snap, stride, sn, window, rank);
-    leap_gdn_out_kernel<<<static_cast<unsigned>(rows * n_head), kHeadDim, 0, st>>>(
-        out, z, o_norm, norm_eps);
+    if (rows == 1 && !sn && n_head >= 16) {
+        // A valid journal can't reach the maximum configured window on
+        // entry, so the common preparation needs no dense repair tile.
+        if (window == kMaxWindow)
+            leap_gdn_prepare_heads<kHeadDim><<<std::max(n_head, k_heads), kHeadDim, 0, st>>>(
+                s, qkv, alpha, beta, dt, a, n_head, k_heads, window, rank, norm_eps);
+        else
+            leap_gdn_prepare_heads<kStateThreads><<<std::max(n_head, k_heads), kStateThreads, 0, st>>>(
+                s, qkv, alpha, beta, dt, a, n_head, k_heads, window, rank, norm_eps);
+        leap_gdn_skinny_kernel<<<n_head * kDecodeSlices, kDecodeThreads, 0, st>>>(
+            qkv, alpha, beta, s, out, k_heads, window, rank, z, o_norm, norm_eps);
+    } else {
+        leap_gdn_norm_kernel<true><<<rows * k_heads, kHeadDim, 0, st>>>(
+            qkv, k_heads, row_n, norm_eps, alpha, beta, dt, a, n_head);
+        leap_gdn_state_kernel<<<n_head, kStateThreads, 0, st>>>(
+            qkv, alpha, beta, s, out, n_head, k_heads, rows, snap, stride, sn, window, rank);
+        leap_gdn_out_kernel<<<rows * n_head, kHeadDim, 0, st>>>(out, z, o_norm, norm_eps);
+    }
     check_hip(hipGetLastError(), "leap_gdn_step");
 }
 
@@ -1088,14 +1386,12 @@ void leap_gdn_step_seqs(
     const int window = std::max(1, std::min(kMaxWindow, cfg.window));
     const int rank = std::max(0, std::min(kMaxRank, cfg.rank));
     const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(n_head)) * std::size_t(kHeadDim);
-    const int gates = rows * n_head;
     const hipStream_t st = as_stream(stream);
 
-    leap_gdn_norm_kernel<<<static_cast<unsigned>(rows * k_heads), kHeadDim, 0, st>>>(
-        qkv, k_heads, row_n, norm_eps);
-    leap_gdn_gates_kernel<<<grid_div(gates, 256), 256, 0, st>>>(alpha, beta, dt, a, n_head, gates);
+    leap_gdn_norm_kernel<true><<<static_cast<unsigned>(rows * k_heads), kHeadDim, 0, st>>>(
+        qkv, k_heads, row_n, norm_eps, alpha, beta, dt, a, n_head);
     const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(seqs.n));
-    leap_gdn_state_seqs_kernel<<<grid, kHeadDim, 0, st>>>(
+    leap_gdn_state_seqs_kernel<<<grid, kStateThreads, 0, st>>>(
         qkv, alpha, beta, seqs, out, n_head, k_heads, window, rank);
     leap_gdn_out_kernel<<<static_cast<unsigned>(rows * n_head), kHeadDim, 0, st>>>(
         out, z, o_norm, norm_eps);
@@ -1113,7 +1409,7 @@ void leap_gdn_materialize(
     require_arg(src_compact != nullptr && dst_fp32 != nullptr && src_compact != dst_fp32,
                 "leap_gdn_materialize: requires non-null non-aliasing src_compact and dst_fp32");
     const hipStream_t st = as_stream(stream);
-    leap_materialize_kernel<<<static_cast<unsigned>(v_heads), kHeadDim, 0, st>>>(src_compact, dst_fp32, v_heads);
+    leap_materialize_kernel<<<static_cast<unsigned>(v_heads), kStateThreads, 0, st>>>(src_compact, dst_fp32);
     check_hip(hipGetLastError(), "leap_gdn_materialize");
 }
 
@@ -1130,8 +1426,8 @@ void leap_gdn_upgrade_from_fp32(
                 "leap_gdn_upgrade_from_fp32: requires non-null non-aliasing src_fp32 and dst_compact");
     const int rank = std::max(0, std::min(kMaxRank, cfg.rank));
     const hipStream_t st = as_stream(stream);
-    leap_upgrade_from_fp32_kernel<<<static_cast<unsigned>(v_heads), kHeadDim, 0, st>>>(
-        src_fp32, dst_compact, v_heads, rank);
+    leap_upgrade_from_fp32_kernel<<<static_cast<unsigned>(v_heads), kStateThreads, 0, st>>>(
+        src_fp32, dst_compact, rank);
     check_hip(hipGetLastError(), "leap_gdn_upgrade_from_fp32");
 }
 
@@ -1158,7 +1454,9 @@ float* leap_gdn_fp32_scratch_acquire(int v_heads, int dim, void* stream) {
         }
     }
     g_fp32_scratch_owner.store(self, std::memory_order_release);
-    const std::size_t bytes = static_cast<std::size_t>(v_heads) * kFp32HeadBytes;
+    // Reserve the fixed WY tail up front: a later graph may pin the base
+    // address while using only the FP32 matrix for gdn_block_pass.
+    const std::size_t bytes = static_cast<std::size_t>(v_heads) * (kFp32HeadBytes + kWyChunks * sizeof(WyChunk));
     const bool capturing = leap_gdn_stream_is_capturing(stream);
     if ((capturing && (!g_fp32_scratch_buf || bytes > g_fp32_scratch_bytes ||
                        stream != g_fp32_scratch_last_stream)) ||
@@ -1198,6 +1496,51 @@ void leap_gdn_fp32_scratch_release(void* stream) {
     g_fp32_scratch_last_stream = stream;
     g_fp32_scratch_owner.store(0, std::memory_order_release);
     g_fp32_scratch_lock.store(false, std::memory_order_release);
+}
+
+void leap_gdn_prefill_fp32(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                           float* state, const float* z, const float* o_norm, float* out,
+                          int heads, int keys, int rows, float eps, void* stream, void* workspace) {
+    if (rows <= 0) return;
+    const auto st = as_stream(stream);
+    const std::size_t row_n = (2 * std::size_t(keys) + heads) * kHeadDim;
+    const int gates = rows * heads;
+    leap_gdn_norm_kernel<><<<rows * keys, kHeadDim, 0, st>>>(qkv, keys, row_n, eps);
+    leap_gdn_gates_kernel<<<grid_div(gates, 256), 256, 0, st>>>(alpha, beta, dt, a, heads, gates);
+    auto* coeff = static_cast<WyChunk*>(workspace);
+    for (int first = 0; first < rows;) {
+        const int count = std::min(rows - first, kWyRows * kWyChunks);
+        const float* x = qkv + first * row_n;
+        const float* dc = alpha + std::size_t(first) * heads;
+        const float* sh = beta + std::size_t(first) * heads;
+        float* o = out + std::size_t(first) * heads * kHeadDim;
+        leap_wy_coefficients<<<dim3(keys, grid_div(count, kWyRows), 3), kWyGramThreads, 0, st>>>(
+            x, dc, sh, coeff, count, heads, keys);
+        const dim3 grid(heads, kHeadDim / kWyValues);
+        if (count % kWyRows == 0)
+            leap_wy_state<true><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, state, o, count, heads, keys);
+        else
+            leap_wy_state<false><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, state, o, count, heads, keys);
+        first += count;
+    }
+    leap_gdn_out_kernel<<<rows * heads, kHeadDim, 0, st>>>(out, z, o_norm, eps);
+    check_hip(hipGetLastError(), "leap_gdn_prefill_fp32");
+}
+
+std::size_t leap_gdn_prefill_workspace_bytes(int heads) {
+    return std::size_t(heads) * kWyChunks * sizeof(WyChunk);
+}
+
+void leap_gdn_prefill(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                      float* compact, const float* z, const float* o_norm, float* out,
+                      int heads, int keys, int rows, float eps, void* stream, const Config& cfg) {
+    if (rows <= 0) return;
+    float* state = leap_gdn_fp32_scratch_acquire(heads, kHeadDim, stream);
+    leap_gdn_materialize(compact, state, heads, kHeadDim, stream);
+    leap_gdn_prefill_fp32(qkv, alpha, beta, dt, a, state, z, o_norm, out, heads, keys, rows, eps,
+                         stream, state + std::size_t(heads) * kFp32HeadFloats);
+    leap_gdn_upgrade_from_fp32(state, compact, heads, kHeadDim, cfg, stream);
+    leap_gdn_fp32_scratch_release(stream);
 }
 
 void leap_gdn_d2h_async(void* dst_host, const void* src_dev, std::size_t bytes, void* stream) {

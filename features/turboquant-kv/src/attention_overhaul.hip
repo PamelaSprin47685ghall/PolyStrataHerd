@@ -11,6 +11,7 @@
 //   attend_seqs_turbo3      the same path for every sequence of a batched step.
 
 #include "attention_gpu.hpp"
+#include "bfla_prefill.hpp"
 #include "turbo3_gpu.hpp"
 
 #include <hip/hip_fp16.h>
@@ -29,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <stdexcept>
 
 namespace herd::turbo3 {
 namespace {
@@ -97,6 +99,7 @@ constexpr int kHeadsPerKvMax = 8;  // the group width the merged value kernel se
 // sequences needs 2 MiB of a 64 MiB scratch. Without the ceiling the record demand
 // grew as 8 * keys and a 262144-key decode asked for more scratch than exists.
 constexpr int kMaxSplits = 64;
+constexpr int kSkinnySplits = 256;
 // Keys a fused block scores into shared memory before its value pass.  A window costs
 // 8 KiB of scores beside the 8 KiB of queries, so two blocks still fit a workgroup's
 // 64 KiB, and every exponential of the window spreads over a warp a head instead of
@@ -209,22 +212,69 @@ __device__ int ov_key_bound(const int* rows, int n, int64_t bound) {
     return lo;
 }
 
-// A block's scores [group][n][ld] become its unnormalized weights; top, sum and
-// shrink carry the running maximum, the sum accumulated so far, and the factor
-// the earlier values shrink by. One thread per (group, token, head) keeps each
-// recurrence in its original order.
+// Score the packed device plan for the Q8 K layout.
+__global__ void ov_score_mapped_q8(const int8_t* codes, const uint16_t* scales,
+                                    const float* q, float* scores, const int* rows,
+                                    const int* count, int packed_base, int m, int ld,
+                                    int cols, int kv_heads, float scale) {
+    const int g = blockIdx.z, c = blockIdx.y, lane = threadIdx.x & 31;
+    const int j = blockIdx.x * 8 + threadIdx.x / 32;
+    if (j >= m || j >= *count - packed_base) return;
+    const size_t head = size_t(rows[j]) * kv_heads + g;
+    const float* query = q + (size_t(g) * cols + c) * 256;
+    float dot = 0.f;
+    for (int d = lane; d < 256; d += 32) {
+        const float k = float(codes[head * 256 + d]) * __half2float(__ushort_as_half(scales[head * 8 + d / 32]));
+        dot = fmaf(k, query[d], dot);
+    }
+    for (int d = 16; d; d >>= 1) dot += __shfl_xor(dot, d, 32);
+    if (lane == 0) scores[(size_t(g) * cols + c) * ld + j] = dot * scale;
+}
+
+// Each score row becomes unnormalized weights in the online softmax recurrence.
 __global__ void ov_softmax_block_f32(float* weight, int n_keys, int ld,
                                      int64_t row0, int64_t pos, int first, int window, int tokens,
                                      int per, int64_t last, float* top, float* sum, float* shrink,
-                                     bool fresh, const int* rows) {
+                                     bool fresh, const int* rows, const int* count = nullptr,
+                                     int packed_base = 0, bool pad = false, __half* half_weight = nullptr,
+                                     const int* group_blocks = nullptr) {
+    const int capacity = n_keys;
+    if (count) {
+        n_keys = max(0, min(n_keys, *count - packed_base));
+        if (pad) {
+            float* dst = weight + size_t(blockIdx.x) * ld;
+            for (int i = n_keys + threadIdx.x; i < capacity; i += blockDim.x) dst[i] = 0.f;
+        }
+        if (n_keys <= 0) {
+            if (threadIdx.x == 0) shrink[blockIdx.x] = 1.f;
+            return;
+        }
+    }
     __shared__ float part[8];
     const int tid = threadIdx.x;
     const int tok = first + (blockIdx.x % (tokens * per)) / per;
     int64_t lo, end;
     ov_rows(pos, tok, window, last, &lo, &end);
     const int j0 = rows ? ov_key_bound(rows, n_keys, lo) : (lo > row0 ? int(lo - row0) : 0);
-    const int j1 = rows ? ov_key_bound(rows, n_keys, end + 1) :
-        (end - row0 + 1 < n_keys ? int(end - row0 + 1) : n_keys);
+    int j1 = rows ? ov_key_bound(rows, n_keys, end + 1) : int(min<int64_t>(n_keys, end - row0 + 1));
+    if (group_blocks) {
+        // A shared sorted support has a single causal cutoff. Earlier key
+        // chunks can skip the search entirely if their last row is visible.
+        constexpr int B = bfla::kBlockSize;
+        const int last = packed_base + n_keys - 1;
+        if (group_blocks[last / B] * B + last % B <= end) j1 = n_keys;
+        else {
+            int l = packed_base / B, r = last / B + 1;
+            const int key_block = int(end / B);
+            while (l < r) {
+                const int mid = l + (r - l) / 2;
+                if (group_blocks[mid] < key_block) l = mid + 1;
+                else r = mid;
+            }
+            const int tail = l <= last / B && group_blocks[l] == key_block ? int(end % B) + 1 : 0;
+            j1 = max(0, l * B + tail - packed_base);
+        }
+    }
     float* w = weight + size_t(blockIdx.x) * ld;
     float mx = -INFINITY;
     for (int j = j0 + tid; j < j1; j += blockDim.x) mx = fmaxf(mx, w[j]);
@@ -244,7 +294,8 @@ __global__ void ov_softmax_block_f32(float* weight, int n_keys, int ld,
     float s = 0.0f;
     for (int j = tid; j < n_keys; j += blockDim.x) {
         const float e = (j >= j0 && j < j1) ? (w[j] == -INFINITY ? 0.0f : expf(w[j] - now)) : 0.0f;
-        w[j] = e;
+        if (half_weight) half_weight[size_t(blockIdx.x) * ld + j] = __float2half_rn(e);
+        else w[j] = e;
         s += e;
     }
     for (int off = 16; off; off >>= 1) s += __shfl_xor(s, off, 32);
@@ -265,6 +316,57 @@ __global__ void ov_scale(float* out, const float* factor, int dim) {
     const float f = factor[blockIdx.y];
     if (f == 1.0f) return;
     out[size_t(blockIdx.y) * dim + i] *= f;
+}
+
+__global__ void ov_to_half(const float* src, __half* dst, int elements) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < elements) dst[i] = __float2half_rn(src[i]);
+}
+
+// Four registers per lane cover the last two stages of each 128-point WHT.
+__device__ __forceinline__ void ov_wht128_wave(float (&x)[4], int lane) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float b = __shfl_xor(x[j], off, 32);
+            x[j] = (lane & off) ? b - x[j] : x[j] + b;
+        }
+    }
+    const float a = x[0] + x[1], b = x[0] - x[1];
+    const float c = x[2] + x[3], d = x[2] - x[3];
+    x[0] = a + c; x[1] = b + d; x[2] = a - c; x[3] = b - d;
+}
+
+template<bool Output>
+__global__ void ov_saw_half_columns(const float* input, __half* grouped, float* output,
+                                    const float* sums, int heads, int per, int cols, int first) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int col = tid >> 6, lane = tid & 31, group = (tid >> 5) & 1;
+    const int g = col / cols;
+    if (g * per >= heads) return;
+    const int h = col % cols;
+    const size_t token_offset = (size_t(first + h / per) * heads + g * per + h % per) * 256;
+    const size_t col_offset = size_t(col) * 256;
+    const int base = group * 128 + lane;
+    const size_t src = (Output ? col_offset : token_offset) + base;
+    float x[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        x[j] = ov_signed(input[src + j * 32], Output ? ov_sign2 : ov_sign1, lane + j * 32);
+    ov_wht128_wave(x, lane);
+    if constexpr (Output) {
+        const float total = sums[col];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            output[token_offset + base + j * 32] = total > 0.f ?
+                ov_signed(x[j] * kUnit, ov_sign1, lane + j * 32) / total : 0.f;
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            grouped[col_offset + base + j * 32] = __float2half_rn(
+                ov_signed(x[j] * kUnit, ov_sign2, lane + j * 32));
+    }
 }
 
 // One block per (grouped column): that column's head has dim values, and the
@@ -688,6 +790,368 @@ __global__ void __launch_bounds__(256, 2)
     }
 }
 
+__device__ __forceinline__ int ov_saw_dot8(unsigned a, unsigned b, int c) {
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+    int result;
+    asm("v_dot8_i32_i4 %0, %1, %2, %3" : "=v"(result) : "v"(a), "v"(b), "v"(c));
+    return result;
+#else
+#pragma unroll
+    for (int d = 0; d < 8; ++d)
+        c += ov_s4_unpack_nib(a >> (4 * d)) * ov_s4_unpack_nib(b >> (4 * d));
+    return c;
+#endif
+}
+
+// Four waves own one GQA group and a disjoint key range. For long splits,
+// four lanes per head hold the signed radix-16 query planes in registers.
+// Dot8 consumes the original signed K nibbles directly; the score loop uses
+// independent even/odd dot chains, then each wave normalizes two heads.
+template<bool Exact>
+__global__ void __launch_bounds__(128, 5) ov_saw_skinny(
+    const float* __restrict__ query, const uint8_t* __restrict__ kc,
+    const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
+    const uint16_t* __restrict__ vs, float* __restrict__ rec, int kv_heads,
+    int64_t pos, const long long* __restrict__ at, int room, int delta,
+    float scale, int splits, int stride) {
+    constexpr int Tile = 32;
+    __shared__ float weights[Tile][9], shrink[8];
+    __shared__ float4 prob[Exact ? 1 : Tile][2];
+    using Operand = std::conditional_t<Exact, float4, uint4>;
+    __shared__ Operand q[8][Exact ? 8 : 4][8];
+    __shared__ float q_step[8];
+    alignas(16) __shared__ uint4 values[Tile][8];
+    __shared__ float value_scale[Tile][2];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int kh = blockIdx.x, split = blockIdx.y;
+    const int n = int(ov_visible(at ? *at : pos, delta, room));
+    const int tiles = (n - 1) / Tile + 1;
+    const int begin = int(int64_t(tiles) * split / splits) * Tile;
+    const int end = min(n, int(int64_t(tiles) * (split + 1) / splits) * Tile);
+    if constexpr (Exact) {
+        for (int i = tid; i < 8 * 64; i += 128)
+            q[i >> 6][i & 7][(i >> 3) & 7] = reinterpret_cast<const float4*>(query)[kh * 512 + i];
+    } else for (int h = wave; h < 8; h += 4) {
+        const auto* src = reinterpret_cast<const float4*>(query) + (kh * 8 + h) * 64 + lane * 2;
+        const float4 q0 = src[0], q1 = src[1];
+        float amax = fmaxf(fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w))),
+                           fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w))));
+#pragma unroll
+        for (int off = 16; off; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        // Four balanced radix-16 digits span [-34952, 30583]. Leave
+        // headroom on the positive side so recentering cannot wrap the MSB.
+        const float step = amax * (1.f / 30464.f);
+        const float inv = step > 0.f ? 1.f / step : 0.f;
+        if (!lane) q_step[h] = step * scale;
+        const float x[8]{q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        uint4 packed{};
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            int z = isfinite(x[d]) ? int(rintf(x[d] * inv)) : 0;
+            packed.x |= (unsigned(z) & 15u) << (4 * d);
+            z = (z + 8) >> 4;
+            packed.y |= (unsigned(z) & 15u) << (4 * d);
+            z = (z + 8) >> 4;
+            packed.z |= (unsigned(z) & 15u) << (4 * d);
+            z = (z + 8) >> 4;
+            packed.w |= (unsigned(z) & 15u) << (4 * d);
+        }
+        q[h][lane & 3][lane >> 2] = packed;
+    }
+    __syncthreads();
+    uint4 resident[Exact ? 1 : 8];
+    float q_factor;
+    if constexpr (!Exact) {
+        const int h = lane >> 2, d = lane & 3;
+        q_factor = q_step[h];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            resident[j] = q[h][j & 3][2 * d + (j >> 2)];
+    }
+    float acc[8][2]{};
+    float top[2]{-INFINITY, -INFINITY}, sum[2]{};
+    for (int base = begin; base < end; base += Tile) {
+        const int count = min(Tile, end - base);
+        const int sub = tid & 7;
+        const int i0 = tid >> 3;
+        if constexpr (!Exact) {
+            const size_t row0 = size_t(base + i0) * kv_heads + kh;
+            const size_t row1 = row0 + 16 * kv_heads;
+            const auto* key = reinterpret_cast<const uint4*>(kc);
+            const auto* value = reinterpret_cast<const uint4*>(vc);
+            if (i0 < count) {
+                const bool pair = i0 + 16 < count;
+                const uint4 v0 = value[row0 * 8 + sub];
+                const uint4 v1 = pair ? value[row1 * 8 + sub] : uint4{};
+                values[i0][sub] = v0;
+                if (pair) values[i0 + 16][sub] = v1;
+            }
+            const int d = lane & 3, h = lane >> 2;
+            for (int i = wave; i < count; i += 4) {
+                const size_t row = size_t(base + i) * kv_heads + kh;
+                const uint4 k0 = key[row * 8 + 2 * d], k1 = key[row * 8 + 2 * d + 1];
+                const float norm = __half2float(__ushort_as_half(ks[row * 2 + (d >> 1)]));
+                const unsigned k[8]{k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
+                int a[4]{}, b[4]{};
+#pragma unroll
+                for (int j = 0; j < 8; j += 2) {
+                    const uint4 x = resident[j], y = resident[j + 1];
+                    const unsigned q0[4]{x.x, x.y, x.z, x.w}, q1[4]{y.x, y.y, y.z, y.w};
+#pragma unroll
+                    for (int dig = 0; dig < 4; ++dig) {
+                        a[dig] = ov_saw_dot8(k[j], q0[dig], a[dig]);
+                        b[dig] = ov_saw_dot8(k[j + 1], q1[dig], b[dig]);
+                    }
+                }
+                const int z = a[0] + b[0] + 16 * (a[1] + b[1]) +
+                    256 * (a[2] + b[2]) + 4096 * (a[3] + b[3]);
+                float dot = float(z) * norm;
+                dot += __shfl_xor(dot, 2, 4);
+                dot += __shfl_xor(dot, 1, 4);
+                if (d == 0) weights[i][h] = dot * q_factor;
+            }
+        } else for (int i = i0; i < count; i += 16) {
+            const size_t row = size_t(base + i) * kv_heads + kh;
+            const uint4 x = reinterpret_cast<const uint4*>(kc)[row * 8 + sub];
+            const float norm = __half2float(__ushort_as_half(ks[row * 2 + (sub >> 2)]));
+#pragma unroll 1
+            for (int h = 0; h < 8; ++h) {
+                float a = 0.f, b = 0.f, c = 0.f, d = 0.f;
+#pragma unroll 1
+                for (int j = 0; j < 4; ++j) {
+                    unsigned word = j < 2 ? (j == 0 ? x.x : x.y) : (j == 2 ? x.z : x.w);
+#pragma unroll
+                    for (int p = 0; p < 2; ++p, word >>= 16) {
+                        const float4 v = q[h][2 * j + p][sub];
+                        a = fmaf(float(ov_s4_unpack_nib(word)), v.x, a);
+                        b = fmaf(float(ov_s4_unpack_nib(word >> 4)), v.y, b);
+                        c = fmaf(float(ov_s4_unpack_nib(word >> 8)), v.z, c);
+                        d = fmaf(float(ov_s4_unpack_nib(word >> 12)), v.w, d);
+                    }
+                }
+                float dot = ((a + b) + (c + d)) * norm;
+#pragma unroll
+                for (int off = 4; off; off >>= 1) dot += __shfl_xor(dot, off, 8);
+                if (sub == h) weights[i][h] = dot * scale;
+            }
+        }
+        if constexpr (Exact) for (int i = i0; i < count; i += 16) {
+            const size_t row = size_t(base + i) * kv_heads + kh;
+            values[i][sub] = reinterpret_cast<const uint4*>(vc)[row * 8 + sub];
+        }
+        if (tid < count) {
+            const auto* v = vs + (size_t(base + tid) * kv_heads + kh) * 2;
+            value_scale[tid][0] = __half2float(__ushort_as_half(v[0]));
+            value_scale[tid][1] = __half2float(__ushort_as_half(v[1]));
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int h = 2 * wave + j;
+            const float dot = lane < count ? weights[lane][h] : -INFINITY;
+            float peak = fmaxf(top[j], dot);
+#pragma unroll
+            for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+            const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
+            float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+            if constexpr (Exact) weights[lane][h] = z;
+            else reinterpret_cast<float*>(&prob[lane][0])[h] = z;
+#pragma unroll
+            for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
+            sum[j] = fmaf(sum[j], factor, z);
+            top[j] = peak;
+            if (lane == 0) shrink[h] = factor;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            acc[h][0] *= shrink[h];
+            acc[h][1] *= shrink[h];
+        }
+        for (int j = 0; j < count; ++j) {
+            const unsigned word = reinterpret_cast<const uint32_t*>(values[j])[tid >> 2];
+            const unsigned byte = word >> ((tid & 3) * 8);
+            const float norm = value_scale[j][tid >> 6];
+            const float lo = float(ov_s4_unpack_nib(byte)) * norm;
+            const float hi = float(ov_s4_unpack_nib(byte >> 4)) * norm;
+            if constexpr (Exact) {
+#pragma unroll
+                for (int h = 0; h < 8; ++h) {
+                    const float w = weights[j][h];
+                    acc[h][0] = fmaf(w, lo, acc[h][0]);
+                    acc[h][1] = fmaf(w, hi, acc[h][1]);
+                }
+            } else {
+#pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    const float4 v = prob[j][g];
+                    const float w[4]{v.x, v.y, v.z, v.w};
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        acc[4 * g + h][0] = fmaf(w[h], lo, acc[4 * g + h][0]);
+                        acc[4 * g + h][1] = fmaf(w[h], hi, acc[4 * g + h][1]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    float* dst = rec + size_t(kh * 8) * stride + split * kRecord;
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float* hdr = dst + (wave * 2 + j) * stride;
+            hdr[0] = top[j];
+            hdr[1] = sum[j];
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 8; ++h)
+        reinterpret_cast<float2*>(dst + h * stride + 2)[tid] = make_float2(acc[h][0], acc[h][1]);
+}
+
+// A workgroup shares each packed KV load across the eight heads and up to four
+// adjacent query tokens. Keep the 4-bit data packed in LDS; a wave evaluates
+// four queries over 32 keys, and each value lane accumulates four channels.
+template<int Tokens>
+__global__ void __launch_bounds__(256, 2) ov_saw_split(
+    const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
+    const uint16_t* vs, float* rec, int heads, int kv_heads, int64_t pos,
+    const long long* at, int room, int tokens, int first, int total, bool whole,
+    float scale, int splits, int stride) {
+    constexpr int Q = Tokens * 8, Groups = Q / 4, Tile = 256 / Groups;
+    constexpr int Shares = 4 / Tokens;
+    alignas(16) __shared__ float q[256][Q];
+    __shared__ uint32_t codes[Tile][33];
+    __shared__ float scales[Tile][2], scores[Q][Tile + 1], weights[Tile][Q], shrink[Q];
+    __shared__ float reduce[(Shares - 1) * Q * 256 + 1];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int kh = blockIdx.x, split = blockIdx.y, head0 = kh * 8;
+    const int64_t p = at ? *at : pos;
+    const int delta = whole ? total : first + tokens;
+    const int64_t n = ov_visible(p, delta, room);
+    const int64_t span = (n + splits - 1) / splits;
+    const int64_t begin = split * span, end = min(n, begin + span);
+    for (int i = tid; i < Q * 256; i += 256) {
+        const int t = i / 2048, h = (i >> 8) & 7, d = i & 255;
+        q[d][t * 8 + h] = t < tokens ? query[(size_t(first + t) * heads + head0 + h) * 256 + d] : 0.f;
+    }
+    __syncthreads();
+    const int dg = tid & 63, tg = (tid >> 6) % Tokens, share = (tid >> 6) / Tokens;
+    float acc[8][4]{};
+    float mx[Tokens], sum[Tokens]{};
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) mx[t] = -INFINITY;
+    auto stage = [&](const uint8_t* c, const uint16_t* s, int64_t start, int count) {
+        for (int i = tid; i < count * 8; i += 256) {
+            const int r = i >> 3, j = i & 7;
+            const uint4 x = reinterpret_cast<const uint4*>(c)[(size_t(start + r) * kv_heads + kh) * 8 + j];
+            auto* dst = codes[r] + 4 * j;
+            dst[0] = x.x; dst[1] = x.y; dst[2] = x.z; dst[3] = x.w;
+        }
+        for (int i = tid; i < count; i += 256) {
+            const auto* src = s + (size_t(start + i) * kv_heads + kh) * 2;
+            scales[i][0] = __half2float(__ushort_as_half(src[0]));
+            scales[i][1] = __half2float(__ushort_as_half(src[1]));
+        }
+    };
+    const int token = w % Groups >> 1;
+    const int64_t visible = ov_visible(p, whole ? total : first + token + 1, room);
+    for (int64_t base = begin; base < end; base += Tile) {
+        const int count = int(min(int64_t(Tile), end - base));
+        stage(kc, ks, base, count);
+        __syncthreads();
+        const int r = (w / Groups) * 32 + lane, group = w % Groups;
+        float dot[4]{};
+        if (r < count) {
+            for (int half = 0; half < 2; ++half) {
+                float partial[4]{};
+                for (int j = 0; j < 16; ++j) {
+                    const uint32_t x = codes[r][half * 16 + j];
+#pragma unroll
+                    for (int d = 0; d < 8; ++d) {
+                        const float k = float(ov_s4_unpack_nib(x >> (4 * d)));
+                        const float4 v = *reinterpret_cast<const float4*>(&q[half * 128 + j * 8 + d][group * 4]);
+                        partial[0] = fmaf(k, v.x, partial[0]); partial[1] = fmaf(k, v.y, partial[1]);
+                        partial[2] = fmaf(k, v.z, partial[2]); partial[3] = fmaf(k, v.w, partial[3]);
+                    }
+                }
+#pragma unroll
+                for (int h = 0; h < 4; ++h) dot[h] = fmaf(partial[h], scales[r][half], dot[h]);
+            }
+        }
+        const bool valid = token < tokens && r < count && base + r < visible;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) scores[group * 4 + h][r] = valid ? dot[h] * scale : -INFINITY;
+        __syncthreads();
+        stage(vc, vs, base, count);
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const int h = t * 8 + w;
+            float peak = mx[t];
+            for (int j = lane; j < count; j += 32) peak = fmaxf(peak, scores[h][j]);
+            for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 32));
+            const float f = peak == -INFINITY ? 1.f : expf(mx[t] - peak);
+            float z = 0.f;
+            for (int j = lane; j < count; j += 32) {
+                const float v = peak == -INFINITY ? 0.f : expf(scores[h][j] - peak);
+                weights[j][h] = v;
+                z += v;
+            }
+            for (int d = 16; d; d >>= 1) z += __shfl_xor(z, d, 32);
+            sum[t] = fmaf(sum[t], f, z);
+            mx[t] = peak;
+            if (lane == 0) shrink[h] = f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 8; ++h)
+#pragma unroll
+            for (int d = 0; d < 4; ++d) acc[h][d] *= shrink[tg * 8 + h];
+        for (int j = share; j < count; j += Shares) {
+            const uint32_t packed = codes[j][dg >> 1] >> ((dg & 1) * 16);
+            const float s = scales[j][dg >> 5];
+            float v[4];
+#pragma unroll
+            for (int d = 0; d < 4; ++d) v[d] = float(ov_s4_unpack_nib(packed >> (4 * d))) * s;
+#pragma unroll
+            for (int h = 0; h < 8; ++h)
+#pragma unroll
+                for (int d = 0; d < 4; ++d) acc[h][d] = fmaf(weights[j][tg * 8 + h], v[d], acc[h][d]);
+        }
+        __syncthreads();
+    }
+    if constexpr (Shares > 1) {
+        if (share) {
+#pragma unroll
+            for (int h = 0; h < 8; ++h)
+#pragma unroll
+                for (int d = 0; d < 4; ++d)
+                    reduce[((share - 1) * Q + tg * 8 + h) * 256 + 4 * dg + d] = acc[h][d];
+        }
+        __syncthreads();
+    }
+    if (share == 0 && tg < tokens) {
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            float* dst = rec + (size_t(tg) * heads + head0 + h) * stride + split * kRecord + 2 + 4 * dg;
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                float x = acc[h][d];
+#pragma unroll
+                for (int s = 1; s < Shares; ++s) x += reduce[((s - 1) * Q + tg * 8 + h) * 256 + 4 * dg + d];
+                dst[d] = x;
+            }
+        }
+    }
+    if (lane == 0) {
+        for (int t = 0; t < tokens; ++t) {
+            float* dst = rec + (size_t(t) * heads + head0 + w) * stride + split * kRecord;
+            dst[0] = mx[t]; dst[1] = sum[t];
+        }
+    }
+}
+
 // ---- decode ------------------------------------------------------------------
 
 // A split's record is its maximum, its exponential sum and 256 rotated value sums.
@@ -869,6 +1333,58 @@ __device__ void ov_merge_core(const float* records, float* out, int splits, bool
     out[tid] = ov_signed(rotated[tid] * inv, ov_sign1, tid & 127);
 }
 
+// Normalize split weights once. Each worker pair merges a disjoint split
+// stripe, then the first pair performs one inverse transform per H128 group.
+template<int Parts>
+__global__ void ov_saw_skinny_merge(const float* rec, float* out, int stride, int splits) {
+    __shared__ float factors[kSkinnySplits];
+    __shared__ float denom, partial[(Parts - 1) * 256 + 1];
+    const int tid = threadIdx.x, lane = tid & 31, group = (tid >> 5) & 1, part = tid >> 6;
+    const float* base = rec + size_t(blockIdx.x) * stride;
+    if (tid < 32) {
+        float m = -INFINITY;
+        for (int s = lane; s < splits; s += 32) m = fmaxf(m, base[s * kRecord]);
+        for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 32));
+        float total = 0.f;
+        for (int s = lane; s < splits; s += 32) {
+            const float* r = base + s * kRecord;
+            const float f = r[1] > 0.f ? expf(r[0] - m) : 0.f;
+            factors[s] = f;
+            total = fmaf(f, r[1], total);
+        }
+        for (int off = 16; off; off >>= 1) total += __shfl_xor(total, off, 32);
+        if (lane == 0) denom = total > 0.f ? kUnit / total : 0.f;
+    }
+    __syncthreads();
+    float acc[4]{};
+#pragma unroll 4
+    for (int s = part; s < splits; s += Parts) {
+        const float f = factors[s];
+        const float* src = base + s * kRecord + 2 + group * 128 + lane;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] = fmaf(f, src[j * 32], acc[j]);
+    }
+    if constexpr (Parts > 1) {
+        if (part)
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                partial[(part - 1) * 256 + group * 128 + j * 32 + lane] = acc[j];
+        __syncthreads();
+        if (part) return;
+#pragma unroll
+        for (int p = 0; p < Parts - 1; ++p)
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                acc[j] += partial[p * 256 + group * 128 + j * 32 + lane];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j] = ov_signed(acc[j], ov_sign2, j * 32 + lane);
+    ov_wht128_wave(acc, lane);
+    float* dst = out + size_t(blockIdx.x) * 256 + group * 128 + lane;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) dst[j * 32] = ov_signed(acc[j] * denom, ov_sign1, j * 32 + lane);
+}
+
 // A split's records for one sequence, at the blocks the merge below reads: the
 // grid carries the split and the kv head, blockIdx.z the token of the call.
 // Two blocks a CU (128 VGPR a thread) so the score stage's per-head queries and the
@@ -962,6 +1478,47 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
     const int cid = int(eff);
     const bool is_saw4 = (eff == KvCodec::kSaw4K4V);
     const bool skip_wht = q8_values;
+    if (is_saw4 && heads == kv_heads * 8 && tokens <= 8) {
+        const int room = at ? max_keys : (max_keys > 0 ? max_keys : int(pos + tokens));
+        const int bound = at ? room : int(pos + tokens);
+        const int max_batch = std::min({4, tokens, score_stride / kRecord});
+        const int splits = std::min({kMaxSplits, (bound - 1) / 128 + 1,
+                                     score_stride / (max_batch * kRecord)});
+        const int stride = splits * kRecord;
+        for (int t = 0; t < tokens; t += max_batch) {
+            const int c = std::min(max_batch, tokens - t);
+            auto launch = [&](auto width) {
+                ov_saw_split<decltype(width)::value><<<dim3(kv_heads, splits), 256, 0, s>>>(
+                    query, reinterpret_cast<const uint8_t*>(k_codes), k_scales, v_blocks,
+                    v_scales, score, heads, kv_heads, pos, at, room, c, first + t, first + tokens,
+                    whole, scale, splits, stride);
+            };
+            if (c == 1) {
+                const int skinny_splits = std::min({kSkinnySplits, (bound - 1) / 64 + 1, score_stride / kRecord});
+                const int rec_stride = skinny_splits * kRecord;
+                const size_t offset = size_t(first + t) * heads * 256;
+                const auto skinny = [&](auto exact) {
+                    ov_saw_skinny<decltype(exact)::value><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
+                        query + offset, reinterpret_cast<const uint8_t*>(k_codes), k_scales,
+                        v_blocks, v_scales, score, kv_heads, pos, at, room,
+                        whole ? first + tokens : first + t + 1, scale, skinny_splits, rec_stride);
+                };
+                // Restored sink-only caches run exact scores; the long-context
+                // path amortizes the packed query transform across keys.
+                if (bound <= 128) skinny(std::true_type{});
+                else skinny(std::false_type{});
+                if (skinny_splits >= 32)
+                    ov_saw_skinny_merge<4><<<heads, 256, 0, s>>>(score, output + offset, rec_stride, skinny_splits);
+                else
+                    ov_saw_skinny_merge<1><<<heads, 64, 0, s>>>(score, output + offset, rec_stride, skinny_splits);
+                continue;
+            }
+            if (c == 2) launch(std::integral_constant<int, 2>{});
+            else launch(std::integral_constant<int, 4>{});
+            ov_merge<<<dim3(heads, c), 256, 0, s>>>(score, output, heads, stride, first + t, splits, false);
+        }
+        return;
+    }
     // A short context takes the launches the fp16 path takes, plus one inverse
     // rotation per output row (Turbo3V, Turbo4K3V, and SAW4K4V v2 all keep V in
     // the 128-pt Rademacher WHT rotated domain).
@@ -1042,9 +1599,9 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                            float* score, size_t score_floats, void* work,
                            size_t work_halves, void* stream, bool k_turbo4,
                            const uint16_t* v_scales, KvCodec codec,
-                           const KeySpan* spans, int num_spans) {
+                           const KeySpan* spans, int num_spans, const bfla::DevicePlan* device_plan,
+                           PrefillHalfGemm half_gemm, const bfla::GroupPlan* group_plan) {
     (void) use_blas;
-    (void) blas;
     const KvCodec eff = ov_effective_codec(codec, k_turbo4);
     const bool is_saw4 = (eff == KvCodec::kSaw4K4V);
     const bool is_turbo4 = (eff == KvCodec::kTurbo4K3V);
@@ -1055,7 +1612,11 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
         rows <= 0 || heads <= 0 || heads > 65535 || kv_heads <= 0 ||
         heads % kv_heads != 0 || dim != 256 ||
         window < 0 || ring < 0 || pos < 0 || pos > INT_MAX - rows ||
-        num_spans < 0 || (num_spans > 0 && (!spans || ring > 0))) {
+        num_spans < 0 || (num_spans > 0 && (!spans || ring > 0)) ||
+        (device_plan && (ring || window || whole || num_spans || rows > bfla::kQueryAlign ||
+                         !device_plan->count || !device_plan->rows || device_plan->row_capacity != pos + rows)) ||
+        (group_plan && (!is_saw4 || !half_gemm || device_plan || ring || window || whole || num_spans ||
+                        rows > bfla::kQueryGroup || !group_plan->blocks || group_plan->keys <= 0))) {
         std::fprintf(stderr, "herd::turbo3::attend_prefill_turbo3: unsupported shape or invalid arguments\n");
         std::abort();
     }
@@ -1069,6 +1630,70 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
     const int per = heads / kv_heads, width = kv_heads * dim;
     const int groups_per_row = width / 128;
     const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    if (is_saw4 && half_gemm && !device_plan && !num_spans && !ring) {
+        // Unlike the legacy qres alias, all three operands share the whole
+        // arena. Only the query/output tiles are fixed cost; K, scores and
+        // weights divide the remaining storage without unused partitions.
+        const int row_limit = std::min({bfla::kQueryGroup, 65535 / heads,
+            int(score_floats / (size_t(heads) * (3 * dim + 16) + width))});
+        if (!row_limit || (group_plan && row_limit < rows))
+            throw std::invalid_argument("SAW4 half prefill scratch too small");
+        for (int first = 0; first < rows;) {
+            const int c = std::min(row_limit, rows - first);
+            const int cols_rows = c * heads, cols = c * per;
+            const size_t query_elements = size_t(cols_rows) * dim;
+            float* og = score;
+            float* top = og + query_elements;
+            float* sum = top + cols_rows;
+            float* shrink = sum + cols_rows;
+            const size_t fixed = (query_elements + 3 * cols_rows + 3) & ~size_t(3);
+            auto* q16 = reinterpret_cast<__half*>(score + fixed);
+            float* scores = score + fixed + query_elements / 2;
+            // K is dead after QK. Reuse its arena for FP16 weights and the
+            // FP32 score arena for V once softmax has read the logits.
+            const bool reuse = width <= 2 * cols_rows;
+            const size_t halves_per_key = 2 * size_t(cols_rows) +
+                (reuse ? std::max(width, cols_rows) : width + cols_rows);
+            const int block = int((2 * (score_floats - fixed - 3) - query_elements) / halves_per_key);
+            const int aligned_block = block >= bfla::kBlockSize ? block & ~(bfla::kBlockSize - 1) :
+                block >= 8 ? block & ~7 : block;
+            const int64_t last = whole ? pos + rows - 1 : -1;
+            const int64_t p0 = pos + first;
+            const int lo = window > 0 && p0 >= window ? int(p0 - window + 1) : 0;
+            const int n = group_plan ? group_plan->keys : int((whole ? last + 1 : p0 + c) - lo);
+            const int* blocks = group_plan ? group_plan->blocks : nullptr;
+            const int wave_blocks = (cols_rows + 3) / 4;
+            ov_saw_half_columns<false><<<wave_blocks, 256, 0, s>>>(
+                query, q16, nullptr, nullptr, heads, per, cols, first);
+            for (int k0 = 0; k0 < n;) {
+                // Align the leading dimension for FP16 weight and KV vectors.
+                const int m = std::min(aligned_block, n - k0);
+                const size_t score_cells = (size_t(m) * cols_rows + 3) & ~size_t(3);
+                auto* kv16 = reinterpret_cast<__half*>(scores + score_cells);
+                auto* weights16 = reuse ? kv16 : kv16 + size_t(m) * width;
+                auto* v16 = reuse ? reinterpret_cast<__half*>(scores) : kv16;
+                const int key0 = lo + k0;
+                saw4_prefill_detail::launch_half_gather<true>(reinterpret_cast<const uint8_t*>(k_codes),
+                    k_scales, blocks, kv16, kv_heads, m, s, key0, blocks != nullptr);
+                half_gemm(blas, true, m, cols, dim, scale, kv16, dim, int64_t(m) * dim,
+                    q16, dim, int64_t(cols) * dim, 0.f, scores, m, int64_t(cols) * m, kv_heads);
+                ov_softmax_block_f32<<<cols_rows, 128, 0, s>>>(scores, m, m, key0, pos,
+                    first, window, c, per, last, top, sum, shrink, k0 == 0, nullptr, nullptr,
+                    k0, false, weights16, blocks);
+                if (k0) ov_scale<<<dim3(1, cols_rows), 256, 0, s>>>(og, shrink, dim);
+                saw4_prefill_detail::launch_half_gather<true>(v_blocks, v_scales, blocks, v16,
+                    kv_heads, m, s, key0, blocks != nullptr);
+                half_gemm(blas, false, dim, cols, m, 1.f, v16, dim, int64_t(m) * dim,
+                    weights16, m, int64_t(cols) * m, k0 ? 1.f : 0.f, og, dim, int64_t(cols) * dim, kv_heads);
+                k0 += m;
+            }
+            ov_saw_half_columns<true><<<wave_blocks, 256, 0, s>>>(
+                og, nullptr, output, sum, heads, per, cols, first);
+            first += c;
+        }
+        ov_check("attend_prefill_turbo3");
+        return;
+    }
     const size_t qres = std::max<size_t>(size_t(8) << 20, size_t(16) * heads * dim);
     const size_t cells = (score_floats > qres ? score_floats - qres : 0) & ~size_t(3);
     if (cells < size_t(heads) * 4) {
@@ -1081,7 +1706,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
     (void) work_halves;
     const bool map_spans = num_spans > 1 && (is_saw4 || is_turbo4);
     const size_t rows_cap =
-        (qres - (map_spans ? kMapRows : 0)) / (size_t(2) * heads * dim + size_t(3) * heads);
+        (qres - (map_spans ? kMapRows + 3 : 3)) / (size_t(2) * heads * dim + size_t(3) * heads);
     for (int first = 0, c = 0; first < rows; first += c) {
         c = int(std::min({size_t(rows - first), size_t(65535 / heads), cells / (size_t(heads) * 4),
                           std::max<size_t>(16, (size_t(8) << 20) / (size_t(heads) * dim * sizeof(float))),
@@ -1108,14 +1733,46 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
         }
         const int fit = int(std::min(cells / cols_rows, size_t(INT_MAX)));
         const int block = fit >= 16 ? fit & ~15 : fit & ~3;
+        // The planner knows the exact finite support size before launching. In
+        // the non-finite case the same prefix of the identity map goes through
+        // HSS, followed by the device-gated packed remainder. Neither route
+        // requires a device count on the host or multiplies padded keys.
+        const int half_rows = is_saw4 && device_plan && half_gemm ?
+            std::min(n_keys, device_plan->sparse_rows) : 0;
+        const size_t query_elements = cols_rows * dim;
+        const size_t group_end = (cols_rows * (2 * dim + 3) + 3) & ~size_t(3);
+        const size_t free_halves = 2 * (qres - group_end);
+        const int half_block = half_rows > 0 && free_halves > query_elements ?
+            int(std::min<size_t>(block, (free_halves - query_elements) / (width + cols_rows))) : 0;
+        auto* q16 = reinterpret_cast<__half*>(qg32 + group_end);
+        auto* kv16 = half_block ? q16 + query_elements : nullptr;
+        if (half_block)
+            ov_to_half<<<(query_elements + 255) / 256, 256, 0, s>>>(qg32, q16, int(query_elements));
+
+        auto run_half_subblock = [&](int k0, int m) {
+            auto* weights16 = kv16 + size_t(m) * width;
+            const int* mapping = device_plan->rows + k0;
+            const auto* kc = reinterpret_cast<const uint8_t*>(k_codes);
+            saw4_prefill_detail::launch_half_gather(kc, k_scales, mapping, kv16, kv_heads, m, s);
+            half_gemm(blas, true, m, int(cols), dim, scale, kv16, width, dim,
+                q16, dim, cols * dim, 0.f, score, m, cols * m, kv_heads);
+            ov_softmax_block_f32<<<unsigned(cols_rows), 128, 0, s>>>(score, m, m, 0, pos,
+                first, window, c, per, last, top, sum, shrink, k0 == 0, mapping, nullptr, 0, false, weights16);
+            if (k0)
+                ov_scale<<<dim3((dim + 255) / 256, unsigned(cols_rows)), 256, 0, s>>>(og, shrink, dim);
+            saw4_prefill_detail::launch_half_gather(v_blocks, v_scales, mapping, kv16, kv_heads, m, s);
+            half_gemm(blas, false, dim, int(cols), m, 1.f, kv16, width, dim,
+                weights16, m, cols * m, k0 == 0 ? 0.f : 1.f, og, dim, cols * dim, kv_heads);
+        };
 
         auto run_key_subblock = [&](int k0, int m, bool first_iter, const int* mapping = nullptr) {
+            const int* retained = device_plan ? device_plan->count : nullptr;
             const long long row = ring > 0 ? (lo0 + k0) % ring : lo0 + k0;
             const int mp = (m + 3) & ~3;
             if (is_saw4) {
                 launch_gemm_saw4_keys(reinterpret_cast<const uint8_t*>(k_codes), k_scales, qg32,
                                       score, m, int(cols), dim, kv_heads, int(row), dim, mp,
-                                      scale, s, mapping);
+                                      scale, s, mapping, retained, k0, half_block != 0);
             } else if (is_turbo4) {
                 herd::turbo4::prefill_gemm::ArgsKeys4 ah{};
                 ah.blocks = reinterpret_cast<const unsigned char*>(k_codes);
@@ -1136,6 +1793,9 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                 ah.accumulate = 0;
                 ah.rows = mapping;
                 herd::turbo4::prefill_gemm::launch_gemm_turbo4_keys(ah, kv_heads, stream);
+            } else if (retained) {
+                ov_score_mapped_q8<<<dim3((m + 7) / 8, int(cols), kv_heads), 256, 0, s>>>(
+                    k_codes, k_scales, qg32, score, mapping, retained, k0, m, mp, int(cols), kv_heads, scale);
             } else {
                 hip_prefill_gemm::Args as{};
                 as.codes = k_codes;
@@ -1159,12 +1819,12 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
             }
             ov_softmax_block_f32<<<dim3(unsigned(c * heads)), dim3(128), 0, s>>>(
                 score, m, mp, lo0 + k0, pos, first, window, c, per, last,
-                top, sum, shrink, first_iter, mapping);
+                top, sum, shrink, first_iter, mapping, retained, k0, !is_saw4);
             if (!first_iter)
                 ov_scale<<<dim3((dim + 255) / 256, unsigned(c * heads)), dim3(256), 0, s>>>(og, shrink, dim);
             if (is_saw4) {
                 launch_gemm_saw4_values(v_blocks, v_scales, score, og, dim, int(cols), m,
-                                        kv_heads, int(row), mp, dim, first_iter ? 0 : 1, s, mapping);
+                                        kv_heads, int(row), mp, dim, first_iter ? 0 : 1, s, mapping, retained, k0);
             } else {
                 prefill_gemm::ArgsValues av{};
                 av.blocks = v_blocks;
@@ -1191,7 +1851,22 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
         };
 
         bool ran_sparse = false;
-        if (num_spans > 0) {
+        if (device_plan) {
+            int k0 = 0;
+            if (half_block) {
+                for (; k0 < half_rows;) {
+                    const int m = std::min(half_block, half_rows - k0);
+                    run_half_subblock(k0, m);
+                    k0 += m;
+                }
+            }
+            for (; k0 < n_keys;) {
+                const int m = std::min(block, n_keys - k0);
+                run_key_subblock(k0, m, k0 == 0, device_plan->rows + k0);
+                k0 += m;
+            }
+            ran_sparse = true;
+        } else if (num_spans > 0) {
             bool first_iter = true;
             SparseRows map{};
             int mapped = 0;
@@ -1298,7 +1973,8 @@ void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
     for (int r = 0; r < seqs.n && fast; ++r) {
         const Turbo3SeqsRow& row = seqs.row[r];
         if (row.tokens <= 0 || row.keys <= 0) continue;
-        if (row.keys > 4096 || row.score_stride <= 0 || row.at == nullptr) fast = false;
+        if ((row.keys > 4096 && row.codec != KvCodec::kSaw4K4V) ||
+            row.score_stride <= 0 || row.at == nullptr) fast = false;
     }
     if (fast) {
         for (int r = 0; r < seqs.n; ++r) {

@@ -1,5 +1,496 @@
 # PolyStrataHerd · wip 交接
 
+## K-027 engineering gates
+
+91/91 selected gates passed: verifier 18/18, serial CTest 58/58 (0 skipped, 0 failed), Python 8/8 + 4/4, and 3/3 fail-closed/toggle checks. The CTest filter was `^herd\.(turbo3_codec|turbo4_codec|saw4_codec|bfla_prefill|hachi_attention|vmm_kv_plane|turbo3_attention|turbo3_overhaul|leapquant_.*|hachiware_.*|module_loader|seams|registry|orphan_seam)$`; upstream and unbuilt diagnostic tests are excluded, not 248/248. `HERD_MODULES=none` and unset `HERD_TQ_KV` reported zero seams with help exit 2; invalid `HERD_TQ_KV` aborted with exit 134. Upstream porcelain was empty; pre-existing untracked `.kanban/` was not touched. Logs: `/tmp/polystrata_xiyouji_sota_final/{ctest-canonical.log,gates.log,toggles.log,final-integrity.log}`.
+
+## K-027 Wave 3 — final binary quality ledger
+
+Canonical engine MD5 `74ac6b9bb88e823c921af35223af68d7`, SHA-256 `786ef391faabc9d59a21740dc5ec3086c830a5afc3aff170d4e87ace46c2a35b`; logits MD5 `296accc06e8cce01c1d1a5cd5ce69209`, SHA-256 `036c9800dac1ec91598fc1713a6bcb89cbf56062ec0a5f2b9635725151fb2305`. The logits SHA-256 matches K-026 Wave 1 exactly, so its retained 17-sample dual-corpus ledger is valid for this binary. Mean KL ≤0.01, max KL ≤0.1, top-1 ≥0.95; nine of ten comparisons fail, and legacy Leap only passes.
+
+| corpus | arm | mean KL | max KL | top-1 | quality |
+|---|---|---:|---:|---:|---|
+|西游记|saw4_only|0.0364336962|0.155861047|14/17|FAIL|
+|西游记|bfla_saw4|0.061555235|0.473755847|14/17|FAIL|
+|西游记|hachi_saw4|0.0449120899|0.120781761|15/17|FAIL|
+|西游记|leap_only|0.0255489605|0.126597517|15/17|FAIL|
+|西游记|all4|0.0496067646|0.111256824|14/17|FAIL|
+|legacy|saw4_only|0.0472087657|0.415014393|15/17|FAIL|
+|legacy|bfla_saw4|0.320460558|1.43586334|14/17|FAIL|
+|legacy|hachi_saw4|0.0911640336|0.650465|14/17|FAIL|
+|legacy|leap_only|0.00978339714|0.0461487932|17/17|PASS|
+|legacy|all4|0.203613991|0.985570232|14/17|FAIL|
+
+K-026 ablations identified contributions from both K and V; disabling Hachi sealing matched SAW4, while BFLA sparse support contributed substantial legacy error. Signed-linear refinement and Lloyd–Max did not pass the thresholds. Details and matched controls: `/tmp/k026.9IhDzF/README.md`.
+
+### Live RX 6800 showdown
+
+Max-context 32768 / 131072 / 262144 for 16K / 64K / 128K, batch 0, q8_0, VRAM reserve 512 MiB, expert reserve 0; Pure lookup 0/no-draft, Draft lookup 3. GEN128 inclusive. K-022 used GEN64 at 64K, so decode comparisons across those runs differ in duration.
+
+|mode|nominal|arm|prompt|generated|prefill s|TTFT s|decode tok/s|peak MiB|accept/offered|net VMM MiB|
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|pure|16384|none|16353|128|11.6833|11.7005|62.3447|15557.652|0/0|0.000|
+|pure|16384|none_rtrim|16353|128|11.5646|11.5805|62.5886|15557.656|0/0|0.000|
+|pure|16384|saw4_only|16353|128|11.2683|11.2843|71.5284|15382.988|0/0|0.000|
+|pure|16384|bfla_saw4|16353|128|8.8568|8.8736|71.2695|15387.230|0/0|0.000|
+|pure|16384|hachi_saw4|16353|128|11.2140|11.2304|64.5877|15355.680|0/0|18.831|
+|pure|16384|leap_only|16353|128|11.2098|11.2261|63.6689|15467.758|0/0|0.000|
+|pure|16384|all4|16353|128|8.5742|8.5909|66.1396|15276.031|0/0|18.837|
+|pure|65536|none|65527|128|97.1498|97.2073|40.7565|15842.395|0/0|0.000|
+|pure|65536|none_rtrim|65527|128|97.6991|97.7552|39.6297|15842.379|0/0|0.000|
+|pure|65536|saw4_only|65527|128|93.8503|93.9072|66.3350|15569.043|0/0|0.000|
+|pure|65536|bfla_saw4|65527|128|52.7367|52.7977|66.0782|15589.316|0/0|0.000|
+|pure|65536|hachi_saw4|65527|128|94.0769|94.1331|66.5696|15628.754|0/0|40.697|
+|pure|65536|leap_only|65527|128|96.1436|96.2011|42.3925|15850.352|0/0|0.000|
+|pure|65536|all4|65527|128|51.8595|51.9161|67.7141|15557.105|0/0|40.697|
+|pure|131072|none_rtrim|131072|128|330.4805|330.5902|26.8040|15883.496|0/0|0.000|
+|pure|131072|all4|131072|128|144.9269|145.0355|62.9333|15925.113|0/0|163.186|
+|draft|16384|none|16353|128|11.6058|11.6251|60.8857|15557.660|2/12|0.000|
+|draft|16384|none_rtrim|16353|128|11.5401|11.5605|60.3973|15557.656|2/12|0.000|
+|draft|16384|saw4_only|16353|128|11.2667|11.2846|69.0809|15382.980|2/12|0.000|
+|draft|16384|bfla_saw4|16353|128|8.8328|8.8585|69.7282|15387.234|3/11|0.000|
+|draft|16384|hachi_saw4|16353|128|11.2077|11.2299|63.0666|15363.672|2/11|18.834|
+|draft|16384|leap_only|16353|128|11.2027|11.2213|63.4166|15467.770|4/9|0.000|
+|draft|16384|all4|16353|128|8.5949|8.6194|64.2087|15268.047|2/11|18.836|
+|draft|65536|none|65527|128|97.0405|97.1139|35.9389|15842.625|2/13|0.000|
+|draft|65536|none_rtrim|65527|128|97.6679|97.7390|36.4029|15842.617|2/13|0.000|
+|draft|65536|saw4_only|65527|128|93.9547|94.0241|65.7726|15569.055|14/28|0.000|
+|draft|65536|bfla_saw4|65527|128|52.7112|52.7801|63.3946|15589.324|12/35|0.000|
+|draft|65536|hachi_saw4|65527|128|93.9711|94.0416|63.7101|15632.738|4/17|40.697|
+|draft|65536|leap_only|65527|128|96.2250|96.2941|41.8219|15850.355|6/18|0.000|
+|draft|65536|all4|65527|128|51.9059|51.9751|64.2667|15563.121|3/17|40.697|
+
+
+### Live telemetry
+
+
+EB totals cover reported seals; BFLA group keys are sampled trace records, not all plans; drift totals cover reported slices.
+
+|run|EB kept/eligible per seal|BFLA group keys kept/eligible|BFLA drift rows/rows|
+|---|---|---|---|
+|pure-16384-bfla_saw4|—|47777/121185 (16 records)|105/140490 (140 records)|
+|pure-16384-hachi_saw4|80883/161920 (10 records)|—|—|
+|pure-16384-all4|80857/161920 (10 records)|47777/121185 (16 records)|110/140490 (140 records)|
+|pure-65536-bfla_saw4|—|569792/1687296 (54 records)|687/632230 (620 records)|
+|pure-65536-hachi_saw4|326680/653350 (10 records)|—|—|
+|pure-65536-all4|326680/653350 (10 records)|569792/1687296 (54 records)|616/632230 (620 records)|
+|pure-131072-all4|654399/1308800 (10 records)|2101248/6694528 (105 records)|1060/1287680 (1260 records)|
+|draft-16384-bfla_saw4|—|47777/121185 (16 records)|105/140490 (140 records)|
+|draft-16384-hachi_saw4|80871/161920 (10 records)|—|—|
+|draft-16384-all4|80863/161920 (10 records)|47777/121185 (16 records)|110/140490 (140 records)|
+|draft-65536-bfla_saw4|—|569792/1687296 (54 records)|687/632230 (620 records)|
+|draft-65536-hachi_saw4|326680/653350 (10 records)|—|—|
+|draft-65536-all4|326680/653350 (10 records)|569792/1687296 (54 records)|616/632230 (620 records)|
+
+
+### Genuine 128K Pure scaling
+
+The 131,072-token prompt is a contiguous original 《西游记》 prefix (no padding or repetition), token 8-gram uniqueness 0.997314310. With max-context 262144, GEN128, lookup 0/no-draft, `none_rtrim` vs `all4` prefill was 330.4805 vs 144.9269 s, TTFT 330.5902 vs 145.0355 s, and inclusive decode 26.8040 vs 62.9333 tok/s; peak VRAM 15883.496 vs 15925.113 MiB. All4 net VMM savings were 163.186 MiB. Its live seals retained 654399/1308800 EB rows over 10 layers; traced BFLA groups kept 2101248/6694528 keys, with 1060/1287680 drift rows (1260 slices). Full raw evidence: `/tmp/polystrata_xiyouji_sota_final/`.
+
+## Historical K-022 integration (not the current binary)
+
+### K-022: BFLA prefill and HachiWare decode
+
+- BFLA no longer treats a large token-to-token change in the post-RoPE query as a reason to fall back. Each row instead compares its strongest selected and omitted block prototypes. A strong omitted score can still force that row to use dense causal attention. This is a retrieval heuristic, not a bound on omitted probability mass.
+- When HachiWare declines a seal because the VRAM budget is negative, it keeps using dense decode and does not retry or block graph replay until another complete backing allocation can be released. The boundary uses each KV plane's actual allocation and row sizes. A successful seal at that boundary still counts toward end-to-end decode time.
+
+### Pure results at a glance
+
+- **BFLA prefill met both length targets.** At 64K, `bfla_saw4` and `all4` took 57.6631 s and 57.7490 s versus 96.6249 s for `none`. At 16K they took 9.3197 s and 9.2284 s versus 11.3560 s. The largest drift rate across both lengths and modes was 0.0601%.
+- **The universal speed sweep did not pass.** Each module arm beat `none` on Pure decode at both lengths, and `all4` led Pure decode at 64K. It did not lead Pure decode at 16K or prefill at 64K. `leap_only` also trailed `none` on 64K Pure prefill.
+
+### 16K decode: declined attempts vs. successful seal
+
+Removing the retry loop reduced 310 decline messages to 10 for each of the two Hachi arms. It did not remove the seal itself: the 16K Pure boundary interval at row 16,384 took 204.424 ms for `hachi_saw4` and 215.441 ms for `all4`, versus 13.950 ms for `saw4_only`. Both Hachi arms beat `none` in full decode, but neither beats `saw4_only`. Full decode rates include the boundary interval.
+
+## K-022 — RX 6800 《西游记》评书 live results
+
+16K = 16,353 prompt tokens, GEN128; 64K = 65,527 prompt tokens, GEN64. Greedy, `--batch 0`, `--lookup 0 --no-draft` for Pure, `--lookup 3` for Draft. `none_rtrim` is the matched resident-trim control. Decode includes all generated tokens, including any seal at the complete-BO frontier. Raw logs, timestamps, output IDs, and decoded text: `/tmp/polystrata_xiyouji_final/`.
+
+```text
+6dfe3933b57521c9e324d8301959b225  build/wip-sage/upstream/strata-poly
+49f4363f72de3f8b18d6160a666454d1  build/wip-sage/features/turboquant-kv/herd-sage-logits
+```
+
+### pure 16384 (GEN 128) — K-022 binary `6dfe3933b57521c9e324d8301959b225`
+
+|arm|prompt|gen/limit|finish|prefill s|decode ms|decode tok/s|ms/tok|vs none|vs none_rtrim|accepted/offered|acceptance|READY MiB|peak MiB|punched MiB|net MiB|
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+|none|16353|128/128|length|11.3560|2047.5|62.51526252|15.99609375|1.000000|0.998730|0/0|N/A|15536.223|15557.668|0.000|0.000|
+|none_rtrim|16353|128/128|length|11.3590|2044.9|62.59474791|15.97578125|1.001271|1.000000|0/0|N/A|15536.211|15557.660|0.000|0.000|
+|saw4_only|16353|128/128|length|11.2101|1817.0|70.44578976|14.19531250|1.126857|1.125427|0/0|N/A|15361.469|15382.961|0.000|0.000|
+|bfla_saw4|16353|128/128|length|9.3197|1811.6|70.65577390|14.15312500|1.130216|1.128781|0/0|N/A|15361.461|15387.211|0.000|0.000|
+|hachi_saw4|16353|128/128|length|11.1972|2005.2|63.83403152|15.66562500|1.021095|1.019799|0/0|N/A|15201.152|15355.617|80.000|18.811|
+|leap_only|16353|128/128|length|11.3332|2014.8|63.52987890|15.74062500|1.016230|1.014939|0/0|N/A|15440.168|15467.746|0.000|0.000|
+|all4|16353|128/128|length|9.2284|1994.0|64.19257773|15.57812500|1.026830|1.025527|0/0|N/A|15105.105|15269.957|80.000|18.811|
+
+|arm|prefill s base→new (Δ, ×)|decode tok/s base→new (×)|READY MiB base→new|peak MiB base→new|net MiB base→new|acceptance base→new|
+|:--|:--|:--|:--|:--|:--|:--|
+|none|11.3528 → 11.3560 (+0.0032 s, 1.0003×)|62.342 → 62.515 (1.0028×)|15536.211 → 15536.223|15557.656 → 15557.668|0.000 → 0.000|—|
+|none_rtrim|11.3575 → 11.3590 (+0.0015 s, 1.0001×)|62.479 → 62.595 (1.0019×)|15536.215 → 15536.211|15557.660 → 15557.660|0.000 → 0.000|—|
+|saw4_only|11.1860 → 11.2101 (+0.0241 s, 1.0022×)|70.578 → 70.446 (0.9981×)|15361.484 → 15361.469|15382.977 → 15382.961|0.000 → 0.000|—|
+|bfla_saw4|12.0681 → 9.3197 (-2.7484 s, 0.7723×)|70.446 → 70.656 (1.0030×)|15361.457 → 15361.461|15387.195 → 15387.211|0.000 → 0.000|—|
+|hachi_saw4|11.1915 → 11.1972 (+0.0057 s, 1.0005×)|64.215 → 63.834 (0.9941×)|15201.152 → 15201.152|15357.609 → 15355.617|18.811 → 18.811|—|
+|leap_only|11.2984 → 11.3332 (+0.0348 s, 1.0031×)|63.644 → 63.530 (0.9982×)|15440.172 → 15440.168|15467.750 → 15467.746|0.000 → 0.000|—|
+|all4|12.0177 → 9.2284 (-2.7893 s, 0.7679×)|65.316 → 64.193 (0.9828×)|15105.109 → 15105.105|15271.957 → 15269.957|18.811 → 18.811|—|
+
+Exact matching prefix tokens vs same-mode `none`: {"none": 128, "none_rtrim": 128, "saw4_only": 8, "bfla_saw4": 2, "hachi_saw4": 8, "leap_only": 8, "all4": 2}
+
+行者道：“师父，前面就是火焰山。过了此山，就是牛魔王的界下。这山乃我老孙当年大闹天宫时，一脚踢翻了太上老君的八卦炉，落下几
+
+行者道：“师父，前面就是火焰山。过了此山，就是牛魔王的界下。这山乃我老孙当年大闹天宫时，一脚踢翻了太上老君的八卦炉，落下几
+
+三藏勒住丝缰，用手搭凉篷，往前方一指道：“徒弟们，你看前面那山，云雾蒸腾，红光隐隐，莫不是火焰山到了？”
+
+行者闻言，跳上云端，定睛观看，果然见那山脚下红云滚滚，热气蒸人。他按落云头，对师父道：“师父，正是火焰山。这山乃是当年
+
+这一去，不觉过了几时。正是那三伏炎蒸，三秋肃杀交替的时节。那天气真个是：赤日炎炎似火烧，野田禾稻半枯焦。行人肚里空焦燥，行者牵马过荒郊。
+
+这一日，师徒们正行处，只觉那热气烘烘，蒸人
+
+却说那唐僧在马上，只觉汗流浃背，把缰绳勒得紧紧的，回头叫道：“徒弟们，这天气如何？怎的这般炎热？”
+
+行者道：“师父，前面就是火焰山了。这地方热得紧，就是铁打的汉子，也受不住这火气。”
+
+八戒听了，把钉耙往肩上一扛，嘟囔道：“师父
+
+三藏勒住丝缰，下得马来，用手搭凉篷，往四下里张望。但见那：
+赤日炎炎似火烧，野田禾稻半枯焦。
+行人肚内空焦燥，村舍炊烟断复遥。
+
+三藏道：“徒弟们，前面那山，好生火热，不知是何方境界？”行者道：“师父
+
+这一日，行经一处，只觉那热气烘烘，如坐蒸笼。三藏勒住丝缰，下马歇息，抬头看时，但见那山势嵯峨，红光灼灼，正是那八百里火焰山。三藏心中暗叫苦：“这火界如何过得？若烧焦了
+
+### pure 65536 (GEN 64) — K-022 binary `6dfe3933b57521c9e324d8301959b225`
+
+|arm|prompt|gen/limit|finish|prefill s|decode ms|decode tok/s|ms/tok|vs none|vs none_rtrim|accepted/offered|acceptance|READY MiB|peak MiB|punched MiB|net MiB|
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+|none|65527|64/64|length|96.6249|1645.9|38.88450088|25.71718750|1.000000|0.942949|0/0|N/A|15238.711|15842.387|0.000|0.000|
+|none_rtrim|65527|64/64|length|97.4047|1552.0|41.23711340|24.25000000|1.060503|1.000000|0/0|N/A|15238.715|15842.406|0.000|0.000|
+|saw4_only|65527|64/64|length|94.1176|1008.8|63.44171293|15.76250000|1.631542|1.538462|0/0|N/A|15216.922|15569.035|0.000|0.000|
+|bfla_saw4|65527|64/64|length|57.6631|1009.2|63.41656758|15.76875000|1.630896|1.537852|0/0|N/A|15216.914|15589.285|0.000|0.000|
+|hachi_saw4|65527|64/64|length|94.3882|986.4|64.88240065|15.41250000|1.668593|1.573398|0/0|N/A|15216.211|15628.684|280.000|40.697|
+|leap_only|65527|64/64|length|96.9158|1510.3|42.37568695|23.59843750|1.089783|1.027610|0/0|N/A|15142.672|15850.332|0.000|0.000|
+|all4|65527|64/64|length|57.7490|969.9|65.98618414|15.15468750|1.696979|1.600165|0/0|N/A|15120.176|15549.031|280.000|40.697|
+
+|arm|prefill s base→new (Δ, ×)|decode tok/s base→new (×)|READY MiB base→new|peak MiB base→new|net MiB base→new|acceptance base→new|
+|:--|:--|:--|:--|:--|:--|:--|
+|none|96.6272 → 96.6249 (-0.0023 s, 1.0000×)|38.402 → 38.885 (1.0126×)|15238.715 → 15238.711|15842.355 → 15842.387|0.000 → 0.000|—|
+|none_rtrim|97.3711 → 97.4047 (+0.0336 s, 1.0003×)|40.861 → 41.237 (1.0092×)|15238.715 → 15238.715|15842.367 → 15842.406|0.000 → 0.000|—|
+|saw4_only|94.0187 → 94.1176 (+0.0989 s, 1.0011×)|63.770 → 63.442 (0.9948×)|15216.910 → 15216.922|15569.027 → 15569.035|0.000 → 0.000|—|
+|bfla_saw4|106.0780 → 57.6631 (-48.4149 s, 0.5436×)|63.637 → 63.417 (0.9965×)|15216.922 → 15216.914|15589.285 → 15589.285|0.000 → 0.000|—|
+|hachi_saw4|94.6242 → 94.3882 (-0.2360 s, 0.9975×)|64.594 → 64.882 (1.0045×)|15216.215 → 15216.211|15624.688 → 15628.684|40.697 → 40.697|—|
+|leap_only|97.0094 → 96.9158 (-0.0936 s, 0.9990×)|42.072 → 42.376 (1.0072×)|15142.672 → 15142.672|15850.340 → 15850.332|0.000 → 0.000|—|
+|all4|106.2162 → 57.7490 (-48.4672 s, 0.5437×)|65.891 → 65.986 (1.0014×)|15120.160 → 15120.176|15565.000 → 15549.031|40.697 → 40.697|—|
+
+Exact matching prefix tokens vs same-mode `none`: {"none": 64, "none_rtrim": 64, "saw4_only": 8, "bfla_saw4": 2, "hachi_saw4": 28, "leap_only": 28, "all4": 28}
+
+三藏勒住丝
+
+三藏勒住丝
+
+光阴似箭，日月如梭。这一日，
+
+三藏勒住丝
+
+### draft 16384 (GEN 128) — K-022 binary `6dfe3933b57521c9e324d8301959b225`
+
+|arm|prompt|gen/limit|finish|prefill s|decode ms|decode tok/s|ms/tok|vs none|vs none_rtrim|accepted/offered|acceptance|READY MiB|peak MiB|punched MiB|net MiB|
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+|none|16353|128/128|length|11.6386|2111.2|60.62902615|16.49375000|1.000000|0.995074|2/12|16.67%|15536.211|15557.652|0.000|0.000|
+|none_rtrim|16353|128/128|length|11.5535|2100.8|60.92916984|16.41250000|1.004950|1.000000|2/12|16.67%|15536.219|15557.664|0.000|0.000|
+|saw4_only|16353|128/128|length|11.3235|1850.4|69.17423260|14.45625000|1.140942|1.135322|4/11|36.36%|15361.477|15382.969|0.000|0.000|
+|bfla_saw4|16353|128/128|length|9.4552|1869.3|68.47483015|14.60390625|1.129407|1.123843|4/12|33.33%|15361.461|15387.211|0.000|0.000|
+|hachi_saw4|16353|128/128|length|11.2693|2105.6|60.79027356|16.45000000|1.002660|0.997720|1/7|14.29%|15201.145|15359.605|80.000|18.811|
+|leap_only|16353|128/128|length|11.4014|2090.9|61.21765747|16.33515625|1.009709|1.004735|4/20|20.00%|15440.168|15467.758|0.000|0.000|
+|all4|16353|128/128|length|9.2834|2006.9|63.77995914|15.67890625|1.051971|1.046789|4/17|23.53%|15105.098|15275.949|80.000|18.811|
+
+|arm|prefill s base→new (Δ, ×)|decode tok/s base→new (×)|READY MiB base→new|peak MiB base→new|net MiB base→new|acceptance base→new|
+|:--|:--|:--|:--|:--|:--|:--|
+|none|11.6625 → 11.6386 (-0.0239 s, 0.9980×)|60.575 → 60.629 (1.0009×)|15536.211 → 15536.211|15557.656 → 15557.652|0.000 → 0.000|16.67% → 16.67%|
+|none_rtrim|11.5641 → 11.5535 (-0.0106 s, 0.9991×)|60.828 → 60.929 (1.0017×)|15536.211 → 15536.219|15557.660 → 15557.664|0.000 → 0.000|16.67% → 16.67%|
+|saw4_only|11.3163 → 11.3235 (+0.0072 s, 1.0006×)|69.238 → 69.174 (0.9991×)|15361.480 → 15361.477|15382.973 → 15382.969|0.000 → 0.000|36.36% → 36.36%|
+|bfla_saw4|12.1897 → 9.4552 (-2.7345 s, 0.7757×)|69.823 → 68.475 (0.9807×)|15361.461 → 15361.461|15387.207 → 15387.211|0.000 → 0.000|43.75% → 33.33%|
+|hachi_saw4|11.2431 → 11.2693 (+0.0262 s, 1.0023×)|62.130 → 60.790 (0.9784×)|15201.148 → 15201.145|15361.605 → 15359.605|18.811 → 18.811|14.29% → 14.29%|
+|leap_only|11.4516 → 11.4014 (-0.0502 s, 0.9956×)|60.460 → 61.218 (1.0125×)|15440.168 → 15440.168|15467.754 → 15467.758|0.000 → 0.000|20.00% → 20.00%|
+|all4|12.0909 → 9.2834 (-2.8075 s, 0.7678×)|64.042 → 63.780 (0.9959×)|15105.105 → 15105.098|15275.949 → 15275.949|18.811 → 18.811|7.14% → 23.53%|
+
+Exact matching prefix tokens vs same-arm pure decoding: {"none": 128, "none_rtrim": 128, "saw4_only": 8, "bfla_saw4": 8, "hachi_saw4": 8, "leap_only": 53, "all4": 29}
+
+Exact matching prefix tokens vs same-mode `none`: {"none": 128, "none_rtrim": 128, "saw4_only": 28, "bfla_saw4": 2, "hachi_saw4": 28, "leap_only": 8, "all4": 2}
+
+行者道：“师父，前面就是火焰山。过了此山，就是牛魔王的界下。这山乃我老孙当年大闹天宫时，一脚踢翻了太上老君的八卦炉，落下几
+
+行者道：“师父，前面就是火焰山。过了此山，就是牛魔王的界下。这山乃我老孙当年大闹天宫时，一脚踢翻了太上老君的八卦炉，落下几
+
+三藏下马，用手拭汗，叫道：“悟空，前面这山好生古怪，热得紧！”
+
+行者道：“师父，此山名唤火焰山，是当年
+
+正是那：
+赤日炎炎似火烧，野田禾稻半枯焦。
+行人肚里空焦燥，行者心下也煎熬。
+
+这一日，师徒们行到那火焰山界。但见那：
+赤红云气遮天半，紫焰烟霞罩地生。
+烘烘火气侵肌骨
+
+云蒸霞蔚，日色昏黄。远观那山，好似火盆；近看那岭，犹如炭窑。热浪
+
+三藏勒住丝缰，下马四下里张望，但见那前面山势嵯峨，红云滚滚，热气蒸人。三藏道：“徒弟们，前面这山好生炎热，不知是何方境界？”
+
+行者道：“师父，这里正是火焰山。过了此山，就是西梁女国了。”
+
+三藏闻言，眉头紧锁，
+
+行者道：“师父，这山名叫火焰山，是当年老孙大闹天宫时，推倒太上老君
+
+### draft 65536 (GEN 64) — K-022 binary `6dfe3933b57521c9e324d8301959b225`
+
+|arm|prompt|gen/limit|finish|prefill s|decode ms|decode tok/s|ms/tok|vs none|vs none_rtrim|accepted/offered|acceptance|READY MiB|peak MiB|punched MiB|net MiB|
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+|none|65527|64/64|length|97.3149|1869.0|34.24291065|29.20312500|1.000000|1.056340|2/10|20.00%|15238.715|15842.621|0.000|0.000|
+|none_rtrim|65527|64/64|length|97.9321|1974.3|32.41655270|30.84843750|0.946665|1.000000|2/10|20.00%|15238.719|15842.625|0.000|0.000|
+|saw4_only|65527|64/64|length|94.2827|1091.9|58.61342614|17.06093750|1.711695|1.808133|3/10|30.00%|15216.910|15569.027|0.000|0.000|
+|bfla_saw4|65527|64/64|length|57.8112|1044.2|61.29094043|16.31562500|1.789887|1.890730|7/17|41.18%|15216.918|15589.285|0.000|0.000|
+|hachi_saw4|65527|64/64|length|94.5809|1097.8|58.29841501|17.15312500|1.702496|1.798415|2/9|22.22%|15216.219|15626.684|280.000|40.697|
+|leap_only|65527|64/64|length|97.1259|1594.5|40.13797429|24.91406250|1.172154|1.238194|2/9|22.22%|15142.680|15850.340|0.000|0.000|
+|all4|65527|64/64|length|57.7636|1053.0|60.77872745|16.45312500|1.774929|1.874929|2/10|20.00%|15120.172|15565.020|280.000|40.697|
+
+|arm|prefill s base→new (Δ, ×)|decode tok/s base→new (×)|READY MiB base→new|peak MiB base→new|net MiB base→new|acceptance base→new|
+|:--|:--|:--|:--|:--|:--|:--|
+|none|97.2793 → 97.3149 (+0.0356 s, 1.0004×)|33.954 → 34.243 (1.0085×)|15238.715 → 15238.715|15842.625 → 15842.621|0.000 → 0.000|20.00% → 20.00%|
+|none_rtrim|97.9380 → 97.9321 (-0.0059 s, 0.9999×)|36.767 → 32.417 (0.8817×)|15238.715 → 15238.719|15842.504 → 15842.625|0.000 → 0.000|22.22% → 20.00%|
+|saw4_only|94.3092 → 94.2827 (-0.0265 s, 0.9997×)|58.689 → 58.613 (0.9987×)|15216.922 → 15216.910|15569.039 → 15569.027|0.000 → 0.000|30.00% → 30.00%|
+|bfla_saw4|106.2989 → 57.8112 (-48.4877 s, 0.5439×)|57.538 → 61.291 (1.0652×)|15216.918 → 15216.918|15589.285 → 15589.285|0.000 → 0.000|18.18% → 41.18%|
+|hachi_saw4|94.5838 → 94.5809 (-0.0029 s, 1.0000×)|60.275 → 58.298 (0.9672×)|15216.215 → 15216.219|15630.672 → 15626.684|40.697 → 40.697|22.22% → 22.22%|
+|leap_only|97.0038 → 97.1259 (+0.1221 s, 1.0013×)|40.292 → 40.138 (0.9962×)|15142.672 → 15142.680|15850.340 → 15850.340|0.000 → 0.000|22.22% → 22.22%|
+|all4|106.2757 → 57.7636 (-48.5121 s, 0.5435×)|62.457 → 60.779 (0.9731×)|15120.160 → 15120.172|15559.012 → 15565.020|40.697 → 40.697|30.77% → 20.00%|
+
+Exact matching prefix tokens vs same-arm pure decoding: {"none": 64, "none_rtrim": 64, "saw4_only": 12, "bfla_saw4": 12, "hachi_saw4": 35, "leap_only": 60, "all4": 30}
+
+Exact matching prefix tokens vs same-mode `none`: {"none": 64, "none_rtrim": 64, "saw4_only": 8, "bfla_saw4": 2, "hachi_saw4": 28, "leap_only": 28, "all4": 28}
+
+三藏勒住丝
+
+三藏勒住丝
+
+三藏勒
+
+三藏勒
+
+三藏勒住丝
+
+### Drift and seal counters (all traced slices)
+
+| Mode | Prompt | Arm | Dense escapes / sparse candidates | Declined seals | Successful seals |
+|:--|--:|:--|--:|--:|--:|
+|pure|16384|bfla_saw4|65/139850 (0.046%)|0|0|
+|pure|16384|hachi_saw4|—|10|10|
+|pure|16384|all4|84/139850 (0.060%)|10|10|
+|pure|65536|bfla_saw4|239/631590 (0.038%)|0|0|
+|pure|65536|hachi_saw4|—|0|10|
+|pure|65536|all4|226/631590 (0.036%)|0|10|
+|draft|16384|bfla_saw4|65/139850 (0.046%)|0|0|
+|draft|16384|hachi_saw4|—|10|10|
+|draft|16384|all4|84/139850 (0.060%)|10|10|
+|draft|65536|bfla_saw4|239/631590 (0.038%)|0|0|
+|draft|65536|hachi_saw4|—|0|10|
+|draft|65536|all4|226/631590 (0.036%)|0|10|
+
+### Pure performance acceptance
+
+| Check | Observed | Verdict |
+|:--|:--|:--|
+|16384 saw4_only vs none prefill|11.2101 vs 11.3560 s|PASS|
+|16384 saw4_only vs none decode|70.4458 vs 62.5153 tok/s|PASS|
+|16384 all4 vs saw4_only prefill|9.2284 vs 11.2101 s|PASS|
+|16384 all4 vs saw4_only decode|64.1926 vs 70.4458 tok/s|FAIL|
+|16384 bfla_saw4 vs none prefill|9.3197 vs 11.3560 s|PASS|
+|16384 bfla_saw4 vs none decode|70.6558 vs 62.5153 tok/s|PASS|
+|16384 all4 vs bfla_saw4 prefill|9.2284 vs 9.3197 s|PASS|
+|16384 all4 vs bfla_saw4 decode|64.1926 vs 70.6558 tok/s|FAIL|
+|16384 bfla_saw4 <5% drift|0.046%|PASS|
+|16384 hachi_saw4 vs none prefill|11.1972 vs 11.3560 s|PASS|
+|16384 hachi_saw4 vs none decode|63.8340 vs 62.5153 tok/s|PASS|
+|16384 all4 vs hachi_saw4 prefill|9.2284 vs 11.1972 s|PASS|
+|16384 all4 vs hachi_saw4 decode|64.1926 vs 63.8340 tok/s|PASS|
+|16K hachi_saw4 ≤10 declines|10|PASS|
+|16K hachi_saw4 vs saw4_only decode|63.8340 vs 70.4458 tok/s|FAIL|
+|16384 leap_only vs none prefill|11.3332 vs 11.3560 s|PASS|
+|16384 leap_only vs none decode|63.5299 vs 62.5153 tok/s|PASS|
+|16384 all4 vs leap_only prefill|9.2284 vs 11.3332 s|PASS|
+|16384 all4 vs leap_only decode|64.1926 vs 63.5299 tok/s|PASS|
+|16384 all4 vs none prefill|9.2284 vs 11.3560 s|PASS|
+|16384 all4 vs none decode|64.1926 vs 62.5153 tok/s|PASS|
+|16K all4 ≤10 declines|10|PASS|
+|16K all4 vs saw4_only decode|64.1926 vs 70.4458 tok/s|FAIL|
+|16384 all4 <5% drift|0.060%|PASS|
+|65536 saw4_only vs none prefill|94.1176 vs 96.6249 s|PASS|
+|65536 saw4_only vs none decode|63.4417 vs 38.8845 tok/s|PASS|
+|65536 all4 vs saw4_only prefill|57.7490 vs 94.1176 s|PASS|
+|65536 all4 vs saw4_only decode|65.9862 vs 63.4417 tok/s|PASS|
+|65536 bfla_saw4 vs none prefill|57.6631 vs 96.6249 s|PASS|
+|65536 bfla_saw4 vs none decode|63.4166 vs 38.8845 tok/s|PASS|
+|65536 all4 vs bfla_saw4 prefill|57.7490 vs 57.6631 s|FAIL|
+|65536 all4 vs bfla_saw4 decode|65.9862 vs 63.4166 tok/s|PASS|
+|65536 bfla_saw4 <5% drift|0.038%|PASS|
+|64K bfla_saw4 <65 s prefill|57.6631 s|PASS|
+|65536 hachi_saw4 vs none prefill|94.3882 vs 96.6249 s|PASS|
+|65536 hachi_saw4 vs none decode|64.8824 vs 38.8845 tok/s|PASS|
+|65536 all4 vs hachi_saw4 prefill|57.7490 vs 94.3882 s|PASS|
+|65536 all4 vs hachi_saw4 decode|65.9862 vs 64.8824 tok/s|PASS|
+|65536 leap_only vs none prefill|96.9158 vs 96.6249 s|FAIL|
+|65536 leap_only vs none decode|42.3757 vs 38.8845 tok/s|PASS|
+|65536 all4 vs leap_only prefill|57.7490 vs 96.9158 s|PASS|
+|65536 all4 vs leap_only decode|65.9862 vs 42.3757 tok/s|PASS|
+|65536 all4 vs none prefill|57.7490 vs 96.6249 s|PASS|
+|65536 all4 vs none decode|65.9862 vs 38.8845 tok/s|PASS|
+|65536 all4 <5% drift|0.036%|PASS|
+|64K all4 <65 s prefill|57.7490 s|PASS|
+
+### Why 16K HachiWare decode still trails SAW4
+
+Removing the decline loop does not remove the successful seal at row 16,384. The table below is diagnostic; no interval is dropped from the headline decode rates.
+
+| Pass | Arm | Mean before boundary (ms) | Boundary interval (ms) | Mean after boundary (ms) | Median (ms) | Full decode tok/s |
+|:--|:--|--:|--:|--:|--:|--:|
+|K-021|saw4_only|14.502|12.806|14.200|14.059|70.5779|
+|K-021|hachi_saw4|13.911|206.880|14.238|14.043|64.2151|
+|K-021|all4|13.675|203.756|13.996|13.801|65.3161|
+|K-022|saw4_only|14.401|13.950|14.257|14.078|70.4458|
+|K-022|hachi_saw4|14.451|204.424|14.219|14.074|63.8340|
+|K-022|all4|14.132|215.441|14.083|13.807|64.1926|
+
+### Dual-corpus 16K teacher-forced logits
+
+17 samples (prompt + 16 teacher-forced decode); compare each arm against `none` on the same corpus. Thresholds unchanged: mean KL ≤0.01; max KL ≤0.1; top-1 ≥0.95. A quality failure is not a pass.
+
+| Corpus | Arm | Mean KL | Max KL | Top-1 | Quality |
+|:--|:--|--:|--:|--:|:--|
+|xiyouji16k|saw4_only|0.050876914|0.196966978|0.882352941 (15/17)|FAIL|
+|xiyouji16k|bfla_saw4|0.0807133711|0.541398834|0.823529412 (14/17)|FAIL|
+|xiyouji16k|hachi_saw4|0.0501098912|0.147557087|0.882352941 (15/17)|FAIL|
+|xiyouji16k|leap_only|0.0365955857|0.204882409|0.941176471 (16/17)|FAIL|
+|xiyouji16k|all4|0.0613340421|0.365673493|0.823529412 (14/17)|FAIL|
+|legacy16k|saw4_only|0.0469851867|0.324224396|0.882352941 (15/17)|FAIL|
+|legacy16k|bfla_saw4|0.127711378|0.517821036|0.941176471 (16/17)|FAIL|
+|legacy16k|hachi_saw4|0.0938004503|0.650465|0.823529412 (14/17)|FAIL|
+|legacy16k|leap_only|0.00911300284|0.0667106595|0.941176471 (16/17)|FAIL|
+|legacy16k|all4|0.159232179|0.839843013|0.882352941 (15/17)|FAIL|
+
+### Engineering gates
+
+```text
+GATE PASS verify_modules 18/18
+GATE PASS turboquant_gpu 100% tests passed, 0 tests failed out of 8
+GATE PASS leapquant 100% tests passed, 0 tests failed out of 23
+GATE PASS leapquant_gdn_gpu_direct exit=0
+GATE PASS hachiware_host 100% tests passed, 0 tests failed out of 23
+GATE PASS core 100% tests passed, 0 tests failed out of 4
+GATE PASS core 100% tests passed, 0 tests failed out of 4
+GATE PASS bench_modules_test 8/8 exit=0
+GATE PASS core 100% tests passed, 0 tests failed out of 4
+GATE PASS bench_modules_test 8/8 exit=0
+GATE PASS polystrata_baseline_test 4/4 exit=0
+GATE PASS help_toggle_off[HERD_MODULES=none] exit=2 zero_seam
+GATE PASS help_toggle_off[HERD_MODULES=turboquant-kv] exit=2 zero_seam
+GATE PASS help_toggle_off[HERD_MODULES=leapquant-v3] exit=2 zero_seam
+91/91 PASS
+LeapQuant direct output rel_l2=0.00053166 <= 0.001002, state rel_l2=0.000815359 <= 0.001942: PASS
+```
+
+Build included `herd-dflash2-tap-validate-test`. The BFLA adversarial test checks the planted omitted needle and score-neutral query motion against stored SAW4 keys and a dense causal oracle. The Hachi test checks a physical BO decline, no retry before the next frontier, and admission at that frontier.
+
+Pinned upstream `d62dfacbe185dfbb447e79c5fb1091ae189afc64`; upstream porcelain empty. Final idle VRAM: 17182720 bytes.
+
+## Historical K-013 showdown (not the current binary)
+
+# K-013 final showdown: 8-arm 16K + 7-arm 64K live RX 6800 (gfx1030) scoreboard
+
+- binary `build/wip-sage/upstream/strata-poly` md5 `de486579f29baa87807987a1cd83a941` (probe.py re-verifies before every arm)
+- greedy, one model load per arm, native `/usr/bin/flock -o /tmp/polystrata-wip-sage-gpu.lock`
+- `--max-context 32768|131072 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0 --batch 0 --serve`
+- every module arm carries `resident-trim`; `none_rtrim` is the apples-to-apples control, `none` the zero-seam native baseline
+- `x none` / `x trim` columns are ratios (>1 faster for tok/s, <1 faster for wall ms/prefill s); `—` = baseline itself
+
+### Landed optimizations integrated in gen=3 (scope and evidence)
+
+- **K-011 Rank-80 Split-RoPE:** packed decode handles `n=1..8`; standalone paired 64K tests at `n=1,4,8` beat SAW4 and Q8_0. The final `n=8` rerun was `1.740x` vs SAW4 (`/tmp/polystrata_gen2_prof/final-scoped.log`); paired `n=4` Q8_0 `32.086529` / Hachi `6.606602 ms` is approximately `4.86x` (`/tmp/polystrata_gen2_prof/paired.log`). These are isolated attention benchmarks, not whole-model speedups. Exact-recent continuation rewind retains sealed graph recordings while updating the live cutoff; reseal still invalidates stale recordings. VMM fresh-prefix remaps batch the former 20 plane settles into one. Live Rank-80 does **not** close T-048 (see parity table).
+- **K-012 LeapQuant V3:** swizzled/vectorized commit preserves reduction order and paired output/state bytes. On the fixed-input 30-layer × 40-head benchmark the `n=4` commit was `4.332351 ms` (about `4.33 ms`); reference output/state rel_l2 `0.000998663 / 0.00194152` (output about `0.000999`). These are standalone results, not native-speed or end-to-end equivalence claims; source: `features/leapquant-v3/LEAP-STATE.md`, bit-exact commit speedup section.
+- **K-007 BFLA:** decode skips prototype work; the sparse prefill catches up from resident decoded keys and rewind clamps/invalidates the index. Standalone attention graphs showed zero added decode work; resident-source prototypes are **not** bit-identical to the old original-FP32 eager baseline. Historical K-010 64K live compact FP16 HSS BFLA prefill was approximately `1.29x` vs native (`97.59 / 75.64 s`); that is a prior run, not the gen=3 ratio. Current gen=3 64K `saw4_only` / `bfla_saw4` steady tok/s are `112.99 / 113.98`, while 16K parity and throughput regressions remain visible below. Evidence: K-007 and K-010 delivery reports, `/tmp/polystrata_final_showdown/scoreboard.md`, and current raw logs.
+- **K-002 safe Hachi rewind:** exact-recent rewind preserves the sealed prefix; earlier rewind remaps/restores retained prefix before discarding the seal, but SCB/EB middle reconstruction is lossy, not exact. K-011 subsequently retained valid sealed graphs for recent continuation rewind and still invalidates before reseal. Current continuation/reset results are in the tables; they do not prove every possible rewind geometry. Evidence: K-002 and K-011 delivery reports.
+
+## 16K (16,384-token prompt)
+
+| arm | READY MiB | peak MiB | cold prefill s (x none / x trim) | cold GEN16 tok/s (x none, x trim) | cold wall ms (x none, x trim) | cold drafts | reset `GEN 1 3` engine ms / wall ms | warm prefill s | warm GEN16 tok/s | warm drafts | steady prefill ms (reused) | steady GEN128 tok/s (x none, x trim) | steady drafts | steady engine s | steady wall ms (x none, x trim) | exit |
+|:--|--:|--:|:--|:--|:--|:--|:--|--:|--:|:--|:--|:--|:--|--:|:--|:--|
+| `none` | 15536.12 | 15557.88 | 11.8705 (1.0000x / 1.0058x) | 131.15 (1.0000x, 1.0148x) | 12007.2 (1.0000x, 1.0059x) | 14/14 | 70.0 / 3595.8 | 13.870 | 86.63 | 13/18 | 27.3 (16383) | 160.88 (1.0000x, 1.0106x) | 107/113 | 0.8229 | 3520.4 (1.0000x, 4.1790x) | 0 |
+| `none_rtrim` | 15536.12 | 15557.88 | 11.8025 (0.9943x / 1.0000x) | 129.24 (0.9854x, 1.0000x) | 11936.9 (0.9941x, 1.0000x) | 14/14 | 71.5 / 85.5 | 11.598 | 91.27 | 13/18 | 27.5 (16383) | 159.20 (0.9896x, 1.0000x) | 107/113 | 0.8315 | 842.4 (0.2393x, 1.0000x) | 0 |
+| `saw4_only` | 15361.38 | 15383.11 | 11.5957 (0.9769x / 0.9825x) | 79.01 (0.6024x, 0.6113x) | 11807.9 (0.9834x, 0.9892x) | 9/9 | 73.4 / 78.5 | 11.372 | 140.97 | 9/9 | 31.2 (16383) | 172.09 (1.0697x, 1.0810x) | 104/107 | 0.7750 | 784.9 (0.2230x, 0.9317x) | 0 |
+| `bfla_saw4` | 15361.39 | 15385.23 | 10.9692 (0.9241x / 0.9294x) | 68.76 (0.5243x, 0.5320x) | 11211.7 (0.9337x, 0.9392x) | 0/0 | 71.0 / 75.5 | 10.745 | 72.43 | 0/0 | 25.9 (16383) | 71.72 (0.4458x, 0.4505x) | 11/26 | 1.8107 | 1820.7 (0.5172x, 2.1613x) | 0 |
+| `hachi_saw4` | 15201.06 | 15413.40 | 11.9497 (1.0067x / 1.0125x) | 69.78 (0.5321x, 0.5399x) | 12192.1 (1.0154x, 1.0214x) | 0/0 | 78.9 / 81.9 | 11.665 | 69.78 | 0/0 | 49.8 (16383) | 74.48 (0.4630x, 0.4678x) | 11/24 | 1.7684 | 1778.1 (0.5051x, 2.1108x) | 0 |
+| `leap_only` | 15446.09 | 15469.89 | 11.8609 (0.9992x / 1.0049x) | 118.78 (0.9057x, 0.9191x) | 12006.0 (0.9999x, 1.0058x) | 14/14 | 56.7 / 69.4 | 11.638 | 87.29 | 13/18 | 25.8 (16383) | 149.74 (0.9308x, 0.9406x) | 109/113 | 0.8806 | 897.1 (0.2548x, 1.0649x) | 0 |
+| `saw4_bfla_leap` | 15271.34 | 15297.47 | 11.0061 (0.9272x / 0.9325x) | 125.10 (0.9539x, 0.9680x) | 11143.5 (0.9281x, 0.9335x) | 14/14 | 59.3 / 69.4 | 10.789 | 91.38 | 13/18 | 23.9 (16383) | 133.39 (0.8291x, 0.8379x) | 106/106 | 0.9835 | 996.4 (0.2830x, 1.1828x) | 0 |
+| `all4` | 15111.02 | 15323.75 | 11.3445 (0.9557x / 0.9612x) | 127.08 (0.9690x, 0.9833x) | 11480.1 (0.9561x, 0.9617x) | 14/14 | 62.8 / 72.8 | 11.191 | 78.24 | 13/18 | 53.5 (16383) | 166.39 (1.0342x, 1.0452x) | 105/112 | 0.8228 | 834.7 (0.2371x, 0.9909x) | 0 |
+
+Parity / determinism / Hachi-VMM counters:
+
+| arm | cold first16 vs none | cold full vs none | warm==cold | warm first16 vs cold | warm==none | steady first16 vs none | steady full vs none | Hachi sealed | seal layers | punches | punched MiB | net saved MiB |
+|:--|--:|:--|:--|--:|:--|--:|--:|--:|--:|--:|--:|
+| `none` | 16/16 | True | True | 16/16 | True | 16/16 | 128/128 | 0 | [] | 0 | 0.00 | 0.00 |
+| `none_rtrim` | 16/16 | True | True | 16/16 | True | 16/16 | 128/128 | 0 | [] | 0 | 0.00 | 0.00 |
+| `saw4_only` | 0/16 | False | True | 16/16 | False | 0/16 | 1/128 | 0 | [] | 0 | 0.00 | 0.00 |
+| `bfla_saw4` | 0/16 | False | True | 16/16 | False | 0/16 | 0/128 | 0 | [] | 0 | 0.00 | 0.00 |
+| `hachi_saw4` | 0/16 | False | True | 16/16 | False | 0/16 | 0/128 | 20 | [3, 7, 11, 15, 19, 23, 27, 31, 35, 39] | 20 | 160.00 | 47.50 |
+| `leap_only` | 16/16 | True | True | 16/16 | True | 16/16 | 128/128 | 0 | [] | 0 | 0.00 | 0.00 |
+| `saw4_bfla_leap` | 16/16 | True | True | 16/16 | True | 16/16 | 128/128 | 0 | [] | 0 | 0.00 | 0.00 |
+| `all4` | 16/16 | True | True | 16/16 | True | 16/16 | 127/128 | 20 | [3, 7, 11, 15, 19, 23, 27, 31, 35, 39] | 20 | 160.00 | 47.50 |
+
+## 64K (65,536-token prompt)
+
+| arm | READY MiB | peak MiB | cold prefill s (x none / x trim) | cold GEN16 tok/s (x none, x trim) | cold wall ms (x none, x trim) | cold drafts | steady prefill ms (reused) | steady GEN64 tok/s (x none, x trim) | steady drafts | steady engine s | steady wall ms (x none, x trim) | exit |
+|:--|--:|--:|:--|:--|:--|:--|:--|:--|:--|--:|:--|:--|
+| `none` | 15238.63 | 15842.18 | 96.4515 (1.0000x / 0.9898x) | 58.29 (1.0000x, 0.9858x) | 96738.8 (1.0000x, 0.9899x) | 14/14 | 38.4 (65535) | 65.68 (1.0000x, 0.9707x) | 55/60 | 1.0128 | 3949.8 (1.0000x, 1.0289x) | 0 |
+| `none_rtrim` | 15238.63 | 15842.30 | 97.4425 (1.0103x / 1.0000x) | 59.13 (1.0144x, 1.0000x) | 97727.4 (1.0102x, 1.0000x) | 14/14 | 37.6 (65535) | 67.66 (1.0301x, 1.0000x) | 55/60 | 0.9835 | 3838.8 (0.9719x, 1.0000x) | 0 |
+| `saw4_only` | 15216.83 | 15569.17 | 94.0106 (0.9747x / 0.9648x) | 94.84 (1.6270x, 1.6039x) | 94191.9 (0.9737x, 0.9638x) | 14/14 | 38.7 (65535) | 112.99 (1.7203x, 1.6700x) | 55/60 | 0.6051 | 618.1 (0.1565x, 0.1610x) | 0 |
+| `bfla_saw4` | 15216.83 | 15587.41 | 75.5492 (0.7833x / 0.7753x) | 97.50 (1.6727x, 1.6489x) | 75726.2 (0.7828x, 0.7749x) | 14/14 | 42.3 (65535) | 113.98 (1.7354x, 1.6846x) | 55/60 | 0.6038 | 616.6 (0.1561x, 0.1606x) | 0 |
+| `hachi_saw4` | 15216.13 | 15606.47 | 94.8568 (0.9835x / 0.9735x) | 86.11 (1.4773x, 1.4563x) | 95057.6 (0.9826x, 0.9727x) | 12/14 | 45.6 (65535) | 120.71 (1.8379x, 1.7841x) | 51/58 | 0.5758 | 589.8 (0.1493x, 0.1536x) | 0 |
+| `leap_only` | 15148.58 | 15852.39 | 98.4324 (1.0205x / 1.0102x) | 67.77 (1.1626x, 1.1461x) | 98680.4 (1.0201x, 1.0098x) | 14/14 | 47.3 (65535) | 73.04 (1.1121x, 1.0795x) | 55/60 | 0.9235 | 936.3 (0.2370x, 0.2439x) | 0 |
+| `all4` | 15126.08 | 15558.75 | 76.4899 (0.7930x / 0.7850x) | 107.31 (1.8410x, 1.8148x) | 76652.2 (0.7924x, 0.7843x) | 14/14 | 46.7 (65535) | 130.16 (1.9817x, 1.9237x) | 55/60 | 0.5384 | 551.5 (0.1396x, 0.1437x) | 0 |
+
+Parity / determinism / Hachi-VMM counters:
+
+| arm | cold first16 vs none | cold full vs none | warm==cold | warm first16 vs cold | warm==none | steady first16 vs none | steady full vs none | Hachi sealed | seal layers | punches | punched MiB | net saved MiB |
+|:--|--:|:--|:--|--:|:--|--:|--:|--:|--:|--:|--:|
+| `none` | 16/16 | True | — | — | — | 16/16 | 64/64 | 0 | [] | 0 | 0.00 | 0.00 |
+| `none_rtrim` | 16/16 | True | — | — | — | 16/16 | 64/64 | 0 | [] | 0 | 0.00 | 0.00 |
+| `saw4_only` | 16/16 | True | — | — | — | 16/16 | 64/64 | 0 | [] | 0 | 0.00 | 0.00 |
+| `bfla_saw4` | 16/16 | True | — | — | — | 16/16 | 64/64 | 0 | [] | 0 | 0.00 | 0.00 |
+| `hachi_saw4` | 15/16 | False | — | — | — | 15/16 | 63/64 | 10 | [3, 7, 11, 15, 19, 23, 27, 31, 35, 39] | 10 | 320.00 | 100.63 |
+| `leap_only` | 16/16 | True | — | — | — | 16/16 | 64/64 | 0 | [] | 0 | 0.00 | 0.00 |
+| `all4` | 16/16 | True | — | — | — | 16/16 | 64/64 | 10 | [3, 7, 11, 15, 19, 23, 27, 31, 35, 39] | 10 | 320.00 | 100.63 |
+
+
+
+### 16K teacher-forced logits (17 samples, reference none)
+
+Thresholds: mean KL ≤ 0.01, max KL ≤ 0.1, top-1 ≥ 0.95. All five quality comparisons FAIL; accuracy does not block development and thresholds are unchanged.
+
+| arm | mean KL | max KL | top-1 | quality |
+|---|---:|---:|---:|---|
+| saw4_only | 0.0699251055 | 0.707368536 | 0.882352941 (15/17) | FAIL |
+| bfla_saw4 | 0.106874951 | 0.611904645 | 0.882352941 (15/17) | FAIL |
+| hachi_saw4 | 0.0899235945 | 0.738069591 | 0.823529412 (14/17) | FAIL |
+| leap_only | 0.02022893 | 0.0887125117 | 1 (17/17) | FAIL |
+| all4 | 0.103152447 | 0.639614956 | 0.941176471 (16/17) | FAIL |
+
+The captured Hachi logits logs report `rK=80 rV=96` and `pre_rope=1` at `pos=16385` (Rank-80 Pre-RoPE active). Fresh logits binary md5 `df4992afb7a57b32638326644cfef9b3`; engine md5 `de486579f29baa87807987a1cd83a941`. Evidence and raw logs: `/tmp/polystrata_gen3_final/`. Gates: verifier 18/18, GPU CTests 8/8, LeapQuant 23/23, HachiWare host 23/23, core/BFLA 4/4, bench Python 8/8, baseline Python 4/4, toggle-OFF zero-seam 3/3: 91/91. Toggle help exits 2 as expected.
+
+T-048 remains: 64K hachi_saw4 cold 15/16, steady 63/64 vs none. T-050 engine reset hachi_saw4 78.9 ms and all4 62.8 ms (<80 ms). 16K all4 steady 127/128; all arms cold==warm, not all match none. 16K Hachi punch totals cover two sealing cycles, not ten unique layers. The historical sections below are not current measurements; defaults remain unchanged and quality failures preclude a quality-pass claim. Independent QA must cross-check raw logs and gates without repeating model loads.
+
+
 ## 从这里构建
 
 仓库根目录是唯一入口。分支 `wip` 保留当前产品代码、四条实验线及定向
@@ -19,7 +510,7 @@ bash tools/delivery_smoke.sh
 目录；关模块做对照还须清除独立的环境开关（如 YaRN）。
 过去文档里带专用镜像或手工编译的记录是历史证据，不是构建入口。
 
-交接验证：根配置生成成功；`build/wip-sage` 完整增量重编成功（`HERD_FEATURES`
+历史轮次交接验证（非 gen=3 当前结果）：根配置生成成功；`build/wip-sage` 完整增量重编成功（`HERD_FEATURES`
 现含 `leapquant-v3`，含 `turboquant-kv`），产出
 `strata-poly`（md5 `9266348a11e1823f75f458cc9405f8fb`）与
 `herd-sage-logits`（md5 `40839b8228c5e290c2a3ccb920aaf625`）及全部 herd 测试目标。
@@ -31,7 +522,7 @@ bash tools/delivery_smoke.sh
 `runtime.hpp:83` 的只读 `nodiscard`）。已跑真机 RX 6800 V4 真实物理显存回收实测（见下方
 「真机实测」与 checkpoint）；未改服务默认、未重启部署服务。
 
-## 最终验收（当前状态；上方与 V4/V5 各节的 md5、`14/18` 均为历史轮次记录）
+## 历史验收（非 gen=3；以下 md5 与门禁均为历史轮次记录）
 
 原始证据：`/tmp/polystrata_final_e2e/{none,bfla_no_hachi,all4}.log` + `summary.json`
 （同一二进制、逐请求 `DONE` 与逐 token 墙钟）。

@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "bfla_prefill.hpp"
 #include "hip_prefill_gemm.cuh"
 
 #include <hip/hip_runtime.h>
@@ -40,6 +41,8 @@ struct ArgsSaw4 {
     float alpha;
     int accumulate;
     const int* rows;           // optional mapping from packed tile index to physical row
+    const int* count;          // optional device-side packed row count
+    int packed_base;
 };
 
 __device__ __forceinline__ int decode_s4_nibble(uint32_t nib) {
@@ -54,22 +57,56 @@ __device__ __forceinline__ void unpack_saw4_8(uint32_t word, float scale, float*
     }
 }
 
-template <bool SCORES,
-          int BM = hip_prefill_gemm::BM,
-          int BN = hip_prefill_gemm::BN,
-          int BK = hip_prefill_gemm::BK,
-          int kThreads = hip_prefill_gemm::kThreads,
-          int kPadM = hip_prefill_gemm::kPadM>
-__global__ void __launch_bounds__(kThreads) gemm_saw4_kernel(const ArgsSaw4 a) {
-    __shared__ __attribute__((aligned(16))) float As[2][BK][BM + kPadM];
-    __shared__ __attribute__((aligned(16))) float Bs[2][BK][BN + kPadM];
+// Expand only the rows consumed by the HSS product. One wave loads one
+// physical head; every workgroup covers several heads/rows even for GQA=2.
+template<bool Blocks, bool HeadMajor>
+__global__ void gather_saw4_half(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
+    const int* __restrict__ rows, __half* __restrict__ out, int kv_heads, int n, int first) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int head = i >> 5, lane = i & 31;
+    const int row = head / kv_heads;
+    if (row >= n) return;
+    const int irow = first + row;
+    const int key = Blocks ? rows[irow / bfla::kBlockSize] * bfla::kBlockSize + irow % bfla::kBlockSize
+                           : rows ? rows[row] : irow;
+    const size_t src = size_t(key) * kv_heads + head % kv_heads;
+    const auto word = reinterpret_cast<const uint32_t*>(codes)[src * 32 + lane];
+    const float scale = __half2float(__ushort_as_half(scales[src * 2 + (lane >> 4)]));
+    using Half2 = _Float16 __attribute__((ext_vector_type(2)));
+    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+    Half8 result;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float lo = float(decode_s4_nibble(word >> (j * 8))) * scale;
+        const float hi = float(decode_s4_nibble(word >> (j * 8 + 4))) * scale;
+        const Half2 pair{(_Float16)lo, (_Float16)hi};
+        result[2 * j] = pair[0];
+        result[2 * j + 1] = pair[1];
+    }
+    // Contiguous physical-head planes give Tensile an unstrided channel
+    // dimension for both QK and PV. The mapped legacy path stays row-major.
+    const int dst = HeadMajor ? ((head % kv_heads) * n + row) * 32 + lane : i;
+    reinterpret_cast<Half8*>(out)[dst] = result;
+}
 
+template<bool HeadMajor = false>
+inline void launch_half_gather(const uint8_t* codes, const uint16_t* scales, const int* rows,
+                               __half* out, int kv_heads, int n, hipStream_t s,
+                               int first = 0, bool blocks = false) {
+    const int grid = (n * kv_heads + 7) / 8;
+    if (blocks) gather_saw4_half<true, HeadMajor><<<grid, 256, 0, s>>>(codes, scales, rows, out, kv_heads, n, first);
+    else gather_saw4_half<false, HeadMajor><<<grid, 256, 0, s>>>(codes, scales, rows, out, kv_heads, n, first);
+}
+
+template <bool SCORES, int BM, int BN, int BK, int kPadM>
+__device__ __forceinline__ void gemm_saw4_tile(const ArgsSaw4& a, int tile_y,
+    float (&As)[2][BK][BM + kPadM], float (&Bs)[2][BK][BN + kPadM]) {
     const int tid = threadIdx.x;
     const int tx = tid & 15;
     const int ty = tid >> 4;
     const int g = blockIdx.z;
     const int n0 = blockIdx.x * BN;
-    const int m0 = blockIdx.y * BM;
+    const int m0 = tile_y * BM;
 
     const float* __restrict__ B = a.B + static_cast<long long>(g) * a.b_stride;
     float* __restrict__ C = a.C + static_cast<long long>(g) * a.c_stride;
@@ -289,6 +326,28 @@ __global__ void __launch_bounds__(kThreads) gemm_saw4_kernel(const ArgsSaw4 a) {
     }
 }
 
+template <bool SCORES, bool Strided = false,
+          int BM = hip_prefill_gemm::BM, int BN = hip_prefill_gemm::BN,
+          int BK = hip_prefill_gemm::BK, int kPadM = hip_prefill_gemm::kPadM>
+__global__ void __launch_bounds__(hip_prefill_gemm::kThreads) gemm_saw4_kernel(ArgsSaw4 a) {
+    if (a.count) {
+        const int remaining = *a.count - a.packed_base;
+        if (remaining <= 0) return;
+        if constexpr (SCORES) a.M = min(a.M, remaining);
+        else a.K = min(a.K, remaining);
+    }
+    __shared__ __attribute__((aligned(16))) float As[2][BK][BM + kPadM];
+    __shared__ __attribute__((aligned(16))) float Bs[2][BK][BN + kPadM];
+    if constexpr (Strided) {
+        for (int tile = blockIdx.y; tile * BM < a.M; tile += gridDim.y) {
+            gemm_saw4_tile<SCORES, BM, BN, BK, kPadM>(a, tile, As, Bs);
+            __syncthreads();  // finish reading the final LDS buffers before the next tile
+        }
+    } else if (!SCORES || int(blockIdx.y) * BM < a.M) {
+        gemm_saw4_tile<SCORES, BM, BN, BK, kPadM>(a, blockIdx.y, As, Bs);
+    }
+}
+
 }  // namespace saw4_prefill_detail
 
 // SCORES direction: S[g][n][r] = alpha * sum_{h<2} scale((row0+r)*kv_heads+g, h) * sum_{k in half h} int4(K[row0+r][g*128 + k/2]) * Q[g][n][k]
@@ -305,7 +364,8 @@ static inline void launch_gemm_saw4_keys(
     int ldb,
     int ldc,
     float alpha,
-    hipStream_t stream, const int* rows) {
+    hipStream_t stream, const int* rows, const int* count = nullptr, int packed_base = 0,
+    bool fallback_only = false) {
     if (m <= 0 || cols <= 0 || dim <= 0 || kv_heads <= 0) return;
     saw4_prefill_detail::ArgsSaw4 a{};
     a.codes = k_codes;
@@ -326,10 +386,15 @@ static inline void launch_gemm_saw4_keys(
     a.alpha = alpha;
     a.accumulate = 0;
     a.rows = rows;
+    a.count = count;
+    a.packed_base = packed_base;
+    const int tiles = (m + hip_prefill_gemm::BM - 1) / hip_prefill_gemm::BM;
     const dim3 grid((cols + hip_prefill_gemm::BN - 1) / hip_prefill_gemm::BN,
-                    (m + hip_prefill_gemm::BM - 1) / hip_prefill_gemm::BM,
-                    kv_heads);
-    saw4_prefill_detail::gemm_saw4_kernel<true><<<grid, hip_prefill_gemm::kThreads, 0, stream>>>(a);
+                    fallback_only ? std::min(tiles, 16) : tiles, kv_heads);
+    if (fallback_only)
+        saw4_prefill_detail::gemm_saw4_kernel<true, true><<<grid, hip_prefill_gemm::kThreads, 0, stream>>>(a);
+    else
+        saw4_prefill_detail::gemm_saw4_kernel<true><<<grid, hip_prefill_gemm::kThreads, 0, stream>>>(a);
 }
 
 // VALUES direction: O[g][n][d] (+)= sum_{k=0}^{m-1} (scale((row0+k)*kv_heads+g, d>>7) * int4(V[row0+k][g*128 + d/2])) * W[g][n][k]
@@ -346,7 +411,7 @@ static inline void launch_gemm_saw4_values(
     int ldb,
     int ldc,
     int accumulate,
-    hipStream_t stream, const int* rows) {
+    hipStream_t stream, const int* rows, const int* count = nullptr, int packed_base = 0) {
     if (m <= 0 || cols <= 0 || dim <= 0 || kv_heads <= 0) return;
     saw4_prefill_detail::ArgsSaw4 a{};
     a.codes = v_codes;
@@ -367,6 +432,8 @@ static inline void launch_gemm_saw4_values(
     a.alpha = 1.0f;
     a.accumulate = accumulate;
     a.rows = rows;
+    a.count = count;
+    a.packed_base = packed_base;
     const dim3 grid((cols + hip_prefill_gemm::BN - 1) / hip_prefill_gemm::BN,
                     (dim + hip_prefill_gemm::BM - 1) / hip_prefill_gemm::BM,
                     kv_heads);

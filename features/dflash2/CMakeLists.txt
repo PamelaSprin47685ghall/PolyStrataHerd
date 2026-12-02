@@ -737,7 +737,7 @@ if(HERD_BUILD_TESTS)
     _herd_dflash2_component_test(selector_quant selector/tests/selector_quant_test.cpp herd_dflash2_selector strata_artifact)
     target_include_directories(herd-dflash2-selector-quant-test PRIVATE "${DFLASH2_UPSTREAM_INCLUDE}")
     _herd_dflash2_component_test(tap_validate taps/tests/tap_validate_test.cpp hip::host)
-    target_include_directories(herd-dflash2-tap-validate-test PRIVATE "${DFLASH2_DIR}/taps/src")
+    target_include_directories(herd-dflash2-tap-validate-test PRIVATE "${DFLASH2_DIR}/taps/src" "${DFLASH2_DIR}/taps/include")
 
     _herd_dflash2_component_test(attention_gpu forward/attention/tests/attention_gpu_test.cpp herd_dflash2_attention_gpu)
     _herd_dflash2_component_test(conv_gpu forward/conv/tests/dynamic_conv_gpu_test.cpp herd_dflash2_conv herd_dflash2_conv_gpu)

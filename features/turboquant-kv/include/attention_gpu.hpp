@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace herd::bfla { struct DevicePlan; struct GroupPlan; }
+
 namespace herd::turbo3 {
 
 // Q and output are [tokens, heads, dim]. Each K row has kv_heads*dim
@@ -97,13 +99,19 @@ struct Turbo3Seqs {
     Turbo3SeqsRow row[kMax];
 };
 
+// Host submission of a strided-batched FP16-input, FP32-output GEMM. The
+// caller supplies its existing BLAS handle, already bound to the stream.
+using PrefillHalfGemm = void (*)(void* blas, bool transpose_a, int m, int n, int k,
+    float alpha, const void* a, int lda, int64_t stride_a, const void* b, int ldb,
+    int64_t stride_b, float beta, float* c, int ldc, int64_t stride_c, int batches);
+
 // Prefill. The causal and window semantics of attend() apply: token t sees the
 // keys below pos + (whole ? rows : t + 1), clipped to the window when window is
 // positive; ring wraps key positions modulo ring as attend_batch does.
 //
-// Compressed K/V are read directly by the FP32 GEMMs. Score and weight tiles
-// share the caller's score buffer with the query and output workspace. The
-// legacy use_blas, blas and work arguments do not select a separate backend.
+// Normally compressed K/V are read directly by the FP32 GEMMs. A SAW4
+// device plan can use half_gemm for its exact-size retained prefix; its FP16
+// staging and the FP32 score/output tiles reuse the caller's score arena.
 //
 // Nonempty spans must be sorted, disjoint, and used with ring == 0. For each
 // query chunk they select ranges relative to its first visible key (absolute
@@ -118,7 +126,10 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                            size_t work_halves, void* stream, bool k_turbo4 = false,
                            const uint16_t* v_scales = nullptr,
                            KvCodec codec = KvCodec::kTurbo3V,
-                           const KeySpan* spans = nullptr, int num_spans = 0);
+                           const KeySpan* spans = nullptr, int num_spans = 0,
+                           const bfla::DevicePlan* device_plan = nullptr,
+                           PrefillHalfGemm half_gemm = nullptr,
+                           const bfla::GroupPlan* group_plan = nullptr);
 
 // Floats of split-K records one head of a keys-long sequence needs, i.e. the
 // size of one Turbo3Seqs row's score buffer divided by heads. A caller sizes

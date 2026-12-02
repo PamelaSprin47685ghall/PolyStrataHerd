@@ -648,6 +648,51 @@ void test_recorded_at_and_multi_sequence_rows() {
     std::printf("PASS: recorded at!=nullptr & multi-sequence store_key_rows/store_value_rows\n");
 }
 
+void test_recorded_continuation_replaces_last_row() {
+    constexpr int64_t end = 16384;
+    const size_t codes_per_row = row_code_bytes(kWidth), scales_per_row = row_scale_count(kWidth);
+    std::vector<float> input(3 * kWidth);
+    std::mt19937 rng(16383u);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    for (float& x : input) x = normal(rng);
+    const auto want = encode_cpu_f64(input, kWidth, 3);
+    DeviceBuf<float> src(input.size());
+    DeviceBuf<uint8_t> codes((end + 1) * codes_per_row);
+    DeviceBuf<uint16_t> scales((end + 1) * scales_per_row);
+    DeviceBuf<long long> at(2);
+    upload(src.p, input.data(), input.size() * sizeof(float));
+    constexpr int64_t first = end - 2;
+    store_value(src.p, codes.p, scales.p, kWidth, first, 3, nullptr, nullptr);
+    hipStream_t stream;
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create continuation stream");
+    hip_check(hipDeviceSynchronize(), "initial SAW rows ready");
+    hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture continuation store");
+    store_value(src.p, codes.p, scales.p, kWidth, 0, 1, at.p, stream);
+    hip_check(hipStreamEndCapture(stream, &graph), "end continuation capture");
+    hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate continuation store");
+    const long long coords[] = {end - 1, 0};
+    hip_check(hipMemcpyAsync(at.p, coords, sizeof(coords), hipMemcpyHostToDevice, stream), "resume position");
+    hip_check(hipGraphLaunch(exec, stream), "store first continuation row");
+    hip_check(hipStreamSynchronize(stream), "continuation store ready");
+    std::vector<uint8_t> got_codes(3 * codes_per_row);
+    std::vector<uint16_t> got_scales(3 * scales_per_row);
+    download(got_codes.data(), codes.p + first * codes_per_row, got_codes.size());
+    download(got_scales.data(), scales.p + first * scales_per_row, got_scales.size() * sizeof(uint16_t));
+    for (int r = 0; r < 3; ++r) {
+        const int expected = r == 1 ? 0 : r;
+        require(std::memcmp(got_codes.data() + r * codes_per_row, want.codes.data() + expected * codes_per_row,
+                    codes_per_row) == 0 &&
+                std::memcmp(got_scales.data() + r * scales_per_row, want.scales.data() + expected * scales_per_row,
+                    scales_per_row * sizeof(uint16_t)) == 0,
+                "SAW continuation must replace exactly the checkpoint frontier row");
+    }
+    hip_check(hipGraphExecDestroy(exec), "destroy continuation exec");
+    hip_check(hipGraphDestroy(graph), "destroy continuation graph");
+    hip_check(hipStreamDestroy(stream), "destroy continuation stream");
+}
+
 void test_edge_cases_zero_subnormal_overflow_negative() {
     constexpr int kRows = 4;
     const int scales_per_row = row_scale_count(kWidth);  // 4 half-heads/row
@@ -901,6 +946,7 @@ int main() {
     test_rotate_query_h128_orthogonality();
     test_store_key_and_value_vs_oracle_and_sqnr();
     test_recorded_at_and_multi_sequence_rows();
+    test_recorded_continuation_replaces_last_row();
     test_edge_cases_zero_subnormal_overflow_negative();
     test_nonfinite_fail_closed();
     std::printf("ALL SAW4 v2 (H128/G128/MSE) GPU CODEC TESTS PASSED\n");

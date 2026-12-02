@@ -33,6 +33,11 @@ public:
     // empty range), false on OOM/error.
     bool ensure_mapped(std::size_t first_row, std::size_t end_row, void* stream);
 
+    // Same operation for several planes on one device; settle the page tables
+    // once after all new mappings and before any GPU clear.
+    static bool ensure_mapped(VmmKvPlane* const* planes, std::size_t count,
+                              std::size_t first_row, std::size_t end_row, void* stream);
+
     // Unmap and release all chunks STRICTLY contained inside [first_row, end_row).
     // Boundary chunks partially shared with live rows outside [first_row, end_row)
     // are never touched. Reservation padding past max_rows() is not live.
@@ -43,6 +48,13 @@ public:
     // true lets a multi-layer seal hoist one sync instead of one per layer.
     std::size_t punch_hole(std::size_t first_row, std::size_t end_row, void* stream,
                            bool already_synced = false);
+
+    // Physical bytes that punch_hole would release, excluding holes and any
+    // chunk shared with a live row outside the range.
+    std::size_t punchable_bytes(std::size_t first_row, std::size_t end_row) const noexcept;
+
+    // Physical bytes that ensure_mapped would allocate for the same range.
+    std::size_t missing_bytes(std::size_t first_row, std::size_t end_row) const noexcept;
 
     // True iff every chunk overlapping [first_row, end_row) is currently mapped.
     // Empty range returns true; out-of-bounds or unreserved returns false.
@@ -85,7 +97,13 @@ public:
     std::size_t punched_chunks() const noexcept { return punched_chunks_; }
 
 private:
-    bool map_chunk_indices(const std::vector<std::size_t>& indices, bool zero_fill, void* stream);
+    void punch_indices(std::size_t first_row, std::size_t end_row,
+                       std::size_t& first, std::size_t& end) const noexcept;
+    struct Mapping {
+        VmmKvPlane* plane;
+        std::size_t index;
+    };
+    static bool map_chunks(const std::vector<Mapping>& missing, void* stream);
 
     void* va_ = nullptr;
     int device_ = 0;
@@ -99,6 +117,21 @@ private:
     // Encodes hipMemGenericAllocationHandle_t (0 == unmapped).
     std::vector<std::uint64_t> handles_;
 };
+
+struct SealBudget {
+    std::size_t released = 0;
+    std::size_t tail = 0;
+    bool uses_vmm = false;
+
+    bool admits(std::size_t bank) const noexcept {
+        return released > tail && released - tail > bank;
+    }
+};
+
+// Plan the physical change for a prefix punch and the adjacent live tail.
+// Non-VMM pointers contribute nothing; lookup is only used on the seal path.
+SealBudget seal_budget(const void* const* bases, std::size_t count,
+                       std::size_t seal_end, std::size_t tail_rows);
 
 // Returns true iff `device` supports HIP VMM. The legacy output parameter
 // receives the recommended allocation granularity (minimum only as fallback).

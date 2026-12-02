@@ -1,5 +1,6 @@
 #include "../include/bfla_prefill.hpp"
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,37 @@ struct Device {
     explicit Device(size_t n) { check(hipMalloc(reinterpret_cast<void**>(&p), n * sizeof(float))); }
     ~Device() { if (p) (void)hipFree(p); }
 };
+struct KeySpan { int k0, m; };
+
+// Test adapter: only the test downloads the completed plan, not the planner.
+bool plan_prefill_spans_f32(const LayerIndex& idx, Config cfg, const float* q,
+        int first, int anchor, int end, int heads, int kv, int dim,
+        std::vector<KeySpan>& spans, int* kept, int* total, void* stream) {
+    spans.clear();
+    const auto words = plan_workspace_words(end, heads);
+    Device work(words);
+    DevicePlan plan;
+    if (!plan_prefill_rows_f32(idx, cfg, q, first, anchor, end, heads, kv, dim,
+            end + cfg.protected_tail, reinterpret_cast<int*>(work.p), words, plan, stream)) return false;
+    int rows = 0;
+    check(hipMemcpy(&rows, plan.count, sizeof(rows), hipMemcpyDeviceToHost));
+    std::vector<int> map(rows);
+    check(hipMemcpy(map.data(), plan.rows, map.size() * sizeof(int), hipMemcpyDeviceToHost));
+    if (rows == end) {
+        for (int i = 0; i < end; ++i) require(map[i] == i, "dense numerical fallback map");
+        return false;
+    }
+    for (int r : map) {
+        require(r >= 0 && r < end && (spans.empty() || r >= spans.back().k0 + spans.back().m),
+                "packed rows must be sorted, unique and visible");
+        if (!spans.empty() && r == spans.back().k0 + spans.back().m) ++spans.back().m;
+        else spans.push_back({r, 1});
+    }
+    if (kept) *kept = (rows + kBlockSize - 1) / kBlockSize;
+    if (total) *total = (end + kBlockSize - 1) / kBlockSize;
+    return true;
+}
+
 bool same(const std::vector<KeySpan>& a, const std::vector<KeySpan>& b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i)
@@ -30,6 +62,213 @@ bool contains(const std::vector<KeySpan>& spans, int block) {
     int pos = block * kBlockSize;
     for (const auto& span : spans) if (span.k0 <= pos && pos < span.k0 + span.m) return true;
     return false;
+}
+void check_chunked_reuse() {
+    constexpr int heads = 16, kv = 2, dim = 256, chunk = 1024, end = 16384;
+    constexpr int anchor = end - 144;
+    constexpr size_t stride = kv * dim;
+    std::vector<float> keys(size_t(end) * stride, 0.f);
+    std::vector<float> queries(size_t(4) * heads * dim, 1.f);
+    Device dk(keys.size()), dq(queries.size());
+    check(hipMemcpy(dq.p, queries.data(), queries.size() * sizeof(float), hipMemcpyHostToDevice));
+    Config cfg;
+    cfg.enabled = true;
+    LayerIndex index;
+    index.ensure_capacity(524288, kv);
+    require(index.allocated_bytes() == 0, "admission must not allocate the context-sized index");
+    for (int turn = 0; turn < 2; ++turn) {
+        index.reset();
+        const int needle = turn ? 181 : 173;
+        if (turn) std::fill_n(keys.data() + size_t(173 * kBlockSize) * stride, kBlockSize * stride, -4.f);
+        std::fill_n(keys.data() + size_t(needle * kBlockSize) * stride, kBlockSize * stride, 4.f);
+        check(hipMemcpy(dk.p, keys.data(), keys.size() * sizeof(float), hipMemcpyHostToDevice));
+        for (int pos = 0; pos < end; pos += chunk)
+            update_index_f32(index, dk.p + size_t(pos) * stride, pos, chunk, kv, dim, nullptr);
+        require(index.allocated_bytes() <= size_t(end / kSubBlockSize) * kv * kPrototypeBytes,
+                "index storage must follow retained rows, not configured maximum context");
+        std::vector<KeySpan> tiled, full;
+        require(plan_prefill_spans_f32(index, cfg, dq.p, anchor - 3, anchor, anchor + 16,
+                heads, kv, dim, tiled, nullptr, nullptr, nullptr), "16K chunked sparse support");
+        LayerIndex reference;
+        reference.ensure_capacity(end, kv);
+        update_index_f32(reference, dk.p, 0, end, kv, dim, nullptr);
+        require(plan_prefill_spans_f32(reference, cfg, dq.p, anchor - 3, anchor, anchor + 16,
+                heads, kv, dim, full, nullptr, nullptr, nullptr), "16K complete sparse support");
+        require(same(tiled, full), "16K chunked support must not depend on allocation growth or previous history");
+        require(contains(tiled, needle) && (!turn || !contains(tiled, 173)),
+                "reused prototype allocation must rank the current conversation");
+    }
+}
+void check_grouped_terminus() {
+    constexpr int heads = 2, dim = 256, width = heads * dim;
+    constexpr int anchor = 4096, terminus = anchor + 2 * kQueryGroup + 117;
+    constexpr int needle = 41;
+    Config cfg;
+    cfg.enabled = true;
+    std::vector<float> keys(size_t(terminus) * width, 0.f);
+    for (int t = needle * kBlockSize; t < (needle + 1) * kBlockSize; ++t)
+        for (int h = 0; h < heads; ++h) keys[size_t(t) * width + h * dim] = 4.f;
+    std::vector<float> queries(size_t(terminus - anchor + 3) * width, 0.f);
+    for (int t = 0; t < 3; ++t)
+        for (int h = 0; h < heads; ++h) queries[size_t(t) * width + h * dim] = 80.f;
+    Device dk(keys.size()), dq(queries.size());
+    check(hipMemcpy(dk.p, keys.data(), keys.size() * sizeof(float), hipMemcpyHostToDevice));
+    check(hipMemcpy(dq.p, queries.data(), queries.size() * sizeof(float), hipMemcpyHostToDevice));
+    LayerIndex index;
+    index.ensure_capacity(terminus, heads);
+    update_index_f32(index, dk.p, 0, terminus, heads, dim, nullptr);
+    Device scratch(group_workspace_words(terminus, heads)), compact(group_plan_words(terminus));
+    Device routing(sizeof(GroupRoute) / sizeof(float));
+    GroupRoute route{};
+    auto plan = [&](int pos, int end) {
+        const float* current = dq.p + size_t(pos - anchor + 3) * width;
+        require(plan_prefill_group(index, cfg, current, pos, pos, end, heads, heads, terminus,
+                    reinterpret_cast<int*>(compact.p), reinterpret_cast<GroupRoute*>(routing.p),
+                    reinterpret_cast<int*>(scratch.p), group_workspace_words(terminus, heads), nullptr),
+                "the request terminus keeps intermediate reads sparse");
+        check(hipMemcpy(&route, routing.p, sizeof(route), hipMemcpyDeviceToHost));
+        std::vector<int> blocks((route.keys + kBlockSize - 1) / kBlockSize);
+        check(hipMemcpy(blocks.data(), compact.p, blocks.size() * sizeof(int), hipMemcpyDeviceToHost));
+        return blocks;
+    };
+    // Model resumed slices of 1 and 2 rows before the first full group.
+    index.remember_queries(dq.p, anchor - 2, 1, heads, nullptr);
+    index.remember_queries(dq.p + width, anchor, 2, heads, nullptr);
+    const auto selected = plan(anchor, anchor + kQueryGroup);
+    require(std::is_sorted(selected.begin(), selected.end()) &&
+            std::adjacent_find(selected.begin(), selected.end()) == selected.end(), "sorted unique physical blocks");
+    require(selected.size() == 32 && selected.back() == (anchor + kQueryGroup - 1) / kBlockSize,
+            "one budget retains the causal self block and does not union four supports");
+    require(std::binary_search(selected.begin(), selected.end(), needle),
+            "the first anchor can rank with queries from the previous slice");
+    // Held-out queries never participate in ranking. Use the same FP64 scores
+    // and values for dense and selected attention, isolating omitted mass.
+    for (int q : {anchor, anchor + 17, anchor + 63, anchor + 64, anchor + 127}) {
+        double dense_mass = 0, kept_mass = 0, dense_value = 0, kept_value = 0;
+        for (int k = 0; k <= q; ++k) {
+            const double score = keys[size_t(k) * width] * (64.0 + 0.125 * (q - anchor)) / 16.0;
+            const double value = k / kBlockSize == needle ? 1.0 : (k % 17 - 8) / 8.0;
+            const double w = std::exp(score - 16.0);
+            dense_mass += w;
+            dense_value += w * value;
+            if (std::binary_search(selected.begin(), selected.end(), k / kBlockSize)) {
+                kept_mass += w;
+                kept_value += w * value;
+            }
+        }
+        require((dense_mass - kept_mass) / dense_mass < 1e-4 &&
+                std::abs(dense_value / dense_mass - kept_value / kept_mass) < 1e-4,
+                "shared support preserves held-out causal attention when scoring history identifies the needle");
+    }
+    queries[4 * width] = std::numeric_limits<float>::quiet_NaN();
+    queries[(3 + 64) * width] = std::numeric_limits<float>::quiet_NaN();
+    check(hipMemcpy(dq.p, queries.data(), queries.size() * sizeof(float), hipMemcpyHostToDevice));
+    require(plan(anchor, anchor + kQueryGroup) == selected, "future query cannot affect shared support");
+    require(route.dense_rows[0] == (1ull << 1) && route.dense_rows[1] == 1, "a non-finite query escapes independently of coherent rows");
+    index.reset();
+    update_index_f32(index, dk.p, 0, terminus, heads, dim, nullptr);
+    const auto without_history = plan(anchor, anchor + kQueryGroup);
+    require(!std::binary_search(without_history.begin(), without_history.end(), needle),
+            "a reset must not inherit ranking history from the prior session");
+    // The strongest block alone exceeds the cheap peak bound, but a
+    // shortened support still cannot keep 98% of the diffuse tail.
+    cfg.min_keys = 256;
+    for (int h = 0; h < heads; ++h) queries[3 * width + h * dim] = 20.f;
+    check(hipMemcpy(dq.p, queries.data(), queries.size() * sizeof(float), hipMemcpyHostToDevice));
+    const auto nominal = plan(anchor, anchor + kQueryGroup);
+    require(plan_prefill_group(index, cfg, dq.p + 3 * width, anchor, anchor, anchor + kQueryGroup,
+                heads, heads, 65536, reinterpret_cast<int*>(compact.p),
+                reinterpret_cast<GroupRoute*>(routing.p), reinterpret_cast<int*>(scratch.p),
+                group_workspace_words(terminus, heads), nullptr), "construct diffuse long-prompt support");
+    check(hipMemcpy(&route, routing.p, sizeof(route), hipMemcpyDeviceToHost));
+    std::vector<int> long_flat((route.keys + kBlockSize - 1) / kBlockSize);
+    check(hipMemcpy(long_flat.data(), compact.p, long_flat.size() * sizeof(int), hipMemcpyDeviceToHost));
+    require(long_flat == nominal, "insufficient prototype mass keeps the nominal support intact");
+
+    PromptFrontier frontier;
+    frontier.admit(anchor, terminus, 8192);
+    for (int p : {anchor, anchor + 23, anchor + 64})
+        require(frontier.terminus(p, p + 19) == terminus, "each in-request partial read shares the terminus");
+    require(sparse_prompt_end(terminus - 140, terminus - 115, frontier.terminus(terminus - 140, terminus - 115), 128)
+                == terminus - 128, "only the true protected suffix is dense across a short read");
+    require(frontier.terminus(terminus, terminus + 1) == terminus + 1,
+            "decode after admission uses its own extent");
+    frontier.admit(terminus - 9, terminus + 511, 8192);
+    require(frontier.terminus(terminus - 9, terminus + 7) == terminus + 511 &&
+            frontier.terminus(anchor, anchor + 64) == anchor + 64,
+            "resumed continuation replaces the previous admission without granting authority over earlier rows");
+    frontier.reset();
+    require(frontier.terminus(terminus - 9, terminus + 7) == terminus + 7,
+            "restore/copy/reset clear the absolute end before the next admission");
+}
+void check_decode_gap() {
+    constexpr int heads = 2, dim = 256, width = heads * dim;
+    constexpr int prompt = 2027, continuation = 2117, end = 2304, batch = 43;
+    constexpr int rewind = 2101;
+    std::vector<float> fresh(size_t(end) * width), decoded(fresh.size());
+    std::vector<int8_t> codes(fresh.size());
+    std::vector<uint16_t> scales(fresh.size() / 32);
+    for (size_t g = 0; g < scales.size(); ++g) {
+        const int exponent = int(g % 5);
+        scales[g] = uint16_t(0x2000 + exponent * 0x400); // 2^(-7 + exponent)
+        for (size_t d = 0; d < 32; ++d) {
+            const size_t i = g * 32 + d;
+            codes[i] = d == 0 ? 127 : int8_t(int((g * 23 + d * 59 + g / 73) % 253) - 126);
+            decoded[i] = std::ldexp(float(codes[i]), exponent - 7);
+            // Exactly representable Q8 scale, with a quarter-step residual
+            // on other lanes. Q8_0(a_max / 127) maps these inputs to codes[i].
+            fresh[i] = decoded[i] + (d == 0 ? 0.f : std::ldexp(1.f, exponent - 9));
+        }
+    }
+    Device dfresh(fresh.size()), ddecoded(decoded.size()), scratch(size_t(batch) * width);
+    Device dc((codes.size() + 3) / 4), ds((scales.size() + 1) / 2);
+    check(hipMemcpy(dfresh.p, fresh.data(), fresh.size() * sizeof(float), hipMemcpyHostToDevice));
+    check(hipMemcpy(ddecoded.p, decoded.data(), decoded.size() * sizeof(float), hipMemcpyHostToDevice));
+    check(hipMemcpy(dc.p, codes.data(), codes.size(), hipMemcpyHostToDevice));
+    check(hipMemcpy(ds.p, scales.data(), scales.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    auto append = [&](LayerIndex& idx, const float* keys, int from, int to) {
+        update_index_f32(idx, keys + size_t(from) * width, from, to - from, heads, dim, nullptr);
+    };
+    auto catch_up = [&](LayerIndex& idx, int pos, bool resident) {
+        catch_up_index(idx, pos, end, batch, heads, dim, nullptr, [&](int first, int rows) {
+            if (!resident) return dfresh.p + size_t(first) * width;
+            gather_q8_keys(reinterpret_cast<const int8_t*>(dc.p),
+                           reinterpret_cast<const uint16_t*>(ds.p), scratch.p, first, rows, heads, nullptr);
+            return scratch.p;
+        });
+    };
+    auto prototypes = [&](const LayerIndex& idx) {
+        const size_t bytes = size_t(end / kSubBlockSize) * heads * kPrototypeBytes;
+        std::vector<uint8_t> result(bytes);
+        check(hipMemcpy(result.data(), idx.d_sub_means, bytes, hipMemcpyDeviceToHost));
+        return result;
+    };
+    LayerIndex original, delayed_fp32, eager, deferred;
+    for (LayerIndex* idx : {&original, &delayed_fp32, &eager, &deferred}) {
+        idx->ensure_capacity(end, heads);
+        append(*idx, dfresh.p, 0, prompt);
+    }
+    for (int p = prompt; p < continuation; ++p) {
+        append(original, dfresh.p, p, p + 1);
+        append(eager, ddecoded.p, p, p + 1);
+    }
+    catch_up(delayed_fp32, continuation, false);
+    catch_up(deferred, continuation, true);
+    for (LayerIndex* idx : {&original, &delayed_fp32, &eager, &deferred})
+        append(*idx, dfresh.p, continuation, end);
+    const auto expected = prototypes(original);
+    require(expected == prototypes(delayed_fp32), "deferred append must preserve the order of the original FP32 sums");
+    const auto resident = prototypes(deferred);
+    require(expected != resident, "lossy resident catch-up must not be mistaken for original-FP32 parity");
+    require(prototypes(eager) == resident, "resident catch-up must match eager append of resident keys bit for bit");
+
+    // Rewind into a completed sub-block, then replace the old continuation.
+    // The clipped sub-block's retained rows are cache-decoded as in production.
+    append(eager, ddecoded.p, rewind - rewind % kSubBlockSize, rewind);
+    catch_up(deferred, rewind, true);
+    append(eager, ddecoded.p, rewind, end);
+    append(deferred, ddecoded.p, rewind, end);
+    require(prototypes(eager) == prototypes(deferred), "rewind must not retain old completed or partial prototypes");
 }
 void run() {
     constexpr int heads = 2, kv = 2, dim = 256, anchor = 4096, end = 4096 + 16;
@@ -105,8 +344,9 @@ void run() {
 
     // Make the last sparse segment straddle the protected-tail boundary.
     constexpr int sparse_end = anchor + 7;
-    require(anchor + sparse_prompt_rows(135, cfg.protected_tail) == sparse_end &&
-            sparse_prompt_rows(127, cfg.protected_tail) == 0, "protected suffix boundary");
+    require(sparse_prompt_end(anchor, anchor + 135, anchor + 135, cfg.protected_tail) == sparse_end &&
+            sparse_prompt_end(anchor, anchor + 127, anchor + 127, cfg.protected_tail) == anchor,
+            "protected suffix boundary");
     require(plan_prefill_spans_f32(idx, cfg, dq.p, q_start, anchor, sparse_end, heads, kv, dim,
             changed, nullptr, nullptr, nullptr), "short final sparse segment");
     require(changed.back().k0 + changed.back().m == sparse_end,
@@ -141,10 +381,9 @@ void run() {
 
     // Verify actual allocation accounting, independent of the quantized data.
     const size_t active_bytes = size_t(kv) * dim * sizeof(float);
-    const size_t score_bytes = size_t(incremental.cap_scores) * sizeof(float);
     const size_t bytes = incremental.allocated_bytes();
     require(incremental.cap_blocks > 0, "index capacity is allocated");
-    const size_t per_block_head = (bytes - active_bytes - score_bytes) /
+    const size_t per_block_head = (bytes - active_bytes) /
         (size_t(incremental.cap_blocks) * size_t(kv));
     require(per_block_head == size_t(kSubBlocksPerBlock) * (dim + sizeof(float)),
             "one signed byte per dimension and one FP32 step per prototype");
@@ -229,11 +468,47 @@ void run() {
     queries[0] = std::numeric_limits<float>::infinity();
     check(hipMemcpy(dq.p, queries.data(), queries.size() * sizeof(float), hipMemcpyHostToDevice));
     require(!plan_prefill_spans_f32(other, cfg, dq.p, q_start, anchor, end, heads, kv, dim, inc, nullptr, nullptr, nullptr), "non-finite query must fall back");
+
+    // The planner must capture without a D2H copy or sync; replay must read
+    // the current device queries and replace sparse support with dense fallback.
+    const auto words = plan_workspace_words(end, heads);
+    Device work(words);
+    DevicePlan plan;
+    require(!plan_prefill_rows_f32(idx, cfg, dq.p, q_start, anchor, end, heads, kv, dim,
+            end + cfg.protected_tail - 1, reinterpret_cast<int*>(work.p), words, plan, nullptr),
+            "a sparse tile must not overlap the protected prompt suffix");
+    hipStream_t stream;
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+    require(plan_prefill_rows_f32(idx, cfg, dq.p, q_start, anchor, end, heads, kv, dim,
+            end + cfg.protected_tail, reinterpret_cast<int*>(work.p), words, plan, stream), "record plan");
+    check(hipStreamEndCapture(stream, &graph));
+    check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    const float finite = 10.f;
+    int rows = 0;
+    check(hipMemcpyAsync(dq.p, &finite, sizeof(finite), hipMemcpyHostToDevice, stream));
+    check(hipGraphLaunch(exec, stream));
+    check(hipStreamSynchronize(stream));
+    check(hipMemcpy(&rows, plan.count, sizeof(rows), hipMemcpyDeviceToHost));
+    require(rows == plan.sparse_rows && rows < end, "recorded finite query selects its exact sparse budget");
+    check(hipMemcpyAsync(dq.p, queries.data(), sizeof(float), hipMemcpyHostToDevice, stream));
+    check(hipGraphLaunch(exec, stream));
+    check(hipStreamSynchronize(stream));
+    check(hipMemcpy(&rows, plan.count, sizeof(rows), hipMemcpyDeviceToHost));
+    require(rows == end, "recorded non-finite query restores the dense prefix");
+    check(hipGraphExecDestroy(exec));
+    check(hipGraphDestroy(graph));
+    check(hipStreamDestroy(stream));
 }
 }
 int main() {
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess) { std::fprintf(stderr, "no HIP device\n"); return 1; }
     run();
+    check_chunked_reuse();
+    check_grouped_terminus();
+    check_decode_gap();
     std::puts("bfla v5 causal index tests passed");
 }

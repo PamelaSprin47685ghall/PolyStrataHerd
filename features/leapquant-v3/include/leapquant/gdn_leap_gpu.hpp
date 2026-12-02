@@ -5,21 +5,18 @@
 
 namespace herd::leapquant {
 
-// Compact LeapQuant V5 head state stored at native compact stride (41,024 bytes/head
-// instead of upstream's 65,536-byte 128x128 FP32 matrix -> 37.4% real physical VRAM
-// reduction across every GDN layer, sequence slot, and speculative snapshot).
-//
-// LQV5HEAD = clean break from LQV4HEAD (45,136 B, W=16).  Preserves group-4 INT8
-// residuals (32 FP16 scales per 128-wide row, 1 scale per packed uint32 word) and
-// rank-4 low-rank outer-product compensation with a W=12 deferred journal (the W=8
-// variant drifted the materialized state to 2.77e-3, above the 2.5e-3 quality bar;
-// W=12 restores proven accuracy while still saving 24,512 B/head vs the native slot).
-inline constexpr std::uint64_t kPackMagic = 0x4C51563548454144ull;  // "LQV5HEAD"
+// LQV8HEAD encodes Eq.7-smoothed residuals in aligned 16-key tiles. The
+// smoothing factors belong to key rows, reduced across each slice of 32
+// output rows. Each four-key group shares a scale. Signed nine-bit codes
+// use a byte tile and a separate, compact sign plane.
+inline constexpr std::uint64_t kPackMagic = 0x4C51563848454144ull;  // "LQV8HEAD"
 inline constexpr int kHeadDim = 128;
 inline constexpr int kMaxRank = 4;
-inline constexpr int kMaxWindow = 12;
+inline constexpr int kDecodeSlices = 4;
+inline constexpr int kDecodeRows = kHeadDim / kDecodeSlices;
+inline constexpr int kMaxWindow = 16;
 inline constexpr int kGroupDim = 4;
-inline constexpr int kGroupsPerRow = kHeadDim / kGroupDim;  // 32
+inline constexpr int kGroupsPerRow = kHeadDim / kGroupDim;
 
 // Uncompressed native FP32 head state geometry (for materialize / upgrade_from_fp32).
 inline constexpr std::size_t kFp32HeadFloats = std::size_t(kHeadDim) * std::size_t(kHeadDim);
@@ -36,40 +33,43 @@ struct alignas(8) PackedHeadHeader {
 };
 
 struct PackedJournalEntry {
-    float decay;
-    float k[kHeadDim];
-    float d[kHeadDim];
+    std::uint16_t k[kHeadDim];  // FP16 normalized key
+    std::uint16_t d[kHeadDim];  // FP16 journal delta; commit uses the FP32 current delta
 };
 
-// residual[j][i] holds the INT8 code of element (j, i).  group_scale[j][g] is the
-// IEEE-754 half bit pattern of the scale that decodes columns [4g, 4g+4) of row
-// j: value = scale * int8_code.  A non-finite scale (kHalfNanBits) marks a group
+// residual[j][i] holds the low byte of a signed nine-bit code.
+// residual_sign[j][i / 16] holds its high bit at i % 16. group_scale[j][g] is the
+// IEEE-754 half bit pattern for its group of adjacent keys. Reconstruction
+// multiplies the code by the group scale and by the per-key smooth factor.
+// A non-finite scale (kHalfNanBits) marks a group
 // that received non-finite input; readers propagate NaN instead of clipping.
 struct PackedHead {
     PackedHeadHeader hdr;
-    std::int8_t residual[kHeadDim][kHeadDim];
+    std::uint8_t residual[kHeadDim][kHeadDim];
     std::uint16_t group_scale[kHeadDim][kGroupsPerRow];
+    std::uint16_t smooth[kDecodeSlices][kHeadDim];
     float comp_u[kMaxRank][kHeadDim];
     float comp_v[kMaxRank][kHeadDim];
-    PackedJournalEntry journal[kMaxWindow];
+    // The Wth token is consumed directly by the boundary commit.
+    PackedJournalEntry journal[kMaxWindow - 1];
+    float decay[kMaxWindow - 1];
+    std::uint16_t residual_sign[kHeadDim][kHeadDim / 16];  // one sign bit per nine-bit code
+    std::uint32_t arrivals;  // CTA completion counter; zero between decode steps
 };
 
 inline constexpr std::size_t kPackedHeadBytes = sizeof(PackedHead);
 inline constexpr std::size_t kPackedHeadFloats = kPackedHeadBytes / sizeof(float);
 
 static_assert(sizeof(PackedHeadHeader) == 16, "PackedHeadHeader must be 16 bytes");
-static_assert(sizeof(PackedJournalEntry) == 1028, "PackedJournalEntry must be 1028 bytes");
+static_assert(sizeof(PackedJournalEntry) == 512, "PackedJournalEntry must be 512 bytes");
 static_assert(sizeof(PackedHead::group_scale) == std::size_t(kHeadDim) * kGroupsPerRow * 2,
               "group_scale must be 2 bytes per (row, group)");
 static_assert(offsetof(PackedHead, hdr) == 0, "hdr offset mismatch");
 static_assert(offsetof(PackedHead, residual) == 16, "residual offset mismatch");
 static_assert(offsetof(PackedHead, group_scale) == 16400, "group_scale offset mismatch");
-static_assert(offsetof(PackedHead, comp_u) == 24592, "comp_u offset mismatch");
-static_assert(offsetof(PackedHead, comp_v) == 26640, "comp_v offset mismatch");
-static_assert(offsetof(PackedHead, journal) == 28688, "journal offset mismatch");
-static_assert(kPackedHeadBytes == 41024, "PackedHead size must be exactly 41,024 bytes");
+static_assert(offsetof(PackedHead, journal) % 16 == 0, "journal keys must be vector aligned");
+static_assert(kPackedHeadBytes == 39504, "PackedHead must retain its compact aligned stride");
 static_assert(kPackedHeadBytes % 16 == 0, "PackedHead must be 16-byte aligned");
-static_assert(kPackedHeadFloats == 10256, "PackedHead float stride must be 10,256");
 static_assert(kPackedHeadBytes <= kFp32HeadBytes, "PackedHead must fit inside native FP32 slot");
 
 struct Config {
@@ -79,7 +79,7 @@ struct Config {
 };
 
 // Parse HERD_LEAP (unset/""/"0"/"off"/"none" => disabled; "1"/"on" => enabled; else fail-closed abort),
-// plus optional HERD_LEAP_WINDOW ([1,12]) and HERD_LEAP_RANK ([0,4]).
+// plus optional HERD_LEAP_WINDOW ([1,16]) and HERD_LEAP_RANK ([0,4]).
 Config parse_config_from_env();
 
 // Mirrors strata::poly::SeqStates layout without requiring upstream headers.
@@ -93,8 +93,8 @@ struct SeqBatch {
 };
 
 // Compact-stride compressed-state replacement for strata::poly::gdn_step (dim == 128).
-// Each head slot occupies kPackedHeadFloats floats (41,024 B).  Zero-initialized slots
-// upgrade in place to LQV5HEAD without reading past kPackedHeadFloats; non-zero slots
+// Each head slot occupies kPackedHeadFloats floats.  Zero-initialized slots
+// upgrade in place to LQV8HEAD without reading past kPackedHeadFloats; non-zero slots
 // lacking kPackMagic fail-closed by poisoning outputs with NaN.
 void leap_gdn_step(
     float* qkv,
@@ -136,7 +136,18 @@ void leap_gdn_step_seqs(
     void* stream,
     const Config& cfg);
 
-// Decompress compact [v_heads][kPackedHeadFloats] LQV5HEAD state into separate
+// Chunkwise WY prefill: FP32 through the full prompt block and a single
+// compact encode at the boundary. The FP32 primitive uses caller-owned
+// workspace and is capture-safe; the compact wrapper uses one shared buffer.
+std::size_t leap_gdn_prefill_workspace_bytes(int heads);
+void leap_gdn_prefill_fp32(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                          float* state, const float* z, const float* o_norm, float* out,
+                          int heads, int keys, int rows, float eps, void* stream, void* workspace);
+void leap_gdn_prefill(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                     float* compact, const float* z, const float* o_norm, float* out,
+                     int heads, int keys, int rows, float eps, void* stream, const Config& cfg);
+
+// Decompress compact [v_heads][kPackedHeadFloats] LQV8HEAD state into separate
 // [v_heads][128][128] FP32 buffer dst_fp32.  src_compact and dst_fp32 must not alias.
 void leap_gdn_materialize(
     const float* src_compact,
@@ -146,7 +157,7 @@ void leap_gdn_materialize(
     void* stream);
 
 // Compress full [v_heads][128][128] FP32 state src_fp32 into separate compact
-// [v_heads][kPackedHeadFloats] LQV5HEAD buffer dst_compact.  src_fp32 and dst_compact
+// [v_heads][kPackedHeadFloats] LQV8HEAD buffer dst_compact.  src_fp32 and dst_compact
 // must not alias.
 void leap_gdn_upgrade_from_fp32(
     const float* src_fp32,
@@ -156,8 +167,8 @@ void leap_gdn_upgrade_from_fp32(
     const Config& cfg,
     void* stream);
 
-// Spinlock-guarded persistent 2 MiB (v_heads * 65,536 B) FP32 device scratch buffer
-// used by Qwen35::gdn_block_pass so compact B.s never overflows during upstream FP32 calls.
+// Spinlock-guarded one-layer FP32 device buffer with a fixed WY coefficient tail.
+// A graph using the FP32 matrix can pin the base address for replay.
 bool leap_gdn_stream_is_capturing(void* stream);
 float* leap_gdn_fp32_scratch_acquire(int v_heads, int dim, void* stream = nullptr);
 void leap_gdn_fp32_scratch_release(void* stream);

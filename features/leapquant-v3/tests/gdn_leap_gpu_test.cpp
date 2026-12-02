@@ -74,13 +74,14 @@ void download(std::vector<T>& dst, const T* src) {
     }
 }
 
+template <class State>
 void cpu_gdn_step(
     std::vector<float>& qkv,
     std::vector<float>& alpha,
     std::vector<float>& beta,
     const std::vector<float>& dt,
     const std::vector<float>& a,
-    std::vector<double>& s,
+    std::vector<State>& s,
     const std::vector<float>& z,
     const std::vector<float>& o_norm,
     std::vector<float>& out,
@@ -129,18 +130,18 @@ void cpu_gdn_step(
             const int hk = h % k_heads;
             const float* qn = x + std::size_t(hk) * dim;
             const float* kn = x + keys + std::size_t(hk) * dim;
-            const double dc = double(alpha[std::size_t(r) * n_head + h]);
-            const double be = double(beta[std::size_t(r) * n_head + h]);
+            const State dc = alpha[std::size_t(r) * n_head + h];
+            const State be = beta[std::size_t(r) * n_head + h];
             for (int j = 0; j < dim; ++j) {
-                double* col = s.data() + (std::size_t(h) * dim + j) * dim;
-                const double v = double(x[2 * keys + std::size_t(h) * dim + j]);
-                double sk = 0.0;
-                for (int i = 0; i < dim; ++i) sk += col[i] * dc * double(kn[i]);
-                const double d = (v - sk) * be;
-                double o = 0.0;
+                State* col = s.data() + (std::size_t(h) * dim + j) * dim;
+                const State v = x[2 * keys + std::size_t(h) * dim + j];
+                State sk = 0;
+                for (int i = 0; i < dim; ++i) sk += col[i] * dc * State(kn[i]);
+                const State d = (v - sk) * be;
+                State o = 0;
                 for (int i = 0; i < dim; ++i) {
-                    col[i] = col[i] * dc + double(kn[i]) * d;
-                    o += col[i] * double(qn[i]);
+                    col[i] = col[i] * dc + State(kn[i]) * d;
+                    o += col[i] * State(qn[i]);
                 }
                 out[std::size_t(r) * d_inner + std::size_t(h) * dim + j] = float(o);
             }
@@ -209,13 +210,11 @@ double rel_l2_finite(const std::vector<float>& got, const std::vector<float>& re
 }
 
 void verify_packed_invariants(const std::vector<float>& compact_state, int n_head, std::uint32_t expect_j) {
-    require(sizeof(PackedHead) == 41024, "PackedHead must be 41,024 bytes");
-    require(kPackedHeadFloats == 10256, "kPackedHeadFloats must be 10,256");
     require(compact_state.size() == std::size_t(n_head) * kPackedHeadFloats, "compact buffer size exact");
     for (int h = 0; h < n_head; ++h) {
         PackedHead ph{};
         std::memcpy(&ph, compact_state.data() + std::size_t(h) * kPackedHeadFloats, sizeof(PackedHead));
-        require(ph.hdr.magic == kPackMagic, "head must carry LQV5HEAD magic");
+        require(ph.hdr.magic == kPackMagic, "head must carry LQV8HEAD magic");
         require(ph.hdr.j_count == expect_j, "unexpected journal count");
         require(ph.hdr.rank <= static_cast<std::uint32_t>(kMaxRank), "rank in range");
         for (int j = 0; j < kHeadDim; ++j) {
@@ -225,7 +224,8 @@ void verify_packed_invariants(const std::vector<float>& compact_state, int n_hea
                         "group_scale must be strictly positive finite");
             }
             for (int i = 0; i < kHeadDim; ++i) {
-                require(ph.residual[j][i] != -128, "residual must never emit -128");
+                const bool negative = (ph.residual_sign[j][i / 16] >> (i % 16)) & 1u;
+                require(!negative || ph.residual[j][i] != 0, "residual must never emit -256");
             }
         }
     }
@@ -239,7 +239,7 @@ void test_env_config() {
     };
     set_clean();
     Config c0 = parse_config_from_env();
-    require(!c0.enabled && c0.window == 12 && c0.rank == 4, "unset defaults (window=12 rank=4)");
+    require(!c0.enabled && c0.window == 16 && c0.rank == 4, "unset defaults (window=16 rank=4)");
 
     setenv("HERD_LEAP", "", 1);
     setenv("HERD_LEAP_WINDOW", "1", 1);
@@ -264,13 +264,14 @@ void test_env_config() {
     setenv("HERD_LEAP", "on", 1);
     require(parse_config_from_env().enabled, "on enabled");
     set_clean();
-    std::printf("PASS: parse_config_from_env (defaults window=12 rank=4, compact=41024B)\n");
+    std::printf("PASS: parse_config_from_env (defaults window=%d rank=%d, compact=%zu B)\n",
+                kMaxWindow, kMaxRank, kPackedHeadBytes);
 }
 
 void test_zero_init_40_steps_compact() {
     constexpr int n_head = 4, k_heads = 2, total_steps = 40;
     constexpr float norm_eps = 1e-6f;
-    Config cfg{true, 12, 4};
+    Config cfg{true, kMaxWindow, 4};
 
     const StepInputs in = make_inputs(n_head, k_heads, total_steps, 1001u);
     std::vector<float> ref_qkv = in.qkv, ref_a = in.alpha, ref_b = in.beta, ref_out;
@@ -278,7 +279,7 @@ void test_zero_init_40_steps_compact() {
     cpu_gdn_step(ref_qkv, ref_a, ref_b, in.dt, in.a, ref_s, in.z, in.o_norm, ref_out,
                  n_head, k_heads, total_steps, norm_eps);
 
-    // Allocate EXACT compact stride (41,024 B/head) — proving zero OOB past compact slot!
+    // Allocate exactly the compact stride, with no FP32 backing state.
     DevBuf<float> d_qkv(in.qkv.size()), d_a(in.alpha.size()), d_b(in.beta.size());
     DevBuf<float> d_dt(in.dt.size()), d_avec(in.a.size()), d_z(in.z.size()), d_on(in.o_norm.size());
     DevBuf<float> d_s(std::size_t(n_head) * kPackedHeadFloats);
@@ -300,11 +301,10 @@ void test_zero_init_40_steps_compact() {
     download(got_out, d_out.p);
     download(raw_s, d_s.p);
 
-    // 40 % 12 == 4 (three W=12 window commits, 4 rows pending in the journal).
-    verify_packed_invariants(raw_s, n_head, 4u);
+    verify_packed_invariants(raw_s, n_head, total_steps % kMaxWindow);
     const double err = rel_l2_finite(got_out, ref_out);
-    std::printf("PASS: 40-step compact (41024B/head, 3 W=12 commits, rank=4 g4 int8), output rel_l2=%.6g\n", err);
-    require(err < 2.5e-3, "40-step compressed output drift must stay below 2.5e-3");
+    std::printf("PASS: 40-step compact (W=%d, rank=%d), output rel_l2=%.6g\n", cfg.window, cfg.rank, err);
+    require(err <= 0.00055, "40-step compressed output drift exceeds fidelity gate");
 
     // Materialize compact -> separate FP32 buffer and compare against CPU FP64 final state.
     DevBuf<float> d_mat(std::size_t(n_head) * kFp32HeadFloats);
@@ -317,9 +317,9 @@ void test_zero_init_40_steps_compact() {
     for (std::size_t i = 0; i < ref_s.size(); ++i) ref_sf[i] = float(ref_s[i]);
     const double s_err = rel_l2_finite(mat_fp32, ref_sf);
     std::printf("PASS: materialize compact->FP32, state rel_l2=%.6g\n", s_err);
-    require(s_err < 2.5e-3, "materialized state drift must stay below 2.5e-3");
+    require(s_err <= 0.00085, "materialized state drift exceeds fidelity gate");
 
-    // The same prefill split across calls must preserve the window phase and result.
+    // The same compact recurrence split across calls must preserve the window phase and result.
     DevBuf<float> chunk_qkv(in.qkv.size()), chunk_a(in.alpha.size()), chunk_b(in.beta.size());
     DevBuf<float> chunk_s(d_s.n), chunk_out(d_out.n);
     upload(chunk_qkv.p, in.qkv); upload(chunk_a.p, in.alpha); upload(chunk_b.p, in.beta);
@@ -340,17 +340,129 @@ void test_zero_init_40_steps_compact() {
     require(chunk_result == got_out, "chunked prefill output must match continuous prefill");
     require(std::memcmp(chunk_state.data(), raw_s.data(), raw_s.size() * sizeof(float)) == 0,
             "chunked prefill state must match continuous prefill");
-    require(rel_l2_finite(chunk_result, ref_out) < 2.5e-3, "chunked prefill output drift");
+    require(rel_l2_finite(chunk_result, ref_out) <= 0.001002, "chunked prefill output drift");
     std::printf("PASS: chunked compact prefill versus FP32 reference and continuous state\n");
+}
+
+void test_skinny_graph_across_boundary() {
+    constexpr int heads = 32, keys = 16, rows = 2 * kMaxWindow + 1;
+    constexpr std::size_t inner = heads * kHeadDim, width = (heads + 2 * keys) * kHeadDim;
+    constexpr float eps = 1e-6f;
+    const Config cfg{true, kMaxWindow, kMaxRank};
+    const auto in = make_inputs(heads, keys, rows, 2601u);
+    DevBuf<float> q(in.qkv.size()), a(in.alpha.size()), b(in.beta.size()), dt(in.dt.size()), av(in.a.size()),
+                  z(in.z.size()), on(in.o_norm.size()), out(in.z.size()), state(heads * kPackedHeadFloats),
+                  matrix(heads * kFp32HeadFloats);
+    upload(dt.p, in.dt); upload(av.p, in.a); upload(z.p, in.z); upload(on.p, in.o_norm);
+    hipStream_t stream;
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "skinny stream");
+    hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal), "skinny capture");
+    for (int i = 0; i < rows; ++i)
+        leap_gdn_step(q.p + i * width, a.p + i * heads, b.p + i * heads, dt.p, av.p, state.p,
+                      z.p + i * inner, on.p, out.p + i * inner, kHeadDim, heads, keys,
+                      1, eps, stream, nullptr, 0, 0, cfg);
+    hip_check(hipStreamEndCapture(stream, &graph), "skinny end capture");
+    hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "skinny instantiate");
+    std::vector<float> actual(out.n), materialized(matrix.n);
+    auto fetch = [&] {
+        leap_gdn_materialize(state.p, matrix.p, heads, kHeadDim, stream);
+        hip_check(hipStreamSynchronize(stream), "skinny sync");
+        download(actual, out.p);
+        download(materialized, matrix.p);
+    };
+    auto reset = [&] {
+        upload(q.p, in.qkv); upload(a.p, in.alpha); upload(b.p, in.beta);
+        hip_check(hipMemsetAsync(state.p, 0, state.n * sizeof(float), stream), "skinny reset");
+    };
+    reset();
+    leap_gdn_step(q.p, a.p, b.p, dt.p, av.p, state.p, z.p, on.p, out.p, kHeadDim,
+                  heads, keys, rows, eps, stream, nullptr, 0, 0, cfg);
+    fetch();
+    const auto expected = actual, expected_state = materialized;
+    reset();
+    hip_check(hipGraphLaunch(exec, stream), "skinny replay");
+    fetch();
+    const auto o_err = rel_l2_finite(actual, expected), s_err = rel_l2_finite(materialized, expected_state);
+    std::printf("Skinny decode / compact verify parity across two commits: output %.6g, state %.6g\n",
+                o_err, s_err);
+    require(o_err < 2e-4 && s_err < 5e-4, "skinny decode must carry the same recurrence through commit");
+    const auto first_output = actual, first_state = materialized;
+    for (int replay = 0; replay < 3; ++replay) {
+        reset();
+        hip_check(hipGraphLaunch(exec, stream), "skinny replay from identical state");
+        fetch();
+        require(actual == first_output && materialized == first_state,
+                "different CTA arrival order must not alter replay output or state");
+    }
+    hip_check(hipGraphExecDestroy(exec), "skinny destroy executable graph");
+    hip_check(hipGraphDestroy(graph), "skinny destroy graph");
+    hip_check(hipStreamDestroy(stream), "skinny destroy stream");
+}
+
+void test_wy_prefill_differential() {
+    constexpr int heads = 3, keys = 2, rows = 355;
+    constexpr float eps = 1e-6f;
+    constexpr std::size_t inner = heads * kHeadDim, width = (2 * keys + heads) * kHeadDim;
+    auto in = make_inputs(heads, keys, rows, 83197u);
+    // Cover a hybrid of reset, slow decay, saturated gates, and partial tiles.
+    in.a = {-7.0f, -0.003f, 0.0f};
+    in.alpha[65 * heads] = 50.0f;  // reset at the first row of a full C=64 chunk
+    in.alpha[97 * heads] = 50.0f;  // reset across the two half-chunks
+    in.beta[49 * heads + 1] = -30.0f;
+    in.beta[64 * heads + 1] = 20.0f;
+    for (std::size_t i = 0; i < width; ++i) in.qkv[256 * width + i] *= 1e-5f;
+    std::vector<float> start(heads * kFp32HeadFloats);
+    for (std::size_t i = 0; i < start.size(); ++i) start[i] = 0.02f * std::sin(float(i) * 0.13f);
+    auto rq = in.qkv, ra = in.alpha, rb = in.beta;
+    auto rs = start;
+    std::vector<float> expected;
+    cpu_gdn_step(rq, ra, rb, in.dt, in.a, rs, in.z, in.o_norm, expected, heads, keys, rows, eps);
+
+    DevBuf<float> q(in.qkv.size()), a(in.alpha.size()), b(in.beta.size()), dt(in.dt.size()), av(in.a.size()),
+                  z(in.z.size()), on(in.o_norm.size()), state(start.size()), out(in.z.size());
+    DevBuf<std::byte> workspace(leap_gdn_prefill_workspace_bytes(heads));
+    upload(q.p, in.qkv); upload(a.p, in.alpha); upload(b.p, in.beta);
+    upload(dt.p, in.dt); upload(av.p, in.a); upload(z.p, in.z); upload(on.p, in.o_norm);
+    upload(state.p, start);
+
+    hipStream_t stream;
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "WY stream");
+    hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal), "WY capture");
+    auto step = [&](int first, int count) {
+        leap_gdn_prefill_fp32(q.p + first * width, a.p + first * heads, b.p + first * heads, dt.p, av.p,
+                             state.p, z.p + first * inner, on.p, out.p + first * inner,
+                             heads, keys, count, eps, stream, workspace.p);
+    };
+    step(0, 1);
+    step(1, 64);            // full-chunk specialization
+    step(65, rows - 65);    // crosses a workspace slab and ends in a partial chunk
+    hip_check(hipStreamEndCapture(stream, &graph), "WY end capture");
+    hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "WY instantiate");
+    hip_check(hipGraphLaunch(exec, stream), "WY replay");
+    hip_check(hipStreamSynchronize(stream), "WY sync");
+    std::vector<float> got(out.n), matrix(state.n);
+    download(got, out.p);
+    download(matrix, state.p);
+    const double o_err = rel_l2_finite(got, expected), s_err = rel_l2_finite(matrix, rs);
+    std::printf("WY differential (FP32, captured): output rel_l2=%.6g state rel_l2=%.6g\n", o_err, s_err);
+    require(o_err < 1e-4 && s_err < 1e-4, "WY output and final state must match the sequential recurrence");
+    hip_check(hipGraphExecDestroy(exec), "WY destroy executable graph");
+    hip_check(hipGraphDestroy(graph), "WY destroy graph");
+    hip_check(hipStreamDestroy(stream), "WY destroy stream");
 }
 
 void test_full_journal_on_entry() {
     constexpr int heads = 1;
     const StepInputs in = make_inputs(heads, heads, 1, 9090u);
     PackedHead full{};
-    full.hdr.magic = kPackMagic; full.hdr.rank = kMaxRank; full.hdr.j_count = kMaxWindow;
+    full.hdr.magic = kPackMagic; full.hdr.rank = kMaxRank; full.hdr.j_count = 12;
     for (auto& row : full.group_scale) for (auto& scale : row) scale = 0x3c00u;
-    for (auto& entry : full.journal) entry.decay = 1.0f;
+    for (auto& slice : full.smooth) for (auto& smooth : slice) smooth = 0x3c00u;
+    for (auto& decay : full.decay) decay = 1.0f;
     DevBuf<float> full_s(kPackedHeadFloats), empty_s(kPackedHeadFloats);
     hip_check(hipMemcpy(full_s.p, &full, sizeof(full), hipMemcpyHostToDevice), "upload full journal");
     hip_check(hipMemset(empty_s.p, 0, sizeof(full)), "zero comparison state");
@@ -372,7 +484,7 @@ void test_full_journal_on_entry() {
     std::printf("PASS: full journal committed before append\n");
 }
 
-void test_fp32_upgrade_and_scratch_roundtrip() {
+void test_two_wy_prefills_and_checkpoint() {
     constexpr int n_head = 2, k_heads = 2, steps = 20;
     constexpr float norm_eps = 1e-6f;
     Config cfg{true, 8, 4};
@@ -396,27 +508,35 @@ void test_fp32_upgrade_and_scratch_roundtrip() {
         }
     }
 
-    // Compress FP32 -> compact via leap_gdn_upgrade_from_fp32, verify zero-loss scratch cycle.
+    const StepInputs prefill = make_inputs(n_head, k_heads, steps, 9103u);
+    auto run_prefill = [&](std::vector<double>& state) {
+        std::vector<float> q = prefill.qkv, a = prefill.alpha, b = prefill.beta, unused;
+        cpu_gdn_step(q, a, b, prefill.dt, prefill.a, state, prefill.z, prefill.o_norm, unused,
+                     n_head, k_heads, steps, norm_eps);
+    };
+    std::vector<double> ref_s(init_s.begin(), init_s.end());
     DevBuf<float> d_fp32(init_s.size()), d_compact(std::size_t(n_head) * kPackedHeadFloats);
     upload(d_fp32.p, init_s);
     leap_gdn_upgrade_from_fp32(d_fp32.p, d_compact.p, n_head, kHeadDim, cfg, nullptr);
 
-    // Exercise spinlock-guarded scratch acquire -> materialize -> re-upgrade -> release.
-    float* scratch = leap_gdn_fp32_scratch_acquire(n_head, kHeadDim);
-    leap_gdn_materialize(d_compact.p, scratch, n_head, kHeadDim, nullptr);
-    leap_gdn_upgrade_from_fp32(scratch, d_compact.p, n_head, kHeadDim, cfg, nullptr);
-    leap_gdn_fp32_scratch_release(nullptr);
-
     const StepInputs in = make_inputs(n_head, k_heads, steps, 3003u);
     std::vector<float> ref_qkv = in.qkv, ref_a = in.alpha, ref_b = in.beta, ref_out;
-    std::vector<double> ref_s(init_s.size());
-    for (std::size_t i = 0; i < init_s.size(); ++i) ref_s[i] = double(init_s[i]);
-    cpu_gdn_step(ref_qkv, ref_a, ref_b, in.dt, in.a, ref_s, in.z, in.o_norm, ref_out,
-                 n_head, k_heads, steps, norm_eps);
-
     DevBuf<float> d_qkv(in.qkv.size()), d_a(in.alpha.size()), d_b(in.beta.size());
     DevBuf<float> d_dt(in.dt.size()), d_avec(in.a.size()), d_z(in.z.size()), d_on(in.o_norm.size());
     DevBuf<float> d_out(std::size_t(steps) * n_head * kHeadDim);
+    upload(d_dt.p, prefill.dt); upload(d_avec.p, prefill.a);
+    upload(d_z.p, prefill.z); upload(d_on.p, prefill.o_norm);
+    // Re-upload the mutable inputs, not the state: the second GPU prefill
+    // must materialize the compact boundary produced by the first.
+    for (int chunk = 0; chunk < 2; ++chunk) {
+        run_prefill(ref_s);
+        upload(d_qkv.p, prefill.qkv); upload(d_a.p, prefill.alpha); upload(d_b.p, prefill.beta);
+        leap_gdn_prefill(d_qkv.p, d_a.p, d_b.p, d_dt.p, d_avec.p, d_compact.p, d_z.p, d_on.p, d_out.p,
+                         n_head, k_heads, steps, norm_eps, nullptr, cfg);
+    }
+    cpu_gdn_step(ref_qkv, ref_a, ref_b, in.dt, in.a, ref_s, in.z, in.o_norm, ref_out,
+                 n_head, k_heads, steps, norm_eps);
+
     upload(d_qkv.p, in.qkv);
     upload(d_a.p, in.alpha);
     upload(d_b.p, in.beta);
@@ -427,15 +547,45 @@ void test_fp32_upgrade_and_scratch_roundtrip() {
 
     leap_gdn_step(d_qkv.p, d_a.p, d_b.p, d_dt.p, d_avec.p, d_compact.p, d_z.p, d_on.p, d_out.p,
                   kHeadDim, n_head, k_heads, steps, norm_eps, nullptr, nullptr, 0, 0u, cfg);
-    hip_check(hipDeviceSynchronize(), "fp32 upgrade sync");
+    hip_check(hipDeviceSynchronize(), "WY continuation sync");
 
     std::vector<float> got_out(d_out.n), raw_s(d_compact.n);
     download(got_out, d_out.p);
     download(raw_s, d_compact.p);
     verify_packed_invariants(raw_s, n_head, 4u);  // 20 % 8 == 4
     const double err = rel_l2_finite(got_out, ref_out);
-    std::printf("PASS: FP32->compact->scratch->compact + 20 steps (rank-4), output rel_l2=%.6g\n", err);
-    require(err < 5e-3, "FP32 upgrade round-trip output drift too large");
+    leap_gdn_materialize(d_compact.p, d_fp32.p, n_head, kHeadDim, nullptr);
+    std::vector<float> materialized(d_fp32.n), expected_state(ref_s.begin(), ref_s.end());
+    download(materialized, d_fp32.p);
+    const double state_err = rel_l2_finite(materialized, expected_state);
+    // A checkpoint after the two prefill codec cycles and the compact continuation
+    // must resume from the journal, not just the encoded boundary.
+    std::vector<float> checkpoint(raw_s.size());
+    leap_gdn_d2h_async(checkpoint.data(), d_compact.p, checkpoint.size() * sizeof(float), nullptr);
+    leap_gdn_stream_sync(nullptr);
+    DevBuf<float> restored(d_compact.n);
+    upload(restored.p, checkpoint);
+    auto resume = [&](float* state) {
+        upload(d_qkv.p, in.qkv);
+        upload(d_a.p, in.alpha);
+        upload(d_b.p, in.beta);
+        leap_gdn_step(d_qkv.p, d_a.p, d_b.p, d_dt.p, d_avec.p, state, d_z.p, d_on.p, d_out.p,
+                      kHeadDim, n_head, k_heads, 4, norm_eps, nullptr, nullptr, 0, 0u, cfg);
+        std::vector<float> result(4 * n_head * kHeadDim);
+        download(result, d_out.p);
+        return result;
+    };
+    const auto uninterrupted = resume(d_compact.p);
+    require(resume(restored.p) == uninterrupted, "restored checkpoint changes continuation output");
+    std::vector<float> restored_state(restored.n);
+    download(raw_s, d_compact.p);
+    download(restored_state, restored.p);
+    require(std::memcmp(raw_s.data(), restored_state.data(), raw_s.size() * sizeof(float)) == 0,
+            "restored checkpoint changes continuation state");
+
+    std::printf("Two GPU WY prefills -> compact decode -> save/restore: output rel_l2=%.6g state rel_l2=%.6g\n",
+                err, state_err);
+    require(err <= 0.001002 && state_err <= 0.001942, "Two GPU WY prefills and compact continuation exceed the fidelity gate");
 }
 
 void test_tiny_residual_scale() {
@@ -554,7 +704,7 @@ void test_batched_seqs_parity() {
     download(hb_snap, b_snap0.p);
     download(hs_snap, s_snap0.p);
     require(hb_snap == hs_snap, "leap_gdn_step_seqs compact snap mirror must be bit-identical");
-    std::printf("PASS: batched leap_gdn_step_seqs bit-exact parity (compact 41024B + snap)\n");
+    std::printf("PASS: batched leap_gdn_step_seqs bit-exact parity (compact state and snapshot)\n");
 }
 
 void test_snap_rollback_across_window_commit() {
@@ -616,11 +766,83 @@ void test_snap_rollback_across_window_commit() {
     run_steps(sB, next_tok, 1, nullptr, 0u, outB);
 
     require(outA == outB, "snap rollback across window commit must be bit-identical");
-    std::printf("PASS: snap mirror + rollback across window commit bit-exact (compact 41024B)\n");
+    std::printf("PASS: snap mirror + rollback across window commit bit-exact\n");
+}
+
+void test_verify_graph_snapshots(int rows) {
+    constexpr int heads = 4, keys = 2, prefix = 10;
+    constexpr auto slot = heads * kPackedHeadFloats;
+    constexpr auto matrix = heads * kFp32HeadFloats;
+    constexpr std::size_t inner = heads * kHeadDim, width = (heads + 2 * keys) * kHeadDim;
+    constexpr std::size_t stride = slot + 8;
+    const Config cfg{true, 12, 4};
+    constexpr float eps = 1e-6f;
+    const auto in = make_inputs(heads, keys, prefix + rows, 1001u);
+    DevBuf<float> q(in.qkv.size()), a(in.alpha.size()), b(in.beta.size()),
+                  dt(in.dt.size()), av(in.a.size()), z(in.z.size()), on(in.o_norm.size()),
+                  state(slot), seed(slot), snaps(3 * stride), out(in.z.size()), mat(matrix);
+    upload(q.p, in.qkv); upload(a.p, in.alpha); upload(b.p, in.beta);
+    upload(dt.p, in.dt); upload(av.p, in.a); upload(z.p, in.z); upload(on.p, in.o_norm);
+    hipStream_t stream;
+    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "verify stream");
+    hip_check(hipMemsetAsync(state.p, 0, slot * sizeof(float), stream), "verify zero state");
+    auto step = [&](int start, int count, float* snap, unsigned mask) {
+        leap_gdn_step(q.p + start * width, a.p + start * heads, b.p + start * heads, dt.p, av.p,
+                      state.p, z.p + start * inner, on.p, out.p + start * inner,
+                      kHeadDim, heads, keys, count, eps, stream, snap, stride, mask, cfg);
+    };
+    step(0, prefix, nullptr, 0);
+    hip_check(hipMemcpyAsync(seed.p, state.p, slot * sizeof(float), hipMemcpyDeviceToDevice, stream), "verify seed");
+    hip_check(hipStreamSynchronize(stream), "verify seed sync");
+
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal), "verify begin capture");
+    step(prefix, rows, snaps.p, 0b11u | (1u << (rows - 1)));  // before, at, and after commit
+    hip_check(hipStreamEndCapture(stream, &graph), "verify end capture");
+    hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "verify instantiate");
+    for (int replay = 0; replay < 2; ++replay) {
+        upload(q.p + prefix * width, std::vector<float>(in.qkv.begin() + prefix * width, in.qkv.end()));
+        upload(a.p + prefix * heads, std::vector<float>(in.alpha.begin() + prefix * heads, in.alpha.end()));
+        upload(b.p + prefix * heads, std::vector<float>(in.beta.begin() + prefix * heads, in.beta.end()));
+        hip_check(hipMemcpyAsync(state.p, seed.p, slot * sizeof(float), hipMemcpyDeviceToDevice, stream), "restore seed");
+        hip_check(hipMemsetAsync(snaps.p, 0, snaps.n * sizeof(float), stream), "clear snap slots");
+        hip_check(hipGraphLaunch(exec, stream), "verify replay");
+        hip_check(hipStreamSynchronize(stream), "verify replay sync");
+
+        auto compare = [&](int count, const float* compact, std::uint32_t pending) {
+            auto rq = in.qkv, ra = in.alpha, rb = in.beta;
+            std::vector<double> rs(matrix, 0.0);
+            std::vector<float> expected;
+            cpu_gdn_step(rq, ra, rb, in.dt, in.a, rs, in.z, in.o_norm, expected, heads, keys, count, eps);
+            std::vector<float> raw(slot), actual(matrix), got_out(count * inner);
+            download(raw, compact);
+            verify_packed_invariants(raw, heads, pending);
+            leap_gdn_materialize(compact, mat.p, heads, kHeadDim, stream);
+            hip_check(hipStreamSynchronize(stream), "verify materialize");
+            download(actual, mat.p);
+            download(got_out, out.p);
+            const std::vector<float> expected_state(rs.begin(), rs.end());
+            // Compare only the verify rows, so prefix outputs cannot dilute the metric.
+            got_out.erase(got_out.begin(), got_out.begin() + prefix * inner);
+            expected.erase(expected.begin(), expected.begin() + prefix * inner);
+            const double o_err = rel_l2_finite(got_out, expected), s_err = rel_l2_finite(actual, expected_state);
+            if (replay == 0) std::printf("n=%d graph verify through row %d: output rel_l2=%.6g state rel_l2=%.6g\n",
+                                         rows, count - prefix, o_err, s_err);
+            require(o_err <= 0.001002 && s_err <= 0.001942, "captured verify output and snapshot state drift");
+        };
+        compare(prefix + 1, snaps.p, 11);
+        compare(prefix + 2, snaps.p + stride, 0);
+        compare(prefix + rows, snaps.p + 2 * stride, rows - 2);
+        compare(prefix + rows, state.p, rows - 2);
+    }
+    hip_check(hipGraphExecDestroy(exec), "verify destroy executable graph");
+    hip_check(hipGraphDestroy(graph), "verify destroy graph");
+    hip_check(hipStreamDestroy(stream), "verify destroy stream");
 }
 
 void test_nonfinite_poison_and_corrupt_slot() {
-    constexpr int n_head = 2, k_heads = 2, rows = 1;
+    constexpr int n_head = 16, k_heads = 2, rows = 1;
     constexpr float norm_eps = 1e-6f;
     Config cfg{true, 8, 4};
 
@@ -641,7 +863,7 @@ void test_nonfinite_poison_and_corrupt_slot() {
     download(raw, d_compact.p);
     PackedHead ph{};
     std::memcpy(&ph, raw.data(), sizeof(PackedHead));
-    require(ph.hdr.magic == kPackMagic, "NaN FP32 upgrades to LQV5HEAD");
+    require(ph.hdr.magic == kPackMagic, "NaN FP32 upgrades to LQV8HEAD");
     require(ph.group_scale[3][kPoisonGroup] == kHalfNanBits, "non-finite group carries NaN sentinel");
     for (int g = 0; g < kGroupsPerRow; ++g) {
         if (g == kPoisonGroup) continue;
@@ -747,12 +969,15 @@ int main() {
     }
 
     test_zero_init_40_steps_compact();
+    test_skinny_graph_across_boundary();
+    test_wy_prefill_differential();
     test_full_journal_on_entry();
-    test_fp32_upgrade_and_scratch_roundtrip();
+    test_two_wy_prefills_and_checkpoint();
     test_tiny_residual_scale();
     test_rank_sweep();
     test_batched_seqs_parity();
     test_snap_rollback_across_window_commit();
+    for (int rows : {4, 8}) test_verify_graph_snapshots(rows);
     test_nonfinite_poison_and_corrupt_slot();
     test_max_norm_row_anisotropic();
 

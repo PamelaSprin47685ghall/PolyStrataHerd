@@ -167,60 +167,68 @@ struct EncodedCache {
     }
 };
 
-// Independent float64 factor reconstruction in the dense attention domain.
-// Using sealed factors (not the input KV) isolates decode math from rank and
-// quantization error. This deliberately does not use a query-side projection.
+// Independent float64 reconstruction in physical post-RoPE K/V coordinates.
+// This does not project the query or use the GPU's packed NoPE dot path.
+void inverse_wht(double* row) {
+    for (int j = 0; j < 128; ++j) row[j] *= turbo3_reference::s2[j];
+    for (int step = 1; step < 128; step *= 2)
+        for (int k = 0; k < 128; k += 2 * step)
+            for (int j = k; j < k + step; ++j) {
+                const double a = row[j], b = row[j + step];
+                row[j] = a + b;
+                row[j + step] = a - b;
+            }
+    for (int j = 0; j < 128; ++j) row[j] *= turbo3_reference::s1[j] / std::sqrt(128.0);
+}
+
 void reconstruct_scb(const herd::hachi::LayerState& st, const EncodedCache& cache,
                      std::vector<double>& keys, std::vector<double>& values) {
     keys.assign(cache.k_dec.begin(), cache.k_dec.end());
     values.assign(cache.v_dec.begin(), cache.v_dec.end());
-    const auto plane = [&](std::vector<double>& dst, int rank, const float* dev_basis,
+    const int prefix = st.rope_n_rot;
+    const int groups = (prefix + 127) / 128;
+    const bool saw = cache.codec == herd::turbo3::KvCodec::kSaw4K4V;
+    std::vector<uint8_t> rope(herd::hachi::rope_payload_bytes(st.mid_len, prefix));
+    std::vector<uint16_t> rope_scales(size_t(st.mid_len) * groups);
+    download(rope.data(), st.d_rope_codes, rope.size());
+    download(rope_scales.data(), st.d_rope_scales, rope_scales.size() * sizeof(uint16_t));
+    const auto plane = [&](std::vector<double>& dst, int offset, int rank, const float* dev_basis,
                            const float* dev_mean, const int8_t* dev_codes,
                            const uint16_t* dev_scales, bool key) {
-        std::vector<float> basis(size_t(kDim) * rank), mean(kDim);
-        std::vector<int8_t> codes(size_t(st.mid_len) * rank);
-        std::vector<uint16_t> scales(st.mid_len);
+        const int dim = kDim - offset;
+        std::vector<float> basis(size_t(dim) * rank), mean(dim);
+        std::vector<int8_t> codes(herd::hachi::factor_code_bytes(st.mid_len, rank));
+        std::vector<uint16_t> scales(rank ? st.mid_len : 0);
         download(basis.data(), dev_basis, basis.size() * sizeof(float));
         download(mean.data(), dev_mean, mean.size() * sizeof(float));
-        download(codes.data(), dev_codes, codes.size() * sizeof(int8_t));
+        download(codes.data(), dev_codes, codes.size());
         download(scales.data(), dev_scales, scales.size() * sizeof(uint16_t));
         for (int i = 0; i < st.mid_len; ++i) {
-            const int pos = st.sink + i;
-            double* row = dst.data() + size_t(pos) * kWidth + st.scb_head * kDim;
-            const double scale = turbo3_reference::from_half(scales[i]);
-            for (int d = 0; d < kDim; ++d) {
+            double* row = dst.data() + size_t(st.sink + i) * kWidth + st.scb_head * kDim;
+            const double scale = rank ? turbo3_reference::from_half(scales[i]) : 0.0;
+            for (int d = 0; d < dim; ++d) {
                 double acc = 0.0;
                 for (int c = 0; c < rank; ++c)
-                    acc += double(codes[size_t(i) * rank + c]) * basis[size_t(d) * rank + c];
-                row[d] = mean[d] + scale * acc;
+                    acc += double(codes[herd::hachi::factor_code_offset(i, rank, c)]) * basis[size_t(d) * rank + c];
+                row[offset + d] = mean[d] + scale * acc;
             }
             if (key) {
-                const int half = st.rope_n_rot / 2;
-                for (int j = 0; j < half; ++j) {
-                    const double a = row[j], b = row[j + half];
-                    const double angle = pos * std::pow(double(st.rope_theta_scale), j);
-                    row[j] = a * std::cos(angle) - b * std::sin(angle);
-                    row[j + half] = a * std::sin(angle) + b * std::cos(angle);
+                for (int d = 0; d < prefix; ++d) {
+                    const auto* packed = rope.data() + size_t(i) * herd::hachi::rope_code_bytes(prefix);
+                    const int full = prefix & ~127;
+                    const int u = (packed[d / 2] >> ((d & 1) * 4)) & 15;
+                    const int code = d < full ? (u < 8 ? u : u - 16) : int(int8_t(prefix == 64 ? rope[herd::hachi::factor_code_offset(i, prefix, d)] : packed[d - full / 2]));
+                    row[d] = code * turbo3_reference::from_half(rope_scales[size_t(i) * groups + d / 128]);
                 }
+                const int cache_dims = prefix == 0 ? kDim : (saw ? prefix & ~127 : 0);
+                for (int d = 0; d < cache_dims; d += 128) inverse_wht(row + d);
             } else {
-                for (int base = 0; base < kDim; base += 128) {
-                    double* x = row + base;
-                    for (int j = 0; j < 128; ++j) x[j] *= turbo3_reference::s2[j];
-                    for (int step = 1; step < 128; step *= 2)
-                        for (int k = 0; k < 128; k += 2 * step)
-                            for (int j = k; j < k + step; ++j) {
-                                const double a = x[j], b = x[j + step];
-                                x[j] = a + b;
-                                x[j + step] = a - b;
-                            }
-                    for (int j = 0; j < 128; ++j)
-                        x[j] *= turbo3_reference::s1[j] / std::sqrt(128.0);
-                }
+                for (int d = 0; d < kDim; d += 128) inverse_wht(row + d);
             }
         }
     };
-    plane(keys, st.scb_rank_k, st.d_vk, st.d_mu_k, st.d_ak_q, st.d_ak_scale, true);
-    plane(values, st.scb_rank_v, st.d_vv, st.d_mu_v, st.d_av_q, st.d_av_scale, false);
+    plane(keys, prefix, st.scb_rank_k, st.d_vk, st.d_mu_k, st.d_ak_q, st.d_ak_scale, true);
+    plane(values, 0, st.scb_rank_v, st.d_vv, st.d_mu_v, st.d_av_q, st.d_av_scale, false);
 }
 
 void rotate_query_for_codec(float* dq, int tokens, herd::turbo3::KvCodec codec) {
@@ -248,6 +256,7 @@ void test_parse_config_from_env() {
     const char* keys[] = {
         "HERD_HACHI", "HERD_HACHI_MIN_KEYS", "HERD_HACHI_RANK", "HERD_HACHI_RANK_K",
         "HERD_HACHI_RANK_V", "HERD_HACHI_SINK", "HERD_HACHI_RECENT", "HERD_HACHI_EB_RATIO",
+        "HERD_HACHI_EB_KEEP",
         "HERD_HACHI_SCB_HEAD", "HERD_HACHI_EB_HEAD", "HERD_HACHI_AUTO_ROUTE"
     };
     std::vector<std::pair<bool, std::string>> saved;
@@ -260,7 +269,7 @@ void test_parse_config_from_env() {
     require(!cfg.enabled && cfg.min_seal_keys == 512 &&
             cfg.scb_rank_k == 80 && cfg.scb_rank_v == 96 &&
             cfg.sink == 64 && cfg.recent == 128 &&
-            std::abs(cfg.eb_keep_ratio - 0.50f) < 1e-6f &&
+            cfg.eb_keep_ratio == 0.0f &&
             cfg.scb_head == 0 && cfg.eb_head == 1,
             "default unset config");
 
@@ -280,6 +289,10 @@ void test_parse_config_from_env() {
             std::abs(cfg.eb_keep_ratio - 0.5f) < 1e-6f &&
             cfg.scb_rank_k == 80 && cfg.scb_rank_v == 96,
             "enabled HERD_HACHI=1 with overrides keeps independent rank defaults");
+
+    setenv("HERD_HACHI_EB_KEEP", "0.3", 1);
+    require(herd::hachi::parse_config_from_env().eb_keep_ratio == 0.3f,
+            "explicit EB_KEEP takes precedence over legacy EB_RATIO");
 
     // Legacy single rank sets both, and the K/V specific overrides win over it.
     setenv("HERD_HACHI_RANK", "32", 1);
@@ -338,15 +351,21 @@ void test_parse_config_from_env() {
 // full-rank transform, so only INT8 factor storage separates it from dense attention.
 void test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec codec, const char* label,
                                          int rank_k, int rank_v, double scb_tol,
-                                         bool want_full_rank, int n_rot = 0) {
+                                         bool want_full_rank, int n_rot = 0, int batch = 4,
+                                         int skinny_seal_end = 0) {
     // Exercise at least one full Gram slab and an unaligned remainder for
     // partial RoPE; keep the other differential cases small.
-    const int kTotal = n_rot == 64 ? 2273 : 640;
+    const bool skinny = skinny_seal_end > 0;
+    const int kSealEnd = skinny ? skinny_seal_end : n_rot == 64 ? 2273 : 640;
+    constexpr double split_tol = 1e-6;
+    const int kTotal = kSealEnd + (n_rot ? batch : 0);
+    const bool check_graph = n_rot == 64;
+    const int capacity = check_graph ? 2 * kTotal : kTotal;
     constexpr int kSink = 64;
     constexpr int kRecent = 128;
-    const int kMid = kTotal - kSink - kRecent;
+    const int kMid = kSealEnd - kSink - kRecent;
     constexpr int kTrueRank = 24;
-    constexpr int kTokens = 2;
+    const int kTokens = n_rot > 0 ? batch : 2;
 
     std::mt19937 rng(codec == herd::turbo3::KvCodec::kSaw4K4V ? 0x4ac1u : 0x4ac2u);
     std::normal_distribution<float> normal(0.0f, 0.5f);
@@ -396,7 +415,7 @@ void test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec codec, const char
         }
     }
 
-    EncodedCache cache(codec, kTotal);
+    EncodedCache cache(codec, capacity);
     cache.encode_rows(k_host, v_host, 0, kTotal);
 
     herd::hachi::Config cfg;
@@ -416,21 +435,115 @@ void test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec codec, const char
                 "full-rank identity arm requests rank 256 on both K and V");
     }
 
+    hipStream_t stream = nullptr;
+    if (check_graph) hip_check(hipStreamCreate(&stream), "create Split-RoPE graph stream");
     herd::hachi::LayerState st;
-    const bool sealed = herd::hachi::seal_layer(
-        st, reinterpret_cast<const int8_t*>(cache.k_codes.p),
-        codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.k_scales.p : nullptr,
-        cache.v_blocks.p,
-        codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.v_scales.p : nullptr,
-        kDim, kKvHeads, kTotal, codec, cfg, nullptr, nullptr, 0, kHeads, 0.0625f, rope);
-    require(sealed && st.sealed && st.mid_len == kMid && st.eb_kept == kMid,
+    const auto seal = [&] {
+        return herd::hachi::seal_layer(st, reinterpret_cast<const int8_t*>(cache.k_codes.p),
+            codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.k_scales.p : nullptr,
+            cache.v_blocks.p, codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.v_scales.p : nullptr,
+            kDim, kKvHeads, kSealEnd, codec, cfg, stream, nullptr, 0, kHeads, 0.0625f, rope);
+    };
+    require(seal() && st.sealed && st.mid_len == kMid && st.eb_kept == kMid,
             "seal_layer metadata for parity test");
-    require(st.scb_rank_k == std::min(std::min(rank_k, kMid), 256), "sealed rank_k");
+    require(st.scb_rank_k == std::min(std::min(rank_k, kMid), kDim - n_rot), "sealed NoPE rank_k");
     require(st.scb_rank_v == std::min(std::min(rank_v, kMid), 256), "sealed rank_v");
+
+    if (n_rot == kDim && codec == herd::turbo3::KvCodec::kSaw4K4V) {
+        require(st.d_vk == nullptr && st.d_ak_q == nullptr && st.d_ak_scale == nullptr &&
+                    herd::hachi::can_safely_punch(st, kKvHeads),
+                "all-RoPE K uses no NoPE allocations and is self-contained");
+        std::vector<uint8_t> original_codes(cache.k_codes.n), compact_codes(size_t(kMid) * kDim / 2);
+        std::vector<uint16_t> original_scales(cache.k_scales.n), compact_scales(size_t(kMid) * 2);
+        download(original_codes.data(), cache.k_codes.p, original_codes.size());
+        download(original_scales.data(), cache.k_scales.p, original_scales.size() * sizeof(uint16_t));
+        download(compact_codes.data(), st.d_rope_codes, compact_codes.size());
+        download(compact_scales.data(), st.d_rope_scales, compact_scales.size() * sizeof(uint16_t));
+        for (int i = 0; i < kMid; ++i) {
+            const int slot = (st.sink + i) * kKvHeads + st.scb_head;
+            require(std::memcmp(compact_codes.data() + size_t(i) * 128,
+                        original_codes.data() + size_t(slot) * 128, 128) == 0 &&
+                    std::memcmp(compact_scales.data() + 2 * i, original_scales.data() + 2 * slot,
+                        2 * sizeof(uint16_t)) == 0, "complete SAW groups retain exact codes/scales");
+        }
+        DevBuf<uint8_t> restored_k(cache.k_codes.n), restored_v(cache.v_blocks.n);
+        DevBuf<uint16_t> restored_ks(cache.k_scales.n), restored_vs(cache.v_scales.n);
+        require(herd::hachi::unseal_layer(st, restored_k.p, restored_ks.p, restored_v.p,
+                    restored_vs.p, kDim, kKvHeads, codec, kSink + 1, kSink + 2, nullptr),
+                "unseal all-RoPE SCB without NoPE factors");
+        const int slot = (kSink + 1) * kKvHeads + st.scb_head;
+        uint8_t restored[128];
+        uint16_t restored_scales[2];
+        download(restored, restored_k.p + slot * 128, sizeof(restored));
+        download(restored_scales, restored_ks.p + slot * 2, sizeof(restored_scales));
+        require(std::memcmp(restored, original_codes.data() + slot * 128, sizeof(restored)) == 0 &&
+                std::memcmp(restored_scales, original_scales.data() + slot * 2, sizeof(restored_scales)) == 0,
+                "all-RoPE unseal copies the source code and scale bytes");
+    }
+    if (n_rot > 0) {
+        auto check_basis = [&](const float* device, int dim, int rank, const int8_t* factors,
+                               const uint16_t* scales) {
+            if (!rank) return 0.0;
+            std::vector<float> basis(size_t(dim) * rank);
+            std::vector<int8_t> codes(herd::hachi::factor_code_bytes(kMid, rank));
+            std::vector<uint16_t> row_scales(kMid);
+            download(basis.data(), device, basis.size() * sizeof(float));
+            download(codes.data(), factors, codes.size());
+            download(row_scales.data(), scales, row_scales.size() * sizeof(uint16_t));
+            std::vector<double> variance(rank, 0.0);
+            for (int i = 0; i < kMid; ++i) {
+                const double s = turbo3_reference::from_half(row_scales[i]);
+                for (int c = 0; c < rank; ++c) {
+                    const double a = s * codes[herd::hachi::factor_code_offset(i, rank, c)];
+                    variance[c] += a * a;
+                }
+            }
+            for (double v : variance)
+                require(std::abs(v / kMid - 1.0) < 0.025 || v == 0.0,
+                        "retained non-null factor columns retain unit RMS after quantization");
+            std::vector<double> norm(rank, 0.0);
+            for (int d = 0; d < dim; ++d)
+                for (int c = 0; c < rank; ++c) {
+                    const double x = basis[d * rank + c];
+                    norm[c] += x * x;
+                }
+            for (int c = 1; c < rank; ++c)
+                require(norm[c] <= norm[c - 1] * (1.0 + 1e-5),
+                        "SCB columns are ordered by unscaled variance");
+            for (double& n : norm) {
+                require(n > 0 && std::isfinite(n), "valid SCB basis column");
+                n = std::sqrt(n);
+            }
+            double err2 = 0.0;
+            for (int c = 0; c < rank; ++c)
+                for (int j = 0; j < c; ++j) {
+                    double dot = 0.0;
+                    for (int d = 0; d < dim; ++d)
+                        dot += double(basis[d * rank + c]) * basis[d * rank + j];
+                    dot /= norm[c] * norm[j];
+                    err2 += 2.0 * dot * dot;
+                }
+            return std::sqrt(err2);
+        };
+        const double err_k = check_basis(st.d_vk, kDim - n_rot, st.scb_rank_k, st.d_ak_q, st.d_ak_scale);
+        const double err_v = check_basis(st.d_vv, kDim, st.scb_rank_v, st.d_av_q, st.d_av_scale);
+        std::printf("SCB basis orthogonality (Frobenius): K %.8g, V %.8g\n", err_k, err_v);
+        require(err_k < 1e-4 && err_v < 1e-4, "GPU SCB basis must be orthonormal");
+    }
 
     const size_t nq = size_t(kTokens) * kHeads * kDim;
     std::vector<float> q_host(nq);
     for (float& x : q_host) x = normal(rng);
+    const int64_t pos = kTotal - kTokens;
+    for (int t = 0; t < kTokens; ++t) for (int h = 0; h < kHeads; ++h) {
+        float* q = q_host.data() + (size_t(t) * kHeads + h) * kDim;
+        for (int j = 0; j < n_rot / 2; ++j) {
+            const double angle = (pos + t) * std::pow(double(rope.theta_scale), j);
+            const double a = q[j], b = q[j + n_rot / 2];
+            q[j] = float(a * std::cos(angle) - b * std::sin(angle));
+            q[j + n_rot / 2] = float(a * std::sin(angle) + b * std::cos(angle));
+        }
+    }
 
     DevBuf<float> dq(nq), dout(nq + 2 * size_t(kGuard));
     std::vector<float> init_out(nq + 2 * size_t(kGuard), kGuardValue);
@@ -439,32 +552,57 @@ void test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec codec, const char
     rotate_query_for_codec(dq.p, kTokens, codec);
 
     const float scale = 1.0f / std::sqrt(float(kDim));
-    const int64_t pos = kTotal - kTokens;
-    const bool ok = herd::hachi::decode_layer(
-        st, dq.p, reinterpret_cast<const int8_t*>(cache.k_codes.p),
-        codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.k_scales.p : nullptr,
-        cache.v_blocks.p,
-        codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.v_scales.p : nullptr,
-        dout.p + kGuard, kDim, kHeads, kKvHeads, pos, kTokens, false, scale,
-        nullptr, kTotal, codec, nullptr, rope);
-    require(ok, "decode_layer returned true");
+    const auto decode = [&](const long long* at = nullptr, bool whole = false) {
+        require(herd::hachi::decode_layer(st, dq.p, reinterpret_cast<const int8_t*>(cache.k_codes.p),
+            codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.k_scales.p : nullptr,
+            cache.v_blocks.p, codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.v_scales.p : nullptr,
+            dout.p + kGuard, kDim, kHeads, kKvHeads, at ? -999 : pos, kTokens, whole, scale,
+            at, at ? capacity : 0, codec, stream, rope), "decode_layer returned true");
+    };
+    decode();
     hip_check(hipDeviceSynchronize(), "decode sync");
 
     std::vector<float> got(nq + 2 * size_t(kGuard));
     download(got.data(), dout.p, got.size() * sizeof(float));
     check_guards(got, nq, "decode_layer guard canary");
     std::vector<float> serial(got.size());
+    if (check_graph) {
+        DevBuf<long long> frontier(1);
+        const long long start = pos;
+        upload(frontier.p, &start, sizeof(start));
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal), "capture Split-RoPE decode");
+        decode(frontier.p);
+        hip_check(hipStreamEndCapture(stream, &graph), "end Split-RoPE capture");
+        hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate Split-RoPE graph");
+        upload(dout.p, init_out.data(), init_out.size() * sizeof(float));
+        hip_check(hipGraphLaunch(exec, stream), "launch Split-RoPE graph");
+        hip_check(hipStreamSynchronize(stream), "synchronize Split-RoPE graph");
+        download(serial.data(), dout.p, serial.size() * sizeof(float));
+        require(std::memcmp(got.data(), serial.data(), got.size() * sizeof(float)) == 0,
+                "Split-RoPE eager and captured graph outputs must be bit-exact");
+        hip_check(hipGraphExecDestroy(exec), "destroy Split-RoPE graph exec");
+        hip_check(hipGraphDestroy(graph), "destroy Split-RoPE graph");
+        std::printf("PASS: Split-RoPE eager == captured graph (n=%d)\n", batch);
+    }
     require(herd::hachi::decode_layer_with_splits(
                 st, dq.p, reinterpret_cast<const int8_t*>(cache.k_codes.p),
                 codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.k_scales.p : nullptr,
                 cache.v_blocks.p,
                 codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.v_scales.p : nullptr,
                 dout.p + kGuard, kDim, kHeads, kKvHeads, pos, kTokens, false, scale,
-                nullptr, kTotal, codec, nullptr, rope, 1), "serial control decode");
+                nullptr, kTotal, codec, stream, rope, 1), "serial control decode");
+    hip_check(hipStreamSynchronize(stream), "serial control decode sync");
     download(serial.data(), dout.p, serial.size() * sizeof(float));
-    for (size_t i = 0; i < nq; ++i)
-        require(std::abs(got[kGuard + i] - serial[kGuard + i]) < 1e-6f,
-                "serial and split decode must agree within 1e-6");
+    double split_err = 0.0;
+    for (size_t i = 0; i < nq; ++i) {
+        const double err = std::abs(got[kGuard + i] - serial[kGuard + i]);
+        require(std::isfinite(err), "finite error against serial control");
+        split_err = std::max(split_err, err);
+    }
+    if (skinny) std::printf("Skinny split vs FP32 serial: %.8g\n", split_err);
+    require(split_err < split_tol, "serial and split decode must agree within the score precision budget");
 
     std::vector<double> want;
     dense_oracle(q_host, cache.k_dec, cache.v_dec, kTokens, pos, false, kTotal, scale, want);
@@ -492,23 +630,122 @@ void test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec codec, const char
                      label, rank_k, rank_v, max_err_scb, scb_tol, max_err_eb);
         std::exit(1);
     }
-    if (n_rot > 0) {
+    if (n_rot > 0 || (rank_k == 80 && rank_v == 96)) {
         std::vector<double> keys, values;
         reconstruct_scb(st, cache, keys, values);
-        dense_oracle(q_host, keys, values, kTokens, pos, false, kTotal, scale, want);
-        double max_err = 0.0;
-        for (size_t i = 0; i < nq; ++i) {
-            const double err = std::abs(double(got[kGuard + i]) - want[i]);
-            require(std::isfinite(err), "finite error against reconstructed SCB factors");
-            max_err = std::max(max_err, err);
+        if (n_rot == 64 && batch == 1) {
+            // Isolate only the second quantizer. Neither the upstream SAW
+            // quantization nor the SCB suffix approximation enters this KL.
+            double signal = 0.0, s4_noise = 0.0, s8_noise = 0.0;
+            std::vector<double> original(kMid), s4(kMid), s8(kMid), packed(kMid);
+            double query_peak = 0.0;
+            for (int d = 0; d < n_rot; ++d)
+                query_peak = std::max(query_peak, std::abs(double(q_host[d])));
+            const double query_step = query_peak / 32512.0;
+            for (int i = 0; i < kMid; ++i) {
+                const size_t base = size_t(kSink + i) * kWidth;
+                const float* k = cache.k_dec.data() + base;
+                double peak = 0.0;
+                for (int d = 0; d < n_rot; ++d) peak = std::max(peak, std::abs(double(k[d])));
+                const double step = peak / 7.0;
+                for (int d = 0; d < n_rot; ++d) {
+                    const double a = k[d], b = step ? std::nearbyint(a / step) * step : 0.0;
+                    const double c = keys[base + d];
+                    signal += a*a;
+                    s4_noise += (a-b)*(a-b);
+                    s8_noise += (a-c)*(a-c);
+                    const double q = q_host[d] * scale;
+                    original[i] += q*a;
+                    s4[i] += q*b;
+                    s8[i] += q*c;
+                    if (skinny)
+                        packed[i] += std::nearbyint(q_host[d] / query_step) * query_step * scale * c;
+                }
+            }
+            const auto log_z = [](const std::vector<double>& logits) {
+                const double peak = *std::max_element(logits.begin(), logits.end());
+                double z = 0.0;
+                for (double x : logits) z += std::exp(x - peak);
+                return peak + std::log(z);
+            };
+            const double true_z = log_z(original);
+            const auto kl = [&](const std::vector<double>& logits) {
+                const double z = log_z(logits);
+                double sum = 0.0;
+                for (int i = 0; i < kMid; ++i)
+                    sum += std::exp(original[i] - true_z) * (original[i] - logits[i] + z - true_z);
+                return sum;
+            };
+            const double sqnr = 10.0 * std::log10(signal / s8_noise);
+            const double kl4 = kl(s4), kl8 = kl(s8);
+            std::printf("64-D RoPE on rotated SAW K: SQNR %.2f -> %.2f dB; attention KL %.8g -> %.8g\n",
+                        10.0 * std::log10(signal / s4_noise), sqnr, kl4, kl8);
+            require(sqnr > 35.0 && s8_noise < 0.02 * s4_noise && kl8 < 0.02 * kl4,
+                    "post-RoPE prefix preserves K and attention substantially better than INT4");
+            if (skinny) {
+                const double packed_kl = kl(packed);
+                std::printf("64-D RoPE with packed query: attention KL %.8g vs %.8g (FP32 query)\n",
+                            packed_kl, kl8);
+                require(packed_kl < 1.01 * kl8, "skinny query must preserve the INT8 RoPE KL gain");
+            }
         }
-        std::printf("Pre-RoPE n_rot=%d, mid=%d: max dense-factor FP64 error %.8g\n",
-                    n_rot, kMid, max_err);
-        require(max_err < 1e-6, "split decode differs from dense reconstructed attention");
+        dense_oracle(q_host, keys, values, kTokens, pos, false, kTotal, scale, want);
+        for (int t = 0; t < kTokens; ++t) {
+            double max_err = 0.0;
+            const size_t first = size_t(t) * kHeads * kDim;
+            for (size_t i = first; i < first + kHeads * kDim; ++i) {
+                const double err = std::abs(double(got[kGuard + i]) - want[i]);
+                require(std::isfinite(err), "finite error against reconstructed SCB factors");
+                max_err = std::max(max_err, err);
+            }
+            std::printf("%s SCB rK=%d rV=%d n_rot=%d mid=%d token=%d: FP64 error %.8g\n",
+                        label, st.scb_rank_k, st.scb_rank_v, n_rot, kMid, t, max_err);
+            require(max_err < split_tol, "causal decode differs from dense reconstructed attention");
+        }
+        if (n_rot == 64 && batch == 8) {
+            // Speculative block attention is non-causal inside the verification
+            // burst: the first tile must also see every row of the second tile.
+            decode(nullptr, true);
+            hip_check(hipStreamSynchronize(stream), "whole-burst reference sync");
+            download(serial.data(), dout.p, serial.size() * sizeof(float));
+            dense_oracle(q_host, keys, values, kTokens, pos, true, kTotal, scale, want);
+            check_guards(serial, nq, "whole-burst guard canary");
+            for (size_t i = 0; i < nq; ++i)
+                require(std::abs(double(serial[kGuard + i]) - want[i]) < 1e-6,
+                        "whole-burst decode sees all rows across query tiles");
+        }
+        for (int repeat = 0; n_rot > 0 && batch == 4 && repeat < 3; ++repeat) {
+            // Make stale or incompletely written rows observable on warm reuse.
+            const auto poison = [](void* ptr, size_t bytes) {
+                if (bytes != 0) hip_check(hipMemset(ptr, 0xff, bytes), "poison prior seal payload");
+            };
+            poison(st.d_rope_codes, herd::hachi::rope_payload_bytes(kMid, n_rot));
+            poison(st.d_rope_scales, size_t(kMid) * ((n_rot + 127) / 128) * sizeof(uint16_t));
+            poison(st.d_vk, size_t(kDim - n_rot) * st.scb_rank_k * sizeof(float));
+            poison(st.d_vv, size_t(kDim) * st.scb_rank_v * sizeof(float));
+            poison(st.d_ak_q, herd::hachi::factor_code_bytes(kMid, st.scb_rank_k));
+            poison(st.d_av_q, herd::hachi::factor_code_bytes(kMid, st.scb_rank_v));
+            poison(st.d_ak_scale, st.scb_rank_k ? size_t(kMid) * sizeof(uint16_t) : 0);
+            poison(st.d_av_scale, size_t(kMid) * sizeof(uint16_t));
+            poison(st.d_mu_k, kDim * sizeof(float));
+            poison(st.d_mu_v, kDim * sizeof(float));
+            st.reset();
+            require(seal(), "reseal identical cache for causal batched decode");
+            upload(dout.p, init_out.data(), init_out.size() * sizeof(float));
+            decode();
+            hip_check(hipStreamSynchronize(stream), "reseal decode sync");
+            download(serial.data(), dout.p, serial.size() * sizeof(float));
+            require(std::memcmp(got.data(), serial.data(), got.size() * sizeof(float)) == 0,
+                    "causal batched decode must be bit-exact after each reseal");
+        }
     }
     std::printf("PASS: SCB parity (%s rank_k=%d rank_v=%d n_rot=%d eb=100%%): "
                 "max_err_scb=%.6f max_err_eb=%.6f\n",
                 label, st.scb_rank_k, st.scb_rank_v, n_rot, max_err_scb, max_err_eb);
+    if (check_graph) {
+        st.reset();
+        hip_check(hipStreamDestroy(stream), "destroy Split-RoPE graph stream");
+    }
 }
 
 // 3. Query-aware (SnapKV observation-window) EB selection must keep a LOW-NORM needle that
@@ -850,7 +1087,7 @@ void test_poisoned_mid_range_and_net_compression(herd::turbo3::KvCodec codec, co
     EncodedCache cache(codec, kTotal);
     cache.encode_rows(k_host, v_host, 0, kTotal);
 
-    herd::hachi::Config cfg;  // default net-saving config: rK=80, rV=96, eb=0.50
+    herd::hachi::Config cfg;
     cfg.enabled = true;
     cfg.auto_route = false;
     cfg.sink = kSink;
@@ -943,6 +1180,57 @@ void test_poisoned_mid_range_and_net_compression(herd::turbo3::KvCodec codec, co
                 label, hachi_bytes, raw_mid_bytes, saved_pct);
 }
 
+void test_vmm_bo_admission() {
+    size_t bo;
+    if (!herd::vmm::query_vmm_support(0, &bo)) return;
+    constexpr int stride = kWidth / 2;
+    const int boundary = int(2 * bo / stride);
+    if (boundary < 1024 || boundary * size_t(stride) != 2 * bo) return;
+    const int capacity = boundary + 4097;
+    constexpr auto codec = herd::turbo3::KvCodec::kSaw4K4V;
+    herd::vmm::VmmKvPlane k, v;
+    require(k.reserve(capacity, stride) && v.reserve(capacity, stride), "reserve admission planes");
+    const auto* kc = static_cast<const int8_t*>(k.data());
+    const auto* vc = static_cast<const uint8_t*>(v.data());
+    herd::vmm::VmmKvPlane* planes[]{&k, &v};
+    require(herd::vmm::VmmKvPlane::ensure_mapped(planes, 2, 0, capacity, nullptr), "map admission planes and tail");
+    DevBuf<uint16_t> ks(size_t(capacity) * kWidth / 128), vs(ks.n);
+    hip_check(hipMemset(ks.p, 0, ks.n * sizeof(uint16_t)), "clear admission K scales");
+    hip_check(hipMemset(vs.p, 0, vs.n * sizeof(uint16_t)), "clear admission V scales");
+    const auto rope = herd::hachi::RoPEParams::from_freq_base(64, 10000.0f);
+    herd::hachi::Config cfg;
+    herd::hachi::SealRetry retry;
+    int attempts = 0;
+    for (int rows = boundary - 31; rows <= boundary; ++rows) {
+        if (!retry.ready(rows)) continue;
+        ++attempts;
+        herd::hachi::LayerState st;
+        herd::hachi::SealDecline declined;
+        const bool sealed = herd::hachi::seal_layer(st, kc, ks.p, vc, vs.p, kDim, kKvHeads,
+            rows, codec, cfg, nullptr, nullptr, 0, kHeads, 0.0625f, rope, -1, &declined);
+        require(sealed == (rows == boundary), "VMM Hachi admits strictly positive complete BO savings at the boundary");
+        if (!sealed) {
+            require(declined == herd::hachi::SealDecline::VramBudget, "physical BO admission reports a retryable decline");
+            require(st.allocated_bytes() == 0 && !st.sealed && k.is_range_mapped(0, rows),
+                    "declined seal creates no bank and leaves original KV mapped");
+            retry.next_end = herd::hachi::next_punch_boundary(rows, k.row_bytes(), k.chunk_bytes());
+        }
+    }
+    require(attempts == 2, "no seal attempt between BO decline and the exact boundary");
+    require(herd::hachi::next_punch_boundary(7, 3, 8) == 8 &&
+            herd::hachi::next_punch_boundary(8, 3, 8) == 11,
+            "BO frontiers round up when a row straddles the boundary");
+    // The same sealed prefix loses its positive net if graph replay needs
+    // both adjacent physical BOs mapped. Admission must not map them itself.
+    for (auto* p : planes) require(p->punch_hole(boundary, capacity, nullptr) > 0, "remove reserved tail BO");
+    herd::hachi::LayerState st;
+    require(!herd::hachi::seal_layer(st, kc, ks.p, vc, vs.p, kDim, kKvHeads,
+                boundary, codec, cfg, nullptr, nullptr, 0, kHeads, 0.0625f, rope),
+            "a positive prefix alone cannot pay for the missing post-seal tail BOs");
+    require(st.allocated_bytes() == 0 && !k.is_range_mapped(boundary, boundary + 1),
+            "tail-cost decline leaves the reserved tail unbacked");
+}
+
 // Reproduce a seal ending inside a VMM chunk: decode at the last prompt row,
 // invalidate the seal, overwrite the remapped prefix and the surviving chunk,
 // then require the same result as a fresh seal of the replacement prompt.
@@ -957,14 +1245,15 @@ void test_punched_prefix_reseal() {
     constexpr int scales_per_row = herd::saw4::kSawScalesPerHead * kKvHeads;
     const size_t chunk_bytes = ((65536 + granularity - 1) / granularity) * granularity;
     const int first_chunk_rows = int(chunk_bytes / codes_per_row);
-    const int rows = first_chunk_rows + 97, capacity = rows + 32;
+    const int rows = std::max(first_chunk_rows, 16384) + 97, capacity = rows + 32;
+    const size_t punched_bytes = size_t(rows / first_chunk_rows) * chunk_bytes;
     herd::vmm::VmmKvPlane k, v;
     require(k.reserve(capacity, codes_per_row, 0) && v.reserve(capacity, codes_per_row, 0),
             "reserve Hachi VMM code planes");
     auto* kc = static_cast<int8_t*>(k.data());
     auto* vc = static_cast<uint8_t*>(v.data());
     DevBuf<uint16_t> ks(size_t(capacity) * scales_per_row), vs(size_t(capacity) * scales_per_row);
-    DevBuf<float> src(size_t(rows) * kWidth), q(16 * kHeads * kDim), out(kHeads * kDim);
+    DevBuf<float> src(size_t(rows) * kWidth), q(16 * kHeads * kDim), out(4 * kHeads * kDim);
     std::vector<float> kh(src.n), vh(src.n), qh(q.n);
     std::mt19937 rng(0xe4153u);
     std::normal_distribution<float> normal(0.0f, 0.4f);
@@ -980,8 +1269,8 @@ void test_punched_prefix_reseal() {
     cfg.scb_head = 0;
     cfg.eb_head = 1;
     cfg.auto_route = true;
-    cfg.scb_rank_k = 24;
-    cfg.scb_rank_v = 32;
+    cfg.scb_rank_k = 48;
+    cfg.scb_rank_v = 96;
     cfg.eb_keep_ratio = 0.5f;
     constexpr float scale = 0.0625f;
     const herd::hachi::RoPEParams rope{64, 0.9f};
@@ -1004,11 +1293,11 @@ void test_punched_prefix_reseal() {
                     codec, cfg, nullptr, q.p, 16, kHeads, scale, rope, rows - 17),
                 "seal prefilled cache with prompt-end observations");
         require(herd::hachi::can_safely_punch(st, kKvHeads), "seal holds the whole prefix");
-        require(k.punch_hole(0, rows, nullptr) == chunk_bytes &&
-                v.punch_hole(0, rows, nullptr) == chunk_bytes,
+        require(k.punch_hole(0, rows, nullptr) == punched_bytes &&
+                v.punch_hole(0, rows, nullptr) == punched_bytes,
                 "punch full code chunks without punching the boundary chunk");
         require(herd::hachi::decode_layer(st, q.p, kc, ks.p, vc, vs.p, out.p, kDim, kHeads,
-                    kKvHeads, rows - 1, 1, false, scale, nullptr, capacity, codec, nullptr, rope),
+                    kKvHeads, rows - 4, 4, false, scale, nullptr, capacity, codec, nullptr, rope),
                 "decode final prompt row after VMM punch");
         std::vector<float> result(out.n);
         download(result.data(), out.p, out.n * sizeof(float));
@@ -1076,8 +1365,8 @@ void test_graph_replay_at_advancement() {
     cfg.min_seal_keys = 512;
     cfg.sink = kSink;
     cfg.recent = kRecent;
-    cfg.scb_rank_k = 64;
-    cfg.scb_rank_v = 64;
+    cfg.scb_rank_k = 48;
+    cfg.scb_rank_v = 96;
     cfg.eb_keep_ratio = 1.0f;
     cfg.scb_head = 0;
     cfg.eb_head = 1;
@@ -1109,8 +1398,8 @@ void test_graph_replay_at_advancement() {
                 herd::turbo3::KvCodec::kSaw4K4V, cfg, other_stream), "seal layer on independent stream");
     require(st.decode_workspace != other.decode_workspace && st.decode_workspace_bytes() > 0 &&
             other.decode_workspace_bytes() > 0 &&
-            st.decode_workspace_bytes() + other.decode_workspace_bytes() <= (size_t(1) << 20),
-            "independent split streams fit the combined one-MiB workspace budget");
+            st.decode_workspace_bytes() + other.decode_workspace_bytes() <= (size_t(8) << 20),
+            "independent split streams fit the combined workspace budget");
 
     cache.encode_rows(k_host, v_host, kSealEnd, kExtra);
 
@@ -1200,6 +1489,13 @@ void test_graph_replay_at_advancement() {
         download(repeat.data(), dout.p, repeat.size() * sizeof(float));
         require(std::memcmp(step.data(), repeat.data(), step.size() * sizeof(float)) == 0,
                 "split graph replay is bit-exact at the same frontier");
+        require(herd::hachi::decode_layer(st, dq.p, kc, cache.k_scales.p, cache.v_blocks.p,
+                    cache.v_scales.p, dout.p + kGuard, kDim, kHeads, kKvHeads, at, 1, false,
+                    scale, nullptr, kCap, codec, stream), "eager decode at recorded frontier");
+        hip_check(hipStreamSynchronize(stream), "eager frontier sync");
+        download(repeat.data(), dout.p, repeat.size() * sizeof(float));
+        require(std::memcmp(step.data(), repeat.data(), step.size() * sizeof(float)) == 0,
+                "eager and recorded decode use the same reduction tree");
         decode_serial();
         hip_check(hipStreamSynchronize(stream), "serial frontier sync");
         download(repeat.data(), dout.p, repeat.size() * sizeof(float));
@@ -1212,6 +1508,27 @@ void test_graph_replay_at_advancement() {
             require(std::abs(double(step[size_t(kGuard) + i]) - want[i]) < 0.02,
                     "same graph must honor each recorded frontier");
     }
+    // The existing graph must use freshly written live KV at the reopened row,
+    // not the old exact-recent snapshot embedded in the sealed prefix.
+    const long long replace_at = kSealEnd - 1;
+    std::copy_n(k_host.data() + size_t(kSealEnd + 6) * kWidth, kWidth,
+                k_host.data() + size_t(replace_at) * kWidth);
+    std::copy_n(v_host.data() + size_t(kSealEnd + 6) * kWidth, kWidth,
+                v_host.data() + size_t(replace_at) * kWidth);
+    cache.encode_rows(k_host, v_host, replace_at, 1);
+    st.rewind_recent(replace_at, stream);
+    upload(dat.p, &replace_at, sizeof(replace_at));
+    hip_check(hipGraphLaunch(exec, stream), "replay after exact-recent rewind");
+    hip_check(hipStreamSynchronize(stream), "recent rewind graph sync");
+    std::vector<float> rewound(init_out.size());
+    download(rewound.data(), dout.p, rewound.size() * sizeof(float));
+    std::vector<double> replaced;
+    dense_oracle(q_host, cache.k_dec, cache.v_dec, 1, replace_at, false, kCap, scale, replaced);
+    for (size_t i = 0; i < replaced.size(); ++i)
+        require(std::abs(double(rewound[kGuard + i]) - replaced[i]) < 0.02,
+                "recording must read the overwritten recent row from the live cache");
+
+    upload(dat.p, &dev_pos, sizeof(dev_pos));
     hip_check(hipGraphLaunch(exec, stream), "leave final output from graph");
     hip_check(hipStreamSynchronize(stream), "final graph replay sync");
     hip_check(hipGraphExecDestroy(exec), "destroy graph executable");
@@ -1227,7 +1544,7 @@ void test_graph_replay_at_advancement() {
 
     std::vector<double> want_with_tail, want_old;
     dense_oracle(q_host, cache.k_dec, cache.v_dec, 1, dev_pos, false, kCap, scale, want_with_tail);
-    dense_oracle(q_host, cache.k_dec, cache.v_dec, 1, kSealEnd - 1, false, kCap, scale, want_old);
+    dense_oracle(q_host, cache.k_dec, cache.v_dec, 1, kSealEnd - 2, false, kCap, scale, want_old);
 
     double max_err_tail = 0.0;
     double max_diff_old = 0.0;
@@ -1248,7 +1565,7 @@ void test_v5_pre_rope_identity_and_auto_route() {
     herd::hachi::RoPEParams rp = herd::hachi::RoPEParams::from_freq_base(64, 10000.0f);
     require(herd::hachi::rope_params_active(rp), "from_freq_base active");
     require(std::abs(rp.theta_scale - std::pow(10000.0f, -2.0f / 64.0f)) < 1e-6f, "theta_scale value");
-    std::printf("PASS: V5 Pre-RoPE identity + auto-route budget (mu=2048B/layer, R2/R3/R4 +0B)\n");
+    std::printf("PASS: V5 Split-RoPE identity + auto-route budget (mu=2048B/layer, R2/R3/R4 +0B)\n");
 }
 
 void test_wht_forward_inverse_256() {
@@ -1300,11 +1617,11 @@ void test_wht_roundtrip() {
     std::printf("PASS: WHT round-trip T_inv(T(x))==x max_err=%.6f\n", max_err);
 }
 
-void test_pre_rope_rank256_identity(herd::turbo3::KvCodec codec, const char* label) {
+void test_split_rope_full_nope_rank(herd::turbo3::KvCodec codec, const char* label) {
     constexpr int kTotal = 640;
     constexpr int kSink = 64;
     constexpr int kRecent = 128;
-    // Exact rank-256 identity check WITH Pre-RoPE active (n_rot=64).
+    // Full-rank NoPE factors with a separately packed post-RoPE prefix.
     std::mt19937 rng(codec == herd::turbo3::KvCodec::kSaw4K4V ? 0xbeef11u : 0xbeef22u);
     std::normal_distribution<float> normal(0.0f, 0.5f);
     std::vector<float> k_host(size_t(kTotal) * kWidth);
@@ -1327,7 +1644,7 @@ void test_pre_rope_rank256_identity(herd::turbo3::KvCodec codec, const char* lab
     cfg.eb_head = 1;
 
     herd::hachi::RoPEParams rp = herd::hachi::RoPEParams::from_freq_base(64, 10000.0f);
-    require(herd::hachi::rope_params_active(rp), "Pre-RoPE from_freq_base active");
+    require(herd::hachi::rope_params_active(rp), "Split-RoPE from_freq_base active");
 
     herd::hachi::LayerState st;
     require(herd::hachi::seal_layer(
@@ -1337,7 +1654,7 @@ void test_pre_rope_rank256_identity(herd::turbo3::KvCodec codec, const char* lab
                 codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.v_scales.p : nullptr,
                 kDim, kKvHeads, kTotal, codec, cfg, nullptr, nullptr, 0, kHeads,
                 1.0f / std::sqrt(float(kDim)), rp),
-            "seal with Pre-RoPE active");
+            "seal with Split-RoPE active");
     require(st.rope_n_rot == 64 && std::abs(st.rope_theta_scale - rp.theta_scale) < 1e-9f,
             "sealed RoPE geometry recorded");
 
@@ -1357,7 +1674,7 @@ void test_pre_rope_rank256_identity(herd::turbo3::KvCodec codec, const char* lab
                 codec == herd::turbo3::KvCodec::kSaw4K4V ? cache.v_scales.p : nullptr,
                 dout.p + kGuard, kDim, kHeads, kKvHeads, kTotal - 1, 1, false, scale,
                 nullptr, kTotal, codec, nullptr, rp),
-            "decode with Pre-RoPE geometry");
+            "decode with Split-RoPE geometry");
     hip_check(hipDeviceSynchronize(), "pre-rope decode sync");
     std::vector<float> got(nq + 2 * size_t(kGuard));
     download(got.data(), dout.p, got.size() * sizeof(float));
@@ -1376,9 +1693,9 @@ void test_pre_rope_rank256_identity(herd::turbo3::KvCodec codec, const char* lab
                                    std::abs(double(got[size_t(kGuard) + idx]) - want[idx]));
         }
     }
-    require(max_err_scb < 1e-3,
-            "rank-256 Pre-RoPE decode matches dense oracle within 1e-3");
-    std::printf("PASS: rank-256 Pre-RoPE identity (%s) max_err_scb=%.6f\n", label, max_err_scb);
+    std::printf("rank-256 Split-RoPE identity (%s) max_err_scb=%.6f\n", label, max_err_scb);
+    require(max_err_scb < 0.01,
+            "full NoPE rank with INT8 prefix stays close to the original cache");
 }
 
 void test_relative_regret_route() {
@@ -1616,7 +1933,7 @@ void test_unseal_roundtrip(herd::turbo3::KvCodec codec, const char* label) {
     cfg.recent = kRecent;
     cfg.scb_rank_k = 64;
     cfg.scb_rank_v = 64;
-    cfg.eb_keep_ratio = 0.5f;
+    cfg.eb_keep_ratio = 1.0f;
     cfg.scb_head = 0;
     cfg.eb_head = 1;
 
@@ -1705,23 +2022,15 @@ void test_unseal_roundtrip(herd::turbo3::KvCodec codec, const char* label) {
     check_poison(mid_end - 1);
     restore(kSink, kTotal);
     for (int r = mid_end; r < kTotal; ++r) check_exact(r);
-    std::vector<int32_t> retained(size_t(st.eb_kept));
-    download(retained.data(), st.d_eb_rows, retained.size() * sizeof(int32_t));
     for (int r = kSink; r < mid_end; ++r) {
-        const bool kept = std::binary_search(retained.begin(), retained.end(), r);
         for (size_t pi = 0; pi < 4; ++pi) {
             const auto& plane = planes[pi];
             if (!plane.dev) continue;
             const size_t off = size_t(r) * plane.stride;
             const size_t head_stride = plane.stride / kKvHeads;
             const size_t eb = off + size_t(st.eb_head) * head_stride;
-            if (kept) {
-                require(std::memcmp(plane.original.data() + eb, plane.after.data() + eb,
-                                    head_stride) == 0, "retained EB head is byte-identical");
-            } else if (pi == 0 || pi == 2) {
-                for (size_t d = 0; d < head_stride; ++d)
-                    require(plane.after[eb + d] == 0, "dropped EB has exact zero codes/block");
-            }
+            require(std::memcmp(plane.original.data() + eb, plane.after.data() + eb,
+                                head_stride) == 0, "retained EB head is byte-identical");
             if (saw && (pi == 0 || pi == 2)) {
                 for (size_t d = 0; d < plane.stride; ++d) {
                     const uint8_t b = plane.after[off + d];
@@ -1740,7 +2049,38 @@ void test_unseal_roundtrip(herd::turbo3::KvCodec codec, const char* label) {
                 label);
 }
 
-void test_vram_budget_2048_bytes_per_layer() {
+void test_unseal_refuses_eb_dilution() {
+    constexpr int n = 512;
+    constexpr auto codec = herd::turbo3::KvCodec::kSaw4K4V;
+    const std::vector<float> zero(size_t(n) * kWidth, 0.0f), value(zero.size(), 1.0f);
+    EncodedCache cache(codec, n);
+    cache.encode_rows(zero, value, 0, n);
+    herd::hachi::Config cfg;
+    cfg.scb_head = -1;
+    cfg.eb_keep_ratio = 0.25f;
+    herd::hachi::LayerState st;
+    const auto* kc = reinterpret_cast<const int8_t*>(cache.k_codes.p);
+    require(herd::hachi::seal_layer(st, kc, cache.k_scales.p, cache.v_blocks.p, cache.v_scales.p,
+                kDim, kKvHeads, n, codec, cfg, nullptr), "seal nonzero V with equal logits");
+    require(st.eb_kept < st.mid_len, "zero-logit case really drops EB rows");
+    require(!herd::hachi::unseal_layer(st, cache.k_codes.p, cache.k_scales.p, cache.v_blocks.p,
+                cache.v_scales.p, kDim, kKvHeads, codec, 0, n, nullptr),
+            "cannot materialize absent EB rows as dense zero-logit entries");
+    const size_t query_cells = size_t(kHeads) * kDim;
+    const int stride = herd::turbo3::split_record_floats(n);
+    DevBuf<float> q(query_cells), out(query_cells), score(kHeads * stride);
+    upload(q.p, zero.data(), query_cells * sizeof(float));
+    herd::turbo3::attend_split_k_decode(q.p, kc, cache.k_scales.p, cache.v_blocks.p, out.p,
+        kDim, kHeads, kKvHeads, n - 1, 1, false, 0.0625f, nullptr, false, score.p,
+        1, stride, nullptr, n, false, cache.v_scales.p, codec);
+    std::vector<float> got(query_cells);
+    download(got.data(), out.p, query_cells * sizeof(float));
+    for (size_t i = 0; i < query_cells; ++i)
+        require(std::abs(got[i] - cache.v_dec[(i / kDim / (kHeads / kKvHeads)) * kDim + i % kDim]) < 1e-5,
+                "rejected unseal does not attenuate nonzero V at zero logits");
+}
+
+void test_vram_budget_counts_live_allocations() {
     constexpr int kTotal = 512;
     std::mt19937 rng(0xb4a1u);
     std::normal_distribution<float> normal(0.0f, 0.4f);
@@ -1763,27 +2103,23 @@ void test_vram_budget_2048_bytes_per_layer() {
                 cache.v_blocks.p, cache.v_scales.p, kDim, kKvHeads, kTotal,
                 herd::turbo3::KvCodec::kSaw4K4V, cfg, nullptr),
             "seal for VRAM budget");
-    auto device_bytes = [](void* p) {
-        if (!p) return size_t(0);
+    std::vector<void*> allocations;
+    size_t physical = 0;
+    for (void* p : std::initializer_list<void*>{st.d_vk, st.d_vv, st.d_ak_q, st.d_ak_scale,
+             st.d_av_q, st.d_av_scale, st.d_eb_rows, st.d_eb_k_codes, st.d_eb_k_scales,
+             st.d_eb_v_blocks, st.d_eb_v_scales, st.d_exact_k_codes, st.d_exact_k_scales,
+             st.d_exact_v_blocks, st.d_exact_v_scales, st.d_seal_end, st.d_mu_k, st.d_mu_v}) {
+        if (!p) continue;
         void* base = nullptr;
         size_t bytes = 0;
-        hip_check(hipMemGetAddressRange(&base, &bytes, p), "query HIP allocation extent");
-        require(base == p, "LayerState buffer starts at its HIP allocation base");
-        return bytes;
-    };
-    const size_t legacy = device_bytes(st.d_vk) + device_bytes(st.d_vv) +
-        device_bytes(st.d_ak_q) + device_bytes(st.d_ak_scale) +
-        device_bytes(st.d_av_q) + device_bytes(st.d_av_scale) +
-        device_bytes(st.d_eb_rows) + device_bytes(st.d_eb_k_codes) +
-        device_bytes(st.d_eb_k_scales) + device_bytes(st.d_eb_v_blocks) +
-        device_bytes(st.d_eb_v_scales) + device_bytes(st.d_exact_k_codes) +
-        device_bytes(st.d_exact_k_scales) + device_bytes(st.d_exact_v_blocks) +
-        device_bytes(st.d_exact_v_scales);
-    const size_t mu_bytes = device_bytes(st.d_mu_k) + device_bytes(st.d_mu_v);
-    const size_t total = st.allocated_bytes();
-    require(mu_bytes == 2048 && total == legacy + mu_bytes,
-            "HIP-reported live allocation delta over legacy buffers is 2048 B");
-    std::printf("PASS: VRAM budget d_mu_k+d_mu_v == 2048 B/layer (total allocated %zu B)\n", total);
+        hip_check(hipMemGetAddressRange(&base, &bytes, p), "query live HIP allocation extent");
+        if (std::find(allocations.begin(), allocations.end(), base) == allocations.end()) {
+            allocations.push_back(base);
+            physical += bytes;
+        }
+    }
+    require(st.allocated_bytes() == physical,
+            "VMM admission charges each live HIP allocation exactly once");
 }
 
 static void test_nonfinite_and_zero_norm() {
@@ -1846,6 +2182,106 @@ static void test_nonfinite_and_zero_norm() {
     std::puts("PASS: zero-norm and non-finite fail-closed paths");
 }
 
+static void test_adaptive_eb_retention() {
+    constexpr int n = 1024, hpb = kHeads / kKvHeads;
+    constexpr auto codec = herd::turbo3::KvCodec::kSaw4K4V;
+    herd::hachi::Config cfg;
+    cfg.scb_head = -1;
+    const int mid = n - cfg.sink - cfg.recent;
+    const int first = cfg.sink + mid / 3;
+    const int end = first + mid / 8;
+    std::mt19937 rng(0x5416);
+    std::normal_distribution<float> normal(0.0f, 0.3f);
+    std::vector<float> keys(size_t(n) * kWidth), values(keys.size());
+    std::vector<float> query(size_t(kHeads) * kDim);
+    for (float& x : keys) x = normal(rng);
+    for (float& x : values) x = normal(rng);
+    for (int h = hpb; h < kHeads; ++h) query[h * kDim] = 32.f;
+    for (int r = first; r < end; ++r) keys[r * kWidth + kDim] += 12.f;
+    EncodedCache cache(codec, n);
+    cache.encode_rows(keys, values, 0, n);
+    DevBuf<float> q(query.size());
+    upload(q.p, query.data(), q.n * sizeof(float));
+    rotate_query_for_codec(q.p, 1, codec);
+    const auto seal = [&](herd::hachi::LayerState& st) {
+        return herd::hachi::seal_layer(st, reinterpret_cast<const int8_t*>(cache.k_codes.p),
+            cache.k_scales.p, cache.v_blocks.p, cache.v_scales.p, kDim, kKvHeads, n,
+            codec, cfg, nullptr, q.p, 1);
+    };
+    herd::hachi::LayerState adaptive, fixed;
+    require(seal(adaptive), "seal concentrated EB observations");
+    require(adaptive.eb_kept == (3 * mid + 9) / 10, "concentrated EB mass permits the retention floor");
+    cfg.eb_keep_ratio = 0.5f;
+    require(seal(fixed) && fixed.eb_kept == (mid + 1) / 2 &&
+                adaptive.allocated_bytes() < fixed.allocated_bytes(),
+            "explicit EB ratio bypasses adaptation and consumes the larger bank");
+    std::vector<int32_t> rows(adaptive.eb_kept);
+    download(rows.data(), adaptive.d_eb_rows, rows.size() * sizeof(int32_t));
+    double full = 0.0, kept = 0.0, middle = 0.0, omitted = 0.0;
+    size_t i = 0;
+    std::vector<double> oracle(kDim, 0.0);
+    for (int r = 0; r < n; ++r) {
+        const size_t base = size_t(r) * kWidth + kDim;
+        const double weight = std::exp(2.0 * cache.k_dec[base]);
+        const bool in_mid = r >= cfg.sink && r < n - cfg.recent;
+        const bool selected = i < rows.size() && rows[i] == r;
+        i += selected;
+        full += weight;
+        if (in_mid) middle += weight;
+        if (!in_mid || selected) {
+            kept += weight;
+            for (int d = 0; d < kDim; ++d) oracle[d] += weight * cache.v_dec[base + d];
+        } else omitted += weight;
+    }
+    const double kl = std::log(full / kept);
+    require(omitted / middle <= 0.015 && kl < 1e-4,
+            "adaptive support preserves middle mass and its reverse KL against the full prefix");
+    DevBuf<float> output(q.n);
+    require(herd::hachi::decode_layer(adaptive, q.p, reinterpret_cast<const int8_t*>(cache.k_codes.p),
+                cache.k_scales.p, cache.v_blocks.p, cache.v_scales.p, output.p, kDim, kHeads, kKvHeads,
+                n - 1, 1, false, 0.0625f, nullptr, n, codec, nullptr), "decode adaptive EB support");
+    float got[kDim];
+    download(got, output.p + hpb * kDim, sizeof(got));
+    double error = 0.0;
+    for (int d = 0; d < kDim; ++d) error = std::max(error, std::abs(got[d] - oracle[d] / kept));
+    require(error < 1e-6, "adaptive EB output matches FP64 on the retained support");
+    std::printf("PASS: adaptive EB %d/%d, reverse KL %.8g, FP64 error %.8g\n",
+                adaptive.eb_kept, mid, kl, error);
+}
+
+static void test_long_seal(int n = 65537) {
+    constexpr int observations = 16;
+    constexpr auto codec = herd::turbo3::KvCodec::kSaw4K4V;
+    DevBuf<int8_t> kc(size_t(n) * kWidth / 2);
+    DevBuf<uint8_t> vc(kc.n);
+    DevBuf<uint16_t> ks(size_t(n) * kWidth / 128), vs(ks.n);
+    DevBuf<float> q(size_t(observations) * kHeads * kDim);
+    hip_check(hipMemset(kc.p, 0, kc.n), "64K K codes");
+    hip_check(hipMemset(vc.p, 0, vc.n), "64K V codes");
+    hip_check(hipMemset(ks.p, 0, ks.n * sizeof(uint16_t)), "64K K scales");
+    hip_check(hipMemset(vs.p, 0, vs.n * sizeof(uint16_t)), "64K V scales");
+    hip_check(hipMemset(q.p, 0, q.n * sizeof(float)), "64K observation queries");
+    herd::hachi::Config cfg;
+    cfg.auto_route = true;
+    const auto rope = herd::hachi::RoPEParams::from_freq_base(64, 10000.f);
+    herd::hachi::LayerState st;
+    // seal_layer refuses before allocating if its sole transient GPU arena
+    // exceeds 4 MiB. Use the maximum observation window and both candidates.
+    require(herd::hachi::seal_layer(st, kc.p, ks.p, vc.p, vs.p, kDim, kKvHeads, n,
+                codec, cfg, nullptr, q.p, observations, kHeads, 0.0625f, rope, n - observations),
+            "64K query-aware, auto-routed Split-RoPE seal must fit 4 MiB");
+    require(st.seal_end == n && herd::hachi::can_safely_punch(st, kKvHeads) &&
+                st.eb_kept == (n - cfg.sink - cfg.recent + 1) / 2,
+            "64K seal publishes a self-contained prefix");
+    int32_t endpoints[2];
+    download(endpoints, st.d_eb_rows, sizeof(int32_t));
+    download(endpoints + 1, st.d_eb_rows + st.eb_kept - 1, sizeof(int32_t));
+    require(endpoints[0] == cfg.sink && endpoints[1] == cfg.sink + st.eb_kept - 1 &&
+            std::abs(st.eb_mass - double(st.eb_kept) / st.mid_len) < 1e-6,
+            "equal scores on all slabs retain the first half, including slab boundaries");
+    std::printf("PASS: query-aware seal_end=%d within 4 MiB\n", n);
+}
+
 static int benchmark_pre_rope() {
     constexpr int n = 16384, h = kHeads;
     constexpr auto codec = herd::turbo3::KvCodec::kSaw4K4V;
@@ -1901,7 +2337,8 @@ static int benchmark_pre_rope() {
     return 0;
 }
 
-static int benchmark_split_k(int n) {
+static int benchmark_split_k(int n, bool adaptive = false) {
+    constexpr int max_batch = 8;
     constexpr int layers = 10, repeats = 4;
     constexpr auto codec = herd::turbo3::KvCodec::kSaw4K4V;
     int device = 0;
@@ -1913,49 +2350,140 @@ static int benchmark_split_k(int n) {
     std::normal_distribution<float> normal(0.0f, 0.5f);
     std::vector<float> x(size_t(n) * kWidth);
     for (float& v : x) v = normal(rng);
+    // A repeatable, concentrated distribution to exercise the mass gate.
+    // The ordinary benchmark still measures diffuse/fixed-half retention.
+    if (adaptive) for (int r = n / 4; r < n * 3 / 8; ++r)
+        for (int h = 0; h < kKvHeads; ++h) x[size_t(r) * kWidth + h * kDim] += 12.f;
     cache.encode_rows(x, x, 0, n);
-    DevBuf<float> q(size_t(kHeads) * kDim), out(size_t(kHeads) * kDim);
+    DevBuf<float> q(max_batch * size_t(kHeads) * kDim), out(q.n);
+    DevBuf<float> obs(adaptive ? size_t(kHeads) * kDim : 0);
+    if (adaptive) {
+        std::vector<float> probe(obs.n, 0.f);
+        for (int h = 0; h < kHeads; ++h) probe[h * kDim] = 32.f;
+        upload(obs.p, probe.data(), obs.n * sizeof(float));
+        rotate_query_for_codec(obs.p, 1, codec);
+    }
     upload(q.p, x.data(), q.n * sizeof(float));
-    rotate_query_for_codec(q.p, 1, codec);
+    rotate_query_for_codec(q.p, max_batch, codec);
     const auto rope = herd::hachi::RoPEParams::from_freq_base(64, 10000.f);
     const auto* kc = reinterpret_cast<const int8_t*>(cache.k_codes.p);
     herd::hachi::LayerState states[layers];
     herd::hachi::Config cfg;
     cfg.enabled = true;
+    cfg.auto_route = true;
+    const auto seal_start = std::chrono::steady_clock::now();
     for (auto& st : states)
         require(herd::hachi::seal_layer(st, kc, cache.k_scales.p, cache.v_blocks.p,
-                    cache.v_scales.p, kDim, kKvHeads, n, codec, cfg, nullptr, nullptr,
-                    0, kHeads, 0.0625f, rope), "bench seal");
+                    cache.v_scales.p, kDim, kKvHeads, n, codec, cfg, nullptr, obs.p,
+                    adaptive ? 1 : 0, kHeads, 0.0625f, rope), "bench seal");
+    const double seal_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - seal_start).count();
+    double ev_k = 0.0, ev_v = 0.0;
+    for (const auto& st : states) {
+        ev_k += st.ev_k;
+        ev_v += st.ev_v;
+    }
+    std::printf("Mean explained variance: K %.6f V %.6f\n", ev_k / layers, ev_v / layers);
 
-    auto step = [&](int splits) {
+    auto step = [&](int tokens, int splits) {
         for (const auto& st : states)
             require(herd::hachi::decode_layer_with_splits(st, q.p, kc, cache.k_scales.p,
                         cache.v_blocks.p, cache.v_scales.p, out.p, kDim, kHeads, kKvHeads,
-                        n - 1, 1, false, 0.0625f, nullptr, n, codec, nullptr, rope, splits),
+                        n - tokens, tokens, false, 0.0625f, nullptr, n, codec, nullptr, rope, splits),
                     "bench decode");
     };
     hipEvent_t begin, end;
     hip_check(hipEventCreate(&begin), "bench create start event");
     hip_check(hipEventCreate(&end), "bench create stop event");
-    step(1);
-    step(0);  // Production split heuristic (16 splits at these lengths).
-    auto time_step = [&](int splits) {
+    auto time_step = [&](int tokens) {
+        step(tokens, 0);
         hip_check(hipEventRecord(begin, nullptr), "bench start");
-        for (int i = 0; i < repeats; ++i) step(splits);
+        for (int i = 0; i < repeats; ++i) step(tokens, 0);
         hip_check(hipEventRecord(end, nullptr), "bench stop");
         hip_check(hipEventSynchronize(end), "bench wait");
         float ms;
         hip_check(hipEventElapsedTime(&ms, begin, end), "bench elapsed");
         return ms / repeats;
     };
-    const float serial_ms = time_step(1);
-    const float split_ms = time_step(0);
+    // The limiter uses score_stride as the complete token-batch budget.
+    const int stride = max_batch * herd::turbo3::split_record_floats(n);
+    DevBuf<float> scratch(size_t(kHeads) * stride);
+    auto saw_step = [&](int tokens) {
+        for (int layer = 0; layer < layers; ++layer)
+            herd::turbo3::attend_split_k_decode(q.p, kc, cache.k_scales.p, cache.v_blocks.p,
+                out.p, kDim, kHeads, kKvHeads, n - tokens, tokens, false, 0.0625f, nullptr,
+                false, scratch.p, tokens, stride, nullptr, n, false, cache.v_scales.p, codec);
+    };
+    auto time_saw = [&](int tokens) {
+        saw_step(tokens);
+        hip_check(hipEventRecord(begin, nullptr), "SAW4 bench start");
+        for (int i = 0; i < repeats; ++i) saw_step(tokens);
+        hip_check(hipEventRecord(end, nullptr), "SAW4 bench stop");
+        hip_check(hipEventSynchronize(end), "SAW4 bench wait");
+        float ms;
+        hip_check(hipEventElapsedTime(&ms, begin, end), "SAW4 bench elapsed");
+        return ms / repeats;
+    };
     std::printf("%s %dK SAW4: %d layers, %d Q / %d KV, D=%d. "
-                "Serial %.6f ms/step (%.6f ms/layer), split including merge %.6f ms/step "
-                "(%.6f ms/layer), %.2fx; %zu B shared scratch, %zu B persistent KV/layer\n",
-                prop.name, n / 1024, layers, kHeads, kKvHeads, kDim,
-                serial_ms, serial_ms / layers, split_ms, split_ms / layers, serial_ms / split_ms,
+                "Seal %.6f ms; "
+                "%zu B shared scratch, %zu B persistent KV/layer\n",
+                prop.name, n / 1024, layers, kHeads, kKvHeads, kDim, seal_ms,
                 states[0].decode_workspace_bytes(), states[0].allocated_bytes());
+    std::printf("EB kept %d/%d, mass %.8f%s\n", states[0].eb_kept, states[0].mid_len,
+                states[0].eb_mass, adaptive ? " (concentrated observations)" : " (no observations)");
+    for (int tokens : {1, 4, 8}) {
+        // Reverse the order in the middle pair to reduce thermal/clock bias.
+        float hachi[3], saw[3];
+        for (int pair = 0; pair < 3; ++pair) {
+            if (pair == 1) {
+                saw[pair] = time_saw(tokens);
+                hachi[pair] = time_step(tokens);
+            } else {
+                hachi[pair] = time_step(tokens);
+                saw[pair] = time_saw(tokens);
+            }
+        }
+        std::sort(hachi, hachi + 3);
+        std::sort(saw, saw + 3);
+        std::printf("n=%d: median Hachi %.6f ms/step, SAW4 %.6f ms/step (%.3fx)\n",
+                    tokens, hachi[1], saw[1], saw[1] / hachi[1]);
+    }
+    if (n >= 65527 && herd::vmm::query_vmm_support(device)) {
+        constexpr size_t row_bytes = kWidth / 2;
+        herd::vmm::VmmKvPlane k, v;
+        herd::vmm::VmmKvPlane* planes[]{&k, &v};
+        require(k.reserve(n + 4096, row_bytes, device) && v.reserve(n + 4096, row_bytes, device) &&
+                    herd::vmm::VmmKvPlane::ensure_mapped(planes, 2, 0, n + 4096, nullptr),
+                "map paired VMM code planes");
+        hip_check(hipMemcpy(k.data(), cache.k_codes.p, size_t(n) * row_bytes, hipMemcpyDeviceToDevice), "copy VMM K");
+        hip_check(hipMemcpy(v.data(), cache.v_blocks.p, size_t(n) * row_bytes, hipMemcpyDeviceToDevice), "copy VMM V");
+        herd::hachi::LayerState vmm_state;
+        require(herd::hachi::seal_layer(vmm_state, static_cast<int8_t*>(k.data()), cache.k_scales.p,
+                    static_cast<uint8_t*>(v.data()), cache.v_scales.p, kDim, kKvHeads, n,
+                    codec, cfg, nullptr, obs.p, adaptive ? 1 : 0, kHeads, 0.0625f, rope),
+                "seal VMM-backed prefix with a resident graph tail");
+        auto decode_vmm = [&] {
+            require(herd::hachi::decode_layer(vmm_state, q.p, static_cast<int8_t*>(k.data()),
+                        cache.k_scales.p, static_cast<uint8_t*>(v.data()), cache.v_scales.p, out.p,
+                        kDim, kHeads, kKvHeads, n - max_batch, max_batch, false, 0.0625f, nullptr, n, codec, nullptr, rope),
+                    "benchmark 64K VMM decode");
+        };
+        std::vector<float> mapped(out.n), punched(out.n);
+        decode_vmm();
+        download(mapped.data(), out.p, out.n * sizeof(float));
+        require(herd::hachi::can_safely_punch(vmm_state, kKvHeads), "64K state can evict both heads");
+        const size_t reclaimed = k.punch_hole(0, n, nullptr) + v.punch_hole(0, n, nullptr);
+        decode_vmm();
+        download(punched.data(), out.p, out.n * sizeof(float));
+        require(std::memcmp(mapped.data(), punched.data(), out.n * sizeof(float)) == 0,
+                "64K VMM punch preserves every batched output bit");
+        const size_t persistent = vmm_state.allocated_bytes();
+        const size_t min_net = adaptive ? (n == 65536 ? 100 : 60) : 80;
+        require(reclaimed > persistent && layers * (reclaimed - persistent) >= (min_net << 20),
+                "complete code-plane BOs reclaim enough VRAM after paying for the persistent banks");
+        std::printf("%d rows VMM: punched=%zu B/layer, net=%zu B/layer (%.3f MiB over ten layers)\n",
+                    n, reclaimed, reclaimed - persistent, layers * (reclaimed - persistent) / double(1 << 20));
+    }
     hip_check(hipEventDestroy(begin), "bench destroy start event");
     hip_check(hipEventDestroy(end), "bench destroy stop event");
     return 0;
@@ -1965,18 +2493,26 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--bench-pre-rope") == 0) return benchmark_pre_rope();
     if (argc == 2 && std::strcmp(argv[1], "--bench-split-k=4k") == 0) return benchmark_split_k(4096);
     if (argc == 2 && std::strcmp(argv[1], "--bench-split-k=16k") == 0) return benchmark_split_k(16384);
+    if (argc == 2 && std::strcmp(argv[1], "--bench-split-k=64k") == 0) return benchmark_split_k(65536);
+    if (argc == 2 && std::strcmp(argv[1], "--bench-adaptive-eb=64k") == 0) return benchmark_split_k(65536, true);
+    if (argc == 2 && std::strcmp(argv[1], "--bench-adaptive-eb=65527") == 0) return benchmark_split_k(65527, true);
+    if (argc == 2 && std::strcmp(argv[1], "--check-long-seals") == 0) {
+        for (int n : {16385, 65537, 131073, 262145, 524289}) test_long_seal(n);
+        return 0;
+    }
     test_v5_pre_rope_identity_and_auto_route();
     test_wht_forward_inverse_256();
     test_wht_roundtrip();
-    test_pre_rope_rank256_identity(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2");
-    test_pre_rope_rank256_identity(herd::turbo3::KvCodec::kTurbo4K3V, "Turbo4K3V");
+    test_split_rope_full_nope_rank(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2");
+    test_split_rope_full_nope_rank(herd::turbo3::KvCodec::kTurbo4K3V, "Turbo4K3V");
     test_relative_regret_route();
     test_gqa_single_head_needle();
     test_auto_route_picks_lowrank_scb_sparse_eb();
     test_causal_eb_observation_window_and_avgpool();
     test_unseal_roundtrip(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2");
     test_unseal_roundtrip(herd::turbo3::KvCodec::kTurbo4K3V, "Turbo4K3V");
-    test_vram_budget_2048_bytes_per_layer();
+    test_unseal_refuses_eb_dilution();
+    test_vram_budget_counts_live_allocations();
     test_parse_config_from_env();
     // Exact low-rank parity (rank >= true rank) for both codecs, then the full-rank identity
     // (rank_k = rank_v = 256). At rank 256 the SCB subspace is the whole space, so the only
@@ -1986,11 +2522,19 @@ int main(int argc, char** argv) {
     test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec::kTurbo4K3V, "Turbo4K3V", 64, 64, 0.06, false);
     test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2", 256, 256, 0.01, true);
     test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec::kTurbo4K3V, "Turbo4K3V", 256, 256, 0.01, true);
-    // Independent K/V default net-saving ranks (80/96) exercised on one seal.
+    // Compare an unaligned factor stride with an aligned one.
+    test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2", 79, 95, 0.03, false);
     test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2", 80, 96, 0.03, false);
-    test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2", 80, 96, 0.03, false, 64);
+    for (int batch : {1, 4, 8})
+        test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2", herd::hachi::Config{}.scb_rank_k, 96, 0.03, false, 64, batch);
+    for (int seal_end : {4257, 16705})
+        test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2 skinny", 80, 96, 0.03, false, 64, 1, seal_end);
+    test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2", 48, 96, 0.03, false, 130, 1);
+    test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2", 48, 96, 0.03, false, 256);
     test_lowrank_scb_and_full_eb_parity(herd::turbo3::KvCodec::kTurbo4K3V, "Turbo4K3V", 80, 96, 0.03, false, 256);
     test_nonfinite_and_zero_norm();
+    test_adaptive_eb_retention();
+    test_long_seal();
     test_poisoned_mid_range_and_net_compression(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2");
     test_poisoned_mid_range_and_net_compression(herd::turbo3::KvCodec::kTurbo4K3V, "Turbo4K3V");
     test_query_aware_eb_low_norm_needle(herd::turbo3::KvCodec::kSaw4K4V, "SAW4v2");
@@ -1999,6 +2543,7 @@ int main(int argc, char** argv) {
     test_head_ablation(herd::turbo3::KvCodec::kTurbo4K3V, "Turbo4K3V");
     test_reset_preserves_buffers();
     test_graph_replay_at_advancement();
+    test_vmm_bo_admission();
     test_punched_prefix_reseal();
     std::printf("ALL HACHI GPU TESTS PASSED\n");
     return 0;

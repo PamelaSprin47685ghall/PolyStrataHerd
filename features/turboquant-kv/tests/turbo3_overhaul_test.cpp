@@ -1,3 +1,363 @@
+#if defined(HERD_SAW_BFLA_BENCH)
+// Standalone RX 6800 attention benchmark; never links or launches strata-poly.
+// First build herd-bfla-prefill-test and herd-turbo3-overhaul-test in the
+// canonical directory. From repo root (inside the standard GPU flock):
+//   p=build/wip-sage/features/turboquant-kv/CMakeFiles
+//   c++ -O3 -std=c++20 -D__HIP_PLATFORM_AMD__ -Ifeatures/turboquant-kv/include \
+//     -I/opt/rocm/core-10.2/include -DHERD_SAW_BFLA_BENCH=1 features/turboquant-kv/tests/turbo3_overhaul_test.cpp \
+//     "$p/herd-bfla-prefill-test.dir/src/bfla_prefill.hip.o" \
+//     "$p/herd-turbo3-overhaul-test.dir/src/attention_overhaul.hip.o" \
+//     "$p/herd-turbo3-overhaul-test.dir/src/saw4.hip.o" \
+//     "$p/herd-turbo3-overhaul-test.dir/src/turbo4.hip.o" \
+//     -L/opt/rocm/core-10.2/lib -lhipblas -lamdhip64 -o /tmp/saw-bfla-bench
+//   /tmp/saw-bfla-bench quality
+//   /tmp/saw-bfla-bench 16384 full
+//   /tmp/saw-bfla-bench 65536 full
+// Use tail to sample the last slice; decode runs at n=1/4/8 in both modes.
+#include "attention_gpu.hpp"
+#include "bfla_prefill.hpp"
+#include "saw4_gpu.hpp"
+
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <string_view>
+#include <vector>
+
+namespace {
+using namespace herd;
+constexpr int Heads = 16, Kv = 2, Dim = 256, Layers = 10, Slice = 1024;
+constexpr int QWidth = Heads * Dim, KVWidth = Kv * Dim;
+constexpr size_t ScratchWords = size_t(16) << 20;
+constexpr auto Codec = turbo3::KvCodec::kSaw4K4V;
+
+void require(bool ok, const char* message) {
+    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", message); std::exit(1); }
+}
+void check(hipError_t error) {
+    if (error == hipSuccess) return;
+    std::fprintf(stderr, "HIP: %s\n", hipGetErrorString(error));
+    std::exit(2);
+}
+void check(hipblasStatus_t error) {
+    if (error == HIPBLAS_STATUS_SUCCESS) return;
+    std::fprintf(stderr, "HIPBLAS: %d\n", int(error));
+    std::exit(2);
+}
+template<class T> struct Device {
+    T* p = nullptr;
+    explicit Device(size_t n) { check(hipMalloc(reinterpret_cast<void**>(&p), n * sizeof(T))); }
+    ~Device() { check(hipFree(p)); }
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+};
+struct Blas {
+    hipblasHandle_t handle;
+    Blas() { check(hipblasCreate(&handle)); }
+    ~Blas() { check(hipblasDestroy(handle)); }
+};
+struct Timer {
+    hipEvent_t first, last;
+    Timer() { check(hipEventCreate(&first)); check(hipEventCreate(&last)); }
+    ~Timer() { check(hipEventDestroy(first)); check(hipEventDestroy(last)); }
+    template<class F> double run(F&& f) {
+        check(hipEventRecord(first));
+        f();
+        check(hipEventRecord(last));
+        check(hipEventSynchronize(last));
+        float ms;
+        check(hipEventElapsedTime(&ms, first, last));
+        return ms;
+    }
+};
+void half_gemm(void* b, bool trans, int m, int n, int k, float alpha, const void* a,
+               int lda, int64_t sa, const void* q, int ldq, int64_t sq, float beta,
+               float* c, int ldc, int64_t sc, int batches) {
+    check(hipblasGemmStridedBatchedEx(static_cast<hipblasHandle_t>(b),
+        trans ? HIPBLAS_OP_T : HIPBLAS_OP_N, HIPBLAS_OP_N, m, n, k, &alpha,
+        a, HIP_R_16F, lda, sa, q, HIP_R_16F, ldq, sq, &beta, c, HIP_R_32F,
+        ldc, sc, batches, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+}
+
+struct Suite {
+    const int context, end;
+    const size_t codes_len, scales_len;
+    Device<float> raw, q, out, score;
+    Device<uint8_t> kc, vc;
+    Device<uint16_t> ks, vs;
+    Blas blas;
+    Timer total, phase;
+    bfla::LayerIndex index;
+    bfla::Config config;
+    std::vector<float> query;
+
+    explicit Suite(int n)
+        : context(n), end(n - 9), codes_len(size_t(n) * KVWidth / 2),
+          scales_len(size_t(n) * KVWidth / 128), raw(size_t(n) * KVWidth),
+          q(size_t(Slice) * QWidth), out(size_t(Slice) * QWidth), score(ScratchWords),
+          kc(Layers * codes_len), vc(Layers * codes_len), ks(Layers * scales_len),
+          vs(Layers * scales_len), query(size_t(Slice) * QWidth) {
+        std::mt19937 rng(17017);
+        std::normal_distribution<float> normal;
+        std::vector<float> keys(size_t(n) * KVWidth), center(QWidth);
+        for (auto& x : keys) x = normal(rng);
+        for (size_t i = 0; i < query.size(); ++i) {
+            if (i < center.size()) center[i] = normal(rng);
+            if (i % (64 * QWidth) == 0) for (auto& x : center) x = normal(rng);
+            query[i] = center[i % QWidth] + 0.12f * normal(rng);
+        }
+        check(hipMemcpy(raw.p, keys.data(), keys.size() * sizeof(float), hipMemcpyHostToDevice));
+        upload_queries();
+        saw4::store_key(raw.p, kc.p, ks.p, KVWidth, 0, n, nullptr, nullptr);
+        saw4::store_value(raw.p, vc.p, vs.p, KVWidth, 0, n, nullptr, nullptr);
+        // Independent buffers make the ten-layer working set exceed L2.
+        for (int l = 1; l < Layers; ++l) {
+            check(hipMemcpyAsync(kc.p + l * codes_len, kc.p, codes_len, hipMemcpyDeviceToDevice));
+            check(hipMemcpyAsync(vc.p + l * codes_len, vc.p, codes_len, hipMemcpyDeviceToDevice));
+            check(hipMemcpyAsync(ks.p + l * scales_len, ks.p, scales_len * sizeof(uint16_t), hipMemcpyDeviceToDevice));
+            check(hipMemcpyAsync(vs.p + l * scales_len, vs.p, scales_len * sizeof(uint16_t), hipMemcpyDeviceToDevice));
+        }
+        config.enabled = true;
+        index.ensure_capacity(524288, Kv);
+        for (int pos = 0; pos < end; pos += Slice)
+            bfla::update_index_f32(index, raw.p + size_t(pos) * KVWidth, pos,
+                std::min(Slice, end - pos), Kv, Dim, nullptr);
+        index.remember_queries(q.p, end, std::min(Slice, end), Heads, nullptr);
+        check(hipDeviceSynchronize());
+        const size_t eager = index.allocated_bytes() +
+            size_t(524288 / bfla::kBlockSize - index.cap_blocks) * bfla::kSubBlocksPerBlock * Kv * bfla::kPrototypeBytes;
+        std::printf("index context=%d bytes/layer=%zu eager524288=%zu saved_10_layers=%zu\n",
+                    context, index.allocated_bytes(), eager, (eager - index.allocated_bytes()) * Layers);
+    }
+    void upload_queries() {
+        check(hipMemcpy(q.p, query.data(), query.size() * sizeof(float), hipMemcpyHostToDevice));
+    }
+    void decode() {
+        saw4::rotate_query_h128(q.p, QWidth, 8, nullptr);
+        for (int tokens : {1, 4, 8}) {
+            auto step = [&] {
+                for (int l = 0; l < Layers; ++l)
+                    turbo3::attend_split_k_decode(q.p, reinterpret_cast<const int8_t*>(kc.p + l * codes_len),
+                        ks.p + l * scales_len, vc.p + l * codes_len, out.p, Dim, Heads, Kv, end - tokens,
+                        tokens, false, 1.f / 16, nullptr, false, score.p, 0, context, nullptr, 0, false,
+                        vs.p + l * scales_len, Codec);
+            };
+            step();
+            std::array<double, 3> samples;
+            for (double& ms : samples) ms = total.run([&] { for (int i = 0; i < 32; ++i) step(); }) / 32;
+            std::sort(samples.begin(), samples.end());
+            std::printf("decode context=%d tokens=%d layers=%d ms=%.5f [%.5f,%.5f]\n",
+                        context, tokens, Layers, samples[1], samples[0], samples[2]);
+        }
+        upload_queries();
+    }
+    void prefill(bool grouped, bool full) {
+        const int from = full ? 0 : context - Slice;
+        const size_t pw = bfla::group_plan_words(end);
+        const size_t ww = std::max(bfla::group_workspace_words(end, Heads), bfla::plan_workspace_words(end, Heads));
+        Device<int> plans(pw * Slice / bfla::kQueryGroup), work(ww);
+        Device<bfla::GroupRoute> routes(Slice / bfla::kQueryGroup);
+        std::vector<bfla::GroupRoute> host_routes(Slice / bfla::kQueryGroup);
+        int calls = 0, drift_rows = 0;
+        double planner = 0, hss = 0, dense = 0, pairs = 0, available = 0;
+        const auto attend = [&](int layer, int pos, int at, int n, const bfla::DevicePlan* map,
+                                const bfla::GroupPlan* group) {
+            const size_t off = size_t(at - pos) * QWidth;
+            turbo3::attend_prefill_turbo3(q.p + off, reinterpret_cast<const int8_t*>(kc.p + layer * codes_len),
+                ks.p + layer * scales_len, vc.p + layer * codes_len, out.p + off, Dim, Heads, Kv, at, n,
+                false, 1.f / 16, 0, 0, false, blas.handle, score.p, ScratchWords, nullptr, 0, nullptr,
+                false, vs.p + layer * scales_len, Codec, nullptr, 0, map, half_gemm, group);
+        };
+        // Preload the BLAS solutions before measuring. Results include index
+        // queries, metadata readback and FP16 attention, not KV encoding.
+        attend(0, end - Slice, end - Slice, 128, nullptr, nullptr);
+        check(hipDeviceSynchronize());
+        for (int pos = from; pos < end; pos += Slice) {
+            const int last = std::min(pos + Slice, end);
+            const int sparse_end = bfla::sparse_prompt_end(pos, last, end, config.protected_tail);
+            const int begin = std::min(sparse_end, std::max(pos, config.min_keys));
+            for (int l = 0; l < Layers; ++l) {
+                if (begin > pos) dense += phase.run([&] { attend(l, pos, pos, begin - pos, nullptr, nullptr); });
+                if (grouped && begin < sparse_end) {
+                    const int groups = (sparse_end - begin + bfla::kQueryGroup - 1) / bfla::kQueryGroup;
+                    planner += phase.run([&] {
+                        check(hipMemsetAsync(routes.p, 0, groups * sizeof(bfla::GroupRoute), nullptr));
+                        for (int i = 0; i < groups; ++i) {
+                            const int at = begin + i * bfla::kQueryGroup;
+                            calls += bfla::plan_prefill_group(index, config, q.p, pos, at,
+                                std::min(sparse_end, at + bfla::kQueryGroup), Heads, Kv, end,
+                                plans.p + i * pw, routes.p + i, work.p, ww, nullptr);
+                        }
+                        check(hipMemcpy(host_routes.data(), routes.p, groups * sizeof(bfla::GroupRoute), hipMemcpyDeviceToHost));
+                    });
+                    hss += phase.run([&] {
+                        for (int i = 0; i < groups; ++i) {
+                            const int at = begin + i * bfla::kQueryGroup;
+                            const int n = std::min(sparse_end - at, bfla::kQueryGroup);
+                            const auto route = host_routes[i];
+                            bfla::attend_group_runs(route, plans.p + i * pw, at, at + n,
+                                [&](int first, int m, const bfla::GroupPlan* group) {
+                                    attend(l, pos, first, m, nullptr, group);
+                                    pairs += double(m) * (group ? group->keys : first + m);
+                                });
+                            for (auto mask : route.dense_rows) drift_rows += std::popcount(mask);
+                            available += double(n) * (at + n);
+                        }
+                    });
+                } else for (int at = begin; at < sparse_end; at += bfla::kQueryAlign) {
+                    const int n = std::min(sparse_end - at, bfla::kQueryAlign);
+                    const int start = std::max(pos, at - 3);
+                    bfla::DevicePlan map{};
+                    planner += phase.run([&] {
+                        calls += bfla::plan_prefill_rows_f32(index, config, q.p + size_t(start - pos) * QWidth,
+                            start, at, at + n, Heads, Kv, Dim, end, work.p, ww, map, nullptr);
+                    });
+                    hss += phase.run([&] { attend(l, pos, at, n, map.rows ? &map : nullptr, nullptr); });
+                    pairs += double(n) * (map.rows ? map.sparse_rows : at + n);
+                    available += double(n) * (at + n);
+                }
+                if (last > sparse_end)
+                    dense += phase.run([&] { attend(l, pos, sparse_end, last - sparse_end, nullptr, nullptr); });
+            }
+        }
+        std::printf("prefill context=%d rows=%d layers=%d mode=%s planner_ms=%.3f HSS_attention_ms=%.3f "
+                    "dense_attention_ms=%.3f sum_ms=%.3f plans=%d physical_pair_ratio=%.5f drift_rows=%d\n",
+                    context, end - from, Layers, grouped ? "grouped" : "logical16", planner, hss,
+                    dense, planner + hss + dense, calls, pairs / available, drift_rows);
+    }
+};
+
+// Exercise the real GPU planner, the production run router, SAW4 storage,
+// and Tensile attention on an in-group retrieval change and reversion.
+void check_topic_shift() {
+    constexpr int pos = 12288, n = bfla::kQueryGroup, end = pos + n, a = 41, b = 50;
+    constexpr float scale = 1.f / 16;
+    std::vector<float> q(size_t(n) * QWidth), k(size_t(end) * KVWidth), v(k.size());
+    for (int r = 0; r < n; ++r)
+        for (int h = 0; h < Heads; ++h) {
+            float* row = q.data() + (size_t(r) * Heads + h) * Dim;
+            const bool shifted = (r >= 17 && r < 31) || (r >= 64 && r < 80);
+            row[shifted] = shifted ? 40.f : 64.f;
+            // Large position-dependent query motion orthogonal to the stored
+            // prototypes and keys must not change the routing or dense oracle.
+            if (r) row[4 + (r % 2)] = (r % 2) ? 96.f : -96.f;
+        }
+    for (int r = 0; r < end; ++r)
+        for (int h = 0; h < Kv; ++h) {
+            float* key = k.data() + (size_t(r) * Kv + h) * Dim;
+            float* val = v.data() + (size_t(r) * Kv + h) * Dim;
+            if (r / 64 == a) { key[0] = 4.f; val[0] = 1.f; }
+            if (r / 64 == b) { key[1] = 4.f; val[0] = -1.f; }
+            // Deliberately stronger but invisible when the topic first shifts.
+            if (r == pos + 30 || r == pos + 79) { key[1] = 12.f; val[0] = 2.f; }
+        }
+    Device<float> dk(k.size()), dv(v.size()), dq(q.size()), out(q.size()), score(ScratchWords);
+    Device<uint8_t> kc(k.size() / 2), vc(v.size() / 2);
+    Device<uint16_t> ks(k.size() / 128), vs(v.size() / 128);
+    check(hipMemcpy(dq.p, q.data(), q.size() * sizeof(float), hipMemcpyHostToDevice));
+    check(hipMemcpy(dk.p, k.data(), k.size() * sizeof(float), hipMemcpyHostToDevice));
+    check(hipMemcpy(dv.p, v.data(), v.size() * sizeof(float), hipMemcpyHostToDevice));
+    saw4::store_key(dk.p, kc.p, ks.p, KVWidth, 0, end, nullptr, nullptr);
+    saw4::store_value(dv.p, vc.p, vs.p, KVWidth, 0, end, nullptr, nullptr);
+    bfla::Config cfg; cfg.enabled = true;
+    bfla::LayerIndex index;
+    index.ensure_capacity(end, Kv);
+    bfla::update_index_f32(index, dk.p, 0, end, Kv, Dim, nullptr);
+    const auto ww = bfla::group_workspace_words(end, Heads);
+    Device<int> blocks(bfla::group_plan_words(end)), work(ww);
+    Device<bfla::GroupRoute> device_route(1);
+    require(bfla::plan_prefill_group(index, cfg, dq.p, pos, pos, end, Heads, Kv, end + cfg.protected_tail,
+        blocks.p, device_route.p, work.p, ww, nullptr), "construct adversarial shared support");
+    bfla::GroupRoute route;
+    check(hipMemcpy(&route, device_route.p, sizeof(route), hipMemcpyDeviceToHost));
+    const int nominal = route.keys;
+    require(nominal > 0 && nominal < end, "coherent anchor must actually use sparse support");
+    require(bfla::plan_prefill_group(index, cfg, dq.p, pos, pos, end, Heads, Kv, 65536,
+        blocks.p, device_route.p, work.p, ww, nullptr), "construct long-prompt shared support");
+    check(hipMemcpy(&route, device_route.p, sizeof(route), hipMemcpyDeviceToHost));
+    require(route.keys == (nominal / bfla::kBlockSize * 3 / 4) * bfla::kBlockSize,
+            "concentrated prototype mass permits a tighter long-prompt plan");
+    std::vector<int> ids(route.keys / bfla::kBlockSize);
+    check(hipMemcpy(ids.data(), blocks.p, ids.size() * sizeof(int), hipMemcpyDeviceToHost));
+    require(std::binary_search(ids.begin(), ids.end(), a) && !std::binary_search(ids.begin(), ids.end(), b),
+        "past-only shared support does not see the late needle");
+    Blas blas;
+    const auto attend = [&](int at, int rows, const bfla::GroupPlan* group) {
+        const size_t offset = size_t(at - pos) * QWidth;
+        turbo3::attend_prefill_turbo3(dq.p + offset, reinterpret_cast<const int8_t*>(kc.p), ks.p, vc.p,
+            out.p + offset, Dim, Heads, Kv, at, rows, false, scale, 0, 0, false, blas.handle, score.p,
+            ScratchWords, nullptr, 0, nullptr, false, vs.p, Codec, nullptr, 0, nullptr, half_gemm, group);
+    };
+    auto fetch = [&] {
+        std::vector<float> got(q.size());
+        check(hipMemcpy(got.data(), out.p, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+        return got;
+    };
+    const bfla::GroupPlan shared{blocks.p, route.keys};
+    attend(pos, n, &shared);
+    const auto unguarded = fetch();
+    bfla::attend_group_runs(route, blocks.p, pos, end, attend);
+    const auto guarded = fetch();
+    saw4::gather_key(kc.p, ks.p, dk.p, KVWidth, 0, end, nullptr);
+    saw4::gather_value(vc.p, vs.p, dv.p, KVWidth, 0, end, nullptr);
+    check(hipMemcpy(k.data(), dk.p, k.size() * sizeof(float), hipMemcpyDeviceToHost));
+    check(hipMemcpy(v.data(), dv.p, v.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int r : {0, 16, 17, 29, 30, 31, 63, 64, 79, 80, 127}) {
+        const bool changed = (r >= 17 && r < 31) || (r >= 64 && r < 80);
+        double z = 0, kept = 0, y = 0;
+        for (int j = 0; j <= pos + r; ++j) {
+            const size_t off = size_t(j) * KVWidth;
+            const float* query = q.data() + size_t(r) * QWidth;
+            const double dot = double(k[off + changed]) * query[changed] +
+                double(k[off + 4 + (r % 2)]) * query[4 + (r % 2)];
+            const double w = std::exp(dot * scale - 24);
+            z += w;
+            y += w * v[off];
+            if (std::binary_search(ids.begin(), ids.end(), j / bfla::kBlockSize)) kept += w;
+        }
+        const double omitted = 1 - kept / z;
+        const double want = y / z;
+        for (int h = 0; h < Heads; ++h) {
+            const size_t off = (size_t(r) * Heads + h) * Dim;
+            require(std::abs(guarded[off] - want) < 1e-3, "guarded attention must match the dense causal oracle");
+            if (changed && r < 30) require(omitted > .98 && std::abs(unguarded[off] - want) > .9,
+                "the unguarded shared path must exhibit the topic-shift regression before the new key is visible");
+            if (!changed) require(std::abs(guarded[off] - unguarded[off]) < 1e-5,
+                "later queries must not change earlier or recovered coherent rows");
+        }
+        std::printf("quality row=%d omitted=%.6f unguarded=%.6f guarded=%.6f dense_oracle=%.6f\n",
+                    r, omitted, unguarded[size_t(r) * QWidth], guarded[size_t(r) * QWidth], want);
+    }
+    std::printf("quality adaptive prototype support %d -> %d keys\n", nominal, route.keys);
+    require(route.dense_rows[0] == ((1ull << 31) - (1ull << 17)) &&
+            route.dense_rows[1] == ((1ull << 16) - 1), "only the changed run needs dense attention");
+}
+}
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "quality") {
+        check_topic_shift();
+        return 0;
+    }
+    if (argc != 3 || (std::string_view(argv[1]) != "16384" && std::string_view(argv[1]) != "65536") ||
+        (std::string_view(argv[2]) != "tail" && std::string_view(argv[2]) != "full")) {
+        std::fprintf(stderr, "usage: %s {quality | {16384|65536} {tail|full}}\n", argv[0]);
+        return 2;
+    }
+    const bool full = std::string_view(argv[2]) == "full";
+    Suite suite(std::atoi(argv[1]));
+    suite.decode();
+    if (!full) suite.prefill(false, false);
+    suite.prefill(true, full);
+}
+
+#else
 // Red contract for the TurboQuant 3-bit overhaul.
 //
 // Covers the four consumer-visible promises of the redesign:
@@ -18,9 +378,12 @@
 #include "../include/turbo3_gpu.hpp"
 #include "../include/turbo4_gpu.hpp"
 #include "../include/saw4_gpu.hpp"
+#include "../include/bfla_prefill.hpp"
 #include "turbo3_reference.hpp"
 
 #include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <cmath>
@@ -59,7 +422,7 @@ template <class T> struct Device {
     explicit Device(size_t count) {
         hip_check(hipMalloc(reinterpret_cast<void **>(&p), count * sizeof(T)), "hipMalloc");
     }
-    ~Device() { if (p) hipFree(p); }
+    ~Device() { if (p) hip_check(hipFree(p), "hipFree"); }
     Device(const Device &) = delete;
     Device &operator=(const Device &) = delete;
 };
@@ -358,36 +721,29 @@ void build_saw_layer(SawLayer &L, int capacity, int heads, int kv_heads, unsigne
 
     std::mt19937 rng(0x5a4u + seed * 7919u);
     std::normal_distribution<float> normal(0.0f, 1.0f);
-    std::vector<float> key(width), value(width), dec(width);
-    Device<float> dk(width), dv(width), ddec(width);
-    Device<uint8_t> dkc(code_row), dvc(code_row);
-    Device<uint16_t> dks(scale_row), dvs(scale_row);
-    std::vector<uint8_t> hc(code_row);
-    std::vector<uint16_t> hs(scale_row);
+    const size_t elements = size_t(capacity) * width;
+    std::vector<float> key(elements), value(elements), decoded(elements);
     for (int r = 0; r < capacity; ++r) {
-        for (float &x : key) x = normal(rng);
-        for (float &x : value) x = normal(rng);
-        upload(dk.p, key.data(), width * sizeof(float));
-        upload(dv.p, value.data(), width * sizeof(float));
-        herd::saw4::store_key(dk.p, dkc.p, dks.p, width, 0, 1, nullptr, nullptr);
-        herd::saw4::store_value(dv.p, dvc.p, dvs.p, width, 0, 1, nullptr, nullptr);
-        // Both K and V are stored in the 128-pt Rademacher WHT rotated domain, so gather
-        // applies the inverse 128-pt Rademacher WHT (inverse_wht=true) for both planes.
-        herd::saw4::gather_key(dkc.p, dks.p, ddec.p, width, 0, 1, nullptr, true);
-        download(dec.data(), ddec.p, width * sizeof(float));
-        for (int i = 0; i < width; ++i) L.k_dec[size_t(r) * width + i] = double(dec[i]);
-        herd::saw4::gather_value(dvc.p, dvs.p, ddec.p, width, 0, 1, nullptr, true);
-        download(dec.data(), ddec.p, width * sizeof(float));
-        for (int i = 0; i < width; ++i) L.v_dec[size_t(r) * width + i] = double(dec[i]);
-        download(hc.data(), dkc.p, code_row);
-        std::memcpy(L.k_codes.data() + size_t(r) * code_row, hc.data(), code_row);
-        download(hs.data(), dks.p, scale_row * sizeof(uint16_t));
-        std::memcpy(L.k_scales.data() + size_t(r) * scale_row, hs.data(), scale_row * sizeof(uint16_t));
-        download(hc.data(), dvc.p, code_row);
-        std::memcpy(L.v_codes.data() + size_t(r) * code_row, hc.data(), code_row);
-        download(hs.data(), dvs.p, scale_row * sizeof(uint16_t));
-        std::memcpy(L.v_scales.data() + size_t(r) * scale_row, hs.data(), scale_row * sizeof(uint16_t));
+        for (int i = 0; i < width; ++i) key[size_t(r) * width + i] = normal(rng);
+        for (int i = 0; i < width; ++i) value[size_t(r) * width + i] = normal(rng);
     }
+    Device<float> input(elements), recon(elements);
+    Device<uint8_t> codes(size_t(capacity) * code_row);
+    Device<uint16_t> scales(size_t(capacity) * scale_row);
+    auto round_trip = [&](const auto& data, auto& c, auto& s, auto& dec, auto store, auto gather) {
+        upload(input.p, data.data(), data.size() * sizeof(float));
+        // Match the engine's store chunk size and nonzero append positions.
+        for (int p = 0; p < capacity; p += 1024)
+            store(input.p + size_t(p) * width, codes.p, scales.p, width, p,
+                  std::min(1024, capacity - p), nullptr, nullptr);
+        gather(codes.p, scales.p, recon.p, width, 0, capacity, nullptr, true);
+        download(decoded.data(), recon.p, decoded.size() * sizeof(float));
+        std::copy(decoded.begin(), decoded.end(), dec.begin());
+        download(c.data(), codes.p, c.size());
+        download(s.data(), scales.p, s.size() * sizeof(uint16_t));
+    };
+    round_trip(key, L.k_codes, L.k_scales, L.k_dec, herd::saw4::store_key, herd::saw4::gather_key);
+    round_trip(value, L.v_codes, L.v_scales, L.v_dec, herd::saw4::store_value, herd::saw4::gather_value);
 }
 
 void oracle_saw(const SawLayer &L, const float *q, int heads, int kv_heads, int visible_end,
@@ -466,7 +822,7 @@ void check_prefill_saw(int rows, int64_t pos, bool whole, int window) {
                    kTolerance);
 }
 
-void check_split_k_saw(int keys) {
+void check_split_k_saw(int keys, int tokens = 1, bool tight = false) {
     constexpr int heads = 16, kv_heads = 2;
     const float scale = 1.0f / std::sqrt(float(kDim));
     SawLayer L;
@@ -479,38 +835,120 @@ void check_split_k_saw(int keys) {
     upload(dks.p, L.k_scales.data(), L.k_scales.size() * sizeof(uint16_t));
     upload(dvs.p, L.v_scales.data(), L.v_scales.size() * sizeof(uint16_t));
 
-    const size_t nq = size_t(heads) * kDim;
+    const size_t nq = size_t(tokens) * heads * kDim;
     std::mt19937 rng(0x5a9u + unsigned(keys));
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<float> q(nq);
     for (float &x : q) x = normal(rng);
     Device<float> dq(nq), dout(nq + 2 * size_t(kGuard));
-    const int stride = herd::turbo3::split_record_floats(keys);
+    const int stride = tight ? 258 : tokens * herd::turbo3::split_record_floats(keys);
     Device<float> dscore(size_t(heads) * size_t(stride));
     Device<long long> dat(1);
-    const long long host_pos = keys - 1;
+    const long long host_pos = keys - tokens;
     upload(dat.p, &host_pos, sizeof(host_pos));
     upload(dq.p, q.data(), nq * sizeof(float));
     // SAW v2 decode scores against the 128-pt Rademacher WHT keys store_key wrote, so the
     // query must be rotated with the same analysis operator the real caller (seams.cpp) uses.
     // The oracle stays in the original frame with the decoded-back keys; (T^T q).(T^T k) == q.k.
-    herd::saw4::rotate_query_h128(dq.p, heads * kDim, 1, nullptr);
+    hipStream_t stream;
+    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create saw graph stream");
+    herd::saw4::rotate_query_h128(dq.p, heads * kDim, tokens, stream);
     fill(dout, nq + 2 * size_t(kGuard), kGuardValue);
+    hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture saw decode");
 
     herd::turbo3::attend_split_k_decode(
         dq.p, reinterpret_cast<const int8_t *>(dkc.p), dks.p, dvc.p, dout.p + kGuard, kDim,
-        heads, kv_heads, keys - 1, 1, false, scale, nullptr, false, dscore.p, 0, stride,
+        heads, kv_heads, keys - tokens, tokens, false, scale, stream, false, dscore.p, 0, stride,
         dat.p, keys, /*k_turbo4=*/false, dvs.p, herd::turbo3::KvCodec::kSaw4K4V);
-    hip_check(hipDeviceSynchronize(), "saw split-k sync");
-
-    std::vector<float> got(nq + 2 * size_t(kGuard));
-    download(got.data(), dout.p, got.size() * sizeof(float));
-    check_guards("saw attend_split_k_decode must not write outside its output", got, nq);
-    std::vector<double> want;
-    oracle_saw(L, q.data(), heads, kv_heads, keys, 0, scale, want);
-    compare_output("saw attend_split_k_decode", want,
-                   std::vector<float>(got.begin() + kGuard, got.begin() + kGuard + nq),
-                   kTolerance);
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    hip_check(hipStreamEndCapture(stream, &graph), "end saw decode capture");
+    hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate saw decode");
+    auto verify = [&](long long pos) {
+        hip_check(hipStreamSynchronize(stream), "saw split-k sync");
+        std::vector<float> got(nq + 2 * size_t(kGuard));
+        download(got.data(), dout.p, got.size() * sizeof(float));
+        check_guards("saw attend_split_k_decode must not write outside its output", got, nq);
+        std::vector<double> want, row;
+        for (int t = 0; t < tokens; ++t) {
+            oracle_saw(L, q.data() + size_t(t) * heads * kDim, heads, kv_heads,
+                       int(std::min<long long>(keys, pos + t + 1)), 0, scale, row);
+            want.insert(want.end(), row.begin(), row.end());
+        }
+        compare_output("saw attend_split_k_decode", want,
+                       std::vector<float>(got.begin() + kGuard, got.begin() + kGuard + nq),
+                       kTolerance);
+    };
+    herd::turbo3::attend_split_k_decode(
+        dq.p, reinterpret_cast<const int8_t*>(dkc.p), dks.p, dvc.p, dout.p + kGuard, kDim,
+        heads, kv_heads, host_pos, tokens, false, scale, stream, false, dscore.p, 0, stride,
+        nullptr, keys, false, dvs.p, herd::turbo3::KvCodec::kSaw4K4V);
+    verify(host_pos);
+    hip_check(hipGraphLaunch(exec, stream), "launch saw decode");
+    verify(host_pos);
+    // Replay the same graph with a different device position. Crossing the
+    // room limit must clamp the visible prefix, not shift the cache pointer.
+    const long long replay_pos = tokens == 1 && keys > 1 ? keys - 2 : keys - 1;
+    hip_check(hipMemcpyAsync(dat.p, &replay_pos, sizeof(replay_pos), hipMemcpyHostToDevice, stream),
+              "update saw graph position");
+    hip_check(hipGraphLaunch(exec, stream), "replay saw decode");
+    verify(replay_pos);
+    // A replay may expose fewer tiles than the launch has splits. Those
+    // now-empty records must replace the nonempty states from the first run.
+    if (keys == 513 && tokens == 1) {
+        const long long short_pos = 97;
+        hip_check(hipMemcpyAsync(dat.p, &short_pos, sizeof(short_pos), hipMemcpyHostToDevice, stream),
+                  "shorten saw graph position");
+        hip_check(hipGraphLaunch(exec, stream), "replay saw decode with empty splits");
+        verify(short_pos);
+        const size_t elements = size_t(keys) * L.width();
+        Device<float> rows(elements);
+        std::vector<float> input(elements, 0.f);
+        SawLayer isolated;
+        isolated.capacity = keys;
+        isolated.kv_heads = kv_heads;
+        for (bool key_only : {true, false}) {
+            if (key_only) {
+                // Basis values have constant-magnitude rotated coefficients,
+                // so they isolate the key/score path with no clipping loss.
+                for (int r = 0; r < keys; ++r)
+                    for (int h = 0; h < kv_heads; ++h)
+                        input[(size_t(r) * kv_heads + h) * kDim + (17 * r + 73 * h) % kDim] = 1.f;
+                isolated.k_dec = L.k_dec;
+                isolated.v_dec.assign(input.begin(), input.end());
+                upload(rows.p, input.data(), elements * sizeof(float));
+                herd::saw4::store_value(rows.p, dvc.p, dvs.p, L.width(), 0, keys, nullptr, stream);
+            } else {
+                isolated.k_dec.assign(elements, 0.0);
+                isolated.v_dec = L.v_dec;
+                upload(dvc.p, L.v_codes.data(), L.v_codes.size());
+                upload(dvs.p, L.v_scales.data(), L.v_scales.size() * sizeof(uint16_t));
+                // Flat scores isolate value reconstruction and inverse H128.
+                hip_check(hipMemsetAsync(rows.p, 0, elements * sizeof(float), stream), "zero SAW oracle keys");
+                herd::saw4::store_key(rows.p, dkc.p, dks.p, L.width(), 0, keys, nullptr, stream);
+            }
+            herd::turbo3::attend_split_k_decode(dq.p, reinterpret_cast<const int8_t*>(dkc.p),
+                dks.p, dvc.p, dout.p + kGuard, kDim, heads, kv_heads, host_pos, 1, false,
+                scale, stream, false, dscore.p, 0, stride, nullptr, keys, false, dvs.p,
+                herd::turbo3::KvCodec::kSaw4K4V);
+            hip_check(hipStreamSynchronize(stream), "SAW isolated plane sync");
+            std::vector<double> target;
+            oracle_saw(isolated, q.data(), heads, kv_heads, keys, 0, scale, target);
+            std::vector<float> actual(nq);
+            download(actual.data(), dout.p + kGuard, nq * sizeof(float));
+            double error = 0.0, norm = 0.0;
+            for (size_t i = 0; i < nq; ++i) {
+                const double delta = actual[i] - target[i];
+                error += delta * delta;
+                norm += target[i] * target[i];
+            }
+            require(std::sqrt(error / norm) < 1e-3,
+                key_only ? "SAW K-only layer fidelity" : "SAW V-only layer fidelity");
+        }
+    }
+    hip_check(hipGraphExecDestroy(exec), "destroy saw graph exec");
+    hip_check(hipGraphDestroy(graph), "destroy saw graph");
+    hip_check(hipStreamDestroy(stream), "destroy saw graph stream");
 }
 
 // KeySpan parity: covering every key with explicit contiguous spans must equal the dense
@@ -569,7 +1007,7 @@ void check_prefill_spans(int rows, int64_t pos) {
         }
 }
 
-void check_prefill_disjoint(int rows, int64_t pos, bool turbo4 = false) {
+void check_prefill_disjoint(int rows, int64_t pos, bool turbo4 = false, bool device_map = false) {
     constexpr int heads = 16, kv_heads = 2;
     const int capacity = int(pos) + rows + 8;
     SawLayer L;
@@ -627,13 +1065,25 @@ void check_prefill_disjoint(int rows, int64_t pos, bool turbo4 = false) {
         spans = {{0, third}, {third + 7, later - third - 11}, {later, 13}};
     }
 
+    Device<int> map(device_map ? 1 + n_keys : 1);
+    herd::bfla::DevicePlan plan{map.p, map.p + 1, n_keys};
+    if (device_map) {
+        std::vector<int> packed{0};
+        for (const auto& span : spans)
+            for (int j = 0; j < span.m; ++j) packed.push_back(span.k0 + j);
+        packed[0] = int(packed.size()) - 1;
+        plan.sparse_rows = packed[0];
+        upload(map.p, packed.data(), packed.size() * sizeof(int));
+    }
     herd::turbo3::attend_prefill_turbo3(
         dq.p, reinterpret_cast<const int8_t *>(dkc.p), turbo4 ? nullptr : dks.p,
         dvc.p, dout.p + kGuard, kDim, heads, kv_heads, pos, rows, /*whole=*/false,
-        scale, 0, 0, false, nullptr, dscore.p, kScoreFloats, nullptr, 0, nullptr,
+        scale, 0, 0, false, nullptr, dscore.p,
+        device_map ? (size_t(8) << 20) + size_t(rows * heads * 64) : kScoreFloats,
+        nullptr, 0, nullptr,
         /*k_turbo4=*/false, turbo4 ? nullptr : dvs.p,
         turbo4 ? herd::turbo3::KvCodec::kTurbo4K3V : herd::turbo3::KvCodec::kSaw4K4V,
-        spans.data(), int(spans.size()));
+        device_map ? nullptr : spans.data(), device_map ? 0 : int(spans.size()), device_map ? &plan : nullptr);
     hip_check(hipDeviceSynchronize(), "disjoint span sync");
     std::vector<float> got(nq + 2 * size_t(kGuard));
     download(got.data(), dout.p, got.size() * sizeof(float));
@@ -661,6 +1111,143 @@ void check_prefill_disjoint(int rows, int64_t pos, bool turbo4 = false) {
             require(close_enough(got[kGuard + t * q_stride + d], want[d], kTolerance),
                     "disjoint prefill must use physical rows and honor causality");
     }
+}
+
+// The standalone test target links only HIP runtime. Resolve the real BLAS
+// entry points at runtime so the test exercises the same HSS GEMMs as the seam.
+void check_compact_saw_prefill() {
+    constexpr int heads = 16, kv = 2, rows = 16, end = 16384, pos = end - rows;
+    constexpr size_t elements = size_t(rows) * heads * kDim;
+    constexpr float scale = 1.f / 16.f;
+    void* library = dlopen("libhipblas.so", RTLD_NOW | RTLD_LOCAL);
+    require(library != nullptr, "load HIP BLAS for compact prefill");
+    const auto create = reinterpret_cast<decltype(&hipblasCreate)>(dlsym(library, "hipblasCreate"));
+    const auto destroy = reinterpret_cast<decltype(&hipblasDestroy)>(dlsym(library, "hipblasDestroy"));
+    const auto gemm = reinterpret_cast<decltype(&hipblasGemmStridedBatchedEx)>(
+        dlsym(library, "hipblasGemmStridedBatchedEx"));
+    require(create && destroy && gemm, "resolve compact prefill BLAS entry points");
+    struct Blas { hipblasHandle_t handle; decltype(gemm) run; } blas{nullptr, gemm};
+    require(create(&blas.handle) == HIPBLAS_STATUS_SUCCESS, "create compact prefill BLAS handle");
+    SawLayer layer;
+    build_saw_layer(layer, end, heads, kv, 47);
+    Device<uint8_t> kc(layer.k_codes.size()), vc(layer.v_codes.size());
+    Device<uint16_t> ks(layer.k_scales.size()), vs(layer.v_scales.size());
+    upload(kc.p, layer.k_codes.data(), layer.k_codes.size());
+    upload(vc.p, layer.v_codes.data(), layer.v_codes.size());
+    upload(ks.p, layer.k_scales.data(), layer.k_scales.size() * sizeof(uint16_t));
+    upload(vs.p, layer.v_scales.data(), layer.v_scales.size() * sizeof(uint16_t));
+    Device<int> map(end + 1);
+    constexpr int group_rows = herd::bfla::kQueryGroup;
+    constexpr size_t grouped_elements = size_t(group_rows) * heads * kDim;
+    Device<float> q(grouped_elements), half_out(grouped_elements), exact_out(elements), score(kScoreFloats);
+    std::vector<float> query(grouped_elements), half(elements), exact(elements);
+    std::mt19937 rng(0xbf1a);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    for (float& x : query) x = normal(rng);
+    upload(q.p, query.data(), elements * sizeof(float));
+    const auto half_gemm = +[](void* context, bool trans, int m, int n, int k, float alpha,
+        const void* a, int lda, int64_t sa, const void* b, int ldb, int64_t sb,
+        float beta, float* c, int ldc, int64_t sc, int batches) {
+        auto& handle = *static_cast<Blas*>(context);
+        require(handle.run(handle.handle, trans ? HIPBLAS_OP_T : HIPBLAS_OP_N, HIPBLAS_OP_N,
+            m, n, k, &alpha, a, HIP_R_16F, lda, sa, b, HIP_R_16F, ldb, sb, &beta, c,
+            HIP_R_32F, ldc, sc, batches, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS,
+            "compact prefill BLAS GEMM");
+    };
+    std::vector<int> packed(1);
+    // Sparse path and the identity-map fallback use the same host-known
+    // budget; both must respect the last tile's per-query causal boundary.
+    for (int k = 0; k < end; ++k)
+        if (k >= end - 1024 || k % 5 == 0) packed.push_back(k);
+    const int sparse_rows = int(packed.size()) - 1;
+    const herd::bfla::DevicePlan plan{map.p, map.p + 1, end, sparse_rows};
+    for (bool dense : {false, true}) {
+        if (dense) {
+            packed.resize(end + 1);
+            for (int k = 0; k < end; ++k) packed[k + 1] = k;
+        }
+        packed[0] = int(packed.size()) - 1;
+        upload(map.p, packed.data(), packed.size() * sizeof(int));
+        auto attend = [&](float* out, herd::turbo3::PrefillHalfGemm fn) {
+            herd::turbo3::attend_prefill_turbo3(q.p, reinterpret_cast<const int8_t*>(kc.p), ks.p,
+                vc.p, out, kDim, heads, kv, pos, rows, false, scale, 0, 0, false, &blas,
+                score.p, kScoreFloats, nullptr, 0, nullptr, false, vs.p,
+                herd::turbo3::KvCodec::kSaw4K4V, nullptr, 0, &plan, fn);
+        };
+        attend(half_out.p, half_gemm);
+        attend(exact_out.p, nullptr);
+        download(half.data(), half_out.p, elements * sizeof(float));
+        download(exact.data(), exact_out.p, elements * sizeof(float));
+        for (int token = 0; token < rows; ++token) {
+            double norm = 0, error = 0;
+            const size_t start = size_t(token) * heads * kDim;
+            for (size_t j = start; j < start + heads * kDim; ++j) {
+                const double delta = double(half[j]) - exact[j];
+                error += delta * delta;
+                norm += double(exact[j]) * exact[j];
+            }
+            require(std::sqrt(error / norm) < 1e-3, "compact HSS must match same-support FP32");
+        }
+    }
+    // A shared sparse key support ends inside its self block. Every query
+    // sees only the retained rows through its own absolute position.
+    constexpr int group_pos = 4048, group_end = 4109, n = group_end - group_pos;
+    std::vector<int> blocks;
+    for (int b = 0; b < (group_end + 63) / 64; ++b) {
+        if (b > 60 || b % 3 == 0) blocks.push_back(b);
+    }
+    upload(map.p, blocks.data(), blocks.size() * sizeof(int));
+    upload(q.p, query.data(), query.size() * sizeof(float));
+    const herd::bfla::GroupPlan group{map.p, int(blocks.size()) * 64 - ((group_end + 63) / 64 * 64 - group_end)};
+    std::vector<float> grouped(size_t(n) * heads * kDim);
+    for (bool sparse : {true, false}) {
+        // Force multiple HSS chunks so both sparse and dense recurrences
+        // must carry max, denominator and rotated value sum correctly.
+        herd::turbo3::attend_prefill_turbo3(q.p, reinterpret_cast<const int8_t*>(kc.p), ks.p,
+            vc.p, half_out.p, kDim, heads, kv, group_pos, n, false, scale, 0, 0, false, &blas,
+            score.p, size_t(960000), nullptr, 0, nullptr, false, vs.p,
+            herd::turbo3::KvCodec::kSaw4K4V, nullptr, 0, nullptr, half_gemm, sparse ? &group : nullptr);
+        download(grouped.data(), half_out.p, grouped.size() * sizeof(float));
+        for (int tile = 0; tile * 16 < n; ++tile) {
+            SawLayer packed_layer;
+            const SawLayer* reference = &layer;
+            if (sparse) {
+                for (int b : blocks) {
+                    const int first = b * 64, last = std::min(first + 64, group_end);
+                    packed_layer.k_dec.insert(packed_layer.k_dec.end(),
+                        layer.k_dec.begin() + size_t(first) * layer.width(),
+                        layer.k_dec.begin() + size_t(last) * layer.width());
+                    packed_layer.v_dec.insert(packed_layer.v_dec.end(),
+                        layer.v_dec.begin() + size_t(first) * layer.width(),
+                        layer.v_dec.begin() + size_t(last) * layer.width());
+                    packed_layer.capacity += last - first;
+                }
+                packed_layer.kv_heads = kv;
+                reference = &packed_layer;
+            }
+            for (int t = tile * 16; t < std::min(n, (tile + 1) * 16); t += 7) {
+                const int cutoff = group_pos + t + 1;
+                int visible = cutoff;
+                if (sparse) {
+                    visible = 0;
+                    for (int b : blocks) visible += std::clamp(cutoff - b * 64, 0, 64);
+                }
+                const size_t start = size_t(t) * heads * kDim;
+                std::vector<double> want;
+                oracle_saw(*reference, query.data() + start, heads, kv, visible, 0, scale, want);
+                double norm = 0, error = 0;
+                for (size_t d = 0; d < want.size(); ++d) {
+                    const double delta = grouped[start + d] - want[d];
+                    norm += want[d] * want[d];
+                    error += delta * delta;
+                }
+                require(std::sqrt(error / norm) < 1e-3,
+                    "grouped/dense HSS must match its causal FP64 support without omitted-block dilution");
+            }
+        }
+    }
+    require(destroy(blas.handle) == HIPBLAS_STATUS_SUCCESS, "destroy compact prefill BLAS handle");
+    dlclose(library);
 }
 
 // ------------------------------------------------------------- (b) sequences
@@ -985,15 +1572,20 @@ int main() {
     check_prefill_saw(513, 0, false, 0);
     check_prefill_saw(130, 0, false, 64);  // window
     check_prefill_saw(65, 0, true, 0);     // block: every row sees all
-    check_split_k_saw(23);
+    for (int keys : {1, 23, 32, 64, 128}) check_split_k_saw(keys);
     check_split_k_saw(513);
-    check_split_k_saw(4200);
-    check_split_k_saw(8193);
+    check_split_k_saw(4200, 4);
+    check_split_k_saw(137, 8);
+    check_split_k_saw(69, 7, true);
+    check_split_k_saw(16384);
+    check_split_k_saw(65536);
     check_prefill_spans(513, 0);
     check_prefill_spans(130, 257);
     check_prefill_disjoint(513, 0);
     check_prefill_disjoint(130, 257);
     check_prefill_disjoint(19, 301, true);
+    check_prefill_disjoint(13, 301, false, true);
+    check_compact_saw_prefill();
     check_seqs_saw(2, {17, 613}, {1, 1});
     check_seqs_saw(4, {17, 33, 129, 613}, {2, 1, 1, 2});
 
@@ -1052,3 +1644,4 @@ int main() {
     std::printf("turbo3 overhaul contract: PASS\n");
     return 0;
 }
+#endif

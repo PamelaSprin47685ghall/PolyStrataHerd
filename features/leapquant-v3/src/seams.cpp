@@ -2,9 +2,8 @@
 // savings for the pinned PolyStrata Qwen35 engine (zero upstream source edits).
 //
 // Owns four disjoint qwen35.cpp seams (ZERO overlap with features/turboquant-kv):
-//   1. Qwen35::recurrent_floats()  -- reports compact state size (41,024 B/head vs 65,536 B/head,
-//                                     saving 26.21 MiB per copy -> 104.8 MiB @ batch 0, 157.3 MiB @ batch 2).
-//   2. Qwen35::gdn()               -- rebinds B.past/B.s to compact offsets & runs compact recurrence.
+//   1. Qwen35::recurrent_floats()  -- reports the reduced compact state size.
+//   2. Qwen35::gdn()               -- runs compact decode and FP32 chunkwise WY prefill.
 //   3. Qwen35::gdn_block_pass()    -- rebinds pointers, decompresses into shared 2 MiB FP32 scratch,
 //                                     runs original gdn_block_pass, re-compresses back into compact B.s.
 //   4. Qwen35::save_layer()        -- rebinds pointers & copies compact layer bytes directly so
@@ -168,7 +167,7 @@ herd::leapquant::SeqBatch to_batch(const strata::poly::SeqStates& q) {
 
 // ---- Qwen35::gdn ------------------------------------------------------------------
 
-void (*gdn_orig)(Qwen35*, Qwen35::Block&, int) = nullptr;
+void* gdn_orig = nullptr;
 
 struct ScratchBinding {
     Qwen35::Block& block;
@@ -190,23 +189,6 @@ struct ScratchBinding {
 void gdn_leap(Qwen35* e, Qwen35::Block& B, int n) {
     rebind_compact_gdn_ptrs(e);
     const auto& cfg = leap_cfg();
-    if (n >= std::max(cfg.window, 16) && !e->rows_of_ && !e->snap_bits_ &&
-        !e->recording_ && B.s && !prefill_compact_forced() &&
-        !herd::leapquant::leap_gdn_stream_is_capturing(e->st_)) {
-        if (!gdn_orig) {
-            std::fprintf(stderr, "leapquant-v3: gdn seam installed without a resolved original\n");
-            std::abort();
-        }
-        ScratchBinding binding(B, e->v_heads_, e->s_dim_, e->st_);
-        herd::leapquant::leap_gdn_materialize(binding.compact, binding.scratch, e->v_heads_, e->s_dim_, e->st_);
-        B.s = binding.scratch;
-        gdn_orig(e, B, n);
-        herd::leapquant::leap_gdn_upgrade_from_fp32(binding.scratch, binding.compact, e->v_heads_, e->s_dim_, cfg, e->st_);
-        static std::atomic<bool> traced{false};
-        if (trace_on() && !traced.exchange(true, std::memory_order_relaxed))
-            std::fprintf(stderr, "[herd-leapquant] chunked FP32 prefill active (rows=%d)\n", n);
-        return;
-    }
     e->lin_pair(B.wqkv, B.wz, e->xn_, e->proj_, e->z_, n, e->xq_);
     e->lin_pair(B.alpha, B.beta, e->xn_, e->alpha_, e->beta_, n, e->xq_);
 #if !defined(STRATA_GPU_METAL)
@@ -258,19 +240,26 @@ void gdn_leap(Qwen35* e, Qwen35::Block& B, int n) {
         strata::poly::conv4_silu(e->proj_, B.past, strata::poly::fp(B.conv), e->qkv_, e->conv_dim_, n, e->st_,
                                  e->snap_bits_ ? e->snap_at_ + (B.past - e->state_) : nullptr, e->rec_n_,
                                  e->snap_bits_);
-        gdn_step_leap(e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt), strata::poly::fp(B.a), B.s, e->z_,
-                      strata::poly::fp(B.o_norm), e->gated_, e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_,
-                      e->st_, e->snap_bits_ ? e->snap_at_ + (B.s - e->state_) : nullptr, e->rec_n_,
-                      e->snap_bits_);
+        if (n >= 32 && !e->snap_bits_ && !e->recording_ && B.s && !prefill_compact_forced() &&
+            !herd::leapquant::leap_gdn_stream_is_capturing(e->st_)) {
+            herd::leapquant::leap_gdn_prefill(e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt),
+                strata::poly::fp(B.a), B.s, e->z_, strata::poly::fp(B.o_norm), e->gated_,
+                e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, cfg);
+        } else {
+            // Keep all verify rows and the original snap mask in one state walk.
+            gdn_step_leap(e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt), strata::poly::fp(B.a), B.s, e->z_,
+                          strata::poly::fp(B.o_norm), e->gated_, e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_,
+                          e->st_, e->snap_bits_ ? e->snap_at_ + (B.s - e->state_) : nullptr, e->rec_n_,
+                          e->snap_bits_);
+        }
         trace_gdn(n, false);
     }
     e->lin(B.wo, e->gated_, e->ao_, n);
 }
 
 // ---- Qwen35::gdn_block_pass -------------------------------------------------------
-// Compact B.s is smaller than native 2 MiB FP32.  Decompress into a shared 2 MiB
-// spinlock-guarded FP32 scratch buffer, temporarily bind B.s to it for the upstream
-// gdn_block_pass, then re-compress back into compact B.s and restore B.s.
+// Expand compact B.s into the shared one-layer scratch for the upstream read-only
+// block pass. Restore the pointer afterwards without re-quantizing the state.
 
 void (*gdn_block_pass_orig)(Qwen35*, Qwen35::Block&, int) = nullptr;
 
@@ -349,7 +338,7 @@ int register_seams() {
         {"leapquant-v3.recurrent_floats", "_ZNK6strata4poly6Qwen3516recurrent_floatsEv",
          herd::raw(&recurrent_floats_leap), &rec_orig},
         {"leapquant-v3.gdn", "_ZN6strata4poly6Qwen353gdnERNS1_5BlockEi", herd::raw(&gdn_leap),
-         reinterpret_cast<void**>(&gdn_orig)},
+         &gdn_orig},
         {"leapquant-v3.gdn_block_pass", "_ZN6strata4poly6Qwen3514gdn_block_passERNS1_5BlockEi",
          herd::raw(&gdn_block_pass_leap), reinterpret_cast<void**>(&gdn_block_pass_orig)},
         {"leapquant-v3.save_layer", "_ZN6strata4poly6Qwen3510save_layerEilPh", herd::raw(&save_layer_leap),

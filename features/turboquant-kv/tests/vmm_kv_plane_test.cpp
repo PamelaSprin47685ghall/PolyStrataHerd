@@ -226,6 +226,16 @@ int main() {
     verify_gpu_rows(plane, 0, 64, kSalt1, d_stage, stream, "pre_punch_sink");
     verify_gpu_rows(plane, 65408, 128, kSalt1, d_stage, stream, "pre_punch_tail");
 
+    // End-of-prefix admission must change at exactly the BO boundary, while
+    // a one-row tail can require a new BO on the other side of that boundary.
+    const auto boundary = 2 * plane.chunk_bytes() / kRowBytes;
+    require(plane.punchable_bytes(0, boundary - 1) == plane.chunk_bytes() &&
+            plane.punchable_bytes(0, boundary) == 2 * plane.chunk_bytes() &&
+            plane.punchable_bytes(0, boundary + 1) == 2 * plane.chunk_bytes(),
+            "punch estimate counts only wholly covered live BOs at ±1 row");
+    require(plane.missing_bytes(boundary - 1, boundary + 1) == 0,
+            "already resident tail has no mapping cost");
+
     // 2. Punch interior hole [64, 65408) -> frees chunks 1..6 = 6 x 2 MiB = 12 MiB!
     const std::size_t free_before_punch = query_free_vram();
     const std::size_t freed = plane.punch_hole(64, 65408, stream);
@@ -260,6 +270,9 @@ int main() {
     verify_gpu_rows(plane, 0, 64, kSalt1, d_stage, stream, "post_punch_sink");
     verify_gpu_rows(plane, 65408, 128, kSalt1, d_stage, stream, "post_punch_tail");
 
+    require(plane.punchable_bytes(64, 65408) == 0, "already punched BOs give no admission credit");
+    require(plane.missing_bytes(boundary - 1, boundary + 1) == 2 * plane.chunk_bytes(),
+            "tail crossing a hole boundary must budget both absent BOs");
     // Idempotent second punch returns 0.
     require(plane.punch_hole(64, 65408, stream) == 0, "second identical punch frees 0");
 
@@ -280,7 +293,11 @@ int main() {
     verify_gpu_rows(dst, 65408, 128, kSalt1, d_stage, stream, "copy_dst_tail");
 
     // 4. Remap previously punched interior [8192, 8704), confirm zero-init, write & verify bit-exact.
-    require(plane.ensure_mapped(8192, 8704, stream), "remap [8192, 8704)");
+    herd::vmm::VmmKvPlane* remap[] = {&plane, &dst};
+    require(herd::vmm::VmmKvPlane::ensure_mapped(remap, 2, 8192, 8704, stream),
+            "remap [8192, 8704) in both planes");
+    verify_gpu_rows_zero(dst, 8192, 512, d_stage, stream, "batched destination remap is zero");
+    verify_gpu_rows(dst, 0, 64, kSalt1, d_stage, stream, "batched remap preserves destination sink");
     require(plane.is_range_mapped(8192, 8704), "remapped range reports mapped");
     verify_gpu_rows_zero(plane, 8192, 512, d_stage, stream, "remapped_zero_init");
 
