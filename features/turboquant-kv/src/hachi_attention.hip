@@ -1890,11 +1890,11 @@ __device__ __forceinline__ void hc_prepare_exact_query(const float* query, int2*
 
 constexpr int kExactQueryCells = 2 * 8 * (128 + 1);
 
-template <int RankK, bool Skinny = false>
-__global__ void hachi_prepare_queries(const float* query, float* prepared, const float* vk,
+template <int RankK, bool Skinny>
+__device__ __forceinline__ void hc_prepare_queries(const float* query, float* prepared, const float* vk,
                                       const float* mu, int heads, int scb_head,
-                                      int rk, int n_rot, int codec, float* exact_query, float scale) {
-    const int d = threadIdx.x, j = blockIdx.x, hpb = heads / 2;
+                                      int rk, int n_rot, int codec, float* exact_query, float scale, int j) {
+    const int d = threadIdx.x, hpb = heads / 2;
     if constexpr (Skinny) {
         if (d < 64) {
             const int h = d / 32 * hpb + j;
@@ -1923,6 +1923,7 @@ __global__ void hachi_prepare_queries(const float* query, float* prepared, const
             float dot[4]{};
             const int begin = half * (kHeadDim - kFastRoPE) / 2;
             const int end = begin + (kHeadDim - kFastRoPE) / 2;
+            #pragma unroll 1
             for (int c = begin; c < end; c += 4) {
                 #pragma unroll
                 for (int j = 0; j < 4; ++j)
@@ -1984,18 +1985,21 @@ __global__ void hachi_prepare_queries(const float* query, float* prepared, const
     if (d == 0) out[cells] = bias;
 }
 
+template <int RankK, bool Skinny = false>
+__global__ void hachi_prepare_queries(const float* query, float* prepared, const float* vk,
+                                      const float* mu, int heads, int scb_head,
+                                      int rk, int n_rot, int codec, float* exact_query, float scale) {
+    hc_prepare_queries<RankK, Skinny>(query, prepared, vk, mu, heads, scb_head, rk, n_rot,
+                                     codec, exact_query, scale, blockIdx.x);
+}
+
 // Separate exact and SCB numerators: the latter is rank-sized until the final
 // merge. Each CTA sweeps one physical head for all its batched query rows.
 constexpr int kDecodeTile = 8;
 constexpr int kBatchTokens = 8;
 constexpr int kGqaHeads = 8;
 
-struct DecodeSources {
-    const int8_t* k;
-    const uint16_t* ks;
-    const unsigned char* v;
-    const uint16_t* vs;
-};
+using DecodeSources = SkinnySources;
 
 __device__ void hc_load_decode_row(DecodeSources src, int64_t slot, int codec,
                                     float* k, float* v, int lane, int lanes) {
@@ -2830,13 +2834,13 @@ __global__ __launch_bounds__(256, 4) void hachi_decode_skinny_factor_wide(
 // Eight score lanes cooperate on each SAW row. A 128-thread CTA shares the
 // packed value tile across the GQA group and owns two output channels per lane.
 template <int RankK>
-__global__ __launch_bounds__(128, 6) void hachi_decode_skinny(
+__device__ __forceinline__ void hc_decode_skinny(
     const float* query, float* out, DecodeSources live, DecodeSources exact, DecodeSources eb,
     int64_t pos, const long long* at, int room, float scale, int sink, int mid_len,
     const int* seal_cutoff, int scb_head, int eb_head, int eb_kept, const int32_t* eb_rows,
     int exact_splits, int compact_splits, const float* prepared, float* factor_out,
     const int8_t* ak, const uint16_t* ks, const uint8_t* rope, const uint16_t* rs,
-    const int8_t* av, const uint16_t* vs, int factor_splits, const float* exact_query) {
+    const int8_t* av, const uint16_t* vs, int factor_splits, const float* exact_query, int delta = 1) {
     constexpr int tile = 32;
     struct ExactLds {
         int2 q[8][8][8];
@@ -2848,7 +2852,7 @@ __global__ __launch_bounds__(128, 6) void hachi_decode_skinny(
         SkinnyFactorLds<RankK> factor;
     };
     __shared__ Storage storage;
-    const int visible = int(hc_visible(at ? *at : pos, 1, room));
+    const int visible = int(hc_visible(at ? *at : pos, delta, room));
     int block = blockIdx.x;
     if constexpr (RankK > 0) {
         // Interleave both limbs so an entire dispatch wave does not have to
@@ -3009,6 +3013,19 @@ __global__ __launch_bounds__(128, 6) void hachi_decode_skinny(
     }
 }
 
+template <int RankK>
+__global__ __launch_bounds__(128, 6) void hachi_decode_skinny(
+    const float* query, float* out, DecodeSources live, DecodeSources exact, DecodeSources eb,
+    int64_t pos, const long long* at, int room, float scale, int sink, int mid_len,
+    const int* seal_cutoff, int scb_head, int eb_head, int eb_kept, const int32_t* eb_rows,
+    int exact_splits, int compact_splits, const float* prepared, float* factor_out,
+    const int8_t* ak, const uint16_t* ks, const uint8_t* rope, const uint16_t* rs,
+    const int8_t* av, const uint16_t* vs, int factor_splits, const float* exact_query) {
+    hc_decode_skinny<RankK>(query, out, live, exact, eb, pos, at, room, scale,
+        sink, mid_len, seal_cutoff, scb_head, eb_head, eb_kept, eb_rows, exact_splits,
+        compact_splits, prepared, factor_out, ak, ks, rope, rs, av, vs, factor_splits, exact_query);
+}
+
 template <int MaxTokens, int RankK>
 __global__ __launch_bounds__(MaxTokens == 1 ? 128 : 256, 2) void hachi_decode_saw_tiles(
     const float* query, const float* prepared, float* exact_out, float* factor_out,
@@ -3046,18 +3063,18 @@ __global__ __launch_bounds__(MaxTokens == 1 ? 128 : 256, 2) void hachi_decode_sa
 }
 
 template <bool Skinny>
-__global__ void hachi_decode_group_merge(const float* exact, const float* scb,
+__device__ __forceinline__ void hc_decode_group_merge(const float* exact, const float* scb,
                                          float* output, const float* vv, const float* mu_v,
                                          int rank, int scb_head, int exact_splits, int compact_splits,
-                                         int factor_splits) {
-    const int head = blockIdx.x, token = blockIdx.y, heads = gridDim.x;
+                                         int factor_splits, int token, int tokens, int heads) {
+    const int head = blockIdx.x;
     const int rv = Skinny ? kFastVRank : rank;
     const int d = threadIdx.x, hpb = heads / 2, qr = token * heads + head;
     const bool factor = scb_head == head / hpb;
     const int fq = token * hpb + head % hpb;
     const int es = factor ? compact_splits : exact_splits;
     const size_t base = size_t(head >= hpb ? (scb_head == 0 ? compact_splits : exact_splits) : 0) *
-                        gridDim.y * hpb + size_t(fq) * es;
+                        tokens * hpb + size_t(fq) * es;
     constexpr int estride = decode_record_cells(kHeadDim);
     const int fstride = decode_record_cells(rv);
     const float* e = exact + base * estride;
@@ -3142,6 +3159,15 @@ __global__ void hachi_decode_group_merge(const float* exact, const float* scb,
         u += projected[d] + factor_norm * mu_v[d];
     }
     hc_finish_decode(u, exact_norm + factor_norm, output + size_t(qr) * kHeadDim, d);
+}
+
+template <bool Skinny>
+__global__ void hachi_decode_group_merge(const float* exact, const float* scb,
+                                         float* output, const float* vv, const float* mu_v,
+                                         int rank, int scb_head, int exact_splits, int compact_splits,
+                                         int factor_splits) {
+    hc_decode_group_merge<Skinny>(exact, scb, output, vv, mu_v, rank, scb_head, exact_splits,
+                                 compact_splits, factor_splits, blockIdx.y, gridDim.y, gridDim.x);
 }
 
 std::shared_ptr<DecodeWorkspace> acquire_decode_workspace(hipStream_t stream) {
@@ -4451,6 +4477,143 @@ bool decode_layer_impl(const LayerState& st, const float* query,
 }
 
 }  // namespace
+
+namespace {
+constexpr int kSlotHeads = 16, kSlotGroup = 8, kMaxSlotQueries = turbo3::Turbo3Seqs::kMax;
+constexpr auto kSlotCodec = turbo3::KvCodec::kSaw4K4V;
+__device__ const SkinnySlot& skinny_slot(const SkinnyCohort& plan, int row) { return plan.row[row]; }
+__device__ const SkinnySlot& skinny_slot(const SkinnyCohort* plan, int row) { return plan->row[row]; }
+
+template<int Rank, class Rows>
+__global__ __launch_bounds__(256, 6) void hc_prepare_slots(Rows plan, float scale) {
+    const auto& p = skinny_slot(plan, blockIdx.y);
+    if (p.rank != Rank) return;
+    hc_prepare_queries<Rank, true>(p.query, p.prepared, p.vk, p.mu_k, kSlotHeads, p.scb,
+        Rank, kFastRoPE, int(kSlotCodec), p.exact_query, scale, blockIdx.x);
+}
+
+template<int Rank, class Rows>
+__global__ __launch_bounds__(128, 6) void hc_scan_slots(Rows plan, float scale) {
+    const auto& p = skinny_slot(plan, blockIdx.y);
+    if (int(blockIdx.x) >= p.exact_splits + p.compact_splits + p.factor_splits) return;
+    if (p.rank != Rank) return;
+    hc_decode_skinny<Rank>(p.query, p.exact_out, p.live, p.exact, p.eb,
+        0, p.at, p.room, scale, p.sink, p.mid, p.cutoff, p.scb, p.eb_head, p.kept,
+        p.eb_rows, p.exact_splits, p.compact_splits, p.prepared, p.factor_out, p.ak, p.aks,
+        p.rope, p.rs, p.av, p.avs, p.factor_splits, p.exact_query, p.delta);
+}
+
+template<class Rows>
+__global__ void hc_merge_slots(Rows plan) {
+    const auto& p = skinny_slot(plan, blockIdx.y);
+    if (!p.rank) return;
+    hc_decode_group_merge<true>(p.exact_out, p.factor_out, p.output, p.vv, p.mu_v, kFastVRank,
+        p.scb, p.exact_splits, p.compact_splits, p.factor_splits, 0, 1, kSlotHeads);
+}
+} // namespace
+
+bool plan_decode_slots(const DecodeSlot* slots, int count, float* scratch, size_t scratch_floats,
+                       void* stream, SkinnyCohort& cohort, SkinnyLaunch& launch, int& queries) {
+    if (!slots || count < 1 || count > kMaxSlotQueries || !scratch) return false;
+    const auto s = reinterpret_cast<hipStream_t>(stream);
+    queries = 0;
+    launch = {};
+    constexpr int one_head = kSlotGroup * decode_record_cells(kHeadDim);
+    constexpr int factor_cells = kSlotGroup * decode_record_cells(kFastVRank);
+    for (int i = 0; i < count; ++i) {
+        const auto& row = slots[i].rows;
+        if (!slots[i].seal) return false;
+        const auto& st = *slots[i].seal;
+        if (!can_safely_punch(st, 2) || st.codec != kSlotCodec || !row.at || row.keys <= 0 ||
+            !row.q || !row.out || !row.k_codes || !row.k_scales || !row.v_blocks || !row.v_scales ||
+            ((reinterpret_cast<uintptr_t>(row.k_codes) | reinterpret_cast<uintptr_t>(row.v_blocks) |
+              reinterpret_cast<uintptr_t>(row.q)) & 15u) ||
+            row.tokens < 1 || row.tokens > 2 || row.tokens > kMaxSlotQueries - queries ||
+            !st.decode_workspace || st.decode_workspace->stream != s ||
+            st.initial_seal_end < 4096 || st.mid_len > kMaxDecodeSplits * 64 ||
+            st.scb_rank_v != kFastVRank || st.rope_n_rot != kFastRoPE ||
+            (st.scb_rank_k != 48 && st.scb_rank_k != 64 && st.scb_rank_k != 80)) return false;
+        // Match decode_layer_impl's skinny part counts using its 4 MiB
+        // reference workspace, even though each row has a private arena slice.
+        const size_t query_cells = size_t(kSlotGroup) * (kFastRoPE + 3 * st.scb_rank_k / 4 + 2);
+        const size_t query_offset = (query_cells + 3) & ~size_t(3);
+        const size_t records = st.decode_workspace_bytes() / sizeof(float) - query_offset - kExactQueryCells;
+        const int cap = int(records / (2 * one_head + factor_cells));
+        const int64_t sealed = st.initial_seal_end;
+        const int target = decode_split_count(sealed, 1, 1, kMaxDecodeSplits);
+        int es = decode_split_count(sealed, 1, 1, cap), cs = es, fs = es;
+        if (fs > 1) {
+            cs = std::min(es, decode_split_count(sealed - st.mid_len, 1, 1, target));
+            const size_t remaining = records - one_head * cs;
+            const int exact_target = std::min(target, int(remaining / (one_head + factor_cells)));
+            fs = std::min(std::clamp(st.mid_len / 64, 1, kMaxDecodeSplits),
+                          int((remaining - one_head * exact_target) / factor_cells));
+            const int exact_limit = std::clamp((st.eb_kept + 63) / 64, 1, kMaxDecodeSplits);
+            es = std::min(exact_limit, int((remaining - factor_cells * fs) / one_head));
+        }
+        if (es <= 1) return false;
+        const size_t exact_cells = size_t(one_head) * (es + cs);
+        const size_t num_cells = exact_cells + size_t(factor_cells) * fs;
+        const size_t per = (num_cells + query_offset + kExactQueryCells + 3) & ~size_t(3);
+        if (size_t(row.tokens) * per > scratch_floats) return false;
+        const int rank_band = (st.scb_rank_k - 48) / 16;
+        launch.splits[rank_band] = std::max(launch.splits[rank_band], es + cs + fs);
+        for (int t = 0; t < row.tokens; ++t) {
+            cohort.row[queries++] = {
+                {row.k_codes, row.k_scales, row.v_blocks, row.v_scales},
+                {reinterpret_cast<const int8_t*>(st.d_exact_k_codes), st.d_exact_k_scales,
+                    st.d_exact_v_blocks, st.d_exact_v_scales},
+                {reinterpret_cast<const int8_t*>(st.d_eb_k_codes), st.d_eb_k_scales,
+                    st.d_eb_v_blocks, st.d_eb_v_scales},
+                row.q + t * kSlotHeads * kHeadDim, row.out + t * kSlotHeads * kHeadDim,
+                row.at, t && row.second_room ? row.second_room : row.keys, t + 1,
+                st.scb_rank_k, st.sink, st.mid_len, st.scb_head, st.eb_head, st.eb_kept,
+                st.d_seal_end, st.d_eb_rows, st.d_vk, st.d_vv, st.d_mu_k, st.d_mu_v,
+                st.d_ak_q, st.d_av_q, st.d_rope_codes, st.d_ak_scale, st.d_av_scale, st.d_rope_scales,
+                scratch, scratch + exact_cells, scratch + num_cells, scratch + num_cells + query_offset,
+                es, cs, fs};
+            scratch += per;
+            scratch_floats -= per;
+        }
+    }
+    return true;
+}
+
+template<class Rows>
+static void launch_decode_slots(Rows cohort, int queries, SkinnyLaunch shape,
+                                float scale, void* stream) {
+    const auto s = reinterpret_cast<hipStream_t>(stream);
+    // Mixed-rank banks need separate specializations rather than a kernel
+    // carrying all three variants' LDS and registers.
+    const auto launch = [&](auto rank) {
+        constexpr int R = decltype(rank)::value;
+        const int splits = shape.splits[(R - 48) / 16];
+        if (!splits) return;
+        hc_prepare_slots<R><<<dim3(kSlotGroup, queries), 256, 0, s>>>(cohort, scale);
+        hc_scan_slots<R><<<dim3(splits, queries), 128, 0, s>>>(cohort, scale);
+    };
+    launch(std::integral_constant<int, 48>{});
+    launch(std::integral_constant<int, 64>{});
+    launch(std::integral_constant<int, 80>{});
+    hc_merge_slots<<<dim3(kSlotHeads, queries), 256, 0, s>>>(cohort);
+    hip_require(hipGetLastError(), "Hachi slots decode");
+}
+
+bool decode_slots(const DecodeSlot* slots, int count, float* scratch, size_t scratch_floats,
+                  float scale, void* stream) {
+    if (!std::isfinite(scale) || scale <= 0.f) return false;
+    SkinnyCohort cohort{};
+    SkinnyLaunch shape;
+    int queries;
+    if (!plan_decode_slots(slots, count, scratch, scratch_floats, stream, cohort, shape, queries)) return false;
+    launch_decode_slots(cohort, queries, shape, scale, stream);
+    return true;
+}
+
+void decode_slots_device(const SkinnyCohort* cohort, int queries, SkinnyLaunch launch,
+                         float scale, void* stream) {
+    launch_decode_slots(cohort, queries, launch, scale, stream);
+}
 
 bool decode_layer(const LayerState& st, const float* query,
                   const int8_t* k_codes, const uint16_t* k_scales,

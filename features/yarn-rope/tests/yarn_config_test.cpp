@@ -5,6 +5,7 @@
 // the reference (transformers / vLLM) does.  Header-only by design -- no GPU, no engine state.
 
 #include "yarn_config.hpp"
+#include "yarn_rows.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -105,9 +106,31 @@ void clamped_window() {
     require(y.corr_high >= y.corr_low, "clamped window stays ordered");
 }
 
+// Distinct values for each head and each token, with the input gate packed
+// beside every head. A batched pass must match separate single-token calls.
+void batched_rows(const long long* turns) {
+    constexpr int rows = 4, heads = 3, dim = 2, stride = 2 * dim;
+    float x[rows * heads * stride], got[rows * heads * dim]{}, want[rows * heads * dim]{};
+    for (int i = 0; i < rows * heads * stride; ++i) x[i] = static_cast<float>(i + 1);
+    const auto position_sensitive_row = [](const float* in, float* out, long pos, const long long* at) {
+        const auto turn = at ? *at : pos;
+        for (int h = 0; h < heads; ++h)
+            for (int d = 0; d < dim; ++d)
+                out[h * dim + d] = in[h * stride + d] + static_cast<float>(turn * 10);
+    };
+    for (int r = 0; r < rows; ++r)
+        position_sensitive_row(x + r * heads * stride, want + r * heads * dim, r, turns ? turns + 2 * r : nullptr);
+    herd::yarn::rotate_rows(x, got, stride, dim, heads, rows, turns, position_sensitive_row);
+    for (int i = 0; i < rows * heads * dim; ++i)
+        require(got[i] == want[i], "batched rotation must read and write each token's full head span");
+}
+
 }  // namespace
 
 int main() {
+    const long long turns[]{8, -1, 21, -1, 144, -1, 309, -1};
+    batched_rows(turns);
+    batched_rows(nullptr);
     sage_524288();
     identity();
     interpolation_only();

@@ -82,8 +82,10 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         target_link_libraries(herd-turbo3-overhaul-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo3-overhaul-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.turbo3_overhaul COMMAND herd-turbo3-overhaul-test)
+        target_sources(herd-hachi-attention-test PRIVATE tests/multislot_test.cpp)
+        add_test(NAME herd.tq_multislot COMMAND herd-hachi-attention-test --check-multislot)
         set_tests_properties(
-            herd.turbo3_codec herd.turbo4_codec herd.saw4_codec herd.bfla_prefill
+            herd.tq_multislot herd.turbo3_codec herd.turbo4_codec herd.saw4_codec herd.bfla_prefill
             herd.hachi_attention herd.vmm_kv_plane herd.turbo3_attention herd.turbo3_overhaul
             PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
 

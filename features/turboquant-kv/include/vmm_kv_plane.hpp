@@ -73,9 +73,8 @@ public:
 
     // Mirror the mapped topology of `src` over [0, end_row) into `this`: map the
     // dst chunks `src` has, unmap the dst chunks `src` lacks, then device-copy each
-    // shared chunk. Newly mapped dst chunks are zero-filled before the copy, so a
-    // mid-copy failure leaves defined zeros instead of uninitialized VRAM, and no
-    // chunk is ever silently skipped or partially copied. Dst chunks at or beyond
+    // shared chunk, clipped to the committed row interval. Newly mapped dst
+    // chunks are zero-filled before the copy. Dst chunks at or beyond
     // end_row are released so no stale tail keeps physical memory. Never touches
     // unmapped VA.
     bool copy_mapped_from(const VmmKvPlane& src, std::size_t end_row, void* stream);

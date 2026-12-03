@@ -707,6 +707,268 @@ void test_batched_seqs_parity() {
     std::printf("PASS: batched leap_gdn_step_seqs bit-exact parity (compact state and snapshot)\n");
 }
 
+void test_verifier_graph_masks() {
+    constexpr int slots = 8, heads = 1, keys = 1, channels = 3 * kHeadDim;
+    constexpr size_t sf = kPackedHeadFloats, pf = channels * 3;
+    const Config cfg{true, 16, 4};
+    const auto inputs = make_inputs(heads, keys, 2 * slots, 80179u);
+    std::vector<float> weights(4 * channels);
+    for (size_t j = 0; j < weights.size(); ++j) weights[j] = float(int(j % 13) - 6) / 17.f;
+    DevBuf<float> proj(inputs.qkv.size()), conv(weights.size()), dt(heads), a(heads), z(inputs.z.size()), norm(kHeadDim);
+    upload(proj.p, inputs.qkv); upload(conv.p, weights); upload(dt.p, inputs.dt);
+    upload(a.p, inputs.a); upload(z.p, inputs.z); upload(norm.p, inputs.o_norm);
+    struct Arm {
+        DevBuf<float> state{slots * sf}, past{slots * pf}, qkv{2 * slots * channels},
+            alpha{2 * slots * heads}, beta{2 * slots * heads}, out{2 * slots * kHeadDim},
+            ws{leap_gdn_verify_bytes(slots, heads, channels) / sizeof(float)};
+    } eager, replay;
+    DevBuf<VerifyBatch> plan(1);
+    hipStream_t stream;
+    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "mask stream");
+    hipGraph_t graph;
+    hipGraphExec_t executable;
+    hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture mask-independent verifier");
+    leap_gdn_verify_layer_device(plan.p, slots, replay.ws.p, proj.p, conv.p, replay.qkv.p,
+        replay.alpha.p, replay.beta.p, dt.p, a.p, z.p, norm.p, replay.out.p, heads, keys, 1e-6f, stream, cfg);
+    hip_check(hipStreamEndCapture(stream, &graph), "end mask-independent verifier capture");
+    hip_check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "instantiate mask-independent verifier");
+    auto bind = [&](Arm& arm, unsigned mask) {
+        VerifyBatch batch;
+        batch.n = slots;
+        batch.offers = mask;
+        for (int i = 0; i < slots; ++i) {
+            const int physical = (i + int(mask)) % slots;
+            batch.state[i] = arm.state.p + physical * sf;
+            batch.past[i] = arm.past.p + physical * pf;
+        }
+        upload(arm.alpha.p, inputs.alpha); upload(arm.beta.p, inputs.beta);
+        hip_check(hipMemsetAsync(arm.state.p, 0, arm.state.n * sizeof(float), stream), "reset mask states");
+        hip_check(hipMemsetAsync(arm.past.p, 0, arm.past.n * sizeof(float), stream), "reset mask convolution");
+        return batch;
+    };
+    auto equal = [&](const DevBuf<float>& lhs, const DevBuf<float>& rhs, size_t count) {
+        std::vector<float> x(count), y(count);
+        download(x, lhs.p); download(y, rhs.p);
+        require(std::memcmp(x.data(), y.data(), count * sizeof(float)) == 0, "mask replay output or committed state differs");
+    };
+    for (unsigned mask = 0; mask < (1u << slots); ++mask) {
+        const auto lhs = bind(eager, mask), rhs = bind(replay, mask);
+        hip_check(hipMemcpyAsync(plan.p, &rhs, sizeof(rhs), hipMemcpyHostToDevice, stream), "upload current mask and states");
+        leap_gdn_verify_layer(lhs, eager.ws.p, proj.p, conv.p, eager.qkv.p, eager.alpha.p, eager.beta.p,
+            dt.p, a.p, z.p, norm.p, eager.out.p, heads, keys, 1e-6f, stream, cfg);
+        hip_check(hipGraphLaunch(executable, stream), "replay new mask");
+        const unsigned kept = mask & 0x5au;
+        leap_gdn_verify_keep(lhs, eager.ws.p, kept, heads, keys, stream, cfg);
+        leap_gdn_verify_keep(rhs, replay.ws.p, kept, heads, keys, stream, cfg);
+        hip_check(hipStreamSynchronize(stream), "finish mask replay");
+        equal(eager.out, replay.out, (slots + __builtin_popcount(mask)) * kHeadDim);
+        equal(eager.state, replay.state, eager.state.n);
+        equal(eager.past, replay.past, eager.past.n);
+    }
+    hip_check(hipGraphExecDestroy(executable), "destroy mask executable");
+    hip_check(hipGraphDestroy(graph), "destroy mask graph");
+    hip_check(hipStreamDestroy(stream), "destroy mask stream");
+    std::puts("PASS: one verifier graph replays 256 masks with rotated slot pointers and identical committed bytes");
+}
+
+void test_multislot_transaction(int slots) {
+    if (slots == 8) test_verifier_graph_masks();
+    constexpr int heads = 32, keys = 16, channels = (2 * keys + heads) * kHeadDim, inner = heads * kHeadDim;
+    constexpr std::size_t sf = heads * kPackedHeadFloats, pf = channels * 3;
+    constexpr float eps = 1e-6f;
+    const Config cfg{true, 16, 4};
+    const auto stride = leap_gdn_verify_bytes(1, heads, channels) / sizeof(float);
+    require(leap_gdn_verify_bytes(8, heads, channels) * 30 < 96u * 1024 * 1024,
+            "eight simultaneous offers across thirty layers must fit the scratch ceiling");
+    const unsigned all = (1u << slots) - 1;
+    const auto input = make_inputs(heads, keys, 2 * slots, 38027u);
+    std::vector<float> conv(4 * channels);
+    for (std::size_t i = 0; i < conv.size(); ++i) conv[i] = float(int(i % 37) - 18) / 31.0f;
+    DevBuf<float> dconv(conv.size()), dt(heads), a(heads), norm(kHeadDim);
+    upload(dconv.p, conv); upload(dt.p, input.dt); upload(a.p, input.a); upload(norm.p, input.o_norm);
+    DevBuf<float> seed_s(slots * sf), seed_p(slots * pf), ws(slots * stride);
+    hipStream_t stream;
+    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "transaction stream");
+
+    struct Rows {
+        DevBuf<float> proj, qkv, alpha, beta, z, out;
+        explicit Rows(int n) : proj(n * channels), qkv(n * channels), alpha(n * heads), beta(n * heads),
+                               z(n * inner), out(n * inner) {}
+        void load(const StepInputs& f, const std::vector<int>& rows) {
+            auto gather = [&](float* dst, const std::vector<float>& src, int width) {
+                std::vector<float> packed;
+                packed.reserve(rows.size() * width);
+                for (int r : rows) packed.insert(packed.end(), src.begin() + r * width, src.begin() + (r + 1) * width);
+                upload(dst, packed);
+            };
+            gather(proj.p, f.qkv, channels); gather(alpha.p, f.alpha, heads);
+            gather(beta.p, f.beta, heads); gather(z.p, f.z, inner);
+        }
+    };
+    auto bind = [&](float* s, float* p, unsigned offers) {
+        VerifyBatch b;
+        b.n = slots;
+        b.offers = offers;
+        for (int i = 0; i < slots; ++i) { b.state[i] = s + sf * i; b.past[i] = p + pf * i; }
+        return b;
+    };
+    auto run = [&](const VerifyBatch& b, float* scratch, const Rows& r) {
+        leap_gdn_verify_layer(b, scratch, r.proj.p, dconv.p, r.qkv.p, r.alpha.p, r.beta.p,
+                             dt.p, a.p, r.z.p, norm.p, r.out.p, heads, keys, eps, stream, cfg);
+    };
+    auto equal = [&](const float* lhs, const float* rhs, std::size_t n, const char* message) {
+        std::vector<float> x(n), y(n);
+        download(x, lhs); download(y, rhs);
+        if (std::memcmp(x.data(), y.data(), n * sizeof(float)) != 0) {
+            for (std::size_t i = 0; i < n; ++i) if (std::memcmp(&x[i], &y[i], sizeof(float)) != 0) {
+                std::fprintf(stderr, "first mismatch: float %zu, head word %zu, %a vs %a\n",
+                             i, i % kPackedHeadFloats, x[i], y[i]);
+                break;
+            }
+            require(false, message);
+        }
+    };
+    auto copy = [&](float* dst, const float* src, std::size_t n) {
+        hip_check(hipMemcpyAsync(dst, src, n * sizeof(float), hipMemcpyDeviceToDevice, stream), "state seed copy");
+    };
+    auto sync = [&] { hip_check(hipStreamSynchronize(stream), "transaction sync"); };
+    std::vector<int> anchors, seconds;
+    for (int i = 0; i < slots; ++i) { anchors.push_back(2 * i); seconds.push_back(2 * i + 1); }
+    Rows seeds(slots);
+    const auto init = bind(seed_s.p, seed_p.p, 0);
+    // Stagger the initial journal by one so adjacent groups hit the
+    // boundary on different rows. Exercise normal and boundary drafts.
+    auto seed = [&](int steps) {
+        hip_check(hipMemsetAsync(seed_s.p, 0, seed_s.n * sizeof(float), stream), "reset seed state");
+        hip_check(hipMemsetAsync(seed_p.p, 0, seed_p.n * sizeof(float), stream), "reset seed conv");
+        sync();
+        for (int i = 0; i < steps; ++i) {
+            seeds.load(input, (i & 1) ? seconds : anchors);
+            auto prefix = init;
+            if (i == steps - 1) prefix.n = slots / 2;
+            run(prefix, nullptr, seeds);
+            sync();
+        }
+    };
+
+    // Check the projected batch against a dense oracle, not just against
+    // another invocation of the same kernel. Slot zero takes 16 rows here.
+    std::vector<float> qref(16 * channels), aref(16 * heads), bref(16 * heads), zref(16 * inner), oref;
+    std::vector<double> sref(heads * kFp32HeadFloats, 0.0);
+    std::vector<float> carry(pf, 0.0f);
+    for (int i = 0; i < 16; ++i) {
+        const int row = i == 15 ? 0 : (i & 1);
+        for (int c = 0; c < channels; ++c) {
+            float* p = carry.data() + 3 * c;
+            const float* w = conv.data() + 4 * c;
+            const float x = input.qkv[row * channels + c];
+            const float y = std::fma(x, w[3], std::fma(p[2], w[2], std::fma(p[1], w[1], p[0] * w[0])));
+            qref[i * channels + c] = y / (1.0f + std::exp(-y));
+            p[0] = p[1]; p[1] = p[2]; p[2] = x;
+        }
+        std::copy_n(input.alpha.begin() + row * heads, heads, aref.begin() + i * heads);
+        std::copy_n(input.beta.begin() + row * heads, heads, bref.begin() + i * heads);
+        std::copy_n(input.z.begin() + row * inner, inner, zref.begin() + i * inner);
+    }
+    cpu_gdn_step(qref, aref, bref, input.dt, input.a, sref, zref, input.o_norm, oref, heads, keys, 16, eps);
+
+    auto transaction = [&](unsigned offers, bool keep_none, bool oracle) {
+        // Clear only the first offer in each boundary group. They model
+        // rejection and EOS/cancel respectively, both keeping the anchor.
+        unsigned rejected = offers & ((1u << (slots / 2)) - 1);
+        unsigned ended = offers & ~((1u << (slots / 2)) - 1);
+        const unsigned kept = keep_none ? 0u : offers & ~(rejected & -rejected) & ~(ended & -ended);
+        std::vector<int> packed, anchor_at(slots), second_at(slots, -1), accepted_rows, accepted_slots;
+        for (int i = 0; i < slots; ++i) {
+            anchor_at[i] = packed.size(); packed.push_back(anchors[i]);
+            if ((offers >> i) & 1u) { second_at[i] = packed.size(); packed.push_back(seconds[i]); }
+            if ((kept >> i) & 1u) { accepted_rows.push_back(seconds[i]); accepted_slots.push_back(i); }
+        }
+        Rows eager(packed.size()), graph(packed.size()), base(slots), tail(accepted_slots.size());
+        Rows next_base(slots), next_spec(slots), next_graph(slots);
+        eager.load(input, packed); graph.load(input, packed); base.load(input, anchors); tail.load(input, accepted_rows);
+        next_base.load(input, seconds); next_spec.load(input, seconds); next_graph.load(input, seconds);
+        DevBuf<float> s0(seed_s.n), s1(seed_s.n), s2(seed_s.n), p0(seed_p.n), p1(seed_p.n), p2(seed_p.n);
+        copy(s0.p, seed_s.p, s0.n); copy(s1.p, seed_s.p, s1.n); copy(s2.p, seed_s.p, s2.n);
+        copy(p0.p, seed_p.p, p0.n); copy(p1.p, seed_p.p, p1.n); copy(p2.p, seed_p.p, p2.n);
+        const auto b0 = bind(s0.p, p0.p, 0), b1 = bind(s1.p, p1.p, offers), b2 = bind(s2.p, p2.p, offers);
+        hip_check(hipMemsetAsync(ws.p, 0x5a, ws.n * sizeof(float), stream), "poison offer scratch");
+        run(b0, nullptr, base);
+        run(b1, offers ? ws.p : nullptr, eager);
+        sync();
+        equal(s0.p, s1.p, s0.n, "before keep, state must be the anchor checkpoint in every slot");
+        equal(p0.p, p1.p, p0.n, "before keep, convolution must be the anchor checkpoint in every slot");
+        if (oracle) {
+            std::vector<float> got_o(inner), got_s(sref.size()), ref_s(sref.begin(), sref.end());
+            const std::vector<float> ref_o(oref.end() - inner, oref.end());
+            DevBuf<float> dense(sref.size());
+            leap_gdn_materialize(s1.p, dense.p, heads, kHeadDim, stream);
+            sync();
+            download(got_o, eager.out.p);
+            download(got_s, dense.p);
+            const auto oerr = rel_l2_finite(got_o, ref_o), serr = rel_l2_finite(got_s, ref_s);
+            std::printf("C=%d projected W16 oracle: %.6g / %.6g\n", slots, oerr, serr);
+            require(oerr <= 0.001002 && serr <= 0.001942, "projected W16 output or state exceeds fidelity gate");
+        }
+        for (int i = 0; i < slots; ++i)
+            equal(base.out.p + i * inner, eager.out.p + anchor_at[i] * inner, inner, "anchor output parity");
+        const auto used = std::size_t(__builtin_popcount(offers)) * stride;
+        if (used < ws.n) {
+            std::vector<std::uint32_t> guard(ws.n - used);
+            hip_check(hipMemcpy(guard.data(), ws.p + used, guard.size() * sizeof(float), hipMemcpyDeviceToHost), "scratch guard");
+            require(std::all_of(guard.begin(), guard.end(), [](auto word) { return word == 0x5a5a5a5au; }),
+                    "no-offer slots must not write workspace");
+        }
+        leap_gdn_verify_keep(b1, ws.p, kept, heads, keys, stream, cfg);
+        if (kept) {
+            VerifyBatch accepted;
+            accepted.n = accepted_slots.size();
+            for (int i = 0; i < accepted.n; ++i) {
+                accepted.past[i] = b0.past[accepted_slots[i]];
+                accepted.state[i] = b0.state[accepted_slots[i]];
+            }
+            run(accepted, nullptr, tail);
+        }
+        sync();
+        for (std::size_t i = 0; i < accepted_slots.size(); ++i)
+            equal(tail.out.p + i * inner, eager.out.p + second_at[accepted_slots[i]] * inner,
+                  inner, "accepted proposal output parity");
+        equal(s0.p, s1.p, s0.n, "mixed keep must match non-speculative packed state bit-for-bit");
+        equal(p0.p, p1.p, p0.n, "mixed keep must match non-speculative convolution bit-for-bit");
+
+        auto gbody = [&] {
+            run(b2, offers ? ws.p : nullptr, graph);
+            leap_gdn_verify_keep(b2, ws.p, kept, heads, keys, stream, cfg);
+            run(bind(s2.p, p2.p, 0), nullptr, next_graph);
+        };
+        hipGraph_t capture;
+        hipGraphExec_t executable;
+        hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal), "capture mixed transaction");
+        gbody();
+        hip_check(hipStreamEndCapture(stream, &capture), "end mixed capture");
+        hip_check(hipGraphInstantiate(&executable, capture, nullptr, nullptr, 0), "instantiate mixed capture");
+        hip_check(hipGraphLaunch(executable, stream), "replay mixed capture");
+        run(b0, nullptr, next_base);
+        run(bind(s1.p, p1.p, 0), nullptr, next_spec);
+        sync();
+        equal(eager.out.p, graph.out.p, graph.out.n, "eager and graph verifier outputs differ");
+        equal(next_base.out.p, next_spec.out.p, next_base.out.n, "next output after mixed outcomes differs");
+        equal(next_base.out.p, next_graph.out.p, next_base.out.n, "next graph output after mixed outcomes differs");
+        equal(s0.p, s1.p, s0.n, "eager next state differs from non-speculative state");
+        equal(s0.p, s2.p, s0.n, "graph next state differs from non-speculative state");
+        equal(p0.p, p2.p, p0.n, "graph next conv history differs from non-speculative state");
+        hip_check(hipGraphExecDestroy(executable), "destroy transaction exec");
+        hip_check(hipGraphDestroy(capture), "destroy transaction graph");
+    };
+    for (int steps : {6, 15}) {
+        seed(steps);
+        for (unsigned offers : {0u, all, all & 0x55u, all & 0xaau}) transaction(offers, false, steps == 15 && offers == all);
+        transaction(all, true, false);
+    }
+    hip_check(hipStreamDestroy(stream), "destroy transaction stream");
+    std::printf("PASS: C=%d W16 mixed anchor/proposal commits, cancel/EOS/reject/no-offer, scratch guard and graph parity\n", slots);
+}
+
 void test_snap_rollback_across_window_commit() {
     constexpr int n_head = 2, k_heads = 2;
     constexpr float norm_eps = 1e-6f;
@@ -958,7 +1220,7 @@ void test_max_norm_row_anisotropic() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     test_env_config();
 
     int device_count = 0;
@@ -966,6 +1228,13 @@ int main() {
     if (err != hipSuccess || device_count <= 0) {
         std::printf("SKIP: no HIP device available\n");
         return 77;
+    }
+
+    if (argc == 2) {
+        const int slots = std::atoi(argv[1]);
+        require(slots == 4 || slots == 6 || slots == 8, "expected a cohort size of 4, 6 or 8");
+        test_multislot_transaction(slots);
+        return 0;
     }
 
     test_zero_init_40_steps_compact();

@@ -91,6 +91,12 @@ struct Turbo3SeqsRow {
     // 128-pt Rademacher WHT rotated domain).
     const uint16_t* v_scales = nullptr;
     KvCodec codec = KvCodec::kTurbo3V;
+    // Optional distinct room for the second causal query (a bucket crossing).
+    int second_room = 0;
+    // Optional disjoint scratch for the last tail_heads query heads, packed
+    // by query then head, with the same record stride as score.
+    float* score_tail = nullptr;
+    int tail_heads = 0;
 };
 
 struct Turbo3Seqs {
@@ -135,12 +141,20 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
 // size of one Turbo3Seqs row's score buffer divided by heads. A caller sizes
 // its per-row scratch with this function instead of repeating the formula.
 int split_record_floats(int keys);
+// Per-head records preserving the unpacked/packed skinny SAW split geometry.
+int saw_record_floats(int room);
 
 // Batched decode over up to kMax sequences in one launch family, so two
 // concurrent streams read the cache once per layer instead of once per stream.
 // The rows must share dim, heads and kv_heads; everything else is per row.
 void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
                         int kv_heads, float scale, void* stream);
+
+// CAUSAL SAW4 graph nodes for fixed launch bounds. Individual dense slots
+// and their scratch/room may change on replay; tokens=0 marks a non-dense slot.
+void attend_saw4_device(const Turbo3SeqsRow* rows, int slots, int width, int splits,
+                        bool tiled, int kv_heads, float scale, void* stream);
+int saw_split_count(int room);
 
 // Single-sequence decode that keeps split-K records per kv head in score
 // (chunk * heads * score_stride floats, 258 per split: maximum, exponential

@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -807,13 +808,13 @@ __device__ __forceinline__ int ov_saw_dot8(unsigned a, unsigned b, int c) {
 // four lanes per head hold the signed radix-16 query planes in registers.
 // Dot8 consumes the original signed K nibbles directly; the score loop uses
 // independent even/odd dot chains, then each wave normalizes two heads.
-template<bool Exact>
-__global__ void __launch_bounds__(128, 5) ov_saw_skinny(
+template<bool Exact, bool Resident = true>
+__device__ __forceinline__ void ov_saw_skinny_scan(
     const float* __restrict__ query, const uint8_t* __restrict__ kc,
     const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
     const uint16_t* __restrict__ vs, float* __restrict__ rec, int kv_heads,
-    int64_t pos, const long long* __restrict__ at, int room, int delta,
-    float scale, int splits, int stride) {
+    int64_t pos, int room, int delta, float scale, int splits, int stride, int kh, int split,
+    float* tail = nullptr, int main_heads = INT_MAX) {
     constexpr int Tile = 32;
     __shared__ float weights[Tile][9], shrink[8];
     __shared__ float4 prob[Exact ? 1 : Tile][2];
@@ -823,8 +824,7 @@ __global__ void __launch_bounds__(128, 5) ov_saw_skinny(
     alignas(16) __shared__ uint4 values[Tile][8];
     __shared__ float value_scale[Tile][2];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int kh = blockIdx.x, split = blockIdx.y;
-    const int n = int(ov_visible(at ? *at : pos, delta, room));
+    const int n = int(ov_visible(pos, delta, room));
     const int tiles = (n - 1) / Tile + 1;
     const int begin = int(int64_t(tiles) * split / splits) * Tile;
     const int end = min(n, int(int64_t(tiles) * (split + 1) / splits) * Tile);
@@ -861,7 +861,7 @@ __global__ void __launch_bounds__(128, 5) ov_saw_skinny(
     __syncthreads();
     uint4 resident[Exact ? 1 : 8];
     float q_factor;
-    if constexpr (!Exact) {
+    if constexpr (!Exact && Resident) {
         const int h = lane >> 2, d = lane & 3;
         q_factor = q_step[h];
 #pragma unroll
@@ -895,12 +895,14 @@ __global__ void __launch_bounds__(128, 5) ov_saw_skinny(
                 int a[4]{}, b[4]{};
 #pragma unroll
                 for (int j = 0; j < 8; j += 2) {
-                    const uint4 x = resident[j], y = resident[j + 1];
+                    const uint4 x = Resident ? resident[j] : q[h][j & 3][2 * d + (j >> 2)];
+                    const uint4 y = Resident ? resident[j + 1] : q[h][(j + 1) & 3][2 * d + (j >> 2)];
                     const unsigned q0[4]{x.x, x.y, x.z, x.w}, q1[4]{y.x, y.y, y.z, y.w};
 #pragma unroll
                     for (int dig = 0; dig < 4; ++dig) {
                         a[dig] = ov_saw_dot8(k[j], q0[dig], a[dig]);
-                        b[dig] = ov_saw_dot8(k[j + 1], q1[dig], b[dig]);
+                        if constexpr (Resident) b[dig] = ov_saw_dot8(k[j + 1], q1[dig], b[dig]);
+                        else a[dig] = ov_saw_dot8(k[j + 1], q1[dig], a[dig]);
                     }
                 }
                 const int z = a[0] + b[0] + 16 * (a[1] + b[1]) +
@@ -908,7 +910,7 @@ __global__ void __launch_bounds__(128, 5) ov_saw_skinny(
                 float dot = float(z) * norm;
                 dot += __shfl_xor(dot, 2, 4);
                 dot += __shfl_xor(dot, 1, 4);
-                if (d == 0) weights[i][h] = dot * q_factor;
+                if (d == 0) weights[i][h] = dot * (Resident ? q_factor : q_step[h]);
             }
         } else for (int i = i0; i < count; i += 16) {
             const size_t row = size_t(base + i) * kv_heads + kh;
@@ -996,18 +998,31 @@ __global__ void __launch_bounds__(128, 5) ov_saw_skinny(
         }
         __syncthreads();
     }
-    float* dst = rec + size_t(kh * 8) * stride + split * kRecord;
+    const auto record = [&](int h) {
+        const int head = kh * 8 + h;
+        return (head < main_heads ? rec + size_t(head) * stride :
+                tail + size_t(head - main_heads) * stride) + split * kRecord;
+    };
     if (lane == 0) {
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            float* hdr = dst + (wave * 2 + j) * stride;
+            float* hdr = record(wave * 2 + j);
             hdr[0] = top[j];
             hdr[1] = sum[j];
         }
     }
 #pragma unroll
     for (int h = 0; h < 8; ++h)
-        reinterpret_cast<float2*>(dst + h * stride + 2)[tid] = make_float2(acc[h][0], acc[h][1]);
+        reinterpret_cast<float2*>(record(h) + 2)[tid] = make_float2(acc[h][0], acc[h][1]);
+}
+
+template<bool Exact>
+__global__ void __launch_bounds__(128, 5) ov_saw_skinny(
+    const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
+    const uint16_t* vs, float* rec, int kv_heads, int64_t pos, const long long* at,
+    int room, int delta, float scale, int splits, int stride) {
+    ov_saw_skinny_scan<Exact>(query, kc, ks, vc, vs, rec, kv_heads,
+        at ? *at : pos, room, delta, scale, splits, stride, blockIdx.x, blockIdx.y);
 }
 
 // A workgroup shares each packed KV load across the eight heads and up to four
@@ -1336,11 +1351,12 @@ __device__ void ov_merge_core(const float* records, float* out, int splits, bool
 // Normalize split weights once. Each worker pair merges a disjoint split
 // stripe, then the first pair performs one inverse transform per H128 group.
 template<int Parts>
-__global__ void ov_saw_skinny_merge(const float* rec, float* out, int stride, int splits) {
+__device__ __forceinline__ void ov_saw_skinny_merge_row(
+    const float* rec, float* out, int stride, int splits, int head) {
     __shared__ float factors[kSkinnySplits];
     __shared__ float denom, partial[(Parts - 1) * 256 + 1];
     const int tid = threadIdx.x, lane = tid & 31, group = (tid >> 5) & 1, part = tid >> 6;
-    const float* base = rec + size_t(blockIdx.x) * stride;
+    const float* base = rec + size_t(head) * stride;
     if (tid < 32) {
         float m = -INFINITY;
         for (int s = lane; s < splits; s += 32) m = fmaxf(m, base[s * kRecord]);
@@ -1356,6 +1372,7 @@ __global__ void ov_saw_skinny_merge(const float* rec, float* out, int stride, in
         if (lane == 0) denom = total > 0.f ? kUnit / total : 0.f;
     }
     __syncthreads();
+    if constexpr (Parts == 1) if (tid >= 64) return;
     float acc[4]{};
 #pragma unroll 4
     for (int s = part; s < splits; s += Parts) {
@@ -1380,9 +1397,210 @@ __global__ void ov_saw_skinny_merge(const float* rec, float* out, int stride, in
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[j] = ov_signed(acc[j], ov_sign2, j * 32 + lane);
     ov_wht128_wave(acc, lane);
-    float* dst = out + size_t(blockIdx.x) * 256 + group * 128 + lane;
+    float* dst = out + size_t(head) * 256 + group * 128 + lane;
 #pragma unroll
     for (int j = 0; j < 4; ++j) dst[j * 32] = ov_signed(acc[j] * denom, ov_sign1, j * 32 + lane);
+}
+
+template<int Parts>
+__global__ void ov_saw_skinny_merge(const float* rec, float* out, int stride, int splits) {
+    ov_saw_skinny_merge_row<Parts>(rec, out, stride, splits, blockIdx.x);
+}
+
+__host__ __device__ int saw_splits(int room, int capacity) {
+    const int requested = (room - 1) / 64 + 1;
+    const int capped = requested < kSkinnySplits ? requested : kSkinnySplits;
+    return capped < capacity ? capped : capacity;
+}
+
+__device__ const Turbo3SeqsRow& saw_row(const Turbo3Seqs& seqs, int slot) { return seqs.row[slot]; }
+__device__ const Turbo3SeqsRow& saw_row(const Turbo3SeqsRow* rows, int slot) { return rows[slot]; }
+
+// One grid across slots (z), head groups (x) and stripes (y). Only queries in
+// the same slot share K/V; each keeps its own causal range and merge tree.
+template<bool Pair, class Rows>
+__global__ __launch_bounds__(128, 5) void ov_saw_skinny_seqs(Rows seqs, int kv_heads, float scale) {
+    const int q = blockIdx.z;
+    const int r = Pair ? (q & 1) : 0;
+    const auto& row = saw_row(seqs, Pair ? q / 2 : q);
+    if (r >= row.tokens || row.keys <= 0) return;
+    const int capacity = row.score_stride / (row.tokens * kRecord);
+    const int second_room = row.second_room ? row.second_room : row.keys;
+    const int room = r ? second_room : row.keys;
+    const int splits = saw_splits(room, capacity);
+    const int split = blockIdx.x, kh = blockIdx.y;
+    if (split >= splits) return;
+    const int stride = saw_splits(max(row.keys, second_room), capacity) * kRecord;
+    const int heads = kv_heads * 8, main = heads - row.tail_heads;
+    float* records = row.score + size_t(r * main) * stride;
+    float* tail = row.score_tail ? row.score_tail + size_t(r * row.tail_heads) * stride : nullptr;
+    ov_saw_skinny_scan<false>(row.q + size_t(r * heads) * 256,
+        reinterpret_cast<const uint8_t*>(row.k_codes), row.k_scales,
+        row.v_blocks, row.v_scales, records, kv_heads, *row.at, room, r + 1, scale,
+        splits, stride, kh, split, tail, main);
+}
+
+// Four waves per query. Share one packed KV tile without making each lane
+// carry both queries' online-softmax accumulators. Reuse its LDS after score.
+template<class Rows, int FixedKvHeads = 0>
+__global__ __launch_bounds__(256, 2) void ov_saw_pair_seqs(Rows seqs, int heads, int kv_heads, float scale) {
+    if constexpr (FixedKvHeads) {
+        kv_heads = FixedKvHeads;
+        heads = 8 * FixedKvHeads;
+    }
+    const auto& row = saw_row(seqs, blockIdx.z);
+    if (!row.tokens || !row.keys) return;
+    const int capacity = row.score_stride / (row.tokens * kRecord);
+    const int first = saw_splits(row.keys, capacity);
+    const int room2 = row.second_room ? row.second_room : row.keys;
+    const int second = row.tokens == 2 ? saw_splits(room2, capacity) : 0;
+    const int kh = blockIdx.x, split = blockIdx.y;
+    if (split >= max(first, second)) return;
+    const int tid = threadIdx.x & 127, r = threadIdx.x >> 7;
+    const int lane = tid & 31, wave = tid >> 5, d = lane & 3, h = lane >> 2;
+    constexpr int Tile = 32;
+    const int64_t p = *row.at;
+    const int n0 = int(ov_visible(p, 1, row.keys)), n1 = int(ov_visible(p, 2, room2));
+    const auto begin = [&](int n, int parts) { return split < parts ? ((n + Tile - 1) / Tile) * split / parts * Tile : INT_MAX; };
+    const auto end = [&](int n, int parts) { return split < parts ? min(n, ((n + Tile - 1) / Tile) * (split + 1) / parts * Tile) : 0; };
+    const int b0 = begin(n0, first), b1 = begin(n1, second), e0 = end(n0, first), e1 = end(n1, second);
+    const int limit = max(e0, e1), rb = r ? b1 : b0, re = r ? e1 : e0;
+    alignas(16) __shared__ uint4 kv[Tile][8];
+    __shared__ float norm[Tile][2];
+    alignas(16) __shared__ float scores[2][Tile][8];
+    __shared__ float shrink[2][8], unit[2][8];
+    __shared__ uint4 query[2][8][4][8];
+    if (r < row.tokens) for (int j = wave; j < 8; j += 4) {
+        const auto* src = reinterpret_cast<const float4*>(row.q) + (r * heads + kh * 8 + j) * 64 + lane * 2;
+        const float4 q0 = src[0], q1 = src[1];
+        float m = fmaxf(fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w))),
+                        fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w))));
+#pragma unroll
+        for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 32));
+        const float step = m * (1.f / 30464.f), inv = step > 0.f ? 1.f / step : 0.f;
+        if (!lane) unit[r][j] = step * scale;
+        const float x[8]{q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        uint4 packed{};
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            int z = isfinite(x[c]) ? int(rintf(x[c] * inv)) : 0;
+            packed.x |= (unsigned(z) & 15u) << (4 * c); z = (z + 8) >> 4;
+            packed.y |= (unsigned(z) & 15u) << (4 * c); z = (z + 8) >> 4;
+            packed.z |= (unsigned(z) & 15u) << (4 * c); z = (z + 8) >> 4;
+            packed.w |= (unsigned(z) & 15u) << (4 * c);
+        }
+        query[r][j][lane & 3][lane >> 2] = packed;
+    }
+    __syncthreads();
+    const auto stage = [&](const void* codes, const uint16_t* scales, int base, int count) {
+        const int u = threadIdx.x >> 3, v = threadIdx.x & 7;
+        const size_t key = size_t(base + u) * kv_heads + kh;
+        if (u < count) kv[u][v] = reinterpret_cast<const uint4*>(codes)[key * 8 + v];
+        if (u < count && v < 2) norm[u][v] = __half2float(__ushort_as_half(scales[key * 2 + v]));
+    };
+    float acc[8][2]{}, top[2]{-INFINITY, -INFINITY}, sum[2]{};
+    for (int base = min(b0, b1); base < limit; base += Tile) {
+        if (base >= e0 && base < b1) base = b1;
+        if (base >= e1 && base < b0) base = b0;
+        if (base >= limit) break;
+        const int count0 = base >= b0 ? max(0, min(Tile, e0 - base)) : 0;
+        const int count1 = base >= b1 ? max(0, min(Tile, e1 - base)) : 0;
+        const int count = max(count0, count1), visible = base >= rb ? max(0, min(Tile, re - base)) : 0;
+        stage(row.k_codes, row.k_scales, base, count);
+        __syncthreads();
+        for (int i = wave; i < visible; i += 4) {
+            const uint4 k0 = kv[i][2*d], k1 = kv[i][2*d+1];
+            const unsigned k[8]{k0.x,k0.y,k0.z,k0.w,k1.x,k1.y,k1.z,k1.w};
+            int dot[4]{};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint4 q = query[r][h][j & 3][2*d + (j >> 2)];
+                dot[0] = ov_saw_dot8(k[j], q.x, dot[0]);
+                dot[1] = ov_saw_dot8(k[j], q.y, dot[1]);
+                dot[2] = ov_saw_dot8(k[j], q.z, dot[2]);
+                dot[3] = ov_saw_dot8(k[j], q.w, dot[3]);
+            }
+            // Each digit sums at most 64 signed nibble products, so merging
+            // the integer accumulation chains cannot change the score.
+            float z = float(dot[0]+16*dot[1]+256*dot[2]+4096*dot[3]) * norm[i][d >> 1];
+            z += __shfl_xor(z, 2, 4);
+            z += __shfl_xor(z, 1, 4);
+            if (!d) scores[r][i][h] = z * unit[r][h];
+        }
+        __syncthreads();
+        stage(row.v_blocks, row.v_scales, base, count);
+        if (visible) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int hh = 2 * wave + j;
+                const float dot = lane < visible ? scores[r][lane][hh] : -INFINITY;
+                float peak = fmaxf(top[j], dot);
+#pragma unroll
+                for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+                const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
+                float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+                scores[r][lane][hh] = z;
+#pragma unroll
+                for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
+                sum[j] = fmaf(sum[j], factor, z);
+                top[j] = peak;
+                if (!lane) shrink[r][hh] = factor;
+            }
+        }
+        __syncthreads();
+        if (visible) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[j][0] *= shrink[r][j];
+                acc[j][1] *= shrink[r][j];
+            }
+            for (int i = 0; i < visible; ++i) {
+                const unsigned word = reinterpret_cast<const uint32_t*>(kv[i])[tid >> 2] >> ((tid & 3) * 8);
+                const float lo = float(ov_s4_unpack_nib(word)) * norm[i][tid >> 6];
+                const float hi = float(ov_s4_unpack_nib(word >> 4)) * norm[i][tid >> 6];
+#pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    const float4 v = reinterpret_cast<const float4*>(scores[r][i])[g];
+                    const float w[4]{v.x,v.y,v.z,v.w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        acc[4*g+j][0] = fmaf(w[j], lo, acc[4*g+j][0]);
+                        acc[4*g+j][1] = fmaf(w[j], hi, acc[4*g+j][1]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (split >= (r ? second : first)) return;
+    const int main = heads - row.tail_heads, stride = max(first, second) * kRecord;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int head = kh * 8 + j;
+        float* dst = (head < main ? row.score + size_t(r * main + head) * stride :
+            row.score_tail + size_t(r * row.tail_heads + head - main) * stride) + split * kRecord;
+        if (!lane && j / 2 == wave) { dst[0] = top[j & 1]; dst[1] = sum[j & 1]; }
+        reinterpret_cast<float2*>(dst + 2)[tid] = make_float2(acc[j][0], acc[j][1]);
+    }
+}
+
+template<class Rows>
+__global__ void ov_saw_skinny_merge_seqs(Rows seqs, int heads) {
+    const auto& row = saw_row(seqs, blockIdx.z);
+    const int r = blockIdx.y;
+    if (r >= row.tokens || row.keys <= 0) return;
+    const int capacity = row.score_stride / (row.tokens * kRecord);
+    const int first = saw_splits(row.keys, capacity);
+    const int second = row.tokens == 2 ? saw_splits(row.second_room ? row.second_room : row.keys, capacity) : 0;
+    const int split_count = r ? second : first;
+    const int stride = max(first, second) * kRecord;
+    const int h = blockIdx.x, main_heads = heads - row.tail_heads;
+    const float* records = h < main_heads
+        ? row.score + size_t(r * main_heads + h) * stride
+        : row.score_tail + size_t(r * row.tail_heads + h - main_heads) * stride;
+    float* out = row.out + size_t(r * heads + h) * 256;
+    if (split_count >= 32) ov_saw_skinny_merge_row<4>(records, out, stride, split_count, 0);
+    else ov_saw_skinny_merge_row<1>(records, out, stride, split_count, 0);
 }
 
 // A split's records for one sequence, at the blocks the merge below reads: the
@@ -1590,6 +1808,7 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
 }  // namespace
 
 int split_record_floats(int keys) { return ov_row_stride(keys); }
+int saw_record_floats(int room) { return saw_splits(room, kSkinnySplits) * kRecord; }
 
 void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                            const uint16_t* k_scales, const uint8_t* v_blocks,
@@ -1961,6 +2180,22 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
     ov_check("attend_split_k_decode");
 }
 
+int saw_split_count(int room) { return saw_splits(room, kSkinnySplits); }
+
+void attend_saw4_device(const Turbo3SeqsRow* rows, int slots, int width, int splits,
+                        bool tiled, int kv_heads, float scale, void* stream) {
+    auto s = reinterpret_cast<hipStream_t>(stream);
+    const int heads = 8 * kv_heads;
+    if (width == 1)
+        ov_saw_skinny_seqs<false><<<dim3(splits, kv_heads, slots), 128, 0, s>>>(rows, kv_heads, scale);
+    else if (tiled)
+        ov_saw_pair_seqs<const Turbo3SeqsRow*, 2><<<dim3(kv_heads, splits, slots), 256, 0, s>>>(rows, heads, kv_heads, scale);
+    else
+        ov_saw_skinny_seqs<true><<<dim3(splits, kv_heads, 2 * slots), 128, 0, s>>>(rows, kv_heads, scale);
+    ov_saw_skinny_merge_seqs<<<dim3(heads, width, slots), 256, 0, s>>>(rows, heads);
+    ov_check("attend_saw4_device");
+}
+
 void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
                         int kv_heads, float scale, void* stream) {
     if (seqs.n < 1 || seqs.n > Turbo3Seqs::kMax || heads <= 0 || kv_heads <= 0 ||
@@ -1968,6 +2203,31 @@ void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
         heads / kv_heads > kHeadsPerKvMax) {
         std::fprintf(stderr, "herd::turbo3::attend_seqs_turbo3: unsupported shape or invalid arguments\n");
         std::abort();
+    }
+    int max_saw_splits = 0, saw_rows = 1, max_saw_room = 0;
+    bool saw = heads == kv_heads * 8;
+    for (int r = 0; r < seqs.n && saw; ++r) {
+        const auto& row = seqs.row[r];
+        if (row.tokens <= 0 || row.keys <= 0) continue;
+        saw = row.codec == KvCodec::kSaw4K4V && row.keys > 128 && row.at && row.tokens <= 2 &&
+              row.score_stride >= row.tokens * kRecord && (!row.second_room || row.second_room > 128);
+        if (!saw) break;
+        saw_rows = std::max(saw_rows, row.tokens);
+        max_saw_room = std::max({max_saw_room, row.keys, row.second_room});
+        max_saw_splits = std::max(max_saw_splits, saw_splits(std::max(row.keys, row.second_room),
+                                                           row.score_stride / (row.tokens * kRecord)));
+    }
+    if (saw && max_saw_splits) {
+        auto s = reinterpret_cast<hipStream_t>(stream);
+        if (saw_rows == 1)
+            ov_saw_skinny_seqs<false><<<dim3(max_saw_splits, kv_heads, seqs.n), 128, 0, s>>>(seqs, kv_heads, scale);
+        else if (max_saw_room <= 4096)
+            ov_saw_pair_seqs<<<dim3(kv_heads, max_saw_splits, seqs.n), 256, 0, s>>>(seqs, heads, kv_heads, scale);
+        else
+            ov_saw_skinny_seqs<true><<<dim3(max_saw_splits, kv_heads, 2 * seqs.n), 128, 0, s>>>(seqs, kv_heads, scale);
+        ov_saw_skinny_merge_seqs<<<dim3(heads, saw_rows, seqs.n), 256, 0, s>>>(seqs, heads);
+        ov_check("attend_seqs_turbo3 SAW4");
+        return;
     }
     bool fast = seqs.n > 0;
     for (int r = 0; r < seqs.n && fast; ++r) {
@@ -1981,6 +2241,24 @@ void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
             const Turbo3SeqsRow& row = seqs.row[r];
             if (row.tokens <= 0 || row.keys <= 0) continue;
             const KvCodec eff = ov_effective_codec(row.codec, row.k_turbo4);
+            // BGEN verification adds a causal row without changing the target's
+            // attention arithmetic. SAW4's skinny kernel packs the query and
+            // partitions the keys differently from its multi-row kernel.
+            if (eff == KvCodec::kSaw4K4V && row.tokens > 1) {
+                // The public adapter accepts a single device position for the
+                // whole sequence. Apply the causal offset on that same base.
+                for (int t = 0; t < row.tokens; ++t) {
+                    // Shift the query and output through `first`, not the
+                    // device position pointer or its recorded graph argument.
+                    const int room = t == 1 && row.second_room ? row.second_room : row.keys;
+                    ov_launch_split(row.q, row.k_codes, row.k_scales, row.v_blocks,
+                                    row.out, heads, kv_heads, int64_t(room) - row.tokens,
+                                    1, false, scale, stream, false, row.score,
+                                    std::max(kRecord, row.score_stride / row.tokens),
+                                    row.at, room, 0, t, row.v_scales, eff);
+                }
+                continue;
+            }
             ov_launch_split(row.q, row.k_codes, row.k_scales, row.v_blocks, row.out, heads,
                             kv_heads, int64_t(row.keys) - int64_t(row.tokens), row.tokens, false,
                             scale, stream, false, row.score, row.score_stride, row.at, row.keys,

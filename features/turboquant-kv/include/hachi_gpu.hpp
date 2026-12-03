@@ -7,7 +7,13 @@
 #include <cstdint>
 #include <memory>
 
+namespace strata::poly { class Engine; }
+
 namespace herd::hachi {
+
+// Native four-argument Engine::step already calls this through its seam.
+// A replacement step must call it once before building or replaying graph keys.
+void prepare_batch_step(strata::poly::Engine& engine, const int* slots, int count, const int32_t* guesses);
 
 // Runtime configuration for GPU HachiWare V5 (Shao et al., EMNLP 2026) structural
 // KV compression inside the single Softmax KV owner (features/turboquant-kv).
@@ -278,6 +284,56 @@ bool decode_layer(const LayerState& st, const float* query,
                   const long long* at, int max_keys,
                   herd::turbo3::KvCodec codec, void* stream,
                   const RoPEParams& rope_params = RoPEParams{});
+
+struct DecodeSlot {
+    const LayerState* seal;
+    turbo3::Turbo3SeqsRow rows;
+};
+
+// Group independent causal rows in one prepare/scan/merge on the owning stream.
+// Scratch can reuse dense attention's score arena after its merge. Returns false
+// before dispatch when the seal or scratch cannot use the grouped fast path.
+bool decode_slots(const DecodeSlot* slots, int count, float* scratch, size_t scratch_floats,
+                  float scale, void* stream);
+
+// The grouped decode plan is filled on host and read by graph nodes through
+// a stable device address. A zero rank denotes an unused row in a mixed cohort.
+struct SkinnySources {
+    const int8_t* k;
+    const uint16_t* ks;
+    const unsigned char* v;
+    const uint16_t* vs;
+};
+struct SkinnySlot {
+    SkinnySources live, exact, eb;
+    const float* query;
+    float* output;
+    const long long* at;
+    int room, delta, rank, sink, mid, scb, eb_head, kept;
+    const int* cutoff;
+    const int32_t* eb_rows;
+    const float* vk;
+    const float* vv;
+    const float* mu_k;
+    const float* mu_v;
+    const int8_t* ak;
+    const int8_t* av;
+    const uint8_t* rope;
+    const uint16_t* aks;
+    const uint16_t* avs;
+    const uint16_t* rs;
+    float* exact_out;
+    float* factor_out;
+    float* prepared;
+    float* exact_query;
+    int exact_splits, compact_splits, factor_splits;
+};
+struct SkinnyCohort { SkinnySlot row[turbo3::Turbo3Seqs::kMax]; };
+struct SkinnyLaunch { int splits[3] = {}; };
+bool plan_decode_slots(const DecodeSlot* slots, int count, float* scratch, size_t scratch_floats,
+                       void* stream, SkinnyCohort& cohort, SkinnyLaunch& launch, int& queries);
+void decode_slots_device(const SkinnyCohort* cohort, int queries, SkinnyLaunch launch,
+                         float scale, void* stream);
 
 // True when the compact middle is self-contained for both physical heads.
 inline bool can_safely_punch(const LayerState& st, int kv_heads) noexcept {

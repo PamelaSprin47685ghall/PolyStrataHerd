@@ -158,6 +158,43 @@ void unmap_for_cleanup(void* ptr, std::size_t bytes) noexcept {
     }
 }
 
+// ROCm can retain unmapped BOs until the reservation itself is released.
+// Keep survivor handles and restore their mappings *at the same addresses*:
+// published layer pointers and captured step graphs embed those addresses.
+void release_punched_backing(void* va, std::size_t reserved, std::size_t chunk,
+                             int device, const std::vector<std::uint64_t>& handles) {
+#if defined(__linux__)
+    const auto must = [](hipError_t err, const char* op) {
+        if (err == hipSuccess) return;
+        std::fprintf(stderr, "VmmKvPlane: %s during VA recycle: %s\n", op, hipGetErrorString(err));
+        std::abort();
+    };
+    for (std::size_t c = 0; c < handles.size(); ++c)
+        if (handles[c]) unmap_for_cleanup(chunk_ptr(va, c, chunk), chunk);
+    must(hipMemAddressFree(va, reserved), "hipMemAddressFree");
+    void* restored = nullptr;
+    must(hipMemAddressReserve(&restored, reserved, 0, va, 0), "hipMemAddressReserve");
+    if (restored != va) {
+        std::fprintf(stderr, "VmmKvPlane: VA moved; published KV and graph addresses are invalid\n");
+        std::abort();
+    }
+    const auto access = make_rw_access(device);
+    for (std::size_t c = 0; c < handles.size(); ++c) {
+        if (!handles[c]) continue;
+        void* at = chunk_ptr(va, c, chunk);
+        must(hipMemMap(at, chunk, 0, decode_handle(handles[c]), 0), "hipMemMap survivor");
+        must(hipMemSetAccess(at, chunk, &access, 1), "hipMemSetAccess survivor");
+    }
+    vmm_settle(device);
+#else
+    (void)va;
+    (void)reserved;
+    (void)chunk;
+    (void)device;
+    (void)handles;
+#endif
+}
+
 }  // namespace
 
 bool query_vmm_support(int device, std::size_t* out_min_granularity) noexcept {
@@ -402,6 +439,7 @@ std::size_t VmmKvPlane::punch_hole(std::size_t first_row, std::size_t end_row, v
         total_punched_bytes_ += chunk_bytes_;
         freed_bytes += chunk_bytes_;
     }
+    if (freed_bytes) release_punched_backing(va_, reserved_bytes_, chunk_bytes_, device_, handles_);
     return freed_bytes;
 }
 
@@ -520,12 +558,16 @@ bool VmmKvPlane::copy_mapped_from(const VmmKvPlane& src, std::size_t end_row, vo
             handles_[c] = 0;
             --mapped_chunks_;
         }
+        release_punched_backing(va_, reserved_bytes_, chunk_bytes_, device_, handles_);
     }
 
     for (std::size_t c : to_copy) {
         void* dst_p = chunk_ptr(va_, c, chunk_bytes_);
         const void* src_p = chunk_ptr(src.va_, c, src.chunk_bytes_);
-        if (hipMemcpyAsync(dst_p, src_p, chunk_bytes_, hipMemcpyDeviceToDevice, hip_stream) != hipSuccess) {
+        // Only committed rows belong to the copied history. In particular,
+        // never copy a rejected draft or a canceled slot's pre-mapped tail.
+        const auto bytes = (std::min)(chunk_bytes_, end_row * row_bytes_ - c * chunk_bytes_);
+        if (hipMemcpyAsync(dst_p, src_p, bytes, hipMemcpyDeviceToDevice, hip_stream) != hipSuccess) {
             (void)hipGetLastError();
             return false;
         }

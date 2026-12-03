@@ -406,6 +406,7 @@ __device__ __forceinline__ uint4 load_codes(const std::uint8_t* src) {
     return codes;
 }
 
+template <bool VectorJournal = false>
 __device__ __forceinline__ void load_boundary(const PackedHead* ph, float (&c)[kTileKeys],
                                             int rank, int m, int j) {
     const int i0 = threadIdx.x % kRowLanes * kTileKeys;
@@ -432,9 +433,19 @@ __device__ __forceinline__ void load_boundary(const PackedHead* ph, float (&c)[k
     for (int r = 0; r < m; ++r) {
         const auto& entry = ph->journal[r];
         const float d = dev_half_bits(entry.d[j]);
+        const float dc = ph->decay[r];
+        if constexpr (VectorJournal) {
+            uint4 v[2];
+            __builtin_memcpy(v, entry.k + i0, sizeof(v));
+            const std::uint32_t pair[] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
 #pragma unroll
-        for (int i = 0; i < kTileKeys; ++i)
-            c[i] = fmaf(dev_half_bits(entry.k[i0 + i]), d, ph->decay[r] * c[i]);
+            for (int i = 0; i < kTileKeys; ++i)
+                c[i] = fmaf(dev_half_bits(std::uint16_t(pair[i / 2] >> (16 * (i % 2)))), d, dc * c[i]);
+        } else {
+#pragma unroll
+            for (int i = 0; i < kTileKeys; ++i)
+                c[i] = fmaf(dev_half_bits(entry.k[i0 + i]), d, dc * c[i]);
+        }
     }
 }
 
@@ -476,9 +487,8 @@ __device__ __forceinline__ void leap_quantize_slice(PackedHead* ph, float (&c)[k
 // decode. All output rows have a resident tile, but each group of 32 rows
 // uses its own Eq.7 reduction. Shared conversion from arbitrary FP32 still
 // uses the head-wide power fit.
-template <bool Resume>
 __device__ __forceinline__ void leap_commit_recent(PackedHead* ph, float (&c)[kTileKeys],
-    const float* k, float d, float dc, int m, int rank, CommitTile& tile) {
+    const float* k, float d, float dc, int m, int rank, CommitTile& tile, bool resume) {
     constexpr int rows = kDecodeRows;
     const int tid = threadIdx.x, lane = tid % kRowLanes, i0 = lane * kTileKeys;
     const int j = tid / kRowLanes, slice = j / rows;
@@ -519,10 +529,11 @@ __device__ __forceinline__ void leap_commit_recent(PackedHead* ph, float (&c)[kT
         inv[s][i] = 1.0f / smooth[s][i];
     }
     __syncthreads();
-    leap_quantize_slice<Resume>(ph, c, inv[slice], smooth[slice], j, i0);
+    if (resume) leap_quantize_slice<true>(ph, c, inv[slice], smooth[slice], j, i0);
+    else leap_quantize_slice<false>(ph, c, inv[slice], nullptr, j, i0);
     for (int r = 0; r < recent; ++r) {
         if (tid < kHeadDim) { ph->comp_u[r][tid] = tile.u[r][tid]; ph->comp_v[r][tid] = tile.v[r][tid]; }
-        if constexpr (Resume) {
+        if (resume) {
 #pragma unroll
             for (int i = 0; i < kTileKeys; ++i) c[i] = fmaf(tile.u[r][j], tile.v[r][i0 + i], c[i]);
         }
@@ -532,6 +543,36 @@ __device__ __forceinline__ void leap_commit_recent(PackedHead* ph, float (&c)[kT
     __syncthreads();
 }
 
+// The only draft data needed to publish a second row. Even a boundary
+// keeps the anchor's residual and journal live until the choice is known.
+struct alignas(16) VerifyHead {
+    float k[kHeadDim];
+    float d[kHeadDim];  // FP16-rounded for a journal append; FP32 at a boundary
+    float decay;
+    unsigned anchor_count;
+};
+
+__device__ __forceinline__ void leap_gdn_finish_output(float value, float* row,
+    const float* z, const float* norm, float eps, float* lds) {
+    const int tid = threadIdx.x;
+    if (tid % kRowLanes == 0) lds[tid / kRowLanes] = value;
+    __syncthreads();
+    float o = 0.0f;
+    if (tid < kHeadDim) {
+        o = lds[tid];
+        const float sq = tile_sum<32>(o * o);
+        if (tid % 32 == 0) lds[kHeadDim + tid / 32] = sq;
+    }
+    __syncthreads();
+    if (tid < kHeadDim) {
+        const float sq = (lds[kHeadDim] + lds[kHeadDim + 2]) + (lds[kHeadDim + 1] + lds[kHeadDim + 3]);
+        const float gate = z[tid];
+        row[tid] = o / sqrtf(sq / float(kHeadDim) + eps) * norm[tid] * (gate * dev_sigmoid(gate));
+    }
+    __syncthreads();
+}
+
+template <bool Batched = false, bool Verify = false>
 __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict__ qkv,
                                          const float* __restrict__ decay,
                                          const float* __restrict__ share,
@@ -539,7 +580,10 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
                                          float* __restrict__ out,
                                          int h, int n_head, int k_heads, int rows,
                                          float* __restrict__ snap, std::size_t stride, unsigned snaps,
-                                         int window, int target_rank, CommitTile& tile) {
+                                         int window, int target_rank, CommitTile& tile,
+                                         const float* z = nullptr, const float* o_norm = nullptr,
+                                         float eps = 0.0f, VerifyHead* draft = nullptr) {
+    __shared__ float output_tile[Batched ? kHeadDim + 4 : 1];
     constexpr int lanes = kRowLanes, tile_keys = kTileKeys;
     const int tid = threadIdx.x;
     const int j = tid / lanes, g = tid % lanes, i0 = g * tile_keys;
@@ -575,7 +619,7 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
         for (int group = 0; group < tile_keys / kGroupDim; ++group)
             ph->group_scale[j][i0 / kGroupDim + group] = dev_bits_half(1.0f);
     } else {
-        load_boundary(ph, c, rank, m, j);
+        load_boundary<Batched>(ph, c, rank, m, j);
         if (m >= window) {
             commit_window<true>(ph, c, target_rank, tile);
             m = 0;
@@ -607,12 +651,21 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
         for (int i = 0; i < tile_keys; ++i) o = fmaf(c[i], q[i], o);
         o = tile_sum<lanes>(o);
 
-        if (g == 0) out[std::size_t(row) * inner + h * kHeadDim + j] = o;
+        const std::size_t at = std::size_t(row) * inner + h * kHeadDim;
+        if constexpr (Batched) leap_gdn_finish_output(o, out + at, z + at, o_norm, eps, output_tile);
+        else if (g == 0) out[at + j] = o;
+        if constexpr (Verify) {
+            if (row == 1) {
+                if (g == 0) draft->d[j] = d;
+                if (tid < kHeadDim) draft->k[tid] = x[keys + hk * kHeadDim + tid];
+                if (tid == 0) draft->decay = dc;
+                break;
+            }
+        }
         if (boundary) {
             // The resident tile already includes this row; there is no need
             // to publish a journal entry that the commit immediately retires.
-            if (row + 1 < rows) leap_commit_recent<true>(ph, c, k - i0, d, dc, m, target_rank, tile);
-            else leap_commit_recent<false>(ph, c, k - i0, d, dc, m, target_rank, tile);
+            leap_commit_recent(ph, c, k - i0, d, dc, m, target_rank, tile, row + 1 < rows);
             m = 0;
         } else {
             auto& entry = ph->journal[m];
@@ -622,7 +675,7 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
             ++m;
         }
 
-        if (float* mirror = leap_snap_of(snap, stride, snaps, row)) {
+        if constexpr (!Verify) if (float* mirror = leap_snap_of(snap, stride, snaps, row)) {
             if (tid == 0) ph->hdr.j_count = m;
             __syncthreads();
             auto* dst = reinterpret_cast<std::uint32_t*>(mirror + std::size_t(h) * kPackedHeadFloats);
@@ -652,9 +705,12 @@ __global__ void __launch_bounds__(kStateThreads) leap_gdn_state_kernel(const flo
 // Each slice writes disjoint value rows. A release/acquire arrival chain
 // elects the last CTA to normalize the head and retire or publish its journal.
 // No CTA waits for another CTA to become resident.
+template <bool Verify = false>
 __device__ __forceinline__ void leap_skinny_slice(
     const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
-    PackedHead* ph, PackedHeadHeader header, float* __restrict__ out, int h, int k_heads, int window, float* boundary_delta) {
+    PackedHead* ph, PackedHeadHeader header, float* __restrict__ out, int h, int k_heads, int window,
+    float* boundary_delta, const std::uint16_t* anchor_key = nullptr, float anchor_decay = 0.0f,
+    float* draft_delta = nullptr, const float (*committed_v)[kHeadDim] = nullptr) {
     __shared__ float factor_k[kMaxRank + kMaxWindow - 1], factor_q[kMaxRank + kMaxWindow - 1];
     __shared__ float decay_suffix[kMaxWindow];
     __shared__ float sq_key[kHeadDim], sk_key[kHeadDim], kq_sum;
@@ -678,6 +734,7 @@ __device__ __forceinline__ void leap_skinny_slice(
     if (threadIdx.x < 32 && m != 0) {
         const int lane = threadIdx.x;
         float x = lane < m ? ph->decay[lane] : 1.0f;
+        if constexpr (Verify) if (anchor_key && lane == m - 1) x = anchor_decay;
 #pragma unroll
         for (int step = 1; step < kMaxWindow; step *= 2) {
             const float y = __shfl_down(x, step, 32);
@@ -688,15 +745,16 @@ __device__ __forceinline__ void leap_skinny_slice(
     if (r < rank + m) {
         float sk = 0.0f, sq = 0.0f;
         if (r < rank) {
-            const float* rhs = ph->comp_v[r] + i0;
+            const float* rhs = (Verify && committed_v ? committed_v[r] : ph->comp_v[r]) + i0;
 #pragma unroll
             for (int i = 0; i < kTileKeys; ++i) {
                 sk = fmaf(rhs[i], k[i], sk);
                 sq = fmaf(rhs[i], q[i], sq);
             }
         } else {
+            const auto* rhs = Verify && anchor_key && r == rank + m - 1 ? anchor_key : ph->journal[r - rank].k;
             uint4 v[2];
-            __builtin_memcpy(v, ph->journal[r - rank].k + i0, sizeof(v));
+            __builtin_memcpy(v, rhs + i0, sizeof(v));
             const std::uint32_t pair[] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
 #pragma unroll
             for (int i = 0; i < kTileKeys; ++i) {
@@ -759,11 +817,16 @@ __device__ __forceinline__ void leap_skinny_slice(
     o = tile_sum(o);
     if (g == 0) {
         const float v = qkv[(2 * k_heads + h) * kHeadDim + j];
-        const float raw_delta = (v - dc * sk) * share[h];
+        const float projected = Verify ? fmaf(-dc, sk, v) : v - dc * sk;
+        const float raw_delta = projected * share[h];
         const auto half_delta = boundary ? 0u : dev_bits_half(raw_delta);
         const float d = boundary ? raw_delta : dev_half_bits(half_delta);
         out[h * kHeadDim + j] = fmaf(d, kq_sum, dc * o);
-        if (boundary) boundary_delta[threadIdx.x / kRowLanes] = d;
+        if constexpr (Verify) {
+            if (draft_delta) draft_delta[j] = d;
+            else if (boundary) boundary_delta[threadIdx.x / kRowLanes] = d;
+            else ph->journal[m].d[j] = half_delta;
+        } else if (boundary) boundary_delta[threadIdx.x / kRowLanes] = d;
         else {
             ph->journal[m].d[j] = half_delta;
             ph->journal[m].k[j] = dev_bits_half(qkv[(hk + k_heads) * kHeadDim + j]);
@@ -968,7 +1031,8 @@ __global__ void __launch_bounds__(kStateThreads) leap_gdn_state_seqs_kernel(cons
                                            const SeqBatch seqs,
                                            float* __restrict__ out,
                                            int n_head, int k_heads,
-                                           int window, int target_rank) {
+                                           int window, int target_rank, const float* z,
+                                           const float* norm, float eps) {
     const int h = blockIdx.x;
     const int k = blockIdx.y;
     if (h >= n_head || k >= seqs.n) return;
@@ -982,8 +1046,299 @@ __global__ void __launch_bounds__(kStateThreads) leap_gdn_state_seqs_kernel(cons
     float* o = out + row0 * d_inner;
     const unsigned sn = seqs.snap[k] ? 1u : 0u;
     __shared__ CommitTile tile;
-    leap_gdn_state_head_body(q, dc, sh, seqs.state[k], o, h, n_head, k_heads, seqs.rows[k],
-                             seqs.snap[k], 0u, sn, window, target_rank, tile);
+    leap_gdn_state_head_body<true>(q, dc, sh, seqs.state[k], o, h, n_head, k_heads, seqs.rows[k],
+        seqs.snap[k], 0u, sn, window, target_rank, tile, z + row0 * d_inner, norm, eps);
+}
+
+__device__ __forceinline__ int verify_offer_index(unsigned offers, int slot) {
+    return __popc(offers & ((1u << slot) - 1));
+}
+
+__host__ __device__ std::size_t verify_stride(int heads, int channels) {
+    return std::size_t(heads) * sizeof(VerifyHead) / sizeof(float) + channels;
+}
+
+__device__ __forceinline__ void leap_verify_conv_channel(const float* proj, const float* conv,
+    float* past, float* draft, int c, int channels, float& anchor, float& proposed) {
+    const float* w = conv + 4 * c;
+    past += 3 * c;
+    const float s0 = past[0], s1 = past[1], s2 = past[2], x0 = proj[c];
+    const float y0 = s0 * w[0] + s1 * w[1] + s2 * w[2] + x0 * w[3];
+    anchor = y0 * dev_sigmoid(y0);
+    past[0] = s1;
+    past[1] = s2;
+    past[2] = x0;
+    if (draft) {
+        const float x1 = proj[c + channels];
+        const float y1 = s1 * w[0] + s2 * w[1] + x0 * w[2] + x1 * w[3];
+        proposed = y1 * dev_sigmoid(y1);
+        draft[c] = x1;
+    }
+}
+
+__device__ const VerifyBatch& verify_batch(const VerifyBatch& batch) { return batch; }
+__device__ const VerifyBatch& verify_batch(const VerifyBatch* batch) { return *batch; }
+
+template<class Batch>
+__global__ void __launch_bounds__(kHeadDim) leap_verify_prepare_kernel(Batch source, float* workspace,
+    const float* __restrict__ proj, const float* __restrict__ conv, float* __restrict__ qkv,
+    float* alpha, float* beta, const float* dt, const float* a,
+    int heads, int keys, int channels, int rank, float eps, bool sliced) {
+    const auto& batch = verify_batch(source);
+    const int slot = blockIdx.y, group = blockIdx.x, tid = threadIdx.x;
+    if (sliced && group < heads) {
+        auto* ph = reinterpret_cast<PackedHead*>(batch.state[slot] + std::size_t(group) * kPackedHeadFloats);
+        if (ph->hdr.magic != kPackMagic && zero_slot(reinterpret_cast<const float*>(ph))) {
+            if (tid == 0) ph->hdr = {kPackMagic, 0, static_cast<unsigned>(rank)};
+            if (tid < kHeadDim) for (auto& sm : ph->smooth) sm[tid] = dev_bits_half(1.0f);
+            for (int i = tid; i < kHeadDim * kGroupsPerRow; i += blockDim.x)
+                ph->group_scale[i / kGroupsPerRow][i % kGroupsPerRow] = dev_bits_half(1.0f);
+        }
+    }
+    const bool offer = (batch.offers >> slot) & 1u;
+    const int p = verify_offer_index(batch.offers, slot), row = slot + p;
+    proj += row * channels;
+    qkv += row * channels;
+    float* past = batch.past[slot];
+    float* draft = offer ? workspace + (p + 1) * verify_stride(heads, channels) - channels : nullptr;
+    if (group < heads) {
+        const int c = (2 * keys + group) * kHeadDim + tid;
+        float value, proposed;
+        leap_verify_conv_channel(proj, conv, past, draft, c, channels, value, proposed);
+        qkv[c] = value;
+        if (offer) qkv[c + channels] = proposed;
+        if (tid == 0) {
+            leap_gdn_gate(alpha, beta, dt, a, group, row * heads + group);
+            if (offer) leap_gdn_gate(alpha, beta, dt, a, group, (row + 1) * heads + group);
+        }
+    }
+    if (group < keys) {
+        const int qc = group * kHeadDim + tid, kc = qc + keys * kHeadDim;
+        float q[2], k[2];
+        leap_verify_conv_channel(proj, conv, past, draft, qc, channels, q[0], q[1]);
+        leap_verify_conv_channel(proj, conv, past, draft, kc, channels, k[0], k[1]);
+        __shared__ float part[4];
+        for (int r = 0; r <= offer; ++r) {
+            const float qs = block_sum_128(q[r] * q[r], part);
+            const float ks = block_sum_128(k[r] * k[r], part);
+            qkv[r * channels + qc] = q[r] / sqrtf(qs + eps) * (1.0f / sqrtf(float(kHeadDim)));
+            qkv[r * channels + kc] = k[r] / sqrtf(ks + eps);
+        }
+    }
+}
+
+template<class Batch>
+__global__ void __launch_bounds__(kStateThreads) leap_verify_state_kernel(Batch source, float* workspace,
+    const float* qkv, const float* alpha, const float* beta, const float* z, const float* norm,
+    float* out, int heads, int keys, int channels, int window, int rank, float eps) {
+    const auto& batch = verify_batch(source);
+    const int h = blockIdx.x, slot = blockIdx.y;
+    const int p = verify_offer_index(batch.offers, slot), row = slot + p;
+    const bool offer = (batch.offers >> slot) & 1u;
+    const std::size_t at = std::size_t(row) * heads * kHeadDim;
+    auto* draft = offer ? reinterpret_cast<VerifyHead*>(workspace + p * verify_stride(heads, channels)) + h : nullptr;
+    __shared__ CommitTile tile;
+    leap_gdn_state_head_body<true, true>(qkv + row * channels, alpha + row * heads, beta + row * heads,
+        batch.state[slot], out + at, h, heads, keys, 1 + offer, nullptr, 0, 0, window, rank, tile,
+        z + at, norm, eps, draft);
+}
+
+// The W=16 fast path splits one head into four independent value tiles.
+// A last-arrival CTA publishes shared header/key metadata and normalizes
+// outputs, after all slices have stopped reading the old metadata.
+template<class Batch>
+__global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_kernel(Batch source, float* workspace,
+    const float* qkv, const float* alpha, const float* beta, const float* z, const float* norm,
+    float* out, int heads, int keys, int channels, int rank, float eps) {
+    const auto& batch = verify_batch(source);
+    const int h = blockIdx.x / kDecodeSlices, slice = blockIdx.x % kDecodeSlices;
+    const int slot = blockIdx.y, tid = threadIdx.x;
+    const int p = verify_offer_index(batch.offers, slot), row0 = slot + p;
+    const bool offer = (batch.offers >> slot) & 1u;
+    const int hk = h % keys;
+    auto* ph = reinterpret_cast<PackedHead*>(batch.state[slot] + std::size_t(h) * kPackedHeadFloats);
+    const PackedHeadHeader header = ph->hdr;
+    const int inner = heads * kHeadDim;
+    out += row0 * inner;
+    z += row0 * inner + h * kHeadDim;
+    if (header.magic != kPackMagic || header.j_count >= kMaxWindow || header.rank > kMaxRank) {
+        if (offer && slice == 0 && tid == 0)
+            (reinterpret_cast<VerifyHead*>(workspace + p * verify_stride(heads, channels)) + h)->anchor_count = kMaxWindow;
+        if (tid < kDecodeRows) for (int r = 0; r <= offer; ++r)
+            out[r * inner + h * kHeadDim + slice * kDecodeRows + tid] = __int_as_float(0x7fc00000);
+        return;
+    }
+    auto* draft = offer ? reinterpret_cast<VerifyHead*>(workspace + p * verify_stride(heads, channels)) + h : nullptr;
+    const float* k0 = qkv + row0 * channels + (hk + keys) * kHeadDim;
+    const int m = header.j_count;
+    const bool boundary = m + 1 == kMaxWindow;
+    const float dc0 = alpha[row0 * heads + h];
+    const int recent = min(rank, m + 1);
+    __shared__ float delta[kDecodeRows];
+    const int gate0 = row0 * heads;
+    leap_skinny_slice<true>(qkv + row0 * channels, alpha + gate0, beta + gate0,
+        ph, header, out, h, keys, kMaxWindow, delta);
+    if (boundary) {
+        __syncthreads();
+        leap_finish_slice(ph, k0, dc0, m, rank, header.rank, delta);
+    }
+    if (offer) {
+        __shared__ float committed_v[kMaxRank][kHeadDim];
+        __shared__ alignas(16) std::uint16_t anchor_key[kHeadDim];
+        auto hrow = header;
+        if (boundary) {
+            hrow.j_count = 0;
+            hrow.rank = recent;
+            if (tid < kHeadDim) for (int r = 0; r < recent; ++r) {
+                const int at = m - recent + 1 + r;
+                committed_v[r][tid] = at == m ? k0[tid] : dev_half_bits(ph->journal[at].k[tid]);
+            }
+        } else {
+            hrow.j_count = m + 1;
+            if (tid < kHeadDim) anchor_key[tid] = dev_bits_half(k0[tid]);
+        }
+        __syncthreads();
+        const int gate = gate0 + heads;
+        leap_skinny_slice<true>(qkv + (row0 + 1) * channels, alpha + gate, beta + gate,
+            ph, hrow, out + inner, h, keys, kMaxWindow, delta, boundary ? nullptr : anchor_key, dc0,
+            draft->d, boundary ? committed_v : nullptr);
+        if (slice == 0) {
+            if (tid < kHeadDim) draft->k[tid] = k0[channels + tid];
+            if (tid == 0) {
+                draft->decay = alpha[gate + h];
+                draft->anchor_count = hrow.j_count;
+            }
+        }
+    }
+    __shared__ bool last;
+    __syncthreads();
+    if (tid == 0)
+        last = __hip_atomic_fetch_add(&ph->arrivals, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+               kDecodeSlices - 1;
+    __syncthreads();
+    if (!last) return;
+    if (tid == 0) {
+        ph->arrivals = 0;
+        if (boundary) { ph->hdr.j_count = 0; ph->hdr.rank = recent; }
+        else { ph->decay[m] = dc0; ph->hdr.j_count = m + 1; }
+    }
+    if (tid < kHeadDim) {
+        if (boundary) {
+            for (int r = 0; r < recent; ++r) {
+                const int at = m - recent + 1 + r;
+                ph->comp_v[r][tid] = at == m ? k0[tid] : dev_half_bits(ph->journal[at].k[tid]);
+            }
+            for (int r = recent; r < kMaxRank; ++r) ph->comp_v[r][tid] = 0.0f;
+        } else ph->journal[m].k[tid] = dev_bits_half(k0[tid]);
+    }
+    __shared__ float parts[4];
+    for (int r = 0; r <= offer; ++r) {
+        float o = 0.0f;
+        if (tid < kHeadDim) {
+            o = out[r * inner + h * kHeadDim + tid];
+            const float square = tile_sum<32>(o * o);
+            if (tid % 32 == 0) parts[tid / 32] = square;
+        }
+        __syncthreads();
+        if (tid < kHeadDim) {
+            const float sq = (parts[0] + parts[2]) + (parts[1] + parts[3]);
+            const float gate = z[r * inner + tid];
+            out[r * inner + h * kHeadDim + tid] = o / sqrtf(sq / float(kHeadDim) + eps) * norm[tid] * (gate * dev_sigmoid(gate));
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(kDecodeThreads) leap_verify_keep_sliced_kernel(VerifyBatch batch,
+    const float* workspace, unsigned kept, int heads, int channels, int rank) {
+    const int slot = blockIdx.y, tid = threadIdx.x, slice = blockIdx.x % kDecodeSlices;
+    if (!((kept >> slot) & 1u)) return;
+    const int h = blockIdx.x / kDecodeSlices, p = verify_offer_index(batch.offers, slot);
+    const float* record = workspace + p * verify_stride(heads, channels);
+    const auto* draft = reinterpret_cast<const VerifyHead*>(record) + h;
+    const unsigned m = draft->anchor_count;
+    if (m >= kMaxWindow) return;
+    const bool boundary = m + 1 == kMaxWindow;
+    if (!boundary && slice != 0) return;
+    if (slice == 0) {
+        const float* conv = record + verify_stride(heads, channels) - channels;
+        for (int c = h * kDecodeThreads + tid; c < channels; c += heads * kDecodeThreads) {
+            float* past = batch.past[slot] + 3 * c;
+            past[0] = past[1];
+            past[1] = past[2];
+            past[2] = conv[c];
+        }
+    }
+    auto* ph = reinterpret_cast<PackedHead*>(batch.state[slot] + std::size_t(h) * kPackedHeadFloats);
+    const auto header = ph->hdr;
+    if (header.magic != kPackMagic || header.j_count >= kMaxWindow || header.rank > kMaxRank) return;
+    const float dc = draft->decay;
+    if (!boundary) {
+        if (tid < kHeadDim) {
+            ph->journal[m].k[tid] = dev_bits_half(draft->k[tid]);
+            ph->journal[m].d[tid] = dev_bits_half(draft->d[tid]);
+        }
+        if (tid == 0) { ph->decay[m] = dc; ph->hdr.j_count = m + 1; }
+        return;
+    }
+    leap_finish_slice(ph, draft->k, dc, m, rank, header.rank, draft->d + slice * kDecodeRows);
+    __shared__ bool last;
+    __syncthreads();
+    if (tid == 0)
+        last = __hip_atomic_fetch_add(&ph->arrivals, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+               kDecodeSlices - 1;
+    __syncthreads();
+    if (!last) return;
+    if (tid == 0) ph->arrivals = 0;
+    const int recent = min(rank, int(m) + 1);
+    if (tid < kHeadDim) {
+        for (int r = 0; r < recent; ++r) {
+            const int at = int(m) - recent + 1 + r;
+            ph->comp_v[r][tid] = at == int(m) ? draft->k[tid] : dev_half_bits(ph->journal[at].k[tid]);
+        }
+        for (int r = recent; r < kMaxRank; ++r) ph->comp_v[r][tid] = 0.0f;
+    }
+    if (tid == 0) { ph->hdr.j_count = 0; ph->hdr.rank = recent; }
+}
+
+__global__ void __launch_bounds__(kStateThreads) leap_verify_keep_kernel(VerifyBatch batch, const float* workspace,
+    unsigned kept, int heads, int channels, int window, int rank) {
+    const int h = blockIdx.x, slot = blockIdx.y, tid = threadIdx.x;
+    if (!((kept >> slot) & 1u)) return;
+    const int p = verify_offer_index(batch.offers, slot);
+    const float* src = workspace + p * verify_stride(heads, channels);
+    const auto* draft = reinterpret_cast<const VerifyHead*>(src) + h;
+    // Piggyback conv carry on the same grid, including ordinary journal steps.
+    for (int c = h * kStateThreads + tid; c < channels; c += heads * kStateThreads) {
+        float* past = batch.past[slot] + 3 * c;
+        past[0] = past[1];
+        past[1] = past[2];
+        past[2] = src[std::size_t(heads) * sizeof(VerifyHead) / sizeof(float) + c];
+    }
+    auto* ph = reinterpret_cast<PackedHead*>(batch.state[slot] + std::size_t(h) * kPackedHeadFloats);
+    __shared__ CommitTile tile;
+    if (tid == 0) tile.header = ph->hdr;
+    __syncthreads();
+    const PackedHeadHeader header = tile.header;
+    if (header.magic != kPackMagic || header.j_count >= static_cast<unsigned>(window) || header.rank > kMaxRank)
+        return;
+    const int m = header.j_count;
+    const float dc = draft->decay;
+    if (m + 1 < window) {
+        if (tid < kHeadDim) {
+            ph->journal[m].k[tid] = dev_bits_half(draft->k[tid]);
+            ph->journal[m].d[tid] = dev_bits_half(draft->d[tid]);
+        }
+        if (tid == 0) { ph->decay[m] = dc; ph->hdr.j_count = m + 1; }
+    } else {
+        const int j = tid / kRowLanes, i0 = tid % kRowLanes * kTileKeys;
+        float c[kTileKeys];
+        load_boundary<true>(ph, c, header.rank, m, j);
+        const float d = draft->d[j];
+        update_tile(c, draft->k + i0, dc, d);
+        leap_commit_recent(ph, c, draft->k, d, dc, m, rank, tile, false);
+        if (tid == 0) ph->hdr.j_count = 0;
+    }
 }
 
 __global__ void __launch_bounds__(kStateThreads) leap_upgrade_from_fp32_kernel(
@@ -1392,10 +1747,69 @@ void leap_gdn_step_seqs(
         qkv, k_heads, row_n, norm_eps, alpha, beta, dt, a, n_head);
     const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(seqs.n));
     leap_gdn_state_seqs_kernel<<<grid, kStateThreads, 0, st>>>(
-        qkv, alpha, beta, seqs, out, n_head, k_heads, window, rank);
-    leap_gdn_out_kernel<<<static_cast<unsigned>(rows * n_head), kHeadDim, 0, st>>>(
-        out, z, o_norm, norm_eps);
+        qkv, alpha, beta, seqs, out, n_head, k_heads, window, rank, z, o_norm, norm_eps);
     check_hip(hipGetLastError(), "leap_gdn_step_seqs");
+}
+
+std::size_t leap_gdn_verify_bytes(int max_offers, int heads, int channels) {
+    require_arg(max_offers >= 0 && max_offers <= VerifyBatch::kMax && heads > 0 && channels > 0 &&
+                    channels % 4 == 0, "leap_gdn_verify_bytes: invalid geometry");
+    return max_offers * verify_stride(heads, channels) * sizeof(float);
+}
+
+template<class Batch>
+static void launch_verify_layer(Batch batch, int slots, float* workspace,
+    const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
+    const float* dt, const float* a, const float* z, const float* o_norm,
+    float* out, int heads, int keys, float eps, void* stream, const Config& cfg) {
+    const int channels = (2 * keys + heads) * kHeadDim;
+    const int window = std::max(1, std::min(kMaxWindow, cfg.window));
+    const int rank = std::max(0, std::min(kMaxRank, cfg.rank));
+    const auto st = as_stream(stream);
+    const bool sliced = window == kMaxWindow;
+    leap_verify_prepare_kernel<<<dim3(std::max(heads, keys), slots), kHeadDim, 0, st>>>(
+        batch, workspace, proj, conv, qkv, alpha, beta, dt, a, heads, keys, channels, rank, eps, sliced);
+    if (sliced)
+        leap_verify_sliced_kernel<<<dim3(heads * kDecodeSlices, slots), kDecodeThreads, 0, st>>>(
+            batch, workspace, qkv, alpha, beta, z, o_norm, out, heads, keys, channels, rank, eps);
+    else
+        leap_verify_state_kernel<<<dim3(heads, slots), kStateThreads, 0, st>>>(
+            batch, workspace, qkv, alpha, beta, z, o_norm, out, heads, keys, channels, window, rank, eps);
+    check_hip(hipGetLastError(), "leap_gdn_verify_layer");
+}
+
+void leap_gdn_verify_layer(const VerifyBatch& batch, float* workspace,
+    const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
+    const float* dt, const float* a, const float* z, const float* o_norm,
+    float* out, int heads, int keys, float eps, void* stream, const Config& cfg) {
+    require_arg(batch.n > 0 && batch.n <= VerifyBatch::kMax && !(batch.offers >> batch.n) &&
+                    heads > 0 && keys > 0 && (!batch.offers || workspace), "leap_gdn_verify_layer: invalid batch");
+    launch_verify_layer(batch, batch.n, workspace, proj, conv, qkv, alpha, beta, dt, a, z,
+                        o_norm, out, heads, keys, eps, stream, cfg);
+}
+
+void leap_gdn_verify_layer_device(const VerifyBatch* batch, int slots, float* workspace,
+    const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
+    const float* dt, const float* a, const float* z, const float* o_norm,
+    float* out, int heads, int keys, float eps, void* stream, const Config& cfg) {
+    launch_verify_layer(batch, slots, workspace, proj, conv, qkv, alpha, beta, dt, a, z,
+                        o_norm, out, heads, keys, eps, stream, cfg);
+}
+
+void leap_gdn_verify_keep(const VerifyBatch& batch, const float* workspace, unsigned kept,
+    int heads, int keys, void* stream, const Config& cfg) {
+    require_arg(!(kept & ~batch.offers), "leap_gdn_verify_keep: kept slot did not offer");
+    if (!kept) return;
+    const int window = std::max(1, std::min(kMaxWindow, cfg.window));
+    const int rank = std::max(0, std::min(kMaxRank, cfg.rank));
+    const int channels = (2 * keys + heads) * kHeadDim;
+    if (window == kMaxWindow)
+        leap_verify_keep_sliced_kernel<<<dim3(heads * kDecodeSlices, batch.n), kDecodeThreads, 0, as_stream(stream)>>>(
+            batch, workspace, kept, heads, channels, rank);
+    else
+        leap_verify_keep_kernel<<<dim3(heads, batch.n), kStateThreads, 0, as_stream(stream)>>>(
+            batch, workspace, kept, heads, channels, window, rank);
+    check_hip(hipGetLastError(), "leap_gdn_verify_keep");
 }
 
 void leap_gdn_materialize(

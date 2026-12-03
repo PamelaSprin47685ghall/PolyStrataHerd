@@ -136,6 +136,45 @@ void leap_gdn_step_seqs(
     void* stream,
     const Config& cfg);
 
+// One verifier's slot order for all layers. Rows are packed in slot order:
+// an anchor for every slot and a second row only for bits in offers.
+struct VerifyBatch {
+    static constexpr int kMax = 8;
+    int n = 0;
+    unsigned offers = 0;
+    float* past[kMax] = {};   // [channels][3], in upstream conv4 order
+    float* state[kMax] = {};  // [heads][kPackedHeadFloats]
+};
+
+// A transaction reserves this many bytes per layer for max_offers (<= 8),
+// not per live slot. Use channels = (2 * keys + heads) * kHeadDim.
+// A 16-byte-aligned caller-owned arena holds one region per GDN layer. Do
+// not reuse a region until its preceding transaction is settled on stream.
+std::size_t leap_gdn_verify_bytes(int max_offers, int heads, int channels);
+
+// Run conv4 + compact GDN for an entire layer. Anchors are committed in
+// place; offered rows produce normal outputs but only stage their update.
+// qkv, alpha and beta are mutable work arrays, as in leap_gdn_step_seqs.
+// The workspace must fit popcount(batch.offers) records; null when none.
+void leap_gdn_verify_layer(const VerifyBatch& batch, float* workspace,
+    const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
+    const float* dt, const float* a, const float* z, const float* o_norm,
+    float* out, int heads, int keys, float eps, void* stream, const Config& cfg);
+
+// Graph variant: batch resides in device memory. Its pointers, offer mask and
+// row offsets can change before replay; only the number of live slots is fixed.
+void leap_gdn_verify_layer_device(const VerifyBatch* batch, int slots, float* workspace,
+    const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
+    const float* dt, const float* a, const float* z, const float* o_norm,
+    float* out, int heads, int keys, float eps, void* stream, const Config& cfg);
+
+// Settle a layer using the same batch, workspace, stream and config as
+// verify_layer. A bit in kept (a subset of offers) publishes row two.
+// Reject/cancel/EOS after the anchor discard the staged row without touching
+// live state. Capture and reuse graphs only with matching masks/pointers.
+void leap_gdn_verify_keep(const VerifyBatch& batch, const float* workspace, unsigned kept,
+    int heads, int keys, void* stream, const Config& cfg);
+
 // Chunkwise WY prefill: FP32 through the full prompt block and a single
 // compact encode at the boundary. The FP32 primitive uses caller-owned
 // workspace and is capture-safe; the compact wrapper uses one shared buffer.

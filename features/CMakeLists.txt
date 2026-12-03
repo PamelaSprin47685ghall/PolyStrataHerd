@@ -17,6 +17,8 @@ add_subdirectory(resident-trim)
 # It declares no feature dependency; its OBJECT library materialises only once
 # its seam sources land, so a checkout without them still configures.
 add_subdirectory(leapquant-v3)
+add_subdirectory(batch-copy-draft)
+add_subdirectory(grouped-moe)
 
 if(STRATA_ENABLE_HIP AND TARGET strata-poly AND TARGET dobby_static)
     # Private executables share the root graph; only their explicit targets

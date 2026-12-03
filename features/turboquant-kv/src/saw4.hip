@@ -243,8 +243,13 @@ __global__ void encode_kernel(const float* input, uint8_t* codes, uint16_t* scal
                 lane);
 }
 
-__global__ void encode_rows_kernel(const float* input, RowCaches caches, int width,
+__device__ const RowCaches& row_caches(const RowCaches& caches) { return caches; }
+__device__ const RowCaches& row_caches(const RowCaches* caches) { return *caches; }
+
+template<class Caches>
+__global__ void encode_rows_kernel(const float* input, Caches source, int width,
                                    int rows, const long long* at) {
+    const auto& caches = row_caches(source);
     const int lane = threadIdx.x;
     const int groups = width / kSawGroupDim;
     const int64_t item = blockIdx.x;
@@ -435,6 +440,13 @@ void store_key_rows(const float* input, const RowCaches& caches, int width,
 void store_value_rows(const float* input, const RowCaches& caches, int width,
                       int rows, const long long* at, void* stream) {
     store_rows_impl(input, caches, width, rows, at, stream);
+}
+
+void store_rows_device(const float* input, const RowCaches* caches, int width,
+                       int rows, const long long* at, void* stream) {
+    hipLaunchKernelGGL(encode_rows_kernel, dim3(rows * (width / kSawGroupDim)), dim3(kSawGroupDim),
+                       0, reinterpret_cast<hipStream_t>(stream), input, caches, width, rows, at);
+    check_launch();
 }
 
 void rotate_query_h128(float* x, int width, int rows, void* stream) {

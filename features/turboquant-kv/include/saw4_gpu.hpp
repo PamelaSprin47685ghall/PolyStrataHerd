@@ -81,6 +81,10 @@ void store_key_rows(const float* input, const RowCaches& caches, int width,
 void store_value_rows(const float* input, const RowCaches& caches, int width,
                       int rows, const long long* at, void* stream);
 
+// The graph variant reads destination pointers at replay, not capture.
+void store_rows_device(const float* input, const RowCaches* caches, int width,
+                       int rows, const long long* at, void* stream);
+
 // Applies the forward 128-pt Rademacher WHT (T_fwd = (1/sqrt(128)) * D_s2 * H_128 * D_s1)
 // in place to rows consecutive rows of width floats (width > 0 and width % 128 == 0,
 // e.g. n_head * 256). Because T_fwd is orthogonal (T_fwd^T * T_fwd = I),

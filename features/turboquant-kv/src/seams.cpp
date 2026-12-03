@@ -36,6 +36,7 @@ using namespace strata::poly;
 using Block = Qwen35::Block;
 using Open = std::unique_ptr<Engine> (*)(const Options&);
 Open original_open = nullptr;
+thread_local bool opening_turbo = false;
 
 // Defined below with the HERD_TQ_KV accessors; declared here because the layout banner in
 // open_turbo() prints which cache form is live before the engine is opened.
@@ -59,6 +60,10 @@ std::unique_ptr<Engine> open_turbo(const Options& o) {
     const auto* arch = file.get("general.architecture");
     if (!arch || arch->s != "qwen35moe")
         throw std::runtime_error("turboquant-kv supports only the qwen35moe architecture");
+    struct OpenScope {
+        bool previous = std::exchange(opening_turbo, true);
+        ~OpenScope() { opening_turbo = previous; }
+    } opening;
     auto engine = original_open(o);
     if (!dynamic_cast<Qwen35*>(engine.get())) throw std::runtime_error("turboquant-kv: engine is not Qwen35");
     return engine;
@@ -195,8 +200,8 @@ size_t trim_kv_turbo(Engine* first, int64_t end) {
 // HachiWare: structural KV compression on the decode path, opt-in through HERD_HACHI.
 // One LayerState + rolling prompt-end obs_q buffer per (engine, bound sequence,
 // Full-Attention layer), keyed like BFLA and guarded by g_slot_lock.
-// LayerState::reset() and HachiLayerObs::clear_meta() preserve device pointers for
-// HIP Graph safety (never call cudaFree on reset).
+// Solo resets preserve device pointers. Batched resets retire graph identities
+// before releasing immutable banks, which may still be shared with another slot.
 const herd::hachi::Config& hachi_cfg() {
     static const herd::hachi::Config c = herd::hachi::parse_config_from_env();
     return c;
@@ -212,10 +217,36 @@ struct HachiLayerObs {
     herd::hachi::SealRetry seal_retry;
     void clear_meta() noexcept { count = 0; end_pos = 0; start_pos = 0; saw_multiaxis = false; }
 };
+struct BatchAttnLayer {
+    herd::saw4::RowCaches k, v;
+    herd::turbo3::Turbo3SeqsRow dense[8];
+    herd::hachi::SkinnyCohort compact;
+};
+struct BatchAttnLaunch {
+    int plan_index;
+    int dense_splits, dense_width;
+    bool tiled;
+    herd::hachi::SkinnyLaunch compact;
+};
+struct BatchAttnGraph {
+    BatchAttnLayer* host = nullptr;
+    BatchAttnLayer* device = nullptr;
+    std::vector<BatchAttnLaunch> launch;
+    int slots = 0;
+};
+thread_local const BatchAttnGraph* batch_attn_graph = nullptr;
+
 struct HachiSlotSet {
-    std::vector<herd::hachi::LayerState> layers;
+    // Shared only after publication. A batch copy carries this immutable
+    // prefix together with the live VMM topology; the destination writes its
+    // own tail. Single-sequence mode can rewind its private exact recent bank.
+    std::vector<std::shared_ptr<herd::hachi::LayerState>> layers;
     std::vector<HachiLayerObs> obs;
     bool sealed_recordings_stale = false;
+    int graph_epoch = 0;
+    float* overflow_score = nullptr; // engine allocation, tracked by slot 0
+    size_t overflow_floats = 0;
+    BatchAttnGraph batch_graph; // only the service-sequence entry owns a plan
 };
 
 bool value_q8(const Qwen35*, const Block&);
@@ -263,10 +294,11 @@ float* hachi_layer_obs_buf(HachiLayerObs& ho, size_t need_floats) {
     }
     return ho.d_obs_q;
 }
-void hachi_reset_slot(HachiSlotSet& set) {
-    for (auto& hs : set.layers) {
-        set.sealed_recordings_stale |= hs.sealed;
-        hs.reset();
+void hachi_reset_slot(HachiSlotSet& set, bool batched) {
+    for (auto& hs : set.layers) if (hs && hs->sealed) {
+        set.sealed_recordings_stale = true;
+        if (batched) hs.reset();
+        else hs->reset();
     }
     for (auto& ho : set.obs) {
         ho.clear_meta();
@@ -277,7 +309,7 @@ void hachi_reset_slot(HachiSlotSet& set) {
 
 // L2 HIP VMM sparse KV planes, active ONLY when HERD_HACHI=1 and device VMM is supported.
 // Keeps exact linear VA `base + row * row_bytes` while letting HachiWare physically unmap
-// sealed mid-range chunks (64 KiB granularity on RX 6800) and return real VRAM to the driver.
+// sealed mid-range chunks (2 MiB recommended BOs on RX 6800) and return VRAM to the driver.
 bool vmm_active() {
     if (!hachi_cfg().enabled) return false;
     static const bool supported = [] {
@@ -292,7 +324,22 @@ bool vmm_active() {
 }
 
 bool vmm_engine_enabled(const Engine* e) {
-    return vmm_active() && e->opt_.batch == 0;
+    return (e->opt_.batch == 0 || is_saw4()) && vmm_active();
+}
+
+using Cover = void (*)(Engine*, int64_t);
+Cover original_cover = nullptr;
+
+void cover_turbo(Engine* e, int64_t end) {
+    // Native load() maps every reserved KV byte if it fits after expert fill.
+    // On the sparse path that estimate includes only scales: codes are not
+    // in Engine::kv_, and grow and reclaim independently. Mapping scales for
+    // untouched rows commits thousands of tiny ROCm BOs and spends the
+    // headroom the code pages will need. Keep native initial cover(1) and
+    // all actual request growth; skip only the speculative full-context cover.
+    if (opening_turbo && end == e->opt_.max_context && end > e->kv_rows_ &&
+        e->kv_rows_ > 0 && !e->kv_.empty() && vmm_engine_enabled(e)) return;
+    original_cover(e, end);
 }
 
 struct VmmLayerPlanes {
@@ -417,7 +464,7 @@ void release_engine_bfla_hachi(const Engine* e) {
                 }
             }
         }
-        if (hachi_cfg().enabled) {
+        {
             auto& table = hachi_table();
             for (auto it = table.begin(); it != table.end(); ) {
                 if (it->first.engine == e) {
@@ -467,10 +514,11 @@ herd::hachi::RoPEParams sealed_rope(const herd::hachi::LayerState& hs) {
     return {hs.rope_n_rot, hs.rope_theta_scale};
 }
 
+void advance_hachi_epoch(Qwen35* e);
 void hachi_rewind(Qwen35* e, Block& b, size_t il, int64_t pos, bool dense_prefill) {
     auto* set = hachi_find(e);
     if (!set || il >= set->layers.size()) return;
-    auto& hs = set->layers[il];
+    auto& bank = set->layers[il];
     auto& obs = set->obs[il];
     if (pos == 0) obs.clear_meta();
     if (pos == 0 || dense_prefill) obs.seal_retry = {};
@@ -479,7 +527,20 @@ void hachi_rewind(Qwen35* e, Block& b, size_t il, int64_t pos, bool dense_prefil
         obs.clear_meta();
         obs.saw_multiaxis = multiaxis;
     }
-    if (!hs.sealed || pos < 0 || (!dense_prefill && pos >= hs.seal_end)) return;
+    if (!bank || !bank->sealed || pos < 0) return;
+    auto& hs = *bank;
+    if (e->opt_.batch != 0) {
+        if (pos >= hs.seal_end) return;
+        if (pos != 0)
+            throw std::runtime_error("herd-hachi: cannot overwrite immutable batched compact history");
+        ck(cudaStreamSynchronize(cs(e->st_)), "Hachi compact history reset");
+        set->sealed_recordings_stale = true;
+        advance_hachi_epoch(e);
+        bank.reset();
+        obs.punched = false;
+        return;
+    }
+    if (!dense_prefill && pos >= hs.seal_end) return;
     const int64_t recent_start = hs.sink + hs.mid_len;
     if (pos > 0 && !dense_prefill && pos >= recent_start) {
         // Keep the recorded split geometry; update the compact/live boundary
@@ -512,7 +573,11 @@ int head_key_turbo(const Qwen35* ce, int il, int n) {
     const int orig = original_head_key(ce, il, n);
     auto* e = const_cast<Qwen35*>(ce);
     auto& b = e->blocks_[size_t(il)];
-    if (b.gdn || e->opt_.batch != 0) return orig;
+    if (b.gdn || (e->opt_.batch != 0 && !is_saw4())) return orig;
+    if (e->opt_.batch != 0 && e->in_step_) {
+        const auto* home = hachi_find(e, 0);
+        return orig + 32 * home->graph_epoch;
+    }
     if (e->recording_ && !e->direct_) {
         std::fprintf(stderr, "[herd-hachi] fatal: head_key called during graph capture\n");
         std::abort();
@@ -524,8 +589,12 @@ int head_key_turbo(const Qwen35* ce, int il, int n) {
     }
     hachi_rewind(e, b, size_t(il), pos, n >= kStageRows);
     auto* set = hachi_find(e);
-    const bool sealed = set && set->layers[size_t(il)].sealed;
-    const bool pending = !sealed && set && n < kStageRows && e->kv_ring() == 0 &&
+    const bool sealed = set && set->layers[size_t(il)] && set->layers[size_t(il)]->sealed;
+    if (set && e->opt_.batch != 0 && e->opt_.graphs && set->sealed_recordings_stale) {
+        e->drop_recordings();
+        set->sealed_recordings_stale = false;
+    }
+    const bool pending = e->opt_.batch == 0 && !sealed && set && n < kStageRows && e->kv_ring() == 0 &&
         !value_q8(e, b) && e->n_kv_ == 2 && pos + n >= hachi_cfg().min_seal_keys &&
         set->obs[size_t(il)].seal_retry.ready(pos + n);
     if (orig < 0 || orig > (INT_MAX - 2) / 3) {
@@ -545,8 +614,8 @@ int head_key_turbo(const Qwen35* ce, int il, int n) {
     auto& lp = vset->layers[size_t(il)];
     const int64_t end = pos + n;
     const int64_t max_ctx = e->opt_.max_context;
-    const size_t check_end = size_t(end + std::min<int64_t>(512, max_ctx - end));
-    const size_t map_end = size_t(end + std::min<int64_t>(4096, max_ctx - end));
+    const size_t check_end = size_t(end + (e->opt_.batch ? 0 : std::min<int64_t>(512, max_ctx - end)));
+    const size_t map_end = size_t(end + (e->opt_.batch ? 0 : std::min<int64_t>(4096, max_ctx - end)));
     const auto needs_map = [&](const herd::vmm::VmmKvPlane& p) {
         return p.valid() && p.mapped_end_row_from(size_t(pos)) < check_end;
     };
@@ -556,6 +625,13 @@ int head_key_turbo(const Qwen35* ce, int il, int n) {
     }
     return key;
 }
+
+struct BatchKv {
+    int8_t* k;
+    uint16_t* ks;
+    uint8_t* v;
+    uint16_t* vs;
+};
 
 void* vmm_seq_plane_ptr(Qwen35* e, int seq, size_t layer_idx, int kind, void* fallback) {
     if (!vmm_engine_enabled(e)) return fallback ? e->seq_buf(seq, fallback) : nullptr;
@@ -573,6 +649,13 @@ void* vmm_seq_plane_ptr(Qwen35* e, int seq, size_t layer_idx, int kind, void* fa
         default: return nullptr;
     }
 }
+BatchKv batch_kv(Qwen35* e, int slot, size_t il, const Block& b) {
+    return {static_cast<int8_t*>(vmm_seq_plane_ptr(e, slot, il, 0, b.k_codes)),
+            static_cast<uint16_t*>(vmm_seq_plane_ptr(e, slot, il, 1, b.k_scales)),
+            static_cast<uint8_t*>(vmm_seq_plane_ptr(e, slot, il, 2, b.v_codes)),
+            static_cast<uint16_t*>(vmm_seq_plane_ptr(e, slot, il, 3, b.v_scales))};
+}
+
 // Reset all slot entries for an Engine* on fresh open (defeats Engine* address reuse).
 void reset_engine_slots(const Engine* e) {
     if (vmm_active()) vmm_release_engine(e);
@@ -587,7 +670,7 @@ void reset_engine_slots(const Engine* e) {
     }
     if (hachi_cfg().enabled) {
         for (auto& kv : hachi_table()) {
-            if (kv.first.engine == e && kv.second) hachi_reset_slot(*kv.second);
+            if (kv.first.engine == e && kv.second) hachi_reset_slot(*kv.second, e->opt_.batch != 0);
         }
     }
 }
@@ -598,13 +681,28 @@ herd::turbo3::KvCodec eff_codec() {
                        : herd::turbo3::KvCodec::kTurbo3V;
 }
 std::atomic<std::uint64_t> g_hachi_hits{0};
-std::atomic<bool> g_batched_notice_printed{false};
+// Position-only native head keys are used while Engine::step builds cohort
+// graph keys. A fresh epoch on any publication/topology change makes all
+// previous capture descriptors unreachable, including whole-step captures.
+void advance_hachi_epoch(Qwen35* e) {
+    auto& epoch = hachi_find(e, 0)->graph_epoch;
+    if (epoch >= (INT_MAX - 32) / 32) std::abort();
+    ++epoch;
+}
 
 // Qwen35 destructor seam for BFLA/Hachi releases all L2 VMM
 // handles/VA reservations and per-engine BFLA/Hachi GPU buffers BEFORE ~Engine() tears
 // down the stream, ensuring zero process-lifetime VRAM leaks.
 void* original_qwen35_dtor = nullptr;
 void qwen35_dtor_turbo(Qwen35* e) {
+    if (e->opt_.batch != 0 && hachi_cfg().enabled && e->st_) {
+        ck(cudaStreamSynchronize(cs(e->st_)), "Hachi batch teardown");
+        // HIP executables can retain allocations mapped by these nodes. Retire
+        // them before releasing their slot banks/VA, not at the end of ~Engine.
+        for (void* graph : e->graphs_)
+            ck(cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(graph)), "Hachi batch graph teardown");
+        e->graphs_.clear();
+    }
     vmm_release_engine(e);
     release_engine_bfla_hachi(e);
     for (auto& b : e->blocks_) {
@@ -622,8 +720,15 @@ void qwen35_dtor_turbo(Qwen35* e) {
 using Reset = void (*)(Engine*);
 Reset original_reset = nullptr;
 void reset_turbo(Engine* base) {
-    original_reset(base);
     auto* e = dynamic_cast<Qwen35*>(base);
+    if (e && e->opt_.batch != 0 && is_saw4() && hachi_cfg().enabled) {
+        if (auto* set = hachi_find(e); set && std::any_of(set->layers.begin(), set->layers.end(),
+                [](const auto& bank) { return bank && bank->sealed; })) {
+            ck(cudaStreamSynchronize(cs(e->st_)), "Hachi reset compact readers");
+            advance_hachi_epoch(e);
+        }
+    }
+    original_reset(base);
     if (!e) return;
     if (bfla_cfg().enabled) {
         if (auto* set = bfla_find(e)) {
@@ -632,7 +737,7 @@ void reset_turbo(Engine* base) {
         }
     }
     if (hachi_cfg().enabled) {
-        if (auto* set = hachi_find(e)) hachi_reset_slot(*set);
+        if (auto* set = hachi_find(e)) hachi_reset_slot(*set, e->opt_.batch != 0);
     }
 }
 
@@ -643,40 +748,56 @@ void reset_turbo(Engine* base) {
 void* original_copy_seq = nullptr;
 void copy_seq_turbo(Engine* base, int from, int to) {
     const auto copy = reinterpret_cast<void (*)(Engine*, int, int)>(original_copy_seq);
-    if (from == to) { copy(base, from, to); return; }
-    if (vmm_engine_enabled(base) && from >= 0 && to >= 0 &&
-        from < base->sequences() && to < base->sequences()) {
-        auto* src = vmm_find(base, from);
-        auto* dst = vmm_find(base, to);
-        if (!src || !dst) {
-            std::fprintf(stderr, "turboquant-kv: cannot copy missing VMM sequence\n");
-            std::abort();
-        }
-        const int64_t source_pos = (from == base->bound_) ? base->pos_ : base->seqs_[size_t(from)].pos;
-        for (const auto& layer : src->layers) {
-            if (source_pos > 0 && ((layer.k_codes.valid() && layer.k_codes.has_hole_before(size_t(source_pos))) ||
-                (layer.v_codes.valid() && layer.v_codes.has_hole_before(size_t(source_pos))))) {
-                std::fprintf(stderr, "turboquant-kv: cannot copy a punched VMM sequence\n");
-                std::abort();
-            }
-        }
+    auto* e = dynamic_cast<Qwen35*>(base);
+    if (!e || from == to || from < 0 || to < 0 || from >= base->sequences() || to >= base->sequences()) {
+        copy(base, from, to);
+        return;
+    }
+    const bool batched = e->opt_.batch != 0 && is_saw4() && hachi_cfg().enabled;
+    auto* hsrc = batched ? hachi_find(e, from) : nullptr;
+    auto* hdst = hachi_cfg().enabled ? hachi_find(e, to) : nullptr;
+    const size_t pos = size_t(from == base->bound_ ? base->pos_ : base->seqs_[size_t(from)].pos);
+    const bool vmm = vmm_engine_enabled(base);
+    auto* src = vmm ? vmm_find(base, from) : nullptr;
+    auto* dst = vmm ? vmm_find(base, to) : nullptr;
+    if (vmm && (!src || !dst)) throw std::logic_error("turboquant-kv: cannot copy missing VMM sequence");
+    if (src) for (size_t il = 0; il < src->layers.size(); ++il) {
+        const auto& layer = src->layers[il];
+        if (!layer.k_codes.valid() || layer.is_range_mapped(0, pos)) continue;
+        const auto* bank = hsrc ? hsrc->layers[il].get() : nullptr;
+        if (!bank || !herd::hachi::can_safely_punch(*bank, e->n_kv_) || pos < size_t(bank->seal_end) ||
+            !layer.is_range_mapped(size_t(bank->seal_end), pos))
+            throw std::logic_error("turboquant-kv: source has KV holes outside its compact prefix");
     }
     copy(base, from, to);
-    if (vmm_engine_enabled(base)) {
-        const int64_t copied_pos = (to == base->bound_) ? base->pos_ : base->seqs_[size_t(to)].pos;
-        if (copied_pos > 0) {
-            auto* src_set = vmm_find(base, from);
-            auto* dst_set = vmm_find(base, to);
-            if (src_set && dst_set) {
-                const size_t nlayers = std::min(src_set->layers.size(), dst_set->layers.size());
-                for (size_t il = 0; il < nlayers; ++il) {
-                    if (!dst_set->layers[il].copy_mapped_from(src_set->layers[il],
-                                                              size_t(copied_pos), base->st_)) {
-                        std::fprintf(stderr, "turboquant-kv: copy_seq VMM copy failed\n");
-                        std::abort();
-                    }
+    if (src) {
+        for (size_t il = 0; il < src->layers.size(); ++il)
+            if (!dst->layers[il].copy_mapped_from(src->layers[il], pos, base->st_)) {
+                std::fprintf(stderr, "turboquant-kv: copy_seq VMM copy failed\n");
+                std::abort(); // upstream state has already been published
+            }
+        ck(cudaStreamSynchronize(cs(base->st_)), "turboquant-kv copy_seq VMM sync");
+    }
+    if (hdst) {
+        const bool changed = batched && hdst->layers != hsrc->layers;
+        if (changed) advance_hachi_epoch(e);
+        hachi_reset_slot(*hdst, batched);
+        if (batched && pos) {
+            hdst->layers = hsrc->layers;
+            hdst->sealed_recordings_stale |= changed;
+            for (size_t il = 0; il < hdst->obs.size(); ++il) {
+                const auto& in = hsrc->obs[il];
+                auto& out = hdst->obs[il];
+                out.saw_multiaxis = in.saw_multiaxis;
+                out.punched = in.punched;
+                if (!hdst->layers[il] && in.count > 0 && in.end_pos <= int64_t(pos)) {
+                    const size_t cells = size_t(in.count) * e->n_head_ * e->head_dim_;
+                    ck(cudaMemcpyAsync(hachi_layer_obs_buf(out, cells), in.d_obs_q, cells * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, cs(e->st_)), "Hachi copy observations");
+                    out.count = in.count;
+                    out.start_pos = in.start_pos;
+                    out.end_pos = in.end_pos;
                 }
-                ck(cudaStreamSynchronize(cs(base->st_)), "turboquant-kv copy_seq VMM sync");
             }
         }
     }
@@ -688,11 +809,6 @@ void copy_seq_turbo(Engine* base, int from, int to) {
             it->second->prompt.reset();
             for (auto& idx : it->second->layers) idx.reset();
         }
-    }
-    if (hachi_cfg().enabled) {
-        auto& table = hachi_table();
-        auto it = table.find(BflaSlotKey{base, to});
-        if (it != table.end()) hachi_reset_slot(*it->second);
     }
 }
 
@@ -817,6 +933,20 @@ void alloc_caches(Qwen35* e) {
     if (bfla_cfg().enabled) bfla_begin(e);
     if (hachi_cfg().enabled) hachi_begin(e);
     if (e->axes_) return;
+    // With a 512K reservation, 16 skinny rows at 256 splits need 512 KiB
+    // beyond the 64 MiB score arena. Spill complete head records into a
+    // disjoint slice so the cohort fits without changing the split tree.
+    if (is_saw4() && e->opt_.batch >= 8 && e->n_head_ == 16 && e->n_kv_ == 2) {
+        const size_t slice = size_t(2) * e->n_head_ * herd::turbo3::saw_record_floats(int(e->opt_.max_context));
+        const size_t arena = size_t(e->chunk_) * e->n_head_ * size_t(e->opt_.max_context);
+        if (8 * slice > arena && 7 * slice <= arena) {
+            const size_t per = slice / e->n_head_;
+            auto& home = hachi_begin(e, 0);
+            home.overflow_floats = (8 * slice - arena + per - 1) / per * per;
+            home.overflow_score = static_cast<float*>(e->dmalloc(home.overflow_floats * sizeof(float),
+                                                                "batched SAW split records"));
+        }
+    }
     e->axes_ = static_cast<int32_t*>(e->dmalloc(size_t(e->rows_) * 3 * sizeof(int32_t), "a call's rotary positions"));
     e->h_axes_.resize(size_t(e->rows_) * 3);
 }
@@ -932,7 +1062,7 @@ void attn_store(Qwen35* e, Block& b, int64_t pos, int n, bool prefill) {
     if (vmm_engine_enabled(e) && !at && pos >= 0 && n > 0) {
         const size_t layer_idx = size_t(&b - e->blocks_.data());
         // Eager stores map every destination row before writing it.
-        const size_t extra = e->opt_.graphs ? size_t(2048) : size_t(0);
+        const size_t extra = e->opt_.graphs && !e->opt_.batch ? size_t(2048) : size_t(0);
         const size_t end_map = std::min(size_t(e->opt_.max_context), size_t(pos + n) + extra);
         if (pos == 0) {
             auto* set = vmm_find(e, e->bound());
@@ -975,6 +1105,8 @@ static bool validate_saw_rows(const void* codes, size_t codes_bytes,
 // for them.  One function so the pre-scan and the assignment cannot disagree.
 static size_t row_floats(const Qwen35* e, int m, int keys) {
     const size_t heads = size_t(e->n_head_);
+    if (is_saw4() && e->n_head_ == e->n_kv_ * 8)
+        return size_t(m) * heads * herd::turbo3::saw_record_floats(keys);
     const size_t records = size_t(m) * heads * size_t(herd::turbo3::split_record_floats(keys));
     if (keys > 4096) return records;
     int splits = (keys + 127) / 128;
@@ -990,34 +1122,38 @@ static size_t row_floats(const Qwen35* e, int m, int keys) {
 // in one launch (turbo3::attend_seqs_turbo3), as the engine does with attend_seqs().
 void attn_rows(Qwen35* e, Block& b, int il, int n) {
     const long long* at = e->at_;
-    // Batched decode does not apply Hachi seals or sparse attention.
-    if (hachi_cfg().enabled) {
-        if (bfla_trace() && !g_batched_notice_printed.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr,
-                "[herd] turboquant-kv: attn_rows (--batch > 0) uses dense batched attention; "
-                "resetting stale Hachi slot state for written sequences\n");
-        }
-        const size_t layer_idx = size_t(il);
-        for (int i = 0; i < n; ++i) {
-            const int seq = e->rows_of_[i].seq;
-            const int64_t rpos = e->rows_of_[i].pos;
-            if (auto* set = hachi_find(e, seq)) {
-                auto& hs = set->layers[layer_idx];
-                if (at || rpos == 0 || (hs.sealed && rpos < hs.seal_end)) hs.reset();
-                set->obs[layer_idx].clear_meta();
-                set->obs[layer_idx].seal_retry = {};
-            }
-        }
-    }
+    const bool batch_hachi = hachi_cfg().enabled && is_saw4() && e->opt_.batch != 0;
     e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
     e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
     const size_t kv = size_t(e->n_kv_) * e->head_dim_, hq = size_t(e->n_head_) * e->head_dim_;
     const float scale = 1.f / std::sqrt(float(e->head_dim_));
+    if (batch_attn_graph) {
+        const auto& graph = *batch_attn_graph;
+        const auto& shape = graph.launch[il];
+        const auto* plan = graph.device + shape.plan_index;
+        head_norm_rope_rows(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
+                            e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+        head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
+                            e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+        herd::saw4::store_rows_device(e->k_, &plan->k, int(kv), n, at, e->st_);
+        herd::saw4::store_rows_device(e->v_, &plan->v, int(kv), n, at, e->st_);
+        herd::saw4::rotate_query_h128(e->q_, int(hq), n, e->st_);
+        if (shape.dense_splits)
+            herd::turbo3::attend_saw4_device(plan->dense, graph.slots, shape.dense_width,
+                                            shape.dense_splits, shape.tiled, e->n_kv_, scale, e->st_);
+        if (shape.compact.splits[0] || shape.compact.splits[1] || shape.compact.splits[2])
+            herd::hachi::decode_slots_device(&plan->compact, n, shape.compact, scale, e->st_);
+        mul_sigmoid(e->att_, e->qg_ + e->head_dim_, e->head_dim_, n * e->n_head_, 2 * e->head_dim_, false, e->st_);
+        e->lin(b.wo, e->att_, e->ao_, n);
+        return;
+    }
     const bool q8 = value_q8(e, b);
     // The batched path needs one private split-record block a sequence; when the
     // scratch cannot hold them the per-sequence loop below still runs, only slower.
     const size_t score_floats = size_t(e->chunk_) * size_t(e->n_head_) * size_t(e->opt_.max_context);
-    size_t score_need = 0;
+    size_t score_need = 0, max_slice = 0;
+    int overflow_row = -1;
+    const herd::hachi::LayerState* seals[RowCaches::kMax]{};
     for (int i = 0, m; i < n; i += m) {
         const auto& r = e->rows_of_[i];
         m = i + 1 < n && e->rows_of_[i + 1].seq == r.seq ? 2 : 1;
@@ -1028,11 +1164,24 @@ void attn_rows(Qwen35* e, Block& b, int il, int n) {
         // A token owns its own split records, so a step of m rows needs m of them.
         // The short-context fast path also stages two score planes, so the row is
         // sized for whichever of the two is larger and a path switch needs no copy.
-        score_need += row_floats(e, m, sized);
+        const auto* set = batch_hachi ? hachi_find(e, r.seq) : nullptr;
+        const auto* bank = set ? set->layers[size_t(il)].get() : nullptr;
+        if (bank && bank->sealed) {
+            if (n <= RowCaches::kMax) seals[i] = bank;
+        } else {
+            const size_t cells = row_floats(e, m, sized);
+            score_need += cells;
+            if (cells > max_slice) { max_slice = cells; overflow_row = i; }
+        }
     }
     // Every resident layout batches here: each row's caches live in its own sequence buffer,
     // and the SAW-K4V4 row below carries its separate V scale plane and codec.
-    if (!q8 && at && n <= RowCaches::kMax && score_need <= score_floats) {
+    const auto* home = is_saw4() && score_need > score_floats ? hachi_find(e, 0) : nullptr;
+    const size_t row_stride = max_slice / size_t(e->n_head_);
+    const size_t tail_heads = home && row_stride ? (score_need - score_floats + row_stride - 1) / row_stride : 0;
+    const bool overflow = home && home->overflow_score && tail_heads <= size_t(e->n_head_) &&
+                          tail_heads * row_stride <= home->overflow_floats;
+    if (!q8 && at && n <= RowCaches::kMax && (score_need <= score_floats || overflow)) {
         head_norm_rope_rows(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
                             e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
         head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
@@ -1046,9 +1195,7 @@ void attn_rows(Qwen35* e, Block& b, int il, int n) {
             for (int r = 0; r < n; ++r) {
                 const int64_t rpos = e->rows_of_[r].pos;
                 if (rpos >= 0) {
-                    const size_t extra = e->opt_.graphs ? size_t(512) : size_t(0);
-                    const size_t end_map = std::min(size_t(e->opt_.max_context), size_t(rpos + 2) + extra);
-                    vmm_ensure_layer_mapped(e, e->rows_of_[r].seq, layer_idx, size_t(rpos), end_map, e->st_);
+                    vmm_ensure_layer_mapped(e, e->rows_of_[r].seq, layer_idx, size_t(rpos), size_t(rpos + 1), e->st_);
                 }
             }
         }
@@ -1085,7 +1232,9 @@ void attn_rows(Qwen35* e, Block& b, int il, int n) {
             store_q8_rows(e->k_, keys, (int)kv, at, n, e->st_);
             herd::turbo3::store_rows(e->v_, vals, (int)kv, n, at, e->st_);
         }
-        herd::turbo3::Turbo3Seqs seqs;
+        herd::turbo3::Turbo3Seqs seqs{};
+        herd::hachi::DecodeSlot compact[RowCaches::kMax];
+        int compact_count = 0;
         float* score_at = e->score_;
         for (int i = 0, m; i < n; i += m) {
             const auto& r = e->rows_of_[i];
@@ -1094,7 +1243,8 @@ void attn_rows(Qwen35* e, Block& b, int il, int n) {
             e->pos_ = r.pos;
             const int sized = e->room(m);
             e->pos_ = keep;
-            auto& row = seqs.row[seqs.n++];
+            auto& row = seals[i] ? compact[compact_count].rows : seqs.row[seqs.n++];
+            row = {};
             row.q = e->q_ + i * hq;
             row.out = e->att_ + i * hq;
             if (is_turbo4()) {
@@ -1113,14 +1263,50 @@ void attn_rows(Qwen35* e, Block& b, int il, int n) {
             row.v_blocks = static_cast<const uint8_t*>(is_saw4() ? svc.codes[i] : vals.blocks[i]);
             row.at = at + 2 * i;
             row.keys = sized;
+            if (is_saw4() && m == 2) {
+                e->pos_ = r.pos;
+                row.keys = e->room(1);
+                e->pos_ = keep;
+                row.second_room = sized;
+            }
             row.tokens = m;
-            const size_t floats = row_floats(e, m, sized);
-            row.score = score_at;
-            row.wt = nullptr;
-            row.score_stride = int(floats / size_t(e->n_head_));
-            score_at += floats;
+            if (seals[i]) {
+                compact[compact_count++].seal = seals[i];
+                if (bfla_trace()) {
+                    const auto hits = g_hachi_hits.fetch_add(1, std::memory_order_relaxed);
+                    if (hits < 80 || hits % 1000 == 0)
+                        std::fprintf(stderr, "[herd-hachi] batched hit slot=%d layer=%d pos=%lld rows=%d\n",
+                                     r.seq, il, static_cast<long long>(r.pos), m);
+                }
+            } else {
+                if (vmm_engine_enabled(e) && !vmm_find(e, r.seq)->layers[layer_idx].is_range_mapped(0, size_t(r.pos + m)))
+                    throw std::logic_error("turboquant-kv: dense batch cannot read unmapped KV");
+                const size_t floats = row_floats(e, m, sized);
+                row.score_stride = int(floats / size_t(e->n_head_));
+                row.score = score_at;
+                if (overflow && i == overflow_row) {
+                    row.score_tail = home->overflow_score;
+                    row.tail_heads = int(tail_heads);
+                }
+                score_at += floats - size_t(row.tail_heads) * row.score_stride;
+            }
         }
-        herd::turbo3::attend_seqs_turbo3(seqs, e->head_dim_, e->n_head_, e->n_kv_, scale, e->st_);
+        if (seqs.n) herd::turbo3::attend_seqs_turbo3(seqs, e->head_dim_, e->n_head_, e->n_kv_, scale, e->st_);
+        if (compact_count && (e->n_head_ != 16 || e->n_kv_ != 2 ||
+                             !herd::hachi::decode_slots(compact, compact_count, e->score_, score_floats, scale, e->st_))) {
+            // Other legal seal ranks or unusually large cohorts still use the
+            // published bank, never the dense path across its former prefix.
+            for (int k = 0; k < compact_count; ++k) {
+                const auto& row = compact[k].rows;
+                for (int t = 0; t < row.tokens; ++t) {
+                    const int room = t && row.second_room ? row.second_room : row.keys;
+                    if (!herd::hachi::decode_layer(*compact[k].seal, row.q + t * hq, row.k_codes, row.k_scales,
+                            row.v_blocks, row.v_scales, row.out + t * hq, e->head_dim_, e->n_head_, e->n_kv_,
+                            0, 1, false, scale, row.at + 2 * t, room, row.codec, e->st_))
+                        throw std::logic_error("herd-hachi: failed to decode published batch seal");
+                }
+            }
+        }
         mul_sigmoid(e->att_, e->qg_ + e->head_dim_, e->head_dim_, n * e->n_head_, 2 * e->head_dim_, false, e->st_);
         e->lin(b.wo, e->att_, e->ao_, n);
         return;
@@ -1164,13 +1350,33 @@ void attn_rows(Qwen35* e, Block& b, int il, int n) {
         const int64_t keep = e->pos_;
         e->pos_ = r.pos;
         const int room = e->room(m);
+        const int first_room = e->room(1);
         e->pos_ = keep;
-        herd::turbo3::attend_split_k_decode(e->q_ + i * hq, kc, ks, static_cast<const uint8_t*>(vc),
-                                            e->att_ + i * hq, e->head_dim_, e->n_head_, e->n_kv_, r.pos, m, false,
-                                            scale, e->st_, q8, e->score_, 0, e->opt_.max_context, ai, room,
-                                            is_turbo4(), vs,
-                                            is_saw4() ? herd::turbo3::KvCodec::kSaw4K4V
-                                                      : herd::turbo3::KvCodec::kTurbo3V);
+        const auto* set = batch_hachi ? hachi_find(e, r.seq) : nullptr;
+        const auto* bank = set ? set->layers[layer_idx].get() : nullptr;
+        if (bank && bank->sealed) {
+            for (int t = 0; t < m; ++t) {
+                if (!herd::hachi::decode_layer(*bank, e->q_ + (i + t) * hq, kc, ks,
+                        static_cast<const uint8_t*>(vc), vs, e->att_ + (i + t) * hq,
+                        e->head_dim_, e->n_head_, e->n_kv_, r.pos + t, 1, false, scale,
+                        ai ? ai + 2 * t : nullptr, t ? room : first_room, eff_codec(), e->st_))
+                    throw std::logic_error("herd-hachi: failed to decode published batch seal");
+            }
+            continue;
+        }
+        if (vmm_engine_enabled(e) && !vmm_find(e, r.seq)->layers[layer_idx].is_range_mapped(0, size_t(r.pos + m)))
+            throw std::logic_error("turboquant-kv: dense batch cannot read unmapped KV");
+        if (is_saw4()) {
+            for (int t = 0; t < m; ++t)
+                herd::turbo3::attend_split_k_decode(e->q_ + (i + t) * hq, kc, ks, static_cast<const uint8_t*>(vc),
+                    e->att_ + (i + t) * hq, e->head_dim_, e->n_head_, e->n_kv_, r.pos + t, 1, false,
+                    scale, e->st_, false, e->score_, 0, e->opt_.max_context, ai ? ai + 2 * t : nullptr,
+                    t ? room : first_room, false, vs, eff_codec());
+        } else {
+            herd::turbo3::attend_split_k_decode(e->q_ + i * hq, kc, ks, static_cast<const uint8_t*>(vc),
+                e->att_ + i * hq, e->head_dim_, e->n_head_, e->n_kv_, r.pos, m, false,
+                scale, e->st_, q8, e->score_, 0, e->opt_.max_context, ai, room, is_turbo4(), vs, eff_codec());
+        }
     }
     mul_sigmoid(e->att_, e->qg_ + e->head_dim_, e->head_dim_, n * e->n_head_, 2 * e->head_dim_, false, e->st_);
     e->lin(b.wo, e->att_, e->ao_, n);
@@ -1185,7 +1391,7 @@ void hachi_record_prefill_obs(Qwen35* e, Block& b, size_t layer_idx, int64_t pos
         return;
     auto* set = hachi_find(e);
     if (!set || layer_idx >= set->layers.size() || layer_idx >= set->obs.size()) return;
-    if (set->layers[layer_idx].sealed) return;
+    if (set->layers[layer_idx] && set->layers[layer_idx]->sealed) return;
     const int obs_n = std::min(n, 16);
     const size_t hq = size_t(e->n_head_) * size_t(e->head_dim_);
     const size_t need = size_t(obs_n) * hq;
@@ -1210,11 +1416,11 @@ void hachi_record_prefill_obs(Qwen35* e, Block& b, size_t layer_idx, int64_t pos
 // capture itself forbids sealing and VMM operations.
 void hachi_try_seal_decode(Qwen35* e, Block& b, size_t layer_idx, int64_t pos, int n, float scale) {
     const bool in_capture = e->recording_ && !e->direct_;
-    if (!hachi_cfg().enabled || in_capture || e->kv_ring() != 0 || value_q8(e, b)) return;
+    if (!hachi_cfg().enabled || e->opt_.batch != 0 || in_capture || e->kv_ring() != 0 || value_q8(e, b)) return;
     auto* set = hachi_find(e);
     if (!set || layer_idx >= set->layers.size()) return;
-    auto& hs = set->layers[layer_idx];
-    if (hs.sealed) return;
+    auto& bank = set->layers[layer_idx];
+    if (bank && bank->sealed) return;
     const int64_t seal_end = pos + n;
     auto& ho = set->obs[layer_idx];
     if (seal_end < hachi_cfg().min_seal_keys || !ho.seal_retry.ready(seal_end)) return;
@@ -1224,6 +1430,8 @@ void hachi_try_seal_decode(Qwen35* e, Block& b, size_t layer_idx, int64_t pos, i
         e->drop_recordings();
         set->sealed_recordings_stale = false;
     }
+    if (!bank) bank = std::make_shared<herd::hachi::LayerState>();
+    auto& hs = *bank;
     const bool use_cached = ho.count > 0 && ho.end_pos == pos;
     const float* obs_q_rot = use_cached ? ho.d_obs_q : (n > 0 ? e->q_ : nullptr);
     const int obs_n = use_cached ? ho.count : std::min(n, 16);
@@ -1286,6 +1494,131 @@ void hachi_try_seal_decode(Qwen35* e, Block& b, size_t layer_idx, int64_t pos, i
     }
 }
 
+void prepare_hachi_step(Engine& base, const int* slots, int count, const int32_t* guesses) {
+    auto* e = dynamic_cast<Qwen35*>(&base);
+    if (!e || !is_saw4() || !hachi_cfg().enabled || !e->opt_.batch) return;
+    if (count < 1 || count > std::min(e->rows_, e->sequences()) || !e->step_seqs_.empty()) return;
+    if (e->recording_ && !e->direct_) throw std::logic_error("herd-hachi: step preflight during capture");
+    const size_t cap = size_t(e->opt_.max_context);
+    int rows = count;
+    for (int i = 0; i < count; ++i) {
+        const int slot = slots[i];
+        const int m = guesses && guesses[i] >= 0 ? 2 : 1;
+        if (slot < 0 || slot >= e->sequences() || std::count(slots, slots + i, slot)) return;
+        const int64_t pos = slot == e->bound() ? e->pos_ : e->seqs_[size_t(slot)].pos;
+        if (pos < 0 || pos > e->opt_.max_context - m) return;
+        rows += m - 1;
+    }
+    if (rows > e->rows_ || (guesses && !e->steps_guesses())) return;
+    // Native step gives prompt scratch back before attention or graph lookup.
+    e->end_read();
+    const float scale = 1.f / std::sqrt(float(e->head_dim_));
+    const bool use_vmm = vmm_engine_enabled(e);
+    bool published = false;
+    const bool trace = bfla_trace();
+    for (int i = 0; i < count; ++i) {
+        const int slot = slots[i];
+        const size_t pos = size_t(slot == e->bound() ? e->pos_ : e->seqs_[size_t(slot)].pos);
+        const size_t end = pos + (guesses && guesses[i] >= 0 ? 2 : 1);
+        auto& state = *hachi_find(e, slot);
+        auto* vset = use_vmm ? vmm_find(e, slot) : nullptr;
+        // This runs before every capture or replay. A write at the last
+        // row of a mapped BO does not need the next BO yet.
+        size_t gross = 0, banks = 0, handles = 0, workspace = 0, index = 0, tail = 0;
+        for (size_t il = 0; il < e->blocks_.size(); ++il) {
+            auto& b = e->blocks_[il];
+            if (b.gdn || !e->runs(int(il))) continue;
+            auto& bank = state.layers[il];
+            auto& obs = state.obs[il];
+            if (bank && pos < size_t(bank->seal_end))
+                throw std::logic_error("herd-hachi: batch step would overwrite compact history");
+            auto* planes = vset ? &vset->layers[il] : nullptr;
+            const auto mapped_before = planes && trace ? planes->mapped_bytes() : 0;
+            if (planes && !planes->is_range_mapped(pos, end)) {
+                if (pos == 0) vmm_remap_reset_prefix(*vset, end, e->st_);
+                else vmm_ensure_layer_mapped(e, slot, il, pos, end, e->st_);
+            }
+            const size_t first = bank ? size_t(bank->seal_end) : 0;
+            if (planes && !planes->is_range_mapped(first, end))
+                throw std::logic_error("herd-hachi: batch step has holes in its live KV prefix");
+            // Batch admission keeps short prompts on dense SAW4. The first
+            // eligible VMM seal is the 16K tier, not the first 8K code BO.
+            const size_t min_seal = planes ? std::max(16384, hachi_cfg().min_seal_keys) : hachi_cfg().min_seal_keys;
+            // The MTP draft block may not contain the accepted target's
+            // complete history; it must not be used to construct a seal.
+            if (bank || il >= size_t(e->n_layer_) || value_q8(e, b) || e->n_kv_ != 2 ||
+                e->head_dim_ != 256 || e->n_head_ != 16 || pos < min_seal || !obs.seal_retry.ready(pos)) continue;
+            const auto kv = batch_kv(e, slot, il, b);
+            if (planes) {
+                // Identical tail on dense and compact sides. At 4K no whole
+                // BO is punchable, so skip the seal without running the solver.
+                const void* bases[] = {kv.k, kv.v};
+                const auto budget = herd::vmm::seal_budget(bases, 2, pos, 4096);
+                if (!budget.released) {
+                    obs.seal_retry.next_end = planes->next_punch_end(pos);
+                    continue;
+                }
+                vmm_ensure_layer_mapped(e, slot, il, pos, std::min(cap, pos + 4096), e->st_);
+                if (trace) tail += planes->mapped_bytes() - mapped_before;
+            }
+            const auto rope = obs.saw_multiaxis ? herd::hachi::RoPEParams{} :
+                herd::hachi::RoPEParams{e->n_rot_, e->theta_scale_};
+            const int obs_n = obs.end_pos <= int64_t(pos) ? obs.count : 0;
+            auto next = std::make_shared<herd::hachi::LayerState>();
+            herd::hachi::SealDecline declined;
+            if (!herd::hachi::seal_layer(*next, kv.k, kv.ks, kv.v, kv.vs, e->head_dim_, e->n_kv_, pos,
+                    eff_codec(), hachi_cfg(), e->st_, obs_n ? obs.d_obs_q : nullptr,
+                    obs_n, e->n_head_, scale, rope, obs_n ? int(obs.start_pos) : -1, &declined)) {
+                obs.seal_retry.next_end = declined == herd::hachi::SealDecline::VramBudget && planes ?
+                    planes->next_punch_end(pos) : INT64_MAX;
+                continue;
+            }
+            if (!published) {
+                advance_hachi_epoch(e);
+                published = true;
+            }
+            bank = std::move(next);
+            state.sealed_recordings_stale = true;
+            // The solver retired the observation reads before publication.
+            // Keeping 16 raw queries per layer would eat the physical saving.
+            if (obs.d_obs_q) {
+                ck(cudaFree(obs.d_obs_q), "Hachi release seal observations");
+                obs.d_obs_q = nullptr;
+                obs.cap_floats = 0;
+                obs.clear_meta();
+            }
+            if (planes && herd::hachi::can_safely_punch(*bank, e->n_kv_)) {
+                const size_t before = planes->k_codes.mapped_chunks() + planes->v_codes.mapped_chunks();
+                const size_t freed = planes->punch_hole(0, pos, e->st_);
+                const size_t after = planes->k_codes.mapped_chunks() + planes->v_codes.mapped_chunks();
+                obs.punched = freed > 0;
+                gross += freed;
+                handles += before - after;
+                banks += bank->allocated_bytes();
+                if (trace) workspace = std::max(workspace, bank->decode_workspace_bytes());
+            }
+        }
+
+        if (gross && trace) {
+            if (const auto* set = bfla_find(e, slot))
+                for (const auto& layer : set->layers) index += layer.allocated_bytes();
+            const auto dense_extra = hachi_find(e, 0)->overflow_floats * sizeof(float);
+            std::fprintf(stderr, "[herd-hachi] batched VMM slot=%d frontier=%zu handles=%zu released=%zuB banks=%zuB "
+                         "shared_decode_workspace=%zuB dense_extra=%zuB retained_prefill_index=%zuB "
+                         "tail_mapped_for_both=%zuB net_before_shared_workspace=%lldB\n",
+                         slot, pos, handles, gross, banks, workspace, dense_extra, index, tail,
+                         static_cast<long long>(gross) - static_cast<long long>(banks));
+        }
+    }
+}
+
+using BatchStep = void (*)(Engine*, const int*, const int32_t*, int, const int32_t*);
+BatchStep original_batch_step = nullptr;
+void batch_step_turbo(Engine* e, const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
+    herd::hachi::prepare_batch_step(*e, seqs, n, guesses);
+    original_batch_step(e, seqs, tokens, n, guesses);
+}
+
 void prefill_half_gemm(void* blas, bool transpose_a, int m, int n, int k,
         float alpha, const void* a, int lda, int64_t stride_a, const void* b, int ldb,
         int64_t stride_b, float beta, float* c, int ldc, int64_t stride_c, int batches) {
@@ -1306,6 +1639,9 @@ void run_attn(Qwen35* e, Block& b, int il, int64_t pos, int n, bool whole) {
     head_norm_rope(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
                    e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
     const auto& cfg = bfla_cfg();
+    const size_t layer_idx = size_t(&b - e->blocks_.data());
+    auto* hset = hachi_cfg().enabled ? hachi_find(e) : nullptr;
+    const auto* inherited = hset && e->opt_.batch != 0 && pos != 0 ? hset->layers[layer_idx].get() : nullptr;
     const int end = int(pos + n);
     // Only admitted, eager prompt slices can use the short prefill branch.
     // The last prompt token and recorded/batched decode retain their path.
@@ -1315,13 +1651,14 @@ void run_attn(Qwen35* e, Block& b, int il, int64_t pos, int n, bool whole) {
     const bool prefill = n >= kStageRows || end < prompt_end;
     attn_store(e, b, pos, n, prefill);
     const float scale = 1.f / std::sqrt(float(e->head_dim_));
-    const size_t layer_idx = size_t(&b - e->blocks_.data());
-    // HachiWare records raw queries during prefill and seals at first decode.
-    if (prefill) hachi_record_prefill_obs(e, b, layer_idx, pos, n);
+    // The final ordinary admission row is still dense: its query is an
+    // observation for the slot seal before the next Engine::step.
+    if (prefill || (hset && e->opt_.batch != 0 && !at))
+        hachi_record_prefill_obs(e, b, layer_idx, pos, n);
     const size_t score_floats = size_t(e->chunk_) * size_t(e->n_head_) * size_t(e->opt_.max_context);
     const bool q8 = value_q8(e, b);
     const auto codec = is_saw4() ? herd::turbo3::KvCodec::kSaw4K4V : herd::turbo3::KvCodec::kTurbo3V;
-    if (prefill) {
+    if (prefill && !inherited) {
         if (vmm_engine_enabled(e) && pos > 0) {
             auto* vset = vmm_find(e, e->bound());
             if (!vset || layer_idx >= vset->layers.size() ||
@@ -1482,12 +1819,21 @@ void run_attn(Qwen35* e, Block& b, int il, int64_t pos, int n, bool whole) {
             hachi_try_seal_decode(e, b, layer_idx, pos, n, scale);
             if (auto* set = hachi_find(e)) {
                 if (layer_idx < set->layers.size()) {
-                    auto& hs = set->layers[layer_idx];
-                    if (hs.sealed &&
-                        herd::hachi::decode_layer(hs, e->q_, b.k_codes, b.k_scales,
+                    const auto* bank = set->layers[layer_idx].get();
+                    if (inherited && !at && n > 1 && !whole) {
+                        const size_t hq = size_t(e->n_head_) * e->head_dim_;
+                        for (int t = 0; t < n; ++t)
+                            if (!herd::hachi::decode_layer(*inherited, e->q_ + t * hq, b.k_codes, b.k_scales,
+                                    reinterpret_cast<const uint8_t*>(b.v_codes), b.v_scales, e->att_ + t * hq,
+                                    e->head_dim_, e->n_head_, e->n_kv_, pos + t, 1, false, scale,
+                                    nullptr, 0, eff_codec(), e->st_))
+                                throw std::logic_error("herd-hachi: failed to extend a compact prefix");
+                        hachi_done = true;
+                    } else if (bank && bank->sealed &&
+                        herd::hachi::decode_layer(*bank, e->q_, b.k_codes, b.k_scales,
                                                   reinterpret_cast<const uint8_t*>(b.v_codes), b.v_scales,
                                                   e->att_, e->head_dim_, e->n_head_, e->n_kv_, pos, n, whole, scale,
-                                                  at, at ? e->room(n) : 0, eff_codec(), e->st_, sealed_rope(hs))) {
+                                                  at, at ? e->room(n) : 0, eff_codec(), e->st_, sealed_rope(*bank))) {
                         const std::uint64_t hits = g_hachi_hits.fetch_add(1) + 1;
                         if (bfla_trace() && (hits <= 5 || hits % 200 == 0))
                             std::fprintf(stderr, "[herd-hachi] decode hit #%llu layer=%zu pos=%lld\n",
@@ -1642,8 +1988,7 @@ void load_card_rows(Qwen35* e,const uint8_t* src,int64_t from,int64_t count,int6
         if (b.gdn || !e->runs(int(il)) || !b.k_codes) continue;
         copy(b.k_codes,k); copy(b.k_scales,ks); copy(b.v_codes,v); copy(b.v_scales,vs);
     }
-    // A restored cache is different history: invalidate every BFLA index and HachiWare seal
-    // via reset() (preserving HachiWare device buffers for HIP Graph safety).
+    // A restored cache is different history: invalidate bank and graph identities.
     if (bfla_cfg().enabled) {
         if (auto* set = bfla_find(e)) {
             set->prompt.reset();
@@ -1651,7 +1996,11 @@ void load_card_rows(Qwen35* e,const uint8_t* src,int64_t from,int64_t count,int6
         }
     }
     if (hachi_cfg().enabled) {
-        if (auto* set = hachi_find(e)) hachi_reset_slot(*set);
+        if (auto* set = hachi_find(e)) {
+            if (e->opt_.batch != 0 && std::any_of(set->layers.begin(), set->layers.end(),
+                    [](const auto& bank) { return bank && bank->sealed; })) advance_hachi_epoch(e);
+            hachi_reset_slot(*set, e->opt_.batch != 0);
+        }
     }
 }
 
@@ -1715,6 +2064,24 @@ int register_seams() {
         ++count;
     }
     if (hachi_cfg().enabled) {
+        void* cover = herd::resolve("_ZN6strata4poly6Engine5coverEl");
+        if (!cover) {
+            std::fprintf(stderr, "turboquant-kv: required symbol Engine::cover not found\n");
+            std::abort();
+        }
+        (void)herd::add_for("turboquant-kv", "turboquant-kv.cover", cover,
+                            herd::raw(&cover_turbo), reinterpret_cast<void**>(&original_cover), nullptr);
+        ++count;
+        if (is_saw4()) {
+            void* step = herd::resolve("_ZN6strata4poly6Engine4stepEPKiS3_iS3_");
+            if (!step) {
+                std::fprintf(stderr, "turboquant-kv: required four-argument Engine::step not found\n");
+                std::abort();
+            }
+            (void)herd::add_for("turboquant-kv", "turboquant-kv.batch_step", step,
+                                herd::raw(&batch_step_turbo), reinterpret_cast<void**>(&original_batch_step), nullptr);
+            ++count;
+        }
         void* head_key = herd::resolve("_ZNK6strata4poly6Qwen358head_keyEii");
         if (!head_key) {
             std::fprintf(stderr, "turboquant-kv: required symbol Qwen35::head_key not found\n");
@@ -1724,7 +2091,7 @@ int register_seams() {
                             herd::raw(&head_key_turbo), reinterpret_cast<void**>(&original_head_key), nullptr);
         ++count;
     }
-    if (bfla_cfg().enabled || hachi_cfg().enabled) {
+    if (is_saw4() || bfla_cfg().enabled || hachi_cfg().enabled) {
         void* dtor = herd::resolve("_ZN6strata4poly6Qwen35D1Ev");
         if (!dtor) dtor = herd::resolve("_ZN6strata4poly6Qwen35D2Ev");
         if (!dtor) {
@@ -1752,6 +2119,122 @@ void preflight() {
         std::fprintf(stderr, "[herd] turboquant-kv: HERD_TQ_KV=saw4k4v is incompatible with HERD_TURBOQUANT_DIAG_Q8=1\n");
         std::abort();
     }
+}
+}
+
+namespace herd::hachi {
+bool plan_batch_graph(strata::poly::Engine& base, const strata::poly::Engine::Row* rows,
+                      int count, int slots, std::vector<int>& key) {
+    using namespace strata::poly;
+    if (!original_batch_step || !is_saw4() || !hachi_cfg().enabled) return false;
+    auto& e = static_cast<Qwen35&>(base);
+    if (e.n_kv_ != 2 || e.n_head_ != 16 || e.head_dim_ != 256 || slots > 8) return false;
+    auto* home = hachi_find(&e, 0);
+    if (!home) return false;
+    auto& graph = home->batch_graph;
+    if (!graph.host) {
+        const size_t bytes = sizeof(BatchAttnLayer) * e.n_attn_;
+        graph.host = static_cast<BatchAttnLayer*>(e.hmalloc(bytes, "cohort attention plans"));
+        graph.device = static_cast<BatchAttnLayer*>(e.dmalloc(bytes, "cohort attention plans"));
+        graph.launch.resize(e.blocks_.size());
+    }
+    const size_t score_cells = size_t(e.chunk_) * e.n_head_ * e.opt_.max_context;
+    const size_t hq = size_t(e.n_head_) * e.head_dim_;
+    const bool vmm = vmm_engine_enabled(&e);
+    graph.slots = slots;
+    key.push_back(slots);
+    int layers = 0;
+    for (int il = e.lo_; il < e.hi_; ++il) {
+        auto& b = e.blocks_[il];
+        if (b.gdn) continue;
+        if (value_q8(&e, b)) return false;
+        auto& plan = graph.host[layers];
+        auto& shape = graph.launch[il];
+        plan = {};
+        shape = {};
+        shape.plan_index = layers++;
+        DecodeSlot sealed[8];
+        int compact_count = 0, max_room = 0;
+        size_t dense_cells = 0, largest = 0;
+        turbo3::Turbo3SeqsRow* wide = nullptr;
+        for (int i = 0, s = 0, m; i < count; i += m, ++s) {
+            const auto& r = rows[i];
+            m = 1 + (i + 1 < count && r.seq == rows[i + 1].seq);
+            const auto pos = e.pos_;
+            e.pos_ = r.pos;
+            const int first = e.room(1), last = e.room(m);
+            e.pos_ = pos;
+            const auto kv = batch_kv(&e, r.seq, size_t(il), b);
+            for (int j = i; j < i + m; ++j) {
+                plan.k.codes[j] = kv.k; plan.k.scales[j] = kv.ks;
+                plan.v.codes[j] = kv.v; plan.v.scales[j] = kv.vs;
+            }
+            const auto* set = hachi_find(&e, r.seq);
+            const auto* bank = set ? set->layers[il].get() : nullptr;
+            auto& out = bank && bank->sealed ? sealed[compact_count++].rows : plan.dense[s];
+            out = {};
+            out.q = e.q_ + i * hq; out.out = e.att_ + i * hq;
+            out.k_codes = kv.k; out.k_scales = kv.ks; out.v_blocks = kv.v; out.v_scales = kv.vs;
+            out.at = e.at_ + 2 * i; out.keys = first; out.tokens = m;
+            out.second_room = m == 2 ? last : 0;
+            out.codec = turbo3::KvCodec::kSaw4K4V;
+            if (bank && bank->sealed) {
+                sealed[compact_count - 1].seal = bank;
+                continue;
+            }
+            if (vmm && !vmm_find(&e, r.seq)->layers[il].is_range_mapped(0, size_t(r.pos + m)))
+                throw std::logic_error("turboquant-kv: dense batch cannot read unmapped KV");
+            if (first <= 128) return false;
+            const auto cells = row_floats(&e, m, last);
+            shape.dense_width = std::max(shape.dense_width, m);
+            out.score_stride = int(cells / e.n_head_);
+            dense_cells += cells;
+            if (cells > largest) { largest = cells; wide = &out; }
+            max_room = std::max(max_room, last);
+        }
+        if (dense_cells > score_cells) {
+            const size_t stripe = wide->score_stride;
+            const size_t tail = (dense_cells - score_cells + stripe - 1) / stripe;
+            if (tail > size_t(e.n_head_) || tail * stripe > home->overflow_floats) return false;
+            wide->score_tail = home->overflow_score;
+            wide->tail_heads = int(tail);
+        }
+        float* score = e.score_;
+        for (int s = 0; s < slots; ++s) {
+            auto& row = plan.dense[s];
+            if (!row.tokens) continue;
+            row.score = score;
+            score += size_t(e.n_head_ - row.tail_heads) * row.score_stride;
+        }
+        int compact_rows = 0;
+        if (compact_count && !plan_decode_slots(sealed, compact_count, e.score_, score_cells,
+                                                 e.st_, plan.compact, shape.compact, compact_rows)) return false;
+        shape.dense_splits = max_room ? herd::turbo3::saw_split_count(max_room) : 0;
+        shape.tiled = shape.dense_width == 2 && max_room <= 4096;
+        // These are actual launch bounds, not sequence order, position, or offer bits.
+        key.push_back(shape.dense_splits);
+        key.push_back(2 * shape.dense_width + shape.tiled);
+        key.insert(key.end(), std::begin(shape.compact.splits), std::end(shape.compact.splits));
+        if (compact_count && bfla_trace()) {
+            for (int j = 0; j < compact_count; ++j) {
+                const auto hit = g_hachi_hits.fetch_add(1, std::memory_order_relaxed);
+                if (hit < 80 || hit % 1000 == 0) {
+                    const auto row = (sealed[j].rows.at - e.at_) / 2;
+                    std::fprintf(stderr, "[herd-hachi] batched hit slot=%d layer=%d pos=%lld rows=%d\n",
+                                 rows[row].seq, il, static_cast<long long>(rows[row].pos), sealed[j].rows.tokens);
+                }
+            }
+        }
+    }
+    ck(cudaMemcpyAsync(graph.device, graph.host, sizeof(BatchAttnLayer) * layers,
+                       cudaMemcpyHostToDevice, cs(e.st_)), "cohort attention plan");
+    batch_attn_graph = &graph;
+    return true;
+}
+void clear_batch_graph() { batch_attn_graph = nullptr; }
+
+void prepare_batch_step(strata::poly::Engine& engine, const int* slots, int count, const int32_t* guesses) {
+    if (original_batch_step) prepare_hachi_step(engine, slots, count, guesses);
 }
 }
 #else

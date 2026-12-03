@@ -1,0 +1,577 @@
+#include "policy.hpp"
+#include "decode.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <functional>
+
+#include <herd/patch.hpp>
+#include "engine.hpp"
+#include "qwen35.hpp"
+#include "strata/spec/suffix_drafter.hpp"
+#include <leapquant/gdn_leap_gpu.hpp>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace {
+using herd::batch_copy::Proposal;
+using herd::batch_copy::max_slots;
+using strata::poly::Engine;
+using strata::poly::Qwen35;
+using strata::spec::SuffixDrafter;
+using Clock = std::chrono::steady_clock;
+using Tokens = std::vector<int32_t>;
+
+// The pinned GCC/Itanium ABI for main.cpp's anonymous Slot. Use byte access
+// for the private fields; held itself is a std::vector<int32_t> in both TUs.
+struct SamplingLayout {
+    float temperature, top_p, min_p;
+    int top_k, penalty_last_n;
+    float penalty_repeat, penalty_freq, penalty_present;
+    unsigned long long seed;
+};
+struct SlotLayout {
+    bool active, stop;
+    int32_t next;
+    long long produced, max_new;
+    SamplingLayout sampling;
+    std::mt19937_64 rng;
+    Tokens held;
+    std::vector<float> first;
+    Clock::time_point t0;
+};
+static_assert(sizeof(SlotLayout) == 0xa40 && offsetof(SlotLayout, sampling) == 0x18);
+
+constexpr std::size_t slots_capture = 4 * sizeof(void*);
+constexpr char module[] = "batch-copy-draft";
+constexpr char step_symbol[] = "_ZZN12_GLOBAL__N_1L5serveERNS_7SessionEENKUlvE0_clEv";
+constexpr char serve_symbol[] = "_ZN12_GLOBAL__N_1L5serveERNS_7SessionE";
+constexpr char session_symbol[] = "_ZN12_GLOBAL__N_17SessionC1ERN6strata4poly6EngineESt6vectorIiSaIiEERKNS_10CacheFlagsEi";
+constexpr char eos_symbol[] = "_ZNK12_GLOBAL__N_17Session6is_eosEi";
+constexpr char alloc_symbol[] = "_ZN6strata4poly6Engine5allocEv";
+constexpr char guess_symbol[] = "_ZNK6strata4poly6Engine13steps_guessesEv";
+constexpr char generate_symbol[] =
+    "_ZN12_GLOBAL__N_17Session8generateIZNS_L5serveERS0_EUliE0_ZNS_L5serveES2_EUllldbE_EENS0_6ResultERKSt6vectorIiSaIiEERKNS_8PicturesEillRKNS_8SamplingERKSt6atomicIbET_T0_PKSt8functionIFblEEb";
+constexpr char state_symbol[] = "_ZNK6strata4poly6Engine9seq_stateEiPKf";
+
+// A non-trivial by-value std::vector is passed by invisible reference on this ABI.
+void (*original_session)(void*, Engine*, Tokens*, const void*, int) = nullptr;
+int (*original_serve)(void*) = nullptr;
+bool (*original_step)(const void*) = nullptr;
+void (*original_alloc)(Engine*) = nullptr;
+bool (*original_guesses)(const Engine*) = nullptr;
+float* (*original_seq_state)(const Engine*, int, const float*) = nullptr;
+bool (*is_eos)(const void*, int32_t) = nullptr;
+using Between = std::function<bool(int64_t)>;
+struct Result {
+    int64_t produced, resume, read, gave_way, guessed, guessed_right;
+    double prompt_ms, decode_ms;
+    const char* finish;
+};
+// SysV register/memory arguments for the two reference-capturing lambdas.
+using Generate = Result (*)(void*, const Tokens&, const void*, int32_t, int64_t,
+    int64_t, const SamplingLayout&, const std::atomic<bool>&, void*, void*, const Between*, bool);
+Generate original_generate = nullptr;
+void* (*original_dmalloc)(Engine*, size_t, const char*) = nullptr;
+void (*original_widen)(Engine*) = nullptr;
+void (*original_router)(Engine*, const strata::poly::Layer&, int) = nullptr;
+thread_local Engine* lean_alloc = nullptr;
+std::string (*original_pop)(void*) = nullptr;
+bool (*original_try_pop)(void*, std::string&) = nullptr;
+bool (*original_pop_for)(void*, std::string&, double) = nullptr;
+bool (*original_writing)(const void*) = nullptr;
+bool (*original_parse_gen)(const std::string&, long long&, SamplingLayout&, int32_t&, int64_t&,
+                           std::string&, Tokens&, bool&) = nullptr;
+constexpr size_t co_read_offset = 0x4720, co_done_offset = 0x4738, pieces_offset = 0x46d8;
+
+bool trace_enabled() {
+    const char* v = std::getenv("HERD_BATCH_COPY_TRACE");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+struct SlotDraft {
+    std::optional<SuffixDrafter> history;
+    Clock::time_point since;
+    Proposal proposal;
+};
+struct Serving {
+    void* session;
+    Engine* engine;
+    int lookup;
+    int width;
+    bool trace;
+    int admission = -1;
+    bool pending_co = false;
+    const void* slot_vector = nullptr;
+    std::array<SlotDraft, max_slots> slots{};
+};
+struct Settings { void* session; Engine* engine; int lookup; };
+thread_local Settings configured{};
+thread_local Serving* serving = nullptr;
+thread_local const Engine* verifying = nullptr;
+
+[[noreturn]] void refuse(const char* reason) {
+    std::fprintf(stderr, "[herd] batch-copy-draft: %s\n", reason);
+    std::abort();
+}
+
+template <class T> T get(const void* object, std::size_t offset) {
+    T value;
+    std::memcpy(&value, static_cast<const std::byte*>(object) + offset, sizeof(value));
+    return value;
+}
+template <class T> void put(std::byte* object, std::size_t offset, const T& value) {
+    std::memcpy(object + offset, &value, sizeof(value));
+}
+
+struct Slot {
+    std::byte* data;
+    bool active() const { return get<bool>(data, offsetof(SlotLayout, active)); }
+    bool stop() const { return get<bool>(data, offsetof(SlotLayout, stop)); }
+    int32_t next() const { return get<int32_t>(data, offsetof(SlotLayout, next)); }
+    long long produced() const { return get<long long>(data, offsetof(SlotLayout, produced)); }
+    long long max_new() const { return get<long long>(data, offsetof(SlotLayout, max_new)); }
+    Clock::time_point started() const { return get<Clock::time_point>(data, offsetof(SlotLayout, t0)); }
+    Tokens& held() const { return *reinterpret_cast<Tokens*>(data + offsetof(SlotLayout, held)); }
+    std::vector<float>& first() const {
+        return *reinterpret_cast<std::vector<float>*>(data + offsetof(SlotLayout, first));
+    }
+    bool greedy() const {
+        const auto s = get<SamplingLayout>(data, offsetof(SlotLayout, sampling));
+        return s.temperature <= 0.f && (s.penalty_last_n == 0 ||
+            (s.penalty_repeat == 1.f && s.penalty_freq == 0.f && s.penalty_present == 0.f));
+    }
+    void finish(int b, const char* reason) const {
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - started()).count();
+        std::printf("BDONE %d %lld %s %.1f\n", b, produced(), reason, ms);
+        put(data, offsetof(SlotLayout, active), false);
+    }
+    bool emit(int b, int32_t t, const Serving& run) const {
+        const auto n = produced() + 1;
+        put(data, offsetof(SlotLayout, produced), n);
+        put(data, offsetof(SlotLayout, next), t);
+        std::printf("BT %d %d\n", b, t);
+        const char* reason = is_eos(run.session, t) ? "stop" : stop() ? "cancel" :
+            n >= max_new() || std::ssize(held()) + 2 > run.engine->max_context() ? "length" : nullptr;
+        if (reason) finish(b, reason);
+        return !reason;
+    }
+};
+
+bool eligible(const Engine& e) {
+    return dynamic_cast<const Qwen35*>(&e) && e.opt_.batch > 0 && e.opt_.window > 1 && e.opt_.draft &&
+        !e.draft_ && !e.block_guess_ && !e.split_ && e.opt_.kv_resident == 0 && !e.opt_.dump;
+}
+
+void allocate(Engine* e) {
+    if (!eligible(*e)) return original_alloc(e);
+    const bool lean = herd::batch_copy::lean_decode(*e);
+    struct Scope { ~Scope() { lean_alloc = nullptr; } } scope;
+    if (lean) lean_alloc = e;
+    // Native step sizing covers snapshot stride (including LeapQuant), logits,
+    // and MoE scratch. Do not set draft_, which owns MTP weights and hn_.
+    e->opt_.batch_mtp = true;
+    if (lean && e->opt_.stage_mib == 0 && e->opt_.stage_read_mib < 0) e->opt_.stage_mib = 16;
+    original_alloc(e);
+    const auto rows = std::min(e->step_rows_alone(), 2 * e->opt_.batch);
+    if (lean || rows > std::max(e->opt_.window, e->opt_.batch + 1)) {
+        // Unlike the native MTP logit arena, upstream's position arrays are not
+        // sized for paired rows. Graphs capture these addresses, so widen once.
+        auto bytes = std::size_t(rows) * 2 * sizeof(long long);
+        if (lean) {
+            const auto& q = static_cast<const strata::poly::Qwen35&>(*e);
+            bytes = herd::batch_copy::verifier_positions(*e) * sizeof(long long) +
+                    q.n_gdn_ * sizeof(herd::leapquant::VerifyBatch);
+        }
+        e->at_ = static_cast<long long*>(e->dmalloc(bytes, "batch copy positions"));
+        e->h_at_ = static_cast<long long*>(e->hmalloc(bytes, "batch copy positions"));
+    }
+    if (lean) return;
+    // step() has one unconditional MTP-output copy for each guessed row.
+    // All copies are ordered on the same stream and nobody reads the output.
+    e->step_h_ = static_cast<float*>(e->dmalloc(3 * std::size_t(e->n_embd_) * sizeof(float), "batch copy output sink"));
+}
+
+void* dmalloc(Engine* e, size_t bytes, const char* name) {
+    if (e == lean_alloc && std::strcmp(name, "the recurrent state") == 0) {
+        const size_t recurrent = e->rec_n_ * sizeof(float);
+        if (e->snap_places_ > 1 && !e->snap_ && bytes == size_t(e->snap_places_) * recurrent) {
+            // Native window keep already replays committed rows after the nearest
+            // saved state. Keep its first rollback point without changing the
+            // window size or allocating unused cohort recurrent copies.
+            e->snap_places_ = 1;
+            return original_dmalloc(e, recurrent, name);
+        }
+        if (bytes == size_t(e->opt_.batch + 1) * recurrent) {
+            const size_t lean = herd::batch_copy::verifier_bytes(*e);
+            if (trace_enabled()) std::fprintf(stderr, "[herd-batch-copy] verifier_bytes=%zu\n", lean);
+            return original_dmalloc(e, lean, "staged GDN verifier");
+        }
+    }
+    return original_dmalloc(e, bytes, name);
+}
+
+void widen(Engine* e) {
+    if (!(serving && serving->engine == e && e->all_cached())) original_widen(e);
+}
+
+void router(Engine* e, const strata::poly::Layer& layer, int n) {
+    if (herd::batch_copy::in_cohort(*e))
+        e->router_scores(layer, n);
+    else
+        original_router(e, layer, n);
+}
+
+Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad, int64_t turn,
+                int64_t max_new, const SamplingLayout& sampling, const std::atomic<bool>& stop,
+                void* on_token, void* on_progress, const Between* between, bool prefill) {
+    const auto run = [&](const Between* cb) {
+        return original_generate(self, ids, pictures, pad, turn, max_new, sampling, stop,
+                                 on_token, on_progress, cb, prefill);
+    };
+    if (!serving || serving->session != self || !between) return run(between);
+    auto* session_bytes = static_cast<std::byte*>(self);
+    const auto& co = *reinterpret_cast<const std::vector<Engine::CoRead>*>(session_bytes + co_read_offset);
+    if (co.empty()) return run(between);
+    auto& e = *serving->engine;
+    if (e.all_cached() && herd::batch_copy::lean_decode(e)) {
+        // Co-read's layer-major path spills activations to the host between
+        // every layer. With all experts resident it has no uploads to amortize.
+        // Stay in the ordinary device-resident prompt path, once per sequence;
+        // serve will finish the last rows and publish the cohort in one step.
+        auto& pending = *reinterpret_cast<std::vector<Engine::CoRead>*>(session_bytes + co_read_offset);
+        auto requested = std::move(pending);
+        pending.clear();
+        const int home = e.bound();
+        struct Restore { Engine& e; int slot; ~Restore() { e.hold(slot); } } restore{e, home};
+        const int64_t calls = (int64_t(ids.size()) + e.max_rows() - 1) / e.max_rows();
+        put(session_bytes, pieces_offset, int(calls));
+        auto result = run(between);
+        if (std::strcmp(result.finish, "cancel") == 0) return result;
+        const std::function<bool(int, int)> keep_reading = [&](int, int) { return !stop.load(); };
+        for (const auto& req : requested) {
+            e.hold(req.seq);
+            if (!e.read(req.tokens, req.n, nullptr, 0, &keep_reading)) {
+                e.end_read();
+                result.finish = "cancel";
+                return result;
+            }
+        }
+        e.end_read();
+        put(session_bytes, co_done_offset, true);
+        if (serving->trace)
+            std::fprintf(stderr, "[herd-batch-copy] prefills=%zu resident=%d/%d cpu=%lld\n",
+                         requested.size() + 1, e.cached_experts(), e.total_experts(),
+                         static_cast<long long>(e.stats_.cpu_experts));
+        return result;
+    }
+    bool complete = false;
+    // The audited first callback runs only after a successful piece. Keep the
+    // native cancellation/BYIELD handling but never let a later empty BCO
+    // piece discard an earlier success.
+    Between tracked = [&](int64_t at) {
+        complete |= get<bool>(self, co_done_offset);
+        return (*between)(at);
+    };
+    // A qualified cohort fits the native max_read guard. Do not fragment the
+    // lead into a second pass or decode existing requests before this cohort's
+    // once-only prefix pass finishes. Native read still polls STOP per layer.
+    const int64_t calls = (int64_t(ids.size()) + e.max_rows() - 1) / e.max_rows();
+    put(session_bytes, pieces_offset, int(calls));
+    auto result = run(&tracked);
+    if (std::strcmp(result.finish, "cancel") == 0)
+        put(session_bytes, co_done_offset, false);
+    else if (complete)
+        put(session_bytes, co_done_offset, true);
+    return result;
+}
+
+bool steps_guesses(const Engine* e) { return verifying == e || original_guesses(e); }
+float* seq_state(const Engine* e, int s, const float* p) {
+    // A CPU-expert step can finish one half's logits on the engine's aside
+    // thread. Detect the sink from the engine, not scheduler thread-local state.
+    if (!p && !e->draft_ && e->in_step_ && e->step_h_) return e->step_h_;
+    return original_seq_state(e, s, p);
+}
+
+void session(void* self, Engine* e, Tokens* eos, const void* flags, int lookup) {
+    original_session(self, e, eos, flags, lookup);
+    configured = {self, e, lookup};
+}
+
+int serve(void* self) {
+    if (configured.session != self) refuse("serve did not receive the audited Session ABI");
+    Engine* e = configured.engine;
+    const char* nocopy = std::getenv("HERD_BATCH_COPY_NOCOPY");
+    const int width = nocopy && std::strcmp(nocopy, "1") == 0 ? 0 :
+        herd::batch_copy::width(configured.lookup, e->max_window());
+    const bool lean = herd::batch_copy::lean_decode(*e);
+    if (!eligible(*e) || (!width && !lean)) return original_serve(self);
+    if (!e->step_snap_ || (!lean && !e->step_h_)) refuse("missing verifier scratch");
+    Serving run{self, e, configured.lookup, width, trace_enabled()};
+    struct Scope { ~Scope() { serving = nullptr; } } scope;
+    serving = &run;
+    return original_serve(self);
+}
+
+std::span<std::byte> contiguous_slots(const void* vec, int n) {
+    // GNU libstdc++ lays vector's begin and end pointers first; verify the
+    // extent before touching any Slot field in the pinned serve ABI.
+    auto* begin = get<std::byte*>(vec, 0);
+    auto* end = get<std::byte*>(vec, sizeof(void*));
+    const auto bytes = static_cast<std::size_t>(n) * sizeof(SlotLayout);
+    if (reinterpret_cast<std::uintptr_t>(end) - reinterpret_cast<std::uintptr_t>(begin) != bytes)
+        refuse("BGEN slot vector does not match the audited ABI");
+    return {begin, bytes};
+}
+
+// Observe ingress, but do not consume/reorder it. The native serve loop still
+// validates requests and owns BGEN bookkeeping, sampling, output and finish.
+void note_line(const std::string& line) {
+    if (!serving) return;
+    auto& run = *serving;
+    run.admission = -1;
+    if (line.starts_with("BCO ")) {
+        run.pending_co = true;
+        return;
+    }
+    if (line.empty() || line == "QUIT" || line.starts_with("BSTOP ") || line.starts_with("BYIELD")) return;
+    const bool co = std::exchange(run.pending_co, false);
+    if (co || !line.starts_with("BGEN ")) return;
+    char* end = nullptr;
+    const auto index = std::strtol(line.c_str() + 5, &end, 10);
+    if (end != line.c_str() + 5 && index >= 0 && index < serving->engine->opt_.batch)
+        serving->admission = int(index);
+}
+std::string pop(void* lines) {
+    auto line = original_pop(lines);
+    note_line(line);
+    return line;
+}
+bool try_pop(void* lines, std::string& line) {
+    const bool ready = original_try_pop(lines, line);
+    if (ready) note_line(line);
+    return ready;
+}
+bool pop_for(void* lines, std::string& line, double ms) {
+    const bool ready = original_pop_for(lines, line, ms);
+    if (ready) note_line(line);
+    return ready;
+}
+bool writing(const void* closure) {
+    if (serving) serving->slot_vector = get<const void*>(closure, 0);
+    return original_writing(closure);
+}
+bool parse_gen(const std::string& line, long long& max_new, SamplingLayout& sampling, int32_t& pad,
+               int64_t& turn, std::string& file, Tokens& ids, bool& prefill) {
+    const bool parsed = original_parse_gen(line, max_new, sampling, pad, turn, file, ids, prefill);
+    if (!serving || serving->admission < 0 || !parsed || max_new != 1 || prefill || turn != -1 || !file.empty())
+        return parsed;
+    auto& run = *serving;
+    const int slot = std::exchange(run.admission, -1);
+    auto& e = *run.engine;
+    if (!run.slot_vector || !herd::batch_copy::lean_decode(e) || !e.all_cached() || ids.size() < 2 ||
+        std::ssize(ids) >= e.max_context() || ids.back() < 0 || ids.back() >= e.n_vocab()) return parsed;
+    const auto bytes = contiguous_slots(run.slot_vector, e.opt_.batch);
+    Slot target{bytes.data() + size_t(slot) * sizeof(SlotLayout)};
+    const auto& held = target.held();
+    if (target.active() || held.size() + 1 != ids.size() ||
+        (e.bound_ == slot + 1 ? e.pos_ : e.seqs_[size_t(slot + 1)].pos) != std::ssize(held) ||
+        !std::equal(held.begin(), held.end(), ids.begin())) return parsed;
+
+    // Complete an already-held prefix in its own sequence. Publish via the
+    // native Slot::first representation: serve emits the same response
+    // as when this exact prompt was co-read, with no transfer through seq 0.
+    const int seq = slot + 1;
+    try {
+        herd::batch_copy::cohort_step(e, &seq, &ids.back(), 1, nullptr, false);
+    } catch (const strata::poly::KvFull&) {
+        return parsed;  // no row was run; native admission handles the limit
+    }
+    const float* logits = e.logits_of(0);
+    target.first().assign(logits, logits + e.n_vocab());
+    target.held().push_back(ids.back());
+    if (run.trace)
+        std::fprintf(stderr, "[herd-batch-copy] warm_in_place slot=%d prefix=%zu resident=%d/%d\n",
+                     slot, ids.size() - 1, e.cached_experts(), e.total_experts());
+    return parsed;
+}
+
+int prepare(Slot sl, SlotDraft& sd, const Serving& run) {
+    const auto& held = sl.held();
+    const auto limit = std::min<long long>(run.width, sl.max_new() - sl.produced() - 1);
+    if (limit <= 0 || sl.stop() || !herd::batch_copy::pair_fits(held.size(), run.engine->max_context())) {
+        sd.proposal.clear();
+        return 0;
+    }
+    if (!sd.history) sd.history.emplace(run.lookup, 64, run.engine->max_context());
+    if (sd.since != sl.started()) {
+        if (sd.history->size()) sd.history->reset();
+        sd.since = sl.started();
+        sd.proposal.clear();
+    }
+    if (sd.history->size() < held.size()) {
+        const auto from = sd.history->size();
+        sd.history->append(held.data() + from, held.size() - from);
+    }
+    if (sd.proposal.pending()) return 0;
+    const int32_t anchor = sl.next();
+    sd.proposal.begin = 0;
+    sd.proposal.end = sd.history->propose_after(&anchor, 1, static_cast<int>(limit), sd.proposal.ids.data());
+    return sd.proposal.end;
+}
+
+bool step(const void* closure) {
+    if (!serving) return original_step(closure);
+    auto& run = *serving;
+    auto& e = *run.engine;
+    const int slot_count = e.sequences() - 1;
+    const auto slots = contiguous_slots(get<const void*>(closure, slots_capture), slot_count);
+    const auto slot = [&](int b) { return Slot{slots.data() + std::size_t(b) * sizeof(SlotLayout)}; };
+    int n = 0;
+    std::array<int, max_slots> seqs, kept;
+    std::array<int32_t, max_slots> feed, guesses;
+    bool greedy = true;
+    for (int b = 0; b < slot_count; ++b) {
+        const auto sl = slot(b);
+        if (!sl.active()) continue;
+        greedy = greedy && sl.greedy();
+        seqs[n] = b + 1;
+        feed[n++] = sl.next();
+    }
+    if (!n) return true;
+    if (!greedy) {
+        // A non-draft step may consume a token from a pending chain. Discard
+        // the chain, not its committed history, before returning to upstream.
+        for (auto& sd : run.slots) sd.proposal.clear();
+        return original_step(closure);
+    }
+    const bool lean = herd::batch_copy::lean_decode(e);
+    if (lean && !e.all_cached()) return original_step(closure);
+    int room = run.width ? std::max(0, e.step_rows_alone() - n) : 0;
+    if (room <= 0 && !lean) return original_step(closure);
+    int proposed = 0, pairs = 0;
+    try {
+        for (int i = 0; i < n; ++i) {
+            guesses[i] = -1;
+            if (room == 0) continue;
+            const int b = seqs[i] - 1;
+            auto& sd = run.slots[b];
+            proposed += prepare(slot(b), sd, run);
+            if (sd.proposal.pending()) {
+                guesses[i] = sd.proposal.front();
+                --room;
+                ++pairs;
+            }
+        }
+        if (!pairs && !lean) return original_step(closure);
+        struct Scope { ~Scope() { verifying = nullptr; } } scope;
+        verifying = &e;
+        if (lean) {
+            herd::batch_copy::cohort_step(e, seqs.data(), feed.data(), n, pairs ? guesses.data() : nullptr, true);
+        } else {
+            e.step_picks();
+            e.step(seqs.data(), feed.data(), n, guesses.data());
+        }
+        int accepted = 0, checked = 0, rewound = 0;
+        for (int i = 0, row = 0; i < n; ++i) {
+            const int b = seqs[i] - 1;
+            const auto sl = slot(b);
+            auto& draft = run.slots[b].proposal;
+            sl.held().push_back(feed[i]);
+            const int32_t picked = e.picked(row++);
+            kept[i] = 1;
+            const bool more = sl.emit(b, picked, run);
+            if (guesses[i] < 0) {
+                draft.clear();
+                continue;
+            }
+            const int32_t bonus = e.picked(row++);
+            ++checked;
+            if (!draft.check(picked) || !more) {
+                ++rewound;
+                draft.clear();
+                continue;
+            }
+            ++accepted;
+            kept[i] = 2;
+            sl.held().push_back(picked);
+            if (draft.pending()) {
+                // The second proposal is checked by the first guess's logits.
+                // It is the next anchor (emitted but not yet fed), not a kept row.
+                ++checked;
+                if (draft.check(bonus)) ++accepted;
+            }
+            if (!sl.emit(b, bonus, run)) draft.clear();
+        }
+        if (pairs) {
+            if (lean) herd::batch_copy::cohort_keep(e, seqs.data(), guesses.data(), n, kept.data());
+            else e.keep_step(kept.data());
+        }
+        if (run.trace)
+            std::fprintf(stderr, "[herd-batch-copy] active=%d proposed=%d offered=%d accepted=%d pairs=%d rewound=%d bonus=%d resident=%d/%d cpu=%lld graphs=%zu\n",
+                         n, proposed, checked, accepted, pairs, rewound, pairs - rewound,
+                         e.cached_experts(), e.total_experts(), static_cast<long long>(e.stats_.cpu_experts), e.step_used_.size());
+    } catch (const strata::poly::KvFull& error) {
+        // Only step()'s coverage preflight throws KvFull; no rows were run.
+        // Retry the ordinary anchors: speculative coverage need not fit.
+        for (auto& sd : run.slots) sd.proposal.clear();
+        if (run.trace) std::fprintf(stderr, "[herd-batch-copy] speculative coverage: %s\n", error.what());
+        return original_step(closure);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "strata-poly: batch: %s\n", error.what());
+        std::printf("ERR %s\n", error.what());
+        std::fflush(stdout);
+        return false;
+    }
+    std::fflush(stdout);
+    return true;
+}
+
+void* required(const char* symbol) {
+    void* target = herd::resolve(symbol);
+    if (!target) {
+        std::fprintf(stderr, "[herd] batch-copy-draft: required symbol %s not found\n", symbol);
+        std::abort();
+    }
+    return target;
+}
+
+int register_seams() {
+    is_eos = reinterpret_cast<decltype(is_eos)>(required(eos_symbol));
+    const struct { const char* symbol; const char* name; void* replacement; void** origin; } entries[] = {
+        {session_symbol, "batch-copy-draft.session", herd::raw(&session), reinterpret_cast<void**>(&original_session)},
+        {serve_symbol, "batch-copy-draft.serve", herd::raw(&serve), reinterpret_cast<void**>(&original_serve)},
+        {step_symbol, "batch-copy-draft.step", herd::raw(&step), reinterpret_cast<void**>(&original_step)},
+        {alloc_symbol, "batch-copy-draft.alloc", herd::raw(&allocate), reinterpret_cast<void**>(&original_alloc)},
+        {generate_symbol, "batch-copy-draft.generate", herd::raw(&generate), reinterpret_cast<void**>(&original_generate)},
+        {"_ZN12_GLOBAL__N_15Lines3popEv", "batch-copy-draft.pop", herd::raw(&pop), reinterpret_cast<void**>(&original_pop)},
+        {"_ZN12_GLOBAL__N_15Lines7try_popERNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE", "batch-copy-draft.try_pop", herd::raw(&try_pop), reinterpret_cast<void**>(&original_try_pop)},
+        {"_ZN12_GLOBAL__N_15Lines7pop_forERNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEd", "batch-copy-draft.pop_for", herd::raw(&pop_for), reinterpret_cast<void**>(&original_pop_for)},
+        {"_ZZN12_GLOBAL__N_1L5serveERNS_7SessionEENKUlvE_clEv", "batch-copy-draft.writing", herd::raw(&writing), reinterpret_cast<void**>(&original_writing)},
+        {"_ZN12_GLOBAL__N_1L9parse_genERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEERxRNS_8SamplingERiRlRS5_RSt6vectorIiSaIiEERb", "batch-copy-draft.parse_gen", herd::raw(&parse_gen), reinterpret_cast<void**>(&original_parse_gen)},
+        {"_ZN6strata4poly6Engine7dmallocEmPKc", "batch-copy-draft.verifier_alloc", herd::raw(&dmalloc), reinterpret_cast<void**>(&original_dmalloc)},
+        {"_ZN6strata4poly6Engine11widen_stageEv", "batch-copy-draft.stage", herd::raw(&widen), reinterpret_cast<void**>(&original_widen)},
+        {"_ZN6strata4poly6Engine10moe_routerERKNS0_5LayerEi", "batch-copy-draft.router", herd::raw(&router), reinterpret_cast<void**>(&original_router)},
+        {guess_symbol, "batch-copy-draft.steps_guesses", herd::raw(&steps_guesses), reinterpret_cast<void**>(&original_guesses)},
+        {state_symbol, "batch-copy-draft.seq_state", herd::raw(&seq_state), reinterpret_cast<void**>(&original_seq_state)},
+    };
+    for (const auto& entry : entries)
+        (void)herd::add_for(module, entry.name, required(entry.symbol), entry.replacement, entry.origin, nullptr);
+    return std::size(entries);
+}
+}  // namespace
+
+HERD_MODULE(batch_copy_draft, "batch-copy-draft", "Per-slot suffix drafting in greedy strata-poly BGEN", nullptr,
+            false, nullptr, register_seams, nullptr)

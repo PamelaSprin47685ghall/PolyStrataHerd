@@ -26,7 +26,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <initializer_list>
 
 #include "qwen35.hpp"  // Qwen35/Engine/Block, Row, seq_state, lin, lin_pair, kernels (SeqStates)
 #include "runtime.hpp" // fp(const Dev&)
@@ -34,6 +33,10 @@
 #include <herd/patch.hpp>
 
 #include <leapquant/gdn_leap_gpu.hpp>
+
+namespace herd::batch_copy {
+bool in_cohort(const strata::poly::Engine&) __attribute__((weak));
+}
 
 namespace {
 
@@ -72,6 +75,7 @@ bool trace_on() {
 
 std::atomic<std::uint64_t> g_gdn_hits{0};
 std::atomic<std::uint64_t> g_rec_hits{0};
+bool verifier_live = false;
 
 void trace_gdn(int n, bool batched);  // defined after the replacements below
 
@@ -152,22 +156,14 @@ void gdn_step_leap(float* qkv, float* alpha, float* beta, const float* dt, const
                                    rows, norm_eps, stream, snap, stride, snaps, leap_cfg());
 }
 
-herd::leapquant::SeqBatch to_batch(const strata::poly::SeqStates& q) {
-    herd::leapquant::SeqBatch b;
-    b.n = q.n;
-    const int n = q.n < herd::leapquant::SeqBatch::kMax ? q.n : herd::leapquant::SeqBatch::kMax;
-    for (int i = 0; i < n; ++i) {
-        b.first[i] = q.first[i];
-        b.rows[i] = q.rows[i];
-        b.state[i] = q.state[i];
-        b.snap[i] = q.snap[i];
-    }
-    return b;
-}
-
 // ---- Qwen35::gdn ------------------------------------------------------------------
 
 void* gdn_orig = nullptr;
+#if !defined(STRATA_GPU_METAL)
+using herd::leapquant::VerifyBatch;
+thread_local const VerifyBatch* graph_verifier = nullptr;
+thread_local int graph_slots = 0;
+#endif
 
 struct ScratchBinding {
     Qwen35::Block& block;
@@ -192,32 +188,65 @@ void gdn_leap(Qwen35* e, Qwen35::Block& B, int n) {
     e->lin_pair(B.wqkv, B.wz, e->xn_, e->proj_, e->z_, n, e->xq_);
     e->lin_pair(B.alpha, B.beta, e->xn_, e->alpha_, e->beta_, n, e->xq_);
 #if !defined(STRATA_GPU_METAL)
-    if (e->rows_of_) {
-        strata::poly::SeqStates conv, delta;
-        for (int i = 0, m; i < n && conv.n < strata::poly::SeqStates::kMax; i += m) {
-            const int s = e->rows_of_[i].seq;
-            m = i + 1 < n && e->rows_of_[i + 1].seq == s ? 2 : 1;
-            float* snap = e->rows_of_[i].snap;
-            for (strata::poly::SeqStates* q : {&conv, &delta}) {
-                q->first[q->n] = i;
-                q->rows[q->n] = m;
-            }
-            conv.state[conv.n] = e->seq_state(s, B.past);
-            conv.snap[conv.n++] = snap ? snap + (B.past - e->state_) : nullptr;
-            delta.state[delta.n] = e->seq_state(s, B.s);
-            delta.snap[delta.n++] = snap ? snap + (B.s - e->state_) : nullptr;
-        }
-        if (n <= strata::poly::SeqStates::kMax) {
-            strata::poly::conv4_silu_seqs(e->proj_, conv, strata::poly::fp(B.conv), e->qkv_, e->conv_dim_, e->st_);
-            const herd::leapquant::SeqBatch sb = to_batch(delta);
-            herd::leapquant::leap_gdn_step_seqs(e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt),
-                                                strata::poly::fp(B.a), sb, e->z_, strata::poly::fp(B.o_norm),
-                                                e->gated_, e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_,
-                                                e->st_, leap_cfg());
+    if (herd::batch_copy::in_cohort && herd::batch_copy::in_cohort(*e)) {
+        if (graph_verifier) {
+            const size_t layer = (B.past - e->state_) / (size_t(3) * e->conv_dim_ + compact_layer_s_floats(e));
+            const size_t stride = herd::leapquant::leap_gdn_verify_bytes(e->opt_.batch, e->v_heads_, e->conv_dim_) / sizeof(float);
+            herd::leapquant::leap_gdn_verify_layer_device(graph_verifier + layer, graph_slots,
+                e->step_snap_ + stride * layer, e->proj_, strata::poly::fp(B.conv),
+                e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt), strata::poly::fp(B.a), e->z_,
+                strata::poly::fp(B.o_norm), e->gated_, e->v_heads_, e->k_heads_, e->rms_eps_, e->st_, cfg);
             e->lin(B.wo, e->gated_, e->ao_, n);
             trace_gdn(n, true);
             return;
         }
+        herd::leapquant::VerifyBatch batch{};
+        for (int i = 0; i < n;) {
+            const int seq = e->rows_of_[i].seq;
+            const bool paired = i + 1 < n && e->rows_of_[i + 1].seq == seq;
+            batch.past[batch.n] = e->seq_state(seq, B.past);
+            batch.state[batch.n] = e->seq_state(seq, B.s);
+            if (paired) batch.offers |= 1u << batch.n;
+            ++batch.n;
+            i += 1 + paired;
+        }
+        const size_t stride = batch.offers ? herd::leapquant::leap_gdn_verify_bytes(
+            e->opt_.batch, e->v_heads_, e->conv_dim_) / sizeof(float) : 0;
+        float* workspace = batch.offers ? e->step_snap_ + stride * ((B.past - e->state_) /
+            (size_t(3) * e->conv_dim_ + compact_layer_s_floats(e))) : nullptr;
+        herd::leapquant::leap_gdn_verify_layer(batch, workspace, e->proj_, strata::poly::fp(B.conv),
+            e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt), strata::poly::fp(B.a), e->z_,
+            strata::poly::fp(B.o_norm), e->gated_, e->v_heads_, e->k_heads_, e->rms_eps_, e->st_, cfg);
+        e->lin(B.wo, e->gated_, e->ao_, n);
+        trace_gdn(n, true);
+        return;
+    }
+    if (e->rows_of_ && n <= strata::poly::SeqStates::kMax) {
+        static_assert(strata::poly::SeqStates::kMax == herd::leapquant::SeqBatch::kMax);
+        strata::poly::SeqStates conv;
+        herd::leapquant::SeqBatch delta;
+        for (int i = 0; i < n;) {
+            const int s = e->rows_of_[i].seq;
+            const int m = i + 1 < n && e->rows_of_[i + 1].seq == s ? 2 : 1;
+            float* snap = m == 2 ? e->rows_of_[i].snap : nullptr;
+            const int at = conv.n++;
+            conv.first[at] = delta.first[at] = i;
+            conv.rows[at] = delta.rows[at] = m;
+            conv.state[at] = e->seq_state(s, B.past);
+            conv.snap[at] = snap ? snap + (B.past - e->state_) : nullptr;
+            delta.state[at] = e->seq_state(s, B.s);
+            delta.snap[at] = snap ? snap + (B.s - e->state_) : nullptr;
+            i += m;
+        }
+        delta.n = conv.n;
+        strata::poly::conv4_silu_seqs(e->proj_, conv, strata::poly::fp(B.conv), e->qkv_, e->conv_dim_, e->st_);
+        herd::leapquant::leap_gdn_step_seqs(e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt),
+                                            strata::poly::fp(B.a), delta, e->z_, strata::poly::fp(B.o_norm),
+                                            e->gated_, e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_,
+                                            e->st_, cfg);
+        e->lin(B.wo, e->gated_, e->ao_, n);
+        trace_gdn(n, true);
+        return;
     }
 #endif
     if (e->rows_of_) {
@@ -355,6 +384,7 @@ int register_seams() {
         (void)herd::add_for("leapquant-v3", en.name, target, en.replacement, en.origin, nullptr);
         ++count;
     }
+    verifier_live = true;
     if (trace_on())
         std::fprintf(stderr, "[herd] leapquant-v3: %d seams live (HERD_LEAP=1, window=%d rank=%d compact=%zuB/head)\n",
                      count, leap_cfg().window, leap_cfg().rank, herd::leapquant::kPackedHeadBytes);
@@ -362,6 +392,56 @@ int register_seams() {
 }
 
 }  // namespace
+
+namespace herd::leapquant {
+
+bool batch_verifier_live() { return verifier_live && leap_cfg().window == kMaxWindow; }
+
+#if !defined(STRATA_GPU_METAL)
+void prepare_batch_verifier(Qwen35& e, VerifyBatch* host, VerifyBatch* device,
+                            const int* seqs, int slots, unsigned offers) {
+    rebind_compact_gdn_ptrs(&e);
+    const size_t layer_floats = size_t(3) * e.conv_dim_ + compact_layer_s_floats(&e);
+    for (int il = e.lo_; il < e.hi_; ++il) {
+        const auto& b = e.blocks_[il];
+        if (!b.gdn) continue;
+        auto& batch = host[(b.past - e.state_) / layer_floats];
+        batch.n = slots;
+        batch.offers = offers;
+        for (int i = 0; i < slots; ++i) {
+            batch.past[i] = e.seq_state(seqs[i], b.past);
+            batch.state[i] = e.seq_state(seqs[i], b.s);
+        }
+    }
+    strata::poly::copy2(host, device, e.n_gdn_ * int(sizeof(VerifyBatch) / 4), nullptr, nullptr, 0, e.st_);
+    graph_verifier = device;
+    graph_slots = slots;
+}
+void clear_batch_verifier() { graph_verifier = nullptr; }
+#endif
+
+void settle_batch_verifier(strata::poly::Qwen35& e, const int* slots, int count,
+                           unsigned offers, unsigned kept) {
+    if (!kept) return;
+    rebind_compact_gdn_ptrs(&e);
+    const size_t stride = leap_gdn_verify_bytes(e.opt_.batch, e.v_heads_, e.conv_dim_) / sizeof(float);
+    VerifyBatch batch{};
+    batch.n = count;
+    batch.offers = offers;
+    for (int il = e.lo_; il < e.hi_; ++il) {
+        const auto& b = e.blocks_[il];
+        if (!b.gdn) continue;
+        for (int i = 0; i < count; ++i) {
+            batch.past[i] = e.seq_state(slots[i], b.past);
+            batch.state[i] = e.seq_state(slots[i], b.s);
+        }
+        leap_gdn_verify_keep(batch, e.step_snap_ + stride * ((b.past - e.state_) /
+            (size_t(3) * e.conv_dim_ + compact_layer_s_floats(&e))),
+            kept, e.v_heads_, e.k_heads_, e.st_, leap_cfg());
+    }
+}
+
+} // namespace herd::leapquant
 
 // Requires set is empty and DEFAULT is OFF, matching features/leapquant-v3/CMakeLists.txt
 // herd_declare_feature(leapquant-v3 ... DEFAULT OFF, no DEPENDS) for verify_modules.py.

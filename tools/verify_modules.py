@@ -14,6 +14,7 @@ still present verbatim.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import shlex
@@ -42,6 +43,8 @@ CHECK_NAMES = [
     "config_export_gate_parity",
     "standalone_modules_upstream_paths",
     "cpp_diamond_fixture_parity",
+    "batch_copy_draft_abi_pin",
+    "grouped_moe_abi_pin",
 ]
 
 CMAKE_BLOCKS = {
@@ -1736,6 +1739,35 @@ def check_reader_base_target_failclosed(root: Path, report: Report) -> None:
         r.add(False, "reader feature does not fail closed when TQReader::reader is trimmed away")
 
 
+def check_batch_copy_draft_abi_pin(root: Path, report: Report) -> None:
+    r = report.result("batch_copy_draft_abi_pin")
+    cmake = root / "features/batch-copy-draft/CMakeLists.txt"
+    if not cmake.is_file():
+        return  # --root can point at an independent fixture checkout.
+    pins = dict(re.findall(r'"([^";]+);([a-f0-9]{64})"', read_text(cmake)))
+    required = {"src/poly/main.cpp", "src/poly/engine.cpp", "src/poly/engine.hpp"}
+    r.add(set(pins) == required, "batch-copy-draft must pin the BGEN slot ABI and paired verifier")
+    for name in sorted(required & pins.keys()):
+        source = root / "third_party/upstream/engine" / name
+        r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == pins[name],
+              f"batch-copy-draft: upstream {name} changed; re-audit the BGEN seam ABI")
+
+
+def check_grouped_moe_abi_pin(root: Path, report: Report) -> None:
+    r = report.result("grouped_moe_abi_pin")
+    cmake = root / "features/grouped-moe/CMakeLists.txt"
+    if not cmake.is_file():
+        return
+    pins = dict(re.findall(r'"([^";]+);([a-f0-9]{64})"', read_text(cmake)))
+    required = {"src/poly/engine.cpp", "src/poly/engine.hpp", "src/kernels/cuda/native_mmvq.cu",
+                "src/kernels/cuda/iq_kernels.cu", "include/strata/kernels/native_mmvq.hpp"}
+    r.add(set(pins) == required, "grouped-moe must pin its upstream host and quant reduction contracts")
+    for name in sorted(required & pins.keys()):
+        source = root / "third_party/upstream/engine" / name
+        r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == pins[name],
+              f"grouped-moe: upstream {name} changed; re-audit the dispatch and reduction order")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent,
@@ -1764,6 +1796,8 @@ def main() -> int:
     check_config_export_gate_parity(root, report)
     check_standalone_upstream_paths(root, report)
     check_cpp_diamond_fixture(root, report)
+    check_batch_copy_draft_abi_pin(root, report)
+    check_grouped_moe_abi_pin(root, report)
     return report.emit()
 
 

@@ -28,6 +28,7 @@
 // table or an axis list is actually supplied.
 
 #include "yarn_config.hpp"
+#include "yarn_rows.hpp"
 
 #include <herd/module.hpp>
 #include <herd/patch.hpp>
@@ -148,18 +149,11 @@ void hook_head_norm_rope(const float* x, int x_stride, const float* w, float* y,
 // (or by pos when at is null) -- so passing turns + 2 * r, or r, reproduces that row exactly.
 void hook_head_norm_rope_rows(const float* x, int x_stride, const float* w, float* y, int dim,
                               int heads, int n_rot, float theta_scale, int rows, float eps, void* stream,
-                              int sections, const long long* turns) {
-    if (turns == nullptr) {
-        for (int r = 0; r < rows; ++r)
-            g_yarn_fn(x + static_cast<size_t>(r) * static_cast<size_t>(x_stride), x_stride, w,
-                      y + static_cast<size_t>(r) * static_cast<size_t>(dim), dim, heads, n_rot, theta_scale,
-                      static_cast<long>(r), 1, eps, stream, g_yarn, nullptr);
-        return;
-    }
-    for (int r = 0; r < rows; ++r)
-        g_yarn_fn(x + static_cast<size_t>(r) * static_cast<size_t>(x_stride), x_stride, w,
-                  y + static_cast<size_t>(r) * static_cast<size_t>(dim), dim, heads, n_rot, theta_scale,
-                  0L, 1, eps, stream, g_yarn, turns + 2 * r);
+                              int /*sections*/, const long long* turns) {
+    herd::yarn::rotate_rows(x, y, x_stride, dim, heads, rows, turns,
+        [&](const float* in, float* out, long pos, const long long* at) {
+            g_yarn_fn(in, x_stride, w, out, dim, heads, n_rot, theta_scale, pos, 1, eps, stream, g_yarn, at);
+        });
 }
 
 void preflight() {

@@ -2,6 +2,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -236,6 +237,16 @@ int main() {
     require(plane.missing_bytes(boundary - 1, boundary + 1) == 0,
             "already resident tail has no mapping cost");
 
+    // A published decode graph keeps the same tail VA across the recycle.
+    hipGraph_t tail_graph = nullptr;
+    hipGraphExec_t tail_exec = nullptr;
+    const auto* tail = static_cast<const std::uint8_t*>(plane.data()) + 65408 * kRowBytes;
+    check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture tail reader");
+    check_hip(hipMemcpyAsync(d_stage, tail, 128 * kRowBytes, hipMemcpyDeviceToDevice, stream), "capture tail copy");
+    check_hip(hipStreamEndCapture(stream, &tail_graph), "finish tail capture");
+    check_hip(hipGraphInstantiateWithFlags(&tail_exec, tail_graph, 0), "instantiate tail reader");
+    check_hip(hipGraphDestroy(tail_graph), "destroy tail graph");
+
     // 2. Punch interior hole [64, 65408) -> frees chunks 1..6 = 6 x 2 MiB = 12 MiB!
     const std::size_t free_before_punch = query_free_vram();
     const std::size_t freed = plane.punch_hole(64, 65408, stream);
@@ -268,7 +279,15 @@ int main() {
 
     // Surviving sink and tail must remain bit-exact on GPU compute access!
     verify_gpu_rows(plane, 0, 64, kSalt1, d_stage, stream, "post_punch_sink");
-    verify_gpu_rows(plane, 65408, 128, kSalt1, d_stage, stream, "post_punch_tail");
+    const auto tail_bytes = 128 * kRowBytes;
+    check_hip(hipMemsetAsync(d_stage, 0, tail_bytes, stream), "clear graph output");
+    check_hip(hipGraphLaunch(tail_exec, stream), "replay original tail reader after punch");
+    std::vector<std::uint8_t> graph_tail(tail_bytes);
+    check_hip(hipMemcpyAsync(graph_tail.data(), d_stage, tail_bytes, hipMemcpyDeviceToHost, stream), "read graph tail");
+    check_hip(hipStreamSynchronize(stream), "retire tail graph");
+    require(std::equal(graph_tail.begin(), graph_tail.end(), host_all.begin() + 65408 * kRowBytes),
+            "captured reader sees unchanged tail bytes after physical reclaim");
+    check_hip(hipGraphExecDestroy(tail_exec), "destroy tail executable graph");
 
     require(plane.punchable_bytes(64, 65408) == 0, "already punched BOs give no admission credit");
     require(plane.missing_bytes(boundary - 1, boundary + 1) == 2 * plane.chunk_bytes(),
@@ -291,6 +310,16 @@ int main() {
     require(!dst.is_range_mapped(8192, 16384), "dst interior punched to match src");
     verify_gpu_rows(dst, 0, 64, kSalt1, d_stage, stream, "copy_dst_sink");
     verify_gpu_rows(dst, 65408, 128, kSalt1, d_stage, stream, "copy_dst_tail");
+
+    // Copy an accepted tail but not the following rejected speculative row.
+    // A fresh destination gets defined zeros after the committed frontier.
+    herd::vmm::VmmKvPlane accepted;
+    require(accepted.reserve(kMaxRows, kRowBytes), "reserve accepted-history VA");
+    require(accepted.copy_mapped_from(plane, 65409, stream), "copy one committed tail row");
+    require(!accepted.is_range_mapped(8192, 16384), "copy keeps compact-history hole");
+    verify_gpu_rows(accepted, 65408, 1, kSalt1, d_stage, stream, "copy_accepted_tail");
+    verify_gpu_rows_zero(accepted, 65409, 1, d_stage, stream, "copy_skips_rejected_draft");
+    accepted.release();
 
     // 4. Remap previously punched interior [8192, 8704), confirm zero-init, write & verify bit-exact.
     herd::vmm::VmmKvPlane* remap[] = {&plane, &dst};

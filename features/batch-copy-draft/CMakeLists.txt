@@ -1,0 +1,43 @@
+herd_declare_feature(batch-copy-draft
+    OPTION HERD_FEATURE_BATCH_COPY_DRAFT
+    DEFAULT OFF
+    SUMMARY "Per-slot suffix drafting in greedy strata-poly BGEN"
+    OBJECTS src/seams.cpp src/decode.cpp
+    PRIVATE_INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/src/poly ${HERD_UPSTREAM_ENGINE_DIR}/include
+        ../leapquant-v3/include
+    LINK_PRIVATE strata_hip_runtime
+    HOOK_UPSTREAM_TUS src/poly/main.cpp src/poly/engine.cpp)
+
+if(HERD_FEATURE_BATCH_COPY_DRAFT_ENABLED)
+    if(NOT STRATA_ENABLE_HIP OR NOT TARGET strata-poly OR
+       NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
+        message(FATAL_ERROR "batch-copy-draft requires the pinned GCC x86-64 HIP strata-poly image")
+    endif()
+    # BGEN's scheduler has no public slot-facing ABI. Keep that bridge tied to
+    # the audited closure layout and Engine::step/alloc contracts.
+    foreach(_pin IN ITEMS
+            "src/poly/main.cpp;86b5e32523b89e4eb53825079a31e09c0df6a38b462e90d00c015c505480cea3"
+            "src/poly/engine.cpp;9461c9bdb96c9447983f46fc00448e012e03769e99313e787f9e61c12fa86a9d"
+            "src/poly/engine.hpp;c2d75b33c90bd8f81b0bc693e3702a1a86202fd2be0663ce27d1b6b839f9ba3a")
+        list(GET _pin 0 _source)
+        list(GET _pin 1 _expected)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${HERD_UPSTREAM_ENGINE_DIR}/${_source}")
+        file(SHA256 "${HERD_UPSTREAM_ENGINE_DIR}/${_source}" _actual)
+        if(NOT _actual STREQUAL _expected)
+            message(FATAL_ERROR "batch-copy-draft: upstream ${_source} changed; re-audit the BGEN seam ABI")
+        endif()
+    endforeach()
+    target_compile_options(herd_feature_batch-copy-draft PRIVATE -fno-access-control -Wall -Wextra -Werror)
+    set_target_properties(herd_feature_batch-copy-draft PROPERTIES CXX_STANDARD 20)
+    if(HERD_BUILD_TESTS)
+        herd_add_test(NAME herd.batch_copy_draft_policy TARGET herd-batch-copy-draft-policy-test
+            SOURCES tests/policy_test.cpp WERROR)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME herd.batch_copy_draft_protocol COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_test.py $<TARGET_FILE:strata-poly>)
+        add_test(NAME herd.batch_copy_draft_bgen COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/bgen_test.py $<TARGET_FILE:strata-poly>)
+        set_tests_properties(herd.batch_copy_draft_bgen PROPERTIES
+            LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 2320)
+    endif()
+endif()
