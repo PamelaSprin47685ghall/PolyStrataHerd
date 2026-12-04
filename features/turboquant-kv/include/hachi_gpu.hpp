@@ -9,11 +9,15 @@
 
 namespace strata::poly { class Engine; }
 
+namespace herd::vmm { class VmmBlock; }
+
 namespace herd::hachi {
 
 // Native four-argument Engine::step already calls this through its seam.
 // A replacement step must call it once before building or replaying graph keys.
 void prepare_batch_step(strata::poly::Engine& engine, const int* slots, int count, const int32_t* guesses);
+void prepare_batch_step_v2(strata::poly::Engine& engine, const int* slots, int count, uint32_t offers_packed);
+bool multi_draft_active_v2(const strata::poly::Engine& engine);
 
 // Runtime configuration for GPU HachiWare V5 (Shao et al., EMNLP 2026) structural
 // KV compression inside the single Softmax KV owner (features/turboquant-kv).
@@ -123,6 +127,9 @@ constexpr size_t rope_payload_bytes(int rows, int dims) noexcept {
 struct DecodeWorkspace;
 
 struct LayerState {
+    // Batched immutable banks are views into one slot allocation. Copying a
+    // sequence shares its LayerStates, and the last layer releases the slab.
+    std::shared_ptr<vmm::VmmBlock> slab;
     bool sealed = false;
     int64_t seal_end = 0;
     int64_t initial_seal_end = 0;  // immutable graph split geometry
@@ -259,6 +266,37 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
                 const RoPEParams& rope_params = RoPEParams{},
                 int obs_pos_start = -1, SealDecline* declined = nullptr);
 
+struct SealInput {
+    LayerState* state;
+    const int8_t* k;
+    const uint16_t* ks;
+    const unsigned char* v;
+    const uint16_t* vs;
+    RoPEParams rope;
+    const float* obs;
+    int obs_count, obs_start;
+    SealDecline declined = SealDecline::Other;
+    bool succeeded = false;
+};
+
+struct SealSlot {
+    SealInput* inputs;
+    size_t count;
+    int64_t end;
+};
+
+// Analyze the next slot while retiring the preceding slot's backing. Scratch
+// (when suitable) is borrowed only until return and must not alias KV or observations.
+using SealRetire = void (*)(void*, size_t slot, size_t slab_bytes);
+void seal_cohort(const SealSlot* slots, size_t count, int dim, int kv_heads,
+                 turbo3::KvCodec codec, const Config& cfg, void* stream, int heads,
+                 float scale, SealRetire retire, void* context,
+                 float* scratch = nullptr, size_t scratch_floats = 0);
+
+// Single-slot entry used by VMM quality and lifetime tests.
+size_t seal_slot(SealInput* inputs, size_t count, int dim, int kv_heads, int64_t end,
+                 turbo3::KvCodec codec, const Config& cfg, void* stream, int heads, float scale);
+
 // Decodes tokens rows of attention using the sealed SCB/EB state merged with exact
 // sink [0, sink) and exact recent/tail [sink + mid_len, vis).
 // Supports both host pos (at == nullptr) and device-resident recorded position
@@ -329,7 +367,9 @@ struct SkinnySlot {
     int exact_splits, compact_splits, factor_splits;
 };
 struct SkinnyCohort { SkinnySlot row[turbo3::Turbo3Seqs::kMax]; };
-struct SkinnyLaunch { int splits[3] = {}; };
+struct SkinnyLaunch {
+    int splits[3] = {};
+};
 bool plan_decode_slots(const DecodeSlot* slots, int count, float* scratch, size_t scratch_floats,
                        void* stream, SkinnyCohort& cohort, SkinnyLaunch& launch, int& queries);
 void decode_slots_device(const SkinnyCohort* cohort, int queries, SkinnyLaunch launch,

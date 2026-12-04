@@ -17,7 +17,18 @@ namespace herd::bfla {
 namespace {
 constexpr int kDim = 256;
 constexpr int kInitialBlocks = 32;
-struct Prototype { float step; int8_t code[kDim]; };
+// Eight coefficients for one score lane are adjacent; the prototype plane
+// still uses exactly 260 bytes per head and keeps the original lane reduction.
+struct Prototype { uint32_t code[kDim / 4]; float step; };
+__device__ __forceinline__ void load_prototype(const Prototype& p, int lane, float (&code)[8]) {
+    // Odd prototypes are only four-byte aligned (sizeof(Prototype) == 260).
+    const auto lo = p.code[2 * lane], hi = p.code[2 * lane + 1];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        code[j] = float(int8_t(lo >> (8 * j)));
+        code[j + 4] = float(int8_t(hi >> (8 * j)));
+    }
+}
 static_assert(sizeof(Prototype) == kPrototypeBytes);
 void check(hipError_t e) {
     if (e != hipSuccess) throw std::runtime_error(std::string("BFLA HIP: ") + hipGetErrorString(e));
@@ -62,16 +73,19 @@ void grow_means(LayerIndex& idx, int blocks, hipStream_t stream) {
 // A workgroup owns a full prototype. Partial sums remain FP32 until all 32
 // rows arrive, so splitting an append does not change the stored quantization.
 __device__ __forceinline__ void write_prototype(Prototype& dst, float mean, int d) {
-    __shared__ float peak[kDim];
-    peak[d] = isfinite(mean) ? fabsf(mean) : INFINITY;
+    __shared__ float peaks[kDim / 32];
+    const int lane = d & 31;
+    float peak = isfinite(mean) ? fabsf(mean) : INFINITY;
+    for (int stride = 16; stride; stride >>= 1)
+        peak = fmaxf(peak, __shfl_xor(peak, stride, 32));
+    if (!lane) peaks[d / 32] = peak;
     __syncthreads();
-    for (int step = kDim / 2; step; step /= 2) {
-        if (d < step) peak[d] = fmaxf(peak[d], peak[d + step]);
-        __syncthreads();
-    }
-    const float step = peak[0] / 127.0f;
+    peak = peaks[0];
+    for (int wave = 1; wave < kDim / 32; ++wave) peak = fmaxf(peak, peaks[wave]);
+    const float step = peak / 127.0f;
     if (d == 0) dst.step = step;
-    dst.code[d] = (step > 0.0f && isfinite(step))
+    reinterpret_cast<int8_t*>(dst.code)[lane * (kDim / 32) + d / 32] =
+        (step > 0.0f && isfinite(step))
         ? static_cast<int8_t>(rintf(fminf(127.0f, fmaxf(-127.0f, mean / step)))) : 0;
 }
 
@@ -133,8 +147,7 @@ __global__ void score_means(const Prototype* means, const float* queries, float*
     for (int sub = 0; sub < kSubBlocksPerBlock; ++sub) {
         const auto& proto = means[(size_t(b) * kSubBlocksPerBlock + sub) * kv_heads + kh];
         float code[kDim / warp_size];
-#pragma unroll
-        for (int d = 0; d < kDim / warp_size; ++d) code[d] = float(proto.code[d * warp_size + lane]);
+        load_prototype(proto, lane, code);
         const float step = proto.step;
 #pragma unroll
         for (int qi = 0; qi < 4; ++qi) {
@@ -267,7 +280,34 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
             ranks[b] = rank;
         }
         __syncthreads();
-        for (int size = 2; size <= padded; size <<= 1) {
+        // In the small stages a comparator stays inside a 32-lane wave.
+        // Carry the rank alongside the ID and exchange each comparator's
+        // operands with shuffles instead of synchronizing the whole CTA.
+        const int small = min(padded, 32);
+        for (int base = 0; base < padded; base += blockDim.x) {
+            const int i = base + t;
+            const bool valid = i < padded;
+            int x = valid ? order[i] : -1;
+            BlockRank u = x >= 0 ? ranks[x] : BlockRank{};
+            for (int size = 2; size <= small; size <<= 1) {
+                for (int step = size / 2; step; step >>= 1) {
+                    const int y = __shfl_xor(x, step, 32);
+                    const double a = __shfl_xor(u.max_logp, step, 32);
+                    const double b = __shfl_xor(u.sum_p, step, 32);
+                    const double c = __shfl_xor(u.sum_logp, step, 32);
+                    const bool before = x >= 0 && (y < 0 || (u.max_logp != a ? u.max_logp > a :
+                        u.sum_p != b ? u.sum_p > b : u.sum_logp != c ? u.sum_logp > c : x < y));
+                    const bool want_first = ((i & step) == 0) == ((i & size) == 0);
+                    if (x != y && before != want_first) {
+                        x = y;
+                        u = {a, b, c};
+                    }
+                }
+            }
+            if (valid) order[i] = x;
+        }
+        __syncthreads();
+        for (int size = 2 * small; size <= padded; size <<= 1) {
             for (int step = size / 2; step; step >>= 1) {
                 for (int i = t; i < padded / 2; i += blockDim.x) {
                     const int a = (i / step) * (2 * step) + (i % step), b = a + step;
@@ -362,9 +402,9 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
 // Compare the strongest selected and omitted prototypes in the actual
 // attention score domain. A four-logit lead (e^4 odds) is a strong retrieval
 // mismatch, not just ordinary query variation. This is not a mass bound.
-constexpr int kDriftRows = 8, kDriftBlocks = 32;
+constexpr int kDriftRows = 4, kDriftBlocks = 32;
 struct DriftPeaks { float selected, omitted; };
-__global__ void __launch_bounds__(256, 2) score_drift_tiles(const Prototype* means, const float* query, int heads,
+__global__ void __launch_bounds__(256, 3) score_drift_tiles(const Prototype* means, const float* query, int heads,
     int kv_heads, TileSpec tile, int n, const int* support, const GroupRoute* route,
     DriftPeaks* peaks) {
     if (route->keys == tile.end) return;
@@ -392,19 +432,20 @@ __global__ void __launch_bounds__(256, 2) score_drift_tiles(const Prototype* mea
         const bool kept = support[b];
         const auto& proto = means[(size_t(first) * kSubBlocksPerBlock + p) * kv_heads + kh];
         float k[kDim / 32];
-#pragma unroll
-        for (int d = 0; d < kDim / 32; ++d) k[d] = float(proto.code[d * 32 + lane]);
+        load_prototype(proto, lane, k);
 #pragma unroll
         for (int r = 0; r < kDriftRows; ++r) {
             float dot = 0.f;
 #pragma unroll
             for (int d = 0; d < kDim / 32; ++d) dot = fmaf(q[r][d], k[d], dot);
-            for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
+            // Only lane zero consumes the result. Down-shuffles retain its
+            // original tree, including the floating-point addition order.
+#pragma unroll
+            for (int off = 16; off; off >>= 1) dot += __shfl_down(dot, off, 32);
             const float score = dot * (0.0625f * proto.step);
-            if (lane == 0) {
-                auto& best = kept ? local[r].selected : local[r].omitted;
-                best = fmaxf(best, isfinite(score) ? score : INFINITY);
-            }
+            const float finite = isfinite(score) ? score : INFINITY;
+            local[r].selected = fmaxf(local[r].selected, kept ? finite : -INFINITY);
+            local[r].omitted = fmaxf(local[r].omitted, kept ? -INFINITY : finite);
         }
     }
     if (!lane)

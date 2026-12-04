@@ -1,4 +1,5 @@
 #include "grouped.hpp"
+#include "decode.hpp"
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -22,13 +23,19 @@ void check_launch(const char* operation) {
     }
 }
 
-__device__ __forceinline__ int dot4(int q, int x, int acc = 0) {
+__device__ __forceinline__ int dot4(int q, int x, int acc) {
     return __builtin_amdgcn_sdot4(q, x, acc, false);
 }
 
+__device__ __forceinline__ int dot4(int q, int x) {
+    int sum;
+    asm("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(sum) : "v"(q), "v"(x));
+    return sum;
+}
+
 __device__ __forceinline__ unsigned word2(const void* ptr, int i) {
-    const auto* p = static_cast<const uint16_t*>(ptr) + 2 * i;
-    return unsigned(p[0]) | (unsigned(p[1]) << 16);
+    using UnalignedWord = unsigned __attribute__((aligned(2)));
+    return static_cast<const UnalignedWord*>(ptr)[i];
 }
 
 __device__ __forceinline__ int word4(const void* ptr, int i) {
@@ -214,15 +221,22 @@ template<> struct Weight<8> {
     using Block = block_q8_0;
     int q0, q1;
     float d;
+    template<bool Fast = false>
     __device__ static Weight load(const Block& w, int part, const uint32_t*) {
-        return {int(word2(w.qs, 2 * part)), int(word2(w.qs, 2 * part + 1)), __half2float(w.d)};
+        if constexpr (Fast) return {int(word2(w.qs, 2 * part)), int(word2(w.qs, 2 * part + 1)), __half2float(w.d)};
+        const auto* p = reinterpret_cast<const uint16_t*>(w.qs) + 4 * part;
+        return {int(unsigned(p[0]) | (unsigned(p[1]) << 16)), int(unsigned(p[2]) | (unsigned(p[3]) << 16)), __half2float(w.d)};
     }
 
+    // Using the first dot as a three-operand instruction helps the short
+    // projection; the wide schedule uses the compiler's accumulating form.
+    template<bool Fast = false>
     __device__ float apply(int x0, int x1, float dx) const {
-        return (d * dx) * float(dot4(q1, x1, dot4(q0, x0)));
+        if constexpr (Fast) return (d * dx) * float(dot4(q1, x1, dot4(q0, x0)));
+        else return (d * dx) * float(dot4(q1, x1, __builtin_amdgcn_sdot4(q0, x0, 0, false)));
     }
     __device__ float apply(const block_q8_1* x, int part) const {
-        return apply(word4(x->qs, 2 * part), word4(x->qs, 2 * part + 1), __low2float(x->ds));
+        return apply<true>(word4(x->qs, 2 * part), word4(x->qs, 2 * part + 1), __low2float(x->ds));
     }
 };
 
@@ -234,17 +248,19 @@ struct Matrix {
 
 // Adjacent outputs reuse each activation load. Chunk the activation rows
 // so the working set of accumulators fits alongside the preloaded weights.
-template<int R, int N, int NB = 0>
+template<int R, int N, int NB = 0, bool Head = false>
 __global__ void __launch_bounds__(128, 4) batched_q8(Matrix a, Matrix b, const block_q8_1* x, int blocks) {
     int output = int(blockIdx.x);
-    const int tiles_a = (a.n - 1) / N + 1;
-    if (output >= tiles_a) { output -= tiles_a; a = b; }
+    if constexpr (!Head) {
+        const int tiles_a = (a.n - 1) / N + 1;
+        if (output >= tiles_a) { output -= tiles_a; a = b; }
+    }
     output *= N;
     const int tid = int(threadIdx.x), lane = tid % 32, part = tid % 4, k0 = tid / 4;
     const int nb = NB ? NB : blocks;
     const auto* w = a.w + size_t(output) * nb;
-    const int tail = a.n - output - 1;
-    constexpr int chunk = N == 1 || R <= 8 ? R : (R + 1) / 2;
+    const int tail = Head ? N - 1 : a.n - output - 1;
+    constexpr int chunk = Head && R > 8 ? 4 : N == 1 || R <= 8 ? R : (R + 1) / 2;
     constexpr int per_wave = (chunk + 3) / 4, P = ts::pow2_ceil(per_wave * N);
     __shared__ float partial[chunk][N][128];
     Weight<8> early[N], late[N];
@@ -260,7 +276,7 @@ __global__ void __launch_bounds__(128, 4) batched_q8(Matrix a, Matrix b, const b
         if constexpr (NB == 64) {
 #pragma clang loop unroll_count(row_unroll)
             for (int i = 0; i < chunk; ++i) {
-                if (R % 2 == 0 || begin + i < R) {
+                if (R % chunk == 0 || begin + i < R) {
                     const auto* q = x + (begin + i) * nb + k0;
                     const auto* z = q + 32;
                     const int x0 = word4(q->qs, 2 * part), x1 = word4(q->qs, 2 * part + 1);
@@ -324,7 +340,7 @@ __global__ void __launch_bounds__(128, 4) batched_q8(Matrix a, Matrix b, const b
 // A two-assignment tile keeps the singleton path small, while heavier
 // groups reuse every decoded weight and consume as many tiles as needed.
 template<int Type, int Lanes, int Outputs, int Blocks = 0>
-__global__ void __launch_bounds__(128, 4) tiled_experts(MmvqIds ids, int nb, int n) {
+__global__ void __launch_bounds__(128, 4) tiled_experts(MmvqIds ids, int nb, int n, int x_shift) {
     using W = Weight<Type>;
     const auto* groups = static_cast<const Groups*>(ids.group_buf);
     // Half-size grid; the device-side group count bounds the grid stride.
@@ -351,8 +367,8 @@ __global__ void __launch_bounds__(128, 4) tiled_experts(MmvqIds ids, int nb, int
         const auto* slots = groups->slots + groups->start[g];
         for (int row = 0; row < rows; row += 2) {
             const int slot0 = slots[row], slot1 = row + 1 < rows ? slots[row + 1] : slot0;
-            const auto* x0 = x + (slot0 / ids.x_every) * x_stride;
-            const auto* x1 = x + (slot1 / ids.x_every) * x_stride;
+            const auto* x0 = x + (x_shift >= 0 ? slot0 >> x_shift : slot0 / ids.x_every) * x_stride;
+            const auto* x1 = x + (x_shift >= 0 ? slot1 >> x_shift : slot1 / ids.x_every) * x_stride;
 #pragma unroll
             for (int j = 0; j < Outputs; ++j) {
                 if (out + j >= n) break;
@@ -390,22 +406,29 @@ template<int Type>
 void launch_experts(const MmvqIds& ids, int count, int k, int n, hipStream_t stream) {
     const int nb = k / Weight<Type>::k;
     const int tiles_y = (count + 1) / 2;
+    const unsigned every = ids.x_every;
+    const int x_shift = every && !(every & (every - 1)) ? __builtin_ctz(every) : -1;
     if constexpr (Type != 10) {
         if (nb == 2) {
             if constexpr (Type == 17)
-                tiled_experts<Type, 16, 2, 2><<<dim3((n - 1) / 16 + 1, tiles_y), 128, 0, stream>>>(ids, nb, n);
+                tiled_experts<Type, 16, 2, 2><<<dim3((n - 1) / 16 + 1, tiles_y), 128, 0, stream>>>(ids, nb, n, x_shift);
             else
-                tiled_experts<Type, 16, 2><<<dim3((n - 1) / 16 + 1, tiles_y), 128, 0, stream>>>(ids, nb, n);
+                tiled_experts<Type, 16, 2><<<dim3((n - 1) / 16 + 1, tiles_y), 128, 0, stream>>>(ids, nb, n, x_shift);
+            return;
+        }
+        if (nb == 8) {
+            tiled_experts<Type, 32, 2, 8><<<dim3((n - 1) / 8 + 1, tiles_y), 128, 0, stream>>>(ids, nb, n, x_shift);
             return;
         }
     }
-    tiled_experts<Type, 32, 2><<<dim3((n - 1) / 8 + 1, tiles_y), 128, 0, stream>>>(ids, nb, n);
+    tiled_experts<Type, 32, 2><<<dim3((n - 1) / 8 + 1, tiles_y), 128, 0, stream>>>(ids, nb, n, x_shift);
 }
 
 // K=512 only uses logical waves 0 and 1. Compute their partials in
 // one hardware wave and keep the reduction independent of the row count.
-template<int R>
-__global__ void __launch_bounds__(128, 4) dense_short_q8(Matrix a, Matrix b, const block_q8_1* x) {
+template<int R, bool Gated = false>
+__global__ void __launch_bounds__(128, 4) dense_short_q8(Matrix a, Matrix b, const block_q8_1* x,
+                                                         const float* gate = nullptr) {
     constexpr int N = 4, nb = 16, P = ts::pow2_ceil(R);
     int output = int(blockIdx.x);
     const int tiles_a = (a.n - 1) / N + 1;
@@ -414,7 +437,7 @@ __global__ void __launch_bounds__(128, 4) dense_short_q8(Matrix a, Matrix b, con
     output = output * N + tid / 32;
     if (output >= a.n) return;
     const auto* w = a.w + size_t(output) * nb;
-    const auto w0 = Weight<8>::load(w[k], part, nullptr), w1 = Weight<8>::load(w[k + 8], part, nullptr);
+    const auto w0 = Weight<8>::load<true>(w[k], part, nullptr), w1 = Weight<8>::load<true>(w[k + 8], part, nullptr);
     float acc[P] = {};
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -426,7 +449,10 @@ __global__ void __launch_bounds__(128, 4) dense_short_q8(Matrix a, Matrix b, con
     }
     const float sum = ts::tsum<P>(acc, lane);
     const int r = ts::tsum_token<P>(lane);
-    if (r < R && lane == ts::tsum_lane<P>(r)) a.y[size_t(r) * a.n + output] = sum;
+    if (r < R && lane == ts::tsum_lane<P>(r)) {
+        if constexpr (Gated) a.y[size_t(r) * a.n + output] = sum * gate[r];
+        else a.y[size_t(r) * a.n + output] = sum;
+    }
 }
 
 template<int R>
@@ -441,6 +467,12 @@ void launch_dense(Matrix a, Matrix b, const block_q8_1* x, int nb, hipStream_t s
         if (a.n <= 32 && b.n <= 32) {
             batched_q8<R, 1><<<a.n + b.n, 128, 0, s>>>(a, b, x, nb);
             return;
+        }
+        if constexpr (R >= 8) {
+            if (a.n == 248320 && b.n == 0) {
+                batched_q8<R, 4, 64, true><<<a.n / 4, 128, 0, s>>>(a, b, x, nb);
+                return;
+            }
         }
         constexpr int tile = R >= 8 ? 4 : 2;
         const unsigned large = (a.n + tile - 1) / tile + (b.n + tile - 1) / tile;
@@ -498,6 +530,23 @@ void dense(const void* w, const void* x, float* y, int k, int n, int rows, void*
     default: std::abort();
     }
     check_launch("batched Q8_0");
+}
+
+void gated_down(const void* w, const void* x, float* y, int n, int rows, const float* gate, void* stream) {
+    const Matrix a{static_cast<const block_q8_0*>(w), y, n};
+    const auto* xq = static_cast<const block_q8_1*>(x);
+    const auto s = static_cast<hipStream_t>(stream);
+    const unsigned grid = (n + 3) / 4;
+    switch (rows) {
+#define HERD_GATED(R) case R: dense_short_q8<R, true><<<grid, 128, 0, s>>>(a, {}, xq, gate); break
+    HERD_GATED(1);  HERD_GATED(2);  HERD_GATED(3);  HERD_GATED(4);
+    HERD_GATED(5);  HERD_GATED(6);  HERD_GATED(7);  HERD_GATED(8);
+    HERD_GATED(9);  HERD_GATED(10); HERD_GATED(11); HERD_GATED(12);
+    HERD_GATED(13); HERD_GATED(14); HERD_GATED(15); HERD_GATED(16);
+#undef HERD_GATED
+    default: std::abort();
+    }
+    check_launch("gated Q8_0 down");
 }
 
 } // namespace herd::grouped_moe

@@ -84,8 +84,9 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         add_test(NAME herd.turbo3_overhaul COMMAND herd-turbo3-overhaul-test)
         target_sources(herd-hachi-attention-test PRIVATE tests/multislot_test.cpp)
         add_test(NAME herd.tq_multislot COMMAND herd-hachi-attention-test --check-multislot)
+        add_test(NAME herd.hachi_pair COMMAND herd-hachi-attention-test --pair-check)
         set_tests_properties(
-            herd.tq_multislot herd.turbo3_codec herd.turbo4_codec herd.saw4_codec herd.bfla_prefill
+            herd.hachi_pair herd.tq_multislot herd.turbo3_codec herd.turbo4_codec herd.saw4_codec herd.bfla_prefill
             herd.hachi_attention herd.vmm_kv_plane herd.turbo3_attention herd.turbo3_overhaul
             PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
 
@@ -104,6 +105,11 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
             ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/inkling2.cu
             PROPERTIES LANGUAGE HIP)
         add_executable(herd-sage-logits tests/sage_logits.cpp ${_quality_engine_sources})
+        # The private C++ engine objects need the same Dobby entry layout as
+        # the service. In particular, CET must not precede the lin_pair pad.
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$" AND NOT MSVC)
+            target_compile_options(herd-sage-logits PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fcf-protection=none>)
+        endif()
         set_source_files_properties(
             ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/engine.cpp
             ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/qwen35.cpp

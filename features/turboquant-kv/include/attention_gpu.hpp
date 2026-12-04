@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <hip/hip_runtime.h>
+
 namespace herd::bfla { struct DevicePlan; struct GroupPlan; }
 
 namespace herd::turbo3 {
@@ -91,12 +93,18 @@ struct Turbo3SeqsRow {
     // 128-pt Rademacher WHT rotated domain).
     const uint16_t* v_scales = nullptr;
     KvCodec codec = KvCodec::kTurbo3V;
-    // Optional distinct room for the second causal query (a bucket crossing).
+    // The short consecutive chain can cross at most one room boundary.
     int second_room = 0;
+
+    __host__ __device__ int room(int row) const {
+        return second_room && row >= room_change ? second_room : keys;
+    }
+    __host__ __device__ int max_room() const { return room(tokens - 1); }
     // Optional disjoint scratch for the last tail_heads query heads, packed
     // by query then head, with the same record stride as score.
     float* score_tail = nullptr;
     int tail_heads = 0;
+    int room_change = 1;
 };
 
 struct Turbo3Seqs {
@@ -153,7 +161,7 @@ void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
 // CAUSAL SAW4 graph nodes for fixed launch bounds. Individual dense slots
 // and their scratch/room may change on replay; tokens=0 marks a non-dense slot.
 void attend_saw4_device(const Turbo3SeqsRow* rows, int slots, int width, int splits,
-                        bool tiled, int kv_heads, float scale, void* stream);
+                        int kv_heads, float scale, void* stream);
 int saw_split_count(int room);
 
 // Single-sequence decode that keeps split-K records per kv head in score

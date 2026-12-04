@@ -1,44 +1,115 @@
 #include "grouped.hpp"
+#include "decode.hpp"
+#include "hook_pad.hpp"
+#include "prefill.hpp"
 
 #include <herd/patch.hpp>
-#include "engine.hpp"
+#include "qwen35.hpp"
+#include "mmq.hpp"
 
-#include <dobby.h>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
+#include <limits>
 
 namespace {
 using namespace strata::kernels;
-using strata::poly::Dev;
-using strata::poly::Engine;
-using strata::poly::Layer;
+using namespace strata::poly;
 namespace gm = herd::grouped_moe;
 
 constexpr char module[] = "grouped-moe";
+constexpr int ggml_f32 = 0, ggml_q8_0 = 8;
 decltype(&native_mmvq_ids_group) original_group;
 decltype(&native_mmvq_ids) original_ids;
 decltype(&native_q8_0_mmvq) original_dense;
 decltype(&native_mmvq_pair) original_pair;
+decltype(&native_quantize_q8_1) original_quantize;
+decltype(&swiglu_clamp_rows) original_swiglu_rows;
+decltype(&gemm_iq_i8_grouped) original_prefill;
+decltype(&gemv_f32) original_fp32;
+decltype(&gemv_pair) original_fp32_pair;
+bool (*original_route_card)(Qwen35*, int, int, int32_t*, float*);
+void (*original_shared)(Qwen35*, const Layer&, int, int);
 bool (*original_moe)(Engine*, Layer&, int, int);
 void (*original_lin)(Engine*, const Dev&, const float*, float*, int, const void*, int);
+void (*original_lin_pair)(Engine*, const Dev&, const Dev&, const float*, float*, float*, int, const void*);
 
 // Reuse the engine scratch for both cohort widths. Defer grouping until a
 // product actually needs it, since some formats bypass the grouped kernels.
-struct RouteCohort { void* buffer; const int32_t* ids; bool ready; };
+struct RouteCohort {
+    Engine* engine;
+    void* buffer;
+    const int32_t* ids;
+    bool group_consumer;
+    bool ready = false;
+    int quantized_width = 0;
+};
 thread_local RouteCohort* current_route;
 
 bool moe_card(Engine* e, Layer& layer, int index, int rows) {
     const int count = rows * e->n_used_;
-    if (rows < 2 || count < 2 || count > gm::max_assignments || !e->d_grp_)
+    if (rows < 1 || rows > gm::max_rows || count > gm::max_assignments)
         return original_moe(e, layer, index, rows);
-    RouteCohort current{e->d_grp_, e->d_ids_, false};
+    void* buffer = rows >= 2 && count >= 2 ? e->d_grp_ : nullptr;
+    const bool group_consumer = buffer &&
+        (gm::routed_supported(layer.gu_type, e->n_embd_) ||
+         (layer.mixed() && gm::routed_supported(layer.u_type, e->n_embd_)) ||
+         gm::routed_supported(layer.d_type, e->n_ff_exp_));
+    RouteCohort current{e, buffer, e->d_ids_, group_consumer};
     struct Restore {
         RouteCohort* previous;
         ~Restore() { current_route = previous; }
     } restore{current_route};
     current_route = &current;
     return original_moe(e, layer, index, rows);
+}
+
+bool route_card(Qwen35* e, int il, int rows, int32_t* ids, float* weights) {
+    auto* c = current_route;
+    if (!c || c->engine != e || !c->group_consumer || c->ids != ids ||
+        e->n_used_ != 8 || e->n_expert_ <= 128 || e->n_expert_ > 256 ||
+        (e->block_pass_ && e->coreset_ > 0.0f))
+        return original_route_card(e, il, rows, ids, weights);
+    gm::route_groups(e->rl_, e->n_expert_, rows, ids, weights, c->buffer, e->st_);
+    c->ready = true;
+    return true;
+}
+
+void swiglu_rows(const float* gate_up, float* out, int width, int count, float limit,
+                 void* stream, const ExpertScales* scales) {
+    auto* c = current_route;
+    if (!c || gate_up != c->engine->g_ || out != c->engine->h_ || stream != c->engine->st_ ||
+        width != c->engine->n_ff_exp_ || width % 32 || (scales && (scales->gate || scales->up) && !scales->ids)) {
+        original_swiglu_rows(gate_up, out, width, count, limit, stream, scales);
+        return;
+    }
+    gm::routed_swiglu_q8(gate_up, out, c->engine->q8_, width, count, limit,
+                        scales ? *scales : ExpertScales{}, stream);
+    c->quantized_width = width * count;
+}
+
+void quantize(const float* x, void* q, int width, int cols, void* stream) {
+    auto* c = current_route;
+    // In the pinned moe_card, the only other operation between these calls
+    // changes routing weights, not the activation or Q8 scratch.
+    if (c && c->quantized_width && c->quantized_width == width && x == c->engine->h_ && q == c->engine->q8_ &&
+        cols == 1 && stream == c->engine->st_) {
+        c->quantized_width = 0;
+        return;
+    }
+    original_quantize(x, q, width, cols, stream);
+}
+
+void fp32(const float* w, const float* x, float* y, int k, int n, int per, int rows, void* stream) {
+    if (k == gm::fp32_k && per == n && rows >= 1 && rows <= gm::max_rows)
+        gm::fp32(w, x, y, n, rows, stream);
+    else original_fp32(w, x, y, k, n, per, rows, stream);
+}
+
+void fp32_pair(int type, const void* w, const void* w2, const float* x, float* y, float* y2,
+               int k, int n, int n2, int rows, void* stream) {
+    if (type == 0 && k == gm::fp32_k && rows >= 1 && rows <= gm::max_rows)
+        gm::fp32(static_cast<const float*>(w), x, y, n, rows, stream, static_cast<const float*>(w2), y2, n2);
+    else original_fp32_pair(type, w, w2, x, y, y2, k, n, n2, rows, stream);
 }
 
 void make_groups(const int32_t* ids, int count, void* scratch, void* stream) {
@@ -83,7 +154,44 @@ bool pair(int type, const void* a, const void* b, const void* x, float* ya, floa
     return true;
 }
 
+void shared(Qwen35* e, const Layer& layer, int index, int rows) {
+    const auto& down = layer.sh_down;
+    const auto& gate = e->blocks_[index].sh_gate_inp;
+    if (rows < 1 || rows > gm::max_rows || down.type != ggml_q8_0 || down.n_in != 512 || down.scale != 1.0f ||
+        gate.type != ggml_f32 || gate.n_in != gm::fp32_k || gate.n_out != 1 || gate.scale != 1.0f ||
+        e->n_ff_shexp_ != down.n_in || !native_mmvq_multi_exact() ||
+        native_q8_0_packed_lookup(down.p, nullptr, nullptr, nullptr, nullptr)) {
+        original_shared(e, layer, index, rows);
+        return;
+    }
+    e->lin_pair(layer.sh_gate, layer.sh_up, e->xn_, e->g_, e->u_, rows, e->xq_);
+    gm::shared_swiglu_q8(e->g_, e->u_, e->q8_, down.n_in, rows, e->clamp_shexp_[index], e->st_,
+                         static_cast<const float*>(gate.p), e->xn_, e->sg_);
+    gm::gated_down(down.p, e->q8_, e->fo_, down.n_out, rows, e->sg_, e->st_);
+}
+
+bool routed_prefill(int type, const void* w, size_t stride, int n, int k, const void* x, int64_t rows,
+                    const int32_t* bounds, int matrices, int max_rows, const int32_t* ids, float* y, int64_t ld,
+                    void* stream, const int32_t* from, const int64_t* offsets) {
+    const bool shape = (k == 2048 && n == 1024) || (k == 512 && n == 2048);
+    // The oversized 128-row upstream tile is the measured spill-heavy case.
+    if (type == 18 && shape && bounds && max_rows > 64 &&
+        gemm_iq_i8_takes(type, k) &&
+        gm::prefill_i8(type, w, stride, n, k, x, rows, bounds, matrices, max_rows, ids, y, ld, stream, from, offsets))
+        return true;
+    return original_prefill(type, w, stride, n, k, x, rows, bounds, matrices, max_rows, ids, y, ld, stream, from, offsets);
+}
+
 void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const void* xq, int rows_per_x) {
+    // Use the prompt's planar INT8 buffer, not the decode Q8_1 image.
+    const bool shape = (w.n_in == 2048 && (w.n_out == 512 || w.n_out == 4096 || w.n_out == 8192)) ||
+                       (w.n_in == 4096 && w.n_out == 2048);
+    if (w.type == ggml_q8_0 && shape && rows >= 512 && rows <= 65535 * 64 &&
+        e->mmq_ && !e->prompt_lent_ && !e->work_lent_ && Mmq::int8(w.type, w.n_in)) {
+        Mmq::quantize(x, nullptr, e->mqx_, w.type, w.n_in, w.n_in, rows, e->st_);
+        gm::prefill_i8(w.type, w.p, 0, w.n_out, w.n_in, e->mqx_, rows, nullptr, 1, rows, nullptr, y, w.n_out, e->st_);
+        return;
+    }
     // Below kStageRows, the upstream path would prepare these same Q8_1
     // bytes and split the projection into an 8-row call and a remainder.
     if (w.type != 8 || rows <= 8 || !dense_ok(w.p, w.n_in, w.n_out, rows)) {
@@ -97,30 +205,42 @@ void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const 
     gm::dense(w.p, xq, y, w.n_in, w.n_out, rows, e->st_);
 }
 
-// Clang's x86 patch pad is 15-byte NOP + one NOP. The pinned Dobby
-// decoder treats 0F 1F as having no ModR/M and can resume in the middle
-// of the pad. Normalize the compiler-owned pad before Dobby sees it.
-void normalize_hip_pad(void* target, const char* symbol) {
-    constexpr unsigned char clang_pad[] = {
-        0x66, 0x66, 0x66, 0x66, 0x66, 0x2e, 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x02, 0x00, 0x00, 0x90,
-    };
-    unsigned char nops[sizeof(clang_pad)];
-    std::memset(nops, 0x90, sizeof(nops));
-    if (std::memcmp(target, clang_pad, sizeof(clang_pad)) != 0 ||
-        DobbyCodePatch(target, nops, sizeof(nops)) != 0) {
-        std::fprintf(stderr, "[herd] grouped-moe: incompatible HIP hook pad for %s\n", symbol);
-        std::abort();
+void lin_pair(Engine* e, const Dev& a, const Dev& b, const float* x, float* ya, float* yb, int rows, const void* xq) {
+    // The audited callers provide Q8_1 for the common input. Keep the
+    // original quantization and scaling paths for all other calls.
+    static_assert(gm::max_rows == 16); // below the pinned upstream kStageRows (32)
+    if (rows > 8 && rows <= gm::max_rows && xq && ya && yb && e->st_ &&
+        a.type == ggml_q8_0 && b.type == ggml_q8_0 && a.n_in == b.n_in &&
+        a.scale == 1.0f && b.scale == 1.0f &&
+        dense_ok(a.p, a.n_in, a.n_out, rows) && dense_ok(b.p, b.n_in, b.n_out, rows) &&
+        a.n_out <= std::numeric_limits<int>::max() - b.n_out) {
+        const auto first = reinterpret_cast<uintptr_t>(ya), second = reinterpret_cast<uintptr_t>(yb);
+        const auto bytes = size_t(first <= second ? a.n_out : b.n_out) * rows * sizeof(float);
+        if ((first <= second ? second - first : first - second) >= bytes) {
+            gm::dense(a.p, xq, ya, a.n_in, a.n_out, rows, e->st_, b.p, yb, b.n_out);
+            return;
+        }
     }
+    original_lin_pair(e, a, b, x, ya, yb, rows, xq);
 }
 
 int register_seams() {
-    const struct { const char* symbol; const char* name; void* replacement; void** original; } seams[] = {
-        {"_ZN6strata7kernels21native_mmvq_ids_groupEPKiiPvS3_", "grouped-moe.assignments", herd::raw(&make_groups), reinterpret_cast<void**>(&original_group)},
-        {"_ZN6strata7kernels15native_mmvq_idsEiRKNS0_7MmvqIdsEiiiPv", "grouped-moe.routed", herd::raw(&routed), reinterpret_cast<void**>(&original_ids)},
-        {"_ZN6strata7kernels16native_q8_0_mmvqEPKvS2_PfiiiPv", "grouped-moe.q8", herd::raw(&dense), reinterpret_cast<void**>(&original_dense)},
-        {"_ZN6strata7kernels16native_mmvq_pairEiPKvS2_S2_PfS3_iiiPvi", "grouped-moe.q8-pair", herd::raw(&pair), reinterpret_cast<void**>(&original_pair)},
+    enum class Pad { none, clang, compiler };
+    const struct { const char* symbol; const char* name; void* replacement; void** original; Pad pad = Pad::none; } seams[] = {
+        {"_ZN6strata4poly6Engine8lin_pairERKNS0_3DevES4_PKfPfS7_iPKv", "grouped-moe.wide-q8-pair", herd::raw(&lin_pair), reinterpret_cast<void**>(&original_lin_pair), Pad::compiler},
+        {"_ZN6strata7kernels21native_mmvq_ids_groupEPKiiPvS3_", "grouped-moe.assignments", herd::raw(&make_groups), reinterpret_cast<void**>(&original_group), Pad::clang},
+        {"_ZN6strata7kernels15native_mmvq_idsEiRKNS0_7MmvqIdsEiiiPv", "grouped-moe.routed", herd::raw(&routed), reinterpret_cast<void**>(&original_ids), Pad::clang},
+        {"_ZN6strata7kernels16native_q8_0_mmvqEPKvS2_PfiiiPv", "grouped-moe.q8", herd::raw(&dense), reinterpret_cast<void**>(&original_dense), Pad::clang},
+        {"_ZN6strata7kernels16native_mmvq_pairEiPKvS2_S2_PfS3_iiiPvi", "grouped-moe.q8-pair", herd::raw(&pair), reinterpret_cast<void**>(&original_pair), Pad::clang},
         {"_ZN6strata4poly6Engine8moe_cardERNS0_5LayerEii", "grouped-moe.wide-route", herd::raw(&moe_card), reinterpret_cast<void**>(&original_moe)},
-        {"_ZN6strata4poly6Engine7lin_rawERKNS0_3DevEPKfPfiPKvi", "grouped-moe.wide-q8", herd::raw(&lin_raw), reinterpret_cast<void**>(&original_lin)},
+        {"_ZN6strata4poly6Engine7lin_rawERKNS0_3DevEPKfPfiPKvi", "grouped-moe.wide-q8", herd::raw(&lin_raw), reinterpret_cast<void**>(&original_lin), Pad::compiler},
+        {"_ZN6strata7kernels18gemm_iq_i8_groupedEiPKvmiiS2_lPKiiiS4_PflPvS4_PKl", "grouped-moe.routed-prefill", herd::raw(&routed_prefill), reinterpret_cast<void**>(&original_prefill), Pad::compiler},
+        {"_ZN6strata4poly8gemv_f32EPKfS2_PfiiiiPv", "grouped-moe.fp32", herd::raw(&fp32), reinterpret_cast<void**>(&original_fp32), Pad::clang},
+        {"_ZN6strata4poly9gemv_pairEiPKvS2_PKfPfS5_iiiiPv", "grouped-moe.fp32-pair", herd::raw(&fp32_pair), reinterpret_cast<void**>(&original_fp32_pair), Pad::clang},
+        {"_ZN6strata4poly6Qwen3510moe_sharedERKNS0_5LayerEii", "grouped-moe.shared-decode", herd::raw(&shared), reinterpret_cast<void**>(&original_shared)},
+        {"_ZN6strata4poly6Qwen3510route_cardEiiPiPf", "grouped-moe.route-group", herd::raw(&route_card), reinterpret_cast<void**>(&original_route_card)},
+        {"_ZN6strata4poly17swiglu_clamp_rowsEPKfPfiifPvPKNS0_12ExpertScalesE", "grouped-moe.routed-swiglu", herd::raw(&swiglu_rows), reinterpret_cast<void**>(&original_swiglu_rows), Pad::clang},
+        {"_ZN6strata7kernels20native_quantize_q8_1EPKfPviiS3_", "grouped-moe.routed-quantize", herd::raw(&quantize), reinterpret_cast<void**>(&original_quantize), Pad::clang},
     };
     for (const auto& seam : seams) {
         void* target = herd::resolve(seam.symbol);
@@ -128,13 +248,13 @@ int register_seams() {
             std::fprintf(stderr, "[herd] grouped-moe: required symbol %s not found\n", seam.symbol);
             std::abort();
         }
-        if (std::strncmp(seam.symbol, "_ZN6strata7kernels", sizeof("_ZN6strata7kernels") - 1) == 0)
-            normalize_hip_pad(target, seam.symbol);
+        if (seam.pad != Pad::none)
+            gm::prepare_hook_pad(target, seam.symbol, seam.pad == Pad::compiler);
         (void)herd::add_for(module, seam.name, target, seam.replacement, seam.original, nullptr);
     }
     return std::size(seams);
 }
 } // namespace
 
-HERD_MODULE(grouped_moe, "grouped-moe", "HIP grouped expert and multi-row Q8_0 decode", nullptr,
+HERD_MODULE(grouped_moe, "grouped-moe", "HIP grouped experts, multi-row FP32/Q8_0, and fused MoE decode", nullptr,
             false, nullptr, register_seams, nullptr)

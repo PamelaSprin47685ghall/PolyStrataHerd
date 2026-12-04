@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace strata::poly { class Qwen35; }
+
 namespace herd::leapquant {
 
 // LQV8HEAD encodes Eq.7-smoothed residuals in aligned 16-key tiles. The
@@ -174,6 +176,40 @@ void leap_gdn_verify_layer_device(const VerifyBatch* batch, int slots, float* wo
 // live state. Capture and reuse graphs only with matching masks/pointers.
 void leap_gdn_verify_keep(const VerifyBatch& batch, const float* workspace, unsigned kept,
     int heads, int keys, void* stream, const Config& cfg);
+
+// Settle contiguous compact layers in one launch; pointers name the first layer.
+void leap_gdn_verify_keep_layers(const VerifyBatch& batch, const float* workspace, unsigned kept,
+    int heads, int keys, int layers, std::size_t layer_floats, std::size_t workspace_floats,
+    void* stream, const Config& cfg);
+
+// V2 reuses VerifyBatch's layout; offers is now a two-bit draft count per
+// active slot. Slot rows stay contiguous (anchor first). Both the plan upload
+// and layer launches are stream ordered; prepare before forward/capture and
+// clear with the existing clear_batch_verifier() after forward. Draft counts
+// are device inputs and do not specialize the captured kernel sequence.
+void prepare_batch_verifier_v2(strata::poly::Qwen35&, VerifyBatch* host, VerifyBatch* device,
+    const int* slots, int count, std::uint32_t offers_packed);
+void settle_batch_verifier_v2(strata::poly::Qwen35&, const int* slots, int count,
+    std::uint32_t offers_packed, std::uint32_t kept_packed);
+
+// Full V2 arena for opt_.batch >= 2: eight deferred records per layer,
+// followed by one reusable layer of four virtual slots.
+std::size_t leap_gdn_verify_bytes_v2(int layers, int heads, int channels);
+
+// `virtual_heads` points at the one-layer tail of the arena, and `workspace`
+// at this layer's eight records. Device plans may change before graph replay
+// as long as their slot count is unchanged. The value variant binds eager rows.
+void leap_gdn_verify_layer_v2(const VerifyBatch& batch, float* workspace, PackedHead* virtual_heads,
+    const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
+    const float* dt, const float* a, const float* z, const float* o_norm,
+    float* out, int heads, int keys, float eps, void* stream, const Config& cfg);
+void leap_gdn_verify_layer_device_v2(const VerifyBatch* batch, int slots, float* workspace,
+    PackedHead* virtual_heads, const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
+    const float* dt, const float* a, const float* z, const float* o_norm,
+    float* out, int heads, int keys, float eps, void* stream, const Config& cfg);
+void leap_gdn_verify_keep_layers_v2(const VerifyBatch& batch, const float* workspace, std::uint32_t kept_packed,
+    int heads, int keys, int layers, std::size_t layer_floats, std::size_t workspace_floats,
+    void* stream, const Config& cfg);
 
 // Chunkwise WY prefill: FP32 through the full prompt block and a single
 // compact encode at the boundary. The FP32 primitive uses caller-owned

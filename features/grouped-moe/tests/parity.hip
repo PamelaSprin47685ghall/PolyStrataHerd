@@ -75,7 +75,7 @@ void compare(const std::vector<float>& ref, const std::vector<float>& got, int t
         peak = std::max(peak, std::abs(double(ref[i])));
         max_abs = std::max(max_abs, std::abs(delta));
     }
-    if (!(error <= norm * 1e-8 && max_abs <= peak * 5e-6)) {
+    if (!(error <= norm * 1e-10 && max_abs <= peak * 5e-6)) {
         std::fprintf(stderr, "rel-L2=%g max-abs=%g peak=%g\n", std::sqrt(error / norm), max_abs, peak);
         require(false, "upstream numerical parity", type, rows);
     }
@@ -242,7 +242,7 @@ int main(int argc, char** argv) {
     if (head) {
         dense(2048, 248320, 0, x, rng, stream);
     } else {
-        dense(2048, 8192, 6144, x, rng, stream);
+        dense(2048, 8192, 4096, x, rng, stream);
         dense(512, 2048, 0, x, rng, stream);
         dense(2048, 512, 515, x, rng, stream);
         dense(2048, 32, 32, x, rng, stream);

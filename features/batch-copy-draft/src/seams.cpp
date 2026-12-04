@@ -1,5 +1,6 @@
 #include "policy.hpp"
 #include "decode.hpp"
+#include "history.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,7 +11,6 @@
 #include <herd/patch.hpp>
 #include "engine.hpp"
 #include "qwen35.hpp"
-#include "strata/spec/suffix_drafter.hpp"
 #include <leapquant/gdn_leap_gpu.hpp>
 
 #include <chrono>
@@ -29,7 +29,6 @@ using herd::batch_copy::Proposal;
 using herd::batch_copy::max_slots;
 using strata::poly::Engine;
 using strata::poly::Qwen35;
-using strata::spec::SuffixDrafter;
 using Clock = std::chrono::steady_clock;
 using Tokens = std::vector<int32_t>;
 
@@ -101,7 +100,7 @@ bool trace_enabled() {
 }
 
 struct SlotDraft {
-    std::optional<SuffixDrafter> history;
+    std::optional<herd::batch_copy::History> history;
     Clock::time_point since;
     Proposal proposal;
 };
@@ -395,7 +394,7 @@ bool parse_gen(const std::string& line, long long& max_new, SamplingLayout& samp
     // as when this exact prompt was co-read, with no transfer through seq 0.
     const int seq = slot + 1;
     try {
-        herd::batch_copy::cohort_step(e, &seq, &ids.back(), 1, nullptr, false);
+        herd::batch_copy::cohort_step(e, &seq, &ids.back(), 1, nullptr, nullptr, false);
     } catch (const strata::poly::KvFull&) {
         return parsed;  // no row was run; native admission handles the limit
     }
@@ -442,6 +441,7 @@ bool step(const void* closure) {
     int n = 0;
     std::array<int, max_slots> seqs, kept;
     std::array<int32_t, max_slots> feed, guesses;
+    std::array<int32_t, 3 * max_slots> chains;
     bool greedy = true;
     for (int b = 0; b < slot_count; ++b) {
         const auto sl = slot(b);
@@ -459,27 +459,39 @@ bool step(const void* closure) {
     }
     const bool lean = herd::batch_copy::lean_decode(e);
     if (lean && !e.all_cached()) return original_step(closure);
-    int room = run.width ? std::max(0, e.step_rows_alone() - n) : 0;
+    const bool multi = lean && herd::batch_copy::multi_decode(e);
+    int room = run.width ? std::max(0, (lean ? herd::batch_copy::cohort_capacity(e) : e.step_rows_alone()) - n) : 0;
     if (room <= 0 && !lean) return original_step(closure);
     int proposed = 0, pairs = 0;
     try {
+        std::array<int, max_slots> available{}, assigned{};
+        std::array<long long, max_slots> produced{};
         for (int i = 0; i < n; ++i) {
             guesses[i] = -1;
-            if (room == 0) continue;
             const int b = seqs[i] - 1;
+            produced[i] = slot(b).produced();
+            if (room == 0) continue;
             auto& sd = run.slots[b];
             proposed += prepare(slot(b), sd, run);
-            if (sd.proposal.pending()) {
-                guesses[i] = sd.proposal.front();
-                --room;
-                ++pairs;
-            }
+            const auto context_room = std::max<long long>(0, e.max_context() - std::ssize(slot(b).held()) - 1);
+            available[i] = std::min<long long>(sd.proposal.end - sd.proposal.begin, context_room);
+            available[i] = herd::batch_copy::draft_room(slot(b).held().size(), e.max_context(), available[i]);
+        }
+        herd::batch_copy::allocate_drafts(available.data(), produced.data(), n,
+                                          std::min(room, 8), multi ? 3 : 1, assigned.data());
+        for (int i = 0; i < n; ++i) {
+            if (!assigned[i]) continue;
+            const auto& proposal = run.slots[seqs[i] - 1].proposal;
+            guesses[i] = proposal.front();
+            for (int j = 0; j < assigned[i]; ++j) chains[3 * i + j] = proposal.ids[proposal.begin + j];
+            pairs += assigned[i];
         }
         if (!pairs && !lean) return original_step(closure);
         struct Scope { ~Scope() { verifying = nullptr; } } scope;
         verifying = &e;
         if (lean) {
-            herd::batch_copy::cohort_step(e, seqs.data(), feed.data(), n, pairs ? guesses.data() : nullptr, true);
+            herd::batch_copy::cohort_step(e, seqs.data(), feed.data(), n, pairs ? chains.data() : nullptr,
+                                            pairs ? assigned.data() : nullptr, true);
         } else {
             e.step_picks();
             e.step(seqs.data(), feed.data(), n, guesses.data());
@@ -490,39 +502,34 @@ bool step(const void* closure) {
             const auto sl = slot(b);
             auto& draft = run.slots[b].proposal;
             sl.held().push_back(feed[i]);
-            const int32_t picked = e.picked(row++);
-            kept[i] = 1;
-            const bool more = sl.emit(b, picked, run);
-            if (guesses[i] < 0) {
-                draft.clear();
-                continue;
-            }
-            const int32_t bonus = e.picked(row++);
-            ++checked;
-            if (!draft.check(picked) || !more) {
-                ++rewound;
-                draft.clear();
-                continue;
-            }
-            ++accepted;
-            kept[i] = 2;
-            sl.held().push_back(picked);
-            if (draft.pending()) {
-                // The second proposal is checked by the first guess's logits.
-                // It is the next anchor (emitted but not yet fed), not a kept row.
-                ++checked;
-                if (draft.check(bonus)) ++accepted;
-            }
-            if (!sl.emit(b, bonus, run)) draft.clear();
+            const int offered = assigned[i];
+            const int accepted_rows = herd::batch_copy::accept_chain(draft, offered,
+                [&](int j) { return e.picked(row + j); },
+                [&](int32_t token) { return sl.emit(b, token, run); },
+                [&](int32_t token) { sl.held().push_back(token); });
+            row += 1 + offered;
+            kept[i] = 1 + accepted_rows;
+            checked += offered;
+            accepted += accepted_rows;
+            if (offered && !accepted_rows) ++rewound;
+            if (!offered) draft.clear();
         }
         if (pairs) {
-            if (lean) herd::batch_copy::cohort_keep(e, seqs.data(), guesses.data(), n, kept.data());
+            if (lean) herd::batch_copy::cohort_keep(e, seqs.data(), chains.data(), assigned.data(), n, kept.data());
             else e.keep_step(kept.data());
         }
-        if (run.trace)
-            std::fprintf(stderr, "[herd-batch-copy] active=%d proposed=%d offered=%d accepted=%d pairs=%d rewound=%d bonus=%d resident=%d/%d cpu=%lld graphs=%zu\n",
-                         n, proposed, checked, accepted, pairs, rewound, pairs - rewound,
-                         e.cached_experts(), e.total_experts(), static_cast<long long>(e.stats_.cpu_experts), e.step_used_.size());
+        if (run.trace) {
+            uint32_t offers = 0, keeps = 0, active_slots = 0;
+            for (int i = 0; i < n; ++i) {
+                offers |= uint32_t(assigned[i]) << (2 * i);
+                keeps |= uint32_t(kept[i] - 1) << (2 * i);
+                active_slots |= 1u << (seqs[i] - 1);
+            }
+            std::fprintf(stderr, "[herd-batch-copy] active=%d proposed=%d offered=%d accepted=%d pairs=%d rewound=%d bonus=%d resident=%d/%d cpu=%lld graphs=%zu v2=%d slots=%x offers=%x keeps=%x\n",
+                         n, proposed, checked, accepted, pairs, rewound, accepted,
+                         e.cached_experts(), e.total_experts(), static_cast<long long>(e.stats_.cpu_experts),
+                         e.step_used_.size(), multi, active_slots, offers, keeps);
+        }
     } catch (const strata::poly::KvFull& error) {
         // Only step()'s coverage preflight throws KvFull; no rows were run.
         // Retry the ordinary anchors: speculative coverage need not fit.

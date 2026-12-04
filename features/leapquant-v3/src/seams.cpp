@@ -163,6 +163,7 @@ void* gdn_orig = nullptr;
 using herd::leapquant::VerifyBatch;
 thread_local const VerifyBatch* graph_verifier = nullptr;
 thread_local int graph_slots = 0;
+thread_local int chain_rows = 0;  // zero selects the legacy arena stride
 #endif
 
 struct ScratchBinding {
@@ -188,6 +189,32 @@ void gdn_leap(Qwen35* e, Qwen35::Block& B, int n) {
     e->lin_pair(B.wqkv, B.wz, e->xn_, e->proj_, e->z_, n, e->xq_);
     e->lin_pair(B.alpha, B.beta, e->xn_, e->alpha_, e->beta_, n, e->xq_);
 #if !defined(STRATA_GPU_METAL)
+    if (chain_rows) {
+        if (n != chain_rows) {
+            std::fprintf(stderr, "leapquant-v3: v2 plan has %d rows, forward has %d\n", chain_rows, n);
+            std::abort();
+        }
+        using namespace herd::leapquant;
+        const size_t layer = (B.past - e->state_) / (size_t(3) * e->conv_dim_ + compact_layer_s_floats(e));
+        const size_t stride = leap_gdn_verify_bytes(VerifyBatch::kMax, e->v_heads_, e->conv_dim_) / sizeof(float);
+        float* records = e->step_snap_ + stride * layer;
+        if (n == graph_slots) {
+            // Anchor-only rounds already have their own row/slot-count graph key.
+            leap_gdn_verify_layer_device(graph_verifier + layer, graph_slots, records,
+                e->proj_, strata::poly::fp(B.conv), e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt),
+                strata::poly::fp(B.a), e->z_, strata::poly::fp(B.o_norm), e->gated_,
+                e->v_heads_, e->k_heads_, e->rms_eps_, e->st_, cfg);
+        } else {
+            auto* virtual_heads = reinterpret_cast<PackedHead*>(e->step_snap_ + stride * e->n_gdn_);
+            leap_gdn_verify_layer_device_v2(graph_verifier + layer, graph_slots, records, virtual_heads,
+                e->proj_, strata::poly::fp(B.conv), e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt),
+                strata::poly::fp(B.a), e->z_, strata::poly::fp(B.o_norm), e->gated_,
+                e->v_heads_, e->k_heads_, e->rms_eps_, e->st_, cfg);
+        }
+        e->lin(B.wo, e->gated_, e->ao_, n);
+        trace_gdn(n, true);
+        return;
+    }
     if (herd::batch_copy::in_cohort && herd::batch_copy::in_cohort(*e)) {
         if (graph_verifier) {
             const size_t layer = (B.past - e->state_) / (size_t(3) * e->conv_dim_ + compact_layer_s_floats(e));
@@ -204,6 +231,11 @@ void gdn_leap(Qwen35* e, Qwen35::Block& B, int n) {
         for (int i = 0; i < n;) {
             const int seq = e->rows_of_[i].seq;
             const bool paired = i + 1 < n && e->rows_of_[i + 1].seq == seq;
+            if (batch.n == VerifyBatch::kMax ||
+                (paired && i + 2 < n && e->rows_of_[i + 2].seq == seq)) {
+                std::fprintf(stderr, "leapquant-v3: cohort verifier requires at most eight slots and one draft per slot\n");
+                std::abort();
+            }
             batch.past[batch.n] = e->seq_state(seq, B.past);
             batch.state[batch.n] = e->seq_state(seq, B.s);
             if (paired) batch.offers |= 1u << batch.n;
@@ -417,7 +449,27 @@ void prepare_batch_verifier(Qwen35& e, VerifyBatch* host, VerifyBatch* device,
     graph_verifier = device;
     graph_slots = slots;
 }
-void clear_batch_verifier() { graph_verifier = nullptr; }
+void prepare_batch_verifier_v2(Qwen35& e, VerifyBatch* host, VerifyBatch* device,
+    const int* slots, int count, std::uint32_t offers_packed) {
+    if (count < 1 || count > VerifyBatch::kMax || (offers_packed >> (2 * count)) ||
+        e.opt_.batch < 2 || !e.step_snap_) {
+        std::fprintf(stderr, "leapquant-v3: invalid v2 verifier arena or plan\n");
+        std::abort();
+    }
+    const int offers = __builtin_popcount(offers_packed & 0x5555u) +
+                       2 * __builtin_popcount(offers_packed & 0xaaaau);
+    if (offers > VerifyBatch::kMax) {
+        std::fprintf(stderr, "leapquant-v3: v2 plan exceeds eight drafts\n");
+        std::abort();
+    }
+    prepare_batch_verifier(e, host, device, slots, count, offers_packed);
+    chain_rows = count + offers;
+}
+
+void clear_batch_verifier() {
+    graph_verifier = nullptr;
+    chain_rows = 0;
+}
 #endif
 
 void settle_batch_verifier(strata::poly::Qwen35& e, const int* slots, int count,
@@ -425,19 +477,51 @@ void settle_batch_verifier(strata::poly::Qwen35& e, const int* slots, int count,
     if (!kept) return;
     rebind_compact_gdn_ptrs(&e);
     const size_t stride = leap_gdn_verify_bytes(e.opt_.batch, e.v_heads_, e.conv_dim_) / sizeof(float);
+    const size_t layer_floats = size_t(3) * e.conv_dim_ + compact_layer_s_floats(&e);
     VerifyBatch batch{};
     batch.n = count;
     batch.offers = offers;
+    int layers = 0;
+    std::size_t first_layer = 0;
     for (int il = e.lo_; il < e.hi_; ++il) {
         const auto& b = e.blocks_[il];
         if (!b.gdn) continue;
+        if (layers++ != 0) continue;
+        first_layer = (b.past - e.state_) / layer_floats;
         for (int i = 0; i < count; ++i) {
             batch.past[i] = e.seq_state(slots[i], b.past);
             batch.state[i] = e.seq_state(slots[i], b.s);
         }
-        leap_gdn_verify_keep(batch, e.step_snap_ + stride * ((b.past - e.state_) /
-            (size_t(3) * e.conv_dim_ + compact_layer_s_floats(&e))),
-            kept, e.v_heads_, e.k_heads_, e.st_, leap_cfg());
+    }
+    if (layers)
+        leap_gdn_verify_keep_layers(batch, e.step_snap_ + stride * first_layer, kept,
+            e.v_heads_, e.k_heads_, layers, layer_floats, stride, e.st_, leap_cfg());
+}
+
+void settle_batch_verifier_v2(Qwen35& e, const int* slots, int count,
+    std::uint32_t offers_packed, std::uint32_t kept_packed) {
+    if (!kept_packed) return;
+    if (count < 1 || count > VerifyBatch::kMax || e.opt_.batch < 2 || !e.step_snap_) {
+        std::fprintf(stderr, "leapquant-v3: invalid v2 verifier arena or slot count\n");
+        std::abort();
+    }
+    rebind_compact_gdn_ptrs(&e);
+    const size_t stride = leap_gdn_verify_bytes(VerifyBatch::kMax, e.v_heads_, e.conv_dim_) / sizeof(float);
+    const size_t layer_floats = size_t(3) * e.conv_dim_ + compact_layer_s_floats(&e);
+    for (int il = e.lo_; il < e.hi_; ++il) {
+        const auto& b = e.blocks_[il];
+        if (!b.gdn) continue;
+        VerifyBatch batch{count, offers_packed};
+        const size_t first_layer = (b.past - e.state_) / layer_floats;
+        for (int i = 0; i < count; ++i) {
+            batch.past[i] = e.seq_state(slots[i], b.past);
+            batch.state[i] = e.seq_state(slots[i], b.s);
+        }
+        float* records = e.step_snap_ + stride * first_layer;
+        const int layers = e.n_gdn_ - first_layer;
+        leap_gdn_verify_keep_layers_v2(batch, records, kept_packed,
+            e.v_heads_, e.k_heads_, layers, layer_floats, stride, e.st_, leap_cfg());
+        return;
     }
 }
 

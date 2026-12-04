@@ -18,7 +18,9 @@ if(HERD_FEATURE_BATCH_COPY_DRAFT_ENABLED)
     foreach(_pin IN ITEMS
             "src/poly/main.cpp;86b5e32523b89e4eb53825079a31e09c0df6a38b462e90d00c015c505480cea3"
             "src/poly/engine.cpp;9461c9bdb96c9447983f46fc00448e012e03769e99313e787f9e61c12fa86a9d"
-            "src/poly/engine.hpp;c2d75b33c90bd8f81b0bc693e3702a1a86202fd2be0663ce27d1b6b839f9ba3a")
+            "src/poly/engine.hpp;c2d75b33c90bd8f81b0bc693e3702a1a86202fd2be0663ce27d1b6b839f9ba3a"
+            "src/spec/suffix_drafter.cpp;aeee3eb16627642e9e07c9765fd4946938b5c764f51304500403908d75e67325"
+            "include/strata/spec/suffix_drafter.hpp;ab154719dd72b23b9e4e540bc2f923be2bbbbad343b21fcf40116966720f963f")
         list(GET _pin 0 _source)
         list(GET _pin 1 _expected)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${HERD_UPSTREAM_ENGINE_DIR}/${_source}")
@@ -32,6 +34,12 @@ if(HERD_FEATURE_BATCH_COPY_DRAFT_ENABLED)
     if(HERD_BUILD_TESTS)
         herd_add_test(NAME herd.batch_copy_draft_policy TARGET herd-batch-copy-draft-policy-test
             SOURCES tests/policy_test.cpp WERROR)
+        herd_add_test(NAME herd.batch_copy_draft_history TARGET herd-batch-copy-draft-history-test
+            SOURCES tests/history_test.cpp ${HERD_UPSTREAM_ENGINE_DIR}/src/spec/suffix_drafter.cpp
+            INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/include WERROR)
+        add_executable(herd-batch-copy-draft-corpus-sim tests/corpus_sim.cpp ${HERD_UPSTREAM_ENGINE_DIR}/src/spec/suffix_drafter.cpp)
+        target_include_directories(herd-batch-copy-draft-corpus-sim PRIVATE ${HERD_UPSTREAM_ENGINE_DIR}/include)
+        set_target_properties(herd-batch-copy-draft-corpus-sim PROPERTIES CXX_STANDARD 20)
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
         add_test(NAME herd.batch_copy_draft_protocol COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_test.py $<TARGET_FILE:strata-poly>)

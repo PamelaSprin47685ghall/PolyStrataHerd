@@ -281,10 +281,25 @@ __device__ __forceinline__ float hc_block_max256(float v, int d, float* warp_buf
 
 // Decode each slab just once per plane. A constant reference row shifts the
 // moments before accumulation to avoid subtracting two large raw moments.
-__global__ void hachi_stage_gram(const int8_t* k_codes, const uint16_t* k_scales,
-                                 const unsigned char* v_codes, const uint16_t* v_scales,
-                                 float* out, const float* anchor, float* eb_energy, int kv_heads, int head,
-                                 int sink, int n_rot, int codec, bool value) {
+constexpr unsigned kSealBatch = 10;
+constexpr unsigned kSealJobs = 2 * kSealBatch;
+struct SealSource { const int8_t* k; const uint16_t* ks; const unsigned char* v; const uint16_t* vs; };
+struct GramBatch {
+    SealSource source[kSealBatch];
+    float* mean[kSealJobs];
+    float* energy[kSealJobs];
+    size_t stride;
+};
+
+__global__ void hachi_stage_gram(float* out, const float* anchor, int kv_heads, int first_head,
+                                 int sink, int n_rot, int codec, bool value, GramBatch batch) {
+    const int job = blockIdx.y, head = first_head + blockIdx.z;
+    const auto [k_codes, k_scales, v_codes, v_scales] = batch.source[job];
+    const int at = blockIdx.z * gridDim.y + job;
+    const size_t offset = at * batch.stride;
+    out += offset;
+    if (anchor) anchor += offset;
+    float* const eb_energy = batch.energy[at];
     const int i = blockIdx.x, d = threadIdx.x;
     float x = value ? hc_unpack_v(v_codes, v_scales, sink + int64_t(i), kv_heads, head, d, codec) :
                       hc_unpack_k(k_codes, k_scales, sink + int64_t(i), kv_heads, head, d, codec);
@@ -307,8 +322,10 @@ __global__ void hachi_stage_gram(const int8_t* k_codes, const uint16_t* k_scales
 // prefix, so nonfinite inputs cannot slip past the Gram validation.
 __global__ void hachi_gram_moments(const float* __restrict__ slab,
                                    float* __restrict__ gram, float* __restrict__ sums,
-                                   int rows, int dim, bool add) {
-    const int part = blockIdx.z, parts = gridDim.z;
+                                   int rows, int dim, bool add, int parts, size_t stride = 0) {
+    const int part = blockIdx.z % parts;
+    const size_t offset = (blockIdx.z / parts) * stride;
+    slab += offset; gram += offset; sums += offset;
     const int first = rows * part / parts, end = rows * (part + 1) / parts;
     const int tx = blockIdx.x, ty = blockIdx.y, t = threadIdx.x;
     if (tx == (dim + kGramTile - 1) / kGramTile) {
@@ -358,7 +375,10 @@ __global__ void hachi_gram_moments(const float* __restrict__ slab,
 }
 
 __global__ void hachi_center_gram(float* gram, const float* sums, const float* anchor,
-                                   float* mean, int dim, int parts, int rows) {
+                                   int dim, int parts, int rows, GramBatch batch) {
+    const size_t offset = blockIdx.z * batch.stride;
+    gram += offset; sums += offset; anchor += offset;
+    float* const mean = batch.mean[blockIdx.z];
     const int d = threadIdx.x;
     __shared__ float avg[kHeadDim];
     float x = 0.0f;
@@ -395,6 +415,17 @@ __global__ void hachi_eb_energy_kernel(const int8_t* __restrict__ k_codes,
     if (d == 0) scores[i] = e;
 }
 
+struct EbBatch {
+    SealSource source[kSealBatch];
+    const float* query[kSealBatch];
+    float* score[kSealJobs];
+    int start[kSealBatch];
+    size_t stride;
+    int layers;
+    int sink, mid;
+    float* logits;
+};
+
 constexpr int kEbTiles = 64;
 constexpr int kEbRowsPerBlock = 8;
 
@@ -421,46 +452,78 @@ __device__ __forceinline__ float hc_sum32(float v) {
 
 // Pass 1: one wave owns a key and reuses the decoded K across its GQA
 // group. Tiles and waves merge in a fixed order on every reseal.
-template <int HeadsPerKV>
-__global__ void hachi_eb_tile_stats(const float* obs_q, int obs_start,
+// SAW's eight wave-strided components draw from just two FP16 scales.
+// Fetch both once without changing the decoded FP32 values or dot order.
+template <bool Saw>
+__device__ __forceinline__ void load_eb_key(const int8_t* codes, const uint16_t* scales,
+                                            int row, int heads, int head, int lane, int codec,
+                                            float (&k)[8]) {
+    if constexpr (Saw) {
+        const auto location = int64_t(row) * heads + head;
+        const auto* src = reinterpret_cast<const uint8_t*>(codes) + location * 128 + (lane >> 1);
+        const auto* s = reinterpret_cast<const __half*>(scales) + location * 2;
+        const float lo = __half2float(s[0]), hi = __half2float(s[1]);
+        const int shift = (lane & 1) * 4;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            k[j] = float(hc_s4_unpack_nib((src[j * 16] >> shift) & 15u)) * (j < 4 ? lo : hi);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            k[j] = hc_unpack_k(codes, scales, row, heads, head, j * 32 + lane, codec);
+    }
+}
+
+template <int HeadsPerTile, bool Saw = false>
+__global__ __launch_bounds__(256, 2) void hachi_eb_tile_stats(const float* obs_q, int obs_start,
                                     const int8_t* k_codes, const uint16_t* k_scales,
                                     EbStats* partials, int heads, int kv_heads, int eb_head,
-                                    int seal_end, float scale, int codec_id) {
+                                    int seal_end, float scale, int codec_id, EbBatch batch, int head_tiles) {
+    const int at = blockIdx.z / head_tiles, job = at % batch.layers;
+    eb_head += at / batch.layers;
+    obs_q = batch.query[job]; obs_start = batch.start[job];
+    k_codes = batch.source[job].k; k_scales = batch.source[job].ks;
+    partials += at * batch.stride;
     const int w = blockIdx.x, tile = blockIdx.y;
     const int d = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int hpb = heads / kv_heads;
-    const int h0 = HeadsPerKV == 1 ? blockIdx.z : 0;
+    const int h0 = (blockIdx.z % head_tiles) * HeadsPerTile;
     const int r_limit = eb_causal_limit(obs_start, w, seal_end);
     const int first = int(int64_t(r_limit) * tile / kEbTiles);
     const int end = int(int64_t(r_limit) * (tile + 1) / kEbTiles);
     const float* query = obs_q + (int64_t(w) * heads + eb_head * hpb + h0) * kHeadDim;
-    float q[HeadsPerKV][8];
-    EbStats stats[HeadsPerKV];
+    float q[HeadsPerTile][8];
+    EbStats stats[HeadsPerTile];
     #pragma unroll
-    for (int h = 0; h < HeadsPerKV; ++h) {
+    for (int h = 0; h < HeadsPerTile; ++h) {
         stats[h] = {-INFINITY, 0.0f};
         #pragma unroll
         for (int j = 0; j < 8; ++j) q[h][j] = query[h * kHeadDim + j * 32 + d];
     }
     for (int r = first + wave; r < end; r += kEbRowsPerBlock) {
-        float dot[HeadsPerKV]{};
+        float dot[HeadsPerTile]{}, k[8];
+        load_eb_key<Saw>(k_codes, k_scales, r, kv_heads, eb_head, d, codec_id, k);
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const float k = hc_unpack_k(k_codes, k_scales, r, kv_heads, eb_head, j * 32 + d, codec_id);
             #pragma unroll
-            for (int h = 0; h < HeadsPerKV; ++h) dot[h] = fmaf(q[h][j], k, dot[h]);
+            for (int h = 0; h < HeadsPerTile; ++h) dot[h] = fmaf(q[h][j], k[j], dot[h]);
         }
         #pragma unroll
-        for (int h = 0; h < HeadsPerKV; ++h) {
+        for (int h = 0; h < HeadsPerTile; ++h) {
             const float score = hc_sum32(dot[h]) * scale;
-            if (d == 0) stats[h] = isfinite(score) && isfinite(stats[h].sum)
-                ? eb_merge(stats[h], {score, 1.0f}) : EbStats{NAN, NAN};
+            if (d == 0) {
+                stats[h] = isfinite(score) && isfinite(stats[h].sum)
+                    ? eb_merge(stats[h], {score, 1.0f}) : EbStats{NAN, NAN};
+                const int i = r - batch.sink;
+                if (batch.logits && unsigned(i) < unsigned(batch.mid))
+                    batch.logits[((size_t(at) * gridDim.x + w) * hpb + h0 + h) * batch.mid + i] = score;
+            }
         }
     }
-    __shared__ EbStats waves[kEbRowsPerBlock][HeadsPerKV];
-    if (d == 0) for (int h = 0; h < HeadsPerKV; ++h) waves[wave][h] = stats[h];
+    __shared__ EbStats waves[kEbRowsPerBlock][HeadsPerTile];
+    if (d == 0) for (int h = 0; h < HeadsPerTile; ++h) waves[wave][h] = stats[h];
     __syncthreads();
-    if (threadIdx.x < HeadsPerKV) {
+    if (threadIdx.x < HeadsPerTile) {
         const int h = threadIdx.x;
         EbStats total{-INFINITY, 0.0f};
         for (int i = 0; i < kEbRowsPerBlock; ++i) total = eb_merge(total, waves[i][h]);
@@ -469,7 +532,9 @@ __global__ void hachi_eb_tile_stats(const float* obs_q, int obs_start,
 }
 
 // Pass 1b: merge tile-local denominators in a common softmax frame.
-__global__ void hachi_eb_merge_stats(const EbStats* partials, EbStats* stats, int hpb) {
+__global__ void hachi_eb_merge_stats(const EbStats* partials, EbStats* stats, int hpb, size_t stride) {
+    const size_t offset = (blockIdx.z * gridDim.y + blockIdx.y) * stride;
+    partials += offset; stats += offset;
     const int w = blockIdx.x;
     for (int h = threadIdx.x; h < hpb; h += blockDim.x) {
         EbStats total{-INFINITY, 0.0f};
@@ -481,50 +546,74 @@ __global__ void hachi_eb_merge_stats(const EbStats* partials, EbStats* stats, in
     }
 }
 
-// Pass 2: one contribution per observation and visible middle row, after
-// taking the maximum over the physical KV head's GQA group.
-__global__ void hachi_eb_accumulate_scores(const float* obs_q, int obs_start,
+// One wave owns a middle row. Decode its key once, then accumulate
+// observations in their original order (after maximizing over GQA heads).
+template <bool Saw>
+__global__ __launch_bounds__(256, 2) void hachi_eb_scores(const float* obs_q, int obs_start,
                                          const int8_t* k_codes, const uint16_t* k_scales,
                                          const EbStats* stats, float* scores,
-                                         int heads, int kv_heads, int eb_head,
+                                         int heads, int kv_heads, int eb_head, int obs_n,
                                          int sink, int mid_len, int seal_end,
-                                         float scale, int codec_id) {
-    const int w = blockIdx.x, d = threadIdx.x & 31;
-    const int i = blockIdx.y * kEbRowsPerBlock + (threadIdx.x >> 5);
-    if (i >= mid_len || sink + i >= eb_causal_limit(obs_start, w, seal_end)) return;
+                                         float scale, int codec_id, EbBatch batch) {
+    const int job = blockIdx.y, at = blockIdx.z * gridDim.y + job;
+    eb_head += blockIdx.z;
+    obs_q = batch.query[job]; obs_start = batch.start[job];
+    k_codes = batch.source[job].k; k_scales = batch.source[job].ks;
+    stats += at * batch.stride; scores = batch.score[at];
+    const int d = threadIdx.x & 31;
+    const int i = blockIdx.x * kEbRowsPerBlock + (threadIdx.x >> 5);
+    if (i >= mid_len) return;
     const int hpb = heads / kv_heads;
-    float k[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j)
-        k[j] = hc_unpack_k(k_codes, k_scales, sink + i, kv_heads, eb_head, j * 32 + d, codec_id);
-    const float* query = obs_q + (int64_t(w) * heads + eb_head * hpb) * kHeadDim;
-    float best = 0.0f;
-    for (int h = 0; h < hpb; ++h) {
-        float dot = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j)
-            dot = fmaf(query[h * kHeadDim + j * 32 + d], k[j], dot);
-        const float score = hc_sum32(dot) * scale;
-        if (d == 0) {
-            const EbStats total = stats[size_t(w) * hpb + h];
+    float k[8], sum = 0.0f;
+    if (sink + i < eb_causal_limit(obs_start, obs_n - 1, seal_end))
+        load_eb_key<Saw>(k_codes, k_scales, sink + i, kv_heads, eb_head, d, codec_id, k);
+    for (int w = 0; w < obs_n; ++w) {
+        if (sink + i >= eb_causal_limit(obs_start, w, seal_end)) continue;
+        const float* query = obs_q + (int64_t(w) * heads + eb_head * hpb) * kHeadDim;
+        float best = 0.0f;
+        #pragma unroll 2
+        for (int h = 0; h < hpb; ++h) {
+            float dot = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                dot = fmaf(query[h * kHeadDim + j * 32 + d], k[j], dot);
+            const float score = hc_sum32(dot) * scale;
+            if (d == 0) {
+                const EbStats total = stats[size_t(w) * hpb + h];
+                if (!isfinite(total.sum) || !isfinite(score)) best = NAN;
+                else if (total.sum > 0.0f && isfinite(best))
+                    best = fmaxf(best, expf(score - total.max) / total.sum);
+            }
+        }
+        if (d == 0) sum += best;
+    }
+    if (d == 0) scores[i] = sum;
+}
+
+// Read scores already evaluated by the tile walk. Each lane scores one
+// row and consumes observations and GQA maxima in the original order.
+__global__ void hachi_eb_reuse_scores(const EbStats* stats, int heads_per_kv, int obs_n,
+                                       int seal_end, EbBatch batch) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch.mid) return;
+    const int job = blockIdx.y, at = blockIdx.z * gridDim.y + job;
+    stats += at * batch.stride;
+    const float* logits = batch.logits + size_t(at) * obs_n * heads_per_kv * batch.mid + i;
+    float sum = 0.0f;
+    for (int w = 0; w < obs_n && batch.sink + i < seal_end; ++w) {
+        if (batch.sink + i >= eb_causal_limit(batch.start[job], w, seal_end)) continue;
+        float best = 0.0f;
+        for (int h = 0; h < heads_per_kv; ++h) {
+            const int j = w * heads_per_kv + h;
+            const float score = logits[size_t(j) * batch.mid];
+            const EbStats total = stats[j];
             if (!isfinite(total.sum) || !isfinite(score)) best = NAN;
             else if (total.sum > 0.0f && isfinite(best))
                 best = fmaxf(best, expf(score - total.max) / total.sum);
         }
+        sum += best;
     }
-    if (d == 0) scores[size_t(w) * mid_len + i] = best;
-}
-
-__global__ void hachi_eb_merge_scores(const float* partials, float* scores, int obs_n,
-                                      int mid_len, int sink, int obs_start, int seal_end) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= mid_len) return;
-    float score = 0.0f;
-    for (int w = 0; w < obs_n; ++w) {
-        if (sink + i < eb_causal_limit(obs_start, w, seal_end))
-            score += partials[size_t(w) * mid_len + i];
-    }
-    scores[i] = score;
+    batch.score[at][i] = sum;
 }
 
 // Whitened factors A = (X - mu) * V / col_scale, with B = V * col_scale.
@@ -732,8 +821,8 @@ __global__ void hachi_gather_eb_kernel(const int8_t* __restrict__ k_codes,
                                        int v_block_stride, int v_scale_stride) {
     const int j = blockIdx.x;
     if (j >= eb_kept) return;
-    const int tid = threadIdx.x;  // 0..255
-    const int64_t row = int64_t(eb_rows[j]);
+    const int tid = threadIdx.x;
+    const int row = eb_rows[j];
     const int64_t head_slot = row * int64_t(kv_heads) + int64_t(eb_head);
 
     const uint8_t* src_kc = reinterpret_cast<const uint8_t*>(k_codes) +
@@ -759,7 +848,8 @@ __global__ void hachi_gather_eb_kernel(const int8_t* __restrict__ k_codes,
 constexpr int kOversample = 16;
 constexpr int kRitzLds = 112;
 
-__global__ void hachi_seed(float* q, int cells) {
+__global__ void hachi_seed(float* q, int cells, size_t stride) {
+    q += blockIdx.z * stride;
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= unsigned(cells)) return;
     unsigned x = i + 0x9e3779b9u;
@@ -773,7 +863,10 @@ __global__ void hachi_seed(float* q, int cells) {
 // well-conditioned enough for Cholesky-QR.
 template <bool TransA, bool Shift = false>
 __global__ void hachi_panel_gemm(const float* a, const float* b, float* out,
-                                 int m, int n, int k, const float* shift) {
+                                 int m, int n, int k, const float* shift, size_t stride = 0) {
+    const size_t offset = blockIdx.z * stride;
+    a += offset; b += offset; out += offset;
+    if constexpr (Shift) shift += offset;
     constexpr int tile = 32, depth = 8;
     __shared__ float as[depth][tile + 1], bs[depth][tile + 1];
     const int t = threadIdx.x, x = t & 15, y = t >> 4;
@@ -806,7 +899,8 @@ __global__ void hachi_panel_gemm(const float* a, const float* b, float* out,
 }
 
 // In-place Cholesky factorization (rank-one trailing updates).
-__global__ void hachi_cholesky(float* gram, int n) {
+__global__ void hachi_cholesky(float* gram, int n, size_t stride = 0) {
+    gram += blockIdx.z * stride;
     const int t = threadIdx.x;
     __shared__ float col[kHeadDim];
     extern __shared__ float local[];
@@ -826,7 +920,9 @@ __global__ void hachi_cholesky(float* gram, int n) {
     if (r != gram) for (int i = t; i < n * n; i += blockDim.x) gram[i] = r[i];
 }
 
-__global__ void hachi_triangular_solve(const float* y, float* q, const float* r, int n, int dim) {
+__global__ void hachi_triangular_solve(const float* y, float* q, const float* r, int n, int dim, size_t stride = 0) {
+    const size_t offset = blockIdx.z * stride;
+    y += offset; q += offset; r += offset;
     constexpr int width = 32;
     const int t = threadIdx.x, row = blockIdx.x * width + t;
     if (row >= dim) return;
@@ -867,7 +963,10 @@ __device__ __forceinline__ int hc_triangle(int i, int j) {
 // 2x2 cross block has one writer, applying both disjoint rotations together.
 // Legacy ranks above 112 use the same schedule with a global backing array.
 __global__ void hachi_rayleigh_ritz(const float* gram, float* backing,
-                                   float* vectors, float* eig, float* angles, int* sorted, int n, int rank) {
+                                   float* vectors, float* eig, float* angles, int* sorted, int n, int rank, size_t stride = 0) {
+    const size_t offset = blockIdx.z * stride;
+    gram += offset; backing += offset; vectors += offset; eig += offset;
+    if (angles) { angles += offset; sorted += offset; }
     const int t = threadIdx.x;
     extern __shared__ float local[];
     float* a = n <= kRitzLds ? local : backing;
@@ -990,7 +1089,9 @@ __global__ void hachi_rayleigh_ritz(const float* gram, float* backing,
 // rotations to those rows in LDS removes matrix-wide global RMW traffic from
 // the sequential Ritz solve without changing its sweep or sort order.
 __global__ void hachi_ritz_vectors(const float* rotations, const int* order,
-                                   float* vectors, int n, int rank) {
+                                   float* vectors, int n, int rank, size_t stride) {
+    const size_t offset = blockIdx.z * stride;
+    rotations += offset; order += offset; vectors += offset;
     constexpr int width = 4;
     __shared__ float row[width][kRitzLds + 1];
     const int d = threadIdx.x, r = blockIdx.x * width;
@@ -1025,45 +1126,49 @@ constexpr size_t ritz_rotation_cells(int n) {
 }
 
 void enqueue_subspace(const float* g, float* eig, float* vectors, float* work,
-                      const float* shift, int rank, int dim, hipStream_t stream) {
+                      const float* shift, int rank, int dim, hipStream_t stream,
+                      unsigned batch = 1, size_t stride = 0) {
     const int n = std::min(rank + kOversample, dim);
     float* q = work;
     float* y = q + dim * n;
     float* small = y + dim * n;
     float* rotations = small + n*n;
-    const auto tiles = [](int rows, int cols) { return dim3((rows+31)/32, (cols+31)/32); };
+    const auto tiles = [batch](int rows, int cols) { return dim3((rows+31)/32, (cols+31)/32, batch); };
     const float* rayleigh = g;
     if (n < dim) {
         const size_t qr_lds = n <= kRitzLds ? size_t(n)*n*sizeof(float) : 0;
         auto qr = [&](const float* in, float* out) {
-            hachi_panel_gemm<true><<<tiles(n,n), 256, 0, stream>>>(in,in,small,n,n,dim,nullptr);
-            hachi_cholesky<<<1, 256, qr_lds, stream>>>(small,n);
-            hachi_triangular_solve<<<(dim+31)/32, 32, 0, stream>>>(in,out,small,n,dim);
+            hachi_panel_gemm<true><<<tiles(n,n), 256, 0, stream>>>(in,in,small,n,n,dim,nullptr,stride);
+            hachi_cholesky<<<dim3(1,1,batch), 256, qr_lds, stream>>>(small,n,stride);
+            hachi_triangular_solve<<<dim3((dim+31)/32,1,batch), 32, 0, stream>>>(in,out,small,n,dim,stride);
         };
-        hachi_seed<<<(dim*n+255)/256, 256, 0, stream>>>(q, dim*n);
+        hachi_seed<<<dim3((dim*n+255)/256,1,batch), 256, 0, stream>>>(q, dim*n, stride);
         for (int step = 0; step < 3; ++step) {
-            hachi_panel_gemm<false, true><<<tiles(dim,n), 256, 0, stream>>>(g,q,y,dim,n,dim,shift);
+            hachi_panel_gemm<false, true><<<tiles(dim,n), 256, 0, stream>>>(g,q,y,dim,n,dim,shift,stride);
             qr(y, q);
         }
         qr(q, y); // Reorthogonalize the final FP32 Cholesky QR panel before Ritz.
-        hachi_panel_gemm<false><<<tiles(dim,n), 256, 0, stream>>>(g,y,q,dim,n,dim,nullptr);
-        hachi_panel_gemm<true><<<tiles(n,n), 256, 0, stream>>>(y,q,small,n,n,dim,nullptr);
+        hachi_panel_gemm<false><<<tiles(dim,n), 256, 0, stream>>>(g,y,q,dim,n,dim,nullptr,stride);
+        hachi_panel_gemm<true><<<tiles(n,n), 256, 0, stream>>>(y,q,small,n,n,dim,nullptr,stride);
         rayleigh = small;
     }
     const size_t ritz_lds = n <= kRitzLds ? size_t(n)*(n+1)/2*sizeof(float) : 0;
     auto* angles = n <= kRitzLds ? rotations + n*n : nullptr;
     auto* sorted = angles ? reinterpret_cast<int*>(rotations + n*n + ritz_rotation_cells(n) - n) : nullptr;
     float* const ritz = n < dim ? rotations : vectors;
-    hachi_rayleigh_ritz<<<1, 512, ritz_lds, stream>>>(rayleigh, ritz, q, eig, angles, sorted, n, rank);
-    if (angles) hachi_ritz_vectors<<<(n + 3) / 4, 256, 0, stream>>>(angles, sorted, ritz, n, rank);
+    hachi_rayleigh_ritz<<<dim3(1,1,batch), 512, ritz_lds, stream>>>(rayleigh, ritz, q, eig, angles, sorted, n, rank, stride);
+    if (angles) hachi_ritz_vectors<<<dim3((n + 3) / 4,1,batch), 256, 0, stream>>>(angles, sorted, ritz, n, rank, stride);
     if (n < dim)
-        hachi_panel_gemm<false><<<tiles(dim,rank), 256, 0, stream>>>(y,rotations,vectors,dim,rank,n,nullptr);
+        hachi_panel_gemm<false><<<tiles(dim,rank), 256, 0, stream>>>(y,rotations,vectors,dim,rank,n,nullptr,stride);
 }
 
 // Validate every Gram element before handing it to the solver. Invalid
 // matrices become zero so no nonfinite input reaches its convergence loop.
-__global__ void hachi_prepare_gram(float* gram, const float* mean, float* trace,
-                                  float* shift, int rank, int dim, bool key) {
+__global__ void hachi_prepare_gram(float* gram, float* trace, float* shift,
+                                  int rank, int dim, bool key, GramBatch batch) {
+    const size_t offset = blockIdx.z * batch.stride;
+    gram += offset; trace += offset; shift += offset;
+    const float* const mean = batch.mean[blockIdx.z];
     const int d = threadIdx.x;
     bool valid = !key || isfinite(mean[d]);
     if (d < dim) for (int c = 0; c < dim; ++c) valid &= isfinite(gram[c * dim + d]);
@@ -1087,7 +1192,8 @@ __global__ void hachi_prepare_gram(float* gram, const float* mean, float* trace,
 
 // Preserve the exact full-rank Hadamard basis (the full subspace needs no
 // eigensolve). Its variances are the WHT of the Gram's xor diagonals.
-__global__ void hachi_full_basis_scales(const float* g, float* eig) {
+__global__ void hachi_full_basis_scales(const float* g, float* eig, size_t stride = 0) {
+    g += blockIdx.z * stride; eig += blockIdx.z * stride;
     const int d = threadIdx.x;
     double x = 0.0;
     for (int i = 0; i < kHeadDim; ++i) x += double(g[i * kHeadDim + (i ^ d)]);
@@ -1103,9 +1209,20 @@ __global__ void hachi_full_basis_scales(const float* g, float* eig) {
     eig[d] = float(s[d] / kHeadDim);
 }
 
+struct PackedBasisBatch {
+    float* basis[kSealJobs];
+    float* scales[kSealJobs];
+    float* explained[kSealJobs];
+    size_t stride;
+};
+
 __global__ void hachi_pack_basis(const float* vectors, const float* ev, const float* trace,
-                                 float* dst, float* scales, float* explained,
-                                 int rank, int dim, int rows) {
+                                 int rank, int dim, int rows, PackedBasisBatch batch) {
+    const size_t offset = blockIdx.z * batch.stride;
+    vectors += offset; ev += offset; trace += offset;
+    float* const dst = batch.basis[blockIdx.z];
+    float* const scales = batch.scales[blockIdx.z];
+    float* const explained = batch.explained[blockIdx.z];
     const int d = threadIdx.x;
     const bool full = rank == kHeadDim;
     const float tr = *trace;
@@ -2626,34 +2743,36 @@ __device__ __forceinline__ uint32_t hc_extend_saw_nibbles(uint32_t x) {
 // Sixteen lanes own one GQA head and two halves of a 32-row factor panel.
 // This uses the same CTA width as the exact SAW scan, so their disjoint
 // split ranges can share one grid and run concurrently.
-template <int RankK>
+template <int RankK, int Width = 1>
 struct SkinnyFactorLds {
     uint32_t k[kFastRoPE / 4 + RankK / 4][32];
-    uint32_t v[kFastVRank / 4][36];
-    float weight[8][32], key_scale[32], rope_scale[32], value_scale[32];
+    uint32_t v[kFastVRank / 4][33];
+    float weight[Width * 8][32], key_scale[32], rope_scale[32], value_scale[32];
 };
 
-template <int RankK>
+template <int RankK, int Width = 1>
 __device__ __forceinline__ void hachi_decode_skinny_factor(
     const float* prepared, float* out, const int8_t* ak, const uint16_t* ks,
     const uint8_t* rope, const uint16_t* rs, const int8_t* av, const uint16_t* vs,
     int visible, float scale, int sink, int mid_len, int split, int splits,
-    SkinnyFactorLds<RankK>& lds) {
+    SkinnyFactorLds<RankK, Width>& lds, int max_visible, bool active = true) {
     constexpr int tile = 32, value_words = kFastVRank / 4;
     constexpr int key_words = RankK / 4, rope_words = kFastRoPE / 4;
     constexpr int cells = 2 * (rope_words + key_words);
-    const int d = threadIdx.x, h = d / 16, lane = d % 16;
-    const int count = max(0, min(sink + mid_len, visible) - sink);
+    const int d = threadIdx.x, h = (d & 127) / 16, lane = d % 16;
+    const auto middle = [&](int n) { return max(0, min(sink + mid_len, n) - sink); };
     const int panels = (mid_len + tile - 1) / tile;
     const int first = int(hc_split_offset(panels, split, splits)) * tile;
-    const int end = min(count, int(hc_split_offset(panels, split + 1, splits)) * tile);
+    const int limit = int(hc_split_offset(panels, split + 1, splits)) * tile;
+    const int end = min(limit, middle(visible));
+    const int load_end = min(limit, middle(max_visible));
     const auto* q = prepared + h * (cells + 3);
     const float bias = q[cells], unit = q[cells + 1], rope_unit = q[cells + 2];
+    const int weight_head = d / 16;
     float numerator[6]{}, peak = -INFINITY, mass = 0.0f;
-    for (int base = first; base < end; base += tile) {
-        const int nr = min(tile, end - base);
+    for (int base = first; base < load_end; base += tile) {
         const auto stage = [&](const int8_t* src, auto& dst, int offset, int words) {
-            for (int i = d; i < words * tile / 4; i += 128) {
+            for (int i = d; i < words * tile / 4; i += 128 * Width) {
                 const uint4 x = reinterpret_cast<const uint4*>(src)[size_t(base) * words / 4 + i];
                 const int c = offset + i / (tile / 4), r = (i % (tile / 4)) * 4;
                 dst[c][r] = x.x;
@@ -2665,70 +2784,74 @@ __device__ __forceinline__ void hachi_decode_skinny_factor(
         stage(reinterpret_cast<const int8_t*>(rope), lds.k, 0, rope_words);
         stage(ak, lds.k, rope_words, key_words);
         stage(av, lds.v, 0, value_words);
-        if (d < nr) {
+        if (d < min(tile, load_end - base)) {
             lds.key_scale[d] = __half2float(__ushort_as_half(ks[base + d]));
             lds.rope_scale[d] = __half2float(__ushort_as_half(rs[base + d]));
             lds.value_scale[d] = __half2float(__ushort_as_half(vs[base + d]));
         }
         __syncthreads();
-        float scores[2]{-INFINITY, -INFINITY};
-        int a[2][2]{}, k[2][2]{};
-        #pragma unroll 4
-        for (int c = 0; c < rope_words; ++c) {
-            const int lo = __float_as_int(q[2 * c]), hi = __float_as_int(q[2 * c + 1]);
-            #pragma unroll
-            for (int j = 0; j < 2; ++j) if (lane + 16 * j < nr) {
-                const int32_t x = lds.k[c][lane + 16 * j];
-                a[j][0] = hc_dot4(x, lo, a[j][0]);
-                a[j][1] = hc_dot4(x, hi, a[j][1]);
+        const int nr = min(tile, end - base);
+        if (active && nr > 0) {
+            float scores[2]{-INFINITY, -INFINITY};
+            int a[2][2][2]{}, k[2][2][2]{};
+            #pragma unroll 4
+            for (int c = 0; c < rope_words; ++c) {
+                const int lo = __float_as_int(q[2 * c]), hi = __float_as_int(q[2 * c + 1]);
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) if (lane + 16 * j < nr) {
+                    const int32_t x = lds.k[c][lane + 16 * j];
+                    a[j][c & 1][0] = hc_dot4(x, lo, a[j][c & 1][0]);
+                    a[j][c & 1][1] = hc_dot4(x, hi, a[j][c & 1][1]);
+                }
             }
-        }
-        #pragma unroll 4
-        for (int c = rope_words; c < rope_words + key_words; ++c) {
-            const int lo = __float_as_int(q[2 * c]), hi = __float_as_int(q[2 * c + 1]);
-            #pragma unroll
-            for (int j = 0; j < 2; ++j) if (lane + 16 * j < nr) {
-                const int32_t x = lds.k[c][lane + 16 * j];
-                k[j][0] = hc_dot4(x, lo, k[j][0]);
-                k[j][1] = hc_dot4(x, hi, k[j][1]);
+            #pragma unroll 4
+            for (int c = rope_words; c < rope_words + key_words; ++c) {
+                const int lo = __float_as_int(q[2 * c]), hi = __float_as_int(q[2 * c + 1]);
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) if (lane + 16 * j < nr) {
+                    const int32_t x = lds.k[c][lane + 16 * j];
+                    k[j][c & 1][0] = hc_dot4(x, lo, k[j][c & 1][0]);
+                    k[j][c & 1][1] = hc_dot4(x, hi, k[j][c & 1][1]);
+                }
             }
-        }
-        #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int r = lane + 16 * j;
-            if (r < nr) {
-                const float dot = float(k[j][0] + 256 * k[j][1]);
-                const float rope_dot = float(a[j][0] + 256 * a[j][1]);
-                scores[j] = (fmaf(dot, unit * lds.key_scale[r], rope_dot * (rope_unit * lds.rope_scale[r])) + bias) * scale;
-            }
-        }
-        float m = fmaxf(peak, fmaxf(scores[0], scores[1]));
-        for (int x = 8; x; x >>= 1) m = fmaxf(m, __shfl_xor(m, x, 16));
-        const float f = mass == 0.0f ? 0.0f : __expf(peak - m);
-        float total = 0.f;
-        #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int r = lane + 16 * j;
-            const float z = r < nr ? __expf(scores[j] - m) : 0.0f;
-            lds.weight[h][r] = z != 0.0f ? z * lds.value_scale[r] : 0.0f;
-            total += z;
-        }
-        for (int x = 8; x; x >>= 1) total += __shfl_xor(total, x, 16);
-        peak = m;
-        mass = fmaf(mass, f, total);
-        __syncwarp();
-        for (float& x : numerator) x *= f;
-        #pragma unroll 4
-        for (int r = 0; r < nr; ++r) {
-            const float w = lds.weight[h][r];
             #pragma unroll
-            for (int i = 0; i < 6; ++i) {
-                const auto x = lds.v[4 * i + lane / 4][r];
-                numerator[i] = fmaf(w, float(int8_t(x >> (8 * (lane & 3)))), numerator[i]);
+            for (int j = 0; j < 2; ++j) {
+                const int r = lane + 16 * j;
+                if (r < nr) {
+                    const float dot = float(k[j][0][0] + k[j][1][0] + 256 * (k[j][0][1] + k[j][1][1]));
+                    const float rope_dot = float(a[j][0][0] + a[j][1][0] + 256 * (a[j][0][1] + a[j][1][1]));
+                    scores[j] = (fmaf(dot, unit * lds.key_scale[r], rope_dot * (rope_unit * lds.rope_scale[r])) + bias) * scale;
+                }
+            }
+            float m = fmaxf(peak, fmaxf(scores[0], scores[1]));
+            for (int x = 8; x; x >>= 1) m = fmaxf(m, __shfl_xor(m, x, 16));
+            const float f = mass == 0.0f ? 0.0f : __expf(peak - m);
+            float total = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int r = lane + 16 * j;
+                const float z = r < nr ? __expf(scores[j] - m) : 0.0f;
+                lds.weight[weight_head][r] = z != 0.0f ? z * lds.value_scale[r] : 0.0f;
+                total += z;
+            }
+            for (int x = 8; x; x >>= 1) total += __shfl_xor(total, x, 16);
+            peak = m;
+            mass = fmaf(mass, f, total);
+            __syncwarp();
+            for (float& x : numerator) x *= f;
+            #pragma unroll 4
+            for (int r = 0; r < nr; ++r) {
+                const float w = lds.weight[weight_head][r];
+                #pragma unroll
+                for (int i = 0; i < 6; ++i) {
+                    const auto x = lds.v[4 * i + lane / 4][r];
+                    numerator[i] = fmaf(w, float(int8_t(x >> (8 * (lane & 3)))), numerator[i]);
+                }
             }
         }
         __syncthreads();
     }
+    if (!active) return;
     float* rec = out + (size_t(h) * splits + split) * decode_record_cells(kFastVRank);
     for (int i = 0; i < 6; ++i) rec[16 * i + lane] = numerator[i];
     if (!lane) { rec[kFastVRank] = peak; rec[kFastVRank + 1] = mass; }
@@ -2864,7 +2987,7 @@ __device__ __forceinline__ void hc_decode_skinny(
             if (!threadIdx.x) ::new (&storage.factor) SkinnyFactorLds<RankK>;
             __syncthreads();
             hachi_decode_skinny_factor<RankK>(prepared, factor_out, ak, ks, rope, rs, av, vs,
-                visible, scale, sink, mid_len, f, factor_splits, storage.factor);
+                visible, scale, sink, mid_len, f, factor_splits, storage.factor, visible);
             return;
         }
         block = paired ? f : block - factor_splits;
@@ -3399,7 +3522,7 @@ LayerState::~LayerState() {
 }
 
 LayerState::LayerState(LayerState&& other) noexcept
-    : sealed(other.sealed),
+    : slab(std::move(other.slab)), sealed(other.sealed),
       seal_end(other.seal_end),
       initial_seal_end(other.initial_seal_end),
       sink(other.sink),
@@ -3569,6 +3692,7 @@ LayerState& LayerState::operator=(LayerState&& other) noexcept {
     d_exact_k_scales = other.d_exact_k_scales;
     d_exact_v_blocks = other.d_exact_v_blocks;
     d_exact_v_scales = other.d_exact_v_scales;
+    slab = std::move(other.slab);
     decode_workspace = std::move(other.decode_workspace);
     d_seal_end = std::exchange(other.d_seal_end, nullptr);
     d_rope_codes = std::exchange(other.d_rope_codes, nullptr);
@@ -3638,10 +3762,11 @@ template <size_t N> size_t bank_bytes(const std::array<size_t, N>& sizes) {
 }
 
 template <size_t N, typename... T>
-void alloc_bank(const std::array<size_t, N>& sizes, const char* operation, T*&... views) {
+void alloc_bank(uint8_t*& slab, const std::array<size_t, N>& sizes, const char* operation, T*&... views) {
     static_assert(N == sizeof...(T));
-    uint8_t* base;
-    hip_require(hipMalloc(&base, bank_bytes(sizes)), operation);
+    uint8_t* base = slab;
+    if (slab) slab += bank_align(bank_bytes(sizes));
+    else hip_require(hipMalloc(&base, bank_bytes(sizes)), operation);
     size_t bytes = 0, i = 0;
     auto place = [&](auto*& ptr) {
         using Ptr = std::remove_reference_t<decltype(ptr)>;
@@ -3675,7 +3800,7 @@ auto eb_sizes(int rows, int kc, int ks, int vc, int vs) {
 }
 
 void free_scb(LayerState& st) {
-    if (st.d_vv) (void)hipFree(st.d_vv);
+    if (st.d_vv && !st.slab) (void)hipFree(st.d_vv);
     st.d_vk = st.d_vv = st.d_mu_k = st.d_mu_v = nullptr;
     st.d_ak_q = st.d_av_q = nullptr;
     st.d_ak_scale = st.d_av_scale = st.d_rope_scales = nullptr;
@@ -3684,7 +3809,7 @@ void free_scb(LayerState& st) {
 }
 
 void free_eb(LayerState& st) {
-    if (st.d_eb_rows) (void)hipFree(st.d_eb_rows);
+    if (st.d_eb_rows && !st.slab) (void)hipFree(st.d_eb_rows);
     st.d_eb_rows = nullptr;
     st.d_eb_k_codes = st.d_eb_v_blocks = nullptr;
     st.d_eb_k_scales = st.d_eb_v_scales = nullptr;
@@ -3693,7 +3818,7 @@ void free_eb(LayerState& st) {
 }
 
 void free_exact(LayerState& st) {
-    if (st.d_exact_k_codes) (void)hipFree(st.d_exact_k_codes);
+    if (st.d_exact_k_codes && !st.slab) (void)hipFree(st.d_exact_k_codes);
     st.d_exact_k_codes = st.d_exact_v_blocks = nullptr;
     st.d_exact_k_scales = st.d_exact_v_scales = nullptr;
     st.cap_exact = st.cap_exact_k_code_stride = st.cap_exact_k_scale_stride =
@@ -3751,21 +3876,135 @@ void LayerState::reset() {
 }
 
 void LayerState::release() {
-    if (d_seal_end) { (void)hipFree(d_seal_end); d_seal_end = nullptr; }
+    if (d_seal_end && !slab) (void)hipFree(d_seal_end);
+    d_seal_end = nullptr;
     free_scb(*this);
     free_eb(*this);
     free_exact(*this);
+    slab.reset();
     decode_workspace.reset();
     reset();
 }
 
-bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
-                const unsigned char* v_blocks, const uint16_t* v_scales,
-                int dim, int kv_heads, int64_t seal_end,
-                herd::turbo3::KvCodec codec, const Config& cfg, void* stream,
-                const float* obs_q_rot, int obs_q_count, int heads, float scale,
-                const RoPEParams& rope_params, int obs_pos_start, SealDecline* declined) {
-    if (declined) *declined = SealDecline::Other;
+namespace {
+enum class SealPhase { Register, Select, Project };
+constexpr size_t kSealArenaCells = size_t(1) << 20;
+
+struct SealPlan {
+    SealSource source{};
+    const float* query = nullptr;
+    int obs_n = 0, obs_start = 0;
+    size_t score_cells = 0;
+    int rot = 0, rk = 0, rv = 0, mid = 0, parts = 0;
+    bool auto_route = false, energy = false, gram_queued = false, eb_queued = false;
+    float* readback = nullptr;
+    float* device_scores = nullptr;
+    float* factors = nullptr;
+    unsigned lane = 0;
+    int kept = 0;
+    float mass[2]{};
+    bool mass_valid[2]{};
+    int scb_head = -1, eb_head = -1;
+    size_t bytes = 0;
+};
+
+// One transient arena for all analyses. Only the solved factors and pinned
+// readbacks must survive a layer boundary; Gram/EB tiles are stream-ordered.
+struct SealWork {
+    static constexpr unsigned kLanes = 4;
+    std::array<hipStream_t, kLanes> streams{};
+    float* device = nullptr;
+    float* scratch;
+    size_t scratch_floats;
+    float* host = nullptr;
+    unsigned pending = 0;
+    size_t layers, next = 0, host_stride = 0, device_stride = 0;
+    unsigned lanes, batch, analysis_heads;
+    std::vector<int32_t> selection[2];
+    std::vector<float> pooled;
+
+    SealWork(hipStream_t stream, size_t layers, float* buffer, size_t cells, unsigned analysis_heads)
+        : scratch(buffer), scratch_floats(cells), layers(layers), lanes(std::min<size_t>(layers, kLanes)),
+        // Fit all head jobs, retained factor panels and score readbacks in
+        // the existing arena; keep the ten-layer dispatch when it fits.
+        batch(std::min<size_t>(layers, kSealBatch)), analysis_heads(analysis_heads) {
+        streams[0] = stream;
+    }
+
+    void start_lanes() {
+        if (lanes == 1) return;
+        // Analysis and readback use the caller stream. Projection on the
+        // auxiliary streams is enqueued only after diagnostics have joined it.
+        for (unsigned i = 1; i < lanes; ++i)
+            hip_require(hipStreamCreateWithFlags(&streams[i], hipStreamNonBlocking), "seal projection stream");
+    }
+
+    void assign(SealPlan& plan, size_t readback_cells, size_t factor_stride) {
+        if (!host) {
+            host_stride = readback_cells;
+            device_stride = factor_stride;
+            hip_require(hipHostMalloc(&host, layers * host_stride * sizeof(float), hipHostMallocDefault),
+                        "malloc seal readback");
+            const size_t stride = analysis_heads * kSealArenaCells + host_stride;
+            const size_t factors = layers * device_stride;
+            if (scratch && scratch_floats >= factors + stride)
+                batch = std::min<size_t>(batch, (scratch_floats - factors) / stride);
+            else if (analysis_heads == 2)
+                batch = std::min(batch, 7u);
+            const size_t cells = batch * stride + factors;
+            if (scratch && cells <= scratch_floats) device = scratch;
+            else hip_require(hipMalloc(&device, cells * sizeof(float)), "malloc seal workspace");
+            start_lanes();
+        }
+        plan.lane = next % lanes;
+        plan.readback = host + next * host_stride;
+        plan.device_scores = device + batch * analysis_heads * kSealArenaCells + (next % batch) * host_stride;
+        plan.factors = device + batch * (analysis_heads * kSealArenaCells + host_stride) + next * device_stride;
+        ++next;
+    }
+    void wait(const char* operation) {
+        if (pending) for (unsigned i = 0; i < lanes; ++i)
+            if (pending & (1u << i)) hip_require(hipStreamSynchronize(streams[i]), operation);
+        pending = 0;
+    }
+    ~SealWork() {
+        if (pending) for (unsigned i = 0; i < lanes; ++i)
+            if (pending & (1u << i)) (void)hipStreamSynchronize(streams[i]);
+        for (unsigned i = 1; i < lanes; ++i) if (streams[i]) (void)hipStreamDestroy(streams[i]);
+        if (device && device != scratch) (void)hipFree(device);
+        if (host) (void)hipHostFree(host);
+    }
+};
+
+struct SealCopy {
+    const uint8_t* src;
+    uint8_t* dst;
+    size_t bytes;
+    size_t split;
+    size_t skip;
+};
+
+// One plane per grid row; the exact planes copy only the sink and recent
+// spans, never a discarded interior row. Basis/means are contiguous copies.
+__global__ void hachi_copy_seal(std::array<SealCopy, 8> copies, int* cutoff, int end) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto copy = copies[blockIdx.y];
+    if (!i && !blockIdx.y) *cutoff = end;
+    if (i < copy.bytes) copy.dst[i] = copy.src[i + (i >= copy.split ? copy.skip : 0)];
+}
+
+bool run_seal(SealInput& input, SealWork& work, SealPlan& plan, SealPhase phase,
+              uint8_t*& slab, bool batched, int dim, int kv_heads, int64_t seal_end,
+              turbo3::KvCodec codec, const Config& cfg, int heads, float scale,
+              int64_t max_end) {
+    auto& st = *input.state;
+    const auto* k_codes = input.k;
+    const auto* k_scales = input.ks;
+    const auto* v_blocks = input.v;
+    const auto* v_scales = input.vs;
+    const auto& rope_params = input.rope;
+    const float* obs_q_rot = input.obs;
+    const int obs_q_count = input.obs_count, obs_pos_start = input.obs_start;
     const auto decline = [seal_end](const char* reason) {
         std::fprintf(stderr, "[herd-hachi] seal declined: %s (seal_end=%lld)\n",
                      reason, static_cast<long long>(seal_end));
@@ -3808,36 +4047,8 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
     const int obs_n = use_obs ? std::min(obs_q_count, kMaxObsQueries) : 0;
     const int ops = (obs_pos_start >= 0) ? obs_pos_start : int(seal_end) - obs_n;
 
-    const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int codec_id = int(codec);
-
     const bool auto_route = want_scb && want_eb && cfg.auto_route;
-    // Real asynchronous D2H: pageable buffers serialize each score slab
-    // (and each candidate's diagnostics) with its preceding GPU kernels.
-    struct SealReadback {
-        float* data = nullptr;
-        ~SealReadback() { if (data) (void)hipHostFree(data); }
-    } readback;
-    float* per_head_eb_scores[2]{};
-    std::vector<int32_t> per_head_eb_rows[2];
-    float eb_mass_by_head[2]{};
-    bool eb_mass_valid_by_head[2]{};
-
-    // One allocation, reused in stream order between Gram, EB and projection.
-    // Host transfer buffers above outlive the guard even on an exception.
-    struct Workspace {
-        hipStream_t stream;
-        float* data = nullptr;
-        bool pending = false;
-        ~Workspace() {
-            if (pending) (void)hipStreamSynchronize(stream);
-            if (data) (void)hipFree(data);
-        }
-        void wait(const char* operation) {
-            hip_require(hipStreamSynchronize(stream), operation);
-            pending = false;
-        }
-    } workspace{s};
     const size_t k_basis_cells = size_t(nope) * rank_k;
     const size_t v_basis_cells = size_t(kHeadDim) * rank_v;
     const bool adaptive_eb = use_obs && cfg.eb_keep_ratio == 0.0f;
@@ -3897,8 +4108,9 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
     // again before any persistent allocation or change to published state.
     constexpr size_t graph_tail_rows = 4096;
     const void* const bases[]{k_codes, k_scales, v_blocks, v_scales};
-    const auto budget = want_scb && want_eb
-        ? herd::vmm::seal_budget(bases, std::size(bases), size_t(seal_end), graph_tail_rows)
+    const auto budget = phase != SealPhase::Project && want_scb && want_eb
+        ? herd::vmm::seal_budget(bases, std::size(bases), size_t(seal_end),
+                                 batched ? 0 : graph_tail_rows)
         : herd::vmm::SealBudget{};
     const auto admit = [&](int rows) {
         if (!budget.uses_vmm) return true;
@@ -3912,21 +4124,21 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
                 st.cap_exact_k_code_stride, st.cap_exact_k_scale_stride, st.cap_exact_v_block_stride,
                 st.cap_exact_v_scale_stride)));
         if (budget.admits(bank)) return true;
-        if (declined) *declined = SealDecline::VramBudget;
+        input.declined = SealDecline::VramBudget;
         const auto net = int64_t(budget.released) - int64_t(budget.tail) - int64_t(bank);
         std::fprintf(stderr, "[herd-hachi] seal declined: net_vram=%lldB (seal_end=%lld, released=%zuB, bank=%zuB, tail=%zuB)\n",
                      static_cast<long long>(net), static_cast<long long>(seal_end),
                      budget.released, bank, budget.tail);
         return false;
     };
-    if (!admit(adaptive_eb ? eb_retention_floor(mid_len) : max_eb_kept)) return false;
+    if (phase == SealPhase::Register &&
+        !admit(adaptive_eb ? eb_retention_floor(mid_len) : max_eb_kept)) return false;
 
-    const size_t factor_cells = k_basis_cells + v_basis_cells + 4 * kHeadDim + 2;
-    const size_t saved_cells = want_scb ? (auto_route ? 2 : 1) * factor_cells : 0;
+    const size_t factor_cells = k_basis_cells + v_basis_cells + 4 * kHeadDim;
+    const size_t saved_cells = want_scb ? (auto_route ? 2 : 1) * (factor_cells + 2) : 0;
     constexpr size_t gram_cells = size_t(kHeadDim) * kHeadDim;
     constexpr size_t aux = kHeadDim + 2;
-    constexpr size_t arena_cells = size_t(1) << 20;
-    const int gram_parts = saved_cells <= arena_cells - 8 * gram_cells - (kSealSlabRows + 9) * kHeadDim - kSealSlabRows ? 8 : 4;
+    const int gram_parts = saved_cells <= kSealArenaCells - 8 * gram_cells - (kSealSlabRows + 9) * kHeadDim - kSealSlabRows ? 8 : 4;
     const int slab_rows = std::min(mid_len, kSealSlabRows);
     const auto eigen_cells = [](int dim, int rank) -> size_t {
         if (!rank || rank == kHeadDim) return 0;
@@ -3941,181 +4153,122 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
     const size_t obs_cells = size_t(obs_n) * hpb;
     const size_t stats_cells = (kEbTiles + 1) * obs_cells;
     static_assert(sizeof(EbStats) == 2 * sizeof(float) && alignof(EbStats) == alignof(float));
-    const int eb_slab_rows = std::min(mid_len, use_obs ? 8192 : 131072);
-    const size_t eb_phase = want_eb ? 2 * stats_cells + size_t(obs_n + 1) * eb_slab_rows : 0;
+    const size_t eb_phase = want_eb ? 2 * stats_cells : 0;
     const size_t scratch_bytes = (saved_cells + std::max(gram_phase, eb_phase)) * sizeof(float);
     if (scratch_bytes > (size_t(4) << 20)) return decline("device scratch exceeds 4 MiB");
-    const size_t score_cells = want_eb ? size_t(mid_len) * (auto_route ? 2 : 1) : 0;
-    hip_require(hipHostMalloc(&readback.data, (4 + score_cells) * sizeof(float)), "malloc seal readback");
-    auto* explained = reinterpret_cast<float (*)[2]>(readback.data);
-    if (want_eb) {
-        if (auto_route) {
-            per_head_eb_scores[0] = readback.data + 4;
-            per_head_eb_scores[1] = per_head_eb_scores[0] + mid_len;
-        } else per_head_eb_scores[cfg.eb_head] = readback.data + 4;
+    const bool two_heads = cfg.auto_route && cfg.scb_head >= 0 && want_eb;
+    const size_t score_cells = want_eb ? size_t(mid_len) * (two_heads ? 2 : 1) : 0;
+    if (phase == SealPhase::Register) {
+        // Split-RoPE can shrink K's basis on individual layers. Use a common
+        // stride sized for full K so mixed RoPE geometry can share this arena.
+        const int max_mid = int(max_end - cfg.sink - cfg.recent);
+        const int rk = std::clamp(cfg.scb_rank_k, 0, std::min(max_mid, kHeadDim));
+        const int rv = std::clamp(cfg.scb_rank_v, 0, std::min(max_mid, kHeadDim));
+        const size_t factors = cfg.scb_head >= 0 ? (two_heads ? 2 : 1) *
+            (size_t(kHeadDim) * (rk + rv) + 4 * kHeadDim) : 0;
+        work.assign(plan, 4 + (want_eb ? size_t(max_mid) * (two_heads ? 2 : 1) : 0), factors);
+        plan.source = {k_codes, k_scales, v_blocks, v_scales};
+        plan.query = obs_q_rot;
+        plan.obs_n = obs_n;
+        plan.obs_start = ops;
+        plan.score_cells = score_cells;
+        plan.rot = n_rot;
+        plan.rk = want_scb ? rank_k : 0;
+        plan.rv = want_scb ? rank_v : 0;
+        plan.mid = mid_len;
+        plan.parts = mid_len >= kSealSlabRows ? gram_parts : 1;
+        plan.auto_route = auto_route;
+        plan.energy = auto_route && !use_obs;
+        return true;
     }
-    hip_require(hipMalloc(&workspace.data, scratch_bytes), "malloc seal workspace");
-    float* const scratch = workspace.data + saved_cells;
-    auto factor = [&](int head) { return workspace.data + (auto_route ? head : 0) * factor_cells; };
+    auto* explained = reinterpret_cast<float (*)[2]>(plan.readback);
+    float* per_head_eb_scores[2]{};
+    if (auto_route) {
+        per_head_eb_scores[0] = plan.readback + 4;
+        per_head_eb_scores[1] = per_head_eb_scores[0] + mid_len;
+    } else if (want_eb) per_head_eb_scores[cfg.eb_head] = plan.readback + 4;
+    const auto s = work.streams[plan.lane];
+    auto factor = [&](int head) { return plan.factors + (auto_route ? head : 0) * factor_cells; };
     auto factor_mean = [&](int head) { return factor(head) + k_basis_cells + v_basis_cells; };
     auto factor_scale = [&](int head) { return factor_mean(head) + 2 * kHeadDim; };
-    auto factor_ev = [&](int head) { return factor_scale(head) + 2 * kHeadDim; };
 
-    auto enqueue_gram = [&](int head) {
-        float* const mk = factor_mean(head);
-        float* const mv = mk + kHeadDim;
-        workspace.pending = true;
-        const bool fuse_energy = auto_route && !use_obs;
-        auto solve = [&](bool value, int dim, int rank, float* mean, float* basis,
-                         float* cs, float* ev) {
-            float* const gram = scratch;
-            float* const eig = gram + size_t(dim) * dim;
-            float* const trace = eig + kHeadDim;
-            float* const shift = trace + 1;
-            float* const phase = shift + 1;
-            const int tiles = (dim + kGramTile - 1) / kGramTile;
-            const int parts = mid_len >= kSealSlabRows ? gram_parts : 1;
-            float* const sums = gram + size_t(parts) * dim * dim;
-            float* const anchor = sums + parts * kHeadDim;
-            float* const slab = anchor + kHeadDim;
-            const int rot = value ? 0 : n_rot;
-            hachi_stage_gram<<<1, kHeadDim, 0, s>>>(k_codes, k_scales, v_blocks, v_scales,
-                anchor, nullptr, nullptr, kv_heads, head, cfg.sink, rot, codec_id, value);
-            for (int first = 0; first < mid_len;) {
-                const int rows = std::min(slab_rows, mid_len - first);
-                float* const energy = value && fuse_energy ? slab + size_t(slab_rows) * kHeadDim : nullptr;
-                hachi_stage_gram<<<rows, kHeadDim, 0, s>>>(k_codes, k_scales, v_blocks, v_scales,
-                    slab, anchor, energy, kv_heads, head, cfg.sink + first, rot, codec_id, value);
-                // The auxiliary tile owns a single column-span per partition.
-                hachi_gram_moments<<<dim3(tiles + 1, std::max(tiles, 1), parts), 256, 0, s>>>(
-                    slab, gram, sums, rows, dim, first != 0);
-                if (energy) hip_require(hipMemcpyAsync(per_head_eb_scores[head] + first, energy,
-                    size_t(rows) * sizeof(float), hipMemcpyDeviceToHost, s), "read fused EB energy");
-                first += rows;
+
+
+
+
+
+    if (phase == SealPhase::Select) {
+        if (want_scb && (!std::isfinite(explained[auto_route ? 0 : cfg.scb_head][0]) ||
+                         !std::isfinite(explained[auto_route ? 0 : cfg.scb_head][1]) ||
+                         (auto_route && (!std::isfinite(explained[1][0]) ||
+                                         !std::isfinite(explained[1][1])))))
+            return decline("non-finite SCB Gram or eigensolve");
+        auto& candidate_rows = work.selection;
+        if (want_eb) {
+            const int first = auto_route ? 0 : cfg.eb_head;
+            const int end = auto_route ? kv_heads : first + 1;
+            for (int head = first; head < end; ++head) {
+                float* scores = per_head_eb_scores[head];
+                auto& rows = candidate_rows[head];
+                if (!std::all_of(scores, scores + mid_len, [](float v) { return std::isfinite(v); }))
+                    return decline("non-finite EB scores");
+                auto& pooled = work.pooled;
+                if (adaptive_eb) {
+                    pooled.assign(scores, scores + mid_len);
+                    pool5_avg(pooled.data(), mid_len);
+                } else if (use_obs) pool5_avg(scores, mid_len);
+                select_eb_rows(adaptive_eb ? pooled.data() : scores, adaptive_eb ? scores : nullptr,
+                               mid_len, cfg.sink, max_eb_kept, rows);
+                const double total = std::accumulate(scores, scores + mid_len, 0.0);
+                double kept = 0.0;
+                for (int32_t row : rows) kept += double(scores[row - cfg.sink]);
+                plan.mass_valid[head] = total > 0.0;
+                plan.mass[head] = total > 0.0 ? float(kept / total) : 0.0f;
             }
-            hachi_center_gram<<<std::max(tiles, 1), kHeadDim, 0, s>>>(gram, sums, anchor,
-                mean, dim, parts, mid_len);
-            hachi_prepare_gram<<<1, kHeadDim, 0, s>>>(gram, mean, trace, shift, rank, dim, !value);
-            if (rank == kHeadDim) hachi_full_basis_scales<<<1, kHeadDim, 0, s>>>(gram, eig);
-            else if (rank) enqueue_subspace(gram, eig, phase, phase + size_t(dim) * rank, shift, rank, dim, s);
-            hachi_pack_basis<<<1, kHeadDim, 0, s>>>(phase, eig, trace, basis, cs, ev, rank, dim, mid_len);
-        };
-        solve(false, nope, rank_k, mk, factor(head), factor_scale(head), factor_ev(head));
-        solve(true, kHeadDim, rank_v, mv, factor(head) + k_basis_cells,
-              factor_scale(head) + kHeadDim, factor_ev(head) + 1);
-        hip_require(hipGetLastError(), "pack SCB basis");
-        hip_require(hipMemcpyAsync(explained[head], factor_ev(head), 2 * sizeof(float),
-                                   hipMemcpyDeviceToHost, s), "read SCB diagnostics");
-    };
-
-    if (want_scb) {
-        enqueue_gram(auto_route ? 0 : cfg.scb_head);
-        if (auto_route) enqueue_gram(1);
-    }
-
-    auto enqueue_eb = [&](int head) {
-        float* const scores = per_head_eb_scores[head];
-        float* const d_scores = scratch + 2 * stats_cells;
-        workspace.pending = true;
-        if (use_obs) {
-            auto* const partials = reinterpret_cast<EbStats*>(scratch);
-            auto* const stats = partials + kEbTiles * obs_cells;
-            const dim3 tiles(obs_n, kEbTiles, hpb == 8 ? 1 : hpb);
-            const auto stats_kernel = hpb == 8 ? hachi_eb_tile_stats<8> : hachi_eb_tile_stats<1>;
-            stats_kernel<<<tiles, dim3(256), 0, s>>>(
-                obs_q_rot, ops, k_codes, k_scales, partials, heads, kv_heads,
-                head, int(seal_end), scale, codec_id);
-            hip_require(hipGetLastError(), "EB tile stats launch");
-            hachi_eb_merge_stats<<<dim3(obs_n), dim3(32), 0, s>>>(partials, stats, hpb);
-            hip_require(hipGetLastError(), "EB merge stats launch");
         }
-        // Denominators above cover the full causal prefix. Only the per-row
-        // contributions are tiled; pooling still runs across slab boundaries.
-        for (int first = 0; first < mid_len;) {
-            const int rows = std::min(eb_slab_rows, mid_len - first);
-            const int sink = cfg.sink + first;
-            if (use_obs) {
-                const auto* stats = reinterpret_cast<const EbStats*>(scratch) + kEbTiles * obs_cells;
-                float* const row_partials = d_scores + eb_slab_rows;
-                hachi_eb_accumulate_scores<<<dim3(obs_n, (rows + kEbRowsPerBlock - 1) /
-                                                       kEbRowsPerBlock), 256, 0, s>>>(
-                    obs_q_rot, ops, k_codes, k_scales, stats, row_partials, heads, kv_heads,
-                    head, sink, rows, int(seal_end), scale, codec_id);
-                hachi_eb_merge_scores<<<1 + (rows - 1) / 256, 256, 0, s>>>(
-                    row_partials, d_scores, obs_n, rows, sink, ops, int(seal_end));
-                hip_require(hipGetLastError(), "EB score slab launch");
-            } else {
-                hachi_eb_energy_kernel<<<rows, 256, 0, s>>>(
-                    k_codes, k_scales, v_blocks, v_scales, d_scores,
-                    kv_heads, head, sink, rows, codec_id);
-                hip_require(hipGetLastError(), "EB energy slab launch");
+
+        int eff_scb_head = cfg.scb_head;
+        int eff_eb_head = cfg.eb_head;
+        if (auto_route) {
+            float err_scb[2], err_eb[2];
+            for (int head = 0; head < 2; ++head) {
+                err_scb[head] = 0.5f * (1.0f - explained[head][0]) +
+                                0.5f * (1.0f - explained[head][1]);
+                err_eb[head] = 1.0f - plan.mass[head];
             }
-            hip_require(hipMemcpyAsync(scores + first, d_scores, size_t(rows) * sizeof(float),
-                                       hipMemcpyDeviceToHost, s), "D2H EB score slab");
-            first += rows;
+            eff_scb_head = route_two_heads(err_scb, err_eb);
+            eff_eb_head = 1 - eff_scb_head;
         }
-    };
-    if (want_eb && !(auto_route && !use_obs)) {
-        enqueue_eb(auto_route ? 0 : cfg.eb_head);
-        if (auto_route) enqueue_eb(1);
+
+        // Use the chosen candidate's already-pooled scores/top-k and solved basis.
+        const auto& selected = candidate_rows[want_eb ? eff_eb_head : 0];
+        const int eb_kept = plan.kept = want_eb ? int(selected.size()) : 0;
+        if (adaptive_eb && !admit(eb_kept)) return false;
+        plan.scb_head = eff_scb_head;
+        plan.eb_head = eff_eb_head;
+        if (batched) {
+            plan.bytes = bank_align(sizeof(int)) +
+                (want_scb ? bank_align(bank_bytes(scb_alloc)) : 0) +
+                (eb_kept ? bank_align(bank_bytes(eb_alloc(eb_kept))) : 0) +
+                (exact_rows ? bank_align(bank_bytes(exact_alloc)) : 0);
+        }
+        if (eb_kept) std::memcpy(plan.readback + 4, selected.data(), size_t(eb_kept) * sizeof(int32_t));
+        return true;
     }
 
-    workspace.wait("seal diagnostics sync");
-    if (want_scb && (!std::isfinite(explained[auto_route ? 0 : cfg.scb_head][0]) ||
-                     !std::isfinite(explained[auto_route ? 0 : cfg.scb_head][1]) ||
-                     (auto_route && (!std::isfinite(explained[1][0]) ||
-                                     !std::isfinite(explained[1][1])))))
-        return decline("non-finite SCB Gram or eigensolve");
-    if (want_eb) {
-        const int first = auto_route ? 0 : cfg.eb_head;
-        const int end = auto_route ? kv_heads : first + 1;
-        for (int head = first; head < end; ++head) {
-            float* scores = per_head_eb_scores[head];
-            auto& rows = per_head_eb_rows[head];
-            if (!std::all_of(scores, scores + mid_len, [](float v) { return std::isfinite(v); }))
-                return decline("non-finite EB scores");
-            std::vector<float> pooled;
-            if (adaptive_eb) {
-                pooled.assign(scores, scores + mid_len);
-                pool5_avg(pooled.data(), mid_len);
-            } else if (use_obs) pool5_avg(scores, mid_len);
-            select_eb_rows(adaptive_eb ? pooled.data() : scores, adaptive_eb ? scores : nullptr,
-                           mid_len, cfg.sink, max_eb_kept, rows);
-            const double total = std::accumulate(scores, scores + mid_len, 0.0);
-            double kept = 0.0;
-            for (int32_t row : rows) kept += double(scores[row - cfg.sink]);
-            eb_mass_valid_by_head[head] = total > 0.0;
-            eb_mass_by_head[head] = total > 0.0 ? float(kept / total) : 0.0f;
-        }
-    }
-
-    int eff_scb_head = cfg.scb_head;
-    int eff_eb_head = cfg.eb_head;
-    if (auto_route) {
-        float err_scb[2], err_eb[2];
-        for (int head = 0; head < 2; ++head) {
-            err_scb[head] = 0.5f * (1.0f - explained[head][0]) +
-                            0.5f * (1.0f - explained[head][1]);
-            err_eb[head] = 1.0f - eb_mass_by_head[head];
-        }
-        eff_scb_head = route_two_heads(err_scb, err_eb);
-        eff_eb_head = 1 - eff_scb_head;
-    }
-
-    // Use the chosen candidate's already-pooled scores/top-k and solved basis.
-    const auto& h_eb_rows = per_head_eb_rows[want_eb ? eff_eb_head : 0];
-    const int eb_kept = int(h_eb_rows.size());
-    if (adaptive_eb && !admit(eb_kept)) return false;
-    const float eb_mass = want_eb ? eb_mass_by_head[eff_eb_head] : 0.0f;
-    const float eb_mass_scb_head = auto_route && eb_mass_valid_by_head[eff_scb_head]
-        ? eb_mass_by_head[eff_scb_head] : eb_mass;
+    const int eff_scb_head = plan.scb_head;
+    const int eff_eb_head = plan.eb_head;
+    const int eb_kept = plan.kept;
+    const float eb_mass = want_eb ? plan.mass[eff_eb_head] : 0.0f;
+    const float eb_mass_scb_head = auto_route && plan.mass_valid[eff_scb_head]
+        ? plan.mass[eff_scb_head] : eb_mass;
     const float eb_mass_eb_head = eb_mass;
     const float ev_k = want_scb ? explained[eff_scb_head][0] : 0.0f;
     const float ev_v = want_scb ? explained[eff_scb_head][1] : 0.0f;
 
     if (need_scb_realloc) {
         free_scb(st);
-        alloc_bank(scb_alloc, "malloc Hachi SCB bank", st.d_vv, st.d_vk, st.d_mu_k, st.d_mu_v,
+        alloc_bank(slab, scb_alloc, "malloc Hachi SCB bank", st.d_vv, st.d_vk, st.d_mu_k, st.d_mu_v,
                    st.d_ak_q, st.d_ak_scale, st.d_av_q, st.d_av_scale, st.d_rope_codes, st.d_rope_scales);
         st.cap_mid = mid_len;
         st.cap_rope_dims = n_rot;
@@ -4124,7 +4277,7 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
     }
     if (needs_eb_bank(eb_kept)) {
         free_eb(st);
-        alloc_bank(eb_alloc(eb_kept), "malloc Hachi EB bank", st.d_eb_rows, st.d_eb_k_codes,
+        alloc_bank(slab, eb_alloc(eb_kept), "malloc Hachi EB bank", st.d_eb_rows, st.d_eb_k_codes,
                    st.d_eb_k_scales, st.d_eb_v_blocks, st.d_eb_v_scales);
         st.cap_eb = eb_kept;
         st.cap_eb_k_code_stride = eb_k_code_stride;
@@ -4134,7 +4287,7 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
     }
     if (need_exact_realloc) {
         free_exact(st);
-        alloc_bank(exact_alloc, "malloc Hachi exact bank", st.d_exact_k_codes,
+        alloc_bank(slab, exact_alloc, "malloc Hachi exact bank", st.d_exact_k_codes,
                    st.d_exact_k_scales, st.d_exact_v_blocks, st.d_exact_v_scales);
         st.cap_exact = exact_rows;
         st.cap_exact_k_code_stride = exact_k_code_stride;
@@ -4143,56 +4296,42 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
         st.cap_exact_v_scale_stride = exact_v_scale_stride;
     }
 
-    // 6. Upload V_K, V_V, and sorted EB physical row indices; project INT8 SCB factors,
-    // gather compact self-contained EB rows, and copy exact sink + recent rows (~101 KiB).
-    auto copy_exact_span = [&](size_t dst_row, size_t src_row, size_t nrows) {
-        if (nrows == 0) return;
-        hip_require(hipMemcpyAsync(
-                        st.d_exact_k_codes + dst_row * size_t(exact_k_code_stride),
-                        reinterpret_cast<const uint8_t*>(k_codes) + src_row * size_t(exact_k_code_stride),
-                        nrows * size_t(exact_k_code_stride), hipMemcpyDeviceToDevice, s),
-                    "D2D exact_k_codes");
-        if (exact_k_scale_stride > 0 && st.d_exact_k_scales && k_scales) {
-            hip_require(hipMemcpyAsync(
-                            st.d_exact_k_scales + dst_row * size_t(exact_k_scale_stride),
-                            k_scales + src_row * size_t(exact_k_scale_stride),
-                            nrows * size_t(exact_k_scale_stride) * sizeof(uint16_t),
-                            hipMemcpyDeviceToDevice, s),
-                        "D2D exact_k_scales");
-        }
-        hip_require(hipMemcpyAsync(
-                        st.d_exact_v_blocks + dst_row * size_t(exact_v_block_stride),
-                        v_blocks + src_row * size_t(exact_v_block_stride),
-                        nrows * size_t(exact_v_block_stride), hipMemcpyDeviceToDevice, s),
-                    "D2D exact_v_blocks");
-        if (exact_v_scale_stride > 0 && st.d_exact_v_scales && v_scales) {
-            hip_require(hipMemcpyAsync(
-                            st.d_exact_v_scales + dst_row * size_t(exact_v_scale_stride),
-                            v_scales + src_row * size_t(exact_v_scale_stride),
-                            nrows * size_t(exact_v_scale_stride) * sizeof(uint16_t),
-                            hipMemcpyDeviceToDevice, s),
-                        "D2D exact_v_scales");
-        }
+    if (slab) {
+        st.d_seal_end = reinterpret_cast<int*>(slab);
+        slab += bank_align(sizeof(int));
+    } else if (!st.d_seal_end) {
+        hip_require(hipMalloc(&st.d_seal_end, sizeof(int)), "malloc seal cutoff");
+    }
+    std::array<SealCopy, 8> copies{};
+    unsigned ncopy = 0;
+    size_t largest = 0;
+    const auto copy = [&](const void* src, void* dst, size_t bytes, size_t split = 0, size_t skip = 0) {
+        if (!bytes) return;
+        copies[ncopy++] = {static_cast<const uint8_t*>(src), static_cast<uint8_t*>(dst), bytes, split, skip};
+        largest = std::max(largest, bytes);
     };
-    if (!st.d_seal_end) hip_require(hipMalloc(&st.d_seal_end, sizeof(int)), "malloc seal cutoff");
-    store_seal_cutoff<<<1, 1, 0, s>>>(st.d_seal_end, int(seal_end));
-    hip_require(hipGetLastError(), "Hachi seal cutoff");
-    workspace.pending = true;
-    copy_exact_span(0, 0, size_t(cfg.sink));
-    copy_exact_span(size_t(cfg.sink), size_t(cfg.sink) + size_t(mid_len), size_t(exact_recent));
+    const auto exact = [&](const void* src, void* dst, size_t row) {
+        copy(src, dst, row * exact_rows, row * cfg.sink, row * mid_len);
+    };
+    exact(k_codes, st.d_exact_k_codes, exact_k_code_stride);
+    exact(k_scales, st.d_exact_k_scales, exact_k_scale_stride * sizeof(uint16_t));
+    exact(v_blocks, st.d_exact_v_blocks, exact_v_block_stride);
+    exact(v_scales, st.d_exact_v_scales, exact_v_scale_stride * sizeof(uint16_t));
+    const float* const chosen = want_scb ? factor(eff_scb_head) : nullptr;
+    const float* const mean = want_scb ? factor_mean(eff_scb_head) : nullptr;
     if (want_scb) {
-        const float* chosen = factor(eff_scb_head);
-        const float* mean = factor_mean(eff_scb_head);
+        copy(chosen, st.d_vk, k_basis_cells * sizeof(float));
+        copy(chosen + k_basis_cells, st.d_vv, v_basis_cells * sizeof(float));
+        copy(mean, st.d_mu_k, kHeadDim * sizeof(float));
+        copy(mean + kHeadDim, st.d_mu_v, kHeadDim * sizeof(float));
+    }
+    work.pending |= 1u << plan.lane;
+    hachi_copy_seal<<<dim3(std::max<size_t>(1, (largest + 255) / 256), std::max(1u, ncopy)), 256, 0, s>>>(
+        copies, st.d_seal_end, int(seal_end));
+    hip_require(hipGetLastError(), "Hachi seal cutoff and bank copies");
+    if (want_scb) {
         const float* const d_csk = factor_scale(eff_scb_head);
         const float* const d_csv = d_csk + kHeadDim;
-        if (rank_k) hip_require(hipMemcpyAsync(st.d_vk, chosen, k_basis_cells * sizeof(float),
-                                   hipMemcpyDeviceToDevice, s), "copy device K basis");
-        hip_require(hipMemcpyAsync(st.d_vv, chosen + k_basis_cells, v_basis_cells * sizeof(float),
-                                   hipMemcpyDeviceToDevice, s), "copy device V basis");
-        hip_require(hipMemcpyAsync(st.d_mu_k, mean, kHeadDim * sizeof(float),
-                                   hipMemcpyDeviceToDevice, s), "copy device K mean");
-        hip_require(hipMemcpyAsync(st.d_mu_v, mean + kHeadDim, kHeadDim * sizeof(float),
-                                   hipMemcpyDeviceToDevice, s), "copy device V mean");
         if (codec == herd::turbo3::KvCodec::kSaw4K4V && n_rot == 64 && rank_v == 96 &&
             (rank_k == 48 || rank_k == 64 || rank_k == 80)) {
             const auto project = rank_k == 80 ? hachi_project_saw64<80> :
@@ -4211,10 +4350,9 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
         hip_require(hipGetLastError(), "hachi_project_kernel launch");
     }
     if (eb_kept > 0) {
-        hip_require(hipMemcpyAsync(st.d_eb_rows, h_eb_rows.data(),
-                                   h_eb_rows.size() * sizeof(int32_t),
-                                   hipMemcpyHostToDevice, s),
-                    "H2D d_eb_rows");
+        const auto* selected = reinterpret_cast<const int32_t*>(plan.readback + 4);
+        hip_require(hipMemcpyAsync(st.d_eb_rows, selected, size_t(eb_kept) * sizeof(int32_t),
+            hipMemcpyHostToDevice, s), "upload selected EB rows");
         hachi_gather_eb_kernel<<<dim3(eb_kept), dim3(256), 0, s>>>(
             k_codes, k_scales, v_blocks, v_scales, st.d_eb_rows,
             st.d_eb_k_codes, st.d_eb_k_scales, st.d_eb_v_blocks, st.d_eb_v_scales,
@@ -4222,12 +4360,6 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
             eb_k_code_stride, eb_k_scale_stride, eb_v_block_stride, eb_v_scale_stride);
         hip_require(hipGetLastError(), "hachi_gather_eb_kernel launch");
     }
-
-    // Retire all reads before the caller can punch holes in the original KV planes.
-    workspace.wait("seal project sync");
-    // Keep the first workspace alive across reseals, even if a different stream
-    // seals this state later. Existing graphs can still encode its address.
-    if (!st.decode_workspace) st.decode_workspace = acquire_decode_workspace(s);
 
     st.sealed = true;
     st.seal_end = seal_end;
@@ -4256,7 +4388,278 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
     st.exact_k_scale_stride = exact_k_scale_stride;
     st.exact_v_block_stride = exact_v_block_stride;
     st.exact_v_scale_stride = exact_v_scale_stride;
+    input.succeeded = true;
     return true;
+}
+
+void enqueue_seal_gram(SealWork& work, SealPlan* const* jobs, int count, int first_head, int nheads,
+                       int sink, int kv_heads, int codec, bool value) {
+    const auto& job = *jobs[0];
+    const int dim = value ? kHeadDim : kHeadDim - job.rot;
+    const int rank = value ? job.rv : job.rk;
+    const int rot = value ? 0 : job.rot;
+    const int parts = job.parts, mid = job.mid;
+    const int tiles = (dim + kGramTile - 1) / kGramTile;
+    const size_t kcells = size_t(kHeadDim - job.rot) * job.rk;
+    const size_t vcells = size_t(kHeadDim) * job.rv;
+    GramBatch batch{};
+    PackedBasisBatch packed{};
+    batch.stride = packed.stride = kSealArenaCells;
+    for (int j = 0; j < count; ++j) {
+        const auto& p = *jobs[j];
+        batch.source[j] = p.source;
+        for (int kh = 0; kh < nheads; ++kh) {
+            const int at = kh * count + j;
+            auto* factors = p.factors + kh * (kcells + vcells + 4 * kHeadDim);
+            batch.mean[at] = factors + kcells + vcells + (value ? kHeadDim : 0);
+            packed.basis[at] = factors + (value ? kcells : 0);
+            packed.scales[at] = batch.mean[at] + 2 * kHeadDim;
+            packed.explained[at] = p.device_scores + 2 * (first_head + kh) + value;
+        }
+    }
+    float* const gram = work.device;
+    float* const sums = gram + size_t(parts) * dim * dim;
+    float* const anchor = sums + parts * kHeadDim;
+    float* const slab = anchor + kHeadDim;
+    const auto s = work.streams[0];
+    work.pending |= 1u;
+    hachi_stage_gram<<<dim3(1, count, nheads), kHeadDim, 0, s>>>(anchor, nullptr, kv_heads, first_head, sink, rot, codec, value, batch);
+    for (int first = 0; first < mid;) {
+        const int rows = std::min(kSealSlabRows, mid - first);
+        if (value) for (int kh = 0; kh < nheads; ++kh)
+            for (int j = 0; j < count; ++j) if (jobs[j]->energy)
+                batch.energy[kh * count + j] = jobs[j]->device_scores + 4 + kh * size_t(mid) + first;
+        hachi_stage_gram<<<dim3(rows, count, nheads), kHeadDim, 0, s>>>(slab, anchor, kv_heads, first_head, sink + first, rot, codec, value, batch);
+        hachi_gram_moments<<<dim3(tiles + 1, std::max(1, tiles), parts * count * nheads), 256, 0, s>>>(
+            slab, gram, sums, rows, dim, first != 0, parts, batch.stride);
+        first += rows;
+    }
+    hachi_center_gram<<<dim3(std::max(1, tiles), 1, count * nheads), kHeadDim, 0, s>>>(gram, sums, anchor,
+        dim, parts, mid, batch);
+    float* const eig = gram + size_t(dim) * dim;
+    float* const trace = eig + kHeadDim;
+    float* const shift = trace + 1;
+    float* const phase = shift + 1;
+    const dim3 grid(1, 1, count * nheads);
+    hachi_prepare_gram<<<grid, kHeadDim, 0, s>>>(gram, trace, shift, rank, dim, !value, batch);
+    if (rank == kHeadDim) hachi_full_basis_scales<<<grid, kHeadDim, 0, s>>>(gram, eig, batch.stride);
+    else if (rank) enqueue_subspace(gram, eig, phase, phase + size_t(dim) * rank,
+                                    shift, rank, dim, s, count * nheads, batch.stride);
+    hachi_pack_basis<<<grid, kHeadDim, 0, s>>>(phase, eig, trace,
+        rank, dim, mid, packed);
+    hip_require(hipGetLastError(), "batched Gram and Ritz solve");
+}
+
+void enqueue_seal_eb(SealWork& work, SealPlan* const* jobs, int count, int first_head, int nheads,
+                     int sink, int heads, int kv_heads, int end, float scale, int codec) {
+    const auto& job = *jobs[0];
+    const int mid = job.mid, obs = job.obs_n, hpb = heads / kv_heads;
+    const auto s = work.streams[0];
+    work.pending |= 1u;
+    if (!obs) {
+        for (int j = 0; j < count; ++j) {
+            const auto& p = *jobs[j];
+            const auto src = p.source;
+            hachi_eb_energy_kernel<<<mid, 256, 0, s>>>(src.k, src.ks, src.v, src.vs,
+                p.device_scores + 4, kv_heads, first_head, sink, mid, codec);
+        }
+    } else {
+        EbBatch batch{};
+        batch.stride = kSealArenaCells / 2;
+        batch.layers = count;
+        batch.sink = sink;
+        batch.mid = mid;
+        for (int j = 0; j < count; ++j) {
+            const auto& p = *jobs[j];
+            batch.source[j] = p.source;
+            batch.query[j] = p.query;
+            batch.start[j] = p.obs_start;
+            for (int kh = 0; kh < nheads; ++kh)
+                batch.score[kh * count + j] = p.device_scores + 4 + kh * size_t(mid);
+        }
+        auto* const partials = reinterpret_cast<EbStats*>(work.device);
+        auto* const stats = partials + size_t(kEbTiles) * obs * hpb;
+        const bool saw = codec == int(turbo3::KvCodec::kSaw4K4V);
+        const bool grouped_saw = saw && hpb % 4 == 0;
+        const int head_tiles = grouped_saw ? hpb / 4 : hpb;
+        const auto tile_stats = grouped_saw ? hachi_eb_tile_stats<4, true>
+            : (saw ? hachi_eb_tile_stats<1, true> : hachi_eb_tile_stats<1>);
+        const size_t arena_cells = size_t(work.batch) * work.analysis_heads * kSealArenaCells;
+        const size_t cache_stride = size_t(obs) * hpb * mid;
+        const size_t cache_jobs = arena_cells / (kSealArenaCells + cache_stride) / nheads;
+        for (int base = 0; base < count;) {
+            const int layers = cache_jobs ? std::min<size_t>(count - base, cache_jobs) : count;
+            EbBatch sub{};
+            sub.layers = layers;
+            sub.sink = sink;
+            sub.mid = mid;
+            sub.stride = batch.stride;
+            sub.logits = cache_jobs ? work.device + layers * nheads * kSealArenaCells : nullptr;
+            for (int j = 0; j < layers; ++j) {
+                sub.source[j] = batch.source[base + j];
+                sub.query[j] = batch.query[base + j];
+                sub.start[j] = batch.start[base + j];
+                for (int kh = 0; kh < nheads; ++kh)
+                    sub.score[kh * layers + j] = batch.score[kh * count + base + j];
+            }
+            tile_stats<<<dim3(obs, kEbTiles, head_tiles * layers * nheads), 256, 0, s>>>(nullptr, 0, nullptr, nullptr,
+                partials, heads, kv_heads, first_head, end, scale, codec, sub, head_tiles);
+            hachi_eb_merge_stats<<<dim3(obs, layers, nheads), 32, 0, s>>>(partials, stats, hpb, sub.stride);
+            if (sub.logits) {
+                hachi_eb_reuse_scores<<<dim3((mid + 255) / 256, layers, nheads), 256, 0, s>>>(stats, hpb, obs, end, sub);
+            } else {
+                const auto score = saw ? hachi_eb_scores<true> : hachi_eb_scores<false>;
+                score<<<dim3(1 + (mid - 1) / kEbRowsPerBlock, layers, nheads), 256, 0, s>>>(nullptr, 0, nullptr, nullptr,
+                    stats, nullptr, heads, kv_heads, first_head, obs, sink, mid, end, scale, codec, sub);
+            }
+            base += layers;
+        }
+    }
+    hip_require(hipGetLastError(), "batched EB scores");
+}
+
+void seal_group(const SealSlot* slots, size_t count, bool batched, int dim, int kv_heads,
+                turbo3::KvCodec codec, const Config& cfg, void* stream, int heads, float scale,
+                SealRetire retire, void* context, float* scratch, size_t scratch_floats) {
+    int64_t max_end = 0;
+    size_t max_layers = 0;
+    for (size_t j = 0; j < count; ++j) if (slots[j].count) {
+        max_end = std::max(max_end, slots[j].end);
+        max_layers = std::max(max_layers, slots[j].count);
+    }
+    if (!max_layers) return;
+    std::shared_ptr<vmm::VmmBlock> block;
+    const unsigned analysis_heads = cfg.auto_route && cfg.scb_head >= 0 && cfg.eb_head >= 0 ? 2 : 1;
+    SealWork work{reinterpret_cast<hipStream_t>(stream), max_layers, scratch, scratch_floats, analysis_heads};
+    std::vector<SealPlan> plans(max_layers);
+    const auto analyze = [&](const SealSlot& slot) {
+        work.next = 0;
+        uint8_t* unused = nullptr;
+        for (size_t i = 0; i < slot.count; ++i) {
+            plans[i] = {};
+            if (!run_seal(slot.inputs[i], work, plans[i], SealPhase::Register, unused, batched,
+                          dim, kv_heads, slot.end, codec, cfg, heads, scale, max_end)) plans[i].readback = nullptr;
+        }
+        // Scores are lane-local and reused only after each wave's readback.
+        for (size_t first = 0; first < slot.count;) {
+            size_t end = first;
+            unsigned active = 0;
+            for (; end < slot.count && active < work.batch; ++end) active += plans[end].readback != nullptr;
+            for (size_t i = first; i < end; ++i) {
+                auto& plan = plans[i];
+                if (!plan.readback || !plan.rv || plan.gram_queued) continue;
+                SealPlan* jobs[kSealBatch];
+                int batch = 0;
+                for (size_t j = i; j < end; ++j) {
+                    auto& p = plans[j];
+                    if (p.readback && p.rot == plan.rot && p.rk == plan.rk && p.rv == plan.rv &&
+                        p.auto_route == plan.auto_route && p.parts == plan.parts) {
+                        jobs[batch++] = &p;
+                        p.gram_queued = true;
+                    }
+                }
+                const int head = plan.auto_route ? 0 : cfg.scb_head, nheads = plan.auto_route ? kv_heads : 1;
+                enqueue_seal_gram(work, jobs, batch, head, nheads, cfg.sink, kv_heads, int(codec), false);
+                enqueue_seal_gram(work, jobs, batch, head, nheads, cfg.sink, kv_heads, int(codec), true);
+            }
+            for (size_t i = first; i < end; ++i) {
+                auto& plan = plans[i];
+                if (!plan.readback || !plan.score_cells || plan.energy || plan.eb_queued) continue;
+                SealPlan* jobs[kSealBatch];
+                int batch = 0;
+                for (size_t j = i; j < end; ++j) {
+                    auto& p = plans[j];
+                    if (p.readback && p.score_cells && !p.energy && p.obs_n == plan.obs_n &&
+                        p.auto_route == plan.auto_route) {
+                        jobs[batch++] = &p;
+                        p.eb_queued = true;
+                    }
+                }
+                const int head = plan.auto_route ? 0 : cfg.eb_head, nheads = plan.auto_route ? kv_heads : 1;
+                enqueue_seal_eb(work, jobs, batch, head, nheads, cfg.sink, heads, kv_heads, int(slot.end), scale, int(codec));
+            }
+            for (size_t i = first; i < end; ++i) if (plans[i].readback) {
+                const auto& p = plans[i];
+                work.pending |= 1u;
+                hip_require(hipMemcpyAsync(p.readback, p.device_scores, (4 + p.score_cells) * sizeof(float),
+                    hipMemcpyDeviceToHost, work.streams[0]), "read seal diagnostics and EB scores");
+            }
+            first = end;
+        }
+    };
+    analyze(slots[0]);
+    for (size_t j = 0; j < count; ++j) {
+        const auto& slot = slots[j];
+        work.wait("seal diagnostics sync");
+        uint8_t* slab = nullptr;
+        size_t bytes = 0;
+        bool any = false;
+        for (size_t i = 0; i < slot.count; ++i) {
+            auto& plan = plans[i];
+            if (!plan.readback || !run_seal(slot.inputs[i], work, plan, SealPhase::Select, slab, batched,
+                                           dim, kv_heads, slot.end, codec, cfg, heads, scale, max_end)) {
+                plan.readback = nullptr;
+                continue;
+            }
+            any = true;
+            bytes += plan.bytes;
+        }
+        if (any) {
+            if (batched) {
+                int device = 0;
+                hip_require(hipGetDevice(&device), "seal device");
+                block = std::make_shared<vmm::VmmBlock>();
+                if (!block->allocate(bytes, device)) throw std::runtime_error("Hachi slot slab allocation failed");
+                vmm::settle_mappings(device);
+                slab = static_cast<uint8_t*>(block->data());
+            }
+            for (size_t i = 0; i < slot.count; ++i) if (plans[i].readback) {
+                slot.inputs[i].state->slab = block;
+                run_seal(slot.inputs[i], work, plans[i], SealPhase::Project, slab, batched,
+                         dim, kv_heads, slot.end, codec, cfg, heads, scale, max_end);
+            }
+            // Source VA and observation buffers are dead only after projection.
+            work.wait("seal project sync");
+            for (size_t i = 0; i < slot.count; ++i) if (plans[i].readback && !slot.inputs[i].state->decode_workspace)
+                slot.inputs[i].state->decode_workspace = acquire_decode_workspace(work.streams[0]);
+        }
+        // Unmap can drain the analysis stream. Finish retirement before
+        // queueing the next slot, still with at most one unreclaimed slab.
+        if (retire) retire(context, j, block ? block->bytes() : 0);
+        block.reset();
+        if (j + 1 < count) analyze(slots[j + 1]);
+    }
+}
+} // namespace
+
+bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
+                const unsigned char* v_blocks, const uint16_t* v_scales,
+                int dim, int kv_heads, int64_t seal_end,
+                turbo3::KvCodec codec, const Config& cfg, void* stream,
+                const float* obs_q_rot, int obs_q_count, int heads, float scale,
+                const RoPEParams& rope_params, int obs_pos_start, SealDecline* declined) {
+    SealInput input{&st, k_codes, k_scales, v_blocks, v_scales,
+                    rope_params, obs_q_rot, obs_q_count, obs_pos_start};
+    const SealSlot slot{&input, 1, seal_end};
+    seal_group(&slot, 1, false, dim, kv_heads, codec, cfg, stream, heads, scale, nullptr, nullptr, nullptr, 0);
+    if (declined) *declined = input.declined;
+    return input.succeeded;
+}
+
+void seal_cohort(const SealSlot* slots, size_t count, int dim, int kv_heads,
+                 turbo3::KvCodec codec, const Config& cfg, void* stream, int heads,
+                 float scale, SealRetire retire, void* context, float* scratch, size_t scratch_floats) {
+    seal_group(slots, count, true, dim, kv_heads, codec, cfg, stream, heads, scale, retire, context,
+               scratch, scratch_floats);
+}
+
+size_t seal_slot(SealInput* inputs, size_t count, int dim, int kv_heads, int64_t end,
+                 turbo3::KvCodec codec, const Config& cfg, void* stream, int heads, float scale) {
+    const SealSlot slot{inputs, count, end};
+    size_t bytes = 0;
+    seal_cohort(&slot, 1, dim, kv_heads, codec, cfg, stream, heads, scale,
+        [](void* out, size_t, size_t n) { *static_cast<size_t*>(out) = n; }, &bytes);
+    return bytes;
 }
 
 namespace {
@@ -4492,11 +4895,12 @@ __global__ __launch_bounds__(256, 6) void hc_prepare_slots(Rows plan, float scal
         Rank, kFastRoPE, int(kSlotCodec), p.exact_query, scale, blockIdx.x);
 }
 
+// One CTA owns one causal query and either an exact or a factor stripe. The
+// whole cohort shares the grid, not the tile barriers of its longest chain.
 template<int Rank, class Rows>
-__global__ __launch_bounds__(128, 6) void hc_scan_slots(Rows plan, float scale) {
+__global__ __launch_bounds__(128, 6) void hc_scan_slots_mixed(Rows plan, float scale) {
     const auto& p = skinny_slot(plan, blockIdx.y);
-    if (int(blockIdx.x) >= p.exact_splits + p.compact_splits + p.factor_splits) return;
-    if (p.rank != Rank) return;
+    if (p.rank != Rank || int(blockIdx.x) >= p.exact_splits + p.compact_splits + p.factor_splits) return;
     hc_decode_skinny<Rank>(p.query, p.exact_out, p.live, p.exact, p.eb,
         0, p.at, p.room, scale, p.sink, p.mid, p.cutoff, p.scb, p.eb_head, p.kept,
         p.eb_rows, p.exact_splits, p.compact_splits, p.prepared, p.factor_out, p.ak, p.aks,
@@ -4528,7 +4932,7 @@ bool plan_decode_slots(const DecodeSlot* slots, int count, float* scratch, size_
             !row.q || !row.out || !row.k_codes || !row.k_scales || !row.v_blocks || !row.v_scales ||
             ((reinterpret_cast<uintptr_t>(row.k_codes) | reinterpret_cast<uintptr_t>(row.v_blocks) |
               reinterpret_cast<uintptr_t>(row.q)) & 15u) ||
-            row.tokens < 1 || row.tokens > 2 || row.tokens > kMaxSlotQueries - queries ||
+            row.tokens < 1 || row.tokens > 4 || row.tokens > kMaxSlotQueries - queries ||
             !st.decode_workspace || st.decode_workspace->stream != s ||
             st.initial_seal_end < 4096 || st.mid_len > kMaxDecodeSplits * 64 ||
             st.scb_rank_v != kFastVRank || st.rope_n_rot != kFastRoPE ||
@@ -4566,7 +4970,7 @@ bool plan_decode_slots(const DecodeSlot* slots, int count, float* scratch, size_
                 {reinterpret_cast<const int8_t*>(st.d_eb_k_codes), st.d_eb_k_scales,
                     st.d_eb_v_blocks, st.d_eb_v_scales},
                 row.q + t * kSlotHeads * kHeadDim, row.out + t * kSlotHeads * kHeadDim,
-                row.at, t && row.second_room ? row.second_room : row.keys, t + 1,
+                row.at, row.room(t), t + 1,
                 st.scb_rank_k, st.sink, st.mid_len, st.scb_head, st.eb_head, st.eb_kept,
                 st.d_seal_end, st.d_eb_rows, st.d_vk, st.d_vv, st.d_mu_k, st.d_mu_v,
                 st.d_ak_q, st.d_av_q, st.d_rope_codes, st.d_ak_scale, st.d_av_scale, st.d_rope_scales,
@@ -4587,10 +4991,10 @@ static void launch_decode_slots(Rows cohort, int queries, SkinnyLaunch shape,
     // carrying all three variants' LDS and registers.
     const auto launch = [&](auto rank) {
         constexpr int R = decltype(rank)::value;
-        const int splits = shape.splits[(R - 48) / 16];
-        if (!splits) return;
+        constexpr int band = (R - 48) / 16;
+        if (!shape.splits[band]) return;
         hc_prepare_slots<R><<<dim3(kSlotGroup, queries), 256, 0, s>>>(cohort, scale);
-        hc_scan_slots<R><<<dim3(splits, queries), 128, 0, s>>>(cohort, scale);
+        hc_scan_slots_mixed<R><<<dim3(shape.splits[band], queries), 128, 0, s>>>(cohort, scale);
     };
     launch(std::integral_constant<int, 48>{});
     launch(std::integral_constant<int, 64>{});

@@ -37,6 +37,12 @@ public:
     // once after all new mappings and before any GPU clear.
     static bool ensure_mapped(VmmKvPlane* const* planes, std::size_t count,
                               std::size_t first_row, std::size_t end_row, void* stream);
+    struct Range {
+        VmmKvPlane* plane;
+        std::size_t first, end;
+    };
+    // Same device and at most one range per plane. Commit before the first clear.
+    static bool ensure_ranges(const Range* ranges, std::size_t count, void* stream);
 
     // Unmap and release all chunks STRICTLY contained inside [first_row, end_row).
     // Boundary chunks partially shared with live rows outside [first_row, end_row)
@@ -46,8 +52,9 @@ public:
     // `already_synced` defaults to false: `stream` is synchronized first, unless
     // the caller already quiesced every prior use of these rows on it. Passing
     // true lets a multi-layer seal hoist one sync instead of one per layer.
+    // Pass defer_settle only when no survivor is read before settle_mappings().
     std::size_t punch_hole(std::size_t first_row, std::size_t end_row, void* stream,
-                           bool already_synced = false);
+                           bool already_synced = false, bool defer_settle = false);
 
     // Physical bytes that punch_hole would release, excluding holes and any
     // chunk shared with a live row outside the range.
@@ -115,6 +122,28 @@ private:
     std::size_t total_punched_bytes_ = 0;
     // Encodes hipMemGenericAllocationHandle_t (0 == unmapped).
     std::vector<std::uint64_t> handles_;
+};
+
+// Settle queued page-table updates before any device access to a new mapping.
+void settle_mappings(int device) noexcept;
+
+// A single VMM allocation, unlike the independently punchable KV planes.
+class VmmBlock {
+public:
+    VmmBlock() = default;
+    ~VmmBlock() noexcept;
+    VmmBlock(const VmmBlock&) = delete;
+    VmmBlock& operator=(const VmmBlock&) = delete;
+
+    bool allocate(std::size_t bytes, int device);
+    void* data() const noexcept { return va_; }
+    std::size_t bytes() const noexcept { return bytes_; }
+
+private:
+    void* va_ = nullptr;
+    std::size_t bytes_ = 0;
+    std::uint64_t handle_ = 0;
+    int device_ = 0;
 };
 
 struct SealBudget {

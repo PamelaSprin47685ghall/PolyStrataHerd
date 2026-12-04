@@ -1745,8 +1745,9 @@ def check_batch_copy_draft_abi_pin(root: Path, report: Report) -> None:
     if not cmake.is_file():
         return  # --root can point at an independent fixture checkout.
     pins = dict(re.findall(r'"([^";]+);([a-f0-9]{64})"', read_text(cmake)))
-    required = {"src/poly/main.cpp", "src/poly/engine.cpp", "src/poly/engine.hpp"}
-    r.add(set(pins) == required, "batch-copy-draft must pin the BGEN slot ABI and paired verifier")
+    required = {"src/poly/main.cpp", "src/poly/engine.cpp", "src/poly/engine.hpp",
+                "src/spec/suffix_drafter.cpp", "include/strata/spec/suffix_drafter.hpp"}
+    r.add(set(pins) == required, "batch-copy-draft must pin the BGEN slot ABI, paired verifier and suffix drafter")
     for name in sorted(required & pins.keys()):
         source = root / "third_party/upstream/engine" / name
         r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == pins[name],
@@ -1759,13 +1760,37 @@ def check_grouped_moe_abi_pin(root: Path, report: Report) -> None:
     if not cmake.is_file():
         return
     pins = dict(re.findall(r'"([^";]+);([a-f0-9]{64})"', read_text(cmake)))
-    required = {"src/poly/engine.cpp", "src/poly/engine.hpp", "src/kernels/cuda/native_mmvq.cu",
-                "src/kernels/cuda/iq_kernels.cu", "include/strata/kernels/native_mmvq.hpp"}
+    required = {"src/poly/engine.cpp", "src/poly/engine.hpp", "src/poly/qwen35.cpp", "src/poly/qwen35.hpp",
+                "src/poly/kernels.cu", "src/kernels/cuda/native_mmvq.cu", "src/kernels/cuda/iq_kernels.cu",
+                "include/strata/kernels/native_mmvq.hpp", "src/poly/mmq.hpp", "src/poly/mmq_own.cu",
+                "include/strata/kernels/iq_kernels.hpp", "src/kernels/cuda/i8_mma.cu",
+                "src/kernels/cuda/i8_mma.cuh", "src/kernels/cuda/i8_expert.cuh"}
     r.add(set(pins) == required, "grouped-moe must pin its upstream host and quant reduction contracts")
     for name in sorted(required & pins.keys()):
         source = root / "third_party/upstream/engine" / name
         r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == pins[name],
               f"grouped-moe: upstream {name} changed; re-audit the dispatch and reduction order")
+
+    # K-055's approved feature sources, separate from the upstream ABI pins.
+    feature_pins = {
+        "CMakeLists.txt": "918134b00a1d665e7b5cf2db59731c24d04cd9349d14f8a84422465bb4a74a11",
+        "src/decode.hip": "fe5270d313e8b1eb82c63a8f3b55e2fa56b640da499fd9a4df00fa50216579ea",
+        "src/decode.hpp": "20a7e52ed7fedb83db1a5547a32ca35abb5ddc91dfad32fec050808c023c6c3f",
+        "src/grouped.hip": "c898c40d42b9162a21c77bfe6aa4fad5a924dacc0b603af88747f2e826b82d83",
+        "src/grouped.hpp": "3d31a05ee2aff7380853b84c792e8f5f0461992700feeba8e4f408563cac72fd",
+        "src/hook_pad.hpp": "4430e0714e0aa0c4f48359fa8cd6617a16e87d43cf1443179a62889e39d520b7",
+        "src/prefill.hip": "3bd4fdf7104e7d2823eef4369ed166a2600051b1910b201498a5c23e75cb8a8a",
+        "src/prefill.hpp": "c02b854fe5d02f153757e4787346dc2be35e398a40be4f16af2941536a306d16",
+        "src/seams.cpp": "f79b1b006ad8e98f5b26c2f56e6459cada1768c5842838c79c07352676fe23d0",
+        "tests/decode.hip": "72a94c68279ee10b58ae7d65ccc00a0f9593800feeb5ad32262371aeb1ae09c6",
+        "tests/lin_pair.cpp": "2654a2058f388009961c5628316ac3998222f723c88a24738929656b65631990",
+        "tests/parity.hip": "959e8042c063a8fd1657329a67c23905a16969489d25c9db740456dfda8378ab",
+        "tests/prefill.hip": "592a611ca04aba619d4d0d04bce0184166502de19d03b9100256172b64a96267",
+    }
+    for name, expected in feature_pins.items():
+        source = cmake.parent / name
+        r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == expected,
+              f"grouped-moe: {name} differs from K-055; re-audit before updating the source pin")
 
 
 def main() -> int:

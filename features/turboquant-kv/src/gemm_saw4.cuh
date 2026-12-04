@@ -57,11 +57,17 @@ __device__ __forceinline__ void unpack_saw4_8(uint32_t word, float scale, float*
     }
 }
 
-// Expand only the rows consumed by the HSS product. One wave loads one
-// physical head; every workgroup covers several heads/rows even for GQA=2.
-template<bool Blocks, bool HeadMajor>
-__global__ void gather_saw4_half(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
-    const int* __restrict__ rows, __half* __restrict__ out, int kv_heads, int n, int first) {
+// Expand only the rows consumed by the HSS product. A fused launch stages
+// K and V in disjoint score-arena ranges when the entire key tile fits.
+template<bool Blocks, bool HeadMajor, bool Fused = false>
+__global__ void gather_saw4_half(const uint8_t* codes, const uint16_t* scales,
+    const int* __restrict__ rows, __half* out, int kv_heads, int n, int first,
+    const uint8_t* v_codes = nullptr, const uint16_t* v_scales = nullptr, __half* v_out = nullptr) {
+    if constexpr (Fused) if (blockIdx.y) {
+        codes = v_codes;
+        scales = v_scales;
+        out = v_out;
+    }
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int head = i >> 5, lane = i & 31;
     const int row = head / kv_heads;
@@ -96,6 +102,14 @@ inline void launch_half_gather(const uint8_t* codes, const uint16_t* scales, con
     const int grid = (n * kv_heads + 7) / 8;
     if (blocks) gather_saw4_half<true, HeadMajor><<<grid, 256, 0, s>>>(codes, scales, rows, out, kv_heads, n, first);
     else gather_saw4_half<false, HeadMajor><<<grid, 256, 0, s>>>(codes, scales, rows, out, kv_heads, n, first);
+}
+
+inline void launch_half_gather_kv(const uint8_t* k, const uint16_t* ks, const uint8_t* v, const uint16_t* vs,
+                                  const int* blocks, __half* k16, __half* v16,
+                                  int kv_heads, int n, int first, hipStream_t stream) {
+    const dim3 grid((n * kv_heads + 7) / 8, 2);
+    const auto gather = blocks ? gather_saw4_half<true, true, true> : gather_saw4_half<false, true, true>;
+    gather<<<grid, 256, 0, stream>>>(k, ks, blocks, k16, kv_heads, n, first, v, vs, v16);
 }
 
 template <bool SCORES, int BM, int BN, int BK, int kPadM>

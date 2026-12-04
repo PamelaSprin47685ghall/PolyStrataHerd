@@ -6,12 +6,20 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
+
+#ifdef K050_SEAL_BASELINE
+namespace herd::hachi {
+void seal_cohort(const SealSlot*, size_t, int, int, turbo3::KvCodec, const Config&, void*, int,
+                 float, SealRetire, void*);
+}
+#endif
 
 namespace {
 using namespace herd;
@@ -43,16 +51,16 @@ struct Cache {
     Device<uint16_t> ks, vs;
     hachi::LayerState bank;
     int rows;
-    Cache(int n, int salt, hipStream_t stream) : ks(size_t(n + 2) * 4), vs(size_t(n + 2) * 4), rows(n) {
+    Cache(int n, int salt, hipStream_t stream) : ks(size_t(n + 4) * 4), vs(size_t(n + 4) * 4), rows(n) {
         require(k.reserve(cap, 256) && v.reserve(cap, 256), "reserve independent K/V");
         vmm::VmmKvPlane* planes[]{&k, &v};
         require(vmm::VmmKvPlane::ensure_mapped(planes, 2, 0, size_t(n) + 2, stream), "map prefix and matched tail");
         // Repeated low-rank histories, distinct across slots and layers. EB's
         // sharp key-norm distribution makes it possible to measure a lossy seal.
-        std::vector<uint8_t> codes(size_t(n + 2) * 256);
-        std::vector<uint16_t> scales(size_t(n + 2) * 4);
+        std::vector<uint8_t> codes(size_t(n + 4) * 256);
+        std::vector<uint16_t> scales(size_t(n + 4) * 4);
         for (int plane = 0; plane < 2; ++plane) {
-            for (int r = 0; r < n + 2; ++r) {
+            for (int r = 0; r < n + 4; ++r) {
                 for (int d = 0; d < 256; ++d) {
                     const unsigned x = unsigned((d % 31) + salt * 17 + plane * 67) * 0x9e3779b9u;
                     const int a = int((x ^ (x >> 19)) % 15) - 7;
@@ -79,18 +87,14 @@ struct Cache {
         row.score = scratch; row.score_stride = stride; row.codec = codec;
         return row;
     }
-    void seal(hipStream_t stream, const float* obs_q) {
-        const auto row = describe(nullptr, nullptr, nullptr, 1, rows, nullptr, 0);
-        hachi::Config config;
-        config.eb_keep_ratio = 0.5f;
-        const auto rope = hachi::RoPEParams::from_freq_base(64, 10000.f);
-        require(hachi::seal_layer(bank, row.k_codes, row.k_scales, row.v_blocks, row.v_scales,
-                    dim, kv_heads, rows, codec, config, stream, obs_q, 2, heads, scale, rope), "seal");
+    hachi::SealInput seal_input(const float* obs_q) {
+        return {&bank, static_cast<const int8_t*>(k.data()), ks.p, static_cast<const uint8_t*>(v.data()),
+                vs.p, hachi::RoPEParams::from_freq_base(64, 10000.f), obs_q, 2, rows - 2};
     }
 };
 
 void skinny(turbo3::Turbo3SeqsRow row, int t, hipStream_t stream, float* out) {
-    const int room = t && row.second_room ? row.second_room : row.keys;
+    const int room = row.room(t);
     turbo3::attend_split_k_decode(row.q + t * qcells, row.k_codes, row.k_scales, row.v_blocks,
         out, dim, heads, kv_heads, 0, 1, false, scale, stream, false, row.score, 0,
         row.score_stride, row.at + t, room, false, row.v_scales, codec);
@@ -196,11 +200,72 @@ struct Fixture {
 };
 
 #ifndef K034_STAGE1
+void dense_causal_chains(Fixture& f, int n) {
+    Device<turbo3::Turbo3SeqsRow> device(max_slots);
+    Device<float> stripes(size_t(16) * heads * turbo3::saw_record_floats(2 * n));
+    Device<long long> independent(4);
+    const long long positions[]{n - 2, n - 1, n, n + 1};
+    check(hipMemcpy(independent.p, positions, sizeof(positions), hipMemcpyHostToDevice), "independent SAW frontiers");
+    for (int rows = 1; rows <= 16; ++rows) {
+        turbo3::Turbo3Seqs seqs{};
+        const int first = n - 2;
+        std::array<long long, 2 * max_slots> pos{};
+        int offset = 0, width = 0, splits = 0;
+        auto* score = stripes.p;
+        for (int j = 0; offset < rows; ++j) {
+            const int m = std::min(rows - offset, 1 + (rows + j) % 4);
+            const bool cross = m > 2 && j % 2 == 0;
+            const int room = cross ? n * 2 : n;
+            const int stride = m * turbo3::saw_record_floats(room);
+            auto row = f.caches[0][j]->describe(f.q.p + offset * qcells, f.out.p + offset * qcells,
+                                                f.at.p + 2 * j, m, n, score, stride);
+            row.second_room = cross ? room : 0;
+            row.room_change = 2;
+            seqs.row[seqs.n++] = row;
+            pos[2 * j] = first;
+            width = std::max(width, m);
+            splits = std::max(splits, turbo3::saw_split_count(room));
+            offset += m;
+            score += size_t(heads) * stride;
+        }
+        const auto upload = [&] {
+            check(hipMemcpyAsync(device.p, seqs.row, seqs.n * sizeof(seqs.row[0]), hipMemcpyHostToDevice, f.stream),
+                  "upload causal dense descriptors");
+        };
+        upload();
+        check(hipMemcpy(f.at.p, pos.data(), sizeof(pos), hipMemcpyHostToDevice), "upload dense anchors");
+        turbo3::attend_seqs_turbo3(seqs, dim, heads, kv_heads, scale, f.stream);
+        const auto count = size_t(rows) * qcells;
+        const auto eager = fetch(f.out.p, count, f.stream);
+        const auto graph = capture(f.stream, [&] {
+            turbo3::attend_saw4_device(device.p, seqs.n, width, splits,
+                                      kv_heads, scale, f.stream);
+        });
+        std::reverse(seqs.row, seqs.row + seqs.n);
+        upload();
+        check(hipMemsetAsync(f.out.p, 0, count * sizeof(float), f.stream), "clear dense causal output");
+        check(hipGraphLaunch(graph, f.stream), "replay reordered SAW chains");
+        exact(eager, fetch(f.out.p, count, f.stream), "SAW graph causal chain replay");
+        for (int j = 0; j < seqs.n; ++j) {
+            const auto& row = seqs.row[j];
+            for (int t = 0; t < row.tokens; ++t) {
+                const int room = row.room(t);
+                turbo3::attend_split_k_decode(row.q + t * qcells, row.k_codes, row.k_scales, row.v_blocks,
+                    f.ref.p + (row.out - f.out.p) + t * qcells, dim, heads, kv_heads, first + t, 1, false,
+                    scale, f.stream, false, f.scratch.p, 0, turbo3::saw_record_floats(room), independent.p + t,
+                    room, false, row.v_scales, codec);
+            }
+        }
+        exact(fetch(f.ref.p, count, f.stream), eager, "SAW causal chains vs independent rows");
+        check(hipGraphExecDestroy(graph), "destroy SAW causal graph");
+    }
+}
+
 void dense_descriptor_replay(Fixture& f, int n) {
     Device<turbo3::Turbo3SeqsRow> device(max_slots);
     const int splits = turbo3::saw_split_count(n);
     const auto graph = capture(f.stream, [&] {
-        turbo3::attend_saw4_device(device.p, max_slots, 2, splits, n <= 4096, kv_heads, scale, f.stream);
+        turbo3::attend_saw4_device(device.p, max_slots, 2, splits, kv_heads, scale, f.stream);
     });
     const size_t count = (max_slots + 2) * qcells;
     for (int rotate : {0, 3, 5}) {
@@ -373,6 +438,215 @@ void check_compact_lifecycle(Fixture& f) {
     std::puts("PASS: copied compact prefix, accepted tail, cancel/remap and source isolation");
 }
 
+#ifndef K050_SEAL_BASELINE
+void paired_scan(Fixture& f, const char* mode) {
+    std::array<std::array<hachi::SealInput, layers>, max_slots> inputs;
+    std::array<hachi::SealSlot, max_slots> slots;
+    const bool parity = std::strcmp(mode, "pair-check") == 0;
+    const int nl = parity ? 1 : layers;
+    for (int j = 0; j < max_slots; ++j) {
+        for (int il = 0; il < nl; ++il) {
+            auto& in = inputs[j][il] = f.caches[il][j]->seal_input(f.q.p + j * 2 * qcells);
+            in.obs_count = 0;
+        }
+        slots[j] = {inputs[j].data(), size_t(nl), seal_end};
+    }
+    hachi::Config cfg;
+    cfg.eb_keep_ratio = 0.5f;
+    const auto retire = [](void* data, size_t j, size_t) {
+        auto& f = *static_cast<Fixture*>(data);
+        for (auto& layer : f.caches) if (auto& c = layer[j]) {
+            require(hachi::can_safely_punch(c->bank, kv_heads), "pair fixture sealed");
+            require(c->k.punch_hole(0, seal_end, f.stream, true, true) +
+                    c->v.punch_hole(0, seal_end, f.stream, true, true) == 8 * mib, "pair fixture punched");
+        }
+    };
+    hachi::seal_cohort(slots.data(), slots.size(), dim, kv_heads, codec, cfg, f.stream, heads, scale, retire, &f);
+    vmm::settle_mappings(0);
+    std::array<hachi::SkinnyCohort, layers> plans{};
+    std::array<hachi::SkinnyLaunch, layers> shapes{};
+    Device<hachi::SkinnyCohort> dev(nl);
+    int queries = 0;
+    const auto setup = [&](const std::array<int, 8>& widths) {
+        const int count = int(std::count_if(widths.begin(), widths.end(), [](int m) { return m != 0; }));
+        for (int il = 0; il < nl; ++il) {
+            std::array<hachi::DecodeSlot, max_slots> source;
+            int offset = 0;
+            for (int j = 0; j < count; ++j) {
+                auto& cache = *f.caches[il][j];
+                auto row = cache.describe(f.q.p + offset, f.out.p + offset, f.at.p + 2 * j,
+                                          widths[j], seal_end + 1, nullptr, 0);
+                row.second_room = 2 * seal_end;
+                row.room_change = j % widths[j] + 1;
+                source[j] = {&cache.bank, row};
+                offset += widths[j] * qcells;
+            }
+            // Production at[] is [position, rope position] per row. The
+            // anchor and bonus share an anchor position plus distinct deltas.
+            long long positions[2 * max_slots]{};
+            for (int j = 0; j < max_slots; ++j) positions[2 * j] = seal_end;
+            check(hipMemcpy(f.at.p, positions, sizeof(positions), hipMemcpyHostToDevice), "pair frontiers");
+            require(hachi::plan_decode_slots(source.data(), count, f.scratch.p, 16 * mib, f.stream,
+                                            plans[il], shapes[il], queries), "pair plans");
+        }
+    };
+    const auto upload = [&] {
+        check(hipMemcpyAsync(dev.p, plans.data(), nl * sizeof(plans[0]), hipMemcpyHostToDevice, f.stream), "upload pair plans");
+    };
+    const auto run = [&](int il) {
+        hachi::decode_slots_device(dev.p + il, queries, shapes[il], scale, f.stream);
+    };
+    if (parity) {
+        for (int rows = 1; rows <= 16; ++rows) {
+            std::array<int, 8> widths{};
+            int left = rows;
+            for (int j = 0; left; ++j) {
+                widths[j] = std::min(left, 1 + (rows + j) % 4);
+                left -= widths[j];
+            }
+            setup(widths);
+            const size_t count = size_t(rows) * qcells;
+            const auto graph = capture(f.stream, [&] { run(0); });
+            for (int frontier : {seal_end, seal_end - 2, seal_end / 2 - 1, 63}) {
+                long long positions[2 * max_slots]{};
+                for (int j = 0; j < max_slots; ++j) positions[2 * j] = frontier;
+                check(hipMemcpyAsync(f.at.p, positions, sizeof(positions), hipMemcpyHostToDevice, f.stream),
+                      "set live or clipped frontiers");
+                upload();
+                for (int i = 0; i < rows; ++i) {
+                    const auto& p = plans[0].row[i];
+                    const auto j = (p.at - f.at.p) / 2;
+                    require(hachi::decode_layer(f.caches[0][j]->bank, p.query, p.live.k, p.live.ks, p.live.v, p.live.vs,
+                            p.output, dim, heads, kv_heads, frontier + p.delta - 1, 1, false,
+                            scale, nullptr, p.room, codec, f.stream), "independent causal query");
+                }
+                const auto baseline = fetch(f.out.p, count, f.stream);
+                for (int offset : {0, 1, 3}) {
+                    const int shift = offset % rows;
+                    std::rotate(plans[0].row, plans[0].row + shift, plans[0].row + rows);
+                    upload();
+                    check(hipMemsetAsync(f.out.p, 0, count * sizeof(float), f.stream), "clear paired output");
+                    check(hipGraphLaunch(graph, f.stream), "replay paired scan");
+                    exact(baseline, fetch(f.out.p, count, f.stream), "paired scan vs split scan with rotated rows");
+                }
+            }
+            check(hipGraphExecDestroy(graph), "destroy paired graph");
+        }
+        std::puts("PASS: mixed Hachi vs independent rows bit-exact for R=1..16, widths 1..4 and graph replay");
+    } else {
+        setup({2, 2, 2, 2, 2, 2, 2, 2});
+        upload();
+        if (std::strcmp(mode, "pair-bench") == 0) {
+            std::printf("mixed 16K C=8 R=16 ten layers ms=%.6f\n", time_graph(f.stream, run));
+        } else {
+            for (int il = 0; il < nl; ++il) run(il);
+            check(hipStreamSynchronize(f.stream), "profiled scan complete");
+        }
+    }
+}
+
+#endif
+
+void seal_bench(Fixture& f, bool auto_route) {
+    std::array<std::array<hachi::SealInput, layers>, max_slots> inputs;
+    std::array<hachi::SealSlot, max_slots> slots;
+    Device<float> obs(16 * max_slots * qcells);
+    for (int j = 0; j < max_slots; ++j) {
+        float* queries = obs.p + j * 16 * qcells;
+        for (int i = 0; i < 8; ++i)
+            check(hipMemcpyAsync(queries + i * 2 * qcells, f.q.p + j * 2 * qcells, 2 * qcells * sizeof(float),
+                                 hipMemcpyDeviceToDevice, f.stream), "observation fixture");
+        for (int il = 0; il < layers; ++il) {
+            auto& in = inputs[j][il] = f.caches[il][j]->seal_input(queries);
+            in.obs_count = 16;
+            in.obs_start = seal_end - 16;
+        }
+        slots[j] = {inputs[j].data(), layers, seal_end};
+    }
+    struct Report { Fixture& f; size_t gross = 0, banks = 0, free_before = 0, min_free = SIZE_MAX; } report{f};
+    const auto retire = [](void* data, size_t j, size_t bytes) {
+        auto& r = *static_cast<Report*>(data);
+        size_t free_now, total;
+        check(hipMemGetInfo(&free_now, &total), "sample before retiring dense code banks");
+        r.min_free = std::min(r.min_free, free_now);
+        r.banks += bytes;
+        for (auto& layer : r.f.caches) {
+            auto& c = *layer[j];
+            require(hachi::can_safely_punch(c.bank, kv_heads), "bench fixture sealed");
+            const size_t freed = c.k.punch_hole(0, seal_end, r.f.stream, true, true) +
+                                 c.v.punch_hole(0, seal_end, r.f.stream, true, true);
+            require(freed == 8 * mib, "bench fixture punched");
+            r.gross += freed;
+        }
+        if (j == 3 || j == 5 || j == 7) {
+            size_t free_now, total;
+            check(hipMemGetInfo(&free_now, &total), "sample physical reclaim");
+            std::printf("seal C=%zu driver-free delta=%+.3f MiB (includes live seal scratch)\n",
+                        j + 1, (double(free_now) - r.free_before) / mib);
+            const size_t ws = r.f.caches[0][j]->bank.decode_workspace_bytes();
+            const double net = (double(r.gross) - r.banks - ws - (j == 7 ? 2 * 256 * 258 * sizeof(float) : 0)) / mib;
+            std::printf("seal C=%zu released=%zu slab_total=%zu net=%.3f MiB\n", j + 1, r.gross, r.banks, net);
+            require(net >= (j == 3 ? 65 : j == 5 ? 95 : 125), "seal bench net reclaim");
+        }
+    };
+    hachi::Config cfg;
+    cfg.auto_route = auto_route;
+    cfg.eb_keep_ratio = auto_route ? 0.f : 0.5f;
+    check(hipStreamSynchronize(f.stream), "seal benchmark source ready");
+    size_t total;
+    check(hipMemGetInfo(&report.free_before, &total), "sample pre-seal physical memory");
+    const auto start = std::chrono::steady_clock::now();
+#ifdef K050_SEAL_BASELINE
+    using Baseline = void (*)(const hachi::SealSlot*, size_t, int, int, turbo3::KvCodec,
+                              const hachi::Config&, void*, int, float, hachi::SealRetire, void*);
+    static_cast<Baseline>(hachi::seal_cohort)(slots.data(), slots.size(), dim, kv_heads, codec, cfg,
+                                            f.stream, heads, scale, retire, &report);
+#else
+    hachi::seal_cohort(slots.data(), slots.size(), dim, kv_heads, codec, cfg, f.stream, heads, scale,
+                      retire, &report, f.scratch.p, 16 * mib);
+#endif
+    vmm::settle_mappings(0);
+    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    std::printf("seal 16K C=8 layers=10 obs=16 auto_route=%d wall=%.3f ms\n", auto_route, ms);
+    size_t free_after;
+    check(hipMemGetInfo(&free_after, &total), "sample post-seal physical memory");
+    std::printf("seal C=8 final driver-free delta=%+.3f MiB; sampled pre-retire peak delta=%+.3f MiB\n",
+                (double(free_after) - report.free_before) / mib, (double(report.free_before) - report.min_free) / mib);
+    // Digest meaningful bank ranges (not slab alignment padding); compare the
+    // same fixture against the serial-layer baseline independently of timing.
+    uint64_t digest = 14695981039346656037ull;
+    std::vector<uint8_t> host;
+    const auto hash = [&](const void* src, size_t bytes) {
+        if (!bytes) return;
+        host.resize(bytes);
+        check(hipMemcpy(host.data(), src, bytes, hipMemcpyDeviceToHost), "read seal digest");
+        for (uint8_t b : host) digest = (digest ^ b) * 1099511628211ull;
+    };
+    for (const auto& layer : f.caches) for (const auto& c : layer) {
+        const auto& b = c->bank;
+        hash(b.d_vk, size_t(dim - b.rope_n_rot) * b.scb_rank_k * sizeof(float));
+        hash(b.d_vv, size_t(dim) * b.scb_rank_v * sizeof(float));
+        hash(b.d_mu_k, dim * sizeof(float)); hash(b.d_mu_v, dim * sizeof(float));
+        const auto hash_factors = [&](const auto* p, int rank) {
+            const int full = b.mid_len / 32 * 32;
+            hash(p, size_t(full) * rank);
+            for (int c = 0; c < rank; c += 4)
+                hash(p + hachi::factor_code_offset(full, rank, c), size_t(b.mid_len - full) * 4);
+        };
+        hash_factors(b.d_ak_q, b.scb_rank_k); hash_factors(b.d_av_q, b.scb_rank_v);
+        hash_factors(b.d_rope_codes, b.rope_n_rot);
+        hash(b.d_ak_scale, size_t(b.mid_len) * sizeof(uint16_t));
+        hash(b.d_av_scale, size_t(b.mid_len) * sizeof(uint16_t));
+        hash(b.d_rope_scales, size_t(b.mid_len) * sizeof(uint16_t));
+        hash(b.d_eb_rows, size_t(b.eb_kept) * sizeof(int32_t));
+        hash(b.d_eb_k_codes, size_t(b.eb_kept) * b.eb_k_code_stride);
+        hash(b.d_eb_v_blocks, size_t(b.eb_kept) * b.eb_v_block_stride);
+        hash(b.d_eb_k_scales, size_t(b.eb_kept) * b.eb_k_scale_stride * sizeof(uint16_t));
+        hash(b.d_eb_v_scales, size_t(b.eb_kept) * b.eb_v_scale_stride * sizeof(uint16_t));
+    }
+    std::printf("seal bank digest=%016llx\n", static_cast<unsigned long long>(digest));
+}
+
 void reclaim(Fixture& f) {
     auto dense = f.plan(seal_end, max_slots, max_slots, 0);
     long long pos[2 * max_slots];
@@ -386,10 +660,33 @@ void reclaim(Fixture& f) {
     const auto dense_out = fetch(f.out.p, size_t(2 * max_slots) * qcells, f.stream);
     size_t gross = 0, banks = 0;
     for (int j = 0; j < max_slots; ++j) {
-        size_t slot_gross = 0, slot_banks = 0, handles = 0;
+        size_t slot_gross = 0, handles = 0;
+        std::array<hachi::SealInput, layers> inputs;
+        for (int il = 0; il < layers; ++il)
+            inputs[il] = f.caches[il][j]->seal_input(f.q.p + 2 * j * qcells);
+        hachi::Config config;
+        config.eb_keep_ratio = 0.5f;
+        const size_t slot_banks = hachi::seal_slot(inputs.data(), inputs.size(), dim, kv_heads,
+            seal_end, codec, config, f.stream, heads, scale);
+        if (j == 0) {
+            // Production batches the scratch and allocation, not the math.
+            // Compare against a separately allocated solo layer before punching.
+            const auto& in = inputs[0];
+            hachi::LayerState single;
+            require(hachi::seal_layer(single, in.k, in.ks, in.v, in.vs, dim, kv_heads,
+                seal_end, codec, config, f.stream, in.obs, in.obs_count, heads, scale, in.rope,
+                in.obs_start), "independent solo seal");
+            auto row = f.caches[0][j]->describe(in.obs, f.out.p, f.at.p, 2, 2 * seal_end, nullptr, 0);
+            auto test_decode = [&](const hachi::LayerState& bank) {
+                const hachi::DecodeSlot slot{&bank, row};
+                require(hachi::decode_slots(&slot, 1, f.scratch.p, 16 * mib, scale, f.stream),
+                        "decode materialized seal");
+                return fetch(f.out.p, 2 * qcells, f.stream);
+            };
+            exact(test_decode(single), test_decode(*in.state), "solo and slot-slab seal math");
+        }
         for (int il = 0; il < layers; ++il) {
             auto& cache = *f.caches[il][j];
-            cache.seal(f.stream, f.q.p + 2 * j * qcells);
             require(hachi::can_safely_punch(cache.bank, kv_heads), "compact prefix owns both heads");
             const size_t before = cache.k.mapped_bytes() + cache.v.mapped_bytes();
             const size_t live = cache.k.mapped_chunks() + cache.v.mapped_chunks();
@@ -402,7 +699,6 @@ void reclaim(Fixture& f) {
                     cache.k.is_range_mapped(seal_end, seal_end + 2) &&
                     cache.v.is_range_mapped(seal_end, seal_end + 2), "holes stay outside the live tail");
             slot_gross += freed;
-            slot_banks += cache.bank.allocated_bytes();
             handles += live - cache.k.mapped_chunks() - cache.v.mapped_chunks();
         }
         std::printf("VMM slot=%d layers=%d handles=%zu freed=%zu banks=%zu\n", j, layers, handles, slot_gross, slot_banks);
@@ -429,7 +725,17 @@ int run_multislot(const char* mode) {
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
     const bool bench = std::strcmp(mode, "bench") == 0;
 #ifndef K034_STAGE1
-    if (std::strcmp(mode, "vmm") == 0) {
+#ifndef K050_SEAL_BASELINE
+    if (std::strcmp(mode, "pair-check") == 0 || std::strcmp(mode, "pair-bench") == 0 ||
+        std::strcmp(mode, "pair-pmc") == 0) {
+        Fixture f(seal_end, max_slots, std::strcmp(mode, "pair-check") == 0 ? 1 : layers, stream);
+        paired_scan(f, mode);
+    } else
+#endif
+    if (std::strcmp(mode, "seal-bench") == 0 || std::strcmp(mode, "seal-bench-auto") == 0) {
+        Fixture f(seal_end, max_slots, layers, stream);
+        seal_bench(f, std::strcmp(mode, "seal-bench-auto") == 0);
+    } else if (std::strcmp(mode, "vmm") == 0) {
         Fixture f(seal_end, max_slots, layers, stream);
         reclaim(f);
     } else
@@ -437,7 +743,7 @@ int run_multislot(const char* mode) {
     for (int n : {4096, 16384}) {
         Fixture f(n, max_slots, bench ? layers : 1, stream);
 #ifndef K034_STAGE1
-        if (!bench) dense_descriptor_replay(f, n);
+        if (!bench) { dense_descriptor_replay(f, n); dense_causal_chains(f, n); }
 #endif
         if (bench) dense_check_and_bench(f, n, 1, 0, true);
         for (int slots : {4, 6, 8}) {

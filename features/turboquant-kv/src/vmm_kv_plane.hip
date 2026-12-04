@@ -162,15 +162,24 @@ void unmap_for_cleanup(void* ptr, std::size_t bytes) noexcept {
 // Keep survivor handles and restore their mappings *at the same addresses*:
 // published layer pointers and captured step graphs embed those addresses.
 void release_punched_backing(void* va, std::size_t reserved, std::size_t chunk,
-                             int device, const std::vector<std::uint64_t>& handles) {
+                             int device, std::vector<std::uint64_t>& handles, bool defer_settle = false,
+                             std::size_t hole_begin = 0, std::size_t hole_end = 0) {
 #if defined(__linux__)
     const auto must = [](hipError_t err, const char* op) {
         if (err == hipSuccess) return;
         std::fprintf(stderr, "VmmKvPlane: %s during VA recycle: %s\n", op, hipGetErrorString(err));
         std::abort();
     };
-    for (std::size_t c = 0; c < handles.size(); ++c)
-        if (handles[c]) unmap_for_cleanup(chunk_ptr(va, c, chunk), chunk);
+    for (std::size_t c = 0; c < handles.size();) {
+        if (!handles[c]) { ++c; continue; }
+        const auto first = c++;
+        while (c < handles.size() && handles[c]) ++c;
+        unmap_for_cleanup(chunk_ptr(va, first, chunk), (c - first) * chunk);
+    }
+    for (auto c = hole_begin; c < hole_end; ++c) if (handles[c]) {
+        release_handle(decode_handle(handles[c]));
+        handles[c] = 0;
+    }
     must(hipMemAddressFree(va, reserved), "hipMemAddressFree");
     void* restored = nullptr;
     must(hipMemAddressReserve(&restored, reserved, 0, va, 0), "hipMemAddressReserve");
@@ -183,15 +192,24 @@ void release_punched_backing(void* va, std::size_t reserved, std::size_t chunk,
         if (!handles[c]) continue;
         void* at = chunk_ptr(va, c, chunk);
         must(hipMemMap(at, chunk, 0, decode_handle(handles[c]), 0), "hipMemMap survivor");
-        must(hipMemSetAccess(at, chunk, &access, 1), "hipMemSetAccess survivor");
     }
-    vmm_settle(device);
+    for (std::size_t c = 0; c < handles.size();) {
+        if (!handles[c]) { ++c; continue; }
+        const auto first = c++;
+        while (c < handles.size() && handles[c]) ++c;
+        must(hipMemSetAccess(chunk_ptr(va, first, chunk), (c - first) * chunk, &access, 1),
+             "hipMemSetAccess survivors");
+    }
+    if (!defer_settle) vmm_settle(device);
 #else
     (void)va;
     (void)reserved;
     (void)chunk;
     (void)device;
     (void)handles;
+    (void)defer_settle;
+    (void)hole_begin;
+    (void)hole_end;
 #endif
 }
 
@@ -219,6 +237,51 @@ bool query_vmm_support(int device, std::size_t* out_min_granularity) noexcept {
         *out_min_granularity = gran_rec;
     }
     return true;
+}
+
+void settle_mappings(int device) noexcept { vmm_settle(device); }
+
+bool VmmBlock::allocate(std::size_t bytes, int device) {
+    std::size_t gran = 0;
+    if (!query_vmm_support(device, &gran)) return false;
+    gran = align_up((std::max)(std::size_t(2) << 20, gran), gran);
+    const std::size_t rounded = align_up(bytes, gran);
+    DeviceGuard guard(device);
+    void* va = nullptr;
+    if (hipMemAddressReserve(&va, rounded, gran, nullptr, 0) != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+    }
+    const auto prop = make_device_prop(device);
+    const auto access = make_rw_access(device);
+    hipMemGenericAllocationHandle_t handle{};
+    auto err = hipMemCreate(&handle, rounded, &prop, 0);
+    if (err == hipSuccess) {
+        err = hipMemMap(va, rounded, 0, handle, 0);
+        if (err == hipSuccess) {
+            err = hipMemSetAccess(va, rounded, &access, 1);
+            if (err == hipSuccess) {
+                va_ = va;
+                bytes_ = rounded;
+                handle_ = encode_handle(handle);
+                device_ = device;
+                return true;
+            }
+            unmap_for_cleanup(va, rounded);
+        }
+        release_handle(handle);
+    }
+    if (hipMemAddressFree(va, rounded) != hipSuccess) std::abort();
+    (void)hipGetLastError();
+    return false;
+}
+
+VmmBlock::~VmmBlock() noexcept {
+    if (!va_) return;
+    DeviceGuard guard(device_);
+    unmap_for_cleanup(va_, bytes_);
+    release_handle(decode_handle(handle_));
+    if (hipMemAddressFree(va_, bytes_) != hipSuccess) std::abort();
 }
 
 VmmKvPlane::~VmmKvPlane() noexcept {
@@ -327,23 +390,32 @@ bool VmmKvPlane::map_chunks(const std::vector<Mapping>& missing, void* stream) {
             rollback();
             return false;
         }
-        if (hipMemSetAccess(ptr, bytes, &access, 1) != hipSuccess) {
-            unmap_for_cleanup(ptr, bytes);
-            release_handle(handle);
-            rollback();
-            return false;
-        }
         plane->handles_[idx] = encode_handle(handle);
         ++plane->mapped_chunks_;
         ++made;
     }
 
+    const auto contiguous = [&](std::size_t& i, auto&& op) {
+        const auto [plane, idx] = missing[i++];
+        std::size_t end = idx + 1;
+        while (i < missing.size() && missing[i].plane == plane && missing[i].index == end) {
+            ++i;
+            ++end;
+        }
+        const auto bytes = plane->chunk_bytes_;
+        return op(chunk_ptr(plane->va_, idx, bytes), (end - idx) * bytes);
+    };
+    for (std::size_t i = 0; i < missing.size();) {
+        if (contiguous(i, [&](void* base, std::size_t bytes) { return hipMemSetAccess(base, bytes, &access, 1); }) != hipSuccess) {
+            rollback();
+            return false;
+        }
+    }
     // Settle all ROCm Linux VMM page tables before issuing any stream clear.
     vmm_settle(device);
     const auto hip_stream = reinterpret_cast<hipStream_t>(stream);
-    for (const auto [plane, idx] : missing) {
-        const auto bytes = plane->chunk_bytes_;
-        if (hipMemsetAsync(chunk_ptr(plane->va_, idx, bytes), 0, bytes, hip_stream) != hipSuccess) {
+    for (std::size_t i = 0; i < missing.size();) {
+        if (contiguous(i, [&](void* base, std::size_t bytes) { return hipMemsetAsync(base, 0, bytes, hip_stream); }) != hipSuccess) {
             if (hipStreamSynchronize(hip_stream) != hipSuccess) std::abort();
             rollback();
             return false;
@@ -369,6 +441,22 @@ bool VmmKvPlane::ensure_mapped(VmmKvPlane* const* planes, std::size_t count,
         const auto end = ceil_div(end_row * plane->row_bytes_, bytes);
         for (auto c = first; c < end; ++c)
             if (plane->handles_[c] == 0) missing.push_back({plane, c});
+    }
+    return map_chunks(missing, stream);
+}
+
+bool VmmKvPlane::ensure_ranges(const Range* ranges, std::size_t count, void* stream) {
+    if (!count) return true;
+    std::vector<Mapping> missing;
+    const int device = ranges[0].plane->device_;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto [plane, first, end] = ranges[i];
+        if (end <= first) continue;
+        if (!plane->va_ || end > plane->max_rows_ || plane->device_ != device) return false;
+        const auto bytes = plane->chunk_bytes_;
+        const auto last = ceil_div(end * plane->row_bytes_, bytes);
+        for (auto c = first * plane->row_bytes_ / bytes; c < last; ++c)
+            if (!plane->handles_[c]) missing.push_back({plane, c});
     }
     return map_chunks(missing, stream);
 }
@@ -400,7 +488,7 @@ std::size_t VmmKvPlane::missing_bytes(std::size_t first_row, std::size_t end_row
 }
 
 std::size_t VmmKvPlane::punch_hole(std::size_t first_row, std::size_t end_row, void* stream,
-                                   bool already_synced) {
+                                   bool already_synced, bool defer_settle) {
     std::size_t c_begin, c_end;
     punch_indices(first_row, end_row, c_begin, c_end);
     if (c_begin >= c_end) return 0;
@@ -423,23 +511,37 @@ std::size_t VmmKvPlane::punch_hole(std::size_t first_row, std::size_t end_row, v
         }
     }
 
+#if defined(__linux__)
+    // Recycling already unmaps the survivors. Unmap whole contiguous runs
+    // in one pass, then drop the dead handles before restoring survivors.
+    std::size_t removed = 0;
+    for (auto c = c_begin; c < c_end; ++c) removed += handles_[c] != 0;
+    release_punched_backing(va_, reserved_bytes_, chunk_bytes_, device_, handles_, defer_settle, c_begin, c_end);
+    const std::size_t freed_bytes = removed * chunk_bytes_;
+    mapped_chunks_ -= removed;
+    punched_chunks_ += removed;
+    total_punched_bytes_ += freed_bytes;
+#else
     std::size_t freed_bytes = 0;
-    for (std::size_t c = c_begin; c < c_end; ++c) {
-        if (handles_[c] == 0) continue;
-        void* ptr = chunk_ptr(va_, c, chunk_bytes_);
-        const hipMemGenericAllocationHandle_t h = decode_handle(handles_[c]);
-        if (hipMemUnmap(ptr, chunk_bytes_) != hipSuccess) {
-            (void)hipGetLastError();
-            break;
+    for (std::size_t c = c_begin; c < c_end;) {
+        if (!handles_[c]) { ++c; continue; }
+        const std::size_t first = c++;
+        while (c < c_end && handles_[c]) ++c;
+        const std::size_t bytes = (c - first) * chunk_bytes_;
+        // Independent handles still permit one VA-range unmap. Do not retry a
+        // failed range operation: its mapping state may no longer be known.
+        unmap_for_cleanup(chunk_ptr(va_, first, chunk_bytes_), bytes);
+        for (auto j = first; j < c; ++j) {
+            release_handle(decode_handle(handles_[j]));
+            handles_[j] = 0;
         }
-        release_handle(h);
-        handles_[c] = 0;
-        --mapped_chunks_;
-        ++punched_chunks_;
-        total_punched_bytes_ += chunk_bytes_;
-        freed_bytes += chunk_bytes_;
+        mapped_chunks_ -= c - first;
+        punched_chunks_ += c - first;
+        total_punched_bytes_ += bytes;
+        freed_bytes += bytes;
     }
-    if (freed_bytes) release_punched_backing(va_, reserved_bytes_, chunk_bytes_, device_, handles_);
+    (void)defer_settle;
+#endif
     return freed_bytes;
 }
 
@@ -561,12 +663,14 @@ bool VmmKvPlane::copy_mapped_from(const VmmKvPlane& src, std::size_t end_row, vo
         release_punched_backing(va_, reserved_bytes_, chunk_bytes_, device_, handles_);
     }
 
-    for (std::size_t c : to_copy) {
+    for (std::size_t i = 0; i < to_copy.size();) {
+        const std::size_t c = to_copy[i++];
+        std::size_t end = c + 1;
+        while (i < to_copy.size() && to_copy[i] == end) { ++i; ++end; }
         void* dst_p = chunk_ptr(va_, c, chunk_bytes_);
-        const void* src_p = chunk_ptr(src.va_, c, src.chunk_bytes_);
-        // Only committed rows belong to the copied history. In particular,
-        // never copy a rejected draft or a canceled slot's pre-mapped tail.
-        const auto bytes = (std::min)(chunk_bytes_, end_row * row_bytes_ - c * chunk_bytes_);
+        const void* src_p = chunk_ptr(src.va_, c, chunk_bytes_);
+        // Copy one contiguous live run, clipped before any rejected draft.
+        const auto bytes = (std::min)(end * chunk_bytes_, end_row * row_bytes_) - c * chunk_bytes_;
         if (hipMemcpyAsync(dst_p, src_p, bytes, hipMemcpyDeviceToDevice, hip_stream) != hipSuccess) {
             (void)hipGetLastError();
             return false;

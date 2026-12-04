@@ -402,7 +402,7 @@ void test_skinny_graph_across_boundary() {
 }
 
 void test_wy_prefill_differential() {
-    constexpr int heads = 3, keys = 2, rows = 355;
+    constexpr int heads = 3, keys = 2, rows = 419;
     constexpr float eps = 1e-6f;
     constexpr std::size_t inner = heads * kHeadDim, width = (2 * keys + heads) * kHeadDim;
     auto in = make_inputs(heads, keys, rows, 83197u);
@@ -778,9 +778,8 @@ void test_multislot_transaction(int slots) {
     constexpr float eps = 1e-6f;
     const Config cfg{true, 16, 4};
     const auto stride = leap_gdn_verify_bytes(1, heads, channels) / sizeof(float);
-    require(leap_gdn_verify_bytes(8, heads, channels) * 30 < 96u * 1024 * 1024,
-            "eight simultaneous offers across thirty layers must fit the scratch ceiling");
-    const unsigned all = (1u << slots) - 1;
+    require(leap_gdn_verify_bytes(8, heads, channels) * 30 == 15851520u,
+            "eight offers across thirty layers must retain the 15.117 MiB verifier staging bound");
     const auto input = make_inputs(heads, keys, 2 * slots, 38027u);
     std::vector<float> conv(4 * channels);
     for (std::size_t i = 0; i < conv.size(); ++i) conv[i] = float(int(i % 37) - 18) / 31.0f;
@@ -845,7 +844,7 @@ void test_multislot_transaction(int slots) {
         for (int i = 0; i < steps; ++i) {
             seeds.load(input, (i & 1) ? seconds : anchors);
             auto prefix = init;
-            if (i == steps - 1) prefix.n = slots / 2;
+            if (i == steps - 1) prefix.n = (slots + 1) / 2;
             run(prefix, nullptr, seeds);
             sync();
         }
@@ -872,12 +871,13 @@ void test_multislot_transaction(int slots) {
     }
     cpu_gdn_step(qref, aref, bref, input.dt, input.a, sref, zref, input.o_norm, oref, heads, keys, 16, eps);
 
-    auto transaction = [&](unsigned offers, bool keep_none, bool oracle) {
+    auto transaction = [&](unsigned offers, int outcome, bool oracle) {
         // Clear only the first offer in each boundary group. They model
         // rejection and EOS/cancel respectively, both keeping the anchor.
         unsigned rejected = offers & ((1u << (slots / 2)) - 1);
         unsigned ended = offers & ~((1u << (slots / 2)) - 1);
-        const unsigned kept = keep_none ? 0u : offers & ~(rejected & -rejected) & ~(ended & -ended);
+        const unsigned kept = outcome == 0 ? 0u : outcome == 2 ? offers :
+            offers & ~(rejected & -rejected) & ~(ended & -ended);
         std::vector<int> packed, anchor_at(slots), second_at(slots, -1), accepted_rows, accepted_slots;
         for (int i = 0; i < slots; ++i) {
             anchor_at[i] = packed.size(); packed.push_back(anchors[i]);
@@ -919,6 +919,31 @@ void test_multislot_transaction(int slots) {
             require(std::all_of(guard.begin(), guard.end(), [](auto word) { return word == 0x5a5a5a5au; }),
                     "no-offer slots must not write workspace");
         }
+        // Settle two independently addressed layers in one launch and compare
+        // each with the ordinary per-layer transaction below.
+        const std::size_t layer_floats = sf + pf;
+        DevBuf<float> layer_data(slots * 2 * layer_floats), layer_ws(2 * ws.n);
+        VerifyBatch layered{};
+        layered.n = slots;
+        layered.offers = offers;
+        for (int i = 0; i < slots; ++i) {
+            layered.past[i] = layer_data.p + i * 2 * layer_floats;
+            layered.state[i] = layered.past[i] + pf;
+            for (int layer = 0; layer < 2; ++layer) {
+                copy(layered.past[i] + layer * layer_floats, p1.p + i * pf, pf);
+                copy(layered.state[i] + layer * layer_floats, s1.p + i * sf, sf);
+            }
+        }
+        copy(layer_ws.p, ws.p, ws.n);
+        copy(layer_ws.p + ws.n, ws.p, ws.n);
+        hipGraph_t layer_graph;
+        hipGraphExec_t layer_exec;
+        hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal), "capture layered keep");
+        leap_gdn_verify_keep_layers(layered, layer_ws.p, kept, heads, keys, 2,
+                                    layer_floats, ws.n, stream, cfg);
+        hip_check(hipStreamEndCapture(stream, &layer_graph), "end layered keep capture");
+        hip_check(hipGraphInstantiate(&layer_exec, layer_graph, nullptr, nullptr, 0), "instantiate layered keep");
+        hip_check(hipGraphLaunch(layer_exec, stream), "replay layered keep");
         leap_gdn_verify_keep(b1, ws.p, kept, heads, keys, stream, cfg);
         if (kept) {
             VerifyBatch accepted;
@@ -935,6 +960,14 @@ void test_multislot_transaction(int slots) {
                   inner, "accepted proposal output parity");
         equal(s0.p, s1.p, s0.n, "mixed keep must match non-speculative packed state bit-for-bit");
         equal(p0.p, p1.p, p0.n, "mixed keep must match non-speculative convolution bit-for-bit");
+        hip_check(hipGraphExecDestroy(layer_exec), "destroy layered keep executable");
+        hip_check(hipGraphDestroy(layer_graph), "destroy layered keep graph");
+        for (int i = 0; i < slots; ++i) for (int layer = 0; layer < 2; ++layer) {
+            equal(layered.state[i] + layer * layer_floats, s1.p + i * sf, sf,
+                  "batched-layer keep state differs from per-layer keep");
+            equal(layered.past[i] + layer * layer_floats, p1.p + i * pf, pf,
+                  "batched-layer keep convolution differs from per-layer keep");
+        }
 
         auto gbody = [&] {
             run(b2, offers ? ws.p : nullptr, graph);
@@ -960,13 +993,237 @@ void test_multislot_transaction(int slots) {
         hip_check(hipGraphExecDestroy(executable), "destroy transaction exec");
         hip_check(hipGraphDestroy(capture), "destroy transaction graph");
     };
-    for (int steps : {6, 15}) {
+    // A one-slot transaction exercises every pre-anchor journal phase. The
+    // wider cohorts retain mixed-outcome checks on ordinary and boundary rows.
+    const int phases = slots == 1 ? kMaxWindow : 2;
+    for (int phase = 0; phase < phases; ++phase) {
+        const int steps = slots == 1 ? phase : (phase == 0 ? 6 : 15);
         seed(steps);
-        for (unsigned offers : {0u, all, all & 0x55u, all & 0xaau}) transaction(offers, false, steps == 15 && offers == all);
-        transaction(all, true, false);
+        for (int count = 0; count <= slots; ++count) {
+            const unsigned offers = (1u << count) - 1;
+            for (int outcome : {0, 1, 2})
+                transaction(offers, outcome, steps == 15 && count == slots && outcome == 1);
+        }
     }
     hip_check(hipStreamDestroy(stream), "destroy transaction stream");
     std::printf("PASS: C=%d W16 mixed anchor/proposal commits, cancel/EOS/reject/no-offer, scratch guard and graph parity\n", slots);
+}
+
+template<int heads>
+void test_chain_transaction(int slots) {
+    constexpr int keys = heads / 2, channels = (2 * keys + heads) * kHeadDim, inner = heads * kHeadDim;
+    constexpr int pf = 3 * channels, sf = heads * kPackedHeadFloats, lf = pf + sf;
+    constexpr int max_rows = 2 * VerifyBatch::kMax;
+    constexpr float eps = 1e-6f;
+    const Config cfg{true, kMaxWindow, kMaxRank};
+    const auto stride = leap_gdn_verify_bytes(VerifyBatch::kMax, heads, channels) / sizeof(float);
+    const auto total = leap_gdn_verify_bytes_v2(1, heads, channels) / sizeof(float);
+    require(leap_gdn_verify_bytes_v2(30, 32, 8192) == 20908032u, "Sage v2 arena budget");
+    const auto inputs = make_inputs(heads, keys, max_rows, 77337u);
+    std::vector<float> weights(4 * channels);
+    for (std::size_t i = 0; i < weights.size(); ++i) weights[i] = float(int(i % 37) - 18) / 31.0f;
+    DevBuf<float> proj(inputs.qkv.size()), conv(weights.size()), dt(heads), a(heads), z(inputs.z.size()), norm(kHeadDim);
+    upload(proj.p, inputs.qkv); upload(conv.p, weights); upload(dt.p, inputs.dt);
+    upload(a.p, inputs.a); upload(z.p, inputs.z); upload(norm.p, inputs.o_norm);
+    struct Arm {
+        DevBuf<float> state, q{max_rows * channels}, alpha{max_rows * heads}, beta{max_rows * heads},
+            out{max_rows * inner}, ws;
+        Arm(int slots, std::size_t workspace) : state(slots * lf), ws(workspace) {}
+    } oracle(slots, 0), eager(slots, total), replay(slots, total);
+    DevBuf<float> checkpoint(slots * lf), next_eager(inner), next_replay(inner), next_oracle(inner);
+    DevBuf<VerifyBatch> plan(1);
+    hipStream_t stream;
+    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "chain stream");
+    auto sync = [&] { hip_check(hipStreamSynchronize(stream), "chain sync"); };
+    auto copy = [&](float* dst, const float* src, std::size_t n) {
+        hip_check(hipMemcpyAsync(dst, src, n * sizeof(float), hipMemcpyDeviceToDevice, stream), "chain D2D");
+    };
+    auto reset_gates = [&](Arm& arm) {
+        hip_check(hipMemcpyAsync(arm.alpha.p, inputs.alpha.data(), arm.alpha.n * sizeof(float),
+            hipMemcpyHostToDevice, stream), "chain alpha");
+        hip_check(hipMemcpyAsync(arm.beta.p, inputs.beta.data(), arm.beta.n * sizeof(float),
+            hipMemcpyHostToDevice, stream), "chain beta");
+    };
+    auto bind = [&](Arm& arm, unsigned offers, int rotation) {
+        VerifyBatch batch{slots, offers};
+        for (int i = 0; i < slots; ++i) {
+            batch.past[i] = arm.state.p + ((i + rotation) % slots) * lf;
+            batch.state[i] = batch.past[i] + pf;
+        }
+        return batch;
+    };
+    auto ordinary = [&](Arm& arm, float* past, int row, float* output) {
+        VerifyBatch one{};
+        one.n = 1;
+        one.past[0] = past;
+        one.state[0] = past + pf;
+        leap_gdn_verify_layer(one, nullptr, proj.p + row * channels, conv.p, arm.q.p + row * channels,
+            arm.alpha.p + row * heads, arm.beta.p + row * heads, dt.p, a.p, z.p + row * inner,
+            norm.p, output, heads, keys, eps, stream, cfg);
+    };
+    auto virtual_heads = [&](Arm& arm) { return reinterpret_cast<PackedHead*>(arm.ws.p + stride); };
+    hipGraph_t graph;
+    hipGraphExec_t executable;
+    hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "chain graph capture");
+    leap_gdn_verify_layer_device_v2(plan.p, slots, replay.ws.p, virtual_heads(replay), proj.p, conv.p,
+        replay.q.p, replay.alpha.p, replay.beta.p, dt.p, a.p, z.p, norm.p, replay.out.p, heads, keys, eps, stream, cfg);
+    hip_check(hipStreamEndCapture(stream, &graph), "chain graph end");
+    hip_check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "chain graph instantiate");
+    std::vector<float> lhs, rhs;
+    auto equal = [&](const float* x, const float* y, std::size_t n, const char* message, int phase, unsigned offers, unsigned kept) {
+        lhs.resize(n); rhs.resize(n);
+        download(lhs, x); download(rhs, y);
+        if (std::memcmp(lhs.data(), rhs.data(), n * sizeof(float)) != 0) {
+            std::size_t i = 0;
+            while (std::memcmp(&lhs[i], &rhs[i], sizeof(float)) == 0) ++i;
+            std::fprintf(stderr, "C=%d phase=%d offers=%04x keep=%04x word=%zu: %a != %a\n",
+                         slots, phase, offers, kept, i, lhs[i], rhs[i]);
+            require(false, message);
+        }
+    };
+    // Build nonzero packed residuals first, then append 0..15 journal rows.
+    // Per-slot phase skew also makes simultaneous virtual encodes read distinct data.
+    DevBuf<float> seeds(kMaxWindow * checkpoint.n);
+    auto seed = [&](int phase, int slot) { return seeds.p + (phase * slots + slot) * lf; };
+    hip_check(hipMemsetAsync(oracle.state.p, 0, oracle.state.n * sizeof(float), stream), "chain seed reset");
+    for (int row = 0; row < 2 * kMaxWindow - 1; ++row) {
+        reset_gates(oracle);
+        VerifyBatch all = bind(oracle, 0, 0);
+        leap_gdn_verify_layer(all, nullptr, proj.p, conv.p, oracle.q.p, oracle.alpha.p, oracle.beta.p,
+            dt.p, a.p, z.p, norm.p, oracle.out.p, heads, keys, eps, stream, cfg);
+        if (row >= kMaxWindow - 1) copy(seed(row - (kMaxWindow - 1), 0), oracle.state.p, oracle.state.n);
+    }
+    // Save the state after each ordinary row once; reuse these byte-exact
+    // checkpoints for every possible kept prefix of the same chain.
+    DevBuf<float> sequential(max_rows * lf);
+    for (int phase = 0; phase < kMaxWindow; ++phase) for (int k = 0; k <= 3; ++k) {
+        const int rotation = (phase + k) % slots;
+        unsigned offers = k;
+        int budget = VerifyBatch::kMax - k, rows = 1 + k;
+        int row0[VerifyBatch::kMax]{};
+        for (int i = 1; i < slots; ++i) {
+            row0[i] = rows;
+            // k=2, C>=4 saturates all four virtual slots at phase 14;
+            // k=3 also interleaves masks containing 0, 1, 2 and 3.
+            const int n = std::min(budget, k == 2 ? 2 : (k + i) % 4);
+            offers |= unsigned(n) << (2 * i);
+            budget -= n;
+            rows += 1 + n;
+        }
+        auto o = bind(oracle, 0, rotation), e = bind(eager, offers, rotation), g = bind(replay, offers, rotation);
+        for (int i = 0; i < slots; ++i) {
+            const int p = k == 2 ? phase : (phase + i) % kMaxWindow;
+            const float* src = seed(p, i);
+            // Test never-initialized engine slots as well as a nonzero phase-0 checkpoint.
+            if (phase == 0 && k == 0) {
+                hip_check(hipMemsetAsync(o.past[i], 0, lf * sizeof(float), stream), "org fresh slot");
+                hip_check(hipMemsetAsync(e.past[i], 0, lf * sizeof(float), stream), "eager fresh slot");
+                hip_check(hipMemsetAsync(g.past[i], 0, lf * sizeof(float), stream), "graph fresh slot");
+            } else {
+                copy(o.past[i], src, lf); copy(e.past[i], src, lf); copy(g.past[i], src, lf);
+            }
+        }
+        hip_check(hipMemsetAsync(eager.ws.p, 0x5a, eager.ws.n * sizeof(float), stream), "poison chain workspace");
+        hip_check(hipMemsetAsync(replay.ws.p, 0x69, replay.ws.n * sizeof(float), stream), "poison graph workspace");
+        reset_gates(oracle); reset_gates(eager); reset_gates(replay);
+        for (int i = 0; i < slots; ++i) {
+            for (int j = 0; j <= int((offers >> (2 * i)) & 3u); ++j) {
+                const int r = row0[i] + j;
+                ordinary(oracle, o.past[i], r, oracle.out.p + r * inner);
+                copy(sequential.p + r * lf, o.past[i], lf);
+            }
+            copy(checkpoint.p + ((i + rotation) % slots) * lf, sequential.p + row0[i] * lf, lf);
+        }
+        leap_gdn_verify_layer_v2(e, eager.ws.p, virtual_heads(eager), proj.p, conv.p, eager.q.p,
+            eager.alpha.p, eager.beta.p, dt.p, a.p, z.p, norm.p, eager.out.p, heads, keys, eps, stream, cfg);
+        hip_check(hipMemcpyAsync(plan.p, &g, sizeof(g), hipMemcpyHostToDevice, stream), "install v2 device plan");
+        hip_check(hipGraphLaunch(executable, stream), "chain graph replay");
+        sync();
+        equal(eager.out.p, oracle.out.p, rows * inner, "every eager draft must match ordinary decode", phase, offers, 0);
+        equal(replay.out.p, oracle.out.p, rows * inner, "every captured draft must match ordinary decode", phase, offers, 0);
+        equal(eager.state.p, checkpoint.p, checkpoint.n, "draft writes escaped the eager arena", phase, offers, 0);
+        equal(replay.state.p, checkpoint.p, checkpoint.n, "draft writes escaped the captured arena", phase, offers, 0);
+        for (int limit = 0; limit <= 5; ++limit) {
+            // Reject, partial prefixes, all-keep, then mixed prefixes and cancel.
+            unsigned kept = 0;
+            for (int i = 0; i < slots; ++i) {
+                const int prefix = limit == 5 ? 0 : limit == 4 ? (phase + i) % 4 : limit;
+                const int n = std::min(prefix, int((offers >> (2 * i)) & 3u));
+                kept |= unsigned(n) << (2 * i);
+                copy(o.past[i], sequential.p + (row0[i] + n) * lf, lf);
+            }
+            copy(eager.state.p, checkpoint.p, checkpoint.n); copy(replay.state.p, checkpoint.p, checkpoint.n);
+            if (limit != 5) {
+                leap_gdn_verify_keep_layers_v2(e, eager.ws.p, kept, heads, keys, 1, lf, stride, stream, cfg);
+                leap_gdn_verify_keep_layers_v2(g, replay.ws.p, kept, heads, keys, 1, lf, stride, stream, cfg);
+            }
+            sync();
+            equal(eager.state.p, oracle.state.p, oracle.state.n, "eager settle bytes differ", phase, offers, kept);
+            equal(replay.state.p, oracle.state.p, oracle.state.n, "captured transaction settle bytes differ", phase, offers, kept);
+            reset_gates(oracle); reset_gates(eager); reset_gates(replay);
+            ordinary(oracle, o.past[0], max_rows - 1, next_oracle.p);
+            ordinary(eager, e.past[0], max_rows - 1, next_eager.p);
+            ordinary(replay, g.past[0], max_rows - 1, next_replay.p);
+            sync();
+            equal(next_eager.p, next_oracle.p, inner, "eager next decode differs", phase, offers, kept);
+            equal(next_replay.p, next_oracle.p, inner, "captured next decode differs", phase, offers, kept);
+        }
+    }
+    if (slots == 4) {
+        // Reuse the same four virtual slots at all 30 distinct layers. A
+        // different journal phase per layer catches residue from a previous
+        // encode and wrong layer/record addressing during one captured keep.
+        constexpr int layers = 30;
+        constexpr unsigned offers = 0xaau, kept = 0x92u;  // [2,0,1,2]
+        const auto wg = leap_gdn_verify_bytes_v2(layers, heads, channels) / sizeof(float);
+        DevBuf<float> state(slots * layers * lf), want(state.n), arena(wg);
+        auto* scratch = reinterpret_cast<PackedHead*>(arena.p + layers * stride);
+        std::vector<VerifyBatch> plans(layers);
+        for (int l = 0; l < layers; ++l) {
+            auto& current = plans[l];
+            current = VerifyBatch{slots, offers};
+            for (int i = 0; i < slots; ++i) {
+                const auto offset = (i * layers + l) * lf;
+                const auto* src = seed(12 + (l + i) % 4, i);
+                current.past[i] = state.p + offset;
+                current.state[i] = current.past[i] + pf;
+                copy(current.past[i], src, lf);
+                copy(want.p + offset, src, lf);
+            }
+            reset_gates(oracle);
+            for (int i = 0; i < slots; ++i)
+                for (int j = 0; j <= int((kept >> (2 * i)) & 3u); ++j)
+                    ordinary(oracle, want.p + (i * layers + l) * lf, 3 * i + j, oracle.out.p + (3 * i + j) * inner);
+        }
+        DevBuf<VerifyBatch> layer_plans(layers);
+        DevBuf<float> raw_alpha(replay.alpha.n), raw_beta(replay.beta.n);
+        sync();
+        upload(layer_plans.p, plans);
+        upload(raw_alpha.p, inputs.alpha); upload(raw_beta.p, inputs.beta);
+        hipGraph_t layered_graph;
+        hipGraphExec_t layered_exec;
+        hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "30-layer capture");
+        for (int l = 0; l < layers; ++l) {
+            copy(replay.alpha.p, raw_alpha.p, raw_alpha.n);
+            copy(replay.beta.p, raw_beta.p, raw_beta.n);
+            leap_gdn_verify_layer_device_v2(layer_plans.p + l, slots, arena.p + l * stride, scratch,
+                proj.p, conv.p, replay.q.p, replay.alpha.p, replay.beta.p, dt.p, a.p, z.p, norm.p,
+                replay.out.p, heads, keys, eps, stream, cfg);
+        }
+        leap_gdn_verify_keep_layers_v2(plans.front(), arena.p, kept, heads, keys, layers, lf, stride, stream, cfg);
+        hip_check(hipStreamEndCapture(stream, &layered_graph), "30-layer end capture");
+        hip_check(hipGraphInstantiate(&layered_exec, layered_graph, nullptr, nullptr, 0), "30-layer instantiate");
+        hip_check(hipGraphLaunch(layered_exec, stream), "30-layer replay");
+        sync();
+        equal(state.p, want.p, state.n, "30-layer captured verify and settle differs", -1, offers, kept);
+        hip_check(hipGraphExecDestroy(layered_exec), "30-layer executable destroy");
+        hip_check(hipGraphDestroy(layered_graph), "30-layer graph destroy");
+        std::puts("PASS: one captured 30-layer v2 settle with shared four-slot virtual scratch");
+    }
+    hip_check(hipGraphExecDestroy(executable), "destroy chain executable");
+    hip_check(hipGraphDestroy(graph), "destroy chain graph");
+    hip_check(hipStreamDestroy(stream), "destroy chain stream");
+    std::printf("PASS: chain C=%d phases=0..15 k=0..3, every output/prefix/next row byte-exact, rotated graph plans\n", slots);
 }
 
 void test_snap_rollback_across_window_commit() {
@@ -1230,9 +1487,17 @@ int main(int argc, char** argv) {
         return 77;
     }
 
+    if (argc == 3 && std::strcmp(argv[1], "chain") == 0) {
+        const int slots = std::atoi(argv[2]);
+        require(slots >= 1 && slots <= 8, "expected a cohort size of 1 through 8");
+        if (slots == 1) test_chain_transaction<32>(slots);
+        else test_chain_transaction<2>(slots);
+        return 0;
+    }
+
     if (argc == 2) {
         const int slots = std::atoi(argv[1]);
-        require(slots == 4 || slots == 6 || slots == 8, "expected a cohort size of 4, 6 or 8");
+        require(slots >= 1 && slots <= 8, "expected a cohort size of 1 through 8");
         test_multislot_transaction(slots);
         return 0;
     }

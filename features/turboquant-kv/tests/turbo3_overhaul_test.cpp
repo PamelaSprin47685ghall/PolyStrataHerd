@@ -98,7 +98,7 @@ struct Suite {
     bfla::Config config;
     std::vector<float> query;
 
-    explicit Suite(int n)
+    explicit Suite(int n, bool drift)
         : context(n), end(n - 9), codes_len(size_t(n) * KVWidth / 2),
           scales_len(size_t(n) * KVWidth / 128), raw(size_t(n) * KVWidth),
           q(size_t(Slice) * QWidth), out(size_t(Slice) * QWidth), score(ScratchWords),
@@ -112,6 +112,22 @@ struct Suite {
             if (i < center.size()) center[i] = normal(rng);
             if (i % (64 * QWidth) == 0) for (auto& x : center) x = normal(rng);
             query[i] = center[i % QWidth] + 0.12f * normal(rng);
+        }
+        if (drift) {
+            // Correlated 32-row topics survive prototype quantization and
+            // produce both coherent sparse groups and real dense fallback runs.
+            for (int r = 0; r < n; ++r) {
+                const int block = r / bfla::kBlockSize;
+                if (block != 13 && block != 19) continue;
+                for (int h = 0; h < Kv; ++h)
+                    keys[(size_t(r) * Kv + h) * Dim + (block == 13 ? 0 : 1)] += 12.f;
+            }
+            for (int r = 0; r < Slice; ++r) {
+                const int group = r / bfla::kQueryGroup;
+                const int topic = r % bfla::kQueryGroup >= 124 && group % 3 == 0 ? 1 : 0;
+                for (int h = 0; h < Heads; ++h)
+                    query[(size_t(r) * Heads + h) * Dim + topic] += 32.f;
+            }
         }
         check(hipMemcpy(raw.p, keys.data(), keys.size() * sizeof(float), hipMemcpyHostToDevice));
         upload_queries();
@@ -166,6 +182,8 @@ struct Suite {
         Device<bfla::GroupRoute> routes(Slice / bfla::kQueryGroup);
         std::vector<bfla::GroupRoute> host_routes(Slice / bfla::kQueryGroup);
         int calls = 0, drift_rows = 0;
+        uint64_t support_digest = 14695981039346656037ull;
+        std::vector<int> host_plan(pw);
         double planner = 0, hss = 0, dense = 0, pairs = 0, available = 0;
         const auto attend = [&](int layer, int pos, int at, int n, const bfla::DevicePlan* map,
                                 const bfla::GroupPlan* group) {
@@ -197,6 +215,19 @@ struct Suite {
                         }
                         check(hipMemcpy(host_routes.data(), routes.p, groups * sizeof(bfla::GroupRoute), hipMemcpyDeviceToHost));
                     });
+                    if (l == 0) {
+                        const auto mix = [&](uint64_t word) { support_digest = (support_digest ^ word) * 1099511628211ull; };
+                        for (int i = 0; i < groups; ++i) {
+                            const auto& route = host_routes[i];
+                            mix(route.keys);
+                            for (auto mask : route.dense_rows) mix(mask);
+                            const int stop = std::min(sparse_end, begin + (i + 1) * bfla::kQueryGroup);
+                            if (!route.keys || route.keys == stop) continue;
+                            const size_t count = bfla::group_plan_words(route.keys);
+                            check(hipMemcpy(host_plan.data(), plans.p + i * pw, count * sizeof(int), hipMemcpyDeviceToHost));
+                            for (size_t j = 0; j < count; ++j) mix(host_plan[j]);
+                        }
+                    }
                     hss += phase.run([&] {
                         for (int i = 0; i < groups; ++i) {
                             const int at = begin + i * bfla::kQueryGroup;
@@ -231,6 +262,7 @@ struct Suite {
                     "dense_attention_ms=%.3f sum_ms=%.3f plans=%d physical_pair_ratio=%.5f drift_rows=%d\n",
                     context, end - from, Layers, grouped ? "grouped" : "logical16", planner, hss,
                     dense, planner + hss + dense, calls, pairs / available, drift_rows);
+        if (grouped) std::printf("support digest=%016llx\n", static_cast<unsigned long long>(support_digest));
     }
 };
 
@@ -346,13 +378,15 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc != 3 || (std::string_view(argv[1]) != "16384" && std::string_view(argv[1]) != "65536") ||
-        (std::string_view(argv[2]) != "tail" && std::string_view(argv[2]) != "full")) {
-        std::fprintf(stderr, "usage: %s {quality | {16384|65536} {tail|full}}\n", argv[0]);
+        (std::string_view(argv[2]) != "tail" && std::string_view(argv[2]) != "full" &&
+         std::string_view(argv[2]) != "drift")) {
+        std::fprintf(stderr, "usage: %s {quality | {16384|65536} {tail|full|drift}}\n", argv[0]);
         return 2;
     }
-    const bool full = std::string_view(argv[2]) == "full";
-    Suite suite(std::atoi(argv[1]));
-    suite.decode();
+    const bool drift = std::string_view(argv[2]) == "drift";
+    const bool full = drift || std::string_view(argv[2]) == "full";
+    Suite suite(std::atoi(argv[1]), drift);
+    if (!drift) suite.decode();
     if (!full) suite.prefill(false, false);
     suite.prefill(true, full);
 }

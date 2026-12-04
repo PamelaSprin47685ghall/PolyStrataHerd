@@ -2495,6 +2495,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--check-multislot") == 0) return run_multislot("check");
     if (argc == 2 && std::strcmp(argv[1], "--bench-multislot") == 0) return run_multislot("bench");
     if (argc == 2 && std::strcmp(argv[1], "--check-multislot-vmm") == 0) return run_multislot("vmm");
+    if (argc == 2 && (std::strncmp(argv[1], "--pair-", 7) == 0 || std::strncmp(argv[1], "--seal-bench", 12) == 0))
+        return run_multislot(argv[1] + 2);
     if (argc == 2 && std::strcmp(argv[1], "--bench-pre-rope") == 0) return benchmark_pre_rope();
     if (argc == 2 && std::strcmp(argv[1], "--bench-split-k=4k") == 0) return benchmark_split_k(4096);
     if (argc == 2 && std::strcmp(argv[1], "--bench-split-k=16k") == 0) return benchmark_split_k(16384);

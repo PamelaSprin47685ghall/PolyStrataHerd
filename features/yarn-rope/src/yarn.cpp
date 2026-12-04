@@ -9,10 +9,7 @@
 //
 // THE TWO SEAMS AND WHY BOTH:
 //   head_norm_rope       single-row path: K on store, and Q on the decode and prefill paths.
-//   head_norm_rope_rows  the --batch > 0 path, which has no YaRN twin.  It is reproduced as one
-//                        yarn call per row, which is exact rather than approximate: the rows
-//                        kernel indexes turns[2 * tok] while the single-row kernel reads *at,
-//                        so turns + 2 * r is the same position the rows form would have used.
+//   head_norm_rope_rows  the --batch > 0 path, using one HIP launch for all rows.
 //
 // UNSCALED IS UNTOUCHED: HERD_YARN_FACTOR unset (or 0/off/none) installs ZERO seams.  The binary
 // then computes exactly what it computed before this module existed.  That is the regression gate,
@@ -32,22 +29,14 @@
 
 #include <herd/module.hpp>
 #include <herd/patch.hpp>
+#include <dobby.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-// The kernel's own view of the rotation constants.  Declared here rather than included so this
-// translation unit does not have to pull the engine's kernel header (and its HIP includes) in;
-// the layout is asserted against the published definition, which is five floats.
+// The kernel's rotation constants have the same five-float layout as the upstream definition.
 namespace strata::poly {
-struct RopeYarn {
-    float freq_scale{1.0f};
-    float ext_factor{0.0f};
-    float corr_low{0.0f};
-    float corr_high{0.0f};
-    float mscale{1.0f};
-};
 void head_norm_rope_yarn(const float* x, int x_stride, const float* w, float* y, int dim, int heads,
                          int n_rot, float theta_scale, long pos, int rows, float eps, void* stream,
                          const RopeYarn& yarn, const long long* at);
@@ -144,16 +133,13 @@ void hook_head_norm_rope(const float* x, int x_stride, const float* w, float* y,
     g_yarn_fn(x, x_stride, w, y, dim, heads, n_rot, theta_scale, pos, rows, eps, stream, g_yarn, at);
 }
 
-// The batched rotation, one yarn call a row.  The rows kernel turns row r by turns[2 * r] (or by
-// r when there is no turn list, since its own pos is 0), and the single-row kernel turns by *at
-// (or by pos when at is null) -- so passing turns + 2 * r, or r, reproduces that row exactly.
+// The batched rotation reads each row's device position from turns[2 * r], or uses r
+// when no turn list is present.  Input and output rows each span all heads.
 void hook_head_norm_rope_rows(const float* x, int x_stride, const float* w, float* y, int dim,
                               int heads, int n_rot, float theta_scale, int rows, float eps, void* stream,
                               int /*sections*/, const long long* turns) {
-    herd::yarn::rotate_rows(x, y, x_stride, dim, heads, rows, turns,
-        [&](const float* in, float* out, long pos, const long long* at) {
-            g_yarn_fn(in, x_stride, w, out, dim, heads, n_rot, theta_scale, pos, 1, eps, stream, g_yarn, at);
-        });
+    herd::yarn::rotate_rows(x, x_stride, w, y, dim, heads, n_rot, theta_scale, rows, eps, stream,
+                            g_yarn, turns);
 }
 
 void preflight() {
@@ -164,6 +150,25 @@ void preflight() {
     herd::yarn::Params p = read_params();
     p.factor = factor;
     (void) herd::yarn::compute(p);
+}
+
+// Clang's 15-byte NOP includes a ModR/M and displacement that the pinned
+// Dobby decoder misses. A trampoline can then resume inside that instruction.
+void normalize_rope_pad(void* target, const char* name) {
+    constexpr unsigned char clang_pad[] = {
+        0x66, 0x66, 0x66, 0x66, 0x66, 0x2e, 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x02, 0x00, 0x00, 0x90,
+    };
+    // Both unpadded host wrappers start with the same register saves.
+    constexpr unsigned char unpadded[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+    unsigned char nops[sizeof(clang_pad)];
+    std::memset(nops, 0x90, sizeof(nops));
+    if (std::memcmp(target, nops, sizeof(nops)) == 0 ||
+        std::memcmp(target, unpadded, sizeof(unpadded)) == 0) return;
+    if (std::memcmp(target, clang_pad, sizeof(clang_pad)) != 0 ||
+        DobbyCodePatch(target, nops, sizeof(nops)) != 0) {
+        std::fprintf(stderr, "[herd] yarn-rope: incompatible HIP hook entry for %s\n", name);
+        std::abort();
+    }
 }
 
 int register_seams() {
@@ -184,9 +189,8 @@ int register_seams() {
     g_yarn.corr_high = y.corr_high;
     g_yarn.mscale = y.mscale;
 
-    // Resolved, not hooked by patch: these live in kernels.cu, which is neither in this module's
-    // HOOK_UPSTREAM_TUS nor compiled with -fpatchable-function-entry.  Symbol replacement is the
-    // same mechanism the KV seams use on their own non-hook targets.
+    // The YaRN destination is only resolved, never patched. The two replacement entries
+    // can carry a host pad from grouped-moe, which also hooks targets in kernels.cu.
     void* yarn_target = herd::resolve("_ZN6strata4poly19head_norm_rope_yarnEPKfiS2_PfiiiflifPvRKNS0_8RopeYarnEPKx");
     if (yarn_target == nullptr) {
         std::fprintf(stderr, "[herd] yarn-rope: head_norm_rope_yarn not found in this image\n");
@@ -202,6 +206,8 @@ int register_seams() {
         std::abort();
     }
 
+    normalize_rope_pad(rope_target, "head_norm_rope");
+    normalize_rope_pad(rows_target, "head_norm_rope_rows");
     (void) herd::add_for("yarn-rope", "head_norm_rope", rope_target,
                          reinterpret_cast<void*>(&hook_head_norm_rope),
                          reinterpret_cast<void**>(&g_original_rope), nullptr);
