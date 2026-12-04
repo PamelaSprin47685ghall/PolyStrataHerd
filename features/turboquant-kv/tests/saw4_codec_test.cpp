@@ -7,7 +7,7 @@
 #include "../include/kv_storage_layout.hpp"
 #include "../include/saw4_gpu.hpp"
 
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -939,7 +939,29 @@ void test_rms_anchor_monotone_and_wins() {
 
 }  // namespace
 
+void test_single_group_width() {
+    constexpr int width = 128, rows = 3;
+    std::vector<float> input(width * rows);
+    for (int i = 0; i < width * rows; ++i) input[i] = std::sin(float(i) * 0.073f);
+    const auto oracle = encode_cpu_f64(input, width, rows);
+    DeviceBuf<float> src(input.size()), decoded(input.size());
+    DeviceBuf<uint8_t> codes(rows * 64);
+    DeviceBuf<uint16_t> scales(rows);
+    upload(src.p, input.data(), input.size() * sizeof(float));
+    store_key(src.p, codes.p, scales.p, width, 0, rows, nullptr, nullptr);
+    gather_key(codes.p, scales.p, decoded.p, width, 0, rows, nullptr);
+    hip_check(hipDeviceSynchronize(), "128-wide SAW sync");
+    std::vector<uint8_t> got_codes(rows * 64);
+    std::vector<uint16_t> got_scales(rows);
+    download(got_codes.data(), codes.p, got_codes.size());
+    download(got_scales.data(), scales.p, got_scales.size() * sizeof(uint16_t));
+    require(got_codes == oracle.codes && got_scales == oracle.scales, "128-wide SAW matches CPU oracle");
+    require(row_code_bytes(width) == 64 && row_scale_count(width) == 1 && row_scale_bytes(width) == 2,
+            "128-wide SAW row sizes");
+}
+
 int main() {
+    test_single_group_width();
     test_layout_geometry();
     test_rms_anchor_monotone_and_wins();
     test_validate_host_plane_rejections();

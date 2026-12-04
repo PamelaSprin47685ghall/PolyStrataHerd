@@ -1,5 +1,9 @@
 #include "yarn_rows.hpp"
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#include <cuda_runtime.h>
+#else
 #include <hip/hip_runtime.h>
+#endif
 #include <cstddef>
 
 namespace herd::yarn {
@@ -14,7 +18,13 @@ __global__ void batched_rope(const float* __restrict__ x, int x_stride, const fl
     float* yr = y + head * dim;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
-    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o, 32);
+    for (int o = 16; o > 0; o >>= 1) {
+#if defined(__CUDA_ARCH__)
+        ss += __shfl_xor_sync(0xffffffffu, ss, o, 32);
+#else
+        ss += __shfl_xor(ss, o, 32);
+#endif
+    }
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
     __syncthreads();
     ss = 0.0f;
@@ -49,8 +59,13 @@ void rotate_rows(const float* x, int x_stride, const float* w, float* y, int dim
                  int n_rot, float theta_scale, int rows, float eps, void* stream,
                  const strata::poly::RopeYarn& yarn, const long long* turns) {
     if (rows <= 0) return;
-    hipLaunchKernelGGL(batched_rope, dim3(heads, 1, rows), dim3(dim >= 256 ? 256 : 128), 0,
-                       reinterpret_cast<hipStream_t>(stream), x, x_stride, w, y, dim, heads,
-                       n_rot, theta_scale, eps, turns, yarn);
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    using Stream = cudaStream_t;
+#else
+    using Stream = hipStream_t;
+#endif
+    batched_rope<<<dim3(heads, 1, rows), dim3(dim >= 256 ? 256 : 128), 0,
+                   reinterpret_cast<Stream>(stream)>>>(x, x_stride, w, y, dim, heads,
+                                                      n_rot, theta_scale, eps, turns, yarn);
 }
 }

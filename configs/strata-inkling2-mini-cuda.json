@@ -1,0 +1,25 @@
+{
+  "exe": "/home/kunweiz/PolyStrataHerd/build/cuda-sm86/upstream/strata-poly",
+  "args": [
+    "--model", "/home/kunweiz/models/inkling2/Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf",
+    "--max-context", "4096",
+    "--kv", "q8_0",
+    "--vram-reserve-mib", "768",
+    "--expert-gpu-reserve-mib", "0"
+  ],
+  "tokenizer": "/home/kunweiz/PolyStrataHerd/runtime/inkling2-mini/tokenizer",
+  "model_name": "inkling-2-mini",
+  "log": "/tmp/inkling2-poly-engine.log",
+  "sampling": {"temperature": 0.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0},
+  "answer_room": false,
+  "reasoning_budget_tokens": 0,
+  "fit_max_tokens": true,
+  "vision": {
+    "exe": "/home/kunweiz/PolyStrataHerd/build/vision-cuda-sm86/strata-vision",
+    "cpu_exe": "/home/kunweiz/PolyStrataHerd/build/vision-cpu/strata-vision",
+    "mmproj": "/home/kunweiz/models/inkling2/mmproj-Inkling-2-Mini-BF16.gguf",
+    "model": "/home/kunweiz/models/inkling2/Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf",
+    "gpu": false,
+    "max_tokens": 300
+  }
+}

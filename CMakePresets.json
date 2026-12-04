@@ -27,6 +27,30 @@
         "HERD_SAW_ENABLE_HIP": "ON",
         "HERD_LEAPQUANT_HIP_REFERENCE": "ON"
       }
+    },
+    {
+      "name": "cuda-sm86",
+      "displayName": "PolyStrataHerd CUDA / sm_86",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cuda-sm86",
+      "cacheVariables": {
+        "HERD_CUDA_BUILD": "ON",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "/usr/bin/gcc-15",
+        "CMAKE_CXX_COMPILER": "/usr/bin/g++-15",
+        "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/g++-15",
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "CMAKE_CUDA_RUNTIME_LIBRARY": "Shared",
+        "HERD_FEATURES": "turboquant-kv,resident-trim,stable-checkpoint,yarn-rope,leapquant-v3,batch-copy-draft,grouped-moe",
+        "HERD_ATTACH_SEAMS": "ON",
+        "HERD_BUILD_UPSTREAM": "ON",
+        "HERD_BUILD_TESTS": "ON",
+        "BUILD_TESTING": "ON",
+        "STRATA_ENABLE_HIP": "OFF",
+        "STRATA_ENABLE_CUDA": "ON",
+        "STRATA_BUILD_POLY": "ON",
+        "STRATA_BUILD_TESTS": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -41,6 +65,8 @@
       "description": "Opt-in: builds every test target the wip-sage configuration declares, including the Python witnesses' helper executables. The canonical preset builds the product only.",
       "configurePreset": "wip-sage",
       "targets": ["all"]
-    }
+    },
+    { "name": "cuda-sm86", "configurePreset": "cuda-sm86", "targets": ["strata-poly"] },
+    { "name": "cuda-sm86-tests", "configurePreset": "cuda-sm86", "targets": ["all"] }
   ]
 }

@@ -8,6 +8,7 @@
 // names the engine's own symbol, which is the whole reason it cannot be part of
 // a decision test.
 #include <dflash2/startup.hpp>
+#include <dflash2/target_gate.hpp>
 
 #include <cstdio>
 #include <cstring>
@@ -56,6 +57,14 @@ bool contains(const std::string& text, const char* needle) {
 
 int main() {
     using namespace herd::dflash2;
+
+    expect(target_refusal(true, false, false, false) == nullptr, "Qwen35 without native draft is eligible");
+    expect(std::strstr(target_refusal(false, false, false, false), "Inkling2") != nullptr,
+           "Inkling2 is named before capture setup");
+    expect(std::strstr(target_refusal(false, true, false, false), "DSpark") != nullptr,
+           "draft-model is named before capture setup");
+    expect(target_refusal(true, false, true, false) != nullptr, "native MTP is refused");
+    expect(target_refusal(true, false, false, true) != nullptr, "native block drafter is refused");
 
     // No environment at all is the ordinary shippable state: the feature is
     // present in the binary and carries nothing, which must not look like a

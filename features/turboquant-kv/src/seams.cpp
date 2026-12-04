@@ -1018,7 +1018,7 @@ void alloc_caches(Qwen35* e) {
     const size_t max_rows = size_t(e->opt_.max_context);
     auto reserve_plane = [&](herd::vmm::VmmKvPlane& p, size_t row_bytes) -> void* {
         if (row_bytes == 0) return nullptr;
-        if (!p.valid() && !p.reserve(max_rows, row_bytes, 0))
+        if (!p.valid() && !p.reserve(max_rows, row_bytes, 0, e->st_))
             throw std::runtime_error("turboquant-kv: VmmKvPlane::reserve failed");
         return p.data();
     };

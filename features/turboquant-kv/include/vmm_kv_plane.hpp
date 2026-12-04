@@ -21,9 +21,10 @@ public:
     VmmKvPlane& operator=(VmmKvPlane&& other) noexcept;
 
     // Query device VMM support and reserve contiguous VA for `max_rows * row_bytes`
-    // rounded up to chunk granularity. Returns false cleanly if VMM is unsupported
-    // or reservation fails (leaving the object empty).
-    bool reserve(std::size_t max_rows, std::size_t row_bytes, int device = 0);
+    // rounded up to chunk granularity. On CUDA `stream` must be the stream the
+    // owner uses for this plane; reservation is refused while it is capturing.
+    // Returns false if VMM is unsupported or reservation fails.
+    bool reserve(std::size_t max_rows, std::size_t row_bytes, int device = 0, void* stream = nullptr);
 
     // Ensure every chunk overlapping [first_row, end_row) is physically mapped,
     // page-table settled, and zero-initialized on `stream` when newly mapped.

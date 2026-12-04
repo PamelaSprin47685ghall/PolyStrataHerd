@@ -1,8 +1,12 @@
 #include "hachi_gpu.hpp"
 #include "vmm_kv_plane.hpp"
 
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#define hipStreamPerThread cudaStreamPerThread
+#define hipHostFree cudaFreeHost
+#define hipHostMalloc(ptr, bytes, ...) cudaMallocHost(ptr, bytes)
+#endif
 
 #include <algorithm>
 #include <array>
@@ -55,7 +59,11 @@ constexpr size_t kDecodePartialCapacity = (size_t(8) << 20) /
 constexpr size_t kDecodeWorkspaceBytes = kDecodePartialCapacity * sizeof(DecodePartial);
 constexpr int kMaxDecodeSplits = 256;
 constexpr int kDecodeRowsPerSplit = 80;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+constexpr int kSharedQueryCells = 0;
+#else
 constexpr int kSharedQueryCells = 32 * kHeadDim;
+#endif
 
 __host__ __device__ constexpr int decode_record_cells(int dim) {
     return (dim + 5) & ~3;  // Numerator, peak, mass, padded to a 16-byte stride.
@@ -442,7 +450,8 @@ __device__ EbStats eb_merge(EbStats a, EbStats b) {
 }
 
 __device__ int eb_causal_limit(int start, int w, int end) {
-    return int(std::min<int64_t>(end, int64_t(start) + w + 1));
+    const int64_t visible = int64_t(start) + w + 1;
+    return int(visible < end ? visible : end);
 }
 
 __device__ __forceinline__ float hc_sum32(float v) {
@@ -846,7 +855,11 @@ __global__ void hachi_gather_eb_kernel(const int8_t* __restrict__ k_codes,
 
 // ============================================================================
 constexpr int kOversample = 16;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+constexpr int kRitzLds = 110;
+#else
 constexpr int kRitzLds = 112;
+#endif
 
 __global__ void hachi_seed(float* q, int cells, size_t stride) {
     q += blockIdx.z * stride;
@@ -2566,10 +2579,12 @@ struct SawExactLds {
     static constexpr int Threads = MaxTokens == 1 ? 128 : 256, Waves = Threads / 32;
     static constexpr int Q = MaxTokens * 8, Groups = Q / 4, Tile = Threads / Groups;
     static constexpr int Shares = Threads / 64 / MaxTokens, SoftmaxHeads = Q / Waves;
-    alignas(16) float q[kHeadDim][Q];
+    union {
+        alignas(16) float q[kHeadDim][Q];
+        float reduce[(Shares - 1) * Q * kHeadDim + 1];
+    };
     uint32_t codes[Tile][33];
     float scales[Tile][2], scores[Q][Tile + 1], weights[Tile][Q], shrink[Q];
-    float reduce[(Shares - 1) * Q * kHeadDim + 1];
 };
 
 // SAW compact EB scans share the same packed tiles among all GQA heads.
@@ -2708,6 +2723,9 @@ __device__ __forceinline__ void hachi_decode_saw_exact(
     scan(max(0, min(seal_end, visible) - mid_end), mid_end, copied ? exact : live,
          copied ? sink : mid_end, false, true);
     scan(max(0, visible - seal_end), seal_end, live, seal_end, false, true);
+    // Empty final spans do not execute the scan's closing barrier; all query
+    // reads must retire before the overlapping reduction buffer is written.
+    __syncthreads();
     if constexpr (Shares > 1) {
         if (share) for (int h = 0; h < 8; ++h)
             for (int c = 0; c < 4; ++c)
@@ -3986,9 +4004,11 @@ struct SealCopy {
 
 // One plane per grid row; the exact planes copy only the sink and recent
 // spans, never a discarded interior row. Basis/means are contiguous copies.
-__global__ void hachi_copy_seal(std::array<SealCopy, 8> copies, int* cutoff, int end) {
+struct SealCopies { SealCopy planes[8]; };
+
+__global__ void hachi_copy_seal(SealCopies copies, int* cutoff, int end) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const auto copy = copies[blockIdx.y];
+    const auto copy = copies.planes[blockIdx.y];
     if (!i && !blockIdx.y) *cutoff = end;
     if (i < copy.bytes) copy.dst[i] = copy.src[i + (i >= copy.split ? copy.skip : 0)];
 }
@@ -4302,12 +4322,12 @@ bool run_seal(SealInput& input, SealWork& work, SealPlan& plan, SealPhase phase,
     } else if (!st.d_seal_end) {
         hip_require(hipMalloc(&st.d_seal_end, sizeof(int)), "malloc seal cutoff");
     }
-    std::array<SealCopy, 8> copies{};
+    SealCopies copies{};
     unsigned ncopy = 0;
     size_t largest = 0;
     const auto copy = [&](const void* src, void* dst, size_t bytes, size_t split = 0, size_t skip = 0) {
         if (!bytes) return;
-        copies[ncopy++] = {static_cast<const uint8_t*>(src), static_cast<uint8_t*>(dst), bytes, split, skip};
+        copies.planes[ncopy++] = {static_cast<const uint8_t*>(src), static_cast<uint8_t*>(dst), bytes, split, skip};
         largest = std::max(largest, bytes);
     };
     const auto exact = [&](const void* src, void* dst, size_t row) {

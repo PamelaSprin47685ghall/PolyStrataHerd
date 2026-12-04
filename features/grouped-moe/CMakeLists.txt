@@ -2,18 +2,21 @@
 herd_declare_feature(grouped-moe
     OPTION HERD_FEATURE_GROUPED_MOE
     DEFAULT OFF
-    SUMMARY "HIP grouped experts, multi-row FP32/Q8_0, and fused MoE decode"
-    OBJECTS src/seams.cpp src/grouped.hip src/decode.hip src/prefill.hip
+    SUMMARY "Grouped experts, multi-row FP32/Q8_0, and HIP fused MoE decode"
+    OBJECTS src/seams.cpp
+    HIP_SOURCES src/grouped.hip src/decode.hip src/prefill.hip
+    CUDA_SOURCES src/grouped.cu
     PRIVATE_INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
         ${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda
-    LINK_PRIVATE strata_kernels strata_hip_runtime
+    LINK_PRIVATE strata_kernels $<$<BOOL:${STRATA_ENABLE_HIP}>:strata_hip_runtime>
     HOOK_UPSTREAM_TUS src/poly/../kernels/cuda/native_mmvq.cu src/poly/../kernels/cuda/i8_mma.cu
         src/poly/engine.cpp src/poly/qwen35.cpp src/poly/kernels.cu)
 
 if(HERD_FEATURE_GROUPED_MOE_ENABLED)
-    if(NOT STRATA_ENABLE_HIP OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1030" OR
+    if((NOT STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA) OR
+       (STRATA_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1030") OR
        NOT TARGET strata-poly OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
-        message(FATAL_ERROR "grouped-moe requires the canonical gfx1030 strata-poly image")
+        message(FATAL_ERROR "grouped-moe requires x86-64 strata-poly on HIP gfx1030 or CUDA")
     endif()
     # Dobby needs a host-only patch pad; keep the HIP device flags intact.
     function(_herd_grouped_moe_hip_hook_file)
@@ -30,7 +33,19 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
                 TARGET_DIRECTORY herd-sage-logits APPEND PROPERTY COMPILE_OPTIONS ${_host_pad})
         endif()
     endfunction()
-    cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _herd_grouped_moe_hip_hook_file)
+    if(STRATA_ENABLE_HIP)
+        set_source_files_properties(src/grouped.hip src/decode.hip src/prefill.hip
+            tests/parity.hip tests/decode.hip tests/prefill.hip PROPERTIES LANGUAGE HIP)
+        cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _herd_grouped_moe_hip_hook_file)
+        target_compile_definitions(herd_feature_grouped-moe PRIVATE STRATA_USE_HIP)
+    else()
+        function(_herd_grouped_moe_cuda_hook_file)
+            set_property(SOURCE "${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda/native_mmvq.cu"
+                DIRECTORY "${HERD_UPSTREAM_ENGINE_DIR}" APPEND PROPERTY COMPILE_OPTIONS
+                "-Xcompiler=-fpatchable-function-entry=16,-fno-inline,-fcf-protection=none")
+        endfunction()
+        cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _herd_grouped_moe_cuda_hook_file)
+    endif()
     foreach(_pin IN ITEMS
             "src/poly/engine.cpp;9461c9bdb96c9447983f46fc00448e012e03769e99313e787f9e61c12fa86a9d"
             "src/poly/engine.hpp;c2d75b33c90bd8f81b0bc693e3702a1a86202fd2be0663ce27d1b6b839f9ba3a"
@@ -55,12 +70,19 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
         endif()
     endforeach()
     target_compile_options(herd_feature_grouped-moe PRIVATE
-        $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control> -Wall -Wextra -Werror)
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control;-Wall;-Wextra;-Werror>)
     if(HERD_BUILD_TESTS)
-        add_executable(herd-grouped-moe-test tests/parity.hip src/grouped.hip)
+        if(STRATA_ENABLE_CUDA)
+            add_executable(herd-grouped-moe-test tests/parity.cu src/grouped.cu)
+            set_target_properties(herd-grouped-moe-test PROPERTIES CUDA_STANDARD 20)
+        else()
+            add_executable(herd-grouped-moe-test tests/parity.hip src/grouped.hip)
+        endif()
         target_include_directories(herd-grouped-moe-test PRIVATE src ${HERD_UPSTREAM_ENGINE_DIR}/include
             ${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda)
-        target_link_libraries(herd-grouped-moe-test PRIVATE strata_kernels strata_hip_runtime)
+        target_link_libraries(herd-grouped-moe-test PRIVATE strata_kernels
+            $<$<BOOL:${STRATA_ENABLE_HIP}>:strata_hip_runtime>
+            $<$<BOOL:${STRATA_ENABLE_CUDA}>:strata_pf_fp4>)
         add_test(NAME herd.grouped_moe COMMAND herd-grouped-moe-test)
         add_test(NAME herd.grouped_moe_lm_head COMMAND herd-grouped-moe-test --head)
 
@@ -69,6 +91,8 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
         target_link_libraries(herd-grouped-moe-lin-pair-test PRIVATE dobby_static)
         add_test(NAME herd.grouped_moe_lin_pair COMMAND herd-grouped-moe-lin-pair-test)
 
+        set(_grouped_gpu_tests herd.grouped_moe herd.grouped_moe_lm_head)
+        if(STRATA_ENABLE_HIP)
         set(_poly_kernels "${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels.cu")
         set_source_files_properties("${_poly_kernels}" PROPERTIES LANGUAGE HIP)
         add_executable(herd-grouped-moe-decode-test tests/decode.hip src/decode.hip src/grouped.hip "${_poly_kernels}")
@@ -80,7 +104,9 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
         target_include_directories(herd-grouped-moe-prefill-test PRIVATE src ${HERD_UPSTREAM_ENGINE_DIR}/include)
         target_link_libraries(herd-grouped-moe-prefill-test PRIVATE strata_kernels strata_hip_runtime dobby_static)
         add_test(NAME herd.grouped_moe_prefill COMMAND herd-grouped-moe-prefill-test)
-        set_tests_properties(herd.grouped_moe herd.grouped_moe_lm_head herd.grouped_moe_decode herd.grouped_moe_prefill
+        list(APPEND _grouped_gpu_tests herd.grouped_moe_decode herd.grouped_moe_prefill)
+        endif()
+        set_tests_properties(${_grouped_gpu_tests}
             PROPERTIES LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 20)
     endif()
 endif()

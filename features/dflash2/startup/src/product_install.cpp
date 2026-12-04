@@ -1,5 +1,6 @@
 // Experimental single-sequence DFlash2 adapter. Requires no-graph Qwen35.
 #include <dflash2/engine_capture.hpp>
+#include <dflash2/target_gate.hpp>
 #include <dflash2/ports_assembly.hpp>
 #include <dflash2/source_plan.hpp>
 #include <dflash2/ring_drain.hpp>
@@ -22,17 +23,20 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <stdexcept>
 #include <vector>
 
 using namespace strata::poly;
 using namespace herd::dflash2;
 namespace {
+using Load = void(*)(Engine*, const Options&);
 using Eval = void(*)(Engine*, const int32_t*, int, bool);
 using Window = void(*)(Engine*, const int32_t*, int);
 using Keep = void(*)(Engine*, int);
 using Read = bool(*)(Engine*,const int32_t*,int,const Engine::Mark*,int,const std::function<bool(int,int)>*,const Engine::CoRead*,int);
 using Reset = void(*)(strata::spec::SuffixDrafter*);
 using Propose = int(*)(strata::spec::SuffixDrafter*,int,int32_t*);
+Load orig_load = nullptr;
 Eval orig_eval = nullptr;
 Window orig_window = nullptr;
 Keep orig_keep = nullptr;
@@ -128,6 +132,14 @@ thread_local bool inside_read = false;
 thread_local bool saw_read_eval = false;
 thread_local bool nested = false;
 bool enabled() { const char* p = std::getenv("HERD_DFLASH2_CHECKPOINT"); return p && *p; }
+void load(Engine* e, const Options& options) {
+    if (enabled()) {
+        if (const char* reason = target_refusal(dynamic_cast<Qwen35*>(e) != nullptr,
+                                                !options.draft_model.empty(), false, false))
+            throw std::runtime_error(std::string("dflash2: mutually exclusive with ") + reason);
+    }
+    orig_load(e, options);
+}
 // Diagnostics are opt-in and read once: the round asks this flag on every
 // proposal, so a per-call getenv would put a string scan on the decode path.
 bool profile_enabled() {
@@ -171,6 +183,13 @@ int warmup_rounds() {
 void disable(Runtime& s, const char* why) { if (!s.broken) std::fprintf(stderr,"[dflash2] disabled: %s\n",why); s.broken = true; s.pending = false; s.proposal.clear(); }
 Runtime* bind(Engine* e) {
     if (!enabled()) return nullptr;
+    // Native draft-model owns the same speculative round and may be DSpark;
+    // do not allocate capture state or take its suffix hook in that case.
+    if (const char* reason = target_refusal(dynamic_cast<Qwen35*>(e) != nullptr,
+                                             !e->opt_.draft_model.empty(), e->draft_, e->block_guess_)) {
+        if (runtime && runtime->engine == e) disable(*runtime, reason);
+        throw std::runtime_error(std::string("dflash2: mutually exclusive with ") + reason);
+    }
     if (runtime && runtime->engine != e) { disable(*runtime,"multiple engines unsupported"); return nullptr; }
     if (runtime) return runtime.get();
     auto s = std::make_unique<Runtime>();
@@ -339,8 +358,10 @@ int propose(strata::spec::SuffixDrafter* self,int max_k,int32_t* out) {
     } catch (const std::exception& ex) { ++s->fell; disable(*s,ex.what()); return orig_propose(self,max_k,out); }
 }
 int register_seams() {
+    if (!enabled()) return 0;
     struct Entry { const char* name; const char* symbol; void* replacement; void** original; };
     Entry entries[] = {
+      {"dflash2.load","_ZN6strata4poly6Engine4loadERKNS0_7OptionsE",herd::raw(&load),reinterpret_cast<void**>(&orig_load)},
       {"dflash2.eval","_ZN6strata4poly6Engine4evalEPKiib",herd::raw(&eval),reinterpret_cast<void**>(&orig_eval)},
       {"dflash2.read","_ZN6strata4poly6Engine4readEPKiiPKNS1_4MarkEiPKSt8functionIFbiiEEPKNS1_6CoReadEi",herd::raw(&read),reinterpret_cast<void**>(&orig_read)},
       {"dflash2.window","_ZN6strata4poly6Engine6windowEPKii",herd::raw(&window),reinterpret_cast<void**>(&orig_window)},

@@ -1,7 +1,7 @@
 import json
 import os
 from pathlib import Path
-import shutil
+from unittest.mock import patch
 import struct
 import tempfile
 import unittest
@@ -17,9 +17,14 @@ class SourceTest(unittest.TestCase):
         self.d=Path(tmp.name)
         self.out=self.d/"out"
         self.out.mkdir()
-        stage=Path.home()/".cache/polystrataherd/private-leap-replay/projected-source.m4pKUf"
-        for key,name in (("exe","herd-leap-project-input"),("prefix","prefix.csv"),("link","link.json")):
-            shutil.copy2(stage/name,self.d/key)
+        fixtures={"exe":b"synthetic executable\n", "prefix":(",".join(map(str,range(57)))+"\n").encode(),
+                  "link":b'{"synthetic":true}\n'}
+        for name,data in fixtures.items():
+            (self.d/name).write_bytes(data)
+        (self.d/"exe").chmod(0o700)
+        for constant,name in (("EXE","exe"),("PREFIX","prefix"),("LINK","link")):
+            self.enterContext(patch.object(v, constant, sha(fixtures[name])))
+        self.enterContext(patch.object(v, "CAPTURE", v.CAPTURE | {"prefix_sha256":v.PREFIX}))
         self.plan={"schema":"leap-projected-source-policy-v1","job":"test-source","role":v.ROLE,
                    "model_sha256":"a"*64,"exe_sha256":v.EXE,"prefix_sha256":v.PREFIX,
                    "link_sha256":v.LINK,"profile":v.PROFILE}

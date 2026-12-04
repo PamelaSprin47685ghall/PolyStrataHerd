@@ -22,6 +22,7 @@ decltype(&native_mmvq_ids_group) original_group;
 decltype(&native_mmvq_ids) original_ids;
 decltype(&native_q8_0_mmvq) original_dense;
 decltype(&native_mmvq_pair) original_pair;
+#if defined(STRATA_USE_HIP)
 decltype(&native_quantize_q8_1) original_quantize;
 decltype(&swiglu_clamp_rows) original_swiglu_rows;
 decltype(&gemm_iq_i8_grouped) original_prefill;
@@ -29,6 +30,7 @@ decltype(&gemv_f32) original_fp32;
 decltype(&gemv_pair) original_fp32_pair;
 bool (*original_route_card)(Qwen35*, int, int, int32_t*, float*);
 void (*original_shared)(Qwen35*, const Layer&, int, int);
+#endif
 bool (*original_moe)(Engine*, Layer&, int, int);
 void (*original_lin)(Engine*, const Dev&, const float*, float*, int, const void*, int);
 void (*original_lin_pair)(Engine*, const Dev&, const Dev&, const float*, float*, float*, int, const void*);
@@ -47,6 +49,9 @@ thread_local RouteCohort* current_route;
 
 bool moe_card(Engine* e, Layer& layer, int index, int rows) {
     const int count = rows * e->n_used_;
+#if !defined(STRATA_USE_HIP)
+    if (!dynamic_cast<strata::poly::Qwen35*>(e)) return original_moe(e, layer, index, rows);
+#endif
     if (rows < 1 || rows > gm::max_rows || count > gm::max_assignments)
         return original_moe(e, layer, index, rows);
     void* buffer = rows >= 2 && count >= 2 ? e->d_grp_ : nullptr;
@@ -63,6 +68,7 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows) {
     return original_moe(e, layer, index, rows);
 }
 
+#if defined(STRATA_USE_HIP)
 bool route_card(Qwen35* e, int il, int rows, int32_t* ids, float* weights) {
     auto* c = current_route;
     if (!c || c->engine != e || !c->group_consumer || c->ids != ids ||
@@ -112,19 +118,49 @@ void fp32_pair(int type, const void* w, const void* w2, const float* x, float* y
     else original_fp32_pair(type, w, w2, x, y, y2, k, n, n2, rows, stream);
 }
 
+#endif
+
 void make_groups(const int32_t* ids, int count, void* scratch, void* stream) {
-    if (current_route && current_route->ids == ids && current_route->buffer == scratch) return;
+#if !defined(STRATA_USE_HIP)
+    if (!current_route) return original_group(ids, count, scratch, stream);
+#endif
+    if (current_route && current_route->ids == ids && current_route->buffer == scratch) {
+#if !defined(STRATA_USE_HIP)
+        original_group(ids, count, scratch, stream);
+#endif
+        return;
+    }
     if (scratch && ids && stream && count >= 2 && count <= gm::max_assignments)
         gm::group(ids, count, scratch, stream);
 }
 
 bool routed(int type, const MmvqIds& a, int count, int k, int n, void* stream) {
+    const auto fallback = [&] {
+#if !defined(STRATA_USE_HIP)
+        // CUDA's IdsGroups has a different layout from our Groups and a
+        // previous supported call may have overwritten the shared buffer.
+        if (current_route) {
+            MmvqIds plain = a;
+            plain.group_buf = nullptr;
+            plain.group_ready = false;
+            return original_ids(type, plain, count, k, n, stream);
+        }
+#endif
+        return original_ids(type, a, count, k, n, stream);
+    };
+#if !defined(STRATA_USE_HIP)
+    // Only the audited Qwen35 moe_card scope may enter the CUDA routed path.
+    if (!current_route) return original_ids(type, a, count, k, n, stream);
+#endif
     if (!gm::routed_supported(type, k) || count < 2 || count > gm::max_assignments || n <= 0 || k <= 0 || k % 256 ||
         a.x_every < 1 || a.x_stride % 36 || !a.table || !a.ids || !a.x || !a.y || !stream)
-        return original_ids(type, a, count, k, n, stream);
+        return fallback();
     auto* cohort = current_route && current_route->ids == a.ids ? current_route : nullptr;
+#if !defined(STRATA_USE_HIP)
+    if (!cohort || (a.group_buf && a.group_buf != cohort->buffer)) return fallback();
+#endif
     void* buffer = a.group_buf ? a.group_buf : cohort ? cohort->buffer : nullptr;
-    if (!buffer) return original_ids(type, a, count, k, n, stream);
+    if (!buffer) return fallback();
     if (cohort && cohort->buffer != buffer) cohort = nullptr;
     MmvqIds grouped = a;
     grouped.group_buf = buffer;
@@ -132,7 +168,7 @@ bool routed(int type, const MmvqIds& a, int count, int k, int n, void* stream) {
         gm::group(a.ids, count, buffer, stream);
         if (cohort) cohort->ready = true;
     }
-    return gm::routed(type, grouped, count, k, n, stream) || original_ids(type, a, count, k, n, stream);
+    return gm::routed(type, grouped, count, k, n, stream) || fallback();
 }
 
 bool dense_ok(const void* w, int k, int n, int rows) {
@@ -154,6 +190,7 @@ bool pair(int type, const void* a, const void* b, const void* x, float* ya, floa
     return true;
 }
 
+#if defined(STRATA_USE_HIP)
 void shared(Qwen35* e, const Layer& layer, int index, int rows) {
     const auto& down = layer.sh_down;
     const auto& gate = e->blocks_[index].sh_gate_inp;
@@ -182,7 +219,10 @@ bool routed_prefill(int type, const void* w, size_t stride, int n, int k, const 
     return original_prefill(type, w, stride, n, k, x, rows, bounds, matrices, max_rows, ids, y, ld, stream, from, offsets);
 }
 
+#endif
+
 void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const void* xq, int rows_per_x) {
+#if defined(STRATA_USE_HIP)
     // Use the prompt's planar INT8 buffer, not the decode Q8_1 image.
     const bool shape = (w.n_in == 2048 && (w.n_out == 512 || w.n_out == 4096 || w.n_out == 8192)) ||
                        (w.n_in == 4096 && w.n_out == 2048);
@@ -192,6 +232,7 @@ void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const 
         gm::prefill_i8(w.type, w.p, 0, w.n_out, w.n_in, e->mqx_, rows, nullptr, 1, rows, nullptr, y, w.n_out, e->st_);
         return;
     }
+#endif
     // Below kStageRows, the upstream path would prepare these same Q8_1
     // bytes and split the projection into an 8-row call and a remainder.
     if (w.type != 8 || rows <= 8 || !dense_ok(w.p, w.n_in, w.n_out, rows)) {
@@ -234,6 +275,7 @@ int register_seams() {
         {"_ZN6strata7kernels16native_mmvq_pairEiPKvS2_S2_PfS3_iiiPvi", "grouped-moe.q8-pair", herd::raw(&pair), reinterpret_cast<void**>(&original_pair), Pad::clang},
         {"_ZN6strata4poly6Engine8moe_cardERNS0_5LayerEii", "grouped-moe.wide-route", herd::raw(&moe_card), reinterpret_cast<void**>(&original_moe)},
         {"_ZN6strata4poly6Engine7lin_rawERKNS0_3DevEPKfPfiPKvi", "grouped-moe.wide-q8", herd::raw(&lin_raw), reinterpret_cast<void**>(&original_lin), Pad::compiler},
+#if defined(STRATA_USE_HIP)
         {"_ZN6strata7kernels18gemm_iq_i8_groupedEiPKvmiiS2_lPKiiiS4_PflPvS4_PKl", "grouped-moe.routed-prefill", herd::raw(&routed_prefill), reinterpret_cast<void**>(&original_prefill), Pad::compiler},
         {"_ZN6strata4poly8gemv_f32EPKfS2_PfiiiiPv", "grouped-moe.fp32", herd::raw(&fp32), reinterpret_cast<void**>(&original_fp32), Pad::clang},
         {"_ZN6strata4poly9gemv_pairEiPKvS2_PKfPfS5_iiiiPv", "grouped-moe.fp32-pair", herd::raw(&fp32_pair), reinterpret_cast<void**>(&original_fp32_pair), Pad::clang},
@@ -241,6 +283,7 @@ int register_seams() {
         {"_ZN6strata4poly6Qwen3510route_cardEiiPiPf", "grouped-moe.route-group", herd::raw(&route_card), reinterpret_cast<void**>(&original_route_card)},
         {"_ZN6strata4poly17swiglu_clamp_rowsEPKfPfiifPvPKNS0_12ExpertScalesE", "grouped-moe.routed-swiglu", herd::raw(&swiglu_rows), reinterpret_cast<void**>(&original_swiglu_rows), Pad::clang},
         {"_ZN6strata7kernels20native_quantize_q8_1EPKfPviiS3_", "grouped-moe.routed-quantize", herd::raw(&quantize), reinterpret_cast<void**>(&original_quantize), Pad::clang},
+#endif
     };
     for (const auto& seam : seams) {
         void* target = herd::resolve(seam.symbol);
@@ -249,7 +292,13 @@ int register_seams() {
             std::abort();
         }
         if (seam.pad != Pad::none)
-            gm::prepare_hook_pad(target, seam.symbol, seam.pad == Pad::compiler);
+            gm::prepare_hook_pad(target, seam.symbol,
+#if defined(STRATA_USE_HIP)
+                                 seam.pad == Pad::compiler
+#else
+                                 true
+#endif
+            );
         (void)herd::add_for(module, seam.name, target, seam.replacement, seam.original, nullptr);
     }
     return std::size(seams);

@@ -7,17 +7,21 @@ herd_declare_feature(yarn-rope
     OPTION HERD_FEATURE_YARN_ROPE
     DEFAULT OFF
     SUMMARY "YaRN rope scaling for Qwen35 beyond the trained context"
-    OBJECTS src/yarn.cpp src/yarn_rows.hip
-    LINK_PRIVATE strata_hip_runtime
+    OBJECTS src/yarn.cpp
+    HIP_SOURCES src/yarn_rows.hip
+    CUDA_SOURCES src/yarn_rows.cu
+    LINK_PRIVATE $<$<BOOL:${STRATA_ENABLE_HIP}>:strata_hip_runtime>
     PRIVATE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
                          ${HERD_UPSTREAM_ENGINE_DIR}/include)
 
 if(HERD_FEATURE_YARN_ROPE_ENABLED)
-    if(NOT STRATA_ENABLE_HIP OR NOT TARGET strata-poly)
-        message(FATAL_ERROR "yarn-rope requires the HIP strata-poly target")
+    if((NOT STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA) OR NOT TARGET strata-poly)
+        message(FATAL_ERROR "yarn-rope requires the HIP or CUDA strata-poly target")
     endif()
-    set_source_files_properties(src/yarn_rows.hip PROPERTIES LANGUAGE HIP)
-    if(HERD_BUILD_TESTS)
+    if(STRATA_ENABLE_HIP)
+        set_source_files_properties(src/yarn_rows.hip tests/yarn_gpu_test.hip PROPERTIES LANGUAGE HIP)
+    endif()
+    if(HERD_BUILD_TESTS AND STRATA_ENABLE_HIP)
         add_executable(herd-yarn-rope-gpu-test tests/yarn_gpu_test.hip src/yarn_rows.hip
             ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels.cu)
         set_source_files_properties(${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels.cu PROPERTIES LANGUAGE HIP)

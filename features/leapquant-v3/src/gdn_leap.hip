@@ -1,7 +1,14 @@
 #include "leapquant/gdn_leap_gpu.hpp"
 
+#if defined(__CUDACC__)
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cuda/atomic>
+#include "cuda_compat.hpp"
+#else
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#endif
 
 #include <pthread.h>
 
@@ -697,6 +704,9 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
             if (g == 0) entry.d[j] = half_delta;
             if (tid < kHeadDim) entry.k[tid] = dev_bits_half(x[keys + hk * kHeadDim + tid]);
             if (tid == 0) ph->decay[m] = dc;
+            // Later iterations and boundary commits consume journal rows written
+            // by other warps; CTA-wide publication is required on CUDA.
+            __syncthreads();
             ++m;
         }
 
@@ -1037,7 +1047,11 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_gdn_skinny_kernel(
     __shared__ bool last;
     __syncthreads();
     if (tid == 0)
+#if defined(__CUDACC__)
+        last = leap_arrive(&ph->arrivals) ==
+#else
         last = __hip_atomic_fetch_add(&ph->arrivals, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+#endif
                kDecodeSlices - 1;
     __syncthreads();
     if (!last) return;
@@ -1281,7 +1295,11 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_kernel(Batc
     __shared__ bool last;
     __syncthreads();
     if (tid == 0)
+#if defined(__CUDACC__)
+        last = leap_arrive(&ph->arrivals) ==
+#else
         last = __hip_atomic_fetch_add(&ph->arrivals, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+#endif
                kDecodeSlices - 1;
     __syncthreads();
     if (!last) return;
@@ -1397,8 +1415,14 @@ __global__ void __launch_bounds__(kHeadDim) leap_chain_prepare_kernel(Batch sour
 __device__ __forceinline__ bool chain_last(unsigned* arrivals) {
     __shared__ bool last;
     __syncthreads();
-    if (threadIdx.x == 0) last = __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
-                                                       __HIP_MEMORY_SCOPE_AGENT) == kDecodeSlices - 1;
+    if (threadIdx.x == 0) {
+#if defined(__CUDACC__)
+        last = leap_arrive(arrivals) == kDecodeSlices - 1;
+#else
+        last = __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
+                                      __HIP_MEMORY_SCOPE_AGENT) == kDecodeSlices - 1;
+#endif
+    }
     __syncthreads();
     return last;
 }
@@ -1682,7 +1706,11 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_verify_keep_sliced_kernel
     __shared__ bool last;
     __syncthreads();
     if (tid == 0)
+#if defined(__CUDACC__)
+        last = leap_arrive(&ph->arrivals) ==
+#else
         last = __hip_atomic_fetch_add(&ph->arrivals, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
+#endif
                kDecodeSlices - 1;
     __syncthreads();
     if (!last) return;

@@ -28,7 +28,7 @@ endif()
 
 add_library(herd_core OBJECT src/herd_patch.cpp)
 add_library(herd::core ALIAS herd_core)
-target_compile_features(herd_core PUBLIC cxx_std_17)
+target_compile_features(herd_core PUBLIC cxx_std_17 PRIVATE cxx_std_20)
 target_include_directories(herd_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(herd_core PUBLIC
@@ -61,7 +61,7 @@ if(HERD_BUILD_TESTS)
             src/herd_patch.cpp
             probes/herd_smoke_seams.cpp)
         target_compile_definitions(herd-probe PRIVATE HERD_PROBE_MAIN=1)
-        target_compile_features(herd-probe PRIVATE cxx_std_17)
+        target_compile_features(herd-probe PRIVATE cxx_std_20)
         target_include_directories(herd-probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
         target_compile_options(herd-probe PRIVATE
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>)

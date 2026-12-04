@@ -1,7 +1,6 @@
 #include "saw4_gpu.hpp"
 
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -235,7 +234,7 @@ __global__ void encode_kernel(const float* input, uint8_t* codes, uint16_t* scal
     if (row >= rows) return;
     const int group = static_cast<int>(item % groups);
     const int64_t target = (at ? static_cast<int64_t>(*at) : pos) + row;
-    if (target < 0) __builtin_trap();
+    if (target < 0) HERD_GPU_TRAP();
     const int64_t group_slot = target * groups + group;
     encode_half(input + row * width + group * kSawGroupDim,
                 codes + group_slot * kCodesBytesPerGroup,
@@ -257,7 +256,7 @@ __global__ void encode_rows_kernel(const float* input, Caches source, int width,
     if (row >= rows) return;
     const int group = static_cast<int>(item % groups);
     const int64_t target = static_cast<int64_t>(at[2 * row]);
-    if (target < 0) __builtin_trap();
+    if (target < 0) HERD_GPU_TRAP();
     const int64_t group_slot = target * groups + group;
     encode_half(input + row * width + group * kSawGroupDim,
                 static_cast<uint8_t*>(caches.codes[row]) + group_slot * kCodesBytesPerGroup,
@@ -328,7 +327,7 @@ inline bool valid_f16_scale(uint16_t bits) noexcept {
 
 void store_impl(const float* input, void* codes, uint16_t* scales, int width,
                 int64_t pos, int rows, const long long* at, void* stream) {
-    if (width <= 0 || (width % kHeadDim) != 0 || rows < 0 || (!at && pos < 0) ||
+    if (width <= 0 || (width % kSawGroupDim) != 0 || rows < 0 || (!at && pos < 0) ||
         (rows && (!input || !codes || !scales)) ||
         static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
         std::fprintf(stderr, "SAW4: invalid store arguments\n");
@@ -344,7 +343,7 @@ void store_impl(const float* input, void* codes, uint16_t* scales, int width,
 
 void store_rows_impl(const float* input, const RowCaches& caches, int width,
                      int rows, const long long* at, void* stream) {
-    if (width <= 0 || (width % kHeadDim) != 0 || rows < 0 || rows > RowCaches::kMax ||
+    if (width <= 0 || (width % kSawGroupDim) != 0 || rows < 0 || rows > RowCaches::kMax ||
         (rows && (!input || !at)) ||
         static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
         std::fprintf(stderr, "SAW4: invalid row store arguments\n");
@@ -365,7 +364,7 @@ void store_rows_impl(const float* input, const RowCaches& caches, int width,
 
 void gather_impl(const void* codes, const uint16_t* scales, float* output, int width,
                  int64_t first, int rows, void* stream, bool inverse_wht) {
-    if (width <= 0 || (width % kHeadDim) != 0 || rows < 0 || first < 0 ||
+    if (width <= 0 || (width % kSawGroupDim) != 0 || rows < 0 || first < 0 ||
         (rows && (!codes || !scales || !output)) ||
         static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
         std::fprintf(stderr, "SAW4: invalid gather arguments\n");

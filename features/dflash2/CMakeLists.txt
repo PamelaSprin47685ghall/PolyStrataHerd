@@ -41,6 +41,10 @@ if(NOT HERD_BUILD_DFLASH2)
     return()
 endif()
 
+if(STRATA_ENABLE_CUDA)
+    message(FATAL_ERROR "dflash2: CUDA forward/taps and experiment hooks are unavailable; native Inkling2 DSpark remains independent")
+endif()
+
 get_filename_component(DFLASH2_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(DFLASH2_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(DFLASH2_UPSTREAM_INCLUDE "${DFLASH2_ROOT}/third_party/upstream/engine/include")
@@ -514,7 +518,7 @@ herd_declare_feature(dflash2-experiment
     SUMMARY "Experimental single-sequence DFlash2 integration"
     OBJECTS startup/src/product_install.cpp
     PRIVATE_INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/src/poly ${HERD_UPSTREAM_ENGINE_DIR}/include
-                         ${DFLASH2_DIR}/seam/include
+                         ${DFLASH2_DIR}/seam/include ${DFLASH2_DIR}/startup/include
     LINK_PRIVATE herd_dflash2_engine_capture herd_dflash2_source_factory herd_dflash2_drained_adopt
     HOOK_UPSTREAM_TUS src/poly/engine.cpp src/poly/qwen35.cpp)
 if(HERD_FEATURE_DFLASH2_EXPERIMENT_ENABLED)

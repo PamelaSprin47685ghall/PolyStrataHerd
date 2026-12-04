@@ -1,4 +1,7 @@
 #include "leapquant/gpu.hpp"
+#if defined(LEAPQUANT_CUDA)
+#include "../src/cuda_compat.hpp"
+#endif
 #include "leapquant/window.hpp"
 #include <cmath>
 #include <iostream>
@@ -91,7 +94,7 @@ int main() {
     one_head(2, 3, 0, 0, false);
     one_head(128, 128, 2, 16, false);
     one_head(5, 129, 3, 64, true);
-    std::cout << "LeapQuant HIP primitives match CPU inputs for 3 shapes\n";
+    std::cout << "LeapQuant GPU primitives match CPU inputs for 3 shapes\n";
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

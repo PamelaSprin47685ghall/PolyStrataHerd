@@ -1,7 +1,6 @@
 #include "turbo3_gpu.hpp"
 
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -73,10 +72,10 @@ __device__ void hadamard(float* v, int lane) {
 // on rounding ties. Parallelising them was measured as worth under 1 ms of a
 // 4340 ms prefill, which does not buy back a broken byte contract.
 __device__ void encode_block(const float* src, Block* dst, int lane) {
-    __shared__ float v[128];
+    __shared__ __align__(16) float v[128];
     __shared__ float norm;
     __shared__ uint8_t indices[128];
-    __shared__ float yq[128];
+    __shared__ __align__(16) float yq[128];
     v[lane] = src[lane];
     __syncthreads();
     if (lane == 0) {
@@ -142,7 +141,7 @@ __global__ void encode(const float* input, Block* cache, int width, int64_t pos,
     const int group = item % groups;
     int64_t target = (at ? *at : pos) + row;
     if (ring > 0) target = ((target % ring) + ring) % ring;
-    if (target < 0) __builtin_trap();
+    if (target < 0) HERD_GPU_TRAP();
     encode_block(input + row * width + group * 128,
                  cache + target * groups + group, lane);
 }
@@ -158,7 +157,7 @@ __global__ void encode_rows(const float* input, Turbo3RowCaches caches, int widt
     if (row >= rows) return;
     const int group = item % groups;
     const int64_t target = at[2 * row];
-    if (target < 0) __builtin_trap();
+    if (target < 0) HERD_GPU_TRAP();
     encode_block(input + row * width + group * 128,
                  static_cast<Block*>(caches.blocks[row]) + target * groups + group, lane);
 }
@@ -172,7 +171,7 @@ __global__ void encode_key(const float* input, unsigned char* cache, int width,
     const int group = item % groups;
     int64_t target = (at ? *at : pos) + row;
     if (ring > 0) target = ((target % ring) + ring) % ring;
-    if (target < 0) __builtin_trap();
+    if (target < 0) HERD_GPU_TRAP();
     const float* src = input + row * width + group * 32;
     unsigned char* dst = cache + target * (width + width / 16);
     float amax = 0.0f;
@@ -195,7 +194,7 @@ __global__ void decode(const Block* cache, float* output, int width, int64_t fir
     const Block* src = cache + (first + row) * groups + group;
     const int idx = ((src->qs[lane/4] >> (2*(lane%4))) & 3) |
                     (((src->qh[lane/8] >> (lane%8)) & 1) << 2);
-    __shared__ float v[128];
+    __shared__ __align__(16) float v[128];
     v[lane] = centroids[idx] * __half2float(src->norm) * s2[lane];
     __syncthreads();
     hadamard(v, lane);
@@ -215,7 +214,7 @@ __global__ void inverse_wht(float* x, int width, int rows) {
     if (row >= rows) return;
     const int group = item % groups;
     float* p = x + row * width + group * 128;
-    __shared__ float v[128];
+    __shared__ __align__(16) float v[128];
     v[lane] = p[lane] * s2[lane];
     __syncthreads();
     hadamard(v, lane);

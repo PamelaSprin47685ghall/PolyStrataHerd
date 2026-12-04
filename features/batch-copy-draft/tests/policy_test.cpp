@@ -10,6 +10,9 @@ void require(bool ok) { if (!ok) std::abort(); }
 }
 
 int main() {
+    require(compatible_model(false) && !compatible_model(true));
+    const int32_t text[] = {1, 0, 7}, image[] = {1, -1, 7};
+    require(text_only(text, 3) && !text_only(image, 3) && text_only(nullptr, 0));
     require(width(3, 8) == 3 && width(3, 2) == 1 && width(0, 8) == 0 && width(3, 1) == 0);
     require(draft_row_capacity(2, 8, 16, 16, true) == 8 &&
             draft_row_capacity(2, 16, 6, 16, true) == 6 &&

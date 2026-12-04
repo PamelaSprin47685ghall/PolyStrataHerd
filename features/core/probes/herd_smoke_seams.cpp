@@ -140,9 +140,11 @@ size_t herd_max_devices(void) {
 
 } // namespace
 
-HERD_SEAM(probe_init, "herd_probe_init", &herd_probe_init, &herd_backend_init,
+HERD_MODULE(probe, "probe", "Constructor telemetry fixture", nullptr, true, nullptr, nullptr, nullptr)
+
+HERD_MODULE_SEAM(probe_init, "probe", "herd_probe_init", &herd_probe_init, &herd_backend_init,
           &g_orig_init, &g_init_hits)
-HERD_SEAM(probe_free, "herd_probe_free", &herd_probe_free, &herd_backend_free,
+HERD_MODULE_SEAM(probe_free, "probe", "herd_probe_free", &herd_probe_free, &herd_backend_free,
           &g_orig_free, &g_free_hits)
 HERD_SEAM(probe_devices, "herd_probe_devices", &herd_probe_devices, &herd_max_devices,
           &g_orig_devices, &g_devices_hits)
@@ -166,6 +168,11 @@ int main() {
     }
 #endif
     if (resolver_failures) {
+        return 1;
+    }
+
+    if (herd::seams_installed_for("probe") != 2 || herd::seams_installed_for(nullptr) != 1) {
+        std::fprintf(stderr, "probe FAIL: main did not observe all three auto-installed seams\n");
         return 1;
     }
 
@@ -232,10 +239,10 @@ int main() {
     }
 #endif
 
-    // The probe image carries the module-section anchor and no feature.
-    // A non-empty available list would mean the null-name skip failed.
-    if (!herd::available_modules().empty()) {
-        std::fprintf(stderr, "probe FAIL: feature modules appeared in a probe-only image\n");
+    const auto modules = herd::module_states();
+    if (modules.size() != 1 || modules[0].status != herd::ModuleStatus::Active ||
+        modules[0].seams_installed != 2 || modules[0].seams_registered != 2) {
+        std::fprintf(stderr, "probe FAIL: unnamed anchor or incorrect named module telemetry\n");
         return 1;
     }
     std::fprintf(stderr, "probe OK: 3 seams live, probe bodies run underneath\n");

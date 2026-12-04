@@ -1,6 +1,11 @@
 #include "leapquant/gdn_leap_gpu.hpp"
 
+#if defined(LEAPQUANT_CUDA)
+#include <cuda_runtime.h>
+#include "../src/cuda_compat.hpp"
+#else
 #include <hip/hip_runtime_api.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +16,9 @@
 #include <limits>
 #include <random>
 #include <vector>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace {
 
@@ -229,6 +237,23 @@ void verify_packed_invariants(const std::vector<float>& compact_state, int n_hea
             }
         }
     }
+}
+
+void test_invalid_dimension_rejected() {
+    const pid_t child = fork();
+    require(child >= 0, "fork for invalid dimension");
+    if (child == 0) {
+        const rlimit no_core{0, 0};
+        setrlimit(RLIMIT_CORE, &no_core);
+        Config cfg{true, kMaxWindow, kMaxRank};
+        leap_gdn_step(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, kHeadDim - 1, 1, 1, 1, 1e-6f, nullptr, nullptr, 0, 0, cfg);
+        _exit(0);
+    }
+    int status = 0;
+    require(waitpid(child, &status, 0) == child, "wait for invalid dimension");
+    require(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT, "invalid dimension must abort");
+    std::printf("PASS: invalid dimension rejected before GPU access\n");
 }
 
 void test_env_config() {
@@ -1479,6 +1504,7 @@ void test_max_norm_row_anisotropic() {
 
 int main(int argc, char** argv) {
     test_env_config();
+    test_invalid_dimension_rejected();
 
     int device_count = 0;
     const hipError_t err = hipGetDeviceCount(&device_count);
@@ -1495,25 +1521,28 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (argc == 2) {
+    const int repetitions = argc == 2 && std::strcmp(argv[1], "--memory") == 0 ? 20 : 1;
+    if (argc == 2 && repetitions == 1) {
         const int slots = std::atoi(argv[1]);
         require(slots >= 1 && slots <= 8, "expected a cohort size of 1 through 8");
         test_multislot_transaction(slots);
         return 0;
     }
 
-    test_zero_init_40_steps_compact();
-    test_skinny_graph_across_boundary();
-    test_wy_prefill_differential();
-    test_full_journal_on_entry();
-    test_two_wy_prefills_and_checkpoint();
-    test_tiny_residual_scale();
-    test_rank_sweep();
-    test_batched_seqs_parity();
-    test_snap_rollback_across_window_commit();
-    for (int rows : {4, 8}) test_verify_graph_snapshots(rows);
-    test_nonfinite_poison_and_corrupt_slot();
-    test_max_norm_row_anisotropic();
+    for (int iteration = 0; iteration < repetitions; ++iteration) {
+        test_zero_init_40_steps_compact();
+        test_skinny_graph_across_boundary();
+        test_wy_prefill_differential();
+        test_full_journal_on_entry();
+        test_two_wy_prefills_and_checkpoint();
+        test_tiny_residual_scale();
+        test_rank_sweep();
+        test_batched_seqs_parity();
+        test_snap_rollback_across_window_commit();
+        for (int rows : {4, 8}) test_verify_graph_snapshots(rows);
+        test_nonfinite_poison_and_corrupt_slot();
+        test_max_norm_row_anisotropic();
+    }
 
     std::printf("ALL LEAPQUANT GDN GPU TESTS PASSED\n");
     return 0;
