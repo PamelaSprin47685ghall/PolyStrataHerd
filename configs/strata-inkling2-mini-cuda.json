@@ -17,7 +17,7 @@
   "vision": {
     "exe": "/home/kunweiz/PolyStrataHerd/build/vision-cuda-sm86/strata-vision",
     "cpu_exe": "/home/kunweiz/PolyStrataHerd/build/vision-cpu/strata-vision",
-    "mmproj": "/home/kunweiz/models/inkling2/mmproj-Inkling-2-Mini-BF16.gguf",
+    "mmproj": "/home/kunweiz/models/inkling2/mmproj-Inkling-2-Mini-Q4_K_M.gguf",
     "model": "/home/kunweiz/models/inkling2/Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf",
     "gpu": false,
     "max_tokens": 300
