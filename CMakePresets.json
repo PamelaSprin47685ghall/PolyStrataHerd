@@ -41,7 +41,7 @@
         "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/g++-15",
         "CMAKE_CUDA_ARCHITECTURES": "86",
         "CMAKE_CUDA_RUNTIME_LIBRARY": "Shared",
-        "HERD_FEATURES": "turboquant-kv,resident-trim,stable-checkpoint,yarn-rope,leapquant-v3,batch-copy-draft,grouped-moe",
+        "HERD_FEATURES": "turboquant-kv,resident-trim,stable-checkpoint,yarn-rope,leapquant-v3,batch-copy-draft,grouped-moe,dspark-q4km",
         "HERD_ATTACH_SEAMS": "ON",
         "HERD_BUILD_UPSTREAM": "ON",
         "HERD_BUILD_TESTS": "ON",

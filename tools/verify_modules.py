@@ -804,6 +804,15 @@ def check_manifest_and_dag(root: Path, report: Report) -> tuple[dict[str, Featur
     for name, mod in modules.items():
         if (mod.path, mod.name) not in owned:
             r.add(False, f"{rel(mod.path, root)}: HERD_MODULE '{name}' has no herd_declare_feature")
+    dspark = root / "features/dspark-q4km/CMakeLists.txt"
+    if dspark.is_file():
+        pins = dict(re.findall(r'"([^";]+);([a-f0-9]{64})"', read_text(dspark)))
+        required = {"src/poly/inkling2.cpp", "src/poly/inkling2.hpp", "src/poly/engine.hpp", "src/poly/runtime.hpp"}
+        r.add(set(pins) == required, "dspark-q4km must pin its upstream loader and private ABI")
+        for name in sorted(required & pins.keys()):
+            source = root / "third_party/upstream/engine" / name
+            r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == pins[name],
+                  f"dspark-q4km: upstream {name} changed; re-audit the loader and dispatch")
     graph = {name: decl.depends for name, decl in features.items()}
     for name, deps in graph.items():
         for dep in deps:
