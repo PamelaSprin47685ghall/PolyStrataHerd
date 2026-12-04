@@ -1,6 +1,5 @@
 #include "bfla_prefill.hpp"
-#include <hip/hip_runtime.h>
-#include <hip/hip_fp16.h>
+#include <herd_gpu/runtime.hpp>
 #include <cstdint>
 #include <algorithm>
 #include <cerrno>
@@ -370,7 +369,11 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
     for (int first = 0; first < blocks; first += 256) {
         const int b = first + t;
         const bool kept = b < blocks && scan[b];
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+        const uint32_t mask = __ballot_sync(__activemask(), kept);
+#else
         const uint32_t mask = uint32_t(__ballot(kept) >> ((t & (warpSize - 1)) & ~31));
+#endif
         const int rank = __popc(mask & ((1u << lane) - 1));
         if (lane == 0) wave_counts[wave] = __popc(mask);
         __syncthreads();

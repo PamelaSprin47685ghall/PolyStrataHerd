@@ -5,13 +5,13 @@ herd_declare_feature(batch-copy-draft
     OBJECTS src/seams.cpp src/decode.cpp
     PRIVATE_INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/src/poly ${HERD_UPSTREAM_ENGINE_DIR}/include
         ../leapquant-v3/include
-    LINK_PRIVATE strata_hip_runtime
+    LINK_PRIVATE $<$<BOOL:${STRATA_ENABLE_HIP}>:strata_hip_runtime> $<$<BOOL:${STRATA_ENABLE_CUDA}>:CUDA::cudart>
     HOOK_UPSTREAM_TUS src/poly/main.cpp src/poly/engine.cpp)
 
 if(HERD_FEATURE_BATCH_COPY_DRAFT_ENABLED)
-    if(NOT STRATA_ENABLE_HIP OR NOT TARGET strata-poly OR
+    if((NOT STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA) OR NOT TARGET strata-poly OR
        NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
-        message(FATAL_ERROR "batch-copy-draft requires the pinned GCC x86-64 HIP strata-poly image")
+        message(FATAL_ERROR "batch-copy-draft requires the pinned GCC x86-64 HIP or CUDA strata-poly image")
     endif()
     # BGEN's scheduler has no public slot-facing ABI. Keep that bridge tied to
     # the audited closure layout and Engine::step/alloc contracts.

@@ -1,8 +1,43 @@
 #include "grouped.hpp"
 
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#define GGML_COMMON_DECL_CUDA
+using hipError_t = cudaError_t;
+using hipStream_t = cudaStream_t;
+#define hipSuccess cudaSuccess
+#define hipGetErrorString cudaGetErrorString
+#define hipMalloc cudaMalloc
+#define hipFree cudaFree
+#define hipMemcpy cudaMemcpy
+#define hipMemcpyHostToDevice cudaMemcpyHostToDevice
+#define hipMemcpyDeviceToHost cudaMemcpyDeviceToHost
+#define hipStreamSynchronize cudaStreamSynchronize
+#define hipStreamCreate cudaStreamCreate
+#define hipStreamDestroy cudaStreamDestroy
+#define hipGetDeviceCount cudaGetDeviceCount
+#define hipDeviceSynchronize cudaDeviceSynchronize
+#define hipGraph_t cudaGraph_t
+#define hipGraphExec_t cudaGraphExec_t
+#define hipStreamCaptureModeThreadLocal cudaStreamCaptureModeThreadLocal
+#define hipStreamBeginCapture cudaStreamBeginCapture
+#define hipStreamEndCapture cudaStreamEndCapture
+#define hipGraphInstantiate cudaGraphInstantiate
+#define hipMemsetAsync cudaMemsetAsync
+#define hipGraphLaunch cudaGraphLaunch
+#define hipGraphExecDestroy cudaGraphExecDestroy
+#define hipGraphDestroy cudaGraphDestroy
+#define hipErrorNoDevice cudaErrorNoDevice
+#define hipDeviceProp_t cudaDeviceProp
+#define hipGetDeviceProperties cudaGetDeviceProperties
+#define hipStreamNonBlocking cudaStreamNonBlocking
+#define hipStreamCreateWithFlags cudaStreamCreateWithFlags
+#else
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #define GGML_COMMON_DECL_HIP
+#endif
 #include <strata/quant/strata-quant-common.h>
 
 #include <algorithm>
@@ -109,7 +144,7 @@ void capture(hipStream_t stream, const Device<float>& y, const std::vector<float
 template<typename W>
 void routed(int type, int k, int n, int x_every, const Device<block_q8_1>& x,
             std::mt19937& rng, hipStream_t stream) {
-    const int value_block = type == 8 ? 32 : 256, sy = n + 3;
+    const int value_block = type == 8 ? 32 : type == 42 ? 64 : 256, sy = n + 3;
     const size_t matrix = size_t(n) * (k / value_block), offset = 2;
     // Prefixes contain exactly 50/64 and 75/104 unique assignments. Include
     // a persistent hot expert to exercise singleton, pair and >2 tiles.
@@ -229,7 +264,11 @@ int main(int argc, char** argv) {
     if (devices == 0) return 77;
     hipDeviceProp_t prop;
     ck(hipGetDeviceProperties(&prop, 0));
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    if (prop.major != 8 || prop.minor != 6) return 77;
+#else
     if (std::strncmp(prop.gcnArchName, "gfx1030", 7) != 0) return 77;
+#endif
     hipStream_t stream;
     ck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     std::mt19937 rng(37);
@@ -239,6 +278,23 @@ int main(int argc, char** argv) {
     raw.put(host.data(), host.size());
     Device<block_q8_1> x(host.size() / 32);
     ref::native_quantize_q8_1(raw.p, x.p, int(host.size()), 1, stream);
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    // GGUF IQ2_XXS, IQ1_S and Q2_0 must never enter a grouped weight decoder.
+    for (int type : {16, 19, 42})
+        require(!gm::routed_supported(type, 1024), "unsupported quant must fall back", type);
+    if (head) return 77;
+    dense(512, 64, 67, x, rng, stream);
+    for (const int k : {512, 1024}) {
+        routed<block_iq3_xxs>(18, k, 64, top, x, rng, stream);
+        routed<block_iq3_s>(21, k, 64, top, x, rng, stream);
+        routed<block_q2_K>(10, k, 64, top, x, rng, stream);
+        routed<block_iq2_s>(22, k, 64, top, x, rng, stream);
+        routed<block_iq2_xs>(17, k, 64, top, x, rng, stream);
+        routed<block_iq2_xxs>(16, k, 64, top, x, rng, stream);
+        routed<block_iq1_s>(19, k, 64, top, x, rng, stream);
+        routed<block_q2_0>(42, k, 64, top, x, rng, stream);
+    }
+#else
     if (head) {
         dense(2048, 248320, 0, x, rng, stream);
     } else {
@@ -260,5 +316,6 @@ int main(int argc, char** argv) {
         }
         routed<block_iq3_xxs>(18, 2048, 1024, top, x, rng, stream);
     }
+#endif
     ck(hipStreamDestroy(stream));
 }

@@ -14,13 +14,16 @@
 # seam sections with only their null anchors, and behaves exactly like the
 # official engine: zero patches, zero behavioural difference.
 cmake_minimum_required(VERSION 3.25)
-if(NOT HERD_CANONICAL_SAGE OR NOT CMAKE_BINARY_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/build/wip-sage")
-    message(FATAL_ERROR "Use the single root configuration: cmake --preset wip-sage")
+if(NOT HERD_CANONICAL_SAGE AND NOT HERD_CUDA_BUILD)
+    message(FATAL_ERROR "Use cmake --preset wip-sage or cmake --preset cuda-sm86")
+endif()
+if(HERD_CANONICAL_SAGE AND NOT CMAKE_BINARY_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/build/wip-sage")
+    message(FATAL_ERROR "Use the wip-sage build directory")
 endif()
 project(polystrata-herd VERSION 0.1.0 LANGUAGES C CXX)
 
 set(_herd_sage_features "turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,dflash2-experiment,kv-p1-trace,leapquant-v3,batch-copy-draft,grouped-moe")
-if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1030"
+if(HERD_CANONICAL_SAGE AND (NOT CMAKE_BUILD_TYPE STREQUAL "Release" OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1030"
    OR NOT CMAKE_GENERATOR STREQUAL "Ninja"
    OR NOT CMAKE_C_COMPILER STREQUAL "/usr/bin/gcc" OR NOT CMAKE_CXX_COMPILER STREQUAL "/usr/bin/g++"
    OR NOT CMAKE_HIP_COMPILER STREQUAL "/opt/rocm/core-10.2/lib/llvm/bin/clang++"
@@ -28,7 +31,7 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" OR NOT CMAKE_HIP_ARCHITECTURES STREQU
    OR NOT HERD_ATTACH_SEAMS OR NOT HERD_BUILD_UPSTREAM OR NOT HERD_BUILD_TESTS OR NOT BUILD_TESTING
    OR NOT HERD_BUILD_DFLASH2
    OR NOT STRATA_BUILD_POLY OR STRATA_BUILD_TESTS
-   OR NOT HERD_SAW_ENABLE_HIP OR NOT HERD_LEAPQUANT_HIP_REFERENCE)
+   OR NOT HERD_SAW_ENABLE_HIP OR NOT HERD_LEAPQUANT_HIP_REFERENCE))
     message(FATAL_ERROR "The wip-sage preset's toolchain, feature graph and tests are one configuration")
 endif()
 unset(_herd_sage_features)
@@ -87,7 +90,7 @@ FetchContent_MakeAvailable(dobby)
 if(HERD_BUILD_UPSTREAM)
     # The engine defaults HIP to gfx1100 when no architecture is given, which
     # would build code the card cannot run. This machine is gfx1030.
-    if(NOT CMAKE_HIP_ARCHITECTURES)
+    if(STRATA_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES gfx1030 CACHE STRING "HIP GPU architectures" FORCE)
     endif()
     # ROCm installs its package configs under <prefix>/lib/cmake/<pkg>. The
@@ -121,6 +124,11 @@ if(HERD_BUILD_UPSTREAM)
     set(STRATA_BUILD_POLY   ON  CACHE BOOL "Build strata-poly" )
     set(STRATA_BUILD_TESTS  OFF CACHE BOOL "Build the upstream test suite")
     add_subdirectory("${HERD_UPSTREAM_ENGINE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/upstream")
+    # CUDA pinned-memory NUMA placement calls the CPU expert layout; upstream's
+    # standalone load utility otherwise omits that static library at link time.
+    if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND TARGET strata_core AND TARGET strata_kernels_cpu)
+        target_link_libraries(strata_core PUBLIC strata_kernels_cpu)
+    endif()
 endif()
 
 # Layer 2. Each feature declares its own sources and hook TUs. Hook flags are

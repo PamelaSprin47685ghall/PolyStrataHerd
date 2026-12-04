@@ -382,6 +382,11 @@ namespace {
 
 const char* const kNoRequires[] = {nullptr};
 
+[[noreturn]] std::size_t inkling_recurrent_reject(const void*) {
+    std::fprintf(stderr, "leapquant-v3: HERD_LEAP is incompatible with Inkling2: shortconv is not GDN state\n");
+    std::abort();
+}
+
 int register_seams() {
     if (!leap_cfg().enabled) {
         std::fprintf(stderr,
@@ -395,6 +400,7 @@ int register_seams() {
         void** origin;
     };
     static void* rec_orig = nullptr;
+    static void* inkling_orig = nullptr;
     const Entry entries[] = {
         {"leapquant-v3.recurrent_floats", "_ZNK6strata4poly6Qwen3516recurrent_floatsEv",
          herd::raw(&recurrent_floats_leap), &rec_orig},
@@ -404,6 +410,8 @@ int register_seams() {
          herd::raw(&gdn_block_pass_leap), reinterpret_cast<void**>(&gdn_block_pass_orig)},
         {"leapquant-v3.save_layer", "_ZN6strata4poly6Qwen3510save_layerEilPh", herd::raw(&save_layer_leap),
          reinterpret_cast<void**>(&save_layer_orig)},
+        {"leapquant-v3.inkling2_reject", "_ZNK6strata4poly8Inkling216recurrent_floatsEv",
+         herd::raw(&inkling_recurrent_reject), &inkling_orig},
     };
     int count = 0;
     for (const Entry& en : entries) {

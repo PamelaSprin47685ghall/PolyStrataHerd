@@ -818,7 +818,7 @@ void test_query_aware_eb_low_norm_needle(herd::turbo3::KvCodec codec, const char
     }
     DevBuf<float> d_obs(obs_host.size());
     upload(d_obs.p, obs_host.data(), obs_host.size() * sizeof(float));
-    rotate_query_for_codec(d_obs.p, kObs * kHeads, codec);
+    rotate_query_for_codec(d_obs.p, kObs, codec);
 
     // Static-energy ablation: same config but no observation queries.
     herd::hachi::LayerState st_static;

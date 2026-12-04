@@ -62,7 +62,8 @@ namespace {
 constexpr int kMaxSeams   = 64;
 constexpr int kMaxModules = 32;
 
-herd::Seam g_seams[kMaxSeams];
+// The priority-102 installer writes these entries before ordinary initializers.
+constinit herd::Seam g_seams[kMaxSeams]{};
 // Published, not merely shared: see add_for(). The table is filled from a
 // constructor, but find() is called from working threads and from static
 // destructors, so the counter is the hand-off between those lifetimes.
@@ -130,7 +131,7 @@ struct RuntimeModule {
 // Protected by g_registry_lock. Callers must NOT hold g_registry_lock across
 // module callbacks (preflight / register_seams / on_loaded) or DobbyHook,
 // because register_seams invokes herd::add_for() which acquires it.
-RuntimeModule g_modules[kMaxModules];
+constinit RuntimeModule g_modules[kMaxModules]{};
 int           g_module_count = 0;
 bool          g_modules_discovered = false;
 
@@ -421,6 +422,20 @@ int install_with_spec(const char * spec) {
     }
     const SelectionResult selected = resolve_module_selection(graph, spec);
     if (!selected.ok) {
+#ifdef HERD_UNAVAILABLE_CUDA_MODULES
+        const std::string prefix = "unknown module '";
+        if (selected.error.compare(0, prefix.size(), prefix) == 0) {
+            const auto end = selected.error.find('\'', prefix.size());
+            const std::string name = selected.error.substr(prefix.size(), end - prefix.size());
+            const std::string unavailable = "," HERD_UNAVAILABLE_CUDA_MODULES ",";
+            if (unavailable.find("," + name + ",") != std::string::npos) {
+                std::fprintf(stderr, "%s module '%s' is unavailable on CUDA: HIP-only; CUDA port required\n",
+                             kLog, name.c_str());
+                std::fflush(stderr);
+                std::abort();
+            }
+        }
+#endif
         std::fprintf(stderr, "%s module selection failed: %s\n", kLog, selected.error.c_str());
         std::fflush(stderr);
         std::abort();

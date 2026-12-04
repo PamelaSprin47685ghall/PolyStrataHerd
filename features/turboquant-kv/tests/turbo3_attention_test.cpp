@@ -1,7 +1,7 @@
 #include "../include/attention_gpu.hpp"
 #include "turbo3_reference.hpp"
 
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -243,7 +243,11 @@ int main() {
     int device=0; hipDeviceProp_t prop{};
     hip_check(hipGetDevice(&device),"hipGetDevice");
     hip_check(hipGetDeviceProperties(&prop,device),"hipGetDeviceProperties");
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    require(prop.major == 8 && prop.minor == 6, "requires sm_86");
+#else
     require(std::string(prop.gcnArchName).find("gfx1030")==0,"requires gfx1030");
+#endif
     run_case(4,2,3,2,8,false,false,false,false); // causal GQA
     run_case(4,2,3,2,8,true,false,false,false);  // whole sequence
     run_case(4,2,4,4,6,false,true,false,false); // device position and clamp

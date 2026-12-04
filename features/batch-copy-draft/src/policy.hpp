@@ -75,6 +75,14 @@ constexpr int draft_row_capacity(int batch, int rows, int step_rows, int gpu_row
     return std::min({multi ? std::min(16, batch + 8) : 2 * batch, rows, step_rows, gpu_rows});
 }
 
+// Native speculative models and SVE1's negative image row IDs cannot enter
+// the copy verifier, which only owns text tokens and its own scratch state.
+constexpr bool compatible_model(bool native_draft_model) { return !native_draft_model; }
+inline bool text_only(const int32_t* ids, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) if (ids[i] < 0) return false;
+    return true;
+}
+
 inline int width(int lookup, int window) { return std::clamp(std::min(lookup, window - 1), 0, max_drafts); }
 
 // Distribute each available row to the least advanced slot, counting already

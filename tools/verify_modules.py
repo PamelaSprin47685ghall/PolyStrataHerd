@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -45,6 +46,7 @@ CHECK_NAMES = [
     "cpp_diamond_fixture_parity",
     "batch_copy_draft_abi_pin",
     "grouped_moe_abi_pin",
+    "build_backend_contract",
 ]
 
 CMAKE_BLOCKS = {
@@ -56,7 +58,7 @@ CMAKE_BLOCKS = {
 }
 
 CMAKE_KEYWORDS = {
-    "OPTION", "DEFAULT", "SUMMARY", "DEPENDS", "OBJECTS", "API_SOURCES",
+    "OPTION", "DEFAULT", "SUMMARY", "DEPENDS", "OBJECTS", "API_SOURCES", "HIP_SOURCES", "CUDA_SOURCES",
     "PUBLIC_INCLUDE_DIRS", "PRIVATE_INCLUDE_DIRS", "LINK_PUBLIC", "LINK_PRIVATE",
     "API_LINK_PUBLIC", "API_LINK_PRIVATE", "COMPILE_DEFINITIONS", "HOOK_UPSTREAM_TUS",
 }
@@ -438,7 +440,7 @@ def parse_module_decls(root: Path) -> dict[str, ModuleDecl]:
     # or directly in the feature directory (kv-runtime/p1-trace/trace.cpp).
     # Test files define throwaway probe descriptors, so they are excluded.
     for cpp in sorted((root / "features").rglob("*.cpp")):
-        if "tests" in cpp.relative_to(root / "features").parts:
+        if "tests" in cpp.relative_to(root / "features").parts or cpp.parent == root / "features/core/probes":
             continue
         # Descriptor names are string literals: keep them. Comments are removed,
         # but blanking strings would parse every name as the empty string.
@@ -1771,20 +1773,20 @@ def check_grouped_moe_abi_pin(root: Path, report: Report) -> None:
         r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == pins[name],
               f"grouped-moe: upstream {name} changed; re-audit the dispatch and reduction order")
 
-    # K-055's approved feature sources, separate from the upstream ABI pins.
+    # Reviewed K-055 feature sources with the CUDA overlay, separate from the upstream ABI pins.
     feature_pins = {
-        "CMakeLists.txt": "918134b00a1d665e7b5cf2db59731c24d04cd9349d14f8a84422465bb4a74a11",
+        "CMakeLists.txt": "62c382202760a21a1de18a283e5617c35d7b3982b645d6daf4d4bfca7d44d88b",
         "src/decode.hip": "fe5270d313e8b1eb82c63a8f3b55e2fa56b640da499fd9a4df00fa50216579ea",
         "src/decode.hpp": "20a7e52ed7fedb83db1a5547a32ca35abb5ddc91dfad32fec050808c023c6c3f",
-        "src/grouped.hip": "c898c40d42b9162a21c77bfe6aa4fad5a924dacc0b603af88747f2e826b82d83",
+        "src/grouped.hip": "c5f4fde7d0cdb83410f865a9b6ad2350ec3e526897fed622965574b18819dcd0",
         "src/grouped.hpp": "3d31a05ee2aff7380853b84c792e8f5f0461992700feeba8e4f408563cac72fd",
         "src/hook_pad.hpp": "4430e0714e0aa0c4f48359fa8cd6617a16e87d43cf1443179a62889e39d520b7",
         "src/prefill.hip": "3bd4fdf7104e7d2823eef4369ed166a2600051b1910b201498a5c23e75cb8a8a",
         "src/prefill.hpp": "c02b854fe5d02f153757e4787346dc2be35e398a40be4f16af2941536a306d16",
-        "src/seams.cpp": "f79b1b006ad8e98f5b26c2f56e6459cada1768c5842838c79c07352676fe23d0",
+        "src/seams.cpp": "9ae101123e325a6404cd90020a7b5a97ea3267b198691df224a964fa85d8fb2e",
         "tests/decode.hip": "72a94c68279ee10b58ae7d65ccc00a0f9593800feeb5ad32262371aeb1ae09c6",
         "tests/lin_pair.cpp": "2654a2058f388009961c5628316ac3998222f723c88a24738929656b65631990",
-        "tests/parity.hip": "959e8042c063a8fd1657329a67c23905a16969489d25c9db740456dfda8378ab",
+        "tests/parity.hip": "4074f949ea8b2e92a726cc9d86af27f8d6f1180be6b8ce05fa8e8fd8b40fe18b",
         "tests/prefill.hip": "592a611ca04aba619d4d0d04bce0184166502de19d03b9100256172b64a96267",
     }
     for name, expected in feature_pins.items():
@@ -1797,6 +1799,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent,
                         help="repository root (default: parent of tools/)")
+    parser.add_argument("--expected-cuda-arch", default="86",
+                        help="expected CUDA architecture when checking a CUDA build (default: 86)")
+    parser.add_argument("--build-dir", type=Path, help="configured build directory to verify")
     parser.add_argument("--allow-legacy-patches", action="store_true",
                         help="allow patches/ to exist during the migration")
     args = parser.parse_args()
@@ -1823,6 +1828,39 @@ def main() -> int:
     check_cpp_diamond_fixture(root, report)
     check_batch_copy_draft_abi_pin(root, report)
     check_grouped_moe_abi_pin(root, report)
+    if args.build_dir:
+        cache = args.build_dir / "CMakeCache.txt"
+        result = report.result("build_backend_contract")
+        if not cache.is_file():
+            result.add(False, f"missing CMake cache: {cache}")
+        else:
+            entries = dict(re.findall(r"^([^/#:=]+):[^=]+=(.*)$", read_text(cache), re.M))
+            if entries.get("STRATA_ENABLE_CUDA") == "ON":
+                result.add(entries.get("STRATA_ENABLE_HIP") == "OFF", "CUDA and HIP must not both be enabled")
+                result.add(entries.get("CMAKE_CUDA_ARCHITECTURES") == args.expected_cuda_arch,
+                           f"CUDA architecture must be {args.expected_cuda_arch}, got {entries.get('CMAKE_CUDA_ARCHITECTURES', '(missing)')}")
+                commands = args.build_dir / "compile_commands.json"
+                if commands.is_file():
+                    wanted = {"src/kernels/cuda/native_mmvq.cu": "grouped-moe",
+                              "src/poly/inkling2.cu": "turboquant-kv"}
+                    enabled = set(entries.get("HERD_FEATURES", "").split(","))
+                    padded = set()
+                    for command in json.loads(read_text(commands)):
+                        source = command.get("file", "")
+                        tokens = command.get("arguments") or shlex.split(command.get("command", ""))
+                        if any(t.startswith("-Xcompiler=") and
+                               "-fpatchable-function-entry=16" in t.split("=", 1)[1].split(",") for t in tokens):
+                            padded.update(tu for tu in wanted if source.endswith("/" + tu))
+                        if "/features/" in source and source.endswith(".hip"):
+                            cuda_compile = (any(Path(arg).name == "nvcc" for arg in tokens) and
+                                            any(tokens[i:i + 2] == ["-x", "cu"] for i in range(len(tokens) - 1)))
+                            result.add(cuda_compile,
+                                       f"HIP feature source not compiled as CUDA: {source}")
+                    for tu, feature in wanted.items():
+                        if feature in enabled:
+                            result.add(tu in padded, f"{feature}: missing CUDA host patch flag for {tu}")
+                else:
+                    result.add(False, f"missing compile database: {commands}")
     return report.emit()
 
 

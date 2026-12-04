@@ -15,7 +15,7 @@
 #include "bfla_prefill.hpp"
 #include "hip_prefill_gemm.cuh"
 
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
 
 #include <cstdint>
 #include <type_traits>
@@ -78,6 +78,12 @@ __global__ void gather_saw4_half(const uint8_t* codes, const uint16_t* scales,
     const size_t src = size_t(key) * kv_heads + head % kv_heads;
     const auto word = reinterpret_cast<const uint32_t*>(codes)[src * 32 + lane];
     const float scale = __half2float(__ushort_as_half(scales[src * 2 + (lane >> 4)]));
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    const int dst = HeadMajor ? ((head % kv_heads) * n + row) * 32 + lane : i;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        out[dst * 8 + j] = __float2half(float(decode_s4_nibble(word >> (j * 4))) * scale);
+#else
     using Half2 = _Float16 __attribute__((ext_vector_type(2)));
     using Half8 = _Float16 __attribute__((ext_vector_type(8)));
     Half8 result;
@@ -93,6 +99,7 @@ __global__ void gather_saw4_half(const uint8_t* codes, const uint16_t* scales,
     // dimension for both QK and PV. The mapped legacy path stays row-major.
     const int dst = HeadMajor ? ((head % kv_heads) * n + row) * 32 + lane : i;
     reinterpret_cast<Half8*>(out)[dst] = result;
+#endif
 }
 
 template<bool HeadMajor = false>

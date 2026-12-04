@@ -1,5 +1,9 @@
 #include "leapquant/gpu.hpp"
+#if defined(LEAPQUANT_CUDA)
+#include "cuda_compat.hpp"
+#else
 #include <hip/hip_runtime.h>
+#endif
 #include <cmath>
 
 namespace herd::leapquant::gpu {

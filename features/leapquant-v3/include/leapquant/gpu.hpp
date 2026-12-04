@@ -1,9 +1,20 @@
 #pragma once
 #include <cstdint>
+#if defined(LEAPQUANT_CUDA)
+#include <cuda_runtime_api.h>
+#else
 #include <hip/hip_runtime_api.h>
+#endif
 
 namespace herd::leapquant::gpu {
-// Reference HIP view of a single scalar-decay head. All pointers are to
+#if defined(LEAPQUANT_CUDA)
+using Error = cudaError_t;
+using Stream = cudaStream_t;
+#else
+using Error = hipError_t;
+using Stream = hipStream_t;
+#endif
+// Reference GPU view of a single scalar-decay head. All pointers are to
 // immutable device buffers except the separate output. Buffers must not alias
 // each other or output, and remain alive until the supplied stream completes.
 // Use checked host packing and finite FP32 input; kernels do not validate
@@ -25,6 +36,6 @@ struct View {
 };
 // Both calls are asynchronous and return launch status, not execution status.
 // Output and input query sizes must be cols and rows respectively.
-hipError_t readout(View, const float* query, float* out, hipStream_t);
-hipError_t materialize(View, float* state, hipStream_t);
+Error readout(View, const float* query, float* out, Stream);
+Error materialize(View, float* state, Stream);
 }  // namespace herd::leapquant::gpu

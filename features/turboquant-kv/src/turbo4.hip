@@ -1,7 +1,6 @@
 #include "turbo4_gpu.hpp"
 
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -80,10 +79,10 @@ __device__ void hadamard(float* v, int lane) {
 // with memcmp, so reordering the sum would change the FP16 scale in the last bit
 // on rounding ties.
 __device__ void encode_block(const float* src, Block* dst, int lane) {
-    __shared__ float v[128];
+    __shared__ __align__(16) float v[128];
     __shared__ float norm;
     __shared__ uint8_t indices[128];
-    __shared__ float yq[128];
+    __shared__ __align__(16) float yq[128];
     v[lane] = src[lane];
     __syncthreads();
     if (lane == 0) {
@@ -137,7 +136,7 @@ __global__ void encode(const float* input, Block* cache, int width, int64_t pos,
     if (row >= rows) return;
     const int group = item % groups;
     const int64_t target = (at ? *at : pos) + row;
-    if (target < 0) __builtin_trap();
+    if (target < 0) HERD_GPU_TRAP();
     encode_block(input + row * width + group * 128,
                  cache + target * groups + group, lane);
 }
@@ -151,7 +150,7 @@ __global__ void encode_rows(const float* input, Turbo4RowCaches caches, int widt
     if (row >= rows) return;
     const int group = item % groups;
     const int64_t target = at[2 * row];
-    if (target < 0) __builtin_trap();
+    if (target < 0) HERD_GPU_TRAP();
     encode_block(input + row * width + group * 128,
                  static_cast<Block*>(caches.blocks[row]) + target * groups + group, lane);
 }
@@ -168,7 +167,7 @@ __global__ void analysis(float* x, int width, int rows) {
     if (row >= rows) return;
     const int group = item % groups;
     float* p = x + row * width + group * 128;
-    __shared__ float v[128];
+    __shared__ __align__(16) float v[128];
     v[lane] = p[lane] * s1[lane];
     __syncthreads();
     hadamard(v, lane);
@@ -185,7 +184,7 @@ __global__ void decode(const Block* cache, float* output, int width, int64_t fir
     const int group = item % groups;
     const Block* src = cache + (first + row) * groups + group;
     const int idx = (src->qs[lane / 2] >> (4 * (lane % 2))) & 15;
-    __shared__ float v[128];
+    __shared__ __align__(16) float v[128];
     v[lane] = centroids[idx] * __half2float(src->norm) * s2[lane];
     __syncthreads();
     hadamard(v, lane);

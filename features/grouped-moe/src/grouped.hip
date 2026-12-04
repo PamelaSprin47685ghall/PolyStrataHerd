@@ -1,11 +1,21 @@
 #include "grouped.hpp"
 #include "decode.hpp"
 
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#define GGML_COMMON_DECL_CUDA
+#define GGML_COMMON_IMPL_CUDA
+using hipStream_t = cudaStream_t;
+#define hipGetLastError cudaGetLastError
+#define hipSuccess cudaSuccess
+#define hipGetErrorString cudaGetErrorString
+#else
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
-
 #define GGML_COMMON_DECL_HIP
 #define GGML_COMMON_IMPL_HIP
+#endif
 #include <strata/quant/strata-quant-common.h>
 #include "s26_tsum.cuh"
 
@@ -24,18 +34,31 @@ void check_launch(const char* operation) {
 }
 
 __device__ __forceinline__ int dot4(int q, int x, int acc) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    return __dp4a(q, x, acc);
+#else
     return __builtin_amdgcn_sdot4(q, x, acc, false);
+#endif
 }
 
 __device__ __forceinline__ int dot4(int q, int x) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    return dot4(q, x, 0);
+#else
     int sum;
     asm("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(sum) : "v"(q), "v"(x));
     return sum;
+#endif
 }
 
 __device__ __forceinline__ unsigned word2(const void* ptr, int i) {
+#if defined(__CUDA_ARCH__)
+    const auto* halves = static_cast<const uint16_t*>(ptr) + 2 * i;
+    return unsigned(halves[0]) | (unsigned(halves[1]) << 16);
+#else
     using UnalignedWord = unsigned __attribute__((aligned(2)));
     return static_cast<const UnalignedWord*>(ptr)[i];
+#endif
 }
 
 __device__ __forceinline__ int word4(const void* ptr, int i) {
@@ -73,7 +96,11 @@ __global__ void group_assignments(const int32_t* ids, int count, Groups* groups)
     unsigned inclusive = value;
 #pragma unroll
     for (int step = 1; step < lanes; step *= 2) {
+#if defined(__CUDA_ARCH__)
+        const unsigned prev = __shfl_up_sync(0xffffffffu, inclusive, step, lanes);
+#else
         const unsigned prev = __shfl_up(inclusive, step, lanes);
+#endif
         if (lane >= step) inclusive += prev;
     }
     if (lane == lanes - 1) totals[wave] = inclusive;
@@ -233,7 +260,7 @@ template<> struct Weight<8> {
     template<bool Fast = false>
     __device__ float apply(int x0, int x1, float dx) const {
         if constexpr (Fast) return (d * dx) * float(dot4(q1, x1, dot4(q0, x0)));
-        else return (d * dx) * float(dot4(q1, x1, __builtin_amdgcn_sdot4(q0, x0, 0, false)));
+        else return (d * dx) * float(dot4(q1, x1, dot4(q0, x0, 0)));
     }
     __device__ float apply(const block_q8_1* x, int part) const {
         return apply<true>(word4(x->qs, 2 * part), word4(x->qs, 2 * part + 1), __low2float(x->ds));

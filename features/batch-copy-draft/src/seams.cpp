@@ -170,7 +170,8 @@ struct Slot {
 
 bool eligible(const Engine& e) {
     return dynamic_cast<const Qwen35*>(&e) && e.opt_.batch > 0 && e.opt_.window > 1 && e.opt_.draft &&
-        !e.draft_ && !e.block_guess_ && !e.split_ && e.opt_.kv_resident == 0 && !e.opt_.dump;
+        herd::batch_copy::compatible_model(!e.opt_.draft_model.empty()) && !e.draft_ && !e.block_guess_ && !e.split_ &&
+        e.opt_.kv_resident == 0 && !e.opt_.dump;
 }
 
 void allocate(Engine* e) {
@@ -239,7 +240,13 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
         return original_generate(self, ids, pictures, pad, turn, max_new, sampling, stop,
                                  on_token, on_progress, cb, prefill);
     };
-    if (!serving || serving->session != self || !between) return run(between);
+    if (!serving || serving->session != self) return run(between);
+    // take_pictures replaces image rows with negative cache IDs. The custom
+    // co-read path below cannot replay image embeddings, so reject before it
+    // mutates pending reads or sequence state.
+    if (!herd::batch_copy::text_only(ids.data(), ids.size()))
+        throw std::runtime_error("batch-copy-draft: SVE1 image prompts are incompatible with batch copy");
+    if (!between) return run(between);
     auto* session_bytes = static_cast<std::byte*>(self);
     const auto& co = *reinterpret_cast<const std::vector<Engine::CoRead>*>(session_bytes + co_read_offset);
     if (co.empty()) return run(between);
@@ -375,6 +382,10 @@ bool writing(const void* closure) {
 bool parse_gen(const std::string& line, long long& max_new, SamplingLayout& sampling, int32_t& pad,
                int64_t& turn, std::string& file, Tokens& ids, bool& prefill) {
     const bool parsed = original_parse_gen(line, max_new, sampling, pad, turn, file, ids, prefill);
+    if (serving && parsed && !file.empty()) {
+        std::fprintf(stderr, "[herd] batch-copy-draft: SVE1 image prompts are incompatible with batch copy\n");
+        return false;
+    }
     if (!serving || serving->admission < 0 || !parsed || max_new != 1 || prefill || turn != -1 || !file.empty())
         return parsed;
     auto& run = *serving;

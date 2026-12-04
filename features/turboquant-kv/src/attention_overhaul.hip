@@ -14,8 +14,7 @@
 #include "bfla_prefill.hpp"
 #include "turbo3_gpu.hpp"
 
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
 
 // After the HIP headers: the header-only GEMM spells __half and the launch macros.
 #include "gemm_saw4.cuh"
@@ -23,6 +22,12 @@
 #include "gemm_turbo4.cuh"
 #include "saw4_gpu.hpp"
 #include "turbo4_gpu.hpp"
+
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+// nvcc defers #pragma unroll's argument until after preprocessing.
+#undef KUNROLL
+constexpr int KUNROLL = 2;
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -257,7 +262,7 @@ __global__ void ov_softmax_block_f32(float* weight, int n_keys, int ld,
     int64_t lo, end;
     ov_rows(pos, tok, window, last, &lo, &end);
     const int j0 = rows ? ov_key_bound(rows, n_keys, lo) : (lo > row0 ? int(lo - row0) : 0);
-    int j1 = rows ? ov_key_bound(rows, n_keys, end + 1) : int(min<int64_t>(n_keys, end - row0 + 1));
+    int j1 = rows ? ov_key_bound(rows, n_keys, end + 1) : int(end - row0 + 1 < n_keys ? end - row0 + 1 : n_keys);
     if (group_blocks) {
         // A shared sorted support has a single causal cutoff. Earlier key
         // chunks can skip the search entirely if their last row is visible.
@@ -1036,10 +1041,15 @@ __global__ void __launch_bounds__(256, 2) ov_saw_split(
     float scale, int splits, int stride) {
     constexpr int Q = Tokens * 8, Groups = Q / 4, Tile = 256 / Groups;
     constexpr int Shares = 4 / Tokens;
-    alignas(16) __shared__ float q[256][Q];
+    union SharedQueryReduce {
+        float query[256][Q];
+        float reduce[(Shares - 1) * Q * 256 + 1];
+    };
+    alignas(16) __shared__ SharedQueryReduce shared;
+    auto& q = shared.query;
+    auto& reduce = shared.reduce;
     __shared__ uint32_t codes[Tile][33];
     __shared__ float scales[Tile][2], scores[Q][Tile + 1], weights[Tile][Q], shrink[Q];
-    __shared__ float reduce[(Shares - 1) * Q * 256 + 1];
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     const int kh = blockIdx.x, split = blockIdx.y, head0 = kh * 8;
     const int64_t p = at ? *at : pos;

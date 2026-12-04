@@ -1,6 +1,10 @@
 #include "vmm_kv_plane.hpp"
 
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#include "vmm_cuda_compat.hpp"
+#else
 #include <hip/hip_runtime.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -97,7 +101,7 @@ struct DeviceGuard {
 // synchronize queued page-table updates and flush the GPU TLB before any kernel
 // accesses the newly mapped pages.
 void vmm_settle(int device) noexcept {
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !(defined(__CUDACC__) && !defined(__HIPCC__))
     static const bool settle_off = []() noexcept {
         const char* v = std::getenv("STRATA_VMM_SETTLE");
         return v != nullptr && v[0] == '0';
@@ -164,7 +168,7 @@ void unmap_for_cleanup(void* ptr, std::size_t bytes) noexcept {
 void release_punched_backing(void* va, std::size_t reserved, std::size_t chunk,
                              int device, std::vector<std::uint64_t>& handles, bool defer_settle = false,
                              std::size_t hole_begin = 0, std::size_t hole_end = 0) {
-#if defined(__linux__)
+#if defined(__linux__) && !(defined(__CUDACC__) && !defined(__HIPCC__))
     const auto must = [](hipError_t err, const char* op) {
         if (err == hipSuccess) return;
         std::fprintf(stderr, "VmmKvPlane: %s during VA recycle: %s\n", op, hipGetErrorString(err));
@@ -216,6 +220,9 @@ void release_punched_backing(void* va, std::size_t reserved, std::size_t chunk,
 }  // namespace
 
 bool query_vmm_support(int device, std::size_t* out_min_granularity) noexcept {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    if (cuInit(0) != CUDA_SUCCESS) return false;
+#endif
     int supported = 0;
     if (hipDeviceGetAttribute(&supported, hipDeviceAttributeVirtualMemoryManagementSupported, device) != hipSuccess ||
         supported == 0) {
@@ -317,7 +324,14 @@ VmmKvPlane& VmmKvPlane::operator=(VmmKvPlane&& other) noexcept {
     return *this;
 }
 
-bool VmmKvPlane::reserve(std::size_t max_rows, std::size_t row_bytes, int device) {
+bool VmmKvPlane::reserve(std::size_t max_rows, std::size_t row_bytes, int device, void* stream) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    cudaStreamCaptureStatus capture;
+    if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) return false;
+#else
+    (void)stream;
+#endif
     release();
     if (max_rows == 0 || row_bytes == 0 || device < 0) return false;
 
@@ -361,6 +375,11 @@ bool VmmKvPlane::reserve(std::size_t max_rows, std::size_t row_bytes, int device
 
 bool VmmKvPlane::map_chunks(const std::vector<Mapping>& missing, void* stream) {
     if (missing.empty()) return true;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    cudaStreamCaptureStatus capture;
+    if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) return false;
+#endif
     const int device = missing.front().plane->device_;
     DeviceGuard guard(device);
     const hipMemAllocationProp prop = make_device_prop(device);
@@ -431,6 +450,11 @@ bool VmmKvPlane::ensure_mapped(std::size_t first_row, std::size_t end_row, void*
 
 bool VmmKvPlane::ensure_mapped(VmmKvPlane* const* planes, std::size_t count,
                                std::size_t first_row, std::size_t end_row, void* stream) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    cudaStreamCaptureStatus capture;
+    if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) return false;
+#endif
     if (end_row <= first_row || count == 0) return true;
     std::vector<Mapping> missing;
     for (std::size_t i = 0; i < count; ++i) {
@@ -489,6 +513,11 @@ std::size_t VmmKvPlane::missing_bytes(std::size_t first_row, std::size_t end_row
 
 std::size_t VmmKvPlane::punch_hole(std::size_t first_row, std::size_t end_row, void* stream,
                                    bool already_synced, bool defer_settle) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    cudaStreamCaptureStatus capture;
+    if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) return 0;
+#endif
     std::size_t c_begin, c_end;
     punch_indices(first_row, end_row, c_begin, c_end);
     if (c_begin >= c_end) return 0;
@@ -511,7 +540,7 @@ std::size_t VmmKvPlane::punch_hole(std::size_t first_row, std::size_t end_row, v
         }
     }
 
-#if defined(__linux__)
+#if defined(__linux__) && !(defined(__CUDACC__) && !defined(__HIPCC__))
     // Recycling already unmaps the survivors. Unmap whole contiguous runs
     // in one pass, then drop the dead handles before restoring survivors.
     std::size_t removed = 0;
@@ -528,10 +557,14 @@ std::size_t VmmKvPlane::punch_hole(std::size_t first_row, std::size_t end_row, v
         const std::size_t first = c++;
         while (c < c_end && handles_[c]) ++c;
         const std::size_t bytes = (c - first) * chunk_bytes_;
-        // Independent handles still permit one VA-range unmap. Do not retry a
-        // failed range operation: its mapping state may no longer be known.
+#if !(defined(__CUDACC__) && !defined(__HIPCC__))
         unmap_for_cleanup(chunk_ptr(va_, first, chunk_bytes_), bytes);
+#endif
         for (auto j = first; j < c; ++j) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+            // CUDA requires the exact address and size of each mapping.
+            unmap_for_cleanup(chunk_ptr(va_, j, chunk_bytes_), chunk_bytes_);
+#endif
             release_handle(decode_handle(handles_[j]));
             handles_[j] = 0;
         }
@@ -609,6 +642,11 @@ bool VmmKvPlane::has_hole_before(std::size_t end_row) const noexcept {
 }
 
 bool VmmKvPlane::copy_mapped_from(const VmmKvPlane& src, std::size_t end_row, void* stream) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    cudaStreamCaptureStatus capture;
+    if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) return false;
+#endif
     if (this == &src) return true;
     if (va_ == nullptr || src.va_ == nullptr) return false;
     if (row_bytes_ != src.row_bytes_ || chunk_bytes_ != src.chunk_bytes_ || device_ != src.device_) {

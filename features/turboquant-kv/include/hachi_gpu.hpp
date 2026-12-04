@@ -104,13 +104,13 @@ inline constexpr bool rope_params_active(const RoPEParams& rp) noexcept {
 Config parse_config_from_env();
 
 // Byte stride of the mixed-precision post-RoPE prefix.
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 constexpr int rope_code_bytes(int dims) noexcept { return (dims / 128) * 64 + dims % 128; }
 
 // SCB rows are packed in panels of 32: [panel][rank word][row][byte].
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 constexpr size_t factor_code_offset(int row, int rank, int dim) noexcept {

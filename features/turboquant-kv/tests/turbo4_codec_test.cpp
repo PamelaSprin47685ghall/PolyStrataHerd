@@ -1,7 +1,7 @@
 #include "../include/turbo4_gpu.hpp"
 #include "turbo4_reference.hpp"
 
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

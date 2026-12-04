@@ -1,18 +1,31 @@
-# Compressed KV and attention for the pinned PolyStrata Qwen35 engine (HIP only).
+set(_tq_kernels src/turbo3.hip src/turbo4.hip src/attention.hip
+    src/attention_overhaul.hip src/saw4.hip src/vmm_kv_plane.hip)
+set(_tq_hooks src/poly/qwen35.cpp src/poly/engine.cpp)
+if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    set(_tq_runtime CUDA::cudart CUDA::cuda_driver)
+    list(APPEND _tq_hooks src/poly/inkling2.cpp src/poly/inkling2.cu)
+else()
+    set(_tq_runtime strata_hip_runtime)
+endif()
 herd_declare_feature(turboquant-kv
     OPTION HERD_FEATURE_TURBOQUANT_KV
     DEFAULT OFF
-    SUMMARY "Compressed Qwen35 KV cache and long-context attention on HIP"
-    OBJECTS src/seams.cpp src/turbo3.hip src/turbo4.hip src/attention.hip
-    src/attention_overhaul.hip src/saw4.hip src/bfla_prefill.hip src/hachi_attention.hip
-    src/vmm_kv_plane.hip
+    SUMMARY "Compressed KV cache and long-context attention"
+    HIP_SOURCES src/seams.cpp ${_tq_kernels} src/bfla_prefill.hip src/hachi_attention.hip
+    CUDA_SOURCES src/seams_cuda.cpp src/ink_kv_attention.cu
+                 src/bfla_prefill.cu src/hachi_attention.cu src/bfla_ink.cu src/hachi_ink.cu ${_tq_kernels}
     PRIVATE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
+                         ${CMAKE_SOURCE_DIR}/features/kv-runtime/include
                          ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
                          ${HERD_UPSTREAM_ENGINE_DIR}/include
-    LINK_PRIVATE strata_hip_runtime
-    HOOK_UPSTREAM_TUS src/poly/qwen35.cpp src/poly/engine.cpp)
+    LINK_PRIVATE ${_tq_runtime}
+    HOOK_UPSTREAM_TUS ${_tq_hooks})
 
-if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
+if(HERD_FEATURE_TURBOQUANT_KV_ENABLED AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    set_source_files_properties(${_tq_kernels} PROPERTIES LANGUAGE CUDA)
+    target_compile_options(herd_feature_turboquant-kv PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
+    set_target_properties(herd_feature_turboquant-kv PROPERTIES CXX_STANDARD 20 CUDA_STANDARD 20)
+elseif(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
     if(NOT STRATA_ENABLE_HIP OR NOT TARGET strata-poly)
         message(FATAL_ERROR "turboquant-kv requires the HIP strata-poly target")
     endif()
@@ -25,28 +38,28 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         # Diagnostic hooks are absent from production feature builds.
         target_compile_definitions(herd_feature_turboquant-kv PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_executable(herd-turbo3-codec-test tests/turbo3_codec_test.cpp src/turbo3.hip)
-        target_include_directories(herd-turbo3-codec-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_include_directories(herd-turbo3-codec-test PRIVATE include tests ${CMAKE_SOURCE_DIR}/features/kv-runtime/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-turbo3-codec-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo3-codec-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.turbo3_codec COMMAND herd-turbo3-codec-test)
         # Turbo4 K codec: 66-byte blocks, low nibble first, and the analysis operator's
         # inner-product invariance.  Expectations come from the CPU oracle only.
         add_executable(herd-turbo4-codec-test tests/turbo4_codec_test.cpp src/turbo4.hip)
-        target_include_directories(herd-turbo4-codec-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_include_directories(herd-turbo4-codec-test PRIVATE include tests ${CMAKE_SOURCE_DIR}/features/kv-runtime/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-turbo4-codec-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo4-codec-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.turbo4_codec COMMAND herd-turbo4-codec-test)
         # SAW-K4V4: 132 bytes per physical head per plane, H128/G128 rotation and
         # scaling, and reserved nibble 0x8 rejection against a CPU oracle.
         add_executable(herd-saw4-codec-test tests/saw4_codec_test.cpp src/saw4.hip)
-        target_include_directories(herd-saw4-codec-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_include_directories(herd-saw4-codec-test PRIVATE include tests ${CMAKE_SOURCE_DIR}/features/kv-runtime/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-saw4-codec-test PRIVATE hip::host)
         target_compile_definitions(herd-saw4-codec-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.saw4_codec COMMAND herd-saw4-codec-test)
         # BFLA compact index: causal and mandatory support, partial updates, and
         # non-finite fallback. No model file or engine state.
         add_executable(herd-bfla-prefill-test tests/bfla_prefill_test.cpp src/bfla_prefill.hip)
-        target_include_directories(herd-bfla-prefill-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_include_directories(herd-bfla-prefill-test PRIVATE include tests ${CMAKE_SOURCE_DIR}/features/kv-runtime/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-bfla-prefill-test PRIVATE hip::host)
         add_test(NAME herd.bfla_prefill COMMAND herd-bfla-prefill-test)
         # HachiWare: sparse-retained decode must equal dense over kept blocks + sink + recent,
@@ -54,13 +67,13 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         # overhaul so it can reuse attend_prefill_turbo3's KeySpan path.
         add_executable(herd-hachi-attention-test tests/hachi_attention_test.cpp src/hachi_attention.hip
     src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip src/saw4.hip src/vmm_kv_plane.hip)
-        target_include_directories(herd-hachi-attention-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_include_directories(herd-hachi-attention-test PRIVATE include tests ${CMAKE_SOURCE_DIR}/features/kv-runtime/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-hachi-attention-test PRIVATE hip::host)
         add_test(NAME herd.hachi_attention COMMAND herd-hachi-attention-test)
         # L2 HIP VMM sparse KV plane: 64 KiB hole-punching, survivor bit-exactness,
         # mapped-only copy, remap after punch, and zero-leak cleanup.
         add_executable(herd-vmm-kv-plane-test tests/vmm_kv_plane_test.cpp src/vmm_kv_plane.hip)
-        target_include_directories(herd-vmm-kv-plane-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_include_directories(herd-vmm-kv-plane-test PRIVATE include tests ${CMAKE_SOURCE_DIR}/features/kv-runtime/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-vmm-kv-plane-test PRIVATE hip::host)
         add_test(NAME herd.vmm_kv_plane COMMAND herd-vmm-kv-plane-test)
         # attention_overhaul.hip now calls herd::turbo4::rotate_query and the herd::saw4
@@ -68,7 +81,7 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         # src/turbo4.hip and src/saw4.hip.
         add_executable(herd-turbo3-attention-test tests/turbo3_attention_test.cpp src/attention.hip
     src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip src/saw4.hip)
-        target_include_directories(herd-turbo3-attention-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_include_directories(herd-turbo3-attention-test PRIVATE include tests ${CMAKE_SOURCE_DIR}/features/kv-runtime/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-turbo3-attention-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo3-attention-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.turbo3_attention COMMAND herd-turbo3-attention-test)
@@ -78,7 +91,7 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         # CPU float64 oracle only; no model file and no engine state.
         add_executable(herd-turbo3-overhaul-test tests/turbo3_overhaul_test.cpp src/attention.hip
     src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip src/saw4.hip)
-        target_include_directories(herd-turbo3-overhaul-test PRIVATE include tests ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_include_directories(herd-turbo3-overhaul-test PRIVATE include tests ${CMAKE_SOURCE_DIR}/features/kv-runtime/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-turbo3-overhaul-test PRIVATE hip::host)
         target_compile_definitions(herd-turbo3-overhaul-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
         add_test(NAME herd.turbo3_overhaul COMMAND herd-turbo3-overhaul-test)

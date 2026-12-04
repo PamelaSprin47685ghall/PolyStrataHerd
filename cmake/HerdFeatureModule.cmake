@@ -31,7 +31,9 @@ function(_herd_apply_cet_flag target)
         set(_herd_cet_scope INTERFACE)
     endif()
     if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
-        target_compile_options(${target} ${_herd_cet_scope} -fcf-protection=none)
+        target_compile_options(${target} ${_herd_cet_scope}
+            $<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:-fcf-protection=none>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fcf-protection=none>)
     endif()
 endfunction()
 
@@ -154,11 +156,50 @@ function(_herd_feature_enabled name opt summary default out_var)
     set(${out_var} ${_enabled} PARENT_SCOPE)
 endfunction()
 
+# Record an unavailable capability without creating a fake module or objects.
+# `all` means all supported features; explicit additions must fail closed.
+function(herd_declare_unavailable_feature name backend reason)
+    _herd_features_ensure_parsed()
+    get_property(_ops GLOBAL PROPERTY _HERD_FEATURES_OPS)
+    get_property(_base GLOBAL PROPERTY _HERD_FEATURES_BASE)
+    string(TOUPPER "${name}" _upper)
+    string(REPLACE "-" "_" _upper "${_upper}")
+    set(_requested OFF)
+    if(_base STREQUAL "default" AND HERD_FEATURE_${_upper})
+        set(_requested ON)
+    endif()
+    foreach(_op IN LISTS _ops)
+        string(REPLACE "|" ";" _parts "${_op}")
+        list(GET _parts 0 _kind)
+        list(GET _parts 1 _feature)
+        if(_feature STREQUAL name)
+            if(_kind STREQUAL "ADD")
+                set(_requested ON)
+            else()
+                set(_requested OFF)
+            endif()
+        endif()
+    endforeach()
+    if(_requested)
+        message(FATAL_ERROR "Feature '${name}' is unavailable on ${backend}: ${reason}")
+    endif()
+    set_property(GLOBAL PROPERTY HERD_FEATURE_DECLARED_${name} TRUE)
+    set_property(GLOBAL PROPERTY HERD_FEATURE_UNAVAILABLE_${name} TRUE)
+    set_property(GLOBAL PROPERTY HERD_FEATURE_ENABLED_${name} FALSE)
+    set_property(GLOBAL APPEND PROPERTY HERD_DECLARED_FEATURE_NAMES "${name}")
+    set_property(GLOBAL APPEND PROPERTY HERD_FEATURE_MANIFEST "${name}|OFF||(unavailable on ${backend}: ${reason})")
+    set_property(GLOBAL APPEND PROPERTY HERD_UNAVAILABLE_FEATURE_NAMES "${name}")
+endfunction()
+
 function(herd_declare_feature name)
+    get_property(_unavailable GLOBAL PROPERTY HERD_FEATURE_UNAVAILABLE_${name})
+    if(_unavailable)
+        return()
+    endif()
     cmake_parse_arguments(HF
         "PRIVATE_IMAGE"
         "OPTION;DEFAULT;SUMMARY"
-        "DEPENDS;OBJECTS;API_SOURCES;PUBLIC_INCLUDE_DIRS;PRIVATE_INCLUDE_DIRS;LINK_PUBLIC;LINK_PRIVATE;API_LINK_PUBLIC;API_LINK_PRIVATE;COMPILE_DEFINITIONS;HOOK_UPSTREAM_TUS"
+        "DEPENDS;OBJECTS;HIP_SOURCES;CUDA_SOURCES;API_SOURCES;PUBLIC_INCLUDE_DIRS;PRIVATE_INCLUDE_DIRS;LINK_PUBLIC;LINK_PRIVATE;API_LINK_PUBLIC;API_LINK_PRIVATE;COMPILE_DEFINITIONS;HOOK_UPSTREAM_TUS"
         ${ARGN})
 
     if(HF_UNPARSED_ARGUMENTS)
@@ -228,6 +269,23 @@ function(herd_declare_feature name)
     endif()
 
     if(_enabled)
+        # GPU sources are explicitly backend-specific; absence is a refusal,
+        # never an empty implementation pretending the feature is supported.
+        if(HF_HIP_SOURCES OR HF_CUDA_SOURCES)
+            if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+                if(NOT HF_CUDA_SOURCES)
+                    message(FATAL_ERROR "Feature '${name}' has no CUDA implementation")
+                endif()
+                list(APPEND HF_OBJECTS ${HF_CUDA_SOURCES})
+            elseif(STRATA_ENABLE_HIP OR STRATA_HIP_GFX906)
+                if(NOT HF_HIP_SOURCES)
+                    message(FATAL_ERROR "Feature '${name}' has no HIP implementation")
+                endif()
+                list(APPEND HF_OBJECTS ${HF_HIP_SOURCES})
+            else()
+                message(FATAL_ERROR "Feature '${name}' requires a GPU backend")
+            endif()
+        endif()
         foreach(_dep IN LISTS HF_DEPENDS)
             get_property(_dep_declared GLOBAL PROPERTY HERD_FEATURE_DECLARED_${_dep} SET)
             if(NOT _dep_declared)
@@ -280,9 +338,11 @@ function(herd_declare_feature name)
                     target_compile_options(${_feat} PRIVATE /WX)
                 endif()
             else()
-                target_compile_options(${_feat} PRIVATE -Wall -Wextra)
+                target_compile_options(${_feat} PRIVATE $<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:-Wall;-Wextra>
+                    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
                 if(HERD_SEAMS_WERROR)
-                    target_compile_options(${_feat} PRIVATE -Werror)
+                    target_compile_options(${_feat} PRIVATE $<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:-Werror>
+                        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror>)
                 endif()
             endif()
             _herd_apply_cet_flag(${_feat})
@@ -430,9 +490,13 @@ function(herd_apply_upstream_hook_flags)
     endforeach()
 
     foreach(_key IN LISTS _dir_keys)
-        set_property(SOURCE ${_dir_srcs_${_key}}
-                     DIRECTORY ${_dir_path_${_key}}
-                     APPEND PROPERTY COMPILE_OPTIONS ${HERD_HOOK_FLAGS})
+        foreach(_flag IN LISTS HERD_HOOK_FLAGS)
+            set_property(SOURCE ${_dir_srcs_${_key}}
+                         DIRECTORY ${_dir_path_${_key}}
+                         APPEND PROPERTY COMPILE_OPTIONS
+                         "$<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:${_flag}>"
+                         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${_flag}>")
+        endforeach()
     endforeach()
 endfunction()
 

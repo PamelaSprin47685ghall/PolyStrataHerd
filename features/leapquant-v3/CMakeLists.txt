@@ -5,13 +5,20 @@
 set(_leapquant_seam_args "")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/seams.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gdn_leap.hip")
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    set(_leap_runtime CUDA::cudart)
+  else()
+    set(_leap_runtime strata_hip_runtime)
+  endif()
   set(_leapquant_seam_args
-      OBJECTS src/seams.cpp src/gdn_leap.hip
+      OBJECTS src/seams.cpp
+      HIP_SOURCES src/gdn_leap.hip
+      CUDA_SOURCES src/gdn_leap.cu
       PRIVATE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
                           ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
                           ${HERD_UPSTREAM_ENGINE_DIR}/include
-      LINK_PRIVATE strata_hip_runtime
-      HOOK_UPSTREAM_TUS src/poly/qwen35.cpp)
+      LINK_PRIVATE ${_leap_runtime}
+      HOOK_UPSTREAM_TUS src/poly/qwen35.cpp src/poly/inkling2.cpp)
 endif()
 herd_declare_feature(leapquant-v3
     OPTION HERD_FEATURE_LEAPQUANT_V3
@@ -20,13 +27,24 @@ herd_declare_feature(leapquant-v3
     ${_leapquant_seam_args})
 if(HERD_FEATURE_LEAPQUANT_V3_ENABLED AND TARGET herd_feature_leapquant-v3)
   target_compile_options(herd_feature_leapquant-v3 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
-  set_target_properties(herd_feature_leapquant-v3 PROPERTIES CXX_STANDARD 20 HIP_STANDARD 17)
-  set_source_files_properties(src/gdn_leap.hip PROPERTIES LANGUAGE HIP)
+  set_target_properties(herd_feature_leapquant-v3 PROPERTIES CXX_STANDARD 20 HIP_STANDARD 17 CUDA_STANDARD 17)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    set(_leap_gpu_source src/gdn_leap.cu)
+    set(_leap_gpu_runtime CUDA::cudart)
+  else()
+    set(_leap_gpu_source src/gdn_leap.hip)
+    set(_leap_gpu_runtime hip::host)
+    set_source_files_properties(src/gdn_leap.hip PROPERTIES LANGUAGE HIP)
+  endif()
   if(HERD_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/gdn_leap_gpu_test.cpp")
-    add_executable(herd-leapquant-gdn-gpu-test tests/gdn_leap_gpu_test.cpp src/gdn_leap.hip)
+    add_executable(herd-leapquant-gdn-gpu-test tests/gdn_leap_gpu_test.cpp ${_leap_gpu_source})
     target_include_directories(herd-leapquant-gdn-gpu-test PRIVATE include
         ${HERD_UPSTREAM_ENGINE_DIR}/src/poly ${HERD_UPSTREAM_ENGINE_DIR}/include)
-    target_link_libraries(herd-leapquant-gdn-gpu-test PRIVATE hip::host)
+    target_link_libraries(herd-leapquant-gdn-gpu-test PRIVATE ${_leap_gpu_runtime})
+    if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+      target_compile_definitions(herd-leapquant-gdn-gpu-test PRIVATE LEAPQUANT_CUDA)
+      set_target_properties(herd-leapquant-gdn-gpu-test PROPERTIES CUDA_STANDARD 17)
+    endif()
     add_test(NAME herd.leapquant_gdn_gpu COMMAND herd-leapquant-gdn-gpu-test)
     set_tests_properties(herd.leapquant_gdn_gpu PROPERTIES LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77)
     foreach(_c IN ITEMS 1 2 3 4 5 6 7 8)
@@ -79,6 +97,24 @@ if(HERD_BUILD_TESTS)
   target_include_directories(herd-leapquant-layer-set-owner-test PRIVATE private)
   target_link_libraries(herd-leapquant-layer-set-owner-test PRIVATE herd_leapquant_reference)
   add_test(NAME herd.leapquant_layer_set_owner COMMAND herd-leapquant-layer-set-owner-test)
+endif()
+
+option(HERD_LEAPQUANT_CUDA_REFERENCE "Compile the standalone LeapQuant CUDA primitives" OFF)
+if(HERD_LEAPQUANT_CUDA_REFERENCE)
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
+    message(FATAL_ERROR "HERD_LEAPQUANT_CUDA_REFERENCE requires native CUDA")
+  endif()
+  add_library(herd_leapquant_cuda STATIC src/readout.cu)
+  set_target_properties(herd_leapquant_cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+  target_compile_definitions(herd_leapquant_cuda PUBLIC LEAPQUANT_CUDA)
+  target_include_directories(herd_leapquant_cuda PUBLIC include)
+  target_link_libraries(herd_leapquant_cuda PUBLIC CUDA::cudart)
+  if(HERD_BUILD_TESTS)
+    add_executable(herd-leapquant-device-cuda-test tests/device_test.cpp)
+    target_link_libraries(herd-leapquant-device-cuda-test PRIVATE herd_leapquant_reference herd_leapquant_cuda)
+    add_test(NAME herd.leapquant_device_cuda COMMAND herd-leapquant-device-cuda-test)
+    set_tests_properties(herd.leapquant_device_cuda PROPERTIES LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77)
+  endif()
 endif()
 
 option(HERD_LEAPQUANT_HIP_REFERENCE "Compile the standalone LeapQuant HIP primitives" OFF)

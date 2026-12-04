@@ -3,8 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include <hip/hip_runtime.h>
-
 namespace herd::bfla { struct DevicePlan; struct GroupPlan; }
 
 namespace herd::turbo3 {
@@ -96,10 +94,16 @@ struct Turbo3SeqsRow {
     // The short consecutive chain can cross at most one room boundary.
     int second_room = 0;
 
-    __host__ __device__ int room(int row) const {
+#if defined(__HIP__) || defined(__CUDACC__)
+    __host__ __device__
+#endif
+    int room(int row) const {
         return second_room && row >= room_change ? second_room : keys;
     }
-    __host__ __device__ int max_room() const { return room(tokens - 1); }
+#if defined(__HIP__) || defined(__CUDACC__)
+    __host__ __device__
+#endif
+    int max_room() const { return room(tokens - 1); }
     // Optional disjoint scratch for the last tail_heads query heads, packed
     // by query then head, with the same record stride as score.
     float* score_tail = nullptr;

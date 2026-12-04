@@ -30,15 +30,15 @@ constexpr int kScaleBytesPerGroup = 2;
 constexpr int kScaleBytesPerHead = kSawScalesPerHead * kScaleBytesPerGroup;
 
 inline constexpr int row_code_bytes(int width) noexcept {
-    return (width / kHeadDim) * kCodesBytesPerHead;
+    return (width / kSawGroupDim) * (kCodesBytesPerHead / kSawScalesPerHead);
 }
 
 inline constexpr int row_scale_count(int width) noexcept {
-    return (width / kHeadDim) * kSawScalesPerHead;
+    return width / kSawGroupDim;
 }
 
 inline constexpr int row_scale_bytes(int width) noexcept {
-    return (width / kHeadDim) * kScaleBytesPerHead;
+    return (width / kSawGroupDim) * kScaleBytesPerGroup;
 }
 
 // Validates a host-resident SAW-S4/v2 plane (K or V) before Engine::cover() or any H2D copy.
@@ -51,7 +51,7 @@ bool validate_host_plane(const uint8_t* codes, const uint16_t* scales,
 bool validate_host_plane_bytes(const uint8_t* codes, const uint8_t* scale_bytes,
                                int kv_heads, int rows) noexcept;
 
-// Encodes rows consecutive post-RoPE K rows ([rows, width], width % 256 == 0) using
+// Encodes rows consecutive post-RoPE K rows ([rows, width], width % 128 == 0) using
 // 128-pt Rademacher WHT (T_fwd), per-half-head G128 FP16 scales with fixed 4-candidate
 // (3 peak-anchored + 1 rms-anchored) MSE-optimal clipping, and zero-LUT uniform signed
 // 4-bit codes in [-7, 7].
@@ -59,7 +59,7 @@ bool validate_host_plane_bytes(const uint8_t* codes, const uint8_t* scale_bytes,
 void store_key(const float* input, void* k_codes, uint16_t* k_scales, int width,
                int64_t pos, int rows, const long long* at, void* stream);
 
-// Encodes rows consecutive V rows ([rows, width], width % 256 == 0) using the exact same
+// Encodes rows consecutive V rows ([rows, width], width % 128 == 0) using the exact same
 // 128-pt Rademacher WHT (T_fwd) + G128 MSE-optimal uniform S4 codec as store_key.
 void store_value(const float* input, void* v_codes, uint16_t* v_scales, int width,
                  int64_t pos, int rows, const long long* at, void* stream);

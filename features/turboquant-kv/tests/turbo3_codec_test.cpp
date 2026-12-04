@@ -1,7 +1,7 @@
 #include "../include/turbo3_gpu.hpp"
 #include "turbo3_reference.hpp"
 
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -226,7 +226,11 @@ int main() {
     hipDeviceProp_t prop{};
     int device=0; check(hipGetDevice(&device),"hipGetDevice");
     check(hipGetDeviceProperties(&prop,device),"hipGetDeviceProperties");
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    require(prop.major == 8 && prop.minor == 6, "requires sm_86");
+#else
     require(std::string(prop.gcnArchName).find("gfx1030") == 0,"requires gfx1030");
+#endif
     run_format_cases();
     run_key_case(32,6,2,2,false,0,true);
     run_key_case(256,8,3,2,false,0,false);

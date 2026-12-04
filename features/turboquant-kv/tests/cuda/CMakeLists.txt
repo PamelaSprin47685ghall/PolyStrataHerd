@@ -1,0 +1,83 @@
+# Independent CUDA codec/VMM oracles. These do not register a product feature.
+add_executable(herd-kv-extension-v2-test ../kv_extension_v2_test.cpp)
+target_compile_features(herd-kv-extension-v2-test PRIVATE cxx_std_17)
+target_include_directories(herd-kv-extension-v2-test PRIVATE ${CMAKE_SOURCE_DIR}/features/kv-runtime/include)
+add_test(NAME herd.kv_extension_v2 COMMAND herd-kv-extension-v2-test)
+enable_language(CUDA)
+find_package(CUDAToolkit REQUIRED)
+foreach(codec IN ITEMS turbo3 turbo4 saw4)
+    set(kernel "${CMAKE_CURRENT_LIST_DIR}/../../src/${codec}.hip")
+    set(test "${CMAKE_CURRENT_LIST_DIR}/../${codec}_codec_test.cpp")
+    set_source_files_properties("${kernel}" "${test}" PROPERTIES LANGUAGE CUDA)
+    add_executable(herd-cuda-${codec}-codec-test "${kernel}" "${test}")
+    target_include_directories(herd-cuda-${codec}-codec-test PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/../../include" "${CMAKE_CURRENT_LIST_DIR}/.."
+        "${CMAKE_SOURCE_DIR}/features/kv-runtime/include")
+    target_compile_definitions(herd-cuda-${codec}-codec-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
+    set_target_properties(herd-cuda-${codec}-codec-test PROPERTIES CUDA_STANDARD 17)
+    add_test(NAME herd.cuda_${codec}_codec COMMAND herd-cuda-${codec}-codec-test)
+    set_tests_properties(herd.cuda_${codec}_codec PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
+endforeach()
+set(attention "${CMAKE_CURRENT_LIST_DIR}/../../src/attention.hip")
+set(attention_test "${CMAKE_CURRENT_LIST_DIR}/../turbo3_attention_test.cpp")
+set_source_files_properties("${attention}" "${attention_test}" PROPERTIES LANGUAGE CUDA)
+add_executable(herd-cuda-turbo3-attention-test "${attention}" "${attention_test}")
+target_include_directories(herd-cuda-turbo3-attention-test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../include" "${CMAKE_CURRENT_LIST_DIR}/.."
+    "${CMAKE_SOURCE_DIR}/features/kv-runtime/include")
+target_compile_definitions(herd-cuda-turbo3-attention-test PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
+set_target_properties(herd-cuda-turbo3-attention-test PROPERTIES CUDA_STANDARD 17)
+add_test(NAME herd.cuda_turbo3_attention COMMAND herd-cuda-turbo3-attention-test)
+set_tests_properties(herd.cuda_turbo3_attention PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
+set(overhaul "${CMAKE_CURRENT_LIST_DIR}/../../src/attention_overhaul.hip")
+set_source_files_properties("${overhaul}" PROPERTIES LANGUAGE CUDA)
+add_executable(herd-cuda-attention-oracle "${CMAKE_CURRENT_LIST_DIR}/../cuda_attention_oracle.cu"
+    "${overhaul}" "${attention}" "${CMAKE_CURRENT_LIST_DIR}/../../src/turbo3.hip"
+    "${CMAKE_CURRENT_LIST_DIR}/../../src/turbo4.hip" "${CMAKE_CURRENT_LIST_DIR}/../../src/saw4.hip")
+target_include_directories(herd-cuda-attention-oracle PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include"
+    "${CMAKE_CURRENT_LIST_DIR}/.." "${CMAKE_SOURCE_DIR}/features/kv-runtime/include"
+    "${HERD_UPSTREAM_ENGINE_DIR}/src/poly")
+target_compile_definitions(herd-cuda-attention-oracle PRIVATE HERD_TURBOQUANT_TEST_DIAGNOSTICS=1)
+target_link_libraries(herd-cuda-attention-oracle PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(herd-cuda-attention-oracle PROPERTIES CUDA_STANDARD 17)
+add_test(NAME herd.cuda_attention_oracle COMMAND herd-cuda-attention-oracle)
+set_tests_properties(herd.cuda_attention_oracle PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
+add_executable(herd-ink-kv-adapter-test "${CMAKE_CURRENT_LIST_DIR}/../ink_kv_adapter_test.cpp")
+target_include_directories(herd-ink-kv-adapter-test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include"
+    "${CMAKE_SOURCE_DIR}/features/kv-runtime/include")
+add_test(NAME herd.ink_kv_adapter COMMAND herd-ink-kv-adapter-test)
+add_executable(herd-cuda-ink-attention-test "${CMAKE_CURRENT_LIST_DIR}/../ink_kv_attention_test.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/../../src/ink_kv_attention.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/../../src/turbo3.hip"
+    "${CMAKE_CURRENT_LIST_DIR}/../../src/turbo4.hip"
+    "${CMAKE_CURRENT_LIST_DIR}/../../src/saw4.hip")
+target_include_directories(herd-cuda-ink-attention-test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include"
+    "${CMAKE_SOURCE_DIR}/features/kv-runtime/include")
+set_target_properties(herd-cuda-ink-attention-test PROPERTIES CUDA_STANDARD 17)
+add_test(NAME herd.cuda_ink_attention COMMAND herd-cuda-ink-attention-test)
+set_tests_properties(herd.cuda_ink_attention PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
+set(vmm "${CMAKE_CURRENT_LIST_DIR}/../../src/vmm_kv_plane.hip")
+set_source_files_properties("${vmm}" PROPERTIES LANGUAGE CUDA)
+add_executable(herd-cuda-vmm-test "${CMAKE_CURRENT_LIST_DIR}/../vmm_cuda_test.cu" "${vmm}")
+target_include_directories(herd-cuda-vmm-test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include")
+target_link_libraries(herd-cuda-vmm-test PRIVATE CUDA::cuda_driver)
+set_target_properties(herd-cuda-vmm-test PROPERTIES CUDA_STANDARD 17)
+add_test(NAME herd.cuda_vmm COMMAND herd-cuda-vmm-test)
+set_tests_properties(herd.cuda_vmm PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
+
+set(bfla_dir "${CMAKE_SOURCE_DIR}/features/bfla-v2/cuda")
+foreach(provider IN ITEMS bfla hachi)
+    if(provider STREQUAL "bfla")
+        set(oracle "${bfla_dir}/bfla_ink_cuda_test.cu")
+    else()
+        set(oracle "${CMAKE_SOURCE_DIR}/features/hachiware/tests/hachi_ink_cuda_test.cu")
+    endif()
+    set(target herd-cuda-ink-${provider}-test)
+    add_executable(${target} "${oracle}" ../../src/bfla_ink.cu)
+    target_include_directories(${target} PRIVATE ../../include "${bfla_dir}" "${CMAKE_SOURCE_DIR}/features/kv-runtime/include")
+    set_target_properties(${target} PROPERTIES CUDA_STANDARD 20)
+    add_test(NAME herd.cuda_ink_${provider} COMMAND ${target})
+    set_tests_properties(herd.cuda_ink_${provider} PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
+endforeach()
+target_sources(herd-cuda-ink-hachi-test PRIVATE ../../src/hachi_ink.cu "${vmm}")
+target_link_libraries(herd-cuda-ink-hachi-test PRIVATE CUDA::cuda_driver)

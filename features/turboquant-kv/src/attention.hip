@@ -1,7 +1,6 @@
 #include "attention_gpu.hpp"
 
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

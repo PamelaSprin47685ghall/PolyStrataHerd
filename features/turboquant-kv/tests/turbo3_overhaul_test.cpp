@@ -18,7 +18,7 @@
 #include "bfla_prefill.hpp"
 #include "saw4_gpu.hpp"
 
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
 #include <hipblas/hipblas.h>
 
 #include <algorithm>
@@ -415,8 +415,23 @@ int main(int argc, char** argv) {
 #include "../include/bfla_prefill.hpp"
 #include "turbo3_reference.hpp"
 
-#include <hip/hip_runtime.h>
+#include <herd_gpu/runtime.hpp>
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#include <cublas_v2.h>
+using hipblasHandle_t = cublasHandle_t;
+#define hipblasCreate cublasCreate_v2
+#define hipblasDestroy cublasDestroy_v2
+#define hipblasGemmStridedBatchedEx cublasGemmStridedBatchedEx
+#define HIPBLAS_STATUS_SUCCESS CUBLAS_STATUS_SUCCESS
+#define HIPBLAS_OP_T CUBLAS_OP_T
+#define HIPBLAS_OP_N CUBLAS_OP_N
+#define HIP_R_16F CUDA_R_16F
+#define HIP_R_32F CUDA_R_32F
+#define HIPBLAS_COMPUTE_32F CUBLAS_COMPUTE_32F
+#define HIPBLAS_GEMM_DEFAULT CUBLAS_GEMM_DEFAULT
+#else
 #include <hipblas/hipblas.h>
+#endif
 #include <dlfcn.h>
 
 #include <algorithm>
@@ -1153,12 +1168,24 @@ void check_compact_saw_prefill() {
     constexpr int heads = 16, kv = 2, rows = 16, end = 16384, pos = end - rows;
     constexpr size_t elements = size_t(rows) * heads * kDim;
     constexpr float scale = 1.f / 16.f;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    void* library = dlopen("libcublas.so", RTLD_NOW | RTLD_LOCAL);
+    require(library != nullptr, "load CUDA BLAS for compact prefill");
+    const auto create = reinterpret_cast<decltype(&hipblasCreate)>(dlsym(library, "cublasCreate_v2"));
+    const auto destroy = reinterpret_cast<decltype(&hipblasDestroy)>(dlsym(library, "cublasDestroy_v2"));
+    using CudaGemm = cublasStatus_t (*)(cublasHandle_t, cublasOperation_t, cublasOperation_t,
+        int, int, int, const void*, const void*, cudaDataType, int, long long,
+        const void*, cudaDataType, int, long long, const void*, void*, cudaDataType,
+        int, long long, int, cublasComputeType_t, cublasGemmAlgo_t);
+    const auto gemm = reinterpret_cast<CudaGemm>(dlsym(library, "cublasGemmStridedBatchedEx"));
+#else
     void* library = dlopen("libhipblas.so", RTLD_NOW | RTLD_LOCAL);
     require(library != nullptr, "load HIP BLAS for compact prefill");
     const auto create = reinterpret_cast<decltype(&hipblasCreate)>(dlsym(library, "hipblasCreate"));
     const auto destroy = reinterpret_cast<decltype(&hipblasDestroy)>(dlsym(library, "hipblasDestroy"));
     const auto gemm = reinterpret_cast<decltype(&hipblasGemmStridedBatchedEx)>(
         dlsym(library, "hipblasGemmStridedBatchedEx"));
+#endif
     require(create && destroy && gemm, "resolve compact prefill BLAS entry points");
     struct Blas { hipblasHandle_t handle; decltype(gemm) run; } blas{nullptr, gemm};
     require(create(&blas.handle) == HIPBLAS_STATUS_SUCCESS, "create compact prefill BLAS handle");
