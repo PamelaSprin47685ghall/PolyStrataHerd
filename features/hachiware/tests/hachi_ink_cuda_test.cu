@@ -1,10 +1,32 @@
 #include "hachi_ink_gpu.hpp"
 #include "ink_oracle.cuh"
 #include "vmm_kv_plane.hpp"
+#include <cuda_fp16.h>
 using namespace herd::hachi_ink;
 int main() {
     Fixture f; Bank bank(f.stream), copy(f.stream);
     const Policy p{1,2,2};
+    // Axis e0 is the dominant covariance column. Two equal-x outliers in
+    // dimension 1 cancel the cross covariance and are unambiguously top EB.
+    for (int i=0;i<Fixture::n;++i) {
+        f.bk[i*Fixture::D]=0.437f*(i%17);
+        f.bk[i*Fixture::D+1]=i==19 ? 4.f : i==36 ? -4.f : 0.f;
+    }
+    f.k.put(f.bk);
+    const auto oracle = [&](int sealed) {
+        double mean=0.;
+        for (int i=0;i<sealed;++i) mean+=f.bk[i*Fixture::D];
+        mean/=sealed;
+        double mass=std::exp(0.7), value=0.;
+        for (int i=0;i<=f.a.first_position;++i) {
+            const bool exact=i==0 || i==19 || i==36 || i==70 || i==96 || i>=sealed-p.recent_rows;
+            const double x=f.bk[i*Fixture::D], y=f.bk[i*Fixture::D+1];
+            const double k=exact ? x : mean+__half2float(__float2half(float(x-mean)));
+            const double w=std::exp((1.75*k-0.5*y)/std::sqrt(128.)+1.25*f.br[f.a.first_position-i]);
+            mass+=w; value+=w*f.bv[i*Fixture::D];
+        }
+        return value/mass/(1.+std::exp(0.4));
+    };
     CHECK(bank.attend(f.visit,f.a,false)==Result::stale);
     CHECK(bank.on_commit(f.visit,f.a,true,p)==Result::swa_unsupported);
     f.a.head_dim=64; CHECK(bank.on_commit(f.visit,f.a,false,p)==Result::bad_head_dim); f.a.head_dim=128;
@@ -13,7 +35,7 @@ int main() {
     CHECK(cudaMemsetAsync(f.k.p,0,129*Fixture::D*sizeof(float),f.stream)==cudaSuccess);
     CHECK(cudaMemsetAsync(f.v.p,0,129*Fixture::D*sizeof(float),f.stream)==cudaSuccess);
     CHECK(bank.attend(f.visit,f.a,false)==Result::ok); f.sync();
-    const auto expected=f.oracle(false).first;
+    const auto expected=oracle(129);
     CHECK(std::abs(f.out.first()-expected)<2e-6);
     auto crossing=f.a; crossing.rows=2;
     CHECK(cudaMemsetAsync(f.out.p,0,Fixture::D*sizeof(float),f.stream)==cudaSuccess);
@@ -54,7 +76,7 @@ int main() {
     CHECK(bank.advance(f.visit)==Result::stale);
     f.a.first_position=129;
     CHECK(bank.attend(next,f.a,false)==Result::ok); f.sync();
-    CHECK(std::abs(f.out.first()-f.oracle(false).first)<2e-6);
+    CHECK(std::abs(f.out.first()-oracle(129))<2e-6);
     f.a.first_position=128;
     ++next.commit_epoch.revision;
     next.commit_epoch.committed=127;
@@ -65,7 +87,7 @@ int main() {
     f.a.first_position=126;
     CHECK(bank.on_commit(next,f.a,false,p)==Result::ok);
     CHECK(bank.attend(next,f.a,false)==Result::ok); f.sync();
-    CHECK(std::abs(f.out.first()-f.oracle(false).first)<2e-6);
+    CHECK(std::abs(f.out.first()-oracle(127))<2e-6);
     f.a.first_position=128;
     ++next.commit_epoch.revision; next.commit_epoch.committed=f.visit.commit_epoch.committed;
     CHECK(bank.load(next,snapshot,f.a,false)==Result::ok);
@@ -105,6 +127,6 @@ int main() {
     CHECK(bank.punch_native(changed,native_k,native_v,bytes)==Result::ok && bytes==2*chunk);
     CHECK(!native_k.is_range_mapped(0,1) && !native_v.is_range_mapped(0,1));
     CHECK(bank.attend(changed,f.a,false)==Result::ok); f.sync();
-    CHECK(std::abs(f.out.first()-expected)<2e-6);
+    CHECK(std::abs(f.out.first()-oracle(Fixture::n))<2e-6);
     CHECK(bank.on_reset()==Result::ok);
 }

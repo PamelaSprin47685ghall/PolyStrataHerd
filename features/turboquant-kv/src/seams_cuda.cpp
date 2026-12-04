@@ -22,6 +22,7 @@
 #include <saw4_gpu.hpp>
 #include <turbo3_gpu.hpp>
 #include <turbo4_gpu.hpp>
+#include <vmm_kv_plane.hpp>
 #include <strata/poly/kernels.hpp>
 #include <strata/kernels/native_mmvq.hpp>
 #include <tuple>
@@ -47,6 +48,7 @@ namespace bi = herd::bfla_ink;
 namespace hi = herd::hachi_ink;
 namespace qb = herd::bfla;
 namespace qh = herd::hachi;
+constexpr int seal_interval=128, minimum_seal=1024;
 
 struct Buffer {
     void* data = nullptr;
@@ -71,9 +73,32 @@ struct Slot {
     qh::LayerState qwen_bank;
     const void* qwen_keys = nullptr;
 };
+struct ColdPlane {
+    herd::vmm::VmmKvPlane plane;
+    std::vector<uint8_t> backing;
+    void restore(void* stream) {
+        if (backing.empty()) return;
+        if (!plane.ensure_mapped(0,backing.size()/plane.row_bytes(),stream)) fail("restore Inkling2 cold KV mapping");
+        ck(cudaMemcpyAsync(plane.data(),backing.data(),backing.size(),cudaMemcpyHostToDevice,cs(stream)),"restore Inkling2 cold KV");
+        ck(cudaStreamSynchronize(cs(stream)),"restore Inkling2 cold KV completion");
+        backing.clear();
+    }
+    size_t punch(size_t end,void* stream) {
+        if (!plane.punchable_bytes(0,end)) return 0;
+        backing.resize(end*plane.row_bytes());
+        ck(cudaMemcpy(backing.data(),plane.data(),backing.size(),cudaMemcpyDeviceToHost),"archive Inkling2 cold KV");
+        const auto freed=plane.punch_hole(0,end,stream,true);
+        if (!freed) backing.clear();
+        return freed;
+    }
+};
 struct State {
     bi::Index index;
-    Buffer decoded, spans, work, query;
+    Buffer spans, work, query;
+    uint64_t graph_epoch=1, bank_frontier=0, image_generation=0;
+    bool graph_live=false, running=false, resealing=false;
+    std::map<const void*,ColdPlane> planes;
+    void restore(void* stream) { for (auto& [_,p]:planes) p.restore(stream); }
     std::map<std::pair<unsigned,unsigned>,Slot> slots;
 };
 std::map<void*,State>& states() {
@@ -98,17 +123,16 @@ void trace(const char* name,const VisitV2& v) {
         std::fprintf(stderr,"[herd] %s CUDA V2 %s attention visit=%u layer=%u\n",name,
                      v.model==Model::inkling2 ? "Inkling2" : "Qwen35",v.visit_slot,v.physical_layer);
 }
-bi::Attention decode(State& s,const AttentionV2& a,int first) {
+bi::Attention ink_args(State& s,const AttentionV2& a,bool need_images) {
     const auto& v=a.visit;
     auto* e=static_cast<Engine*>(v.engine);
-    const int end=a.query_rows.first+a.query_rows.count;
-    const size_t cells=size_t(end)*a.kv_heads*128;
-    auto* k=static_cast<float*>(s.decoded.get(2*cells*sizeof(float)));
-    auto* values=k+cells;
-    if (!herd::ink_kv::decode_fp32(a.compressed.keys,a.compressed.values,k,values,a.kv_heads,first,end-first,
-                                  int(v.layout),v.stream)) fail("Inkling2 FP32 KV decode failed");
+    auto* k=static_cast<const float*>(a.compressed.keys);
+    auto* values=static_cast<const float*>(a.compressed.values);
     std::vector<Range> spans;
-    for (size_t i=0;i<v.num_image_spans;++i) spans.push_back(v.image_spans[i].rows);
+    if (need_images) {
+        spans.reserve(v.num_image_spans);
+        for (size_t i=0;i<v.num_image_spans;++i) spans.push_back(v.image_spans[i].rows);
+    }
     auto* images=static_cast<Range*>(s.spans.get(spans.size()*sizeof(Range)));
     if (!spans.empty()) {
         ck(cudaMemcpyAsync(images,spans.data(),spans.size()*sizeof(Range),cudaMemcpyHostToDevice,cs(v.stream)),"CUDA image spans");
@@ -116,19 +140,40 @@ bi::Attention decode(State& s,const AttentionV2& a,int first) {
     }
     return {a.query,a.relative,a.relative_bias,a.sink,a.sigmoid_gate,k,values,a.output,images,
             int(spans.size()),int(a.query_rows.first),int(a.query_rows.count),int(a.heads),int(a.kv_heads),
-            int(a.head_dim),int(a.relative_dim),int(a.relative_extent),e->opt_.max_context};
+            int(a.head_dim),int(a.relative_dim),int(a.relative_extent),e->opt_.max_context,
+            int(v.layout)};
 }
 Status ink_attention(const AttentionV2& a,bool hachi) {
     const auto& v=a.visit;
     auto& s=states()[v.engine];
     auto& slot=s.slots[slot_key(v)];
     const auto end=a.query_rows.first+a.query_rows.count;
+    if (hachi && end<minimum_seal) return Status::unsupported;
+    if (a.device_positions) {
+        if (!hachi || a.query_rows.count!=1 || !s.graph_live || !slot.banked || static_cast<Engine*>(v.engine)->rows_of_ ||
+            static_cast<Engine*>(v.engine)->windowed_) return Status::unsupported;
+        bi::Attention args{a.query,a.relative,a.relative_bias,a.sink,a.sigmoid_gate,
+            static_cast<const float*>(a.compressed.keys),static_cast<const float*>(a.compressed.values),
+            a.output,nullptr,0,int(a.query_rows.first),1,int(a.heads),int(a.kv_heads),int(a.head_dim),
+            int(a.relative_dim),int(a.relative_extent),static_cast<Engine*>(v.engine)->opt_.max_context,
+            int(v.layout),a.device_positions,static_cast<Inkling2*>(v.engine)->score_,
+            static_cast<Inkling2*>(v.engine)->score_n_};
+        auto next=slot.bank_visit;
+        next.commit_epoch.committed=end;
+        ++next.commit_epoch.revision;
+        if (auto r=slot.bank->advance(next);r!=bi::Result::ok) return status(r);
+        slot.bank_visit=next;
+        return status(slot.bank->attend(next,args,false,s.graph_epoch));
+    }
     if (end > v.commit_epoch.committed) return Status::unsupported;
     auto& last=hachi ? slot.bank_visit : slot.index_visit;
     bi::Visit next{v.sequence,v.visit_slot,{v.commit_epoch.layout_generation,last.commit_epoch.revision+1,end},v.image_identity};
     const bool changed=last.image!=next.image;
-    const bool reseal=!hachi || !slot.sealed || changed || end<=slot.sealed || end-slot.sealed>=128;
-    const auto args=decode(s,a,reseal ? 0 : int(slot.sealed));
+    const bool reseal=!hachi || s.resealing || !slot.sealed || changed || end<slot.sealed || end-slot.sealed>=seal_interval;
+    auto args=ink_args(s,a,reseal);
+    auto* inkling=static_cast<Inkling2*>(v.engine);
+    args.decode_work=inkling->score_;
+    args.decode_work_floats=inkling->score_n_;
     if (hachi) {
         if (!slot.bank) slot.bank=std::make_unique<hi::Bank>(cs(v.stream));
         if (slot.banked && changed) {
@@ -139,14 +184,34 @@ Status ink_attention(const AttentionV2& a,bool hachi) {
         if (reseal) slot.sealed=end;
         slot.banked=true;
         last=next;
-        return status(slot.bank->attend(next,args,false));
+        return status(slot.bank->attend(next,args,false,s.graph_live ? s.graph_epoch : 0));
     }
     if (auto r=changed && slot.indexed ? s.index.on_image_change(next) : s.index.on_commit(next);r!=bi::Result::ok)
         return status(r);
     slot.indexed=true;
     last=next;
-    auto* logits=static_cast<float*>(s.work.get(size_t(end)*args.rows*args.heads*sizeof(float)));
-    return status(s.index.attend(next,args,{128,8.f,6.f},{logits,nullptr},cs(v.stream)));
+    // Long prompts use a bounded, shared 64/32-row summary shortlist.
+    if (end>=2048) return status(s.index.attend(next,args,{1024,8.f,6.f,24},
+        {inkling->score_,nullptr,inkling->score_n_},cs(v.stream)));
+    // Each chunk still sees the complete causal prefix. Bound scratch by the
+    // engine's existing arena rather than allocating rows * heads * context.
+    const size_t per_row=size_t(end)*args.heads;
+    const int chunk=int(std::min<size_t>(args.rows,inkling->score_n_/per_row));
+    if (!chunk) return Status::unsupported;
+    for (int first=0;first<args.rows;first+=chunk) {
+        auto tile=args;
+        const size_t head=size_t(first)*args.heads;
+        tile.q+=head*args.head_dim;
+        tile.r+=head*args.relative_dim;
+        tile.sink+=head;
+        tile.gate+=head*args.head_dim;
+        tile.output+=head*args.head_dim;
+        tile.first_position+=first;
+        tile.rows=std::min(chunk,args.rows-first);
+        if (const auto r=s.index.attend(next,tile,{128,8.f,6.f},{inkling->score_,nullptr},cs(v.stream));
+            r!=bi::Result::ok) return status(r);
+    }
+    return Status::ok;
 }
 KvCodec codec(KvLayout l) {
     return l==KvLayout::saw4k4v ? KvCodec::kSaw4K4V : l==KvLayout::turbo4k3v ? KvCodec::kTurbo4K3V : KvCodec::kTurbo3V;
@@ -228,7 +293,8 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
 }
 template<bool Hachi>
 Status attend(void*,const AttentionV2& a) {
-    if (a.visit.is_swa || a.device_positions) return Status::unsupported;
+    if (a.visit.is_swa || (a.device_positions && (!Hachi || a.visit.model!=Model::inkling2)))
+        return Status::unsupported;
     const auto r=a.visit.model==Model::inkling2 ? ink_attention(a,Hachi) : qwen_attention(a,Hachi);
     if (r==Status::ok) trace(Hachi ? "HachiWare" : "BFLA",a.visit);
     return r;
@@ -266,10 +332,12 @@ Status rollback(void*,const VisitV2& v,Range rows) {
 }
 Status load(void* ctx,const ArchiveV2& a) { return reset(ctx,a.visit); }
 Status retire(void* ctx,const VisitV2& v,uint64_t epoch) {
-    // Eager providers never acquire a graph lease. Invalidate their derived
-    // storage only at the owner barrier, after upstream graphs have drained.
-    if (epoch>=v.graph_epoch) return Status::invalid;
-    return reset(ctx,v);
+    if (v.model!=Model::inkling2) return reset(ctx,v);
+    auto state=states().find(v.engine);
+    if (state==states().end() || !state->second.graph_live) return Status::unsupported;
+    auto i=state->second.slots.find(slot_key(v));
+    if (i==state->second.slots.end() || !i->second.banked) return Status::unsupported;
+    return status(i->second.bank->retire_graph(epoch));
 }
 constexpr ExtensionV2 provider(bool hachi) {
     ExtensionV2 v{};
@@ -314,7 +382,7 @@ void preflight() {
             std::abort();
         }
         if (std::getenv("HERD_SEAM_TRACE"))
-            std::fprintf(stderr,"[herd] registered CUDA V2 provider %s for %s (eager attention)\n",
+            std::fprintf(stderr,"[herd] registered CUDA V2 provider %s for %s\n",
                          extension_names[i],layout_name);
     }
 }
@@ -504,7 +572,6 @@ void qprefetch(Qwen35*, int, int) {} // Resident compressed planes require no na
 // Inkling holds one pointer per K/V plane. Each allocation is still owned and
 // rebound by Engine, with row-interleaved Q8/SAW scales where required.
 void ialloc(Inkling2* e) {
-    if (extensions_active()) e->opt_.graphs=false;
     if (e->head_dim_ != 128 || e->n_kv_ <= 0 || e->n_head_ <= 0 || e->n_head_%e->n_kv_ ||
         e->n_rel_ <= 0 || e->n_rel_ > 128 || e->opt_.kv_resident)
         fail("Inkling2 requires resident KV and 128-wide heads");
@@ -524,8 +591,18 @@ void ialloc(Inkling2* e) {
         } else {
             auto info = visit(e, Model::inkling2, e->bound(), s.il, i < size_t(e->n_layer_) ? 0 : 1 + (i-e->n_layer_)/(e->core_end_-e->core_start_), i);
             dispatch<&ExtensionV2::preflight>(info);
-            s.keys = static_cast<uint16_t*>(e->kv_alloc(p.key_bytes(),1));
-            s.vals = static_cast<uint16_t*>(e->kv_alloc(p.value_bytes(),1));
+            const auto alloc=[&](size_t width) -> uint16_t* {
+                if (!providers[1] || !e->opt_.kv_grow || e->opt_.batch!=0 || e->again_!=SIZE_MAX || !e->vmm_)
+                    return static_cast<uint16_t*>(e->kv_alloc(width,1));
+                bh::ColdPlane owner;
+                if (!owner.plane.reserve(e->opt_.max_context,width,e->device_,e->st_)) fail("reserve Inkling2 KV plane");
+                auto* base=static_cast<uint16_t*>(owner.plane.data());
+                bh::states()[e].planes.emplace(base,std::move(owner));
+                e->bufs_.push_back({base,width,1});
+                return base;
+            };
+            s.keys=alloc(p.key_bytes());
+            s.vals=alloc(p.value_bytes());
             dispatch<&ExtensionV2::on_alloc>(info,e->opt_.max_context);
         }
     }
@@ -639,7 +716,7 @@ void iattend(const InkAttn& a,void* st,int seq,bool prefill) {
                                reinterpret_cast<int8_t*>(const_cast<uint16_t*>(a.vals)),nullptr})) {
         herd::ink_kv::Attention b{a.q,a.r,a.rel_bias,a.sink,a.gate,nullptr,nullptr,a.out,a.pos,
                                    a.rows,a.n_head,a.n_kv,a.dim,a.n_rel,a.extent,e->opt_.max_context,0,0};
-        if (!herd::ink_kv::attend_compressed(b,a.keys,a.vals,int(layout),a.at,st)) fail("Inkling2 compressed attention launch failed");
+        if (!herd::ink_kv::attend_compressed(b,a.keys,a.vals,int(layout),a.at,e->score_,e->score_n_,st)) fail("Inkling2 compressed attention launch failed");
     }
     if (a.q8) strata::kernels::native_quantize_q8_1(a.out,a.q8,a.n_head*a.dim*a.rows,1,st);
     if (!a.at && !e->windowed_ && !e->win_) dispatch<&ExtensionV2::on_commit>(info,rows);
@@ -701,12 +778,19 @@ template<class E> constexpr uint32_t model_marker() {
     return std::is_same_v<E,Inkling2> ? 0x494b0200u : 0x51570200u;
 }
 template<class Fn> void engine_visits(Engine* e, int seq, Fn&& fn);
+void retire_ink(Engine* e,bh::State& state);
 template<class E> void save_rows(E* e,int64_t first,int64_t n,uint8_t* dst) {
     herd::turbo_kv::Rows slice;
     if (!herd::turbo_kv::row_slice(e->opt_.max_context,first,n,first,n,4,slice)) fail("save rows outside context");
     if (!n) return;
     const uint32_t tag=model_marker<E>()|uint32_t(layout);
     for (int64_t i=0;i<n;++i) std::memcpy(dst+i*4,&tag,4);
+    if constexpr (std::is_same_v<E,Inkling2>) {
+        if (auto i=bh::states().find(e); i!=bh::states().end()) {
+            if (i->second.graph_live) retire_ink(e,i->second);
+            i->second.restore(e->st_);
+        }
+    }
     ck(cudaStreamSynchronize(cs(e->st_)),"compressed save rows");
     auto* archive = dst;
     dst+=n*4;
@@ -730,6 +814,13 @@ template<class E> void load_rows(E* e,const uint8_t* src,int64_t from,int64_t co
         uint32_t tag;
         std::memcpy(&tag,src+size_t(first-from+i)*4,4);
         if (tag!=(model_marker<E>()|uint32_t(layout))) fail("archive layout/version mismatch");
+    }
+    if constexpr (std::is_same_v<E,Inkling2>) {
+        if (auto i=bh::states().find(e); i!=bh::states().end()) {
+            if (i->second.graph_live) retire_ink(e,i->second);
+            i->second.bank_frontier=0;
+            i->second.restore(e->st_);
+        }
     }
     if (extensions_active()) engine_visits(e,e->bound(),[&](const VisitV2& info) {
         ArchiveIdentity id{};
@@ -763,6 +854,107 @@ template<class Fn> void engine_visits(Engine* e, int seq, Fn&& fn) {
             if (q->runs(il) && !q->blocks_[il].gdn) fn(visit(e,Model::qwen35,seq,il,0,il));
     }
 }
+void retire_ink(Engine* e,bh::State& state) {
+    // drop_recordings preserves graphs stamped with the current call.
+    ++e->rec_call_;
+    e->drop_recordings();
+    e->trim_step_graphs(0,true);
+    ck(cudaStreamSynchronize(cs(e->st_)),"Inkling2 graph retirement");
+    engine_visits(e,e->bound(),[&](const VisitV2& info) {
+        dispatch<&ExtensionV2::on_graph_epoch_retire>(info,state.graph_epoch);
+    });
+    ++state.graph_epoch;
+    state.graph_live=false;
+}
+using Run=void (*)(Engine*,const int32_t*,int);
+Run original_run;
+void run(Engine* e,const int32_t* tokens,int n) {
+    if (!providers[1] || !dynamic_cast<Inkling2*>(e)) return original_run(e,tokens,n);
+    auto& state=bh::states()[e];
+    const bool changed=state.image_generation!=e->images_set_;
+    const auto end=uint64_t(e->pos_)+n;
+    const bool map_tail=std::any_of(state.planes.begin(),state.planes.end(),[&](const auto& entry) {
+        return !entry.second.plane.is_range_mapped(e->pos_,end);
+    });
+    const bool boundary=n!=1 || changed || map_tail || e->windowed_ || e->win_ || e->image_at(e->pos_) || !state.bank_frontier ||
+                        uint64_t(e->pos_)<state.bank_frontier || uint64_t(e->pos_)+1-state.bank_frontier>=bh::seal_interval;
+    if (end<bh::minimum_seal && !map_tail && !changed && !state.graph_live) {
+        return original_run(e,tokens,n);
+    }
+    if (boundary && state.graph_live) retire_ink(e,state);
+    else if (!state.bank_frontier && e->opt_.graphs) {
+        ++e->rec_call_;
+        e->drop_recordings();
+        e->trim_step_graphs(0,true);
+        ck(cudaStreamSynchronize(cs(e->st_)),"Inkling2 first seal retirement");
+    }
+    if (boundary) state.restore(e->st_);
+    struct Running { bh::State& s; ~Running() { s.running=false; s.resealing=false; } } running{state};
+    state.running=true;
+    state.resealing=boundary;
+    if (boundary) {
+        const bool graphs=e->opt_.graphs;
+        struct Restore { Engine* e; bool graphs; ~Restore() { e->opt_.graphs=graphs; } } restore{e,graphs};
+        e->opt_.graphs=false;
+        original_run(e,tokens,n);
+        state.image_generation=e->images_set_;
+        state.bank_frontier=end>=bh::minimum_seal && n==1 && !e->windowed_ && !e->win_ ? end : 0;
+        if (state.bank_frontier && graphs && !state.planes.empty()) {
+            size_t available=0;
+            for (const auto& [_,p]:state.planes) available+=p.plane.punchable_bytes(0,state.bank_frontier);
+            if (available) {
+                ck(cudaStreamSynchronize(cs(e->st_)),"Inkling2 cold KV retirement");
+                size_t freed=0;
+                auto* inkling=static_cast<Inkling2*>(e);
+                engine_visits(e,e->bound(),[&](const VisitV2& info) {
+                    const auto i=state.slots.find(bh::slot_key(info));
+                    if (i==state.slots.end() || i->second.sealed!=state.bank_frontier) return;
+                    const auto& slot=inkling->slots_[info.visit_slot];
+                    auto& keys=state.planes.at(slot.keys);
+                    auto& values=state.planes.at(slot.vals);
+                    const auto end=state.bank_frontier;
+                    if (keys.plane.punchable_bytes(0,end)+values.plane.punchable_bytes(0,end)
+                        <=i->second.bank->mapped_bytes()) return;
+                    freed+=keys.punch(end,e->st_)+values.punch(end,e->st_);
+                });
+                if (freed) herd::vmm::settle_mappings(e->device_);
+                if (freed && std::getenv("HERD_SEAM_TRACE"))
+                    std::fprintf(stderr,"[herd] Inkling2 VMM cold KV released %zu bytes\n",freed);
+            }
+        }
+        return;
+    }
+    if (e->opt_.graphs && !state.graph_live) {
+        engine_visits(e,e->bound(),[&](const VisitV2& info) {
+            auto i=state.slots.find(bh::slot_key(info));
+            if (i!=state.slots.end() && i->second.banked &&
+                i->second.bank->acquire_graph(state.graph_epoch)!=bh::bi::Result::ok) fail("Inkling2 graph lease");
+        });
+        state.graph_live=true;
+    }
+    original_run(e,tokens,n);
+}
+using Cover=void (*)(Engine*,int64_t);
+Cover original_cover;
+void cover(Engine* e,int64_t end) {
+    original_cover(e,end);
+    auto i=bh::states().find(e);
+    if (i==bh::states().end() || i->second.planes.empty()) return;
+    auto& state=i->second;
+    // Calls other than the wrapped run may read exact compressed rows.
+    if (!state.running) {
+        if (state.graph_live && std::any_of(state.planes.begin(),state.planes.end(),[](const auto& entry) {
+            return !entry.second.backing.empty();
+        })) retire_ink(e,state);
+        state.restore(e->st_);
+    }
+    for (auto& [_,p]:state.planes) {
+        const size_t first=p.backing.size()/p.plane.row_bytes();
+        const auto target=std::min<int64_t>(p.plane.max_rows(),std::max(end,e->kv_rows_for(end)));
+        if (size_t(end)>first && !p.plane.is_range_mapped(first,end) &&
+            !p.plane.ensure_mapped(first,target,e->st_)) fail("map Inkling2 KV tail");
+    }
+}
 using Keep=void (*)(Engine*,int);
 using Reset=void (*)(Engine*);
 Reset original_destroy;
@@ -773,9 +965,14 @@ void destroy(Engine* e) {
             int device;
             ck(cudaGetDevice(&device),"CUDA attention engine device");
             if (device!=e->device_) ck(cudaSetDevice(e->device_),"CUDA attention engine device");
+            ++e->rec_call_;
             e->drop_recordings();
             e->trim_step_graphs(0,true);
             ck(cudaStreamSynchronize(cs(e->st_)),"CUDA attention engine retirement");
+            if (i->second.graph_live) {
+                for (auto& [_,slot]:i->second.slots) if (slot.banked &&
+                    slot.bank->retire_graph(i->second.graph_epoch)!=bh::bi::Result::ok) fail("Inkling2 graph destruction");
+            }
             table.erase(i);
             if (device!=e->device_) ck(cudaSetDevice(device),"CUDA attention restore device");
         }
@@ -787,6 +984,12 @@ Reset original_reset;
 void keep(Engine* e,int n) {
     const auto first=e->pos_;
     const auto offered=e->win_;
+    if (n<offered && dynamic_cast<Inkling2*>(e)) {
+        if (auto i=bh::states().find(e); i!=bh::states().end()) {
+            if (i->second.graph_live) retire_ink(e,i->second);
+            i->second.bank_frontier=0;
+        }
+    }
     original_keep(e,n);
     // Native keep restores convolution state. Full KV has no ring aliasing:
     // rejected rows become invisible by position and are overwritten before
@@ -805,6 +1008,14 @@ void reset(Engine* e) {
     ck(cudaGetDevice(&previous_device),"compressed KV graph retirement device");
     struct RestoreDevice { int device; ~RestoreDevice() { (void)cudaSetDevice(device); } } restore{previous_device};
     if (previous_device != e->device_) ck(cudaSetDevice(e->device_),"compressed KV graph retirement device");
+    if (dynamic_cast<Inkling2*>(e)) {
+        if (auto i=bh::states().find(e);i!=bh::states().end()) {
+            if (i->second.graph_live) retire_ink(e,i->second);
+            i->second.restore(e->st_);
+            i->second.bank_frontier=0;
+            i->second.slots.clear();
+        }
+    }
     e->drop_recordings();
     e->trim_step_graphs(0,true);
     ck(cudaStreamSynchronize(cs(e->st_)),"compressed KV graph retirement");
@@ -845,6 +1056,8 @@ int register_seams() {
         HOOK("_ZN6strata4poly10ink_attendERKNS0_7InkAttnEPv",&iattn,original_iattn),
         HOOK("_ZN6strata4poly15ink_attend_rowsERKNS0_7InkAttnERKNS0_11InkAttnRowsEPv",&iattn_rows,original_iattn_rows),
         HOOK("_ZN6strata4poly16ink_attend_batchERKNS0_7InkAttnEPv",&iattn_batch,original_iattn_batch),
+        HOOK("_ZN6strata4poly6Engine5coverEl",&cover,original_cover),
+        HOOK("_ZN6strata4poly6Engine3runEPKii",&run,original_run),
         HOOK("_ZN6strata4poly6Engine4keepEi",&keep,original_keep),
         HOOK("_ZN6strata4poly6Engine5resetEv",&reset,original_reset),
         HOOK("_ZN6strata4poly6EngineD2Ev",&destroy,original_destroy),

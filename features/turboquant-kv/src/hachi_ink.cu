@@ -1,119 +1,201 @@
 #include "hachi_ink_gpu.hpp"
 #include "vmm_kv_plane.hpp"
 #include <cuda_runtime.h>
+#include "ink_attention_tile.cuh"
 #include <algorithm>
 #include <cmath>
 #include <exception>
-#include <numeric>
 #include <utility>
 
 namespace herd::hachi_ink {
 namespace {
 constexpr int D = bfla_ink::head_width;
 struct Packed {
-    const float *means, *basis, *coeff, *exact, *values;
+    const float *means, *basis, *exact, *values;
+    const __half* coeff;
     const int* offsets;
-    int rows, rank;
+    int rows, rank, layout;
 };
-__global__ void decode(bfla_ink::Attention a, Packed bank) {
-    const int d = threadIdx.x, row = blockIdx.y, h = blockIdx.x;
-    const int kh = h / (a.heads / a.kv_heads), pos = a.first_position + row;
-    const auto head = size_t(row) * a.heads + h;
-    const auto out = head * D + d;
-    const float q = a.q[out] * rsqrtf(float(D));
-    __shared__ float partial[D], projected[D], mean_dot, m, sum, old, weight;
-    partial[d] = q * bank.means[kh * D + d];
-    __syncthreads();
-    for (int step = 64; step; step /= 2) {
-        if (d < step) partial[d] += partial[d + step];
-        __syncthreads();
+using namespace herd::ink_codec;
+template<int Layout>
+struct Sealed {
+    Packed bank;
+    const void* live_k;
+    const void* live_v;
+    static constexpr bool rotate_key = Layout >= 2, rotate_value = Layout != 0;
+
+    __device__ float prepare(const float* q, const float (&scaled)[4], float (&projected)[4], int lane, int kh) const {
+        float m = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) m = fmaf(scaled[i],bank.means[kh * D + lane + i * 32],m);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int axis = lane + i * 32;
+            if (axis < bank.rank) {
+                const float* b = bank.basis + (size_t(kh) * bank.rank + axis) * D;
+                float p = 0.f;
+                for (int j = 0; j < D; ++j) p = fmaf(b[j],q[j],p);
+                projected[i] = p * 0.08838834764831845f;
+            }
+        }
+        return m;
     }
-    if (!d) { mean_dot = partial[0]; m = a.sink[head]; sum = 1.f; }
-    if (d < bank.rank) {
-        float dot = 0;
-        const float* axis = bank.basis + (size_t(kh) * bank.rank + d) * D;
-        for (int i = 0; i < D; ++i) dot = fmaf(axis[i], a.q[head * D + i], dot);
-        projected[d] = dot * rsqrtf(float(D));
-    }
-    __syncthreads();
-    float val = 0;
-    for (int k = 0; k <= pos; ++k) {
-        const auto key = size_t(k) * a.kv_heads + kh;
+    __device__ void load(int k, int heads, int kh, int d, float& x, float& y) const {
+        const size_t key = size_t(k) * heads + kh;
         const bool sealed = k < bank.rows;
-        const int exact = sealed ? bank.offsets[key] : -1;
-        const bool scb = sealed && exact < 0;
-        float dot = !sealed ? q * a.k[key * D + d] : exact >= 0 ? q * bank.exact[size_t(exact) * D + d] :
-            (d < bank.rank ? projected[d] * bank.coeff[key * bank.rank + d] : 0.f);
-        const int dist = pos - k;
-        if (d < a.relative_dim && dist < a.relative_extent)
-            dot = fmaf(a.r[head * a.relative_dim + d], a.relative_bias[size_t(dist) * a.relative_dim + d], dot);
-        partial[d] = dot;
+        if (sealed) {
+            const int exact = bank.offsets[key];
+            x = exact >= 0 ? bank.exact[size_t(exact)*D+d] :
+                d < bank.rank ? __half2float(bank.coeff[key * bank.rank + d]) : 0.f;
+        } else if constexpr (Layout == 0) x = static_cast<const float*>(live_k)[key*D+d];
+        else x = key_component<Layout>(static_cast<const uint8_t*>(live_k),k,heads,kh,d);
+        const void* v = sealed ? bank.values : live_v;
+        if constexpr (Layout == 0) y = static_cast<const float*>(v)[key*D+d];
+        else y = value_component<Layout>(static_cast<const uint8_t*>(v),k,heads,kh,d);
+    }
+    __device__ float dot(int k, int heads, int kh, int lane, const float* key, const float (&q)[4],
+                         const float (&transformed)[4], const float (&projected)[4], float mean) const {
+        const bool scb = k < bank.rows && bank.offsets[size_t(k)*heads+kh] < 0;
+        const float* query = scb ? projected : (rotate_key && k >= bank.rows ? transformed : q);
+        float s = scb ? mean : 0.f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) s = fmaf(query[i],key[lane + i * 32],s);
+        return s;
+    }
+};
+
+// Compute a centered covariance and use pivoted Cholesky to choose
+// independent covariance columns. Orthogonalize those columns for SCB.
+__device__ float seal_key(bfla_ink::Attention a,int k,int h,int d,float* w) {
+    if (!a.layout) return a.k[(size_t(k)*a.kv_heads+h)*D+d];
+    const auto* keys=reinterpret_cast<const uint8_t*>(a.k);
+    if (a.layout==1) return key_component<1>(keys,k,a.kv_heads,h,d);
+    const float x=a.layout==2 ? key_component<2>(keys,k,a.kv_heads,h,d) : key_component<3>(keys,k,a.kv_heads,h,d);
+    return sign(wht(sign(x,s2,d),w,d),s1,d);
+}
+__global__ void unpack_tile(bfla_ink::Attention a,int first,float* tile) {
+    const int k=blockIdx.x,h=blockIdx.y,d=threadIdx.x;
+    __shared__ float w[D];
+    tile[(size_t(k)*a.kv_heads+h)*D+d]=seal_key(a,first+k,h,d,w);
+}
+__global__ void center(const float* keys,float* mean,int n,int heads,int total,bool last) {
+    const int h=blockIdx.x, d=threadIdx.x;
+    float sum=0;
+    for (int k=0;k<n;++k) sum+=keys[(size_t(k)*heads+h)*D+d];
+    auto& m=mean[h*D+d];
+    m+=sum;
+    if (last) m/=total;
+}
+__global__ void covariance(const float* keys,const float* mean,float* gram,int n,int heads) {
+    const int h=blockIdx.y,i=blockIdx.x,j=threadIdx.x;
+    if (j>i) return;
+    const auto* m=mean+h*D;
+    float sum=0;
+    for (int k=0;k<n;++k) {
+        const auto* x=keys+(size_t(k)*heads+h)*D;
+        sum=fmaf(x[i]-m[i],x[j]-m[j],sum);
+    }
+    auto* g=gram+size_t(h)*D*D;
+    g[i*D+j]+=sum;
+    if (i!=j) g[j*D+i]+=sum;
+}
+__global__ void factor(float* gram,float* basis,int rank) {
+    const int h=blockIdx.x,d=threadIdx.x;
+    auto* g=gram+size_t(h)*D*D;
+    auto* b=basis+size_t(h)*rank*D;
+    __shared__ float column[D], diag[D], factor[D], sum;
+    __shared__ int pivot;
+    diag[d]=g[d*D+d];
+    __syncthreads();
+    for (int r=0;r<rank;++r) {
+        if (!d) {
+            pivot=0;
+            for (int i=1;i<D;++i) if (diag[i]>diag[pivot]) pivot=i;
+        }
         __syncthreads();
-        for (int step = 64; step; step /= 2) {
-            if (d < step) partial[d] += partial[d + step];
+        const float p=diag[pivot];
+        column[d]=g[pivot*D+d];
+        factor[d]=p>0 ? column[d]*rsqrtf(p) : 0.f;
+        __syncthreads();
+        for (int j=0;j<D;++j) g[d*D+j]=fmaf(-factor[d],factor[j],g[d*D+j]);
+        __syncthreads();
+        diag[d]=g[d*D+d];
+        float value=column[d];
+        for (int prev=0;prev<r;++prev) {
+            column[d]=value*b[prev*D+d];
+            __syncthreads();
+            if (!d) {
+                sum=0;
+                for (int j=0;j<D;++j) sum+=column[j];
+            }
+            __syncthreads();
+            value=fmaf(-sum,b[prev*D+d],value);
             __syncthreads();
         }
+        column[d]=value*value;
+        __syncthreads();
         if (!d) {
-            const float s = partial[0] + (scb ? mean_dot : 0.f), next = fmaxf(m, s);
-            old = expf(m - next);
-            weight = expf(s - next);
-            sum = sum * old + weight;
-            m = next;
+            sum=0;
+            for (int j=0;j<D;++j) sum+=column[j];
         }
         __syncthreads();
-        val = fmaf(weight, (sealed ? bank.values : a.v)[key * D + d], val * old);
+        b[r*D+d]=sum>0 ? value*rsqrtf(sum) : 0.f;
         __syncthreads();
     }
-    a.output[out] = (val / sum) / (1.f + expf(-a.gate[out]));
 }
-
-// Symmetric Jacobi eigensolver over the centered feature Gram, not over tokens.
-// A fixed dimension keeps workspace independent of prefix length.
-void basis_for(const float* keys, int n, int heads, int h, int rank, float* mean, float* basis) {
-    std::vector<double> gram(D * D), axes(D * D), center(D);
-    for (int j = 0; j < D; ++j) {
-        for (int k = 0; k < n; ++k) center[j] += keys[(size_t(k) * heads + h) * D + j];
-        mean[j] = center[j] /= n;
-        axes[j * D + j] = 1;
-    }
-    for (int k = 0; k < n; ++k) {
-        const float* x = keys + (size_t(k) * heads + h) * D;
-        for (int i = 0; i < D; ++i) for (int j = i; j < D; ++j)
-            gram[i * D + j] += (x[i] - center[i]) * (x[j] - center[j]);
-    }
-    double scale = 0;
-    for (int i = 0; i < D; ++i) {
-        scale = std::max(scale, gram[i * D + i]);
-        for (int j = i + 1; j < D; ++j) gram[j * D + i] = gram[i * D + j];
-    }
-    for (int sweep = 0; sweep < 32; ++sweep) {
-        bool changed = false;
-        for (int i = 0; i < D; ++i) for (int j = i + 1; j < D; ++j) {
-            const double b = gram[i * D + j];
-            if (std::abs(b) <= scale * 1e-12) continue;
-            changed = true;
-            const double x = gram[i * D + i], y = gram[j * D + j];
-            const double theta = 0.5 * std::atan2(2 * b, x - y), c = std::cos(theta), s = std::sin(theta);
-            for (int z = 0; z < D; ++z) {
-                if (z != i && z != j) {
-                    const double u = gram[z * D + i], v = gram[z * D + j];
-                    gram[z * D + i] = gram[i * D + z] = c * u + s * v;
-                    gram[z * D + j] = gram[j * D + z] = -s * u + c * v;
-                }
-                const double u = axes[z * D + i], v = axes[z * D + j];
-                axes[z * D + i] = c * u + s * v;
-                axes[z * D + j] = -s * u + c * v;
-            }
-            gram[i * D + i] = c*c*x + 2*c*s*b + s*s*y;
-            gram[j * D + j] = s*s*x - 2*c*s*b + c*c*y;
-            gram[i * D + j] = gram[j * D + i] = 0;
+__global__ void project(bfla_ink::Attention a,int rank,const float* means,const float* basis,
+                        __half* coeff,float* residual,int* offsets) {
+    const int k=blockIdx.x,h=blockIdx.y,d=threadIdx.x;
+    const size_t ix=size_t(k)*a.kv_heads+h;
+    __shared__ float part[D];
+    const float x=seal_key(a,k,h,d,part)-means[h*D+d];
+    const float* b=basis+size_t(h)*rank*D;
+    float error=x*x;
+    for (int r=0;r<rank;++r) {
+        part[d]=x*b[r*D+d];
+        __syncthreads();
+        for (int hop=D/2;hop;hop/=2) {
+            if (d<hop) part[d]+=part[d+hop];
+            __syncthreads();
         }
-        if (!changed) break;
+        const float c=part[0];
+        if (!d) { coeff[ix*rank+r]=__float2half(c); error=fmaf(-c,c,error); }
+        __syncthreads();
     }
-    int order[D];
-    std::iota(order, order + D, 0);
-    std::stable_sort(order, order + D, [&](int i, int j) { return gram[i * D + i] > gram[j * D + j]; });
-    for (int r = 0; r < rank; ++r) for (int d = 0; d < D; ++d) basis[r * D + d] = axes[d * D + order[r]];
+    part[d]=d ? x*x : error;
+    __syncthreads();
+    if (!d) {
+        for (int j=1;j<D;++j) error+=part[j];
+        residual[ix]=error;
+        bool forced=k==0;
+        for (int i=0;!forced && i<a.image_count;++i) {
+            const auto span=a.image_spans[i];
+            forced=unsigned(k)>=span.first && unsigned(k)-span.first<span.count;
+        }
+        offsets[ix]=forced ? -2 : -1;
+    }
+}
+__global__ void exceptions(int n,int heads,int recent,int budget,const float* residual,int* offsets,int* count) {
+    const int h=blockIdx.x;
+    for (int pass=0;pass<budget;++pass) {
+        int best=-1;
+        for (int k=1;k<n-recent;++k) {
+            const auto ix=size_t(k)*heads+h;
+            if (offsets[ix]==-1 && (best<0 || residual[ix]>residual[size_t(best)*heads+h])) best=k;
+        }
+        if (best<0) break;
+        offsets[size_t(best)*heads+h]=-2;
+    }
+    for (int k=0;k<n;++k) {
+        auto& i=offsets[size_t(k)*heads+h];
+        if (i==-2 || k>=n-recent) i=atomicAdd(count,1);
+    }
+}
+__global__ void copy_exceptions(bfla_ink::Attention a,const int* offsets,float* exact) {
+    const auto ix=size_t(blockIdx.x)*a.kv_heads+blockIdx.y;
+    const int dest=offsets[ix];
+    __shared__ float w[D];
+    if (dest>=0) exact[size_t(dest)*D+threadIdx.x]=seal_key(a,blockIdx.x,blockIdx.y,threadIdx.x,w);
 }
 bool same_slot(const Visit& a, const Visit& b) {
     return a.sequence == b.sequence && a.visit_slot == b.visit_slot;
@@ -163,80 +245,67 @@ struct Bank::Impl {
         }
         const size_t count = size_t(n) * heads;
         if (count > INT_MAX) return Result::invalid;
-        std::vector<float> keys(count * D), means(heads * D), axes(size_t(heads) * p.rank * D),
-                           coeff(count * p.rank), exact;
-        std::vector<int> offsets(count, -1), order(n);
-        std::vector<double> residual(n);
-        std::vector<kv::Range> images(a.image_count);
-        if (cudaMemcpy(keys.data(), a.k, keys.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
-            (!images.empty() && cudaMemcpy(images.data(), a.image_spans, images.size() * sizeof(kv::Range),
-                                          cudaMemcpyDeviceToHost) != cudaSuccess)) return Result::cuda_failure;
-        for (int h = 0; h < heads; ++h) {
-            float* mean = means.data() + h * D;
-            float* basis = axes.data() + size_t(h) * p.rank * D;
-            basis_for(keys.data(), n, heads, h, p.rank, mean, basis);
-            for (int k = 0; k < n; ++k) {
-                const size_t ix = size_t(k) * heads + h;
-                const float* x = keys.data() + ix * D;
-                double norm = 0;
-                for (int d = 0; d < D; ++d) { const double z = x[d] - mean[d]; norm += z * z; }
-                for (int r = 0; r < p.rank; ++r) {
-                    double c = 0;
-                    for (int d = 0; d < D; ++d) c += (x[d] - mean[d]) * basis[r * D + d];
-                    coeff[ix * p.rank + r] = c;
-                    norm -= c * c;
-                }
-                residual[k] = norm;
-            }
-            const auto preserve = [&](int k) {
-                const size_t ix = size_t(k) * heads + h;
-                if (offsets[ix] >= 0) return;
-                offsets[ix] = int(exact.size() / D);
-                exact.insert(exact.end(), keys.data() + ix * D, keys.data() + (ix + 1) * D);
-            };
-            for (int k = 0; k < n; ++k) {
-                if (!k || k >= n - p.recent_rows || std::any_of(images.begin(), images.end(), [&](kv::Range span) {
-                    return unsigned(k) >= span.first && unsigned(k) - span.first < span.count;
-                })) preserve(k);
-            }
-            std::iota(order.begin(), order.end(), 0);
-            const auto budget = std::min(p.exact_rows, n);
-            if (budget) {
-                std::partial_sort(order.begin(), order.begin() + budget, order.end(), [&](int i, int j) {
-                    const bool eligible_i = offsets[size_t(i) * heads + h] < 0;
-                    const bool eligible_j = offsets[size_t(j) * heads + h] < 0;
-                    if (eligible_i != eligible_j) return eligible_i;
-                    return residual[i] == residual[j] ? i < j : residual[i] > residual[j];
-                });
-                for (int j = 0; j < budget; ++j) preserve(order[j]);
-            }
+        const int tile_rows=a.layout ? std::min(n,128) : 0;
+        const size_t floats=size_t(heads)*D*(1+p.rank+D+tile_rows)+count;
+        const size_t coeff_words=(count*p.rank+1)/2;
+        struct Scratch { void* data=nullptr; ~Scratch() { if (data) cudaFree(data); } } scratch;
+        if (cudaMalloc(&scratch.data,(floats+coeff_words)*sizeof(float)+(count+1)*sizeof(int))!=cudaSuccess)
+            return Result::cuda_failure;
+        auto* means=static_cast<float*>(scratch.data);
+        auto* basis=means+heads*D;
+        auto* coeff_storage=basis+size_t(heads)*p.rank*D;
+        auto* coeff=reinterpret_cast<__half*>(coeff_storage);
+        auto* gram=coeff_storage+coeff_words;
+        auto* residual=gram+size_t(heads)*D*D;
+        auto* tile=residual+count;
+        auto* offsets=reinterpret_cast<int*>(tile+size_t(tile_rows)*heads*D);
+        auto* exact_count=offsets+count;
+        if (cudaMemsetAsync(exact_count,0,sizeof(int),stream)!=cudaSuccess) return Result::cuda_failure;
+        if (cudaMemsetAsync(means,0,size_t(heads)*D*sizeof(float),stream)!=cudaSuccess ||
+            cudaMemsetAsync(gram,0,size_t(heads)*D*D*sizeof(float),stream)!=cudaSuccess) return Result::cuda_failure;
+        const int step=tile_rows ? tile_rows : n;
+        for (int first=0;first<n;first+=step) {
+            const int len=std::min(n-first,step);
+            if (tile_rows) unpack_tile<<<dim3(len,heads),D,0,stream>>>(a,first,tile);
+            center<<<heads,D,0,stream>>>(tile_rows ? tile : a.k,means,len,heads,n,first+len==n);
         }
-        const size_t bytes = (means.size() + axes.size() + coeff.size() + exact.size() + count * D) * sizeof(float)
-                           + count * sizeof(int);
+        for (int first=0;first<n;first+=step) {
+            const int len=std::min(n-first,step);
+            if (tile_rows) unpack_tile<<<dim3(len,heads),D,0,stream>>>(a,first,tile);
+            covariance<<<dim3(D,heads),D,0,stream>>>(tile_rows ? tile : a.k,means,gram,len,heads);
+        }
+        factor<<<heads,D,0,stream>>>(gram,basis,p.rank);
+        project<<<dim3(n,heads),D,0,stream>>>(a,p.rank,means,basis,coeff,residual,offsets);
+        exceptions<<<heads,1,0,stream>>>(n,heads,p.recent_rows,p.exact_rows,residual,offsets,exact_count);
+        int exact_rows;
+        if (cudaGetLastError()!=cudaSuccess ||
+            cudaMemcpyAsync(&exact_rows,exact_count,sizeof(int),cudaMemcpyDeviceToHost,stream)!=cudaSuccess ||
+            cudaStreamSynchronize(stream)!=cudaSuccess) return Result::cuda_failure;
+        const size_t value_bytes=count*(a.layout==0 ? D*sizeof(float) : a.layout==3 ? 66 : 50);
+        const size_t bytes=(size_t(heads)*D*(1+p.rank)+coeff_words+size_t(exact_rows)*D)*sizeof(float)
+                            +count*sizeof(int)+value_bytes;
         vmm::VmmKvPlane next;
         int device;
-        if (cudaGetDevice(&device) != cudaSuccess) return Result::cuda_failure;
+        if (cudaGetDevice(&device)!=cudaSuccess) return Result::cuda_failure;
         size_t granularity;
-        if (!vmm::query_vmm_support(device, &granularity)) return Result::vmm_failure;
-        const size_t pages = (bytes - 1) / granularity + 1;
-        if (!next.reserve(pages, granularity, device, stream) || !next.ensure_mapped(0, pages, stream))
+        if (!vmm::query_vmm_support(device,&granularity)) return Result::vmm_failure;
+        const size_t pages=(bytes-1)/granularity+1;
+        if (!next.reserve(pages,granularity,device,stream) || !next.ensure_mapped(0,pages,stream))
             return Result::vmm_failure;
-        auto* cursor = static_cast<std::byte*>(next.data());
-        bool success = true;
-        const auto upload = [&](const auto* data, size_t count, cudaMemcpyKind kind) {
-            const auto* dest = reinterpret_cast<decltype(data)>(cursor);
-            const auto size = count * sizeof(*data);
-            if (success && size) success = cudaMemcpyAsync(cursor, data, size, kind, stream) == cudaSuccess;
-            cursor += size;
-            return dest;
-        };
-        const Packed built{upload(means.data(), means.size(), cudaMemcpyHostToDevice),
-                           upload(axes.data(), axes.size(), cudaMemcpyHostToDevice),
-                           upload(coeff.data(), coeff.size(), cudaMemcpyHostToDevice),
-                           upload(exact.data(), exact.size(), cudaMemcpyHostToDevice),
-                           upload(a.v, count * D, cudaMemcpyDeviceToDevice),
-                           upload(offsets.data(), offsets.size(), cudaMemcpyHostToDevice), n, p.rank};
-        if (cudaStreamSynchronize(stream) != cudaSuccess || !success) return Result::cuda_failure;
+        auto* m=static_cast<float*>(next.data());
+        auto* b=m+heads*D;
+        auto* c=b+size_t(heads)*p.rank*D;
+        auto* x=c+coeff_words;
+        auto* o=reinterpret_cast<int*>(x+size_t(exact_rows)*D);
+        auto* values=reinterpret_cast<float*>(o+count);
+        const size_t projection_bytes=reinterpret_cast<char*>(gram)-reinterpret_cast<char*>(means);
+        const bool copied=cudaMemcpyAsync(m,means,projection_bytes,cudaMemcpyDeviceToDevice,stream)==cudaSuccess &&
+            cudaMemcpyAsync(values,a.v,value_bytes,cudaMemcpyDeviceToDevice,stream)==cudaSuccess &&
+            cudaMemcpyAsync(o,offsets,count*sizeof(int),cudaMemcpyDeviceToDevice,stream)==cudaSuccess;
+        if (copied) copy_exceptions<<<dim3(n,heads),D,0,stream>>>(a,offsets,x);
+        const auto launch=cudaGetLastError();
+        if (cudaStreamSynchronize(stream)!=cudaSuccess || !copied || launch!=cudaSuccess) return Result::cuda_failure;
+        const Packed built{m,b,x,values,reinterpret_cast<const __half*>(c),o,n,p.rank,a.layout};
         discard();
         plane = std::move(next); packed = built;
         native_k = a.k; native_v = a.v;
@@ -244,7 +313,7 @@ struct Bank::Impl {
         return Result::ok;
     }
 };
-Bank::Bank(cudaStream_t s) : impl_(new Impl{s}) {}
+Bank::Bank(cudaStream_t s) : impl_(new Impl{}) { impl_->stream=s; }
 Bank::~Bank() {
     if (impl_->plane.valid()) {
         if (impl_->mutable_now() != Result::ok) std::terminate();
@@ -269,8 +338,9 @@ Result Bank::advance(const Visit& v) {
         old.commit_epoch.layout_generation!=v.commit_epoch.layout_generation ||
         v.commit_epoch.revision<=old.commit_epoch.revision ||
         v.commit_epoch.committed<old.commit_epoch.committed) return Result::stale;
-    if (impl_->graph) return Result::graph_live;
-    if (auto r=impl_->outside_capture();r!=Result::ok) return r;
+    // Graph decode may publish a newly committed tail, but may not replace
+    // the revision of the same captured frontier.
+    if (impl_->graph && v.commit_epoch.committed==old.commit_epoch.committed) return Result::graph_live;
     impl_->state.visit=v;
     return Result::ok;
 }
@@ -331,7 +401,7 @@ Result Bank::punch_native(const Visit& v, vmm::VmmKvPlane& k, vmm::VmmKvPlane& v
     if (save(v, snapshot) != Result::ok || !impl_->plane.valid()) return Result::stale;
     const size_t width = size_t(snapshot.kv_heads) * D * sizeof(float);
     const size_t end = impl_->packed.rows;
-    if (k.data() != impl_->native_k || values.data() != impl_->native_v ||
+    if (impl_->packed.layout || k.data() != impl_->native_k || values.data() != impl_->native_v ||
         &k == &values || k.device() != impl_->plane.device() || values.device() != k.device() ||
         k.row_bytes() != width || values.row_bytes() != width || k.max_rows() < end || values.max_rows() < end)
         return Result::invalid;
@@ -340,6 +410,7 @@ Result Bank::punch_native(const Visit& v, vmm::VmmKvPlane& k, vmm::VmmKvPlane& v
     bytes += values.punch_hole(0, end, impl_->stream, true);
     return Result::ok;
 }
+std::size_t Bank::mapped_bytes() const noexcept { return impl_->plane.mapped_bytes(); }
 Result Bank::acquire_graph(std::uint64_t epoch) {
     if (!epoch) return Result::invalid;
     if (auto r = impl_->outside_capture(); r != Result::ok) return r;
@@ -362,8 +433,15 @@ Result Bank::attend(const Visit& v, const bfla_ink::Attention& a, bool swa, std:
     if (cudaStreamIsCapturing(impl_->stream, &status) != cudaSuccess) return Result::cuda_failure;
     if ((!epoch && status != cudaStreamCaptureStatusNone) || (epoch && epoch != impl_->graph)) return Result::graph_live;
     if (!impl_->plane.valid()) return Result::stale;
-    if (a.kv_heads != snapshot.kv_heads || uint64_t(a.first_position) + a.rows > v.commit_epoch.committed) return Result::invalid;
-    decode<<<dim3(a.heads, a.rows), D, 0, impl_->stream>>>(a, impl_->packed);
-    return cudaGetLastError() == cudaSuccess ? Result::ok : Result::cuda_failure;
+    if (a.kv_heads != snapshot.kv_heads || a.layout!=impl_->packed.layout ||
+        uint64_t(a.first_position) + a.rows > v.commit_epoch.committed) return Result::invalid;
+    const auto run = [&]<int L>() {
+        return ink_tile::launch(Sealed<L>{impl_->packed,a.k,a.v},a.q,a.r,a.relative_bias,a.sink,a.gate,
+            a.output,a.device_positions,a.first_position,a.rows,a.heads,a.kv_heads,a.relative_dim,
+            a.relative_extent,a.capacity,a.decode_work,a.decode_work_floats,impl_->stream);
+    };
+    const bool ok=a.layout==0 ? run.operator()<0>() : a.layout==1 ? run.operator()<1>() :
+        a.layout==2 ? run.operator()<2>() : run.operator()<3>();
+    return ok ? Result::ok : Result::cuda_failure;
 }
 }

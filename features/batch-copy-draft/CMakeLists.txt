@@ -45,7 +45,9 @@ if(HERD_FEATURE_BATCH_COPY_DRAFT_ENABLED)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_test.py $<TARGET_FILE:strata-poly>)
         add_test(NAME herd.batch_copy_draft_bgen COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/bgen_test.py $<TARGET_FILE:strata-poly>)
-        set_tests_properties(herd.batch_copy_draft_bgen PROPERTIES
+        add_test(NAME herd.batch_copy_draft_inkling_bgen COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/inkling_bgen_test.py $<TARGET_FILE:strata-poly>)
+        set_tests_properties(herd.batch_copy_draft_bgen herd.batch_copy_draft_inkling_bgen PROPERTIES
             LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 2320)
     endif()
 endif()

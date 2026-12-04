@@ -9,11 +9,25 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <cstdint>
+
+extern "C" void herd_ds_transpose_k(const void*, float*, int, int, int, void*);
+
+extern "C" void herd_ds_markov_input(const float*, const void*, const int32_t*, float*, int, void*);
 
 namespace {
 using namespace strata;
 using namespace strata::poly;
 void (*original_load)(Inkling2*);
+void (*original_markov)(const float*, const uint16_t*, const int32_t*, float*, int, void*);
+void markov(const float* state, const uint16_t* w1, const int32_t* prev, float* in, int rank, void* stream) {
+    const uintptr_t tagged = reinterpret_cast<uintptr_t>(w1);
+    const unsigned tag = tagged & 3;
+    if (!tag) return original_markov(state, w1, prev, in, rank, stream);
+    if (rank != 256 || tag > 2) throw std::runtime_error("dspark-q4km: invalid Markov encoding");
+    herd_ds_markov_input(state, reinterpret_cast<const void*>(tagged & ~uintptr_t(3)), prev, in, tag == 1 ? 12 : 14, stream);
+    ck(cudaGetLastError(), "dspark-q4km Markov input");
+}
 
 void load(Inkling2* e) {
     const Shards& f = *e->ds_file_;
@@ -79,36 +93,62 @@ void load(Inkling2* e) {
     e->ds_mask_ = f32("mask_embd.weight", E); e->ds_norm_ = f32("output_norm.weight", E);
     e->ds_mnorm_ = f32("dspark_norm.weight", E); e->ds_jb_ = f32("joint_proj.bias", 3 * R);
     e->ds_ob_ = f32("dspark_hidden_out.bias", E);
-    e->ds_w1_ = static_cast<uint16_t*>(upload(find("markov_w1.weight", kTypeBF16, R, V)));
+    {
+        const TensorInfo* t = f.find("markov_w1.weight");
+        if (!t || (t->type != kTypeBF16 && t->type != 12 && t->type != 14) ||
+            (t->type != kTypeBF16 && R != 256))
+            throw std::runtime_error(e->opt_.draft_model + ": unsupported markov_w1.weight");
+        find("markov_w1.weight", t->type, R, V);
+        uintptr_t p = reinterpret_cast<uintptr_t>(upload(t));
+        e->ds_w1_ = reinterpret_cast<uint16_t*>(p | (t->type == 12 ? 1 : t->type == 14 ? 2 : 0));
+    }
     {
         const uint64_t in = 2 * R + 2 * E;
-        const TensorInfo* t = find("joint_proj.weight", kTypeBF16, in, 3 * R);
+        const TensorInfo* t = f.find("joint_proj.weight");
+        if (!t || (t->type != kTypeBF16 && t->type != 12 && t->type != 14) ||
+            (t->type != kTypeBF16 && (2 * R % 256 || E % 256)) ||
+            (t->type == kTypeBF16 && (reinterpret_cast<uintptr_t>(e->ds_w1_) & 3)))
+            throw std::runtime_error(e->opt_.draft_model + ": unsupported joint_proj.weight");
+        find("joint_proj.weight", t->type, in, 3 * R);
         f.payload(*t);
-        const auto* w = reinterpret_cast<const uint16_t*>(f.data(*t));
-        std::vector<uint16_t> sp(3 * R * 2 * R), h(3 * R * E), c(3 * R * E);
+        const size_t unit = t->type == kTypeBF16 ? 2 : (t->type == 12 ? 144 : 210);
+        const auto bytes = [&](uint64_t n) { return t->type == kTypeBF16 ? size_t(n * unit) : size_t(n / 256 * unit); };
+        const size_t sp_bytes = bytes(2 * R), e_bytes = bytes(E), row_bytes = bytes(in);
+        const auto* w = reinterpret_cast<const uint8_t*>(f.data(*t));
+        std::vector<uint8_t> sp(3 * R * sp_bytes), h(3 * R * e_bytes), c(3 * R * e_bytes);
         for (uint64_t o = 0; o < 3 * R; ++o) {
-            std::memcpy(&sp[o * 2 * R], w + o * in, 2 * R * 2);
-            std::memcpy(&h[o * E], w + o * in + 2 * R, E * 2);
-            std::memcpy(&c[o * E], w + o * in + 2 * R + E, E * 2);
+            std::memcpy(&sp[o * sp_bytes], w + o * row_bytes, sp_bytes);
+            std::memcpy(&h[o * e_bytes], w + o * row_bytes + sp_bytes, e_bytes);
+            std::memcpy(&c[o * e_bytes], w + o * row_bytes + sp_bytes + e_bytes, e_bytes);
         }
-        const auto up = [&](const std::vector<uint16_t>& v, uint64_t n) {
-            void* d = e->dmalloc(v.size() * 2, "the drafter");
-            ck(cudaMemcpy(d, v.data(), v.size() * 2, cudaMemcpyHostToDevice), "the drafter");
-            return Dev{d, kTypeBF16, int(n), int(3 * R)};
+        const auto up = [&](const std::vector<uint8_t>& v, uint64_t n) {
+            void* d = e->dmalloc(v.size(), "the drafter");
+            ck(cudaMemcpy(d, v.data(), v.size(), cudaMemcpyHostToDevice), "the drafter");
+            return Dev{d, t->type, int(n), int(3 * R)};
         };
         e->ds_wsp_ = up(sp, 2 * R); e->ds_wh_ = up(h, E); e->ds_wf_ = up(c, E);
     }
     {
-        const TensorInfo* t = find("dspark_hidden_out.weight", kTypeBF16, R, E);
-        f.payload(*t);
-        const auto* w = reinterpret_cast<const uint16_t*>(f.data(*t));
-        std::vector<float> wt(R * E);
-        for (uint64_t i = 0; i < E; ++i) for (uint64_t r = 0; r < R; ++r) {
-            const uint32_t bits = uint32_t(w[i * R + r]) << 16;
-            std::memcpy(&wt[r * E + i], &bits, 4);
+        const TensorInfo* t = f.find("dspark_hidden_out.weight");
+        if (!t || (t->type != kTypeBF16 && t->type != 12 && t->type != 14) ||
+            (t->type != kTypeBF16 && R % 256))
+            throw std::runtime_error(e->opt_.draft_model + ": unsupported dspark_hidden_out.weight");
+        find("dspark_hidden_out.weight", t->type, R, E);
+        e->ds_wt_ = static_cast<float*>(e->dmalloc(R * E * sizeof(float), "the drafter's fold scratch"));
+        if (t->type == kTypeBF16) {
+            f.payload(*t);
+            const auto* w = reinterpret_cast<const uint16_t*>(f.data(*t));
+            std::vector<float> wt(R * E);
+            for (uint64_t i = 0; i < E; ++i) for (uint64_t r = 0; r < R; ++r) {
+                const uint32_t bits = uint32_t(w[i * R + r]) << 16;
+                std::memcpy(&wt[r * E + i], &bits, 4);
+            }
+            ck(cudaMemcpy(e->ds_wt_, wt.data(), wt.size() * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
+        } else {
+            void* packed = upload(t);
+            herd_ds_transpose_k(packed, e->ds_wt_, E, R, t->type, e->st_);
+            ck(cudaGetLastError(), "dspark-q4km hidden_out transpose");
         }
-        e->ds_wt_ = static_cast<float*>(e->dmalloc(wt.size() * 4, "the drafter"));
-        ck(cudaMemcpy(e->ds_wt_, wt.data(), wt.size() * 4, cudaMemcpyHostToDevice), "the drafter");
     }
     e->ds_fold_ = Dev{e->dmalloc(V * (R / 32) * 34, "the drafter"), 8u, int(R), int(V)};
     e->ds_fold_b_ = static_cast<float*>(e->dmalloc(V * 4, "the drafter"));
@@ -119,6 +159,11 @@ void load(Inkling2* e) {
     e->h_ds_row_ = static_cast<float*>(e->hmalloc(E * 4, "pinned memory"));
     e->h_ds_at_ = static_cast<long long*>(e->hmalloc((2 * Inkling2::kDsRows + 1) * sizeof(long long), "pinned memory"));
     e->ds_fold();
+    const auto wt = std::find(e->dev_allocs_.begin(), e->dev_allocs_.end(), e->ds_wt_);
+    if (wt == e->dev_allocs_.end()) throw std::runtime_error("dspark-q4km: fold scratch not owned");
+    ck(cudaFree(e->ds_wt_), "the drafter's fold scratch");
+    e->dev_allocs_.erase(wt);
+    e->ds_wt_ = nullptr;
     const bool screen_ok = (e->output_.type == 8u || e->output_.type == 12u || e->output_.type == 13u) &&
                            ds_screens(e->n_embd_, e->ds_rank_) && e->every_expert_fits();
     if (screen_ok) {
@@ -138,6 +183,11 @@ int register_seams() {
     if (!target) { std::fprintf(stderr, "[herd] dspark-q4km: missing %s\n", symbol); std::abort(); }
     (void)herd::add_for("dspark-q4km", "dspark-q4km.load", target, herd::raw(&load),
                         reinterpret_cast<void**>(&original_load), nullptr);
+    constexpr const char* markov_symbol = "_ZN6strata4poly12ds_markov_inEPKfPKtPKiPfiPv";
+    target = herd::resolve(markov_symbol);
+    if (!target) { std::fprintf(stderr, "[herd] dspark-q4km: missing %s\n", markov_symbol); std::abort(); }
+    (void)herd::add_for("dspark-q4km", "dspark-q4km.markov", target, herd::raw(&markov),
+                        reinterpret_cast<void**>(&original_markov), nullptr);
     return 1;
 }
 }

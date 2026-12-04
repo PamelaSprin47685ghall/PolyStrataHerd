@@ -33,6 +33,7 @@ public:
     // Owner quiesces all other users and retains a way to restore evicted rows.
     Result punch_native(const Visit&, vmm::VmmKvPlane& keys, vmm::VmmKvPlane& values,
                         std::size_t& bytes);
+    std::size_t mapped_bytes() const noexcept;
     Result acquire_graph(std::uint64_t epoch);
     Result retire_graph(std::uint64_t epoch);
     // Query interval must end at or before the exclusive committed frontier.

@@ -23,14 +23,28 @@ struct Attention {
     const kv::Range* image_spans;
     int image_count, first_position, rows, heads, kv_heads, head_dim, relative_dim,
         relative_extent, capacity;
+    // When nonzero, k and v point to Inkling packed rows, not FP32.
+    int layout = 0;
+    const long long* device_positions = nullptr;
+    // Optional stream-ordered workspace; allows Hachi to split long keys.
+    float* decode_work = nullptr;
+    std::size_t decode_work_floats = 0;
 };
 struct Policy {
     int local_rows;
     float block_log_margin, subblock_log_margin;
+    // Zero retains the exact per-key selector. Otherwise rank and retain
+    // this many remote 32-row tiles, in addition to mandatory tiles.
+    int remote_tiles = 0;
 };
 // Non-owning scratch, rows * heads * (first_position + rows) floats.
 // Optional retained_mass has rows * heads entries and includes the sink.
-struct Scratch { float* logits; float* retained_mass; };
+struct Scratch {
+    float* logits;
+    float* retained_mass;
+    // Summary mode uses the same backing allocation but needs an explicit bound.
+    std::size_t floats = 0;
+};
 struct Snapshot { Visit visit; };
 
 // One instance per engine. Owner serializes calls. Only committed identity is

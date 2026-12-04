@@ -11,6 +11,9 @@
 #define HERD_RESIDENT_TRIM_POLICY_HPP
 
 #include <cstddef>
+#include <cstdint>
+#include <algorithm>
+#include <vector>
 
 namespace herd::resident_trim {
 
@@ -48,6 +51,41 @@ struct Scope {
         g_keep = prev;
     }
 };
+
+// Only full pages within an individually known GPU-resident span qualify.
+// Explicitly subtract pages touched by any CPU span, including shared boundaries.
+struct Span { std::uintptr_t begin, end; };
+inline bool partial_trim(bool all_cached, bool pool_off, bool plentiful) {
+    return !all_cached && pool_off && plentiful;
+}
+inline std::vector<Span> resident_pages(const std::vector<Span>& hot,
+                                        const std::vector<Span>& cold, std::size_t page) {
+    std::vector<Span> blocked, out;
+    for (const auto& s : cold) {
+        if (s.end <= s.begin) continue;
+        const auto begin = s.begin - s.begin % page;
+        const auto rem = s.end % page;
+        if (rem && s.end > UINTPTR_MAX - (page - rem)) return {};
+        blocked.push_back({begin, s.end + (rem ? page - rem : 0)});
+    }
+    std::sort(blocked.begin(), blocked.end(), [](const Span& a, const Span& b) { return a.begin < b.begin; });
+    for (const auto& s : hot) {
+        if (s.end <= s.begin) continue;
+        const auto rem = s.begin % page;
+        if (rem && s.begin > UINTPTR_MAX - (page - rem)) continue;
+        auto at = s.begin + (rem ? page - rem : 0);
+        const auto end = s.end - s.end % page;
+        for (const auto& b : blocked) {
+            if (b.end <= at) continue;
+            if (b.begin >= end) break;
+            if (b.begin > at) out.push_back({at, b.begin});
+            at = std::max(at, b.end);
+            if (at >= end) break;
+        }
+        if (at < end) out.push_back({at, end});
+    }
+    return out;
+}
 
 // The decision for one drop_pages() call made while inside trim().
 inline bool keep_drop(std::size_t span) {

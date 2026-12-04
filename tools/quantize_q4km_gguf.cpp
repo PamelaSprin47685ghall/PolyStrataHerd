@@ -42,13 +42,16 @@ void zeros(FILE* f, size_t n) {
     while (n) { const size_t k = std::min(n, sizeof(z)); write_all(f, z, k); n -= k; }
 }
 bool special(const std::string& n) {
-    return n == "markov_w1.weight" || n == "joint_proj.weight" || n == "dspark_hidden_out.weight" || n == "dspark_fuse.weight";
+    return n == "dspark_fuse.weight";
 }
+bool markov_q4 = false;
 ggml_type choose(const ggml_tensor* t) {
     const std::string n = t->name;
     if (ggml_n_dims(t) != 2 || special(n) || n.find("norm") != std::string::npos || t->ne[0] % 256) return t->type;
-    // The value and FFN-down projections have higher sensitivity in the ggml Q4_K_M recipe.
-    if (n.find("attn_v.weight") != std::string::npos || n.find("ffn_down.weight") != std::string::npos)
+    // Preserve precision for vocabulary, output and value projections.
+    if (n == "markov_w1.weight" && markov_q4) return GGML_TYPE_Q4_K;
+    if (n == "markov_w1.weight" || n == "dspark_hidden_out.weight" ||
+        n.find("attn_v.weight") != std::string::npos)
         return GGML_TYPE_Q6_K;
     return GGML_TYPE_Q4_K;
 }
@@ -64,7 +67,10 @@ void decode(ggml_type type, const uint8_t* src, float* dst, int64_t n) {
 }
 }
 int main(int argc, char** argv) {
-    if (argc != 3) { std::fprintf(stderr, "usage: %s INPUT.gguf OUTPUT.gguf\n", argv[0]); return 2; }
+    if (argc != 3 && !(argc == 4 && std::strcmp(argv[3], "--markov-q4") == 0)) {
+        std::fprintf(stderr, "usage: %s INPUT.gguf OUTPUT.gguf [--markov-q4]\n", argv[0]); return 2;
+    }
+    markov_q4 = argc == 4;
     try {
         Mapping input(argv[1]);
         struct stat a{}, b{};

@@ -1,4 +1,7 @@
 #include "grouped.hpp"
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#include "prefill.hpp"
+#endif
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include <cuda_runtime.h>
@@ -71,7 +74,11 @@ template<typename T> struct Device {
     ~Device() { ck(hipFree(p)); }
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
-    void put(const T* data, size_t n) const { ck(hipMemcpy(p, data, n * sizeof(T), hipMemcpyHostToDevice)); }
+    void put(const T* data, size_t n) const {
+        ck(hipMemcpy(p, data, n * sizeof(T), hipMemcpyHostToDevice));
+        // Pageable host copies can return after staging, before the device copy.
+        ck(hipDeviceSynchronize());
+    }
     void get(T* data, size_t n) const { ck(hipMemcpy(data, p, n * sizeof(T), hipMemcpyDeviceToHost)); }
 };
 
@@ -88,7 +95,13 @@ std::vector<T> weights(size_t n, std::mt19937& rng) {
         }
         const half d = __float2half(float(int(rng() % 101) - 50) * 0x1p-12f);
         if constexpr (requires { b.dm; }) b.dm = __halves2half2(d, __float2half(float(rng() % 31) * 0x1p-13f));
-        else b.d = d;
+        else if constexpr (requires { b.d; }) b.d = d;
+        else {
+            uint16_t bits;
+            std::memcpy(&bits, &d, sizeof(bits));
+            for (int i = 0; i < 4; ++i)
+                b.scales[2 * i + 1] = (b.scales[2 * i + 1] & 15) | (((bits >> (4 * i)) & 15) << 4);
+        }
     }
     return w;
 }
@@ -103,7 +116,10 @@ std::vector<float> read(const Device<float>& y, size_t n, hipStream_t stream) {
 void compare(const std::vector<float>& ref, const std::vector<float>& got, int type, int rows) {
     double error = 0, norm = 0, peak = 0, max_abs = 0;
     for (size_t i = 0; i < ref.size(); ++i) {
-        require(std::isfinite(ref[i]) && std::isfinite(got[i]), "nonfinite output", type, rows);
+        if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) {
+            std::fprintf(stderr, "nonfinite index=%zu upstream=%g candidate=%g\n", i, ref[i], got[i]);
+            require(false, "nonfinite output", type, rows);
+        }
         const double delta = double(got[i]) - ref[i];
         error += delta * delta;
         norm += double(ref[i]) * ref[i];
@@ -144,7 +160,7 @@ void capture(hipStream_t stream, const Device<float>& y, const std::vector<float
 template<typename W>
 void routed(int type, int k, int n, int x_every, const Device<block_q8_1>& x,
             std::mt19937& rng, hipStream_t stream) {
-    const int value_block = type == 8 ? 32 : type == 42 ? 64 : 256, sy = n + 3;
+    const int value_block = type == 8 || type == 20 ? 32 : type == 42 ? 64 : 256, sy = n + 3;
     const size_t matrix = size_t(n) * (k / value_block), offset = 2;
     // Prefixes contain exactly 50/64 and 75/104 unique assignments. Include
     // a persistent hot expert to exercise singleton, pair and >2 tiles.
@@ -224,6 +240,56 @@ void routed(int type, int k, int n, int x_every, const Device<block_q8_1>& x,
     std::printf("routed type=%d K=%d N=%d x_every=%d: R=1..16 upstream, batch and graph parity\n", type, k, n, x_every);
 }
 
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+template<typename W>
+void prompt(int type, int k, int quant, std::mt19937& rng, hipStream_t stream) {
+    constexpr int n = 128, rows = 49, matrices = 4;
+    const int32_t boundaries[] = {0, 0, 1, 16, rows};
+    const size_t per = size_t(n) * (k / quant);
+    const auto host = weights<W>(matrices * per, rng);
+    Device<W> w(host.size());
+    w.put(host.data(), host.size());
+    std::vector<half> h(size_t(k) * rows);
+    for (auto& v : h) v = __float2half(float(int(rng() % 129) - 64) / 128);
+    Device<half> x(h.size());
+    x.put(h.data(), h.size());
+    Device<int32_t> b(matrices + 1);
+    b.put(boundaries, matrices + 1);
+    Device<float> a(rows * n), y(rows * n);
+    require(ref::gemm_iq_f16_grouped(type, w.p, per * sizeof(W), n, k, x.p, k, b.p, matrices, 33, a.p, n,
+                                      stream), "upstream prefill refused", type);
+    auto launch = [&] {
+        require(gm::cuda_prefill(type, w.p, per * sizeof(W), n, k, x.p, k, b.p, matrices, 33, y.p, n,
+                                 stream), "grouped prefill refused", type);
+    };
+    launch();
+    const auto got = read(y, rows * n, stream);
+    compare(read(a, rows * n, stream), got, type, rows);
+    capture(stream, y, got, type, rows, launch);
+    std::printf("prefill type=%d K=%d ragged bounds: upstream and graph parity\n", type, k);
+    if (type == 19 || type == 42) return; // the default pack uses FP16 for these
+
+    const int nb = k / 32;
+    Device<float> raw(h.size());
+    std::vector<float> fp(h.size());
+    std::transform(h.begin(), h.end(), fp.begin(), [](half v) { return __half2float(v); });
+    raw.put(fp.data(), fp.size());
+    Device<uint8_t> q(size_t(rows) * (k + 2 * nb * sizeof(float)));
+    ref::gemm_iq_i8_quantize(raw.p, nullptr, k, rows, k, q.p, stream);
+    require(ref::gemm_iq_i8_grouped(type, w.p, per * sizeof(W), n, k, q.p, rows, b.p, matrices, 33,
+                                     nullptr, a.p, n, stream), "upstream INT8 prefill refused", type);
+    auto launch_i8 = [&] {
+        require(gm::cuda_prefill_i8(type, w.p, per * sizeof(W), n, k, q.p, rows, b.p, matrices, 33,
+                                     nullptr, y.p, n, stream, nullptr, nullptr), "grouped INT8 prefill refused", type);
+    };
+    launch_i8();
+    const auto got_i8 = read(y, rows * n, stream);
+    compare(read(a, rows * n, stream), got_i8, type, rows);
+    capture(stream, y, got_i8, type, rows, launch_i8);
+    std::printf("INT8 prefill type=%d K=%d: upstream and graph parity\n", type, k);
+}
+#endif
+
 void dense(int k, int n, int n2, const Device<block_q8_1>& x, std::mt19937& rng, hipStream_t stream) {
     const size_t second_offset = (size_t(n) * (k / 32) + 1) & ~size_t(1);
     const auto host = weights<block_q8_0>(second_offset + size_t(n2) * (k / 32), rng);
@@ -279,11 +345,20 @@ int main(int argc, char** argv) {
     Device<block_q8_1> x(host.size() / 32);
     ref::native_quantize_q8_1(raw.p, x.p, int(host.size()), 1, stream);
 #if defined(__CUDACC__) && !defined(__HIPCC__)
-    // GGUF IQ2_XXS, IQ1_S and Q2_0 must never enter a grouped weight decoder.
-    for (int type : {16, 19, 42})
-        require(!gm::routed_supported(type, 1024), "unsupported quant must fall back", type);
+    for (int type : {16, 17, 19, 20, 22, 29, 42})
+        require(gm::routed_supported(type, 1024), "Inkling expert type cannot fall back", type);
     if (head) return 77;
+    prompt<block_q8_0>(8, 2304, 32, rng, stream);
+    prompt<block_iq2_xxs>(16, 2304, 256, rng, stream);
+    prompt<block_iq2_xs>(17, 2304, 256, rng, stream);
+    prompt<block_iq1_s>(19, 2304, 256, rng, stream);
+    prompt<block_iq4_nl>(20, 1152, 32, rng, stream);
+    prompt<block_iq2_s>(22, 2304, 256, rng, stream);
+    prompt<block_iq1_m>(29, 2304, 256, rng, stream);
+    prompt<block_q2_0>(42, 1152, 64, rng, stream);
     dense(512, 64, 67, x, rng, stream);
+    routed<block_q2_0>(42, 1152, 67, 1, x, rng, stream);
+    routed<block_iq4_nl>(20, 1152, 67, 1, x, rng, stream);
     for (const int k : {512, 1024}) {
         routed<block_iq3_xxs>(18, k, 64, top, x, rng, stream);
         routed<block_iq3_s>(21, k, 64, top, x, rng, stream);
@@ -292,7 +367,7 @@ int main(int argc, char** argv) {
         routed<block_iq2_xs>(17, k, 64, top, x, rng, stream);
         routed<block_iq2_xxs>(16, k, 64, top, x, rng, stream);
         routed<block_iq1_s>(19, k, 64, top, x, rng, stream);
-        routed<block_q2_0>(42, k, 64, top, x, rng, stream);
+        routed<block_iq1_m>(29, k, 65, top, x, rng, stream);
     }
 #else
     if (head) {

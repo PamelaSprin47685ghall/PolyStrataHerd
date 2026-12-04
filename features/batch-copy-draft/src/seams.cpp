@@ -11,6 +11,7 @@
 #include <herd/patch.hpp>
 #include "engine.hpp"
 #include "qwen35.hpp"
+#include "inkling2.hpp"
 #include <leapquant/gdn_leap_gpu.hpp>
 
 #include <chrono>
@@ -168,14 +169,17 @@ struct Slot {
     }
 };
 
+bool inkling(const Engine& e) { return dynamic_cast<const strata::poly::Inkling2*>(&e) != nullptr; }
+
 bool eligible(const Engine& e) {
-    return dynamic_cast<const Qwen35*>(&e) && e.opt_.batch > 0 && e.opt_.window > 1 && e.opt_.draft &&
+    const bool model = (dynamic_cast<const Qwen35*>(&e) && e.opt_.draft) || inkling(e);
+    return model && e.opt_.batch > 0 && e.opt_.window > 1 &&
         herd::batch_copy::compatible_model(!e.opt_.draft_model.empty()) && !e.draft_ && !e.block_guess_ && !e.split_ &&
         e.opt_.kv_resident == 0 && !e.opt_.dump;
 }
 
 void allocate(Engine* e) {
-    if (!eligible(*e)) return original_alloc(e);
+    if (!eligible(*e) || inkling(*e)) return original_alloc(e);
     const bool lean = herd::batch_copy::lean_decode(*e);
     struct Scope { ~Scope() { lean_alloc = nullptr; } } scope;
     if (lean) lean_alloc = e;
@@ -223,7 +227,7 @@ void* dmalloc(Engine* e, size_t bytes, const char* name) {
 }
 
 void widen(Engine* e) {
-    if (!(serving && serving->engine == e && e->all_cached())) original_widen(e);
+    if (!(serving && serving->engine == e && !inkling(*e) && e->all_cached())) original_widen(e);
 }
 
 void router(Engine* e, const strata::poly::Layer& layer, int n) {
@@ -324,7 +328,7 @@ int serve(void* self) {
         herd::batch_copy::width(configured.lookup, e->max_window());
     const bool lean = herd::batch_copy::lean_decode(*e);
     if (!eligible(*e) || (!width && !lean)) return original_serve(self);
-    if (!e->step_snap_ || (!lean && !e->step_h_)) refuse("missing verifier scratch");
+    if (!inkling(*e) && (!e->step_snap_ || (!lean && !e->step_h_))) refuse("missing verifier scratch");
     Serving run{self, e, configured.lookup, width, trace_enabled()};
     struct Scope { ~Scope() { serving = nullptr; } } scope;
     serving = &run;
@@ -467,6 +471,54 @@ bool step(const void* closure) {
         // the chain, not its committed history, before returning to upstream.
         for (auto& sd : run.slots) sd.proposal.clear();
         return original_step(closure);
+    }
+    if (inkling(e)) {
+        std::array<int, max_slots> proposals{}, counts{};
+        int total = 0;
+        for (int i = 0; i < n; ++i) {
+            const int b = seqs[i] - 1;
+            const auto sl = slot(b);
+            auto& sd = run.slots[b];
+            proposals[i] = prepare(sl, sd, run);
+            counts[i] = herd::batch_copy::draft_room(sl.held().size(), e.max_context(),
+                std::min(sd.proposal.end - sd.proposal.begin, run.width));
+            total += counts[i];
+        }
+        if (!total) return original_step(closure);
+        const int home = e.bound();
+        struct Restore { Engine& e; int home; ~Restore() { e.hold(home); } } restore{e, home};
+        try {
+            for (int i = 0; i < n; ++i) {
+                const int b = seqs[i] - 1;
+                const auto sl = slot(b);
+                auto& draft = run.slots[b].proposal;
+                const int proposed = proposals[i];
+                const int offered = counts[i];
+                std::array<int32_t, herd::batch_copy::max_drafts + 1> tokens{};
+                tokens[0] = feed[i];
+                for (int j = 0; j < offered; ++j) tokens[j + 1] = draft.ids[draft.begin + j];
+                e.hold(seqs[i]);
+                e.eval_picks();
+                e.window(tokens.data(), offered + 1);
+                sl.held().push_back(feed[i]);
+                const int accepted = herd::batch_copy::accept_chain(draft, offered,
+                    [&](int j) { return e.picked(j); },
+                    [&](int32_t token) { return sl.emit(b, token, run); },
+                    [&](int32_t token) { sl.held().push_back(token); });
+                e.keep(1 + accepted);
+                if (!offered) draft.clear();
+                if (run.trace)
+                    std::fprintf(stderr, "[herd-batch-copy] active=%d proposed=%d offered=%d accepted=%d resident=%d/%d inkling_window=1\n",
+                                 n, proposed, offered, accepted, e.cached_experts(), e.total_experts());
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "strata-poly: batch: %s\n", error.what());
+            std::printf("ERR %s\n", error.what());
+            std::fflush(stdout);
+            return false;
+        }
+        std::fflush(stdout);
+        return true;
     }
     const bool lean = herd::batch_copy::lean_decode(e);
     if (lean && !e.all_cached()) return original_step(closure);

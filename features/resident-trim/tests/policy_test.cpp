@@ -72,6 +72,24 @@ int main() {
         expect(keep_drop(kTile), false, "no headroom keeps nothing");
     }
 
+    expect(partial_trim(false, true, true), true, "partial unpooled with headroom");
+    expect(partial_trim(true, true, true), false, "full keeps existing policy");
+    expect(partial_trim(false, false, true), false, "partial pooled excluded");
+    expect(partial_trim(false, true, false), false, "partial without headroom excluded");
+    {
+        const auto pages = resident_pages({{100, 4 * 4096 + 30}, {8 * 4096, 10 * 4096}},
+                                          {{2 * 4096 - 1, 2 * 4096 + 1},
+                                           {9 * 4096, 9 * 4096 + 1}}, 4096);
+        expect(pages.size() == 2, true, "only two safe spans");
+        if (pages.size() == 2) {
+            expect(pages[0].begin == 3 * 4096 && pages[0].end == 4 * 4096, true,
+                   "unaligned cold span protects both adjacent pages");
+            expect(pages[1].begin == 8 * 4096 && pages[1].end == 9 * 4096, true,
+                   "one cold byte protects its entire page");
+        }
+        expect(resident_pages({{1, 4095}}, {}, 4096).empty(), true, "incomplete hot page excluded");
+    }
+
     if (g_fail != 0) {
         std::printf("%d failure(s)\n", g_fail);
         return 1;

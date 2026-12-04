@@ -46,18 +46,22 @@ add_executable(herd-ink-kv-adapter-test "${CMAKE_CURRENT_LIST_DIR}/../ink_kv_ada
 target_include_directories(herd-ink-kv-adapter-test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include"
     "${CMAKE_SOURCE_DIR}/features/kv-runtime/include")
 add_test(NAME herd.ink_kv_adapter COMMAND herd-ink-kv-adapter-test)
+set(vmm "${CMAKE_CURRENT_LIST_DIR}/../../src/vmm_kv_plane.hip")
+set_source_files_properties("${vmm}" PROPERTIES LANGUAGE CUDA)
 add_executable(herd-cuda-ink-attention-test "${CMAKE_CURRENT_LIST_DIR}/../ink_kv_attention_test.cu"
     "${CMAKE_CURRENT_LIST_DIR}/../../src/ink_kv_attention.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/../../src/bfla_ink.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/../../src/hachi_ink.cu"
+    "${vmm}"
     "${CMAKE_CURRENT_LIST_DIR}/../../src/turbo3.hip"
     "${CMAKE_CURRENT_LIST_DIR}/../../src/turbo4.hip"
     "${CMAKE_CURRENT_LIST_DIR}/../../src/saw4.hip")
 target_include_directories(herd-cuda-ink-attention-test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include"
     "${CMAKE_SOURCE_DIR}/features/kv-runtime/include")
-set_target_properties(herd-cuda-ink-attention-test PROPERTIES CUDA_STANDARD 17)
+target_link_libraries(herd-cuda-ink-attention-test PRIVATE CUDA::cuda_driver)
+set_target_properties(herd-cuda-ink-attention-test PROPERTIES CUDA_STANDARD 20)
 add_test(NAME herd.cuda_ink_attention COMMAND herd-cuda-ink-attention-test)
 set_tests_properties(herd.cuda_ink_attention PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
-set(vmm "${CMAKE_CURRENT_LIST_DIR}/../../src/vmm_kv_plane.hip")
-set_source_files_properties("${vmm}" PROPERTIES LANGUAGE CUDA)
 add_executable(herd-cuda-vmm-test "${CMAKE_CURRENT_LIST_DIR}/../vmm_cuda_test.cu" "${vmm}")
 target_include_directories(herd-cuda-vmm-test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include")
 target_link_libraries(herd-cuda-vmm-test PRIVATE CUDA::cuda_driver)

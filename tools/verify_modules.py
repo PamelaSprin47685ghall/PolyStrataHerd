@@ -807,7 +807,7 @@ def check_manifest_and_dag(root: Path, report: Report) -> tuple[dict[str, Featur
     dspark = root / "features/dspark-q4km/CMakeLists.txt"
     if dspark.is_file():
         pins = dict(re.findall(r'"([^";]+);([a-f0-9]{64})"', read_text(dspark)))
-        required = {"src/poly/inkling2.cpp", "src/poly/inkling2.hpp", "src/poly/engine.hpp", "src/poly/runtime.hpp"}
+        required = {"src/poly/inkling2.cpp", "src/poly/inkling2.cu", "src/poly/inkling2.hpp", "src/poly/engine.hpp", "src/poly/runtime.hpp"}
         r.add(set(pins) == required, "dspark-q4km must pin its upstream loader and private ABI")
         for name in sorted(required & pins.keys()):
             source = root / "third_party/upstream/engine" / name
@@ -1784,18 +1784,18 @@ def check_grouped_moe_abi_pin(root: Path, report: Report) -> None:
 
     # Reviewed K-055 feature sources with the CUDA overlay, separate from the upstream ABI pins.
     feature_pins = {
-        "CMakeLists.txt": "62c382202760a21a1de18a283e5617c35d7b3982b645d6daf4d4bfca7d44d88b",
-        "src/decode.hip": "fe5270d313e8b1eb82c63a8f3b55e2fa56b640da499fd9a4df00fa50216579ea",
+        "CMakeLists.txt": "42adff12c2600075e42de16f897b1d0697761bd3d69e17ddd9501d2a9bd0da04",
+        "src/decode.hip": "5d9c247d82fe14e25ac2521a9c9bbfea9c0bf9cc221935fe81cfc5e44e8563e0",
         "src/decode.hpp": "20a7e52ed7fedb83db1a5547a32ca35abb5ddc91dfad32fec050808c023c6c3f",
-        "src/grouped.hip": "c5f4fde7d0cdb83410f865a9b6ad2350ec3e526897fed622965574b18819dcd0",
-        "src/grouped.hpp": "3d31a05ee2aff7380853b84c792e8f5f0461992700feeba8e4f408563cac72fd",
+        "src/grouped.hip": "857707b925b64a7eb9abe077da69aac5a505842dba1eef47e8f5e507c747b323",
+        "src/grouped.hpp": "99e1d69ec13f9914fc8720e82672b892a28bf55612077e8fb20dc89c47a86b78",
         "src/hook_pad.hpp": "4430e0714e0aa0c4f48359fa8cd6617a16e87d43cf1443179a62889e39d520b7",
         "src/prefill.hip": "3bd4fdf7104e7d2823eef4369ed166a2600051b1910b201498a5c23e75cb8a8a",
-        "src/prefill.hpp": "c02b854fe5d02f153757e4787346dc2be35e398a40be4f16af2941536a306d16",
-        "src/seams.cpp": "9ae101123e325a6404cd90020a7b5a97ea3267b198691df224a964fa85d8fb2e",
+        "src/prefill.hpp": "33de3f375f11bbf02f71aaa195683e01d45b2ad5f8890bd76a525f89507bae2d",
+        "src/seams.cpp": "6b6d4d89105157d36f1f30419a53fd7d615d47ff3e40de5a657b527b294fd86a",
         "tests/decode.hip": "72a94c68279ee10b58ae7d65ccc00a0f9593800feeb5ad32262371aeb1ae09c6",
         "tests/lin_pair.cpp": "2654a2058f388009961c5628316ac3998222f723c88a24738929656b65631990",
-        "tests/parity.hip": "4074f949ea8b2e92a726cc9d86af27f8d6f1180be6b8ce05fa8e8fd8b40fe18b",
+        "tests/parity.hip": "d811f56fca20b4d0dc37a28fb7aa9e282d6de1bc7e3613a4595f3fe09d8cc81b",
         "tests/prefill.hip": "592a611ca04aba619d4d0d04bce0184166502de19d03b9100256172b64a96267",
     }
     for name, expected in feature_pins.items():
