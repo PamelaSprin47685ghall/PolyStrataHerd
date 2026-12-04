@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace herd::ink_kv {
@@ -21,7 +22,7 @@ struct Attention {
 // geometry. The caller must guarantee cache visibility on the supplied stream.
 bool attend_decoded(const Attention& attention, void* stream) noexcept;
 bool attend_compressed(const Attention&, const void* keys, const void* values, int layout,
-                       const long long* at, void* stream) noexcept;
+                       const long long* at, float* scratch, std::size_t scratch_floats, void* stream) noexcept;
 // Decode the requested interval into absolute-position FP32 rows.
 bool decode_fp32(const void* keys, const void* values, float* output_k, float* output_v,
                  int heads, int first, int count, int layout, void* stream) noexcept;

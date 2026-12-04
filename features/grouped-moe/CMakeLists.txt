@@ -5,7 +5,7 @@ herd_declare_feature(grouped-moe
     SUMMARY "Grouped experts, multi-row FP32/Q8_0, and HIP fused MoE decode"
     OBJECTS src/seams.cpp
     HIP_SOURCES src/grouped.hip src/decode.hip src/prefill.hip
-    CUDA_SOURCES src/grouped.cu
+    CUDA_SOURCES src/grouped.cu src/decode.cu src/inkling_prefill.cu src/inkling_prefill_i8.cu
     PRIVATE_INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
         ${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda
     LINK_PRIVATE strata_kernels $<$<BOOL:${STRATA_ENABLE_HIP}>:strata_hip_runtime>
@@ -41,6 +41,9 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
     else()
         function(_herd_grouped_moe_cuda_hook_file)
             set_property(SOURCE "${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda/native_mmvq.cu"
+                                "${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels.cu"
+                                "${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda/iq_kernels.cu"
+                                "${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda/i8_mma.cu"
                 DIRECTORY "${HERD_UPSTREAM_ENGINE_DIR}" APPEND PROPERTY COMPILE_OPTIONS
                 "-Xcompiler=-fpatchable-function-entry=16,-fno-inline,-fcf-protection=none")
         endfunction()
@@ -73,7 +76,7 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
         $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control;-Wall;-Wextra;-Werror>)
     if(HERD_BUILD_TESTS)
         if(STRATA_ENABLE_CUDA)
-            add_executable(herd-grouped-moe-test tests/parity.cu src/grouped.cu)
+            add_executable(herd-grouped-moe-test tests/parity.cu src/grouped.cu src/inkling_prefill.cu src/inkling_prefill_i8.cu)
             set_target_properties(herd-grouped-moe-test PROPERTIES CUDA_STANDARD 20)
         else()
             add_executable(herd-grouped-moe-test tests/parity.hip src/grouped.hip)

@@ -143,13 +143,37 @@ void resident_drop(const std::uint8_t* p, std::size_t n) {
 }
 
 void resident_trim(void* self) {
-    // Read this engine's own state: a pooled engine's trim hands back the pages of the
-    // experts it did not keep, and a partially resident one needs all of its drops.
-    // Both run the upstream trim with nothing kept.
-    const auto* e = static_cast<const Engine*>(self);
-    Scope scope(should_keep(e->all_cached(), !e->pool_,
-                            memory_is_plentiful() && cgroup_has_room()));
+    auto* e = static_cast<Engine*>(self);
+    const bool plentiful = memory_is_plentiful() && cgroup_has_room();
+    const bool partial = herd::resident_trim::partial_trim(e->all_cached(), !e->pool_, plentiful) &&
+                         e->n_swap_ == 0 && e->mirror_of_.empty() && ::sysconf(_SC_PAGESIZE) == 4096;
+    Scope scope(should_keep(e->all_cached(), !e->pool_, plentiful));
     reinterpret_cast<void (*)(void*)>(g_trim)(self);
+    if (!partial) return;
+
+    using herd::resident_trim::Span;
+    std::vector<Span> hot, cold;
+    for (const auto& layer : e->layers_) {
+        if (!layer.moe) continue;
+        for (int i = 0; i < e->n_expert_; ++i) {
+            auto& spans = layer.slot[std::size_t(i)] ? hot : cold;
+            const auto add = [&](const std::uint8_t* p, std::size_t n) {
+                const auto a = reinterpret_cast<std::uintptr_t>(p);
+                if (p && n && n <= UINTPTR_MAX - a) spans.push_back({a, a + n});
+            };
+            add(layer.exp_gate + std::size_t(i) * layer.gu_stride, layer.gu_bytes);
+            add(layer.exp_up + std::size_t(i) * layer.u_stride, layer.u_bytes);
+            add(layer.exp_down + std::size_t(i) * layer.d_bytes, layer.d_bytes);
+        }
+    }
+    const auto pages = herd::resident_trim::resident_pages(hot, cold, 4096);
+    std::size_t advised = 0;
+    for (const auto& span : pages)
+        if (::madvise(reinterpret_cast<void*>(span.begin), span.end - span.begin, MADV_DONTNEED) == 0)
+            advised += span.end - span.begin;
+    if (const char* trace = std::getenv("HERD_RESIDENT_TRIM_TRACE"); trace && std::strcmp(trace, "1") == 0)
+        std::fprintf(stderr, "[herd-resident-trim] partial resident=%d/%d advised_bytes=%zu spans=%zu\n",
+                     e->cached_experts(), e->total_experts(), advised, pages.size());
 }
 
 // drop_pages lives in an anonymous namespace, so it has no dynamic symbol and

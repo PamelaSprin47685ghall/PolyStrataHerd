@@ -216,6 +216,10 @@ template<> struct Weight<18> : IqWeight<18, block_iq3_xxs> {};
 template<> struct Weight<21> : IqWeight<21, block_iq3_s> {};
 template<> struct Weight<22> : IqWeight<22, block_iq2_s> {};
 
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#include "inkling_weights.cuh"
+#endif
+
 // Preserve the native Q2_K 16-part block and four-wave K partition.
 template<> struct Weight<10> {
     using Block = block_q2_K;
@@ -381,12 +385,22 @@ __global__ void __launch_bounds__(128, 4) tiled_experts(MmvqIds ids, int nb, int
 
     const int x_stride = int(ids.x_stride / sizeof(block_q8_1));
     const auto* x = static_cast<const block_q8_1*>(ids.x);
-    constexpr int grid_words = Type == 18 ? 256 : Type == 21 ? 512 : 1;
+    constexpr int grid_words = Type == 18 ? 256 : Type == 21 || Type == 16 ? 512 :
+                               Type == 19 || Type == 29 ? 2048 : 1;
     __shared__ uint32_t grid[grid_words];
     if constexpr (Type == 18 || Type == 21) {
         for (int i = tid; i < grid_words; i += 128) grid[i] = Type == 18 ? iq3xxs_grid[i] : iq3s_grid[i];
         __syncthreads();
     }
+#if defined(__CUDA_ARCH__)
+    if constexpr (Type == 16 || Type == 19 || Type == 29) {
+        for (int i = tid; i < grid_words; i += 128) {
+            if constexpr (Type == 16) grid[i] = unsigned(iq2xxs_grid[i / 2] >> (32 * (i & 1)));
+            else grid[i] = iq1s_grid_gpu[i];
+        }
+        __syncthreads();
+    }
+#endif
     for (int g = int(blockIdx.y); g < group_count; g += int(gridDim.y)) {
         const auto* weights = reinterpret_cast<const typename W::Block*>(
             static_cast<const unsigned char*>(ids.table[groups->expert[g]]) + ids.offset);
@@ -398,8 +412,15 @@ __global__ void __launch_bounds__(128, 4) tiled_experts(MmvqIds ids, int nb, int
             const auto* x1 = x + (x_shift >= 0 ? slot1 >> x_shift : slot1 / ids.x_every) * x_stride;
 #pragma unroll
             for (int j = 0; j < Outputs; ++j) {
+#if defined(__CUDA_ARCH__)
+                // A 16-lane tile shares the warp shuffle mask with its neighbor.
+                const bool valid = out + j < n;
+                const auto* w = weights + size_t(valid ? out + j : n - 1) * nb;
+#else
                 if (out + j >= n) break;
+                constexpr bool valid = true;
                 const auto* w = weights + size_t(out + j) * nb;
+#endif
                 float a = 0, b = 0;
                 constexpr int logical_waves = Blocks && Blocks * W::lanes_per_block <= Lanes ? 1 : W::waves;
 #pragma unroll
@@ -418,11 +439,11 @@ __global__ void __launch_bounds__(128, 4) tiled_experts(MmvqIds ids, int nb, int
                 if (row + 1 < rows) {
                     float pair[] = {a, b};
                     const float v = ts::tsum<2, Lanes / 2>(pair, lane);
-                    if (lane == 0) ids.y[size_t(slot0) * ids.y_stride + out + j] = v;
-                    else if (lane == Lanes / 2) ids.y[size_t(slot1) * ids.y_stride + out + j] = v;
+                    if (valid && lane == 0) ids.y[size_t(slot0) * ids.y_stride + out + j] = v;
+                    else if (valid && lane == Lanes / 2) ids.y[size_t(slot1) * ids.y_stride + out + j] = v;
                 } else {
                     a = ts::tplain<Lanes / 2>(a);
-                    if (lane == 0) ids.y[size_t(slot0) * ids.y_stride + out + j] = a;
+                    if (valid && lane == 0) ids.y[size_t(slot0) * ids.y_stride + out + j] = a;
                 }
             }
         }
@@ -450,6 +471,42 @@ void launch_experts(const MmvqIds& ids, int count, int k, int n, hipStream_t str
     }
     tiled_experts<Type, 32, 2><<<dim3((n - 1) / 8 + 1, tiles_y), 128, 0, stream>>>(ids, nb, n, x_shift);
 }
+
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+template<int T>
+__global__ void direct_experts(strata::kernels::MmvqSlots args, int nb) {
+    using W = Weight<T>;
+    const int slot = blockIdx.y;
+    const int lane = threadIdx.x % 32, col = blockIdx.x * 4 + threadIdx.x / 32;
+    const int part = lane % W::lanes_per_block;
+    constexpr int size = T == 16 ? 512 : T == 19 || T == 29 ? 2048 : 1;
+    __shared__ uint32_t grid[size];
+    if constexpr (size > 1) {
+        for (int i = threadIdx.x; i < size; i += blockDim.x) {
+            if constexpr (T == 16) grid[i] = unsigned(iq2xxs_grid[i / 2] >> (32 * (i & 1)));
+            else grid[i] = iq1s_grid_gpu[i];
+        }
+        __syncthreads();
+    }
+    const auto* w = static_cast<const typename W::Block*>(args.w[slot]) + size_t(col) * nb;
+    const auto* x = static_cast<const block_q8_1*>(args.x[slot]);
+    float sum = 0.f;
+    if constexpr (T == 20 || T == 42) {
+        // Stock assigns the down product's K fragments to separate logical
+        // warps before adding their partials. Keep that order in one warp.
+        for (int k = lane / 2; k < nb; k += 16) {
+            float partial = 0.f;
+            partial += W::load(w[k], part, grid).apply(x + k * (W::k / 32), part);
+            sum += partial;
+        }
+    } else {
+        for (int k = lane / W::lanes_per_block; k < nb; k += 32 / W::lanes_per_block)
+            sum += W::load(w[k], part, grid).apply(x + k * (W::k / 32), part);
+    }
+    sum = ts::tplain<16>(sum);
+    if (lane == 0) args.y[slot][col] = sum;
+}
+#endif
 
 // K=512 only uses logical waves 0 and 1. Compute their partials in
 // one hardware wave and keep the reduction independent of the row count.
@@ -520,6 +577,11 @@ bool routed_supported(int type, int k) {
     // On cold VRAM the short native Q2_K and both Q5_K / routed Q8_0
     // shapes did not beat stock. Do not incur grouping for these calls.
     switch (type) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    case 20: return k % 32 == 0;
+    case 42: return k % 64 == 0;
+    case 16: case 19: case 29: return k % 256 == 0;
+#endif
     case 17: case 18: case 21: case 22: return true;
     case 10: return k > 512;
     default: return false;
@@ -530,6 +592,13 @@ bool routed(int type, const MmvqIds& ids, int count, int k, int n, void* stream)
     if (!routed_supported(type, k)) return false;
     switch (type) {
 #define HERD_ROUTED(T) case T: launch_experts<T>(ids, count, k, n, static_cast<hipStream_t>(stream)); break
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    HERD_ROUTED(16);
+    HERD_ROUTED(19);
+    HERD_ROUTED(20);
+    HERD_ROUTED(29);
+    HERD_ROUTED(42);
+#endif
     HERD_ROUTED(10);
     HERD_ROUTED(17);
     HERD_ROUTED(18);
@@ -541,6 +610,24 @@ bool routed(int type, const MmvqIds& ids, int count, int k, int n, void* stream)
     check_launch("grouped routed MMVQ");
     return true;
 }
+
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+bool cuda_direct(int type, const strata::kernels::MmvqSlots& args, int count, int k, int n, void* stream) {
+    const bool down = (type == 20 || type == 42) && k == 1152;
+    const bool gate = (type == 16 || type == 17 || type == 19 || type == 22 || type == 29) && k == 2304;
+    if ((!down && !gate) || n != 2304) return false;
+    const auto s = static_cast<hipStream_t>(stream);
+    const dim3 grid(n / 4, count);
+#define DIRECT(T) case T: direct_experts<T><<<grid, 128, 0, s>>>(args, k / Weight<T>::k); break
+    switch (type) {
+    DIRECT(16); DIRECT(17); DIRECT(19); DIRECT(20); DIRECT(22); DIRECT(29); DIRECT(42);
+    default: return false;
+    }
+#undef DIRECT
+    check_launch("Inkling2 resident expert MMVQ");
+    return true;
+}
+#endif
 
 void dense(const void* w, const void* x, float* y, int k, int n, int rows, void* stream,
            const void* w2, float* y2, int n2) {

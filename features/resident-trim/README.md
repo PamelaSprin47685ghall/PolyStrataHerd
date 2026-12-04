@@ -1,5 +1,7 @@
 # resident-trim
 
+On a partially resident, unpooled engine with no expert swapping or pinned mirror and at least 8 GiB of host and cgroup headroom, the module additionally advises away complete 4 KiB pages contained in GPU-resident expert weights. Pages touched by any CPU-resident expert span are excluded. This does not evict the shared file cache: it only releases this process's mapped pages, and may save no RSS if upstream has already dropped them (including when its pinned mirror is enabled). Set `HERD_RESIDENT_TRIM_TRACE=1` to report successfully advised bytes. Other configurations retain the existing upstream or fully resident behavior described below.
+
 Upstream `Engine::trim()` advises `MADV_DONTNEED` on the expert slices that just
 answered (half of the resident experts, 2-3 spans each).  On this card the page-table
 invalidation that follows makes the *next* answer's first prefill wait 1.5-1.9 s when a

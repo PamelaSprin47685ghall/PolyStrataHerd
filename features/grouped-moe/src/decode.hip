@@ -1,9 +1,22 @@
 #include "decode.hpp"
 #include "grouped.hpp"
 
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#define GGML_COMMON_DECL_CUDA
+using hipStream_t = cudaStream_t;
+#define hipGetLastError cudaGetLastError
+#define hipSuccess cudaSuccess
+#define hipGetErrorString cudaGetErrorString
+#define __shfl_xor(v, d, w) __shfl_xor_sync(0xffffffffu, v, d, w)
+#define __shfl_up(v, d, w) __shfl_up_sync(0xffffffffu, v, d, w)
+#define __shfl(v, d, w) __shfl_sync(0xffffffffu, v, d, w)
+#else
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #define GGML_COMMON_DECL_HIP
+#endif
 #include <strata/quant/strata-quant-common.h>
 #include <strata/kernels/q8_1_finite.hpp>
 #include "s26_tsum.cuh"

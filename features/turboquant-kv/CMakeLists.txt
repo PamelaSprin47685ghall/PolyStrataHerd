@@ -25,6 +25,17 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_
     set_source_files_properties(${_tq_kernels} PROPERTIES LANGUAGE CUDA)
     target_compile_options(herd_feature_turboquant-kv PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
     set_target_properties(herd_feature_turboquant-kv PROPERTIES CXX_STANDARD 20 CUDA_STANDARD 20)
+    if(HERD_BUILD_TESTS)
+        add_executable(herd-ink-kv-attention-test tests/ink_kv_attention_test.cu
+            src/ink_kv_attention.cu src/bfla_ink.cu src/hachi_ink.cu src/vmm_kv_plane.hip
+            src/turbo3.hip src/turbo4.hip src/saw4.hip)
+        target_include_directories(herd-ink-kv-attention-test PRIVATE include
+            ${CMAKE_SOURCE_DIR}/features/kv-runtime/include
+            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly ${HERD_UPSTREAM_ENGINE_DIR}/include)
+        target_link_libraries(herd-ink-kv-attention-test PRIVATE CUDA::cudart CUDA::cuda_driver)
+        set_target_properties(herd-ink-kv-attention-test PROPERTIES CUDA_STANDARD 20)
+        add_test(NAME herd.ink_kv_attention COMMAND herd-ink-kv-attention-test)
+    endif()
 elseif(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
     if(NOT STRATA_ENABLE_HIP OR NOT TARGET strata-poly)
         message(FATAL_ERROR "turboquant-kv requires the HIP strata-poly target")

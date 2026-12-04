@@ -21,6 +21,7 @@ static_assert(sizeof(Groups) <= strata::kernels::kMmvqIdsGroupBytes);
 void group(const int32_t* ids, int count, void* scratch, void* stream);
 bool routed_supported(int type, int k);
 bool routed(int type, const strata::kernels::MmvqIds& ids, int count, int k, int n, void* stream);
+bool cuda_direct(int type, const strata::kernels::MmvqSlots& args, int count, int k, int n, void* stream);
 void dense(const void* w, const void* x, float* y, int k, int n, int rows, void* stream,
            const void* w2 = nullptr, float* y2 = nullptr, int n2 = 0);
 
