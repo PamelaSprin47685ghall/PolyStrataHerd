@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
                         ggml_type_name(x.to), output_bytes);
             written = off + output_bytes;
         }
-        (void) alignment;
+        zeros(out.get(), (alignment - written % alignment) % alignment);
         if (std::fflush(out.get()) || std::ferror(out.get())) throw std::runtime_error("output flush failed");
         return 0;
     } catch (const std::exception& e) { std::fprintf(stderr, "quantize: %s\n", e.what()); return 1; }

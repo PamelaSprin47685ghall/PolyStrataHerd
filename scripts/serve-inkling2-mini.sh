@@ -11,15 +11,13 @@ DSPARK_MODEL="${INKLING_DSPARK_MODEL:-/home/kunweiz/models/inkling2/dspark-Inkli
 case "$VISION" in off|cpu|gpu) ;; *) echo "INKLING_VISION must be off, cpu, or gpu" >&2; exit 2;; esac
 case "$DSPARK" in 0|1) ;; *) echo "INKLING_DSPARK must be 0 or 1" >&2; exit 2;; esac
 [[ -x "$ROOT/build/cuda-sm86/upstream/strata-poly" ]] || { echo "Inkling engine missing" >&2; exit 1; }
-export HERD_MODULES="${HERD_MODULES:-none}"
 if [[ "$DSPARK" == 1 && "$DSPARK_MODEL" == *Q4_K_M* ]]; then
-  case ",$HERD_MODULES," in
-    *,dspark-q4km,*) ;;
-    *,none,*) HERD_MODULES=dspark-q4km ;;
-    *) HERD_MODULES="${HERD_MODULES:+$HERD_MODULES,}dspark-q4km" ;;
+  case "${HERD_MODULES-}" in
+    '') HERD_MODULES=dspark-q4km ;;
+    none) echo "Inkling DSpark: Q4_K_M requires dspark-q4km; HERD_MODULES=none disables it" >&2; exit 2 ;;
   esac
-  export HERD_MODULES
 fi
+export HERD_MODULES="${HERD_MODULES:-none}"
 export PYTHONPATH="$ROOT/third_party/upstream/terminal${PYTHONPATH:+:$PYTHONPATH}"
 # Config is copied so independent environment switches never mutate the checked-in defaults.
 TMP_CONFIG="$(mktemp "${TMPDIR:-/tmp}/inkling-config.XXXXXX.json")"
