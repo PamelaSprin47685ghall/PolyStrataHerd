@@ -63,5 +63,32 @@
 | 协同实机验证（单流 DSpark Q4_K_M + TurboQuant `saw4k4v`） | `dspark-q4km`（`HERD_DSPARK_PARTIAL=1`）+ `turboquant-kv`（`HERD_TQ_KV=saw4k4v`）+其余模块 | 均完整生成 16 token 正常退出，`HERD_SEAM_TRACE` 实证各模块真实命中；`inkling-q8-kv` 与 `turboquant-kv` 互斥组合 fail-closed 退出 134 |
 | `tools/test_qwen4_pack.py` / `polystrata_baseline_test.py` / `bench_modules_test.py` | CPU Python 测试 | 5/5（1 skip 无真实 shard1）、4/4、8/8 全部通过 |
 
-**跨机未在本机实测的边界（如实注明）**：
-- 本机（`.184`）为 NVIDIA RTX 3070 Ti（`sm_86`），无 ROCm/HIP 硬件与工具链，也无 RTX 2080 Ti（`sm_75`）+ Qwen4 权重，因此 `wip-sage`（gfx1030 HIP 全量编译与 RX 6800 实测）与 `cuda-sm75-qwen4`（2080 Ti 上 `strata` 实机推理）在本机仅完成了完整源码适配与 `sm_75` 编译/seam 静态合约验证，未在本机直连跑 gfx1030/sm_75 实机负载。
+## 5. 三机统一分支《西游记》（`pg23962.txt`）实机验证总表（2026-12-05，`wip/2026-12-05` + `df2c3ff30`）
+
+三台机器全部拉齐至同一分支 `wip/2026-12-05`（HEAD `259c024`）及同一上游 `df2c3ff30`，各自独立编译对应产品二进制并实测真实《西游记》文本生成（所有 GPU 均在结束后回归空闲基线）。
+
+### A. 本机 `.184`（RTX 3070 Ti `sm_86` · `Inkling-2-Mini-IQ2_S` · `build/cuda-sm86/upstream/strata-poly`）
+- **单流 512 prompt → 128 tok（`--batch 0 --vram-reserve-mib 1536`）**：
+  - `none`（`fp16`）：prefill `885.5 ms`（`578.2 tok/s`），decode **`65.63 tok/s`**（`1950.2 ms`）。
+  - `DSpark Q4_K_M`（`HERD_DSPARK_PARTIAL=1`）+ `inkling-expert-handoff` + `grouped-moe` + `resident-trim` + `stable-checkpoint` + `yarn-rope`：prefill `858.5 ms`（`596.4 tok/s`），decode **`91.49 tok/s`**（**`1.394×`**，`drafts=63/76`；21/128 后发散）。
+  - `turboquant-kv`（`saw4k4v`）+ 其余模块（`--kv q8_0`）：prefill `882.5 ms`（`580.2 tok/s`），decode **`68.60 tok/s`**（**`1.045×`**，前 82/128 一致）。
+- **双并发 `BCO+BGEN` 2×1024 prompt → 2×128 tok（`--batch 2 --window 4 --lookup 3`）**：
+  - `none`（`fp16`）：`bt_tok/s=63.72`、`e2e=48.81`（`slot0` `3986.1 ms`、`slot1` `2987.0 ms`）。
+  - **9 模块全开**（`resident-trim,stable-checkpoint,yarn-rope,leapquant-v3,grouped-moe,dspark-q4km,inkling-expert-handoff,inkling-q8-kv,batch-copy-draft`，`53 seams`）：`bt_tok/s=66.65`（**`1.046×`**）、`e2e=50.94`；`slot0` 与 `none` **128/128 逐位一致**（`slot1` `19/128`，因 `inkling-q8-kv` 量化近似误差正常分叉）；`grouped-moe`、`inkling-expert-handoff`（`decode=4088`、`batch=3198`）、`batch-copy-draft`（`95` 轮）全部真实命中。
+
+### B. `.50`（RX 6800 `gfx1030` · `SAGE-A1P5` · `build/wip-sage/upstream/strata-poly`）
+- **静态与回归门禁**：`tools/verify_modules.py` **21/21 PASS**；`ctest` 定向 **13/13 PASS**（含 `saw4_codec`、`hachi_attention`、`vmm_kv_plane`、`leapquant_gdn_gpu`、`grouped_moe{,_decode,_prefill}`、`batch_copy_draft_{policy,history}`、`core` 4 项）；58 条 seam 全部成功解析。
+- **短文 `512` prompt（`--batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`）**：
+  - 单流 `GEN 128`：`none` **`80.68 tok/s`**（pp `666.3 ms`）vs 全栈（`all4 + batch-copy-draft + grouped-moe + trim/ckpt/yarn`，`HERD_TQ_KV=saw4k4v`）**`92.75 tok/s`**（**`+14.96%`**，pp `618.8 ms`；前 20/128 一致）。
+  - 双并发 `BCO+BGEN` `2×128`：`none` **`53.09 tok/s`**（`4.784 s`）vs 全栈 **`175.28 tok/s`**（**`+230.14%`**，`1.449 s`，受《西游记》重复句式高 copy 命中驱动；前 16/128 一致）。
+- **16K Pure `16353` prompt → 128 tok（`--batch 0 --lookup 0 --no-draft`）**：
+  - `none`：prefill **`11.47 s`**（`1426.3 tok/s`），decode **`61.90 tok/s`**（`2067.9 ms`）。
+  - 全栈（`all4 + grouped-moe + trim/ckpt/yarn`，`saw4k4v`）：prefill **`7.49 s`**（`2183.6 tok/s`，**`1.531×`**），decode **`72.66 tok/s`**（**`1.174×`**；前 4/128 一致；`leapquant-v3` 节省 `23.83 MiB`/copy）。
+
+### C. `.71`（RTX 2080 Ti `sm_75` · `Qwen4-35B-A3B` `pack-q4lite` · `build/cuda-sm75-qwen4/upstream/strata`）
+- **静态与构建门禁**：`tools/verify_modules.py --build-dir build/cuda-sm75-qwen4 --expected-cuda-arch 75` **21/21 PASS**；`qwen4-sm75-routed` 安装 2 条 seam，`none` 为 0。
+- **硬件前置处置记要**：当前 boot（`bc8f8276`）中故障卡 `0000:03:00.0`（缺供电、`RmInitAdapter failed -EIO`）仍绑定在 `nvidia` 驱动上导致任意用户进程 `cuInit` 返回 `101 (invalid device ordinal)`；在对该死卡执行 `printf "0000:03:00.0" > /sys/bus/pci/drivers/nvidia/unbind`（不影响 `04:00.0` 显示卡）后，健康卡 `0000:02:00.0`（`200 W`）正常枚举（`cudaGetDeviceCount=1`）。**注意：若 `.71` 再次重启，需物理拔除 `03:00.0` 或在启动后重新 unbind 该死卡**。
+- **`512` prompt 实测（单卡 `02:00.0`，`--max-context 1024 --spec 2 --prefill 32 --batch 2`）**：
+  - 单流 `GEN 128`：`none` TTFT `9221.0 ms` / decode **`61.56 tok/s`** vs `qwen4-sm75-routed`（`mode-8 hits=240`）TTFT `7723.1 ms` / decode **`68.00 tok/s`**（**`+10.46%`**，`128/128` 文本输出一致，均为有效中文《西游记》续写）。
+  - 双并发 `BGEN 2×128`：`none` **`25.86 tok/s`**（`9.823 s`）vs `qwen4-sm75-routed` **`27.14 tok/s`**（**`+4.97%`**，`9.358 s`，`slot0` 与 `slot1` 均 **`128/128` 逐位一致**）。
+
