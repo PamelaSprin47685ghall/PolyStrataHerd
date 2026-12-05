@@ -4,9 +4,9 @@
 
 - **唯一交付分支**：`wip/2026-12-05`（从 `origin/main` `898c3f3` 起建，语义合入 `.50`、`172.24.14.184`、`.71` 三端全部已验证成果，剔除失败代码与证据，只保留失败教训/逻辑）。
 - **上游子模块**：`third_party/upstream` 锚定至最新官方 `simplexai-labs/PolyStrata` `df2c3ff3002cd8af4c914c7fe4ee21379a5210d3`（`git -C third_party/upstream status --porcelain` 为空，零源码修改）。
-- **本轮交叉移植（未提交工作区）**：以 Qwen4（`Qwen4-35B-A3B-UD-IQ2_M` 合并单文件）与 LFM2（`LFM2.5-8B-A1B-UD-IQ4_NL`）为第二/第三架构，把 cuda-sm86 已验证优化向非原生架构推广；全部 fail-closed，无静默半压缩：
+- **本轮交叉移植（提交 `35f8292` + 后续证据补充）**：以 Qwen4（`Qwen4-35B-A3B-UD-IQ2_M` 合并单文件）与 LFM2（`LFM2.5-8B-A1B-UD-IQ4_NL`）为第二/第三架构，把 cuda-sm86 已验证优化向非原生架构推广；全部 fail-closed，无静默半压缩：
   - `grouped-moe/src/seams.cpp`：`moe_card` 准入从 Qwen35/Inkling2 扩展至 Qwen4/LFM2（CUDA-only `dynamic_cast`，HIP 构建不变）；`verify_modules.py` grouped-moe `src/seams.cpp` pin 已同步刷新。
-  - `batch-copy-draft/src/{decode.cpp,seams.cpp,decode.hpp}`：新增 `generic_decode()`（Qwen4/LFM2 专用 cohort 路径：原生 `step_snap_` 快照 + `cohort_keep` 回滚，不调用 Qwen35 verifier/`hachi`/`leapquant` 批量验证器）；`serve()` 的 verifier-scratch 拒绝门对 generic 路径豁免。已知限制：Qwen4 实测仅 2221/10496 专家驻留，未满足 `all_cached()`，BGEN 2×8 回退原生路径、输出与 `none` 逐位一致但零 `[herd-batch-copy]` trace；需大显存复验命中。
+  - `batch-copy-draft/src/{decode.cpp,seams.cpp,decode.hpp}`：新增 `generic_decode()`（Qwen4/LFM2 专用 cohort 路径：原生 `step_snap_` 快照 + `cohort_keep` 回滚，不调用 Qwen35 verifier/`hachi`/`leapquant` 批量验证器）；`serve()` 的 verifier-scratch 拒绝门对 generic 路径豁免。**LFM2 实测命中**（704/704 全驻留：trace `proposed=6 offered=2 accepted=2`，rewind 回滚正确，输出与 none 逐位一致）；**Qwen4 未命中**——实测仅 2221/10496 专家驻留（`all_cached()==false`），BGEN 回退原生路径、输出与 `none` 逐位一致但零 trace，需大显存复验命中。
   - `leapquant-v3`：`gdn_leap.hip` 全链路新增 `output_sigmoid`（Qwen4 用 sigmoid，Qwen35 保持 SiLU），`gdn_leap_gpu_test.cpp` 新增 `test_sigmoid_output_gate`（CUDA 实测 `rel_l2=0.000232138` PASS）并给 `leap_gdn_prefill_fp32` 旧调用点传 `false` 保持逐位一致；新增 `src/seams_qwen4.cpp`（Qwen4 `recurrent_floats`/`alloc_caches`/`gdn`/`save_layer` 4 seam，`alloc` 后立即 `rebind`），`CMakeLists.txt` 增加 `HOOK_UPSTREAM_TUS src/poly/qwen4.cpp`。
   - `turboquant-kv/src/seams_cuda.cpp`：新增 Qwen4（dense 且 `--kv q8_0` 才压缩；QSA/indexer/`kv_ring`/`basinkv` 回原路径）与 LFM2（`--kv q8_0` 且 `head_dim==128` 才压缩）5 seam；LFM2 当前实测模型 `head_dim=64`，门控恒走原路径（`--kv q8_0` 下与 none 逐位一致，属已声明 N/A）。
   - `qwen4-sm75-routed/CMakeLists.txt`：`herd_declare_unavailable_feature` 后补 `return()`，未启用时不再继续声明 feature。
@@ -73,6 +73,8 @@
 - **单流 CLI `--tokens … --max-new 16`（Qwen4，220-token prompt 强制 prefill 路径）**：`none` vs `turboquant-kv`（turbo3v/turbo4k3v/saw4k4v，`--kv q8_0`）**16/16 逐位一致**；`none` vs `leapquant-v3`（`HERD_LEAP=1`，Qwen4 sigmoid compact 生效）**16/16 逐位一致**；`leapquant-v3` 未设 `HERD_LEAP` 时 0 seam（上游 GDN 原样）与 `none` 一致。
 - **TurboQuant 门控 fail-closed**：`HERD_TQ_KV` 未设/`none` 与 `none` 一致；非法值 `bogus` 在 preflight `abort`（rc=-6）；`--kv q4_0` 回原路径与 `none` 一致；LFM2（`head_dim=64` ≠128）`HERD_TQ_KV=turbo4k3v + --kv q8_0` 与同格式 `none`（`--kv q8_0`）逐位一致，属已声明 no-op（注意：默认 fp16 的 none 输出与 q8_0 不同，此为格式差异非模块分叉）。
 - **Qwen4 serve BGEN 2×8（`--no-graphs`）**：`none` vs `batch-copy-draft` 双槽逐位一致；但因仅 2221/10496 专家驻留（`all_cached()==false`），cohort 未命中、零 trace——parity 通过、加速未验证，需大显存复验。
+- **LFM2 serve BGEN 2×8（`--no-graphs`，704/704 专家全驻留）**：`batch-copy-draft` cohort 真实命中——6 条 trace 中第 3 条 `proposed=6 offered=2 accepted=2 pairs=2`、第 4 条 `rewound=2`（通用路径快照+回滚工作）；双槽输出与 `none` 逐位一致。即 LFM2 batch-copy 交叉移植已在小显存机器上实测命中，仅 Qwen4 因 35B 规模受显存限制待复验。
+- **LFM2 grouped-moe parity（`--kv q8_0` 与 fp16 两种格式各 8 token）**：`none` vs `grouped-moe` 逐位一致——`moe_card` 准入扩展在 LFM2 上行为正确（CUDA IdsGroups ABI 内部命中）。注意 fp16 与 q8_0 两种格式间 token 不同，属量化差异非模块分叉。
 - **单元回归**：`ctest -R 'leapquant|grouped_moe|turbo|cuda_'` **51/51 PASS**（含新增 sigmoid 门测试）；`verify_modules.py` 裸仓与 `--build-dir build/cuda-sm86` 均 **21/21 PASS**；上游零修改。
 
 ## 5. 三机统一分支《西游记》（`pg23962.txt`）实机验证总表（2026-12-05，`wip/2026-12-05` + `df2c3ff30`）
