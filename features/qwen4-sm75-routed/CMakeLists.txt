@@ -2,6 +2,7 @@ if(NOT STRATA_ENABLE_CUDA OR NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "75"
    OR NOT STRATA_GEOMETRY STREQUAL "q4_lite" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$"
    OR NOT TARGET strata OR STRATA_BUILD_POLY OR NOT HERD_ATTACH_SEAMS)
     herd_declare_unavailable_feature(qwen4-sm75-routed "this build" "requires attached x86-64 CUDA sm_75 Q4-lite strata without strata-poly")
+    return()
 endif()
 
 herd_declare_feature(qwen4-sm75-routed

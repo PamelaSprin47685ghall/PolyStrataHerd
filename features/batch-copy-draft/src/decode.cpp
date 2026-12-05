@@ -2,6 +2,10 @@
 #include "policy.hpp"
 
 #include "qwen35.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#include "qwen4.hpp"
+#include "lfm2moe.hpp"
+#endif
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-result" // Pinned upstream HIP error helper.
 #include "runtime.hpp"
@@ -44,7 +48,21 @@ namespace herd::batch_copy {
 using namespace strata::poly;
 using herd::leapquant::VerifyBatch;
 
+bool generic_decode(const Engine& e) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    const bool extra =
+        dynamic_cast<const Qwen4*>(&e) || dynamic_cast<const Lfm2Moe*>(&e);
+    return extra &&
+#else
+    (void)e;
+    return false;
+#endif
+        e.opt_.batch > 0 && e.opt_.batch <= VerifyBatch::kMax && !e.draft_ && !e.block_guess_ &&
+        !e.split_ && !e.opt_.kv_resident && !e.opt_.dump && e.opt_.prompt_batch >= e.opt_.batch;
+}
+
 bool lean_decode(const Engine& e) {
+    if (generic_decode(e)) return true;
     return e.opt_.batch > 0 && e.opt_.batch <= VerifyBatch::kMax && !e.draft_ && !e.block_guess_ &&
         !e.split_ && !e.opt_.kv_resident && !e.opt_.dump && e.opt_.prompt_batch >= e.opt_.batch &&
         dynamic_cast<const Qwen35*>(&e) &&
@@ -67,6 +85,7 @@ int cohort_capacity(const Engine& e) {
 }
 
 std::size_t verifier_bytes(const Engine& e) {
+    if (generic_decode(e)) return 0;
     const auto& q = static_cast<const Qwen35&>(e);
     if (multi_decode(e)) return leapquant::leap_gdn_verify_bytes_v2(q.n_gdn_, q.v_heads_, q.conv_dim_);
     return q.n_gdn_ * leapquant::leap_gdn_verify_bytes(e.opt_.batch, q.v_heads_, q.conv_dim_);
@@ -144,6 +163,7 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
     std::array<int32_t, max_rows> feed;
     int r = 0;
     unsigned offers = 0, packed = 0;
+    const bool generic = generic_decode(e);
     const bool multi = multi_decode(e);
     const int row_capacity = cohort_capacity(e);
     for (int i = 0; i < n; ++i) {
@@ -159,15 +179,22 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
         cover_slot(e, seqs[i], pos + m);
         for (int j = 0; j < m; ++j) {
             rows[r] = {seqs[i], pos + j, nullptr};
+            if (generic && j == 0 && e.rec_n_ > 0)
+                rows[r].snap = e.step_snap_ + size_t(seqs[i]) * e.rec_n_;
             feed[r++] = j ? guesses[3 * i + j - 1] : tokens[i];
         }
     }
     e.hold(home);
-    if (multi) hachi::prepare_batch_step_v2(e, seqs, n, packed);
-    else if (hachi::prepare_batch_step) {
-        std::array<int32_t, VerifyBatch::kMax> first;
-        for (int i = 0; i < n; ++i) first[i] = counts && counts[i] ? guesses[3 * i] : -1;
-        hachi::prepare_batch_step(e, seqs, n, counts ? first.data() : nullptr);
+    bool generic_card = false;
+    if (generic) {
+        generic_card = r < kStageRows && e.card_moe(r);
+    } else {
+        if (multi) hachi::prepare_batch_step_v2(e, seqs, n, packed);
+        else if (hachi::prepare_batch_step) {
+            std::array<int32_t, VerifyBatch::kMax> first;
+            for (int i = 0; i < n; ++i) first[i] = counts && counts[i] ? guesses[3 * i] : -1;
+            hachi::prepare_batch_step(e, seqs, n, counts ? first.data() : nullptr);
+        }
     }
     ++e.step_no_;
     struct Scope {
@@ -181,7 +208,7 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
     active_cohort = &e;
     e.in_step_ = true;
     e.graph_room();
-    if (!route_cached_experts(e, r))
+    if (!generic && !route_cached_experts(e, r))
         throw std::runtime_error("batch verifier cannot route all rows on the GPU");
     e.picks_ = picks;
     e.windowed_ = false;
@@ -224,6 +251,7 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
     }
     e.hold(home);
     const auto prepare_verifier = [&] {
+        if (generic) return;
         const auto offset = verifier_positions(e);
         auto* host = reinterpret_cast<VerifyBatch*>(e.h_at_ + offset);
         auto* device = reinterpret_cast<VerifyBatch*>(e.at_ + offset);
@@ -236,7 +264,7 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
     // It can run while the stream handles the uploads and the previous keep.
     copy2(e.h_r_, e.r_, r * int(width), e.h_at_, e.at_,
           r * 2 * int(sizeof(long long) / 4), e.st_);
-    const bool reusable = graphs && leapquant::prepare_batch_verifier && hachi::plan_batch_graph &&
+    const bool reusable = !generic && graphs && leapquant::prepare_batch_verifier && hachi::plan_batch_graph &&
         hachi::plan_batch_graph(e, rows.data(), r, n, key);
     if (graphs && !reusable) {
         key.resize(2);
@@ -256,6 +284,7 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
     }
     if (!multi && reusable) prepare_verifier();
     e.tok_ = feed.data();
+    if (generic) e.begin_step(feed.data(), r);
 
     const auto work = [&] {
         for (int il = e.lo_; il < e.hi_; il = e.next_layer(il)) {
@@ -263,13 +292,25 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
             e.rows_of_ = rows.data();
             e.n_rows_of_ = r;
             e.layer_head(layer, il, r);
+            e.rows_of_ = nullptr;
             if (layer.moe) {
-                e.moe_shared(layer, il, r);
-                if (!e.moe_card(layer, il, r))
-                    throw std::runtime_error("batch verifier found a layer without GPU expert kernels");
+                if (generic) {
+                    if (e.batched(layer, r)) {
+                        e.moe_rows(layer, il, r);
+                    } else {
+                        e.moe_shared(layer, il, r);
+                        if (!(generic_card && e.moe_card(layer, il, r))) {
+                            e.moe(layer, il, r);
+                            e.moe_add(r);
+                        }
+                    }
+                } else {
+                    e.moe_shared(layer, il, r);
+                    if (!e.moe_card(layer, il, r))
+                        throw std::runtime_error("batch verifier found a layer without GPU expert kernels");
+                }
                 e.layer_tail(layer, il, r);
             }
-            e.rows_of_ = nullptr;
         }
         e.output_rows(0, r, e.xn_);
         e.lin(e.output_, e.xn_, e.wlogits_, r);
@@ -320,12 +361,38 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
     }
     ck(cudaStreamSynchronize(cs(e.st_)), "cohort step");
     e.stats_.gpu_experts += int64_t(r) * e.n_used_ * e.n_moe_;
+    if (generic) {
+        e.step_seqs_.assign(seqs, seqs + n);
+        e.step_rows_.resize(n);
+        e.step_tok_.assign(size_t(2) * n, 0);
+        for (int i = 0; i < n; ++i) {
+            e.step_rows_[i] = 1 + (counts ? counts[i] : 0);
+            e.step_tok_[2 * i] = tokens[i];
+            if (counts && counts[i]) e.step_tok_[2 * i + 1] = guesses[3 * i];
+        }
+    }
     if (!guesses)
         for (int i = 0; i < n; ++i) advance(e, seqs[i], 1);
 }
 
 void cohort_keep(Engine& e, const int* seqs, const int32_t* /*guesses*/,
                  const int* counts, int n, const int* kept) {
+    if (generic_decode(e)) {
+        const int home = e.bound();
+        for (int i = 0; i < n; ++i) {
+            e.hold(seqs[i]);
+            if (kept[i] < 1 + counts[i] && e.rec_n_ > 0)
+                ck(cudaMemcpyAsync(e.state_, e.step_snap_ + size_t(seqs[i]) * e.rec_n_,
+                                   size_t(e.rec_n_) * sizeof(float), cudaMemcpyDeviceToDevice, cs(e.st_)),
+                   "batch copy rollback");
+            e.pos_ += kept[i];
+            e.ahead_pos_ = -1;
+            e.stats_.tokens += kept[i];
+        }
+        e.step_seqs_.clear();
+        e.hold(home);
+        return;
+    }
     unsigned offers = 0, accepted = 0;
     if (multi_decode(e)) {
         for (int i = 0; i < n; ++i) {

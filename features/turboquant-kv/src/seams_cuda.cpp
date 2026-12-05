@@ -18,6 +18,8 @@
 #include <inkling2.hpp>
 #include <kv_storage_layout.hpp>
 #include <qwen35.hpp>
+#include <qwen4.hpp>
+#include <lfm2moe.hpp>
 #include <runtime.hpp>
 #include <saw4_gpu.hpp>
 #include <turbo3_gpu.hpp>
@@ -569,6 +571,170 @@ void qrows(Qwen35* e, Qwen35::Block& b, int il, int n) {
 }
 void qprefetch(Qwen35*, int, int) {} // Resident compressed planes require no native staging.
 
+// Qwen4 uses the same dense-attention math as Qwen35.  Keep its native Q8
+// allocations (the compressed rows fit inside them), leave QSA/indexer layers
+// on the original path, and compress only dense full-attention layers.
+using Q4Store = void (*)(Qwen4*, Qwen4::Block&, int64_t, int, bool);
+using Q4Attn = void (*)(Qwen4*, Qwen4::Block&, int, int64_t, int);
+using Q4Rows = void (*)(Qwen4*, Qwen4::Block&, int, int);
+Q4Store original_q4store;
+Q4Attn original_q4attn;
+Q4Rows original_q4rows;
+void (*original_lfattn)(Lfm2Moe*, Lfm2Moe::Block&, int64_t, int) = nullptr;
+void (*original_lmrows)(Lfm2Moe*, Lfm2Moe::Block&, int) = nullptr;
+
+Cache q4cache(Qwen4::Block& b) { return {b.k_codes, b.k_scales, b.v_codes, b.v_scales}; }
+
+void q4attend_values(const float* q, Cache c, int64_t pos, int n, const long long* at, int room,
+                     float* out, int dim, int heads, int kv_heads, float scale, void* stream) {
+    const auto codec = saw() ? KvCodec::kSaw4K4V : KvCodec::kTurbo3V;
+    if (!at && n >= kStageRows) {
+        // LFM2/Qwen4 share the prefill entry; caller supplies its score arena
+        // through q4attend's normal path. This helper handles row/decode only.
+        std::abort();
+    }
+    if (saw()) herd::saw4::rotate_query_h128(const_cast<float*>(q), heads * dim, n, stream);
+    else if (turbo4()) herd::turbo4::rotate_query(const_cast<float*>(q), heads * dim, n, stream);
+    herd::turbo3::attend_split_k_decode(const_cast<float*>(q), c.k, c.ks, reinterpret_cast<const uint8_t*>(c.v), out,
+        dim, heads, kv_heads, pos, n, false, scale, stream, false, nullptr, 0, 0, at, room, turbo4(), c.vs, codec);
+}
+
+void q4store(Qwen4* e, Qwen4::Block& b, int64_t pos, int n, bool kv_proj_done) {
+    if (b.idx_block > 0 || e->kv_ring() > 0 || e->basinkv_on() || e->opt_.kv_format != KvFmt::kQ8_0) {
+        original_q4store(e, b, pos, n, kv_proj_done);
+        return;
+    }
+    int64_t first;
+    const int32_t* axes = e->turns(pos, n, &first);
+    const long long* at = e->recording_ ? e->at_ : nullptr;
+    if (!kv_proj_done) e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
+    head_norm_rope(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
+                   e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_,
+                   at ? at + 1 : nullptr);
+    store(q4cache(b), e->k_, e->v_, e->n_kv_ * e->head_dim_, pos, n, at, e->st_);
+}
+
+void q4attend(Qwen4* e, Cache c, int64_t pos, int n, bool whole, const long long* at, int room) {
+    const float scale = e->attn_scale_;
+    const auto codec = saw() ? KvCodec::kSaw4K4V : KvCodec::kTurbo3V;
+    const bool prefill = !at && n >= kStageRows;
+    if (prefill) {
+        herd::turbo3::attend_prefill_turbo3(e->q_, c.k, c.ks, reinterpret_cast<const uint8_t*>(c.v), e->att_,
+            e->head_dim_, e->n_head_, e->n_kv_, pos, n, whole, scale, 0,
+            0, false, e->blas_, e->score_, size_t(e->chunk_) * e->n_head_ * e->opt_.max_context,
+            nullptr, 0, e->st_, turbo4(), c.vs, codec);
+    } else {
+        if (saw()) herd::saw4::rotate_query_h128(e->q_, e->n_head_ * e->head_dim_, n, e->st_);
+        else if (turbo4()) herd::turbo4::rotate_query(e->q_, e->n_head_ * e->head_dim_, n, e->st_);
+        herd::turbo3::attend_split_k_decode(e->q_, c.k, c.ks, reinterpret_cast<const uint8_t*>(c.v), e->att_,
+            e->head_dim_, e->n_head_, e->n_kv_, pos, n, whole, scale, e->st_, false, e->score_, 0,
+            std::max<int>(258, e->opt_.max_context), at, room, turbo4(), c.vs, codec);
+    }
+}
+
+void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n);
+
+void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
+    if (e->rows_of_) return q4rows(e, b, il, n);
+    if (b.idx_block > 0 || e->kv_ring() > 0 || e->basinkv_on() || e->opt_.kv_format != KvFmt::kQ8_0)
+        return original_q4attn(e, b, il, pos, n);
+    int64_t first;
+    const int32_t* axes = e->turns(pos, n, &first);
+    const long long* at = e->recording_ ? e->at_ : nullptr;
+    e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
+    head_norm_rope(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
+                   e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_,
+                   at ? at + 1 : nullptr);
+    q4store(e, b, pos, n, false);
+    q4attend(e, q4cache(b), pos, n, false, at, at ? e->room(n) : 0);
+    mul_sigmoid(e->att_, e->qg_ + e->head_dim_, e->head_dim_, n * e->n_head_, 2 * e->head_dim_, false, e->st_);
+    e->lin(b.wo, e->att_, e->ao_, n);
+}
+
+void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
+    if (b.idx_block > 0 || e->kv_ring() > 0 || e->basinkv_on() || e->opt_.kv_format != KvFmt::kQ8_0)
+        return original_q4rows(e, b, il, n);
+    const int width = e->n_kv_ * e->head_dim_;
+    e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
+    e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
+    head_norm_rope_rows(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
+                        e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, e->at_ + 1);
+    head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
+                        e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, e->at_ + 1);
+    for (int i = 0; i < n;) {
+        const auto& r = e->rows_of_[i];
+        int m = i + 1 < n && e->rows_of_[i + 1].seq == r.seq ? 2 : 1;
+        auto buf = [&](auto* p) { return p ? static_cast<decltype(p)>(e->seq_buf(r.seq, p)) : nullptr; };
+        Cache c{buf(b.k_codes), buf(b.k_scales), buf(b.v_codes), buf(b.v_scales)};
+        const auto* at = e->at_ + 2 * i;
+        store(c, e->k_ + size_t(i) * width, e->v_ + size_t(i) * width, width, r.pos, m, at, e->st_);
+        const auto old = std::exchange(e->pos_, r.pos);
+        const int room = e->room(m);
+        e->pos_ = old;
+        q4attend(e, c, r.pos, m, false, at, room);
+        i += m;
+    }
+    mul_sigmoid(e->att_, e->qg_ + e->head_dim_, e->head_dim_, n * e->n_head_, 2 * e->head_dim_, false, e->st_);
+    e->lin(b.wo, e->att_, e->ao_, n);
+}
+
+void lfattn(Lfm2Moe* e, Lfm2Moe::Block& b, int64_t pos, int n);
+
+void lmrows(Lfm2Moe* e, Lfm2Moe::Block& b, int n) {
+    // Turbo kernels require 128-wide heads and Q8 resident rows. Any other
+    // geometry (e.g. head_dim 64) keeps its native Q8 allocation untouched
+    // via no-op fail-closed to the original path: no partial compression.
+    if (!e->q8() || e->head_dim_ != 128) return original_lmrows(e, b, n);
+    const int width = e->n_kv_ * e->head_dim_, hq = e->n_head_ * e->head_dim_;
+    e->lin(b.wq, e->xn_, e->qraw_, n, e->xq_);
+    e->lin(b.wk, e->xn_, e->kraw_, n, e->xq_);
+    e->lin(b.wv, e->xn_, e->v_, n, e->xq_);
+    head_norm_rope_rows(e->qraw_, e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
+                        e->theta_scale_, n, e->rms_eps_, e->st_, 1, e->at_ + 1);
+    head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
+                        e->theta_scale_, n, e->rms_eps_, e->st_, 1, e->at_ + 1);
+    for (int i = 0; i < n; ++i) {
+        const auto& r = e->rows_of_[i];
+        auto buf = [&](auto* p) { return p ? static_cast<decltype(p)>(e->seq_buf(r.seq, p)) : nullptr; };
+        Cache c{buf(b.k_codes), buf(b.k_scales), buf(b.v_codes), buf(b.v_scales)};
+        const auto* at = e->at_ + 2 * i;
+        store(c, e->k_ + size_t(i) * width, e->v_ + size_t(i) * width, width, r.pos, 1, at, e->st_);
+        const auto old = std::exchange(e->pos_, r.pos);
+        const int room = e->room(1);
+        e->pos_ = old;
+        q4attend_values(e->q_ + size_t(i) * hq, c, r.pos, 1, at, room, e->att_ + size_t(i) * hq,
+                        e->head_dim_, e->n_head_, e->n_kv_, 1.f / std::sqrt(float(e->head_dim_)), e->st_);
+    }
+    e->lin(b.wo, e->att_, e->ao_, n);
+}
+
+void lfattn(Lfm2Moe* e, Lfm2Moe::Block& b, int64_t pos, int n) {
+    if (e->rows_of_) return lmrows(e, b, n);
+    // Same fail-closed gate as lmrows: non-128 heads or non-Q8 stay native.
+    if (!e->q8() || e->head_dim_ != 128) return original_lfattn(e, b, pos, n);
+    const long long* at = e->recording_ ? e->at_ : nullptr;
+    e->lin(b.wq, e->xn_, e->qraw_, n, e->xq_);
+    head_norm_rope(e->qraw_, e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
+                   e->theta_scale_, pos, n, e->rms_eps_, e->st_, nullptr, nullptr, 1, at ? at + 1 : nullptr);
+    e->lin(b.wk, e->xn_, e->kraw_, n, e->xq_);
+    head_norm_rope(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
+                   e->theta_scale_, pos, n, e->rms_eps_, e->st_, nullptr, nullptr, 1, at ? at + 1 : nullptr);
+    e->lin(b.wv, e->xn_, e->v_, n, e->xq_);
+    Cache c{b.k_codes, b.k_scales, b.v_codes, b.v_scales};
+    store(c, e->k_, e->v_, e->n_kv_ * e->head_dim_, pos, n, at, e->st_);
+    const auto codec = saw() ? KvCodec::kSaw4K4V : KvCodec::kTurbo3V;
+    if (!at && n >= kStageRows) {
+        herd::turbo3::attend_prefill_turbo3(e->q_, c.k, c.ks, reinterpret_cast<const uint8_t*>(c.v), e->att_,
+            e->head_dim_, e->n_head_, e->n_kv_, pos, n, false, 1.f / std::sqrt(float(e->head_dim_)), 0,
+            0, false, e->blas_, e->score_, size_t(e->chunk_) * e->n_head_ * e->opt_.max_context,
+            nullptr, 0, e->st_, turbo4(), c.vs, codec);
+    } else {
+        q4attend_values(e->q_, c, pos, n, at, at ? e->room(n) : 0, e->att_, e->head_dim_, e->n_head_, e->n_kv_,
+                        1.f / std::sqrt(float(e->head_dim_)), e->st_);
+    }
+    e->lin(b.wo, e->att_, e->ao_, n);
+}
+
 // Inkling holds one pointer per K/V plane. Each allocation is still owned and
 // rebound by Engine, with row-interleaved Q8/SAW scales where required.
 void ialloc(Inkling2* e) {
@@ -1044,6 +1210,11 @@ int register_seams() {
         HOOK("_ZN6strata4poly6Qwen3514save_card_rowsEllPh",&save_rows<Qwen35>,unused[6]),
         HOOK("_ZN6strata4poly6Qwen3514load_card_rowsEPKhllll",&load_rows<Qwen35>,unused[7]),
         HOOK("_ZN6strata4poly6Qwen3514prefetch_layerEii",&qprefetch,unused[8]),
+        HOOK("_ZN6strata4poly5Qwen410attn_storeERNS1_5BlockElib",&q4store,original_q4store),
+        HOOK("_ZN6strata4poly5Qwen44attnERNS1_5BlockEili",&q4attn,original_q4attn),
+        HOOK("_ZN6strata4poly5Qwen49attn_rowsERNS1_5BlockEii",&q4rows,original_q4rows),
+        HOOK("_ZN6strata4poly7Lfm2Moe4attnERNS1_5BlockEli",&lfattn,original_lfattn),
+        HOOK("_ZN6strata4poly7Lfm2Moe9attn_rowsERNS1_5BlockEi",&lmrows,original_lmrows),
         HOOK("_ZN6strata4poly8Inkling212alloc_cachesEv",&ialloc,unused[9]),
         HOOK("_ZNK6strata4poly8Inkling214card_row_bytesEv",&row_bytes<Inkling2>,unused[10]),
         HOOK("_ZN6strata4poly8Inkling214save_card_rowsEllPh",&save_rows<Inkling2>,unused[11]),
@@ -1075,5 +1246,5 @@ int register_seams() {
     return std::size(seams);
 }
 } // namespace
-HERD_MODULE(turboquant_kv,"turboquant-kv","Compressed Qwen35 and Inkling2 KV on CUDA",nullptr,false,
+HERD_MODULE(turboquant_kv,"turboquant-kv","Compressed Qwen35, Qwen4, LFM2 and Inkling2 KV on CUDA",nullptr,false,
             preflight,register_seams,nullptr)

@@ -4,6 +4,12 @@
 
 - **唯一交付分支**：`wip/2026-12-05`（从 `origin/main` `898c3f3` 起建，语义合入 `.50`、`172.24.14.184`、`.71` 三端全部已验证成果，剔除失败代码与证据，只保留失败教训/逻辑）。
 - **上游子模块**：`third_party/upstream` 锚定至最新官方 `simplexai-labs/PolyStrata` `df2c3ff3002cd8af4c914c7fe4ee21379a5210d3`（`git -C third_party/upstream status --porcelain` 为空，零源码修改）。
+- **本轮交叉移植（未提交工作区）**：以 Qwen4（`Qwen4-35B-A3B-UD-IQ2_M` 合并单文件）与 LFM2（`LFM2.5-8B-A1B-UD-IQ4_NL`）为第二/第三架构，把 cuda-sm86 已验证优化向非原生架构推广；全部 fail-closed，无静默半压缩：
+  - `grouped-moe/src/seams.cpp`：`moe_card` 准入从 Qwen35/Inkling2 扩展至 Qwen4/LFM2（CUDA-only `dynamic_cast`，HIP 构建不变）；`verify_modules.py` grouped-moe `src/seams.cpp` pin 已同步刷新。
+  - `batch-copy-draft/src/{decode.cpp,seams.cpp,decode.hpp}`：新增 `generic_decode()`（Qwen4/LFM2 专用 cohort 路径：原生 `step_snap_` 快照 + `cohort_keep` 回滚，不调用 Qwen35 verifier/`hachi`/`leapquant` 批量验证器）；`serve()` 的 verifier-scratch 拒绝门对 generic 路径豁免。已知限制：Qwen4 实测仅 2221/10496 专家驻留，未满足 `all_cached()`，BGEN 2×8 回退原生路径、输出与 `none` 逐位一致但零 `[herd-batch-copy]` trace；需大显存复验命中。
+  - `leapquant-v3`：`gdn_leap.hip` 全链路新增 `output_sigmoid`（Qwen4 用 sigmoid，Qwen35 保持 SiLU），`gdn_leap_gpu_test.cpp` 新增 `test_sigmoid_output_gate`（CUDA 实测 `rel_l2=0.000232138` PASS）并给 `leap_gdn_prefill_fp32` 旧调用点传 `false` 保持逐位一致；新增 `src/seams_qwen4.cpp`（Qwen4 `recurrent_floats`/`alloc_caches`/`gdn`/`save_layer` 4 seam，`alloc` 后立即 `rebind`），`CMakeLists.txt` 增加 `HOOK_UPSTREAM_TUS src/poly/qwen4.cpp`。
+  - `turboquant-kv/src/seams_cuda.cpp`：新增 Qwen4（dense 且 `--kv q8_0` 才压缩；QSA/indexer/`kv_ring`/`basinkv` 回原路径）与 LFM2（`--kv q8_0` 且 `head_dim==128` 才压缩）5 seam；LFM2 当前实测模型 `head_dim=64`，门控恒走原路径（`--kv q8_0` 下与 none 逐位一致，属已声明 N/A）。
+  - `qwen4-sm75-routed/CMakeLists.txt`：`herd_declare_unavailable_feature` 后补 `return()`，未启用时不再继续声明 feature。
 - **全量 ABI 语义重审计**：随上游 `d62dfac → df2c3ff30` 同步完成全部 L2 模块的符号与 ABI 适配（未盲刷 pin）：
   - `features/core/src/herd_patch.cpp`：`kMaxSeams` `64 → 128`，消除全模块同装（Inkling 9 模块 66 seam / TurboQuant 9 模块 72 seam）时表满 abort。
   - `features/batch-copy-draft/src/seams.cpp`：移除已从上游删除的 `Lines::pop` dead hook；`parse_gen` 适配新增参数 `std::vector<uint64_t>& img_keys, const Tokens* bin_ids`；`Session` 布局偏移经反汇编核对更新为 `pieces_offset=0x48a0`、`co_read_offset=0x48e8`、`co_done_offset=0x4900`；`generate_symbol` 适配 lambda 编号 `EUliE1_`。
@@ -62,6 +68,12 @@
 | 协同实机验证（Inkling-2-Mini `BCO+BGEN` 2×32 tok） | 9 模块同装同开（`resident-trim,stable-checkpoint,yarn-rope,leapquant-v3,grouped-moe,dspark-q4km,inkling-expert-handoff,inkling-q8-kv,batch-copy-draft`） | `HERD_MODULES=none`（fp16）与 9 模块全开（q8_0）**2×32 token 逐位一致**，且 `batch-copy-draft`（16 次 active=2 offered=3 accepted=3）、`grouped-moe`、`inkling-q8-kv`（48-visit mask `e3d00000`）、`inkling-expert-handoff`（decode 864/batch 768）全部真实命中协同工作 |
 | 协同实机验证（单流 DSpark Q4_K_M + TurboQuant `saw4k4v`） | `dspark-q4km`（`HERD_DSPARK_PARTIAL=1`）+ `turboquant-kv`（`HERD_TQ_KV=saw4k4v`）+其余模块 | 均完整生成 16 token 正常退出，`HERD_SEAM_TRACE` 实证各模块真实命中；`inkling-q8-kv` 与 `turboquant-kv` 互斥组合 fail-closed 退出 134 |
 | `tools/test_qwen4_pack.py` / `polystrata_baseline_test.py` / `bench_modules_test.py` | CPU Python 测试 | 5/5（1 skip 无真实 shard1）、4/4、8/8 全部通过 |
+
+### D. 本轮交叉移植实测（cuda-sm86，Qwen4-35B-A3B / LFM2.5-8B-A1B，真机 RTX 3070 Ti）
+- **单流 CLI `--tokens … --max-new 16`（Qwen4，220-token prompt 强制 prefill 路径）**：`none` vs `turboquant-kv`（turbo3v/turbo4k3v/saw4k4v，`--kv q8_0`）**16/16 逐位一致**；`none` vs `leapquant-v3`（`HERD_LEAP=1`，Qwen4 sigmoid compact 生效）**16/16 逐位一致**；`leapquant-v3` 未设 `HERD_LEAP` 时 0 seam（上游 GDN 原样）与 `none` 一致。
+- **TurboQuant 门控 fail-closed**：`HERD_TQ_KV` 未设/`none` 与 `none` 一致；非法值 `bogus` 在 preflight `abort`（rc=-6）；`--kv q4_0` 回原路径与 `none` 一致；LFM2（`head_dim=64` ≠128）`HERD_TQ_KV=turbo4k3v + --kv q8_0` 与同格式 `none`（`--kv q8_0`）逐位一致，属已声明 no-op（注意：默认 fp16 的 none 输出与 q8_0 不同，此为格式差异非模块分叉）。
+- **Qwen4 serve BGEN 2×8（`--no-graphs`）**：`none` vs `batch-copy-draft` 双槽逐位一致；但因仅 2221/10496 专家驻留（`all_cached()==false`），cohort 未命中、零 trace——parity 通过、加速未验证，需大显存复验。
+- **单元回归**：`ctest -R 'leapquant|grouped_moe|turbo|cuda_'` **51/51 PASS**（含新增 sigmoid 门测试）；`verify_modules.py` 裸仓与 `--build-dir build/cuda-sm86` 均 **21/21 PASS**；上游零修改。
 
 ## 5. 三机统一分支《西游记》（`pg23962.txt`）实机验证总表（2026-12-05，`wip/2026-12-05` + `df2c3ff30`）
 

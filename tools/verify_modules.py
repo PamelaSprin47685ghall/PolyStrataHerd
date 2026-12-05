@@ -1794,7 +1794,7 @@ def check_grouped_moe_abi_pin(root: Path, report: Report, audit_poly_upstream: b
         "src/hook_pad.hpp": "4430e0714e0aa0c4f48359fa8cd6617a16e87d43cf1443179a62889e39d520b7",
         "src/prefill.hip": "721e49f5f85c03cb0df51d45d819fb3fda0cf01b7b44047a4c653a56146039c0",
         "src/prefill.hpp": "33de3f375f11bbf02f71aaa195683e01d45b2ad5f8890bd76a525f89507bae2d",
-        "src/seams.cpp": "d84d3b862aed75f3fa1757a3f4e48d53b38597f5c1f2a6b80b5a740774489ce5",
+        "src/seams.cpp": "a1598fe76c984450439261626036e3a5ccd4b5b917d088d8609886c20a0141a2",
         "tests/decode.hip": "c352a098d43780fbf9a1f0c5249a64f984562fb830a000bdcc049c82bfec131c",
         "tests/lin_pair.cpp": "2654a2058f388009961c5628316ac3998222f723c88a24738929656b65631990",
         "tests/lm_head.cu": "b3cf75e19f10ad8f138dd112c8af4e7572e37a440e5fef9b8f299c65b9dae446",

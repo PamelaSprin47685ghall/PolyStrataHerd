@@ -7,6 +7,8 @@
 #include "qwen35.hpp"
 #if !defined(STRATA_USE_HIP)
 #include "inkling2.hpp"
+#include "qwen4.hpp"
+#include "lfm2moe.hpp"
 #endif
 #include "mmq.hpp"
 
@@ -149,7 +151,9 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
     const int count = rows * e->n_used_;
 #if !defined(STRATA_USE_HIP)
     const bool inkling = dynamic_cast<Inkling2*>(e) != nullptr;
-    if (!inkling && !dynamic_cast<Qwen35*>(e))
+    const bool supported = inkling || dynamic_cast<Qwen35*>(e) || dynamic_cast<Qwen4*>(e) ||
+                           dynamic_cast<Lfm2Moe*>(e);
+    if (!supported)
         return original_moe(e, layer, index, rows, defer_active, prev_il, prev_pass, defer_cur);
 #endif
     if (rows < 1 || rows > gm::max_rows || count > gm::max_assignments)

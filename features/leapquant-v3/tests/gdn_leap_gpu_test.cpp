@@ -96,7 +96,8 @@ void cpu_gdn_step(
     int n_head,
     int k_heads,
     int rows,
-    float norm_eps) {
+    float norm_eps,
+    bool output_sigmoid = false) {
     constexpr int dim = kHeadDim;
     const std::size_t keys = std::size_t(dim) * k_heads;
     const std::size_t d_inner = std::size_t(dim) * n_head;
@@ -165,8 +166,9 @@ void cpu_gdn_step(
             const double rms = 1.0 / std::sqrt(os / double(dim) + double(norm_eps));
             for (int j = 0; j < dim; ++j) {
                 const double g = double(zp[j]);
-                const double silu = g / (1.0 + std::exp(-g));
-                op[j] = float(double(op[j]) * rms * double(o_norm[j]) * silu);
+                const double gate_value = output_sigmoid ? 1.0 / (1.0 + std::exp(-g))
+                                                         : g / (1.0 + std::exp(-g));
+                op[j] = float(double(op[j]) * rms * double(o_norm[j]) * gate_value);
             }
         }
     }
@@ -291,6 +293,34 @@ void test_env_config() {
     set_clean();
     std::printf("PASS: parse_config_from_env (defaults window=%d rank=%d, compact=%zu B)\n",
                 kMaxWindow, kMaxRank, kPackedHeadBytes);
+}
+
+void test_sigmoid_output_gate() {
+    constexpr int n_head = 4, k_heads = 2, rows = 3;
+    constexpr float norm_eps = 1e-6f;
+    Config cfg{true, kMaxWindow, kMaxRank};
+    cfg.output_sigmoid = true;
+    const StepInputs in = make_inputs(n_head, k_heads, rows, 7319u);
+    auto ref_qkv = in.qkv, ref_a = in.alpha, ref_b = in.beta;
+    std::vector<float> ref_out;
+    std::vector<double> ref_s(std::size_t(n_head) * kFp32HeadFloats, 0.0);
+    cpu_gdn_step(ref_qkv, ref_a, ref_b, in.dt, in.a, ref_s, in.z, in.o_norm, ref_out,
+                 n_head, k_heads, rows, norm_eps, true);
+
+    DevBuf<float> q(in.qkv.size()), a(in.alpha.size()), b(in.beta.size()), dt(in.dt.size()), av(in.a.size());
+    DevBuf<float> z(in.z.size()), on(in.o_norm.size()), state(std::size_t(n_head) * kPackedHeadFloats);
+    DevBuf<float> out(ref_out.size());
+    hip_check(hipMemset(state.p, 0, state.n * sizeof(float)), "zero sigmoid state");
+    upload(q.p, in.qkv); upload(a.p, in.alpha); upload(b.p, in.beta);
+    upload(dt.p, in.dt); upload(av.p, in.a); upload(z.p, in.z); upload(on.p, in.o_norm);
+    leap_gdn_step(q.p, a.p, b.p, dt.p, av.p, state.p, z.p, on.p, out.p,
+                  kHeadDim, n_head, k_heads, rows, norm_eps, nullptr, nullptr, 0, 0u, cfg);
+    hip_check(hipDeviceSynchronize(), "sigmoid gate sync");
+    std::vector<float> got(out.n);
+    download(got, out.p);
+    const double err = rel_l2_finite(got, ref_out);
+    std::printf("PASS: Qwen4 sigmoid output gate rel_l2=%.6g\n", err);
+    require(err <= 0.00055, "sigmoid output gate exceeds compact fidelity gate");
 }
 
 void test_zero_init_40_steps_compact() {
@@ -460,7 +490,7 @@ void test_wy_prefill_differential() {
     auto step = [&](int first, int count) {
         leap_gdn_prefill_fp32(q.p + first * width, a.p + first * heads, b.p + first * heads, dt.p, av.p,
                              state.p, z.p + first * inner, on.p, out.p + first * inner,
-                             heads, keys, count, eps, stream, workspace.p);
+                             heads, keys, count, eps, stream, workspace.p, false);
     };
     step(0, 1);
     step(1, 64);            // full-chunk specialization
@@ -1685,6 +1715,7 @@ int main(int argc, char** argv) {
     }
 
     for (int iteration = 0; iteration < repetitions; ++iteration) {
+        test_sigmoid_output_gate();
         test_zero_init_40_steps_compact();
         test_skinny_graph_across_boundary();
         test_wy_prefill_differential();

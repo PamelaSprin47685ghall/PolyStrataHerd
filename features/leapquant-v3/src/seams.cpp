@@ -37,6 +37,9 @@
 namespace herd::batch_copy {
 bool in_cohort(const strata::poly::Engine&) __attribute__((weak));
 }
+namespace herd::leapquant {
+int install_qwen4_seams();
+}
 
 namespace {
 
@@ -424,6 +427,7 @@ int register_seams() {
         (void)herd::add_for("leapquant-v3", en.name, target, en.replacement, en.origin, nullptr);
         ++count;
     }
+    count += herd::leapquant::install_qwen4_seams();
     verifier_live = true;
     if (trace_on())
         std::fprintf(stderr, "[herd] leapquant-v3: %d seams live (HERD_LEAP=1, window=%d rank=%d compact=%zuB/head)\n",

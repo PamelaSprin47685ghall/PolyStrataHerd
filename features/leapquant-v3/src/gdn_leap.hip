@@ -76,6 +76,10 @@ __device__ __forceinline__ float dev_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ float dev_output_gate(float x, bool sigmoid_gate) {
+    return sigmoid_gate ? dev_sigmoid(x) : x * dev_sigmoid(x);
+}
+
 __device__ __forceinline__ float block_sum_128(float v, float* part) {
     const int lane = threadIdx.x & (warpSize - 1);
     const int warp = threadIdx.x / warpSize;
@@ -148,13 +152,13 @@ __global__ void leap_gdn_gates_kernel(float* __restrict__ alpha, float* __restri
 
 // Mirrors upstream gdn_out_kernel verbatim (dim == 128).
 __global__ void leap_gdn_out_kernel(float* __restrict__ out, const float* __restrict__ z,
-                                    const float* __restrict__ o_norm, float norm_eps) {
+                                    const float* __restrict__ o_norm, float norm_eps, bool output_sigmoid) {
     __shared__ float part[4];
     const std::size_t at = std::size_t(blockIdx.x) * kHeadDim + threadIdx.x;
     const float o = out[at];
     const float os = block_sum_128(o * o, part);
     const float gate = z[at];
-    out[at] = o / sqrtf(os / float(kHeadDim) + norm_eps) * o_norm[threadIdx.x] * (gate * dev_sigmoid(gate));
+    out[at] = o / sqrtf(os / float(kHeadDim) + norm_eps) * o_norm[threadIdx.x] * dev_output_gate(gate, output_sigmoid);
 }
 
 // Eight adjacent lanes own one value row. Each lane holds sixteen keys in
@@ -608,7 +612,7 @@ struct ChainJournal {
 };
 
 __device__ __forceinline__ void leap_gdn_finish_output(float value, float* row,
-    const float* z, const float* norm, float eps, float* lds) {
+    const float* z, const float* norm, float eps, float* lds, bool output_sigmoid) {
     const int tid = threadIdx.x;
     if (tid % kRowLanes == 0) lds[tid / kRowLanes] = value;
     __syncthreads();
@@ -622,7 +626,7 @@ __device__ __forceinline__ void leap_gdn_finish_output(float value, float* row,
     if (tid < kHeadDim) {
         const float sq = (lds[kHeadDim] + lds[kHeadDim + 2]) + (lds[kHeadDim + 1] + lds[kHeadDim + 3]);
         const float gate = z[tid];
-        row[tid] = o / sqrtf(sq / float(kHeadDim) + eps) * norm[tid] * (gate * dev_sigmoid(gate));
+        row[tid] = o / sqrtf(sq / float(kHeadDim) + eps) * norm[tid] * dev_output_gate(gate, output_sigmoid);
     }
     __syncthreads();
 }
@@ -637,7 +641,8 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
                                          float* __restrict__ snap, std::size_t stride, unsigned snaps,
                                          int window, int target_rank, CommitTile& tile,
                                          const float* z = nullptr, const float* o_norm = nullptr,
-                                         float eps = 0.0f, VerifyHead* draft = nullptr) {
+                                         float eps = 0.0f, VerifyHead* draft = nullptr,
+                                         bool output_sigmoid = false) {
     __shared__ float output_tile[Batched ? kHeadDim + 4 : 1];
     constexpr int lanes = kRowLanes, tile_keys = kTileKeys;
     const int tid = threadIdx.x;
@@ -707,7 +712,7 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
         o = tile_sum<lanes>(o);
 
         const std::size_t at = std::size_t(row) * inner + h * kHeadDim;
-        if constexpr (Batched) leap_gdn_finish_output(o, out + at, z + at, o_norm, eps, output_tile);
+        if constexpr (Batched) leap_gdn_finish_output(o, out + at, z + at, o_norm, eps, output_tile, output_sigmoid);
         else if (g == 0) out[at + j] = o;
         if constexpr (Verify) {
             if (row == 1) {
@@ -752,12 +757,13 @@ __global__ void __launch_bounds__(kStateThreads) leap_gdn_state_kernel(const flo
                                       float* __restrict__ out,
                                       int n_head, int k_heads, int rows,
                                       float* __restrict__ snap, std::size_t stride, unsigned snaps,
-                                      int window, int target_rank) {
+                                      int window, int target_rank, bool output_sigmoid) {
     const int h = blockIdx.x;
     if (h >= n_head) return;
     __shared__ CommitTile tile;
     leap_gdn_state_head_body(qkv, decay, share, s, out, h, n_head, k_heads, rows,
-                             snap, stride, snaps, window, target_rank, tile);
+                             snap, stride, snaps, window, target_rank, tile, nullptr, nullptr, 0.0f, nullptr,
+                             output_sigmoid);
 }
 
 struct SliceResidual {
@@ -1103,7 +1109,7 @@ __global__ void __launch_bounds__(Threads) leap_gdn_prepare_heads(
 __global__ void __launch_bounds__(kDecodeThreads) leap_gdn_skinny_kernel(
     const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
     float* __restrict__ state, float* __restrict__ out, int k_heads, int window, int rank,
-    const float* __restrict__ z, const float* __restrict__ o_norm, float eps) {
+    const float* __restrict__ z, const float* __restrict__ o_norm, float eps, bool output_sigmoid) {
     const int h = blockIdx.x / kDecodeSlices, tid = threadIdx.x;
     auto* ph = reinterpret_cast<PackedHead*>(state + std::size_t(h) * kPackedHeadFloats);
     const auto header = ph->hdr;
@@ -1169,7 +1175,7 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_gdn_skinny_kernel(
     if (tid < kHeadDim) {
         const float sum = (parts[0] + parts[1]) + (parts[2] + parts[3]);
         const float gate = z[at];
-        out[at] = o / sqrtf(sum / float(kHeadDim) + eps) * o_norm[tid] * (gate * dev_sigmoid(gate));
+        out[at] = o / sqrtf(sum / float(kHeadDim) + eps) * o_norm[tid] * dev_output_gate(gate, output_sigmoid);
     }
 }
 
@@ -1180,7 +1186,7 @@ __global__ void __launch_bounds__(kStateThreads) leap_gdn_state_seqs_kernel(cons
                                            float* __restrict__ out,
                                            int n_head, int k_heads,
                                            int window, int target_rank, const float* z,
-                                           const float* norm, float eps) {
+                                           const float* norm, float eps, bool output_sigmoid) {
     const int h = blockIdx.x;
     const int k = blockIdx.y;
     if (h >= n_head || k >= seqs.n) return;
@@ -1195,7 +1201,8 @@ __global__ void __launch_bounds__(kStateThreads) leap_gdn_state_seqs_kernel(cons
     const unsigned sn = seqs.snap[k] ? 1u : 0u;
     __shared__ CommitTile tile;
     leap_gdn_state_head_body<true>(q, dc, sh, seqs.state[k], o, h, n_head, k_heads, seqs.rows[k],
-        seqs.snap[k], 0u, sn, window, target_rank, tile, z + row0 * d_inner, norm, eps);
+        seqs.snap[k], 0u, sn, window, target_rank, tile, z + row0 * d_inner, norm, eps, nullptr,
+        output_sigmoid);
 }
 
 __device__ __forceinline__ int verify_offer_index(unsigned offers, int slot) {
@@ -1315,7 +1322,8 @@ __global__ void __launch_bounds__(kHeadDim) leap_verify_prepare_kernel(Batch sou
 template<class Batch>
 __global__ void __launch_bounds__(kStateThreads) leap_verify_state_kernel(Batch source, float* workspace,
     const float* qkv, const float* alpha, const float* beta, const float* z, const float* norm,
-    float* out, int heads, int keys, int channels, int window, int rank, float eps) {
+    float* out, int heads, int keys, int channels, int window, int rank, float eps,
+    bool output_sigmoid) {
     const auto& batch = verify_batch(source);
     const int h = blockIdx.x, slot = blockIdx.y;
     const int p = verify_offer_index(batch.offers, slot), row = slot + p;
@@ -1325,7 +1333,7 @@ __global__ void __launch_bounds__(kStateThreads) leap_verify_state_kernel(Batch 
     __shared__ CommitTile tile;
     leap_gdn_state_head_body<true, true>(qkv + row * channels, alpha + row * heads, beta + row * heads,
         batch.state[slot], out + at, h, heads, keys, 1 + offer, nullptr, 0, 0, window, rank, tile,
-        z + at, norm, eps, draft);
+        z + at, norm, eps, draft, output_sigmoid);
 }
 
 __device__ __forceinline__ float verify_wave_square_sum(float x) {
@@ -1341,7 +1349,7 @@ __device__ __forceinline__ float verify_wave_square_sum(float x) {
 // Each 128-thread group normalizes one row. On pairs, all eight waves
 // participate in a single reduction round with the same four-part sum.
 __device__ __forceinline__ void leap_verify_normalize(float* out, const float* z,
-    const float* norm, int inner, int count, float eps) {
+    const float* norm, int inner, int count, float eps, bool output_sigmoid) {
     constexpr int groups = kDecodeThreads / kHeadDim;
     static_assert(groups == 2);
     __shared__ float parts[groups][4];
@@ -1361,7 +1369,7 @@ __device__ __forceinline__ void leap_verify_normalize(float* out, const float* z
             const float* p = parts[group];
             const float sum = (p[0] + p[2]) + (p[1] + p[3]);
             const float gate = z[at];
-            out[at] = value / sqrtf(sum / float(kHeadDim) + eps) * norm[i] * (gate * dev_sigmoid(gate));
+            out[at] = value / sqrtf(sum / float(kHeadDim) + eps) * norm[i] * dev_output_gate(gate, output_sigmoid);
         }
         if (first + groups < count) __syncthreads();
     }
@@ -1373,7 +1381,7 @@ __device__ __forceinline__ void leap_verify_normalize(float* out, const float* z
 template<class Batch>
 __global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_kernel(Batch source, float* workspace,
     const float* qkv, const float* alpha, const float* beta, const float* z, const float* norm,
-    float* out, int heads, int keys, int channels, int rank, float eps) {
+    float* out, int heads, int keys, int channels, int rank, float eps, bool output_sigmoid) {
     const auto& batch = verify_batch(source);
     const int h = blockIdx.x / kDecodeSlices, slice = blockIdx.x % kDecodeSlices;
     const int slot = blockIdx.y, tid = threadIdx.x;
@@ -1463,7 +1471,7 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_kernel(Batc
             for (int r = recent; r < kMaxRank; ++r) ph->comp_v[r][tid] = 0.0f;
         } else ph->journal[m].k[tid] = dev_bits_half(k0[tid]);
     }
-    leap_verify_normalize(out + h * kHeadDim, z, norm, inner, 1 + offer, eps);
+    leap_verify_normalize(out + h * kHeadDim, z, norm, inner, 1 + offer, eps, output_sigmoid);
 }
 
 // The convolution walk commits only row zero; the rest of the projected
@@ -1682,7 +1690,7 @@ template<class Batch>
 __global__ void __launch_bounds__(kDecodeThreads) __attribute__((amdgpu_waves_per_eu(10))) leap_verify_chain_kernel(Batch source,
     float* workspace, PackedHead* virtual_heads, const float* qkv, const float* alpha,
     const float* beta, const float* z, const float* norm, float* out,
-    int heads, int keys, int channels, int rank, float eps) {
+    int heads, int keys, int channels, int rank, float eps, bool output_sigmoid) {
     const auto& batch = verify_batch(source);
     const int slot = blockIdx.y, h = blockIdx.x / kDecodeSlices;
     const int slice = blockIdx.x % kDecodeSlices, tid = threadIdx.x;
@@ -1790,7 +1798,7 @@ __global__ void __launch_bounds__(kDecodeThreads) __attribute__((amdgpu_waves_pe
             for (int i = recent; i < kMaxRank; ++i) live->comp_v[i][tid] = 0.0f;
         } else live->journal[m].k[tid] = dev_bits_half(k0[tid]);
     }
-    leap_verify_normalize(out + h * kHeadDim, z, norm, inner, pos.count + 1, eps);
+    leap_verify_normalize(out + h * kHeadDim, z, norm, inner, pos.count + 1, eps, output_sigmoid);
 }
 
 __global__ void __launch_bounds__(kDecodeThreads) leap_verify_keep_sliced_kernel(VerifyBatch batch,
@@ -2319,13 +2327,14 @@ void leap_gdn_step(
             leap_gdn_prepare_heads<kStateThreads><<<std::max(n_head, k_heads), kStateThreads, 0, st>>>(
                 s, qkv, alpha, beta, dt, a, n_head, k_heads, window, rank, norm_eps);
         leap_gdn_skinny_kernel<<<n_head * kDecodeSlices, kDecodeThreads, 0, st>>>(
-            qkv, alpha, beta, s, out, k_heads, window, rank, z, o_norm, norm_eps);
+            qkv, alpha, beta, s, out, k_heads, window, rank, z, o_norm, norm_eps, cfg.output_sigmoid);
     } else {
         leap_gdn_norm_kernel<true><<<rows * k_heads, kHeadDim, 0, st>>>(
             qkv, k_heads, row_n, norm_eps, alpha, beta, dt, a, n_head);
         leap_gdn_state_kernel<<<n_head, kStateThreads, 0, st>>>(
-            qkv, alpha, beta, s, out, n_head, k_heads, rows, snap, stride, sn, window, rank);
-        leap_gdn_out_kernel<<<rows * n_head, kHeadDim, 0, st>>>(out, z, o_norm, norm_eps);
+            qkv, alpha, beta, s, out, n_head, k_heads, rows, snap, stride, sn, window, rank,
+            cfg.output_sigmoid);
+        leap_gdn_out_kernel<<<rows * n_head, kHeadDim, 0, st>>>(out, z, o_norm, norm_eps, cfg.output_sigmoid);
     }
     check_hip(hipGetLastError(), "leap_gdn_step");
 }
@@ -2360,7 +2369,8 @@ void leap_gdn_step_seqs(
         qkv, k_heads, row_n, norm_eps, alpha, beta, dt, a, n_head);
     const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(seqs.n));
     leap_gdn_state_seqs_kernel<<<grid, kStateThreads, 0, st>>>(
-        qkv, alpha, beta, seqs, out, n_head, k_heads, window, rank, z, o_norm, norm_eps);
+        qkv, alpha, beta, seqs, out, n_head, k_heads, window, rank, z, o_norm, norm_eps,
+        cfg.output_sigmoid);
     check_hip(hipGetLastError(), "leap_gdn_step_seqs");
 }
 
@@ -2384,10 +2394,12 @@ static void launch_verify_layer(Batch batch, int slots, float* workspace,
         batch, workspace, proj, conv, qkv, alpha, beta, dt, a, heads, keys, channels, rank, eps, sliced);
     if (sliced)
         leap_verify_sliced_kernel<<<dim3(heads * kDecodeSlices, slots), kDecodeThreads, 0, st>>>(
-            batch, workspace, qkv, alpha, beta, z, o_norm, out, heads, keys, channels, rank, eps);
+            batch, workspace, qkv, alpha, beta, z, o_norm, out, heads, keys, channels, rank, eps,
+            cfg.output_sigmoid);
     else
         leap_verify_state_kernel<<<dim3(heads, slots), kStateThreads, 0, st>>>(
-            batch, workspace, qkv, alpha, beta, z, o_norm, out, heads, keys, channels, window, rank, eps);
+            batch, workspace, qkv, alpha, beta, z, o_norm, out, heads, keys, channels, window, rank, eps,
+            cfg.output_sigmoid);
     check_hip(hipGetLastError(), "leap_gdn_verify_layer");
 }
 
@@ -2471,7 +2483,8 @@ static void launch_chain_layer(Batch batch, int slots, float* workspace, PackedH
     leap_chain_prepare_kernel<<<dim3(std::max(heads, keys), slots), kHeadDim, 0, st>>>(
         batch, workspace, proj, conv, qkv, alpha, beta, dt, a, heads, keys, channels, rank, eps);
     leap_verify_chain_kernel<<<grid, kDecodeThreads, 0, st>>>(
-        batch, workspace, virtual_heads, qkv, alpha, beta, z, o_norm, out, heads, keys, channels, rank, eps);
+        batch, workspace, virtual_heads, qkv, alpha, beta, z, o_norm, out, heads, keys, channels, rank, eps,
+        cfg.output_sigmoid);
     check_hip(hipGetLastError(), "leap_gdn_verify_layer_v2");
 }
 
@@ -2607,7 +2620,8 @@ void leap_gdn_fp32_scratch_release(void* stream) {
 
 void leap_gdn_prefill_fp32(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                            float* state, const float* z, const float* o_norm, float* out,
-                          int heads, int keys, int rows, float eps, void* stream, void* workspace) {
+                          int heads, int keys, int rows, float eps, void* stream, void* workspace,
+                          bool output_sigmoid) {
     if (rows <= 0) return;
     const auto st = as_stream(stream);
     const std::size_t row_n = (2 * std::size_t(keys) + heads) * kHeadDim;
@@ -2630,7 +2644,7 @@ void leap_gdn_prefill_fp32(float* qkv, float* alpha, float* beta, const float* d
             leap_wy_state<false><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, state, o, count, heads, keys);
         first += count;
     }
-    leap_gdn_out_kernel<<<rows * heads, kHeadDim, 0, st>>>(out, z, o_norm, eps);
+    leap_gdn_out_kernel<<<rows * heads, kHeadDim, 0, st>>>(out, z, o_norm, eps, output_sigmoid);
     check_hip(hipGetLastError(), "leap_gdn_prefill_fp32");
 }
 
@@ -2645,7 +2659,7 @@ void leap_gdn_prefill(float* qkv, float* alpha, float* beta, const float* dt, co
     float* state = leap_gdn_fp32_scratch_acquire(heads, kHeadDim, stream);
     leap_gdn_materialize(compact, state, heads, kHeadDim, stream);
     leap_gdn_prefill_fp32(qkv, alpha, beta, dt, a, state, z, o_norm, out, heads, keys, rows, eps,
-                         stream, state + std::size_t(heads) * kFp32HeadFloats);
+                         stream, state + std::size_t(heads) * kFp32HeadFloats, cfg.output_sigmoid);
     leap_gdn_upgrade_from_fp32(state, compact, heads, kHeadDim, cfg, stream);
     leap_gdn_fp32_scratch_release(stream);
 }

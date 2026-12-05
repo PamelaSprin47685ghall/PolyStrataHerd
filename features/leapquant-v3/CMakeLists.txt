@@ -11,14 +11,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/seams.cpp"
     set(_leap_runtime strata_hip_runtime)
   endif()
   set(_leapquant_seam_args
-      OBJECTS src/seams.cpp
+      OBJECTS src/seams.cpp src/seams_qwen4.cpp
       HIP_SOURCES src/gdn_leap.hip
       CUDA_SOURCES src/gdn_leap.cu
       PRIVATE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
                           ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
                           ${HERD_UPSTREAM_ENGINE_DIR}/include
       LINK_PRIVATE ${_leap_runtime}
-      HOOK_UPSTREAM_TUS src/poly/qwen35.cpp src/poly/inkling2.cpp)
+      HOOK_UPSTREAM_TUS src/poly/qwen35.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp)
 endif()
 herd_declare_feature(leapquant-v3
     OPTION HERD_FEATURE_LEAPQUANT_V3

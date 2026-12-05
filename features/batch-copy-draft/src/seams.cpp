@@ -11,6 +11,10 @@
 #include <herd/patch.hpp>
 #include "engine.hpp"
 #include "qwen35.hpp"
+#if !defined(STRATA_USE_HIP)
+#include "qwen4.hpp"
+#include "lfm2moe.hpp"
+#endif
 #include "inkling2.hpp"
 #include <leapquant/gdn_leap_gpu.hpp>
 
@@ -171,7 +175,13 @@ struct Slot {
 bool inkling(const Engine& e) { return dynamic_cast<const strata::poly::Inkling2*>(&e) != nullptr; }
 
 bool eligible(const Engine& e) {
-    const bool model = (dynamic_cast<const Qwen35*>(&e) && e.opt_.draft) || inkling(e);
+    const bool extra_model =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        dynamic_cast<const strata::poly::Qwen4*>(&e) || dynamic_cast<const strata::poly::Lfm2Moe*>(&e);
+#else
+        false;
+#endif
+    const bool model = ((dynamic_cast<const Qwen35*>(&e) && e.opt_.draft) || inkling(e) || extra_model);
     return model && e.opt_.batch > 0 && e.opt_.window > 1 &&
         herd::batch_copy::compatible_model(!e.opt_.draft_model.empty()) && !e.draft_ && !e.block_guess_ && !e.split_ &&
         e.opt_.kv_resident == 0 && !e.opt_.dump;
@@ -192,7 +202,7 @@ void allocate(Engine* e) {
         // Unlike the native MTP logit arena, upstream's position arrays are not
         // sized for paired rows. Graphs capture these addresses, so widen once.
         auto bytes = std::size_t(rows) * 2 * sizeof(long long);
-        if (lean) {
+        if (lean && !herd::batch_copy::generic_decode(*e)) {
             const auto& q = static_cast<const strata::poly::Qwen35&>(*e);
             bytes = herd::batch_copy::verifier_positions(*e) * sizeof(long long) +
                     q.n_gdn_ * sizeof(herd::leapquant::VerifyBatch);
@@ -207,7 +217,7 @@ void allocate(Engine* e) {
 }
 
 void* dmalloc(Engine* e, size_t bytes, const char* name) {
-    if (e == lean_alloc && std::strcmp(name, "the recurrent state") == 0) {
+    if (e == lean_alloc && !herd::batch_copy::generic_decode(*e) && std::strcmp(name, "the recurrent state") == 0) {
         const size_t recurrent = e->rec_n_ * sizeof(float);
         if (e->snap_places_ > 1 && !e->snap_ && bytes == size_t(e->snap_places_) * recurrent) {
             // Native window keep already replays committed rows after the nearest
@@ -326,8 +336,9 @@ int serve(void* self) {
     const int width = nocopy && std::strcmp(nocopy, "1") == 0 ? 0 :
         herd::batch_copy::width(configured.lookup, e->max_window());
     const bool lean = herd::batch_copy::lean_decode(*e);
+    const bool generic = herd::batch_copy::generic_decode(*e);
     if (!eligible(*e) || (!width && !lean)) return original_serve(self);
-    if (!inkling(*e) && (!e->step_snap_ || (!lean && !e->step_h_))) refuse("missing verifier scratch");
+    if (!inkling(*e) && !generic && (!e->step_snap_ || (!lean && !e->step_h_))) refuse("missing verifier scratch");
     Serving run{self, e, configured.lookup, width, trace_enabled()};
     struct Scope { ~Scope() { serving = nullptr; } } scope;
     serving = &run;

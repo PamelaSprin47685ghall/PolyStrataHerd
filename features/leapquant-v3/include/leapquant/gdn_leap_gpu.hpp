@@ -78,6 +78,7 @@ struct Config {
     bool enabled = false;
     int window = kMaxWindow;  // [1, kMaxWindow]
     int rank = kMaxRank;      // [0, kMaxRank]
+    bool output_sigmoid = false; // Qwen4 uses sigmoid(z); Qwen35 uses z*sigmoid(z)
 };
 
 // Parse HERD_LEAP (unset/""/"0"/"off"/"none" => disabled; "1"/"on" => enabled; else fail-closed abort),
@@ -216,8 +217,9 @@ void leap_gdn_verify_keep_layers_v2(const VerifyBatch& batch, const float* works
 // workspace and is capture-safe; the compact wrapper uses one shared buffer.
 std::size_t leap_gdn_prefill_workspace_bytes(int heads);
 void leap_gdn_prefill_fp32(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
-                          float* state, const float* z, const float* o_norm, float* out,
-                          int heads, int keys, int rows, float eps, void* stream, void* workspace);
+                           float* state, const float* z, const float* o_norm, float* out,
+                          int heads, int keys, int rows, float eps, void* stream, void* workspace,
+                          bool output_sigmoid);
 void leap_gdn_prefill(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                      float* compact, const float* z, const float* o_norm, float* out,
                      int heads, int keys, int rows, float eps, void* stream, const Config& cfg);
