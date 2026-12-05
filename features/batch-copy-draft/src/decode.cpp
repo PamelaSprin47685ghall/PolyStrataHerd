@@ -49,16 +49,16 @@ using namespace strata::poly;
 using herd::leapquant::VerifyBatch;
 
 bool generic_decode(const Engine& e) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+    (void)e;
+    return false;
+#else
     const bool extra =
         dynamic_cast<const Qwen4*>(&e) || dynamic_cast<const Lfm2Moe*>(&e);
     return extra &&
-#else
-    (void)e;
-    return false;
-#endif
         e.opt_.batch > 0 && e.opt_.batch <= VerifyBatch::kMax && !e.draft_ && !e.block_guess_ &&
         !e.split_ && !e.opt_.kv_resident && !e.opt_.dump && e.opt_.prompt_batch >= e.opt_.batch;
+#endif
 }
 
 bool lean_decode(const Engine& e) {
