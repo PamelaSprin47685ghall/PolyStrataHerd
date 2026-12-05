@@ -76,6 +76,11 @@
 - **LFM2 serve BGEN 2×8（`--no-graphs`，704/704 专家全驻留）**：`batch-copy-draft` cohort 真实命中——6 条 trace 中第 3 条 `proposed=6 offered=2 accepted=2 pairs=2`、第 4 条 `rewound=2`（通用路径快照+回滚工作）；双槽输出与 `none` 逐位一致。即 LFM2 batch-copy 交叉移植已在小显存机器上实测命中，仅 Qwen4 因 35B 规模受显存限制待复验。
 - **LFM2 grouped-moe parity（`--kv q8_0` 与 fp16 两种格式各 8 token）**：`none` vs `grouped-moe` 逐位一致——`moe_card` 准入扩展在 LFM2 上行为正确（CUDA IdsGroups ABI 内部命中）。注意 fp16 与 q8_0 两种格式间 token 不同，属量化差异非模块分叉。
 - **单元回归**：`ctest -R 'leapquant|grouped_moe|turbo|cuda_'` **51/51 PASS**（含新增 sigmoid 门测试）；`verify_modules.py` 裸仓与 `--build-dir build/cuda-sm86` 均 **21/21 PASS**；上游零修改。
+- **交叉移植适用性总账（8 架构 × 18 模块，结论已落地）**：
+  - 已移植生效：`grouped-moe`、`batch-copy-draft`（generic cohort）、`leapquant-v3`（sigmoid 门）、`turboquant-kv`（Qwen4 dense / LFM2 h128 门控）、`yarn-rope`、`resident-trim`、`stable-checkpoint`（架构无关/已验证），共 7 项跨 Qwen35/Inkling2/Qwen4/LFM2 至少两架构实测。
+  - 刻意架构限定（不算缺口）：`inkling-expert-handoff`、`inkling-q8-kv`、`dspark-q4km`、`vision-q4km` 硬绑 Inkling2 几何或 DSpark 词表；`qwen4-sm75-routed` 硬绑 sm75 `q4_lite` pack；`kv-p1-trace` 为 HIP 诊断。这些不适合也无意义交叉移植。
+  - 理论可移植但当前无本地验证模型、按纪律不空写代码：Glm5Next 的 KDA 是 `state_` 内 gated-delta（sigmoid 输出门 + 独立 decay 结构），与 Qwen4 GDN 同族但 decay/conv 布局不同；若日后引入 GLM 模型，leapquant sigmoid 门可泛化至 KDA，需先实测确认数学等价后再接 seam。其余架构（DeepSeek4 DSA indexer / Flint / Kolibri1 / Laguna / Gemma4）全为纯 attention（`recurrent_floats==0`），无 GDN 状态可压缩，LeapQuant 不适用。
+
 
 ## 5. 三机统一分支《西游记》（`pg23962.txt`）实机验证总表（2026-12-05，`wip/2026-12-05` + `df2c3ff30`）
 
