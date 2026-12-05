@@ -78,6 +78,8 @@
 - **单元回归**：`ctest -R 'leapquant|grouped_moe|turbo|cuda_'` **51/51 PASS**（含新增 sigmoid 门测试）；`verify_modules.py` 裸仓与 `--build-dir build/cuda-sm86` 均 **21/21 PASS**；上游零修改。
 - **交叉移植适用性总账（8 架构 × 18 模块，结论已落地）**：
   - 已移植生效：`grouped-moe`、`batch-copy-draft`（generic cohort）、`leapquant-v3`（sigmoid 门）、`turboquant-kv`（Qwen4 dense / LFM2 h128 门控）、`yarn-rope`、`resident-trim`、`stable-checkpoint`（架构无关/已验证），共 7 项跨 Qwen35/Inkling2/Qwen4/LFM2 至少两架构实测。
+  - **ROCm RX 6800 复验（`.50`，2026-12-05，交叉移植合并后）**：SAGE 原生 turboquant-kv(`turbo4k3v`)/leapquant-v3/grouped-moe/batch-copy 各 8 token 全部与 none 逐位一致且 batch-copy cohort `proposed/offered/accepted` 非零命中；LFM2 同栈（grouped+resident+stable+yarn+leap+batch-copy）8 token 逐位一致并命中 `2 of 2 guessed tokens right`；LFM2 + `full`（含 turboquant）按设计 fail-closed `turboquant-kv supports only the qwen35moe architecture`（HIP 上 Qwen4/LFM2 gate 为 CUDA-only，拒绝优于静默半压缩）。
+  - **三机同步（2026-12-05）**：本机/`.50`/`.71` 均同步至 `wip/2026-12-05` `0165341`；`.50` `wip-sage` 构建 EXIT=0、21/21 verify；`.71` `cuda-sm75-qwen4` 构建 EXIT=0、21/21 verify，pack 生成 `decode 39.5 tok/s`、输出 `6 24218 10 4838 1665 15 16 17` 证明 sm75 qwen4-sm75-routed 与新交叉移植共存。
   - 刻意架构限定（不算缺口）：`inkling-expert-handoff`、`inkling-q8-kv`、`dspark-q4km`、`vision-q4km` 硬绑 Inkling2 几何或 DSpark 词表；`qwen4-sm75-routed` 硬绑 sm75 `q4_lite` pack；`kv-p1-trace` 为 HIP 诊断。这些不适合也无意义交叉移植。
   - 理论可移植但当前无本地验证模型、按纪律不空写代码：Glm5Next 的 KDA 是 `state_` 内 gated-delta（sigmoid 输出门 + 独立 decay 结构），与 Qwen4 GDN 同族但 decay/conv 布局不同；若日后引入 GLM 模型，leapquant sigmoid 门可泛化至 KDA，需先实测确认数学等价后再接 seam。其余架构（DeepSeek4 DSA indexer / Flint / Kolibri1 / Laguna / Gemma4）全为纯 attention（`recurrent_floats==0`），无 GDN 状态可压缩，LeapQuant 不适用。
 
