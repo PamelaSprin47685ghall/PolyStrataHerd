@@ -725,11 +725,20 @@ void VmmKvPlane::release() noexcept {
             r.planes.erase(va_);
         }
         DeviceGuard guard(device_);
+#if defined(__linux__) && !(defined(__CUDACC__) && !defined(__HIPCC__))
+        for (std::size_t c = 0; c < handles_.size();) {
+            if (!handles_[c]) { ++c; continue; }
+            const auto first = c++;
+            while (c < handles_.size() && handles_[c]) ++c;
+            unmap_for_cleanup(chunk_ptr(va_, first, chunk_bytes_), (c - first) * chunk_bytes_);
+        }
+#endif
         for (std::size_t c = 0; c < handles_.size(); ++c) {
             if (handles_[c] == 0) continue;
-            void* ptr = chunk_ptr(va_, c, chunk_bytes_);
             const hipMemGenericAllocationHandle_t h = decode_handle(handles_[c]);
-            unmap_for_cleanup(ptr, chunk_bytes_);
+#if !defined(__linux__) || (defined(__CUDACC__) && !defined(__HIPCC__))
+            unmap_for_cleanup(chunk_ptr(va_, c, chunk_bytes_), chunk_bytes_);
+#endif
             release_handle(h);
             handles_[c] = 0;
         }

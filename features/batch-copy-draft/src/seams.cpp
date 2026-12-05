@@ -62,7 +62,7 @@ constexpr char eos_symbol[] = "_ZNK12_GLOBAL__N_17Session6is_eosEi";
 constexpr char alloc_symbol[] = "_ZN6strata4poly6Engine5allocEv";
 constexpr char guess_symbol[] = "_ZNK6strata4poly6Engine13steps_guessesEv";
 constexpr char generate_symbol[] =
-    "_ZN12_GLOBAL__N_17Session8generateIZNS_L5serveERS0_EUliE0_ZNS_L5serveES2_EUllldbE_EENS0_6ResultERKSt6vectorIiSaIiEERKNS_8PicturesEillRKNS_8SamplingERKSt6atomicIbET_T0_PKSt8functionIFblEEb";
+    "_ZN12_GLOBAL__N_17Session8generateIZNS_L5serveERS0_EUliE1_ZNS_L5serveES2_EUllldbE_EENS0_6ResultERKSt6vectorIiSaIiEERKNS_8PicturesEillRKNS_8SamplingERKSt6atomicIbET_T0_PKSt8functionIFblEEb";
 constexpr char state_symbol[] = "_ZNK6strata4poly6Engine9seq_stateEiPKf";
 
 // A non-trivial by-value std::vector is passed by invisible reference on this ABI.
@@ -87,13 +87,12 @@ void* (*original_dmalloc)(Engine*, size_t, const char*) = nullptr;
 void (*original_widen)(Engine*) = nullptr;
 void (*original_router)(Engine*, const strata::poly::Layer&, int) = nullptr;
 thread_local Engine* lean_alloc = nullptr;
-std::string (*original_pop)(void*) = nullptr;
 bool (*original_try_pop)(void*, std::string&) = nullptr;
 bool (*original_pop_for)(void*, std::string&, double) = nullptr;
 bool (*original_writing)(const void*) = nullptr;
 bool (*original_parse_gen)(const std::string&, long long&, SamplingLayout&, int32_t&, int64_t&,
-                           std::string&, Tokens&, bool&) = nullptr;
-constexpr size_t co_read_offset = 0x4720, co_done_offset = 0x4738, pieces_offset = 0x46d8;
+                           std::string&, Tokens&, bool&, std::vector<uint64_t>&, const Tokens*) = nullptr;
+constexpr size_t co_read_offset = 0x48e8, co_done_offset = 0x4900, pieces_offset = 0x48a0;
 
 bool trace_enabled() {
     const char* v = std::getenv("HERD_BATCH_COPY_TRACE");
@@ -364,11 +363,6 @@ void note_line(const std::string& line) {
     if (end != line.c_str() + 5 && index >= 0 && index < serving->engine->opt_.batch)
         serving->admission = int(index);
 }
-std::string pop(void* lines) {
-    auto line = original_pop(lines);
-    note_line(line);
-    return line;
-}
 bool try_pop(void* lines, std::string& line) {
     const bool ready = original_try_pop(lines, line);
     if (ready) note_line(line);
@@ -384,8 +378,9 @@ bool writing(const void* closure) {
     return original_writing(closure);
 }
 bool parse_gen(const std::string& line, long long& max_new, SamplingLayout& sampling, int32_t& pad,
-               int64_t& turn, std::string& file, Tokens& ids, bool& prefill) {
-    const bool parsed = original_parse_gen(line, max_new, sampling, pad, turn, file, ids, prefill);
+               int64_t& turn, std::string& file, Tokens& ids, bool& prefill,
+               std::vector<uint64_t>& img_keys, const Tokens* bin_ids) {
+    const bool parsed = original_parse_gen(line, max_new, sampling, pad, turn, file, ids, prefill, img_keys, bin_ids);
     if (serving && parsed && !file.empty()) {
         std::fprintf(stderr, "[herd] batch-copy-draft: SVE1 image prompts are incompatible with batch copy\n");
         return false;
@@ -422,9 +417,9 @@ bool parse_gen(const std::string& line, long long& max_new, SamplingLayout& samp
     return parsed;
 }
 
-int prepare(Slot sl, SlotDraft& sd, const Serving& run) {
+int prepare(Slot sl, SlotDraft& sd, const Serving& run, long long remaining) {
     const auto& held = sl.held();
-    const auto limit = std::min<long long>(run.width, sl.max_new() - sl.produced() - 1);
+    const auto limit = herd::batch_copy::draft_output_room(remaining, run.width);
     if (limit <= 0 || sl.stop() || !herd::batch_copy::pair_fits(held.size(), run.engine->max_context())) {
         sd.proposal.clear();
         return 0;
@@ -479,7 +474,7 @@ bool step(const void* closure) {
             const int b = seqs[i] - 1;
             const auto sl = slot(b);
             auto& sd = run.slots[b];
-            proposals[i] = prepare(sl, sd, run);
+            proposals[i] = prepare(sl, sd, run, sl.max_new() - sl.produced());
             counts[i] = herd::batch_copy::draft_room(sl.held().size(), e.max_context(),
                 std::min(sd.proposal.end - sd.proposal.begin, run.width));
             total += counts[i];
@@ -528,20 +523,22 @@ bool step(const void* closure) {
     int proposed = 0, pairs = 0;
     try {
         std::array<int, max_slots> available{}, assigned{};
-        std::array<long long, max_slots> produced{};
+        std::array<long long, max_slots> produced, remaining;
         for (int i = 0; i < n; ++i) {
             guesses[i] = -1;
             const int b = seqs[i] - 1;
-            produced[i] = slot(b).produced();
+            const auto sl = slot(b);
+            produced[i] = sl.produced();
             if (room == 0) continue;
+            remaining[i] = sl.max_new() - produced[i];
             auto& sd = run.slots[b];
-            proposed += prepare(slot(b), sd, run);
-            const auto context_room = std::max<long long>(0, e.max_context() - std::ssize(slot(b).held()) - 1);
+            proposed += prepare(sl, sd, run, remaining[i]);
+            const auto context_room = std::max<long long>(0, e.max_context() - std::ssize(sl.held()) - 1);
             available[i] = std::min<long long>(sd.proposal.end - sd.proposal.begin, context_room);
-            available[i] = herd::batch_copy::draft_room(slot(b).held().size(), e.max_context(), available[i]);
+            available[i] = herd::batch_copy::draft_room(sl.held().size(), e.max_context(), available[i]);
         }
-        herd::batch_copy::allocate_drafts(available.data(), produced.data(), n,
-                                          std::min(room, 8), multi ? 3 : 1, assigned.data());
+        herd::batch_copy::schedule_cohort_drafts(available.data(), produced.data(), remaining.data(), n, room,
+                                                multi, e.opt_.graphs && !e.prompt_scratch_, assigned.data(), n < slot_count);
         for (int i = 0; i < n; ++i) {
             if (!assigned[i]) continue;
             const auto& proposal = run.slots[seqs[i] - 1].proposal;
@@ -626,11 +623,10 @@ int register_seams() {
         {step_symbol, "batch-copy-draft.step", herd::raw(&step), reinterpret_cast<void**>(&original_step)},
         {alloc_symbol, "batch-copy-draft.alloc", herd::raw(&allocate), reinterpret_cast<void**>(&original_alloc)},
         {generate_symbol, "batch-copy-draft.generate", herd::raw(&generate), reinterpret_cast<void**>(&original_generate)},
-        {"_ZN12_GLOBAL__N_15Lines3popEv", "batch-copy-draft.pop", herd::raw(&pop), reinterpret_cast<void**>(&original_pop)},
         {"_ZN12_GLOBAL__N_15Lines7try_popERNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE", "batch-copy-draft.try_pop", herd::raw(&try_pop), reinterpret_cast<void**>(&original_try_pop)},
         {"_ZN12_GLOBAL__N_15Lines7pop_forERNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEd", "batch-copy-draft.pop_for", herd::raw(&pop_for), reinterpret_cast<void**>(&original_pop_for)},
         {"_ZZN12_GLOBAL__N_1L5serveERNS_7SessionEENKUlvE_clEv", "batch-copy-draft.writing", herd::raw(&writing), reinterpret_cast<void**>(&original_writing)},
-        {"_ZN12_GLOBAL__N_1L9parse_genERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEERxRNS_8SamplingERiRlRS5_RSt6vectorIiSaIiEERb", "batch-copy-draft.parse_gen", herd::raw(&parse_gen), reinterpret_cast<void**>(&original_parse_gen)},
+        {"_ZN12_GLOBAL__N_1L9parse_genERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEERxRNS_8SamplingERiRlRS5_RSt6vectorIiSaIiEERbRSE_ImSaImEEPKSG_", "batch-copy-draft.parse_gen", herd::raw(&parse_gen), reinterpret_cast<void**>(&original_parse_gen)},
         {"_ZN6strata4poly6Engine7dmallocEmPKc", "batch-copy-draft.verifier_alloc", herd::raw(&dmalloc), reinterpret_cast<void**>(&original_dmalloc)},
         {"_ZN6strata4poly6Engine11widen_stageEv", "batch-copy-draft.stage", herd::raw(&widen), reinterpret_cast<void**>(&original_widen)},
         {"_ZN6strata4poly6Engine10moe_routerERKNS0_5LayerEi", "batch-copy-draft.router", herd::raw(&router), reinterpret_cast<void**>(&original_router)},

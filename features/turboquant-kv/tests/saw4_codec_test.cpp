@@ -9,6 +9,10 @@
 
 #include <herd_gpu/runtime.hpp>
 
+#if defined(__HIP_PLATFORM_AMD__)
+#include "saw4_yarn_test.hpp"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -960,7 +964,17 @@ void test_single_group_width() {
             "128-wide SAW row sizes");
 }
 
-int main() {
+int main(int argc, char** argv) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (argc == 2 && std::strcmp(argv[1], "--bench-yarn") == 0) {
+        saw4_yarn_test::benchmark();
+        return 0;
+    }
+    saw4_yarn_test::parity();
+#else
+    (void)argc;
+    (void)argv;
+#endif
     test_single_group_width();
     test_layout_geometry();
     test_rms_anchor_monotone_and_wins();

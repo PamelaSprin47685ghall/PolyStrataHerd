@@ -6,6 +6,12 @@
 #define hipStreamPerThread cudaStreamPerThread
 #define hipHostFree cudaFreeHost
 #define hipHostMalloc(ptr, bytes, ...) cudaMallocHost(ptr, bytes)
+using hipEvent_t = cudaEvent_t;
+constexpr auto hipEventDisableTiming = cudaEventDisableTiming;
+#define hipEventCreateWithFlags cudaEventCreateWithFlags
+#define hipEventDestroy cudaEventDestroy
+#define hipEventRecord cudaEventRecord
+#define hipStreamWaitEvent cudaStreamWaitEvent
 #endif
 
 #include <algorithm>
@@ -3395,7 +3401,7 @@ int eb_retention_floor(int rows) { return std::max(16, int((3LL * rows + 9) / 10
 // observations. Their omitted sum bounds the omitted probability for every
 // observed query, not just for the average query. For conditioning on the
 // retained support, reverse KL is -log1p(-omitted_probability).
-void select_eb_rows(const float* scores, const float* raw, int mid_len, int sink,
+void select_eb_rows(const float* scores, const float* raw, double total, int mid_len, int sink,
                     int keep, std::vector<int32_t>& rows_out) {
     rows_out.resize(size_t(mid_len));
     std::iota(rows_out.begin(), rows_out.end(), int32_t(sink));
@@ -3408,7 +3414,6 @@ void select_eb_rows(const float* scores, const float* raw, int mid_len, int sink
     int32_t cutoff = rows_out[keep - 1];
     const int min_keep = eb_retention_floor(mid_len);
     if (raw && min_keep < keep) {
-        const double total = std::accumulate(raw, raw + mid_len, 0.0);
         double omitted = 0.0;
         for (int i = keep; i < mid_len; ++i) omitted += raw[rows_out[i] - sink];
         // Sum-of-max bounds each query's omitted mass. The full prefix
@@ -3924,12 +3929,15 @@ struct SealPlan {
     bool mass_valid[2]{};
     int scb_head = -1, eb_head = -1;
     size_t bytes = 0;
+    vmm::SealBudget budget{};
 };
 
 // One transient arena for all analyses. Only the solved factors and pinned
 // readbacks must survive a layer boundary; Gram/EB tiles are stream-ordered.
 struct SealWork {
-    static constexpr unsigned kLanes = 4;
+    static constexpr unsigned kLanes = SealProjectionStreams::lanes;
+    SealProjectionStreams local_projection;
+    SealProjectionStreams& projection;
     std::array<hipStream_t, kLanes> streams{};
     float* device = nullptr;
     float* scratch;
@@ -3941,8 +3949,10 @@ struct SealWork {
     std::vector<int32_t> selection[2];
     std::vector<float> pooled;
 
-    SealWork(hipStream_t stream, size_t layers, float* buffer, size_t cells, unsigned analysis_heads)
-        : scratch(buffer), scratch_floats(cells), layers(layers), lanes(std::min<size_t>(layers, kLanes)),
+    SealWork(hipStream_t stream, size_t layers, float* buffer, size_t cells, unsigned analysis_heads,
+             SealProjectionStreams* reusable)
+        : projection(reusable ? *reusable : local_projection), scratch(buffer), scratch_floats(cells),
+          layers(layers), lanes(std::min<size_t>(layers, kLanes)),
         // Fit all head jobs, retained factor panels and score readbacks in
         // the existing arena; keep the ten-layer dispatch when it fits.
         batch(std::min<size_t>(layers, kSealBatch)), analysis_heads(analysis_heads) {
@@ -3950,11 +3960,10 @@ struct SealWork {
     }
 
     void start_lanes() {
-        if (lanes == 1) return;
-        // Analysis and readback use the caller stream. Projection on the
-        // auxiliary streams is enqueued only after diagnostics have joined it.
-        for (unsigned i = 1; i < lanes; ++i)
-            hip_require(hipStreamCreateWithFlags(&streams[i], hipStreamNonBlocking), "seal projection stream");
+        // Analysis and readback use the caller stream. Auxiliary lanes start
+        // reading factors only after the diagnostics wait has completed.
+        projection.reserve(lanes);
+        for (unsigned i = 1; i < lanes; ++i) streams[i] = reinterpret_cast<hipStream_t>(projection.stream(i));
     }
 
     void assign(SealPlan& plan, size_t readback_cells, size_t factor_stride) {
@@ -3981,14 +3990,14 @@ struct SealWork {
         ++next;
     }
     void wait(const char* operation) {
-        if (pending) for (unsigned i = 0; i < lanes; ++i)
-            if (pending & (1u << i)) hip_require(hipStreamSynchronize(streams[i]), operation);
+        if (!pending) return;
+        projection.join(streams[0], pending);
+        hip_require(hipStreamSynchronize(streams[0]), operation);
         pending = 0;
     }
     ~SealWork() {
         if (pending) for (unsigned i = 0; i < lanes; ++i)
             if (pending & (1u << i)) (void)hipStreamSynchronize(streams[i]);
-        for (unsigned i = 1; i < lanes; ++i) if (streams[i]) (void)hipStreamDestroy(streams[i]);
         if (device && device != scratch) (void)hipFree(device);
         if (host) (void)hipHostFree(host);
     }
@@ -4126,12 +4135,15 @@ bool run_seal(SealInput& input, SealWork& work, SealPlan& plan, SealPhase phase,
     // Fixed ratios can be checked before processing. For adaptive EB, the
     // minimum bank gives an early rejection and the selected bank is checked
     // again before any persistent allocation or change to published state.
-    constexpr size_t graph_tail_rows = 4096;
-    const void* const bases[]{k_codes, k_scales, v_blocks, v_scales};
-    const auto budget = phase != SealPhase::Project && want_scb && want_eb
-        ? herd::vmm::seal_budget(bases, std::size(bases), size_t(seal_end),
-                                 batched ? 0 : graph_tail_rows)
-        : herd::vmm::SealBudget{};
+    // A slot's mappings cannot change between Register and Select; retirement
+    // is after projection. Use the same physical budget for both EB checks.
+    if (phase == SealPhase::Register && want_scb && want_eb) {
+        constexpr size_t graph_tail_rows = 4096;
+        const void* const bases[]{k_codes, k_scales, v_blocks, v_scales};
+        plan.budget = vmm::seal_budget(bases, std::size(bases), size_t(seal_end),
+                                       batched ? 0 : graph_tail_rows);
+    }
+    const auto& budget = plan.budget;
     const auto admit = [&](int rows) {
         if (!budget.uses_vmm) return true;
         const size_t bank = sizeof(int) +
@@ -4237,9 +4249,9 @@ bool run_seal(SealInput& input, SealWork& work, SealPlan& plan, SealPhase phase,
                     pooled.assign(scores, scores + mid_len);
                     pool5_avg(pooled.data(), mid_len);
                 } else if (use_obs) pool5_avg(scores, mid_len);
-                select_eb_rows(adaptive_eb ? pooled.data() : scores, adaptive_eb ? scores : nullptr,
-                               mid_len, cfg.sink, max_eb_kept, rows);
                 const double total = std::accumulate(scores, scores + mid_len, 0.0);
+                select_eb_rows(adaptive_eb ? pooled.data() : scores, adaptive_eb ? scores : nullptr,
+                               total, mid_len, cfg.sink, max_eb_kept, rows);
                 double kept = 0.0;
                 for (int32_t row : rows) kept += double(scores[row - cfg.sink]);
                 plan.mass_valid[head] = total > 0.0;
@@ -4540,7 +4552,8 @@ void enqueue_seal_eb(SealWork& work, SealPlan* const* jobs, int count, int first
 
 void seal_group(const SealSlot* slots, size_t count, bool batched, int dim, int kv_heads,
                 turbo3::KvCodec codec, const Config& cfg, void* stream, int heads, float scale,
-                SealRetire retire, void* context, float* scratch, size_t scratch_floats) {
+                SealRetire retire, void* context, float* scratch, size_t scratch_floats,
+                SealProjectionStreams* projection) {
     int64_t max_end = 0;
     size_t max_layers = 0;
     for (size_t j = 0; j < count; ++j) if (slots[j].count) {
@@ -4550,7 +4563,8 @@ void seal_group(const SealSlot* slots, size_t count, bool batched, int dim, int 
     if (!max_layers) return;
     std::shared_ptr<vmm::VmmBlock> block;
     const unsigned analysis_heads = cfg.auto_route && cfg.scb_head >= 0 && cfg.eb_head >= 0 ? 2 : 1;
-    SealWork work{reinterpret_cast<hipStream_t>(stream), max_layers, scratch, scratch_floats, analysis_heads};
+    SealWork work{reinterpret_cast<hipStream_t>(stream), max_layers, scratch, scratch_floats,
+                  analysis_heads, projection};
     std::vector<SealPlan> plans(max_layers);
     const auto analyze = [&](const SealSlot& slot) {
         work.next = 0;
@@ -4652,6 +4666,35 @@ void seal_group(const SealSlot* slots, size_t count, bool batched, int dim, int 
 }
 } // namespace
 
+SealProjectionStreams::~SealProjectionStreams() {
+    for (void* event : done_) if (event) (void)hipEventDestroy(reinterpret_cast<hipEvent_t>(event));
+    for (void* lane : streams_) if (lane) (void)hipStreamDestroy(reinterpret_cast<hipStream_t>(lane));
+}
+
+void SealProjectionStreams::reserve(unsigned count) {
+    for (unsigned i = 0; i + 1 < count; ++i) {
+        if (!streams_[i]) {
+            hipStream_t stream;
+            hip_require(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "seal projection stream");
+            streams_[i] = stream;
+        }
+        if (!done_[i]) {
+            hipEvent_t event;
+            hip_require(hipEventCreateWithFlags(&event, hipEventDisableTiming), "seal projection event");
+            done_[i] = event;
+        }
+    }
+}
+
+void SealProjectionStreams::join(void* owner, unsigned pending) {
+    for (unsigned i = 0; i < streams_.size(); ++i) {
+        if (!(pending & (2u << i))) continue;
+        const auto event = reinterpret_cast<hipEvent_t>(done_[i]);
+        hip_require(hipEventRecord(event, reinterpret_cast<hipStream_t>(streams_[i])), "record seal projection");
+        hip_require(hipStreamWaitEvent(reinterpret_cast<hipStream_t>(owner), event, 0), "join seal projection");
+    }
+}
+
 bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
                 const unsigned char* v_blocks, const uint16_t* v_scales,
                 int dim, int kv_heads, int64_t seal_end,
@@ -4661,16 +4704,17 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
     SealInput input{&st, k_codes, k_scales, v_blocks, v_scales,
                     rope_params, obs_q_rot, obs_q_count, obs_pos_start};
     const SealSlot slot{&input, 1, seal_end};
-    seal_group(&slot, 1, false, dim, kv_heads, codec, cfg, stream, heads, scale, nullptr, nullptr, nullptr, 0);
+    seal_group(&slot, 1, false, dim, kv_heads, codec, cfg, stream, heads, scale, nullptr, nullptr, nullptr, 0, nullptr);
     if (declined) *declined = input.declined;
     return input.succeeded;
 }
 
 void seal_cohort(const SealSlot* slots, size_t count, int dim, int kv_heads,
                  turbo3::KvCodec codec, const Config& cfg, void* stream, int heads,
-                 float scale, SealRetire retire, void* context, float* scratch, size_t scratch_floats) {
+                 float scale, SealRetire retire, void* context, float* scratch, size_t scratch_floats,
+                 SealProjectionStreams* projection) {
     seal_group(slots, count, true, dim, kv_heads, codec, cfg, stream, heads, scale, retire, context,
-               scratch, scratch_floats);
+               scratch, scratch_floats, projection);
 }
 
 size_t seal_slot(SealInput* inputs, size_t count, int dim, int kv_heads, int64_t end,
@@ -4968,6 +5012,9 @@ bool plan_decode_slots(const DecodeSlot* slots, int count, float* scratch, size_
         int es = decode_split_count(sealed, 1, 1, cap), cs = es, fs = es;
         if (fs > 1) {
             cs = std::min(es, decode_split_count(sealed - st.mid_len, 1, 1, target));
+            // Use the lead room (not the offered rows' maximum) so a replay
+            // never changes its scan grid just because a draft crosses a boundary.
+            if (row.keys > 2 * sealed) cs = std::min(es, std::max(cs, target / 4));
             const size_t remaining = records - one_head * cs;
             const int exact_target = std::min(target, int(remaining / (one_head + factor_cells)));
             fs = std::min(std::clamp(st.mid_len / 64, 1, kMaxDecodeSplits),
@@ -4990,7 +5037,7 @@ bool plan_decode_slots(const DecodeSlot* slots, int count, float* scratch, size_
                 {reinterpret_cast<const int8_t*>(st.d_eb_k_codes), st.d_eb_k_scales,
                     st.d_eb_v_blocks, st.d_eb_v_scales},
                 row.q + t * kSlotHeads * kHeadDim, row.out + t * kSlotHeads * kHeadDim,
-                row.at, row.room(t), t + 1,
+                row.at + row.at_stride * t, row.room(t), row.at_stride ? 1 : t + 1,
                 st.scb_rank_k, st.sink, st.mid_len, st.scb_head, st.eb_head, st.eb_kept,
                 st.d_seal_end, st.d_eb_rows, st.d_vk, st.d_vv, st.d_mu_k, st.d_mu_v,
                 st.d_ak_q, st.d_av_q, st.d_rope_codes, st.d_ak_scale, st.d_av_scale, st.d_rope_scales,

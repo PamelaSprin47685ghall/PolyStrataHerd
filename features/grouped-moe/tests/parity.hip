@@ -44,6 +44,7 @@ using hipStream_t = cudaStream_t;
 #include <strata/quant/strata-quant-common.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +57,8 @@ namespace gm = herd::grouped_moe;
 namespace ref = strata::kernels;
 constexpr int experts = 256, top = 8, max_r = gm::max_rows;
 constexpr int width = 4096, max_slots = max_r * top;
+constexpr int guard_floats = 32;
+constexpr float guard = std::bit_cast<float>(0x01010101u);
 
 void ck(hipError_t error) {
     if (error == hipSuccess) return;
@@ -126,7 +129,7 @@ void compare(const std::vector<float>& ref, const std::vector<float>& got, int t
         peak = std::max(peak, std::abs(double(ref[i])));
         max_abs = std::max(max_abs, std::abs(delta));
     }
-    if (!(error <= norm * 1e-10 && max_abs <= peak * 5e-6)) {
+    if (!(error <= norm * 1e-10 && max_abs <= std::min(1e-4, peak * 5e-6))) {
         std::fprintf(stderr, "rel-L2=%g max-abs=%g peak=%g\n", std::sqrt(error / norm), max_abs, peak);
         require(false, "upstream numerical parity", type, rows);
     }
@@ -139,7 +142,7 @@ void exact(const std::vector<float>& a, const std::vector<float>& b, int type, i
 
 template<typename Launch>
 void capture(hipStream_t stream, const Device<float>& y, const std::vector<float>& eager,
-             int type, int rows, Launch launch) {
+             int type, int rows, Launch launch, size_t inactive = guard_floats) {
     hipGraph_t graph;
     hipGraphExec_t exec;
     ck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
@@ -147,9 +150,12 @@ void capture(hipStream_t stream, const Device<float>& y, const std::vector<float
     ck(hipStreamEndCapture(stream, &graph));
     ck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     for (int repeat = 0; repeat < 2; ++repeat) {
-        ck(hipMemsetAsync(y.p, 0, eager.size() * sizeof(float), stream));
+        ck(hipMemsetAsync(y.p, 1, (eager.size() + inactive) * sizeof(float), stream));
         ck(hipGraphLaunch(exec, stream));
-        exact(eager, read(y, eager.size(), stream), type, rows);
+        const auto got = read(y, eager.size() + inactive, stream);
+        exact(eager, got, type, rows);
+        require(std::all_of(got.begin() + eager.size(), got.end(), [](float v) { return v == guard; }),
+                "graph wrote beyond output", type, rows);
     }
     ck(hipGraphExecDestroy(exec));
     ck(hipGraphDestroy(graph));
@@ -157,9 +163,18 @@ void capture(hipStream_t stream, const Device<float>& y, const std::vector<float
 
 
 
+#if defined(__HIP_PLATFORM_AMD__)
+int population_pick(int row, int slot, int population) {
+    // Distinct IDs per input. The first expert is shared across all
+    // compact inputs; the spread schedule visits all 48 experts.
+    if (population == 12) return slot == 0 ? 0 : 1 + (row * 4 + slot - 1) % 11;
+    return (row * 7 + slot) % 48;
+}
+#endif
+
 template<typename W>
 void routed(int type, int k, int n, int x_every, const Device<block_q8_1>& x,
-            std::mt19937& rng, hipStream_t stream) {
+            std::mt19937& rng, hipStream_t stream, [[maybe_unused]] int population = 0) {
     const int value_block = type == 8 || type == 20 ? 32 : type == 42 ? 64 : 256, sy = n + 3;
     const size_t matrix = size_t(n) * (k / value_block), offset = 2;
     // Prefixes contain exactly 50/64 and 75/104 unique assignments. Include
@@ -174,6 +189,14 @@ void routed(int type, int k, int n, int x_every, const Device<block_q8_1>& x,
         for (int j = 0; j < top; ++j)
             id[r * top + j] = order[j < repeats ? (j == 0 ? 0 : 1 + (r * 5 + j) % (used - 1)) : used++];
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    if (population) {
+        used = population;
+        for (int r = 0; r < max_r; ++r)
+            for (int j = 0; j < top; ++j)
+                id[r * top + j] = order[population_pick(r, j, population)];
+    }
+#endif
     Device<W> w((matrix + offset) * used);
     const auto host = weights<W>((matrix + offset) * used, rng);
     w.put(host.data(), host.size());
@@ -184,7 +207,7 @@ void routed(int type, int k, int n, int x_every, const Device<block_q8_1>& x,
     Device<int32_t> ids(max_slots);
     ids.put(id.data(), id.size());
     Device<gm::Groups> groups(1);
-    Device<float> a(max_slots * sy), b(max_slots * sy);
+    Device<float> a(max_slots * sy), b(max_slots * sy + guard_floats);
     ref::MmvqIds aa{table.p, ids.p, offset * sizeof(W), x.p, size_t(k / 32) * sizeof(block_q8_1),
                     x_every, a.p, size_t(sy)};
     auto bb = aa;
@@ -193,7 +216,7 @@ void routed(int type, int k, int n, int x_every, const Device<block_q8_1>& x,
     bb.group_ready = true;
     auto upstream = [&](int count) { require(ref::native_mmvq_ids(type, aa, count, k, n, stream), "upstream refused", type); };
     auto grouped = [&](int count) {
-        if (gm::routed_supported(type, k)) gm::group(ids.p, count, groups.p, stream);
+        if (gm::routed_supported(type, k, n, x_every, count)) gm::group(ids.p, count, groups.p, stream);
         if (!gm::routed(type, bb, count, k, n, stream)) {
             auto fallback = aa;
             fallback.y = b.p;
@@ -203,17 +226,25 @@ void routed(int type, int k, int n, int x_every, const Device<block_q8_1>& x,
     std::vector<float> full;
     for (int rows = max_r; rows > 0; --rows) {
         const int slots = rows * top, len = slots * sy;
-        ck(hipMemsetAsync(a.p, 0, len * sizeof(float), stream));
-        ck(hipMemsetAsync(b.p, 0, len * sizeof(float), stream));
+        ck(hipMemsetAsync(a.p, 1, len * sizeof(float), stream));
+        const size_t capacity = max_slots * sy + guard_floats;
+        ck(hipMemsetAsync(b.p, 1, capacity * sizeof(float), stream));
         upstream(slots);
         grouped(slots);
-        const auto want = read(a, len, stream), got = read(b, len, stream);
+        const auto want = read(a, len, stream);
+        auto got = read(b, capacity, stream);
+        require(std::all_of(got.begin() + len, got.end(), [](float v) { return v == guard; }),
+                "expert wrote into an inactive slot", type, rows);
+        got.resize(len);
         compare(want, got, type, rows);
+        for (int slot = 0; slot < slots; ++slot)
+            require(std::all_of(got.begin() + slot * sy + n, got.begin() + (slot + 1) * sy,
+                                [](float v) { return v == guard; }), "expert wrote into output stride gap", type, rows);
         if (rows == max_r) full = got;
         exact(got, full, type, rows);
-        capture(stream, b, got, type, rows, [&] { grouped(slots); });
+        capture(stream, b, got, type, rows, [&] { grouped(slots); }, capacity - len);
     }
-    if (gm::routed_supported(type, k)) {
+    if (gm::routed_supported(type, k, n, x_every, max_slots)) {
         const int len = max_slots * sy;
         hipGraph_t graph;
         hipGraphExec_t exec;
@@ -224,13 +255,13 @@ void routed(int type, int k, int n, int x_every, const Device<block_q8_1>& x,
         // Change both IDs and number of groups without recapturing.
         for (int j = 0; j < max_slots; ++j) id[j] = order[j % top];
         ids.put(id.data(), id.size());
-        ck(hipMemsetAsync(a.p, 0, len * sizeof(float), stream));
-        ck(hipMemsetAsync(b.p, 0, len * sizeof(float), stream));
+        ck(hipMemsetAsync(a.p, 1, len * sizeof(float), stream));
+        ck(hipMemsetAsync(b.p, 1, (len + guard_floats) * sizeof(float), stream));
         upstream(max_slots);
         grouped(max_slots);
         const auto eager = read(b, len, stream);
         compare(read(a, len, stream), eager, type, max_r);
-        ck(hipMemsetAsync(b.p, 0, len * sizeof(float), stream));
+        ck(hipMemsetAsync(b.p, 1, len * sizeof(float), stream));
         ck(hipMemsetAsync(groups.p, 0, sizeof(gm::Groups), stream));
         ck(hipGraphLaunch(exec, stream));
         exact(eager, read(b, len, stream), type, max_r);
@@ -255,7 +286,7 @@ void prompt(int type, int k, int quant, std::mt19937& rng, hipStream_t stream) {
     x.put(h.data(), h.size());
     Device<int32_t> b(matrices + 1);
     b.put(boundaries, matrices + 1);
-    Device<float> a(rows * n), y(rows * n);
+    Device<float> a(rows * n), y(rows * n + guard_floats);
     require(ref::gemm_iq_f16_grouped(type, w.p, per * sizeof(W), n, k, x.p, k, b.p, matrices, 33, a.p, n,
                                       stream), "upstream prefill refused", type);
     auto launch = [&] {
@@ -296,13 +327,13 @@ void dense(int k, int n, int n2, const Device<block_q8_1>& x, std::mt19937& rng,
     Device<block_q8_0> w(host.size());
     w.put(host.data(), host.size());
     const auto* w2 = n2 ? w.p + second_offset : nullptr;
-    Device<float> a(max_r * (n + n2)), b(max_r * (n + n2));
+    Device<float> a(max_r * (n + n2)), b(max_r * (n + n2) + guard_floats);
     auto kernel = [&](int rows) { gm::dense(w.p, x.p, b.p, k, n, rows, stream, w2, b.p + max_r * n, n2); };
     std::vector<float> full, full2;
     for (int rows = max_r; rows > 0; --rows) {
         const size_t len = size_t(max_r) * n + size_t(rows) * n2;
-        ck(hipMemsetAsync(a.p, 0, len * sizeof(float), stream));
-        ck(hipMemsetAsync(b.p, 0, len * sizeof(float), stream));
+        ck(hipMemsetAsync(a.p, 1, len * sizeof(float), stream));
+        ck(hipMemsetAsync(b.p, 1, (len + guard_floats) * sizeof(float), stream));
         for (int j = 0; j < rows; ++j) {
             const auto* one = x.p + j * (k / 32);
             ref::native_q8_0_mmvq(w.p, one, a.p + j * n, k, n, 1, stream);
@@ -311,6 +342,10 @@ void dense(int k, int n, int n2, const Device<block_q8_1>& x, std::mt19937& rng,
         kernel(rows);
         const auto want = read(a, len, stream), got = read(b, len, stream);
         exact(want, got, 8, rows);
+        require(std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }),
+                "nonfinite dense output", 8, rows);
+        require(std::all_of(got.begin() + size_t(rows) * n, got.begin() + size_t(max_r) * n,
+                            [](float v) { return v == guard; }), "dense wrote an inactive output row", 8, rows);
         const std::vector<float> first(got.begin(), got.begin() + rows * n), second(got.begin() + max_r * n, got.end());
         if (rows == max_r) { full = first; full2 = second; }
         exact(first, full, 8, rows);
@@ -319,10 +354,182 @@ void dense(int k, int n, int n2, const Device<block_q8_1>& x, std::mt19937& rng,
     }
     std::printf("dense Q8_0 K=%d N=%d N2=%d: R=1..16 upstream, batch and graph parity\n", k, n, n2);
 }
+#if defined(__HIP_PLATFORM_AMD__)
+// Use realistic codes for timing, especially for the divergent IQ table
+// lookups. A zero-filled model hides their LDS conflicts.
+template<class W>
+__global__ void bench_weights(W* weights, size_t count) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    auto& w = weights[i];
+    auto* bytes = reinterpret_cast<unsigned char*>(&w);
+    uint32_t word = uint32_t(i) + 1;
+#pragma unroll
+    for (unsigned j = 0; j < sizeof(W); ++j) {
+        if (j % 4 == 0) {
+            word ^= word << 13;
+            word ^= word >> 17;
+            word ^= word << 5;
+        }
+        bytes[j] = word >> (8 * (j % 4));
+    }
+    const auto d = __float2half(0x1p-10f);
+    if constexpr (requires { w.dm; }) w.dm = __halves2half2(d, d);
+    else w.d = d;
+}
+
+template<class W>
+void init_bench_weights(const Device<W>& weights, size_t count, hipStream_t stream) {
+    bench_weights<<<(count + 255) / 256, 256, 0, stream>>>(weights.p, count);
+    ck(hipGetLastError());
+}
+
+// Rotate distinct weight images so the 40-layer result is not an L2-hot
+// single-matrix loop. The head has one owner and runs once per round.
+template<class Launch>
+void time_round(const char* label, int rows, int dispatches, hipStream_t stream, Launch launch) {
+    hipGraph_t graph;
+    hipGraphExec_t exec;
+    ck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+    launch();
+    ck(hipStreamEndCapture(stream, &graph));
+    size_t nodes = 0;
+    ck(hipGraphGetNodes(graph, nullptr, &nodes));
+    require(nodes == size_t(dispatches), "unexpected round dispatch count", 0, rows);
+    ck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    for (int i = 0; i < 3; ++i) ck(hipGraphLaunch(exec, stream));
+    hipEvent_t start, finish;
+    ck(hipEventCreate(&start)); ck(hipEventCreate(&finish));
+    float samples[5];
+    constexpr int repeats = 12;
+    for (float& sample : samples) {
+        ck(hipEventRecord(start, stream));
+        for (int i = 0; i < repeats; ++i) ck(hipGraphLaunch(exec, stream));
+        ck(hipEventRecord(finish, stream));
+        ck(hipEventSynchronize(finish));
+        ck(hipEventElapsedTime(&sample, start, finish));
+        sample /= repeats;
+    }
+    std::sort(samples, samples + 5);
+    std::printf("%s R=%d nodes=%zu ms=%.6f [%.6f,%.6f]\n", label, rows, nodes, samples[2], samples[0], samples[4]);
+    ck(hipEventDestroy(start)); ck(hipEventDestroy(finish));
+    ck(hipGraphExecDestroy(exec)); ck(hipGraphDestroy(graph));
+}
+
+template<class W>
+void bench_experts(const char* label, int type, int k, int n, int every,
+                   const Device<block_q8_1>& x, hipStream_t stream, int population = 0) {
+    constexpr int images = 8;
+    const int max_experts = population ? population : 100;
+    const size_t matrix = size_t(n) * (k / 256);
+    Device<W> w(images * max_experts * matrix);
+    init_bench_weights(w, images * max_experts * matrix, stream);
+    Device<float> y(max_slots * n);
+    Device<int32_t> ids(max_slots);
+    Device<const void*> table(images * experts);
+    Device<gm::Groups> groups(1);
+    std::vector<const void*> ptrs(images * experts);
+    for (int i = 0; i < images; ++i)
+        for (int j = 0; j < max_experts; ++j)
+            ptrs[i * experts + j] = w.p + (i * max_experts + j) * matrix;
+    table.put(ptrs.data(), ptrs.size());
+    for (int rows = 1; rows <= max_r; ++rows) {
+        int32_t picks[max_slots];
+        int used = 0;
+        for (int r = 0; r < rows; ++r) {
+            // Low locality: 50 unique at R=8 and 90 at R=16, plus a hot expert.
+            const int repeats = r == 0 ? 0 : r < 8 ? 2 : 3;
+            for (int j = 0; j < top; ++j)
+                picks[r * top + j] = population ? population_pick(r, j, population) :
+                    j < repeats ? (j == 0 ? 0 : 1 + (r * 5 + j) % (used - 1)) : used++;
+        }
+        ids.put(picks, rows * top);
+        gm::group(ids.p, rows * top, groups.p, stream);
+        time_round(label, rows, 40, stream, [&] {
+            for (int layer = 0; layer < 40; ++layer) {
+                ref::MmvqIds p{table.p + (layer % images) * experts, ids.p, 0, x.p,
+                               size_t(k / 32) * sizeof(block_q8_1), every, y.p, size_t(n)};
+                p.group_buf = groups.p;
+                p.group_ready = true;
+                if (!gm::routed(type, p, rows * top, k, n, stream)) {
+                    p.group_buf = nullptr;
+                    p.group_ready = false;
+                    require(ref::native_mmvq_ids(type, p, rows * top, k, n, stream), "fallback benchmark refused");
+                }
+            }
+        });
+    }
+}
+
+void bench_dense(const char* label, int k, int n, int n2, bool head,
+                 const Device<block_q8_1>& x, hipStream_t stream,
+                 const int32_t* picks = nullptr, gm::Groups* groups = nullptr) {
+    const int images = head ? 1 : 8, layers = head ? 1 : 40, nb = k / 32;
+    const size_t matrix = size_t(n + n2) * nb;
+    Device<block_q8_0> w(matrix * images);
+    init_bench_weights(w, matrix * images, stream);
+    Device<float> y(max_r * (n + n2));
+    for (int rows = 1; rows <= max_r; ++rows) {
+        time_round(label, rows, picks ? 2 * layers : layers, stream, [&] {
+            for (int layer = 0; layer < layers; ++layer) {
+                if (picks) gm::group(picks + (layer % images) * max_slots, rows * top, groups, stream);
+                const auto* w1 = w.p + (layer % images) * matrix;
+                gm::dense(w1, x.p, y.p, k, n, rows, stream,
+                          n2 ? w1 + size_t(n) * nb : nullptr, y.p + max_r * n, n2);
+            }
+        });
+    }
+}
+
+bool bench(const char* mode, const Device<block_q8_1>& x, hipStream_t stream) {
+    const int population = std::strcmp(mode, "--bench-down-compact") == 0 ? 12 :
+                           std::strcmp(mode, "--bench-down-spread") == 0 ? 48 : 0;
+    if (population) {
+        bench_experts<block_iq3_xxs>("IQ3_XXS down", 18, 512, 2048, 1, x, stream, population);
+        bench_experts<block_iq3_s>("IQ3_S down", 21, 512, 2048, 1, x, stream, population);
+        bench_experts<block_iq2_xs>("IQ2_XS down", 17, 512, 2048, 1, x, stream, population);
+        bench_experts<block_iq2_s>("IQ2_S down", 22, 512, 2048, 1, x, stream, population);
+        bench_experts<block_q2_K>("Q2_K down", 10, 512, 2048, 1, x, stream, population);
+    } else if (std::strcmp(mode, "--bench-routed") == 0) {
+        bench_experts<block_iq3_xxs>("IQ3_XXS K2048 N1024", 18, 2048, 1024, top, x, stream);
+        bench_experts<block_iq3_xxs>("IQ3_XXS K512 N2048", 18, 512, 2048, 1, x, stream);
+        bench_experts<block_iq3_s>("IQ3_S K2048 N512", 21, 2048, 512, top, x, stream);
+        bench_experts<block_iq3_s>("IQ3_S K512 N2048", 21, 512, 2048, 1, x, stream);
+        bench_experts<block_q2_K>("Q2_K K2048 N512", 10, 2048, 512, top, x, stream);
+        bench_experts<block_q2_K>("Q2_K K512 N2048", 10, 512, 2048, 1, x, stream);
+    } else if (std::strcmp(mode, "--bench-dense-compact") == 0 || std::strcmp(mode, "--bench-dense-spread") == 0) {
+        constexpr int images = 8;
+        const int pop = std::strcmp(mode, "--bench-dense-compact") == 0 ? 12 : 48;
+        int32_t ids[images][max_slots];
+        for (int i = 0; i < images; ++i)
+            for (int r = 0; r < max_r; ++r)
+                for (int j = 0; j < top; ++j)
+                    ids[i][r * top + j] = (population_pick(r, j, pop) + i) % pop;
+        Device<int32_t> route(images * max_slots);
+        Device<gm::Groups> groups(1);
+        route.put(&ids[0][0], images * max_slots);
+        bench_dense("Q8 K2048 N8192+4096", 2048, 8192, 4096, false, x, stream, route.p, groups.p);
+        bench_dense("Q8 K4096 N2048", 4096, 2048, 0, false, x, stream, route.p, groups.p);
+    } else if (std::strcmp(mode, "--bench-dense") == 0) {
+        bench_dense("Q8 K2048 N8192+4096", 2048, 8192, 4096, false, x, stream);
+        bench_dense("Q8 K2048 N512+512", 2048, 512, 512, false, x, stream);
+        bench_dense("Q8 K4096 N2048", 4096, 2048, 0, false, x, stream);
+        bench_dense("Q8 K512 N2048", 512, 2048, 0, false, x, stream);
+    } else if (std::strcmp(mode, "--bench-head") == 0) {
+        bench_dense("Q8 head K2048 N248320", 2048, 248320, 0, true, x, stream);
+    } else return false;
+    return true;
+}
+#endif
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    (void)argc;
+    (void)argv;
+#else
     const bool head = argc == 2 && std::strcmp(argv[1], "--head") == 0;
+#endif
     int devices = 0;
     const auto status = hipGetDeviceCount(&devices);
     if (status == hipErrorNoDevice) return 77;
@@ -346,8 +553,7 @@ int main(int argc, char** argv) {
     ref::native_quantize_q8_1(raw.p, x.p, int(host.size()), 1, stream);
 #if defined(__CUDACC__) && !defined(__HIPCC__)
     for (int type : {16, 17, 19, 20, 22, 29, 42})
-        require(gm::routed_supported(type, 1024), "Inkling expert type cannot fall back", type);
-    if (head) return 77;
+        require(gm::routed_supported(type, 1024, 67, 1, max_slots), "Inkling expert type cannot fall back", type);
     prompt<block_q8_0>(8, 2304, 32, rng, stream);
     prompt<block_iq2_xxs>(16, 2304, 256, rng, stream);
     prompt<block_iq2_xs>(17, 2304, 256, rng, stream);
@@ -370,22 +576,32 @@ int main(int argc, char** argv) {
         routed<block_iq1_m>(29, k, 65, top, x, rng, stream);
     }
 #else
+    if (argc == 2 && bench(argv[1], x, stream)) {
+        ck(hipStreamDestroy(stream));
+        return 0;
+    }
+    require(argc == 1 || head, "usage: herd-grouped-moe-test [--head|--bench-routed|--bench-dense[-compact|-spread]|--bench-head|--bench-down-compact|--bench-down-spread]");
     if (head) {
         dense(2048, 248320, 0, x, rng, stream);
     } else {
         dense(2048, 8192, 4096, x, rng, stream);
         dense(512, 2048, 0, x, rng, stream);
         dense(2048, 512, 515, x, rng, stream);
+        dense(2048, 512, 512, x, rng, stream);
         dense(2048, 32, 32, x, rng, stream);
         dense(4096, 2048, 0, x, rng, stream);
         dense(1056, 67, 71, x, rng, stream);
         for (const int k : {512, 2048}) {
             const int n = k == 512 ? 2048 : 512, every = k == 512 ? 1 : top;
-            routed<block_iq3_xxs>(18, k, n, every, x, rng, stream);
-            routed<block_iq3_s>(21, k, n, every, x, rng, stream);
-            routed<block_q2_K>(10, k, n, every, x, rng, stream);
-            routed<block_iq2_s>(22, k, n, every, x, rng, stream);
-            routed<block_iq2_xs>(17, k, n, every, x, rng, stream);
+            const int populations[] = {k == 512 ? 12 : 0, 48};
+            for (int i = 0; i < (k == 512 ? 2 : 1); ++i) {
+                const int population = populations[i];
+                routed<block_iq3_xxs>(18, k, n, every, x, rng, stream, population);
+                routed<block_iq3_s>(21, k, n, every, x, rng, stream, population);
+                routed<block_q2_K>(10, k, n, every, x, rng, stream, population);
+                routed<block_iq2_s>(22, k, n, every, x, rng, stream, population);
+                routed<block_iq2_xs>(17, k, n, every, x, rng, stream, population);
+            }
             routed<block_q5_K>(13, k, n, every, x, rng, stream);
             routed<block_q8_0>(8, k, n, every, x, rng, stream);
         }

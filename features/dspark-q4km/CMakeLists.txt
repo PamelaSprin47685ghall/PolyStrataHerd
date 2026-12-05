@@ -2,18 +2,20 @@ herd_declare_feature(dspark-q4km
     OPTION HERD_FEATURE_DSPARK_Q4KM
     DEFAULT OFF
     SUMMARY "Compact K-quantized DSpark weights"
-    OBJECTS src/seams.cpp
+    OBJECTS src/seams.cpp src/partial.cpp
     CUDA_SOURCES src/markov.cu
     PRIVATE_INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
-    HOOK_UPSTREAM_TUS src/poly/inkling2.cpp src/poly/inkling2.cu)
+    HOOK_UPSTREAM_TUS src/poly/inkling2.cpp src/poly/inkling2.cu src/poly/engine.cpp src/poly/main.cpp)
 
 if(HERD_FEATURE_DSPARK_Q4KM_ENABLED)
     foreach(_pin IN ITEMS
-            "src/poly/inkling2.cpp;4c11f1c31c6d33ff926259c6a37c0e13ccadf26d7c97f1b1f4bb34ecfb86a738"
-            "src/poly/inkling2.cu;6d78f4e17abe96b51e3f2f89a9d799adcc9b53df25e30c31e1137c299226d9ab"
-            "src/poly/inkling2.hpp;02d3563b0f942ce9acf8547a674d8d4173e4bc612ea147e022dd6c94332b37bd"
-            "src/poly/engine.hpp;c2d75b33c90bd8f81b0bc693e3702a1a86202fd2be0663ce27d1b6b839f9ba3a"
-            "src/poly/runtime.hpp;e05c39e71ae04229ce2f1e36975db6b13e579722829acbbde2eac5df43c17c2a")
+            "src/poly/inkling2.cpp;813ca6b65fe372aa81f5c0bb25eeb2d29d1be074d2632720a6db8077c1cbe239"
+            "src/poly/inkling2.cu;d68698796a0b3516e26c73cf2cde79b4e55e7b458b1bb849778e68dbee8f5405"
+            "src/poly/inkling2.hpp;b19c53dd3588627f9fdf0f63d836cb558fb1111cee82bfe3ed36f8cea8f080fd"
+            "src/poly/engine.cpp;bfc71ec35f895b90acbbe5edef4feba1fca10c80622c01db4fc3ebe797933071"
+            "src/poly/main.cpp;95aa56b169c6261cb28b4e2f5edeb8689c60bcfc277c5892520a19bd2c7c15bc"
+            "src/poly/engine.hpp;0e2d5c4a75306e66eae51c20c29536cbd6768db2caadf5c94b93056c5a56e099"
+            "src/poly/runtime.hpp;0ce6744e04fa673251260c011c374d97b71489328a43138fcd474bdcc3e04ca6")
         list(GET _pin 0 _source)
         list(GET _pin 1 _expected)
         set(_dspark_upstream "${HERD_UPSTREAM_ENGINE_DIR}/${_source}")

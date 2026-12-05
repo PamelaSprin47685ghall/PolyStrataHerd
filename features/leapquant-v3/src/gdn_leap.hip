@@ -170,6 +170,29 @@ __device__ __forceinline__ float tile_sum(float x) {
     return x;
 }
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
+constexpr int dpp8_xor(int offset) {
+    int control = 0;
+    for (int lane = 0; lane < 8; ++lane) control |= (lane ^ offset) << (3 * lane);
+    return control;
+}
+#endif
+
+// Keep the same XOR butterfly as tile_sum; gfx1030 can exchange the values
+// within each aligned row of eight lanes without routing through LDS.
+template<bool Verify>
+__device__ __forceinline__ float skinny_row_sum(float x) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
+    static_assert(kRowLanes == 8);
+    if constexpr (Verify) {
+        x += __int_as_float(__builtin_amdgcn_mov_dpp8(__float_as_int(x), dpp8_xor(4)));
+        x += __int_as_float(__builtin_amdgcn_mov_dpp8(__float_as_int(x), dpp8_xor(2)));
+        return x + __int_as_float(__builtin_amdgcn_mov_dpp8(__float_as_int(x), dpp8_xor(1)));
+    }
+#endif
+    return tile_sum(x);
+}
+
 __device__ __forceinline__ float unpack_code(std::uint32_t word, int byte, unsigned signs, int key) {
     const int low = (word >> (8 * byte)) & 0xffu;
     return float(low - int(((signs >> key) & 1u) << 8));
@@ -737,6 +760,18 @@ __global__ void __launch_bounds__(kStateThreads) leap_gdn_state_kernel(const flo
                              snap, stride, snaps, window, target_rank, tile);
 }
 
+struct SliceResidual {
+    uint4 codes;
+    unsigned signs;
+    uint2 scales;
+};
+
+__device__ __forceinline__ SliceResidual slice_residual(const PackedHead* ph, int row, int col) {
+    uint2 scales;
+    __builtin_memcpy(&scales, ph->group_scale[row] + col / kGroupDim, sizeof(scales));
+    return {load_codes(ph->residual[row] + col), ph->residual_sign[row][col / kTileKeys], scales};
+}
+
 // Each slice writes disjoint value rows. A release/acquire arrival chain
 // elects the last CTA to normalize the head and retire or publish its journal.
 // No CTA waits for another CTA to become resident.
@@ -746,10 +781,11 @@ __device__ __forceinline__ void leap_skinny_slice(
     PackedHead* ph, PackedHeadHeader header, float* __restrict__ out, int h, int k_heads, int window,
     float* boundary_delta, const std::uint16_t* anchor_key = nullptr, float anchor_decay = 0.0f,
     float* draft_delta = nullptr, const float (*committed_v)[kHeadDim] = nullptr,
-    Journal* journal = nullptr) {
+    Journal* journal = nullptr, const SliceResidual* cached = nullptr) {
     __shared__ float factor_k[kMaxRank + kMaxWindow - 1], factor_q[kMaxRank + kMaxWindow - 1];
     __shared__ float decay_suffix[kMaxWindow];
-    __shared__ float sq_key[kHeadDim], sk_key[kHeadDim], kq_sum;
+    __shared__ alignas(16) float sq_key[kHeadDim], sk_key[kHeadDim];
+    __shared__ float kq_sum;
     const int g = threadIdx.x % kRowLanes, i0 = g * kTileKeys;
     const int j = (blockIdx.x % kDecodeSlices) * (kDecodeThreads / kRowLanes) + threadIdx.x / kRowLanes;
     const int hk = h % k_heads;
@@ -760,8 +796,13 @@ __device__ __forceinline__ void leap_skinny_slice(
     // journal entry for every value row of the dense tile.
     if (threadIdx.x < kHeadDim) {
         const int i = threadIdx.x;
-        const float ci = dev_half_bits(ph->smooth[(blockIdx.x % kDecodeSlices)][i]);
-        const int col = partial_column(i);
+        const auto smooth = [&] {
+            if constexpr (Chain) return journal->smooth[i];
+            else return ph->smooth[blockIdx.x % kDecodeSlices][i];
+        }();
+        const float ci = dev_half_bits(smooth);
+        const int col = Verify ? (i % kTileKeys / kGroupDim * kRowLanes + i / kTileKeys) * kGroupDim + i % kGroupDim
+                               : partial_column(i);
         sq_key[col] = ci * qkv[hk * kHeadDim + i];
         sk_key[col] = ci * qkv[(hk + k_heads) * kHeadDim + i];
     }
@@ -806,50 +847,74 @@ __device__ __forceinline__ void leap_skinny_slice(
                 sq = fmaf(val, q[i], sq);
             }
         }
-        sk = tile_sum(sk);
-        sq = tile_sum(sq);
+        sk = skinny_row_sum<Verify>(sk);
+        sq = skinny_row_sum<Verify>(sq);
         if (g == 0) {
             factor_k[r] = sk;
             factor_q[r] = sq;
         }
     }
     const bool boundary = m + 1 == window;
-    if (r == 0) {
+    // Leave the first wave to project the earliest factors. The last
+    // wave has no rank/journal work, even at the fullest live prefix.
+    static_assert(kMaxRank + kMaxWindow - 1 < kDecodeRows - 32 / kRowLanes);
+    if (r == (Verify ? kDecodeRows - 1 : 0)) {
         float dot = 0.0f;
 #pragma unroll
         for (int i = 0; i < kTileKeys; ++i) {
             const float key = boundary ? k[i] : dev_half_bits(dev_bits_half(k[i]));
             dot = fmaf(key, q[i], dot);
         }
-        dot = tile_sum(dot);
+        dot = skinny_row_sum<Verify>(dot);
         if (g == 0) kq_sum = dot;
     }
-    const auto* scales = ph->group_scale[j] + i0 / kGroupDim;
-    const uint4 bytes = load_codes(ph->residual[j] + i0);
-    const unsigned sign = ph->residual_sign[j][i0 / kTileKeys];
-    const std::uint32_t words[] = {bytes.x, bytes.y, bytes.z, bytes.w};
+    SliceResidual residual;
+    if constexpr (Chain) residual = slice_residual(ph, j, i0);
+    else if constexpr (Verify) residual = *cached;
+    else {
+        residual.codes = load_codes(ph->residual[j] + i0);
+        residual.signs = ph->residual_sign[j][g];
+    }
+    const std::uint32_t words[] = {residual.codes.x, residual.codes.y, residual.codes.z, residual.codes.w};
     __syncthreads();
     float sk = 0.0f, o = 0.0f;
     auto accumulate_group = [&](int group) {
         float skg = 0.0f, og = 0.0f;
+        if constexpr (Verify) {
+            // Eight lanes read adjacent 16-byte tiles; other rows in the
+            // wave use the same addresses (LDS broadcast).
+            const int col = (group * kRowLanes + g) * kGroupDim;
+            alignas(16) float sk[4], sq[4];
+            __builtin_memcpy(sk, sk_key + col, sizeof(sk));
+            __builtin_memcpy(sq, sq_key + col, sizeof(sq));
 #pragma unroll
-        for (int i = group * kGroupDim; i < (group + 1) * kGroupDim; ++i) {
-            const float c = unpack_code(words[i / 4], i % 4, sign, i);
-            const int col = partial_column(i0 + i);
-            skg = fmaf(c, sk_key[col], skg);
-            og = fmaf(c, sq_key[col], og);
+            for (int i = 0; i < kGroupDim; ++i) {
+                const float low = float((words[group] >> (8 * i)) & 0xffu);
+                const float high = (residual.signs & (1u << (group * kGroupDim + i))) ? 256.0f : 0.0f;
+                const float c = low - high;
+                skg = fmaf(c, sk[i], skg);
+                og = fmaf(c, sq[i], og);
+            }
+        } else {
+#pragma unroll
+            for (int i = group * kGroupDim; i < (group + 1) * kGroupDim; ++i) {
+                const float c = unpack_code(words[i / 4], i % 4, residual.signs, i);
+                const int col = partial_column(i0 + i);
+                skg = fmaf(c, sk_key[col], skg);
+                og = fmaf(c, sq_key[col], og);
+            }
         }
-        const float scale = dev_half_bits(scales[group]);
+        const auto scale_bits = [&] {
+            if constexpr (!Verify) return ph->group_scale[j][i0 / kGroupDim + group];
+            const unsigned scales = group < 2 ? residual.scales.x : residual.scales.y;
+            return std::uint16_t(scales >> (16 * (group % 2)));
+        }();
+        const float scale = dev_half_bits(scale_bits);
         sk = fmaf(scale, skg, sk);
         o = fmaf(scale, og, o);
     };
-    if constexpr (Verify) {
-#pragma unroll 1
-        for (int group = 0; group < kTileKeys / kGroupDim; ++group) accumulate_group(group);
-    } else {
 #pragma unroll
-        for (int group = 0; group < kTileKeys / kGroupDim; ++group) accumulate_group(group);
-    }
+    for (int group = 0; group < kTileKeys / kGroupDim; ++group) accumulate_group(group);
     sk *= decay_suffix[0];
     o *= decay_suffix[0];
     if (g < rank) {
@@ -857,14 +922,19 @@ __device__ __forceinline__ void leap_skinny_slice(
         sk = fmaf(u, factor_k[g], sk);
         o = fmaf(u, factor_q[g], o);
     }
-    for (int i = g; i < m; i += kRowLanes) {
+    const auto apply_delta = [&](int i) {
         const float d = Chain ? journal->delta(ph, i, j) : dev_half_bits(ph->journal[i].d[j]);
         const float dj = decay_suffix[i + 1] * d;
         sk = fmaf(dj, factor_k[rank + i], sk);
         o = fmaf(dj, factor_q[rank + i], o);
-    }
-    sk = tile_sum(sk);
-    o = tile_sum(o);
+    };
+    if constexpr (Verify) {
+        static_assert(kMaxWindow <= 2 * kRowLanes);
+        if (g < m) apply_delta(g);
+        if (g + kRowLanes < m) apply_delta(g + kRowLanes);
+    } else for (int i = g; i < m; i += kRowLanes) apply_delta(i);
+    sk = skinny_row_sum<Verify>(sk);
+    o = skinny_row_sum<Verify>(o);
     if (g == 0) {
         const float v = qkv[(2 * k_heads + h) * kHeadDim + j];
         const float projected = Verify ? fmaf(-dc, sk, v) : v - dc * sk;
@@ -894,7 +964,7 @@ __device__ __forceinline__ void leap_skinny_slice(
 
 // The recent key directions are already known at a journal boundary.
 // Each CTA owns complete value rows, including their packed residuals.
-template<bool Virtual = false>
+template<bool Virtual = false, bool Verify = false>
 __device__ __forceinline__ void leap_finish_slice(
     PackedHead* ph, const float* k, float dc, int m, int rank, int old_rank, const float* boundary_delta,
     const PackedHead* live = nullptr, const ChainJournal* journal = nullptr) {
@@ -915,10 +985,20 @@ __device__ __forceinline__ void leap_finish_slice(
     for (int r = 0; r < replay; ++r) {
         const float delta = Virtual ? journal->delta(src, r, j) : dev_half_bits(src->journal[r].d[j]);
         const float a = Virtual ? journal->decay(src, r) : src->decay[r];
+        if constexpr (Verify) {
+            alignas(16) std::uint32_t pair[kTileKeys / 2];
+            __builtin_memcpy(pair, src->journal[r].k + i0, sizeof(pair));
 #pragma unroll
-        for (int i = 0; i < kTileKeys; ++i) {
-            const float key = Virtual ? journal->key(src, r, i0 + i) : dev_half_bits(src->journal[r].k[i0 + i]);
-            c[i] = fmaf(key, delta, a * c[i]);
+            for (int i = 0; i < kTileKeys; ++i) {
+                const float key = dev_half_bits(std::uint16_t(pair[i / 2] >> (16 * (i % 2))));
+                c[i] = fmaf(key, delta, a * c[i]);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < kTileKeys; ++i) {
+                const float key = Virtual ? journal->key(src, r, i0 + i) : dev_half_bits(src->journal[r].k[i0 + i]);
+                c[i] = fmaf(key, delta, a * c[i]);
+            }
         }
     }
     float tail = dc;
@@ -1161,6 +1241,31 @@ __device__ __forceinline__ ChainPosition chain_position(unsigned offers, int slo
 __device__ const VerifyBatch& verify_batch(const VerifyBatch& batch) { return batch; }
 __device__ const VerifyBatch& verify_batch(const VerifyBatch* batch) { return *batch; }
 
+// Reduce both projection vectors together. The final butterfly combines
+// wave partials in the same order as block_sum_128, without a second
+// wave-only reduction and broadcast for each vector.
+__device__ __forceinline__ float2 verify_qk_squares(float q, float k) {
+    __shared__ float2 partials[kHeadDim / 32];
+    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize;
+    q *= q; k *= k;
+    for (int off = warpSize / 2; off; off /= 2) {
+        q += __shfl_xor(q, off, warpSize);
+        k += __shfl_xor(k, off, warpSize);
+    }
+    if (lane == 0) partials[wave] = {q, k};
+    __syncthreads();
+    const float2 a = partials[0], b = partials[1];
+    float2 sum;
+    if (warpSize == 32) {
+        const float2 c = partials[2], d = partials[3];
+        sum = {(a.x + c.x) + (b.x + d.x), (a.y + c.y) + (b.y + d.y)};
+    } else {
+        sum = {a.x + b.x, a.y + b.y};
+    }
+    __syncthreads();
+    return sum;
+}
+
 template<class Batch>
 __global__ void __launch_bounds__(kHeadDim) leap_verify_prepare_kernel(Batch source, float* workspace,
     const float* __restrict__ proj, const float* __restrict__ conv, float* __restrict__ qkv,
@@ -1199,12 +1304,10 @@ __global__ void __launch_bounds__(kHeadDim) leap_verify_prepare_kernel(Batch sou
         float q[2], k[2];
         leap_verify_conv_channel(proj, conv, past, draft, qc, channels, q[0], q[1]);
         leap_verify_conv_channel(proj, conv, past, draft, kc, channels, k[0], k[1]);
-        __shared__ float part[4];
         for (int r = 0; r <= offer; ++r) {
-            const float qs = block_sum_128(q[r] * q[r], part);
-            const float ks = block_sum_128(k[r] * k[r], part);
-            qkv[r * channels + qc] = q[r] / sqrtf(qs + eps) * (1.0f / sqrtf(float(kHeadDim)));
-            qkv[r * channels + kc] = k[r] / sqrtf(ks + eps);
+            const auto sums = verify_qk_squares(q[r], k[r]);
+            qkv[r * channels + qc] = q[r] / sqrtf(sums.x + eps) * (1.0f / sqrtf(float(kHeadDim)));
+            qkv[r * channels + kc] = k[r] / sqrtf(sums.y + eps);
         }
     }
 }
@@ -1223,6 +1326,45 @@ __global__ void __launch_bounds__(kStateThreads) leap_verify_state_kernel(Batch 
     leap_gdn_state_head_body<true, true>(qkv + row * channels, alpha + row * heads, beta + row * heads,
         batch.state[slot], out + at, h, heads, keys, 1 + offer, nullptr, 0, 0, window, rank, tile,
         z + at, norm, eps, draft);
+}
+
+__device__ __forceinline__ float verify_wave_square_sum(float x) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
+    x += __shfl_xor(x, 16, 32);
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x128, 15, 15, false)); // row_ror:8
+    return skinny_row_sum<true>(x);
+#else
+    return tile_sum<32>(x);
+#endif
+}
+
+// Each 128-thread group normalizes one row. On pairs, all eight waves
+// participate in a single reduction round with the same four-part sum.
+__device__ __forceinline__ void leap_verify_normalize(float* out, const float* z,
+    const float* norm, int inner, int count, float eps) {
+    constexpr int groups = kDecodeThreads / kHeadDim;
+    static_assert(groups == 2);
+    __shared__ float parts[groups][4];
+    const int tid = threadIdx.x, i = tid % kHeadDim, group = tid / kHeadDim;
+    for (int first = 0; first < count; first += groups) {
+        const int row = first + group;
+        const bool active = row < count;
+        const int at = row * inner + i;
+        float value;
+        if (active) {
+            value = out[at];
+            const float square = verify_wave_square_sum(value * value);
+            if (i % 32 == 0) parts[group][i / 32] = square;
+        }
+        __syncthreads();
+        if (active) {
+            const float* p = parts[group];
+            const float sum = (p[0] + p[2]) + (p[1] + p[3]);
+            const float gate = z[at];
+            out[at] = value / sqrtf(sum / float(kHeadDim) + eps) * norm[i] * (gate * dev_sigmoid(gate));
+        }
+        if (first + groups < count) __syncthreads();
+    }
 }
 
 // The W=16 fast path splits one head into four independent value tiles.
@@ -1258,11 +1400,14 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_kernel(Batc
     const int recent = min(rank, m + 1);
     __shared__ float delta[kDecodeRows];
     const int gate0 = row0 * heads;
+    const int row = slice * kDecodeRows + tid / kRowLanes, col = (tid % kRowLanes) * kTileKeys;
+    auto residual = slice_residual(ph, row, col);
     leap_skinny_slice<true>(qkv + row0 * channels, alpha + gate0, beta + gate0,
-        ph, header, out, h, keys, kMaxWindow, delta);
+        ph, header, out, h, keys, kMaxWindow, delta, nullptr, 0.0f, nullptr, nullptr,
+        static_cast<ChainJournal*>(nullptr), &residual);
     if (boundary) {
         __syncthreads();
-        leap_finish_slice(ph, k0, dc0, m, rank, header.rank, delta);
+        leap_finish_slice<false, true>(ph, k0, dc0, m, rank, header.rank, delta);
     }
     if (offer) {
         __shared__ float committed_v[kMaxRank][kHeadDim];
@@ -1281,9 +1426,10 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_kernel(Batc
         }
         __syncthreads();
         const int gate = gate0 + heads;
+        if (boundary) residual = slice_residual(ph, row, col);
         leap_skinny_slice<true>(qkv + (row0 + 1) * channels, alpha + gate, beta + gate,
             ph, hrow, out + inner, h, keys, kMaxWindow, delta, boundary ? nullptr : anchor_key, dc0,
-            draft->d, boundary ? committed_v : nullptr);
+            draft->d, boundary ? committed_v : nullptr, static_cast<ChainJournal*>(nullptr), &residual);
         if (slice == 0) {
             if (tid < kHeadDim) draft->k[tid] = k0[channels + tid];
             if (tid == 0) {
@@ -1317,22 +1463,7 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_kernel(Batc
             for (int r = recent; r < kMaxRank; ++r) ph->comp_v[r][tid] = 0.0f;
         } else ph->journal[m].k[tid] = dev_bits_half(k0[tid]);
     }
-    __shared__ float parts[4];
-    for (int r = 0; r <= offer; ++r) {
-        float o = 0.0f;
-        if (tid < kHeadDim) {
-            o = out[r * inner + h * kHeadDim + tid];
-            const float square = tile_sum<32>(o * o);
-            if (tid % 32 == 0) parts[tid / 32] = square;
-        }
-        __syncthreads();
-        if (tid < kHeadDim) {
-            const float sq = (parts[0] + parts[2]) + (parts[1] + parts[3]);
-            const float gate = z[r * inner + tid];
-            out[r * inner + h * kHeadDim + tid] = o / sqrtf(sq / float(kHeadDim) + eps) * norm[tid] * (gate * dev_sigmoid(gate));
-        }
-        __syncthreads();
-    }
+    leap_verify_normalize(out + h * kHeadDim, z, norm, inner, 1 + offer, eps);
 }
 
 // The convolution walk commits only row zero; the rest of the projected
@@ -1394,7 +1525,6 @@ __global__ void __launch_bounds__(kHeadDim) leap_chain_prepare_kernel(Batch sour
         float* kp = past + kc * 3;
         VerifyConv qcarry{qp[0], qp[1], qp[2], conv + 4 * qc};
         VerifyConv kcarry{kp[0], kp[1], kp[2], conv + 4 * kc};
-        __shared__ float part[4];
         for (int r = 0; r <= pos.count; ++r) {
             const int row = r * channels;
             const float xq = x[row + qc], xk = x[row + kc];
@@ -1405,9 +1535,9 @@ __global__ void __launch_bounds__(kHeadDim) leap_chain_prepare_kernel(Batch sour
                 staged[qc] = xq;
                 staged[kc] = xk;
             }
-            const float qs = block_sum_128(vq * vq, part), ks = block_sum_128(vk * vk, part);
-            q[row + qc] = vq / sqrtf(qs + eps) * (1.0f / sqrtf(float(kHeadDim)));
-            q[row + kc] = vk / sqrtf(ks + eps);
+            const auto sums = verify_qk_squares(vq, vk);
+            q[row + qc] = vq / sqrtf(sums.x + eps) * (1.0f / sqrtf(float(kHeadDim)));
+            q[row + kc] = vk / sqrtf(sums.y + eps);
         }
     }
 }
@@ -1431,8 +1561,9 @@ __device__ __forceinline__ bool chain_last(unsigned* arrivals) {
 // until accepted or discarded by settlement.
 struct ReadoutJournal {
     alignas(16) std::uint16_t keys[kMaxWindow - 1][kHeadDim];
-    std::uint16_t deltas[kMaxWindow - 1][kDecodeRows];
+    alignas(16) std::uint16_t deltas[kMaxWindow - 1][kDecodeRows];
     float gates[kMaxWindow - 1];
+    std::uint16_t smooth[kHeadDim];
 
     __device__ const std::uint16_t* packed_key(const PackedHead*, int j) const { return keys[j]; }
     __device__ float key(const PackedHead*, int j, int i) const { return dev_half_bits(keys[j][i]); }
@@ -1579,7 +1710,6 @@ __global__ void __launch_bounds__(kDecodeThreads) __attribute__((amdgpu_waves_pe
     const bool anchor_boundary = m == kMaxWindow - 1;
     const int recent = min(rank, kMaxWindow);
     __shared__ float right[kMaxRank][kHeadDim];
-    __shared__ float parts[4];
     __shared__ ReadoutJournal journal;
     __shared__ float delta[kDecodeRows];
     __shared__ ChainReadout readout;
@@ -1590,15 +1720,24 @@ __global__ void __launch_bounds__(kDecodeThreads) __attribute__((amdgpu_waves_pe
         }
         __syncthreads();
     };
-    constexpr int per_key = kHeadDim / 8;
-    for (int j = tid; j < m * per_key; j += kDecodeThreads) {
-        uint4 w;
-        __builtin_memcpy(&w, live->journal[j / per_key].k + (j % per_key) * 8, sizeof(w));
-        __builtin_memcpy(journal.keys[j / per_key] + (j % per_key) * 8, &w, sizeof(w));
+    constexpr int entries_per_wave = 2, copies_per_key = kHeadDim / 8;
+    const int column = tid % copies_per_key * 8;
+    const int first = tid / copies_per_key;
+    // One 16-lane segment loads a complete key; its first four lanes
+    // also load this slice's aligned delta tile.
+    static_assert(entries_per_wave * copies_per_key == 32);
+    if (first < m) {
+        uint4 key;
+        __builtin_memcpy(&key, live->journal[first].k + column, sizeof(key));
+        __builtin_memcpy(journal.keys[first] + column, &key, sizeof(key));
+        if (column < kDecodeRows) {
+            uint4 delta;
+            __builtin_memcpy(&delta, live->journal[first].d + slice * kDecodeRows + column, sizeof(delta));
+            __builtin_memcpy(journal.deltas[first] + column, &delta, sizeof(delta));
+        }
     }
-    for (int j = tid; j < m * kDecodeRows; j += kDecodeThreads)
-        journal.deltas[j / kDecodeRows][j % kDecodeRows] = live->journal[j / kDecodeRows].d[slice * kDecodeRows + j % kDecodeRows];
     if (tid < m) journal.gates[tid] = live->decay[tid];
+    if (tid < kHeadDim) journal.smooth[tid] = live->smooth[slice][tid];
     auto* state = live;
     const float (*committed_v)[kHeadDim] = nullptr;
     auto header = initial;
@@ -1627,6 +1766,7 @@ __global__ void __launch_bounds__(kDecodeThreads) __attribute__((amdgpu_waves_pe
                 save_right(k, header.j_count, journal);
                 committed_v = right;
                 state = next;
+                if (tid < kHeadDim) journal.smooth[tid] = next->smooth[slice][tid];
                 header = {kPackMagic, 0, static_cast<unsigned>(recent)};
             }
         } else {
@@ -1650,21 +1790,7 @@ __global__ void __launch_bounds__(kDecodeThreads) __attribute__((amdgpu_waves_pe
             for (int i = recent; i < kMaxRank; ++i) live->comp_v[i][tid] = 0.0f;
         } else live->journal[m].k[tid] = dev_bits_half(k0[tid]);
     }
-    for (int r = 0; r <= pos.count; ++r) {
-        float o = 0.0f;
-        if (tid < kHeadDim) {
-            o = out[r * inner + h * kHeadDim + tid];
-            const float sq = tile_sum<32>(o * o);
-            if (tid % 32 == 0) parts[tid / 32] = sq;
-        }
-        __syncthreads();
-        if (tid < kHeadDim) {
-            const float sum = (parts[0] + parts[2]) + (parts[1] + parts[3]);
-            const float gate = z[r * inner + tid];
-            out[r * inner + h * kHeadDim + tid] = o / sqrtf(sum / float(kHeadDim) + eps) * norm[tid] * (gate * dev_sigmoid(gate));
-        }
-        __syncthreads();
-    }
+    leap_verify_normalize(out + h * kHeadDim, z, norm, inner, pos.count + 1, eps);
 }
 
 __global__ void __launch_bounds__(kDecodeThreads) leap_verify_keep_sliced_kernel(VerifyBatch batch,

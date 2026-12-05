@@ -15,11 +15,10 @@
         "CMAKE_HIP_COMPILER": "/opt/rocm/core-10.2/lib/llvm/bin/clang++",
         "CMAKE_HIP_ARCHITECTURES": "gfx1030",
         "CMAKE_PREFIX_PATH": "/opt/rocm/core-10.2",
-        "HERD_FEATURES":"turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,dflash2-experiment,kv-p1-trace,leapquant-v3,batch-copy-draft,grouped-moe",
+        "HERD_FEATURES":"turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,kv-p1-trace,leapquant-v3,batch-copy-draft,grouped-moe",
         "HERD_ATTACH_SEAMS": "ON",
         "HERD_BUILD_UPSTREAM": "ON",
         "HERD_BUILD_TESTS": "ON",
-        "HERD_BUILD_DFLASH2": "ON",
         "BUILD_TESTING": "ON",
         "STRATA_ENABLE_HIP": "ON",
         "STRATA_BUILD_POLY": "ON",
@@ -41,7 +40,7 @@
         "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/g++-15",
         "CMAKE_CUDA_ARCHITECTURES": "86",
         "CMAKE_CUDA_RUNTIME_LIBRARY": "Shared",
-        "HERD_FEATURES": "turboquant-kv,resident-trim,stable-checkpoint,yarn-rope,leapquant-v3,batch-copy-draft,grouped-moe,dspark-q4km",
+        "HERD_FEATURES": "turboquant-kv,resident-trim,stable-checkpoint,yarn-rope,leapquant-v3,batch-copy-draft,grouped-moe,dspark-q4km,inkling-expert-handoff,inkling-q8-kv",
         "HERD_ATTACH_SEAMS": "ON",
         "HERD_BUILD_UPSTREAM": "ON",
         "HERD_BUILD_TESTS": "ON",
@@ -50,6 +49,21 @@
         "STRATA_ENABLE_CUDA": "ON",
         "STRATA_BUILD_POLY": "ON",
         "STRATA_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "cuda-sm75-qwen4",
+      "displayName": "PolyStrataHerd CUDA / sm_75 Qwen4",
+      "inherits": "cuda-sm86",
+      "binaryDir": "${sourceDir}/build/cuda-sm75-qwen4",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "75",
+        "HERD_FEATURES": "qwen4-sm75-routed",
+        "STRATA_BUILD_POLY": "OFF",
+        "STRATA_GEOMETRY": "q4_lite",
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_OWN_CPU_QUANT": "ON",
+        "STRATA_Q6K_EXPERTS": "ON"
       }
     }
   ],
@@ -67,6 +81,7 @@
       "targets": ["all"]
     },
     { "name": "cuda-sm86", "configurePreset": "cuda-sm86", "targets": ["strata-poly"] },
-    { "name": "cuda-sm86-tests", "configurePreset": "cuda-sm86", "targets": ["all"] }
+    { "name": "cuda-sm86-tests", "configurePreset": "cuda-sm86", "targets": ["all"] },
+    { "name": "cuda-sm75-qwen4", "configurePreset": "cuda-sm75-qwen4", "targets": ["strata"] }
   ]
 }

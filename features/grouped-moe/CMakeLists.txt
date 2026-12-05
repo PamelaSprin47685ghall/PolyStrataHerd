@@ -50,20 +50,20 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
         cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _herd_grouped_moe_cuda_hook_file)
     endif()
     foreach(_pin IN ITEMS
-            "src/poly/engine.cpp;9461c9bdb96c9447983f46fc00448e012e03769e99313e787f9e61c12fa86a9d"
-            "src/poly/engine.hpp;c2d75b33c90bd8f81b0bc693e3702a1a86202fd2be0663ce27d1b6b839f9ba3a"
-            "src/poly/qwen35.cpp;259320781479d27e4e2f0ca7106d5c636381ada92abc99263f4443db6a07d7b4"
-            "src/poly/qwen35.hpp;7e2c6557175ee76dc1eb6fa1f7db5fead95da422656aa923332b0b78eac0ba98"
+            "src/poly/engine.cpp;bfc71ec35f895b90acbbe5edef4feba1fca10c80622c01db4fc3ebe797933071"
+            "src/poly/engine.hpp;0e2d5c4a75306e66eae51c20c29536cbd6768db2caadf5c94b93056c5a56e099"
+            "src/poly/qwen35.cpp;7bf755ca17e1bb3c7cbb6920acd471a58aee75c6ce9b3e1c4ca291c1e6060cef"
+            "src/poly/qwen35.hpp;fa78b2388c9a475cb0cde2eeed5598e18070f9d1a590ddbf65bca5f136cb15b7"
             "src/poly/mmq.hpp;dc99dcd950ece412c8df9e839803bb7fbf84af8951a0c1d0946b109898590bab"
-            "src/poly/mmq_own.cu;989e85494745d1eaef054908504bc00b2633d554090cce4dbe0408a76e1851dc"
-            "src/poly/kernels.cu;b0eb1e83b14dddcb28a1a0d38a26bafb472b058f285fdd76babb4f65d92e41df"
+            "src/poly/mmq_own.cu;d4890b9ca43425b7073964f0c03d08ef878140f21235c9995ce7635463d5574f"
+            "src/poly/kernels.cu;0e911bf0cd949a94d45e3b442234676691ddb3caae1b64e4005d8d1ed2b7aaaf"
             "include/strata/kernels/native_mmvq.hpp;db3d86f2703f3bd67f195c04bce9e614d2510902cbbd53dfc7c91ded554cd4a7"
-            "src/kernels/cuda/native_mmvq.cu;c606e036851b9ad141a0f7f42f8a5578f44b3ac9399fc98eaf4262d4bcf7b47e"
-            "include/strata/kernels/iq_kernels.hpp;dad279ae81e513611cf49492729ea294bca9e65e794f805e5781c1f8fd0d2af6"
-            "src/kernels/cuda/i8_mma.cu;ec155645e9eb3c45d106c1ddc42eb07471ca48dcaa2ee3ba161396dd8d06d8c9"
-            "src/kernels/cuda/i8_mma.cuh;59629e18105cc97ddf1732d2a9e5ade7aaf0f1405bcf5c6054c0e0920826b5fb"
+            "src/kernels/cuda/native_mmvq.cu;c8d657600af31ae53207eb46c07f235aea7cefe56b668088aca4e5376e4e99c4"
+            "include/strata/kernels/iq_kernels.hpp;9867504f0fa4865feccf71f968fdd3db8b287df67b01d7b034e862e40bc9168f"
+            "src/kernels/cuda/i8_mma.cu;cf119e0efd289507e22309d834beddbd0439f4c16279585405c3b51f228f6a1a"
+            "src/kernels/cuda/i8_mma.cuh;b56b0475461e11903cc6d314eb7d41af9777c82c45e298d1998964cc5b179982"
             "src/kernels/cuda/i8_expert.cuh;872e2a9239d6b16215f0f9172142115fd9c3da577515675e4ea70a7705cb0ec1"
-            "src/kernels/cuda/iq_kernels.cu;64d45dbc4e08ec7c919ded8753255a4bae7aec8ff0ce1ae5a44aa4ccbaf032e8")
+            "src/kernels/cuda/iq_kernels.cu;e6e2654abb602de3b03303a3fb57350e9ff618ba2f6dfb0db7344d90a8650b19")
         list(GET _pin 0 _source)
         list(GET _pin 1 _expected)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${HERD_UPSTREAM_ENGINE_DIR}/${_source}")
@@ -78,6 +78,13 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
         if(STRATA_ENABLE_CUDA)
             add_executable(herd-grouped-moe-test tests/parity.cu src/grouped.cu src/inkling_prefill.cu src/inkling_prefill_i8.cu)
             set_target_properties(herd-grouped-moe-test PROPERTIES CUDA_STANDARD 20)
+            add_executable(herd-grouped-moe-lm-head-test tests/lm_head.cu src/grouped.cu
+                "${HERD_UPSTREAM_ENGINE_DIR}/src/poly/inkling2.cu" "${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels.cu")
+            set_target_properties(herd-grouped-moe-lm-head-test PROPERTIES CUDA_STANDARD 20)
+            target_include_directories(herd-grouped-moe-lm-head-test PRIVATE src
+                "${HERD_UPSTREAM_ENGINE_DIR}/include" "${HERD_UPSTREAM_ENGINE_DIR}/src/poly"
+                "${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda")
+            target_link_libraries(herd-grouped-moe-lm-head-test PRIVATE strata_kernels strata_poly_mmq strata_quant CUDA::cublas)
         else()
             add_executable(herd-grouped-moe-test tests/parity.hip src/grouped.hip)
         endif()
@@ -87,7 +94,11 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
             $<$<BOOL:${STRATA_ENABLE_HIP}>:strata_hip_runtime>
             $<$<BOOL:${STRATA_ENABLE_CUDA}>:strata_pf_fp4>)
         add_test(NAME herd.grouped_moe COMMAND herd-grouped-moe-test)
-        add_test(NAME herd.grouped_moe_lm_head COMMAND herd-grouped-moe-test --head)
+        if(STRATA_ENABLE_CUDA)
+            add_test(NAME herd.grouped_moe_lm_head COMMAND herd-grouped-moe-lm-head-test)
+        else()
+            add_test(NAME herd.grouped_moe_lm_head COMMAND herd-grouped-moe-test --head)
+        endif()
 
         add_executable(herd-grouped-moe-lin-pair-test tests/lin_pair.cpp)
         target_include_directories(herd-grouped-moe-lin-pair-test PRIVATE src)

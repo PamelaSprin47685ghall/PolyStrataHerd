@@ -59,7 +59,7 @@ static void require_section_stride(const char * section, const Desc * start, con
 
 namespace {
 
-constexpr int kMaxSeams   = 64;
+constexpr int kMaxSeams   = 128;
 constexpr int kMaxModules = 32;
 
 // The priority-102 installer writes these entries before ordinary initializers.

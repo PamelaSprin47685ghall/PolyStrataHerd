@@ -31,6 +31,12 @@
 #include <bfla_prefill.hpp>
 #include "hachi_gpu.hpp"
 #include "vmm_kv_plane.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+namespace herd::yarn {
+// YaRN and TurboQuant remain independently selectable.
+const strata::poly::RopeYarn* active_rows_config() __attribute__((weak));
+}
+#endif
 
 namespace {
 using namespace strata::poly;
@@ -57,6 +63,8 @@ std::unique_ptr<Engine> open_turbo(const Options& o) {
     (void)kLayout;
     if (o.kv_format != KvFmt::kQ8_0)
         throw std::runtime_error("turboquant-kv requires --kv q8_0 (the layout comes from HERD_TQ_KV)");
+    if (o.basinkv)
+        throw std::runtime_error("turboquant-kv does not support --basinkv: use resident TurboQuant KV");
     const Shards file(o.model);
     const auto* arch = file.get("general.architecture");
     if (!arch || arch->s != "qwen35moe")
@@ -225,7 +233,7 @@ struct BatchAttnLayer {
 };
 struct BatchAttnLaunch {
     int plan_index;
-    int dense_splits, dense_width;
+    int dense_splits;
     herd::hachi::SkinnyLaunch compact;
 };
 struct BatchAttnGraph {
@@ -233,6 +241,9 @@ struct BatchAttnGraph {
     BatchAttnLayer* device = nullptr;
     std::vector<BatchAttnLaunch> launch;
     int slots = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    const strata::poly::RopeYarn* yarn = nullptr;
+#endif
 };
 thread_local const BatchAttnGraph* batch_attn_graph = nullptr;
 
@@ -247,6 +258,7 @@ struct HachiSlotSet {
     float* overflow_score = nullptr; // engine allocation, tracked by slot 0
     size_t overflow_floats = 0;
     BatchAttnGraph batch_graph; // only the service-sequence entry owns a plan
+    herd::hachi::SealProjectionStreams seal_projection; // used by service sequence 0
 };
 
 bool value_q8(const Qwen35*, const Block&);
@@ -620,7 +632,7 @@ void vmm_ensure_layer_mapped(const Engine* e, int slot, size_t layer_idx,
 // A fresh request following a seal reopens a hole in the first chunk of
 // each layer. Map them together before the first graph or eager store so
 // the Linux page-table fence cannot synchronize separately for every plane.
-void vmm_map_slot_rows(VmmSlotSet& set, size_t first, size_t end, void* stream) {
+bool vmm_map_slot_rows(VmmSlotSet& set, size_t first, size_t end, void* stream) {
     std::vector<herd::vmm::VmmKvPlane*> missing;
     for (auto& lp : set.layers)
         for (auto* p : {&lp.k_codes, &lp.k_scales, &lp.v_codes, &lp.v_scales})
@@ -629,6 +641,7 @@ void vmm_map_slot_rows(VmmSlotSet& set, size_t first, size_t end, void* stream) 
         std::fprintf(stderr, "turboquant-kv: VMM cohort layer mapping failed\n");
         std::abort();
     }
+    return !missing.empty();
 }
 
 herd::hachi::RoPEParams sealed_rope(const herd::hachi::LayerState& hs) {
@@ -898,9 +911,25 @@ void copy_seq_turbo(Engine* base, int from, int to) {
     copy(base, from, to);
     if (src) {
         dst->parked.clear();
-        // Dense admissions copy every plane. Map all destination BOs before
-        // the first D2D transfer, avoiding a page-table fence per plane.
-        if (dense) vmm_map_slot_rows(*dst, 0, pos, base->st_);
+        if (dense) {
+            // A recycled destination can still have lookahead BOs above the
+            // incoming prompt. Retire all stale tails before starting D2D:
+            // otherwise each plane drains its predecessor's copy and settles
+            // the remapped survivor VAs separately.
+            bool retired = false;
+            for (auto& layer : dst->layers) {
+                for (auto* p : {&layer.k_codes, &layer.k_scales, &layer.v_codes, &layer.v_scales}) {
+                    if (!p->punchable_bytes(pos, p->max_rows())) continue;
+                    if (!retired) ck(cudaStreamSynchronize(cs(base->st_)), "turboquant-kv retire copy tails");
+                    retired = true;
+                    p->punch_hole(pos, p->max_rows(), base->st_, true, true);
+                }
+            }
+            // New mappings settle before their async clears; an unchanged
+            // prefix may still need the single fence for remapped survivors.
+            if (!vmm_map_slot_rows(*dst, 0, pos, base->st_) && retired)
+                herd::vmm::settle_mappings(e->device_);
+        }
         for (size_t il = 0; il < src->layers.size(); ++il)
             if (!dst->layers[il].copy_mapped_from(src->layers[il], pos, base->st_)) {
                 std::fprintf(stderr, "turboquant-kv: copy_seq VMM copy failed\n");
@@ -1007,6 +1036,8 @@ void alloc_caches(Qwen35* e) {
     // fallback would read the wrong rows, so refuse the combination outright.
     if (e->kv_ring() > 0)
         throw std::runtime_error("turboquant-kv does not support --kv-resident: use a resident cache");
+    if (e->basinkv_on())
+        throw std::runtime_error("turboquant-kv does not support --basinkv: use a resident cache");
     // Fresh Engine open (!e->axes_): clear any stale slot entries (and stale VMM tables)
     // from a prior Engine at the same address. take_bound() replays with e->axes_ != nullptr
     // and preserves other live slots.
@@ -1061,8 +1092,11 @@ void alloc_caches(Qwen35* e) {
         (size_t(16) << 20) / (size_t(e->n_head_) * size_t(e->opt_.max_context)),
         fewest, size_t(e->rows_)));
     if (bfla_cfg().enabled) bfla_begin(e);
-    if (hachi_cfg().enabled) hachi_begin(e);
+    auto* hachi = hachi_cfg().enabled ? &hachi_begin(e) : nullptr;
     if (e->axes_) return;
+    // Create queues before the server admits work, not while live slots wait.
+    if (hachi && use_vmm && is_saw4() && e->opt_.batch != 0)
+        hachi->seal_projection.reserve(herd::hachi::SealProjectionStreams::lanes);
     // With a 512K reservation, 16 skinny rows at 256 splits need 512 KiB
     // beyond the 64 MiB score arena. Spill complete head records into a
     // disjoint slice so the cohort fits without changing the split tree.
@@ -1278,15 +1312,26 @@ void attn_rows(Qwen35* e, Block& b, int il, int n) {
         const auto& graph = *batch_attn_graph;
         const auto& shape = graph.launch[il];
         const auto* plan = graph.device + shape.plan_index;
-        head_norm_rope_rows(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
-                            e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
-        head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
-                            e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
-        herd::saw4::store_rows_device(e->k_, &plan->k, int(kv), n, at, e->st_);
-        herd::saw4::store_rows_device(e->v_, &plan->v, int(kv), n, at, e->st_);
-        herd::saw4::rotate_query_h128(e->q_, int(hq), n, e->st_);
+#if defined(__HIP_PLATFORM_AMD__)
+        if (const auto* yarn = herd::saw4::capture_yarn(graph.yarn, e->recording_, e->direct_)) {
+            herd::saw4::rotate_query_yarn_h128(e->qg_, fp(b.q_norm), e->q_, e->n_head_, e->n_rot_,
+                                               e->theta_scale_, e->rms_eps_, n, at, *yarn, e->st_);
+            head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
+                                e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+            herd::saw4::store_kv_rows_device(e->k_, e->v_, &plan->k, &plan->v, int(kv), n, at, e->st_);
+        } else
+#endif
+        {
+            head_norm_rope_rows(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
+                                e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+            head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
+                                e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+            herd::saw4::store_rows_device(e->k_, &plan->k, int(kv), n, at, e->st_);
+            herd::saw4::store_rows_device(e->v_, &plan->v, int(kv), n, at, e->st_);
+            herd::saw4::rotate_query_h128(e->q_, int(hq), n, e->st_);
+        }
         if (shape.dense_splits)
-            herd::turbo3::attend_saw4_device(plan->dense, graph.slots, shape.dense_width,
+            herd::turbo3::attend_saw4_device(plan->dense, graph.slots, std::min(4, n - graph.slots + 1),
                                             shape.dense_splits, e->n_kv_, scale, e->st_);
         if (shape.compact.splits[0] || shape.compact.splits[1] || shape.compact.splits[2])
             herd::hachi::decode_slots_device(&plan->compact, n, shape.compact, scale, e->st_);
@@ -1799,7 +1844,8 @@ void prepare_hachi_step(Engine& base, const int* slots, int count, uint32_t offe
         herd::hachi::seal_cohort(jobs.data(), jobs.size(), e->head_dim_, e->n_kv_, eff_codec(),
             cfg, e->st_, e->n_head_, scale,
             [](void* context, size_t i, size_t bytes) { (*static_cast<decltype(retire)*>(context))(i, bytes); },
-            &retire, e->score_, size_t(e->chunk_) * e->n_head_ * e->opt_.max_context);
+            &retire, e->score_, size_t(e->chunk_) * e->n_head_ * e->opt_.max_context,
+            &hachi_find(e, 0)->seal_projection);
     } else {
         for (size_t i = 0; i < work.size(); ++i) {
             auto& seal = work[i];
@@ -2392,6 +2438,24 @@ bool plan_batch_graph(strata::poly::Engine& base, const strata::poly::Engine::Ro
     const bool vmm = vmm_engine_enabled(&e);
     graph.slots = slots;
     key.push_back(slots);
+#if defined(__HIP_PLATFORM_AMD__)
+    graph.yarn = nullptr;
+    if (e.n_rot_ > 0 && e.n_rot_ <= e.head_dim_ && e.n_rot_ % 2 == 0 && herd::yarn::active_rows_config)
+        graph.yarn = herd::yarn::active_rows_config();
+    if (graph.yarn) {
+        for (int i = 0; i < count; i += causal_rows(rows, i, count)) {
+            const int seq = rows[i].seq;
+            const auto& images = seq == e.bound() ? e.images_ : e.seqs_[seq].images;
+            if (!images.empty()) {
+                graph.yarn = nullptr;
+                break;
+            }
+        }
+    }
+    // These graphs are reused across cohorts. A text capture must not replay for an image cohort.
+    // Reuse the slot-count field; 1..8 are unfused, 9..16 are fused, -1 is the legacy key.
+    if (graph.yarn) key.back() += 8;
+#endif
     int layers = 0;
     for (int il = e.lo_; il < e.hi_; ++il) {
         auto& b = e.blocks_[il];
@@ -2411,7 +2475,7 @@ bool plan_batch_graph(strata::poly::Engine& base, const strata::poly::Engine::Ro
             m = causal_rows(rows, i, count);
             const auto pos = e.pos_;
             e.pos_ = r.pos;
-            const int last = e.room(m);
+            const int launch_room = e.room(4); // fixed capacity, regardless of offered rows
             e.pos_ = pos;
             const auto kv = batch_kv(&e, r.seq, size_t(il), b);
             for (int j = i; j < i + m; ++j) {
@@ -2436,12 +2500,11 @@ bool plan_batch_graph(strata::poly::Engine& base, const strata::poly::Engine::Ro
             if (vmm && !vmm_find(&e, r.seq)->layers[il].is_range_mapped(0, size_t(r.pos + m)))
                 throw std::logic_error("turboquant-kv: dense batch cannot read unmapped KV");
             if (out.keys <= 128) return false;
-            const auto cells = row_floats(&e, m, last);
-            shape.dense_width = std::max(shape.dense_width, m);
+            const auto cells = row_floats(&e, m, out.max_room());
             out.score_stride = int(cells / e.n_head_);
             dense_cells += cells;
             if (cells > largest) { largest = cells; wide = &out; }
-            max_room = std::max(max_room, last);
+            max_room = std::max(max_room, launch_room);
         }
         if (dense_cells > score_cells) {
             const size_t stripe = wide->score_stride;
@@ -2457,13 +2520,12 @@ bool plan_batch_graph(strata::poly::Engine& base, const strata::poly::Engine::Ro
             row.score = score;
             score += size_t(e.n_head_ - row.tail_heads) * row.score_stride;
         }
-        int compact_rows = 0;
+        int compact_queries;
         if (compact_count && !plan_decode_slots(sealed, compact_count, e.score_, score_cells,
-                                                 e.st_, plan.compact, shape.compact, compact_rows)) return false;
+                                                 e.st_, plan.compact, shape.compact, compact_queries)) return false;
         shape.dense_splits = max_room ? herd::turbo3::saw_split_count(max_room) : 0;
         // These are actual launch bounds, not sequence order, position, or offer bits.
         key.push_back(shape.dense_splits);
-        key.push_back(shape.dense_width);
         for (const int splits : shape.compact.splits) key.push_back(splits);
         if (compact_count && bfla_trace()) {
             for (int j = 0; j < compact_count; ++j) {

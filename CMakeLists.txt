@@ -15,21 +15,20 @@
 # official engine: zero patches, zero behavioural difference.
 cmake_minimum_required(VERSION 3.25)
 if(NOT HERD_CANONICAL_SAGE AND NOT HERD_CUDA_BUILD)
-    message(FATAL_ERROR "Use cmake --preset wip-sage or cmake --preset cuda-sm86")
+    message(FATAL_ERROR "Use cmake --preset wip-sage, cuda-sm86, or cuda-sm75-qwen4")
 endif()
 if(HERD_CANONICAL_SAGE AND NOT CMAKE_BINARY_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/build/wip-sage")
     message(FATAL_ERROR "Use the wip-sage build directory")
 endif()
 project(polystrata-herd VERSION 0.1.0 LANGUAGES C CXX)
 
-set(_herd_sage_features "turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,dflash2-experiment,kv-p1-trace,leapquant-v3,batch-copy-draft,grouped-moe")
+set(_herd_sage_features "turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,kv-p1-trace,leapquant-v3,batch-copy-draft,grouped-moe")
 if(HERD_CANONICAL_SAGE AND (NOT CMAKE_BUILD_TYPE STREQUAL "Release" OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1030"
    OR NOT CMAKE_GENERATOR STREQUAL "Ninja"
    OR NOT CMAKE_C_COMPILER STREQUAL "/usr/bin/gcc" OR NOT CMAKE_CXX_COMPILER STREQUAL "/usr/bin/g++"
    OR NOT CMAKE_HIP_COMPILER STREQUAL "/opt/rocm/core-10.2/lib/llvm/bin/clang++"
    OR NOT HERD_FEATURES STREQUAL _herd_sage_features OR NOT STRATA_ENABLE_HIP
    OR NOT HERD_ATTACH_SEAMS OR NOT HERD_BUILD_UPSTREAM OR NOT HERD_BUILD_TESTS OR NOT BUILD_TESTING
-   OR NOT HERD_BUILD_DFLASH2
    OR NOT STRATA_BUILD_POLY OR STRATA_BUILD_TESTS
    OR NOT HERD_SAW_ENABLE_HIP OR NOT HERD_LEAPQUANT_HIP_REFERENCE))
     message(FATAL_ERROR "The wip-sage preset's toolchain, feature graph and tests are one configuration")
@@ -146,20 +145,14 @@ if(HERD_ATTACH_SEAMS AND COMMAND herd_attach_features)
     endif()
     # A leaf target may be declared before another feature. Resolve attachment
     # only once the complete list is known, and keep private features explicit.
-    foreach(_image herd-sage-logits herd-dflash2-capture-test)
-        if(TARGET ${_image})
-            herd_attach_features(${_image})
-        endif()
-    endforeach()
+    if(TARGET herd-sage-logits)
+        herd_attach_features(herd-sage-logits)
+    endif()
     if(TARGET herd-p1-sage-logits)
         herd_attach_features(herd-p1-sage-logits MODULES kv-p1-trace)
     endif()
-    if(TARGET herd-dflash2-integrated-test)
-        herd_attach_features(herd-dflash2-integrated-test MODULES dflash2-experiment)
-    endif()
     if(TARGET strata)
-        # The Qwen35 TurboQuant seam targets strata-poly's private symbols;
-        # strata is a different engine and carries only the core registry.
-        target_link_libraries(strata PRIVATE herd::core)
+        # Never attach strata-poly's private seams to this different engine.
+        herd_attach_features(strata MODULES qwen4-sm75-routed OPTIONAL)
     endif()
 endif()

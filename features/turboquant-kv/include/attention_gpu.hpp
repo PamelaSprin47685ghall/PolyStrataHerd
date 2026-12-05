@@ -86,6 +86,9 @@ struct Turbo3SeqsRow {
     // rotated basis) when set: k_codes then holds them and k_scales is
     // ignored, so a null k_scales is legal only in this mode.
     bool k_turbo4 = false;
+    // Zero retains the consecutive chain convention; otherwise at[i * at_stride]
+    // is the absolute position of query i.
+    uint8_t at_stride = 0;
     // Per-128-dim half-head FP16 V scales (row stride kv_heads * 2) for SAW-K4V4 v2; null otherwise.
     // K scales in SAW-K4V4 v2 likewise use row stride kv_heads * 2 (both K and V are in the
     // 128-pt Rademacher WHT rotated domain).
@@ -162,8 +165,8 @@ int saw_record_floats(int room);
 void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
                         int kv_heads, float scale, void* stream);
 
-// CAUSAL SAW4 graph nodes for fixed launch bounds. Individual dense slots
-// and their scratch/room may change on replay; tokens=0 marks a non-dense slot.
+// SAW4 graph nodes for fixed slot and split bounds. Device descriptors may
+// change width, positions and scratch on replay; tokens=0 skips a dense slot.
 void attend_saw4_device(const Turbo3SeqsRow* rows, int slots, int width, int splits,
                         int kv_heads, float scale, void* stream);
 int saw_split_count(int room);

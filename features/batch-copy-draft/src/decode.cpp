@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -83,6 +84,39 @@ int64_t slot_position(const Engine& e, int s) {
     return s == e.bound_ ? e.pos_ : e.seqs_[s].pos;
 }
 
+void cover_slot(Engine& e, int slot, int64_t end) {
+#if defined(STRATA_USE_HIP)
+    // Native cover and the HIP SAW4 cover seam only update the reach when
+    // these rows are already mapped. SAW4's separate code planes still get
+    // their own preflight below. Don't rebind all layer pointers for this case.
+    auto& seq = e.seqs_[slot];
+    const bool bound = slot == e.bound_;
+    if (end <= (bound ? e.kv_rows_ : seq.kv_rows)) {
+        auto& reach = bound ? e.kv_reach_ : seq.kv_reach;
+        reach = std::max(reach, end);
+        return;
+    }
+#endif
+    e.hold(slot);
+    e.cover(end);
+}
+
+bool route_cached_experts(Engine& e, int rows) {
+    if (!e.all_cached()) return false;
+    if (!e.d_slots_ || rows * e.n_used_ > e.card_rows() || e.opt_.dump || e.ecard_)
+        return false;
+    if (e.h_slots_.empty()) return e.card_moe(rows);
+    // The full-residency route has no far pointers. Compare each layer's
+    // pointer array in bulk; the native path still owns any changed upload.
+    for (int il = e.lo_; il < e.hi_; ++il) {
+        const auto& layer = e.layers_[il];
+        if (layer.moe && std::memcmp(e.h_slots_.data() + size_t(il) * e.n_expert_, layer.slot.data(),
+                                     size_t(e.n_expert_) * sizeof(void*)) != 0)
+            return e.card_moe(rows);
+    }
+    return true;
+}
+
 void advance(Engine& e, int slot, int rows) {
     if (slot == e.bound_) {
         e.pos_ += rows;
@@ -122,8 +156,7 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
         const int64_t pos = slot_position(e, seqs[i]);
         if (pos + m > e.max_context())
             throw std::runtime_error("the context is full");
-        e.hold(seqs[i]);
-        e.cover(pos + m);
+        cover_slot(e, seqs[i], pos + m);
         for (int j = 0; j < m; ++j) {
             rows[r] = {seqs[i], pos + j, nullptr};
             feed[r++] = j ? guesses[3 * i + j - 1] : tokens[i];
@@ -148,7 +181,7 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
     active_cohort = &e;
     e.in_step_ = true;
     e.graph_room();
-    if (!e.all_cached() || !e.card_moe(r))
+    if (!route_cached_experts(e, r))
         throw std::runtime_error("batch verifier cannot route all rows on the GPU");
     e.picks_ = picks;
     e.windowed_ = false;
@@ -166,44 +199,63 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
         key.push_back(-r);
         key.push_back(int(picks));
     }
+    const size_t width = e.n_embd_;
+    const float scale = e.embed_scale();
+    for (int i = 0; i < r; ++i) {
+        const auto& row = rows[i];
+        const auto& images = row.seq == e.bound_ ? e.images_ : e.seqs_[row.seq].images;
+        float* dst = e.h_r_ + i * width;
+        bool picture = false;
+        e.h_at_[2 * i] = row.pos;
+        if (images.empty()) {
+            // Qwen35's text-only turn is the (int32_t) row position. Both
+            // embedding weights and the rotary position are slot-independent.
+            if (feed[i] < 0 || feed[i] >= e.n_vocab_)
+                throw std::runtime_error("a token id is outside the vocabulary");
+            e.embed(feed[i], dst);
+            e.h_at_[2 * i + 1] = static_cast<int32_t>(row.pos);
+        } else {
+            e.hold(row.seq);
+            picture = e.input(feed[i], row.pos, dst);
+            e.h_at_[2 * i + 1] = e.turn(row.pos);
+        }
+        if (!picture && scale != 1.f)
+            for (size_t j = 0; j < width; ++j) dst[j] *= scale;
+    }
+    e.hold(home);
+    const auto prepare_verifier = [&] {
+        const auto offset = verifier_positions(e);
+        auto* host = reinterpret_cast<VerifyBatch*>(e.h_at_ + offset);
+        auto* device = reinterpret_cast<VerifyBatch*>(e.at_ + offset);
+        if (multi) leapquant::prepare_batch_verifier_v2(static_cast<Qwen35&>(e), host, device, seqs, n, packed);
+        else leapquant::prepare_batch_verifier(static_cast<Qwen35&>(e), host, device, seqs, n, offers);
+    };
+    if (multi) prepare_verifier();
+    // Queue the pinned row upload before building the attention descriptors.
+    // The planner reads host row metadata and pointer values, not the payload.
+    // It can run while the stream handles the uploads and the previous keep.
+    copy2(e.h_r_, e.r_, r * int(width), e.h_at_, e.at_,
+          r * 2 * int(sizeof(long long) / 4), e.st_);
     const bool reusable = graphs && leapquant::prepare_batch_verifier && hachi::plan_batch_graph &&
         hachi::plan_batch_graph(e, rows.data(), r, n, key);
     if (graphs && !reusable) {
         key.resize(2);
         key.push_back(-1); // Distinguish legacy capture from a parameterized launch.
         key.reserve(3 + size_t(r) * (e.hi_ - e.lo_ + 1));
-    }
-    if (multi || reusable) {
-        const auto offset = verifier_positions(e);
-        auto* host = reinterpret_cast<VerifyBatch*>(e.h_at_ + offset);
-        auto* device = reinterpret_cast<VerifyBatch*>(e.at_ + offset);
-        if (multi) leapquant::prepare_batch_verifier_v2(static_cast<Qwen35&>(e), host, device, seqs, n, packed);
-        else leapquant::prepare_batch_verifier(static_cast<Qwen35&>(e), host, device, seqs, n, offers);
-    }
-    const size_t width = e.n_embd_;
-    const float scale = e.embed_scale();
-    for (int i = 0; i < r; ++i) {
-        const auto& row = rows[i];
-        const int64_t at = row.pos;
-        e.hold(row.seq);
-        float* dst = e.h_r_ + i * width;
-        if (!e.input(feed[i], at, dst) && scale != 1.f)
-            for (size_t j = 0; j < width; ++j) dst[j] *= scale;
-        e.h_at_[2 * i] = at;
-        e.h_at_[2 * i + 1] = e.turn(at);
-        if (graphs && !reusable) {
+        for (int i = 0; i < r; ++i) {
+            const auto& row = rows[i];
+            e.hold(row.seq);
             key.push_back(row.seq);
             // head_key consults the bound slot's VMM coverage and seal state.
             const auto saved_pos = e.pos_;
-            e.pos_ = at;
+            e.pos_ = row.pos;
             for (int il = e.lo_; il < e.hi_; ++il) key.push_back(e.head_key(il, 1));
             e.pos_ = saved_pos;
         }
+        e.hold(home);
     }
-    e.hold(home);
+    if (!multi && reusable) prepare_verifier();
     e.tok_ = feed.data();
-    copy2(e.h_r_, e.r_, r * int(width), e.h_at_, e.at_,
-          r * 2 * int(sizeof(long long) / 4), e.st_);
 
     const auto work = [&] {
         for (int il = e.lo_; il < e.hi_; il = e.next_layer(il)) {
@@ -247,10 +299,13 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
             const double us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start).count();
             const auto after = e.step_used_.size();
-            std::string components;
+            thread_local std::string components;
+            components.clear();
             for (int part : key) {
+                char number[12];
+                const auto end = std::to_chars(number, number + sizeof(number), part).ptr;
                 components += ',';
-                components += std::to_string(part);
+                components.append(number, end);
             }
             std::fprintf(stderr, "[herd-batch-graph] step=%llu active=%d offers=%02x %s us=%.3f cache=%zu->%zu evicted=%llu key=%s\n",
                          static_cast<unsigned long long>(e.step_no_), n, offers,

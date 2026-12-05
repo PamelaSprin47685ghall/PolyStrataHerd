@@ -16,9 +16,9 @@ if(HERD_FEATURE_BATCH_COPY_DRAFT_ENABLED)
     # BGEN's scheduler has no public slot-facing ABI. Keep that bridge tied to
     # the audited closure layout and Engine::step/alloc contracts.
     foreach(_pin IN ITEMS
-            "src/poly/main.cpp;86b5e32523b89e4eb53825079a31e09c0df6a38b462e90d00c015c505480cea3"
-            "src/poly/engine.cpp;9461c9bdb96c9447983f46fc00448e012e03769e99313e787f9e61c12fa86a9d"
-            "src/poly/engine.hpp;c2d75b33c90bd8f81b0bc693e3702a1a86202fd2be0663ce27d1b6b839f9ba3a"
+            "src/poly/main.cpp;95aa56b169c6261cb28b4e2f5edeb8689c60bcfc277c5892520a19bd2c7c15bc"
+            "src/poly/engine.cpp;bfc71ec35f895b90acbbe5edef4feba1fca10c80622c01db4fc3ebe797933071"
+            "src/poly/engine.hpp;0e2d5c4a75306e66eae51c20c29536cbd6768db2caadf5c94b93056c5a56e099"
             "src/spec/suffix_drafter.cpp;aeee3eb16627642e9e07c9765fd4946938b5c764f51304500403908d75e67325"
             "include/strata/spec/suffix_drafter.hpp;ab154719dd72b23b9e4e540bc2f923be2bbbbad343b21fcf40116966720f963f")
         list(GET _pin 0 _source)

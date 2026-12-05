@@ -18,9 +18,13 @@ using hipStream_t = cudaStream_t;
 #endif
 #include <strata/quant/strata-quant-common.h>
 #include "s26_tsum.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "epilogue.cuh"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 
 namespace herd::grouped_moe {
 namespace {
@@ -190,7 +194,8 @@ template<int Type, typename BlockType> struct IqWeight {
         return a;
     }
 
-    __device__ float apply(const block_q8_1* x, int part) const {
+    template<bool Accumulate = false>
+    __device__ float apply(const block_q8_1* x, int part, float acc = 0.0f) const {
         const auto& b = x[part];
         int sum = 0;
         if constexpr (Type == 17 || Type == 22) {
@@ -207,7 +212,9 @@ template<int Type, typename BlockType> struct IqWeight {
             if constexpr (Type == 18) sum = (scale * sum + sum / 2) / 2;
             else sum *= scale;
         }
-        return (d * __low2float(b.ds)) * float(sum);
+        const float scale = d * __low2float(b.ds);
+        if constexpr (Accumulate) return fmaf(scale, float(sum), acc);
+        else return scale * float(sum);
     }
 };
 
@@ -233,15 +240,43 @@ template<> struct Weight<10> {
                                 (unsigned(w.scales[s + 4]) << 16) | (unsigned(w.scales[s + 6]) << 24);
         return {word4(w.qs, part), int(packed), __half22float2(w.dm)};
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    // The correction dots differ only by a small integer scale. Take the
+    // byte sum once and keep each projection's original FP accumulators.
+    __device__ static float2 pair(const Weight& g, const Weight& u, const block_q8_1* x, int part) {
+        int gq = g.q, gs = g.scales, uq = u.q, us = u.scales;
+        asm("" : "+v"(gq), "+v"(gs), "+v"(uq), "+v"(us));
+        x += 4 * (part / 8);
+        float gd = 0, gm = 0, ud = 0, um = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int a = word4(x[j].qs, part & 7);
+            const float dx = __low2float(x[j].ds);
+            const int sum = dot4(0x01010101, a, 0);
+            const unsigned sg = (unsigned(gs) >> (8 * j)) & 255u, su = (unsigned(us) >> (8 * j)) & 255u;
+            gd += dx * (dot4((gq >> (2 * j)) & 0x03030303, a) * int(sg & 15u));
+            ud += dx * (dot4((uq >> (2 * j)) & 0x03030303, a) * int(su & 15u));
+            gm += dx * (sum * int(sg >> 4));
+            um += dx * (sum * int(su >> 4));
+        }
+        return {g.dm.x * gd - g.dm.y * gm, u.dm.x * ud - u.dm.y * um};
+    }
+#endif
+    template<bool Hoisted = false>
     __device__ float apply(const block_q8_1* x, int part) const {
+        int packed_q = q, packed_scales = scales;
+#if defined(__HIP_PLATFORM_AMD__)
+        // Keep packed weights live across rows, not their expanded masks.
+        if constexpr (Hoisted) asm("" : "+v"(packed_q), "+v"(packed_scales));
+#endif
         x += 4 * (part / 8);
         float d = 0.0f, m = 0.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int a = word4(x[j].qs, part & 7);
             const float dx = __low2float(x[j].ds);
-            const unsigned sc = (unsigned(scales) >> (8 * j)) & 255u;
-            d += dx * (dot4((q >> (2 * j)) & 0x03030303, a) * int(sc & 15u));
+            const unsigned sc = (unsigned(packed_scales) >> (8 * j)) & 255u;
+            d += dx * (dot4((packed_q >> (2 * j)) & 0x03030303, a) * int(sc & 15u));
             m += dx * dot4(int((sc >> 4) * 0x01010101u), a);
         }
         return dm.x * d - dm.y * m;
@@ -279,7 +314,7 @@ struct Matrix {
 
 // Adjacent outputs reuse each activation load. Chunk the activation rows
 // so the working set of accumulators fits alongside the preloaded weights.
-template<int R, int N, int NB = 0, bool Head = false>
+template<int R, int N, int NB = 0, bool Head = false, int Chunk = 0, bool Pack = false>
 __global__ void __launch_bounds__(128, 4) batched_q8(Matrix a, Matrix b, const block_q8_1* x, int blocks) {
     int output = int(blockIdx.x);
     if constexpr (!Head) {
@@ -291,9 +326,18 @@ __global__ void __launch_bounds__(128, 4) batched_q8(Matrix a, Matrix b, const b
     const int nb = NB ? NB : blocks;
     const auto* w = a.w + size_t(output) * nb;
     const int tail = Head ? N - 1 : a.n - output - 1;
-    constexpr int chunk = Head && R > 8 ? 4 : N == 1 || R <= 8 ? R : (R + 1) / 2;
+    constexpr int chunk = Chunk ? Chunk :
+#if defined(__HIP_PLATFORM_AMD__)
+        // Smaller row chunks reduce LDS at the cost of more passes.
+        Head && R >= 9 && R <= 10 ? 2 : N == 3 && R >= 10 && R <= 12 ? 4 :
+#endif
+        Head && R > 8 ? 4 : N == 1 || R <= 8 ? R : (R + 1) / 2;
     constexpr int per_wave = (chunk + 3) / 4, P = ts::pow2_ceil(per_wave * N);
-    __shared__ float partial[chunk][N][128];
+    static_assert(!Pack || (N == 4 && NB == 64));
+    __shared__ float partial[Pack ? 1 : chunk][Pack ? 1 : N][Pack ? 1 : 128];
+    // Put the four columns side by side so LDS can move them in 128-bit
+    // vectors. The four logical K waves still fold in the same order.
+    __shared__ float4 packed[Pack ? chunk : 1][Pack ? 128 : 1];
     Weight<8> early[N], late[N];
     if constexpr (NB == 64) {
 #pragma unroll
@@ -301,6 +345,14 @@ __global__ void __launch_bounds__(128, 4) batched_q8(Matrix a, Matrix b, const b
             early[j] = Weight<8>::load(w[min(j, tail) * nb + k0], part, nullptr);
             late[j] = Weight<8>::load(w[min(j, tail) * nb + k0 + 32], part, nullptr);
         }
+    }
+    Weight<8> wide[NB == 128 ? 4 : 1][N];
+    if constexpr (NB == 128) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int j = 0; j < N; ++j)
+                wide[k][j] = Weight<8>::load(w[min(j, tail) * nb + k0 + k * 32], part, nullptr);
     }
     constexpr int row_unroll = R >= 12 && R <= 14 ? 4 : 2;
     for (int begin = 0; begin < R; begin += chunk) {
@@ -313,13 +365,34 @@ __global__ void __launch_bounds__(128, 4) batched_q8(Matrix a, Matrix b, const b
                     const int x0 = word4(q->qs, 2 * part), x1 = word4(q->qs, 2 * part + 1);
                     const int z0 = word4(z->qs, 2 * part), z1 = word4(z->qs, 2 * part + 1);
                     const float dx = __low2float(q->ds), dz = __low2float(z->ds);
+                    float sums[N];
 #pragma unroll
                     for (int j = 0; j < N; ++j) {
                         float acc = 0;
                         acc += early[j].apply(x0, x1, dx);
                         acc += late[j].apply(z0, z1, dz);
-                        partial[i][j][tid] = acc;
+                        if constexpr (Pack) sums[j] = acc;
+                        else partial[i][j][tid] = acc;
                     }
+                    if constexpr (Pack) packed[i][tid] = {sums[0], sums[1], sums[2], sums[3]};
+                }
+            }
+        } else if constexpr (NB == 128) {
+#pragma clang loop unroll_count(2)
+            for (int i = 0; i < chunk; ++i) {
+                if (R % chunk == 0 || begin + i < R) {
+                    const auto* q = x + (begin + i) * nb + k0;
+                    float acc[N] = {};
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const auto& b = q[k * 32];
+                        const int x0 = word4(b.qs, 2 * part), x1 = word4(b.qs, 2 * part + 1);
+                        const float dx = __low2float(b.ds);
+#pragma unroll
+                        for (int j = 0; j < N; ++j) acc[j] += wide[k][j].apply(x0, x1, dx);
+                    }
+#pragma unroll
+                    for (int j = 0; j < N; ++j) partial[i][j][tid] = acc[j];
                 }
             }
         } else {
@@ -349,14 +422,23 @@ __global__ void __launch_bounds__(128, 4) batched_q8(Matrix a, Matrix b, const b
         if (first < chunk && begin + first < R) {
             float values[P] = {};
 #pragma unroll
-            for (int i = 0; i < per_wave; ++i)
+            for (int i = 0; i < per_wave; ++i) {
+                if (first + i >= chunk || begin + first + i >= R) continue;
+                if constexpr (Pack) {
+                    const float4* p = &packed[first + i][lane];
+                    const float4 a = p[0], b = p[32], c = p[64], d = p[96];
+                    values[i * N + 0] = ((a.x + b.x) + c.x) + d.x;
+                    values[i * N + 1] = ((a.y + b.y) + c.y) + d.y;
+                    values[i * N + 2] = ((a.z + b.z) + c.z) + d.z;
+                    values[i * N + 3] = ((a.w + b.w) + c.w) + d.w;
+                } else {
 #pragma unroll
-                for (int j = 0; j < N; ++j) {
-                    if (first + i < chunk && begin + first + i < R) {
+                    for (int j = 0; j < N; ++j) {
                         const float* p = &partial[first + i][j][lane];
                         values[i * N + j] = ((p[0] + p[32]) + p[64]) + p[96];
                     }
                 }
+            }
             const float result = ts::tsum<P>(values, lane);
             const int pos = ts::tsum_token<P>(lane), row = first + pos / N, col = pos % N;
             if (pos < per_wave * N && row < chunk && begin + row < R && output + col < a.n && lane == ts::tsum_lane<P>(pos))
@@ -374,8 +456,8 @@ template<int Type, int Lanes, int Outputs, int Blocks = 0>
 __global__ void __launch_bounds__(128, 4) tiled_experts(MmvqIds ids, int nb, int n, int x_shift) {
     using W = Weight<Type>;
     const auto* groups = static_cast<const Groups*>(ids.group_buf);
-    // Half-size grid; the device-side group count bounds the grid stride.
-    // This avoids empty expert CTAs at the target low-locality cohorts.
+    // The device-side group count bounds the grid stride. A smaller grid
+    // avoids empty expert CTAs and amortizes the IQ lookup-table load.
     const int group_count = groups->count;
     if (int(blockIdx.y) >= group_count) return;
     const int tid = int(threadIdx.x), lane = tid % Lanes, part = lane % W::lanes_per_block;
@@ -450,10 +532,85 @@ __global__ void __launch_bounds__(128, 4) tiled_experts(MmvqIds ids, int nb, int
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// K=512 leaves exactly one IQ block per lane. Decode it once per output
+// column, rather than once for each pair of assignments to the expert.
+template<int Type>
+__global__ void __launch_bounds__(128, 4) hoisted_experts_down(MmvqIds ids) {
+    using W = Weight<Type>;
+    constexpr int lanes = 2 * W::lanes_per_block, tile = 128 / lanes * 2;
+    const auto* groups = static_cast<const Groups*>(ids.group_buf);
+    const int count = groups->count;
+    if (int(blockIdx.y) >= count) return;
+    const int tid = int(threadIdx.x), lane = tid % lanes, part = lane % W::lanes_per_block;
+    const int col = int(blockIdx.x) * tile + (tid / lanes) * 2;
+    const int x_stride = int(ids.x_stride / sizeof(block_q8_1));
+    const auto* x = static_cast<const block_q8_1*>(ids.x) + lane / W::lanes_per_block * 8;
+    constexpr int grid_words = Type == 18 ? 256 : Type == 21 ? 512 : 1;
+    __shared__ uint32_t grid[grid_words];
+    if constexpr (Type == 18 || Type == 21) {
+        for (int i = tid; i < grid_words; i += 128) grid[i] = Type == 18 ? iq3xxs_grid[i] : iq3s_grid[i];
+        __syncthreads();
+    }
+    for (int g = int(blockIdx.y); g < count; g += int(gridDim.y)) {
+        const auto* weights = reinterpret_cast<const typename W::Block*>(
+            static_cast<const unsigned char*>(ids.table[groups->expert[g]]) + ids.offset);
+        const int rows = groups->size[g];
+        const auto* slots = groups->slots + groups->start[g];
+        const int wx = col * 2 + lane / W::lanes_per_block;
+        const auto first = W::load(weights[wx], part, grid);
+        const auto second = W::load(weights[wx + 2], part, grid);
+        for (int r = 0; r < rows; r += 2) {
+            const int slot0 = slots[r];
+            const auto* x0 = x + slot0 * x_stride;
+            const float a = first.apply(x0, part), b = second.apply(x0, part);
+            if (r + 1 < rows) {
+                const int slot1 = slots[r + 1];
+                const auto* x1 = x + slot1 * x_stride;
+                float pair0[] = {a, first.apply(x1, part)}, pair1[] = {b, second.apply(x1, part)};
+                const float v0 = ts::tsum<2, lanes / 2>(pair0, lane), v1 = ts::tsum<2, lanes / 2>(pair1, lane);
+                if (lane == 0 || lane == lanes / 2) {
+                    auto* y = ids.y + size_t(lane == 0 ? slot0 : slot1) * ids.y_stride + col;
+                    y[0] = v0;
+                    y[1] = v1;
+                }
+            } else {
+                const float v0 = ts::tplain<lanes / 2>(a), v1 = ts::tplain<lanes / 2>(b);
+                if (lane == 0) {
+                    auto* y = ids.y + size_t(slot0) * ids.y_stride + col;
+                    y[0] = v0;
+                    y[1] = v1;
+                }
+            }
+        }
+    }
+}
+#endif
+
 template<int Type>
 void launch_experts(const MmvqIds& ids, int count, int k, int n, hipStream_t stream) {
     const int nb = k / Weight<Type>::k;
-    const int tiles_y = (count + 1) / 2;
+    int tiles_y = (count + 1) / 2;
+#if defined(__HIP_PLATFORM_AMD__)
+    // More assignments amortize the table load across several experts.
+    if constexpr (Type == 18 || Type == 21) {
+        if (count >= 80 && ((nb == 2 && n == 2048) || (nb == 8 && n == (Type == 18 ? 1024 : 512))))
+            tiles_y = (count + 3) / 4;
+    }
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (Type == 10 || Type == 17 || Type == 18 || Type == 21 || Type == 22) {
+        if (nb == 2 && n == 2048 && ids.x_every == 1 && count > 8) {
+            // Mid-width IQ3_XXS CTAs can reuse the LDS table across more
+            // experts without slowing either route population.
+            if constexpr (Type == 18)
+                if (count >= 32 && count <= 56) tiles_y = (count + 5) / 6;
+            constexpr int tile = 128 / Weight<Type>::lanes_per_block;
+            hoisted_experts_down<Type><<<dim3(n / tile, tiles_y), 128, 0, stream>>>(ids);
+            return;
+        }
+    }
+#endif
     const unsigned every = ids.x_every;
     const int x_shift = every && !(every & (every - 1)) ? __builtin_ctz(every) : -1;
     if constexpr (Type != 10) {
@@ -508,6 +665,315 @@ __global__ void direct_experts(strata::kernels::MmvqSlots args, int nb) {
 }
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__)
+template<int Type>
+__device__ __forceinline__ void fused_expert_dot(
+    const typename Weight<Type>::Block* w, const block_q8_1* x0, const block_q8_1* x1,
+    int lane, int part, bool pair, const uint32_t* grid, float& a, float& b) {
+    using W = Weight<Type>;
+    constexpr int nb = fp32_k / W::k, lanes = 32;
+    // Q2_K's four logical waves must stay serial to fit the VGPR cap.
+#pragma unroll 1
+    for (int wave = 0; wave < W::waves; ++wave) {
+        float wa = 0, wb = 0;
+        const int start = (wave * lanes + lane) / W::lanes_per_block;
+        constexpr int stride = W::waves * lanes / W::lanes_per_block;
+        for (int k = start; k < nb; k += stride) {
+            const auto weight = W::load(w[k], part, grid);
+            wa += weight.apply(x0 + k * (W::k / 32), part);
+            if (pair) wb += weight.apply(x1 + k * (W::k / 32), part);
+        }
+        if (wave == 0) { a = wa; b = wb; }
+        else { a += wa; b += wb; }
+    }
+}
+
+// An expert CTA owns whole 32-column Q8_1 blocks. Keep the tiled dot's
+// two-slot weight reuse and reduction tree; only scalar products enter LDS.
+template<int Type>
+__global__ void __launch_bounds__(512, 2) tiled_experts_gate_up_swiglu_quant(
+    MmvqIds ids, int width, block_q8_1* q, float limit, const float* gs, const float* us) {
+    using W = Weight<Type>;
+    constexpr int nb = 8, lanes = 32;
+    constexpr int grid_words = Type == 18 ? 256 : Type == 21 ? 512 : 1;
+    const auto* groups = static_cast<const Groups*>(ids.group_buf);
+    // For a singleton, each of the eight selected IDs is its own group.
+    const int g = int(blockIdx.y);
+    if (groups && g >= groups->count) return;
+    const int tid = int(threadIdx.x), lane = tid % lanes, part = lane % W::lanes_per_block;
+    const int base = int(blockIdx.x) * lanes, col = (tid / lanes) * 2;
+    __shared__ uint32_t grid[grid_words];
+    __shared__ float values[2][lanes];
+    if constexpr (Type == 18 || Type == 21) {
+        if (tid < grid_words) grid[tid] = Type == 18 ? iq3xxs_grid[tid] : iq3s_grid[tid];
+        __syncthreads();
+    }
+    const auto* x = static_cast<const block_q8_1*>(ids.x);
+    const int e = groups ? groups->expert[g] : ids.ids[g];
+    const int rows = groups ? groups->size[g] : 1;
+    const auto* w = reinterpret_cast<const typename W::Block*>(ids.table[e]);
+    const auto* slots = groups ? groups->slots + groups->start[g] : nullptr;
+    const float gate_scale = gs ? gs[e] : 1.0f, up_scale = us ? us[e] : 1.0f;
+    for (int row = 0; row < rows; row += 2) {
+        const bool pair = row + 1 < rows;
+        const int s0 = slots ? slots[row] : g, s1 = pair ? slots[row + 1] : s0;
+        const auto* x0 = x + (s0 / 8) * (fp32_k / lanes);
+        const auto* x1 = x + (s1 / 8) * (fp32_k / lanes);
+#pragma unroll 1
+        for (int proj = 0; proj < 2; ++proj) {
+#pragma unroll 1
+            for (int j = 0; j < 2; ++j) {
+                const auto* weights = w + (base + col + j + proj * width) * nb;
+                float a, b;
+                fused_expert_dot<Type>(weights, x0, x1, lane, part, pair, grid, a, b);
+                float result;
+                if (pair) {
+                    float ab[] = {a, b};
+                    result = ts::tsum<2>(ab, lane);
+                } else result = ts::tplain<16>(a);
+                if (lane == 0 || (pair && lane == 16)) {
+                    float& z = values[lane / 16][col + j];
+                    z = proj == 0 ? result * gate_scale : device::swiglu(z, result * up_scale, limit);
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < lanes) device::quantize(values[0][lane], lane, q + s0 * (width / lanes) + blockIdx.x);
+        if (pair && tid >= lanes && tid < 2 * lanes)
+            device::quantize(values[1][lane], lane, q + s1 * (width / lanes) + blockIdx.x);
+        if (row + 2 < rows) __syncthreads();
+    }
+}
+
+// One CTA owns an expert and one 32-column Q8_1 block. Each wave keeps
+// its two IQ K fragments in registers across every assignment of the expert.
+// Store raw dot results in LDS; doing SwiGLU in the final quantization wave
+// preserves the reference's contraction into the first Q8_1 sum step.
+template<int Type, int Threads>
+__global__ void __launch_bounds__(Threads, 1024 / Threads) tiled_experts_multi_gate_up_swiglu_quant(
+    MmvqIds ids, int width, block_q8_1* q, float limit, const float* gs, const float* us) {
+    using W = Weight<Type>;
+    constexpr int nb = fp32_k / W::k, lanes = 32;
+    constexpr int grid_words = Type == 18 ? 256 : Type == 21 ? 512 : 1;
+    const auto* groups = static_cast<const Groups*>(ids.group_buf);
+    const int g = int(blockIdx.y);
+    if (g >= groups->count) return;
+    const int tid = int(threadIdx.x), lane = tid % lanes, part = lane % W::lanes_per_block;
+    const int base = int(blockIdx.x) * lanes, col = tid / lanes;
+    __shared__ uint32_t grid[grid_words];
+    __shared__ float values[2][max_rows][lanes];
+    if constexpr (Type == 18 || Type == 21) {
+        for (int i = tid; i < grid_words; i += Threads) grid[i] = Type == 18 ? iq3xxs_grid[i] : iq3s_grid[i];
+        __syncthreads();
+    }
+    const auto* x = static_cast<const block_q8_1*>(ids.x);
+    const int e = groups->expert[g], rows = groups->size[g];
+    const auto* w = reinterpret_cast<const typename W::Block*>(ids.table[e]);
+    const auto* slots = groups->slots + groups->start[g];
+    const float gate_scale = gs ? gs[e] : 1.0f, up_scale = us ? us[e] : 1.0f;
+    constexpr int k_step = lanes / W::lanes_per_block, delta = k_step * (W::k / lanes);
+    const int k0 = lane / W::lanes_per_block;
+#pragma unroll 1
+    for (int proj = 0; proj < 2; ++proj) {
+#pragma unroll 1
+        for (int output = col; output < lanes; output += Threads / lanes) {
+            const auto* weights = w + (base + output + proj * width) * nb;
+            const auto first = W::load(weights[k0], part, grid);
+            const auto second = W::load(weights[k0 + k_step], part, grid);
+            for (int row = 0; row < rows; row += 2) {
+                const bool pair = row + 1 < rows;
+                const auto* x0 = x + (slots[row] / 8) * (fp32_k / lanes) + k0 * (W::k / lanes);
+                const auto* x1 = x + (slots[pair ? row + 1 : row] / 8) * (fp32_k / lanes) + k0 * (W::k / lanes);
+                const float a = second.template apply<true>(x0 + delta, part, first.template apply<true>(x0, part));
+                const float b = pair ? second.template apply<true>(x1 + delta, part,
+                                                                  first.template apply<true>(x1, part)) : 0.0f;
+                float result;
+                if (pair) {
+                    float ab[] = {a, b};
+                    result = ts::tsum<2>(ab, lane);
+                } else result = ts::tplain<16>(a);
+                if (lane == 0 || (pair && lane == 16))
+                    values[proj][row + lane / 16][output] = result;
+            }
+        }
+    }
+    __syncthreads();
+    for (int row = col; row < rows; row += Threads / lanes) {
+        const float v = device::swiglu(values[0][row][lane] * gate_scale, values[1][row][lane] * up_scale, limit);
+        device::quantize(v, lane, q + slots[row] * (width / lanes) + blockIdx.x);
+    }
+}
+
+// Mixed pairs read each packed projection with its own block type. For Q2_K,
+// keep the four original K-partition partials and their left-to-right fold.
+template<int Type, int Threads>
+__device__ __forceinline__ void hoisted_gate_projection(
+    const unsigned char* w, const block_q8_1* x, const unsigned char* slots, int rows, int tile,
+    uint32_t* grid, float (*values)[32]) {
+    using W = Weight<Type>;
+    constexpr int lanes = 32, nb = fp32_k / W::k, k_step = lanes / W::lanes_per_block;
+    const int tid = int(threadIdx.x), lane = tid % lanes, part = lane % W::lanes_per_block;
+    if constexpr (Type == 18 || Type == 21) {
+        constexpr int words = Type == 18 ? 256 : 512;
+        for (int i = tid; i < words; i += Threads) grid[i] = Type == 18 ? iq3xxs_grid[i] : iq3s_grid[i];
+        __syncthreads();
+    }
+    const int k0 = lane / W::lanes_per_block;
+    constexpr int delta = k_step * 8;
+    for (int col = tid / lanes; col < lanes; col += Threads / lanes) {
+        const auto* weights = reinterpret_cast<const typename W::Block*>(w) + (tile * lanes + col) * nb;
+        const auto first = W::load(weights[k0], part, grid);
+        const auto second = W::load(weights[k0 + k_step], part, grid);
+        if constexpr (Type == 10) {
+            const auto third = W::load(weights[k0 + 2 * k_step], part, grid);
+            const auto fourth = W::load(weights[k0 + 3 * k_step], part, grid);
+            for (int row = 0; row < rows; ++row) {
+                const auto* a = x + (slots[row] / 8) * (fp32_k / lanes) + k0 * 8;
+                float acc = first.template apply<true>(a, part) + second.template apply<true>(a + delta, part);
+                // Give each pair scheduling room without keeping four
+                // partitions' masks and FP partials live simultaneously.
+                int p = part;
+                asm volatile("" : "+v"(p), "+v"(acc));
+                acc += third.template apply<true>(a + 2 * delta, p);
+                acc += fourth.template apply<true>(a + 3 * delta, p);
+                const float v = ts::tplain<16>(acc);
+                if (lane == 0) values[row][col] = v;
+            }
+        } else {
+            for (int row = 0; row < rows; row += 2) {
+                const bool pair = row + 1 < rows;
+                const auto* a = x + (slots[row] / 8) * (fp32_k / lanes) + k0 * 8;
+                const float va = second.template apply<true>(a + delta, part, first.template apply<true>(a, part));
+                if (pair) {
+                    const auto* b = x + (slots[row + 1] / 8) * (fp32_k / lanes) + k0 * 8;
+                    float ab[] = {va, second.template apply<true>(b + delta, part, first.template apply<true>(b, part))};
+                    const float v = ts::tsum<2>(ab, lane);
+                    if (lane == 0 || lane == 16) values[row + lane / 16][col] = v;
+                } else {
+                    const float v = ts::tplain<16>(va);
+                    if (lane == 0) values[row][col] = v;
+                }
+            }
+        }
+    }
+}
+
+template<int Gate, int Up, int Threads>
+__global__ void __launch_bounds__(Threads, 1024 / Threads) hoisted_gate_up_q8(
+    MmvqIds ids, int width, size_t up_offset, block_q8_1* q, float limit, const float* gs, const float* us) {
+    constexpr int lanes = 32;
+    constexpr int grid_words = Gate == 21 || Up == 21 ? 512 : Gate == 18 || Up == 18 ? 256 : 1;
+    __shared__ uint32_t grid[grid_words];
+    __shared__ float values[2][max_rows][lanes];
+    const auto* groups = static_cast<const Groups*>(ids.group_buf);
+    const int g = int(blockIdx.y);
+    if (g >= groups->count) return;
+    const int e = groups->expert[g], rows = groups->size[g];
+    const auto* w = static_cast<const unsigned char*>(ids.table[e]);
+    const auto* x = static_cast<const block_q8_1*>(ids.x);
+    const auto* slots = groups->slots + groups->start[g];
+    if constexpr (Gate == 10 && Up == 10) {
+        using W = Weight<10>;
+        const int tid = int(threadIdx.x), lane = tid % lanes, part = lane % 16, k0 = lane / 16;
+        for (int col = tid / lanes; col < lanes; col += Threads / lanes) {
+            const int offset = (int(blockIdx.x) * lanes + col) * 8 + k0;
+            const auto* gw = reinterpret_cast<const W::Block*>(w) + offset;
+            const auto* uw = reinterpret_cast<const W::Block*>(w + up_offset) + offset;
+            W gate[4], up[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                gate[i] = W::load(gw[2 * i], part, grid);
+                up[i] = W::load(uw[2 * i], part, grid);
+            }
+            for (int row = 0; row < rows; ++row) {
+                const auto* a = x + (slots[row] / 8) * (fp32_k / lanes) + 8 * k0;
+                auto v = W::pair(gate[0], up[0], a, part);
+                int p = part;
+#pragma unroll
+                for (int i = 1; i < 4; ++i) {
+                    // Limit live masks and partials to one K partition.
+                    asm volatile("" : "+v"(p), "+v"(v.x), "+v"(v.y));
+                    const auto next = W::pair(gate[i], up[i], a + 16 * i, p);
+                    v.x += next.x;
+                    v.y += next.y;
+                }
+                float pair[] = {v.x, v.y};
+                const float sum = ts::tsum<2>(pair, lane);
+                if (lane == 0 || lane == 16) values[lane / 16][row][col] = sum;
+            }
+        }
+    } else {
+        hoisted_gate_projection<Gate, Threads>(w, x, slots, rows, int(blockIdx.x), grid, values[0]);
+        if constexpr ((Gate == 18 || Gate == 21) && (Up == 18 || Up == 21)) __syncthreads();
+        hoisted_gate_projection<Up, Threads>(w + up_offset, x, slots, rows, int(blockIdx.x), grid, values[1]);
+    }
+    __syncthreads();
+    const float gate_scale = gs ? gs[e] : 1.0f, up_scale = us ? us[e] : 1.0f;
+    const int tid = int(threadIdx.x), lane = tid % lanes;
+    for (int row = tid / lanes; row < rows; row += Threads / lanes) {
+        const float v = device::swiglu(values[0][row][lane] * gate_scale, values[1][row][lane] * up_scale, limit);
+        device::quantize(v, lane, q + slots[row] * (width / lanes) + blockIdx.x);
+    }
+}
+
+// Four K partitions per column reproduce batched_q8's cross-wave sum.
+// A CTA processes one full block of gate/up columns, joining only at the
+// Q8_1 epilogue. The scalar FP32 gate has an independent CTA in the grid.
+constexpr int shared_width = 512, shared_threads = 512;
+template<int R, int Threads = shared_threads, bool Whole = false>
+__global__ void __launch_bounds__(Threads) shared_gate_up_swiglu_quant(
+    const block_q8_0* gate, const block_q8_0* up, const block_q8_1* xq, block_q8_1* q,
+    float limit, const float* gate_weights, const float* x, float* sigmoid_gate, int rows) {
+    constexpr int lanes = 32, nb = fp32_k / lanes, P = ts::pow2_ceil(R);
+    constexpr int wave_cols = Threads / lanes;
+    const int first = Whole ? 0 : int(blockIdx.y) * R, count = Whole ? R : min(rows - first, R);
+    __shared__ float partial[16][P];
+    if (blockIdx.x == shared_width / lanes) {
+        device::fp32_column<P, true, R, Threads>(gate_weights, x + first * fp32_k, sigmoid_gate + first, 1, count, partial);
+        return;
+    }
+    const int tid = int(threadIdx.x), lane = tid % lanes, part = lane % 4, k0 = lane / 4;
+    const int col = tid / lanes, base = int(blockIdx.x) * lanes;
+    __shared__ float values[R][lanes];
+#pragma unroll 1
+    for (int slice = 0; slice < lanes / wave_cols; ++slice) {
+        const int output = col + slice * wave_cols;
+#pragma clang loop unroll_count(Whole && R == 4 ? 2 : 1)
+        for (int proj = 0; proj < 2; ++proj) {
+            const auto* w = (proj == 0 ? gate : up) + (base + output) * nb + k0;
+            Weight<8> ws[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) ws[j] = Weight<8>::load(w[j * 8], part, nullptr);
+            float sums[P] = {};
+#pragma clang loop unroll_count(Whole && R == 4 ? 1 : 2)
+            for (int r = 0; r < R; ++r) {
+                if (r >= count) break;
+                const auto* z = xq + (first + r) * nb + k0;
+                float v[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    v[j] = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const auto& b = z[j * 8 + i * 32];
+                        v[j] += ws[j + i * 4].apply(word4(b.qs, 2 * part), word4(b.qs, 2 * part + 1), __low2float(b.ds));
+                    }
+                }
+                sums[r] = ((v[0] + v[1]) + v[2]) + v[3];
+            }
+            const float dot = ts::tsum<P>(sums, lane);
+            const int r = ts::tsum_token<P>(lane);
+            if (r < count && lane == ts::tsum_lane<P>(r)) {
+                if (proj == 0) values[r][output] = dot;
+                else values[r][output] = device::swiglu(values[r][output], dot, limit);
+            }
+        }
+    }
+    __syncthreads();
+    if (col < count) device::quantize(values[col][lane], lane, q + (first + col) * (shared_width / lanes) + blockIdx.x);
+}
+#endif
+
 // K=512 only uses logical waves 0 and 1. Compute their partials in
 // one hardware wave and keep the reduction independent of the row count.
 template<int R, bool Gated = false>
@@ -554,14 +1020,53 @@ void launch_dense(Matrix a, Matrix b, const block_q8_1* x, int nb, hipStream_t s
         }
         if constexpr (R >= 8) {
             if (a.n == 248320 && b.n == 0) {
-                batched_q8<R, 4, 64, true><<<a.n / 4, 128, 0, s>>>(a, b, x, nb);
+#if defined(__HIP_PLATFORM_AMD__)
+                if constexpr (R == 13 || R == 14)
+                    batched_q8<R, 4, 64, true, 0, true><<<a.n / 4, 128, 0, s>>>(a, b, x, nb);
+                else
+#endif
+                    batched_q8<R, 4, 64, true><<<a.n / 4, 128, 0, s>>>(a, b, x, nb);
                 return;
             }
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        if constexpr (R <= 4) {
+            if (a.n == 512 && b.n == 512) {
+                const unsigned small = (a.n + b.n) / 4;
+                batched_q8<R, 4, 64><<<small, 128, 0, s>>>(a, b, x, nb);
+                return;
+            }
+        }
+#endif
         constexpr int tile = R >= 8 ? 4 : 2;
         const unsigned large = (a.n + tile - 1) / tile + (b.n + tile - 1) / tile;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (a.n == 8192 && b.n == 4096) {
+            // Wider LDS transfers are not faster for every row count;
+            // R=14 also exceeds the register budget with packed columns.
+            if constexpr (R == 9 || R == 12 || R == 13 || R >= 15) {
+                constexpr int ch = R <= 12 ? 4 : 0;
+                batched_q8<R, tile, 64, false, ch, true><<<large, 128, 0, s>>>(a, b, x, nb);
+                return;
+            } else if constexpr (R == 10 || R == 11) {
+                batched_q8<R, tile, 64, false, 4><<<large, 128, 0, s>>>(a, b, x, nb);
+                return;
+            }
+        }
+#endif
         batched_q8<R, tile, 64><<<large, 128, 0, s>>>(a, b, x, nb);
     } else {
+#if defined(__HIP_PLATFORM_AMD__)
+        if constexpr (R >= 8) {
+            if (nb == 128 && a.n == 2048 && b.n == 0) {
+                if constexpr (R >= 13 || R == 9)
+                    batched_q8<R, 3, 128><<<(a.n + 2) / 3, 128, 0, s>>>(a, b, x, nb);
+                else
+                    batched_q8<R, 3><<<(a.n + 2) / 3, 128, 0, s>>>(a, b, x, nb);
+                return;
+            }
+        }
+#endif
         batched_q8<R, N><<<grid, 128, 0, s>>>(a, b, x, nb);
     }
 }
@@ -573,9 +1078,9 @@ void group(const int32_t* ids, int count, void* scratch, void* stream) {
     check_launch("group assignments");
 }
 
-bool routed_supported(int type, int k) {
-    // On cold VRAM the short native Q2_K and both Q5_K / routed Q8_0
-    // shapes did not beat stock. Do not incur grouping for these calls.
+bool routed_supported(int type, int k, [[maybe_unused]] int n, [[maybe_unused]] int every,
+                      [[maybe_unused]] int count) {
+    // Q5_K and routed Q8_0 do not beat stock on cold VRAM.
     switch (type) {
 #if defined(__CUDACC__) && !defined(__HIPCC__)
     case 20: return k % 32 == 0;
@@ -583,13 +1088,18 @@ bool routed_supported(int type, int k) {
     case 16: case 19: case 29: return k % 256 == 0;
 #endif
     case 17: case 18: case 21: case 22: return true;
-    case 10: return k > 512;
+    case 10:
+#if defined(__HIP_PLATFORM_AMD__)
+        return k > 512 || (k == 512 && n == 2048 && every == 1 && count > 8);
+#else
+        return k > 512;
+#endif
     default: return false;
     }
 }
 
 bool routed(int type, const MmvqIds& ids, int count, int k, int n, void* stream) {
-    if (!routed_supported(type, k)) return false;
+    if (!routed_supported(type, k, n, ids.x_every, count)) return false;
     switch (type) {
 #define HERD_ROUTED(T) case T: launch_experts<T>(ids, count, k, n, static_cast<hipStream_t>(stream)); break
 #if defined(__CUDACC__) && !defined(__HIPCC__)
@@ -645,6 +1155,102 @@ void dense(const void* w, const void* x, float* y, int k, int n, int rows, void*
     }
     check_launch("batched Q8_0");
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+bool routed_gate_up_supported(int type, int k, int width, int count) {
+    if (k != fp32_k || width != 512 || count < 8 || count > max_assignments || count % 8) return false;
+    if (type == 10) return count == 8 || count == 56 || (count >= 72 && count <= 88);
+    return type == 17 || type == 18 || type == 21 || type == 22;
+}
+
+bool mixed_gate_up_supported(int gate, int up, int k, int width, int count) {
+    return count > 8 && routed_gate_up_supported(gate, k, width, count) &&
+        ((up == 10 && (gate == 22 || (gate == 18 && count > 16))) || (up == 18 && gate == 21));
+}
+
+void mixed_gate_up_q8(int gate, int up, const MmvqIds& ids, int count, int width, size_t up_offset, void* q,
+                      float limit, const float* gs, const float* us, void* stream) {
+    const auto s = static_cast<hipStream_t>(stream);
+    const dim3 grid(width / 32, count);
+    auto* out = static_cast<block_q8_1*>(q);
+    auto launch = [&](auto g, auto u) {
+        if (count > 64)
+            hoisted_gate_up_q8<decltype(g)::value, decltype(u)::value, 512><<<grid, 512, 0, s>>>(
+                ids, width, up_offset, out, limit, gs, us);
+        else
+            hoisted_gate_up_q8<decltype(g)::value, decltype(u)::value, 256><<<grid, 256, 0, s>>>(
+                ids, width, up_offset, out, limit, gs, us);
+    };
+    if (gate == 18 && up == 10) launch(std::integral_constant<int, 18>{}, std::integral_constant<int, 10>{});
+    else if (gate == 22 && up == 10) launch(std::integral_constant<int, 22>{}, std::integral_constant<int, 10>{});
+    else if (gate == 21 && up == 18) launch(std::integral_constant<int, 21>{}, std::integral_constant<int, 18>{});
+    else std::abort();
+    check_launch("grouped mixed gate/up SwiGLU Q8_1");
+}
+
+void routed_gate_up_q8(int type, const MmvqIds& ids, int count, int width, void* q, float limit,
+                       const float* gs, const float* us, void* stream) {
+    auto s = static_cast<hipStream_t>(stream);
+    const dim3 grid(width / 32, count);
+    auto* out = static_cast<block_q8_1*>(q);
+    if (type == 10 && count > 8) {
+        const size_t up_offset = size_t(width) * (fp32_k / 256) * sizeof(block_q2_K);
+        if (count > 64)
+            hoisted_gate_up_q8<10, 10, 512><<<grid, 512, 0, s>>>(ids, width, up_offset, out, limit, gs, us);
+        else
+            hoisted_gate_up_q8<10, 10, 256><<<grid, 256, 0, s>>>(ids, width, up_offset, out, limit, gs, us);
+        check_launch("grouped Q2_K gate/up SwiGLU Q8_1");
+        return;
+    }
+    switch (type) {
+#define HERD_FUSED_EXPERT(T) case T: \
+    if constexpr (T != 10) { \
+        if (count > 64) { \
+            tiled_experts_multi_gate_up_swiglu_quant<T, 512><<<grid, 512, 0, s>>>(ids, width, out, limit, gs, us); \
+            break; \
+        } \
+        if (count > 16) { \
+            tiled_experts_multi_gate_up_swiglu_quant<T, 256><<<grid, 256, 0, s>>>(ids, width, out, limit, gs, us); \
+            break; \
+        } \
+    } \
+    tiled_experts_gate_up_swiglu_quant<T><<<grid, 512, 0, s>>>(ids, width, out, limit, gs, us); break
+    HERD_FUSED_EXPERT(10);
+    HERD_FUSED_EXPERT(17);
+    HERD_FUSED_EXPERT(18);
+    HERD_FUSED_EXPERT(21);
+    HERD_FUSED_EXPERT(22);
+#undef HERD_FUSED_EXPERT
+    default: std::abort();
+    }
+    check_launch("grouped routed gate/up SwiGLU Q8_1");
+}
+
+void shared_gate_up_q8(const void* gate, const void* up, const void* xq, void* q, int rows,
+                       float limit, void* stream, const float* gate_weights, const float* x, float* sigmoid_gate) {
+    const auto* g = static_cast<const block_q8_0*>(gate);
+    const auto* u = static_cast<const block_q8_0*>(up);
+    const auto* in = static_cast<const block_q8_1*>(xq);
+    auto* out = static_cast<block_q8_1*>(q);
+    auto s = static_cast<hipStream_t>(stream);
+    constexpr int tiles = shared_width / 32 + 1;
+    // A wide CTA processes all 32 columns together. Chunking the sequence
+    // rows gives enough resident CTAs without widening each dot's state.
+    switch (rows) {
+#define HERD_SHARED_FULL(R) case R: shared_gate_up_swiglu_quant<R, 512, true><<<tiles, 512, 0, s>>>(g, u, in, out, limit, gate_weights, x, sigmoid_gate, rows); break
+#define HERD_SHARED_CHUNK(R, N) case R: shared_gate_up_swiglu_quant<N, 1024><<<dim3(tiles, (R + N - 1) / N), 1024, 0, s>>>(g, u, in, out, limit, gate_weights, x, sigmoid_gate, rows); break
+    HERD_SHARED_FULL(1); HERD_SHARED_FULL(2); HERD_SHARED_FULL(3); HERD_SHARED_FULL(4);
+    HERD_SHARED_FULL(7); HERD_SHARED_FULL(8);
+    HERD_SHARED_CHUNK(5, 4); HERD_SHARED_CHUNK(6, 4); HERD_SHARED_CHUNK(9, 3);
+    HERD_SHARED_CHUNK(10, 4); HERD_SHARED_CHUNK(11, 4); HERD_SHARED_CHUNK(12, 4);
+    HERD_SHARED_CHUNK(13, 8); HERD_SHARED_CHUNK(14, 8); HERD_SHARED_CHUNK(15, 3); HERD_SHARED_CHUNK(16, 7);
+#undef HERD_SHARED_CHUNK
+#undef HERD_SHARED_FULL
+    default: std::abort();
+    }
+    check_launch("shared gate/up SwiGLU Q8_1");
+}
+#endif
 
 void gated_down(const void* w, const void* x, float* y, int n, int rows, const float* gate, void* stream) {
     const Matrix a{static_cast<const block_q8_0*>(w), y, n};

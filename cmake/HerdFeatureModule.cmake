@@ -480,6 +480,9 @@ function(herd_apply_upstream_hook_flags)
         # properties belong to the target's directory, not the source's path.
         if(_rel MATCHES "^src/poly/")
             set(_dir "${HAF_UPSTREAM_DIR}")
+        elseif(_rel STREQUAL "src/kernels/cuda/iq_kernels.cu")
+            # strata_kernels owns the routed launcher in strata_gpu_engine.cmake.
+            get_target_property(_dir strata_kernels SOURCE_DIR)
         endif()
         string(MAKE_C_IDENTIFIER "${_dir}" _key)
         if(NOT _key IN_LIST _dir_keys)

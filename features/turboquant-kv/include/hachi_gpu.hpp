@@ -2,6 +2,7 @@
 
 #include "attention_gpu.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -285,13 +286,33 @@ struct SealSlot {
     int64_t end;
 };
 
-// Analyze the next slot while retiring the preceding slot's backing. Scratch
-// (when suitable) is borrowed only until return and must not alias KV or observations.
+// Owner-stream exclusive. The feature keeps one set per engine; callers
+// without an engine can let seal_cohort create a set for the call.
+class SealProjectionStreams {
+public:
+    static constexpr unsigned lanes = 4;
+    SealProjectionStreams() = default;
+    ~SealProjectionStreams();
+    SealProjectionStreams(const SealProjectionStreams&) = delete;
+    SealProjectionStreams& operator=(const SealProjectionStreams&) = delete;
+
+    void reserve(unsigned count);
+    void* stream(unsigned lane) const { return streams_[lane - 1]; }
+    void join(void* owner, unsigned pending);
+
+private:
+    std::array<void*, lanes - 1> streams_{};
+    std::array<void*, lanes - 1> done_{};
+};
+
+// Finish reading each slot's dense backing before retire can unmap it. Scratch
+// is borrowed only until return and must not alias KV or observations.
 using SealRetire = void (*)(void*, size_t slot, size_t slab_bytes);
 void seal_cohort(const SealSlot* slots, size_t count, int dim, int kv_heads,
                  turbo3::KvCodec codec, const Config& cfg, void* stream, int heads,
                  float scale, SealRetire retire, void* context,
-                 float* scratch = nullptr, size_t scratch_floats = 0);
+                 float* scratch = nullptr, size_t scratch_floats = 0,
+                 SealProjectionStreams* projection = nullptr);
 
 // Single-slot entry used by VMM quality and lifetime tests.
 size_t seal_slot(SealInput* inputs, size_t count, int dim, int kv_heads, int64_t end,

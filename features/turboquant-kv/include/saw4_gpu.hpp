@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace strata::poly { struct RopeYarn; }
+
 namespace herd::saw4 {
 
 // Herd-SAW-S4/v2 (H128 Rademacher WHT + G128 + MSE clipping, 528 B/layer/token @ kv_heads == 2):
@@ -90,6 +92,24 @@ void store_rows_device(const float* input, const RowCaches* caches, int width,
 // e.g. n_head * 256). Because T_fwd is orthogonal (T_fwd^T * T_fwd = I),
 // (T_fwd q) . (T_fwd k) == q . k.
 void rotate_query_h128(float* x, int width, int rows, void* stream);
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Engine::run_direct sets both flags; step_replay's fallback sets neither.
+inline const strata::poly::RopeYarn* capture_yarn(const strata::poly::RopeYarn* planned,
+                                                 bool recording, bool direct) {
+    return recording && !direct ? planned : nullptr;
+}
+
+// Capture-only text YaRN + SAW, for 256-dim heads, in the device-plan path.
+// at[2*r+1] is the RoPE turn. Q input includes an untouched sigmoid gate.
+void rotate_query_yarn_h128(const float* input, const float* norm, float* output,
+                            int heads, int n_rot, float theta_scale, float eps, int rows,
+                            const long long* at, const strata::poly::RopeYarn& yarn, void* stream);
+// Encodes post-RoPE K and unrotated V with the same device row indices (at[2*r])
+// and independent device plans, replacing two otherwise identical SAW4 store launches.
+void store_kv_rows_device(const float* k, const float* v, const RowCaches* kc, const RowCaches* vc,
+                          int width, int rows, const long long* at, void* stream);
+#endif
 
 // Reference dequantization for K/V planes: decodes rows physical rows starting at first,
 // applying inverse 128-pt Rademacher WHT (T_inv = T_fwd^T = (1/sqrt(128)) * D_s1 * H_128 * D_s2)

@@ -1,6 +1,9 @@
 #include "saw4_gpu.hpp"
 
 #include <herd_gpu/runtime.hpp>
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../../yarn-rope/include/yarn_rows_device.cuh"
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -245,27 +248,77 @@ __global__ void encode_kernel(const float* input, uint8_t* codes, uint16_t* scal
 __device__ const RowCaches& row_caches(const RowCaches& caches) { return caches; }
 __device__ const RowCaches& row_caches(const RowCaches* caches) { return *caches; }
 
-template<class Caches>
-__global__ void encode_rows_kernel(const float* input, Caches source, int width,
-                                   int rows, const long long* at) {
-    const auto& caches = row_caches(source);
-    const int lane = threadIdx.x;
-    const int groups = width / kSawGroupDim;
-    const int64_t item = blockIdx.x;
-    const int64_t row = item / groups;
-    if (row >= rows) return;
-    const int group = static_cast<int>(item % groups);
+__device__ __forceinline__ void encode_row_half(const float* input, const RowCaches& caches,
+                                                int width, int groups, int64_t row, int group,
+                                                const long long* at) {
     const int64_t target = static_cast<int64_t>(at[2 * row]);
     if (target < 0) HERD_GPU_TRAP();
     const int64_t group_slot = target * groups + group;
     encode_half(input + row * width + group * kSawGroupDim,
                 static_cast<uint8_t*>(caches.codes[row]) + group_slot * kCodesBytesPerGroup,
-                caches.scales[row] + group_slot,
-                lane);
+                caches.scales[row] + group_slot, threadIdx.x);
 }
 
-// Forward 128-pt Rademacher WHT (T_fwd = (1/sqrt(128)) * D_s2 * H_128 * D_s1),
-// bit-identical to turbo4.hip's analysis() kernel.
+template<class Caches>
+__global__ void encode_rows_kernel(const float* input, Caches source, int width,
+                                   int rows, const long long* at) {
+    const int groups = width / kSawGroupDim;
+    const int64_t item = blockIdx.x;
+    const int64_t row = item / groups;
+    if (row >= rows) return;
+    encode_row_half(input, row_caches(source), width, groups, row, static_cast<int>(item % groups), at);
+}
+
+__device__ __forceinline__ float forward_h128(float raw, int lane) {
+    __shared__ float v[kSawGroupDim];
+    v[lane] = raw * static_cast<float>(kSign1[lane]);
+    __syncthreads();
+    hadamard128(v, lane);
+    return v[lane] * (kInvSqrt128 * static_cast<float>(kSign2[lane]));
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Use one CTA per SAW half-head, retaining the original codec's parallelism.
+// Each CTA still norms the *entire* head, as eight separate 32-lane partials
+// in the same order as the standalone 256-thread YaRN kernel.
+__global__ void yarn_q_h128(const float* __restrict__ input, const float* __restrict__ norm,
+                            float* __restrict__ output, int n_rot, float theta_scale, float eps,
+                              const long long* __restrict__ at, strata::poly::RopeYarn yarn) {
+    const int lane = threadIdx.x;
+    const int row = blockIdx.y;
+    const int heads = gridDim.x / kSawScalesPerHead;
+    const int group = blockIdx.x;
+    const int head = row * heads + group / kSawScalesPerHead;
+    const float* x = input + head * (2 * kHeadDim);
+    __shared__ float part[kHeadDim / 32];
+    const float a = x[lane], b = x[lane + kSawGroupDim];
+    float ss0, ss1;
+    {
+#pragma clang fp contract(off)
+        ss0 = yarn::detail::sum_squares_32(a * a);
+        ss1 = yarn::detail::sum_squares_32(b * b);
+    }
+    if ((lane & 31) == 0) {
+        part[lane / 32] = ss0;
+        part[(lane + kSawGroupDim) / 32] = ss1;
+    }
+    __syncthreads();
+    const float scale = yarn::detail::rms_scale(part, kHeadDim / 32, kHeadDim, eps);
+    const int i = group % kSawScalesPerHead * kSawGroupDim + lane;
+    const float raw = yarn::detail::rotate_component(x, norm, i, n_rot, theta_scale,
+                                                     float(at[2 * row + 1]), scale, yarn);
+    output[head * kHeadDim + i] = forward_h128(raw, lane);
+}
+
+__global__ void encode_kv_rows(const float* k, const float* v, const RowCaches* kc, const RowCaches* vc,
+                               int width, const long long* at) {
+    const bool value = blockIdx.z != 0;
+    encode_row_half(value ? v : k, *(value ? vc : kc), width, width / kSawGroupDim,
+                    blockIdx.y, blockIdx.x, at);
+}
+#endif
+
+// Forward 128-pt Rademacher WHT, bit-identical to turbo4.hip's analysis() kernel.
 __global__ void rotate_h128_kernel(float* x, int width, int rows) {
     const int lane = threadIdx.x;
     const int groups = width / kSawGroupDim;
@@ -274,11 +327,7 @@ __global__ void rotate_h128_kernel(float* x, int width, int rows) {
     if (row >= rows) return;
     const int group = static_cast<int>(item % groups);
     float* p = x + row * width + group * kSawGroupDim;
-    __shared__ float v[kSawGroupDim];
-    v[lane] = p[lane] * static_cast<float>(kSign1[lane]);
-    __syncthreads();
-    hadamard128(v, lane);
-    p[lane] = v[lane] * (kInvSqrt128 * static_cast<float>(kSign2[lane]));
+    p[lane] = forward_h128(p[lane], lane);
 }
 
 template <bool INVERSE_WHT>
@@ -463,6 +512,34 @@ void rotate_query_h128(float* x, int width, int rows, void* stream) {
                        reinterpret_cast<hipStream_t>(stream), x, width, rows);
     check_launch();
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+void rotate_query_yarn_h128(const float* input, const float* norm, float* output,
+                            int heads, int n_rot, float theta_scale, float eps, int rows,
+                            const long long* at, const strata::poly::RopeYarn& yarn, void* stream) {
+    hipLaunchKernelGGL(yarn_q_h128, dim3(heads * kSawScalesPerHead, rows), dim3(kSawGroupDim),
+                       0, reinterpret_cast<hipStream_t>(stream), input, norm, output,
+                       n_rot, theta_scale, eps, at, yarn);
+    check_launch();
+}
+
+void store_kv_rows_device(const float* k, const float* v, const RowCaches* kc, const RowCaches* vc,
+                          int width, int rows, const long long* at, void* stream) {
+    hipLaunchKernelGGL(encode_kv_rows, dim3(width / kSawGroupDim, rows, 2), dim3(kSawGroupDim),
+                       0, reinterpret_cast<hipStream_t>(stream), k, v, kc, vc, width, at);
+    check_launch();
+}
+#if defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
+void test_rotate_rows(const float* input, int stride, const float* norm, float* output,
+                      int heads, int n_rot, float theta_scale, float eps, int rows,
+                      const long long* at, const strata::poly::RopeYarn& yarn, void* stream) {
+    hipLaunchKernelGGL(yarn::detail::batched_rope, dim3(heads, 1, rows), dim3(kHeadDim),
+                       0, reinterpret_cast<hipStream_t>(stream), input, stride, norm, output,
+                       kHeadDim, heads, n_rot, theta_scale, eps, at + 1, yarn);
+    check_launch();
+}
+#endif
+#endif
 
 void gather_key(const void* codes, const uint16_t* scales, float* output, int width,
                 int64_t first, int rows, void* stream, bool inverse_wht) {

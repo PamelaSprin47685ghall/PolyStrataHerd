@@ -15,6 +15,8 @@ extern "C" void herd_ds_transpose_k(const void*, float*, int, int, int, void*);
 
 extern "C" void herd_ds_markov_input(const float*, const void*, const int32_t*, float*, int, void*);
 
+int herd_dspark_register_partial();
+
 namespace {
 using namespace strata;
 using namespace strata::poly;
@@ -30,6 +32,7 @@ void markov(const float* state, const uint16_t* w1, const int32_t* prev, float* 
 }
 
 void load(Inkling2* e) {
+    if (e->ds2_ || e->ds_new_dspark_) return original_load(e);
     const Shards& f = *e->ds_file_;
     bool compact = false;
     f.each([&](const TensorInfo& t) { compact |= t.type == 12 || t.type == 14; });
@@ -56,7 +59,7 @@ void load(Inkling2* e) {
         find(n, t->type, in, out);
         return Dev{upload(t), t->type, int(in), int(out)};
     };
-    const uint64_t E = e->n_embd_, hq = uint64_t(e->n_head_) * e->head_dim_, kv = uint64_t(e->n_kv_) * e->head_dim_;
+    const uint64_t E = e->n_embd_, hq = uint64_t(e->ds_heads_) * e->head_dim_, kv = uint64_t(e->n_kv_) * e->head_dim_;
     const uint64_t ff = e->ds_ff_, R = e->ds_rank_, V = e->n_vocab_;
     const size_t cell = kv * sizeof(uint16_t);
     for (size_t l = 0; l < e->ds_.size(); ++l) {
@@ -70,9 +73,9 @@ void load(Inkling2* e) {
         L.attn_norm = f32(b + "attn_norm.weight", E); L.ffn_norm = f32(b + "ffn_norm.weight", E);
         L.dflare = f32(b + "dflare_norm.weight", E); L.q_norm = f32(b + "attn_q_norm.weight", e->head_dim_);
         L.k_norm = f32(b + "attn_k_norm.weight", e->head_dim_); L.k_ctx_norm = f32(b + "attn_k_ctx_norm.weight", e->head_dim_);
-        L.cap = L.swa ? int64_t(e->ds_window_) + 64 : e->opt_.max_context + 64;
-        L.keys = static_cast<uint16_t*>(e->dmalloc(size_t(L.cap) * cell, "the drafter's caches"));
-        L.vals = static_cast<uint16_t*>(e->dmalloc(size_t(L.cap) * cell, "the drafter's caches"));
+        L.cap = L.swa ? int64_t(e->ds_window_) + 64 : L.keys ? int64_t(e->opt_.max_context) : int64_t(e->opt_.max_context) + 64;
+        if (!L.keys) L.keys = static_cast<uint16_t*>(e->dmalloc(size_t(L.cap) * cell, "the drafter's caches"));
+        if (!L.vals) L.vals = static_cast<uint16_t*>(e->dmalloc(size_t(L.cap) * cell, "the drafter's caches"));
         if (L.swa) {
             L.tags = static_cast<long long*>(e->dmalloc(size_t(L.cap) * sizeof(long long), "the drafter's caches"));
             ck(cudaMemset(L.tags, 0xff, size_t(L.cap) * sizeof(long long)), "the drafter's caches");
@@ -188,7 +191,7 @@ int register_seams() {
     if (!target) { std::fprintf(stderr, "[herd] dspark-q4km: missing %s\n", markov_symbol); std::abort(); }
     (void)herd::add_for("dspark-q4km", "dspark-q4km.markov", target, herd::raw(&markov),
                         reinterpret_cast<void**>(&original_markov), nullptr);
-    return 1;
+    return herd_dspark_register_partial();
 }
 }
 HERD_MODULE(dspark_q4km, "dspark-q4km", "Compact K-quantized DSpark weights", nullptr, false, nullptr, register_seams, nullptr)

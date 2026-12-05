@@ -228,5 +228,9 @@ int register_seams() {
 
 }  // namespace
 
+const strata::poly::RopeYarn* herd::yarn::active_rows_config() {
+    return g_enabled ? &g_yarn : nullptr;
+}
+
 HERD_MODULE(yarn_rope, "yarn-rope", "YaRN rope scaling for Qwen35 beyond the trained context",
             nullptr, false, preflight, register_seams, nullptr)

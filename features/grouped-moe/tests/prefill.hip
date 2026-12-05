@@ -159,7 +159,8 @@ template<class W> void run(int type, int n, int k, int seats, int matrices, bool
     const double rel = std::sqrt(error / norm);
     std::printf("prefill type=%d K=%d N=%d mats=%d tile-max=%d rel-L2=%.9g bitwise=%s\n", type, k, n, matrices,
                 largest, rel, std::memcmp(eager.data(), stock.data(), elems * sizeof(float)) == 0 ? "yes" : "no");
-    need(rel <= 1e-4);
+    if (type == 17 || type == 22) need(std::memcmp(eager.data(), stock.data(), elems * sizeof(float)) == 0);
+    else need(rel <= 1e-4);
     Graph check(stream, 1, [&] { product(true); });
     clear(); ck(hipGraphLaunch(check.exec, stream));
     need(get() == eager);
@@ -197,7 +198,28 @@ int main(int argc, char** argv) {
     if (std::strncmp(prop.gcnArchName, "gfx1030", 7) != 0) return 77;
     hipStream_t s;
     ck(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
-    if (bench) {
+    const bool iq3s = argc == 2 && std::strcmp(argv[1], "--bench-iq3s") == 0;
+    const bool narrow = argc == 2 && std::strcmp(argv[1], "--bench-iq3-narrow") == 0;
+    if (argc == 2 && std::strcmp(argv[1], "--bench-iq-mid") == 0) {
+        for (const int rows : {31, 57, 121}) {
+            run<block_iq2_xs>(17, 1024, 2048, rows, 256, false, true, s);
+            run<block_iq2_s>(22, 1024, 2048, rows, 256, false, true, s);
+        }
+        run<block_iq3_xxs>(18, 1024, 2048, 57, 256, false, true, s);
+        run<block_iq3_xxs>(18, 2048, 512, 57, 256, false, true, s);
+        run<block_iq3_s>(21, 1024, 2048, 57, 256, false, true, s);
+        run<block_iq3_s>(21, 2048, 512, 57, 256, false, true, s);
+    } else if (narrow) {
+        run<block_iq3_xxs>(18, 1024, 2048, 24, 256, false, true, s);
+        run<block_iq3_xxs>(18, 2048, 512, 24, 256, false, true, s);
+        run<block_iq3_s>(21, 1024, 2048, 24, 256, false, true, s);
+        run<block_iq3_s>(21, 2048, 512, 24, 256, false, true, s);
+    } else if (iq3s) {
+        run<block_iq3_s>(21, 1024, 2048, 121, 24, true, true, s);
+        run<block_iq3_s>(21, 2048, 512, 121, 24, true, true, s);
+        run<block_iq3_s>(21, 1024, 2048, 121, 256, false, true, s);
+        run<block_iq3_s>(21, 2048, 512, 121, 256, false, true, s);
+    } else if (bench) {
         for (const auto [n, k] : {std::pair{512, 2048}, {2048, 4096}, {4096, 2048}, {8192, 2048}})
             run<block_q8_0>(8, n, k, 1024, 1, false, true, s);
         run<block_iq3_xxs>(18, 1024, 2048, 121, 24, false, true, s);
@@ -206,9 +228,13 @@ int main(int argc, char** argv) {
         run<block_iq3_xxs>(18, 2048, 512, 121, 256, false, true, s);
     } else {
         run<block_q8_0>(8, 91, 1056, 137, 1, false, false, s);
+        run<block_iq2_xs>(17, 97, 2048, 57, 9, true, false, s);
+        run<block_iq2_s>(22, 97, 512, 31, 5, true, false, s);
         run<block_iq3_xxs>(18, 97, 2048, 107, 9, true, false, s);
         run<block_iq3_xxs>(18, 97, 512, 31, 5, true, false, s);
         run<block_iq3_xxs>(18, 1024, 2048, 121, 24, false, false, s);
+        run<block_iq3_s>(21, 1024, 2048, 121, 24, true, false, s);
+        run<block_iq3_s>(21, 2048, 512, 27, 24, true, false, s);
     }
     ck(hipStreamDestroy(s));
 }

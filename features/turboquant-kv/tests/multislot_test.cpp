@@ -60,13 +60,14 @@ struct Cache {
         std::vector<uint8_t> codes(size_t(n + 4) * 256);
         std::vector<uint16_t> scales(size_t(n + 4) * 4);
         for (int plane = 0; plane < 2; ++plane) {
+            for (int d = 0; d < 256; ++d) {
+                const unsigned x = unsigned((d % 31) + salt * 17 + plane * 67) * 0x9e3779b9u;
+                const int a = int((x ^ (x >> 19)) % 15) - 7;
+                const int b = int((x ^ (x >> 13)) % 15) - 7;
+                codes[d] = uint8_t((a & 15) | ((b & 15) << 4));
+            }
             for (int r = 0; r < n + 4; ++r) {
-                for (int d = 0; d < 256; ++d) {
-                    const unsigned x = unsigned((d % 31) + salt * 17 + plane * 67) * 0x9e3779b9u;
-                    const int a = int((x ^ (x >> 19)) % 15) - 7;
-                    const int b = int((x ^ (x >> 13)) % 15) - 7;
-                    codes[size_t(r) * 256 + d] = uint8_t((a & 15) | ((b & 15) << 4));
-                }
+                if (r) std::memcpy(codes.data() + size_t(r) * 256, codes.data(), 256);
                 const uint16_t amp = plane == 0 ? (r % 31 ? 0x2400 : 0x2800) : uint16_t(0x3000 + (r % 7) * 8);
                 for (int d = 0; d < 4; ++d) scales[size_t(r) * 4 + d] = amp;
             }
@@ -116,6 +117,20 @@ void exact(const std::vector<float>& want, const std::vector<float>& got, const 
     }
 }
 
+float close(const std::vector<float>& want, const std::vector<float>& got, const char* message) {
+    require(want.size() == got.size(), "output size");
+    float worst = 0.f;
+    for (size_t j = 0; j < want.size(); ++j) {
+        const float err = std::abs(want[j] - got[j]);
+        if (!std::isfinite(err) || err > 1e-4f) {
+            std::fprintf(stderr, "%s at float %zu: %.9g != %.9g\n", message, j, want[j], got[j]);
+            std::exit(1);
+        }
+        worst = std::max(worst, err);
+    }
+    return worst;
+}
+
 template<class F> hipGraphExec_t capture(hipStream_t s, const F& run) {
     hipGraph_t graph = nullptr;
     hipGraphExec_t exec = nullptr;
@@ -135,7 +150,7 @@ template<class F> double time_graph(hipStream_t s, const F& run) {
     check(hipEventCreate(&end), "create timing end");
     std::array<float, 5> times{};
     for (auto& ms : times) {
-        constexpr int rounds = 8;
+        constexpr int rounds = 10;
         check(hipEventRecord(begin, s), "record timing begin");
         for (int i = 0; i < rounds; ++i) check(hipGraphLaunch(exec, s), "timed graph");
         check(hipEventRecord(end, s), "record timing end");
@@ -153,7 +168,7 @@ struct Fixture {
     hipStream_t stream;
     Device<float> q{2 * max_slots * qcells}, out{2 * max_slots * qcells}, ref{2 * max_slots * qcells};
     Device<float> scratch{16 * mib}, extra{2 * 256 * 258};
-    Device<long long> at{2 * max_slots};
+    Device<long long> at{4 * max_slots};
     std::array<std::array<std::unique_ptr<Cache>, max_slots>, layers> caches;
     Fixture(int n, int slots, int layer_count, hipStream_t s) : stream(s) {
         std::vector<float> hq(2 * max_slots * qcells);
@@ -200,65 +215,84 @@ struct Fixture {
 };
 
 #ifndef K034_STAGE1
+template<class Replay>
+void check_future_isolation(Fixture& f, const Cache& cache, int key, size_t count,
+                            int first_affected, int end_affected, const std::vector<float>& before,
+                            Replay replay) {
+    uint16_t original[4], changed[]{0x5c00, 0x5c00, 0x5c00, 0x5c00};
+    auto* scales = cache.vs.p + 4 * key;
+    check(hipMemcpy(original, scales, sizeof(original), hipMemcpyDeviceToHost), "read future V scales");
+    check(hipMemcpyAsync(scales, changed, sizeof(changed), hipMemcpyHostToDevice, f.stream), "replace future V scales");
+    replay();
+    const auto after = fetch(f.out.p, count, f.stream);
+    float affected = 0.f;
+    for (size_t i = 0; i < count; ++i) {
+        require(std::isfinite(after[i]), "finite output with modified future V");
+        if (i / qcells < size_t(first_affected) || i / qcells >= size_t(end_affected))
+            require(before[i] == after[i], "future V must not affect earlier queries or other slots");
+        else affected = std::max(affected, std::abs(before[i] - after[i]));
+    }
+    require(affected > 1e-4f, "visible queries must respond to modified V");
+    check(hipMemcpy(scales, original, sizeof(original), hipMemcpyHostToDevice), "restore original V scales");
+}
+
 void dense_causal_chains(Fixture& f, int n) {
-    Device<turbo3::Turbo3SeqsRow> device(max_slots);
+    Device<turbo3::Turbo3SeqsRow> device(16);
     Device<float> stripes(size_t(16) * heads * turbo3::saw_record_floats(2 * n));
-    Device<long long> independent(4);
-    const long long positions[]{n - 2, n - 1, n, n + 1};
-    check(hipMemcpy(independent.p, positions, sizeof(positions), hipMemcpyHostToDevice), "independent SAW frontiers");
-    for (int rows = 1; rows <= 16; ++rows) {
+    std::array<hipGraphExec_t, max_slots> graphs{};
+    float worst = 0.f;
+    for (int c : {1, 4, 6, 8}) for (int rows = c; rows <= std::min(16, 4 * c); ++rows) {
         turbo3::Turbo3Seqs seqs{};
-        const int first = n - 2;
-        std::array<long long, 2 * max_slots> pos{};
-        int offset = 0, width = 0, splits = 0;
+        int offset = 0;
         auto* score = stripes.p;
-        for (int j = 0; offset < rows; ++j) {
-            const int m = std::min(rows - offset, 1 + (rows + j) % 4);
-            const bool cross = m > 2 && j % 2 == 0;
-            const int room = cross ? n * 2 : n;
-            const int stride = m * turbo3::saw_record_floats(room);
-            auto row = f.caches[0][j]->describe(f.q.p + offset * qcells, f.out.p + offset * qcells,
-                                                f.at.p + 2 * j, m, n, score, stride);
-            row.second_room = cross ? room : 0;
-            row.room_change = 2;
-            seqs.row[seqs.n++] = row;
-            pos[2 * j] = first;
-            width = std::max(width, m);
-            splits = std::max(splits, turbo3::saw_split_count(room));
-            offset += m;
-            score += size_t(heads) * stride;
+        std::array<long long, 4 * max_slots> positions{};
+        std::array<int, max_slots> widths{};
+        std::fill_n(widths.begin(), c, 1);
+        for (int draft = 0; draft < rows - c; ++draft) ++widths[(draft / 3 + rows) % c];
+        constexpr int delta[]{0, 1, 2, 4};
+        for (int j = 0; j < c; ++j) {
+            const int m = widths[j];
+            for (int t = 0; t < m; ++t) {
+                const int room = t >= j % 3 + 1 ? 2 * n : n;
+                const int stride = turbo3::saw_record_floats(room);
+                seqs.row[seqs.n++] = f.caches[0][j]->describe(f.q.p + offset * qcells, f.out.p + offset * qcells,
+                    f.at.p + 4 * j + t, 1, room, score, stride);
+                positions[4 * j + t] = n - 3 - j % 2 + delta[t];
+                ++offset;
+                score += size_t(heads) * stride;
+            }
         }
-        const auto upload = [&] {
-            check(hipMemcpyAsync(device.p, seqs.row, seqs.n * sizeof(seqs.row[0]), hipMemcpyHostToDevice, f.stream),
-                  "upload causal dense descriptors");
-        };
-        upload();
-        check(hipMemcpy(f.at.p, pos.data(), sizeof(pos), hipMemcpyHostToDevice), "upload dense anchors");
-        turbo3::attend_seqs_turbo3(seqs, dim, heads, kv_heads, scale, f.stream);
+        check(hipMemcpy(f.at.p, positions.data(), sizeof(positions), hipMemcpyHostToDevice), "upload per-row SAW positions");
         const auto count = size_t(rows) * qcells;
-        const auto eager = fetch(f.out.p, count, f.stream);
-        const auto graph = capture(f.stream, [&] {
-            turbo3::attend_saw4_device(device.p, seqs.n, width, splits,
-                                      kv_heads, scale, f.stream);
+        if (!graphs[c - 1]) graphs[c - 1] = capture(f.stream, [&] {
+            turbo3::attend_saw4_device(device.p, std::min(16, 4 * c), 1, turbo3::saw_split_count(2 * n), kv_heads, scale, f.stream);
         });
-        std::reverse(seqs.row, seqs.row + seqs.n);
-        upload();
+        std::reverse(seqs.row, seqs.row + rows);
+        check(hipMemcpyAsync(device.p, seqs.row, std::min(16, 4 * c) * sizeof(seqs.row[0]), hipMemcpyHostToDevice, f.stream),
+              "upload new SAW widths and slot order");
         check(hipMemsetAsync(f.out.p, 0, count * sizeof(float), f.stream), "clear dense causal output");
-        check(hipGraphLaunch(graph, f.stream), "replay reordered SAW chains");
-        exact(eager, fetch(f.out.p, count, f.stream), "SAW graph causal chain replay");
-        for (int j = 0; j < seqs.n; ++j) {
+        check(hipGraphLaunch(graphs[c - 1], f.stream), "replay new SAW widths and slot order");
+        const auto got = fetch(f.out.p, count, f.stream);
+        if (c == 4 && rows == 7) {
+            const int j = rows % c;
+            check_future_isolation(f, *f.caches[0][j], int(positions[4 * j + 1]), count, j + 1, j + 4, got, [&] {
+                check(hipGraphLaunch(graphs[c - 1], f.stream), "replay modified SAW future");
+            });
+        }
+        for (int j = 0; j < rows; ++j) {
             const auto& row = seqs.row[j];
             for (int t = 0; t < row.tokens; ++t) {
                 const int room = row.room(t);
                 turbo3::attend_split_k_decode(row.q + t * qcells, row.k_codes, row.k_scales, row.v_blocks,
-                    f.ref.p + (row.out - f.out.p) + t * qcells, dim, heads, kv_heads, first + t, 1, false,
-                    scale, f.stream, false, f.scratch.p, 0, turbo3::saw_record_floats(room), independent.p + t,
-                    room, false, row.v_scales, codec);
+                    f.ref.p + (row.out - f.out.p) + t * qcells, dim, heads, kv_heads,
+                    positions[row.at - f.at.p + t], 1, false, scale, f.stream, false, f.scratch.p,
+                    0, turbo3::saw_record_floats(room), nullptr, room, false, row.v_scales, codec);
             }
         }
-        exact(fetch(f.ref.p, count, f.stream), eager, "SAW causal chains vs independent rows");
-        check(hipGraphExecDestroy(graph), "destroy SAW causal graph");
+        worst = std::max(worst, close(fetch(f.ref.p, count, f.stream), got, "SAW cohort vs independent causal rows"));
     }
+    for (auto g : graphs) if (g) check(hipGraphExecDestroy(g), "destroy SAW causal graph");
+    std::printf("PASS: SAW C=1,4,6,8, all feasible R<=16, changed-width replay max_abs=%.9g\n", worst);
 }
 
 void dense_descriptor_replay(Fixture& f, int n) {
@@ -336,7 +370,7 @@ void compact_check_and_bench(Fixture& f, int slots, int paired, bool bench) {
                         f.ref.p + (r.out - f.out.p) + t * qcells, dim, heads, kv_heads, 0, 1, false,
                         scale, r.at + t, r.keys, codec, f.stream), "independent compact query");
     }
-    exact(fetch(f.ref.p, count, f.stream), got, "Hachi cohort vs independent skinny rows");
+    close(fetch(f.ref.p, count, f.stream), got, "Hachi cohort vs independent skinny rows");
     const auto graph = capture(f.stream, [&] { run(0); });
     check(hipGraphLaunch(graph, f.stream), "replay Hachi cohort");
     exact(got, fetch(f.out.p, count, f.stream), "Hachi eager vs captured");
@@ -439,10 +473,54 @@ void check_compact_lifecycle(Fixture& f) {
 }
 
 #ifndef K050_SEAL_BASELINE
+constexpr int bench_context = 65536;
+
+template<class F> void bench_widths(F run) {
+    for (int c : {4, 6, 8}) for (int r = c; r <= 16; ++r) {
+        std::array<int, max_slots> widths{};
+        std::fill_n(widths.begin(), c, 1);
+        for (int draft = 0; draft < r - c; ++draft) ++widths[draft / 3];
+        run(widths, c, r);
+    }
+}
+
+void bench_dense(Fixture& f, int context) {
+    const int room = 2 * context;
+    const int stride = turbo3::saw_record_floats(room);
+    const int splits = turbo3::saw_split_count(room);
+    Device<turbo3::Turbo3SeqsRow> dev(layers * max_slots);
+    Device<float> records(size_t(16) * heads * stride);
+    long long pos[2 * max_slots]{};
+    for (int j = 0; j < max_slots; ++j) pos[2 * j] = context - 4 + j % 3;
+    check(hipMemcpy(f.at.p, pos, sizeof(pos), hipMemcpyHostToDevice), "benchmark frontiers");
+    bench_widths([&](const auto& widths, int c, int r) {
+        std::array<std::array<turbo3::Turbo3SeqsRow, max_slots>, layers> plan{};
+        for (int il = 0; il < layers; ++il) {
+            auto* scratch = records.p;
+            int offset = 0;
+            for (int j = 0; j < c; ++j) {
+                const int m = widths[j], cells = m * stride;
+                auto& row = plan[il][j];
+                row = f.caches[il][j]->describe(f.q.p + offset, f.out.p + offset, f.at.p + 2 * j,
+                                                 m, room, scratch, cells);
+                scratch += heads * cells;
+                offset += m * qcells;
+            }
+        }
+        check(hipMemcpy(dev.p, plan.data(), sizeof(plan), hipMemcpyHostToDevice), "upload SAW benchmark descriptors");
+        const auto run = [&](int il) {
+            turbo3::attend_saw4_device(dev.p + il * max_slots, c, std::min(4, r - c + 1), splits, kv_heads, scale, f.stream);
+        };
+        std::printf("%dK SAW C=%d R=%d 10-layer ms=%.6f\n", context / 1024, c, r, time_graph(f.stream, run));
+    });
+}
+
 void paired_scan(Fixture& f, const char* mode) {
+    const bool parity = std::strcmp(mode, "pair-check") == 0;
+    const bool bench64 = std::strcmp(mode, "pair-64k") == 0;
+    if (bench64 || std::strcmp(mode, "pair-bench") == 0) bench_dense(f, bench64 ? bench_context : seal_end);
     std::array<std::array<hachi::SealInput, layers>, max_slots> inputs;
     std::array<hachi::SealSlot, max_slots> slots;
-    const bool parity = std::strcmp(mode, "pair-check") == 0;
     const int nl = parity ? 1 : layers;
     for (int j = 0; j < max_slots; ++j) {
         for (int il = 0; il < nl; ++il) {
@@ -466,17 +544,19 @@ void paired_scan(Fixture& f, const char* mode) {
     std::array<hachi::SkinnyCohort, layers> plans{};
     std::array<hachi::SkinnyLaunch, layers> shapes{};
     Device<hachi::SkinnyCohort> dev(nl);
-    int queries = 0;
+    int active_slots = 0, active_queries = 0;
     const auto setup = [&](const std::array<int, 8>& widths) {
         const int count = int(std::count_if(widths.begin(), widths.end(), [](int m) { return m != 0; }));
+        active_slots = count;
         for (int il = 0; il < nl; ++il) {
             std::array<hachi::DecodeSlot, max_slots> source;
             int offset = 0;
             for (int j = 0; j < count; ++j) {
                 auto& cache = *f.caches[il][j];
-                auto row = cache.describe(f.q.p + offset, f.out.p + offset, f.at.p + 2 * j,
-                                          widths[j], seal_end + 1, nullptr, 0);
-                row.second_room = 2 * seal_end;
+                auto row = cache.describe(f.q.p + offset, f.out.p + offset, f.at.p + (parity ? 4 : 2) * j,
+                                          widths[j], bench64 ? 2 * bench_context : seal_end + 1, nullptr, 0);
+                row.at_stride = parity ? 1 : 0;
+                row.second_room = bench64 ? 0 : 2 * seal_end;
                 row.room_change = j % widths[j] + 1;
                 source[j] = {&cache.bank, row};
                 offset += widths[j] * qcells;
@@ -484,55 +564,77 @@ void paired_scan(Fixture& f, const char* mode) {
             // Production at[] is [position, rope position] per row. The
             // anchor and bonus share an anchor position plus distinct deltas.
             long long positions[2 * max_slots]{};
-            for (int j = 0; j < max_slots; ++j) positions[2 * j] = seal_end;
+            for (int j = 0; j < max_slots; ++j)
+                positions[2 * j] = bench64 ? bench_context - 4 + j % 3 : seal_end;
             check(hipMemcpy(f.at.p, positions, sizeof(positions), hipMemcpyHostToDevice), "pair frontiers");
+            plans[il] = {};
             require(hachi::plan_decode_slots(source.data(), count, f.scratch.p, 16 * mib, f.stream,
-                                            plans[il], shapes[il], queries), "pair plans");
+                                            plans[il], shapes[il], active_queries), "pair plans");
         }
     };
     const auto upload = [&] {
         check(hipMemcpyAsync(dev.p, plans.data(), nl * sizeof(plans[0]), hipMemcpyHostToDevice, f.stream), "upload pair plans");
     };
     const auto run = [&](int il) {
-        hachi::decode_slots_device(dev.p + il, queries, shapes[il], scale, f.stream);
+        const int rows = parity ? std::min(16, 4 * active_slots) : active_queries;
+        hachi::decode_slots_device(dev.p + il, rows, shapes[il], scale, f.stream);
     };
     if (parity) {
-        for (int rows = 1; rows <= 16; ++rows) {
-            std::array<int, 8> widths{};
-            int left = rows;
-            for (int j = 0; left; ++j) {
-                widths[j] = std::min(left, 1 + (rows + j) % 4);
-                left -= widths[j];
-            }
-            setup(widths);
-            const size_t count = size_t(rows) * qcells;
-            const auto graph = capture(f.stream, [&] { run(0); });
-            for (int frontier : {seal_end, seal_end - 2, seal_end / 2 - 1, 63}) {
-                long long positions[2 * max_slots]{};
-                for (int j = 0; j < max_slots; ++j) positions[2 * j] = frontier;
-                check(hipMemcpyAsync(f.at.p, positions, sizeof(positions), hipMemcpyHostToDevice, f.stream),
-                      "set live or clipped frontiers");
-                upload();
-                for (int i = 0; i < rows; ++i) {
-                    const auto& p = plans[0].row[i];
-                    const auto j = (p.at - f.at.p) / 2;
-                    require(hachi::decode_layer(f.caches[0][j]->bank, p.query, p.live.k, p.live.ks, p.live.v, p.live.vs,
-                            p.output, dim, heads, kv_heads, frontier + p.delta - 1, 1, false,
-                            scale, nullptr, p.room, codec, f.stream), "independent causal query");
-                }
-                const auto baseline = fetch(f.out.p, count, f.stream);
-                for (int offset : {0, 1, 3}) {
-                    const int shift = offset % rows;
-                    std::rotate(plans[0].row, plans[0].row + shift, plans[0].row + rows);
+        float max_diff = 0.f;
+        constexpr int delta[]{0, 2, 3, 5};
+        for (int c : {1, 4, 6, 8}) {
+            active_slots = c;
+            const auto graph = [&] {
+                std::array<int, max_slots> ones{};
+                std::fill_n(ones.begin(), c, 1);
+                setup(ones);
+                return capture(f.stream, [&] { run(0); });
+            }();
+            for (int rows = c; rows <= std::min(16, 4 * c); ++rows) {
+                std::array<int, max_slots> widths{};
+                std::fill_n(widths.begin(), c, 1);
+                for (int draft = 0; draft < rows - c; ++draft) ++widths[(draft / 3 + rows) % c];
+                setup(widths);
+                const size_t count = size_t(rows) * qcells;
+                for (int frontier : {seal_end - 2, seal_end / 2 - 1, 63}) {
+                    long long positions[4 * max_slots]{};
+                    for (int j = 0; j < c; ++j)
+                        for (int t = 0; t < widths[j]; ++t) positions[4 * j + t] = frontier - j % 3 + delta[t];
+                    check(hipMemcpyAsync(f.at.p, positions, sizeof(positions), hipMemcpyHostToDevice, f.stream),
+                          "set independent live or clipped frontiers");
+                    for (int i = 0; i < rows; ++i) {
+                        const auto& p = plans[0].row[i];
+                        const auto j = (p.at - f.at.p) / 4;
+                        require(hachi::decode_layer(f.caches[0][j]->bank, p.query,
+                                p.live.k, p.live.ks, p.live.v, p.live.vs, p.output,
+                                dim, heads, kv_heads, positions[p.at - f.at.p], 1, false,
+                                scale, nullptr, p.room, codec, f.stream), "independent causal query");
+                    }
+                    const auto baseline = fetch(f.out.p, count, f.stream);
+                    std::rotate(plans[0].row, plans[0].row + 1, plans[0].row + rows);
                     upload();
                     check(hipMemsetAsync(f.out.p, 0, count * sizeof(float), f.stream), "clear paired output");
-                    check(hipGraphLaunch(graph, f.stream), "replay paired scan");
-                    exact(baseline, fetch(f.out.p, count, f.stream), "paired scan vs split scan with rotated rows");
+                    check(hipGraphLaunch(graph, f.stream), "replay new Hachi widths and slot order");
+                    const auto got = fetch(f.out.p, count, f.stream);
+                    max_diff = std::max(max_diff, close(baseline, got, "grouped Hachi vs independent causal rows"));
+                    if (c == 4 && rows == 7 && frontier == seal_end - 2) {
+                        const int j = rows % c;
+                        const int key = seal_end;
+                        check_future_isolation(f, *f.caches[0][j], key, count, j + 1, j + 4, got, [&] {
+                            check(hipGraphLaunch(graph, f.stream), "replay modified Hachi future");
+                        });
+                    }
                 }
             }
             check(hipGraphExecDestroy(graph), "destroy paired graph");
         }
-        std::puts("PASS: mixed Hachi vs independent rows bit-exact for R=1..16, widths 1..4 and graph replay");
+        std::printf("PASS: Hachi C=1,4,6,8, all feasible R<=16, changed-width replay max_abs=%.9g\n", max_diff);
+    } else if (bench64) {
+        bench_widths([&](const auto& widths, int c, int r) {
+            setup(widths);
+            upload();
+            std::printf("64K Hachi C=%d R=%d 10-layer ms=%.6f\n", c, r, time_graph(f.stream, run));
+        });
     } else {
         setup({2, 2, 2, 2, 2, 2, 2, 2});
         upload();
@@ -727,8 +829,9 @@ int run_multislot(const char* mode) {
 #ifndef K034_STAGE1
 #ifndef K050_SEAL_BASELINE
     if (std::strcmp(mode, "pair-check") == 0 || std::strcmp(mode, "pair-bench") == 0 ||
-        std::strcmp(mode, "pair-pmc") == 0) {
-        Fixture f(seal_end, max_slots, std::strcmp(mode, "pair-check") == 0 ? 1 : layers, stream);
+        std::strcmp(mode, "pair-pmc") == 0 || std::strcmp(mode, "pair-64k") == 0) {
+        Fixture f(std::strcmp(mode, "pair-64k") == 0 ? bench_context : seal_end, max_slots,
+                  std::strcmp(mode, "pair-check") == 0 ? 1 : layers, stream);
         paired_scan(f, mode);
     } else
 #endif

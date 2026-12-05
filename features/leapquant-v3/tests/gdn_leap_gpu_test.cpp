@@ -1035,7 +1035,7 @@ void test_multislot_transaction(int slots) {
 }
 
 template<int heads>
-void test_chain_transaction(int slots) {
+void test_chain_transaction(int slots, bool fingerprint) {
     constexpr int keys = heads / 2, channels = (2 * keys + heads) * kHeadDim, inner = heads * kHeadDim;
     constexpr int pf = 3 * channels, sf = heads * kPackedHeadFloats, lf = pf + sf;
     constexpr int max_rows = 2 * VerifyBatch::kMax;
@@ -1095,6 +1095,7 @@ void test_chain_transaction(int slots) {
     hip_check(hipStreamEndCapture(stream, &graph), "chain graph end");
     hip_check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "chain graph instantiate");
     std::vector<float> lhs, rhs;
+    std::uint64_t digest = 14695981039346656037ull;
     auto equal = [&](const float* x, const float* y, std::size_t n, const char* message, int phase, unsigned offers, unsigned kept) {
         lhs.resize(n); rhs.resize(n);
         download(lhs, x); download(rhs, y);
@@ -1104,6 +1105,10 @@ void test_chain_transaction(int slots) {
             std::fprintf(stderr, "C=%d phase=%d offers=%04x keep=%04x word=%zu: %a != %a\n",
                          slots, phase, offers, kept, i, lhs[i], rhs[i]);
             require(false, message);
+        }
+        if (fingerprint) {
+            const auto* bytes = reinterpret_cast<const unsigned char*>(lhs.data());
+            for (std::size_t i = 0; i < n * sizeof(float); ++i) digest = (digest ^ bytes[i]) * 1099511628211ull;
         }
     };
     // Build nonzero packed residuals first, then append 0..15 journal rows.
@@ -1121,16 +1126,24 @@ void test_chain_transaction(int slots) {
     // Save the state after each ordinary row once; reuse these byte-exact
     // checkpoints for every possible kept prefix of the same chain.
     DevBuf<float> sequential(max_rows * lf);
-    for (int phase = 0; phase < kMaxWindow; ++phase) for (int k = 0; k <= 3; ++k) {
-        const int rotation = (phase + k) % slots;
-        unsigned offers = k;
-        int budget = VerifyBatch::kMax - k, rows = 1 + k;
+    const int max_drafts = std::min(3 * slots, VerifyBatch::kMax);
+    for (int phase = 0; phase < kMaxWindow; ++phase) for (int pattern = 0;
+         pattern < (phase == 14 ? 5 + max_drafts : 4); ++pattern) {
+        const int k = std::min(pattern, 3);
+        // At phase 14 the offered prefix can cross the W16 boundary.
+        // Sweep every total draft budget there, including the all-anchor case.
+        const int target = pattern - 4;
+        const int rotation = (phase + pattern) % slots;
+        const int leading = target < 0 ? k : std::min(target, 3);
+        unsigned offers = leading;
+        int budget = (target < 0 ? VerifyBatch::kMax : target) - leading, rows = 1 + leading;
         int row0[VerifyBatch::kMax]{};
         for (int i = 1; i < slots; ++i) {
             row0[i] = rows;
             // k=2, C>=4 saturates all four virtual slots at phase 14;
             // k=3 also interleaves masks containing 0, 1, 2 and 3.
-            const int n = std::min(budget, k == 2 ? 2 : (k + i) % 4);
+            const int wanted = target >= 0 ? 3 : (k == 2 ? 2 : (k + i) % 4);
+            const int n = std::min(budget, wanted);
             offers |= unsigned(n) << (2 * i);
             budget -= n;
             rows += 1 + n;
@@ -1166,6 +1179,8 @@ void test_chain_transaction(int slots) {
         sync();
         equal(eager.out.p, oracle.out.p, rows * inner, "every eager draft must match ordinary decode", phase, offers, 0);
         equal(replay.out.p, oracle.out.p, rows * inner, "every captured draft must match ordinary decode", phase, offers, 0);
+        require(std::all_of(lhs.begin(), lhs.end(), [](float x) { return std::isfinite(x); }),
+                "valid anchor/draft produced a non-finite output");
         equal(eager.state.p, checkpoint.p, checkpoint.n, "draft writes escaped the eager arena", phase, offers, 0);
         equal(replay.state.p, checkpoint.p, checkpoint.n, "draft writes escaped the captured arena", phase, offers, 0);
         for (int limit = 0; limit <= 5; ++limit) {
@@ -1248,7 +1263,8 @@ void test_chain_transaction(int slots) {
     hip_check(hipGraphExecDestroy(executable), "destroy chain executable");
     hip_check(hipGraphDestroy(graph), "destroy chain graph");
     hip_check(hipStreamDestroy(stream), "destroy chain stream");
-    std::printf("PASS: chain C=%d phases=0..15 k=0..3, every output/prefix/next row byte-exact, rotated graph plans\n", slots);
+    std::printf("PASS: chain C=%d phases=0..15 k=0..3, all feasible R, finite byte-exact outputs/prefixes/next rows, rotated graph plans\n", slots);
+    if (fingerprint) std::printf("chain-bytes C=%d %016llx\n", slots, static_cast<unsigned long long>(digest));
 }
 
 void test_snap_rollback_across_window_commit() {
@@ -1500,6 +1516,122 @@ void test_max_norm_row_anisotropic() {
     std::printf("PASS: max-norm-row zero-matrix safety (all-zero, no NaN)\n");
 }
 
+#if !defined(LEAPQUANT_CUDA)
+// Measure just the 30 GDN verifier layers. Each graph starts at identical
+// nonzero packed state with staggered journal phases and raw projection gates.
+// Seed/reset and plan transfers are excluded from the GPU event interval.
+void benchmark_verify(int iterations, const char* mode, int cohort, int rows, int depth) {
+    constexpr int heads = 32, keys = 16, channels = (2 * keys + heads) * kHeadDim;
+    constexpr int layers = 30, max_slots = VerifyBatch::kMax, max_rows = 2 * max_slots;
+    constexpr int inner = heads * kHeadDim, pf = 3 * channels, lf = pf + heads * kPackedHeadFloats;
+    constexpr float eps = 1e-6f;
+    const Config cfg{true, kMaxWindow, kMaxRank};
+    const auto stride = leap_gdn_verify_bytes(max_slots, heads, channels) / sizeof(float);
+    const auto total = leap_gdn_verify_bytes_v2(layers, heads, channels) / sizeof(float);
+    const auto inputs = make_inputs(heads, keys, max_rows, 77337u);
+    std::vector<float> weights(4 * channels);
+    for (std::size_t i = 0; i < weights.size(); ++i) weights[i] = float(int(i % 37) - 18) / 31.0f;
+    DevBuf<float> proj(inputs.qkv.size()), conv(weights.size()), dt(heads), a(heads), z(inputs.z.size()), norm(kHeadDim);
+    DevBuf<float> q(max_rows * channels), alpha(layers * max_rows * heads), beta(alpha.n), out(max_rows * inner);
+    DevBuf<float> raw_alpha(alpha.n), raw_beta(beta.n), arena(total);
+    DevBuf<float> state(layers * max_slots * lf), seed(state.n), phases(kMaxWindow * lf);
+    DevBuf<VerifyBatch> plan(layers);
+    auto* virtual_heads = reinterpret_cast<PackedHead*>(arena.p + layers * stride);
+    upload(proj.p, inputs.qkv); upload(conv.p, weights); upload(dt.p, inputs.dt);
+    upload(a.p, inputs.a); upload(z.p, inputs.z); upload(norm.p, inputs.o_norm);
+    std::vector<float> gates;
+    for (int l = 0; l < layers; ++l) gates.insert(gates.end(), inputs.alpha.begin(), inputs.alpha.end());
+    upload(raw_alpha.p, gates);
+    gates.clear();
+    for (int l = 0; l < layers; ++l) gates.insert(gates.end(), inputs.beta.begin(), inputs.beta.end());
+    upload(raw_beta.p, gates);
+    hipStream_t stream;
+    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "bench stream");
+    auto copy = [&](float* dst, const float* src, std::size_t words) {
+        hip_check(hipMemcpyAsync(dst, src, words * sizeof(float), hipMemcpyDeviceToDevice, stream), "bench D2D");
+    };
+    VerifyBatch one{1, 0};
+    one.past[0] = state.p;
+    one.state[0] = state.p + pf;
+    hip_check(hipMemsetAsync(state.p, 0, lf * sizeof(float), stream), "bench seed reset");
+    for (int step = 0; step < 2 * kMaxWindow - 1; ++step) {
+        copy(alpha.p, raw_alpha.p, heads);
+        copy(beta.p, raw_beta.p, heads);
+        leap_gdn_verify_layer(one, nullptr, proj.p, conv.p, q.p, alpha.p, beta.p, dt.p, a.p,
+            z.p, norm.p, out.p, heads, keys, eps, stream, cfg);
+        if (step >= kMaxWindow - 1) copy(phases.p + (step - kMaxWindow + 1) * lf, state.p, lf);
+    }
+    for (int l = 0; l < layers; ++l) for (int s = 0; s < max_slots; ++s)
+        copy(seed.p + (l * max_slots + s) * lf, phases.p + ((l + s) % kMaxWindow) * lf, lf);
+    hip_check(hipStreamSynchronize(stream), "bench seed complete");
+    hipEvent_t start, stop;
+    hip_check(hipEventCreate(&start), "bench start event");
+    hip_check(hipEventCreate(&stop), "bench stop event");
+    std::puts("path,C,R,k_drafts,iterations,dispatches,ms_per_round");
+    for (int slots : {4, 6, 8}) for (bool chain : {false, true}) {
+        const char* path = chain ? "chain" : "sliced";
+        if ((std::strcmp(mode, "both") && std::strcmp(mode, path)) || (cohort && slots != cohort)) continue;
+        hipGraph_t graph;
+        hipGraphExec_t executable;
+        hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "bench capture");
+        for (int l = 0; l < layers; ++l) {
+            float* ga = alpha.p + l * max_rows * heads;
+            float* gb = beta.p + l * max_rows * heads;
+            if (!chain)
+                leap_gdn_verify_layer_device(plan.p + l, slots, arena.p + l * stride, proj.p, conv.p, q.p,
+                    ga, gb, dt.p, a.p, z.p, norm.p, out.p, heads, keys, eps, stream, cfg);
+            else
+                leap_gdn_verify_layer_device_v2(plan.p + l, slots, arena.p + l * stride, virtual_heads,
+                    proj.p, conv.p, q.p, ga, gb, dt.p, a.p, z.p, norm.p, out.p, heads, keys, eps, stream, cfg);
+        }
+        hip_check(hipStreamEndCapture(stream, &graph), "bench end capture");
+        hip_check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "bench instantiate");
+        std::size_t nodes = 0;
+        hip_check(hipGraphGetNodes(graph, nullptr, &nodes), "bench count dispatches");
+        for (int drafts = 0; drafts <= (chain ? max_slots : slots); ++drafts)
+        for (int k = 0; k <= (chain ? 3 : 1); ++k) {
+            if ((k == 0) != (drafts == 0) || k > drafts || drafts > slots * k ||
+                (rows && (slots + drafts != rows || k != depth))) continue;
+            unsigned offers = (1u << drafts) - 1;
+            if (chain) {
+                offers = 0;
+                int remaining = drafts;
+                for (int s = 0; s < slots; ++s) {
+                    const int n = s == 0 ? k : std::min(k, (remaining + slots - s - 1) / (slots - s));
+                    remaining -= n;
+                    offers |= unsigned(n) << (2 * s);
+                }
+            }
+            std::vector<VerifyBatch> plans(layers, VerifyBatch{slots, offers});
+            for (int l = 0; l < layers; ++l) for (int s = 0; s < slots; ++s) {
+                plans[l].past[s] = state.p + (l * max_slots + s) * lf;
+                plans[l].state[s] = plans[l].past[s] + pf;
+            }
+            upload(plan.p, plans);
+            double sum = 0;
+            for (int i = -4; i < iterations; ++i) {
+                copy(state.p, seed.p, state.n);
+                copy(alpha.p, raw_alpha.p, alpha.n);
+                copy(beta.p, raw_beta.p, beta.n);
+                hip_check(hipEventRecord(start, stream), "bench record start");
+                hip_check(hipGraphLaunch(executable, stream), "bench replay");
+                hip_check(hipEventRecord(stop, stream), "bench record stop");
+                hip_check(hipEventSynchronize(stop), "bench wait stop");
+                float ms;
+                hip_check(hipEventElapsedTime(&ms, start, stop), "bench elapsed");
+                if (i >= 0) sum += ms;
+            }
+            std::printf("%s,%d,%d,%d,%d,%zu,%.6f\n", path, slots, slots + drafts, k, iterations, nodes, sum / iterations);
+        }
+        hip_check(hipGraphExecDestroy(executable), "bench destroy exec");
+        hip_check(hipGraphDestroy(graph), "bench destroy graph");
+    }
+    hip_check(hipEventDestroy(start), "bench destroy start");
+    hip_check(hipEventDestroy(stop), "bench destroy stop");
+    hip_check(hipStreamDestroy(stream), "bench destroy stream");
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1513,11 +1645,34 @@ int main(int argc, char** argv) {
         return 77;
     }
 
-    if (argc == 3 && std::strcmp(argv[1], "chain") == 0) {
+#if !defined(LEAPQUANT_CUDA)
+    if ((argc == 3 || argc == 4 || argc == 7) && std::strcmp(argv[1], "bench-verify") == 0) {
+        const int iterations = std::atoi(argv[2]);
+        const char* mode = argc >= 4 ? argv[3] : "both";
+        const int cohort = argc == 7 ? std::atoi(argv[4]) : 0;
+        const int rows = argc == 7 ? std::atoi(argv[5]) : 0;
+        const int depth = argc == 7 ? std::atoi(argv[6]) : 0;
+        require(iterations >= 50, "bench-verify requires at least 50 timed rounds per cell");
+        require(!std::strcmp(mode, "both") || !std::strcmp(mode, "sliced") || !std::strcmp(mode, "chain"),
+                "expected both, sliced or chain");
+        if (argc == 7) {
+            const int drafts = rows - cohort;
+            const int max_depth = !std::strcmp(mode, "sliced") ? 1 : 3;
+            require((cohort == 4 || cohort == 6 || cohort == 8) && depth >= 0 && depth <= max_depth &&
+                    depth <= drafts && drafts <= VerifyBatch::kMax && drafts <= cohort * depth,
+                    "expected legal C, R and max drafts per slot");
+        }
+        benchmark_verify(iterations, mode, cohort, rows, depth);
+        return 0;
+    }
+#endif
+
+    if (argc == 3 && (std::strcmp(argv[1], "chain") == 0 || std::strcmp(argv[1], "chain-bytes") == 0)) {
         const int slots = std::atoi(argv[2]);
         require(slots >= 1 && slots <= 8, "expected a cohort size of 1 through 8");
-        if (slots == 1) test_chain_transaction<32>(slots);
-        else test_chain_transaction<2>(slots);
+        const bool fingerprint = std::strcmp(argv[1], "chain-bytes") == 0;
+        if (slots == 1) test_chain_transaction<32>(slots, fingerprint);
+        else test_chain_transaction<2>(slots, fingerprint);
         return 0;
     }
 

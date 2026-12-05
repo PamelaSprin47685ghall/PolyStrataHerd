@@ -18,6 +18,9 @@
 
 // After the HIP headers: the header-only GEMM spells __half and the launch macros.
 #include "gemm_saw4.cuh"
+#if defined(STRATA_HIP_ARCHS) && HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 17
+#include "saw4_prefill_gemm.cuh"
+#endif
 #include "gemm_turbo3.cuh"
 #include "gemm_turbo4.cuh"
 #include "saw4_gpu.hpp"
@@ -37,6 +40,7 @@ constexpr int KUNROLL = 2;
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace herd::turbo3 {
 namespace {
@@ -809,11 +813,46 @@ __device__ __forceinline__ int ov_saw_dot8(unsigned a, unsigned b, int c) {
 #endif
 }
 
+__device__ __forceinline__ uint4 ov_saw_pack_query(const float4* src, int lane, float scale, float& step) {
+    const float4 q0 = src[0], q1 = src[1];
+    float amax = fmaxf(fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w))),
+                       fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w))));
+#pragma unroll
+    for (int off = 16; off; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+    // Four balanced radix-16 digits span [-34952, 30583]. Leave
+    // headroom on the positive side so recentering cannot wrap the MSB.
+    const float unit = amax * (1.f / 30464.f);
+    const float inv = unit > 0.f ? 1.f / unit : 0.f;
+    step = unit * scale;
+    const float x[8]{q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+    uint4 packed{};
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+        int z = isfinite(x[d]) ? int(rintf(x[d] * inv)) : 0;
+        packed.x |= (unsigned(z) & 15u) << (4 * d);
+        z = (z + 8) >> 4;
+        packed.y |= (unsigned(z) & 15u) << (4 * d);
+        z = (z + 8) >> 4;
+        packed.z |= (unsigned(z) & 15u) << (4 * d);
+        z = (z + 8) >> 4;
+        packed.w |= (unsigned(z) & 15u) << (4 * d);
+    }
+    return packed;
+}
+
+template<class Float>
+__device__ __forceinline__ auto* saw_packed_query(Float* output) {
+    using Vector = std::conditional_t<std::is_const_v<Float>, const uint4, uint4>;
+    // The aligned tile and eight FP32 scales fit inside the 2048-float
+    // output group even if its first float is not vector-aligned.
+    return reinterpret_cast<Vector*>((reinterpret_cast<uintptr_t>(output) + 15) & ~uintptr_t(15));
+}
+
 // Four waves own one GQA group and a disjoint key range. For long splits,
 // four lanes per head hold the signed radix-16 query planes in registers.
 // Dot8 consumes the original signed K nibbles directly; the score loop uses
 // independent even/odd dot chains, then each wave normalizes two heads.
-template<bool Exact, bool Resident = true>
+template<bool Exact, bool Resident = true, bool Packed = false>
 __device__ __forceinline__ void ov_saw_skinny_scan(
     const float* __restrict__ query, const uint8_t* __restrict__ kc,
     const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
@@ -831,12 +870,24 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int n = int(ov_visible(pos, delta, room));
     const int tiles = (n - 1) / Tile + 1;
-    const int begin = int(int64_t(tiles) * split / splits) * Tile;
-    const int end = min(n, int(int64_t(tiles) * (split + 1) / splits) * Tile);
+    int first, last;
+    if constexpr (Packed) {
+        // Split the quotient and remainder to avoid a 64-bit divide, even
+        // when this is not a power-of-two room or the per-row capacity caps it.
+        const unsigned whole = unsigned(tiles) / unsigned(splits);
+        const unsigned rem = unsigned(tiles) % unsigned(splits);
+        first = whole * split + rem * split / unsigned(splits);
+        last = whole * (split + 1) + rem * (split + 1) / unsigned(splits);
+    } else {
+        first = int(int64_t(tiles) * split / splits);
+        last = int(int64_t(tiles) * (split + 1) / splits);
+    }
+    const int begin = first * Tile;
+    const int end = min(n, last * Tile);
     if constexpr (Exact) {
         for (int i = tid; i < 8 * 64; i += 128)
             q[i >> 6][i & 7][(i >> 3) & 7] = reinterpret_cast<const float4*>(query)[kh * 512 + i];
-    } else for (int h = wave; h < 8; h += 4) {
+    } else if constexpr (!Packed) for (int h = wave; h < 8; h += 4) {
         const auto* src = reinterpret_cast<const float4*>(query) + (kh * 8 + h) * 64 + lane * 2;
         const float4 q0 = src[0], q1 = src[1];
         float amax = fmaxf(fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w))),
@@ -863,10 +914,16 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
         }
         q[h][lane & 3][lane >> 2] = packed;
     }
-    __syncthreads();
+    if constexpr (!Packed) __syncthreads();
     uint4 resident[Exact ? 1 : 8];
     float q_factor;
-    if constexpr (!Exact && Resident) {
+    if constexpr (Packed) {
+        const auto* group = saw_packed_query(query + kh * 2048);
+        q_factor = reinterpret_cast<const float*>(group + 256)[lane >> 2];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            resident[j] = group[j * 32 + lane];
+    } else if constexpr (!Exact && Resident) {
         const int h = lane >> 2, d = lane & 3;
         q_factor = q_step[h];
 #pragma unroll
@@ -1358,13 +1415,15 @@ __device__ void ov_merge_core(const float* records, float* out, int splits, bool
     out[tid] = ov_signed(rotated[tid] * inv, ov_sign1, tid & 127);
 }
 
-// Normalize split weights once. Each worker pair merges a disjoint split
-// stripe, then the first pair performs one inverse transform per H128 group.
-template<int Parts>
+// Normalize split weights once. Two waves form a worker, with one wave per
+// H128 group. Fewer workers carry more independent split stripes per lane;
+// the stripe-local FMAs and the final sum are still in the original order.
+template<int Parts, int Workers = Parts>
 __device__ __forceinline__ void ov_saw_skinny_merge_row(
     const float* rec, float* out, int stride, int splits, int head) {
+    constexpr int Local = Parts / Workers;
     __shared__ float factors[kSkinnySplits];
-    __shared__ float denom, partial[(Parts - 1) * 256 + 1];
+    __shared__ float denom, partial[(Workers - 1) * Local * 256 + 1];
     const int tid = threadIdx.x, lane = tid & 31, group = (tid >> 5) & 1, part = tid >> 6;
     const float* base = rec + size_t(head) * stride;
     if (tid < 32) {
@@ -1383,26 +1442,46 @@ __device__ __forceinline__ void ov_saw_skinny_merge_row(
     }
     __syncthreads();
     if constexpr (Parts == 1) if (tid >= 64) return;
-    float acc[4]{};
+    float sums[Local][4]{};
+    if constexpr (Local == 1) {
 #pragma unroll 4
-    for (int s = part; s < splits; s += Parts) {
-        const float f = factors[s];
-        const float* src = base + s * kRecord + 2 + group * 128 + lane;
+        for (int s = part; s < splits; s += Parts) {
+            const float f = factors[s];
+            const float* src = base + s * kRecord + 2 + group * 128 + lane;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) acc[j] = fmaf(f, src[j * 32], acc[j]);
+            for (int j = 0; j < 4; ++j) sums[0][j] = fmaf(f, src[j * 32], sums[0][j]);
+        }
+    } else {
+#pragma unroll 2
+        for (int s = part * Local; s < splits; s += Parts) {
+#pragma unroll
+            for (int k = 0; k < Local; ++k) if (s + k < splits) {
+                const float f = factors[s + k];
+                const float* src = base + (s + k) * kRecord + 2 + group * 128 + lane;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sums[k][j] = fmaf(f, src[j * 32], sums[k][j]);
+            }
+        }
     }
+    auto& acc = sums[0];
     if constexpr (Parts > 1) {
         if (part)
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                partial[(part - 1) * 256 + group * 128 + j * 32 + lane] = acc[j];
-        __syncthreads();
+            for (int k = 0; k < Local; ++k)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    partial[((part - 1) * Local + k) * 256 + group * 128 + j * 32 + lane] = sums[k][j];
+        if constexpr (Workers > 1) __syncthreads();
         if (part) return;
 #pragma unroll
-        for (int p = 0; p < Parts - 1; ++p)
+        for (int k = 1; k < Local; ++k)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[j] += sums[k][j];
+#pragma unroll
+        for (int k = 0; k < Parts - Local; ++k)
 #pragma unroll
             for (int j = 0; j < 4; ++j)
-                acc[j] += partial[p * 256 + group * 128 + j * 32 + lane];
+                acc[j] += partial[k * 256 + group * 128 + j * 32 + lane];
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[j] = ov_signed(acc[j], ov_sign2, j * 32 + lane);
@@ -1426,9 +1505,39 @@ __host__ __device__ int saw_splits(int room, int capacity) {
 __device__ const Turbo3SeqsRow& saw_row(const Turbo3Seqs& seqs, int slot) { return seqs.row[slot]; }
 __device__ const Turbo3SeqsRow& saw_row(const Turbo3SeqsRow* rows, int slot) { return rows[slot]; }
 
+// Pack each query once, rather than once per key split. The vector layout
+// is [packed word][scoring lane], matching the four-lane dot product.
+template<class Rows>
+__global__ __launch_bounds__(128) void ov_saw_pack_seqs(Rows seqs, int heads, float scale) {
+    const auto& row = saw_row(seqs, blockIdx.z);
+    const int r = blockIdx.y, kh = blockIdx.x;
+    if (r >= row.tokens || row.keys <= 0) return;
+    const float* query = row.q + size_t(r * heads + kh * 8) * 256;
+    // Merge is the next user of this output slice. Use it for the packed query
+    // between submission and merge, without claiming another scratch arena.
+    float* scratch = row.out + size_t(r * heads + kh * 8) * 256;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    float first_step, next_step;
+    const uint4 first = ov_saw_pack_query(reinterpret_cast<const float4*>(query) + wave * 64 + lane * 2,
+                                        lane, scale, first_step);
+    const uint4 next = ov_saw_pack_query(reinterpret_cast<const float4*>(query) + (wave + 4) * 64 + lane * 2,
+                                       lane, scale, next_step);
+    __syncthreads(); // All inputs read even when the caller uses an in-place output.
+    const int j = (lane & 3) + ((lane >> 2) & 1) * 4;
+    const int d = (lane >> 3) + wave * 4;
+    auto* packed = saw_packed_query(scratch);
+    packed[j * 32 + d] = first;
+    packed[j * 32 + d + 16] = next;
+    if (!lane) {
+        auto* steps = reinterpret_cast<float*>(packed + 256);
+        steps[wave] = first_step;
+        steps[wave + 4] = next_step;
+    }
+}
+
 // One grid over stripes (x), head groups (y) and causal queries (z). Each
 // query retains its own split bounds and merge tree, without cross-row barriers.
-template<class Rows>
+template<class Rows, bool Packed = false>
 __global__ __launch_bounds__(128, 5) void ov_saw_skinny_seqs(Rows seqs, int kv_heads, float scale, int width) {
     const int q = blockIdx.z, r = q % width;
     const auto& row = saw_row(seqs, q / width);
@@ -1442,13 +1551,13 @@ __global__ __launch_bounds__(128, 5) void ov_saw_skinny_seqs(Rows seqs, int kv_h
     const int heads = kv_heads * 8, main = heads - row.tail_heads;
     float* records = row.score + size_t(r * main) * stride;
     float* tail = row.score_tail ? row.score_tail + size_t(r * row.tail_heads) * stride : nullptr;
-    ov_saw_skinny_scan<false>(row.q + size_t(r * heads) * 256,
+    ov_saw_skinny_scan<false, true, Packed>((Packed ? row.out : row.q) + size_t(r * heads) * 256,
         reinterpret_cast<const uint8_t*>(row.k_codes), row.k_scales,
         row.v_blocks, row.v_scales, records, kv_heads, *row.at, room, r + 1, scale,
         splits, stride, kh, split, tail, main);
 }
 
-template<class Rows>
+template<class Rows, int Workers = 4>
 __global__ void ov_saw_skinny_merge_seqs(Rows seqs, int heads) {
     const auto& row = saw_row(seqs, blockIdx.z);
     const int r = blockIdx.y;
@@ -1461,8 +1570,29 @@ __global__ void ov_saw_skinny_merge_seqs(Rows seqs, int heads) {
         ? row.score + size_t(r * main_heads + h) * stride
         : row.score_tail + size_t(r * row.tail_heads + h - main_heads) * stride;
     float* out = row.out + size_t(r * heads + h) * 256;
-    if (split_count >= 32) ov_saw_skinny_merge_row<4>(records, out, stride, split_count, 0);
+    if (split_count >= 32) ov_saw_skinny_merge_row<4, Workers>(records, out, stride, split_count, 0);
     else ov_saw_skinny_merge_row<1>(records, out, stride, split_count, 0);
+}
+
+template<class Rows>
+void ov_launch_saw_seqs(const Rows& rows, int slots, int width, int splits, int kv_heads, float scale, hipStream_t stream) {
+    const int heads = 8 * kv_heads;
+    const dim3 scan(splits, kv_heads, width * slots), merge(heads, width, slots);
+#if defined(__HIP_PLATFORM_AMD__)
+    // A single draft does not amortize a third launch. Keep the two-node
+    // path for narrow launch bounds (which are fixed for a captured graph).
+    if (width <= 2) {
+        ov_saw_skinny_seqs<<<scan, 128, 0, stream>>>(rows, kv_heads, scale, width);
+        ov_saw_skinny_merge_seqs<<<merge, 256, 0, stream>>>(rows, heads);
+    } else {
+        ov_saw_pack_seqs<<<dim3(kv_heads, width, slots), 128, 0, stream>>>(rows, heads, scale);
+        ov_saw_skinny_seqs<Rows, true><<<scan, 128, 0, stream>>>(rows, kv_heads, scale, width);
+        ov_saw_skinny_merge_seqs<Rows, 2><<<merge, 128, 0, stream>>>(rows, heads);
+    }
+#else
+    ov_saw_skinny_seqs<<<scan, 128, 0, stream>>>(rows, kv_heads, scale, width);
+    ov_saw_skinny_merge_seqs<<<merge, 256, 0, stream>>>(rows, heads);
+#endif
 }
 
 // A split's records for one sequence, at the blocks the merge below reads: the
@@ -1769,7 +1899,18 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                     saw4_prefill_detail::launch_half_gather<true>(kc, k_scales, blocks, kv16,
                         kv_heads, m, s, key0, blocks != nullptr);
                 }
-                half_gemm(blas, true, m, cols, dim, scale, kv16, dim, int64_t(m) * dim,
+                bool tiled = false;
+#if defined(STRATA_HIP_ARCHS) && HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 17
+                if constexpr (std::string_view(STRATA_HIP_ARCHS) == "gfx1030") {
+                    // Full SAGE query groups dominate the HSS dispatch time.
+                    // Keep the stock path for narrow groups and unaligned K/V tails.
+                    tiled = heads == 16 && kv_heads == 2 && c == bfla::kQueryGroup && m >= 1024 && m % 32 == 0;
+                    if (tiled)
+                        saw4_prefill_detail::saw_half_gemm<true, 64><<<dim3((m + 63) / 64, cols / 64, kv_heads), 128, 0, s>>>(
+                            m, cols, scale, false, kv16, q16, scores);
+                }
+#endif
+                if (!tiled) half_gemm(blas, true, m, cols, dim, scale, kv16, dim, int64_t(m) * dim,
                     q16, dim, int64_t(cols) * dim, 0.f, scores, m, int64_t(cols) * m, kv_heads);
                 ov_softmax_block_f32<<<cols_rows, 128, 0, s>>>(scores, m, m, key0, pos,
                     first, window, c, per, last, top, sum, shrink, k0 == 0, nullptr, nullptr,
@@ -1777,7 +1918,13 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                 if (k0) ov_scale<<<dim3(1, cols_rows), 256, 0, s>>>(og, shrink, dim);
                 if (!fused) saw4_prefill_detail::launch_half_gather<true>(v_blocks, v_scales, blocks, v16,
                     kv_heads, m, s, key0, blocks != nullptr);
-                half_gemm(blas, false, dim, cols, m, 1.f, v16, dim, int64_t(m) * dim,
+#if defined(STRATA_HIP_ARCHS) && HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 17
+                if (tiled)
+                    saw4_prefill_detail::saw_half_gemm<false, 32><<<dim3(dim / 64, cols / 32, kv_heads), 128, 0, s>>>(
+                        m, cols, 1.f, k0 != 0, v16, weights16, og);
+                else
+#endif
+                    half_gemm(blas, false, dim, cols, m, 1.f, v16, dim, int64_t(m) * dim,
                     weights16, m, int64_t(cols) * m, k0 ? 1.f : 0.f, og, dim, int64_t(cols) * dim, kv_heads);
                 k0 += m;
             }
@@ -2059,10 +2206,7 @@ int saw_split_count(int room) { return saw_splits(room, kSkinnySplits); }
 
 void attend_saw4_device(const Turbo3SeqsRow* rows, int slots, int width, int splits,
                         int kv_heads, float scale, void* stream) {
-    auto s = reinterpret_cast<hipStream_t>(stream);
-    const int heads = 8 * kv_heads;
-    ov_saw_skinny_seqs<<<dim3(splits, kv_heads, width * slots), 128, 0, s>>>(rows, kv_heads, scale, width);
-    ov_saw_skinny_merge_seqs<<<dim3(heads, width, slots), 256, 0, s>>>(rows, heads);
+    ov_launch_saw_seqs(rows, slots, width, splits, kv_heads, scale, reinterpret_cast<hipStream_t>(stream));
     ov_check("attend_saw4_device");
 }
 
@@ -2087,9 +2231,8 @@ void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
                                                            row.score_stride / (row.tokens * kRecord)));
     }
     if (saw && max_saw_splits) {
-        auto s = reinterpret_cast<hipStream_t>(stream);
-        ov_saw_skinny_seqs<<<dim3(max_saw_splits, kv_heads, saw_rows * seqs.n), 128, 0, s>>>(seqs, kv_heads, scale, saw_rows);
-        ov_saw_skinny_merge_seqs<<<dim3(heads, saw_rows, seqs.n), 256, 0, s>>>(seqs, heads);
+        ov_launch_saw_seqs(seqs, seqs.n, saw_rows, max_saw_splits, kv_heads, scale,
+                           reinterpret_cast<hipStream_t>(stream));
         ov_check("attend_seqs_turbo3 SAW4");
         return;
     }

@@ -17,7 +17,7 @@ export PYTHONDONTWRITEBYTECODE=1
 [[ -f "$build/build.ninja" ]] || cmake --preset wip-sage
 # Verify the generated product link, not the presence of sources alone.
 product=$(ninja -C "$build" -t query upstream/strata-poly)
-if grep -Eq 'herd_feature_(kv-p1-trace|dflash2-experiment)' <<<"$product"; then
+if grep -Eq 'herd_feature_kv-p1-trace' <<<"$product"; then
     printf 'private experiment linked into normal strata-poly\n' >&2
     exit 1
 fi

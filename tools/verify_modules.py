@@ -786,7 +786,7 @@ def feature_module_binding(
     return bound
 
 
-def check_manifest_and_dag(root: Path, report: Report) -> tuple[dict[str, FeatureDecl], dict[str, ModuleDecl]]:
+def check_manifest_and_dag(root: Path, report: Report, audit_poly_upstream: bool = True) -> tuple[dict[str, FeatureDecl], dict[str, ModuleDecl]]:
     r = report.result("manifest_and_dag_sync")
     features = parse_feature_decls(root, report)
     modules = parse_module_decls(root)
@@ -807,9 +807,10 @@ def check_manifest_and_dag(root: Path, report: Report) -> tuple[dict[str, Featur
     dspark = root / "features/dspark-q4km/CMakeLists.txt"
     if dspark.is_file():
         pins = dict(re.findall(r'"([^";]+);([a-f0-9]{64})"', read_text(dspark)))
-        required = {"src/poly/inkling2.cpp", "src/poly/inkling2.cu", "src/poly/inkling2.hpp", "src/poly/engine.hpp", "src/poly/runtime.hpp"}
+        required = {"src/poly/engine.cpp", "src/poly/engine.hpp", "src/poly/main.cpp", "src/poly/runtime.hpp",
+                    "src/poly/inkling2.cpp", "src/poly/inkling2.cu", "src/poly/inkling2.hpp"}
         r.add(set(pins) == required, "dspark-q4km must pin its upstream loader and private ABI")
-        for name in sorted(required & pins.keys()):
+        for name in sorted(required & pins.keys()) if audit_poly_upstream else ():
             source = root / "third_party/upstream/engine" / name
             r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == pins[name],
                   f"dspark-q4km: upstream {name} changed; re-audit the loader and dispatch")
@@ -1750,7 +1751,7 @@ def check_reader_base_target_failclosed(root: Path, report: Report) -> None:
         r.add(False, "reader feature does not fail closed when TQReader::reader is trimmed away")
 
 
-def check_batch_copy_draft_abi_pin(root: Path, report: Report) -> None:
+def check_batch_copy_draft_abi_pin(root: Path, report: Report, audit_poly_upstream: bool = True) -> None:
     r = report.result("batch_copy_draft_abi_pin")
     cmake = root / "features/batch-copy-draft/CMakeLists.txt"
     if not cmake.is_file():
@@ -1759,13 +1760,13 @@ def check_batch_copy_draft_abi_pin(root: Path, report: Report) -> None:
     required = {"src/poly/main.cpp", "src/poly/engine.cpp", "src/poly/engine.hpp",
                 "src/spec/suffix_drafter.cpp", "include/strata/spec/suffix_drafter.hpp"}
     r.add(set(pins) == required, "batch-copy-draft must pin the BGEN slot ABI, paired verifier and suffix drafter")
-    for name in sorted(required & pins.keys()):
+    for name in sorted(required & pins.keys()) if audit_poly_upstream else ():
         source = root / "third_party/upstream/engine" / name
         r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == pins[name],
               f"batch-copy-draft: upstream {name} changed; re-audit the BGEN seam ABI")
 
 
-def check_grouped_moe_abi_pin(root: Path, report: Report) -> None:
+def check_grouped_moe_abi_pin(root: Path, report: Report, audit_poly_upstream: bool = True) -> None:
     r = report.result("grouped_moe_abi_pin")
     cmake = root / "features/grouped-moe/CMakeLists.txt"
     if not cmake.is_file():
@@ -1777,31 +1778,45 @@ def check_grouped_moe_abi_pin(root: Path, report: Report) -> None:
                 "include/strata/kernels/iq_kernels.hpp", "src/kernels/cuda/i8_mma.cu",
                 "src/kernels/cuda/i8_mma.cuh", "src/kernels/cuda/i8_expert.cuh"}
     r.add(set(pins) == required, "grouped-moe must pin its upstream host and quant reduction contracts")
-    for name in sorted(required & pins.keys()):
+    for name in sorted(required & pins.keys()) if audit_poly_upstream else ():
         source = root / "third_party/upstream/engine" / name
         r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == pins[name],
               f"grouped-moe: upstream {name} changed; re-audit the dispatch and reduction order")
 
-    # Reviewed K-055 feature sources with the CUDA overlay, separate from the upstream ABI pins.
+    # Reviewed grouped-MoE feature sources (ROCm epilogue + CUDA Inkling + LM-head test), separate from upstream ABI pins.
     feature_pins = {
-        "CMakeLists.txt": "42adff12c2600075e42de16f897b1d0697761bd3d69e17ddd9501d2a9bd0da04",
-        "src/decode.hip": "5d9c247d82fe14e25ac2521a9c9bbfea9c0bf9cc221935fe81cfc5e44e8563e0",
-        "src/decode.hpp": "20a7e52ed7fedb83db1a5547a32ca35abb5ddc91dfad32fec050808c023c6c3f",
-        "src/grouped.hip": "857707b925b64a7eb9abe077da69aac5a505842dba1eef47e8f5e507c747b323",
-        "src/grouped.hpp": "99e1d69ec13f9914fc8720e82672b892a28bf55612077e8fb20dc89c47a86b78",
+        "CMakeLists.txt": "7535e005fe37318fad8c683235b87b6bef71cf4741217391676df19cf8a8a7aa",
+        "src/decode.hip": "e961477948523cef38f3658c3b21d496d9902b8e8f7f663157b7a6897371cd97",
+        "src/decode.hpp": "8375bf3b9f4a5d72d1073e180c0085f440bae311971c196e4a5b162107ff5a10",
+        "src/epilogue.cuh": "4d4076bf40fb1f37d47a121677cba9f82db6d3a3594cf3f7fecebff2080e46f5",
+        "src/grouped.hip": "d08f99ec4ccdd443f356ea38b5a5b9766b6223fae9f4b4e19d096dd3850def36",
+        "src/grouped.hpp": "dbce848ec415003f43f82663a6978f8b10176579b613d9e21ef8c89e1eb0a40f",
         "src/hook_pad.hpp": "4430e0714e0aa0c4f48359fa8cd6617a16e87d43cf1443179a62889e39d520b7",
-        "src/prefill.hip": "3bd4fdf7104e7d2823eef4369ed166a2600051b1910b201498a5c23e75cb8a8a",
+        "src/prefill.hip": "721e49f5f85c03cb0df51d45d819fb3fda0cf01b7b44047a4c653a56146039c0",
         "src/prefill.hpp": "33de3f375f11bbf02f71aaa195683e01d45b2ad5f8890bd76a525f89507bae2d",
-        "src/seams.cpp": "6b6d4d89105157d36f1f30419a53fd7d615d47ff3e40de5a657b527b294fd86a",
-        "tests/decode.hip": "72a94c68279ee10b58ae7d65ccc00a0f9593800feeb5ad32262371aeb1ae09c6",
+        "src/seams.cpp": "d84d3b862aed75f3fa1757a3f4e48d53b38597f5c1f2a6b80b5a740774489ce5",
+        "tests/decode.hip": "c352a098d43780fbf9a1f0c5249a64f984562fb830a000bdcc049c82bfec131c",
         "tests/lin_pair.cpp": "2654a2058f388009961c5628316ac3998222f723c88a24738929656b65631990",
-        "tests/parity.hip": "d811f56fca20b4d0dc37a28fb7aa9e282d6de1bc7e3613a4595f3fe09d8cc81b",
-        "tests/prefill.hip": "592a611ca04aba619d4d0d04bce0184166502de19d03b9100256172b64a96267",
+        "tests/lm_head.cu": "b3cf75e19f10ad8f138dd112c8af4e7572e37a440e5fef9b8f299c65b9dae446",
+        "tests/parity.hip": "e1067b6849fd1e866cf3007e3d37a941d8f468ddbc766af62613881ce7c4778a",
+        "tests/prefill.hip": "94283c008e501e62a5d4f5f78a3986570ef2801eae01e2f59cdce8a8d9c8a0c5",
     }
     for name, expected in feature_pins.items():
         source = cmake.parent / name
         r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == expected,
-              f"grouped-moe: {name} differs from K-055; re-audit before updating the source pin")
+              f"grouped-moe: {name} differs from its reviewed source pin; re-audit before updating it")
+
+
+def check_qwen4_routed_abi_pin(root: Path, report: Report) -> None:
+    r = report.result("build_backend_contract")
+    cmake = root / "features/qwen4-sm75-routed/CMakeLists.txt"
+    pins = dict(re.findall(r'"([^";]+);([a-f0-9]{64})"', read_text(cmake))) if cmake.is_file() else {}
+    required = {"include/strata/kernels/iq_kernels.hpp", "src/kernels/cuda/iq_kernels.cu"}
+    r.add(set(pins) == required, "qwen4-sm75-routed must pin the layout declaration and routed CUDA launcher")
+    for name in sorted(required & pins.keys()):
+        source = root / "third_party/upstream/engine" / name
+        r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == pins[name],
+              f"qwen4-sm75-routed: upstream {name} changed; re-audit the routed launch ABI")
 
 
 def main() -> int:
@@ -1816,13 +1831,23 @@ def main() -> int:
     args = parser.parse_args()
     root = args.root.resolve()
     report = Report()
+    cache = args.build_dir / "CMakeCache.txt" if args.build_dir else None
+    entries = dict(re.findall(r"^([^/#:=]+):[^=]+=(.*)$", read_text(cache), re.M)) if cache and cache.is_file() else {}
+    sm75_qwen4 = (entries.get("STRATA_ENABLE_CUDA") == "ON" and
+                  entries.get("STRATA_ENABLE_HIP") == "OFF" and
+                  entries.get("CMAKE_CUDA_ARCHITECTURES") == "75" and
+                  entries.get("STRATA_GEOMETRY") == "q4_lite" and
+                  entries.get("STRATA_BUILD_POLY") == "OFF" and
+                  entries.get("HERD_FEATURES") in {"none", "qwen4-sm75-routed"})
+    if sm75_qwen4:
+        check_qwen4_routed_abi_pin(root, report)
 
     check_cmake_balance(root, report)
     check_cmake_file_refs(root, report)
     check_no_legacy_patches(root, report, args.allow_legacy_patches)
     check_single_constructor(root, report)
     check_elf_fences(root, report)
-    features, modules = check_manifest_and_dag(root, report)
+    features, modules = check_manifest_and_dag(root, report, not sm75_qwen4)
     check_default_enabled_sync(root, report, features, modules)
     check_cet_flag_discipline(root, report)
     check_no_autoload_single_owner(root, report)
@@ -1835,15 +1860,13 @@ def main() -> int:
     check_config_export_gate_parity(root, report)
     check_standalone_upstream_paths(root, report)
     check_cpp_diamond_fixture(root, report)
-    check_batch_copy_draft_abi_pin(root, report)
-    check_grouped_moe_abi_pin(root, report)
+    check_batch_copy_draft_abi_pin(root, report, not sm75_qwen4)
+    check_grouped_moe_abi_pin(root, report, not sm75_qwen4)
     if args.build_dir:
-        cache = args.build_dir / "CMakeCache.txt"
         result = report.result("build_backend_contract")
         if not cache.is_file():
             result.add(False, f"missing CMake cache: {cache}")
         else:
-            entries = dict(re.findall(r"^([^/#:=]+):[^=]+=(.*)$", read_text(cache), re.M))
             if entries.get("STRATA_ENABLE_CUDA") == "ON":
                 result.add(entries.get("STRATA_ENABLE_HIP") == "OFF", "CUDA and HIP must not both be enabled")
                 result.add(entries.get("CMAKE_CUDA_ARCHITECTURES") == args.expected_cuda_arch,
@@ -1851,14 +1874,16 @@ def main() -> int:
                 commands = args.build_dir / "compile_commands.json"
                 if commands.is_file():
                     wanted = {"src/kernels/cuda/native_mmvq.cu": "grouped-moe",
-                              "src/poly/inkling2.cu": "turboquant-kv"}
+                              "src/poly/inkling2.cu": "turboquant-kv",
+                              "src/kernels/cuda/iq_kernels.cu": "qwen4-sm75-routed"}
                     enabled = set(entries.get("HERD_FEATURES", "").split(","))
                     padded = set()
                     for command in json.loads(read_text(commands)):
                         source = command.get("file", "")
                         tokens = command.get("arguments") or shlex.split(command.get("command", ""))
-                        if any(t.startswith("-Xcompiler=") and
-                               "-fpatchable-function-entry=16" in t.split("=", 1)[1].split(",") for t in tokens):
+                        host_flags = {flag for t in tokens if t.startswith("-Xcompiler=")
+                                      for flag in t.split("=", 1)[1].split(",")}
+                        if {"-fno-inline", "-fpatchable-function-entry=16"} <= host_flags:
                             padded.update(tu for tu in wanted if source.endswith("/" + tu))
                         if "/features/" in source and source.endswith(".hip"):
                             cuda_compile = (any(Path(arg).name == "nvcc" for arg in tokens) and

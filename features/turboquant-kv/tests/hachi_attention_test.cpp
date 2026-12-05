@@ -5,10 +5,14 @@
 #include "../include/turbo4_gpu.hpp"
 #include "../include/vmm_kv_plane.hpp"
 #include "turbo3_reference.hpp"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "../../yarn-rope/include/yarn_rows.hpp"
+#endif
 
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -2489,9 +2493,344 @@ static int benchmark_split_k(int n, bool adaptive = false) {
     return 0;
 }
 
+namespace {
+using namespace herd;
+constexpr auto cohort_codec = turbo3::KvCodec::kSaw4K4V;
+constexpr int cohort_seal = 16384, cohort_slots = 8, cohort_layers = 10;
+constexpr int cohort_rows = 16, cohort_qcells = kHeads * kDim, cohort_stride = kWidth / 2;
+constexpr float cohort_scale = 0.0625f;
+
+struct CohortCache {
+    vmm::VmmKvPlane k, v;
+    DevBuf<uint16_t> ks{size_t(cohort_seal + 512) * 4}, vs{ks.n};
+    hachi::LayerState bank;
+
+    void fill(int id, hipStream_t stream) {
+        constexpr int capacity = cohort_seal + 512;
+        require(k.reserve(capacity, cohort_stride) && v.reserve(capacity, cohort_stride), "reserve cohort VA");
+        vmm::VmmKvPlane* planes[]{&k, &v};
+        require(vmm::VmmKvPlane::ensure_mapped(planes, 2, 0, capacity, stream), "map cohort KV");
+        std::vector<uint8_t> codes(size_t(capacity) * cohort_stride);
+        std::vector<uint16_t> scales(ks.n);
+        for (int plane = 0; plane < 2; ++plane) {
+            for (int row = 0; row < capacity; ++row) {
+                for (int d = 0; d < cohort_stride; ++d) {
+                    const uint32_t x = uint32_t(id * 1559 + plane * 17159 + (row % 13) * 97 + d) * 0x9e3779b9u;
+                    codes[size_t(row) * cohort_stride + d] = uint8_t(((x % 15 + 9) & 15) |
+                        ((((x ^ (x >> 15)) % 15 + 9) & 15) << 4));
+                }
+                for (int d = 0; d < 4; ++d)
+                    scales[size_t(row) * 4 + d] = uint16_t(0x2300 + (row % 31) * 29 + d * 17);
+            }
+            upload(plane ? v.data() : k.data(), codes.data(), codes.size());
+            upload(plane ? vs.p : ks.p, scales.data(), scales.size() * sizeof(uint16_t));
+        }
+    }
+
+    turbo3::Turbo3SeqsRow describe(const float* q, float* out, const long long* at, int width, int room) {
+        turbo3::Turbo3SeqsRow row{};
+        row.q = q; row.out = out; row.at = at; row.tokens = width; row.keys = room;
+        row.k_codes = static_cast<const int8_t*>(k.data()); row.k_scales = ks.p;
+        row.v_blocks = static_cast<const uint8_t*>(v.data()); row.v_scales = vs.p; row.codec = cohort_codec;
+        return row;
+    }
+};
+
+template<class F> hipGraphExec_t cohort_graph(hipStream_t stream, F run) {
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture cohort");
+    run();
+    hip_check(hipStreamEndCapture(stream, &graph), "end cohort capture");
+    hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate cohort");
+    hip_check(hipGraphDestroy(graph), "destroy cohort capture");
+    return exec;
+}
+
+void exercise_hachi_cohort(hipStream_t stream, bool bench, bool profile) {
+    constexpr int max_room = 2 * cohort_seal;
+    const int nl = bench ? cohort_layers : 1;
+    const auto rope = hachi::RoPEParams::from_freq_base(64, 1000000.f);
+    DevBuf<float> q(size_t(cohort_rows) * cohort_qcells), output(q.n), reference(q.n);
+    DevBuf<long long> positions(cohort_rows * 2);
+#if defined(__HIP_PLATFORM_AMD__)
+    DevBuf<float> yarn_qg(bench ? 0 : q.n * 2), yarn_norm(bench ? 0 : kDim);
+    const strata::poly::RopeYarn yarn{0.5f, 1.f, 14.f, 22.f, 1.f + 0.1f * std::log(2.f)};
+#endif
+    DevBuf<float> scratch(16u << 20);
+    DevBuf<hachi::SkinnyCohort> device(nl);
+    DevBuf<turbo3::Turbo3SeqsRow> dense_device(bench ? 0 : 1);
+    std::array<hachi::SkinnyCohort, cohort_layers> descriptors{};
+    std::array<hachi::SkinnyLaunch, cohort_layers> shapes{};
+    std::vector<CohortCache> caches(size_t(nl * cohort_slots + !bench));
+    std::vector<float> sample(q.n);
+    for (size_t i = 0; i < sample.size(); ++i)
+        sample[i] = float(int((i * 193u ^ i / 77u) % 491) - 245) * 0.002f;
+    // Decode consumes post-RoPE Q in the SAW basis.
+    upload(q.p, sample.data(), sample.size() * sizeof(float));
+    saw4::rotate_query_h128(q.p, cohort_qcells, cohort_rows, stream);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (!bench) {
+        std::vector<float> qg(yarn_qg.n);
+        std::array<float, kDim> norm{};
+        norm.fill(1.f);
+        for (size_t h = 0; h < q.n / kDim; ++h)
+            std::copy_n(sample.data() + h * kDim, kDim, qg.data() + h * 2 * kDim);
+        upload(yarn_qg.p, qg.data(), qg.size() * sizeof(float));
+        upload(yarn_norm.p, norm.data(), norm.size() * sizeof(float));
+    }
+#endif
+    for (int slot = 0; slot < cohort_slots; ++slot) {
+        std::array<hachi::SealInput, cohort_layers> inputs{};
+        for (int il = 0; il < nl; ++il) {
+            auto& cache = caches[il * cohort_slots + slot];
+            cache.fill(il * cohort_slots + slot, stream);
+            auto row = cache.describe(q.p, output.p, positions.p, 1, max_room);
+            inputs[il] = {&cache.bank, row.k_codes, row.k_scales, row.v_blocks, row.v_scales,
+                          rope, nullptr, 0, -1};
+        }
+        hachi::Config cfg;
+        cfg.scb_rank_k = bench ? 80 : 48 + 16 * (slot % 3);
+        cfg.scb_head = slot % 2;
+        cfg.eb_head = 1 - cfg.scb_head;
+        cfg.eb_keep_ratio = 0.5f;
+        hachi::seal_slot(inputs.data(), nl, kDim, kKvHeads, cohort_seal, cohort_codec, cfg, stream,
+                         kHeads, cohort_scale);
+        for (int il = 0; il < nl; ++il) {
+            auto& cache = caches[il * cohort_slots + slot];
+            require(hachi::can_safely_punch(cache.bank, kKvHeads) && cache.bank.scb_rank_k == cfg.scb_rank_k,
+                    "cohort seal uses its selected rank");
+            require(cache.k.punch_hole(0, cohort_seal, stream) + cache.v.punch_hole(0, cohort_seal, stream) > 0 &&
+                    !cache.k.is_range_mapped(0, cohort_seal) && !cache.v.is_range_mapped(0, cohort_seal) &&
+                    cache.k.is_range_mapped(cohort_seal, cohort_seal + 512) &&
+                    cache.v.is_range_mapped(cohort_seal, cohort_seal + 512), "cohort has real prefix holes and a live tail");
+        }
+    }
+    if (!bench) caches.back().fill(cohort_slots + 1, stream);
+    hip_check(hipStreamSynchronize(stream), "finish sparse fixture");
+    std::array<long long, cohort_rows * 2> at{};
+    std::array<hachi::DecodeSlot, cohort_slots> inputs{};
+    int queries = 0;
+    auto setup = [&](const std::array<int, cohort_slots>& widths, int c, int frontier, int order,
+                     bool dense, bool separate) {
+        at.fill(0);
+        int offset = 0;
+        for (int s = 0; s < c; ++s) {
+            for (int t = 0; t < widths[s]; ++t) {
+                at[2 * (offset + t)] = frontier - s % 3 + t +
+                    (separate && t > 1 && (!dense || s != c - 1));
+                at[2 * (offset + t) + 1] = 262144 + 17 * s + t;
+            }
+            offset += widths[s];
+        }
+        upload(positions.p, at.data(), sizeof(at));
+        for (int il = 0; il < nl; ++il) {
+            offset = 0;
+            int n = 0;
+            for (int s = 0; s < c; ++s) {
+                const int slot = (s + order) % c;
+                const int width = widths[s];
+                if (dense && s == c - 1) break;
+                auto& cache = caches[il * cohort_slots + slot];
+                const int room = bench || !separate ? max_room : std::max(1, frontier + 1);
+                auto row = cache.describe(q.p + offset * cohort_qcells, output.p + offset * cohort_qcells,
+                                          positions.p + 2 * offset, width, room);
+                if (separate) {
+                    row.at_stride = 2;
+                    row.second_room = max_room;
+                    row.room_change = 1 + s % width;
+                }
+                inputs[n++] = {&cache.bank, row};
+                offset += width;
+            }
+            descriptors[il] = {};
+            require(hachi::plan_decode_slots(inputs.data(), n, scratch.p, scratch.n, stream,
+                descriptors[il], shapes[il], queries), "build sparse cohort descriptors");
+        }
+        upload(device.p, descriptors.data(), size_t(nl) * sizeof(descriptors[0]));
+    };
+    auto rotate_yarn = [&] {
+#if defined(__HIP_PLATFORM_AMD__)
+        saw4::rotate_query_yarn_h128(yarn_qg.p, yarn_norm.p, q.p, kHeads, rope.n_rot, rope.theta_scale,
+                                    1e-6f, cohort_rows, positions.p, yarn, stream);
+#endif
+    };
+    auto replay = [&](hipGraphExec_t graph) { hip_check(hipGraphLaunch(graph, stream), "replay Hachi cohort"); };
+    auto fetch = [&](const float* p, int rows) {
+        hip_check(hipStreamSynchronize(stream), "wait for cohort outputs");
+        std::vector<float> data(size_t(rows) * cohort_qcells);
+        download(data.data(), p, data.size() * sizeof(float));
+        return data;
+    };
+    if (bench) {
+        size_t free_before, free_after, total_memory;
+        hip_check(hipMemGetInfo(&free_before, &total_memory), "sample resident fixture VRAM");
+        hipEvent_t begin{}, end{};
+        hip_check(hipEventCreate(&begin), "create cohort begin event");
+        hip_check(hipEventCreate(&end), "create cohort end event");
+        hipDeviceProp_t prop{};
+        hip_check(hipGetDeviceProperties(&prop, 0), "cohort benchmark device");
+        std::printf("device=%s seal=%d rank=80 kept=%d layers=%d\n", prop.name, cohort_seal,
+                    caches.front().bank.eb_kept, nl);
+        for (int c : {4, 6, 8}) for (int advance : {12, 192}) for (bool multi : {false, true}) {
+            if (profile && (c != 8 || advance != 12 || !multi)) continue;
+            std::array<int, cohort_slots> widths{};
+            std::fill_n(widths.begin(), c, 1);
+            if (multi) for (int draft = 0; draft < 8; ++draft) ++widths[draft / 3];
+            setup(widths, c, cohort_seal + advance, 0, false, false);
+            const auto graph = cohort_graph(stream, [&] {
+                for (int il = 0; il < nl; ++il)
+                    hachi::decode_slots_device(device.p + il, queries, shapes[il], cohort_scale, stream);
+            });
+            for (int warm = 0; warm < 4; ++warm) replay(graph);
+            if (profile) {
+                hip_check(hipStreamSynchronize(stream), "finish four profiled Hachi rounds");
+                hip_check(hipGraphExecDestroy(graph), "destroy profiled cohort");
+                continue;
+            }
+            std::array<float, 5> times{};
+            for (float& ms : times) {
+                constexpr int rounds = 6;
+                hip_check(hipEventRecord(begin, stream), "start cohort timing");
+                for (int i = 0; i < rounds; ++i) replay(graph);
+                hip_check(hipEventRecord(end, stream), "end cohort timing");
+                hip_check(hipEventSynchronize(end), "wait cohort timing");
+                hip_check(hipEventElapsedTime(&ms, begin, end), "cohort timing");
+                ms /= rounds;
+            }
+            std::sort(times.begin(), times.end());
+            // Both service arms seal 16K: model the observed early Warm and
+            // longer Cold decode frontiers, not service admission or temperature.
+            std::printf("%s B%d R=%d ms/round=%.6f min=%.6f max=%.6f\n", advance == 12 ? "Warm" : "Cold",
+                        c, queries, times[2], times.front(), times.back());
+            hip_check(hipGraphExecDestroy(graph), "destroy timed cohort");
+        }
+        hip_check(hipEventDestroy(begin), "destroy cohort begin event");
+        hip_check(hipEventDestroy(end), "destroy cohort end event");
+        hip_check(hipMemGetInfo(&free_after, &total_memory), "sample resident VRAM after replay");
+        std::printf("resident_fixture_free_bytes before=%zu after=%zu\n", free_before, free_after);
+    } else {
+        float worst = 0.f;
+        for (int c = 1; c <= cohort_slots; ++c) {
+            std::array<int, cohort_slots> widths{};
+            std::fill_n(widths.begin(), c, 2);
+            setup(widths, c, cohort_seal, 0, false, false);
+            const auto shape = shapes[0];
+            // Fixed graph arguments; rank mix, order, sparse/dense split,
+            // descriptor addresses, and causal positions are replay data.
+            const auto graph = cohort_graph(stream, [&] {
+                rotate_yarn();
+                turbo3::attend_saw4_device(dense_device.p, 1, 4, turbo3::saw_split_count(max_room),
+                                          kKvHeads, cohort_scale, stream);
+                hachi::decode_slots_device(device.p, cohort_rows, shape, cohort_scale, stream);
+            });
+            for (int width = 1; width <= 4; ++width) for (int frontier : {61, cohort_seal / 2, cohort_seal - 2, cohort_seal + 91}) {
+                std::fill_n(widths.begin(), c, 1);
+                widths[0] = width;
+                for (int i = 1, left = cohort_rows - c - width + 1; i < c; ++i) {
+                    const int extra = std::min(left, (width + i) % 4);
+                    widths[i] += extra;
+                    left -= extra;
+                }
+                // Keep all newly introduced ranks in the same captured rank grid.
+                const bool dense = c > 1 && (c > 3 || width == 4);
+                const int order = (width + 1) % c;
+                const bool separate = frontier < cohort_seal;
+                setup(widths, c, frontier, order, dense, separate);
+                const int total = queries + (dense ? widths[c - 1] : 0);
+                turbo3::Turbo3SeqsRow dense_row{};
+                if (dense) {
+                    dense_row = caches.back().describe(q.p + queries * cohort_qcells, output.p + queries * cohort_qcells,
+                        positions.p + 2 * queries, widths[c - 1], max_room);
+                    dense_row.score = scratch.p;
+                    dense_row.score_stride = dense_row.tokens * turbo3::saw_record_floats(max_room);
+                }
+                upload(dense_device.p, &dense_row, sizeof(dense_row));
+                auto dense_oracle_rows = [&](float* out) {
+                    if (!dense) return;
+                    auto row = dense_row;
+                    row.out = out + queries * cohort_qcells;
+                    for (int t = 0; t < row.tokens; ++t) {
+                        auto* qrow = row.q + t * cohort_qcells;
+                        turbo3::attend_split_k_decode(qrow, row.k_codes, row.k_scales, row.v_blocks,
+                            row.out + t * cohort_qcells, kDim, kHeads, kKvHeads, at[2 * (queries + t)], 1,
+                            false, cohort_scale, stream, false, scratch.p, 0,
+                            turbo3::saw_record_floats(max_room), nullptr, max_room, false, row.v_scales, cohort_codec);
+                    }
+                };
+                rotate_yarn();
+                for (int i = 0, s = 0; i < queries; ++s) {
+                    const auto& input = inputs[s];
+                    const auto& row = input.rows;
+                    for (int t = 0; t < row.tokens; ++t, ++i) {
+                        require(hachi::decode_layer(*input.seal, row.q + t * cohort_qcells, row.k_codes,
+                            row.k_scales, row.v_blocks, row.v_scales, reference.p + i * cohort_qcells,
+                            kDim, kHeads, kKvHeads, separate ? at[2 * i] : at[2 * (i - t)] + t,
+                            1, false, cohort_scale, nullptr, row.room(t), cohort_codec, stream, rope),
+                            "independent Hachi causal oracle");
+                    }
+                }
+                dense_oracle_rows(reference.p);
+                const auto expected = fetch(reference.p, total);
+                turbo3::attend_saw4_device(dense_device.p, 1, 4, turbo3::saw_split_count(max_room),
+                                          kKvHeads, cohort_scale, stream);
+                require(hachi::decode_slots(inputs.data(), c - dense, scratch.p, scratch.n,
+                    cohort_scale, stream), "eager cohort");
+                const auto eager = fetch(output.p, total);
+                for (size_t i = 0; i < eager.size(); ++i) {
+                    const float error = std::abs(eager[i] - expected[i]);
+                    if (!std::isfinite(error) || error > 1e-5f) {
+                        std::fprintf(stderr, "FAIL: C=%d width=%d frontier=%d row=%zu col=%zu dense=%d got=%.9g ref=%.9g\n",
+                                     c, width, frontier, i / cohort_qcells, i % cohort_qcells,
+                                     int(i / cohort_qcells >= size_t(queries)), eager[i], expected[i]);
+                        std::exit(1);
+                    }
+                    worst = std::max(worst, error);
+                }
+                hip_check(hipMemsetAsync(output.p, 0xff, output.n * sizeof(float), stream), "poison replay output");
+                replay(graph);
+                const auto got = fetch(output.p, total);
+                require(!std::memcmp(got.data(), eager.data(), eager.size() * sizeof(float)), "cohort graph equals eager");
+                // A live draft may see a changed V row while the earlier
+                // anchors, and all other slots, must be unaffected.
+                if (c == 4 && width == 4 && frontier == cohort_seal + 91) {
+                    constexpr int future = cohort_seal + 93;
+                    auto* scales = caches[order].vs.p + 4 * future;
+                    uint16_t old[4], changed[]{0x5400, 0x5400, 0x5400, 0x5400};
+                    download(old, scales, sizeof(old));
+                    upload(scales, changed, sizeof(changed));
+                    replay(graph);
+                    const auto after = fetch(output.p, total);
+                    const size_t first = 2 * cohort_qcells, last = 4 * cohort_qcells;
+                    require(!std::memcmp(after.data(), got.data(), first * sizeof(float)) &&
+                            !std::memcmp(after.data() + last, got.data() + last, (got.size() - last) * sizeof(float)),
+                            "future V must not affect earlier causal rows or other slots");
+                    require(!std::equal(after.begin() + first, after.begin() + last, got.begin() + first),
+                            "visible draft must respond to changed V");
+                    upload(scales, old, sizeof(old));
+                }
+            }
+            hip_check(hipGraphExecDestroy(graph), "destroy reusable cohort");
+        }
+        std::printf("PASS: sparse mixed-rank cohort C=1..8, widths=1..4, YaRN eager==graph; max_abs=%.9g\n", worst);
+    }
+}
+
+int check_hachi_cohort(bool bench, bool profile = false) {
+    hipStream_t stream;
+    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create cohort stream");
+    exercise_hachi_cohort(stream, bench, profile);
+    hip_check(hipStreamDestroy(stream), "destroy cohort stream");
+    return 0;
+}
+} // namespace
+
 int run_multislot(const char* mode);
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--check-hachi-cohort") == 0) return check_hachi_cohort(false);
+    if (argc == 2 && std::strcmp(argv[1], "--bench-hachi-cohort") == 0) return check_hachi_cohort(true);
+    if (argc == 2 && std::strcmp(argv[1], "--profile-hachi-cohort") == 0) return check_hachi_cohort(true, true);
     if (argc == 2 && std::strcmp(argv[1], "--check-multislot") == 0) return run_multislot("check");
     if (argc == 2 && std::strcmp(argv[1], "--bench-multislot") == 0) return run_multislot("bench");
     if (argc == 2 && std::strcmp(argv[1], "--check-multislot-vmm") == 0) return run_multislot("vmm");
