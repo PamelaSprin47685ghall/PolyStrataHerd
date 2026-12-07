@@ -8,6 +8,7 @@
     "--no-graphs",
     "--vram-reserve-mib", "512",
     "--expert-gpu-reserve-mib", "0",
+    "--ram-experts-mib", "-1",
     "--lookup", "3",
     "--conversation-cache-mib", "2048"
   ],
