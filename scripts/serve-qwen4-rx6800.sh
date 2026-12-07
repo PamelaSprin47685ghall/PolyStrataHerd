@@ -18,7 +18,9 @@ export HERD_SEAM_TRACE="${HERD_SEAM_TRACE:-1}"
 #   2. BFLA prefill (RATIO=0.20, MIN_KEYS=256, SINK=2, RECENT=2, TAIL=32 -> ~+0.051 nats)
 #   3. HachiWare decode (MIN_KEYS=512, EB_KEEP=0.18, RANK=32/48, SINK=32, RECENT=64 -> ~+0.060 nats; --no-graphs)
 #   4. LeapQuant V3 GDN compact state (RANK=4, WINDOW=4 -> ~0.044 nats)
-# Plus grouped-moe, batch-copy-draft (with HERD_PREFILL_OVER_DECODE=1), resident-trim, stable-checkpoint.
+# Plus grouped-moe (measured +10.6% on Qwen4 batch=4 at 165.9 vs 150.0 tok/s),
+# batch-copy-draft (HERD_PREFILL_OVER_DECODE=1), resident-trim, stable-checkpoint.
+# Vision runs on CPU (0 MiB VRAM) with --vram-reserve-mib 256 so all 10,496/10,496 routed experts fit in VRAM.
 # Context is native 1M (1048576), so YaRN scaling is disabled.
 export HERD_MODULES="${HERD_MODULES:-turboquant-kv,leapquant-v3,grouped-moe,batch-copy-draft,resident-trim,stable-checkpoint}"
 export HERD_TQ_KV="${HERD_TQ_KV:-saw4k4v}"

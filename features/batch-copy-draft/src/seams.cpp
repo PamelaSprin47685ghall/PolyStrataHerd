@@ -140,6 +140,8 @@ struct Settings { void* session; Engine* engine; int lookup; };
 thread_local Settings configured{};
 thread_local Serving* serving = nullptr;
 thread_local const Engine* verifying = nullptr;
+thread_local void* prefill_session = nullptr;
+thread_local const void* prefill_slot_vector = nullptr;
 
 [[noreturn]] void refuse(const char* reason) {
     std::fprintf(stderr, "[herd] batch-copy-draft: %s\n", reason);
@@ -199,9 +201,11 @@ struct PrefillGuard {
     PrefillGuard() : active(prefill_over_decode_enabled()) {
         if (!active) return;
         in_prefill_over_decode = true;
-        if (serving && serving->slot_vector && serving->engine) {
-            const int n = serving->engine->sequences() - 1;
-            auto slots = contiguous_slots(serving->slot_vector, n);
+        const void* slot_vec = serving && serving->slot_vector ? serving->slot_vector : prefill_slot_vector;
+        const Engine* eng = serving && serving->engine ? serving->engine : configured.engine;
+        if (slot_vec && eng && eng->sequences() > 1) {
+            const int n = eng->sequences() - 1;
+            auto slots = contiguous_slots(slot_vec, n);
             for (int b = 0; b < n; ++b) {
                 Slot sl{slots.data() + size_t(b) * sizeof(SlotLayout)};
                 if (sl.active()) ++paused_slots;
@@ -305,16 +309,16 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
         return original_generate(self, ids, pictures, pad, turn, max_new, sampling, stop,
                                  on_token, on_progress, cb, prefill);
     };
-    if (!serving || serving->session != self) return run(between);
-    // take_pictures replaces image rows with negative cache IDs. The custom
-    // co-read path below cannot replay image embeddings, so reject before it
-    // mutates pending reads or sequence state.
-    if (!herd::batch_copy::text_only(ids.data(), ids.size()))
-        throw std::runtime_error("batch-copy-draft: SVE1 image prompts are incompatible with batch copy");
+    if (self != prefill_session) return run(between);
 
     PrefillGuard prefill_guard;
 
     if (!between) return run(between);
+    if (!serving || serving->session != self || !herd::batch_copy::text_only(ids.data(), ids.size())) {
+        // Native drafters (e.g. Qwen4 blk.40) and image prompts bypass batch-copy
+        // co-read while still honoring prefill-over-decode preemption.
+        return run(prefill_over_decode_enabled() ? nullptr : between);
+    }
     auto* session_bytes = static_cast<std::byte*>(self);
     const auto& co = *reinterpret_cast<const std::vector<Engine::CoRead>*>(session_bytes + co_read_offset);
     if (co.empty()) {
@@ -397,6 +401,13 @@ void session(void* self, Engine* e, Tokens* eos, const void* flags, int lookup) 
 
 int serve(void* self) {
     if (configured.session != self) refuse("serve did not receive the audited Session ABI");
+    struct PrefillScope {
+        ~PrefillScope() {
+            prefill_session = nullptr;
+            prefill_slot_vector = nullptr;
+        }
+    } prefill_scope;
+    prefill_session = self;
     Engine* e = configured.engine;
     const char* nocopy = std::getenv("HERD_BATCH_COPY_NOCOPY");
     const int width = nocopy && std::strcmp(nocopy, "1") == 0 ? 0 :
@@ -458,17 +469,15 @@ bool pop_for(void* lines, std::string& line, double ms) {
     return ready;
 }
 bool writing(const void* closure) {
-    if (serving) serving->slot_vector = get<const void*>(closure, 0);
+    const void* vec = get<const void*>(closure, 0);
+    prefill_slot_vector = vec;
+    if (serving) serving->slot_vector = vec;
     return original_writing(closure);
 }
 bool parse_gen(const std::string& line, long long& max_new, SamplingLayout& sampling, int32_t& pad,
                int64_t& turn, std::string& file, Tokens& ids, bool& prefill,
                std::vector<uint64_t>& img_keys, const Tokens* bin_ids) {
     const bool parsed = original_parse_gen(line, max_new, sampling, pad, turn, file, ids, prefill, img_keys, bin_ids);
-    if (serving && parsed && !file.empty()) {
-        std::fprintf(stderr, "[herd] batch-copy-draft: SVE1 image prompts are incompatible with batch copy\n");
-        return false;
-    }
     if (!serving || serving->admission < 0 || !parsed || max_new != 1 || prefill || turn != -1 || !file.empty())
         return parsed;
     auto& run = *serving;

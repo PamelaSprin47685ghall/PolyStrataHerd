@@ -45,13 +45,18 @@ if(HERD_FEATURE_BATCH_COPY_DRAFT_ENABLED)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_test.py $<TARGET_FILE:strata-poly>)
         add_test(NAME herd.batch_copy_draft_prefill_over_decode_self COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/prefill_over_decode_test.py --self-test)
+        add_test(NAME herd.batch_copy_draft_qwen4_pod_vision_self COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_pod_vision_test.py --self-test)
         add_test(NAME herd.batch_copy_draft_bgen COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/bgen_test.py $<TARGET_FILE:strata-poly>)
         add_test(NAME herd.batch_copy_draft_prefill_over_decode COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/prefill_over_decode_test.py $<TARGET_FILE:strata-poly>)
+        add_test(NAME herd.batch_copy_draft_qwen4_pod_vision COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_pod_vision_test.py $<TARGET_FILE:strata-poly>)
         add_test(NAME herd.batch_copy_draft_qwen4_bgen COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/inkling_bgen_test.py $<TARGET_FILE:strata-poly> qwen4)
-        set(_bcopy_gpu_tests herd.batch_copy_draft_qwen4_bgen herd.batch_copy_draft_bgen herd.batch_copy_draft_prefill_over_decode)
+        set(_bcopy_gpu_tests herd.batch_copy_draft_qwen4_bgen herd.batch_copy_draft_bgen
+            herd.batch_copy_draft_prefill_over_decode herd.batch_copy_draft_qwen4_pod_vision)
         if(STRATA_ENABLE_CUDA)
             add_test(NAME herd.batch_copy_draft_inkling_bgen COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/inkling_bgen_test.py $<TARGET_FILE:strata-poly>)

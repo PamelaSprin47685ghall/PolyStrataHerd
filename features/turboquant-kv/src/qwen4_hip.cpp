@@ -695,7 +695,7 @@ void q4planes(const Qwen4* e, Fn&& fn) {
         if (p.key_scales) fn(b.k_scales, p.key_scales, 1);
         fn(b.v_codes, p.value_codes, 1);
         if (p.value_scales) fn(b.v_scales, p.value_scales, 1);
-        if (b.idx_block > 0) fn(b.idx_pool, size_t(e->idx_dim_) * sizeof(float), b.idx_block);
+        if (b.idx_block > 0 && b.idx_pool) fn(b.idx_pool, size_t(e->idx_dim_) * sizeof(float), b.idx_block);
     }
 }
 
