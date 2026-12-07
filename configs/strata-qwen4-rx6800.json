@@ -1,0 +1,30 @@
+{
+  "exe": "/home/kunweiz/PolyStrataHerd/build/wip-sage/upstream/strata-poly",
+  "args": [
+    "--model", "/home/kunweiz/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-merged.gguf",
+    "--max-context", "1048576",
+    "--batch", "4",
+    "--kv", "q8_0",
+    "--no-graphs",
+    "--vram-reserve-mib", "512",
+    "--expert-gpu-reserve-mib", "0",
+    "--lookup", "3",
+    "--conversation-cache-mib", "auto"
+  ],
+  "tokenizer": "/home/kunweiz/PolyStrataHerd/runtime/qwen4-35b-a3b/tokenizer",
+  "model_name": "qwen4-35b-a3b",
+  "log": "/home/kunweiz/PolyStrataHerd/runtime/qwen4-35b-a3b/engine.log",
+  "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+  "answer_room": false,
+  "reasoning_budget_tokens": 0,
+  "fit_max_tokens": true,
+  "vision": {
+    "exe": "/home/kunweiz/PolyStrataHerd/build/vision-hip/bin/strata-vision-hip",
+    "cpu_exe": "/home/kunweiz/PolyStrataHerd/build/vision-cpu/strata-vision",
+    "mmproj": "/home/kunweiz/models/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf",
+    "model": "/home/kunweiz/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-merged.gguf",
+    "gpu": true,
+    "elastic": false,
+    "max_tokens": 1024
+  }
+}

@@ -1,0 +1,882 @@
+#include "qwen4_hip.hpp"
+
+#if defined(STRATA_USE_HIP)
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <attention_gpu.hpp>
+#include <bfla_prefill.hpp>
+#include <hachi_gpu.hpp>
+#include <herd/patch.hpp>
+#include <herd_kv/qwen4_cache_binding.hpp>
+#include <kv_storage_layout.hpp>
+#include <mmq.hpp>
+#include <qwen4.hpp>
+#include <qwen4_kernels.hpp>
+#include <runtime.hpp>
+#include <saw4_gpu.hpp>
+#include <strata/kernels/native_mmvq.hpp>
+#include <strata/poly/kernels.hpp>
+#include <turbo3_gpu.hpp>
+#include <turbo4_gpu.hpp>
+
+namespace herd::turbo_kv::qwen4_hip {
+namespace {
+
+using namespace strata::poly;
+using herd::turbo3::KvCodec;
+
+Config g_cfg{};
+
+// Chesterton fence #4: trivially-initialized atomic spinlock (never namespace std::mutex).
+struct SpinLock {
+    std::atomic<bool> locked{false};
+    void lock() noexcept {
+        while (locked.exchange(true, std::memory_order_acquire)) {
+            while (locked.load(std::memory_order_relaxed)) {}
+        }
+    }
+    void unlock() noexcept { locked.store(false, std::memory_order_release); }
+};
+
+struct SpinGuard {
+    SpinLock& lock;
+    explicit SpinGuard(SpinLock& l) noexcept : lock(l) { lock.lock(); }
+    ~SpinGuard() { lock.unlock(); }
+    SpinGuard(const SpinGuard&) = delete;
+    SpinGuard& operator=(const SpinGuard&) = delete;
+};
+
+SpinLock g_lock;
+
+struct SlotKey {
+    const Engine* engine;
+    int slot;
+    bool operator==(const SlotKey& o) const noexcept { return engine == o.engine && slot == o.slot; }
+};
+
+struct SlotHash {
+    std::size_t operator()(const SlotKey& k) const noexcept {
+        return std::size_t(reinterpret_cast<std::uintptr_t>(k.engine)) ^
+               (std::size_t(k.slot) * std::size_t(0x9e3779b97f4a7c15ull));
+    }
+};
+
+struct ObsBuf {
+    float* d_obs_q = nullptr;
+    size_t cap_floats = 0;
+    int count = 0;
+    int64_t start_pos = -1;
+    int64_t end_pos = -1;
+
+    void clear_meta() noexcept {
+        count = 0;
+        start_pos = -1;
+        end_pos = -1;
+    }
+
+    float* ensure(size_t need) {
+        if (need <= cap_floats && d_obs_q) return d_obs_q;
+        if (d_obs_q) {
+            (void)cudaFree(d_obs_q);
+            d_obs_q = nullptr;
+            cap_floats = 0;
+        }
+        ck(cudaMalloc(&d_obs_q, need * sizeof(float)), "Qwen4 Hachi obs_q");
+        cap_floats = need;
+        return d_obs_q;
+    }
+};
+
+struct Q4SlotState {
+    std::vector<herd::bfla::LayerIndex> bfla_layers;
+    herd::bfla::PromptFrontier prompt;
+    std::vector<herd::hachi::LayerState> hachi_layers;
+    std::vector<ObsBuf> obs;
+    std::vector<const void*> layer_keys;
+};
+
+std::unordered_map<SlotKey, Q4SlotState*, SlotHash>& slot_table() {
+    static auto* table = new std::unordered_map<SlotKey, Q4SlotState*, SlotHash>();
+    return *table;
+}
+
+Q4SlotState& slot_begin(const Qwen4* e, int slot) {
+    SpinGuard guard(g_lock);
+    auto& table = slot_table();
+    const SlotKey key{e, slot};
+    auto it = table.find(key);
+    Q4SlotState* st = nullptr;
+    if (it == table.end()) {
+        st = new Q4SlotState();
+        table.emplace(key, st);
+    } else {
+        st = it->second;
+    }
+    const size_t n = e->blocks_.size();
+    if (st->bfla_layers.size() != n) st->bfla_layers.resize(n);
+    if (st->hachi_layers.size() != n) st->hachi_layers.resize(n);
+    if (st->obs.size() != n) st->obs.resize(n);
+    if (st->layer_keys.size() != n) st->layer_keys.resize(n, nullptr);
+    return *st;
+}
+
+Q4SlotState* slot_find(const Qwen4* e, int slot) {
+    SpinGuard guard(g_lock);
+    auto& table = slot_table();
+    auto it = table.find(SlotKey{e, slot});
+    return it == table.end() ? nullptr : it->second;
+}
+
+void reset_slot_state(Q4SlotState& st) {
+    st.prompt.reset();
+    for (auto& idx : st.bfla_layers) idx.reset();
+    for (auto& bank : st.hachi_layers) bank.reset();
+    for (auto& ob : st.obs) ob.clear_meta();
+    std::fill(st.layer_keys.begin(), st.layer_keys.end(), nullptr);
+}
+
+void release_engine(const Engine* e) {
+    std::vector<Q4SlotState*> dead;
+    {
+        SpinGuard guard(g_lock);
+        auto& table = slot_table();
+        for (auto it = table.begin(); it != table.end();) {
+            if (it->first.engine == e) {
+                if (it->second) dead.push_back(it->second);
+                it = table.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto* st : dead) {
+        for (auto& ob : st->obs) {
+            if (ob.d_obs_q) (void)cudaFree(ob.d_obs_q);
+            ob.d_obs_q = nullptr;
+            ob.cap_floats = 0;
+        }
+        delete st;
+    }
+}
+
+const herd::bfla::Config& bfla_cfg() {
+    static const herd::bfla::Config c = herd::bfla::parse_config_from_env();
+    return c;
+}
+
+const herd::hachi::Config& hachi_cfg() {
+    static const herd::hachi::Config c = herd::hachi::parse_config_from_env();
+    return c;
+}
+
+bool trace_on() {
+    static const bool on = std::getenv("HERD_SEAM_TRACE") != nullptr;
+    return on;
+}
+
+bool is_saw4() noexcept { return g_cfg.mode == Mode::kSaw4K4V; }
+bool is_turbo4() noexcept { return g_cfg.mode == Mode::kTurbo4K3V; }
+
+const char* layout_name() noexcept {
+    if (is_saw4()) return "saw4k4v";
+    if (is_turbo4()) return "turbo4k3v";
+    return "turbo3v";
+}
+
+KvCodec codec() noexcept {
+    if (is_saw4()) return KvCodec::kSaw4K4V;
+    if (is_turbo4()) return KvCodec::kTurbo4K3V;
+    return KvCodec::kTurbo3V;
+}
+
+herd::turbo_kv::Planes planes(int width) {
+    const size_t groups = size_t(width / 128);
+    if (is_saw4()) return {64 * groups, 2 * groups, 64 * groups, 2 * groups};
+    if (is_turbo4()) return {66 * groups, 0, 50 * groups, 0};
+    return {size_t(width), 8 * groups, 50 * groups, 0};
+}
+
+[[noreturn]] void fail(const char* msg) {
+    throw std::runtime_error(std::string("turboquant-kv: ") + msg);
+}
+
+bool q4compressed(const Qwen4* e) {
+    return e->opt_.kv_format == KvFmt::kQ8_0 && !e->basinkv_on() && !e->kv_ring();
+}
+
+void (*original_q4geometry)(Qwen4*) = nullptr;
+void q4geometry(Qwen4* e) {
+    original_q4geometry(e);
+    if ((g_cfg.bfla || g_cfg.hachi) && !q4compressed(e))
+        fail("Qwen4 (qwen4exp) BFLA/Hachi require resident compressed KV");
+    if ((g_cfg.bfla || g_cfg.hachi) && e->opt_.graphs)
+        fail("Qwen4 (qwen4exp) BFLA/Hachi require --no-graphs");
+    if (g_cfg.hachi && e->n_kv_ != 2)
+        fail("Qwen4 (qwen4exp) Hachi requires two KV heads");
+    if (!q4compressed(e)) {
+        if (trace_on())
+            std::fprintf(stderr, "[herd] Qwen4 native KV (--kv is not q8_0, BasinKV, or streamed KV)\n");
+        return;
+    }
+    if (e->head_dim_ != 256 || e->n_head_ / e->n_kv_ > 8)
+        fail("Qwen4 (qwen4exp) compressed KV requires 256-wide heads and at most eight query heads per KV head");
+    const int window = std::max(2, e->opt_.window ? e->opt_.window : 8);
+    for (size_t i = 0; i < e->compress_ratios_.size(); ++i) {
+        const int ratio = e->compress_ratios_[i];
+        if (ratio > 0 && !e->rec_layers_[i] &&
+            (e->idx_dim_ < e->n_rot_ || ratio > Qwen4::kIdxRawRing - window ||
+             ratio > e->idx_top_k_ || e->idx_top_k_ % ratio))
+            fail("Qwen4 (qwen4exp) incompatible QSA indexer geometry");
+    }
+}
+
+struct Cache {
+    int8_t* k;
+    uint16_t* ks;
+    int8_t* v;
+    uint16_t* vs;
+};
+
+Cache q4cache(Qwen4* e, const Qwen4::Block& b, int seq) {
+    if (seq == e->bound()) return {b.k_codes, b.k_scales, b.v_codes, b.v_scales};
+    auto buf = [&](auto* p) { return p ? static_cast<decltype(p)>(e->seq_buf(seq, p)) : nullptr; };
+    return {buf(b.k_codes), buf(b.k_scales), buf(b.v_codes), buf(b.v_scales)};
+}
+
+void store(Cache c, const float* k, const float* v, int width, int64_t pos, int n, const long long* at, void* st) {
+    if (is_saw4()) {
+        herd::saw4::store_key(k, c.k, c.ks, width, pos, n, at, st);
+        herd::saw4::store_value(v, c.v, c.vs, width, pos, n, at, st);
+    } else {
+        if (is_turbo4()) herd::turbo4::store_key(k, c.k, width, pos, n, at, st);
+        else herd::turbo3::store_key(k, c.k, width, pos, n, at, 0, st);
+        herd::turbo3::store(v, c.v, width, pos, n, at, 0, st);
+    }
+}
+
+void q4alloc(Qwen4* e) {
+    if (!q4compressed(e)) {
+        reinterpret_cast<herd::qwen4_cache::Allocate>(herd::qwen4_cache::original)(e);
+        herd::qwen4_cache::bind_recurrent(*e);
+        return;
+    }
+    herd::qwen4_cache::bind_recurrent(*e);
+    const auto p = planes(e->n_kv_ * e->head_dim_);
+    const size_t idx_bytes = size_t(e->idx_dim_) * sizeof(float);
+    int min_ratio = 0;
+    for (int il = 0; il < int(e->blocks_.size()); ++il) {
+        auto& b = e->blocks_[il];
+        if (!e->runs(il) || b.gdn) continue;
+        b.k_codes = static_cast<int8_t*>(e->kv_alloc(p.key_codes, 1));
+        b.k_scales = p.key_scales ? static_cast<uint16_t*>(e->kv_alloc(p.key_scales, 1)) : nullptr;
+        b.v_codes = static_cast<int8_t*>(e->kv_alloc(p.value_codes, 1));
+        b.v_scales = p.value_scales ? static_cast<uint16_t*>(e->kv_alloc(p.value_scales, 1)) : nullptr;
+        if (b.idx_block > 0) {
+            b.idx_raw_ring = static_cast<float*>(e->seq_alloc(Qwen4::kIdxRawRing * idx_bytes, "QSA indexer raw ring"));
+            b.idx_pool = static_cast<float*>(e->kv_alloc(idx_bytes, b.idx_block));
+            min_ratio = min_ratio ? std::min(min_ratio, b.idx_block) : b.idx_block;
+        }
+    }
+    if (g_cfg.bfla || g_cfg.hachi) (void)slot_begin(e, e->bound());
+    if (e->axes_) return;
+
+    constexpr size_t budget = size_t(16) << 20;
+    const size_t dense_per_row = size_t(e->n_head_) * e->opt_.max_context;
+    e->chunk_ = int(std::clamp<size_t>(budget / dense_per_row, 1, e->rows_));
+    const size_t dense = size_t(e->chunk_) * dense_per_row;
+    const size_t split = size_t(e->n_head_) * herd::turbo3::split_record_floats(e->opt_.max_context);
+    const size_t index = min_ratio ? size_t(std::max(e->opt_.window, 2)) * (e->opt_.max_context / min_ratio) : 0;
+    const size_t prefill_min = herd::turbo3::prefill_reserve_floats(e->n_head_, e->head_dim_) + size_t(4) * e->n_head_;
+    // On HIP, Qwen4::assign_scratch() allocates e->score_ = fbuf(e->score_floats_).
+    e->score_floats_ = std::max({dense, split, index, prefill_min});
+
+    e->axes_ = static_cast<int32_t*>(e->dmalloc(size_t(e->rows_) * 3 * sizeof(int32_t), "Qwen4 rotary positions"));
+    e->blk_axes_ = static_cast<int32_t*>(e->dmalloc(size_t(e->rows_) * 3 * sizeof(int32_t), "Qwen4 indexer rotary positions"));
+    e->h_axes_.resize(size_t(e->rows_) * 3);
+    e->h_blk_axes_.resize(size_t(e->rows_) * 3);
+    const size_t counters = sizeof(unsigned) * size_t(std::max({16, (e->hc_lr_ + 31) / 32, (e->n_embd_ + 31) / 32}));
+    e->gr_q8_cnt_ = static_cast<unsigned*>(e->dmalloc(counters, "GR Q8_1 counters"));
+    e->zero_vram(e->gr_q8_cnt_, counters);
+    if (e->hc_lr_ % 32 == 0)
+        e->gr_lo_q8_ = e->dmalloc(8 * strata::kernels::native_q8_1_bytes(e->hc_lr_), "GR lo Q8_1 scratch");
+    if (e->has_ple_ && e->runs(e->ple_layer_)) {
+        e->ple_ring_.assign(size_t(e->opt_.batch + 1), {});
+        for (auto& ring : e->ple_ring_) ring.fill(e->ple_eos_);
+        const size_t rows = size_t(e->rows_);
+        e->ple_idx_.resize(rows * size_t(e->ple_n_heads_));
+        e->h_ple_emb_ = static_cast<float*>(e->hmalloc(rows * size_t(e->ple_dim_) * sizeof(float), "pinned PLE embeddings"));
+        cudaStream_t stream = nullptr;
+        ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "ple_stream");
+        e->ple_stream_ = stream;
+        cudaEvent_t event = nullptr;
+        ck(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "ev_ple");
+        e->ev_ple_ = event;
+        e->start_ple_warmer();
+    }
+}
+
+void (*original_q4store)(Qwen4*, Qwen4::Block&, int64_t, int, bool) = nullptr;
+void q4store(Qwen4* e, Qwen4::Block& b, int64_t pos, int n, bool projected) {
+    if (!q4compressed(e)) return original_q4store(e, b, pos, n, projected);
+    int64_t first;
+    const auto* axes = e->turns(pos, n, &first);
+    const auto* at = e->recording_ ? e->at_ : nullptr;
+    if (!projected) {
+        const Dev* w[]{&b.wk, &b.wv};
+        float* y[]{e->kraw_, e->v_};
+        if (!e->lin_mixed(w, y, 2, n)) e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
+    }
+    head_norm_rope(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
+                   e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
+    store(q4cache(e, b, e->bound()), e->k_, e->v_, e->n_kv_ * e->head_dim_, pos, n, at, e->st_);
+}
+
+void q4project_out(Qwen4* e, const Qwen4::Block& b, int n) {
+    const bool quant = b.wo.p && b.wo.type != kTypeF32 && b.wo.type != kTypeBF16 &&
+        !(e->mmq_ && n >= kStageRows && Mmq::fits(int(b.wo.type), b.wo.n_out, b.wo.n_in)) &&
+        ((e->n_head_ * e->head_dim_) % 32 == 0);
+    if (quant) {
+        q4_mul_sigmoid_q8_1(e->att_, e->qg_, e->q8_, e->head_dim_, e->n_head_, n, e->st_);
+        e->lin(b.wo, e->att_, e->ao_, n, e->q8_);
+    } else {
+        mul_sigmoid(e->att_, e->qg_ + e->head_dim_, e->head_dim_, n * e->n_head_, 2 * e->head_dim_, false, e->st_);
+        e->lin(b.wo, e->att_, e->ao_, n);
+    }
+}
+
+void q4trace(const char* path, int layer, int rows, bool indexed, bool batch = false) {
+    if (!trace_on()) return;
+    static thread_local unsigned hits[2][2][2]{};
+    if (hits[indexed][batch][rows > 1]++ < 8)
+        std::fprintf(stderr, "[herd] Qwen4 %s compressed write+%s layer=%d rows=%d%s\n",
+                     layout_name(), path, layer, rows, batch ? " batch" : "");
+}
+
+void decode(float* q, Cache c, int64_t pos, int n, bool whole, const long long* at, int room,
+            float* out, int dim, int heads, int kv_heads, float scale, void* stream,
+            float* score, int score_stride) {
+    if (is_saw4()) herd::saw4::rotate_query_h128(q, heads * dim, n, stream);
+    else if (is_turbo4()) herd::turbo4::rotate_query(q, heads * dim, n, stream);
+    herd::turbo3::attend_split_k_decode(q, c.k, c.ks, reinterpret_cast<const uint8_t*>(c.v), out,
+        dim, heads, kv_heads, pos, n, whole, scale, stream, false, score, 0, score_stride,
+        at, room, is_turbo4(), c.vs, codec(), /*exact_saw=*/true);
+}
+
+void sync_layer_key(Q4SlotState& st, size_t il, const void* k_ptr) {
+    if (il < st.layer_keys.size() && st.layer_keys[il] != k_ptr) {
+        st.layer_keys[il] = k_ptr;
+        st.bfla_layers[il].reset();
+        st.hachi_layers[il].reset();
+        st.obs[il].clear_meta();
+    }
+}
+
+void record_hachi_obs(Q4SlotState& st, size_t il, const float* q, int heads, int dim,
+                      int64_t pos, int n, void* stream) {
+    if (n <= 0 || !q || il >= st.obs.size()) return;
+    if (st.hachi_layers[il].sealed) return;
+    const int obs_n = std::min(n, 16);
+    const size_t hq = size_t(heads) * size_t(dim);
+    const size_t cells = size_t(obs_n) * hq;
+    auto& ob = st.obs[il];
+    float* dst = ob.ensure(cells);
+    ck(cudaMemcpyAsync(dst, q + size_t(n - obs_n) * hq, cells * sizeof(float),
+                       cudaMemcpyDeviceToDevice, cs(stream)), "Qwen4 Hachi obs_q copy");
+    if (is_saw4()) herd::saw4::rotate_query_h128(dst, int(hq), obs_n, stream);
+    else if (is_turbo4()) herd::turbo4::rotate_query(dst, int(hq), obs_n, stream);
+    ob.count = obs_n;
+    ob.start_pos = pos + n - obs_n;
+    ob.end_pos = pos + n;
+}
+
+bool try_bfla_prefill(Qwen4* e, Q4SlotState& st, Cache c, int il, int64_t pos, int n,
+                      float* q, float* out) {
+    const auto& cfg = bfla_cfg();
+    const size_t reserve = herd::turbo3::prefill_reserve_floats(e->n_head_, e->head_dim_) + size_t(4) * e->n_head_;
+    if (e->score_floats_ < reserve) return false;
+    const int first = int(pos);
+    const int end = first + n;
+    const int prompt_end = st.prompt.terminus(first, end);
+    const int limit = herd::bfla::sparse_prompt_end(first, end, prompt_end, cfg.protected_tail);
+    const int anchor = ((std::max(first, cfg.min_keys) + herd::bfla::kQueryAlign - 1) /
+                        herd::bfla::kQueryAlign) * herd::bfla::kQueryAlign;
+    if (anchor >= limit) return false;
+
+    const int width = e->n_kv_ * e->head_dim_;
+    const size_t words = herd::bfla::plan_workspace_words(end, e->n_head_);
+    if (e->score_floats_ < reserve + words) return false;
+    int* work = reinterpret_cast<int*>(e->score_ + e->score_floats_ - words);
+    const size_t avail_scores = e->score_floats_ - words;
+
+    auto& idx = st.bfla_layers[size_t(il)];
+    idx.ensure_capacity(e->opt_.max_context, e->n_kv_);
+    idx.invalidate_from(first);
+    idx.reserve_rows(end, e->st_);
+    while (idx.indexed_rows < end) {
+        const int from = idx.indexed_rows;
+        const int batch = std::min(n, end - from);
+        if (is_saw4()) herd::saw4::gather_key(c.k, c.ks, e->kraw_, width, from, batch, e->st_, true);
+        else if (is_turbo4()) herd::turbo4::gather(c.k, e->kraw_, width, from, batch, e->st_);
+        else herd::bfla::gather_q8_keys(c.k, c.ks, e->kraw_, from, batch, e->n_kv_, e->st_);
+        herd::bfla::update_index_f32(idx, e->kraw_, from, batch, e->n_kv_, e->head_dim_, e->st_);
+    }
+
+    const size_t hq = size_t(e->n_head_) * size_t(e->head_dim_);
+    auto* v = reinterpret_cast<const uint8_t*>(c.v);
+    const auto run_slice = [&](int from, int to, const herd::bfla::DevicePlan* plan) {
+        const size_t off = size_t(from - first) * hq;
+        herd::turbo3::attend_prefill_turbo3(q + off, c.k, c.ks, v, out + off,
+            e->head_dim_, e->n_head_, e->n_kv_, from, to - from, false, e->attn_scale_,
+            0, 0, false, e->blas_, e->score_, avail_scores, nullptr, 0, e->st_,
+            is_turbo4(), c.vs, codec(), nullptr, 0, plan);
+    };
+
+    int cursor = first;
+    bool hit = false;
+    for (int cur = anchor; cur < limit; cur += herd::bfla::kQueryAlign) {
+        const int to = std::min(cur + herd::bfla::kQueryAlign, limit);
+        const int past = std::max(first, cur - 3);
+        herd::bfla::DevicePlan plan{};
+        if (!herd::bfla::plan_prefill_rows_f32(idx, cfg, q + size_t(past - first) * hq,
+                past, cur, to, e->n_head_, e->n_kv_, e->head_dim_, end, work, words, plan, e->st_))
+            continue;
+        if (cursor < cur) run_slice(cursor, cur, nullptr);
+        run_slice(cur, to, &plan);
+        cursor = to;
+        hit = true;
+    }
+    if (!hit) return false;
+    if (cursor < end) run_slice(cursor, end, nullptr);
+    if (trace_on()) {
+        static thread_local unsigned bfla_hits = 0;
+        if (bfla_hits++ < 8)
+            std::fprintf(stderr, "[herd-bfla] HIP Qwen4 prefill hit layer=%d pos=%lld rows=%d\n",
+                         il, static_cast<long long>(pos), n);
+    }
+    return true;
+}
+
+bool try_hachi_decode(Qwen4* e, Q4SlotState& st, Cache c, int seq, int il, int64_t pos, int n,
+                      const long long* at, int room, float* q, float* out) {
+    const auto& cfg = hachi_cfg();
+    const size_t idx_l = size_t(il);
+    auto& bank = st.hachi_layers[idx_l];
+    auto& ob = st.obs[idx_l];
+    if (bank.sealed && pos < bank.seal_end) bank.reset();
+    const int64_t seal_end = pos + n;
+    const herd::hachi::RoPEParams rope =
+        (e->n_rot_ > 0 && e->n_rot_ <= e->head_dim_ && (e->n_rot_ % 2 == 0) &&
+         e->theta_scale_ > 0.0f && e->theta_scale_ < 1.0f)
+            ? herd::hachi::RoPEParams{e->n_rot_, e->theta_scale_}
+            : herd::hachi::RoPEParams{};
+
+    auto* v = reinterpret_cast<const uint8_t*>(c.v);
+    if (!bank.sealed && seal_end >= cfg.min_seal_keys) {
+        const bool use_cached = ob.count > 0 && ob.end_pos == pos;
+        const float* obs_q = use_cached ? ob.d_obs_q : nullptr;
+        const int obs_n = use_cached ? ob.count : 0;
+        const int obs_start = use_cached ? int(ob.start_pos) : -1;
+        if (herd::hachi::seal_layer(bank, c.k, c.ks, v, c.vs, e->head_dim_, e->n_kv_,
+                                    seal_end, codec(), cfg, e->st_, obs_q, obs_n, e->n_head_,
+                                    e->attn_scale_, rope, obs_start)) {
+            if (trace_on()) {
+                static thread_local unsigned seals = 0;
+                if (seals++ < 16)
+                    std::fprintf(stderr,
+                        "[herd-hachi] HIP Qwen4 sealed slot=%d layer=%d pos=%lld rK=%d rV=%d eb=%d/%d obs=%d\n",
+                        seq, il, static_cast<long long>(seal_end), bank.scb_rank_k, bank.scb_rank_v,
+                        bank.eb_kept, bank.mid_len, obs_n);
+            }
+        }
+    }
+    if (!bank.sealed) return false;
+    const int hq = e->n_head_ * e->head_dim_;
+    if (is_saw4()) herd::saw4::rotate_query_h128(q, hq, n, e->st_);
+    else if (is_turbo4()) herd::turbo4::rotate_query(q, hq, n, e->st_);
+    if (!herd::hachi::decode_layer(bank, q, c.k, c.ks, v, c.vs, out, e->head_dim_,
+                                   e->n_head_, e->n_kv_, pos, n, false, e->attn_scale_,
+                                   at, at ? room : 0, codec(), e->st_, rope))
+        return false;
+    if (trace_on()) {
+        static thread_local unsigned hits = 0;
+        if (hits++ < 8)
+            std::fprintf(stderr, "[herd-hachi] HIP Qwen4 decode hit slot=%d layer=%d pos=%lld rows=%d\n",
+                         seq, il, static_cast<long long>(pos), n);
+    }
+    return true;
+}
+
+void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row, int64_t pos, int n,
+             const long long* at, int room, const float* idx_pool, bool sparse, bool batch) {
+    const int dim = e->head_dim_, heads = e->n_head_, kv = e->n_kv_;
+    const size_t hq = size_t(heads) * size_t(dim);
+    float* q = e->q_ + size_t(row) * hq;
+    float* out = e->att_ + size_t(row) * hq;
+    auto* v = reinterpret_cast<const uint8_t*>(c.v);
+    if (sparse) {
+        const int max_blocks = int((at ? room : pos + n) / b.idx_block);
+        const int chunk = std::max(1, int(std::min<size_t>(size_t(n), e->score_floats_ / std::max(1, max_blocks))));
+        const size_t iq = size_t(e->idx_heads_) * size_t(e->idx_dim_);
+        if (is_saw4()) herd::saw4::rotate_query_h128(q, int(hq), n, e->st_);
+        else if (is_turbo4()) herd::turbo4::rotate_query(q, int(hq), n, e->st_);
+        for (int off = 0; off < n; off += chunk) {
+            const int m = std::min(chunk, n - off);
+            const auto* ai = at ? at + 2 * off : nullptr;
+            q4_qsa_score(e->idx_q_ + size_t(row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
+                         e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, e->st_, ai);
+            q4_qsa_topk(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
+                        e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, e->st_, ai);
+            herd::turbo3::attend_selected_turbo3(q + size_t(off) * hq, c.k, c.ks, v, c.vs, codec(),
+                e->qsa_sel_ids_, e->qsa_sel_count_, e->qsa_sel_cap_, out + size_t(off) * hq,
+                heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_);
+        }
+        q4trace("qsa", il, n, true, batch);
+        return;
+    }
+
+    const bool has_images = seq == e->bound() ? !e->images_.empty() : !e->seqs_[size_t(seq)].images.empty();
+    if (!at && n >= kStageRows && e->score_floats_ >=
+        herd::turbo3::prefill_reserve_floats(heads, dim) + size_t(4) * size_t(heads)) {
+        if ((g_cfg.bfla || g_cfg.hachi) && !has_images) {
+            auto& st = slot_begin(e, seq);
+            sync_layer_key(st, size_t(il), c.k);
+            if (g_cfg.hachi) record_hachi_obs(st, size_t(il), q, heads, dim, pos, n, e->st_);
+            if (g_cfg.bfla && try_bfla_prefill(e, st, c, il, pos, n, q, out)) {
+                q4trace("bfla-prefill", il, n, false, batch);
+                return;
+            }
+        }
+        herd::turbo3::attend_prefill_turbo3(q, c.k, c.ks, v, out, dim, heads, kv, pos, n,
+            false, e->attn_scale_, 0, 0, false, e->blas_, e->score_, e->score_floats_,
+            nullptr, 0, e->st_, is_turbo4(), c.vs, codec());
+        q4trace("prefill", il, n, false, batch);
+        return;
+    }
+
+    if (g_cfg.hachi && !e->recording_ && !has_images) {
+        auto& st = slot_begin(e, seq);
+        sync_layer_key(st, size_t(il), c.k);
+        if (try_hachi_decode(e, st, c, seq, il, pos, n, at, room, q, out)) {
+            q4trace("hachi-decode", il, n, false, batch);
+            return;
+        }
+    }
+    decode(q, c, pos, n, false, at, room, out, dim, heads, kv, e->attn_scale_, e->st_,
+           e->score_, int(e->score_floats_ / size_t(heads)));
+    q4trace("decode", il, n, false, batch);
+}
+
+void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
+    const auto* at = e->at_;
+    const int dim = e->head_dim_, width = dim * e->n_kv_;
+    e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
+    e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
+    const auto norm = [&](const float* in, int stride, const Dev& nw, float* out, int d, int h) {
+        head_norm_rope_rows(in, stride, fp(nw), out, d, h, e->n_rot_, e->theta_scale_, n, e->rms_eps_,
+                            e->st_, e->sections_, at + 1);
+    };
+    norm(e->qg_, 2 * dim, b.q_norm, e->q_, dim, e->n_head_);
+    norm(e->kraw_, dim, b.k_norm, e->k_, dim, e->n_kv_);
+
+    bool sparse = false;
+    const auto row_room = [&](int64_t pos, int m) {
+        const auto bound = std::exchange(e->pos_, pos);
+        const int room = e->room(m);
+        e->pos_ = bound;
+        return room;
+    };
+    if (b.idx_block > 0) {
+        e->lin_pair(b.idx_q_proj, b.idx_k_proj, e->xn_, e->idx_qraw_, e->idx_kraw_, n, nullptr);
+        for (int i = 0; i < n && !sparse;) {
+            const auto& r = e->rows_of_[i];
+            const int m = i + 1 < n && e->rows_of_[i + 1].seq == r.seq ? 2 : 1;
+            sparse = row_room(r.pos, m) > e->qsa_dense_limit(b.idx_block);
+            i += m;
+        }
+        if (sparse) norm(e->idx_qraw_, e->idx_dim_, b.idx_q_norm, e->idx_q_, e->idx_dim_, e->idx_heads_);
+        if (n <= Q4IdxSeqs::kMax) {
+            Q4IdxSeqs seqs{};
+            for (int i = 0; i < n; ++i) {
+                const int seq = e->rows_of_[i].seq;
+                seqs.raw_ring[i] = static_cast<float*>(e->seq_buf(seq, b.idx_raw_ring));
+                seqs.pool[i] = static_cast<float*>(e->seq_buf(seq, b.idx_pool));
+            }
+            q4_idx_store_pool_seqs(e->idx_kraw_, fp(b.idx_k_norm), seqs, at, e->idx_dim_, b.idx_block,
+                                   e->n_rot_, e->theta_scale_, e->sections_, n, e->rms_eps_, e->st_);
+        }
+    }
+    for (int i = 0; i < n;) {
+        const auto& r = e->rows_of_[i];
+        const int m = i + 1 < n && e->rows_of_[i + 1].seq == r.seq ? 2 : 1;
+        const auto* ai = at + 2 * i;
+        const int room = row_room(r.pos, m);
+        auto* pool = b.idx_block > 0 ? static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)) : nullptr;
+        if (pool && n > Q4IdxSeqs::kMax)
+            q4_idx_store_pool(e->idx_kraw_ + size_t(i) * size_t(e->idx_dim_), fp(b.idx_k_norm),
+                static_cast<float*>(e->seq_buf(r.seq, b.idx_raw_ring)), pool,
+                e->idx_dim_, b.idx_block, e->n_rot_, e->theta_scale_, e->sections_,
+                r.pos, 0, m, e->rms_eps_, e->st_, ai);
+        const auto c = q4cache(e, b, r.seq);
+        store(c, e->k_ + size_t(i) * size_t(width), e->v_ + size_t(i) * size_t(width),
+              width, r.pos, m, ai, e->st_);
+        q4apply(e, b, c, r.seq, il, i, r.pos, m, ai, room, pool,
+                pool && room > e->qsa_dense_limit(b.idx_block), true);
+        i += m;
+    }
+    q4project_out(e, b, n);
+    if (n > 1) q4trace("rows-decode", il, n, b.idx_block > 0, true);
+}
+
+void (*original_q4attn)(Qwen4*, Qwen4::Block&, int, int64_t, int) = nullptr;
+void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
+    if (!q4compressed(e)) return original_q4attn(e, b, il, pos, n);
+    if (e->rows_of_) return q4rows(e, b, il, n);
+    int64_t first;
+    const auto* axes = e->turns(pos, n, &first);
+    const auto* at = e->recording_ ? e->at_ : nullptr;
+    const int room = at ? e->room(n) : 0;
+    const bool sparse = b.idx_block > 0 && (at ? room : pos + n) > e->qsa_dense_limit(b.idx_block);
+    bool projected = false;
+    if (b.idx_block > 0) {
+        const Dev* w[]{&b.wq, &b.wk, &b.wv, &b.idx_q_proj, &b.idx_k_proj};
+        float* y[]{e->qg_, e->kraw_, e->v_, e->idx_qraw_, e->idx_kraw_};
+        if (sparse) projected = e->lin_mixed(w, y, 5, n);
+        if (!projected) {
+            if (sparse) e->lin_pair(b.idx_q_proj, b.idx_k_proj, e->xn_, e->idx_qraw_, e->idx_kraw_, n, e->xq_);
+            else e->lin(b.idx_k_proj, e->xn_, e->idx_kraw_, n, e->xq_);
+        }
+        e->idx_store_pool(b, pos, n);
+        if (sparse)
+            head_norm_rope(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_, e->idx_heads_,
+                           e->n_rot_, e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes,
+                           e->sections_, at ? at + 1 : nullptr);
+    }
+    if (!projected) {
+        const Dev* w[]{&b.wq, &b.wk, &b.wv};
+        float* y[]{e->qg_, e->kraw_, e->v_};
+        projected = e->lin_mixed(w, y, 3, n);
+        if (!projected) e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
+    }
+    head_norm_rope(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
+                   e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
+    q4store(e, b, pos, n, projected);
+    q4apply(e, b, q4cache(e, b, e->bound()), e->bound(), il, 0, pos, n, at, room, b.idx_pool, sparse, false);
+    q4project_out(e, b, n);
+}
+
+constexpr uint32_t q4_archive_version = 0x51340100u;
+uint32_t layout_tag_bits() noexcept {
+    return is_saw4() ? 3u : is_turbo4() ? 2u : 1u;
+}
+
+size_t (*original_q4row_bytes)(const Qwen4*) = nullptr;
+void (*original_q4save)(Qwen4*, int64_t, int64_t, uint8_t*) = nullptr;
+void (*original_q4load)(Qwen4*, const uint8_t*, int64_t, int64_t, int64_t, int64_t) = nullptr;
+
+template<class Fn>
+void q4planes(const Qwen4* e, Fn&& fn) {
+    const auto p = planes(e->n_kv_ * e->head_dim_);
+    for (int il = 0; il < int(e->blocks_.size()); ++il) {
+        const auto& b = e->blocks_[il];
+        if (!e->runs(il) || b.gdn) continue;
+        fn(b.k_codes, p.key_codes, 1);
+        if (p.key_scales) fn(b.k_scales, p.key_scales, 1);
+        fn(b.v_codes, p.value_codes, 1);
+        if (p.value_scales) fn(b.v_scales, p.value_scales, 1);
+        if (b.idx_block > 0) fn(b.idx_pool, size_t(e->idx_dim_) * sizeof(float), b.idx_block);
+    }
+}
+
+size_t q4row_bytes(const Qwen4* e) {
+    if (!q4compressed(e)) return original_q4row_bytes(e);
+    size_t size = sizeof(uint32_t);
+    q4planes(e, [&](const void*, size_t bytes, int) { size += bytes; });
+    return size;
+}
+
+void q4save(Qwen4* e, int64_t first, int64_t n, uint8_t* dst) {
+    if (!q4compressed(e)) return original_q4save(e, first, n, dst);
+    herd::turbo_kv::Rows range;
+    if (!herd::turbo_kv::row_slice(e->opt_.max_context, first, n, first, n, sizeof(uint32_t), range))
+        fail("Qwen4 save rows outside context");
+    if (!n) return;
+    const uint32_t tag = q4_archive_version | layout_tag_bits();
+    for (int64_t i = 0; i < n; ++i) std::memcpy(dst + size_t(i) * sizeof(tag), &tag, sizeof(tag));
+    dst += range.copy_bytes;
+    ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 compressed save rows");
+    q4planes(e, [&](const void* ptr, size_t width, int per) {
+        const auto* src = static_cast<const uint8_t*>(ptr);
+        if (per == 1) {
+            ck(cudaMemcpy(dst, src + size_t(first) * width, size_t(n) * width, cudaMemcpyDeviceToHost),
+               "Qwen4 save KV plane");
+        } else {
+            const int64_t lo = first / per, hi = (first + n) / per;
+            std::memset(dst, 0, size_t(n) * width);
+            if (hi > lo)
+                ck(cudaMemcpy2D(dst + size_t(lo * per + per - 1 - first) * width, size_t(per) * width,
+                                src + size_t(lo) * width, width, width, size_t(hi - lo),
+                                cudaMemcpyDeviceToHost), "Qwen4 save QSA pool");
+        }
+        dst += size_t(n) * width;
+    });
+}
+
+void q4load(Qwen4* e, const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+    if (!q4compressed(e)) return original_q4load(e, src, from, count, first, n);
+    herd::turbo_kv::Rows range;
+    if (!herd::turbo_kv::row_slice(e->opt_.max_context, from, count, first, n, sizeof(uint32_t), range))
+        fail("Qwen4 load rows outside saved context");
+    if (!n) return;
+    const uint32_t expected_tag = q4_archive_version | layout_tag_bits();
+    for (int64_t i = 0; i < n; ++i) {
+        uint32_t tag = 0;
+        std::memcpy(&tag, src + range.archive_offset + size_t(i) * sizeof(tag), sizeof(tag));
+        if (tag != expected_tag) fail("Qwen4 archive layout/version mismatch");
+    }
+    src += range.archive_plane_bytes;
+    e->cover(first + n);
+    ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 compressed load rows");
+    q4planes(e, [&](void* ptr, size_t width, int per) {
+        auto* dst = static_cast<uint8_t*>(ptr);
+        if (per == 1) {
+            ck(cudaMemcpyAsync(dst + size_t(first) * width, src + size_t(first - from) * width,
+                               size_t(n) * width, cudaMemcpyHostToDevice, cs(e->st_)), "Qwen4 load KV plane");
+        } else {
+            const int64_t lo = first / per, hi = (first + n) / per;
+            if (hi > lo)
+                ck(cudaMemcpy2DAsync(dst + size_t(lo) * width, width,
+                                     src + size_t(lo * per + per - 1 - from) * width,
+                                     size_t(per) * width, width, size_t(hi - lo),
+                                     cudaMemcpyHostToDevice, cs(e->st_)), "Qwen4 load QSA pool");
+        }
+        src += size_t(count) * width;
+    });
+    ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 compressed load completion");
+    if (auto* st = slot_find(e, e->bound())) reset_slot_state(*st);
+}
+
+void (*original_keep)(Engine*, int) = nullptr;
+void q4keep(Engine* base, int n) {
+    const auto* q4 = dynamic_cast<Qwen4*>(base);
+    if (!q4) return original_keep(base, n);
+    const int64_t first = base->pos_;
+    const int offered = base->win_;
+    original_keep(base, n);
+    if (n < offered && (g_cfg.bfla || g_cfg.hachi)) {
+        if (auto* st = slot_find(q4, base->bound())) {
+            const int64_t new_pos = first + n;
+            st->prompt.reset();
+            for (auto& idx : st->bfla_layers) idx.invalidate_from(int(new_pos));
+            for (auto& bank : st->hachi_layers)
+                if (bank.sealed && new_pos < bank.seal_end) bank.reset();
+            for (auto& ob : st->obs)
+                if (ob.end_pos > new_pos) ob.clear_meta();
+        }
+    }
+}
+
+void (*original_load_state)(Engine*, const uint8_t*, int64_t) = nullptr;
+void q4load_state(Engine* base, const uint8_t* src, int64_t pos) {
+    if (auto* q4 = dynamic_cast<Qwen4*>(base); q4 && pos < base->pos_) {
+        if (auto* st = slot_find(q4, base->bound())) reset_slot_state(*st);
+    }
+    original_load_state(base, src, pos);
+}
+
+void* original_q4dtor = nullptr;
+void q4dtor(Qwen4* e) {
+    release_engine(e);
+    if (original_q4dtor) reinterpret_cast<void (*)(Qwen4*)>(original_q4dtor)(e);
+}
+
+}  // namespace
+
+int register_seams(Config cfg) {
+    g_cfg = cfg;
+    if (cfg.mode == Mode::kUnset) return 0;
+
+    int count = herd::qwen4_cache::register_allocator("turboquant-kv", &q4alloc);
+    struct Seam {
+        const char* name;
+        const char* symbol;
+        void* replacement;
+        void** original;
+    };
+    const Seam seams[] = {
+        {"turboquant-kv.qwen4_load_geometry", "_ZN6strata4poly5Qwen413load_geometryEv",
+         herd::raw(&q4geometry), reinterpret_cast<void**>(&original_q4geometry)},
+        {"turboquant-kv.qwen4_attn", "_ZN6strata4poly5Qwen44attnERNS1_5BlockEili",
+         herd::raw(&q4attn), reinterpret_cast<void**>(&original_q4attn)},
+        {"turboquant-kv.qwen4_attn_store", "_ZN6strata4poly5Qwen410attn_storeERNS1_5BlockElib",
+         herd::raw(&q4store), reinterpret_cast<void**>(&original_q4store)},
+        {"turboquant-kv.qwen4_card_row_bytes", "_ZNK6strata4poly5Qwen414card_row_bytesEv",
+         herd::raw(&q4row_bytes), reinterpret_cast<void**>(&original_q4row_bytes)},
+        {"turboquant-kv.qwen4_save_card_rows", "_ZN6strata4poly5Qwen414save_card_rowsEllPh",
+         herd::raw(&q4save), reinterpret_cast<void**>(&original_q4save)},
+        {"turboquant-kv.qwen4_load_card_rows", "_ZN6strata4poly5Qwen414load_card_rowsEPKhllll",
+         herd::raw(&q4load), reinterpret_cast<void**>(&original_q4load)},
+    };
+    for (const auto& s : seams) {
+        void* target = herd::resolve(s.symbol);
+        if (!target) {
+            std::fprintf(stderr, "turboquant-kv: required Qwen4 symbol %s not found\n", s.symbol);
+            std::abort();
+        }
+        (void)herd::add_for("turboquant-kv", s.name, target, s.replacement, s.original, nullptr);
+        ++count;
+    }
+
+    if (cfg.bfla || cfg.hachi) {
+        void* keep_sym = herd::resolve("_ZN6strata4poly6Engine4keepEi");
+        void* load_sym = herd::resolve("_ZN6strata4poly6Engine10load_stateEPKhl");
+        void* dtor_sym = herd::resolve("_ZN6strata4poly5Qwen4D1Ev");
+        if (!dtor_sym) dtor_sym = herd::resolve("_ZN6strata4poly5Qwen4D2Ev");
+        if (!keep_sym || !load_sym || !dtor_sym) {
+            std::fprintf(stderr, "turboquant-kv: required Qwen4 lifecycle symbol not found\n");
+            std::abort();
+        }
+        (void)herd::add_for("turboquant-kv", "turboquant-kv.qwen4_keep", keep_sym,
+                            herd::raw(&q4keep), reinterpret_cast<void**>(&original_keep), nullptr);
+        (void)herd::add_for("turboquant-kv", "turboquant-kv.qwen4_load_state", load_sym,
+                            herd::raw(&q4load_state), reinterpret_cast<void**>(&original_load_state), nullptr);
+        (void)herd::add_for("turboquant-kv", "turboquant-kv.qwen4_dtor", dtor_sym,
+                            herd::raw(&q4dtor), &original_q4dtor, nullptr);
+        count += 3;
+    }
+    return count;
+}
+
+void on_reset(Engine* base) {
+    auto* e = dynamic_cast<Qwen4*>(base);
+    if (!e) return;
+    if (auto* st = slot_find(e, e->bound())) reset_slot_state(*st);
+}
+
+void on_copy_seq(Engine* base, int, int to) {
+    auto* e = dynamic_cast<Qwen4*>(base);
+    if (!e) return;
+    if (auto* st = slot_find(e, to)) reset_slot_state(*st);
+}
+
+void on_trim_kv(Engine* base, int64_t end) {
+    auto* e = dynamic_cast<Qwen4*>(base);
+    if (!e || !g_cfg.bfla) return;
+    auto& st = slot_begin(e, e->bound());
+    st.prompt.admit(e->pos(), end, e->opt_.max_context);
+}
+
+}  // namespace herd::turbo_kv::qwen4_hip
+
+#endif  // STRATA_USE_HIP

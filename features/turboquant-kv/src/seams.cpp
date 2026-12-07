@@ -21,6 +21,8 @@
 #include <herd/patch.hpp>
 #if defined(STRATA_USE_HIP)
 #include <qwen35.hpp>
+#include <qwen4.hpp>
+#include "qwen4_hip.hpp"
 #include <runtime.hpp>
 #include <strata/hip_compat/cublas_v2.h>
 #include <turbo3_gpu.hpp>
@@ -68,14 +70,15 @@ std::unique_ptr<Engine> open_turbo(const Options& o) {
         throw std::runtime_error("turboquant-kv does not support --basinkv: use resident TurboQuant KV");
     const Shards file(o.model);
     const auto* arch = file.get("general.architecture");
-    if (!arch || arch->s != "qwen35moe")
-        throw std::runtime_error("turboquant-kv supports only the qwen35moe architecture");
+    if (!arch || (arch->s != "qwen35moe" && arch->s != "qwen4exp"))
+        throw std::runtime_error("turboquant-kv supports only the qwen35moe and qwen4exp architectures");
     struct OpenScope {
         bool previous = std::exchange(opening_turbo, true);
         ~OpenScope() { opening_turbo = previous; }
     } opening;
     auto engine = original_open(o);
-    if (!dynamic_cast<Qwen35*>(engine.get())) throw std::runtime_error("turboquant-kv: engine is not Qwen35");
+    if (!dynamic_cast<Qwen35*>(engine.get()) && !dynamic_cast<Qwen4*>(engine.get()))
+        throw std::runtime_error("turboquant-kv: engine is not Qwen35 or Qwen4");
     return engine;
 }
 
@@ -202,6 +205,8 @@ size_t trim_kv_turbo(Engine* first, int64_t end) {
         if (auto* e = dynamic_cast<Qwen35*>(card)) {
             if (auto* set = bfla_find(e))
                 set->prompt.admit(e->pos(), end, e->opt_.max_context);
+        } else if (dynamic_cast<Qwen4*>(card)) {
+            herd::turbo_kv::qwen4_hip::on_trim_kv(card, end);
         }
     }
     return freed;
@@ -865,7 +870,10 @@ void reset_turbo(Engine* base) {
         }
     }
     original_reset(base);
-    if (!e) return;
+    if (!e) {
+        herd::turbo_kv::qwen4_hip::on_reset(base);
+        return;
+    }
     if (auto* vset = vmm_find(e, e->bound())) vset->parked.clear();
     if (bfla_cfg().enabled) {
         if (auto* set = bfla_find(e)) {
@@ -888,6 +896,8 @@ void copy_seq_turbo(Engine* base, int from, int to) {
     auto* e = dynamic_cast<Qwen35*>(base);
     if (!e || from == to || from < 0 || to < 0 || from >= base->sequences() || to >= base->sequences()) {
         copy(base, from, to);
+        if (from != to && from >= 0 && to >= 0 && from < base->sequences() && to < base->sequences())
+            herd::turbo_kv::qwen4_hip::on_copy_seq(base, from, to);
         return;
     }
     const bool batched = e->opt_.batch != 0 && is_saw4() && hachi_cfg().enabled;
@@ -2392,6 +2402,10 @@ int register_seams() {
                             herd::raw(&qwen35_dtor_turbo), &original_qwen35_dtor, nullptr);
         ++count;
     }
+    const auto q4_mode = is_saw4() ? herd::turbo_kv::qwen4_hip::Mode::kSaw4K4V
+                       : is_turbo4() ? herd::turbo_kv::qwen4_hip::Mode::kTurbo4K3V
+                                     : herd::turbo_kv::qwen4_hip::Mode::kTurbo3V;
+    count += herd::turbo_kv::qwen4_hip::register_seams({q4_mode, bfla_cfg().enabled, hachi_cfg().enabled});
     return count;
 }
 void preflight() {
