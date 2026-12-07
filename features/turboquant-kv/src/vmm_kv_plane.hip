@@ -25,7 +25,7 @@ static_assert(sizeof(hipMemGenericAllocationHandle_t) <= sizeof(std::uint64_t),
               "hipMemGenericAllocationHandle_t must fit in uint64_t");
 
 constexpr std::size_t kPreferredMinChunkBytes = 65536;  // 64 KiB
-constexpr std::size_t kSettleBytes = std::size_t(4) << 20;
+[[maybe_unused]] constexpr std::size_t kSettleBytes = std::size_t(4) << 20;
 
 template <typename H>
 inline std::uint64_t encode_handle(H h) noexcept {
@@ -399,12 +399,18 @@ bool VmmKvPlane::map_chunks(const std::vector<Mapping>& missing, void* stream) {
     for (const auto [plane, idx] : missing) {
         const auto bytes = plane->chunk_bytes_;
         hipMemGenericAllocationHandle_t handle{};
-        if (hipMemCreate(&handle, bytes, &prop, 0) != hipSuccess) {
+        const auto created = hipMemCreate(&handle, bytes, &prop, 0);
+        if (created != hipSuccess) {
+            std::fprintf(stderr, "[herd-vmm] hipMemCreate failed: status=%d (%s) device=%d chunk=%zu bytes=%zu\n",
+                         int(created), hipGetErrorString(created), device, idx, bytes);
             rollback();
             return false;
         }
         void* ptr = chunk_ptr(plane->va_, idx, bytes);
-        if (hipMemMap(ptr, bytes, 0, handle, 0) != hipSuccess) {
+        const auto mapped = hipMemMap(ptr, bytes, 0, handle, 0);
+        if (mapped != hipSuccess) {
+            std::fprintf(stderr, "[herd-vmm] hipMemMap failed: status=%d (%s) device=%d chunk=%zu bytes=%zu\n",
+                         int(mapped), hipGetErrorString(mapped), device, idx, bytes);
             release_handle(handle);
             rollback();
             return false;
@@ -425,7 +431,10 @@ bool VmmKvPlane::map_chunks(const std::vector<Mapping>& missing, void* stream) {
         return op(chunk_ptr(plane->va_, idx, bytes), (end - idx) * bytes);
     };
     for (std::size_t i = 0; i < missing.size();) {
-        if (contiguous(i, [&](void* base, std::size_t bytes) { return hipMemSetAccess(base, bytes, &access, 1); }) != hipSuccess) {
+        const auto status = contiguous(i, [&](void* base, std::size_t bytes) { return hipMemSetAccess(base, bytes, &access, 1); });
+        if (status != hipSuccess) {
+            std::fprintf(stderr, "[herd-vmm] hipMemSetAccess failed: status=%d (%s) device=%d\n",
+                         int(status), hipGetErrorString(status), device);
             rollback();
             return false;
         }
@@ -434,7 +443,10 @@ bool VmmKvPlane::map_chunks(const std::vector<Mapping>& missing, void* stream) {
     vmm_settle(device);
     const auto hip_stream = reinterpret_cast<hipStream_t>(stream);
     for (std::size_t i = 0; i < missing.size();) {
-        if (contiguous(i, [&](void* base, std::size_t bytes) { return hipMemsetAsync(base, 0, bytes, hip_stream); }) != hipSuccess) {
+        const auto status = contiguous(i, [&](void* base, std::size_t bytes) { return hipMemsetAsync(base, 0, bytes, hip_stream); });
+        if (status != hipSuccess) {
+            std::fprintf(stderr, "[herd-vmm] hipMemsetAsync failed: status=%d (%s) device=%d\n",
+                         int(status), hipGetErrorString(status), device);
             if (hipStreamSynchronize(hip_stream) != hipSuccess) std::abort();
             rollback();
             return false;
@@ -452,14 +464,27 @@ bool VmmKvPlane::ensure_mapped(VmmKvPlane* const* planes, std::size_t count,
                                std::size_t first_row, std::size_t end_row, void* stream) {
 #if defined(__CUDACC__) && !defined(__HIPCC__)
     cudaStreamCaptureStatus capture;
-    if (cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture) != cudaSuccess ||
-        capture != cudaStreamCaptureStatusNone) return false;
+    const auto capture_status = cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture);
+    if (capture_status != cudaSuccess) {
+        std::fprintf(stderr, "[herd-vmm] cudaStreamIsCapturing failed: status=%d (%s) rows=[%zu,%zu)\n",
+                     int(capture_status), cudaGetErrorString(capture_status), first_row, end_row);
+        return false;
+    }
+    if (capture != cudaStreamCaptureStatusNone) {
+        std::fprintf(stderr, "[herd-vmm] mapping denied during CUDA stream capture: capture=%d rows=[%zu,%zu)\n",
+                     int(capture), first_row, end_row);
+        return false;
+    }
 #endif
     if (end_row <= first_row || count == 0) return true;
     std::vector<Mapping> missing;
     for (std::size_t i = 0; i < count; ++i) {
         auto* plane = planes[i];
-        if (!plane->va_ || end_row > plane->max_rows_ || plane->device_ != planes[0]->device_) return false;
+        if (!plane->va_ || end_row > plane->max_rows_ || plane->device_ != planes[0]->device_) {
+            std::fprintf(stderr, "[herd-vmm] invalid mapping plane=%zu reserved=%d rows=[%zu,%zu) max_rows=%zu device=%d expected_device=%d\n",
+                         i, int(plane->va_ != nullptr), first_row, end_row, plane->max_rows_, plane->device_, planes[0]->device_);
+            return false;
+        }
         const auto bytes = plane->chunk_bytes_;
         const auto first = first_row * plane->row_bytes_ / bytes;
         const auto end = ceil_div(end_row * plane->row_bytes_, bytes);

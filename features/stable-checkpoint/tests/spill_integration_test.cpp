@@ -138,8 +138,6 @@ void checkpoint_lifecycle() {
 // The one property the pool exists for: the block that just went back is the
 // block the next checkpoint starts with.
 void freed_block_is_reused(bool pooled) {
-    const std::size_t before = herd::stable_checkpoint::parked_bytes();
-
     auto first = std::make_shared<strata::poly::Spill>(kState);
     std::uint8_t* bytes = first->data();
     check(bytes != nullptr, "the first checkpoint has memory");
@@ -158,20 +156,11 @@ void freed_block_is_reused(bool pooled) {
         check(wait_for_writer(first, 20000), "the second release freed the filed block");
     }
 
-    if (first->has_heap()) {
-        std::printf("SKIP reuse: the first checkpoint never left the heap\n");
-        return;
-    }
-    // The pool may already hold a block of this size from the lifecycle above, so
-    // the right question is whether at least one such extent is parked now, not
-    // whether the total grew by a whole block.
+    check(!first->has_heap(), "the released checkpoint is file-backed");
+    if (first->has_heap()) return;
     const std::size_t after = herd::stable_checkpoint::parked_bytes();
-    (void) before;
-    if (after < kState) {
-        std::printf("NOTE: nothing was parked for reuse - spill.cpp is not redirected in this target, "
-                    "or the pool is inactive\n");
-        return;
-    }
+    check(pooled ? after >= kState : after == 0, "only the enabled adapter parks a released Spill block");
+    if (!pooled) return;
 
     auto second = std::make_shared<strata::poly::Spill>(kState);
     std::uint8_t* other = second->data();

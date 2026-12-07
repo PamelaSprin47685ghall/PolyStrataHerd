@@ -88,6 +88,15 @@ int main() {
                    "one cold byte protects its entire page");
         }
         expect(resident_pages({{1, 4095}}, {}, 4096).empty(), true, "incomplete hot page excluded");
+        const auto overlap = resident_pages({{5 * 4096, 9 * 4096}, {4096, 6 * 4096}, {4096, 2 * 4096}},
+                                            {{4 * 4096 + 1, 6 * 4096 + 1}, {2 * 4096, 5 * 4096}}, 4096);
+        expect(overlap.size() == 2 && overlap[0].begin == 4096 && overlap[0].end == 2 * 4096 &&
+               overlap[1].begin == 7 * 4096 && overlap[1].end == 9 * 4096, true,
+               "aliased resident pages are advised once, excluding intersecting CPU pages");
+        const auto across = resident_pages({{4096, 3 * 4096}, {4 * 4096, 6 * 4096}},
+                                           {{2 * 4096, 5 * 4096}}, 4096);
+        expect(across.size() == 2 && across[0].end == 2 * 4096 && across[1].begin == 5 * 4096, true,
+               "a CPU span can block two disjoint resident ranges");
     }
 
     if (g_fail != 0) {

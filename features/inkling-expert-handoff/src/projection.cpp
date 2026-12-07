@@ -1,5 +1,7 @@
 #include <herd/patch.hpp>
 #include "inkling2.hpp"
+#include "qwen35.hpp"
+#include "qwen4.hpp"
 #include "runtime.hpp"
 #include "inkling2_kernels.hpp"
 #include <cstring>
@@ -37,6 +39,10 @@ bool ampere86(int device) {
     return supported;
 }
 
+bool supported(const Engine* e) {
+    return dynamic_cast<const Inkling2*>(e) || dynamic_cast<const Qwen4*>(e) || dynamic_cast<const Qwen35*>(e);
+}
+
 bool dynamic_scalar(const Engine& e) {
     return !e.opt_.batch && e.expert_cap_ < 0 && !e.freeze_experts_asked_ && !e.split_ && ampere86(e.device_);
 }
@@ -47,7 +53,7 @@ void project(Engine* e, const Dev& w, const float* x, float* y, int rows, const 
     // sum_threads(n_in) in the pinned native BF16 GEMV chooses 1024 threads here.
     const bool bf16 = w.type == kTypeBF16 && w.n_in > 2048 && w.n_in <= 4096;
     if (!(q8 || bf16) || rows != 1 || w.scale != 1.f ||
-        !dynamic_cast<Inkling2*>(e) || !dynamic_scalar(*e))
+        !supported(e) || !dynamic_scalar(*e))
         return original(e, w, x, y, rows, xq, rows_per_x);
 
     const auto stream = static_cast<cudaStream_t>(e->st_);
@@ -93,7 +99,7 @@ bool control(Inkling2* e, const float* const* cur, float* const* msg, const Inkl
 }
 
 void serve_bell(Engine* e) {
-    if (!dynamic_cast<Inkling2*>(e) || !dynamic_scalar(*e) || e->bell_defer_) return original_bell(e);
+    if (!supported(e) || !dynamic_scalar(*e) || e->bell_defer_) return original_bell(e);
     const auto event = static_cast<cudaEvent_t>(e->ev_bell_);
     ck(cudaEventRecord(event, cs(e->st_)), "the doorbell");
     auto moved = Clock::now();

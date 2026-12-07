@@ -26,6 +26,8 @@ void routed_gate_up_q8(int type, const strata::kernels::MmvqIds& ids, int count,
                        float limit, const float* gate_scale, const float* up_scale, void* stream);
 void route_groups(const float* logits, int experts, int rows, int32_t* ids, float* weights,
                   void* groups, void* stream);
+void route_sigmoid_groups(const float* logits, const float* bias, float scale, int rows,
+                          int32_t* ids, float* weights, void* groups, void* stream);
 void gated_down(const void* w, const void* x, float* y, int n, int rows, const float* gate, void* stream);
 
 } // namespace herd::grouped_moe

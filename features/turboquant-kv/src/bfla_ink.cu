@@ -1,6 +1,7 @@
 #include "bfla_ink_gpu.hpp"
 #include <cuda_runtime.h>
 #include "ink_flash_prefill.cuh"
+#include "ink_dense_prefill.cuh"
 #include <math_constants.h>
 #include <algorithm>
 #include <cmath>
@@ -377,6 +378,34 @@ Result Index::load(const Visit& v, const Snapshot& saved) {
         v.commit_epoch.layout_generation != saved.visit.commit_epoch.layout_generation) return Result::stale;
     if (const auto* old = find(v); old && v.commit_epoch.revision <= old->commit_epoch.revision) return Result::stale;
     return replace(v);
+}
+Result attend_bounded(const Index& index, const Visit& v, const Attention& a, cudaStream_t stream) {
+    if (auto result=validate(a); result!=Result::ok) return result;
+    Snapshot snapshot;
+    if (index.save(v,snapshot)!=Result::ok) return Result::stale;
+    if (uint64_t(a.first_position)+a.rows>v.commit_epoch.committed || a.layout==0)
+        return Result::invalid;
+    const auto run=[&]<int L,int G>() {
+        constexpr int tile=16;
+        ink_tile::dense_prefill<L,G,true><<<dim3(a.kv_heads,(a.rows+tile-1)/tile),G*32,0,stream>>>(
+            {a.k,a.v},a.q,a.r,a.relative_bias,a.sink,a.gate,a.output,a.first_position,a.rows,
+            a.heads,a.kv_heads,a.relative_dim,a.relative_extent,a.image_spans,a.image_count);
+    };
+    const auto layout=[&]<int L>() {
+        switch (a.heads/a.kv_heads) {
+        case 1: run.template operator()<L,1>(); break;
+        case 2: run.template operator()<L,2>(); break;
+        case 3: run.template operator()<L,3>(); break;
+        default: run.template operator()<L,4>(); break;
+        }
+    };
+    switch (a.layout) {
+    case 1: layout.template operator()<1>(); break;
+    case 2: layout.template operator()<2>(); break;
+    case 3: layout.template operator()<3>(); break;
+    default: return Result::invalid;
+    }
+    return cudaGetLastError()==cudaSuccess ? Result::ok : Result::cuda_failure;
 }
 Result Index::attend(const Visit& v, const Attention& a, Policy p, Scratch scratch, cudaStream_t stream) const {
     if (auto result = validate(a); result != Result::ok) return result;

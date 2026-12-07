@@ -1,6 +1,6 @@
 # resident-trim
 
-On a partially resident, unpooled engine with no expert swapping or pinned mirror and at least 8 GiB of host and cgroup headroom, the module additionally advises away complete 4 KiB pages contained in GPU-resident expert weights. Pages touched by any CPU-resident expert span are excluded. This does not evict the shared file cache: it only releases this process's mapped pages, and may save no RSS if upstream has already dropped them (including when its pinned mirror is enabled). Set `HERD_RESIDENT_TRIM_TRACE=1` to report successfully advised bytes. Other configurations retain the existing upstream or fully resident behavior described below.
+On a partially resident, single-device, unpooled engine with no expert swapping or pinned mirror and at least 8 GiB of host and cgroup headroom, the module additionally advises away complete system pages contained in GPU-resident expert weights. Pages touched by any CPU-resident expert span are excluded. This does not evict the shared file cache: it only releases this process's mapped pages, and may save no RSS if upstream has already dropped them (including when its pinned mirror is enabled). Set `HERD_RESIDENT_TRIM_TRACE=1` to report successfully advised bytes. Other configurations retain the existing upstream or fully resident behavior described below.
 
 Upstream `Engine::trim()` advises `MADV_DONTNEED` on the expert slices that just
 answered (half of the resident experts, 2-3 spans each).  On this card the page-table
@@ -34,7 +34,7 @@ bookkeeping, `pool_fill()`, `lock_idle_` and `next_->trim()`.
 Not selected: `register_seams` is never called, no seam is installed, behaviour is
 upstream's.  `HERD_MODULES=none` prints `no seams in this image`.
 
-Cost: host pages of resident experts are no longer returned, so RSS keeps up to the
+Cost when all experts are resident: their host pages are no longer returned, so RSS keeps up to the
 expert set (~11.7 GiB of mappings, shared with the page cache).  This is the trade the
 module makes, and why the 8 GiB floor is a condition rather than a comment.
 

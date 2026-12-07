@@ -1,11 +1,20 @@
 #pragma once
 #include "ink_attention_tile.cuh"
+#include <math_constants.h>
+#include <herd_kv/contract.hpp>
 
 namespace herd::ink_tile {
 namespace dense {
 __device__ __forceinline__ void mma(float (&c)[4], const unsigned* a, const unsigned* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3]) : "r"(a[0]),"r"(a[1]),"r"(b[0]));
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3]) : "r"(a[2]),"r"(a[3]),"r"(b[1]));
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3]) : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b[0]),"r"(b[1]));
+#endif
 }
 
 template<bool Transpose>
@@ -30,10 +39,11 @@ __device__ __forceinline__ unsigned pack(float x,float y) {
 // A warp owns 16 query tokens of one head; all GQA heads share a single
 // 64-row unpack. Ampere's accumulator layout keeps the online softmax and
 // all 128 output dimensions in registers, including the PV accumulation.
-template<int Layout,int Group>
+template<int Layout,int Group,bool Sparse=false>
 __global__ void __launch_bounds__(Group*32,2) dense_prefill(Compressed<Layout> cache,
         const float* q,const float* r,const float* bias,const float* sink,const float* gate,float* output,
-        int first,int rows,int heads,int kv_heads,int rel_dim,int extent) {
+        int first,int rows,int heads,int kv_heads,int rel_dim,int extent,
+        const herd::kv::Range* images=nullptr,int image_count=0) {
     using namespace dense;
     using namespace ink_codec;
     constexpr int KeyRows=64, Pitch=136, Tokens=16, Threads=Group*32;
@@ -56,7 +66,7 @@ __global__ void __launch_bounds__(Group*32,2) dense_prefill(Compressed<Layout> c
         float z[4];
         #pragma unroll
         for(int i=0;i<4;++i) z[i]=row<rows ? q[(size_t(row)*heads+head)*width+lane+32*i]*0.08838834764831845f : 0.f;
-        if constexpr (Layout>=2) rotate(z,s1,s2);
+        if constexpr (Layout==2 || Layout==3) rotate(z,s1,s2);
         #pragma unroll
         for(int i=0;i<4;++i) tile.q[w][j][lane+32*i]=__float2half(z[i]);
     }
@@ -84,7 +94,7 @@ __global__ void __launch_bounds__(Group*32,2) dense_prefill(Compressed<Layout> c
             if (key<=hi) {
                 const auto* ck=static_cast<const uint8_t*>(cache.k);
                 const auto* cv=static_cast<const uint8_t*>(cache.v);
-                if constexpr (Layout==1) {
+                if constexpr (Layout==1 || Layout==4 || Layout==5) {
                     ck+=size_t(key)*kv_heads*136;
                     const float scale=scale16(ck+kv_heads*128+2*(kh*4+d/32));
                     const auto* codes=reinterpret_cast<const int8_t*>(ck)+kh*128+d;
@@ -96,7 +106,7 @@ __global__ void __launch_bounds__(Group*32,2) dense_prefill(Compressed<Layout> c
                 } else {
                     k=pack(key_component<Layout>(ck,key,kv_heads,kh,d),key_component<Layout>(ck,key,kv_heads,kh,d+1));
                 }
-                if constexpr (Layout!=3) {
+                if constexpr (Layout!=3 && Layout!=4 && Layout!=5) {
                     cv+=(size_t(key)*kv_heads+kh)*50;
                     const int lo=cv[2+d/4]>>(2*(d%4)), up=cv[34+d/8]>>(d%8);
                     const float sc=scale16(cv);
@@ -124,7 +134,7 @@ __global__ void __launch_bounds__(Group*32,2) dense_prefill(Compressed<Layout> c
         const bool edge=base+KeyRows-1>first+row0 || row0+Tokens>rows;
         #pragma unroll
         for (int j=0;j<2;++j) {
-            float m=peak[j];
+            float m=Sparse ? -CUDART_INF_F : peak[j];
             #pragma unroll
             for (int n=0;n<8;++n) {
                 #pragma unroll
@@ -148,6 +158,26 @@ __global__ void __launch_bounds__(Group*32,2) dense_prefill(Compressed<Layout> c
             }
             m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,1));
             m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,2));
+            if constexpr (Sparse) {
+                // Discard a 64-row block only when its total softmax mass is
+                // bounded by 64*exp(-32) relative to an already seen score.
+                // Keeping local blocks exact preserves positional bias and
+                // an earlier peak remains a valid lower bound on final peak.
+                bool mandatory=first+row[j]-(base+KeyRows-1)<1024 || base==0;
+                for (int i=0;!mandatory && i<image_count;++i) {
+                    const auto span=images[i];
+                    mandatory=span.count && span.first<unsigned(base+KeyRows) &&
+                        (span.first>=unsigned(base) || span.count>unsigned(base)-span.first);
+                }
+                if (!mandatory && m < peak[j]-32.f) {
+                    #pragma unroll
+                    for (int n=0;n<8;++n) {
+                        score[n][2*j]=-CUDART_INF_F;
+                        score[n][2*j+1]=-CUDART_INF_F;
+                    }
+                }
+            }
+            m=fmaxf(m,peak[j]);
             const float scale=__expf(peak[j]-m);
             peak[j]=m;
             mass[j]*=scale;
@@ -164,6 +194,14 @@ __global__ void __launch_bounds__(Group*32,2) dense_prefill(Compressed<Layout> c
                     mass[j]+=s;
                 }
             }
+        }
+        if constexpr (Sparse) {
+            bool nonzero=false;
+            #pragma unroll
+            for (int n=0;n<8;++n)
+                for (int e=0;e<4;++e) nonzero |= score[n][e]!=0.f;
+            // Every warp must agree before bypassing the shared-memory MMA.
+            if (!__syncthreads_count(nonzero)) continue;
         }
         #pragma unroll
         for (int k=0;k<4;++k) {
@@ -195,7 +233,7 @@ __global__ void __launch_bounds__(Group*32,2) dense_prefill(Compressed<Layout> c
         #pragma unroll
         for(int i=0;i<4;++i) out[i]=tile.out[w][j][lane+32*i];
         const size_t off=(size_t(row0+j)*heads+head)*width;
-        finish<true>(out,1.f,gate+off,output+off);
+        finish<Layout!=5>(out,1.f,gate+off,output+off);
     }
 }
 }

@@ -2,12 +2,13 @@
 """Unit and numerical-equivalence tests for tools/qwen4_pack.py."""
 from __future__ import annotations
 
-import json
+import hashlib
 import pathlib
 import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -17,6 +18,7 @@ sys.path.insert(0, str(REPO_ROOT / "third_party" / "upstream" / "terminal" / "to
 
 import gguf_reader as G  # noqa: E402
 import qwen4_pack as QP  # noqa: E402
+import qwen4_mtp_pack as MTP  # noqa: E402
 
 REAL_MODEL_DIR = pathlib.Path("/home/kunweiz/models/Qwen4-35B-A3B-GGUF/UD-IQ2_M")
 REAL_SHARD1 = REAL_MODEL_DIR / "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf"
@@ -53,6 +55,63 @@ def _pack_kv_u32_arr(key: str, vals: list[int]) -> tuple[str, int, bytes]:
 
 
 class TestQwen4PackUnit(unittest.TestCase):
+    def test_mtp_does_not_publish_when_source_changes_during_pack(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            source, out = root / 'mtp.gguf', root / 'pack'
+            source.write_bytes(b'original')
+            reader = mock.Mock(tensors=[], data_start=0)
+
+            def write_experts(_reader, _mm, _names, path):
+                path.write_bytes(b'experts')
+                source.write_bytes(b'changed source')
+                return {'gu_type': 8, 'd_type': 8, 'blob_bytes': 1}
+
+            with mock.patch.object(MTP.G, 'GGUFFile', return_value=reader), \
+                 mock.patch.object(QP, 'validate_shards'), \
+                 mock.patch.object(MTP, 'validate_source', return_value={}), \
+                 mock.patch.object(MTP, 'write_native_experts', side_effect=write_experts), \
+                 mock.patch.object(MTP, 'dense_specs', return_value=[]):
+                with self.assertRaisesRegex(ValueError, 'source shards changed during MTP pack'):
+                    MTP.pack_qwen4_mtp(source, out, 'q8')
+            self.assertFalse(out.exists())
+
+    def test_mtp_rejects_bad_trusted_source_digest_before_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            source, out = root / 'mtp.gguf', root / 'pack'
+            source.write_bytes(b'original')
+            with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                MTP.pack_qwen4_mtp(source, out, 'q8', source_sha256=['0' * 64])
+            self.assertFalse(out.exists())
+
+    def test_mtp_records_verified_digest_on_success(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            source, out = root / 'mtp.gguf', root / 'pack'
+            source.write_bytes(b'original')
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            reader = mock.Mock(tensors=[], data_start=0)
+
+            def write_experts(_reader, _mm, _names, path):
+                path.write_bytes(b'experts')
+                return {'gu_type': 8, 'd_type': 8, 'blob_bytes': 1}
+
+            with mock.patch.object(MTP.G, 'GGUFFile', return_value=reader), \
+                 mock.patch.object(QP, 'validate_shards'), \
+                 mock.patch.object(MTP, 'validate_source', return_value={}), \
+                 mock.patch.object(MTP, 'write_native_experts', side_effect=write_experts), \
+                 mock.patch.object(MTP, 'dense_specs', return_value=[]):
+                manifest = MTP.pack_qwen4_mtp(source, out, 'q8', source_sha256=[digest.upper()])
+            self.assertEqual(manifest['source_sha256'], [digest])
+            self.assertEqual((out / 'experts.bin').read_bytes(), b'experts')
+
+    def test_mtp_q8_oracle_uses_each_blocks_own_scale(self) -> None:
+        codes = bytes(range(32))
+        raw = b"".join(struct.pack("<e", scale) + codes for scale in (0.25, 1.5, 0.125))
+        expected = np.arange(32, dtype=np.float32) * np.array([0.25, 1.5, 0.125], dtype=np.float32)[:, None]
+        np.testing.assert_array_equal(MTP.dequant_q8_0(np.frombuffer(raw, dtype="u1")), expected.ravel())
+
     def test_q8_0_row_split_bit_exact_and_dequant_exact(self) -> None:
         rng = np.random.default_rng(42)
         raw, ref = _make_q8_0_rows(260, 128, rng)
@@ -113,7 +172,6 @@ class TestQwen4PackUnit(unittest.TestCase):
             qkv_gate_bytes = rng.integers(0, 256, size=12288 * q4k_row, dtype=np.uint8)
             ba_bytes, _ = _make_q8_0_rows(64, 32, rng)
             hc_bytes, _ = _make_q8_0_rows(260, 32, rng)
-            exp_bytes = np.zeros(2 * 32 * 4, dtype=np.uint8)  # dummy F32-free -> use Q8_0 [32, 2, 2]
             exp_q8 = np.zeros(2 * 2 * 34, dtype=np.uint8)
             f32_router = np.zeros((2, 32), dtype=np.float32).view(np.uint8).reshape(-1)
             f32_vec = np.ones(32, dtype=np.float32).view(np.uint8)
@@ -136,8 +194,21 @@ class TestQwen4PackUnit(unittest.TestCase):
                 if l == 4:
                     tensors.append(("blk.4.nextn.hnorm.weight", [32], 0, f32_vec))
 
-            QP.write_gguf_v3(src, kv, tensors)
-            manifest = QP.pack_qwen4(src, out, force=True)
+            shard1 = src.with_name("synth-00001-of-00002.gguf")
+            shard2 = src.with_name("synth-00002-of-00002.gguf")
+            shard_kv = [_pack_kv_u32("split.count", 2), _pack_kv_u32("split.tensors.count", len(tensors))]
+            moved = {"blk.2.ffn_gate_exps.weight", "blk.2.ffn_down_exps.weight"}
+            head, tail = [t for t in tensors if t[0] not in moved], [t for t in tensors if t[0] in moved]
+            QP.write_gguf_v3(shard1, kv[:-2] + shard_kv + [_pack_kv_u32("split.no", 0)], head)
+            QP.write_gguf_v3(shard2, shard_kv + [_pack_kv_u32("split.no", 0)], tail)
+            with self.assertRaisesRegex(ValueError, "inconsistent GGUF split metadata"):
+                QP.pack_qwen4(shard1, out)
+            self.assertFalse(out.exists())
+            QP.write_gguf_v3(shard2, shard_kv + [_pack_kv_u32("split.no", 1)], tail)
+            with self.assertRaisesRegex(ValueError, "expected the first shard"):
+                QP.pack_qwen4(shard2, out)
+            digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (shard1, shard2)]
+            manifest = QP.pack_qwen4(shard1, out, source_sha256=digests)
             self.assertEqual(manifest["n_trunk_layers"], 4)
             self.assertEqual(manifest["n_mtp_layers_excluded"], 1)
 
@@ -186,9 +257,39 @@ class TestQwen4PackUnit(unittest.TestCase):
             self.assertEqual((ver, nl, ne, want, n_ranked), (1, 4, 2, 8, 8))
             self.assertEqual(len(prof), 24 + 8 * 4)
 
+            # The consumer opens the exact shard named in the expert table.
+            row = exp_lines[2].split()
+            referenced = [out / name for name in row[-1].split(',')]
+            self.assertEqual([link.resolve() for link in referenced], [shard2, shard1, shard2])
+            for i, link in enumerate(referenced):
+                with link.open('rb') as stream:
+                    stream.seek(int(row[5 + i]))
+                    self.assertEqual(stream.read(exp_q8.nbytes), exp_q8.tobytes())
+            linked = referenced[0]
+            linked.unlink()
+            linked.symlink_to(shard1)
+            QP.pack_qwen4(shard1, out)
+            self.assertEqual(linked.resolve(), shard2)
+            with shard2.open('r+b') as stream:
+                stream.seek(G.GGUFFile(shard2).data_start)
+                stream.write(b'\x01')
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                QP.pack_qwen4(shard1, out, source_sha256=digests)
+            self.assertNotEqual(QP.pack_qwen4(shard1, out)['source_shards'], manifest['source_shards'])
+            shard2.write_bytes(shard2.read_bytes()[:G.GGUFFile(shard2).data_start + 1])
+            with self.assertRaisesRegex(ValueError, "truncated tensor"):
+                QP.pack_qwen4(shard1, out)
+
 
 @unittest.skipUnless(REAL_SHARD1.is_file(), "Real Qwen4-35B-A3B GGUF not present on this machine")
 class TestQwen4PackRealWeights(unittest.TestCase):
+    def test_embedded_mtp_accepts_the_published_indexer_norms(self) -> None:
+        g = G.GGUFFile(REAL_SHARD1)
+        by_name = MTP.validate_source(g, "embedded")
+        for name in ("blk.40.indexer.q_norm.weight", "blk.40.indexer.k_norm.weight"):
+            info = by_name[name]
+            self.assertEqual((info.type_name, tuple(info.shape)), ("F32", (128,)))
+
     def test_real_fused_tensors_bit_exact_and_bf16_precision(self) -> None:
         g = G.GGUFFile(REAL_SHARD1)
         mm = np.memmap(REAL_SHARD1, dtype=np.uint8, mode="r")

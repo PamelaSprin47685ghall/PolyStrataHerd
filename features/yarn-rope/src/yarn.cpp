@@ -1,236 +1,224 @@
-// YaRN rope scaling for Qwen35, as two symbol seams (HIP only).
-//
-// WHY THIS IS A SEAM AND NOT A FLAG: strata-poly's option table (main.cpp) has no rope family
-// at all -- the RopeScaling/RopeScalingSet machinery belongs to the other binary (strata).  And
-// the Sage A1.5 artifact carries no rope.scaling GGUF keys either, so long context is a run-time
-// decision.  But kernels.cu already exports head_norm_rope_yarn() (verified: T symbol, 594 bytes,
-// and its kernel<true> instance is in the image), so the whole feature is forwarding two existing
-// host entry points into it.  Nothing upstream is edited and nothing is recompiled with new flags.
-//
-// THE TWO SEAMS AND WHY BOTH:
-//   head_norm_rope       single-row path: K on store, and Q on the decode and prefill paths.
-//   head_norm_rope_rows  the --batch > 0 path, using one HIP launch for all rows.
-//
-// UNSCALED IS UNTOUCHED: HERD_YARN_FACTOR unset (or 0/off/none) installs ZERO seams.  The binary
-// then computes exactly what it computed before this module existed.  That is the regression gate,
-// not a convenience.  Moreover the K cache is stored POST-rope, so the scaling has to be fixed
-// before the first capture -- we read the environment once, inside register_seams(), which the
-// constructor(102) installer calls before main() ever opens an engine.
-//
-// TEXT-ONLY EQUIVALENCE: head_norm_rope_yarn hardcodes freq=nullptr, axes=nullptr, sections=1.
-// Qwen35's turns() returns nullptr when no pictures are attached, and the kernel reads
-// "axes ? axes-derived position : own", so sections never enters the arithmetic on a text run.
-// Sections therefore cost us nothing here; but a multimodal request would lose its per-axis
-// positions, which is why the hook falls back to the untouched original when either a frequency
-// table or an axis list is actually supplied.
-
 #include "yarn_config.hpp"
 #include "yarn_rows.hpp"
 
-#include <herd/module.hpp>
-#include <herd/patch.hpp>
+#include "runtime.hpp"
+#include <herd_kv/session_binding.hpp>
+#include <strata/core/conversation_file.hpp>
 #include <dobby.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
 
-// The kernel's rotation constants have the same five-float layout as the upstream definition.
-namespace strata::poly {
-void head_norm_rope_yarn(const float* x, int x_stride, const float* w, float* y, int dim, int heads,
-                         int n_rot, float theta_scale, long pos, int rows, float eps, void* stream,
-                         const RopeYarn& yarn, const long long* at);
-}  // namespace strata::poly
+// Standalone kernel/engine witnesses do not contain the service's SAVE/RESTORE.
+extern const bool herd_yarn_no_session __attribute__((weak));
 
-static_assert(sizeof(strata::poly::RopeYarn) == 5 * sizeof(float),
-              "RopeYarn is five floats; a different layout would corrupt every angle");
 
 namespace {
+using namespace strata::poly;
+constexpr auto owner = "yarn-rope";
+using RopeFn = decltype(&head_norm_rope);
+using RowsFn = decltype(&head_norm_rope_rows);
+using ShapeFn = void (*)(Engine*);
+RopeFn original_rope;
+RowsFn original_rows;
+ShapeFn original_shape;
+decltype(&head_norm_rope_yarn) yarn_rope;
 
-using RopeFn = void (*)(const float* x, int x_stride, const float* w, float* y, int dim, int heads,
-                        int n_rot, float theta_scale, long pos, int rows, float eps, void* stream,
-                        const float* freq, const int* axes, int sections, const long long* at);
-using RowsFn = void (*)(const float* x, int x_stride, const float* w, float* y, int dim, int heads,
-                        int n_rot, float theta_scale, int rows, float eps, void* stream, int sections,
-                        const long long* turns);
-using YarnFn = void (*)(const float* x, int x_stride, const float* w, float* y, int dim, int heads,
-                        int n_rot, float theta_scale, long pos, int rows, float eps, void* stream,
-                        const strata::poly::RopeYarn& yarn, const long long* at);
+herd::yarn::Params requested;
+RopeYarn yarn;
+int head_dim = 256;
+int rotation_dims = 64;
+float theta = 0;
+bool configured = false;
 
-RopeFn g_original_rope = nullptr;      // the upstream single-row rotation, for the M-RoPE fallback
-RowsFn g_original_rows = nullptr;      // the upstream batched rotation, unused when YaRN is live
-YarnFn g_yarn_fn = nullptr;            // kernels.cu's head_norm_rope_yarn
-strata::poly::RopeYarn g_yarn{};       // what every forwarded call passes
-bool g_enabled = false;
+[[noreturn]] void bad_config(const char* name, const char* rule) {
+    std::fprintf(stderr, "[herd] yarn-rope: %s %s\n", name, rule);
+    std::abort();
+}
 
-double env_num(const char* name, double fallback) {
-    const char* raw = std::getenv(name);
-    if (raw == nullptr || raw[0] == '\0') return fallback;
+double number(const char* name, const char* raw) {
     char* end = nullptr;
     const double v = std::strtod(raw, &end);
-    if (end == raw || (end != nullptr && *end != '\0')) {
-        std::fprintf(stderr, "[herd] yarn-rope: %s='%s' is not a number\n", name, raw);
-        std::abort();
-    }
+    if (end == raw || *end != '\0' || !std::isfinite(v)) bad_config(name, "must be a finite number");
     return v;
 }
 
-// Unset, empty, and the three words that mean "do not scale" all leave the binary alone.
-bool factor_requested(double* out) {
-    const char* raw = std::getenv("HERD_YARN_FACTOR");
-    if (raw == nullptr || raw[0] == '\0') return false;
-    if (std::strcmp(raw, "off") == 0 || std::strcmp(raw, "none") == 0 || std::strcmp(raw, "0") == 0)
-        return false;
-    char* end = nullptr;
-    const double v = std::strtod(raw, &end);
-    if (end == raw || (end != nullptr && *end != '\0') || !(v > 1.0)) {
-        // A factor of exactly 1 is the identity, and anything below it would compress context.
-        std::fprintf(stderr, "[herd] yarn-rope: HERD_YARN_FACTOR='%s' must be a number > 1\n", raw);
-        std::abort();
-    }
-    *out = v;
-    return true;
-}
-
-herd::yarn::Params read_params() {
-    herd::yarn::Params p;
-    p.orig_ctx = env_num("HERD_YARN_ORIG_CTX", p.orig_ctx);
-    p.freq_base = env_num("HERD_YARN_FREQ_BASE", p.freq_base);
-    p.ext_factor = env_num("HERD_YARN_EXT_FACTOR", p.ext_factor);
-    p.beta_fast = env_num("HERD_YARN_BETA_FAST", p.beta_fast);
-    p.beta_slow = env_num("HERD_YARN_BETA_SLOW", p.beta_slow);
-    const double n_rot = env_num("HERD_YARN_N_ROT", static_cast<double>(p.n_rot));
-    if (!(n_rot >= 2.0) || n_rot != static_cast<double>(static_cast<int>(n_rot))) {
-        std::fprintf(stderr, "[herd] yarn-rope: HERD_YARN_N_ROT must be an integer >= 2\n");
-        std::abort();
-    }
-    p.n_rot = static_cast<int>(n_rot);
-    if (std::getenv("HERD_YARN_MSCALE") != nullptr) {
-        p.mscale = env_num("HERD_YARN_MSCALE", 1.0);
-        p.mscale_set = true;
-    }
-    if (!(p.orig_ctx > 0.0) || !(p.freq_base > 1.0) || !(p.beta_fast > 0.0) || !(p.beta_slow > 0.0)) {
-        std::fprintf(stderr,
-                     "[herd] yarn-rope: orig_ctx, freq_base and the betas must be positive "
-                     "(orig_ctx=%.0f freq_base=%.0f beta_fast=%.1f beta_slow=%.1f)\n",
-                     p.orig_ctx, p.freq_base, p.beta_fast, p.beta_slow);
-        std::abort();
-    }
-    return p;
-}
-
-// One token's rotation, forwarded into the yarn kernel with the configuration read once.
-void hook_head_norm_rope(const float* x, int x_stride, const float* w, float* y, int dim, int heads,
-                         int n_rot, float theta_scale, long pos, int rows, float eps, void* stream,
-                         const float* freq, const int* axes, int sections, const long long* at) {
-    if (freq != nullptr || axes != nullptr) {
-        // A frequency table or per-axis positions mean the caller wants something this kernel
-        // cannot express (multimodal M-RoPE); leave it exactly as it was.
-        g_original_rope(x, x_stride, w, y, dim, heads, n_rot, theta_scale, pos, rows, eps, stream,
-                        freq, axes, sections, at);
-        return;
-    }
-    g_yarn_fn(x, x_stride, w, y, dim, heads, n_rot, theta_scale, pos, rows, eps, stream, g_yarn, at);
-}
-
-// The batched rotation reads each row's device position from turns[2 * r], or uses r
-// when no turn list is present.  Input and output rows each span all heads.
-void hook_head_norm_rope_rows(const float* x, int x_stride, const float* w, float* y, int dim,
-                              int heads, int n_rot, float theta_scale, int rows, float eps, void* stream,
-                              int /*sections*/, const long long* turns) {
-    herd::yarn::rotate_rows(x, x_stride, w, y, dim, heads, n_rot, theta_scale, rows, eps, stream,
-                            g_yarn, turns);
+double env_num(const char* name, double fallback) {
+    const char* raw = std::getenv(name);
+    return raw && *raw ? number(name, raw) : fallback;
 }
 
 void preflight() {
-    // Read and validate here so a bad configuration dies before any seam exists, let alone a
-    // cache allocation or a graph capture.
-    double factor = 0.0;
-    if (!factor_requested(&factor)) return;
-    herd::yarn::Params p = read_params();
-    p.factor = factor;
-    (void) herd::yarn::compute(p);
+    const char* raw = std::getenv("HERD_YARN_FACTOR");
+    if (!raw || !*raw || !std::strcmp(raw, "off") || !std::strcmp(raw, "none") || !std::strcmp(raw, "0")) return;
+    requested.factor = number("HERD_YARN_FACTOR", raw);
+    if (!(requested.factor > 1.0) || float(1.0 / requested.factor) == 0.f)
+        bad_config("HERD_YARN_FACTOR", "must be > 1 with a representable reciprocal");
+    requested.orig_ctx = env_num("HERD_YARN_ORIG_CTX", 0);
+    requested.freq_base = env_num("HERD_YARN_FREQ_BASE", 0);
+    requested.ext_factor = env_num("HERD_YARN_EXT_FACTOR", requested.ext_factor);
+    requested.beta_fast = env_num("HERD_YARN_BETA_FAST", requested.beta_fast);
+    requested.beta_slow = env_num("HERD_YARN_BETA_SLOW", requested.beta_slow);
+    const double n_rot = env_num("HERD_YARN_N_ROT", 0);
+    if (n_rot && (n_rot < 2.0 || n_rot > std::numeric_limits<int>::max() || std::fmod(n_rot, 2.) != 0.))
+        bad_config("HERD_YARN_N_ROT", "must be an even integer >= 2");
+    requested.n_rot = static_cast<int>(n_rot);
+    requested.mscale = env_num("HERD_YARN_MSCALE", 0);
+    requested.mscale_set = std::getenv("HERD_YARN_MSCALE") != nullptr;
+    if (requested.orig_ctx < 0 || (requested.freq_base && requested.freq_base <= 1) ||
+        requested.ext_factor < 0 || requested.ext_factor > 1 || requested.beta_slow <= 0 ||
+        requested.beta_fast < requested.beta_slow ||
+        (requested.mscale_set && (!(float(requested.mscale) > 0) || !std::isfinite(float(requested.mscale)))))
+        bad_config("YaRN parameters", "are out of range");
 }
 
-// Clang's 15-byte NOP includes a ModR/M and displacement that the pinned
-// Dobby decoder misses. A trampoline can then resume inside that instruction.
+RopeYarn constants(const herd::yarn::Params& p) {
+    const auto c = herd::yarn::compute(p);
+    return {c.freq_scale, c.ext_factor, c.corr_low, c.corr_high, c.mscale};
+}
+
+// Qwen4's main Q/K are full heads. Its QSA query uses narrower index heads,
+// and its pooled index keys use a separate native kernel; never scale only
+// one side of that score. The main and index caches remain distinct.
+void load_shape(Engine* engine) {
+    const auto& arch = engine->gg_->get("general.architecture")->s;
+    const bool q4 = arch == "qwen4exp";
+    if (!q4 && arch != "qwen35moe") {
+        if (arch == "inkling2" || arch == "inkling2_loop")
+            throw std::runtime_error("yarn-rope: Inkling2 target uses learned relative position bias, not RoPE; leave HERD_YARN_FACTOR unset");
+        throw std::runtime_error("yarn-rope: unsupported model architecture " + arch);
+    }
+    if (engine->opt_.basinkv || engine->opt_.kv_resident || !engine->opt_.draft_model.empty())
+        throw std::runtime_error("yarn-rope: BasinKV, streamed KV and external draft models are not supported");
+    original_shape(engine);
+    auto p = requested;
+    const int dim = engine->shape_i("attention.key_length");
+    const auto* rot = engine->meta_in(*engine->gg_, "rope.dimension_count");
+    const int n_rot = rot ? int(rot->u) : dim;
+    const auto* trained = engine->meta_in(*engine->gg_, "rope.scaling.original_context_length");
+    if (!trained) trained = engine->meta_in(*engine->gg_, "context_length");
+    const double base = engine->shape_f("rope.freq_base");
+    if ((p.n_rot && p.n_rot != n_rot) || (p.freq_base && float(p.freq_base) != float(base)) ||
+        n_rot < 2 || n_rot % 2 || n_rot > dim || !std::isfinite(base) || base <= 1)
+        throw std::runtime_error("yarn-rope: parameters do not match model rotary geometry");
+    if (!p.orig_ctx) p.orig_ctx = trained && trained->is_num() ? trained->num() : 0;
+    if (!(p.orig_ctx > 0) || !std::isfinite(p.orig_ctx))
+        throw std::runtime_error("yarn-rope: no trained context in GGUF; set HERD_YARN_ORIG_CTX explicitly");
+    if (q4) {
+        const auto* index_dim = engine->meta_in(*engine->gg_, "attention.indexer.key_length");
+        if (index_dim && index_dim->u == uint64_t(dim))
+            throw std::runtime_error("yarn-rope: Qwen4 indexer and main RoPE must have different head widths");
+    }
+    p.n_rot = n_rot;
+    p.freq_base = base;
+    const auto y = constants(p);
+    const float s = std::pow(float(base), -2.f / float(n_rot));
+    static std::mutex lock;
+    std::lock_guard guard(lock);
+    if (configured) {
+        if (head_dim != dim || rotation_dims != n_rot || theta != s ||
+            yarn.freq_scale != y.freq_scale || yarn.ext_factor != y.ext_factor || yarn.corr_low != y.corr_low ||
+            yarn.corr_high != y.corr_high || yarn.mscale != y.mscale)
+            throw std::runtime_error("yarn-rope: multiple rotary geometries in the same process are not supported");
+        return;
+    }
+    head_dim = dim;
+    rotation_dims = n_rot;
+    theta = s;
+    yarn = y;
+    configured = true;
+    std::fprintf(stderr, "[herd] yarn-rope: %s factor=%.4f orig_ctx=%.0f freq_base=%.0f n_rot=%d corr=[%.0f, %.0f]\n",
+                 arch.c_str(), p.factor, p.orig_ctx, p.freq_base, p.n_rot, y.corr_low, y.corr_high);
+}
+
+bool matches(int dim, int n_rot, float theta_scale) {
+    return dim == head_dim && n_rot == rotation_dims && theta_scale == theta;
+}
+
+void rotate(const float* x, int stride, const float* w, float* y, int dim, int heads,
+            int n_rot, float scale, int64_t pos, int rows, float eps, void* stream,
+            const float* freq, const int32_t* axes, int sections, const long long* at) {
+    if (freq || !matches(dim, n_rot, scale))
+        return original_rope(x, stride, w, y, dim, heads, n_rot, scale, pos, rows, eps, stream,
+                             freq, axes, sections, at);
+    // Scale each supplied IMRoPE angle independently; never replace a
+    // patch's height and width coordinates with its text/cache position.
+    if (axes) return herd::yarn::rotate_axes(x, stride, w, y, dim, heads, n_rot, scale, rows, eps,
+                                            stream, yarn, axes, sections);
+    yarn_rope(x, stride, w, y, dim, heads, n_rot, scale, pos, rows, eps, stream, yarn, at);
+}
+
+void rotate_batch(const float* x, int stride, const float* w, float* y, int dim, int heads,
+                  int n_rot, float scale, int rows, float eps, void* stream, int sections,
+                  const long long* turns) {
+    if (!matches(dim, n_rot, scale))
+        return original_rows(x, stride, w, y, dim, heads, n_rot, scale, rows, eps, stream, sections, turns);
+    herd::yarn::rotate_rows(x, stride, w, y, dim, heads, n_rot, scale, rows, eps, stream, yarn, turns);
+}
+
+uint64_t bind_session(const Engine&, uint64_t base) {
+    strata::core::SessionIdentityBuilder hash(base);
+    hash.f64("yarn-freq-scale", yarn.freq_scale);
+    hash.f64("yarn-ext-factor", yarn.ext_factor);
+    hash.f64("yarn-corr-low", yarn.corr_low);
+    hash.f64("yarn-corr-high", yarn.corr_high);
+    hash.f64("yarn-mscale", yarn.mscale);
+    return hash.digest();
+}
+
+void* resolve(const char* name) {
+    if (void* target = herd::resolve(name)) return target;
+    bad_config(name, "not found in the pinned engine image");
+}
+
+// Clang's 15-byte NOP includes a displacement the pinned Dobby decoder misses.
 void normalize_rope_pad(void* target, const char* name) {
     constexpr unsigned char clang_pad[] = {
         0x66, 0x66, 0x66, 0x66, 0x66, 0x2e, 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x02, 0x00, 0x00, 0x90,
     };
-    // Both unpadded host wrappers start with the same register saves.
     constexpr unsigned char unpadded[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
     unsigned char nops[sizeof(clang_pad)];
     std::memset(nops, 0x90, sizeof(nops));
-    if (std::memcmp(target, nops, sizeof(nops)) == 0 ||
-        std::memcmp(target, unpadded, sizeof(unpadded)) == 0) return;
-    if (std::memcmp(target, clang_pad, sizeof(clang_pad)) != 0 ||
-        DobbyCodePatch(target, nops, sizeof(nops)) != 0) {
-        std::fprintf(stderr, "[herd] yarn-rope: incompatible HIP hook entry for %s\n", name);
-        std::abort();
-    }
+    if (std::memcmp(target, nops, sizeof(nops)) == 0 || std::memcmp(target, unpadded, sizeof(unpadded)) == 0) return;
+    if (std::memcmp(target, clang_pad, sizeof(clang_pad)) != 0 || DobbyCodePatch(target, nops, sizeof(nops)) != 0)
+        bad_config(name, "has an incompatible Dobby hook entry");
 }
 
 int register_seams() {
-    double factor = 0.0;
-    if (!factor_requested(&factor)) {
-        std::fprintf(stderr,
-                     "[herd] yarn-rope: HERD_YARN_FACTOR unset; 0 seams live (trained-context rope "
-                     "unchanged)\n");
-        return 0;
+    if (requested.factor == 1) return 0;
+    const bool no_session = &herd_yarn_no_session && herd_yarn_no_session;
+    if (no_session) {
+        // The isolated HIP cohort witness constructs a Qwen35 without a GGUF.
+        const herd::yarn::Params sage;
+        auto p = requested;
+        if (!p.orig_ctx) p.orig_ctx = sage.orig_ctx;
+        if (!p.freq_base) p.freq_base = sage.freq_base;
+        if (!p.n_rot) p.n_rot = sage.n_rot;
+        yarn = constants(p);
+        rotation_dims = p.n_rot;
+        theta = std::pow(float(p.freq_base), -2.f / float(p.n_rot));
     }
-
-    herd::yarn::Params p = read_params();
-    p.factor = factor;
-    const herd::yarn::Yarn y = herd::yarn::compute(p);
-    g_yarn.freq_scale = y.freq_scale;
-    g_yarn.ext_factor = y.ext_factor;
-    g_yarn.corr_low = y.corr_low;
-    g_yarn.corr_high = y.corr_high;
-    g_yarn.mscale = y.mscale;
-
-    // The YaRN destination is only resolved, never patched. The two replacement entries
-    // can carry a host pad from grouped-moe, which also hooks targets in kernels.cu.
-    void* yarn_target = herd::resolve("_ZN6strata4poly19head_norm_rope_yarnEPKfiS2_PfiiiflifPvRKNS0_8RopeYarnEPKx");
-    if (yarn_target == nullptr) {
-        std::fprintf(stderr, "[herd] yarn-rope: head_norm_rope_yarn not found in this image\n");
-        std::abort();
-    }
-    g_yarn_fn = reinterpret_cast<YarnFn>(yarn_target);
-
-    void* rope_target = herd::resolve("_ZN6strata4poly14head_norm_ropeEPKfiS2_PfiiiflifPvS2_PKiiPKx");
-    void* rows_target = herd::resolve("_ZN6strata4poly19head_norm_rope_rowsEPKfiS2_PfiiififPviPKx");
-    if (rope_target == nullptr || rows_target == nullptr) {
-        std::fprintf(stderr,
-                     "[herd] yarn-rope: head_norm_rope or head_norm_rope_rows not found in this image\n");
-        std::abort();
-    }
-
-    normalize_rope_pad(rope_target, "head_norm_rope");
-    normalize_rope_pad(rows_target, "head_norm_rope_rows");
-    (void) herd::add_for("yarn-rope", "head_norm_rope", rope_target,
-                         reinterpret_cast<void*>(&hook_head_norm_rope),
-                         reinterpret_cast<void**>(&g_original_rope), nullptr);
-    (void) herd::add_for("yarn-rope", "head_norm_rope_rows", rows_target,
-                         reinterpret_cast<void*>(&hook_head_norm_rope_rows),
-                         reinterpret_cast<void**>(&g_original_rows), nullptr);
-    g_enabled = true;
-
-    // The configuration names itself at startup: a scaled cache cannot be mixed with an unscaled
-    // one, so the run's geometry has to be visible in the log rather than inferred from a flag.
-    std::fprintf(stderr,
-                 "[herd] yarn-rope: factor=%.4f orig_ctx=%.0f freq_base=%.0f n_rot=%d freq_scale=%.6f "
-                 "ext=%.2f corr=[%.0f, %.0f] mscale=%.6f (%d seams live)\n",
-                 p.factor, p.orig_ctx, p.freq_base, p.n_rot, y.freq_scale, y.ext_factor, y.corr_low,
-                 y.corr_high, y.mscale, g_enabled ? 2 : 0);
-    return 2;
+    yarn_rope = reinterpret_cast<decltype(yarn_rope)>(resolve("_ZN6strata4poly19head_norm_rope_yarnEPKfiS2_PfiiiflifPvRKNS0_8RopeYarnEPKx"));
+    void* rope = resolve("_ZN6strata4poly14head_norm_ropeEPKfiS2_PfiiiflifPvS2_PKiiPKx");
+    void* rows = resolve("_ZN6strata4poly19head_norm_rope_rowsEPKfiS2_PfiiififPviPKx");
+    normalize_rope_pad(rope, "head_norm_rope");
+    normalize_rope_pad(rows, "head_norm_rope_rows");
+    (void)herd::add_for(owner, "head_norm_rope", rope, herd::raw(&rotate), reinterpret_cast<void**>(&original_rope), nullptr);
+    (void)herd::add_for(owner, "head_norm_rope_rows", rows, herd::raw(&rotate_batch), reinterpret_cast<void**>(&original_rows), nullptr);
+    (void)herd::add_for(owner, "yarn-rope.load_shape", resolve("_ZN6strata4poly6Engine10load_shapeEv"),
+                        herd::raw(&load_shape), reinterpret_cast<void**>(&original_shape), nullptr);
+    return 3 + (no_session ? 0 : herd::kv::session::register_binding(owner, herd::kv::session::rope, &bind_session));
 }
-
-}  // namespace
+} // namespace
 
 const strata::poly::RopeYarn* herd::yarn::active_rows_config() {
-    return g_enabled ? &g_yarn : nullptr;
+    return original_rows ? &::yarn : nullptr;
 }
 
-HERD_MODULE(yarn_rope, "yarn-rope", "YaRN rope scaling for Qwen35 beyond the trained context",
+HERD_MODULE(yarn_rope, "yarn-rope", "YaRN for Qwen35 and Qwen4 full-attention rotary positions",
             nullptr, false, preflight, register_seams, nullptr)

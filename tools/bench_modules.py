@@ -109,7 +109,12 @@ class Spec:
 # Environment keys this driver owns.  Every arm writes all of them, so a layout
 # chosen by one arm can never leak into the next through the invoking shell.
 MANAGED_ENV = ("HERD_TQ_KV", "HERD_BFLA", "HERD_HACHI", "HERD_LEAP")
-ENV_OFF = "none"
+ENV_OFF = {
+    "HERD_TQ_KV": "none",
+    "HERD_BFLA": "0",
+    "HERD_HACHI": "0",
+    "HERD_LEAP": "0",
+}
 
 # Keys that must be scrubbed from the invoking shell before an arm runs.  A leaked
 # diagnostic (HERD_TURBOQUANT_DIAG_Q8 makes any batch>0 prompt throw), a YaRN factor,
@@ -134,7 +139,7 @@ def arm_env(spec: Spec) -> list:
     whatever the parent shell exported: `none` runs with both keys off rather
     than unset-but-inherited.
     """
-    env = {key: ENV_OFF for key in MANAGED_ENV}
+    env = {key: ENV_OFF[key] for key in MANAGED_ENV}
     env.update(spec.env)
     return ["%s=%s" % item for item in env.items()]
 
@@ -160,6 +165,15 @@ def specs(draft: Path) -> dict:
                              notes=("4-bit K + 3-bit V rows plus HachiWare SCB/EB decode",)),
         "leap": Spec("leap", "leapquant-v3", {"HERD_LEAP": "1"},
                      notes=("LeapQuant V3 in-place compressed GDN recurrence",)),
+        "leap_r0w4": Spec("leap_r0w4", "leapquant-v3",
+                          {"HERD_LEAP": "1", "HERD_LEAP_RANK": "0", "HERD_LEAP_WINDOW": "4"},
+                          notes=("LeapQuant rank0/window4; CUDA quality-qualified candidate",)),
+        "yarn125": Spec("yarn125", "yarn-rope", {"HERD_YARN_FACTOR": "1.25"},
+                        notes=("YaRN factor 1.25; CUDA quality-qualified candidate",)),
+        "yarn150": Spec("yarn150", "yarn-rope", {"HERD_YARN_FACTOR": "1.5"},
+                        notes=("YaRN factor 1.5; CUDA quality-qualified candidate",)),
+        "grouped": Spec("grouped", "grouped-moe", {},
+                        notes=("Grouped MoE CUDA/HIP resident direct slots + prefill",)),
         "all4": Spec("all4", "turboquant-kv,leapquant-v3",
                      {"HERD_TQ_KV": "saw4k4v", "HERD_BFLA": "1", "HERD_HACHI": "1", "HERD_LEAP": "1"},
                      notes=("SAW-K4V4 + BFLA + HachiWare + LeapQuant all on at once",)),
@@ -247,7 +261,7 @@ class Engine:
             env += self.args.module_env
         # `env -u KEY` first clears any leaked parent-shell key; the assignments after
         # it (including arm_env and --module-env) decide every managed key explicitly.
-        cmd = ["sudo", "-n", "-u", RUN_AS, "env"]
+        cmd = ["env"]
         for key in UNSET_ENV:
             cmd += ["-u", key]
         cmd += env + [

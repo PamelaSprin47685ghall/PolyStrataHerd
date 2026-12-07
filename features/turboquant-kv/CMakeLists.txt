@@ -3,7 +3,7 @@ set(_tq_kernels src/turbo3.hip src/turbo4.hip src/attention.hip
 set(_tq_hooks src/poly/qwen35.cpp src/poly/engine.cpp)
 if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     set(_tq_runtime CUDA::cudart CUDA::cuda_driver)
-    list(APPEND _tq_hooks src/poly/inkling2.cpp src/poly/inkling2.cu)
+    list(APPEND _tq_hooks src/poly/inkling2.cpp src/poly/inkling2.cu src/poly/qwen4.cpp src/poly/lfm2moe.cpp)
 else()
     set(_tq_runtime strata_hip_runtime)
 endif()
@@ -35,6 +35,14 @@ if(HERD_FEATURE_TURBOQUANT_KV_ENABLED AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_
         target_link_libraries(herd-ink-kv-attention-test PRIVATE CUDA::cudart CUDA::cuda_driver)
         set_target_properties(herd-ink-kv-attention-test PROPERTIES CUDA_STANDARD 20)
         add_test(NAME herd.ink_kv_attention COMMAND herd-ink-kv-attention-test)
+        add_test(NAME herd.ink_q4kv_attention COMMAND herd-ink-kv-attention-test --q4kv)
+        set_tests_properties(herd.ink_kv_attention herd.ink_q4kv_attention PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
+        if(HERD_ATTACH_SEAMS AND TARGET strata-poly)
+            # Keep quality-gated compressed paths out of the service image.
+            add_executable(herd-cuda-turboquant-diagnostic tests/cuda/turboquant_diagnostic.cpp $<TARGET_OBJECTS:strata-poly>)
+            target_link_libraries(herd-cuda-turboquant-diagnostic PRIVATE strata_poly_mmq strata_kernels strata_spec
+                strata_quant CUDA::cublas CUDA::cudart CUDA::cuda_driver Threads::Threads)
+        endif()
     endif()
 elseif(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
     if(NOT STRATA_ENABLE_HIP OR NOT TARGET strata-poly)

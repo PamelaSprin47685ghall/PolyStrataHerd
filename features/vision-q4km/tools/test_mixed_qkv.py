@@ -1,6 +1,7 @@
 """GPU regression for mixed QKV; pass BF16 mmproj, extended helper, upstream helper."""
 import argparse
 import mmap
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -33,11 +34,12 @@ def fixture(src, dst, kinds, dense=False):
                 elif kind == 8:
                     payload = b''.join(half + row.tobytes() for row in lane.astype('i1'))
                 elif kind == 12:
-                    q = -lane[0].astype('u1')
-                    # q/256 - 15/256 gives the negative K lane values.
-                    q = 15 - q
-                    payload = (half + struct.pack('<e', 15 / 256) + bytes([1] * 8 + [17] * 4)
-                               + bytes(q | (q << 4)) * 4) * (count // 256)
+                    # A positive Q/V lane has zero minimum; K uses -15/256.
+                    q = lane[0].astype('i2') + (15 if '_k.' in name else 0)
+                    minimum = 15 / 256 if '_k.' in name else 0
+                    assert q.min() >= 0 and q.max() <= 15
+                    payload = (half + struct.pack('<e', minimum) + bytes([1] * 8 + [17] * 4)
+                               + bytes(q.astype('u1') | (q.astype('u1') << 4)) * 4) * (count // 256)
                 else:
                     q = (lane[0] + 32).astype('u1')
                     lo = (q & 15) * 17
@@ -54,12 +56,14 @@ def fixture(src, dst, kinds, dense=False):
             out.write(bytes(h.align(out.tell()) - out.tell()))
 
 
-def encode(exe, model, image, dest, memcheck=False):
+def encode(exe, model, image, dest, memcheck=False, round_out=False):
     cmd = [str(exe.resolve()), '--gpu', '--max-tokens', '64', '--mmproj', str(model)]
     if memcheck:
         cmd = ['compute-sanitizer', '--tool', 'memcheck', '--error-exitcode', '9', *cmd]
-    result = subprocess.run(cmd, input=f'ENC {image} {dest}\nQUIT\n', text=True, capture_output=True, timeout=60)
-    if result.returncode or 'READY 2304 own\n' not in result.stdout or '\nOK ' not in result.stdout:
+    env = dict(os.environ, STRATA_VIT_REF_ROUND='1' if round_out else '0')
+    result = subprocess.run(cmd, input=f'ENC {image} {dest}\nQUIT\n', text=True, capture_output=True, timeout=60, env=env)
+    lines = result.stdout.splitlines()
+    if result.returncode or not lines or lines[0].split()[:3] != ['READY', '2304', 'own'] or not any(line.startswith('OK ') for line in lines[1:]):
         raise RuntimeError(result.stdout + result.stderr)
     if memcheck and 'ERROR SUMMARY: 0 errors' not in result.stdout + result.stderr:
         raise RuntimeError(result.stdout + result.stderr)
@@ -87,12 +91,17 @@ def main():
         assert base == encode(args.extended, args.bf16, image, dest)
         print('BF16: upstream and extended byte-identical', flush=True)
         q, k, v = (f'v.blk.0.attn_{letter}.weight' for letter in 'qkv')
-        for kinds in ({q: 8}, {q: 8, k: 12, v: 14}):
+        for kinds in ({q: 8}, {q: 8, k: 12, v: 14}, {q: 12, k: 12, v: 14}):
             fixture(args.bf16, mixed, kinds)
             fixture(args.bf16, ref, kinds, dense=True)
             got = encode(args.extended, mixed, image, dest, args.memcheck)
             expected = encode(args.upstream, ref, image, dest)
             assert got == expected, f'mixed QKV differs from exact F16 reference: {kinds}'
+            if 12 in kinds.values() or 14 in kinds.values():
+                rounded = encode(args.extended, mixed, image, dest, round_out=True)
+                rounded_ref = encode(args.upstream, ref, image, dest, round_out=True)
+                assert rounded == rounded_ref, f'rounded mixed QKV differs from F16 reference: {kinds}'
+                assert rounded != got, 'rounding fixture did not affect embeddings'
             assert got != base, 'fixture did not affect embeddings'
             if 12 not in kinds.values() and 14 not in kinds.values():
                 assert got == encode(args.upstream, mixed, image, dest)

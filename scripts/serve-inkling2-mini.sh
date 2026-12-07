@@ -6,7 +6,7 @@ HOST="${INKLING_HOST:-127.0.0.1}"
 PORT="${INKLING_PORT:-8080}"
 VISION="${INKLING_VISION:-cpu}"
 DSPARK="${INKLING_DSPARK:-0}"
-MMPROJ="${INKLING_MMPROJ:-/home/kunweiz/models/inkling2/mmproj-Inkling-2-Mini-Q4_K_M.gguf}"
+MMPROJ="${INKLING_MMPROJ:-/home/kunweiz/models/inkling2/mmproj-Inkling-2-Mini-BF16.gguf}"
 DSPARK_MODEL="${INKLING_DSPARK_MODEL:-/home/kunweiz/models/inkling2/dspark-Inkling-2-Mini-Q4_K_M-poly.gguf}"
 case "$VISION" in off|cpu|gpu) ;; *) echo "INKLING_VISION must be off, cpu, or gpu" >&2; exit 2;; esac
 case "$DSPARK" in 0|1) ;; *) echo "INKLING_DSPARK must be 0 or 1" >&2; exit 2;; esac

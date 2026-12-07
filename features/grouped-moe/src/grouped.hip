@@ -354,7 +354,7 @@ __global__ void __launch_bounds__(128, 4) batched_q8(Matrix a, Matrix b, const b
             for (int j = 0; j < N; ++j)
                 wide[k][j] = Weight<8>::load(w[min(j, tail) * nb + k0 + k * 32], part, nullptr);
     }
-    constexpr int row_unroll = R >= 12 && R <= 14 ? 4 : 2;
+    [[maybe_unused]] constexpr int row_unroll = R >= 12 && R <= 14 ? 4 : 2;
     for (int begin = 0; begin < R; begin += chunk) {
         if constexpr (NB == 64) {
 #pragma clang loop unroll_count(row_unroll)
@@ -636,11 +636,13 @@ __global__ void direct_experts(strata::kernels::MmvqSlots args, int nb) {
     const int slot = blockIdx.y;
     const int lane = threadIdx.x % 32, col = blockIdx.x * 4 + threadIdx.x / 32;
     const int part = lane % W::lanes_per_block;
-    constexpr int size = T == 16 ? 512 : T == 19 || T == 29 ? 2048 : 1;
+    constexpr int size = T == 18 ? 256 : (T == 16 || T == 21) ? 512 : (T == 19 || T == 29) ? 2048 : 1;
     __shared__ uint32_t grid[size];
     if constexpr (size > 1) {
         for (int i = threadIdx.x; i < size; i += blockDim.x) {
             if constexpr (T == 16) grid[i] = unsigned(iq2xxs_grid[i / 2] >> (32 * (i & 1)));
+            else if constexpr (T == 18) grid[i] = iq3xxs_grid[i];
+            else if constexpr (T == 21) grid[i] = iq3s_grid[i];
             else grid[i] = iq1s_grid_gpu[i];
         }
         __syncthreads();
@@ -1123,18 +1125,26 @@ bool routed(int type, const MmvqIds& ids, int count, int k, int n, void* stream)
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 bool cuda_direct(int type, const strata::kernels::MmvqSlots& args, int count, int k, int n, void* stream) {
-    const bool down = (type == 20 || type == 42) && k == 1152;
-    const bool gate = (type == 16 || type == 17 || type == 19 || type == 22 || type == 29) && k == 2304;
-    if ((!down && !gate) || n != 2304) return false;
+    const bool ink_down = (type == 20 || type == 42) && k == 1152 && n == 2304;
+    const bool ink_gate = (type == 16 || type == 17 || type == 19 || type == 22 || type == 29) && k == 2304 && n == 2304;
+    // Qwen4 / Sage partial-residency direct slots: strictly keep microbench WIN (>=1.03x) shapes only;
+    // prune LOSE (e.g. IQ3_S 512x2048 at 0.92x) and NEUTRAL shapes so stock handles them.
+    const bool qwen_sage =
+        (type == 10 && ((k == 2048 && (n == 512 || n == 1024)) || (k == 512 && n == 2048))) ||
+        (type == 17 && k == 512 && n == 2048) ||
+        (type == 18 && k == 2048 && (n == 512 || n == 1024)) ||
+        (type == 21 && k == 2048 && n == 1024) ||
+        (type == 22 && ((k == 512 && n == 2048) || (k == 2048 && n == 512)));
+    if (!ink_down && !ink_gate && !qwen_sage) return false;
     const auto s = static_cast<hipStream_t>(stream);
     const dim3 grid(n / 4, count);
 #define DIRECT(T) case T: direct_experts<T><<<grid, 128, 0, s>>>(args, k / Weight<T>::k); break
     switch (type) {
-    DIRECT(16); DIRECT(17); DIRECT(19); DIRECT(20); DIRECT(22); DIRECT(29); DIRECT(42);
+    DIRECT(10); DIRECT(16); DIRECT(17); DIRECT(18); DIRECT(19); DIRECT(20); DIRECT(21); DIRECT(22); DIRECT(29); DIRECT(42);
     default: return false;
     }
 #undef DIRECT
-    check_launch("Inkling2 resident expert MMVQ");
+    check_launch("resident expert MMVQ");
     return true;
 }
 #endif

@@ -5,6 +5,7 @@ herd_declare_feature(inkling-q8-kv
     OBJECTS src/seams.cpp
     CUDA_SOURCES src/rows.cu
     PRIVATE_INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
+                         ${CMAKE_SOURCE_DIR}/features/kv-runtime/include
     LINK_PRIVATE CUDA::cudart
     HOOK_UPSTREAM_TUS src/poly/inkling2.cpp src/poly/inkling2.cu src/poly/main.cpp)
 
@@ -35,6 +36,7 @@ if(HERD_FEATURE_INKLING_Q8_KV_ENABLED)
             ${HERD_UPSTREAM_ENGINE_DIR}/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
         target_link_libraries(herd-inkling-q8-rows-test PRIVATE strata_kernels CUDA::cudart)
         add_test(NAME herd.inkling_q8_rows COMMAND herd-inkling-q8-rows-test)
+        set_tests_properties(herd.inkling_q8_rows PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
         get_property(_turboquant_enabled GLOBAL PROPERTY HERD_FEATURE_ENABLED_turboquant-kv)
         if(_turboquant_enabled)
             find_package(Python3 REQUIRED COMPONENTS Interpreter)

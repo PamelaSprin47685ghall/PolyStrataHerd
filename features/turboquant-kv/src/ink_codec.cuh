@@ -29,8 +29,8 @@ static __device__ __forceinline__ float unpack_saw(const uint8_t* p,int width,in
 }
 template<int Layout>
 __device__ __forceinline__ float key_component(const uint8_t* k,size_t row,int heads,int kh,int d) {
-    k+=row*heads*(Layout==1 ? 136 : 66);
-    if constexpr(Layout==1) {
+    k+=row*heads*((Layout==1 || Layout==4 || Layout==5) ? 136 : 66);
+    if constexpr(Layout==1 || Layout==4 || Layout==5) {
         const int c=kh*128+d;
         return reinterpret_cast<const int8_t*>(k)[c]*scale16(k+heads*128+2*(c/32));
     } else if constexpr(Layout==2) {
@@ -40,8 +40,23 @@ __device__ __forceinline__ float key_component(const uint8_t* k,size_t row,int h
 }
 template<int Layout>
 __device__ __forceinline__ float value_component(const uint8_t* v,size_t row,int heads,int kh,int d) {
-    v+=row*heads*(Layout==3 ? 66 : 50);
+    if constexpr(Layout==5) {
+        const int col=kh*128+d, group=(col%256)/32;
+        const auto* p=v+(row*(heads/2)+col/256)*144;
+        const auto* s=p+4;
+        int scale,minimum;
+        if (group<4) { scale=s[group]&63; minimum=s[group+4]&63; }
+        else { scale=(s[group+4]&15)|((s[group-4]>>6)<<4);
+               minimum=(s[group+4]>>4)|((s[group]>>6)<<4); }
+        const int q=p[16+(group/2)*32+(col%32)];
+        return scale16(p)*scale*((group&1)?q>>4:q&15)-scale16(p+2)*minimum;
+    }
+    v+=row*heads*((Layout==3 || Layout==4) ? 66 : 50);
     if constexpr(Layout==3) return unpack_saw(v,heads*128,kh,d);
+    else if constexpr(Layout==4) {
+        v+=kh*66;
+        return t4[(v[2+d/2]>>(4*(d%2)))&15]*scale16(v);
+    }
     else {
         v+=kh*50;
         const unsigned id=((v[2+d/4]>>(2*(d%4)))&3)|(((v[34+d/8]>>(d%8))&1)<<2);

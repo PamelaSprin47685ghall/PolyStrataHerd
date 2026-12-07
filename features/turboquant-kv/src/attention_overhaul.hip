@@ -813,7 +813,7 @@ __device__ __forceinline__ int ov_saw_dot8(unsigned a, unsigned b, int c) {
 #endif
 }
 
-__device__ __forceinline__ uint4 ov_saw_pack_query(const float4* src, int lane, float scale, float& step) {
+[[maybe_unused]] __device__ __forceinline__ uint4 ov_saw_pack_query(const float4* src, int lane, float scale, float& step) {
     const float4 q0 = src[0], q1 = src[1];
     float amax = fmaxf(fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w))),
                        fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w))));
@@ -1240,12 +1240,14 @@ __global__ void __launch_bounds__(256, 2) ov_saw_split(
 // One block owns every query head that reads the same kv head, so a key's K row
 // and its Turbo3 V blocks are read once for all of them; the softmax recurrence
 // stays per head in its original order.
+template<bool Selected = false>
 __device__ void ov_split_core(const float* query, const int8_t* k_codes,
                               const uint16_t* k_scales, const unsigned char* v_blocks,
                               float* workspace, int heads, int kv_heads, int64_t p,
                               int64_t delta, int room, int stride, int first, int total,
                               int split_width, float scale, bool q8_values, int split,
-                              int kh, int row, const uint16_t* v_scales, int codec_id) {
+                              int kh, int row, const uint16_t* v_scales, int codec_id,
+                              const int32_t* ids = nullptr) {
     (void) total;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
     const int hpb = heads / kv_heads, head0 = kh * hpb;
@@ -1268,8 +1270,9 @@ __device__ void ov_split_core(const float* query, const int8_t* k_codes,
         q_sh[h][tid] = query[(int64_t(first + row) * heads + head0 + h) * 256 + tid];
     __syncthreads();
     for (int64_t base = begin; base < end; base += 8) {
-        const int64_t key = base + warp;
-        const bool live = key < end;
+        const int64_t cell = base + warp;
+        const bool live = cell < end;
+        const int64_t key = Selected && live ? ids[cell] : cell;
         float kreg[8], sreg[8];
         if (live) {
             // A warp is one key of the batch, and a lane's eight values are the eight
@@ -1340,6 +1343,7 @@ __device__ void ov_split_core(const float* query, const int8_t* k_codes,
         __syncthreads();
         float value[8];
         for (int i = 0; i < 8 && base + i < end; ++i) {
+            const int64_t key_id = Selected ? ids[base + i] : base + i;
             if (q8_values) {
                 // The diagnostic Q8 value row: width codes then width/32 scales.
                 const unsigned char* vrow = v_blocks + (base + i) * (long long)(width + width / 16);
@@ -1347,9 +1351,9 @@ __device__ void ov_split_core(const float* query, const int8_t* k_codes,
                 const __half* vs = reinterpret_cast<const __half*>(vrow + width) + int64_t(kh) * 8;
                 value[i] = float(vc[tid]) * __half2float(vs[tid >> 5]);
             } else if (codec_id == int(KvCodec::kSaw4K4V)) {
-                value[i] = ov_unpack_saw4_at(v_blocks, v_scales, base + i, kv_heads, kh, tid);
+                value[i] = ov_unpack_saw4_at(v_blocks, v_scales, key_id, kv_heads, kh, tid);
             } else {
-                value[i] = ov_unpack(v_blocks + ((base + i) * kv_heads + kh) * (per_head / kv_heads) * 50 +
+                value[i] = ov_unpack(v_blocks + (key_id * kv_heads + kh) * (per_head / kv_heads) * 50 +
                                      int64_t(tid / 128) * 50, tid & 127);
             }
         }
@@ -1614,6 +1618,17 @@ __global__ void __launch_bounds__(256, 2)
                   blockIdx.y, row, v_scales, codec_id);
 }
 
+__global__ void __launch_bounds__(256, 2) ov_split_selected(
+    const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+    const uint8_t* v_blocks, const uint16_t* v_scales, int codec,
+    const int32_t* ids, const int32_t* counts, int capacity, float* score,
+    int heads, int kv_heads, int stride, int first, int split_width, float scale) {
+    const int row = blockIdx.z, token = first + row;
+    ov_split_core<true>(query, k_codes, k_scales, v_blocks, score, heads, kv_heads,
+        0, counts[token], capacity, stride, first, 0, split_width, scale, false,
+        blockIdx.x, blockIdx.y, row, v_scales, codec, ids + size_t(token) * capacity);
+}
+
 __global__ void ov_merge(const float* workspace, float* output, int heads, int stride,
                          int first, int splits, bool skip_wht) {
     const int head = blockIdx.x, row = blockIdx.y;
@@ -1683,7 +1698,7 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
                      int64_t pos, int tokens, bool whole, float scale, void* stream,
                      bool q8_values, float* score, int score_stride,
                      const long long* at, int max_keys, int chunk, int first,
-                     const uint16_t* v_scales, KvCodec eff) {
+                     const uint16_t* v_scales, KvCodec eff, bool exact_saw = false) {
     const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int cid = int(eff);
     const bool is_saw4 = (eff == KvCodec::kSaw4K4V);
@@ -1715,7 +1730,7 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
                 };
                 // Restored sink-only caches run exact scores; the long-context
                 // path amortizes the packed query transform across keys.
-                if (bound <= 128) skinny(std::true_type{});
+                if (exact_saw || bound <= 128) skinny(std::true_type{});
                 else skinny(std::false_type{});
                 if (skinny_splits >= 32)
                     ov_saw_skinny_merge<4><<<heads, 256, 0, s>>>(score, output + offset, rec_stride, skinny_splits);
@@ -1935,7 +1950,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
         ov_check("attend_prefill_turbo3");
         return;
     }
-    const size_t qres = std::max<size_t>(size_t(8) << 20, size_t(16) * heads * dim);
+    const size_t qres = prefill_reserve_floats(heads, dim);
     const size_t cells = (score_floats > qres ? score_floats - qres : 0) & ~size_t(3);
     if (cells < size_t(heads) * 4) {
         std::fprintf(stderr, "herd::turbo3::attend_prefill_turbo3: score_floats %zu is too small\n", score_floats);
@@ -2173,7 +2188,7 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
                            void* stream, bool q8_values, float* score,
                            int chunk, int score_stride,
                            const long long* at, int max_keys, bool k_turbo4,
-                           const uint16_t* v_scales, KvCodec codec) {
+                           const uint16_t* v_scales, KvCodec codec, bool exact_saw) {
 #if !defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
     if (q8_values) { std::fprintf(stderr, "Q8 values require a diagnostic build\n"); std::abort(); }
 #endif
@@ -2198,8 +2213,31 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
     }
     ov_launch_split(query, k_codes, k_scales, v_blocks, output, heads, kv_heads, pos, tokens,
                     whole, scale, stream, q8_values, score, score_stride, at, max_keys, chunk, 0,
-                    v_scales, eff);
+                    v_scales, eff, exact_saw);
     ov_check("attend_split_k_decode");
+}
+
+void attend_selected_turbo3(const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+                            const uint8_t* v_blocks, const uint16_t* v_scales, KvCodec codec,
+                            const int32_t* ids, const int32_t* counts, int capacity,
+                            float* output, int heads, int kv_heads, int tokens, float scale,
+                            float* score, size_t score_floats, void* stream) {
+    if (heads <= 0 || kv_heads <= 0 || heads % kv_heads || heads / kv_heads > kHeadsPerKvMax ||
+        capacity <= 0 || tokens <= 0 || score_floats < size_t(heads) * kRecord)
+        throw std::invalid_argument("TurboQuant selected attention: invalid shape or insufficient scratch");
+    const int splits = int(std::min<size_t>(ov_splits_for(capacity), score_floats / heads / kRecord));
+    const int stride = splits * kRecord;
+    const int split_width = (capacity + splits - 1) / splits;
+    const int chunk = int(std::min<size_t>(tokens, score_floats / heads / stride));
+    const auto st = reinterpret_cast<hipStream_t>(stream);
+    for (int first = 0; first < tokens; first += chunk) {
+        const int n = std::min(chunk, tokens - first);
+        ov_split_selected<<<dim3(splits, kv_heads, n), 256, 0, st>>>(query, k_codes, k_scales,
+            v_blocks, v_scales, int(codec), ids, counts, capacity, score,
+            heads, kv_heads, stride, first, split_width, scale);
+        ov_merge<<<dim3(heads, n), 256, 0, st>>>(score, output, heads, stride, first, splits, false);
+    }
+    ov_check("attend_selected_turbo3");
 }
 
 int saw_split_count(int room) { return saw_splits(room, kSkinnySplits); }

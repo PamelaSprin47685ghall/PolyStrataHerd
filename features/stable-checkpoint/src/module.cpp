@@ -22,6 +22,12 @@ int register_seams() {
         }
     }
     set_active(true);
+    if (const char* trace = std::getenv("HERD_SEAM_TRACE"); trace && trace[0] == '1') {
+        std::atexit([] {
+            std::fprintf(stderr, "[herd] stable-checkpoint: live_blocks=%zu parked_bytes=%zu\n",
+                         live_blocks(), parked_bytes());
+        });
+    }
     std::fprintf(stderr,
                  "[herd] stable-checkpoint: checkpoint heap is pooled "
                  "(build-time array redirect; the seam count stays 0)\n");

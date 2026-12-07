@@ -11,10 +11,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/seams.cpp"
     set(_leap_runtime strata_hip_runtime)
   endif()
   set(_leapquant_seam_args
-      OBJECTS src/seams.cpp src/seams_qwen4.cpp
+      OBJECTS src/seams.cpp src/seams_qwen4.cpp src/qwen35_cache.cpp
       HIP_SOURCES src/gdn_leap.hip
       CUDA_SOURCES src/gdn_leap.cu
       PRIVATE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
+                          ${CMAKE_SOURCE_DIR}/features/kv-runtime/include
                           ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
                           ${HERD_UPSTREAM_ENGINE_DIR}/include
       LINK_PRIVATE ${_leap_runtime}
@@ -29,6 +30,7 @@ if(HERD_FEATURE_LEAPQUANT_V3_ENABLED AND TARGET herd_feature_leapquant-v3)
   target_compile_options(herd_feature_leapquant-v3 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
   set_target_properties(herd_feature_leapquant-v3 PROPERTIES CXX_STANDARD 20 HIP_STANDARD 17 CUDA_STANDARD 17)
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    target_compile_definitions(herd_feature_leapquant-v3 PRIVATE HERD_LEAP_CUDA=1)
     set(_leap_gpu_source src/gdn_leap.cu)
     set(_leap_gpu_runtime CUDA::cudart)
   else()
@@ -97,6 +99,9 @@ if(HERD_BUILD_TESTS)
   target_include_directories(herd-leapquant-layer-set-owner-test PRIVATE private)
   target_link_libraries(herd-leapquant-layer-set-owner-test PRIVATE herd_leapquant_reference)
   add_test(NAME herd.leapquant_layer_set_owner COMMAND herd-leapquant-layer-set-owner-test)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME herd.leapquant_cuda_release_gate_self COMMAND ${Python3_EXECUTABLE} -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda_release_gate_test.py --self-test)
 endif()
 
 option(HERD_LEAPQUANT_CUDA_REFERENCE "Compile the standalone LeapQuant CUDA primitives" OFF)

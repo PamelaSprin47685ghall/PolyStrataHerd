@@ -25,6 +25,17 @@ template<int T> __device__ void decode8(const void* src, int i, half* dst) {
             const int at = i % 64 + j;
             dst[j] = __float2half(d * (int((b.qs[at / 4] >> (2 * (at % 4))) & 3) - 1));
         }
+    } else if constexpr (T == 10) {
+        const auto& b = static_cast<const block_q2_K*>(src)[i / 256];
+        const int half_block = part / 4, bit_plane = part % 4;
+        const unsigned scale = b.scales[part * 2 + sub / 2];
+        const float d = __low2float(b.dm) * (scale & 15);
+        const float m = __high2float(b.dm) * (scale >> 4);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned q = (b.qs[32 * half_block + 8 * sub + j] >> (2 * bit_plane)) & 3;
+            dst[j] = __float2half(d * q - m);
+        }
     } else if constexpr (T == 20 || T == 8) {
         using Block = std::conditional_t<T == 20, block_iq4_nl, block_q8_0>;
         const auto& b = static_cast<const Block*>(src)[i / 32];
@@ -34,6 +45,32 @@ template<int T> __device__ void decode8(const void* src, int i, half* dst) {
             const int at = sub * 8 + j;
             if constexpr (T == 20) dst[j] = __float2half(d * kvalues_iq4nl[(b.qs[at % 16] >> (4 * (at / 16))) & 15]);
             else dst[j] = __float2half(d * b.qs[at]);
+        }
+    } else if constexpr (T == 18 || T == 21) {
+        uint32_t lo, hi;
+        unsigned signs;
+        float d;
+        if constexpr (T == 18) {
+            const auto& b = static_cast<const block_iq3_xxs*>(src)[i / 256];
+            uint32_t meta = 0;
+            const auto* m = b.qs + 64 + 4 * part;
+            for (int j = 0; j < 4; ++j) meta |= uint32_t(m[j]) << (8 * j);
+            lo = iq3xxs_grid[b.qs[8 * part + 2 * sub]];
+            hi = iq3xxs_grid[b.qs[8 * part + 2 * sub + 1]];
+            d = __half2float(b.d) * (0.5f + (meta >> 28)) * 0.5f;
+            signs = ksigns_iq2xs[(meta >> (7 * sub)) & 127];
+        } else {
+            const auto& b = static_cast<const block_iq3_s*>(src)[i / 256];
+            const unsigned h = b.qh[part] >> (2 * sub);
+            lo = iq3s_grid[b.qs[8 * part + 2 * sub] | ((h & 1) << 8)];
+            hi = iq3s_grid[b.qs[8 * part + 2 * sub + 1] | ((h & 2) << 7)];
+            d = __half2float(b.d) * (1 + 2 * ((b.scales[part / 2] >> (4 * (part % 2))) & 15));
+            signs = b.signs[4 * part + sub];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            dst[j] = __float2half(d * ((lo >> (8 * j)) & 255) * (signs & (1u << j) ? -1.f : 1.f));
+            dst[j + 4] = __float2half(d * ((hi >> (8 * j)) & 255) * (signs & (16u << j) ? -1.f : 1.f));
         }
     } else if constexpr (T == 19 || T == 29) {
         using Block = std::conditional_t<T == 19, block_iq1_s, block_iq1_m>;
@@ -147,10 +184,13 @@ bool cuda_prefill(int type, const void* w, size_t stride, int n, int k, const vo
     prompt_tiles<T><<<grid, 128, 0, s>>>(weights, stride, size_t(k / K) * sizeof(B), k, inputs, ldx, bounds, chunks, y, ldy); break
     switch (type) {
     LAUNCH(8, block_q8_0, 32);
+    LAUNCH(10, block_q2_K, 256);
     LAUNCH(16, block_iq2_xxs, 256);
     LAUNCH(17, block_iq2_xs, 256);
+    LAUNCH(18, block_iq3_xxs, 256);
     LAUNCH(19, block_iq1_s, 256);
     LAUNCH(20, block_iq4_nl, 32);
+    LAUNCH(21, block_iq3_s, 256);
     LAUNCH(22, block_iq2_s, 256);
     LAUNCH(29, block_iq1_m, 256);
     LAUNCH(42, block_q2_0, 64);

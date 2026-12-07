@@ -11,9 +11,14 @@
 #include <herd/patch.hpp>
 #include "engine.hpp"
 #include "qwen35.hpp"
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL)
 #include "qwen4.hpp"
 #include "lfm2moe.hpp"
+#include "strata/poly/kernels.hpp"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-result" // Pinned upstream HIP error helper.
+#include "runtime.hpp"
+#pragma GCC diagnostic pop
 #endif
 #include "inkling2.hpp"
 #include <leapquant/gdn_leap_gpu.hpp>
@@ -176,7 +181,7 @@ bool inkling(const Engine& e) { return dynamic_cast<const strata::poly::Inkling2
 
 bool eligible(const Engine& e) {
     const bool extra_model =
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL)
         dynamic_cast<const strata::poly::Qwen4*>(&e) || dynamic_cast<const strata::poly::Lfm2Moe*>(&e);
 #else
         false;
@@ -189,6 +194,9 @@ bool eligible(const Engine& e) {
 
 void allocate(Engine* e) {
     if (!eligible(*e) || inkling(*e)) return original_alloc(e);
+    // Qwen4 uses Engine::step for its HC stream packing, sequence-local PLE
+    // history and compressed attention metadata. The Sage fast path does not
+    // carry that architecture-specific state.
     const bool lean = herd::batch_copy::lean_decode(*e);
     struct Scope { ~Scope() { lean_alloc = nullptr; } } scope;
     if (lean) lean_alloc = e;
@@ -337,8 +345,15 @@ int serve(void* self) {
         herd::batch_copy::width(configured.lookup, e->max_window());
     const bool lean = herd::batch_copy::lean_decode(*e);
     const bool generic = herd::batch_copy::generic_decode(*e);
-    if (!eligible(*e) || (!width && !lean)) return original_serve(self);
-    if (!inkling(*e) && !generic && (!e->step_snap_ || (!lean && !e->step_h_))) refuse("missing verifier scratch");
+    if (!eligible(*e)) {
+        if (width && trace_enabled() && e->opt_.batch > 0 &&
+            (e->draft_ || e->block_guess_ || !e->opt_.draft_model.empty()))
+            std::fprintf(stderr, "[herd-batch-copy] bypass=native-drafter\n");
+        return original_serve(self);
+    }
+    if (!width && !lean) return original_serve(self);
+    if (!inkling(*e) && ((!generic || e->rec_n_ > 0) && !e->step_snap_)) refuse("missing recurrent snapshot scratch");
+    if (!inkling(*e) && !generic && !lean && !e->step_h_) refuse("missing verifier scratch");
     Serving run{self, e, configured.lookup, width, trace_enabled()};
     struct Scope { ~Scope() { serving = nullptr; } } scope;
     serving = &run;
@@ -514,8 +529,9 @@ bool step(const void* closure) {
                 e.keep(1 + accepted);
                 if (!offered) draft.clear();
                 if (run.trace)
-                    std::fprintf(stderr, "[herd-batch-copy] active=%d proposed=%d offered=%d accepted=%d resident=%d/%d inkling_window=1\n",
-                                 n, proposed, offered, accepted, e.cached_experts(), e.total_experts());
+                    std::fprintf(stderr, "[herd-batch-copy] active=%d proposed=%d offered=%d accepted=%d rewound=%d resident=%d/%d inkling_window=1 slot=%d\n",
+                                 n, proposed, offered, accepted, offered - accepted,
+                                 e.cached_experts(), e.total_experts(), b);
             }
         } catch (const std::exception& error) {
             std::fprintf(stderr, "strata-poly: batch: %s\n", error.what());
@@ -582,7 +598,7 @@ bool step(const void* closure) {
             kept[i] = 1 + accepted_rows;
             checked += offered;
             accepted += accepted_rows;
-            if (offered && !accepted_rows) ++rewound;
+            rewound += offered - accepted_rows;
             if (!offered) draft.clear();
         }
         if (pairs) {
@@ -626,6 +642,33 @@ void* required(const char* symbol) {
     return target;
 }
 
+#if !defined(STRATA_GPU_METAL)
+using strata::poly::Lfm2Moe;
+void (*original_lfm_conv)(Lfm2Moe*, Lfm2Moe::Block&, int) = nullptr;
+
+void lfm_conv(Lfm2Moe* e, Lfm2Moe::Block& b, int n) {
+    if (!herd::batch_copy::in_cohort(*e)) return original_lfm_conv(e, b, n);
+    const auto* rows = e->rows_of_;
+    if (std::none_of(rows, rows + n, [](const auto& row) { return row.snap != nullptr; }))
+        return original_lfm_conv(e, b, n);
+
+    // LFM2's native row path does not write Row::snap. Use the same
+    // shortconv kernel with its snapshot output for each sequence's anchor.
+    const int d = e->n_embd_;
+    e->lin(b.in_proj, e->xn_, e->proj_, n, e->xq_);
+    for (int i = 0; i < n;) {
+        const auto& row = rows[i];
+        const int count = i + 1 < n && rows[i + 1].seq == row.seq ? 2 : 1;
+        auto* snap = row.snap ? row.snap + (b.past - e->state_) : nullptr;
+        strata::poly::shortconv(e->proj_ + size_t(i) * 3 * d, e->seq_state(row.seq, b.past),
+                               strata::poly::fp(b.conv), e->cv_ + size_t(i) * d, d, count, e->st_,
+                               snap, e->rec_n_, snap ? 1u : 0u);
+        i += count;
+    }
+    e->lin(b.wo, e->cv_, e->ao_, n);
+}
+#endif
+
 int register_seams() {
     is_eos = reinterpret_cast<decltype(is_eos)>(required(eos_symbol));
     const struct { const char* symbol; const char* name; void* replacement; void** origin; } entries[] = {
@@ -643,6 +686,9 @@ int register_seams() {
         {"_ZN6strata4poly6Engine10moe_routerERKNS0_5LayerEi", "batch-copy-draft.router", herd::raw(&router), reinterpret_cast<void**>(&original_router)},
         {guess_symbol, "batch-copy-draft.steps_guesses", herd::raw(&steps_guesses), reinterpret_cast<void**>(&original_guesses)},
         {state_symbol, "batch-copy-draft.seq_state", herd::raw(&seq_state), reinterpret_cast<void**>(&original_seq_state)},
+#if !defined(STRATA_GPU_METAL)
+        {"_ZN6strata4poly7Lfm2Moe4convERNS1_5BlockEi", "batch-copy-draft.lfm_conv", herd::raw(&lfm_conv), reinterpret_cast<void**>(&original_lfm_conv)},
+#endif
     };
     for (const auto& entry : entries)
         (void)herd::add_for(module, entry.name, required(entry.symbol), entry.replacement, entry.origin, nullptr);

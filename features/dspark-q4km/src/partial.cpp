@@ -27,6 +27,14 @@ struct Journal {
     std::vector<int64_t> uses;
 };
 thread_local Journal journal;
+
+bool trace() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HERD_DSPARK_TRACE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
 bool (*moe_original)(Engine*, Layer&, int, int, const std::function<void()>*);
 bool (*drafts_original)(const Engine*);
 int32_t (*draft_original)(Engine*, int32_t, int, float*);
@@ -145,6 +153,9 @@ void keep(Engine* e, int n) {
         // so keep does not replay and the scratch taps still start at pos_.
         if (e->block_n_ != missing_prefix) commit_original(ink, n);
         if (journal.engine == e) {
+            if (trace())
+                std::fprintf(stderr, "[herd-dspark] resident=%d/%d offered=%d accepted=%d rewound=%d\n",
+                             e->cached_experts(), e->total_experts(), e->win_ - 1, n - 1, e->win_ - n);
             if (n < e->win_) {
                 e->use_.swap(journal.uses);
                 e->recent_.swap(journal.recent);

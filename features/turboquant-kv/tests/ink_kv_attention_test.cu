@@ -19,19 +19,32 @@ struct Device {
     explicit Device(const std::vector<float>& src) { check(cudaMalloc(&p, src.size() * sizeof(float)) == cudaSuccess, "allocate"); check(cudaMemcpy(p, src.data(), src.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "upload"); }
     ~Device() { cudaFree(p); }
 };
-int main() {
-    constexpr int heads = 6, kv = 2, dim = 128, nr = 16, extent = 5, cap = 267, rows = 17, first = cap - rows;
+template<int heads, int kv>
+static int run(int argc,char** argv) {
+    const bool only4=argc==2 && !std::strcmp(argv[1],"--turbo4v");
+    const bool only5=argc==2 && !std::strcmp(argv[1],"--q4kv");
+    static constexpr int rows = 17;
+    constexpr int dim = 128, nr = 16, extent = 5, cap = 267, first = cap - rows;
     auto make = [](int n, float phase) { std::vector<float> x(n); for (int i = 0; i < n; ++i) x[i] = std::sin(i * 0.073f + phase); return x; };
     auto q = make(rows * heads * dim, .2f), r = make(rows * heads * nr, .8f);
     auto bias = make(extent * nr, .4f), sink = make(rows * heads, .1f), gate = make(rows * heads * dim, .7f);
     auto k = make(cap * kv * dim, .5f), v = make(cap * kv * dim, 1.5f);
+    if (only5) for (int i=0;i<kv*dim;++i) {
+        switch (i/256) {
+        case 0: v[i]=0.f; break;
+        case 1: v[i]=1.f; break;
+        case 2: v[i]=-1.f; break;
+        default: v[i]=-.4f+float(i%256)/160.f; break;
+        }
+    }
     std::vector<float> output(q.size());
     Device dq(q), dr(r), db(bias), ds(sink), dg(gate), dk(k), dv(v), dout(output);
     herd::ink_kv::Attention a{dq.p, dr.p, db.p, ds.p, dg.p, dk.p, dv.p, dout.p,
                                first, rows, heads, kv, dim, nr, extent, cap, 4, 0};
-    auto oracle = [&](const std::vector<float>& keys,const std::vector<float>& values,int start,int window) {
-        std::vector<double> result(output.size());
-        for (int t = 0; t < rows; ++t) for (int h = 0; h < heads; ++h) {
+    auto oracle = [&](const std::vector<float>& keys,const std::vector<float>& values,int start,int window,bool single=false) {
+        const int n = single ? 1 : rows;
+        std::vector<double> result(size_t(n)*heads*dim);
+        for (int t = 0; t < n; ++t) for (int h = 0; h < heads; ++h) {
             const int pos = start + t, kh = h / (heads / kv), lo = window ? std::max(0,pos-window+1) : 0;
             std::vector<double> scores(pos - lo + 1);
             double peak = sink[t * heads + h];
@@ -81,7 +94,7 @@ int main() {
     check(cudaStreamCreate(&stream)==cudaSuccess,"create graph stream");
     const herd::bfla_ink::Visit visit{{1,1,0},0,{1,1,cap},{}};
     Device logits(std::vector<float>(rows*heads*cap));
-    for (int layout=1;layout<=3;++layout) {
+    for (int layout=only5 ? 5 : only4 ? 4 : 1;layout<=(only5 ? 5 : 4);++layout) {
         constexpr int width=kv*dim;
         if (layout==3) {
             auto* p=reinterpret_cast<unsigned char*>(scratch.p);
@@ -93,8 +106,44 @@ int main() {
             herd::saw4::gather_key(p,ks,rk.p,width,0,cap,nullptr);
             herd::saw4::gather_value(p+cap*width/2,vs,rv.p,width,0,cap,nullptr);
         } else {
-            herd::turbo3::store(dv.p,cvbuf.p,width,0,cap,nullptr,0,nullptr);
-            herd::turbo3::gather(cvbuf.p,rv.p,width,0,cap,nullptr);
+            if (layout==5) {
+                herd::ink_kv::store_q4k(dv.p,cvbuf.p,width,0,cap,nullptr,nullptr);
+                std::vector<unsigned char> packed(cap*(width/256)*144);
+                check(cudaMemcpy(packed.data(),cvbuf.p,packed.size(),cudaMemcpyDeviceToHost)==cudaSuccess,"read Q4_K values");
+                std::vector<float> decoded(v.size());
+                for (int j=0;j<cap;++j) for (int b=0;b<width/256;++b) {
+                    const auto* p=packed.data()+(j*(width/256)+b)*144; __half hd,hm;
+                    std::memcpy(&hd,p,2); std::memcpy(&hm,p+2,2);
+                    for (int i=0;i<256;++i) {
+                        int g=i/32, sc, mn;
+                        if (g<4) { sc=p[4+g]&63; mn=p[8+g]&63; }
+                        else { sc=(p[8+g]&15)|((p[g]>>6)<<4); mn=(p[8+g]>>4)|((p[4+g]>>6)<<4); }
+                        int q=p[16+(g/2)*32+i%32]; q=(g%2) ? q>>4 : q&15;
+                        decoded[j*width+b*256+i]=__half2float(hd)*sc*q-__half2float(hm)*mn;
+                    }
+                }
+                for (int i=0;i<width;++i)
+                    check(std::abs(decoded[i]-v[i])<0.08f,"Q4_K zero, constant or asymmetric block reconstruction");
+                check(cudaMemcpy(rv.p,decoded.data(),decoded.size()*sizeof(float),cudaMemcpyHostToDevice)==cudaSuccess,"upload Q4_K reference");
+                // A device cursor and nonzero source row must preserve both surrounding rows.
+                long long cursor=3;
+                check(cudaMemcpy(pos.p,&cursor,sizeof(cursor),cudaMemcpyHostToDevice)==cudaSuccess,"Q4_K cursor");
+                herd::ink_kv::store_q4k(dv.p+7*width,cvbuf.p,width,0,1,reinterpret_cast<const long long*>(pos.p),nullptr);
+                std::vector<unsigned char> after(packed.size());
+                check(cudaMemcpy(after.data(),cvbuf.p,after.size(),cudaMemcpyDeviceToHost)==cudaSuccess,"read cursor write");
+                constexpr size_t rowbytes=(width/256)*144;
+                check(std::memcmp(after.data()+3*rowbytes,packed.data()+7*rowbytes,rowbytes)==0 &&
+                      std::memcmp(after.data()+2*rowbytes,packed.data()+2*rowbytes,rowbytes)==0 &&
+                      std::memcmp(after.data()+4*rowbytes,packed.data()+4*rowbytes,rowbytes)==0,"Q4_K cursor bounds");
+                herd::ink_kv::store_q4k(dv.p+3*width,cvbuf.p,width,3,1,nullptr,nullptr);
+                check(!herd::ink_kv::decode_fp32(ckbuf.p,cvbuf.p,rk.p,rv.p,1,0,1,5,nullptr),"odd Q4_K head count rejected");
+            } else if (layout==4) {
+                herd::turbo4::store_key(dv.p,cvbuf.p,width,0,cap,nullptr,nullptr);
+                herd::turbo4::gather(cvbuf.p,rv.p,width,0,cap,nullptr);
+            } else {
+                herd::turbo3::store(dv.p,cvbuf.p,width,0,cap,nullptr,0,nullptr);
+                herd::turbo3::gather(cvbuf.p,rv.p,width,0,cap,nullptr);
+            }
             if (layout==2) {
                 herd::turbo4::store_key(dk.p,ckbuf.p,width,0,cap,nullptr,nullptr);
                 herd::turbo4::gather(ckbuf.p,rk.p,width,0,cap,nullptr);
@@ -136,6 +185,7 @@ int main() {
         check(cudaMemcpy(output.data(),dout.p,output.size()*sizeof(float),cudaMemcpyDeviceToHost)==cudaSuccess,"read compressed");
         for (size_t i=0;i<output.size();++i)
             check(std::abs(output[i]-expected[i])<2e-5,"compressed attention changed decoded math");
+        if (layout==4 || layout==5) continue; // Providers explicitly reject these diagnostic layouts.
         namespace bi=herd::bfla_ink;
         bi::Attention args{dq.p,dr.p,db.p,ds.p,dg.p,ckbuf.p,cvbuf.p,dout.p,nullptr,
                            0,first,rows,heads,kv,dim,nr,extent,cap,layout};
@@ -144,6 +194,9 @@ int main() {
         check(index.attend(visit,args,{cap,0,0},{logits.p,nullptr},stream)==bi::Result::ok,"packed BFLA");
         check(cudaStreamSynchronize(stream)==cudaSuccess,"finish BFLA");
         compare(reference,"BFLA packed all-retained math",6e-4);
+        check(bi::attend_bounded(index,visit,args,stream)==bi::Result::ok &&
+              cudaStreamSynchronize(stream)==cudaSuccess,"bounded BFLA prefill");
+        compare(reference,"bounded BFLA preserves relevant causal support",6e-4);
         herd::hachi_ink::Bank bank(stream);
         auto prefix=visit;
         prefix.commit_epoch.committed=first;
@@ -170,6 +223,76 @@ int main() {
         check(cudaGraphExecDestroy(exec)==cudaSuccess && cudaGraphDestroy(graph)==cudaSuccess,"destroy graph");
         check(bank.retire_graph(1)==bi::Result::ok,"retire graph epoch");
         compare(oracle(unpacked_k,unpacked_v,earlier,0),"Hachi replay must ignore stale splits");
+
+        // Borrowing the still-resident value plane must produce the same result.
+        herd::hachi_ink::Bank borrowed(stream,true);
+        check(borrowed.on_commit(prefix,args,false,{2,0,first})==bi::Result::ok,"seal with borrowed values");
+        check(borrowed.advance(next)==bi::Result::ok,"advance borrowed values");
+        set_positions(first);
+        check(borrowed.attend(next,args,false)==bi::Result::ok && cudaStreamSynchronize(stream)==cudaSuccess,
+              "attend borrowed values");
+        compare(reference,"borrowed values differ from packed bank");
+        herd::hachi_ink::Bank borrowed_both(stream,true,true);
+        check(borrowed_both.on_commit(prefix,args,false,{2,0,first})==bi::Result::ok &&
+              borrowed_both.advance(next)==bi::Result::ok,"seal with borrowed keys and values");
+        check(borrowed_both.attend(next,args,false)==bi::Result::ok && cudaStreamSynchronize(stream)==cudaSuccess,
+              "attend borrowed keys and values");
+        compare(reference,"borrowed keys and values differ from packed bank");
+
+        // The published frontier stays at 'first', while the tape supplies
+        // the cursor for the current tail row written before attention.
+        herd::hachi_ink::Bank tail(stream);
+        args.rows=1;
+        check(tail.on_commit(prefix,args,false,{2,0,first})==bi::Result::ok,"seal committed prefix");
+        check(tail.acquire_graph(2)==bi::Result::ok,"lease graph tail");
+        check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal)==cudaSuccess,"capture live tail");
+        check(tail.attend_graph_tail(prefix,args,2)==bi::Result::ok,"record after committed prefix");
+        check(cudaStreamEndCapture(stream,&graph)==cudaSuccess && cudaGraphInstantiate(&exec,graph,0)==cudaSuccess,
+              "instantiate tail graph");
+        for (const int at : {first, cap-1}) {
+            set_positions(at);
+            check(cudaGraphLaunch(exec,stream)==cudaSuccess && cudaStreamSynchronize(stream)==cudaSuccess,"replay live tail");
+            check(cudaMemcpy(output.data(),dout.p,heads*dim*sizeof(float),cudaMemcpyDeviceToHost)==cudaSuccess,"read tail row");
+            // Evaluate this exact row with the original first query vectors.
+            const auto want=oracle(unpacked_k,unpacked_v,at,0,true);
+            for (int i=0;i<heads*dim;++i)
+                check(std::abs(output[i]-want[i])<2e-5,"tail replay must use the current cursor");
+        }
+        check(cudaGraphExecDestroy(exec)==cudaSuccess && cudaGraphDestroy(graph)==cudaSuccess,"destroy tail graph");
+        check(tail.retire_graph(2)==bi::Result::ok,"retire tail graph");
+        check(tail.attend(prefix,args,false)==bi::Result::invalid,"recording cannot commit the live tail");
+    }
+    if (only4 || only5) { check(cudaStreamDestroy(stream)==cudaSuccess,"destroy stream"); return 0; }
+    // Model-specific iterative encoders keep the wire format and must not
+    // increase reconstruction error relative to their original encoders.
+    {
+        constexpr int width=kv*dim;
+        auto error=[&](float* decoded,const std::vector<float>& original) {
+            std::vector<float> host(original.size());
+            check(cudaMemcpy(host.data(),decoded,host.size()*sizeof(float),cudaMemcpyDeviceToHost)==cudaSuccess,"read refined reconstruction");
+            double sum=0; for (size_t i=0;i<host.size();++i) { const double d=host[i]-original[i]; sum+=d*d; }
+            return sum;
+        };
+        herd::turbo3::store(dv.p,cvbuf.p,width,0,cap,nullptr,0,nullptr);
+        herd::turbo3::gather(cvbuf.p,rv.p,width,0,cap,nullptr);
+        const double t3=error(rv.p,v);
+        herd::turbo3::store_inkling(dv.p,cvbuf.p,width,0,cap,nullptr,nullptr);
+        herd::turbo3::gather(cvbuf.p,rv.p,width,0,cap,nullptr);
+        check(error(rv.p,v)<=t3+1e-4,"refined Turbo3 V reconstruction regressed");
+        herd::turbo4::store_key(dk.p,ckbuf.p,width,0,cap,nullptr,nullptr);
+        herd::turbo4::gather(ckbuf.p,rk.p,width,0,cap,nullptr);
+        const double t4=error(rk.p,k);
+        herd::turbo4::store_key_inkling(dk.p,ckbuf.p,width,0,cap,nullptr,nullptr);
+        herd::turbo4::gather(ckbuf.p,rk.p,width,0,cap,nullptr);
+        check(error(rk.p,k)<=t4+1e-4,"refined Turbo4 K reconstruction regressed");
+        auto* p=reinterpret_cast<unsigned char*>(scratch.p);
+        auto* scales=reinterpret_cast<uint16_t*>(p+cap*width);
+        herd::saw4::store_key(dk.p,p,scales,width,0,cap,nullptr,nullptr);
+        herd::saw4::gather_key(p,scales,rk.p,width,0,cap,nullptr);
+        const double saw=error(rk.p,k);
+        herd::saw4::store_inkling(dk.p,p,scales,width,0,cap,nullptr,nullptr);
+        herd::saw4::gather_key(p,scales,rk.p,width,0,cap,nullptr);
+        check(error(rk.p,k)<=saw+1e-4,"refined SAW K reconstruction regressed");
     }
     // Uniform logits tie the shortlist deterministically. Compare exact
     // selected support with two distant images and a partial causal tile.
@@ -264,4 +387,9 @@ int main() {
     a.dim = dim; a.ring = cap;
     check(!herd::ink_kv::attend_decoded(a, nullptr), "multirow ring must fail closed");
     std::puts("PASS: Inkling decoded and compressed attention, GPU sealing, CUDA Graph and VMM");
+    return 0;
+}
+int main(int argc,char** argv) {
+    if (argc==2 && !std::strcmp(argv[1],"--q4kv")) return run<24,8>(argc,argv);
+    return run<6,2>(argc,argv);
 }

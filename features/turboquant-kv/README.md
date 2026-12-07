@@ -34,7 +34,7 @@ herd_declare_feature(turboquant-kv
 The module is an `OBJECT` library: it takes effect through linker sections only.
 Nothing links `roc::hipblas` — the own GEMM path does not need it.
 
-## Armed conditions (fail-closed)
+## HIP armed conditions (fail-closed)
 
 `open_turbo` and `alloc_caches` assert all of these; any mismatch throws
 `std::runtime_error` and the process refuses to run rather than falling back
@@ -48,6 +48,77 @@ silently:
 | `head_dim` | must be 256 |
 | `n_kv` | must be > 0 |
 | `n_head % n_kv` | must be 0 |
+
+### CUDA model compatibility
+
+`HERD_TQ_KV=q4kv` is an Inkling-only diagnostic layout with Q8_0 K and
+Q4_K-format V (256 values per 144-byte block). It requires `--kv q8_0`, an even number of
+KV heads and cannot be combined with BFLA or Hachi. On the fixed 40-row Inkling
+samples it passed the 4k and 65k logits quality limits, but remains refused by
+`strata-poly`: these samples alone do not establish production quality or
+performance. Use `HERD_TQ_KV=none` for native KV. See `HANDOFF.md` §5.5.
+
+`HERD_TQ_KV=turbo4v` is an Inkling-only diagnostic layout (Q8 K and Turbo4 V).
+It is refused by the service because its 65k real-model top-1 quality gate failed;
+it also cannot be combined with BFLA or Hachi. Use `HERD_TQ_KV=none` for native KV.
+
+CUDA `strata-poly` refuses `turbo3v`, `turbo4k3v`, and `saw4k4v` for Qwen4
+(`qwen4exp`) with resident `--kv q8_0`: all three failed the real-model logits
+quality gate. Use `HERD_TQ_KV=none` for native Q8_0. FP16, Q4, BasinKV, and
+streamed KV continue to use their native paths. The compressed dense and QSA
+paths remain available only in the dedicated test and `poly_logits_dump`
+diagnostic executables. With `--no-graphs`, the diagnostic can also run BFLA
+prefill and two-KV-head Hachi decode on causal dense text attention. It keeps
+QSA-selected rows, image prefixes, batched rows, and speculative windows on
+the existing compressed attention paths. The diagnostic can opt into cold-page
+reclamation with `HERD_QWEN4_HACHI_VMM=1`, `HERD_HACHI=1`, growable resident
+compressed KV, `--no-graphs`, and a single card without batching. It retains an
+exact host copy of evicted rows for archive and restores it before sparse QSA
+or speculative reads. It only releases whole pages when both KV heads have
+retained banks and release exceeds their size. This does not bypass the quality
+gate. See `HANDOFF.md` §5.5 for the measured limits.
+
+CUDA `strata-poly` also refuses all three layouts for Sage (`qwen35moe`), including
+with LeapQuant enabled. Set `HERD_TQ_KV=none` to use native KV; LeapQuant can still
+be selected independently. Standalone `saw4k4v` failed the short-sample mean-KL gate;
+`saw4k4v` with LeapQuant passed that sample but failed at 2,384 prompt tokens.
+Sage CUDA has no qualified lossless Hachi cold-page reclamation path: requesting
+`HERD_SAGE_HACHI_VMM=1` is explicitly refused, including in the diagnostic
+executable. Growable KV reservations and startup expert slots are not evidence
+of physical cold-page release. Sage CUDA also explicitly refuses `HERD_BFLA=1` and `HERD_HACHI=1`, separately
+or together: both failed the full-vocabulary quality gate against the same SAW
+layout at 2,384 prompt tokens, and the combination with LeapQuant failed
+against SAW + LeapQuant. To use native KV, leave both providers off and set
+`HERD_TQ_KV=none`. The layouts and providers remain available in the test-only
+`herd-cuda-turboquant-diagnostic` binary; this is not a service override and
+does not change Inkling CUDA or HIP support. At `--max-context 262144 --batch 2`
+on the RTX 3070 Ti, the diagnostic layouts start with 125, 73, and 176 fewer
+resident expert slots than native Q8_0, respectively. Their separate KV planes
+round up to CUDA mapping pages at startup despite using fewer bytes per token.
+This is a startup measurement, not full-context generation or capacity
+validation. See `HANDOFF.md` §5.5 for the separate quality and capacity results.
+
+Inkling compresses full-attention visits only; its sliding-window rings still
+use `--kv` and its short-convolution state stays native. For the diagnostic
+service executable built with tests and attached seams, select the qualified
+sample combination with `HERD_MODULES=turboquant-kv HERD_TQ_KV=saw4k4v
+HERD_BFLA=1 HERD_HACHI=1` and `--kv q8_0 --no-graphs`. This is
+`herd-cuda-turboquant-diagnostic`, not the production `strata-poly` service;
+the latter still rejects the compressed layout and providers. The fixed 4k and
+65k teacher-forced samples pass the stated quality limits, but Hachi retains
+518367–524219 of 524288 compressed keys per 65k visit and its retained banks
+map 36–38 MiB per visit. This is not a demonstrated compression benefit, graph
+capacity result, or production performance qualification. Turbo3V and
+Turbo4K3V remain rejected in the production service. See `HANDOFF.md` §5.5.
+Upstream batch gates
+still apply (in particular, `q8_0` and `q4_0` do not admit Inkling batching).
+`STRATA_KV_INT8` with native Q8_0 scores cannot be combined with compressed KV.
+
+LFM2 MoE (`lfm2moe`) requires `--kv q8_0`, 256-wide heads and at most eight
+query heads per KV head. In particular, 128-wide LFM2 models are rejected before
+KV allocation. Use `HERD_TQ_KV=none` to run these unsupported configurations
+with native attention instead. Compressed LFM2 checkpoints must be restored
+with the same layout, not as native Q8_0 checkpoints.
 
 ## Source layout
 

@@ -4,6 +4,8 @@
 #include "ink_attention_tile.cuh"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <utility>
 
@@ -11,7 +13,9 @@ namespace herd::hachi_ink {
 namespace {
 constexpr int D = bfla_ink::head_width;
 struct Packed {
-    const float *means, *basis, *exact, *values;
+    const float *means, *basis, *values;
+    const uint8_t* exact;
+    const void* borrowed_keys;
     const __half* coeff;
     const int* offsets;
     int rows, rank, layout;
@@ -45,8 +49,16 @@ struct Sealed {
         const bool sealed = k < bank.rows;
         if (sealed) {
             const int exact = bank.offsets[key];
-            x = exact >= 0 ? bank.exact[size_t(exact)*D+d] :
-                d < bank.rank ? __half2float(bank.coeff[key * bank.rank + d]) : 0.f;
+            if (exact>=0) {
+                if (bank.borrowed_keys) {
+                    if constexpr (Layout==0) x=static_cast<const float*>(bank.borrowed_keys)[key*D+d];
+                    else x=key_component<Layout>(static_cast<const uint8_t*>(bank.borrowed_keys),k,heads,kh,d);
+                } else {
+                    const auto* p=bank.exact+size_t(exact)*(Layout==0 ? 512 : Layout==1 ? 136 : 66);
+                    if constexpr (Layout==0) x=reinterpret_cast<const float*>(p)[d];
+                    else x=key_component<Layout>(p,0,1,0,d);
+                }
+            } else x=d < bank.rank ? __half2float(bank.coeff[size_t(-1-exact) * bank.rank + d]) : 0.f;
         } else if constexpr (Layout == 0) x = static_cast<const float*>(live_k)[key*D+d];
         else x = key_component<Layout>(static_cast<const uint8_t*>(live_k),k,heads,kh,d);
         const void* v = sealed ? bank.values : live_v;
@@ -56,7 +68,7 @@ struct Sealed {
     __device__ float dot(int k, int heads, int kh, int lane, const float* key, const float (&q)[4],
                          const float (&transformed)[4], const float (&projected)[4], float mean) const {
         const bool scb = k < bank.rows && bank.offsets[size_t(k)*heads+kh] < 0;
-        const float* query = scb ? projected : (rotate_key && k >= bank.rows ? transformed : q);
+        const float* query = scb ? projected : (rotate_key && (k >= bank.rows || Layout!=0) ? transformed : q);
         float s = scb ? mean : 0.f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) s = fmaf(query[i],key[lane + i * 32],s);
@@ -144,7 +156,7 @@ __global__ void factor(float* gram,float* basis,int rank) {
     }
 }
 __global__ void project(bfla_ink::Attention a,int rank,const float* means,const float* basis,
-                        __half* coeff,float* residual,int* offsets) {
+                        __half* coeff,float* residual,int* offsets,float max_relative_residual) {
     const int k=blockIdx.x,h=blockIdx.y,d=threadIdx.x;
     const size_t ix=size_t(k)*a.kv_heads+h;
     __shared__ float part[D];
@@ -159,15 +171,18 @@ __global__ void project(bfla_ink::Attention a,int rank,const float* means,const 
             __syncthreads();
         }
         const float c=part[0];
-        if (!d) { coeff[ix*rank+r]=__float2half(c); error=fmaf(-c,c,error); }
+        if (!d) { if (coeff) coeff[ix*rank+r]=__float2half(c); error=fmaf(-c,c,error); }
         __syncthreads();
     }
     part[d]=d ? x*x : error;
     __syncthreads();
     if (!d) {
-        for (int j=1;j<D;++j) error+=part[j];
+        float energy=x*x;
+        for (int j=1;j<D;++j) energy+=part[j];
+        error+=energy-x*x;
         residual[ix]=error;
-        bool forced=k==0;
+        bool forced=k==0 || (max_relative_residual>0.f &&
+            error>max_relative_residual*energy);
         for (int i=0;!forced && i<a.image_count;++i) {
             const auto span=a.image_spans[i];
             forced=unsigned(k)>=span.first && unsigned(k)-span.first<span.count;
@@ -189,13 +204,50 @@ __global__ void exceptions(int n,int heads,int recent,int budget,const float* re
     for (int k=0;k<n;++k) {
         auto& i=offsets[size_t(k)*heads+h];
         if (i==-2 || k>=n-recent) i=atomicAdd(count,1);
+        else i=-1-atomicAdd(count+1,1);
     }
 }
-__global__ void copy_exceptions(bfla_ink::Attention a,const int* offsets,float* exact) {
-    const auto ix=size_t(blockIdx.x)*a.kv_heads+blockIdx.y;
+__global__ void compact_coeff(bfla_ink::Attention a,const float* means,const float* basis,
+                              __half* dst,const int* offsets,int rank) {
+    const int k=blockIdx.x,h=blockIdx.y,d=threadIdx.x;
+    const size_t row=size_t(k)*a.kv_heads+h;
+    const int dest=offsets[row];
+    if (dest>=0) return;
+    __shared__ float part[D];
+    const float x=seal_key(a,k,h,d,part)-means[h*D+d];
+    const float* b=basis+size_t(h)*rank*D;
+    for (int r=0;r<rank;++r) {
+        part[d]=x*b[r*D+d];
+        __syncthreads();
+        for (int hop=D/2;hop;hop/=2) {
+            if (d<hop) part[d]+=part[d+hop];
+            __syncthreads();
+        }
+        if (!d) dst[size_t(-1-dest)*rank+r]=__float2half(part[0]);
+        __syncthreads();
+    }
+}
+__global__ void copy_exceptions(bfla_ink::Attention a,const int* offsets,uint8_t* exact) {
+    const int row=blockIdx.x, head=blockIdx.y, d=threadIdx.x;
+    const auto ix=size_t(row)*a.kv_heads+head;
     const int dest=offsets[ix];
-    __shared__ float w[D];
-    if (dest>=0) exact[size_t(dest)*D+threadIdx.x]=seal_key(a,blockIdx.x,blockIdx.y,threadIdx.x,w);
+    if (dest<0) return;
+    if (!a.layout) {
+        reinterpret_cast<float*>(exact)[size_t(dest)*D+d]=a.k[ix*D+d];
+        return;
+    }
+    const int bytes=a.layout==1 ? 136 : 66;
+    auto* out=exact+size_t(dest)*bytes;
+    const auto* in=reinterpret_cast<const uint8_t*>(a.k)+size_t(row)*a.kv_heads*bytes;
+    if (a.layout==1) {
+        if (d<128) out[d]=in[head*128+d];
+        if (d<8) out[128+d]=in[a.kv_heads*128+head*8+d];
+    } else if (a.layout==2) {
+        if (d<66) out[d]=in[head*66+d];
+    } else {
+        if (d<64) out[d]=in[head*64+d];
+        if (d<2) out[64+d]=in[a.kv_heads*64+head*2+d];
+    }
 }
 bool same_slot(const Visit& a, const Visit& b) {
     return a.sequence == b.sequence && a.visit_slot == b.visit_slot;
@@ -210,7 +262,7 @@ struct Bank::Impl {
     Snapshot state{};
     Packed packed{};
     const float *native_k = nullptr, *native_v = nullptr;
-    bool initialized = false, needs_rebuild = false;
+    bool initialized = false, needs_rebuild = false, borrow_values = false, borrow_exact_keys = false;
     std::uint64_t graph = 0;
 
     Result outside_capture() const {
@@ -235,6 +287,7 @@ struct Bank::Impl {
     Result build(const Visit& v, const bfla_ink::Attention& a, bool swa, Policy p) {
         if (auto r = geometry(a, swa); r != Result::ok) return r;
         if (p.rank < 1 || p.rank >= D || p.exact_rows < 0 || p.recent_rows < 0 ||
+            !std::isfinite(p.max_relative_residual) || p.max_relative_residual < 0.f ||
             v.commit_epoch.committed > unsigned(a.capacity)) return Result::invalid;
         if (auto r = mutable_now(); r != Result::ok) return r;
         const int n = int(v.commit_epoch.committed), heads = a.kv_heads;
@@ -247,20 +300,17 @@ struct Bank::Impl {
         if (count > INT_MAX) return Result::invalid;
         const int tile_rows=a.layout ? std::min(n,128) : 0;
         const size_t floats=size_t(heads)*D*(1+p.rank+D+tile_rows)+count;
-        const size_t coeff_words=(count*p.rank+1)/2;
         struct Scratch { void* data=nullptr; ~Scratch() { if (data) cudaFree(data); } } scratch;
-        if (cudaMalloc(&scratch.data,(floats+coeff_words)*sizeof(float)+(count+1)*sizeof(int))!=cudaSuccess)
+        if (cudaMalloc(&scratch.data,floats*sizeof(float)+(count+2)*sizeof(int))!=cudaSuccess)
             return Result::cuda_failure;
         auto* means=static_cast<float*>(scratch.data);
         auto* basis=means+heads*D;
-        auto* coeff_storage=basis+size_t(heads)*p.rank*D;
-        auto* coeff=reinterpret_cast<__half*>(coeff_storage);
-        auto* gram=coeff_storage+coeff_words;
+        auto* gram=basis+size_t(heads)*p.rank*D;
         auto* residual=gram+size_t(heads)*D*D;
         auto* tile=residual+count;
         auto* offsets=reinterpret_cast<int*>(tile+size_t(tile_rows)*heads*D);
         auto* exact_count=offsets+count;
-        if (cudaMemsetAsync(exact_count,0,sizeof(int),stream)!=cudaSuccess) return Result::cuda_failure;
+        if (cudaMemsetAsync(exact_count,0,2*sizeof(int),stream)!=cudaSuccess) return Result::cuda_failure;
         if (cudaMemsetAsync(means,0,size_t(heads)*D*sizeof(float),stream)!=cudaSuccess ||
             cudaMemsetAsync(gram,0,size_t(heads)*D*D*sizeof(float),stream)!=cudaSuccess) return Result::cuda_failure;
         const int step=tile_rows ? tile_rows : n;
@@ -275,15 +325,19 @@ struct Bank::Impl {
             covariance<<<dim3(D,heads),D,0,stream>>>(tile_rows ? tile : a.k,means,gram,len,heads);
         }
         factor<<<heads,D,0,stream>>>(gram,basis,p.rank);
-        project<<<dim3(n,heads),D,0,stream>>>(a,p.rank,means,basis,coeff,residual,offsets);
+        project<<<dim3(n,heads),D,0,stream>>>(a,p.rank,means,basis,nullptr,residual,offsets,p.max_relative_residual);
         exceptions<<<heads,1,0,stream>>>(n,heads,p.recent_rows,p.exact_rows,residual,offsets,exact_count);
         int exact_rows;
         if (cudaGetLastError()!=cudaSuccess ||
             cudaMemcpyAsync(&exact_rows,exact_count,sizeof(int),cudaMemcpyDeviceToHost,stream)!=cudaSuccess ||
             cudaStreamSynchronize(stream)!=cudaSuccess) return Result::cuda_failure;
         const size_t value_bytes=count*(a.layout==0 ? D*sizeof(float) : a.layout==3 ? 66 : 50);
-        const size_t bytes=(size_t(heads)*D*(1+p.rank)+coeff_words+size_t(exact_rows)*D)*sizeof(float)
-                            +count*sizeof(int)+value_bytes;
+        const size_t exact_stride=a.layout==0 ? 512 : a.layout==1 ? 136 : 66;
+        const size_t compact_words=((count-size_t(exact_rows))*p.rank+1)/2;
+        const size_t exact_bytes=borrow_exact_keys ? 0 : size_t(exact_rows)*exact_stride;
+        const size_t exact_aligned=(exact_bytes+3)&~size_t(3);
+        const size_t bytes=(size_t(heads)*D*(1+p.rank)+compact_words)*sizeof(float)
+                            +exact_aligned+count*sizeof(int)+(borrow_values ? 0 : value_bytes);
         vmm::VmmKvPlane next;
         int device;
         if (cudaGetDevice(&device)!=cudaSuccess) return Result::cuda_failure;
@@ -295,17 +349,23 @@ struct Bank::Impl {
         auto* m=static_cast<float*>(next.data());
         auto* b=m+heads*D;
         auto* c=b+size_t(heads)*p.rank*D;
-        auto* x=c+coeff_words;
-        auto* o=reinterpret_cast<int*>(x+size_t(exact_rows)*D);
-        auto* values=reinterpret_cast<float*>(o+count);
-        const size_t projection_bytes=reinterpret_cast<char*>(gram)-reinterpret_cast<char*>(means);
+        auto* x=reinterpret_cast<uint8_t*>(c+compact_words);
+        auto* o=reinterpret_cast<int*>(x+exact_aligned);
+        auto* values=borrow_values ? a.v : reinterpret_cast<float*>(o+count);
+        const size_t projection_bytes=size_t(heads)*D*(1+p.rank)*sizeof(float);
         const bool copied=cudaMemcpyAsync(m,means,projection_bytes,cudaMemcpyDeviceToDevice,stream)==cudaSuccess &&
-            cudaMemcpyAsync(values,a.v,value_bytes,cudaMemcpyDeviceToDevice,stream)==cudaSuccess &&
+            (borrow_values || cudaMemcpyAsync(const_cast<float*>(values),a.v,value_bytes,cudaMemcpyDeviceToDevice,stream)==cudaSuccess) &&
             cudaMemcpyAsync(o,offsets,count*sizeof(int),cudaMemcpyDeviceToDevice,stream)==cudaSuccess;
-        if (copied) copy_exceptions<<<dim3(n,heads),D,0,stream>>>(a,offsets,x);
+        if (copied) {
+            if (!borrow_exact_keys) copy_exceptions<<<dim3(n,heads),D,0,stream>>>(a,offsets,x);
+            compact_coeff<<<dim3(n,heads),D,0,stream>>>(a,means,basis,reinterpret_cast<__half*>(c),offsets,p.rank);
+        }
         const auto launch=cudaGetLastError();
         if (cudaStreamSynchronize(stream)!=cudaSuccess || !copied || launch!=cudaSuccess) return Result::cuda_failure;
-        const Packed built{m,b,x,values,reinterpret_cast<const __half*>(c),o,n,p.rank,a.layout};
+        if (std::getenv("HERD_SEAM_TRACE"))
+            std::fprintf(stderr,"[herd-hachi] Inkling seal rows=%d heads=%d rank=%d exact=%d/%zu mapped=%zu\n",
+                         n,heads,p.rank,exact_rows,count,next.mapped_bytes());
+        const Packed built{m,b,values,x,borrow_exact_keys ? a.k : nullptr,reinterpret_cast<const __half*>(c),o,n,p.rank,a.layout};
         discard();
         plane = std::move(next); packed = built;
         native_k = a.k; native_v = a.v;
@@ -313,7 +373,7 @@ struct Bank::Impl {
         return Result::ok;
     }
 };
-Bank::Bank(cudaStream_t s) : impl_(new Impl{}) { impl_->stream=s; }
+Bank::Bank(cudaStream_t s, bool borrow_values, bool borrow_exact_keys) : impl_(new Impl{}) { impl_->stream=s; impl_->borrow_values=borrow_values; impl_->borrow_exact_keys=borrow_exact_keys; }
 Bank::~Bank() {
     if (impl_->plane.valid()) {
         if (impl_->mutable_now() != Result::ok) std::terminate();
@@ -401,7 +461,7 @@ Result Bank::punch_native(const Visit& v, vmm::VmmKvPlane& k, vmm::VmmKvPlane& v
     if (save(v, snapshot) != Result::ok || !impl_->plane.valid()) return Result::stale;
     const size_t width = size_t(snapshot.kv_heads) * D * sizeof(float);
     const size_t end = impl_->packed.rows;
-    if (impl_->packed.layout || k.data() != impl_->native_k || values.data() != impl_->native_v ||
+    if (impl_->borrow_values || impl_->borrow_exact_keys || impl_->packed.layout || k.data() != impl_->native_k || values.data() != impl_->native_v ||
         &k == &values || k.device() != impl_->plane.device() || values.device() != k.device() ||
         k.row_bytes() != width || values.row_bytes() != width || k.max_rows() < end || values.max_rows() < end)
         return Result::invalid;
@@ -426,6 +486,13 @@ Result Bank::retire_graph(std::uint64_t epoch) {
     return Result::ok;
 }
 Result Bank::attend(const Visit& v, const bfla_ink::Attention& a, bool swa, std::uint64_t epoch) {
+    return attend_impl(v, a, swa, epoch, false);
+}
+Result Bank::attend_graph_tail(const Visit& v, const bfla_ink::Attention& a, std::uint64_t epoch) {
+    if (!epoch || !a.device_positions || a.rows != 1) return Result::invalid;
+    return attend_impl(v, a, false, epoch, true);
+}
+Result Bank::attend_impl(const Visit& v, const bfla_ink::Attention& a, bool swa, std::uint64_t epoch, bool graph_tail) {
     if (auto r = geometry(a, swa); r != Result::ok) return r;
     Snapshot snapshot;
     if (save(v, snapshot) != Result::ok) return Result::stale;
@@ -433,8 +500,10 @@ Result Bank::attend(const Visit& v, const bfla_ink::Attention& a, bool swa, std:
     if (cudaStreamIsCapturing(impl_->stream, &status) != cudaSuccess) return Result::cuda_failure;
     if ((!epoch && status != cudaStreamCaptureStatusNone) || (epoch && epoch != impl_->graph)) return Result::graph_live;
     if (!impl_->plane.valid()) return Result::stale;
-    if (a.kv_heads != snapshot.kv_heads || a.layout!=impl_->packed.layout ||
-        uint64_t(a.first_position) + a.rows > v.commit_epoch.committed) return Result::invalid;
+    if ((impl_->borrow_values && a.v!=impl_->native_v) || (impl_->borrow_exact_keys && a.k!=impl_->native_k) ||
+        a.kv_heads != snapshot.kv_heads || a.layout!=impl_->packed.layout ||
+        (graph_tail ? a.first_position < impl_->packed.rows
+                    : uint64_t(a.first_position) + a.rows > v.commit_epoch.committed)) return Result::invalid;
     const auto run = [&]<int L>() {
         return ink_tile::launch(Sealed<L>{impl_->packed,a.k,a.v},a.q,a.r,a.relative_bias,a.sink,a.gate,
             a.output,a.device_positions,a.first_position,a.rows,a.heads,a.kv_heads,a.relative_dim,

@@ -1,23 +1,8 @@
-// LeapQuant V4/V5: compact-stride compressed GDN recurrence with REAL physical VRAM
-// savings for the pinned PolyStrata Qwen35 engine (zero upstream source edits).
-//
-// Owns four disjoint qwen35.cpp seams (ZERO overlap with features/turboquant-kv):
-//   1. Qwen35::recurrent_floats()  -- reports the reduced compact state size.
-//   2. Qwen35::gdn()               -- runs compact decode and FP32 chunkwise WY prefill.
-//   3. Qwen35::gdn_block_pass()    -- rebinds pointers, decompresses into shared 2 MiB FP32 scratch,
-//                                     runs original gdn_block_pass, re-compresses back into compact B.s.
-//   4. Qwen35::save_layer()        -- rebinds pointers & copies compact layer bytes directly so
-//                                     SAVE/RESTORE round-trips compact layout cleanly (conversations.hpp:592
-//                                     fail-closes automatically on state_bytes mismatch vs none builds).
-//
-// Why we do NOT hook Qwen35::alloc_caches: features/turboquant-kv already owns alloc_caches.
-// Upstream alloc_caches only writes B.past/B.s pointer arithmetic without dereferencing them,
-// and B.past/B.s are ONLY dereferenced inside gdn, gdn_block_pass, and save_layer.  Rebinding
-// them at entry of all three guarantees exact compact offsets after both Engine::alloc and
-// Engine::take_bound replays with zero seam collision.
-//
-// Zero overhead when HERD_LEAP is unset: register_seams() installs 0 seams and returns.
-// Unknown HERD_LEAP / *_WINDOW / *_RANK values abort in preflight() (fail-closed).
+// LeapQuant V4/V5: compact-stride GDN state for the pinned Qwen35 engine.
+// recurrent_floats sizes the sequence and snapshot arenas. The shared Qwen35
+// cache seam binds their compact layer offsets at allocation and slot switch;
+// GDN, block-pass reads, verifier and serialization all consume those offsets.
+// With HERD_LEAP unset no Leap seams are installed.
 
 #include <algorithm>
 #include <atomic>
@@ -26,11 +11,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 #include "qwen35.hpp"  // Qwen35/Engine/Block, Row, seq_state, lin, lin_pair, kernels (SeqStates)
 #include "runtime.hpp" // fp(const Dev&)
 #include <herd/module.hpp>
 #include <herd/patch.hpp>
+#include <herd_kv/qwen35_cache_binding.hpp>
 
 #include <leapquant/gdn_leap_gpu.hpp>
 
@@ -39,6 +26,7 @@ bool in_cohort(const strata::poly::Engine&) __attribute__((weak));
 }
 namespace herd::leapquant {
 int install_qwen4_seams();
+int install_qwen35_cache_seam();
 }
 
 namespace {
@@ -77,54 +65,20 @@ bool trace_on() {
 }
 
 std::atomic<std::uint64_t> g_gdn_hits{0};
+std::atomic<std::uint64_t> g_fused_anchor_hits{0};
 std::atomic<std::uint64_t> g_rec_hits{0};
 bool verifier_live = false;
 
-void trace_gdn(int n, bool batched);  // defined after the replacements below
-
-// ---- compact pointer rebinding (covers Engine::alloc AND Engine::take_bound) ------
+void trace_gdn(int n, bool batched, bool fused_anchors = false);
 
 std::size_t compact_layer_s_floats(const Qwen35* e) {
     return static_cast<std::size_t>(e->v_heads_) * herd::leapquant::kPackedHeadFloats;
 }
 
-void rebind_compact_gdn_ptrs(Qwen35* e) {
-    if (!e || !e->state_) return;
-    if (e->s_dim_ != herd::leapquant::kHeadDim) {
-        std::fprintf(stderr, "leapquant-v3: unsupported s_dim_=%d (requires %d)\n",
-                     e->s_dim_, herd::leapquant::kHeadDim);
-        std::abort();
-    }
-    const std::size_t past_n = std::size_t(3) * static_cast<std::size_t>(e->conv_dim_);
-    const std::size_t s_n = compact_layer_s_floats(e);
-
-    float* st = e->state_;
-    bool need = false;
-    for (int il = 0; il < static_cast<int>(e->blocks_.size()); ++il) {
-        const Qwen35::Block& B = e->blocks_[static_cast<std::size_t>(il)];
-        if (!e->runs(il) || !B.gdn) continue;
-        if (B.past != st || B.s != st + past_n) {
-            need = true;
-            break;
-        }
-        st += past_n + s_n;
-    }
-    if (!need) return;
-
-    st = e->state_;
-    for (int il = 0; il < static_cast<int>(e->blocks_.size()); ++il) {
-        Qwen35::Block& B = e->blocks_[static_cast<std::size_t>(il)];
-        if (!e->runs(il) || !B.gdn) continue;
-        B.past = st;
-        st += past_n;
-        B.s = st;
-        st += s_n;
-    }
-}
-
 // ---- Qwen35::recurrent_floats -----------------------------------------------------
 
 std::size_t recurrent_floats_leap(const Qwen35* e) {
+    if (!e->n_gdn_) return 0;
     if (e->s_dim_ != herd::leapquant::kHeadDim) {
         std::fprintf(stderr, "leapquant-v3: recurrent_floats unsupported s_dim_=%d (requires %d)\n",
                      e->s_dim_, herd::leapquant::kHeadDim);
@@ -132,9 +86,7 @@ std::size_t recurrent_floats_leap(const Qwen35* e) {
     }
     const std::size_t past_n = std::size_t(3) * static_cast<std::size_t>(e->conv_dim_);
     const std::size_t compact_s_n = compact_layer_s_floats(e);
-    const std::size_t native_s_n = static_cast<std::size_t>(e->v_heads_) *
-                                   static_cast<std::size_t>(e->s_dim_) *
-                                   static_cast<std::size_t>(e->s_dim_);
+    const std::size_t native_s_n = herd::qwen35_cache::native_gdn_floats(*e);
     const std::size_t compact_rec = static_cast<std::size_t>(e->n_gdn_) * (past_n + compact_s_n);
     const std::size_t native_rec = static_cast<std::size_t>(e->n_gdn_) * (past_n + native_s_n);
     const std::uint64_t hit = g_rec_hits.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -161,6 +113,16 @@ void gdn_step_leap(float* qkv, float* alpha, float* beta, const float* dt, const
 
 // ---- Qwen35::gdn ------------------------------------------------------------------
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+std::size_t workspace_floats(const Qwen35& e) {
+    if (!e.n_gdn_) return 0;
+    const bool wy = e.rows_ >= strata::poly::kStageRows && !prefill_compact_forced();
+    if (!wy && !e.block_guess_) return 0;
+    return herd::qwen35_cache::native_gdn_floats(e) +
+           (wy ? herd::leapquant::leap_gdn_prefill_workspace_bytes(e.v_heads_) / sizeof(float) : 0);
+}
+#endif
+
 void* gdn_orig = nullptr;
 #if !defined(STRATA_GPU_METAL)
 using herd::leapquant::VerifyBatch;
@@ -169,25 +131,7 @@ thread_local int graph_slots = 0;
 thread_local int chain_rows = 0;  // zero selects the legacy arena stride
 #endif
 
-struct ScratchBinding {
-    Qwen35::Block& block;
-    float* compact;
-    void* stream;
-    float* scratch;
-
-    ScratchBinding(Qwen35::Block& b, int heads, int dim, void* st)
-        : block(b), compact(b.s), stream(st),
-          scratch(herd::leapquant::leap_gdn_fp32_scratch_acquire(heads, dim, st)) {}
-    ~ScratchBinding() {
-        block.s = compact;
-        herd::leapquant::leap_gdn_fp32_scratch_release(stream);
-    }
-    ScratchBinding(const ScratchBinding&) = delete;
-    ScratchBinding& operator=(const ScratchBinding&) = delete;
-};
-
 void gdn_leap(Qwen35* e, Qwen35::Block& B, int n) {
-    rebind_compact_gdn_ptrs(e);
     const auto& cfg = leap_cfg();
     e->lin_pair(B.wqkv, B.wz, e->xn_, e->proj_, e->z_, n, e->xq_);
     e->lin_pair(B.alpha, B.beta, e->xn_, e->alpha_, e->beta_, n, e->xq_);
@@ -256,6 +200,26 @@ void gdn_leap(Qwen35* e, Qwen35::Block& B, int n) {
         trace_gdn(n, true);
         return;
     }
+#if !defined(STRATA_USE_HIP)
+    if (e->rows_of_ && n <= VerifyBatch::kMax && cfg.window == herd::leapquant::kMaxWindow &&
+        std::adjacent_find(e->rows_of_, e->rows_of_ + n,
+            [](const auto& a, const auto& b) { return a.seq == b.seq; }) == e->rows_of_ + n) {
+        // Independent anchors need neither a draft record nor a dense state walk.
+        // Reuse the verifier's fused conv/QK preparation and sliced readout.
+        VerifyBatch batch{n};
+        for (int i = 0; i < n; ++i) {
+            const int seq = e->rows_of_[i].seq;
+            batch.past[i] = e->seq_state(seq, B.past);
+            batch.state[i] = e->seq_state(seq, B.s);
+        }
+        herd::leapquant::leap_gdn_verify_layer(batch, nullptr, e->proj_, strata::poly::fp(B.conv),
+            e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt), strata::poly::fp(B.a), e->z_,
+            strata::poly::fp(B.o_norm), e->gated_, e->v_heads_, e->k_heads_, e->rms_eps_, e->st_, cfg);
+        e->lin(B.wo, e->gated_, e->ao_, n);
+        trace_gdn(n, true, true);
+        return;
+    }
+#endif
     if (e->rows_of_ && n <= strata::poly::SeqStates::kMax) {
         static_assert(strata::poly::SeqStates::kMax == herd::leapquant::SeqBatch::kMax);
         strata::poly::SeqStates conv;
@@ -304,11 +268,22 @@ void gdn_leap(Qwen35* e, Qwen35::Block& B, int n) {
         strata::poly::conv4_silu(e->proj_, B.past, strata::poly::fp(B.conv), e->qkv_, e->conv_dim_, n, e->st_,
                                  e->snap_bits_ ? e->snap_at_ + (B.past - e->state_) : nullptr, e->rec_n_,
                                  e->snap_bits_);
-        if (n >= 32 && !e->snap_bits_ && !e->recording_ && B.s && !prefill_compact_forced() &&
+        if (n >= strata::poly::kStageRows && !e->snap_bits_ && !e->recording_ && !prefill_compact_forced() &&
             !herd::leapquant::leap_gdn_stream_is_capturing(e->st_)) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+            using namespace herd::leapquant;
+            using strata::poly::fp;
+            float* matrix = e->score_ - workspace_floats(*e);
+            leap_gdn_materialize(B.s, matrix, e->v_heads_, e->s_dim_, e->st_);
+            leap_gdn_prefill_fp32(e->qkv_, e->alpha_, e->beta_, fp(B.dt), fp(B.a), matrix, e->z_,
+                fp(B.o_norm), e->gated_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
+                matrix + herd::qwen35_cache::native_gdn_floats(*e), cfg.output_sigmoid);
+            leap_gdn_upgrade_from_fp32(matrix, B.s, e->v_heads_, e->s_dim_, cfg, e->st_);
+#else
             herd::leapquant::leap_gdn_prefill(e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt),
                 strata::poly::fp(B.a), B.s, e->z_, strata::poly::fp(B.o_norm), e->gated_,
                 e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, cfg);
+#endif
         } else {
             // Keep all verify rows and the original snap mask in one state walk.
             gdn_step_leap(e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt), strata::poly::fp(B.a), B.s, e->z_,
@@ -322,26 +297,31 @@ void gdn_leap(Qwen35* e, Qwen35::Block& B, int n) {
 }
 
 // ---- Qwen35::gdn_block_pass -------------------------------------------------------
-// Expand compact B.s into the shared one-layer scratch for the upstream read-only
-// block pass. Restore the pointer afterwards without re-quantizing the state.
-
-void (*gdn_block_pass_orig)(Qwen35*, Qwen35::Block&, int) = nullptr;
+// On CUDA the Engine owns the shared WY/block-pass workspace alongside
+// score_, so capture never allocates or borrows another engine's scratch,
+// and B.s always points into the bound slot.
+void* gdn_block_pass_orig = nullptr;
 
 void gdn_block_pass_leap(Qwen35* e, Qwen35::Block& B, int n) {
-    rebind_compact_gdn_ptrs(e);
-    if (!gdn_block_pass_orig) {
-        std::fprintf(stderr, "leapquant-v3: gdn_block_pass seam installed without a resolved original\n");
-        std::abort();
-    }
-    if (!B.s) {
-        gdn_block_pass_orig(e, B, n);
-        return;
-    }
-    ScratchBinding binding(B, e->v_heads_, e->s_dim_, e->st_);
-    herd::leapquant::leap_gdn_materialize(binding.compact, binding.scratch, e->v_heads_, e->s_dim_, e->st_);
-    B.s = binding.scratch;
-    gdn_block_pass_orig(e, B, n);
-    // gdn_block() reads B.s without writing it, so do not re-quantize it.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    float* matrix = e->score_ - workspace_floats(*e);
+#else
+    float* matrix = herd::leapquant::leap_gdn_fp32_scratch_acquire(e->v_heads_, e->s_dim_, e->st_);
+    struct Release {
+        void* stream;
+        ~Release() { herd::leapquant::leap_gdn_fp32_scratch_release(stream); }
+    } release{e->st_};
+#endif
+    herd::leapquant::leap_gdn_materialize(B.s, matrix, e->v_heads_, e->s_dim_, e->st_);
+    e->lin(B.wqkv, e->xn_, e->proj_, n, e->xq_);
+    e->lin(B.wz, e->xn_, e->z_, n, e->xq_);
+    e->lin(B.alpha, e->xn_, e->alpha_, n, e->xq_);
+    using strata::poly::fp;
+    strata::poly::conv4_block_silu(e->proj_, B.past, fp(B.conv), fp(B.conv_right), e->qkv_, e->conv_dim_, n, e->st_);
+    strata::poly::gdn_block(e->qkv_, e->alpha_, e->beta_, fp(B.dt), fp(B.a), matrix, e->z_, fp(B.o_norm),
+        fp(B.bd_scale), fp(B.bd_hist_b), fp(B.bd_hist_c), e->gated_, e->score_, e->s_dim_, e->v_heads_,
+        e->k_heads_, n, e->rms_eps_, e->st_);
+    e->lin(B.wo, e->gated_, e->ao_, n);
 }
 
 // ---- Qwen35::save_layer -----------------------------------------------------------
@@ -353,14 +333,13 @@ void gdn_block_pass_leap(Qwen35* e, Qwen35::Block& B, int n) {
 void (*save_layer_orig)(Qwen35*, int, std::int64_t, std::uint8_t*) = nullptr;
 
 void save_layer_leap(Qwen35* e, int il, std::int64_t /*pos*/, std::uint8_t* dst) {
-    rebind_compact_gdn_ptrs(e);
     const Qwen35::Block& B = e->blocks_[static_cast<std::size_t>(il)];
     if (!B.past) return;
     const std::size_t n = std::size_t(3) * static_cast<std::size_t>(e->conv_dim_) + compact_layer_s_floats(e);
     const std::size_t byte_ofs = static_cast<std::size_t>(B.past - e->state_) * sizeof(float);
     herd::leapquant::leap_gdn_d2h_async(dst + byte_ofs, B.past, n * sizeof(float), e->st_);
-    // P1-4: the host destination must be complete before this returns; sync the copy.
-    herd::leapquant::leap_gdn_stream_sync(e->st_);
+    // The pinned Engine orders and synchronizes the per-layer copies before
+    // publishing the checkpoint, just as on the native save path.
 }
 
 }  // namespace
@@ -368,14 +347,15 @@ void save_layer_leap(Qwen35* e, int il, std::int64_t /*pos*/, std::uint8_t* dst)
 // ---- telemetry --------------------------------------------------------------------
 
 namespace {
-void trace_gdn(int n, bool batched) {
+void trace_gdn(int n, bool batched, bool fused_anchors) {
     if (!trace_on()) return;
-    const std::uint64_t hit = g_gdn_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+    auto& hits = fused_anchors ? g_fused_anchor_hits : g_gdn_hits;
+    const std::uint64_t hit = hits.fetch_add(1, std::memory_order_relaxed) + 1;
     if (hit <= 5 || hit % 300 == 0)
         std::fprintf(stderr,
-                     "[herd-leapquant] gdn hit #%llu: rows=%d batched=%d window=%d rank=%d head=%zuB\n",
+                     "[herd-leapquant] gdn hit #%llu: rows=%d batched=%d window=%d rank=%d head=%zuB%s\n",
                      (unsigned long long) hit, n, batched ? 1 : 0, leap_cfg().window, leap_cfg().rank,
-                     herd::leapquant::kPackedHeadBytes);
+                     herd::leapquant::kPackedHeadBytes, fused_anchors ? " path=fused-anchors" : "");
 }
 }  // namespace
 
@@ -410,7 +390,7 @@ int register_seams() {
         {"leapquant-v3.gdn", "_ZN6strata4poly6Qwen353gdnERNS1_5BlockEi", herd::raw(&gdn_leap),
          &gdn_orig},
         {"leapquant-v3.gdn_block_pass", "_ZN6strata4poly6Qwen3514gdn_block_passERNS1_5BlockEi",
-         herd::raw(&gdn_block_pass_leap), reinterpret_cast<void**>(&gdn_block_pass_orig)},
+         herd::raw(&gdn_block_pass_leap), &gdn_block_pass_orig},
         {"leapquant-v3.save_layer", "_ZN6strata4poly6Qwen3510save_layerEilPh", herd::raw(&save_layer_leap),
          reinterpret_cast<void**>(&save_layer_orig)},
         {"leapquant-v3.inkling2_reject", "_ZNK6strata4poly8Inkling216recurrent_floatsEv",
@@ -427,6 +407,10 @@ int register_seams() {
         (void)herd::add_for("leapquant-v3", en.name, target, en.replacement, en.origin, nullptr);
         ++count;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    herd::qwen35_cache::recurrent_workspace_floats = &workspace_floats;
+#endif
+    count += herd::leapquant::install_qwen35_cache_seam();
     count += herd::leapquant::install_qwen4_seams();
     verifier_live = true;
     if (trace_on())
@@ -444,7 +428,6 @@ bool batch_verifier_live() { return verifier_live && leap_cfg().window == kMaxWi
 #if !defined(STRATA_GPU_METAL)
 void prepare_batch_verifier(Qwen35& e, VerifyBatch* host, VerifyBatch* device,
                             const int* seqs, int slots, unsigned offers) {
-    rebind_compact_gdn_ptrs(&e);
     const size_t layer_floats = size_t(3) * e.conv_dim_ + compact_layer_s_floats(&e);
     for (int il = e.lo_; il < e.hi_; ++il) {
         const auto& b = e.blocks_[il];
@@ -487,7 +470,6 @@ void clear_batch_verifier() {
 void settle_batch_verifier(strata::poly::Qwen35& e, const int* slots, int count,
                            unsigned offers, unsigned kept) {
     if (!kept) return;
-    rebind_compact_gdn_ptrs(&e);
     const size_t stride = leap_gdn_verify_bytes(e.opt_.batch, e.v_heads_, e.conv_dim_) / sizeof(float);
     const size_t layer_floats = size_t(3) * e.conv_dim_ + compact_layer_s_floats(&e);
     VerifyBatch batch{};
@@ -517,7 +499,6 @@ void settle_batch_verifier_v2(Qwen35& e, const int* slots, int count,
         std::fprintf(stderr, "leapquant-v3: invalid v2 verifier arena or slot count\n");
         std::abort();
     }
-    rebind_compact_gdn_ptrs(&e);
     const size_t stride = leap_gdn_verify_bytes(VerifyBatch::kMax, e.v_heads_, e.conv_dim_) / sizeof(float);
     const size_t layer_floats = size_t(3) * e.conv_dim_ + compact_layer_s_floats(&e);
     for (int il = e.lo_; il < e.hi_; ++il) {

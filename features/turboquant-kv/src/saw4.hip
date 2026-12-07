@@ -103,6 +103,7 @@ __device__ __forceinline__ int quantize_s4(float y, float stored_scale) {
 // Encodes one 128-dim half-head into 64 code bytes + 1 FP16 scale using forward 128-pt
 // Rademacher WHT (T_fwd) and fixed 4-candidate MSE-optimal clipping (3 peak-anchored +
 // 1 rms-anchored; argmin over all four, so the rms candidate can never regress MSE).
+template<bool Refine=false>
 __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_scale, int lane) {
     __shared__ float v[kSawGroupDim];
     __shared__ uint16_t cand_bits[kNumCandidates];
@@ -196,6 +197,25 @@ __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_
             }
         }
     }
+    if constexpr (Refine) {
+        __shared__ float step;
+        if (!lane) step=__half2float(__ushort_as_half(best_bits));
+        __syncthreads();
+        for (int iter=0;iter<3;++iter) {
+            const int qi=quantize_s4(y,step);
+            s_tree[lane]=double(y)*qi;
+            s_err[0][lane]=double(qi)*qi;
+            __syncthreads();
+            for (int s=64;s>0;s>>=1) {
+                if (lane<s) { s_tree[lane]+=s_tree[lane+s]; s_err[0][lane]+=s_err[0][lane+s]; }
+                __syncthreads();
+            }
+            if (!lane && s_tree[0]>0 && s_err[0][0]>0)
+                step=__half2float(__ushort_as_half(scale_to_f16_bits(s_tree[0]/s_err[0][0])));
+            __syncthreads();
+        }
+        if (!lane) best_bits=__half_as_ushort(__float2half(step));
+    }
     if (lane == 0) {
         *dst_scale = best_bits;
         s_scale_bits = best_bits;
@@ -228,6 +248,7 @@ __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_
     }
 }
 
+template<bool Refine=false>
 __global__ void encode_kernel(const float* input, uint8_t* codes, uint16_t* scales,
                               int width, int64_t pos, int rows, const long long* at) {
     const int lane = threadIdx.x;
@@ -239,7 +260,7 @@ __global__ void encode_kernel(const float* input, uint8_t* codes, uint16_t* scal
     const int64_t target = (at ? static_cast<int64_t>(*at) : pos) + row;
     if (target < 0) HERD_GPU_TRAP();
     const int64_t group_slot = target * groups + group;
-    encode_half(input + row * width + group * kSawGroupDim,
+    encode_half<Refine>(input + row * width + group * kSawGroupDim,
                 codes + group_slot * kCodesBytesPerGroup,
                 scales + group_slot,
                 lane);
@@ -384,7 +405,7 @@ void store_impl(const float* input, void* codes, uint16_t* scales, int width,
     }
     if (!rows) return;
     const int blocks = rows * (width / kSawGroupDim);
-    hipLaunchKernelGGL(encode_kernel, dim3(blocks), dim3(kSawGroupDim), 0,
+    hipLaunchKernelGGL((encode_kernel<false>), dim3(blocks), dim3(kSawGroupDim), 0,
                        reinterpret_cast<hipStream_t>(stream), input,
                        static_cast<uint8_t*>(codes), scales, width, pos, rows, at);
     check_launch();
@@ -470,6 +491,20 @@ bool validate_host_plane(const uint8_t* codes, const uint16_t* scales,
         codes, reinterpret_cast<const uint8_t*>(scales), kv_heads, rows);
 }
 
+void store_inkling(const float* input, void* codes, uint16_t* scales, int width,
+                   int64_t pos, int rows, const long long* at, void* stream) {
+    if (width <= 0 || width % kSawGroupDim || rows < 0 || (!at && pos < 0) ||
+        (rows && (!input || !codes || !scales)) ||
+        int64_t(rows)*(width/kSawGroupDim)>kMaxGridX) {
+        std::fprintf(stderr,"SAW4: invalid store arguments\n"); std::abort();
+    }
+    if (!rows) return;
+    hipLaunchKernelGGL((encode_kernel<true>),dim3(rows*(width/kSawGroupDim)),dim3(kSawGroupDim),0,
+                       reinterpret_cast<hipStream_t>(stream),input,static_cast<uint8_t*>(codes),scales,
+                       width,pos,rows,at);
+    check_launch();
+}
+
 void store_key(const float* input, void* k_codes, uint16_t* k_scales, int width,
                int64_t pos, int rows, const long long* at, void* stream) {
     store_impl(input, k_codes, k_scales, width, pos, rows, at, stream);
@@ -533,7 +568,7 @@ void store_kv_rows_device(const float* k, const float* v, const RowCaches* kc, c
 void test_rotate_rows(const float* input, int stride, const float* norm, float* output,
                       int heads, int n_rot, float theta_scale, float eps, int rows,
                       const long long* at, const strata::poly::RopeYarn& yarn, void* stream) {
-    hipLaunchKernelGGL(yarn::detail::batched_rope, dim3(heads, 1, rows), dim3(kHeadDim),
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(yarn::detail::batched_rope<false>), dim3(heads, 1, rows), dim3(kHeadDim),
                        0, reinterpret_cast<hipStream_t>(stream), input, stride, norm, output,
                        kHeadDim, heads, n_rot, theta_scale, eps, at + 1, yarn);
     check_launch();

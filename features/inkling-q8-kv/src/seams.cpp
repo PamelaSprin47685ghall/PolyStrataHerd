@@ -1,4 +1,5 @@
 #include <herd/patch.hpp>
+#include <herd_kv/session_binding.hpp>
 #include "inkling2.hpp"
 #include "rows.hpp"
 #include <strata/core/conversation_file.hpp>
@@ -25,7 +26,6 @@ void (*save_slots_original)(Inkling2*, int, int, int64_t, uint8_t*);
 void (*load_extra_original)(Inkling2*, const uint8_t*, int64_t);
 void (*save_card_rows_original)(Inkling2*, int64_t, int64_t, uint8_t*);
 void (*load_card_rows_original)(Inkling2*, const uint8_t*, int64_t, int64_t, int64_t, int64_t);
-uint64_t (*session_binds_original)(const Engine&);
 decltype(&ink_qkv_rows) store_original;
 decltype(&ink_attend_rows) attend_original;
 int layout_hits, store_hits, attend_hits;
@@ -208,8 +208,7 @@ void load_card_rows(Inkling2* e, const uint8_t* src, int64_t from, int64_t count
     }
 }
 
-uint64_t bind_hybrid_session(const Engine& e) {
-    const uint64_t base = session_binds_original(e);
+uint64_t bind_hybrid_session(const Engine& e, uint64_t base) {
     const auto* ink = dynamic_cast<const Inkling2*>(&e);
     const uint64_t mask = ink ? hybrid(ink) : 0;
     if (!mask) return base;
@@ -289,9 +288,8 @@ int register_seams() {
         override_visits = true;
     }
     if (!override_visits || override_mask) {
-        static int visits[9];
-        add("inkling-q8-kv.session_binds", "_ZN12_GLOBAL__N_1L13session_bindsERKN6strata4poly6EngineE",
-            bind_hybrid_session, session_binds_original, visits[8]);
+        static int visits[8];
+        herd::kv::session::register_binding(owner, herd::kv::session::inkling_visits, &bind_hybrid_session);
         add("inkling-q8-kv.alloc", "_ZN6strata4poly8Inkling212alloc_cachesEv", alloc, alloc_original, visits[0]);
         add("inkling-q8-kv.head", "_ZN6strata4poly8Inkling210layer_headERNS0_5LayerEii", head, head_original, visits[1]);
         add("inkling-q8-kv.extra_bytes", "_ZNK6strata4poly8Inkling211extra_bytesEv", extra_bytes, extra_bytes_original, visits[2]);

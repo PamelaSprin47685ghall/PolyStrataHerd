@@ -14,7 +14,8 @@ int main(int argc, char** argv) {
     const bool enabled = std::getenv("HERD_LEAP") != nullptr;
     const int registered = herd::seam_count_for("leapquant-v3");
     const int installed = herd::seams_installed_for("leapquant-v3");
-    if (registered != (enabled ? 5 : 0)) {
+    const auto* allocation = herd::find("leapquant-v3.qwen35_alloc_caches");
+    if (installed != registered || (allocation && allocation->installed.load()) != enabled) {
         std::fprintf(stderr, "registered=%d installed=%d\n", registered, installed);
         return 1;
     }

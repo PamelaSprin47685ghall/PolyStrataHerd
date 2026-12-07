@@ -3,20 +3,21 @@
 set -euo pipefail
 
 if [[ $# != 0 ]]; then
-    printf 'usage: bash tools/delivery_smoke.sh (uses the root wip-sage build)\n' >&2
+    printf 'usage: bash tools/delivery_smoke.sh (uses the CPU reference build)\n' >&2
     exit 2
 fi
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-build="$root/build/wip-sage"
+build="$root/build/cpu-reference"
 pin=$(git -C "$root" rev-parse HEAD:third_party/upstream)
 [[ $(git -C "$root/third_party/upstream" rev-parse HEAD) == "$pin" ]]
 [[ -z $(git -C "$root/third_party/upstream" status --porcelain) ]]
 
 cd "$root"
 export PYTHONDONTWRITEBYTECODE=1
-[[ -f "$build/build.ninja" ]] || cmake --preset wip-sage
-# Verify the generated product link, not the presence of sources alone.
-product=$(ninja -C "$build" -t query upstream/strata-poly)
+cmake -S "$root" -B "$build" -G Ninja -DHERD_CPU_REFERENCE=ON -DCMAKE_BUILD_TYPE=Release
+# Check a generated host-only attachment graph with the real private feature
+# enabled; actual strata-poly attachments are separately fenced at configure.
+product=$(ninja -C "$build" -t query herd-reference-product)
 if grep -Eq 'herd_feature_kv-p1-trace' <<<"$product"; then
     printf 'private experiment linked into normal strata-poly\n' >&2
     exit 1

@@ -176,7 +176,7 @@ def q8_0(values: np.ndarray) -> bytes:
 
 def dequant_q8_0(raw: np.ndarray) -> np.ndarray:
     b = np.ascontiguousarray(raw, dtype=np.uint8).reshape(-1, 34)
-    d = b[:, :2].copy().view("<f2").astype(np.float32)
+    d = b[:, :2].copy().view("<f2").reshape(-1).astype(np.float32)
     q = b[:, 2:].view(np.int8).astype(np.float32)
     return (q * d[:, None]).reshape(-1)
 
@@ -253,7 +253,7 @@ def convert_dense(info: G.TensorInfo, raw: np.ndarray, spec: DenseSpec) -> tuple
         return out, _error_record(info.name, info.type_name, spec.target, f"{info.type_name}->q8_0 reference; column split", ref,
                                   out, "q8_0", N, N)
 
-    expected_shape = (spec.cols, spec.rows) if spec.rows > 1 or spec.cols > 1 else (spec.cols,)
+    expected_shape = (spec.cols, spec.rows) if spec.rows > 1 else (spec.cols,)
     if tuple(info.shape) != expected_shape:
         raise ValueError(f"{info.name}: shape {info.shape}, expected {expected_shape} for {spec.target}")
     if spec.kind == "f32":
@@ -279,18 +279,17 @@ def convert_dense(info: G.TensorInfo, raw: np.ndarray, spec: DenseSpec) -> tuple
 
 def _expected_type(name: str) -> set[str]:
     if name in INDEXER_NAMES:
-        return {"BF16"}
+        return {"F32", "BF16"} if name.endswith("_norm.weight") else {"BF16"}
     if name.endswith(("_norm.weight", "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight", "nextn.enorm.weight", "nextn.hnorm.weight")):
         return {"F32"}
-    if name in EXPERT_NAMES or name in STANDALONE_GLOBAL_NAMES:
-        return MATRIX_TYPES
     return MATRIX_TYPES
 
 
 def validate_source(reader: G.GGUFFile, source_kind: str, file_size: int | None = None) -> dict[str, G.TensorInfo]:
     if reader.metadata.get("general.architecture") != "qwen4exp":
         raise ValueError(f"unsupported architecture {reader.metadata.get('general.architecture')!r}; expected qwen4exp")
-    file_size = file_size or reader.path.stat().st_size
+    if file_size is None:
+        file_size = reader.path.stat().st_size
     by_name: dict[str, G.TensorInfo] = {}
     ranges: list[tuple[int, int, str]] = []
     for info in reader.tensors:
@@ -307,9 +306,6 @@ def validate_source(reader: G.GGUFFile, source_kind: str, file_size: int | None 
     unexpected = sorted(name for name in by_name if name.startswith("blk.40.") and name not in expected)
     if unexpected:
         raise ValueError(f"unexpected blk.40 tensor(s): {', '.join(unexpected)}")
-    if source_kind == "embedded" and any(name in by_name for name in STANDALONE_GLOBAL_NAMES):
-        # A main shard normally has globals; they are legal, just not MTP inputs.
-        pass
     for name in sorted(required):
         info = by_name[name]
         if tuple(info.shape) != expected[name]:
@@ -378,7 +374,8 @@ def _sha256(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
-def pack_qwen4_mtp(source: pathlib.Path | str, out: pathlib.Path | str, source_kind: str, force: bool = False) -> dict:
+def pack_qwen4_mtp(source: pathlib.Path | str, out: pathlib.Path | str, source_kind: str, force: bool = False,
+                    *, source_sha256: list[str] | None = None) -> dict:
     source, out = pathlib.Path(source), pathlib.Path(out)
     if source_kind not in {"q8", "embedded"}:
         raise ValueError("source_kind must be q8 or embedded")
@@ -386,7 +383,19 @@ def pack_qwen4_mtp(source: pathlib.Path | str, out: pathlib.Path | str, source_k
         raise ValueError(f"source GGUF not found: {source}")
     if out.exists() and any(out.iterdir()) and not force:
         raise ValueError(f"output directory is not empty (use --force): {out}")
-    reader = G.GGUFFile(source)
+    shards = QP.discover_shards(source) if source_kind == "embedded" else [source]
+    signatures = [QP._source_signature(path) for path in shards]
+    if source_sha256 is not None:
+        if len(source_sha256) != len(shards) or any(len(digest) != 64 or
+                any(c not in '0123456789abcdefABCDEF' for c in digest) for digest in source_sha256):
+            raise ValueError("provide one SHA-256 digest per source shard, in shard order")
+        for path, want in zip(shards, source_sha256):
+            got = _sha256(path)
+            if got != want.lower():
+                raise ValueError(f"{path.name}: SHA-256 mismatch (got {got})")
+    files = [G.GGUFFile(path) for path in shards]
+    QP.validate_shards(files)
+    reader = files[0]
     by_name = validate_source(reader, source_kind)
     mm = np.memmap(source, dtype=np.uint8, mode="r")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -440,6 +449,8 @@ def pack_qwen4_mtp(source: pathlib.Path | str, out: pathlib.Path | str, source_k
             "source_kind": source_kind,
             "source": str(source.resolve()),
             "source_bytes": source.stat().st_size,
+            "source_shards": signatures,
+            "source_sha256": [digest.lower() for digest in source_sha256] if source_sha256 is not None else None,
             "source_tensor_count": len(reader.tensors),
             "source_blk40_tensor_count": sum(info.name.startswith("blk.40.") for info in reader.tensors),
             "n_trunk_layers": 40,
@@ -455,6 +466,8 @@ def pack_qwen4_mtp(source: pathlib.Path | str, out: pathlib.Path | str, source_k
             "conversions": records,
             "sha256": {name: _sha256(tmp / name) for name in ("dense.bin", "dense.txt", "experts.bin", "experts.txt")},
         }
+        if signatures != [QP._source_signature(path) for path in shards]:
+            raise ValueError("source shards changed during MTP pack")
         (tmp / "pack_manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         if out.exists():
             backup = out.parent / (out.name + ".old-" + str(os.getpid()))
@@ -480,8 +493,10 @@ def main() -> int:
     ap.add_argument("--source", choices=("q8", "embedded"), required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--source-sha256", action="append", metavar="HEX",
+                    help="Verify trusted SHA-256; repeat once per source shard, in shard order")
     args = ap.parse_args()
-    manifest = pack_qwen4_mtp(args.gguf, args.out, args.source, args.force)
+    manifest = pack_qwen4_mtp(args.gguf, args.out, args.source, args.force, source_sha256=args.source_sha256)
     print(
         f"qwen4_mtp_pack: {manifest['source_kind']} -> {args.out}\n"
         f"  dense: {manifest['dense_tensor_count']} tensors, {manifest['dense_bin_bytes']} B\n"

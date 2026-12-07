@@ -1,11 +1,18 @@
 #include <herd/patch.hpp>
+#if !defined(STRATA_USE_HIP)
 #include "inkling2.hpp"
+#include "qwen35.hpp"
+#include "qwen4.hpp"
 #include "runtime.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <utility>
 #include <vector>
+#endif
+
+#include <cstdio>
+#include <cstdlib>
 
 namespace herd::inkling_expert {
 void register_decode();
@@ -13,29 +20,19 @@ void register_projection();
 }
 
 namespace {
-using namespace strata::poly;
 constexpr auto owner = "inkling-expert-handoff";
+#if !defined(STRATA_USE_HIP)
+using namespace strata::poly;
 void (*original_build)(Engine*);
 void (*original_give)(Engine*, int, int);
 size_t (*available_ram)(bool*);
 int full_mirrors, retained_uploads;
 
-void report_hits() {
-    for (const char* name : {"inkling-expert-handoff.mirror", "inkling-expert-handoff.retain", "inkling-expert-handoff.decode",
-                             "inkling-expert-handoff.scalar-projection", "inkling-expert-handoff.controller-down",
-                             "inkling-expert-handoff.bell-poll"})
-        std::fprintf(stderr, "[herd] %s hits=%d\n", name, herd::hits(name));
-}
-
-void on_loaded() {
-    if (std::getenv("HERD_SEAM_TRACE")) std::atexit(report_hits);
-}
-
 // A nonempty mirror_of_ with no per-class spare lists denotes immutable
 // ownership. Stock build_mirror creates one spare list per trade class, and
 // neither growth, resize, nor the follower clears the list of classes.
 void give(Engine* e, int il, int expert) {
-    if (e->mirror_spare_.empty() && !e->mirror_of_.empty()) {
+    if (e->mirror_spare_.empty() && !e->mirror_of_.empty() && e->mirror(il, expert)) {
         std::atomic_ref(retained_uploads).fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -50,8 +47,10 @@ struct Chunk {
 
 void build(Engine* e) {
     original_build(e);
-    if (!dynamic_cast<Inkling2*>(e) || e->mirror_of_.empty() || !e->n_swap_ || e->expert_cap_ >= 0 ||
-        e->opt_.lock_experts) return;
+    // The pinned mirror layout belongs to Engine, not to the router. The
+    // original constructor remains the authority for backend/mapping eligibility.
+    if (e->mirror_of_.empty() || !e->n_swap_ || e->expert_cap_ >= 0 || e->opt_.lock_experts ||
+        (!dynamic_cast<Inkling2*>(e) && !dynamic_cast<Qwen35*>(e) && !dynamic_cast<Qwen4*>(e))) return;
 
     const size_t ne = e->n_expert_;
     std::vector<Chunk> chunks;
@@ -87,9 +86,12 @@ void build(Engine* e) {
             const Layer& l = e->layers_[key / ne];
             const size_t id = key % ne;
             auto* p = c.base + off;
-            std::memcpy(p, l.exp_gate + id * l.gu_stride, l.gu_bytes);
-            std::memcpy(p + l.gu_bytes, l.exp_up + id * l.u_stride, l.u_bytes);
-            std::memcpy(p + l.gu2(), l.exp_down + id * l.d_bytes, l.d_bytes);
+            const auto copy = [&](uint8_t* dst, const uint8_t* src, size_t n) {
+                if (!e->read_file(dst, src, n, true)) std::memcpy(dst, src, n);
+            };
+            copy(p, l.exp_gate + id * l.gu_stride, l.gu_bytes);
+            copy(p + l.gu_bytes, l.exp_up + id * l.u_stride, l.u_bytes);
+            copy(p + l.gu2(), l.exp_down + id * l.d_bytes, l.d_bytes);
         }
     });
     if (failed.load(std::memory_order_relaxed)) {
@@ -114,16 +116,36 @@ void* resolve(const char* symbol) {
     std::abort();
 }
 
+#endif
+
+void report_hits() {
+#if !defined(STRATA_USE_HIP)
+    for (const char* name : {"inkling-expert-handoff.mirror", "inkling-expert-handoff.retain",
+                             "inkling-expert-handoff.scalar-projection", "inkling-expert-handoff.controller-down",
+                             "inkling-expert-handoff.bell-poll"})
+        std::fprintf(stderr, "[herd] %s hits=%d\n", name, herd::hits(name));
+#endif
+    std::fprintf(stderr, "[herd] %s.decode hits=%d\n", owner, herd::hits("inkling-expert-handoff.decode"));
+}
+
+void on_loaded() {
+    if (std::getenv("HERD_SEAM_TRACE")) std::atexit(report_hits);
+}
+
 int register_seams() {
+    herd::inkling_expert::register_decode();
+#if defined(STRATA_USE_HIP)
+    return 1;
+#else
     available_ram = reinterpret_cast<decltype(available_ram)>(resolve("_ZN6strata4poly12_GLOBAL__N_1L13ram_availableEPb"));
     (void)herd::add_for(owner, "inkling-expert-handoff.mirror", resolve("_ZN6strata4poly6Engine12build_mirrorEv"),
                         herd::raw(&build), reinterpret_cast<void**>(&original_build), &full_mirrors);
     (void)herd::add_for(owner, "inkling-expert-handoff.retain", resolve("_ZN6strata4poly6Engine11mirror_giveEii"),
                         herd::raw(&give), reinterpret_cast<void**>(&original_give), &retained_uploads);
-    herd::inkling_expert::register_decode();
     herd::inkling_expert::register_projection();
-    return 1;
+    return 6;
+#endif
 }
 }
-HERD_MODULE(inkling_expert_handoff, "inkling-expert-handoff", "Inkling CUDA immutable expert ownership and host decode",
+HERD_MODULE(inkling_expert_handoff, "inkling-expert-handoff", "Expert handoff and host decode for Inkling, Qwen4 and Sage",
             nullptr, false, nullptr, register_seams, on_loaded)

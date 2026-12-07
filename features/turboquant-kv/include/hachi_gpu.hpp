@@ -265,7 +265,7 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
                 const float* obs_q_rot = nullptr, int obs_q_count = 0,
                 int heads = 16, float scale = 0.0625f,
                 const RoPEParams& rope_params = RoPEParams{},
-                int obs_pos_start = -1, SealDecline* declined = nullptr);
+                int obs_pos_start = -1, SealDecline* declined = nullptr, size_t graph_tail_rows = 4096);
 
 struct SealInput {
     LayerState* state;
@@ -278,6 +278,7 @@ struct SealInput {
     int obs_count, obs_start;
     SealDecline declined = SealDecline::Other;
     bool succeeded = false;
+    size_t graph_tail_rows = 4096;
 };
 
 struct SealSlot {

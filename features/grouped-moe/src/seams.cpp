@@ -5,9 +5,9 @@
 
 #include <herd/patch.hpp>
 #include "qwen35.hpp"
-#if !defined(STRATA_USE_HIP)
-#include "inkling2.hpp"
 #include "qwen4.hpp"
+#include "inkling2.hpp"
+#if !defined(STRATA_USE_HIP)
 #include "lfm2moe.hpp"
 #endif
 #include "mmq.hpp"
@@ -15,6 +15,7 @@
 #include <cstdio>
 #if !defined(STRATA_USE_HIP)
 #include <atomic>
+#include <mutex>
 #endif
 #include <cstdlib>
 #include <cstring>
@@ -40,84 +41,109 @@ decltype(&swiglu_clamp_q8_rows) original_swiglu_q8_rows;
 decltype(&gemm_iq_i8_grouped) original_prefill;
 decltype(&gemv_f32) original_fp32;
 decltype(&gemv_pair) original_fp32_pair;
-bool (*original_route_card)(Qwen35*, int, int, int32_t*, float*);
 void (*original_shared)(Qwen35*, const Layer&, int, int);
 #endif
+bool (*original_route_card)(Qwen35*, int, int, int32_t*, float*);
+bool (*original_q4_route_card)(Qwen4*, int, int, int32_t*, float*);
+bool (*original_ink_route_card)(Inkling2*, int, int, int32_t*, float*);
 bool (*original_moe)(Engine*, Layer&, int, int, bool, int, int, bool);
 #if !defined(STRATA_USE_HIP)
 void (*original_moe_rows)(Engine*, Layer&, int, int);
 decltype(&gemm_iq_f16_grouped) original_f16_prefill;
 decltype(&gemm_iq_i8_grouped) original_i8_prefill;
-decltype(&native_mmvq) original_mmvq;
 decltype(&native_mmvq_slots) original_slots;
 
-void trace_inkling(int phase, int type, int assignments) {
+enum class Family { none, inkling, qwen4, sage, lfm };
+Family family(Engine* e) {
+    if (dynamic_cast<Inkling2*>(e)) return Family::inkling;
+    if (dynamic_cast<Qwen4*>(e)) return Family::qwen4;
+    if (dynamic_cast<Qwen35*>(e)) return Family::sage;
+    if (dynamic_cast<Lfm2Moe*>(e)) return Family::lfm;
+    return Family::none;
+}
+
+void trace_launch(Family model, int phase, int type, int assignments) {
     static const bool trace = [] {
         const char* value = std::getenv("HERD_SEAM_TRACE");
         return value && value[0] == '1';
     }();
     if (!trace) return;
     struct Hits {
-        std::atomic<unsigned long long> calls[3][43]{}, slots[3][43]{};
+        std::atomic<unsigned long long> calls[5][3][43]{}, slots[5][3][43]{};
         ~Hits() {
             constexpr const char* phases[] = {"card", "resident", "prefill"};
-            for (int p = 0; p < 3; ++p) for (int t = 0; t < 43; ++t) {
-                const auto n = calls[p][t].load(std::memory_order_relaxed);
-                if (n) std::fprintf(stderr, "[herd] grouped-moe Inkling2 CUDA %s type=%d host launches=%llu assignments=%llu\n",
-                                    phases[p], t, n, slots[p][t].load(std::memory_order_relaxed));
+            constexpr const char* names[] = {"unknown", "Inkling2", "Qwen4", "Sage", "LFM"};
+            for (int m = 1; m < 5; ++m) for (int p = 0; p < 3; ++p) for (int t = 0; t < 43; ++t) {
+                const auto n = calls[m][p][t].load(std::memory_order_relaxed);
+                if (n) std::fprintf(stderr, "[herd] grouped-moe %s CUDA %s type=%d host launches=%llu assignments=%llu\n",
+                                    names[m], phases[p], t, n, slots[m][p][t].load(std::memory_order_relaxed));
             }
         }
     };
     static Hits hits;
-    hits.calls[phase][type].fetch_add(1, std::memory_order_relaxed);
-    hits.slots[phase][type].fetch_add(assignments, std::memory_order_relaxed);
+    hits.calls[int(model)][phase][type].fetch_add(1, std::memory_order_relaxed);
+    hits.slots[int(model)][phase][type].fetch_add(assignments, std::memory_order_relaxed);
 }
 
 bool slots(int type, const MmvqSlots& a, int count, int k, int n, void* stream) {
-    if (!gm::cuda_direct(type, a, count, k, n, stream)) return original_slots(type, a, count, k, n, stream);
-    trace_inkling(1, type, count);
+    if (count < 2 || !gm::cuda_direct(type, a, count, k, n, stream)) return original_slots(type, a, count, k, n, stream);
+    const Family owner = n == 2304 ? Family::inkling : (a.lanes ? Family::qwen4 : Family::sage);
+    trace_launch(owner, 1, type, count);
     return true;
 }
 
-void mmvq(int type, const void* w, const void* x, float* y, int k, int n, int rows, void* stream) {
-    if (rows == 1 && n == 2304 && (k == 1152 || k == 2304)) {
-        MmvqSlots a{};
-        a.w[0] = w;
-        a.x[0] = x;
-        a.y[0] = y;
-        if (gm::cuda_direct(type, a, 1, k, n, stream)) {
-            trace_inkling(1, type, 1);
-            return;
-        }
+// moe_rows may launch expert products from Behind's worker thread. A
+// stream identifies the scope on either thread, without owning any buffers.
+struct PromptScope;
+std::mutex prompt_mutex;
+PromptScope* prompts;
+struct PromptScope {
+    void* const stream;
+    const Family model;
+    PromptScope* next;
+    PromptScope(void* s, Family f) : stream(s), model(f) {
+        std::lock_guard lock(prompt_mutex);
+        next = prompts;
+        prompts = this;
     }
-    original_mmvq(type, w, x, y, k, n, rows, stream);
+    ~PromptScope() {
+        std::lock_guard lock(prompt_mutex);
+        auto** link = &prompts;
+        while (*link != this) link = &(*link)->next;
+        *link = next;
+    }
+};
+
+Family prompt_family(void* stream) {
+    std::lock_guard lock(prompt_mutex);
+    for (auto* p = prompts; p; p = p->next) if (p->stream == stream) return p->model;
+    return Family::none;
 }
-thread_local bool inkling_prompt;
 
 bool i8_prefill(int type, const void* w, size_t stride, int n, int k, const void* x, int64_t rows,
                 const int32_t* bounds, int experts, int max_rows, const int32_t* ids, float* y, int64_t ld,
                 void* stream, const int32_t* from, const int64_t* offsets) {
-    if (inkling_prompt && gm::cuda_prefill_i8(type, w, stride, n, k, x, rows, bounds, experts, max_rows, ids, y, ld,
+    const auto model = prompt_family(stream);
+    if (model != Family::none && gm::cuda_prefill_i8(type, w, stride, n, k, x, rows, bounds, experts, max_rows, ids, y, ld,
                                               stream, from, offsets)) {
-        trace_inkling(2, type, 0);
+        trace_launch(model, 2, type, 0);
         return true;
     }
     return original_i8_prefill(type, w, stride, n, k, x, rows, bounds, experts, max_rows, ids, y, ld, stream, from, offsets);
 }
 
 void moe_rows(Engine* e, Layer& layer, int index, int rows) {
-    struct Restore {
-        bool prior;
-        ~Restore() { inkling_prompt = prior; }
-    } restore{inkling_prompt};
-    inkling_prompt = dynamic_cast<Inkling2*>(e) != nullptr;
+    const auto model = family(e);
+    if (model == Family::none || model == Family::lfm) return original_moe_rows(e, layer, index, rows);
+    const PromptScope scope(e->st_, model);
     original_moe_rows(e, layer, index, rows);
 }
 
 bool f16_prefill(int type, const void* w, size_t stride, int n, int k, const void* x, int ldx,
                  const int32_t* bounds, int experts, int max_rows, float* y, int ldy, void* stream) {
-    if (inkling_prompt && gm::cuda_prefill(type, w, stride, n, k, x, ldx, bounds, experts, max_rows, y, ldy, stream)) {
-        trace_inkling(2, type, 0);
+    const auto model = prompt_family(stream);
+    if (model != Family::none && gm::cuda_prefill(type, w, stride, n, k, x, ldx, bounds, experts, max_rows, y, ldy, stream)) {
+        trace_launch(model, 2, type, 0);
         return true;
     }
     return original_f16_prefill(type, w, stride, n, k, x, ldx, bounds, experts, max_rows, y, ldy, stream);
@@ -141,7 +167,7 @@ struct RouteCohort {
     int assignments = 0;
     bool gate_up_fused = false;
 #else
-    bool inkling = false;
+    Family model = Family::none;
 #endif
 };
 thread_local RouteCohort* current_route;
@@ -150,19 +176,20 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
               bool defer_active, int prev_il, int prev_pass, bool defer_cur) {
     const int count = rows * e->n_used_;
 #if !defined(STRATA_USE_HIP)
-    const bool inkling = dynamic_cast<Inkling2*>(e) != nullptr;
-    const bool supported = inkling || dynamic_cast<Qwen35*>(e) || dynamic_cast<Qwen4*>(e) ||
-                           dynamic_cast<Lfm2Moe*>(e);
-    if (!supported)
+    const auto model = family(e);
+    if (model == Family::none)
         return original_moe(e, layer, index, rows, defer_active, prev_il, prev_pass, defer_cur);
 #endif
-    if (rows < 1 || rows > gm::max_rows || count > gm::max_assignments)
-        return original_moe(e, layer, index, rows, defer_active, prev_il, prev_pass, defer_cur);
 #if defined(STRATA_USE_HIP)
-    void* buffer = rows >= 2 && count >= 2 ? e->d_grp_ : nullptr;
+    const bool native_scalar = rows == 1 && dynamic_cast<Inkling2*>(e);
 #else
-    void* buffer = (inkling || rows >= 2) && count >= 2 ? e->d_grp_ : nullptr;
+    const bool native_scalar = rows == 1;
 #endif
+    if (native_scalar || rows < 1 || rows > gm::max_rows || count > gm::max_assignments)
+        return original_moe(e, layer, index, rows, defer_active, prev_il, prev_pass, defer_cur);
+    // A one-row route cannot reuse weights between token rows. Keep its
+    // native reduction and avoid building an empty-reuse expert grouping.
+    void* buffer = rows >= 2 && count >= 2 ? e->d_grp_ : nullptr;
     const bool group_consumer = buffer &&
         (gm::routed_supported(layer.gu_type, e->n_embd_, (layer.mixed() ? 1 : 2) * e->n_ff_exp_, e->n_used_, count) ||
          (layer.mixed() && gm::routed_supported(layer.u_type, e->n_embd_, e->n_ff_exp_, e->n_used_, count)) ||
@@ -177,7 +204,7 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
         current.assignments = count;
     }
 #else
-    current.inkling = inkling;
+    current.model = model;
 #endif
     struct Restore {
         RouteCohort* previous;
@@ -187,7 +214,6 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
     return original_moe(e, layer, index, rows, defer_active, prev_il, prev_pass, defer_cur);
 }
 
-#if defined(STRATA_USE_HIP)
 bool route_card(Qwen35* e, int il, int rows, int32_t* ids, float* weights) {
     auto* c = current_route;
     if (!c || c->engine != e || !c->group_consumer || c->ids != ids ||
@@ -199,14 +225,37 @@ bool route_card(Qwen35* e, int il, int rows, int32_t* ids, float* weights) {
     return true;
 }
 
-#endif
+bool q4_route_card(Qwen4* e, int il, int rows, int32_t* ids, float* weights) {
+    auto* c = current_route;
+    // Qwen4 has the same normalized softmax here, but no Sage coreset.
+    if (!c || c->engine != e || !c->group_consumer || c->ids != ids ||
+        e->n_used_ != 8 || e->n_expert_ <= 128 || e->n_expert_ > 256)
+        return original_q4_route_card(e, il, rows, ids, weights);
+    gm::route_groups(e->rl_, e->n_expert_, rows, ids, weights, c->buffer, e->st_);
+    c->ready = true;
+    return true;
+}
+
+bool ink_route_card(Inkling2* e, int il, int rows, int32_t* ids, float* weights) {
+    auto* c = current_route;
+    if (!c || c->engine != e || !c->group_consumer || c->ids != ids ||
+        e->n_used_ != 8 || e->n_expert_ != 128)
+        return original_ink_route_card(e, il, rows, ids, weights);
+    const auto& b = e->blocks_[il].probs_b_dev;
+    // A RouteCohort is at most 16 rows, below Inkling's prompt threshold of 32.
+    const float* bias = e->cache_b_ ? e->cache_b_ + size_t(il) * e->n_expert_ :
+                      static_cast<const float*>(b.p);
+    gm::route_sigmoid_groups(e->rl_, bias, e->w_scale_, rows, ids, weights, c->buffer, e->st_);
+    c->ready = true;
+    return true;
+}
 
 void swiglu_rows(const float* gate_up, float* out, int width, int count, float limit,
                  void* stream, const ExpertScales* scales) {
     auto* c = current_route;
     if (!c ||
 #if !defined(STRATA_USE_HIP)
-        !c->ready || !c->inkling ||
+        !c->ready || (c->model != Family::inkling && c->model != Family::sage) ||
 #endif
         gate_up != c->engine->g_ || out != c->engine->h_ || stream != c->engine->st_ ||
         width != c->engine->n_ff_exp_ || width % 32 || (scales && (scales->gate || scales->up) && !scales->ids)) {
@@ -267,17 +316,15 @@ void fp32_pair(int type, const void* w, const void* w2, const float* x, float* y
 #endif
 
 void make_groups(const int32_t* ids, int count, void* scratch, void* stream) {
+    const auto* c = current_route;
 #if !defined(STRATA_USE_HIP)
-    if (!current_route) return original_group(ids, count, scratch, stream);
-#endif
-    if (current_route && current_route->ids == ids && current_route->buffer == scratch) {
-#if !defined(STRATA_USE_HIP)
-        if (!current_route->inkling) original_group(ids, count, scratch, stream);
-#endif
-        return;
-    }
+    if (!c || !c->group_consumer || c->ids != ids || c->buffer != scratch)
+        original_group(ids, count, scratch, stream);
+#else
+    if (c && c->ids == ids && c->buffer == scratch) return;
     if (scratch && ids && stream && count >= 2 && count <= gm::max_assignments)
         gm::group(ids, count, scratch, stream);
+#endif
 }
 
 bool routed(int type, const MmvqIds& a, int count, int k, int n, void* stream) {
@@ -285,7 +332,8 @@ bool routed(int type, const MmvqIds& a, int count, int k, int n, void* stream) {
 #if !defined(STRATA_USE_HIP)
         // CUDA's IdsGroups has a different layout from our Groups and a
         // previous supported call may have overwritten the shared buffer.
-        if (current_route) {
+        if (current_route && current_route->group_consumer && a.group_buf &&
+            current_route->ids == a.ids && current_route->buffer == a.group_buf) {
             MmvqIds plain = a;
             plain.group_buf = nullptr;
             plain.group_ready = false;
@@ -306,7 +354,7 @@ bool routed(int type, const MmvqIds& a, int count, int k, int n, void* stream) {
         return fallback();
     auto* cohort = current_route && current_route->ids == a.ids ? current_route : nullptr;
 #if !defined(STRATA_USE_HIP)
-    if (!cohort || (a.group_buf && a.group_buf != cohort->buffer)) return fallback();
+    if (!cohort || !cohort->group_consumer || (a.group_buf && a.group_buf != cohort->buffer)) return fallback();
 #endif
     void* buffer = a.group_buf ? a.group_buf : cohort ? cohort->buffer : nullptr;
     if (cohort && cohort->buffer != buffer) cohort = nullptr;
@@ -347,7 +395,7 @@ bool routed(int type, const MmvqIds& a, int count, int k, int n, void* stream) {
 #endif
     if (!gm::routed(type, grouped, count, k, n, stream)) return fallback();
 #if !defined(STRATA_USE_HIP)
-    if (cohort && cohort->inkling) trace_inkling(0, type, count);
+    trace_launch(cohort->model, 0, type, count);
 #endif
     return true;
 }
@@ -479,7 +527,7 @@ int register_seams() {
         void* replacement;
         void** original;
         Pad pad = Pad::none;
-        bool inkling_prompt = false;
+        bool grouped_prompt = false;
     } seams[] = {
         {"_ZN6strata4poly6Engine8lin_pairERKNS0_3DevES4_PKfPfS7_iPKv", "grouped-moe.wide-q8-pair", herd::raw(&lin_pair), reinterpret_cast<void**>(&original_lin_pair), Pad::compiler},
         {"_ZN6strata7kernels21native_mmvq_ids_groupEPKiiPvS3_", "grouped-moe.assignments", herd::raw(&make_groups), reinterpret_cast<void**>(&original_group), Pad::clang},
@@ -493,14 +541,15 @@ int register_seams() {
         {"_ZN6strata4poly8gemv_f32EPKfS2_PfiiiiPv", "grouped-moe.fp32", herd::raw(&fp32), reinterpret_cast<void**>(&original_fp32), Pad::clang},
         {"_ZN6strata4poly9gemv_pairEiPKvS2_PKfPfS5_iiiiPv", "grouped-moe.fp32-pair", herd::raw(&fp32_pair), reinterpret_cast<void**>(&original_fp32_pair), Pad::clang},
         {"_ZN6strata4poly6Qwen3510moe_sharedERKNS0_5LayerEii", "grouped-moe.shared-decode", herd::raw(&shared), reinterpret_cast<void**>(&original_shared)},
-        {"_ZN6strata4poly6Qwen3510route_cardEiiPiPf", "grouped-moe.route-group", herd::raw(&route_card), reinterpret_cast<void**>(&original_route_card)},
 #endif
+        {"_ZN6strata4poly6Qwen3510route_cardEiiPiPf", "grouped-moe.route-group", herd::raw(&route_card), reinterpret_cast<void**>(&original_route_card)},
+        {"_ZN6strata4poly5Qwen410route_cardEiiPiPf", "grouped-moe.qwen4-route-group", herd::raw(&q4_route_card), reinterpret_cast<void**>(&original_q4_route_card)},
+        {"_ZN6strata4poly8Inkling210route_cardEiiPiPf", "grouped-moe.inkling-route-group", herd::raw(&ink_route_card), reinterpret_cast<void**>(&original_ink_route_card)},
 #if !defined(STRATA_USE_HIP)
-        {"_ZN6strata7kernels11native_mmvqEiPKvS2_PfiiiPv", "grouped-moe.inkling-single", herd::raw(&mmvq), reinterpret_cast<void**>(&original_mmvq), Pad::compiler},
         {"_ZN6strata7kernels17native_mmvq_slotsEiRKNS0_9MmvqSlotsEiiiPv", "grouped-moe.inkling-slots", herd::raw(&slots), reinterpret_cast<void**>(&original_slots), Pad::compiler},
-        {"_ZN6strata7kernels18gemm_iq_i8_groupedEiPKvmiiS2_lPKiiiS4_PflPvS4_PKl", "grouped-moe.inkling-prompt-i8", herd::raw(&i8_prefill), reinterpret_cast<void**>(&original_i8_prefill), Pad::compiler, true},
-        {"_ZN6strata4poly6Engine8moe_rowsERNS0_5LayerEii", "grouped-moe.inkling-prompt", herd::raw(&moe_rows), reinterpret_cast<void**>(&original_moe_rows), Pad::compiler, true},
-        {"_ZN6strata7kernels19gemm_iq_f16_groupedEiPKvmiiS2_iPKiiiPfiPv", "grouped-moe.inkling-prompt-product", herd::raw(&f16_prefill), reinterpret_cast<void**>(&original_f16_prefill), Pad::compiler, true},
+        {"_ZN6strata7kernels18gemm_iq_i8_groupedEiPKvmiiS2_lPKiiiS4_PflPvS4_PKl", "grouped-moe.prompt-i8", herd::raw(&i8_prefill), reinterpret_cast<void**>(&original_i8_prefill), Pad::compiler, true},
+        {"_ZN6strata4poly6Engine8moe_rowsERNS0_5LayerEii", "grouped-moe.prompt", herd::raw(&moe_rows), reinterpret_cast<void**>(&original_moe_rows), Pad::compiler, true},
+        {"_ZN6strata7kernels19gemm_iq_f16_groupedEiPKvmiiS2_iPKiiiPfiPv", "grouped-moe.prompt-product", herd::raw(&f16_prefill), reinterpret_cast<void**>(&original_f16_prefill), Pad::compiler, true},
 #endif
         {"_ZN6strata4poly17swiglu_clamp_rowsEPKfPfiifPvPKNS0_12ExpertScalesE", "grouped-moe.routed-swiglu", herd::raw(&swiglu_rows), reinterpret_cast<void**>(&original_swiglu_rows), Pad::clang},
 #if !defined(STRATA_GPU_METAL)
@@ -511,7 +560,7 @@ int register_seams() {
     // Qualify the CUDA prompt products without changing resident decode math.
     int registered = 0;
     for (const auto& seam : seams) {
-        if (prompt_only && !seam.inkling_prompt) continue;
+        if (prompt_only && !seam.grouped_prompt) continue;
         void* target = herd::resolve(seam.symbol);
         if (!target) {
             std::fprintf(stderr, "[herd] grouped-moe: required symbol %s not found\n", seam.symbol);
@@ -532,5 +581,5 @@ int register_seams() {
 }
 } // namespace
 
-HERD_MODULE(grouped_moe, "grouped-moe", "HIP grouped experts, multi-row FP32/Q8_0, and fused MoE decode", nullptr,
+HERD_MODULE(grouped_moe, "grouped-moe", "Grouped experts, fused routing and batched products on HIP and CUDA", nullptr,
             false, nullptr, register_seams, nullptr)

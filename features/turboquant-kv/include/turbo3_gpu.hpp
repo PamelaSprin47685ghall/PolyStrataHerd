@@ -15,6 +15,8 @@ void store_key(const float* input, void* cache, int width, int64_t pos, int rows
 
 void store(const float* input, void* cache, int width, int64_t pos, int rows,
            const long long* at, int ring, void* stream);
+void store_inkling(const float* input, void* cache, int width, int64_t pos, int rows,
+                    const long long* at, void* stream);
 void gather(const void* cache, float* output, int width, int64_t first, int rows,
             void* stream);
 

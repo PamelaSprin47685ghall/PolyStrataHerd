@@ -61,6 +61,9 @@ bool validate_host_plane_bytes(const uint8_t* codes, const uint8_t* scale_bytes,
 void store_key(const float* input, void* k_codes, uint16_t* k_scales, int width,
                int64_t pos, int rows, const long long* at, void* stream);
 
+void store_inkling(const float* input, void* codes, uint16_t* scales, int width,
+                   int64_t pos, int rows, const long long* at, void* stream);
+
 // Encodes rows consecutive V rows ([rows, width], width % 128 == 0) using the exact same
 // 128-pt Rademacher WHT (T_fwd) + G128 MSE-optimal uniform S4 codec as store_key.
 void store_value(const float* input, void* v_codes, uint16_t* v_scales, int width,

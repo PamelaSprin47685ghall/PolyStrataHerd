@@ -126,6 +126,13 @@ using PrefillHalfGemm = void (*)(void* blas, bool transpose_a, int m, int n, int
     float alpha, const void* a, int lda, int64_t stride_a, const void* b, int ldb,
     int64_t stride_b, float beta, float* c, int ldc, int64_t stride_c, int batches);
 
+// Scratch partition for the FP32 prefill path. The remaining arena holds
+// at least four score cells per head; small arenas can use split-K instead.
+inline constexpr size_t prefill_reserve_floats(int heads, int dim) {
+    const size_t query = size_t(16) * heads * dim;
+    return query > (size_t(8) << 20) ? query : size_t(8) << 20;
+}
+
 // Prefill. The causal and window semantics of attend() apply: token t sees the
 // keys below pos + (whole ? rows : t + 1), clipped to the window when window is
 // positive; ring wraps key positions modulo ring as attend_batch does.
@@ -189,6 +196,16 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
                            const long long* at = nullptr, int max_keys = 0,
                            bool k_turbo4 = false,
                            const uint16_t* v_scales = nullptr,
-                           KvCodec codec = KvCodec::kTurbo3V);
+                           KvCodec codec = KvCodec::kTurbo3V,
+                           bool exact_saw = false);
+
+// Sparse split-K over per-query device-selected key IDs. Q is already in
+// the key codec's basis. IDs are [tokens, capacity], with a count per row;
+// score is stream-local scratch, reusable as soon as the merge is enqueued.
+void attend_selected_turbo3(const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+                            const uint8_t* v_blocks, const uint16_t* v_scales, KvCodec codec,
+                            const int32_t* ids, const int32_t* counts, int capacity,
+                            float* output, int heads, int kv_heads, int tokens, float scale,
+                            float* score, size_t score_floats, void* stream);
 
 }  // namespace herd::turbo3

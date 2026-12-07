@@ -14,7 +14,7 @@
 # seam sections with only their null anchors, and behaves exactly like the
 # official engine: zero patches, zero behavioural difference.
 cmake_minimum_required(VERSION 3.25)
-if(NOT HERD_CANONICAL_SAGE AND NOT HERD_CUDA_BUILD)
+if(NOT HERD_CANONICAL_SAGE AND NOT HERD_CUDA_BUILD AND NOT HERD_CPU_REFERENCE)
     message(FATAL_ERROR "Use cmake --preset wip-sage, cuda-sm86, or cuda-sm75-qwen4")
 endif()
 if(HERD_CANONICAL_SAGE AND NOT CMAKE_BINARY_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/build/wip-sage")
@@ -22,7 +22,33 @@ if(HERD_CANONICAL_SAGE AND NOT CMAKE_BINARY_DIR STREQUAL "${CMAKE_CURRENT_SOURCE
 endif()
 project(polystrata-herd VERSION 0.1.0 LANGUAGES C CXX)
 
-set(_herd_sage_features "turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,kv-p1-trace,leapquant-v3,batch-copy-draft,grouped-moe")
+# Standalone host reference graph: no engine, Dobby download, or GPU toolchain.
+if(HERD_CPU_REFERENCE)
+    if(HERD_CANONICAL_SAGE OR HERD_CUDA_BUILD)
+        message(FATAL_ERROR "HERD_CPU_REFERENCE cannot be combined with a product build")
+    endif()
+    include(CTest)
+    set(HERD_BUILD_TESTS ON)
+    set(HERD_FEATURES kv-p1-trace)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/HerdFeatureModule.cmake")
+    add_subdirectory(research/attention-reference)
+    # Exercise the actual private-image declaration and normal attachment on a
+    # host-only link graph; the product graph itself is fenced in every build.
+    add_library(herd_reference_core INTERFACE)
+    add_library(herd::core ALIAS herd_reference_core)
+    add_executable(herd-reference-product EXCLUDE_FROM_ALL features/bfla-v2/tests/reference_test.cpp)
+    set(HERD_UPSTREAM_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/upstream/engine")
+    add_subdirectory(features/kv-runtime/p1-trace)
+    herd_attach_features(herd-reference-product)
+    set_source_files_properties(
+        features/saw-int4/src/gpu.hip features/saw-int4/src/fine_key_gpu.hip
+        features/kv-runtime/p1-trace/dense_q8_key.hip
+        features/kv-runtime/p1-trace/dense_q8_key_gpu_test.hip
+        DIRECTORY features/kv-runtime/p1-trace PROPERTIES LANGUAGE CXX)
+    return()
+endif()
+
+set(_herd_sage_features "turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,kv-p1-trace,leapquant-v3,batch-copy-draft,grouped-moe,inkling-expert-handoff")
 if(HERD_CANONICAL_SAGE AND (NOT CMAKE_BUILD_TYPE STREQUAL "Release" OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1030"
    OR NOT CMAKE_GENERATOR STREQUAL "Ninja"
    OR NOT CMAKE_C_COMPILER STREQUAL "/usr/bin/gcc" OR NOT CMAKE_CXX_COMPILER STREQUAL "/usr/bin/g++"
@@ -142,11 +168,30 @@ add_subdirectory(research/attention-reference)
 if(HERD_ATTACH_SEAMS AND COMMAND herd_attach_features)
     if(TARGET strata-poly)
         herd_attach_features(strata-poly)
+        get_target_property(_herd_product_links strata-poly LINK_LIBRARIES)
+        if("herd_feature_kv-p1-trace" IN_LIST _herd_product_links)
+            message(FATAL_ERROR "private experiment linked into normal strata-poly")
+        endif()
     endif()
     # A leaf target may be declared before another feature. Resolve attachment
     # only once the complete list is known, and keep private features explicit.
     if(TARGET herd-sage-logits)
         herd_attach_features(herd-sage-logits)
+    endif()
+    if(TARGET herd-cuda-turboquant-diagnostic)
+        # The reused product objects may already reference Stable Checkpoint's allocator.
+        herd_attach_features(herd-cuda-turboquant-diagnostic MODULES turboquant-kv leapquant-v3 stable-checkpoint yarn-rope OPTIONAL)
+    endif()
+    if(HERD_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906
+       AND TARGET poly_logits_dump AND TARGET herd_feature_turboquant-kv)
+        # The CUDA teacher-forced full-vocabulary comparison needs the same
+        # hookable engine sources as the service, but no service-only seams.
+        target_sources(poly_logits_dump PRIVATE features/turboquant-kv/tests/cuda/turboquant_diagnostic.cpp)
+        if(TARGET herd_feature_yarn-rope)
+            target_sources(poly_logits_dump PRIVATE features/turboquant-kv/tests/cuda/logits_only.cpp
+                ${HERD_UPSTREAM_ENGINE_DIR}/src/core/conversation_file.cpp)
+        endif()
+        herd_attach_features(poly_logits_dump MODULES turboquant-kv yarn-rope leapquant-v3 OPTIONAL)
     endif()
     if(TARGET herd-p1-sage-logits)
         herd_attach_features(herd-p1-sage-logits MODULES kv-p1-trace)

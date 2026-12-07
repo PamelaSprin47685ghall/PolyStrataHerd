@@ -87,28 +87,23 @@ void unlink_free(State& s, std::size_t off) {
 void insert_free(State& s, std::size_t off) {
     Header* h = header_at(s, off);
     h->magic = kFreeMagic;
+    Header* prev = nullptr;
     std::size_t* link = &s.free_head;
-    while (*link != kNone && *link < off) link = &header_at(s, *link)->next;
-    h->next = *link;
-    *link = off;
-    // Merge with the extent that follows this one, if it is free and adjacent.
-    const std::size_t end = off + h->extent;
-    if (end < s.used) {
-        Header* n = header_at(s, end);
-        if (n->magic == kFreeMagic) {
-            h->extent += n->extent;
-            h->next = n->next;
-        }
+    while (*link != kNone && *link < off) {
+        prev = header_at(s, *link);
+        link = &prev->next;
     }
-    // Merge with the extent that precedes this one, if it is free and adjacent.
-    std::size_t prev = kNone;
-    for (std::size_t o = s.free_head; o != kNone && o < off; o = header_at(s, o)->next) prev = o;
-    if (prev != kNone) {
-        Header* p = header_at(s, prev);
-        if (prev + p->extent == off) {
-            p->extent += h->extent;
-            p->next = h->next;
-        }
+    h->next = *link;
+    if (h->next == off + h->extent) {
+        const Header* next = header_at(s, h->next);
+        h->extent += next->extent;
+        h->next = next->next;
+    }
+    if (prev && offset_of(s, prev) + prev->extent == off) {
+        prev->extent += h->extent;
+        *link = h->next;
+    } else {
+        *link = off;
     }
 }
 

@@ -71,6 +71,7 @@ __device__ void hadamard(float* v, int lane) {
 // with memcmp, so reordering the sum would change the FP16 norm in the last bit
 // on rounding ties. Parallelising them was measured as worth under 1 ms of a
 // 4340 ms prefill, which does not buy back a broken byte contract.
+template<bool Refine=false>
 __device__ void encode_block(const float* src, Block* dst, int lane) {
     __shared__ __align__(16) float v[128];
     __shared__ float norm;
@@ -101,6 +102,22 @@ __device__ void encode_block(const float* src, Block* dst, int lane) {
     const int idx = nearest(yq[lane]);
     indices[lane] = uint8_t(idx);
     __syncthreads();
+    if constexpr (Refine) {
+        __shared__ float factor;
+        for (int iter=0;iter<3;++iter) {
+            if (!lane) {
+                float dot=0.f, sum=0.f;
+                for (int i=0;i<128;++i) {
+                    const float c=centroids[indices[i]];
+                    dot=fmaf(yq[i],c,dot); sum=fmaf(c,c,sum);
+                }
+                factor=dot>0.f && sum>1e-20f ? dot/sum : 1.f;
+            }
+            __syncthreads();
+            indices[lane]=uint8_t(nearest(yq[lane]/factor));
+            __syncthreads();
+        }
+    }
     if (lane < 32) {
         const int i = 4*lane;
         dst->qs[lane] = (indices[i] & 3) | ((indices[i+1] & 3) << 2) |
@@ -131,6 +148,7 @@ __device__ void encode_block(const float* src, Block* dst, int lane) {
     }
 }
 
+template<bool Refine=false>
 __global__ void encode(const float* input, Block* cache, int width, int64_t pos,
                        int rows, const long long* at, int ring) {
     const int lane = threadIdx.x;
@@ -142,7 +160,7 @@ __global__ void encode(const float* input, Block* cache, int width, int64_t pos,
     int64_t target = (at ? *at : pos) + row;
     if (ring > 0) target = ((target % ring) + ring) % ring;
     if (target < 0) HERD_GPU_TRAP();
-    encode_block(input + row * width + group * 128,
+    encode_block<Refine>(input + row * width + group * 128,
                  cache + target * groups + group, lane);
 }
 
@@ -270,9 +288,19 @@ void store(const float* input, void* cache, int width, int64_t pos, int rows,
         std::abort();
     }
     if (!rows) return;
-    hipLaunchKernelGGL(encode, dim3(rows * (width / 128)), dim3(128), 0,
+    hipLaunchKernelGGL((encode<false>), dim3(rows * (width / 128)), dim3(128), 0,
                        reinterpret_cast<hipStream_t>(stream), input,
                        static_cast<Block*>(cache), width, pos, rows, at, ring);
+    check_launch();
+}
+
+void store_inkling(const float* input, void* cache, int width, int64_t pos, int rows,
+                    const long long* at, void* stream) {
+    check_args(input, cache, width, rows, at ? 0 : pos);
+    if (!rows) return;
+    hipLaunchKernelGGL((encode<true>), dim3(rows * (width / 128)), dim3(128), 0,
+                       reinterpret_cast<hipStream_t>(stream), input,
+                       static_cast<Block*>(cache), width, pos, rows, at, 0);
     check_launch();
 }
 

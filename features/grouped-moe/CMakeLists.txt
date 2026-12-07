@@ -2,7 +2,7 @@
 herd_declare_feature(grouped-moe
     OPTION HERD_FEATURE_GROUPED_MOE
     DEFAULT OFF
-    SUMMARY "Grouped experts, multi-row FP32/Q8_0, and HIP fused MoE decode"
+    SUMMARY "Grouped experts, fused routing and batched products on HIP and CUDA"
     OBJECTS src/seams.cpp
     HIP_SOURCES src/grouped.hip src/decode.hip src/prefill.hip
     CUDA_SOURCES src/grouped.cu src/decode.cu src/inkling_prefill.cu src/inkling_prefill_i8.cu
@@ -10,7 +10,7 @@ herd_declare_feature(grouped-moe
         ${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda
     LINK_PRIVATE strata_kernels $<$<BOOL:${STRATA_ENABLE_HIP}>:strata_hip_runtime>
     HOOK_UPSTREAM_TUS src/poly/../kernels/cuda/native_mmvq.cu src/poly/../kernels/cuda/i8_mma.cu
-        src/poly/engine.cpp src/poly/qwen35.cpp src/poly/kernels.cu)
+        src/poly/engine.cpp src/poly/qwen35.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/kernels.cu)
 
 if(HERD_FEATURE_GROUPED_MOE_ENABLED)
     if((NOT STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA) OR
@@ -54,6 +54,10 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
             "src/poly/engine.hpp;0e2d5c4a75306e66eae51c20c29536cbd6768db2caadf5c94b93056c5a56e099"
             "src/poly/qwen35.cpp;7bf755ca17e1bb3c7cbb6920acd471a58aee75c6ce9b3e1c4ca291c1e6060cef"
             "src/poly/qwen35.hpp;fa78b2388c9a475cb0cde2eeed5598e18070f9d1a590ddbf65bca5f136cb15b7"
+            "src/poly/qwen4.cpp;0932fa69c6e700c442a021a60bd06d22188d24c7af18798461a651942fd2e323"
+            "src/poly/qwen4.hpp;d762d1753e119589b553979cb761e88bb2c3d8ba3ac4ec42e6677768c80850a6"
+            "src/poly/inkling2.cpp;813ca6b65fe372aa81f5c0bb25eeb2d29d1be074d2632720a6db8077c1cbe239"
+            "src/poly/inkling2.hpp;b19c53dd3588627f9fdf0f63d836cb558fb1111cee82bfe3ed36f8cea8f080fd"
             "src/poly/mmq.hpp;dc99dcd950ece412c8df9e839803bb7fbf84af8951a0c1d0946b109898590bab"
             "src/poly/mmq_own.cu;d4890b9ca43425b7073964f0c03d08ef878140f21235c9995ce7635463d5574f"
             "src/poly/kernels.cu;0e911bf0cd949a94d45e3b442234676691ddb3caae1b64e4005d8d1ed2b7aaaf"
@@ -76,7 +80,7 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
         $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control;-Wall;-Wextra;-Werror>)
     if(HERD_BUILD_TESTS)
         if(STRATA_ENABLE_CUDA)
-            add_executable(herd-grouped-moe-test tests/parity.cu src/grouped.cu src/inkling_prefill.cu src/inkling_prefill_i8.cu)
+            add_executable(herd-grouped-moe-test tests/parity.cu src/grouped.cu src/decode.cu src/inkling_prefill.cu src/inkling_prefill_i8.cu)
             set_target_properties(herd-grouped-moe-test PROPERTIES CUDA_STANDARD 20)
             add_executable(herd-grouped-moe-lm-head-test tests/lm_head.cu src/grouped.cu
                 "${HERD_UPSTREAM_ENGINE_DIR}/src/poly/inkling2.cu" "${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels.cu")
@@ -86,7 +90,7 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
                 "${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda")
             target_link_libraries(herd-grouped-moe-lm-head-test PRIVATE strata_kernels strata_poly_mmq strata_quant CUDA::cublas)
         else()
-            add_executable(herd-grouped-moe-test tests/parity.hip src/grouped.hip)
+            add_executable(herd-grouped-moe-test tests/parity.hip src/grouped.hip src/decode.hip)
         endif()
         target_include_directories(herd-grouped-moe-test PRIVATE src ${HERD_UPSTREAM_ENGINE_DIR}/include
             ${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda)
@@ -122,5 +126,17 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
         endif()
         set_tests_properties(${_grouped_gpu_tests}
             PROPERTIES LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 20)
+        if(TARGET strata-poly)
+            find_package(Python3 REQUIRED COMPONENTS Interpreter)
+            add_test(NAME herd.grouped_direct_bench_audit_self COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/direct_bench_audit.py --self-test)
+            if(STRATA_ENABLE_CUDA)
+                add_test(NAME herd.cross_model_matrix COMMAND ${Python3_EXECUTABLE} -B
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/cross_model_matrix_test.py
+                    $<TARGET_FILE:strata-poly> --suite all)
+                set_tests_properties(herd.cross_model_matrix PROPERTIES
+                    LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
+            endif()
+        endif()
     endif()
 endif()

@@ -7,7 +7,7 @@ namespace herd::vmm { class VmmKvPlane; }
 namespace herd::hachi_ink {
 using bfla_ink::Visit;
 using bfla_ink::Result;
-struct Policy { int rank, exact_rows, recent_rows; };
+struct Policy { int rank, exact_rows, recent_rows; float max_relative_residual = 0.f; };
 // Archive is a rebuild recipe. The owner restores native K/V first and supplies
 // the same committed prefix; device addresses and graph state are never saved.
 struct Snapshot { Visit visit; Policy policy; int kv_heads; };
@@ -15,7 +15,8 @@ class Bank {
 public:
     // Stream is non-null and outlives the bank. Owner serializes callbacks,
     // destroys graph executables before retirement, and retires before teardown.
-    explicit Bank(cudaStream_t stream);
+    // Borrowed planes must remain mapped and immutable until retirement.
+    explicit Bank(cudaStream_t stream, bool borrow_values = false, bool borrow_exact_keys = false);
     ~Bank();
     Bank(const Bank&) = delete;
     Bank& operator=(const Bank&) = delete;
@@ -40,7 +41,11 @@ public:
     // Crossing it returns invalid without enqueueing attention.
     Result attend(const Visit&, const bfla_ink::Attention&, bool is_swa,
                   std::uint64_t graph_epoch = 0);
+    // The owner supplies a graph's live cursor via device_positions, after
+    // writing the live tail on this stream. Recording does not publish KV.
+    Result attend_graph_tail(const Visit&, const bfla_ink::Attention&, std::uint64_t graph_epoch);
 private:
+    Result attend_impl(const Visit&, const bfla_ink::Attention&, bool is_swa, std::uint64_t epoch, bool graph_tail);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

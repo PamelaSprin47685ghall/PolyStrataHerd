@@ -20,6 +20,8 @@ int main() {
     herd::vmm::VmmKvPlane plane;
     require(plane.reserve(rows, 1), "reserve");
     const auto chunk = plane.chunk_bytes();
+    require(!plane.ensure_mapped(rows, rows + 1, stream), "out-of-bounds mapping rejected");
+    require(plane.mapped_bytes() == 0, "rejected mapping leaves the plane unmapped");
     require(plane.ensure_mapped(0, rows, stream), "map");
     std::vector<unsigned char> data(rows, 0x57), result(rows);
     check(cudaMemcpyAsync(plane.data(), data.data(), rows, cudaMemcpyHostToDevice, stream), "write");
@@ -44,6 +46,17 @@ int main() {
     check(cudaGraphDestroy(graph), "destroy graph");
     require(plane.is_range_mapped(0, chunk) && !plane.is_range_mapped(chunk, chunk * 2),
             "capture preserves topology");
+    require(other.reserve(rows, 1, 0, stream), "reserve second plane");
+    herd::vmm::VmmKvPlane::Range invalid[]{{&plane, chunk, chunk * 2}, {&other, 0, rows + 1}};
+    require(!herd::vmm::VmmKvPlane::ensure_ranges(invalid, 2, stream), "reject invalid multi-plane transaction");
+    require(!plane.is_range_mapped(chunk, chunk * 2) && other.mapped_bytes() == 0,
+            "rejected transaction leaves both planes unchanged");
+    herd::vmm::VmmKvPlane::Range ranges[]{{&plane, chunk, chunk * 2}, {&other, 0, chunk}};
+    require(herd::vmm::VmmKvPlane::ensure_ranges(ranges, 2, stream), "map multi-plane transaction");
+    check(cudaMemcpyAsync(result.data(), plane.data(), rows, cudaMemcpyDeviceToHost, stream), "read transaction survivors");
+    check(cudaStreamSynchronize(stream), "sync transaction");
+    for (std::size_t i = 0; i < rows; ++i)
+        require(result[i] == ((i >= chunk && i < chunk * 2) ? 0 : 0x57), "transaction preserves live rows");
     plane.release();
     require(!plane.valid() && plane.mapped_bytes() == 0, "release");
     check(cudaStreamDestroy(stream), "destroy stream");

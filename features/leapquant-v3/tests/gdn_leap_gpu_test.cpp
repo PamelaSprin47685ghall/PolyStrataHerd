@@ -700,11 +700,12 @@ void test_rank_sweep() {
     require(errs[2] <= errs[0] * 1.1, "rank=4 must not regress against rank=0");
 }
 
-void test_batched_seqs_parity() {
+void test_batched_seqs_parity(bool sigmoid) {
     constexpr int n_head = 4, k_heads = 2;
     constexpr int rows0 = 2, rows1 = 1, total_rows = rows0 + rows1;
     constexpr float norm_eps = 1e-6f;
     Config cfg{true, 12, 4};
+    cfg.output_sigmoid = sigmoid;
 
     const StepInputs in = make_inputs(n_head, k_heads, total_rows, 4004u);
     const std::size_t row_n = (2 * std::size_t(k_heads) + n_head) * kHeadDim;
@@ -1723,7 +1724,8 @@ int main(int argc, char** argv) {
         test_two_wy_prefills_and_checkpoint();
         test_tiny_residual_scale();
         test_rank_sweep();
-        test_batched_seqs_parity();
+        test_batched_seqs_parity(false);
+        test_batched_seqs_parity(true);
         test_snap_rollback_across_window_commit();
         for (int rows : {4, 8}) test_verify_graph_snapshots(rows);
         test_nonfinite_poison_and_corrupt_slot();

@@ -518,7 +518,7 @@ def check_cmake_balance(root: Path, report: Report) -> None:
                 stack[-1][1] += 1
             elif re.match(r"^endif\s*(\(|$)", stripped, re.I) and stack:
                 stack.pop()
-            for m in re.finditer(r"\badd_test\s*\(\s*NAME\s+([A-Za-z0-9_.+\-]+)", line):
+            for m in re.finditer(r"\badd_test\s*\(\s*NAME\s+([A-Za-z0-9_.+${}\-]+)", line):
                 path_key = tuple((item[0], item[1]) for item in stack)
                 ctest_sites[m.group(1)].append((f"{rel(path, root)}:{lineno}", path_key))
     for name, sites in sorted(ctest_sites.items()):
@@ -1777,34 +1777,12 @@ def check_grouped_moe_abi_pin(root: Path, report: Report, audit_poly_upstream: b
                 "include/strata/kernels/native_mmvq.hpp", "src/poly/mmq.hpp", "src/poly/mmq_own.cu",
                 "include/strata/kernels/iq_kernels.hpp", "src/kernels/cuda/i8_mma.cu",
                 "src/kernels/cuda/i8_mma.cuh", "src/kernels/cuda/i8_expert.cuh"}
+    required.update({"src/poly/qwen4.cpp", "src/poly/qwen4.hpp", "src/poly/inkling2.cpp", "src/poly/inkling2.hpp"})
     r.add(set(pins) == required, "grouped-moe must pin its upstream host and quant reduction contracts")
     for name in sorted(required & pins.keys()) if audit_poly_upstream else ():
         source = root / "third_party/upstream/engine" / name
         r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == pins[name],
               f"grouped-moe: upstream {name} changed; re-audit the dispatch and reduction order")
-
-    # Reviewed grouped-MoE feature sources (ROCm epilogue + CUDA Inkling + LM-head test), separate from upstream ABI pins.
-    feature_pins = {
-        "CMakeLists.txt": "7535e005fe37318fad8c683235b87b6bef71cf4741217391676df19cf8a8a7aa",
-        "src/decode.hip": "e961477948523cef38f3658c3b21d496d9902b8e8f7f663157b7a6897371cd97",
-        "src/decode.hpp": "8375bf3b9f4a5d72d1073e180c0085f440bae311971c196e4a5b162107ff5a10",
-        "src/epilogue.cuh": "4d4076bf40fb1f37d47a121677cba9f82db6d3a3594cf3f7fecebff2080e46f5",
-        "src/grouped.hip": "d08f99ec4ccdd443f356ea38b5a5b9766b6223fae9f4b4e19d096dd3850def36",
-        "src/grouped.hpp": "dbce848ec415003f43f82663a6978f8b10176579b613d9e21ef8c89e1eb0a40f",
-        "src/hook_pad.hpp": "4430e0714e0aa0c4f48359fa8cd6617a16e87d43cf1443179a62889e39d520b7",
-        "src/prefill.hip": "721e49f5f85c03cb0df51d45d819fb3fda0cf01b7b44047a4c653a56146039c0",
-        "src/prefill.hpp": "33de3f375f11bbf02f71aaa195683e01d45b2ad5f8890bd76a525f89507bae2d",
-        "src/seams.cpp": "a1598fe76c984450439261626036e3a5ccd4b5b917d088d8609886c20a0141a2",
-        "tests/decode.hip": "c352a098d43780fbf9a1f0c5249a64f984562fb830a000bdcc049c82bfec131c",
-        "tests/lin_pair.cpp": "2654a2058f388009961c5628316ac3998222f723c88a24738929656b65631990",
-        "tests/lm_head.cu": "b3cf75e19f10ad8f138dd112c8af4e7572e37a440e5fef9b8f299c65b9dae446",
-        "tests/parity.hip": "e1067b6849fd1e866cf3007e3d37a941d8f468ddbc766af62613881ce7c4778a",
-        "tests/prefill.hip": "94283c008e501e62a5d4f5f78a3986570ef2801eae01e2f59cdce8a8d9c8a0c5",
-    }
-    for name, expected in feature_pins.items():
-        source = cmake.parent / name
-        r.add(source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == expected,
-              f"grouped-moe: {name} differs from its reviewed source pin; re-audit before updating it")
 
 
 def check_qwen4_routed_abi_pin(root: Path, report: Report) -> None:

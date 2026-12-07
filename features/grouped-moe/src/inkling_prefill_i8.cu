@@ -28,9 +28,10 @@ bool cuda_prefill_i8(int type, const void* w, size_t stride, int n, int k, const
                      const int32_t* bounds, int experts, int max_rows, const int32_t* ids, float* y, int64_t ld,
                      void* stream, const int32_t* from, const int64_t* offsets) {
     using namespace strata::kernels;
-    if (!bounds || experts < 1 || max_rows < 1 || rows < 1 || n % 64 || (k != 2304 && k != 1152)) return false;
+    if (!bounds || experts < 1 || max_rows < 1 || rows < 1 || n <= 0 || n % 64 ||
+        (k != 2304 && k != 1152 && k != 2048 && k != 512)) return false;
     const int chunks = (max_rows - 1) / 32 + 1;
-    if (experts > 65535 / chunks) return false;
+    if (experts > 65535 / chunks || !gemm_iq_i8_takes(type, k)) return false;
     const auto* weights = static_cast<const uint8_t*>(w);
     const auto* codes = static_cast<const uint8_t*>(x);
     const auto* scales = reinterpret_cast<const float*>(codes + size_t(rows) * k);
@@ -48,7 +49,7 @@ bool cuda_prefill_i8(int type, const void* w, size_t stride, int n, int k, const
     break; \
 }
     switch (type) {
-    RUN(8); RUN(16); RUN(17); RUN(19); RUN(20); RUN(22); RUN(29);
+    RUN(8); RUN(10); RUN(16); RUN(17); RUN(18); RUN(19); RUN(20); RUN(21); RUN(22); RUN(29);
     default: return false;
     }
 #undef RUN

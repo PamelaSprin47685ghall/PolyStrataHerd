@@ -66,6 +66,21 @@ void a_freed_block_serves_a_smaller_request() {
     give(c);
 }
 
+void adjacent_checkpoints_serve_a_larger_state() {
+    set_active(true);
+    constexpr std::size_t half = std::size_t(80) << 20;
+    void* a = take(half);
+    void* b = take(half);
+    void* c = take(half);
+    give(a);
+    give(c);
+    give(b);
+    // This state needs both neighbors of the last returned checkpoint.
+    void* wide = take(3 * half);
+    check(wide == a, "adjacent checkpoint extents coalesce across the returned middle block");
+    give(wide);
+}
+
 void out_of_range_is_not_pooled() {
     set_active(true);
     const std::size_t before = parked_bytes();
@@ -111,6 +126,7 @@ void concurrent_take_and_give() {
 
 int main() {
     inactive_path_is_the_allocator();
+    adjacent_checkpoints_serve_a_larger_state();
     reuse_returns_the_same_bytes();
     a_freed_block_serves_a_smaller_request();
     out_of_range_is_not_pooled();

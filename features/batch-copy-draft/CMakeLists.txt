@@ -6,7 +6,7 @@ herd_declare_feature(batch-copy-draft
     PRIVATE_INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/src/poly ${HERD_UPSTREAM_ENGINE_DIR}/include
         ../leapquant-v3/include
     LINK_PRIVATE $<$<BOOL:${STRATA_ENABLE_HIP}>:strata_hip_runtime> $<$<BOOL:${STRATA_ENABLE_CUDA}>:CUDA::cudart>
-    HOOK_UPSTREAM_TUS src/poly/main.cpp src/poly/engine.cpp)
+    HOOK_UPSTREAM_TUS src/poly/main.cpp src/poly/engine.cpp src/poly/lfm2moe.cpp)
 
 if(HERD_FEATURE_BATCH_COPY_DRAFT_ENABLED)
     if((NOT STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA) OR NOT TARGET strata-poly OR
@@ -45,9 +45,15 @@ if(HERD_FEATURE_BATCH_COPY_DRAFT_ENABLED)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_test.py $<TARGET_FILE:strata-poly>)
         add_test(NAME herd.batch_copy_draft_bgen COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/bgen_test.py $<TARGET_FILE:strata-poly>)
-        add_test(NAME herd.batch_copy_draft_inkling_bgen COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/inkling_bgen_test.py $<TARGET_FILE:strata-poly>)
-        set_tests_properties(herd.batch_copy_draft_bgen herd.batch_copy_draft_inkling_bgen PROPERTIES
+        add_test(NAME herd.batch_copy_draft_qwen4_bgen COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/inkling_bgen_test.py $<TARGET_FILE:strata-poly> qwen4)
+        set(_bcopy_gpu_tests herd.batch_copy_draft_qwen4_bgen herd.batch_copy_draft_bgen)
+        if(STRATA_ENABLE_CUDA)
+            add_test(NAME herd.batch_copy_draft_inkling_bgen COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/inkling_bgen_test.py $<TARGET_FILE:strata-poly>)
+            list(APPEND _bcopy_gpu_tests herd.batch_copy_draft_inkling_bgen)
+        endif()
+        set_tests_properties(${_bcopy_gpu_tests} PROPERTIES
             LABELS gpu RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 2320)
     endif()
 endif()

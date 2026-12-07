@@ -1,4 +1,5 @@
 #include "grouped.hpp"
+#include "decode.hpp"
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include "prefill.hpp"
 #endif
@@ -49,6 +50,7 @@ using hipStream_t = cudaStream_t;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -272,6 +274,96 @@ void routed(int type, int k, int n, int x_every, const Device<block_q8_1>& x,
 }
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
+template<class W>
+void direct_contract(int type, int k, int block, const Device<block_q8_1>& x, std::mt19937& rng, hipStream_t stream,
+                     int n = 2304, bool lanes = true) {
+    auto host = weights<W>(size_t(n) * (k / block), rng);
+    Device<W> w(host.size());
+    w.put(host.data(), host.size());
+    Device<float> want(2 * n), got(2 * n + guard_floats);
+    ref::MmvqSlots a{};
+    for (int j = 0; j < 2; ++j) {
+        a.w[j] = w.p; a.x[j] = x.p + j * (k / 32); a.y[j] = want.p + j * n;
+    }
+    a.lanes = lanes;
+    require(ref::native_mmvq_slots(type, a, 2, k, n, stream), "native direct slots refused", type);
+    const auto expected = read(want, 2 * n, stream);
+    ck(hipMemsetAsync(got.p, 1, (2 * n + guard_floats) * sizeof(float), stream));
+    for (int j = 0; j < 2; ++j) a.y[j] = got.p + j * n;
+    auto launch = [&] {
+        require(gm::cuda_direct(type, a, 2, k, n, stream), "grouped direct slots refused", type);
+    };
+    launch();
+    const auto actual = read(got, 2 * n, stream);
+    compare(expected, actual, type, 2);
+    capture(stream, got, actual, type, 2, launch);
+}
+
+template<class W>
+void bench_direct_one(int type, int k, int n, int block, const Device<block_q8_1>& x,
+                      std::mt19937& rng, hipStream_t stream) {
+    constexpr int max_c = 8;
+    constexpr int images = 8;
+    const size_t per = size_t(n) * (k / block);
+    auto host = weights<W>(images * max_c * per, rng);
+    Device<W> w(host.size());
+    w.put(host.data(), host.size());
+    Device<float> want(max_c * n), got(max_c * n);
+    cudaEvent_t s0, s1;
+    ck(cudaEventCreate(&s0));
+    ck(cudaEventCreate(&s1));
+    for (const bool lanes : {false, true}) {
+        for (const int count : {2, 8}) {
+            ref::MmvqSlots stock[images]{}, cand[images]{};
+            for (int im = 0; im < images; ++im) {
+                stock[im].lanes = lanes;
+                cand[im].lanes = lanes;
+                for (int j = 0; j < count; ++j) {
+                    const W* wp = w.p + (size_t(im) * max_c + j) * per;
+                    stock[im].w[j] = wp;
+                    stock[im].x[j] = x.p + j * (k / 32);
+                    stock[im].y[j] = want.p + j * n;
+                    cand[im].w[j] = wp;
+                    cand[im].x[j] = x.p + j * (k / 32);
+                    cand[im].y[j] = got.p + j * n;
+                }
+            }
+            require(ref::native_mmvq_slots(type, stock[0], count, k, n, stream), "bench stock refused", type);
+            const auto expected = read(want, size_t(count) * n, stream);
+            if (!gm::cuda_direct(type, cand[0], count, k, n, stream)) continue;
+            const auto actual = read(got, size_t(count) * n, stream);
+            compare(expected, actual, type, count);
+
+            auto measure = [&](auto fn) {
+                for (int i = 0; i < 8; ++i) fn(i % images);
+                ck(cudaStreamSynchronize(stream));
+                float samples[5];
+                constexpr int reps = 32;
+                for (float& ms : samples) {
+                    ck(cudaEventRecord(s0, stream));
+                    for (int i = 0; i < reps; ++i) fn(i % images);
+                    ck(cudaEventRecord(s1, stream));
+                    ck(cudaEventSynchronize(s1));
+                    ck(cudaEventElapsedTime(&ms, s0, s1));
+                    ms = ms * 1000.0f / reps;
+                }
+                std::sort(samples, samples + 5);
+                return samples[2];
+            };
+            const float stock_us = measure([&](int im) {
+                require(ref::native_mmvq_slots(type, stock[im], count, k, n, stream), "bench stock launch", type);
+            });
+            const float direct_us = measure([&](int im) {
+                require(gm::cuda_direct(type, cand[im], count, k, n, stream), "bench direct launch", type);
+            });
+            std::printf("DIRECT_BENCH type=%d k=%d n=%d count=%d lanes=%d stock_us=%.3f direct_us=%.3f speedup=%.4f parity=PASS\n",
+                        type, k, n, count, lanes ? 1 : 0, stock_us, direct_us, stock_us / direct_us);
+        }
+    }
+    ck(cudaEventDestroy(s0));
+    ck(cudaEventDestroy(s1));
+}
+
 template<typename W>
 void prompt(int type, int k, int quant, std::mt19937& rng, hipStream_t stream) {
     constexpr int n = 128, rows = 49, matrices = 4;
@@ -320,6 +412,77 @@ void prompt(int type, int k, int quant, std::mt19937& rng, hipStream_t stream) {
     std::printf("INT8 prefill type=%d K=%d: upstream and graph parity\n", type, k);
 }
 #endif
+
+void route_contract(hipStream_t stream) {
+    Device<float> logits(max_r * experts), bias(experts), result(max_slots);
+    Device<int32_t> ids(max_slots);
+    Device<gm::Groups> group(1);
+    for (const int ne : {128, 193, 256}) for (const int rows : {1, 8, max_r}) {
+        std::vector<float> scores(rows * ne), biases(ne);
+        for (int i = 0; i < ne; ++i) biases[i] = float(i % 11 - 5) * 0.125f;
+        bias.put(biases.data(), biases.size());
+        constexpr float scale = 1.75f;
+        const auto launch = [&] {
+            if (ne == 128) gm::route_sigmoid_groups(logits.p, bias.p, scale, rows, ids.p, result.p, group.p, stream);
+            else gm::route_groups(logits.p, ne, rows, ids.p, result.p, group.p, stream);
+        };
+        hipGraph_t graph;
+        hipGraphExec_t graph_exec;
+        ck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+        launch();
+        ck(hipStreamEndCapture(stream, &graph));
+        ck(hipGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+        for (int pass = 0; pass < 3; ++pass) {
+            for (int r = 0; r < rows; ++r) for (int i = 0; i < ne; ++i)
+                scores[r * ne + i] = 0.125f * ((i * 13 + r * 71 + pass * 53) % 59 - 29);
+            logits.put(scores.data(), scores.size());
+            if (pass) ck(hipGraphLaunch(graph_exec, stream)); else launch();
+            std::vector<int32_t> picked(rows * top);
+            const auto weights = read(result, picked.size(), stream);
+            ids.get(picked.data(), picked.size());
+            for (int r = 0; r < rows; ++r) {
+                std::vector<int> order(ne);
+                std::vector<double> probability(ne), rank(ne);
+                std::iota(order.begin(), order.end(), 0);
+                double sum = 0.0;
+                for (int i = 0; i < ne; ++i) {
+                    const double score = scores[r * ne + i];
+                    probability[i] = ne == 128 ? 1.0 / (1.0 + std::exp(-score)) : std::exp(score);
+                    rank[i] = probability[i] + (ne == 128 ? biases[i] : 0.0);
+                    sum += probability[i];
+                }
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rank[a] > rank[b]; });
+                if (ne != 128) for (auto& v : probability) v /= sum;
+                sum = 0.0;
+                for (int j = 0; j < top; ++j) sum += probability[order[j]];
+                sum = std::max(sum, 0x1p-14);
+                for (int j = 0; j < top; ++j) {
+                    const int at = r * top + j, expert = picked[at];
+                    require(expert == order[j], "router top ID or tie order", ne, rows);
+                    const auto expect = probability[expert] / sum * (ne == 128 ? scale : 1.0);
+                    require(std::abs(weights[at] - expect) < 2e-6, "router weight", ne, rows);
+                }
+            }
+            gm::Groups g;
+            group.get(&g, 1);
+            require(g.count > 0 && g.count <= int(picked.size()), "group count", ne, rows);
+            std::vector<bool> seen(picked.size());
+            for (int b = 0; b < g.count; ++b) {
+                require(g.start[b] + g.size[b] <= picked.size(), "group extent", ne, rows);
+                for (int j = 0; j < g.size[b]; ++j) {
+                    const size_t slot = g.slots[g.start[b] + j];
+                    require(slot < picked.size() && !seen[slot] && picked[slot] == g.expert[b],
+                            "each assignment belongs to exactly one correct expert", ne, rows);
+                    seen[slot] = true;
+                }
+            }
+            require(std::all_of(seen.begin(), seen.end(), [](bool found) { return found; }), "lost assignment", ne, rows);
+        }
+        ck(hipGraphExecDestroy(graph_exec));
+        ck(hipGraphDestroy(graph));
+    }
+    std::puts("sigmoid+bias and softmax routes: CPU oracle and graph replay parity");
+}
 
 void dense(int k, int n, int n2, const Device<block_q8_1>& x, std::mt19937& rng, hipStream_t stream) {
     const size_t second_offset = (size_t(n) * (k / 32) + 1) & ~size_t(1);
@@ -525,8 +688,7 @@ bool bench(const char* mode, const Device<block_q8_1>& x, hipStream_t stream) {
 
 int main(int argc, char** argv) {
 #if defined(__CUDACC__) && !defined(__HIPCC__)
-    (void)argc;
-    (void)argv;
+    const bool bench_direct = argc == 2 && std::strcmp(argv[1], "--bench-direct") == 0;
 #else
     const bool head = argc == 2 && std::strcmp(argv[1], "--head") == 0;
 #endif
@@ -551,9 +713,47 @@ int main(int argc, char** argv) {
     raw.put(host.data(), host.size());
     Device<block_q8_1> x(host.size() / 32);
     ref::native_quantize_q8_1(raw.p, x.p, int(host.size()), 1, stream);
+    route_contract(stream);
 #if defined(__CUDACC__) && !defined(__HIPCC__)
+    constexpr struct { int k, n; } qs_shapes[] = {{2048, 512}, {2048, 1024}, {512, 2048}};
+    if (bench_direct) {
+        for (const auto& s : qs_shapes) {
+            bench_direct_one<block_q2_K>(10, s.k, s.n, 256, x, rng, stream);
+            bench_direct_one<block_iq2_xs>(17, s.k, s.n, 256, x, rng, stream);
+            bench_direct_one<block_iq3_xxs>(18, s.k, s.n, 256, x, rng, stream);
+            bench_direct_one<block_iq3_s>(21, s.k, s.n, 256, x, rng, stream);
+            bench_direct_one<block_iq2_s>(22, s.k, s.n, 256, x, rng, stream);
+        }
+        ck(hipStreamDestroy(stream));
+        return 0;
+    }
     for (int type : {16, 17, 19, 20, 22, 29, 42})
         require(gm::routed_supported(type, 1024, 67, 1, max_slots), "Inkling expert type cannot fall back", type);
+    direct_contract<block_q2_0>(42, 1152, 64, x, rng, stream);
+    direct_contract<block_iq4_nl>(20, 1152, 32, x, rng, stream);
+    direct_contract<block_iq2_xxs>(16, 2304, 256, x, rng, stream);
+    direct_contract<block_iq2_xs>(17, 2304, 256, x, rng, stream);
+    direct_contract<block_iq2_s>(22, 2304, 256, x, rng, stream);
+    direct_contract<block_iq1_s>(19, 2304, 256, x, rng, stream);
+    direct_contract<block_iq1_m>(29, 2304, 256, x, rng, stream);
+    for (const bool lanes : {false, true}) {
+        // Qualified Qwen4 / Sage WIN shapes (>=1.03x over stock native_mmvq_slots)
+        direct_contract<block_q2_K>(10, 2048, 256, x, rng, stream, 512, lanes);
+        direct_contract<block_q2_K>(10, 2048, 256, x, rng, stream, 1024, lanes);
+        direct_contract<block_q2_K>(10, 512, 256, x, rng, stream, 2048, lanes);
+        direct_contract<block_iq2_xs>(17, 512, 256, x, rng, stream, 2048, lanes);
+        direct_contract<block_iq3_xxs>(18, 2048, 256, x, rng, stream, 512, lanes);
+        direct_contract<block_iq3_xxs>(18, 2048, 256, x, rng, stream, 1024, lanes);
+        direct_contract<block_iq3_s>(21, 2048, 256, x, rng, stream, 1024, lanes);
+        direct_contract<block_iq2_s>(22, 512, 256, x, rng, stream, 2048, lanes);
+        direct_contract<block_iq2_s>(22, 2048, 256, x, rng, stream, 512, lanes);
+        // Pruned LOSE/NEUTRAL shapes must fall back to stock
+        ref::MmvqSlots pruned{};
+        pruned.lanes = lanes;
+        require(!gm::cuda_direct(21, pruned, 2, 512, 2048, stream), "pruned IQ3_S 512x2048 must fall back", 21);
+        require(!gm::cuda_direct(18, pruned, 2, 512, 2048, stream), "pruned IQ3_XXS 512x2048 must fall back", 18);
+        require(!gm::cuda_direct(22, pruned, 2, 2048, 1024, stream), "pruned IQ2_S 2048x1024 must fall back", 22);
+    }
     prompt<block_q8_0>(8, 2304, 32, rng, stream);
     prompt<block_iq2_xxs>(16, 2304, 256, rng, stream);
     prompt<block_iq2_xs>(17, 2304, 256, rng, stream);
@@ -562,6 +762,12 @@ int main(int argc, char** argv) {
     prompt<block_iq2_s>(22, 2304, 256, rng, stream);
     prompt<block_iq1_m>(29, 2304, 256, rng, stream);
     prompt<block_q2_0>(42, 1152, 64, rng, stream);
+    // Qwen4 and Sage expert inputs use different K than Inkling, including
+    // two 256-value blocks on down rather than the 1152-wide Inkling layout.
+    prompt<block_iq3_xxs>(18, 2048, 256, rng, stream);
+    prompt<block_iq3_s>(21, 512, 256, rng, stream);
+    prompt<block_q2_K>(10, 512, 256, rng, stream);
+    prompt<block_iq2_s>(22, 2048, 256, rng, stream);
     dense(512, 64, 67, x, rng, stream);
     routed<block_q2_0>(42, 1152, 67, 1, x, rng, stream);
     routed<block_iq4_nl>(20, 1152, 67, 1, x, rng, stream);

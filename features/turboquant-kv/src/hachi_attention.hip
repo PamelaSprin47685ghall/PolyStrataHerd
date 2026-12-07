@@ -4131,17 +4131,16 @@ bool run_seal(SealInput& input, SealWork& work, SealPlan& plan, SealPhase phase,
     };
     const auto exact_alloc = plane_sizes(exact_rows, exact_k_code_stride, exact_k_scale_stride,
                                          exact_v_block_stride, exact_v_scale_stride);
-    // The owner punches [0, seal_end) and reserves a 4096-row graph tail.
+    // Charge the owner for the planned prefix retirement and any graph tail.
     // Fixed ratios can be checked before processing. For adaptive EB, the
     // minimum bank gives an early rejection and the selected bank is checked
     // again before any persistent allocation or change to published state.
     // A slot's mappings cannot change between Register and Select; retirement
     // is after projection. Use the same physical budget for both EB checks.
     if (phase == SealPhase::Register && want_scb && want_eb) {
-        constexpr size_t graph_tail_rows = 4096;
         const void* const bases[]{k_codes, k_scales, v_blocks, v_scales};
         plan.budget = vmm::seal_budget(bases, std::size(bases), size_t(seal_end),
-                                       batched ? 0 : graph_tail_rows);
+                                       batched ? 0 : input.graph_tail_rows);
     }
     const auto& budget = plan.budget;
     const auto admit = [&](int rows) {
@@ -4700,9 +4699,10 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
                 int dim, int kv_heads, int64_t seal_end,
                 turbo3::KvCodec codec, const Config& cfg, void* stream,
                 const float* obs_q_rot, int obs_q_count, int heads, float scale,
-                const RoPEParams& rope_params, int obs_pos_start, SealDecline* declined) {
+                const RoPEParams& rope_params, int obs_pos_start, SealDecline* declined, size_t graph_tail_rows) {
     SealInput input{&st, k_codes, k_scales, v_blocks, v_scales,
                     rope_params, obs_q_rot, obs_q_count, obs_pos_start};
+    input.graph_tail_rows = graph_tail_rows;
     const SealSlot slot{&input, 1, seal_end};
     seal_group(&slot, 1, false, dim, kv_heads, codec, cfg, stream, heads, scale, nullptr, nullptr, nullptr, 0, nullptr);
     if (declined) *declined = input.declined;

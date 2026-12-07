@@ -78,6 +78,7 @@ __device__ void hadamard(float* v, int lane) {
 // purpose: the tests compare a stored block against turbo4_reference::encode4
 // with memcmp, so reordering the sum would change the FP16 scale in the last bit
 // on rounding ties.
+template<bool Refine=false>
 __device__ void encode_block(const float* src, Block* dst, int lane) {
     __shared__ __align__(16) float v[128];
     __shared__ float norm;
@@ -104,6 +105,22 @@ __device__ void encode_block(const float* src, Block* dst, int lane) {
     yq[lane] = v[lane] * (0.08838834764831845f * s2[lane]);
     indices[lane] = uint8_t(nearest(yq[lane]));
     __syncthreads();
+    if constexpr (Refine) {
+        __shared__ float factor;
+        for (int iter=0;iter<3;++iter) {
+            if (!lane) {
+                float dot=0.f, sum=0.f;
+                for (int i=0;i<128;++i) {
+                    const float c=centroids[indices[i]];
+                    dot=fmaf(yq[i],c,dot); sum=fmaf(c,c,sum);
+                }
+                factor=dot>0.f && sum>1e-20f ? dot/sum : 1.f;
+            }
+            __syncthreads();
+            indices[lane]=uint8_t(nearest(yq[lane]/factor));
+            __syncthreads();
+        }
+    }
     if (lane < 64) {
         const int i = 2 * lane;
         dst->qs[lane] = uint8_t((indices[i] & 15) | (indices[i + 1] << 4));
@@ -127,6 +144,7 @@ __device__ void encode_block(const float* src, Block* dst, int lane) {
     }
 }
 
+template<bool Refine=false>
 __global__ void encode(const float* input, Block* cache, int width, int64_t pos,
                        int rows, const long long* at) {
     const int lane = threadIdx.x;
@@ -137,7 +155,7 @@ __global__ void encode(const float* input, Block* cache, int width, int64_t pos,
     const int group = item % groups;
     const int64_t target = (at ? *at : pos) + row;
     if (target < 0) HERD_GPU_TRAP();
-    encode_block(input + row * width + group * 128,
+    encode_block<Refine>(input + row * width + group * 128,
                  cache + target * groups + group, lane);
 }
 
@@ -224,7 +242,17 @@ void store_key(const float* input, void* cache, int width, int64_t pos, int rows
         std::abort();
     }
     if (!rows) return;
-    hipLaunchKernelGGL(encode, dim3(rows * (width / 128)), dim3(128), 0,
+    hipLaunchKernelGGL((encode<false>), dim3(rows * (width / 128)), dim3(128), 0,
+                       reinterpret_cast<hipStream_t>(stream), input,
+                       static_cast<Block*>(cache), width, pos, rows, at);
+    check_launch();
+}
+
+void store_key_inkling(const float* input, void* cache, int width, int64_t pos, int rows,
+                        const long long* at, void* stream) {
+    check_args(input,cache,width,rows,at ? 0 : pos);
+    if (!rows) return;
+    hipLaunchKernelGGL((encode<true>), dim3(rows * (width / 128)), dim3(128), 0,
                        reinterpret_cast<hipStream_t>(stream), input,
                        static_cast<Block*>(cache), width, pos, rows, at);
     check_launch();

@@ -108,4 +108,14 @@ if(HERD_BUILD_TESTS)
         herd::core dobby_static ${CMAKE_DL_LIBS} Threads::Threads)
     add_test(NAME herd.orphan_seam COMMAND herd-orphan-seam-test)
     set_tests_properties(herd.orphan_seam PROPERTIES ENVIRONMENT "HERD_NO_AUTOLOAD=1")
+
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME herd.vision_theoretical_gate_self COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/features/vision-q4km/tools/test_vision_theoretical_gate.py --self-test)
+    add_test(NAME herd.no_gross_error_audit_self COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/features/turboquant-kv/tests/audit_no_gross_error.py --self-test)
+    add_test(NAME herd.remote_hip_verify_self COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/tools/verify_remote_hip_matrix.py --self-test)
+    add_test(NAME herd.remote_sm75_verify_self COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_SOURCE_DIR}/tools/verify_remote_sm75_matrix.py --self-test)
 endif()

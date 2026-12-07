@@ -5,9 +5,9 @@
 // fence for 1.5-1.9 s when requests arrive back to back.  Two seams: trim() marks its
 // own call and reads this engine's state (fully resident, not pooled) and the machine's
 // headroom; drop_pages() then skips only the drops made inside that call, on this
-// thread, for a whole expert tile.  Every other drop_pages() caller (relock, cover,
-// load, follow, rekeep, drop_images) keeps upstream behaviour, and so does trim on a
-// partially resident or pooled engine, or under memory pressure.
+// thread, for a whole expert tile. An unpooled, static, partially resident engine may also
+// release complete GPU-only pages after upstream trim. Other configurations
+// and callers keep upstream behaviour.
 
 #include <herd/module.hpp>
 #include <herd/patch.hpp>
@@ -145,12 +145,24 @@ void resident_drop(const std::uint8_t* p, std::size_t n) {
 void resident_trim(void* self) {
     auto* e = static_cast<Engine*>(self);
     const bool plentiful = memory_is_plentiful() && cgroup_has_room();
-    const bool partial = herd::resident_trim::partial_trim(e->all_cached(), !e->pool_, plentiful) &&
-                         e->n_swap_ == 0 && e->mirror_of_.empty() && ::sysconf(_SC_PAGESIZE) == 4096;
-    Scope scope(should_keep(e->all_cached(), !e->pool_, plentiful));
-    reinterpret_cast<void (*)(void*)>(g_trim)(self);
-    if (!partial) return;
+    const bool all = e->all_cached(), unpooled = !e->pool_;
+    const bool partial = herd::resident_trim::partial_trim(all, unpooled, plentiful) &&
+                         e->cached_experts() > 0 && e->n_swap_ == 0 && e->mirror_of_.empty() && !e->split_;
+    {
+        Scope scope(should_keep(all, unpooled, plentiful));
+        reinterpret_cast<void (*)(void*)>(g_trim)(self);
+    }
+    const char* trace = std::getenv("HERD_RESIDENT_TRIM_TRACE");
+    const bool report = trace && std::strcmp(trace, "1") == 0;
+    if (!partial) {
+        if (report) std::fprintf(stderr, "[herd-resident-trim] %s resident=%d/%d\n",
+                                 should_keep(all, unpooled, plentiful) ? "keep" : "native",
+                                 e->cached_experts(), e->total_experts());
+        return;
+    }
 
+    const auto page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0) return;
     using herd::resident_trim::Span;
     std::vector<Span> hot, cold;
     for (const auto& layer : e->layers_) {
@@ -161,18 +173,20 @@ void resident_trim(void* self) {
                 const auto a = reinterpret_cast<std::uintptr_t>(p);
                 if (p && n && n <= UINTPTR_MAX - a) spans.push_back({a, a + n});
             };
-            add(layer.exp_gate + std::size_t(i) * layer.gu_stride, layer.gu_bytes);
-            add(layer.exp_up + std::size_t(i) * layer.u_stride, layer.u_bytes);
+            // A fused file tensor owns the adjoining gate and up bytes as
+            // one span; split tensors keep independent mappings and strides.
+            add(layer.exp_gate + std::size_t(i) * layer.gu_stride, layer.gu_stride);
+            if (layer.gu_stride == layer.gu_bytes)
+                add(layer.exp_up + std::size_t(i) * layer.u_stride, layer.u_stride);
             add(layer.exp_down + std::size_t(i) * layer.d_bytes, layer.d_bytes);
         }
     }
-    const auto pages = herd::resident_trim::resident_pages(hot, cold, 4096);
+    const auto pages = herd::resident_trim::resident_pages(hot, cold, std::size_t(page));
     std::size_t advised = 0;
     for (const auto& span : pages)
         if (::madvise(reinterpret_cast<void*>(span.begin), span.end - span.begin, MADV_DONTNEED) == 0)
             advised += span.end - span.begin;
-    if (const char* trace = std::getenv("HERD_RESIDENT_TRIM_TRACE"); trace && std::strcmp(trace, "1") == 0)
-        std::fprintf(stderr, "[herd-resident-trim] partial resident=%d/%d advised_bytes=%zu spans=%zu\n",
+    if (report) std::fprintf(stderr, "[herd-resident-trim] partial resident=%d/%d advised_bytes=%zu spans=%zu\n",
                      e->cached_experts(), e->total_experts(), advised, pages.size());
 }
 

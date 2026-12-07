@@ -20,6 +20,9 @@ constexpr int kBlockBytes = 66;
 void store_key(const float* input, void* cache, int width, int64_t pos, int rows,
                const long long* at, void* stream);
 
+void store_key_inkling(const float* input, void* cache, int width, int64_t pos, int rows,
+                        const long long* at, void* stream);
+
 // Destination K caches of up to kMax sequences, matching RowCaches::kMax in the
 // engine so one call can serve every row of a batched step.
 struct Turbo4RowCaches {

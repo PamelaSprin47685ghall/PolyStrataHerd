@@ -13,6 +13,8 @@
 #include <string_view>
 #include <vector>
 
+extern const bool herd_yarn_no_session = true;
+
 namespace herd::hachi {
 // Same optional cohort API the batch-copy driver consumes.
 bool plan_batch_graph(strata::poly::Engine&, const strata::poly::Engine::Row*, int, int,

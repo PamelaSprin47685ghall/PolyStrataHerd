@@ -28,6 +28,7 @@
 #include <saw4_gpu.hpp>
 #include <attention_gpu.hpp>
 #include <kv_storage_layout.hpp>
+#include <herd_kv/qwen35_cache_binding.hpp>
 #include <bfla_prefill.hpp>
 #include "hachi_gpu.hpp"
 #include "vmm_kv_plane.hpp"
@@ -1024,7 +1025,7 @@ void store_value(const float* input, void* cache, int width, int64_t pos, int n,
     else herd::turbo3::store(input, cache, width, pos, n, at, 0, stream);
 }
 
-void alloc_caches(Qwen35* e) {
+void alloc_caches_kv(Qwen35* e) {
     if (e->opt_.kv_format != KvFmt::kQ8_0) throw std::runtime_error("turboquant-kv requires --kv q8_0");
     if (e->head_dim_ != 256 || e->n_kv_ <= 0)
         throw std::runtime_error("turboquant-kv requires head_dim 256 and positive KV heads");
@@ -1043,7 +1044,6 @@ void alloc_caches(Qwen35* e) {
     // and preserves other live slots.
     if (!e->axes_ && (bfla_cfg().enabled || hachi_cfg().enabled)) reset_engine_slots(e);
     const auto planes=storage_layout(e).planes;
-    const size_t past = size_t(3) * e->conv_dim_, state = size_t(e->v_heads_) * e->s_dim_ * e->s_dim_;
     const bool use_vmm = vmm_engine_enabled(e);
     VmmSlotSet* vset = use_vmm ? &vmm_begin(e) : nullptr;
     const size_t max_rows = size_t(e->opt_.max_context);
@@ -1053,12 +1053,10 @@ void alloc_caches(Qwen35* e) {
             throw std::runtime_error("turboquant-kv: VmmKvPlane::reserve failed");
         return p.data();
     };
-    float* st = e->state_;
     for (int il = 0; il < (int)e->blocks_.size(); ++il) {
         auto& b = e->blocks_[il];
-        if (!e->runs(il)) continue;
-        if (b.gdn) { b.past = st; st += past; b.s = st; st += state; }
-        else if (use_vmm) {
+        if (!e->runs(il) || b.gdn) continue;
+        if (use_vmm) {
             auto& lp = vset->layers[size_t(il)];
             // Only heavy code planes (>= 64 B/row, i.e. k_codes & v_codes) use 2 MiB VMM
             // planes so hole-punching returns full 2 MiB physical BOs with zero waste;
@@ -2279,7 +2277,7 @@ void load_card_rows(Qwen35* e,const uint8_t* src,int64_t from,int64_t count,int6
     }
 }
 
-void* origins[11] = {};
+void* origins[10] = {};
 int register_seams() {
     // No HERD_TQ_KV, no seam: the binary then is the unpatched engine, and --kv q8_0
     // means exactly what upstream means by it.
@@ -2288,10 +2286,11 @@ int register_seams() {
         std::fputc('\n', stderr);
         return 0;
     }
+    const int cache_seam = herd::qwen35_cache::register_allocator(
+        "turboquant-kv", "turboquant-kv.alloc_caches", &alloc_caches_kv, true);
     struct Entry { const char* name; const char* symbol; void* replacement; };
     const Entry entries[] = {
         {"turboquant-kv.open", "_ZN6strata4poly6Engine4openERKNS0_7OptionsE", herd::raw(&open_turbo)},
-        {"turboquant-kv.alloc_caches", "_ZN6strata4poly6Qwen3512alloc_cachesEv", herd::raw(&alloc_caches)},
         {"turboquant-kv.attn_store", "_ZN6strata4poly6Qwen3510attn_storeERNS1_5BlockEli", herd::raw(&attn_store)},
         {"turboquant-kv.attn", "_ZN6strata4poly6Qwen354attnERNS1_5BlockEili", herd::raw(&attn)},
         {"turboquant-kv.attn_block_pass", "_ZN6strata4poly6Qwen3515attn_block_passERNS1_5BlockEili", herd::raw(&attn_block)},
@@ -2308,7 +2307,7 @@ int register_seams() {
         void** origin = i == 0 ? reinterpret_cast<void**>(&original_open) : &origins[i];
         (void)herd::add_for("turboquant-kv", entries[i].name, target, entries[i].replacement, origin, nullptr);
     }
-    int count = int(std::size(entries));
+    int count = cache_seam + int(std::size(entries));
     if (bfla_cfg().enabled) {
         void* trim = herd::resolve("_ZN6strata4poly6Engine7trim_kvEl");
         if (!trim) {

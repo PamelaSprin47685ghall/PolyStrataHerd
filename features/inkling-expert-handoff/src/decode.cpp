@@ -17,7 +17,7 @@ namespace {
 using namespace strata::poly;
 namespace q = strata::quant;
 constexpr auto owner = "inkling-expert-handoff";
-constexpr int width = 2304, ff = 1152, top = 8;
+constexpr int width = 2304, top = 8;
 decltype(&cpu_experts) original;
 int decode_hits;
 uint64_t decode_multi_hits, decode_shared_uses;
@@ -171,7 +171,8 @@ bool gate_up(int type) {
     switch (static_cast<q::Type>(type)) {
         case q::Type::IQ1_S: case q::Type::IQ1_M:
         case q::Type::IQ2_XXS: case q::Type::IQ2_XS: case q::Type::IQ2_S:
-        case q::Type::Q2_0: case q::Type::IQ4_NL: return true;
+        case q::Type::Q2_0: case q::Type::IQ4_NL: case q::Type::Q2_K:
+        case q::Type::IQ3_XXS: case q::Type::IQ3_S: case q::Type::IQ4_XS: return true;
         default: return false;
     }
 }
@@ -179,21 +180,22 @@ bool gate_up(int type) {
 // A batch groups the same weight tuple across its independent token rows.
 // Hidden rows stay indexed by use: never sum in weight-group order.
 constexpr int batch_rows = 8, batch_uses = batch_rows * top;
-constexpr size_t act_bytes = (width / QK_K) * sizeof(block_q8_K);
-constexpr size_t hidden_bytes = (ff / QK8_0) * sizeof(block_q8_0);
-struct BatchScratch {
-    alignas(64) uint8_t act[batch_rows][act_bytes], up[batch_rows][act_bytes];
-    alignas(64) float hidden[batch_uses][ff];
-    alignas(64) uint8_t quant[batch_uses][hidden_bytes];
+template<int K> constexpr size_t quant_bytes = std::max((K / QK_K) * sizeof(block_q8_K),
+                                                          (K / QK8_0) * sizeof(block_q8_0));
+template<int K, int H> struct BatchScratch {
+    alignas(64) uint8_t act[batch_rows][quant_bytes<K>], up[batch_rows][quant_bytes<K>];
+    alignas(64) float hidden[batch_uses][H];
+    alignas(64) uint8_t quant[batch_uses][quant_bytes<H>];
     Q2Input q2[batch_uses];
     IQ4Input iq4[batch_uses];
 };
 
+template<int width, int ff>
 void decode_batch(Workers& workers, const CpuExpert* e, int n, int nr, const Rows& g, const Rows& u,
                   const Rows& d, q::DotRowsFn gg, q::DotRowsFn uu, bool q2d, bool iq4d,
                   const float* x, float limit, float* out, const std::function<void()>* meanwhile,
                   const uint8_t* late, const std::function<void(int)>* wait, float beta, float lb) {
-    static thread_local BatchScratch scratch;
+    static thread_local BatchScratch<width, ff> scratch;
     auto& s = scratch;
     const bool own_up = g.dot->act != u.dot->act;
     for (int row = 0; row < nr; ++row) {
@@ -218,7 +220,7 @@ void decode_batch(Workers& workers, const CpuExpert* e, int n, int nr, const Row
         if (k == group_count) ++group_count;
         auto& p = groups[k];
         p.uses[p.count++] = j;
-        if (late && late[j]) p.delayed = j;
+        if (late && late[j] && p.delayed < 0) p.delayed = j;
     }
     for (int row = 0; row < nr; ++row) begin[row + 1] += begin[row];
     std::array<int, batch_uses> order;
@@ -326,21 +328,27 @@ void decode_batch(Workers& workers, const CpuExpert* e, int n, int nr, const Row
     }
 }
 
-void decode(Workers& workers, const CpuExpert* e, int n, int nr, int gt, int ut, int dt, int k, int h,
+template<int width, int ff>
+void decode_geometry(Workers& workers, const CpuExpert* e, int n, int nr, int gt, int ut, int dt, int k, int h,
             const float* x, float limit, bool gelu, float* out, const std::function<void()>* meanwhile,
             const uint8_t* late, const std::function<void(int)>* wait, float beta, float lb) {
-    if (nr < 1 || nr > batch_rows || n < 1 || n > nr * top || k != width || h != ff || gelu ||
-        !gate_up(gt) || !gate_up(ut) || (dt != int(q::Type::Q2_0) && dt != int(q::Type::IQ4_NL)))
+    const auto format = static_cast<q::Type>(dt);
+    const bool down_supported = width == 2304 ? format == q::Type::Q2_0 || format == q::Type::IQ4_NL :
+        format == q::Type::Q2_K || format == q::Type::IQ2_S || format == q::Type::IQ3_XXS ||
+        format == q::Type::IQ3_S || format == q::Type::IQ4_XS;
+    if (!down_supported || !gate_up(gt) || !gate_up(ut))
         return original(workers, e, n, nr, gt, ut, dt, k, h, x, limit, gelu, out, meanwhile, late, wait, beta, lb);
     for (int i = 0; i < n; ++i)
         if (e[i].tmac_gate || e[i].tmac_up || e[i].tmac_down)
             return original(workers, e, n, nr, gt, ut, dt, k, h, x, limit, gelu, out, meanwhile, late, wait, beta, lb);
     const Rows g = rows(gt, k), u = gt == ut ? g : rows(ut, k), d = rows(dt, h);
-    if (!g.quant || !u.quant || !d.quant || !d.qbytes)
+    if (!g.quant || !u.quant || !d.quant || !g.stride || !u.stride || !d.stride ||
+        !g.qbytes || !u.qbytes || !d.qbytes || g.qbytes > quant_bytes<width> ||
+        u.qbytes > quant_bytes<width> || d.qbytes > quant_bytes<ff>)
         return original(workers, e, n, nr, gt, ut, dt, k, h, x, limit, gelu, out, meanwhile, late, wait, beta, lb);
     // Keep an explicit ISA cap, and replace only the accumulation orders
     // these kernels match: AVX2 Q2_0 and AVX-512 IQ4_NL.
-    const bool vnni = q::isa_ok(q::Isa::Avx512) && q::caps().avx2;
+    const bool vnni = q::isa_ok(q::Isa::Avx512) && q::caps().avx512_vnni && q::caps().avx2;
     const auto q2 = [vnni](int type, const Rows& r) {
         return vnni && type == int(q::Type::Q2_0) && r.dot->isa == q::Isa::Avx2;
     };
@@ -351,17 +359,17 @@ void decode(Workers& workers, const CpuExpert* e, int n, int nr, int gt, int ut,
     const bool iq4g = iq4(gt, g), iq4u = iq4(ut, u), iq4d = iq4(dt, d);
     if (nr > 1 || meanwhile || late) {
         const auto arith = q::default_arith();
-        decode_batch(workers, e, n, nr, g, u, d, q::dot_rows_kernel(static_cast<q::Type>(gt), arith),
+        decode_batch<width, ff>(workers, e, n, nr, g, u, d, q::dot_rows_kernel(static_cast<q::Type>(gt), arith),
                      q::dot_rows_kernel(static_cast<q::Type>(ut), arith), q2d, iq4d, x, limit, out,
                      meanwhile, late, wait, beta, lb);
         std::atomic_ref(decode_hits).fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    alignas(64) std::array<uint8_t, (width / QK_K) * sizeof(block_q8_K)> aq, uq;
+    alignas(64) std::array<uint8_t, quant_bytes<width>> aq, uq;
     const bool own_up = g.dot->act != u.dot->act;
     const auto* ua = own_up ? uq.data() : aq.data();
     alignas(64) std::array<float, top * ff> hidden;
-    alignas(64) std::array<uint8_t, top * (ff / 32) * sizeof(block_q8_0)> hq;
+    alignas(64) std::array<uint8_t, top * quant_bytes<ff>> hq;
     std::array<Q2Input, top> down_input;
     Q2Input input;
     std::array<IQ4Input, top> down_iq4;
@@ -442,6 +450,16 @@ void decode(Workers& workers, const CpuExpert* e, int n, int nr, int gt, int ut,
     std::atomic_ref(decode_hits).fetch_add(1, std::memory_order_relaxed);
 }
 
+void decode(Workers& workers, const CpuExpert* e, int n, int nr, int gt, int ut, int dt, int k, int h,
+            const float* x, float limit, bool gelu, float* out, const std::function<void()>* meanwhile,
+            const uint8_t* late, const std::function<void(int)>* wait, float beta, float lb) {
+    const auto product = k == 2304 && h == 1152 ? &decode_geometry<2304, 1152> :
+                         k == 2048 && h == 512 ? &decode_geometry<2048, 512> : nullptr;
+    if (!product || nr < 1 || nr > batch_rows || n < 1 || n > nr * top || gelu)
+        return original(workers, e, n, nr, gt, ut, dt, k, h, x, limit, gelu, out, meanwhile, late, wait, beta, lb);
+    product(workers, e, n, nr, gt, ut, dt, k, h, x, limit, gelu, out, meanwhile, late, wait, beta, lb);
+}
+
 [[gnu::destructor]] void report_batch() {
     if (decode_multi_hits)
         std::fprintf(stderr, "[herd] %s: batch calls=%llu shared expert uses=%llu\n", owner,
@@ -457,4 +475,11 @@ void register_decode() {
     (void)herd::add_for(owner, "inkling-expert-handoff.decode", target, herd::raw(&decode),
                         reinterpret_cast<void**>(&original), &decode_hits);
 }
+
+#if defined(HERD_EXPERT_DECODE_TEST)
+decltype(&cpu_experts) decode_for_test() {
+    original = &cpu_experts;
+    return &decode;
+}
+#endif
 }

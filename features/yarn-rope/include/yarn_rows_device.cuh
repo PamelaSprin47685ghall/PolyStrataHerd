@@ -56,10 +56,11 @@ __device__ __forceinline__ float rotate_component(const float* xr, const float* 
     return i < half ? x0 * c - x1 * s : x0 * s + x1 * c;
 }
 
-// Also instantiated by the standalone SAW test, without linking the YaRN feature.
+template<bool Axes>
 [[maybe_unused]] static __global__ void batched_rope(const float* __restrict__ x, int x_stride, const float* __restrict__ w,
                                     float* __restrict__ y, int dim, int heads, int n_rot, float theta_scale,
-                                    float eps, const long long* __restrict__ turns, strata::poly::RopeYarn yarn) {
+                                    float eps, const long long* __restrict__ turns, strata::poly::RopeYarn yarn,
+                                    const int* __restrict__ axes = nullptr, int sections = 1) {
     __shared__ float part[8];
     const size_t head = size_t(blockIdx.z) * heads + blockIdx.x;
     const float* xr = x + head * x_stride;
@@ -71,9 +72,17 @@ __device__ __forceinline__ float rotate_component(const float* xr, const float* 
     __syncthreads();
     const float scale = rms_scale(part, int(blockDim.x) / 32, dim, eps);
     __syncthreads();
-    const float own = float(turns ? turns[size_t(blockIdx.z) * 2] : static_cast<long long>(blockIdx.z));
-    for (int i = threadIdx.x; i < dim; i += blockDim.x)
-        yr[i] = rotate_component(xr, w, i, n_rot, theta_scale, own, scale, yarn);
+    const float own = Axes ? 0.f : float(turns ? turns[size_t(blockIdx.z) * 2] : static_cast<long long>(blockIdx.z));
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        float turn = own;
+        if constexpr (Axes) {
+            if (i < n_rot) {
+                const int pair = i % (n_rot / 2);
+                turn = float(axes[size_t(blockIdx.z) * 3 + (pair % sections) % 3]);
+            }
+        }
+        yr[i] = rotate_component(xr, w, i, n_rot, theta_scale, turn, scale, yarn);
+    }
 }
 
 } // namespace herd::yarn::detail

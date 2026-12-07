@@ -26,6 +26,7 @@ bool attend_compressed(const Attention&, const void* keys, const void* values, i
 // Decode the requested interval into absolute-position FP32 rows.
 bool decode_fp32(const void* keys, const void* values, float* output_k, float* output_v,
                  int heads, int first, int count, int layout, void* stream) noexcept;
+void store_q4k(const float* input,void* output,int width,int64_t pos,int rows,const long long* at,void* stream);
 void scatter_saw(const void* keys, const uint16_t* key_scales, const void* values,
                  const uint16_t* value_scales, void* out_keys, void* out_values,
                  int width, int64_t pos, int rows, const long long* at, void* stream);

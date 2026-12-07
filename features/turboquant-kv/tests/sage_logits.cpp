@@ -9,6 +9,8 @@
 // This synchronous diagnostic requires graphs disabled, as this driver does.
 #include <engine.hpp>
 
+extern const bool herd_yarn_no_session = true;
+
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>

@@ -60,7 +60,9 @@ inline bool partial_trim(bool all_cached, bool pool_off, bool plentiful) {
 }
 inline std::vector<Span> resident_pages(const std::vector<Span>& hot,
                                         const std::vector<Span>& cold, std::size_t page) {
-    std::vector<Span> blocked, out;
+    std::vector<Span> blocked, eligible, out;
+    blocked.reserve(cold.size());
+    eligible.reserve(hot.size());
     for (const auto& s : cold) {
         if (s.end <= s.begin) continue;
         const auto begin = s.begin - s.begin % page;
@@ -68,21 +70,37 @@ inline std::vector<Span> resident_pages(const std::vector<Span>& hot,
         if (rem && s.end > UINTPTR_MAX - (page - rem)) return {};
         blocked.push_back({begin, s.end + (rem ? page - rem : 0)});
     }
-    std::sort(blocked.begin(), blocked.end(), [](const Span& a, const Span& b) { return a.begin < b.begin; });
     for (const auto& s : hot) {
         if (s.end <= s.begin) continue;
         const auto rem = s.begin % page;
         if (rem && s.begin > UINTPTR_MAX - (page - rem)) continue;
-        auto at = s.begin + (rem ? page - rem : 0);
+        const auto begin = s.begin + (rem ? page - rem : 0);
         const auto end = s.end - s.end % page;
-        for (const auto& b : blocked) {
-            if (b.end <= at) continue;
-            if (b.begin >= end) break;
+        if (begin < end) eligible.push_back({begin, end});
+    }
+    const auto merge = [](std::vector<Span>& spans) {
+        std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) { return a.begin < b.begin; });
+        std::size_t kept = 0;
+        for (const auto s : spans) {
+            if (kept && s.begin <= spans[kept - 1].end)
+                spans[kept - 1].end = std::max(spans[kept - 1].end, s.end);
+            else spans[kept++] = s;
+        }
+        spans.resize(kept);
+    };
+    merge(blocked);
+    merge(eligible);
+    std::size_t i = 0;
+    for (const auto s : eligible) {
+        auto at = s.begin;
+        while (i < blocked.size() && blocked[i].begin < s.end) {
+            const auto b = blocked[i];
             if (b.begin > at) out.push_back({at, b.begin});
             at = std::max(at, b.end);
-            if (at >= end) break;
+            if (at >= s.end) break;
+            ++i;
         }
-        if (at < end) out.push_back({at, end});
+        if (at < s.end) out.push_back({at, s.end});
     }
     return out;
 }

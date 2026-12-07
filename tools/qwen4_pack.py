@@ -18,9 +18,9 @@ without modifying either the original GGUF shards or third_party/upstream:
                             * BF16 blk.1.ple_key/ple_value, F16 blk.1.ple_conv1d, F32 norms
                             * native placeholder rows for tensors served from trunk-native.gguf
   - native_experts.txt    40-layer (blk.0..39) v3 expert offset table referencing
-                          source-shard1.gguf (symlink to original shard 1, zero-copy 12.2 GB)
-  - source-shard1.gguf    Symlink to original shard 1
-  - source-shard2-ple.gguf Symlink to original shard 2 (zero-copy 11.52 GB PLE table)
+                          source-shardN.gguf (absolute tensor offsets; no weight copy)
+  - source-shardN.gguf   Symlinks to the original source shards
+  - source-shard2-ple.gguf Symlink to the shard containing the PLE table
   - conversions.json      Audit trail of all split / converted tensors and max abs error
   - pack_manifest.json    Reproducibility manifest (source files, sizes, trunk/MTP split)
 """
@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import pathlib
 import re
 import struct
@@ -357,6 +356,8 @@ def discover_shards(shard1: pathlib.Path) -> list[pathlib.Path]:
     if not m:
         return [shard1]
     total = int(m.group(2))
+    if int(m.group(1)) != 1 or total < 1:
+        raise ValueError(f"{shard1.name}: expected the first shard of a nonempty GGUF set")
     paths = [
         shard1.with_name(shard1.name[: m.start()] + f"-{i:05d}-of-{total:05d}.gguf")
         for i in range(1, total + 1)
@@ -365,6 +366,41 @@ def discover_shards(shard1: pathlib.Path) -> list[pathlib.Path]:
     if missing:
         raise FileNotFoundError("missing model shards: " + ", ".join(missing))
     return paths
+
+
+def validate_shards(files: list[G.GGUFFile]) -> None:
+    """Check split identity and tensor layouts without scanning the weight payloads."""
+    count = len(files)
+    total = sum(len(g.tensors) for g in files)
+    names = set()
+    for i, g in enumerate(files):
+        path = g.path
+        meta = g.metadata
+        split = (meta.get("split.no"), meta.get("split.count"), meta.get("split.tensors.count"))
+        if count > 1 or split != (None, None, None):
+            if split[:2] != (i, count) or (split[2] != total and (count > 1 or split[2] is not None)):
+                raise ValueError(f"{path.name}: inconsistent GGUF split metadata {split}; expected {(i, count, total)}")
+        for key in ("general.architecture", "general.name"):
+            if key in meta and meta[key] != files[0].metadata.get(key):
+                raise ValueError(f"{path.name}: mismatched shard {key}")
+        limit = path.stat().st_size - g.data_start
+        end = 0
+        for t in sorted(g.tensors, key=lambda t: t.offset):
+            if t.name in names:
+                raise ValueError(f"{path.name}: duplicate tensor {t.name}")
+            names.add(t.name)
+            if not t.shape or 0 in t.shape:
+                raise ValueError(f"{path.name}: invalid shape for {t.name}: {t.shape}")
+            size = row_bytes_for(t.shape[0], t.type_name) * (t.elements // t.shape[0])
+            if t.offset < end or t.offset % g.alignment or t.offset + size > limit:
+                raise ValueError(f"{path.name}: overlapping, misaligned or truncated tensor {t.name}")
+            end = t.offset + size
+
+
+def _source_signature(path: pathlib.Path) -> dict[str, Any]:
+    st = path.stat()
+    return {"path": str(path), "name": path.name, "size": st.st_size, "device": st.st_dev,
+            "inode": st.st_ino, "modified_ns": st.st_mtime_ns, "changed_ns": st.st_ctime_ns}
 
 
 def write_uniform_profile(out_path: pathlib.Path, n_layers: int, n_expert: int) -> None:
@@ -401,25 +437,55 @@ def pack_qwen4(
     gguf_input: pathlib.Path,
     out_dir: pathlib.Path,
     force: bool = False,
+    *,
+    source_sha256: list[str] | None = None,
 ) -> dict[str, Any]:
     shard1 = resolve_shard1(gguf_input)
     shards = discover_shards(shard1)
+    source_sig = [_source_signature(p) for p in shards]
+    if source_sha256 is not None:
+        if len(source_sha256) != len(shards) or any(not re.fullmatch(r"[0-9a-fA-F]{64}", s) for s in source_sha256):
+            raise ValueError("provide one SHA-256 digest per source shard, in shard order")
+        for path, want in zip(shards, source_sha256):
+            with path.open("rb") as stream:
+                got = hashlib.file_digest(stream, "sha256").hexdigest()
+            if got != want.lower():
+                raise ValueError(f"{path.name}: SHA-256 mismatch (got {got})")
     files = [G.GGUFFile(p) for p in shards]
+    validate_shards(files)
     g0 = files[0]
     n_trunk, n_mtp = infer_trunk_layers(g0.metadata)
 
+    ple_name = "per_layer_token_embd.weight"
+    ple = next(((g.path, t) for g in files for t in g.tensors if t.name == ple_name), None)
+    meta = g0.metadata
+    if meta.get("qwen4exp.ple.layers"):
+        width = meta["qwen4exp.embedding_length_per_layer_input"]
+        ends = [offset + vocab for offset, vocab in zip(meta["qwen4exp.ple.head_offsets"],
+                                                         meta["qwen4exp.ple.head_vocab_sizes"], strict=True)]
+        if ple is None or len(ple[1].shape) != 2 or ple[1].shape[0] != width or ple[1].shape[1] < max(ends):
+            raise ValueError(f"{shard1.name}: missing or malformed {ple_name}")
+    expert_links = {path: f"source-shard{i}.gguf" for i, path in enumerate(shards, 1)}
+    link_targets = {name: path for path, name in expert_links.items()}
+    ple_link_name = "source-shard2-ple.gguf" if ple else None
+    if ple:
+        link_targets[ple_link_name] = ple[0]
+
     out_dir.mkdir(parents=True, exist_ok=True)
-    source_sig = [{"name": p.name, "size": p.stat().st_size, "path": str(p)} for p in shards]
     manifest_path = out_dir / "pack_manifest.json"
     if not force and manifest_path.is_file() and (out_dir / "native_experts.txt").is_file():
         try:
             old = json.loads(manifest_path.read_text(encoding="utf-8"))
             if (
-                old.get("schema") == 1
+                old.get("schema") == 2
                 and old.get("source_shards") == source_sig
                 and (out_dir / "trunk-native.gguf").is_file()
                 and (out_dir / "dense.bin").is_file()
                 and (out_dir / "index.txt").is_file()
+                and (out_dir / "profile.bin").is_file()
+                and (out_dir / "conversions.json").is_file()
+                and all((out_dir / name).is_symlink() and (out_dir / name).readlink() == path
+                        for name, path in link_targets.items())
             ):
                 print(f"qwen4_pack: up-to-date pack at {out_dir} (use --force to rebuild)")
                 return old
@@ -430,31 +496,7 @@ def pack_qwen4(
     where: dict[str, tuple[G.GGUFFile, G.TensorInfo, np.memmap, pathlib.Path]] = {}
     for p, g, mm in zip(shards, files, mms):
         for t in g.tensors:
-            sz = t.expected_bytes()
-            if sz is None or g.data_start + t.offset + sz > mm.size:
-                raise ValueError(f"{p.name}: unsupported or truncated tensor {t.name}")
-            if t.name in where:
-                raise ValueError(f"{p.name}: duplicate tensor {t.name}")
             where[t.name] = (g, t, mm, p)
-
-    # Identify PLE shard (if present)
-    ple_shard: pathlib.Path | None = None
-    if "per_layer_token_embd.weight" in where:
-        ple_shard = where["per_layer_token_embd.weight"][3]
-
-    # Symlink original shard1 (and shard2 PLE) into out_dir for zero-copy experts & PLE access
-    shard1_link = out_dir / "source-shard1.gguf"
-    if shard1_link.is_symlink() or shard1_link.exists():
-        shard1_link.unlink()
-    shard1_link.symlink_to(shard1)
-
-    ple_link_name: str | None = None
-    if ple_shard is not None:
-        ple_link = out_dir / "source-shard2-ple.gguf"
-        if ple_link.is_symlink() or ple_link.exists():
-            ple_link.unlink()
-        ple_link.symlink_to(ple_shard)
-        ple_link_name = ple_link.name
 
     # Collect logical trunk tensors (excluding blk.>=n_trunk, experts, and PLE table)
     native_gguf_tensors: list[tuple[str, list[int], int, np.ndarray]] = []
@@ -570,9 +612,8 @@ def pack_qwen4(
     raw_kv = read_raw_gguf_kv(shard1)
     trunk_kv = normalize_trunk_kv(raw_kv, n_trunk)
     trunk_gguf_path = out_dir / "trunk-native.gguf"
-    write_gguf_v3(trunk_gguf_path, trunk_kv, native_gguf_tensors)
 
-    # Build native_experts.txt (v3, trunk layers 0..n_trunk-1 only, referencing source-shard1.gguf)
+    # Build native_experts.txt (v3, trunk layers only; each tensor names its source shard)
     n_expert = int(where["blk.0.ffn_gate_inp.weight"][1].shape[1])
     exp_lines: list[str] = []
     exp_offset = 0
@@ -590,19 +631,17 @@ def pack_qwen4(
             raise ValueError(f"layer {l}: gate and up expert formats disagree")
         blob = per[0] + per[1] + per[2]
         abs_offs = [w[0].data_start + w[1].offset for w in ws]
-        # Reference symlinked source-shard1.gguf in the same directory as trunk-native.gguf
-        shard_cols = [shard1_link.name if w[3] == shard1 else w[3].name for w in ws]
-        if len(set(shard_cols)) != 1:
-            raise ValueError(f"layer {l}: unexpected multi-shard expert split {shard_cols}")
+        shard_cols = [expert_links[w[3]] for w in ws]
+        shard_col = shard_cols[0] if len(set(shard_cols)) == 1 else ",".join(shard_cols)
         exp_lines.append(
             f"{l} {ts[0].type_id} {ts[2].type_id} {exp_offset} {blob} "
-            f"{abs_offs[0]} {abs_offs[1]} {abs_offs[2]} {shard_cols[0]}\n"
+            f"{abs_offs[0]} {abs_offs[1]} {abs_offs[2]} {shard_col}\n"
         )
         exp_offset += blob * n_expert
 
     exp_header = (
         f"# strata native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard] "
-        f"(n_expert {n_expert}, total {exp_offset}; absolute offsets in {shard1_link.name})\n"
+        f"(n_expert {n_expert}, total {exp_offset}; absolute offsets in the named source shard)\n"
     )
 
     # Finalize index.txt dst_off layout
@@ -635,15 +674,23 @@ def pack_qwen4(
         encoding="utf-8",
     )
 
-    # Publish atomically (native_experts.txt last, matching upstream completion-marker contract)
+    if source_sig != [_source_signature(p) for p in shards]:
+        raise ValueError("source shards changed during pack")
+    # Replace the source links before publishing the expert table that references them.
     (out_dir / "native_experts.txt").unlink(missing_ok=True)
+    write_gguf_v3(trunk_gguf_path, trunk_kv, native_gguf_tensors, g0.alignment)
+    for name, path in link_targets.items():
+        link = out_dir / name
+        tmp = link.with_suffix(".gguf.tmp")
+        tmp.unlink(missing_ok=True)
+        tmp.symlink_to(path)
+        tmp.replace(link)
     dense_tmp.replace(out_dir / "dense.bin")
     idx_tmp.replace(out_dir / "index.txt")
     conv_tmp.replace(out_dir / "conversions.json")
 
     exp_tmp = out_dir / "native_experts.txt.tmp"
     exp_tmp.write_text(exp_header + "".join(exp_lines), encoding="utf-8", newline="\n")
-    exp_tmp.replace(out_dir / "native_experts.txt")
 
     # Write a uniform round-robin STRP v1 expert profile covering all (layer, expert) pairs
     # so --spec and --layer-split work out of the box without a separate calibration pass.
@@ -651,7 +698,7 @@ def pack_qwen4(
     write_uniform_profile(prof_path, n_trunk, n_expert)
 
     manifest = {
-        "schema": 1,
+        "schema": 2,
         "tool": "tools/qwen4_pack.py",
         "geometry": "q4_lite",
         "source_shards": source_sig,
@@ -671,13 +718,14 @@ def pack_qwen4(
     man_tmp = out_dir / "pack_manifest.json.tmp"
     man_tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     man_tmp.replace(manifest_path)
+    exp_tmp.replace(out_dir / "native_experts.txt")
 
     print(
         f"qwen4_pack: done -> {out_dir}\n"
         f"  trunk layers: {n_trunk} (excluded {n_mtp} MTP layer, {len(skipped_mtp)} tensors)\n"
         f"  trunk-native.gguf: {len(native_gguf_tensors)} tensors, {trunk_gguf_path.stat().st_size / 2**30:.2f} GiB\n"
         f"  dense.bin: {dense_at / 2**20:.1f} MiB, index.txt: {len(index_rows)} tensors ({served_native} native)\n"
-        f"  native_experts.txt: {n_trunk} layers x {n_expert} experts ({exp_offset / 2**30:.2f} GiB, zero-copy via {shard1_link.name})"
+        f"  native_experts.txt: {n_trunk} layers x {n_expert} experts ({exp_offset / 2**30:.2f} GiB, zero-copy from source shards)"
     )
     return manifest
 
@@ -695,8 +743,10 @@ def main() -> int:
         help="Output pack directory (outside git repo)",
     )
     ap.add_argument("--force", action="store_true", help="Rebuild even if pack_manifest.json matches")
+    ap.add_argument("--source-sha256", action="append", metavar="HEX",
+                    help="Verify trusted SHA-256; repeat once per source shard, in shard order")
     args = ap.parse_args()
-    pack_qwen4(pathlib.Path(args.gguf), pathlib.Path(args.out), force=args.force)
+    pack_qwen4(pathlib.Path(args.gguf), pathlib.Path(args.out), force=args.force, source_sha256=args.source_sha256)
     return 0
 
 

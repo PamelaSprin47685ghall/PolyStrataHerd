@@ -14,7 +14,7 @@ namespace herd::kv {
 // The owner serializes callbacks for each sequence. Pointers are borrowed for
 // the duration of a call; extensions must not retain transient request data.
 inline constexpr std::uint32_t extension_abi_v1 = 1;
-enum class Model : std::uint32_t { qwen35 = 1, inkling2 = 2 };
+enum class Model : std::uint32_t { qwen35 = 1, inkling2 = 2, qwen4 = 3 };
 enum class AttentionPhase : std::uint32_t { prefill = 1, decode = 2 };
 struct Visit {
     Model model;
@@ -65,7 +65,7 @@ struct ExtensionV1 {
 // serializes a sequence, fences discarded writes before rollback, and retires
 // graph executions before changing their epoch or releasing VMM mappings.
 inline constexpr std::uint32_t extension_abi_v2 = 2;
-enum class KvLayout : std::uint32_t { native = 0, turbo3v = 1, turbo4k3v = 2, saw4k4v = 3 };
+enum class KvLayout : std::uint32_t { native = 0, turbo3v = 1, turbo4k3v = 2, saw4k4v = 3, turbo4v = 4, q4kv = 5 };
 struct ImageSpan { Range rows; const float* embeddings; std::uint32_t width; };
 struct TensorShape { std::size_t rows, heads, width, row_stride, head_stride; };
 struct KvRepresentation {

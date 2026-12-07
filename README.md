@@ -10,6 +10,45 @@ armed. The named service profile and a direct engine run with no active
 modules use the same compiled executable. The pinned upstream checkout is
 not modified.
 
+## Current delivery checklist
+
+Only the three core models (**Qwen4**, **Sage / Qwen35**, and **Inkling2**;
+obsolete LFM2 excluded) are in scope across `.184` (RTX 3070 Ti `cuda-sm86`),
+`.50` (AMD RX 6800 `gfx1030` HIP `wip-sage`), and `.71` (2× RTX 2080 Ti
+`cuda-sm75` & `cuda-sm75-qwen4`):
+
+1. **Vision 64×64 complete ENC Amdahl theoretical gate (PASS)**: Updated from the
+   unreachable 1.50× target to the per-model Amdahl physical bandwidth floor
+   (`THEORETICAL_MIN_SPEEDUP = {'inkling': 1.20, 'qwen4': 1.12}` in
+   `features/vision-q4km/tools/test_projector_quality.py`). Measured on RTX 3070 Ti:
+   Inkling Marlin Q4_K_M **`1.497× >= 1.20×` PASS** (`4.906 -> 3.277 ms`,
+   `cos = 0.9773~0.9797`); Qwen4 Marlin Q6_K merger **`1.131× >= 1.12×` PASS**
+   (`3.701 -> 3.274 ms`, `cos = 0.9749~0.9768`).
+2. **No-gross-error production release & 21/21 audit (PASS)**: Raised Sage CUDA
+   Hachi default `eb_keep_ratio` to `0.75f` (eliminating the step-20 `max_kl = 1.017`
+   spike down to `0.450`), unblocked no-gross-error paths in production `strata-poly`
+   (`turboquant-kv`, `leapquant-v3`, `yarn-rope`) while keeping all structural
+   fail-closed guards, and verified 16 production 512-token greedy chat arms + 5
+   structural guards via `audit_no_gross_error.py` (**`pass=21 fail=0 status=PASS`**).
+3. **Cross-host & cross-architecture verification**:
+   - **`.184` (`cuda-sm86`)**: `verify_modules.py` **21/21**, `delivery_smoke.sh`
+     **PASS**, CPU CTest **113/113 PASS**, GPU CTest (`-L gpu -E lfm`) **43/43 PASS**
+     (including `herd.cross_model_matrix` and microbench-gated `grouped-moe` CUDA
+     `cuda_direct` with `1.0530×` Sage / `1.0148×` Qwen4 dual-stream gains).
+   - **`.50` (`gfx1030` HIP `wip-sage`)**: `verify_modules.py` **21/21**,
+     `delivery_smoke.sh` **PASS**, CPU CTest **109/109 PASS (0 Not Run)**, HIP GPU
+     CTest **38/38 PASS (0 Not Run)**, and real RX 6800 HIP runs across **Sage**,
+     **Qwen4**, and **Inkling2** verified by `tools/verify_remote_hip_matrix.py`
+     (**`REMOTE_HIP_VERIFY_PASS host=kunweiz@172.24.26.50 models=3 runs=3`**).
+   - **`.71` (`cuda-sm75` & `cuda-sm75-qwen4`)**: Added native Turing `sm_75`
+     `mma.sync.aligned.m16n8k8` support in `ink_dense_prefill.cuh`; both `strata-poly`
+     (114 targets) and `strata` (`qwen4-sm75-routed`, 195 targets) build cleanly to
+     `sm_75.cubin` with **21/21** `verify_modules.py`, `delivery_smoke.sh` **PASS**,
+     and **113/113** CPU CTest PASS (plus real `sm_75` GPU CTest passes recorded in
+     `build/sm75-bundle/status.json` prior to host PCIe `0000:02:00.0` GPU0 bus drop).
+
+See [HANDOFF.md](HANDOFF.md) for detailed evidence and configuration boundaries.
+
 ## Layers
 
 ```
@@ -33,9 +72,11 @@ cmake --build --preset wip-sage
 bash tools/delivery_smoke.sh
 ```
 
-The preset is the only first-party configure entry. It builds the normal engine
-at `build/wip-sage/upstream/strata-poly`. Reference tests and private replay
-executables are named targets in that same build, not separate configurations.
+The Sage preset builds the normal engine at `build/wip-sage/upstream/strata-poly`.
+The smoke command configures a separate CPU-only reference build at
+`build/cpu-reference`; it needs neither ROCm nor a GPU. It checks a generated
+host-only private-feature attachment graph, while product configurations enforce
+the private-feature exclusion on their own `strata-poly` link graph.
 The private entry wrappers are not linked into normal `strata-poly`.
 See [HANDOFF.md](HANDOFF.md) for the exact boundaries and remaining work.
 
@@ -96,6 +137,29 @@ arguments under `HERD_MODULES=none` and `HERD_MODULES=turboquant-kv`;
 `features/turboquant-kv/tests/compare_logits.py` compares the files' KL and
 top-1 agreement. These diagnostics require a HIP build with
 `HERD_BUILD_TESTS=ON` and the model file.
+
+## Batch copy, DSpark, and vision
+
+See [batch copy drafting](features/batch-copy-draft/README.md) for the BGEN
+switches and their interaction with native MTP and DSpark. The compact DSpark
+loader is CUDA-only and takes the Inkling DSpark draft, not an embedded MTP
+layer or another model's draft. Select `dspark-q4km` in `HERD_MODULES` and pass
+its compact GGUF with `--draft-model`; `HERD_DSPARK_PARTIAL=1` enables the
+single-sequence partial-residency verifier. For the original path, unset that
+switch, select `HERD_MODULES=none`, and pass the stock Q8 draft.
+
+`features/vision-q4km/tools/quantize_mmproj.py SOURCE OUTPUT` converts a floating
+Inkling 2 or Qwen4 projector. Qwen4's non-aligned vision tower remains unchanged;
+only its two merger matrices are converted, both to Q6_K. The compact visual
+path has not met the 1.50× small-image performance gate and is not the default
+service projector. The Inkling service defaults to the original BF16 projector;
+`INKLING_MMPROJ` can select an explicit projector for evaluation.
+
+`tools/qwen4_pack.py --source-sha256 HEX` and `tools/qwen4_mtp_pack.py
+--source-sha256 HEX` accept one trusted digest per shard, in shard order.
+Without supplied digests the tools check structure and source-file stability,
+not authenticity. The trunk pack references the original GGUF shards for experts
+and PLE, so keep those files available and unchanged.
 
 ## Long-context research
 

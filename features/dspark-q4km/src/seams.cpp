@@ -1,6 +1,7 @@
 #include <herd/patch.hpp>
 #include "inkling2.hpp"
 #include "runtime.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,10 @@
 extern "C" void herd_ds_transpose_k(const void*, float*, int, int, int, void*);
 
 extern "C" void herd_ds_markov_input(const float*, const void*, const int32_t*, float*, int, void*);
+
+extern "C" void herd_ds_expand_bf16(const void*, void*, int, int, void*);
+extern "C" void herd_ds_markov_fused(const float*, const void*, const int32_t*, const uint16_t*,
+                                    const float*, const float*, const float*, float*, float*, int, void*);
 
 int herd_dspark_register_partial();
 
@@ -29,6 +34,22 @@ void markov(const float* state, const uint16_t* w1, const int32_t* prev, float* 
     if (rank != 256 || tag > 2) throw std::runtime_error("dspark-q4km: invalid Markov encoding");
     herd_ds_markov_input(state, reinterpret_cast<const void*>(tagged & ~uintptr_t(3)), prev, in, tag == 1 ? 12 : 14, stream);
     ck(cudaGetLastError(), "dspark-q4km Markov input");
+}
+
+void (*original_fused)(const float*, const uint16_t*, const int32_t*, const uint16_t*,
+                       const float*, const float*, const float*, float*, float*, void*, int, void*);
+
+void fused(const float* state, const uint16_t* w1, const int32_t* prev, const uint16_t* wsp,
+           const float* h, const float* f, const float* bias, float* next, float* latent,
+           void* lat_q8, int rank, void* stream) {
+    const auto word = reinterpret_cast<uintptr_t>(w1);
+    const unsigned tag = word & 3;
+    if (!tag) return original_fused(state, w1, prev, wsp, h, f, bias, next, latent, lat_q8, rank, stream);
+    if (rank != 256 || tag > 2) throw std::runtime_error("dspark-q4km: invalid fused Markov input");
+    herd_ds_markov_fused(state, reinterpret_cast<const void*>(word & ~uintptr_t(3)), prev, wsp,
+                         h, f, bias, next, latent, tag == 1 ? 12 : 14, stream);
+    ck(cudaGetLastError(), "dspark-q4km fused Markov");
+    if (lat_q8) kernels::native_quantize_q8_1(latent, lat_q8, rank, 1, stream);
 }
 
 void load(Inkling2* e) {
@@ -109,8 +130,7 @@ void load(Inkling2* e) {
         const uint64_t in = 2 * R + 2 * E;
         const TensorInfo* t = f.find("joint_proj.weight");
         if (!t || (t->type != kTypeBF16 && t->type != 12 && t->type != 14) ||
-            (t->type != kTypeBF16 && (2 * R % 256 || E % 256)) ||
-            (t->type == kTypeBF16 && (reinterpret_cast<uintptr_t>(e->ds_w1_) & 3)))
+            (t->type != kTypeBF16 && (2 * R % 256 || E % 256)))
             throw std::runtime_error(e->opt_.draft_model + ": unsupported joint_proj.weight");
         find("joint_proj.weight", t->type, in, 3 * R);
         f.payload(*t);
@@ -129,7 +149,22 @@ void load(Inkling2* e) {
             ck(cudaMemcpy(d, v.data(), v.size(), cudaMemcpyHostToDevice), "the drafter");
             return Dev{d, t->type, int(n), int(3 * R)};
         };
-        e->ds_wsp_ = up(sp, 2 * R); e->ds_wh_ = up(h, E); e->ds_wf_ = up(c, E);
+        if (t->type == kTypeBF16 || R != 256) {
+            e->ds_wsp_ = up(sp, 2 * R);
+        } else {
+            const int count = 6 * R * R;
+            // Expand only this 768 KiB hot projection; keep the vocabulary
+            // table and the other projections compressed.
+            const Dev packed = up(sp, 2 * R);
+            auto* d = e->dmalloc(size_t(count) * sizeof(uint16_t), "the drafter's Markov projection");
+            herd_ds_expand_bf16(packed.p, d, count, t->type, e->st_);
+            ck(cudaGetLastError(), "dspark-q4km Markov projection");
+            ck(cudaFree(packed.p), "the drafter's packed projection scratch");
+            e->dev_allocs_.erase(std::find(e->dev_allocs_.begin(), e->dev_allocs_.end(), packed.p));
+            e->ds_wsp_ = Dev{d, kTypeBF16, int(2 * R), int(3 * R)};
+        }
+        e->ds_wh_ = up(h, E);
+        e->ds_wf_ = up(c, E);
     }
     {
         const TensorInfo* t = f.find("dspark_hidden_out.weight");
@@ -167,6 +202,8 @@ void load(Inkling2* e) {
     ck(cudaFree(e->ds_wt_), "the drafter's fold scratch");
     e->dev_allocs_.erase(wt);
     e->ds_wt_ = nullptr;
+    if (const char* trace = std::getenv("HERD_DSPARK_TRACE"); trace && std::strcmp(trace, "1") == 0)
+        std::fprintf(stderr, "[herd-dspark] compact=1\n");
     const bool screen_ok = (e->output_.type == 8u || e->output_.type == 12u || e->output_.type == 13u) &&
                            ds_screens(e->n_embd_, e->ds_rank_) && e->every_expert_fits();
     if (screen_ok) {
@@ -191,6 +228,11 @@ int register_seams() {
     if (!target) { std::fprintf(stderr, "[herd] dspark-q4km: missing %s\n", markov_symbol); std::abort(); }
     (void)herd::add_for("dspark-q4km", "dspark-q4km.markov", target, herd::raw(&markov),
                         reinterpret_cast<void**>(&original_markov), nullptr);
+    constexpr const char* fused_symbol = "_ZN6strata4poly15ds_markov_fusedEPKfPKtPKiS4_S2_S2_S2_PfS7_PviS8_";
+    target = herd::resolve(fused_symbol);
+    if (!target) { std::fprintf(stderr, "[herd] dspark-q4km: missing %s\n", fused_symbol); std::abort(); }
+    (void)herd::add_for("dspark-q4km", "dspark-q4km.markov_fused", target, herd::raw(&fused),
+                        reinterpret_cast<void**>(&original_fused), nullptr);
     return herd_dspark_register_partial();
 }
 }

@@ -4,8 +4,9 @@
 # this card the page-table invalidation that follows makes the next answer's first
 # prefill wait 1.5-1.9 s when requests arrive back to back.  Two seams on engine.cpp:
 # trim() marks its own call, drop_pages() skips only the drops made inside that call,
-# and only while every expert is resident and the host has memory to spare.  A run
-# that does not select the module installs nothing and behaves as upstream.
+# while every expert is resident and the host has memory to spare. For static
+# partial residency, trim additionally releases pages owned only by the GPU.
+# When the module is disabled, both calls keep their upstream behavior.
 herd_declare_feature(resident-trim
     OPTION HERD_FEATURE_RESIDENT_TRIM
     DEFAULT OFF

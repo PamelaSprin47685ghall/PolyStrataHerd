@@ -69,4 +69,6 @@ private:
 
 // Common geometry validation for the no-RoPE Hachi path as well.
 Result validate(const Attention& args) noexcept;
+// Exact-score block selection with a conservative softmax mass bound.
+Result attend_bounded(const Index&, const Visit&, const Attention&, cudaStream_t);
 } // namespace herd::bfla_ink

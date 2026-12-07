@@ -5,13 +5,14 @@
 #include "runtime.hpp"
 #include <herd/module.hpp>
 #include <herd/patch.hpp>
+#include <herd_kv/qwen4_cache_binding.hpp>
 #include <leapquant/gdn_leap_gpu.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace {
 using strata::poly::Qwen4;
@@ -24,26 +25,15 @@ Config qwen4_cfg() {
     return cfg;
 }
 
-void rebind(Qwen4* e) {
-    if (!e || !e->state_) return;
+void check_geometry(const Qwen4* e) {
     if (e->s_dim_ != herd::leapquant::kHeadDim) {
         std::fprintf(stderr, "leapquant-v3: Qwen4 requires s_dim=128, got %d\n", e->s_dim_);
         std::abort();
     }
-    const std::size_t past = std::size_t(3) * e->conv_dim_;
-    const std::size_t compact = std::size_t(e->v_heads_) * kPackedHeadFloats;
-    const std::size_t ple = e->has_ple_ && e->runs(e->ple_layer_)
-        ? std::size_t(e->ple_hist_len_) * e->hc_dim_ : 0;
-    float* st = e->state_;
-    for (int il = 0; il < int(e->blocks_.size()); ++il) {
-        auto& b = e->blocks_[il];
-        if (!e->runs(il)) continue;
-        if (b.has_ple) { b.ple_hist = st; st += ple; }
-        if (b.gdn) { b.past = st; st += past; b.s = st; st += compact; }
-    }
 }
 
 std::size_t recurrent(const Qwen4* e) {
+    if (e->n_gdn_) check_geometry(e);
     const std::size_t gdn = std::size_t(e->n_gdn_) *
         (std::size_t(3) * e->conv_dim_ + std::size_t(e->v_heads_) * kPackedHeadFloats);
     const std::size_t ple = e->has_ple_ && e->runs(e->ple_layer_)
@@ -61,7 +51,13 @@ void step(const float* qkv, const float* alpha, const float* beta, const float* 
 }
 
 void gdn(Qwen4* e, Qwen4::Block& b, int n) {
-    rebind(e);
+    if (std::getenv("HERD_SEAM_TRACE")) {
+        static thread_local bool traced = false;
+        if (!traced) {
+            std::fprintf(stderr, "[herd-leapquant] Qwen4 GDN hit rows=%d\n", n);
+            traced = true;
+        }
+    }
     const auto cfg = qwen4_cfg();
     float* proj = e->proj_;
     float* z = e->z_;
@@ -109,8 +105,8 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
             batch.n = conv.n;
             std::copy(conv.first, conv.first + conv.n, batch.first);
             std::copy(conv.rows, conv.rows + conv.n, batch.rows);
-            std::copy(conv.state, conv.state + conv.n, batch.state);
-            std::copy(conv.snap, conv.snap + conv.n, batch.snap);
+            std::copy(delta.state, delta.state + delta.n, batch.state);
+            std::copy(delta.snap, delta.snap + delta.n, batch.snap);
             strata::poly::conv4_silu_seqs(proj, conv, strata::poly::fp(b.conv), e->qkv_, e->conv_dim_, e->st_);
             herd::leapquant::leap_gdn_step_seqs(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
                 strata::poly::fp(b.a), batch, z, strata::poly::fp(b.o_norm), e->gated_,
@@ -151,7 +147,6 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
 }
 
 void save(Qwen4* e, int il, std::int64_t pos, std::uint8_t* dst) {
-    rebind(e);
     const auto& b = e->blocks_[il];
     if (b.has_ple && b.ple_hist) {
         const std::size_t ple_n = std::size_t(e->ple_hist_len_) * e->hc_dim_;
@@ -188,13 +183,6 @@ void save(Qwen4* e, int il, std::int64_t pos, std::uint8_t* dst) {
 std::size_t (*rec_orig)(const Qwen4*) = nullptr;
 void (*gdn_orig)(Qwen4*, Qwen4::Block&, int) = nullptr;
 void (*save_orig)(Qwen4*, int, std::int64_t, std::uint8_t*) = nullptr;
-void (*alloc_orig)(Qwen4*) = nullptr;
-std::atomic<unsigned long long> hits{0};
-
-void alloc(Qwen4* e) {
-    alloc_orig(e);
-    rebind(e);
-}
 } // namespace
 
 namespace herd::leapquant {
@@ -203,7 +191,6 @@ int install_qwen4_seams() {
     struct Entry { const char* symbol; void* replacement; void** origin; };
     const Entry entries[] = {
         {"_ZNK6strata4poly5Qwen416recurrent_floatsEv", reinterpret_cast<void*>(&recurrent), reinterpret_cast<void**>(&rec_orig)},
-        {"_ZN6strata4poly5Qwen412alloc_cachesEv", reinterpret_cast<void*>(&alloc), reinterpret_cast<void**>(&alloc_orig)},
         {"_ZN6strata4poly5Qwen43gdnERNS1_5BlockEi", reinterpret_cast<void*>(&gdn), reinterpret_cast<void**>(&gdn_orig)},
         {"_ZN6strata4poly5Qwen410save_layerEilPh", reinterpret_cast<void*>(&save), reinterpret_cast<void**>(&save_orig)},
     };
@@ -218,9 +205,8 @@ int install_qwen4_seams() {
             std::abort();
         }
     }
-    (void)hits;
     std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 sigmoid GDN compact state active (%zu B/head)\n",
                  herd::leapquant::kPackedHeadBytes);
-    return 4;
+    return int(std::size(entries)) + herd::qwen4_cache::register_allocator("leapquant-v3");
 }
 } // namespace herd::leapquant

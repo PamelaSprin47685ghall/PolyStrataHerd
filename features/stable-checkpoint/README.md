@@ -25,7 +25,7 @@ and `pin_ram()` behave as before. The `used_` guard and the `filed_` branch of
 `release()` are untouched, so a block is never handed to the pool while a
 request still reads it.
 
-`pin_ram()`'s own `new uint8_t[n_]` is in the same translation unit, so it is
+`pin_ram()`'s own `new (std::nothrow) uint8_t[n_]` is in the same translation unit, so it is
 served from the pool too. The three `delete[] heap_` sites (destructor,
 `release()`, `write()`) are the only release points and all of them reach the
 adapter.

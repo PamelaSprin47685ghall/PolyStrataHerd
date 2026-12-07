@@ -85,3 +85,58 @@ foreach(provider IN ITEMS bfla hachi)
 endforeach()
 target_sources(herd-cuda-ink-hachi-test PRIVATE ../../src/hachi_ink.cu "${vmm}")
 target_link_libraries(herd-cuda-ink-hachi-test PRIVATE CUDA::cuda_driver)
+
+if(TARGET herd-cuda-turboquant-diagnostic)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME herd.cuda_turboquant_model_paths COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/../cuda_model_paths.py
+        $<TARGET_FILE:strata-poly> $<TARGET_FILE:herd-cuda-turboquant-diagnostic>)
+    set_tests_properties(herd.cuda_turboquant_model_paths PROPERTIES LABELS gpu RESOURCE_LOCK gpu TIMEOUT 30)
+    add_test(NAME herd.cuda_qwen4_providers COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/../cuda_model_paths.py
+        $<TARGET_FILE:strata-poly> $<TARGET_FILE:herd-cuda-turboquant-diagnostic> --qwen4-providers)
+    set_tests_properties(herd.cuda_qwen4_providers PROPERTIES LABELS gpu RESOURCE_LOCK gpu TIMEOUT 12)
+    if(TARGET herd_feature_yarn-rope)
+        add_test(NAME herd.cuda_yarn_archives COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/../cuda_model_paths.py $<TARGET_FILE:strata-poly>
+            $<TARGET_FILE:herd-cuda-turboquant-diagnostic> --yarn)
+        set_tests_properties(herd.cuda_yarn_archives PROPERTIES LABELS gpu RESOURCE_LOCK gpu TIMEOUT 12)
+    endif()
+endif()
+
+if(HERD_ATTACH_SEAMS AND TARGET strata-poly AND TARGET herd_feature_turboquant-kv
+   AND TARGET herd_feature_leapquant-v3)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    # Reuse the product's exact hookable engine objects, with a test entry point
+    # instead of the service CLI. No second upstream CUDA compilation.
+    foreach(model IN ITEMS qwen35 qwen4)
+        set(_yarn_arg)
+        if(TARGET herd_feature_yarn-rope)
+            set(_yarn_arg yarn)
+        endif()
+        set(target herd-cuda-${model}-state-test)
+        add_executable(${target} ${model}_state_test.cpp $<TARGET_OBJECTS:strata-poly>)
+        target_include_directories(${target} PRIVATE
+            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly ${HERD_UPSTREAM_ENGINE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/features/leapquant-v3/include)
+        target_compile_options(${target} PRIVATE -fno-access-control)
+        target_link_options(${target} PRIVATE LINKER:--wrap=main)
+        target_link_libraries(${target} PRIVATE
+            strata_poly_mmq strata_kernels strata_spec strata_quant CUDA::cublas CUDA::cudart
+            CUDA::cuda_driver Threads::Threads)
+        herd_attach_features(${target})
+        add_test(NAME herd.cuda_${model}_state COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/${model}_state_test.py $<TARGET_FILE:${target}> ${_yarn_arg})
+        set_tests_properties(herd.cuda_${model}_state PROPERTIES LABELS gpu RESOURCE_LOCK gpu TIMEOUT 20)
+    endforeach()
+    add_test(NAME herd.cuda_qwen4_cold_vmm COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/qwen4_state_test.py $<TARGET_FILE:herd-cuda-qwen4-state-test> --cold-vmm)
+    set_tests_properties(herd.cuda_qwen4_cold_vmm PROPERTIES LABELS gpu RESOURCE_LOCK gpu TIMEOUT 15)
+    add_test(NAME herd.cuda_qwen35_cold_vmm COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/qwen35_cold_vmm_test.py
+        $<TARGET_FILE:strata-poly> $<TARGET_FILE:herd-cuda-qwen35-state-test>)
+    set_tests_properties(herd.cuda_qwen35_cold_vmm PROPERTIES LABELS gpu RESOURCE_LOCK gpu TIMEOUT 30)
+    foreach(model IN ITEMS qwen35 qwen4)
+        target_sources(herd-cuda-${model}-state-test PRIVATE turboquant_diagnostic.cpp)
+    endforeach()
+endif()

@@ -21,10 +21,6 @@ if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     if(HERD_BUILD_TESTS)
         add_subdirectory(turboquant-kv/tests/cuda)
     endif()
-    get_property(_herd_cuda_yarn GLOBAL PROPERTY HERD_FEATURE_ENABLED_yarn-rope)
-    if(_herd_cuda_yarn)
-        set_property(GLOBAL APPEND PROPERTY HERD_COLLECTED_HOOK_TUS src/poly/kernels.cu)
-    endif()
     add_subdirectory(probes)
     herd_finalize_features()
     get_property(_herd_unavailable GLOBAL PROPERTY HERD_UNAVAILABLE_FEATURE_NAMES)
@@ -34,8 +30,8 @@ if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     return()
 endif()
 add_subdirectory(turboquant-kv)
-# YaRN rope scaling is independent of the KV layout: it seams the rotation entry points, so it
-# works under HERD_MODULES=none as well.  Unset HERD_YARN_FACTOR installs no seam.
+# YaRN can be selected independently of the KV module. Unset
+# HERD_YARN_FACTOR installs no seam.
 add_subdirectory(yarn-rope)
 # Large host blocks (the 63 MiB conversation checkpoint) are reused instead of munmapped: one such munmap blocks
 # the main thread for 1.7-2.0 s on this GPU.  Only spill.cpp's array allocations are redirected; the rest of the
@@ -51,7 +47,7 @@ add_subdirectory(leapquant-v3)
 add_subdirectory(batch-copy-draft)
 add_subdirectory(grouped-moe)
 add_subdirectory(dspark-q4km)
-herd_declare_unavailable_feature(inkling-expert-handoff "non-CUDA" "requires NVIDIA CUDA")
+add_subdirectory(inkling-expert-handoff)
 herd_declare_unavailable_feature(inkling-q8-kv "non-CUDA" "requires NVIDIA CUDA")
 
 if(STRATA_ENABLE_HIP AND TARGET strata-poly AND TARGET dobby_static)

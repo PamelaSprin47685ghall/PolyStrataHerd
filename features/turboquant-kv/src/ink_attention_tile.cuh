@@ -212,7 +212,7 @@ template<int Layout>
 struct Compressed {
     const void* k;
     const void* v;
-    static constexpr bool rotate_key = Layout >= 2, rotate_value = Layout != 0;
+    static constexpr bool rotate_key = Layout == 2 || Layout == 3, rotate_value = Layout != 0 && Layout != 5;
     __device__ float prepare(const float*, const float (&)[4], float (&)[4], int, int) const { return 0.f; }
     __device__ void load(int key, int heads, int kh, int d, float& x, float& y) const {
         if constexpr (Layout == 0) {

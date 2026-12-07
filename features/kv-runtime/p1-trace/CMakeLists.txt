@@ -33,7 +33,7 @@ if(HERD_FEATURE_KV_P1_TRACE_ENABLED)
     endif()
 endif()
 
-if(HERD_FEATURE_KV_P1_TRACE_ENABLED)
+if(HERD_FEATURE_KV_P1_TRACE_ENABLED AND NOT HERD_CPU_REFERENCE)
     get_target_property(_p1_sources strata-poly SOURCES)
     set(_p1_engine)
     foreach(_source IN LISTS _p1_sources)

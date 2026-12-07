@@ -2,8 +2,7 @@
 #include "policy.hpp"
 
 #include "qwen35.hpp"
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-#include "qwen4.hpp"
+#if !defined(STRATA_GPU_METAL)
 #include "lfm2moe.hpp"
 #endif
 #pragma GCC diagnostic push
@@ -49,12 +48,11 @@ using namespace strata::poly;
 using herd::leapquant::VerifyBatch;
 
 bool generic_decode(const Engine& e) {
-#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
     (void)e;
     return false;
 #else
-    const bool extra =
-        dynamic_cast<const Qwen4*>(&e) || dynamic_cast<const Lfm2Moe*>(&e);
+    const bool extra = dynamic_cast<const Lfm2Moe*>(&e);
     return extra &&
         e.opt_.batch > 0 && e.opt_.batch <= VerifyBatch::kMax && !e.draft_ && !e.block_guess_ &&
         !e.split_ && !e.opt_.kv_resident && !e.opt_.dump && e.opt_.prompt_batch >= e.opt_.batch;
@@ -179,7 +177,7 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
         cover_slot(e, seqs[i], pos + m);
         for (int j = 0; j < m; ++j) {
             rows[r] = {seqs[i], pos + j, nullptr};
-            if (generic && j == 0 && e.rec_n_ > 0)
+            if (generic && offered && j == 0 && e.rec_n_ > 0)
                 rows[r].snap = e.step_snap_ + size_t(seqs[i]) * e.rec_n_;
             feed[r++] = j ? guesses[3 * i + j - 1] : tokens[i];
         }

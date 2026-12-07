@@ -31,6 +31,34 @@ int main() {
     CHECK(bank.on_commit(f.visit,f.a,true,p)==Result::swa_unsupported);
     f.a.head_dim=64; CHECK(bank.on_commit(f.visit,f.a,false,p)==Result::bad_head_dim); f.a.head_dim=128;
     CHECK(bank.on_commit(f.visit,f.a,false,p)==Result::ok);
+    // Graph banks can borrow both live planes; compare against the independently
+    // owned bank while both the exact and projected paths are populated.
+    {
+        Bank borrowed(f.stream,true,true);
+        CHECK(borrowed.on_commit(f.visit,f.a,false,p)==Result::ok);
+        CHECK(borrowed.attend(f.visit,f.a,false)==Result::ok); f.sync();
+        CHECK(std::abs(f.out.first()-oracle(129))<2e-6);
+        auto wrong=f.a; wrong.k=f.v.p;
+        CHECK(borrowed.attend(f.visit,wrong,false)==Result::invalid);
+        CHECK(borrowed.acquire_graph(7)==Result::ok);
+        CHECK(cudaStreamBeginCapture(f.stream,cudaStreamCaptureModeThreadLocal)==cudaSuccess);
+        CHECK(borrowed.attend(f.visit,f.a,false,7)==Result::ok);
+        cudaGraph_t graph{}; cudaGraphExec_t exec{};
+        CHECK(cudaStreamEndCapture(f.stream,&graph)==cudaSuccess);
+        CHECK(cudaGraphInstantiate(&exec,graph,0)==cudaSuccess);
+        CHECK(cudaGraphLaunch(exec,f.stream)==cudaSuccess); f.sync();
+        CHECK(std::abs(f.out.first()-oracle(129))<2e-6);
+        CHECK(cudaGraphExecDestroy(exec)==cudaSuccess && cudaGraphDestroy(graph)==cudaSuccess);
+        CHECK(borrowed.retire_graph(7)==Result::ok);
+    }
+    // Residual-limited sealing retains outlier keys even with no fixed EB
+    // budget, while compacting low-residual coefficients independently.
+    {
+        Bank adaptive(f.stream);
+        CHECK(adaptive.on_commit(f.visit,f.a,false,{1,0,0,1e-6f})==Result::ok);
+        CHECK(adaptive.attend(f.visit,f.a,false)==Result::ok); f.sync();
+        CHECK(std::abs(f.out.first()-f.oracle(false).first)<2e-5);
+    }
     // A published bank must not read native sealed rows, even after eviction.
     CHECK(cudaMemsetAsync(f.k.p,0,129*Fixture::D*sizeof(float),f.stream)==cudaSuccess);
     CHECK(cudaMemsetAsync(f.v.p,0,129*Fixture::D*sizeof(float),f.stream)==cudaSuccess);

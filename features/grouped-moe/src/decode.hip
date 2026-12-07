@@ -82,11 +82,11 @@ __global__ void routed_swiglu_quant(const float* gate_up, float* activation, blo
     device::quantize(v, i, q);
 }
 
-// Qwen35's exact softmax/top-8 route (one wave per token), then compact the
-// selected slots in the same CTA. A CTA owns all rows; no global handshake.
-template<int Threads>
+// One wave per token, then compact the selected slots within the same CTA.
+// Inkling ranks by biased sigmoid while both Qwen routes use softmax.
+template<int Threads, bool Sigmoid = false>
 __global__ void route_and_group(const float* logits, int experts, int rows, int32_t* ids, float* weights,
-                                Groups* groups) {
+                                Groups* groups, const float* bias, float scale) {
     constexpr int top = 8, buckets = 2 * max_assignments;
     __shared__ int picked[max_assignments];
     __shared__ unsigned lengths[buckets + 1], starts[buckets + 1], totals[buckets / lanes];
@@ -103,29 +103,39 @@ __global__ void route_and_group(const float* logits, int experts, int rows, int3
             p[k] = e < experts ? lg[e] : -INFINITY;
             mx = fmaxf(mx, p[k]);
         }
-#pragma unroll
-        for (int step = 16; step > 0; step >>= 1) mx = fmaxf(mx, __shfl_xor(mx, step, lanes));
-        float sum = 0.0f;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            p[k] = lane + k * lanes < experts ? expf(p[k] - mx) : 0.0f;
-            sum += p[k];
-        }
-        const float inv = 1.0f / warp_sum(sum);
         float pick[8];
+        if constexpr (Sigmoid) {
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            p[k] *= inv;
-            pick[k] = lane + k * lanes < experts ? p[k] : -INFINITY;
+            for (int k = 0; k < 4; ++k) {
+                const int expert = lane + k * lanes;
+                p[k] = 1.0f / (1.0f + expf(-p[k]));
+                pick[k] = p[k] + (bias ? bias[expert] : 0.0f);
+            }
+        } else {
+#pragma unroll
+            for (int step = 16; step > 0; step >>= 1) mx = fmaxf(mx, __shfl_xor(mx, step, lanes));
+            float total = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                p[k] = lane + k * lanes < experts ? expf(p[k] - mx) : 0.0f;
+                total += p[k];
+            }
+            const float inv = 1.0f / warp_sum(total);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                p[k] *= inv;
+                pick[k] = lane + k * lanes < experts ? p[k] + 0.0f : -INFINITY;
+            }
         }
-        sum = 0.0f;
+        constexpr int per = Sigmoid ? 4 : 8;
+        float sum = 0.0f;
         float mine = 0.0f;
         int my_id = 0;
         for (int j = 0; j < top; ++j) {
             float best = -INFINITY;
             int at = experts;
 #pragma unroll
-            for (int k = 0; k < 8; ++k)
+            for (int k = 0; k < per; ++k)
                 if (pick[k] > best) { best = pick[k]; at = lane + k * lanes; }
 #pragma unroll
             for (int step = 16; step > 0; step >>= 1) {
@@ -135,7 +145,7 @@ __global__ void route_and_group(const float* logits, int experts, int rows, int3
             }
             float pw = 0.0f;
 #pragma unroll
-            for (int k = 0; k < 8; ++k)
+            for (int k = 0; k < per; ++k)
                 if (lane + k * lanes == at) { pw = p[k]; pick[k] = -INFINITY; }
             pw = __shfl(pw, at % lanes, lanes);
             sum += pw;
@@ -144,7 +154,9 @@ __global__ void route_and_group(const float* logits, int experts, int rows, int3
         if (lane < top) {
             const int slot = wave * top + lane;
             ids[slot] = picked[slot] = my_id;
-            weights[slot] = mine / fmaxf(sum, 6.103515625e-5f);
+            float w = mine / fmaxf(sum, 6.103515625e-5f);
+            if constexpr (Sigmoid) if (scale != 0.0f) w *= scale;
+            weights[slot] = w;
         }
     }
     __syncthreads();
@@ -237,9 +249,18 @@ void route_groups(const float* logits, int experts, int rows, int32_t* ids, floa
                   void* groups, void* stream) {
     const auto s = static_cast<hipStream_t>(stream);
     auto* out = static_cast<Groups*>(groups);
-    if (rows <= 8) route_and_group<256><<<1, 256, 0, s>>>(logits, experts, rows, ids, weights, out);
-    else route_and_group<512><<<1, 512, 0, s>>>(logits, experts, rows, ids, weights, out);
+    if (rows <= 8) route_and_group<256><<<1, 256, 0, s>>>(logits, experts, rows, ids, weights, out, nullptr, 0.f);
+    else route_and_group<512><<<1, 512, 0, s>>>(logits, experts, rows, ids, weights, out, nullptr, 0.f);
     checked("route and group");
+}
+
+void route_sigmoid_groups(const float* logits, const float* bias, float scale, int rows,
+                          int32_t* ids, float* weights, void* groups, void* stream) {
+    const auto s = static_cast<hipStream_t>(stream);
+    auto* out = static_cast<Groups*>(groups);
+    if (rows <= 8) route_and_group<256, true><<<1, 256, 0, s>>>(logits, 128, rows, ids, weights, out, bias, scale);
+    else route_and_group<512, true><<<1, 512, 0, s>>>(logits, 128, rows, ids, weights, out, bias, scale);
+    checked("sigmoid route and group");
 }
 
 } // namespace herd::grouped_moe
