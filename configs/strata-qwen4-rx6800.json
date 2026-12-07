@@ -9,7 +9,7 @@
     "--vram-reserve-mib", "512",
     "--expert-gpu-reserve-mib", "0",
     "--lookup", "3",
-    "--conversation-cache-mib", "auto"
+    "--conversation-cache-mib", "2048"
   ],
   "tokenizer": "/home/kunweiz/PolyStrataHerd/runtime/qwen4-35b-a3b/tokenizer",
   "model_name": "qwen4-35b-a3b",

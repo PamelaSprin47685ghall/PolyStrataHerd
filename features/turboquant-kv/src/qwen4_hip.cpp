@@ -724,10 +724,16 @@ void q4save(Qwen4* e, int64_t first, int64_t n, uint8_t* dst) {
         } else {
             const int64_t lo = first / per, hi = (first + n) / per;
             std::memset(dst, 0, size_t(n) * width);
-            if (hi > lo)
-                ck(cudaMemcpy2D(dst + size_t(lo * per + per - 1 - first) * width, size_t(per) * width,
-                                src + size_t(lo) * width, width, width, size_t(hi - lo),
-                                cudaMemcpyDeviceToHost), "Qwen4 save QSA pool");
+            if (hi > lo) {
+                const size_t count_b = size_t(hi - lo);
+                std::vector<uint8_t> tmp(count_b * width);
+                ck(cudaMemcpy(tmp.data(), src + size_t(lo) * width, count_b * width,
+                              cudaMemcpyDeviceToHost), "Qwen4 save QSA pool");
+                for (size_t b = 0; b < count_b; ++b) {
+                    const size_t row = size_t((lo + int64_t(b)) * per + per - 1 - first);
+                    std::memcpy(dst + row * width, tmp.data() + b * width, width);
+                }
+            }
         }
         dst += size_t(n) * width;
     });
@@ -754,12 +760,17 @@ void q4load(Qwen4* e, const uint8_t* src, int64_t from, int64_t count, int64_t f
             ck(cudaMemcpyAsync(dst + size_t(first) * width, src + size_t(first - from) * width,
                                size_t(n) * width, cudaMemcpyHostToDevice, cs(e->st_)), "Qwen4 load KV plane");
         } else {
-            const int64_t lo = first / per, hi = (first + n) / per;
-            if (hi > lo)
-                ck(cudaMemcpy2DAsync(dst + size_t(lo) * width, width,
-                                     src + size_t(lo * per + per - 1 - from) * width,
-                                     size_t(per) * width, width, size_t(hi - lo),
-                                     cudaMemcpyHostToDevice, cs(e->st_)), "Qwen4 load QSA pool");
+            const int64_t lo = (first + per) / per - 1, hi = (first + n) / per;
+            if (hi > lo) {
+                const size_t count_b = size_t(hi - lo);
+                std::vector<uint8_t> tmp(count_b * width);
+                for (size_t b = 0; b < count_b; ++b) {
+                    const size_t srow = size_t((lo + int64_t(b)) * per + per - 1 - from);
+                    std::memcpy(tmp.data() + b * width, src + srow * width, width);
+                }
+                ck(cudaMemcpy(dst + size_t(lo) * width, tmp.data(), count_b * width,
+                              cudaMemcpyHostToDevice), "Qwen4 load QSA pool");
+            }
         }
         src += size_t(count) * width;
     });
