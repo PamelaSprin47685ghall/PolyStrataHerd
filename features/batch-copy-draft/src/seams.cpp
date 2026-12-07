@@ -314,9 +314,10 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
     PrefillGuard prefill_guard;
 
     if (!between) return run(between);
-    if (!serving || serving->session != self || !herd::batch_copy::text_only(ids.data(), ids.size())) {
-        // Native drafters (e.g. Qwen4 blk.40) and image prompts bypass batch-copy
-        // co-read while still honoring prefill-over-decode preemption.
+    Engine* const co_engine = (serving && serving->session == self) ? serving->engine : configured.engine;
+    if (!co_engine || configured.session != self || !herd::batch_copy::text_only(ids.data(), ids.size())) {
+        // Image prompts bypass batch-copy co-read while still honoring
+        // prefill-over-decode preemption.
         return run(prefill_over_decode_enabled() ? nullptr : between);
     }
     auto* session_bytes = static_cast<std::byte*>(self);
@@ -329,8 +330,8 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
         }
         return run(between);
     }
-    auto& e = *serving->engine;
-    if (e.all_cached() && herd::batch_copy::lean_decode(e)) {
+    auto& e = *co_engine;
+    if (herd::batch_copy::co_read_on_device(e)) {
         // Co-read's layer-major path spills activations to the host between
         // every layer. With all experts resident it has no uploads to amortize.
         // Stay in the ordinary device-resident prompt path, once per sequence;
@@ -345,20 +346,97 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
         auto result = run(prefill_over_decode_enabled() ? nullptr : between);
         if (std::strcmp(result.finish, "cancel") == 0) return result;
         const std::function<bool(int, int)> keep_reading = [&](int, int) { return !stop.load(); };
-        for (const auto& req : requested) {
-            e.hold(req.seq);
-            if (!e.read(req.tokens, req.n, nullptr, 0, &keep_reading)) {
-                e.end_read();
-                result.finish = "cancel";
-                return result;
+        std::vector<const int32_t*> toks(requested.size());
+        std::vector<int> lens(requested.size());
+        for (size_t i = 0; i < requested.size(); ++i) {
+            toks[i] = requested[i].tokens;
+            lens[i] = requested[i].n;
+        }
+        e.hold(home);
+        const bool home_ready = !ids.empty() && e.images_.empty() && e.pos() == std::ssize(ids);
+        const auto plan = herd::batch_copy::plan_co_prefix_with_home(
+            home_ready ? ids.data() : nullptr, home_ready ? int(ids.size()) : 0,
+            toks.data(), lens.data(), requested.size());
+        const auto read_slice = [&](int seq, const int32_t* ptr, int count) {
+            if (count <= 0) return true;
+            e.hold(seq);
+            return e.read(ptr, count, nullptr, 0, &keep_reading);
+        };
+        if (!plan.home_indices.empty()) {
+            std::vector<uint8_t> copied(requested.size(), 0);
+            const size_t base_idx = plan.home_indices[0];
+            e.copy_seq(home, requested[base_idx].seq);
+            copied[base_idx] = 1;
+            int read_pos = int(ids.size());
+            for (size_t s = 0; s < plan.home_tail_splits.size(); ++s) {
+                const int split_end = plan.home_tail_splits[s];
+                if (split_end > read_pos) {
+                    if (!read_slice(requested[base_idx].seq, requested[base_idx].tokens + read_pos, split_end - read_pos)) {
+                        e.end_read();
+                        result.finish = "cancel";
+                        return result;
+                    }
+                    read_pos = split_end;
+                }
+                for (const size_t k : plan.home_copy_targets[s]) {
+                    e.copy_seq(requested[base_idx].seq, requested[k].seq);
+                    copied[k] = 1;
+                }
+            }
+            for (size_t m = 1; m < plan.home_indices.size(); ++m) {
+                const size_t idx = plan.home_indices[m];
+                if (!copied[idx]) e.copy_seq(home, requested[idx].seq);
+                const int off = plan.tail_offset[idx];
+                if (!read_slice(requested[idx].seq, requested[idx].tokens + off, requested[idx].n - off)) {
+                    e.end_read();
+                    result.finish = "cancel";
+                    return result;
+                }
+            }
+        }
+        if (!plan.fresh_indices.empty()) {
+            if (!plan.fresh_plan.base_splits.empty()) {
+                const size_t base_idx = plan.fresh_indices[0];
+                int read_pos = 0;
+                for (size_t s = 0; s < plan.fresh_plan.base_splits.size(); ++s) {
+                    const int split_end = plan.fresh_plan.base_splits[s];
+                    if (split_end > read_pos) {
+                        if (!read_slice(requested[base_idx].seq, requested[base_idx].tokens + read_pos, split_end - read_pos)) {
+                            e.end_read();
+                            result.finish = "cancel";
+                            return result;
+                        }
+                        read_pos = split_end;
+                    }
+                    for (const size_t local_k : plan.fresh_plan.copy_targets[s]) {
+                        e.copy_seq(requested[base_idx].seq, requested[plan.fresh_indices[local_k]].seq);
+                    }
+                }
+                for (size_t m = 1; m < plan.fresh_indices.size(); ++m) {
+                    const size_t idx = plan.fresh_indices[m];
+                    const int off = plan.tail_offset[idx];
+                    if (!read_slice(requested[idx].seq, requested[idx].tokens + off, requested[idx].n - off)) {
+                        e.end_read();
+                        result.finish = "cancel";
+                        return result;
+                    }
+                }
+            } else {
+                for (const size_t idx : plan.fresh_indices) {
+                    if (!read_slice(requested[idx].seq, requested[idx].tokens, requested[idx].n)) {
+                        e.end_read();
+                        result.finish = "cancel";
+                        return result;
+                    }
+                }
             }
         }
         e.end_read();
         put(session_bytes, co_done_offset, true);
-        if (serving->trace)
-            std::fprintf(stderr, "[herd-batch-copy] prefills=%zu resident=%d/%d cpu=%lld\n",
+        if ((serving && serving->trace) || trace_enabled())
+            std::fprintf(stderr, "[herd-batch-copy] prefills=%zu resident=%d/%d cpu=%lld home=%zu\n",
                          requested.size() + 1, e.cached_experts(), e.total_experts(),
-                         static_cast<long long>(e.stats_.cpu_experts));
+                         static_cast<long long>(e.stats_.cpu_experts), plan.home_indices.size());
         return result;
     }
     bool complete = false;

@@ -313,7 +313,7 @@ void seal_cohort(const SealSlot* slots, size_t count, int dim, int kv_heads,
                  turbo3::KvCodec codec, const Config& cfg, void* stream, int heads,
                  float scale, SealRetire retire, void* context,
                  float* scratch = nullptr, size_t scratch_floats = 0,
-                 SealProjectionStreams* projection = nullptr);
+                 SealProjectionStreams* projection = nullptr, bool use_vmm = true);
 
 // Single-slot entry used by VMM quality and lifetime tests.
 size_t seal_slot(SealInput* inputs, size_t count, int dim, int kv_heads, int64_t end,

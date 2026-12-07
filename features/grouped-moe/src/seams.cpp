@@ -181,7 +181,7 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
         return original_moe(e, layer, index, rows, defer_active, prev_il, prev_pass, defer_cur);
 #endif
 #if defined(STRATA_USE_HIP)
-    const bool native_scalar = rows == 1 && dynamic_cast<Inkling2*>(e);
+    const bool native_scalar = rows == 1;
 #else
     const bool native_scalar = rows == 1;
 #endif

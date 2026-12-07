@@ -117,7 +117,14 @@ elseif(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         target_sources(herd-hachi-attention-test PRIVATE tests/multislot_test.cpp)
         add_test(NAME herd.tq_multislot COMMAND herd-hachi-attention-test --check-multislot)
         add_test(NAME herd.hachi_pair COMMAND herd-hachi-attention-test --pair-check)
+        add_executable(herd-hachi-cohort-novmm-test tests/hachi_cohort_novmm_test.cpp src/hachi_attention.hip
+            src/attention_overhaul.hip src/turbo3.hip src/turbo4.hip src/saw4.hip src/vmm_kv_plane.hip)
+        target_include_directories(herd-hachi-cohort-novmm-test PRIVATE include tests
+            ${CMAKE_SOURCE_DIR}/features/kv-runtime/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly)
+        target_link_libraries(herd-hachi-cohort-novmm-test PRIVATE hip::host)
+        add_test(NAME herd.hachi_cohort_novmm COMMAND herd-hachi-cohort-novmm-test)
         set_tests_properties(
+            herd.hachi_cohort_novmm
             herd.hachi_pair herd.tq_multislot herd.turbo3_codec herd.turbo4_codec herd.saw4_codec herd.bfla_prefill
             herd.hachi_attention herd.vmm_kv_plane herd.turbo3_attention herd.turbo3_overhaul
             PROPERTIES LABELS gpu RESOURCE_LOCK gpu)

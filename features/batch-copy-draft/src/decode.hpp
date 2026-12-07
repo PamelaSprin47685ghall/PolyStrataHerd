@@ -8,6 +8,7 @@ namespace strata::poly { class Engine; }
 namespace herd::batch_copy {
 
 bool generic_decode(const strata::poly::Engine& e);
+bool co_read_on_device(const strata::poly::Engine& e);
 bool lean_decode(const strata::poly::Engine& e);
 bool multi_decode(const strata::poly::Engine& e);
 int cohort_capacity(const strata::poly::Engine& e);

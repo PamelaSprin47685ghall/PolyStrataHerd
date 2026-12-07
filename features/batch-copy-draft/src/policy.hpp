@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace herd::batch_copy {
 
@@ -160,6 +161,146 @@ inline void schedule_cohort_drafts(int* available, const long long* produced,
         allocate_drafts(available, progress, slots, 3, 3, assigned);
     else
         allocate_drafts(paced, progress, slots, bucket, 3, assigned);
+}
+
+struct CoPrefixPlan {
+    std::vector<int> base_splits;
+    std::vector<std::vector<std::size_t>> copy_targets;
+    std::vector<int> tail_offset;
+};
+
+inline CoPrefixPlan plan_co_prefix(const int32_t* const* tokens,
+                                   const int* lengths,
+                                   std::size_t count,
+                                   int min_prefix = 64) {
+    CoPrefixPlan plan;
+    if (count == 0) return plan;
+    plan.tail_offset.assign(count, 0);
+    if (!tokens || !lengths || lengths[0] <= 0) return plan;
+
+    const int base_len = lengths[0];
+    plan.tail_offset[0] = base_len;
+
+    if (min_prefix < 1 || !tokens[0]) {
+        plan.base_splits.push_back(base_len);
+        plan.copy_targets.resize(1);
+        return plan;
+    }
+
+    struct Match {
+        int split;
+        std::size_t idx;
+    };
+    std::vector<Match> matches;
+    matches.reserve(count - 1);
+    for (std::size_t k = 1; k < count; ++k) {
+        if (!tokens[k] || lengths[k] <= 0) continue;
+        const int limit = std::min(base_len, lengths[k]);
+        int lcp = 0;
+        while (lcp < limit && tokens[0][lcp] == tokens[k][lcp]) ++lcp;
+        if (lcp >= min_prefix) {
+            plan.tail_offset[k] = lcp;
+            matches.push_back({lcp, k});
+        }
+    }
+
+    for (const auto& m : matches) {
+        if (std::find(plan.base_splits.begin(), plan.base_splits.end(), m.split) == plan.base_splits.end()) {
+            plan.base_splits.push_back(m.split);
+        }
+    }
+    std::sort(plan.base_splits.begin(), plan.base_splits.end());
+    if (plan.base_splits.empty() || plan.base_splits.back() != base_len) {
+        plan.base_splits.push_back(base_len);
+    }
+    plan.copy_targets.resize(plan.base_splits.size());
+    for (const auto& m : matches) {
+        const auto it = std::lower_bound(plan.base_splits.begin(), plan.base_splits.end(), m.split);
+        const std::size_t slot = static_cast<std::size_t>(it - plan.base_splits.begin());
+        plan.copy_targets[slot].push_back(m.idx);
+    }
+    return plan;
+}
+
+struct CoPrefixWithHomePlan {
+    std::vector<std::size_t> home_indices;
+    std::vector<int> home_tail_splits;
+    std::vector<std::vector<std::size_t>> home_copy_targets;
+    std::vector<std::size_t> fresh_indices;
+    CoPrefixPlan fresh_plan;
+    std::vector<int> tail_offset;
+};
+
+inline CoPrefixWithHomePlan plan_co_prefix_with_home(
+    const int32_t* home_tokens, int home_len,
+    const int32_t* const* req_tokens, const int* req_lengths,
+    std::size_t count, int min_prefix = 64) {
+    CoPrefixWithHomePlan plan;
+    if (count == 0) return plan;
+    plan.tail_offset.assign(count, 0);
+
+    const bool home_eligible = home_tokens != nullptr && home_len >= min_prefix &&
+                               min_prefix >= 1 && req_tokens != nullptr && req_lengths != nullptr;
+    for (std::size_t k = 0; k < count; ++k) {
+        if (home_eligible && req_tokens[k] != nullptr && req_lengths[k] >= home_len &&
+            std::equal(home_tokens, home_tokens + home_len, req_tokens[k])) {
+            plan.home_indices.push_back(k);
+            plan.tail_offset[k] = home_len;
+        } else {
+            plan.fresh_indices.push_back(k);
+        }
+    }
+
+    if (!plan.home_indices.empty()) {
+        // Prefer the first member strictly longer than home_len as the expansion base.
+        auto first_longer = std::find_if(plan.home_indices.begin(), plan.home_indices.end(),
+            [&](std::size_t idx) { return req_lengths[idx] > home_len; });
+        if (first_longer != plan.home_indices.end() && first_longer != plan.home_indices.begin()) {
+            std::rotate(plan.home_indices.begin(), first_longer, first_longer + 1);
+        }
+        const std::size_t base_idx = plan.home_indices[0];
+        if (req_lengths[base_idx] > home_len) {
+            std::vector<const int32_t*> sub_tokens(plan.home_indices.size());
+            std::vector<int> sub_lengths(plan.home_indices.size());
+            for (std::size_t m = 0; m < plan.home_indices.size(); ++m) {
+                const std::size_t idx = plan.home_indices[m];
+                sub_tokens[m] = req_tokens[idx] + home_len;
+                sub_lengths[m] = req_lengths[idx] - home_len;
+            }
+            const CoPrefixPlan sub = plan_co_prefix(sub_tokens.data(), sub_lengths.data(),
+                                                    plan.home_indices.size(), min_prefix);
+            plan.tail_offset[base_idx] = req_lengths[base_idx];
+            plan.home_tail_splits.reserve(sub.base_splits.size());
+            plan.home_copy_targets.resize(sub.base_splits.size());
+            for (std::size_t s = 0; s < sub.base_splits.size(); ++s) {
+                plan.home_tail_splits.push_back(home_len + sub.base_splits[s]);
+                plan.home_copy_targets[s].reserve(sub.copy_targets[s].size());
+                for (const std::size_t local_k : sub.copy_targets[s]) {
+                    plan.home_copy_targets[s].push_back(plan.home_indices[local_k]);
+                }
+            }
+            for (std::size_t m = 1; m < plan.home_indices.size(); ++m) {
+                plan.tail_offset[plan.home_indices[m]] = home_len + sub.tail_offset[m];
+            }
+        }
+    }
+
+    if (!plan.fresh_indices.empty() && req_tokens != nullptr && req_lengths != nullptr) {
+        std::vector<const int32_t*> f_tokens(plan.fresh_indices.size());
+        std::vector<int> f_lengths(plan.fresh_indices.size());
+        for (std::size_t i = 0; i < plan.fresh_indices.size(); ++i) {
+            const std::size_t idx = plan.fresh_indices[i];
+            f_tokens[i] = req_tokens[idx];
+            f_lengths[i] = req_lengths[idx];
+        }
+        plan.fresh_plan = plan_co_prefix(f_tokens.data(), f_lengths.data(),
+                                         plan.fresh_indices.size(), min_prefix);
+        for (std::size_t i = 0; i < plan.fresh_indices.size(); ++i) {
+            plan.tail_offset[plan.fresh_indices[i]] = plan.fresh_plan.tail_offset[i];
+        }
+    }
+
+    return plan;
 }
 
 }  // namespace herd::batch_copy

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -102,7 +103,7 @@ struct ObsBuf {
 struct Q4SlotState {
     std::vector<herd::bfla::LayerIndex> bfla_layers;
     herd::bfla::PromptFrontier prompt;
-    std::vector<herd::hachi::LayerState> hachi_layers;
+    std::vector<std::shared_ptr<herd::hachi::LayerState>> hachi_layers;
     std::vector<ObsBuf> obs;
     std::vector<const void*> layer_keys;
 };
@@ -110,6 +111,21 @@ struct Q4SlotState {
 std::unordered_map<SlotKey, Q4SlotState*, SlotHash>& slot_table() {
     static auto* table = new std::unordered_map<SlotKey, Q4SlotState*, SlotHash>();
     return *table;
+}
+
+std::unordered_map<const Engine*, herd::hachi::SealProjectionStreams*>& proj_table() {
+    static auto* table = new std::unordered_map<const Engine*, herd::hachi::SealProjectionStreams*>();
+    return *table;
+}
+
+herd::hachi::SealProjectionStreams* proj_begin(const Engine* e) {
+    SpinGuard guard(g_lock);
+    auto& table = proj_table();
+    auto it = table.find(e);
+    if (it != table.end()) return it->second;
+    auto* p = new herd::hachi::SealProjectionStreams();
+    table.emplace(e, p);
+    return p;
 }
 
 Q4SlotState& slot_begin(const Qwen4* e, int slot) {
@@ -149,6 +165,7 @@ void reset_slot_state(Q4SlotState& st) {
 
 void release_engine(const Engine* e) {
     std::vector<Q4SlotState*> dead;
+    herd::hachi::SealProjectionStreams* dead_proj = nullptr;
     {
         SpinGuard guard(g_lock);
         auto& table = slot_table();
@@ -160,7 +177,13 @@ void release_engine(const Engine* e) {
                 ++it;
             }
         }
+        auto& pt = proj_table();
+        if (auto pit = pt.find(e); pit != pt.end()) {
+            dead_proj = pit->second;
+            pt.erase(pit);
+        }
     }
+    delete dead_proj;
     for (auto* st : dead) {
         for (auto& ob : st->obs) {
             if (ob.d_obs_q) (void)cudaFree(ob.d_obs_q);
@@ -386,7 +409,7 @@ void sync_layer_key(Q4SlotState& st, size_t il, const void* k_ptr) {
 void record_hachi_obs(Q4SlotState& st, size_t il, const float* q, int heads, int dim,
                       int64_t pos, int n, void* stream) {
     if (n <= 0 || !q || il >= st.obs.size()) return;
-    if (st.hachi_layers[il].sealed) return;
+    if (st.hachi_layers[il] && st.hachi_layers[il]->sealed) return;
     const int obs_n = std::min(n, 16);
     const size_t hq = size_t(heads) * size_t(dim);
     const size_t cells = size_t(obs_n) * hq;
@@ -468,44 +491,119 @@ bool try_bfla_prefill(Qwen4* e, Q4SlotState& st, Cache c, int il, int64_t pos, i
     return true;
 }
 
-bool try_hachi_decode(Qwen4* e, Q4SlotState& st, Cache c, int seq, int il, int64_t pos, int n,
-                      const long long* at, int room, float* q, float* out) {
+void seal_qwen4_slots(Qwen4* e, const int* seqs, const int64_t* ends, int n_seqs) {
     const auto& cfg = hachi_cfg();
-    const size_t idx_l = size_t(il);
-    auto& bank = st.hachi_layers[idx_l];
-    auto& ob = st.obs[idx_l];
-    if (bank.sealed && pos < bank.seal_end) bank.reset();
-    const int64_t seal_end = pos + n;
+    if (!g_cfg.hachi || !cfg.enabled || e->recording_ || n_seqs <= 0) return;
     const herd::hachi::RoPEParams rope =
         (e->n_rot_ > 0 && e->n_rot_ <= e->head_dim_ && (e->n_rot_ % 2 == 0) &&
          e->theta_scale_ > 0.0f && e->theta_scale_ < 1.0f)
             ? herd::hachi::RoPEParams{e->n_rot_, e->theta_scale_}
             : herd::hachi::RoPEParams{};
 
-    auto* v = reinterpret_cast<const uint8_t*>(c.v);
-    if (!bank.sealed && seal_end >= cfg.min_seal_keys) {
-        const bool use_cached = ob.count > 0 && ob.end_pos == pos;
-        const float* obs_q = use_cached ? ob.d_obs_q : nullptr;
-        const int obs_n = use_cached ? ob.count : 0;
-        const int obs_start = use_cached ? int(ob.start_pos) : -1;
-        if (herd::hachi::seal_layer(bank, c.k, c.ks, v, c.vs, e->head_dim_, e->n_kv_,
-                                    seal_end, codec(), cfg, e->st_, obs_q, obs_n, e->n_head_,
-                                    e->attn_scale_, rope, obs_start)) {
+    struct Candidate {
+        size_t layer;
+        std::shared_ptr<herd::hachi::LayerState> state;
+    };
+    struct SlotJob {
+        Q4SlotState* st;
+        int seq;
+        int64_t seal_end;
+        std::vector<Candidate> candidates;
+        std::vector<herd::hachi::SealInput> inputs;
+    };
+    std::vector<SlotJob> work;
+    work.reserve(size_t(n_seqs));
+    for (int s = 0; s < n_seqs; ++s) {
+        const int seq = seqs[s];
+        const int64_t seal_end = ends[s];
+        if (seal_end < cfg.min_seal_keys) continue;
+        const bool has_images = seq == e->bound() ? !e->images_.empty() : !e->seqs_[size_t(seq)].images.empty();
+        if (has_images) continue;
+        auto& st = slot_begin(e, seq);
+        SlotJob job{&st, seq, seal_end, {}, {}};
+        for (size_t il = 0; il < e->blocks_.size(); ++il) {
+            const auto& b = e->blocks_[il];
+            if (!e->runs(int(il)) || b.gdn) continue;
+            const auto c = q4cache(e, b, seq);
+            sync_layer_key(st, il, c.k);
+            auto& bank = st.hachi_layers[il];
+            if (bank && bank->sealed && seal_end < bank->seal_end) bank.reset();
+            if (bank && bank->sealed) continue;
+            if (!c.k || !c.v) continue;
+            auto next = std::make_shared<herd::hachi::LayerState>();
+            const auto& ob = st.obs[il];
+            const bool use_cached = ob.count > 0 && ob.d_obs_q && ob.end_pos <= seal_end;
+            const float* obs_q = use_cached ? ob.d_obs_q : nullptr;
+            const int obs_n = use_cached ? ob.count : 0;
+            const int obs_start = use_cached ? int(ob.start_pos) : -1;
+            job.inputs.push_back({next.get(), c.k, c.ks, reinterpret_cast<const uint8_t*>(c.v), c.vs,
+                                  rope, obs_q, obs_n, obs_start});
+            job.candidates.push_back({il, std::move(next)});
+        }
+        if (!job.inputs.empty()) work.push_back(std::move(job));
+    }
+    if (work.empty()) return;
+
+    std::vector<herd::hachi::SealSlot> slots;
+    slots.reserve(work.size());
+    for (auto& job : work) slots.push_back({job.inputs.data(), job.inputs.size(), job.seal_end});
+
+    auto retire = [&](size_t i, size_t) {
+        auto& job = work[i];
+        for (size_t j = 0; j < job.candidates.size(); ++j) {
+            if (!job.inputs[j].succeeded) continue;
+            const size_t il = job.candidates[j].layer;
+            job.st->hachi_layers[il] = std::move(job.candidates[j].state);
             if (trace_on()) {
                 static thread_local unsigned seals = 0;
-                if (seals++ < 16)
+                if (seals++ < 16) {
+                    const auto& bank = *job.st->hachi_layers[il];
                     std::fprintf(stderr,
-                        "[herd-hachi] HIP Qwen4 sealed slot=%d layer=%d pos=%lld rK=%d rV=%d eb=%d/%d obs=%d\n",
-                        seq, il, static_cast<long long>(seal_end), bank.scb_rank_k, bank.scb_rank_v,
-                        bank.eb_kept, bank.mid_len, obs_n);
+                        "[herd-hachi] HIP Qwen4 sealed slot=%d layer=%zu pos=%lld rK=%d rV=%d eb=%d/%d obs=%d\n",
+                        job.seq, il, static_cast<long long>(job.seal_end), bank.scb_rank_k, bank.scb_rank_v,
+                        bank.eb_kept, bank.mid_len, job.inputs[j].obs_count);
+                }
             }
         }
+    };
+    herd::hachi::seal_cohort(slots.data(), slots.size(), e->head_dim_, e->n_kv_, codec(), cfg, e->st_,
+                             e->n_head_, e->attn_scale_,
+                             [](void* ctx, size_t i, size_t bytes) {
+                                 (*static_cast<decltype(retire)*>(ctx))(i, bytes);
+                             },
+                             &retire, e->score_, e->score_floats_, proj_begin(e), /*use_vmm=*/false);
+    for (auto& job : work) {
+        for (size_t j = 0; j < job.candidates.size(); ++j) {
+            if (!job.inputs[j].succeeded) continue;
+            auto& ob = job.st->obs[job.candidates[j].layer];
+            if (ob.d_obs_q) {
+                (void)cudaFree(ob.d_obs_q);
+                ob.d_obs_q = nullptr;
+                ob.cap_floats = 0;
+            }
+            ob.clear_meta();
+        }
     }
-    if (!bank.sealed) return false;
+}
+
+bool try_hachi_decode(Qwen4* e, Q4SlotState& st, Cache c, int seq, int il, int64_t pos, int n,
+                      const long long* at, int room, float* q, float* out) {
+    const auto& cfg = hachi_cfg();
+    const size_t idx_l = size_t(il);
+    auto& bank = st.hachi_layers[idx_l];
+    if (bank && bank->sealed && pos < bank->seal_end) bank.reset();
+    if (!bank && pos >= cfg.min_seal_keys) seal_qwen4_slots(e, &seq, &pos, 1);
+    if (!bank || !bank->sealed) return false;
+    const herd::hachi::RoPEParams rope =
+        (e->n_rot_ > 0 && e->n_rot_ <= e->head_dim_ && (e->n_rot_ % 2 == 0) &&
+         e->theta_scale_ > 0.0f && e->theta_scale_ < 1.0f)
+            ? herd::hachi::RoPEParams{e->n_rot_, e->theta_scale_}
+            : herd::hachi::RoPEParams{};
+    auto* v = reinterpret_cast<const uint8_t*>(c.v);
     const int hq = e->n_head_ * e->head_dim_;
     if (is_saw4()) herd::saw4::rotate_query_h128(q, hq, n, e->st_);
     else if (is_turbo4()) herd::turbo4::rotate_query(q, hq, n, e->st_);
-    if (!herd::hachi::decode_layer(bank, q, c.k, c.ks, v, c.vs, out, e->head_dim_,
+    if (!herd::hachi::decode_layer(*bank, q, c.k, c.ks, v, c.vs, out, e->head_dim_,
                                    e->n_head_, e->n_kv_, pos, n, false, e->attn_scale_,
                                    at, at ? room : 0, codec(), e->st_, rope))
         return false;
@@ -579,6 +677,23 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
 }
 
 void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
+    if (g_cfg.hachi && !e->recording_ && n > 0) {
+        std::vector<int> seal_seqs;
+        std::vector<int64_t> seal_ends;
+        const int64_t min_keys = hachi_cfg().min_seal_keys;
+        for (int i = 0; i < n; ++i) {
+            const auto& r = e->rows_of_[i];
+            if (r.pos < min_keys) continue;
+            if (std::find(seal_seqs.begin(), seal_seqs.end(), r.seq) != seal_seqs.end()) continue;
+            if (auto* st = slot_find(e, r.seq); st && size_t(il) < st->hachi_layers.size() &&
+                st->hachi_layers[size_t(il)] && st->hachi_layers[size_t(il)]->sealed &&
+                r.pos >= st->hachi_layers[size_t(il)]->seal_end)
+                continue;
+            seal_seqs.push_back(r.seq);
+            seal_ends.push_back(r.pos);
+        }
+        if (!seal_seqs.empty()) seal_qwen4_slots(e, seal_seqs.data(), seal_ends.data(), int(seal_seqs.size()));
+    }
     const auto* at = e->at_;
     const int dim = e->head_dim_, width = dim * e->n_kv_;
     e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
@@ -791,7 +906,7 @@ void q4keep(Engine* base, int n) {
             st->prompt.reset();
             for (auto& idx : st->bfla_layers) idx.invalidate_from(int(new_pos));
             for (auto& bank : st->hachi_layers)
-                if (bank.sealed && new_pos < bank.seal_end) bank.reset();
+                if (bank && bank->sealed && new_pos < bank->seal_end) bank.reset();
             for (auto& ob : st->obs)
                 if (ob.end_pos > new_pos) ob.clear_meta();
         }
@@ -875,10 +990,40 @@ void on_reset(Engine* base) {
     if (auto* st = slot_find(e, e->bound())) reset_slot_state(*st);
 }
 
-void on_copy_seq(Engine* base, int, int to) {
+void on_copy_seq(Engine* base, int from, int to) {
     auto* e = dynamic_cast<Qwen4*>(base);
-    if (!e) return;
-    if (auto* st = slot_find(e, to)) reset_slot_state(*st);
+    if (!e || from == to) return;
+    const int64_t from_pos = from == base->bound_ ? base->pos_ : base->seqs_[size_t(from)].pos;
+    auto* src = slot_find(e, from);
+    auto& dst = slot_begin(e, to);
+    dst.prompt.reset();
+    for (auto& idx : dst.bfla_layers) idx.reset();
+    bool copied_obs = false;
+    for (size_t il = 0; il < e->blocks_.size(); ++il) {
+        const auto& b = e->blocks_[il];
+        dst.layer_keys[il] = (!b.gdn && e->runs(int(il))) ? q4cache(e, b, to).k : nullptr;
+        if (src && il < src->hachi_layers.size() && src->hachi_layers[il] &&
+            src->hachi_layers[il]->sealed && src->hachi_layers[il]->seal_end <= from_pos) {
+            dst.hachi_layers[il] = src->hachi_layers[il];
+            dst.obs[il].clear_meta();
+        } else {
+            dst.hachi_layers[il].reset();
+            if (src && il < src->obs.size() && src->obs[il].count > 0 &&
+                src->obs[il].d_obs_q && src->obs[il].end_pos <= from_pos) {
+                const size_t cells = size_t(src->obs[il].count) * size_t(e->n_head_) * size_t(e->head_dim_);
+                float* d_out = dst.obs[il].ensure(cells);
+                ck(cudaMemcpyAsync(d_out, src->obs[il].d_obs_q, cells * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, cs(e->st_)), "Qwen4 copy Hachi obs_q");
+                dst.obs[il].count = src->obs[il].count;
+                dst.obs[il].start_pos = src->obs[il].start_pos;
+                dst.obs[il].end_pos = src->obs[il].end_pos;
+                copied_obs = true;
+            } else {
+                dst.obs[il].clear_meta();
+            }
+        }
+    }
+    if (copied_obs) ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 copy Hachi obs_q sync");
 }
 
 void on_trim_kv(Engine* base, int64_t end) {

@@ -145,18 +145,19 @@ void resident_drop(const std::uint8_t* p, std::size_t n) {
 void resident_trim(void* self) {
     auto* e = static_cast<Engine*>(self);
     const bool plentiful = memory_is_plentiful() && cgroup_has_room();
-    const bool all = e->all_cached(), unpooled = !e->pool_;
-    const bool partial = herd::resident_trim::partial_trim(all, unpooled, plentiful) &&
-                         e->cached_experts() > 0 && e->n_swap_ == 0 && e->mirror_of_.empty() && !e->split_;
+    const bool unpooled = herd::resident_trim::effective_unpooled(e->pool_ != nullptr, e->opt_.ram_experts_mib);
+    const auto mode = herd::resident_trim::decide_trim(
+        e->cached_experts(), e->total_experts(), unpooled, plentiful,
+        e->n_swap_ > 0, !e->mirror_of_.empty(), e->split_);
     {
-        Scope scope(should_keep(all, unpooled, plentiful));
+        Scope scope(mode == herd::resident_trim::TrimMode::kKeep);
         reinterpret_cast<void (*)(void*)>(g_trim)(self);
     }
     const char* trace = std::getenv("HERD_RESIDENT_TRIM_TRACE");
     const bool report = trace && std::strcmp(trace, "1") == 0;
-    if (!partial) {
+    if (mode != herd::resident_trim::TrimMode::kPartial) {
         if (report) std::fprintf(stderr, "[herd-resident-trim] %s resident=%d/%d\n",
-                                 should_keep(all, unpooled, plentiful) ? "keep" : "native",
+                                 mode == herd::resident_trim::TrimMode::kKeep ? "keep" : "native",
                                  e->cached_experts(), e->total_experts());
         return;
     }

@@ -59,10 +59,14 @@ bool generic_decode(const Engine& e) {
 #endif
 }
 
+bool co_read_on_device(const Engine& e) {
+    return e.all_cached() && !e.split_ && !e.opt_.kv_resident && !e.opt_.dump &&
+        e.opt_.batch > 0 && e.opt_.prompt_batch >= e.opt_.batch;
+}
+
 bool lean_decode(const Engine& e) {
     if (generic_decode(e)) return true;
-    return e.opt_.batch > 0 && e.opt_.batch <= VerifyBatch::kMax && !e.draft_ && !e.block_guess_ &&
-        !e.split_ && !e.opt_.kv_resident && !e.opt_.dump && e.opt_.prompt_batch >= e.opt_.batch &&
+    return co_read_on_device(e) && !e.draft_ && !e.block_guess_ &&
         dynamic_cast<const Qwen35*>(&e) &&
         leapquant::batch_verifier_live && leapquant::batch_verifier_live();
 }

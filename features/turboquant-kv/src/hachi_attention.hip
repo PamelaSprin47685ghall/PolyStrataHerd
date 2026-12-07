@@ -4712,8 +4712,8 @@ bool seal_layer(LayerState& st, const int8_t* k_codes, const uint16_t* k_scales,
 void seal_cohort(const SealSlot* slots, size_t count, int dim, int kv_heads,
                  turbo3::KvCodec codec, const Config& cfg, void* stream, int heads,
                  float scale, SealRetire retire, void* context, float* scratch, size_t scratch_floats,
-                 SealProjectionStreams* projection) {
-    seal_group(slots, count, true, dim, kv_heads, codec, cfg, stream, heads, scale, retire, context,
+                 SealProjectionStreams* projection, bool use_vmm) {
+    seal_group(slots, count, use_vmm, dim, kv_heads, codec, cfg, stream, heads, scale, retire, context,
                scratch, scratch_floats, projection);
 }
 
