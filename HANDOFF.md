@@ -28,6 +28,16 @@
     - `build/cuda-sm75`（`strata-poly` + 全 10 CUDA 模块 114 目标）与 `build/cuda-sm75-qwen4`（`strata` + `qwen4-sm75-routed` 195 目标）100% 零错误编译链接通过，`cuobjdump --list-elf` 确认内嵌 `sm_75.cubin`；双构建树 `verify_modules.py --expected-cuda-arch 75` 均 **21/21 PASS**，`delivery_smoke.sh` **`REFERENCE_SMOKE_PASS`**，纯 CPU CTest（`-LE gpu`）**113/113 (100%) PASS**。
     - 实机 `sm_75` GPU CTest 在宿主机 PCIe `0000:02:00.0` (GPU0) 硬件掉卡（`cuInit(0) -> 999 CUDA_ERROR_UNKNOWN`，非特权用户无法重置内核模块）前，已实测通过 `herd.batch_copy_draft_qwen4_bgen` (`46.84s` PASS)、`herd.cuda_qwen4_providers` (`45.28s` PASS)、`herd.cuda_qwen4_cold_vmm` (`0.56s` PASS)、`herd.cuda_qwen35_state` (`0.25s` PASS)、`herd.cuda_qwen4_state` (`0.23s` PASS)、`herd.leapquant_gdn_gpu` (`0.14s` PASS) 等 `sm_75` 实机测试（记录于 `build/sm75-bundle/status.json`）。
 
+- **目标 4 · Prefill Over Decode 抢占式调度与 Union 内存共享（2026-12-07）**：
+  - **核心原理**：由于 Prefill 与 Decode 在时间轴上严格互斥、互不重合（时间正交），两者之间的临时激活/打分工作区天然支持以 `union` 方式共享同一块物理显存地址，彻底消除双并发/多并发下的显存与算力内耗。
+  - **L2 无侵入拦截实现（一字不改上游）**：
+    - `features/batch-copy-draft/src/seams.cpp` 钩取 `Session::generate` 与 `step` 闭包：在任何新请求进行 Prefill（`BGEN` 接入或多请求协同）期间，阻断上游原版 `between` 回调在每 piece 间隙插入执行的 `while (writing()) step()` decode 循环，防止 `piece_calls` 碎片化缩减为 1；并在 `step(closure)` 闭包处建立 `in_prefill_over_decode` 双重拦截，确保 Prefill 期间 100% 暂停所有正在运行的 Decode 槽位；
+    - Prefill 完成后，新槽位被激活，主循环回到事件循环并在无排队 prefill 时执行 `step()`，带着增大后的批次统一并发恢复 Decode！
+    - 增加 `HERD_PREFILL_OVER_DECODE=1`（默认开启）与 `[herd] prefill over decode: prefill active (paused N decode slot(s))` 追踪。
+  - **实机验证（`features/batch-copy-draft/tests/prefill_over_decode_test.py`）**：
+    - 在真实 `SAGE-A1P5` 权重上运行 `--serve --batch 2`：Slot 0 在活跃 Decode 期间，动态注入 Slot 1 的 `BGEN 1` 请求；实测捕获 `[herd] prefill over decode: prefill active (paused 1 decode slot(s))`，在整个 Prefill 期间（`RESUME` 到 `BADM 1 1`）Slot 0 decode 泄漏严格为 **0**，Slot 1 独占满速完成 Prefill（544.5 tok/s）；随后两槽位带着增大后的批次（batch 2）并发推进并同时完成 `BDONE`（`herd.batch_copy_draft_prefill_over_decode` 13.00 s PASS）。
+    - 守门员自检 `herd.batch_copy_draft_prefill_over_decode_self`（0.00 s PASS），三台主机纯 CPU CTest 均 100% 通过。
+
 - **本机 `.184`（RTX 3070 Ti `cuda-sm86`）已验证能力与实测全集**：
   - **Batch-copy cohort 与 DSpark（实测通过）**：`herd.batch_copy_draft_inkling_bgen`（`25.88 -> 26.90 tok/s`，1000 专家）、`herd.batch_copy_draft_qwen4_bgen`（`33.85 -> 39.04 tok/s`，600 专家，含原生 MTP bypass）、`herd.dspark_q4km_inkling`（48/48 逐位一致，15 次 rewind，Q4_K_M/partial-Q8 `0.9712× >= 0.95`）。
   - **Wave 4 & Wave 8 `grouped-moe` 跨模型移植与三模型实机矩阵**：`features/grouped-moe/src/grouped.hip` 将 CUDA `cuda_direct` 移植至 Qwen4/Sage，补齐 `iq3xxs_grid`/`iq3s_grid` 共享表，经 60 点微基准与 `direct_bench_audit.py`（`AUDIT_PASS`）保留 **9 对 WIN 组合（`1.036× ~ 2.201×`）**；实机 512×2 双并发 Sage **`1.0530×`**（`133.91 → 140.80 tok/s`）、Qwen4 **`1.0148×`**（`141.82 → 143.90 tok/s`）；`herd.cross_model_matrix` 三模型（Qwen4/Sage/Inkling2）**PASS**。

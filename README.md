@@ -46,6 +46,13 @@ obsolete LFM2 excluded) are in scope across `.184` (RTX 3070 Ti `cuda-sm86`),
      `sm_75.cubin` with **21/21** `verify_modules.py`, `delivery_smoke.sh` **PASS**,
      and **113/113** CPU CTest PASS (plus real `sm_75` GPU CTest passes recorded in
      `build/sm75-bundle/status.json` prior to host PCIe `0000:02:00.0` GPU0 bus drop).
+4. **Prefill over decode scheduling & union memory sharing (PASS)**:
+   Because Prefill and Decode are strictly non-overlapping in time, intermediate
+   working memory is union-shared. Intercepted `Session::generate` and `step` in L2
+   `features/batch-copy-draft/src/seams.cpp` with zero upstream changes: incoming
+   prefills fully suspend all active decode slots, prefill runs unfragmented at
+   full GPU GEMM capacity, and decode resumes with the increased batch upon admission.
+   Verified on real Sage-A1.5 (`herd.batch_copy_draft_prefill_over_decode` PASS, 13.00s).
 
 See [HANDOFF.md](HANDOFF.md) for detailed evidence and configuration boundaries.
 

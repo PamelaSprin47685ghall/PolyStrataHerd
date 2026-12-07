@@ -108,6 +108,18 @@ bool trace_enabled() {
     return v && std::strcmp(v, "1") == 0;
 }
 
+bool prefill_over_decode_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("HERD_PREFILL_OVER_DECODE");
+        if (!v || !*v) return true; // default ON
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 &&
+               std::strcmp(v, "false") != 0 && std::strcmp(v, "none") != 0;
+    }();
+    return enabled;
+}
+
+thread_local bool in_prefill_over_decode = false;
+
 struct SlotDraft {
     std::optional<herd::batch_copy::History> history;
     Clock::time_point since;
@@ -174,6 +186,38 @@ struct Slot {
             n >= max_new() || std::ssize(held()) + 2 > run.engine->max_context() ? "length" : nullptr;
         if (reason) finish(b, reason);
         return !reason;
+    }
+};
+
+std::span<std::byte> contiguous_slots(const void* vec, int n);
+
+// Prefill and Decode are strictly non-overlapping in time under prefill-over-decode.
+// This allows memory union sharing across prefill working scratch and decode buffers.
+struct PrefillGuard {
+    const bool active;
+    int paused_slots = 0;
+    PrefillGuard() : active(prefill_over_decode_enabled()) {
+        if (!active) return;
+        in_prefill_over_decode = true;
+        if (serving && serving->slot_vector && serving->engine) {
+            const int n = serving->engine->sequences() - 1;
+            auto slots = contiguous_slots(serving->slot_vector, n);
+            for (int b = 0; b < n; ++b) {
+                Slot sl{slots.data() + size_t(b) * sizeof(SlotLayout)};
+                if (sl.active()) ++paused_slots;
+            }
+        }
+        if (std::getenv("HERD_SEAM_TRACE")) {
+            std::fprintf(stderr, "[herd] prefill over decode: prefill active (paused %d decode slot(s))\n",
+                         paused_slots);
+        }
+    }
+    ~PrefillGuard() {
+        if (!active) return;
+        in_prefill_over_decode = false;
+        if (std::getenv("HERD_SEAM_TRACE")) {
+            std::fprintf(stderr, "[herd] prefill over decode: prefill complete, resuming decode\n");
+        }
     }
 };
 
@@ -267,10 +311,20 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
     // mutates pending reads or sequence state.
     if (!herd::batch_copy::text_only(ids.data(), ids.size()))
         throw std::runtime_error("batch-copy-draft: SVE1 image prompts are incompatible with batch copy");
+
+    PrefillGuard prefill_guard;
+
     if (!between) return run(between);
     auto* session_bytes = static_cast<std::byte*>(self);
     const auto& co = *reinterpret_cast<const std::vector<Engine::CoRead>*>(session_bytes + co_read_offset);
-    if (co.empty()) return run(between);
+    if (co.empty()) {
+        if (prefill_over_decode_enabled()) {
+            // Prefill over decode: do not pass between to original_generate,
+            // so prefill runs at full engine capacity without interleaved decode steps.
+            return run(nullptr);
+        }
+        return run(between);
+    }
     auto& e = *serving->engine;
     if (e.all_cached() && herd::batch_copy::lean_decode(e)) {
         // Co-read's layer-major path spills activations to the host between
@@ -284,7 +338,7 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
         struct Restore { Engine& e; int slot; ~Restore() { e.hold(slot); } } restore{e, home};
         const int64_t calls = (int64_t(ids.size()) + e.max_rows() - 1) / e.max_rows();
         put(session_bytes, pieces_offset, int(calls));
-        auto result = run(between);
+        auto result = run(prefill_over_decode_enabled() ? nullptr : between);
         if (std::strcmp(result.finish, "cancel") == 0) return result;
         const std::function<bool(int, int)> keep_reading = [&](int, int) { return !stop.load(); };
         for (const auto& req : requested) {
@@ -309,6 +363,10 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
     // piece discard an earlier success.
     Between tracked = [&](int64_t at) {
         complete |= get<bool>(self, co_done_offset);
+        if (prefill_over_decode_enabled()) {
+            // Prefill over decode: do not invoke (*between)(at), preventing decode step interleaving
+            return true;
+        }
         return (*between)(at);
     };
     // A qualified cohort fits the native max_read guard. Do not fragment the
@@ -468,6 +526,10 @@ int prepare(Slot sl, SlotDraft& sd, const Serving& run, long long remaining) {
 }
 
 bool step(const void* closure) {
+    if (in_prefill_over_decode) {
+        // Prefill over decode fail-safe: suspend all decode steps during prefill.
+        return true;
+    }
     if (!serving) return original_step(closure);
     auto& run = *serving;
     auto& e = *run.engine;
