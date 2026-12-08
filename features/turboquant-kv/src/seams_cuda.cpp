@@ -5,7 +5,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
+#include <cublas_v2.h>
 #include <herd/module.hpp>
 #include <herd/patch.hpp>
 #include <herd_kv/kv_extension.hpp>
@@ -18,6 +20,7 @@
 #include <map>
 #include <new>
 #include <set>
+#include <unordered_map>
 #include <ink_kv_attention.hpp>
 #include <inkling2.hpp>
 #include <kv_storage_layout.hpp>
@@ -153,12 +156,13 @@ struct State {
     Buffer spans, work, query;
     uint64_t graph_epoch=1, bank_frontier=0, image_generation=0;
     bool graph_live=false, running=false, resealing=false, borrow_values=false, borrow_keys=false;
-    std::map<const void*,ColdPlane> planes;
+    std::unordered_map<const void*,ColdPlane> planes;
     void restore(void* stream) { for (auto& [_,p]:planes) p.restore(stream); }
+    std::unordered_map<unsigned,qb::PromptFrontier> prompts;
     std::map<std::pair<unsigned,unsigned>,Slot> slots;
 };
-std::map<void*,State>& states() {
-    static std::map<void*,State> engines;
+std::unordered_map<void*,State>& states() {
+    static std::unordered_map<void*,State> engines;
     return engines;
 }
 auto slot_key(const VisitV2& v) { return std::pair{v.sequence.slot,v.visit_slot}; }
@@ -254,10 +258,20 @@ Status ink_attention(const AttentionV2& a,bool hachi) {
 KvCodec codec(KvLayout l) {
     return l==KvLayout::saw4k4v ? KvCodec::kSaw4K4V : l==KvLayout::turbo4k3v ? KvCodec::kTurbo4K3V : KvCodec::kTurbo3V;
 }
+static void prefill_half_gemm(void* blas, bool transpose_a, int m, int n, int k,
+        float alpha, const void* a, int lda, int64_t stride_a, const void* b, int ldb,
+        int64_t stride_b, float beta, float* c, int ldc, int64_t stride_c, int batches) {
+    const auto status = cublasGemmStridedBatchedEx(static_cast<cublasHandle_t>(blas),
+        transpose_a ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, &alpha,
+        a, CUDA_R_16F, lda, stride_a, b, CUDA_R_16F, ldb, stride_b,
+        &beta, c, CUDA_R_32F, ldc, stride_c, batches, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("turboquant-kv: sparse prefill GEMM failed: " + std::to_string(int(status)));
+}
 Status qwen_attention(const AttentionV2& a,bool hachi) {
     const auto& v=a.visit;
     auto* e=static_cast<Engine*>(v.engine);
-    if (a.device_positions || e->windowed_ || e->win_) return Status::unsupported;
+    if (!hachi && (a.device_positions || e->windowed_ || e->win_)) return Status::unsupported;
     const bool q4=v.model==Model::qwen4;
     auto* key_work=q4 ? static_cast<Qwen4*>(e)->kraw_ : static_cast<Qwen35*>(e)->kraw_;
     auto* score=q4 ? static_cast<Qwen4*>(e)->score_ : static_cast<Qwen35*>(e)->score_;
@@ -269,7 +283,8 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
     const auto& c=a.compressed;
     auto* k=static_cast<const int8_t*>(c.keys);
     auto* values=static_cast<const uint8_t*>(c.values);
-    const int first=a.query_rows.first, rows=a.query_rows.count, end=first+rows;
+    const int first=a.query_rows.first, rows=a.query_rows.count;
+    const int end = a.device_positions ? int(a.key_rows.count) : (first + rows);
     const int width=a.kv_heads*a.head_dim;
     if (slot.qwen_keys!=k) {
         slot.qwen_keys=k;
@@ -278,6 +293,7 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
         slot.obs_count=0;
         slot.obs_start=slot.obs_end=-1;
     }
+    const bool vmm_on = q4 ? q4_vmm : q35_vmm;
     if (hachi) {
         static const auto base_cfg=qh::parse_config_from_env();
         auto cfg=base_cfg;
@@ -285,21 +301,27 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
         auto& bank=slot.qwen_bank;
         if (bank.sealed && first<bank.seal_end) bank.reset();
         if (first < cfg.min_seal_keys) return Status::unsupported;
+        const int n_rot = q4 ? static_cast<Qwen4*>(e)->n_rot_ : static_cast<Qwen35*>(e)->n_rot_;
+        const float theta_scale = q4 ? static_cast<Qwen4*>(e)->theta_scale_ : static_cast<Qwen35*>(e)->theta_scale_;
+        const bool has_images = !images(*e, v.sequence.slot).empty();
+        const auto rope = (!has_images && n_rot > 0 && n_rot <= int(a.head_dim) && (n_rot % 2 == 0) &&
+                           theta_scale > 0.0f && theta_scale < 1.0f)
+            ? qh::RoPEParams{n_rot, theta_scale} : qh::RoPEParams{};
         if (!bank.sealed) {
-            const int n_rot = q4 ? static_cast<Qwen4*>(e)->n_rot_ : static_cast<Qwen35*>(e)->n_rot_;
-            const float theta_scale = q4 ? static_cast<Qwen4*>(e)->theta_scale_ : static_cast<Qwen35*>(e)->theta_scale_;
-            const bool has_images = !images(*e, v.sequence.slot).empty();
-            const auto rope = (!has_images && n_rot > 0 && n_rot <= int(a.head_dim) && (n_rot % 2 == 0) &&
-                               theta_scale > 0.0f && theta_scale < 1.0f)
-                ? qh::RoPEParams{n_rot, theta_scale} : qh::RoPEParams{};
-            const bool use_cached = slot.obs_count > 0 && slot.obs_end == first;
+            if (e->recording_ && !e->direct_) return Status::unsupported;
+            const bool use_cached = slot.obs_count > 0 && slot.obs_end <= first;
             const float* obs_q = use_cached ? static_cast<const float*>(slot.obs_q.data) : nullptr;
             const int obs_n = use_cached ? slot.obs_count : 0;
             const int obs_start = use_cached ? int(slot.obs_start) : -1;
             if (!qh::seal_layer(bank,k,c.key_scales,values,c.value_scales,
                     a.head_dim,a.kv_heads,first,codec(v.layout),cfg,v.stream,
-                    obs_q,obs_n,a.heads,a.log_scale,rope,obs_start,nullptr,q4 ? 0 : 4096))
+                    obs_q,obs_n,a.heads,a.log_scale,rope,obs_start,nullptr,e->opt_.graphs ? 4096 : 0))
                 return Status::unsupported;
+            ++s.graph_epoch;
+            if (e->opt_.graphs && (vmm_on || e->opt_.batch == 0)) {
+                e->drop_recordings();
+                e->trim_step_graphs(0, true);
+            }
             if (herd_cuda_turboquant_diagnostic && std::getenv("HERD_SEAM_TRACE"))
                 std::fprintf(stderr,"[herd-hachi] CUDA %s seal layer=%u prefix=%lld sink=%d middle=%d recent=%d "
                              "scb_head=%d ranks=%d/%d eb_head=%d kept=%d obs=%d pre_rope=%d\n",name,v.physical_layer,
@@ -317,10 +339,10 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
             query=rotated;
         }
         if (!qh::decode_layer(bank,query,k,c.key_scales,values,c.value_scales,a.output,
-            a.head_dim,a.heads,a.kv_heads,first,rows,false,a.log_scale,nullptr,end,codec(v.layout),v.stream))
+            a.head_dim,a.heads,a.kv_heads,first,rows,false,a.log_scale,a.device_positions,end,
+            codec(v.layout),v.stream,rope))
             return Status::unsupported;
         // A one-head ablation still reads the other head from the live KV.
-        const bool vmm_on = q4 ? q4_vmm : q35_vmm;
         if (vmm_on && s.running && bank.scb_head>=0 && bank.eb_head>=0) {
             const size_t sealed=bank.seal_end;
             const void* const addresses[]{k,c.key_scales,values,c.value_scales};
@@ -345,8 +367,13 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
         return Status::ok;
     }
     static const auto cfg=qb::parse_config_from_env();
+    const int prompt_end = [&] {
+        auto it = s.prompts.find(v.sequence.slot);
+        return it != s.prompts.end() ? it->second.terminus(first, end) : end;
+    }();
+    const int limit = qb::sparse_prompt_end(first, end, prompt_end, cfg.protected_tail);
     const int anchor=(std::max(first,cfg.min_keys)+qb::kQueryAlign-1)/qb::kQueryAlign*qb::kQueryAlign;
-    if (anchor>=end-cfg.protected_tail ||
+    if (anchor>=limit ||
         score_floats < herd::turbo3::prefill_reserve_floats(a.heads,a.head_dim)+size_t(4)*a.heads)
         return Status::unsupported;
     auto& idx=slot.qwen_index;
@@ -362,14 +389,13 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
     }
     const size_t words=qb::plan_workspace_words(end,a.heads);
     auto* work=static_cast<int*>(s.work.get(words*sizeof(int)));
-    const int limit=end-cfg.protected_tail;
     const size_t hq=size_t(a.heads)*a.head_dim;
     const auto run=[&](int from,int to,const qb::DevicePlan* plan) {
         const size_t off=size_t(from-first)*hq;
         herd::turbo3::attend_prefill_turbo3(a.query+off,k,c.key_scales,values,a.output+off,
             a.head_dim,a.heads,a.kv_heads,from,to-from,false,a.log_scale,0,0,false,e->blas_,score,
             score_floats,nullptr,0,v.stream,v.layout==KvLayout::turbo4k3v,
-            c.value_scales,codec(v.layout),nullptr,0,plan);
+            c.value_scales,codec(v.layout),nullptr,0,plan,prefill_half_gemm);
     };
     int cursor=first;
     bool hit=false;
@@ -377,7 +403,7 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
         const int to=std::min(cur+qb::kQueryAlign,limit), past=std::max(first,cur-3);
         qb::DevicePlan plan{};
         if (!qb::plan_prefill_rows_f32(idx,cfg,a.query+size_t(past-first)*hq,past,cur,to,
-                a.heads,a.kv_heads,a.head_dim,end,work,words,plan,v.stream)) continue;
+                a.heads,a.kv_heads,a.head_dim,prompt_end,work,words,plan,v.stream)) continue;
         if (cursor<cur) run(cursor,cur,nullptr);
         run(cur,to,&plan);
         if (herd_cuda_turboquant_diagnostic && std::getenv("HERD_SEAM_TRACE")) {
@@ -400,7 +426,7 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
 }
 template<bool Hachi>
 Status attend(void*,const AttentionV2& a) {
-    if (a.visit.is_swa || (a.device_positions && (!Hachi || a.visit.model!=Model::inkling2)))
+    if (a.visit.is_swa || (a.device_positions && !Hachi))
         return Status::unsupported;
     const auto r=a.visit.model==Model::inkling2 ? ink_attention(a,Hachi) : qwen_attention(a,Hachi);
     if (r==Status::ok) trace(Hachi ? "HachiWare" : "BFLA",a.visit);
@@ -421,9 +447,19 @@ Status rollback(void*,const VisitV2& v,Range rows) {
     if (i==s.slots.end()) return Status::unsupported;
     auto& slot=i->second;
     slot.qwen_index.invalidate_from(int(rows.first));
-    slot.qwen_bank.reset();
-    slot.obs_count=0;
-    slot.obs_start=slot.obs_end=-1;
+    if (slot.qwen_bank.sealed && int64_t(rows.first) < slot.qwen_bank.seal_end) {
+        slot.qwen_bank.reset();
+        ++s.graph_epoch;
+        auto* eng = static_cast<Engine*>(v.engine);
+        if (eng->opt_.graphs) {
+            eng->drop_recordings();
+            eng->trim_step_graphs(0, true);
+        }
+    }
+    if (slot.obs_end > int64_t(rows.first)) {
+        slot.obs_count=0;
+        slot.obs_start=slot.obs_end=-1;
+    }
     const auto rewind=[&](bi::Visit& next) {
         ++next.commit_epoch.revision;
         next.commit_epoch.committed=rows.first;
@@ -682,7 +718,7 @@ void qattend(Qwen35* e, Cache c, int il, int seq, float* q, float* out, int64_t 
         if (gemm) {
             herd::turbo3::attend_prefill_turbo3(q, c.k, c.ks, v, out, e->head_dim_, e->n_head_, e->n_kv_, pos, n,
                 whole, scale, info.window, 0, false, e->blas_, e->score_,
-                score_floats, nullptr, 0, e->st_, turbo4(), c.vs, codec);
+                score_floats, nullptr, 0, e->st_, turbo4(), c.vs, codec, nullptr, 0, nullptr, bh::prefill_half_gemm);
         } else {
             decode(q, c, pos, n, whole, at, room, out, e->head_dim_, e->n_head_, e->n_kv_, scale, e->st_,
                    e->score_, std::max(258, e->opt_.max_context));
@@ -767,8 +803,6 @@ void q4geometry(Qwen4* e) {
         fail("Qwen4 Hachi VMM requires HERD_HACHI=1 and resident compressed KV");
     if (extensions_active() && !q4compressed(e))
         fail("Qwen4 (qwen4exp) BFLA/Hachi require resident compressed KV");
-    if (extensions_active() && e->opt_.graphs)
-        fail("Qwen4 (qwen4exp) BFLA/Hachi require --no-graphs");
     if (providers[1] && e->n_kv_ != 2)
         fail("Qwen4 (qwen4exp) Hachi requires two KV heads");
     if (!q4compressed(e)) {
@@ -852,8 +886,12 @@ void q4alloc(Qwen4* e) {
     const size_t dense = e->chunk_ * dense_per_row;
     const size_t split = size_t(e->n_head_) * herd::turbo3::split_record_floats(e->opt_.max_context);
     const size_t index = min_ratio ? size_t(std::max(e->opt_.window, 2)) * (e->opt_.max_context / min_ratio) : 0;
-    e->score_floats_ = std::max({dense, split, index});
+    const size_t prefill_min = herd::turbo3::prefill_reserve_floats(e->n_head_, e->head_dim_) +
+        std::max<size_t>(size_t(4) * e->n_head_, size_t(std::clamp(e->rows_, 1, 256)) * size_t(e->n_head_) * 512);
+    e->score_floats_ = std::max({dense, split, index, prefill_min});
     e->score_ = static_cast<float*>(e->dmalloc(e->score_floats_ * sizeof(float), "Qwen4 compressed attention scores"));
+    if (providers[1] && layout != KvLayout::turbo3v)
+        bh::states()[e].query.get(size_t(std::max(e->rows_, 16)) * size_t(e->n_head_) * size_t(e->head_dim_) * sizeof(float));
     e->axes_ = static_cast<int32_t*>(e->dmalloc(size_t(e->rows_) * 3 * sizeof(int32_t), "Qwen4 rotary positions"));
     e->blk_axes_ = static_cast<int32_t*>(e->dmalloc(size_t(e->rows_) * 3 * sizeof(int32_t), "Qwen4 indexer rotary positions"));
     e->h_axes_.resize(size_t(e->rows_) * 3);
@@ -916,7 +954,7 @@ void q4trace(const char* path, int layer, int rows, bool indexed, bool batch = f
                      layout_name, path, layer, rows, batch ? " batch" : "");
 }
 
-void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int il, int row, int64_t pos, int n,
+void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row, int64_t pos, int n,
              const long long* at, int room, const float* idx_pool, bool sparse, bool batch) {
     const int dim = e->head_dim_, heads = e->n_head_, kv = e->n_kv_;
     const size_t hq = size_t(heads) * dim;
@@ -925,15 +963,15 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int il, int row, int64_t 
     auto* v = reinterpret_cast<const uint8_t*>(c.v);
     const KvCodec codec = bh::codec(layout);
     // Do not approximate the native QSA index or drop its selected support.
-    // Dense providers are diagnostic-only, and never see in-flight guesses.
-    if (!sparse && !at && e->images_.empty() && extensions_active()) {
-        const auto info=visit(e,Model::qwen4,e->bound(),il,0,il);
+    if (!sparse && bh::images(*e, seq).empty() && extensions_active()) {
+        const auto info=visit(e,Model::qwen4,seq,il,0,il);
         const Range rows{uint64_t(pos),uint64_t(n)};
-        if (providers[1] && n >= kStageRows)
+        const int avail = at ? room : int(pos + n);
+        if (providers[1] && !at && n >= kStageRows && !e->recording_)
             bh::record_obs(bh::states()[e].slots[bh::slot_key(info)], c.k, layout, q, heads, dim, pos, n, e->st_);
-        if (provider_attention({info,rows,{0,uint64_t(pos+n)},q,nullptr,nullptr,nullptr,nullptr,
+        if (provider_attention({info,rows,{0,uint64_t(avail)},q,nullptr,nullptr,nullptr,nullptr,
                                 c.k,c.v,out,uint32_t(heads),uint32_t(kv),uint32_t(dim),0,0,e->attn_scale_},
-                               n>=kStageRows,nullptr,c)) return;
+                               !at && n>=kStageRows,at,c)) return;
     }
     if (q4_vmm) {
         auto& state=bh::states().at(e);
@@ -944,8 +982,8 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int il, int row, int64_t 
         }
     }
     if (sparse) {
-        const int max_blocks = int((at ? room : pos + n) / b.idx_block);
-        const int chunk = int(std::min<size_t>(n, e->score_floats_ / max_blocks));
+        const int max_blocks = std::max(1, int((at ? room : pos + n) / b.idx_block));
+        const int chunk = at ? n : std::max(1, int(std::min<size_t>(size_t(n), e->score_floats_ / size_t(max_blocks))));
         const size_t iq = size_t(e->idx_heads_) * e->idx_dim_;
         if (saw()) herd::saw4::rotate_query_h128(q, int(hq), n, e->st_);
         else if (turbo4()) herd::turbo4::rotate_query(q, int(hq), n, e->st_);
@@ -965,11 +1003,11 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int il, int row, int64_t 
                herd::turbo3::prefill_reserve_floats(heads, dim) + size_t(4) * heads) {
         herd::turbo3::attend_prefill_turbo3(q, c.k, c.ks, v, out, dim, heads, kv, pos, n,
             false, e->attn_scale_, 0, 0, false, e->blas_, e->score_, e->score_floats_,
-            nullptr, 0, e->st_, turbo4(), c.vs, codec);
+            nullptr, 0, e->st_, turbo4(), c.vs, codec, nullptr, 0, nullptr, bh::prefill_half_gemm);
         q4trace("prefill", il, n, false);
     } else {
         decode(q, c, pos, n, false, at, room, out, dim, heads, kv, e->attn_scale_, e->st_,
-               e->score_, int(e->score_floats_ / heads), /*exact_saw=*/true);
+               e->score_, int(e->score_floats_ / heads));
         q4trace("decode", il, n, false, batch);
     }
 }
@@ -991,16 +1029,22 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
         e->pos_ = bound;
         return room;
     };
+    bool pair_only = n <= Q4IdxSeqs::kMax;
     if (b.idx_block > 0) {
         e->lin_pair(b.idx_q_proj, b.idx_k_proj, e->xn_, e->idx_qraw_, e->idx_kraw_, n, nullptr);
-        for (int i = 0; i < n && !sparse;) {
+        for (int i = 0; i < n;) {
             const auto& r = e->rows_of_[i];
-            const int m = i + 1 < n && e->rows_of_[i + 1].seq == r.seq ? 2 : 1;
-            sparse = row_room(r.pos, m) > e->qsa_dense_limit(b.idx_block);
-            i += m;
+            int m_slot = 1;
+            while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
+            if (m_slot > 2) pair_only = false;
+            for (int j = 0; j < m_slot && !sparse; j += 2) {
+                const int m = std::min(2, m_slot - j);
+                sparse = row_room(r.pos + j, m) > e->qsa_dense_limit(b.idx_block);
+            }
+            i += m_slot;
         }
         if (sparse) norm(e->idx_qraw_, e->idx_dim_, b.idx_q_norm, e->idx_q_, e->idx_dim_, e->idx_heads_);
-        if (n <= Q4IdxSeqs::kMax) {
+        if (pair_only) {
             Q4IdxSeqs seqs;
             for (int i = 0; i < n; ++i) {
                 const int seq = e->rows_of_[i].seq;
@@ -1013,19 +1057,25 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
     }
     for (int i = 0; i < n;) {
         const auto& r = e->rows_of_[i];
-        const int m = i + 1 < n && e->rows_of_[i + 1].seq == r.seq ? 2 : 1;
-        const auto* ai = at + 2 * i;
-        const int room = row_room(r.pos, m);
+        int m_slot = 1;
+        while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
         auto* pool = b.idx_block > 0 ? static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)) : nullptr;
-        if (pool && n > Q4IdxSeqs::kMax)
+        if (pool && !pair_only)
             q4_idx_store_pool(e->idx_kraw_ + size_t(i) * e->idx_dim_, fp(b.idx_k_norm),
                 static_cast<float*>(e->seq_buf(r.seq, b.idx_raw_ring)), pool,
                 e->idx_dim_, b.idx_block, e->n_rot_, e->theta_scale_, e->sections_,
-                r.pos, 0, m, e->rms_eps_, e->st_, ai);
-        const auto c = q4cache(e, b, r.seq);
-        store(c, e->k_ + size_t(i) * width, e->v_ + size_t(i) * width, width, r.pos, m, ai, e->st_);
-        q4apply(e, b, c, il, i, r.pos, m, ai, room, pool, pool && room > e->qsa_dense_limit(b.idx_block), true);
-        i += m;
+                r.pos, 0, m_slot, e->rms_eps_, e->st_, at + 2 * i);
+        for (int j = 0; j < m_slot; j += 2) {
+            const int row_i = i + j;
+            const int m = std::min(2, m_slot - j);
+            const auto* ai = at + 2 * row_i;
+            const int room = row_room(r.pos + j, m);
+            const auto c = q4cache(e, b, r.seq);
+            store(c, e->k_ + size_t(row_i) * width, e->v_ + size_t(row_i) * width, width, r.pos + j, m, ai, e->st_);
+            q4apply(e, b, c, r.seq, il, row_i, r.pos + j, m, ai, room, pool,
+                    pool && room > e->qsa_dense_limit(b.idx_block), true);
+        }
+        i += m_slot;
     }
     q4project_out(e, b, n);
     if (n > 1) q4trace("rows-decode", il, n, b.idx_block > 0, true);
@@ -1064,8 +1114,47 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
     head_norm_rope(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
                    e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
     q4store(e, b, pos, n, projected);
-    q4apply(e, b, q4cache(e, b, e->bound()), il, 0, pos, n, at, room, b.idx_pool, sparse, false);
+    q4apply(e, b, q4cache(e, b, e->bound()), e->bound(), il, 0, pos, n, at, room, b.idx_pool, sparse, false);
     q4project_out(e, b, n);
+}
+
+int (*original_q4_head_key)(const Qwen4*, int, int) = nullptr;
+int q4_head_key(const Qwen4* ce, int il, int n) {
+    const int orig = original_q4_head_key(ce, il, n);
+    auto* e = const_cast<Qwen4*>(ce);
+    const auto& b = e->blocks_[size_t(il)];
+    if (!providers[1] || !q4compressed(e) || b.gdn) return orig;
+    auto& table = bh::states();
+    if (e->opt_.batch != 0 && e->in_step_) {
+        auto it = table.find(e);
+        return orig + 32 * int(it != table.end() ? it->second.graph_epoch : 0);
+    }
+    if (e->recording_ && !e->direct_) fail("Qwen4 head_key called during graph capture");
+    const int64_t pos = e->pos();
+    bool sealed = false;
+    if (auto it = table.find(e); it != table.end()) {
+        const auto info = visit(e, Model::qwen4, e->bound(), il, 0, il);
+        if (auto sit = it->second.slots.find(bh::slot_key(info)); sit != it->second.slots.end()) {
+            auto& bank = sit->second.qwen_bank;
+            if (bank.sealed && pos < bank.seal_end) {
+                bank.reset();
+                ++it->second.graph_epoch;
+                if (e->opt_.graphs) {
+                    e->drop_recordings();
+                    e->trim_step_graphs(0, true);
+                }
+            }
+            sealed = bank.sealed;
+        }
+    }
+    const bool has_images = !bh::images(*e, e->bound()).empty();
+    const bool sparse = b.idx_block > 0 && pos + n > e->qsa_dense_limit(b.idx_block);
+    static const auto base_cfg = bh::qh::parse_config_from_env();
+    const bool pending = !sealed && !sparse && !has_images &&
+        n < kStageRows && e->kv_ring() == 0 && e->n_kv_ == 2 && pos + n >= base_cfg.min_seal_keys;
+    if (orig < 0 || orig > (INT_MAX - 2) / 3) fail("Qwen4 head_key graph key overflow");
+    if (pending && e->opt_.graphs) e->rec_off_ = std::max(e->rec_off_, 1);
+    return orig * 3 + (sealed ? 1 : pending ? 2 : 0);
 }
 
 // Each card's archive is tagged and plane-major, as are the other CUDA
@@ -1135,6 +1224,15 @@ void q4load(Qwen4* e, const uint8_t* src, int64_t from, int64_t count, int64_t f
         std::memcpy(&tag, src + range.archive_offset + i * sizeof(tag), sizeof(tag));
         if (tag != (q4_archive_version | uint32_t(layout))) fail("Qwen4 archive layout/version mismatch");
     }
+    if (auto i = bh::states().find(e); i != bh::states().end()) i->second.restore(e->st_);
+    if (extensions_active()) engine_visits(e, e->bound(), [&](const VisitV2& info) {
+        ArchiveIdentity id{};
+        id.schema = q4_archive_version | uint32_t(layout);
+        id.prefix_tokens = from + count;
+        const ArchiveV2 a{info, id, {uint64_t(first), uint64_t(n)}, const_cast<uint8_t*>(src),
+                          size_t(count) * q4row_bytes(e)};
+        dispatch<&ExtensionV2::on_load>(a);
+    });
     src += range.archive_plane_bytes;
     e->cover(first + n);
     ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 compressed load rows");
@@ -1144,7 +1242,7 @@ void q4load(Qwen4* e, const uint8_t* src, int64_t from, int64_t count, int64_t f
             ck(cudaMemcpyAsync(dst + first * width, src + (first - from) * width, n * width,
                                cudaMemcpyHostToDevice, cs(e->st_)), "Qwen4 load KV plane");
         } else {
-            const int64_t lo = first / per, hi = (first + n) / per;
+            const int64_t lo = (first + per) / per - 1, hi = (first + n) / per;
             if (hi > lo)
                 ck(cudaMemcpy2DAsync(dst + lo * width, width, src + (lo * per + per - 1 - from) * width,
                     per * width, width, hi - lo, cudaMemcpyHostToDevice, cs(e->st_)), "Qwen4 load QSA pool");
@@ -1152,9 +1250,6 @@ void q4load(Qwen4* e, const uint8_t* src, int64_t from, int64_t count, int64_t f
         src += count * width;
     });
     ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 compressed load completion");
-    if (extensions_active()) engine_visits(e,e->bound(),[](const VisitV2& info) {
-        dispatch<&ExtensionV2::on_reset>(info);
-    });
 }
 
 void (*original_lfgeometry)(Lfm2Moe*);
@@ -1246,7 +1341,8 @@ void lfattn(Lfm2Moe* e, Lfm2Moe::Block& b, int64_t pos, int n) {
     if (prefill) {
         herd::turbo3::attend_prefill_turbo3(e->q_, c.k, c.ks, reinterpret_cast<const uint8_t*>(c.v), e->att_,
             e->head_dim_, e->n_head_, e->n_kv_, pos, n, false, scale, 0, 0, false, e->blas_, e->score_, e->score_n_,
-            nullptr, 0, e->st_, turbo4(), c.vs, saw() ? KvCodec::kSaw4K4V : KvCodec::kTurbo3V);
+            nullptr, 0, e->st_, turbo4(), c.vs, saw() ? KvCodec::kSaw4K4V : KvCodec::kTurbo3V,
+            nullptr, 0, nullptr, bh::prefill_half_gemm);
     } else {
         lfdecode(e, c, e->q_, e->att_, pos, n, at, at ? e->room(n) : 0, scale);
     }
@@ -1660,6 +1756,18 @@ void run(Engine* e,const int32_t* tokens,int n) {
     }
     original_run(e,tokens,n);
 }
+using TrimKv = size_t (*)(Engine*, int64_t);
+TrimKv original_trim_kv = nullptr;
+size_t trim_kv_cuda(Engine* e, int64_t end) {
+    const size_t freed = original_trim_kv(e, end);
+    if (providers[0]) {
+        for (Engine* card = e; card; card = card->next_.get()) {
+            bh::states()[card].prompts[unsigned(card->bound())].admit(card->pos_, end, card->opt_.max_context);
+        }
+    }
+    return freed;
+}
+
 using Cover=void (*)(Engine*,int64_t);
 Cover original_cover;
 void cover(Engine* e,int64_t end) {
@@ -1760,7 +1868,11 @@ void keep(Engine* e,int n) {
     // rejected rows become invisible by position and are overwritten before
     // becoming visible again, including when a graph replays its store nodes.
     if (!extensions_active()) return;
-    if (n<offered) ck(cudaStreamSynchronize(cs(e->st_)),"compressed KV rollback");
+    if (n<offered) {
+        if (auto i = bh::states().find(e); i != bh::states().end())
+            i->second.prompts.erase(unsigned(e->bound()));
+        ck(cudaStreamSynchronize(cs(e->st_)),"compressed KV rollback");
+    }
     engine_visits(e,e->bound(),[&](const VisitV2& info) {
         if (n<offered) dispatch<&ExtensionV2::on_rollback>(info,Range{uint64_t(first+n),uint64_t(offered-n)});
         dispatch<&ExtensionV2::on_commit>(info,Range{uint64_t(first),uint64_t(n)});
@@ -1790,6 +1902,8 @@ void reset(Engine* e) {
     }
     e->drop_recordings();
     e->trim_step_graphs(0,true);
+    if (auto i=bh::states().find(e); i!=bh::states().end())
+        i->second.prompts.clear();
     ck(cudaStreamSynchronize(cs(e->st_)),"compressed KV graph retirement");
     engine_visits(e,e->bound(),[&](const VisitV2& info){
         dispatch<&ExtensionV2::on_graph_epoch_retire>(info,retired);
@@ -1803,17 +1917,30 @@ void reset(Engine* e) {
 
 void (*original_load_state)(Engine*, const uint8_t*, int64_t);
 void load_state(Engine* e, const uint8_t* src, int64_t pos) {
-    if (pos < e->pos_ && (dynamic_cast<Inkling2*>(e) || (q35_vmm && dynamic_cast<Qwen35*>(e)) || (q4_vmm && dynamic_cast<Qwen4*>(e)))) {
-        if (auto i=bh::states().find(e); i!=bh::states().end()) {
-            if (i->second.graph_live) retire_ink(e,i->second);
-            i->second.restore(e->st_);
-            i->second.bank_frontier=0;
-            engine_visits(e,e->bound(),[](const VisitV2& info) {
-                dispatch<&ExtensionV2::on_reset>(info);
-            });
+    const int64_t old_pos = e->pos_;
+    if (pos < old_pos && extensions_active()) {
+        const bool vmm_or_ink = dynamic_cast<Inkling2*>(e) || (q35_vmm && dynamic_cast<Qwen35*>(e)) ||
+                                (q4_vmm && dynamic_cast<Qwen4*>(e));
+        int previous_device;
+        ck(cudaGetDevice(&previous_device), "compressed KV load_state device");
+        struct RestoreDevice { int device; ~RestoreDevice() { (void)cudaSetDevice(device); } } restore{previous_device};
+        if (previous_device != e->device_) ck(cudaSetDevice(e->device_), "compressed KV load_state device");
+        if (vmm_or_ink) {
+            if (auto i = bh::states().find(e); i != bh::states().end()) {
+                if (i->second.graph_live) retire_ink(e, i->second);
+                i->second.restore(e->st_);
+                i->second.bank_frontier = 0;
+            }
         }
+        if (auto i = bh::states().find(e); i != bh::states().end())
+            i->second.prompts.erase(unsigned(e->bound()));
+        ck(cudaStreamSynchronize(cs(e->st_)), "compressed KV load_state rollback");
+        engine_visits(e, e->bound(), [&](const VisitV2& info) {
+            if (vmm_or_ink || pos == 0) dispatch<&ExtensionV2::on_reset>(info);
+            else dispatch<&ExtensionV2::on_rollback>(info, Range{uint64_t(pos), uint64_t(old_pos - pos)});
+        });
     }
-    original_load_state(e,src,pos);
+    original_load_state(e, src, pos);
 }
 
 void (*original_copy_seq)(Engine*, int, int);
@@ -1830,7 +1957,21 @@ void copy_seq(Engine* e, int from, int to) {
     if (previous_device != e->device_) ck(cudaSetDevice(e->device_),"compressed KV copy device");
     if (state->second.graph_live) retire_ink(e, state->second);
     state->second.bank_frontier = 0;
+    state->second.prompts.erase(unsigned(to));
     engine_visits(e, to, [](const VisitV2& info) { dispatch<&ExtensionV2::on_reset>(info); });
+}
+
+} // namespace
+namespace herd::hachi {
+void prepare_batch_step(strata::poly::Engine& engine, const int* slots, int count, const int32_t*);
+}
+namespace {
+using BatchStep = void (*)(Engine*, const int*, const int32_t*, int, const int32_t*);
+BatchStep original_batch_step = nullptr;
+void batch_step_cuda(Engine* e, const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
+    if (providers[1] && !e->in_step_)
+        herd::hachi::prepare_batch_step(*e, seqs, n, guesses);
+    original_batch_step(e, seqs, tokens, n, guesses);
 }
 
 int register_seams() {
@@ -1852,6 +1993,7 @@ int register_seams() {
         HOOK("_ZN6strata4poly6Qwen3514load_card_rowsEPKhllll",&load_rows<Qwen35>,unused[7]),
         HOOK("_ZN6strata4poly6Qwen3514prefetch_layerEii",&qprefetch,unused[8]),
         HOOK("_ZN6strata4poly5Qwen413load_geometryEv",&q4geometry,original_q4geometry),
+        HOOK("_ZNK6strata4poly5Qwen48head_keyEii",&q4_head_key,original_q4_head_key),
         HOOK("_ZN6strata4poly5Qwen44attnERNS1_5BlockEili",&q4attn,original_q4attn),
         HOOK("_ZN6strata4poly5Qwen410attn_storeERNS1_5BlockElib",&q4store,original_q4store),
         HOOK("_ZNK6strata4poly5Qwen414card_row_bytesEv",&q4row_bytes,original_q4row_bytes),
@@ -1877,8 +2019,10 @@ int register_seams() {
         HOOK("_ZN6strata4poly15ink_attend_rowsERKNS0_7InkAttnERKNS0_11InkAttnRowsEPv",&iattn_rows,original_iattn_rows),
         HOOK("_ZN6strata4poly16ink_attend_batchERKNS0_7InkAttnEPv",&iattn_batch,original_iattn_batch),
         HOOK("_ZN6strata4poly6Engine5coverEl",&cover,original_cover),
+        HOOK("_ZN6strata4poly6Engine7trim_kvEl",&trim_kv_cuda,original_trim_kv),
         HOOK("_ZN6strata4poly6Engine3runEPKii",&run,original_run),
         HOOK("_ZN6strata4poly6Engine4keepEi",&keep,original_keep),
+        HOOK("_ZN6strata4poly6Engine4stepEPKiS3_iS3_",&batch_step_cuda,original_batch_step),
         HOOK("_ZN6strata4poly6Engine5resetEv",&reset,original_reset),
         HOOK("_ZN6strata4poly6Engine10load_stateEPKhl",&load_state,original_load_state),
         HOOK("_ZN6strata4poly6Engine8copy_seqEii",&copy_seq,original_copy_seq),
@@ -1897,5 +2041,60 @@ int register_seams() {
     return cache_seam + q4_cache_seam + std::size(seams);
 }
 } // namespace
+namespace herd::hachi {
+void prepare_batch_step(strata::poly::Engine& engine, const int* slots, int count, const int32_t*) {
+    auto* e = dynamic_cast<strata::poly::Qwen4*>(&engine);
+    if (!e || !providers[1] || !q4compressed(e) || e->n_kv_ != 2 || e->recording_ || count <= 0) return;
+    static const auto base_cfg = bh::qh::parse_config_from_env();
+    auto cfg = base_cfg;
+    if (!cfg.enabled) return;
+    const auto rope = (e->n_rot_ > 0 && e->n_rot_ <= e->head_dim_ && (e->n_rot_ % 2 == 0) &&
+                       e->theta_scale_ > 0.0f && e->theta_scale_ < 1.0f)
+        ? bh::qh::RoPEParams{e->n_rot_, e->theta_scale_} : bh::qh::RoPEParams{};
+    auto& state = bh::states()[e];
+    bool any_sealed = false;
+    for (int s = 0; s < count; ++s) {
+        const int seq = slots[s];
+        const int64_t pos = seq == e->bound() ? e->pos_ : e->seqs_[size_t(seq)].pos;
+        if (pos < cfg.min_seal_keys || !bh::images(*e, unsigned(seq)).empty()) continue;
+        for (int il = 0; il < int(e->blocks_.size()); ++il) {
+            const auto& b = e->blocks_[size_t(il)];
+            if (!e->runs(il) || b.gdn) continue;
+            if (b.idx_block > 0 && pos > e->qsa_dense_limit(b.idx_block)) continue;
+            const auto c = q4cache(e, b, seq);
+            if (!c.k || !c.v) continue;
+            const auto info = visit(e, Model::qwen4, seq, il, 0, il);
+            auto& slot = state.slots[bh::slot_key(info)];
+            if (slot.qwen_keys != c.k) {
+                slot.qwen_keys = static_cast<const int8_t*>(c.k);
+                slot.qwen_index.reset();
+                slot.qwen_bank.reset();
+                slot.obs_count = 0;
+                slot.obs_start = slot.obs_end = -1;
+            }
+            auto& bank = slot.qwen_bank;
+            if (bank.sealed && pos < bank.seal_end) bank.reset();
+            if (bank.sealed) continue;
+            const bool use_cached = slot.obs_count > 0 && slot.obs_end <= pos;
+            const float* obs_q = use_cached ? static_cast<const float*>(slot.obs_q.data) : nullptr;
+            const int obs_n = use_cached ? slot.obs_count : 0;
+            const int obs_start = use_cached ? int(slot.obs_start) : -1;
+            if (bh::qh::seal_layer(bank, static_cast<const int8_t*>(c.k), c.ks,
+                    reinterpret_cast<const uint8_t*>(c.v), c.vs, e->head_dim_, e->n_kv_,
+                    pos, bh::codec(layout), cfg, e->st_, obs_q, obs_n, e->n_head_,
+                    e->attn_scale_, rope, obs_start, nullptr, 0)) {
+                any_sealed = true;
+            }
+        }
+    }
+    if (any_sealed) {
+        ++state.graph_epoch;
+        if (e->opt_.graphs && q4_vmm) {
+            e->drop_recordings();
+            e->trim_step_graphs(0, true);
+        }
+    }
+}
+} // namespace herd::hachi
 HERD_MODULE(turboquant_kv,"turboquant-kv","Compressed Qwen35, Qwen4, 256-wide LFM2 and Inkling2 KV on CUDA",nullptr,false,
             preflight,register_seams,nullptr)

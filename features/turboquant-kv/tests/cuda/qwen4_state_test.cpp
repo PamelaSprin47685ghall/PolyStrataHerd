@@ -13,6 +13,10 @@
 #include <string_view>
 #include <vector>
 
+namespace herd::hachi {
+void prepare_batch_step(strata::poly::Engine&, const int*, int, const int32_t*) __attribute__((weak));
+}
+
 namespace {
 using namespace strata::poly;
 using Scores = std::array<float, 8>;
@@ -206,29 +210,390 @@ void exercise_vmm(Qwen4& e) {
     e.eval(&token,1,true);
     print(read(e.logits()));
 }
+
+void exercise_hachi_batch(Qwen4& e, bool graph) {
+    const int slots[]{1, 2};
+    const int lengths[]{136, 144};
+    constexpr int steps = 4;
+    const int32_t feed[steps][2]{{3, 5}, {2, 1}, {6, 4}, {1, 7}};
+    std::vector<int32_t> p0(lengths[0]), p1(lengths[1]);
+    for (int t = 0; t < lengths[0]; ++t) p0[t] = (t * 7 + t / 5 + 1) % 8;
+    for (int t = 0; t < lengths[1]; ++t) p1[t] = (t * 11 + t / 3 + 2) % 8;
+
+    e.bind(0);
+    const Save idle(e);
+    e.bind(slots[0]);
+    e.eval(p0.data(), lengths[0], false);
+    for (int j = 0; j < steps; ++j) {
+        e.eval(&feed[j][0], 1, true);
+        const Scores single = read(e.logits());
+        std::printf("eval_logits");
+        for (float v : single) std::printf(" %.9g", v);
+        std::puts("");
+    }
+    const int32_t probe = 4;
+    e.eval(&probe, 1, true);
+    const Scores after_probe = read(e.logits());
+
+    e.bind(slots[0]);
+    e.reset();
+    e.bind(slots[0]);
+    e.eval(p0.data(), lengths[0], false);
+    e.bind(slots[1]);
+    e.eval(p1.data(), lengths[1], false);
+    e.bind(0);
+    const auto before_record = e.rec_tries_;
+    uint64_t recordings = 0;
+    for (int j = 0; j < steps; ++j) {
+        e.step(slots, feed[j], 2);
+        print(read(e.logits_of(0)));
+        print(read(e.logits_of(1)));
+        for (int i = 0; i < 2; ++i) {
+            e.bind(slots[i]);
+            require(e.pos() == lengths[i] + j + 1, "hachi batch step used wrong position");
+        }
+        e.bind(0);
+        require(Save(e).state == idle.state && e.pos() == idle.pos, "hachi batch step altered inactive slot");
+        if (j == steps - 2) recordings = e.rec_tries_;
+    }
+    if (graph)
+        require(recordings > before_record && e.rec_tries_ == recordings,
+                "hachi batch step did not replay its CUDA graph");
+
+    // Verify speculative window + keep after Hachi batch decode leaves no stale rows.
+    e.bind(slots[0]);
+    const int32_t win3[]{probe, 0, 7};
+    e.window(win3, 3);
+    near(read(e.logits_of(0)), after_probe, "hachi window diverged from single-token eval");
+    e.keep(1);
+    require(e.pos() == lengths[0] + steps + 1, "hachi window committed rejected rows");
+}
+
+void exercise_rewind_ext(Qwen4& e) {
+    constexpr int prefix_n = 256, branch_n = 128;
+    std::vector<int32_t> prefix(prefix_n), branch_a(branch_n, 7), branch_b(branch_n);
+    for (int t = 0; t < prefix_n; ++t) prefix[t] = (t * 13 + t / 7) % 8;
+    for (int t = 0; t < branch_n; ++t) branch_b[t] = (t * 3 + 1) % 8;
+    const int32_t probe = 3;
+
+    e.bind(0);
+    for (int off = 0; off < prefix_n; off += e.max_rows()) {
+        const int m = std::min(e.max_rows(), prefix_n - off);
+        e.eval(prefix.data() + off, m, off + m == prefix_n);
+    }
+    const Save cp256(e);
+
+    e.eval(branch_a.data(), branch_n, false);
+    e.eval(&probe, 1, true);
+
+    e.load_state(cp256.state.data(), cp256.pos);
+    require(e.pos() == cp256.pos, "load_state did not restore pos");
+    for (int off = 0; off < 64; off += 16) e.eval(branch_b.data() + off, 16, false);
+    e.eval(branch_b.data() + 64, 64, false);
+    e.eval(&probe, 1, true);
+    const Scores got = read(e.logits());
+    print(got);
+
+    e.reset();
+    for (int off = 0; off < prefix_n; off += e.max_rows()) {
+        const int m = std::min(e.max_rows(), prefix_n - off);
+        e.eval(prefix.data() + off, m, off + m == prefix_n);
+    }
+    for (int off = 0; off < 64; off += 16) e.eval(branch_b.data() + off, 16, false);
+    e.eval(branch_b.data() + 64, 64, false);
+    e.eval(&probe, 1, true);
+    const Scores want = read(e.logits());
+    print(want);
+
+    near(got, want, "load_state rewind leaked stale BFLA/Hachi state");
+}
+
+void exercise_hachi_cohort_eb(Qwen4& e) {
+    require(herd::hachi::prepare_batch_step != nullptr, "missing herd::hachi::prepare_batch_step");
+    constexpr int len = 136;
+    std::vector<int32_t> p(len);
+    for (int t = 0; t < len; ++t) p[t] = (t * 7 + t / 5 + 1) % 8;
+    const int32_t tok = 3;
+
+    // Slot 1 seals via single-slot qwen_attention (defaults eb_keep_ratio <= 0 to 0.75f).
+    // Feed in < kStageRows chunks so obs_q is absent and exact eb_keep_ratio (0.75 vs 0.50) governs kept count.
+    e.bind(1);
+    for (int off = 0; off < len; off += 16) e.eval(p.data() + off, std::min(16, len - off), false);
+    e.eval(&tok, 1, true);
+    const Scores single = read(e.logits());
+    print(single);
+
+    // Slot 2 prefill + batch seal via prepare_batch_step (must use identical default eb_keep_ratio).
+    e.bind(2);
+    for (int off = 0; off < len; off += 16) e.eval(p.data() + off, std::min(16, len - off), false);
+    const int slot2 = 2;
+    herd::hachi::prepare_batch_step(e, &slot2, 1, nullptr);
+    e.eval(&tok, 1, true);
+    const Scores batched = read(e.logits());
+    print(batched);
+
+    near(batched, single, "prepare_batch_step default eb_keep_ratio diverged from qwen_attention");
+}
+
+void exercise_yarn_hachi(Qwen4& e) {
+    constexpr int prefix_n = 160;
+    std::vector<int32_t> prefix(prefix_n);
+    for (int t = 0; t < prefix_n; ++t) prefix[t] = (t * 5 + t / 11) % 8;
+    e.bind(0);
+    e.eval(prefix.data(), prefix_n, false);
+    for (const int32_t tok : {2, 5, 1, 6}) {
+        e.eval(&tok, 1, true);
+        print(read(e.logits()));
+    }
+}
+
+std::vector<int32_t> make_seq_tokens(int count, int salt) {
+    std::vector<int32_t> out(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) out[size_t(i)] = (i * 13 + i / 7 + salt) % 8;
+    return out;
+}
+
+void eval_chunked(Qwen4& e, const std::vector<int32_t>& toks, int chunk, bool logits_last) {
+    for (size_t off = 0; off < toks.size(); off += size_t(chunk)) {
+        const int m = int(std::min<size_t>(size_t(chunk), toks.size() - off));
+        const bool last = off + size_t(m) == toks.size();
+        e.eval(toks.data() + off, m, logits_last && last);
+    }
+}
+
+void exercise_hachi_saw4(Qwen4& e, std::string_view spec, bool graph) {
+    if (spec == "split_obs") {
+        // 120 prefill (obs_end=120) + 12 small eval (no prefill obs refresh) + decode at 132 >= 128.
+        eval_chunked(e, make_seq_tokens(120, 1), 120, false);
+        eval_chunked(e, make_seq_tokens(12, 5), 12, false);
+        for (int32_t t : {3, 5, 2, 6}) {
+            e.eval(&t, 1, true);
+            print(read(e.logits()));
+        }
+        return;
+    }
+    if (spec == "qsa_cross") {
+        // Seal at 128 while QSA layer (top_k=160 -> dense_limit=163) is dense, then cross 163.
+        eval_chunked(e, make_seq_tokens(128, 2), 128, false);
+        const int32_t t0 = 4;
+        e.eval(&t0, 1, true);
+        print(read(e.logits()));
+        eval_chunked(e, make_seq_tokens(32, 3), 32, false);
+        for (int32_t t : {1, 6, 3, 5, 2, 4}) {
+            e.eval(&t, 1, true);
+            print(read(e.logits()));
+        }
+        return;
+    }
+    if (spec == "batch_cross") {
+        const int slots[]{1, 2};
+        e.bind(1);
+        eval_chunked(e, make_seq_tokens(124, 1), 124, false);
+        e.bind(2);
+        eval_chunked(e, make_seq_tokens(124, 4), 124, false);
+        e.bind(0);
+        for (int step = 0; step < 8; ++step) {
+            const int32_t feed[2]{(step + 1) % 8, (step * 3 + 2) % 8};
+            e.step(slots, feed, 2);
+            if (step == 0 || step == 4 || step == 7) {
+                print(read(e.logits_of(0)));
+                print(read(e.logits_of(1)));
+            }
+        }
+        return;
+    }
+    if (spec == "batch_stagger") {
+        const int slots[]{1, 2};
+        const auto p1 = make_seq_tokens(136, 1);
+        const auto p2 = make_seq_tokens(100, 3);
+        e.bind(1);
+        eval_chunked(e, p1, 136, false);
+        for (int step = 0; step < 4; ++step) {
+            const int32_t tok = (step * 2 + 1) % 8;
+            e.eval(&tok, 1, true);
+            std::printf("eval_logits");
+            for (float v : read(e.logits())) std::printf(" %.9g", v);
+            std::puts("");
+        }
+        e.bind(1);
+        e.reset();
+        e.bind(1);
+        eval_chunked(e, p1, 136, false);
+        e.bind(2);
+        eval_chunked(e, p2, 100, false);
+        e.bind(0);
+        const auto before_rec = e.rec_tries_;
+        uint64_t mid_rec = 0;
+        for (int step = 0; step < 4; ++step) {
+            const int32_t feed[2]{(step * 2 + 1) % 8, (step + 5) % 8};
+            e.step(slots, feed, 2);
+            print(read(e.logits_of(0)));
+            print(read(e.logits_of(1)));
+            if (step == 2) mid_rec = e.rec_tries_;
+        }
+        if (graph) require(mid_rec > before_rec && e.rec_tries_ == mid_rec,
+                           "staggered Hachi batch did not replay its CUDA graph");
+        return;
+    }
+    if (spec == "window_loadstate") {
+        const auto p120 = make_seq_tokens(120, 1);
+        const auto tail_a = make_seq_tokens(16, 2);
+        const auto tail_b = make_seq_tokens(16, 6);
+        const int32_t t_seal = 3, t_next = 5;
+        const int32_t win[]{4, 0, 7};
+
+        e.bind(0);
+        eval_chunked(e, p120, 120, false);
+        eval_chunked(e, tail_a, 16, false);
+        e.eval(&t_seal, 1, true);
+        e.eval(&win[0], 1, true);
+        const auto clean_w0 = read(e.logits());
+
+        e.reset();
+        eval_chunked(e, p120, 120, false);
+        eval_chunked(e, tail_b, 16, false);
+        e.eval(&t_seal, 1, true);
+        const auto want0 = read(e.logits());
+        e.eval(&t_next, 1, true);
+        const auto want1 = read(e.logits());
+
+        e.reset();
+        eval_chunked(e, p120, 120, false);
+        const Save cp120(e);
+        eval_chunked(e, tail_a, 16, false);
+        e.eval(&t_seal, 1, true);
+        e.window(win, 3);
+        const auto w0 = read(e.logits_of(0));
+        float max_wdiff = 0.0f;
+        for (size_t i = 0; i < w0.size(); ++i) max_wdiff = std::max(max_wdiff, std::abs(w0[i] - clean_w0[i]));
+        require(max_wdiff <= 0.05f, "sealed window diverged wildly from clean prefix");
+        e.keep(1);
+        require(e.pos() == 138, "sealed window committed wrong row count");
+        for (int32_t t : {2, 6}) {
+            e.eval(&t, 1, true);
+            print(read(e.logits()));
+        }
+
+        // Rewind ONLY via load_state to 120 (< seal_end), overwrite with distinct tail_b, compare with fresh run.
+        e.load_state(cp120.state.data(), cp120.pos);
+        eval_chunked(e, tail_b, 16, false);
+        e.eval(&t_seal, 1, true);
+        const auto got0 = read(e.logits());
+        e.eval(&t_next, 1, true);
+        const auto got1 = read(e.logits());
+        near(got0, want0, "load_state rewind < seal_end left stale Hachi/graph (step 0)");
+        near(got1, want1, "load_state rewind < seal_end left stale Hachi/graph (step 1)");
+        print(got0);
+        print(got1);
+        return;
+    }
+    if (spec == "partial_copy") {
+        e.bind(1);
+        eval_chunked(e, make_seq_tokens(136, 2), 136, false);
+        const Save cp(e);
+        std::array<Scores, 3> wanted{};
+        const int32_t probe[]{3, 5, 1};
+        for (int j = 0; j < 3; ++j) {
+            e.eval(&probe[j], 1, true);
+            wanted[size_t(j)] = read(e.logits());
+            print(wanted[size_t(j)]);
+        }
+        const auto dirty = make_seq_tokens(8, 7);
+        e.eval(dirty.data(), 8, false);
+        cp.restore(e, 125);
+        for (int j = 0; j < 3; ++j) {
+            e.eval(&probe[j], 1, true);
+            near(read(e.logits()), wanted[size_t(j)], "partial restore across sealed prefix diverged");
+        }
+        cp.restore(e);
+        e.copy_seq(1, 2);
+        e.bind(2);
+        for (int j = 0; j < 3; ++j) {
+            e.eval(&probe[j], 1, true);
+            near(read(e.logits()), wanted[size_t(j)], "copy_seq from sealed slot diverged");
+        }
+        const int32_t win[]{2, 4, 6};
+        e.window(win, 3);
+        e.keep(1);
+        e.copy_seq(0, 2);
+        e.bind(1);
+        require(e.pos() == 136, "slot 2 mutation altered slot 1 pos");
+        for (int j = 0; j < 3; ++j) {
+            e.eval(&probe[j], 1, true);
+            near(read(e.logits()), wanted[size_t(j)], "slot 2 mutation corrupted sealed slot 1");
+        }
+        return;
+    }
+    if (spec == "vmm_window") {
+        // Seal+punch at 8192, run 4 single-token evals while backing is parked, then window/keep + eval.
+        eval_chunked(e, make_seq_tokens(8192, 0), 256, false);
+        for (int32_t t : {3, 2, 5, 4}) {
+            e.eval(&t, 1, true);
+            print(read(e.logits()));
+        }
+        const int32_t win[]{6, 1, 7};
+        e.window(win, 3);
+        const auto w0 = read(e.logits_of(0));
+        e.keep(1);
+        print(w0);
+        const int32_t t_after = 1;
+        e.eval(&t_after, 1, true);
+        print(read(e.logits()));
+        return;
+    }
+    if (spec == "vmm_qsa_cross") {
+        // Seal+punch at 8192 with top_k=10240 (dense_limit=10243), then cross 10243 into QSA sparse.
+        eval_chunked(e, make_seq_tokens(8192, 1), 512, false);
+        const int32_t t_seal = 4;
+        e.eval(&t_seal, 1, true);
+        print(read(e.logits()));
+        eval_chunked(e, make_seq_tokens(2048, 3), 512, false);
+        for (int32_t t : {2, 5, 1, 6, 3}) {
+            e.eval(&t, 1, true);
+            print(read(e.logits()));
+        }
+        return;
+    }
+    require(false, "unknown hachi-saw4 spec");
+}
 } // namespace
 
 extern "C" int __wrap_main(int argc, char** argv) {
     try {
-        require(argc == 4, "usage: state-test MODEL eager|graph|cold-vmm native|compressed");
-        const bool graph = std::strcmp(argv[2], "graph") == 0;
-        const bool vmm = std::strcmp(argv[2], "cold-vmm") == 0;
+        require(argc == 4 || argc == 8,
+                "usage: state-test MODEL eager|graph|cold-vmm|hachi-batch-eager|hachi-batch-graph|hachi-cohort-eb|rewind-ext|yarn-hachi-eager|yarn-hachi-graph|hachi-saw4 native|compressed [spec batch graphs max_ctx]");
+        const std::string_view mode = argv[2];
+        const bool hachi_saw4 = mode == "hachi-saw4";
+        const bool graph = mode == "graph" || mode == "hachi-batch-graph" || mode == "yarn-hachi-graph" ||
+            (hachi_saw4 && std::atoi(argv[6]) != 0);
+        const bool vmm = mode == "cold-vmm";
+        const bool hachi_batch = mode == "hachi-batch-eager" || mode == "hachi-batch-graph";
+        const bool hachi_cohort_eb = mode == "hachi-cohort-eb";
+        const bool rewind_ext = mode == "rewind-ext";
+        const bool yarn_hachi = mode == "yarn-hachi-eager" || mode == "yarn-hachi-graph";
         const bool compressed = std::strcmp(argv[3], "compressed") == 0;
         Options opt;
         opt.model = argv[1];
         opt.graphs = graph;
         opt.kv_format = KvFmt::kQ8_0;
-        opt.max_context = vmm ? 8448 : 96;
-        opt.prompt_batch = vmm ? 256 : 32;
+        opt.max_context = hachi_saw4 ? std::atoi(argv[7]) :
+            vmm ? 8448 : (hachi_batch || hachi_cohort_eb || rewind_ext || yarn_hachi) ? 512 : 96;
+        opt.prompt_batch = hachi_saw4 ? 512 :
+            vmm ? 256 : (hachi_batch || hachi_cohort_eb || rewind_ext || yarn_hachi) ? 160 : 32;
         opt.window = 3;
         opt.threads = 2;
         opt.freeze_experts = true;
-        opt.batch = vmm ? 0 : 2;
+        opt.batch = hachi_saw4 ? std::atoi(argv[5]) : (vmm || rewind_ext || yarn_hachi) ? 0 : 2;
         opt.draft = false;
         auto engine = Engine::open(opt);
         auto& e = dynamic_cast<Qwen4&>(*engine);
         require(e.n_vocab() == 8 && e.n_gdn_ == 1 && e.has_ple_, "wrong model geometry");
-        if (vmm) exercise_vmm(e);
+        if (hachi_saw4) exercise_hachi_saw4(e, argv[4], graph);
+        else if (vmm) exercise_vmm(e);
+        else if (hachi_batch) exercise_hachi_batch(e, graph);
+        else if (hachi_cohort_eb) exercise_hachi_cohort_eb(e);
+        else if (rewind_ext) exercise_rewind_ext(e);
+        else if (yarn_hachi) exercise_yarn_hachi(e);
         else {
             exercise(e, graph, compressed);
             exercise_leap_batch_snapshot(e);

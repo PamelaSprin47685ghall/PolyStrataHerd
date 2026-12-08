@@ -5,7 +5,6 @@
     "--max-context", "1048576",
     "--batch", "4",
     "--kv", "q8_0",
-    "--no-graphs",
     "--vram-reserve-mib", "256",
     "--expert-gpu-reserve-mib", "0",
     "--ram-experts-mib", "0",

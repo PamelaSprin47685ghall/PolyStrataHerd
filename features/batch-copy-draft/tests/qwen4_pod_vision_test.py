@@ -27,7 +27,7 @@ def check_rx6800_config_invariants() -> None:
     assert arg_val("--max-context") == "1048576", args
     assert arg_val("--batch") == "4", args
     assert arg_val("--kv") == "q8_0", args
-    assert "--no-graphs" in args, args
+    assert "--no-graphs" not in args, args
     assert arg_val("--vram-reserve-mib") == "256", args
     assert arg_val("--expert-gpu-reserve-mib") == "0", args
     assert arg_val("--ram-experts-mib") == "0", args

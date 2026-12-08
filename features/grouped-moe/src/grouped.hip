@@ -1125,6 +1125,10 @@ bool routed(int type, const MmvqIds& ids, int count, int k, int n, void* stream)
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 bool cuda_direct(int type, const strata::kernels::MmvqSlots& args, int count, int k, int n, void* stream) {
+    if (!stream || count < 1 || count > 8 || n <= 0 || (n & 3) != 0) return false;
+    for (int i = 0; i < count; ++i) {
+        if (!args.w[i] || !args.x[i] || !args.y[i]) return false;
+    }
     const bool ink_down = (type == 20 || type == 42) && k == 1152 && n == 2304;
     const bool ink_gate = (type == 16 || type == 17 || type == 19 || type == 22 || type == 29) && k == 2304 && n == 2304;
     // Qwen4 / Sage partial-residency direct slots: strictly keep microbench WIN (>=1.03x) shapes only;

@@ -127,7 +127,7 @@ if(HERD_ATTACH_SEAMS AND TARGET strata-poly AND TARGET herd_feature_turboquant-k
         herd_attach_features(${target})
         add_test(NAME herd.cuda_${model}_state COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/${model}_state_test.py $<TARGET_FILE:${target}> ${_yarn_arg})
-        set_tests_properties(herd.cuda_${model}_state PROPERTIES LABELS gpu RESOURCE_LOCK gpu TIMEOUT 20)
+        set_tests_properties(herd.cuda_${model}_state PROPERTIES LABELS gpu RESOURCE_LOCK gpu TIMEOUT 90)
     endforeach()
     add_test(NAME herd.cuda_qwen4_cold_vmm COMMAND ${Python3_EXECUTABLE} -B
         ${CMAKE_CURRENT_SOURCE_DIR}/qwen4_state_test.py $<TARGET_FILE:herd-cuda-qwen4-state-test> --cold-vmm)

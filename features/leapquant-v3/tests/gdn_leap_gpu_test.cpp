@@ -1663,6 +1663,161 @@ void benchmark_verify(int iterations, const char* mode, int cohort, int rows, in
 }
 #endif
 
+void test_fused_q8_1_parity() {
+    struct TestQ8Block {
+        std::uint16_t d;
+        std::uint16_t s;
+        std::int8_t qs[32];
+    };
+    static_assert(sizeof(TestQ8Block) == 36);
+    const auto decode_check = [&](const std::vector<float>& out, const std::vector<TestQ8Block>& q8,
+                                  int rows, int n_head, const char* tag) {
+        const int inner = n_head * kHeadDim;
+        const int blocks_per_row = inner / 32;
+        std::vector<float> deq(size_t(rows) * inner);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < blocks_per_row; ++b) {
+                const auto& blk = q8[size_t(r) * blocks_per_row + b];
+                const float d = half_bits_to_float(blk.d);
+                const float s = half_bits_to_float(blk.s);
+                require(std::isfinite(d) && std::isfinite(s), "Q8_1 metadata must stay finite");
+                for (int k = 0; k < 32; ++k)
+                    deq[size_t(r) * inner + b * 32 + k] = d * float(blk.qs[k]);
+            }
+        }
+        const double err = rel_l2_finite(deq, out);
+        std::printf("PASS: fused Q8_1 %s rel_l2=%.6g\n", tag, err);
+        require(err <= 0.015, "fused Q8_1 dequantized error exceeded tolerance");
+    };
+
+    Config cfg{true, kMaxWindow, kMaxRank};
+    cfg.output_sigmoid = true;
+    constexpr float norm_eps = 1e-6f;
+    // (1) rows == 1 skinny kernel path (n_head = 16)
+    {
+        constexpr int n_head = 16, k_heads = 2, rows = 1;
+        const StepInputs in = make_inputs(n_head, k_heads, rows, 4242u);
+        DevBuf<float> q(in.qkv.size()), a(in.alpha.size()), b(in.beta.size()), dt(in.dt.size()), av(in.a.size());
+        DevBuf<float> z(in.z.size()), on(in.o_norm.size()), state(size_t(n_head) * kPackedHeadFloats);
+        DevBuf<float> out(size_t(rows) * n_head * kHeadDim);
+        DevBuf<TestQ8Block> out_q8(out.n / 32);
+        hip_check(hipMemset(state.p, 0, state.n * sizeof(float)), "q8 skinny zero state");
+        upload(q.p, in.qkv); upload(a.p, in.alpha); upload(b.p, in.beta);
+        upload(dt.p, in.dt); upload(av.p, in.a); upload(z.p, in.z); upload(on.p, in.o_norm);
+        leap_gdn_step(q.p, a.p, b.p, dt.p, av.p, state.p, z.p, on.p, out.p,
+                      kHeadDim, n_head, k_heads, rows, norm_eps, nullptr, nullptr, 0, 0u, cfg, out_q8.p);
+        hip_check(hipDeviceSynchronize(), "q8 skinny sync");
+        std::vector<float> hout(out.n);
+        std::vector<TestQ8Block> hq8(out_q8.n);
+        download(hout, out.p);
+        download(hq8, out_q8.p);
+        decode_check(hout, hq8, rows, n_head, "skinny rows=1");
+    }
+    // (2) rows == 3 out_kernel path (n_head = 8)
+    {
+        constexpr int n_head = 8, k_heads = 2, rows = 3;
+        const StepInputs in = make_inputs(n_head, k_heads, rows, 5151u);
+        DevBuf<float> q(in.qkv.size()), a(in.alpha.size()), b(in.beta.size()), dt(in.dt.size()), av(in.a.size());
+        DevBuf<float> z(in.z.size()), on(in.o_norm.size()), state(size_t(n_head) * kPackedHeadFloats);
+        DevBuf<float> out(size_t(rows) * n_head * kHeadDim);
+        DevBuf<TestQ8Block> out_q8(out.n / 32);
+        hip_check(hipMemset(state.p, 0, state.n * sizeof(float)), "q8 rows=3 zero state");
+        upload(q.p, in.qkv); upload(a.p, in.alpha); upload(b.p, in.beta);
+        upload(dt.p, in.dt); upload(av.p, in.a); upload(z.p, in.z); upload(on.p, in.o_norm);
+        leap_gdn_step(q.p, a.p, b.p, dt.p, av.p, state.p, z.p, on.p, out.p,
+                      kHeadDim, n_head, k_heads, rows, norm_eps, nullptr, nullptr, 0, 0u, cfg, out_q8.p);
+        hip_check(hipDeviceSynchronize(), "q8 rows=3 sync");
+        std::vector<float> hout(out.n);
+        std::vector<TestQ8Block> hq8(out_q8.n);
+        download(hout, out.p);
+        download(hq8, out_q8.p);
+        decode_check(hout, hq8, rows, n_head, "out_kernel rows=3");
+    }
+}
+
+void test_q4_ple_verify_and_keep() {
+    constexpr int channels = 256, conv_k = 4, dil = 3, hist_len = (conv_k - 1) * dil;
+    constexpr int slots = 2;
+    // V2: slot 0 offers 3 drafts (4 rows), slot 1 offers 2 drafts (3 rows) -> total 7 rows, 5 drafts
+    constexpr std::uint32_t offers_v2 = (3u << 0) | (2u << 2);
+    constexpr int total_rows = 7;
+
+    std::vector<float> w_conv(channels * conv_k);
+    std::vector<float> conv_in(total_rows * channels), gated(total_rows * channels), hidden0(total_rows * channels);
+    std::vector<float> init_h0(channels * hist_len), init_h1(channels * hist_len);
+    for (int i = 0; i < channels * conv_k; ++i) w_conv[i] = float((i * 19) % 23 - 11) / 37.0f;
+    for (int i = 0; i < total_rows * channels; ++i) {
+        conv_in[i] = float((i * 31) % 29 - 14) / 25.0f;
+        gated[i] = float((i * 13) % 19 - 9) / 31.0f;
+        hidden0[i] = float((i * 7) % 17 - 8) / 29.0f;
+    }
+    for (int i = 0; i < channels * hist_len; ++i) {
+        init_h0[i] = float((i * 11) % 27 - 13) / 21.0f;
+        init_h1[i] = float((i * 23) % 31 - 15) / 27.0f;
+    }
+
+    auto cpu_step = [&](std::vector<float>& hist, int row, int accept_idx, std::vector<float>& hidden_out) {
+        for (int r = 0; r <= accept_idx; ++r) {
+            for (int c = 0; c < channels; ++c) {
+                float sum = 0.0f;
+                for (int k = 0; k < conv_k - 1; ++k) sum += hist[c * hist_len + k * dil] * w_conv[c * conv_k + k];
+                const float x_cur = conv_in[(row + r) * channels + c];
+                sum += x_cur * w_conv[c * conv_k + conv_k - 1];
+                const float act = sum * (1.0f / (1.0f + std::exp(-sum)));
+                hidden_out[(row + r) * channels + c] += gated[(row + r) * channels + c] + act;
+                for (int i = 0; i < hist_len - 1; ++i) hist[c * hist_len + i] = hist[c * hist_len + i + 1];
+                hist[c * hist_len + hist_len - 1] = x_cur;
+            }
+        }
+    };
+
+    // Reference: keep 1 draft on slot 0 (out of 3), 2 drafts on slot 1 (out of 2)
+    constexpr std::uint32_t kept_v2 = (1u << 0) | (2u << 2);
+    std::vector<float> ref_hidden = hidden0;
+    std::vector<float> ref_h0_full = init_h0, ref_h1_full = init_h1;
+    cpu_step(ref_h0_full, 0, 3, ref_hidden);
+    cpu_step(ref_h1_full, 4, 2, ref_hidden);
+
+    // Final accepted states: anchor + kept drafts
+    std::vector<float> ref_h0_kept = init_h0, ref_h1_kept = init_h1, dummy_hid = hidden0;
+    cpu_step(ref_h0_kept, 0, 1, dummy_hid);
+    cpu_step(ref_h1_kept, 4, 2, dummy_hid);
+
+    DevBuf<float> d_w(w_conv.size()), d_ci(conv_in.size()), d_g(gated.size()), d_hid(hidden0.size());
+    DevBuf<float> d_h0(init_h0.size()), d_h1(init_h1.size()), d_ws(VerifyBatch::kMax * channels);
+    DevBuf<PleVerifyPlan> d_plan(1);
+    upload(d_w.p, w_conv); upload(d_ci.p, conv_in); upload(d_g.p, gated); upload(d_hid.p, hidden0);
+    upload(d_h0.p, init_h0); upload(d_h1.p, init_h1);
+
+    PleVerifyPlan h_plan{};
+    h_plan.n = slots;
+    h_plan.offers = offers_v2;
+    h_plan.hist[0] = d_h0.p;
+    h_plan.hist[1] = d_h1.p;
+    hip_check(hipMemcpy(d_plan.p, &h_plan, sizeof(h_plan), hipMemcpyHostToDevice), "upload ple plan");
+
+    leap_q4_ple_conv_res_verify_device(d_plan.p, slots, d_ws.p, d_ci.p, d_g.p, d_w.p, d_hid.p,
+                                       channels, conv_k, dil, nullptr, true);
+    leap_q4_ple_keep(h_plan, d_ws.p, kept_v2, channels, hist_len, nullptr, true);
+    hip_check(hipDeviceSynchronize(), "ple verify+keep sync");
+
+    std::vector<float> got_hid(d_hid.n), got_h0(d_h0.n), got_h1(d_h1.n);
+    download(got_hid, d_hid.p);
+    download(got_h0, d_h0.p);
+    download(got_h1, d_h1.p);
+
+    const auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double m = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::abs(double(a[i]) - double(b[i])));
+        return m;
+    };
+    const double err_hid = max_diff(got_hid, ref_hidden);
+    const double err_h0 = max_diff(got_h0, ref_h0_kept);
+    const double err_h1 = max_diff(got_h1, ref_h1_kept);
+    std::printf("PASS: Qwen4 PLE V2 verify+keep max_abs hid=%.3g h0=%.3g h1=%.3g\n", err_hid, err_h0, err_h1);
+    require(err_hid < 1e-5 && err_h0 < 1e-5 && err_h1 < 1e-5, "Qwen4 PLE V2 verify+keep mismatch");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1730,6 +1885,8 @@ int main(int argc, char** argv) {
         for (int rows : {4, 8}) test_verify_graph_snapshots(rows);
         test_nonfinite_poison_and_corrupt_slot();
         test_max_norm_row_anisotropic();
+        test_fused_q8_1_parity();
+        test_q4_ple_verify_and_keep();
     }
 
     std::printf("ALL LEAPQUANT GDN GPU TESTS PASSED\n");

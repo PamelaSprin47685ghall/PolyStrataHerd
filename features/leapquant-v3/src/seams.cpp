@@ -423,6 +423,21 @@ int register_seams() {
 
 namespace herd::leapquant {
 
+namespace detail {
+#if !defined(STRATA_GPU_METAL)
+void set_batch_verifier_state(const VerifyBatch* device, int slots, int rows) {
+    graph_verifier = device;
+    graph_slots = slots;
+    chain_rows = rows;
+}
+void get_batch_verifier_state(const VerifyBatch*& device, int& slots, int& rows) {
+    device = graph_verifier;
+    slots = graph_slots;
+    rows = chain_rows;
+}
+#endif
+} // namespace detail
+
 bool batch_verifier_live() { return verifier_live && leap_cfg().window == kMaxWindow; }
 
 #if !defined(STRATA_GPU_METAL)

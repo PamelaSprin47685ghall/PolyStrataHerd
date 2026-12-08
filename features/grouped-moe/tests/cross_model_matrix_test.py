@@ -13,9 +13,11 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Callable
 
 
@@ -111,13 +113,16 @@ def clean_env() -> dict[str, str]:
 
 
 def serve_args(exe: Path, model: Model, batch: int, context: int, prompt_batch: int,
-               threads: int, extra_args: list[str] | None = None) -> list[str]:
+               threads: int, extra_args: list[str] | None = None, *,
+               kv_override: str | None = None, graphs: bool = False) -> list[str]:
     args = [
         str(exe), "--model", str(model.path), "--serve", "--batch", str(batch),
         "--max-context", str(context), "--prompt-batch", str(prompt_batch),
-        "--kv", model.kv, "--window", str(model.window), "--no-draft", "--lookup", "0",
-        "--threads", str(threads), "--vram-reserve-mib", str(model.reserve_mib), "--no-graphs",
+        "--kv", kv_override or model.kv, "--window", str(model.window), "--no-draft", "--lookup", "0",
+        "--threads", str(threads), "--vram-reserve-mib", str(model.reserve_mib),
     ]
+    if not graphs:
+        args.append("--no-graphs")
     if model.name == "sage":
         args += ["--eos-ids", "248319"]
     args += extra_args or []
@@ -127,7 +132,8 @@ def serve_args(exe: Path, model: Model, batch: int, context: int, prompt_batch: 
 def run_serve(exe: Path, model: Model, modules: str, commands: str, *, batch: int = 2,
               context: int = 2048, prompt_batch: int = 128, threads: int = 8,
               extra_env: dict[str, str] | None = None, extra_args: list[str] | None = None,
-              timeout: int = 300) -> subprocess.CompletedProcess[str]:
+              timeout: int = 300, kv_override: str | None = None,
+              graphs: bool = False) -> subprocess.CompletedProcess[str]:
     env = clean_env()
     env["CUDA_VISIBLE_DEVICES"] = "0"
     env["STRATA_GPU_EXPERTS"] = str(model.experts)
@@ -136,7 +142,8 @@ def run_serve(exe: Path, model: Model, modules: str, commands: str, *, batch: in
     if extra_env:
         env.update(extra_env)
     result = subprocess.run(
-        serve_args(exe, model, batch, context, prompt_batch, threads, extra_args),
+        serve_args(exe, model, batch, context, prompt_batch, threads, extra_args,
+                   kv_override=kv_override, graphs=graphs),
         input=commands, text=True, capture_output=True, env=env, timeout=timeout,
     )
     require(result.returncode == 0,
@@ -148,11 +155,13 @@ def run_serve(exe: Path, model: Model, modules: str, commands: str, *, batch: in
 
 def run_bgen(exe: Path, model: Model, modules: str, prompt_a: tuple[int, ...],
              prompt_b: tuple[int, ...], *, extra_env: dict[str, str] | None = None,
-             timeout: int = 300) -> subprocess.CompletedProcess[str]:
-    """Admit both slots while stdin stays open, then quit after two BDONE."""
+             timeout: int = 300, max_new: int = 8, kv_override: str | None = None,
+             graphs: bool = False, batch: int = 2) -> subprocess.CompletedProcess[str]:
+    """Admit `batch` concurrent slots while stdin stays open, then quit after all BDONE."""
     import queue
     import threading
 
+    require(batch in (2, 4), f"unsupported bgen batch={batch}")
     env = clean_env()
     env["CUDA_VISIBLE_DEVICES"] = "0"
     env["STRATA_GPU_EXPERTS"] = str(model.experts)
@@ -161,7 +170,7 @@ def run_bgen(exe: Path, model: Model, modules: str, prompt_a: tuple[int, ...],
     if extra_env:
         env.update(extra_env)
     proc = subprocess.Popen(
-        serve_args(exe, model, 2, 2048, 128, 8),
+        serve_args(exe, model, batch, 2048, 128, 8, kv_override=kv_override, graphs=graphs),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, bufsize=1, env=env,
     )
@@ -189,35 +198,41 @@ def run_bgen(exe: Path, model: Model, modules: str, prompt_a: tuple[int, ...],
             if line.startswith("READY "):
                 break
         assert proc.stdin is not None
-        proc.stdin.write(
-            f"BCO 1 {command_text(model, prompt_b)}\n"
-            f"BGEN 0 8 temperature=0 {command_text(model, prompt_a)}\n"
-            f"BGEN 1 8 temperature=0 {command_text(model, prompt_b)}\n"
-        )
+        prompts = [prompt_a, prompt_b]
+        if batch == 4:
+            prompts.extend([prompt_a[::-1], prompt_b[::-1]])
+        cmds = [f"BCO {s} {command_text(model, prompts[s])}\n" for s in range(1, batch)]
+        for slot in range(batch):
+            cmds.append(f"BGEN {slot} {max_new} temperature=0 {command_text(model, prompts[slot])}\n")
+        proc.stdin.write("".join(cmds))
         proc.stdin.flush()
+        t_submit = time.monotonic()
         done: set[int] = set()
-        while len(done) < 2:
+        while len(done) < batch:
             line = lines.get(timeout=timeout)
-            require(line is not None, f"{model.name} exited before both BDONE: {''.join(errors)[-4000:]}")
+            require(line is not None, f"{model.name} exited before all BDONE ({len(done)}/{batch}): {''.join(errors)[-4000:]}")
             parts = line.split()
             if parts and parts[0] == "BDONE":
                 done.add(int(parts[1]))
+        bgen_wall = max(time.monotonic() - t_submit, 1e-4)
         proc.stdin.write("QUIT\n")
         proc.stdin.close()
         proc.wait(timeout=30)
         require(proc.returncode == 0,
                 f"{model.name} {modules} exited {proc.returncode}: {''.join(errors)[-4000:]}")
-        return subprocess.CompletedProcess(
+        res = subprocess.CompletedProcess(
             proc.args, proc.returncode, "".join(output), "".join(errors)
         )
+        res.wall_s = bgen_wall  # type: ignore[attr-defined]
+        return res
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
 
 
-def parse_bgen(stdout: str, expected: int = 8) -> dict[int, list[int]]:
-    tokens: dict[int, list[int]] = {0: [], 1: []}
+def parse_bgen(stdout: str, expected: int = 8, batch: int = 2) -> dict[int, list[int]]:
+    tokens: dict[int, list[int]] = {s: [] for s in range(batch)}
     done: set[int] = set()
     pending: int | None = None
     for line in stdout.splitlines():
@@ -247,9 +262,9 @@ def parse_bgen(stdout: str, expected: int = 8) -> dict[int, list[int]]:
             require(finish == "length", f"slot {slot} finished {finish}, expected length")
             done.add(slot)
     require(pending is None, "BGEN left an uncommitted T token")
-    require(done == {0, 1}, f"BGEN did not finish both slots: {done}")
-    require(all(len(tokens[slot]) == expected for slot in (0, 1)),
-            f"BGEN token counts {[len(tokens[s]) for s in (0, 1)]} != {expected}")
+    require(done == set(range(batch)), f"BGEN did not finish all {batch} slots: {done}")
+    require(all(len(tokens[slot]) == expected for slot in range(batch)),
+            f"BGEN token counts {[len(tokens[s]) for s in range(batch)]} != {expected}")
     return tokens
 
 
@@ -368,7 +383,16 @@ def check_trim(exe: Path, model: Model) -> None:
 def checkpoint_dir() -> Path:
     root = Path.cwd()
     build = root / "build"
-    return build if build.is_dir() else root
+    preferred = build if build.is_dir() else root
+    tmp = Path(tempfile.gettempdir())
+    try:
+        pref_free = shutil.disk_usage(preferred).free
+        tmp_free = shutil.disk_usage(tmp).free
+        if pref_free < 6 * (1024 ** 3) and tmp_free > pref_free:
+            return tmp
+    except OSError:
+        pass
+    return preferred
 
 
 def check_checkpoint(exe: Path, model: Model) -> None:
@@ -414,11 +438,447 @@ def check_checkpoint(exe: Path, model: Model) -> None:
         print(f"PASS checkpoint {model.name}: bytes={enabled_state.stat().st_size} tokens={enabled_first + enabled_tokens}")
 
 
+@dataclass(frozen=True)
+class Qwen4OrthoCase:
+    name: str
+    modules: str
+    mode: str                    # "gen" | "bgen" | "save_restore"
+    graphs: bool
+    env: tuple[tuple[str, str], ...]
+    token_contract: str          # "baseline" | "exact" | "bounded" | "shifted"
+    required_traces: tuple[str, ...]
+    forbidden_traces: tuple[str, ...] = ()
+    min_prefill_ratio: float = 0.0
+    min_decode_ratio: float = 0.0
+    differs_from: str | None = None
+    baseline_key: str | None = None
+    prompt_len: int = 288
+    max_new: int = 16
+
+
+TRACE_SIGNATURES: dict[str, re.Pattern[str]] = {
+    "tq_saw4": re.compile(r"Qwen4 saw4k4v compressed write\+"),
+    "tq_t4k3v": re.compile(r"Qwen4 turbo4k3v compressed write\+"),
+    "bfla_reg": re.compile(r"registered CUDA V2 provider HERD_BFLA"),
+    "bfla_hit": re.compile(r"BFLA CUDA V2 Qwen4 attention"),
+    "hachi_v2": re.compile(r"HachiWare CUDA V2 Qwen4 attention"),
+    "leap": re.compile(r"Qwen4 sigmoid GDN compact state"),
+    "leap_hit": re.compile(r"\[herd-leapquant\] Qwen4 GDN hit"),
+    "bcd": re.compile(r"(?:\[herd-batch-copy\]|prefill over decode: prefill active)"),
+    "grouped": re.compile(
+        r"\[herd\] grouped-moe Qwen4 CUDA (?:card|resident|prefill) type=\d+ host launches=[1-9]\d*"
+    ),
+    "grouped_card": re.compile(
+        r"\[herd\] grouped-moe Qwen4 CUDA card type=\d+ host launches=[1-9]\d*"
+    ),
+    "grouped_resident": re.compile(
+        r"\[herd\] grouped-moe Qwen4 CUDA resident type=\d+ host launches=[1-9]\d*"
+    ),
+    "grouped_prefill": re.compile(
+        r"\[herd\] grouped-moe Qwen4 CUDA prefill type=\d+ host launches=[1-9]\d*"
+    ),
+    "trim": re.compile(r"\[herd-resident-trim\] (?:keep|partial) resident=\d+/\d+"),
+    "ckpt": re.compile(r"checkpoint heap is pooled"),
+    "handoff_decode": re.compile(r"\[herd\] inkling-expert-handoff\.decode hits=[1-9]\d*"),
+    "handoff_batch": re.compile(r"\[herd\] inkling-expert-handoff: batch calls=[1-9]\d*"),
+    "yarn": re.compile(r"\[herd\] yarn-rope: (?:Qwen4|qwen4exp) factor="),
+    "native_kv": re.compile(r"\[herd\] Qwen4 native KV"),
+    "seam_inactive": re.compile(r"\[herd\] no seams in this image"),
+}
+
+ALL_QWEN4_MAIN_MODULES = (
+    "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe,"
+    "resident-trim,stable-checkpoint,inkling-expert-handoff"
+)
+NONLOSSY_STRICT_MODULES = (
+    "batch-copy-draft,grouped-moe,"
+    "resident-trim,stable-checkpoint,inkling-expert-handoff"
+)
+NONLOSSY_QWEN4_MODULES = f"leapquant-v3,{NONLOSSY_STRICT_MODULES}"
+ENV_SAW4_ALL = (
+    ("HERD_TQ_KV", "saw4k4v"),
+    ("HERD_BFLA", "1"),
+    ("HERD_BFLA_MIN_KEYS", "256"),
+    ("HERD_HACHI", "1"),
+    ("HERD_HACHI_MIN_KEYS", "128"),
+    ("HERD_LEAP", "1"),
+    ("HERD_PREFILL_OVER_DECODE", "1"),
+    ("HERD_RESIDENT_TRIM_TRACE", "1"),
+    ("HERD_BATCH_COPY_TRACE", "1"),
+)
+ENV_NONLOSSY = (
+    ("HERD_LEAP", "1"),
+    ("HERD_PREFILL_OVER_DECODE", "1"),
+    ("HERD_RESIDENT_TRIM_TRACE", "1"),
+    ("HERD_BATCH_COPY_TRACE", "1"),
+)
+ENV_STRICT_NONLOSSY = (
+    ("HERD_PREFILL_OVER_DECODE", "1"),
+    ("HERD_RESIDENT_TRIM_TRACE", "1"),
+    ("HERD_BATCH_COPY_TRACE", "1"),
+)
+
+# Ordered Constrained Combinatorial Testing (N=8 modules + prompt_len/graphs/batch/archive axes),
+# highest-risk full orthogonal stacks & isolation culprits first.
+QWEN4_NV_CASES: tuple[Qwen4OrthoCase, ...] = (
+    Qwen4OrthoCase(
+        "none_gen_decode_only", "none", "gen", True, (),
+        "baseline", ("seam_inactive",), prompt_len=16, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "none_gen_graphs", "none", "gen", True, (),
+        "baseline", ("seam_inactive",), prompt_len=288, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "none_bgen_graphs", "none", "bgen", True, (),
+        "baseline", ("seam_inactive",), prompt_len=288, max_new=12,
+    ),
+    Qwen4OrthoCase(
+        "none_bgen4_graphs", "none", "bgen4", True, (),
+        "baseline", ("seam_inactive",), prompt_len=288, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "none_bgen_nographs", "none", "bgen", False, (),
+        "baseline", ("seam_inactive",), prompt_len=288, max_new=12,
+    ),
+    Qwen4OrthoCase(
+        "none_bgen_long_graphs", "none", "bgen", True, (),
+        "baseline", ("seam_inactive",), prompt_len=1280, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "none_gen_long_graphs", "none", "gen", True, (),
+        "baseline", ("seam_inactive",), prompt_len=1280, max_new=24,
+    ),
+    Qwen4OrthoCase(
+        "err_grouped_gen_decode_only", "grouped-moe", "gen", True, (),
+        "exact", ("grouped_resident",), min_prefill_ratio=0.0, min_decode_ratio=0.92,
+        baseline_key="none_gen_decode_only", prompt_len=16, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "iso_all_bgen4_no_hachi_saw4k4v", ALL_QWEN4_MAIN_MODULES, "bgen4", True,
+        (("HERD_TQ_KV", "saw4k4v"), ("HERD_LEAP", "1"), ("HERD_PREFILL_OVER_DECODE", "1"),
+         ("HERD_RESIDENT_TRIM_TRACE", "1"), ("HERD_BATCH_COPY_TRACE", "1")),
+        "bounded",
+        ("tq_saw4", "leap", "leap_hit", "bcd", "grouped_resident", "grouped_prefill", "trim", "ckpt", "handoff_decode", "handoff_batch"),
+        ("native_kv",), min_prefill_ratio=0.98, min_decode_ratio=0.98,
+        baseline_key="none_bgen4_graphs", prompt_len=288, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "err_all_bgen4_graphs_saw4k4v", ALL_QWEN4_MAIN_MODULES, "bgen4", True, ENV_SAW4_ALL,
+        "bounded",
+        ("tq_saw4", "bfla_reg", "hachi_v2", "leap", "leap_hit",
+         "bcd", "grouped_resident", "grouped_prefill", "trim", "ckpt", "handoff_decode", "handoff_batch"),
+        ("native_kv",), min_prefill_ratio=0.93, min_decode_ratio=0.72,
+        baseline_key="none_bgen4_graphs", prompt_len=288, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "err_grouped_bgen4_graphs", "grouped-moe", "bgen4", True, (),
+        "exact", ("grouped_resident", "grouped_prefill"), min_prefill_ratio=0.98, min_decode_ratio=0.98,
+        baseline_key="none_bgen4_graphs", prompt_len=288, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "err_all_bgen_long_graphs_saw4k4v", ALL_QWEN4_MAIN_MODULES, "bgen", True, ENV_SAW4_ALL,
+        "bounded",
+        ("tq_saw4", "bfla_reg", "bfla_hit", "hachi_v2", "leap", "leap_hit",
+         "bcd", "grouped_resident", "grouped_prefill", "trim", "ckpt", "handoff_decode", "handoff_batch"),
+        ("native_kv",), min_prefill_ratio=0.95, min_decode_ratio=0.90,
+        baseline_key="none_bgen_long_graphs", prompt_len=1280, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "err_all_bgen_graphs_saw4k4v", ALL_QWEN4_MAIN_MODULES, "bgen", True, ENV_SAW4_ALL,
+        "bounded",
+        ("tq_saw4", "bfla_reg", "hachi_v2", "leap", "leap_hit",
+         "bcd", "grouped_resident", "grouped_prefill", "trim", "ckpt", "handoff_decode", "handoff_batch"),
+        ("native_kv",), min_prefill_ratio=0.93, min_decode_ratio=0.74,
+        baseline_key="none_bgen_graphs", prompt_len=288, max_new=12,
+    ),
+    Qwen4OrthoCase(
+        "err_all_gen_long_graphs_saw4k4v", ALL_QWEN4_MAIN_MODULES, "gen", True, ENV_SAW4_ALL,
+        "bounded",
+        ("tq_saw4", "bfla_reg", "bfla_hit", "hachi_v2", "leap", "leap_hit",
+         "bcd", "grouped_prefill", "trim", "ckpt", "handoff_decode"),
+        ("native_kv",), min_prefill_ratio=0.90, min_decode_ratio=0.90,
+        baseline_key="none_gen_long_graphs", prompt_len=1280, max_new=24,
+    ),
+    Qwen4OrthoCase(
+        "err_save_restore_all_yarn",
+        f"{ALL_QWEN4_MAIN_MODULES},yarn-rope", "save_restore", True,
+        ENV_SAW4_ALL + (("HERD_YARN_FACTOR", "4"), ("HERD_YARN_EXT_FACTOR", "0")),
+        "bounded",
+        ("tq_saw4", "bfla_reg", "hachi_v2", "leap", "grouped", "trim", "ckpt", "yarn"),
+        ("native_kv",), prompt_len=288, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "err_all_bgen_nographs_turbo4k3v", ALL_QWEN4_MAIN_MODULES, "bgen", False,
+        (("HERD_TQ_KV", "turbo4k3v"),) + ENV_SAW4_ALL[1:],
+        "bounded",
+        ("tq_t4k3v", "bfla_reg", "hachi_v2", "leap", "leap_hit",
+         "bcd", "grouped", "trim", "ckpt", "handoff_decode"),
+        ("native_kv",), min_prefill_ratio=0.92, min_decode_ratio=0.66,
+        baseline_key="none_bgen_nographs", prompt_len=288, max_new=12,
+    ),
+    Qwen4OrthoCase(
+        "iso_tq_bgen_graphs", "turboquant-kv", "bgen", True,
+        (("HERD_TQ_KV", "saw4k4v"), ("HERD_BFLA", "1"), ("HERD_BFLA_MIN_KEYS", "256"),
+         ("HERD_HACHI", "1"), ("HERD_HACHI_MIN_KEYS", "128")),
+        "bounded", ("tq_saw4", "bfla_reg", "bfla_hit", "hachi_v2"),
+        ("native_kv",), min_prefill_ratio=0.90, min_decode_ratio=0.74,
+        baseline_key="none_bgen_long_graphs", prompt_len=1280, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "iso_tq_saw4_gen_graphs", "turboquant-kv", "gen", True,
+        (("HERD_TQ_KV", "saw4k4v"),),
+        "bounded", ("tq_saw4",),
+        ("native_kv",), min_prefill_ratio=0.96, min_decode_ratio=0.96,
+        baseline_key="none_gen_graphs", prompt_len=288, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "iso_grouped_bgen_graphs", "grouped-moe", "bgen", True, (),
+        "exact", ("grouped_resident", "grouped_prefill"), min_prefill_ratio=0.97, min_decode_ratio=0.97,
+        baseline_key="none_bgen_graphs", prompt_len=288, max_new=12,
+    ),
+    Qwen4OrthoCase(
+        "iso_leap_bgen_graphs", "leapquant-v3", "bgen", True, (("HERD_LEAP", "1"),),
+        "bounded", ("leap", "leap_hit"), min_prefill_ratio=0.94, min_decode_ratio=0.90,
+        baseline_key="none_bgen_graphs", prompt_len=288, max_new=12,
+    ),
+    Qwen4OrthoCase(
+        "iso_strict_nonlossy_gen_graphs", NONLOSSY_STRICT_MODULES, "gen", True, ENV_STRICT_NONLOSSY,
+        "exact",
+        ("bcd", "grouped", "trim", "ckpt", "handoff_decode", "handoff_batch"),
+        min_prefill_ratio=0.96, min_decode_ratio=0.96,
+        baseline_key="none_gen_graphs", prompt_len=288, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "iso_nonlossy_bgen_graphs", NONLOSSY_QWEN4_MODULES, "bgen", True, ENV_NONLOSSY,
+        "bounded",
+        ("leap", "leap_hit", "bcd", "grouped", "trim", "ckpt", "handoff_decode", "handoff_batch"),
+        min_prefill_ratio=0.96, min_decode_ratio=0.92,
+        baseline_key="none_bgen_graphs", prompt_len=288, max_new=12,
+    ),
+    Qwen4OrthoCase(
+        "iso_nonlossy_gen_graphs", NONLOSSY_QWEN4_MODULES, "gen", True, ENV_NONLOSSY,
+        "bounded",
+        ("leap", "leap_hit", "bcd", "grouped", "trim", "ckpt", "handoff_decode", "handoff_batch"),
+        min_prefill_ratio=0.96, min_decode_ratio=0.96,
+        baseline_key="none_gen_graphs", prompt_len=288, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "iso_tq_bfla_hachi_gen_graphs", "turboquant-kv", "gen", True,
+        (("HERD_TQ_KV", "saw4k4v"), ("HERD_BFLA", "1"), ("HERD_BFLA_MIN_KEYS", "256"),
+         ("HERD_HACHI", "1"), ("HERD_HACHI_MIN_KEYS", "128")),
+        "bounded", ("tq_saw4", "bfla_reg", "bfla_hit", "hachi_v2"),
+        ("native_kv",), min_prefill_ratio=0.90, min_decode_ratio=0.90,
+        baseline_key="none_gen_long_graphs", prompt_len=1280, max_new=24,
+    ),
+    Qwen4OrthoCase(
+        "iso_grouped_gen_graphs", "grouped-moe", "gen", True, (),
+        "exact", ("grouped_prefill",), min_prefill_ratio=0.96, min_decode_ratio=0.96,
+        baseline_key="none_gen_graphs", prompt_len=288, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "iso_handoff_gen_graphs", "inkling-expert-handoff", "gen", True, (),
+        "exact", ("handoff_decode", "handoff_batch"),
+        min_prefill_ratio=0.96, min_decode_ratio=0.96,
+        baseline_key="none_gen_graphs", prompt_len=288, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "iso_yarn_all_gen_graphs",
+        f"{ALL_QWEN4_MAIN_MODULES},yarn-rope", "gen", True,
+        ENV_SAW4_ALL + (("HERD_YARN_FACTOR", "4"), ("HERD_YARN_EXT_FACTOR", "0")),
+        "shifted",
+        ("tq_saw4", "bfla_reg", "bfla_hit", "hachi_v2", "leap", "grouped", "trim", "ckpt", "yarn"),
+        ("native_kv",), differs_from="err_all_gen_long_graphs_saw4k4v",
+        prompt_len=1280, max_new=24,
+    ),
+)
+
+
+def qwen4_ortho_prompts(length: int = 288) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    prompt_a = tuple((i * 13 + 16) % 200 + 11 for i in range(length))
+    prompt_b = tuple((i * 17 + 23) % 200 + 11 for i in range(length))
+    return prompt_a, prompt_b
+
+
+def parse_done_metrics(stdout: str) -> tuple[int, int, float, float]:
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] == "DONE":
+            return int(parts[1]), int(parts[2]), float(parts[3]), float(parts[4])
+    raise CheckError(f"missing DONE metrics line in stdout:\n{stdout[-2000:]}")
+
+
+def parse_bgen_metrics(stdout: str, batch: int = 2) -> tuple[float, float]:
+    prefill_ms = 0.0
+    bdone_ms: list[float] = []
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] == "DONE":
+            prefill_ms += float(parts[3])
+        elif len(parts) >= 5 and parts[0] == "BDONE":
+            bdone_ms.append(float(parts[4]))
+    require(len(bdone_ms) == batch and prefill_ms > 0.0,
+            f"missing BGEN DONE/BDONE timing lines (got {len(bdone_ms)}/{batch}):\n{stdout[-2000:]}")
+    return prefill_ms, max(bdone_ms)
+
+
+def verify_qwen4_trace_signature(stderr: str, required: tuple[str, ...],
+                                 forbidden: tuple[str, ...]) -> None:
+    missing = [key for key in required if not TRACE_SIGNATURES[key].search(stderr)]
+    leaked = [key for key in forbidden if TRACE_SIGNATURES[key].search(stderr)]
+    require(not missing and not leaked,
+            f"trace signature violation: missing={missing} leaked={leaked}")
+
+
+def _check_no_collapse(name: str, tokens: object) -> None:
+    seqs = list(tokens.values()) if isinstance(tokens, dict) else [tokens]
+    for seq in seqs:
+        if len(seq) < 8:
+            continue
+        cur, best = 1, 1
+        for prev, nxt in zip(seq, seq[1:]):
+            cur = cur + 1 if nxt == prev else 1
+            if cur > best:
+                best = cur
+        min_uniq = 3 if len(seq) >= 12 else 2
+        require(best < 8 and len(set(seq)) >= min_uniq,
+                f"{name} output collapsed (const_run={best}, uniq={len(set(seq))}, seq={seq})")
+
+
+def check_qwen4_nv_orthogonal(exe: Path, model: Model) -> None:
+    baselines: dict[str, object] = {}
+    outputs: dict[str, object] = {}
+    base_perf: dict[str, tuple[float, float]] = {}
+    failures: list[str] = []
+
+    for case in QWEN4_NV_CASES:
+        prompt_a, prompt_b = qwen4_ortho_prompts(case.prompt_len)
+        new_n = case.max_new
+        env = dict(case.env)
+        try:
+            def run_once() -> tuple[object, str, float, float, float]:
+                if case.mode == "gen":
+                    res = run_serve(
+                        exe, model, case.modules,
+                        f"GEN {new_n} temperature=0 top_k=1 {command_text(model, prompt_a)}\nQUIT\n",
+                        batch=0, context=2048, prompt_batch=128, threads=8,
+                        extra_env=env, kv_override="q8_0", graphs=case.graphs,
+                    )
+                    toks = parse_direct_generations(res.stdout, expected=1, per_generation=new_n)[0]
+                    _, n_prompt, p_ms, d_ms = parse_done_metrics(res.stdout)
+                    return toks, res.stderr, n_prompt * 1000.0 / max(p_ms, 0.1), new_n * 1000.0 / max(d_ms, 0.1), 0.0
+                if case.mode in ("bgen", "bgen4"):
+                    batch_n = 4 if case.mode == "bgen4" else 2
+                    res = run_bgen(
+                        exe, model, case.modules, prompt_a, prompt_b,
+                        extra_env=env, max_new=new_n, kv_override="q8_0", graphs=case.graphs, batch=batch_n,
+                    )
+                    toks = parse_bgen(res.stdout, expected=new_n, batch=batch_n)
+                    p_ms, b_ms = parse_bgen_metrics(res.stdout, batch=batch_n)
+                    p_rate = (batch_n * len(prompt_a)) * 1000.0 / max(p_ms, 0.1)
+                    wall_ms = getattr(res, "wall_s", b_ms / 1000.0) * 1000.0
+                    # When HERD_PREFILL_OVER_DECODE preempts decode while sequential slots prefill,
+                    # max(BDONE) double-counts later slots' prefill inside slot 0's BDONE timer;
+                    # use total non-overlapped wall throughput when total prompt exceeds co-read budget.
+                    if env.get("HERD_PREFILL_OVER_DECODE") == "1" and batch_n * len(prompt_a) > 2048:
+                        d_rate = (batch_n * (len(prompt_a) + new_n)) * 1000.0 / max(wall_ms, 0.1)
+                    else:
+                        d_rate = (batch_n * new_n) * 1000.0 / max(b_ms, 0.1)
+                    e2e_rate = (batch_n * (len(prompt_a) + new_n)) * 1000.0 / max(wall_ms, 0.1)
+                    return toks, res.stderr, p_rate, d_rate, e2e_rate
+                if case.mode == "save_restore":
+                    half_n = max(4, new_n // 2)
+                    with tempfile.TemporaryDirectory(prefix="qwen4-nv-sr-", dir=checkpoint_dir()) as work:
+                        state_file = Path(work) / "qwen4-all.state"
+                        first = run_serve(
+                            exe, model, case.modules,
+                            f"GEN {half_n} temperature=0 top_k=1 {command_text(model, prompt_a)}\nSAVE {state_file}\nQUIT\n",
+                            batch=0, context=2048, prompt_batch=128, threads=8,
+                            extra_env=env, kv_override="q8_0", graphs=case.graphs,
+                        )
+                        require("\nSAVED " in first.stdout and state_file.is_file() and state_file.stat().st_size > 0,
+                                f"{case.name}: SAVE failed")
+                        t0 = parse_direct_generations(first.stdout, expected=1, per_generation=half_n)[0]
+                        cont = prompt_a + tuple(t0)
+                        res = run_serve(
+                            exe, model, case.modules,
+                            f"RESTORE {state_file}\nGEN {half_n} temperature=0 top_k=1 {command_text(model, cont)}\nQUIT\n",
+                            batch=0, context=2048, prompt_batch=128, threads=8,
+                            extra_env=env, kv_override="q8_0", graphs=case.graphs,
+                        )
+                        require("\nRESTORED " in res.stdout, f"{case.name}: RESTORE failed")
+                        toks = t0 + parse_direct_generations(res.stdout, expected=1, per_generation=half_n)[0]
+                        bad_env = dict(env)
+                        bad_env["HERD_YARN_FACTOR"] = "off"
+                        bad = run_serve(
+                            exe, model, case.modules, f"RESTORE {state_file}\nQUIT\n",
+                            batch=0, context=2048, prompt_batch=128, threads=8,
+                            extra_env=bad_env, kv_override="q8_0", graphs=case.graphs,
+                        )
+                        require("SERR invalid " in bad.stdout and "\nRESTORED " not in bad.stdout,
+                                f"{case.name}: cross-YaRN RESTORE was not rejected: {bad.stdout}")
+                    return toks, first.stderr + "\n" + res.stderr, 0.0, 0.0, 0.0
+                raise CheckError(f"unknown mode {case.mode}")
+
+            tokens, trace_blob, p_tps, d_tps, e2e_tps = run_once()
+            outputs[case.name] = tokens
+            _check_no_collapse(case.name, tokens)
+            verify_qwen4_trace_signature(trace_blob, case.required_traces, case.forbidden_traces)
+
+            if case.token_contract == "baseline":
+                baselines[case.name] = tokens
+                if case.mode == "bgen":
+                    base_perf[case.name + ":e2e"] = (p_tps, e2e_tps)
+                base_perf[case.name] = (p_tps, d_tps)
+                print(f"BASE {case.name}: prefill={p_tps:.1f} tok/s decode={d_tps:.1f} tok/s")
+                continue
+
+            bkey = case.baseline_key or (f"none_{case.mode}_{'graphs' if case.graphs else 'nographs'}")
+            if case.token_contract == "exact":
+                ref = baselines[bkey]
+                require(tokens == ref, f"{case.name} exact token mismatch vs {bkey}: {tokens} != {ref}")
+            elif case.token_contract == "shifted":
+                require(case.differs_from in outputs, f"{case.name} missing differs_from ref")
+                require(tokens != outputs[case.differs_from],
+                        f"{case.name} YaRN output unexpectedly identical to non-YaRN")
+
+            use_e2e = (env.get("HERD_PREFILL_OVER_DECODE") == "1" and case.mode == "bgen" and
+                       2 * len(prompt_a) > 2048 and (bkey + ":e2e") in base_perf)
+            perf_key = (bkey + ":e2e") if use_e2e else bkey
+            if perf_key in base_perf and p_tps > 0.0:
+                bp, bd = base_perf[perf_key]
+                pr, dr = p_tps / bp, d_tps / bd
+                if (pr < case.min_prefill_ratio or dr < case.min_decode_ratio) and case.mode in ("gen", "bgen", "bgen4"):
+                    _, _, p2, d2, _ = run_once()
+                    if p2 / bp > pr:
+                        p_tps, pr = p2, p2 / bp
+                    if d2 / bd > dr:
+                        d_tps, dr = d2, d2 / bd
+                metric_tag = "e2e" if use_e2e else "decode"
+                print(f"CASE {case.name} (vs {bkey}): prefill={p_tps:.1f} ({pr:.2f}x) {metric_tag}={d_tps:.1f} ({dr:.2f}x)")
+                require(pr >= case.min_prefill_ratio and dr >= case.min_decode_ratio,
+                        f"{case.name} throughput regression vs {bkey}: prefill={pr:.2f}x (<{case.min_prefill_ratio:.2f}x) "
+                        f"{metric_tag}={dr:.2f}x (<{case.min_decode_ratio:.2f}x)")
+            else:
+                print(f"CASE {case.name}: save/restore+reject PASS")
+        except CheckError as err:
+            failures.append(f"{case.name}: {err}")
+            print(f"FAIL {case.name}: {err}")
+
+    require(not failures, "Qwen4 NV orthogonal matrix failures:\n  - " + "\n  - ".join(failures))
+    print(f"PASS qwen4-nv-orthogonal cases={len(QWEN4_NV_CASES)}")
+
+
 def self_test() -> None:
     valid_bgen = "T 10\nBADM 0 1\nT 11\nBADM 1 1\nBT 0 12\nBT 1 13\nBDONE 0 2 length\nBDONE 1 2 length\n"
     require(parse_bgen(valid_bgen, expected=2) == {0: [10, 12], 1: [11, 13]}, "self-test: BGEN parser")
     valid_direct = "PP 64 64 1 64.0\nT 10\nT 11\nT 12\nT 13\nDONE 4 64 1 2.0 length\n"
     require(parse_direct_generations(valid_direct, 1) == [[10, 11, 12, 13]], "self-test: direct parser")
+    require(parse_done_metrics("DONE 16 288 1200.0 600.0 length 0 0 0 1 2\n") == (16, 288, 1200.0, 600.0),
+            "self-test: done metrics parser")
+    require(parse_bgen_metrics("DONE 1 288 2000.0 0.2 length\nDONE 1 288 0.0 0.0 length\n"
+                               "BDONE 0 12 length 600.0\nBDONE 1 12 length 550.0\n") == (2000.0, 600.0),
+            "self-test: bgen metrics parser")
     fake = models()[0]
     trace = "[herd] grouped-moe Qwen4 CUDA card type=17 host launches=3 assignments=48\n"
     require(grouped_hits(trace, fake) == (True, False), "self-test: grouped trace")
@@ -431,6 +891,26 @@ def self_test() -> None:
             "self-test: trim trace")
     checkpoint_hits("[herd] stable-checkpoint: checkpoint heap is pooled\n[herd] stable-checkpoint: live_blocks=1 parked_bytes=2\n", enabled=True)
     checkpoint_hits("[herd] stable-checkpoint: off by HERD_STABLE_CHECKPOINT=0\n", enabled=False)
+    sample_q4_err = (
+        "Qwen4 saw4k4v compressed write+prefill layer=3 rows=128\n"
+        "[herd] registered CUDA V2 provider HERD_BFLA for saw4k4v\n"
+        "[herd] HachiWare CUDA V2 Qwen4 attention visit=3 layer=3\n"
+        "[herd] leapquant-v3: Qwen4 sigmoid GDN compact state\n"
+        "[herd-leapquant] Qwen4 GDN hit rows=128\n"
+        "[herd] prefill over decode: prefill active (paused 0 decode slot(s))\n"
+        "[herd] grouped-moe Qwen4 CUDA prefill type=18 host launches=10 assignments=0\n"
+        "[herd-resident-trim] keep resident=600/10240\n"
+        "[herd] stable-checkpoint: checkpoint heap is pooled\n"
+        "[herd] inkling-expert-handoff.decode hits=800\n"
+        "[herd] inkling-expert-handoff: batch calls=160 shared expert uses=5876\n"
+        "[herd] yarn-rope: qwen4exp factor=4.0000\n"
+    )
+    verify_qwen4_trace_signature(
+        sample_q4_err,
+        ("tq_saw4", "bfla_reg", "hachi_v2", "leap", "leap_hit",
+         "bcd", "grouped", "trim", "ckpt", "handoff_decode", "handoff_batch", "yarn"),
+        ("native_kv",),
+    )
 
     cases: list[tuple[str, Callable[[], None], bool]] = [
         ("bad-bgen-count", lambda: parse_bgen("T 1\nBADM 0 1\nBDONE 0 2 length\nBDONE 1 0 length\n"), False),
@@ -442,6 +922,18 @@ def self_test() -> None:
         ("trim-zero-bytes", lambda: require(any(row[2] > 0 for row in trim_hits("[herd-resident-trim] partial resident=1/2 advised_bytes=0 spans=0\n")), "accepted zero trim bytes"), False),
         ("checkpoint-missing-stats", lambda: checkpoint_hits("[herd] stable-checkpoint: checkpoint heap is pooled\n", enabled=True), False),
         ("checkpoint-disabled-leak", lambda: checkpoint_hits("[herd] stable-checkpoint: checkpoint heap is pooled\n", enabled=False), False),
+        ("q4-missing-yarn", lambda: verify_qwen4_trace_signature(sample_q4_err.replace("factor=", "nope="), ("yarn",), ()), False),
+        ("q4-native-kv-leak", lambda: verify_qwen4_trace_signature(sample_q4_err + "[herd] Qwen4 native KV\n", ("tq_saw4",), ("native_kv",)), False),
+        ("q4-zero-grouped-launch", lambda: verify_qwen4_trace_signature("[herd] grouped-moe Qwen4 CUDA prefill type=18 host launches=0 assignments=0\n", ("grouped",), ()), False),
+        ("q4-resident-must-not-satisfy-card", lambda: verify_qwen4_trace_signature("[herd] grouped-moe Qwen4 CUDA resident type=18 host launches=3 assignments=12\n", ("grouped_card",), ()), False),
+        ("q4-bgen4-parse", lambda: require(len(parse_bgen(
+            "T 1\nBADM 0 1\nT 2\nBADM 1 1\nT 3\nBADM 2 1\nT 4\nBADM 3 1\n"
+            "BDONE 0 1 length\nBDONE 1 1 length\nBDONE 2 1 length\nBDONE 3 1 length\n",
+            expected=1, batch=4,
+        )) == 4, "bgen4 count"), True),
+        ("q4-bgen4-metrics", lambda: require(parse_bgen_metrics(
+            "DONE 1 288 1000.0 0.1 length\n" * 4 + "BDONE 0 8 length 400.0\n" * 4, batch=4,
+        ) == (4000.0, 400.0), "bgen4 metrics"), True),
     ]
     for name, operation, should_pass in cases:
         try:
@@ -455,13 +947,14 @@ def self_test() -> None:
                 f"self-test: {model.name} prompt too short")
         require(max(model.prompt_a + model.prompt_b) < model.vocab,
                 f"self-test: {model.name} token outside vocabulary")
-    print(f"SELF_TEST_PASS cases={len(cases) + 5}")
+    require(len(QWEN4_NV_CASES) >= 10, "self-test: Qwen4 NV orthogonal matrix too small")
+    print(f"SELF_TEST_PASS cases={len(cases) + 8}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", nargs="?", type=Path)
-    parser.add_argument("--suite", choices=("all", "grouped", "trim", "checkpoint"), default="all")
+    parser.add_argument("--suite", choices=("all", "grouped", "trim", "checkpoint", "qwen4-nv-orthogonal"), default="all")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -472,6 +965,14 @@ def main() -> int:
     exe = args.exe.resolve()
     require(exe.is_file(), f"executable not found: {exe}")
     selected = models()
+    if args.suite == "qwen4-nv-orthogonal":
+        qwen4 = selected[0]
+        if not qwen4.path.is_file():
+            print(f"SKIP missing Qwen4 model asset:\n  {qwen4.path}")
+            return 77
+        check_qwen4_nv_orthogonal(exe, qwen4)
+        print("CROSS_MODEL_MATRIX_PASS suites=qwen4-nv-orthogonal")
+        return 0
     missing = [str(model.path) for model in selected if not model.path.is_file()]
     if missing:
         print("SKIP missing model assets:\n  " + "\n  ".join(missing))

@@ -221,7 +221,7 @@ LAYOUTS = ("turbo3v", "turbo4k3v", "saw4k4v")
 def qwen4_paths(exe, diagnostic, model, tmp):
     native_matches(exe, model)
     leap_ok = run(exe, model, selected="leapquant-v3", layout="none", HERD_LEAP="1")
-    assert leap_ok.returncode == 0 and "sigmoid GDN compact state active" in leap_ok.stderr, leap_ok
+    assert leap_ok.returncode == 0 and "Qwen4 sigmoid GDN compact state" in leap_ok.stderr, leap_ok
     files = {layout: tmp / f"qwen4-{layout}.state" for layout in ("none", *LAYOUTS)}
     for layout, file in files.items():
         trace = f"Qwen4 {layout} compressed write+"
@@ -230,7 +230,8 @@ def qwen4_paths(exe, diagnostic, model, tmp):
         if layout == "none":
             assert "compressed write+" not in result.stderr, result
             continue
-        assert f"{trace}decode layer=0 rows=39\n" in result.stderr, result
+        assert f"{trace}prefill layer=0 rows=39\n" in result.stderr, result
+        assert f"{trace}decode layer=0 rows=1\n" in result.stderr, result
         assert f"{trace}qsa layer=1 rows=39\n" in result.stderr, result
         assert file.stat().st_size < files["none"].stat().st_size
         restored = run(exe, model, layout=layout, commands=f"RESTORE {file}\nQUIT\n")

@@ -502,6 +502,200 @@ void run() {
     check(hipGraphDestroy(graph));
     check(hipStreamDestroy(stream));
 }
+
+void check_group_alignment_cct() {
+    enum class WsAlign { aligned, odd_int };
+    enum class QHist { same_anchor, prior1, slice_offset64 };
+    enum class Regime { short_ok, short_fail_tail, long_conc, long_flat1 };
+    enum class Fault { clean, drift_63_64, drift_nan_r1, anchor_nan };
+    struct Case {
+        const char* name;
+        WsAlign ws_align;
+        int anchor;
+        int n;
+        QHist q_hist;
+        int heads;
+        int kv_heads;
+        Regime regime;
+        Fault fault;
+        bool expect_ok;
+        bool expect_sparse;
+        bool expect_tight;
+        uint64_t expect_dense_lo;
+        uint64_t expect_dense_hi;
+        int expect_runs;
+    };
+
+    // Ordered N=6 Constrained Combinatorial Testing matrix (error-prone alignment/corner combos first).
+    const Case cases[] = {
+        // 1. Odd int* workspace (4B aligned, non-8B) + unaligned anchor % 64 == 48 + GQA 16:2 + drift across bit 63/64.
+        {"odd_ws_m48_gqa16_drift63_64", WsAlign::odd_int, 4144, 128, QHist::same_anchor, 16, 2,
+         Regime::short_ok, Fault::drift_63_64, true, true, false, 1ull << 63, (1ull << 0) | (1ull << 63), 4},
+        // 2. Odd int* workspace + heads=1 + odd blocks (65) + long adaptive contraction.
+        {"odd_ws_h1_oddblocks_long_conc", WsAlign::odd_int, 4096, 64, QHist::same_anchor, 1, 1,
+         Regime::long_conc, Fault::clean, true, true, true, 0ull, 0ull, 1},
+        // 3. Odd int* workspace + drift on r=1 with NaN + slice offset (query_pos = anchor - 64).
+        {"odd_ws_slice64_nan_r1", WsAlign::odd_int, 4112, 65, QHist::slice_offset64, 16, 2,
+         Regime::short_ok, Fault::drift_nan_r1, true, true, false, 1ull << 1, 0ull, 3},
+        // 4. Unaligned anchor % 64 == 16 + n=65 + prior(rows=1) + long_conc across 65536-64+1 boundary.
+        {"m16_n65_prior1_long_conc", WsAlign::aligned, 4112, 65, QHist::prior1, 16, 2,
+         Regime::long_conc, Fault::clean, true, true, true, 0ull, 0ull, 1},
+        // 5. Long prompt with 1 flat head (head = heads - 1) must abort adaptive tightening and keep nominal.
+        {"m48_n128_gqa16_long_flat1", WsAlign::aligned, 4144, 128, QHist::same_anchor, 16, 2,
+         Regime::long_flat1, Fault::clean, true, true, false, 0ull, 0ull, 1},
+        // 6. Degenerate group n=1 (consumers == 0) + anchor % 64 == 32 + odd head=1.
+        {"m32_n1_h1_consumers0", WsAlign::aligned, 4128, 1, QHist::same_anchor, 1, 1,
+         Regime::short_ok, Fault::clean, true, true, false, 0ull, 0ull, 1},
+        // 7. Anchor NaN + pre-poisoned stale GroupRoute must fall back dense and zero dense_rows.
+        {"m0_n128_anchor_nan_stale_route", WsAlign::aligned, 4096, 128, QHist::same_anchor, 16, 2,
+         Regime::short_ok, Fault::anchor_nan, true, false, false, 0ull, 0ull, 1},
+        // 8. Protected tail boundary violation (prompt_end = end + protected_tail - 1) must fail closed.
+        {"m16_tail_overlap_reject", WsAlign::aligned, 4112, 64, QHist::same_anchor, 16, 2,
+         Regime::short_fail_tail, Fault::clean, false, false, false, 0ull, 0ull, 0},
+        // 9. Slice offset (query_pos = anchor - 64) + n=128 + drift across bit 63/64.
+        {"slice64_m0_n128_drift63_64", WsAlign::aligned, 4096, 128, QHist::slice_offset64, 16, 2,
+         Regime::short_ok, Fault::drift_63_64, true, true, false, 1ull << 63, (1ull << 0) | (1ull << 63), 4},
+        // 10. Baseline aligned symmetric heads=2, kv=2, clean.
+        {"sym2_m0_n128_clean", WsAlign::aligned, 4096, 128, QHist::same_anchor, 2, 2,
+         Regime::short_ok, Fault::clean, true, true, false, 0ull, 0ull, 1},
+    };
+
+    constexpr int dim = 256, needle_a = 10, needle_b = 20, canary_words = 16;
+    constexpr uint32_t kCanary = 0x5a5a5a5au;
+    for (const auto& tc : cases) {
+        const int anchor = tc.anchor, end = anchor + tc.n, heads = tc.heads, kv = tc.kv_heads;
+        const int width = kv * dim, qwidth = heads * dim;
+        const int query_pos = tc.q_hist == QHist::slice_offset64 ? anchor - 64 :
+                              tc.q_hist == QHist::prior1 ? anchor - 1 : anchor;
+        const int prior_rows = tc.q_hist == QHist::prior1 ? 1 : 0;
+        const int q_total = (end - query_pos) + prior_rows;
+
+        Config cfg;
+        cfg.enabled = true;
+        cfg.ratio = 0.25f;
+        cfg.min_keys = 256;
+        cfg.sink_blocks = 2;
+        cfg.recent_blocks = 2;
+        cfg.protected_tail = 128;
+        const int prompt_end = tc.regime == Regime::short_fail_tail ? end + cfg.protected_tail - 1 :
+                               (tc.regime == Regime::long_conc || tc.regime == Regime::long_flat1) ? 65536 - kBlockSize + 1 :
+                               end + cfg.protected_tail;
+
+        std::vector<float> keys(size_t(end) * width, 0.f);
+        for (int t = needle_a * kBlockSize; t < (needle_a + 1) * kBlockSize; ++t)
+            for (int kh = 0; kh < kv; ++kh) keys[size_t(t) * width + size_t(kh) * dim + 0] = 4.f;
+        for (int t = needle_b * kBlockSize; t < (needle_b + 1) * kBlockSize; ++t)
+            for (int kh = 0; kh < kv; ++kh) keys[size_t(t) * width + size_t(kh) * dim + 1] = 4.f;
+
+        std::vector<float> queries(size_t(q_total) * qwidth, 0.f);
+        auto set_q = [&](int buf_row, int h, int d, float v) {
+            queries[size_t(buf_row) * qwidth + size_t(h) * dim + d] = v;
+        };
+        const int anchor_buf = anchor - query_pos + prior_rows;
+        if (tc.q_hist == QHist::prior1) {
+            for (int h = 0; h < heads; ++h) set_q(0, h, 0, 64.f);
+        } else if (tc.q_hist == QHist::slice_offset64) {
+            for (int h = 0; h < heads; ++h) set_q(anchor_buf - 2, h, 0, 64.f);
+        } else {
+            for (int h = 0; h < heads; ++h)
+                if (!(tc.regime == Regime::long_flat1 && h == heads - 1)) set_q(anchor_buf, h, 0, 64.f);
+        }
+        for (int r = 1; r < tc.n; ++r) {
+            const bool drift = (tc.fault == Fault::drift_63_64 && (r == 63 || r == 64 || r == tc.n - 1));
+            for (int h = 0; h < heads; ++h) {
+                if (tc.regime == Regime::long_flat1 && h == heads - 1) continue;
+                set_q(anchor_buf + r, h, drift ? 1 : 0, 64.f);
+            }
+        }
+        if (tc.fault == Fault::drift_nan_r1 && tc.n > 1)
+            set_q(anchor_buf + 1, 0, 0, std::numeric_limits<float>::quiet_NaN());
+        if (tc.fault == Fault::anchor_nan)
+            set_q(anchor_buf, 0, 0, std::numeric_limits<float>::quiet_NaN());
+
+        Device dk(keys.size()), dq(queries.size());
+        check(hipMemcpy(dk.p, keys.data(), keys.size() * sizeof(float), hipMemcpyHostToDevice));
+        check(hipMemcpy(dq.p, queries.data(), queries.size() * sizeof(float), hipMemcpyHostToDevice));
+
+        LayerIndex idx;
+        idx.ensure_capacity(end, kv);
+        update_index_f32(idx, dk.p, 0, end, kv, dim, nullptr);
+        if (prior_rows > 0) idx.remember_queries(dq.p, query_pos, prior_rows, heads, nullptr);
+
+        const size_t pw = group_plan_words(end);
+        const size_t ww = group_workspace_words(end, heads);
+        const size_t ws_off = tc.ws_align == WsAlign::odd_int ? 1 : 0;
+        Device plan_buf(canary_words + pw + canary_words);
+        Device work_buf(canary_words + ws_off + ww + canary_words);
+        std::vector<uint32_t> plan_init(canary_words + pw + canary_words, kCanary);
+        std::vector<uint32_t> work_init(canary_words + ws_off + ww + canary_words, kCanary);
+        check(hipMemcpy(plan_buf.p, plan_init.data(), plan_init.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+        check(hipMemcpy(work_buf.p, work_init.data(), work_init.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+
+        Device routing((sizeof(GroupRoute) + sizeof(float) - 1) / sizeof(float));
+        GroupRoute stale{{0xffffffffffffffffull, 0xffffffffffffffffull}, 12345};
+        check(hipMemcpy(routing.p, &stale, sizeof(stale), hipMemcpyHostToDevice));
+
+        const float* cur_q = dq.p + size_t(prior_rows) * qwidth;
+        int* plan_ptr = reinterpret_cast<int*>(plan_buf.p) + canary_words;
+        int* work_ptr = reinterpret_cast<int*>(work_buf.p) + canary_words + ws_off;
+        const bool ok = plan_prefill_group(idx, cfg, cur_q, query_pos, anchor, end, heads, kv,
+            prompt_end, plan_ptr, reinterpret_cast<GroupRoute*>(routing.p), work_ptr, ww, nullptr);
+        require(ok == tc.expect_ok, tc.name);
+        if (!ok) continue;
+
+        GroupRoute route{};
+        check(hipMemcpy(&route, routing.p, sizeof(route), hipMemcpyDeviceToHost));
+        std::vector<uint32_t> plan_host(plan_init.size()), work_host(work_init.size());
+        check(hipMemcpy(plan_host.data(), plan_buf.p, plan_host.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
+        check(hipMemcpy(work_host.data(), work_buf.p, work_host.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
+        for (int c = 0; c < canary_words; ++c) {
+            require(plan_host[c] == kCanary && plan_host[canary_words + pw + c] == kCanary, tc.name);
+            require(work_host[c] == kCanary && work_host[canary_words + ws_off + ww + c] == kCanary, tc.name);
+        }
+        if (ws_off) require(work_host[canary_words] == kCanary, tc.name);
+
+        const int blocks = int(pw);
+        const int budget = std::min(anchor, std::max(cfg.min_keys,
+            std::min(kMaxKeys, int(std::ceil(double(cfg.ratio) * anchor)))));
+        const int prefix = anchor / kBlockSize;
+        const int sink = std::min(cfg.sink_blocks, blocks);
+        const int recent = std::max(sink, prefix - cfg.recent_blocks);
+        const int nominal_blocks = std::max(sink + blocks - recent, (budget + kBlockSize - 1) / kBlockSize);
+        const int tight_blocks = std::max(std::min(nominal_blocks, (cfg.min_keys + kBlockSize - 1) / kBlockSize),
+            nominal_blocks * 3 / 4);
+        const int expected_keep_blocks = tc.expect_tight ? tight_blocks : nominal_blocks;
+        const int expected_keys = tc.expect_sparse ?
+            expected_keep_blocks * kBlockSize - (blocks * kBlockSize - end) : end;
+        require(route.keys == expected_keys, tc.name);
+        require(route.dense_rows[0] == tc.expect_dense_lo && route.dense_rows[1] == tc.expect_dense_hi, tc.name);
+
+        const int kept_blocks = (route.keys + kBlockSize - 1) / kBlockSize;
+        std::vector<int> ids(size_t(kept_blocks), -1);
+        check(hipMemcpy(ids.data(), plan_ptr, size_t(kept_blocks) * sizeof(int), hipMemcpyDeviceToHost));
+        require(std::is_sorted(ids.begin(), ids.end()) &&
+                std::adjacent_find(ids.begin(), ids.end()) == ids.end(), tc.name);
+        if (tc.expect_sparse) {
+            require(kept_blocks == expected_keep_blocks, tc.name);
+            require(ids.back() == blocks - 1 && std::binary_search(ids.begin(), ids.end(), needle_a), tc.name);
+        } else {
+            require(kept_blocks == blocks && ids.front() == 0 && ids.back() == blocks - 1, tc.name);
+        }
+
+        int runs = 0, covered = 0;
+        attend_group_runs(route, plan_ptr, anchor, end, [&](int at, int rows, const GroupPlan* gp) {
+            require(at == anchor + covered && rows > 0 && at + rows <= end, tc.name);
+            if (!tc.expect_sparse) require(gp == nullptr, tc.name);
+            else {
+                const bool expect_dense = route.dense(at - anchor);
+                require((gp == nullptr) == expect_dense, tc.name);
+                if (gp) require(gp->blocks == plan_ptr && gp->keys == route.keys, tc.name);
+            }
+            covered += rows;
+            ++runs;
+        });
+        require(covered == tc.n && runs == tc.expect_runs, tc.name);
+    }
+}
 }
 int main() {
     int device = 0;
@@ -510,5 +704,6 @@ int main() {
     check_chunked_reuse();
     check_grouped_terminus();
     check_decode_gap();
+    check_group_alignment_cct();
     std::puts("bfla v5 causal index tests passed");
 }

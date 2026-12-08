@@ -42,6 +42,7 @@ decltype(&gemm_iq_i8_grouped) original_prefill;
 decltype(&gemv_f32) original_fp32;
 decltype(&gemv_pair) original_fp32_pair;
 void (*original_shared)(Qwen35*, const Layer&, int, int);
+void (*original_q4_shared)(Qwen4*, const Layer&, int, int);
 #endif
 bool (*original_route_card)(Qwen35*, int, int, int32_t*, float*);
 bool (*original_q4_route_card)(Qwen4*, int, int, int32_t*, float*);
@@ -255,7 +256,7 @@ void swiglu_rows(const float* gate_up, float* out, int width, int count, float l
     auto* c = current_route;
     if (!c ||
 #if !defined(STRATA_USE_HIP)
-        !c->ready || (c->model != Family::inkling && c->model != Family::sage) ||
+        !c->ready || (c->model != Family::inkling && c->model != Family::sage && c->model != Family::qwen4) ||
 #endif
         gate_up != c->engine->g_ || out != c->engine->h_ || stream != c->engine->st_ ||
         width != c->engine->n_ff_exp_ || width % 32 || (scales && (scales->gate || scales->up) && !scales->ids)) {
@@ -420,16 +421,17 @@ bool pair(int type, const void* a, const void* b, const void* x, float* ya, floa
 }
 
 #if defined(STRATA_USE_HIP)
-void shared(Qwen35* e, const Layer& layer, int index, int rows) {
+template<class E, class Orig>
+void shared_impl(E* e, const Layer& layer, int index, int rows, Orig orig, bool defer_sum) {
     const auto& down = layer.sh_down;
     const auto& gate = e->blocks_[index].sh_gate_inp;
     const auto& sh_gate = layer.sh_gate;
     const auto& sh_up = layer.sh_up;
-    if (rows < 1 || rows > gm::max_rows || down.type != ggml_q8_0 || down.n_in != 512 || down.scale != 1.0f ||
-        gate.type != ggml_f32 || gate.n_in != gm::fp32_k || gate.n_out != 1 || gate.scale != 1.0f ||
-        e->n_ff_shexp_ != down.n_in || !native_mmvq_multi_exact() ||
+    if (defer_sum || rows < 1 || rows > gm::max_rows || down.type != ggml_q8_0 || down.n_in != 512 ||
+        down.scale != 1.0f || gate.type != ggml_f32 || gate.n_in != gm::fp32_k || gate.n_out != 1 ||
+        gate.scale != 1.0f || e->n_ff_shexp_ != down.n_in || !native_mmvq_multi_exact() ||
         native_q8_0_packed_lookup(down.p, nullptr, nullptr, nullptr, nullptr)) {
-        original_shared(e, layer, index, rows);
+        orig(e, layer, index, rows);
         return;
     }
     const bool pair_q8 = e->xq_ && sh_gate.p && sh_up.p && sh_gate.type == ggml_q8_0 && sh_up.type == ggml_q8_0 &&
@@ -449,12 +451,21 @@ void shared(Qwen35* e, const Layer& layer, int index, int rows) {
     gm::gated_down(down.p, e->q8_, e->fo_, down.n_out, rows, e->sg_, e->st_);
 }
 
+void shared(Qwen35* e, const Layer& layer, int index, int rows) {
+    shared_impl(e, layer, index, rows, original_shared, false);
+}
+
+void q4_shared(Qwen4* e, const Layer& layer, int index, int rows) {
+    shared_impl(e, layer, index, rows, original_q4_shared, e->moe_sum_later(rows));
+}
+
 bool routed_prefill(int type, const void* w, size_t stride, int n, int k, const void* x, int64_t rows,
                     const int32_t* bounds, int matrices, int max_rows, const int32_t* ids, float* y, int64_t ld,
                     void* stream, const int32_t* from, const int64_t* offsets) {
-    const bool gate_up = k == 2048 && n == 1024;
-    const bool iq3 = (type == 18 || type == 21) && (gate_up || (k == 512 && n == 2048));
-    const bool iq2 = (type == 17 || type == 22) && gate_up;
+    const bool gate_up = k == 2048 && (n == 1024 || n == 512);
+    const bool down = k == 512 && n == 2048;
+    const bool iq3 = (type == 18 || type == 21) && (gate_up || down);
+    const bool iq2 = (type == 17 || type == 22) && (gate_up || down);
     // These tiles keep the stock accumulation order without its LDS/VGPR pressure.
     if ((iq3 || iq2) && bounds && max_rows > 16 &&
         gemm_iq_i8_takes(type, k) &&
@@ -473,8 +484,7 @@ void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const 
     }
 #if defined(STRATA_USE_HIP)
     // Use the prompt's planar INT8 buffer, not the decode Q8_1 image.
-    const bool shape = (w.n_in == 2048 && (w.n_out == 512 || w.n_out == 4096 || w.n_out == 8192)) ||
-                       (w.n_in == 4096 && w.n_out == 2048);
+    const bool shape = (w.n_in == 2048 || w.n_in == 4096) && w.n_out > 0 && w.n_out % 64 == 0;
     if (w.type == ggml_q8_0 && shape && rows >= 512 && rows <= 65535 * 64 &&
         e->mmq_ && !e->prompt_lent_ && !e->work_lent_ && Mmq::int8(w.type, w.n_in)) {
         Mmq::quantize(x, nullptr, e->mqx_, w.type, w.n_in, w.n_in, rows, e->st_);
@@ -541,6 +551,7 @@ int register_seams() {
         {"_ZN6strata4poly8gemv_f32EPKfS2_PfiiiiPv", "grouped-moe.fp32", herd::raw(&fp32), reinterpret_cast<void**>(&original_fp32), Pad::clang},
         {"_ZN6strata4poly9gemv_pairEiPKvS2_PKfPfS5_iiiiPv", "grouped-moe.fp32-pair", herd::raw(&fp32_pair), reinterpret_cast<void**>(&original_fp32_pair), Pad::clang},
         {"_ZN6strata4poly6Qwen3510moe_sharedERKNS0_5LayerEii", "grouped-moe.shared-decode", herd::raw(&shared), reinterpret_cast<void**>(&original_shared)},
+        {"_ZN6strata4poly5Qwen410moe_sharedERKNS0_5LayerEii", "grouped-moe.qwen4-shared-decode", herd::raw(&q4_shared), reinterpret_cast<void**>(&original_q4_shared)},
 #endif
         {"_ZN6strata4poly6Qwen3510route_cardEiiPiPf", "grouped-moe.route-group", herd::raw(&route_card), reinterpret_cast<void**>(&original_route_card)},
         {"_ZN6strata4poly5Qwen410route_cardEiiPiPf", "grouped-moe.qwen4-route-group", herd::raw(&q4_route_card), reinterpret_cast<void**>(&original_q4_route_card)},

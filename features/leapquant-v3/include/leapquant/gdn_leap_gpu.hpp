@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace strata::poly { class Qwen35; }
+namespace strata::poly { class Qwen35; class Qwen4; }
 
 namespace herd::leapquant {
 
@@ -118,7 +118,8 @@ void leap_gdn_step(
     float* snap,
     std::size_t stride,
     unsigned snaps,
-    const Config& cfg);
+    const Config& cfg,
+    void* out_q8 = nullptr);
 
 // Compact-stride compressed-state replacement for strata::poly::gdn_step_seqs (dim == 128).
 void leap_gdn_step_seqs(
@@ -137,7 +138,8 @@ void leap_gdn_step_seqs(
     int rows,
     float norm_eps,
     void* stream,
-    const Config& cfg);
+    const Config& cfg,
+    void* out_q8 = nullptr);
 
 // One verifier's slot order for all layers. Rows are packed in slot order:
 // an anchor for every slot and a second row only for bits in offers.
@@ -148,6 +150,16 @@ struct VerifyBatch {
     float* past[kMax] = {};   // [channels][3], in upstream conv4 order
     float* state[kMax] = {};  // [heads][kPackedHeadFloats]
 };
+
+// PLE conv_in history plan for Qwen4 batched speculative verification.
+struct PleVerifyPlan {
+    static constexpr int kMax = VerifyBatch::kMax;
+    int n = 0;
+    std::uint32_t offers = 0;
+    float* hist[kMax] = {};
+};
+static_assert(sizeof(PleVerifyPlan) <= sizeof(VerifyBatch),
+              "PleVerifyPlan must fit in a trailing VerifyBatch slot");
 
 // A transaction reserves this many bytes per layer for max_offers (<= 8),
 // not per live slot. Use channels = (2 * keys + heads) * kHeadDim.
@@ -162,14 +174,16 @@ std::size_t leap_gdn_verify_bytes(int max_offers, int heads, int channels);
 void leap_gdn_verify_layer(const VerifyBatch& batch, float* workspace,
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
-    float* out, int heads, int keys, float eps, void* stream, const Config& cfg);
+    float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
+    void* out_q8 = nullptr);
 
 // Graph variant: batch resides in device memory. Its pointers, offer mask and
 // row offsets can change before replay; only the number of live slots is fixed.
 void leap_gdn_verify_layer_device(const VerifyBatch* batch, int slots, float* workspace,
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
-    float* out, int heads, int keys, float eps, void* stream, const Config& cfg);
+    float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
+    void* out_q8 = nullptr);
 
 // Settle a layer using the same batch, workspace, stream and config as
 // verify_layer. A bit in kept (a subset of offers) publishes row two.
@@ -192,6 +206,14 @@ void prepare_batch_verifier_v2(strata::poly::Qwen35&, VerifyBatch* host, VerifyB
     const int* slots, int count, std::uint32_t offers_packed);
 void settle_batch_verifier_v2(strata::poly::Qwen35&, const int* slots, int count,
     std::uint32_t offers_packed, std::uint32_t kept_packed);
+void prepare_batch_verifier(strata::poly::Qwen4&, VerifyBatch* host, VerifyBatch* device,
+    const int* slots, int count, unsigned offers);
+void settle_batch_verifier(strata::poly::Qwen4&, const int* slots, int count,
+    unsigned offers, unsigned kept);
+void prepare_batch_verifier_v2(strata::poly::Qwen4&, VerifyBatch* host, VerifyBatch* device,
+    const int* slots, int count, std::uint32_t offers_packed);
+void settle_batch_verifier_v2(strata::poly::Qwen4&, const int* slots, int count,
+    std::uint32_t offers_packed, std::uint32_t kept_packed);
 
 // Full V2 arena for opt_.batch >= 2: eight deferred records per layer,
 // followed by one reusable layer of four virtual slots.
@@ -203,14 +225,28 @@ std::size_t leap_gdn_verify_bytes_v2(int layers, int heads, int channels);
 void leap_gdn_verify_layer_v2(const VerifyBatch& batch, float* workspace, PackedHead* virtual_heads,
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
-    float* out, int heads, int keys, float eps, void* stream, const Config& cfg);
+    float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
+    void* out_q8 = nullptr);
 void leap_gdn_verify_layer_device_v2(const VerifyBatch* batch, int slots, float* workspace,
     PackedHead* virtual_heads, const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
-    float* out, int heads, int keys, float eps, void* stream, const Config& cfg);
+    float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
+    void* out_q8 = nullptr);
 void leap_gdn_verify_keep_layers_v2(const VerifyBatch& batch, const float* workspace, std::uint32_t kept_packed,
     int heads, int keys, int layers, std::size_t layer_floats, std::size_t workspace_floats,
     void* stream, const Config& cfg);
+
+// Qwen4 PLE conv1d + residual for multi-slot speculative verification.
+// Anchors commit in-place to hist[slot]; draft conv_in rows stage in ple_ws
+// ([max_drafts][channels]) and only advance hist[slot] on leap_q4_ple_keep.
+void leap_q4_ple_conv_res_verify(const PleVerifyPlan& plan, float* ple_ws,
+    const float* conv_in, const float* gated, const float* w_conv, float* hidden,
+    int channels, int conv_k, int dil, void* stream, bool v2);
+void leap_q4_ple_conv_res_verify_device(const PleVerifyPlan* plan, int slots, float* ple_ws,
+    const float* conv_in, const float* gated, const float* w_conv, float* hidden,
+    int channels, int conv_k, int dil, void* stream, bool v2);
+void leap_q4_ple_keep(const PleVerifyPlan& plan, const float* ple_ws, std::uint32_t kept_packed,
+    int channels, int hist_len, void* stream, bool v2);
 
 // Chunkwise WY prefill: FP32 through the full prompt block and a single
 // compact encode at the boundary. The FP32 primitive uses caller-owned

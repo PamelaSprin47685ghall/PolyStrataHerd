@@ -2,6 +2,7 @@
 #include "policy.hpp"
 
 #include "qwen35.hpp"
+#include "qwen4.hpp"
 #if !defined(STRATA_GPU_METAL)
 #include "lfm2moe.hpp"
 #endif
@@ -40,12 +41,31 @@ void settle_batch_verifier_v2(strata::poly::Qwen35&, const int*, int, uint32_t, 
 void settle_batch_verifier(strata::poly::Qwen35&, const int*, int, unsigned, unsigned) __attribute__((weak));
 void prepare_batch_verifier(strata::poly::Qwen35&, VerifyBatch*, VerifyBatch*, const int*, int,
                             unsigned) __attribute__((weak));
+void prepare_batch_verifier_v2(strata::poly::Qwen4&, VerifyBatch*, VerifyBatch*, const int*, int, uint32_t) __attribute__((weak));
+void settle_batch_verifier_v2(strata::poly::Qwen4&, const int*, int, uint32_t, uint32_t) __attribute__((weak));
+void settle_batch_verifier(strata::poly::Qwen4&, const int*, int, unsigned, unsigned) __attribute__((weak));
+void prepare_batch_verifier(strata::poly::Qwen4&, VerifyBatch*, VerifyBatch*, const int*, int,
+                            unsigned) __attribute__((weak));
 void clear_batch_verifier() __attribute__((weak));
 }
 
 namespace herd::batch_copy {
 using namespace strata::poly;
 using herd::leapquant::VerifyBatch;
+
+namespace {
+bool is_qwen4(const Engine& e) { return dynamic_cast<const Qwen4*>(&e) != nullptr; }
+bool is_qwen35(const Engine& e) { return dynamic_cast<const Qwen35*>(&e) != nullptr; }
+
+std::size_t ple_verifier_bytes(const Engine& e) {
+    if (const auto* q4 = dynamic_cast<const Qwen4*>(&e)) {
+        if (q4->has_ple_ && q4->runs(q4->ple_layer_)) {
+            return std::size_t(VerifyBatch::kMax) * std::size_t(q4->hc_dim_) * sizeof(float);
+        }
+    }
+    return 0;
+}
+} // namespace
 
 bool generic_decode(const Engine& e) {
 #if defined(STRATA_GPU_METAL)
@@ -66,17 +86,30 @@ bool co_read_on_device(const Engine& e) {
 
 bool lean_decode(const Engine& e) {
     if (generic_decode(e)) return true;
-    return co_read_on_device(e) && !e.draft_ && !e.block_guess_ &&
-        dynamic_cast<const Qwen35*>(&e) &&
+    const bool supported = is_qwen35(e) ||
+#if !defined(STRATA_GPU_METAL)
+        is_qwen4(e);
+#else
+        false;
+#endif
+    return co_read_on_device(e) && !e.draft_ && !e.block_guess_ && supported &&
         leapquant::batch_verifier_live && leapquant::batch_verifier_live();
 }
 
 bool multi_decode(const Engine& e) {
+    const bool have_v2 = is_qwen4(e)
+        ? (leapquant::leap_gdn_verify_bytes_v2 &&
+           static_cast<void (*)(Qwen4&, VerifyBatch*, VerifyBatch*, const int*, int, uint32_t)>(leapquant::prepare_batch_verifier_v2) &&
+           static_cast<void (*)(Qwen4&, const int*, int, uint32_t, uint32_t)>(leapquant::settle_batch_verifier_v2) &&
+           leapquant::clear_batch_verifier)
+        : (leapquant::leap_gdn_verify_bytes_v2 &&
+           static_cast<void (*)(Qwen35&, VerifyBatch*, VerifyBatch*, const int*, int, uint32_t)>(leapquant::prepare_batch_verifier_v2) &&
+           static_cast<void (*)(Qwen35&, const int*, int, uint32_t, uint32_t)>(leapquant::settle_batch_verifier_v2) &&
+           leapquant::clear_batch_verifier);
     return multi_draft_enabled(e.opt_.batch,
         hachi::prepare_batch_step_v2 && hachi::multi_draft_active_v2,
         hachi::multi_draft_active_v2 && hachi::multi_draft_active_v2(e),
-        leapquant::leap_gdn_verify_bytes_v2 && leapquant::prepare_batch_verifier_v2 &&
-            leapquant::settle_batch_verifier_v2 && leapquant::clear_batch_verifier,
+        have_v2,
         leapquant::batch_verifier_live && leapquant::batch_verifier_live());
 }
 
@@ -88,9 +121,21 @@ int cohort_capacity(const Engine& e) {
 
 std::size_t verifier_bytes(const Engine& e) {
     if (generic_decode(e)) return 0;
-    const auto& q = static_cast<const Qwen35&>(e);
-    if (multi_decode(e)) return leapquant::leap_gdn_verify_bytes_v2(q.n_gdn_, q.v_heads_, q.conv_dim_);
-    return q.n_gdn_ * leapquant::leap_gdn_verify_bytes(e.opt_.batch, q.v_heads_, q.conv_dim_);
+    int n_gdn = 0, v_heads = 0, conv_dim = 0;
+    if (const auto* q4 = dynamic_cast<const Qwen4*>(&e)) {
+        n_gdn = q4->n_gdn_;
+        v_heads = q4->v_heads_;
+        conv_dim = q4->conv_dim_;
+    } else {
+        const auto& q = static_cast<const Qwen35&>(e);
+        n_gdn = q.n_gdn_;
+        v_heads = q.v_heads_;
+        conv_dim = q.conv_dim_;
+    }
+    const std::size_t base = multi_decode(e)
+        ? leapquant::leap_gdn_verify_bytes_v2(n_gdn, v_heads, conv_dim)
+        : std::size_t(n_gdn) * leapquant::leap_gdn_verify_bytes(e.opt_.batch, v_heads, conv_dim);
+    return base + ple_verifier_bytes(e);
 }
 
 std::size_t verifier_positions(const Engine& e) {
@@ -257,8 +302,14 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
         const auto offset = verifier_positions(e);
         auto* host = reinterpret_cast<VerifyBatch*>(e.h_at_ + offset);
         auto* device = reinterpret_cast<VerifyBatch*>(e.at_ + offset);
-        if (multi) leapquant::prepare_batch_verifier_v2(static_cast<Qwen35&>(e), host, device, seqs, n, packed);
-        else leapquant::prepare_batch_verifier(static_cast<Qwen35&>(e), host, device, seqs, n, offers);
+        if (auto* q4 = dynamic_cast<Qwen4*>(&e)) {
+            if (multi) leapquant::prepare_batch_verifier_v2(*q4, host, device, seqs, n, packed);
+            else leapquant::prepare_batch_verifier(*q4, host, device, seqs, n, offers);
+        } else {
+            auto& q35 = static_cast<Qwen35&>(e);
+            if (multi) leapquant::prepare_batch_verifier_v2(q35, host, device, seqs, n, packed);
+            else leapquant::prepare_batch_verifier(q35, host, device, seqs, n, offers);
+        }
     };
     if (multi) prepare_verifier();
     // Queue the pinned row upload before building the attention descriptors.
@@ -266,7 +317,10 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
     // It can run while the stream handles the uploads and the previous keep.
     copy2(e.h_r_, e.r_, r * int(width), e.h_at_, e.at_,
           r * 2 * int(sizeof(long long) / 4), e.st_);
-    const bool reusable = !generic && graphs && leapquant::prepare_batch_verifier && hachi::plan_batch_graph &&
+    const bool have_q4_prepare = static_cast<void (*)(Qwen4&, VerifyBatch*, VerifyBatch*, const int*, int, unsigned)>(leapquant::prepare_batch_verifier) != nullptr;
+    const bool have_q35_prepare = static_cast<void (*)(Qwen35&, VerifyBatch*, VerifyBatch*, const int*, int, unsigned)>(leapquant::prepare_batch_verifier) != nullptr;
+    const bool can_prepare_v1 = is_qwen4(e) ? have_q4_prepare : have_q35_prepare;
+    const bool reusable = !generic && graphs && can_prepare_v1 && hachi::plan_batch_graph &&
         hachi::plan_batch_graph(e, rows.data(), r, n, key);
     if (graphs && !reusable) {
         key.resize(2);
@@ -286,7 +340,15 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
     }
     if (!multi && reusable) prepare_verifier();
     e.tok_ = feed.data();
-    if (generic) e.begin_step(feed.data(), r);
+    if (generic) {
+        e.begin_step(feed.data(), r);
+    } else if (is_qwen4(e)) {
+        e.rows_of_ = rows.data();
+        e.n_rows_of_ = r;
+        e.begin_step(feed.data(), r);
+        e.rows_of_ = nullptr;
+        e.n_rows_of_ = 0;
+    }
 
     const auto work = [&] {
         for (int il = e.lo_; il < e.hi_; il = e.next_layer(il)) {
@@ -401,13 +463,19 @@ void cohort_keep(Engine& e, const int* seqs, const int32_t* /*guesses*/,
             offers |= unsigned(counts[i]) << (2 * i);
             accepted |= unsigned(kept[i] - 1) << (2 * i);
         }
-        leapquant::settle_batch_verifier_v2(static_cast<Qwen35&>(e), seqs, n, offers, accepted);
+        if (auto* q4 = dynamic_cast<Qwen4*>(&e))
+            leapquant::settle_batch_verifier_v2(*q4, seqs, n, offers, accepted);
+        else
+            leapquant::settle_batch_verifier_v2(static_cast<Qwen35&>(e), seqs, n, offers, accepted);
     } else {
         for (int i = 0; i < n; ++i) {
             if (counts[i]) offers |= 1u << i;
             if (kept[i] == 2) accepted |= 1u << i;
         }
-        leapquant::settle_batch_verifier(static_cast<Qwen35&>(e), seqs, n, offers, accepted);
+        if (auto* q4 = dynamic_cast<Qwen4*>(&e))
+            leapquant::settle_batch_verifier(*q4, seqs, n, offers, accepted);
+        else
+            leapquant::settle_batch_verifier(static_cast<Qwen35&>(e), seqs, n, offers, accepted);
     }
     for (int i = 0; i < n; ++i) advance(e, seqs[i], kept[i]);
 }

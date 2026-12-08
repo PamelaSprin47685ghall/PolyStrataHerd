@@ -734,7 +734,7 @@ int head_key_turbo(const Qwen35* ce, int il, int n) {
         e->drop_recordings();
         set->sealed_recordings_stale = false;
     }
-    const bool pending = e->opt_.batch == 0 && !sealed && set && n < kStageRows && e->kv_ring() == 0 &&
+    const bool pending = !e->in_step_ && !sealed && set && n < kStageRows && e->kv_ring() == 0 &&
         !value_q8(e, b) && e->n_kv_ == 2 && pos + n >= hachi_cfg().min_seal_keys &&
         set->obs[size_t(il)].seal_retry.ready(pos + n);
     if (orig < 0 || orig > (INT_MAX - 2) / 3) {
@@ -1704,6 +1704,10 @@ void hachi_try_seal_decode(Qwen35* e, Block& b, size_t layer_idx, int64_t pos, i
 }
 
 void prepare_hachi_step(Engine& base, const int* slots, int count, uint32_t offers_packed) {
+    if (dynamic_cast<Qwen4*>(&base)) {
+        herd::turbo_kv::qwen4_hip::prepare_hachi_batch_step(base, slots, count, offers_packed);
+        return;
+    }
     auto* e = dynamic_cast<Qwen35*>(&base);
     if (!e || !is_saw4() || !hachi_cfg().enabled || !e->opt_.batch) return;
     if (count < 1 || count > std::min({8, e->rows_, e->sequences()}) || !e->step_seqs_.empty()) return;
@@ -1994,9 +1998,10 @@ void run_attn(Qwen35* e, Block& b, int il, int64_t pos, int n, bool whole) {
             const size_t work_words = herd::bfla::group_workspace_words(sparse_end, e->n_head_);
             using herd::bfla::GroupRoute;
             const size_t route_bytes = size_t(groups) * sizeof(GroupRoute);
-            const size_t route_words = (route_bytes / sizeof(float) + 3) & ~size_t(3);
+            const size_t route_words = ((route_bytes + sizeof(float) - 1) / sizeof(float) + 3) & ~size_t(3);
             const size_t maps_words = (plan_words * groups + 3) & ~size_t(3);
-            const size_t reserve = (route_words + maps_words + work_words + 3) & ~size_t(3);
+            const size_t base_align = score_floats & 3;
+            const size_t reserve = ((route_words + maps_words + work_words + 3) & ~size_t(3)) + base_align;
             if (score_floats <= reserve + size_t(group_rows) * e->n_head_ * (3 * e->head_dim_ + 16))
                 return false;
             auto* routes = reinterpret_cast<GroupRoute*>(e->score_ + score_floats - reserve);
@@ -2431,7 +2436,11 @@ bool plan_batch_graph(strata::poly::Engine& base, const strata::poly::Engine::Ro
                       int count, int slots, std::vector<int>& key) {
     using namespace strata::poly;
     if (!original_batch_step || !is_saw4() || !hachi_cfg().enabled) return false;
-    auto& e = static_cast<Qwen35&>(base);
+    if (auto* q4 = dynamic_cast<Qwen4*>(&base))
+        return herd::turbo_kv::qwen4_hip::plan_batch_graph(*q4, rows, count, slots, key);
+    auto* q35 = dynamic_cast<Qwen35*>(&base);
+    if (!q35) return false;
+    auto& e = *q35;
     if (e.n_kv_ != 2 || e.n_head_ != 16 || e.head_dim_ != 256 || slots < 1 || slots > 8 ||
         count < slots || count > std::min(e.rows_, std::min(16, slots + 8))) return false;
     int groups = 0;
@@ -2556,7 +2565,10 @@ bool plan_batch_graph(strata::poly::Engine& base, const strata::poly::Engine::Ro
     batch_attn_graph = &graph;
     return true;
 }
-void clear_batch_graph() { batch_attn_graph = nullptr; }
+void clear_batch_graph() {
+    batch_attn_graph = nullptr;
+    herd::turbo_kv::qwen4_hip::clear_batch_graph();
+}
 
 void prepare_batch_step(strata::poly::Engine& engine, const int* slots, int count, const int32_t* guesses) {
     uint32_t offers = 0;
@@ -2567,6 +2579,7 @@ void prepare_batch_step(strata::poly::Engine& engine, const int* slots, int coun
 }
 bool multi_draft_active_v2(const strata::poly::Engine& engine) {
     if (!original_batch_step || !is_saw4() || !hachi_cfg().enabled) return false;
+    if (herd::turbo_kv::qwen4_hip::multi_draft_active(engine)) return true;
     const auto* e = dynamic_cast<const strata::poly::Qwen35*>(&engine);
     return e && e->opt_.batch && e->rows_ >= 4 &&
         e->n_kv_ == 2 && e->n_head_ == 16 && e->head_dim_ == 256;

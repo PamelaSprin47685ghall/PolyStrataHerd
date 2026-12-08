@@ -259,9 +259,14 @@ void allocate(Engine* e) {
         // sized for paired rows. Graphs capture these addresses, so widen once.
         auto bytes = std::size_t(rows) * 2 * sizeof(long long);
         if (lean && !herd::batch_copy::generic_decode(*e)) {
-            const auto& q = static_cast<const strata::poly::Qwen35&>(*e);
+            int n_gdn_batches = 0;
+            if (const auto* q4 = dynamic_cast<const strata::poly::Qwen4*>(e)) {
+                n_gdn_batches = q4->n_gdn_ + (q4->has_ple_ && q4->runs(q4->ple_layer_) ? 1 : 0);
+            } else {
+                n_gdn_batches = static_cast<const strata::poly::Qwen35*>(e)->n_gdn_;
+            }
             bytes = herd::batch_copy::verifier_positions(*e) * sizeof(long long) +
-                    q.n_gdn_ * sizeof(herd::leapquant::VerifyBatch);
+                    std::size_t(n_gdn_batches) * sizeof(herd::leapquant::VerifyBatch);
         }
         e->at_ = static_cast<long long*>(e->dmalloc(bytes, "batch copy positions"));
         e->h_at_ = static_cast<long long*>(e->hmalloc(bytes, "batch copy positions"));

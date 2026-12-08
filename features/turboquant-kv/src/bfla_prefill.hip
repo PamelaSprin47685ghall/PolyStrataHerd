@@ -661,7 +661,7 @@ void gather_q8_keys(const int8_t* codes, const uint16_t* scales, float* out,
 
 size_t plan_workspace_words(int visible_rows, int heads) {
     const size_t blocks = size_t(visible_rows) / kBlockSize;
-    return size_t(visible_rows) + 2 + size_t(heads) * blocks +
+    return size_t(visible_rows) + 4 + size_t(heads) * blocks +
         (size_t(heads) * sizeof(HeadStats) + blocks * sizeof(BlockRank)) / sizeof(int);
 }
 
@@ -685,7 +685,9 @@ bool plan_prefill_rows_f32(const LayerIndex& idx, const Config& cfg, const float
     if (!sparse_tile(idx, cfg, q_anchor_pos, tile)) return false;
     const int end_block = (q_chunk_end - 1) / kBlockSize + 1;
     const size_t score_count = size_t(heads) * tile.prefix;
-    const size_t stats_word = (size_t(q_chunk_end) + 1 + score_count + 1) & ~size_t(1);
+    const size_t align_words = (reinterpret_cast<uintptr_t>(workspace) / sizeof(int)) & size_t(3);
+    const size_t stats_word =
+        ((align_words + size_t(q_chunk_end) + 1 + score_count + 3) & ~size_t(3)) - align_words;
     const size_t rank_word = stats_word + size_t(heads) * sizeof(HeadStats) / sizeof(int);
     if (workspace_words < rank_word + size_t(tile.prefix) * sizeof(BlockRank) / sizeof(int))
         return false;
@@ -706,11 +708,11 @@ size_t group_plan_words(int end) { return size_t((end - 1) / kBlockSize + 1); }
 
 size_t group_workspace_words(int end, int heads) {
     const size_t blocks = group_plan_words(end);
-    const size_t selection = size_t(heads) * blocks + 1 +
+    const size_t selection = ((size_t(heads) * blocks + 3) & ~size_t(3)) +
         (size_t(heads) * sizeof(HeadStats) + blocks * sizeof(BlockRank)) / sizeof(int);
     const size_t drift = size_t(kQueryGroup - 1) * heads * ((blocks + kDriftBlocks - 1) / kDriftBlocks) *
         (sizeof(DriftPeaks) / sizeof(int));
-    return blocks + std::max(selection, drift);
+    return blocks + 3 + std::max(selection, drift);
 }
 
 bool plan_prefill_group(const LayerIndex& idx, const Config& cfg, const float* query,
@@ -734,10 +736,12 @@ bool plan_prefill_group(const LayerIndex& idx, const Config& cfg, const float* q
         const int minimum = std::min<int64_t>(tile.selected, (cfg.min_keys + int64_t(kBlockSize) - 1) / kBlockSize);
         tile.adaptive = std::max(minimum, tile.selected * 3 / 4);
     }
-    const size_t score_words = (size_t(heads) * tile.prefix + 1) & ~size_t(1);
+    const size_t base_pad = (size_t(4) - ((reinterpret_cast<uintptr_t>(workspace) / sizeof(int)) & size_t(3))) & size_t(3);
+    int* aligned_ws = workspace + base_pad;
+    const size_t score_words = (size_t(heads) * tile.prefix + 3) & ~size_t(3);
     auto* support = workspace + group_workspace_words(end, heads) - group_plan_words(end);
-    auto* scores = reinterpret_cast<float*>(workspace);
-    auto* stats = reinterpret_cast<HeadStats*>(workspace + score_words);
+    auto* scores = reinterpret_cast<float*>(aligned_ws);
+    auto* stats = reinterpret_cast<HeadStats*>(aligned_ws + score_words);
     auto* ranks = reinterpret_cast<BlockRank*>(stats + heads);
     const auto s = reinterpret_cast<hipStream_t>(stream);
     launch_plan(idx, query, scores, stats, heads, kv_heads, tile, s, prior);
@@ -746,7 +750,7 @@ bool plan_prefill_group(const LayerIndex& idx, const Config& cfg, const float* q
     const int consumers = end - anchor - 1;
     if (consumers) {
         const int tiles = (tile.prefix + kDriftBlocks - 1) / kDriftBlocks;
-        auto* peaks = reinterpret_cast<DriftPeaks*>(workspace);
+        auto* peaks = reinterpret_cast<DriftPeaks*>(aligned_ws);
         score_drift_tiles<<<dim3(tiles, heads, (consumers + kDriftRows - 1) / kDriftRows), 256, 0, s>>>(
             static_cast<const Prototype*>(idx.d_sub_means), query + size_t(anchor - query_pos) * heads * kDim,
             heads, kv_heads, tile, end - anchor, support, route, peaks);
