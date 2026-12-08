@@ -18,9 +18,7 @@ using hipStream_t = cudaStream_t;
 #endif
 #include <strata/quant/strata-quant-common.h>
 #include "s26_tsum.cuh"
-#if defined(__HIP_PLATFORM_AMD__)
 #include "epilogue.cuh"
-#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -226,6 +224,134 @@ template<> struct Weight<22> : IqWeight<22, block_iq2_s> {};
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include "inkling_weights.cuh"
 #endif
+
+__device__ __forceinline__ void unpack_k_scale_min(const uint8_t* scales8, int bq8_offset,
+                                                   uint8_t (&sc)[2], uint8_t (&m)[2]) {
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(scales8);
+    const int j = bq8_offset >> 1;
+    const int jm = j & 1;
+    const uint32_t s0 = scales[jm + 0];
+    const uint32_t s2 = scales[jm + 2];
+    const uint32_t s4 = scales[jm + 4];
+    const uint32_t hi = uint32_t(-int32_t(j >= 2));
+    const uint16_t a0 = uint16_t(((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi));
+    const uint16_t a1 = uint16_t(((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi));
+    sc[0] = uint8_t(a0 & 0xffu);
+    sc[1] = uint8_t(a0 >> 8);
+    m[0] = uint8_t(a1 & 0xffu);
+    m[1] = uint8_t(a1 >> 8);
+}
+
+template<> struct Weight<12> {
+    using Block = block_q4_K;
+    static constexpr int lanes_per_block = 16;
+    int q0, q1;
+    uint8_t sc[2], m[2];
+    float2 dm;
+    __device__ static Weight load(const Block& w, int part, const uint32_t*) {
+        Weight r;
+        const int bq8_offset = 2 * (part >> 2);
+        const int p = part & 3;
+        const unsigned char* base = w.qs + 16 * bq8_offset + 4 * p;
+        r.q0 = int(word2(base, 0));
+        r.q1 = int(word2(base + 16, 0));
+        unpack_k_scale_min(w.scales, bq8_offset, r.sc, r.m);
+        r.dm = __half22float2(w.dm);
+        return r;
+    }
+    __device__ float apply(const block_q8_1* x, int part) const {
+        const int bq8_offset = 2 * (part >> 2);
+        const int p = part & 3;
+        float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const auto& bx = x[bq8_offset + i];
+            const int u0 = word4(bx.qs, p), u1 = word4(bx.qs, p + 4);
+            const int v0 = (q0 >> (4 * i)) & 0x0f0f0f0f;
+            const int v1 = (q1 >> (4 * i)) & 0x0f0f0f0f;
+            const int dot1 = dot4(v1, u1, dot4(v0, u0, 0));
+            const int dot2 = dot4(0x01010101, u1, dot4(0x01010101, u0, 0));
+            const float d8 = __low2float(bx.ds);
+            sumf_d += d8 * float(dot1 * int(sc[i]));
+            sumf_m += d8 * float(dot2 * int(m[i]));
+        }
+        return dm.x * sumf_d - dm.y * sumf_m;
+    }
+};
+
+template<> struct Weight<13> {
+    using Block = block_q5_K;
+    static constexpr int lanes_per_block = 16;
+    int ql0, ql1, qh0, qh1;
+    uint8_t sc[2], m[2];
+    float2 dm;
+    __device__ static Weight load(const Block& w, int part, const uint32_t*) {
+        Weight r;
+        const int bq8_offset = 2 * (part >> 2);
+        const int p = part & 3;
+        const unsigned char* base_l = w.qs + 16 * bq8_offset + 4 * p;
+        const unsigned char* base_h = w.qh + 4 * p;
+        r.ql0 = int(word2(base_l, 0));
+        r.ql1 = int(word2(base_l + 16, 0));
+        r.qh0 = int(word2(base_h, 0) >> bq8_offset);
+        r.qh1 = int(word2(base_h + 16, 0) >> bq8_offset);
+        unpack_k_scale_min(w.scales, bq8_offset, r.sc, r.m);
+        r.dm = __half22float2(w.dm);
+        return r;
+    }
+    __device__ float apply(const block_q8_1* x, int part) const {
+        const int bq8_offset = 2 * (part >> 2);
+        const int p = part & 3;
+        float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const auto& bx = x[bq8_offset + i];
+            const int u0 = word4(bx.qs, p), u1 = word4(bx.qs, p + 4);
+            const int v0 = ((ql0 >> (4 * i)) & 0x0f0f0f0f) | (((qh0 >> i) << 4) & 0x10101010);
+            const int v1 = ((ql1 >> (4 * i)) & 0x0f0f0f0f) | (((qh1 >> i) << 4) & 0x10101010);
+            const int dot1 = dot4(v0, u0, dot4(v1, u1, 0));
+            const int dot2 = dot4(0x01010101, u0, dot4(0x01010101, u1, 0));
+            const float d8 = __low2float(bx.ds);
+            sumf_d += d8 * float(dot1 * int(sc[i]));
+            sumf_m += d8 * float(dot2 * int(m[i]));
+        }
+        return dm.x * sumf_d - dm.y * sumf_m;
+    }
+};
+
+template<> struct Weight<14> {
+    using Block = block_q6_K;
+    static constexpr int lanes_per_block = 32;
+    int vl, vh;
+    int8_t sc0, sc1;
+    float d;
+    __device__ static Weight load(const Block& w, int part, const uint32_t*) {
+        Weight r;
+        const int vh_shift = 2 * ((part & 15) >> 3);
+        r.vl = int(word2(w.ql, part));
+        r.vh = int(word2(w.qh, 8 * (part >> 4) + (part & 7)) >> vh_shift);
+        const int sc_off = 8 * (part >> 4) + ((part & 15) >> 2);
+        r.sc0 = w.scales[sc_off];
+        r.sc1 = w.scales[sc_off + 4];
+        r.d = __half2float(w.d);
+        return r;
+    }
+    __device__ float apply(const block_q8_1* x, int part) const {
+        const int bq8_offset = 4 * (part >> 4) + ((part & 15) >> 3);
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const auto& bx = x[bq8_offset + 2 * i];
+            const int u = word4(bx.qs, part & 7);
+            const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+            const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+            const int dp = dot4(vil | vih, u, 0) - 32 * dot4(0x01010101, u, 0);
+            const int sc = i == 0 ? int(sc0) : int(sc1);
+            sumf += __low2float(bx.ds) * float(dp * sc);
+        }
+        return d * sumf;
+    }
+};
 
 // Preserve the native Q2_K 16-part block and four-wave K partition.
 template<> struct Weight<10> {
@@ -1138,7 +1264,7 @@ bool cuda_direct(int type, const strata::kernels::MmvqSlots& args, int count, in
         (type == 17 && k == 512 && n == 2048) ||
         (type == 18 && k == 2048 && (n == 512 || n == 1024)) ||
         (type == 21 && k == 2048 && n == 1024) ||
-        (type == 22 && ((k == 512 && n == 2048) || (k == 2048 && n == 512)));
+        (type == 22 && ((k == 512 && n == 2048) || (k == 2048 && (n == 512 || n == 1024))));
     if (!ink_down && !ink_gate && !qwen_sage) return false;
     const auto s = static_cast<hipStream_t>(stream);
     const dim3 grid(n / 4, count);
@@ -1281,6 +1407,218 @@ void gated_down(const void* w, const void* x, float* y, int n, int rows, const f
     default: std::abort();
     }
     check_launch("gated Q8_0 down");
+}
+
+__device__ __forceinline__ float shfl_xor_warp(float x, int mask) {
+#if defined(__CUDA_ARCH__)
+    return __shfl_xor_sync(0xffffffffu, x, mask, 32);
+#else
+    return __shfl_xor(x, mask, 32);
+#endif
+}
+
+template<int Type, int R, int N, bool Gated = false>
+__global__ void __launch_bounds__(128, 4) batched_kquant(
+    const void* w, float* y, int n, const void* w2, float* y2, int n2,
+    const block_q8_1* x, int k, const float* gate) {
+    using W = Weight<Type>;
+    using Block = typename W::Block;
+    const int tiles_a = (n + N - 1) / N;
+    int tile = int(blockIdx.x);
+    bool is_b = false;
+    if (w2 && tile >= tiles_a) {
+        tile -= tiles_a;
+        is_b = true;
+    }
+    const auto* wb = static_cast<const Block*>(is_b ? w2 : w);
+    float* y_out = is_b ? y2 : y;
+    const int y_n = is_b ? n2 : n;
+    const int output = tile * N;
+    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int part = lane & (W::lanes_per_block - 1);
+    constexpr int blk_per_wave = 32 / W::lanes_per_block;
+    const int sub = blk_per_wave > 1 ? (lane / W::lanes_per_block) : 0;
+    const int nb = k >> 8;
+    const int x_blocks = k >> 5;
+    constexpr int k_step = 4 * blk_per_wave;
+    float acc[R][N]{};
+    for (int k_base = warp * blk_per_wave + sub; k_base < nb; k_base += k_step) {
+        W ws[N];
+        for (int j = 0; j < N; ++j) {
+            const int col = min(output + j, y_n - 1);
+            ws[j] = W::load(wb[size_t(col) * nb + k_base], part, nullptr);
+        }
+        for (int r = 0; r < R; ++r) {
+            const block_q8_1* xr = x + size_t(r) * x_blocks + size_t(k_base) * 8;
+            for (int j = 0; j < N; ++j) acc[r][j] += ws[j].apply(xr, part);
+        }
+    }
+    __shared__ float partial[4][R][N];
+    for (int r = 0; r < R; ++r) {
+        for (int j = 0; j < N; ++j) {
+            float v = acc[r][j];
+            for (int off = 16; off > 0; off >>= 1) v += shfl_xor_warp(v, off);
+            if (lane == 0) partial[warp][r][j] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < R * N) {
+        const int r = tid / N, j = tid % N;
+        if (output + j < y_n) {
+            float res = partial[0][r][j] + partial[1][r][j] + partial[2][r][j] + partial[3][r][j];
+            if constexpr (Gated) res *= gate[r];
+            y_out[size_t(r) * y_n + output + j] = res;
+        }
+    }
+}
+
+template<int Type, int R, bool Gated = false>
+void launch_kquant(const void* w, const void* x, float* y, int k, int n,
+                   const void* w2, float* y2, int n2, const float* gate, hipStream_t s) {
+    constexpr int N = 2;
+    const unsigned grid = (n + N - 1) / N + (w2 ? (n2 + N - 1) / N : 0);
+    batched_kquant<Type, R, N, Gated><<<grid, 128, 0, s>>>(
+        w, y, n, w2, y2, n2, static_cast<const block_q8_1*>(x), k, gate);
+}
+
+template<int R, bool Sigmoid>
+__global__ void __launch_bounds__(512) shared_gate_up_swiglu_quant_q5k(
+    const block_q5_K* gate, const block_q5_K* up, const block_q8_1* xq, block_q8_1* q,
+    float limit, const float* gate_weights, const float* x, float* sigmoid_gate) {
+    constexpr int lanes = 32, sh_width = 512, nb = fp32_k / 256, x_blocks = fp32_k / lanes, P = ts::pow2_ceil(R);
+    __shared__ float partial[16][P];
+    if (blockIdx.x == sh_width / lanes) {
+        device::fp32_column<P, Sigmoid, R, 512>(gate_weights, x, sigmoid_gate, 1, R, partial);
+        return;
+    }
+    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int part = lane & 15, sub = lane >> 4;
+    const int base = int(blockIdx.x) * lanes;
+    __shared__ float vals[2][R][lanes];
+    for (int c = 0; c < 2; ++c) {
+        const int col = base + warp * 2 + c;
+        float ga[R]{}, ua[R]{};
+        for (int b_off = 0; b_off < nb; b_off += 4) {
+            const int kb0 = b_off + sub, kb1 = b_off + sub + 2;
+            const Weight<13> g0 = Weight<13>::load(gate[size_t(col) * nb + kb0], part, nullptr);
+            const Weight<13> g1 = Weight<13>::load(gate[size_t(col) * nb + kb1], part, nullptr);
+            const Weight<13> u0 = Weight<13>::load(up[size_t(col) * nb + kb0], part, nullptr);
+            const Weight<13> u1 = Weight<13>::load(up[size_t(col) * nb + kb1], part, nullptr);
+            for (int r = 0; r < R; ++r) {
+                const block_q8_1* x0 = xq + size_t(r) * x_blocks + kb0 * 8;
+                const block_q8_1* x1 = xq + size_t(r) * x_blocks + kb1 * 8;
+                ga[r] += g0.apply(x0, part) + g1.apply(x1, part);
+                ua[r] += u0.apply(x0, part) + u1.apply(x1, part);
+            }
+        }
+        for (int r = 0; r < R; ++r) {
+            float gs = ga[r], us = ua[r];
+            for (int off = 16; off > 0; off >>= 1) {
+                gs += shfl_xor_warp(gs, off);
+                us += shfl_xor_warp(us, off);
+            }
+            if (lane == 0) {
+                vals[0][r][warp * 2 + c] = gs;
+                vals[1][r][warp * 2 + c] = us;
+            }
+        }
+    }
+    __syncthreads();
+    for (int r = warp; r < R; r += 16) {
+        const float v = device::swiglu(vals[0][r][lane], vals[1][r][lane], limit);
+        device::quantize(v, lane, q + size_t(r) * (sh_width / lanes) + blockIdx.x);
+    }
+}
+
+bool kquant_supported(int type, int k, int n, int rows) {
+    return (type == 12 || type == 13 || type == 14) && k > 0 && k % 256 == 0 &&
+           n > 0 && rows >= 1 && rows <= max_rows;
+}
+
+void dense_typed(int type, const void* w, const void* x, float* y, int k, int n, int rows, void* stream,
+                 const void* w2, float* y2, int n2) {
+    if (type == 8) {
+        dense(w, x, y, k, n, rows, stream, w2, y2, n2);
+        return;
+    }
+    auto s = static_cast<hipStream_t>(stream);
+#define HERD_KQ_R(T, R) case R: launch_kquant<T, R, false>(w, x, y, k, n, w2, y2, n2, nullptr, s); break
+#define HERD_KQ_ALL(T) \
+    HERD_KQ_R(T, 1);  HERD_KQ_R(T, 2);  HERD_KQ_R(T, 3);  HERD_KQ_R(T, 4); \
+    HERD_KQ_R(T, 5);  HERD_KQ_R(T, 6);  HERD_KQ_R(T, 7);  HERD_KQ_R(T, 8); \
+    HERD_KQ_R(T, 9);  HERD_KQ_R(T, 10); HERD_KQ_R(T, 11); HERD_KQ_R(T, 12); \
+    HERD_KQ_R(T, 13); HERD_KQ_R(T, 14); HERD_KQ_R(T, 15); HERD_KQ_R(T, 16)
+    switch (type) {
+    case 12:
+        switch (rows) { HERD_KQ_ALL(12); default: std::abort(); }
+        break;
+    case 13:
+        switch (rows) { HERD_KQ_ALL(13); default: std::abort(); }
+        break;
+    case 14:
+        switch (rows) { HERD_KQ_ALL(14); default: std::abort(); }
+        break;
+    default: std::abort();
+    }
+#undef HERD_KQ_ALL
+#undef HERD_KQ_R
+    check_launch("batched K-quant");
+}
+
+void shared_gate_up_typed(int type, const void* gate, const void* up, const void* xq, void* q, int rows,
+                          float limit, void* stream, const float* gate_weights, const float* x,
+                          float* sigmoid_gate, bool defer_sum) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (type == 8 && !defer_sum) {
+        shared_gate_up_q8(gate, up, xq, q, rows, limit, stream, gate_weights, x, sigmoid_gate);
+        return;
+    }
+#endif
+    if (type != 13) std::abort();
+    const auto* g = static_cast<const block_q5_K*>(gate);
+    const auto* u = static_cast<const block_q5_K*>(up);
+    const auto* in = static_cast<const block_q8_1*>(xq);
+    auto* out = static_cast<block_q8_1*>(q);
+    auto s = static_cast<hipStream_t>(stream);
+    constexpr int tiles = 512 / 32 + 1;
+#define HERD_Q5K_SH(R) case R: \
+    if (defer_sum) shared_gate_up_swiglu_quant_q5k<R, false><<<tiles, 512, 0, s>>>(g, u, in, out, limit, gate_weights, x, sigmoid_gate); \
+    else shared_gate_up_swiglu_quant_q5k<R, true><<<tiles, 512, 0, s>>>(g, u, in, out, limit, gate_weights, x, sigmoid_gate); break
+    switch (rows) {
+    HERD_Q5K_SH(1);  HERD_Q5K_SH(2);  HERD_Q5K_SH(3);  HERD_Q5K_SH(4);
+    HERD_Q5K_SH(5);  HERD_Q5K_SH(6);  HERD_Q5K_SH(7);  HERD_Q5K_SH(8);
+    HERD_Q5K_SH(9);  HERD_Q5K_SH(10); HERD_Q5K_SH(11); HERD_Q5K_SH(12);
+    HERD_Q5K_SH(13); HERD_Q5K_SH(14); HERD_Q5K_SH(15); HERD_Q5K_SH(16);
+    default: std::abort();
+    }
+#undef HERD_Q5K_SH
+    check_launch("shared Q5_K gate/up SwiGLU Q8_1");
+}
+
+void gated_down_typed(int type, const void* w, const void* x, float* y, int k, int n, int rows,
+                      const float* gate, void* stream) {
+    if (type == 8 && gate) {
+        gated_down(w, x, y, n, rows, gate, stream);
+        return;
+    }
+    auto s = static_cast<hipStream_t>(stream);
+    if (type == 8) {
+        dense(w, x, y, k, n, rows, stream);
+        return;
+    }
+    if (type != 13) std::abort();
+#define HERD_Q5K_DN(R) case R: \
+    if (gate) launch_kquant<13, R, true>(w, x, y, k, n, nullptr, nullptr, 0, gate, s); \
+    else launch_kquant<13, R, false>(w, x, y, k, n, nullptr, nullptr, 0, nullptr, s); break
+    switch (rows) {
+    HERD_Q5K_DN(1);  HERD_Q5K_DN(2);  HERD_Q5K_DN(3);  HERD_Q5K_DN(4);
+    HERD_Q5K_DN(5);  HERD_Q5K_DN(6);  HERD_Q5K_DN(7);  HERD_Q5K_DN(8);
+    HERD_Q5K_DN(9);  HERD_Q5K_DN(10); HERD_Q5K_DN(11); HERD_Q5K_DN(12);
+    HERD_Q5K_DN(13); HERD_Q5K_DN(14); HERD_Q5K_DN(15); HERD_Q5K_DN(16);
+    default: std::abort();
+    }
+#undef HERD_Q5K_DN
+    check_launch("gated Q5_K down");
 }
 
 } // namespace herd::grouped_moe

@@ -806,6 +806,86 @@ void test_reseal_pointer_stability_and_growth(hipStream_t stream) {
     std::puts("PASS: novmm reseal pointer stability and capacity growth");
 }
 
+// Verify mixed cohort (multi-draft rank-64 slots interleaved with rank=0 sparse slots
+// when compact_queries < total batch queries, matching qwen4_hip::q4rows + plan_batch_graph).
+void test_mixed_empty_and_multidraft_slots(hipStream_t stream) {
+    constexpr int kSealEnd = 4096;
+    constexpr int kCap = kSealEnd + 16;
+    const auto cfg = make_cfg({"mixed_empty_md", herd::turbo3::KvCodec::kSaw4K4V, kSealEnd, 64, 96,
+                               RopeMode::Split64, ObsMode::PromptEnd, RouteMode::AutoAdaptive,
+                               ResMode::ExternalScratchProj, true, false});
+    const auto rope = rope_for_layer(RopeMode::Split64, 0);
+    const auto q_host = make_queries(0x7711u, 6);
+    DevBuf<float> dq(q_host.size());
+    upload(dq.p, q_host.data(), q_host.size() * sizeof(float), stream);
+    rotate_q_for_codec(dq.p, 6, herd::turbo3::KvCodec::kSaw4K4V, stream);
+
+    std::array<std::unique_ptr<PlainKv>, 2> kvs;
+    std::array<herd::hachi::LayerState, 2> st;
+    std::array<herd::hachi::SealInput, 2> in{};
+    std::array<herd::hachi::SealSlot, 2> seal_slots{};
+    for (int s = 0; s < 2; ++s) {
+        kvs[s] = std::make_unique<PlainKv>(herd::turbo3::KvCodec::kSaw4K4V, kCap);
+        kvs[s]->fill(kSealEnd + 6, 0x3300u + unsigned(s * 19), stream);
+        in[s] = {&st[s], kvs[s]->k_codes.p, kvs[s]->k_scales.p, kvs[s]->v_blocks.p, kvs[s]->v_scales.p,
+                 rope, dq.p + size_t(s * 3) * kHeads * kDim, 3, kSealEnd - 3};
+        seal_slots[s] = {&in[s], 1, kSealEnd};
+    }
+    DevBuf<float> scratch(size_t(16) << 20);
+    herd::hachi::SealProjectionStreams proj;
+    proj.reserve(4);
+    herd::hachi::seal_cohort(seal_slots.data(), seal_slots.size(), kDim, kKvHeads,
+                             herd::turbo3::KvCodec::kSaw4K4V, cfg, stream, kHeads, kScale,
+                             nullptr, nullptr, scratch.p, size_t(16) << 20, &proj, /*use_vmm=*/false);
+    hip_check(hipStreamSynchronize(stream), "mixed multidraft seal sync");
+    require(in[0].succeeded && in[1].succeeded, "mixed multidraft seal");
+
+    // 2 sealed slots: slot 0 tokens=3 (pos=4096), slot 1 tokens=2 with second_room wrap.
+    const long long host_at[2]{kSealEnd, kSealEnd};
+    DevBuf<long long> dat(2);
+    upload(dat.p, host_at, sizeof(host_at), stream);
+    DevBuf<float> dout_cohort(5 * kHeads * kDim), dout_solo(5 * kHeads * kDim);
+    std::array<herd::hachi::DecodeSlot, 2> dslots{};
+    dslots[0] = {&st[0], kvs[0]->describe(dq.p, dout_cohort.p, dat.p, 3, kSealEnd + 3)};
+    auto row1 = kvs[1]->describe(dq.p + 3 * kHeads * kDim, dout_cohort.p + 3 * kHeads * kDim, dat.p + 1, 2, kSealEnd + 1);
+    row1.second_room = kSealEnd + 2;
+    row1.room_change = 1;
+    dslots[1] = {&st[1], row1};
+
+    herd::hachi::SkinnyCohort cohort{};
+    herd::hachi::SkinnyLaunch launch{};
+    int compact_queries = 0;
+    require(herd::hachi::plan_decode_slots(dslots.data(), 2, scratch.p, size_t(16) << 20, stream,
+                                           cohort, launch, compact_queries), "plan mixed multidraft");
+    require(compact_queries == 5, "compact_queries must equal 3+2");
+    DevBuf<herd::hachi::SkinnyCohort> dcohort(1);
+    upload(dcohort.p, &cohort, sizeof(cohort), stream);
+    // Deliberately pass total_queries = 7 > compact_queries (simulating 2 dense queries in the same batch).
+    herd::hachi::decode_slots_device(dcohort.p, 7, launch, kScale, stream);
+    for (int s = 0; s < 2; ++s) {
+        const auto& r = dslots[s].rows;
+        for (int t = 0; t < r.tokens; ++t) {
+            require(herd::hachi::decode_layer(
+                        *dslots[s].seal, r.q + size_t(t) * kHeads * kDim, r.k_codes, r.k_scales,
+                        r.v_blocks, r.v_scales, dout_solo.p + size_t(s * 3 + t) * kHeads * kDim,
+                        kDim, kHeads, kKvHeads, 0, 1, false, kScale, r.at, r.room(t),
+                        herd::turbo3::KvCodec::kSaw4K4V, stream, rope),
+                    "solo decode baseline for mixed multidraft");
+        }
+    }
+    hip_check(hipStreamSynchronize(stream), "mixed multidraft decode sync");
+    std::vector<float> got(5 * kHeads * kDim), want(5 * kHeads * kDim);
+    download(got.data(), dout_cohort.p, got.size() * sizeof(float), stream);
+    download(want.data(), dout_solo.p, want.size() * sizeof(float), stream);
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < got.size(); ++i) {
+        require(std::isfinite(got[i]), "finite mixed multidraft decode");
+        max_diff = std::max(max_diff, std::fabs(got[i] - want[i]));
+    }
+    require(max_diff < 2e-4f, "decode_slots_device with total_queries > compact_queries diverged");
+    std::puts("PASS: mixed empty and multidraft SkinnyCohort decode_slots_device");
+}
+
 }  // namespace
 
 int main() {
@@ -816,6 +896,7 @@ int main() {
 
     test_partial_fault_isolation(stream);
     test_reseal_pointer_stability_and_growth(stream);
+    test_mixed_empty_and_multidraft_slots(stream);
     for (const auto& tc : kCohortMatrix) run_combinatorial_case(tc, stream, other_stream);
 
     hip_check(hipStreamDestroy(other_stream), "destroy other_stream");

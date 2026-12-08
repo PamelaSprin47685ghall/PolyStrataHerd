@@ -190,6 +190,16 @@ def self_test():
     assert len(tokens) == len(PREFIX) + 1 + 4 * 4 - 1 + len(SUFFIX), len(tokens)
     assert tokens[:len(PREFIX)] == PREFIX
     assert tokens[-len(SUFFIX):] == SUFFIX
+
+    # Mirror prefill_over_decode_enabled() env parsing contract in seams.cpp.
+    def pod_enabled(val):
+        if val is None or val == "":
+            return True
+        return val not in ("0", "off", "false", "none")
+
+    for raw, want in ((None, True), ("", True), ("1", True), ("true", True),
+                      ("0", False), ("off", False), ("false", False), ("none", False)):
+        assert pod_enabled(raw) is want, (raw, want)
     print("PREFILL_OVER_DECODE_SELF_TEST_PASS")
     return 0
 

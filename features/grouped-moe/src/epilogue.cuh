@@ -13,9 +13,17 @@ __device__ __forceinline__ float swiglu(float gate, float up, float limit) {
     return g / (1.0f + expf(-g)) * u;
 }
 
+__device__ __forceinline__ float shfl_xor(float x, int mask) {
+#if defined(__CUDA_ARCH__)
+    return __shfl_xor_sync(0xffffffffu, x, mask, lanes);
+#else
+    return __shfl_xor(x, mask, lanes);
+#endif
+}
+
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
-    for (int step = 16; step > 0; step >>= 1) x += __shfl_xor(x, step, lanes);
+    for (int step = 16; step > 0; step >>= 1) x += shfl_xor(x, step);
     return x;
 }
 
@@ -24,7 +32,7 @@ __device__ __forceinline__ void quantize(float v, int i, block_q8_1* q) {
     using namespace strata::kernels;
     float peak = fabsf(v);
 #pragma unroll
-    for (int step = 16; step > 0; step >>= 1) peak = fmaxf(peak, __shfl_xor(peak, step, lanes));
+    for (int step = 16; step > 0; step >>= 1) peak = fmaxf(peak, shfl_xor(peak, step));
     const float sum = warp_sum(v);
     const float d = q8_1_finite(peak / 127.0f);
     q[i / lanes].qs[i % lanes] = q8_1_quant(v, d, peak);

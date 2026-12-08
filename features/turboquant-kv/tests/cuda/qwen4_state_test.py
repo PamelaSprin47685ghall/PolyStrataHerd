@@ -109,13 +109,13 @@ def regression_matrix(exe, model, has_yarn):
     assert not failures, "CUDA Qwen4 CCT failures:\n" + "\n".join(f"  - {n}: {e}" for n, e in failures)
 
 
-def run_hachi_saw4(exe, model, spec, batch, graphs, max_ctx, modules, **switches):
+def run_hachi_saw4(exe, model, spec, batch, graphs, max_ctx, modules, layout="saw4k4v", **switches):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERD_", "STRATA_"))}
-    env.update(HERD_MODULES=modules, HERD_TQ_KV="saw4k4v", HERD_SEAM_TRACE="1", **switches)
+    env.update(HERD_MODULES=modules, HERD_TQ_KV=layout, HERD_SEAM_TRACE="1", **switches)
     result = subprocess.run(
         [exe, str(model), "hachi-saw4", "compressed", spec, str(batch), str(int(graphs)), str(max_ctx)],
         env=env, text=True, capture_output=True, timeout=10)
-    assert result.returncode == 0 and "Qwen4 slot state PASS" in result.stdout, (spec, batch, graphs, result)
+    assert result.returncode == 0 and "Qwen4 slot state PASS" in result.stdout, (layout, spec, batch, graphs, result)
     return result
 
 
@@ -133,46 +133,78 @@ def parse_seals(stderr):
     return seals
 
 
-def hachi_saw4_invariants_matrix(exe, tmp):
+def hachi_saw4_invariants_matrix(exe, tmp, has_yarn=False):
     hachi_base = dict(HERD_HACHI="1", HERD_HACHI_MIN_KEYS="128", HERD_HACHI_SINK="16",
                       HERD_HACHI_RECENT="32", HERD_HACHI_RANK="8")
+    bfla_base = dict(HERD_BFLA="1", HERD_BFLA_MIN_KEYS="256", HERD_BFLA_RATIO="0.25",
+                     HERD_BFLA_SINK="0", HERD_BFLA_RECENT="1", HERD_BFLA_TAIL="0")
+    yarn_base = dict(HERD_YARN_FACTOR="4", HERD_YARN_EXT_FACTOR="0")
     m16 = Path(tmp) / "qwen4-hs-top16.gguf"
     m160 = Path(tmp) / "qwen4-hs-top160.gguf"
     qwen4_model(m16, 4, mixed_state=True, top_k=16)
     qwen4_model(m160, 4, mixed_state=True, top_k=160)  # dense_limit=163 > min_seal=128
 
-    # Ordered N=6 constrained combinatorial matrix (most error-prone first):
-    # (name, model, spec, batch, graphs, max_ctx, modules, sw, checks)
+    full_mods = "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe" + (",yarn-rope" if has_yarn else "")
+    full_sw = {**hachi_base, **bfla_base, "HERD_LEAP": "1", **(yarn_base if has_yarn else {})}
+
+    # Ordered N=7 constrained combinatorial matrix (most error-prone first):
+    # (name, layout, model, spec, batch, graphs, max_ctx, modules, sw, checks)
     cases = [
-        ("split_obs_adaptive", m16, "split_obs", 0, False, 512, "turboquant-kv",
+        # Error-prone adversarial orthogonal combinations first:
+        ("saw4_batch_inplace_restore_graph", "saw4k4v", m16, "batch_inplace_restore", 2, True, 512,
+         full_mods, {**full_sw, "HERD_HACHI_EB_RATIO": "0.25"},
+         dict(need_visits=(0,), cmp_eager=True, cmp_nohachi_delta=1e-5)),
+        ("turbo4k3v_batch_inplace_restore_graph", "turbo4k3v", m16, "batch_inplace_restore", 2, True, 512,
+         full_mods, {**full_sw, "HERD_HACHI_EB_RATIO": "0.25"},
+         dict(need_visits=(0,), cmp_eager=True)),
+        ("saw4_batch_asym_seal_full_stack", "saw4k4v", m16, "batch_asym_seal", 2, True, 512,
+         full_mods, {**full_sw, "HERD_HACHI_EB_RATIO": "0.25"},
+         dict(need_visits=(0,), cmp_eager=True, cmp_eval_slot0=True, cmp_nohachi_delta=1e-5)),
+        ("turbo3v_batch_asym_qsa_graph", "turbo3v", m160, "batch_asym_qsa", 2, True, 1024,
+         "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe",
+         {**hachi_base, **bfla_base, "HERD_LEAP": "1", "HERD_HACHI_EB_RATIO": "0.25"},
+         dict(need_visits=(0,), cmp_eager=True)),
+        ("saw4_batch_asym_img_hachi_graph", "saw4k4v", m16, "batch_asym_img_hachi", 2, True, 512,
+         "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe",
+         {**hachi_base, "HERD_LEAP": "1", "HERD_HACHI_EB_RATIO": "0.25"},
+         dict(need_visits=(0,), cmp_eager=True, cmp_eval_slot1=True)),
+        ("saw4_window_keep1_cross_full_stack", "saw4k4v", m16, "window_keep1_cross", 0, True, 512,
+         full_mods, {**full_sw, "HERD_HACHI_EB_RATIO": "0.25"},
+         dict(need_visits=(0,), cmp_eager=True)),
+        ("turbo4k3v_qsa_cross_full_stack", "turbo4k3v", m160, "qsa_cross", 0, True, 1024,
+         full_mods, {**full_sw, "HERD_HACHI_EB_RATIO": "0.25"},
+         dict(need_visits=(0, 2), cmp_eager=True)),
+        # Baseline covered invariants:
+        ("split_obs_adaptive", "saw4k4v", m16, "split_obs", 0, False, 512, "turboquant-kv",
          hachi_base, dict(need_obs=True, max_eb_ratio=0.55, need_visits=(0,))),
-        ("qsa_cross_graph", m160, "qsa_cross", 0, True, 1024, "turboquant-kv",
+        ("qsa_cross_graph", "saw4k4v", m160, "qsa_cross", 0, True, 1024, "turboquant-kv",
          {**hachi_base, "HERD_HACHI_EB_RATIO": "0.25"},
          dict(need_visits=(0, 2), cmp_eager=True, cmp_nohachi=0.05)),
-        ("batch_cross_seal_graph_no_bcd", m16, "batch_cross", 2, True, 512, "turboquant-kv,leapquant-v3",
+        ("batch_cross_seal_graph_no_bcd", "saw4k4v", m16, "batch_cross", 2, True, 512,
+         "turboquant-kv,leapquant-v3",
          {**hachi_base, "HERD_LEAP": "1", "HERD_HACHI_EB_RATIO": "0.25"},
          dict(need_visits=(0,), cmp_eager=True, cmp_nohachi_delta=1e-5)),
-        ("batch_cross_seal_graph_with_bcd", m16, "batch_cross", 2, True, 512,
+        ("batch_cross_seal_graph_with_bcd", "saw4k4v", m16, "batch_cross", 2, True, 512,
          "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe",
          {**hachi_base, "HERD_LEAP": "1"},
          dict(need_visits=(0,), cmp_eager=True, cmp_nohachi_delta=1e-5)),
-        ("batch_stagger_asym_graph", m16, "batch_stagger", 2, True, 512,
+        ("batch_stagger_asym_graph", "saw4k4v", m16, "batch_stagger", 2, True, 512,
          "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe",
          {**hachi_base, "HERD_LEAP": "1", "HERD_HACHI_EB_RATIO": "0.25"},
          dict(need_visits=(0,), cmp_eager=True, cmp_eval_slot0=True, cmp_nohachi_delta=1e-5)),
-        ("graph_window_loadstate", m16, "window_loadstate", 0, True, 512, "turboquant-kv",
+        ("graph_window_loadstate", "saw4k4v", m16, "window_loadstate", 0, True, 512, "turboquant-kv",
          {**hachi_base, "HERD_HACHI_EB_RATIO": "0.25"},
          dict(need_visits=(0,), cmp_eager=True)),
-        ("sealed_partial_restore_copy", m16, "partial_copy", 2, True, 512, "turboquant-kv",
+        ("sealed_partial_restore_copy", "saw4k4v", m16, "partial_copy", 2, True, 512, "turboquant-kv",
          {**hachi_base, "HERD_HACHI_EB_RATIO": "0.25"},
          dict(need_visits=(0,), cmp_eager=True)),
     ]
 
     failures = []
     nohachi_cache = {}
-    for name, model, spec, batch, graphs, max_ctx, modules, sw, chk in cases:
+    for name, layout, model, spec, batch, graphs, max_ctx, modules, sw, chk in cases:
         try:
-            res = run_hachi_saw4(exe, model, spec, batch, graphs, max_ctx, modules, **sw)
+            res = run_hachi_saw4(exe, model, spec, batch, graphs, max_ctx, modules, layout=layout, **sw)
             logits = parse_rows(res.stdout, "logits ")
             seals = parse_seals(res.stderr)
             for layer in chk.get("need_visits", ()):
@@ -186,7 +218,7 @@ def hachi_saw4_invariants_matrix(exe, tmp):
                 assert ratio <= chk["max_eb_ratio"], (
                     f"default eb_keep_ratio overridden: kept={seals[0]['kept']}/{seals[0]['middle']} ({ratio:.3f})")
             if chk.get("cmp_eager"):
-                eager = run_hachi_saw4(exe, model, spec, batch, False, max_ctx, modules, **sw)
+                eager = run_hachi_saw4(exe, model, spec, batch, False, max_ctx, modules, layout=layout, **sw)
                 eager_logits = parse_rows(eager.stdout, "logits ")
                 assert len(eager_logits) == len(logits), (len(eager_logits), len(logits))
                 err = rel_l2(eager_logits, logits)
@@ -199,11 +231,17 @@ def hachi_saw4_invariants_matrix(exe, tmp):
                 ev0 = parse_rows(res.stdout, "eval_logits ")
                 assert len(slot0) == len(ev0) == 4, (len(slot0), len(ev0))
                 assert rel_l2(ev0, slot0) <= 5e-5, ("eval vs stagger batch diverged", rel_l2(ev0, slot0))
+            if chk.get("cmp_eval_slot1"):
+                slot1 = logits[1::2]
+                ev1 = parse_rows(res.stdout, "eval_logits ")
+                assert len(slot1) == len(ev1) == 4, (len(slot1), len(ev1))
+                assert rel_l2(ev1, slot1) <= 5e-5, ("eval vs slot1 batch diverged", rel_l2(ev1, slot1))
             if "cmp_nohachi" in chk or "cmp_nohachi_delta" in chk:
-                ck = (str(model), spec, batch, max_ctx)
+                ck = (str(model), layout, spec, batch, max_ctx)
                 if ck not in nohachi_cache:
                     nohachi_cache[ck] = parse_rows(
-                        run_hachi_saw4(exe, model, spec, batch, False, max_ctx, "turboquant-kv").stdout, "logits ")
+                        run_hachi_saw4(exe, model, spec, batch, False, max_ctx, "turboquant-kv", layout=layout).stdout,
+                        "logits ")
                 delta = rel_l2(nohachi_cache[ck], logits)
                 if "cmp_nohachi_delta" in chk:
                     assert delta > chk["cmp_nohachi_delta"], ("Hachi never changed logits / never engaged", delta)
@@ -298,7 +336,7 @@ def main(exe):
         dense_model = Path(tmp) / "qwen4-dense-ext.gguf"
         qwen4_model(dense_model, 4, mixed_state=True, top_k=1024)
         regression_matrix(exe, dense_model, len(sys.argv) > 2)
-        hachi_saw4_invariants_matrix(exe, tmp)
+        hachi_saw4_invariants_matrix(exe, tmp, len(sys.argv) > 2)
     print("Qwen4: visual prefix, partial archive, staggered batch, rollback, graph and LeapQuant state")
 
 

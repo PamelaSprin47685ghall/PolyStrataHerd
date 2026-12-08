@@ -6,8 +6,9 @@
 
 namespace {
 using herd::turbo3::KvCodec;
-void check_selected(KvCodec codec) {
-    constexpr int heads = 4, kv = 2, rows = 4, keys = 75, cap = 37, width = kv*kDim;
+void check_selected(KvCodec codec, int heads = 4, int kv = 2, int rows = 4, int keys = 75, int cap = 37,
+                    const int32_t* custom_counts = nullptr, size_t custom_work = 0) {
+    const int width = kv*kDim;
     constexpr float scale = .067f;
     const bool saw = codec == KvCodec::kSaw4K4V;
     const bool t4 = codec == KvCodec::kTurbo4K3V;
@@ -48,7 +49,8 @@ void check_selected(KvCodec codec) {
         init_saw(sv, svs, layer.v_dec, 81);
     }
     std::vector<int32_t> ids(rows * cap, -999);
-    const int32_t counts[]{11, 37, 29, 1};
+    const int32_t default_counts[]{11, 37, 29, 1};
+    const int32_t* counts = custom_counts ? custom_counts : default_counts;
     std::vector<float> query(rows*heads*kDim);
     std::mt19937 rng(44);
     std::normal_distribution<float> normal;
@@ -60,22 +62,24 @@ void check_selected(KvCodec codec) {
     for (int r = 0; r < rows; ++r) for (int h = 0; h < heads; ++h) {
         const int hg = h/(heads/kv);
         const size_t q = size_t(r*heads+h)*kDim;
-        double score[cap];
+        std::vector<double> score(size_t(cap), 0.0);
         for (int j = 0; j < counts[r]; ++j) {
             const size_t k = size_t(ids[r*cap+j]*kv+hg)*kDim;
             score[j] = 0;
             for (int d = 0; d < kDim; ++d) score[j] += query[q+d]*layer.k_dec[k+d];
             score[j] *= scale;
         }
-        const double maximum = *std::max_element(score, score+counts[r]);
-        double denominator = 0;
-        for (int j = 0; j < counts[r]; ++j) {
-            score[j] = std::exp(score[j]-maximum);
-            denominator += score[j];
-        }
-        for (int j = 0; j < counts[r]; ++j) {
-            const size_t v = size_t(ids[r*cap+j]*kv+hg)*kDim;
-            for (int d = 0; d < kDim; ++d) expected[q+d] += score[j]*layer.v_dec[v+d]/denominator;
+        if (counts[r] > 0) {
+            const double maximum = *std::max_element(score.begin(), score.begin() + counts[r]);
+            double denominator = 0;
+            for (int j = 0; j < counts[r]; ++j) {
+                score[j] = std::exp(score[j]-maximum);
+                denominator += score[j];
+            }
+            for (int j = 0; j < counts[r]; ++j) {
+                const size_t v = size_t(ids[r*cap+j]*kv+hg)*kDim;
+                for (int d = 0; d < kDim; ++d) expected[q+d] += score[j]*layer.v_dec[v+d]/denominator;
+            }
         }
     }
     const auto* kc = saw ? sk.data() : t4 ? turbo4.data() : reinterpret_cast<uint8_t*>(layer.k_codes.data());
@@ -89,7 +93,7 @@ void check_selected(KvCodec codec) {
     Device<float> dq(query.size()), dout(query.size()+2*kGuard);
     // More than one split but only one query per dispatch: covers the selected
     // row offset, empty splits, and occupied split merges independently.
-    const size_t work = heads*herd::turbo3::split_record_floats(cap);
+    const size_t work = custom_work ? custom_work : heads*herd::turbo3::split_record_floats(cap);
     Device<float> score(work);
     upload(dq.p, query.data(), query.size()*sizeof(float));
     upload(dk.p, kc, kb);
@@ -97,7 +101,7 @@ void check_selected(KvCodec codec) {
     upload(dv.p, vc.data(), vc.size());
     upload(dvs.p, svs.data(), svs.size()*sizeof(uint16_t));
     upload(did.p, ids.data(), ids.size()*sizeof(int32_t));
-    upload(dn.p, counts, sizeof(counts));
+    upload(dn.p, counts, size_t(rows) * sizeof(int32_t));
     fill(dout, query.size()+2*kGuard, kGuardValue);
     if (saw) herd::saw4::rotate_query_h128(dq.p, heads*kDim, rows, nullptr);
     if (t4) herd::turbo4::rotate_query(dq.p, heads*kDim, rows, nullptr);
@@ -107,7 +111,7 @@ void check_selected(KvCodec codec) {
     download(result.data(), dout.p, result.size()*sizeof(float));
     check_guards("QSA selected attention", result, query.size());
     compare_output("QSA selected attention", expected,
-        std::vector<float>(result.begin()+kGuard, result.end()-kGuard), 2e-5);
+        std::vector<float>(result.begin()+kGuard, result.end()-kGuard), cap > 64 ? kTolerance : 2e-5);
 }
 } // namespace
 
@@ -118,11 +122,17 @@ int main() {
     check_split_k_saw(64);
     std::puts("seq saw"); std::fflush(stdout);
     check_seqs_saw(2, {17, 33}, {2, 1});
+    std::puts("qwen4 saw seqs cct"); std::fflush(stdout);
+    check_qwen4_saw_seqs_cct();
     std::puts("prefill turbo"); std::fflush(stdout);
     check_prefill(32, 0, false, 0, false);
     check_split_k(23, false);
     check_seqs(2, {17, 33}, {1, 1});
-    for (auto codec : {KvCodec::kTurbo3V, KvCodec::kTurbo4K3V, KvCodec::kSaw4K4V})
+    const int32_t q4_counts[]{0, 1, 63, 64, 129, 257};
+    for (auto codec : {KvCodec::kTurbo3V, KvCodec::kTurbo4K3V, KvCodec::kSaw4K4V}) {
         check_selected(codec);
-    std::puts("CUDA attention oracle: PASS (three selected QSA codecs)");
+        // Qwen4 8:1 GQA (heads=16, kv=2) + multi-split QSA + tight chunked scratch + 0/boundary counts.
+        check_selected(codec, 16, 2, 6, 311, 257, q4_counts, size_t(16) * herd::turbo3::split_record_floats(257));
+    }
+    std::puts("CUDA attention oracle: PASS (three selected QSA codecs + Qwen4 8:1 CCT)");
 }

@@ -4,6 +4,7 @@
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -25,9 +26,13 @@ def check_rx6800_config_invariants() -> None:
         return args[idx + 1]
 
     assert arg_val("--max-context") == "1048576", args
-    assert arg_val("--batch") == "4", args
+    assert int(arg_val("--batch")) == 4, args
     assert arg_val("--kv") == "q8_0", args
-    assert "--no-graphs" not in args, args
+    assert int(arg_val("--lookup")) >= 1, args
+    for forbidden in ("--no-graphs", "--no-draft", "--kv-resident", "--split", "--dump"):
+        assert forbidden not in args, (forbidden, args)
+    if "--prompt-batch" in args:
+        assert int(arg_val("--prompt-batch")) >= int(arg_val("--batch")), args
     assert arg_val("--vram-reserve-mib") == "256", args
     assert arg_val("--expert-gpu-reserve-mib") == "0", args
     assert arg_val("--ram-experts-mib") == "0", args
@@ -59,111 +64,201 @@ def check_rx6800_config_invariants() -> None:
         assert needle in srv_text, f"missing {needle} in serve script"
 
 
-def run_qwen4_pod_and_image_guard(exe: str, model: str) -> int:
-    # Real Qwen4-35B-A3B prompt tokens (non-periodic)
-    p0 = ",".join(str(1000 + i * 7) for i in range(64))
-    p1 = ",".join(str(5000 + i * 11) for i in range(160))
+def probe_available_modules(exe: str) -> set[str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HERD_", "STRATA_"))}
+    env.update(HERD_MODULES="all", HERD_SEAM_TRACE="1", HERD_TQ_KV="saw4k4v", HERD_LEAP="1")
+    res = subprocess.run([exe, "--help"], env=env, capture_output=True, text=True, timeout=15)
+    mods = set(re.findall(r"module=([a-z0-9-]+)", res.stderr))
+    if "stable-checkpoint" in res.stderr:
+        mods.add("stable-checkpoint")
+    return mods
 
-    for pod_flag in ("1", "0"):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("HERD_", "STRATA_"))}
-        env.update(
-            HERD_MODULES="batch-copy-draft",
-            HERD_PREFILL_OVER_DECODE=pod_flag,
-            HERD_SEAM_TRACE="1",
-            HERD_BATCH_COPY_TRACE="1",
-        )
-        cmd = [
-            exe, "--model", model, "--serve",
-            "--batch", "2", "--max-context", "8192",
-            "--kv", "q8_0", "--vram-reserve-mib", "256",
-            "--expert-gpu-reserve-mib", "0", "--ram-experts-mib", "0",
-            "--lookup", "3",
-        ]
-        with tempfile.TemporaryFile(mode="w+") as stderr, subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env=env,
-        ) as proc:
-            q: queue.Queue[str | None] = queue.Queue()
 
-            def pump():
-                for line in proc.stdout:
-                    q.put(line)
-                q.put(None)
+def run_pod_case(exe: str, model: str, case: dict) -> dict[int, list[int]]:
+    prompts = [",".join(str(16 + ((i + s) % 8)) for i in range(64 if s < 2 else 140))
+               for s in range(case["batch"])]
+    shared = ",".join(str(16 + (i % 8)) for i in range(96))
+    if case["use_bco"]:
+        prompts[-1] = shared + "," + ",".join(str(16 + ((i + 3) % 8)) for i in range(32))
+        prompts[-2] = shared + "," + ",".join(str(16 + ((i + 5) % 8)) for i in range(40))
 
-            t = threading.Thread(target=pump, daemon=True)
-            t.start()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HERD_", "STRATA_"))}
+    env.update(
+        HERD_MODULES=case["modules"],
+        HERD_PREFILL_OVER_DECODE=case["pod"],
+        HERD_SEAM_TRACE="1",
+        HERD_BATCH_COPY_TRACE="1",
+    )
+    if case.get("extra_env"):
+        env.update(case["extra_env"])
+    cmd = [
+        exe, "--model", model, "--serve",
+        "--batch", str(case["batch"]), "--max-context", "8192",
+        "--kv", "q8_0", "--vram-reserve-mib", "256",
+        "--expert-gpu-reserve-mib", "0", "--ram-experts-mib", "0",
+        "--lookup", "3",
+    ]
+    tokens: dict[int, list[int]] = {s: [] for s in range(case["batch"])}
+    with tempfile.TemporaryFile(mode="w+") as stderr, subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env=env,
+    ) as proc:
+        q: queue.Queue[str | None] = queue.Queue()
 
-            def next_line(timeout=120):
-                line = q.get(timeout=timeout)
-                assert line is not None, "strata-poly exited prematurely"
-                assert not line.startswith("ERR "), f"engine error: {line}"
-                return line.strip()
+        def pump():
+            for line in proc.stdout:
+                q.put(line)
+            q.put(None)
 
-            try:
+        t = threading.Thread(target=pump, daemon=True)
+        t.start()
+
+        def next_line(timeout=120, allow_err=False):
+            line = q.get(timeout=timeout)
+            assert line is not None, (case["name"], "strata-poly exited prematurely")
+            if not allow_err:
+                assert not line.startswith("ERR "), (case["name"], f"engine error: {line}")
+            return line.strip()
+
+        try:
+            while not next_line(timeout=300).startswith("READY "):
+                pass
+
+            active_init = case["active_decode"]
+            pending_t: int | None = None
+            for s in range(active_init):
+                proc.stdin.write(f"BGEN {s} 24 temperature=0 {prompts[s]}\n")
+            proc.stdin.flush()
+
+            admitted_init: set[int] = set()
+            while len(admitted_init) < active_init or any(len(tokens[s]) < 3 for s in range(active_init)):
+                parts = next_line().split()
+                if parts[0] == "T":
+                    pending_t = int(parts[1])
+                elif parts[0] == "BADM":
+                    slot = int(parts[1])
+                    assert parts[2] == "1" and pending_t is not None, (case["name"], parts)
+                    tokens[slot].append(pending_t)
+                    pending_t = None
+                    admitted_init.add(slot)
+                elif parts[0] == "BT":
+                    tokens[int(parts[1])].append(int(parts[2]))
+
+            while not q.empty():
+                item = q.get_nowait()
+                if item and item.startswith("BT "):
+                    parts = item.split()
+                    tokens[int(parts[1])].append(int(parts[2]))
+
+            if case["mid_geni_error"]:
+                # Inject failing GENI while slot(s) are mid-decode; PrefillGuard MUST reset on failure.
+                proc.stdin.write("GENI 1 image_pad=248056 /nonexistent_pod_img.emb 1,2,3\n")
+                proc.stdin.flush()
                 while True:
-                    if next_line(timeout=300).startswith("READY "):
+                    line = next_line(timeout=30, allow_err=True)
+                    if line.startswith("ERR "):
                         break
+                    if line.startswith("BT "):
+                        parts = line.split()
+                        tokens[int(parts[1])].append(int(parts[2]))
 
-                proc.stdin.write(f"BGEN 0 24 temperature=0 {p0}\n")
-                proc.stdin.flush()
+            # Inject remaining prefill slot(s) while active_init decode slots are live.
+            if case["use_bco"]:
+                proc.stdin.write(f"BCO {case['batch'] - 1} {prompts[-1]}\n")
+            inject_slot = active_init
+            proc.stdin.write(f"BGEN {inject_slot} 16 temperature=0 {prompts[inject_slot]}\n")
+            proc.stdin.flush()
 
-                bt0 = 0
-                while bt0 < 3:
-                    parts = next_line().split()
-                    if parts[0] == "BT" and parts[1] == "0":
-                        bt0 += 1
+            prefill_started = False
+            leaks = 0
+            admitted_inj = False
+            while not admitted_inj:
+                parts = next_line().split()
+                if parts[0] == "RESUME":
+                    prefill_started = True
+                elif parts[0] == "T":
+                    pending_t = int(parts[1])
+                elif parts[0] == "BADM" and int(parts[1]) == inject_slot:
+                    assert parts[2] == "1" and pending_t is not None, (case["name"], parts)
+                    tokens[inject_slot].append(pending_t)
+                    pending_t = None
+                    admitted_inj = True
+                elif parts[0] == "BT":
+                    slot = int(parts[1])
+                    tokens[slot].append(int(parts[2]))
+                    if prefill_started and slot < active_init:
+                        leaks += 1
 
-                while not q.empty():
-                    item = q.get_nowait()
-                    if item and item.startswith("BT 0 "):
-                        bt0 += 1
+            for s in range(inject_slot + 1, case["batch"]):
+                proc.stdin.write(f"BGEN {s} 16 temperature=0 {prompts[s]}\n")
+            proc.stdin.flush()
 
-                proc.stdin.write(f"BGEN 1 16 temperature=0 {p1}\n")
-                proc.stdin.flush()
+            done: set[int] = set()
+            while len(done) < case["batch"]:
+                parts = next_line().split()
+                if parts[0] == "T":
+                    pending_t = int(parts[1])
+                elif parts[0] == "BADM":
+                    slot = int(parts[1])
+                    assert parts[2] == "1" and pending_t is not None, (case["name"], parts)
+                    tokens[slot].append(pending_t)
+                    pending_t = None
+                elif parts[0] == "BT":
+                    tokens[int(parts[1])].append(int(parts[2]))
+                elif parts[0] == "BDONE":
+                    done.add(int(parts[1]))
 
-                prefill_started = False
-                slot0_leaks = 0
-                admitted_1 = False
-                while not admitted_1:
-                    parts = next_line().split()
-                    if parts[0] == "RESUME":
-                        prefill_started = True
-                    elif parts[0] == "BADM" and parts[1] == "1":
-                        assert parts[2] == "1", parts
-                        admitted_1 = True
-                    elif parts[0] == "BT" and parts[1] == "0" and prefill_started:
-                        slot0_leaks += 1
+            if case["pod"] == "1":
+                assert leaks == 0, (case["name"], f"leaked {leaks} decode tokens during prefill")
 
-                done = set()
-                while len(done) < 2:
-                    parts = next_line().split()
-                    if parts[0] == "BDONE":
-                        done.add(int(parts[1]))
+            proc.stdin.write("QUIT\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            assert proc.wait(timeout=60) == 0, case["name"]
+            t.join(timeout=20)
+            stderr.seek(0)
+            err = stderr.read()
+            if case["pod"] == "1":
+                paused_msg = f"[herd] prefill over decode: prefill active (paused {active_init} decode slot(s))"
+                assert paused_msg in err, (case["name"], paused_msg, err)
+                assert "[herd] prefill over decode: prefill complete, resuming decode" in err, (case["name"], err)
+                assert "SVE1 image prompts are incompatible with batch copy" not in err, err
+            else:
+                assert "[herd] prefill over decode: prefill active" not in err, (case["name"], err)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    return tokens
 
-                if pod_flag == "1":
-                    assert slot0_leaks == 0, f"slot 0 leaked {slot0_leaks} tokens during prefill"
-                    # Verify malformed/missing GENI file yields upstream file-open error rather than
-                    # batch-copy-draft's old SVE1 parse_gen rejection.
-                    proc.stdin.write("GENI 1 image_pad=248056 /nonexistent_pod_img.emb 1,2,3\n")
-                    proc.stdin.flush()
-                    err_line = q.get(timeout=30)
-                    assert err_line is not None and err_line.startswith("ERR "), err_line
 
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
-                t.join(timeout=20)
-                stderr.seek(0)
-                err = stderr.read()
-                if pod_flag == "1":
-                    assert "[herd] prefill over decode: prefill active (paused 1 decode slot(s))" in err, err
-                    assert "[herd] prefill over decode: prefill complete, resuming decode" in err, err
-                    assert "SVE1 image prompts are incompatible with batch copy" not in err, err
-                else:
-                    assert "[herd] prefill over decode: prefill active" not in err, err
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-    print("PASS: qwen4 prefill-over-decode + image guard verified")
+def run_qwen4_pod_and_image_guard(exe: str, model: str) -> int:
+    avail = probe_available_modules(exe)
+    # Constrained Combinatorial Testing: [pod, batch, active_decode, use_bco, mid_geni_error, modules]
+    cases = [
+        # 1. Error-prone first: mid-decode failing GENI MUST NOT wedge PrefillGuard.
+        {"name": "pod1_b2_mid_geni_error_recovery", "pod": "1", "batch": 2, "active_decode": 1,
+         "use_bco": False, "mid_geni_error": True, "modules": "batch-copy-draft"},
+        # 2. POD=0 control on identical batch=2 geometry -> exact token parity.
+        {"name": "pod0_b2_control", "pod": "0", "batch": 2, "active_decode": 1,
+         "use_bco": False, "mid_geni_error": False, "modules": "batch-copy-draft"},
+        # 3. batch=4 multi-slot active decode (2 slots) + BCO co-prefix prefill preemption.
+        {"name": "pod1_b4_multislot_bco", "pod": "1", "batch": 4, "active_decode": 2,
+         "use_bco": True, "mid_geni_error": False, "modules": "batch-copy-draft"},
+    ]
+    ortho_mods = [m for m in ("grouped-moe", "batch-copy-draft", "resident-trim", "stable-checkpoint") if m in avail]
+    if len(ortho_mods) > 1:
+        cases.append({
+            "name": "pod1_b4_orthogonal_stack", "pod": "1", "batch": 4, "active_decode": 2,
+            "use_bco": True, "mid_geni_error": False, "modules": ",".join(ortho_mods),
+        })
+
+    outcomes = {c["name"]: run_pod_case(exe, model, c) for c in cases}
+    assert outcomes["pod1_b2_mid_geni_error_recovery"] == outcomes["pod0_b2_control"], (
+        "POD=1 (with mid-decode GENI error) diverged from POD=0 baseline")
+    if "pod1_b4_orthogonal_stack" in outcomes:
+        assert outcomes["pod1_b4_orthogonal_stack"] == outcomes["pod1_b4_multislot_bco"], (
+            "Orthogonal module stack diverged from batch-copy-draft batch=4 baseline")
+    print("PASS: qwen4 combinatorial prefill-over-decode + BCO + error-recovery + orthogonal stack verified")
     return 0
 
 

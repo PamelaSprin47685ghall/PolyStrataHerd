@@ -68,7 +68,9 @@ template<class T> __global__ void init(T* base, size_t count) {
                 const unsigned u = hash(t * 37 + i / 4);
                 for (size_t j = 0; j < 4 && i + j < sizeof(w); ++j) p[i + j] = u >> (8 * j);
             }
-            w.d = __float2half(float(int(t % 63) - 31) * 0x1p-11f);
+            const half d = __float2half(float(int(t % 63) - 31) * 0x1p-11f);
+            if constexpr (requires { w.dm; }) w.dm = __halves2half2(d, __float2half(float(t % 31) * 0x1p-12f));
+            else w.d = d;
             base[t] = w;
         }
     }
@@ -184,6 +186,33 @@ template<class W> void run(int type, int n, int k, int seats, int matrices, bool
     }
     ck(hipEventDestroy(start)); ck(hipEventDestroy(finish));
 }
+
+void reject_table_cct(hipStream_t stream) {
+    int32_t dummy_b[2] = {0, 1};
+    const uint8_t* dummy_p = reinterpret_cast<const uint8_t*>(0x1000);
+    float* dummy_y = reinterpret_cast<float*>(0x2000);
+    const struct {
+        const char* name;
+        int type, n, k, mats, max_rows;
+        int64_t rows;
+        const int32_t* bounds;
+    } rejects[] = {
+        {"null-bounds-multi-mats", 18, 512, 2048, 2, 16, 16, nullptr},
+        {"null-bounds-rows-mismatch", 8, 2048, 2048, 1, 16, 32, nullptr},
+        {"unaligned-k-iq", 18, 512, 1056, 2, 16, 16, dummy_b},
+        {"unaligned-k-q8", 8, 512, 1040, 1, 16, 16, dummy_b},
+        {"zero-n", 18, 0, 2048, 2, 16, 16, dummy_b},
+        {"zero-max-rows", 18, 512, 2048, 2, 0, 16, dummy_b},
+        {"zero-mats", 18, 512, 2048, 0, 16, 16, dummy_b},
+        {"unsupported-q5k", 13, 512, 2048, 2, 16, 16, dummy_b},
+        {"unsupported-type99", 99, 512, 2048, 2, 16, 16, dummy_b},
+    };
+    for (const auto& c : rejects) {
+        need(!gm::prefill_i8(c.type, dummy_p, 0, c.n, c.k, dummy_p, c.rows, c.bounds, c.mats, c.max_rows,
+                             nullptr, dummy_y, std::max(1, c.n), stream));
+    }
+    std::puts("HIP prefill_i8 CCT reject table (9/9 boundary signatures): PASS");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -227,14 +256,28 @@ int main(int argc, char** argv) {
         run<block_iq3_xxs>(18, 1024, 2048, 121, 256, false, true, s);
         run<block_iq3_xxs>(18, 2048, 512, 121, 256, false, true, s);
     } else {
+        reject_table_cct(s);
         run<block_q8_0>(8, 91, 1056, 137, 1, false, false, s);
+        run<block_q8_0>(8, 260, 2048, 137, 1, false, false, s);
+        run<block_q8_0>(8, 260, 8192, 65, 1, false, false, s);
         run<block_iq2_xs>(17, 97, 2048, 57, 9, true, false, s);
         run<block_iq2_s>(22, 97, 512, 31, 5, true, false, s);
+        run<block_iq2_s>(22, 1024, 2048, 29, 9, true, false, s);
+        run<block_iq2_s>(22, 1024, 2048, 57, 9, true, false, s);
+        run<block_iq2_s>(22, 2048, 512, 57, 9, true, false, s);
         run<block_iq3_xxs>(18, 97, 2048, 107, 9, true, false, s);
         run<block_iq3_xxs>(18, 97, 512, 31, 5, true, false, s);
+        run<block_iq3_xxs>(18, 1024, 2048, 29, 9, true, false, s);
         run<block_iq3_xxs>(18, 1024, 2048, 121, 24, false, false, s);
+        run<block_iq3_s>(21, 1024, 2048, 29, 9, true, false, s);
         run<block_iq3_s>(21, 1024, 2048, 121, 24, true, false, s);
         run<block_iq3_s>(21, 2048, 512, 27, 24, true, false, s);
+        // Q2_K prefill parity (if upstream gemm_iq_i8_takes supports type 10 on this HIP device,
+        // grouped-moe prefill_i8 must match it across gate/up and down shapes).
+        if (ref::gemm_iq_i8_takes(10, 2048)) {
+            run<block_q2_K>(10, 1024, 2048, 57, 9, true, false, s);
+            run<block_q2_K>(10, 2048, 512, 57, 9, true, false, s);
+        }
     }
     ck(hipStreamDestroy(s));
 }

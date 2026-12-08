@@ -935,6 +935,10 @@ int main(int argc, char** argv) {
         dense(2048, 32, 32, x, rng, stream);
         dense(4096, 2048, 0, x, rng, stream);
         dense(1056, 67, 71, x, rng, stream);
+        // Qwen4 HC down_inject (n=260, non-64-aligned) and paired QKV+gate shapes on HIP.
+        dense(8192, 260, 0, x, rng, stream);
+        dense(2048, 260, 260, x, rng, stream);
+        dense(2048, 5120, 512, x, rng, stream);
         for (const int k : {512, 2048}) {
             const int n = k == 512 ? 2048 : 512, every = k == 512 ? 1 : top;
             const int populations[] = {k == 512 ? 12 : 0, 48};
@@ -949,7 +953,14 @@ int main(int argc, char** argv) {
             routed<block_q5_K>(13, k, n, every, x, rng, stream);
             routed<block_q8_0>(8, k, n, every, x, rng, stream);
         }
-        routed<block_iq3_xxs>(18, 2048, 1024, top, x, rng, stream);
+        // Qwen4 fused gate+up (n=2*512=1024) across all quantized expert types and x_every=top on down.
+        routed<block_iq2_s>(22, 2048, 1024, top, x, rng, stream, 48);
+        routed<block_iq3_xxs>(18, 2048, 1024, top, x, rng, stream, 48);
+        routed<block_iq3_s>(21, 2048, 1024, top, x, rng, stream, 48);
+        routed<block_iq2_xs>(17, 2048, 1024, top, x, rng, stream, 48);
+        routed<block_q2_K>(10, 2048, 1024, top, x, rng, stream, 48);
+        routed<block_iq3_xxs>(18, 512, 2048, top, x, rng, stream, 12);
+        routed<block_iq2_s>(22, 512, 2048, top, x, rng, stream, 12);
     }
 #endif
     ck(hipStreamDestroy(stream));

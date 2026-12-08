@@ -696,6 +696,100 @@ void check_group_alignment_cct() {
         require(covered == tc.n && runs == tc.expect_runs, tc.name);
     }
 }
+
+void check_rows_planner_cct() {
+    enum class Align { aligned, odd_int };
+    enum class Tail { off, cont_clean, cont_rebuilt_after_rewind };
+    enum class Fault { clean, prior_nan, after_chunk_nan, anchor_nan };
+    struct Case {
+        const char* name;
+        Align align;
+        int anchor;
+        int chunk_rows;
+        Tail tail;
+        Fault fault;
+        bool expect_ok;
+        bool expect_dense_fallback;
+    };
+    const Case cases[] = {
+        {"odd_ws_cont_tail_short7_clean", Align::odd_int, 2048, 7, Tail::cont_clean, Fault::clean, true, false},
+        {"odd_ws_rewind_remember_clean", Align::odd_int, 2048, 16, Tail::cont_rebuilt_after_rewind, Fault::clean, true, false},
+        {"aligned_cont_prior_nan_fallback", Align::aligned, 2048, 16, Tail::cont_clean, Fault::prior_nan, true, true},
+        {"aligned_future_nan_ignored", Align::aligned, 2048, 12, Tail::off, Fault::after_chunk_nan, true, false},
+        {"aligned_anchor_nan_fallback", Align::aligned, 2048, 16, Tail::off, Fault::anchor_nan, true, true},
+        {"odd_ws_unaligned_anchor_reject", Align::odd_int, 2052, 12, Tail::off, Fault::clean, false, false},
+        {"aligned_below_min_keys_reject", Align::aligned, 1920, 16, Tail::off, Fault::clean, false, false},
+    };
+    constexpr int heads = 16, kv = 2, dim = 256, canary_words = 8;
+    constexpr uint32_t kCanary = 0xa5a5a5a5u;
+    for (const auto& tc : cases) {
+        const int end = tc.anchor + tc.chunk_rows;
+        const int width = kv * dim, qwidth = heads * dim;
+        Config cfg;
+        cfg.enabled = true;
+        cfg.min_keys = 2048;
+        cfg.ratio = 0.25f;
+        cfg.sink_blocks = 2;
+        cfg.recent_blocks = 2;
+        cfg.protected_tail = 128;
+
+        std::vector<float> keys(size_t(end) * width, 0.f);
+        for (int t = 10 * kBlockSize; t < 11 * kBlockSize; ++t)
+            for (int kh = 0; kh < kv; ++kh) keys[size_t(t) * width + size_t(kh) * dim] = 4.f;
+        Device dk(keys.size());
+        check(hipMemcpy(dk.p, keys.data(), keys.size() * sizeof(float), hipMemcpyHostToDevice));
+
+        LayerIndex idx;
+        idx.ensure_capacity(end, kv);
+        update_index_f32(idx, dk.p, 0, end, kv, dim, nullptr);
+
+        std::vector<float> prior_q(size_t(3) * qwidth, 0.f), cur_q(size_t(tc.chunk_rows + 1) * qwidth, 0.f);
+        for (int h = 0; h < heads; ++h) {
+            for (int r = 0; r < 3; ++r) prior_q[size_t(r) * qwidth + size_t(h) * dim] = 16.f;
+            cur_q[size_t(h) * dim] = 16.f;
+        }
+        if (tc.fault == Fault::prior_nan) prior_q[0] = std::numeric_limits<float>::quiet_NaN();
+        if (tc.fault == Fault::anchor_nan) cur_q[0] = std::numeric_limits<float>::quiet_NaN();
+        if (tc.fault == Fault::after_chunk_nan)
+            cur_q[size_t(tc.chunk_rows) * qwidth] = std::numeric_limits<float>::quiet_NaN();
+        Device dprior(prior_q.size()), dcur(cur_q.size());
+        check(hipMemcpy(dprior.p, prior_q.data(), prior_q.size() * sizeof(float), hipMemcpyHostToDevice));
+        check(hipMemcpy(dcur.p, cur_q.data(), cur_q.size() * sizeof(float), hipMemcpyHostToDevice));
+
+        if (tc.tail != Tail::off) {
+            idx.remember_queries(dprior.p, tc.anchor, 3, heads, nullptr);
+            if (tc.tail == Tail::cont_rebuilt_after_rewind) {
+                idx.invalidate_from(tc.anchor - 17);
+                require(idx.query_tail_end == -1, tc.name);
+                update_index_f32(idx, dk.p + size_t(idx.indexed_rows) * width,
+                                 idx.indexed_rows, end - idx.indexed_rows, kv, dim, nullptr);
+                idx.remember_queries(dprior.p, tc.anchor, 3, heads, nullptr);
+            }
+        }
+        const size_t ww = plan_workspace_words(end, heads);
+        const size_t off = tc.align == Align::odd_int ? 1 : 0;
+        Device ws(canary_words + off + ww + canary_words);
+        std::vector<uint32_t> ws_init(canary_words + off + ww + canary_words, kCanary);
+        check(hipMemcpy(ws.p, ws_init.data(), ws_init.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+        int* ws_ptr = reinterpret_cast<int*>(ws.p) + canary_words + off;
+        DevicePlan plan{};
+        const bool ok = plan_prefill_rows_f32(idx, cfg, dcur.p, tc.anchor, tc.anchor, end,
+            heads, kv, dim, end + cfg.protected_tail, ws_ptr, ww, plan, nullptr, tc.tail != Tail::off);
+        require(ok == tc.expect_ok, tc.name);
+        if (!ok) continue;
+
+        std::vector<uint32_t> ws_host(ws_init.size());
+        check(hipMemcpy(ws_host.data(), ws.p, ws_host.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
+        for (int c = 0; c < canary_words; ++c)
+            require(ws_host[c] == kCanary && ws_host[canary_words + off + ww + c] == kCanary, tc.name);
+        if (off) require(ws_host[canary_words] == kCanary, tc.name);
+
+        int rows = 0;
+        check(hipMemcpy(&rows, plan.count, sizeof(rows), hipMemcpyDeviceToHost));
+        require((rows == end) == tc.expect_dense_fallback, tc.name);
+        if (!tc.expect_dense_fallback) require(rows == plan.sparse_rows && rows < end, tc.name);
+    }
+}
 }
 int main() {
     int device = 0;
@@ -705,5 +799,6 @@ int main() {
     check_grouped_terminus();
     check_decode_gap();
     check_group_alignment_cct();
+    check_rows_planner_cct();
     std::puts("bfla v5 causal index tests passed");
 }

@@ -716,12 +716,156 @@ void test_capacity_and_multi_matrix() {
         require(draft_row_capacity(c.batch, c.rows, c.step_rows, c.gpu_rows, multi) == c.want_cap);
     }
 }
+
+void test_schedule_combinatorial_matrix() {
+    // Constrained Combinatorial Testing: [multi, graphs, draining, furthest_band, short_gate_256, fallback/clamp]
+    struct SchedCase {
+        const char* name;
+        int slots, room;
+        bool multi, graphs, draining;
+        std::array<int, 4> avail;
+        std::array<long long, 4> produced, remaining;
+        std::array<int, 4> want_assigned;
+        std::array<int, 4> want_avail_after;
+    };
+    const SchedCase cases[] = {
+        // 1. compress=true && paced_count==0 && raw_count>=3 MUST refuse rescue (unlike compress=false).
+        {"compress_no_rescue_when_paced_zero", 4, 8, true, true, true,
+         {3, 0, 0, 0}, {250, 300, 300, 300}, {60, 120, 120, 120}, {0, 0, 0, 0}, {3, 0, 0, 0}},
+        // 2. Identical geometry with draining=false (compress=false) MUST rescue 3 rows.
+        {"non_drain_rescues_when_paced_zero", 4, 8, true, true, false,
+         {3, 0, 0, 0}, {250, 300, 300, 300}, {60, 120, 120, 120}, {3, 0, 0, 0}, {3, 0, 0, 0}},
+        // 3. short_request_limit exact boundary: total=256 blocks compress -> rescues; 257 enables -> blocks.
+        {"short_gate_256_blocks_compress", 4, 8, true, true, true,
+         {3, 0, 0, 0}, {196, 300, 300, 300}, {60, 120, 120, 120}, {3, 0, 0, 0}, {3, 0, 0, 0}},
+        {"short_gate_257_enables_compress", 4, 8, true, true, true,
+         {3, 0, 0, 0}, {197, 300, 300, 300}, {60, 120, 120, 120}, {0, 0, 0, 0}, {3, 0, 0, 0}},
+        // 4. compress=true && paced_count>0 triggers rescue using finish_progress (-remaining), NOT produced!
+        {"compress_rescue_orders_by_finish_progress", 4, 3, true, true, true,
+         {3, 2, 0, 0}, {200, 400, 400, 400}, {60, 120, 120, 120}, {1, 2, 0, 0}, {3, 2, 0, 0}},
+        // 5. graphs=false boundary: furthest<=512 && diff>=48 clamps available[i] in-place to 1; 47 or 513 does not.
+        {"nographs_clamps_at_512_diff_48", 4, 8, true, false, false,
+         {3, 3, 0, 0}, {10, 10, 10, 10}, {464, 512, 512, 512}, {1, 3, 0, 0}, {1, 3, 0, 0}},
+        {"nographs_no_clamp_at_512_diff_47", 4, 8, true, false, false,
+         {3, 3, 0, 0}, {10, 10, 10, 10}, {465, 512, 512, 512}, {3, 3, 0, 0}, {3, 3, 0, 0}},
+        {"nographs_no_clamp_at_513_diff_48", 4, 8, true, false, false,
+         {3, 3, 0, 0}, {10, 10, 10, 10}, {465, 513, 513, 513}, {3, 3, 0, 0}, {3, 3, 0, 0}},
+        // 6. room=2 gate: multi+graphs+slots>1 drops below bucket(3)->0; nographs or !multi or single-slot allocates.
+        {"room2_multi_graphs_drops_to_zero", 4, 2, true, true, false,
+         {3, 3, 0, 0}, {10, 10, 10, 10}, {100, 100, 100, 100}, {0, 0, 0, 0}, {3, 3, 0, 0}},
+        {"room2_multi_nographs_allocates", 4, 2, true, false, false,
+         {3, 3, 0, 0}, {10, 10, 10, 10}, {100, 100, 100, 100}, {1, 1, 0, 0}, {3, 3, 0, 0}},
+        {"room2_v1_graphs_allocates", 4, 2, false, true, false,
+         {3, 3, 0, 0}, {10, 10, 10, 10}, {100, 100, 100, 100}, {1, 1, 0, 0}, {3, 3, 0, 0}},
+        // 7. available > 3 (width=7) clamped to per_slot (3 for multi, 1 for !multi).
+        {"width7_clamped_single_slot_multi", 1, 8, true, true, false,
+         {7, 0, 0, 0}, {10, 0, 0, 0}, {100, 0, 0, 0}, {3, 0, 0, 0}, {7, 0, 0, 0}},
+        {"width7_clamped_v1_per_slot_1", 2, 8, false, true, false,
+         {7, 7, 0, 0}, {10, 10, 0, 0}, {100, 100, 0, 0}, {1, 1, 0, 0}, {7, 7, 0, 0}},
+    };
+    for (const auto& c : cases) {
+        (void)c.name;
+        auto avail = c.avail;
+        int assigned[4]{};
+        schedule_cohort_drafts(avail.data(), c.produced.data(), c.remaining.data(),
+                               c.slots, c.room, c.multi, c.graphs, assigned, c.draining);
+        for (int i = 0; i < c.slots; ++i) {
+            require(assigned[i] == c.want_assigned[size_t(i)]);
+            require(avail[size_t(i)] == c.want_avail_after[size_t(i)]);
+        }
+    }
+}
+
+void test_co_prefix_with_home_adversarial() {
+    auto make_seq = [](int seed, int len, int diverge_at = -1, int diverge_tag = 0) {
+        std::vector<int32_t> v(size_t(std::max(0, len)));
+        for (int i = 0; i < len; ++i) {
+            v[size_t(i)] = (diverge_at >= 0 && i >= diverge_at)
+                ? (100000 + diverge_tag * 1000 + i)
+                : (1000 + seed * 100 + i);
+        }
+        return v;
+    };
+    // Mixed cohort: home_len=65, 2 fresh siblings diverging from home at index 64 (LCP=64==min_prefix),
+    // exact home member (65), and 2-split home tail ladder (65+80, 65+160, 65+160).
+    const int home_len = 65;
+    const auto home = make_seq(30, home_len);
+    auto f1 = make_seq(30, 100, 64, 1);
+    auto f2 = f1;
+    f2.push_back(777777); // shares [0..100) with f1, still misses home at index 64
+    const std::vector<std::vector<int32_t>> reqs = {
+        f1,                       // 0: fresh base (misses home at 64)
+        make_seq(30, home_len),   // 1: exact home match
+        make_seq(30, 65 + 160),   // 2: first longer home -> rotated to home_indices[0]
+        make_seq(30, 65 + 80),    // 3: home tail split at 65+80
+        f2,                       // 4: fresh sibling sharing 100 tokens with f1
+        make_seq(30, 65 + 160),   // 5: tie at 65+160
+        {},                       // 6: empty fresh
+    };
+    std::vector<const int32_t*> ptrs;
+    std::vector<int> lens;
+    for (const auto& s : reqs) {
+        ptrs.push_back(s.empty() ? nullptr : s.data());
+        lens.push_back(int(s.size()));
+    }
+    const auto plan = plan_co_prefix_with_home(home.data(), home_len, ptrs.data(), lens.data(), reqs.size(), 64);
+    require(plan.home_indices == (std::vector<size_t>{2, 1, 3, 5}));
+    require(plan.home_tail_splits == (std::vector<int>{65 + 80, 65 + 160}));
+    require(plan.home_copy_targets == (std::vector<std::vector<size_t>>{{3}, {5}}));
+    require(plan.fresh_indices == (std::vector<size_t>{0, 4, 6}));
+    require(plan.fresh_plan.base_splits == (std::vector<int>{100}));
+    require(plan.fresh_plan.copy_targets == (std::vector<std::vector<size_t>>{{1}}));
+    require(plan.tail_offset == (std::vector<int>{100, 65, 225, 145, 100, 225, 0}));
+}
+
+void test_multi_round_chain_and_power2_boundaries() {
+    // Power-of-two attention room boundaries across 2^10..2^20 (1M Qwen4 context).
+    struct RoomCase { std::size_t next, ctx; int avail; bool want_fit; int want_room; };
+    const RoomCase room_cases[] = {
+        {1022, 1048576, 3, true,  1},
+        {1023, 1048576, 3, false, 0},
+        {1024, 1048576, 3, true,  3},
+        {2047, 1048576, 3, false, 0},
+        {524287, 1048576, 3, false, 0},
+        {1048574, 1048576, 3, true, 1},
+        {1048575, 1048576, 3, false, 0},
+        {1048576, 1048576, 3, false, 0},
+    };
+    for (const auto& c : room_cases) {
+        require(pair_fits(c.next, c.ctx) == c.want_fit);
+        require(draft_room(c.next, c.ctx, c.avail) == c.want_room);
+    }
+
+    // Multi-round Proposal residual across 1020 -> 1022 -> 1023 boundary.
+    Proposal p{{101, 102, 103}, 0, 3};
+    std::vector<int32_t> held(1020, 7);
+    long long remaining = 6;
+    // Round 1: only 1 draft assigned out of 3 pending; anchor+draft+tail all match -> 1 residual left.
+    const int room1 = draft_room(held.size(), 1048576, p.end - p.begin);
+    require(room1 == 3);
+    int emitted1 = 0;
+    const int kept1 = accept_chain(p, 1, [](int j) { return 101 + j; },
+        [&](int32_t) { ++emitted1; --remaining; return true; },
+        [&](int32_t tok) { held.push_back(tok); });
+    held.push_back(999); // next anchor at pos 1021 -> held.size() becomes 1022
+    require(kept1 == 1 && emitted1 == 2 && p.pending() && p.front() == 103 && remaining == 4);
+    // Round 2 at held.size()=1022: draft_room clamps to 1 (1023 hits 1024 boundary).
+    const int room2 = draft_room(held.size(), 1048576, p.end - p.begin);
+    require(room2 == 1);
+    const int kept2 = accept_chain(p, room2, [](int j) { return 103 + j; },
+        [&](int32_t) { --remaining; return true; },
+        [&](int32_t tok) { held.push_back(tok); });
+    require(kept2 == 1 && !p.pending() && held.size() == 1023 && !pair_fits(held.size(), 1048576));
+}
 }
 
 int main() {
     test_co_prefix_planning();
     test_co_prefix_with_home_planning();
+    test_co_prefix_with_home_adversarial();
     test_capacity_and_multi_matrix();
+    test_schedule_combinatorial_matrix();
+    test_multi_round_chain_and_power2_boundaries();
     preserve_full_cohort_bonus();
     replay_k092_drain();
     require(compatible_model(false) && !compatible_model(true));

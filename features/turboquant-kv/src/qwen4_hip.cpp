@@ -27,6 +27,7 @@
 #include <qwen4.hpp>
 #include <qwen4_kernels.hpp>
 #include <runtime.hpp>
+#include <strata/hip_compat/cublas_v2.h>
 #include <saw4_gpu.hpp>
 #include <strata/kernels/native_mmvq.hpp>
 #include <strata/poly/kernels.hpp>
@@ -117,6 +118,7 @@ struct BatchAttnLaunch {
     int plan_index = 0;
     int dense_splits = 0;
     herd::hachi::SkinnyLaunch compact{};
+    int compact_queries = 0;
 };
 
 struct BatchAttnGraph {
@@ -137,6 +139,7 @@ struct Q4SlotState {
     std::vector<std::shared_ptr<herd::hachi::LayerState>> hachi_layers;
     std::vector<ObsBuf> obs;
     std::vector<const void*> layer_keys;
+    std::vector<herd::bfla::GroupRoute> group_routes;
     bool sealed_recordings_stale = false;
     int graph_epoch = 0;
     float* overflow_score = nullptr;
@@ -374,7 +377,7 @@ void q4alloc(Qwen4* e) {
 
     if (g_cfg.hachi && is_saw4() && e->opt_.batch != 0)
         proj_begin(e)->reserve(herd::hachi::SealProjectionStreams::lanes);
-    if (is_saw4() && e->opt_.batch >= 8 && e->n_head_ == 16 && e->n_kv_ == 2) {
+    if (is_saw4() && e->opt_.batch != 0 && e->n_head_ == 16 && e->n_kv_ == 2) {
         const size_t slice = size_t(2) * e->n_head_ * herd::turbo3::saw_record_floats(int(e->opt_.max_context));
         const size_t arena = e->score_floats_;
         if (8 * slice > arena && 7 * slice <= arena) {
@@ -515,6 +518,18 @@ void record_hachi_obs(Q4SlotState& st, size_t il, const float* q, int heads, int
     ob.end_pos = pos + n;
 }
 
+void prefill_half_gemm(void* blas, bool transpose_a, int m, int n, int k,
+                       float alpha, const void* a, int lda, int64_t stride_a,
+                       const void* b, int ldb, int64_t stride_b,
+                       float beta, float* c, int ldc, int64_t stride_c, int batches) {
+    const auto status = cublasGemmStridedBatchedEx(static_cast<cublasHandle_t>(blas),
+        transpose_a ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, &alpha,
+        a, CUDA_R_16F, lda, stride_a, b, CUDA_R_16F, ldb, stride_b,
+        &beta, c, CUDA_R_32F, ldc, stride_c, batches, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("turboquant-kv: Qwen4 prefill GEMM failed: " + std::to_string(int(status)));
+}
+
 bool try_bfla_prefill(Qwen4* e, Q4SlotState& st, Cache c, int il, int64_t pos, int n,
                       float* q, float* out) {
     const auto& cfg = bfla_cfg();
@@ -526,36 +541,97 @@ bool try_bfla_prefill(Qwen4* e, Q4SlotState& st, Cache c, int il, int64_t pos, i
     const int limit = herd::bfla::sparse_prompt_end(first, end, prompt_end, cfg.protected_tail);
     const int anchor = ((std::max(first, cfg.min_keys) + herd::bfla::kQueryAlign - 1) /
                         herd::bfla::kQueryAlign) * herd::bfla::kQueryAlign;
-    if (anchor >= limit) return false;
 
     const int width = e->n_kv_ * e->head_dim_;
-    const size_t words = herd::bfla::plan_workspace_words(end, e->n_head_);
-    if (e->score_floats_ < reserve + words) return false;
-    int* work = reinterpret_cast<int*>(e->score_ + e->score_floats_ - words);
-    const size_t avail_scores = e->score_floats_ - words;
-
     auto& idx = st.bfla_layers[size_t(il)];
     idx.ensure_capacity(e->opt_.max_context, e->n_kv_);
-    idx.invalidate_from(first);
-    idx.reserve_rows(end, e->st_);
-    while (idx.indexed_rows < end) {
-        const int from = idx.indexed_rows;
-        const int batch = std::min(n, end - from);
-        if (is_saw4()) herd::saw4::gather_key(c.k, c.ks, e->kraw_, width, from, batch, e->st_, true);
-        else if (is_turbo4()) herd::turbo4::gather(c.k, e->kraw_, width, from, batch, e->st_);
-        else herd::bfla::gather_q8_keys(c.k, c.ks, e->kraw_, from, batch, e->n_kv_, e->st_);
-        herd::bfla::update_index_f32(idx, e->kraw_, from, batch, e->n_kv_, e->head_dim_, e->st_);
-    }
+    if (!idx.cap_blocks) idx.reserve_rows(std::min(prompt_end, end + 16384), e->st_);
+    herd::bfla::catch_up_index(idx, first, end, n, e->n_kv_, e->head_dim_, e->st_,
+        [&](int from, int count) {
+            if (is_saw4()) herd::saw4::gather_key(c.k, c.ks, e->kraw_, width, from, count, e->st_, true);
+            else if (is_turbo4()) herd::turbo4::gather(c.k, e->kraw_, width, from, count, e->st_);
+            else herd::bfla::gather_q8_keys(c.k, c.ks, e->kraw_, from, count, e->n_kv_, e->st_);
+            return e->kraw_;
+        });
+    herd::bfla::update_index_f32(idx, e->k_, first, n, e->n_kv_, e->head_dim_, e->st_);
+    idx.remember_queries(q, end, n, e->n_head_, e->st_);
+    if (anchor >= limit) return false;
 
     const size_t hq = size_t(e->n_head_) * size_t(e->head_dim_);
     auto* v = reinterpret_cast<const uint8_t*>(c.v);
-    const auto run_slice = [&](int from, int to, const herd::bfla::DevicePlan* plan) {
+    const auto run_slice = [&](int from, int to, size_t scratch_reserve,
+                               const herd::bfla::DevicePlan* plan,
+                               const herd::bfla::GroupPlan* group_plan) {
         const size_t off = size_t(from - first) * hq;
         herd::turbo3::attend_prefill_turbo3(q + off, c.k, c.ks, v, out + off,
             e->head_dim_, e->n_head_, e->n_kv_, from, to - from, false, e->attn_scale_,
-            0, 0, false, e->blas_, e->score_, avail_scores, nullptr, 0, e->st_,
-            is_turbo4(), c.vs, codec(), nullptr, 0, plan);
+            0, 0, false, e->blas_, e->score_, e->score_floats_ - scratch_reserve, nullptr, 0, e->st_,
+            is_turbo4(), c.vs, codec(), nullptr, 0, plan, prefill_half_gemm, group_plan);
     };
+
+    if (is_saw4()) {
+        constexpr int group_rows = herd::bfla::kQueryGroup;
+        const int groups = (limit - anchor + group_rows - 1) / group_rows;
+        const size_t plan_words = herd::bfla::group_plan_words(limit);
+        const size_t work_words = herd::bfla::group_workspace_words(limit, e->n_head_);
+        using herd::bfla::GroupRoute;
+        const size_t route_bytes = size_t(groups) * sizeof(GroupRoute);
+        const size_t route_words = ((route_bytes + sizeof(float) - 1) / sizeof(float) + 3) & ~size_t(3);
+        const size_t maps_words = (plan_words * size_t(groups) + 3) & ~size_t(3);
+        const size_t base_align = e->score_floats_ & 3;
+        const size_t grouped_reserve = ((route_words + maps_words + work_words + 3) & ~size_t(3)) + base_align;
+        if (e->score_floats_ >= reserve + grouped_reserve) {
+            auto* routes = reinterpret_cast<GroupRoute*>(e->score_ + e->score_floats_ - grouped_reserve);
+            auto* plans = reinterpret_cast<int*>(routes) + route_words;
+            auto* workspace = plans + maps_words;
+            st.group_routes.resize(size_t(groups));
+            ck(cudaMemsetAsync(routes, 0, route_bytes, cs(e->st_)), "Qwen4 BFLA group routes");
+            bool any_sparse = false;
+            for (int i = 0; i < groups; ++i) {
+                const int cur = anchor + i * group_rows;
+                if (herd::bfla::plan_prefill_group(idx, cfg, q, first, cur,
+                        std::min(limit, cur + group_rows), e->n_head_, e->n_kv_, prompt_end,
+                        plans + size_t(i) * plan_words, routes + i, workspace, work_words, e->st_)) {
+                    any_sparse = true;
+                }
+            }
+            if (any_sparse) {
+                ck(cudaMemcpyAsync(st.group_routes.data(), routes, route_bytes,
+                                   cudaMemcpyDeviceToHost, cs(e->st_)), "Qwen4 BFLA grouped routes");
+                ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 BFLA grouped routes");
+                int dense = first;
+                bool hit = false;
+                for (int i = 0; i < groups; ++i) {
+                    const auto route = st.group_routes[size_t(i)];
+                    const int cur = anchor + i * group_rows;
+                    const int stop = std::min(limit, cur + group_rows);
+                    if (!route.keys || route.keys == stop) continue;
+                    if (cur > dense) run_slice(dense, cur, grouped_reserve, nullptr, nullptr);
+                    dense = stop;
+                    herd::bfla::attend_group_runs(route, plans + size_t(i) * plan_words, cur, stop,
+                        [&](int at, int rows, const herd::bfla::GroupPlan* group) {
+                            run_slice(at, at + rows, grouped_reserve, nullptr, group);
+                        });
+                    hit = true;
+                }
+                if (hit) {
+                    if (dense < end) run_slice(dense, end, grouped_reserve, nullptr, nullptr);
+                    if (trace_on()) {
+                        static thread_local unsigned bfla_hits = 0;
+                        if (bfla_hits++ < 8)
+                            std::fprintf(stderr, "[herd-bfla] HIP Qwen4 prefill hit (grouped) layer=%d pos=%lld rows=%d\n",
+                                         il, static_cast<long long>(pos), n);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    const size_t words = (herd::bfla::plan_workspace_words(limit, e->n_head_) + 3) & ~size_t(3);
+    if (e->score_floats_ < reserve + words) return false;
+    int* work = reinterpret_cast<int*>(e->score_ + e->score_floats_ - words);
 
     int cursor = first;
     bool hit = false;
@@ -564,15 +640,16 @@ bool try_bfla_prefill(Qwen4* e, Q4SlotState& st, Cache c, int il, int64_t pos, i
         const int past = std::max(first, cur - 3);
         herd::bfla::DevicePlan plan{};
         if (!herd::bfla::plan_prefill_rows_f32(idx, cfg, q + size_t(past - first) * hq,
-                past, cur, to, e->n_head_, e->n_kv_, e->head_dim_, prompt_end, work, words, plan, e->st_))
+                past, cur, to, e->n_head_, e->n_kv_, e->head_dim_, prompt_end, work, words, plan, e->st_,
+                past == first))
             continue;
-        if (cursor < cur) run_slice(cursor, cur, nullptr);
-        run_slice(cur, to, &plan);
+        if (cursor < cur) run_slice(cursor, cur, words, nullptr, nullptr);
+        run_slice(cur, to, words, &plan, nullptr);
         cursor = to;
         hit = true;
     }
     if (!hit) return false;
-    if (cursor < end) run_slice(cursor, end, nullptr);
+    if (cursor < end) run_slice(cursor, end, words, nullptr, nullptr);
     if (trace_on()) {
         static thread_local unsigned bfla_hits = 0;
         if (bfla_hits++ < 8)
@@ -718,7 +795,7 @@ bool try_hachi_decode(Qwen4* e, Q4SlotState& st, Cache c, int seq, int il, int64
 }
 
 void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row, int64_t pos, int n,
-             const long long* at, int room, const float* idx_pool, bool sparse, bool batch) {
+             const long long* at, int room, const float* idx_pool, bool sparse, bool batch, bool q_rotated = false) {
     const int dim = e->head_dim_, heads = e->n_head_, kv = e->n_kv_;
     const size_t hq = size_t(heads) * size_t(dim);
     float* q = e->q_ + size_t(row) * hq;
@@ -728,8 +805,10 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
         const int max_blocks = int((at ? room : pos + n) / b.idx_block);
         const int chunk = std::max(1, int(std::min<size_t>(size_t(n), e->score_floats_ / std::max(1, max_blocks))));
         const size_t iq = size_t(e->idx_heads_) * size_t(e->idx_dim_);
-        if (is_saw4()) herd::saw4::rotate_query_h128(q, int(hq), n, e->st_);
-        else if (is_turbo4()) herd::turbo4::rotate_query(q, int(hq), n, e->st_);
+        if (!q_rotated) {
+            if (is_saw4()) herd::saw4::rotate_query_h128(q, int(hq), n, e->st_);
+            else if (is_turbo4()) herd::turbo4::rotate_query(q, int(hq), n, e->st_);
+        }
         for (int off = 0; off < n; off += chunk) {
             const int m = std::min(chunk, n - off);
             const auto* ai = at ? at + 2 * off : nullptr;
@@ -759,13 +838,15 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
         }
         herd::turbo3::attend_prefill_turbo3(q, c.k, c.ks, v, out, dim, heads, kv, pos, n,
             false, e->attn_scale_, 0, 0, false, e->blas_, e->score_, e->score_floats_,
-            nullptr, 0, e->st_, is_turbo4(), c.vs, codec());
+            nullptr, 0, e->st_, is_turbo4(), c.vs, codec(), nullptr, 0, nullptr, prefill_half_gemm, nullptr);
         q4trace("prefill", il, n, false, batch);
         return;
     }
 
-    if (is_saw4()) herd::saw4::rotate_query_h128(q, int(hq), n, e->st_);
-    else if (is_turbo4()) herd::turbo4::rotate_query(q, int(hq), n, e->st_);
+    if (!q_rotated) {
+        if (is_saw4()) herd::saw4::rotate_query_h128(q, int(hq), n, e->st_);
+        else if (is_turbo4()) herd::turbo4::rotate_query(q, int(hq), n, e->st_);
+    }
 
     if (g_cfg.hachi && !has_images) {
         auto& st = slot_begin(e, seq);
@@ -806,7 +887,8 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
     e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
     e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
 
-    bool sparse = false;
+    bool any_sparse = false;
+    bool row_sparse[RowCaches::kMax]{};
     const auto row_room = [&](int64_t pos, int m) {
         const auto bound = std::exchange(e->pos_, pos);
         const int room = e->room(m);
@@ -821,13 +903,20 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
             int m_slot = 1;
             while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
             if (m_slot > 2) pair_only = false;
-            for (int j = 0; j < m_slot && !sparse; j += 2) {
+            bool slot_sparse = false;
+            for (int j = 0; j < m_slot && !slot_sparse; j += 2) {
                 const int m = std::min(2, m_slot - j);
-                sparse = row_room(r.pos + j, m) > e->qsa_dense_limit(b.idx_block);
+                slot_sparse = row_room(r.pos + j, m) > e->qsa_dense_limit(b.idx_block);
+            }
+            if (slot_sparse) {
+                any_sparse = true;
+                if (i + m_slot <= RowCaches::kMax) {
+                    for (int r_idx = i; r_idx < i + m_slot; ++r_idx) row_sparse[r_idx] = true;
+                }
             }
             i += m_slot;
         }
-        if (sparse)
+        if (any_sparse)
             head_norm_rope_rows(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_,
                                 e->idx_heads_, e->n_rot_, e->theta_scale_, n, e->rms_eps_, e->st_,
                                 e->sections_, at + 1);
@@ -855,7 +944,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
         }
     }
 
-    if (!sparse && batch_attn_graph) {
+    if (!any_sparse && batch_attn_graph) {
         const auto& graph = *batch_attn_graph;
         const auto& shape = graph.launch[size_t(il)];
         const auto* plan = graph.device + shape.plan_index;
@@ -881,7 +970,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
             herd::turbo3::attend_saw4_device(plan->dense, graph.slots, std::min(4, n - graph.slots + 1),
                                              shape.dense_splits, e->n_kv_, scale, e->st_);
         if (shape.compact.splits[0] || shape.compact.splits[1] || shape.compact.splits[2])
-            herd::hachi::decode_slots_device(&plan->compact, n, shape.compact, scale, e->st_);
+            herd::hachi::decode_slots_device(&plan->compact, shape.compact_queries, shape.compact, scale, e->st_);
         q4project_out(e, b, n);
         if (n > 1) q4trace("rows-decode", il, n, b.idx_block > 0, true);
         return;
@@ -897,13 +986,15 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
     const bool batch_hachi = g_cfg.hachi && hachi_cfg().enabled && e->opt_.batch != 0;
     const size_t score_floats = e->score_floats_;
     size_t score_need = 0, max_slice = 0;
-    int overflow_row = -1;
+    int overflow_row = -1, dense_rows = 0;
     const herd::hachi::LayerState* seals[RowCaches::kMax]{};
     bool any_images = false;
-    if (!sparse && at && n <= RowCaches::kMax) {
+    if (at && n <= RowCaches::kMax) {
         for (int i = 0, m; i < n; i += m) {
             const auto& r = e->rows_of_[i];
             m = causal_rows(e->rows_of_, i, n);
+            if (row_sparse[i]) continue;
+            dense_rows += m;
             const int sized = row_room(r.pos, m);
             const bool has_img = r.seq == e->bound() ? !e->images_.empty() : !e->seqs_[size_t(r.seq)].images.empty();
             if (has_img) any_images = true;
@@ -924,7 +1015,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
     const size_t tail_heads = home && row_stride ? (score_need - score_floats + row_stride - 1) / row_stride : 0;
     const bool overflow = home && home->overflow_score && tail_heads <= size_t(e->n_head_) &&
                           tail_heads * row_stride <= home->overflow_floats;
-    if (!sparse && !any_images && at && n <= RowCaches::kMax && (score_need <= score_floats || overflow)) {
+    if (dense_rows > 0 && !any_images && at && n <= RowCaches::kMax && (score_need <= score_floats || overflow)) {
         RowCaches keys;
         herd::turbo3::Turbo3RowCaches vals;
         herd::turbo4::Turbo4RowCaches keys4;
@@ -965,6 +1056,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
         for (int i = 0, m; i < n; i += m) {
             const auto& r = e->rows_of_[i];
             m = causal_rows(e->rows_of_, i, n);
+            if (row_sparse[i]) continue;
             const int64_t keep = e->pos_;
             e->pos_ = r.pos;
             const int sized = e->room(m);
@@ -1022,8 +1114,27 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                 }
             }
         }
+        if (any_sparse) {
+            for (int i = 0; i < n;) {
+                const auto& r = e->rows_of_[i];
+                int m_slot = 1;
+                while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
+                if (row_sparse[i]) {
+                    auto* pool = b.idx_block > 0 ? static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)) : nullptr;
+                    const auto c = q4cache(e, b, r.seq);
+                    for (int j = 0; j < m_slot; j += 2) {
+                        const int row_i = i + j;
+                        const int m = std::min(2, m_slot - j);
+                        const auto* ai = at + 2 * row_i;
+                        const int room = row_room(r.pos + j, m);
+                        q4apply(e, b, c, r.seq, il, row_i, r.pos + j, m, ai, room, pool, true, true, true);
+                    }
+                }
+                i += m_slot;
+            }
+        }
         q4project_out(e, b, n);
-        if (n > 1) q4trace("rows-decode", il, n, b.idx_block > 0, true);
+        if (n > 1) q4trace(any_sparse ? "rows-mixed" : "rows-decode", il, n, b.idx_block > 0, true);
         return;
     }
 
@@ -1185,7 +1296,19 @@ void q4load(Qwen4* e, const uint8_t* src, int64_t from, int64_t count, int64_t f
         src += size_t(count) * width;
     });
     ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 compressed load completion");
-    if (auto* st = slot_find(e, e->bound())) reset_slot_state(*st);
+    if (auto* st = slot_find(e, e->bound())) {
+        const bool had_sealed = std::any_of(st->hachi_layers.begin(), st->hachi_layers.end(),
+            [](const auto& b) { return b && b->sealed; });
+        reset_slot_state(*st);
+        if (had_sealed && e->opt_.batch != 0 && g_cfg.hachi) {
+            slot_begin(e, 0).sealed_recordings_stale = true;
+            advance_hachi_epoch(e);
+        }
+        if (had_sealed && g_cfg.hachi && e->opt_.graphs) {
+            e->drop_recordings();
+            e->trim_step_graphs(0, true);
+        }
+    }
 }
 
 void (*original_keep)(Engine*, int) = nullptr;
@@ -1227,7 +1350,7 @@ int q4_head_key(const Qwen4* ce, int il, int n) {
     const int orig = original_q4_head_key(ce, il, n);
     auto* e = const_cast<Qwen4*>(ce);
     const auto& b = e->blocks_[size_t(il)];
-    if (!g_cfg.hachi || !q4compressed(e) || b.gdn || (e->opt_.batch != 0 && !is_saw4())) return orig;
+    if (!g_cfg.hachi || !q4compressed(e) || b.gdn) return orig;
     if (e->opt_.batch != 0 && e->in_step_) {
         const auto* home = slot_find(e, 0);
         return orig + 32 * (home ? home->graph_epoch : 0);
@@ -1275,7 +1398,14 @@ void q4load_state(Engine* base, const uint8_t* src, int64_t pos) {
             const bool had_sealed = std::any_of(st->hachi_layers.begin(), st->hachi_layers.end(),
                 [](const auto& b) { return b && b->sealed; });
             reset_slot_state(*st);
-            if (had_sealed && base->opt_.batch != 0 && g_cfg.hachi) advance_hachi_epoch(q4);
+            if (had_sealed && base->opt_.batch != 0 && g_cfg.hachi) {
+                slot_begin(q4, 0).sealed_recordings_stale = true;
+                advance_hachi_epoch(q4);
+            }
+            if (had_sealed && g_cfg.hachi && base->opt_.graphs) {
+                base->drop_recordings();
+                base->trim_step_graphs(0, true);
+            }
         }
     }
     original_load_state(base, src, pos);
@@ -1570,9 +1700,8 @@ bool plan_batch_graph(Qwen4& e, const Engine::Row* rows, int count, int slots, s
             row.score = score;
             score += size_t(e.n_head_ - row.tail_heads) * size_t(row.score_stride);
         }
-        int compact_queries = 0;
         if (compact_count && !herd::hachi::plan_decode_slots(sealed, compact_count, e.score_, score_cells,
-                                                              e.st_, plan.compact, shape.compact, compact_queries))
+                                                              e.st_, plan.compact, shape.compact, shape.compact_queries))
             return false;
         shape.dense_splits = max_room ? herd::turbo3::saw_split_count(max_room) : 0;
         key.push_back(shape.dense_splits);

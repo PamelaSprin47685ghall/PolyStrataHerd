@@ -813,7 +813,7 @@ __device__ __forceinline__ int ov_saw_dot8(unsigned a, unsigned b, int c) {
 #endif
 }
 
-[[maybe_unused]] __device__ __forceinline__ uint4 ov_saw_pack_query(const float4* src, int lane, float scale, float& step) {
+[[maybe_unused]] __device__ __forceinline__ uint4 ov_saw_pack_query(const float4* src, int /*lane*/, float scale, float& step) {
     const float4 q0 = src[0], q1 = src[1];
     float amax = fmaxf(fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w))),
                        fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w))));
@@ -852,13 +852,13 @@ __device__ __forceinline__ auto* saw_packed_query(Float* output) {
 // four lanes per head hold the signed radix-16 query planes in registers.
 // Dot8 consumes the original signed K nibbles directly; the score loop uses
 // independent even/odd dot chains, then each wave normalizes two heads.
-template<bool Exact, bool Resident = true, bool Packed = false>
+template<bool Exact, bool Resident = true, bool Packed = false, bool Selected = false>
 __device__ __forceinline__ void ov_saw_skinny_scan(
     const float* __restrict__ query, const uint8_t* __restrict__ kc,
     const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
     const uint16_t* __restrict__ vs, float* __restrict__ rec, int kv_heads,
     int64_t pos, int room, int delta, float scale, int splits, int stride, int kh, int split,
-    float* tail = nullptr, int main_heads = INT_MAX) {
+    float* tail = nullptr, int main_heads = INT_MAX, const int32_t* __restrict__ sel_ids = nullptr) {
     constexpr int Tile = 32;
     __shared__ float weights[Tile][9], shrink[8];
     __shared__ float4 prob[Exact ? 1 : Tile][2];
@@ -868,8 +868,8 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
     alignas(16) __shared__ uint4 values[Tile][8];
     __shared__ float value_scale[Tile][2];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int n = int(ov_visible(pos, delta, room));
-    const int tiles = (n - 1) / Tile + 1;
+    const int n = Selected ? (room > 0 ? room : 0) : int(ov_visible(pos, delta, room));
+    const int tiles = n > 0 ? (n - 1) / Tile + 1 : 0;
     int first, last;
     if constexpr (Packed) {
         // Split the quotient and remainder to avoid a 64-bit divide, even
@@ -937,20 +937,29 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
         const int sub = tid & 7;
         const int i0 = tid >> 3;
         if constexpr (!Exact) {
-            const size_t row0 = size_t(base + i0) * kv_heads + kh;
-            const size_t row1 = row0 + 16 * kv_heads;
             const auto* key = reinterpret_cast<const uint4*>(kc);
             const auto* value = reinterpret_cast<const uint4*>(vc);
             if (i0 < count) {
+                const int64_t p0 = Selected ? int64_t(sel_ids[base + i0]) : int64_t(base + i0);
                 const bool pair = i0 + 16 < count;
-                const uint4 v0 = value[row0 * 8 + sub];
-                const uint4 v1 = pair ? value[row1 * 8 + sub] : uint4{};
+                const int64_t p1 = pair ? (Selected ? int64_t(sel_ids[base + i0 + 16]) : int64_t(base + i0 + 16)) : 0;
+                const bool v0_ok = !Selected || p0 >= 0;
+                const bool v1_ok = pair && (!Selected || p1 >= 0);
+                const size_t row0 = v0_ok ? size_t(p0) * kv_heads + kh : 0;
+                const size_t row1 = v1_ok ? size_t(p1) * kv_heads + kh : 0;
+                const uint4 v0 = v0_ok ? value[row0 * 8 + sub] : uint4{};
+                const uint4 v1 = v1_ok ? value[row1 * 8 + sub] : uint4{};
                 values[i0][sub] = v0;
                 if (pair) values[i0 + 16][sub] = v1;
             }
             const int d = lane & 3, h = lane >> 2;
             for (int i = wave; i < count; i += 4) {
-                const size_t row = size_t(base + i) * kv_heads + kh;
+                const int64_t kp = Selected ? int64_t(sel_ids[base + i]) : int64_t(base + i);
+                if (Selected && kp < 0) {
+                    if (d == 0) weights[i][h] = -INFINITY;
+                    continue;
+                }
+                const size_t row = size_t(kp) * kv_heads + kh;
                 const uint4 k0 = key[row * 8 + 2 * d], k1 = key[row * 8 + 2 * d + 1];
                 const float norm = __half2float(__ushort_as_half(ks[row * 2 + (d >> 1)]));
                 const unsigned k[8]{k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
@@ -1004,9 +1013,15 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
             values[i][sub] = reinterpret_cast<const uint4*>(vc)[row * 8 + sub];
         }
         if (tid < count) {
-            const auto* v = vs + (size_t(base + tid) * kv_heads + kh) * 2;
-            value_scale[tid][0] = __half2float(__ushort_as_half(v[0]));
-            value_scale[tid][1] = __half2float(__ushort_as_half(v[1]));
+            const int64_t vp = Selected ? int64_t(sel_ids[base + tid]) : int64_t(base + tid);
+            if (!Selected || vp >= 0) {
+                const auto* v = vs + (size_t(vp) * kv_heads + kh) * 2;
+                value_scale[tid][0] = __half2float(__ushort_as_half(v[0]));
+                value_scale[tid][1] = __half2float(__ushort_as_half(v[1]));
+            } else {
+                value_scale[tid][0] = 0.f;
+                value_scale[tid][1] = 0.f;
+            }
         }
         __syncthreads();
 #pragma unroll
@@ -1085,6 +1100,23 @@ __global__ void __launch_bounds__(128, 5) ov_saw_skinny(
     int room, int delta, float scale, int splits, int stride) {
     ov_saw_skinny_scan<Exact>(query, kc, ks, vc, vs, rec, kv_heads,
         at ? *at : pos, room, delta, scale, splits, stride, blockIdx.x, blockIdx.y);
+}
+
+__global__ void __launch_bounds__(128, 5) ov_saw_selected(
+    const float* __restrict__ query, const uint8_t* __restrict__ kc,
+    const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
+    const uint16_t* __restrict__ vs, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ counts, int capacity, float* __restrict__ rec,
+    int heads, int kv_heads, int first_tok, int splits, int stride, float scale) {
+    const int row = blockIdx.z, token = first_tok + row;
+    const int32_t cnt = counts[token];
+    const int visible = cnt < 0 ? 0 : (cnt > capacity ? capacity : cnt);
+    const int32_t* tok_ids = ids + size_t(token) * capacity;
+    ov_saw_skinny_scan<false, true, false, true>(
+        query + size_t(token) * heads * 256, kc, ks, vc, vs,
+        rec + size_t(row) * heads * stride, kv_heads,
+        0, visible, visible, scale, splits, stride, blockIdx.x, blockIdx.y,
+        nullptr, INT_MAX, tok_ids);
 }
 
 // A workgroup shares each packed KV load across the eight heads and up to four
@@ -1498,6 +1530,16 @@ __device__ __forceinline__ void ov_saw_skinny_merge_row(
 template<int Parts>
 __global__ void ov_saw_skinny_merge(const float* rec, float* out, int stride, int splits) {
     ov_saw_skinny_merge_row<Parts>(rec, out, stride, splits, blockIdx.x);
+}
+
+template<int Parts>
+__global__ void ov_saw_selected_merge(const float* rec, float* out, int heads, int stride,
+                                      int first_tok, int splits) {
+    const int row = blockIdx.y;
+    ov_saw_skinny_merge_row<Parts>(
+        rec + size_t(row) * heads * stride,
+        out + size_t(first_tok + row) * heads * 256,
+        stride, splits, blockIdx.x);
 }
 
 __host__ __device__ int saw_splits(int room, int capacity) {
@@ -2225,11 +2267,28 @@ void attend_selected_turbo3(const float* query, const int8_t* k_codes, const uin
     if (heads <= 0 || kv_heads <= 0 || heads % kv_heads || heads / kv_heads > kHeadsPerKvMax ||
         capacity <= 0 || tokens <= 0 || score_floats < size_t(heads) * kRecord)
         throw std::invalid_argument("TurboQuant selected attention: invalid shape or insufficient scratch");
+    const auto st = reinterpret_cast<hipStream_t>(stream);
+    if (codec == KvCodec::kSaw4K4V && v_scales && heads == kv_heads * 8) {
+        const int splits = int(std::min<size_t>(saw_splits(capacity, kSkinnySplits), score_floats / heads / kRecord));
+        const int stride = splits * kRecord;
+        const int chunk = int(std::min<size_t>(tokens, score_floats / heads / stride));
+        for (int first = 0; first < tokens; first += chunk) {
+            const int n = std::min(chunk, tokens - first);
+            ov_saw_selected<<<dim3(kv_heads, splits, n), 128, 0, st>>>(
+                query, reinterpret_cast<const uint8_t*>(k_codes), k_scales, v_blocks, v_scales,
+                ids, counts, capacity, score, heads, kv_heads, first, splits, stride, scale);
+            if (splits >= 32)
+                ov_saw_selected_merge<4><<<dim3(heads, n), 256, 0, st>>>(score, output, heads, stride, first, splits);
+            else
+                ov_saw_selected_merge<1><<<dim3(heads, n), 64, 0, st>>>(score, output, heads, stride, first, splits);
+        }
+        ov_check("attend_selected_turbo3");
+        return;
+    }
     const int splits = int(std::min<size_t>(ov_splits_for(capacity), score_floats / heads / kRecord));
     const int stride = splits * kRecord;
     const int split_width = (capacity + splits - 1) / splits;
     const int chunk = int(std::min<size_t>(tokens, score_floats / heads / stride));
-    const auto st = reinterpret_cast<hipStream_t>(stream);
     for (int first = 0; first < tokens; first += chunk) {
         const int n = std::min(chunk, tokens - first);
         ov_split_selected<<<dim3(splits, kv_heads, n), 256, 0, st>>>(query, k_codes, k_scales,

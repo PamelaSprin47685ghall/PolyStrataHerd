@@ -70,12 +70,36 @@ constexpr char session_symbol[] = "_ZN12_GLOBAL__N_17SessionC1ERN6strata4poly6En
 constexpr char eos_symbol[] = "_ZNK12_GLOBAL__N_17Session6is_eosEi";
 constexpr char alloc_symbol[] = "_ZN6strata4poly6Engine5allocEv";
 constexpr char guess_symbol[] = "_ZNK6strata4poly6Engine13steps_guessesEv";
+#if !defined(STRATA_GPU_METAL)
+constexpr char open_symbol[] = "_ZN6strata4poly6Engine4openERKNS0_7OptionsE";
+#endif
 constexpr char generate_symbol[] =
     "_ZN12_GLOBAL__N_17Session8generateIZNS_L5serveERS0_EUliE1_ZNS_L5serveES2_EUllldbE_EENS0_6ResultERKSt6vectorIiSaIiEERKNS_8PicturesEillRKNS_8SamplingERKSt6atomicIbET_T0_PKSt8functionIFblEEb";
 constexpr char state_symbol[] = "_ZNK6strata4poly6Engine9seq_stateEiPKf";
 
 // A non-trivial by-value std::vector is passed by invisible reference on this ABI.
 void (*original_session)(void*, Engine*, Tokens*, const void*, int) = nullptr;
+#if !defined(STRATA_GPU_METAL)
+std::unique_ptr<Engine> (*original_open)(const strata::poly::Options&) = nullptr;
+
+std::unique_ptr<Engine> open_engine(const strata::poly::Options& o) {
+    const char* nocopy = std::getenv("HERD_BATCH_COPY_NOCOPY");
+    const bool disabled = nocopy && std::strcmp(nocopy, "1") == 0;
+    const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
+    const bool env_mtp = batch_mtp_env && std::strcmp(batch_mtp_env, "1") == 0;
+    if (!disabled && o.batch > 0 && o.window > 1 && o.draft && !o.batch_mtp && !env_mtp &&
+        o.draft_model.empty()) {
+        const strata::poly::Shards file(o.model);
+        const auto* arch = file.get("general.architecture");
+        if (arch && arch->s == "qwen4exp") {
+            auto adj = o;
+            adj.draft = false;
+            return original_open(adj);
+        }
+    }
+    return original_open(o);
+}
+#endif
 int (*original_serve)(void*) = nullptr;
 bool (*original_step)(const void*) = nullptr;
 void (*original_alloc)(Engine*) = nullptr;
@@ -841,6 +865,7 @@ int register_seams() {
         {guess_symbol, "batch-copy-draft.steps_guesses", herd::raw(&steps_guesses), reinterpret_cast<void**>(&original_guesses)},
         {state_symbol, "batch-copy-draft.seq_state", herd::raw(&seq_state), reinterpret_cast<void**>(&original_seq_state)},
 #if !defined(STRATA_GPU_METAL)
+        {open_symbol, "batch-copy-draft.open", herd::raw(&open_engine), reinterpret_cast<void**>(&original_open)},
         {"_ZN6strata4poly7Lfm2Moe4convERNS1_5BlockEi", "batch-copy-draft.lfm_conv", herd::raw(&lfm_conv), reinterpret_cast<void**>(&original_lfm_conv)},
 #endif
     };

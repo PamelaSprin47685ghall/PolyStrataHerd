@@ -12,11 +12,9 @@
 #endif
 #include "mmq.hpp"
 
-#include <cstdio>
-#if !defined(STRATA_USE_HIP)
 #include <atomic>
+#include <cstdio>
 #include <mutex>
-#endif
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -27,7 +25,7 @@ using namespace strata::poly;
 namespace gm = herd::grouped_moe;
 
 constexpr char module[] = "grouped-moe";
-constexpr int ggml_f32 = 0, ggml_q8_0 = 8;
+constexpr int ggml_f32 = 0, ggml_q8_0 = 8, ggml_q4_K = 12, ggml_q5_K = 13, ggml_q6_K = 14;
 decltype(&native_mmvq_ids_group) original_group;
 decltype(&native_mmvq_ids) original_ids;
 decltype(&native_q8_0_mmvq) original_dense;
@@ -42,27 +40,25 @@ decltype(&gemm_iq_i8_grouped) original_prefill;
 decltype(&gemv_f32) original_fp32;
 decltype(&gemv_pair) original_fp32_pair;
 void (*original_shared)(Qwen35*, const Layer&, int, int);
-void (*original_q4_shared)(Qwen4*, const Layer&, int, int);
 #endif
+void (*original_q4_shared)(Qwen4*, const Layer&, int, int);
 bool (*original_route_card)(Qwen35*, int, int, int32_t*, float*);
 bool (*original_q4_route_card)(Qwen4*, int, int, int32_t*, float*);
 bool (*original_ink_route_card)(Inkling2*, int, int, int32_t*, float*);
 bool (*original_moe)(Engine*, Layer&, int, int, bool, int, int, bool);
-#if !defined(STRATA_USE_HIP)
 void (*original_moe_rows)(Engine*, Layer&, int, int);
-decltype(&gemm_iq_f16_grouped) original_f16_prefill;
-decltype(&gemm_iq_i8_grouped) original_i8_prefill;
-decltype(&native_mmvq_slots) original_slots;
-
 enum class Family { none, inkling, qwen4, sage, lfm };
 Family family(Engine* e) {
     if (dynamic_cast<Inkling2*>(e)) return Family::inkling;
     if (dynamic_cast<Qwen4*>(e)) return Family::qwen4;
     if (dynamic_cast<Qwen35*>(e)) return Family::sage;
+#if !defined(STRATA_USE_HIP)
     if (dynamic_cast<Lfm2Moe*>(e)) return Family::lfm;
+#endif
     return Family::none;
 }
 
+#if !defined(STRATA_USE_HIP)
 void trace_launch(Family model, int phase, int type, int assignments) {
     static const bool trace = [] {
         const char* value = std::getenv("HERD_SEAM_TRACE");
@@ -85,13 +81,30 @@ void trace_launch(Family model, int phase, int type, int assignments) {
     hits.calls[int(model)][phase][type].fetch_add(1, std::memory_order_relaxed);
     hits.slots[int(model)][phase][type].fetch_add(assignments, std::memory_order_relaxed);
 }
-
-bool slots(int type, const MmvqSlots& a, int count, int k, int n, void* stream) {
-    if (count < 2 || !gm::cuda_direct(type, a, count, k, n, stream)) return original_slots(type, a, count, k, n, stream);
-    const Family owner = n == 2304 ? Family::inkling : (a.lanes ? Family::qwen4 : Family::sage);
-    trace_launch(owner, 1, type, count);
-    return true;
+#else
+void trace_launch_hip(Family model, int phase, int type, int assignments) {
+    static const bool trace = [] {
+        const char* value = std::getenv("HERD_SEAM_TRACE");
+        return value && value[0] == '1';
+    }();
+    if (!trace || model == Family::none || type < 0 || type >= 43 || phase < 0 || phase >= 4) return;
+    struct Hits {
+        std::atomic<unsigned long long> calls[5][4][43]{}, slots[5][4][43]{};
+        ~Hits() {
+            constexpr const char* phases[] = {"card", "fused-gate-up", "prefill", "shared"};
+            constexpr const char* names[] = {"unknown", "Inkling2", "Qwen4", "Sage", "LFM"};
+            for (int m = 1; m < 5; ++m) for (int p = 0; p < 4; ++p) for (int t = 0; t < 43; ++t) {
+                const auto n = calls[m][p][t].load(std::memory_order_relaxed);
+                if (n) std::fprintf(stderr, "[herd] grouped-moe %s HIP %s type=%d host launches=%llu assignments=%llu\n",
+                                    names[m], phases[p], t, n, slots[m][p][t].load(std::memory_order_relaxed));
+            }
+        }
+    };
+    static Hits hits;
+    hits.calls[int(model)][phase][type].fetch_add(1, std::memory_order_relaxed);
+    hits.slots[int(model)][phase][type].fetch_add(assignments, std::memory_order_relaxed);
 }
+#endif
 
 // moe_rows may launch expert products from Behind's worker thread. A
 // stream identifies the scope on either thread, without owning any buffers.
@@ -121,6 +134,25 @@ Family prompt_family(void* stream) {
     return Family::none;
 }
 
+void moe_rows(Engine* e, Layer& layer, int index, int rows) {
+    const auto model = family(e);
+    if (model == Family::none || model == Family::lfm) return original_moe_rows(e, layer, index, rows);
+    const PromptScope scope(e->st_, model);
+    original_moe_rows(e, layer, index, rows);
+}
+
+#if !defined(STRATA_USE_HIP)
+decltype(&gemm_iq_f16_grouped) original_f16_prefill;
+decltype(&gemm_iq_i8_grouped) original_i8_prefill;
+decltype(&native_mmvq_slots) original_slots;
+
+bool slots(int type, const MmvqSlots& a, int count, int k, int n, void* stream) {
+    if (count < 2 || !gm::cuda_direct(type, a, count, k, n, stream)) return original_slots(type, a, count, k, n, stream);
+    const Family owner = n == 2304 ? Family::inkling : (a.lanes ? Family::qwen4 : Family::sage);
+    trace_launch(owner, 1, type, count);
+    return true;
+}
+
 bool i8_prefill(int type, const void* w, size_t stride, int n, int k, const void* x, int64_t rows,
                 const int32_t* bounds, int experts, int max_rows, const int32_t* ids, float* y, int64_t ld,
                 void* stream, const int32_t* from, const int64_t* offsets) {
@@ -131,13 +163,6 @@ bool i8_prefill(int type, const void* w, size_t stride, int n, int k, const void
         return true;
     }
     return original_i8_prefill(type, w, stride, n, k, x, rows, bounds, experts, max_rows, ids, y, ld, stream, from, offsets);
-}
-
-void moe_rows(Engine* e, Layer& layer, int index, int rows) {
-    const auto model = family(e);
-    if (model == Family::none || model == Family::lfm) return original_moe_rows(e, layer, index, rows);
-    const PromptScope scope(e->st_, model);
-    original_moe_rows(e, layer, index, rows);
 }
 
 bool f16_prefill(int type, const void* w, size_t stride, int n, int k, const void* x, int ldx,
@@ -197,7 +222,8 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
          gm::routed_supported(layer.d_type, e->n_ff_exp_, e->n_embd_, 1, count));
     RouteCohort current{e, buffer, e->d_ids_, group_consumer};
 #if defined(STRATA_USE_HIP)
-    if (e->n_used_ == 8 && !e->lane_slots_ && !(e->situ_beta_ > 0) && !e->gelu_ &&
+    const bool allow_fused = !e->lane_slots_ || dynamic_cast<Qwen4*>(e) != nullptr;
+    if (e->n_used_ == 8 && allow_fused && !(e->situ_beta_ > 0) && !e->gelu_ &&
         (layer.mixed() ? gm::mixed_gate_up_supported(layer.gu_type, layer.u_type, e->n_embd_, e->n_ff_exp_, count) :
                         gm::routed_gate_up_supported(layer.gu_type, e->n_embd_, e->n_ff_exp_, count))) {
         current.fused_layer = &layer;
@@ -391,12 +417,15 @@ bool routed(int type, const MmvqIds& a, int count, int k, int n, void* stream) {
         else
             gm::routed_gate_up_q8(type, grouped, count, e->n_ff_exp_, e->q8_, limit, scales.gate, scales.up, stream);
         cohort->gate_up_fused = true;
+        trace_launch_hip(family(e), 1, type, count);
         return true;
     }
 #endif
     if (!gm::routed(type, grouped, count, k, n, stream)) return fallback();
 #if !defined(STRATA_USE_HIP)
     trace_launch(cohort->model, 0, type, count);
+#else
+    trace_launch_hip(cohort ? family(cohort->engine) : Family::none, 0, type, count);
 #endif
     return true;
 }
@@ -413,52 +442,90 @@ void dense(const void* w, const void* x, float* y, int k, int n, int rows, void*
 
 bool pair(int type, const void* a, const void* b, const void* x, float* ya, float* yb,
           int k, int n, int rows, void* stream, int n2) {
-    if (type != 8 || !x || !ya || !yb || !stream ||
-        !dense_ok(a, k, n, rows) || !dense_ok(b, k, n2 > 0 ? n2 : n, rows))
+    const int n_second = n2 > 0 ? n2 : n;
+    if ((type == ggml_q4_K || type == ggml_q5_K || type == ggml_q6_K) &&
+        a && b && x && ya && yb && stream && rows >= 2 && rows <= gm::max_rows &&
+        native_mmvq_multi_exact() &&
+        gm::kquant_supported(type, k, n, rows) && gm::kquant_supported(type, k, n_second, rows)) {
+        gm::dense_typed(type, a, x, ya, k, n, rows, stream, b, yb, n_second);
+        return true;
+    }
+    if (type != ggml_q8_0 || !x || !ya || !yb || !stream ||
+        !dense_ok(a, k, n, rows) || !dense_ok(b, k, n_second, rows))
         return original_pair(type, a, b, x, ya, yb, k, n, rows, stream, n2);
-    gm::dense(a, x, ya, k, n, rows, stream, b, yb, n2 > 0 ? n2 : n);
+    gm::dense(a, x, ya, k, n, rows, stream, b, yb, n_second);
     return true;
 }
 
-#if defined(STRATA_USE_HIP)
 template<class E, class Orig>
 void shared_impl(E* e, const Layer& layer, int index, int rows, Orig orig, bool defer_sum) {
     const auto& down = layer.sh_down;
     const auto& gate = e->blocks_[index].sh_gate_inp;
     const auto& sh_gate = layer.sh_gate;
     const auto& sh_up = layer.sh_up;
-    if (defer_sum || rows < 1 || rows > gm::max_rows || down.type != ggml_q8_0 || down.n_in != 512 ||
-        down.scale != 1.0f || gate.type != ggml_f32 || gate.n_in != gm::fp32_k || gate.n_out != 1 ||
-        gate.scale != 1.0f || e->n_ff_shexp_ != down.n_in || !native_mmvq_multi_exact() ||
-        native_q8_0_packed_lookup(down.p, nullptr, nullptr, nullptr, nullptr)) {
+    const bool q5_down = down.type == ggml_q5_K;
+    const bool q8_down = down.type == ggml_q8_0;
+    if (rows < 1 || rows > gm::max_rows || (!q8_down && !q5_down) || (q8_down && defer_sum) ||
+        down.n_in != 512 || down.scale != 1.0f || gate.type != ggml_f32 || gate.n_in != gm::fp32_k ||
+        gate.n_out != 1 || gate.scale != 1.0f || e->n_ff_shexp_ != down.n_in || !native_mmvq_multi_exact() ||
+        (q8_down && native_q8_0_packed_lookup(down.p, nullptr, nullptr, nullptr, nullptr))) {
         orig(e, layer, index, rows);
         return;
     }
-    const bool pair_q8 = e->xq_ && sh_gate.p && sh_up.p && sh_gate.type == ggml_q8_0 && sh_up.type == ggml_q8_0 &&
+    const bool geom_ok = e->xq_ && sh_gate.p && sh_up.p &&
         sh_gate.n_in == gm::fp32_k && sh_up.n_in == gm::fp32_k &&
         sh_gate.n_out == down.n_in && sh_up.n_out == down.n_in &&
-        sh_gate.scale == 1.0f && sh_up.scale == 1.0f &&
-        !native_q8_0_packed_lookup(sh_gate.p, nullptr, nullptr, nullptr, nullptr) &&
-        !native_q8_0_packed_lookup(sh_up.p, nullptr, nullptr, nullptr, nullptr);
+        sh_gate.scale == 1.0f && sh_up.scale == 1.0f;
+    const bool pair_q5 = q5_down && geom_ok && sh_gate.type == ggml_q5_K && sh_up.type == ggml_q5_K;
+    if (q5_down && !pair_q5) {
+        orig(e, layer, index, rows);
+        return;
+    }
+#if !defined(STRATA_USE_HIP)
+    if (!pair_q5) {
+        orig(e, layer, index, rows);
+        return;
+    }
+#endif
     const float limit = e->clamp_shexp_[index];
     const auto* gate_weight = static_cast<const float*>(gate.p);
+    if (pair_q5) {
+        gm::shared_gate_up_typed(ggml_q5_K, sh_gate.p, sh_up.p, e->xq_, e->q8_, rows, limit, e->st_,
+                                 gate_weight, e->xn_, e->sg_, defer_sum);
+        gm::gated_down_typed(ggml_q5_K, down.p, e->q8_, e->fo_, down.n_in, down.n_out, rows,
+                             defer_sum ? nullptr : e->sg_, e->st_);
+#if defined(STRATA_USE_HIP)
+        trace_launch_hip(family(e), 3, down.type, rows);
+#endif
+        return;
+    }
+#if defined(STRATA_USE_HIP)
+    const bool pair_q8 = q8_down && geom_ok && sh_gate.type == ggml_q8_0 && sh_up.type == ggml_q8_0 &&
+        !native_q8_0_packed_lookup(sh_gate.p, nullptr, nullptr, nullptr, nullptr) &&
+        !native_q8_0_packed_lookup(sh_up.p, nullptr, nullptr, nullptr, nullptr);
     if (pair_q8) {
-        gm::shared_gate_up_q8(sh_gate.p, sh_up.p, e->xq_, e->q8_, rows, limit, e->st_, gate_weight, e->xn_, e->sg_);
+        gm::shared_gate_up_typed(ggml_q8_0, sh_gate.p, sh_up.p, e->xq_, e->q8_, rows, limit, e->st_,
+                                 gate_weight, e->xn_, e->sg_, false);
     } else {
         e->lin_pair(sh_gate, sh_up, e->xn_, e->g_, e->u_, rows, e->xq_);
         gm::shared_swiglu_q8(e->g_, e->u_, e->q8_, down.n_in, rows, limit, e->st_, gate_weight, e->xn_, e->sg_);
     }
-    gm::gated_down(down.p, e->q8_, e->fo_, down.n_out, rows, e->sg_, e->st_);
+    gm::gated_down_typed(ggml_q8_0, down.p, e->q8_, e->fo_, down.n_in, down.n_out, rows, e->sg_, e->st_);
+    trace_launch_hip(family(e), 3, down.type, rows);
+#endif
 }
 
+#if defined(STRATA_USE_HIP)
 void shared(Qwen35* e, const Layer& layer, int index, int rows) {
     shared_impl(e, layer, index, rows, original_shared, false);
 }
+#endif
 
 void q4_shared(Qwen4* e, const Layer& layer, int index, int rows) {
     shared_impl(e, layer, index, rows, original_q4_shared, e->moe_sum_later(rows));
 }
 
+#if defined(STRATA_USE_HIP)
 bool routed_prefill(int type, const void* w, size_t stride, int n, int k, const void* x, int64_t rows,
                     const int32_t* bounds, int matrices, int max_rows, const int32_t* ids, float* y, int64_t ld,
                     void* stream, const int32_t* from, const int64_t* offsets) {
@@ -469,8 +536,10 @@ bool routed_prefill(int type, const void* w, size_t stride, int n, int k, const 
     // These tiles keep the stock accumulation order without its LDS/VGPR pressure.
     if ((iq3 || iq2) && bounds && max_rows > 16 &&
         gemm_iq_i8_takes(type, k) &&
-        gm::prefill_i8(type, w, stride, n, k, x, rows, bounds, matrices, max_rows, ids, y, ld, stream, from, offsets))
+        gm::prefill_i8(type, w, stride, n, k, x, rows, bounds, matrices, max_rows, ids, y, ld, stream, from, offsets)) {
+        trace_launch_hip(prompt_family(stream), 2, type, 0);
         return true;
+    }
     return original_prefill(type, w, stride, n, k, x, rows, bounds, matrices, max_rows, ids, y, ld, stream, from, offsets);
 }
 
@@ -494,7 +563,12 @@ void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const 
 #endif
     // Below kStageRows, the upstream path would prepare these same Q8_1
     // bytes and split the projection into an 8-row call and a remainder.
-    if (w.type != 8 || rows <= 8 || !dense_ok(w.p, w.n_in, w.n_out, rows)) {
+    const bool kquant = (w.type == ggml_q4_K || w.type == ggml_q5_K || w.type == ggml_q6_K) &&
+                        w.scale == 1.0f && (rows_per_x == 0 || rows_per_x == w.n_out) &&
+                        rows >= 2 && rows <= gm::max_rows &&
+                        native_mmvq_multi_exact() &&
+                        gm::kquant_supported(w.type, w.n_in, w.n_out, rows);
+    if (!kquant && (w.type != ggml_q8_0 || rows <= 8 || !dense_ok(w.p, w.n_in, w.n_out, rows))) {
         original_lin(e, w, x, y, rows, xq, rows_per_x, xq_is_half);
         return;
     }
@@ -502,22 +576,26 @@ void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const 
         native_quantize_q8_1(x, e->q8_, w.n_in * rows, 1, e->st_);
         xq = e->q8_;
     }
-    gm::dense(w.p, xq, y, w.n_in, w.n_out, rows, e->st_);
+    gm::dense_typed(w.type, w.p, xq, y, w.n_in, w.n_out, rows, e->st_);
 }
 
 void lin_pair(Engine* e, const Dev& a, const Dev& b, const float* x, float* ya, float* yb, int rows, const void* xq) {
     // The audited callers provide Q8_1 for the common input. Keep the
     // original quantization and scaling paths for all other calls.
     static_assert(gm::max_rows == 16); // below the pinned upstream kStageRows (32)
-    if (rows > 8 && rows <= gm::max_rows && xq && ya && yb && e->st_ &&
-        a.type == ggml_q8_0 && b.type == ggml_q8_0 && a.n_in == b.n_in &&
-        a.scale == 1.0f && b.scale == 1.0f &&
-        dense_ok(a.p, a.n_in, a.n_out, rows) && dense_ok(b.p, b.n_in, b.n_out, rows) &&
+    const bool same_q8 = a.type == ggml_q8_0 && b.type == ggml_q8_0 && rows > 8 &&
+        dense_ok(a.p, a.n_in, a.n_out, rows) && dense_ok(b.p, b.n_in, b.n_out, rows);
+    const bool same_kq = (a.type == ggml_q4_K || a.type == ggml_q5_K || a.type == ggml_q6_K) &&
+        a.type == b.type && rows >= 2 && native_mmvq_multi_exact() &&
+        gm::kquant_supported(a.type, a.n_in, a.n_out, rows) &&
+        gm::kquant_supported(b.type, b.n_in, b.n_out, rows);
+    if (rows <= gm::max_rows && xq && ya && yb && e->st_ && a.n_in == b.n_in &&
+        a.scale == 1.0f && b.scale == 1.0f && (same_q8 || same_kq) &&
         a.n_out <= std::numeric_limits<int>::max() - b.n_out) {
         const auto first = reinterpret_cast<uintptr_t>(ya), second = reinterpret_cast<uintptr_t>(yb);
         const auto bytes = size_t(first <= second ? a.n_out : b.n_out) * rows * sizeof(float);
         if ((first <= second ? second - first : first - second) >= bytes) {
-            gm::dense(a.p, xq, ya, a.n_in, a.n_out, rows, e->st_, b.p, yb, b.n_out);
+            gm::dense_typed(a.type, a.p, xq, ya, a.n_in, a.n_out, rows, e->st_, b.p, yb, b.n_out);
             return;
         }
     }
@@ -551,15 +629,15 @@ int register_seams() {
         {"_ZN6strata4poly8gemv_f32EPKfS2_PfiiiiPv", "grouped-moe.fp32", herd::raw(&fp32), reinterpret_cast<void**>(&original_fp32), Pad::clang},
         {"_ZN6strata4poly9gemv_pairEiPKvS2_PKfPfS5_iiiiPv", "grouped-moe.fp32-pair", herd::raw(&fp32_pair), reinterpret_cast<void**>(&original_fp32_pair), Pad::clang},
         {"_ZN6strata4poly6Qwen3510moe_sharedERKNS0_5LayerEii", "grouped-moe.shared-decode", herd::raw(&shared), reinterpret_cast<void**>(&original_shared)},
-        {"_ZN6strata4poly5Qwen410moe_sharedERKNS0_5LayerEii", "grouped-moe.qwen4-shared-decode", herd::raw(&q4_shared), reinterpret_cast<void**>(&original_q4_shared)},
 #endif
+        {"_ZN6strata4poly5Qwen410moe_sharedERKNS0_5LayerEii", "grouped-moe.qwen4-shared-decode", herd::raw(&q4_shared), reinterpret_cast<void**>(&original_q4_shared)},
         {"_ZN6strata4poly6Qwen3510route_cardEiiPiPf", "grouped-moe.route-group", herd::raw(&route_card), reinterpret_cast<void**>(&original_route_card)},
         {"_ZN6strata4poly5Qwen410route_cardEiiPiPf", "grouped-moe.qwen4-route-group", herd::raw(&q4_route_card), reinterpret_cast<void**>(&original_q4_route_card)},
         {"_ZN6strata4poly8Inkling210route_cardEiiPiPf", "grouped-moe.inkling-route-group", herd::raw(&ink_route_card), reinterpret_cast<void**>(&original_ink_route_card)},
+        {"_ZN6strata4poly6Engine8moe_rowsERNS0_5LayerEii", "grouped-moe.prompt", herd::raw(&moe_rows), reinterpret_cast<void**>(&original_moe_rows), Pad::compiler, true},
 #if !defined(STRATA_USE_HIP)
         {"_ZN6strata7kernels17native_mmvq_slotsEiRKNS0_9MmvqSlotsEiiiPv", "grouped-moe.inkling-slots", herd::raw(&slots), reinterpret_cast<void**>(&original_slots), Pad::compiler},
         {"_ZN6strata7kernels18gemm_iq_i8_groupedEiPKvmiiS2_lPKiiiS4_PflPvS4_PKl", "grouped-moe.prompt-i8", herd::raw(&i8_prefill), reinterpret_cast<void**>(&original_i8_prefill), Pad::compiler, true},
-        {"_ZN6strata4poly6Engine8moe_rowsERNS0_5LayerEii", "grouped-moe.prompt", herd::raw(&moe_rows), reinterpret_cast<void**>(&original_moe_rows), Pad::compiler, true},
         {"_ZN6strata7kernels19gemm_iq_f16_groupedEiPKvmiiS2_iPKiiiPfiPv", "grouped-moe.prompt-product", herd::raw(&f16_prefill), reinterpret_cast<void**>(&original_f16_prefill), Pad::compiler, true},
 #endif
         {"_ZN6strata4poly17swiglu_clamp_rowsEPKfPfiifPvPKNS0_12ExpertScalesE", "grouped-moe.routed-swiglu", herd::raw(&swiglu_rows), reinterpret_cast<void**>(&original_swiglu_rows), Pad::clang},

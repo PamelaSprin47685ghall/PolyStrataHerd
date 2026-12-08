@@ -106,7 +106,7 @@ bool multi_decode(const Engine& e) {
            static_cast<void (*)(Qwen35&, VerifyBatch*, VerifyBatch*, const int*, int, uint32_t)>(leapquant::prepare_batch_verifier_v2) &&
            static_cast<void (*)(Qwen35&, const int*, int, uint32_t, uint32_t)>(leapquant::settle_batch_verifier_v2) &&
            leapquant::clear_batch_verifier);
-    return multi_draft_enabled(e.opt_.batch,
+    return e.opt_.batch <= 8 && multi_draft_enabled(e.opt_.batch,
         hachi::prepare_batch_step_v2 && hachi::multi_draft_active_v2,
         hachi::multi_draft_active_v2 && hachi::multi_draft_active_v2(e),
         have_v2,

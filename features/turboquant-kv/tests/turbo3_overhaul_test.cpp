@@ -439,6 +439,7 @@ using hipblasHandle_t = cublasHandle_t;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <vector>
 
@@ -1115,7 +1116,7 @@ void check_prefill_disjoint(int rows, int64_t pos, bool turbo4 = false, bool dev
     }
 
     Device<int> map(device_map ? 1 + n_keys : 1);
-    herd::bfla::DevicePlan plan{map.p, map.p + 1, n_keys};
+    herd::bfla::DevicePlan plan{map.p, map.p + 1, n_keys, 0};
     if (device_map) {
         std::vector<int> packed{0};
         for (const auto& span : spans)
@@ -1624,6 +1625,153 @@ void check_seqs_saw(int count, const std::vector<int> &keys, const std::vector<i
     for (auto *p : dscores) delete p;
 }
 
+// Qwen4 8:1 GQA (heads=16, kv=2) Constrained Combinatorial Testing:
+// exercises attend_seqs_turbo3 & attend_saw4_device across empty slots (tokens=0),
+// multi-draft widths (3/4 -> ov_saw_pack_seqs), long keys (>128 and >4096),
+// score_tail overflow (tail_heads=4), and ring wrap (second_room / room_change).
+void check_qwen4_saw_seqs_cct() {
+    constexpr int heads = 16, kv_heads = 2;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    struct SlotSpec {
+        int keys;
+        int tokens;
+        int second_room;
+        int room_change;
+        int tail_heads;
+    };
+    struct MatrixCase {
+        const char* name;
+        bool use_device_ptr;
+        int slots;
+        SlotSpec s[4];
+    };
+    const MatrixCase cases[] = {
+        // 1. Mixed Hachi-evicted empty slot (tokens=0) + width=3 multi-draft (>128 keys -> ov_saw_pack_seqs) + tail_heads=4.
+        {"dev_empty0_w3_tail4_long", true, 3, {
+            {193, 0, 0, 0, 0},
+            {257, 3, 0, 0, 4},
+            {129, 2, 0, 0, 0},
+            {0, 0, 0, 0, 0},
+        }},
+        // 2. Width=4 multi-draft + >4096 context + second_room wrap + tail_heads=4 via attend_saw4_device.
+        {"dev_w4_4100_wrap_tail4", true, 2, {
+            {4100, 4, 4102, 2, 4},
+            {193, 2, 0, 0, 0},
+            {0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0},
+        }},
+        // 3. attend_seqs_turbo3 >128 boundary with width=3 + tail_heads=4 + empty slot at end.
+        {"seqs_w3_193_tail4_empty_tail", false, 4, {
+            {193, 3, 0, 0, 4},
+            {135, 1, 0, 0, 0},
+            {300, 2, 305, 1, 0},
+            {193, 0, 0, 0, 0},
+        }},
+    };
+
+    for (const auto& tc : cases) {
+        int max_cap = 1;
+        for (int r = 0; r < tc.slots; ++r)
+            max_cap = std::max(max_cap, std::max(tc.s[r].keys, tc.s[r].second_room) + 4);
+        SawLayer L;
+        build_saw_layer(L, max_cap, heads, kv_heads, unsigned(0x4100 + tc.slots * 17 + tc.s[0].keys));
+        Device<uint8_t> dkc(L.k_codes.size()), dvc(L.v_codes.size());
+        Device<uint16_t> dks(L.k_scales.size()), dvs(L.v_scales.size());
+        upload(dkc.p, L.k_codes.data(), L.k_codes.size());
+        upload(dvc.p, L.v_codes.data(), L.v_codes.size());
+        upload(dks.p, L.k_scales.data(), L.k_scales.size() * sizeof(uint16_t));
+        upload(dvs.p, L.v_scales.data(), L.v_scales.size() * sizeof(uint16_t));
+
+        std::mt19937 rng(0x94c7u + unsigned(tc.s[1].keys));
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        herd::turbo3::Turbo3Seqs seqs{};
+        seqs.n = tc.slots;
+        std::vector<std::unique_ptr<Device<float>>> dqs, douts, dscores, dtails;
+        std::vector<std::unique_ptr<Device<long long>>> dats;
+        std::vector<std::vector<float>> origq(size_t(tc.slots));
+        int max_tokens = 1, max_splits = 1;
+
+        for (int r = 0; r < tc.slots; ++r) {
+            const auto& sp = tc.s[r];
+            auto& row = seqs.row[r];
+            row = {};
+            if (sp.tokens <= 0) continue;
+            max_tokens = std::max(max_tokens, sp.tokens);
+            const int max_r = std::max(sp.keys, sp.second_room);
+            max_splits = std::max(max_splits, herd::turbo3::saw_split_count(max_r));
+            const size_t nq = size_t(sp.tokens) * heads * kDim;
+            origq[size_t(r)].resize(nq);
+            for (float& x : origq[size_t(r)]) x = normal(rng);
+            auto dq = std::make_unique<Device<float>>(nq);
+            upload(dq->p, origq[size_t(r)].data(), nq * sizeof(float));
+            herd::saw4::rotate_query_h128(dq->p, heads * kDim, sp.tokens, nullptr);
+            auto dout = std::make_unique<Device<float>>(nq + 2 * size_t(kGuard));
+            fill(*dout, nq + 2 * size_t(kGuard), kGuardValue);
+            auto dat = std::make_unique<Device<long long>>(1);
+            const long long base_pos = static_cast<long long>(sp.keys - sp.tokens);
+            upload(dat->p, &base_pos, sizeof(base_pos));
+
+            const size_t floats = size_t(sp.tokens) * heads * size_t(herd::turbo3::saw_record_floats(max_r));
+            const size_t stride = floats / size_t(heads);
+            const size_t main_floats = size_t(heads - sp.tail_heads) * stride;
+            auto dscore = std::make_unique<Device<float>>(main_floats);
+            row.q = dq->p;
+            row.out = dout->p + kGuard;
+            row.k_codes = reinterpret_cast<const int8_t*>(dkc.p);
+            row.k_scales = dks.p;
+            row.v_blocks = dvc.p;
+            row.v_scales = dvs.p;
+            row.codec = herd::turbo3::KvCodec::kSaw4K4V;
+            row.at = dat->p;
+            row.keys = sp.keys;
+            row.second_room = sp.second_room;
+            row.room_change = sp.room_change;
+            row.tokens = sp.tokens;
+            row.score = dscore->p;
+            row.score_stride = int(stride);
+            row.tail_heads = sp.tail_heads;
+            if (sp.tail_heads > 0) {
+                auto dtail = std::make_unique<Device<float>>(size_t(sp.tail_heads) * stride);
+                row.score_tail = dtail->p;
+                dtails.push_back(std::move(dtail));
+            }
+            dqs.push_back(std::move(dq));
+            douts.push_back(std::move(dout));
+            dats.push_back(std::move(dat));
+            dscores.push_back(std::move(dscore));
+        }
+        if (tc.use_device_ptr) {
+            Device<herd::turbo3::Turbo3SeqsRow> drows(size_t(tc.slots));
+            upload(drows.p, seqs.row, size_t(tc.slots) * sizeof(herd::turbo3::Turbo3SeqsRow));
+            herd::turbo3::attend_saw4_device(drows.p, tc.slots, max_tokens, max_splits, kv_heads, scale, nullptr);
+        } else {
+            herd::turbo3::attend_seqs_turbo3(seqs, kDim, heads, kv_heads, scale, nullptr);
+        }
+        hip_check(hipDeviceSynchronize(), tc.name);
+
+        int out_idx = 0;
+        for (int r = 0; r < tc.slots; ++r) {
+            const auto& sp = tc.s[r];
+            if (sp.tokens <= 0) continue;
+            const size_t nq = size_t(sp.tokens) * heads * kDim;
+            std::vector<float> got(nq + 2 * size_t(kGuard));
+            download(got.data(), douts[size_t(out_idx++)]->p, got.size() * sizeof(float));
+            check_guards(tc.name, got, nq);
+            std::vector<double> want;
+            for (int t = 0; t < sp.tokens; ++t) {
+                const int room_t = seqs.row[r].room(t);
+                const int base_pos = sp.keys - sp.tokens;
+                const int visible = std::min(room_t, base_pos + t + 1);
+                oracle_saw(L, origq[size_t(r)].data() + size_t(t) * heads * kDim,
+                           heads, kv_heads, visible, 0, scale, want);
+                for (size_t i = 0; i < want.size(); ++i)
+                    require(close_enough(double(got[kGuard + size_t(t) * heads * kDim + i]), want[i], kTolerance),
+                            tc.name);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1649,6 +1797,7 @@ int main() {
     check_compact_saw_prefill();
     check_seqs_saw(2, {17, 613}, {1, 1});
     check_seqs_saw(4, {17, 33, 129, 613}, {2, 1, 1, 2});
+    check_qwen4_saw_seqs_cct();
 
     // (a) causal prefill over several key tiles, at two positions, with and
     // without a window, on both GEMM backends.

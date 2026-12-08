@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import re
@@ -136,6 +137,7 @@ def run_serve(exe: Path, model: Model, modules: str, commands: str, *, batch: in
               graphs: bool = False) -> subprocess.CompletedProcess[str]:
     env = clean_env()
     env["CUDA_VISIBLE_DEVICES"] = "0"
+    env.setdefault("HIP_VISIBLE_DEVICES", "0")
     env["STRATA_GPU_EXPERTS"] = str(model.experts)
     env["HERD_MODULES"] = modules
     env["HERD_SEAM_TRACE"] = "1"
@@ -164,6 +166,7 @@ def run_bgen(exe: Path, model: Model, modules: str, prompt_a: tuple[int, ...],
     require(batch in (2, 4), f"unsupported bgen batch={batch}")
     env = clean_env()
     env["CUDA_VISIBLE_DEVICES"] = "0"
+    env.setdefault("HIP_VISIBLE_DEVICES", "0")
     env["STRATA_GPU_EXPERTS"] = str(model.experts)
     env["HERD_MODULES"] = modules
     env["HERD_SEAM_TRACE"] = "1"
@@ -484,6 +487,45 @@ TRACE_SIGNATURES: dict[str, re.Pattern[str]] = {
     "yarn": re.compile(r"\[herd\] yarn-rope: (?:Qwen4|qwen4exp) factor="),
     "native_kv": re.compile(r"\[herd\] Qwen4 native KV"),
     "seam_inactive": re.compile(r"\[herd\] no seams in this image"),
+    # HIP first-class citizenship & anti-silent-fallback trace signatures:
+    "hip_q4_tq_saw4": re.compile(r"\[herd\] Qwen4 saw4k4v compressed write\+"),
+    "hip_q4_tq_t4k3v": re.compile(r"\[herd\] Qwen4 turbo4k3v compressed write\+"),
+    "hip_q4_bfla_hit": re.compile(r"\[herd-bfla\] HIP Qwen4 prefill hit"),
+    "hip_q4_hachi_hit": re.compile(r"\[herd-hachi\] HIP Qwen4 (?:sealed|decode hit)"),
+    "hip_q4_grouped": re.compile(
+        r"\[herd\] grouped-moe Qwen4 HIP (?:card|fused-gate-up|prefill|shared|slots) type=\d+ host launches=[1-9]\d*"
+    ),
+    "hip_q4_grouped_card": re.compile(
+        r"\[herd\] grouped-moe Qwen4 HIP card type=\d+ host launches=[1-9]\d*"
+    ),
+    "hip_q4_grouped_fused_gu": re.compile(
+        r"\[herd\] grouped-moe Qwen4 HIP fused-gate-up type=\d+ host launches=[1-9]\d*"
+    ),
+    "hip_q4_grouped_prefill": re.compile(
+        r"\[herd\] grouped-moe Qwen4 HIP prefill type=\d+ host launches=[1-9]\d*"
+    ),
+    "hip_q4_grouped_shared": re.compile(
+        r"\[herd\] grouped-moe Qwen4 HIP shared type=\d+ host launches=[1-9]\d*"
+    ),
+    "hip_q4_grouped_slots": re.compile(
+        r"\[herd\] grouped-moe Qwen4 HIP slots type=\d+ host launches=[1-9]\d*"
+    ),
+    "hip_sage_grouped": re.compile(
+        r"\[herd\] grouped-moe Sage HIP (?:card|fused-gate-up|prefill|shared|slots) type=\d+ host launches=[1-9]\d*"
+    ),
+    "hip_sage_grouped_fused_gu": re.compile(
+        r"\[herd\] grouped-moe Sage HIP fused-gate-up type=\d+ host launches=[1-9]\d*"
+    ),
+    "hip_sage_grouped_prefill": re.compile(
+        r"\[herd\] grouped-moe Sage HIP prefill type=\d+ host launches=[1-9]\d*"
+    ),
+    "hip_sage_grouped_shared": re.compile(
+        r"\[herd\] grouped-moe Sage HIP shared type=\d+ host launches=[1-9]\d*"
+    ),
+    "hip_sage_tq_saw4": re.compile(r"HERD_TQ_KV=saw4k4v"),
+    "hip_sage_bfla_hit": re.compile(r"\[herd-bfla\]"),
+    "hip_sage_hachi_hit": re.compile(r"\[herd-hachi\] (?:sealed|decode hit|batched hit)"),
+    "hip_sage_leap_hit": re.compile(r"\[herd-leapquant\] gdn hit"),
 }
 
 ALL_QWEN4_MAIN_MODULES = (
@@ -693,6 +735,158 @@ QWEN4_NV_CASES: tuple[Qwen4OrthoCase, ...] = (
     ),
 )
 
+# Ordered Constrained Combinatorial Testing for Qwen4 on HIP (first-class parity & anti-silent-fallback).
+# Error-prone multi-slot/fused/shared/long-context orthogonal subsets come first.
+QWEN4_HIP_CASES: tuple[Qwen4OrthoCase, ...] = (
+    Qwen4OrthoCase(
+        "none_hip_gen_decode_only", "none", "gen", True, (),
+        "baseline", ("seam_inactive",), prompt_len=16, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "none_hip_gen_graphs", "none", "gen", True, (),
+        "baseline", ("seam_inactive",), prompt_len=288, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "none_hip_bgen_graphs", "none", "bgen", True, (),
+        "baseline", ("seam_inactive",), prompt_len=288, max_new=12,
+    ),
+    Qwen4OrthoCase(
+        "none_hip_bgen4_graphs", "none", "bgen4", True, (),
+        "baseline", ("seam_inactive",), prompt_len=288, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "none_hip_bgen4_nographs", "none", "bgen4", False, (),
+        "baseline", ("seam_inactive",), prompt_len=288, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "none_hip_gen_long_graphs", "none", "gen", True, (),
+        "baseline", ("seam_inactive",), prompt_len=1280, max_new=24,
+    ),
+    Qwen4OrthoCase(
+        "none_hip_bgen_long_graphs", "none", "bgen", True, (),
+        "baseline", ("seam_inactive",), prompt_len=1280, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "err_hip_all_bgen4_graphs_saw4k4v", ALL_QWEN4_MAIN_MODULES, "bgen4", True, ENV_SAW4_ALL,
+        "bounded",
+        ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit", "leap", "leap_hit",
+         "bcd", "hip_q4_grouped_card", "hip_q4_grouped_fused_gu", "hip_q4_grouped_prefill",
+         "trim", "ckpt", "handoff_decode", "handoff_batch"),
+        ("native_kv",), min_prefill_ratio=1.00, min_decode_ratio=1.00,
+        baseline_key="none_hip_bgen4_graphs", prompt_len=288, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "err_hip_grouped_bgen_graphs", "grouped-moe", "bgen", True, (),
+        "exact", ("hip_q4_grouped_card", "hip_q4_grouped_fused_gu", "hip_q4_grouped_prefill"),
+        min_prefill_ratio=1.02, min_decode_ratio=1.02,
+        baseline_key="none_hip_bgen_graphs", prompt_len=288, max_new=12,
+    ),
+    Qwen4OrthoCase(
+        "err_hip_grouped_bgen4_nographs", "grouped-moe", "bgen4", False, (),
+        "exact", ("hip_q4_grouped_card", "hip_q4_grouped_fused_gu", "hip_q4_grouped_prefill"),
+        min_prefill_ratio=1.02, min_decode_ratio=1.02,
+        baseline_key="none_hip_bgen4_nographs", prompt_len=288, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "err_hip_grouped_gen_decode_only", "grouped-moe", "gen", True, (),
+        "exact", ("hip_q4_grouped_shared",), min_prefill_ratio=0.0, min_decode_ratio=1.00,
+        baseline_key="none_hip_gen_decode_only", prompt_len=16, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "err_hip_all_gen_long_graphs_saw4k4v", ALL_QWEN4_MAIN_MODULES, "gen", True, ENV_SAW4_ALL,
+        "bounded",
+        ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit", "leap", "leap_hit",
+         "bcd", "hip_q4_grouped_prefill", "trim", "ckpt", "handoff_decode"),
+        ("native_kv",), min_prefill_ratio=1.00, min_decode_ratio=1.00,
+        baseline_key="none_hip_gen_long_graphs", prompt_len=1280, max_new=24,
+    ),
+    Qwen4OrthoCase(
+        "err_hip_save_restore_all_yarn",
+        f"{ALL_QWEN4_MAIN_MODULES},yarn-rope", "save_restore", True,
+        ENV_SAW4_ALL + (("HERD_YARN_FACTOR", "4"), ("HERD_YARN_EXT_FACTOR", "0")),
+        "bounded",
+        ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit", "leap", "hip_q4_grouped", "trim", "ckpt", "yarn"),
+        ("native_kv",), prompt_len=288, max_new=8,
+    ),
+    Qwen4OrthoCase(
+        "iso_hip_nonlossy_bgen_graphs", NONLOSSY_QWEN4_MODULES, "bgen", True, ENV_NONLOSSY,
+        "bounded",
+        ("leap", "leap_hit", "bcd", "hip_q4_grouped_card", "hip_q4_grouped_fused_gu",
+         "hip_q4_grouped_prefill", "trim", "ckpt", "handoff_decode", "handoff_batch"),
+        min_prefill_ratio=1.00, min_decode_ratio=1.00,
+        baseline_key="none_hip_bgen_graphs", prompt_len=288, max_new=12,
+    ),
+    Qwen4OrthoCase(
+        "iso_hip_tq_bfla_hachi_bgen_long", "turboquant-kv", "bgen", True,
+        (("HERD_TQ_KV", "saw4k4v"), ("HERD_BFLA", "1"), ("HERD_BFLA_MIN_KEYS", "256"),
+         ("HERD_HACHI", "1"), ("HERD_HACHI_MIN_KEYS", "128")),
+        "bounded", ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit"),
+        ("native_kv",), min_prefill_ratio=1.00, min_decode_ratio=0.95,
+        baseline_key="none_hip_bgen_long_graphs", prompt_len=1280, max_new=16,
+    ),
+    Qwen4OrthoCase(
+        "iso_hip_leap_bgen_graphs", "leapquant-v3", "bgen", True, (("HERD_LEAP", "1"),),
+        "bounded", ("leap", "leap_hit"), min_prefill_ratio=0.98, min_decode_ratio=1.00,
+        baseline_key="none_hip_bgen_graphs", prompt_len=288, max_new=12,
+    ),
+    Qwen4OrthoCase(
+        "iso_hip_yarn_all_gen_graphs",
+        f"{ALL_QWEN4_MAIN_MODULES},yarn-rope", "gen", True,
+        ENV_SAW4_ALL + (("HERD_YARN_FACTOR", "4"), ("HERD_YARN_EXT_FACTOR", "0")),
+        "shifted",
+        ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit", "leap", "hip_q4_grouped", "trim", "ckpt", "yarn"),
+        ("native_kv",), differs_from="err_hip_all_gen_long_graphs_saw4k4v",
+        prompt_len=1280, max_new=24,
+    ),
+)
+
+
+@dataclass(frozen=True)
+class SpeedupParityRow:
+    arm: str
+    q4_base_p: float
+    q4_base_d: float
+    q4_arm_p: float
+    q4_arm_d: float
+    sage_base_p: float
+    sage_base_d: float
+    sage_arm_p: float
+    sage_arm_d: float
+    q4_stderr: str
+    sage_stderr: str
+    req_q4_traces: tuple[str, ...]
+    req_sage_traces: tuple[str, ...]
+    min_q4_prefill_ratio: float = 0.98
+    min_q4_decode_ratio: float = 0.98
+    rel_to_sage: float = 0.98
+
+
+def audit_qwen4_vs_sage_speedup(rows: tuple[SpeedupParityRow, ...] | list[SpeedupParityRow]) -> list[tuple[str, float, float, float, float]]:
+    require(len(rows) > 0, "empty Qwen4-vs-Sage speedup parity table")
+    seen: set[str] = set()
+    summary: list[tuple[str, float, float, float, float]] = []
+    for row in rows:
+        require(row.arm not in seen, f"duplicate parity arm {row.arm}")
+        seen.add(row.arm)
+        vals = (row.q4_base_p, row.q4_base_d, row.q4_arm_p, row.q4_arm_d,
+                row.sage_base_p, row.sage_base_d, row.sage_arm_p, row.sage_arm_d)
+        require(all(math.isfinite(v) and v > 0.0 for v in vals),
+                f"{row.arm}: non-finite or non-positive throughput {vals}")
+        verify_qwen4_trace_signature(row.q4_stderr, row.req_q4_traces, ("native_kv",))
+        verify_qwen4_trace_signature(row.sage_stderr, row.req_sage_traces, ())
+        q4_pr = row.q4_arm_p / row.q4_base_p
+        q4_dr = row.q4_arm_d / row.q4_base_d
+        sg_pr = row.sage_arm_p / row.sage_base_p
+        sg_dr = row.sage_arm_d / row.sage_base_d
+        require(q4_pr >= row.min_q4_prefill_ratio and q4_dr >= row.min_q4_decode_ratio,
+                f"{row.arm}: Qwen4 speedup below floor prefill={q4_pr:.3f}x (<{row.min_q4_prefill_ratio:.3f}x) "
+                f"decode={q4_dr:.3f}x (<{row.min_q4_decode_ratio:.3f}x)")
+        require(q4_pr >= sg_pr * row.rel_to_sage and q4_dr >= sg_dr * row.rel_to_sage,
+                f"{row.arm}: Qwen4 speedup trails Sage (prefill {q4_pr:.3f}x vs {sg_pr:.3f}x, "
+                f"decode {q4_dr:.3f}x vs {sg_dr:.3f}x, rel={row.rel_to_sage:.2f})")
+        summary.append((row.arm, q4_pr, sg_pr, q4_dr, sg_dr))
+    return summary
+
 
 def qwen4_ortho_prompts(length: int = 288) -> tuple[tuple[int, ...], tuple[int, ...]]:
     prompt_a = tuple((i * 13 + 16) % 200 + 11 for i in range(length))
@@ -745,13 +939,13 @@ def _check_no_collapse(name: str, tokens: object) -> None:
                 f"{name} output collapsed (const_run={best}, uniq={len(set(seq))}, seq={seq})")
 
 
-def check_qwen4_nv_orthogonal(exe: Path, model: Model) -> None:
+def run_ortho_matrix(exe: Path, model: Model, cases: tuple[Qwen4OrthoCase, ...], label: str) -> None:
     baselines: dict[str, object] = {}
     outputs: dict[str, object] = {}
     base_perf: dict[str, tuple[float, float]] = {}
     failures: list[str] = []
 
-    for case in QWEN4_NV_CASES:
+    for case in cases:
         prompt_a, prompt_b = qwen4_ortho_prompts(case.prompt_len)
         new_n = case.max_new
         env = dict(case.env)
@@ -788,7 +982,7 @@ def check_qwen4_nv_orthogonal(exe: Path, model: Model) -> None:
                     return toks, res.stderr, p_rate, d_rate, e2e_rate
                 if case.mode == "save_restore":
                     half_n = max(4, new_n // 2)
-                    with tempfile.TemporaryDirectory(prefix="qwen4-nv-sr-", dir=checkpoint_dir()) as work:
+                    with tempfile.TemporaryDirectory(prefix="qwen4-sr-", dir=checkpoint_dir()) as work:
                         state_file = Path(work) / "qwen4-all.state"
                         first = run_serve(
                             exe, model, case.modules,
@@ -865,8 +1059,68 @@ def check_qwen4_nv_orthogonal(exe: Path, model: Model) -> None:
             failures.append(f"{case.name}: {err}")
             print(f"FAIL {case.name}: {err}")
 
-    require(not failures, "Qwen4 NV orthogonal matrix failures:\n  - " + "\n  - ".join(failures))
-    print(f"PASS qwen4-nv-orthogonal cases={len(QWEN4_NV_CASES)}")
+    require(not failures, f"{label} orthogonal matrix failures:\n  - " + "\n  - ".join(failures))
+    print(f"PASS {label} cases={len(cases)}")
+
+
+def check_qwen4_nv_orthogonal(exe: Path, model: Model) -> None:
+    run_ortho_matrix(exe, model, QWEN4_NV_CASES, "qwen4-nv-orthogonal")
+
+
+def check_qwen4_hip_orthogonal(exe: Path, model: Model) -> None:
+    run_ortho_matrix(exe, model, QWEN4_HIP_CASES, "qwen4-hip-orthogonal")
+
+
+def check_qwen4_hip_vs_sage(exe: Path, qwen4: Model, sage: Model) -> None:
+    # Compare Qwen4 vs Sage speedup ratios across individual modules and full orthogonal stacks on HIP.
+    def measure_model(model: Model, modules: str, env_pairs: tuple[tuple[str, str], ...],
+                      prompt_len: int, max_new: int) -> tuple[float, float, str]:
+        pa, pb = (qwen4_ortho_prompts(prompt_len) if model.name == "qwen4"
+                  else (sage_prompt(SAGE_PHRASES), sage_prompt(tuple(reversed(SAGE_PHRASES)))))
+        res = run_bgen(exe, model, modules, pa, pb, extra_env=dict(env_pairs),
+                       max_new=max_new, kv_override="q8_0", graphs=True, batch=2)
+        parse_bgen(res.stdout, expected=max_new, batch=2)
+        p_ms, b_ms = parse_bgen_metrics(res.stdout, batch=2)
+        return (2 * len(pa)) * 1000.0 / max(p_ms, 0.1), (2 * max_new) * 1000.0 / max(b_ms, 0.1), res.stderr
+
+    arms = (
+        ("grouped-moe", "grouped-moe", (), 288, 12,
+         ("hip_q4_grouped_card", "hip_q4_grouped_fused_gu", "hip_q4_grouped_prefill"),
+         ("hip_sage_grouped", "hip_sage_grouped_fused_gu", "hip_sage_grouped_prefill")),
+        ("tq-bfla-hachi", "turboquant-kv",
+         (("HERD_TQ_KV", "saw4k4v"), ("HERD_BFLA", "1"), ("HERD_BFLA_MIN_KEYS", "256"),
+          ("HERD_HACHI", "1"), ("HERD_HACHI_MIN_KEYS", "128")),
+         1280, 16,
+         ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit"),
+         ("hip_sage_tq_saw4", "hip_sage_bfla_hit", "hip_sage_hachi_hit")),
+        ("leapquant-v3", "leapquant-v3", (("HERD_LEAP", "1"),), 288, 12,
+         ("leap", "leap_hit"), ("hip_sage_leap_hit",)),
+        ("full-orthogonal", ALL_QWEN4_MAIN_MODULES, ENV_SAW4_ALL, 1280, 16,
+         ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit", "leap", "leap_hit",
+          "bcd", "hip_q4_grouped_card", "hip_q4_grouped_fused_gu", "hip_q4_grouped_prefill",
+          "trim", "ckpt", "handoff_decode", "handoff_batch"),
+         ("hip_sage_tq_saw4", "hip_sage_bfla_hit", "hip_sage_hachi_hit", "hip_sage_leap_hit",
+          "bcd", "hip_sage_grouped", "hip_sage_grouped_fused_gu", "hip_sage_grouped_prefill",
+          "trim", "ckpt")),
+    )
+    base_cache: dict[tuple[str, int, int], tuple[float, float]] = {}
+    rows: list[SpeedupParityRow] = []
+    for arm, modules, env_pairs, plen, mnew, req_q4, req_sg in arms:
+        for mdl in (qwen4, sage):
+            if (mdl.name, plen, mnew) not in base_cache:
+                bp, bd, _ = measure_model(mdl, "none", (), plen, mnew)
+                base_cache[(mdl.name, plen, mnew)] = (bp, bd)
+        q4_bp, q4_bd = base_cache[("qwen4", plen, mnew)]
+        sg_bp, sg_bd = base_cache[("sage", plen, mnew)]
+        q4_ap, q4_ad, q4_err = measure_model(qwen4, modules, env_pairs, plen, mnew)
+        sg_ap, sg_ad, sg_err = measure_model(sage, modules, env_pairs, plen, mnew)
+        rows.append(SpeedupParityRow(
+            arm, q4_bp, q4_bd, q4_ap, q4_ad, sg_bp, sg_bd, sg_ap, sg_ad,
+            q4_err, sg_err, req_q4, req_sg,
+        ))
+    summary = audit_qwen4_vs_sage_speedup(rows)
+    for arm, q4_pr, sg_pr, q4_dr, sg_dr in summary:
+        print(f"PARITY {arm}: q4_prefill={q4_pr:.3f}x vs sage={sg_pr:.3f}x | q4_decode={q4_dr:.3f}x vs sage={sg_dr:.3f}x")
 
 
 def self_test() -> None:
@@ -912,6 +1166,50 @@ def self_test() -> None:
         ("native_kv",),
     )
 
+    sample_hip_q4 = (
+        "[herd] Qwen4 saw4k4v compressed write+prefill layer=3 rows=128\n"
+        "[herd-bfla] HIP Qwen4 prefill hit layer=3 pos=0 rows=128\n"
+        "[herd-hachi] HIP Qwen4 decode hit slot=0 layer=3 pos=128 rows=1\n"
+        "[herd] leapquant-v3: Qwen4 sigmoid GDN compact state\n"
+        "[herd-leapquant] Qwen4 GDN hit rows=128\n"
+        "[herd] prefill over decode: prefill active (paused 0 decode slot(s))\n"
+        "[herd] grouped-moe Qwen4 HIP card type=22 host launches=120 assignments=960\n"
+        "[herd] grouped-moe Qwen4 HIP fused-gate-up type=22 host launches=120 assignments=960\n"
+        "[herd] grouped-moe Qwen4 HIP prefill type=22 host launches=40 assignments=0\n"
+        "[herd] grouped-moe Qwen4 HIP shared type=8 host launches=40 assignments=40\n"
+        "[herd-resident-trim] keep resident=10496/10496\n"
+        "[herd] stable-checkpoint: checkpoint heap is pooled\n"
+        "[herd] inkling-expert-handoff.decode hits=800\n"
+        "[herd] inkling-expert-handoff: batch calls=160 shared expert uses=5876\n"
+    )
+    sample_hip_sage = (
+        "[herd] turboquant-kv: HERD_TQ_KV=saw4k4v\n"
+        "[herd-bfla] group #1 layer=3 anchor=0 rows=128\n"
+        "[herd-hachi] decode hit #1 layer=3 pos=128\n"
+        "[herd-leapquant] gdn hit #1: rows=128\n"
+        "[herd] prefill over decode: prefill active (paused 0 decode slot(s))\n"
+        "[herd] grouped-moe Sage HIP card type=18 host launches=120 assignments=960\n"
+        "[herd] grouped-moe Sage HIP fused-gate-up type=18 host launches=120 assignments=960\n"
+        "[herd] grouped-moe Sage HIP prefill type=18 host launches=40 assignments=0\n"
+        "[herd] grouped-moe Sage HIP shared type=8 host launches=40 assignments=40\n"
+        "[herd-resident-trim] keep resident=10240/10240\n"
+        "[herd] stable-checkpoint: checkpoint heap is pooled\n"
+    )
+    verify_qwen4_trace_signature(
+        sample_hip_q4,
+        ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit", "leap", "leap_hit",
+         "bcd", "hip_q4_grouped", "hip_q4_grouped_card", "hip_q4_grouped_fused_gu",
+         "hip_q4_grouped_prefill", "hip_q4_grouped_shared", "trim", "ckpt", "handoff_decode", "handoff_batch"),
+        ("native_kv",),
+    )
+
+    good_parity = SpeedupParityRow(
+        "full-orthogonal", 1000.0, 40.0, 1180.0, 47.0, 1000.0, 40.0, 1150.0, 45.0,
+        sample_hip_q4, sample_hip_sage,
+        ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit", "hip_q4_grouped_fused_gu", "hip_q4_grouped_prefill"),
+        ("hip_sage_tq_saw4", "hip_sage_bfla_hit", "hip_sage_hachi_hit", "hip_sage_grouped_fused_gu", "hip_sage_grouped_prefill"),
+    )
+
     cases: list[tuple[str, Callable[[], None], bool]] = [
         ("bad-bgen-count", lambda: parse_bgen("T 1\nBADM 0 1\nBDONE 0 2 length\nBDONE 1 0 length\n"), False),
         ("bad-direct-count", lambda: parse_direct_generations("T 1\nDONE 4 1 1 1.0 length\n", 1), False),
@@ -926,6 +1224,27 @@ def self_test() -> None:
         ("q4-native-kv-leak", lambda: verify_qwen4_trace_signature(sample_q4_err + "[herd] Qwen4 native KV\n", ("tq_saw4",), ("native_kv",)), False),
         ("q4-zero-grouped-launch", lambda: verify_qwen4_trace_signature("[herd] grouped-moe Qwen4 CUDA prefill type=18 host launches=0 assignments=0\n", ("grouped",), ()), False),
         ("q4-resident-must-not-satisfy-card", lambda: verify_qwen4_trace_signature("[herd] grouped-moe Qwen4 CUDA resident type=18 host launches=3 assignments=12\n", ("grouped_card",), ()), False),
+        ("q4-hip-missing-fused-gate-up", lambda: verify_qwen4_trace_signature(sample_hip_q4.replace("fused-gate-up", "card"), ("hip_q4_grouped_fused_gu",), ()), False),
+        ("q4-hip-missing-shared", lambda: verify_qwen4_trace_signature(sample_hip_q4.replace("HIP shared", "HIP other"), ("hip_q4_grouped_shared",), ()), False),
+        ("q4-hip-cuda-trace-must-not-pass", lambda: verify_qwen4_trace_signature(sample_q4_err, ("hip_q4_grouped",), ()), False),
+        ("q4-hip-parity-pass", lambda: require(len(audit_qwen4_vs_sage_speedup([good_parity])) == 1, "parity pass"), True),
+        ("q4-hip-parity-trails-sage-decode", lambda: audit_qwen4_vs_sage_speedup([SpeedupParityRow(
+            "grouped-moe", 1000.0, 40.0, 1100.0, 41.0, 1000.0, 40.0, 1100.0, 46.0,
+            sample_hip_q4, sample_hip_sage, ("hip_q4_grouped_fused_gu",), ("hip_sage_grouped_fused_gu",),
+        )]), False),
+        ("q4-hip-parity-trails-sage-prefill", lambda: audit_qwen4_vs_sage_speedup([SpeedupParityRow(
+            "grouped-moe", 1000.0, 40.0, 1020.0, 46.0, 1000.0, 40.0, 1150.0, 46.0,
+            sample_hip_q4, sample_hip_sage, ("hip_q4_grouped_prefill",), ("hip_sage_grouped_prefill",),
+        )]), False),
+        ("q4-hip-parity-nonfinite", lambda: audit_qwen4_vs_sage_speedup([SpeedupParityRow(
+            "grouped-moe", 1000.0, 40.0, float("nan"), 46.0, 1000.0, 40.0, 1100.0, 45.0,
+            sample_hip_q4, sample_hip_sage, ("hip_q4_grouped",), ("hip_sage_grouped",),
+        )]), False),
+        ("q4-hip-parity-silent-fallback", lambda: audit_qwen4_vs_sage_speedup([SpeedupParityRow(
+            "grouped-moe", 1000.0, 40.0, 1200.0, 48.0, 1000.0, 40.0, 1150.0, 45.0,
+            sample_hip_q4.replace("fused-gate-up", "card"), sample_hip_sage,
+            ("hip_q4_grouped_fused_gu",), ("hip_sage_grouped_fused_gu",),
+        )]), False),
         ("q4-bgen4-parse", lambda: require(len(parse_bgen(
             "T 1\nBADM 0 1\nT 2\nBADM 1 1\nT 3\nBADM 2 1\nT 4\nBADM 3 1\n"
             "BDONE 0 1 length\nBDONE 1 1 length\nBDONE 2 1 length\nBDONE 3 1 length\n",
@@ -948,13 +1267,17 @@ def self_test() -> None:
         require(max(model.prompt_a + model.prompt_b) < model.vocab,
                 f"self-test: {model.name} token outside vocabulary")
     require(len(QWEN4_NV_CASES) >= 10, "self-test: Qwen4 NV orthogonal matrix too small")
-    print(f"SELF_TEST_PASS cases={len(cases) + 8}")
+    require(len(QWEN4_HIP_CASES) >= 10, "self-test: Qwen4 HIP orthogonal matrix too small")
+    print(f"SELF_TEST_PASS cases={len(cases) + 9}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", nargs="?", type=Path)
-    parser.add_argument("--suite", choices=("all", "grouped", "trim", "checkpoint", "qwen4-nv-orthogonal"), default="all")
+    parser.add_argument("--suite", choices=(
+        "all", "grouped", "trim", "checkpoint",
+        "qwen4-nv-orthogonal", "qwen4-hip-orthogonal", "qwen4-hip-vs-sage",
+    ), default="all")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -972,6 +1295,22 @@ def main() -> int:
             return 77
         check_qwen4_nv_orthogonal(exe, qwen4)
         print("CROSS_MODEL_MATRIX_PASS suites=qwen4-nv-orthogonal")
+        return 0
+    if args.suite == "qwen4-hip-orthogonal":
+        qwen4 = selected[0]
+        if not qwen4.path.is_file():
+            print(f"SKIP missing Qwen4 model asset:\n  {qwen4.path}")
+            return 77
+        check_qwen4_hip_orthogonal(exe, qwen4)
+        print("CROSS_MODEL_MATRIX_PASS suites=qwen4-hip-orthogonal")
+        return 0
+    if args.suite == "qwen4-hip-vs-sage":
+        qwen4, sage = selected[0], selected[1]
+        if not qwen4.path.is_file() or not sage.path.is_file():
+            print(f"SKIP missing model assets for qwen4-hip-vs-sage")
+            return 77
+        check_qwen4_hip_vs_sage(exe, qwen4, sage)
+        print("CROSS_MODEL_MATRIX_PASS suites=qwen4-hip-vs-sage")
         return 0
     missing = [str(model.path) for model in selected if not model.path.is_file()]
     if missing:

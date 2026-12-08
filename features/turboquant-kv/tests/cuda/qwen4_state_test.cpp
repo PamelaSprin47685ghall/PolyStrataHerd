@@ -554,6 +554,163 @@ void exercise_hachi_saw4(Qwen4& e, std::string_view spec, bool graph) {
         }
         return;
     }
+    if (spec == "batch_inplace_restore") {
+        const int slots[]{1, 2};
+        // Save an alternate branch of exact length 139 first so restore happens at identical pos == 139.
+        e.bind(1);
+        eval_chunked(e, make_seq_tokens(136, 7), 136, false);
+        for (int s = 0; s < 3; ++s) {
+            const int32_t f[1]{(s + 5) % 8};
+            e.step(slots, f, 1);
+        }
+        const Save cp1_alt(e);
+        e.reset();
+
+        e.bind(1);
+        eval_chunked(e, make_seq_tokens(136, 1), 136, false);
+        e.bind(2);
+        eval_chunked(e, make_seq_tokens(136, 4), 136, false);
+        e.bind(0);
+        // Step 3 rounds: seals both slots on branch B and records batched CUDA/HIP graphs.
+        for (int s = 0; s < 3; ++s) {
+            const int32_t f[2]{(s + 1) % 8, (s + 3) % 8};
+            e.step(slots, f, 2);
+        }
+        e.bind(2);
+        const Save cp2(e);
+        // Replace slot 1 IN-PLACE with branch A at the exact same pos == 139:
+        // q4load invalidates Hachi slot state, while load_state sees pos == base->pos_.
+        e.bind(1);
+        cp1_alt.restore(e, 125);
+        e.bind(2);
+        cp2.restore(e);
+        e.bind(0);
+        const int32_t tail_feed[3][2]{{2, 6}, {5, 1}, {7, 3}};
+        for (int s = 0; s < 3; ++s) {
+            e.step(slots, tail_feed[s], 2);
+            print(read(e.logits_of(0)));
+            print(read(e.logits_of(1)));
+        }
+        return;
+    }
+    if (spec == "batch_asym_seal") {
+        // Slot 1 >= min_seal_keys (136, sealed); slot 2 < min_seal_keys (40, dense unsealed).
+        const int slots[]{1, 2};
+        const auto p1 = make_seq_tokens(136, 1);
+        const auto p2 = make_seq_tokens(40, 6);
+        e.bind(1);
+        eval_chunked(e, p1, 136, false);
+        for (int s = 0; s < 4; ++s) {
+            const int32_t tok = (s * 3 + 1) % 8;
+            e.eval(&tok, 1, true);
+            std::printf("eval_logits");
+            for (float v : read(e.logits())) std::printf(" %.9g", v);
+            std::puts("");
+        }
+        e.bind(1);
+        e.reset();
+        e.bind(1);
+        eval_chunked(e, p1, 136, false);
+        e.bind(2);
+        eval_chunked(e, p2, 40, false);
+        e.bind(0);
+        for (int s = 0; s < 4; ++s) {
+            const int32_t f[2]{(s * 3 + 1) % 8, (s + 2) % 8};
+            e.step(slots, f, 2);
+            print(read(e.logits_of(0)));
+            print(read(e.logits_of(1)));
+        }
+        return;
+    }
+    if (spec == "batch_asym_qsa") {
+        // Mixed QSA sparse slot 1 (166 > dense_limit=163) + dense Hachi sealed slot 2 (136).
+        const int slots[]{1, 2};
+        e.bind(1);
+        eval_chunked(e, make_seq_tokens(166, 2), 166, false);
+        e.bind(2);
+        eval_chunked(e, make_seq_tokens(136, 5), 136, false);
+        e.bind(0);
+        for (int s = 0; s < 4; ++s) {
+            const int32_t f[2]{(s + 4) % 8, (s * 2 + 1) % 8};
+            e.step(slots, f, 2);
+            print(read(e.logits_of(0)));
+            print(read(e.logits_of(1)));
+        }
+        return;
+    }
+    if (spec == "batch_asym_img_hachi") {
+        // Slot 1 has image spans (must bypass Hachi seal); slot 2 is text-only (Hachi sealed).
+        const int slots[]{1, 2};
+        std::array<float, 6 * 256> pixels;
+        for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = std::sin(i * .13f) + .21f * std::cos(i * .37f);
+        const Image img{3, 6, 3, pixels.data()};
+        e.bind(2);
+        eval_chunked(e, make_seq_tokens(136, 3), 136, false);
+        for (int s = 0; s < 4; ++s) {
+            const int32_t tok = (s * 5 + 2) % 8;
+            e.eval(&tok, 1, true);
+            std::printf("eval_logits");
+            for (float v : read(e.logits())) std::printf(" %.9g", v);
+            std::puts("");
+        }
+        e.bind(2);
+        e.reset();
+        e.bind(1);
+        e.images(&img, 1);
+        eval_chunked(e, make_seq_tokens(136, 1), 136, false);
+        e.bind(2);
+        eval_chunked(e, make_seq_tokens(136, 3), 136, false);
+        e.bind(0);
+        for (int s = 0; s < 4; ++s) {
+            const int32_t f[2]{(s + 1) % 8, (s * 5 + 2) % 8};
+            e.step(slots, f, 2);
+            print(read(e.logits_of(0)));
+            print(read(e.logits_of(1)));
+        }
+        return;
+    }
+    if (spec == "window_keep1_cross") {
+        // Minimal valid speculative accept keep(1) / keep(2) crossing min_seal_keys=128 (win_=3).
+        const int32_t win_pre[]{4, 1, 7};
+        const int32_t win_post[]{3, 6, 2};
+        const auto p127 = make_seq_tokens(127, 2);
+        const auto p9 = make_seq_tokens(9, 5);
+        std::vector<int32_t> clean_p128 = p127;
+        clean_p128.push_back(win_pre[0]);
+        std::vector<int32_t> clean_tail = p9;
+        clean_tail.push_back(win_post[0]);
+        clean_tail.push_back(win_post[1]);
+        const int32_t probes[]{3, 6, 2};
+        e.bind(0);
+        // Split clean baseline at pos=128 so both paths trigger Hachi seal at identical prefix=128.
+        eval_chunked(e, clean_p128, int(clean_p128.size()), false);
+        eval_chunked(e, clean_tail, int(clean_tail.size()), false);
+        std::array<Scores, 3> clean{};
+        for (int j = 0; j < 3; ++j) {
+            e.eval(&probes[j], 1, true);
+            clean[size_t(j)] = read(e.logits());
+        }
+        e.reset();
+        eval_chunked(e, p127, int(p127.size()), false);
+        e.window(win_pre, 3);  // tentatively crosses min_seal_keys=128 (127 -> 130)
+        bool rejected_zero = false;
+        try { e.keep(0); } catch (const std::logic_error&) { rejected_zero = true; }
+        require(rejected_zero, "keep(0) did not fail closed");
+        e.keep(1);             // commits only token 128, rewinds rejected [129..130)
+        require(e.pos() == 128, "keep(1) before seal wrong pos");
+        eval_chunked(e, p9, int(p9.size()), false);
+        require(e.pos() == 137, "eval after keep(1) wrong pos");
+        e.window(win_post, 3); // multi-token draft after seal (137 -> 140)
+        e.keep(2);
+        require(e.pos() == 139, "keep(2) after seal wrong pos");
+        for (int j = 0; j < 3; ++j) {
+            e.eval(&probes[j], 1, true);
+            const auto got = read(e.logits());
+            near(got, clean[size_t(j)], "window+keep(1/2) crossing seal diverged from clean run");
+            print(got);
+        }
+        return;
+    }
     require(false, "unknown hachi-saw4 spec");
 }
 } // namespace
