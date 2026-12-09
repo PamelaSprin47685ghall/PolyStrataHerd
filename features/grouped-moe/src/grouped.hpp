@@ -79,6 +79,10 @@ bool q4_moe_combine_gr_write_musa(float* r, const float* fo, const float* sg, co
                                   int n_embd, int n_used, int hc, int rows, void* stream);
 bool musa_route_top8(const float* logits, int n_expert, int rows,
                      int32_t* ids, float* w, void* stream);
+// Wave H4: 64-CTA 2-pass-local + 1x64T merge likeliest_rows (162.5 us -> 46.8 us on 248,320 vocab!).
+// Scratch needs rows * 64 * (sizeof(float)*2 + sizeof(int32_t)) = 768 B/row (16B aligned).
+bool likeliest_rows_musa(const float* logits, int n, int rows, void* out_likeliest,
+                         void* scratch, size_t scratch_bytes, void* stream);
 #endif
 
 } // namespace herd::grouped_moe

@@ -174,6 +174,29 @@ bool imma_gr_down_k4_seg_and_up_gate_mean(const ImmaGrMatDesc& w_down, const Imm
                                           bool fused_inj, void* partials_scratch, size_t partials_bytes,
                                           void* stream);
 
+// Wave H1b/c/d: 2-launch FULL-FUSED Hyper-Connection GR (eliminates ALL 80x standalone 4-CTA
+// q4_gr_norm_compact / q4_moe_combine_gr_norm_compact launches per token!):
+//   Launch 1: Fused [optional MoE combine +] [optional prev_inj*block_out] + RMSNorm + SMEM quant + GR_DOWN
+//             (r_io stays 100% read-only -> ZERO data race; sub_g==0 writes gr_xn & optional comb_buf).
+//   Launch 2: 32x256T GR_UP + gate_mean + coalesced 256T deferred `r_io += gw * prev_ao` update!
+struct ImmaGrFusedMoeCombine {
+    const float* fo = nullptr;
+    const float* sg = nullptr;
+    const float* d = nullptr;
+    const float* w = nullptr;
+    const float* inject = nullptr;
+    int n_used = 0;
+};
+
+bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
+                                              float* r_io, const float* block_out, const float* prev_inj,
+                                              const float* w_norm, float* gr_xn, float* gr_lo,
+                                              float* out_inj, float* out_mixed,
+                                              int hc_lr, int n_embd, int hc, int rows, float eps,
+                                              bool write_prev, bool fused_inj,
+                                              const ImmaGrFusedMoeCombine* moe_combine,
+                                              void* work_scratch, size_t work_bytes, void* stream);
+
 // Wave F3/F5: 1-launch heterogeneous U4+U8 mixed decode for rows in {1..4} (count in {2, 3, 5}, n_in == 2048).
 // Inlines 8 KiB/row FP32 quantization into SMEM and uses unrolled scalar kernel args (ZERO LMEM!).
 bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int count,

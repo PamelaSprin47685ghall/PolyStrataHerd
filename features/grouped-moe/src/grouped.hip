@@ -3930,8 +3930,8 @@ musa_route_top8_kernel(const float* __restrict__ logits, int n_expert,
         if (tid == 0) s_ti[j] = win_id;
         if (tid == win_id) { s_tv[j] = v0; k0 = 0ULL; }
         if (tid + 128 == win_id) { s_tv[j] = v1; k1 = 0ULL; }
+        __syncthreads();
     }
-    __syncthreads();
 
     if (tid < 8) {
         s_e[tid] = expf(s_tv[tid] - s_tv[0]);
@@ -4299,12 +4299,176 @@ bool q4_moe_combine_gr_write_musa(float* r, const float* fo, const float* sg, co
     return true;
 }
 
+struct MusaLikeliestOut {
+    int32_t token;
+    float prob;
+};
+
+__global__ void __launch_bounds__(256, 4)
+musa_likeliest_64cta_p1_kernel(const float* __restrict__ logits, int n,
+                               float* __restrict__ bmax, int32_t* __restrict__ bidx,
+                               float* __restrict__ bsum) {
+    const int b = int(blockIdx.x);   // 0..63
+    const int row = int(blockIdx.y); // 0..rows-1
+    const int tid = int(threadIdx.x);
+    const float* x = logits + size_t(row) * size_t(n);
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u);
+    const int n4 = aligned16 ? (n >> 2) : 0;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    constexpr int kStride = 64 * 256;
+
+    float m = -INFINITY;
+#pragma unroll 4
+    for (int i = b * 256 + tid; i < n4; i += kStride) {
+        const float4 v = x4[i];
+        m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    for (int i = (n4 << 2) + b * 256 + tid; i < n; i += kStride) {
+        m = fmaxf(m, x[i]);
+    }
+
+    __shared__ float sm[8];
+    __shared__ float ss[8];
+    __shared__ int32_t si[8];
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 16));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 8));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+    if ((tid & 31) == 0) sm[tid >> 5] = m;
+    __syncthreads();
+    m = fmaxf(fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3])),
+              fmaxf(fmaxf(sm[4], sm[5]), fmaxf(sm[6], sm[7])));
+
+    int32_t at = n;
+    float s = 0.0f;
+    if (m > -INFINITY) {
+        auto one = [&](float v, int32_t idx) {
+            if (v == m) at = min(at, idx);
+            if (v > m - 20.0f) s += __expf(v - m);
+        };
+#pragma unroll 4
+        for (int i = b * 256 + tid; i < n4; i += kStride) {
+            const float4 v = x4[i];
+            one(v.x, (i << 2) + 0);
+            one(v.y, (i << 2) + 1);
+            one(v.z, (i << 2) + 2);
+            one(v.w, (i << 2) + 3);
+        }
+        for (int i = (n4 << 2) + b * 256 + tid; i < n; i += kStride) {
+            one(x[i], i);
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        at = min(at, __shfl_xor_sync(0xffffffffu, at, o));
+        s += __shfl_xor_sync(0xffffffffu, s, o);
+    }
+    if ((tid & 31) == 0) {
+        si[tid >> 5] = at;
+        ss[tid >> 5] = s;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int32_t bi = si[0];
+        float bs = ss[0];
+#pragma unroll
+        for (int k = 1; k < 8; ++k) {
+            bi = min(bi, si[k]);
+            bs += ss[k];
+        }
+        const size_t off = size_t(row) * 64u + size_t(b);
+        bmax[off] = m;
+        bidx[off] = bi;
+        bsum[off] = bs;
+    }
+}
+
+__global__ void __launch_bounds__(64)
+musa_likeliest_64cta_p2_kernel(const float* __restrict__ bmax, const int32_t* __restrict__ bidx,
+                               const float* __restrict__ bsum, int n,
+                               MusaLikeliestOut* __restrict__ out) {
+    const int row = int(blockIdx.x);
+    const int tid = int(threadIdx.x); // 0..63
+    const size_t off = size_t(row) * 64u + size_t(tid);
+    float m = bmax[off];
+    int32_t at = bidx[off];
+    float s = bsum[off];
+
+    for (int o = 16; o > 0; o >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, m, o);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, at, o);
+        const float os = __shfl_xor_sync(0xffffffffu, s, o);
+        if (om > m) {
+            s = os + ((m > -INFINITY && m > om - 20.0f) ? s * __expf(m - om) : 0.0f);
+            m = om;
+            at = oi;
+        } else if (om == m) {
+            if (m > -INFINITY) {
+                s += os;
+                at = min(at, oi);
+            }
+        } else if (om > -INFINITY && om > m - 20.0f) {
+            s += os * __expf(om - m);
+        }
+    }
+
+    __shared__ float sm[2], ss[2];
+    __shared__ int32_t si[2];
+    if ((tid & 31) == 0) {
+        sm[tid >> 5] = m;
+        si[tid >> 5] = at;
+        ss[tid >> 5] = s;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float m0 = sm[0], s0 = ss[0];
+        int32_t i0 = si[0];
+        const float m1 = sm[1], s1 = ss[1];
+        const int32_t i1 = si[1];
+        if (m1 > m0) {
+            s0 = s1 + ((m0 > -INFINITY && m0 > m1 - 20.0f) ? s0 * __expf(m0 - m1) : 0.0f);
+            m0 = m1;
+            i0 = i1;
+        } else if (m1 == m0) {
+            if (m0 > -INFINITY) {
+                s0 += s1;
+                i0 = min(i0, i1);
+            }
+        } else if (m1 > -INFINITY && m1 > m0 - 20.0f) {
+            s0 += s1 * __expf(m1 - m0);
+        }
+        out[row].token = (i0 < n) ? i0 : 0;
+        out[row].prob = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
+    }
+}
+
 bool musa_route_top8(const float* logits, int n_expert, int rows,
                      int32_t* ids, float* w, void* stream) {
     if (!logits || !ids || !w || !stream || rows < 1 || n_expert < 8 || n_expert > 256) return false;
     musa_route_top8_kernel<<<unsigned(rows), 128, 0, static_cast<hipStream_t>(stream)>>>(
         logits, n_expert, ids, w);
     check_launch("musa_route_top8");
+    return true;
+}
+
+bool likeliest_rows_musa(const float* logits, int n, int rows, void* out_likeliest,
+                         void* scratch, size_t scratch_bytes, void* stream) {
+    if (!logits || !out_likeliest || !scratch || !stream || rows < 1 || rows > 64 || n < 4096) return false;
+    const size_t n64 = size_t(rows) * 64u;
+    const size_t b_max = ((n64 * sizeof(float) + 15u) & ~size_t(15u));
+    const size_t b_idx = ((n64 * sizeof(int32_t) + 15u) & ~size_t(15u));
+    const size_t b_sum = ((n64 * sizeof(float) + 15u) & ~size_t(15u));
+    if (b_max + b_idx + b_sum > scratch_bytes) return false;
+    auto* base = static_cast<uint8_t*>(scratch);
+    auto* d_bmax = reinterpret_cast<float*>(base);
+    auto* d_bidx = reinterpret_cast<int32_t*>(base + b_max);
+    auto* d_bsum = reinterpret_cast<float*>(base + b_max + b_idx);
+    auto s = static_cast<hipStream_t>(stream);
+    musa_likeliest_64cta_p1_kernel<<<dim3(64u, unsigned(rows)), 256, 0, s>>>(
+        logits, n, d_bmax, d_bidx, d_bsum);
+    musa_likeliest_64cta_p2_kernel<<<unsigned(rows), 64, 0, s>>>(
+        d_bmax, d_bidx, d_bsum, n, static_cast<MusaLikeliestOut*>(out_likeliest));
+    check_launch("likeliest_rows_musa");
     return true;
 }
 #endif

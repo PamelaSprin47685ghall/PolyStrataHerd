@@ -1683,10 +1683,14 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
             ensure_musa_d_slots(e);
             size_t ds_bytes = 0;
             void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
-            bool routed_ok = false;
-            if (ds && ds_bytes >= (size_t(1) << 20)) {
-                if (e->n_used_ == 8 && e->n_expert_ >= 8 && e->n_expert_ <= 256 &&
-                    dynamic_cast<Qwen4*>(e) != nullptr) {
+            const bool is_qwen4 = (dynamic_cast<Qwen4*>(e) != nullptr);
+            const bool can_inline_route =
+                ds && ds_bytes >= (size_t(1) << 20) && is_qwen4 &&
+                e->n_used_ == 8 && e->n_expert_ >= 8 && e->n_expert_ <= 256 &&
+                u4e->n_embd == 2048 && u4e->n_ff == 512 && e->rl_ != nullptr;
+            bool routed_ok = can_inline_route;
+            if (!routed_ok && ds && ds_bytes >= (size_t(1) << 20)) {
+                if (e->n_used_ == 8 && e->n_expert_ >= 8 && e->n_expert_ <= 256 && is_qwen4) {
                     routed_ok = gm::musa_route_top8(e->rl_, e->n_expert_, rows, e->d_ids_, e->d_wts_, e->st_);
                 }
                 if (!routed_ok) routed_ok = e->route_card(index, rows, e->d_ids_, e->d_wts_);
@@ -1706,11 +1710,24 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
                      g_deferred_shared.layer == index && g_deferred_shared.rows == rows)
                         ? &g_deferred_shared.app
                         : nullptr;
+                const gm::ImmaU4InlineRoute inl_rt{e->rl_, e->n_expert_, e->d_ids_, e->d_wts_};
                 const void* const* layer_slots = e->d_slots_ + size_t(index) * size_t(e->n_expert_);
-                const bool ok = gm::imma_u4_moe_decode(
+                bool ok = gm::imma_u4_moe_decode(
                     *u4e, layer_slots, e->d_ids_, e->xn_, e->h_, e->d_,
                     x_sc, half, h_sc, work_bytes - half,
-                    rows, e->n_used_, e->clamp_exp_[size_t(index)], e->st_, pq, sh_app);
+                    rows, e->n_used_, e->clamp_exp_[size_t(index)], e->st_, pq, sh_app,
+                    can_inline_route ? &inl_rt : nullptr);
+                if (!ok && can_inline_route) {
+                    // Fail-closed fallback: run standalone route before retry or upstream fallback.
+                    const bool rt_fb = gm::musa_route_top8(e->rl_, e->n_expert_, rows, e->d_ids_, e->d_wts_, e->st_) ||
+                                       e->route_card(index, rows, e->d_ids_, e->d_wts_);
+                    if (rt_fb) {
+                        ok = gm::imma_u4_moe_decode(
+                            *u4e, layer_slots, e->d_ids_, e->xn_, e->h_, e->d_,
+                            x_sc, half, h_sc, work_bytes - half,
+                            rows, e->n_used_, e->clamp_exp_[size_t(index)], e->st_, pq, sh_app, nullptr);
+                    }
+                }
                 g_moe_xn_cache = {};
                 if (sh_app && !ok) {
                     // Fail-closed fallback: materialize deferred shared expert if combined launch declined.
@@ -2527,6 +2544,42 @@ bool q4_gr_try_seg_fused(Qwen4* e, const Qwen4::GrWeights& w, float* r_io,
         g_pending_moe_combine.r == r_io && g_pending_moe_combine.rows == n &&
         g_pending_moe_combine.n_embd == e->n_embd_ && g_pending_moe_combine.hc == e->hc_ &&
         g_pending_moe_combine.stream == e->st_;
+
+    // Wave H1b/c/d: Full-fused 2-launch GR for rows in 1..4 (eliminates ALL 80x standalone 4-CTA
+    // q4_gr_norm_compact / q4_moe_combine_gr_norm_compact launches; defers coalesced 256T r update into GR_UP!).
+    if (ds && n >= 1 && n <= 4 && e->n_embd_ == 2048 && e->hc_ == 4) {
+        if (fuse_pending_combine) {
+            const auto pm = g_pending_moe_combine;
+            g_pending_moe_combine = {};
+            const gm::ImmaGrFusedMoeCombine mc{pm.fo, pm.sg, pm.d, pm.w, pm.inject, pm.n_used};
+            if (gm::imma_gr_fused_norm_down_and_up_gate_mean(
+                    wd, wu, r_io, nullptr, nullptr, static_cast<const float*>(w.norm.p),
+                    e->gr_xn_, e->gr_lo_, out_inj, out_mixed,
+                    e->hc_lr_, e->n_embd_, e->hc_, n, e->rms_eps_, false, fused_inj,
+                    &mc, ds, work_bytes, e->st_)) {
+                if (out_xq && (e->n_embd_ % 32) == 0 && !q4_gr_should_skip_out_xq(e, w, out_mixed, out_xq, n)) {
+                    if (!gm::quantize_q8_1_musa(out_mixed, out_xq, e->n_embd_, n, e->st_))
+                        original_quantize(out_mixed, out_xq, e->n_embd_, n, e->st_);
+                }
+                return true;
+            }
+            g_pending_moe_combine = pm;
+        } else {
+            flush_pending_moe_combine();
+            if (gm::imma_gr_fused_norm_down_and_up_gate_mean(
+                    wd, wu, r_io, block_out, prev_inj, static_cast<const float*>(w.norm.p),
+                    e->gr_xn_, e->gr_lo_, out_inj, out_mixed,
+                    e->hc_lr_, e->n_embd_, e->hc_, n, e->rms_eps_, write_prev, fused_inj,
+                    nullptr, ds, work_bytes, e->st_)) {
+                if (out_xq && (e->n_embd_ % 32) == 0 && !q4_gr_should_skip_out_xq(e, w, out_mixed, out_xq, n)) {
+                    if (!gm::quantize_q8_1_musa(out_mixed, out_xq, e->n_embd_, n, e->st_))
+                        original_quantize(out_mixed, out_xq, e->n_embd_, n, e->st_);
+                }
+                return true;
+            }
+        }
+    }
+
     if (fuse_pending_combine) {
         const auto pm = g_pending_moe_combine;
         g_pending_moe_combine = {};
@@ -2826,10 +2879,13 @@ void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const 
             size_t ds_bytes = 0;
             void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
             const size_t work_bytes = imma_work_scratch_bytes(ds_bytes);
-            // Only treat xq as authoritative when xq != e->xq_ (e.g., e->q8_ from mul_sigmoid / GDN finish);
-            // when x == e->xn_ && xq == e->xq_, FP32 e->xn_ is strictly higher precision and allows q4_gr_finish
-            // to skip redundant Q8_1 quantization into e->xq_.
-            const void* imma_xq = (x && x == e->xn_ && xq == e->xq_) ? nullptr : xq;
+            // Only treat xq as authoritative when xq != e->xq_ (e.g., e->q8_ from mul_sigmoid);
+            // when x == e->xn_ && xq == e->xq_, or Qwen4 GDN ssm_out (x == q4->gated_ && xq == e->q8_,
+            // where GDN already wrote exact gated RMSNorm FP32 into gated_), FP32 is strictly higher
+            // precision (skips double-quant) and unlocks the 31.46 us FP32-inline 32x512T SK2 kernel!
+            auto* q4_lin_e = dynamic_cast<Qwen4*>(e);
+            const bool is_gdn_gated = (q4_lin_e && x && x == q4_lin_e->gated_ && xq == e->q8_);
+            const void* imma_xq = ((x && x == e->xn_ && xq == e->xq_) || is_gdn_gated) ? nullptr : xq;
             if (rows >= 1 && rows < 32) {
                 if (ds && gm::imma_u4_dense_decode(*u4, x, y, rows, e->st_, ds, work_bytes, imma_xq, w.scale)) {
                     return;
@@ -3728,7 +3784,12 @@ bool sym_pp_launch_stage1(Engine* e1, const int* seqs, const int32_t* tokens, in
         e1->lin(e1->output_, e1->xn_, lg, n);
         e1->finish_logits(lg, n);
         if (picks && e1->d_picks_ && e1->h_picks_) {
-            likeliest_rows(lg, e1->n_vocab_, n, e1->d_picks_, e1->st_);
+            size_t lds_b = 0;
+            void* lds = gm::imma_lookup_decode_scratch(e1, &lds_b);
+            if (!(lds && gm::likeliest_rows_musa(lg, e1->n_vocab_, n, e1->d_picks_,
+                                                 lds, imma_work_scratch_bytes(lds_b), e1->st_))) {
+                likeliest_rows(lg, e1->n_vocab_, n, e1->d_picks_, e1->st_);
+            }
             (void)cudaMemcpyAsync(e1->h_picks_, e1->d_picks_, size_t(n) * sizeof(*e1->h_picks_),
                                   cudaMemcpyDeviceToHost, st1);
         } else {
@@ -3782,7 +3843,12 @@ bool sym_pp_launch_stage1(Engine* e1, const int* seqs, const int32_t* tokens, in
         e1->lin(e1->output_, e1->xn_, lg, n);
         e1->finish_logits(lg, n);
         if (picks && e1->d_picks_ && e1->h_picks_) {
-            likeliest_rows(lg, e1->n_vocab_, n, e1->d_picks_, e1->st_);
+            size_t lds_b = 0;
+            void* lds = gm::imma_lookup_decode_scratch(e1, &lds_b);
+            if (!(lds && gm::likeliest_rows_musa(lg, e1->n_vocab_, n, e1->d_picks_,
+                                                 lds, imma_work_scratch_bytes(lds_b), e1->st_))) {
+                likeliest_rows(lg, e1->n_vocab_, n, e1->d_picks_, e1->st_);
+            }
             (void)cudaMemcpyAsync(e1->h_picks_, e1->d_picks_, size_t(n) * sizeof(*e1->h_picks_),
                                   cudaMemcpyDeviceToHost, st1);
         } else {

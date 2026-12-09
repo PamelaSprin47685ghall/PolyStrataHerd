@@ -142,9 +142,18 @@ struct ImmaU4SharedAppend {
     float down_scale = 1.0f;
 };
 
-// Wave C/F2/F4 MoE Decode (n = 1..31, MUSA-Graph safe, zero host sync, zero cudaMalloc;
+// Wave H1a: Optional inline Top-8 softmax routing inside MoE Gate+Up SK2 (eliminates ALL 40x
+// standalone 1-CTA musa_route_top8 launches: 61.25 -> 33.05 us, -28.20 us/layer = -1.13 ms/tok!).
+struct ImmaU4InlineRoute {
+    const float* rl = nullptr;
+    int n_expert = 0;
+    int32_t* d_ids = nullptr;
+    float* d_wts = nullptr;
+};
+
+// Wave C/F2/F4/H1a MoE Decode (n = 1..31, MUSA-Graph safe, zero host sync, zero cudaMalloc;
 // optionally reuses prequant_x from router_scores, inlines 2 KiB h_buf quant into Down,
-// and optionally appends the Shared Expert as assignment(s) [rr .. rr+n-1]!):
+// appends the Shared Expert as assignment(s) [rr .. rr+n-1], and optionally inlines Top-8 routing!):
 bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
                         const void* const* d_slots_layer, const int32_t* d_ids,
                         const float* xn, float* h_buf, float* d_buf,
@@ -152,7 +161,8 @@ bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
                         void* h_scratch, size_t h_scratch_bytes,
                         int n, int n_used, float clamp_limit, void* stream,
                         const ImmaCompactX* prequant_x = nullptr,
-                        const ImmaU4SharedAppend* shared_append = nullptr);
+                        const ImmaU4SharedAppend* shared_append = nullptr,
+                        const ImmaU4InlineRoute* inline_route = nullptr);
 
 // Wave C MoE Prefill (n >= 1, 100% GPU counting sort -> zero host route_wait!, zero cudaMalloc):
 bool imma_u4_moe_prefill(const ImmaU4ExpertLayer& info,
