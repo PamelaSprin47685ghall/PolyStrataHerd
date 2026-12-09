@@ -121,6 +121,37 @@ void leap_gdn_step(
     const Config& cfg,
     void* out_q8 = nullptr);
 
+// Fused Qwen4 single-stream decode/verify path (n < 16): reads strided qkv_gate
+// and beta_alpha directly, performs conv4+SiLU (updating past & snap_past),
+// Q/K L2 norm, alpha/beta gates, compact PackedHead recurrence (updating state
+// & snap_state), RMSNorm*o_norm*sigmoid(z), and optional Q8_1 quantization.
+void leap_q4_gdn_decode_fused(
+    const float* qkv_gate,
+    const float* beta_alpha,
+    const float* conv_w,
+    float* past,
+    float* qkv_tmp,
+    float* alpha_tmp,
+    float* beta_tmp,
+    const float* dt,
+    const float* a,
+    float* state,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_past,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    const Config& cfg,
+    bool need_repair = true);
+
 // Compact-stride compressed-state replacement for strata::poly::gdn_step_seqs (dim == 128).
 void leap_gdn_step_seqs(
     float* qkv,
@@ -139,7 +170,36 @@ void leap_gdn_step_seqs(
     float norm_eps,
     void* stream,
     const Config& cfg,
-    void* out_q8 = nullptr);
+    void* out_q8 = nullptr,
+    bool need_repair = true);
+
+// Fused Qwen4 multi-sequence decode path (eliminates 2x q4_split_2d + conv4_silu_seqs):
+// reads strided qkv_gate [rows][conv_dim + d_inner] and beta_alpha [rows][2 * n_head]
+// directly, performs conv4+SiLU (updating past & optional past_snap), Q/K L2 norm,
+// alpha/beta gates, compact PackedHead recurrence, RMSNorm*o_norm*sigmoid(z), and optional out_q8.
+void leap_q4_gdn_step_seqs_fused(
+    const float* qkv_gate,
+    const float* beta_alpha,
+    const float* conv_w,
+    float* const* past,
+    float* const* past_snap,
+    float* qkv_tmp,
+    float* alpha_tmp,
+    float* beta_tmp,
+    const float* dt,
+    const float* a,
+    const SeqBatch& seqs,
+    const float* o_norm,
+    float* out,
+    int dim,
+    int n_head,
+    int k_heads,
+    int rows,
+    float norm_eps,
+    void* stream,
+    const Config& cfg,
+    void* out_q8 = nullptr,
+    bool need_repair = true);
 
 // One verifier's slot order for all layers. Rows are packed in slot order:
 // an anchor for every slot and a second row only for bits in offers.
@@ -175,7 +235,8 @@ void leap_gdn_verify_layer(const VerifyBatch& batch, float* workspace,
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
     float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
-    void* out_q8 = nullptr);
+    void* out_q8 = nullptr, int proj_stride = 0, const float* alpha_in = nullptr,
+    const float* beta_in = nullptr, int gate_stride = 0);
 
 // Graph variant: batch resides in device memory. Its pointers, offer mask and
 // row offsets can change before replay; only the number of live slots is fixed.
@@ -183,7 +244,8 @@ void leap_gdn_verify_layer_device(const VerifyBatch* batch, int slots, float* wo
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
     float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
-    void* out_q8 = nullptr);
+    void* out_q8 = nullptr, int proj_stride = 0, const float* alpha_in = nullptr,
+    const float* beta_in = nullptr, int gate_stride = 0);
 
 // Settle a layer using the same batch, workspace, stream and config as
 // verify_layer. A bit in kept (a subset of offers) publishes row two.
@@ -226,12 +288,14 @@ void leap_gdn_verify_layer_v2(const VerifyBatch& batch, float* workspace, Packed
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
     float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
-    void* out_q8 = nullptr);
+    void* out_q8 = nullptr, int proj_stride = 0, const float* alpha_in = nullptr,
+    const float* beta_in = nullptr, int gate_stride = 0);
 void leap_gdn_verify_layer_device_v2(const VerifyBatch* batch, int slots, float* workspace,
     PackedHead* virtual_heads, const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
     float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
-    void* out_q8 = nullptr);
+    void* out_q8 = nullptr, int proj_stride = 0, const float* alpha_in = nullptr,
+    const float* beta_in = nullptr, int gate_stride = 0);
 void leap_gdn_verify_keep_layers_v2(const VerifyBatch& batch, const float* workspace, std::uint32_t kept_packed,
     int heads, int keys, int layers, std::size_t layer_floats, std::size_t workspace_floats,
     void* stream, const Config& cfg);
@@ -252,10 +316,17 @@ void leap_q4_ple_keep(const PleVerifyPlan& plan, const float* ple_ws, std::uint3
 // compact encode at the boundary. The FP32 primitive uses caller-owned
 // workspace and is capture-safe; the compact wrapper uses one shared buffer.
 std::size_t leap_gdn_prefill_workspace_bytes(int heads);
+std::size_t leap_gdn_prefill_state_workspace_bytes(int heads);
+void* leap_gdn_alloc_prefill_workspace(int heads);
+void leap_gdn_free_prefill_workspace(void* ptr) noexcept;
 void leap_gdn_prefill_fp32(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                            float* state, const float* z, const float* o_norm, float* out,
                           int heads, int keys, int rows, float eps, void* stream, void* workspace,
                           bool output_sigmoid);
+void leap_gdn_prefill_with_workspace(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                                     float* compact, const float* z, const float* o_norm, float* out,
+                                     int heads, int keys, int rows, float eps, void* stream, const Config& cfg,
+                                     void* state_and_workspace, std::size_t bytes);
 void leap_gdn_prefill(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                      float* compact, const float* z, const float* o_norm, float* out,
                      int heads, int keys, int rows, float eps, void* stream, const Config& cfg);

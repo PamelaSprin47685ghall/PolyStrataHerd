@@ -64,30 +64,57 @@ __global__ void resident_scores(const float* query, const unsigned char* keys, f
     const int64_t base_pos = at ? *at : pos;
     const int64_t end = visible_keys(base_pos, whole ? int64_t(total) : int64_t(first) + row + 1,
                                      at ? max_keys : key_launch);
-    if (key >= key_launch || key >= end) return;
-    const int kh = head / (heads / kv_heads);
-    const int64_t width = int64_t(kv_heads) * 256;
-    const unsigned char* kr = keys + int64_t(key) * (width + width / 16);
-    const int8_t* codes = reinterpret_cast<const int8_t*>(kr) + int64_t(kh) * 256;
-    const __half* scales = reinterpret_cast<const __half*>(kr + width) + int64_t(kh) * 8;
-    const float* q = query + (int64_t(first + row) * heads + head) * 256;
+    const bool valid = key < key_launch && key < end;
+#if !defined(__MUSA_BUILD__)
+    if (!valid) return;
+#endif
     float v = 0.0f;
-    for (int step = 0; step < 2; ++step) {
-        const int j = step * 128 + lane * 4;
-        const float d = __half2float(scales[j / 32]);
-        for (int i = 0; i < 4; ++i) {
-            const float x = float(codes[j + i]) * d;
-            v += q[j + i] * x;
+    if (valid) {
+        const int kh = head / (heads / kv_heads);
+        const int64_t width = int64_t(kv_heads) * 256;
+        const unsigned char* kr = keys + int64_t(key) * (width + width / 16);
+        const int8_t* codes = reinterpret_cast<const int8_t*>(kr) + int64_t(kh) * 256;
+        const __half* scales = reinterpret_cast<const __half*>(kr + width) + int64_t(kh) * 8;
+        const float* q = query + (int64_t(first + row) * heads + head) * 256;
+        for (int step = 0; step < 2; ++step) {
+            const int j = step * 128 + lane * 4;
+            const float d = __half2float(scales[j / 32]);
+            for (int i = 0; i < 4; ++i) {
+                const float x = float(codes[j + i]) * d;
+                v += q[j + i] * x;
+            }
         }
     }
+#if defined(__MUSA_BUILD__)
+    __shared__ float s_v[256];
+    const int tid = int(threadIdx.x);
+    const int base = tid - lane;
+    s_v[tid] = v;
+    __syncthreads();
+    if (lane < 8) {
+        s_v[base + lane] = (s_v[base + lane] + s_v[base + lane + 8]) +
+                           (s_v[base + lane + 16] + s_v[base + lane + 24]);
+    }
+    __syncthreads();
+    if (!lane && valid) {
+        const float* p = s_v + base;
+        const float sum8 = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+        score[(int64_t(row) * heads + head) * stride + key] = sum8 * scale;
+    }
+#else
     for (int off = 16; off; off >>= 1) v += __shfl_xor(v, off, 32);
     if (!lane) score[(int64_t(row) * heads + head) * stride + key] = v * scale;
+#endif
 }
 
 __global__ void resident_softmax(float* score, int heads, int64_t pos,
                                  bool whole, const long long* at, int max_keys,
                                  int stride, int first, int total) {
+#if defined(__MUSA_BUILD__)
+    __shared__ float s_buf[257];
+#else
     __shared__ float part[8];
+#endif
     const int tid = threadIdx.x, head = blockIdx.x, row = blockIdx.y;
     const int64_t p = at ? *at : pos;
     const int64_t n = visible_keys(p, whole ? int64_t(total) : int64_t(first) + row + 1,
@@ -95,6 +122,47 @@ __global__ void resident_softmax(float* score, int heads, int64_t pos,
     float* weights = score + (int64_t(row) * heads + head) * stride;
     float mx = -INFINITY;
     for (int64_t j = tid; j < n; j += 256) mx = fmaxf(mx, weights[j]);
+#if defined(__MUSA_BUILD__)
+    s_buf[tid] = mx;
+    __syncthreads();
+    if (tid < 16) {
+        float m = s_buf[tid];
+#pragma unroll
+        for (int k = 1; k < 16; ++k) m = fmaxf(m, s_buf[tid + (k << 4)]);
+        s_buf[tid] = m;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float m = s_buf[0];
+#pragma unroll
+        for (int k = 1; k < 16; ++k) m = fmaxf(m, s_buf[k]);
+        s_buf[256] = m;
+    }
+    __syncthreads();
+    mx = s_buf[256];
+    float sum = 0.0f;
+    for (int64_t j = tid; j < n; j += 256) {
+        weights[j] = mx == -INFINITY ? 0.0f : expf(weights[j] - mx);
+        sum += weights[j];
+    }
+    s_buf[tid] = sum;
+    __syncthreads();
+    if (tid < 16) {
+        float s0 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) s0 += s_buf[tid + (k << 4)];
+        s_buf[tid] = s0;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float s0 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) s0 += s_buf[k];
+        s_buf[256] = s0;
+    }
+    __syncthreads();
+    sum = s_buf[256];
+#else
     for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 32));
     if ((tid & 31) == 0) part[tid / 32] = mx;
     __syncthreads();
@@ -112,6 +180,7 @@ __global__ void resident_softmax(float* score, int heads, int64_t pos,
     sum = 0.0f;
     for (int k = 0; k < 8; ++k) sum += part[k];
     __syncthreads();
+#endif
     const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
     for (int64_t j = tid; j < n; j += 256) weights[j] *= inv;
 }
@@ -237,6 +306,37 @@ __global__ void resident_fused_split(const float* query, const unsigned char* ke
             const __half* scales = reinterpret_cast<const __half*>(kr + width) + int64_t(kh) * 8;
             for (int t = 0; t < 8; ++t) sreg[t] = __half2float(scales[t]);
         }
+#if defined(__MUSA_BUILD__)
+        // Wave 15: zero-shfl SMEM reduction reusing the already-consumed 8 KiB stage[8][256]
+        // (0 extra SMEM, 1 batched 5-step tree for all hpb<=8 heads x 8 keys, cuts >100k shfl/tok).
+        __syncthreads();
+        const int rbase = warp << 5;
+        for (int h = 0; h < hpb; ++h) {
+            float dot = 0.0f;
+            if (live) {
+                const float* q = query + (int64_t(first + row) * heads + head0 + h) * 256;
+#pragma unroll
+                for (int t = 0; t < 8; ++t)
+                    dot += (q[lane + t * 32] * kreg[t]) * sreg[t];
+            }
+            stage[h][tid] = dot;
+        }
+        __syncthreads();
+        if (lane < 8) {
+            for (int h = 0; h < hpb; ++h) {
+                stage[h][rbase + lane] = (stage[h][rbase + lane] + stage[h][rbase + lane + 8]) +
+                                         (stage[h][rbase + lane + 16] + stage[h][rbase + lane + 24]);
+            }
+        }
+        __syncthreads();
+        if (lane == 0) {
+            for (int h = 0; h < hpb; ++h) {
+                const float* p = stage[h] + rbase;
+                const float sum8 = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+                scores[warp][h] = live ? sum8 * scale : -INFINITY;
+            }
+        }
+#else
         for (int h = 0; h < hpb; ++h) {
             float dot = 0.0f;
             if (live) {
@@ -247,6 +347,7 @@ __global__ void resident_fused_split(const float* query, const unsigned char* ke
             }
             if (lane == 0) scores[warp][h] = live ? dot * scale : -INFINITY;
         }
+#endif
         __syncthreads();
         // One thread per query head keeps each head's softmax recurrence in
         // its original order; heads never share a reduction.

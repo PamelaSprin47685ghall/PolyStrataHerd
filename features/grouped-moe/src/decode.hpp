@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <strata/kernels/native_mmvq.hpp>
 #include <strata/poly/kernels.hpp>
 
@@ -17,7 +18,8 @@ void shared_swiglu_q8(const float* gate, const float* up, void* q, int width, in
 void routed_swiglu_q8(const float* gate_up, float* activation, void* q, int width, int count,
                       float limit, const strata::poly::ExpertScales& scales, void* stream);
 void shared_gate_up_q8(const void* gate, const void* up, const void* xq, void* q, int rows,
-                       float limit, void* stream, const float* gate_weights, const float* x, float* sigmoid_gate);
+                       float limit, void* stream, const void* gate_weights,
+                       const float* x, float* sigmoid_gate, bool gate_bf16 = false);
 bool routed_gate_up_supported(int type, int k, int width, int count);
 bool mixed_gate_up_supported(int gate, int up, int k, int width, int count);
 void mixed_gate_up_q8(int gate, int up, const strata::kernels::MmvqIds& ids, int count, int width, size_t up_offset,

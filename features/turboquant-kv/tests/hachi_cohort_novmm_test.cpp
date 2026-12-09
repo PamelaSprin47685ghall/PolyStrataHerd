@@ -366,9 +366,9 @@ const CohortCase kCohortMatrix[] = {
     // 3. Full-retention cohort with rankK=48, no external scratch/streams (allocates internal work)
     {"saw4_4096_rk48_fulleb_internal", herd::turbo3::KvCodec::kSaw4K4V, 4096, 48, 96,
      RopeMode::Split64, ObsMode::Energy, RouteMode::FixedFullEb, ResMode::InternalNull, true, true},
-    // 4. Below 4096 threshold: seal_cohort must succeed & match solo seal_layer, plan_decode_slots must decline
-    {"saw4_512_below_grouped_limit", herd::turbo3::KvCodec::kSaw4K4V, 512, 80, 96,
-     RopeMode::Split64, ObsMode::PromptEnd, RouteMode::FixedAdaptive, ResMode::ExternalScratchProj, false, false},
+    // 4. Short sealed context (512 >= 128): seal_cohort AND plan_decode_slots must succeed with exact parity
+    {"saw4_512_short_grouped_eligible", herd::turbo3::KvCodec::kSaw4K4V, 512, 80, 96,
+     RopeMode::Split64, ObsMode::PromptEnd, RouteMode::FixedAdaptive, ResMode::ExternalScratchProj, true, false},
     // 5. Turbo4K3V cohort with AutoRoute + Energy fallback + Mixed RoPE
     {"turbo4_4096_autoroute_mixed_rope", herd::turbo3::KvCodec::kTurbo4K3V, 4096, 64, 96,
      RopeMode::Mixed, ObsMode::Energy, RouteMode::AutoAdaptive, ResMode::ExternalScratchProj, false, false},
@@ -868,7 +868,7 @@ void test_mixed_empty_and_multidraft_slots(hipStream_t stream) {
             require(herd::hachi::decode_layer(
                         *dslots[s].seal, r.q + size_t(t) * kHeads * kDim, r.k_codes, r.k_scales,
                         r.v_blocks, r.v_scales, dout_solo.p + size_t(s * 3 + t) * kHeads * kDim,
-                        kDim, kHeads, kKvHeads, 0, 1, false, kScale, r.at, r.room(t),
+                        kDim, kHeads, kKvHeads, kSealEnd + t, 1, false, kScale, nullptr, r.room(t),
                         herd::turbo3::KvCodec::kSaw4K4V, stream, rope),
                     "solo decode baseline for mixed multidraft");
         }
@@ -886,6 +886,83 @@ void test_mixed_empty_and_multidraft_slots(hipStream_t stream) {
     std::puts("PASS: mixed empty and multidraft SkinnyCohort decode_slots_device");
 }
 
+// Verify plan_decode_slots + decode_slots_device accept short/medium sealed contexts
+// (< 4096 keys, e.g. 1279 keys under explicit HERD_HACHI_MIN_KEYS=128) so parameterized
+// batch graphs never fall back to legacy capture or per-slot solo decode loops.
+void test_short_seal_1279_plan_decode_slots(hipStream_t stream) {
+    constexpr int kSealEnd = 1279;
+    constexpr int kCap = kSealEnd + 16;
+    const auto cfg = make_cfg({"short_seal_1279", herd::turbo3::KvCodec::kSaw4K4V, kSealEnd, 64, 96,
+                               RopeMode::Split64, ObsMode::PromptEnd, RouteMode::AutoAdaptive,
+                               ResMode::ExternalScratchProj, true, false});
+    const auto rope = rope_for_layer(RopeMode::Split64, 0);
+    const auto q_host = make_queries(0x8821u, 6);
+    DevBuf<float> dq(q_host.size());
+    upload(dq.p, q_host.data(), q_host.size() * sizeof(float), stream);
+    rotate_q_for_codec(dq.p, 6, herd::turbo3::KvCodec::kSaw4K4V, stream);
+
+    std::array<std::unique_ptr<PlainKv>, 2> kvs;
+    std::array<herd::hachi::LayerState, 2> st;
+    std::array<herd::hachi::SealInput, 2> in{};
+    std::array<herd::hachi::SealSlot, 2> seal_slots{};
+    for (int s = 0; s < 2; ++s) {
+        kvs[s] = std::make_unique<PlainKv>(herd::turbo3::KvCodec::kSaw4K4V, kCap);
+        kvs[s]->fill(kSealEnd + 6, 0x4400u + unsigned(s * 23), stream);
+        in[s] = {&st[s], kvs[s]->k_codes.p, kvs[s]->k_scales.p, kvs[s]->v_blocks.p, kvs[s]->v_scales.p,
+                 rope, dq.p + size_t(s * 3) * kHeads * kDim, 3, kSealEnd - 3};
+        seal_slots[s] = {&in[s], 1, kSealEnd};
+    }
+    DevBuf<float> scratch(size_t(16) << 20);
+    herd::hachi::SealProjectionStreams proj;
+    proj.reserve(4);
+    herd::hachi::seal_cohort(seal_slots.data(), seal_slots.size(), kDim, kKvHeads,
+                             herd::turbo3::KvCodec::kSaw4K4V, cfg, stream, kHeads, kScale,
+                             nullptr, nullptr, scratch.p, size_t(16) << 20, &proj, /*use_vmm=*/false);
+    hip_check(hipStreamSynchronize(stream), "short seal 1279 sync");
+    require(in[0].succeeded && in[1].succeeded, "short seal 1279 failed");
+
+    const long long host_at[2]{kSealEnd, kSealEnd};
+    DevBuf<long long> dat(2);
+    upload(dat.p, host_at, sizeof(host_at), stream);
+    DevBuf<float> dout_cohort(4 * kHeads * kDim), dout_solo(4 * kHeads * kDim);
+    std::array<herd::hachi::DecodeSlot, 2> dslots{};
+    dslots[0] = {&st[0], kvs[0]->describe(dq.p, dout_cohort.p, dat.p, 2, kSealEnd + 2)};
+    dslots[1] = {&st[1], kvs[1]->describe(dq.p + 2 * kHeads * kDim, dout_cohort.p + 2 * kHeads * kDim, dat.p + 1, 2, kSealEnd + 2)};
+
+    herd::hachi::SkinnyCohort cohort{};
+    herd::hachi::SkinnyLaunch launch{};
+    int compact_queries = 0;
+    require(herd::hachi::plan_decode_slots(dslots.data(), 2, scratch.p, size_t(16) << 20, stream,
+                                           cohort, launch, compact_queries),
+            "plan_decode_slots must accept short sealed context (1279 keys)");
+    require(compact_queries == 4, "short seal compact_queries must equal 4");
+    DevBuf<herd::hachi::SkinnyCohort> dcohort(1);
+    upload(dcohort.p, &cohort, sizeof(cohort), stream);
+    herd::hachi::decode_slots_device(dcohort.p, 4, launch, kScale, stream);
+    for (int s = 0; s < 2; ++s) {
+        const auto& r = dslots[s].rows;
+        for (int t = 0; t < r.tokens; ++t) {
+            require(herd::hachi::decode_layer(
+                        *dslots[s].seal, r.q + size_t(t) * kHeads * kDim, r.k_codes, r.k_scales,
+                        r.v_blocks, r.v_scales, dout_solo.p + size_t(s * 2 + t) * kHeads * kDim,
+                        kDim, kHeads, kKvHeads, kSealEnd + t, 1, false, kScale, nullptr, r.room(t),
+                        herd::turbo3::KvCodec::kSaw4K4V, stream, rope),
+                    "solo decode baseline for short seal 1279");
+        }
+    }
+    hip_check(hipStreamSynchronize(stream), "short seal 1279 decode sync");
+    std::vector<float> got(4 * kHeads * kDim), want(4 * kHeads * kDim);
+    download(got.data(), dout_cohort.p, got.size() * sizeof(float), stream);
+    download(want.data(), dout_solo.p, want.size() * sizeof(float), stream);
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < got.size(); ++i) {
+        require(std::isfinite(got[i]), "finite short seal 1279 decode");
+        max_diff = std::max(max_diff, std::fabs(got[i] - want[i]));
+    }
+    require(max_diff < 2e-4f, "short seal 1279 decode_slots_device diverged from decode_layer");
+    std::puts("PASS: short seal (1279 keys) plan_decode_slots + decode_slots_device");
+}
+
 }  // namespace
 
 int main() {
@@ -897,6 +974,7 @@ int main() {
     test_partial_fault_isolation(stream);
     test_reseal_pointer_stability_and_growth(stream);
     test_mixed_empty_and_multidraft_slots(stream);
+    test_short_seal_1279_plan_decode_slots(stream);
     for (const auto& tc : kCohortMatrix) run_combinatorial_case(tc, stream, other_stream);
 
     hip_check(hipStreamDestroy(other_stream), "destroy other_stream");

@@ -3,13 +3,20 @@
 #if defined(__CUDACC__)
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(__MUSA_BUILD__)
 #include <cuda/atomic>
+#endif
 #include "cuda_compat.hpp"
+#if !defined(__MUSA_BUILD__)
 #define STRATA_Q81_FASTMATH_DIV 1
+#endif
 #include <strata/kernels/q8_1_finite.hpp>
+// CUDA and MUSA (32-lane subwarp shuffle semantics on mp_21) both reduce at width 32.
+#define LEAP_WARP_SIZE 32
 #else
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#define LEAP_WARP_SIZE (warpSize)
 #endif
 
 #include <pthread.h>
@@ -83,18 +90,41 @@ __device__ __forceinline__ float dev_output_gate(float x, bool sigmoid_gate) {
 }
 
 __device__ __forceinline__ float block_sum_128(float v, float* part) {
-    const int lane = threadIdx.x & (warpSize - 1);
-    const int warp = threadIdx.x / warpSize;
-    const int nwarps = kHeadDim / warpSize;
-    for (int off = warpSize >> 1; off > 0; off >>= 1) {
-        v += __shfl_xor(v, off, warpSize);
+#if defined(__MUSA_BUILD__)
+    (void) part;
+    // Wave 18: 8-way/16-way folded SMEM sum with dedicated broadcast slot 128
+    // (cuts 8 -> 3 barriers per call and stays race-free across consecutive calls).
+    __shared__ float s_sum[kHeadDim + 1];
+    const int tid = int(threadIdx.x);
+    s_sum[tid] = v;
+    __syncthreads();
+    if (tid < 16) {
+        s_sum[tid] = ((s_sum[tid] + s_sum[tid + 16]) + (s_sum[tid + 32] + s_sum[tid + 48])) +
+                     ((s_sum[tid + 64] + s_sum[tid + 80]) + (s_sum[tid + 96] + s_sum[tid + 112]));
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float s0 = ((s_sum[0] + s_sum[1]) + (s_sum[2] + s_sum[3])) +
+                         ((s_sum[4] + s_sum[5]) + (s_sum[6] + s_sum[7]));
+        const float s1 = ((s_sum[8] + s_sum[9]) + (s_sum[10] + s_sum[11])) +
+                         ((s_sum[12] + s_sum[13]) + (s_sum[14] + s_sum[15]));
+        s_sum[kHeadDim] = s0 + s1;
+    }
+    __syncthreads();
+    return s_sum[kHeadDim];
+#else
+    const int lane = threadIdx.x & (LEAP_WARP_SIZE - 1);
+    const int warp = threadIdx.x / LEAP_WARP_SIZE;
+    const int nwarps = kHeadDim / LEAP_WARP_SIZE;
+    for (int off = LEAP_WARP_SIZE >> 1; off > 0; off >>= 1) {
+        v += __shfl_xor(v, off, LEAP_WARP_SIZE);
     }
     if (lane == 0) part[warp] = v;
     __syncthreads();
     if (warp == 0) {
         float t = (lane < nwarps) ? part[lane] : 0.0f;
-        for (int off = warpSize >> 1; off > 0; off >>= 1) {
-            t += __shfl_xor(t, off, warpSize);
+        for (int off = LEAP_WARP_SIZE >> 1; off > 0; off >>= 1) {
+            t += __shfl_xor(t, off, LEAP_WARP_SIZE);
         }
         if (lane == 0) part[0] = t;
     }
@@ -102,6 +132,7 @@ __device__ __forceinline__ float block_sum_128(float v, float* part) {
     const float ans = part[0];
     __syncthreads();
     return ans;
+#endif
 }
 
 // Mirrors upstream kernels.cu:2910 snap_of verbatim.
@@ -116,6 +147,15 @@ __device__ __forceinline__ void leap_gdn_gate(float* alpha, float* beta, const f
     const float g = alpha[at] + dt[h];
     alpha[at] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
     beta[at] = dev_sigmoid(beta[at]);
+}
+
+__device__ __forceinline__ void leap_gdn_gate_from(float* alpha_out, float* beta_out,
+                                                   const float* alpha_in, const float* beta_in,
+                                                   const float* dt, const float* a,
+                                                   int h, std::size_t dst_at, std::size_t src_at) {
+    const float g = alpha_in[src_at] + dt[h];
+    alpha_out[dst_at] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
+    beta_out[dst_at] = dev_sigmoid(beta_in[src_at]);
 }
 
 // Keep upstream's normalization order. Verify also prepares its gates in
@@ -194,6 +234,56 @@ __device__ __forceinline__ void leap_q8_put(LeapQ8Block* __restrict__ blocks, in
     }
 }
 
+#if defined(__MUSA_BUILD__)
+// Wave 18: 4-way/8-way folded zero-shfl 128-thread SMEM Q8_1 quantizer (3 barriers, was 6).
+__device__ __forceinline__ void leap_q8_put_128_musa(LeapQ8Block* __restrict__ blocks, int elem, float xi) {
+    __shared__ float s_abs[kHeadDim];
+    __shared__ float s_val[kHeadDim];
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int rbase = tid - lane;
+    s_abs[tid] = fabsf(xi);
+    s_val[tid] = xi;
+    __syncthreads();
+    if (lane < 8) {
+        s_abs[rbase + lane] = fmaxf(fmaxf(s_abs[rbase + lane], s_abs[rbase + lane + 8]),
+                                    fmaxf(s_abs[rbase + lane + 16], s_abs[rbase + lane + 24]));
+        s_val[rbase + lane] = (s_val[rbase + lane] + s_val[rbase + lane + 8]) +
+                              (s_val[rbase + lane + 16] + s_val[rbase + lane + 24]);
+    }
+    __syncthreads();
+    if (lane == 0) {
+        const float* a = s_abs + rbase;
+        const float* v = s_val + rbase;
+        s_abs[rbase] = fmaxf(fmaxf(fmaxf(a[0], a[1]), fmaxf(a[2], a[3])),
+                             fmaxf(fmaxf(a[4], a[5]), fmaxf(a[6], a[7])));
+        s_val[rbase] = ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));
+    }
+    __syncthreads();
+    const float amax = s_abs[rbase];
+    const float sum = s_val[rbase];
+    const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+    const std::int8_t q = strata::kernels::q8_1_quant(xi, d, amax);
+    const float fs = strata::kernels::q8_1_finite(sum);
+    const int b = elem >> 5;
+    blocks[b].qs[elem & 31] = q;
+    if ((elem & 31) == 0) {
+        blocks[b].d = static_cast<std::uint16_t>(__half_as_ushort(__float2half(d)));
+        blocks[b].s = static_cast<std::uint16_t>(__half_as_ushort(__float2half(fs)));
+    }
+}
+#endif
+
+__device__ __forceinline__ void poison_q8_elem(LeapQ8Block* __restrict__ head_blocks, int elem) {
+    if (!head_blocks) return;
+    const int b = elem >> 5;
+    head_blocks[b].qs[elem & 31] = 0;
+    if ((elem & 31) == 0) {
+        head_blocks[b].d = 0x7e00u;
+        head_blocks[b].s = 0x7e00u;
+    }
+}
+
 __global__ void leap_gdn_out_kernel(float* __restrict__ out, const float* __restrict__ z,
                                     const float* __restrict__ o_norm, float norm_eps, bool output_sigmoid,
                                     void* __restrict__ out_q8 = nullptr) {
@@ -204,7 +294,11 @@ __global__ void leap_gdn_out_kernel(float* __restrict__ out, const float* __rest
     const float gate = z[at];
     const float val = o / sqrtf(os / float(kHeadDim) + norm_eps) * o_norm[threadIdx.x] * dev_output_gate(gate, output_sigmoid);
     out[at] = val;
+#if defined(__MUSA_BUILD__)
+    if (out_q8) leap_q8_put_128_musa(static_cast<LeapQ8Block*>(out_q8) + std::size_t(blockIdx.x) * (kHeadDim / 32), threadIdx.x, val);
+#else
     if (out_q8) leap_q8_put(static_cast<LeapQ8Block*>(out_q8) + std::size_t(blockIdx.x) * (kHeadDim / 32), threadIdx.x, val);
+#endif
 }
 
 // Eight adjacent lanes own one value row. Each lane holds sixteen keys in
@@ -327,17 +421,17 @@ __device__ __forceinline__ void commit_window(PackedHead* ph, float (&c)[kTileKe
 #pragma unroll
             for (int i = 0; i < kTileKeys; ++i) {
                 float v = isfinite(c[i]) ? dot * (c[i] * inv) : 0.0f;
-                for (int off = lanes; off < warpSize; off *= 2)
-                    v += __shfl_xor(v, off, warpSize);
-                if ((tid & (warpSize - 1)) < lanes)
-                    t.partial[tid / (warpSize * 4)][partial_column(i0 + i)][(tid / warpSize) % 4] = v;
+                for (int off = lanes; off < LEAP_WARP_SIZE; off *= 2)
+                    v += __shfl_xor(v, off, LEAP_WARP_SIZE);
+                if ((tid & (LEAP_WARP_SIZE - 1)) < lanes)
+                    t.partial[tid / (LEAP_WARP_SIZE * 4)][partial_column(i0 + i)][(tid / LEAP_WARP_SIZE) % 4] = v;
             }
             __syncthreads();
             if (tid < kHeadDim) {
                 // Keep the original f32 summation order for the codec.
                 const int column = partial_column(tid);
                 float sum = 0.0f;
-                for (int wave = 0; wave < kStateThreads / (warpSize * 4); ++wave) {
+                for (int wave = 0; wave < kStateThreads / (LEAP_WARP_SIZE * 4); ++wave) {
                     float4 p;
                     __builtin_memcpy(&p, t.partial[wave][column], sizeof(p));
                     sum += p.x;
@@ -351,13 +445,13 @@ __device__ __forceinline__ void commit_window(PackedHead* ph, float (&c)[kTileKe
         }
         if (tid < kHeadDim) {
             float v = t.vec[tid] * t.vec[tid];
-            for (int off = warpSize / 2; off; off /= 2) v += __shfl_xor(v, off, warpSize);
-            if (tid % warpSize == 0) t.norms[tid / warpSize] = v;
+            for (int off = LEAP_WARP_SIZE / 2; off; off /= 2) v += __shfl_xor(v, off, LEAP_WARP_SIZE);
+            if (tid % LEAP_WARP_SIZE == 0) t.norms[tid / LEAP_WARP_SIZE] = v;
         }
         __syncthreads();
         if (tid < kHeadDim) {
             float sum = 0.0f;
-            for (int i = 0; i < kHeadDim / warpSize; ++i) sum += t.norms[i];
+            for (int i = 0; i < kHeadDim / LEAP_WARP_SIZE; ++i) sum += t.norms[i];
             t.vec[tid] *= sum > 1e-24f && isfinite(sum) ? rsqrtf(sum) : 0.0f;
         }
         __syncthreads();
@@ -380,7 +474,10 @@ __device__ __forceinline__ void commit_window(PackedHead* ph, float (&c)[kTileKe
 
     // Reduce each slice independently so prefill and journal commits use the
     // same scale geometry. Non-finite elements only poison their own groups.
-    __shared__ float smooth[kDecodeSlices][kHeadDim], inv_smooth[kDecodeSlices][kHeadDim];
+    // Reuse t.partial storage after reduction to save 4 KiB SMEM (fits 28 KiB mp_21).
+    static_assert(sizeof(t.partial) >= 2 * sizeof(float) * kDecodeSlices * kHeadDim);
+    auto* smooth = reinterpret_cast<float (*)[kHeadDim]>(&t.partial[0][0][0]);
+    auto* inv_smooth = reinterpret_cast<float (*)[kHeadDim]>(&t.partial[1][0][0]);
     const int slice = j / kDecodeRows;
 #pragma unroll
     for (int i = 0; i < kTileKeys; ++i) {
@@ -390,6 +487,7 @@ __device__ __forceinline__ void commit_window(PackedHead* ph, float (&c)[kTileKe
         if (tid % 32 < kRowLanes) t.partial[tid / 128][i0 + i][(tid / 32) % 4] = a;
     }
     __syncthreads();
+    float smooth_val = 0.0f, inv_smooth_val = 0.0f;
     if (tid < kDecodeSlices * kHeadDim) {
         const int s = tid / kHeadDim, i = tid % kHeadDim;
         float sum = 0.0f;
@@ -397,8 +495,14 @@ __device__ __forceinline__ void commit_window(PackedHead* ph, float (&c)[kTileKe
         for (int w = 0; w < 8; ++w) sum += t.partial[2 * s + w / 4][i][w % 4];
         const auto bits = dev_bits_half(sqrtf(sum / kDecodeRows + 1e-12f));
         ph->smooth[s][i] = bits;
-        smooth[s][i] = dev_half_bits(bits);
-        inv_smooth[s][i] = 1.0f / smooth[s][i];
+        smooth_val = dev_half_bits(bits);
+        inv_smooth_val = 1.0f / smooth_val;
+    }
+    __syncthreads();
+    if (tid < kDecodeSlices * kHeadDim) {
+        const int s = tid / kHeadDim, i = tid % kHeadDim;
+        smooth[s][i] = smooth_val;
+        inv_smooth[s][i] = inv_smooth_val;
     }
     __syncthreads();
 
@@ -590,7 +694,9 @@ __device__ __forceinline__ void leap_commit_recent(PackedHead* ph, float (&c)[kT
 #pragma unroll
         for (int i = 0; i < kTileKeys; ++i) c[i] = fmaf(-u, tile.v[r][i0 + i], c[i]);
     }
-    __shared__ float inv[kDecodeSlices][kHeadDim], smooth[4][kHeadDim];
+    static_assert(sizeof(tile.partial) >= 2 * sizeof(float) * kDecodeSlices * kHeadDim);
+    auto* smooth = reinterpret_cast<float (*)[kHeadDim]>(&tile.partial[0][0][0]);
+    auto* inv = reinterpret_cast<float (*)[kHeadDim]>(&tile.partial[1][0][0]);
 #pragma unroll
     for (int i = 0; i < kTileKeys; ++i) {
         float a = isfinite(c[i]) ? fabsf(c[i]) : 0.0f;
@@ -599,6 +705,7 @@ __device__ __forceinline__ void leap_commit_recent(PackedHead* ph, float (&c)[kT
         if (tid % 32 < kRowLanes) tile.partial[tid / 128][i0 + i][(tid / 32) % 4] = a;
     }
     __syncthreads();
+    float smooth_val = 0.0f, inv_val = 0.0f;
     if (tid < kDecodeSlices * kHeadDim) {
         const int s = tid / kHeadDim, i = tid % kHeadDim;
         float sum = 0.0f;
@@ -606,8 +713,14 @@ __device__ __forceinline__ void leap_commit_recent(PackedHead* ph, float (&c)[kT
         for (int w = 0; w < 8; ++w) sum += tile.partial[2 * s + w / 4][i][w % 4];
         const auto bits = dev_bits_half(sqrtf(sum / rows + 1e-12f));
         ph->smooth[s][i] = bits;
-        smooth[s][i] = dev_half_bits(bits);
-        inv[s][i] = 1.0f / smooth[s][i];
+        smooth_val = dev_half_bits(bits);
+        inv_val = 1.0f / smooth_val;
+    }
+    __syncthreads();
+    if (tid < kDecodeSlices * kHeadDim) {
+        const int s = tid / kHeadDim, i = tid % kHeadDim;
+        smooth[s][i] = smooth_val;
+        inv[s][i] = inv_val;
     }
     __syncthreads();
     if (resume) leap_quantize_slice<true>(ph, c, inv[slice], smooth[slice], j, i0);
@@ -692,7 +805,8 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
                                          const float* z = nullptr, const float* o_norm = nullptr,
                                          float eps = 0.0f, VerifyHead* draft = nullptr,
                                          bool output_sigmoid = false,
-                                         LeapQ8Block* __restrict__ out_q8 = nullptr) {
+                                         LeapQ8Block* __restrict__ out_q8 = nullptr,
+                                         std::size_t z_stride = 0) {
     __shared__ float output_tile[Batched ? kHeadDim + 4 : 1];
     constexpr int lanes = kRowLanes, tile_keys = kTileKeys;
     const int tid = threadIdx.x;
@@ -714,8 +828,11 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
         invalid = header.j_count >= kMaxWindow || header.rank > kMaxRank;
     }
     if (invalid) {
-        if (g == 0) for (int row = 0; row < rows; ++row)
-            out[std::size_t(row) * inner + h * kHeadDim + j] = __int_as_float(0x7fc00000);
+        if (g == 0) for (int row = 0; row < rows; ++row) {
+            const std::size_t at = std::size_t(row) * inner + std::size_t(h) * kHeadDim;
+            out[at + j] = __int_as_float(0x7fc00000);
+            if (out_q8) poison_q8_elem(out_q8 + at / 32, j);
+        }
         return;
     }
 
@@ -762,8 +879,9 @@ __device__ __forceinline__ void leap_gdn_state_head_body(const float* __restrict
         o = tile_sum<lanes>(o);
 
         const std::size_t at = std::size_t(row) * inner + h * kHeadDim;
+        const std::size_t z_at = std::size_t(row) * (z_stride ? z_stride : inner) + h * kHeadDim;
         if constexpr (Batched)
-            leap_gdn_finish_output(o, out + at, z + at, o_norm, eps, output_tile, output_sigmoid,
+            leap_gdn_finish_output(o, out + at, z + z_at, o_norm, eps, output_tile, output_sigmoid,
                 out_q8 ? out_q8 + at / 32 : nullptr);
         else if (g == 0) out[at + j] = o;
         if constexpr (Verify) {
@@ -842,7 +960,8 @@ __device__ __forceinline__ void leap_skinny_slice(
     Journal* journal = nullptr, const SliceResidual* cached = nullptr) {
     __shared__ float factor_k[kMaxRank + kMaxWindow - 1], factor_q[kMaxRank + kMaxWindow - 1];
     __shared__ float decay_suffix[kMaxWindow];
-    __shared__ alignas(16) float sq_key[kHeadDim], sk_key[kHeadDim];
+    alignas(16) __shared__ float sq_key[kHeadDim];
+    alignas(16) __shared__ float sk_key[kHeadDim];
     __shared__ float kq_sum;
     const int g = threadIdx.x % kRowLanes, i0 = g * kTileKeys;
     const int j = (blockIdx.x % kDecodeSlices) * (kDecodeThreads / kRowLanes) + threadIdx.x / kRowLanes;
@@ -866,6 +985,21 @@ __device__ __forceinline__ void leap_skinny_slice(
     }
     const int r = threadIdx.x / kRowLanes;
     const int m = header.j_count, rank = header.rank;
+#if defined(__MUSA_BUILD__)
+    // Zero extra SMEM, zero extra barrier: single-thread suffix product avoids 4x __shfl_down.
+    if (threadIdx.x == 0) {
+        float acc_d = 1.0f;
+        decay_suffix[m] = 1.0f;
+        for (int i = m - 1; i >= 0; --i) {
+            float di;
+            if constexpr (Chain) di = journal->decay(ph, i);
+            else di = ph->decay[i];
+            if constexpr (Verify) if (anchor_key && i == m - 1) di = anchor_decay;
+            acc_d *= di;
+            decay_suffix[i] = acc_d;
+        }
+    }
+#else
     if (threadIdx.x < 32 && m != 0) {
         const int lane = threadIdx.x;
         float x = 1.0f;
@@ -881,6 +1015,7 @@ __device__ __forceinline__ void leap_skinny_slice(
         }
         if (lane <= m) decay_suffix[lane] = x;
     } else if (threadIdx.x == 0) decay_suffix[0] = 1.0f;
+#endif
     if (r < rank + m) {
         float sk = 0.0f, sq = 0.0f;
         if (r < rank) {
@@ -1030,9 +1165,12 @@ __device__ __forceinline__ void leap_finish_slice(
     const int tid = threadIdx.x, lane = tid % kRowLanes, i0 = lane * kTileKeys;
     const int slice = blockIdx.x % kDecodeSlices;
     constexpr int rows = kDecodeThreads / kRowLanes;
+    constexpr int subwarps = kDecodeThreads / 32;
     const int row = tid / kRowLanes, j = slice * rows + row;
     __shared__ float gain[kMaxRank];
-    __shared__ alignas(16) float partial[kDecodeThreads / (32 * 4)][kHeadDim][4];
+    // Process kGroupDim=4 key columns per lane at a time (1,152 B vs 4,096 B) to halve
+    // static SMEM on 28 KiB MP architectures while keeping deterministic subwarp sum order.
+    __shared__ float smooth_part[kGroupDim][kRowLanes][subwarps + 1];
     __shared__ float inv[kHeadDim];
     float c[kTileKeys];
     load_boundary(src, c, old_rank, 0, j);
@@ -1080,31 +1218,31 @@ __device__ __forceinline__ void leap_finish_slice(
         if (lane == 0) ph->comp_u[r][j] = u;
     }
     if (lane == 0) for (int r = recent; r < kMaxRank; ++r) ph->comp_u[r][j] = 0.0f;
+    static_assert(kTileKeys % kGroupDim == 0 && kGroupDim * kRowLanes == 32);
+    for (int g_batch = 0; g_batch < kTileKeys / kGroupDim; ++g_batch) {
 #pragma unroll
-    for (int i = 0; i < kTileKeys; ++i) {
-        float a = isfinite(c[i]) ? fabsf(c[i]) : 0.0f;
-        a += __shfl_xor(a, 8, 32);
-        a += __shfl_xor(a, 16, 32);
-        if (tid % 32 < kRowLanes)
-            partial[tid / 128][partial_column(i0 + i)][tid / 32 % 4] = a;
-    }
-    __syncthreads();
-    if (tid < kHeadDim) {
-        float sum = 0.0f;
-#pragma unroll
-        for (int w = 0; w < kDecodeThreads / (32 * 4); ++w) {
-            float4 p;
-            __builtin_memcpy(&p, partial[w][partial_column(tid)], sizeof(p));
-            sum += p.x;
-            sum += p.y;
-            sum += p.z;
-            sum += p.w;
+        for (int gi = 0; gi < kGroupDim; ++gi) {
+            const int i = g_batch * kGroupDim + gi;
+            float a = isfinite(c[i]) ? fabsf(c[i]) : 0.0f;
+            a += __shfl_xor(a, 8, 32);
+            a += __shfl_xor(a, 16, 32);
+            if (tid % 32 < kRowLanes)
+                smooth_part[gi][lane][tid / 32] = a;
         }
-        const auto bits = dev_bits_half(sqrtf(sum / rows + 1e-12f));
-        ph->smooth[slice][tid] = bits;
-        inv[tid] = 1.0f / dev_half_bits(bits);
+        __syncthreads();
+        if (tid < kGroupDim * kRowLanes) {
+            const int gi = tid / kRowLanes;
+            const int ln = tid % kRowLanes;
+            const int col = ln * kTileKeys + g_batch * kGroupDim + gi;
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < subwarps; ++w) sum += smooth_part[gi][ln][w];
+            const auto bits = dev_bits_half(sqrtf(sum / rows + 1e-12f));
+            ph->smooth[slice][col] = bits;
+            inv[col] = 1.0f / dev_half_bits(bits);
+        }
+        __syncthreads();
     }
-    __syncthreads();
     leap_quantize_slice<false>(ph, c, inv, nullptr, j, i0);
 }
 
@@ -1158,11 +1296,11 @@ __global__ void __launch_bounds__(Threads) leap_gdn_prepare_heads(
     }
 }
 
-__global__ void __launch_bounds__(kDecodeThreads) leap_gdn_skinny_kernel(
+__device__ __forceinline__ void leap_gdn_skinny_body(
     const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
     float* __restrict__ state, float* __restrict__ out, int k_heads, int window, int rank,
     const float* __restrict__ z, const float* __restrict__ o_norm, float eps, bool output_sigmoid,
-    void* __restrict__ out_q8 = nullptr) {
+    void* __restrict__ out_q8) {
     const int h = blockIdx.x / kDecodeSlices, tid = threadIdx.x;
     auto* ph = reinterpret_cast<PackedHead*>(state + std::size_t(h) * kPackedHeadFloats);
     const auto header = ph->hdr;
@@ -1170,8 +1308,14 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_gdn_skinny_kernel(
                        header.rank <= kMaxRank;
     if (!ready) {
         const int slice = blockIdx.x % kDecodeSlices;
-        if (tid < kHeadDim / kDecodeSlices)
-            out[h * kHeadDim + slice * (kHeadDim / kDecodeSlices) + tid] = __int_as_float(0x7fc00000);
+        constexpr int slice_elems = kHeadDim / kDecodeSlices;
+        if (tid < slice_elems) {
+            const int col = slice * slice_elems + tid;
+            out[h * kHeadDim + col] = __int_as_float(0x7fc00000);
+            if (out_q8) {
+                poison_q8_elem(static_cast<LeapQ8Block*>(out_q8) + std::size_t(h) * (kHeadDim / 32), col);
+            }
+        }
         return;
     }
     const bool boundary = header.j_count + 1 == static_cast<unsigned>(window);
@@ -1234,6 +1378,277 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_gdn_skinny_kernel(
     }
 }
 
+__global__ void __launch_bounds__(kDecodeThreads) leap_gdn_skinny_kernel(
+    const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
+    float* __restrict__ state, float* __restrict__ out, int k_heads, int window, int rank,
+    const float* __restrict__ z, const float* __restrict__ o_norm, float eps, bool output_sigmoid,
+    void* __restrict__ out_q8 = nullptr) {
+    leap_gdn_skinny_body(qkv, decay, share, state, out, k_heads, window, rank,
+                         z, o_norm, eps, output_sigmoid, out_q8);
+}
+
+__global__ void __launch_bounds__(kHeadDim) leap_gdn_prepare_seqs_heads(
+    const SeqBatch seqs, float* __restrict__ qkv, int k_heads, std::size_t row_n, float norm_eps,
+    float* __restrict__ alpha, float* __restrict__ beta, const float* __restrict__ dt,
+    const float* __restrict__ a, int heads, int rank) {
+    const int h = blockIdx.x, seq = blockIdx.y, tid = threadIdx.x;
+    if (seq >= seqs.n) return;
+    const std::size_t row = static_cast<std::size_t>(seqs.first[seq]);
+    if (h < k_heads) {
+        __shared__ float part[4];
+        float* x = qkv + row * row_n;
+        float* qp = x + std::size_t(h) * kHeadDim + tid;
+        float* kp = x + std::size_t(kHeadDim) * k_heads + std::size_t(h) * kHeadDim + tid;
+        const float q = *qp;
+        const float k = *kp;
+        const float qs = block_sum_128(q * q, part);
+        const float ks = block_sum_128(k * k, part);
+        *qp = q / sqrtf(qs + norm_eps) * (1.0f / sqrtf(float(kHeadDim)));
+        *kp = k / sqrtf(ks + norm_eps);
+    }
+    if (h >= heads) return;
+    if (tid == 0) leap_gdn_gate(alpha, beta, dt, a, h, row * heads + h);
+    auto* ph = reinterpret_cast<PackedHead*>(seqs.state[seq] + std::size_t(h) * kPackedHeadFloats);
+    if (ph->hdr.magic != kPackMagic && zero_slot(reinterpret_cast<const float*>(ph))) {
+        if (tid == 0) ph->hdr = {kPackMagic, 0, static_cast<unsigned>(rank)};
+        for (auto& sm : ph->smooth) sm[tid] = dev_bits_half(1.0f);
+        for (int i = tid; i < kHeadDim * kGroupsPerRow; i += kHeadDim)
+            ph->group_scale[i / kGroupsPerRow][i % kGroupsPerRow] = dev_bits_half(1.0f);
+    }
+}
+
+__global__ void __launch_bounds__(kDecodeThreads) leap_gdn_skinny_seqs_kernel(
+    const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
+    const SeqBatch seqs, float* __restrict__ out, int n_head, int k_heads, int window, int rank,
+    const float* __restrict__ z, const float* __restrict__ o_norm, float eps, bool output_sigmoid,
+    void* __restrict__ out_q8 = nullptr, std::size_t z_stride = 0) {
+    const int seq = blockIdx.y;
+    if (seq >= seqs.n) return;
+    const std::size_t row0 = static_cast<std::size_t>(seqs.first[seq]);
+    const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(n_head)) * std::size_t(kHeadDim);
+    const std::size_t d_inner = std::size_t(n_head) * std::size_t(kHeadDim);
+    const std::size_t zs = z_stride ? z_stride : d_inner;
+    auto* q8 = out_q8 ? static_cast<LeapQ8Block*>(out_q8) + (row0 * d_inner) / 32 : nullptr;
+    leap_gdn_skinny_body(
+        qkv + row0 * row_n, decay + row0 * n_head, share + row0 * n_head,
+        seqs.state[seq], out + row0 * d_inner, k_heads, window, rank,
+        z + row0 * zs, o_norm, eps, output_sigmoid, q8);
+}
+
+#if defined(__MUSA_BUILD__)
+// MUSA mp_21 two-phase skinny decode eliminates per-CTA double __threadfence() + atomic
+// arrival contention by relying on the implicit stream-ordered kernel boundary between
+// disjoint slice updates (Phase 1) and header/RMSNorm/Q8_1 completion (Phase 2).
+__device__ __forceinline__ void leap_gdn_skinny_slice_only_body(
+    const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
+    float* __restrict__ state, float* __restrict__ out, int k_heads, int window, int rank,
+    void* __restrict__ out_q8) {
+    const int h = blockIdx.x / kDecodeSlices, tid = threadIdx.x;
+    auto* ph = reinterpret_cast<PackedHead*>(state + std::size_t(h) * kPackedHeadFloats);
+    const auto header = ph->hdr;
+    const bool ready = header.magic == kPackMagic && header.j_count < static_cast<unsigned>(window) &&
+                       header.rank <= kMaxRank;
+    if (!ready) {
+        const int slice = blockIdx.x % kDecodeSlices;
+        constexpr int slice_elems = kHeadDim / kDecodeSlices;
+        if (tid < slice_elems) {
+            const int col = slice * slice_elems + tid;
+            out[h * kHeadDim + col] = __int_as_float(0x7fc00000);
+            if (out_q8) {
+                poison_q8_elem(static_cast<LeapQ8Block*>(out_q8) + std::size_t(h) * (kHeadDim / 32), col);
+            }
+        }
+        return;
+    }
+    const bool boundary = header.j_count + 1 == static_cast<unsigned>(window);
+    __shared__ float boundary_delta[kDecodeRows];
+    leap_skinny_slice(qkv, decay, share, ph, header, out, h, k_heads, window, boundary_delta);
+    if (boundary) {
+        __syncthreads();
+        const float* k = qkv + (k_heads + h % k_heads) * kHeadDim;
+        leap_finish_slice(ph, k, decay[h], header.j_count, rank, header.rank, boundary_delta);
+    }
+}
+
+__device__ __forceinline__ void leap_gdn_skinny_finish_only_body(
+    const float* __restrict__ qkv, const float* __restrict__ decay,
+    float* __restrict__ state, float* __restrict__ out, int k_heads, int window, int rank,
+    const float* __restrict__ z, const float* __restrict__ o_norm, float eps, bool output_sigmoid,
+    void* __restrict__ out_q8) {
+    const int h = blockIdx.x, tid = threadIdx.x;
+    auto* ph = reinterpret_cast<PackedHead*>(state + std::size_t(h) * kPackedHeadFloats);
+    const auto header = ph->hdr;
+    const bool ready = header.magic == kPackMagic && header.j_count < static_cast<unsigned>(window) &&
+                       header.rank <= kMaxRank;
+    if (!ready) return;  // Phase 1 already poisoned out & out_q8 without touching corrupt slot.
+    const bool boundary = header.j_count + 1 == static_cast<unsigned>(window);
+    if (boundary) {
+        const float* k = qkv + (k_heads + h % k_heads) * kHeadDim;
+        const int m = header.j_count;
+        const int recent = min(rank, m + 1);
+        for (int r = 0; r < recent; ++r) {
+            const int at = m - recent + 1 + r;
+            ph->comp_v[r][tid] = at == m ? k[tid] : dev_half_bits(ph->journal[at].k[tid]);
+        }
+        for (int r = recent; r < kMaxRank; ++r) ph->comp_v[r][tid] = 0.0f;
+        if (tid == 0) {
+            ph->hdr.j_count = 0;
+            ph->hdr.rank = recent;
+        }
+    } else if (tid == 0) {
+        ph->decay[header.j_count] = decay[h];
+        ph->hdr.j_count = header.j_count + 1;
+    }
+    __shared__ float parts[4];
+    const int at = h * kHeadDim + tid;
+    const float o = out[at];
+#if defined(__MUSA_BUILD__)
+    const float sum = block_sum_128(o * o, parts);
+    const float gate = z[at];
+    const float val = o / sqrtf(sum / float(kHeadDim) + eps) * o_norm[tid] * dev_output_gate(gate, output_sigmoid);
+    out[at] = val;
+    if (out_q8) leap_q8_put_128_musa(static_cast<LeapQ8Block*>(out_q8) + std::size_t(h) * (kHeadDim / 32), tid, val);
+#else
+    const float square = tile_sum<32>(o * o);
+    if (tid % 32 == 0) parts[tid / 32] = square;
+    __syncthreads();
+    const float sum = (parts[0] + parts[1]) + (parts[2] + parts[3]);
+    const float gate = z[at];
+    const float val = o / sqrtf(sum / float(kHeadDim) + eps) * o_norm[tid] * dev_output_gate(gate, output_sigmoid);
+    out[at] = val;
+    if (out_q8) leap_q8_put(static_cast<LeapQ8Block*>(out_q8) + std::size_t(h) * (kHeadDim / 32), tid, val);
+#endif
+}
+
+__global__ void __launch_bounds__(kDecodeThreads) leap_gdn_skinny_slice_musa_kernel(
+    const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
+    float* __restrict__ state, float* __restrict__ out, int k_heads, int window, int rank,
+    void* __restrict__ out_q8 = nullptr) {
+    leap_gdn_skinny_slice_only_body(qkv, decay, share, state, out, k_heads, window, rank, out_q8);
+}
+
+__global__ void __launch_bounds__(kHeadDim) leap_gdn_skinny_finish_musa_kernel(
+    const float* __restrict__ qkv, const float* __restrict__ decay,
+    float* __restrict__ state, float* __restrict__ out, int k_heads, int window, int rank,
+    const float* __restrict__ z, const float* __restrict__ o_norm, float eps, bool output_sigmoid,
+    void* __restrict__ out_q8 = nullptr) {
+    leap_gdn_skinny_finish_only_body(qkv, decay, state, out, k_heads, window, rank,
+                                     z, o_norm, eps, output_sigmoid, out_q8);
+}
+
+__global__ void __launch_bounds__(kDecodeThreads) leap_gdn_skinny_seqs_slice_musa_kernel(
+    const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
+    const SeqBatch seqs, float* __restrict__ out, int n_head, int k_heads, int window, int rank,
+    void* __restrict__ out_q8 = nullptr) {
+    const int seq = blockIdx.y;
+    if (seq >= seqs.n) return;
+    const std::size_t row0 = static_cast<std::size_t>(seqs.first[seq]);
+    const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(n_head)) * std::size_t(kHeadDim);
+    const std::size_t d_inner = std::size_t(n_head) * std::size_t(kHeadDim);
+    auto* q8 = out_q8 ? static_cast<LeapQ8Block*>(out_q8) + (row0 * d_inner) / 32 : nullptr;
+    leap_gdn_skinny_slice_only_body(
+        qkv + row0 * row_n, decay + row0 * n_head, share + row0 * n_head,
+        seqs.state[seq], out + row0 * d_inner, k_heads, window, rank, q8);
+}
+
+__global__ void __launch_bounds__(kHeadDim) leap_gdn_skinny_seqs_finish_musa_kernel(
+    const float* __restrict__ qkv, const float* __restrict__ decay,
+    const SeqBatch seqs, float* __restrict__ out, int n_head, int k_heads, int window, int rank,
+    const float* __restrict__ z, const float* __restrict__ o_norm, float eps, bool output_sigmoid,
+    void* __restrict__ out_q8 = nullptr, std::size_t z_stride = 0) {
+    const int seq = blockIdx.y;
+    if (seq >= seqs.n) return;
+    const std::size_t row0 = static_cast<std::size_t>(seqs.first[seq]);
+    const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(n_head)) * std::size_t(kHeadDim);
+    const std::size_t d_inner = std::size_t(n_head) * std::size_t(kHeadDim);
+    const std::size_t zs = z_stride ? z_stride : d_inner;
+    auto* q8 = out_q8 ? static_cast<LeapQ8Block*>(out_q8) + (row0 * d_inner) / 32 : nullptr;
+    leap_gdn_skinny_finish_only_body(
+        qkv + row0 * row_n, decay + row0 * n_head, seqs.state[seq], out + row0 * d_inner,
+        k_heads, window, rank, z + row0 * zs, o_norm, eps, output_sigmoid, q8);
+}
+#endif
+
+struct SeqConvBatch {
+    float* past[SeqBatch::kMax] = {};
+    float* snap[SeqBatch::kMax] = {};
+};
+
+template <bool InitSkinny>
+__global__ void __launch_bounds__(kHeadDim) leap_q4_conv_norm_gates_seqs_kernel(
+    const float* __restrict__ qkv_gate,
+    const float* __restrict__ beta_alpha,
+    const float* __restrict__ conv_w,
+    const SeqConvBatch conv_batch,
+    const SeqBatch seqs,
+    float* __restrict__ qkv_tmp,
+    float* __restrict__ alpha_tmp,
+    float* __restrict__ beta_tmp,
+    const float* __restrict__ dt,
+    const float* __restrict__ a,
+    int n_head,
+    int k_heads,
+    float norm_eps,
+    int rank) {
+    const int g = blockIdx.x, seq = blockIdx.y, tid = threadIdx.x;
+    if (seq >= seqs.n) return;
+    const int conv_heads = 2 * k_heads + n_head;
+    if (g >= conv_heads) return;
+    const std::size_t conv_dim = std::size_t(conv_heads) * kHeadDim;
+    const std::size_t d_inner = std::size_t(n_head) * kHeadDim;
+    const std::size_t qg_stride = conv_dim + d_inner;
+    const int first = seqs.first[seq], cnt = seqs.rows[seq];
+    const int c = g * kHeadDim + tid;
+    float* p = conv_batch.past[seq] + std::size_t(3) * c;
+    const float* w = conv_w + std::size_t(4) * c;
+    float s0 = p[0], s1 = p[1], s2 = p[2];
+    __shared__ float part[4];
+    for (int r = 0; r < cnt; ++r) {
+        const std::size_t row = static_cast<std::size_t>(first + r);
+        const float x = qkv_gate[row * qg_stride + c];
+        const float y = s0 * w[0] + s1 * w[1] + s2 * w[2] + x * w[3];
+        const float act = y * dev_sigmoid(y);
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+        if (r == 0 && conv_batch.snap[seq]) {
+            float* ps = conv_batch.snap[seq] + std::size_t(3) * c;
+            ps[0] = s0;
+            ps[1] = s1;
+            ps[2] = s2;
+        }
+        if (g < k_heads) {
+            const float sq = block_sum_128(act * act, part);
+            qkv_tmp[row * conv_dim + c] = act / sqrtf(sq + norm_eps) * (1.0f / sqrtf(float(kHeadDim)));
+        } else if (g < 2 * k_heads) {
+            const float sq = block_sum_128(act * act, part);
+            qkv_tmp[row * conv_dim + c] = act / sqrtf(sq + norm_eps);
+        } else {
+            qkv_tmp[row * conv_dim + c] = act;
+            if (tid == 0) {
+                const int h = g - 2 * k_heads;
+                leap_gdn_gate_from(alpha_tmp, beta_tmp, beta_alpha + n_head, beta_alpha, dt, a, h,
+                                   row * n_head + h, row * (2 * std::size_t(n_head)) + h);
+            }
+        }
+    }
+    p[0] = s0;
+    p[1] = s1;
+    p[2] = s2;
+    if constexpr (InitSkinny) {
+        if (g >= 2 * k_heads) {
+            const int h = g - 2 * k_heads;
+            auto* ph = reinterpret_cast<PackedHead*>(seqs.state[seq] + std::size_t(h) * kPackedHeadFloats);
+            if (ph->hdr.magic != kPackMagic && zero_slot(reinterpret_cast<const float*>(ph))) {
+                if (tid == 0) ph->hdr = {kPackMagic, 0, static_cast<unsigned>(rank)};
+                for (auto& sm : ph->smooth) sm[tid] = dev_bits_half(1.0f);
+                for (int i = tid; i < kHeadDim * kGroupsPerRow; i += kHeadDim)
+                    ph->group_scale[i / kGroupsPerRow][i % kGroupsPerRow] = dev_bits_half(1.0f);
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(kStateThreads) leap_gdn_state_seqs_kernel(const float* __restrict__ qkv,
                                            const float* __restrict__ decay,
                                            const float* __restrict__ share,
@@ -1242,13 +1657,15 @@ __global__ void __launch_bounds__(kStateThreads) leap_gdn_state_seqs_kernel(cons
                                            int n_head, int k_heads,
                                            int window, int target_rank, const float* z,
                                            const float* norm, float eps, bool output_sigmoid,
-                                           void* __restrict__ out_q8 = nullptr) {
+                                           void* __restrict__ out_q8 = nullptr,
+                                           std::size_t z_stride = 0) {
     const int h = blockIdx.x;
     const int k = blockIdx.y;
     if (h >= n_head || k >= seqs.n) return;
     const std::size_t row0 = static_cast<std::size_t>(seqs.first[k]);
     const std::size_t keys = std::size_t(kHeadDim) * static_cast<std::size_t>(k_heads);
     const std::size_t d_inner = std::size_t(kHeadDim) * static_cast<std::size_t>(n_head);
+    const std::size_t zs = z_stride ? z_stride : d_inner;
     const std::size_t row_n = 2 * keys + d_inner;
     const float* q = qkv + row0 * row_n;
     const float* dc = decay + row0 * n_head;
@@ -1258,8 +1675,8 @@ __global__ void __launch_bounds__(kStateThreads) leap_gdn_state_seqs_kernel(cons
     const unsigned sn = seqs.snap[k] ? 1u : 0u;
     __shared__ CommitTile tile;
     leap_gdn_state_head_body<true>(q, dc, sh, seqs.state[k], o, h, n_head, k_heads, seqs.rows[k],
-        seqs.snap[k], 0u, sn, window, target_rank, tile, z + row0 * d_inner, norm, eps, nullptr,
-        output_sigmoid, q8);
+        seqs.snap[k], 0u, sn, window, target_rank, tile, z + row0 * zs, norm, eps, nullptr,
+        output_sigmoid, q8, zs);
 }
 
 __device__ __forceinline__ int verify_offer_index(unsigned offers, int slot) {
@@ -1271,7 +1688,7 @@ __host__ __device__ std::size_t verify_stride(int heads, int channels) {
 }
 
 __device__ __forceinline__ void leap_verify_conv_channel(const float* proj, const float* conv,
-    float* past, float* draft, int c, int channels, float& anchor, float& proposed) {
+    float* past, float* draft, int c, int proj_stride, float& anchor, float& proposed) {
     const float* w = conv + 4 * c;
     past += 3 * c;
     const float s0 = past[0], s1 = past[1], s2 = past[2], x0 = proj[c];
@@ -1281,7 +1698,7 @@ __device__ __forceinline__ void leap_verify_conv_channel(const float* proj, cons
     past[1] = s2;
     past[2] = x0;
     if (draft) {
-        const float x1 = proj[c + channels];
+        const float x1 = proj[c + proj_stride];
         const float y1 = s1 * w[0] + s2 * w[1] + x0 * w[2] + x1 * w[3];
         proposed = y1 * dev_sigmoid(y1);
         draft[c] = x1;
@@ -1310,17 +1727,17 @@ __device__ const VerifyBatch& verify_batch(const VerifyBatch* batch) { return *b
 // wave-only reduction and broadcast for each vector.
 __device__ __forceinline__ float2 verify_qk_squares(float q, float k) {
     __shared__ float2 partials[kHeadDim / 32];
-    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize;
+    const int lane = threadIdx.x % LEAP_WARP_SIZE, wave = threadIdx.x / LEAP_WARP_SIZE;
     q *= q; k *= k;
-    for (int off = warpSize / 2; off; off /= 2) {
-        q += __shfl_xor(q, off, warpSize);
-        k += __shfl_xor(k, off, warpSize);
+    for (int off = LEAP_WARP_SIZE / 2; off; off /= 2) {
+        q += __shfl_xor(q, off, LEAP_WARP_SIZE);
+        k += __shfl_xor(k, off, LEAP_WARP_SIZE);
     }
     if (lane == 0) partials[wave] = {q, k};
     __syncthreads();
     const float2 a = partials[0], b = partials[1];
     float2 sum;
-    if (warpSize == 32) {
+    if (LEAP_WARP_SIZE == 32) {
         const float2 c = partials[2], d = partials[3];
         sum = {(a.x + c.x) + (b.x + d.x), (a.y + c.y) + (b.y + d.y)};
     } else {
@@ -1334,7 +1751,8 @@ template<class Batch>
 __global__ void __launch_bounds__(kHeadDim) leap_verify_prepare_kernel(Batch source, float* workspace,
     const float* __restrict__ proj, const float* __restrict__ conv, float* __restrict__ qkv,
     float* alpha, float* beta, const float* dt, const float* a,
-    int heads, int keys, int channels, int rank, float eps, bool sliced) {
+    int heads, int keys, int channels, int rank, float eps, bool sliced,
+    int proj_stride = 0, const float* alpha_in = nullptr, const float* beta_in = nullptr, int gate_stride = 0) {
     const auto& batch = verify_batch(source);
     const int slot = blockIdx.y, group = blockIdx.x, tid = threadIdx.x;
     if (sliced && group < heads) {
@@ -1348,26 +1766,35 @@ __global__ void __launch_bounds__(kHeadDim) leap_verify_prepare_kernel(Batch sou
     }
     const bool offer = (batch.offers >> slot) & 1u;
     const int p = verify_offer_index(batch.offers, slot), row = slot + p;
-    proj += row * channels;
-    qkv += row * channels;
+    const int p_stride = proj_stride ? proj_stride : channels;
+    proj += std::size_t(row) * p_stride;
+    qkv += std::size_t(row) * channels;
     float* past = batch.past[slot];
     float* draft = offer ? workspace + (p + 1) * verify_stride(heads, channels) - channels : nullptr;
     if (group < heads) {
         const int c = (2 * keys + group) * kHeadDim + tid;
         float value, proposed;
-        leap_verify_conv_channel(proj, conv, past, draft, c, channels, value, proposed);
+        leap_verify_conv_channel(proj, conv, past, draft, c, p_stride, value, proposed);
         qkv[c] = value;
         if (offer) qkv[c + channels] = proposed;
         if (tid == 0) {
-            leap_gdn_gate(alpha, beta, dt, a, group, row * heads + group);
-            if (offer) leap_gdn_gate(alpha, beta, dt, a, group, (row + 1) * heads + group);
+            if (gate_stride > 0) {
+                leap_gdn_gate_from(alpha, beta, alpha_in, beta_in, dt, a, group,
+                                   std::size_t(row) * heads + group, std::size_t(row) * gate_stride + group);
+                if (offer)
+                    leap_gdn_gate_from(alpha, beta, alpha_in, beta_in, dt, a, group,
+                                       std::size_t(row + 1) * heads + group, std::size_t(row + 1) * gate_stride + group);
+            } else {
+                leap_gdn_gate(alpha, beta, dt, a, group, std::size_t(row) * heads + group);
+                if (offer) leap_gdn_gate(alpha, beta, dt, a, group, std::size_t(row + 1) * heads + group);
+            }
         }
     }
     if (group < keys) {
         const int qc = group * kHeadDim + tid, kc = qc + keys * kHeadDim;
         float q[2], k[2];
-        leap_verify_conv_channel(proj, conv, past, draft, qc, channels, q[0], q[1]);
-        leap_verify_conv_channel(proj, conv, past, draft, kc, channels, k[0], k[1]);
+        leap_verify_conv_channel(proj, conv, past, draft, qc, p_stride, q[0], q[1]);
+        leap_verify_conv_channel(proj, conv, past, draft, kc, p_stride, k[0], k[1]);
         for (int r = 0; r <= offer; ++r) {
             const auto sums = verify_qk_squares(q[r], k[r]);
             qkv[r * channels + qc] = q[r] / sqrtf(sums.x + eps) * (1.0f / sqrtf(float(kHeadDim)));
@@ -1380,18 +1807,20 @@ template<class Batch>
 __global__ void __launch_bounds__(kStateThreads) leap_verify_state_kernel(Batch source, float* workspace,
     const float* qkv, const float* alpha, const float* beta, const float* z, const float* norm,
     float* out, int heads, int keys, int channels, int window, int rank, float eps,
-    bool output_sigmoid, void* __restrict__ out_q8 = nullptr) {
+    bool output_sigmoid, void* __restrict__ out_q8 = nullptr, int z_stride = 0) {
     const auto& batch = verify_batch(source);
     const int h = blockIdx.x, slot = blockIdx.y;
     const int p = verify_offer_index(batch.offers, slot), row = slot + p;
     const bool offer = (batch.offers >> slot) & 1u;
-    const std::size_t at = std::size_t(row) * heads * kHeadDim;
+    const std::size_t inner = std::size_t(heads) * kHeadDim;
+    const std::size_t zs = z_stride ? std::size_t(z_stride) : inner;
+    const std::size_t at = std::size_t(row) * inner;
     auto* draft = offer ? reinterpret_cast<VerifyHead*>(workspace + p * verify_stride(heads, channels)) + h : nullptr;
     auto* q8 = out_q8 ? static_cast<LeapQ8Block*>(out_q8) + at / 32 : nullptr;
     __shared__ CommitTile tile;
     leap_gdn_state_head_body<true, true>(qkv + row * channels, alpha + row * heads, beta + row * heads,
         batch.state[slot], out + at, h, heads, keys, 1 + offer, nullptr, 0, 0, window, rank, tile,
-        z + at, norm, eps, draft, output_sigmoid, q8);
+        z + std::size_t(row) * zs, norm, eps, draft, output_sigmoid, q8, zs);
 }
 
 __device__ __forceinline__ float verify_wave_square_sum(float x) {
@@ -1407,9 +1836,10 @@ __device__ __forceinline__ float verify_wave_square_sum(float x) {
 // Each 128-thread group normalizes one row. On pairs, all eight waves
 // participate in a single reduction round with the same four-part sum.
 __device__ __forceinline__ void leap_verify_normalize(float* out, LeapQ8Block* row_q8, const float* z,
-    const float* norm, int inner, int count, float eps, bool output_sigmoid) {
+    const float* norm, int inner, int count, float eps, bool output_sigmoid, int z_stride = 0) {
     constexpr int groups = kDecodeThreads / kHeadDim;
     static_assert(groups == 2);
+    const int zs = z_stride ? z_stride : inner;
     __shared__ float parts[groups][4];
     const int tid = threadIdx.x, i = tid % kHeadDim, group = tid / kHeadDim;
     for (int first = 0; first < count; first += groups) {
@@ -1426,7 +1856,7 @@ __device__ __forceinline__ void leap_verify_normalize(float* out, LeapQ8Block* r
         if (active) {
             const float* p = parts[group];
             const float sum = (p[0] + p[2]) + (p[1] + p[3]);
-            const float gate = z[at];
+            const float gate = z[std::size_t(row) * zs + i];
             const float val = value / sqrtf(sum / float(kHeadDim) + eps) * norm[i] * dev_output_gate(gate, output_sigmoid);
             out[at] = val;
             if (row_q8) leap_q8_put(row_q8 + std::size_t(row) * (inner / 32), i, val);
@@ -1442,7 +1872,7 @@ template<class Batch>
 __global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_kernel(Batch source, float* workspace,
     const float* qkv, const float* alpha, const float* beta, const float* z, const float* norm,
     float* out, int heads, int keys, int channels, int rank, float eps, bool output_sigmoid,
-    void* __restrict__ out_q8 = nullptr) {
+    void* __restrict__ out_q8 = nullptr, int z_stride = 0) {
     const auto& batch = verify_batch(source);
     const int h = blockIdx.x / kDecodeSlices, slice = blockIdx.x % kDecodeSlices;
     const int slot = blockIdx.y, tid = threadIdx.x;
@@ -1452,13 +1882,21 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_kernel(Batc
     auto* ph = reinterpret_cast<PackedHead*>(batch.state[slot] + std::size_t(h) * kPackedHeadFloats);
     const PackedHeadHeader header = ph->hdr;
     const int inner = heads * kHeadDim;
+    const int zs = z_stride ? z_stride : inner;
     out += row0 * inner;
-    z += row0 * inner + h * kHeadDim;
+    z += std::size_t(row0) * zs + h * kHeadDim;
     if (header.magic != kPackMagic || header.j_count >= kMaxWindow || header.rank > kMaxRank) {
         if (offer && slice == 0 && tid == 0)
             (reinterpret_cast<VerifyHead*>(workspace + p * verify_stride(heads, channels)) + h)->anchor_count = kMaxWindow;
-        if (tid < kDecodeRows) for (int r = 0; r <= offer; ++r)
-            out[r * inner + h * kHeadDim + slice * kDecodeRows + tid] = __int_as_float(0x7fc00000);
+        if (tid < kDecodeRows) for (int r = 0; r <= offer; ++r) {
+            const int col = slice * kDecodeRows + tid;
+            out[r * inner + h * kHeadDim + col] = __int_as_float(0x7fc00000);
+            if (out_q8) {
+                auto* blocks = static_cast<LeapQ8Block*>(out_q8) +
+                               (std::size_t(row0 + r) * inner + std::size_t(h) * kHeadDim) / 32;
+                poison_q8_elem(blocks, col);
+            }
+        }
         return;
     }
     auto* draft = offer ? reinterpret_cast<VerifyHead*>(workspace + p * verify_stride(heads, channels)) + h : nullptr;
@@ -1480,7 +1918,7 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_kernel(Batc
     }
     if (offer) {
         __shared__ float committed_v[kMaxRank][kHeadDim];
-        __shared__ alignas(16) std::uint16_t anchor_key[kHeadDim];
+        alignas(16) __shared__ std::uint16_t anchor_key[kHeadDim];
         auto hrow = header;
         if (boundary) {
             hrow.j_count = 0;
@@ -1533,8 +1971,126 @@ __global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_kernel(Batc
         } else ph->journal[m].k[tid] = dev_bits_half(k0[tid]);
     }
     auto* row_q8 = out_q8 ? static_cast<LeapQ8Block*>(out_q8) + (std::size_t(row0) * inner + std::size_t(h) * kHeadDim) / 32 : nullptr;
-    leap_verify_normalize(out + h * kHeadDim, row_q8, z, norm, inner, 1 + offer, eps, output_sigmoid);
+    leap_verify_normalize(out + h * kHeadDim, row_q8, z, norm, inner, 1 + offer, eps, output_sigmoid, zs);
 }
+
+#if defined(__MUSA_BUILD__)
+// MUSA mp_21 zero-fence two-phase V1 sliced verify: eliminates 2x __threadfence() + atomic
+// arrival barrier per head by splitting into stream-ordered slice + finish kernels.
+template<class Batch>
+__global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_slice_musa_kernel(Batch source, float* workspace,
+    const float* qkv, const float* alpha, const float* beta, float* out,
+    int heads, int keys, int channels, int rank, void* __restrict__ out_q8 = nullptr) {
+    const auto& batch = verify_batch(source);
+    const int h = blockIdx.x / kDecodeSlices, slice = blockIdx.x % kDecodeSlices;
+    const int slot = blockIdx.y, tid = threadIdx.x;
+    const int p = verify_offer_index(batch.offers, slot), row0 = slot + p;
+    const bool offer = (batch.offers >> slot) & 1u;
+    const int hk = h % keys;
+    auto* ph = reinterpret_cast<PackedHead*>(batch.state[slot] + std::size_t(h) * kPackedHeadFloats);
+    const PackedHeadHeader header = ph->hdr;
+    const int inner = heads * kHeadDim;
+    out += row0 * inner;
+    if (header.magic != kPackMagic || header.j_count >= kMaxWindow || header.rank > kMaxRank) {
+        if (offer && slice == 0 && tid == 0)
+            (reinterpret_cast<VerifyHead*>(workspace + p * verify_stride(heads, channels)) + h)->anchor_count = kMaxWindow;
+        if (tid < kDecodeRows) for (int r = 0; r <= offer; ++r) {
+            const int col = slice * kDecodeRows + tid;
+            out[r * inner + h * kHeadDim + col] = __int_as_float(0x7fc00000);
+            if (out_q8) {
+                auto* blocks = static_cast<LeapQ8Block*>(out_q8) +
+                               (std::size_t(row0 + r) * inner + std::size_t(h) * kHeadDim) / 32;
+                poison_q8_elem(blocks, col);
+            }
+        }
+        return;
+    }
+    auto* draft = offer ? reinterpret_cast<VerifyHead*>(workspace + p * verify_stride(heads, channels)) + h : nullptr;
+    const float* k0 = qkv + row0 * channels + (hk + keys) * kHeadDim;
+    const int m = header.j_count;
+    const bool boundary = m + 1 == kMaxWindow;
+    const float dc0 = alpha[row0 * heads + h];
+    const int recent = min(rank, m + 1);
+    __shared__ float delta[kDecodeRows];
+    const int gate0 = row0 * heads;
+    const int row = slice * kDecodeRows + tid / kRowLanes, col = (tid % kRowLanes) * kTileKeys;
+    auto residual = slice_residual(ph, row, col);
+    leap_skinny_slice<true>(qkv + row0 * channels, alpha + gate0, beta + gate0,
+        ph, header, out, h, keys, kMaxWindow, delta, nullptr, 0.0f, nullptr, nullptr,
+        static_cast<ChainJournal*>(nullptr), &residual);
+    if (boundary) {
+        __syncthreads();
+        leap_finish_slice<false, true>(ph, k0, dc0, m, rank, header.rank, delta);
+    }
+    if (offer) {
+        __shared__ float committed_v[kMaxRank][kHeadDim];
+        alignas(16) __shared__ std::uint16_t anchor_key[kHeadDim];
+        auto hrow = header;
+        if (boundary) {
+            hrow.j_count = 0;
+            hrow.rank = recent;
+            if (tid < kHeadDim) for (int r = 0; r < recent; ++r) {
+                const int at = m - recent + 1 + r;
+                committed_v[r][tid] = at == m ? k0[tid] : dev_half_bits(ph->journal[at].k[tid]);
+            }
+        } else {
+            hrow.j_count = m + 1;
+            if (tid < kHeadDim) anchor_key[tid] = dev_bits_half(k0[tid]);
+        }
+        __syncthreads();
+        const int gate = gate0 + heads;
+        if (boundary) residual = slice_residual(ph, row, col);
+        leap_skinny_slice<true>(qkv + (row0 + 1) * channels, alpha + gate, beta + gate,
+            ph, hrow, out + inner, h, keys, kMaxWindow, delta, boundary ? nullptr : anchor_key, dc0,
+            draft->d, boundary ? committed_v : nullptr, static_cast<ChainJournal*>(nullptr), &residual);
+        if (slice == 0) {
+            if (tid < kHeadDim) draft->k[tid] = k0[channels + tid];
+            if (tid == 0) {
+                draft->decay = alpha[gate + h];
+                draft->anchor_count = hrow.j_count;
+            }
+        }
+    }
+}
+
+template<class Batch>
+__global__ void __launch_bounds__(kDecodeThreads) leap_verify_sliced_finish_musa_kernel(Batch source,
+    const float* qkv, const float* alpha, const float* z, const float* norm,
+    float* out, int heads, int keys, int channels, int rank, float eps, bool output_sigmoid,
+    void* __restrict__ out_q8 = nullptr, int z_stride = 0) {
+    const auto& batch = verify_batch(source);
+    const int h = blockIdx.x, slot = blockIdx.y, tid = threadIdx.x;
+    const int p = verify_offer_index(batch.offers, slot), row0 = slot + p;
+    const bool offer = (batch.offers >> slot) & 1u;
+    const int hk = h % keys;
+    auto* ph = reinterpret_cast<PackedHead*>(batch.state[slot] + std::size_t(h) * kPackedHeadFloats);
+    const PackedHeadHeader header = ph->hdr;
+    if (header.magic != kPackMagic || header.j_count >= kMaxWindow || header.rank > kMaxRank) return;
+    const int inner = heads * kHeadDim;
+    const int zs = z_stride ? z_stride : inner;
+    const float* k0 = qkv + row0 * channels + (hk + keys) * kHeadDim;
+    const int m = header.j_count;
+    const bool boundary = m + 1 == kMaxWindow;
+    const float dc0 = alpha[row0 * heads + h];
+    const int recent = min(rank, m + 1);
+    if (tid == 0) {
+        if (boundary) { ph->hdr.j_count = 0; ph->hdr.rank = recent; }
+        else { ph->decay[m] = dc0; ph->hdr.j_count = m + 1; }
+    }
+    if (tid < kHeadDim) {
+        if (boundary) {
+            for (int r = 0; r < recent; ++r) {
+                const int at = m - recent + 1 + r;
+                ph->comp_v[r][tid] = at == m ? k0[tid] : dev_half_bits(ph->journal[at].k[tid]);
+            }
+            for (int r = recent; r < kMaxRank; ++r) ph->comp_v[r][tid] = 0.0f;
+        } else ph->journal[m].k[tid] = dev_bits_half(k0[tid]);
+    }
+    auto* row_q8 = out_q8 ? static_cast<LeapQ8Block*>(out_q8) + (std::size_t(row0) * inner + std::size_t(h) * kHeadDim) / 32 : nullptr;
+    leap_verify_normalize(out + row0 * inner + h * kHeadDim, row_q8,
+                          z + std::size_t(row0) * zs + h * kHeadDim, norm, inner, 1 + offer, eps, output_sigmoid, zs);
+}
+#endif
 
 // The convolution walk commits only row zero; the rest of the projected
 // inputs are retained as a deferred carry, one channel per record.
@@ -1564,14 +2120,16 @@ __device__ __forceinline__ void leap_chain_init(PackedHead* ph, int rank) {
 template<class Batch>
 __global__ void __launch_bounds__(kHeadDim) leap_chain_prepare_kernel(Batch source, float* workspace,
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
-    const float* dt, const float* a, int heads, int keys, int channels, int rank, float eps) {
+    const float* dt, const float* a, int heads, int keys, int channels, int rank, float eps,
+    int proj_stride = 0, const float* alpha_in = nullptr, const float* beta_in = nullptr, int gate_stride = 0) {
     const auto& batch = verify_batch(source);
     const int slot = blockIdx.y, group = blockIdx.x, tid = threadIdx.x;
     const auto pos = chain_position(batch.offers, slot);
     const int row0 = slot + pos.record;
     const auto stride = verify_stride(heads, channels);
-    const float* x = proj + row0 * channels;
-    float* q = qkv + row0 * channels;
+    const int p_stride = proj_stride ? proj_stride : channels;
+    const float* x = proj + std::size_t(row0) * p_stride;
+    float* q = qkv + std::size_t(row0) * channels;
     float* past = batch.past[slot];
     if (group < heads) {
         leap_chain_init(reinterpret_cast<PackedHead*>(batch.state[slot]) + group, rank);
@@ -1579,14 +2137,21 @@ __global__ void __launch_bounds__(kHeadDim) leap_chain_prepare_kernel(Batch sour
         float* p = past + c * 3;
         VerifyConv carry{p[0], p[1], p[2], conv + 4 * c};
         for (int r = 0; r <= pos.count; ++r) {
-            const float v = x[r * channels + c];
+            const float v = x[std::size_t(r) * p_stride + c];
             q[r * channels + c] = carry.push(v);
             if (r == 0) carry.publish(p);
             else {
                 float* record = workspace + (pos.record + r - 1) * stride;
                 record[stride - channels + c] = v;
             }
-            if (tid == 0) leap_gdn_gate(alpha, beta, dt, a, group, (row0 + r) * heads + group);
+            if (tid == 0) {
+                if (gate_stride > 0)
+                    leap_gdn_gate_from(alpha, beta, alpha_in, beta_in, dt, a, group,
+                                       std::size_t(row0 + r) * heads + group,
+                                       std::size_t(row0 + r) * gate_stride + group);
+                else
+                    leap_gdn_gate(alpha, beta, dt, a, group, std::size_t(row0 + r) * heads + group);
+            }
         }
     }
     if (group < keys) {
@@ -1597,7 +2162,8 @@ __global__ void __launch_bounds__(kHeadDim) leap_chain_prepare_kernel(Batch sour
         VerifyConv kcarry{kp[0], kp[1], kp[2], conv + 4 * kc};
         for (int r = 0; r <= pos.count; ++r) {
             const int row = r * channels;
-            const float xq = x[row + qc], xk = x[row + kc];
+            const std::size_t xrow = std::size_t(r) * p_stride;
+            const float xq = x[xrow + qc], xk = x[xrow + kc];
             const float vq = qcarry.push(xq), vk = kcarry.push(xk);
             if (r == 0) { qcarry.publish(qp); kcarry.publish(kp); }
             else {
@@ -1653,7 +2219,7 @@ __device__ __forceinline__ void leap_chain_finish(PackedHead* dst, const PackedH
     const float d = boundary_delta[row];
     float tail = dc;
     for (int r = replay; r < m; ++r) tail *= journal.gates[r];
-    __shared__ alignas(16) float partial[kDecodeThreads / 128][columns][4];
+    alignas(16) __shared__ float partial[kDecodeThreads / 128][columns][4];
     __shared__ float inv[kHeadDim];
 #pragma unroll 1
     for (int first = 0; first < kTileKeys; first += width) {
@@ -1753,12 +2319,13 @@ __global__ void __launch_bounds__(kDecodeThreads) __attribute__((amdgpu_waves_pe
     float* workspace, PackedHead* virtual_heads, const float* qkv, const float* alpha,
     const float* beta, const float* z, const float* norm, float* out,
     int heads, int keys, int channels, int rank, float eps, bool output_sigmoid,
-    void* __restrict__ out_q8 = nullptr) {
+    void* __restrict__ out_q8 = nullptr, int z_stride = 0) {
     const auto& batch = verify_batch(source);
     const int slot = blockIdx.y, h = blockIdx.x / kDecodeSlices;
     const int slice = blockIdx.x % kDecodeSlices, tid = threadIdx.x;
     const auto pos = chain_position(batch.offers, slot);
     const int row0 = slot + pos.record, inner = heads * kHeadDim;
+    const int zs = z_stride ? z_stride : inner;
     auto* live = reinterpret_cast<PackedHead*>(batch.state[slot]) + h;
     const auto initial = live->hdr;
     const auto stride = verify_stride(heads, channels);
@@ -1766,11 +2333,18 @@ __global__ void __launch_bounds__(kDecodeThreads) __attribute__((amdgpu_waves_pe
         return reinterpret_cast<VerifyHead*>(workspace + (pos.record + row - 1) * stride) + h;
     };
     out += row0 * inner;
-    z += row0 * inner + h * kHeadDim;
+    z += std::size_t(row0) * zs + h * kHeadDim;
     if (initial.magic != kPackMagic || initial.j_count >= kMaxWindow || initial.rank > kMaxRank) {
         if (slice == 0 && tid == 0 && pos.count) record(1)->anchor_count = kMaxWindow;
-        if (tid < kDecodeRows) for (int r = 0; r <= pos.count; ++r)
-            out[r * inner + h * kHeadDim + slice * kDecodeRows + tid] = __int_as_float(0x7fc00000);
+        if (tid < kDecodeRows) for (int r = 0; r <= pos.count; ++r) {
+            const int col = slice * kDecodeRows + tid;
+            out[r * inner + h * kHeadDim + col] = __int_as_float(0x7fc00000);
+            if (out_q8) {
+                auto* blocks = static_cast<LeapQ8Block*>(out_q8) +
+                               (std::size_t(row0 + r) * inner + std::size_t(h) * kHeadDim) / 32;
+                poison_q8_elem(blocks, col);
+            }
+        }
         return;
     }
     qkv += row0 * channels;
@@ -1862,8 +2436,293 @@ __global__ void __launch_bounds__(kDecodeThreads) __attribute__((amdgpu_waves_pe
         } else live->journal[m].k[tid] = dev_bits_half(k0[tid]);
     }
     auto* row_q8 = out_q8 ? static_cast<LeapQ8Block*>(out_q8) + (std::size_t(row0) * inner + std::size_t(h) * kHeadDim) / 32 : nullptr;
-    leap_verify_normalize(out + h * kHeadDim, row_q8, z, norm, inner, pos.count + 1, eps, output_sigmoid);
+    leap_verify_normalize(out + h * kHeadDim, row_q8, z, norm, inner, pos.count + 1, eps, output_sigmoid, zs);
 }
+
+#if defined(__MUSA_BUILD__)
+// MUSA mp_21 zero-fence two-phase V2 chain verify: eliminates 2x __threadfence() + atomic
+// arrival barrier in chain_last() per head.
+template<class Batch>
+__global__ void __launch_bounds__(kDecodeThreads) leap_verify_chain_slice_musa_kernel(Batch source,
+    float* workspace, PackedHead* virtual_heads, const float* qkv, const float* alpha,
+    const float* beta, float* out, int heads, int keys, int channels, int rank,
+    void* __restrict__ out_q8 = nullptr) {
+    const auto& batch = verify_batch(source);
+    const int slot = blockIdx.y, h = blockIdx.x / kDecodeSlices;
+    const int slice = blockIdx.x % kDecodeSlices, tid = threadIdx.x;
+    const auto pos = chain_position(batch.offers, slot);
+    const int row0 = slot + pos.record, inner = heads * kHeadDim;
+    auto* live = reinterpret_cast<PackedHead*>(batch.state[slot]) + h;
+    const auto initial = live->hdr;
+    const auto stride = verify_stride(heads, channels);
+    auto record = [&](int row) {
+        return reinterpret_cast<VerifyHead*>(workspace + (pos.record + row - 1) * stride) + h;
+    };
+    out += row0 * inner;
+    if (initial.magic != kPackMagic || initial.j_count >= kMaxWindow || initial.rank > kMaxRank) {
+        if (slice == 0 && tid == 0 && pos.count) record(1)->anchor_count = kMaxWindow;
+        if (tid < kDecodeRows) for (int r = 0; r <= pos.count; ++r) {
+            const int col = slice * kDecodeRows + tid;
+            out[r * inner + h * kHeadDim + col] = __int_as_float(0x7fc00000);
+            if (out_q8) {
+                auto* blocks = static_cast<LeapQ8Block*>(out_q8) +
+                               (std::size_t(row0 + r) * inner + std::size_t(h) * kHeadDim) / 32;
+                poison_q8_elem(blocks, col);
+            }
+        }
+        return;
+    }
+    qkv += row0 * channels;
+    alpha += row0 * heads;
+    beta += row0 * heads;
+    const float* k0 = qkv + (h % keys + keys) * kHeadDim;
+    const int m = initial.j_count;
+    const int recent = min(rank, kMaxWindow);
+    __shared__ float right[kMaxRank][kHeadDim];
+    __shared__ ReadoutJournal journal;
+    __shared__ float delta[kDecodeRows];
+    __shared__ ChainReadout readout;
+    const auto save_right = [&](const float* k, int count, const ReadoutJournal& jnl) {
+        if (tid < kHeadDim) for (int i = 0; i < recent; ++i) {
+            const int at = count - recent + 1 + i;
+            right[i][tid] = at == count ? k[tid] : jnl.key(live, at, tid);
+        }
+        __syncthreads();
+    };
+    constexpr int copies_per_key = kHeadDim / 8;
+    const int column = tid % copies_per_key * 8;
+    const int first = tid / copies_per_key;
+    if (first < m) {
+        uint4 key;
+        __builtin_memcpy(&key, live->journal[first].k + column, sizeof(key));
+        __builtin_memcpy(journal.keys[first] + column, &key, sizeof(key));
+        if (column < kDecodeRows) {
+            uint4 d4;
+            __builtin_memcpy(&d4, live->journal[first].d + slice * kDecodeRows + column, sizeof(d4));
+            __builtin_memcpy(journal.deltas[first] + column, &d4, sizeof(d4));
+        }
+    }
+    if (tid < m) journal.gates[tid] = live->decay[tid];
+    if (tid < kHeadDim) journal.smooth[tid] = live->smooth[slice][tid];
+    auto* state = live;
+    const float (*committed_v)[kHeadDim] = nullptr;
+    auto header = initial;
+    for (int r = 0; r <= pos.count; ++r) {
+        auto* draft = r ? record(r) : nullptr;
+        const float* k = k0 + r * channels;
+        const float* decay = alpha + r * heads;
+        const bool boundary = header.j_count == kMaxWindow - 1;
+        if (tid == 0) readout = {qkv + r * channels, decay, beta + r * heads, state,
+            out + r * inner, committed_v, header, draft ? draft->d : nullptr, h, keys};
+        __syncthreads();
+        leap_chain_readout(&readout, delta, &journal);
+        if (!boundary && r < pos.count) {
+            if (tid < kHeadDim) journal.keys[header.j_count][tid] = dev_bits_half(k[tid]);
+            if (tid == 0) journal.gates[header.j_count] = decay[h];
+        }
+        if (draft && slice == 0) {
+            if (tid < kHeadDim) draft->k[tid] = k[tid];
+            if (tid == 0) { draft->decay = decay[h]; draft->anchor_count = header.j_count; }
+        }
+        if (boundary && (!r || r < pos.count)) {
+            auto* next = r ? virtual_heads + pos.virtual_slot * heads + h : live;
+            __syncthreads();
+            leap_chain_finish(next, state, k, decay[h], recent, header.rank, delta, journal);
+            if (r < pos.count) {
+                save_right(k, header.j_count, journal);
+                committed_v = right;
+                state = next;
+                if (tid < kHeadDim) journal.smooth[tid] = next->smooth[slice][tid];
+                header = {kPackMagic, 0, static_cast<unsigned>(recent)};
+            }
+        } else {
+            ++header.j_count;
+        }
+        __syncthreads();
+    }
+}
+
+template<class Batch>
+__global__ void __launch_bounds__(kDecodeThreads) leap_verify_chain_finish_musa_kernel(Batch source,
+    const float* qkv, const float* alpha, const float* z, const float* norm,
+    float* out, int heads, int keys, int channels, int rank, float eps, bool output_sigmoid,
+    void* __restrict__ out_q8 = nullptr, int z_stride = 0) {
+    const auto& batch = verify_batch(source);
+    const int slot = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
+    const auto pos = chain_position(batch.offers, slot);
+    const int row0 = slot + pos.record, inner = heads * kHeadDim;
+    const int zs = z_stride ? z_stride : inner;
+    auto* live = reinterpret_cast<PackedHead*>(batch.state[slot]) + h;
+    const auto initial = live->hdr;
+    if (initial.magic != kPackMagic || initial.j_count >= kMaxWindow || initial.rank > kMaxRank) return;
+    const float* k0 = qkv + row0 * channels + (h % keys + keys) * kHeadDim;
+    const int m = initial.j_count;
+    const bool anchor_boundary = m == kMaxWindow - 1;
+    const int recent = min(rank, kMaxWindow);
+    if (tid == 0) {
+        if (anchor_boundary) { live->hdr.j_count = 0; live->hdr.rank = recent; }
+        else { live->decay[m] = alpha[row0 * heads + h]; live->hdr.j_count = m + 1; }
+    }
+    if (tid < kHeadDim) {
+        if (anchor_boundary) {
+            for (int i = 0; i < recent; ++i) {
+                const int at = m - recent + 1 + i;
+                live->comp_v[i][tid] = at == m ? k0[tid] : dev_half_bits(live->journal[at].k[tid]);
+            }
+            for (int i = recent; i < kMaxRank; ++i) live->comp_v[i][tid] = 0.0f;
+        } else live->journal[m].k[tid] = dev_bits_half(k0[tid]);
+    }
+    auto* row_q8 = out_q8 ? static_cast<LeapQ8Block*>(out_q8) + (std::size_t(row0) * inner + std::size_t(h) * kHeadDim) / 32 : nullptr;
+    leap_verify_normalize(out + row0 * inner + h * kHeadDim, row_q8,
+                          z + std::size_t(row0) * zs + h * kHeadDim, norm, inner, pos.count + 1, eps, output_sigmoid, zs);
+}
+
+__global__ void __launch_bounds__(kDecodeThreads) leap_verify_keep_sliced_slice_musa_kernel(VerifyBatch batch,
+    const float* workspace, unsigned kept, int heads, int channels, int rank,
+    std::size_t layer_floats, std::size_t workspace_floats) {
+    const int slot = blockIdx.y, tid = threadIdx.x, slice = blockIdx.x % kDecodeSlices;
+    const std::size_t layer = blockIdx.z;
+    workspace += layer * workspace_floats;
+    if (!((kept >> slot) & 1u)) return;
+    const int h = blockIdx.x / kDecodeSlices, p = verify_offer_index(batch.offers, slot);
+    const float* record = workspace + p * verify_stride(heads, channels);
+    const auto* draft = reinterpret_cast<const VerifyHead*>(record) + h;
+    const unsigned m = draft->anchor_count;
+    if (m >= kMaxWindow) return;
+    const bool boundary = m + 1 == kMaxWindow;
+    if (!boundary && slice != 0) return;
+    if (slice == 0) {
+        const float* conv = record + verify_stride(heads, channels) - channels;
+        for (int c = h * kDecodeThreads + tid; c < channels; c += heads * kDecodeThreads) {
+            float* past = batch.past[slot] + layer * layer_floats + 3 * c;
+            past[0] = past[1];
+            past[1] = past[2];
+            past[2] = conv[c];
+        }
+    }
+    auto* ph = reinterpret_cast<PackedHead*>(batch.state[slot] + layer * layer_floats + std::size_t(h) * kPackedHeadFloats);
+    const auto header = ph->hdr;
+    if (header.magic != kPackMagic || header.j_count >= kMaxWindow || header.rank > kMaxRank) return;
+    const float dc = draft->decay;
+    if (!boundary) {
+        if (tid < kHeadDim) {
+            ph->journal[m].k[tid] = dev_bits_half(draft->k[tid]);
+            ph->journal[m].d[tid] = dev_bits_half(draft->d[tid]);
+        }
+        if (tid == 0) { ph->decay[m] = dc; ph->hdr.j_count = m + 1; }
+        return;
+    }
+    leap_finish_slice(ph, draft->k, dc, m, rank, header.rank, draft->d + slice * kDecodeRows);
+}
+
+__global__ void __launch_bounds__(kHeadDim) leap_verify_keep_sliced_finish_musa_kernel(VerifyBatch batch,
+    const float* workspace, unsigned kept, int heads, int channels, int rank,
+    std::size_t layer_floats, std::size_t workspace_floats) {
+    const int slot = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
+    const std::size_t layer = blockIdx.z;
+    workspace += layer * workspace_floats;
+    if (!((kept >> slot) & 1u)) return;
+    const int p = verify_offer_index(batch.offers, slot);
+    const float* record = workspace + p * verify_stride(heads, channels);
+    const auto* draft = reinterpret_cast<const VerifyHead*>(record) + h;
+    const unsigned m = draft->anchor_count;
+    if (m + 1 != kMaxWindow) return;
+    auto* ph = reinterpret_cast<PackedHead*>(batch.state[slot] + layer * layer_floats + std::size_t(h) * kPackedHeadFloats);
+    const auto header = ph->hdr;
+    if (header.magic != kPackMagic || header.j_count >= kMaxWindow || header.rank > kMaxRank) return;
+    const int recent = min(rank, int(m) + 1);
+    for (int r = 0; r < recent; ++r) {
+        const int at = int(m) - recent + 1 + r;
+        ph->comp_v[r][tid] = at == int(m) ? draft->k[tid] : dev_half_bits(ph->journal[at].k[tid]);
+    }
+    for (int r = recent; r < kMaxRank; ++r) ph->comp_v[r][tid] = 0.0f;
+    if (tid == 0) { ph->hdr.j_count = 0; ph->hdr.rank = recent; }
+}
+
+__global__ void __launch_bounds__(kDecodeThreads) leap_chain_keep_slice_musa_kernel(VerifyBatch batch,
+    const float* workspace, unsigned kept, int heads, int channels, int rank,
+    std::size_t layer_floats, std::size_t workspace_floats) {
+    const int slot = blockIdx.y, h = blockIdx.x / kDecodeSlices;
+    const int slice = blockIdx.x % kDecodeSlices, tid = threadIdx.x;
+    const int count = (kept >> (2 * slot)) & 3u;
+    if (!count) return;
+    const auto stride = verify_stride(heads, channels);
+    const float* record = workspace + blockIdx.z * workspace_floats + chain_position(batch.offers, slot).record * stride;
+    const auto* first = reinterpret_cast<const VerifyHead*>(record) + h;
+    if (slice == 0) {
+        const float* conv = record + stride - channels;
+        for (int c = h * kDecodeThreads + tid; c < channels; c += heads * kDecodeThreads) {
+            float* past = batch.past[slot] + blockIdx.z * layer_floats + 3 * c;
+            VerifyConv carry{past[0], past[1], past[2], nullptr};
+            for (int r = 0; r < count; ++r) {
+                carry.x0 = carry.x1;
+                carry.x1 = carry.x2;
+                carry.x2 = conv[r * stride + c];
+            }
+            carry.publish(past);
+        }
+    }
+    const int base = first->anchor_count;
+    if (base >= kMaxWindow) return;
+    const bool crosses = base + count >= kMaxWindow;
+    if (!crosses && slice != 0) return;
+    auto* ph = reinterpret_cast<PackedHead*>(batch.state[slot] + blockIdx.z * layer_floats) + h;
+    const ChainJournal journal{first, stride, base};
+    if (crosses) {
+        constexpr int m = kMaxWindow - 1;
+        const auto& draft = journal.at(m);
+        leap_finish_slice<true>(ph, draft.k, draft.decay, m, rank, ph->hdr.rank,
+            draft.d + slice * kDecodeRows, ph, &journal);
+        return;
+    }
+    for (int i = base; i < base + count; ++i) {
+        const auto& draft = journal.at(i);
+        const int m = i % kMaxWindow;
+        if (tid < kHeadDim) {
+            ph->journal[m].k[tid] = dev_bits_half(draft.k[tid]);
+            ph->journal[m].d[tid] = dev_bits_half(draft.d[tid]);
+        }
+        if (tid == 0) ph->decay[m] = draft.decay;
+    }
+    if (tid == 0) ph->hdr.j_count = (base + count) % kMaxWindow;
+}
+
+__global__ void __launch_bounds__(kHeadDim) leap_chain_keep_finish_musa_kernel(VerifyBatch batch,
+    const float* workspace, unsigned kept, int heads, int channels, int rank,
+    std::size_t layer_floats, std::size_t workspace_floats) {
+    const int slot = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
+    const int count = (kept >> (2 * slot)) & 3u;
+    if (!count) return;
+    const auto stride = verify_stride(heads, channels);
+    const float* record = workspace + blockIdx.z * workspace_floats + chain_position(batch.offers, slot).record * stride;
+    const auto* first = reinterpret_cast<const VerifyHead*>(record) + h;
+    const int base = first->anchor_count;
+    if (base >= kMaxWindow || base + count < kMaxWindow) return;
+    auto* ph = reinterpret_cast<PackedHead*>(batch.state[slot] + blockIdx.z * layer_floats) + h;
+    const ChainJournal journal{first, stride, base};
+    const int recent = min(rank, kMaxWindow);
+    constexpr int m = kMaxWindow - 1;
+    const auto& bd = journal.at(m);
+    for (int r = 0; r < recent; ++r) {
+        const int at = m - recent + 1 + r;
+        ph->comp_v[r][tid] = at == m ? bd.k[tid] : journal.key(ph, at, tid);
+    }
+    for (int r = recent; r < kMaxRank; ++r) ph->comp_v[r][tid] = 0.0f;
+    __syncthreads();
+    for (int i = base; i < base + count; ++i) {
+        if (i == kMaxWindow - 1) continue;
+        const auto& draft = journal.at(i);
+        const int j = i % kMaxWindow;
+        ph->journal[j].k[tid] = dev_bits_half(draft.k[tid]);
+        ph->journal[j].d[tid] = dev_bits_half(draft.d[tid]);
+        if (tid == 0) ph->decay[j] = draft.decay;
+    }
+    if (tid == 0) {
+        ph->hdr.rank = recent;
+        ph->hdr.j_count = (base + count) % kMaxWindow;
+    }
+}
+#endif
 
 __global__ void __launch_bounds__(kDecodeThreads) leap_verify_keep_sliced_kernel(VerifyBatch batch,
     const float* workspace, unsigned kept, int heads, int channels, int rank,
@@ -2072,8 +2931,14 @@ __global__ void __launch_bounds__(kStateThreads) leap_materialize_kernel(
 constexpr int kWyRows = 64;
 constexpr int kWyHalf = 32;
 constexpr int kWyChunks = 4;
+#if defined(__MUSA_BUILD__)
+constexpr int kWyValues = 16;
+constexpr int kWyThreads = 512;
+#else
 constexpr int kWyValues = 32;
 constexpr int kWyThreads = 256;
+#endif
+constexpr int kWyRowGroups = kWyValues / 8;
 constexpr int kWyGramThreads = 128;
 constexpr int kWyPanel = 16;
 constexpr int kWyGramPanel = 32;
@@ -2187,18 +3052,25 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
     const float* __restrict__ qkv, const float* __restrict__ beta, const WyChunk* __restrict__ coeff,
     float* __restrict__ fp32, float* __restrict__ out, int rows, int heads, int keys) {
     constexpr int C = kWyRows, H = kWyHalf, D = kHeadDim, V = kWyValues, P = kWyPanel;
+    constexpr int Waves = kWyThreads / H;
+    constexpr int VperW = V / Waves;
+    static_assert(V % Waves == 0, "kWyValues must be divisible by kWyThreads / kWyHalf");
     __shared__ WyTile tile;
     __shared__ float state[V][D], delta[V][C];
+#if defined(__MUSA_BUILD__)
+    __shared__ float s_bcast[2][Waves][VperW];
+#endif
     const int tid = threadIdx.x, lane = tid % H, wave = tid / H;
     const int h = blockIdx.x, first_j = blockIdx.y * V, hk = h % keys;
     const int width = (2 * keys + heads) * D, inner = heads * D;
     float* dst = fp32 + (std::size_t(h) * D + first_j) * D;
     for (int i = tid; i < V * D; i += kWyThreads) state[i / D][(i % D) ^ (i / D)] = dst[i];
+    __syncthreads();
     for (int first = 0; first < rows; first += C) {
         const int count = Full ? C : min(rows - first, C);
         const bool second = count > H;
         const auto& w = coeff[(first / C) * heads + h];
-        float d[2][4]{}, o[2][4]{};
+        float d[2][VperW]{}, o[2][VperW]{};
         for (int start = 0; start < D; start += P) {
             for (int i = tid; i < (second ? C : H) * P; i += kWyThreads) {
                 const int t = i / P, x = i % P;
@@ -2219,8 +3091,8 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
                 const float k1 = second ? tile.project.k[x][H + t] : 0.0f;
                 const float q1 = second ? tile.project.q[x][H + t] : 0.0f;
 #pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    const int j = wave * 4 + v;
+                for (int v = 0; v < VperW; ++v) {
+                    const int j = wave * VperW + v;
                     const float f = state[j][(start + x) ^ j];
                     d[0][v] = fmaf(f, k0, d[0][v]);
                     o[0][v] = fmaf(f, q0, o[0][v]);
@@ -2236,10 +3108,10 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
         for (int half = 0; half < 2; ++half) {
             const int r = half * H + lane;
             if (r >= count) continue;
-            const float* v = qkv + std::size_t(first + r) * width + 2 * keys * D + h * D + first_j + wave * 4;
+            const float* v = qkv + std::size_t(first + r) * width + 2 * keys * D + h * D + first_j + wave * VperW;
             const float p = w.prefix[r], b = beta[(first + r) * heads + h];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < VperW; ++j) {
                 d[half][j] = (v[j] - p * d[half][j]) * b;
                 o[half][j] *= p;
             }
@@ -2251,18 +3123,62 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
                 tile.solve[s][t] = s + source * H <= t + target * H && t + target * H < count
                     ? w.dots[stripe][s][t] : float2{0.0f, 0.0f};
             }
+#if defined(__MUSA_BUILD__)
+            // For stripe==1 (target=1, source=0), d[0] is completely fixed: stage once in unused delta[][]
+            // to eliminate all slow MUSA __shfl calls and per-step barriers in the inner loop.
+            // #pragma unroll 1 prevents mp_21 register explosion/local spill at kWyThreads=512 (68 regs, 0B spill).
+            if constexpr (stripe == 1) {
+#pragma unroll
+                for (int v = 0; v < VperW; ++v) delta[wave * VperW + v][lane] = d[0][v];
+            }
+            __syncthreads();
+            const int end = min(count - source * H, H);
+            if constexpr (stripe == 1) {
+#pragma unroll 1
+                for (int s = 0; s < end; ++s) {
+                    const auto a = tile.solve[s][lane];
+#pragma unroll
+                    for (int v = 0; v < VperW; ++v) {
+                        const float ds = delta[wave * VperW + v][s];
+                        d[target][v] = fmaf(-a.x, ds, d[target][v]);
+                        o[target][v] = fmaf(a.y, ds, o[target][v]);
+                    }
+                }
+            } else {
+                // Triangular stripes (0 and 2): double-buffered s_bcast[s & 1] avoids MUSA software __shfl
+                // with only one __syncthreads() per step and zero read/write hazards across consecutive steps.
+#pragma unroll 1
+                for (int s = 0; s < end; ++s) {
+                    const auto a = tile.solve[s][lane];
+                    const int slot = s & 1;
+                    if (lane == s) {
+#pragma unroll
+                        for (int v = 0; v < VperW; ++v) s_bcast[slot][wave][v] = d[source][v];
+                    }
+                    __syncthreads();
+#pragma unroll
+                    for (int v = 0; v < VperW; ++v) {
+                        const float ds = s_bcast[slot][wave][v];
+                        d[target][v] = fmaf(-a.x, ds, d[target][v]);
+                        o[target][v] = fmaf(a.y, ds, o[target][v]);
+                    }
+                }
+            }
+            __syncthreads();
+#else
             __syncthreads();
             const int end = min(count - source * H, H);
             for (int s = 0; s < end; ++s) {
                 const auto a = tile.solve[s][lane];
 #pragma unroll
-                for (int v = 0; v < 4; ++v) {
+                for (int v = 0; v < VperW; ++v) {
                     const float ds = __shfl(d[source][v], s, H);
                     d[target][v] = fmaf(-a.x, ds, d[target][v]);
                     o[target][v] = fmaf(a.y, ds, o[target][v]);
                 }
             }
             __syncthreads();
+#endif
         };
         solve(std::integral_constant<int, 0>{});
         if (second) {
@@ -2275,17 +3191,56 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
             if (r >= count) continue;
             const float g = w.carry[r];
 #pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                const int j = wave * 4 + v;
+            for (int v = 0; v < VperW; ++v) {
+                const int j = wave * VperW + v;
                 delta[j][r ^ j] = g * d[half][v];
                 out[std::size_t(first + r) * inner + h * D + first_j + j] = o[half][v];
             }
         }
         __syncthreads();
         // S_out = prefix(last) * S_in + K^T (D(last,t) * d).
-        const int x0 = tid % 8 + (wave / 4) * 32;
-        const int j0 = (lane / 8) + (wave % 4) * 8;
         const float past = w.prefix[count - 1];
+#if defined(__MUSA_BUILD__)
+        constexpr int elems_per_t = (V * C) / kWyThreads;
+        static_assert((V * C) % kWyThreads == 0, "MUSA carry requires (V * C) divisible by kWyThreads");
+        for (int start = 0; start < D; start += C) {
+            float f[elems_per_t];
+#pragma unroll
+            for (int e = 0; e < elems_per_t; ++e) {
+                const int idx = tid + e * kWyThreads;
+                const int j = idx / C, x = idx % C;
+                f[e] = past * state[j][(start + x) ^ j];
+            }
+            for (int half = 0; half * H < count; ++half) {
+                const int limit = min(count - half * H, H);
+                for (int i = tid; i < limit * C; i += kWyThreads) {
+                    const int t = i / C, x = i % C;
+                    tile.carry[t][x] = qkv[std::size_t(first + half * H + t) * width + (keys + hk) * D + start + x];
+                }
+                __syncthreads();
+#pragma unroll 4
+                for (int t = 0; t < limit; ++t) {
+                    const int r = half * H + t;
+#pragma unroll
+                    for (int e = 0; e < elems_per_t; ++e) {
+                        const int idx = tid + e * kWyThreads;
+                        const int j = idx / C, x = idx % C;
+                        f[e] = fmaf(delta[j][r ^ j], tile.carry[t][x], f[e]);
+                    }
+                }
+                __syncthreads();
+            }
+#pragma unroll
+            for (int e = 0; e < elems_per_t; ++e) {
+                const int idx = tid + e * kWyThreads;
+                const int j = idx / C, x = idx % C;
+                state[j][(start + x) ^ j] = f[e];
+            }
+            __syncthreads();
+        }
+#else
+        const int x0 = tid % 8 + (wave / kWyRowGroups) * 32;
+        const int j0 = (lane / 8) + (wave % kWyRowGroups) * 8;
         for (int start = 0; start < D; start += C) {
             float f[2][4];
 #pragma unroll
@@ -2320,6 +3275,7 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
             }
             __syncthreads();
         }
+#endif
     }
     for (int i = tid; i < V * D; i += kWyThreads) dst[i] = state[i / D][(i % D) ^ (i / D)];
 }
@@ -2391,9 +3347,16 @@ void leap_gdn_step(
         else
             leap_gdn_prepare_heads<kStateThreads><<<std::max(n_head, k_heads), kStateThreads, 0, st>>>(
                 s, qkv, alpha, beta, dt, a, n_head, k_heads, window, rank, norm_eps);
+#if defined(__MUSA_BUILD__)
+        leap_gdn_skinny_slice_musa_kernel<<<n_head * kDecodeSlices, kDecodeThreads, 0, st>>>(
+            qkv, alpha, beta, s, out, k_heads, window, rank, out_q8);
+        leap_gdn_skinny_finish_musa_kernel<<<n_head, kHeadDim, 0, st>>>(
+            qkv, alpha, s, out, k_heads, window, rank, z, o_norm, norm_eps, cfg.output_sigmoid, out_q8);
+#else
         leap_gdn_skinny_kernel<<<n_head * kDecodeSlices, kDecodeThreads, 0, st>>>(
             qkv, alpha, beta, s, out, k_heads, window, rank, z, o_norm, norm_eps, cfg.output_sigmoid,
             out_q8);
+#endif
     } else {
         leap_gdn_norm_kernel<true><<<rows * k_heads, kHeadDim, 0, st>>>(
             qkv, k_heads, row_n, norm_eps, alpha, beta, dt, a, n_head);
@@ -2404,6 +3367,249 @@ void leap_gdn_step(
             out, z, o_norm, norm_eps, cfg.output_sigmoid, out_q8);
     }
     check_hip(hipGetLastError(), "leap_gdn_step");
+}
+
+template <bool InitHead>
+__global__ void __launch_bounds__(kHeadDim) leap_q4_conv_l2_gates_kernel(
+    const float* __restrict__ qkv_gate, const float* __restrict__ beta_alpha,
+    const float* __restrict__ conv_w, float* __restrict__ past,
+    float* __restrict__ qkv_out, float* __restrict__ alpha_out, float* __restrict__ beta_out,
+    const float* __restrict__ dt, const float* __restrict__ a,
+    int k_heads, int v_heads, int rows, float eps,
+    float* __restrict__ snap_past, std::size_t stride, unsigned snaps,
+    float* __restrict__ state = nullptr, int rank = 0) {
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int b = blockIdx.x;
+    const int d = threadIdx.x;
+
+    if (b == conv_heads) {
+        const int total = rows * v_heads;
+        for (int at = d; at < total; at += blockDim.x) {
+            const int t = at / v_heads;
+            const int h = at - t * v_heads;
+            const float* ba = beta_alpha + std::size_t(t) * std::size_t(2 * v_heads);
+            const float raw_b = ba[h];
+            const float raw_a = ba[v_heads + h];
+            const float g = raw_a + dt[h];
+            alpha_out[at] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
+            beta_out[at] = dev_sigmoid(raw_b);
+        }
+        return;
+    }
+
+    __shared__ float part[4];
+    const int conv_dim = conv_heads * kHeadDim;
+    const int d_inner = v_heads * kHeadDim;
+    const std::size_t qg_stride = std::size_t(conv_dim + d_inner);
+    const int c = b * kHeadDim + d;
+    const bool is_q = b < k_heads;
+    const bool is_qk = b < 2 * k_heads;
+    const float q_scale = 1.0f / sqrtf(float(kHeadDim));
+
+    const float* wc = conv_w + std::size_t(c) * 4;
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    float* st = past + std::size_t(c) * 3;
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+
+    for (int t = 0; t < rows; ++t) {
+        const float v = qkv_gate[std::size_t(t) * qg_stride + c];
+        const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+        if (float* sp = leap_snap_of(snap_past, stride, snaps, t)) {
+            float* dst = sp + std::size_t(c) * 3;
+            dst[0] = s0;
+            dst[1] = s1;
+            dst[2] = s2;
+        }
+        float y = sum * dev_sigmoid(sum);
+        if (is_qk) {
+            const float ss = block_sum_128(y * y, part);
+            y = y / sqrtf(ss + eps);
+            if (is_q) y *= q_scale;
+        }
+        qkv_out[std::size_t(t) * conv_dim + c] = y;
+    }
+    st[0] = s0;
+    st[1] = s1;
+    st[2] = s2;
+
+    if constexpr (InitHead) {
+        if (b < v_heads) {
+            auto* ph = reinterpret_cast<PackedHead*>(state + std::size_t(b) * kPackedHeadFloats);
+            if (ph->hdr.magic != kPackMagic && zero_slot(reinterpret_cast<const float*>(ph))) {
+                if (d == 0) ph->hdr = {kPackMagic, 0, static_cast<unsigned>(rank)};
+                for (auto& sm : ph->smooth) sm[d] = dev_bits_half(1.0f);
+                for (int i = d; i < kHeadDim * kGroupsPerRow; i += kHeadDim)
+                    ph->group_scale[i / kGroupsPerRow][i % kGroupsPerRow] = dev_bits_half(1.0f);
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kStateThreads) leap_q4_repair_heads_kernel(
+    float* __restrict__ state, int heads, int window, int rank) {
+    const int h = blockIdx.x, tid = threadIdx.x;
+    if (h >= heads) return;
+    auto* ph = reinterpret_cast<PackedHead*>(state + std::size_t(h) * kPackedHeadFloats);
+    const auto header = ph->hdr;
+    if (header.magic == kPackMagic) {
+        if (header.j_count < static_cast<unsigned>(window) || header.j_count >= kMaxWindow ||
+            header.rank > kMaxRank) return;
+        __shared__ CommitTile tile;
+        float c[kTileKeys];
+        load_boundary(ph, c, header.rank, header.j_count, tid / kRowLanes);
+        commit_window<false>(ph, c, rank, tile);
+        if (tid == 0) ph->hdr.j_count = 0;
+        return;
+    }
+    if (!zero_slot(reinterpret_cast<const float*>(ph))) return;
+    if (tid == 0) ph->hdr = {kPackMagic, 0, static_cast<unsigned>(rank)};
+    if (tid < kHeadDim) for (auto& sm : ph->smooth) sm[tid] = dev_bits_half(1.0f);
+    for (int i = tid; i < kHeadDim * kGroupsPerRow; i += kStateThreads)
+        ph->group_scale[i / kGroupsPerRow][i % kGroupsPerRow] = dev_bits_half(1.0f);
+}
+
+__global__ void __launch_bounds__(kStateThreads) leap_q4_repair_seqs_heads_kernel(
+    const SeqBatch seqs, int heads, int window, int rank) {
+    const int h = blockIdx.x, seq = blockIdx.y, tid = threadIdx.x;
+    if (seq >= seqs.n || h >= heads) return;
+    float* state = seqs.state[seq];
+    if (!state) return;
+    auto* ph = reinterpret_cast<PackedHead*>(state + std::size_t(h) * kPackedHeadFloats);
+    const auto header = ph->hdr;
+    if (header.magic == kPackMagic) {
+        if (header.j_count < static_cast<unsigned>(window) || header.j_count >= kMaxWindow ||
+            header.rank > kMaxRank) return;
+        __shared__ CommitTile tile;
+        float c[kTileKeys];
+        load_boundary(ph, c, header.rank, header.j_count, tid / kRowLanes);
+        commit_window<false>(ph, c, rank, tile);
+        if (tid == 0) ph->hdr.j_count = 0;
+        return;
+    }
+    if (!zero_slot(reinterpret_cast<const float*>(ph))) return;
+    if (tid == 0) ph->hdr = {kPackMagic, 0, static_cast<unsigned>(rank)};
+    if (tid < kHeadDim) for (auto& sm : ph->smooth) sm[tid] = dev_bits_half(1.0f);
+    for (int i = tid; i < kHeadDim * kGroupsPerRow; i += kStateThreads)
+        ph->group_scale[i / kGroupsPerRow][i % kGroupsPerRow] = dev_bits_half(1.0f);
+}
+
+template <bool QUANT>
+__global__ void __launch_bounds__(kHeadDim) leap_q4_out_sigmoid_quant_kernel(
+    float* __restrict__ out, const float* __restrict__ qkv_gate,
+    const float* __restrict__ o_norm, LeapQ8Block* __restrict__ out_xq,
+    int v_heads, int conv_dim, float eps, bool output_sigmoid) {
+    __shared__ float part[4];
+    const int bh = blockIdx.x;
+    const int t = bh / v_heads;
+    const int h = bh - t * v_heads;
+    const int d = threadIdx.x;
+    const int d_inner = v_heads * kHeadDim;
+    const std::size_t qg_stride = std::size_t(conv_dim + d_inner);
+
+    const std::size_t at = std::size_t(bh) * kHeadDim + d;
+    const float o = out[at];
+    const float os = block_sum_128(o * o, part);
+    const float z = qkv_gate[std::size_t(t) * qg_stride + std::size_t(conv_dim) + std::size_t(h) * kHeadDim + d];
+    const float y = o / sqrtf(os / float(kHeadDim) + eps) * o_norm[d] * dev_output_gate(z, output_sigmoid);
+    out[at] = y;
+    if constexpr (QUANT) {
+        LeapQ8Block* q_row = out_xq + std::size_t(t) * (d_inner >> 5);
+#if defined(__MUSA_BUILD__)
+        leap_q8_put_128_musa(q_row, h * kHeadDim + d, y);
+#else
+        leap_q8_put(q_row, h * kHeadDim + d, y);
+#endif
+    }
+}
+
+void leap_q4_gdn_decode_fused(
+    const float* qkv_gate,
+    const float* beta_alpha,
+    const float* conv_w,
+    float* past,
+    float* qkv_tmp,
+    float* alpha_tmp,
+    float* beta_tmp,
+    const float* dt,
+    const float* a,
+    float* state,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_past,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    const Config& cfg,
+    bool need_repair) {
+    if (rows <= 0) return;
+    require_arg(s_dim == kHeadDim, "leap_q4_gdn_decode_fused: requires s_dim == 128");
+    require_arg(v_heads > 0 && k_heads > 0, "leap_q4_gdn_decode_fused: heads must be positive");
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * kHeadDim;
+    const int window = std::max(1, std::min(kMaxWindow, cfg.window));
+    const int rank = std::max(0, std::min(kMaxRank, cfg.rank));
+    const unsigned sn_p = snap_past ? snaps : 0u;
+    const unsigned sn_s = snap_state ? snaps : 0u;
+    const hipStream_t st = as_stream(stream);
+
+    if (rows == 1 && !sn_s && v_heads >= 16 && (window == kMaxWindow || !need_repair)) {
+        leap_q4_conv_l2_gates_kernel<true><<<conv_heads + 1, kHeadDim, 0, st>>>(
+            qkv_gate, beta_alpha, conv_w, past, qkv_tmp, alpha_tmp, beta_tmp, dt, a,
+            k_heads, v_heads, rows, eps, snap_past, stride, sn_p, state, rank);
+#if defined(__MUSA_BUILD__)
+        leap_gdn_skinny_slice_musa_kernel<<<v_heads * kDecodeSlices, kDecodeThreads, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, state, out, k_heads, window, rank, out_xq);
+        leap_gdn_skinny_finish_musa_kernel<<<v_heads, kHeadDim, 0, st>>>(
+            qkv_tmp, alpha_tmp, state, out, k_heads, window, rank,
+            qkv_gate + conv_dim, o_norm, eps, cfg.output_sigmoid, out_xq);
+#else
+        leap_gdn_skinny_kernel<<<v_heads * kDecodeSlices, kDecodeThreads, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, state, out, k_heads, window, rank,
+            qkv_gate + conv_dim, o_norm, eps, cfg.output_sigmoid, out_xq);
+#endif
+    } else if (rows == 1 && !sn_s && v_heads >= 16) {
+        leap_q4_conv_l2_gates_kernel<false><<<conv_heads + 1, kHeadDim, 0, st>>>(
+            qkv_gate, beta_alpha, conv_w, past, qkv_tmp, alpha_tmp, beta_tmp, dt, a,
+            k_heads, v_heads, rows, eps, snap_past, stride, sn_p);
+        leap_q4_repair_heads_kernel<<<v_heads, kStateThreads, 0, st>>>(state, v_heads, window, rank);
+#if defined(__MUSA_BUILD__)
+        leap_gdn_skinny_slice_musa_kernel<<<v_heads * kDecodeSlices, kDecodeThreads, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, state, out, k_heads, window, rank, out_xq);
+        leap_gdn_skinny_finish_musa_kernel<<<v_heads, kHeadDim, 0, st>>>(
+            qkv_tmp, alpha_tmp, state, out, k_heads, window, rank,
+            qkv_gate + conv_dim, o_norm, eps, cfg.output_sigmoid, out_xq);
+#else
+        leap_gdn_skinny_kernel<<<v_heads * kDecodeSlices, kDecodeThreads, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, state, out, k_heads, window, rank,
+            qkv_gate + conv_dim, o_norm, eps, cfg.output_sigmoid, out_xq);
+#endif
+    } else {
+        leap_q4_conv_l2_gates_kernel<false><<<conv_heads + 1, kHeadDim, 0, st>>>(
+            qkv_gate, beta_alpha, conv_w, past, qkv_tmp, alpha_tmp, beta_tmp, dt, a,
+            k_heads, v_heads, rows, eps, snap_past, stride, sn_p);
+        leap_gdn_state_kernel<<<v_heads, kStateThreads, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, state, out, v_heads, k_heads, rows,
+            snap_state, stride, sn_s, window, rank, cfg.output_sigmoid);
+        if (out_xq)
+            leap_q4_out_sigmoid_quant_kernel<true><<<rows * v_heads, kHeadDim, 0, st>>>(
+                out, qkv_gate, o_norm, static_cast<LeapQ8Block*>(out_xq),
+                v_heads, conv_dim, eps, cfg.output_sigmoid);
+        else
+            leap_q4_out_sigmoid_quant_kernel<false><<<rows * v_heads, kHeadDim, 0, st>>>(
+                out, qkv_gate, o_norm, nullptr,
+                v_heads, conv_dim, eps, cfg.output_sigmoid);
+    }
+    check_hip(hipGetLastError(), "leap_q4_gdn_decode_fused");
 }
 
 void leap_gdn_step_seqs(
@@ -2423,7 +3629,8 @@ void leap_gdn_step_seqs(
     float norm_eps,
     void* stream,
     const Config& cfg,
-    void* out_q8) {
+    void* out_q8,
+    bool need_repair) {
     if (rows <= 0) return;
     require_arg(dim == kHeadDim, "leap_gdn_step_seqs: requires dim == 128");
     require_arg(seqs.n >= 1 && seqs.n <= SeqBatch::kMax, "leap_gdn_step_seqs: 1 to 32 sequences");
@@ -2433,13 +3640,135 @@ void leap_gdn_step_seqs(
     const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(n_head)) * std::size_t(kHeadDim);
     const hipStream_t st = as_stream(stream);
 
-    leap_gdn_norm_kernel<true><<<static_cast<unsigned>(rows * k_heads), kHeadDim, 0, st>>>(
-        qkv, k_heads, row_n, norm_eps, alpha, beta, dt, a, n_head);
-    const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(seqs.n));
-    leap_gdn_state_seqs_kernel<<<grid, kStateThreads, 0, st>>>(
-        qkv, alpha, beta, seqs, out, n_head, k_heads, window, rank, z, o_norm, norm_eps,
-        cfg.output_sigmoid, out_q8);
+    bool skinny_seqs = (n_head >= 16);
+    for (int i = 0; i < seqs.n && skinny_seqs; ++i) {
+        if (seqs.rows[i] != 1 || seqs.snap[i] != nullptr) skinny_seqs = false;
+    }
+    if (skinny_seqs) {
+        leap_gdn_prepare_seqs_heads<<<
+            dim3(static_cast<unsigned>(std::max(n_head, k_heads)), static_cast<unsigned>(seqs.n)),
+            kHeadDim, 0, st>>>(
+            seqs, qkv, k_heads, row_n, norm_eps, alpha, beta, dt, a, n_head, rank);
+        if (window < kMaxWindow && need_repair) {
+            leap_q4_repair_seqs_heads_kernel<<<
+                dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(seqs.n)),
+                kStateThreads, 0, st>>>(seqs, n_head, window, rank);
+        }
+#if defined(__MUSA_BUILD__)
+        leap_gdn_skinny_seqs_slice_musa_kernel<<<
+            dim3(static_cast<unsigned>(n_head * kDecodeSlices), static_cast<unsigned>(seqs.n)),
+            kDecodeThreads, 0, st>>>(
+            qkv, alpha, beta, seqs, out, n_head, k_heads, window, rank, out_q8);
+        leap_gdn_skinny_seqs_finish_musa_kernel<<<
+            dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(seqs.n)),
+            kHeadDim, 0, st>>>(
+            qkv, alpha, seqs, out, n_head, k_heads, window, rank, z, o_norm, norm_eps,
+            cfg.output_sigmoid, out_q8);
+#else
+        leap_gdn_skinny_seqs_kernel<<<
+            dim3(static_cast<unsigned>(n_head * kDecodeSlices), static_cast<unsigned>(seqs.n)),
+            kDecodeThreads, 0, st>>>(
+            qkv, alpha, beta, seqs, out, n_head, k_heads, window, rank, z, o_norm, norm_eps,
+            cfg.output_sigmoid, out_q8);
+#endif
+    } else {
+        leap_gdn_norm_kernel<true><<<static_cast<unsigned>(rows * k_heads), kHeadDim, 0, st>>>(
+            qkv, k_heads, row_n, norm_eps, alpha, beta, dt, a, n_head);
+        const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(seqs.n));
+        leap_gdn_state_seqs_kernel<<<grid, kStateThreads, 0, st>>>(
+            qkv, alpha, beta, seqs, out, n_head, k_heads, window, rank, z, o_norm, norm_eps,
+            cfg.output_sigmoid, out_q8);
+    }
     check_hip(hipGetLastError(), "leap_gdn_step_seqs");
+}
+
+void leap_q4_gdn_step_seqs_fused(
+    const float* qkv_gate,
+    const float* beta_alpha,
+    const float* conv_w,
+    float* const* past,
+    float* const* past_snap,
+    float* qkv_tmp,
+    float* alpha_tmp,
+    float* beta_tmp,
+    const float* dt,
+    const float* a,
+    const SeqBatch& seqs,
+    const float* o_norm,
+    float* out,
+    int dim,
+    int n_head,
+    int k_heads,
+    int rows,
+    float norm_eps,
+    void* stream,
+    const Config& cfg,
+    void* out_q8,
+    bool need_repair) {
+    if (rows <= 0) return;
+    require_arg(dim == kHeadDim, "leap_q4_gdn_step_seqs_fused: requires dim == 128");
+    require_arg(seqs.n >= 1 && seqs.n <= SeqBatch::kMax, "leap_q4_gdn_step_seqs_fused: 1 to 32 sequences");
+    require_arg(n_head > 0 && k_heads > 0, "leap_q4_gdn_step_seqs_fused: n_head and k_heads must be positive");
+    const int window = std::max(1, std::min(kMaxWindow, cfg.window));
+    const int rank = std::max(0, std::min(kMaxRank, cfg.rank));
+    const int conv_heads = 2 * k_heads + n_head;
+    const std::size_t conv_dim = std::size_t(conv_heads) * std::size_t(kHeadDim);
+    const std::size_t d_inner = std::size_t(n_head) * std::size_t(kHeadDim);
+    const std::size_t qg_stride = conv_dim + d_inner;
+    const float* z = qkv_gate + conv_dim;
+    const hipStream_t st = as_stream(stream);
+
+    SeqConvBatch conv_batch{};
+    for (int i = 0; i < seqs.n; ++i) {
+        conv_batch.past[i] = past[i];
+        conv_batch.snap[i] = past_snap ? past_snap[i] : nullptr;
+    }
+
+    bool skinny_seqs = (n_head >= 16);
+    for (int i = 0; i < seqs.n && skinny_seqs; ++i) {
+        if (seqs.rows[i] != 1 || seqs.snap[i] != nullptr) skinny_seqs = false;
+    }
+    const dim3 conv_grid(static_cast<unsigned>(conv_heads), static_cast<unsigned>(seqs.n));
+    if (skinny_seqs) {
+        if (window == kMaxWindow || !need_repair) {
+            leap_q4_conv_norm_gates_seqs_kernel<true><<<conv_grid, kHeadDim, 0, st>>>(
+                qkv_gate, beta_alpha, conv_w, conv_batch, seqs, qkv_tmp, alpha_tmp, beta_tmp,
+                dt, a, n_head, k_heads, norm_eps, rank);
+        } else {
+            leap_q4_conv_norm_gates_seqs_kernel<false><<<conv_grid, kHeadDim, 0, st>>>(
+                qkv_gate, beta_alpha, conv_w, conv_batch, seqs, qkv_tmp, alpha_tmp, beta_tmp,
+                dt, a, n_head, k_heads, norm_eps, rank);
+            leap_q4_repair_seqs_heads_kernel<<<
+                dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(seqs.n)),
+                kStateThreads, 0, st>>>(seqs, n_head, window, rank);
+        }
+#if defined(__MUSA_BUILD__)
+        leap_gdn_skinny_seqs_slice_musa_kernel<<<
+            dim3(static_cast<unsigned>(n_head * kDecodeSlices), static_cast<unsigned>(seqs.n)),
+            kDecodeThreads, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, seqs, out, n_head, k_heads, window, rank, out_q8);
+        leap_gdn_skinny_seqs_finish_musa_kernel<<<
+            dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(seqs.n)),
+            kHeadDim, 0, st>>>(
+            qkv_tmp, alpha_tmp, seqs, out, n_head, k_heads, window, rank, z, o_norm, norm_eps,
+            cfg.output_sigmoid, out_q8, qg_stride);
+#else
+        leap_gdn_skinny_seqs_kernel<<<
+            dim3(static_cast<unsigned>(n_head * kDecodeSlices), static_cast<unsigned>(seqs.n)),
+            kDecodeThreads, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, seqs, out, n_head, k_heads, window, rank, z, o_norm, norm_eps,
+            cfg.output_sigmoid, out_q8, qg_stride);
+#endif
+    } else {
+        leap_q4_conv_norm_gates_seqs_kernel<false><<<conv_grid, kHeadDim, 0, st>>>(
+            qkv_gate, beta_alpha, conv_w, conv_batch, seqs, qkv_tmp, alpha_tmp, beta_tmp,
+            dt, a, n_head, k_heads, norm_eps, rank);
+        const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(seqs.n));
+        leap_gdn_state_seqs_kernel<<<grid, kStateThreads, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, seqs, out, n_head, k_heads, window, rank, z, o_norm, norm_eps,
+            cfg.output_sigmoid, out_q8, qg_stride);
+    }
+    check_hip(hipGetLastError(), "leap_q4_gdn_step_seqs_fused");
 }
 
 std::size_t leap_gdn_verify_bytes(int max_offers, int heads, int channels) {
@@ -2453,22 +3782,33 @@ static void launch_verify_layer(Batch batch, int slots, float* workspace,
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
     float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
-    void* out_q8) {
+    void* out_q8, int proj_stride, const float* alpha_in, const float* beta_in, int gate_stride) {
     const int channels = (2 * keys + heads) * kHeadDim;
     const int window = std::max(1, std::min(kMaxWindow, cfg.window));
     const int rank = std::max(0, std::min(kMaxRank, cfg.rank));
     const auto st = as_stream(stream);
     const bool sliced = window == kMaxWindow;
+    const int z_stride = proj_stride;
     leap_verify_prepare_kernel<<<dim3(std::max(heads, keys), slots), kHeadDim, 0, st>>>(
-        batch, workspace, proj, conv, qkv, alpha, beta, dt, a, heads, keys, channels, rank, eps, sliced);
-    if (sliced)
+        batch, workspace, proj, conv, qkv, alpha, beta, dt, a, heads, keys, channels, rank, eps, sliced,
+        proj_stride, alpha_in, beta_in, gate_stride);
+    if (sliced) {
+#if defined(__MUSA_BUILD__)
+        leap_verify_sliced_slice_musa_kernel<<<dim3(heads * kDecodeSlices, slots), kDecodeThreads, 0, st>>>(
+            batch, workspace, qkv, alpha, beta, out, heads, keys, channels, rank, out_q8);
+        leap_verify_sliced_finish_musa_kernel<<<dim3(heads, slots), kDecodeThreads, 0, st>>>(
+            batch, qkv, alpha, z, o_norm, out, heads, keys, channels, rank, eps,
+            cfg.output_sigmoid, out_q8, z_stride);
+#else
         leap_verify_sliced_kernel<<<dim3(heads * kDecodeSlices, slots), kDecodeThreads, 0, st>>>(
             batch, workspace, qkv, alpha, beta, z, o_norm, out, heads, keys, channels, rank, eps,
-            cfg.output_sigmoid, out_q8);
-    else
+            cfg.output_sigmoid, out_q8, z_stride);
+#endif
+    } else {
         leap_verify_state_kernel<<<dim3(heads, slots), kStateThreads, 0, st>>>(
             batch, workspace, qkv, alpha, beta, z, o_norm, out, heads, keys, channels, window, rank, eps,
-            cfg.output_sigmoid, out_q8);
+            cfg.output_sigmoid, out_q8, z_stride);
+    }
     check_hip(hipGetLastError(), "leap_gdn_verify_layer");
 }
 
@@ -2476,20 +3816,22 @@ void leap_gdn_verify_layer(const VerifyBatch& batch, float* workspace,
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
     float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
-    void* out_q8) {
+    void* out_q8, int proj_stride, const float* alpha_in, const float* beta_in, int gate_stride) {
     require_arg(batch.n > 0 && batch.n <= VerifyBatch::kMax && !(batch.offers >> batch.n) &&
                     heads > 0 && keys > 0 && (!batch.offers || workspace), "leap_gdn_verify_layer: invalid batch");
     launch_verify_layer(batch, batch.n, workspace, proj, conv, qkv, alpha, beta, dt, a, z,
-                        o_norm, out, heads, keys, eps, stream, cfg, out_q8);
+                        o_norm, out, heads, keys, eps, stream, cfg, out_q8,
+                        proj_stride, alpha_in, beta_in, gate_stride);
 }
 
 void leap_gdn_verify_layer_device(const VerifyBatch* batch, int slots, float* workspace,
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
     float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
-    void* out_q8) {
+    void* out_q8, int proj_stride, const float* alpha_in, const float* beta_in, int gate_stride) {
     launch_verify_layer(batch, slots, workspace, proj, conv, qkv, alpha, beta, dt, a, z,
-                        o_norm, out, heads, keys, eps, stream, cfg, out_q8);
+                        o_norm, out, heads, keys, eps, stream, cfg, out_q8,
+                        proj_stride, alpha_in, beta_in, gate_stride);
 }
 
 void leap_gdn_verify_keep(const VerifyBatch& batch, const float* workspace, unsigned kept,
@@ -2499,12 +3841,21 @@ void leap_gdn_verify_keep(const VerifyBatch& batch, const float* workspace, unsi
     const int window = std::max(1, std::min(kMaxWindow, cfg.window));
     const int rank = std::max(0, std::min(kMaxRank, cfg.rank));
     const int channels = (2 * keys + heads) * kHeadDim;
-    if (window == kMaxWindow)
-        leap_verify_keep_sliced_kernel<<<dim3(heads * kDecodeSlices, batch.n), kDecodeThreads, 0, as_stream(stream)>>>(
+    const auto st = as_stream(stream);
+    if (window == kMaxWindow) {
+#if defined(__MUSA_BUILD__)
+        leap_verify_keep_sliced_slice_musa_kernel<<<dim3(heads * kDecodeSlices, batch.n), kDecodeThreads, 0, st>>>(
             batch, workspace, kept, heads, channels, rank, 0, 0);
-    else
-        leap_verify_keep_kernel<<<dim3(heads, batch.n), kStateThreads, 0, as_stream(stream)>>>(
+        leap_verify_keep_sliced_finish_musa_kernel<<<dim3(heads, batch.n), kHeadDim, 0, st>>>(
+            batch, workspace, kept, heads, channels, rank, 0, 0);
+#else
+        leap_verify_keep_sliced_kernel<<<dim3(heads * kDecodeSlices, batch.n), kDecodeThreads, 0, st>>>(
+            batch, workspace, kept, heads, channels, rank, 0, 0);
+#endif
+    } else {
+        leap_verify_keep_kernel<<<dim3(heads, batch.n), kStateThreads, 0, st>>>(
             batch, workspace, kept, heads, channels, window, rank);
+    }
     check_hip(hipGetLastError(), "leap_gdn_verify_keep");
 }
 
@@ -2516,8 +3867,16 @@ void leap_gdn_verify_keep_layers(const VerifyBatch& batch, const float* workspac
     if (!kept) return;
     const int channels = (2 * keys + heads) * kHeadDim;
     const int rank = std::max(0, std::min(kMaxRank, cfg.rank));
-    leap_verify_keep_sliced_kernel<<<dim3(heads * kDecodeSlices, batch.n, layers), kDecodeThreads, 0, as_stream(stream)>>>(
+    const auto st = as_stream(stream);
+#if defined(__MUSA_BUILD__)
+    leap_verify_keep_sliced_slice_musa_kernel<<<dim3(heads * kDecodeSlices, batch.n, layers), kDecodeThreads, 0, st>>>(
         batch, workspace, kept, heads, channels, rank, layer_floats, workspace_floats);
+    leap_verify_keep_sliced_finish_musa_kernel<<<dim3(heads, batch.n, layers), kHeadDim, 0, st>>>(
+        batch, workspace, kept, heads, channels, rank, layer_floats, workspace_floats);
+#else
+    leap_verify_keep_sliced_kernel<<<dim3(heads * kDecodeSlices, batch.n, layers), kDecodeThreads, 0, st>>>(
+        batch, workspace, kept, heads, channels, rank, layer_floats, workspace_floats);
+#endif
     check_hip(hipGetLastError(), "leap_gdn_verify_keep_layers");
 }
 
@@ -2545,18 +3904,28 @@ static void launch_chain_layer(Batch batch, int slots, float* workspace, PackedH
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
     float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
-    void* out_q8) {
+    void* out_q8, int proj_stride, const float* alpha_in, const float* beta_in, int gate_stride) {
     require_arg(slots > 0 && slots <= VerifyBatch::kMax && heads > 0 && keys > 0 && cfg.window == kMaxWindow,
         "leap_gdn_verify_v2: invalid geometry or window");
     const int channels = (2 * keys + heads) * kHeadDim;
     const int rank = std::clamp(cfg.rank, 0, kMaxRank);
     const auto st = as_stream(stream);
+    const int z_stride = proj_stride;
     const dim3 grid(heads * kDecodeSlices, slots);
     leap_chain_prepare_kernel<<<dim3(std::max(heads, keys), slots), kHeadDim, 0, st>>>(
-        batch, workspace, proj, conv, qkv, alpha, beta, dt, a, heads, keys, channels, rank, eps);
+        batch, workspace, proj, conv, qkv, alpha, beta, dt, a, heads, keys, channels, rank, eps,
+        proj_stride, alpha_in, beta_in, gate_stride);
+#if defined(__MUSA_BUILD__)
+    leap_verify_chain_slice_musa_kernel<<<grid, kDecodeThreads, 0, st>>>(
+        batch, workspace, virtual_heads, qkv, alpha, beta, out, heads, keys, channels, rank, out_q8);
+    leap_verify_chain_finish_musa_kernel<<<dim3(heads, slots), kDecodeThreads, 0, st>>>(
+        batch, qkv, alpha, z, o_norm, out, heads, keys, channels, rank, eps,
+        cfg.output_sigmoid, out_q8, z_stride);
+#else
     leap_verify_chain_kernel<<<grid, kDecodeThreads, 0, st>>>(
         batch, workspace, virtual_heads, qkv, alpha, beta, z, o_norm, out, heads, keys, channels, rank, eps,
-        cfg.output_sigmoid, out_q8);
+        cfg.output_sigmoid, out_q8, z_stride);
+#endif
     check_hip(hipGetLastError(), "leap_gdn_verify_layer_v2");
 }
 
@@ -2564,20 +3933,22 @@ void leap_gdn_verify_layer_v2(const VerifyBatch& batch, float* workspace, Packed
     const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
     float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
-    void* out_q8) {
+    void* out_q8, int proj_stride, const float* alpha_in, const float* beta_in, int gate_stride) {
     const int steps = chain_steps(batch, 0);
     require_arg((!steps || workspace) && (steps < 2 || virtual_heads), "leap_gdn_verify_v2: missing workspace");
     launch_chain_layer(batch, batch.n, workspace, virtual_heads, proj, conv, qkv,
-        alpha, beta, dt, a, z, o_norm, out, heads, keys, eps, stream, cfg, out_q8);
+        alpha, beta, dt, a, z, o_norm, out, heads, keys, eps, stream, cfg, out_q8,
+        proj_stride, alpha_in, beta_in, gate_stride);
 }
 
 void leap_gdn_verify_layer_device_v2(const VerifyBatch* batch, int slots, float* workspace,
     PackedHead* virtual_heads, const float* proj, const float* conv, float* qkv, float* alpha, float* beta,
     const float* dt, const float* a, const float* z, const float* o_norm,
     float* out, int heads, int keys, float eps, void* stream, const Config& cfg,
-    void* out_q8) {
+    void* out_q8, int proj_stride, const float* alpha_in, const float* beta_in, int gate_stride) {
     launch_chain_layer(batch, slots, workspace, virtual_heads, proj, conv, qkv, alpha, beta,
-        dt, a, z, o_norm, out, heads, keys, eps, stream, cfg, out_q8);
+        dt, a, z, o_norm, out, heads, keys, eps, stream, cfg, out_q8,
+        proj_stride, alpha_in, beta_in, gate_stride);
 }
 
 void leap_gdn_verify_keep_layers_v2(const VerifyBatch& batch, const float* workspace, unsigned kept,
@@ -2587,8 +3958,17 @@ void leap_gdn_verify_keep_layers_v2(const VerifyBatch& batch, const float* works
     chain_steps(batch, kept);
     require_arg(cfg.window == kMaxWindow && layers > 0, "leap_gdn_verify_keep_layers_v2: invalid geometry or window");
     const int channels = (2 * keys + heads) * kHeadDim;
-    leap_chain_keep_kernel<<<dim3(heads * kDecodeSlices, batch.n, layers), kDecodeThreads, 0, as_stream(stream)>>>(
-        batch, workspace, kept, heads, channels, std::clamp(cfg.rank, 0, kMaxRank), layer_floats, workspace_floats);
+    const int rank = std::clamp(cfg.rank, 0, kMaxRank);
+    const auto st = as_stream(stream);
+#if defined(__MUSA_BUILD__)
+    leap_chain_keep_slice_musa_kernel<<<dim3(heads * kDecodeSlices, batch.n, layers), kDecodeThreads, 0, st>>>(
+        batch, workspace, kept, heads, channels, rank, layer_floats, workspace_floats);
+    leap_chain_keep_finish_musa_kernel<<<dim3(heads, batch.n, layers), kHeadDim, 0, st>>>(
+        batch, workspace, kept, heads, channels, rank, layer_floats, workspace_floats);
+#else
+    leap_chain_keep_kernel<<<dim3(heads * kDecodeSlices, batch.n, layers), kDecodeThreads, 0, st>>>(
+        batch, workspace, kept, heads, channels, rank, layer_floats, workspace_floats);
+#endif
     check_hip(hipGetLastError(), "leap_gdn_verify_keep_layers_v2");
 }
 
@@ -2824,15 +4204,43 @@ std::size_t leap_gdn_prefill_workspace_bytes(int heads) {
     return std::size_t(heads) * kWyChunks * sizeof(WyChunk);
 }
 
+std::size_t leap_gdn_prefill_state_workspace_bytes(int heads) {
+    return static_cast<std::size_t>(heads) * (kFp32HeadBytes + kWyChunks * sizeof(WyChunk));
+}
+
+void* leap_gdn_alloc_prefill_workspace(int heads) {
+    require_arg(heads > 0, "leap_gdn_alloc_prefill_workspace: heads must be positive");
+    void* ptr = nullptr;
+    check_hip(hipMalloc(&ptr, leap_gdn_prefill_state_workspace_bytes(heads)), "leap_gdn_alloc_prefill_workspace");
+    return ptr;
+}
+
+void leap_gdn_free_prefill_workspace(void* ptr) noexcept {
+    if (ptr) (void)hipFree(ptr);
+}
+
+void leap_gdn_prefill_with_workspace(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                                     float* compact, const float* z, const float* o_norm, float* out,
+                                     int heads, int keys, int rows, float eps, void* stream, const Config& cfg,
+                                     void* state_and_workspace, std::size_t bytes) {
+    if (rows <= 0) return;
+    require_arg(state_and_workspace && bytes >= leap_gdn_prefill_state_workspace_bytes(heads),
+                "leap_gdn_prefill_with_workspace: insufficient workspace");
+    auto* state = static_cast<float*>(state_and_workspace);
+    leap_gdn_materialize(compact, state, heads, kHeadDim, stream);
+    leap_gdn_prefill_fp32(qkv, alpha, beta, dt, a, state, z, o_norm, out, heads, keys, rows, eps,
+                         stream, state + std::size_t(heads) * kFp32HeadFloats, cfg.output_sigmoid);
+    leap_gdn_upgrade_from_fp32(state, compact, heads, kHeadDim, cfg, stream);
+}
+
 void leap_gdn_prefill(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                       float* compact, const float* z, const float* o_norm, float* out,
                       int heads, int keys, int rows, float eps, void* stream, const Config& cfg) {
     if (rows <= 0) return;
     float* state = leap_gdn_fp32_scratch_acquire(heads, kHeadDim, stream);
-    leap_gdn_materialize(compact, state, heads, kHeadDim, stream);
-    leap_gdn_prefill_fp32(qkv, alpha, beta, dt, a, state, z, o_norm, out, heads, keys, rows, eps,
-                         stream, state + std::size_t(heads) * kFp32HeadFloats, cfg.output_sigmoid);
-    leap_gdn_upgrade_from_fp32(state, compact, heads, kHeadDim, cfg, stream);
+    leap_gdn_prefill_with_workspace(qkv, alpha, beta, dt, a, compact, z, o_norm, out,
+                                    heads, keys, rows, eps, stream, cfg,
+                                    state, leap_gdn_prefill_state_workspace_bytes(heads));
     leap_gdn_fp32_scratch_release(stream);
 }
 

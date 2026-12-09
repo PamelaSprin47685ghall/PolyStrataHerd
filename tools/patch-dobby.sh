@@ -27,6 +27,11 @@
 #      then faults on its first byte with SIGBUS, which kills the symbol
 #      resolver -- the only route to a file-local function. Reordered in
 #      patch-dobby-process-map.py, which asserts its anchor exactly once.
+#   7. NearMemoryAllocator computes `MemRange(pos - range, range * 2)` without
+#      checking `pos > range`. Non-PIE executables (e.g. MUSA `-no-pie` at
+#      0x400000) underflow `pos - 2GiB` to ~0xffffffff80400000, so every
+#      near-trampoline allocation returns null and DobbyHook dereferences it.
+#      Clamp the lower bound to 0x10000 and shrink the span accordingly.
 #
 # Everything that is not a dependency defect (hook flags, forced includes for
 # upstream) lives in the project CMakeLists and never touches third_party.
@@ -50,6 +55,24 @@ sed -i '1i #include <sys/time.h>' external/logging/logging.cc
 #    A cross-block reorder is too fragile for sed, so it lives in its own file
 #    that asserts its anchor exists exactly once.
 python3 "${0%/*}/patch-dobby-process-map.py"
+
+# 7. Clamp NearMemoryAllocator lower bound for non-PIE targets loaded below 2 GiB.
+python3 - << 'PY'
+import sys
+path = "source/MemoryAllocator/NearMemoryAllocator.h"
+with open(path, encoding="utf-8") as f:
+    text = f.read()
+old = "auto search_range = MemRange(pos - range, range * 2);"
+new = "addr_t lo = pos > range ? (pos - range) : (addr_t)0x10000;\n      auto search_range = MemRange(lo, (pos + range) - lo);"
+if new in text:
+    sys.exit(0)
+count = text.count(old)
+if count != 2:
+    sys.stderr.write(f"patch-dobby: expected 2 NearMemoryAllocator ranges in {path}, found {count}\n")
+    sys.exit(1)
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text.replace(old, new))
+PY
 
 # Rename the asm sources to `.S` (preprocessed assembly) and let the existing
 # globs/EXPLICIT lists pick them up.

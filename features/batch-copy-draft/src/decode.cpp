@@ -84,7 +84,7 @@ bool co_read_on_device(const Engine& e) {
         e.opt_.batch > 0 && e.opt_.prompt_batch >= e.opt_.batch;
 }
 
-bool lean_decode(const Engine& e) {
+bool lean_decode_eligible(const Engine& e) {
     if (generic_decode(e)) return true;
     const bool supported = is_qwen35(e) ||
 #if !defined(STRATA_GPU_METAL)
@@ -92,8 +92,15 @@ bool lean_decode(const Engine& e) {
 #else
         false;
 #endif
-    return co_read_on_device(e) && !e.draft_ && !e.block_guess_ && supported &&
+    return !e.split_ && !e.opt_.kv_resident && !e.opt_.dump &&
+        e.opt_.batch > 0 && e.opt_.prompt_batch >= e.opt_.batch &&
+        !e.draft_ && !e.block_guess_ && supported &&
         leapquant::batch_verifier_live && leapquant::batch_verifier_live();
+}
+
+bool lean_decode(const Engine& e) {
+    if (generic_decode(e)) return true;
+    return co_read_on_device(e) && lean_decode_eligible(e);
 }
 
 bool multi_decode(const Engine& e) {

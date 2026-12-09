@@ -248,7 +248,15 @@ const herd::bfla::Config& bfla_cfg() {
 }
 
 const herd::hachi::Config& hachi_cfg() {
-    static const herd::hachi::Config c = herd::hachi::parse_config_from_env();
+    static const herd::hachi::Config c = [] {
+        auto cfg = herd::hachi::parse_config_from_env();
+        // Match Sage VMM batch sealing floor (>= 16384) unless the user/test explicitly sets
+        // HERD_HACHI_MIN_KEYS. Below 4K keys, dense SAW4 fits in L2 (~0.67 MB @ 1280 keys) and
+        // Hachi SVD + 3-stage decode is net negative while Qwen4 QSA takes over past 2048.
+        const char* env_min = std::getenv("HERD_HACHI_MIN_KEYS");
+        if (!env_min || !*env_min) cfg.min_seal_keys = std::max(16384, cfg.min_seal_keys);
+        return cfg;
+    }();
     return c;
 }
 
@@ -661,7 +669,8 @@ bool try_bfla_prefill(Qwen4* e, Q4SlotState& st, Cache c, int il, int64_t pos, i
 
 void seal_qwen4_slots(Qwen4* e, const int* seqs, const int64_t* ends, int n_seqs) {
     const auto& cfg = hachi_cfg();
-    if (!g_cfg.hachi || !cfg.enabled || e->recording_ || n_seqs <= 0) return;
+    const bool in_capture = e->recording_ && !e->direct_;
+    if (!g_cfg.hachi || !cfg.enabled || in_capture || n_seqs <= 0) return;
     const herd::hachi::RoPEParams rope =
         (e->n_rot_ > 0 && e->n_rot_ <= e->head_dim_ && (e->n_rot_ % 2 == 0) &&
          e->theta_scale_ > 0.0f && e->theta_scale_ < 1.0f)
@@ -691,7 +700,7 @@ void seal_qwen4_slots(Qwen4* e, const int* seqs, const int64_t* ends, int n_seqs
         SlotJob job{&st, seq, seal_end, {}, {}};
         for (size_t il = 0; il < e->blocks_.size(); ++il) {
             const auto& b = e->blocks_[il];
-            if (!e->runs(int(il)) || b.gdn) continue;
+            if (il >= size_t(e->n_layer_) || !e->runs(int(il)) || b.gdn) continue;
             if (b.idx_block > 0 && seal_end > e->qsa_dense_limit(b.idx_block)) continue;
             const auto c = q4cache(e, b, seq);
             sync_layer_key(st, il, c.k);
@@ -747,8 +756,7 @@ void seal_qwen4_slots(Qwen4* e, const int* seqs, const int64_t* ends, int n_seqs
         if (e->opt_.batch != 0) {
             slot_begin(e, 0).sealed_recordings_stale = true;
             advance_hachi_epoch(e);
-        }
-        if (e->opt_.graphs) {
+        } else if (e->opt_.graphs) {
             e->drop_recordings();
             e->trim_step_graphs(0, true);
         }
@@ -862,7 +870,7 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
 }
 
 void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
-    if (g_cfg.hachi && !batch_attn_graph && !e->recording_ && n > 0) {
+    if (g_cfg.hachi && !batch_attn_graph && !(e->recording_ && !e->direct_) && n > 0) {
         std::vector<int> seal_seqs;
         std::vector<int64_t> seal_ends;
         const int64_t min_keys = hachi_cfg().min_seal_keys;
@@ -962,8 +970,12 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                                 e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
             head_norm_rope_rows(e->kraw_, dim, fp(b.k_norm), e->k_, dim, e->n_kv_, e->n_rot_,
                                 e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+#if defined(__HIP_PLATFORM_AMD__)
+            herd::saw4::store_kv_rows_device(e->k_, e->v_, &plan->k, &plan->v, int(kv), n, at, e->st_);
+#else
             herd::saw4::store_rows_device(e->k_, &plan->k, int(kv), n, at, e->st_);
             herd::saw4::store_rows_device(e->v_, &plan->v, int(kv), n, at, e->st_);
+#endif
             herd::saw4::rotate_query_h128(e->q_, int(hq), n, e->st_);
         }
         if (shape.dense_splits)

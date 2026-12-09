@@ -2,6 +2,14 @@
 // only the architecture binding, PLE verification state, and output gate differ.
 #include "qwen4.hpp"
 #include "qwen4_kernels.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#include "gdn_mma.hpp"
+namespace strata::poly {
+bool gdn_mma_step_sigmoid(float*, float*, float*, const float*, const float*, float*,
+                          const float*, const float*, float*, int, int, int, int, float, void*, bool)
+    __attribute__((weak));
+}
+#endif
 #include "mmq.hpp"
 #include "runtime.hpp"
 #include <herd/module.hpp>
@@ -11,10 +19,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 namespace herd::batch_copy {
 bool in_cohort(const strata::poly::Engine&) __attribute__((weak));
@@ -47,6 +57,15 @@ void check_geometry(const Qwen4* e) {
 
 std::size_t q4_layer_gdn_floats(const Qwen4* e) {
     return std::size_t(3) * e->conv_dim_ + std::size_t(e->v_heads_) * kPackedHeadFloats;
+}
+
+std::atomic<int> g_qwen4_max_window{0};
+
+bool qwen4_need_repair(int window) {
+    int prev = g_qwen4_max_window.load(std::memory_order_relaxed);
+    while (window > prev &&
+           !g_qwen4_max_window.compare_exchange_weak(prev, window, std::memory_order_relaxed)) {}
+    return window < prev;
 }
 
 int q4_gdn_layer_index(const Qwen4* e, const Qwen4::Block& b) {
@@ -107,6 +126,103 @@ void (*gdn_orig)(Qwen4*, Qwen4::Block&, int) = nullptr;
 void (*save_orig)(Qwen4*, int, std::int64_t, std::uint8_t*) = nullptr;
 void (*prepare_ple_orig)(Qwen4*, const std::int32_t*, int, bool, bool) = nullptr;
 void (*ple_orig)(Qwen4*, Qwen4::Block&, int) = nullptr;
+void (*dtor_orig)(Qwen4*) = nullptr;
+
+// Lock-free hot-path cache of pre-allocated FP32 prefill workspaces keyed by Qwen4*.
+// Eliminates per-layer spinlock + hipStreamIsCapturing + malloc checks across 30 GDN layers.
+// A monotonic generation counter invalidates every thread's TLS cache on realloc or destroy.
+struct PrefillSlot {
+    const Qwen4* engine = nullptr;
+    void* ptr = nullptr;
+    std::size_t bytes = 0;
+    std::uint64_t gen = 0;
+};
+struct PrefillSlotLock {
+    std::atomic<bool> flag{false};
+    void lock() noexcept {
+        while (flag.exchange(true, std::memory_order_acquire)) {
+            while (flag.load(std::memory_order_relaxed)) {}
+        }
+    }
+    void unlock() noexcept { flag.store(false, std::memory_order_release); }
+};
+struct PrefillSlotGuard {
+    PrefillSlotLock& lock;
+    explicit PrefillSlotGuard(PrefillSlotLock& l) noexcept : lock(l) { lock.lock(); }
+    ~PrefillSlotGuard() noexcept { lock.unlock(); }
+    PrefillSlotGuard(const PrefillSlotGuard&) = delete;
+    PrefillSlotGuard& operator=(const PrefillSlotGuard&) = delete;
+};
+PrefillSlotLock g_q4_pf_lock;
+std::atomic<std::uint64_t> g_q4_pf_gen{1};
+thread_local PrefillSlot g_q4_pf_tls{};
+
+std::vector<PrefillSlot>& q4_pf_slots() {
+    static std::vector<PrefillSlot> slots;
+    return slots;
+}
+
+PrefillSlot acquire_q4_prefill_slot(const Qwen4* e) {
+    const std::size_t need = herd::leapquant::leap_gdn_prefill_state_workspace_bytes(e->v_heads_);
+    const std::uint64_t fast_gen = g_q4_pf_gen.load(std::memory_order_acquire);
+    if (g_q4_pf_tls.gen == fast_gen && g_q4_pf_tls.engine == e &&
+        g_q4_pf_tls.ptr && g_q4_pf_tls.bytes >= need) {
+        return g_q4_pf_tls;
+    }
+    PrefillSlot found{};
+    void* stale_ptr = nullptr;
+    {
+        PrefillSlotGuard guard(g_q4_pf_lock);
+        auto& slots = q4_pf_slots();
+        for (auto& s : slots) {
+            if (s.engine == e) {
+                if (s.bytes < need) {
+                    void* next_ptr = herd::leapquant::leap_gdn_alloc_prefill_workspace(e->v_heads_);
+                    stale_ptr = s.ptr;
+                    s.ptr = next_ptr;
+                    s.bytes = need;
+                    g_q4_pf_gen.fetch_add(1, std::memory_order_acq_rel);
+                }
+                found = s;
+                break;
+            }
+        }
+        if (!found.ptr) {
+            void* p = herd::leapquant::leap_gdn_alloc_prefill_workspace(e->v_heads_);
+            found = {e, p, need, 0};
+            slots.push_back(found);
+        }
+        found.gen = g_q4_pf_gen.load(std::memory_order_acquire);
+    }
+    if (stale_ptr) {
+        if (e->st_) herd::leapquant::leap_gdn_stream_sync(e->st_);
+        herd::leapquant::leap_gdn_free_prefill_workspace(stale_ptr);
+    }
+    g_q4_pf_tls = found;
+    return found;
+}
+
+void q4_dtor(Qwen4* e) {
+    // Run upstream destructor first so Engine::~Engine() synchronizes and destroys e->st_
+    // before we free any prefill workspace that may still be in flight on that stream.
+    dtor_orig(e);
+    if (g_q4_pf_tls.engine == e) g_q4_pf_tls = {};
+    void* to_free = nullptr;
+    {
+        PrefillSlotGuard guard(g_q4_pf_lock);
+        auto& slots = q4_pf_slots();
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].engine == e) {
+                to_free = slots[i].ptr;
+                slots[i] = slots.back();
+                slots.pop_back();
+                g_q4_pf_gen.fetch_add(1, std::memory_order_acq_rel);
+                break;
+            }
+        }
+    }
+    if (to_free) herd::leapquant::leap_gdn_free_prefill_workspace(to_free);
+}
 
 void prepare_ple_q4(Qwen4* e, const std::int32_t* tokens, int n, bool async_stream, bool direct_metal) {
     const bool cohort = herd::batch_copy::in_cohort && herd::batch_copy::in_cohort(*e);
@@ -251,31 +367,70 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         }
     }
     const auto cfg = qwen4_cfg();
+    const bool need_repair = qwen4_need_repair(cfg.window);
     const VerifyBatch* graph_verifier = nullptr;
     int graph_slots = 0;
     int chain_rows = 0;
     herd::leapquant::detail::get_batch_verifier_state(graph_verifier, graph_slots, chain_rows);
 
-    float* proj = e->proj_;
-    float* z = e->z_;
-    float* alpha = e->alpha_;
-    float* beta = e->beta_;
-    if (!e->rows_of_ && b.wqkv_gate.p && b.beta_alpha.p && n < 16) {
+    const bool q_wo = b.wo.p && b.wo.type != strata::poly::kTypeF32 && b.wo.type != strata::poly::kTypeBF16 &&
+                      !(e->mmq_ && n >= strata::poly::kStageRows &&
+                        strata::poly::Mmq::fits(int(b.wo.type), b.wo.n_out, b.wo.n_in)) &&
+                      (e->d_inner_ % 32 == 0);
+    void* const wo_q8 = q_wo ? e->q8_ : nullptr;
+
+    if (!e->rows_of_ && b.wqkv_gate.p && b.beta_alpha.p &&
+        e->s_dim_ == herd::leapquant::kHeadDim && n < 16) {
         const strata::poly::Dev* ws[2] = {&b.wqkv_gate, &b.beta_alpha};
         float* ys[2] = {e->qkv_gate_, e->beta_alpha_};
         if (!e->lin_mixed(ws, ys, 2, n)) {
             e->lin(b.wqkv_gate, e->xn_, e->qkv_gate_, n, e->xq_);
             e->lin(b.beta_alpha, e->xn_, e->beta_alpha_, n, e->xq_);
         }
-        if (n == 1) {
-            proj = e->qkv_gate_;
-            z = e->qkv_gate_ + e->conv_dim_;
-            beta = e->beta_alpha_;
-            alpha = e->beta_alpha_ + e->v_heads_;
-        } else {
-            strata::poly::q4_split_2d(e->qkv_gate_, e->proj_, e->z_, e->conv_dim_, e->d_inner_, n, e->st_);
-            strata::poly::q4_split_2d(e->beta_alpha_, e->beta_, e->alpha_, e->v_heads_, e->v_heads_, n, e->st_);
+        herd::leapquant::leap_q4_gdn_decode_fused(
+            e->qkv_gate_, e->beta_alpha_, strata::poly::fp(b.conv), b.past,
+            e->qkv_, e->alpha_, e->beta_, strata::poly::fp(b.dt), strata::poly::fp(b.a),
+            b.s, strata::poly::fp(b.o_norm), e->gated_, wo_q8,
+            e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
+            e->snap_bits_ ? e->snap_at_ + (b.past - e->state_) : nullptr,
+            e->snap_bits_ ? e->snap_at_ + (b.s - e->state_) : nullptr,
+            e->rec_n_, e->snap_bits_, cfg, need_repair);
+        e->lin(b.wo, e->gated_, e->ao_, n, wo_q8);
+        return;
+    }
+
+    const bool cohort =
+#if !defined(STRATA_GPU_METAL)
+        (chain_rows != 0) || (herd::batch_copy::in_cohort && herd::batch_copy::in_cohort(*e));
+#else
+        false;
+#endif
+    const bool fused_seqs =
+        !cohort && e->rows_of_ && n <= strata::poly::SeqStates::kMax &&
+        e->s_dim_ == herd::leapquant::kHeadDim;
+    const bool packed_proj = b.wqkv_gate.p && b.beta_alpha.p && (cohort || fused_seqs);
+
+    float* proj = e->proj_;
+    float* z = e->z_;
+    float* alpha = e->alpha_;
+    float* beta = e->beta_;
+    int proj_stride = 0;
+    const float* alpha_in = nullptr;
+    const float* beta_in = nullptr;
+    int gate_stride = 0;
+    if (packed_proj) {
+        const strata::poly::Dev* ws[2] = {&b.wqkv_gate, &b.beta_alpha};
+        float* ys[2] = {e->qkv_gate_, e->beta_alpha_};
+        if (!e->lin_mixed(ws, ys, 2, n)) {
+            e->lin(b.wqkv_gate, e->xn_, e->qkv_gate_, n, e->xq_);
+            e->lin(b.beta_alpha, e->xn_, e->beta_alpha_, n, e->xq_);
         }
+        proj = e->qkv_gate_;
+        z = e->qkv_gate_ + e->conv_dim_;
+        proj_stride = e->conv_dim_ + e->d_inner_;
+        alpha_in = e->beta_alpha_ + e->v_heads_;
+        beta_in = e->beta_alpha_;
+        gate_stride = 2 * e->v_heads_;
     } else {
         if (b.wqkv_gate.p) {
             e->lin(b.wqkv_gate, e->xn_, e->qkv_gate_, n, e->xq_);
@@ -301,12 +456,6 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         }
     }
 
-    const bool q_wo = b.wo.p && b.wo.type != strata::poly::kTypeF32 && b.wo.type != strata::poly::kTypeBF16 &&
-                      !(e->mmq_ && n >= strata::poly::kStageRows &&
-                        strata::poly::Mmq::fits(int(b.wo.type), b.wo.n_out, b.wo.n_in)) &&
-                      (e->d_inner_ % 32 == 0);
-    void* const wo_q8 = q_wo ? e->q8_ : nullptr;
-
 #if !defined(STRATA_GPU_METAL)
     if (chain_rows) {
         if (n != chain_rows) {
@@ -321,14 +470,16 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
             herd::leapquant::leap_gdn_verify_layer_device(graph_verifier + layer, graph_slots, records,
                 proj, strata::poly::fp(b.conv), e->qkv_, alpha, beta, strata::poly::fp(b.dt),
                 strata::poly::fp(b.a), z, strata::poly::fp(b.o_norm), e->gated_,
-                e->v_heads_, e->k_heads_, e->rms_eps_, e->st_, cfg, wo_q8);
+                e->v_heads_, e->k_heads_, e->rms_eps_, e->st_, cfg, wo_q8,
+                proj_stride, alpha_in, beta_in, gate_stride);
         } else {
             auto* virtual_heads = reinterpret_cast<herd::leapquant::PackedHead*>(
                 e->step_snap_ + stride * std::size_t(e->n_gdn_));
             herd::leapquant::leap_gdn_verify_layer_device_v2(graph_verifier + layer, graph_slots, records,
                 virtual_heads, proj, strata::poly::fp(b.conv), e->qkv_, alpha, beta, strata::poly::fp(b.dt),
                 strata::poly::fp(b.a), z, strata::poly::fp(b.o_norm), e->gated_,
-                e->v_heads_, e->k_heads_, e->rms_eps_, e->st_, cfg, wo_q8);
+                e->v_heads_, e->k_heads_, e->rms_eps_, e->st_, cfg, wo_q8,
+                proj_stride, alpha_in, beta_in, gate_stride);
         }
         e->lin(b.wo, e->gated_, e->ao_, n, wo_q8);
         return;
@@ -343,7 +494,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                 e->step_snap_ + stride * std::size_t(layer), proj, strata::poly::fp(b.conv),
                 e->qkv_, alpha, beta, strata::poly::fp(b.dt), strata::poly::fp(b.a), z,
                 strata::poly::fp(b.o_norm), e->gated_, e->v_heads_, e->k_heads_, e->rms_eps_,
-                e->st_, cfg, wo_q8);
+                e->st_, cfg, wo_q8, proj_stride, alpha_in, beta_in, gate_stride);
             e->lin(b.wo, e->gated_, e->ao_, n, wo_q8);
             return;
         }
@@ -370,7 +521,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         herd::leapquant::leap_gdn_verify_layer(batch, workspace, proj, strata::poly::fp(b.conv),
             e->qkv_, alpha, beta, strata::poly::fp(b.dt), strata::poly::fp(b.a), z,
             strata::poly::fp(b.o_norm), e->gated_, e->v_heads_, e->k_heads_, e->rms_eps_,
-            e->st_, cfg, wo_q8);
+            e->st_, cfg, wo_q8, proj_stride, alpha_in, beta_in, gate_stride);
         e->lin(b.wo, e->gated_, e->ao_, n, wo_q8);
         return;
     }
@@ -397,10 +548,18 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
             std::copy(conv.rows, conv.rows + conv.n, batch.rows);
             std::copy(delta.state, delta.state + delta.n, batch.state);
             std::copy(delta.snap, delta.snap + delta.n, batch.snap);
-            strata::poly::conv4_silu_seqs(proj, conv, strata::poly::fp(b.conv), e->qkv_, e->conv_dim_, e->st_);
-            herd::leapquant::leap_gdn_step_seqs(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
-                strata::poly::fp(b.a), batch, z, strata::poly::fp(b.o_norm), e->gated_,
-                e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, cfg, wo_q8);
+            if (packed_proj) {
+                herd::leapquant::leap_q4_gdn_step_seqs_fused(
+                    e->qkv_gate_, e->beta_alpha_, strata::poly::fp(b.conv), conv.state, conv.snap,
+                    e->qkv_, e->alpha_, e->beta_, strata::poly::fp(b.dt), strata::poly::fp(b.a),
+                    batch, strata::poly::fp(b.o_norm), e->gated_,
+                    e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, cfg, wo_q8, need_repair);
+            } else {
+                strata::poly::conv4_silu_seqs(proj, conv, strata::poly::fp(b.conv), e->qkv_, e->conv_dim_, e->st_);
+                herd::leapquant::leap_gdn_step_seqs(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
+                    strata::poly::fp(b.a), batch, z, strata::poly::fp(b.o_norm), e->gated_,
+                    e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, cfg, wo_q8, need_repair);
+            }
             e->lin(b.wo, e->gated_, e->ao_, n, wo_q8);
             return;
         }
@@ -424,11 +583,24 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
 
     strata::poly::conv4_silu(proj, b.past, strata::poly::fp(b.conv), e->qkv_, e->conv_dim_, n, e->st_,
         e->snap_bits_ ? e->snap_at_ + (b.past - e->state_) : nullptr, e->rec_n_, e->snap_bits_);
-    if (n >= 32 && !e->snap_bits_ && !e->recording_ &&
-        !herd::leapquant::leap_gdn_stream_is_capturing(e->st_)) {
-        herd::leapquant::leap_gdn_prefill(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
+    if (n >= 32 && !e->snap_bits_ && !e->recording_) {
+        const auto slot = acquire_q4_prefill_slot(e);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (e->gdn_mma_.enabled() && strata::poly::gdn_mma_step_sigmoid) {
+            auto* state_fp32 = static_cast<float*>(slot.ptr);
+            herd::leapquant::leap_gdn_materialize(b.s, state_fp32, e->v_heads_, e->s_dim_, e->st_);
+            if (strata::poly::gdn_mma_step_sigmoid(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
+                    strata::poly::fp(b.a), state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
+                    e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, false)) {
+                herd::leapquant::leap_gdn_upgrade_from_fp32(state_fp32, b.s, e->v_heads_, e->s_dim_, cfg, e->st_);
+                e->lin(b.wo, e->gated_, e->ao_, n);
+                return;
+            }
+        }
+#endif
+        herd::leapquant::leap_gdn_prefill_with_workspace(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
             strata::poly::fp(b.a), b.s, z, strata::poly::fp(b.o_norm), e->gated_,
-            e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, cfg);
+            e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, cfg, slot.ptr, slot.bytes);
         e->lin(b.wo, e->gated_, e->ao_, n);
     } else {
         step(e->qkv_, alpha, beta, strata::poly::fp(b.dt), strata::poly::fp(b.a), b.s,
@@ -614,6 +786,7 @@ int install_qwen4_seams() {
         {"_ZN6strata4poly5Qwen410save_layerEilPh", reinterpret_cast<void*>(&save), reinterpret_cast<void**>(&save_orig)},
         {"_ZN6strata4poly5Qwen411prepare_pleEPKiibb", reinterpret_cast<void*>(&prepare_ple_q4), reinterpret_cast<void**>(&prepare_ple_orig)},
         {"_ZN6strata4poly5Qwen43pleERNS1_5BlockEi", reinterpret_cast<void*>(&ple_q4), reinterpret_cast<void**>(&ple_orig)},
+        {"_ZN6strata4poly5Qwen4D1Ev", reinterpret_cast<void*>(&q4_dtor), reinterpret_cast<void**>(&dtor_orig)},
     };
     for (const auto& entry : entries) {
         void* target = herd::resolve(entry.symbol);
@@ -626,7 +799,7 @@ int install_qwen4_seams() {
             std::abort();
         }
     }
-    std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 sigmoid GDN compact state + batch verify active (%zu B/head)\n",
+    std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 sigmoid GDN compact state active (+ batch verify, %zu B/head)\n",
                  herd::leapquant::kPackedHeadBytes);
     return int(std::size(entries)) + herd::qwen4_cache::register_allocator("leapquant-v3");
 }

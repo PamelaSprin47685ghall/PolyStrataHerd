@@ -1,7 +1,10 @@
 #include "bfla_ink_gpu.hpp"
 #include <cuda_runtime.h>
+#include "ink_attention_tile.cuh"
+#if !defined(__MUSA_BUILD__)
 #include "ink_flash_prefill.cuh"
 #include "ink_dense_prefill.cuh"
+#endif
 #include <math_constants.h>
 #include <algorithm>
 #include <cmath>
@@ -23,6 +26,7 @@ __global__ void summarize(Attention a, float* mean, int tiles) {
     mean[(size_t(kh)*tiles+tile)*128+d]=x/count;
 }
 
+#if !defined(__MUSA_BUILD__)
 // One plane per GQA group. Score means using the mean query and the maximum
 // individual head score; parent 64-row relevance guides the 32-row ranking.
 template<int Layout,int Group>
@@ -106,6 +110,7 @@ __global__ void shortlist(Attention a, Policy p, const float* mean, int tiles, u
         __syncthreads();
     }
 }
+#endif
 using namespace herd::ink_tile;
 using namespace herd::ink_codec;
 
@@ -157,6 +162,7 @@ __global__ void score_scalar(Attention a, float* scores) {
     }
 }
 
+#if !defined(__MUSA_BUILD__)
 // Query tile and key tile share a single unpack of each stored K vector.
 constexpr int score_rows = mma_queries, score_keys = mma_keys;
 template<int Layout, int Group>
@@ -208,6 +214,7 @@ __global__ void score(Attention a, float* scores) {
         scores[h*(a.first_position+a.rows)+base+lane]=s;
     }
 }
+#endif
 
 __device__ float warp_max(float x) {
     constexpr unsigned mask = 0xffffffffu;
@@ -380,6 +387,10 @@ Result Index::load(const Visit& v, const Snapshot& saved) {
     return replace(v);
 }
 Result attend_bounded(const Index& index, const Visit& v, const Attention& a, cudaStream_t stream) {
+#if defined(__MUSA_BUILD__)
+    (void) index; (void) v; (void) a; (void) stream;
+    return Result::invalid;
+#else
     if (auto result=validate(a); result!=Result::ok) return result;
     Snapshot snapshot;
     if (index.save(v,snapshot)!=Result::ok) return Result::stale;
@@ -406,6 +417,7 @@ Result attend_bounded(const Index& index, const Visit& v, const Attention& a, cu
     default: return Result::invalid;
     }
     return cudaGetLastError()==cudaSuccess ? Result::ok : Result::cuda_failure;
+#endif
 }
 Result Index::attend(const Visit& v, const Attention& a, Policy p, Scratch scratch, cudaStream_t stream) const {
     if (auto result = validate(a); result != Result::ok) return result;
@@ -417,6 +429,7 @@ Result Index::attend(const Visit& v, const Attention& a, Policy p, Scratch scrat
     const unsigned keys = a.first_position + a.rows;
     const auto launch=[&]<int L>() {
         const auto group=[&]<int G>() {
+#if !defined(__MUSA_BUILD__)
             if (p.remote_tiles) {
                 constexpr int qr=mma_queries/G;
                 const int tiles=(keys+summary_rows-1)/summary_rows;
@@ -438,7 +451,11 @@ Result Index::attend(const Visit& v, const Attention& a, Policy p, Scratch scrat
                     constexpr int tile = score_rows / G;
                     score<L,G><<<dim3((keys+score_keys-1)/score_keys,(a.rows+tile-1)/tile,a.kv_heads),threads,0,stream>>>(a,scratch.logits);
                 } else score_scalar<L,G><<<dim3((keys+15)/16,(a.rows+3)/4,a.kv_heads),threads,0,stream>>>(a,scratch.logits);
-            } else score_scalar<L,G><<<dim3((keys+15)/16,(a.rows+3)/4,a.kv_heads),threads,0,stream>>>(a,scratch.logits);
+            } else
+#else
+            if (p.remote_tiles) return false;
+#endif
+            score_scalar<L,G><<<dim3((keys+15)/16,(a.rows+3)/4,a.kv_heads),threads,0,stream>>>(a,scratch.logits);
             if (cudaGetLastError()!=cudaSuccess) return false;
             select<<<dim3(a.heads,a.rows),threads,0,stream>>>(a,p,scratch);
             if (cudaGetLastError()!=cudaSuccess) return false;

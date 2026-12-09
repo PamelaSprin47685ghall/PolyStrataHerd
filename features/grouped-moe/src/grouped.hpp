@@ -28,9 +28,43 @@ bool kquant_supported(int type, int k, int n, int rows);
 void dense_typed(int type, const void* w, const void* x, float* y, int k, int n, int rows, void* stream,
                  const void* w2 = nullptr, float* y2 = nullptr, int n2 = 0);
 void shared_gate_up_typed(int type, const void* gate, const void* up, const void* xq, void* q, int rows,
-                          float limit, void* stream, const float* gate_weights, const float* x,
-                          float* sigmoid_gate, bool defer_sum);
+                          float limit, void* stream, const void* gate_weights, const float* x,
+                          float* sigmoid_gate, bool defer_sum, bool gate_bf16 = false);
 void gated_down_typed(int type, const void* w, const void* x, float* y, int k, int n, int rows,
                       const float* gate, void* stream);
+struct MixedSpec {
+    int count = 0;
+    int types[8] = {};
+    const void* w[8] = {};
+    float* y[8] = {};
+    int n_out[8] = {};
+};
+
+bool mixed_typed(const MixedSpec& spec, const void* xq, int k, int rows, void* stream);
+
+bool q4_gr_down_nofence(int w_type, const void* w_down, const void* xn_xq,
+                        float* lo, void* lo_xq, float* inject,
+                        int hc_dim, int hc_lr, int hc, bool fused_inj, int rows, void* stream);
+bool q4_gr_up_nofence(int w_type, const void* w_up, const void* lo_xq,
+                      const float* xn, float* mixed, void* mixed_xq,
+                      int n_embd, int hc, int hc_lr, int rows, void* stream,
+                      const float* lo_f32 = nullptr);
+
+#if defined(__MUSA_BUILD__)
+bool quantize_q8_1_musa(const float* x, void* q, int width, int cols, void* stream);
+bool musa_gemv_pair(int type, const void* w1, const void* w2, const float* x,
+                    float* y1, float* y2, int n_in, int n_out1, int n_out2, int rows, void* stream);
+bool musa_gemv_f32(const float* w, const float* x, float* y,
+                   int n_in, int n_out, int rows_per_x, int rows, void* stream);
+bool q4_gr_norm_musa(float* r, const float* block_out, const float* prev_inject,
+                     const float* w_norm, float* xn, void* xq,
+                     int n_embd, int hc, int rows, float eps, bool write_prev, void* stream);
+bool q4_mul_sigmoid_q8_1_musa(const float* att, const float* qg, void* q8,
+                              int head_dim, int n_head, int rows, void* stream);
+bool q4_moe_combine_gr_write_musa(float* r, const float* fo, const float* sg, const float* d,
+                                  const float* w, const float* down_scale, const int32_t* ids,
+                                  const float* inject, float* tap_out, int64_t tap_stride,
+                                  int n_embd, int n_used, int hc, int rows, void* stream);
+#endif
 
 } // namespace herd::grouped_moe

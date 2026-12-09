@@ -25,10 +25,18 @@ constexpr auto hipSuccess = cudaSuccess;
 constexpr auto hipMemcpyHostToDevice = cudaMemcpyHostToDevice;
 constexpr auto hipMemcpyDeviceToHost = cudaMemcpyDeviceToHost;
 constexpr auto hipMemcpyDeviceToDevice = cudaMemcpyDeviceToDevice;
+#if defined(__MUSA_BUILD__)
+#define HERD_GPU_TRAP() __trap()
+// MUSA mp_21 has warpSize=128; __activemask() incurs ~18x overhead vs full 32-lane subwarp mask.
+#define __shfl_xor(value, lane, width) __shfl_xor_sync(0xffffffffu, value, lane, width)
+#define __shfl_down(value, lane, width) __shfl_down_sync(0xffffffffu, value, lane, width)
+#define __shfl(value, lane, width) __shfl_sync(0xffffffffu, value, lane, width)
+#else
 #define HERD_GPU_TRAP() asm volatile("trap;")
 #define __shfl_xor(value, lane, width) __shfl_xor_sync(__activemask(), value, lane, width)
 #define __shfl_down(value, lane, width) __shfl_down_sync(__activemask(), value, lane, width)
 #define __shfl(value, lane, width) __shfl_sync(__activemask(), value, lane, width)
+#endif
 #define hipGetErrorString cudaGetErrorString
 #define hipGetLastError cudaGetLastError
 #define hipDeviceSynchronize cudaDeviceSynchronize

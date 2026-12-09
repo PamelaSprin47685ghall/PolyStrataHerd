@@ -1,5 +1,6 @@
 #include "runtime.hpp"
 #include "qwen35.hpp"
+#include "qwen4.hpp"
 #include "inkling2.hpp"
 #include <herd/patch.hpp>
 #include <leapquant/gdn_leap_gpu.hpp>
@@ -32,6 +33,26 @@ int main(int argc, char** argv) {
         herd::leapquant::kPackedHeadFloats : 128 * 128));
     const auto got = recurrent(e);
     if (got != expected) { std::fprintf(stderr, "recurrent=%zu expected=%zu\n", got, expected); return 1; }
-    std::printf("PASS: Qwen35 recurrent state %zu, registered seams %d\n", got, registered);
+
+    // Qwen4 contract: compact GDN + optional PLE history ring must remain intact.
+    strata::poly::Qwen4 q4;
+    q4.s_dim_ = 128;
+    q4.v_heads_ = 16;
+    q4.conv_dim_ = 1024;
+    q4.n_gdn_ = 30;
+    q4.has_ple_ = true;
+    q4.ple_layer_ = 0;
+    q4.ple_hist_len_ = 3;
+    q4.hc_dim_ = 256;
+    q4.lo_ = 0;
+    q4.hi_ = 1;
+    const std::size_t q4_expected =
+        30 * (3 * 1024 + 16 * (enabled ? herd::leapquant::kPackedHeadFloats : 128 * 128)) + 3 * 256;
+    const auto q4_got = recurrent(q4);
+    if (q4_got != q4_expected) {
+        std::fprintf(stderr, "qwen4 recurrent=%zu expected=%zu\n", q4_got, q4_expected);
+        return 1;
+    }
+    std::printf("PASS: Qwen35=%zu Qwen4=%zu recurrent states, registered seams %d\n", got, q4_got, registered);
     return 0;
 }

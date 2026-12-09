@@ -65,7 +65,7 @@ constexpr size_t kDecodePartialCapacity = (size_t(8) << 20) /
 constexpr size_t kDecodeWorkspaceBytes = kDecodePartialCapacity * sizeof(DecodePartial);
 constexpr int kMaxDecodeSplits = 256;
 constexpr int kDecodeRowsPerSplit = 80;
-#if defined(__CUDACC__) && !defined(__HIPCC__)
+#if (defined(__CUDACC__) && !defined(__HIPCC__)) || defined(__MUSA_BUILD__)
 constexpr int kSharedQueryCells = 0;
 #else
 constexpr int kSharedQueryCells = 32 * kHeadDim;
@@ -264,6 +264,26 @@ __device__ __forceinline__ int64_t hc_visible(int64_t pos, int64_t delta, int ca
 // thread is still reading in slot 8 (the next call only writes slots 0..7 up front), so
 // consecutive calls are race free without an extra closing barrier.
 __device__ __forceinline__ float hc_block_sum256(float v, int d, float* warp_buf) {
+#if defined(__MUSA_BUILD__)
+    __shared__ float s_red[256];
+    s_red[d] = v;
+    __syncthreads();
+    if (d < 16) {
+        float s0 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) s0 += s_red[d + (k << 4)];
+        s_red[d] = s0;
+    }
+    __syncthreads();
+    if (d == 0) {
+        float s0 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) s0 += s_red[k];
+        warp_buf[8] = s0;
+    }
+    __syncthreads();
+    return warp_buf[8];
+#else
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
     if ((d & 31) == 0) warp_buf[d >> 5] = v;
     __syncthreads();
@@ -274,9 +294,30 @@ __device__ __forceinline__ float hc_block_sum256(float v, int d, float* warp_buf
     }
     __syncthreads();
     return warp_buf[8];
+#endif
 }
 
 __device__ __forceinline__ float hc_block_max256(float v, int d, float* warp_buf) {
+#if defined(__MUSA_BUILD__)
+    __shared__ float s_red[256];
+    s_red[d] = v;
+    __syncthreads();
+    if (d < 16) {
+        float m0 = s_red[d];
+#pragma unroll
+        for (int k = 1; k < 16; ++k) m0 = fmaxf(m0, s_red[d + (k << 4)]);
+        s_red[d] = m0;
+    }
+    __syncthreads();
+    if (d == 0) {
+        float m0 = s_red[0];
+#pragma unroll
+        for (int k = 1; k < 16; ++k) m0 = fmaxf(m0, s_red[k]);
+        warp_buf[8] = m0;
+    }
+    __syncthreads();
+    return warp_buf[8];
+#else
     for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor(v, off, 32));
     if ((d & 31) == 0) warp_buf[d >> 5] = v;
     __syncthreads();
@@ -287,6 +328,7 @@ __device__ __forceinline__ float hc_block_max256(float v, int d, float* warp_buf
     }
     __syncthreads();
     return warp_buf[8];
+#endif
 }
 
 // ============================================================================
@@ -861,7 +903,11 @@ __global__ void hachi_gather_eb_kernel(const int8_t* __restrict__ k_codes,
 
 // ============================================================================
 constexpr int kOversample = 16;
-#if defined(__CUDACC__) && !defined(__HIPCC__)
+#if defined(__MUSA_BUILD__)
+// MUSA mp_21 caps static + dynamic SMEM at 28,672 B per CTA (hachi_cholesky:
+// 1,024 B static + n*n*4 dynamic <= 26,624 B at n=80; larger n uses global backing).
+constexpr int kRitzLds = 80;
+#elif defined(__CUDACC__) && !defined(__HIPCC__)
 constexpr int kRitzLds = 110;
 #else
 constexpr int kRitzLds = 112;
@@ -945,6 +991,33 @@ __global__ void hachi_triangular_solve(const float* y, float* q, const float* r,
     constexpr int width = 32;
     const int t = threadIdx.x, row = blockIdx.x * width + t;
     if (row >= dim) return;
+#if defined(__MUSA_BUILD__)
+    // MUSA mp_21 caps static SMEM at 28672 B; panel[256][32] is 32768 B and has no cross-thread sharing.
+    constexpr int strip = 4;
+    int c = 0;
+    for (; c + strip <= n; c += strip) {
+        float acc[strip];
+        #pragma unroll
+        for (int j = 0; j < strip; ++j) acc[j] = y[(c + j) * dim + row];
+        for (int k = 0; k < c; ++k) {
+            const float x = q[k * dim + row];
+            #pragma unroll
+            for (int j = 0; j < strip; ++j) acc[j] = fmaf(-r[(c + j) * n + k], x, acc[j]);
+        }
+        #pragma unroll
+        for (int j = 0; j < strip; ++j) {
+            #pragma unroll
+            for (int k = 0; k < j; ++k) acc[j] = fmaf(-r[(c + j) * n + c + k], acc[k], acc[j]);
+            acc[j] *= r[(c + j) * n + c + j];
+            q[(c + j) * dim + row] = acc[j];
+        }
+    }
+    for (; c < n; ++c) {
+        float a = y[c * dim + row];
+        for (int k = 0; k < c; ++k) a = fmaf(-r[c * n + k], q[k * dim + row], a);
+        q[c * dim + row] = a * r[c * n + c];
+    }
+#else
     __shared__ float panel[kHeadDim][width];
     constexpr int strip = 4;
     int c = 0;
@@ -970,6 +1043,7 @@ __global__ void hachi_triangular_solve(const float* y, float* q, const float* r,
         for (int k = 0; k < c; ++k) a = fmaf(-r[c * n + k], panel[k][t], a);
         q[c * dim + row] = panel[c][t] = a * r[c * n + c];
     }
+#endif
 }
 
 __device__ __forceinline__ int hc_triangle(int i, int j) {
@@ -3022,7 +3096,12 @@ __device__ __forceinline__ void hc_decode_skinny(
     const int split = block - kh * n0;
     if (!tid) ::new (&storage.exact) ExactLds;
     __syncthreads();
-    auto& [q, unit, weights, shrink, value_scale, values] = storage.exact;
+    auto& q = storage.exact.q;
+    auto& unit = storage.exact.unit;
+    auto& weights = storage.exact.weights;
+    auto& shrink = storage.exact.shrink;
+    auto& value_scale = storage.exact.value_scale;
+    auto& values = storage.exact.values;
     if (exact_query) {
         const auto* packed = reinterpret_cast<const int2*>(exact_query) + kh * 8 * 64;
         auto* dst = reinterpret_cast<int2*>(q);
@@ -4779,7 +4858,12 @@ bool decode_layer_impl(const LayerState& st, const float* query,
             ((reinterpret_cast<uintptr_t>(k_codes) | reinterpret_cast<uintptr_t>(v_blocks)) & 15u) == 0;
         const int packed_rank = tiled && st.scb_rank_v == kFastVRank && rope_n == kFastRoPE &&
             (st.scb_rank_k == 48 || st.scb_rank_k == 64 || st.scb_rank_k == 80) ? st.scb_rank_k : 0;
+#if defined(__MUSA_BUILD__)
+        // MUSA mp_21 caps static SMEM at 28672 B; keep tiled width=1 and grouped width<=4.
+        const int batch = tiled ? 1 : std::min(tokens, 4);
+#else
         const int batch = tiled ? std::min(tokens, 4) : tokens;
+#endif
         const int score_dim = packed_rank ? kFastRoPE + 3 * packed_rank / 4 : rope_n + st.scb_rank_k;
         const size_t query_cells = scb_head >= 0 ? size_t(batch) * hpb * (score_dim + (packed_rank ? 2 : 1)) : 0;
         const size_t exact_cells = size_t(batch) * heads * decode_record_cells(kHeadDim);
@@ -4841,7 +4925,11 @@ bool decode_layer_impl(const LayerState& st, const float* query,
                 }
                 const auto launch_width = [&](auto width) {
                     constexpr int Width = decltype(width)::value;
+#if defined(__MUSA_BUILD__)
+                    if constexpr (Width == 1) {
+#else
                     if constexpr (Width <= 4) {
+#endif
                         if (tiled) {
                             if (skinny) {
                                 const int fused_rank = fused ? packed_rank : 0;
@@ -4896,8 +4984,12 @@ bool decode_layer_impl(const LayerState& st, const float* query,
                 };
                 if (count == 1) launch_width(std::integral_constant<int, 1>{});
                 else if (count == 2) launch_width(std::integral_constant<int, 2>{});
+#if defined(__MUSA_BUILD__)
+                else launch_width(std::integral_constant<int, 4>{});
+#else
                 else if (count <= 4) launch_width(std::integral_constant<int, 4>{});
                 else launch_width(std::integral_constant<int, 8>{});
+#endif
                 const auto merge = skinny && packed_rank ? hachi_decode_group_merge<true> : hachi_decode_group_merge<false>;
                 merge<<<dim3(heads, count), 256, 0, s>>>(
                     exact_out, factor_out, output + size_t(first) * heads * kHeadDim, st.d_vv,
@@ -4998,7 +5090,7 @@ bool plan_decode_slots(const DecodeSlot* slots, int count, float* scratch, size_
               reinterpret_cast<uintptr_t>(row.q)) & 15u) ||
             row.tokens < 1 || row.tokens > 4 || row.tokens > kMaxSlotQueries - queries ||
             !st.decode_workspace || st.decode_workspace->stream != s ||
-            st.initial_seal_end < 4096 || st.mid_len > kMaxDecodeSplits * 64 ||
+            st.initial_seal_end < 128 || st.mid_len > kMaxDecodeSplits * 64 ||
             st.scb_rank_v != kFastVRank || st.rope_n_rot != kFastRoPE ||
             (st.scb_rank_k != 48 && st.scb_rank_k != 64 && st.scb_rank_k != 80)) return false;
         // Match decode_layer_impl's skinny part counts using its 4 MiB
@@ -5007,6 +5099,7 @@ bool plan_decode_slots(const DecodeSlot* slots, int count, float* scratch, size_
         const size_t query_offset = (query_cells + 3) & ~size_t(3);
         const size_t records = st.decode_workspace_bytes() / sizeof(float) - query_offset - kExactQueryCells;
         const int cap = int(records / (2 * one_head + factor_cells));
+        if (cap < 1) return false;
         const int64_t sealed = st.initial_seal_end;
         const int target = decode_split_count(sealed, 1, 1, kMaxDecodeSplits);
         int es = decode_split_count(sealed, 1, 1, cap), cs = es, fs = es;
@@ -5022,7 +5115,7 @@ bool plan_decode_slots(const DecodeSlot* slots, int count, float* scratch, size_
             const int exact_limit = std::clamp((st.eb_kept + 63) / 64, 1, kMaxDecodeSplits);
             es = std::min(exact_limit, int((remaining - factor_cells * fs) / one_head));
         }
-        if (es <= 1) return false;
+        if (es < 1 || cs < 1 || fs < 1) return false;
         const size_t exact_cells = size_t(one_head) * (es + cs);
         const size_t num_cells = exact_cells + size_t(factor_cells) * fs;
         const size_t per = (num_cells + query_offset + kExactQueryCells + 3) & ~size_t(3);

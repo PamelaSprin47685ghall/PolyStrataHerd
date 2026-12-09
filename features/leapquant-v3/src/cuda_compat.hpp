@@ -36,12 +36,28 @@ using hipGraphExec_t = cudaGraphExec_t;
 #define hipGraphDestroy cudaGraphDestroy
 #define hipGraphExecDestroy cudaGraphExecDestroy
 #ifdef __CUDACC__
+#if !defined(__MUSA_BUILD__)
 #include <cuda/atomic>
+#endif
+#if defined(__MUSA_BUILD__)
+// MUSA mp_21 has warpSize=128; __activemask() incurs ~18x overhead vs full 32-lane subwarp mask.
+#define __shfl_xor(v, lane, width) __shfl_xor_sync(0xffffffffu, v, lane, width)
+#define __shfl_down(v, lane, width) __shfl_down_sync(0xffffffffu, v, lane, width)
+#define __shfl(v, lane, width) __shfl_sync(0xffffffffu, v, lane, width)
+#else
 #define __shfl_xor(v, lane, width) __shfl_xor_sync(__activemask(), v, lane, width)
 #define __shfl_down(v, lane, width) __shfl_down_sync(__activemask(), v, lane, width)
 #define __shfl(v, lane, width) __shfl_sync(__activemask(), v, lane, width)
+#endif
 __device__ __forceinline__ unsigned leap_arrive(unsigned* p) {
+#if defined(__MUSA_BUILD__)
+    __threadfence();
+    const unsigned prev = atomicAdd(p, 1u);
+    __threadfence();
+    return prev;
+#else
     cuda::atomic_ref<unsigned, cuda::thread_scope_device> arrival(*p);
     return arrival.fetch_add(1, cuda::memory_order_acq_rel);
+#endif
 }
 #endif

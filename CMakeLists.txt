@@ -14,8 +14,8 @@
 # seam sections with only their null anchors, and behaves exactly like the
 # official engine: zero patches, zero behavioural difference.
 cmake_minimum_required(VERSION 3.25)
-if(NOT HERD_CANONICAL_SAGE AND NOT HERD_CUDA_BUILD AND NOT HERD_CPU_REFERENCE)
-    message(FATAL_ERROR "Use cmake --preset wip-sage, cuda-sm86, or cuda-sm75-qwen4")
+if(NOT HERD_CANONICAL_SAGE AND NOT HERD_CUDA_BUILD AND NOT HERD_MUSA_BUILD AND NOT HERD_CPU_REFERENCE)
+    message(FATAL_ERROR "Use cmake --preset wip-sage, cuda-sm86, cuda-sm75-qwen4, or musa-mp21")
 endif()
 if(HERD_CANONICAL_SAGE AND NOT CMAKE_BINARY_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/build/wip-sage")
     message(FATAL_ERROR "Use the wip-sage build directory")
@@ -24,7 +24,7 @@ project(polystrata-herd VERSION 0.1.0 LANGUAGES C CXX)
 
 # Standalone host reference graph: no engine, Dobby download, or GPU toolchain.
 if(HERD_CPU_REFERENCE)
-    if(HERD_CANONICAL_SAGE OR HERD_CUDA_BUILD)
+    if(HERD_CANONICAL_SAGE OR HERD_CUDA_BUILD OR HERD_MUSA_BUILD)
         message(FATAL_ERROR "HERD_CPU_REFERENCE cannot be combined with a product build")
     endif()
     include(CTest)
@@ -144,6 +144,23 @@ if(HERD_BUILD_UPSTREAM)
         enable_language(HIP)
         find_package(hip CONFIG REQUIRED)
         find_package(hipblas CONFIG REQUIRED)
+    endif()
+    if(HERD_MUSA_BUILD)
+        set(_herd_musa_home "/usr/local/musa")
+        if(DEFINED ENV{MUSA_HOME} AND NOT "$ENV{MUSA_HOME}" STREQUAL "")
+            set(_herd_musa_home "$ENV{MUSA_HOME}")
+        endif()
+        list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/musa")
+        include_directories(BEFORE SYSTEM
+            "${CMAKE_CURRENT_SOURCE_DIR}/features/musa-compat/include"
+            "${_herd_musa_home}/include")
+        add_compile_definitions(__MUSA_BUILD__=1)
+        set(CMAKE_CUDA_RESOLVE_DEVICE_SYMBOLS OFF CACHE BOOL "" FORCE)
+        add_link_options(-no-pie)
+        add_library(herd_musa_runtime_shims STATIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/musa/musa_runtime_shims.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/musa/musa_gemm_fallback.cu")
+        message(STATUS "herd: MUSA build enabled (MUSA_HOME=${_herd_musa_home})")
     endif()
     # Defaults only: a -D on the command line still wins.
     set(STRATA_BUILD_POLY   ON  CACHE BOOL "Build strata-poly" )

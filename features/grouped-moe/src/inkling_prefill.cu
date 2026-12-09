@@ -10,6 +10,12 @@
 #include <strata/quant/strata-quant-common.h>
 
 namespace herd::grouped_moe {
+#if defined(__MUSA_BUILD__)
+bool cuda_prefill(int, const void*, size_t, int, int, const void*, int,
+                  const int32_t*, int, int, float*, int, void*) {
+    return false;
+}
+#else
 namespace {
 using namespace nvcuda;
 
@@ -199,4 +205,5 @@ bool cuda_prefill(int type, const void* w, size_t stride, int n, int k, const vo
 #undef LAUNCH
     return cudaGetLastError() == cudaSuccess;
 }
+#endif
 } // namespace herd::grouped_moe

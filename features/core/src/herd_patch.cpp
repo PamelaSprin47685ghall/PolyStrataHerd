@@ -541,6 +541,9 @@ int install_with_spec(const char * spec) {
     int installed_count = 0;
     for (int i = 0; i < registered; ++i) {
         Seam & s = g_seams[i];
+        if (s.installed.load(std::memory_order_acquire)) {
+            continue;
+        }
         // Dynamic add_for("name", ...) is allowed to tag a seam that has no
         // ModuleDesc: the registry test does exactly that, and the tag is only
         // a query key. A static HERD_MODULE_SEAM with an unknown owner already
@@ -553,25 +556,58 @@ int install_with_spec(const char * spec) {
                 continue;
             }
         }
-        const int rc = DobbyHook(s.target, s.replace, s.origin);
-        if (rc != 0 || !s.origin || !*s.origin) {
+        // Chain any later selected seams sharing the same target address before
+        // invoking DobbyHook once for the whole chain, so independent features
+        // hooking the same upstream symbol (e.g. Qwen4::~Qwen4) never collide.
+        int chain[kMaxSeams];
+        int chain_len = 0;
+        chain[chain_len++] = i;
+        for (int j = i + 1; j < registered; ++j) {
+            Seam & next = g_seams[j];
+            if (next.target != s.target || next.installed.load(std::memory_order_acquire)) {
+                continue;
+            }
+            if (next.module != nullptr && next.module[0] != '\0') {
+                registry_guard guard;
+                const RuntimeModule * owner = find_runtime_locked(next.module);
+                if (owner && !owner->selected) {
+                    continue;
+                }
+            }
+            for (int k = 0; k < chain_len; ++k) {
+                if (g_seams[chain[k]].replace == next.replace) {
+                    fail(next.name, "duplicate replacement on the same target address");
+                }
+            }
+            chain[chain_len++] = j;
+        }
+        for (int k = 0; k + 1 < chain_len; ++k) {
+            *g_seams[chain[k]].origin = g_seams[chain[k + 1]].replace;
+        }
+        Seam & tail = g_seams[chain[chain_len - 1]];
+        const int rc = DobbyHook(s.target, s.replace, tail.origin);
+        if (rc != 0 || !tail.origin || !*tail.origin) {
             fail(s.name, "DobbyHook failed; upstream symbol moved or TU was inlined");
         }
-        s.installed.store(true, std::memory_order_release);
-        ++installed_count;
-        if (s.module != nullptr) {
-            registry_guard guard;
-            if (RuntimeModule * owner = find_runtime_locked(s.module)) {
-                ++owner->seams_installed;
+        for (int k = 0; k < chain_len; ++k) {
+            Seam & member = g_seams[chain[k]];
+            member.installed.store(true, std::memory_order_release);
+            ++installed_count;
+            if (member.module != nullptr) {
+                registry_guard guard;
+                if (RuntimeModule * owner = find_runtime_locked(member.module)) {
+                    ++owner->seams_installed;
+                }
             }
-        }
-        // Published per hook, not once at the end: a hook installed earlier in
-        // this loop is live NOW, and its replacement can run during a later
-        // hook's Dobby call. A zero answer there would be a lie.
-        g_installed_count.store(installed_count, std::memory_order_release);
-        if (trace_enabled()) {
-            std::fprintf(stderr, "%s seam '%s' @ %p%s%s\n", kLog, s.name, s.target,
-                         s.module ? " module=" : "", s.module ? s.module : "");
+            // Published per hook, not once at the end: a hook installed earlier in
+            // this loop is live NOW, and its replacement can run during a later
+            // hook's Dobby call. A zero answer there would be a lie.
+            g_installed_count.store(installed_count, std::memory_order_release);
+            if (trace_enabled()) {
+                std::fprintf(stderr, "%s seam '%s' @ %p%s%s%s\n", kLog, member.name, member.target,
+                             member.module ? " module=" : "", member.module ? member.module : "",
+                             chain_len > 1 ? " (chained)" : "");
+            }
         }
     }
 

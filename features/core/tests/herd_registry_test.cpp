@@ -75,6 +75,14 @@ extern "C" __attribute__((noinline)) int herd_reg_dispatch_target(int v) {
     return acc * 0 + 7 + v;
 }
 
+extern "C" __attribute__((noinline)) int herd_reg_chained_target(int v) {
+    volatile int acc = v;
+    for (int i = 0; i < 4; ++i) {
+        acc = acc * 5 + 2;
+    }
+    return acc * 0 + 11 + v;
+}
+
 using target_fn = int (*)(int);
 
 constexpr int kRegistrars = 16;
@@ -83,6 +91,21 @@ target_fn g_target[kRegistrars];
 
 target_fn g_orig = nullptr;
 std::atomic<int> g_replacement_calls{0};
+
+target_fn g_chain_orig_a = nullptr;
+target_fn g_chain_orig_b = nullptr;
+std::atomic<int> g_chain_calls_a{0};
+std::atomic<int> g_chain_calls_b{0};
+
+extern "C" __attribute__((noinline)) int herd_reg_chain_a(int v) {
+    g_chain_calls_a.fetch_add(1, std::memory_order_relaxed);
+    return g_chain_orig_a ? g_chain_orig_a(v) + 100 : -1;
+}
+
+extern "C" __attribute__((noinline)) int herd_reg_chain_b(int v) {
+    g_chain_calls_b.fetch_add(1, std::memory_order_relaxed);
+    return g_chain_orig_b ? g_chain_orig_b(v) + 2000 : -1;
+}
 
 std::atomic<bool> g_ask_installer{false};
 int g_asked_count = -1;
@@ -263,7 +286,19 @@ int main() {
                       reinterpret_cast<void *>(&herd_reg_dispatch_target),
                       reinterpret_cast<void *>(&herd_reg_replacement),
                       reinterpret_cast<void **>(&g_orig), nullptr);
-    check(herd::seam_count_for("standalone") == 1,
+    [[maybe_unused]] herd::Seam * chain_a =
+        herd::add_for("standalone",
+                      "registry.test.chain_a",
+                      reinterpret_cast<void *>(&herd_reg_chained_target),
+                      reinterpret_cast<void *>(&herd_reg_chain_a),
+                      reinterpret_cast<void **>(&g_chain_orig_a), nullptr);
+    [[maybe_unused]] herd::Seam * chain_b =
+        herd::add_for("standalone",
+                      "registry.test.chain_b",
+                      reinterpret_cast<void *>(&herd_reg_chained_target),
+                      reinterpret_cast<void *>(&herd_reg_chain_b),
+                      reinterpret_cast<void **>(&g_chain_orig_b), nullptr);
+    check(herd::seam_count_for("standalone") == 3,
           "add_for records the explicit owner before install");
 
     constexpr int kInstallers = 4;
@@ -317,8 +352,14 @@ int main() {
         check(hooked_seam->module && std::strcmp(hooked_seam->module, "standalone") == 0,
               "add_for kept the owner through installation");
     }
-    check(herd::seams_installed_for("standalone") == 1,
-          "the owned standalone seam counts as installed");
+    check(herd::seams_installed_for("standalone") == 3,
+          "the owned standalone seams count as installed");
+
+    const int chained = herd_reg_chained_target(7);
+    check(chained == 18 + 100 + 2000,
+          "chained hooks on one target dispatch sequentially to the original");
+    check(g_chain_calls_a.load() == 1 && g_chain_calls_b.load() == 1,
+          "one call on a chained target dispatches each member once");
 
     g_ask_installer.store(true, std::memory_order_release);
     const int after_reentry = herd_reg_dispatch_target(5);

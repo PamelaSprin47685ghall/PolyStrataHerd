@@ -330,11 +330,40 @@ __global__ void yarn_q_h128(const float* __restrict__ input, const float* __rest
                                                      float(at[2 * row + 1]), scale, yarn);
     output[head * kHeadDim + i] = forward_h128(raw, lane);
 }
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__MUSA_BUILD__)
+__global__ void encode_kv_kernel(const float* k, const float* v,
+                                 uint8_t* k_codes, uint16_t* k_scales,
+                                 uint8_t* v_codes, uint16_t* v_scales,
+                                 int width, int64_t pos, int rows, const long long* at) {
+    const int lane = threadIdx.x;
+    const int groups = width / kSawGroupDim;
+    const int64_t item = blockIdx.x;
+    const int64_t row = item / groups;
+    if (row >= rows) return;
+    const int group = static_cast<int>(item % groups);
+    const int64_t target = (at ? static_cast<int64_t>(*at) : pos) + row;
+    if (target < 0) HERD_GPU_TRAP();
+    const int64_t group_slot = target * groups + group;
+    const bool value = blockIdx.y != 0;
+    encode_half<false>((value ? v : k) + row * width + group * kSawGroupDim,
+                       (value ? v_codes : k_codes) + group_slot * kCodesBytesPerGroup,
+                       (value ? v_scales : k_scales) + group_slot,
+                       lane);
+}
 
 __global__ void encode_kv_rows(const float* k, const float* v, const RowCaches* kc, const RowCaches* vc,
                                int width, const long long* at) {
     const bool value = blockIdx.z != 0;
     encode_row_half(value ? v : k, *(value ? vc : kc), width, width / kSawGroupDim,
+                    blockIdx.y, blockIdx.x, at);
+}
+
+__global__ void encode_kv_rows_host(const float* k, const float* v, RowCaches kc, RowCaches vc,
+                                    int width, const long long* at) {
+    const bool value = blockIdx.z != 0;
+    encode_row_half(value ? v : k, value ? vc : kc, width, width / kSawGroupDim,
                     blockIdx.y, blockIdx.x, at);
 }
 #endif
@@ -548,13 +577,43 @@ void rotate_query_h128(float* x, int width, int rows, void* stream) {
     check_launch();
 }
 
-#if defined(__HIP_PLATFORM_AMD__)
-void rotate_query_yarn_h128(const float* input, const float* norm, float* output,
-                            int heads, int n_rot, float theta_scale, float eps, int rows,
-                            const long long* at, const strata::poly::RopeYarn& yarn, void* stream) {
-    hipLaunchKernelGGL(yarn_q_h128, dim3(heads * kSawScalesPerHead, rows), dim3(kSawGroupDim),
-                       0, reinterpret_cast<hipStream_t>(stream), input, norm, output,
-                       n_rot, theta_scale, eps, at, yarn);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__MUSA_BUILD__)
+void store_kv(const float* k, const float* v, void* k_codes, uint16_t* k_scales,
+              void* v_codes, uint16_t* v_scales, int width, int64_t pos, int rows,
+              const long long* at, void* stream) {
+    if (width <= 0 || (width % kSawGroupDim) != 0 || rows < 0 || (!at && pos < 0) ||
+        (rows && (!k || !v || !k_codes || !k_scales || !v_codes || !v_scales)) ||
+        static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
+        std::fprintf(stderr, "SAW4: invalid store_kv arguments\n");
+        std::abort();
+    }
+    if (!rows) return;
+    const int blocks = rows * (width / kSawGroupDim);
+    hipLaunchKernelGGL(encode_kv_kernel, dim3(blocks, 2), dim3(kSawGroupDim), 0,
+                       reinterpret_cast<hipStream_t>(stream),
+                       k, v, static_cast<uint8_t*>(k_codes), k_scales,
+                       static_cast<uint8_t*>(v_codes), v_scales,
+                       width, pos, rows, at);
+    check_launch();
+}
+
+void store_kv_rows(const float* k, const float* v, const RowCaches& kc, const RowCaches& vc,
+                   int width, int rows, const long long* at, void* stream) {
+    if (width <= 0 || (width % kSawGroupDim) != 0 || rows < 0 || rows > RowCaches::kMax ||
+        (rows && (!k || !v || !at)) ||
+        static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
+        std::fprintf(stderr, "SAW4: invalid kv row store arguments\n");
+        std::abort();
+    }
+    for (int r = 0; r < rows; ++r) {
+        if (!kc.codes[r] || !kc.scales[r] || !vc.codes[r] || !vc.scales[r]) {
+            std::fprintf(stderr, "SAW4: null kv row cache\n");
+            std::abort();
+        }
+    }
+    if (!rows) return;
+    hipLaunchKernelGGL(encode_kv_rows_host, dim3(width / kSawGroupDim, rows, 2), dim3(kSawGroupDim),
+                       0, reinterpret_cast<hipStream_t>(stream), k, v, kc, vc, width, at);
     check_launch();
 }
 
@@ -562,6 +621,17 @@ void store_kv_rows_device(const float* k, const float* v, const RowCaches* kc, c
                           int width, int rows, const long long* at, void* stream) {
     hipLaunchKernelGGL(encode_kv_rows, dim3(width / kSawGroupDim, rows, 2), dim3(kSawGroupDim),
                        0, reinterpret_cast<hipStream_t>(stream), k, v, kc, vc, width, at);
+    check_launch();
+}
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+void rotate_query_yarn_h128(const float* input, const float* norm, float* output,
+                            int heads, int n_rot, float theta_scale, float eps, int rows,
+                            const long long* at, const strata::poly::RopeYarn& yarn, void* stream) {
+    hipLaunchKernelGGL(yarn_q_h128, dim3(heads * kSawScalesPerHead, rows), dim3(kSawGroupDim),
+                       0, reinterpret_cast<hipStream_t>(stream), input, norm, output,
+                       n_rot, theta_scale, eps, at, yarn);
     check_launch();
 }
 #if defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)

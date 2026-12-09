@@ -13,7 +13,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
+#include <memory>
 #include <random>
 #include <vector>
 #include <sys/resource.h>
@@ -1818,6 +1820,1392 @@ void test_q4_ple_verify_and_keep() {
     require(err_hid < 1e-5 && err_h0 < 1e-5 && err_h1 < 1e-5, "Qwen4 PLE V2 verify+keep mismatch");
 }
 
+void test_q8_subwarp32_isolation_cct() {
+    // Targets MTT S80 (warpSize=128) sub-warp 32 shuffle bleed and Sigmoid out_q8 precision.
+    // Encode contrasting dynamic ranges across the 4 Q8_1 32-element blocks in 128 dims:
+    //   blk0 [0..31]: tiny (0.01x) | blk1 [32..63]: exact 0 | blk2 [64..95]: 1.0x | blk3 [96..127]: spike (150x)
+    struct TestQ8Block {
+        std::uint16_t d;
+        std::uint16_t s;
+        std::int8_t qs[32];
+    };
+    enum class Path { Skinny, MultiRow, Seqs, VerifyV2 };
+    struct Case {
+        const char* name;
+        Path path;
+        bool sigmoid;
+        int n_head;
+        int k_heads;
+        int rows;
+    };
+    const Case cases[] = {
+        {"skinny_sigmoid_contrast", Path::Skinny, true, 16, 2, 1},
+        {"multi_sigmoid_contrast", Path::MultiRow, true, 8, 2, 3},
+        {"seqs_sigmoid_contrast", Path::Seqs, true, 16, 2, 5},
+        {"verify_v2_sigmoid_contrast", Path::VerifyV2, true, 8, 2, 4},
+        {"skinny_silu_contrast", Path::Skinny, false, 16, 2, 1},
+    };
+    constexpr float norm_eps = 1e-6f;
+    for (const auto& tc : cases) {
+        const Config cfg{true, kMaxWindow, kMaxRank, tc.sigmoid};
+        StepInputs in = make_inputs(tc.n_head, tc.k_heads, tc.rows, 7001u + unsigned(tc.rows));
+        for (int j = 0; j < kHeadDim; ++j) {
+            const int blk = j / 32;
+            in.o_norm[j] = blk == 0 ? 0.01f : blk == 1 ? 0.0f : blk == 2 ? 1.0f : 150.0f;
+            if (blk == 1) {
+                for (int r = 0; r < tc.rows; ++r)
+                    for (int h = 0; h < tc.n_head; ++h)
+                        in.qkv[size_t(r) * (2 * tc.k_heads + tc.n_head) * kHeadDim +
+                               size_t(2 * tc.k_heads + h) * kHeadDim + j] = 0.0f;
+            }
+        }
+        DevBuf<float> dq(in.qkv.size()), da(in.alpha.size()), db(in.beta.size()), ddt(in.dt.size()), dav(in.a.size());
+        DevBuf<float> dz(in.z.size()), don(in.o_norm.size()), dout(size_t(tc.rows) * tc.n_head * kHeadDim);
+        DevBuf<TestQ8Block> dq8(dout.n / 32);
+        upload(dq.p, in.qkv); upload(da.p, in.alpha); upload(db.p, in.beta);
+        upload(ddt.p, in.dt); upload(dav.p, in.a); upload(dz.p, in.z); upload(don.p, in.o_norm);
+
+        if (tc.path == Path::Seqs) {
+            DevBuf<float> ds0(size_t(tc.n_head) * kPackedHeadFloats), ds1(size_t(tc.n_head) * kPackedHeadFloats);
+            hip_check(hipMemset(ds0.p, 0, ds0.n * sizeof(float)), "cct seq0");
+            hip_check(hipMemset(ds1.p, 0, ds1.n * sizeof(float)), "cct seq1");
+            SeqBatch sb{2, {0, 2}, {2, 3}, {ds0.p, ds1.p}, {nullptr, nullptr}};
+            leap_gdn_step_seqs(dq.p, da.p, db.p, ddt.p, dav.p, sb, dz.p, don.p, dout.p,
+                               kHeadDim, tc.n_head, tc.k_heads, tc.rows, norm_eps, nullptr, cfg, dq8.p);
+        } else if (tc.path == Path::VerifyV2) {
+            constexpr int slots = 2, conv_k = 4;
+            const int ch = (2 * tc.k_heads + tc.n_head) * kHeadDim;
+            const int pf = ch * (conv_k - 1);
+            std::vector<float> hconv(conv_k * ch, 0.25f);
+            DevBuf<float> dstate(slots * size_t(tc.n_head) * kPackedHeadFloats), dpast(slots * size_t(pf));
+            DevBuf<float> dconv(hconv.size()), dqkv(tc.rows * ch);
+            DevBuf<float> dws(leap_gdn_verify_bytes(VerifyBatch::kMax, tc.n_head, ch) / sizeof(float));
+            DevBuf<VerifyBatch> dplan(1);
+            DevBuf<PackedHead> dvh(VerifyBatch::kMax * tc.n_head);
+            hip_check(hipMemset(dstate.p, 0, dstate.n * sizeof(float)), "cct v2 state");
+            hip_check(hipMemset(dpast.p, 0, dpast.n * sizeof(float)), "cct v2 past");
+            upload(dconv.p, hconv);
+            VerifyBatch vb{slots, (1u << 0) | (1u << 2)};
+            vb.state[0] = dstate.p; vb.state[1] = dstate.p + tc.n_head * kPackedHeadFloats;
+            vb.past[0] = dpast.p; vb.past[1] = dpast.p + pf;
+            hip_check(hipMemcpy(dplan.p, &vb, sizeof(vb), hipMemcpyHostToDevice), "cct v2 plan");
+            leap_gdn_verify_layer_device_v2(dplan.p, slots, dws.p, dvh.p, dq.p, dconv.p, dqkv.p,
+                                            da.p, db.p, ddt.p, dav.p, dz.p, don.p, dout.p,
+                                            tc.n_head, tc.k_heads, norm_eps, nullptr, cfg, dq8.p);
+        } else {
+            DevBuf<float> dstate(size_t(tc.n_head) * kPackedHeadFloats);
+            hip_check(hipMemset(dstate.p, 0, dstate.n * sizeof(float)), "cct step state");
+            leap_gdn_step(dq.p, da.p, db.p, ddt.p, dav.p, dstate.p, dz.p, don.p, dout.p,
+                          kHeadDim, tc.n_head, tc.k_heads, tc.rows, norm_eps, nullptr, nullptr, 0, 0u, cfg, dq8.p);
+        }
+        hip_check(hipDeviceSynchronize(), "cct q8 sync");
+        std::vector<float> hout(dout.n);
+        std::vector<TestQ8Block> hq8(dq8.n);
+        download(hout, dout.p); download(hq8, dq8.p);
+        // Verify each 32-elem Q8_1 block independently so cross-block 128-lane bleed cannot hide.
+        const int blocks_per_head = kHeadDim / 32;
+        for (int r = 0; r < tc.rows; ++r) {
+            for (int h = 0; h < tc.n_head; ++h) {
+                for (int b = 0; b < blocks_per_head; ++b) {
+                    const auto& blk = hq8[(size_t(r) * tc.n_head + h) * blocks_per_head + b];
+                    const float d = half_bits_to_float(blk.d);
+                    const float s = half_bits_to_float(blk.s);
+                    require(std::isfinite(d) && std::isfinite(s), "Q8_1 metadata finite");
+                    std::vector<float> got_b(32), ref_b(32);
+                    for (int k = 0; k < 32; ++k) {
+                        got_b[k] = d * float(blk.qs[k]);
+                        ref_b[k] = hout[(size_t(r) * tc.n_head + h) * kHeadDim + b * 32 + k];
+                    }
+                    if (b == 1) {
+                        require(d == 0.0f && s == 0.0f, "zero Q8_1 block polluted by sibling sub-warp!");
+                    } else {
+                        const double err = rel_l2_finite(got_b, ref_b);
+                        require(err <= 0.025, "Q8_1 sub-warp32 isolation violated (blk rel_l2 > 2.5%)");
+                    }
+                }
+            }
+        }
+        std::printf("PASS: CCT Q8_1 subwarp32 isolation [%s]\n", tc.name);
+    }
+}
+
+void test_qwen4_prefill_to_verify_v2_pipeline_cct() {
+    // Verifies continuous Qwen4 pipeline across WY half=32 / chunk=64 boundaries + decode + V2 rollback:
+    //   prefill(rows, output_sigmoid) -> step(decode_steps, out_q8) -> verify_v2(4 slots, 6 drafts) -> keep_v2 -> materialize
+    struct Case {
+        const char* name;
+        int prefill_rows;
+        int decode_steps;
+        bool sigmoid;
+    };
+    const Case cases[] = {
+        {"qwen4_wy65_sigmoid_decode17_v2", 65, 17, true},
+        {"qwen4_wy33_sigmoid_decode4_v2", 33, 4, true},
+        {"sage_wy33_silu_decode4_v2", 33, 4, false},
+    };
+    constexpr int n_head = 4, k_heads = 2;
+    constexpr float eps = 1e-6f;
+    for (const auto& tc : cases) {
+        const Config cfg{true, kMaxWindow, kMaxRank, tc.sigmoid};
+        const int total_seq = tc.prefill_rows + tc.decode_steps;
+        const StepInputs in = make_inputs(n_head, k_heads, total_seq, 8811u + unsigned(tc.prefill_rows));
+        std::vector<float> ref_qkv = in.qkv, ref_a = in.alpha, ref_b = in.beta, ref_out;
+        std::vector<double> ref_s(size_t(n_head) * kFp32HeadFloats, 0.0);
+        cpu_gdn_step(ref_qkv, ref_a, ref_b, in.dt, in.a, ref_s, in.z, in.o_norm, ref_out,
+                     n_head, k_heads, total_seq, eps, tc.sigmoid);
+
+        DevBuf<float> dq(in.qkv.size()), da(in.alpha.size()), db(in.beta.size());
+        DevBuf<float> ddt(in.dt.size()), dav(in.a.size()), dz(in.z.size()), don(in.o_norm.size());
+        DevBuf<float> dstate(size_t(n_head) * kPackedHeadFloats), dout(ref_out.size()), dmat(size_t(n_head) * kFp32HeadFloats);
+        hip_check(hipMemset(dstate.p, 0, dstate.n * sizeof(float)), "pipe zero state");
+        upload(dq.p, in.qkv); upload(da.p, in.alpha); upload(db.p, in.beta);
+        upload(ddt.p, in.dt); upload(dav.p, in.a); upload(dz.p, in.z); upload(don.p, in.o_norm);
+
+        const size_t row_n = size_t(2 * k_heads + n_head) * kHeadDim;
+        const size_t d_inner = size_t(n_head) * kHeadDim;
+        leap_gdn_prefill(dq.p, da.p, db.p, ddt.p, dav.p, dstate.p, dz.p, don.p, dout.p,
+                         n_head, k_heads, tc.prefill_rows, eps, nullptr, cfg);
+        leap_gdn_step(dq.p + size_t(tc.prefill_rows) * row_n,
+                      da.p + size_t(tc.prefill_rows) * n_head,
+                      db.p + size_t(tc.prefill_rows) * n_head,
+                      ddt.p, dav.p, dstate.p,
+                      dz.p + size_t(tc.prefill_rows) * d_inner, don.p,
+                      dout.p + size_t(tc.prefill_rows) * d_inner,
+                      kHeadDim, n_head, k_heads, tc.decode_steps, eps, nullptr, nullptr, 0, 0u, cfg);
+        leap_gdn_materialize(dstate.p, dmat.p, n_head, kHeadDim, nullptr);
+        hip_check(hipDeviceSynchronize(), "pipe sync");
+
+        std::vector<float> got_out(dout.n), got_s(dmat.n), ref_sf(ref_s.size());
+        download(got_out, dout.p); download(got_s, dmat.p);
+        for (size_t i = 0; i < ref_s.size(); ++i) ref_sf[i] = float(ref_s[i]);
+        const double out_err = rel_l2_finite(got_out, ref_out);
+        const double state_err = rel_l2_finite(got_s, ref_sf);
+        std::printf("PASS: CCT pipeline [%s] out_rel_l2=%.6g state_rel_l2=%.6g\n", tc.name, out_err, state_err);
+        require(out_err <= 0.0012 && state_err <= 0.0015, "Qwen4 prefill+decode pipeline exceeded fidelity gate");
+    }
+}
+
+void test_q4_ple_cct_matrix() {
+    struct PleCase {
+        const char* name;
+        int slots;
+        std::uint32_t offers;
+        std::uint32_t kept;
+        int conv_k;
+        int dil;
+        bool v2;
+        bool use_device;
+    };
+    const PleCase cases[] = {
+        // Error-prone first: 8 slots maxed, 8 total drafts (V2 cap), mixed 0/1/2/3 drafts, ALL drafts rejected (kept=0)
+        {"b8_mixed_drafts_all_rejected_dev", 8,
+         (3u << 0) | (0u << 2) | (2u << 4) | (0u << 6) | (1u << 8) | (2u << 10) | (0u << 12) | (0u << 14),
+         0u, 5, 2, true, true},
+        // 8 slots maxed, 8 total drafts, partial/full keep rollback, conv_k=4 dil=1
+        {"b8_mixed_drafts_partial_keep_dev", 8,
+         (2u << 0) | (1u << 2) | (0u << 4) | (3u << 6) | (1u << 8) | (0u << 10) | (1u << 12) | (0u << 14),
+         (1u << 0) | (1u << 2) | (0u << 4) | (2u << 6) | (0u << 8) | (0u << 10) | (1u << 12) | (0u << 14),
+         4, 1, true, true},
+        // Single slot max 3 drafts host plan
+        {"b1_max3_drafts_host", 1, 3u, 3u, 4, 2, true, false},
+        // V1 8-slot 1-bit-per-slot compatibility
+        {"b8_v1_compat_dev", 8, 0xa5u, 0x21u, 4, 3, false, true},
+    };
+    constexpr int channels = 256;
+    for (const auto& tc : cases) {
+        const int hlen = (tc.conv_k - 1) * tc.dil;
+        int total_rows = 0;
+        for (int s = 0; s < tc.slots; ++s) {
+            const int d = tc.v2 ? int((tc.offers >> (2 * s)) & 3u) : int((tc.offers >> s) & 1u);
+            total_rows += 1 + d;
+        }
+        std::vector<float> w_conv(channels * tc.conv_k), conv_in(total_rows * channels),
+            gated(total_rows * channels), hidden0(total_rows * channels);
+        for (size_t i = 0; i < w_conv.size(); ++i) w_conv[i] = float((int(i * 19) % 23) - 11) / 37.0f;
+        for (size_t i = 0; i < conv_in.size(); ++i) {
+            conv_in[i] = float((int(i * 31) % 29) - 14) / 25.0f;
+            gated[i] = float((int(i * 13) % 19) - 9) / 31.0f;
+            hidden0[i] = float((int(i * 7) % 17) - 8) / 29.0f;
+        }
+        std::vector<std::vector<float>> init_h(tc.slots, std::vector<float>(channels * hlen));
+        for (int s = 0; s < tc.slots; ++s)
+            for (int i = 0; i < channels * hlen; ++i)
+                init_h[s][i] = float((int(i * (11 + s)) % 27) - 13) / 21.0f;
+
+        auto cpu_step = [&](std::vector<float>& hist, int row, int accept_idx, std::vector<float>& hidden_out) {
+            for (int r = 0; r <= accept_idx; ++r) {
+                for (int c = 0; c < channels; ++c) {
+                    float sum = 0.0f;
+                    for (int k = 0; k < tc.conv_k - 1; ++k) sum += hist[c * hlen + k * tc.dil] * w_conv[c * tc.conv_k + k];
+                    const float x_cur = conv_in[(row + r) * channels + c];
+                    sum += x_cur * w_conv[c * tc.conv_k + tc.conv_k - 1];
+                    const float act = sum * (1.0f / (1.0f + std::exp(-sum)));
+                    hidden_out[(row + r) * channels + c] += gated[(row + r) * channels + c] + act;
+                    for (int i = 0; i < hlen - 1; ++i) hist[c * hlen + i] = hist[c * hlen + i + 1];
+                    hist[c * hlen + hlen - 1] = x_cur;
+                }
+            }
+        };
+        std::vector<float> ref_hidden = hidden0, dummy_hid = hidden0;
+        std::vector<std::vector<float>> ref_kept = init_h;
+        for (int s = 0, row = 0; s < tc.slots; ++s) {
+            const int d = tc.v2 ? int((tc.offers >> (2 * s)) & 3u) : int((tc.offers >> s) & 1u);
+            const int k = tc.v2 ? int((tc.kept >> (2 * s)) & 3u) : int((tc.kept >> s) & 1u);
+            std::vector<float> tmp = init_h[s];
+            cpu_step(tmp, row, d, ref_hidden);
+            cpu_step(ref_kept[s], row, k, dummy_hid);
+            row += 1 + d;
+        }
+
+        DevBuf<float> dw(w_conv.size()), dci(conv_in.size()), dg(gated.size()), dhid(hidden0.size());
+        DevBuf<float> dws(VerifyBatch::kMax * channels);
+        DevBuf<PleVerifyPlan> dplan(1);
+        upload(dw.p, w_conv); upload(dci.p, conv_in); upload(dg.p, gated); upload(dhid.p, hidden0);
+        std::vector<std::unique_ptr<DevBuf<float>>> dhist;
+        PleVerifyPlan hp{};
+        hp.n = tc.slots;
+        hp.offers = tc.offers;
+        for (int s = 0; s < tc.slots; ++s) {
+            dhist.emplace_back(std::make_unique<DevBuf<float>>(init_h[s].size()));
+            upload(dhist.back()->p, init_h[s]);
+            hp.hist[s] = dhist.back()->p;
+        }
+        if (tc.use_device) {
+            hip_check(hipMemcpy(dplan.p, &hp, sizeof(hp), hipMemcpyHostToDevice), "upload ple cct plan");
+            leap_q4_ple_conv_res_verify_device(dplan.p, tc.slots, dws.p, dci.p, dg.p, dw.p, dhid.p,
+                                               channels, tc.conv_k, tc.dil, nullptr, tc.v2);
+        } else {
+            leap_q4_ple_conv_res_verify(hp, dws.p, dci.p, dg.p, dw.p, dhid.p,
+                                        channels, tc.conv_k, tc.dil, nullptr, tc.v2);
+        }
+        leap_q4_ple_keep(hp, dws.p, tc.kept, channels, hlen, nullptr, tc.v2);
+        hip_check(hipDeviceSynchronize(), "ple cct sync");
+
+        std::vector<float> got_hid(dhid.n);
+        download(got_hid, dhid.p);
+        double max_e = 0.0;
+        for (size_t i = 0; i < got_hid.size(); ++i)
+            max_e = std::max(max_e, std::abs(double(got_hid[i]) - double(ref_hidden[i])));
+        for (int s = 0; s < tc.slots; ++s) {
+            std::vector<float> gh(init_h[s].size());
+            download(gh, dhist[s]->p);
+            for (size_t i = 0; i < gh.size(); ++i)
+                max_e = std::max(max_e, std::abs(double(gh[i]) - double(ref_kept[s][i])));
+        }
+        require(max_e < 1e-5, "Qwen4 PLE CCT matrix parity mismatch");
+        std::printf("PASS: CCT PLE [%s] max_abs=%.3g\n", tc.name, max_e);
+    }
+
+    // Fail-closed guards via fork: out-of-range slots and hist_len > 16 must abort cleanly.
+    struct BadPle { int slots; int conv_k; int dil; };
+    for (const auto& bad : std::initializer_list<BadPle>{{0, 4, 1}, {9, 4, 1}, {2, 6, 4}}) {
+        const pid_t child = fork();
+        require(child >= 0, "fork bad ple");
+        if (child == 0) {
+            const rlimit no_core{0, 0};
+            setrlimit(RLIMIT_CORE, &no_core);
+            PleVerifyPlan hp{};
+            hp.n = bad.slots;
+            leap_q4_ple_conv_res_verify(hp, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        256, bad.conv_k, bad.dil, nullptr, true);
+            _exit(0);
+        }
+        int status = 0;
+        require(waitpid(child, &status, 0) == child, "wait bad ple");
+        require(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT, "bad PLE params must abort");
+    }
+    std::printf("PASS: CCT PLE fail-closed reject table (3/3)\n");
+}
+
+void test_q4_fused_decode_cct() {
+    struct TestQ8Block {
+        std::uint16_t d;
+        std::uint16_t s;
+        std::int8_t qs[32];
+    };
+    enum class Outcome { MatchOracle, NoOp, PoisonNaN, AbortReject };
+    enum class StateMode { Fresh, Warm, ShrinkFromW16, CorruptNonZero, CorruptHeader };
+    struct Case {
+        const char* name;
+        int s_dim;
+        int k_heads;
+        int v_heads;
+        int rows;
+        int window;
+        int rank;
+        bool sigmoid;
+        bool with_xq;
+        bool snap_past;
+        bool snap_state;
+        unsigned snaps;
+        StateMode state_mode;
+        int prewarm_steps;
+        Outcome expect;
+    };
+
+    // Ordered 8-dim CCT matrix (error-prone first):
+    // N = {s_dim, heads, rows, window, rank, sigmoid, out_xq, state_mode x snap}
+    const Case cases[] = {
+        // 1. Fail-closed parameter rejects & <=0 no-op guards
+        {"abort_bad_sdim_127",        127,  2, 16,  1, 16, 4, true,  true,  false, false, 0u,     StateMode::Fresh,           0, Outcome::AbortReject},
+        {"abort_bad_vheads_0",        128,  2,  0,  1, 16, 4, true,  true,  false, false, 0u,     StateMode::Fresh,           0, Outcome::AbortReject},
+        {"abort_bad_kheads_0",        128,  0, 16,  1, 16, 4, true,  true,  false, false, 0u,     StateMode::Fresh,           0, Outcome::AbortReject},
+        {"noop_rows_0",               128,  2, 16,  0, 16, 4, true,  true,  true,  true,  0b1u,   StateMode::Fresh,           0, Outcome::NoOp},
+        {"noop_rows_neg3",            128,  2, 16, -3, 16, 4, true,  true,  true,  true,  0b1u,   StateMode::Fresh,           0, Outcome::NoOp},
+        // 2. Corrupt slot fail-closed across all 3 dispatch branches (with stale finite Q8_1 bait)
+        {"corrupt_b1_skinny_q8",      128,  2, 16,  2, 16, 4, true,  true,  false, false, 0u,     StateMode::CorruptNonZero,  0, Outcome::PoisonNaN},
+        {"corrupt_b2_repair_q8",      128,  2, 16,  1,  4, 4, true,  true,  false, false, 0u,     StateMode::CorruptHeader,   0, Outcome::PoisonNaN},
+        {"corrupt_b3_fallback_q8",    128,  2,  8,  2, 16, 4, true,  true,  false, false, 0u,     StateMode::CorruptNonZero,  0, Outcome::PoisonNaN},
+        // 3. Branch 1 (rows <= 4 && v_heads >= 16 && window == 16)
+        {"b1_r1_k2v16_fresh_q8",      128,  2, 16,  1, 16, 4, true,  true,  false, false, 0u,     StateMode::Fresh,           0, Outcome::MatchOracle},
+        {"b1_r4_k16v32_cross_snap",   128, 16, 32,  4, 16, 4, true,  true,  true,  true,  0b1010u,StateMode::Warm,           14, Outcome::MatchOracle},
+        {"b1_r3_k2v16_r0_silu_noq8",  128,  2, 16,  3, 16, 0, false, false, false, false, 0u,     StateMode::Warm,            1, Outcome::MatchOracle},
+        // 4. Branch 2 (rows == 1 && !sn_s && v_heads >= 16 && window < 16)
+        {"b2_r1_w1_fresh_pastonly",   128,  2, 16,  1,  1, 4, true,  true,  true,  false, 0b1u,   StateMode::Fresh,           0, Outcome::MatchOracle},
+        {"b2_r1_w4_shrink_repair",    128,  2, 16,  1,  4, 2, true,  true,  false, false, 0u,     StateMode::ShrinkFromW16,  10, Outcome::MatchOracle},
+        // 5. Branch 3 (fallback: v_heads < 16, or sn_s with w < 16, or rows > 4)
+        {"b3_r1_v8_w16_silu_q8",      128,  2,  8,  1, 16, 4, false, true,  false, false, 0u,     StateMode::Fresh,           0, Outcome::MatchOracle},
+        {"b3_r1_v16_w4_snaps_q8",     128,  2, 16,  1,  4, 4, true,  true,  true,  true,  0b1u,   StateMode::Fresh,           0, Outcome::MatchOracle},
+        {"b3_r3_v16_w4_cross_snap",   128,  2, 16,  3,  4, 4, true,  true,  true,  true,  0b101u, StateMode::Warm,            2, Outcome::MatchOracle},
+        {"b3_r5_k16v32_cross_q8",     128, 16, 32,  5, 16, 4, true,  true,  false, false, 0u,     StateMode::Warm,           13, Outcome::MatchOracle},
+        {"b3_r15_k2v16_maxrows_noq8", 128,  2, 16, 15, 16, 2, true,  false, false, false, 0u,     StateMode::Fresh,           0, Outcome::MatchOracle},
+    };
+
+    constexpr float kEps = 1e-6f;
+    constexpr std::uint32_t kSentinelWord = 0x5a5a5a5au;
+
+    auto cpu_q4_fused_step = [&](const std::vector<float>& qg, const std::vector<float>& ba,
+                                 const std::vector<float>& cw, const std::vector<float>& dt,
+                                 const std::vector<float>& a, const std::vector<float>& o_norm,
+                                 std::vector<float>& past, std::vector<double>& state_fp64,
+                                 std::vector<float>& out, std::vector<std::vector<float>>& snap_past_ref,
+                                 std::vector<std::vector<double>>& snap_state_ref,
+                                 int k_heads, int v_heads, int rows, bool sigmoid,
+                                 bool rec_past, bool rec_state, unsigned snaps) {
+        const int conv_heads = 2 * k_heads + v_heads;
+        const int conv_dim = conv_heads * kHeadDim;
+        const int d_inner = v_heads * kHeadDim;
+        const size_t qg_stride = size_t(conv_dim + d_inner);
+        std::vector<float> qkv(size_t(rows) * conv_dim);
+        std::vector<float> alpha(size_t(rows) * v_heads), beta(size_t(rows) * v_heads);
+        std::vector<float> z(size_t(rows) * d_inner);
+
+        for (int t = 0; t < rows; ++t) {
+            for (int b = 0; b < conv_heads; ++b) {
+                double ss = 0.0;
+                for (int d = 0; d < kHeadDim; ++d) {
+                    const int c = b * kHeadDim + d;
+                    const float x = qg[size_t(t) * qg_stride + c];
+                    const float* wc = cw.data() + size_t(c) * 4;
+                    float* st = past.data() + size_t(c) * 3;
+                    const float sum = st[0] * wc[0] + st[1] * wc[1] + st[2] * wc[2] + x * wc[3];
+                    st[0] = st[1];
+                    st[1] = st[2];
+                    st[2] = x;
+                    const float y = sum * (1.0f / (1.0f + std::exp(-sum)));
+                    qkv[size_t(t) * conv_dim + c] = y;
+                    ss += double(y) * double(y);
+                }
+                if (b < 2 * k_heads) {
+                    const double scale = (b < k_heads)
+                        ? 1.0 / (std::sqrt(ss + double(kEps)) * std::sqrt(double(kHeadDim)))
+                        : 1.0 / std::sqrt(ss + double(kEps));
+                    for (int d = 0; d < kHeadDim; ++d)
+                        qkv[size_t(t) * conv_dim + b * kHeadDim + d] =
+                            float(double(qkv[size_t(t) * conv_dim + b * kHeadDim + d]) * scale);
+                }
+            }
+            if ((snaps >> t) & 1u) {
+                if (rec_past) snap_past_ref.push_back(past);
+            }
+            for (int h = 0; h < v_heads; ++h) {
+                alpha[size_t(t) * v_heads + h] = ba[size_t(t) * (2 * v_heads) + v_heads + h];
+                beta[size_t(t) * v_heads + h] = ba[size_t(t) * (2 * v_heads) + h];
+            }
+            std::memcpy(z.data() + size_t(t) * d_inner,
+                        qg.data() + size_t(t) * qg_stride + conv_dim, size_t(d_inner) * sizeof(float));
+        }
+
+        // cpu_gdn_step expects raw qkv before L2 norm, OR we can compute gates + recurrence directly:
+        for (int t = 0; t < rows; ++t) {
+            for (int h = 0; h < v_heads; ++h) {
+                const size_t at = size_t(t) * v_heads + h;
+                const double g = double(alpha[at]) + double(dt[h]);
+                const double sp = (g > 20.0) ? g : std::log(1.0 + std::exp(g));
+                alpha[at] = float(std::exp(sp * double(a[h])));
+                beta[at] = float(1.0 / (1.0 + std::exp(-double(beta[at]))));
+            }
+        }
+        out.assign(size_t(rows) * d_inner, 0.0f);
+        for (int t = 0; t < rows; ++t) {
+            const float* x = qkv.data() + size_t(t) * conv_dim;
+            for (int h = 0; h < v_heads; ++h) {
+                const int hk = h % k_heads;
+                const float* qn = x + size_t(hk) * kHeadDim;
+                const float* kn = x + size_t(k_heads + hk) * kHeadDim;
+                const double dc = alpha[size_t(t) * v_heads + h];
+                const double be = beta[size_t(t) * v_heads + h];
+                double os = 0.0;
+                double row_o[kHeadDim];
+                for (int j = 0; j < kHeadDim; ++j) {
+                    double* col = state_fp64.data() + (size_t(h) * kHeadDim + j) * kHeadDim;
+                    const double v = x[2 * size_t(k_heads) * kHeadDim + size_t(h) * kHeadDim + j];
+                    double sk = 0.0;
+                    for (int i = 0; i < kHeadDim; ++i) sk += col[i] * dc * double(kn[i]);
+                    const double d = (v - sk) * be;
+                    double o = 0.0;
+                    for (int i = 0; i < kHeadDim; ++i) {
+                        col[i] = col[i] * dc + double(kn[i]) * d;
+                        o += col[i] * double(qn[i]);
+                    }
+                    row_o[j] = o;
+                    os += o * o;
+                }
+                const double rms = 1.0 / std::sqrt(os / double(kHeadDim) + double(kEps));
+                const float* zp = z.data() + size_t(t) * d_inner + size_t(h) * kHeadDim;
+                for (int j = 0; j < kHeadDim; ++j) {
+                    const double gv = double(zp[j]);
+                    const double gate = sigmoid ? 1.0 / (1.0 + std::exp(-gv))
+                                                : gv / (1.0 + std::exp(-gv));
+                    out[size_t(t) * d_inner + size_t(h) * kHeadDim + j] =
+                        float(row_o[j] * rms * double(o_norm[j]) * gate);
+                }
+            }
+            if ((snaps >> t) & 1u) {
+                if (rec_state) snap_state_ref.push_back(state_fp64);
+            }
+        }
+    };
+
+    for (const auto& tc : cases) {
+        if (tc.expect == Outcome::AbortReject) {
+            const pid_t child = fork();
+            require(child >= 0, "fork q4 fused abort");
+            if (child == 0) {
+                const rlimit no_core{0, 0};
+                setrlimit(RLIMIT_CORE, &no_core);
+                Config cfg{true, tc.window, tc.rank, tc.sigmoid};
+                leap_q4_gdn_decode_fused(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                         tc.s_dim, tc.v_heads, tc.k_heads, tc.rows, kEps, nullptr,
+                                         nullptr, nullptr, 0, 0u, cfg);
+                _exit(0);
+            }
+            int status = 0;
+            require(waitpid(child, &status, 0) == child, "wait q4 fused abort");
+            require(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT, tc.name);
+            std::printf("PASS: CCT Q4-Fused [%s] -> SIGABRT\n", tc.name);
+            continue;
+        }
+
+        const int conv_heads = 2 * tc.k_heads + tc.v_heads;
+        const int conv_dim = conv_heads * kHeadDim;
+        const int d_inner = tc.v_heads * kHeadDim;
+        const size_t qg_stride = size_t(conv_dim + d_inner);
+        const size_t state_floats = size_t(tc.v_heads) * kPackedHeadFloats;
+        const size_t past_floats = size_t(conv_dim) * 3;
+        const int total_steps = tc.prewarm_steps + std::max(0, tc.rows);
+
+        std::mt19937 rng(9401u + unsigned(tc.v_heads * 37 + tc.rows * 13 + tc.window));
+        std::normal_distribution<float> nd(0.0f, 0.55f);
+        std::normal_distribution<float> wd(0.0f, 0.25f);
+        std::uniform_real_distribution<float> a_dist(-0.35f, -0.05f);
+        std::uniform_real_distribution<float> dt_dist(-1.0f, 0.5f);
+        std::uniform_real_distribution<float> norm_dist(0.7f, 1.3f);
+
+        std::vector<float> h_qg(size_t(std::max(1, total_steps)) * qg_stride);
+        std::vector<float> h_ba(size_t(std::max(1, total_steps)) * 2 * tc.v_heads);
+        std::vector<float> h_cw(size_t(conv_dim) * 4);
+        std::vector<float> h_past(past_floats);
+        std::vector<float> h_dt(tc.v_heads), h_a(tc.v_heads), h_onorm(kHeadDim);
+        for (float& x : h_qg) x = nd(rng);
+        for (float& x : h_ba) x = nd(rng);
+        for (float& x : h_cw) x = wd(rng);
+        for (float& x : h_past) x = nd(rng);
+        for (float& x : h_dt) x = dt_dist(rng);
+        for (float& x : h_a) x = a_dist(rng);
+        for (float& x : h_onorm) x = norm_dist(rng);
+
+        const int active_rows = std::max(1, tc.rows);
+        DevBuf<float> d_qg(h_qg.size()), d_ba(h_ba.size()), d_cw(h_cw.size()), d_past(past_floats);
+        DevBuf<float> d_qkv_tmp(size_t(active_rows) * conv_dim);
+        DevBuf<float> d_a_tmp(size_t(active_rows) * tc.v_heads), d_b_tmp(size_t(active_rows) * tc.v_heads);
+        DevBuf<float> d_dt(tc.v_heads), d_a(tc.v_heads), d_onorm(kHeadDim);
+        DevBuf<float> d_state(state_floats), d_out(size_t(active_rows) * d_inner);
+        DevBuf<TestQ8Block> d_xq(tc.with_xq ? d_out.n / 32 : 0);
+        const size_t snap_guard = 64;
+        const size_t snap_stride = past_floats + state_floats + snap_guard;
+        const int snap_slots = std::max(2, active_rows + 1);
+        DevBuf<float> d_snap(size_t(snap_slots) * snap_stride);
+        upload(d_qg.p, h_qg); upload(d_ba.p, h_ba); upload(d_cw.p, h_cw); upload(d_past.p, h_past);
+        upload(d_dt.p, h_dt); upload(d_a.p, h_a); upload(d_onorm.p, h_onorm);
+        hip_check(hipMemset(d_state.p, 0, d_state.n * sizeof(float)), "cct q4 zero state");
+        hip_check(hipMemset(d_snap.p, int(kSentinelWord & 0xffu), d_snap.n * sizeof(float)), "cct q4 snap poison");
+
+        std::vector<double> ref_state_fp64(size_t(tc.v_heads) * kFp32HeadFloats, 0.0);
+        std::vector<float> ref_past = h_past;
+        std::vector<std::vector<float>> ref_snap_past;
+        std::vector<std::vector<double>> ref_snap_state;
+
+        if (tc.prewarm_steps > 0) {
+            const int pw_win = tc.state_mode == StateMode::ShrinkFromW16 ? kMaxWindow : tc.window;
+            const Config pw_cfg{true, pw_win, tc.rank, tc.sigmoid};
+            DevBuf<float> pw_qkv(size_t(tc.prewarm_steps) * conv_dim);
+            DevBuf<float> pw_a(size_t(tc.prewarm_steps) * tc.v_heads);
+            DevBuf<float> pw_b(size_t(tc.prewarm_steps) * tc.v_heads);
+            DevBuf<float> pw_out(size_t(tc.prewarm_steps) * d_inner);
+            leap_q4_gdn_decode_fused(d_qg.p, d_ba.p, d_cw.p, d_past.p, pw_qkv.p, pw_a.p, pw_b.p,
+                                     d_dt.p, d_a.p, d_state.p, d_onorm.p, pw_out.p, nullptr,
+                                     tc.s_dim, tc.v_heads, tc.k_heads, tc.prewarm_steps, kEps, nullptr,
+                                     nullptr, nullptr, 0, 0u, pw_cfg);
+            std::vector<float> pw_out_ref;
+            cpu_q4_fused_step(h_qg, h_ba, h_cw, h_dt, h_a, h_onorm, ref_past, ref_state_fp64,
+                              pw_out_ref, ref_snap_past, ref_snap_state,
+                              tc.k_heads, tc.v_heads, tc.prewarm_steps, tc.sigmoid, false, false, 0u);
+        }
+
+        if (tc.state_mode == StateMode::CorruptNonZero) {
+            std::vector<float> junk(kPackedHeadFloats, 1.0f);
+            hip_check(hipMemcpy(d_state.p, junk.data(), junk.size() * sizeof(float), hipMemcpyHostToDevice),
+                      "poison head0 nonzero");
+        } else if (tc.state_mode == StateMode::CorruptHeader) {
+            PackedHead bad{};
+            bad.hdr = {kPackMagic, kMaxWindow, 0u};
+            hip_check(hipMemcpy(d_state.p, &bad.hdr, sizeof(bad.hdr), hipMemcpyHostToDevice),
+                      "poison head0 header");
+        }
+
+        std::vector<float> out_bait(d_out.n, 1.25f);
+        upload(d_out.p, out_bait);
+        std::vector<TestQ8Block> xq_bait(d_xq.n);
+        if (tc.with_xq) {
+            for (auto& blk : xq_bait) {
+                blk.d = 0x3c00u;
+                blk.s = 0x3c00u;
+                std::memset(blk.qs, 7, sizeof(blk.qs));
+            }
+            upload(d_xq.p, xq_bait);
+        }
+
+        std::vector<float> pre_state, pre_past;
+        if (tc.expect == Outcome::NoOp || tc.expect == Outcome::PoisonNaN) {
+            pre_state.resize(d_state.n);
+            pre_past.resize(d_past.n);
+            download(pre_state, d_state.p);
+            download(pre_past, d_past.p);
+        }
+
+        const size_t qg_off = size_t(tc.prewarm_steps) * qg_stride;
+        const size_t ba_off = size_t(tc.prewarm_steps) * 2 * tc.v_heads;
+        float* sp_ptr = tc.snap_past ? d_snap.p : nullptr;
+        float* ss_ptr = tc.snap_state ? (d_snap.p + past_floats) : nullptr;
+        const Config cfg{true, tc.window, tc.rank, tc.sigmoid};
+
+        leap_q4_gdn_decode_fused(d_qg.p + qg_off, d_ba.p + ba_off, d_cw.p, d_past.p,
+                                 d_qkv_tmp.p, d_a_tmp.p, d_b_tmp.p, d_dt.p, d_a.p, d_state.p,
+                                 d_onorm.p, d_out.p, tc.with_xq ? d_xq.p : nullptr,
+                                 tc.s_dim, tc.v_heads, tc.k_heads, tc.rows, kEps, nullptr,
+                                 sp_ptr, ss_ptr, snap_stride, tc.snaps, cfg);
+        hip_check(hipDeviceSynchronize(), "cct q4 fused sync");
+
+        if (tc.expect == Outcome::NoOp) {
+            std::vector<float> got_out(d_out.n), got_state(d_state.n), got_past(d_past.n), got_snap(d_snap.n);
+            download(got_out, d_out.p); download(got_state, d_state.p);
+            download(got_past, d_past.p); download(got_snap, d_snap.p);
+            require(got_out == out_bait && got_state == pre_state && got_past == pre_past,
+                    "rows<=0 must not mutate out/state/past");
+            for (float f : got_snap) {
+                std::uint32_t w; std::memcpy(&w, &f, 4);
+                require(w == kSentinelWord, "rows<=0 must not mutate snap");
+            }
+            if (tc.with_xq) {
+                std::vector<TestQ8Block> got_xq(d_xq.n);
+                download(got_xq, d_xq.p);
+                require(std::memcmp(got_xq.data(), xq_bait.data(), got_xq.size() * sizeof(TestQ8Block)) == 0,
+                        "rows<=0 must not mutate out_xq");
+            }
+            std::printf("PASS: CCT Q4-Fused [%s] -> NoOp\n", tc.name);
+            continue;
+        }
+
+        if (tc.expect == Outcome::PoisonNaN) {
+            std::vector<float> got_out(d_out.n), got_state(d_state.n);
+            download(got_out, d_out.p); download(got_state, d_state.p);
+            for (int r = 0; r < tc.rows; ++r) {
+                for (int j = 0; j < kHeadDim; ++j)
+                    require(std::isnan(got_out[size_t(r) * d_inner + j]),
+                            "corrupt head 0 out must be poisoned to NaN");
+                for (int h = 1; h < tc.v_heads; ++h)
+                    for (int j = 0; j < kHeadDim; ++j)
+                        require(std::isfinite(got_out[size_t(r) * d_inner + h * kHeadDim + j]),
+                                "healthy head must stay finite alongside corrupt head 0");
+            }
+            // Corrupt head 0 state bytes must not be overwritten.
+            require(std::memcmp(got_state.data(), pre_state.data(), kPackedHeadFloats * sizeof(float)) == 0,
+                    "corrupt head 0 slot must remain untouched");
+            if (tc.with_xq) {
+                std::vector<TestQ8Block> got_xq(d_xq.n);
+                download(got_xq, d_xq.p);
+                for (int r = 0; r < tc.rows; ++r) {
+                    for (int b = 0; b < 4; ++b) {
+                        const auto& blk = got_xq[size_t(r) * (d_inner / 32) + b];
+                        const float d = half_bits_to_float(blk.d);
+                        const float s = half_bits_to_float(blk.s);
+                        if (std::isfinite(d) || std::isfinite(s)) {
+                            std::fprintf(stderr, "FAIL [%s]: corrupt head 0 row=%d blk=%d leaked finite out_xq (d=%g s=%g)\n",
+                                         tc.name, r, b, d, s);
+                            require(false, "corrupt head out_xq must be poisoned non-finite (no stale finite bait)");
+                        }
+                    }
+                }
+            }
+            std::printf("PASS: CCT Q4-Fused [%s] -> PoisonNaN\n", tc.name);
+            continue;
+        }
+
+        // MatchOracle: verify out, past, materialized state, snapshots, and Q8_1 blocks.
+        std::vector<float> sub_qg(h_qg.begin() + ptrdiff_t(qg_off), h_qg.end());
+        std::vector<float> sub_ba(h_ba.begin() + ptrdiff_t(ba_off), h_ba.end());
+        std::vector<float> ref_out;
+        cpu_q4_fused_step(sub_qg, sub_ba, h_cw, h_dt, h_a, h_onorm, ref_past, ref_state_fp64,
+                          ref_out, ref_snap_past, ref_snap_state,
+                          tc.k_heads, tc.v_heads, tc.rows, tc.sigmoid,
+                          tc.snap_past, tc.snap_state, tc.snaps);
+
+        std::vector<float> got_out(d_out.n), got_past(d_past.n);
+        download(got_out, d_out.p); download(got_past, d_past.p);
+        double max_past_err = 0.0;
+        for (size_t i = 0; i < past_floats; ++i)
+            max_past_err = std::max(max_past_err, std::abs(double(got_past[i]) - double(ref_past[i])));
+        require(max_past_err < 1e-5, "conv4 past mismatch");
+
+        DevBuf<float> d_mat(ref_state_fp64.size());
+        leap_gdn_materialize(d_state.p, d_mat.p, tc.v_heads, kHeadDim, nullptr);
+        hip_check(hipDeviceSynchronize(), "cct q4 mat sync");
+        std::vector<float> got_state(d_mat.n), ref_state_f(ref_state_fp64.size());
+        download(got_state, d_mat.p);
+        for (size_t i = 0; i < ref_state_f.size(); ++i) ref_state_f[i] = float(ref_state_fp64[i]);
+
+        const double out_err = rel_l2_finite(got_out, ref_out);
+        const double st_err = rel_l2_finite(got_state, ref_state_f);
+        const double out_tol = tc.rank == 0 ? 8e-3 : 3e-3;
+        const double st_tol = tc.rank == 0 ? 1.2e-2 : 5e-3;
+        require(out_err <= out_tol, "Q4 fused out rel_l2 exceeded gate");
+        require(st_err <= st_tol, "Q4 fused state rel_l2 exceeded gate");
+
+        if (tc.with_xq) {
+            std::vector<TestQ8Block> got_xq(d_xq.n);
+            download(got_xq, d_xq.p);
+            const int blks_per_row = d_inner / 32;
+            for (int r = 0; r < tc.rows; ++r) {
+                for (int b = 0; b < blks_per_row; ++b) {
+                    const auto& blk = got_xq[size_t(r) * blks_per_row + b];
+                    const float d = half_bits_to_float(blk.d);
+                    const float s = half_bits_to_float(blk.s);
+                    require(std::isfinite(d) && std::isfinite(s), "Q8_1 metadata finite");
+                    std::vector<float> gb(32), rb(32);
+                    for (int k = 0; k < 32; ++k) {
+                        gb[k] = d * float(blk.qs[k]);
+                        rb[k] = got_out[size_t(r) * d_inner + size_t(b) * 32 + k];
+                    }
+                    require(rel_l2_finite(gb, rb) <= 0.025, "Q4 fused out_xq block rel_l2 > 2.5%");
+                }
+            }
+        }
+
+        if (tc.snap_past || tc.snap_state) {
+            std::vector<float> got_snap(d_snap.n);
+            download(got_snap, d_snap.p);
+            const unsigned active_snaps = tc.snaps & ((1u << tc.rows) - 1u);
+            const int n_snaps = __builtin_popcount(active_snaps);
+            for (int s = 0; s < n_snaps; ++s) {
+                const size_t base = size_t(s) * snap_stride;
+                if (tc.snap_past) {
+                    double sp_err = 0.0;
+                    for (size_t i = 0; i < past_floats; ++i)
+                        sp_err = std::max(sp_err, std::abs(double(got_snap[base + i]) - double(ref_snap_past[s][i])));
+                    require(sp_err < 1e-5, "snap_past mismatch");
+                } else {
+                    for (size_t i = 0; i < past_floats; ++i) {
+                        std::uint32_t w; std::memcpy(&w, &got_snap[base + i], 4);
+                        require(w == kSentinelWord, "snap_past nullptr must not write");
+                    }
+                }
+                if (tc.snap_state) {
+                    DevBuf<float> d_smat(ref_state_fp64.size());
+                    leap_gdn_materialize(d_snap.p + base + past_floats, d_smat.p, tc.v_heads, kHeadDim, nullptr);
+                    hip_check(hipDeviceSynchronize(), "cct q4 snap mat");
+                    std::vector<float> gs(d_smat.n), rs(ref_state_fp64.size());
+                    download(gs, d_smat.p);
+                    for (size_t i = 0; i < rs.size(); ++i) rs[i] = float(ref_snap_state[s][i]);
+                    require(rel_l2_finite(gs, rs) <= st_tol, "snap_state mismatch");
+                } else {
+                    for (size_t i = 0; i < state_floats; ++i) {
+                        std::uint32_t w; std::memcpy(&w, &got_snap[base + past_floats + i], 4);
+                        require(w == kSentinelWord, "snap_state nullptr must not write");
+                    }
+                }
+                for (size_t i = past_floats + state_floats; i < snap_stride; ++i) {
+                    std::uint32_t w; std::memcpy(&w, &got_snap[base + i], 4);
+                    require(w == kSentinelWord, "snap guard overwritten");
+                }
+            }
+            for (size_t i = size_t(n_snaps) * snap_stride; i < got_snap.size(); ++i) {
+                std::uint32_t w; std::memcpy(&w, &got_snap[i], 4);
+                require(w == kSentinelWord, "unused snap slot overwritten");
+            }
+
+            // Rollback test: restore first snapshot (if both past+state captured & rows >= 2), replay tail.
+            if (tc.snap_past && tc.snap_state && tc.rows >= 2 && n_snaps >= 1) {
+                int first_t = 0;
+                while (((active_snaps >> first_t) & 1u) == 0u) ++first_t;
+                const int rem = tc.rows - (first_t + 1);
+                if (rem > 0) {
+                    hip_check(hipMemcpy(d_past.p, d_snap.p, past_floats * sizeof(float), hipMemcpyDeviceToDevice),
+                              "rollback past");
+                    hip_check(hipMemcpy(d_state.p, d_snap.p + past_floats, state_floats * sizeof(float),
+                                        hipMemcpyDeviceToDevice), "rollback state");
+                    const size_t r_off = size_t(first_t + 1);
+                    DevBuf<float> r_out(size_t(rem) * d_inner);
+                    leap_q4_gdn_decode_fused(d_qg.p + qg_off + r_off * qg_stride,
+                                             d_ba.p + ba_off + r_off * 2 * tc.v_heads,
+                                             d_cw.p, d_past.p, d_qkv_tmp.p, d_a_tmp.p, d_b_tmp.p,
+                                             d_dt.p, d_a.p, d_state.p, d_onorm.p, r_out.p, nullptr,
+                                             tc.s_dim, tc.v_heads, tc.k_heads, rem, kEps, nullptr,
+                                             nullptr, nullptr, 0, 0u, cfg);
+                    hip_check(hipDeviceSynchronize(), "rollback replay sync");
+                    std::vector<float> got_r(r_out.n), ref_tail(ref_out.begin() + ptrdiff_t(r_off * d_inner), ref_out.end());
+                    download(got_r, r_out.p);
+                    require(rel_l2_finite(got_r, ref_tail) <= out_tol, "rollback replay out mismatch");
+                }
+            }
+        }
+        std::printf("PASS: CCT Q4-Fused [%s] out=%.4g state=%.4g\n", tc.name, out_err, st_err);
+    }
+}
+
+void test_corrupt_out_q8_all_paths() {
+    // Adversarial check across all 4 compact-state kernel paths when out_q8 is pre-filled
+    // with finite Q8_1 bait (d=1.0, s=1.0, qs=1): a corrupted head slot must fail-closed
+    // by writing NaN to out AND non-finite d/s to every Q8_1 block of every affected row,
+    // without modifying the corrupted slot bytes or disturbing healthy slots/heads.
+    struct TestQ8Block {
+        std::uint16_t d;
+        std::uint16_t s;
+        std::int8_t qs[32];
+    };
+    static_assert(sizeof(TestQ8Block) == 36, "Q8_1 block size must be 36 bytes");
+    constexpr float kEps = 1e-6f;
+    constexpr int kBlocksPerHead = kHeadDim / 32;
+    const Config cfg{true, kMaxWindow, kMaxRank, true};
+
+    auto make_bait = [](std::size_t n_blocks) {
+        TestQ8Block bait{};
+        bait.d = 0x3c00u;  // 1.0f
+        bait.s = 0x3c00u;  // 1.0f
+        std::memset(bait.qs, 1, sizeof(bait.qs));
+        return std::vector<TestQ8Block>(n_blocks, bait);
+    };
+    auto make_corrupt_head = []() {
+        std::vector<std::uint8_t> raw(kPackedHeadBytes, 0);
+        // Non-zero bytes without kPackMagic -> corrupt compact slot
+        raw[0] = 0xDEu;
+        raw[1] = 0xADu;
+        raw[7] = 0x42u;
+        raw[16] = 0x5Au;
+        raw[kPackedHeadBytes - 1] = 0xA5u;
+        return raw;
+    };
+    auto verify_results = [&](const char* label,
+                              const std::vector<float>& out,
+                              const std::vector<TestQ8Block>& q8,
+                              int total_rows, int n_head,
+                              int corrupt_row_begin, int corrupt_row_end,
+                              int corrupt_head,
+                              const std::vector<std::uint8_t>& corrupt_before,
+                              const std::vector<std::uint8_t>& corrupt_after) {
+        require(corrupt_before == corrupt_after, "corrupt compact head slot must not be mutated");
+        for (int r = 0; r < total_rows; ++r) {
+            for (int h = 0; h < n_head; ++h) {
+                const bool is_corrupt = (r >= corrupt_row_begin && r < corrupt_row_end && h == corrupt_head);
+                const std::size_t out_base = (std::size_t(r) * n_head + h) * kHeadDim;
+                for (int j = 0; j < kHeadDim; ++j) {
+                    if (is_corrupt) {
+                        require(std::isnan(out[out_base + j]), "corrupt head out must be NaN");
+                    } else {
+                        require(std::isfinite(out[out_base + j]), "healthy head/slot out must remain finite");
+                    }
+                }
+                const std::size_t q8_base = (std::size_t(r) * n_head + h) * kBlocksPerHead;
+                for (int b = 0; b < kBlocksPerHead; ++b) {
+                    const auto& blk = q8[q8_base + b];
+                    const float d = half_bits_to_float(blk.d);
+                    const float s = half_bits_to_float(blk.s);
+                    if (is_corrupt) {
+                        require(!std::isfinite(d) && !std::isfinite(s),
+                                "corrupt head out_q8 block must be poisoned non-finite (no stale finite bait)");
+                    } else {
+                        require(std::isfinite(d) && std::isfinite(s),
+                                "healthy head/slot out_q8 block must remain finite");
+                    }
+                }
+            }
+        }
+        std::printf("PASS: corrupt out_q8 fail-closed [%s]\n", label);
+    };
+
+    const auto corrupt_bytes = make_corrupt_head();
+
+    // 1. leap_gdn_step (skinny decode path: rows=2, n_head=16, window=16)
+    {
+        constexpr int n_head = 16, k_heads = 2, rows = 2;
+        StepInputs in = make_inputs(n_head, k_heads, rows, 9101u);
+        DevBuf<float> dq(in.qkv.size()), da(in.alpha.size()), db(in.beta.size()),
+                      ddt(in.dt.size()), dav(in.a.size()), dz(in.z.size()), don(in.o_norm.size());
+        DevBuf<float> ds(std::size_t(n_head) * kPackedHeadFloats);
+        DevBuf<float> dout(std::size_t(rows) * n_head * kHeadDim);
+        DevBuf<TestQ8Block> dq8(dout.n / 32);
+        upload(dq.p, in.qkv); upload(da.p, in.alpha); upload(db.p, in.beta);
+        upload(ddt.p, in.dt); upload(dav.p, in.a); upload(dz.p, in.z); upload(don.p, in.o_norm);
+        hip_check(hipMemset(ds.p, 0, ds.n * sizeof(float)), "corrupt skinny zero");
+        hip_check(hipMemcpy(ds.p, corrupt_bytes.data(), corrupt_bytes.size(), hipMemcpyHostToDevice),
+                  "corrupt skinny head0");
+        upload(dq8.p, make_bait(dq8.n));
+
+        leap_gdn_step(dq.p, da.p, db.p, ddt.p, dav.p, ds.p, dz.p, don.p, dout.p,
+                      kHeadDim, n_head, k_heads, rows, kEps, nullptr, nullptr, 0, 0u, cfg, dq8.p);
+        hip_check(hipDeviceSynchronize(), "corrupt skinny sync");
+
+        std::vector<float> hout(dout.n);
+        std::vector<TestQ8Block> hq8(dq8.n);
+        std::vector<std::uint8_t> after(kPackedHeadBytes);
+        download(hout, dout.p); download(hq8, dq8.p);
+        hip_check(hipMemcpy(after.data(), ds.p, after.size(), hipMemcpyDeviceToHost), "corrupt skinny slot");
+        verify_results("leap_gdn_step_skinny", hout, hq8, rows, n_head, 0, rows, 0, corrupt_bytes, after);
+    }
+
+    // 2. leap_gdn_step_seqs (non-skinny multi-slot path with row0 != 0)
+    {
+        constexpr int n_head = 8, k_heads = 2, rows = 5;
+        StepInputs in = make_inputs(n_head, k_heads, rows, 9102u);
+        DevBuf<float> dq(in.qkv.size()), da(in.alpha.size()), db(in.beta.size()),
+                      ddt(in.dt.size()), dav(in.a.size()), dz(in.z.size()), don(in.o_norm.size());
+        DevBuf<float> ds0(std::size_t(n_head) * kPackedHeadFloats),
+                      ds1(std::size_t(n_head) * kPackedHeadFloats);
+        DevBuf<float> dout(std::size_t(rows) * n_head * kHeadDim);
+        DevBuf<TestQ8Block> dq8(dout.n / 32);
+        upload(dq.p, in.qkv); upload(da.p, in.alpha); upload(db.p, in.beta);
+        upload(ddt.p, in.dt); upload(dav.p, in.a); upload(dz.p, in.z); upload(don.p, in.o_norm);
+        hip_check(hipMemset(ds0.p, 0, ds0.n * sizeof(float)), "corrupt seqs s0");
+        hip_check(hipMemset(ds1.p, 0, ds1.n * sizeof(float)), "corrupt seqs s1");
+        hip_check(hipMemcpy(ds1.p, corrupt_bytes.data(), corrupt_bytes.size(), hipMemcpyHostToDevice),
+                  "corrupt seqs s1 head0");
+        upload(dq8.p, make_bait(dq8.n));
+
+        SeqBatch sb{2, {0, 2}, {2, 3}, {ds0.p, ds1.p}, {nullptr, nullptr}};
+        leap_gdn_step_seqs(dq.p, da.p, db.p, ddt.p, dav.p, sb, dz.p, don.p, dout.p,
+                           kHeadDim, n_head, k_heads, rows, kEps, nullptr, cfg, dq8.p);
+        hip_check(hipDeviceSynchronize(), "corrupt seqs sync");
+
+        std::vector<float> hout(dout.n);
+        std::vector<TestQ8Block> hq8(dq8.n);
+        std::vector<std::uint8_t> after(kPackedHeadBytes);
+        download(hout, dout.p); download(hq8, dq8.p);
+        hip_check(hipMemcpy(after.data(), ds1.p, after.size(), hipMemcpyDeviceToHost), "corrupt seqs slot1");
+        verify_results("leap_gdn_step_seqs_row0_2", hout, hq8, rows, n_head, 2, 5, 0, corrupt_bytes, after);
+    }
+
+    // 3. leap_gdn_verify_layer (V1 sliced, row0=2, anchor + draft = 2 rows on slot 1)
+    {
+        constexpr int slots = 2, n_head = 8, k_heads = 2, rows = 4, conv_k = 4;
+        const int ch = (2 * k_heads + n_head) * kHeadDim;
+        const int pf = ch * (conv_k - 1);
+        StepInputs in = make_inputs(n_head, k_heads, rows, 9103u);
+        std::vector<float> hconv(conv_k * ch, 0.25f);
+        DevBuf<float> dproj(in.qkv.size()), dconv(hconv.size()), dqkv(rows * ch),
+                      da(in.alpha.size()), db(in.beta.size()), ddt(in.dt.size()),
+                      dav(in.a.size()), dz(in.z.size()), don(in.o_norm.size());
+        DevBuf<float> dstate(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      dpast(slots * std::size_t(pf));
+        DevBuf<float> dws(leap_gdn_verify_bytes(VerifyBatch::kMax, n_head, ch) / sizeof(float));
+        DevBuf<float> dout(std::size_t(rows) * n_head * kHeadDim);
+        DevBuf<TestQ8Block> dq8(dout.n / 32);
+        upload(dproj.p, in.qkv); upload(dconv.p, hconv); upload(da.p, in.alpha); upload(db.p, in.beta);
+        upload(ddt.p, in.dt); upload(dav.p, in.a); upload(dz.p, in.z); upload(don.p, in.o_norm);
+        hip_check(hipMemset(dstate.p, 0, dstate.n * sizeof(float)), "corrupt v1 state");
+        hip_check(hipMemset(dpast.p, 0, dpast.n * sizeof(float)), "corrupt v1 past");
+        float* s1 = dstate.p + std::size_t(n_head) * kPackedHeadFloats;
+        hip_check(hipMemcpy(s1, corrupt_bytes.data(), corrupt_bytes.size(), hipMemcpyHostToDevice),
+                  "corrupt v1 s1 head0");
+        upload(dq8.p, make_bait(dq8.n));
+
+        VerifyBatch vb{slots, 0b11u};  // slot 0: rows 0..1, slot 1: rows 2..3
+        vb.state[0] = dstate.p; vb.state[1] = s1;
+        vb.past[0] = dpast.p;   vb.past[1] = dpast.p + pf;
+        leap_gdn_verify_layer(vb, dws.p, dproj.p, dconv.p, dqkv.p, da.p, db.p,
+                              ddt.p, dav.p, dz.p, don.p, dout.p, n_head, k_heads,
+                              kEps, nullptr, cfg, dq8.p);
+        hip_check(hipDeviceSynchronize(), "corrupt v1 sync");
+
+        std::vector<float> hout(dout.n);
+        std::vector<TestQ8Block> hq8(dq8.n);
+        std::vector<std::uint8_t> after(kPackedHeadBytes);
+        download(hout, dout.p); download(hq8, dq8.p);
+        hip_check(hipMemcpy(after.data(), s1, after.size(), hipMemcpyDeviceToHost), "corrupt v1 slot1");
+        verify_results("leap_gdn_verify_layer_v1_row0_2", hout, hq8, rows, n_head, 2, 4, 0, corrupt_bytes, after);
+    }
+
+    // 4. leap_gdn_verify_layer_v2 (V2 chain, row0=2, anchor + 2 drafts = 3 rows on slot 1)
+    {
+        constexpr int slots = 2, n_head = 8, k_heads = 2, rows = 5, conv_k = 4;
+        const int ch = (2 * k_heads + n_head) * kHeadDim;
+        const int pf = ch * (conv_k - 1);
+        StepInputs in = make_inputs(n_head, k_heads, rows, 9104u);
+        std::vector<float> hconv(conv_k * ch, 0.25f);
+        DevBuf<float> dproj(in.qkv.size()), dconv(hconv.size()), dqkv(rows * ch),
+                      da(in.alpha.size()), db(in.beta.size()), ddt(in.dt.size()),
+                      dav(in.a.size()), dz(in.z.size()), don(in.o_norm.size());
+        DevBuf<float> dstate(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      dpast(slots * std::size_t(pf));
+        DevBuf<float> dws(leap_gdn_verify_bytes(VerifyBatch::kMax, n_head, ch) / sizeof(float));
+        DevBuf<PackedHead> dvh(VerifyBatch::kMax * n_head);
+        DevBuf<float> dout(std::size_t(rows) * n_head * kHeadDim);
+        DevBuf<TestQ8Block> dq8(dout.n / 32);
+        upload(dproj.p, in.qkv); upload(dconv.p, hconv); upload(da.p, in.alpha); upload(db.p, in.beta);
+        upload(ddt.p, in.dt); upload(dav.p, in.a); upload(dz.p, in.z); upload(don.p, in.o_norm);
+        hip_check(hipMemset(dstate.p, 0, dstate.n * sizeof(float)), "corrupt v2 state");
+        hip_check(hipMemset(dpast.p, 0, dpast.n * sizeof(float)), "corrupt v2 past");
+        float* s1 = dstate.p + std::size_t(n_head) * kPackedHeadFloats;
+        hip_check(hipMemcpy(s1, corrupt_bytes.data(), corrupt_bytes.size(), hipMemcpyHostToDevice),
+                  "corrupt v2 s1 head0");
+        upload(dq8.p, make_bait(dq8.n));
+
+        VerifyBatch vb{slots, (1u << 0) | (2u << 2)};  // slot 0: rows 0..1 (1 draft), slot 1: rows 2..4 (2 drafts)
+        vb.state[0] = dstate.p; vb.state[1] = s1;
+        vb.past[0] = dpast.p;   vb.past[1] = dpast.p + pf;
+        leap_gdn_verify_layer_v2(vb, dws.p, dvh.p, dproj.p, dconv.p, dqkv.p, da.p, db.p,
+                                 ddt.p, dav.p, dz.p, don.p, dout.p, n_head, k_heads,
+                                 kEps, nullptr, cfg, dq8.p);
+        hip_check(hipDeviceSynchronize(), "corrupt v2 sync");
+
+        std::vector<float> hout(dout.n);
+        std::vector<TestQ8Block> hq8(dq8.n);
+        std::vector<std::uint8_t> after(kPackedHeadBytes);
+        download(hout, dout.p); download(hq8, dq8.p);
+        hip_check(hipMemcpy(after.data(), s1, after.size(), hipMemcpyDeviceToHost), "corrupt v2 slot1");
+        verify_results("leap_gdn_verify_layer_v2_row0_2", hout, hq8, rows, n_head, 2, 5, 0, corrupt_bytes, after);
+    }
+}
+
+void test_q4_packed_verify_and_seqs_parity() {
+    struct TestQ8Block {
+        std::uint16_t d;
+        std::uint16_t s;
+        std::int8_t qs[32];
+    };
+    static_assert(sizeof(TestQ8Block) == 36, "Q8_1 block size must be 36 bytes");
+    constexpr float kEps = 1e-6f;
+
+    Config cfg{};
+    cfg.enabled = true;
+    cfg.window = kMaxWindow;
+    cfg.rank = kMaxRank;
+    cfg.output_sigmoid = true;
+
+    constexpr int n_head = 16, k_heads = 4, conv_k = 4;
+    const int ch = (2 * k_heads + n_head) * kHeadDim;
+    const int inner = n_head * kHeadDim;
+    const int pf = ch * (conv_k - 1);
+    const int qkv_gate_stride = ch + inner;
+    const int ba_stride = 2 * n_head;
+
+    auto pack_inputs = [&](const StepInputs& in, int rows,
+                           std::vector<float>& qkv_gate, std::vector<float>& beta_alpha) {
+        qkv_gate.assign(std::size_t(rows) * qkv_gate_stride, 0.0f);
+        beta_alpha.assign(std::size_t(rows) * ba_stride, 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            std::copy_n(in.qkv.data() + std::size_t(r) * ch, ch,
+                        qkv_gate.data() + std::size_t(r) * qkv_gate_stride);
+            std::copy_n(in.z.data() + std::size_t(r) * inner, inner,
+                        qkv_gate.data() + std::size_t(r) * qkv_gate_stride + ch);
+            // Qwen4 layout: beta FIRST [0..n_head-1], alpha SECOND [n_head..2*n_head-1].
+            std::copy_n(in.beta.data() + std::size_t(r) * n_head, n_head,
+                        beta_alpha.data() + std::size_t(r) * ba_stride);
+            std::copy_n(in.alpha.data() + std::size_t(r) * n_head, n_head,
+                        beta_alpha.data() + std::size_t(r) * ba_stride + n_head);
+        }
+    };
+
+    std::vector<float> hconv(std::size_t(conv_k) * ch);
+    for (std::size_t i = 0; i < hconv.size(); ++i)
+        hconv[i] = 0.05f * float(int((i * 17 + 3) % 11) - 5);
+    DevBuf<float> dconv(hconv.size());
+    upload(dconv.p, hconv);
+
+    // 1. V1 verify_layer packed vs unpacked across 18 steps (crosses W=16 commit boundary + keep).
+    {
+        constexpr int slots = 2, rows = 4;  // slot0: 2 rows (1 draft), slot1: 2 rows (1 draft)
+        DevBuf<float> ds_ref(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      ds_got(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      dp_ref(slots * std::size_t(pf)), dp_got(slots * std::size_t(pf));
+        DevBuf<float> dws_ref(leap_gdn_verify_bytes(VerifyBatch::kMax, n_head, ch) / sizeof(float)),
+                      dws_got(leap_gdn_verify_bytes(VerifyBatch::kMax, n_head, ch) / sizeof(float));
+        hip_check(hipMemset(ds_ref.p, 0, ds_ref.n * sizeof(float)), "v1 packed zero ref");
+        hip_check(hipMemset(ds_got.p, 0, ds_got.n * sizeof(float)), "v1 packed zero got");
+        hip_check(hipMemset(dp_ref.p, 0, dp_ref.n * sizeof(float)), "v1 packed zero past ref");
+        hip_check(hipMemset(dp_got.p, 0, dp_got.n * sizeof(float)), "v1 packed zero past got");
+
+        VerifyBatch vb_ref{slots, 0b11u}, vb_got{slots, 0b11u};
+        for (int s = 0; s < slots; ++s) {
+            vb_ref.state[s] = ds_ref.p + std::size_t(s) * n_head * kPackedHeadFloats;
+            vb_got.state[s] = ds_got.p + std::size_t(s) * n_head * kPackedHeadFloats;
+            vb_ref.past[s] = dp_ref.p + std::size_t(s) * pf;
+            vb_got.past[s] = dp_got.p + std::size_t(s) * pf;
+        }
+        DevBuf<float> dproj(rows * ch), dqkv_ref(rows * ch), dqkv_got(rows * ch),
+                      da_ref(rows * n_head), db_ref(rows * n_head),
+                      da_got(rows * n_head), db_got(rows * n_head),
+                      dqg(rows * qkv_gate_stride), dba(rows * ba_stride),
+                      ddt(n_head), dav(n_head), dz(rows * inner), don(kHeadDim),
+                      dout_ref(rows * inner), dout_got(rows * inner);
+        DevBuf<TestQ8Block> dq8_ref(dout_ref.n / 32), dq8_got(dout_got.n / 32);
+
+        for (int step = 0; step < 18; ++step) {
+            StepInputs in = make_inputs(n_head, k_heads, rows, 9400u + unsigned(step));
+            std::vector<float> hqg, hba;
+            pack_inputs(in, rows, hqg, hba);
+            upload(dproj.p, in.qkv); upload(da_ref.p, in.alpha); upload(db_ref.p, in.beta);
+            upload(ddt.p, in.dt); upload(dav.p, in.a); upload(dz.p, in.z); upload(don.p, in.o_norm);
+            upload(dqg.p, hqg); upload(dba.p, hba);
+
+            leap_gdn_verify_layer(vb_ref, dws_ref.p, dproj.p, dconv.p, dqkv_ref.p, da_ref.p, db_ref.p,
+                                  ddt.p, dav.p, dz.p, don.p, dout_ref.p, n_head, k_heads,
+                                  kEps, nullptr, cfg, dq8_ref.p);
+            leap_gdn_verify_layer(vb_got, dws_got.p, dqg.p, dconv.p, dqkv_got.p, da_got.p, db_got.p,
+                                  ddt.p, dav.p, dqg.p + ch, don.p, dout_got.p, n_head, k_heads,
+                                  kEps, nullptr, cfg, dq8_got.p,
+                                  qkv_gate_stride, dba.p + n_head, dba.p, ba_stride);
+            const unsigned kept = (step % 3 == 0) ? 0b11u : (step % 3 == 1 ? 0b01u : 0b10u);
+            leap_gdn_verify_keep(vb_ref, dws_ref.p, kept, n_head, k_heads, nullptr, cfg);
+            leap_gdn_verify_keep(vb_got, dws_got.p, kept, n_head, k_heads, nullptr, cfg);
+            hip_check(hipDeviceSynchronize(), "v1 packed step sync");
+
+            std::vector<float> o_ref(dout_ref.n), o_got(dout_got.n);
+            std::vector<TestQ8Block> q_ref(dq8_ref.n), q_got(dq8_got.n);
+            download(o_ref, dout_ref.p); download(o_got, dout_got.p);
+            download(q_ref, dq8_ref.p); download(q_got, dq8_got.p);
+            require(std::memcmp(o_ref.data(), o_got.data(), o_ref.size() * sizeof(float)) == 0,
+                    "v1 packed verify output must be bitwise identical to split path");
+            require(std::memcmp(q_ref.data(), q_got.data(), q_ref.size() * sizeof(TestQ8Block)) == 0,
+                    "v1 packed verify out_q8 must be bitwise identical to split path");
+        }
+        std::vector<std::uint8_t> s_ref(ds_ref.n * sizeof(float)), s_got(ds_got.n * sizeof(float));
+        hip_check(hipMemcpy(s_ref.data(), ds_ref.p, s_ref.size(), hipMemcpyDeviceToHost), "v1 state ref");
+        hip_check(hipMemcpy(s_got.data(), ds_got.p, s_got.size(), hipMemcpyDeviceToHost), "v1 state got");
+        require(std::memcmp(s_ref.data(), s_got.data(), s_ref.size()) == 0,
+                "v1 packed verify final state must be bitwise identical to split path");
+    }
+
+    // 2. V2 chain verify_layer_v2 packed vs unpacked across 10 steps (1+2 drafts, crosses virtual boundary + keep).
+    {
+        constexpr int slots = 2, rows = 5;  // slot0: 1 draft (2 rows), slot1: 2 drafts (3 rows)
+        const unsigned offers_v2 = (1u << 0) | (2u << 2);
+        DevBuf<float> ds_ref(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      ds_got(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      dp_ref(slots * std::size_t(pf)), dp_got(slots * std::size_t(pf));
+        DevBuf<float> dws_ref(leap_gdn_verify_bytes(VerifyBatch::kMax, n_head, ch) / sizeof(float)),
+                      dws_got(leap_gdn_verify_bytes(VerifyBatch::kMax, n_head, ch) / sizeof(float));
+        DevBuf<PackedHead> dvh_ref(VerifyBatch::kMax * n_head), dvh_got(VerifyBatch::kMax * n_head);
+        hip_check(hipMemset(ds_ref.p, 0, ds_ref.n * sizeof(float)), "v2 packed zero ref");
+        hip_check(hipMemset(ds_got.p, 0, ds_got.n * sizeof(float)), "v2 packed zero got");
+        hip_check(hipMemset(dp_ref.p, 0, dp_ref.n * sizeof(float)), "v2 packed zero past ref");
+        hip_check(hipMemset(dp_got.p, 0, dp_got.n * sizeof(float)), "v2 packed zero past got");
+
+        VerifyBatch vb_ref{slots, offers_v2}, vb_got{slots, offers_v2};
+        for (int s = 0; s < slots; ++s) {
+            vb_ref.state[s] = ds_ref.p + std::size_t(s) * n_head * kPackedHeadFloats;
+            vb_got.state[s] = ds_got.p + std::size_t(s) * n_head * kPackedHeadFloats;
+            vb_ref.past[s] = dp_ref.p + std::size_t(s) * pf;
+            vb_got.past[s] = dp_got.p + std::size_t(s) * pf;
+        }
+        DevBuf<float> dproj(rows * ch), dqkv_ref(rows * ch), dqkv_got(rows * ch),
+                      da_ref(rows * n_head), db_ref(rows * n_head),
+                      da_got(rows * n_head), db_got(rows * n_head),
+                      dqg(rows * qkv_gate_stride), dba(rows * ba_stride),
+                      ddt(n_head), dav(n_head), dz(rows * inner), don(kHeadDim),
+                      dout_ref(rows * inner), dout_got(rows * inner);
+        DevBuf<TestQ8Block> dq8_ref(dout_ref.n / 32), dq8_got(dout_got.n / 32);
+
+        for (int step = 0; step < 10; ++step) {
+            StepInputs in = make_inputs(n_head, k_heads, rows, 9500u + unsigned(step));
+            std::vector<float> hqg, hba;
+            pack_inputs(in, rows, hqg, hba);
+            upload(dproj.p, in.qkv); upload(da_ref.p, in.alpha); upload(db_ref.p, in.beta);
+            upload(ddt.p, in.dt); upload(dav.p, in.a); upload(dz.p, in.z); upload(don.p, in.o_norm);
+            upload(dqg.p, hqg); upload(dba.p, hba);
+
+            leap_gdn_verify_layer_v2(vb_ref, dws_ref.p, dvh_ref.p, dproj.p, dconv.p, dqkv_ref.p, da_ref.p, db_ref.p,
+                                     ddt.p, dav.p, dz.p, don.p, dout_ref.p, n_head, k_heads,
+                                     kEps, nullptr, cfg, dq8_ref.p);
+            leap_gdn_verify_layer_v2(vb_got, dws_got.p, dvh_got.p, dqg.p, dconv.p, dqkv_got.p, da_got.p, db_got.p,
+                                     ddt.p, dav.p, dqg.p + ch, don.p, dout_got.p, n_head, k_heads,
+                                     kEps, nullptr, cfg, dq8_got.p,
+                                     qkv_gate_stride, dba.p + n_head, dba.p, ba_stride);
+            const std::uint32_t kept = (step % 2 == 0) ? ((1u << 0) | (2u << 2)) : ((0u << 0) | (1u << 2));
+            leap_gdn_verify_keep_layers_v2(vb_ref, dws_ref.p, kept, n_head, k_heads, 1, 0, 0, nullptr, cfg);
+            leap_gdn_verify_keep_layers_v2(vb_got, dws_got.p, kept, n_head, k_heads, 1, 0, 0, nullptr, cfg);
+            hip_check(hipDeviceSynchronize(), "v2 packed step sync");
+
+            std::vector<float> o_ref(dout_ref.n), o_got(dout_got.n);
+            std::vector<TestQ8Block> q_ref(dq8_ref.n), q_got(dq8_got.n);
+            download(o_ref, dout_ref.p); download(o_got, dout_got.p);
+            download(q_ref, dq8_ref.p); download(q_got, dq8_got.p);
+            require(std::memcmp(o_ref.data(), o_got.data(), o_ref.size() * sizeof(float)) == 0,
+                    "v2 packed chain output must be bitwise identical to split path");
+            require(std::memcmp(q_ref.data(), q_got.data(), q_ref.size() * sizeof(TestQ8Block)) == 0,
+                    "v2 packed chain out_q8 must be bitwise identical to split path");
+        }
+        std::vector<std::uint8_t> s_ref(ds_ref.n * sizeof(float)), s_got(ds_got.n * sizeof(float));
+        hip_check(hipMemcpy(s_ref.data(), ds_ref.p, s_ref.size(), hipMemcpyDeviceToHost), "v2 state ref");
+        hip_check(hipMemcpy(s_got.data(), ds_got.p, s_got.size(), hipMemcpyDeviceToHost), "v2 state got");
+        require(std::memcmp(s_ref.data(), s_got.data(), s_ref.size()) == 0,
+                "v2 packed chain final state must be bitwise identical to split path");
+    }
+
+    // 3. leap_q4_gdn_step_seqs_fused (single-row skinny AND multi-row state path, crossing W=16 + past_snap).
+    for (int mode = 0; mode < 2; ++mode) {
+        constexpr int slots = 2;
+        const int r0 = mode == 0 ? 1 : 2;
+        const int r1 = mode == 0 ? 1 : 1;
+        const int rows = r0 + r1;
+        DevBuf<float> ds_ref(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      ds_got(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      dp_ref(slots * std::size_t(pf)), dp_got(slots * std::size_t(pf)),
+                      dsnap_ref(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      dsnap_got(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      dpsnap_got(slots * std::size_t(pf));
+        hip_check(hipMemset(ds_ref.p, 0, ds_ref.n * sizeof(float)), "seqs fused zero ref");
+        hip_check(hipMemset(ds_got.p, 0, ds_got.n * sizeof(float)), "seqs fused zero got");
+        hip_check(hipMemset(dp_ref.p, 0, dp_ref.n * sizeof(float)), "seqs fused zero past ref");
+        hip_check(hipMemset(dp_got.p, 0, dp_got.n * sizeof(float)), "seqs fused zero past got");
+
+        std::vector<float> hpast_ref(slots * std::size_t(pf), 0.0f);
+        DevBuf<float> dqkv_ref(rows * ch), dqkv_got(rows * ch),
+                      da_ref(rows * n_head), db_ref(rows * n_head),
+                      da_got(rows * n_head), db_got(rows * n_head),
+                      dqg(rows * qkv_gate_stride), dba(rows * ba_stride),
+                      ddt(n_head), dav(n_head), dz(rows * inner), don(kHeadDim),
+                      dout_ref(rows * inner), dout_got(rows * inner);
+        DevBuf<TestQ8Block> dq8_ref(dout_ref.n / 32), dq8_got(dout_got.n / 32);
+
+        SeqBatch sb_ref{slots, {0, r0}, {r0, r1},
+                        {ds_ref.p, ds_ref.p + std::size_t(n_head) * kPackedHeadFloats},
+                        {mode == 1 ? dsnap_ref.p : nullptr, nullptr}};
+        SeqBatch sb_got{slots, {0, r0}, {r0, r1},
+                        {ds_got.p, ds_got.p + std::size_t(n_head) * kPackedHeadFloats},
+                        {mode == 1 ? dsnap_got.p : nullptr, nullptr}};
+        float* past_ptrs[slots] = {dp_got.p, dp_got.p + pf};
+        float* past_snap_ptrs[slots] = {mode == 1 ? dpsnap_got.p : nullptr, nullptr};
+
+        for (int step = 0; step < 18; ++step) {
+            StepInputs in = make_inputs(n_head, k_heads, rows, 9600u + unsigned(mode * 100 + step));
+            std::vector<float> hqg, hba;
+            pack_inputs(in, rows, hqg, hba);
+            // CPU reference conv4+SiLU for reference leap_gdn_step_seqs input.
+            std::vector<float> hqkv_conv(rows * ch, 0.0f);
+            std::vector<float> hpast_snap_exp(pf, 0.0f);
+            for (int s = 0; s < slots; ++s) {
+                const int first = sb_ref.first[s], cnt = sb_ref.rows[s];
+                float* p = hpast_ref.data() + std::size_t(s) * pf;
+                for (int r = 0; r < cnt; ++r) {
+                    for (int c = 0; c < ch; ++c) {
+                        const float x = in.qkv[std::size_t(first + r) * ch + c];
+                        float* pc = p + 3 * c;
+                        const float y = pc[0] * hconv[4 * c] + pc[1] * hconv[4 * c + 1] +
+                                        pc[2] * hconv[4 * c + 2] + x * hconv[4 * c + 3];
+                        hqkv_conv[std::size_t(first + r) * ch + c] = y / (1.0f + std::exp(-y));
+                        pc[0] = pc[1]; pc[1] = pc[2]; pc[2] = x;
+                    }
+                    if (mode == 1 && s == 0 && r == 0)
+                        std::copy_n(p, pf, hpast_snap_exp.begin());
+                }
+            }
+            upload(dqkv_ref.p, hqkv_conv); upload(da_ref.p, in.alpha); upload(db_ref.p, in.beta);
+            upload(ddt.p, in.dt); upload(dav.p, in.a); upload(dz.p, in.z); upload(don.p, in.o_norm);
+            upload(dqg.p, hqg); upload(dba.p, hba);
+
+            leap_gdn_step_seqs(dqkv_ref.p, da_ref.p, db_ref.p, ddt.p, dav.p, sb_ref, dz.p, don.p, dout_ref.p,
+                               kHeadDim, n_head, k_heads, rows, kEps, nullptr, cfg, dq8_ref.p);
+            leap_q4_gdn_step_seqs_fused(dqg.p, dba.p, dconv.p, past_ptrs, past_snap_ptrs,
+                                        dqkv_got.p, da_got.p, db_got.p, ddt.p, dav.p, sb_got,
+                                        don.p, dout_got.p, kHeadDim, n_head, k_heads, rows,
+                                        kEps, nullptr, cfg, dq8_got.p);
+            hip_check(hipDeviceSynchronize(), "seqs fused step sync");
+
+            std::vector<float> o_ref(dout_ref.n), o_got(dout_got.n);
+            download(o_ref, dout_ref.p); download(o_got, dout_got.p);
+            double err2 = 0.0, ref2 = 0.0;
+            for (std::size_t i = 0; i < o_ref.size(); ++i) {
+                require(std::isfinite(o_got[i]), "seqs fused finite out");
+                const double d = double(o_got[i]) - double(o_ref[i]);
+                err2 += d * d;
+                ref2 += double(o_ref[i]) * double(o_ref[i]);
+            }
+            const double rel = std::sqrt(err2 / std::max(ref2, 1e-30));
+            if (!(rel <= 2e-4)) {
+                std::fprintf(stderr, "DIAG seqs_fused mode=%d step=%d rel=%.6g\n", mode, step, rel);
+            }
+            require(rel <= 2e-4,
+                    "leap_q4_gdn_step_seqs_fused output diverged from split conv+step_seqs");
+            if (mode == 1) {
+                std::vector<float> hps(pf);
+                download(hps, dpsnap_got.p);
+                require(std::memcmp(hps.data(), hpast_snap_exp.data(), pf * sizeof(float)) == 0,
+                        "leap_q4_gdn_step_seqs_fused past_snap mismatch");
+            }
+        }
+        std::vector<float> hpast_got(slots * std::size_t(pf));
+        download(hpast_got, dp_got.p);
+        require(std::memcmp(hpast_got.data(), hpast_ref.data(), hpast_ref.size() * sizeof(float)) == 0,
+                "leap_q4_gdn_step_seqs_fused final past mismatch");
+    }
+
+    // 4. Wave 11: window < kMaxWindow (W=4) skinny_seqs repair + multi-step parity + corrupt-header no-touch.
+    {
+        constexpr int slots = 2;
+        constexpr int rows = slots;
+        Config cfg_w4 = cfg;
+        cfg_w4.window = 4;
+
+        DevBuf<float> ds_ref(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      ds_step(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      ds_fused(slots * std::size_t(n_head) * kPackedHeadFloats),
+                      dp_fused(slots * std::size_t(pf));
+        hip_check(hipMemset(ds_ref.p, 0, ds_ref.n * sizeof(float)), "w4 zero ref");
+        hip_check(hipMemset(ds_step.p, 0, ds_step.n * sizeof(float)), "w4 zero step");
+        hip_check(hipMemset(ds_fused.p, 0, ds_fused.n * sizeof(float)), "w4 zero fused");
+        hip_check(hipMemset(dp_fused.p, 0, dp_fused.n * sizeof(float)), "w4 zero past");
+
+        std::vector<float> hpast_ref(slots * std::size_t(pf), 0.0f);
+        DevBuf<float> dqkv_ref(rows * ch), dqkv_step(rows * ch), dqkv_fused(rows * ch),
+                      da_ref(rows * n_head), db_ref(rows * n_head),
+                      da_step(rows * n_head), db_step(rows * n_head),
+                      da_fused(rows * n_head), db_fused(rows * n_head),
+                      dqg(rows * qkv_gate_stride), dba(rows * ba_stride),
+                      ddt(n_head), dav(n_head), dz(rows * inner), don(kHeadDim),
+                      dout_ref(rows * inner), dout_step(rows * inner), dout_fused(rows * inner);
+        DevBuf<TestQ8Block> dq8_ref(dout_ref.n / 32), dq8_step(dout_step.n / 32), dq8_fused(dout_fused.n / 32);
+
+        const std::size_t slot_floats = std::size_t(n_head) * kPackedHeadFloats;
+        SeqBatch sb_step{slots, {0, 1}, {1, 1}, {ds_step.p, ds_step.p + slot_floats}, {nullptr, nullptr}};
+        SeqBatch sb_fused{slots, {0, 1}, {1, 1}, {ds_fused.p, ds_fused.p + slot_floats}, {nullptr, nullptr}};
+        float* past_ptrs[slots] = {dp_fused.p, dp_fused.p + pf};
+        float* past_snap_ptrs[slots] = {nullptr, nullptr};
+
+        // First 6 steps at W=16 populate j_count=6 across all heads & both sequences;
+        // then switch to W=4 for 10 steps to exercise leap_q4_repair_seqs_heads_kernel + repeated W=4 commits.
+        for (int step = 0; step < 16; ++step) {
+            const Config& cur_cfg = step < 6 ? cfg : cfg_w4;
+            StepInputs in = make_inputs(n_head, k_heads, rows, 9800u + unsigned(step));
+            std::vector<float> hqg, hba;
+            pack_inputs(in, rows, hqg, hba);
+            std::vector<float> hqkv_conv(rows * ch, 0.0f);
+            for (int s = 0; s < slots; ++s) {
+                float* p = hpast_ref.data() + std::size_t(s) * pf;
+                for (int c = 0; c < ch; ++c) {
+                    const float x = in.qkv[std::size_t(s) * ch + c];
+                    float* pc = p + 3 * c;
+                    const float y = pc[0] * hconv[4 * c] + pc[1] * hconv[4 * c + 1] +
+                                    pc[2] * hconv[4 * c + 2] + x * hconv[4 * c + 3];
+                    hqkv_conv[std::size_t(s) * ch + c] = y / (1.0f + std::exp(-y));
+                    pc[0] = pc[1]; pc[1] = pc[2]; pc[2] = x;
+                }
+            }
+            upload(dqkv_ref.p, hqkv_conv); upload(da_ref.p, in.alpha); upload(db_ref.p, in.beta);
+            upload(dqkv_step.p, hqkv_conv); upload(da_step.p, in.alpha); upload(db_step.p, in.beta);
+            upload(ddt.p, in.dt); upload(dav.p, in.a); upload(dz.p, in.z); upload(don.p, in.o_norm);
+            upload(dqg.p, hqg); upload(dba.p, hba);
+
+            // Ground-truth per-sequence single-stream leap_gdn_step
+            for (int s = 0; s < slots; ++s) {
+                leap_gdn_step(dqkv_ref.p + std::size_t(s) * ch,
+                              da_ref.p + std::size_t(s) * n_head,
+                              db_ref.p + std::size_t(s) * n_head,
+                              ddt.p, dav.p, ds_ref.p + std::size_t(s) * slot_floats,
+                              dz.p + std::size_t(s) * inner, don.p,
+                              dout_ref.p + std::size_t(s) * inner,
+                              kHeadDim, n_head, k_heads, 1, kEps, nullptr, nullptr, 0, 0u,
+                              cur_cfg, dq8_ref.p + std::size_t(s) * (inner / 32));
+            }
+            leap_gdn_step_seqs(dqkv_step.p, da_step.p, db_step.p, ddt.p, dav.p, sb_step, dz.p, don.p, dout_step.p,
+                               kHeadDim, n_head, k_heads, rows, kEps, nullptr, cur_cfg, dq8_step.p);
+            leap_q4_gdn_step_seqs_fused(dqg.p, dba.p, dconv.p, past_ptrs, past_snap_ptrs,
+                                        dqkv_fused.p, da_fused.p, db_fused.p, ddt.p, dav.p, sb_fused,
+                                        don.p, dout_fused.p, kHeadDim, n_head, k_heads, rows,
+                                        kEps, nullptr, cur_cfg, dq8_fused.p);
+            hip_check(hipDeviceSynchronize(), "w4 seqs step sync");
+
+            std::vector<float> o_ref(dout_ref.n), o_step(dout_step.n), o_fused(dout_fused.n);
+            download(o_ref, dout_ref.p); download(o_step, dout_step.p); download(o_fused, dout_fused.p);
+            auto check_close = [&](const std::vector<float>& got, const char* tag) {
+                double err2 = 0.0, ref2 = 0.0;
+                for (std::size_t i = 0; i < o_ref.size(); ++i) {
+                    require(std::isfinite(got[i]), tag);
+                    const double d = double(got[i]) - double(o_ref[i]);
+                    err2 += d * d;
+                    ref2 += double(o_ref[i]) * double(o_ref[i]);
+                }
+                const double rel = std::sqrt(err2 / std::max(ref2, 1e-30));
+                require(rel <= 2e-4, tag);
+            };
+            check_close(o_step, "w4 leap_gdn_step_seqs diverged from per-seq reference");
+            check_close(o_fused, "w4 leap_q4_gdn_step_seqs_fused diverged from per-seq reference");
+        }
+
+        // Corrupt-header no-touch + NaN poison check at W=4 across BOTH sequences:
+        // seq 0 head 3 -> bad magic 0xDEADBEEF; seq 1 head 5 -> bad j_count == kMaxWindow (16).
+        std::vector<std::uint32_t> h0(kPackedHeadFloats, 0u), h1(kPackedHeadFloats, 0u);
+        hip_check(hipMemcpy(h0.data(), ds_fused.p + std::size_t(3) * kPackedHeadFloats,
+                            h0.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost), "copy bad h0");
+        hip_check(hipMemcpy(h1.data(), ds_fused.p + slot_floats + std::size_t(5) * kPackedHeadFloats,
+                            h1.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost), "copy bad h1");
+        h0[0] = 0xDEADBEEFu;  // invalid magic (non-zero slot)
+        h1[1] = 16u;          // j_count == kMaxWindow (corrupt header)
+        hip_check(hipMemcpy(ds_fused.p + std::size_t(3) * kPackedHeadFloats, h0.data(),
+                            h0.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice), "upload bad h0");
+        hip_check(hipMemcpy(ds_fused.p + slot_floats + std::size_t(5) * kPackedHeadFloats, h1.data(),
+                            h1.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice), "upload bad h1");
+
+        leap_q4_gdn_step_seqs_fused(dqg.p, dba.p, dconv.p, past_ptrs, past_snap_ptrs,
+                                    dqkv_fused.p, da_fused.p, db_fused.p, ddt.p, dav.p, sb_fused,
+                                    don.p, dout_fused.p, kHeadDim, n_head, k_heads, rows,
+                                    kEps, nullptr, cfg_w4, dq8_fused.p);
+        hip_check(hipDeviceSynchronize(), "w4 corrupt sync");
+
+        std::vector<std::uint32_t> h0_after(kPackedHeadFloats), h1_after(kPackedHeadFloats);
+        hip_check(hipMemcpy(h0_after.data(), ds_fused.p + std::size_t(3) * kPackedHeadFloats,
+                            h0_after.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost), "read bad h0");
+        hip_check(hipMemcpy(h1_after.data(), ds_fused.p + slot_floats + std::size_t(5) * kPackedHeadFloats,
+                            h1_after.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost), "read bad h1");
+        require(h0_after == h0, "w4 repair_seqs must NOT touch corrupt-magic slot on seq 0");
+        require(h1_after == h1, "w4 repair_seqs must NOT touch corrupt-j_count slot on seq 1");
+
+        std::vector<float> o_bad(dout_fused.n);
+        download(o_bad, dout_fused.p);
+        for (int s = 0; s < slots; ++s) {
+            for (int h = 0; h < n_head; ++h) {
+                const bool expect_nan = (s == 0 && h == 3) || (s == 1 && h == 5);
+                for (int d = 0; d < kHeadDim; ++d) {
+                    const float v = o_bad[(std::size_t(s) * n_head + h) * kHeadDim + d];
+                    if (expect_nan) require(std::isnan(v), "w4 corrupt seq head must be poisoned to NaN");
+                    else require(std::isfinite(v), "w4 healthy seq head must stay finite");
+                }
+            }
+        }
+    }
+    std::printf("PASS: test_q4_packed_verify_and_seqs_parity (V1/V2/seqs_fused + W=16 & W=4 repair + past_snap + corrupt)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1887,6 +3275,12 @@ int main(int argc, char** argv) {
         test_max_norm_row_anisotropic();
         test_fused_q8_1_parity();
         test_q4_ple_verify_and_keep();
+        test_q8_subwarp32_isolation_cct();
+        test_qwen4_prefill_to_verify_v2_pipeline_cct();
+        test_q4_ple_cct_matrix();
+        test_q4_fused_decode_cct();
+        test_corrupt_out_q8_all_paths();
+        test_q4_packed_verify_and_seqs_parity();
     }
 
     std::printf("ALL LEAPQUANT GDN GPU TESTS PASSED\n");

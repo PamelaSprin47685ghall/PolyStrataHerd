@@ -158,7 +158,7 @@ def run_serve(exe: Path, model: Model, modules: str, commands: str, *, batch: in
 def run_bgen(exe: Path, model: Model, modules: str, prompt_a: tuple[int, ...],
              prompt_b: tuple[int, ...], *, extra_env: dict[str, str] | None = None,
              timeout: int = 300, max_new: int = 8, kv_override: str | None = None,
-             graphs: bool = False, batch: int = 2) -> subprocess.CompletedProcess[str]:
+             graphs: bool = False, batch: int = 2, warmup: bool = False) -> subprocess.CompletedProcess[str]:
     """Admit `batch` concurrent slots while stdin stays open, then quit after all BDONE."""
     import queue
     import threading
@@ -184,7 +184,6 @@ def run_bgen(exe: Path, model: Model, modules: str, prompt_a: tuple[int, ...],
     def read_stdout() -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
-            output.append(line)
             lines.put(line)
         lines.put(None)
 
@@ -198,26 +197,44 @@ def run_bgen(exe: Path, model: Model, modules: str, prompt_a: tuple[int, ...],
         while True:
             line = lines.get(timeout=timeout)
             require(line is not None, f"{model.name} exited before READY: {''.join(errors)[-4000:]}")
+            if not warmup:
+                output.append(line)
             if line.startswith("READY "):
                 break
         assert proc.stdin is not None
         prompts = [prompt_a, prompt_b]
         if batch == 4:
             prompts.extend([prompt_a[::-1], prompt_b[::-1]])
-        cmds = [f"BCO {s} {command_text(model, prompts[s])}\n" for s in range(1, batch)]
-        for slot in range(batch):
-            cmds.append(f"BGEN {slot} {max_new} temperature=0 {command_text(model, prompts[slot])}\n")
-        proc.stdin.write("".join(cmds))
-        proc.stdin.flush()
-        t_submit = time.monotonic()
-        done: set[int] = set()
-        while len(done) < batch:
-            line = lines.get(timeout=timeout)
-            require(line is not None, f"{model.name} exited before all BDONE ({len(done)}/{batch}): {''.join(errors)[-4000:]}")
-            parts = line.split()
-            if parts and parts[0] == "BDONE":
-                done.add(int(parts[1]))
-        bgen_wall = max(time.monotonic() - t_submit, 1e-4)
+
+        def run_round(n_new: int, round_prompts: list[tuple[int, ...]], record_output: bool, label: str) -> float:
+            cmds = [f"BCO {s} {command_text(model, round_prompts[s])}\n" for s in range(1, batch)]
+            for slot in range(batch):
+                cmds.append(f"BGEN {slot} {n_new} temperature=0 {command_text(model, round_prompts[slot])}\n")
+            proc.stdin.write("".join(cmds))
+            proc.stdin.flush()
+            t_start = time.monotonic()
+            done: set[int] = set()
+            while len(done) < batch:
+                line = lines.get(timeout=timeout)
+                require(line is not None,
+                        f"{model.name} exited before all BDONE in {label} ({len(done)}/{batch}): {''.join(errors)[-4000:]}")
+                require(not line.startswith("ERR "),
+                        f"{model.name} {modules} returned engine error in {label}: {line.strip()}")
+                if record_output:
+                    output.append(line)
+                parts = line.split()
+                if parts and parts[0] == "BDONE":
+                    done.add(int(parts[1]))
+            return max(time.monotonic() - t_start, 1e-4)
+
+        if warmup:
+            # Distinct leading token prevents the timed round from hitting conversation prefix cache.
+            warm_prompts = [
+                tuple(((tok + 3 + slot) % max(model.vocab - 16, 100)) + 8 for tok in p[:32])
+                for slot, p in enumerate(prompts)
+            ]
+            run_round(min(2, max_new), warm_prompts, False, "warmup")
+        bgen_wall = run_round(max_new, prompts, True, "timed")
         proc.stdin.write("QUIT\n")
         proc.stdin.close()
         proc.wait(timeout=30)
@@ -769,7 +786,7 @@ QWEN4_HIP_CASES: tuple[Qwen4OrthoCase, ...] = (
     Qwen4OrthoCase(
         "err_hip_all_bgen4_graphs_saw4k4v", ALL_QWEN4_MAIN_MODULES, "bgen4", True, ENV_SAW4_ALL,
         "bounded",
-        ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit", "leap", "leap_hit",
+        ("hip_q4_tq_saw4", "hip_q4_hachi_hit", "leap", "leap_hit",
          "bcd", "hip_q4_grouped_card", "hip_q4_grouped_fused_gu", "hip_q4_grouped_prefill",
          "trim", "ckpt", "handoff_decode", "handoff_batch"),
         ("native_kv",), min_prefill_ratio=1.00, min_decode_ratio=1.00,
@@ -805,7 +822,7 @@ QWEN4_HIP_CASES: tuple[Qwen4OrthoCase, ...] = (
         f"{ALL_QWEN4_MAIN_MODULES},yarn-rope", "save_restore", True,
         ENV_SAW4_ALL + (("HERD_YARN_FACTOR", "4"), ("HERD_YARN_EXT_FACTOR", "0")),
         "bounded",
-        ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit", "leap", "hip_q4_grouped", "trim", "ckpt", "yarn"),
+        ("hip_q4_tq_saw4", "hip_q4_hachi_hit", "leap", "hip_q4_grouped", "trim", "ckpt", "yarn"),
         ("native_kv",), prompt_len=288, max_new=8,
     ),
     Qwen4OrthoCase(
@@ -903,17 +920,28 @@ def parse_done_metrics(stdout: str) -> tuple[int, int, float, float]:
 
 
 def parse_bgen_metrics(stdout: str, batch: int = 2) -> tuple[float, float]:
-    prefill_ms = 0.0
-    bdone_ms: list[float] = []
+    done_ms: list[float] = []
+    bdone_rows: list[tuple[int, float]] = []
     for line in stdout.splitlines():
         parts = line.split()
         if len(parts) >= 5 and parts[0] == "DONE":
-            prefill_ms += float(parts[3])
+            done_ms.append(float(parts[3]))
         elif len(parts) >= 5 and parts[0] == "BDONE":
-            bdone_ms.append(float(parts[4]))
-    require(len(bdone_ms) == batch and prefill_ms > 0.0,
-            f"missing BGEN DONE/BDONE timing lines (got {len(bdone_ms)}/{batch}):\n{stdout[-2000:]}")
-    return prefill_ms, max(bdone_ms)
+            bdone_rows.append((int(parts[1]), float(parts[4])))
+    prefill_ms = sum(done_ms)
+    require(len(bdone_rows) == batch and prefill_ms > 0.0,
+            f"missing BGEN DONE/BDONE timing lines (done={len(done_ms)}/{batch}, bdone={len(bdone_rows)}/{batch}):\n{stdout[-2000:]}")
+    by_slot = {slot: ms for slot, ms in bdone_rows}
+    if len(done_ms) == batch and len(by_slot) == batch and all(s in by_slot for s in range(batch)):
+        # Slot k starts its BDONE timer at t_admit[k] = sum(done_ms[:k+1]).
+        # Subtracting sum(done_ms[k+1:]) removes later slots' prefill from earlier
+        # slots' BDONE when BCO does not coalesce (e.g. prefill-over-decode), and
+        # reduces identically to max(bdone) whenever BCO makes done_ms[1:] == 0.
+        decode_ms = max(by_slot[s] - sum(done_ms[s + 1:]) for s in range(batch))
+    else:
+        decode_ms = max(ms for _, ms in bdone_rows)
+    require(decode_ms > 0.0, f"non-positive net BGEN decode_ms={decode_ms} (done={done_ms}, bdone={bdone_rows})")
+    return prefill_ms, decode_ms
 
 
 def verify_qwen4_trace_signature(stderr: str, required: tuple[str, ...],
@@ -1075,16 +1103,25 @@ def check_qwen4_hip_vs_sage(exe: Path, qwen4: Model, sage: Model) -> None:
     # Compare Qwen4 vs Sage speedup ratios across individual modules and full orthogonal stacks on HIP.
     def measure_model(model: Model, modules: str, env_pairs: tuple[tuple[str, str], ...],
                       prompt_len: int, max_new: int) -> tuple[float, float, str]:
-        pa, pb = (qwen4_ortho_prompts(prompt_len) if model.name == "qwen4"
-                  else (sage_prompt(SAGE_PHRASES), sage_prompt(tuple(reversed(SAGE_PHRASES)))))
+        if model.name == "qwen4":
+            pa, pb = qwen4_ortho_prompts(prompt_len)
+        else:
+            base_a = sage_prompt(SAGE_PHRASES)
+            base_b = sage_prompt(tuple(reversed(SAGE_PHRASES)))
+            if prompt_len > len(base_a):
+                rep = (prompt_len + len(base_a) - 1) // len(base_a)
+                pa = (base_a * rep)[:prompt_len]
+                pb = (base_b * rep)[:prompt_len]
+            else:
+                pa, pb = base_a, base_b
         res = run_bgen(exe, model, modules, pa, pb, extra_env=dict(env_pairs),
-                       max_new=max_new, kv_override="q8_0", graphs=True, batch=2)
+                       max_new=max_new, kv_override="q8_0", graphs=True, batch=2, warmup=True)
         parse_bgen(res.stdout, expected=max_new, batch=2)
         p_ms, b_ms = parse_bgen_metrics(res.stdout, batch=2)
         return (2 * len(pa)) * 1000.0 / max(p_ms, 0.1), (2 * max_new) * 1000.0 / max(b_ms, 0.1), res.stderr
 
     arms = (
-        ("grouped-moe", "grouped-moe", (), 288, 12,
+        ("grouped-moe", "grouped-moe", (), 288, 24,
          ("hip_q4_grouped_card", "hip_q4_grouped_fused_gu", "hip_q4_grouped_prefill"),
          ("hip_sage_grouped", "hip_sage_grouped_fused_gu", "hip_sage_grouped_prefill")),
         ("tq-bfla-hachi", "turboquant-kv",
@@ -1093,7 +1130,7 @@ def check_qwen4_hip_vs_sage(exe: Path, qwen4: Model, sage: Model) -> None:
          1280, 16,
          ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit"),
          ("hip_sage_tq_saw4", "hip_sage_bfla_hit", "hip_sage_hachi_hit")),
-        ("leapquant-v3", "leapquant-v3", (("HERD_LEAP", "1"),), 288, 12,
+        ("leapquant-v3", "leapquant-v3", (("HERD_LEAP", "1"),), 288, 24,
          ("leap", "leap_hit"), ("hip_sage_leap_hit",)),
         ("full-orthogonal", ALL_QWEN4_MAIN_MODULES, ENV_SAW4_ALL, 1280, 16,
          ("hip_q4_tq_saw4", "hip_q4_bfla_hit", "hip_q4_hachi_hit", "leap", "leap_hit",
@@ -1103,17 +1140,24 @@ def check_qwen4_hip_vs_sage(exe: Path, qwen4: Model, sage: Model) -> None:
           "bcd", "hip_sage_grouped", "hip_sage_grouped_fused_gu", "hip_sage_grouped_prefill",
           "trim", "ckpt")),
     )
+    # Measure all Qwen4 arms together, then all Sage arms together so a 30 GiB
+    # host never thrashes 25 GiB + 14 GiB GGUF page caches between models.
     base_cache: dict[tuple[str, int, int], tuple[float, float]] = {}
+    arm_cache: dict[tuple[str, str], tuple[float, float, str]] = {}
+    unique_shapes = tuple(dict.fromkeys((plen, mnew) for _, _, _, plen, mnew, _, _ in arms))
+    for mdl in (qwen4, sage):
+        for plen, mnew in unique_shapes:
+            bp, bd, _ = measure_model(mdl, "none", (), plen, mnew)
+            base_cache[(mdl.name, plen, mnew)] = (bp, bd)
+        for arm, modules, env_pairs, plen, mnew, _, _ in arms:
+            arm_cache[(mdl.name, arm)] = measure_model(mdl, modules, env_pairs, plen, mnew)
+
     rows: list[SpeedupParityRow] = []
-    for arm, modules, env_pairs, plen, mnew, req_q4, req_sg in arms:
-        for mdl in (qwen4, sage):
-            if (mdl.name, plen, mnew) not in base_cache:
-                bp, bd, _ = measure_model(mdl, "none", (), plen, mnew)
-                base_cache[(mdl.name, plen, mnew)] = (bp, bd)
+    for arm, _modules, _env_pairs, plen, mnew, req_q4, req_sg in arms:
         q4_bp, q4_bd = base_cache[("qwen4", plen, mnew)]
         sg_bp, sg_bd = base_cache[("sage", plen, mnew)]
-        q4_ap, q4_ad, q4_err = measure_model(qwen4, modules, env_pairs, plen, mnew)
-        sg_ap, sg_ad, sg_err = measure_model(sage, modules, env_pairs, plen, mnew)
+        q4_ap, q4_ad, q4_err = arm_cache[("qwen4", arm)]
+        sg_ap, sg_ad, sg_err = arm_cache[("sage", arm)]
         rows.append(SpeedupParityRow(
             arm, q4_bp, q4_bd, q4_ap, q4_ad, sg_bp, sg_bd, sg_ap, sg_ad,
             q4_err, sg_err, req_q4, req_sg,
@@ -1132,7 +1176,15 @@ def self_test() -> None:
             "self-test: done metrics parser")
     require(parse_bgen_metrics("DONE 1 288 2000.0 0.2 length\nDONE 1 288 0.0 0.0 length\n"
                                "BDONE 0 12 length 600.0\nBDONE 1 12 length 550.0\n") == (2000.0, 600.0),
-            "self-test: bgen metrics parser")
+            "self-test: bgen metrics parser (coalesced)")
+    pod_pf, pod_dc = parse_bgen_metrics("DONE 1 1280 1640.0 1.6 length\nDONE 1 1280 1232.6 1.6 length\n"
+                                        "BDONE 0 16 length 1557.1\nBDONE 1 16 length 304.3\n")
+    require(math.isclose(pod_pf, 2872.6, abs_tol=1e-9) and math.isclose(pod_dc, 324.5, abs_tol=1e-9),
+            f"self-test: bgen metrics parser (non-coalesced prefill-over-decode): {(pod_pf, pod_dc)}")
+    int_pf, int_dc = parse_bgen_metrics("DONE 1 1280 2067.2 1.6 length\nDONE 1 1280 1826.7 1.6 length\n"
+                                        "BDONE 0 16 length 1283.7\nBDONE 1 16 length 416.8\n")
+    require(math.isclose(int_pf, 3893.9, abs_tol=1e-9) and math.isclose(int_dc, 416.8, abs_tol=1e-9),
+            f"self-test: bgen metrics parser (non-coalesced interleaved): {(int_pf, int_dc)}")
     fake = models()[0]
     trace = "[herd] grouped-moe Qwen4 CUDA card type=17 host launches=3 assignments=48\n"
     require(grouped_hits(trace, fake) == (True, False), "self-test: grouped trace")

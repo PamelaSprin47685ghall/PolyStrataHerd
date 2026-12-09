@@ -1334,8 +1334,12 @@ void attn_rows(Qwen35* e, Block& b, int il, int n) {
                                 e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
             head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
                                 e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+#if defined(__HIP_PLATFORM_AMD__)
+            herd::saw4::store_kv_rows_device(e->k_, e->v_, &plan->k, &plan->v, int(kv), n, at, e->st_);
+#else
             herd::saw4::store_rows_device(e->k_, &plan->k, int(kv), n, at, e->st_);
             herd::saw4::store_rows_device(e->v_, &plan->v, int(kv), n, at, e->st_);
+#endif
             herd::saw4::rotate_query_h128(e->q_, int(hq), n, e->st_);
         }
         if (shape.dense_splits)

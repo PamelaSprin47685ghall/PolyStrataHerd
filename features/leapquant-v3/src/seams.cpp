@@ -14,6 +14,14 @@
 #include <stdexcept>
 
 #include "qwen35.hpp"  // Qwen35/Engine/Block, Row, seq_state, lin, lin_pair, kernels (SeqStates)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#include "gdn_mma.hpp"
+namespace strata::poly {
+bool gdn_mma_step(float*, float*, float*, const float*, const float*, float*,
+                  const float*, const float*, float*, int, int, int, int, float, void*, bool)
+    __attribute__((weak));
+}
+#endif
 #include "runtime.hpp" // fp(const Dev&)
 #include <herd/module.hpp>
 #include <herd/patch.hpp>
@@ -275,9 +283,13 @@ void gdn_leap(Qwen35* e, Qwen35::Block& B, int n) {
             using strata::poly::fp;
             float* matrix = e->score_ - workspace_floats(*e);
             leap_gdn_materialize(B.s, matrix, e->v_heads_, e->s_dim_, e->st_);
-            leap_gdn_prefill_fp32(e->qkv_, e->alpha_, e->beta_, fp(B.dt), fp(B.a), matrix, e->z_,
-                fp(B.o_norm), e->gated_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                matrix + herd::qwen35_cache::native_gdn_floats(*e), cfg.output_sigmoid);
+            if (!(e->gdn_mma_.enabled() && strata::poly::gdn_mma_step &&
+                  strata::poly::gdn_mma_step(e->qkv_, e->alpha_, e->beta_, fp(B.dt), fp(B.a), matrix, e->z_,
+                      fp(B.o_norm), e->gated_, e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, false))) {
+                leap_gdn_prefill_fp32(e->qkv_, e->alpha_, e->beta_, fp(B.dt), fp(B.a), matrix, e->z_,
+                    fp(B.o_norm), e->gated_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
+                    matrix + herd::qwen35_cache::native_gdn_floats(*e), cfg.output_sigmoid);
+            }
             leap_gdn_upgrade_from_fp32(matrix, B.s, e->v_heads_, e->s_dim_, cfg, e->st_);
 #else
             herd::leapquant::leap_gdn_prefill(e->qkv_, e->alpha_, e->beta_, strata::poly::fp(B.dt),

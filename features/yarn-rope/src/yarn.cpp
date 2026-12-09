@@ -176,16 +176,21 @@ void* resolve(const char* name) {
     bad_config(name, "not found in the pinned engine image");
 }
 
-// Clang's 15-byte NOP includes a displacement the pinned Dobby decoder misses.
+// Clang's multi-byte NOP pads include displacements the pinned Dobby decoder misses.
 void normalize_rope_pad(void* target, const char* name) {
     constexpr unsigned char clang_pad[] = {
         0x66, 0x66, 0x66, 0x66, 0x66, 0x2e, 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x02, 0x00, 0x00, 0x90,
+    };
+    constexpr unsigned char llvm14_pad[] = {
+        0x2e, 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x02, 0x00, 0x00, 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x08,
     };
     constexpr unsigned char unpadded[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
     unsigned char nops[sizeof(clang_pad)];
     std::memset(nops, 0x90, sizeof(nops));
     if (std::memcmp(target, nops, sizeof(nops)) == 0 || std::memcmp(target, unpadded, sizeof(unpadded)) == 0) return;
-    if (std::memcmp(target, clang_pad, sizeof(clang_pad)) != 0 || DobbyCodePatch(target, nops, sizeof(nops)) != 0)
+    const bool known_pad = std::memcmp(target, clang_pad, sizeof(clang_pad)) == 0 ||
+                           std::memcmp(target, llvm14_pad, sizeof(llvm14_pad)) == 0;
+    if (!known_pad || DobbyCodePatch(target, nops, sizeof(nops)) != 0)
         bad_config(name, "has an incompatible Dobby hook entry");
 }
 

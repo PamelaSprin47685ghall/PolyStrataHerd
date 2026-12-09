@@ -16,4 +16,9 @@ bool prefill_i8(int type, const void* w, size_t stride, int n, int k, const void
                 const int32_t* bounds, int matrices, int max_rows, const int32_t* ids, float* y, int64_t ld,
                 void* stream, const int32_t* from = nullptr, const int64_t* offsets = nullptr);
 
+#if defined(__MUSA_BUILD__)
+bool musa_gemm_f32(void* blas, const float* w, const float* x, float* y,
+                   int n_in, int n_out, int rows_per_x, int rows);
+#endif
+
 } // namespace herd::grouped_moe

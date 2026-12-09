@@ -65,6 +65,32 @@
         "STRATA_OWN_CPU_QUANT": "ON",
         "STRATA_Q6K_EXPERTS": "ON"
       }
+    },
+    {
+      "name": "musa-mp21",
+      "displayName": "PolyStrataHerd MUSA / MTT S80 (mp_21)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/musa-mp21",
+      "cacheVariables": {
+        "HERD_MUSA_BUILD": "ON",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "/usr/bin/gcc",
+        "CMAKE_CXX_COMPILER": "/usr/bin/g++",
+        "CMAKE_CUDA_COMPILER": "${sourceDir}/tools/musa-nvcc",
+        "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/g++",
+        "CMAKE_CUDA_ARCHITECTURES": "80",
+        "CMAKE_CUDA_RUNTIME_LIBRARY": "None",
+        "HERD_FEATURES": "",
+        "HERD_ATTACH_SEAMS": "OFF",
+        "HERD_BUILD_UPSTREAM": "ON",
+        "HERD_BUILD_TESTS": "OFF",
+        "HERD_BUILD_PROBE": "OFF",
+        "BUILD_TESTING": "OFF",
+        "STRATA_ENABLE_HIP": "OFF",
+        "STRATA_ENABLE_CUDA": "ON",
+        "STRATA_BUILD_POLY": "ON",
+        "STRATA_BUILD_TESTS": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -82,6 +108,7 @@
     },
     { "name": "cuda-sm86", "configurePreset": "cuda-sm86", "targets": ["strata-poly"] },
     { "name": "cuda-sm86-tests", "configurePreset": "cuda-sm86", "targets": ["all"] },
-    { "name": "cuda-sm75-qwen4", "configurePreset": "cuda-sm75-qwen4", "targets": ["strata"] }
+    { "name": "cuda-sm75-qwen4", "configurePreset": "cuda-sm75-qwen4", "targets": ["strata"] },
+    { "name": "musa-mp21", "configurePreset": "musa-mp21", "targets": ["strata-poly"] }
   ]
 }

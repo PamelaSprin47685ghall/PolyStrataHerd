@@ -119,9 +119,15 @@ inline void launch_half_gather_kv(const uint8_t* k, const uint16_t* ks, const ui
     gather<<<grid, 256, 0, stream>>>(k, ks, blocks, k16, kv_heads, n, first, v, vs, v16);
 }
 
+#if defined(__MUSA_BUILD__)
+constexpr int kSaw4GemmBufs = 1;
+#else
+constexpr int kSaw4GemmBufs = 2;
+#endif
+
 template <bool SCORES, int BM, int BN, int BK, int kPadM>
 __device__ __forceinline__ void gemm_saw4_tile(const ArgsSaw4& a, int tile_y,
-    float (&As)[2][BK][BM + kPadM], float (&Bs)[2][BK][BN + kPadM]) {
+    float (&As)[kSaw4GemmBufs][BK][BM + kPadM], float (&Bs)[kSaw4GemmBufs][BK][BN + kPadM]) {
     const int tid = threadIdx.x;
     const int tx = tid & 15;
     const int ty = tid >> 4;
@@ -284,7 +290,7 @@ __device__ __forceinline__ void gemm_saw4_tile(const ArgsSaw4& a, int tile_y,
         store(0);
         __syncthreads();
         for (int t = 0; t < tiles; ++t) {
-            const int cur = t & 1;
+            const int cur = kSaw4GemmBufs == 1 ? 0 : (t & 1);
             if (t + 1 < tiles) load(full_tag, (t + 1) * BK);
 #pragma unroll KUNROLL
             for (int kk = 0; kk < BK; ++kk) {
@@ -300,7 +306,8 @@ __device__ __forceinline__ void gemm_saw4_tile(const ArgsSaw4& a, int tile_y,
                     for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
                 }
             }
-            if (t + 1 < tiles) store(cur ^ 1);
+            if constexpr (kSaw4GemmBufs == 1) __syncthreads();
+            if (t + 1 < tiles) store(kSaw4GemmBufs == 1 ? 0 : (cur ^ 1));
             __syncthreads();
         }
     };
@@ -357,8 +364,8 @@ __global__ void __launch_bounds__(hip_prefill_gemm::kThreads) gemm_saw4_kernel(A
         if constexpr (SCORES) a.M = min(a.M, remaining);
         else a.K = min(a.K, remaining);
     }
-    __shared__ __attribute__((aligned(16))) float As[2][BK][BM + kPadM];
-    __shared__ __attribute__((aligned(16))) float Bs[2][BK][BN + kPadM];
+    __shared__ __attribute__((aligned(16))) float As[kSaw4GemmBufs][BK][BM + kPadM];
+    __shared__ __attribute__((aligned(16))) float Bs[kSaw4GemmBufs][BK][BN + kPadM];
     if constexpr (Strided) {
         for (int tile = blockIdx.y; tile * BM < a.M; tile += gridDim.y) {
             gemm_saw4_tile<SCORES, BM, BN, BK, kPadM>(a, tile, As, Bs);

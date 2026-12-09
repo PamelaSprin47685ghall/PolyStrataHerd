@@ -204,14 +204,15 @@ void reject_table_cct(hipStream_t stream) {
         {"zero-n", 18, 0, 2048, 2, 16, 16, dummy_b},
         {"zero-max-rows", 18, 512, 2048, 2, 0, 16, dummy_b},
         {"zero-mats", 18, 512, 2048, 0, 16, 16, dummy_b},
-        {"unsupported-q5k", 13, 512, 2048, 2, 16, 16, dummy_b},
+        {"unsupported-q2k", 10, 512, 2048, 2, 16, 16, dummy_b},
+        {"unsupported-q3k", 11, 512, 2048, 2, 16, 16, dummy_b},
         {"unsupported-type99", 99, 512, 2048, 2, 16, 16, dummy_b},
     };
     for (const auto& c : rejects) {
         need(!gm::prefill_i8(c.type, dummy_p, 0, c.n, c.k, dummy_p, c.rows, c.bounds, c.mats, c.max_rows,
                              nullptr, dummy_y, std::max(1, c.n), stream));
     }
-    std::puts("HIP prefill_i8 CCT reject table (9/9 boundary signatures): PASS");
+    std::puts("HIP prefill_i8 CCT reject table (10/10 boundary signatures): PASS");
 }
 } // namespace
 
@@ -260,6 +261,9 @@ int main(int argc, char** argv) {
         run<block_q8_0>(8, 91, 1056, 137, 1, false, false, s);
         run<block_q8_0>(8, 260, 2048, 137, 1, false, false, s);
         run<block_q8_0>(8, 260, 8192, 65, 1, false, false, s);
+        run<block_q4_K>(12, 129, 2048, 57, 1, false, false, s);
+        run<block_q5_K>(13, 129, 512, 57, 1, false, false, s);
+        run<block_q6_K>(14, 129, 2048, 57, 1, false, false, s);
         run<block_iq2_xs>(17, 97, 2048, 57, 9, true, false, s);
         run<block_iq2_s>(22, 97, 512, 31, 5, true, false, s);
         run<block_iq2_s>(22, 1024, 2048, 29, 9, true, false, s);
@@ -272,12 +276,6 @@ int main(int argc, char** argv) {
         run<block_iq3_s>(21, 1024, 2048, 29, 9, true, false, s);
         run<block_iq3_s>(21, 1024, 2048, 121, 24, true, false, s);
         run<block_iq3_s>(21, 2048, 512, 27, 24, true, false, s);
-        // Q2_K prefill parity (if upstream gemm_iq_i8_takes supports type 10 on this HIP device,
-        // grouped-moe prefill_i8 must match it across gate/up and down shapes).
-        if (ref::gemm_iq_i8_takes(10, 2048)) {
-            run<block_q2_K>(10, 1024, 2048, 57, 9, true, false, s);
-            run<block_q2_K>(10, 2048, 512, 57, 9, true, false, s);
-        }
     }
     ck(hipStreamDestroy(s));
 }

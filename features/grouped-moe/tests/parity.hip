@@ -629,6 +629,42 @@ void dense(int k, int n, int n2, const Device<block_q8_1>& x, std::mt19937& rng,
     }
     std::printf("dense Q8_0 K=%d N=%d N2=%d: R=1..16 upstream, batch and graph parity\n", k, n, n2);
 }
+
+template<typename W>
+void dense_kquant(int type, int k, int n, int n2, const Device<block_q8_1>& x, std::mt19937& rng, hipStream_t stream) {
+    const size_t nb = size_t(k / 256);
+    const size_t second_offset = (size_t(n) * nb + 1) & ~size_t(1);
+    const auto host = weights<W>(second_offset + size_t(n2) * nb, rng);
+    Device<W> w(host.size());
+    w.put(host.data(), host.size());
+    const auto* w2 = n2 ? w.p + second_offset : nullptr;
+    Device<float> a(max_r * (n + n2)), b(max_r * (n + n2) + guard_floats);
+    auto kernel = [&](int rows) { gm::dense_typed(type, w.p, x.p, b.p, k, n, rows, stream, w2, b.p + max_r * n, n2); };
+    std::vector<float> full, full2;
+    for (int rows = max_r; rows > 0; --rows) {
+        const size_t len = size_t(max_r) * n + size_t(rows) * n2;
+        ck(hipMemsetAsync(a.p, 1, len * sizeof(float), stream));
+        ck(hipMemsetAsync(b.p, 1, (len + guard_floats) * sizeof(float), stream));
+        for (int j = 0; j < rows; ++j) {
+            const auto* one = x.p + j * (k / 32);
+            ref::native_mmvq(type, w.p, one, a.p + j * n, k, n, 1, stream);
+            if (n2) ref::native_mmvq(type, w2, one, a.p + max_r * n + j * n2, k, n2, 1, stream);
+        }
+        kernel(rows);
+        const auto want = read(a, len, stream), got = read(b, len, stream);
+        exact(want, got, type, rows);
+        require(std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }),
+                "nonfinite K-quant dense output", type, rows);
+        require(std::all_of(got.begin() + size_t(rows) * n, got.begin() + size_t(max_r) * n,
+                            [](float v) { return v == guard; }), "K-quant dense wrote an inactive output row", type, rows);
+        const std::vector<float> first(got.begin(), got.begin() + rows * n), second(got.begin() + max_r * n, got.end());
+        if (rows == max_r) { full = first; full2 = second; }
+        exact(first, full, type, rows);
+        if (n2) exact(second, full2, type, rows);
+        capture(stream, b, got, type, rows, [&] { kernel(rows); });
+    }
+    std::printf("dense K-quant type=%d K=%d N=%d N2=%d: R=1..16 upstream, batch and graph parity\n", type, k, n, n2);
+}
 #if defined(__HIP_PLATFORM_AMD__)
 // Use realistic codes for timing, especially for the divergent IQ table
 // lookups. A zero-filled model hides their LDS conflicts.
@@ -896,6 +932,12 @@ int main(int argc, char** argv) {
     dense(2048, 512, 512, x, rng, stream);
     dense(2048, 8192, 4096, x, rng, stream);
     dense(4096, 2048, 0, x, rng, stream);
+    dense_kquant<block_q4_K>(12, 2048, 512, 512, x, rng, stream);
+    dense_kquant<block_q4_K>(12, 4096, 520, 0, x, rng, stream);
+    dense_kquant<block_q5_K>(13, 512, 520, 0, x, rng, stream);
+    dense_kquant<block_q5_K>(13, 2048, 512, 512, x, rng, stream);
+    dense_kquant<block_q6_K>(14, 256, 520, 0, x, rng, stream);
+    dense_kquant<block_q6_K>(14, 4096, 520, 0, x, rng, stream);
     routed<block_q2_0>(42, 1152, 67, 1, x, rng, stream);
     routed<block_iq4_nl>(20, 1152, 67, 1, x, rng, stream);
     for (const int k : {512, 1024}) {
@@ -939,6 +981,12 @@ int main(int argc, char** argv) {
         dense(8192, 260, 0, x, rng, stream);
         dense(2048, 260, 260, x, rng, stream);
         dense(2048, 5120, 512, x, rng, stream);
+        dense_kquant<block_q4_K>(12, 2048, 512, 512, x, rng, stream);
+        dense_kquant<block_q4_K>(12, 4096, 520, 0, x, rng, stream);
+        dense_kquant<block_q5_K>(13, 512, 520, 0, x, rng, stream);
+        dense_kquant<block_q5_K>(13, 2048, 512, 512, x, rng, stream);
+        dense_kquant<block_q6_K>(14, 256, 520, 0, x, rng, stream);
+        dense_kquant<block_q6_K>(14, 4096, 520, 0, x, rng, stream);
         for (const int k : {512, 2048}) {
             const int n = k == 512 ? 2048 : 512, every = k == 512 ? 1 : top;
             const int populations[] = {k == 512 ? 12 : 0, 48};

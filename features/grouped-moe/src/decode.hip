@@ -22,6 +22,7 @@ using hipStream_t = cudaStream_t;
 
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 
 namespace herd::grouped_moe {
 namespace {
@@ -62,12 +63,42 @@ __global__ void shared_swiglu_quant(const float* gate, const float* up, block_q8
         return;
     }
     const int i = (int(blockIdx.x) - 1) * threads + int(threadIdx.x);
+#if defined(__MUSA_BUILD__)
+    __shared__ float s_abs[threads];
+    __shared__ float s_val[threads];
+    const bool active = i < count;
+    const float v = active ? swiglu(gate[i], up[i], limit) : 0.0f;
+    block_q8_1* dst = active ? (q + (i / lanes)) : nullptr;
+    device::musa_smem_quantize32(s_abs, s_val, int(threadIdx.x), v, active, dst);
+#else
     if (i < count) device::quantize(swiglu(gate[i], up[i], limit), i, q);
+#endif
 }
 
 __global__ void routed_swiglu_quant(const float* gate_up, float* activation, block_q8_1* q,
                                    int width, int count, float limit, ExpertScales scales) {
     const int i = int(blockIdx.x) * threads + int(threadIdx.x);
+#if defined(__MUSA_BUILD__)
+    __shared__ float s_abs[threads];
+    __shared__ float s_val[threads];
+    const bool active = i < width * count;
+    float v = 0.0f;
+    block_q8_1* dst = nullptr;
+    if (active) {
+        const int row = i / width, col = i % width;
+        const float* gu = gate_up + size_t(row) * 2 * width;
+        float gs = 1.0f, us = 1.0f;
+        if (scales.gate || scales.up) {
+            const int e = scales.ids ? scales.ids[row] : scales.e[row];
+            if (scales.gate) gs = scales.gate[e];
+            if (scales.up) us = scales.up[e];
+        }
+        v = swiglu(gu[col] * gs, gu[width + col] * us, limit);
+        activation[i] = v;
+        dst = q + (i / lanes);
+    }
+    device::musa_smem_quantize32(s_abs, s_val, int(threadIdx.x), v, active, dst);
+#else
     if (i >= width * count) return;
     const int row = i / width, col = i % width;
     const float* gu = gate_up + size_t(row) * 2 * width;
@@ -80,6 +111,7 @@ __global__ void routed_swiglu_quant(const float* gate_up, float* activation, blo
     const float v = swiglu(gu[col] * gs, gu[width + col] * us, limit);
     activation[i] = v;
     device::quantize(v, i, q);
+#endif
 }
 
 // One wave per token, then compact the selected slots within the same CTA.
@@ -90,9 +122,135 @@ __global__ void route_and_group(const float* logits, int experts, int rows, int3
     constexpr int top = 8, buckets = 2 * max_assignments;
     __shared__ int picked[max_assignments];
     __shared__ unsigned lengths[buckets + 1], starts[buckets + 1], totals[buckets / lanes];
+#if defined(__MUSA_BUILD__)
+    __shared__ float s_v[Threads];
+    __shared__ int s_id[Threads];
+    __shared__ unsigned s_u[Threads];
+#endif
     const int t = int(threadIdx.x), lane = t % lanes, wave = t / lanes;
     if (t < buckets) lengths[t] = 0;
     if (t == 0) lengths[buckets] = 0;
+#if defined(__MUSA_BUILD__)
+    const int rbase = t - lane;
+    const bool active_wave = wave < rows;
+    float p[8];
+    float pick[8];
+    float mx = -INFINITY;
+    if (active_wave) {
+        const float* lg = logits + size_t(wave) * experts;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int e = lane + k * lanes;
+            p[k] = e < experts ? lg[e] : -INFINITY;
+            mx = fmaxf(mx, p[k]);
+        }
+    }
+    if constexpr (Sigmoid) {
+        if (active_wave) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int expert = lane + k * lanes;
+                p[k] = 1.0f / (1.0f + expf(-p[k]));
+                pick[k] = p[k] + (bias ? bias[expert] : 0.0f);
+            }
+        }
+    } else {
+        s_v[t] = mx;
+        __syncthreads();
+        if (lane < 8) {
+            s_v[rbase + lane] = fmaxf(fmaxf(s_v[rbase + lane], s_v[rbase + lane + 8]),
+                                      fmaxf(s_v[rbase + lane + 16], s_v[rbase + lane + 24]));
+        }
+        __syncthreads();
+        if (lane == 0) s_v[rbase] = device::musa_smem_max8(s_v + rbase);
+        __syncthreads();
+        mx = s_v[rbase];
+        float total = 0.0f;
+        if (active_wave) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                p[k] = lane + k * lanes < experts ? expf(p[k] - mx) : 0.0f;
+                total += p[k];
+            }
+        }
+        __syncthreads();
+        const float sum_tot = device::musa_smem_sum_subwarp<32>(s_v, t, total);
+        if (active_wave) {
+            const float inv = 1.0f / sum_tot;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                p[k] *= inv;
+                pick[k] = lane + k * lanes < experts ? p[k] + 0.0f : -INFINITY;
+            }
+        }
+    }
+    constexpr int per = Sigmoid ? 4 : 8;
+    float sum = 0.0f;
+    float mine = 0.0f;
+    int my_id = 0;
+    for (int j = 0; j < top; ++j) {
+        float best = -INFINITY;
+        int at = experts;
+        if (active_wave) {
+#pragma unroll
+            for (int k = 0; k < per; ++k)
+                if (pick[k] > best) { best = pick[k]; at = lane + k * lanes; }
+        }
+        s_v[t] = best;
+        s_id[t] = at;
+        __syncthreads();
+        // Wave 18.5: 4-way/8-way folded argmax preserves strict total order
+        // (larger value wins; lower expert id breaks ties), cutting 6 -> 3 barriers per top-k pick.
+        if (lane < 8) {
+            float bv = s_v[rbase + lane];
+            int bi = s_id[rbase + lane];
+#pragma unroll
+            for (int off = 8; off < 32; off += 8) {
+                const float nv = s_v[rbase + lane + off];
+                const int ni = s_id[rbase + lane + off];
+                if (nv > bv || (nv == bv && ni < bi)) { bv = nv; bi = ni; }
+            }
+            s_v[rbase + lane] = bv;
+            s_id[rbase + lane] = bi;
+        }
+        __syncthreads();
+        if (lane == 0) {
+            float bv = s_v[rbase];
+            int bi = s_id[rbase];
+#pragma unroll
+            for (int k = 1; k < 8; ++k) {
+                const float nv = s_v[rbase + k];
+                const int ni = s_id[rbase + k];
+                if (nv > bv || (nv == bv && ni < bi)) { bv = nv; bi = ni; }
+            }
+            s_v[rbase] = bv;
+            s_id[rbase] = bi;
+        }
+        __syncthreads();
+        at = s_id[rbase];
+        float pw = 0.0f;
+        if (active_wave) {
+#pragma unroll
+            for (int k = 0; k < per; ++k)
+                if (lane + k * lanes == at) { pw = p[k]; pick[k] = -INFINITY; }
+        }
+        s_v[t] = pw;
+        __syncthreads();
+        if (active_wave) {
+            pw = s_v[rbase + (at % lanes)];
+            sum += pw;
+            if (lane == j) { mine = pw; my_id = at; }
+        }
+        __syncthreads();
+    }
+    if (active_wave && lane < top) {
+        const int slot = wave * top + lane;
+        ids[slot] = picked[slot] = my_id;
+        float w = mine / fmaxf(sum, 6.103515625e-5f);
+        if constexpr (Sigmoid) if (scale != 0.0f) w *= scale;
+        weights[slot] = w;
+    }
+#else
     if (wave < rows) {
         const float* lg = logits + size_t(wave) * experts;
         float p[8];
@@ -159,6 +317,7 @@ __global__ void route_and_group(const float* logits, int experts, int rows, int3
             weights[slot] = w;
         }
     }
+#endif
     __syncthreads();
     // Only the first 256 lanes own expert buckets (up to 16 routing waves).
     const int count = rows * top;
@@ -167,6 +326,26 @@ __global__ void route_and_group(const float* logits, int experts, int rows, int3
     const unsigned rank = t < count ? atomicAdd(lengths + e, 1u) : 0;
     __syncthreads();
     unsigned start = 0, len = 0;
+#if defined(__MUSA_BUILD__)
+    const bool in_b = (Threads == buckets || t < buckets);
+    len = in_b ? lengths[t] : 0u;
+    const unsigned value = len ? (1u << 16) | len : 0u;
+    unsigned inclusive = value;
+    s_u[t] = inclusive;
+    __syncthreads();
+#pragma unroll
+    for (int step = 1; step < lanes; step *= 2) {
+        const unsigned prev = lane >= step ? s_u[rbase + lane - step] : 0u;
+        __syncthreads();
+        if (lane >= step) inclusive += prev;
+        s_u[t] = inclusive;
+        __syncthreads();
+    }
+    if (in_b) {
+        if (lane == lanes - 1) totals[wave] = inclusive;
+        start = inclusive - value;
+    }
+#else
     if (Threads == buckets || t < buckets) {
         len = lengths[t];
         const unsigned value = len ? (1u << 16) | len : 0;
@@ -179,6 +358,7 @@ __global__ void route_and_group(const float* logits, int experts, int rows, int3
         if (lane == lanes - 1) totals[wave] = inclusive;
         start = inclusive - value;
     }
+#endif
     __syncthreads();
     if (Threads == buckets || t < buckets) {
 #pragma unroll

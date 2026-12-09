@@ -61,8 +61,13 @@ struct ArgsKeys4 {
 template <int BM = hip_prefill_gemm::BM, int BN = hip_prefill_gemm::BN, int BK = hip_prefill_gemm::BK,
           int kThreads = hip_prefill_gemm::kThreads, int kPadM = hip_prefill_gemm::kPadM>
 __global__ void __launch_bounds__(kThreads) gemm_turbo4_keys(const ArgsKeys4 a) {
-    __shared__ __attribute__((aligned(16))) float As[2][BK][BM + kPadM];
-    __shared__ __attribute__((aligned(16))) float Bs[2][BK][BN + kPadM];
+#if defined(__MUSA_BUILD__)
+    constexpr int kBufs = 1;
+#else
+    constexpr int kBufs = 2;
+#endif
+    __shared__ __attribute__((aligned(16))) float As[kBufs][BK][BM + kPadM];
+    __shared__ __attribute__((aligned(16))) float Bs[kBufs][BK][BN + kPadM];
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
     const int g = blockIdx.z;
     const int n0 = blockIdx.x * BN, m0 = blockIdx.y * BM;
@@ -138,7 +143,7 @@ __global__ void __launch_bounds__(kThreads) gemm_turbo4_keys(const ArgsKeys4 a) 
         store(0);
         __syncthreads();
         for (int t = 0; t < tiles; ++t) {
-            const int cur = t & 1;
+            const int cur = kBufs == 1 ? 0 : (t & 1);
             if (t + 1 < tiles) load(full_tag, (t + 1) * BK);
 #pragma unroll KUNROLL
             for (int kk = 0; kk < BK; ++kk) {
@@ -153,7 +158,8 @@ __global__ void __launch_bounds__(kThreads) gemm_turbo4_keys(const ArgsKeys4 a) 
 #pragma unroll
                     for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
             }
-            if (t + 1 < tiles) store(cur ^ 1);
+            if constexpr (kBufs == 1) __syncthreads();
+            if (t + 1 < tiles) store(kBufs == 1 ? 0 : (cur ^ 1));
             __syncthreads();
         }
     };

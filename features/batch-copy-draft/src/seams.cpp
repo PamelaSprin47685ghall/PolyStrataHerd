@@ -270,19 +270,25 @@ void allocate(Engine* e) {
     // history and compressed attention metadata. The Sage fast path does not
     // carry that architecture-specific state.
     const bool lean = herd::batch_copy::lean_decode(*e);
+    const bool lean_capable = herd::batch_copy::lean_decode_eligible(*e);
     struct Scope { ~Scope() { lean_alloc = nullptr; } } scope;
     if (lean) lean_alloc = e;
     // Native step sizing covers snapshot stride (including LeapQuant), logits,
     // and MoE scratch. Do not set draft_, which owns MTP weights and hn_.
     e->opt_.batch_mtp = true;
+    // Shrink staging only when experts are already fully cached; shrinking
+    // stage_mib before cache fill disables stage_read_mib widening on partial
+    // residency cards (e.g. 8 GiB RTX 3070 Ti) and stalls batched prefill.
     if (lean && e->opt_.stage_mib == 0 && e->opt_.stage_read_mib < 0) e->opt_.stage_mib = 16;
     original_alloc(e);
     const auto rows = std::min(e->step_rows_alone(), 2 * e->opt_.batch);
-    if (lean || rows > std::max(e->opt_.window, e->opt_.batch + 1)) {
+    if (lean_capable || rows > std::max(e->opt_.window, e->opt_.batch + 1)) {
         // Unlike the native MTP logit arena, upstream's position arrays are not
         // sized for paired rows. Graphs capture these addresses, so widen once.
+        // Note: all_cached() is false here because expert cache is filled later;
+        // reserve VerifyBatch space whenever lean decode is structurally eligible.
         auto bytes = std::size_t(rows) * 2 * sizeof(long long);
-        if (lean && !herd::batch_copy::generic_decode(*e)) {
+        if (lean_capable && !herd::batch_copy::generic_decode(*e)) {
             int n_gdn_batches = 0;
             if (const auto* q4 = dynamic_cast<const strata::poly::Qwen4*>(e)) {
                 n_gdn_batches = q4->n_gdn_ + (q4->has_ple_ && q4->runs(q4->ple_layer_) ? 1 : 0);

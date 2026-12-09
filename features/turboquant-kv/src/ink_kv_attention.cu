@@ -1,6 +1,9 @@
 #include "ink_kv_attention.hpp"
 #include <cuda_runtime.h>
+#include "ink_attention_tile.cuh"
+#if !defined(__MUSA_BUILD__)
 #include "ink_dense_prefill.cuh"
+#endif
 #include <stdexcept>
 #include <cmath>
 #include <limits>
@@ -79,7 +82,14 @@ __global__ void store_q4k_kernel(const float* in,uint8_t* out,int width,long lon
     if (threadIdx.x) return;
     const float* src=in+size_t(row)*width+256*block;
     const long long target=(at ? at[0] : pos)+row;
-    if (target<0) { asm("trap;"); return; }
+    if (target<0) {
+#if defined(__MUSA_BUILD__)
+        __trap();
+#else
+        asm("trap;");
+#endif
+        return;
+    }
     auto* dst=out+(size_t(target)*(width/256)+block)*144;
     float steps[8],mins[8],maxstep=0.f,maxmin=0.f;
     for (int g=0;g<8;++g) {
@@ -150,6 +160,7 @@ bool attend_compressed(const Attention& a,const void* k,const void* v,int layout
         a.n_rel < 1 || a.n_rel > a.dim || a.extent < 1 || a.capacity < 1 || a.first_position < 0 ||
         (!at && a.first_position > a.capacity - a.rows) || a.window || a.ring) return false;
     const auto run = [&]<int L>() {
+#if !defined(__MUSA_BUILD__)
         if (!at && a.rows >= 16) {
             const auto group = [&]<int G>() {
                 constexpr int tile = 16;
@@ -166,6 +177,7 @@ bool attend_compressed(const Attention& a,const void* k,const void* v,int layout
             default: return false;
             }
         }
+#endif
         return ink_tile::launch(ink_tile::Compressed<L>{k,v},a.query,a.relative,a.relative_bias,a.sink,a.gate,
             a.output,at,int(a.first_position),a.rows,a.heads,a.kv_heads,a.n_rel,a.extent,a.capacity,work,cells,
             static_cast<cudaStream_t>(stream));

@@ -370,7 +370,11 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
         const int b = first + t;
         const bool kept = b < blocks && scan[b];
 #if defined(__CUDACC__) && !defined(__HIPCC__)
+#if defined(__MUSA_BUILD__)
+        const uint32_t mask = __ballot_sync(0xffffffffu, kept);
+#else
         const uint32_t mask = __ballot_sync(__activemask(), kept);
+#endif
 #else
         const uint32_t mask = uint32_t(__ballot(kept) >> ((t & (warpSize - 1)) & ~31));
 #endif

@@ -96,6 +96,20 @@ void store_rows_device(const float* input, const RowCaches* caches, int width,
 // (T_fwd q) . (T_fwd k) == q . k.
 void rotate_query_h128(float* x, int width, int rows, void* stream);
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__MUSA_BUILD__)
+// Encodes post-RoPE K and unrotated V into contiguous single-sequence KV planes
+// in a single launch, replacing separate store_key() + store_value() launches.
+void store_kv(const float* k, const float* v, void* k_codes, uint16_t* k_scales,
+              void* v_codes, uint16_t* v_scales, int width, int64_t pos, int rows,
+              const long long* at, void* stream);
+// Encodes post-RoPE K and unrotated V with the same device row indices (at[2*r])
+// and independent row caches / device plans, replacing two identical SAW4 store launches.
+void store_kv_rows(const float* k, const float* v, const RowCaches& kc, const RowCaches& vc,
+                   int width, int rows, const long long* at, void* stream);
+void store_kv_rows_device(const float* k, const float* v, const RowCaches* kc, const RowCaches* vc,
+                          int width, int rows, const long long* at, void* stream);
+#endif
+
 #if defined(__HIP_PLATFORM_AMD__)
 // Engine::run_direct sets both flags; step_replay's fallback sets neither.
 inline const strata::poly::RopeYarn* capture_yarn(const strata::poly::RopeYarn* planned,
@@ -108,10 +122,6 @@ inline const strata::poly::RopeYarn* capture_yarn(const strata::poly::RopeYarn* 
 void rotate_query_yarn_h128(const float* input, const float* norm, float* output,
                             int heads, int n_rot, float theta_scale, float eps, int rows,
                             const long long* at, const strata::poly::RopeYarn& yarn, void* stream);
-// Encodes post-RoPE K and unrotated V with the same device row indices (at[2*r])
-// and independent device plans, replacing two otherwise identical SAW4 store launches.
-void store_kv_rows_device(const float* k, const float* v, const RowCaches* kc, const RowCaches* vc,
-                          int width, int rows, const long long* at, void* stream);
 #endif
 
 // Reference dequantization for K/V planes: decodes rows physical rows starting at first,

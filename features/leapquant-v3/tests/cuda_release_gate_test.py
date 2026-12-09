@@ -28,16 +28,19 @@ def clean_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith(("HERD_", "STRATA_"))}
 
 
-def run(exe: Path, model: Path, *, rank: str, window: str, leap: str = "1") -> subprocess.CompletedProcess[str]:
+def run(exe: Path, model: Path, *, rank: str, window: str, leap: str = "1",
+        modules: str = "leapquant-v3", extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     env = clean_env()
     env.update(
-        HERD_MODULES="leapquant-v3",
+        HERD_MODULES=modules,
         HERD_LEAP=leap,
         HERD_LEAP_RANK=rank,
         HERD_LEAP_WINDOW=window,
         HERD_SEAM_TRACE="1",
         STRATA_GPU_EXPERTS="1024",
     )
+    if extra_env:
+        env.update(extra_env)
     args = [
         str(exe), "--model", str(model), "--tokens", "1,2", "--max-new", "1",
         "--max-context", "64", "--prompt-batch", "32", "--kv", "q8_0",
@@ -69,29 +72,50 @@ def check_invalid(result: subprocess.CompletedProcess[str], label: str, key: str
 def real_mode(exe: Path, model: Path) -> None:
     require(exe.is_file(), f"executable not found: {exe}")
     require(model.is_file(), f"model not found: {model}")
-    for rank, window in (("0", "4"), ("4", "16"), ("0", "16"), ("2", "4")):
-        check_allowed(run(exe, model, rank=rank, window=window), f"rank{rank}/window{window}")
-    for rank in ("-1", "5", "abc"):
-        check_invalid(run(exe, model, rank=rank, window="4"), f"rank={rank}", "HERD_LEAP_RANK")
-    for window in ("0", "17", "abc"):
-        check_invalid(run(exe, model, rank="0", window=window), f"window={window}", "HERD_LEAP_WINDOW")
-    check_invalid(run(exe, model, rank="abc", window="4", leap="0"), "disabled leap invalid rank", "HERD_LEAP_RANK")
-    print("LEAP_CUDA_RELEASE_GATE_PASS")
+    # Constrained combinatorial table: [rank, window, leap, modules, extra, expect_kind, expect_key]
+    table = [
+        ("abc", "4", "0", "leapquant-v3", {}, "invalid", "HERD_LEAP_RANK"),
+        ("0", "0", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_WINDOW"),
+        ("0", "17", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_WINDOW"),
+        ("0", "abc", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_WINDOW"),
+        ("-1", "4", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_RANK"),
+        ("5", "4", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_RANK"),
+        ("abc", "4", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_RANK"),
+        ("0", "4", "2", "leapquant-v3", {}, "invalid", "HERD_LEAP"),
+        ("0", "4", "1", "leapquant-v3", {}, "allow", ""),
+        ("4", "16", "1", "leapquant-v3", {}, "allow", ""),
+        ("0", "16", "1", "leapquant-v3", {}, "allow", ""),
+        ("2", "4", "1", "leapquant-v3", {}, "allow", ""),
+        ("4", "16", "1", "turboquant-kv,leapquant-v3", {"HERD_TQ_KV": "saw4k4v"}, "allow", ""),
+    ]
+    for rank, window, leap, mods, extra, kind, key in table:
+        res = run(exe, model, rank=rank, window=window, leap=leap, modules=mods, extra_env=extra)
+        label = f"mods={mods}/leap={leap}/r={rank}/w={window}"
+        if kind == "allow":
+            check_allowed(res, label)
+        else:
+            check_invalid(res, label, key)
+    print(f"LEAP_CUDA_RELEASE_GATE_PASS cases={len(table)}")
 
 
 FAKE_EXE = r'''#!/usr/bin/env python3
 import os
 import sys
 
+leap = os.environ.get("HERD_LEAP", "")
 rank = os.environ.get("HERD_LEAP_RANK", "")
 window = os.environ.get("HERD_LEAP_WINDOW", "")
+mods = os.environ.get("HERD_MODULES", "")
+if leap not in {"", "0", "1", "on", "off", "none"}:
+    print(f"leapquant: invalid HERD_LEAP='{leap}' (expected 0/1/on/off/none)", file=sys.stderr)
+    raise SystemExit(134)
 if rank not in {"0", "1", "2", "3", "4"}:
     print(f"leapquant: invalid HERD_LEAP_RANK='{rank}' (expected integer in [0, 4])", file=sys.stderr)
     raise SystemExit(134)
 if window not in {str(i) for i in range(1, 17)}:
     print(f"leapquant: invalid HERD_LEAP_WINDOW='{window}' (expected integer in [1, 16])", file=sys.stderr)
     raise SystemExit(134)
-print(f"[herd-leapquant] compact stride active: rank={rank} window={window}", file=sys.stderr)
+print(f"[herd-leapquant] compact stride active: rank={rank} window={window} mods={mods}", file=sys.stderr)
 raise SystemExit(0)
 '''
 
@@ -103,14 +127,29 @@ def self_test() -> None:
         exe.chmod(0o755)
         model = Path(tmp) / "fake-sage.gguf"
         model.write_bytes(b"GGUF")
-        for rank, window in (("0", "4"), ("4", "16"), ("0", "16"), ("2", "4")):
-            check_allowed(run(exe, model, rank=rank, window=window), f"self rank{rank}/window{window}")
-        for rank in ("-1", "5", "abc"):
-            check_invalid(run(exe, model, rank=rank, window="4"), f"self rank={rank}", "HERD_LEAP_RANK")
-        for window in ("0", "17", "abc"):
-            check_invalid(run(exe, model, rank="0", window=window), f"self window={window}", "HERD_LEAP_WINDOW")
-        check_invalid(run(exe, model, rank="abc", window="4", leap="0"), "self disabled invalid rank", "HERD_LEAP_RANK")
-    print("LEAP_CUDA_RELEASE_GATE_SELF_TEST_PASS cases=12")
+        table = [
+            ("abc", "4", "0", "leapquant-v3", {}, "invalid", "HERD_LEAP_RANK"),
+            ("0", "0", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_WINDOW"),
+            ("0", "17", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_WINDOW"),
+            ("0", "abc", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_WINDOW"),
+            ("-1", "4", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_RANK"),
+            ("5", "4", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_RANK"),
+            ("abc", "4", "1", "leapquant-v3", {}, "invalid", "HERD_LEAP_RANK"),
+            ("0", "4", "2", "leapquant-v3", {}, "invalid", "HERD_LEAP"),
+            ("0", "4", "1", "leapquant-v3", {}, "allow", ""),
+            ("4", "16", "1", "leapquant-v3", {}, "allow", ""),
+            ("0", "16", "1", "leapquant-v3", {}, "allow", ""),
+            ("2", "4", "1", "leapquant-v3", {}, "allow", ""),
+            ("4", "16", "1", "turboquant-kv,leapquant-v3", {"HERD_TQ_KV": "saw4k4v"}, "allow", ""),
+        ]
+        for rank, window, leap, mods, extra, kind, key in table:
+            res = run(exe, model, rank=rank, window=window, leap=leap, modules=mods, extra_env=extra)
+            label = f"self mods={mods}/leap={leap}/r={rank}/w={window}"
+            if kind == "allow":
+                check_allowed(res, label)
+            else:
+                check_invalid(res, label, key)
+    print(f"LEAP_CUDA_RELEASE_GATE_SELF_TEST_PASS cases={len(table)}")
 
 
 def main() -> int:
