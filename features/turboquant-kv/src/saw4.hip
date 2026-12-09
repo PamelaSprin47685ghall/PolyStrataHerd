@@ -1151,6 +1151,59 @@ q4_prep_5in1_musa_kernel(const float* __restrict__ qg,
                       n_rot, theta_scale, p, p, trn, eps);
 }
 
+// Wave J3: 1-launch multi-row contiguous window 5-in-1 QSA prep (rows in 2..8, 0 B LMEM!).
+// Blocks 0..19 run across blockIdx.y = 0..rows-1 in parallel; block 20 runs rows sequentially on
+// blockIdx.y == 0 so idx_raw_ring / idx_pool block-4 mean-pooling stays race-free across boundaries.
+__global__ void __launch_bounds__(256, 4)
+q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
+                                const float* __restrict__ kraw,
+                                const float* __restrict__ vraw,
+                                const float* __restrict__ q_norm,
+                                const float* __restrict__ k_norm,
+                                float* __restrict__ q_out,
+                                uint8_t* __restrict__ k_codes, uint16_t* __restrict__ k_scales,
+                                uint8_t* __restrict__ v_codes, uint16_t* __restrict__ v_scales,
+                                const float* __restrict__ idx_kraw,
+                                const float* __restrict__ idx_k_norm,
+                                float* __restrict__ idx_raw_ring,
+                                float* __restrict__ idx_pool,
+                                int idx_block,
+                                int n_rot,
+                                float theta_scale,
+                                long long pos,
+                                long long turn0,
+                                int rows,
+                                float eps,
+                                const long long* __restrict__ at) {
+    const int blk = int(blockIdx.x);
+    const int r = int(blockIdx.y);
+    if (blk == 20) {
+        if (r != 0) return;
+        const long long p0_idx = at ? at[0] : pos;
+        for (int t = 0; t < rows; ++t) {
+            const long long p = at ? at[2 * t] : (pos + t);
+            const long long trn = at ? at[2 * t + 1] : (turn0 + t);
+            q4_prep_5in1_body(qg, kraw, vraw, q_norm, k_norm, q_out,
+                              k_codes, k_scales, v_codes, v_scales,
+                              idx_kraw ? (idx_kraw + size_t(t) * 128u) : nullptr,
+                              idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
+                              n_rot, theta_scale, p, p0_idx, trn, eps);
+            if (t + 1 < rows) __syncthreads();
+        }
+        return;
+    }
+    const long long p = at ? at[2 * r] : (pos + r);
+    const long long trn = at ? at[2 * r + 1] : (turn0 + r);
+    q4_prep_5in1_body(qg + size_t(r) * 8192u,
+                      kraw + size_t(r) * 512u,
+                      vraw + size_t(r) * 512u,
+                      q_norm, k_norm,
+                      q_out + size_t(r) * 4096u,
+                      k_codes, k_scales, v_codes, v_scales,
+                      nullptr, nullptr, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
+                      n_rot, theta_scale, p, p, trn, eps);
+}
+
 __global__ void __launch_bounds__(256, 4)
 q4_prep_5in1_rows_device_musa_kernel(const float* __restrict__ qg,
                                      const float* __restrict__ kraw,
@@ -1225,6 +1278,35 @@ void q4_prep_5in1_musa(const float* qg, const float* kraw, const float* vraw,
                        idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
                        n_rot, theta_scale, static_cast<long long>(pos), static_cast<long long>(turn0),
                        eps, at);
+    check_launch();
+}
+
+void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* vraw,
+                              const float* q_norm, const float* k_norm,
+                              float* q_out,
+                              void* k_codes, uint16_t* k_scales,
+                              void* v_codes, uint16_t* v_scales,
+                              const float* idx_kraw, const float* idx_k_norm,
+                              float* idx_raw_ring, float* idx_pool, int idx_block,
+                              int n_rot, float theta_scale, int64_t pos, int64_t turn0,
+                              int rows, float eps, const long long* at, void* stream) {
+    if (rows <= 0 || rows > 8) return;
+    if (rows == 1) {
+        q4_prep_5in1_musa(qg, kraw, vraw, q_norm, k_norm, q_out,
+                          k_codes, k_scales, v_codes, v_scales,
+                          idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
+                          n_rot, theta_scale, pos, turn0, eps, at, stream);
+        return;
+    }
+    const unsigned n_ctas = (idx_kraw && idx_raw_ring && idx_pool && idx_block > 0) ? 21u : 20u;
+    hipLaunchKernelGGL(q4_prep_5in1_window_musa_kernel, dim3(n_ctas, unsigned(rows)), dim3(256), 0,
+                       reinterpret_cast<hipStream_t>(stream),
+                       qg, kraw, vraw, q_norm, k_norm, q_out,
+                       static_cast<uint8_t*>(k_codes), k_scales,
+                       static_cast<uint8_t*>(v_codes), v_scales,
+                       idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
+                       n_rot, theta_scale, static_cast<long long>(pos), static_cast<long long>(turn0),
+                       rows, eps, at);
     check_launch();
 }
 

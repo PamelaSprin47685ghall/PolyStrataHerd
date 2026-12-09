@@ -130,6 +130,16 @@ void q4_prep_5in1_musa(const float* qg, const float* kraw, const float* vraw,
                        int n_rot, float theta_scale, int64_t pos, int64_t turn0,
                        float eps, const long long* at, void* stream);
 
+void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* vraw,
+                              const float* q_norm, const float* k_norm,
+                              float* q_out,
+                              void* k_codes, uint16_t* k_scales,
+                              void* v_codes, uint16_t* v_scales,
+                              const float* idx_kraw, const float* idx_k_norm,
+                              float* idx_raw_ring, float* idx_pool, int idx_block,
+                              int n_rot, float theta_scale, int64_t pos, int64_t turn0,
+                              int rows, float eps, const long long* at, void* stream);
+
 void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const float* vraw,
                                    const float* q_norm, const float* k_norm,
                                    float* q_out,

@@ -87,7 +87,9 @@ void sym_pp_mark_h2d_done(int dev, int slot, void* st) noexcept;
 //   - recv: launches 1-thread clock64() 8-cycle backoff wait_flag on GPU1 st1, then copies
 //           inbox1[slot] -> e1->r_ locally on GPU1 (100% MUSA Graph capturable!).
 bool sym_pp_protect_r0(int prev_slot, void* st0) noexcept;
-bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0) noexcept;
+bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0,
+                         float* host_pass_dst = nullptr) noexcept;
+void sym_pp_wait_dma_done(int slot) noexcept;
 bool sym_pp_recv_r_async(int slot, float* r1, size_t bytes, void* st1) noexcept;
 
 // Direct DMA D2D synchronous handoff for large single-stream eval/prefill (bypasses host copy).

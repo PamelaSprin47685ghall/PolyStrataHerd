@@ -985,7 +985,8 @@ bool sym_pp_protect_r0(int prev_slot, void* st0) noexcept {
     return err == cudaSuccess;
 }
 
-bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0) noexcept {
+bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0,
+                         float* host_pass_dst) noexcept {
     auto& rt = sym_rt();
     if (!rt.ready.load(std::memory_order_acquire) || !r0 || !st0 || bytes == 0 || bytes > rt.pp_inbox_bytes)
         return false;
@@ -1006,9 +1007,12 @@ bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0) noe
     }
 
     // 2. Dedicated Copy Engine (dma_st[0]): wait same-device event -> Direct DMA D2D payload + 4B flag!
+    //    If host_pass_dst is provided (unsnapshotted window t >= 5 for Engine::keep() replay),
+    //    queue the async D2H AFTER waking GPU1 so it hides 100% behind GPU1 compute (0 us critical path!).
     if (cudaStreamWaitEvent(ds0, rt.ev_ready[0][slot], 0) != cudaSuccess ||
         cudaMemcpyAsync(rt.pp_inbox1[slot], r0, bytes, cudaMemcpyDeviceToDevice, ds0) != cudaSuccess ||
         cudaMemcpyAsync(rt.pp_flag1 + slot, rt.pp_seq_tx0 + slot, sizeof(uint32_t), cudaMemcpyDeviceToDevice, ds0) != cudaSuccess ||
+        (host_pass_dst && cudaMemcpyAsync(host_pass_dst, r0, bytes, cudaMemcpyDeviceToHost, ds0) != cudaSuccess) ||
         cudaEventRecord(rt.ev_dma_done[0][slot], ds0) != cudaSuccess) {
         (void)cudaGetLastError();
         if (prev != 0) cudaSetDevice(prev);
@@ -1017,6 +1021,19 @@ bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0) noe
     rt.dma_armed[0][slot] = true;
     if (prev != 0) cudaSetDevice(prev);
     return true;
+}
+
+void sym_pp_wait_dma_done(int slot) noexcept {
+    auto& rt = sym_rt();
+    slot &= 1;
+    if (!rt.dma_armed[0][slot]) return;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (prev != 0) cudaSetDevice(0);
+    (void)cudaEventSynchronize(rt.ev_dma_done[0][slot]);
+    (void)cudaGetLastError();
+    rt.dma_armed[0][slot] = false;
+    if (prev != 0) cudaSetDevice(prev);
 }
 
 bool sym_pp_recv_r_async(int slot, float* r1, size_t bytes, void* st1) noexcept {

@@ -1827,7 +1827,7 @@ imma_gr_fused_norm_down_20x4x256_kernel(const uint4* __restrict__ w,
     const int tid = int(threadIdx.x);
 
     __shared__ uint32_t sx[512];
-    __shared__ float s_wrms[8];
+    __shared__ float s_wrms[16];
     __shared__ float s_wmax[8];
     __shared__ uint32_t s_wsum[8];
 
@@ -1838,7 +1838,7 @@ imma_gr_fused_norm_down_20x4x256_kernel(const uint4* __restrict__ w,
     float4 c0 = r4[tid];
     float4 c1 = r4[256 + tid];
     if constexpr (WRITE_PREV) {
-        const float gw = 2.0f / (1.0f + __expf(-prev_inj[size_t(row) * 4u + size_t(ks)] * 0.25f));
+        const float gw = 2.0f * (1.0f / (1.0f + expf(-prev_inj[size_t(row) * 4u + size_t(ks)] * 0.25f)));
         const float4* ao4 = reinterpret_cast<const float4*>(block_out + size_t(row) * 2048u);
         const float4 a0 = ao4[tid];
         const float4 a1 = ao4[256 + tid];
@@ -1848,9 +1848,24 @@ imma_gr_fused_norm_down_20x4x256_kernel(const uint4* __restrict__ w,
         c1.z = fmaf(a1.z, gw, c1.z); c1.w = fmaf(a1.w, gw, c1.w);
     }
 
-    const float ss = c0.x * c0.x + c0.y * c0.y + c0.z * c0.z + c0.w * c0.w
-                   + c1.x * c1.x + c1.y * c1.y + c1.z * c1.z + c1.w * c1.w;
-    const float inv = rsqrtf(imma_block_sum_f_256_shfl(ss, s_wrms) * (1.0f / 2048.0f) + eps);
+    // Wave J3: Match 512T imma_block_sum_f_512_shfl 16-warp reduction order bit-for-bit (0 extra barriers!)
+    // so non-deferred chunked MoE (t=5..8) and deferred MoE combine (t=1..4) produce identical RMSNorm inv!
+    float ss0 = c0.x * c0.x + c0.y * c0.y + c0.z * c0.z + c0.w * c0.w;
+    float ss1 = c1.x * c1.x + c1.y * c1.y + c1.z * c1.z + c1.w * c1.w;
+    ss0 += __shfl_xor_sync(0xffffffffu, ss0, 16); ss1 += __shfl_xor_sync(0xffffffffu, ss1, 16);
+    ss0 += __shfl_xor_sync(0xffffffffu, ss0, 8);  ss1 += __shfl_xor_sync(0xffffffffu, ss1, 8);
+    ss0 += __shfl_xor_sync(0xffffffffu, ss0, 4);  ss1 += __shfl_xor_sync(0xffffffffu, ss1, 4);
+    ss0 += __shfl_xor_sync(0xffffffffu, ss0, 2);  ss1 += __shfl_xor_sync(0xffffffffu, ss1, 2);
+    ss0 += __shfl_xor_sync(0xffffffffu, ss0, 1);  ss1 += __shfl_xor_sync(0xffffffffu, ss1, 1);
+    if ((tid & 31) == 0) {
+        s_wrms[tid >> 5] = ss0;
+        s_wrms[8 + (tid >> 5)] = ss1;
+    }
+    __syncthreads();
+    float ss_tot = s_wrms[0];
+#pragma unroll
+    for (int i = 1; i < 16; ++i) ss_tot += s_wrms[i];
+    const float inv = rsqrtf(ss_tot * (1.0f / 2048.0f) + eps);
     const float4 w0 = wn4[tid];
     const float4 w1 = wn4[256 + tid];
     const float4 x0 = {c0.x * inv * w0.x, c0.y * inv * w0.y, c0.z * inv * w0.z, c0.w * inv * w0.w};
@@ -1971,11 +1986,11 @@ imma_gr_fused_moe_combine_norm_down_10x4x512_kernel(const uint4* __restrict__ w,
     __shared__ float s_sg;
 
     const size_t first = size_t(row) * size_t(n_used);
-    if (tid == 0) s_sg = 1.0f / (1.0f + __expf(-sg[row]));
+    if (tid == 0) s_sg = 1.0f / (1.0f + expf(-sg[row]));
     if (tid < n_used) s_wm[tid] = w_moe[first + size_t(tid)];
     __syncthreads();
 
-    const float gw = 2.0f / (1.0f + __expf(-prev_inj[size_t(row) * 4u + size_t(ks)] * 0.25f));
+    const float gw = 2.0f * (1.0f / (1.0f + expf(-prev_inj[size_t(row) * 4u + size_t(ks)] * 0.25f)));
     const float sgv = s_sg;
     float4 f0 = reinterpret_cast<const float4*>(fo + size_t(row) * 2048u)[tid];
     f0.x *= sgv; f0.y *= sgv; f0.z *= sgv; f0.w *= sgv;
@@ -2112,7 +2127,7 @@ imma_gr_finish_up_gate_mean_32x256_kernel(const float* __restrict__ partials,
     __shared__ float s_ao[64];
 
     if constexpr (UPDATE_R) {
-        if (tid < 4) s_gw[tid] = 2.0f / (1.0f + __expf(-prev_inj[size_t(row) * 4u + size_t(tid)] * 0.25f));
+        if (tid < 4) s_gw[tid] = 2.0f * (1.0f / (1.0f + expf(-prev_inj[size_t(row) * 4u + size_t(tid)] * 0.25f)));
         if (tid < 64) s_ao[tid] = prev_ao[size_t(row) * 2048u + size_t(b64 * 64 + tid)];
     }
 
@@ -2951,6 +2966,17 @@ imma_u8_router_shgate_inline_rN_kernel(const uint4* __restrict__ w64,
                                        float* __restrict__ sg_out,
                                        float router_scale, int n_expert, int rows) {
     static_assert(R == 2 || R == 4);
+    const int row_base = int(blockIdx.y) * R;
+    const int rem = min(R, rows - row_base);
+    if (rem <= 0) return;
+    xn_f32 += size_t(row_base) * 2048u;
+    if (xn_u32_out) xn_u32_out += size_t(row_base) * 512u;
+    if (xn_sc_out) xn_sc_out += row_base;
+    if (xn_su_out) xn_su_out += row_base;
+    rl_out += size_t(row_base) * size_t(n_expert);
+    sg_out += row_base;
+    rows = rem;
+
     const int blk = int(blockIdx.x);
     const int n_b16 = n_expert >> 4;
     const int tid = int(threadIdx.x);
@@ -3664,9 +3690,10 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
     const auto* w_sums = reinterpret_cast<const uint32_t*>(wb + w_router.wsums_off);
     auto s = static_cast<cudaStream_t>(stream);
 
-    // Wave F4/F5.1: For rows in {1, 2}, n_in==2048, inline 8 KiB/row FP32 quantization directly into the 5-CTA
-    // 256T router+shgate kernel AND write CompactX(xn) into x_scratch (eliminating 40x fast_quant!).
-    if (rows >= 1 && rows <= 2 && w_router.n_in == 2048 && (w_router.n_out & 63) == 0) {
+    // Wave F4/F5.1/J1a/J3: For rows in {1..8}, n_in==2048, inline 8 KiB/row FP32 quantization directly into the
+    // 17-CTA 256T router+shgate kernel (blockIdx.y tiled by 4 for rows 5..8 -> 1 launch + bit-exact sg_out!)
+    // AND write CompactX(xn) into x_scratch (eliminating 40x fast_quant!).
+    if (rows >= 1 && rows <= 8 && w_router.n_in == 2048 && (w_router.n_out & 63) == 0) {
         const size_t codes_b = imma_align16(size_t(rows) * 2048u);
         const size_t sc_b = imma_align16(size_t(rows) * sizeof(float));
         const size_t su_b = imma_align16(size_t(rows) * sizeof(uint32_t));
@@ -3686,13 +3713,24 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
                         w64, w_scales, w_sums, w_shgate, xn, xu, xsc, xsu, rl_out, sg_out,
                         router_scale, w_router.n_out);
                 }
-            } else {
+            } else if (rows == 2) {
                 if (shgate_bf16) {
                     imma_u8_router_shgate_inline_rN_kernel<true, 2><<<grid_x, 256, 0, s>>>(
                         w64, w_scales, w_sums, w_shgate, xn, xu, xsc, xsu, rl_out, sg_out,
                         router_scale, w_router.n_out, rows);
                 } else {
                     imma_u8_router_shgate_inline_rN_kernel<false, 2><<<grid_x, 256, 0, s>>>(
+                        w64, w_scales, w_sums, w_shgate, xn, xu, xsc, xsu, rl_out, sg_out,
+                        router_scale, w_router.n_out, rows);
+                }
+            } else {
+                const dim3 rgrid(grid_x, unsigned((rows + 3) / 4));
+                if (shgate_bf16) {
+                    imma_u8_router_shgate_inline_rN_kernel<true, 4><<<rgrid, 256, 0, s>>>(
+                        w64, w_scales, w_sums, w_shgate, xn, xu, xsc, xsu, rl_out, sg_out,
+                        router_scale, w_router.n_out, rows);
+                } else {
+                    imma_u8_router_shgate_inline_rN_kernel<false, 4><<<rgrid, 256, 0, s>>>(
                         w64, w_scales, w_sums, w_shgate, xn, xu, xsc, xsu, rl_out, sg_out,
                         router_scale, w_router.n_out, rows);
                 }
@@ -3877,7 +3915,7 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
                                               void* work_scratch, size_t work_bytes, void* stream) {
     if (!w_down.base || !w_up.base || !r_io || !w_norm || !gr_xn || !out_mixed || !work_scratch || !stream)
         return false;
-    if (hc != 4 || n_embd != 2048 || rows < 1 || rows > 4) return false;
+    if (hc != 4 || n_embd != 2048 || rows < 1 || rows > 8) return false;
     if (w_down.n_in != 8192 || hc_lr < 128 || hc_lr > 256 || (hc_lr & 127) != 0) return false;
     if (w_up.n_in != hc_lr || w_up.n_out != 8192) return false;
     const int n_pad = (w_down.n_out_padded > 0) ? w_down.n_out_padded : w_down.n_out;
@@ -3993,7 +4031,7 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
 bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int count,
                             const float* x, int rows, void* stream) {
     if (!mats || !ys || !x || !stream) return false;
-    if (rows < 1 || rows > 2) return false;
+    if (rows < 1 || rows > 4) return false;
     if (count < 2 || count > 5) return false;
     if ((reinterpret_cast<uintptr_t>(x) & 15u) != 0u) return false;
     int nb[5]{};
@@ -4012,8 +4050,8 @@ bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int cou
     auto s = static_cast<cudaStream_t>(stream);
     if (any_u3) {
         // Wave I: Dedicated 0-LMEM U3_g256 + U8 2-matrix kernel (GDN wqkv_gate U3 + ssm_beta_alpha U8).
-        // Any other U3 combination fails closed cleanly to prequant loop.
-        if (count == 2 && mats[0].is_u3 && !mats[1].is_u3 && !mats[1].is_u4) {
+        // Any other U3 combination (or rows > 2) fails closed cleanly to prequant loop.
+        if (rows <= 2 && count == 2 && mats[0].is_u3 && !mats[1].is_u3 && !mats[1].is_u4) {
             if (rows == 1) {
                 imma_mixed2_u3u8_r1_kernel<<<unsigned(total_nb), 256, 0, s>>>(
                     x,
@@ -4063,38 +4101,43 @@ bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int cou
             mats[4].base, mats[4].scales_off, mats[4].wsums_off, ys[4], mats[4].n_out, nb[4], mats[4].out_scale, mats[4].is_u4);
         return true;
     }
-    if (count == 2) {
-        imma_mixed2_u4u8_rN_kernel<2><<<unsigned(total_nb), 256, 0, s>>>(
-            x, rows,
-            mats[0].base, mats[0].scales_off, mats[0].wsums_off, ys[0], mats[0].n_out, nb[0], mats[0].out_scale, mats[0].is_u4,
-            mats[1].base, mats[1].scales_off, mats[1].wsums_off, ys[1], mats[1].n_out, nb[1], mats[1].out_scale, mats[1].is_u4);
-        return true;
-    }
-    if (count == 3) {
-        imma_mixed3_u4u8_rN_kernel<2><<<unsigned(total_nb), 256, 0, s>>>(
-            x, rows,
-            mats[0].base, mats[0].scales_off, mats[0].wsums_off, ys[0], mats[0].n_out, nb[0], mats[0].out_scale, mats[0].is_u4,
-            mats[1].base, mats[1].scales_off, mats[1].wsums_off, ys[1], mats[1].n_out, nb[1], mats[1].out_scale, mats[1].is_u4,
-            mats[2].base, mats[2].scales_off, mats[2].wsums_off, ys[2], mats[2].n_out, nb[2], mats[2].out_scale, mats[2].is_u4);
-        return true;
-    }
-    if (count == 4) {
-        imma_mixed4_u4u8_rN_kernel<2><<<unsigned(total_nb), 256, 0, s>>>(
+    auto launch_rN = [&](auto r_tag) {
+        constexpr int R = decltype(r_tag)::value;
+        if (count == 2) {
+            imma_mixed2_u4u8_rN_kernel<R><<<unsigned(total_nb), 256, 0, s>>>(
+                x, rows,
+                mats[0].base, mats[0].scales_off, mats[0].wsums_off, ys[0], mats[0].n_out, nb[0], mats[0].out_scale, mats[0].is_u4,
+                mats[1].base, mats[1].scales_off, mats[1].wsums_off, ys[1], mats[1].n_out, nb[1], mats[1].out_scale, mats[1].is_u4);
+            return true;
+        }
+        if (count == 3) {
+            imma_mixed3_u4u8_rN_kernel<R><<<unsigned(total_nb), 256, 0, s>>>(
+                x, rows,
+                mats[0].base, mats[0].scales_off, mats[0].wsums_off, ys[0], mats[0].n_out, nb[0], mats[0].out_scale, mats[0].is_u4,
+                mats[1].base, mats[1].scales_off, mats[1].wsums_off, ys[1], mats[1].n_out, nb[1], mats[1].out_scale, mats[1].is_u4,
+                mats[2].base, mats[2].scales_off, mats[2].wsums_off, ys[2], mats[2].n_out, nb[2], mats[2].out_scale, mats[2].is_u4);
+            return true;
+        }
+        if (count == 4) {
+            imma_mixed4_u4u8_rN_kernel<R><<<unsigned(total_nb), 256, 0, s>>>(
+                x, rows,
+                mats[0].base, mats[0].scales_off, mats[0].wsums_off, ys[0], mats[0].n_out, nb[0], mats[0].out_scale, mats[0].is_u4,
+                mats[1].base, mats[1].scales_off, mats[1].wsums_off, ys[1], mats[1].n_out, nb[1], mats[1].out_scale, mats[1].is_u4,
+                mats[2].base, mats[2].scales_off, mats[2].wsums_off, ys[2], mats[2].n_out, nb[2], mats[2].out_scale, mats[2].is_u4,
+                mats[3].base, mats[3].scales_off, mats[3].wsums_off, ys[3], mats[3].n_out, nb[3], mats[3].out_scale, mats[3].is_u4);
+            return true;
+        }
+        imma_mixed5_u4u8_rN_kernel<R><<<unsigned(total_nb), 256, 0, s>>>(
             x, rows,
             mats[0].base, mats[0].scales_off, mats[0].wsums_off, ys[0], mats[0].n_out, nb[0], mats[0].out_scale, mats[0].is_u4,
             mats[1].base, mats[1].scales_off, mats[1].wsums_off, ys[1], mats[1].n_out, nb[1], mats[1].out_scale, mats[1].is_u4,
             mats[2].base, mats[2].scales_off, mats[2].wsums_off, ys[2], mats[2].n_out, nb[2], mats[2].out_scale, mats[2].is_u4,
-            mats[3].base, mats[3].scales_off, mats[3].wsums_off, ys[3], mats[3].n_out, nb[3], mats[3].out_scale, mats[3].is_u4);
+            mats[3].base, mats[3].scales_off, mats[3].wsums_off, ys[3], mats[3].n_out, nb[3], mats[3].out_scale, mats[3].is_u4,
+            mats[4].base, mats[4].scales_off, mats[4].wsums_off, ys[4], mats[4].n_out, nb[4], mats[4].out_scale, mats[4].is_u4);
         return true;
-    }
-    imma_mixed5_u4u8_rN_kernel<2><<<unsigned(total_nb), 256, 0, s>>>(
-        x, rows,
-        mats[0].base, mats[0].scales_off, mats[0].wsums_off, ys[0], mats[0].n_out, nb[0], mats[0].out_scale, mats[0].is_u4,
-        mats[1].base, mats[1].scales_off, mats[1].wsums_off, ys[1], mats[1].n_out, nb[1], mats[1].out_scale, mats[1].is_u4,
-        mats[2].base, mats[2].scales_off, mats[2].wsums_off, ys[2], mats[2].n_out, nb[2], mats[2].out_scale, mats[2].is_u4,
-        mats[3].base, mats[3].scales_off, mats[3].wsums_off, ys[3], mats[3].n_out, nb[3], mats[3].out_scale, mats[3].is_u4,
-        mats[4].base, mats[4].scales_off, mats[4].wsums_off, ys[4], mats[4].n_out, nb[4], mats[4].out_scale, mats[4].is_u4);
-    return true;
+    };
+    if (rows == 2) return launch_rN(std::integral_constant<int, 2>{});
+    return launch_rN(std::integral_constant<int, 4>{});
 }
 
 bool imma_mixed_u4u8_decode_r1(const ImmaGrMatDesc* mats, float* const* ys, int count,
@@ -4107,17 +4150,22 @@ bool imma_u8_decode(const ImmaU8Meta& w, const float* x, float* y, int rows, voi
                     const ImmaU8Meta* w2, float* y2, const void* xq,
                     float scale1, float scale2) {
     if (!w.base || (!x && !xq) || !y || rows < 1 || rows > 32 || !x_scratch) return false;
-    // Wave F4/F5.1: Single-matrix inline 8 KiB/row FP32 quant for rows in {1, 2}, n_in==2048 (idx_k_proj, ple!).
-    if (rows >= 1 && rows <= 2 && !xq && x && !w2 && w.n_in == 2048 &&
+    // Wave F4/F5.1/J2: Single-matrix inline 8 KiB/row FP32 quant for rows in {1..4}, n_in==2048.
+    // For rows in {3, 4}, restrict to small matrices (n_pad <= 512, <= 8 CTAs, e.g. idx_k_proj) so large
+    // projections use 1x fast_quant + Native IMMA Tensor Core m16n8k16 instead of redundant inline quant.
+    if (rows >= 1 && rows <= 4 && !xq && x && !w2 && w.n_in == 2048 &&
         ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u)) {
         const int n_pad = (w.n_out_padded > 0) ? w.n_out_padded : w.n_out;
-        if ((n_pad & 63) == 0 && n_pad >= w.n_out) {
+        if ((n_pad & 63) == 0 && n_pad >= w.n_out && (rows <= 2 || n_pad <= 512)) {
             auto st = static_cast<cudaStream_t>(stream);
             if (rows == 1) {
                 imma_u8_c64_fw256_inline_q2048_r1_kernel<<<unsigned(n_pad >> 6), 256, 0, st>>>(
                     w.base, w.scales_off, w.wsums_off, x, y, w.n_out, scale1);
-            } else {
+            } else if (rows == 2) {
                 imma_u8_c64_fw256_inline_q2048_rN_kernel<2><<<unsigned(n_pad >> 6), 256, 0, st>>>(
+                    w.base, w.scales_off, w.wsums_off, x, y, w.n_out, rows, scale1);
+            } else {
+                imma_u8_c64_fw256_inline_q2048_rN_kernel<4><<<unsigned(n_pad >> 6), 256, 0, st>>>(
                     w.base, w.scales_off, w.wsums_off, x, y, w.n_out, rows, scale1);
             }
             return true;

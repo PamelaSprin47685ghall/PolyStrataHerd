@@ -1661,13 +1661,13 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
         const char* v = std::getenv("HERD_MUSA_QSA_5IN1");
         return !(v && v[0] == '0' && v[1] == '\0');
     }();
-    if (qsa_5in1_single_on && saw() && !axes && !sparse && n == 1 &&
+    if (qsa_5in1_single_on && saw() && !axes && !sparse && n >= 1 && n <= 8 &&
         e->head_dim_ == 256 && e->n_head_ == 16 && e->n_kv_ == 2 &&
         (b.idx_block <= 0 || (e->idx_dim_ == 128 && b.idx_block <= 31))) {
         bool hachi_may_run = false;
         if (providers[1] && bh::images(*e, e->bound()).empty()) {
             const auto& hcfg = bh::q4_hachi_cfg();
-            if (hcfg.enabled && pos >= hcfg.min_seal_keys) {
+            if (hcfg.enabled && pos + n - 1 >= hcfg.min_seal_keys) {
                 if (!e->recording_ || e->direct_) {
                     hachi_may_run = true;
                 } else if (auto it = bh::states().find(e); it != bh::states().end()) {
@@ -1681,14 +1681,25 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
         }
         if (!hachi_may_run) {
             const Cache c = q4cache(e, b, e->bound());
-            herd::saw4::q4_prep_5in1_musa(
-                e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
-                c.k, c.ks, c.v, c.vs,
-                b.idx_block > 0 ? e->idx_kraw_ : nullptr,
-                b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
-                b.idx_block > 0 ? b.idx_raw_ring : nullptr,
-                b.idx_block > 0 ? b.idx_pool : nullptr,
-                b.idx_block, e->n_rot_, e->theta_scale_, pos, first, e->rms_eps_, at, e->st_);
+            if (n == 1) {
+                herd::saw4::q4_prep_5in1_musa(
+                    e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
+                    c.k, c.ks, c.v, c.vs,
+                    b.idx_block > 0 ? e->idx_kraw_ : nullptr,
+                    b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+                    b.idx_block > 0 ? b.idx_raw_ring : nullptr,
+                    b.idx_block > 0 ? b.idx_pool : nullptr,
+                    b.idx_block, e->n_rot_, e->theta_scale_, pos, first, e->rms_eps_, at, e->st_);
+            } else {
+                herd::saw4::q4_prep_5in1_window_musa(
+                    e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
+                    c.k, c.ks, c.v, c.vs,
+                    b.idx_block > 0 ? e->idx_kraw_ : nullptr,
+                    b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+                    b.idx_block > 0 ? b.idx_raw_ring : nullptr,
+                    b.idx_block > 0 ? b.idx_pool : nullptr,
+                    b.idx_block, e->n_rot_, e->theta_scale_, pos, first, n, e->rms_eps_, at, e->st_);
+            }
             q4apply(e, b, c, e->bound(), il, 0, pos, n, at, room, b.idx_pool, false, false, true);
             q4project_out(e, b, n);
             return;

@@ -1280,6 +1280,23 @@ __device__ __forceinline__ void ov_saw_regq_scan(
 }
 #endif
 
+#if defined(__MUSA_BUILD__)
+// Wave J3: Single-launch multi-row SAW4 skinny scan & merge for speculative windows (rows in 2..8).
+// Cuts 4x ov_saw_skinny + 4x ov_saw_skinny_merge (40 launches/card) -> 10 launches/card with 4x MP saturation.
+__global__ void __launch_bounds__(128, 5) ov_saw_skinny_window(
+    const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
+    const uint16_t* vs, float* rec, int heads, int kv_heads, int64_t pos, const long long* at,
+    int room, int first, int tokens, bool whole, float scale, int splits, int stride) {
+    const int t = int(blockIdx.z);
+    if (t >= tokens) return;
+    const size_t q_off = size_t(first + t) * size_t(heads) * 256u;
+    const size_t r_off = size_t(t) * size_t(heads) * size_t(stride);
+    const int delta = whole ? (first + tokens) : (first + t + 1);
+    ov_saw_regq_scan<false>(query + q_off, kc, ks, vc, vs, rec + r_off, kv_heads,
+        at ? *at : pos, room, delta, scale, splits, stride, blockIdx.x, blockIdx.y);
+}
+#endif
+
 template<bool Exact>
 __global__ void __launch_bounds__(128, 5) ov_saw_skinny(
     const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
@@ -1782,6 +1799,18 @@ __global__ void ov_saw_skinny_merge(const float* rec, float* out, int stride, in
     ov_saw_skinny_merge_row<Parts, Workers>(rec, out, stride, splits, blockIdx.x);
 }
 
+#if defined(__MUSA_BUILD__)
+template<int Parts, int Workers = Parts>
+__global__ void ov_saw_skinny_merge_window(const float* rec, float* out, int heads, int first,
+                                           int stride, int splits) {
+    const int t = int(blockIdx.y);
+    ov_saw_skinny_merge_row<Parts, Workers>(
+        rec + size_t(t) * size_t(heads) * size_t(stride),
+        out + size_t(first + t) * size_t(heads) * 256u,
+        stride, splits, blockIdx.x);
+}
+#endif
+
 template<int Parts>
 __global__ void ov_saw_selected_merge(const float* rec, float* out, int heads, int stride,
                                       int first_tok, int splits) {
@@ -2015,6 +2044,25 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
         const int room = at ? max_keys : (max_keys > 0 ? max_keys : int(pos + tokens));
         const int bound = at ? room : int(pos + tokens);
 #if defined(__MUSA_BUILD__)
+        // Wave J3: Single batched launch pair for multi-row speculative windows (tokens in 2..8).
+        if (tokens >= 2) {
+            const int skinny_splits = std::min({kSkinnySplits, (bound - 1) / 64 + 1,
+                                                score_stride / (tokens * kRecord)});
+            if (skinny_splits >= 1) {
+                const int rec_stride = skinny_splits * kRecord;
+                ov_saw_skinny_window<<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
+                    query, reinterpret_cast<const uint8_t*>(k_codes), k_scales,
+                    v_blocks, v_scales, score, heads, kv_heads, pos, at, room,
+                    first, tokens, whole, scale, skinny_splits, rec_stride);
+                if (skinny_splits >= 8)
+                    ov_saw_skinny_merge_window<4, 2><<<dim3(heads, tokens), 128, 0, s>>>(
+                        score, output, heads, first, rec_stride, skinny_splits);
+                else
+                    ov_saw_skinny_merge_window<1><<<dim3(heads, tokens), 64, 0, s>>>(
+                        score, output, heads, first, rec_stride, skinny_splits);
+                return;
+            }
+        }
         // ov_saw_split<2/4> require 34-46 KiB SMEM (> 28672 B mp_21 cap); run skinny per token.
         const int max_batch = 1;
 #else
