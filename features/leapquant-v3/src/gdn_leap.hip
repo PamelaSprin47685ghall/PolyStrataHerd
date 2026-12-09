@@ -3,7 +3,9 @@
 #if defined(__CUDACC__)
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#if !defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__)
+#include <mma.h>
+#else
 #include <cuda/atomic>
 #endif
 #include "cuda_compat.hpp"
@@ -3043,7 +3045,26 @@ union WyTile {
     } project;
     float2 solve[kWyHalf][kWyHalf];
     float carry[kWyHalf][kWyRows];
+#if defined(__MUSA_BUILD__)
+    uint8_t imma_b[kWyRows][kHeadDim];   // 64 x 128 = 8192 B (exact overlap with WyTile!)
+    uint8_t imma_kt[kHeadDim][kWyRows];  // 128 x 64 = 8192 B (exact overlap with WyTile!)
+#endif
 };
+
+#if defined(__MUSA_BUILD__)
+static_assert(sizeof(WyTile) == 8192, "WyTile must remain <= 8 KiB on MUSA");
+
+struct MusaWyImmaSmem {
+    uint8_t a_u8[kWyValues][kHeadDim]; // 16 x 128 = 2048 B
+    float a_sc[kWyValues];             // 64 B
+    uint32_t a_sum[kWyValues];         // 64 B
+    float b_sc[kHeadDim];              // 512 B
+    uint32_t b_sum[kHeadDim];          // 512 B
+};
+static_assert(sizeof(WyTile) + kWyValues * kHeadDim * sizeof(float) +
+              kWyValues * kWyRows * sizeof(float) + sizeof(MusaWyImmaSmem) + 128 <= 24576,
+              "Wave D MUSA leap_wy_state SMEM must stay <= 24 KiB!");
+#endif
 
 // The same wave owns its four value rows in both half-chunks, so the
 // inter-half dependency is also a wave shuffle, not an LDS round-trip.
@@ -3059,6 +3080,9 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
     __shared__ float state[V][D], delta[V][C];
 #if defined(__MUSA_BUILD__)
     __shared__ float s_bcast[2][Waves][VperW];
+    __shared__ MusaWyImmaSmem imma_sm;
+    static_assert(V == 16 && C == 64 && D == 128 && kWyThreads == 512 && VperW == 1,
+                  "Wave D MUSA IMMA leap_wy_state expects V=16, C=64, D=128, threads=512");
 #endif
     const int tid = threadIdx.x, lane = tid % H, wave = tid / H;
     const int h = blockIdx.x, first_j = blockIdx.y * V, hk = h % keys;
@@ -3071,6 +3095,149 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
         const bool second = count > H;
         const auto& w = coeff[(first / C) * heads + h];
         float d[2][VperW]{}, o[2][VperW]{};
+#if defined(__MUSA_BUILD__)
+        // Wave D: <=24 KiB SMEM UINT8 IMMA projection (state[16x128] @ K^T and @ Q^T)
+        {
+            const int hw_wave = tid >> 7; // 0..3 (4 hardware 128-lane waves)
+            const int hw_lane = tid & 127;
+            const int a_r16 = (hw_lane >> 2) & 15;
+            const int a_k4 = hw_lane & 3;
+            const int b_c8 = (hw_lane >> 2) & 7;
+            const int b_k4 = hw_lane & 3;
+            const int out_j = hw_lane >> 3;
+            const int out_c8 = hw_lane & 7;
+
+            // 1. Quantize state[16][128] once -> imma_sm.a_u8[16][128] (512 threads = 16 rows x 32 thr/row)
+            {
+                const int r = tid >> 5;
+                const int l32 = tid & 31;
+                float rv[4];
+                float amax = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float v = state[r][(l32 * 4 + i) ^ r];
+                    rv[i] = v;
+                    amax = fmaxf(amax, fabsf(v));
+                }
+                tile.carry[r][l32] = amax;
+                __syncthreads();
+
+                float ramax = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 32; ++i) ramax = fmaxf(ramax, tile.carry[r][i]);
+                const float sc = (ramax > 0.0f) ? (ramax * (1.0f / 127.0f)) : 0.0f;
+                const float inv = (sc > 0.0f) ? (127.0f / ramax) : 0.0f;
+                uint32_t lsum = 0u;
+                if (sc > 0.0f) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int q = __float2int_rn(rv[i] * inv);
+                        q = max(-127, min(127, q));
+                        const uint8_t u = uint8_t(q + 128);
+                        imma_sm.a_u8[r][l32 * 4 + i] = u;
+                        lsum += uint32_t(u);
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) imma_sm.a_u8[r][l32 * 4 + i] = 128u;
+                    lsum = 4u * 128u;
+                }
+                tile.carry[16 + r][l32] = float(lsum);
+                __syncthreads();
+                if (l32 == 0) {
+                    uint32_t tot = 0u;
+#pragma unroll
+                    for (int i = 0; i < 32; ++i) tot += uint32_t(tile.carry[16 + r][i]);
+                    imma_sm.a_sc[r] = sc;
+                    imma_sm.a_sum[r] = tot;
+                }
+                __syncthreads();
+            }
+
+            // 2. pass 0: state @ K^T -> d; pass 1: state @ Q^T -> o
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int t = tid >> 3; // 0..63
+                const int l8 = tid & 7; // 0..7 (16 elems/thr)
+                float rv[16];
+                float amax = 0.0f;
+                if (t < count) {
+                    const float* src = qkv + std::size_t(first + t) * width +
+                                       ((pass == 0 ? keys : 0) + hk) * D + l8 * 16;
+#pragma unroll
+                    for (int v4 = 0; v4 < 4; ++v4) {
+                        const float4 f4 = *reinterpret_cast<const float4*>(src + v4 * 4);
+                        rv[v4 * 4 + 0] = f4.x; rv[v4 * 4 + 1] = f4.y;
+                        rv[v4 * 4 + 2] = f4.z; rv[v4 * 4 + 3] = f4.w;
+                        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f4.x), fabsf(f4.y)), fmaxf(fabsf(f4.z), fabsf(f4.w))));
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) rv[i] = 0.0f;
+                }
+                delta[t >> 2][(t & 3) * 8 + l8] = amax;
+                __syncthreads();
+
+                float ramax = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) ramax = fmaxf(ramax, delta[t >> 2][(t & 3) * 8 + i]);
+                const float sc = (ramax > 0.0f) ? (ramax * (1.0f / 127.0f)) : 0.0f;
+                const float inv = (sc > 0.0f) ? (127.0f / ramax) : 0.0f;
+                uint32_t lsum = 0u;
+                if (sc > 0.0f) {
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        int q = __float2int_rn(rv[i] * inv);
+                        q = max(-127, min(127, q));
+                        const uint8_t u = uint8_t(q + 128);
+                        tile.imma_b[t][l8 * 16 + i] = u;
+                        lsum += uint32_t(u);
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) tile.imma_b[t][l8 * 16 + i] = 128u;
+                    lsum = 16u * 128u;
+                }
+                delta[t >> 2][32 + (t & 3) * 8 + l8] = float(lsum);
+                __syncthreads();
+                if (l8 == 0) {
+                    uint32_t tot = 0u;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) tot += uint32_t(delta[t >> 2][32 + (t & 3) * 8 + i]);
+                    imma_sm.b_sc[t] = sc;
+                    imma_sm.b_sum[t] = tot;
+                }
+                __syncthreads();
+
+                int32_t acc0 = 0, acc1 = 0;
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    int32_t av = *reinterpret_cast<const int32_t*>(&imma_sm.a_u8[a_r16][ks * 16 + a_k4 * 4]);
+                    int32_t bv0 = *reinterpret_cast<const int32_t*>(&tile.imma_b[hw_wave * 16 + 0 + b_c8][ks * 16 + b_k4 * 4]);
+                    int32_t bv1 = *reinterpret_cast<const int32_t*>(&tile.imma_b[hw_wave * 16 + 8 + b_c8][ks * 16 + b_k4 * 4]);
+                    __musa_imma_m16n8k16_mma(&acc0, &av, &bv0, &acc0, 0, 0, 0, false, 0, 1);
+                    __musa_imma_m16n8k16_mma(&acc1, &av, &bv1, &acc1, 0, 0, 0, false, 0, 1);
+                }
+                const int t0 = hw_wave * 16 + out_c8;
+                const int t1 = t0 + 8;
+                constexpr uint32_t kBiasD = uint32_t(D) * 16384u;
+                const int32_t sd0 = int32_t(uint32_t(acc0) - ((imma_sm.a_sum[out_j] + imma_sm.b_sum[t0]) << 7) + kBiasD);
+                const int32_t sd1 = int32_t(uint32_t(acc1) - ((imma_sm.a_sum[out_j] + imma_sm.b_sum[t1]) << 7) + kBiasD);
+                delta[out_j][t0] = float(sd0) * (imma_sm.a_sc[out_j] * imma_sm.b_sc[t0]);
+                delta[out_j][t1] = float(sd1) * (imma_sm.a_sc[out_j] * imma_sm.b_sc[t1]);
+                __syncthreads();
+
+                if (pass == 0) {
+                    d[0][0] = delta[wave][lane];
+                    d[1][0] = second ? delta[wave][H + lane] : 0.0f;
+                } else {
+                    o[0][0] = delta[wave][lane];
+                    o[1][0] = second ? delta[wave][H + lane] : 0.0f;
+                }
+                __syncthreads();
+            }
+        }
+#else
         for (int start = 0; start < D; start += P) {
             for (int i = tid; i < (second ? C : H) * P; i += kWyThreads) {
                 const int t = i / P, x = i % P;
@@ -3104,6 +3271,7 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
             }
             __syncthreads();
         }
+#endif
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
             const int r = half * H + lane;
@@ -3201,40 +3369,128 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
         // S_out = prefix(last) * S_in + K^T (D(last,t) * d).
         const float past = w.prefix[count - 1];
 #if defined(__MUSA_BUILD__)
-        constexpr int elems_per_t = (V * C) / kWyThreads;
-        static_assert((V * C) % kWyThreads == 0, "MUSA carry requires (V * C) divisible by kWyThreads");
-        for (int start = 0; start < D; start += C) {
-            float f[elems_per_t];
+        // Wave D: <=24 KiB SMEM UINT8 IMMA state update: state[16x128] = past * state + delta[16x64] @ K[64x128]
+        {
+            // 1. Quantize delta[16][64] -> imma_sm.a_u8[16][64] (512 threads = 16 rows x 32 thr/row, 2 elems/thr)
+            {
+                const int r = tid >> 5;
+                const int l32 = tid & 31;
+                const int c0 = l32 * 2;
+                const int c1 = c0 + 1;
+                const float v0 = (c0 < count) ? delta[r][c0 ^ r] : 0.0f;
+                const float v1 = (c1 < count) ? delta[r][c1 ^ r] : 0.0f;
+                tile.carry[r][l32] = fmaxf(fabsf(v0), fabsf(v1));
+                __syncthreads();
+
+                float ramax = 0.0f;
 #pragma unroll
-            for (int e = 0; e < elems_per_t; ++e) {
-                const int idx = tid + e * kWyThreads;
-                const int j = idx / C, x = idx % C;
-                f[e] = past * state[j][(start + x) ^ j];
-            }
-            for (int half = 0; half * H < count; ++half) {
-                const int limit = min(count - half * H, H);
-                for (int i = tid; i < limit * C; i += kWyThreads) {
-                    const int t = i / C, x = i % C;
-                    tile.carry[t][x] = qkv[std::size_t(first + half * H + t) * width + (keys + hk) * D + start + x];
+                for (int i = 0; i < 32; ++i) ramax = fmaxf(ramax, tile.carry[r][i]);
+                const float sc = (ramax > 0.0f) ? (ramax * (1.0f / 127.0f)) : 0.0f;
+                const float inv = (sc > 0.0f) ? (127.0f / ramax) : 0.0f;
+                uint8_t u0 = 128u, u1 = 128u;
+                if (sc > 0.0f) {
+                    int q0 = __float2int_rn(v0 * inv);
+                    int q1 = __float2int_rn(v1 * inv);
+                    q0 = max(-127, min(127, q0));
+                    q1 = max(-127, min(127, q1));
+                    u0 = uint8_t(q0 + 128);
+                    u1 = uint8_t(q1 + 128);
+                }
+                imma_sm.a_u8[r][c0] = u0;
+                imma_sm.a_u8[r][c1] = u1;
+                tile.carry[16 + r][l32] = float(uint32_t(u0) + uint32_t(u1));
+                __syncthreads();
+                if (l32 == 0) {
+                    uint32_t tot = 0u;
+#pragma unroll
+                    for (int i = 0; i < 32; ++i) tot += uint32_t(tile.carry[16 + r][i]);
+                    imma_sm.a_sc[r] = sc;
+                    imma_sm.a_sum[r] = tot;
                 }
                 __syncthreads();
-#pragma unroll 4
-                for (int t = 0; t < limit; ++t) {
-                    const int r = half * H + t;
+            }
+
+            // 2. Coalesced load & transpose-quantize K[64][128] -> tile.imma_kt[128][64]
+            //    (512 threads = 4 time-groups x 128 contiguous D-cols; reuses freed delta[16][64] as 4 KiB scratch!)
+            {
+                const int t_grp = tid >> 7;  // 0..3
+                const int d_col = tid & 127; // 0..127 (128-wide coalesced global loads!)
+                float rv[16];
+                float amax = 0.0f;
+                const std::size_t k_col_off = std::size_t(keys + hk) * D + d_col;
 #pragma unroll
-                    for (int e = 0; e < elems_per_t; ++e) {
-                        const int idx = tid + e * kWyThreads;
-                        const int j = idx / C, x = idx % C;
-                        f[e] = fmaf(delta[j][r ^ j], tile.carry[t][x], f[e]);
+                for (int i = 0; i < 16; ++i) {
+                    const int t = t_grp * 16 + i;
+                    const float v = (t < count) ? qkv[std::size_t(first + t) * width + k_col_off] : 0.0f;
+                    rv[i] = v;
+                    amax = fmaxf(amax, fabsf(v));
+                }
+                float* d_flat = &delta[0][0];
+                d_flat[t_grp * 128 + d_col] = amax;
+                __syncthreads();
+
+                float camax = fmaxf(fmaxf(d_flat[0 * 128 + d_col], d_flat[1 * 128 + d_col]),
+                                    fmaxf(d_flat[2 * 128 + d_col], d_flat[3 * 128 + d_col]));
+                const float sc = (camax > 0.0f) ? (camax * (1.0f / 127.0f)) : 0.0f;
+                const float inv = (sc > 0.0f) ? (127.0f / camax) : 0.0f;
+                uint32_t lsum = 0u;
+                if (sc > 0.0f) {
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        int q = __float2int_rn(rv[i] * inv);
+                        q = max(-127, min(127, q));
+                        const uint8_t u = uint8_t(q + 128);
+                        tile.imma_kt[d_col][t_grp * 16 + i] = u;
+                        lsum += uint32_t(u);
                     }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) tile.imma_kt[d_col][t_grp * 16 + i] = 128u;
+                    lsum = 16u * 128u;
+                }
+                d_flat[512 + t_grp * 128 + d_col] = float(lsum);
+                __syncthreads();
+                if (t_grp == 0) {
+                    const uint32_t tot = uint32_t(d_flat[512 + 0 * 128 + d_col]) +
+                                         uint32_t(d_flat[512 + 1 * 128 + d_col]) +
+                                         uint32_t(d_flat[512 + 2 * 128 + d_col]) +
+                                         uint32_t(d_flat[512 + 3 * 128 + d_col]);
+                    imma_sm.b_sc[d_col] = sc;
+                    imma_sm.b_sum[d_col] = tot;
                 }
                 __syncthreads();
             }
+
+            // 3. 4-wave IMMA update: 16x64 @ 128x64^T -> 16x128 (4 int32 accs/wave, 16 IMMA ops/wave!)
+            const int hw_wave = tid >> 7;
+            const int hw_lane = tid & 127;
+            const int a_r16 = (hw_lane >> 2) & 15;
+            const int a_k4 = hw_lane & 3;
+            const int b_c8 = (hw_lane >> 2) & 7;
+            const int b_k4 = hw_lane & 3;
+            const int out_j = hw_lane >> 3;
+            const int out_c8 = hw_lane & 7;
+
+            int32_t acc[4] = {0, 0, 0, 0};
 #pragma unroll
-            for (int e = 0; e < elems_per_t; ++e) {
-                const int idx = tid + e * kWyThreads;
-                const int j = idx / C, x = idx % C;
-                state[j][(start + x) ^ j] = f[e];
+            for (int ks = 0; ks < 4; ++ks) {
+                int32_t av = *reinterpret_cast<const int32_t*>(&imma_sm.a_u8[a_r16][ks * 16 + a_k4 * 4]);
+#pragma unroll
+                for (int nb = 0; nb < 4; ++nb) {
+                    int32_t bv = *reinterpret_cast<const int32_t*>(
+                        &tile.imma_kt[hw_wave * 32 + nb * 8 + b_c8][ks * 16 + b_k4 * 4]);
+                    __musa_imma_m16n8k16_mma(&acc[nb], &av, &bv, &acc[nb], 0, 0, 0, false, 0, 1);
+                }
+            }
+            constexpr uint32_t kBiasC = uint32_t(C) * 16384u;
+            const float a_sc_j = imma_sm.a_sc[out_j];
+            const uint32_t a_sum_j = imma_sm.a_sum[out_j];
+#pragma unroll
+            for (int nb = 0; nb < 4; ++nb) {
+                const int d_col = hw_wave * 32 + nb * 8 + out_c8;
+                const int32_t sd = int32_t(uint32_t(acc[nb]) - ((a_sum_j + imma_sm.b_sum[d_col]) << 7) + kBiasC);
+                const float upd = float(sd) * (a_sc_j * imma_sm.b_sc[d_col]);
+                state[out_j][d_col ^ out_j] = fmaf(past, state[out_j][d_col ^ out_j], upd);
             }
             __syncthreads();
         }

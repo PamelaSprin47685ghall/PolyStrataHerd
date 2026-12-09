@@ -136,6 +136,26 @@ struct PrefillSlot {
     void* ptr = nullptr;
     std::size_t bytes = 0;
     std::uint64_t gen = 0;
+    int device = -1;
+};
+struct DeviceGuard {
+    int prev = -1;
+    bool switched = false;
+    explicit DeviceGuard(int target) noexcept {
+        if (target < 0) return;
+        if (cudaGetDevice(&prev) == cudaSuccess && prev != target) {
+            if (cudaSetDevice(target) == cudaSuccess) switched = true;
+            else (void)cudaGetLastError();
+        }
+    }
+    ~DeviceGuard() noexcept {
+        if (switched) {
+            (void)cudaSetDevice(prev);
+            (void)cudaGetLastError();
+        }
+    }
+    DeviceGuard(const DeviceGuard&) = delete;
+    DeviceGuard& operator=(const DeviceGuard&) = delete;
 };
 struct PrefillSlotLock {
     std::atomic<bool> flag{false};
@@ -171,16 +191,20 @@ PrefillSlot acquire_q4_prefill_slot(const Qwen4* e) {
     }
     PrefillSlot found{};
     void* stale_ptr = nullptr;
+    int stale_dev = -1;
     {
         PrefillSlotGuard guard(g_q4_pf_lock);
         auto& slots = q4_pf_slots();
         for (auto& s : slots) {
             if (s.engine == e) {
                 if (s.bytes < need) {
+                    DeviceGuard dev_guard(e->device_);
                     void* next_ptr = herd::leapquant::leap_gdn_alloc_prefill_workspace(e->v_heads_);
                     stale_ptr = s.ptr;
+                    stale_dev = s.device;
                     s.ptr = next_ptr;
                     s.bytes = need;
+                    s.device = e->device_;
                     g_q4_pf_gen.fetch_add(1, std::memory_order_acq_rel);
                 }
                 found = s;
@@ -188,13 +212,15 @@ PrefillSlot acquire_q4_prefill_slot(const Qwen4* e) {
             }
         }
         if (!found.ptr) {
+            DeviceGuard dev_guard(e->device_);
             void* p = herd::leapquant::leap_gdn_alloc_prefill_workspace(e->v_heads_);
-            found = {e, p, need, 0};
+            found = {e, p, need, 0, e->device_};
             slots.push_back(found);
         }
         found.gen = g_q4_pf_gen.load(std::memory_order_acquire);
     }
     if (stale_ptr) {
+        DeviceGuard dev_guard(stale_dev);
         if (e->st_) herd::leapquant::leap_gdn_stream_sync(e->st_);
         herd::leapquant::leap_gdn_free_prefill_workspace(stale_ptr);
     }
@@ -208,12 +234,14 @@ void q4_dtor(Qwen4* e) {
     dtor_orig(e);
     if (g_q4_pf_tls.engine == e) g_q4_pf_tls = {};
     void* to_free = nullptr;
+    int to_free_dev = -1;
     {
         PrefillSlotGuard guard(g_q4_pf_lock);
         auto& slots = q4_pf_slots();
         for (std::size_t i = 0; i < slots.size(); ++i) {
             if (slots[i].engine == e) {
                 to_free = slots[i].ptr;
+                to_free_dev = slots[i].device;
                 slots[i] = slots.back();
                 slots.pop_back();
                 g_q4_pf_gen.fetch_add(1, std::memory_order_acq_rel);
@@ -221,7 +249,10 @@ void q4_dtor(Qwen4* e) {
             }
         }
     }
-    if (to_free) herd::leapquant::leap_gdn_free_prefill_workspace(to_free);
+    if (to_free) {
+        DeviceGuard dev_guard(to_free_dev);
+        herd::leapquant::leap_gdn_free_prefill_workspace(to_free);
+    }
 }
 
 void prepare_ple_q4(Qwen4* e, const std::int32_t* tokens, int n, bool async_stream, bool direct_metal) {

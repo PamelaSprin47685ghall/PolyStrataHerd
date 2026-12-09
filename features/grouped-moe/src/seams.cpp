@@ -2,6 +2,27 @@
 #include "decode.hpp"
 #include "hook_pad.hpp"
 #include "prefill.hpp"
+#if defined(__MUSA_BUILD__)
+#include "gguf_types.hpp"
+#include "imma_repack.hpp"
+#include "imma_u4_experts.hpp"
+#include "musa_sym_pp.hpp"
+#include "musa_tp2.hpp"
+#include "runtime.hpp"
+#include <cuda_runtime.h>
+#include <strata/artifact/gguf_reader.hpp>
+#include <strata/quant/dequant.hpp>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <functional>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+#endif
 
 #include <herd/patch.hpp>
 #include "qwen35.hpp"
@@ -56,6 +77,10 @@ bool (*original_q4_moe_sum_later)(const Qwen4*, int);
 void (*original_gemm_f32)(void*, const float*, const float*, float*, int, int, int, int);
 decltype(&gemv_f32) original_musa_gemv_f32;
 decltype(&gemv_pair) original_musa_gemv_pair;
+Dev (*original_upload_as)(Engine*, const strata::TensorInfo*, const std::string&, int64_t, int64_t,
+                          Engine::Want, float (*)(float));
+void (*original_fill_expert_cache)(Engine*);
+bool (*original_moe_host)(Engine*, Layer&, int, int, const std::function<void()>*);
 #endif
 bool (*original_route_card)(Qwen35*, int, int, int32_t*, float*);
 bool (*original_q4_route_card)(Qwen4*, int, int, int32_t*, float*);
@@ -149,7 +174,190 @@ Family prompt_family(void* stream) {
     return Family::none;
 }
 
+#if defined(__MUSA_BUILD__)
+void ensure_musa_d_slots(Engine* e) {
+    if (!e || !e->d_slots_ || e->recording_) return;
+    const size_t want = size_t(e->n_layer_) * size_t(e->n_expert_);
+    if (e->h_slots_.size() == want) return;
+    e->h_slots_.assign(want, nullptr);
+    const int hi = std::min(e->hi_, e->n_layer_);
+    for (int il = std::max(0, e->lo_); il < hi; ++il) {
+        if (!e->layers_[size_t(il)].moe) continue;
+        std::copy(e->layers_[size_t(il)].slot.begin(), e->layers_[size_t(il)].slot.end(),
+                  e->h_slots_.begin() + ptrdiff_t(il) * e->n_expert_);
+    }
+    if (const auto err = cudaMemcpy(e->d_slots_, e->h_slots_.data(), want * sizeof(void*),
+                                    cudaMemcpyHostToDevice);
+        err != cudaSuccess) {
+        e->h_slots_.clear();
+        throw std::runtime_error(std::string("ensure_musa_d_slots: cudaMemcpy failed: ") +
+                                 cudaGetErrorString(err));
+    }
+}
+#endif
+
+#if defined(__MUSA_BUILD__)
+// Wave C: Cover mid-size prompt chunks (e.g. warmup n=16, where card_rows() < n*n_used and n < kStageRows)
+// that bypass both moe_card() and moe_rows() and enter Engine::moe(). Without this seam, native IQ2_S/IQ3_XXS
+// kernels would misread U4 Contig64 bytes inside L.slot[e].
+bool musa_moe_host(Engine* e, Layer& layer, int index, int rows, const std::function<void()>* first) {
+    if (e && rows >= 1 && e->all_cached() && !e->opt_.dump && e->rl_ && e->xn_ && e->h_ && e->d_ && e->fo_) {
+        int sym_owner = -1;
+        if (const auto* syme = gm::sym_ep2_lookup(e, index, &sym_owner)) {
+            if (first && *first) (*first)();
+            size_t ds_bytes = 0;
+            void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+            const int k_half = std::max(1, e->n_used_ / 2);
+            const int max_chunk = std::max(1, std::min(8, e->card_rows() / k_half));
+            if (ds && ds_bytes >= (size_t(1) << 20)) {
+                constexpr size_t kHalf = size_t(512) << 10;
+                uint8_t* x_sc = static_cast<uint8_t*>(ds);
+                uint8_t* h_sc = x_sc + kHalf;
+                bool ok = true;
+                for (int at = 0; at < rows; at += max_chunk) {
+                    const int m = std::min(max_chunk, rows - at);
+                    if (!gm::sym_ep2_moe_decode(
+                            *syme, sym_owner, index, e->rl_ + size_t(at) * size_t(e->n_expert_),
+                            e->xn_ + size_t(at) * size_t(e->n_embd_), e->h_, e->d_,
+                            e->fo_ + size_t(at) * size_t(e->n_embd_),
+                            x_sc, kHalf, h_sc, ds_bytes - kHalf,
+                            m, e->n_used_, e->clamp_exp_[size_t(index)], e->st_)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    e->stats_.gpu_experts += int64_t(rows) * int64_t(e->n_used_);
+                    return false;
+                }
+            }
+        }
+        if (const auto* tp2e = gm::tp2_lookup_experts(e, index)) {
+            if (first && *first) (*first)();
+            size_t ds_bytes = 0;
+            void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+            const int k_half = std::max(1, e->n_used_ / 2);
+            const int max_chunk = std::max(1, std::min(8, e->card_rows() / k_half));
+            if (ds && ds_bytes >= (size_t(1) << 20)) {
+                constexpr size_t kHalf = size_t(512) << 10;
+                uint8_t* x_sc = static_cast<uint8_t*>(ds);
+                uint8_t* h_sc = x_sc + kHalf;
+                bool ok = true;
+                for (int at = 0; at < rows; at += max_chunk) {
+                    const int m = std::min(max_chunk, rows - at);
+                    if (!gm::tp2_moe_decode_balanced(
+                            *tp2e, index, e->rl_ + size_t(at) * size_t(e->n_expert_),
+                            e->xn_ + size_t(at) * size_t(e->n_embd_), e->h_, e->d_,
+                            e->fo_ + size_t(at) * size_t(e->n_embd_),
+                            x_sc, kHalf, h_sc, ds_bytes - kHalf,
+                            m, e->n_used_, e->clamp_exp_[size_t(index)], e->st_)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    e->stats_.gpu_experts += int64_t(rows) * int64_t(e->n_used_);
+                    return false;
+                }
+            }
+        }
+    }
+    if (e && rows >= 1 && e->all_cached() && !e->opt_.dump &&
+        e->d_slots_ && e->d_ids_ && e->d_wts_ && e->xn_ && e->h_ && e->d_ && e->fo_) {
+        if (const auto* u4e = gm::imma_lookup_u4_experts(e, index)) {
+            if (first && *first) (*first)();
+            ensure_musa_d_slots(e);
+            size_t ds_bytes = 0;
+            void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+            const int max_chunk = std::max(1, std::min(8, e->card_rows() / std::max(1, e->n_used_)));
+            if (ds && ds_bytes >= (size_t(1) << 20) && e->route_card(index, rows, e->d_ids_, e->d_wts_)) {
+                constexpr size_t kHalf = size_t(512) << 10;
+                uint8_t* x_sc = static_cast<uint8_t*>(ds);
+                uint8_t* h_sc = x_sc + kHalf;
+                const void* const* layer_slots = e->d_slots_ + size_t(index) * size_t(e->n_expert_);
+                bool ok = true;
+                for (int at = 0; at < rows; at += max_chunk) {
+                    const int m = std::min(max_chunk, rows - at);
+                    const int32_t* ids_chunk = e->d_ids_ + size_t(at) * size_t(e->n_used_);
+                    const float* wts_chunk = e->d_wts_ + size_t(at) * size_t(e->n_used_);
+                    const float* xn_chunk = e->xn_ + size_t(at) * size_t(e->n_embd_);
+                    float* fo_chunk = e->fo_ + size_t(at) * size_t(e->n_embd_);
+                    if (!gm::imma_u4_moe_decode(*u4e, layer_slots, ids_chunk, xn_chunk, e->h_, e->d_,
+                                                x_sc, kHalf, h_sc, ds_bytes - kHalf,
+                                                m, e->n_used_, e->clamp_exp_[size_t(index)], e->st_)) {
+                        ok = false;
+                        break;
+                    }
+                    moe_sum(e->d_, wts_chunk, fo_chunk, e->n_embd_, e->n_used_, m, e->st_);
+                }
+                if (ok) {
+                    e->stats_.gpu_experts += int64_t(rows) * int64_t(e->n_used_);
+                    return false;
+                }
+            }
+        }
+    }
+    return original_moe_host(e, layer, index, rows, first);
+}
+#endif
+
 void moe_rows(Engine* e, Layer& layer, int index, int rows) {
+#if defined(__MUSA_BUILD__)
+    if (e && rows >= 1 && e->all_cached() && !e->prompt_lent_ && !e->work_lent_ && !e->opt_.dump &&
+        e->rl_ && e->mq_ && e->mq2_ && e->tab_ && e->hx_ && e->dx_) {
+        int sym_owner = -1;
+        if (const auto* syme = gm::sym_ep2_lookup(e, index, &sym_owner)) {
+            e->router_scores(layer, rows);
+            e->moe_shared(layer, index, rows);
+            const size_t cap = size_t(e->rows_) * size_t(e->n_used_);
+            const size_t mq_bytes = Mmq::q8_bytes(int64_t(cap), e->n_embd_);
+            const size_t mq2_bytes = Mmq::q8_bytes(int64_t(cap), e->n_ff_exp_);
+            const size_t tab_ints = 2u * cap + size_t(e->n_expert_) + 1u;
+            if (gm::sym_ep2_moe_prefill(*syme, sym_owner, index, e->rl_, e->xn_, e->hx_, e->dx_, e->fo_,
+                                        e->mq_, mq_bytes, e->mq2_, mq2_bytes,
+                                        e->tab_, tab_ints, rows, e->n_used_,
+                                        e->clamp_exp_[size_t(index)], e->st_)) {
+                return;
+            }
+        }
+        if (const auto* tp2e = gm::tp2_lookup_experts(e, index)) {
+            e->router_scores(layer, rows);
+            e->moe_shared(layer, index, rows);
+            const size_t cap = size_t(e->rows_) * size_t(e->n_used_);
+            const size_t mq_bytes = Mmq::q8_bytes(int64_t(cap), e->n_embd_);
+            const size_t mq2_bytes = Mmq::q8_bytes(int64_t(cap), e->n_ff_exp_);
+            const size_t tab_ints = 2u * cap + size_t(e->n_expert_) + 1u;
+            if (gm::tp2_moe_prefill_balanced(*tp2e, index, e->rl_, e->xn_, e->hx_, e->dx_, e->fo_,
+                                             e->mq_, mq_bytes, e->mq2_, mq2_bytes,
+                                             e->tab_, tab_ints, rows, e->n_used_,
+                                             e->clamp_exp_[size_t(index)], e->st_)) {
+                return;
+            }
+        }
+    }
+    if (e && rows >= 1 && e->all_cached() && !e->prompt_lent_ && !e->work_lent_ && !e->opt_.dump &&
+        e->d_slots_ && e->mq_ && e->mq2_ && e->tab_ && e->hx_ && e->dx_) {
+        if (const auto* u4e = gm::imma_lookup_u4_experts(e, index)) {
+            ensure_musa_d_slots(e);
+            e->router_scores(layer, rows);
+            if (e->route_card(index, rows, e->d_ids_, e->d_wts_)) {
+                e->moe_shared(layer, index, rows);
+                const size_t cap = size_t(e->rows_) * size_t(e->n_used_);
+                const size_t mq_bytes = Mmq::q8_bytes(int64_t(cap), e->n_embd_);
+                const size_t mq2_bytes = Mmq::q8_bytes(int64_t(cap), e->n_ff_exp_);
+                const size_t tab_ints = 2u * cap + size_t(e->n_expert_) + 1u;
+                const void* const* layer_slots = e->d_slots_ + size_t(index) * size_t(e->n_expert_);
+                if (gm::imma_u4_moe_prefill(*u4e, layer_slots, e->d_ids_, e->xn_, e->hx_, e->dx_,
+                                            e->mq_, mq_bytes, e->mq2_, mq2_bytes,
+                                            e->tab_, tab_ints, rows, e->n_used_,
+                                            e->clamp_exp_[size_t(index)], e->st_)) {
+                    moe_sum(e->dx_, e->d_wts_, e->fo_, e->n_embd_, e->n_used_, rows, e->st_);
+                    return;
+                }
+            }
+        }
+    }
+#endif
     const auto model = family(e);
     if (model == Family::none || model == Family::lfm) return original_moe_rows(e, layer, index, rows);
     const PromptScope scope(e->st_, model);
@@ -189,6 +397,1052 @@ void musa_gemv_pair_seam(int type, const void* w1, const void* w2, const float* 
                          int rows, void* stream) {
     if (!gm::musa_gemv_pair(type, w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, stream))
         original_musa_gemv_pair(type, w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows, stream);
+}
+
+// Per-Engine Pass 0 / Pass 1 tracker for carving 1 MiB resident Decode-X scratch inside e->dense_
+// (zero cudaMalloc, 100% MUSA-Graph safe, multi-GPU isolated).
+struct ImmaScratchReserve {
+    std::atomic<bool> lock{false};
+    struct Slot {
+        const Engine* e;
+        bool p0_reserved;
+        const uint8_t* p1_dense;
+    };
+    Slot slots[16]{};
+    int count = 0;
+
+    void acq() noexcept {
+        while (lock.exchange(true, std::memory_order_acquire)) {
+            while (lock.load(std::memory_order_relaxed)) {}
+        }
+    }
+    void rel() noexcept { lock.store(false, std::memory_order_release); }
+
+    bool claim_p0(const Engine* e) noexcept {
+        acq();
+        for (int i = 0; i < count; ++i) {
+            if (slots[i].e == e) {
+                if (slots[i].p0_reserved) { rel(); return false; }
+                slots[i].p0_reserved = true;
+                rel();
+                return true;
+            }
+        }
+        if (count < 16) slots[count++] = {e, true, nullptr};
+        rel();
+        return true;
+    }
+
+    bool claim_p1(const Engine* e, const uint8_t* dense) noexcept {
+        acq();
+        for (int i = 0; i < count; ++i) {
+            if (slots[i].e == e) {
+                if (slots[i].p1_dense == dense) { rel(); return false; }
+                slots[i].p1_dense = dense;
+                slots[i].p0_reserved = false; // ready for any future reload
+                rel();
+                return true;
+            }
+        }
+        if (count < 16) slots[count++] = {e, false, dense};
+        rel();
+        return true;
+    }
+
+    void reset_p0(const Engine* e) noexcept {
+        acq();
+        for (int i = 0; i < count; ++i) {
+            if (slots[i].e == e) { slots[i].p0_reserved = false; break; }
+        }
+        rel();
+    }
+};
+
+ImmaScratchReserve& imma_scratch_reserve() noexcept {
+    static ImmaScratchReserve tr;
+    return tr;
+}
+
+// Offline in-place UINT8 IMMA weight replacement at Engine::upload_as (zero duplicate weights!).
+// Pass 0 (!e->dense_): reserves 1 MiB resident Decode-X scratch once per Engine + advances e->dense_at_
+//   by exact repacked Contig64 IMMA layout size without reserving bytes for the original packed GGUF tensor.
+// Pass 1 (e->dense_ != nullptr): multi-threaded CPU dequantize -> symmetric per-256 UINT8 Contig64 pack ->
+//   single H2D copy directly into e->dense_ + register in lock-free ImmaRegistry.
+Dev musa_upload_as(Engine* e, const strata::TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out,
+                   Engine::Want want, float (*fix)(float)) {
+    static const bool repack_on = [] {
+        const char* v = std::getenv("HERD_MUSA_IMMA_REPACK");
+        return !(v && v[0] == '0');
+    }();
+    static const bool u4_dense_on = [] {
+        const char* v = std::getenv("HERD_MUSA_IMMA_U4_DENSE");
+        return !(v && v[0] == '0');
+    }();
+    static const bool all_u4_on = [] {
+        const char* v = std::getenv("HERD_MUSA_IMMA_ALL_U4");
+        return !(v && v[0] == '0');
+    }();
+    static const bool repack_shexp = [] {
+        const char* v = std::getenv("HERD_MUSA_IMMA_SHEXP");
+        return !(v && v[0] == '0');
+    }();
+    static const bool repack_router = [] {
+        const char* v = std::getenv("HERD_MUSA_IMMA_ROUTER");
+        return !(v && v[0] == '0');
+    }();
+    // HERD_MUSA_IMMA_OUTPUT: "u4" (default, 366 GB/s, saves 107 MiB VRAM), "u8", or "0" (off)
+    static const int output_mode = [] {
+        const char* v = std::getenv("HERD_MUSA_IMMA_OUTPUT");
+        if (!v || !*v || std::strcmp(v, "u4") == 0 || std::strcmp(v, "1") == 0) return 4;
+        if (std::strcmp(v, "u8") == 0) return 8;
+        return 0;
+    }();
+    // HERD_MUSA_IMMA_HC: "u8" (default, preserves exact HC gate quality), "u4", or "0" (off)
+    static const int hc_mode = [] {
+        const char* v = std::getenv("HERD_MUSA_IMMA_HC");
+        if (!v || !*v || std::strcmp(v, "u8") == 0 || std::strcmp(v, "1") == 0) return 8;
+        if (std::strcmp(v, "u4") == 0) return 4;
+        return 0;
+    }();
+    if (e && !e->dense_ && e->dense_at_ == 0) {
+        imma_scratch_reserve().reset_p0(e);
+    }
+    if (e && e->dense_ && e->dense_at_ == 0 && e->dense_bytes_ > 0) {
+        gm::imma_clear_u8_range(e->dense_, e->dense_bytes_);
+        gm::imma_clear_u4_dense_range(e->dense_, e->dense_bytes_);
+        gm::imma_clear_decode_scratch_range(e->dense_, e->dense_bytes_);
+        gm::tp2_clear_dense_range(e->dense_, e->dense_bytes_);
+    }
+    const bool is_output = (name == "output.weight");
+    const bool is_hc = (name.find("hc_") != std::string::npos);
+    const bool is_shexp = (name.find("_shexp") != std::string::npos);
+    const bool is_beta_alpha = (name.find("ssm_beta_alpha") != std::string::npos);
+    const bool is_router = (name.find("ffn_gate_inp") != std::string::npos) && !is_shexp;
+
+    const bool skip_sensitive =
+        (n_out < 64) || // keeps sh_gate_inp (n_out=1) & tiny vectors untouched
+        (t->type == ggml_f32 && !(is_router && repack_router)) ||
+        (is_output && output_mode == 0) ||
+        (is_hc && hc_mode == 0) ||
+        (is_router && !repack_router) ||
+        (is_shexp && !repack_shexp);
+    if (!repack_on || !e || !t || fix || skip_sensitive ||
+        (want != Engine::kAnyMat && want != Engine::kExactBF16) ||
+        !gm::imma_u8_eligible_shape_pad(int(n_in), int(n_out))) {
+        return original_upload_as(e, t, name, n_in, n_out, want, fix);
+    }
+    const uint64_t rest = t->elements() / std::max<uint64_t>(t->shape[0], 1);
+    const bool shape_ok = (int64_t(t->shape[0]) == n_in && int64_t(rest) == n_out);
+    const bool type_ok = (t->type == ggml_f32 || t->type == ggml_bf16 ||
+                          strata::quant::can_dequant(static_cast<strata::quant::Type>(t->type)));
+    if (!shape_ok || !type_ok) {
+        return original_upload_as(e, t, name, n_in, n_out, want, fix);
+    }
+    const size_t src_bytes = e->home(*t).payload(*t);
+    const size_t in_row = src_bytes / size_t(n_out);
+    if (in_row * size_t(n_out) != src_bytes) {
+        return original_upload_as(e, t, name, n_in, n_out, want, fix);
+    }
+
+    const int n_out_pad = gm::imma_pad64(int(n_out));
+    const bool is_large_u4_candidate =
+        (t->type == ggml_q4_K) ||
+        (all_u4_on && (is_shexp ||
+                       name.find("ssm_out") != std::string::npos ||
+                       name.find("attn_output") != std::string::npos ||
+                       name.find("attn_q.weight") != std::string::npos ||
+                       name.find("attn_qkv_gate") != std::string::npos));
+    bool use_u4 = false;
+    if (u4_dense_on && gm::imma_u4_eligible_shape(int(n_in), n_out_pad)) {
+        if (is_output) use_u4 = (output_mode == 4);
+        else if (is_hc) use_u4 = (hc_mode == 4);
+        else if (is_beta_alpha || is_router) use_u4 = false; // tiny (0.12-0.5 MiB): keep U8 for exact decay/routing!
+        else use_u4 = is_large_u4_candidate;
+    }
+    // Wave E (TP=2): Optional Column-Parallel split for large dense projections across GPU0 & GPU1.
+    // Default OFF (HERD_MUSA_TP2_DENSE=1 to opt in): keeping dense projections local on GPU0 preserves
+    // fused q4_lin_mixed/lin_pair kernels, avoids 160x BAR2 P2P syncs/token, cuts MUSA Graph size in half,
+    // and frees +1 GiB on GPU1 so Balanced 40/40 ALL-U4 EP=2 + Tik-Tok runs at peak speed with 0 OOM.
+    static const bool tp2_dense_on = [] {
+        const char* v = std::getenv("HERD_MUSA_TP2_DENSE");
+        return v && v[0] == '1';
+    }();
+    static const size_t tp2_dense_min_bytes = [] {
+        const char* v = std::getenv("HERD_MUSA_TP2_DENSE_MIN_MIB");
+        const int mib = (v && std::atoi(v) >= 1) ? std::atoi(v) : 4;
+        return size_t(mib) << 20;
+    }();
+    const size_t full_repack_bytes = use_u4 ? gm::imma_u4_bytes(int(n_in), n_out_pad)
+                                            : gm::imma_u8_bytes(int(n_in), n_out_pad);
+    const bool use_tp2 = tp2_dense_on && gm::tp2_enabled_by_env() && !e->split_ && e->device_ == 0 &&
+                         (n_out_pad == int(n_out)) &&
+                         (n_out >= 2048) && ((n_out & 127) == 0) && ((n_in & 63) == 0) &&
+                         (n_in <= 4096) && (n_out <= 16384) &&
+                         (full_repack_bytes >= tp2_dense_min_bytes) &&
+                         gm::tp2_init_runtime();
+    const int local_rows = use_tp2 ? int(n_out / 2) : n_out_pad;
+    const size_t out = use_u4 ? gm::imma_u4_bytes(int(n_in), local_rows)
+                              : gm::imma_u8_bytes(int(n_in), local_rows);
+    constexpr size_t kDenseTail = 256u;
+    const size_t slot_advance = ((out + 255u) & ~size_t(255u)) + kDenseTail;
+
+    if (!e->dense_) {
+        if (imma_scratch_reserve().claim_p0(e)) {
+            e->dense_at_ += gm::kImmaDecodeXScratchBytes;
+        }
+        const Dev d{nullptr, t->type, int(n_in), int(n_out)};
+        e->dense_at_ += slot_advance;
+        return d;
+    }
+
+    if (imma_scratch_reserve().claim_p1(e, e->dense_)) {
+        uint8_t* x_sc = e->dense_ + e->dense_at_;
+        e->dense_at_ += gm::kImmaDecodeXScratchBytes;
+        if (e->dense_at_ > e->dense_bytes_) {
+            throw std::logic_error("the dense arena is too small for IMMA decode scratch");
+        }
+        gm::imma_register_decode_scratch(e, x_sc, gm::kImmaDecodeXScratchBytes);
+    }
+
+    uint8_t* dst_dev = e->dense_ + e->dense_at_;
+    const Dev d{dst_dev, t->type, int(n_in), int(n_out)};
+    e->dense_at_ += slot_advance;
+    if (e->dense_at_ > e->dense_bytes_) {
+        throw std::logic_error("the dense arena is too small for IMMA " + t->name);
+    }
+
+    const uint8_t* src = static_cast<const uint8_t*>(e->home(*t).data(*t));
+    const unsigned hw_threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
+    constexpr int kChunkRows = 2048;
+
+    auto pack_slice = [&](int row_offset, int slice_rows, std::vector<uint8_t>& packed_out) {
+        packed_out.resize(out);
+        std::vector<float> f_chunk(size_t(std::min(slice_rows, kChunkRows)) * size_t(n_in));
+        for (int r0 = 0; r0 < slice_rows; r0 += kChunkRows) {
+            const int m = std::min(kChunkRows, slice_rows - r0);
+            const unsigned n_thr = std::min(hw_threads, unsigned((m + 63) / 64));
+            auto worker = [&](unsigned tid) {
+                const int rows_per = (m + int(n_thr) - 1) / int(n_thr);
+                const int a = int(tid) * rows_per;
+                const int b = std::min(m, a + rows_per);
+                if (a >= b) return;
+                for (int row = a; row < b; ++row) {
+                    const int64_t src_row = int64_t(row_offset + r0 + row);
+                    float* row_dst = f_chunk.data() + size_t(row) * size_t(n_in);
+                    if (src_row >= n_out) {
+                        std::memset(row_dst, 0, size_t(n_in) * sizeof(float));
+                        continue;
+                    }
+                    const uint8_t* row_src = src + size_t(src_row) * in_row;
+                    if (t->type == ggml_f32) {
+                        std::memcpy(row_dst, row_src, size_t(n_in) * sizeof(float));
+                    } else if (t->type == ggml_bf16) {
+                        const auto* h = reinterpret_cast<const uint16_t*>(row_src);
+                        for (int64_t j = 0; j < n_in; ++j) {
+                            uint32_t bits = uint32_t(h[j]) << 16;
+                            float val = 0.0f;
+                            std::memcpy(&val, &bits, sizeof(float));
+                            row_dst[j] = val;
+                        }
+                    } else {
+                        if (!strata::quant::dequant_row(static_cast<strata::quant::Type>(t->type), row_src, row_dst, n_in)) {
+                            std::memset(row_dst, 0, size_t(n_in) * sizeof(float));
+                        }
+                    }
+                }
+                if (use_u4) {
+                    gm::imma_pack_u4_rows(f_chunk.data() + size_t(a) * size_t(n_in), packed_out.data(),
+                                          int(n_in), slice_rows, r0 + a, r0 + b);
+                } else {
+                    gm::imma_pack_u8_rows(f_chunk.data() + size_t(a) * size_t(n_in), packed_out.data(),
+                                          int(n_in), slice_rows, r0 + a, r0 + b);
+                }
+            };
+            if (n_thr <= 1) {
+                worker(0);
+            } else {
+                std::vector<std::thread> pool;
+                pool.reserve(n_thr);
+                for (unsigned ti = 0; ti < n_thr; ++ti) pool.emplace_back(worker, ti);
+                for (auto& th : pool) th.join();
+            }
+        }
+    };
+
+    std::vector<uint8_t> packed;
+    pack_slice(0, local_rows, packed);
+    if (const auto err = cudaMemcpy(dst_dev, packed.data(), out, cudaMemcpyHostToDevice); err != cudaSuccess) {
+        throw std::runtime_error("musa_upload_as: cudaMemcpy failed for " + t->name + ": " + cudaGetErrorString(err));
+    }
+
+    if (use_tp2) {
+        std::vector<uint8_t> packed_hi;
+        pack_slice(local_rows, local_rows, packed_hi);
+        const size_t sc_off = use_u4 ? gm::imma_u4_scales_off(int(n_in), local_rows)
+                                     : gm::imma_u8_scales_off(int(n_in), local_rows);
+        const size_t ws_off = use_u4 ? gm::imma_u4_wsums_off(int(n_in), local_rows)
+                                     : gm::imma_u8_wsums_off(int(n_in), local_rows);
+        if (!gm::tp2_upload_dense_peer(dst_dev, packed_hi.data(), out, int(n_in), int(n_out),
+                                       sc_off, ws_off, use_u4, t->type)) {
+            throw std::runtime_error("musa_upload_as: tp2_upload_dense_peer failed for " + t->name);
+        }
+    } else if (use_u4) {
+        gm::ImmaU4DenseMeta meta{};
+        meta.base = dst_dev;
+        meta.n_in = int(n_in);
+        meta.n_out = int(n_out);
+        meta.n_out_padded = n_out_pad;
+        meta.scales_off = gm::imma_u4_scales_off(int(n_in), n_out_pad);
+        meta.wsums_off = gm::imma_u4_wsums_off(int(n_in), n_out_pad);
+        meta.total_bytes = out;
+        meta.orig_type = t->type;
+        gm::imma_register_u4_dense(meta);
+    } else {
+        gm::ImmaU8Meta meta{};
+        meta.base = dst_dev;
+        meta.n_in = int(n_in);
+        meta.n_out = int(n_out);
+        meta.n_out_padded = n_out_pad;
+        meta.scales_off = gm::imma_u8_scales_off(int(n_in), n_out_pad);
+        meta.wsums_off = gm::imma_u8_wsums_off(int(n_in), n_out_pad);
+        meta.total_bytes = out;
+        meta.orig_type = t->type;
+        gm::imma_register_u8(meta);
+    }
+
+    static std::atomic<int> logged{0};
+    if (std::getenv("HERD_SEAM_TRACE") && logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+        std::fprintf(stderr, "[herd-imma] repacked %s [%lld x %lld (pad %d)] type=%u -> %s %zu B\n",
+                     t->name.c_str(), (long long)n_in, (long long)n_out, n_out_pad, t->type, use_u4 ? "U4" : "U8", out);
+    }
+    return d;
+}
+
+// Wave C: Offline in-place routed expert replacement into Engine::exp_ (ZERO duplicate weights!).
+// Packs all routed experts on this GPU directly into U4 Contig64 IMMA layout and freezes the cache
+// so original IQ2_S/IQ3_XXS bytes are never allocated or mixed into Engine::exp_.
+void musa_fill_expert_cache(Engine* e) {
+    static const bool experts_u4_on = [] {
+        const char* v = std::getenv("HERD_MUSA_IMMA_EXPERTS");
+        return !(v && v[0] == '0');
+    }();
+    if (!experts_u4_on || !e || !e->opt_.gpu_experts || e->n_moe_ <= 0 || e->expert_cap_ >= 0 ||
+        e->pool_on_ || e->exp_ || e->gelu_ || (e->situ_beta_ > 0.0f) ||
+        e->n_expert_ < 1 || e->n_expert_ > 256 || int(e->layers_.size()) > 64 ||
+        !gm::imma_u4_eligible_shape(e->n_embd_, e->n_ff_exp_) ||
+        !gm::imma_u4_eligible_shape(e->n_ff_exp_, e->n_embd_)) {
+        original_fill_expert_cache(e);
+        return;
+    }
+
+    const int n_embd = e->n_embd_;
+    const int n_ff = e->n_ff_exp_;
+    const int n_exp = e->n_expert_;
+
+    auto dequant_ok = [](uint32_t tp) {
+        return tp == ggml_f32 || tp == ggml_bf16 ||
+               strata::quant::can_dequant(static_cast<strata::quant::Type>(tp));
+    };
+
+    int moe_layers = 0;
+    uint64_t layer_mask = 0;
+    for (int il = 0; il < int(e->layers_.size()); ++il) {
+        const Layer& L = e->layers_[size_t(il)];
+        if (!L.moe) continue;
+        if (!L.exp_gate || !L.exp_up || !L.exp_down ||
+            !L.h_s_gate.empty() || !L.h_s_up.empty() || !L.h_s_down.empty() ||
+            !dequant_ok(L.gu_type) || !dequant_ok(L.u_type) || !dequant_ok(L.d_type) ||
+            (L.gu_bytes % size_t(n_ff)) != 0 || (L.u_bytes % size_t(n_ff)) != 0 ||
+            (L.d_bytes % size_t(n_embd)) != 0) {
+            original_fill_expert_cache(e);
+            return;
+        }
+        ++moe_layers;
+        layer_mask |= (uint64_t(1) << unsigned(il));
+    }
+    if (moe_layers <= 0 || moe_layers != e->n_moe_) {
+        original_fill_expert_cache(e);
+        return;
+    }
+
+    const size_t gate_bytes = gm::imma_u4_align256(gm::imma_u4_bytes(n_embd, n_ff));
+    const size_t up_bytes = gate_bytes;
+    const size_t down_bytes = gm::imma_u4_align256(gm::imma_u4_bytes(n_ff, n_embd));
+    const size_t u4_slot_bytes = gm::imma_u4_align256(gate_bytes + up_bytes + down_bytes) + 256u;
+    const size_t u4_layer_bytes = size_t(n_exp) * u4_slot_bytes;
+    const bool need_own_scratch = (gm::imma_lookup_decode_scratch(e) == nullptr);
+    const size_t own_scratch_bytes = need_own_scratch ? gm::kImmaDecodeXScratchBytes : size_t(0);
+
+    // Wave E-Sym Plan B (HERD_MUSA_SYM_EP2=1 with --layer-split):
+    // Dense/KV/GDN stay strictly PP-split 20+20 (zero mirror, saves ~2 GiB/card!), while all 40
+    // MoE layers' 256 U4 experts are split 1:1 symmetrically (128 on GPU0 + 128 on GPU1 = 7.8 GiB/card).
+    // Both cards finish with 4.4-4.7 GiB free, 40/40 ALL-U4, and zero single-stream MoE idle!
+    if (e->split_ && gm::sym_ep2_enabled_by_env() && (n_exp % 2 == 0) &&
+        (e->device_ == 0 || e->device_ == 1) && gm::sym_pp_init_runtime(/*with_ep2=*/true) &&
+        gm::sym_ep2_is_ready()) {
+        struct SymEp2Pairing {
+            Engine* e0 = nullptr;
+            std::vector<void*> h_slots0;
+            size_t e0_at = 0;
+            size_t total_per_card = 0;
+            uint64_t mask0 = 0;
+        };
+        static SymEp2Pairing pair_state{};
+
+        const int n_half = n_exp / 2;
+        const int total_layers = e->n_layer_;
+        const size_t total_per_card = size_t(total_layers) * size_t(n_half) * u4_slot_bytes;
+
+        auto dequant_mat = [](uint32_t tp, const uint8_t* src, size_t row_bytes, float* dst, int ni, int no) {
+            for (int r = 0; r < no; ++r) {
+                const uint8_t* rs = src + size_t(r) * row_bytes;
+                float* rd = dst + size_t(r) * size_t(ni);
+                if (tp == ggml_f32) {
+                    std::memcpy(rd, rs, size_t(ni) * sizeof(float));
+                } else if (tp == ggml_bf16) {
+                    const auto* h = reinterpret_cast<const uint16_t*>(rs);
+                    for (int j = 0; j < ni; ++j) {
+                        uint32_t bits = uint32_t(h[j]) << 16;
+                        float v = 0.0f;
+                        std::memcpy(&v, &bits, sizeof(float));
+                        rd[j] = v;
+                    }
+                } else if (!strata::quant::dequant_row(static_cast<strata::quant::Type>(tp), rs, rd, ni)) {
+                    std::memset(rd, 0, size_t(ni) * sizeof(float));
+                }
+            }
+        };
+
+        auto pack_half_to_dev = [&](Engine* src_eng, int target_dev, uint8_t* dev_base, size_t& dev_at,
+                                    int global_start, int count_total, std::vector<void*>& slot_table,
+                                    bool fill_owner_slots) {
+            const unsigned hw_threads = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+            constexpr int kBatch = 32;
+            std::vector<uint8_t> host_batch(size_t(kBatch) * u4_slot_bytes);
+            const size_t max_mat_floats = size_t(n_embd) * size_t(n_ff);
+            int prev_dev = 0;
+            cudaGetDevice(&prev_dev);
+
+            for (int il = 0; il < int(src_eng->layers_.size()); ++il) {
+                Layer& L = src_eng->layers_[size_t(il)];
+                if (!L.moe) continue;
+                const size_t g_row_b = L.gu_bytes / size_t(n_ff);
+                const size_t u_row_b = L.u_bytes / size_t(n_ff);
+                const size_t d_row_b = L.d_bytes / size_t(n_embd);
+                for (int off = 0; off < count_total; off += kBatch) {
+                    const int cnt = std::min(kBatch, count_total - off);
+                    const unsigned n_thr = std::min(hw_threads, unsigned(cnt));
+                    auto worker = [&](unsigned tid) {
+                        std::vector<float> tmp(max_mat_floats);
+                        for (int j = int(tid); j < cnt; j += int(n_thr)) {
+                            const size_t ei = size_t(global_start + off + j);
+                            uint8_t* dst = host_batch.data() + size_t(j) * u4_slot_bytes;
+                            dequant_mat(L.gu_type, L.exp_gate + ei * L.gu_stride, g_row_b, tmp.data(), n_embd, n_ff);
+                            gm::imma_pack_u4_rows(tmp.data(), dst, n_embd, n_ff, 0, n_ff);
+                            dequant_mat(L.u_type, L.exp_up + ei * L.u_stride, u_row_b, tmp.data(), n_embd, n_ff);
+                            gm::imma_pack_u4_rows(tmp.data(), dst + gate_bytes, n_embd, n_ff, 0, n_ff);
+                            dequant_mat(L.d_type, L.exp_down + ei * L.d_bytes, d_row_b, tmp.data(), n_ff, n_embd);
+                            gm::imma_pack_u4_rows(tmp.data(), dst + gate_bytes + up_bytes, n_ff, n_embd, 0, n_embd);
+                        }
+                    };
+                    if (n_thr <= 1) worker(0);
+                    else {
+                        std::vector<std::thread> pool;
+                        pool.reserve(n_thr);
+                        for (unsigned ti = 0; ti < n_thr; ++ti) pool.emplace_back(worker, ti);
+                        for (auto& th : pool) th.join();
+                    }
+
+                    const size_t copy_bytes = size_t(cnt) * u4_slot_bytes;
+                    uint8_t* dev_dst = dev_base + dev_at;
+                    cudaSetDevice(target_dev);
+                    if (const auto err = cudaMemcpy(dev_dst, host_batch.data(), copy_bytes, cudaMemcpyHostToDevice);
+                        err != cudaSuccess) {
+                        cudaSetDevice(prev_dev);
+                        throw std::runtime_error(std::string("sym_ep2 cudaMemcpy failed: ") + cudaGetErrorString(err));
+                    }
+                    cudaSetDevice(prev_dev);
+                    for (int j = 0; j < cnt; ++j) {
+                        const int local_idx = off + j;
+                        const int global_idx = global_start + local_idx;
+                        uint8_t* p = dev_dst + size_t(j) * u4_slot_bytes;
+                        slot_table[size_t(il) * size_t(n_half) + size_t(local_idx)] = p;
+                        if (fill_owner_slots) L.slot[size_t(global_idx)] = p;
+                    }
+                    dev_at += copy_bytes;
+                }
+            }
+        };
+
+        size_t free_cur = 0, tot_cur = 0;
+        const bool ok_mem = (cudaMemGetInfo(&free_cur, &tot_cur) == cudaSuccess);
+        const size_t min_sym_margin = size_t(2800) << 20;
+        if (ok_mem && free_cur > total_per_card + min_sym_margin + own_scratch_bytes + 256u) {
+            e->reserve_mib_ = 2800;
+            e->exp_ = static_cast<uint8_t*>(e->dmalloc(total_per_card + own_scratch_bytes + 256u, "the sym-EP2 expert cache"));
+            if (cudaMemset(e->exp_, 0, total_per_card + own_scratch_bytes + 256u) != cudaSuccess) {
+                throw std::runtime_error("musa_fill_expert_cache(sym-ep2): cudaMemset failed");
+            }
+            if (need_own_scratch) {
+                gm::imma_register_decode_scratch(e, e->exp_ + total_per_card, own_scratch_bytes);
+            }
+            e->exp_at_ = 0;
+            e->slot_max_ = u4_slot_bytes;
+            e->n_trade_ = 1;
+
+            if (e->device_ == 0) {
+                pair_state.e0 = e;
+                pair_state.h_slots0.assign(size_t(total_layers) * size_t(n_half), nullptr);
+                pair_state.e0_at = 0;
+                pair_state.total_per_card = total_per_card;
+                pair_state.mask0 = layer_mask;
+                // Pack e0's layers [lo0..hi0) experts [0..n_half) onto GPU0 immediately.
+                pack_half_to_dev(e, 0, e->exp_, pair_state.e0_at, 0, n_half, pair_state.h_slots0, true);
+                e->exp_at_ = total_per_card;
+                for (int il = 0; il < int(e->layers_.size()); ++il) {
+                    Layer& L = e->layers_[size_t(il)];
+                    if (!L.moe) continue;
+                    L.slot_bytes = u4_slot_bytes;
+                    L.trade = 0;
+                    L.card = 1;
+                    // Mark remote half slots non-null temporarily so Engine::load() keeps outside_bytes_ == 0
+                    // (overwritten with exact GPU1 slot pointers once e1 finishes pairing below).
+                    for (int j = n_half; j < n_exp; ++j) L.slot[size_t(j)] = e->exp_;
+                }
+                e->cached_ = moe_layers * n_exp;
+                e->full_bytes_ = total_per_card;
+                e->full_cached_ = e->cached_;
+                e->freeze_experts_asked_ = true;
+                e->freeze_experts_ = true;
+                e->stage_trims_ = false;
+                e->stage_wide_ = 0;
+                e->stage_narrow_ = 0;
+                e->stage_bytes_ = 0;
+                size_t free_after0 = 0, tot_after0 = 0;
+                (void)cudaMemGetInfo(&free_after0, &tot_after0);
+                std::fprintf(stderr,
+                             "[herd-sym-ep2] dev=0 staged %d local layers x %d experts (%zu MiB arena; real free=%zu MiB)\n",
+                             moe_layers, n_half, total_per_card >> 20, free_after0 >> 20);
+                return;
+            } else if (e->device_ == 1 && pair_state.e0) {
+                Engine* e0 = pair_state.e0;
+                std::vector<void*> h_slots1(size_t(total_layers) * size_t(n_half), nullptr);
+                size_t e1_at = 0;
+                // 1. Pack e0's layers [lo0..hi0) experts [n_half..n_exp) onto GPU1 (updates e0's remote L.slot).
+                pack_half_to_dev(e0, 1, e->exp_, e1_at, n_half, n_half, h_slots1, true);
+                // 2. Pack e1's layers [lo1..hi1) experts [0..n_half) onto GPU0 (into e0->exp_!).
+                pack_half_to_dev(e, 0, e0->exp_, pair_state.e0_at, 0, n_half, pair_state.h_slots0, true);
+                // 3. Pack e1's layers [lo1..hi1) experts [n_half..n_exp) onto GPU1 (into e->exp_!).
+                pack_half_to_dev(e, 1, e->exp_, e1_at, n_half, n_half, h_slots1, true);
+
+                e->exp_at_ = total_per_card;
+                for (int il = 0; il < int(e->layers_.size()); ++il) {
+                    Layer& L = e->layers_[size_t(il)];
+                    if (!L.moe) continue;
+                    L.slot_bytes = u4_slot_bytes;
+                    L.trade = 0;
+                    L.card = 1;
+                }
+                e->cached_ = moe_layers * n_exp;
+                e->full_bytes_ = total_per_card;
+                e->full_cached_ = e->cached_;
+                e->freeze_experts_asked_ = true;
+                e->freeze_experts_ = true;
+                e->stage_trims_ = false;
+                e->stage_wide_ = 0;
+                e->stage_narrow_ = 0;
+                e->stage_bytes_ = 0;
+
+                gm::SymEp2Context sctx{};
+                sctx.engine0 = e0;
+                sctx.engine1 = e;
+                sctx.n_embd = n_embd;
+                sctx.n_ff = n_ff;
+                sctx.n_expert_total = n_exp;
+                sctx.n_expert_half = n_half;
+                sctx.n_layers = total_layers;
+                sctx.gate_off = 0;
+                sctx.up_off = gate_bytes;
+                sctx.down_off = gate_bytes + up_bytes;
+                sctx.gu_scales_off = gm::imma_u4_scales_off(n_embd, n_ff);
+                sctx.gu_wsums_off = gm::imma_u4_wsums_off(n_embd, n_ff);
+                sctx.d_scales_off = gm::imma_u4_scales_off(n_ff, n_embd);
+                sctx.d_wsums_off = gm::imma_u4_wsums_off(n_ff, n_embd);
+                sctx.slot_bytes = u4_slot_bytes;
+                sctx.layer_mask = pair_state.mask0 | layer_mask;
+                if (!gm::sym_ep2_register(sctx, pair_state.h_slots0.data(), pair_state.h_slots0.size(),
+                                          h_slots1.data(), h_slots1.size())) {
+                    throw std::runtime_error("musa_fill_expert_cache(sym-ep2): sym_ep2_register failed");
+                }
+                size_t free0_real = 0, tot0_real = 0, free1_real = 0, tot1_real = 0;
+                cudaSetDevice(0);
+                (void)cudaMemGetInfo(&free0_real, &tot0_real);
+                cudaSetDevice(1);
+                (void)cudaMemGetInfo(&free1_real, &tot1_real);
+                std::fprintf(stderr,
+                             "[herd-sym-ep2] READY 1:1 SYMMETRIC: 20/20 PP-Dense + %d/40 ALL-U4 layers x "
+                             "(%d GPU0 + %d GPU1) experts (%zu MiB/card, zero duplicate; "
+                             "real free GPU0=%zu MiB, GPU1=%zu MiB)\n",
+                             __builtin_popcountll(sctx.layer_mask), n_half, n_half, total_per_card >> 20,
+                             free0_real >> 20, free1_real >> 20);
+                pair_state = {};
+                return;
+            }
+        } else {
+            std::fprintf(stderr, "[herd-sym-ep2] VRAM check failed on dev=%d (free=%zu MiB, need=%zu MiB); falling back to PP U4\n",
+                         e->device_, free_cur >> 20, (total_per_card + min_sym_margin) >> 20);
+        }
+    }
+
+    // Wave E (TP=2 + EP=2): VRAM-balanced expert storage (n_exp0 + n_exp1 = n_exp) across 2x MTT S80
+    // with 100% EXACT 50/50 compute balance (Top-4 on GPU0 + Top-4 on GPU1, globally normalized, zero duplicate!).
+    if (gm::tp2_enabled_by_env() && !e->split_ && e->device_ == 0 && (n_exp % 2 == 0) &&
+        gm::tp2_init_runtime()) {
+        size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
+        cudaSetDevice(0);
+        const bool ok0 = (cudaMemGetInfo(&free0, &tot0) == cudaSuccess);
+        cudaSetDevice(1);
+        const bool ok1 = (cudaMemGetInfo(&free1, &tot1) == cudaSuccess);
+        cudaSetDevice(0);
+        // GPU0 hosts all-40-layer KV(4096) + prompt scratch (~3.5 GiB) + multiple whole-pass MUSA Graphs
+        // (~250 MiB each in MUSA 4.3) + B2_1280 -> keep 6.6 GiB headroom on GPU0; GPU1 holds the larger
+        // expert partition with >= 1.4 GiB headroom for Shadow MUSA Graphs (still exact Top-4+4 50/50 compute!).
+        const size_t min_margin0 = size_t(6600) << 20;
+        const size_t min_margin1 = size_t(1400) << 20;
+        const size_t per_exp_all_layers = size_t(moe_layers) * u4_slot_bytes;
+        const int max_e0 = (ok0 && free0 > min_margin0 + own_scratch_bytes + 256u)
+            ? int((free0 - min_margin0 - own_scratch_bytes - 256u) / per_exp_all_layers)
+            : 0;
+        const int max_e1 = (ok1 && free1 > min_margin1 + 256u)
+            ? int((free1 - min_margin1 - 256u) / per_exp_all_layers)
+            : 0;
+        // Maximize GPU0 share up to n_exp/2 (rounded down to multiple of 4) while GPU1 holds the remainder.
+        int n_exp0 = std::min(n_exp / 2, (max_e0 / 4) * 4);
+        if (const char* ov = std::getenv("HERD_MUSA_TP2_NEXP0"); ov && std::atoi(ov) >= 16) {
+            n_exp0 = std::min(n_exp - 16, std::atoi(ov));
+        }
+        const int n_exp1 = n_exp - n_exp0;
+        if (ok0 && ok1 && n_exp0 >= 16 && n_exp1 >= 16 && n_exp1 <= max_e1) {
+            const size_t total0 = size_t(moe_layers) * size_t(n_exp0) * u4_slot_bytes;
+            const size_t total1 = size_t(moe_layers) * size_t(n_exp1) * u4_slot_bytes;
+            uint8_t* peer_exp = nullptr;
+            if (gm::tp2_alloc_peer_experts(
+                    e, e->n_layer_, n_exp, n_exp0, n_exp1, n_embd, n_ff,
+                    0, gate_bytes, gate_bytes + up_bytes,
+                    gm::imma_u4_scales_off(n_embd, n_ff), gm::imma_u4_wsums_off(n_embd, n_ff),
+                    gm::imma_u4_scales_off(n_ff, n_embd), gm::imma_u4_wsums_off(n_ff, n_embd),
+                    u4_slot_bytes, layer_mask, total1, &peer_exp)) {
+                e->reserve_mib_ = 6600;
+                e->exp_ = static_cast<uint8_t*>(e->dmalloc(total0 + own_scratch_bytes + 256u, "the TP2 expert cache"));
+                if (cudaMemset(e->exp_, 0, total0 + own_scratch_bytes + 256u) != cudaSuccess) {
+                    throw std::runtime_error("musa_fill_expert_cache(tp2): cudaMemset failed");
+                }
+                if (need_own_scratch) {
+                    gm::imma_register_decode_scratch(e, e->exp_ + total0, own_scratch_bytes);
+                }
+                e->exp_at_ = 0;
+                e->cached_ = 0;
+                e->slot_max_ = u4_slot_bytes;
+                e->n_trade_ = 1;
+
+                const unsigned hw_threads = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+                constexpr int kBatch = 32;
+                std::vector<uint8_t> host_batch(size_t(kBatch) * u4_slot_bytes);
+                std::vector<void*> h_slots0(size_t(e->n_layer_) * size_t(n_exp0), nullptr);
+                std::vector<void*> h_slots1(size_t(e->n_layer_) * size_t(n_exp1), nullptr);
+                size_t peer_at = 0;
+                const size_t max_mat_floats = size_t(n_embd) * size_t(n_ff);
+
+                auto dequant_mat = [](uint32_t tp, const uint8_t* src, size_t row_bytes, float* dst, int ni, int no) {
+                    for (int r = 0; r < no; ++r) {
+                        const uint8_t* rs = src + size_t(r) * row_bytes;
+                        float* rd = dst + size_t(r) * size_t(ni);
+                        if (tp == ggml_f32) {
+                            std::memcpy(rd, rs, size_t(ni) * sizeof(float));
+                        } else if (tp == ggml_bf16) {
+                            const auto* h = reinterpret_cast<const uint16_t*>(rs);
+                            for (int j = 0; j < ni; ++j) {
+                                uint32_t bits = uint32_t(h[j]) << 16;
+                                float v = 0.0f;
+                                std::memcpy(&v, &bits, sizeof(float));
+                                rd[j] = v;
+                            }
+                        } else if (!strata::quant::dequant_row(static_cast<strata::quant::Type>(tp), rs, rd, ni)) {
+                            std::memset(rd, 0, size_t(ni) * sizeof(float));
+                        }
+                    }
+                };
+
+                auto pack_and_copy_range = [&](Layer& L, int il, int global_start, int count_total,
+                                               int target_dev, uint8_t* dev_base, size_t& dev_at,
+                                               std::vector<void*>& slot_table, int local_stride) {
+                    const size_t g_row_b = L.gu_bytes / size_t(n_ff);
+                    const size_t u_row_b = L.u_bytes / size_t(n_ff);
+                    const size_t d_row_b = L.d_bytes / size_t(n_embd);
+                    for (int off = 0; off < count_total; off += kBatch) {
+                        const int cnt = std::min(kBatch, count_total - off);
+                        const unsigned n_thr = std::min(hw_threads, unsigned(cnt));
+                        auto worker = [&](unsigned tid) {
+                            std::vector<float> tmp(max_mat_floats);
+                            for (int j = int(tid); j < cnt; j += int(n_thr)) {
+                                const size_t ei = size_t(global_start + off + j);
+                                uint8_t* dst = host_batch.data() + size_t(j) * u4_slot_bytes;
+                                dequant_mat(L.gu_type, L.exp_gate + ei * L.gu_stride, g_row_b, tmp.data(), n_embd, n_ff);
+                                gm::imma_pack_u4_rows(tmp.data(), dst, n_embd, n_ff, 0, n_ff);
+                                dequant_mat(L.u_type, L.exp_up + ei * L.u_stride, u_row_b, tmp.data(), n_embd, n_ff);
+                                gm::imma_pack_u4_rows(tmp.data(), dst + gate_bytes, n_embd, n_ff, 0, n_ff);
+                                dequant_mat(L.d_type, L.exp_down + ei * L.d_bytes, d_row_b, tmp.data(), n_ff, n_embd);
+                                gm::imma_pack_u4_rows(tmp.data(), dst + gate_bytes + up_bytes, n_ff, n_embd, 0, n_embd);
+                            }
+                        };
+                        if (n_thr <= 1) {
+                            worker(0);
+                        } else {
+                            std::vector<std::thread> pool;
+                            pool.reserve(n_thr);
+                            for (unsigned ti = 0; ti < n_thr; ++ti) pool.emplace_back(worker, ti);
+                            for (auto& th : pool) th.join();
+                        }
+
+                        const size_t copy_bytes = size_t(cnt) * u4_slot_bytes;
+                        uint8_t* dev_dst = dev_base + dev_at;
+                        cudaSetDevice(target_dev);
+                        if (const auto err = cudaMemcpy(dev_dst, host_batch.data(), copy_bytes, cudaMemcpyHostToDevice);
+                            err != cudaSuccess) {
+                            cudaSetDevice(0);
+                            throw std::runtime_error(std::string("tp2_fill_experts cudaMemcpy failed: ") +
+                                                     cudaGetErrorString(err));
+                        }
+                        cudaSetDevice(0);
+                        for (int j = 0; j < cnt; ++j) {
+                            const int local_idx = off + j;
+                            const int global_idx = global_start + local_idx;
+                            uint8_t* p = dev_dst + size_t(j) * u4_slot_bytes;
+                            slot_table[size_t(il) * size_t(local_stride) + size_t(local_idx)] = p;
+                            L.slot[size_t(global_idx)] = p;
+                            ++e->cached_;
+                        }
+                        dev_at += copy_bytes;
+                    }
+                };
+
+                for (int il = 0; il < int(e->layers_.size()); ++il) {
+                    Layer& L = e->layers_[size_t(il)];
+                    if (!L.moe) continue;
+                    L.slot_bytes = u4_slot_bytes;
+                    L.trade = 0;
+                    pack_and_copy_range(L, il, 0, n_exp0, 0, e->exp_, e->exp_at_, h_slots0, n_exp0);
+                    pack_and_copy_range(L, il, n_exp0, n_exp1, 1, peer_exp, peer_at, h_slots1, n_exp1);
+                    // Pre-mark resident EP=2 layer as on-card so the very first token records whole-pass MUSA Graph!
+                    L.card = 1;
+                }
+
+                if (!gm::tp2_upload_slot_tables(e, h_slots0.data(), h_slots0.size(),
+                                                h_slots1.data(), h_slots1.size())) {
+                    throw std::runtime_error("musa_fill_expert_cache(tp2): tp2_upload_slot_tables failed");
+                }
+                e->full_bytes_ = total0;
+                e->full_cached_ = e->cached_;
+                e->freeze_experts_asked_ = true;
+                e->freeze_experts_ = true;
+                e->stage_trims_ = false;
+                e->stage_wide_ = 0;
+                e->stage_narrow_ = 0;
+                e->stage_bytes_ = 0;
+
+                std::fprintf(stderr,
+                             "[herd-tp2-ep2] packed %d/%d ALL-U4 layers x (%d GPU0 + %d GPU1) experts "
+                             "(Top-%d+%d exact 50/50 compute; %zu/%zu MiB exp_, zero duplicate; "
+                             "GPU0 %zu MiB left, GPU1 %zu MiB left)\n",
+                             moe_layers, moe_layers, n_exp0, n_exp1, e->n_used_ / 2, e->n_used_ / 2,
+                             total0 >> 20, total1 >> 20,
+                             (free0 > total0 ? (free0 - total0) : size_t(0)) >> 20,
+                             (free1 > total1 ? (free1 - total1) : size_t(0)) >> 20);
+                return;
+            }
+        } else {
+            std::fprintf(stderr,
+                         "[herd-tp2-ep2] VRAM check failed (free0=%zu MiB max_e0=%d, free1=%zu MiB max_e1=%d)\n",
+                         free0 >> 20, max_e0, free1 >> 20, max_e1);
+        }
+    }
+
+    struct LayerPlan {
+        int il;
+        bool use_u4;
+        bool raw_ok;
+        size_t raw_slot_bytes;
+        size_t slot_bytes;
+    };
+    std::vector<LayerPlan> plans;
+    plans.reserve(size_t(moe_layers));
+    size_t need_total = 0;
+    for (int il = 0; il < int(e->layers_.size()); ++il) {
+        const Layer& L = e->layers_[size_t(il)];
+        if (!L.moe) continue;
+        const bool raw_ok = strata::kernels::native_mmvq_supported(int(L.gu_type)) &&
+                            strata::kernels::native_mmvq_supported(int(L.u_type)) &&
+                            strata::kernels::native_mmvq_supported(int(L.d_type));
+        const size_t raw_unit = raw_ok
+            ? std::lcm(std::lcm(std::lcm(type_block_bytes(L.gu_type), type_block_bytes(L.u_type)),
+                                type_block_bytes(L.d_type)),
+                       size_t(8))
+            : size_t(256);
+        const size_t raw_slot = (L.gu2() + L.d_bytes + kTail + raw_unit - 1) / raw_unit * raw_unit;
+        plans.push_back({il, true, raw_ok, raw_slot, u4_slot_bytes});
+        need_total += u4_layer_bytes;
+    }
+
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        original_fill_expert_cache(e);
+        return;
+    }
+    // Keep ample VRAM headroom for cover(4096), full-prompt ensure_prompt() scratch (~2.2 GiB),
+    // GDN prefill workspace, and MUSA Graph instantiation on both primary and secondary GPUs.
+    int default_res = 3400;
+    if (const char* rv = std::getenv("HERD_MUSA_U4_RESERVE_MIB")) {
+        const int parsed = std::atoi(rv);
+        if (parsed >= 512) default_res = parsed;
+    }
+    const int res_mib = std::max(e->opt_.vram_reserve_mib >= 0 ? e->opt_.vram_reserve_mib : 512, default_res);
+    const size_t reserve = size_t(res_mib) << 20;
+    if (free_b <= reserve + own_scratch_bytes + 256u) {
+        std::fprintf(stderr, "[herd-imma-u4] VRAM headroom too tight on dev=%d (%zu MiB free, %d MiB reserve); falling back\n",
+                     e->device_, free_b >> 20, res_mib);
+        original_fill_expert_cache(e);
+        return;
+    }
+    const size_t budget = free_b - reserve - own_scratch_bytes - 256u;
+
+    // Adaptive per-layer U4 budget: if full U4 exceeds safe headroom on this GPU, downgrade the minimum
+    // number of trailing layers to compact in-place native GGUF slots inside the SAME e->exp_ buffer
+    // (zero duplicate weights, 100% all_cached, zero OOM / zero MUSA Graph drops).
+    int u4_layers = moe_layers;
+    int native_layers = 0;
+    if (need_total > budget) {
+        for (int idx = int(plans.size()) - 1; idx >= 0 && need_total > budget; --idx) {
+            auto& p = plans[size_t(idx)];
+            const size_t raw_layer_bytes = size_t(n_exp) * p.raw_slot_bytes;
+            if (!p.raw_ok || raw_layer_bytes >= u4_layer_bytes) continue;
+            p.use_u4 = false;
+            p.slot_bytes = p.raw_slot_bytes;
+            need_total -= (u4_layer_bytes - raw_layer_bytes);
+            --u4_layers;
+            ++native_layers;
+        }
+    }
+    if (u4_layers <= 0 || need_total > budget) {
+        std::fprintf(stderr, "[herd-imma-u4] VRAM headroom too tight even after adaptive trim on dev=%d "
+                             "(%zu MiB need, %zu MiB budget, %d MiB reserve); falling back\n",
+                     e->device_, need_total >> 20, budget >> 20, res_mib);
+        original_fill_expert_cache(e);
+        return;
+    }
+
+    layer_mask = 0;
+    std::vector<size_t> trade_sizes;
+    size_t max_slot_bytes = 0;
+    for (const auto& p : plans) {
+        if (p.use_u4) layer_mask |= (uint64_t(1) << unsigned(p.il));
+        if (std::find(trade_sizes.begin(), trade_sizes.end(), p.slot_bytes) == trade_sizes.end()) {
+            trade_sizes.push_back(p.slot_bytes);
+        }
+        max_slot_bytes = std::max(max_slot_bytes, p.slot_bytes);
+    }
+
+    e->reserve_mib_ = res_mib;
+    e->exp_ = static_cast<uint8_t*>(e->dmalloc(need_total + own_scratch_bytes + 256u, "the expert cache"));
+    if (cudaMemset(e->exp_, 0, need_total + own_scratch_bytes + 256u) != cudaSuccess) {
+        throw std::runtime_error("musa_fill_expert_cache: cudaMemset failed");
+    }
+    if (need_own_scratch) {
+        gm::imma_register_decode_scratch(e, e->exp_ + need_total, own_scratch_bytes);
+    }
+    e->exp_at_ = 0;
+    e->cached_ = 0;
+    e->slot_max_ = max_slot_bytes;
+    e->n_trade_ = int(trade_sizes.size());
+
+    const unsigned hw_threads = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+    constexpr int kBatchExperts = 32;
+    std::vector<uint8_t> host_batch(size_t(kBatchExperts) * max_slot_bytes);
+
+    auto dequant_matrix = [](uint32_t tp, const uint8_t* src, size_t row_bytes, float* dst, int n_in, int n_out) {
+        for (int r = 0; r < n_out; ++r) {
+            const uint8_t* rs = src + size_t(r) * row_bytes;
+            float* rd = dst + size_t(r) * size_t(n_in);
+            if (tp == ggml_f32) {
+                std::memcpy(rd, rs, size_t(n_in) * sizeof(float));
+            } else if (tp == ggml_bf16) {
+                const auto* h = reinterpret_cast<const uint16_t*>(rs);
+                for (int j = 0; j < n_in; ++j) {
+                    uint32_t bits = uint32_t(h[j]) << 16;
+                    float v = 0.0f;
+                    std::memcpy(&v, &bits, sizeof(float));
+                    rd[j] = v;
+                }
+            } else {
+                if (!strata::quant::dequant_row(static_cast<strata::quant::Type>(tp), rs, rd, n_in)) {
+                    std::memset(rd, 0, size_t(n_in) * sizeof(float));
+                }
+            }
+        }
+    };
+
+    const size_t max_mat_floats = size_t(n_embd) * size_t(n_ff);
+
+    for (const auto& plan : plans) {
+        Layer& L = e->layers_[size_t(plan.il)];
+        const size_t sb = plan.slot_bytes;
+        L.slot_bytes = sb;
+        L.trade = int(std::find(trade_sizes.begin(), trade_sizes.end(), sb) - trade_sizes.begin());
+
+        if (plan.use_u4) {
+            const size_t g_row_b = L.gu_bytes / size_t(n_ff);
+            const size_t u_row_b = L.u_bytes / size_t(n_ff);
+            const size_t d_row_b = L.d_bytes / size_t(n_embd);
+
+            for (int e0 = 0; e0 < n_exp; e0 += kBatchExperts) {
+                const int cnt = std::min(kBatchExperts, n_exp - e0);
+                const unsigned n_thr = std::min(hw_threads, unsigned(cnt));
+                auto worker = [&](unsigned tid) {
+                    std::vector<float> tmp(max_mat_floats);
+                    for (int j = int(tid); j < cnt; j += int(n_thr)) {
+                        const size_t ei = size_t(e0 + j);
+                        uint8_t* dst = host_batch.data() + size_t(j) * sb;
+                        // gate [n_ff x n_embd]
+                        dequant_matrix(L.gu_type, L.exp_gate + ei * L.gu_stride, g_row_b, tmp.data(), n_embd, n_ff);
+                        gm::imma_pack_u4_rows(tmp.data(), dst, n_embd, n_ff, 0, n_ff);
+                        // up [n_ff x n_embd]
+                        dequant_matrix(L.u_type, L.exp_up + ei * L.u_stride, u_row_b, tmp.data(), n_embd, n_ff);
+                        gm::imma_pack_u4_rows(tmp.data(), dst + gate_bytes, n_embd, n_ff, 0, n_ff);
+                        // down [n_embd x n_ff]
+                        dequant_matrix(L.d_type, L.exp_down + ei * L.d_bytes, d_row_b, tmp.data(), n_ff, n_embd);
+                        gm::imma_pack_u4_rows(tmp.data(), dst + gate_bytes + up_bytes, n_ff, n_embd, 0, n_embd);
+                    }
+                };
+                if (n_thr <= 1) {
+                    worker(0);
+                } else {
+                    std::vector<std::thread> pool;
+                    pool.reserve(n_thr);
+                    for (unsigned ti = 0; ti < n_thr; ++ti) pool.emplace_back(worker, ti);
+                    for (auto& th : pool) th.join();
+                }
+
+                uint8_t* dev_dst = e->exp_ + e->exp_at_;
+                const size_t copy_bytes = size_t(cnt) * sb;
+                if (const auto err = cudaMemcpy(dev_dst, host_batch.data(), copy_bytes, cudaMemcpyHostToDevice);
+                    err != cudaSuccess) {
+                    throw std::runtime_error(std::string("musa_fill_expert_cache: cudaMemcpy failed: ") +
+                                             cudaGetErrorString(err));
+                }
+                for (int j = 0; j < cnt; ++j) {
+                    L.slot[size_t(e0 + j)] = dev_dst + size_t(j) * sb;
+                    ++e->cached_;
+                }
+                e->exp_at_ += copy_bytes;
+            }
+        } else {
+            // Compact native GGUF layer inside the same e->exp_ buffer (bit omitted from layer_mask).
+            const size_t gu2 = L.gu2();
+            const size_t used = gu2 + L.d_bytes;
+            for (int e0 = 0; e0 < n_exp; e0 += kBatchExperts) {
+                const int cnt = std::min(kBatchExperts, n_exp - e0);
+                for (int j = 0; j < cnt; ++j) {
+                    const size_t ei = size_t(e0 + j);
+                    uint8_t* dst = host_batch.data() + size_t(j) * sb;
+                    std::memcpy(dst, L.exp_gate + ei * L.gu_stride, L.gu_bytes);
+                    std::memcpy(dst + L.gu_bytes, L.exp_up + ei * L.u_stride, L.u_bytes);
+                    std::memcpy(dst + gu2, L.exp_down + ei * L.d_bytes, L.d_bytes);
+                    if (sb > used) std::memset(dst + used, 0, sb - used);
+                }
+                uint8_t* dev_dst = e->exp_ + e->exp_at_;
+                const size_t copy_bytes = size_t(cnt) * sb;
+                if (const auto err = cudaMemcpy(dev_dst, host_batch.data(), copy_bytes, cudaMemcpyHostToDevice);
+                    err != cudaSuccess) {
+                    throw std::runtime_error(std::string("musa_fill_expert_cache: native cudaMemcpy failed: ") +
+                                             cudaGetErrorString(err));
+                }
+                for (int j = 0; j < cnt; ++j) {
+                    L.slot[size_t(e0 + j)] = dev_dst + size_t(j) * sb;
+                    ++e->cached_;
+                }
+                e->exp_at_ += copy_bytes;
+            }
+        }
+    }
+
+    // Pre-mark resident MoE layers as on-card (L.card = 1) so the VERY FIRST decode step
+    // enters Engine::run()/step()'s whole-pass MUSA Graph directly instead of recording 120+
+    // one-shot per-layer graphs (which permanently leak ~3 GiB in MUSA 4.3's graph driver pool).
+    for (const auto& plan : plans) {
+        Layer& L = e->layers_[size_t(plan.il)];
+        if (plan.use_u4 ||
+            (strata::kernels::native_mmvq_ids_supported(int(L.gu_type)) &&
+             strata::kernels::native_mmvq_ids_supported(int(L.u_type)) &&
+             strata::kernels::native_mmvq_ids_supported(int(L.d_type)))) {
+            L.card = 1;
+        }
+    }
+
+    e->full_bytes_ = need_total;
+    e->full_cached_ = e->cached_;
+    // Freeze expert slots permanently so shrink_cache/grow_cache/follow never evicts or mixes raw GGUF bytes.
+    e->freeze_experts_asked_ = true;
+    e->freeze_experts_ = true;
+    // All routed experts are permanently VRAM-resident: skip unused ~400 MiB staging allocation in ensure_stage()
+    // so dev=0 keeps ample headroom for full-context KV cache and MUSA Graph instantiation.
+    e->stage_trims_ = false;
+    e->stage_wide_ = 0;
+    e->stage_narrow_ = 0;
+    e->stage_bytes_ = 0;
+
+    // Upload d_slots_ immediately so both initial Prefill (moe_rows) and Decode (moe_card) see valid pointers.
+    if (e->d_slots_) {
+        e->h_slots_.assign(size_t(e->n_layer_) * size_t(n_exp), nullptr);
+        const int hi = std::min(e->hi_, e->n_layer_);
+        for (int il = std::max(0, e->lo_); il < hi; ++il) {
+            if (!e->layers_[size_t(il)].moe) continue;
+            std::copy(e->layers_[size_t(il)].slot.begin(), e->layers_[size_t(il)].slot.end(),
+                      e->h_slots_.begin() + ptrdiff_t(il) * n_exp);
+        }
+        if (const auto err = cudaMemcpy(e->d_slots_, e->h_slots_.data(), e->h_slots_.size() * sizeof(void*),
+                                        cudaMemcpyHostToDevice);
+            err != cudaSuccess) {
+            throw std::runtime_error(std::string("musa_fill_expert_cache: d_slots_ upload failed: ") +
+                                     cudaGetErrorString(err));
+        }
+    }
+
+    gm::ImmaU4ExpertLayer info{};
+    info.engine_key = e;
+    info.n_embd = n_embd;
+    info.n_ff = n_ff;
+    info.n_expert = n_exp;
+    info.gate_off = 0;
+    info.up_off = gate_bytes;
+    info.down_off = gate_bytes + up_bytes;
+    info.gu_scales_off = gm::imma_u4_scales_off(n_embd, n_ff);
+    info.gu_wsums_off = gm::imma_u4_wsums_off(n_embd, n_ff);
+    info.d_scales_off = gm::imma_u4_scales_off(n_ff, n_embd);
+    info.d_wsums_off = gm::imma_u4_wsums_off(n_ff, n_embd);
+    info.slot_bytes = u4_slot_bytes;
+    info.layer_mask = layer_mask;
+    gm::imma_register_u4_experts(info);
+
+    if (e->split_ && e->device_ == 1 && gm::sym_pp_enabled_by_env()) {
+        (void)gm::sym_pp_init_runtime(/*with_ep2=*/false);
+    }
+    size_t free_after = 0, tot_after = 0;
+    const bool ok_after = (cudaMemGetInfo(&free_after, &tot_after) == cudaSuccess);
+    std::fprintf(stderr,
+                 "[herd-imma-u4] packed %d/%d U4 layers (+%d native in-place) x %d experts "
+                 "(%zu MiB exp_, zero duplicate; dev=%d, real free=%zu MiB)\n",
+                 u4_layers, moe_layers, native_layers, n_exp, need_total >> 20, e->device_,
+                 ok_after ? (free_after >> 20)
+                          : ((free_b > need_total ? (free_b - need_total) : size_t(0)) >> 20));
 }
 #endif
 
@@ -256,8 +1510,205 @@ struct RouteCohort {
 };
 thread_local RouteCohort* current_route;
 
+#if defined(__MUSA_BUILD__)
+// Wave F2: Per-layer pre-quantized CompactX(e->xn_) cache shared across
+//   router_scores (lin_pair) -> moe_shared (shared_impl) -> moe_card (imma_u4_moe_decode).
+// Poka-Yoke buffer isolation: lives exclusively in the top 128 KiB [ds_bytes - 128 KiB, ds_bytes)
+// of Engine's 1 MiB resident decode_scratch, so sh_down / gr_finish / lin_raw running in
+// [0, ds_bytes - 128 KiB) can NEVER overwrite it even for multi-row B=2/4/8 decode.
+constexpr size_t kMoeXnCacheBytes = size_t(128) << 10;
+
+inline size_t imma_work_scratch_bytes(size_t ds_bytes) noexcept {
+    return (ds_bytes > kMoeXnCacheBytes) ? (ds_bytes - kMoeXnCacheBytes) : ds_bytes;
+}
+
+struct MoePreQuantXn {
+    const Engine* eng = nullptr;
+    const float* xn = nullptr;
+    int rows = 0;
+    gm::ImmaCompactX cx{};
+    bool valid = false;
+    int sh_gate_done_layer = -1;
+};
+
+thread_local MoePreQuantXn g_moe_xn_cache{};
+
+// Wave F4: Defer U4 Shared Expert (gate+up+swiglu + down) from shared_impl into the immediately
+// following moe_card so it executes as extra assignment(s) [rr .. rr + n - 1] inside the SAME
+// 2 MoE launches (eliminates 80 Graph nodes for B=1..8 with zero extra VRAM via idle e->g_!).
+struct DeferredSharedExpert {
+    const Engine* eng = nullptr;
+    int layer = -1;
+    int rows = 0;
+    gm::ImmaU4SharedAppend app{};
+    bool valid = false;
+};
+
+thread_local DeferredSharedExpert g_deferred_shared{};
+
+// Wave F4: Defer previous-layer q4_moe_combine_gr_write into next-layer q4_gr_read_musa
+// (fusing MoE combine + residual write + next-layer GR RMSNorm + 4-stream CompactX quant into 1 launch!).
+struct PendingMoeCombine {
+    float* r = nullptr;
+    const float* fo = nullptr;
+    const float* sg = nullptr;
+    const float* d = nullptr;
+    const float* w = nullptr;
+    const float* inject = nullptr;
+    int n_embd = 0;
+    int n_used = 0;
+    int hc = 0;
+    int rows = 0;
+    void* stream = nullptr;
+    bool valid = false;
+};
+
+thread_local PendingMoeCombine g_pending_moe_combine{};
+thread_local bool g_allow_defer_moe_combine = false;
+
+inline void flush_pending_moe_combine() {
+    if (!g_pending_moe_combine.valid) return;
+    const auto p = g_pending_moe_combine;
+    g_pending_moe_combine = {};
+    if (!gm::q4_moe_combine_gr_write_musa(p.r, p.fo, p.sg, p.d, p.w, nullptr, nullptr, p.inject,
+                                          nullptr, 0, p.n_embd, p.n_used, p.hc, p.rows, p.stream)) {
+        original_q4_moe_combine_gr_write(p.r, p.fo, p.sg, p.d, p.w, nullptr, nullptr, p.inject,
+                                         nullptr, 0, p.n_embd, p.n_used, p.hc, p.rows, p.stream);
+    }
+}
+
+struct DeferMoeCombineGuard {
+    bool prev_allow;
+    explicit DeferMoeCombineGuard() noexcept : prev_allow(g_allow_defer_moe_combine) {
+        g_allow_defer_moe_combine = false;
+    }
+    ~DeferMoeCombineGuard() {
+        flush_pending_moe_combine();
+        g_allow_defer_moe_combine = prev_allow;
+    }
+};
+#endif
+
 bool moe_card(Engine* e, Layer& layer, int index, int rows,
               bool defer_active, int prev_il, int prev_pass, bool defer_cur) {
+#if defined(__MUSA_BUILD__)
+    if (e && rows >= 1 && rows <= 31 && e->all_cached() &&
+        !e->bell_ && !e->card_far_ && !e->opt_.dump &&
+        e->rl_ && e->xn_ && e->h_ && e->d_ && e->fo_) {
+        int sym_owner = -1;
+        if (const auto* syme = gm::sym_ep2_lookup(e, index, &sym_owner)) {
+            size_t ds_bytes = 0;
+            void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+            const int k_half = std::max(1, e->n_used_ / 2);
+            if (ds && ds_bytes >= (size_t(1) << 20) && rows * k_half <= e->card_rows()) {
+                constexpr size_t kHalf = size_t(512) << 10;
+                uint8_t* x_sc = static_cast<uint8_t*>(ds);
+                uint8_t* h_sc = x_sc + kHalf;
+                if (gm::sym_ep2_moe_decode(*syme, sym_owner, index, e->rl_, e->xn_, e->h_, e->d_, e->fo_,
+                                           x_sc, kHalf, h_sc, ds_bytes - kHalf,
+                                           rows, e->n_used_, e->clamp_exp_[size_t(index)], e->st_)) {
+                    g_moe_xn_cache.valid = false;
+                    layer.card = 1;
+                    e->moe_left_scale_ = nullptr;
+                    e->moe_left_ = false;
+                    return true;
+                }
+            }
+        }
+        if (const auto* tp2e = gm::tp2_lookup_experts(e, index)) {
+            size_t ds_bytes = 0;
+            void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+            const int k_half = std::max(1, e->n_used_ / 2);
+            if (ds && ds_bytes >= (size_t(1) << 20) && rows * k_half <= e->card_rows()) {
+                constexpr size_t kHalf = size_t(512) << 10;
+                uint8_t* x_sc = static_cast<uint8_t*>(ds);
+                uint8_t* h_sc = x_sc + kHalf;
+                if (gm::tp2_moe_decode_balanced(*tp2e, index, e->rl_, e->xn_, e->h_, e->d_, e->fo_,
+                                                x_sc, kHalf, h_sc, ds_bytes - kHalf,
+                                                rows, e->n_used_, e->clamp_exp_[size_t(index)], e->st_)) {
+                    g_moe_xn_cache.valid = false;
+                    layer.card = 1;
+                    e->moe_left_scale_ = nullptr;
+                    e->moe_left_ = false;
+                    return true;
+                }
+            }
+        }
+    }
+    if (e && rows >= 1 && rows * e->n_used_ <= e->card_rows() && e->all_cached() &&
+        !e->bell_ && !e->card_far_ && !e->opt_.dump &&
+        e->d_slots_ && e->d_ids_ && e->d_wts_ && e->xn_ && e->h_ && e->d_) {
+        if (const auto* u4e = gm::imma_lookup_u4_experts(e, index)) {
+            ensure_musa_d_slots(e);
+            size_t ds_bytes = 0;
+            void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+            bool routed_ok = false;
+            if (ds && ds_bytes >= (size_t(1) << 20)) {
+                if (e->n_used_ == 8 && e->n_expert_ >= 8 && e->n_expert_ <= 256 &&
+                    dynamic_cast<Qwen4*>(e) != nullptr) {
+                    routed_ok = gm::musa_route_top8(e->rl_, e->n_expert_, rows, e->d_ids_, e->d_wts_, e->st_);
+                }
+                if (!routed_ok) routed_ok = e->route_card(index, rows, e->d_ids_, e->d_wts_);
+            }
+            if (routed_ok) {
+                const size_t work_bytes = imma_work_scratch_bytes(ds_bytes);
+                const size_t half = work_bytes / 2u;
+                uint8_t* x_sc = static_cast<uint8_t*>(ds);
+                uint8_t* h_sc = x_sc + half;
+                const gm::ImmaCompactX* pq =
+                    (g_moe_xn_cache.valid && g_moe_xn_cache.eng == e &&
+                     g_moe_xn_cache.xn == e->xn_ && g_moe_xn_cache.rows == rows)
+                        ? &g_moe_xn_cache.cx
+                        : nullptr;
+                const gm::ImmaU4SharedAppend* sh_app =
+                    (g_deferred_shared.valid && g_deferred_shared.eng == e &&
+                     g_deferred_shared.layer == index && g_deferred_shared.rows == rows)
+                        ? &g_deferred_shared.app
+                        : nullptr;
+                const void* const* layer_slots = e->d_slots_ + size_t(index) * size_t(e->n_expert_);
+                const bool ok = gm::imma_u4_moe_decode(
+                    *u4e, layer_slots, e->d_ids_, e->xn_, e->h_, e->d_,
+                    x_sc, half, h_sc, work_bytes - half,
+                    rows, e->n_used_, e->clamp_exp_[size_t(index)], e->st_, pq, sh_app);
+                g_moe_xn_cache = {};
+                if (sh_app && !ok) {
+                    // Fail-closed fallback: materialize deferred shared expert if combined launch declined.
+                    const auto sa = *sh_app;
+                    g_deferred_shared = {};
+                    gm::imma_u4_shared_gate_up_swiglu(*sa.w_gate, *sa.w_up, e->xn_, nullptr, sa.sh_h_buf,
+                                                      rows, sa.clamp_limit, ds, work_bytes, e->st_,
+                                                      sa.gate_scale, sa.up_scale, pq);
+                    gm::imma_u4_dense_decode(*sa.w_down, sa.sh_h_buf, sa.sh_out, rows, e->st_,
+                                             ds, work_bytes, nullptr, sa.down_scale);
+                } else {
+                    g_deferred_shared = {};
+                }
+                if (ok) {
+                    layer.card = 1;
+                    e->moe_left_scale_ = nullptr;
+                    if (e->moe_sum_later(rows)) e->moe_left_ = true;
+                    else moe_sum(e->d_, e->d_wts_, e->fo_, e->n_embd_, e->n_used_, rows, e->st_);
+                    return true;
+                }
+            }
+        }
+    }
+    if (g_deferred_shared.valid) {
+        const auto sa = g_deferred_shared.app;
+        const int sr = g_deferred_shared.rows;
+        g_deferred_shared = {};
+        size_t ds_bytes = 0;
+        void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+        if (ds && sa.w_gate && sa.w_up && sa.w_down) {
+            const size_t work_bytes = imma_work_scratch_bytes(ds_bytes);
+            gm::imma_u4_shared_gate_up_swiglu(*sa.w_gate, *sa.w_up, e->xn_, nullptr, sa.sh_h_buf,
+                                              sr, sa.clamp_limit, ds, work_bytes, e->st_,
+                                              sa.gate_scale, sa.up_scale, nullptr);
+            gm::imma_u4_dense_decode(*sa.w_down, sa.sh_h_buf, sa.sh_out, sr, e->st_,
+                                     ds, work_bytes, nullptr, sa.down_scale);
+        }
+    }
+#endif
     const int count = rows * e->n_used_;
 #if !defined(STRATA_USE_HIP)
     const auto model = family(e);
@@ -323,8 +1774,15 @@ bool q4_route_card(Qwen4* e, int il, int rows, int32_t* ids, float* weights) {
     auto* c = current_route;
     // Qwen4 has the same normalized softmax here, but no Sage coreset.
     if (!c || c->engine != e || !c->group_consumer || c->ids != ids ||
-        e->n_used_ != 8 || e->n_expert_ < 128 || e->n_expert_ > 256)
+        e->n_used_ != 8 || e->n_expert_ < 128 || e->n_expert_ > 256) {
+#if defined(__MUSA_BUILD__)
+        if (e && e->n_used_ == 8 && e->n_expert_ >= 8 && e->n_expert_ <= 256 &&
+            gm::musa_route_top8(e->rl_, e->n_expert_, rows, ids, weights, e->st_)) {
+            return true;
+        }
+#endif
         return original_q4_route_card(e, il, rows, ids, weights);
+    }
     gm::route_groups(e->rl_, e->n_expert_, rows, ids, weights, c->buffer, e->st_);
     c->ready = true;
     return true;
@@ -550,11 +2008,86 @@ void shared_impl(E* e, const Layer& layer, int index, int rows, Orig orig, bool 
     const auto& gate = e->blocks_[index].sh_gate_inp;
     const auto& sh_gate = layer.sh_gate;
     const auto& sh_up = layer.sh_up;
+#if defined(__MUSA_BUILD__)
+    const auto* g_u4 = gm::imma_lookup_u4_dense(sh_gate.p);
+    const auto* u_u4 = gm::imma_lookup_u4_dense(sh_up.p);
+    const auto* d_u4 = gm::imma_lookup_u4_dense(down.p);
+    if (gm::imma_lookup_u8(down.p) || gm::imma_lookup_u8(sh_gate.p) || gm::imma_lookup_u8(sh_up.p) ||
+        d_u4 || g_u4 || u_u4) {
+        const float limit = e->clamp_shexp_[index];
+        // Wave F4: When defer_sum is active and routed experts run U4 imma_u4_moe_decode immediately next,
+        // append the Shared Expert as assignment(s) [rr .. rr + rows - 1] inside moe_card (eliminates 80 launches!).
+        if constexpr (std::is_same_v<E, Qwen4>) {
+            const bool can_append_sh =
+                defer_sum && g_u4 && u_u4 && d_u4 && rows >= 1 && rows <= 31 &&
+                e->xn_ && e->g_ && e->fo_ && e->all_cached() && !e->bell_ && !e->card_far_ &&
+                !e->opt_.dump && !gm::tp2_is_ready() && !gm::sym_ep2_is_ready() &&
+                rows * e->n_used_ <= e->card_rows() && e->n_ff_shexp_ == 512 &&
+                gm::imma_lookup_u4_experts(e, index) != nullptr &&
+                g_u4->n_in == e->n_embd_ && g_u4->n_out == 512 &&
+                u_u4->n_in == e->n_embd_ && u_u4->n_out == 512 &&
+                d_u4->n_in == 512 && d_u4->n_out == e->n_embd_ &&
+                ((reinterpret_cast<uintptr_t>(e->g_) & 15u) == 0u);
+            if (can_append_sh) {
+                const bool sh_already_done =
+                    (g_moe_xn_cache.valid && g_moe_xn_cache.eng == e &&
+                     g_moe_xn_cache.rows == rows && g_moe_xn_cache.sh_gate_done_layer == index);
+                if (!sh_already_done && !e->fuse_sh_gate(layer, index, rows))
+                    e->lin(gate, e->xn_, e->sg_, rows, nullptr);
+                g_deferred_shared = {};
+                g_deferred_shared.eng = e;
+                g_deferred_shared.layer = index;
+                g_deferred_shared.rows = rows;
+                g_deferred_shared.app = {g_u4, u_u4, d_u4, e->g_, e->fo_, limit,
+                                         sh_gate.scale, sh_up.scale, down.scale};
+                g_deferred_shared.valid = true;
+                return;
+            }
+        }
+        bool fused_gu = false;
+        if (g_u4 && u_u4 && rows >= 1 && rows < 32 && e->xn_ && e->h_) {
+            size_t ds_bytes = 0;
+            void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+            if (ds) {
+                const size_t work_bytes = imma_work_scratch_bytes(ds_bytes);
+                const gm::ImmaCompactX* pq =
+                    (g_moe_xn_cache.valid && g_moe_xn_cache.eng == e &&
+                     g_moe_xn_cache.xn == e->xn_ && g_moe_xn_cache.rows == rows)
+                        ? &g_moe_xn_cache.cx
+                        : nullptr;
+                fused_gu = gm::imma_u4_shared_gate_up_swiglu(
+                    *g_u4, *u_u4, e->xn_, nullptr, e->h_, rows, limit, ds, work_bytes, e->st_,
+                    sh_gate.scale, sh_up.scale, pq);
+            }
+        }
+        if (!fused_gu) {
+            e->lin_pair(sh_gate, sh_up, e->xn_, e->g_, e->u_, rows, nullptr);
+            swiglu_clamp(e->g_, e->u_, e->h_, rows * down.n_in, limit, e->st_);
+        }
+        e->lin(down, e->h_, e->fo_, rows, nullptr);
+        if constexpr (std::is_same_v<E, Qwen4>) {
+            const bool sh_already_done =
+                (g_moe_xn_cache.valid && g_moe_xn_cache.eng == e &&
+                 g_moe_xn_cache.rows == rows && g_moe_xn_cache.sh_gate_done_layer == index);
+            if (!sh_already_done && !e->fuse_sh_gate(layer, index, rows))
+                e->lin(gate, e->xn_, e->sg_, rows, nullptr);
+        } else {
+            e->lin(gate, e->xn_, e->sg_, rows, nullptr);
+        }
+        if (!defer_sum) mul_sigmoid(e->fo_, e->sg_, down.n_out, rows, 1, true, e->st_);
+        return;
+    }
+#endif
     const bool q5_down = down.type == ggml_q5_K;
     const bool q8_down = down.type == ggml_q8_0;
     const bool gate_f32 = gate.type == ggml_f32;
     const bool gate_bf16 = gate.type == ggml_bf16;
-    if (rows < 1 || rows > gm::max_rows || (!q8_down && !q5_down) || (q8_down && defer_sum) ||
+#if defined(__MUSA_BUILD__)
+    constexpr int kSharedMaxRows = 8;
+#else
+    constexpr int kSharedMaxRows = gm::max_rows;
+#endif
+    if (rows < 1 || rows > kSharedMaxRows || (!q8_down && !q5_down) || (q8_down && defer_sum) ||
         down.n_in != 512 || down.scale != 1.0f || (!gate_f32 && !gate_bf16) || gate.n_in != gm::fp32_k ||
         gate.n_out != 1 || gate.scale != 1.0f || e->n_ff_shexp_ != down.n_in || !native_mmvq_multi_exact() ||
         (q8_down && native_q8_0_packed_lookup(down.p, nullptr, nullptr, nullptr, nullptr))) {
@@ -617,6 +2150,9 @@ void shared(Qwen35* e, const Layer& layer, int index, int rows) {
 
 #if defined(__MUSA_BUILD__)
 bool q4_moe_sum_later(const Qwen4* e, int n) {
+    // Under Wave E TP=2/EP=2 or Wave E-Sym EP=2, expert sums are accumulated directly
+    // into e->fo_ (after moe_shared finishes mul_sigmoid), so never defer expert sum.
+    if (gm::tp2_is_ready() || gm::sym_ep2_is_ready()) return false;
     if (original_q4_moe_sum_later(e, n)) return true;
     // On MUSA --no-graphs (!opt_.graphs && !recording_), each layer runs moe_shared ->
     // moe_card -> layer_tail strictly sequentially on e->st_, so deferring expert sum into
@@ -647,6 +2183,121 @@ void q4_shared(Qwen4* e, const Layer& layer, int index, int rows) {
 // Up runs our single-CTA 32-column zero-fence kernel. (HIP RDNA2 uses native fused GR directly.)
 void q4_gr_finish(Qwen4* e, const Qwen4::GrWeights& w, bool q_first,
                   float* out_mixed, void* out_xq, float* out_inj, int n) {
+    g_moe_xn_cache.valid = false;
+    auto make_gr_desc = [](const Dev& d, gm::ImmaGrMatDesc* out) noexcept -> bool {
+        if (!d.p || !out) return false;
+        if (const auto* u4 = gm::imma_lookup_u4_dense(d.p)) {
+            out->base = u4->base;
+            out->scales_off = u4->scales_off;
+            out->wsums_off = u4->wsums_off;
+            out->n_in = u4->n_in;
+            out->n_out = u4->n_out;
+            out->n_out_padded = (u4->n_out_padded > 0) ? u4->n_out_padded : u4->n_out;
+            out->is_u4 = true;
+            out->out_scale = d.scale;
+            return true;
+        }
+        if (const auto* u8 = gm::imma_lookup_u8(d.p)) {
+            out->base = u8->base;
+            out->scales_off = u8->scales_off;
+            out->wsums_off = u8->wsums_off;
+            out->n_in = u8->n_in;
+            out->n_out = u8->n_out;
+            out->n_out_padded = (u8->n_out_padded > 0) ? u8->n_out_padded : u8->n_out;
+            out->is_u4 = false;
+            out->out_scale = d.scale;
+            return true;
+        }
+        return false;
+    };
+    auto is_imma_ptr = [](const void* p) noexcept -> bool {
+        return p && (gm::imma_lookup_u8(p) != nullptr || gm::imma_lookup_u4_dense(p) != nullptr);
+    };
+
+    gm::ImmaGrMatDesc wd{}, wu{};
+    const bool fused_inj = (w.down_inject.p != nullptr);
+    const bool has_down_imma = fused_inj ? make_gr_desc(w.down_inject, &wd)
+                                         : (!w.inject.p && make_gr_desc(w.down, &wd));
+    const bool has_up_imma = make_gr_desc(w.up, &wu);
+
+    // Wave F2: 2-launch fused IMMA/DP4A Hyper-Connection GR (rows 1..31):
+    //   1) K4-Split (80 CTAs, 0 atomic) hc_down + SiLU(v/hc) + raw inject + inline CompactX(gr_lo_)
+    //   2) 64-CTA full-width hc_up + sigmoid(gate)*gr_xn + stream mean (zero gr_gate_ write, kills 80x 1-CTA __shfl!)
+    if (n >= 1 && n < 32 && has_down_imma && has_up_imma && e->gr_xn_ && e->gr_lo_ && out_mixed) {
+        size_t ds_bytes = 0;
+        void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+        const size_t work_bytes = imma_work_scratch_bytes(ds_bytes);
+        gm::ImmaCompactX lo_cx{};
+        if (ds &&
+            gm::imma_gr_down_silu_split_compact(wd, e->gr_xn_, e->gr_lo_, out_inj,
+                                                e->hc_lr_, e->hc_, fused_inj, n,
+                                                ds, work_bytes, e->st_, &lo_cx) &&
+            gm::imma_gr_up_gate_mean(wu, lo_cx, e->gr_xn_, out_mixed,
+                                     e->n_embd_, e->hc_, n, e->st_)) {
+            if (out_xq && e->n_embd_ % 32 == 0) {
+                // Poka-Yoke: skip redundant Q8_1 quantization into out_xq ONLY when every downstream
+                // consumer of e->xn_ for this exact hc_attn / hc_ffn site is verified IMMA-repacked.
+                bool skip_out_xq = false;
+                if (out_mixed == e->xn_) {
+                    const int il_lo = std::max(0, e->lo_);
+                    const int il_hi = std::min<int>(int(e->blocks_.size()), e->hi_);
+                    for (int il = il_lo; il < il_hi; ++il) {
+                        const auto& B = e->blocks_[size_t(il)];
+                        if (&B.hc_attn == &w) {
+                            if (B.gdn) {
+                                skip_out_xq =
+                                    (!B.wqkv_gate.p || is_imma_ptr(B.wqkv_gate.p)) &&
+                                    (!B.wqkv.p || is_imma_ptr(B.wqkv.p)) &&
+                                    (!B.wz.p || is_imma_ptr(B.wz.p)) &&
+                                    (!B.beta_alpha.p || is_imma_ptr(B.beta_alpha.p)) &&
+                                    (!B.alpha.p || is_imma_ptr(B.alpha.p)) &&
+                                    (!B.beta.p || is_imma_ptr(B.beta.p));
+                            } else {
+                                skip_out_xq =
+                                    (!B.wq.p || is_imma_ptr(B.wq.p)) &&
+                                    (!B.wk.p || is_imma_ptr(B.wk.p)) &&
+                                    (!B.wv.p || is_imma_ptr(B.wv.p)) &&
+                                    (!B.idx_q_proj.p || is_imma_ptr(B.idx_q_proj.p)) &&
+                                    (!B.idx_k_proj.p || is_imma_ptr(B.idx_k_proj.p));
+                            }
+                            break;
+                        }
+                        if (&B.hc_ffn == &w && il < int(e->layers_.size())) {
+                            const auto& L = e->layers_[size_t(il)];
+                            skip_out_xq =
+                                (!L.gate_inp.p || is_imma_ptr(L.gate_inp.p)) &&
+                                (!L.sh_gate.p || is_imma_ptr(L.sh_gate.p)) &&
+                                (!L.sh_up.p || is_imma_ptr(L.sh_up.p)) &&
+                                (!L.sh_down.p || is_imma_ptr(L.sh_down.p)) &&
+                                (gm::imma_lookup_u4_experts(e, il) != nullptr);
+                            break;
+                        }
+                    }
+                }
+                if (!skip_out_xq) {
+                    if (!gm::quantize_q8_1_musa(out_mixed, out_xq, e->n_embd_, n, e->st_))
+                        original_quantize(out_mixed, out_xq, e->n_embd_, n, e->st_);
+                }
+            }
+            return;
+        }
+    }
+
+    if (gm::imma_lookup_u8(w.down_inject.p) || gm::imma_lookup_u8(w.down.p) || gm::imma_lookup_u8(w.up.p) ||
+        gm::imma_lookup_u4_dense(w.down_inject.p) || gm::imma_lookup_u4_dense(w.down.p) || gm::imma_lookup_u4_dense(w.up.p)) {
+        if (w.down_inject.p) {
+            e->lin(w.down_inject, e->gr_xn_, e->gr_lo_inj_, n, q_first ? e->q8_ : nullptr);
+            q4_gr_split_silu_quant(e->gr_lo_inj_, e->gr_lo_, nullptr, out_inj, e->hc_lr_, e->hc_, n, e->st_);
+        } else {
+            e->lin(w.down, e->gr_xn_, e->gr_lo_, n, q_first ? e->q8_ : nullptr);
+            if (w.inject.p && out_inj)
+                e->lin(w.inject, e->gr_xn_, out_inj, n, q_first ? e->q8_ : nullptr);
+            q4_gr_silu_quant(e->gr_lo_, nullptr, e->hc_lr_, e->hc_, n, e->st_);
+        }
+        e->lin(w.up, e->gr_lo_, e->gr_gate_, n, nullptr);
+        q4_gr_gate_mean_quant(e->gr_xn_, e->gr_gate_, out_mixed, out_xq, e->n_embd_, e->hc_, n, e->st_);
+        return;
+    }
     if (n < 1 || n > 8) {
         original_q4_gr_finish(e, w, q_first, out_mixed, out_xq, out_inj, n);
         return;
@@ -737,11 +2388,148 @@ void q4_gr_finish(Qwen4* e, const Qwen4::GrWeights& w, bool q_first,
     q4_gr_gate_mean_quant(e->gr_xn_, e->gr_gate_, out_mixed, out_xq, e->n_embd_, e->hc_, n, e->st_);
 }
 
+bool q4_gr_should_skip_out_xq(Qwen4* e, const Qwen4::GrWeights& w, float* out_mixed, void* out_xq, int n) noexcept {
+    if (!out_xq || (e->n_embd_ % 32) != 0 || n >= 32 || out_mixed != e->xn_) return false;
+    auto is_imma_ptr = [](const void* p) noexcept -> bool {
+        return p && (gm::imma_lookup_u8(p) != nullptr || gm::imma_lookup_u4_dense(p) != nullptr);
+    };
+    const int il_lo = std::max(0, e->lo_);
+    const int il_hi = std::min<int>(int(e->blocks_.size()), e->hi_);
+    for (int il = il_lo; il < il_hi; ++il) {
+        const auto& B = e->blocks_[size_t(il)];
+        if (&B.hc_attn == &w) {
+            if (B.gdn) {
+                return (!B.wqkv_gate.p || is_imma_ptr(B.wqkv_gate.p)) &&
+                       (!B.wqkv.p || is_imma_ptr(B.wqkv.p)) &&
+                       (!B.wz.p || is_imma_ptr(B.wz.p)) &&
+                       (!B.beta_alpha.p || is_imma_ptr(B.beta_alpha.p)) &&
+                       (!B.alpha.p || is_imma_ptr(B.alpha.p)) &&
+                       (!B.beta.p || is_imma_ptr(B.beta.p));
+            }
+            return (!B.wq.p || is_imma_ptr(B.wq.p)) &&
+                   (!B.wk.p || is_imma_ptr(B.wk.p)) &&
+                   (!B.wv.p || is_imma_ptr(B.wv.p)) &&
+                   (!B.idx_q_proj.p || is_imma_ptr(B.idx_q_proj.p)) &&
+                   (!B.idx_k_proj.p || is_imma_ptr(B.idx_k_proj.p));
+        }
+        if (&B.hc_ffn == &w && il < int(e->layers_.size())) {
+            const auto& L = e->layers_[size_t(il)];
+            return (!L.gate_inp.p || is_imma_ptr(L.gate_inp.p)) &&
+                   (!L.sh_gate.p || is_imma_ptr(L.sh_gate.p)) &&
+                   (!L.sh_up.p || is_imma_ptr(L.sh_up.p)) &&
+                   (!L.sh_down.p || is_imma_ptr(L.sh_down.p)) &&
+                   (gm::imma_lookup_u4_experts(e, il) != nullptr);
+        }
+    }
+    return false;
+}
+
+bool q4_gr_make_desc(const Dev& d, gm::ImmaGrMatDesc* out) noexcept {
+    if (!d.p || !out) return false;
+    if (const auto* u4 = gm::imma_lookup_u4_dense(d.p)) {
+        out->base = u4->base;
+        out->scales_off = u4->scales_off;
+        out->wsums_off = u4->wsums_off;
+        out->n_in = u4->n_in;
+        out->n_out = u4->n_out;
+        out->n_out_padded = (u4->n_out_padded > 0) ? u4->n_out_padded : u4->n_out;
+        out->is_u4 = true;
+        out->out_scale = d.scale;
+        return true;
+    }
+    if (const auto* u8 = gm::imma_lookup_u8(d.p)) {
+        out->base = u8->base;
+        out->scales_off = u8->scales_off;
+        out->wsums_off = u8->wsums_off;
+        out->n_in = u8->n_in;
+        out->n_out = u8->n_out;
+        out->n_out_padded = (u8->n_out_padded > 0) ? u8->n_out_padded : u8->n_out;
+        out->is_u4 = false;
+        out->out_scale = d.scale;
+        return true;
+    }
+    return false;
+}
+
+// Wave F3: 3-launch end-to-end fused Hyper-Connection GR (q4_gr_norm_compact_musa ->
+// k4_seg_partial -> finish_up_gate_mean), eliminating BOTH 81x fast_quant_compact_u8(8192)
+// AND 81x imma_gr_down_k4_finish_silu_quant_kernel (-162 Graph nodes!).
+bool q4_gr_try_seg_fused(Qwen4* e, const Qwen4::GrWeights& w, float* r_io,
+                         const float* block_out, const float* prev_inj,
+                         float* out_mixed, void* out_xq, float* out_inj,
+                         int n, bool write_prev) {
+    if (!e || n < 1 || n >= 32 || e->n_embd_ != 2048 || e->hc_ != 4 ||
+        e->hc_lr_ < 16 || e->hc_lr_ > 256 || !e->gr_xn_ || !out_mixed || !w.norm.p) {
+        return false;
+    }
+    gm::ImmaGrMatDesc wd{}, wu{};
+    const bool fused_inj = (w.down_inject.p != nullptr);
+    const bool has_down = fused_inj ? q4_gr_make_desc(w.down_inject, &wd)
+                                    : (!w.inject.p && q4_gr_make_desc(w.down, &wd));
+    if (!has_down || !q4_gr_make_desc(w.up, &wu)) return false;
+
+    size_t ds_bytes = 0;
+    void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+    const size_t work_bytes = imma_work_scratch_bytes(ds_bytes);
+    gm::ImmaSegCompactX seg_cx{};
+    if (!ds || !gm::imma_carve_seg_compact_x(ds, work_bytes, e->n_embd_, e->hc_, n, &seg_cx)) {
+        return false;
+    }
+    void* part_ptr = static_cast<uint8_t*>(ds) + seg_cx.used_bytes;
+    const size_t part_bytes = work_bytes - seg_cx.used_bytes;
+    const int n_pad = (wd.n_out_padded > 0) ? wd.n_out_padded : wd.n_out;
+    if (gm::imma_align16(size_t(n) * 4u * size_t(n_pad) * sizeof(float)) > part_bytes) {
+        return false;
+    }
+    const bool fuse_pending_combine =
+        !write_prev && g_pending_moe_combine.valid &&
+        g_pending_moe_combine.r == r_io && g_pending_moe_combine.rows == n &&
+        g_pending_moe_combine.n_embd == e->n_embd_ && g_pending_moe_combine.hc == e->hc_ &&
+        g_pending_moe_combine.stream == e->st_;
+    if (fuse_pending_combine) {
+        const auto pm = g_pending_moe_combine;
+        g_pending_moe_combine = {};
+        if (!gm::q4_moe_combine_gr_norm_compact_musa(
+                r_io, pm.fo, pm.sg, pm.d, pm.w, pm.inject, static_cast<const float*>(w.norm.p),
+                e->gr_xn_, seg_cx.seg_u32, seg_cx.seg_scales, seg_cx.seg_sums,
+                e->n_embd_, pm.n_used, e->hc_, n, e->rms_eps_, e->st_)) {
+            g_pending_moe_combine = pm;
+            flush_pending_moe_combine();
+            return false;
+        }
+    } else {
+        flush_pending_moe_combine();
+        if (!gm::q4_gr_norm_compact_musa(r_io, block_out, prev_inj, static_cast<const float*>(w.norm.p),
+                                         e->gr_xn_, seg_cx.seg_u32, seg_cx.seg_scales, seg_cx.seg_sums,
+                                         e->n_embd_, e->hc_, n, e->rms_eps_, write_prev, e->st_)) {
+            return false;
+        }
+    }
+    if (!gm::imma_gr_down_k4_seg_and_up_gate_mean(wd, wu, seg_cx, e->gr_xn_, e->gr_lo_, out_inj,
+                                                  out_mixed, e->hc_lr_, e->n_embd_, e->hc_,
+                                                  fused_inj, part_ptr, part_bytes, e->st_)) {
+        return false;
+    }
+    if (out_xq && (e->n_embd_ % 32) == 0 && !q4_gr_should_skip_out_xq(e, w, out_mixed, out_xq, n)) {
+        if (!gm::quantize_q8_1_musa(out_mixed, out_xq, e->n_embd_, n, e->st_))
+            original_quantize(out_mixed, out_xq, e->n_embd_, n, e->st_);
+    }
+    return true;
+}
+
 void q4_gr_read_musa(Qwen4* e, const Qwen4::GrWeights& w, const float* r_in,
                      float* out_mixed, void* out_xq, float* out_inj, int n) {
+    g_moe_xn_cache = {};
+    g_deferred_shared = {};
+    if (q4_gr_try_seg_fused(e, w, const_cast<float*>(r_in), nullptr, nullptr,
+                            out_mixed, out_xq, out_inj, n, false)) {
+        return;
+    }
+    flush_pending_moe_combine();
     constexpr int kMmqStageRows = 32;
     auto needs_q8 = [&](const Dev& d) {
         return d.p && d.type != ggml_f32 && d.type != ggml_bf16 &&
+               !gm::imma_lookup_u8(d.p) && !gm::imma_lookup_u4_dense(d.p) &&
                !(e->mmq_ && n >= kMmqStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
     };
     const Dev& w_first = w.down_inject.p ? w.down_inject : w.down;
@@ -757,9 +2545,17 @@ void q4_gr_read_musa(Qwen4* e, const Qwen4::GrWeights& w, const float* r_in,
 void q4_gr_read_after_write_musa(Qwen4* e, const Qwen4::GrWeights& w, float* r_io,
                                  const float* block_out, const float* prev_inj,
                                  float* out_mixed, void* out_xq, float* out_inj, int n) {
+    g_moe_xn_cache = {};
+    g_deferred_shared = {};
+    flush_pending_moe_combine();
+    if (q4_gr_try_seg_fused(e, w, r_io, block_out, prev_inj,
+                            out_mixed, out_xq, out_inj, n, true)) {
+        return;
+    }
     constexpr int kMmqStageRows = 32;
     auto needs_q8 = [&](const Dev& d) {
         return d.p && d.type != ggml_f32 && d.type != ggml_bf16 &&
+               !gm::imma_lookup_u8(d.p) && !gm::imma_lookup_u4_dense(d.p) &&
                !(e->mmq_ && n >= kMmqStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
     };
     const Dev& w_first = w.down_inject.p ? w.down_inject : w.down;
@@ -782,6 +2578,14 @@ void q4_moe_combine_gr_write_seam(float* r, const float* fo, const float* sg, co
                                   const float* w, const float* down_scale, const int32_t* ids,
                                   const float* inject, float* tap_out, int64_t tap_stride,
                                   int n_embd, int n_used, int hc, int rows, void* stream) {
+    if (g_allow_defer_moe_combine && !tap_out && !down_scale &&
+        n_embd == 2048 && hc == 4 && n_used == 8 && rows >= 1 && rows <= 31 &&
+        r && fo && sg && d && w && inject && stream) {
+        flush_pending_moe_combine();
+        g_pending_moe_combine = {r, fo, sg, d, w, inject, n_embd, n_used, hc, rows, stream, true};
+        return;
+    }
+    flush_pending_moe_combine();
     if (gm::q4_moe_combine_gr_write_musa(r, fo, sg, d, w, down_scale, ids, inject, tap_out, tap_stride,
                                          n_embd, n_used, hc, rows, stream)) return;
     original_q4_moe_combine_gr_write(r, fo, sg, d, w, down_scale, ids, inject, tap_out, tap_stride,
@@ -789,6 +2593,87 @@ void q4_moe_combine_gr_write_seam(float* r, const float* fo, const float* sg, co
 }
 
 bool q4_lin_mixed(Qwen4* e, const Dev* const* ws, float* const* ys, int count, int n) {
+    if (e && ws && ys && count >= 2 && count <= 8) {
+        for (int i = 0; i < count; ++i) {
+            if (ws[i] && ws[i]->p && gm::tp2_lookup_dense(ws[i]->p)) {
+                return false;
+            }
+        }
+        const gm::ImmaU4DenseMeta* u4s[8]{};
+        const gm::ImmaU8Meta* u8s[8]{};
+        float oscales[8]{};
+        bool any_imma = false, all_imma = true, all_u8 = true;
+        for (int i = 0; i < count; ++i) {
+            u4s[i] = (ws[i] && ws[i]->p) ? gm::imma_lookup_u4_dense(ws[i]->p) : nullptr;
+            u8s[i] = (ws[i] && ws[i]->p) ? gm::imma_lookup_u8(ws[i]->p) : nullptr;
+            oscales[i] = ws[i] ? ws[i]->scale : 1.0f;
+            if (u4s[i] || u8s[i]) any_imma = true;
+            else all_imma = false;
+            if (!u8s[i]) all_u8 = false;
+        }
+        if (any_imma) {
+            if (all_imma && ws[0]) {
+                const int n_in = ws[0]->n_in;
+                bool ok_m = (n_in > 0);
+                for (int i = 0; i < count && ok_m; ++i) {
+                    if (!ys[i] || ws[i]->n_in != n_in) ok_m = false;
+                }
+                if (ok_m && n >= 1 && n <= 2 && n_in == 2048 && (count == 2 || count == 3 || count == 5) && e->xn_) {
+                    // Wave F3/F5.1: 1-launch heterogeneous U4+U8 mixed decode with inline 8 KiB/row FP32 quant (0 LMEM!).
+                    // (rows >= 3 uses 1x fast_quant + Native IMMA Tensor Core m16n8k16 for higher ALU throughput!)
+                    gm::ImmaGrMatDesc mats[5]{};
+                    for (int i = 0; i < count; ++i) {
+                        if (u4s[i]) {
+                            mats[i] = {u4s[i]->base, u4s[i]->scales_off, u4s[i]->wsums_off,
+                                       u4s[i]->n_in, u4s[i]->n_out,
+                                       (u4s[i]->n_out_padded > 0) ? u4s[i]->n_out_padded : u4s[i]->n_out,
+                                       true, oscales[i]};
+                        } else {
+                            mats[i] = {u8s[i]->base, u8s[i]->scales_off, u8s[i]->wsums_off,
+                                       u8s[i]->n_in, u8s[i]->n_out,
+                                       (u8s[i]->n_out_padded > 0) ? u8s[i]->n_out_padded : u8s[i]->n_out,
+                                       false, oscales[i]};
+                        }
+                    }
+                    if (gm::imma_mixed_u4u8_decode(mats, ys, count, e->xn_, n, e->st_)) {
+                        return true;
+                    }
+                }
+                if (ok_m && n >= 1 && n < 32 && e->xn_) {
+                    // Wave F: Unified U4+U8 mixed decode sharing ONE compact FP32 X quantization!
+                    size_t ds_bytes = 0;
+                    void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+                    const size_t work_bytes = imma_work_scratch_bytes(ds_bytes);
+                    gm::ImmaCompactX cx{};
+                    if (ds && gm::imma_quant_compact_u8(e->xn_, nullptr, n_in, n, ds, work_bytes, e->st_, &cx)) {
+                        bool ok_all = true;
+                        for (int i = 0; i < count && ok_all; ++i) {
+                            if (u4s[i]) ok_all = gm::imma_u4_dense_decode_prequant(*u4s[i], cx, ys[i], e->st_, oscales[i]);
+                            else ok_all = gm::imma_u8_decode_prequant(*u8s[i], cx, ys[i], e->st_, oscales[i]);
+                        }
+                        if (ok_all) return true;
+                    }
+                } else if (ok_m && all_u8 && n >= 32 && e->xn_ && e->mqx_ &&
+                           !e->prompt_lent_ && !e->work_lent_ && e->mqx_bytes_ > 0) {
+                    const size_t per_row = gm::imma_u8_x_scratch_bytes(n_in, 64) / 64u + 64u;
+                    const int cap_rows = int(std::min<size_t>(size_t(n), e->mqx_bytes_ / std::max<size_t>(per_row, 1u)));
+                    const int step = std::max(64, (cap_rows / 64) * 64);
+                    if (step > 0 && gm::imma_u8_x_scratch_bytes(n_in, std::min(n, step)) <= e->mqx_bytes_) {
+                        for (int r0 = 0; r0 < n; r0 += step) {
+                            const int m = std::min(step, n - r0);
+                            float* ys_off[8]{};
+                            for (int i = 0; i < count; ++i) ys_off[i] = ys[i] + size_t(r0) * size_t(ws[i]->n_out);
+                            gm::imma_u8_prefill_multi(u8s, ys_off, count,
+                                                      e->xn_ + size_t(r0) * size_t(n_in), m,
+                                                      e->mqx_, e->mqx_bytes_, e->st_, oscales);
+                        }
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
     // On MTT S80 (mp_21, warpSize=128, l2CacheSize=0), fuse 2..8 heterogeneous Q8_0/K-quant
     // projections for n=1..8 into ONE 128-lane launch (eliminating both 1-row/CTA upstream
     // native_mmvq_mixed/many x re-reads at n=1 and multi-launch splits at n>=2).
@@ -853,6 +2738,128 @@ void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const 
         original_lin(e, w, x, y, rows, xq, rows_per_x, xq_is_half);
         return;
     }
+#if defined(__MUSA_BUILD__)
+    if (const auto* tp2w = gm::tp2_lookup_dense(w.p)) {
+        if (rows_per_x == 0 || rows_per_x == w.n_out) {
+            void* sc = nullptr;
+            size_t sc_bytes = 0;
+            if (rows >= 32 && e->mqx_ && !e->prompt_lent_ && !e->work_lent_ && e->mqx_bytes_ > 0) {
+                sc = e->mqx_;
+                sc_bytes = e->mqx_bytes_;
+            } else {
+                sc = gm::imma_lookup_decode_scratch(e, &sc_bytes);
+            }
+            if (sc && gm::tp2_dense_forward(*tp2w, x, y, rows, w.scale, sc, sc_bytes, e->st_)) {
+                return;
+            }
+        }
+    }
+    if (const auto* u4 = gm::imma_lookup_u4_dense(w.p)) {
+        if (rows_per_x == 0 || rows_per_x == w.n_out) {
+            size_t ds_bytes = 0;
+            void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+            const size_t work_bytes = imma_work_scratch_bytes(ds_bytes);
+            // Only treat xq as authoritative when xq != e->xq_ (e.g., e->q8_ from mul_sigmoid / GDN finish);
+            // when x == e->xn_ && xq == e->xq_, FP32 e->xn_ is strictly higher precision and allows q4_gr_finish
+            // to skip redundant Q8_1 quantization into e->xq_.
+            const void* imma_xq = (x && x == e->xn_ && xq == e->xq_) ? nullptr : xq;
+            if (rows >= 1 && rows < 32) {
+                if (ds && gm::imma_u4_dense_decode(*u4, x, y, rows, e->st_, ds, work_bytes, imma_xq, w.scale)) {
+                    return;
+                }
+            } else if (rows >= 32) {
+                if (e->mqx_ && !e->prompt_lent_ && !e->work_lent_ && e->mqx_bytes_ > 0) {
+                    const size_t per_row = gm::imma_u4_x_per256_bytes(w.n_in, 64) / 64u + 64u;
+                    const int cap_rows = int(std::min<size_t>(size_t(rows), e->mqx_bytes_ / std::max<size_t>(per_row, 1u)));
+                    const int step = std::max(64, (cap_rows / 64) * 64);
+                    if (step > 0 && gm::imma_u4_x_per256_bytes(w.n_in, std::min(rows, step)) <= e->mqx_bytes_) {
+                        for (int r0 = 0; r0 < rows; r0 += step) {
+                            const int m = std::min(step, rows - r0);
+                            gm::imma_u4_dense_prefill(*u4, x + size_t(r0) * size_t(w.n_in),
+                                                      y + size_t(r0) * size_t(w.n_out),
+                                                      m, e->mqx_, e->mqx_bytes_, e->st_, w.scale);
+                        }
+                        return;
+                    }
+                }
+                if (ds) {
+                    for (int r0 = 0; r0 < rows; r0 += 24) {
+                        const int m = std::min(24, rows - r0);
+                        gm::imma_u4_dense_decode(*u4, x + size_t(r0) * size_t(w.n_in),
+                                                 y + size_t(r0) * size_t(w.n_out),
+                                                 m, e->st_, ds, work_bytes, nullptr, w.scale);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    if (const auto* imma = gm::imma_lookup_u8(w.p)) {
+        if (rows_per_x == 0 || rows_per_x == w.n_out) {
+            size_t ds_bytes = 0;
+            void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+            const size_t work_bytes = imma_work_scratch_bytes(ds_bytes);
+            const void* imma_xq = (x && x == e->xn_ && xq == e->xq_) ? nullptr : xq;
+            if (rows >= 1 && rows < 32) {
+                // Wave F3: In Qwen4-35B-A3B, L.gate_inp is F32 while B.sh_gate_inp is BF16, so upstream
+                // Qwen4::fuse_sh_gate() returns false and calls lin(L.gate_inp, xn_, rl_, n) directly.
+                // Intercept here to fuse Router + sh_gate_inp into 1 launch AND populate isolated top-128 KiB
+                // g_moe_xn_cache so moe_shared & moe_card reuse CompactX(xn_) with ZERO redundant quant!
+                if (x && x == e->xn_ && y == e->rl_ && ds && ds_bytes >= kMoeXnCacheBytes + (size_t(128) << 10)) {
+                    if (auto* q4 = dynamic_cast<Qwen4*>(e)) {
+                        const int il_lo = std::max(0, q4->lo_);
+                        const int il_hi = std::min<int>(int(q4->layers_.size()), q4->hi_);
+                        for (int il = il_lo; il < il_hi; ++il) {
+                            if (q4->layers_[size_t(il)].gate_inp.p == w.p && il < int(q4->blocks_.size())) {
+                                const Dev& shg = q4->blocks_[size_t(il)].sh_gate_inp;
+                                if (shg.p && shg.n_out == 1 && shg.n_in == w.n_in && shg.scale == 1.0f &&
+                                    (shg.type == ggml_bf16 || shg.type == ggml_f32) && q4->sg_) {
+                                    void* xn_slot = static_cast<uint8_t*>(ds) + (ds_bytes - kMoeXnCacheBytes);
+                                    gm::ImmaCompactX cx{};
+                                    if (gm::imma_u8_router_and_shgate(*imma, shg.p, shg.type == ggml_bf16,
+                                                                      x, y, q4->sg_, rows,
+                                                                      xn_slot, kMoeXnCacheBytes, e->st_, w.scale, &cx)) {
+                                        g_moe_xn_cache = {e, e->xn_, rows, cx, true, il};
+                                        return;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (ds && gm::imma_u8_decode(*imma, x, y, rows, e->st_, ds, work_bytes,
+                                             nullptr, nullptr, imma_xq, w.scale, 1.0f)) {
+                    return;
+                }
+            } else if (rows >= 32) {
+                if (e->mqx_ && !e->prompt_lent_ && !e->work_lent_ && e->mqx_bytes_ > 0) {
+                    const size_t per_row = gm::imma_u8_x_scratch_bytes(w.n_in, 64) / 64u + 64u;
+                    const int cap_rows = int(std::min<size_t>(size_t(rows), e->mqx_bytes_ / std::max<size_t>(per_row, 1u)));
+                    const int step = std::max(64, (cap_rows / 64) * 64);
+                    if (step > 0 && gm::imma_u8_x_scratch_bytes(w.n_in, std::min(rows, step)) <= e->mqx_bytes_) {
+                        for (int r0 = 0; r0 < rows; r0 += step) {
+                            const int m = std::min(step, rows - r0);
+                            gm::imma_u8_prefill(*imma, x + size_t(r0) * size_t(w.n_in),
+                                                y + size_t(r0) * size_t(w.n_out),
+                                                m, e->mqx_, e->mqx_bytes_, e->st_, w.scale);
+                        }
+                        return;
+                    }
+                }
+                if (ds) {
+                    for (int r0 = 0; r0 < rows; r0 += 24) {
+                        const int m = std::min(24, rows - r0);
+                        gm::imma_u8_decode(*imma, x + size_t(r0) * size_t(w.n_in),
+                                           y + size_t(r0) * size_t(w.n_out), m, e->st_,
+                                           ds, work_bytes, nullptr, nullptr, nullptr, w.scale, 1.0f);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+#endif
 #if defined(STRATA_USE_HIP)
     // Use the prompt's planar INT8 buffer, not the decode Q8_1 image.
     const bool shape = (w.n_in == 2048 || w.n_in == 4096) && w.n_out > 0 && w.n_out % 64 == 0;
@@ -899,6 +2906,86 @@ void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const 
 }
 
 void lin_pair(Engine* e, const Dev& a, const Dev& b, const float* x, float* ya, float* yb, int rows, const void* xq) {
+#if defined(__MUSA_BUILD__)
+    if (gm::tp2_lookup_dense(a.p) || gm::tp2_lookup_dense(b.p)) {
+        e->lin(a, x, ya, rows, xq);
+        e->lin(b, x, yb, rows, xq);
+        return;
+    }
+    {
+        const auto* u4a = gm::imma_lookup_u4_dense(a.p);
+        const auto* u4b = gm::imma_lookup_u4_dense(b.p);
+        const auto* ia = gm::imma_lookup_u8(a.p);
+        const auto* ib = gm::imma_lookup_u8(b.p);
+        // Wave F2: 1-launch fused U8 Router (ffn_gate_inp) + BF16/F32 Shared Gate (sh_gate_inp, n_out=1).
+        // Quantizes FP32 xn ONCE into the isolated top 128 KiB xn_slot so downstream moe_shared &
+        // moe_card reuse it with ZERO redundant quantization and ZERO slow gemv_kernel<unsigned short>!
+        if (ia && !u4b && !ib && b.p && b.n_out == 1 && b.scale == 1.0f &&
+            (b.type == ggml_bf16 || b.type == ggml_f32) && a.n_in == b.n_in &&
+            rows >= 1 && rows < 32 && x && ya && yb && e->st_) {
+            size_t ds_bytes = 0;
+            void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+            if (ds && ds_bytes >= (size_t(256) << 10)) {
+                const bool cache_xn = (x == e->xn_) && (ds_bytes >= kMoeXnCacheBytes + (size_t(128) << 10));
+                void* q_buf = cache_xn ? static_cast<void*>(static_cast<uint8_t*>(ds) + (ds_bytes - kMoeXnCacheBytes))
+                                       : ds;
+                const size_t q_bytes = cache_xn ? kMoeXnCacheBytes : imma_work_scratch_bytes(ds_bytes);
+                gm::ImmaCompactX cx{};
+                if (gm::imma_u8_router_and_shgate(*ia, b.p, b.type == ggml_bf16, x, ya, yb,
+                                                  rows, q_buf, q_bytes, e->st_, a.scale, &cx)) {
+                    if (cache_xn) {
+                        g_moe_xn_cache = {e, e->xn_, rows, cx, true};
+                    }
+                    return;
+                }
+            }
+        }
+        if (u4a || u4b || ia || ib) {
+            if ((u4a || ia) && (u4b || ib) && a.n_in == b.n_in && ya && yb && e->st_) {
+                const auto first = reinterpret_cast<uintptr_t>(ya), second = reinterpret_cast<uintptr_t>(yb);
+                const auto bytes = size_t(first <= second ? a.n_out : b.n_out) * size_t(rows) * sizeof(float);
+                const bool disjoint = (first <= second ? second - first : first - second) >= bytes;
+                if (disjoint && rows >= 1 && rows < 32) {
+                    size_t ds_bytes = 0;
+                    void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
+                    const size_t work_bytes = imma_work_scratch_bytes(ds_bytes);
+                    const void* imma_xq = (x && x == e->xn_ && xq == e->xq_) ? nullptr : xq;
+                    gm::ImmaCompactX cx{};
+                    if (ds && gm::imma_quant_compact_u8(x, imma_xq, a.n_in, rows, ds, work_bytes, e->st_, &cx)) {
+                        const bool ok1 = u4a ? gm::imma_u4_dense_decode_prequant(*u4a, cx, ya, e->st_, a.scale)
+                                             : gm::imma_u8_decode_prequant(*ia, cx, ya, e->st_, a.scale);
+                        const bool ok2 = u4b ? gm::imma_u4_dense_decode_prequant(*u4b, cx, yb, e->st_, b.scale)
+                                             : gm::imma_u8_decode_prequant(*ib, cx, yb, e->st_, b.scale);
+                        if (ok1 && ok2) return;
+                    }
+                } else if (disjoint && ia && ib && rows >= 32 && x && e->mqx_ &&
+                           !e->prompt_lent_ && !e->work_lent_ && e->mqx_bytes_ > 0) {
+                    const gm::ImmaU8Meta* metas[2] = {ia, ib};
+                    const float oscales[2] = {a.scale, b.scale};
+                    const size_t per_row = gm::imma_u8_x_scratch_bytes(a.n_in, 64) / 64u + 64u;
+                    const int cap_rows = int(std::min<size_t>(size_t(rows), e->mqx_bytes_ / std::max<size_t>(per_row, 1u)));
+                    const int step = std::max(64, (cap_rows / 64) * 64);
+                    if (step > 0 && gm::imma_u8_x_scratch_bytes(a.n_in, std::min(rows, step)) <= e->mqx_bytes_) {
+                        for (int r0 = 0; r0 < rows; r0 += step) {
+                            const int m = std::min(step, rows - r0);
+                            float* ys_off[2] = {
+                                ya + size_t(r0) * size_t(a.n_out),
+                                yb + size_t(r0) * size_t(b.n_out),
+                            };
+                            gm::imma_u8_prefill_multi(metas, ys_off, 2,
+                                                      x + size_t(r0) * size_t(a.n_in), m,
+                                                      e->mqx_, e->mqx_bytes_, e->st_, oscales);
+                        }
+                        return;
+                    }
+                }
+            }
+            e->lin(a, x, ya, rows, xq);
+            e->lin(b, x, yb, rows, xq);
+            return;
+        }
+    }
+#endif
     // The audited callers provide Q8_1 for the common input. Keep the
     // original quantization and scaling paths for all other calls.
     static_assert(gm::max_rows == 16); // below the pinned upstream kStageRows (32)
@@ -935,6 +3022,859 @@ void lin_pair(Engine* e, const Dev& a, const Dev& b, const float* x, float* ya, 
     }
     original_lin_pair(e, a, b, x, ya, yb, rows, xq);
 }
+
+#if defined(__MUSA_BUILD__)
+void (*original_sym_step3)(Engine*, const int*, const int32_t*, int) = nullptr;
+void (*original_sym_eval)(Engine*, const int32_t*, int, bool) = nullptr;
+
+struct SymGraphLruSlot {
+    Engine* eng = nullptr;
+    std::vector<int> key;
+    void* exec = nullptr;
+};
+
+struct SymPpTelemetry {
+    std::atomic<uint64_t> eval_hits{0};
+    std::atomic<uint64_t> step3_hits{0};
+    std::atomic<uint64_t> bgen_beats{0};
+    std::atomic<uint64_t> graph_rec[2]{{0}, {0}};
+    std::atomic<uint64_t> graph_hit[2]{{0}, {0}};
+    std::atomic<uint64_t> graph_evict[2]{{0}, {0}};
+    std::atomic<uint64_t> graph_fail[2]{{0}, {0}};
+    std::atomic<bool> atexit_reg{false};
+};
+
+SymPpTelemetry& sym_pp_tel() noexcept {
+    static SymPpTelemetry t;
+    return t;
+}
+
+void sym_pp_register_tel_dump() noexcept {
+    auto& t = sym_pp_tel();
+    if (t.atexit_reg.exchange(true, std::memory_order_acq_rel)) return;
+    if (const char* dbg = std::getenv("HERD_DEBUG"); dbg && std::strcmp(dbg, "1") == 0) {
+        std::atexit([]() noexcept {
+            const auto& x = sym_pp_tel();
+            std::fprintf(stderr,
+                         "[herd-sym-pp] stats: eval=%llu step3=%llu bgen_beats=%llu "
+                         "gpu0(hit=%llu rec=%llu evict=%llu fail=%llu) "
+                         "gpu1(hit=%llu rec=%llu evict=%llu fail=%llu)\n",
+                         (unsigned long long)x.eval_hits.load(),
+                         (unsigned long long)x.step3_hits.load(),
+                         (unsigned long long)x.bgen_beats.load(),
+                         (unsigned long long)x.graph_hit[0].load(),
+                         (unsigned long long)x.graph_rec[0].load(),
+                         (unsigned long long)x.graph_evict[0].load(),
+                         (unsigned long long)x.graph_fail[0].load(),
+                         (unsigned long long)x.graph_hit[1].load(),
+                         (unsigned long long)x.graph_rec[1].load(),
+                         (unsigned long long)x.graph_evict[1].load(),
+                         (unsigned long long)x.graph_fail[1].load());
+        });
+    }
+}
+
+int sym_pp_graph_cap() noexcept {
+    static const int cap = [] {
+        // After eliminating local-memory spills in quantize_x_u4 and saw4 encode_kv_rows,
+        // each 20-layer Whole-Pass MUSA Graph takes only ~28 MiB -> cap=8 holds all GEN + BGEN2/4 graphs hot!
+        if (const char* v = std::getenv("HERD_MUSA_SYM_GRAPH_CAP")) {
+            const int n = std::atoi(v);
+            if (n >= 0 && n <= 16) return n;
+        }
+        return 8;
+    }();
+    return cap;
+}
+
+std::vector<SymGraphLruSlot>& sym_graph_lru(int dev) noexcept {
+    static std::vector<SymGraphLruSlot> lru[2];
+    return lru[(dev != 0) ? 1 : 0];
+}
+
+void sym_graph_evict_one(Engine* e, int dev) noexcept {
+    auto& lru = sym_graph_lru(dev);
+    // Drop stale entries belonging to other/destroyed engines or already cleared by drop_recordings()
+    while (!lru.empty()) {
+        SymGraphLruSlot front = std::move(lru.front());
+        lru.erase(lru.begin());
+        if (front.eng != e || !front.exec) continue;
+        auto it_map = e->step_passes_.find(front.key);
+        const bool in_map = (it_map != e->step_passes_.end() && it_map->second == front.exec);
+        auto it_vec = std::find(e->graphs_.begin(), e->graphs_.end(), front.exec);
+        if (!in_map && it_vec == e->graphs_.end()) continue;
+        // Synchronize stream before destroying an in-flight GraphExec on MUSA 4.3
+        (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e->st_));
+        if (in_map) it_map->second = nullptr;
+        if (it_vec != e->graphs_.end()) e->graphs_.erase(it_vec);
+        e->rec_made_.erase(front.exec);
+        (void)cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(front.exec));
+        (void)cudaGetLastError();
+        sym_pp_tel().graph_evict[dev].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+}
+
+// Helper: capture or replay a whole-pass MUSA Graph on `e->st_` with per-card 2-slot LRU eviction
+// and full Engine::graphs_/rec_made_ ownership so drop_recordings() and ~Engine() reclaim cleanly.
+template <class Fn>
+void sym_pp_exec_graph(Engine* e, const std::vector<int>& wkey, bool allow_graph, Fn&& work) {
+    const int cap = sym_pp_graph_cap();
+    if (!allow_graph || cap <= 0) {
+        work();
+        return;
+    }
+    const int dev = (e->device_ != 0) ? 1 : 0;
+    auto& lru = sym_graph_lru(dev);
+    void*& cached = e->step_passes_[wkey];
+    if (cached) {
+        const auto lerr = cudaGraphLaunch(static_cast<cudaGraphExec_t>(cached), static_cast<cudaStream_t>(e->st_));
+        if (lerr == cudaSuccess) {
+            sym_pp_tel().graph_hit[dev].fetch_add(1, std::memory_order_relaxed);
+            // Promote to MRU
+            for (size_t i = 0; i < lru.size(); ++i) {
+                if (lru[i].eng == e && lru[i].exec == cached) {
+                    if (i + 1 < lru.size()) {
+                        auto item = std::move(lru[i]);
+                        lru.erase(lru.begin() + ptrdiff_t(i));
+                        lru.push_back(std::move(item));
+                    }
+                    break;
+                }
+            }
+            return;
+        }
+        (void)cudaGetLastError();
+    }
+
+    // Reclaim any stray upstream per-layer recordings before allocating a Whole-Pass Graph.
+    if (e->graphs_.size() > lru.size()) {
+        ++e->rec_call_;
+        e->drop_recordings();
+        lru.clear();
+    }
+    // Enforce per-card 2-slot Whole-Pass Graph LRU budget before instantiating a new graph.
+    auto active_for_e = [&]() -> size_t {
+        size_t cnt = 0;
+        for (const auto& s : lru) {
+            if (s.eng == e && s.exec) ++cnt;
+        }
+        return cnt;
+    };
+    while (active_for_e() >= size_t(cap)) {
+        sym_graph_evict_one(e, dev);
+    }
+
+    cudaStream_t st = static_cast<cudaStream_t>(e->st_);
+    if (gm::sym_ep2_is_ready()) gm::sym_ep2_sync_peer(1 - dev);
+    const bool dbg_mem = (std::getenv("HERD_DEBUG") && std::strcmp(std::getenv("HERD_DEBUG"), "1") == 0);
+    size_t f_pre = 0, t_tot = 0, f_end = 0, f_inst = 0;
+    if (dbg_mem) (void)cudaMemGetInfo(&f_pre, &t_tot);
+    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+        (void)cudaGetLastError();
+        work();
+        return;
+    }
+    e->recording_ = true;
+    try {
+        work();
+    } catch (...) {
+        e->recording_ = false;
+        cudaGraph_t g_abort = nullptr;
+        (void)cudaStreamEndCapture(st, &g_abort);
+        if (g_abort) (void)cudaGraphDestroy(g_abort);
+        (void)cudaGetLastError();
+        throw;
+    }
+    e->recording_ = false;
+    cudaGraph_t g = nullptr;
+    const auto eerr = cudaStreamEndCapture(st, &g);
+    if (dbg_mem) (void)cudaMemGetInfo(&f_end, &t_tot);
+    if (eerr != cudaSuccess || !g) {
+        (void)cudaGetLastError();
+        if (g) (void)cudaGraphDestroy(g);
+        sym_pp_tel().graph_fail[dev].fetch_add(1, std::memory_order_relaxed);
+        work();
+        return;
+    }
+    if (const char* aud = std::getenv("HERD_MUSA_AUDIT_LMEM"); aud && std::strcmp(aud, "1") == 0) {
+        static std::atomic<int> audited[2]{{0}, {0}};
+        if (audited[dev].fetch_add(1, std::memory_order_relaxed) == 0) {
+            size_t nn = 0;
+            (void)musaGraphGetNodes(g, nullptr, &nn);
+            std::vector<musaGraphNode_t> nodes(nn);
+            if (nn > 0) (void)musaGraphGetNodes(g, nodes.data(), &nn);
+            struct Info { int cnt = 0; size_t lmem = 0; size_t smem = 0; int regs = 0; unsigned gx = 0, bx = 0; };
+            std::map<const void*, Info> by_fn;
+            int k_nodes = 0, other_nodes = 0;
+            for (size_t i = 0; i < nn; ++i) {
+                musaGraphNodeType ty{};
+                if (musaGraphNodeGetType(nodes[i], &ty) != musaSuccess) continue;
+                if (ty == musaGraphNodeTypeKernel) {
+                    ++k_nodes;
+                    musaKernelNodeParams kp{};
+                    if (musaGraphKernelNodeGetParams(nodes[i], &kp) == musaSuccess && kp.func) {
+                        auto& inf = by_fn[kp.func];
+                        if (inf.cnt == 0) {
+                            musaFuncAttributes fa{};
+                            if (musaFuncGetAttributes(&fa, kp.func) == musaSuccess) {
+                                inf.lmem = fa.localSizeBytes;
+                                inf.smem = fa.sharedSizeBytes;
+                                inf.regs = fa.numRegs;
+                            }
+                            inf.gx = kp.gridDim.x * kp.gridDim.y * kp.gridDim.z;
+                            inf.bx = kp.blockDim.x * kp.blockDim.y * kp.blockDim.z;
+                        }
+                        ++inf.cnt;
+                    }
+                } else {
+                    ++other_nodes;
+                }
+            }
+            size_t sum_lmem_bytes = 0;
+            std::fprintf(stderr, "[herd-lmem-audit] dev=%d total_nodes=%zu (kernel=%d other=%d unique_fn=%zu)\n",
+                         dev, nn, k_nodes, other_nodes, by_fn.size());
+            for (const auto& [fn, inf] : by_fn) {
+                if (inf.lmem > 0) {
+                    sum_lmem_bytes += size_t(inf.cnt) * inf.lmem;
+                    std::fprintf(stderr,
+                                 "[herd-lmem-audit]   dev=%d func=%p cnt=%3d lmem=%5zu B smem=%5zu B regs=%3d grid=%u blk=%u\n",
+                                 dev, fn, inf.cnt, inf.lmem, inf.smem, inf.regs, inf.gx, inf.bx);
+                }
+            }
+            std::fprintf(stderr, "[herd-lmem-audit] dev=%d sum(cnt*lmem)=%zu B/thread\n", dev, sum_lmem_bytes);
+            (void)cudaGetLastError();
+        }
+    }
+    cudaGraphExec_t exec = nullptr;
+    auto ierr = cudaGraphInstantiateWithFlags(&exec, g, 0);
+    if ((ierr != cudaSuccess || !exec) && active_for_e() > 0) {
+        (void)cudaGetLastError();
+        // Evict remaining older graph(s) to free driver graph pool and retry once.
+        while (active_for_e() > 0) sym_graph_evict_one(e, dev);
+        exec = nullptr;
+        ierr = cudaGraphInstantiateWithFlags(&exec, g, 0);
+    }
+    if (dbg_mem) {
+        (void)cudaMemGetInfo(&f_inst, &t_tot);
+        std::fprintf(stderr, "[herd-sym-pp] graph dev=%d err=%d free_mib: pre=%zu end=%zu inst=%zu\n",
+                     dev, int(ierr), f_pre >> 20, f_end >> 20, f_inst >> 20);
+    }
+    (void)cudaGraphDestroy(g);
+    if (ierr != cudaSuccess || !exec) {
+        (void)cudaGetLastError();
+        sym_pp_tel().graph_fail[dev].fetch_add(1, std::memory_order_relaxed);
+        work();
+        return;
+    }
+    cached = exec;
+    e->graphs_.push_back(exec);
+    e->rec_made_[exec] = e->rec_call_;
+    lru.push_back(SymGraphLruSlot{e, wkey, exec});
+    sym_pp_tel().graph_rec[dev].fetch_add(1, std::memory_order_relaxed);
+    const auto lerr = cudaGraphLaunch(exec, st);
+    if (lerr != cudaSuccess) {
+        (void)cudaGetLastError();
+        work();
+    }
+}
+
+bool sym_pp_can_take_pair(const Engine* e0, int n) noexcept {
+    const auto fail_dbg = [&](const char* why) noexcept {
+        if (const char* dbg = std::getenv("HERD_DEBUG"); dbg && std::strcmp(dbg, "1") == 0) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 6) {
+                const Engine* e1 = e0 ? e0->next_.get() : nullptr;
+                std::fprintf(stderr,
+                             "[herd-sym-pp] can_take_pair FALSE (%s): n=%d split=%d dev0=%d dev1=%d ready=%d "
+                             "rows=(%d,%d) cached=(%d/%d,%d/%d) bh=(%d,%d) tbr=(%d,%d) carry=(%d,%d) swap=(%d,%d) defer=(%d,%d)\n",
+                             why, n, e0 ? int(e0->split_) : -1, e0 ? e0->device_ : -1, e1 ? e1->device_ : -1,
+                             int(gm::sym_pp_is_ready()),
+                             e0 ? e0->rows_ : -1, e1 ? e1->rows_ : -1,
+                             e0 ? e0->cached_ : -1, e0 ? e0->n_moe_ * e0->n_expert_ : -1,
+                             e1 ? e1->cached_ : -1, e1 ? e1->n_moe_ * e1->n_expert_ : -1,
+                             e0 ? int(e0->batch_heads()) : -1, e1 ? int(e1->batch_heads()) : -1,
+                             e0 ? int(e0->tail_by_rows()) : -1, e1 ? int(e1->tail_by_rows()) : -1,
+                             e0 ? e0->carry_rows() : -1, e1 ? e1->carry_rows() : -1,
+                             e0 ? e0->n_swap_ : -1, e1 ? e1->n_swap_ : -1,
+                             e0 ? e0->opt_.defer_rank : -9, e1 ? e1->opt_.defer_rank : -9);
+            }
+        }
+        return false;
+    };
+    if (!e0 || !e0->split_ || !e0->next_ || e0->device_ != 0) return fail_dbg("e0_chain");
+    const Engine* e1 = e0->next_.get();
+    if (!e1 || e1->next_ || e1->device_ != 1) return fail_dbg("e1_chain");
+    if (!gm::sym_pp_enabled_by_env() || !gm::sym_pp_is_ready()) return fail_dbg("env_or_ready");
+    if (n < 1 || n > 32 || n > e0->rows_ || n > e1->rows_) return fail_dbg("rows");
+    // NOTE: Do NOT reject prompt_scratch_ here! Immediately after a prefill, prompt_scratch_ is still
+    // true until sym_pp_launch_stage0/1 calls end_read() -> lend_prompt() -> use_scratch(false).
+    if (e0->opt_.dump || e1->opt_.dump) return fail_dbg("dump");
+    if (!e0->all_cached() || !e1->all_cached()) return fail_dbg("all_cached");
+    if (!e0->batch_heads() || !e1->batch_heads() || e0->tail_by_rows() || e1->tail_by_rows()) return fail_dbg("heads_or_tail");
+    if (e0->carry_rows() != 0 || e1->carry_rows() != 0) return fail_dbg("carry");
+    if (e0->opt_.defer_rank >= 0 || e1->opt_.defer_rank >= 0) return fail_dbg("defer");
+    sym_pp_register_tel_dump();
+    return true;
+}
+
+// Launch GPU0 stage (layers [lo0, hi0)) asynchronously on e0->st_ + fork Direct DMA D2D to GPU1 inbox1[slot]!
+// Returns false if context/state preconditions require fallback.
+bool sym_pp_launch_stage0(Engine* e0, const int* seqs, const int32_t* tokens, int n,
+                          int slot, int prev_slot_to_protect, bool allow_graph) {
+    cudaSetDevice(0);
+    e0->end_read();
+    for (int i = 0; i < n; ++i) {
+        if (seqs[i] < 0 || seqs[i] >= e0->sequences()) return false;
+        const int64_t sp = (seqs[i] == e0->bound_) ? e0->pos_ : e0->seqs_[size_t(seqs[i])].pos;
+        if (sp + 1 > e0->opt_.max_context)
+            throw std::runtime_error("the context is full (" + std::to_string(e0->opt_.max_context) + " tokens)");
+    }
+
+    const int home = e0->bound_;
+    struct RestoreBound {
+        Engine& e;
+        int h;
+        ~RestoreBound() {
+            if (e.bound_ != h) {
+                try { e.hold(h); } catch (...) {}
+            }
+        }
+    } rb{*e0, home};
+
+    std::vector<int64_t> at(static_cast<size_t>(n));
+    std::vector<Engine::Row> rows(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        e0->hold(seqs[i]);
+        e0->cover(e0->pos_ + 1);
+        at[size_t(i)] = e0->pos_;
+        rows[size_t(i)] = {seqs[i], e0->pos_, nullptr};
+    }
+
+    const size_t e_row = size_t(e0->n_embd_);
+    const size_t r_row = size_t(e0->streams()) * e_row;
+    float* h_r = gm::sym_pp_host_r(slot, size_t(n) * r_row);
+    long long* h_at = gm::sym_pp_host_at(0, slot, size_t(n) * 2u);
+    if (!h_r || !h_at) return false;
+
+    // Wait only until the previous use of this double-buffered host slot finished H2D (0 us in steady state).
+    gm::sym_pp_wait_h2d_done(0, slot);
+
+    const float scale = e0->embed_scale();
+    for (int i = 0; i < n; ++i) {
+        e0->hold(seqs[i]);
+        float* r = h_r + size_t(i) * r_row;
+        if (!e0->input(tokens[i], at[size_t(i)], r) && scale != 1.f) {
+            for (size_t k = 0; k < e_row; ++k) r[k] *= scale;
+        }
+        for (int h = 1; h < e0->streams(); ++h) {
+            std::memcpy(r + size_t(h) * e_row, r, e_row * sizeof(float));
+        }
+        h_at[2 * i] = at[size_t(i)];
+        h_at[2 * i + 1] = e0->turn(at[size_t(i)]);
+    }
+
+    // Protect e0->r_ from being overwritten before previous beat's Direct DMA finished reading it (0 us in steady state).
+    if (prev_slot_to_protect >= 0) {
+        (void)gm::sym_pp_protect_r0(prev_slot_to_protect, e0->st_);
+    }
+
+    e0->moe_left_ = false;
+    e0->moe_left_scale_ = nullptr;
+    e0->bell_ = false;
+    e0->bell_defer_ = false;
+    e0->windowed_ = false;
+    e0->snap_bits_ = 0;
+    e0->tok_ = tokens;
+    e0->reset_call();
+
+    cudaStream_t st0 = static_cast<cudaStream_t>(e0->st_);
+    const size_t r_bytes = size_t(n) * r_row * sizeof(float);
+    if (cudaMemcpyAsync(e0->r_, h_r, r_bytes, cudaMemcpyHostToDevice, st0) != cudaSuccess ||
+        cudaMemcpyAsync(e0->at_, h_at, size_t(n) * 2u * sizeof(long long), cudaMemcpyHostToDevice, st0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+
+    const bool single_row = (n == 1);
+    e0->rows_of_ = single_row ? nullptr : rows.data();
+    e0->n_rows_of_ = single_row ? 0 : n;
+    e0->begin_step(tokens, n);
+    e0->rows_of_ = nullptr;
+    gm::sym_pp_mark_h2d_done(0, slot, e0->st_);
+
+    bool whole_ok = allow_graph && e0->opt_.graphs && !e0->prompt_scratch_;
+    for (int il = e0->lo_; il < e0->hi_ && whole_ok; ++il) {
+        const Layer& L = e0->layers_[size_t(il)];
+        whole_ok = L.fixed && (!L.moe || (L.card == 1 && !e0->batched(L, n)));
+    }
+    std::vector<int> wkey;
+    if (whole_ok) {
+        wkey.reserve(size_t(3 + n * (2 + (e0->hi_ - e0->lo_))));
+        wkey.push_back(0x53594D00); // 'SYM\0' namespace avoids colliding with upstream step_passes_ keys
+        wkey.push_back(n);
+        const int64_t keep_pos = e0->pos_;
+        for (int i = 0; i < n; ++i) {
+            e0->pos_ = at[size_t(i)];
+            wkey.push_back(seqs[i]);
+            for (int il = e0->lo_; il < e0->hi_; ++il) wkey.push_back(e0->head_key(il, 1));
+        }
+        e0->pos_ = keep_pos;
+    }
+
+    const bool prof = (std::getenv("HERD_MUSA_PROFILE_STAGE") && std::strcmp(std::getenv("HERD_MUSA_PROFILE_STAGE"), "1") == 0);
+    static std::atomic<int> prof_cnt0{0};
+    const bool do_prof = prof && (prof_cnt0.fetch_add(1, std::memory_order_relaxed) == 5);
+    if (do_prof) {
+        cudaEvent_t ev[8];
+        for (int k = 0; k < 8; ++k) cudaEventCreate(&ev[k]);
+        double t_gdn = 0, t_qsa = 0, t_sh = 0, t_moe = 0, t_tail = 0;
+        struct WholeRecGuard { bool& on; bool prev; ~WholeRecGuard() { on = prev; } } wrg{e0->whole_rec_, e0->whole_rec_};
+        e0->whole_rec_ = true;
+        e0->moe_left_ = false;
+        e0->moe_left_scale_ = nullptr;
+        cudaEventRecord(ev[6], st0);
+        for (int il = e0->lo_; il < e0->hi_; il = e0->next_layer(il)) {
+            Layer& L = e0->layers_[size_t(il)];
+            e0->rows_of_ = single_row ? nullptr : rows.data();
+            e0->n_rows_of_ = single_row ? 0 : n;
+            cudaEventRecord(ev[0], st0);
+            e0->layer_head(L, il, n);
+            cudaEventRecord(ev[1], st0);
+            if (!L.moe) {
+                e0->rows_of_ = nullptr;
+                cudaEventSynchronize(ev[1]);
+                float dt = 0; cudaEventElapsedTime(&dt, ev[0], ev[1]);
+                if ((il & 3) == 3) t_qsa += dt; else t_gdn += dt;
+                continue;
+            }
+            e0->moe_shared(L, il, n);
+            cudaEventRecord(ev[2], st0);
+            e0->moe_card(L, il, n, false, -1, 0, false);
+            cudaEventRecord(ev[3], st0);
+            e0->layer_tail(L, il, n);
+            cudaEventRecord(ev[4], st0);
+            e0->rows_of_ = nullptr;
+            cudaEventSynchronize(ev[4]);
+            float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            cudaEventElapsedTime(&d0, ev[0], ev[1]);
+            cudaEventElapsedTime(&d1, ev[1], ev[2]);
+            cudaEventElapsedTime(&d2, ev[2], ev[3]);
+            cudaEventElapsedTime(&d3, ev[3], ev[4]);
+            if ((il & 3) == 3) t_qsa += d0; else t_gdn += d0;
+            t_sh += d1; t_moe += d2; t_tail += d3;
+        }
+        cudaEventRecord(ev[7], st0);
+        cudaEventSynchronize(ev[7]);
+        float t_all = 0; cudaEventElapsedTime(&t_all, ev[6], ev[7]);
+        std::fprintf(stderr,
+                     "[herd-prof] GPU0 (L%d..%d, n=%d): total=%.2f ms | 15xGDN=%.2f (%.2f/L) | 5xQSA=%.2f (%.2f/L) | "
+                     "20xShared=%.2f (%.2f/L) | 20xRouted=%.2f (%.2f/L) | 20xTail=%.2f (%.2f/L)\n",
+                     e0->lo_, e0->hi_ - 1, n, t_all, t_gdn, t_gdn / 15.0, t_qsa, t_qsa / 5.0,
+                     t_sh, t_sh / 20.0, t_moe, t_moe / 20.0, t_tail, t_tail / 20.0);
+        for (int k = 0; k < 8; ++k) cudaEventDestroy(ev[k]);
+    } else
+    sym_pp_exec_graph(e0, wkey, whole_ok, [&] {
+        struct WholeRecGuard {
+            bool& on;
+            bool prev;
+            ~WholeRecGuard() { on = prev; }
+        } wrg{e0->whole_rec_, e0->whole_rec_};
+        DeferMoeCombineGuard dmcg{};
+        auto* q4_0 = dynamic_cast<Qwen4*>(e0);
+        e0->whole_rec_ = true;
+        e0->moe_left_ = false;
+        e0->moe_left_scale_ = nullptr;
+        for (int il = e0->lo_; il < e0->hi_; il = e0->next_layer(il)) {
+            Layer& L = e0->layers_[size_t(il)];
+            e0->rows_of_ = single_row ? nullptr : rows.data();
+            e0->n_rows_of_ = single_row ? 0 : n;
+            e0->layer_head(L, il, n);
+            // Match upstream engine.cpp:9867 (!tail_by_rows() -> clear rows_of_ immediately after layer_head)
+            // so Qwen4::moe_sum_later(n) stays TRUE for multi-row B=4 (n=2) & B=8 (n=4) Tik-Tok beats,
+            // unlocking SharedAppend + Deferred MoE Combine + zero moe_sum/mul_sigmoid (-200 Graph nodes!).
+            e0->rows_of_ = nullptr;
+            e0->n_rows_of_ = 0;
+            if (!L.moe) continue;
+            e0->moe_shared(L, il, n);
+            e0->moe_card(L, il, n, false, -1, 0, false);
+            const int nxt = e0->next_layer(il);
+            g_allow_defer_moe_combine =
+                (q4_0 != nullptr && nxt < e0->hi_ && nxt < int(q4_0->blocks_.size()) &&
+                 !q4_0->blocks_[size_t(nxt)].has_ple && !q4_0->df2_ && !q4_0->opt_.dump);
+            e0->layer_tail(L, il, n);
+            g_allow_defer_moe_combine = false;
+        }
+        flush_pending_moe_combine();
+    });
+
+    // Tell-Not-Ask 2-Engine Direct DMA D2D: GPU0 dma_st[0] pushes e0->r_ + 4B flag to GPU1 inbox1[slot]!
+    if (!gm::sym_pp_send_r_async(slot, e0->r_, r_bytes, e0->st_)) return false;
+
+    for (int il = e0->lo_; il < e0->hi_; il = e0->next_layer(il)) {
+        if (e0->layers_[size_t(il)].moe) e0->stats_.gpu_experts += int64_t(n) * int64_t(e0->n_used_);
+    }
+    for (int i = 0; i < n; ++i) {
+        e0->hold(seqs[i]);
+        e0->pos_ = at[size_t(i)] + 1;
+        e0->ahead_pos_ = -1;
+    }
+    e0->stats_.tokens += n;
+    return true;
+}
+
+// Launch GPU1 stage (Late-WaitFlag + layers [lo1, hi1) + logits/likeliest_rows) asynchronously on e1->st_!
+bool sym_pp_launch_stage1(Engine* e1, const int* seqs, const int32_t* tokens, int n,
+                          int slot, bool picks, bool eval_logits_dst, bool allow_graph) {
+    cudaSetDevice(1);
+    e1->end_read();
+    for (int i = 0; i < n; ++i) {
+        if (seqs[i] < 0 || seqs[i] >= e1->sequences()) return false;
+        const int64_t sp = (seqs[i] == e1->bound_) ? e1->pos_ : e1->seqs_[size_t(seqs[i])].pos;
+        if (sp + 1 > e1->opt_.max_context)
+            throw std::runtime_error("the context is full (" + std::to_string(e1->opt_.max_context) + " tokens)");
+    }
+
+    const int home = e1->bound_;
+    struct RestoreBound {
+        Engine& e;
+        int h;
+        ~RestoreBound() {
+            if (e.bound_ != h) {
+                try { e.hold(h); } catch (...) {}
+            }
+        }
+    } rb{*e1, home};
+
+    std::vector<int64_t> at(static_cast<size_t>(n));
+    std::vector<Engine::Row> rows(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        e1->hold(seqs[i]);
+        e1->cover(e1->pos_ + 1);
+        at[size_t(i)] = e1->pos_;
+        rows[size_t(i)] = {seqs[i], e1->pos_, nullptr};
+    }
+
+    const size_t e_row = size_t(e1->n_embd_);
+    const size_t r_row = size_t(e1->streams()) * e_row;
+    const size_t r_bytes = size_t(n) * r_row * sizeof(float);
+    long long* h_at = gm::sym_pp_host_at(1, slot, size_t(n) * 2u);
+    if (!h_at) return false;
+
+    gm::sym_pp_wait_h2d_done(1, slot);
+    for (int i = 0; i < n; ++i) {
+        h_at[2 * i] = at[size_t(i)];
+        h_at[2 * i + 1] = e1->turn(at[size_t(i)]);
+    }
+
+    e1->picks_ = picks;
+    e1->step_picks_ = false;
+    e1->moe_left_ = false;
+    e1->moe_left_scale_ = nullptr;
+    e1->bell_ = false;
+    e1->bell_defer_ = false;
+    e1->windowed_ = false;
+    e1->snap_bits_ = 0;
+    e1->tok_ = tokens;
+    e1->reset_call();
+
+    cudaStream_t st1 = static_cast<cudaStream_t>(e1->st_);
+    if (cudaMemcpyAsync(e1->at_, h_at, size_t(n) * 2u * sizeof(long long), cudaMemcpyHostToDevice, st1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    gm::sym_pp_mark_h2d_done(1, slot, e1->st_);
+
+    // Late-WaitFlag (clock64() 8-cycle backoff) + local GPU1 inbox1[slot] -> e1->r_ copy (1 us)
+    if (!gm::sym_pp_recv_r_async(slot, e1->r_, r_bytes, e1->st_)) return false;
+
+    const bool single_row = (n == 1);
+    e1->rows_of_ = single_row ? nullptr : rows.data();
+    e1->n_rows_of_ = single_row ? 0 : n;
+    e1->begin_step(tokens, n);
+    e1->rows_of_ = nullptr;
+
+    bool whole_ok = allow_graph && e1->opt_.graphs && !e1->prompt_scratch_;
+    for (int il = e1->lo_; il < e1->hi_ && whole_ok; ++il) {
+        const Layer& L = e1->layers_[size_t(il)];
+        whole_ok = L.fixed && (!L.moe || (L.card == 1 && !e1->batched(L, n)));
+    }
+    std::vector<int> wkey;
+    if (whole_ok) {
+        wkey.reserve(size_t(4 + n * (2 + (e1->hi_ - e1->lo_))));
+        wkey.push_back(0x53594D10 | (eval_logits_dst ? 2 : 0) | (picks ? 1 : 0));
+        wkey.push_back(n);
+        const int64_t keep_pos = e1->pos_;
+        for (int i = 0; i < n; ++i) {
+            e1->pos_ = at[size_t(i)];
+            wkey.push_back(seqs[i]);
+            for (int il = e1->lo_; il < e1->hi_; ++il) wkey.push_back(e1->head_key(il, 1));
+        }
+        e1->pos_ = keep_pos;
+    }
+
+    const bool prof1 = (std::getenv("HERD_MUSA_PROFILE_STAGE") && std::strcmp(std::getenv("HERD_MUSA_PROFILE_STAGE"), "1") == 0);
+    static std::atomic<int> prof_cnt1{0};
+    const bool do_prof1 = prof1 && (prof_cnt1.fetch_add(1, std::memory_order_relaxed) == 5);
+    if (do_prof1) {
+        cudaEvent_t ev[9];
+        for (int k = 0; k < 9; ++k) cudaEventCreate(&ev[k]);
+        double t_gdn = 0, t_qsa = 0, t_sh = 0, t_moe = 0, t_tail = 0;
+        struct WholeRecGuard { bool& on; bool prev; ~WholeRecGuard() { on = prev; } } wrg{e1->whole_rec_, e1->whole_rec_};
+        e1->whole_rec_ = true;
+        e1->moe_left_ = false;
+        e1->moe_left_scale_ = nullptr;
+        cudaEventRecord(ev[6], st1);
+        for (int il = e1->lo_; il < e1->hi_; il = e1->next_layer(il)) {
+            Layer& L = e1->layers_[size_t(il)];
+            e1->rows_of_ = single_row ? nullptr : rows.data();
+            e1->n_rows_of_ = single_row ? 0 : n;
+            cudaEventRecord(ev[0], st1);
+            e1->layer_head(L, il, n);
+            cudaEventRecord(ev[1], st1);
+            if (!L.moe) {
+                e1->rows_of_ = nullptr;
+                cudaEventSynchronize(ev[1]);
+                float dt = 0; cudaEventElapsedTime(&dt, ev[0], ev[1]);
+                if ((il & 3) == 3) t_qsa += dt; else t_gdn += dt;
+                continue;
+            }
+            e1->moe_shared(L, il, n);
+            cudaEventRecord(ev[2], st1);
+            e1->moe_card(L, il, n, false, -1, 0, false);
+            cudaEventRecord(ev[3], st1);
+            e1->layer_tail(L, il, n);
+            cudaEventRecord(ev[4], st1);
+            e1->rows_of_ = nullptr;
+            cudaEventSynchronize(ev[4]);
+            float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            cudaEventElapsedTime(&d0, ev[0], ev[1]);
+            cudaEventElapsedTime(&d1, ev[1], ev[2]);
+            cudaEventElapsedTime(&d2, ev[2], ev[3]);
+            cudaEventElapsedTime(&d3, ev[3], ev[4]);
+            if ((il & 3) == 3) t_qsa += d0; else t_gdn += d0;
+            t_sh += d1; t_moe += d2; t_tail += d3;
+        }
+        cudaEventRecord(ev[5], st1);
+        float* lg = (eval_logits_dst && n == 1) ? e1->logits_ : e1->wlogits_;
+        e1->output_rows(0, n, e1->xn_);
+        e1->lin(e1->output_, e1->xn_, lg, n);
+        e1->finish_logits(lg, n);
+        if (picks && e1->d_picks_ && e1->h_picks_) {
+            likeliest_rows(lg, e1->n_vocab_, n, e1->d_picks_, e1->st_);
+            (void)cudaMemcpyAsync(e1->h_picks_, e1->d_picks_, size_t(n) * sizeof(*e1->h_picks_),
+                                  cudaMemcpyDeviceToHost, st1);
+        } else {
+            float* h_dst = (eval_logits_dst && n == 1) ? e1->h_logits_ : e1->h_wlogits_;
+            (void)cudaMemcpyAsync(h_dst, lg, size_t(n) * size_t(e1->n_vocab_) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, st1);
+        }
+        cudaEventRecord(ev[7], st1);
+        cudaEventSynchronize(ev[7]);
+        float t_out = 0, t_all = 0;
+        cudaEventElapsedTime(&t_out, ev[5], ev[7]);
+        cudaEventElapsedTime(&t_all, ev[6], ev[7]);
+        std::fprintf(stderr,
+                     "[herd-prof] GPU1 (L%d..%d, n=%d): total=%.2f ms | 15xGDN=%.2f (%.2f/L) | 5xQSA=%.2f (%.2f/L) | "
+                     "20xShared=%.2f (%.2f/L) | 20xRouted=%.2f (%.2f/L) | 20xTail=%.2f (%.2f/L) | Output=%.2f\n",
+                     e1->lo_, e1->hi_ - 1, n, t_all, t_gdn, t_gdn / 15.0, t_qsa, t_qsa / 5.0,
+                     t_sh, t_sh / 20.0, t_moe, t_moe / 20.0, t_tail, t_tail / 20.0, t_out);
+        for (int k = 0; k < 9; ++k) cudaEventDestroy(ev[k]);
+    } else
+    sym_pp_exec_graph(e1, wkey, whole_ok, [&] {
+        struct WholeRecGuard {
+            bool& on;
+            bool prev;
+            ~WholeRecGuard() { on = prev; }
+        } wrg{e1->whole_rec_, e1->whole_rec_};
+        DeferMoeCombineGuard dmcg{};
+        auto* q4_1 = dynamic_cast<Qwen4*>(e1);
+        e1->whole_rec_ = true;
+        e1->moe_left_ = false;
+        e1->moe_left_scale_ = nullptr;
+        for (int il = e1->lo_; il < e1->hi_; il = e1->next_layer(il)) {
+            Layer& L = e1->layers_[size_t(il)];
+            e1->rows_of_ = single_row ? nullptr : rows.data();
+            e1->n_rows_of_ = single_row ? 0 : n;
+            e1->layer_head(L, il, n);
+            e1->rows_of_ = nullptr;
+            e1->n_rows_of_ = 0;
+            if (!L.moe) continue;
+            e1->moe_shared(L, il, n);
+            e1->moe_card(L, il, n, false, -1, 0, false);
+            const int nxt = e1->next_layer(il);
+            g_allow_defer_moe_combine =
+                (q4_1 != nullptr && !q4_1->df2_ && !q4_1->opt_.dump &&
+                 (nxt < e1->hi_ ? (nxt < int(q4_1->blocks_.size()) && !q4_1->blocks_[size_t(nxt)].has_ple) : true));
+            e1->layer_tail(L, il, n);
+            g_allow_defer_moe_combine = false;
+        }
+        float* lg = (eval_logits_dst && n == 1) ? e1->logits_ : e1->wlogits_;
+        e1->output_rows(0, n, e1->xn_);
+        flush_pending_moe_combine();
+        e1->lin(e1->output_, e1->xn_, lg, n);
+        e1->finish_logits(lg, n);
+        if (picks && e1->d_picks_ && e1->h_picks_) {
+            likeliest_rows(lg, e1->n_vocab_, n, e1->d_picks_, e1->st_);
+            (void)cudaMemcpyAsync(e1->h_picks_, e1->d_picks_, size_t(n) * sizeof(*e1->h_picks_),
+                                  cudaMemcpyDeviceToHost, st1);
+        } else {
+            float* h_dst = (eval_logits_dst && n == 1) ? e1->h_logits_ : e1->h_wlogits_;
+            (void)cudaMemcpyAsync(h_dst, lg, size_t(n) * size_t(e1->n_vocab_) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, st1);
+        }
+    });
+
+    for (int il = e1->lo_; il < e1->hi_; il = e1->next_layer(il)) {
+        if (e1->layers_[size_t(il)].moe) e1->stats_.gpu_experts += int64_t(n) * int64_t(e1->n_used_);
+    }
+    for (int i = 0; i < n; ++i) {
+        e1->hold(seqs[i]);
+        e1->pos_ = at[size_t(i)] + 1;
+        e1->ahead_pos_ = -1;
+    }
+    e1->stats_.tokens += n;
+    return true;
+}
+
+// Seam for 3-arg Engine::step(seqs, tokens, n):
+//   - Fixes GPU0 missing Whole-Pass Graph + uses 2-Engine Direct DMA D2D handoff!
+//   - For n >= 2 under Plan A (non-EP2), overlaps G0 stage1 on GPU1 with G1 stage0 on GPU0!
+void musa_sym_pp_step3(Engine* e0, const int* seqs, const int32_t* tokens, int n) {
+    if (!sym_pp_can_take_pair(e0, n)) {
+        original_sym_step3(e0, seqs, tokens, n);
+        return;
+    }
+    sym_pp_tel().step3_hits.fetch_add(1, std::memory_order_relaxed);
+    Engine* e1 = e0->next_.get();
+    // Propagate step_picks_ when set on e0 or e1 (note: upstream Engine::step_picks() sets step_picks_ = !next_).
+    const bool picks = (std::exchange(e0->step_picks_, false) || std::exchange(e1->step_picks_, false)) &&
+                       (e1->d_picks_ != nullptr);
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+
+    // For n == 1 or under symmetric EP=2 (where both GPUs cooperate inside every layer), run single beat.
+    if (n == 1 || gm::sym_ep2_is_ready()) {
+        if (!sym_pp_launch_stage0(e0, seqs, tokens, n, /*slot=*/0, /*prev_slot=*/-1, /*allow_graph=*/true)) {
+            cudaSetDevice(prev_dev);
+            original_sym_step3(e0, seqs, tokens, n);
+            return;
+        }
+        if (gm::sym_ep2_is_ready()) {
+            // MTT S80 same-card dual-compute-stream serialization invariant:
+            // drain GPU0 stage0 + GPU1 ep_peer_st[1] before launching GPU1 e1->st_ wait_flag!
+            cudaSetDevice(0);
+            (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e0->st_));
+            gm::sym_ep2_sync_peer(1);
+        }
+        if (!sym_pp_launch_stage1(e1, seqs, tokens, n, /*slot=*/0, picks, /*eval_dst=*/false, /*allow_graph=*/true)) {
+            cudaSetDevice(prev_dev);
+            original_sym_step3(e0, seqs, tokens, n);
+            return;
+        }
+        cudaSetDevice(1);
+        (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e1->st_));
+        if (gm::sym_ep2_is_ready()) gm::sym_ep2_sync_peer(0);
+        cudaSetDevice(0);
+        (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e0->st_));
+        cudaSetDevice(prev_dev);
+        return;
+    }
+
+    // Plan A single-step micro-batch Tik-Tok overlap (splits n >= 2 into G0 and G1):
+    // GPU0 computes G1 L0..19 concurrently while GPU1 computes G0 L20..39!
+    const int m0 = n / 2;
+    const int m1 = n - m0;
+    using PickT = std::remove_pointer_t<decltype(e1->h_picks_)>;
+    std::vector<PickT> saved_picks0;
+    std::vector<float> saved_logits0;
+
+    if (!sym_pp_launch_stage0(e0, seqs, tokens, m0, /*slot=*/0, /*prev_slot=*/-1, true) ||
+        !sym_pp_launch_stage1(e1, seqs, tokens, m0, /*slot=*/0, picks, false, true) ||
+        !sym_pp_launch_stage0(e0, seqs + m0, tokens + m0, m1, /*slot=*/1, /*prev_slot=*/0, true)) {
+        cudaSetDevice(prev_dev);
+        original_sym_step3(e0, seqs, tokens, n);
+        return;
+    }
+    // Wait for G0 stage1 on GPU1 and snapshot G0 results before G1 overwrites h_picks_/h_wlogits_[0..m1)
+    cudaSetDevice(1);
+    (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e1->st_));
+    if (picks) {
+        saved_picks0.assign(e1->h_picks_, e1->h_picks_ + m0);
+    } else {
+        saved_logits0.assign(e1->h_wlogits_, e1->h_wlogits_ + size_t(m0) * size_t(e1->n_vocab_));
+    }
+
+    if (!sym_pp_launch_stage1(e1, seqs + m0, tokens + m0, m1, /*slot=*/1, picks, false, true)) {
+        cudaSetDevice(prev_dev);
+        original_sym_step3(e0, seqs, tokens, n);
+        return;
+    }
+    cudaSetDevice(1);
+    (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e1->st_));
+    // Assemble contiguous [0..m0) + [m0..n) output in e1->h_picks_ / e1->h_wlogits_
+    if (picks) {
+        std::memmove(e1->h_picks_ + m0, e1->h_picks_, size_t(m1) * sizeof(PickT));
+        std::memcpy(e1->h_picks_, saved_picks0.data(), size_t(m0) * sizeof(PickT));
+    } else {
+        const size_t v = size_t(e1->n_vocab_);
+        std::memmove(e1->h_wlogits_ + size_t(m0) * v, e1->h_wlogits_, size_t(m1) * v * sizeof(float));
+        std::memcpy(e1->h_wlogits_, saved_logits0.data(), size_t(m0) * v * sizeof(float));
+    }
+    cudaSetDevice(0);
+    (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e0->st_));
+    cudaSetDevice(prev_dev);
+}
+
+// Seam for Engine::eval(tokens, n, want_logits):
+//   - Single-token decode (n == 1 && want_logits) uses 2-Engine Direct DMA D2D (zero host D2H+sync+H2D)!
+void musa_sym_pp_eval(Engine* e0, const int32_t* tokens, int n, bool want_logits) {
+    if (const char* dbg = std::getenv("HERD_DEBUG"); dbg && std::strcmp(dbg, "1") == 0) {
+        static std::atomic<int> seen{0};
+        if (n == 1 && seen.fetch_add(1, std::memory_order_relaxed) == 0) {
+            std::fprintf(stderr, "[herd-sym-pp] ENTER musa_sym_pp_eval(n=%d, want=%d, e0=%p)\n", n, int(want_logits), (void*)e0);
+        }
+    }
+    if (n != 1 || !want_logits || !sym_pp_can_take_pair(e0, 1) ||
+        e0->draft_ || e0->next_->draft_ || e0->image_at(e0->pos_)) {
+        original_sym_eval(e0, tokens, n, want_logits);
+        return;
+    }
+    sym_pp_tel().eval_hits.fetch_add(1, std::memory_order_relaxed);
+    Engine* e1 = e0->next_.get();
+    const int seq = e0->bound_;
+    const int64_t pos_before = e1->pos_;
+    const bool picks = (std::exchange(e1->eval_picks_, false) || std::exchange(e0->eval_picks_, false)) &&
+                       (e1->d_picks_ != nullptr);
+    e0->eval_picks_ = false;
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+
+    if (!sym_pp_launch_stage0(e0, &seq, tokens, 1, /*slot=*/0, /*prev_slot=*/-1, /*allow_graph=*/true)) {
+        cudaSetDevice(prev_dev);
+        original_sym_eval(e0, tokens, n, want_logits);
+        return;
+    }
+    if (gm::sym_ep2_is_ready()) {
+        // MTT S80 hardware invariant: drain GPU1 ep_peer_st[1] before starting GPU1 e1->st_ wait_flag!
+        cudaSetDevice(0);
+        (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e0->st_));
+        gm::sym_ep2_sync_peer(1);
+    }
+    if (!sym_pp_launch_stage1(e1, &seq, tokens, 1, /*slot=*/0, picks, /*eval_dst=*/true, /*allow_graph=*/true)) {
+        cudaSetDevice(prev_dev);
+        original_sym_eval(e0, tokens, n, want_logits);
+        return;
+    }
+    cudaSetDevice(1);
+    (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e1->st_));
+    if (gm::sym_ep2_is_ready()) gm::sym_ep2_sync_peer(0);
+    e1->on_eval_done(pos_before, 1);
+    cudaSetDevice(0);
+    (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e0->st_));
+    cudaSetDevice(prev_dev);
+}
+#endif
 
 int register_seams() {
     enum class Pad { none, clang, compiler };
@@ -975,6 +3915,11 @@ int register_seams() {
         {"_ZNK6strata4poly5Qwen413moe_sum_laterEi", "grouped-moe.qwen4-moe-sum-later", herd::raw(&q4_moe_sum_later), reinterpret_cast<void**>(&original_q4_moe_sum_later)},
         {"_ZN6strata4poly8gemv_f32EPKfS2_PfiiiiPv", "grouped-moe.musa-fp32", herd::raw(&musa_gemv_f32_seam), reinterpret_cast<void**>(&original_musa_gemv_f32), Pad::clang},
         {"_ZN6strata4poly9gemv_pairEiPKvS2_PKfPfS5_iiiiPv", "grouped-moe.musa-fp32-pair", herd::raw(&musa_gemv_pair_seam), reinterpret_cast<void**>(&original_musa_gemv_pair), Pad::clang},
+        {"_ZN6strata4poly6Engine9upload_asEPKNS_10TensorInfoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEllNS1_4WantEPFffE", "grouped-moe.musa-imma-upload-as", herd::raw(&musa_upload_as), reinterpret_cast<void**>(&original_upload_as), Pad::compiler},
+        {"_ZN6strata4poly6Engine17fill_expert_cacheEv", "grouped-moe.musa-imma-fill-experts", herd::raw(&musa_fill_expert_cache), reinterpret_cast<void**>(&original_fill_expert_cache), Pad::compiler},
+        {"_ZN6strata4poly6Engine3moeERNS0_5LayerEiiPKSt8functionIFvvEE", "grouped-moe.musa-imma-moe-host", herd::raw(&musa_moe_host), reinterpret_cast<void**>(&original_moe_host), Pad::compiler},
+        {"_ZN6strata4poly6Engine4stepEPKiS3_i", "grouped-moe.musa-sym-pp-step3", herd::raw(&musa_sym_pp_step3), reinterpret_cast<void**>(&original_sym_step3), Pad::compiler},
+        {"_ZN6strata4poly6Engine4evalEPKiib", "grouped-moe.musa-sym-pp-eval", herd::raw(&musa_sym_pp_eval), reinterpret_cast<void**>(&original_sym_eval), Pad::compiler},
 #endif
         {"_ZN6strata4poly6Qwen3510route_cardEiiPiPf", "grouped-moe.route-group", herd::raw(&route_card), reinterpret_cast<void**>(&original_route_card)},
         {"_ZN6strata4poly5Qwen410route_cardEiiPiPf", "grouped-moe.qwen4-route-group", herd::raw(&q4_route_card), reinterpret_cast<void**>(&original_q4_route_card)},
@@ -1018,6 +3963,232 @@ int register_seams() {
     return registered;
 }
 } // namespace
+
+#if defined(__MUSA_BUILD__)
+namespace herd::grouped_moe {
+namespace {
+// Audited main.cpp Slot layout (identical static_assert to batch-copy-draft/src/seams.cpp).
+struct SymSamplingLayout {
+    float temperature, top_p, min_p;
+    int top_k, penalty_last_n;
+    float penalty_repeat, penalty_freq, penalty_present;
+    unsigned long long seed;
+};
+struct SymSlotLayout {
+    bool active, stop;
+    int32_t next;
+    long long produced, max_new;
+    SymSamplingLayout sampling;
+    std::mt19937_64 rng;
+    std::vector<int32_t> held;
+    std::vector<float> first;
+    std::chrono::steady_clock::time_point t0;
+};
+static_assert(sizeof(SymSlotLayout) == 0xa40 && offsetof(SymSlotLayout, sampling) == 0x18);
+
+bool sym_slot_greedy(const SymSlotLayout& sl) noexcept {
+    const auto& s = sl.sampling;
+    return s.temperature <= 0.f &&
+           (s.penalty_last_n == 0 ||
+            (s.penalty_repeat == 1.f && s.penalty_freq == 0.f && s.penalty_present == 0.f));
+}
+} // namespace
+
+// Continuous Cross-Token Interleaved Tik-Tok Pipeline for BGEN (2+ concurrent streams):
+//   - Under Plan A (PP=20/20, sym_ep2 OFF): splits active slots into Group 0 and Group 1.
+//     Every steady beat runs GPU1 on Group[inflight] L20..39 + 8B likeliest_rows CONCURRENTLY
+//     with GPU0 on Group[1-inflight] L0..19 + 2-Engine Direct DMA D2D -> ~97% dual-S80 utilization!
+//   - Under Plan B (PP-Dense 20/20 + Sym 128+128 EP=2): runs full-batch stage0 -> DMA -> stage1
+//     with 8B likeliest_rows picks (both GPUs already cooperate 4+4 on every MoE layer with zero
+//     same-card dual-compute-stream contention).
+//   - Always drains cleanly so e0 & e1 remain 100% position-synchronized upon return.
+bool musa_sym_pp_bgen_step(strata::poly::Engine& e0, void* session,
+                           const void* slots_vec, int slot_count,
+                           bool (*is_eos_fn)(const void*, int32_t)) noexcept {
+    if (const char* dbg = std::getenv("HERD_DEBUG"); dbg && std::strcmp(dbg, "1") == 0) {
+        static std::atomic<int> seen{0};
+        if (seen.fetch_add(1, std::memory_order_relaxed) == 0) {
+            std::fprintf(stderr, "[herd-sym-pp] ENTER musa_sym_pp_bgen_step(slots=%d, e0=%p)\n", slot_count, (void*)&e0);
+        }
+    }
+    if (!slots_vec || !is_eos_fn || slot_count < 1 || !sym_pp_can_take_pair(&e0, slot_count)) return false;
+    if (e0.steps_guesses()) return false;
+
+    const auto* vec_ptrs = static_cast<const std::byte* const*>(slots_vec);
+    auto* begin = const_cast<std::byte*>(vec_ptrs[0]);
+    auto* end = const_cast<std::byte*>(vec_ptrs[1]);
+    if (reinterpret_cast<std::uintptr_t>(end) - reinterpret_cast<std::uintptr_t>(begin) !=
+        size_t(slot_count) * sizeof(SymSlotLayout)) {
+        return false;
+    }
+    auto* slots = reinterpret_cast<SymSlotLayout*>(begin);
+
+    std::vector<int> active_b;
+    active_b.reserve(size_t(slot_count));
+    for (int b = 0; b < slot_count; ++b) {
+        if (!slots[b].active) continue;
+        if (!sym_slot_greedy(slots[b])) return false; // non-greedy falls back cleanly to upstream sampler
+        active_b.push_back(b);
+    }
+    if (active_b.empty()) return false;
+
+    strata::poly::Engine* e1 = e0.next_.get();
+    const auto emit_group = [&](const std::vector<int>& group_b) -> bool {
+        bool all_alive = true;
+        for (size_t i = 0; i < group_b.size(); ++i) {
+            const int b = group_b[i];
+            SymSlotLayout& sl = slots[b];
+            sl.held.push_back(sl.next);
+            const int32_t tok = e1->h_picks_[i].token;
+            ++sl.produced;
+            sl.next = tok;
+            std::printf("BT %d %d\n", b, int(tok));
+            const char* fin = is_eos_fn(session, tok) ? "stop"
+                              : sl.stop ? "cancel"
+                              : sl.produced >= sl.max_new ? "length"
+                              : (long long)sl.held.size() + 2 > e0.max_context() ? "length"
+                              : nullptr;
+            if (fin) {
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - sl.t0)
+                                      .count();
+                std::printf("BDONE %d %lld %s %.1f\n", b, sl.produced, fin, ms);
+                sl.active = false;
+                all_alive = false;
+            }
+        }
+        std::fflush(stdout);
+        return all_alive;
+    };
+
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+
+    try {
+        // Plan B (sym_ep2 ON) or single active slot or burst == 0:
+        // Run single full-batch beat with Whole-Pass Graphs + Direct DMA D2D + 8B GPU picks!
+        const int burst = sym_tiktok_burst();
+        if (active_b.size() < 2 || sym_ep2_is_ready() || burst <= 0) {
+            const int n = int(active_b.size());
+            std::vector<int> seqs(static_cast<size_t>(n));
+            std::vector<int32_t> feed(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) {
+                seqs[size_t(i)] = active_b[size_t(i)] + 1;
+                feed[size_t(i)] = slots[active_b[size_t(i)]].next;
+            }
+            if (!sym_pp_launch_stage0(&e0, seqs.data(), feed.data(), n, 0, -1, true)) {
+                cudaSetDevice(prev_dev);
+                return false;
+            }
+            if (sym_ep2_is_ready()) {
+                cudaSetDevice(0);
+                (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e0.st_));
+                sym_ep2_sync_peer(1);
+            }
+            if (!sym_pp_launch_stage1(e1, seqs.data(), feed.data(), n, 0, /*picks=*/true, false, true)) {
+                cudaSetDevice(prev_dev);
+                return false;
+            }
+            cudaSetDevice(1);
+            (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e1->st_));
+            if (sym_ep2_is_ready()) sym_ep2_sync_peer(0);
+            cudaSetDevice(0);
+            (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e0.st_));
+            cudaSetDevice(prev_dev);
+            (void)emit_group(active_b);
+            return true;
+        }
+
+        // Plan A Continuous Cross-Token Interleaved Tik-Tok Pipeline (B >= 2):
+        // Partition active slots into Group 0 (Tik) and Group 1 (Tok).
+        const size_t mid = active_b.size() / 2;
+        std::vector<int> grp[2];
+        grp[0].assign(active_b.begin(), active_b.begin() + ptrdiff_t(mid));
+        grp[1].assign(active_b.begin() + ptrdiff_t(mid), active_b.end());
+
+        auto fill_batch = [&](int g, std::vector<int>& seqs, std::vector<int32_t>& feed) {
+            const size_t m = grp[g].size();
+            seqs.resize(m);
+            feed.resize(m);
+            for (size_t i = 0; i < m; ++i) {
+                seqs[i] = grp[g][i] + 1;
+                feed[i] = slots[grp[g][i]].next;
+            }
+        };
+
+        std::vector<int> seqs0, seqs1;
+        std::vector<int32_t> feed0, feed1;
+
+        // Prime Beat 0: launch Group 0 on GPU0 -> Direct DMA D2D to GPU1 inbox1[0]
+        fill_batch(0, seqs0, feed0);
+        if (!sym_pp_launch_stage0(&e0, seqs0.data(), feed0.data(), int(seqs0.size()), 0, -1, true)) {
+            cudaSetDevice(prev_dev);
+            return false;
+        }
+
+        int inflight = 0; // Group currently landed/in-flight to GPU1 inbox1[inflight]
+        int prev_dma_slot = 0;
+        int rounds_done = 0;
+        const int max_beats = std::max(1, burst * 2 - 1);
+
+        // Steady-state Tik-Tok beats:
+        // GPU1 runs Group[inflight] L20..39 + 8B picks CONCURRENTLY with GPU0 running Group[other] L0..19 + DMA!
+        for (int beat = 0; beat < max_beats; ++beat) {
+            const int cur_g1 = inflight;
+            const int cur_g0 = 1 - inflight;
+            fill_batch(cur_g1, seqs1, feed1);
+            fill_batch(cur_g0, seqs0, feed0);
+
+            // Launch GPU1 first, then immediately launch GPU0 (single host thread, 0 sync between them -> 100% parallel!)
+            if (!sym_pp_launch_stage1(e1, seqs1.data(), feed1.data(), int(seqs1.size()), cur_g1, /*picks=*/true, false, true)) {
+                cudaSetDevice(prev_dev);
+                return false;
+            }
+            if (!sym_pp_launch_stage0(&e0, seqs0.data(), feed0.data(), int(seqs0.size()), cur_g0, prev_dma_slot, true)) {
+                cudaSetDevice(1);
+                (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e1->st_));
+                cudaSetDevice(prev_dev);
+                return false;
+            }
+            prev_dma_slot = cur_g0;
+
+            // Harvest GPU1's 8B picks for Group[cur_g1] while GPU0 finishes Group[cur_g0] in parallel!
+            cudaSetDevice(1);
+            (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e1->st_));
+            const bool g1_all_alive = emit_group(grp[cur_g1]);
+            inflight = cur_g0;
+            ++rounds_done;
+
+            if (!g1_all_alive) break; // Any slot finished -> drain final in-flight group cleanly!
+            // Also check if next beat's Group[cur_g1] (which just produced) still has all slots active
+            bool next_g0_ok = true;
+            for (int b : grp[cur_g1]) {
+                if (!slots[b].active || slots[b].stop) next_g0_ok = false;
+            }
+            if (!next_g0_ok) break;
+        }
+
+        // Drain Beat: finish the single in-flight group on GPU1 so e0 & e1 end 100% synchronized!
+        fill_batch(inflight, seqs1, feed1);
+        if (sym_pp_launch_stage1(e1, seqs1.data(), feed1.data(), int(seqs1.size()), inflight, /*picks=*/true, false, true)) {
+            cudaSetDevice(1);
+            (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e1->st_));
+            (void)emit_group(grp[inflight]);
+        }
+        cudaSetDevice(0);
+        (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e0.st_));
+        cudaSetDevice(prev_dev);
+        sym_pp_tel().bgen_beats.fetch_add(uint64_t(rounds_done + 1), std::memory_order_relaxed);
+        return true;
+    } catch (const std::exception& err) {
+        cudaSetDevice(prev_dev);
+        std::fprintf(stderr, "[herd-sym-pp] bgen Tik-Tok fallback after error: %s\n", err.what());
+        return false;
+    }
+}
+
+} // namespace herd::grouped_moe
+#endif
 
 HERD_MODULE(grouped_moe, "grouped-moe", "Grouped experts, fused routing and batched products on HIP and CUDA", nullptr,
             false, nullptr, register_seams, nullptr)

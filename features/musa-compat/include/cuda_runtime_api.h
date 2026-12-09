@@ -4,6 +4,8 @@
 #include <library_types.h>
 
 #if !defined(__MUSACC_RTC__)
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #endif
@@ -233,8 +235,39 @@ inline cudaError_t cudaStreamDestroy(cudaStream_t st) { return musaStreamDestroy
 inline cudaError_t cudaStreamSynchronize(cudaStream_t st) { return musaStreamSynchronize(st); }
 inline cudaError_t cudaStreamQuery(cudaStream_t st) { return musaStreamQuery(st); }
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t st, cudaEvent_t ev, unsigned int flags = 0) { return musaStreamWaitEvent(st, ev, flags); }
-inline cudaError_t cudaStreamBeginCapture(cudaStream_t st, cudaStreamCaptureMode mode) { return musaStreamBeginCapture(st, mode); }
-inline cudaError_t cudaStreamEndCapture(cudaStream_t st, cudaGraph_t* g) { return musaStreamEndCapture(st, g); }
+#if !defined(__MUSACC_RTC__)
+struct HerdMusaTp2GraphHooks {
+    void (*on_begin_capture)(void* stream0) noexcept = nullptr;
+    void (*on_end_capture)(void* stream0, void* graph0) noexcept = nullptr;
+    void (*on_instantiate)(void* graph0, void* exec0) noexcept = nullptr;
+    void (*on_launch)(void* exec0, void* stream0) noexcept = nullptr;
+    void (*on_destroy_graph)(void* graph0) noexcept = nullptr;
+    void (*on_destroy_exec)(void* exec0) noexcept = nullptr;
+};
+inline HerdMusaTp2GraphHooks& herd_musa_tp2_graph_hooks() noexcept {
+    static HerdMusaTp2GraphHooks hooks{};
+    return hooks;
+}
+#endif
+
+inline cudaError_t cudaStreamBeginCapture(cudaStream_t st, cudaStreamCaptureMode mode) {
+    cudaError_t err = musaStreamBeginCapture(st, mode);
+#if !defined(__MUSACC_RTC__)
+    if (err == cudaSuccess) {
+        if (auto fn = herd_musa_tp2_graph_hooks().on_begin_capture) fn(static_cast<void*>(st));
+    }
+#endif
+    return err;
+}
+inline cudaError_t cudaStreamEndCapture(cudaStream_t st, cudaGraph_t* g) {
+    cudaError_t err = musaStreamEndCapture(st, g);
+#if !defined(__MUSACC_RTC__)
+    if (auto fn = herd_musa_tp2_graph_hooks().on_end_capture) {
+        fn(static_cast<void*>(st), (err == cudaSuccess && g) ? static_cast<void*>(*g) : nullptr);
+    }
+#endif
+    return err;
+}
 inline cudaError_t cudaStreamIsCapturing(cudaStream_t st, cudaStreamCaptureStatus* status) { return musaStreamIsCapturing(st, status); }
 inline cudaError_t cudaRuntimeGetVersion(int* version) { return musaRuntimeGetVersion(version); }
 
@@ -282,9 +315,24 @@ inline cudaError_t cudaLaunchKernel(T* func, dim3 gridDim, dim3 blockDim,
     return musaLaunchKernel(reinterpret_cast<const void*>(func), gridDim, blockDim, args, sharedMem, stream);
 }
 
-inline cudaError_t cudaGraphDestroy(cudaGraph_t g) { return musaGraphDestroy(g); }
-inline cudaError_t cudaGraphExecDestroy(cudaGraphExec_t exec) { return musaGraphExecDestroy(exec); }
-inline cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t st) { return musaGraphLaunch(exec, st); }
+inline cudaError_t cudaGraphDestroy(cudaGraph_t g) {
+#if !defined(__MUSACC_RTC__)
+    if (auto fn = herd_musa_tp2_graph_hooks().on_destroy_graph) fn(static_cast<void*>(g));
+#endif
+    return musaGraphDestroy(g);
+}
+inline cudaError_t cudaGraphExecDestroy(cudaGraphExec_t exec) {
+#if !defined(__MUSACC_RTC__)
+    if (auto fn = herd_musa_tp2_graph_hooks().on_destroy_exec) fn(static_cast<void*>(exec));
+#endif
+    return musaGraphExecDestroy(exec);
+}
+inline cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t st) {
+#if !defined(__MUSACC_RTC__)
+    if (auto fn = herd_musa_tp2_graph_hooks().on_launch) fn(static_cast<void*>(exec), static_cast<void*>(st));
+#endif
+    return musaGraphLaunch(exec, st);
+}
 inline cudaError_t cudaGraphUpload(cudaGraphExec_t exec, cudaStream_t st) {
 #if !defined(__MUSACC_RTC__)
     using fn_t = musaError_t (*)(musaGraphExec_t, musaStream_t);
@@ -295,13 +343,49 @@ inline cudaError_t cudaGraphUpload(cudaGraphExec_t exec, cudaStream_t st) {
     return cudaErrorNotSupported;
 }
 inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t g, unsigned long long flags = 0) {
-    return musaGraphInstantiate(exec, g, flags);
+    cudaError_t err = musaGraphInstantiate(exec, g, flags);
+#if !defined(__MUSACC_RTC__)
+    if (err == cudaSuccess && exec && *exec) {
+        if (auto fn = herd_musa_tp2_graph_hooks().on_instantiate) fn(static_cast<void*>(g), static_cast<void*>(*exec));
+    }
+#endif
+    return err;
 }
 inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t g, cudaGraphNode_t*, char*, size_t) {
-    return musaGraphInstantiate(exec, g, 0ULL);
+    return cudaGraphInstantiate(exec, g, 0ULL);
 }
 inline cudaError_t cudaGraphInstantiateWithFlags(cudaGraphExec_t* exec, cudaGraph_t g, unsigned long long flags = 0) {
-    return musaGraphInstantiateWithFlags(exec, g, flags);
+    const cudaError_t prev_err = musaPeekAtLastError();
+    cudaError_t err = musaGraphInstantiateWithFlags(exec, g, flags);
+#if !defined(__MUSACC_RTC__)
+    if (err == cudaSuccess && exec && *exec) {
+        if (auto fn = herd_musa_tp2_graph_hooks().on_instantiate) fn(static_cast<void*>(g), static_cast<void*>(*exec));
+        return err;
+    }
+    if (err != cudaSuccess) {
+        if (err == cudaErrorMemoryAllocation) {
+            (void)musaGetLastError();
+            return err;
+        }
+        int dev = -1;
+        size_t free_b = 0, total_b = 0, num_nodes = 0;
+        (void)musaGetDevice(&dev);
+        (void)musaMemGetInfo(&free_b, &total_b);
+        (void)musaGraphGetNodes(g, nullptr, &num_nodes);
+        std::fprintf(stderr,
+                     "[herd-musa-graph] InstantiateWithFlags failed err=%d (%s) prev=%d dev=%d free=%zu/%zu MiB nodes=%zu\n",
+                     (int)err, musaGetErrorString(err), (int)prev_err, dev, free_b >> 20, total_b >> 20, num_nodes);
+        // MUSA 4.3 can return musaErrorInvalidValue (1) instead of musaErrorMemoryAllocation (2)
+        // when graph instantiation fails due to low driver-pool / device state during multi-slot capture;
+        // surface as MemoryAllocation so Engine::instantiate() / record_step() runs its standard
+        // trim_step_graphs() -> drop_recordings() -> unrecorded fallback cleanly instead of aborting!
+        if (err == cudaErrorInvalidValue) {
+            (void)musaGetLastError();
+            return cudaErrorMemoryAllocation;
+        }
+    }
+#endif
+    return err;
 }
 inline cudaError_t cudaGraphExecUpdate(cudaGraphExec_t exec, cudaGraph_t g, cudaGraphExecUpdateResultInfo* info) {
     return musaGraphExecUpdate(exec, g, info);

@@ -1,0 +1,140 @@
+#pragma once
+
+// Wave E-Sym: Symmetric Dual MTT S80 (mp_21) PP-Dense (20+20, zero mirror) +
+//             2-Engine Tell-Not-Ask Direct DMA D2D + Continuous Interleaved Tik-Tok +
+//             Optional Symmetric 40-Layer 128+128 EP=2 (zero single-stream idle).
+//
+// Hardware-verified invariants on 2x MTT S80 (mtgpu 5.2.0 / MUSA 4.3.0):
+//   1. Direct hardware Copy Engine DMA via cudaMemcpyAsync(peer_dst, local_src, bytes,
+//      cudaMemcpyDeviceToDevice, st_dma) after cudaDeviceEnablePeerAccess(0<->1):
+//      - 87.8% concurrent overlap with full SM compute, immune to SM spin-wait blocking,
+//      - 92.7% end-to-end utilization in 2-Engine Fork/Join Shadow MUSA Graphs (50/50 PASS),
+//      - Zero driver export-semaphore crashes.
+//   2. Small-message ultra-low-latency path (<= 8 KiB, single-stream G1):
+//      - BAR2 P2P 1-CTA Per64-INT8 Posted Write (6.1-7.9 us one-way, 0 ordering errors across
+//        2000 rounds; Graph 4B flag RTT 9.53 us).
+//   3. Compute-First, Late-Wait Tik-Tok discipline:
+//      - Never launch a spin-wait kernel on a second Compute Stream competing with compute on
+//        the same card (mp_21 serializes Compute Streams -> 3.45x stall or deadlock).
+//      - Instead, fork Direct DMA D2D onto the card's dedicated Copy Stream via same-device
+//        EventRecord + StreamWaitEvent, immediately compute the other micro-batch on st_comp,
+//        and late-wait with a 1-thread clock64() 8-cycle (~0.64 us) backoff flag kernel.
+//   4. Strict dual-card symmetry:
+//      - Plan A (HERD_MUSA_SYM_PP=1, default ON for 2-card split_):
+//        Dense/KV/GDN split 20+20 (zero mirror, saves ~2 GiB/card) + 40/40 ALL-U4 experts,
+//        GPU0 Whole-Pass MUSA Graph, step_picks_ propagation to GPU1 (8B picks vs 1 MiB/row),
+//        2-Engine Direct DMA D2D handoff, and B2+ continuous interleaved Tik-Tok (~97% util).
+//      - Plan B (HERD_MUSA_SYM_PP=1 + HERD_MUSA_SYM_EP2=1):
+//        Same 20+20 PP-Dense/KV/GDN skeleton + 40-layer symmetric 128+128 EP=2 routed experts
+//        so single-stream G1 also uses both GPUs on every MoE layer (zero single-stream idle).
+
+#include <cstddef>
+#include <cstdint>
+
+namespace strata::poly {
+class Engine;
+}
+
+namespace herd::grouped_moe {
+
+struct SymEp2Context {
+    const void* engine0 = nullptr; // GPU0 Engine (layers [lo0, hi0))
+    const void* engine1 = nullptr; // GPU1 Engine (layers [lo1, hi1))
+    int n_embd = 0;
+    int n_ff = 0;
+    int n_expert_total = 0;        // 256
+    int n_expert_half = 0;         // 128 per card (exact 1:1 symmetric storage!)
+    int n_layers = 0;
+    size_t gate_off = 0;
+    size_t up_off = 0;
+    size_t down_off = 0;
+    size_t gu_scales_off = 0;
+    size_t gu_wsums_off = 0;
+    size_t d_scales_off = 0;
+    size_t d_wsums_off = 0;
+    size_t slot_bytes = 0;
+    uint64_t layer_mask = 0;
+
+    // Symmetric per-card expert slot tables [n_layers * 128] on GPU0 and GPU1
+    void** d_slots[2] = {nullptr, nullptr};
+};
+
+#if defined(__MUSA_BUILD__)
+
+// Environment configuration queries (MUSA-only)
+bool sym_pp_enabled_by_env() noexcept;
+bool sym_ep2_enabled_by_env() noexcept;
+int sym_tiktok_burst() noexcept;
+
+// Runtime lifecycle (idempotent; enables 0<->1 BAR2 P2P, creates 2-Engine DMA streams,
+// 2-slot double-buffered mailboxes, and registers atexit/set_terminate cleanup hooks).
+bool sym_pp_init_runtime(bool with_ep2 = false) noexcept;
+bool sym_pp_is_ready() noexcept;
+bool sym_ep2_is_ready() noexcept;
+
+// Double-buffered pinned host staging for zero-stall async H2D in continuous Tik-Tok.
+float* sym_pp_host_r(int slot, size_t min_floats) noexcept;
+long long* sym_pp_host_at(int dev, int slot, size_t min_items) noexcept;
+void sym_pp_wait_h2d_done(int dev, int slot) noexcept;
+void sym_pp_mark_h2d_done(int dev, int slot, void* st) noexcept;
+
+// 2-Engine Tell-Not-Ask Direct DMA D2D activation handoff (GPU0 -> GPU1):
+//   - send: forks from GPU0 st0 via same-device event -> dma_st[0] pushes r0 -> inbox1[slot]
+//           and 4B monotonic flag -> flag1[slot] via cudaMemcpyDeviceToDevice, then marks
+//           ev_dma_done[0][slot] so next stage0 launch protects r0 without host sync.
+//   - protect_r0: makes GPU0 st0 wait on ev_dma_done[0][prev_slot] (0 us in steady state)
+//                 before overwriting e0->r_ on the next Tik-Tok beat.
+//   - recv: launches 1-thread clock64() 8-cycle backoff wait_flag on GPU1 st1, then copies
+//           inbox1[slot] -> e1->r_ locally on GPU1 (100% MUSA Graph capturable!).
+bool sym_pp_protect_r0(int prev_slot, void* st0) noexcept;
+bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0) noexcept;
+bool sym_pp_recv_r_async(int slot, float* r1, size_t bytes, void* st1) noexcept;
+
+// Direct DMA D2D synchronous handoff for large single-stream eval/prefill (bypasses host copy).
+bool sym_pp_copy_r_direct_d2d(const float* r0, void* st0, float* r1, void* st1, size_t bytes) noexcept;
+
+// Plan B: Symmetric 40-layer 128+128 EP=2 registry & bidirectional execution (owner_dev in {0, 1}).
+bool sym_ep2_register(const SymEp2Context& ctx,
+                      const void* const* h_slots0, size_t entries0,
+                      const void* const* h_slots1, size_t entries1) noexcept;
+const SymEp2Context* sym_ep2_lookup(const void* engine_key, int il, int* out_owner_dev) noexcept;
+void sym_ep2_sync_peer(int peer_dev) noexcept;
+
+// Bidirectional symmetric EP=2 MoE Decode (1 <= rows <= 31, owner_dev in {0, 1}):
+//   - rows == 1: ultra-low-latency BAR2 1-CTA Per64-INT8 Posted Write (6-8 us) -> 4+4 experts.
+//   - rows >= 2: 2-Engine Direct DMA D2D Tell-Not-Ask + Compute-First Tik-Tok -> 4+4 experts.
+bool sym_ep2_moe_decode(const SymEp2Context& ctx, int owner_dev, int layer_idx,
+                        const float* rl_owner, const float* xn_owner,
+                        float* h_owner, float* d_owner, float* fo_owner,
+                        void* x_scratch_owner, size_t x_scratch_bytes,
+                        void* h_scratch_owner, size_t h_scratch_bytes,
+                        int rows, int n_used_total, float clamp_limit,
+                        void* st_owner) noexcept;
+
+// Bidirectional symmetric EP=2 MoE Prefill (rows >= 1, owner_dev in {0, 1}):
+//   Uses 2-Engine Direct DMA D2D chunked Tik-Tok for 88% compute-DMA overlap.
+bool sym_ep2_moe_prefill(const SymEp2Context& ctx, int owner_dev, int layer_idx,
+                         const float* rl_owner, const float* xn_owner,
+                         float* hx_owner, float* dx_owner, float* fo_owner,
+                         void* mq_owner, size_t mq_bytes,
+                         void* mq2_owner, size_t mq2_bytes,
+                         int32_t* tab_owner, size_t tab_ints,
+                         int rows, int n_used_total, float clamp_limit,
+                         void* st_owner) noexcept;
+
+// Weak-hooked bridge invoked by batch-copy-draft's serve step closure when split_ && next_.
+bool musa_sym_pp_bgen_step(strata::poly::Engine& e, void* session,
+                           const void* slots_vec, int slot_count,
+                           bool (*is_eos_fn)(const void*, int32_t)) noexcept;
+
+#else
+
+inline bool sym_pp_enabled_by_env() noexcept { return false; }
+inline bool sym_ep2_enabled_by_env() noexcept { return false; }
+inline bool sym_pp_is_ready() noexcept { return false; }
+inline bool sym_ep2_is_ready() noexcept { return false; }
+inline const SymEp2Context* sym_ep2_lookup(const void*, int, int*) noexcept { return nullptr; }
+
+#endif
+
+} // namespace herd::grouped_moe

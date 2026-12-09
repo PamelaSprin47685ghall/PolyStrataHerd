@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""
+Hardware watchdog daemon that monitors end-to-end SSH self-reachability over FRP.
+
+Policy (AGENTS.md Section 1.6):
+  - Holds /dev/watchdog0 open and pets hardware watchdog continuously while healthy.
+  - Every PROBE_INTERVAL_SEC (default 30s), runs an end-to-end SSH loopback probe
+    through FRP (verifying exact local hostname + random per-probe nonce).
+  - Prefers direct routing (SO_MARK=1 -> main table, bypassing TUN proxies) and falls
+    back to default routing if needed so TUN hiccups never cause false resets.
+  - Self-heals frpc once at 180s and 360s of continuous failure (without resetting
+    the failure clock).
+  - If unable to reach self via ssh+frp for FAIL_LIMIT_SEC (default 600s = 10 min):
+    syncs filesystems, tightens hardware watchdog timeout to HARD_RESET_TIMEOUT_SEC
+    (default 5s), and STOPS petting (no magic close 'V') -> guaranteed hardware reset!
+  - SIGUSR1 triggers immediate hardware watchdog hard reset (used by watchdog-hard-reboot
+    for any damaged-driver reboot; never calls soft reboot / module unload!).
+  - SIGTERM / SIGINT performs clean Magic Close ('V') for normal maintenance stops.
+"""
+import errno
+import fcntl
+import json
+import os
+import secrets
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+# Linux <linux/watchdog.h> ioctl constants (x86_64)
+WDIOC_KEEPALIVE = 0x80045705
+WDIOC_SETTIMEOUT = 0xC0045706
+WDIOC_GETTIMEOUT = 0x80045707
+WDIOC_GETTIMELEFT = 0x8004570A
+
+PID_FILE = "/run/frp-ssh-watchdog.pid"
+STATUS_FILE = "/run/frp-ssh-watchdog.status"
+LOG_FILE = "/var/log/frp-ssh-watchdog.log"
+
+
+def env_int(name: str, default: int) -> int:
+    v = os.environ.get(name, "").strip()
+    return int(v) if v else default
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    line = f"[{ts}] {msg}\n"
+    sys.stderr.write(line)
+    sys.stderr.flush()
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
+    except OSError:
+        pass
+
+
+def ioctl_get_uint(fd: int, req: int) -> int:
+    buf = bytearray(4)
+    fcntl.ioctl(fd, req, buf)
+    return struct.unpack("I", buf)[0]
+
+
+def ioctl_set_uint(fd: int, req: int, val: int) -> int:
+    buf = bytearray(struct.pack("I", val))
+    fcntl.ioctl(fd, req, buf)
+    return struct.unpack("I", buf)[0]
+
+
+def run_ssh_probe(host: str, port: int, user: str, key_path: str, expected_host: str,
+                  probe_timeout: int, fwmark: int, proxy_bin: str) -> tuple[bool, str]:
+    nonce = secrets.token_hex(8)
+    expected = f"WD_OK:{expected_host}:{nonce}"
+    remote_cmd = f"printf 'WD_OK:%s:%s\\n' \"$(hostname)\" '{nonce}'"
+
+    modes = []
+    if fwmark > 0 and os.path.isfile(proxy_bin) and os.access(proxy_bin, os.X_OK):
+        modes.append(("mark", ["-o", f"ProxyCommand={proxy_bin} %h %p {fwmark}"]))
+    modes.append(("default", []))
+
+    errors = []
+    for mode_name, extra_opts in modes:
+        cmd = [
+            "ssh",
+            "-n",
+            "-o", "BatchMode=yes",
+            "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "UserKnownHostsFile=/root/.ssh/known_hosts",
+            "-o", f"ConnectTimeout={min(10, probe_timeout)}",
+            "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=2",
+            "-i", key_path,
+            "-p", str(port),
+        ] + extra_opts + [f"{user}@{host}", remote_cmd]
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=probe_timeout,
+            )
+            out = res.stdout.strip()
+            if res.returncode == 0 and expected in out.splitlines():
+                return True, f"ok({mode_name})"
+            err_tail = (res.stderr.strip().splitlines() or [f"rc={res.returncode} out={out!r}"])[-1]
+            errors.append(f"{mode_name}:{err_tail}")
+        except subprocess.TimeoutExpired:
+            errors.append(f"{mode_name}:timeout({probe_timeout}s)")
+        except Exception as e:
+            errors.append(f"{mode_name}:{e}")
+
+    return False, "; ".join(errors)
+
+
+def main() -> int:
+    wdt_dev = os.environ.get("WATCHDOG_DEV", "/dev/watchdog0")
+    frp_host = os.environ.get("FRP_HOST", "frp.kw92.cyou")
+    frp_port = env_int("FRP_PORT", 10022)
+    ssh_user = os.environ.get("SSH_USER", "root")
+    ssh_key = os.environ.get("SSH_KEY", "/root/.ssh/id_ed25519")
+    proxy_bin = os.environ.get("FRP_PROXY_BIN", "/usr/local/sbin/frp-ssh-mark-proxy")
+    fwmark = env_int("FRP_FWMARK", 1)
+
+    fail_limit_sec = env_int("FAIL_LIMIT_SEC", 600)
+    probe_interval_sec = env_int("PROBE_INTERVAL_SEC", 30)
+    probe_timeout_sec = env_int("PROBE_TIMEOUT_SEC", 18)
+    hw_timeout_want = env_int("HW_TIMEOUT_SEC", 120)
+    hard_reset_timeout = env_int("HARD_RESET_TIMEOUT_SEC", 5)
+    frpc_service = os.environ.get("FRPC_SERVICE", "frpc.service")
+    local_hostname = socket.gethostname()
+
+    stop_graceful = threading.Event()
+    trigger_hard_reset = threading.Event()
+    wake_main = threading.Event()
+    trigger_reason = {"text": ""}
+
+    def on_sigterm(signum, _frame):
+        log(f"received signal {signum}; performing clean Magic Close shutdown")
+        stop_graceful.set()
+        wake_main.set()
+
+    def on_sigusr1(signum, _frame):
+        trigger_reason["text"] = f"explicit watchdog-hard-reboot (signal {signum})"
+        trigger_hard_reset.set()
+        wake_main.set()
+
+    signal.signal(signal.SIGTERM, on_sigterm)
+    signal.signal(signal.SIGINT, on_sigterm)
+    signal.signal(signal.SIGUSR1, on_sigusr1)
+
+    try:
+        fd = os.open(wdt_dev, os.O_RDWR)
+    except OSError as e:
+        log(f"FATAL: cannot open {wdt_dev}: {e}")
+        return 1
+
+    hw_timeout = hw_timeout_want
+    try:
+        hw_timeout = ioctl_set_uint(fd, WDIOC_SETTIMEOUT, hw_timeout_want)
+    except OSError as e:
+        log(f"WARN: WDIOC_SETTIMEOUT({hw_timeout_want}) failed ({e}); reading current timeout")
+        try:
+            hw_timeout = ioctl_get_uint(fd, WDIOC_GETTIMEOUT)
+        except OSError:
+            hw_timeout = 30
+
+    pet_interval = max(3, min(15, hw_timeout // 4))
+
+    try:
+        with open(PID_FILE, "w", encoding="utf-8") as f:
+            f.write(f"{os.getpid()}\n")
+    except OSError as e:
+        log(f"WARN: failed writing {PID_FILE}: {e}")
+
+    start_mono = time.monotonic()
+    state_lock = threading.Lock()
+    state = {
+        "hostname": local_hostname,
+        "watchdog_dev": wdt_dev,
+        "hw_timeout_sec": hw_timeout,
+        "fail_limit_sec": fail_limit_sec,
+        "frp_target": f"{ssh_user}@{frp_host}:{frp_port}",
+        "last_ok_mono": start_mono,
+        "last_ok_wall": time.time(),
+        "last_probe_wall": 0.0,
+        "last_probe_ok": None,
+        "last_probe_detail": "starting",
+        "consecutive_failures": 0,
+        "total_ok": 0,
+        "total_fail": 0,
+        "worker_heartbeat_mono": start_mono,
+        "self_heal_stage": 0,
+    }
+
+    log(
+        f"STARTED pid={os.getpid()} host={local_hostname} dev={wdt_dev} "
+        f"hw_timeout={hw_timeout}s pet={pet_interval}s target={ssh_user}@{frp_host}:{frp_port} "
+        f"fail_limit={fail_limit_sec}s probe_every={probe_interval_sec}s"
+    )
+
+    def write_status(extra: dict | None = None) -> None:
+        with state_lock:
+            now_m = time.monotonic()
+            snap = {
+                "pid": os.getpid(),
+                "hostname": state["hostname"],
+                "watchdog_dev": state["watchdog_dev"],
+                "hw_timeout_sec": state["hw_timeout_sec"],
+                "fail_limit_sec": state["fail_limit_sec"],
+                "frp_target": state["frp_target"],
+                "fail_elapsed_sec": round(now_m - state["last_ok_mono"], 1),
+                "remaining_before_reset_sec": round(max(0.0, fail_limit_sec - (now_m - state["last_ok_mono"])), 1),
+                "last_probe_ok": state["last_probe_ok"],
+                "last_probe_detail": state["last_probe_detail"],
+                "last_probe_wall": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(state["last_probe_wall"]))
+                if state["last_probe_wall"] > 0 else "never",
+                "consecutive_failures": state["consecutive_failures"],
+                "total_ok": state["total_ok"],
+                "total_fail": state["total_fail"],
+            }
+            if extra:
+                snap.update(extra)
+        tmp = STATUS_FILE + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(snap, f, indent=2)
+                f.write("\n")
+            os.replace(tmp, STATUS_FILE)
+        except OSError:
+            pass
+
+    def probe_worker() -> None:
+        while not stop_graceful.is_set() and not trigger_hard_reset.is_set():
+            ok, detail = run_ssh_probe(
+                frp_host, frp_port, ssh_user, ssh_key, local_hostname,
+                probe_timeout_sec, fwmark, proxy_bin,
+            )
+            now_m = time.monotonic()
+            now_w = time.time()
+            do_restart_frpc = False
+            with state_lock:
+                state["worker_heartbeat_mono"] = now_m
+                state["last_probe_wall"] = now_w
+                state["last_probe_ok"] = ok
+                state["last_probe_detail"] = detail
+                if ok:
+                    if state["consecutive_failures"] > 0:
+                        log(f"RECOVERED ssh+frp probe after {state['consecutive_failures']} failures ({detail})")
+                    state["last_ok_mono"] = now_m
+                    state["last_ok_wall"] = now_w
+                    state["consecutive_failures"] = 0
+                    state["self_heal_stage"] = 0
+                    state["total_ok"] += 1
+                else:
+                    state["consecutive_failures"] += 1
+                    state["total_fail"] += 1
+                    elapsed = now_m - state["last_ok_mono"]
+                    log(
+                        f"PROBE FAIL #{state['consecutive_failures']} "
+                        f"elapsed={elapsed:.0f}s/{fail_limit_sec}s detail={detail}"
+                    )
+                    # Self-heal frpc at 180s and 360s without resetting the 600s hard-reset deadline
+                    if frpc_service:
+                        if elapsed >= 180 and state["self_heal_stage"] < 1:
+                            state["self_heal_stage"] = 1
+                            do_restart_frpc = True
+                        elif elapsed >= 360 and state["self_heal_stage"] < 2:
+                            state["self_heal_stage"] = 2
+                            do_restart_frpc = True
+            write_status()
+            if do_restart_frpc and not trigger_hard_reset.is_set():
+                log(f"SELF-HEAL: restarting {frpc_service} (failure timer NOT reset)")
+                try:
+                    subprocess.run(["systemctl", "restart", frpc_service], timeout=15, check=False)
+                except Exception as e:
+                    log(f"SELF-HEAL restart {frpc_service} error: {e}")
+
+            # Sleep until next probe (wake early on shutdown/trigger)
+            deadline = time.monotonic() + probe_interval_sec
+            while time.monotonic() < deadline:
+                if stop_graceful.is_set() or trigger_hard_reset.is_set():
+                    return
+                with state_lock:
+                    state["worker_heartbeat_mono"] = time.monotonic()
+                time.sleep(1.0)
+
+    worker = threading.Thread(target=probe_worker, name="ssh-frp-probe", daemon=True)
+    worker.start()
+
+    try:
+        while not stop_graceful.is_set():
+            now_m = time.monotonic()
+            with state_lock:
+                fail_elapsed = now_m - state["last_ok_mono"]
+                worker_stale = now_m - state["worker_heartbeat_mono"]
+
+            if trigger_hard_reset.is_set():
+                reason = trigger_reason["text"] or "explicit hard reset request"
+                break_reason = reason
+            elif fail_elapsed >= fail_limit_sec:
+                break_reason = (
+                    f"ssh+frp self-probe failed continuously for {fail_elapsed:.1f}s >= {fail_limit_sec}s"
+                )
+            elif worker_stale > max(120, probe_timeout_sec * 4):
+                break_reason = f"probe worker stalled for {worker_stale:.1f}s"
+            else:
+                break_reason = ""
+
+            if break_reason:
+                log(f"HARD RESET TRIGGERED: {break_reason}")
+                write_status({"state": "HARD_RESET_TRIGGERED", "reason": break_reason})
+                try:
+                    os.sync()
+                    os.sync()
+                except Exception:
+                    pass
+                # Tighten hardware watchdog timeout to shortest safe interval and STOP PETTING (NO 'V'!)
+                actual_reset_t = hw_timeout
+                try:
+                    actual_reset_t = ioctl_set_uint(fd, WDIOC_SETTIMEOUT, hard_reset_timeout)
+                except OSError as e:
+                    log(f"WARN: could not tighten WDIOC_SETTIMEOUT to {hard_reset_timeout}s ({e}); waiting {hw_timeout}s")
+                log(f"STOPPED PETTING {wdt_dev} (NO magic close). Hardware reset in ~{actual_reset_t}s...")
+                # Hold fd open and never pet again so hardware watchdog fires unconditionally
+                while True:
+                    time.sleep(1.0)
+
+            # Pet hardware watchdog
+            try:
+                fcntl.ioctl(fd, WDIOC_KEEPALIVE, 0)
+            except OSError:
+                try:
+                    os.write(fd, b"\x00")
+                except OSError as e:
+                    log(f"ERROR petting {wdt_dev}: {e}")
+
+            try:
+                tleft = ioctl_get_uint(fd, WDIOC_GETTIMELEFT)
+                write_status({"hw_timeleft_sec": tleft})
+            except OSError:
+                pass
+
+            wake_main.wait(timeout=pet_interval)
+            wake_main.clear()
+
+        # Graceful maintenance stop ONLY (SIGTERM/SIGINT): send Magic Close 'V'
+        log(f"Sending Magic Close 'V' to {wdt_dev} and exiting cleanly")
+        try:
+            os.write(fd, b"V")
+        except OSError as e:
+            log(f"WARN: Magic Close write failed: {e}")
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(PID_FILE)
+        except OSError:
+            pass
+        return 0
+    except Exception as e:
+        log(f"FATAL UNHANDLED EXCEPTION: {e} (NOT sending Magic Close so watchdog still protects host)")
+        raise
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

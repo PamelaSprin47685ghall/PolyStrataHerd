@@ -34,6 +34,14 @@
 #include <utility>
 #include <vector>
 
+#if defined(__MUSA_BUILD__)
+namespace herd::grouped_moe {
+bool musa_sym_pp_bgen_step(strata::poly::Engine& e, void* session,
+                           const void* slots_vec, int slot_count,
+                           bool (*is_eos_fn)(const void*, int32_t)) noexcept __attribute__((weak));
+}
+#endif
+
 namespace {
 using herd::batch_copy::Proposal;
 using herd::batch_copy::max_slots;
@@ -652,6 +660,18 @@ bool step(const void* closure) {
         // Prefill over decode fail-safe: suspend all decode steps during prefill.
         return true;
     }
+#if defined(__MUSA_BUILD__)
+    if (configured.engine && configured.engine->split_ && configured.engine->next_ &&
+        herd::grouped_moe::musa_sym_pp_bgen_step) {
+        const int slot_count = configured.engine->sequences() - 1;
+        if (slot_count > 0 &&
+            herd::grouped_moe::musa_sym_pp_bgen_step(*configured.engine, configured.session,
+                                                     get<const void*>(closure, slots_capture),
+                                                     slot_count, is_eos)) {
+            return true;
+        }
+    }
+#endif
     if (!serving) return original_step(closure);
     auto& run = *serving;
     auto& e = *run.engine;

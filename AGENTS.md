@@ -41,6 +41,9 @@
    - 提前安排互不依赖的并行工作。机器忙时优先做静态查错、设计与实现对照、故障和边界反例、正确性证明及数值误差界；审查不争抢在跑任务所需的资源。无现成事项时主动检查假设、边界和证据链。
    - SAW 长上下文、BFLA 预填充、HachiWare 与 LeapQuant 是四条交付主线。并行推进独立的接入里程碑，每条单独留下代码和验证证据，不能让所有工作排队等一个模块。
    - 收到完成信号或到验收点再核对真实退出状态和产物。分别记录已证明的性质及其假设、测试覆盖和未验证的缺口；只有结果或阻塞值得用户注意时才汇报。
+6. **测试机 Watchdog 准入与带伤硬复位红线（绝不可违背）**：
+   - **任何带伤重启必须走 watchdog 硬关，绝不得走软关**：一旦机器处于带伤状态（包括但不限于 GPU 驱动异常、内核态显存泄漏、驱动模块 oops / 引用计数异常如 `mtgpu(OE-)`、PCIe/DRM 卡死或任何内核态报错），**严禁执行任何软关机/软重启或驱动卸载命令**（禁止 `sudo reboot`、`systemctl reboot`、`shutdown -r`、`modprobe -r` 等会走内核优雅卸载流程导致永久卡死失联的操作）；必须执行 `sudo /usr/local/sbin/watchdog-hard-reboot` 走 **watchdog 硬关 / 硬复位**（在 `sync` 落盘后直接收紧硬件 watchdog 超时至 5s 并停止喂狗，不写 Magic Close `'V'`，强制主板硬件复位，绝不依赖正常关机驱动卸载路径）。
+   - **任何机器在工作之前必须先设置并核验好 watchdog 监控 `frp` 连接状态**：在对任何本地或远端测试机开展编译、调试、长测或驱动操作**之前**，必须先部署并启用 `frp-ssh-watchdog.service`（模板位于 `scripts/watchdog/`），使用真实硬件 watchdog（如 `sp5100_tco` / `iTCO_wdt`）持续每 30s 探测能否通过 **`ssh + frp`（带 `SO_MARK=1` 绕过 TUN + 随机 nonce 自证主机身份）连上自己**；若持续无法连通，则 **10 分钟（600s）后自动收紧硬件超时并停止喂狗触发硬复位**。开工前须核验 `systemctl is-active frp-ssh-watchdog`、`/sys/class/watchdog/watchdog0/state == active` 及 `/run/frp-ssh-watchdog.status` 中 `last_probe_ok == true` 后方可作业。
 
 ---
 

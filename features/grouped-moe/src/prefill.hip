@@ -1314,6 +1314,11 @@ bool launch_imma(const void* w, size_t stride, int n, int k, const void* x, int6
     }
 
     if (matrices > 65535 / chunks) return false;
+#if defined(__MUSA_BUILD__)
+    // Clear any stale non-fatal sticky error (e.g. from an earlier upstream graph instantiation OOM fallback)
+    // so cudaGetLastError() below attributes errors strictly to this imma_prefill launch.
+    (void)cudaGetLastError();
+#endif
     imma_prefill<Type, Rows, WavesM, WavesN><<<dim3((n - 1) / 64 + 1, matrices * chunks), 256, 0, s>>>(
         static_cast<const char*>(w), stride, n, k, codes, scale, sums, rows, bounds, chunks,
         ids, y, ld, from, offsets, nullptr, nullptr);

@@ -1,0 +1,21 @@
+[Unit]
+Description=Hardware Watchdog monitoring end-to-end SSH+FRP reachability (10min auto hard-reset)
+After=network-online.target frpc.service sshd.service ssh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/frp-ssh-watchdog.env
+ExecStartPre=-/bin/sh -c '[ -n "${WATCHDOG_MODULE:-}" ] && /sbin/modprobe "${WATCHDOG_MODULE}" || true'
+ExecStart=/usr/local/sbin/frp-ssh-watchdog
+Restart=always
+RestartSec=3
+OOMScoreAdjust=-1000
+Nice=-10
+KillSignal=SIGTERM
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

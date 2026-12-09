@@ -366,6 +366,50 @@ __global__ void encode_kv_rows_host(const float* k, const float* v, RowCaches kc
     encode_row_half(value ? v : k, value ? vc : kc, width, width / kSawGroupDim,
                     blockIdx.y, blockIdx.x, at);
 }
+
+#if defined(__MUSA_BUILD__)
+// Zero-local-memory scalar specializations for MUSA 4.3 Graph capture:
+// Passing by-value RowCaches[32] (1024 B) spills to per-thread local memory on mp_21,
+// causing musaGraphInstantiateWithFlags to permanently reserve ~232 MiB per graph node!
+__global__ void encode_kv_rows_musa1(const float* k, const float* v,
+                                     uint8_t* kc0, uint16_t* ks0,
+                                     uint8_t* vc0, uint16_t* vs0,
+                                     int width, const long long* at) {
+    const bool value = blockIdx.z != 0;
+    const int groups = width / kSawGroupDim;
+    const int64_t target = static_cast<int64_t>(at[0]);
+    if (target < 0) HERD_GPU_TRAP();
+    const int64_t group_slot = target * groups + blockIdx.x;
+    encode_half((value ? v : k) + blockIdx.x * kSawGroupDim,
+                (value ? vc0 : kc0) + group_slot * kCodesBytesPerGroup,
+                (value ? vs0 : ks0) + group_slot, threadIdx.x);
+}
+
+__global__ void encode_kv_rows_musa4(const float* k, const float* v,
+                                     uint8_t* kc0, uint16_t* ks0, uint8_t* vc0, uint16_t* vs0,
+                                     uint8_t* kc1, uint16_t* ks1, uint8_t* vc1, uint16_t* vs1,
+                                     uint8_t* kc2, uint16_t* ks2, uint8_t* vc2, uint16_t* vs2,
+                                     uint8_t* kc3, uint16_t* ks3, uint8_t* vc3, uint16_t* vs3,
+                                     int width, const long long* at) {
+    const bool value = blockIdx.z != 0;
+    const int row = static_cast<int>(blockIdx.y);
+    const int groups = width / kSawGroupDim;
+    const int64_t target = static_cast<int64_t>(at[2 * row]);
+    if (target < 0) HERD_GPU_TRAP();
+    const int64_t group_slot = target * groups + blockIdx.x;
+    uint8_t* c_ptr = nullptr;
+    uint16_t* s_ptr = nullptr;
+    switch (row) {
+        case 0: c_ptr = value ? vc0 : kc0; s_ptr = value ? vs0 : ks0; break;
+        case 1: c_ptr = value ? vc1 : kc1; s_ptr = value ? vs1 : ks1; break;
+        case 2: c_ptr = value ? vc2 : kc2; s_ptr = value ? vs2 : ks2; break;
+        default: c_ptr = value ? vc3 : kc3; s_ptr = value ? vs3 : ks3; break;
+    }
+    encode_half((value ? v : k) + int64_t(row) * width + blockIdx.x * kSawGroupDim,
+                c_ptr + group_slot * kCodesBytesPerGroup,
+                s_ptr + group_slot, threadIdx.x);
+}
+#endif
 #endif
 
 // Forward 128-pt Rademacher WHT, bit-identical to turbo4.hip's analysis() kernel.
@@ -612,6 +656,31 @@ void store_kv_rows(const float* k, const float* v, const RowCaches& kc, const Ro
         }
     }
     if (!rows) return;
+#if defined(__MUSA_BUILD__)
+    if (rows == 1) {
+        hipLaunchKernelGGL(encode_kv_rows_musa1, dim3(width / kSawGroupDim, 1, 2), dim3(kSawGroupDim),
+                           0, reinterpret_cast<hipStream_t>(stream), k, v,
+                           static_cast<uint8_t*>(kc.codes[0]), kc.scales[0],
+                           static_cast<uint8_t*>(vc.codes[0]), vc.scales[0],
+                           width, at);
+        check_launch();
+        return;
+    }
+    if (rows <= 4) {
+        const int r1 = rows > 1 ? 1 : 0;
+        const int r2 = rows > 2 ? 2 : 0;
+        const int r3 = rows > 3 ? 3 : 0;
+        hipLaunchKernelGGL(encode_kv_rows_musa4, dim3(width / kSawGroupDim, rows, 2), dim3(kSawGroupDim),
+                           0, reinterpret_cast<hipStream_t>(stream), k, v,
+                           static_cast<uint8_t*>(kc.codes[0]), kc.scales[0], static_cast<uint8_t*>(vc.codes[0]), vc.scales[0],
+                           static_cast<uint8_t*>(kc.codes[r1]), kc.scales[r1], static_cast<uint8_t*>(vc.codes[r1]), vc.scales[r1],
+                           static_cast<uint8_t*>(kc.codes[r2]), kc.scales[r2], static_cast<uint8_t*>(vc.codes[r2]), vc.scales[r2],
+                           static_cast<uint8_t*>(kc.codes[r3]), kc.scales[r3], static_cast<uint8_t*>(vc.codes[r3]), vc.scales[r3],
+                           width, at);
+        check_launch();
+        return;
+    }
+#endif
     hipLaunchKernelGGL(encode_kv_rows_host, dim3(width / kSawGroupDim, rows, 2), dim3(kSawGroupDim),
                        0, reinterpret_cast<hipStream_t>(stream), k, v, kc, vc, width, at);
     check_launch();

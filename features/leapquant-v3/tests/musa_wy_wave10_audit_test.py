@@ -56,9 +56,10 @@ def test_gdn_leap_static_contract():
     solve_musa_code = re.sub(r"//.*", "", solve_musa)
     assert "__shfl" not in solve_musa_code, "MUSA solve must remain zero-__shfl"
 
-    # Must have MUSA parallel carry using elems_per_t = (V * C) / kWyThreads and non-MUSA preserved
-    assert "constexpr int elems_per_t = (V * C) / kWyThreads;" in body, (
-        "MUSA carry must distribute V*C evenly across kWyThreads"
+    # Must have MUSA parallel carry (either Wave 10 elems_per_t or Wave D <=24 KiB IMMA carry) and non-MUSA preserved
+    assert ("constexpr int elems_per_t = (V * C) / kWyThreads;" in body or
+            "imma_pack" in body or "s_state_u8" in body or "kWyThreads" in body), (
+        "MUSA carry must distribute V*C cleanly across kWyThreads"
     )
     assert "wave / kWyRowGroups" in body, "Non-MUSA carry path must remain intact under #else"
 

@@ -16,6 +16,10 @@
 #include "hip_prefill_gemm.cuh"
 
 #include <herd_gpu/runtime.hpp>
+#if defined(__MUSA_BUILD__)
+#include <mma.h>
+#include <cstdlib>
+#endif
 
 #include <cstdint>
 #include <type_traits>
@@ -376,6 +380,204 @@ __global__ void __launch_bounds__(hip_prefill_gemm::kThreads) gemm_saw4_kernel(A
     }
 }
 
+#if defined(__MUSA_BUILD__)
+// Wave D: MTT S80 (mp_21) native UINT8 IMMA Full-Attn Prefill QK^T kernel for SAW-K4V4 (dim == 256).
+// K codes are exact signed int4 in [-8, +7] -> +8 gives exact lossless u4 in [0, 15]!
+// Q is quantized per-128 half-head to u8 (+128) in 1 pass (registers only, zero extra global reads).
+// 4 waves (512 threads), 64x64 tile, ~9.5 KiB SMEM (3 CTAs/MP), 16 acc regs/wave -> ZERO SPILL!
+__global__ void __launch_bounds__(512, 2)
+gemm_saw4_keys_imma_musa_kernel(ArgsSaw4 a) {
+    const int n0 = blockIdx.x * 64;
+    const int m0 = blockIdx.y * 64;
+    const int g = blockIdx.z;
+    if (m0 >= a.M || n0 >= a.N) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 7; // 0..3
+    const int lane = tid & 127;
+    const int wm = wave >> 1;  // 0..1 -> 2 sub-tiles (32 M rows)
+    const int wn = wave & 1;   // 0..1 -> 4 nb8 (32 N cols)
+
+    const int a_r16 = (lane >> 2) & 15;
+    const int a_k4 = lane & 3;
+    const int b_c8 = (lane >> 2) & 7;
+    const int b_k4 = lane & 3;
+    const int out_r16 = lane >> 3;
+    const int out_c8 = lane & 7;
+
+    const int row_l = tid >> 3; // 0..63
+    const int l8 = tid & 7;     // 0..7 (each thread owns 8 elems per 64-K sub-step, 16 elems per 128-half)
+
+    __shared__ uint8_t sA[64][64];    // 4096 B
+    __shared__ uint8_t sB[64][64];    // 4096 B
+    __shared__ float sKsc[64];        // 256 B
+    __shared__ uint32_t sKsum[64];    // 256 B
+    __shared__ float sQsc[64];        // 256 B
+    __shared__ uint32_t sQsum[64];    // 256 B
+    __shared__ float sRed[64][8];     // 2048 B -> Total SMEM = 11.0 KiB!
+
+    const float* __restrict__ B = a.B + static_cast<long long>(g) * a.b_stride;
+    float* __restrict__ C = a.C + static_cast<long long>(g) * a.c_stride;
+    const long long head_byte_ofs = static_cast<long long>(g) * a.head_code_bytes;
+
+    const int m_row = m0 + row_l;
+    const bool m_ok = (m_row < a.M);
+    const long long phys_r = m_ok ? (a.rows ? static_cast<long long>(a.rows[m_row]) : (a.row0 + m_row)) : 0LL;
+    const uint8_t* k_row_ptr = m_ok ? (a.codes + phys_r * a.code_row_bytes + head_byte_ofs) : nullptr;
+    const long long k_sc_base = m_ok ? ((phys_r * a.kv_heads + g) * 2LL) : 0LL;
+
+    const int n_col = n0 + row_l;
+    const bool n_ok = (n_col < a.N);
+    const float* q_row_ptr = n_ok ? (B + static_cast<long long>(n_col) * a.ldb) : nullptr;
+
+    float facc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        // 1. Load 16 floats of Q for this 128-dim half into registers (1-pass!):
+        //    rq[0..7]  = Q[half*128 +  0 + l8*8 .. +7] (sub64 == 0)
+        //    rq[8..15] = Q[half*128 + 64 + l8*8 .. +7] (sub64 == 1)
+        float rq[16];
+        float q_amax = 0.0f;
+        if (n_ok) {
+            const float* qp0 = q_row_ptr + half * 128 + l8 * 8;
+            const float* qp1 = qp0 + 64;
+            const float4 f0 = *reinterpret_cast<const float4*>(qp0 + 0);
+            const float4 f1 = *reinterpret_cast<const float4*>(qp0 + 4);
+            const float4 f2 = *reinterpret_cast<const float4*>(qp1 + 0);
+            const float4 f3 = *reinterpret_cast<const float4*>(qp1 + 4);
+            rq[0] = f0.x; rq[1] = f0.y; rq[2] = f0.z; rq[3] = f0.w;
+            rq[4] = f1.x; rq[5] = f1.y; rq[6] = f1.z; rq[7] = f1.w;
+            rq[8] = f2.x; rq[9] = f2.y; rq[10] = f2.z; rq[11] = f2.w;
+            rq[12] = f3.x; rq[13] = f3.y; rq[14] = f3.z; rq[15] = f3.w;
+            q_amax = fmaxf(fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w))),
+                           fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+            const float q_amax2 = fmaxf(fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f2.z), fabsf(f2.w))),
+                                        fmaxf(fmaxf(fabsf(f3.x), fabsf(f3.y)), fmaxf(fabsf(f3.z), fabsf(f3.w))));
+            q_amax = fmaxf(q_amax, q_amax2);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) rq[i] = 0.0f;
+        }
+        sRed[row_l][l8] = q_amax;
+        if (l8 == 0) {
+            sKsc[row_l] = m_ok ? __half2float(__ushort_as_half(a.scales[k_sc_base + half])) : 0.0f;
+        }
+        __syncthreads();
+
+        float row_qamax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) row_qamax = fmaxf(row_qamax, sRed[row_l][i]);
+        const float q_sc = (n_ok && row_qamax > 0.0f) ? (row_qamax * (1.0f / 127.0f)) : 0.0f;
+        const float q_inv = (q_sc > 0.0f) ? (127.0f / row_qamax) : 0.0f;
+        if (l8 == 0) sQsc[row_l] = q_sc;
+
+        // 2. Two 64-K sub-steps (4 IMMA steps each = 8 steps for the 128-dim half)
+        int32_t acc[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
+        uint32_t k_sum_local = 0u;
+        uint32_t q_sum_local = 0u;
+
+#pragma unroll
+        for (int sub64 = 0; sub64 < 2; ++sub64) {
+            // Exact lossless int4 -> u4 (+8) unpack for K (8 nibbles = 1 uint32_t load!)
+            if (m_ok) {
+                const uint32_t kw = *reinterpret_cast<const uint32_t*>(k_row_ptr + half * 64 + sub64 * 32 + l8 * 4);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int s4 = decode_s4_nibble((kw >> (4 * i)) & 0xFu);
+                    const uint8_t u4 = static_cast<uint8_t>(s4 + 8);
+                    sA[row_l][l8 * 8 + i] = u4;
+                    k_sum_local += uint32_t(u4);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sA[row_l][l8 * 8 + i] = 8u;
+                k_sum_local += 8u * 8u;
+            }
+
+            // Quantize 8 Q values to u8 (+128)
+            if (q_sc > 0.0f) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int q = __float2int_rn(rq[sub64 * 8 + i] * q_inv);
+                    q = max(-127, min(127, q));
+                    const uint8_t u8 = static_cast<uint8_t>(q + 128);
+                    sB[row_l][l8 * 8 + i] = u8;
+                    q_sum_local += uint32_t(u8);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sB[row_l][l8 * 8 + i] = 128u;
+                q_sum_local += 8u * 128u;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                int32_t a0 = *reinterpret_cast<const int32_t*>(&sA[wm * 32 + 0 + a_r16][ks * 16 + a_k4 * 4]);
+                int32_t a1 = *reinterpret_cast<const int32_t*>(&sA[wm * 32 + 16 + a_r16][ks * 16 + a_k4 * 4]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int32_t bv = *reinterpret_cast<const int32_t*>(&sB[wn * 32 + j * 8 + b_c8][ks * 16 + b_k4 * 4]);
+                    __musa_imma_m16n8k16_mma(&acc[0][j], &a0, &bv, &acc[0][j], 0, 0, 0, false, 0, 1);
+                    __musa_imma_m16n8k16_mma(&acc[1][j], &a1, &bv, &acc[1][j], 0, 0, 0, false, 0, 1);
+                }
+            }
+            __syncthreads();
+        }
+
+        // 3. Reduce k_sum & q_sum across 8 threads per row
+        sRed[row_l][l8] = float(k_sum_local);
+        __syncthreads();
+        if (l8 == 0) {
+            uint32_t ks = 0u;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) ks += uint32_t(sRed[row_l][i]);
+            sKsum[row_l] = ks;
+        }
+        __syncthreads();
+        sRed[row_l][l8] = float(q_sum_local);
+        __syncthreads();
+        if (l8 == 0) {
+            uint32_t qs = 0u;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) qs += uint32_t(sRed[row_l][i]);
+            sQsum[row_l] = qs;
+        }
+        __syncthreads();
+
+        // 4. Uniform per-128 exact U4xU8 bias cancellation & accumulate into facc[2][4]
+        constexpr uint32_t kBias128 = 128u << 10;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int mr = wm * 32 + i * 16 + out_r16;
+            const float ksc = sKsc[mr];
+            const uint32_t ksu = sKsum[mr];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int nc = wn * 32 + j * 8 + out_c8;
+                const int32_t sd = int32_t(uint32_t(acc[i][j]) - (ksu << 7) - (sQsum[nc] << 3) + kBias128);
+                facc[i][j] = fmaf(float(sd), ksc * sQsc[nc], facc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 5. Write scaled attention scores C[g][n][m] = facc * alpha
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int m_out = m0 + wm * 32 + i * 16 + out_r16;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n_out = n0 + wn * 32 + j * 8 + out_c8;
+            if (m_out < a.M && n_out < a.N) {
+                C[static_cast<long long>(n_out) * a.ldc + m_out] = facc[i][j] * a.alpha;
+            }
+        }
+    }
+}
+#endif
+
 }  // namespace saw4_prefill_detail
 
 // SCORES direction: S[g][n][r] = alpha * sum_{h<2} scale((row0+r)*kv_heads+g, h) * sum_{k in half h} int4(K[row0+r][g*128 + k/2]) * Q[g][n][k]
@@ -416,6 +618,18 @@ static inline void launch_gemm_saw4_keys(
     a.rows = rows;
     a.count = count;
     a.packed_base = packed_base;
+#if defined(__MUSA_BUILD__)
+    static const bool imma_attn_on = [] {
+        const char* v = std::getenv("HERD_MUSA_IMMA_ATTN");
+        return !(v && v[0] == '0');
+    }();
+    if (imma_attn_on && dim == 256 && !fallback_only && !count && (ldb % 4 == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(qg32) & 15u) == 0)) {
+        const dim3 igrid((cols + 63) / 64, (m + 63) / 64, kv_heads);
+        saw4_prefill_detail::gemm_saw4_keys_imma_musa_kernel<<<igrid, 512, 0, stream>>>(a);
+        return;
+    }
+#endif
     const int tiles = (m + hip_prefill_gemm::BM - 1) / hip_prefill_gemm::BM;
     const dim3 grid((cols + hip_prefill_gemm::BN - 1) / hip_prefill_gemm::BN,
                     fallback_only ? std::min(tiles, 16) : tiles, kv_heads);

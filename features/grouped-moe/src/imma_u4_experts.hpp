@@ -1,0 +1,166 @@
+#pragma once
+
+#include "imma_repack.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace herd::grouped_moe {
+
+// ============================================================================
+// Wave C: MTT S80 (mp_21) In-Place Offline Per-Row LS-Optimal U4 Contig64 IMMA
+//         (serves both all routed MoE experts in Engine::exp_ and Q4_K dense!)
+//
+// Single-copy in-place layout (ZERO duplicate weights!):
+//   For each matrix [n_out x n_in] with n_in >= 256 (multiple of 256, <= 32768), n_out % 64 == 0:
+//   [0 .. scales_off)           : uint4 codes[n_out/64][n_in/128][4][64]  (exact n_out*n_in/2 bytes!)
+//       Each 64-row x 128-K tile is 4096 contiguous bytes = 256 uint4s (4 x 16-row sub-tiles x 64 lanes).
+//       Each uint32 word inside a lane's uint4 packs TWO consecutive 16-K steps:
+//         low nibble  (word & 0x0F0F0F0Fu)       -> 4 uint8s [0..15] for even 16-K step (2*p)
+//         high nibble ((word >> 4) & 0x0F0F0F0Fu)-> 4 uint8s [0..15] for odd  16-K step (2*p + 1)
+//       Quantization: per-row offline LS-optimal MSE-clipped UINT4 with +8 offset:
+//         q in [-8, +7], u = q + 8 in [0, 15], scale = dot(w, q) / dot(q, q).
+//   [scales_off .. wsums_off)   : float    scales[n_out]
+//   [wsums_off  .. total_bytes) : uint32_t wsums[n_out]  (exact sum of all n_in u4 codes per row)
+//
+// Exact full-K IMMA bias cancellation identity (w midpoint = 8, x midpoint = 128, zero inner-loop stalls):
+//   sum((w - 8) * (x - 128)) = imma_u8(w, x) - (wsum << 7) - (xsum << 3) + (n_in << 10)
+//   Safe in 32-bit unsigned modular arithmetic for all n_in <= 32768 (|dot| <= 32768*8*127 < 2^31).
+// ============================================================================
+
+constexpr int kImmaU4GroupK = 256;
+constexpr int kImmaU4MaxK = 32768;
+
+inline size_t imma_u4_align16(size_t n) noexcept {
+    return (n + 15u) & ~size_t(15u);
+}
+
+inline size_t imma_u4_align256(size_t n) noexcept {
+    return (n + 255u) & ~size_t(255u);
+}
+
+inline bool imma_u4_eligible_shape(int n_in, int n_out) noexcept {
+    return n_in >= kImmaU4GroupK && n_in <= kImmaU4MaxK && (n_in % kImmaU4GroupK) == 0 &&
+           n_out >= 64 && (n_out % 64) == 0;
+}
+
+inline bool imma_u4_eligible_shape_pad(int n_in, int n_out) noexcept {
+    return n_in >= kImmaU4GroupK && n_in <= kImmaU4MaxK && (n_in % kImmaU4GroupK) == 0 &&
+           n_out >= 1;
+}
+
+inline size_t imma_u4_scales_off(int n_in, int n_out) noexcept {
+    return imma_u4_align16((size_t(n_out) * size_t(n_in)) >> 1);
+}
+
+inline size_t imma_u4_wsums_off(int n_in, int n_out) noexcept {
+    return imma_u4_align16(imma_u4_scales_off(n_in, n_out) + size_t(n_out) * sizeof(float));
+}
+
+inline size_t imma_u4_bytes(int n_in, int n_out) noexcept {
+    if (!imma_u4_eligible_shape(n_in, n_out)) return 0;
+    return imma_u4_align16(imma_u4_wsums_off(n_in, n_out) + size_t(n_out) * sizeof(uint32_t));
+}
+
+// Per-Engine U4 routed expert metadata (all MoE layers on this Engine share identical expert geometry).
+struct ImmaU4ExpertLayer {
+    const void* engine_key = nullptr;
+    int n_embd = 0;
+    int n_ff = 0;
+    int n_expert = 0;
+    size_t gate_off = 0;
+    size_t up_off = 0;
+    size_t down_off = 0;
+    size_t gu_scales_off = 0;
+    size_t gu_wsums_off = 0;
+    size_t d_scales_off = 0;
+    size_t d_wsums_off = 0;
+    size_t slot_bytes = 0;
+    uint64_t layer_mask = 0; // bit il set iff layer il is repacked to U4 in Engine::exp_
+};
+
+// Also support U4 dense matrix (e.g., Q4_K attn_qkv_gate, Q5_K/Q6_K/Q8_0 dense & output.weight -> 0.5 B/param!)
+struct ImmaU4DenseMeta {
+    const void* base = nullptr;
+    int n_in = 0;
+    int n_out = 0;
+    size_t scales_off = 0;
+    size_t wsums_off = 0;
+    size_t total_bytes = 0;
+    uint32_t orig_type = 0;
+    int n_out_padded = 0; // >= n_out, multiple of 64 (0 means == n_out)
+};
+
+#if defined(__MUSA_BUILD__)
+
+// Offline CPU multi-threaded per-row LS-optimal UINT4 packing directly into U4 Contig64 nibble layout.
+void imma_pack_u4_rows(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out,
+                       int row_begin, int row_end);
+
+// Registry for U4 routed expert engines & U4 dense matrices.
+void imma_register_u4_experts(const ImmaU4ExpertLayer& info);
+const ImmaU4ExpertLayer* imma_lookup_u4_experts(const void* engine_key, int il) noexcept;
+void imma_clear_u4_experts(const void* engine_key);
+
+void imma_register_u4_dense(const ImmaU4DenseMeta& meta);
+const ImmaU4DenseMeta* imma_lookup_u4_dense(const void* ptr) noexcept;
+void imma_clear_u4_dense_range(const void* base, size_t bytes);
+
+// Scratch sizing for per-row U8 X packing (used by both U4 dense and U4 MoE Decode/Prefill).
+size_t imma_u4_x_per256_bytes(int n_in, int rows) noexcept;
+
+// U4 Dense Decode (rows 1..32) & Prefill (rows >= 1):
+//   Wave F Direct-Reg Contig64 Decode (hits 366 GB/s = 98.2% S80 peak!) + prequant shared-X path.
+bool imma_u4_dense_decode_prequant(const ImmaU4DenseMeta& w, const ImmaCompactX& cx, float* y,
+                                   void* stream, float out_scale = 1.0f);
+bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, float* y, int rows, void* stream,
+                          void* x_scratch, size_t x_scratch_bytes, const void* xq = nullptr, float out_scale = 1.0f);
+bool imma_u4_dense_prefill(const ImmaU4DenseMeta& w, const float* x, float* y, int rows,
+                           void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f);
+
+// Wave F2: 1-launch fused U4 Shared Expert Gate + Up + SwiGLU (optionally reusing prequant_x!).
+bool imma_u4_shared_gate_up_swiglu(const ImmaU4DenseMeta& w_gate, const ImmaU4DenseMeta& w_up,
+                                   const float* x, const void* xq, float* h_buf,
+                                   int rows, float clamp_limit,
+                                   void* x_scratch, size_t x_scratch_bytes, void* stream,
+                                   float gate_scale = 1.0f, float up_scale = 1.0f,
+                                   const ImmaCompactX* prequant_x = nullptr);
+
+// Wave F4: Optional Shared Expert appended as extra assignment(s) [rr .. rr + n - 1]
+// inside imma_u4_moe_decode (eliminates 40x shared_gu + 40x sh_down launches for B=1..8!).
+struct ImmaU4SharedAppend {
+    const ImmaU4DenseMeta* w_gate = nullptr;
+    const ImmaU4DenseMeta* w_up = nullptr;
+    const ImmaU4DenseMeta* w_down = nullptr;
+    float* sh_h_buf = nullptr;
+    float* sh_out = nullptr;
+    float clamp_limit = 0.0f;
+    float gate_scale = 1.0f;
+    float up_scale = 1.0f;
+    float down_scale = 1.0f;
+};
+
+// Wave C/F2/F4 MoE Decode (n = 1..31, MUSA-Graph safe, zero host sync, zero cudaMalloc;
+// optionally reuses prequant_x from router_scores, inlines 2 KiB h_buf quant into Down,
+// and optionally appends the Shared Expert as assignment(s) [rr .. rr+n-1]!):
+bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
+                        const void* const* d_slots_layer, const int32_t* d_ids,
+                        const float* xn, float* h_buf, float* d_buf,
+                        void* x_scratch, size_t x_scratch_bytes,
+                        void* h_scratch, size_t h_scratch_bytes,
+                        int n, int n_used, float clamp_limit, void* stream,
+                        const ImmaCompactX* prequant_x = nullptr,
+                        const ImmaU4SharedAppend* shared_append = nullptr);
+
+// Wave C MoE Prefill (n >= 1, 100% GPU counting sort -> zero host route_wait!, zero cudaMalloc):
+bool imma_u4_moe_prefill(const ImmaU4ExpertLayer& info,
+                         const void* const* d_slots_layer, const int32_t* d_ids,
+                         const float* xn, float* hx_buf, float* dx_buf,
+                         void* mq_buf, size_t mq_bytes,
+                         void* mq2_buf, size_t mq2_bytes,
+                         int32_t* tab_scratch, size_t tab_ints,
+                         int n, int n_used, float clamp_limit, void* stream);
+
+#endif
+
+} // namespace herd::grouped_moe

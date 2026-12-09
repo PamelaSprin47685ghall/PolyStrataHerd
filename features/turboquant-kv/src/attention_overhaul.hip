@@ -2564,7 +2564,11 @@ void attend_selected_turbo3(const float* query, const int8_t* k_codes, const uin
             if (splits >= 32)
                 ov_saw_selected_merge<4><<<dim3(heads, n), 256, 0, st>>>(score, output, heads, stride, first, splits);
             else
+#if defined(__MUSA_BUILD__)
+                ov_saw_selected_merge<1><<<dim3(heads, n), 128, 0, st>>>(score, output, heads, stride, first, splits);
+#else
                 ov_saw_selected_merge<1><<<dim3(heads, n), 64, 0, st>>>(score, output, heads, stride, first, splits);
+#endif
         }
         ov_check("attend_selected_turbo3");
         return;

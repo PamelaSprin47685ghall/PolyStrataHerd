@@ -59,12 +59,26 @@ bool musa_gemv_f32(const float* w, const float* x, float* y,
 bool q4_gr_norm_musa(float* r, const float* block_out, const float* prev_inject,
                      const float* w_norm, float* xn, void* xq,
                      int n_embd, int hc, int rows, float eps, bool write_prev, void* stream);
+// Wave F3: Fused GR RMSNorm + per-stream CompactX U8 quantization (eliminates 81x fast_quant_compact_u8(8192)!).
+bool q4_gr_norm_compact_musa(float* r, const float* block_out, const float* prev_inject,
+                             const float* w_norm, float* xn,
+                             uint32_t* seg_u32, float* seg_scales, uint32_t* seg_sums,
+                             int n_embd, int hc, int rows, float eps, bool write_prev, void* stream);
+// Wave F4: Deferred previous-layer MoE combine + GR write fused directly into next-layer GR RMSNorm +
+// per-stream CompactX U8 quantization (eliminates 37x q4_moe_combine_gr_write + 37x 64 KiB r_ round-trips!).
+bool q4_moe_combine_gr_norm_compact_musa(float* r, const float* fo, const float* sg,
+                                         const float* d, const float* w, const float* prev_inject,
+                                         const float* w_norm, float* xn,
+                                         uint32_t* seg_u32, float* seg_scales, uint32_t* seg_sums,
+                                         int n_embd, int n_used, int hc, int rows, float eps, void* stream);
 bool q4_mul_sigmoid_q8_1_musa(const float* att, const float* qg, void* q8,
                               int head_dim, int n_head, int rows, void* stream);
 bool q4_moe_combine_gr_write_musa(float* r, const float* fo, const float* sg, const float* d,
                                   const float* w, const float* down_scale, const int32_t* ids,
                                   const float* inject, float* tap_out, int64_t tap_stride,
                                   int n_embd, int n_used, int hc, int rows, void* stream);
+bool musa_route_top8(const float* logits, int n_expert, int rows,
+                     int32_t* ids, float* w, void* stream);
 #endif
 
 } // namespace herd::grouped_moe

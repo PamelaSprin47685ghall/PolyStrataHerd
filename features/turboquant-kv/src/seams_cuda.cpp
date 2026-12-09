@@ -2399,8 +2399,33 @@ void reset(Engine* e) {
             }
         }
     }
+#if defined(__MUSA_BUILD__)
+    bool need_drop = (dynamic_cast<Inkling2*>(e) != nullptr) ||
+                     (q4_vmm && dynamic_cast<Qwen4*>(e) != nullptr) ||
+                     (q35_vmm && dynamic_cast<Qwen35*>(e) != nullptr) ||
+                     (e->graphs_.size() > 32);
+    if (!need_drop) {
+        if (auto i = bh::states().find(e); i != bh::states().end()) {
+            if (i->second.graph_live || i->second.q4_sealed_recordings_stale) {
+                need_drop = true;
+            } else {
+                for (const auto& [_, slot] : i->second.slots) {
+                    if (slot.qwen_bank.sealed || slot.banked) {
+                        need_drop = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (need_drop) {
+        e->drop_recordings();
+        e->trim_step_graphs(0, true);
+    }
+#else
     e->drop_recordings();
     e->trim_step_graphs(0,true);
+#endif
     if (auto i=bh::states().find(e); i!=bh::states().end())
         i->second.prompts.clear();
     ck(cudaStreamSynchronize(cs(e->st_)),"compressed KV graph retirement");
