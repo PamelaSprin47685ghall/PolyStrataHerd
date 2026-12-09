@@ -2345,6 +2345,111 @@ imma_mixed2_u4u8_r1_kernel(const float* __restrict__ x,
     }
 }
 
+// Wave I: Zero-LUT 3-Bit U3_g256 + U8 mixed K=2048 inline-quant decode (wqkv_gate U3 + ssm_beta_alpha U8).
+__device__ __forceinline__ uint32_t u3_dp12_repack(uint32_t w0, uint32_t w1, uint32_t w2,
+                                                   const uint32_t* __restrict__ xp, uint32_t acc) {
+    acc = __dp4a(w0 & 0x07070707u, xp[0], acc);
+    acc = __dp4a((w0 >> 3) & 0x07070707u, xp[1], acc);
+    acc = __dp4a(((w0 >> 6) & 0x03030303u) | ((w1 << 2) & 0x04040404u), xp[2], acc);
+    acc = __dp4a((w1 >> 1) & 0x07070707u, xp[3], acc);
+    acc = __dp4a((w1 >> 4) & 0x07070707u, xp[4], acc);
+    acc = __dp4a(((w1 >> 7) & 0x01010101u) | ((w2 << 1) & 0x06060606u), xp[5], acc);
+    acc = __dp4a((w2 >> 2) & 0x07070707u, xp[6], acc);
+    acc = __dp4a((w2 >> 5) & 0x07070707u, xp[7], acc);
+    return acc;
+}
+
+__device__ __forceinline__ uint32_t u3_stream128_repack(const uint4* __restrict__ wp, size_t stride,
+                                                        const uint32_t* __restrict__ xp, uint32_t acc) {
+    const uint4 a = wp[0];
+    acc = u3_dp12_repack(a.x, a.y, a.z, xp + 0, acc);
+    const uint32_t c0 = a.w;
+    const uint4 b = wp[stride];
+    acc = u3_dp12_repack(c0, b.x, b.y, xp + 8, acc);
+    const uint32_t c1 = b.z, c2 = b.w;
+    const uint4 c = wp[stride * 2u];
+    acc = u3_dp12_repack(c1, c2, c.x, xp + 16, acc);
+    acc = u3_dp12_repack(c.y, c.z, c.w, xp + 24, acc);
+    return acc;
+}
+
+__device__ __forceinline__ void inline_quant_fp32_2048_g256_to_sx(const float* __restrict__ x,
+                                                                  uint32_t* sx, uint32_t* sxs,
+                                                                  float& xsc, uint32_t& xsu_all) {
+    const int tid = int(threadIdx.x);
+    const float4 v0 = reinterpret_cast<const float4*>(x)[tid * 2 + 0];
+    const float4 v1 = reinterpret_cast<const float4*>(x)[tid * 2 + 1];
+    float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+    am = fmaxf(am, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+    __shared__ float sw[8];
+    const float gmax = imma_block_max_256_shfl(am, sw);
+    const float inv = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
+    xsc = (gmax > 1e-12f) ? (gmax * (1.0f / 127.0f)) : 0.0f;
+    auto q4 = [&](float4 v) -> uint32_t {
+        const uint32_t b0 = uint32_t(max(0, min(255, __float2int_rn(v.x * inv) + 128)));
+        const uint32_t b1 = uint32_t(max(0, min(255, __float2int_rn(v.y * inv) + 128)));
+        const uint32_t b2 = uint32_t(max(0, min(255, __float2int_rn(v.z * inv) + 128)));
+        const uint32_t b3 = uint32_t(max(0, min(255, __float2int_rn(v.w * inv) + 128)));
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    };
+    const uint32_t p0 = (gmax > 1e-12f) ? q4(v0) : 0x80808080u;
+    const uint32_t p1 = (gmax > 1e-12f) ? q4(v1) : 0x80808080u;
+    sx[tid * 2 + 0] = p0;
+    sx[tid * 2 + 1] = p1;
+    uint32_t ls = __dp4a(p0, 0x01010101u, __dp4a(p1, 0x01010101u, 0u));
+    ls += __shfl_xor_sync(0xffffffffu, ls, 16);
+    ls += __shfl_xor_sync(0xffffffffu, ls, 8);
+    ls += __shfl_xor_sync(0xffffffffu, ls, 4);
+    ls += __shfl_xor_sync(0xffffffffu, ls, 2);
+    ls += __shfl_xor_sync(0xffffffffu, ls, 1);
+    if ((tid & 31) == 0) sxs[tid >> 5] = ls;
+    __syncthreads();
+    xsu_all = ((sxs[0] + sxs[1]) + (sxs[2] + sxs[3])) + ((sxs[4] + sxs[5]) + (sxs[6] + sxs[7]));
+}
+
+__global__ void __launch_bounds__(256, 4)
+imma_mixed2_u3u8_r1_kernel(const float* __restrict__ x,
+                           const void* b0, size_t meta0, float* y0, int no0, int nb0, float os0,
+                           const void* b1, size_t sc1, size_t ws1, float* y1, int no1, int nb1, float os1) {
+    __shared__ uint32_t sx[512];
+    __shared__ uint32_t sxs[8];
+    float x_scale;
+    uint32_t x_sum;
+    inline_quant_fp32_2048_g256_to_sx(x, sx, sxs, x_scale, x_sum);
+
+    const int blk = int(blockIdx.x);
+    if (blk < nb0) {
+        const int tid = int(threadIdx.x);
+        const int r = tid >> 2;
+        const int k4 = tid & 3;
+        const auto* wb = static_cast<const uint8_t*>(b0);
+        const uint4* wp = reinterpret_cast<const uint4*>(wb) + size_t(blk) * 12u * 256u + size_t(tid);
+        const uint2 wm = reinterpret_cast<const uint2*>(wb + meta0)[size_t(blk) * 256u + size_t(tid)];
+        float acc = 0.0f;
+#pragma unroll 1
+        for (int g = 0; g < 2; ++g) {
+            const int gidx = g * 4 + k4;
+            uint32_t a = 0u;
+#pragma unroll 1
+            for (int c = 0; c < 2; ++c) {
+                a = u3_stream128_repack(wp + size_t((g * 2 + c) * 3) * 256u, 256u, sx + gidx * 64 + c * 32, a);
+            }
+            const uint32_t m = (g == 0) ? wm.x : wm.y;
+            const uint16_t hh = uint16_t(m & 0xffffu);
+            acc = fmaf(float(int32_t((a << 1) - ((m >> 16) << 8) - sxs[gidx] * 7u + 256u * 896u)),
+                       __half2float(*reinterpret_cast<const __half*>(&hh)), acc);
+        }
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+        if (k4 == 0) {
+            const int row = blk * 64 + r;
+            if (row < no0) y0[row] = acc * (x_scale * os0);
+        }
+    } else if (blk < nb0 + nb1) {
+        exec_c64_fw256_tile_2048(false, b1, sc1, ws1, y1, no1, os1, blk - nb0, sx, x_scale, x_sum);
+    }
+}
+
 __global__ void __launch_bounds__(256, 4)
 imma_mixed3_u4u8_r1_kernel(const float* __restrict__ x,
                            const void* b0, size_t sc0, size_t ws0, float* y0, int no0, int nb0, float os0, bool u4_0,
@@ -2685,6 +2790,78 @@ imma_mixed2_u4u8_rN_kernel(const float* __restrict__ x, int rows,
         exec_c64_fw256_tile_2048_rN<R>(u4_0, b0, sc0, ws0, y0, no0, os0, blk, rows, sx, xsc0, xsu0, xsc1, xsu1, xsc2, xsu2, xsc3, xsu3);
     } else if (blk < nb0 + nb1) {
         exec_c64_fw256_tile_2048_rN<R>(u4_1, b1, sc1, ws1, y1, no1, os1, blk - nb0, rows, sx, xsc0, xsu0, xsc1, xsu1, xsc2, xsu2, xsc3, xsu3);
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+imma_mixed2_u3u8_r2_kernel(const float* __restrict__ x, int rows,
+                           const void* b0, size_t meta0, float* y0, int no0, int nb0, float os0,
+                           const void* b1, size_t sc1, size_t ws1, float* y1, int no1, int nb1, float os1) {
+    __shared__ uint32_t sx[1024];
+    __shared__ uint32_t sxs0[8];
+    __shared__ uint32_t sxs1[8];
+    float xsc0 = 0.0f, xsc1 = 0.0f;
+    uint32_t xsu0 = 0u, xsu1 = 0u;
+    inline_quant_fp32_2048_g256_to_sx(x, sx, sxs0, xsc0, xsu0);
+    if (rows > 1) {
+        inline_quant_fp32_2048_g256_to_sx(x + 2048, sx + 512, sxs1, xsc1, xsu1);
+    }
+
+    const int blk = int(blockIdx.x);
+    if (blk < nb0) {
+        const int tid = int(threadIdx.x);
+        const int r = tid >> 2;
+        const int k4 = tid & 3;
+        const auto* wb = static_cast<const uint8_t*>(b0);
+        const uint4* wp = reinterpret_cast<const uint4*>(wb) + size_t(blk) * 12u * 256u + size_t(tid);
+        const uint2 wm = reinterpret_cast<const uint2*>(wb + meta0)[size_t(blk) * 256u + size_t(tid)];
+        float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 1
+        for (int g = 0; g < 2; ++g) {
+            const int gidx = g * 4 + k4;
+            uint32_t a0 = 0u, a1 = 0u;
+#pragma unroll 1
+            for (int c = 0; c < 2; ++c) {
+                const uint4* wc = wp + size_t((g * 2 + c) * 3) * 256u;
+                const uint32_t* xp0 = sx + gidx * 64 + c * 32;
+                const uint32_t* xp1 = sx + 512 + gidx * 64 + c * 32;
+                const uint4 wa = wc[0];
+                a0 = u3_dp12_repack(wa.x, wa.y, wa.z, xp0 + 0, a0);
+                if (rows > 1) a1 = u3_dp12_repack(wa.x, wa.y, wa.z, xp1 + 0, a1);
+                const uint32_t c0 = wa.w;
+                const uint4 wbv = wc[256u];
+                a0 = u3_dp12_repack(c0, wbv.x, wbv.y, xp0 + 8, a0);
+                if (rows > 1) a1 = u3_dp12_repack(c0, wbv.x, wbv.y, xp1 + 8, a1);
+                const uint32_t c1 = wbv.z, c2 = wbv.w;
+                const uint4 wcv = wc[512u];
+                a0 = u3_dp12_repack(c1, c2, wcv.x, xp0 + 16, a0);
+                a0 = u3_dp12_repack(wcv.y, wcv.z, wcv.w, xp0 + 24, a0);
+                if (rows > 1) {
+                    a1 = u3_dp12_repack(c1, c2, wcv.x, xp1 + 16, a1);
+                    a1 = u3_dp12_repack(wcv.y, wcv.z, wcv.w, xp1 + 24, a1);
+                }
+            }
+            const uint32_t m = (g == 0) ? wm.x : wm.y;
+            const uint16_t hh = uint16_t(m & 0xffffu);
+            const float sc = __half2float(*reinterpret_cast<const __half*>(&hh));
+            const uint32_t wsu8 = (m >> 16) << 8;
+            acc0 = fmaf(float(int32_t((a0 << 1) - wsu8 - sxs0[gidx] * 7u + 256u * 896u)), sc, acc0);
+            if (rows > 1) {
+                acc1 = fmaf(float(int32_t((a1 << 1) - wsu8 - sxs1[gidx] * 7u + 256u * 896u)), sc, acc1);
+            }
+        }
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1); acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
+        acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1); acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
+        if (k4 == 0) {
+            const int row = blk * 64 + r;
+            if (row < no0) {
+                y0[row] = acc0 * (xsc0 * os0);
+                if (rows > 1) y0[size_t(no0) + size_t(row)] = acc1 * (xsc1 * os0);
+            }
+        }
+    } else if (blk < nb0 + nb1) {
+        exec_c64_fw256_tile_2048_rN<2>(false, b1, sc1, ws1, y1, no1, os1, blk - nb0, rows, sx,
+                                       xsc0, xsu0, xsc1, xsu1, 0.0f, 0u, 0.0f, 0u);
     }
 }
 
@@ -3821,6 +3998,7 @@ bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int cou
     if ((reinterpret_cast<uintptr_t>(x) & 15u) != 0u) return false;
     int nb[5]{};
     int total_nb = 0;
+    bool any_u3 = false;
     for (int i = 0; i < count; ++i) {
         const auto& m = mats[i];
         if (!m.base || !ys[i] || m.n_in != 2048 || m.n_out < 1) return false;
@@ -3828,9 +4006,29 @@ bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int cou
         if ((np & 63) != 0 || np < m.n_out) return false;
         nb[i] = np >> 6;
         total_nb += nb[i];
+        if (m.is_u3) any_u3 = true;
     }
     if (total_nb <= 0) return false;
     auto s = static_cast<cudaStream_t>(stream);
+    if (any_u3) {
+        // Wave I: Dedicated 0-LMEM U3_g256 + U8 2-matrix kernel (GDN wqkv_gate U3 + ssm_beta_alpha U8).
+        // Any other U3 combination fails closed cleanly to prequant loop.
+        if (count == 2 && mats[0].is_u3 && !mats[1].is_u3 && !mats[1].is_u4) {
+            if (rows == 1) {
+                imma_mixed2_u3u8_r1_kernel<<<unsigned(total_nb), 256, 0, s>>>(
+                    x,
+                    mats[0].base, mats[0].scales_off, ys[0], mats[0].n_out, nb[0], mats[0].out_scale,
+                    mats[1].base, mats[1].scales_off, mats[1].wsums_off, ys[1], mats[1].n_out, nb[1], mats[1].out_scale);
+            } else {
+                imma_mixed2_u3u8_r2_kernel<<<unsigned(total_nb), 256, 0, s>>>(
+                    x, rows,
+                    mats[0].base, mats[0].scales_off, ys[0], mats[0].n_out, nb[0], mats[0].out_scale,
+                    mats[1].base, mats[1].scales_off, mats[1].wsums_off, ys[1], mats[1].n_out, nb[1], mats[1].out_scale);
+            }
+            return true;
+        }
+        return false;
+    }
     if (rows == 1) {
         if (count == 2) {
             imma_mixed2_u4u8_r1_kernel<<<unsigned(total_nb), 256, 0, s>>>(

@@ -560,6 +560,17 @@ Dev musa_upload_as(Engine* e, const strata::TensorInfo* t, const std::string& na
         else if (is_beta_alpha || is_router) use_u4 = false; // tiny (0.12-0.5 MiB): keep U8 for exact decay/routing!
         else use_u4 = is_large_u4_candidate;
     }
+    // Wave I: Zero-LUT 3-Bit U3_g256 (0.391 B/param, +0.19 dB vs U4 per-row!) on output.weight (lm_head:
+    // 720 -> 507 us @ 391.8 GB/s, -213 us on GPU1!). attn_qkv_gate stays on 40-reg Wave H U4 by default
+    // (opt in via HERD_MUSA_U3_WQKV=1 to save an extra 82 MiB VRAM).
+    static const bool u3_dense_on = [] {
+        const char* v = std::getenv("HERD_MUSA_U3_DENSE");
+        return !(v && v[0] == '0');
+    }();
+    static const bool u3_wqkv_on = [] {
+        const char* v = std::getenv("HERD_MUSA_U3_WQKV");
+        return v && v[0] == '1';
+    }();
     // Wave E (TP=2): Optional Column-Parallel split for large dense projections across GPU0 & GPU1.
     // Default OFF (HERD_MUSA_TP2_DENSE=1 to opt in): keeping dense projections local on GPU0 preserves
     // fused q4_lin_mixed/lin_pair kernels, avoids 160x BAR2 P2P syncs/token, cuts MUSA Graph size in half,
@@ -573,17 +584,24 @@ Dev musa_upload_as(Engine* e, const strata::TensorInfo* t, const std::string& na
         const int mib = (v && std::atoi(v) >= 1) ? std::atoi(v) : 4;
         return size_t(mib) << 20;
     }();
-    const size_t full_repack_bytes = use_u4 ? gm::imma_u4_bytes(int(n_in), n_out_pad)
-                                            : gm::imma_u8_bytes(int(n_in), n_out_pad);
+    const bool u3_candidate =
+        use_u4 && u3_dense_on && int(n_in) == 2048 && gm::imma_u3_eligible_shape(int(n_in), n_out_pad) &&
+        (is_output || (u3_wqkv_on && name.find("attn_qkv_gate") != std::string::npos));
+    const size_t full_repack_bytes = u3_candidate ? gm::imma_u3_bytes(int(n_in), n_out_pad)
+                                                  : (use_u4 ? gm::imma_u4_bytes(int(n_in), n_out_pad)
+                                                            : gm::imma_u8_bytes(int(n_in), n_out_pad));
     const bool use_tp2 = tp2_dense_on && gm::tp2_enabled_by_env() && !e->split_ && e->device_ == 0 &&
+                         !u3_candidate &&
                          (n_out_pad == int(n_out)) &&
                          (n_out >= 2048) && ((n_out & 127) == 0) && ((n_in & 63) == 0) &&
                          (n_in <= 4096) && (n_out <= 16384) &&
                          (full_repack_bytes >= tp2_dense_min_bytes) &&
                          gm::tp2_init_runtime();
+    const bool use_u3 = u3_candidate && !use_tp2;
     const int local_rows = use_tp2 ? int(n_out / 2) : n_out_pad;
-    const size_t out = use_u4 ? gm::imma_u4_bytes(int(n_in), local_rows)
-                              : gm::imma_u8_bytes(int(n_in), local_rows);
+    const size_t out = use_u3 ? gm::imma_u3_bytes(int(n_in), local_rows)
+                              : (use_u4 ? gm::imma_u4_bytes(int(n_in), local_rows)
+                                        : gm::imma_u8_bytes(int(n_in), local_rows));
     constexpr size_t kDenseTail = 256u;
     const size_t slot_advance = ((out + 255u) & ~size_t(255u)) + kDenseTail;
 
@@ -651,7 +669,10 @@ Dev musa_upload_as(Engine* e, const strata::TensorInfo* t, const std::string& na
                         }
                     }
                 }
-                if (use_u4) {
+                if (use_u3) {
+                    gm::imma_pack_u3_dense_rows(f_chunk.data() + size_t(a) * size_t(n_in), packed_out.data(),
+                                                int(n_in), slice_rows, r0 + a, r0 + b);
+                } else if (use_u4) {
                     gm::imma_pack_u4_rows(f_chunk.data() + size_t(a) * size_t(n_in), packed_out.data(),
                                           int(n_in), slice_rows, r0 + a, r0 + b);
                 } else {
@@ -687,6 +708,18 @@ Dev musa_upload_as(Engine* e, const strata::TensorInfo* t, const std::string& na
                                        sc_off, ws_off, use_u4, t->type)) {
             throw std::runtime_error("musa_upload_as: tp2_upload_dense_peer failed for " + t->name);
         }
+    } else if (use_u3) {
+        gm::ImmaU4DenseMeta meta{};
+        meta.base = dst_dev;
+        meta.n_in = int(n_in);
+        meta.n_out = int(n_out);
+        meta.n_out_padded = n_out_pad;
+        meta.scales_off = gm::imma_u3_meta_off(int(n_in), n_out_pad);
+        meta.wsums_off = 0u;
+        meta.total_bytes = out;
+        meta.orig_type = t->type;
+        meta.is_u3 = true;
+        gm::imma_register_u4_dense(meta);
     } else if (use_u4) {
         gm::ImmaU4DenseMeta meta{};
         meta.base = dst_dev;
@@ -770,7 +803,6 @@ void musa_fill_expert_cache(Engine* e) {
     const size_t up_bytes = gate_bytes;
     const size_t down_bytes = gm::imma_u4_align256(gm::imma_u4_bytes(n_ff, n_embd));
     const size_t u4_slot_bytes = gm::imma_u4_align256(gate_bytes + up_bytes + down_bytes) + 256u;
-    const size_t u4_layer_bytes = size_t(n_exp) * u4_slot_bytes;
     const bool need_own_scratch = (gm::imma_lookup_decode_scratch(e) == nullptr);
     const size_t own_scratch_bytes = need_own_scratch ? gm::kImmaDecodeXScratchBytes : size_t(0);
 
@@ -1168,6 +1200,23 @@ void musa_fill_expert_cache(Engine* e) {
         }
     }
 
+    // Wave I: Zero-LUT 3-Bit U3_g256 routed experts (0.391 B/param: saves ~1.8 GiB/GPU = 3.5 GiB total,
+    // cuts MoE_GU 40.9 -> 34.3 us & MoE_DOWN 34.4 -> 33.8 us, matches raw GGUF IQ3/IQ2 VRAM footprint!).
+    static const bool u3_experts_on = [] {
+        const char* v = std::getenv("HERD_MUSA_U3_EXPERTS");
+        return !(v && v[0] == '0');
+    }();
+    const bool use_u3_exp = u3_experts_on && (n_embd == 2048) && (n_ff == 512) &&
+                            gm::imma_u3_eligible_shape(n_embd, n_ff) &&
+                            gm::imma_u3_eligible_shape(n_ff, n_embd);
+    const size_t exp_gate_bytes = use_u3_exp ? gm::imma_u4_align256(gm::imma_u3_bytes(n_embd, n_ff)) : gate_bytes;
+    const size_t exp_up_bytes = exp_gate_bytes;
+    const size_t exp_down_bytes = use_u3_exp ? gm::imma_u4_align256(gm::imma_u3_bytes(n_ff, n_embd)) : down_bytes;
+    const size_t exp_slot_bytes = use_u3_exp
+        ? (gm::imma_u4_align256(exp_gate_bytes + exp_up_bytes + exp_down_bytes) + 256u)
+        : u4_slot_bytes;
+    const size_t exp_layer_bytes = size_t(n_exp) * exp_slot_bytes;
+
     struct LayerPlan {
         int il;
         bool use_u4;
@@ -1190,8 +1239,8 @@ void musa_fill_expert_cache(Engine* e) {
                        size_t(8))
             : size_t(256);
         const size_t raw_slot = (L.gu2() + L.d_bytes + kTail + raw_unit - 1) / raw_unit * raw_unit;
-        plans.push_back({il, true, raw_ok, raw_slot, u4_slot_bytes});
-        need_total += u4_layer_bytes;
+        plans.push_back({il, true, raw_ok, raw_slot, exp_slot_bytes});
+        need_total += exp_layer_bytes;
     }
 
     size_t free_b = 0, total_b = 0;
@@ -1225,10 +1274,10 @@ void musa_fill_expert_cache(Engine* e) {
         for (int idx = int(plans.size()) - 1; idx >= 0 && need_total > budget; --idx) {
             auto& p = plans[size_t(idx)];
             const size_t raw_layer_bytes = size_t(n_exp) * p.raw_slot_bytes;
-            if (!p.raw_ok || raw_layer_bytes >= u4_layer_bytes) continue;
+            if (!p.raw_ok || raw_layer_bytes >= exp_layer_bytes) continue;
             p.use_u4 = false;
             p.slot_bytes = p.raw_slot_bytes;
-            need_total -= (u4_layer_bytes - raw_layer_bytes);
+            need_total -= (exp_layer_bytes - raw_layer_bytes);
             --u4_layers;
             ++native_layers;
         }
@@ -1314,13 +1363,16 @@ void musa_fill_expert_cache(Engine* e) {
                         uint8_t* dst = host_batch.data() + size_t(j) * sb;
                         // gate [n_ff x n_embd]
                         dequant_matrix(L.gu_type, L.exp_gate + ei * L.gu_stride, g_row_b, tmp.data(), n_embd, n_ff);
-                        gm::imma_pack_u4_rows(tmp.data(), dst, n_embd, n_ff, 0, n_ff);
+                        if (use_u3_exp) gm::imma_pack_u3_moe_gu_rows(tmp.data(), dst, n_embd, n_ff, 0, n_ff);
+                        else gm::imma_pack_u4_rows(tmp.data(), dst, n_embd, n_ff, 0, n_ff);
                         // up [n_ff x n_embd]
                         dequant_matrix(L.u_type, L.exp_up + ei * L.u_stride, u_row_b, tmp.data(), n_embd, n_ff);
-                        gm::imma_pack_u4_rows(tmp.data(), dst + gate_bytes, n_embd, n_ff, 0, n_ff);
+                        if (use_u3_exp) gm::imma_pack_u3_moe_gu_rows(tmp.data(), dst + exp_gate_bytes, n_embd, n_ff, 0, n_ff);
+                        else gm::imma_pack_u4_rows(tmp.data(), dst + exp_gate_bytes, n_embd, n_ff, 0, n_ff);
                         // down [n_embd x n_ff]
                         dequant_matrix(L.d_type, L.exp_down + ei * L.d_bytes, d_row_b, tmp.data(), n_ff, n_embd);
-                        gm::imma_pack_u4_rows(tmp.data(), dst + gate_bytes + up_bytes, n_ff, n_embd, 0, n_embd);
+                        if (use_u3_exp) gm::imma_pack_u3_moe_down_rows(tmp.data(), dst + exp_gate_bytes + exp_up_bytes, n_ff, n_embd, 0, n_embd);
+                        else gm::imma_pack_u4_rows(tmp.data(), dst + exp_gate_bytes + exp_up_bytes, n_ff, n_embd, 0, n_embd);
                     }
                 };
                 if (n_thr <= 1) {
@@ -1423,14 +1475,15 @@ void musa_fill_expert_cache(Engine* e) {
     info.n_ff = n_ff;
     info.n_expert = n_exp;
     info.gate_off = 0;
-    info.up_off = gate_bytes;
-    info.down_off = gate_bytes + up_bytes;
-    info.gu_scales_off = gm::imma_u4_scales_off(n_embd, n_ff);
-    info.gu_wsums_off = gm::imma_u4_wsums_off(n_embd, n_ff);
-    info.d_scales_off = gm::imma_u4_scales_off(n_ff, n_embd);
-    info.d_wsums_off = gm::imma_u4_wsums_off(n_ff, n_embd);
-    info.slot_bytes = u4_slot_bytes;
+    info.up_off = exp_gate_bytes;
+    info.down_off = exp_gate_bytes + exp_up_bytes;
+    info.gu_scales_off = use_u3_exp ? gm::imma_u3_meta_off(n_embd, n_ff) : gm::imma_u4_scales_off(n_embd, n_ff);
+    info.gu_wsums_off = use_u3_exp ? 0u : gm::imma_u4_wsums_off(n_embd, n_ff);
+    info.d_scales_off = use_u3_exp ? gm::imma_u3_meta_off(n_ff, n_embd) : gm::imma_u4_scales_off(n_ff, n_embd);
+    info.d_wsums_off = use_u3_exp ? 0u : gm::imma_u4_wsums_off(n_ff, n_embd);
+    info.slot_bytes = exp_slot_bytes;
     info.layer_mask = layer_mask;
+    info.is_u3 = use_u3_exp;
     gm::imma_register_u4_experts(info);
 
     if (e->split_ && e->device_ == 1 && gm::sym_pp_enabled_by_env()) {
@@ -1439,9 +1492,10 @@ void musa_fill_expert_cache(Engine* e) {
     size_t free_after = 0, tot_after = 0;
     const bool ok_after = (cudaMemGetInfo(&free_after, &tot_after) == cudaSuccess);
     std::fprintf(stderr,
-                 "[herd-imma-u4] packed %d/%d U4 layers (+%d native in-place) x %d experts "
+                 "[herd-imma-%s] packed %d/%d %s layers (+%d native in-place) x %d experts "
                  "(%zu MiB exp_, zero duplicate; dev=%d, real free=%zu MiB)\n",
-                 u4_layers, moe_layers, native_layers, n_exp, need_total >> 20, e->device_,
+                 use_u3_exp ? "u3" : "u4", u4_layers, moe_layers, use_u3_exp ? "U3_g256" : "U4",
+                 native_layers, n_exp, need_total >> 20, e->device_,
                  ok_after ? (free_after >> 20)
                           : ((free_b > need_total ? (free_b - need_total) : size_t(0)) >> 20));
 }
@@ -2729,12 +2783,12 @@ bool q4_lin_mixed(Qwen4* e, const Dev* const* ws, float* const* ys, int count, i
                             mats[i] = {u4s[i]->base, u4s[i]->scales_off, u4s[i]->wsums_off,
                                        u4s[i]->n_in, u4s[i]->n_out,
                                        (u4s[i]->n_out_padded > 0) ? u4s[i]->n_out_padded : u4s[i]->n_out,
-                                       true, oscales[i]};
+                                       !u4s[i]->is_u3, oscales[i], u4s[i]->is_u3};
                         } else {
                             mats[i] = {u8s[i]->base, u8s[i]->scales_off, u8s[i]->wsums_off,
                                        u8s[i]->n_in, u8s[i]->n_out,
                                        (u8s[i]->n_out_padded > 0) ? u8s[i]->n_out_padded : u8s[i]->n_out,
-                                       false, oscales[i]};
+                                       false, oscales[i], false};
                         }
                     }
                     if (gm::imma_mixed_u4u8_decode(mats, ys, count, e->xn_, n, e->st_)) {

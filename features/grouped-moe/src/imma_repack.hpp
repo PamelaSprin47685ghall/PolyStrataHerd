@@ -105,16 +105,17 @@ void imma_clear_decode_scratch_range(const void* base, size_t bytes);
 size_t imma_u8_decode_x_scratch_bytes(int n_in, int rows) noexcept;
 size_t imma_u8_x_scratch_bytes(int n_in, int rows) noexcept;
 
-// Unified weight descriptor for fused Hyper-Connection (GR) U8/U4 IMMA/DP4A kernels (DRY).
+// Unified weight descriptor for fused Hyper-Connection (GR) U8/U4/U3 IMMA/DP4A kernels (DRY).
 struct ImmaGrMatDesc {
     const void* base = nullptr;
-    size_t scales_off = 0;
+    size_t scales_off = 0; // for U3: meta_off
     size_t wsums_off = 0;
     int n_in = 0;
     int n_out = 0;
     int n_out_padded = 0;
     bool is_u4 = false;
     float out_scale = 1.0f;
+    bool is_u3 = false;
 };
 
 // Quantize FP32 (or Q8_1) activations into compact linear per-row U8 layout (1 CTA/row, 0 local mem).

@@ -62,7 +62,27 @@ inline size_t imma_u4_bytes(int n_in, int n_out) noexcept {
     return imma_u4_align16(imma_u4_wsums_off(n_in, n_out) + size_t(n_out) * sizeof(uint32_t));
 }
 
-// Per-Engine U4 routed expert metadata (all MoE layers on this Engine share identical expert geometry).
+// Wave I: Zero-LUT 3-Bit Symmetric Odd (2*u - 7) Per-256 Group U3_g256 (0.391 B/param, 1-cycle unsigned __dp4a!).
+// Each 256-element K-group stores 96 bytes of 3-bit codes (6 x uint4) + 4 bytes packed metadata:
+//   meta_u32 = uint32_t(fp16_scale_bits) | (uint32_t(wsum_u3) << 16)   [0 <= wsum_u3 <= 1792 < 65536]
+// Exact unsigned bias-cancellation identity (w = (2u - 7)*sc, x = (x_u8 - 128)*xsc):
+//   sum((2u - 7)*(x_u8 - 128)) = 2*dp4a_u8(u, x_u8) - 256*wsum_u3 - 7*xsum256 + 256*896
+inline bool imma_u3_eligible_shape(int n_in, int n_out) noexcept {
+    return n_in >= 256 && n_in <= kImmaU4MaxK && (n_in % 256) == 0 &&
+           n_out >= 64 && (n_out % 64) == 0;
+}
+
+inline size_t imma_u3_meta_off(int n_in, int n_out) noexcept {
+    return imma_u4_align16((size_t(n_out) * size_t(n_in) * 3u) >> 3);
+}
+
+inline size_t imma_u3_bytes(int n_in, int n_out) noexcept {
+    if (!imma_u3_eligible_shape(n_in, n_out)) return 0;
+    const size_t n_groups = size_t(n_out) * size_t(n_in / 256);
+    return imma_u4_align16(imma_u3_meta_off(n_in, n_out) + n_groups * sizeof(uint32_t));
+}
+
+// Per-Engine U4/U3 routed expert metadata (all MoE layers on this Engine share identical expert geometry).
 struct ImmaU4ExpertLayer {
     const void* engine_key = nullptr;
     int n_embd = 0;
@@ -71,24 +91,26 @@ struct ImmaU4ExpertLayer {
     size_t gate_off = 0;
     size_t up_off = 0;
     size_t down_off = 0;
-    size_t gu_scales_off = 0;
+    size_t gu_scales_off = 0; // for U3: gu_meta_off
     size_t gu_wsums_off = 0;
-    size_t d_scales_off = 0;
+    size_t d_scales_off = 0;  // for U3: d_meta_off
     size_t d_wsums_off = 0;
     size_t slot_bytes = 0;
-    uint64_t layer_mask = 0; // bit il set iff layer il is repacked to U4 in Engine::exp_
+    uint64_t layer_mask = 0; // bit il set iff layer il is repacked to U4/U3 in Engine::exp_
+    bool is_u3 = false;      // Wave I: true iff routed experts use U3_g256 (0.391 B/param)
 };
 
-// Also support U4 dense matrix (e.g., Q4_K attn_qkv_gate, Q5_K/Q6_K/Q8_0 dense & output.weight -> 0.5 B/param!)
+// Also support U4/U3 dense matrix (e.g., Q4_K attn_qkv_gate, Q5_K/Q6_K/Q8_0 dense & output.weight!)
 struct ImmaU4DenseMeta {
     const void* base = nullptr;
     int n_in = 0;
     int n_out = 0;
-    size_t scales_off = 0;
+    size_t scales_off = 0; // for U3: meta_off
     size_t wsums_off = 0;
     size_t total_bytes = 0;
     uint32_t orig_type = 0;
     int n_out_padded = 0; // >= n_out, multiple of 64 (0 means == n_out)
+    bool is_u3 = false;   // Wave I: true iff matrix uses U3_g256 dense layout
 };
 
 #if defined(__MUSA_BUILD__)
@@ -96,6 +118,14 @@ struct ImmaU4DenseMeta {
 // Offline CPU multi-threaded per-row LS-optimal UINT4 packing directly into U4 Contig64 nibble layout.
 void imma_pack_u4_rows(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out,
                        int row_begin, int row_end);
+
+// Wave I: Offline CPU multi-threaded 1-step LS-optimal U3_g256 packing (dense, MoE GU, MoE Down).
+void imma_pack_u3_dense_rows(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out,
+                             int row_begin, int row_end);
+void imma_pack_u3_moe_gu_rows(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out,
+                              int row_begin, int row_end);
+void imma_pack_u3_moe_down_rows(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out,
+                                int row_begin, int row_end);
 
 // Registry for U4 routed expert engines & U4 dense matrices.
 void imma_register_u4_experts(const ImmaU4ExpertLayer& info);
