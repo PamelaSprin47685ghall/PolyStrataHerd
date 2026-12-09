@@ -110,6 +110,36 @@ void store_kv_rows_device(const float* k, const float* v, const RowCaches* kc, c
                           int width, int rows, const long long* at, void* stream);
 #endif
 
+#if defined(__MUSA_BUILD__)
+// Wave G6: 1-launch 21-CTA x 256T 5-in-1 QSA prep on MUSA mp_21:
+// fuses Q head_norm_rope+rotate_h128 (blks 0..15), K head_norm_rope+SAW4 encode (blks 16..17),
+// V SAW4 encode (blks 18..19), and optional QSA idx_store_pool (blk 20).
+struct Q4IdxRowPtrs {
+    static constexpr int kMax = RowCaches::kMax;
+    float* raw_ring[kMax] = {};
+    float* pool[kMax] = {};
+};
+
+void q4_prep_5in1_musa(const float* qg, const float* kraw, const float* vraw,
+                       const float* q_norm, const float* k_norm,
+                       float* q_out,
+                       void* k_codes, uint16_t* k_scales,
+                       void* v_codes, uint16_t* v_scales,
+                       const float* idx_kraw, const float* idx_k_norm,
+                       float* idx_raw_ring, float* idx_pool, int idx_block,
+                       int n_rot, float theta_scale, int64_t pos, int64_t turn0,
+                       float eps, const long long* at, void* stream);
+
+void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const float* vraw,
+                                   const float* q_norm, const float* k_norm,
+                                   float* q_out,
+                                   const RowCaches* kc, const RowCaches* vc,
+                                   const float* idx_kraw, const float* idx_k_norm,
+                                   const Q4IdxRowPtrs& idx_rows, int idx_block,
+                                   int n_rot, float theta_scale, float eps,
+                                   int rows, const long long* at, void* stream);
+#endif
+
 #if defined(__HIP_PLATFORM_AMD__)
 // Engine::run_direct sets both flags; step_replay's fallback sets neither.
 inline const strata::poly::RopeYarn* capture_yarn(const strata::poly::RopeYarn* planned,

@@ -904,7 +904,11 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
         uint4 packed{};
 #pragma unroll
         for (int d = 0; d < 8; ++d) {
+#if defined(__MUSA_BUILD__)
+            int z = isfinite(x[d]) ? __float2int_rn(x[d] * inv) : 0;
+#else
             int z = isfinite(x[d]) ? int(rintf(x[d] * inv)) : 0;
+#endif
             packed.x |= (unsigned(z) & 15u) << (4 * d);
             z = (z + 8) >> 4;
             packed.y |= (unsigned(z) & 15u) << (4 * d);

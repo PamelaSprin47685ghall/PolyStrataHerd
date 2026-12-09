@@ -81,6 +81,7 @@ Dev (*original_upload_as)(Engine*, const strata::TensorInfo*, const std::string&
                           Engine::Want, float (*)(float));
 void (*original_fill_expert_cache)(Engine*);
 bool (*original_moe_host)(Engine*, Layer&, int, int, const std::function<void()>*);
+void (*original_moe_router)(Engine*, const Layer&, int);
 #endif
 bool (*original_route_card)(Qwen35*, int, int, int32_t*, float*);
 bool (*original_q4_route_card)(Qwen4*, int, int, int32_t*, float*);
@@ -1566,6 +1567,31 @@ struct PendingMoeCombine {
 thread_local PendingMoeCombine g_pending_moe_combine{};
 thread_local bool g_allow_defer_moe_combine = false;
 
+// Wave G3: Defer QSA q4_mul_sigmoid_q8_1 into the immediately following U4 attn_output lin_raw
+// (fuses 16x256 mul_sigmoid + 32x256 attn_output into ONE 32x512T Split-K=2 launch, zero q8_ traffic!).
+struct PendingMulSigmoid {
+    const float* att = nullptr;
+    const float* qg = nullptr;
+    void* q8 = nullptr;
+    int head_dim = 0;
+    int n_head = 0;
+    int rows = 0;
+    void* stream = nullptr;
+    bool valid = false;
+};
+
+thread_local PendingMulSigmoid g_pending_mulsig{};
+thread_local bool g_allow_defer_mulsig = false;
+
+inline void flush_pending_mulsig() {
+    if (!g_pending_mulsig.valid) return;
+    const auto p = g_pending_mulsig;
+    g_pending_mulsig = {};
+    if (!gm::q4_mul_sigmoid_q8_1_musa(p.att, p.qg, p.q8, p.head_dim, p.n_head, p.rows, p.stream)) {
+        original_q4_mul_sigmoid_q8_1(p.att, p.qg, p.q8, p.head_dim, p.n_head, p.rows, p.stream);
+    }
+}
+
 inline void flush_pending_moe_combine() {
     if (!g_pending_moe_combine.valid) return;
     const auto p = g_pending_moe_combine;
@@ -1579,14 +1605,29 @@ inline void flush_pending_moe_combine() {
 
 struct DeferMoeCombineGuard {
     bool prev_allow;
-    explicit DeferMoeCombineGuard() noexcept : prev_allow(g_allow_defer_moe_combine) {
+    bool prev_mulsig;
+    explicit DeferMoeCombineGuard() noexcept
+        : prev_allow(g_allow_defer_moe_combine), prev_mulsig(g_allow_defer_mulsig) {
         g_allow_defer_moe_combine = false;
+        g_allow_defer_mulsig = true;
     }
     ~DeferMoeCombineGuard() {
+        flush_pending_mulsig();
         flush_pending_moe_combine();
         g_allow_defer_moe_combine = prev_allow;
+        g_allow_defer_mulsig = prev_mulsig;
     }
 };
+
+// Wave G1: Skip rogue 20x/card PCIe D2H copy2_kernel(rl_, h_rl_, ..., xn_, h_x_, ...)
+// inside MUSA Graph whole-pass recordings when 100% of experts reside in VRAM (all_cached()).
+void musa_moe_router(Engine* e, const Layer& L, int n) {
+    if (e && e->whole_rec_ && e->all_cached() && !e->opt_.dump) {
+        e->router_scores(L, n);
+        return;
+    }
+    original_moe_router(e, L, n);
+}
 #endif
 
 bool moe_card(Engine* e, Layer& layer, int index, int rows,
@@ -2570,6 +2611,14 @@ void q4_gr_read_after_write_musa(Qwen4* e, const Qwen4::GrWeights& w, float* r_i
 
 void q4_mul_sigmoid_q8_1_seam(const float* att, const float* qg, void* q8,
                               int head_dim, int n_head, int rows, void* stream) {
+    if (g_allow_defer_mulsig && head_dim == 256 && n_head == 16 &&
+        rows >= 1 && rows <= 2 && att && qg && q8 && stream &&
+        (((reinterpret_cast<uintptr_t>(att) | reinterpret_cast<uintptr_t>(qg)) & 15u) == 0u)) {
+        flush_pending_mulsig();
+        g_pending_mulsig = {att, qg, q8, head_dim, n_head, rows, stream, true};
+        return;
+    }
+    flush_pending_mulsig();
     if (gm::q4_mul_sigmoid_q8_1_musa(att, qg, q8, head_dim, n_head, rows, stream)) return;
     original_q4_mul_sigmoid_q8_1(att, qg, q8, head_dim, n_head, rows, stream);
 }
@@ -2618,7 +2667,7 @@ bool q4_lin_mixed(Qwen4* e, const Dev* const* ws, float* const* ys, int count, i
                 for (int i = 0; i < count && ok_m; ++i) {
                     if (!ys[i] || ws[i]->n_in != n_in) ok_m = false;
                 }
-                if (ok_m && n >= 1 && n <= 2 && n_in == 2048 && (count == 2 || count == 3 || count == 5) && e->xn_) {
+                if (ok_m && n >= 1 && n <= 2 && n_in == 2048 && count >= 2 && count <= 5 && e->xn_) {
                     // Wave F3/F5.1: 1-launch heterogeneous U4+U8 mixed decode with inline 8 KiB/row FP32 quant (0 LMEM!).
                     // (rows >= 3 uses 1x fast_quant + Native IMMA Tensor Core m16n8k16 for higher ALU throughput!)
                     gm::ImmaGrMatDesc mats[5]{};
@@ -2734,6 +2783,24 @@ bool routed_prefill(int type, const void* w, size_t stride, int n, int k, const 
 
 void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const void* xq,
              int rows_per_x, bool xq_is_half) {
+#if defined(__MUSA_BUILD__)
+    // Wave G3: Consume deferred QSA q4_mul_sigmoid_q8_1 directly inside 32x512T Split-K=2 U4 attn_output!
+    if (g_pending_mulsig.valid) {
+        if (!xq_is_half && (rows_per_x == 0 || rows_per_x == w.n_out) &&
+            g_pending_mulsig.att == x && g_pending_mulsig.q8 == xq &&
+            g_pending_mulsig.rows == rows && g_pending_mulsig.stream == e->st_) {
+            if (const auto* u4 = gm::imma_lookup_u4_dense(w.p)) {
+                const auto p = g_pending_mulsig;
+                g_pending_mulsig = {};
+                if (gm::imma_u4_dense_decode_mulsig(*u4, p.att, p.qg, y, rows, e->st_, w.scale)) {
+                    return;
+                }
+                g_pending_mulsig = p;
+            }
+        }
+        flush_pending_mulsig();
+    }
+#endif
     if (xq_is_half) {
         original_lin(e, w, x, y, rows, xq, rows_per_x, xq_is_half);
         return;
@@ -3918,6 +3985,7 @@ int register_seams() {
         {"_ZN6strata4poly6Engine9upload_asEPKNS_10TensorInfoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEllNS1_4WantEPFffE", "grouped-moe.musa-imma-upload-as", herd::raw(&musa_upload_as), reinterpret_cast<void**>(&original_upload_as), Pad::compiler},
         {"_ZN6strata4poly6Engine17fill_expert_cacheEv", "grouped-moe.musa-imma-fill-experts", herd::raw(&musa_fill_expert_cache), reinterpret_cast<void**>(&original_fill_expert_cache), Pad::compiler},
         {"_ZN6strata4poly6Engine3moeERNS0_5LayerEiiPKSt8functionIFvvEE", "grouped-moe.musa-imma-moe-host", herd::raw(&musa_moe_host), reinterpret_cast<void**>(&original_moe_host), Pad::compiler},
+        {"_ZN6strata4poly6Engine10moe_routerERKNS0_5LayerEi", "grouped-moe.musa-moe-router", herd::raw(&musa_moe_router), reinterpret_cast<void**>(&original_moe_router), Pad::compiler},
         {"_ZN6strata4poly6Engine4stepEPKiS3_i", "grouped-moe.musa-sym-pp-step3", herd::raw(&musa_sym_pp_step3), reinterpret_cast<void**>(&original_sym_step3), Pad::compiler},
         {"_ZN6strata4poly6Engine4evalEPKiib", "grouped-moe.musa-sym-pp-eval", herd::raw(&musa_sym_pp_eval), reinterpret_cast<void**>(&original_sym_eval), Pad::compiler},
 #endif

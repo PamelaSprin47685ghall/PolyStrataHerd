@@ -115,6 +115,8 @@ bool imma_u4_dense_decode_prequant(const ImmaU4DenseMeta& w, const ImmaCompactX&
                                    void* stream, float out_scale = 1.0f);
 bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, float* y, int rows, void* stream,
                           void* x_scratch, size_t x_scratch_bytes, const void* xq = nullptr, float out_scale = 1.0f);
+bool imma_u4_dense_decode_mulsig(const ImmaU4DenseMeta& w, const float* att, const float* qg,
+                                 float* y, int rows, void* stream, float out_scale = 1.0f);
 bool imma_u4_dense_prefill(const ImmaU4DenseMeta& w, const float* x, float* y, int rows,
                            void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f);
 

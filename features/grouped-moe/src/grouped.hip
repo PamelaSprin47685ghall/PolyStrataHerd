@@ -3958,10 +3958,9 @@ __global__ void __launch_bounds__(256) q4_moe_combine_gr_norm_compact_musa_kerne
     int n_embd, int n_used, int hc, float eps) {
     __shared__ float s_w[16];
     __shared__ float s_sg;
-    __shared__ float s_red[256];
-    __shared__ uint32_t s_sum[256];
-    __shared__ float s_inv;
-    __shared__ float s_amax;
+    __shared__ float s_wrms[8];
+    __shared__ float s_wmax[8];
+    __shared__ uint32_t s_wsum[8];
 
     const int b = int(blockIdx.x); // 0 .. rows*hc - 1
     const int t = b / hc;
@@ -4010,19 +4009,19 @@ __global__ void __launch_bounds__(256) q4_moe_combine_gr_norm_compact_musa_kerne
 
     float ss = c0.x * c0.x + c0.y * c0.y + c0.z * c0.z + c0.w * c0.w
              + c1.x * c1.x + c1.y * c1.y + c1.z * c1.z + c1.w * c1.w;
-    s_red[tid] = ss;
-    __syncthreads();
-    if (tid < 16) {
-        float acc = 0.0f;
-#pragma unroll
-        for (int k = 0; k < 16; ++k) acc += s_red[tid + (k << 4)];
-        s_red[tid] = acc;
+    // Wave G2: Exact 32-lane warp-shuffle reductions (cuts 6 barriers + 3x 16-loops -> 3 barriers!)
+    {
+        float sf = ss;
+        sf += __shfl_xor_sync(0xffffffffu, sf, 16);
+        sf += __shfl_xor_sync(0xffffffffu, sf, 8);
+        sf += __shfl_xor_sync(0xffffffffu, sf, 4);
+        sf += __shfl_xor_sync(0xffffffffu, sf, 2);
+        sf += __shfl_xor_sync(0xffffffffu, sf, 1);
+        if ((tid & 31) == 0) s_wrms[tid >> 5] = sf;
+        __syncthreads();
     }
-    __syncthreads();
-    if (tid == 0) s_inv = rsqrtf(device::musa_smem_sum16(s_red) / float(n_embd) + eps);
-    __syncthreads();
-
-    const float inv = s_inv;
+    const float inv = rsqrtf((((s_wrms[0] + s_wrms[1]) + (s_wrms[2] + s_wrms[3])) +
+                              ((s_wrms[4] + s_wrms[5]) + (s_wrms[6] + s_wrms[7]))) / float(n_embd) + eps);
     const float4 w0 = wn4[tid];
     const float4 w1 = wn4[256 + tid];
     float4 x0, x1;
@@ -4033,24 +4032,15 @@ __global__ void __launch_bounds__(256) q4_moe_combine_gr_norm_compact_musa_kerne
 
     float am = fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x0.z), fabsf(x0.w)));
     am = fmaxf(am, fmaxf(fmaxf(fabsf(x1.x), fabsf(x1.y)), fmaxf(fabsf(x1.z), fabsf(x1.w))));
-    s_red[tid] = am;
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    if ((tid & 31) == 0) s_wmax[tid >> 5] = am;
     __syncthreads();
-    if (tid < 16) {
-        float m = s_red[tid];
-#pragma unroll
-        for (int k = 1; k < 16; ++k) m = fmaxf(m, s_red[tid + (k << 4)]);
-        s_red[tid] = m;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        float m = s_red[0];
-#pragma unroll
-        for (int k = 1; k < 16; ++k) m = fmaxf(m, s_red[k]);
-        s_amax = m;
-    }
-    __syncthreads();
-
-    const float amax = s_amax;
+    const float amax = fmaxf(fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3])),
+                             fmaxf(fmaxf(s_wmax[4], s_wmax[5]), fmaxf(s_wmax[6], s_wmax[7])));
     const float qscale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
     const float qinv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     uint32_t* dst_u32 = seg_u32 + size_t(b) * 512u;
@@ -4071,21 +4061,17 @@ __global__ void __launch_bounds__(256) q4_moe_combine_gr_norm_compact_musa_kerne
         dst_u32[256 + tid] = 0x80808080u;
         lsum = 8u * 128u;
     }
-    s_sum[tid] = lsum;
-    __syncthreads();
-    if (tid < 16) {
-        uint32_t acc = 0u;
-#pragma unroll
-        for (int k = 0; k < 16; ++k) acc += s_sum[tid + (k << 4)];
-        s_sum[tid] = acc;
-    }
+    lsum += __shfl_xor_sync(0xffffffffu, lsum, 16);
+    lsum += __shfl_xor_sync(0xffffffffu, lsum, 8);
+    lsum += __shfl_xor_sync(0xffffffffu, lsum, 4);
+    lsum += __shfl_xor_sync(0xffffffffu, lsum, 2);
+    lsum += __shfl_xor_sync(0xffffffffu, lsum, 1);
+    if ((tid & 31) == 0) s_wsum[tid >> 5] = lsum;
     __syncthreads();
     if (tid == 0) {
-        uint32_t tot = 0u;
-#pragma unroll
-        for (int k = 0; k < 16; ++k) tot += s_sum[k];
         seg_scales[b] = qscale;
-        seg_sums[b] = tot;
+        seg_sums[b] = ((s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3])) +
+                      ((s_wsum[4] + s_wsum[5]) + (s_wsum[6] + s_wsum[7]));
     }
 }
 
@@ -4098,10 +4084,9 @@ __global__ void __launch_bounds__(256) q4_gr_norm_compact_musa_kernel(
     float* __restrict__ xn,
     uint32_t* __restrict__ seg_u32, float* __restrict__ seg_scales, uint32_t* __restrict__ seg_sums,
     int n_embd, int hc, float eps) {
-    __shared__ float s_red[256];
-    __shared__ uint32_t s_sum[256];
-    __shared__ float s_inv;
-    __shared__ float s_amax;
+    __shared__ float s_wmax[8];
+    __shared__ float s_wrms[8];
+    __shared__ uint32_t s_wsum[8];
 
     const int b = int(blockIdx.x); // 0 .. rows*hc - 1
     const int t = b / hc;
@@ -4136,19 +4121,15 @@ __global__ void __launch_bounds__(256) q4_gr_norm_compact_musa_kernel(
 
     float ss = c0.x * c0.x + c0.y * c0.y + c0.z * c0.z + c0.w * c0.w
              + c1.x * c1.x + c1.y * c1.y + c1.z * c1.z + c1.w * c1.w;
-    s_red[tid] = ss;
+    ss += __shfl_xor_sync(0xffffffffu, ss, 16);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 8);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 4);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+    if ((tid & 31) == 0) s_wrms[tid >> 5] = ss;
     __syncthreads();
-    if (tid < 16) {
-        float acc = 0.0f;
-#pragma unroll
-        for (int k = 0; k < 16; ++k) acc += s_red[tid + (k << 4)];
-        s_red[tid] = acc;
-    }
-    __syncthreads();
-    if (tid == 0) s_inv = rsqrtf(device::musa_smem_sum16(s_red) / float(n_embd) + eps);
-    __syncthreads();
-
-    const float inv = s_inv;
+    const float inv = rsqrtf((((s_wrms[0] + s_wrms[1]) + (s_wrms[2] + s_wrms[3])) +
+                              ((s_wrms[4] + s_wrms[5]) + (s_wrms[6] + s_wrms[7]))) / float(n_embd) + eps);
     const float4 w0 = wn4[tid];
     const float4 w1 = wn4[256 + tid];
     float4 x0, x1;
@@ -4160,24 +4141,15 @@ __global__ void __launch_bounds__(256) q4_gr_norm_compact_musa_kernel(
     // Per-stream CompactX U8 quantization strictly in registers (zero xn re-read!)
     float am = fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x0.z), fabsf(x0.w)));
     am = fmaxf(am, fmaxf(fmaxf(fabsf(x1.x), fabsf(x1.y)), fmaxf(fabsf(x1.z), fabsf(x1.w))));
-    s_red[tid] = am;
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    if ((tid & 31) == 0) s_wmax[tid >> 5] = am;
     __syncthreads();
-    if (tid < 16) {
-        float m = s_red[tid];
-#pragma unroll
-        for (int k = 1; k < 16; ++k) m = fmaxf(m, s_red[tid + (k << 4)]);
-        s_red[tid] = m;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        float m = s_red[0];
-#pragma unroll
-        for (int k = 1; k < 16; ++k) m = fmaxf(m, s_red[k]);
-        s_amax = m;
-    }
-    __syncthreads();
-
-    const float amax = s_amax;
+    const float amax = fmaxf(fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3])),
+                             fmaxf(fmaxf(s_wmax[4], s_wmax[5]), fmaxf(s_wmax[6], s_wmax[7])));
     const float qscale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
     const float qinv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     uint32_t* dst_u32 = seg_u32 + size_t(b) * 512u;
@@ -4198,21 +4170,17 @@ __global__ void __launch_bounds__(256) q4_gr_norm_compact_musa_kernel(
         dst_u32[256 + tid] = 0x80808080u;
         lsum = 8u * 128u;
     }
-    s_sum[tid] = lsum;
-    __syncthreads();
-    if (tid < 16) {
-        uint32_t acc = 0u;
-#pragma unroll
-        for (int k = 0; k < 16; ++k) acc += s_sum[tid + (k << 4)];
-        s_sum[tid] = acc;
-    }
+    lsum += __shfl_xor_sync(0xffffffffu, lsum, 16);
+    lsum += __shfl_xor_sync(0xffffffffu, lsum, 8);
+    lsum += __shfl_xor_sync(0xffffffffu, lsum, 4);
+    lsum += __shfl_xor_sync(0xffffffffu, lsum, 2);
+    lsum += __shfl_xor_sync(0xffffffffu, lsum, 1);
+    if ((tid & 31) == 0) s_wsum[tid >> 5] = lsum;
     __syncthreads();
     if (tid == 0) {
-        uint32_t tot = 0u;
-#pragma unroll
-        for (int k = 0; k < 16; ++k) tot += s_sum[k];
         seg_scales[b] = qscale;
-        seg_sums[b] = tot;
+        seg_sums[b] = ((s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3])) +
+                      ((s_wsum[4] + s_wsum[5]) + (s_wsum[6] + s_wsum[7]));
     }
 }
 } // namespace

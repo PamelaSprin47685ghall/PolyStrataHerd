@@ -892,8 +892,22 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
     const int dim = e->head_dim_, width = dim * e->n_kv_;
     const size_t kv = size_t(width), hq = size_t(e->n_head_) * size_t(dim);
     const float scale = e->attn_scale_;
-    e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
-    e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
+    bool rows_idx_done = false;
+    bool rows_qkv_done = false;
+    if (b.idx_block > 0) {
+        const Dev* w5[]{&b.wq, &b.wk, &b.wv, &b.idx_q_proj, &b.idx_k_proj};
+        float* y5[]{e->qg_, e->kraw_, e->v_, e->idx_qraw_, e->idx_kraw_};
+        if (e->lin_mixed(w5, y5, 5, n)) rows_idx_done = rows_qkv_done = true;
+    }
+    if (!rows_qkv_done) {
+        const Dev* w3[]{&b.wq, &b.wk, &b.wv};
+        float* y3[]{e->qg_, e->kraw_, e->v_};
+        rows_qkv_done = e->lin_mixed(w3, y3, 3, n);
+    }
+    if (!rows_qkv_done) {
+        e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
+        e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
+    }
 
     bool any_sparse = false;
     bool row_sparse[RowCaches::kMax]{};
@@ -905,7 +919,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
     };
     bool pair_only = n <= Q4IdxSeqs::kMax;
     if (b.idx_block > 0) {
-        e->lin_pair(b.idx_q_proj, b.idx_k_proj, e->xn_, e->idx_qraw_, e->idx_kraw_, n, nullptr);
+        if (!rows_idx_done) e->lin_pair(b.idx_q_proj, b.idx_k_proj, e->xn_, e->idx_qraw_, e->idx_kraw_, n, nullptr);
         for (int i = 0; i < n;) {
             const auto& r = e->rows_of_[i];
             int m_slot = 1;
@@ -1183,9 +1197,15 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
     const bool sparse = b.idx_block > 0 && (at ? room : pos + n) > e->qsa_dense_limit(b.idx_block);
     bool projected = false;
     if (b.idx_block > 0) {
-        const Dev* w[]{&b.wq, &b.wk, &b.wv, &b.idx_q_proj, &b.idx_k_proj};
-        float* y[]{e->qg_, e->kraw_, e->v_, e->idx_qraw_, e->idx_kraw_};
-        if (sparse) projected = e->lin_mixed(w, y, 5, n);
+        if (sparse) {
+            const Dev* w[]{&b.wq, &b.wk, &b.wv, &b.idx_q_proj, &b.idx_k_proj};
+            float* y[]{e->qg_, e->kraw_, e->v_, e->idx_qraw_, e->idx_kraw_};
+            projected = e->lin_mixed(w, y, 5, n);
+        } else {
+            const Dev* w4[]{&b.wq, &b.wk, &b.wv, &b.idx_k_proj};
+            float* y4[]{e->qg_, e->kraw_, e->v_, e->idx_kraw_};
+            projected = e->lin_mixed(w4, y4, 4, n);
+        }
         if (!projected) {
             if (sparse) e->lin_pair(b.idx_q_proj, b.idx_k_proj, e->xn_, e->idx_qraw_, e->idx_kraw_, n, e->xq_);
             else e->lin(b.idx_k_proj, e->xn_, e->idx_kraw_, n, e->xq_);
