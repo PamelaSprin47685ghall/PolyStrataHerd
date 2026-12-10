@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Native addressed diagnostic: CPU index scan, selected memory-mapped KV only."""
+import hashlib
+import json
+from pathlib import Path
+import struct
+import sys
+import math
+
+import numpy as np
+
+from addressed_qsa import AddressedLayer, PhysicalLayer
+from packed_qsa_rows import Q8Geometry, encode_q8
+from wiki_memory.row_map import Layout, Span
+
+HEAD=struct.Struct("<12I3f")
+LIVE=hashlib.sha256(b"private transient Wiki query rows").hexdigest()
+
+
+def old_planes(path,raw,g,layer):
+    count=len(raw)
+    stride=2*(g.kv_width+2*g.scale_width)
+    start=layer*count*stride
+    def read(dtype,width):
+        nonlocal start
+        r=np.memmap(path,mode="r",dtype=dtype,offset=start,shape=(count,width))
+        start+=r.nbytes
+        return r
+    return PhysicalLayer(read("i1",g.kv_width),read("<f2",g.scale_width),
+                         read("i1",g.kv_width),read("<f2",g.scale_width),raw)
+
+
+def run(directory,projected,readout):
+    meta=json.loads((directory/"addressed.json").read_text())
+    with projected.open("rb") as f:
+        magic,layer,pos,n,d,nh,nk,rot,ratio,ih,iw,budget,theta,scale,eps=HEAD.unpack(f.read(HEAD.size))
+        if (magic!=0x31445157 or layer not in range(3,40,4) or not 1<=n<=128 or
+                (d,nh,nk,rot,ratio,iw,budget)!=(256,16,2,64,4,128,512) or not 1<=ih<=256 or
+                not np.isfinite(eps) or eps<=0 or not np.isfinite(scale) or scale<=0):
+            raise ValueError(f"unsupported addressed geometry {layer,pos,n,d,nh,nk,rot,ratio,ih,iw,budget}")
+        def take(*shape):
+            size=math.prod(shape)*4
+            data=f.read(size)
+            if len(data)!=size:
+                raise ValueError("truncated addressed projection capture")
+            return np.frombuffer(data,"<f4").reshape(*shape)
+        q,k,v=take(n,nh,d),take(n,nk,d),take(n,nk,d)
+        iq,raw,mnorm=take(n,ih,iw),take(n,iw),take(iw)
+        if f.read(1):
+            raise ValueError("extra addressed projection bytes")
+    g=Q8Geometry(10,nk,d,10,iw,rot,ratio,theta)
+    li=layer//4
+    src=meta["physical_id"]
+    # Mmap only. Blocks use the compact raw index; actual K/V reads are
+    # authorized by the shortlist, never by the logical row index alone.
+    raw_old=np.load(meta["qsa_raw"],mmap_mode="r",allow_pickle=False)[li]
+    layout=Layout.from_manifest(meta["layout"],{src:len(raw_old)})
+    base=len(layout)
+    if base!=meta["prefix_tokens"] or not base<=pos or pos+n-base>512:
+        raise ValueError("invalid addressed query position")
+    path=directory/f"live-{layer}.npz"
+    arrays=[k,v,raw]
+    if pos!=base:
+        with np.load(path,allow_pickle=False) as history:
+            prev=[history[x] for x in ("k","v","raw")]
+            if len(prev[0])!=pos-base:
+                raise ValueError("addressed query positions are not contiguous")
+        arrays=[np.concatenate((a,b),axis=0) for a,b in zip(prev,arrays,strict=True)]
+    np.savez(path,k=arrays[0],v=arrays[1],raw=arrays[2])
+    live=len(arrays[0])
+    def codes(x):
+        c,s=encode_q8(x.reshape(live,g.scale_width,32))
+        return c.reshape(live,g.kv_width),s
+    kc,ks=codes(arrays[0]); vc,vs=codes(arrays[1])
+    pages={src:old_planes(Path(meta["native_rows"]),raw_old,g,li),
+           LIVE:PhysicalLayer(kc,ks,vc,vs,arrays[2])}
+    layout=Layout((*layout.spans,Span(LIVE,0,live,base)))
+    provider=AddressedLayer(layout,pages,g)
+    keyheads=np.arange(nh)//(nh//nk)
+    out=np.empty_like(q)
+    traces=[]
+    for j in range(n):
+        visible=pos+j+1
+        selected,(keys,values,physical)=provider.shortlist(iq[j],mnorm,visible=visible,
+                                                           eps=eps,top_blocks=budget)
+        scores=np.einsum("rhd,hd->rh",keys[:,keyheads,:],q[j])*scale
+        weights=np.exp(scores-scores.max(axis=0))
+        out[j]=np.einsum("rh,rhd->hd",weights,values[:,keyheads,:])/weights.sum(axis=0)[:,None]
+        facts=[meta[tag] for tag in ("edited","retained")]
+        traces.append({"layer":layer,"position":visible-1,"blocks":visible//ratio,
+                      "selected_rows":len(selected),"kv_payload_bytes":len(physical)*2*(g.kv_width+2*g.scale_width),
+                      "physical_rows_by_fact":[[physical[selected.index(i)] for i in range(*span) if i in selected]
+                                              for span in facts]})
+    with readout.open("xb") as f:
+        f.write(out.astype("<f4").tobytes())
+    with (directory/"lookup.jsonl").open("a") as f:
+        f.writelines(json.dumps(t)+"\n" for t in traces)
+
+
+if __name__=="__main__":
+    run(*map(Path,sys.argv[1:]))

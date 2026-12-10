@@ -475,3 +475,16 @@ reused 3,579 of 3,606 prompt tokens, read only the 27-token query, and returned
 both exact labels. A compact index-only scan and physically addressed gather
 are independently unit-tested; this particular restart imports a whole
 contiguous slab and does not attest zero-copy or application API integration.
+
+The follow-up addressed mode persisted physical source rows and a three-span
+logical layout. On a fresh engine import it loaded **zero Wiki K/V bytes**
+into the engine (the 66,189,320 imported bytes were recurrent state and raw
+tail), then used real Qwen projections and a bounded CPU index scan to
+memory-map and gather only the shortlisted physical K/V. The last query
+row in layer 3 selected 2,050 rows from 901 complete blocks, including
+replacement rows from physical source offsets 3680–3684 rather than old
+logical offsets 590–594. The two labels and generated token IDs matched
+the contiguous import. Read accounting remains 3,579 reused / 27 read.
+This opt-in experiment does not claim fast GPU-native address selection:
+the CPU process-per-call witness took about 10.5 seconds of query prefill
+and 15.1 seconds to generate 14 tokens. It is not the public API default.

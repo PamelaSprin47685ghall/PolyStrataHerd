@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import numpy as np
+from qsa_raw_tape import read_tape
 from tempfile import TemporaryDirectory
 
 from checkpoint_smoke import parse
@@ -44,9 +46,27 @@ def stage(args,db,depot,fixture,model):
     # Split into a physical page layout only after read-side address mapping is
     # implemented; do not pretend this witness avoids staging a contiguous slab.
     n=fixture["end"]
-    p=PageData(n,put("edited.bin"),put("raw.bin"))
+    if args.addressed:
+        count=len(fixture["receipt"])
+        with (args.fixture/"raw.bin").open("rb") as file:
+            raw,_,_=read_tape(file,count=count,layers=range(3,40,4))
+        with TemporaryDirectory(prefix="wiki-index-",dir=args.out) as tmp:
+            path=Path(tmp)/"raw.npy"
+            np.save(path,raw,allow_pickle=False)
+            with path.open("rb") as file:
+                idx=depot.put(file)
+        p=PageData(count,put("rows.bin"),idx)
+    else:
+        p=PageData(n,put("edited.bin"),put("raw.bin"))
     ident=digest(canonical([p.rows,p.kv,p.index]))
-    image=ModelImage(Layout((Span(ident,0,n,0),)),{ident:p},put("evolved.bin"),
+    if args.addressed:
+        intervals=((0,fixture["left"]),tuple(fixture["donor"]),(fixture["old_last"],len(fixture["base"])))
+        layout=Layout(tuple(Span(ident,lo,hi-lo,lo) for lo,hi in intervals if hi>lo))
+    else:
+        layout=Layout((Span(ident,0,n,0),))
+    if len(layout)!=n:
+        raise ValueError("the candidate's logical length disagrees with the verified prefix")
+    image=ModelImage(layout,{ident:p},put("evolved.bin"),
                      tokens_digest(fixture["prompt"][:n]),model,1,put("tail.bin"))
     manifest=depot.seal(image)
     db.commit("synthetic",db.read("synthetic"),{"Marigold":fixture["want"][0],
@@ -63,7 +83,7 @@ def restore(args,db,depot,fixture,model):
     image=depot.load(snapshot.model_image,revision=snapshot.revision,model=model,
                      token_digest=tokens_digest(tokens[:n]))
     spans=image.layout.spans
-    if len(spans)!=1 or spans[0].first!=0 or spans[0].count!=n or spans[0].rope!=0:
+    if not args.addressed and (len(spans)!=1 or spans[0].first!=0 or spans[0].count!=n or spans[0].rope!=0):
         raise ValueError("restart witness expected a single candidate slab")
     with TemporaryDirectory(prefix="wiki-import-",dir=args.out) as tmp:
         tmp=Path(tmp)
@@ -76,16 +96,31 @@ def restore(args,db,depot,fixture,model):
             return str(obj)
         p=image.pages[spans[0].artifact]
         env=dict(os.environ,HERD_MODULES="none",STRATA_GPU_EXPERTS="768",STRATA_KEEP_LEFTOVERS="1",
-                 STRATA_OOMD_ROOM="0",HERD_WIKI_IMPORT_ROWS=bind(p.kv,"rows"),
+                 STRATA_OOMD_ROOM="0",HERD_WIKI_IMPORT_ROWS="not-staged" if args.addressed else bind(p.kv,"rows"),
                  HERD_WIKI_IMPORT_STATE=bind(image.recurrent,"state"),
                  HERD_WIKI_IMPORT_TAIL=bind(image.raw_tail,"tail"))
+        if args.addressed:
+            if len(image.pages)!=1:
+                raise ValueError("the witness has one physical archive with three live spans")
+            env.update(HERD_WIKI_ADDRESSED_DIR=str(tmp),
+                       HERD_WIKI_ADDRESSED_WORKER=str(Path(__file__).with_name("addressed_qsa_worker.py").resolve()))
+            (tmp/"addressed.json").write_text(json.dumps({
+                "physical_id":spans[0].artifact,"prefix_tokens":n,"layout":image.layout.manifest(),
+                "native_rows":bind(p.kv,"source.rows"),"qsa_raw":bind(p.index,"raw-index.npy"),
+                "edited":[fixture["left"],fixture["new_last"]],"retained":fixture["retained"],
+            }))
         cli=[str(args.engine.resolve()),"--model",str(args.weights.resolve()),"--serve",
              "--batch","0","--no-draft","--lookup","0","--max-context","4096",
              "--prompt-batch","64","--kv","q8_0","--threads","4","--vram-reserve-mib","1536","--no-graphs"]
         req="WIKI_IMPORT_IMAGE "+",".join(map(str,tokens[:n]))+"\n"
         req+="GEN 24 temperature=0 top_k=1 "+",".join(map(str,tokens))+"\nQUIT\n"
         with (args.out/"fresh.out").open("x") as out,(args.out/"fresh.log").open("x") as err:
-            subprocess.run(cli,input=req,text=True,stdout=out,stderr=err,env=env,check=True,timeout=240)
+            subprocess.run(cli,input=req,text=True,stdout=out,stderr=err,env=env,check=True,timeout=480)
+        if args.addressed:
+            import shutil
+            trace=tmp/"lookup.jsonl"
+            if trace.exists():
+                shutil.copyfile(trace,args.out/"lookup.jsonl")
     stdout=(args.out/"fresh.out").read_text()
     if not any(row.startswith(f"WIKI_IMAGE_IMPORTED {n} ") for row in stdout.splitlines()):
         raise RuntimeError("no fresh native image import")
@@ -93,6 +128,14 @@ def restore(args,db,depot,fixture,model):
     result["text"]=load_tokenizer(args.tokenizer).decode(result["tokens"])
     result["correct"]=matches(result["text"],*fixture["want"])
     result["manifest"]=snapshot.model_image
+    if args.addressed:
+        data=[json.loads(line) for line in (args.out/"lookup.jsonl").read_text().splitlines()]
+        final=[r for r in data if r["position"]==len(tokens)-1 and r["layer"]==3]
+        if (len(final)!=1 or final[0]["selected_rows"]>=len(tokens)
+                or len(final[0]["physical_rows_by_fact"][0])!=fixture["new_last"]-fixture["left"]):
+            raise ValueError("final addressed sparse selection did not fetch the complete edited span")
+        result["selection"]=final[0]
+        result["native_initial_kv_bytes"]=0
     (args.out/"fresh.json").write_text(json.dumps(result,indent=2))
     print(json.dumps(result,indent=2))
     if not result["correct"] or (result["reused"],result["read"])!=(n,len(tokens)-n):
@@ -104,6 +147,7 @@ if __name__=="__main__":
     cli.add_argument("phase",choices=("stage","restore"))
     for name in ("fixture","out","engine","weights","tokenizer"):
         cli.add_argument("--"+name,required=True,type=Path)
+    cli.add_argument("--addressed",action="store_true")
     args=cli.parse_args()
     args.out.mkdir(mode=0o700,parents=True,exist_ok=True)
     file=Store(args.out/"wiki.sqlite")
