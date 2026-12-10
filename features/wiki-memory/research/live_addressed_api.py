@@ -130,7 +130,33 @@ def smoke(args):
                 wire=Request(uri,data=json.dumps(body).encode(),headers={"Content-Type":"application/json",
                              "Authorization":"Bearer "+secret})
                 with urlopen(wire,timeout=420) as response:
-                    return json.load(response)
+                    if not body.get("stream"):
+                        return json.load(response)
+                    assert response.headers.get_content_type()=="text/event-stream"
+                    return [line[6:].strip() for line in response.read().decode().splitlines()
+                            if line.startswith("data: ")]
+            if args.public_tool:
+                tool={"type":"function","function":{"name":"record_label",
+                      "description":"Record one explicitly supplied label.",
+                      "parameters":{"type":"object","properties":{"label":{"type":"string"}},
+                                    "required":["label"],"additionalProperties":False}}}
+                frames=send({**request,"messages":[{"role":"user","content":
+                    "Do not change the Wiki. Call record_label with the exact label cedar-37."}],
+                    "tools":[tool],"tool_choice":{"type":"function","function":{"name":"record_label"}},
+                    "stream":True})
+                (p/"public-tool.sse").write_text("\n".join(frames)+"\n")
+                assert frames[-1]=="[DONE]"
+                assert not any("wiki__" in frame for frame in frames)
+                choices=[choice for frame in frames[:-1] for choice in json.loads(frame)["choices"]]
+                calls=[call for choice in choices for call in choice.get("delta",{}).get("tool_calls",[])]
+                assert calls and {call["index"] for call in calls}=={0}
+                assert "".join(call.get("function",{}).get("name","") for call in calls)=="record_label"
+                assert json.loads("".join(call.get("function",{}).get("arguments","") for call in calls))=={"label":"cedar-37"}
+                assert [choice["finish_reason"] for choice in choices if choice.get("finish_reason")]==["tool_calls"]
+                assert len(list(p.glob("request-*.log")))==2  # private keep, then public tool
+                assert db.read("smoke").revision==1 and not db.audit("smoke",2)
+                print("Authenticated native Wiki keep -> public tool: exact arguments, no private SSE frames.")
+                return
             if args.write:
                 change={**request,"messages":[{"role":"user","content":
                     "Please remember this permanent fact, using the Wiki create tool: "
@@ -190,8 +216,9 @@ if __name__=="__main__":
     cli.add_argument("--resident-context",type=int)
     cli.add_argument("--cold-control",action="store_true")
     cli.add_argument("--supersede",action="store_true")
+    cli.add_argument("--public-tool",action="store_true")
     args=cli.parse_args()
-    if sum((args.write,args.cold_control,args.supersede))>1:
+    if sum((args.write,args.cold_control,args.supersede,args.public_tool))>1:
         cli.error("compare the cold construction and receipt-driven write in separate runs")
     if args.resident_context and (args.write or args.supersede):
         cli.error("the small-window HTTP proof covers the read path only")
