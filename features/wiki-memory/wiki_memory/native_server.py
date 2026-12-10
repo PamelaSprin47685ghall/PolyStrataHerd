@@ -14,6 +14,7 @@ from .local_backend import LocalBackend
 from .native_checkpoint import CheckpointEngine
 from .server import Gateway
 from .store import Keys, Store
+from .weight_identity import identity as weights_identity
 
 
 def sha(path):
@@ -52,6 +53,7 @@ def main():
     args = parser.parse_args()
     from serve.frontend import ChatTemplate
     from serve import server as native
+    from tools.gguf_reader import GGUFFile
 
     os.umask(0o077)
     # This dedicated launcher owns its child only. Keep upstream's optional
@@ -94,7 +96,7 @@ def main():
                 os.replace(staged, path)
         env["HERD_WIKI_TOKEN_BYTES"] = str(path)
     archives = Archives(args.archives, {
-        "engine": sha(exe), "weights": sha(model),
+        "engine": sha(exe), "weights": weights_identity(model, lambda p: GGUFFile(p).metadata),
         "renderer": renderer,
         "config": key([flags, env]),
     }, max_bytes=args.archive_mib * 1024**2)
