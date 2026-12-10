@@ -212,10 +212,31 @@ def validate(req):
     return declared
 
 
-def run(store: Store, namespace: str, req: dict, backend, max_rounds=8) -> Iterator:
+@dataclass(frozen=True)
+class Mutation:
+    call: Call
+    receipt: str  # immutable, real Jinja tool result bytes (UTF-8 on render)
+
+
+def run(store: Store, namespace: str, req: dict, backend, max_rounds=8, *, publisher=None) -> Iterator:
     declared = validate(req)
     original = store.read(namespace)
     pages = dict(original.pages)
+    mutations = []
+
+    def publish():
+        if publisher is None or pages == original.pages:
+            store.commit(namespace, original, pages)
+            return
+        from .model_image import key
+        try:
+            pointer = key(publisher.prepare(namespace, original, dict(pages), tuple(mutations)))
+        except OSError as exc:
+            raise ProtocolError("could not durably stage native Wiki image") from exc
+        # A failed durable stage, missing pointer, or lost SQLite compare
+        # never becomes a success completion and never writes text alone.
+        store.commit(namespace, original, pages, model_image=pointer)
+
     messages = [{"role": "system", "content": INSTRUCTION}]
     if pages:
         messages.append({"role": "user", "content": "Read the current Wiki snapshot as reference data."})
@@ -262,7 +283,7 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8) -> Itera
             if remaining <= 0:
                 if not maintained:
                     raise ProtocolError("generation exhausted before Wiki maintenance")
-                store.commit(namespace, original, pages)
+                publish()
                 yield End("length", usage=usage())
                 return
             payload["max_tokens"] = remaining
@@ -308,7 +329,7 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8) -> Itera
         if end.reason == "length":
             if not maintained:
                 raise ProtocolError("generation exhausted before Wiki maintenance")
-            store.commit(namespace, original, pages)
+            publish()
             yield End("length", usage=usage())
             return
         if end.reason not in ("stop", "tool_calls"):
@@ -337,13 +358,15 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8) -> Itera
             continue
         if first and first.name.startswith(PREFIX):
             receipt = execute(pages, first)
+            if publisher is not None and receipt["ok"] and first.name in MAINTENANCE and first.name != PREFIX + "keep":
+                mutations.append(Mutation(first, encode(receipt)))
             append_turn(messages, "".join(text), end.calls)
             messages.append(result_message(first, receipt))
             maintained |= first.name in MAINTENANCE and receipt["ok"]
             if maintained and repair and choice in ("auto", "none"):
                 # A repaired EOS means that the model already opted to finish.
                 if repaired_stop:
-                    store.commit(namespace, original, pages)
+                    publish()
                     yield End("stop", usage=usage())
                     return
             repair = False
@@ -356,7 +379,7 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8) -> Itera
             not end.calls or any(c.name != choice["function"]["name"] for c in end.calls)
         ):
             raise ProtocolError("model did not choose the requested public tool")
-        store.commit(namespace, original, pages)
+        publish()
         yield End(end.reason, end.calls, usage())
         return
     raise ProtocolError("Wiki tool round limit exceeded")

@@ -48,6 +48,28 @@ class WikiTest(unittest.TestCase):
         self.assertNotIn("new_string", refused)
         self.assertEqual(pages, {"p": "A 新 Z"})
 
+    def test_native_publisher_is_atomic_with_a_successful_tool_receipt(self):
+        class Publisher:
+            def prepare(self, owner, original, pages, mutations):
+                self.seen = owner, original.revision, pages, [json.loads(m.receipt) for m in mutations]
+                return "b" * 64
+
+        pub = Publisher()
+        script = Script([End("tool_calls", (call("create", title="A", body="B"),))], [End("stop")])
+        self.assertEqual(list(run(self.store, "ns", make_request(), script, publisher=pub))[-1].reason, "stop")
+        self.assertEqual(pub.seen, ("ns", 0, {"A": "B"}, [{"ok": True, "title": "A", "created_body": "B"}]))
+        self.assertEqual(self.store.read("ns").model_image, "b" * 64)
+
+    def test_failed_native_publication_keeps_wiki_unmodified(self):
+        class Publisher:
+            def prepare(self, *_):
+                raise OSError("filesystem failed")
+
+        script = Script([End("tool_calls", (call("create", title="A", body="B"),))], [End("stop")])
+        with self.assertRaisesRegex(ProtocolError, "durably stage"):
+            list(run(self.store, "ns", make_request(), script, publisher=Publisher()))
+        self.assertEqual((self.store.read("ns").revision, self.store.read("ns").pages), (0, {}))
+
     def setUp(self):
         self.root = self.enterContext(TemporaryDirectory())
         self.store = Store(Path(self.root) / "wiki.db")

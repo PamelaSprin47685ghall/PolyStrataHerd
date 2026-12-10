@@ -28,9 +28,10 @@ def final_choice(end, text):
 class Gateway(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, store, keys, backend, model):
+    def __init__(self, address, store, keys, backend, model, *, publisher=None):
         super().__init__(address, Handler)
         self.store, self.keys, self.backend, self.model = store, keys, backend, model
+        self.publisher = publisher
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -84,7 +85,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, "invalid_request_error", str(exc))
         info = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()),
                 "model": req["model"]}
-        job = run(self.server.store, namespace, req, self.server.backend)
+        job = run(self.server.store, namespace, req, self.server.backend,
+                  publisher=self.server.publisher)
         try:
             if req.get("stream"):
                 return self.stream(info, req, job)
