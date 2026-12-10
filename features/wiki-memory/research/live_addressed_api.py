@@ -44,6 +44,10 @@ def smoke(args):
         pages["Transport smoke"]="emerald-lake-42"
         text=("Do not change the Wiki. Give only the current Transport smoke and "
               "Project Birch labels, in that order, comma-separated.")
+    if args.supersede:
+        pages["Project Marigold"]="The Project Marigold policy explicitly ALLOWS public admission."
+        text=("Do not change the Wiki. For public admission under the Project Marigold policy, "
+              "give only ALLOWS or DENIES, then a comma and the Project Birch label.")
     request={"model":"qwen4","messages":[{"role":"user","content":text}],"temperature":0,
              "reasoning_effort":"none","max_completion_tokens":96 if args.resident_context else 196}
     seed=plan_request_prefix(pages,{**request,"messages":wiki_projection(pages)+request["messages"],
@@ -117,7 +121,7 @@ def smoke(args):
     secret="synthetic-addressed-api-test"
     keys=Keys({digest(secret.encode()):"smoke"})
     publisher=(AddressedPublisher(p/"objects",model,renderer,engine_factory,args.reader,
-                                  scratch=p.parent,lock=api.lock) if args.write else ReadOnly())
+                                  scratch=p.parent,lock=api.lock) if (args.write or args.supersede) else ReadOnly())
     with Gateway(("127.0.0.1",0),db,keys,api,"qwen4",publisher=publisher) as gw:
         th=Thread(target=gw.serve_forever,daemon=True); th.start()
         try:
@@ -141,6 +145,27 @@ def smoke(args):
                 request={**request,"messages":[{"role":"user","content":
                     "Do not change the Wiki. Give only the current Transport smoke and "
                     "Project Birch labels, in that order, comma-separated."}]}
+            if args.supersede:
+                original=send(request)
+                (p/"positive.json").write_text(json.dumps(original,indent=2))
+                assert matches(original["choices"][0]["message"]["content"],"ALLOWS","silver-harbor-89")
+                mutations=(
+                    ("delete","Delete the Wiki page Project Marigold using wiki__delete. "
+                     "Keep all other pages. Do not write anything in its place in this request."),
+                    ("create","Use wiki__create to create the Wiki page Project Marigold with this exact body: "
+                     "The Project Marigold policy explicitly DENIES public admission. Keep all other pages."),
+                )
+                for expected,(name,command) in enumerate(mutations,2):
+                    reply=send({**request,"messages":[{"role":"user","content":command}]})
+                    (p/(name+".json")).write_text(json.dumps(reply,indent=2))
+                    snap=Store(p/"wiki.sqlite").read("smoke")
+                    assert snap.revision==expected and snap.model_image
+                    assert [op for op,_ in db.audit("smoke",expected)]==[name]
+                    assert snap.pages["Project Birch"]==pages["Project Birch"]
+                    if name=="delete":
+                        assert "Project Marigold" not in snap.pages
+                    else:
+                        assert snap.pages["Project Marigold"]=="The Project Marigold policy explicitly DENIES public admission."
             result=send(request)
         finally:
             gw.shutdown()
@@ -148,11 +173,13 @@ def smoke(args):
     (p/"response.json").write_text(json.dumps(result,indent=2))
     ans=result["choices"][0]["message"]
     target="emerald-lake-42" if (args.write or args.cold_control) else "crimson-82"
+    if args.supersede:
+        target="DENIES"
     data={"correct":matches(ans["content"],target,"silver-harbor-89"),"result":result}
     print(json.dumps(data,indent=2))
     assert data["correct"] and "tool_calls" not in ans
     assert len(list(p.glob("request-*.log")))>=2  # maintenance then answer
-    assert db.read("smoke").revision==(2 if args.write else 1)
+    assert db.read("smoke").revision==(3 if args.supersede else 2 if args.write else 1)
 
 
 if __name__=="__main__":
@@ -162,9 +189,10 @@ if __name__=="__main__":
     cli.add_argument("--write",action="store_true")
     cli.add_argument("--resident-context",type=int)
     cli.add_argument("--cold-control",action="store_true")
+    cli.add_argument("--supersede",action="store_true")
     args=cli.parse_args()
-    if args.write and args.cold_control:
+    if sum((args.write,args.cold_control,args.supersede))>1:
         cli.error("compare the cold construction and receipt-driven write in separate runs")
-    if args.resident_context and args.write:
+    if args.resident_context and (args.write or args.supersede):
         cli.error("the small-window HTTP proof covers the read path only")
     smoke(args)
