@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from cyclic_gdn_layer import initialize, project
+from cyclic_gdn_layer import initialize, origin, project
 
 
 class TestCyclicGDNLayer(unittest.TestCase):
@@ -18,7 +18,7 @@ class TestCyclicGDNLayer(unittest.TestCase):
         first=initialize(project(x,w,a,b,dt,g,**args),(3,6,2))
         rot=lambda data: np.roll(data,-3,axis=0)
         second=initialize(project(rot(x),w,rot(a),rot(b),dt,g,**args),(6,2,3))
-        np.testing.assert_allclose(first.state,second.state,atol=2e-14)
+        np.testing.assert_array_equal(first.state,second.state)
         np.testing.assert_allclose(rot(first.readout),second.readout,atol=2e-14)
         self.assertLess(max(first.residual,second.residual),1e-12)
 
@@ -39,3 +39,11 @@ class TestCyclicGDNLayer(unittest.TestCase):
         p=project(x,w,a,b,dt,g,dim=3,key_heads=1,eps=1e-5)
         with self.assertRaises(ValueError):
             initialize(p,(3,6))
+
+    def test_least_rotation_with_repeated_and_periodic_pages(self):
+        import itertools
+        for n in range(1,8):
+            for keys in itertools.product(range(2),repeat=n):
+                i=origin(keys)
+                self.assertEqual(keys[i:]+keys[:i],
+                                 min(keys[j:]+keys[:j] for j in range(n)))

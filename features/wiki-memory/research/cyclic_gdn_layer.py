@@ -5,6 +5,7 @@ Each page reads from that same solved state. The retained state is the
 equilibrium, never the transient state of the last processed page.
 """
 from dataclasses import dataclass
+import hashlib
 
 import numpy as np
 
@@ -47,6 +48,27 @@ class Layer:
     residual: float
 
 
+def origin(keys):
+    """Booth's algorithm for the least representative of a cyclic sequence."""
+    n=len(keys)
+    i,j,k=0,1,0
+    while i<n and j<n and k<n:
+        a,b=keys[(i+k)%n],keys[(j+k)%n]
+        if a==b:
+            k+=1
+            continue
+        if a>b:
+            i+=k+1
+            if i==j:
+                i+=1
+        else:
+            j+=k+1
+            if j==i:
+                j+=1
+        k=0
+    return min(i,j)
+
+
 def initialize(projected, page_lengths):
     q,k,v,decay,beta = projected
     page_lengths = tuple(page_lengths)
@@ -57,6 +79,17 @@ def initialize(projected, page_lengths):
     bounds = np.cumsum((0,*page_lengths))
     cycles=[page(k[lo:hi],v[lo:hi],decay[lo:hi],beta[lo:hi])
             for lo,hi in zip(bounds[:-1],bounds[1:],strict=True)]
+    # The average is rotation invariant algebraically but prefix/suffix
+    # association changes with the input start. Use the same parenthesization
+    # for equal cyclic inputs so the native f32 state is identical as well.
+    signatures=[]
+    for lo,hi in zip(bounds[:-1],bounds[1:],strict=True):
+        h=hashlib.sha256()
+        for projections in (k,v,decay,beta):
+            h.update(np.asarray(projections[lo:hi],dtype="<f8",order="C").tobytes())
+        signatures.append(h.digest())
+    root=origin(signatures)
+    cycles=cycles[root:]+cycles[:root]
     state = solve(cycles)
     avg = average_rotations(cycles)
     residual = float(np.max(np.abs(avg.linear @ state + avg.bias-state)))
