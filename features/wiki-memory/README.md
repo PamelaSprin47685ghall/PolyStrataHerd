@@ -1,8 +1,19 @@
-# Wiki memory, reference gateway
+# Qwen4 Wiki memory
 
-An opt-in OpenAI Chat Completions endpoint for the normal PolyStrata server.
-It uses upstream Qwen4 chat-template rendering and tool parsing unchanged. It
-does not modify the engine, alter default server behavior, or need a second model.
+This is an opt-in OpenAI Chat Completions gateway. It leaves PolyStrata's
+default server and pinned upstream tree unchanged. The Wiki database,
+not the model checkpoint, is authoritative.
+
+| Entry point | Scope |
+| --- | --- |
+| `wiki_memory.server` | HTTP proxy to a trusted native PolyStrata server; private Wiki CRUD, no owned disk cache |
+| `wiki_memory.native_server` | Owns a dedicated single-slot Qwen4 engine; exact native disk restores, optional exact page anchors |
+| `native/build_driver.py` | Separate opt-in driver for canonical Qwen4 first-tool-name masking |
+| `research/` and the diagnostic driver | Fixed-projection oracles and synthetic graft experiments, never selected by the gateway |
+
+The reference proxy uses upstream Qwen4 chat-template rendering and tool
+parsing unchanged. It does not need a second model. The same canonical Wiki
+projection is used by the dedicated exact-cache launcher.
 
 **What this reference proves:** a Bearer key selects a persistent Wiki; separate
 keys with separate memory IDs cannot read each other's pages; requests fork a
@@ -12,10 +23,12 @@ It preserves successful empty completions and emits a successful SSE terminal
 event only after commit. SQLite is the source of truth; chat, thoughts, tool
 arguments and transient answers are not stored by the gateway.
 
-**What it does not prove:** no native token-name mask, no saved QSA/KV or
-Gated DeltaNet state, no KV relocation, no no-reprefill replacement, no
-equilibrium prefill, no exact deletion of backend caches or on-disk remnants,
-no production performance or model-quality claim. The Wiki snapshot is read
+**Scope of the reference proxy:** it does not own the model's disk
+snapshots or enforce a native token-name mask. The dedicated options
+described below provide those capabilities. Neither launcher enables
+approximate KV surgery or equilibrium prefill. Neither guarantees
+physical erasure of old caches, a production throughput result or
+general model-quality parity. The Wiki snapshot is read
 through actual internal read operations and rendered as native tool history;
 canonical text is sent each turn. The stock backend may reuse token-prefix cache,
 but the gateway does not assume any hit. On pinned `strata-poly`, the generic HTTP
@@ -103,22 +116,15 @@ PYTHONPATH=features/wiki-memory:third_party/upstream/terminal \
   python3 features/wiki-memory/native_smoke.py
 ```
 
-## Next acceptance boundary
+## What remains experimental
 
-1. Real Qwen4 native-protocol smoke against the normal engine on an approved
-   host: create → independently recall → replace → independently recall →
-   delete, plus isolate two keys. Record engine/weights/template IDs.
-2. Native name gate: keep the complete template unchanged across the
-   request; force only the first function-name namespace, and at premature EOS
-   enter maintenance without disallowing visible text.
-3. Save/restore the **entire** model prefix state for an unchanged Wiki:
-   QSA pooled keys and unfinished index block, K/V, positions, delta/convolution
-   state. Key it by model/config/template identity plus exact template token IDs;
-   verify greedy/logit parity and count actually evaluated prefill tokens.
-4. Only then enable experimental page-local replacement. Compare against this
-   full-prefill control for unaffected recall, new-value recall, and stale-value
-   failures; numerical RoPE parity alone is insufficient. The DeltaNet
-   equilibrium experiment remains independent of the product correctness gate.
+Page grafting is never part of the serving path. Before enabling it, a
+candidate would have to pass native changed-Wiki recall, retained-value
+recall, deleted/stale-value rejection and cross-key isolation, against
+cold exact encoding. The test must also count computed and transplanted
+rows separately. Native row transport and a one-layer cycle-map solve
+are not substitutes for this quality gate. The currently useful service
+optimization is exact prefix restore and suffix replay.
 
 ## GDN equilibrium oracle
 
@@ -359,3 +365,16 @@ uploaded float32 values exactly; the next native update agreed with the
 grouped affine map within 1.63e-7 absolute error. This validates physical
 layout and fixed-projection math for that layer, not a recurrent state
 synthesized for all layers of an edited Wiki.
+
+To reproduce the append/delete-tail receipt through three fresh HTTP
+gateway processes, use `live_append_restart.py --help` with the opt-in
+name-gate binary and the native tokenizer directory. The script creates
+only fictional pages in a new private directory.
+
+Inserting a page through synthetic approximate grafting was diagnosed
+separately. Either an **oracle exact** recurrent state or an **oracle
+exact** retained suffix K/V repaired that one failing answer. Each oracle
+required an 864-row clean Wiki encode, so neither counts as localized
+insertion. This does not isolate a single faulty component. Production
+creation appends and uses exact earlier-page reuse; arbitrary middle
+mutations continue to use exact replay.
