@@ -31,7 +31,7 @@ def smoke(args):
          "--native-reader",str(fixture/"addressed_qsa_daemon.py"),
          "--cyclic-gdn-worker",str(fixture/"cyclic_gdn_worker.py"),
          "--cyclic-qsa-worker",str(fixture/"cyclic_qsa_worker.py"),
-         "--require-name-gate","--engine-log",str(p/"native.log"),"--gpu-experts","768",
+         "--require-name-gate","--engine-log",str(p/"native.log"),"--gpu-experts",str(args.gpu_experts),
          "--context","4096","--read-context","256","--threads","4"]
     auth={"Authorization":"Bearer "+secret,"Content-Type":"application/json"}
     base=f"http://127.0.0.1:{port}/v1"
@@ -112,4 +112,5 @@ if __name__=="__main__":
     for name in ("engine","weights","tokenizer","out"):
         cli.add_argument("--"+name,required=True,type=Path)
     cli.add_argument("--sparse",action="store_true")
+    cli.add_argument("--gpu-experts",type=int,default=768)
     smoke(cli.parse_args())
