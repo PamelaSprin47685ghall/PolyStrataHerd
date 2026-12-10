@@ -18,6 +18,7 @@ from checkpoint_smoke import parse
 from exact_answer import matches
 from qsa_raw_tape import read_tape
 from wiki_memory.addressed_api import AddressedAPI
+from wiki_memory.addressed_publisher import AddressedPublisher
 from wiki_memory.canonical_projection import plan_request_prefix
 from wiki_memory.loop import wiki_projection,schemas,ProtocolError
 from wiki_memory.model_image import Images,ModelImage,PageData,digest,canonical
@@ -77,7 +78,8 @@ def smoke(args):
     image=ModelImage(Layout((Span(physical,0,n,0),)),{physical:shape},put("seed.state"),
                      seed.sha,model,1,depot.put_bytes(tail.tobytes()) if tail is not None else None)
     db=Store(p/"wiki.sqlite")
-    db.commit("smoke",db.read("smoke"),pages,model_image=depot.seal(image))
+    db_image=depot.seal(image)
+    db.commit("smoke",db.read("smoke"),pages,model_image=db_image)
     with (p/"token-bytes.hex").open("x") as f:
         for i in range(len(tok.tokens)): f.write(tok.token_bytes(i).hex()+"\n")
 
@@ -105,28 +107,48 @@ def smoke(args):
     api=AddressedAPI(db,p/"objects",model,renderer,engine_factory,args.reader,scratch=p.parent)
     secret="synthetic-addressed-api-test"
     keys=Keys({digest(secret.encode()):"smoke"})
-    with Gateway(("127.0.0.1",0),db,keys,api,"qwen4",publisher=ReadOnly()) as gw:
+    publisher=(AddressedPublisher(p/"objects",model,renderer,engine_factory,args.reader,
+                                  scratch=p.parent,lock=api.lock) if args.write else ReadOnly())
+    with Gateway(("127.0.0.1",0),db,keys,api,"qwen4",publisher=publisher) as gw:
         th=Thread(target=gw.serve_forever,daemon=True); th.start()
         try:
             uri="http://127.0.0.1:"+str(gw.server_address[1])+"/v1/chat/completions"
-            wire=Request(uri,data=json.dumps(request).encode(),headers={"Content-Type":"application/json",
-                       "Authorization":"Bearer "+secret})
-            with urlopen(wire,timeout=390) as f:
-                result=json.load(f)
+            def send(body):
+                wire=Request(uri,data=json.dumps(body).encode(),headers={"Content-Type":"application/json",
+                             "Authorization":"Bearer "+secret})
+                with urlopen(wire,timeout=420) as response:
+                    return json.load(response)
+            if args.write:
+                change={**request,"messages":[{"role":"user","content":
+                    "Please remember this permanent fact, using the Wiki create tool: "
+                    "create the new page Transport smoke with the exact body emerald-lake-42. "
+                    "Do not replace any existing page. Reply briefly when done."}]}
+                result=send(change)
+                (p/"write.json").write_text(json.dumps(result,indent=2))
+                current=db.read("smoke")
+                assert current.revision==2 and current.model_image!=db_image
+                assert current.pages=={**pages,"Transport smoke":"emerald-lake-42"}
+                assert len(db.audit("smoke",2))==1
+                request={**request,"messages":[{"role":"user","content":
+                    "Do not change the Wiki. Give only the current Transport smoke and "
+                    "Project Birch labels, in that order, comma-separated."}]}
+            result=send(request)
         finally:
             gw.shutdown()
             th.join()
     (p/"response.json").write_text(json.dumps(result,indent=2))
     ans=result["choices"][0]["message"]
-    data={"correct":matches(ans["content"],"crimson-82","silver-harbor-89"),"result":result}
+    target="emerald-lake-42" if args.write else "crimson-82"
+    data={"correct":matches(ans["content"],target,"silver-harbor-89"),"result":result}
     print(json.dumps(data,indent=2))
     assert data["correct"] and "tool_calls" not in ans
     assert len(list(p.glob("request-*.log")))>=2  # maintenance then answer
-    assert db.read("smoke").revision==1
+    assert db.read("smoke").revision==(2 if args.write else 1)
 
 
 if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     for name in ("engine","weights","tokenizer","reader","out"):
         cli.add_argument("--"+name,required=True,type=Path)
+    cli.add_argument("--write",action="store_true")
     smoke(cli.parse_args())

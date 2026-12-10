@@ -28,43 +28,54 @@ def render_revision(step, renderer, before=None):
     after=canonical_prefix(new,renderer)
     change=(plan(before,after,step.title,op=step.operation)
             if before.ids!=after.ids else None)
-    frames=wiki_projection(old)+[CONTROL]
+    primer=wiki_projection(new)[1] if not old and new else CONTROL
+    frames=wiki_projection(old)+[primer]
     append_turn(frames,"",[step.call])
     frames.append({"role":"tool","tool_call_id":step.call.id,"name":step.call.name,
                    "content":step.receipt})
 
     def render():
         m,t,kw=openai_to_messages({"messages":frames,"tools":schemas(),"reasoning_effort":"none"})
-        return tuple(renderer.encode_prompt(m,t,kw,store=False))
+        return m,t,kw,tuple(renderer.encode_prompt(m,t,kw,store=False))
 
-    receipt=render()
+    _,_,_,receipt=render()
     floor=len(before.ids)
     if receipt[:floor]!=before.ids:
         raise ValueError("the maintenance receipt did not preserve the Wiki prefix")
     changed=after.ids[change.first:change.new_end] if change else ()
-    donor=None
+    donors=[]
     if changed:
         read=Call("wiki-staged-read","wiki__read",encode({"title":step.title}))
         result=execute(new,read)
         if not result["ok"]:
             raise ValueError("removed Wiki page has no donor for changed native seam")
+        begin=len(frames)
         append_turn(frames,"",[read])
         frames.append(result_message(read,result))
-        extended=render()
+        m,t,kw,extended=render()
         if extended[:floor]!=before.ids:
             raise ValueError("the maintenance donor did not preserve the Wiki prefix")
-        # No global text or token search. The generated donor is a verified
-        # input frame and only its newly rendered interval can donate rows.
-        first=floor
-        while first<min(len(receipt),len(extended)) and receipt[first]==extended[first]:
-            first+=1
-        starts=[i for i in range(first,len(extended)-len(changed)+1)
-                if extended[i:i+len(changed)]==changed]
-        if len(starts)!=1:
-            raise ValueError("the native donor needs byte-anchored local seam repair")
-        donor=(starts[0]-floor,len(changed))
+        # Give the first Wiki page's primer its own provenanced donor span.
+        n=after.controls-change.first if not old else 0
+        if n>0:
+            if extended[floor:floor+n]!=changed[:n]:
+                raise ValueError("the new Wiki primer needs local seam repair")
+            donors.append((0,n))
+            changed=changed[n:]
+        # Use the pinned renderer's prior message boundary, not the LCP with
+        # a generation prompt, which can eat half the next assistant header.
+        first=renderer.resolve_prefix({"messages":begin},m,t,kw,list(extended)).get("tokens")
+        if type(first) is not int or first<floor:
+            raise ValueError("missing native read donor boundary")
+        if changed:
+            starts=[i for i in range(first,len(extended)-len(changed)+1)
+                    if extended[i:i+len(changed)]==changed]
+            if len(starts)!=1:
+                raise ValueError("the native donor needs byte-anchored local seam repair")
+            donors.append((starts[0]-floor,len(changed)))
         receipt=extended
-    return after,receipt,change,donor
+    return after,receipt,change,tuple(donors)
+
 
 
 class AddressedPublisher:
@@ -98,12 +109,9 @@ class AddressedPublisher:
                     result=advance(depot,image,prefix.ids,receipt,self.reader,self.engine_factory,
                                    scratch=self.scratch)
                     pages=dict(image.pages)
-                    spans=()
-                    if donor is not None:
-                        i,n=donor
-                        s=result.donor.sub(i,i+n)
-                        pages[s.artifact]=result.page
-                        spans=(s,)
+                    spans=tuple(result.donor.sub(i,i+n) for i,n in donor)
+                    if spans:
+                        pages[result.donor.artifact]=result.page
                     layout=image.layout if edit is None else edit.apply(image.layout,spans)
                     pointer=stage_revision(depot,layout,pages,result.state,after,self.model,
                                            revision,ratio=result.ratio,layers=result.layers,width=result.width)
