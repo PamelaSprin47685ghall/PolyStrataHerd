@@ -229,3 +229,23 @@ gate in that single-slot driver. The existing gateway checks still apply to
 malformed output and ensure that failure to execute maintenance cannot
 complete successfully. This is not a general grammar for every recovery
 dialect accepted by the HTTP parser, nor a formal throughput result.
+
+### Narrow real-model receipts
+
+- Dedicated Wiki HTTP restart: a fresh Qwen4 process restored 690 Wiki prefix
+  tokens from a 136 MiB archive. Its first native prompt read 27 new tokens
+  and recalled the exact synthetic fact. The subsequent turn used its
+  already-resident cache (732 reused, 18 read); only one disk restore.
+- Separate opt-in name-gate driver, built from the pinned CUDA recipe and
+  exercised through the same HTTP entrance: the first native completion
+  reported five masked sampling steps and completed Wiki maintenance. The
+  next native completion had no name-mask receipt and returned the exact
+  synthetic label. This checks path activation, not performance or all
+  malformed tool syntaxes.
+- `research/qsa_edit.py` compares text-only fixed-projection row transport
+  against full repooling of the same rows. It reuses complete blocks with
+  unchanged membership and repools after alignment breaks, keeping incomplete
+  raw keys outside the pooled index. It does not supply freshly contextualized
+  projections, reconstruct the DeltaNet state for an edit, or mutate the
+  serving model's state. The production Wiki edit still generates or restores
+  only an exact prefix for the committed revision.
