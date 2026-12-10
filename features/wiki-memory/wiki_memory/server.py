@@ -28,10 +28,9 @@ def final_choice(end, text):
 class Gateway(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, store, keys, backend, model, *, native_prefix=False):
+    def __init__(self, address, store, keys, backend, model):
         super().__init__(address, Handler)
         self.store, self.keys, self.backend, self.model = store, keys, backend, model
-        self.native_prefix = native_prefix
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -85,8 +84,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, "invalid_request_error", str(exc))
         info = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()),
                 "model": req["model"]}
-        job = run(self.server.store, namespace, req, self.server.backend,
-                  native_prefix=self.server.native_prefix)
+        job = run(self.server.store, namespace, req, self.server.backend)
         try:
             if req.get("stream"):
                 return self.stream(info, req, job)
@@ -150,14 +148,11 @@ def main():
     parser.add_argument("--upstream", required=True, help="Local PolyStrata OpenAI base URL ending in /v1")
     parser.add_argument("--model", required=True, help="Model ID as served by PolyStrata")
     parser.add_argument("--port", type=int, default=8488)
-    parser.add_argument("--native-prefix", action="store_true",
-                        help="opt in to stock prefix reuse; use an isolated engine")
     args = parser.parse_args()
     os.umask(0o077)
     keys = Keys(json.loads(args.keys.read_text()))
     backend = NativeBackend(args.upstream, os.environ.get("HERD_WIKI_UPSTREAM_KEY"))
-    with Gateway(("127.0.0.1", args.port), Store(args.db), keys, backend, args.model,
-                 native_prefix=args.native_prefix) as server:
+    with Gateway(("127.0.0.1", args.port), Store(args.db), keys, backend, args.model) as server:
         server.serve_forever()
 
 

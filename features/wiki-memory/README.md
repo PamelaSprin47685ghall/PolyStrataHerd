@@ -18,12 +18,11 @@ equilibrium prefill, no exact deletion of backend caches or on-disk remnants,
 no production performance or model-quality claim. The Wiki snapshot is read
 through actual internal read operations and rendered as native tool history;
 canonical text is sent each turn. The stock backend may reuse token-prefix cache,
-but the gateway does not assume any hit. On a dedicated, trusted engine,
-`--native-prefix` requests stock `strata_prefix.messages` reuse at the last
-Wiki-only message; the engine checks the exact token common prefix. This
-option is off by default because native caches are not managed by the
-gateway and may retain obsolete state. Reuse is not a persistent Wiki
-checkpoint or an attestation of physical deletion. If the backend reports
+but the gateway does not assume any hit. On pinned `strata-poly`, the generic HTTP
+`strata_prefix` hint emits a `GEN pin=N` option that the native parser ignores.
+The gateway therefore does not offer that hint as an optimization.
+Ordinary engine reuse is not a persistent Wiki checkpoint or an attestation of
+physical deletion. If the backend reports
 cached input for every engine turn, usage exposes the sum as
 `prompt_tokens_details.cached_tokens`.
 

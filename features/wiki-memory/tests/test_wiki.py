@@ -146,17 +146,17 @@ class WikiTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reserved"):
             self.get(Script(), tools=[tool])
 
-    def test_prefix_stops_before_request_messages_and_cache_is_counted(self):
+    def test_reports_cache_usage_without_asking_for_an_unsupported_pin(self):
         load_pages(self.store, "a", {"title": "Wiki"})
         meter = {"prompt_tokens": 10, "completion_tokens": 3,
                  "prompt_tokens_details": {"cached_tokens": 8}}
         script = Script([End("tool_calls", (call("keep"),), meter)], [End("stop", usage=meter)])
-        items = list(run(self.store, "a", make_request(), script, native_prefix=True))
+        items = list(run(self.store, "a", make_request(), script))
         self.assertEqual(items[-1].usage["prompt_tokens_details"], {"cached_tokens": 16})
         for sent in script.requests:
-            count = sent["strata_prefix"]["messages"]
-            self.assertEqual(sent["messages"][count - 1]["role"], "tool")
-            self.assertEqual(sent["messages"][count]["content"], "what?")
+            self.assertNotIn("strata_prefix", sent)
+            self.assertEqual(sent["messages"][3]["role"], "tool")
+            self.assertEqual(sent["messages"][4]["content"], "what?")
 
     def test_sse_reading_fragmented_maintenance_call(self):
         data = [

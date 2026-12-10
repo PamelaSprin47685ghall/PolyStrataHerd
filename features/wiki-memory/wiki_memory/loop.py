@@ -208,8 +208,7 @@ def validate(req):
     return declared
 
 
-def run(store: Store, namespace: str, req: dict, backend, max_rounds=8,
-        *, native_prefix=False) -> Iterator:
+def run(store: Store, namespace: str, req: dict, backend, max_rounds=8) -> Iterator:
     declared = validate(req)
     original = store.read(namespace)
     pages = dict(original.pages)
@@ -222,7 +221,6 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8,
             call = Call(f"wiki-snapshot-{i}", PREFIX + "read", encode({"title": title}))
             append_turn(messages, "", [call])
             messages.append(result_message(call, execute(pages, call)))
-    prefix_messages = len(messages)
     messages.extend(req["messages"])
     maintained = False
     repair = False
@@ -263,9 +261,6 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8,
             payload["max_tokens"] = remaining
         payload.update(messages=list(messages), tools=internal + ([] if repair else external),
                        tool_choice=tool_choice, parallel_tool_calls=False)
-        if native_prefix and original.pages and not repair:
-            # The upstream engine computes the exact token common prefix itself.
-            payload["strata_prefix"] = {"messages": prefix_messages}
         text = []
         projection = VisibleText()
         end = None
