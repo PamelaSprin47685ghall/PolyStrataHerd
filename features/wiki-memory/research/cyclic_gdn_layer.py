@@ -16,6 +16,27 @@ def sigmoid(x):
     return np.exp(-np.logaddexp(0, -x))
 
 
+def circular_conv_silu(x, w, *, rows=128):
+    """Four tap passes in native order without full-size rolled arrays."""
+    n, width = x.shape
+    y = np.empty_like(x)
+    work = np.empty((min(n, rows), width), dtype=x.dtype)
+    for lo in range(0, n, rows):
+        hi = min(n, lo + rows)
+        dest, tap = y[lo:hi], work[:hi-lo]
+        dest.fill(0)
+        positions = np.arange(lo, hi)
+        for i in range(4):
+            np.multiply(x[(positions - (3-i)) % n], w[:, i], out=tap)
+            np.add(dest, tap, out=dest)
+        np.negative(dest, out=tap)
+        np.logaddexp(0, tap, out=tap)
+        np.negative(tap, out=tap)
+        np.exp(tap, out=tap)
+        np.multiply(dest, tap, out=dest)
+    return y
+
+
 def project(conv_input, conv_weight, alpha, beta, dt, decay_weight, *, dim, key_heads, eps):
     """Circular conv4/SiLU, native Q/K normalization and native sigmoid gates."""
     x,w,a,b,dt,decay_weight = [np.asarray(t,dtype=np.float64) for t in
@@ -31,8 +52,7 @@ def project(conv_input, conv_weight, alpha, beta, dt, decay_weight, *, dim, key_
             or not all(np.isfinite(t).all() for t in (x,w,a,b,dt,decay_weight))
             or np.any(decay_weight >= 0)):
         raise ValueError("invalid native GDN raw projections")
-    y = sum(np.roll(x,3-i,axis=0)*w[:,i] for i in range(4))
-    y *= sigmoid(y)
+    y = circular_conv_silu(x, w)
     q = y[:,:key_heads*dim].reshape(n,key_heads,dim)
     k = y[:,key_heads*dim:2*key_heads*dim].reshape(n,key_heads,dim)
     v = y[:,2*key_heads*dim:].reshape(n,vheads,dim)

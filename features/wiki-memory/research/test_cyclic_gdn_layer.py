@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from cyclic_gdn_layer import initialize, origin, project
+from cyclic_gdn_layer import circular_conv_silu, initialize, origin, project, sigmoid
 
 
 class TestCyclicGDNLayer(unittest.TestCase):
@@ -11,6 +11,17 @@ class TestCyclicGDNLayer(unittest.TestCase):
         return (r.normal(size=(11,12)),r.normal(size=(12,4)),
                 r.normal(size=(11,2)),r.normal(size=(11,2)),r.normal(size=2),
                 -np.exp(r.normal(size=2)))
+
+    def test_chunked_convolution_is_bitwise_equal_to_whole_cycle(self):
+        r = np.random.default_rng(42)
+        for n in (1, 2, 5, 17):
+            x, w = r.normal(size=(n, 12)), r.normal(size=(12, 4))
+            expected = sum(np.roll(x, 3-i, axis=0)*w[:, i] for i in range(4))
+            expected *= sigmoid(expected)
+            for rows in (1, 3, 8, 128):
+                with self.subTest(n=n, rows=rows):
+                    np.testing.assert_array_equal(
+                        circular_conv_silu(x, w, rows=rows).view("u8"), expected.view("u8"))
 
     def test_move_the_first_page_and_rows_move_together(self):
         x,w,a,b,dt,g=self.cases()
