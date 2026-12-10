@@ -20,7 +20,8 @@ TAIL_DATA = r'''        const uint8_t* esrc = src + B.extra_off;
 TAIL_END = '    if (copied) ck(cudaStreamSynchronize(cs(st_)), "load extra");'
 TAIL_CHECK = TAIL_END + r'''
     if (wiki_raw_tail && wiki_tail_offset != wiki_raw_tail->size())
-        throw std::runtime_error("extra bytes in Wiki QSA raw tail");'''
+        throw std::runtime_error("extra bytes in Wiki QSA raw tail");
+    if (wiki_raw_tail) herd_wiki_diagnostic::tail_was_used = true;'''
 
 MAIN_ANCHOR = '        r.resume = kept.resume(ids);'
 MAIN_EDIT = r'''        if (const char* path = std::getenv("HERD_WIKI_SPLICE_ROWS")) {
@@ -59,6 +60,7 @@ MAIN_EDIT = r'''        if (const char* path = std::getenv("HERD_WIKI_SPLICE_ROW
             {
                 const herd_wiki_diagnostic::TailScope install(tail);
                 engine.load_state(state.data(), revised);
+                install.require_used();
             }
             kept.adopt(std::vector<int32_t>(ids.begin(), ids.begin() + revised));
             std::fprintf(stderr, "strata-poly: wiki unaligned splice first=%lld old=%lld new=%lld tail_bytes=%zu residual_state=%s\n",
@@ -84,7 +86,55 @@ def prepare_unaligned_qwen4(raw):
 def prepare_unaligned_driver(raw):
     text = prepare_state_probe(raw)
     text = replace(text, MAIN_ANCHOR, MAIN_EDIT)
+    text = replace(text, IMPORT_ANCHOR, IMPORT)
     old = 'if (std::getenv("HERD_WIKI_APPLY_CHANGED_ROWS"))'
     text = replace(text, old,
                    'if (std::getenv("HERD_WIKI_SPLICE_ROWS") || std::getenv("HERD_WIKI_APPLY_CHANGED_ROWS"))')
     return BRIDGE + text
+
+
+# Import after a fresh process start from the host's independently verified
+# namespace/model/revision manifest. This is diagnostic plumbing, not an
+# environment-variable setter in the normal serving executable.
+IMPORT_ANCHOR = '        if (line == "WIKI_EXPORT_STATE 1") {'
+IMPORT = r'''        if (line.rfind("WIKI_IMPORT_IMAGE ", 0) == 0) {
+            try {
+                std::vector<int32_t> ids;
+                const char* kv_path = std::getenv("HERD_WIKI_IMPORT_ROWS");
+                const char* state_path = std::getenv("HERD_WIKI_IMPORT_STATE");
+                if (!kv_path || !state_path || !slots.empty() || engine.pos() != 0 ||
+                    !ss.kept.seq().empty() || engine.kv_format() != (int) KvFmt::kQ8_0 ||
+                    !parse_ids(line.c_str() + 18, ids) || ids.empty() ||
+                    ids.size() >= (size_t) engine.max_context() ||
+                    ids.size() > 8192 || !engine.row_bytes() || engine.row_bytes() > (1u << 20) ||
+                    !engine.state_bytes() || engine.state_bytes() > (256u << 20) ||
+                    std::any_of(ids.begin(), ids.end(), [&](int32_t t) { return t < 0 || t >= engine.n_vocab(); }))
+                    throw std::runtime_error("invalid fresh Wiki image import");
+                const auto rows = wiki_probe_read(kv_path, ids.size()*engine.row_bytes());
+                const auto state = wiki_probe_read(state_path, engine.state_bytes());
+                std::vector<uint8_t> tail;
+                if (const char* path = std::getenv("HERD_WIKI_IMPORT_TAIL")) {
+                    std::ifstream f(path, std::ios::binary | std::ios::ate);
+                    const auto bytes = f.tellg();
+                    if (bytes < 0 || bytes > (1 << 20))
+                        throw std::runtime_error("invalid Wiki image raw-tail size");
+                    if (bytes) tail = wiki_probe_read(path, (size_t) bytes);
+                }
+                const auto n = (int64_t) ids.size();
+                engine.load_rows(rows.data(), 0, n, 0, n);
+                {
+                    const herd_wiki_diagnostic::TailScope install(tail);
+                    engine.load_state(state.data(), n);
+                    install.require_used();
+                }
+                ss.kept.adopt(std::move(ids));
+                std::printf("WIKI_IMAGE_IMPORTED %lld %zu\n", (long long) n, rows.size() + state.size()+tail.size());
+            } catch (const std::exception& e) {
+                ss.kept.drop();
+                engine.reset();
+                std::printf("ERR %s\n", e.what());
+            }
+            std::fflush(stdout);
+            continue;
+        }
+''' + IMPORT_ANCHOR

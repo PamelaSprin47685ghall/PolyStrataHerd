@@ -48,6 +48,7 @@ class ModelImage:
     token_digest: str
     model: str
     revision: int
+    raw_tail: str | None = None
 
 
 class Images:
@@ -144,12 +145,15 @@ class Images:
         if Layout.from_manifest(image.layout.manifest(), {p:x[0] for p,x in pages.items()}) != image.layout:
             raise ValueError("invalid Wiki image layout")
         referenced = {key(image.recurrent)} | {v for entry in pages.values() for v in entry[1:]}
+        if image.raw_tail is not None:
+            referenced.add(key(image.raw_tail))
         for sha in referenced:
             with self.open(sha):
                 pass
         result=canonical({"format":1,"scope":self.scope,"revision":image.revision,
                           "model":key(image.model),"token_digest":key(image.token_digest),
-                          "recurrent":image.recurrent,"pages":pages,"layout":image.layout.manifest()})
+                          "recurrent":image.recurrent,"raw_tail":image.raw_tail,
+                          "pages":pages,"layout":image.layout.manifest()})
         if len(result)>8<<20:
             raise ValueError("oversize model image manifest")
         return self.put_bytes(result)
@@ -161,7 +165,7 @@ class Images:
             raise ValueError("oversize model image manifest")
         doc=json.loads(data)
         if (not isinstance(doc,dict) or data!=canonical(doc)
-                or set(doc)!={"format","scope","revision","model","token_digest","pages","recurrent","layout"}
+                or set(doc)!={"format","scope","revision","model","token_digest","pages","recurrent","raw_tail","layout"}
                 or doc["format"]!=1 or doc["scope"]!=self.scope
                 or type(revision) is not int or doc["revision"]!=revision
                 or doc["model"]!=key(model) or doc["token_digest"]!=key(token_digest)
@@ -177,7 +181,11 @@ class Images:
         if set(pages)!={span.artifact for span in layout.spans}:
             raise ValueError("unexpected physical page in manifest")
         state=key(doc["recurrent"])
-        for blob in {state} | {sha for p in pages.values() for sha in (p.kv,p.index)}:
+        tail=key(doc["raw_tail"]) if doc["raw_tail"] is not None else None
+        objects={state} | {sha for p in pages.values() for sha in (p.kv,p.index)}
+        if tail is not None:
+            objects.add(tail)
+        for blob in objects:
             with self.open(blob):
                 pass
-        return ModelImage(layout,pages,state,token_digest,model,revision)
+        return ModelImage(layout,pages,state,token_digest,model,revision,tail)

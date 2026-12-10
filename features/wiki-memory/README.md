@@ -462,3 +462,16 @@ tokens plus 27 query tokens, but staged 57,279,360 host bytes for this slab
 fixture. That movement is not model computation, sparse device cache
 management, or a zero-copy claim. This check restores then edits the base;
 it is not a restart of an already published edited image.
+
+### Restart from a durably committed edited image (diagnostic)
+
+The sparse replacement's edited Q8 slab, raw tail and evolved state were
+written as hash-checked immutable objects. SQLite committed the image digest
+with the Wiki texts in one revision. A separate process reopened both stores,
+verified the model, namespace, revision and canonical token digest, then
+started a fresh native Qwen4 process. Native import loaded 123,453,320 bytes
+of model rows/recurrent state/raw tail, with no Wiki prefill. The response
+reused 3,579 of 3,606 prompt tokens, read only the 27-token query, and returned
+both exact labels. A compact index-only scan and physically addressed gather
+are independently unit-tested; this particular restart imports a whole
+contiguous slab and does not attest zero-copy or application API integration.
