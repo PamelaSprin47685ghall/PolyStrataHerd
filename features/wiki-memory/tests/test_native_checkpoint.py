@@ -79,3 +79,38 @@ class ControllerTest(unittest.TestCase):
         self.log.clear()
         self.assertEqual(self.call(2), ["result"])
         self.assertEqual(self.log, [("restore", "archive"), Replay("restored", 2), "generate"])
+
+    def test_new_revision_can_replay_exact_earlier_page_but_not_its_old_suffix(self):
+        log = []
+        engine = FakeEngine(log)
+        engine.gen = 1
+
+        class Store:
+            def __init__(self):
+                self.saved = {}
+
+            def get(self, owner, revision, ids):
+                return self.saved.get((owner, revision, tuple(ids)))
+
+            def save(self, owner, revision, ids, writer):
+                filename = f"archive-{revision}-{len(ids)}"
+                writer(filename)
+                self.saved[owner, revision, tuple(ids)] = filename
+                return filename
+
+        ctl = CheckpointEngine(engine, Store(), Refused, min_tokens=2)
+
+        def call(revision, tokens):
+            return list(ctl.run("tenant", revision, tokens, 3, Event(),
+                                lambda: iter(("done",)), log.append, stable_tokens=2))
+
+        call(1, [1, 2, 3, 10])
+        self.assertIn(("save", "archive-None-2"), log)
+        log.clear()
+        engine.gen = 2
+        call(2, [1, 2, 9, 10])
+        self.assertEqual(log[:2], [("restore", "archive-None-2"), ("prefill", [1, 2, 9], 0, True)])
+        self.assertNotIn(("restore", "archive-1-3"), log)
+        log.clear()
+        call(3, [0, 2, 9, 10])
+        self.assertEqual(log[0], ("prefill", [0, 2], 0, True))

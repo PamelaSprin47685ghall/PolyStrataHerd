@@ -32,12 +32,29 @@ class CheckpointEngine:
         self.lock = RLock()
         self.resident = None
 
-    def run(self, namespace, revision, ids, anchor_tokens, cancel, generate, receipt):
+    def _read_receipt(self, count):
+        native = self.engine.last or {}
+        read = native.get("prompt_read")
+        return read if type(read) is int and 0 <= read <= count else count
+
+    def _put(self, namespace, revision, prefix):
+        return self.archives.save(namespace, revision, prefix,
+                                  lambda f: self.engine.session_file("save", str(f)))
+
+    def _restore(self, path, length):
+        try:
+            return self.engine.session_file("restore", str(path))["tokens"] == length
+        except (self.refused, OSError):
+            return False
+
+    def run(self, namespace, revision, ids, anchor_tokens, cancel, generate, receipt, *, stable_tokens=0):
         """Pass generator events through; report cache control separately from generation.
 
         generate must consume the full rendered prompt on this same engine and
         return its normal HTTP/parser event stream. No suffix-only request is sent.
         """
+        if type(revision) is not int or revision < 0:
+            raise ValueError("a committed Wiki revision is required")
         with self.lock:
             if (type(anchor_tokens) is not int or not self.min_tokens <= anchor_tokens < len(ids)
                     or cancel.is_set()):
@@ -56,36 +73,45 @@ class CheckpointEngine:
                 receipt(Replay("resident"))
             elif path is not None:
                 self.resident = None
-                try:
-                    restored = self.engine.session_file("restore", str(path))
-                    if restored["tokens"] == len(prefix):
-                        self.resident = state
-                        receipt(Replay("restored", len(prefix)))
-                    else:
-                        receipt(Replay("refused"))
-                except (self.refused, OSError):
+                if self._restore(path, len(prefix)):
+                    self.resident = state
+                    receipt(Replay("restored", len(prefix)))
+                else:
                     receipt(Replay("refused"))
             else:
                 # The native state exists after prefill without a generated
                 # token. Preserve the accounting: its subsequent RAM reuse is
                 # not a hit on earlier work for this request.
                 self.resident = None
+                read = 0
+                anchor_restored = False
+                if type(stable_tokens) is int and self.min_tokens <= stable_tokens < len(prefix):
+                    stable = prefix[:stable_tokens]
+                    anchor = self.archives.get(namespace, None, stable)
+                    if anchor is not None:
+                        anchor_restored = self._restore(anchor, len(stable))
+                    if anchor is None or not anchor_restored:
+                        for _ in self.engine.generate(stable, 0, {}, cancel, prefill_only=True):
+                            yield None
+                        if cancel.is_set():
+                            return
+                        read += self._read_receipt(len(stable))
+                        try:
+                            self._put(namespace, None, stable)
+                        except (self.refused, OSError, ValueError):
+                            pass   # a missing exact anchor never blocks Wiki correctness
                 for _ in self.engine.generate(prefix, 0, {}, cancel, prefill_only=True):
                     yield None
                 if cancel.is_set():
                     return
-                native = self.engine.last or {}
-                read = native.get("prompt_read")
-                if type(read) is not int or not 0 <= read <= len(prefix):
-                    read = len(prefix)
+                read += self._read_receipt(len(prefix))
                 try:
-                    saved = self.archives.save(namespace, revision, prefix,
-                                       lambda f: self.engine.session_file("save", str(f)))
+                    saved = self._put(namespace, revision, prefix)
                 except (self.refused, OSError, ValueError):
                     receipt(Replay("save-refused", len(prefix), read))
                 else:
                     if process is not None:
                         self.resident = (process, saved)
-                    receipt(Replay("saved", len(prefix), read))
+                    receipt(Replay("anchor-replayed" if anchor_restored else "saved", len(prefix), read))
             if not cancel.is_set():
                 yield from generate()

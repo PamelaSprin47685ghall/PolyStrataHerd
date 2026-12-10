@@ -10,12 +10,13 @@ from .native_checkpoint import Replay
 
 
 class LocalBackend:
-    def __init__(self, service, checkpoints, *, name_gate=False):
+    def __init__(self, service, checkpoints, *, name_gate=False, page_anchors=False):
         if service.engine is not checkpoints.engine:
             raise ValueError("renderer and checkpoint controller must share a native engine")
         self.service = service
         self.checkpoints = checkpoints
         self.name_gate = name_gate
+        self.page_anchors = page_anchors
 
     def wiki_turn(self, payload, namespace, revision, wiki_messages, *, first_maintenance):
         from serve.server import EngineDied, EngineStarting, EngineStuck
@@ -54,17 +55,24 @@ class LocalBackend:
             )
             # Do not let caller-controlled message structure or a projection
             # that changed shape silently substitute robot or user history.
-            n = 0
+            n = stable = 0
             if (wiki_messages and wiki_messages < len(messages)
                     and messages[wiki_messages - 1].get("role") == "tool"):
                 n = svc.resolve_prefix({"messages": wiki_messages}, messages, tools,
                                        kwargs, ids).get("tokens", 0)
+                # The two messages immediately before the final current page
+                # are the factual result and its caller. The earlier messages
+                # are canonical, never requester-originated.
+                if self.page_anchors and wiki_messages >= 6 and messages[wiki_messages - 3].get("role") == "tool":
+                    stable = svc.resolve_prefix({"messages": wiki_messages - 2}, messages, tools,
+                                                kwargs, ids).get("tokens", 0)
 
             def generation():
                 yield from svc.run(ids, thinking, tools, max_new, req, cancel,
                                    force=force, declared_only=True)
 
-            controlled = ctl.run(namespace, revision, ids, n, cancel, generation, report)
+            controlled = ctl.run(namespace, revision, ids, n, cancel, generation, report,
+                                 stable_tokens=stable)
 
             def events():
                 with closing(controlled):

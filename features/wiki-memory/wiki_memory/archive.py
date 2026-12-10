@@ -44,8 +44,11 @@ class Archives:
         self.engine_identity = dict(engine_identity)
 
     def path(self, namespace, revision, tokens):
-        if not isinstance(namespace, str) or not namespace or type(revision) is not int or revision < 0:
-            raise ValueError("archive owner and committed revision required")
+        # None is a disjoint domain for validated immutable token prefixes.
+        # Unlike a full Wiki snapshot, an exact prefix can survive a revision.
+        valid_revision = revision is None or (type(revision) is int and revision >= 0)
+        if not isinstance(namespace, str) or not namespace or not valid_revision:
+            raise ValueError("archive owner and valid revision required")
         if not tokens:
             raise ValueError("archive prefix cannot be empty")
         key = json.dumps([1, self.engine_identity, namespace, revision, len(tokens),

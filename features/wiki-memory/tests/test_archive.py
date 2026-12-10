@@ -56,3 +56,10 @@ class ArchiveTest(unittest.TestCase):
         self.assertIsNone(cache.get("alpha", 1, [1, 2]))
         self.assertIsNotNone(cache.get("alpha", 2, [1, 2]))
         self.assertEqual(unmanaged.read_bytes(), b"not managed")
+
+    def test_exact_anchor_is_separate_from_any_wiki_revision(self):
+        anchor = self.archives.save("alpha", None, [1, 2], self.writer)
+        self.assertEqual(self.archives.get("alpha", None, [1, 2]), anchor)
+        self.assertIsNone(self.archives.get("other", None, [1, 2]))
+        self.assertIsNone(self.archives.get("alpha", None, [1, 3]))
+        self.assertIsNone(self.archives.get("alpha", 1, [1, 2]))

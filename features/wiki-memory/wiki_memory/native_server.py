@@ -44,6 +44,8 @@ def main():
     parser.add_argument("--vram-reserve", type=int, default=1536)
     parser.add_argument("--min-prefix", type=int, default=256)
     parser.add_argument("--archive-mib", type=int, default=4096, help="cap on published native archives")
+    parser.add_argument("--page-anchors", action="store_true",
+                        help="cache an exact rollback point before the final canonical Wiki page")
     parser.add_argument("--require-name-gate", action="store_true",
                         help="require an opt-in driver built with the Qwen4 first-name sampler gate")
     parser.add_argument("--engine-log", type=Path, help="optional private native diagnostic log")
@@ -112,7 +114,7 @@ def main():
         svc.set_family("qwen4")
         backend = LocalBackend(svc, CheckpointEngine(engine, archives, native.SessionRefused,
                                                     min_tokens=args.min_prefix),
-                               name_gate=args.require_name_gate)
+                               name_gate=args.require_name_gate, page_anchors=args.page_anchors)
         with Gateway(("127.0.0.1", args.port), db, keys, backend, args.model) as gateway:
             gateway.serve_forever()
 
