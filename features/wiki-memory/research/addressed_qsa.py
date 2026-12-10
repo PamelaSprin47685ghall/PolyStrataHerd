@@ -57,18 +57,24 @@ class AddressedLayer:
         positions=tuple(positions)
         if tuple(sorted(set(positions)))!=positions:
             raise ValueError("native selected rows must be sorted and unique")
-        keys=[]; values=[]; physical=[]
-        for i in positions:
-            art,row,delta=self.layout.locate(i)
-            p=self.pages[art]
-            key=decode_q8(p.key_codes[row],p.key_scales[row]).reshape(g.kv_heads,g.head_dim)
-            val=decode_q8(p.value_codes[row],p.value_scales[row]).reshape(g.kv_heads,g.head_dim)
-            keys.append(rotate(key,np.full(g.kv_heads,delta,dtype=np.int64),
-                               n_rot=g.rotary_dims,theta_scale=g.theta_scale))
-            values.append(val)
-            physical.append((art,row))
         shape=(len(positions),g.kv_heads,g.head_dim)
-        return np.asarray(keys).reshape(shape),np.asarray(values).reshape(shape),tuple(physical)
+        keys=np.empty(shape,dtype=np.float64)
+        values=np.empty(shape,dtype=np.float64)
+        physical=[]
+        grouped={}
+        for output,logical in enumerate(positions):
+            art,row,delta=self.layout.locate(logical)
+            physical.append((art,row))
+            grouped.setdefault(art,[]).append((output,row,delta))
+        for art, selected in grouped.items():
+            output,rows,delta=np.asarray(selected,dtype=np.int64).T
+            p=self.pages[art]
+            key=decode_q8(p.key_codes[rows],p.key_scales[rows]).reshape(-1,g.head_dim)
+            val=decode_q8(p.value_codes[rows],p.value_scales[rows]).reshape(-1,g.kv_heads,g.head_dim)
+            keys[output]=rotate(key,np.repeat(delta,g.kv_heads),
+                                n_rot=g.rotary_dims,theta_scale=g.theta_scale).reshape(val.shape)
+            values[output]=val
+        return keys,values,tuple(physical)
 
     def shortlist(self,index_query,norm,*,visible,eps,top_blocks,chunk_blocks=1024):
         g=self.geometry
