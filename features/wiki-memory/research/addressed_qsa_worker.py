@@ -31,7 +31,7 @@ def old_planes(path,raw,g,layer):
                          read("i1",g.kv_width),read("<f2",g.scale_width),raw)
 
 
-def run(directory,projected,readout):
+def run(directory,projected,readout,cache=None):
     meta=json.loads((directory/"addressed.json").read_text())
     with projected.open("rb") as f:
         magic,layer,pos,n,d,nh,nk,rot,ratio,ih,iw,budget,theta,scale,eps=HEAD.unpack(f.read(HEAD.size))
@@ -58,11 +58,26 @@ def run(directory,projected,readout):
         specs={meta["physical_id"]:{"native_rows":meta["native_rows"],"qsa_raw":meta["qsa_raw"]}}
     # Mmap only. Blocks use the compact raw index; actual K/V reads are
     # authorized by the shortlist, never by the logical row index alone.
-    old={}
-    for source,spec in specs.items():
-        raw_old=np.load(spec["qsa_raw"],mmap_mode="r",allow_pickle=False)[li]
-        old[source]=old_planes(Path(spec["native_rows"]),raw_old,g,li)
-    layout=Layout.from_manifest(meta["layout"],{d:len(p.raw_index) for d,p in old.items()})
+    fingerprint=(g,mnorm.tobytes(),eps)
+    cached=cache.get(layer) if cache is not None else None
+    if cached is None:
+        old={}
+        for source,spec in specs.items():
+            raw_old=np.load(spec["qsa_raw"],mmap_mode="r",allow_pickle=False)[li]
+            old[source]=old_planes(Path(spec["native_rows"]),raw_old,g,li)
+        layout=Layout.from_manifest(meta["layout"],{d:len(p.raw_index) for d,p in old.items()})
+        cached_index=()
+        if cache is not None:
+            # Cache complete, guaranteed unchanged prefix blocks only.
+            # The final incomplete group is always rebuilt with live rows.
+            # Bound memory per layer even when the corpus has millions of KV rows.
+            keep=min(len(layout)//ratio,(16<<20)//(iw*8))
+            cached_index=tuple(AddressedLayer(layout,old,g).index(mnorm,eps=eps,visible=keep*ratio))
+            cache[layer]=(fingerprint,old,layout,cached_index)
+    else:
+        identity,old,layout,cached_index=cached
+        if identity!=fingerprint:
+            raise ValueError("addressed daemon observed different model projections in one image")
     base=len(layout)
     local=meta.get("resident_prefix_tokens",base)
     if (base!=meta["prefix_tokens"] or not 1<=local<=base or
@@ -104,7 +119,7 @@ def run(directory,projected,readout):
     for j in range(n):
         visible=pos+j+1
         selected,(keys,values,physical)=provider.shortlist(iq[j],mnorm,visible=visible,
-                                                           eps=eps,top_blocks=budget)
+                                                           eps=eps,top_blocks=budget,head=cached_index)
         # No (rows x query_heads x dim) copy: multiple query heads
         # share the same K/V heads in native grouped-query attention.
         scores=np.einsum("rkd,khd->rkh",keys,q[j].reshape(nk,groups,d))*scale

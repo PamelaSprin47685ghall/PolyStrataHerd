@@ -36,3 +36,15 @@ class TestAddressedLayer(unittest.TestCase):
                                         visible=8,eps=1e-5,top_blocks=1,chunk_blocks=1)
         self.assertEqual(pos,(0,1,2,3))
         self.assertEqual(physical[-1],("b"*64,1))
+
+    def test_cached_complete_index_leaves_the_live_boundary_identical(self):
+        model=self.model()
+        q=np.array([[0.,0.,0.,1.]])
+        norm=np.ones(4)
+        head=tuple(model.index(norm,eps=1e-5,visible=4))
+        for visible in (5,6,7,8):
+            direct=model.shortlist(q,norm,visible=visible,eps=1e-5,top_blocks=1)
+            cached=model.shortlist(q,norm,visible=visible,eps=1e-5,top_blocks=1,head=head)
+            self.assertEqual(direct[0],cached[0])
+            self.assertEqual(direct[1][2],cached[1][2])
+            np.testing.assert_array_equal(direct[1][0],cached[1][0])

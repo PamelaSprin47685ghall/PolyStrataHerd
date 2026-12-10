@@ -35,14 +35,14 @@ class AddressedLayer:
         if any(s.first+s.count>len(pages[s.artifact].raw_index) for s in layout.spans):
             raise ValueError("mapped Wiki physical span outside page")
 
-    def index(self,norm,*,eps,visible,chunk_blocks=1024):
+    def index(self,norm,*,eps,visible,chunk_blocks=1024,begin_block=0):
         """Scan compact raw QSA index projection chunks, not K/V rows."""
         g=self.geometry
-        if not 0<=visible<=len(self.layout) or chunk_blocks<1:
+        if not 0<=visible<=len(self.layout) or chunk_blocks<1 or not 0<=begin_block<=visible//g.ratio:
             raise ValueError("invalid addressed QSA window")
         step=chunk_blocks*g.ratio
         complete=visible//g.ratio*g.ratio
-        for lo in range(0,complete,step):
+        for lo in range(begin_block*g.ratio,complete,step):
             hi=min(complete,lo+step)
             pieces=[self.pages[span.artifact].raw_index[span.first:span.first+span.count]
                     for span in self.layout.between(lo,hi)]
@@ -76,11 +76,13 @@ class AddressedLayer:
             values[output]=val
         return keys,values,tuple(physical)
 
-    def shortlist(self,index_query,norm,*,visible,eps,top_blocks,chunk_blocks=1024):
+    def shortlist(self,index_query,norm,*,visible,eps,top_blocks,chunk_blocks=1024,head=()):
         g=self.geometry
         # The shard iterator is ordered, and remains lazy; only the selected
         # block heap and current compact index chunk are retained.
-        rows=select(index_query,self.index(norm,eps=eps,visible=visible,chunk_blocks=chunk_blocks),
-                    visible_rows=visible,ratio=g.ratio,top_blocks=top_blocks,chunk=chunk_blocks,
-                    ordered=True)
+        from itertools import chain
+        first=sum(len(piece.pooled) for piece in head)
+        tail=self.index(norm,eps=eps,visible=visible,chunk_blocks=chunk_blocks,begin_block=first)
+        rows=select(index_query,chain(head,tail),visible_rows=visible,ratio=g.ratio,
+                    top_blocks=top_blocks,chunk=chunk_blocks,ordered=True)
         return rows,self.read_rows(rows)

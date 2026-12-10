@@ -24,6 +24,7 @@ def serve(base):
     base=base.resolve(strict=True)
     path=base/"reader.sock"
     os.umask(0o077)
+    cache={}
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as listener:
         listener.bind(str(path))
         listener.listen(1)
@@ -40,7 +41,7 @@ def serve(base):
                     if (src.parent!=base or dst.parent!=base or
                             not src.name.startswith("query-") or dst!=src.with_suffix(".readout")):
                         raise ValueError("bad addressed reader file references")
-                    run(base,src,dst)
+                    run(base,src,dst,cache=cache)
                     conn.sendall(b"1")
                 except Exception:
                     traceback.print_exc(file=sys.stderr)
