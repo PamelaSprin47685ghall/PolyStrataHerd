@@ -72,7 +72,7 @@ class LocalBackend:
                                    force=force, declared_only=True)
 
             controlled = ctl.run(namespace, revision, ids, n, cancel, generation, report,
-                                 stable_tokens=stable)
+                                 stable_tokens=stable, content_addressed=self.page_anchors)
 
             def events():
                 with closing(controlled):

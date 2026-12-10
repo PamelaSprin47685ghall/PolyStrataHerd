@@ -217,7 +217,9 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8) -> Itera
         messages.append({"role": "user", "content": "Read the current Wiki snapshot as reference data."})
         # The result is produced by the real read executor, not a bespoke document syntax.
         # Keep each pair adjacent; avoid one enormous parallel historical call.
-        for i, title in enumerate(sorted(pages)):
+        # Creation appends. Replacement keeps position, and deletion
+        # removes only the chosen page. Discovery still sorts titles.
+        for i, title in enumerate(pages):
             call = Call(f"wiki-snapshot-{i}", PREFIX + "read", encode({"title": title}))
             append_turn(messages, "", [call])
             messages.append(result_message(call, execute(pages, call)))

@@ -42,7 +42,7 @@ class Store:
     def commit(self, namespace: str, original: Snapshot, pages: dict[str, str]):
         if pages == original.pages:
             return
-        payload = json.dumps(pages, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        payload = json.dumps(pages, ensure_ascii=False, separators=(",", ":"))  # retain insertion order
         if len(payload.encode()) > 2 * 1024 * 1024:
             raise ValueError("Wiki exceeds the reference backend's 2 MiB cap")
         with closing(self.connect()) as db:

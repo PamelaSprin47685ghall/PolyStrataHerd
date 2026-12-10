@@ -114,3 +114,36 @@ class ControllerTest(unittest.TestCase):
         log.clear()
         call(3, [0, 2, 9, 10])
         self.assertEqual(log[0], ("prefill", [0, 2], 0, True))
+
+    def test_exact_content_archive_is_an_append_anchor_and_delete_endpoint(self):
+        class Cache:
+            def __init__(self):
+                self.saved = {}
+
+            def get(self, owner, revision, ids):
+                return self.saved.get((owner, revision, tuple(ids)))
+
+            def save(self, owner, revision, ids, writer):
+                filename = f"archive-{revision}-{len(ids)}"
+                writer(filename)
+                self.saved[owner, revision, tuple(ids)] = filename
+                return filename
+
+        log = []
+        engine = FakeEngine(log)
+        engine.gen = 1
+        ctl = CheckpointEngine(engine, Cache(), Refused, min_tokens=2)
+
+        def call(rev, ids, n, stable=0):
+            return list(ctl.run("tenant", rev, ids, n, Event(), lambda: iter(("done",)), log.append,
+                                stable_tokens=stable, content_addressed=True))
+
+        call(1, [1, 2, 9], 2)
+        engine.gen = 2
+        log.clear()
+        call(2, [1, 2, 3, 9], 3, 2)
+        self.assertEqual(log[:2], [("restore", "archive-None-2"), ("prefill", [1, 2, 3], 0, True)])
+        engine.gen = 3
+        log.clear()
+        call(3, [1, 2, 9], 2)
+        self.assertEqual(log, [("restore", "archive-None-2"), Replay("restored", 2)])

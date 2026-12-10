@@ -213,3 +213,14 @@ class WikiTest(unittest.TestCase):
         self.assertIn("wiki_completion_failed", wire)
         self.assertNotIn("[DONE]", wire)
         self.assertEqual(self.store.read("a").revision, 0)
+
+
+class PageOrderTest(unittest.TestCase):
+    def test_authoritative_storage_keeps_creation_order_after_reload(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "wiki.db"
+            store = Store(path)
+            store.commit("owner", store.read("owner"), {"Zulu": "existing"})
+            saved = store.read("owner")
+            store.commit("owner", saved, {**saved.pages, "Alpha": "later"})
+            self.assertEqual(list(Store(path).read("owner").pages), ["Zulu", "Alpha"])

@@ -45,7 +45,7 @@ def main():
     parser.add_argument("--min-prefix", type=int, default=256)
     parser.add_argument("--archive-mib", type=int, default=4096, help="cap on published native archives")
     parser.add_argument("--page-anchors", action="store_true",
-                        help="cache an exact rollback point before the final canonical Wiki page")
+                        help="reuse exact earlier page anchors across Wiki revisions")
     parser.add_argument("--require-name-gate", action="store_true",
                         help="require an opt-in driver built with the Qwen4 first-name sampler gate")
     parser.add_argument("--engine-log", type=Path, help="optional private native diagnostic log")

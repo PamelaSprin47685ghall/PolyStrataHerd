@@ -191,9 +191,9 @@ PYTHONPATH=features/wiki-memory:third_party/upstream/terminal \
 
 The cache takes its boundary from the final native token stream before the
 caller's messages. It archives the committed Wiki projection, not the
-conversation or the model's answer. A tenant, revision, exact token prefix,
-engine, weights, renderer or configuration change cannot select the old
-archive. Ordinary cold serving remains the fallback if native RESTORE refuses
+conversation or the model's answer. A tenant, exact token prefix, engine, weights, renderer or configuration
+change cannot select the old archive. By default the archive also binds to
+the committed Wiki revision. Ordinary cold serving remains the fallback if native RESTORE refuses
 a file. Cache setup uses real prefill; that work is not reported as prior
 cached input. Scope is text-only. Archives can contain Wiki plaintext in the
 form of token IDs; treat them like the database. Obsolete files are not
@@ -304,11 +304,13 @@ compile any of these write controls.
 ### Exact rollback across Wiki revisions
 
 The optional `--page-anchors` switch saves a second, immutable native
-prefix ending before the last page when there are at least two pages.
-A new Wiki revision may restore this prefix only if it recomputes the
-same exact token digest under the same tenant and engine identity.
-The rest of the new Wiki is evaluated normally; older full-revision
-archives are not selected. If an earlier page or template option changes
+prefix ending before the last page when there are at least two pages,
+and makes complete Wiki prefixes content-addressed. A new revision may
+restore either only if it recomputes the same exact token digest under the
+same tenant and engine identity. New pages append in creation order, so
+the previous full snapshot can become the earlier-page anchor for an
+append and again the full prefix after deleting the last page. For
+replacement, the rest of the new Wiki is evaluated normally. If an earlier page or template option changes
 the anchor tokens, the path does not match and the gateway rebuilds.
 A miss can incur an extra archive write; this is not a blanket speedup
 for small Wikis.

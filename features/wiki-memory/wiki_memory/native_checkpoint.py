@@ -47,7 +47,7 @@ class CheckpointEngine:
         except (self.refused, OSError):
             return False
 
-    def run(self, namespace, revision, ids, anchor_tokens, cancel, generate, receipt, *, stable_tokens=0):
+    def run(self, namespace, revision, ids, anchor_tokens, cancel, generate, receipt, *, stable_tokens=0, content_addressed=False):
         """Pass generator events through; report cache control separately from generation.
 
         generate must consume the full rendered prompt on this same engine and
@@ -63,7 +63,11 @@ class CheckpointEngine:
                 yield from generate()
                 return
             prefix = ids[:anchor_tokens]
-            path = self.archives.get(namespace, revision, prefix)
+            # An opt-in content-addressed full prefix can also act as the
+            # rollback point of a later append. The exact current token bytes
+            # and authenticated owner—not a previous revision hint—select it.
+            address_revision = None if content_addressed else revision
+            path = self.archives.get(namespace, address_revision, prefix)
             process = getattr(self.engine, "gen", None)
             state = (process, path) if process is not None and path is not None else None
             if state is not None and self.resident == state:
@@ -106,7 +110,7 @@ class CheckpointEngine:
                     return
                 read += self._read_receipt(len(prefix))
                 try:
-                    saved = self._put(namespace, revision, prefix)
+                    saved = self._put(namespace, address_revision, prefix)
                 except (self.refused, OSError, ValueError):
                     receipt(Replay("save-refused", len(prefix), read))
                 else:
