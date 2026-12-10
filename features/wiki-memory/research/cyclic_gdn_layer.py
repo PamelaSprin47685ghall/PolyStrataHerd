@@ -1,0 +1,74 @@
+"""Layerwise circular GDN reference using unmodified Qwen projections.
+
+The boundary state is solved directly from the mean of cyclic operators.
+Each page reads from that same solved state. The retained state is the
+equilibrium, never the transient state of the last processed page.
+"""
+from dataclasses import dataclass
+
+import numpy as np
+
+from gdn_groups import average_rotations, page, solve
+
+
+def sigmoid(x):
+    return np.exp(-np.logaddexp(0, -x))
+
+
+def project(conv_input, conv_weight, alpha, beta, dt, decay_weight, *, dim, key_heads, eps):
+    """Circular conv4/SiLU, native Q/K normalization and native sigmoid gates."""
+    x,w,a,b,dt,decay_weight = [np.asarray(t,dtype=np.float64) for t in
+                                (conv_input,conv_weight,alpha,beta,dt,decay_weight)]
+    if (type(dim) is not int or dim < 1 or type(key_heads) is not int or key_heads < 1
+            or a.ndim != 2 or not all(a.shape) or b.shape != a.shape
+            or dt.shape != a.shape[1:] or decay_weight.shape != dt.shape
+            or not np.isfinite(eps) or eps <= 0):
+        raise ValueError("invalid native GDN geometry")
+    n, vheads = a.shape
+    if (vheads < key_heads or vheads % key_heads or x.shape != (n,(2*key_heads+vheads)*dim)
+            or w.shape != (x.shape[1],4)
+            or not all(np.isfinite(t).all() for t in (x,w,a,b,dt,decay_weight))
+            or np.any(decay_weight >= 0)):
+        raise ValueError("invalid native GDN raw projections")
+    y = sum(np.roll(x,3-i,axis=0)*w[:,i] for i in range(4))
+    y *= sigmoid(y)
+    q = y[:,:key_heads*dim].reshape(n,key_heads,dim)
+    k = y[:,key_heads*dim:2*key_heads*dim].reshape(n,key_heads,dim)
+    v = y[:,2*key_heads*dim:].reshape(n,vheads,dim)
+    def norm(z):
+        return z / np.sqrt(np.sum(z*z,axis=-1,keepdims=True)+eps)
+    return norm(q)/np.sqrt(dim),norm(k),v,np.exp(np.logaddexp(0,a+dt)*decay_weight),sigmoid(b)
+
+
+@dataclass(frozen=True)
+class Layer:
+    state: np.ndarray
+    readout: np.ndarray
+    residual: float
+
+
+def initialize(projected, page_lengths):
+    q,k,v,decay,beta = projected
+    page_lengths = tuple(page_lengths)
+    if (not page_lengths or any(type(n) is not int or n <= 0 for n in page_lengths)
+            or sum(page_lengths) != len(q) or q.shape != k.shape
+            or not np.isfinite(q).all()):
+        raise ValueError("pages must partition the projected cycle")
+    bounds = np.cumsum((0,*page_lengths))
+    cycles=[page(k[lo:hi],v[lo:hi],decay[lo:hi],beta[lo:hi])
+            for lo,hi in zip(bounds[:-1],bounds[1:],strict=True)]
+    state = solve(cycles)
+    avg = average_rotations(cycles)
+    residual = float(np.max(np.abs(avg.linear @ state + avg.bias-state)))
+    mapping = np.arange(v.shape[1]) % k.shape[1]
+    result = np.empty_like(v,dtype=np.float64)
+    for lo,hi in zip(bounds[:-1],bounds[1:],strict=True):
+        reading = state
+        for i in range(lo,hi):
+            key = k[i,mapping]
+            query = q[i,mapping]
+            scaled = reading*decay[i,:,None,None]
+            error = v[i] - (key[:,None,:] @ scaled)[:,0]
+            reading = scaled + (key*beta[i,:,None])[:,:,None]*error[:,None,:]
+            result[i] = (query[:,None,:] @ reading)[:,0]
+    return Layer(state,result,residual)

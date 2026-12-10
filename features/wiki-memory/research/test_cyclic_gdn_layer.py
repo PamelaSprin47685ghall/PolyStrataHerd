@@ -1,0 +1,41 @@
+import unittest
+
+import numpy as np
+
+from cyclic_gdn_layer import initialize, project
+
+
+class TestCyclicGDNLayer(unittest.TestCase):
+    def cases(self):
+        r=np.random.default_rng(42)
+        return (r.normal(size=(11,12)),r.normal(size=(12,4)),
+                r.normal(size=(11,2)),r.normal(size=(11,2)),r.normal(size=2),
+                -np.exp(r.normal(size=2)))
+
+    def test_move_the_first_page_and_rows_move_together(self):
+        x,w,a,b,dt,g=self.cases()
+        args=dict(dim=3,key_heads=1,eps=1e-5)
+        first=initialize(project(x,w,a,b,dt,g,**args),(3,6,2))
+        rot=lambda data: np.roll(data,-3,axis=0)
+        second=initialize(project(rot(x),w,rot(a),rot(b),dt,g,**args),(6,2,3))
+        np.testing.assert_allclose(first.state,second.state,atol=2e-14)
+        np.testing.assert_allclose(rot(first.readout),second.readout,atol=2e-14)
+        self.assertLess(max(first.residual,second.residual),1e-12)
+
+    def test_shared_start_not_end_state_of_last_page(self):
+        x,w,a,b,dt,g=self.cases()
+        p=project(x,w,a,b,dt,g,dim=3,key_heads=1,eps=1e-5)
+        state=initialize(p,(3,6,2))
+        from gdn_groups import page
+        q,k,v,d,beta=p
+        final=page(k[-2:],v[-2:],d[-2:],beta[-2:])
+        self.assertFalse(np.allclose(state.state,final.linear@state.state+final.bias))
+        self.assertEqual(state.readout.shape,v.shape)
+
+    def test_bad_partition_and_dimensions(self):
+        x,w,a,b,dt,g=self.cases()
+        with self.assertRaises(ValueError):
+            project(x,w,a,b,dt,g,dim=3,key_heads=1,eps=0)
+        p=project(x,w,a,b,dt,g,dim=3,key_heads=1,eps=1e-5)
+        with self.assertRaises(ValueError):
+            initialize(p,(3,6))
