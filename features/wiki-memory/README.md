@@ -319,3 +319,20 @@ tokens and read 71. It then read the current request tail in the normal
 way. A separate exact-serving control also passed replacement, retained
 facts, key isolation, deletion and absent lookup. These are exact suffix
 replays, not the experimental skip-suffix candidate.
+
+### Equal-length edit research
+
+`research/live_transplant_experiment.py` runs a separate, diagnostic
+driver on a synthetic, native-rendered Wiki. It restores an exact anchor,
+computes only the changed aligned interval for the K/V donor, and evaluates
+the rest against a separate native replay and cold encode. The old archive
+is a positive stale-value control. The approximate branch carries old
+suffix K/V, convolution/PLE and recurrent state, and cannot be saved as
+a durable session. The default Wiki gateway never selects this branch.
+
+In the first case, the native projection had 775 input tokens. Exact
+replay read 115 tokens. The splice computed eight new donor rows plus
+32 query rows (40 total), returned the new label and retained second
+label, and did not return the old label. The old archive alone did return
+the old label. This is one equal-length quality case, not evidence that
+later causal state is exact, or that insert/delete can skip a suffix.

@@ -65,7 +65,55 @@ if __name__ == "__main__":
 # These hooks are compiled only into isolated diagnostics; a normal name-gate
 # driver never honors state-write environment variables.
 KV_PROBE = (
-    ("        r.resume = kept.resume(ids);", r'''        r.resume = kept.resume(ids);
+    ("namespace {", r'''namespace {
+std::pair<int64_t, int64_t> wiki_probe_interval() {
+    const auto parse = [](const char* key) {
+        const char* text = std::getenv(key);
+        if (!text || !*text) throw std::runtime_error("missing wiki probe row interval");
+        char* end = nullptr;
+        const auto value = std::strtoll(text, &end, 10);
+        if (!end || *end != '\0' || value < 0 || value > 8192 || value % 4)
+            throw std::runtime_error("wiki probe row interval must align to four");
+        return static_cast<int64_t>(value);
+    };
+    const auto first = parse("HERD_WIKI_PATCH_FIRST");
+    const auto count = parse("HERD_WIKI_PATCH_COUNT");
+    if (count < 4 || count > 64) throw std::runtime_error("wiki probe interval must be 4..64 rows");
+    return {first, count};
+}
+'''),
+    ('    if (save) {\n        const uint64_t body', r'''    if (save) {
+        if (std::getenv("HERD_WIKI_APPLY_CHANGED_ROWS"))
+            return refuse(SessionError::invalid, "experimental wiki branch cannot become a persistent archive");
+        const uint64_t body'''),
+    ("        r.resume = kept.resume(ids);", r'''        if (const char* path = std::getenv("HERD_WIKI_APPLY_CHANGED_ROWS")) {
+            const auto [first, count] = wiki_probe_interval();
+            const auto& old = kept.seq();
+            const int64_t end = (int64_t) old.size();
+            if (prefill_only || !pictures.at.empty() || engine.pos() != end || n <= end ||
+                first + count > end || !engine.row_bytes() || engine.row_bytes() > (1u << 20))
+                throw std::runtime_error("wiki candidate needs an already restored equal-layout prefix");
+            bool changed = false;
+            for (int64_t i = 0; i < end; ++i) {
+                if (old[(size_t) i] == ids[(size_t) i]) continue;
+                if (i < first || i >= first + count)
+                    throw std::runtime_error("wiki candidate changed outside the donor interval");
+                changed = true;
+            }
+            if (!changed) throw std::runtime_error("wiki candidate has no edited tokens");
+            std::vector<uint8_t> rows((size_t) count * engine.row_bytes());
+            std::ifstream in(path, std::ios::binary);
+            if (!in.read((char*) rows.data(), (std::streamsize) rows.size()) ||
+                in.peek() != std::char_traits<char>::eof())
+                throw std::runtime_error("invalid wiki candidate row geometry");
+            engine.load_rows(rows.data(), first, count, first, count);
+            // Branch only. The derived recurrent/causal suffix is still
+            // approximate; never publish this as a canonical Wiki archive.
+            kept.adopt(std::vector<int32_t>(ids.begin(), ids.begin() + end));
+            std::fprintf(stderr, "strata-poly: wiki experimental rows first=%lld count=%lld residual_state=old\n",
+                         (long long) first, (long long) count);
+        }
+        r.resume = kept.resume(ids);
         if (const char* path = std::getenv("HERD_WIKI_KV_APPLY_PAGE0")) {
             if (r.resume != 2051 || n != 2052 || prefill_only || !pictures.at.empty() || !engine.row_bytes())
                 throw std::runtime_error("wiki KV probe requires the 2051/1 synthetic replay");
@@ -92,6 +140,17 @@ KV_PROBE = (
             if (!out) throw std::runtime_error("cannot write wiki K/V readback");
         }'''),
     ('        if (prefill_only) {\n            r.finish = "stop";', r'''        if (prefill_only) {
+            if (const char* path = std::getenv("HERD_WIKI_CAPTURE_CHANGED_ROWS")) {
+                const auto [first, count] = wiki_probe_interval();
+                if (n != first + count || r.resume != first || r.read != count ||
+                    !pictures.at.empty() || !engine.row_bytes() || engine.row_bytes() > (1u << 20))
+                    throw std::runtime_error("wiki donor must encode only the changed aligned interval");
+                std::vector<uint8_t> rows((size_t) count * engine.row_bytes());
+                engine.save_rows(first, count, rows.data());
+                std::ofstream out(path, std::ios::binary | std::ios::trunc);
+                out.write((const char*) rows.data(), (std::streamsize) rows.size());
+                if (!out) throw std::runtime_error("cannot persist wiki candidate donor interval");
+            }
             if (const char* path = std::getenv("HERD_WIKI_KV_CAPTURE_PAGE0")) {
                 if (n != 4 || !pictures.at.empty() || !engine.row_bytes() || engine.row_bytes() > (1u << 20))
                     throw std::runtime_error("wiki K/V donor requires a four-token text-only prefill");
