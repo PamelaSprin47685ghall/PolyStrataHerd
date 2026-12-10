@@ -8,14 +8,15 @@ HEADER = struct.Struct("<7I2f")
 MAGIC = 0x31515357
 
 
-def read_tape(stream, *, count, layers):
+def read_tape(stream, *, count, layers, start=0):
     """Return original raw rows and norms in the engine's declared layer order."""
     layers = tuple(layers)
-    if not layers or len(set(layers)) != len(layers) or not 1 <= count <= 32768:
+    if (not layers or len(set(layers)) != len(layers) or type(start) is not int
+            or type(count) is not int or not 0 <= start < count <= 32768):
         raise ValueError("invalid requested QSA tape geometry")
     parts = {layer: [] for layer in layers}
     norms = {}
-    next_row = dict.fromkeys(layers, 0)
+    next_row = dict.fromkeys(layers, start)
     geometry = None
     while header := stream.read(HEADER.size):
         if len(header) != HEADER.size:

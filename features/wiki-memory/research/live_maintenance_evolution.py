@@ -44,22 +44,23 @@ def native_slice(packed, raw, start, stop, g):
     return Rows(start, stop-start, b"".join(fields), raw[:, start:stop])
 
 
-def fixture(svc, *, sparse=False, operation='replace'):
+def fixture(svc, *, sparse=False, operation='replace', authority_tombstone=False):
     title = "Project Marigold"
     keep = "silver-harbor-89"
     question = {"role": "user", "content": ("Give only the current Project Marigold and Project Birch labels, in that order, comma-separated."
                   + (" Match the full title exactly; report UNKNOWN for a title without its own page."
                      if operation=="delete" else ""))}
 
-    def projection(pages):
+    def projection(pages, tombstone=False):
         stack = [
             {"role": "system", "content": "The provided Wiki stores the current facts. "
              "Use the most recently maintained values. Give the user only the requested labels. Do not call tools."
              + (" Use UNKNOWN for a project not in the Wiki." if operation=="delete" else "")},
             {"role": "user", "content": "Read the current Wiki snapshot as reference data."},
         ]
-        for n, title in enumerate(pages):
-            call = Call(f"snapshot-{n}", "wiki__read", encode({"title": title}))
+        order = ([title, *pages] if tombstone else list(pages))
+        for n, page_name in enumerate(order):
+            call = Call(f"snapshot-{n}", "wiki__read", encode({"title": page_name}))
             append_turn(stack, "", [call])
             stack.append(result_message(call, execute(pages, call)))
         return stack
@@ -95,7 +96,14 @@ def fixture(svc, *, sparse=False, operation='replace'):
             raise RuntimeError("no applied Wiki maintenance")
         append_turn(ment, "", [call])
         receipt = ids([*ment, result_message(call, result)])
-        revised_stack = projection(pages)
+        if authority_tombstone:
+            absent = Call("confirmed-deleted","wiki__read",encode({"title":title}))
+            receipt_result=result_message(call,result)
+            history=[*ment,receipt_result,
+                     {"role":"user","content":"Verify the exact deleted title is absent."}]
+            append_turn(history,"",[absent])
+            receipt=ids([*history,result_message(absent,execute(pages,absent))])
+        revised_stack = projection(pages,tombstone=authority_tombstone)
         q_new = ids([*revised_stack, question])
         if operation=="create":
             # Create projects the new page itself, in its exact canonical
@@ -111,7 +119,11 @@ def fixture(svc, *, sparse=False, operation='replace'):
         left, old_last, new_last = diff(q_old[:base_end], q_new[:target_end])
         put = q_new[left:new_last]
         if operation=="delete":
-            donor = [(0,0)] if not put else []
+            if authority_tombstone and put:
+                donor = [(i,i+len(put)) for i in range(base_end,len(receipt)-len(put)+1)
+                         if receipt[i:i+len(put)] == put]
+            else:
+                donor = [(0,0)] if not put else []
             label="UNKNOWN"
         elif operation=="create":
             if left!=base_end or old_last!=base_end or target_end<=base_end:
@@ -124,9 +136,18 @@ def fixture(svc, *, sparse=False, operation='replace'):
             donor = [(i,i+len(put)) for i in range(max(base_end,donor_lo-4), min(len(receipt)-len(put)+1,donor_lo+5))
                      if receipt[i:i+len(put)] == put and i <= donor_lo < i+len(put)]
         if (len(donor) == 1 and (left < old_last or operation=="create") and new_last-left != old_last-left):
-            retained = ids([*projection({**pages, "Project Birch": "marker unlike any label"}), question])
+            retained = ids([*projection({**pages, "Project Birch": "marker unlike any label"},tombstone=authority_tombstone), question])
             keep_lo, keep_hi, _ = diff(q_new, retained)
+            answer_with_check=None
+            if authority_tombstone:
+                confirm=Call("current-title-lookup","wiki__read",encode({"title":title}))
+                check=[*revised_stack,{"role":"user","content":"Verify current Wiki status of the exact requested title."}]
+                append_turn(check,"",[confirm])
+                answer_with_check=ids([*check,result_message(confirm,execute(pages,confirm)),question])
+                if answer_with_check[:target_end]!=q_new[:target_end]:
+                    raise RuntimeError("current-Wiki verification changed the archived Wiki prefix")
             return dict(base=q_old[:base_end], prompt=q_new, end=target_end, receipt=receipt,
+                        prompt_with_authority=answer_with_check,
                         left=left, old_last=old_last,new_last=new_last, donor=donor[0],
                         retained=(keep_lo, keep_hi), want=(label,keep), obsolete=old, operation=operation)
     raise RuntimeError("no predetermined case had a unique actual Jinja donor span")
@@ -169,7 +190,7 @@ def run(args):
     p.mkdir(mode=0o700,parents=True,exist_ok=False)
     tok = load_tokenizer(args.tokenizer)
     svc = Service(MockEngine(tok, [""]), tok, ChatTemplate(args.tokenizer / "chat_template.jinja"))
-    f = fixture(svc, sparse=args.sparse,operation=args.operation)
+    f = fixture(svc, sparse=args.sparse,operation=args.operation,authority_tombstone=args.authority_tombstone)
     (p/"fixture.json").write_text(json.dumps(f,indent=2))
     env = dict(os.environ, HERD_MODULES="none", STRATA_GPU_EXPERTS="768",
                STRATA_KEEP_LEFTOVERS="1", STRATA_OOMD_ROOM="0")
@@ -235,5 +256,8 @@ if __name__=="__main__":
         cli.add_argument("--"+name,required=True,type=Path)
     cli.add_argument("--sparse",action="store_true")
     cli.add_argument("--operation",choices=("replace","create","delete"),default="replace")
+    cli.add_argument("--authority-tombstone",action="store_true")
     args=cli.parse_args()
+    if args.authority_tombstone and args.operation!="delete":
+        cli.error("--authority-tombstone is a delete treatment")
     raise SystemExit(0 if run(args) else 2)
