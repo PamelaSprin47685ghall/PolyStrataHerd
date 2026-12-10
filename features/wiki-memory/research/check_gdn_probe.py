@@ -9,7 +9,7 @@ import numpy as np
 from equilibrium import average_rotations, page, solve
 
 
-def verify(path):
+def verify(path, state_out=None, state_expected=None):
     if path.stat().st_size > 8 * 1024**2:
         raise ValueError("unexpectedly large GDN capture")
     raw = path.read_bytes()
@@ -30,6 +30,11 @@ def verify(path):
     k = projected[:, kh*dim:(kh+1)*dim]
     v = projected[:, 2*kh*dim:(2*kh+1)*dim]
     decay, beta = gates[:, :, 0]
+    if state_expected is not None:
+        expected = np.fromfile(state_expected, dtype="<f4")
+        if expected.size != sq:
+            raise ValueError("unexpected expected GDN state shape")
+        np.testing.assert_array_equal(initial.T.ravel(), expected)
     compiled = page(k, v, decay, beta)
     predicted = compiled.linear @ initial + compiled.bias
     np.testing.assert_allclose(predicted, ending, rtol=3e-4, atol=3e-5)
@@ -38,6 +43,9 @@ def verify(path):
     cycle = average_rotations(pages)
     equilibrium = solve(pages)
     np.testing.assert_allclose(cycle.linear @ equilibrium + cycle.bias, equilibrium, rtol=1e-10, atol=1e-10)
+    if state_out is not None:
+        with state_out.open("xb") as file:
+            file.write(equilibrium.T.astype("<f4").tobytes())
     return dict(rows=rows, key_dim=dim, head=0, native_max_abs=float(np.max(np.abs(predicted - ending))),
                 average_map_max_abs=float(np.max(np.abs(cycle.linear @ equilibrium + cycle.bias - equilibrium))))
 
@@ -45,4 +53,7 @@ def verify(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
-    print(json.dumps(verify(parser.parse_args().receipt), indent=2))
+    parser.add_argument("--state-out", type=Path, help="emit one fixed-projection equilibrium as a probe vector")
+    parser.add_argument("--state-expected", type=Path, help="check the native before-state against a probe vector")
+    args = parser.parse_args()
+    print(json.dumps(verify(args.receipt, args.state_out, args.state_expected), indent=2))

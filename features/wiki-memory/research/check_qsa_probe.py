@@ -71,7 +71,35 @@ def verify(path):
                 native_max_abs=float(np.max(np.abs(full.pooled - native))), edits=edits)
 
 
+def compare_scores(base, edited):
+    a, b = [np.fromfile(path, dtype="<f4") for path in (base, edited)]
+    if not (a.shape == b.shape == (513,)) or not np.isfinite(a).all() or not np.isfinite(b).all():
+        raise ValueError("expected two finite vectors of 513 native block scores")
+    delta = np.abs(a - b)
+    if delta[0] <= 1e-4 or np.max(delta[1:]) >= 1e-6:
+        raise ValueError("native score change was not isolated to the target block")
+    return dict(block0_before=float(a[0]), block0_after=float(b[0]),
+                other_max_abs=float(np.max(delta[1:])))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("receipt", type=Path)
-    print(json.dumps(verify(parser.parse_args().receipt), indent=2))
+    parser.add_argument("receipt", type=Path, nargs="?")
+    parser.add_argument("--replacement-out", type=Path)
+    parser.add_argument("--compare-scores", type=Path, nargs=2)
+    args = parser.parse_args()
+    if args.compare_scores:
+        if args.receipt or args.replacement_out:
+            parser.error("score comparison does not take a projection receipt")
+        result = compare_scores(*args.compare_scores)
+    else:
+        if not args.receipt:
+            parser.error("provide a projection receipt or two score files")
+        result = verify(args.receipt)
+        if args.replacement_out:
+            raw, _, geom, weights = read(args.receipt)
+            ratio = geom["ratio"]
+            moved = index_rows(raw[ratio:2*ratio], weights, **geom).pooled
+            with args.replacement_out.open("xb") as file:
+                file.write(moved.astype("<f4").tobytes())
+    print(json.dumps(result, indent=2))

@@ -51,6 +51,16 @@ GDN_READ = r'''    const char* wiki_gdn = std::getenv("HERD_WIKI_GDN_PROBE");
     if (wiki_trace) {
         wiki_initial.resize((size_t) s_dim_ * s_dim_);
         ck(cudaStreamSynchronize(cs(st_)), "wiki gdn before sync");
+        if (const char* replacement = std::getenv("HERD_WIKI_GDN_HEAD0_REPLACEMENT")) {
+            std::vector<float> edited(wiki_initial.size());
+            std::ifstream in(replacement, std::ios::binary);
+            const auto bytes = (std::streamsize) (edited.size() * sizeof(float));
+            if (!in.read((char*) edited.data(), bytes) || in.peek() != std::char_traits<char>::eof() ||
+                !std::all_of(edited.begin(), edited.end(), [](float x) { return std::isfinite(x); }))
+                throw std::runtime_error("invalid one-head Wiki GDN probe replacement");
+            ck(cudaMemcpy(B.s, edited.data(), (size_t) bytes, cudaMemcpyHostToDevice),
+               "wiki gdn write exactly one recurrent head");
+        }
         ck(cudaMemcpy(wiki_initial.data(), B.s, wiki_initial.size() * sizeof(float), cudaMemcpyDeviceToHost),
            "wiki gdn initial");
     }
@@ -84,8 +94,42 @@ GDN_WRITE = r'''                     snap_bits_ ? snap_at_ + (B.s - state_) : nu
 
 def prepare_qsa_gdn(raw):
     text = prepare_qsa(raw)
-    for before, after in ((GDN_MMA, GDN_READ), (GDN_OUTPUT, GDN_WRITE)):
+    for before, after in ((GDN_MMA, GDN_READ), (GDN_OUTPUT, GDN_WRITE), (QSA_SCORE, QSA_WRITE)):
         if text.count(before) != 1:
             raise ValueError("ambiguous Qwen4 GDN capture anchor")
         text = text.replace(before, after, 1)
     return text
+
+QSA_SCORE = """            q4_qsa_score(idx_q_ + (size_t) off * iq, B.idx_pool, score_, max_blocks, max_blocks,
+                         idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
+            q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+"""
+QSA_WRITE = r"""            const char* wiki_scores = std::getenv("HERD_WIKI_QSA_SCORE_PROBE");
+            const bool wiki_sparse_test = wiki_scores && &B - blocks_.data() == 3 && !at && !axes &&
+                pos == 2051 && n == 1 && off == 0 && max_blocks == 513 && B.idx_block == 4;
+            if (wiki_sparse_test) {
+                if (const char* replacement = std::getenv("HERD_WIKI_QSA_BLOCK0_REPLACEMENT")) {
+                    std::vector<float> edited(idx_dim_);
+                    std::ifstream in(replacement, std::ios::binary);
+                    const auto bytes = (std::streamsize) (edited.size() * sizeof(float));
+                    if (!in.read((char*) edited.data(), bytes) || in.peek() != std::char_traits<char>::eof() ||
+                        !std::all_of(edited.begin(), edited.end(), [](float x) { return std::isfinite(x); }))
+                        throw std::runtime_error("invalid one-block Wiki QSA probe replacement");
+                    ck(cudaStreamSynchronize(cs(st_)), "wiki qsa block write fence");
+                    ck(cudaMemcpy(B.idx_pool, edited.data(), (size_t) bytes, cudaMemcpyHostToDevice),
+                       "wiki qsa write exactly one pooled block");
+                }
+            }
+            q4_qsa_score(idx_q_ + (size_t) off * iq, B.idx_pool, score_, max_blocks, max_blocks,
+                         idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
+            if (wiki_sparse_test) {
+                std::vector<float> scores(max_blocks);
+                ck(cudaStreamSynchronize(cs(st_)), "wiki qsa scores fence");
+                ck(cudaMemcpy(scores.data(), score_, scores.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                   "wiki qsa score receipt");
+                std::ofstream out(wiki_scores, std::ios::binary | std::ios::app);
+                out.write((const char*) scores.data(), scores.size() * sizeof(float));
+                if (!out) throw std::runtime_error("cannot write wiki qsa score receipt");
+            }
+            q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+"""

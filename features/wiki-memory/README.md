@@ -269,3 +269,22 @@ map matched the final native state within 1.69e-8 absolute error. Solving
 the averaged rotation map on those inputs left a 1.12e-16 residual.
 Neither probe writes serving state or establishes a full-model result
 for a changed prompt.
+
+Two additional **isolated synthetic write tests** prove the GPU layout, not
+an edited Wiki's quality. At 2,052 visible rows, replacing one projected
+QSA block before native score/top-k changed its score from 8.84542 to
+6.96858; the other 512 scores were unchanged within 1e-6. Both arms reused
+2,051 prefix tokens and read one. No K/V rows were changed in that test.
+Separately, writing a solved equilibrium into one GDN head's allocation
+was observed exactly at float32 before the ordinary native recurrent
+kernel; the resulting state matched the affine prediction within 2.31e-8.
+Other heads, PLE/convolution data, and the rest of the model were not
+transplanted.
+
+The first test uses `HERD_WIKI_QSA_SCORE_PROBE` with and without
+`HERD_WIKI_QSA_BLOCK0_REPLACEMENT`; the latter file can be generated with
+`check_qsa_probe.py --replacement-out`. For the second, emit the vector
+with `check_gdn_probe.py --state-out`, pass it as
+`HERD_WIKI_GDN_HEAD0_REPLACEMENT`, and verify the resulting capture with
+`check_gdn_probe.py --state-expected`. These variables are only for the
+diagnostic build and must not be used by a gateway serving real requests.
