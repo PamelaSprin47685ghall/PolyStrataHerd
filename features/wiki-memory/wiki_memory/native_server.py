@@ -34,6 +34,16 @@ def key(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def engine_config_key(flags, env):
+    """Fingerprint engine configuration, not the location of generated data."""
+    config = dict(env)
+    if "HERD_WIKI_TOKEN_BYTES" in config:
+        # Keep the actual token-byte table bound to the engine and its images.
+        # Each archive has its own copy, but directory spelling is not state.
+        config["HERD_WIKI_TOKEN_BYTES"] = sha(Path(config["HERD_WIKI_TOKEN_BYTES"]))
+    return key([flags, config])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("db", "keys", "engine", "weights", "tokenizer", "archives"):
@@ -108,7 +118,7 @@ def main():
                 os.replace(staged, path)
         env["HERD_WIKI_TOKEN_BYTES"] = str(path)
     identity={"engine":sha(exe),"weights":weights_identity(model,lambda p:GGUFFile(p).metadata),
-              "renderer":renderer,"config":key([flags,env])}
+              "renderer":renderer,"config":engine_config_key(flags,env)}
     class WikiEngine(native.StrataEngine):
         @staticmethod
         def sampling_keys(sampling, *, hy4=False):
