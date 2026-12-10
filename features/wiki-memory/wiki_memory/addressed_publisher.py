@@ -77,13 +77,14 @@ def render_revision(step, renderer, before=None):
 class AddressedPublisher:
     """Build a private staged image. Only the gateway owns the SQLite CAS."""
 
-    def __init__(self,objects,model,renderer_factory,engine_factory,reader,*,scratch=None,lock=None):
+    def __init__(self,objects,model,renderer_factory,engine_factory,reader,*,scratch=None,lock=None,resident_context=None):
         self.objects=Path(objects)
         self.model=model
         self.renderer_factory=renderer_factory
         self.engine_factory=engine_factory
         self.reader=Path(reader).resolve(strict=True)
         self.scratch=scratch
+        self.resident_context=resident_context
         self.lock=lock if lock is not None else RLock()
 
     def prepare(self,namespace,original,expected,receipts):
@@ -103,7 +104,7 @@ class AddressedPublisher:
                 for mutation in steps:
                     after,receipt,edit,donor,repair=render_revision(mutation,renderer,prefix)
                     result=advance(depot,image,prefix.ids,receipt,self.reader,self.engine_factory,
-                                   repair=repair,scratch=self.scratch)
+                                   repair=repair,scratch=self.scratch,resident_context=self.resident_context)
                     pages=dict(image.pages)
                     spans=tuple(result.donor.sub(i,i+n) for i,n in donor)
                     if spans:

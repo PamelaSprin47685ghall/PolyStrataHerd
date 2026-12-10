@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .addressed_api import addressed_reader
+from .addressed_api import addressed_reader, resident_query
 from .image_publish import stage_page
 from .loop import ProtocolError
 from .model_image import PageData
@@ -22,7 +22,7 @@ class NativeAdvance:
     width: int
 
 
-def advance(depot,image,base,receipt,reader,engine_factory,*,repair=(),scratch=None):
+def advance(depot,image,base,receipt,reader,engine_factory,*,repair=(),scratch=None,resident_context=None):
     """Evolve from the committed state, leaving retained physical pages alone.
 
     This only admits an append to the exact imported token history. The caller
@@ -35,7 +35,14 @@ def advance(depot,image,base,receipt,reader,engine_factory,*,repair=(),scratch=N
         raise ProtocolError("maintenance receipt does not extend its declared Wiki image")
     prefix=tuple(receipt)
     repaired=(*prefix,*repair)
-    first,end=len(base),len(repaired)
+    logical=len(base)
+    first=(logical if resident_context is None else
+           resident_query(logical,len(repaired),1,resident_context))
+    clipped=logical-first
+    live_base=tuple(base[clipped:])
+    live_receipt=prefix[clipped:]
+    live_repair=repaired[clipped:]
+    end=len(live_repair)
     count=end-first
     # Match the Qwen4-35B-A3B attention-layer geometry of the owned driver.
     layers=tuple(range(3,40,4))
@@ -45,15 +52,17 @@ def advance(depot,image,base,receipt,reader,engine_factory,*,repair=(),scratch=N
         env={"HERD_WIKI_QSA_RAW_TAPE":str(tape),
              "HERD_WIKI_EXPORT_FIRST":str(first),"HERD_WIKI_EXPORT_COUNT":str(count),
              "HERD_WIKI_EXPORT_PATH":str(rows),"HERD_WIKI_EXPORT_STATE":str(state)}
-        with addressed_reader(reader,path,depot,image,extra_env=env) as private:
+        with addressed_reader(reader,path,depot,image,resident=first,extra_env=env) as private:
             with engine_factory(private) as svc:
-                import_image(svc.engine,base)
-                prefill_suffix(svc.engine,base,prefix)
-                export_state(svc.engine,len(prefix),state)
+                if end>=svc.engine.max_context:
+                    raise ProtocolError("native receipt exceeds its physical working window")
+                import_image(svc.engine,live_base)
+                prefill_suffix(svc.engine,live_base,live_receipt)
+                export_state(svc.engine,len(live_receipt),state)
                 if repair:
                     # Repair token projections are donors only. The staged
                     # recurrent state is still exactly the real receipt state.
-                    prefill_suffix(svc.engine,prefix,repaired)
+                    prefill_suffix(svc.engine,live_receipt,live_repair)
                 export_rows(svc.engine,count,rows)
         with tape.open("rb") as source:
             raw,_,(width,ratio,_,_,_)=read_tape(source,start=first,count=end,layers=layers)
@@ -62,5 +71,7 @@ def advance(depot,image,base,receipt,reader,engine_factory,*,repair=(),scratch=N
         with rows.open("rb") as packed,index.open("rb") as projections:
             blob,page=stage_page(depot,count,packed,projections)
         with state.open("rb") as recurrent:
+            # Packed K was written in the engine's *physical* coordinates.
+            # The indexed reader rebases it from that position as needed.
             return NativeAdvance(Span(blob,0,count,first),page,depot.put(recurrent),
                                  ratio,len(layers),width)

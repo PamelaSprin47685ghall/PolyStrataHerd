@@ -158,7 +158,7 @@ def main():
                          lambda e:owned(e,read=physical),args.native_reader,resident_context=physical)
         api.lock=lock
         publisher=AddressedPublisher(args.objects,native_id,renderer_factory,owned,
-                                     args.native_reader,lock=lock)
+                                     args.native_reader,lock=lock,resident_context=args.context)
         bootstrap=CyclicBootstrap(db,args.objects,native_id,renderer_factory,owned,
                                   args.cyclic_gdn_worker,args.cyclic_qsa_worker,lock=lock)
         with Gateway(("127.0.0.1",args.port),db,keys,api,args.model,publisher=publisher,
