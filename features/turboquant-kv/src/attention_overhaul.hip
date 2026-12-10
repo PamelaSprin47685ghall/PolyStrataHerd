@@ -1281,6 +1281,436 @@ __device__ __forceinline__ void ov_saw_regq_scan(
 #endif
 
 #if defined(__MUSA_BUILD__)
+__device__ __forceinline__ uint32_t ov_pack_f16x2(float a, float b) {
+    const uint32_t lo = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(a)));
+    const uint32_t hi = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(b)));
+    return lo | (hi << 16);
+}
+
+__device__ __forceinline__ uint4 ov_load_selected_hot_row(
+    int64_t p, int64_t sel_cold_end,
+    const uint32_t* __restrict__ saw_u32, const uint16_t* __restrict__ saw_scales,
+    const uint4* __restrict__ hot_u4, int kv_heads, int kh, int lane) {
+    if (p < 0) return make_uint4(0u, 0u, 0u, 0u);
+    if (p >= sel_cold_end) {
+        const size_t hrow = size_t(p & 127) * size_t(kv_heads) + size_t(kh);
+        return hot_u4[hrow * 32u + size_t(lane)];
+    }
+    const size_t srow = size_t(p) * size_t(kv_heads) + size_t(kh);
+    const uint32_t w = saw_u32[srow * 32u + size_t(lane)];
+    const float sc = __half2float(__ushort_as_half(saw_scales[srow * 2u + size_t(lane >> 4)]));
+    const uint32_t u0 = ov_pack_f16x2(float(ov_s4_unpack_nib(w))       * sc,
+                                      float(ov_s4_unpack_nib(w >> 4))  * sc);
+    const uint32_t u1 = ov_pack_f16x2(float(ov_s4_unpack_nib(w >> 8))  * sc,
+                                      float(ov_s4_unpack_nib(w >> 12)) * sc);
+    const uint32_t u2 = ov_pack_f16x2(float(ov_s4_unpack_nib(w >> 16)) * sc,
+                                      float(ov_s4_unpack_nib(w >> 20)) * sc);
+    const uint32_t u3 = ov_pack_f16x2(float(ov_s4_unpack_nib(w >> 24)) * sc,
+                                      float(ov_s4_unpack_nib(w >> 28)) * sc);
+    return make_uint4(u0, u1, u2, u3);
+}
+
+// Wave K (Black Magic 2): Zero-extra-SMEM dual-speed SAW4 + H128-FP16 hot-tail scan.
+// Reuses sk[32][8] (4096 B) as sh_hot[8][32] (8 rows x 256 FP16 = 4096 B), preserving
+// __launch_bounds__(128, 5) occupancy and 0 B/thread LMEM.
+// - !Selected: disjoint two-segment loop [begin, min(end, cold_end)) SAW4 + [max(begin, cold_end), end) FP16
+//   where cold_end = n & ~63 (a multiple of Tile = 32) -> 0 branches inside inner loops!
+// - Selected: HotTile = 8 loop reading hot FP16 for p >= sel_cold_end and SAW4 for p < sel_cold_end.
+template<bool Selected = false>
+__device__ __forceinline__ void ov_saw_regq_hottail_scan(
+    const float* __restrict__ query, const uint8_t* __restrict__ kc,
+    const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
+    const uint16_t* __restrict__ vs,
+    const uint16_t* __restrict__ hot_k, const uint16_t* __restrict__ hot_v,
+    float* __restrict__ rec, int kv_heads,
+    int64_t pos, int room, int delta, float scale, int splits, int stride, int kh, int split,
+    int64_t sel_cold_end = 0, const int32_t* __restrict__ sel_ids = nullptr) {
+    constexpr int Tile = 32;
+    constexpr int HotTile = 8;
+    alignas(16) __shared__ uint4 sk[Tile][8];
+    __shared__ float sks[Tile][2];
+    __shared__ float weights[Tile][9];
+    __shared__ float shrink[8];
+    __shared__ uint8_t valid[HotTile];
+
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int h = tid >> 4, l16 = tid & 15, half_id = l16 >> 3;
+    const int sub = tid & 7, i0 = tid >> 3;
+    const int n = Selected ? (room > 0 ? room : 0) : int(ov_visible(pos, delta, room));
+
+    float4 qr[4];
+    const float4* qh = reinterpret_cast<const float4*>(query) + (kh * 8 + h) * 64 + l16 * 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4 qv = qh[j];
+        qr[j] = make_float4(qv.x * scale, qv.y * scale, qv.z * scale, qv.w * scale);
+    }
+
+    float acc[8][2]{};
+    float top[2]{-INFINITY, -INFINITY}, sum[2]{};
+    uint4* sh_hot = reinterpret_cast<uint4*>(sk);
+    const auto* hot_k_u4 = reinterpret_cast<const uint4*>(hot_k);
+    const auto* hot_v_u4 = reinterpret_cast<const uint4*>(hot_v);
+
+    if constexpr (!Selected) {
+        const int tiles = n > 0 ? (n - 1) / Tile + 1 : 0;
+        const int first = int(int64_t(tiles) * split / splits);
+        const int last = int(int64_t(tiles) * (split + 1) / splits);
+        const int begin = first * Tile;
+        const int end = min(n, last * Tile);
+        const int cold_end = n & ~63;
+        const int cold_hi = min(end, cold_end);
+        const int hot_lo = max(begin, cold_end);
+
+        const auto* key = reinterpret_cast<const uint4*>(kc);
+        const auto* value = reinterpret_cast<const uint4*>(vc);
+
+        // Segment 1: Cold SAW4 [begin, cold_hi)
+        for (int base = begin; base < cold_hi; base += Tile) {
+            const int count = min(Tile, cold_hi - base);
+            if (i0 < count) {
+                const bool pair = i0 + 16 < count;
+                const size_t row0 = size_t(base + i0) * kv_heads + kh;
+                const size_t row1 = pair ? size_t(base + i0 + 16) * kv_heads + kh : 0;
+                sk[i0][sub] = key[row0 * 8 + sub];
+                if (pair) sk[i0 + 16][sub] = key[row1 * 8 + sub];
+            }
+            if (tid < count) {
+                const auto* ksp = ks + (size_t(base + tid) * kv_heads + kh) * 2;
+                sks[tid][0] = __half2float(__ushort_as_half(ksp[0]));
+                sks[tid][1] = __half2float(__ushort_as_half(ksp[1]));
+            }
+            __syncthreads();
+
+            const uint32_t* sk_u32 = reinterpret_cast<const uint32_t*>(sk);
+            for (int i = 0; i < count; ++i) {
+                const uint32_t w0 = sk_u32[i * 32 + l16 * 2];
+                const uint32_t w1 = sk_u32[i * 32 + l16 * 2 + 1];
+                float d = 0.f;
+                d = fmaf(float(ov_s4_unpack_nib(w0)),       qr[0].x, d);
+                d = fmaf(float(ov_s4_unpack_nib(w0 >> 4)),  qr[0].y, d);
+                d = fmaf(float(ov_s4_unpack_nib(w0 >> 8)),  qr[0].z, d);
+                d = fmaf(float(ov_s4_unpack_nib(w0 >> 12)), qr[0].w, d);
+                d = fmaf(float(ov_s4_unpack_nib(w0 >> 16)), qr[1].x, d);
+                d = fmaf(float(ov_s4_unpack_nib(w0 >> 20)), qr[1].y, d);
+                d = fmaf(float(ov_s4_unpack_nib(w0 >> 24)), qr[1].z, d);
+                d = fmaf(float(ov_s4_unpack_nib(w0 >> 28)), qr[1].w, d);
+                d = fmaf(float(ov_s4_unpack_nib(w1)),       qr[2].x, d);
+                d = fmaf(float(ov_s4_unpack_nib(w1 >> 4)),  qr[2].y, d);
+                d = fmaf(float(ov_s4_unpack_nib(w1 >> 8)),  qr[2].z, d);
+                d = fmaf(float(ov_s4_unpack_nib(w1 >> 12)), qr[2].w, d);
+                d = fmaf(float(ov_s4_unpack_nib(w1 >> 16)), qr[3].x, d);
+                d = fmaf(float(ov_s4_unpack_nib(w1 >> 20)), qr[3].y, d);
+                d = fmaf(float(ov_s4_unpack_nib(w1 >> 24)), qr[3].z, d);
+                d = fmaf(float(ov_s4_unpack_nib(w1 >> 28)), qr[3].w, d);
+                d *= sks[i][half_id];
+#pragma unroll
+                for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
+                if (l16 == 0) weights[i][h] = d;
+            }
+            __syncthreads();
+
+            if (i0 < count) {
+                const bool pair = i0 + 16 < count;
+                const size_t row0 = size_t(base + i0) * kv_heads + kh;
+                const size_t row1 = pair ? size_t(base + i0 + 16) * kv_heads + kh : 0;
+                sk[i0][sub] = value[row0 * 8 + sub];
+                if (pair) sk[i0 + 16][sub] = value[row1 * 8 + sub];
+            }
+            if (tid < count) {
+                const auto* vsp = vs + (size_t(base + tid) * kv_heads + kh) * 2;
+                sks[tid][0] = __half2float(__ushort_as_half(vsp[0]));
+                sks[tid][1] = __half2float(__ushort_as_half(vsp[1]));
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int hh = 2 * wave + j;
+                const float dot = lane < count ? weights[lane][hh] : -INFINITY;
+                float peak = fmaxf(top[j], dot);
+#pragma unroll
+                for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+                const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
+                float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+                weights[lane][hh] = z;
+#pragma unroll
+                for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
+                sum[j] = fmaf(sum[j], factor, z);
+                top[j] = peak;
+                if (lane == 0) shrink[hh] = factor;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int hh = 0; hh < 8; ++hh) {
+                acc[hh][0] *= shrink[hh];
+                acc[hh][1] *= shrink[hh];
+            }
+            for (int j = 0; j < count; ++j) {
+                const unsigned word = reinterpret_cast<const uint32_t*>(sk[j])[tid >> 2];
+                const unsigned byte = word >> ((tid & 3) * 8);
+                const float norm = sks[j][tid >> 6];
+                const float lo = float(ov_s4_unpack_nib(byte)) * norm;
+                const float hi = float(ov_s4_unpack_nib(byte >> 4)) * norm;
+#pragma unroll
+                for (int hh = 0; hh < 8; ++hh) {
+                    const float w = weights[j][hh];
+                    acc[hh][0] = fmaf(w, lo, acc[hh][0]);
+                    acc[hh][1] = fmaf(w, hi, acc[hh][1]);
+                }
+            }
+            __syncthreads();
+        }
+
+        // Segment 2: Hot H128-FP16 [hot_lo, end) reusing sk as sh_hot[8][32]
+        for (int base = hot_lo; base < end; base += HotTile) {
+            const int count = min(HotTile, end - base);
+            if (wave < count) {
+                const size_t row0 = size_t((base + wave) & 127) * kv_heads + kh;
+                sh_hot[wave * 32 + lane] = hot_k_u4[row0 * 32 + lane];
+            }
+            if (wave + 4 < count) {
+                const size_t row1 = size_t((base + wave + 4) & 127) * kv_heads + kh;
+                sh_hot[(wave + 4) * 32 + lane] = hot_k_u4[row1 * 32 + lane];
+            }
+            __syncthreads();
+
+            for (int i = 0; i < count; ++i) {
+                const uint4 k0 = sh_hot[i * 32 + l16 * 2];
+                const uint4 k1 = sh_hot[i * 32 + l16 * 2 + 1];
+                float d = 0.f;
+                d = fmaf(__half2float(__ushort_as_half(k0.x & 0xffffu)), qr[0].x, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.x >> 16)),     qr[0].y, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.y & 0xffffu)), qr[0].z, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.y >> 16)),     qr[0].w, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.z & 0xffffu)), qr[1].x, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.z >> 16)),     qr[1].y, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.w & 0xffffu)), qr[1].z, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.w >> 16)),     qr[1].w, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.x & 0xffffu)), qr[2].x, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.x >> 16)),     qr[2].y, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.y & 0xffffu)), qr[2].z, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.y >> 16)),     qr[2].w, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.z & 0xffffu)), qr[3].x, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.z >> 16)),     qr[3].y, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.w & 0xffffu)), qr[3].z, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.w >> 16)),     qr[3].w, d);
+#pragma unroll
+                for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
+                if (l16 == 0) weights[i][h] = d;
+            }
+            __syncthreads();
+
+            if (wave < count) {
+                const size_t row0 = size_t((base + wave) & 127) * kv_heads + kh;
+                sh_hot[wave * 32 + lane] = hot_v_u4[row0 * 32 + lane];
+            }
+            if (wave + 4 < count) {
+                const size_t row1 = size_t((base + wave + 4) & 127) * kv_heads + kh;
+                sh_hot[(wave + 4) * 32 + lane] = hot_v_u4[row1 * 32 + lane];
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int hh = 2 * wave + j;
+                const float dot = lane < count ? weights[lane][hh] : -INFINITY;
+                float peak = fmaxf(top[j], dot);
+#pragma unroll
+                for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+                const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
+                float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+                weights[lane][hh] = z;
+#pragma unroll
+                for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
+                sum[j] = fmaf(sum[j], factor, z);
+                top[j] = peak;
+                if (lane == 0) shrink[hh] = factor;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int hh = 0; hh < 8; ++hh) {
+                acc[hh][0] *= shrink[hh];
+                acc[hh][1] *= shrink[hh];
+            }
+            const uint32_t* sh_u32 = reinterpret_cast<const uint32_t*>(sh_hot);
+            for (int j = 0; j < count; ++j) {
+                const uint32_t vp = sh_u32[j * 128 + tid];
+                const float lo = __half2float(__ushort_as_half(vp & 0xffffu));
+                const float hi = __half2float(__ushort_as_half(vp >> 16));
+#pragma unroll
+                for (int hh = 0; hh < 8; ++hh) {
+                    const float w = weights[j][hh];
+                    acc[hh][0] = fmaf(w, lo, acc[hh][0]);
+                    acc[hh][1] = fmaf(w, hi, acc[hh][1]);
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        const int tiles = n > 0 ? (n - 1) / HotTile + 1 : 0;
+        const int first = int(int64_t(tiles) * split / splits);
+        const int last = int(int64_t(tiles) * (split + 1) / splits);
+        const int begin = first * HotTile;
+        const int end = min(n, last * HotTile);
+        const auto* kc_u32 = reinterpret_cast<const uint32_t*>(kc);
+        const auto* vc_u32 = reinterpret_cast<const uint32_t*>(vc);
+
+        for (int base = begin; base < end; base += HotTile) {
+            const int count = min(HotTile, end - base);
+            if (tid < count) valid[tid] = (sel_ids[base + tid] >= 0) ? 1u : 0u;
+            if (wave < count) {
+                const int64_t p0 = int64_t(sel_ids[base + wave]);
+                sh_hot[wave * 32 + lane] = ov_load_selected_hot_row(
+                    p0, sel_cold_end, kc_u32, ks, hot_k_u4, kv_heads, kh, lane);
+            }
+            if (wave + 4 < count) {
+                const int64_t p1 = int64_t(sel_ids[base + wave + 4]);
+                sh_hot[(wave + 4) * 32 + lane] = ov_load_selected_hot_row(
+                    p1, sel_cold_end, kc_u32, ks, hot_k_u4, kv_heads, kh, lane);
+            }
+            __syncthreads();
+
+            for (int i = 0; i < count; ++i) {
+                if (!valid[i]) {
+                    if (l16 == 0) weights[i][h] = -INFINITY;
+                    continue;
+                }
+                const uint4 k0 = sh_hot[i * 32 + l16 * 2];
+                const uint4 k1 = sh_hot[i * 32 + l16 * 2 + 1];
+                float d = 0.f;
+                d = fmaf(__half2float(__ushort_as_half(k0.x & 0xffffu)), qr[0].x, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.x >> 16)),     qr[0].y, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.y & 0xffffu)), qr[0].z, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.y >> 16)),     qr[0].w, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.z & 0xffffu)), qr[1].x, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.z >> 16)),     qr[1].y, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.w & 0xffffu)), qr[1].z, d);
+                d = fmaf(__half2float(__ushort_as_half(k0.w >> 16)),     qr[1].w, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.x & 0xffffu)), qr[2].x, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.x >> 16)),     qr[2].y, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.y & 0xffffu)), qr[2].z, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.y >> 16)),     qr[2].w, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.z & 0xffffu)), qr[3].x, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.z >> 16)),     qr[3].y, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.w & 0xffffu)), qr[3].z, d);
+                d = fmaf(__half2float(__ushort_as_half(k1.w >> 16)),     qr[3].w, d);
+#pragma unroll
+                for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
+                if (l16 == 0) weights[i][h] = d;
+            }
+            __syncthreads();
+
+            if (wave < count) {
+                const int64_t p0 = int64_t(sel_ids[base + wave]);
+                sh_hot[wave * 32 + lane] = ov_load_selected_hot_row(
+                    p0, sel_cold_end, vc_u32, vs, hot_v_u4, kv_heads, kh, lane);
+            }
+            if (wave + 4 < count) {
+                const int64_t p1 = int64_t(sel_ids[base + wave + 4]);
+                sh_hot[(wave + 4) * 32 + lane] = ov_load_selected_hot_row(
+                    p1, sel_cold_end, vc_u32, vs, hot_v_u4, kv_heads, kh, lane);
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int hh = 2 * wave + j;
+                const float dot = lane < count ? weights[lane][hh] : -INFINITY;
+                float peak = fmaxf(top[j], dot);
+#pragma unroll
+                for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+                const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
+                float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+                weights[lane][hh] = z;
+#pragma unroll
+                for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
+                sum[j] = fmaf(sum[j], factor, z);
+                top[j] = peak;
+                if (lane == 0) shrink[hh] = factor;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int hh = 0; hh < 8; ++hh) {
+                acc[hh][0] *= shrink[hh];
+                acc[hh][1] *= shrink[hh];
+            }
+            const uint32_t* sh_u32 = reinterpret_cast<const uint32_t*>(sh_hot);
+            for (int j = 0; j < count; ++j) {
+                const uint32_t vp = sh_u32[j * 128 + tid];
+                const float lo = __half2float(__ushort_as_half(vp & 0xffffu));
+                const float hi = __half2float(__ushort_as_half(vp >> 16));
+#pragma unroll
+                for (int hh = 0; hh < 8; ++hh) {
+                    const float w = weights[j][hh];
+                    acc[hh][0] = fmaf(w, lo, acc[hh][0]);
+                    acc[hh][1] = fmaf(w, hi, acc[hh][1]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const auto record = [&](int hh) {
+        const int head = kh * 8 + hh;
+        return rec + size_t(head) * stride + split * kRecord;
+    };
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float* hdr = record(wave * 2 + j);
+            hdr[0] = top[j];
+            hdr[1] = sum[j];
+        }
+    }
+#pragma unroll
+    for (int hh = 0; hh < 8; ++hh)
+        reinterpret_cast<float2*>(record(hh) + 2)[tid] = make_float2(acc[hh][0], acc[hh][1]);
+}
+
+__global__ void __launch_bounds__(128, 5) ov_saw_skinny_hot(
+    const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
+    const uint16_t* vs, const uint16_t* hot_k, const uint16_t* hot_v,
+    float* rec, int kv_heads, int64_t pos, const long long* at,
+    int room, int delta, float scale, int splits, int stride) {
+    ov_saw_regq_hottail_scan<false>(query, kc, ks, vc, vs, hot_k, hot_v, rec, kv_heads,
+        at ? *at : pos, room, delta, scale, splits, stride, blockIdx.x, blockIdx.y);
+}
+
+__global__ void __launch_bounds__(128, 5) ov_saw_skinny_window_hot(
+    const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
+    const uint16_t* vs, const uint16_t* hot_k, const uint16_t* hot_v,
+    float* rec, int heads, int kv_heads, int64_t pos, const long long* at,
+    int room, int first, int tokens, bool whole, float scale, int splits, int stride) {
+    const int t = int(blockIdx.z);
+    if (t >= tokens) return;
+    const size_t q_off = size_t(first + t) * size_t(heads) * 256u;
+    const size_t r_off = size_t(t) * size_t(heads) * size_t(stride);
+    const int delta = whole ? (first + tokens) : (first + t + 1);
+    ov_saw_regq_hottail_scan<false>(query + q_off, kc, ks, vc, vs, hot_k, hot_v, rec + r_off, kv_heads,
+        at ? *at : pos, room, delta, scale, splits, stride, blockIdx.x, blockIdx.y);
+}
+
+__global__ void __launch_bounds__(128, 5) ov_saw_selected_hot(
+    const float* __restrict__ query, const uint8_t* __restrict__ kc,
+    const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
+    const uint16_t* __restrict__ vs,
+    const uint16_t* __restrict__ hot_k, const uint16_t* __restrict__ hot_v,
+    const int32_t* __restrict__ ids, const int32_t* __restrict__ counts, int capacity,
+    int64_t total_pos, int total_rows, const long long* __restrict__ at,
+    float* __restrict__ rec, int heads, int kv_heads, int first_tok,
+    int splits, int stride, float scale) {
+    const int row = blockIdx.z, token = first_tok + row;
+    const int32_t cnt = counts[token];
+    const int visible = cnt < 0 ? 0 : (cnt > capacity ? capacity : cnt);
+    const int32_t* tok_ids = ids + size_t(token) * capacity;
+    const int64_t sel_cold_end = ((at ? int64_t(*at) : total_pos) + int64_t(total_rows)) & ~int64_t(63);
+    ov_saw_regq_hottail_scan<true>(
+        query + size_t(token) * heads * 256, kc, ks, vc, vs, hot_k, hot_v,
+        rec + size_t(row) * heads * stride, kv_heads,
+        0, visible, visible, scale, splits, stride, blockIdx.x, blockIdx.y,
+        sel_cold_end, tok_ids);
+}
+#endif
+
+#if defined(__MUSA_BUILD__)
 // Wave J3: Single-launch multi-row SAW4 skinny scan & merge for speculative windows (rows in 2..8).
 // Cuts 4x ov_saw_skinny + 4x ov_saw_skinny_merge (40 launches/card) -> 10 launches/card with 4x MP saturation.
 __global__ void __launch_bounds__(128, 5) ov_saw_skinny_window(
@@ -2559,6 +2989,17 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
     }
 }
 
+#if defined(__MUSA_BUILD__)
+static void ov_launch_saw4_hot_tail_musa(
+    const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+    const uint8_t* v_blocks, const uint16_t* v_scales,
+    const uint16_t* hot_k, const uint16_t* hot_v,
+    float* output, int heads, int kv_heads,
+    int64_t pos, int tokens, bool whole, float scale, void* stream,
+    float* score, int score_stride,
+    const long long* at, int max_keys, bool exact_saw);
+#endif
+
 void attend_split_k_decode(const float* query, const int8_t* k_codes,
                            const uint16_t* k_scales, const uint8_t* v_blocks,
                            float* output, int dim, int heads, int kv_heads,
@@ -2566,7 +3007,8 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
                            void* stream, bool q8_values, float* score,
                            int chunk, int score_stride,
                            const long long* at, int max_keys, bool k_turbo4,
-                           const uint16_t* v_scales, KvCodec codec, bool exact_saw) {
+                           const uint16_t* v_scales, KvCodec codec, bool exact_saw,
+                           const uint16_t* hot_k, const uint16_t* hot_v) {
 #if !defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
     if (q8_values) { std::fprintf(stderr, "Q8 values require a diagnostic build\n"); std::abort(); }
 #endif
@@ -2589,6 +3031,18 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
                      int(eff), int(q8_values));
         std::abort();
     }
+#if defined(__MUSA_BUILD__)
+    if (hot_k && hot_v && is_saw4 && heads == kv_heads * 8 && !q8_values) {
+        ov_launch_saw4_hot_tail_musa(query, k_codes, k_scales, v_blocks, v_scales,
+                                     hot_k, hot_v, output, heads, kv_heads, pos, tokens,
+                                     whole, scale, stream, score, score_stride, at, max_keys,
+                                     exact_saw);
+        return;
+    }
+#else
+    (void) hot_k;
+    (void) hot_v;
+#endif
     ov_launch_split(query, k_codes, k_scales, v_blocks, output, heads, kv_heads, pos, tokens,
                     whole, scale, stream, q8_values, score, score_stride, at, max_keys, chunk, 0,
                     v_scales, eff, exact_saw);
@@ -2737,4 +3191,133 @@ void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
     ov_check("attend_seqs_turbo3");
 }
 
+#if defined(__MUSA_BUILD__)
+static void ov_launch_saw4_hot_tail_musa(
+    const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+    const uint8_t* v_blocks, const uint16_t* v_scales,
+    const uint16_t* hot_k, const uint16_t* hot_v,
+    float* output, int heads, int kv_heads,
+    int64_t pos, int tokens, bool whole, float scale, void* stream,
+    float* score, int score_stride,
+    const long long* at, int max_keys, bool exact_saw) {
+    if (!hot_k || !hot_v) {
+        attend_split_k_decode(query, k_codes, k_scales, v_blocks, output, 256, heads, kv_heads,
+                              pos, tokens, whole, scale, stream, false, score, 0, score_stride,
+                              at, max_keys, false, v_scales, KvCodec::kSaw4K4V, exact_saw);
+        return;
+    }
+    if (!query || !k_codes || !k_scales || !v_blocks || !v_scales || !output || !score ||
+        tokens <= 0 || heads <= 0 || kv_heads <= 0 || heads != kv_heads * 8 ||
+        score_stride < kRecord || (!at && pos < 0) || (at && max_keys <= 0)) {
+        std::fprintf(stderr, "herd::saw4::attend_saw4_hot_tail_musa: invalid arguments\n");
+        std::abort();
+    }
+    const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    const int room = at ? max_keys : (max_keys > 0 ? max_keys : int(pos + tokens));
+    const int bound = std::max(1, at ? room : int(pos + tokens));
+    if (tokens >= 2 && tokens <= 8) {
+        const int skinny_splits = std::min({kSkinnySplits, (bound - 1) / 64 + 1,
+                                            score_stride / (tokens * kRecord)});
+        if (skinny_splits >= 1) {
+            const int rec_stride = skinny_splits * kRecord;
+            ov_saw_skinny_window_hot<<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
+                query, reinterpret_cast<const uint8_t*>(k_codes), k_scales,
+                v_blocks, v_scales, hot_k, hot_v, score, heads, kv_heads, pos, at, room,
+                0, tokens, whole, scale, skinny_splits, rec_stride);
+            if (skinny_splits >= 8)
+                ov_saw_skinny_merge_window<4, 2><<<dim3(heads, tokens), 128, 0, s>>>(
+                    score, output, heads, 0, rec_stride, skinny_splits);
+            else
+                ov_saw_skinny_merge_window<1><<<dim3(heads, tokens), 64, 0, s>>>(
+                    score, output, heads, 0, rec_stride, skinny_splits);
+            ov_check("attend_saw4_hot_tail_musa");
+            return;
+        }
+    }
+    for (int t = 0; t < tokens; ++t) {
+        const int skinny_splits = std::max(1, std::min({kSkinnySplits, (bound - 1) / 64 + 1,
+                                                        score_stride / kRecord}));
+        const int rec_stride = skinny_splits * kRecord;
+        const size_t offset = size_t(t) * size_t(heads) * 256u;
+        ov_saw_skinny_hot<<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
+            query + offset, reinterpret_cast<const uint8_t*>(k_codes), k_scales,
+            v_blocks, v_scales, hot_k, hot_v, score, kv_heads, pos, at, room,
+            whole ? tokens : (t + 1), scale, skinny_splits, rec_stride);
+        if (skinny_splits >= 8)
+            ov_saw_skinny_merge<4, 2><<<heads, 128, 0, s>>>(score, output + offset, rec_stride, skinny_splits);
+        else
+            ov_saw_skinny_merge<1><<<heads, 64, 0, s>>>(score, output + offset, rec_stride, skinny_splits);
+    }
+    ov_check("attend_saw4_hot_tail_musa");
+}
+
+static void ov_launch_saw4_selected_hot_tail_musa(
+    const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+    const uint8_t* v_blocks, const uint16_t* v_scales,
+    const uint16_t* hot_k, const uint16_t* hot_v,
+    const int32_t* ids, const int32_t* counts, int capacity,
+    int64_t total_pos, int total_rows, const long long* at,
+    float* output, int heads, int kv_heads, int tokens, float scale,
+    float* score, size_t score_floats, void* stream) {
+    if (!hot_k || !hot_v) {
+        attend_selected_turbo3(query, k_codes, k_scales, v_blocks, v_scales, KvCodec::kSaw4K4V,
+                               ids, counts, capacity, output, heads, kv_heads, tokens, scale,
+                               score, score_floats, stream);
+        return;
+    }
+    if (heads <= 0 || kv_heads <= 0 || heads != kv_heads * 8 ||
+        capacity <= 0 || tokens <= 0 || score_floats < size_t(heads) * kRecord)
+        throw std::invalid_argument("SAW4 hot-tail selected attention: invalid shape or insufficient scratch");
+    const auto st = reinterpret_cast<hipStream_t>(stream);
+    const int splits = std::max(1, int(std::min<size_t>(saw_splits(capacity, kSkinnySplits),
+                                                        score_floats / heads / kRecord)));
+    const int stride = splits * kRecord;
+    const int chunk = std::max(1, int(std::min<size_t>(tokens, score_floats / heads / stride)));
+    for (int first = 0; first < tokens; first += chunk) {
+        const int n = std::min(chunk, tokens - first);
+        ov_saw_selected_hot<<<dim3(kv_heads, splits, n), 128, 0, st>>>(
+            query, reinterpret_cast<const uint8_t*>(k_codes), k_scales, v_blocks, v_scales,
+            hot_k, hot_v, ids, counts, capacity, total_pos, total_rows, at,
+            score, heads, kv_heads, first, splits, stride, scale);
+        if (splits >= 32)
+            ov_saw_selected_merge<4><<<dim3(heads, n), 256, 0, st>>>(score, output, heads, stride, first, splits);
+        else
+            ov_saw_selected_merge<1><<<dim3(heads, n), 128, 0, st>>>(score, output, heads, stride, first, splits);
+    }
+    ov_check("attend_saw4_selected_hot_tail_musa");
+}
+#endif
+
 }  // namespace herd::turbo3
+
+#if defined(__MUSA_BUILD__)
+namespace herd::saw4 {
+
+void attend_saw4_hot_tail_musa(const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+                               const uint8_t* v_blocks, const uint16_t* v_scales,
+                               const uint16_t* hot_k, const uint16_t* hot_v,
+                               float* output, int heads, int kv_heads,
+                               int64_t pos, int tokens, bool whole, float scale, void* stream,
+                               float* score, int score_stride,
+                               const long long* at, int max_keys, bool exact_saw) {
+    herd::turbo3::ov_launch_saw4_hot_tail_musa(
+        query, k_codes, k_scales, v_blocks, v_scales, hot_k, hot_v,
+        output, heads, kv_heads, pos, tokens, whole, scale, stream,
+        score, score_stride, at, max_keys, exact_saw);
+}
+
+void attend_saw4_selected_hot_tail_musa(const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+                                        const uint8_t* v_blocks, const uint16_t* v_scales,
+                                        const uint16_t* hot_k, const uint16_t* hot_v,
+                                        const int32_t* ids, const int32_t* counts, int capacity,
+                                        int64_t total_pos, int total_rows, const long long* at,
+                                        float* output, int heads, int kv_heads, int tokens, float scale,
+                                        float* score, size_t score_floats, void* stream) {
+    herd::turbo3::ov_launch_saw4_selected_hot_tail_musa(
+        query, k_codes, k_scales, v_blocks, v_scales, hot_k, hot_v,
+        ids, counts, capacity, total_pos, total_rows, at,
+        output, heads, kv_heads, tokens, scale, score, score_floats, stream);
+}
+
+}  // namespace herd::saw4
+#endif

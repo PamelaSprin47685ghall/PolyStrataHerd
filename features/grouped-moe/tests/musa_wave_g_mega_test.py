@@ -327,7 +327,7 @@ def check_contracts(sources: dict[str, str]) -> None:
     assert m_dev and "Q4IdxRowPtrs" not in m_dev.group(1), "q4_prep_5in1_rows_device_musa_kernel must NOT pass Q4IdxRowPtrs by value (LMEM risk!)"
     assert "float* rr0, float* pl0" in m_dev.group(1), "q4_prep_5in1_rows_device_musa_kernel must use scalar pointer args"
     assert "constexpr int kIdxRing = 32;" in saw4_hip, "kIdxRing must match upstream kIdxRawRing == 32"
-    assert "bool q_rotated = false" in tq_seams and tq_seams.count("if (!q_rotated)") >= 2, "Missing q_rotated double-rotation guard in both decode() and q4apply()"
+    assert "bool q_rotated = false" in tq_seams and tq_seams.count("if (!q_rotated)") >= 3, "Missing q_rotated double-rotation guard in decode(), q4apply() sparse, and q4apply() hot-tail"
     assert "hachi_may_run" in tq_seams and "min_seal_keys" in tq_seams, "Missing Wave G6 Hachi seal guard"
     assert "q4_prep_5in1_musa(" in tq_seams and "q4_prep_5in1_rows_device_musa(" in tq_seams, "Missing Wave G6 wiring in seams_cuda.cpp"
 

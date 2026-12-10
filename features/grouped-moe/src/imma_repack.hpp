@@ -116,6 +116,7 @@ struct ImmaGrMatDesc {
     bool is_u4 = false;
     float out_scale = 1.0f;
     bool is_u3 = false;
+    size_t smooth_off = 0; // Wave K (Black Magic 5B): optional FP16 per-input-channel SmoothQuant table
 };
 
 // Quantize FP32 (or Q8_1) activations into compact linear per-row U8 layout (1 CTA/row, 0 local mem).
@@ -133,6 +134,30 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
                                const float* xn, float* rl_out, float* sg_out,
                                int rows, void* x_scratch, size_t x_scratch_bytes,
                                void* stream, float router_scale = 1.0f, ImmaCompactX* out_cx = nullptr);
+
+// Wave K (Black Magic 3): 33-CTA (16 SK4 Router + 1 sh_gate + 16 U4 SK2 Shared_Gate+Up+SwiGLU)
+// 256T inline-quant fused kernel for rows == 1, n_in == 2048, sh_n_ff == 512.
+// Saturates all 32 MPs (eliminating 15 idle MPs during Router AND shrinking downstream MoE_GU
+// from 144 CTAs = 4.5 waves down to 128 CTAs = 4.0 full waves!).
+struct ImmaRouterSharedGuDesc {
+    const void* sh_gate_base = nullptr;
+    size_t sh_g_scales_off = 0;
+    size_t sh_g_wsums_off = 0;
+    const void* sh_up_base = nullptr;
+    size_t sh_u_scales_off = 0;
+    size_t sh_u_wsums_off = 0;
+    float* sh_h_buf = nullptr;
+    float clamp_limit = 0.0f;
+    float gate_scale = 1.0f;
+    float up_scale = 1.0f;
+    uint32_t* moe_slot_bar = nullptr; // Wave K (Road 2B): optional 8x16 cache-line barrier in decode scratch, cleared by CTA 0
+};
+
+bool imma_u8_router_shgate_shgu_r1(const ImmaU8Meta& w_router, const void* w_shgate, bool shgate_bf16,
+                                   const ImmaRouterSharedGuDesc& sh_gu,
+                                   const float* xn, float* rl_out, float* sg_out,
+                                   void* x_scratch, size_t x_scratch_bytes,
+                                   void* stream, float router_scale = 1.0f, ImmaCompactX* out_cx = nullptr);
 
 // Wave F3: 4-stream segmented CompactX produced directly inside q4_gr_norm_compact_musa
 // (zero fast_quant_compact_u8(8192) launch, higher dynamic-range precision per 2048-dim stream!).

@@ -1808,6 +1808,18 @@ imma_gr_finish_up_gate_mean_kernel(const float* __restrict__ partials,
 //                  (b32==0 && ks==0 writes comb_out; b32==0 writes gr_xn; r_io stays 100% read-only).
 //       Launch 2  (ALL GR): 32x256T GR_UP + gate_mean + optional coalesced 256T `r_io += gw * prev_ao`!
 // ============================================================================
+__device__ __forceinline__ float4 imma_apply_smooth_f4(float4 x, const uint16_t* __restrict__ sm_ptr, int idx4) {
+    const uint2 p = reinterpret_cast<const uint2*>(sm_ptr)[idx4];
+    const uint16_t h0 = uint16_t(p.x & 0xffffu);
+    const uint16_t h1 = uint16_t(p.x >> 16);
+    const uint16_t h2 = uint16_t(p.y & 0xffffu);
+    const uint16_t h3 = uint16_t(p.y >> 16);
+    return {x.x * __half2float(*reinterpret_cast<const __half*>(&h0)),
+            x.y * __half2float(*reinterpret_cast<const __half*>(&h1)),
+            x.z * __half2float(*reinterpret_cast<const __half*>(&h2)),
+            x.w * __half2float(*reinterpret_cast<const __half*>(&h3))};
+}
+
 template <bool IS_U4, bool WRITE_PREV>
 __global__ void __launch_bounds__(256, 4)
 imma_gr_fused_norm_down_20x4x256_kernel(const uint4* __restrict__ w,
@@ -1815,6 +1827,7 @@ imma_gr_fused_norm_down_20x4x256_kernel(const uint4* __restrict__ w,
                                         const float* __restrict__ block_out,
                                         const float* __restrict__ prev_inj,
                                         const float* __restrict__ w_norm,
+                                        const uint16_t* __restrict__ w_smooth,
                                         float* __restrict__ gr_xn,
                                         float* __restrict__ partials,
                                         int n_in, int n_out_padded, float eps) {
@@ -1876,15 +1889,25 @@ imma_gr_fused_norm_down_20x4x256_kernel(const uint4* __restrict__ w,
         xn4[256 + tid] = x1;
     }
 
-    float am = fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x0.z), fabsf(x0.w)));
-    am = fmaxf(am, fmaxf(fmaxf(fabsf(x1.x), fabsf(x1.y)), fmaxf(fabsf(x1.z), fabsf(x1.w))));
+    // Wave K (Black Magic 5B): Apply SmoothQuant factors ONLY to sx quantization input,
+    // leaving gr_xn (consumed by up_gate_mean -> out_mixed) and w_norm 100% untouched!
+    float4 q0 = x0;
+    float4 q1 = x1;
+    if (w_smooth) {
+        const uint16_t* smooth_s = w_smooth + size_t(ks) * 2048u;
+        q0 = imma_apply_smooth_f4(q0, smooth_s, tid);
+        q1 = imma_apply_smooth_f4(q1, smooth_s, 256 + tid);
+    }
+
+    float am = fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w)));
+    am = fmaxf(am, fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w))));
     const float amax = imma_block_max_256_shfl(am, s_wmax);
     const float xsc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
     const float qinv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     uint32_t lsum = 0u;
     if (amax > 0.0f) {
-        sx[tid] = pack4_u8_from_f4(x0, qinv, lsum);
-        sx[256 + tid] = pack4_u8_from_f4(x1, qinv, lsum);
+        sx[tid] = pack4_u8_from_f4(q0, qinv, lsum);
+        sx[256 + tid] = pack4_u8_from_f4(q1, qinv, lsum);
     } else {
         sx[tid] = 0x80808080u;
         sx[256 + tid] = 0x80808080u;
@@ -1968,6 +1991,7 @@ imma_gr_fused_moe_combine_norm_down_10x4x512_kernel(const uint4* __restrict__ w,
                                                     const float* __restrict__ w_moe,
                                                     const float* __restrict__ prev_inj,
                                                     const float* __restrict__ w_norm,
+                                                    const uint16_t* __restrict__ w_smooth,
                                                     float* __restrict__ gr_xn,
                                                     float* __restrict__ comb_out,
                                                     float* __restrict__ partials,
@@ -2016,13 +2040,19 @@ imma_gr_fused_moe_combine_norm_down_10x4x512_kernel(const uint4* __restrict__ w,
         reinterpret_cast<float4*>(gr_xn + stream_off)[tid] = x0;
     }
 
-    const float am = fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x0.z), fabsf(x0.w)));
+    float4 q0 = x0;
+    if (w_smooth) {
+        const uint16_t* smooth_s = w_smooth + size_t(ks) * 2048u;
+        q0 = imma_apply_smooth_f4(q0, smooth_s, tid);
+    }
+
+    const float am = fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w)));
     const float amax = imma_block_max_512_shfl(am, s_wmax);
     const float xsc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
     const float qinv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     uint32_t lsum = 0u;
     if (amax > 0.0f) {
-        sx[tid] = pack4_u8_from_f4(x0, qinv, lsum);
+        sx[tid] = pack4_u8_from_f4(q0, qinv, lsum);
     } else {
         sx[tid] = 0x80808080u;
         lsum = 4u * 128u;
@@ -2628,6 +2658,182 @@ imma_u8_router_shgate_inline_r1_kernel(const uint4* __restrict__ w64,
             const int32_t d = static_cast<int32_t>(dot_u - ((w_sums[mr] + x_sum) << 7) + 2048u * 16384u);
             rl_out[mr] = float(d) * (w_scales[mr] * router_scale * x_scale);
         }
+    }
+}
+
+// Wave K (Black Magic 3): 32-CTA FULL-WAVE (16 SK4 Router [with sh_gate piggybacked on CTA 0] +
+// 16 U4 SK2 Shared_Gate+Up+SwiGLU) 256T inline-quant fused kernel for rows == 1, n_in == 2048, sh_n_ff == 512.
+// Strictly 32 CTAs = 1.00 wave on 32-MP MTT S80 (eliminates 33rd-CTA 2nd-wave tail + 15 idle MPs during Router)
+// AND lets downstream MoE_GU launch 128 CTAs (4.0 full waves)! Zero local arrays -> 0 B/thread LMEM.
+template <bool SHGATE_BF16>
+__global__ void __launch_bounds__(256, 4)
+imma_u8_router_shgate_shgu_inline_r1_kernel(const uint4* __restrict__ w64,
+                                            const float* __restrict__ w_scales,
+                                            const uint32_t* __restrict__ w_sums,
+                                            const void* __restrict__ w_shgate,
+                                            const uint8_t* __restrict__ sh_gate_base,
+                                            size_t sh_g_sc_off, size_t sh_g_su_off,
+                                            const uint8_t* __restrict__ sh_up_base,
+                                            size_t sh_u_sc_off, size_t sh_u_su_off,
+                                            const float* __restrict__ xn_f32,
+                                            uint32_t* __restrict__ xn_u32_out,
+                                            float* __restrict__ xn_sc_out,
+                                            uint32_t* __restrict__ xn_su_out,
+                                            float* __restrict__ rl_out,
+                                            float* __restrict__ sg_out,
+                                            float* __restrict__ sh_h_out,
+                                            uint32_t* __restrict__ moe_slot_bar,
+                                            float router_scale, float sh_g_scale, float sh_u_scale,
+                                            float sh_clamp, int n_expert) {
+    const int blk = int(blockIdx.x);
+    const int n_b16 = n_expert >> 4;
+    const int tid = int(threadIdx.x);
+
+    // Piggyback the 1-row sh_gate dot product onto CTA 0 (~0.3 us, 256 threads x 8 FMA) so total grid is
+    // strictly 32 CTAs (16 Router + 16 Shared_GU = 1.00 full wave on 32-MP MTT S80, zero 2nd-wave tail!).
+    if (blk == 0) {
+        float acc = 0.0f;
+        const float4* x4 = reinterpret_cast<const float4*>(xn_f32);
+        if constexpr (SHGATE_BF16) {
+            const uint4 p = reinterpret_cast<const uint4*>(w_shgate)[tid];
+            const float4 xa = x4[tid * 2];
+            const float4 xb = x4[tid * 2 + 1];
+            acc = fmaf(__uint_as_float((p.x & 0xffffu) << 16), xa.x, acc);
+            acc = fmaf(__uint_as_float(p.x & 0xffff0000u),     xa.y, acc);
+            acc = fmaf(__uint_as_float((p.y & 0xffffu) << 16), xa.z, acc);
+            acc = fmaf(__uint_as_float(p.y & 0xffff0000u),     xa.w, acc);
+            acc = fmaf(__uint_as_float((p.z & 0xffffu) << 16), xb.x, acc);
+            acc = fmaf(__uint_as_float(p.z & 0xffff0000u),     xb.y, acc);
+            acc = fmaf(__uint_as_float((p.w & 0xffffu) << 16), xb.z, acc);
+            acc = fmaf(__uint_as_float(p.w & 0xffff0000u),     xb.w, acc);
+        } else {
+            const float4* w4 = reinterpret_cast<const float4*>(w_shgate);
+            const float4 w0 = w4[tid], w1 = w4[256 + tid];
+            const float4 a0 = x4[tid], a1 = x4[256 + tid];
+            acc = fmaf(w0.x, a0.x, acc); acc = fmaf(w0.y, a0.y, acc);
+            acc = fmaf(w0.z, a0.z, acc); acc = fmaf(w0.w, a0.w, acc);
+            acc = fmaf(w1.x, a1.x, acc); acc = fmaf(w1.y, a1.y, acc);
+            acc = fmaf(w1.z, a1.z, acc); acc = fmaf(w1.w, a1.w, acc);
+        }
+        __shared__ float sf[8];
+        const float tot = imma_block_sum_f_256_shfl(acc, sf);
+        if (tid == 0) sg_out[0] = tot;
+        __syncthreads();
+    }
+
+    __shared__ uint32_t sx[512];
+    float x_scale;
+    uint32_t x_sum;
+    inline_quant_fp32_2048_to_sx(xn_f32, sx, x_scale, x_sum);
+
+    if (blk < n_b16) {
+        if (blk == 0 && xn_u32_out) {
+            xn_u32_out[tid] = sx[tid];
+            xn_u32_out[256 + tid] = sx[256 + tid];
+            if (tid == 0) {
+                xn_sc_out[0] = x_scale;
+                xn_su_out[0] = x_sum;
+            }
+        }
+        // Wave K (Road 2B): Zero 8x16 cache-line-aligned slot barrier for upcoming 32-CTA Micro-Mega MoE
+        // (guarantees 100% Graph replay idempotency at zero extra kernel launch cost!).
+        if (blk == 0 && moe_slot_bar && tid < 8) {
+            moe_slot_bar[tid * 16] = 0u;
+        }
+        const int b64 = blk >> 2;
+        const int sub = blk & 3;
+        const int lane64 = tid & 63;
+        const int k_sub = tid >> 6;
+        const int k4 = tid & 3;
+        const uint4* wp = w64 + (size_t(b64) * 32u * 4u + size_t(sub)) * 64u + size_t(lane64);
+        unsigned int acc = 0u;
+        for (int kt = k_sub; kt < 32; kt += 4) {
+            const uint4 wv = wp[size_t(kt) * 256u];
+            const uint32_t* xp = sx + kt * 16 + k4;
+            acc = __dp4a(wv.x, xp[0],  acc);
+            acc = __dp4a(wv.y, xp[4],  acc);
+            acc = __dp4a(wv.z, xp[8],  acc);
+            acc = __dp4a(wv.w, xp[12], acc);
+        }
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+        __shared__ unsigned int sr[64];
+        if (k4 == 0) sr[k_sub * 16 + (lane64 >> 2)] = acc;
+        __syncthreads();
+        if (tid < 16) {
+            const int mr = blk * 16 + tid;
+            if (mr < n_expert) {
+                const uint32_t dot_u = sr[tid] + sr[16 + tid] + sr[32 + tid] + sr[48 + tid];
+                const int32_t d = static_cast<int32_t>(dot_u - ((w_sums[mr] + x_sum) << 7) + 2048u * 16384u);
+                rl_out[mr] = float(d) * (w_scales[mr] * router_scale * x_scale);
+            }
+        }
+        return;
+    }
+
+    // Shared Expert Gate + Up + SwiGLU (16 CTAs x 32 rows/CTA = 512 rows, Contig64 U4 SK2)
+    if (blk >= n_b16) {
+        const int b32 = blk - n_b16; // 0..15
+        if (b32 >= 16) return;
+    const int half = tid >> 7;         // 0..1 (Split-K=2: 8 tiles each)
+    const int lt = tid & 127;
+    const int k4 = lt & 3;
+    const int b64 = b32 >> 1;
+    const int lane_off = (b32 & 1) * 128 + lt;
+
+    const uint4* wg_u4 = reinterpret_cast<const uint4*>(sh_gate_base);
+    const float* wg_sc = reinterpret_cast<const float*>(sh_gate_base + sh_g_sc_off);
+    const uint32_t* wg_sum = reinterpret_cast<const uint32_t*>(sh_gate_base + sh_g_su_off);
+    const uint4* wu_u4 = reinterpret_cast<const uint4*>(sh_up_base);
+    const float* wu_sc = reinterpret_cast<const float*>(sh_up_base + sh_u_sc_off);
+    const uint32_t* wu_sum = reinterpret_cast<const uint32_t*>(sh_up_base + sh_u_su_off);
+
+    const int kt_beg = half * 8;
+    const int kt_end = kt_beg + 8;
+    const size_t w_base = size_t(b64) * 16u * 256u + size_t(lane_off);
+
+    unsigned int ag = 0u, au = 0u;
+    for (int kt = kt_beg; kt < kt_end; ++kt) {
+        const size_t o = w_base + size_t(kt) * 256u;
+        const uint4 g = wg_u4[o];
+        const uint4 u = wu_u4[o];
+        const uint32_t* xp = sx + kt * 32 + k4;
+        const uint32_t x0 = xp[0], x1 = xp[4], x2 = xp[8], x3 = xp[12];
+        const uint32_t x4 = xp[16], x5 = xp[20], x6 = xp[24], x7 = xp[28];
+        ag = __dp4a(g.x & 0x0F0F0F0Fu, x0, ag); ag = __dp4a((g.x >> 4) & 0x0F0F0F0Fu, x1, ag);
+        ag = __dp4a(g.y & 0x0F0F0F0Fu, x2, ag); ag = __dp4a((g.y >> 4) & 0x0F0F0F0Fu, x3, ag);
+        ag = __dp4a(g.z & 0x0F0F0F0Fu, x4, ag); ag = __dp4a((g.z >> 4) & 0x0F0F0F0Fu, x5, ag);
+        ag = __dp4a(g.w & 0x0F0F0F0Fu, x6, ag); ag = __dp4a((g.w >> 4) & 0x0F0F0F0Fu, x7, ag);
+        au = __dp4a(u.x & 0x0F0F0F0Fu, x0, au); au = __dp4a((u.x >> 4) & 0x0F0F0F0Fu, x1, au);
+        au = __dp4a(u.y & 0x0F0F0F0Fu, x2, au); au = __dp4a((u.y >> 4) & 0x0F0F0F0Fu, x3, au);
+        au = __dp4a(u.z & 0x0F0F0F0Fu, x4, au); au = __dp4a((u.z >> 4) & 0x0F0F0F0Fu, x5, au);
+        au = __dp4a(u.w & 0x0F0F0F0Fu, x6, au); au = __dp4a((u.w >> 4) & 0x0F0F0F0Fu, x7, au);
+    }
+
+    ag += __shfl_xor_sync(0xffffffffu, ag, 1); ag += __shfl_xor_sync(0xffffffffu, ag, 2);
+    au += __shfl_xor_sync(0xffffffffu, au, 1); au += __shfl_xor_sync(0xffffffffu, au, 2);
+    __shared__ unsigned int sp_g[32];
+    __shared__ unsigned int sp_u[32];
+    if (half == 1 && k4 == 0) {
+        sp_g[lt >> 2] = ag;
+        sp_u[lt >> 2] = au;
+    }
+    __syncthreads();
+    if (half == 0 && k4 == 0) {
+        const int col = lt >> 2;
+        const int row = b32 * 32 + col;
+        const uint32_t dg = ag + sp_g[col];
+        const uint32_t du = au + sp_u[col];
+        const int32_t sg_i = int32_t(dg - (wg_sum[row] << 7) - (x_sum << 3) + (2048u << 10));
+        const int32_t su_i = int32_t(du - (wu_sum[row] << 7) - (x_sum << 3) + (2048u << 10));
+        float gv = float(sg_i) * (wg_sc[row] * sh_g_scale * x_scale);
+        float uv = float(su_i) * (wu_sc[row] * sh_u_scale * x_scale);
+        if (sh_clamp > 0.0f) {
+            gv = fminf(gv, sh_clamp);
+            uv = fminf(fmaxf(uv, -sh_clamp), sh_clamp);
+        }
+        sh_h_out[row] = (gv / (1.0f + __expf(-gv))) * uv;
+    }
     }
 }
 
@@ -3764,6 +3970,63 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
     return true;
 }
 
+bool imma_u8_router_shgate_shgu_r1(const ImmaU8Meta& w_router, const void* w_shgate, bool shgate_bf16,
+                                   const ImmaRouterSharedGuDesc& sh_gu,
+                                   const float* xn, float* rl_out, float* sg_out,
+                                   void* x_scratch, size_t x_scratch_bytes,
+                                   void* stream, float router_scale, ImmaCompactX* out_cx) {
+    if (!w_router.base || !w_shgate || !xn || !rl_out || !sg_out || !x_scratch || !stream) return false;
+    if (!sh_gu.sh_gate_base || !sh_gu.sh_up_base || !sh_gu.sh_h_buf) return false;
+    if (w_router.n_in != 2048 || (w_router.n_out & 63) != 0 || w_router.n_out < 64) return false;
+    if (((reinterpret_cast<uintptr_t>(w_shgate) | reinterpret_cast<uintptr_t>(xn) |
+          reinterpret_cast<uintptr_t>(sh_gu.sh_h_buf)) & 15u) != 0u) {
+        return false;
+    }
+
+    const size_t codes_b = imma_align16(2048u);
+    const size_t sc_b = imma_align16(sizeof(float));
+    const size_t su_b = imma_align16(sizeof(uint32_t));
+    if (codes_b + sc_b + su_b > x_scratch_bytes) return false;
+
+    const auto* wb = static_cast<const uint8_t*>(w_router.base);
+    const auto* w64 = reinterpret_cast<const uint4*>(wb);
+    const auto* w_scales = reinterpret_cast<const float*>(wb + w_router.scales_off);
+    const auto* w_sums = reinterpret_cast<const uint32_t*>(wb + w_router.wsums_off);
+    auto* sb = static_cast<uint8_t*>(x_scratch);
+    auto* xu = reinterpret_cast<uint32_t*>(sb);
+    auto* xsc = reinterpret_cast<float*>(sb + codes_b);
+    auto* xsu = reinterpret_cast<uint32_t*>(sb + codes_b + sc_b);
+    auto s = static_cast<cudaStream_t>(stream);
+
+    // 16 SK4 Router (with sh_gate piggybacked on CTA 0) + 16 U4 SK2 Shared_Gate+Up+SwiGLU
+    // = 32 CTAs (exact 1.00 full wave on 32-MP MTT S80, zero 2nd-wave tail!).
+    const unsigned n_b16 = unsigned(w_router.n_out >> 4);
+    const unsigned grid_x = n_b16 + 16u;
+    if (shgate_bf16) {
+        imma_u8_router_shgate_shgu_inline_r1_kernel<true><<<grid_x, 256, 0, s>>>(
+            w64, w_scales, w_sums, w_shgate,
+            static_cast<const uint8_t*>(sh_gu.sh_gate_base), sh_gu.sh_g_scales_off, sh_gu.sh_g_wsums_off,
+            static_cast<const uint8_t*>(sh_gu.sh_up_base), sh_gu.sh_u_scales_off, sh_gu.sh_u_wsums_off,
+            xn, xu, xsc, xsu, rl_out, sg_out, sh_gu.sh_h_buf, sh_gu.moe_slot_bar,
+            router_scale, sh_gu.gate_scale, sh_gu.up_scale, sh_gu.clamp_limit, w_router.n_out);
+    } else {
+        imma_u8_router_shgate_shgu_inline_r1_kernel<false><<<grid_x, 256, 0, s>>>(
+            w64, w_scales, w_sums, w_shgate,
+            static_cast<const uint8_t*>(sh_gu.sh_gate_base), sh_gu.sh_g_scales_off, sh_gu.sh_g_wsums_off,
+            static_cast<const uint8_t*>(sh_gu.sh_up_base), sh_gu.sh_u_scales_off, sh_gu.sh_u_wsums_off,
+            xn, xu, xsc, xsu, rl_out, sg_out, sh_gu.sh_h_buf, sh_gu.moe_slot_bar,
+            router_scale, sh_gu.gate_scale, sh_gu.up_scale, sh_gu.clamp_limit, w_router.n_out);
+    }
+    if (out_cx) {
+        out_cx->x_u32 = xu;
+        out_cx->x_scales = xsc;
+        out_cx->x_sums = xsu;
+        out_cx->n_in = 2048;
+        out_cx->rows = 1;
+    }
+    return true;
+}
+
 bool imma_gr_down_silu_split_compact(const ImmaGrMatDesc& w_down, const float* gr_xn,
                                      float* gr_lo, float* out_inj,
                                      int hc_lr, int hc, bool fused_inj, int rows,
@@ -3952,6 +4215,9 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
     const auto* wdb = static_cast<const uint8_t*>(w_down.base);
     const auto* wd_u4 = reinterpret_cast<const uint4*>(wdb);
     const auto* wd_sc = reinterpret_cast<const float*>(wdb + w_down.scales_off);
+    const auto* wd_sm = (w_down.is_u4 && w_down.smooth_off != 0u)
+                            ? reinterpret_cast<const uint16_t*>(wdb + w_down.smooth_off)
+                            : nullptr;
 
     const auto* wub = static_cast<const uint8_t*>(w_up.base);
     const auto* wu_u4 = reinterpret_cast<const uint4*>(wub);
@@ -3968,12 +4234,12 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
         if (w_down.is_u4) {
             imma_gr_fused_moe_combine_norm_down_10x4x512_kernel<true><<<pgrid, 512, 0, s>>>(
                 wd_u4, r_io, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
-                moe_combine->inject, w_norm, gr_xn, comb_buf, partials,
+                moe_combine->inject, w_norm, wd_sm, gr_xn, comb_buf, partials,
                 w_down.n_in, n_pad, moe_combine->n_used, eps);
         } else {
             imma_gr_fused_moe_combine_norm_down_10x4x512_kernel<false><<<pgrid, 512, 0, s>>>(
                 wd_u4, r_io, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
-                moe_combine->inject, w_norm, gr_xn, comb_buf, partials,
+                moe_combine->inject, w_norm, nullptr, gr_xn, comb_buf, partials,
                 w_down.n_in, n_pad, moe_combine->n_used, eps);
         }
         upd_ao = comb_buf;
@@ -3984,10 +4250,10 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
         if (write_prev) {
             if (w_down.is_u4) {
                 imma_gr_fused_norm_down_20x4x256_kernel<true, true><<<pgrid, 256, 0, s>>>(
-                    wd_u4, r_io, block_out, prev_inj, w_norm, gr_xn, partials, w_down.n_in, n_pad, eps);
+                    wd_u4, r_io, block_out, prev_inj, w_norm, wd_sm, gr_xn, partials, w_down.n_in, n_pad, eps);
             } else {
                 imma_gr_fused_norm_down_20x4x256_kernel<false, true><<<pgrid, 256, 0, s>>>(
-                    wd_u4, r_io, block_out, prev_inj, w_norm, gr_xn, partials, w_down.n_in, n_pad, eps);
+                    wd_u4, r_io, block_out, prev_inj, w_norm, nullptr, gr_xn, partials, w_down.n_in, n_pad, eps);
             }
             upd_ao = block_out;
             upd_inj = prev_inj;
@@ -3995,10 +4261,10 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
         } else {
             if (w_down.is_u4) {
                 imma_gr_fused_norm_down_20x4x256_kernel<true, false><<<pgrid, 256, 0, s>>>(
-                    wd_u4, r_io, nullptr, nullptr, w_norm, gr_xn, partials, w_down.n_in, n_pad, eps);
+                    wd_u4, r_io, nullptr, nullptr, w_norm, wd_sm, gr_xn, partials, w_down.n_in, n_pad, eps);
             } else {
                 imma_gr_fused_norm_down_20x4x256_kernel<false, false><<<pgrid, 256, 0, s>>>(
-                    wd_u4, r_io, nullptr, nullptr, w_norm, gr_xn, partials, w_down.n_in, n_pad, eps);
+                    wd_u4, r_io, nullptr, nullptr, w_norm, nullptr, gr_xn, partials, w_down.n_in, n_pad, eps);
             }
         }
     }

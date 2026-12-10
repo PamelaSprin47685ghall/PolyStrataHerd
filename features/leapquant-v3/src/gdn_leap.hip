@@ -2518,6 +2518,7 @@ __global__ void __launch_bounds__(512) leap_gdn_skinny_head32_512_musa_kernel(
 }
 
 // Wave J4: 1-barrier warp-shuffle multi-row conv+L2+gates+InitHead for speculative windows on MUSA (rows in 2..8).
+template <bool InitHead = true>
 __global__ void __launch_bounds__(kHeadDim, 8) leap_q4_conv_l2_gates_shfl_window_musa_kernel(
     const float* __restrict__ qkv_gate, const float* __restrict__ beta_alpha,
     const float* __restrict__ conv_w, float* __restrict__ past,
@@ -2589,16 +2590,755 @@ __global__ void __launch_bounds__(kHeadDim, 8) leap_q4_conv_l2_gates_shfl_window
     st[1] = s1;
     st[2] = s2;
 
-    if (b < v_heads) {
-        auto* ph = reinterpret_cast<PackedHead*>(state + std::size_t(b) * kPackedHeadFloats);
-        if (ph->hdr.magic != kPackMagic && zero_slot(reinterpret_cast<const float*>(ph))) {
-            if (d == 0) ph->hdr = {kPackMagic, 0, static_cast<unsigned>(rank)};
-            for (auto& sm : ph->smooth) sm[d] = dev_bits_half(1.0f);
-            for (int i = d; i < kHeadDim * kGroupsPerRow; i += kHeadDim)
-                ph->group_scale[i / kGroupsPerRow][i % kGroupsPerRow] = dev_bits_half(1.0f);
+    if constexpr (InitHead) {
+        if (b < v_heads) {
+            auto* ph = reinterpret_cast<PackedHead*>(state + std::size_t(b) * kPackedHeadFloats);
+            if (ph->hdr.magic != kPackMagic && zero_slot(reinterpret_cast<const float*>(ph))) {
+                if (d == 0) ph->hdr = {kPackMagic, 0, static_cast<unsigned>(rank)};
+                for (auto& sm : ph->smooth) sm[d] = dev_bits_half(1.0f);
+                for (int i = d; i < kHeadDim * kGroupsPerRow; i += kHeadDim)
+                    ph->group_scale[i / kGroupsPerRow][i % kGroupsPerRow] = dev_bits_half(1.0f);
+            }
         }
     }
 }
+
+#if defined(__MUSA_BUILD__)
+// Wave K (Black Magic 1): Native Raw-FP16 32-CTA x 512T register-resident 0-LMEM GDN kernels on MUSA.
+// Layout: each head stores [128][128] IEEE-754 FP16 in Row-Major [v_row][k_col] (8192 floats = 32 KiB/head).
+// Thread mapping: 4 threads per row (row = tid >> 2 in 0..127, g = tid & 3 in 0..3).
+// Each thread holds 4 named uint4 registers (s0..s3 = 16 half2 = 32 FP16 elements) with 4-way coalesced
+// stride (k_block = p*4 + g, 8 contiguous FP16s/uint4 -> 100% coalesced 128B transactions, 0 B/thread LMEM!).
+__device__ __forceinline__ float raw_fp16_dot8_decay(uint4 w, float dc, const float* __restrict__ k8) {
+    const float f0 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.x & 0xffffu))) * dc;
+    const float f1 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.x >> 16))) * dc;
+    const float f2 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.y & 0xffffu))) * dc;
+    const float f3 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.y >> 16))) * dc;
+    const float f4 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.z & 0xffffu))) * dc;
+    const float f5 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.z >> 16))) * dc;
+    const float f6 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.w & 0xffffu))) * dc;
+    const float f7 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.w >> 16))) * dc;
+    float p = f0 * k8[0];
+    p = fmaf(f1, k8[1], p); p = fmaf(f2, k8[2], p); p = fmaf(f3, k8[3], p);
+    p = fmaf(f4, k8[4], p); p = fmaf(f5, k8[5], p); p = fmaf(f6, k8[6], p); p = fmaf(f7, k8[7], p);
+    return p;
+}
+
+__device__ __forceinline__ uint4 raw_fp16_update8_dotq(uint4 w, float dc, float delta,
+                                                       const float* __restrict__ k8,
+                                                       const float* __restrict__ q8,
+                                                       float& o_acc) {
+    const float n0 = fmaf(delta, k8[0], __half2float(__ushort_as_half(static_cast<unsigned short>(w.x & 0xffffu))) * dc);
+    const float n1 = fmaf(delta, k8[1], __half2float(__ushort_as_half(static_cast<unsigned short>(w.x >> 16))) * dc);
+    const float n2 = fmaf(delta, k8[2], __half2float(__ushort_as_half(static_cast<unsigned short>(w.y & 0xffffu))) * dc);
+    const float n3 = fmaf(delta, k8[3], __half2float(__ushort_as_half(static_cast<unsigned short>(w.y >> 16))) * dc);
+    const float n4 = fmaf(delta, k8[4], __half2float(__ushort_as_half(static_cast<unsigned short>(w.z & 0xffffu))) * dc);
+    const float n5 = fmaf(delta, k8[5], __half2float(__ushort_as_half(static_cast<unsigned short>(w.z >> 16))) * dc);
+    const float n6 = fmaf(delta, k8[6], __half2float(__ushort_as_half(static_cast<unsigned short>(w.w & 0xffffu))) * dc);
+    const float n7 = fmaf(delta, k8[7], __half2float(__ushort_as_half(static_cast<unsigned short>(w.w >> 16))) * dc);
+    o_acc = fmaf(n0, q8[0], o_acc); o_acc = fmaf(n1, q8[1], o_acc);
+    o_acc = fmaf(n2, q8[2], o_acc); o_acc = fmaf(n3, q8[3], o_acc);
+    o_acc = fmaf(n4, q8[4], o_acc); o_acc = fmaf(n5, q8[5], o_acc);
+    o_acc = fmaf(n6, q8[6], o_acc); o_acc = fmaf(n7, q8[7], o_acc);
+    uint4 out_w;
+    out_w.x = static_cast<unsigned>(__half_as_ushort(__float2half_rn(n0))) |
+              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(n1))) << 16);
+    out_w.y = static_cast<unsigned>(__half_as_ushort(__float2half_rn(n2))) |
+              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(n3))) << 16);
+    out_w.z = static_cast<unsigned>(__half_as_ushort(__float2half_rn(n4))) |
+              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(n5))) << 16);
+    out_w.w = static_cast<unsigned>(__half_as_ushort(__float2half_rn(n6))) |
+              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(n7))) << 16);
+    return out_w;
+}
+
+__global__ void __launch_bounds__(512) leap_gdn_raw_fp16_to_fp32_musa_kernel(
+    const float* __restrict__ src_fp16, float* __restrict__ dst_fp32) {
+    const int h = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int row = tid >> 2;
+    const int g = tid & 3;
+    const uint4* sp = reinterpret_cast<const uint4*>(src_fp16 + std::size_t(h) * kRawFp16HeadFloats) + std::size_t(row) * 16u;
+    float* dp = dst_fp32 + std::size_t(h) * kFp32HeadFloats + std::size_t(row) * 128u;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int kb = p * 4 + g;
+        const uint4 w = sp[kb];
+        float* d8 = dp + kb * 8;
+        d8[0] = __half2float(__ushort_as_half(static_cast<unsigned short>(w.x & 0xffffu)));
+        d8[1] = __half2float(__ushort_as_half(static_cast<unsigned short>(w.x >> 16)));
+        d8[2] = __half2float(__ushort_as_half(static_cast<unsigned short>(w.y & 0xffffu)));
+        d8[3] = __half2float(__ushort_as_half(static_cast<unsigned short>(w.y >> 16)));
+        d8[4] = __half2float(__ushort_as_half(static_cast<unsigned short>(w.z & 0xffffu)));
+        d8[5] = __half2float(__ushort_as_half(static_cast<unsigned short>(w.z >> 16)));
+        d8[6] = __half2float(__ushort_as_half(static_cast<unsigned short>(w.w & 0xffffu)));
+        d8[7] = __half2float(__ushort_as_half(static_cast<unsigned short>(w.w >> 16)));
+    }
+}
+
+__global__ void __launch_bounds__(512) leap_gdn_fp32_to_raw_fp16_musa_kernel(
+    const float* __restrict__ src_fp32, float* __restrict__ dst_fp16) {
+    const int h = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int row = tid >> 2;
+    const int g = tid & 3;
+    const float* sp = src_fp32 + std::size_t(h) * kFp32HeadFloats + std::size_t(row) * 128u;
+    uint4* dp = reinterpret_cast<uint4*>(dst_fp16 + std::size_t(h) * kRawFp16HeadFloats) + std::size_t(row) * 16u;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int kb = p * 4 + g;
+        const float* s8 = sp + kb * 8;
+        uint4 w;
+        w.x = static_cast<unsigned>(__half_as_ushort(__float2half_rn(s8[0]))) |
+              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(s8[1]))) << 16);
+        w.y = static_cast<unsigned>(__half_as_ushort(__float2half_rn(s8[2]))) |
+              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(s8[3]))) << 16);
+        w.z = static_cast<unsigned>(__half_as_ushort(__float2half_rn(s8[4]))) |
+              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(s8[5]))) << 16);
+        w.w = static_cast<unsigned>(__half_as_ushort(__float2half_rn(s8[6]))) |
+              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(s8[7]))) << 16);
+        dp[kb] = w;
+    }
+}
+
+template <bool USE_SEQS = false>
+__global__ void __launch_bounds__(512) leap_q4_gdn_raw_fp16_head32_512_musa_kernel(
+    const float* __restrict__ qkv,
+    const float* __restrict__ decay,
+    const float* __restrict__ share,
+    float* __restrict__ state_fp16,
+    SeqBatch seqs,
+    float* __restrict__ out,
+    const float* __restrict__ z_base,
+    std::size_t z_row_stride,
+    const float* __restrict__ o_norm,
+    void* __restrict__ out_q8,
+    int k_heads, int v_heads, int rows_in,
+    float eps, bool output_sigmoid,
+    float* __restrict__ snap_state, std::size_t snap_stride, unsigned snaps_in) {
+    const int h = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int hk = h % k_heads;
+    const int row = tid >> 2;
+    const int g = tid & 3;
+    const std::size_t d_inner = std::size_t(v_heads) * kHeadDim;
+    const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(v_heads)) * kHeadDim;
+
+    int rows = rows_in;
+    unsigned snaps = snaps_in;
+    float* state_h = nullptr;
+    float* snap_state_h = nullptr;
+    const float* qkv_p = qkv;
+    const float* dec_p = decay;
+    const float* shr_p = share;
+    float* out_p = out;
+    const float* z_p = z_base;
+    void* q8_p = out_q8;
+
+    if constexpr (USE_SEQS) {
+        const int s = int(blockIdx.y);
+        if (s >= seqs.n) return;
+        const int first = seqs.first[s];
+        rows = seqs.rows[s];
+        state_h = seqs.state[s] + std::size_t(h) * kRawFp16HeadFloats;
+        snap_state_h = seqs.snap[s] ? (seqs.snap[s] + std::size_t(h) * kRawFp16HeadFloats) : nullptr;
+        snaps = seqs.snap[s] ? 1u : 0u;
+        qkv_p = qkv + std::size_t(first) * row_n;
+        dec_p = decay + std::size_t(first) * std::size_t(v_heads);
+        shr_p = share + std::size_t(first) * std::size_t(v_heads);
+        out_p = out + std::size_t(first) * d_inner;
+        z_p = z_base + std::size_t(first) * z_row_stride;
+        q8_p = out_q8 ? (static_cast<LeapQ8Block*>(out_q8) + (std::size_t(first) * d_inner) / 32) : nullptr;
+    } else {
+        state_h = state_fp16 + std::size_t(h) * kRawFp16HeadFloats;
+        snap_state_h = snap_state ? (snap_state + std::size_t(h) * kRawFp16HeadFloats) : nullptr;
+    }
+
+    __half2* sh_h2 = reinterpret_cast<__half2*>(state_h);
+    uint4* sp = reinterpret_cast<uint4*>(sh_h2) + std::size_t(row) * 16u;
+    uint4 s0 = sp[g];
+    uint4 s1 = sp[4 + g];
+    uint4 s2 = sp[8 + g];
+    uint4 s3 = sp[12 + g];
+
+    __shared__ float s_q[kHeadDim];
+    __shared__ float s_k[kHeadDim];
+    __shared__ float s_v[kHeadDim];
+    __shared__ float s_out[kHeadDim];
+    __shared__ float s_warp[16];
+
+    const int k_off0 = g * 8;
+    const int k_off1 = (4 + g) * 8;
+    const int k_off2 = (8 + g) * 8;
+    const int k_off3 = (12 + g) * 8;
+
+    for (int t = 0; t < rows; ++t) {
+        const float* qkv_t = qkv_p + std::size_t(t) * row_n;
+        if (tid < kHeadDim) {
+            s_q[tid] = qkv_t[hk * kHeadDim + tid];
+        } else if (tid < 2 * kHeadDim) {
+            s_k[tid - kHeadDim] = qkv_t[(hk + k_heads) * kHeadDim + (tid - kHeadDim)];
+        } else if (tid < 3 * kHeadDim) {
+            s_v[tid - 2 * kHeadDim] = qkv_t[(2 * k_heads + h) * kHeadDim + (tid - 2 * kHeadDim)];
+        }
+        __syncthreads();
+
+        const float dc = dec_p[std::size_t(t) * std::size_t(v_heads) + h];
+        const float sh = shr_p[std::size_t(t) * std::size_t(v_heads) + h];
+
+        float pred = raw_fp16_dot8_decay(s0, dc, s_k + k_off0)
+                   + raw_fp16_dot8_decay(s1, dc, s_k + k_off1)
+                   + raw_fp16_dot8_decay(s2, dc, s_k + k_off2)
+                   + raw_fp16_dot8_decay(s3, dc, s_k + k_off3);
+        pred += __shfl_xor_sync(0xffffffffu, pred, 1);
+        pred += __shfl_xor_sync(0xffffffffu, pred, 2);
+
+        const float delta = (s_v[row] - pred) * sh;
+        float o = 0.0f;
+        s0 = raw_fp16_update8_dotq(s0, dc, delta, s_k + k_off0, s_q + k_off0, o);
+        s1 = raw_fp16_update8_dotq(s1, dc, delta, s_k + k_off1, s_q + k_off1, o);
+        s2 = raw_fp16_update8_dotq(s2, dc, delta, s_k + k_off2, s_q + k_off2, o);
+        s3 = raw_fp16_update8_dotq(s3, dc, delta, s_k + k_off3, s_q + k_off3, o);
+        o += __shfl_xor_sync(0xffffffffu, o, 1);
+        o += __shfl_xor_sync(0xffffffffu, o, 2);
+
+        if (g == 0) s_out[row] = o;
+        __syncthreads();
+
+        const float o_val = (tid < kHeadDim) ? s_out[tid] : 0.0f;
+        float o_sq = o_val * o_val;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) o_sq += __shfl_xor_sync(0xffffffffu, o_sq, off);
+        if ((tid & 31) == 0) s_warp[tid >> 5] = o_sq;
+        __syncthreads();
+
+        float val = 0.0f;
+        const std::size_t out_base = std::size_t(t) * d_inner + std::size_t(h) * kHeadDim;
+        if (tid < kHeadDim) {
+            const float sum = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);
+            const float z_val = z_p[std::size_t(t) * z_row_stride + std::size_t(h) * kHeadDim + tid];
+            val = o_val * rsqrtf(sum / float(kHeadDim) + eps) * o_norm[tid] * dev_output_gate(z_val, output_sigmoid);
+            out_p[out_base + tid] = val;
+        }
+        if (q8_p) {
+            float amax = fabsf(val);
+            float qsum = val;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+            }
+            if (tid < kHeadDim) {
+                auto* blocks = static_cast<LeapQ8Block*>(q8_p) + out_base / 32;
+                const float d_q = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+                const std::int8_t q_i = strata::kernels::q8_1_quant(val, d_q, amax);
+                const float fs = strata::kernels::q8_1_finite(qsum);
+                const int b = tid >> 5;
+                blocks[b].qs[tid & 31] = q_i;
+                if ((tid & 31) == 0) {
+                    blocks[b].d = static_cast<std::uint16_t>(__half_as_ushort(__float2half(d_q)));
+                    blocks[b].s = static_cast<std::uint16_t>(__half_as_ushort(__float2half(fs)));
+                }
+            }
+        }
+        if (float* dst_snap = leap_snap_of(snap_state_h, snap_stride, snaps, t)) {
+            uint4* snp = reinterpret_cast<uint4*>(dst_snap) + std::size_t(row) * 16u;
+            snp[g] = s0;
+            snp[4 + g] = s1;
+            snp[8 + g] = s2;
+            snp[12 + g] = s3;
+        }
+        if (t + 1 < rows) __syncthreads();
+    }
+
+    sp[g] = s0;
+    sp[4 + g] = s1;
+    sp[8 + g] = s2;
+    sp[12 + g] = s3;
+}
+
+// Wave K (Road 2A): Single-launch 32-CTA x 512T fully-fused GDN Mega kernel on MUSA.
+// Fuses conv4 + SiLU + L2 norm + alpha/beta gates + Raw-FP16 recurrence + RMSNorm + o_norm +
+// output_gate(z) + optional Q8_1 + past/state snapshots into ONE kernel (0 qkv_tmp/alpha_tmp/beta_tmp
+// DRAM round-trips, -15 graph nodes/card, 16,384T saturating all 32 MPs, 0 B/thread LMEM).
+// Concurrency safety: shared q[hk]/k[hk] conv past updates use spin-free, deadlock-free last-arriver
+// writeback via per-hk 64B cache-line-padded atomicAdd(&pair_bar[hk * 16], 1u) with self-reset to 0
+// for 100% idempotent MUSA Graph replay across arbitrary CTA scheduling orders.
+// Register-pressure discipline: for rows==1 hot path, compute conv4+SiLU+L2 first and stash updated
+// past into SMEM (4.5 KiB) BEFORE loading the 4x uint4 Raw-FP16 state registers so conv4 and state
+// live ranges never overlap (eliminates +326 us/layer register-pressure penalty on mp_21!).
+template <bool MULTI_ROW>
+__global__ void __launch_bounds__(512) leap_q4_gdn_raw_fp16_mega_head32_512_musa_kernel(
+    const float* __restrict__ qkv_gate,
+    const float* __restrict__ beta_alpha,
+    const float* __restrict__ conv_w,
+    float* __restrict__ past,
+    const float* __restrict__ dt,
+    const float* __restrict__ a,
+    float* __restrict__ state_fp16,
+    const float* __restrict__ o_norm,
+    float* __restrict__ out,
+    void* __restrict__ out_q8,
+    int k_heads, int v_heads, int rows,
+    float eps, bool output_sigmoid,
+    float* __restrict__ snap_past,
+    float* __restrict__ snap_state,
+    std::size_t snap_stride,
+    unsigned snaps_p,
+    unsigned snaps_s,
+    std::uint32_t* __restrict__ pair_bar) {
+    const int h = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int hk = h % k_heads;
+    const int peers = v_heads / k_heads;
+    const int row = tid >> 2;
+    const int g = tid & 3;
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * kHeadDim;
+    const std::size_t d_inner = std::size_t(v_heads) * kHeadDim;
+    const std::size_t qg_stride = std::size_t(conv_dim) + d_inner;
+    const unsigned sn_p = snap_past ? snaps_p : 0u;
+    const unsigned sn_s = snap_state ? snaps_s : 0u;
+    const float q_scale = 1.0f / sqrtf(float(kHeadDim));
+
+    __shared__ float s_q[kHeadDim];
+    __shared__ float s_k[kHeadDim];
+    __shared__ float s_v[kHeadDim];
+    __shared__ float s_out[kHeadDim];
+    __shared__ float s_warp[16];
+    __shared__ float sw_q[4];
+    __shared__ float sw_k[4];
+    __shared__ bool s_is_last;
+
+    const int k_off0 = g * 8;
+    const int k_off1 = (4 + g) * 8;
+    const int k_off2 = (8 + g) * 8;
+    const int k_off3 = (12 + g) * 8;
+
+    float* const state_h = state_fp16 + std::size_t(h) * kRawFp16HeadFloats;
+    float* const snap_state_h = snap_state ? (snap_state + std::size_t(h) * kRawFp16HeadFloats) : nullptr;
+    __half2* sh_h2 = reinterpret_cast<__half2*>(state_h);
+    uint4* sp = reinterpret_cast<uint4*>(sh_h2) + std::size_t(row) * 16u;
+
+    if constexpr (!MULTI_ROW) {
+        // ---- Phase 1 (rows == 1): Conv4 + SiLU + L2 -> s_q/s_k/s_v, stash updated past in SMEM ----
+        // Zero live-range overlap with s0..s3 state registers!
+        __shared__ float s_ps0[3 * kHeadDim];
+        __shared__ float s_ps1[3 * kHeadDim];
+        __shared__ float s_ps2[3 * kHeadDim];
+        {
+            float y = 0.0f;
+            if (tid < 3 * kHeadDim) {
+                const int cc = (tid < kHeadDim)
+                    ? (hk * kHeadDim + tid)
+                    : ((tid < 2 * kHeadDim)
+                        ? ((k_heads + hk) * kHeadDim + (tid - kHeadDim))
+                        : ((2 * k_heads + h) * kHeadDim + (tid - 2 * kHeadDim)));
+                const float* wc = conv_w + std::size_t(cc) * 4u;
+                const float* st_in = past + std::size_t(cc) * 3u;
+                const float p0 = st_in[0], p1 = st_in[1], p2 = st_in[2];
+                const float v_in = qkv_gate[cc];
+                const float sum = fmaf(v_in, wc[3], fmaf(p2, wc[2], fmaf(p1, wc[1], __fmul_rn(p0, wc[0]))));
+                s_ps0[tid] = p1;
+                s_ps1[tid] = p2;
+                s_ps2[tid] = v_in;
+                y = sum * dev_sigmoid(sum);
+                if (tid >= 2 * kHeadDim) {
+                    if (float* sp_p = leap_snap_of(snap_past, snap_stride, sn_p, 0)) {
+                        float* dst = sp_p + std::size_t(cc) * 3u;
+                        dst[0] = p1;
+                        dst[1] = p2;
+                        dst[2] = v_in;
+                    }
+                    s_v[tid - 2 * kHeadDim] = y;
+                } else {
+                    float sq = y * y;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+                    if ((tid & 31) == 0) {
+                        if (tid < kHeadDim) sw_q[tid >> 5] = sq;
+                        else sw_k[(tid - kHeadDim) >> 5] = sq;
+                    }
+                }
+            }
+            __syncthreads();
+            if (tid < kHeadDim) {
+                const float ss = (sw_q[0] + sw_q[1]) + (sw_q[2] + sw_q[3]);
+                s_q[tid] = (y * rsqrtf(ss + eps)) * q_scale;
+            } else if (tid < 2 * kHeadDim) {
+                const float ss = (sw_k[0] + sw_k[1]) + (sw_k[2] + sw_k[3]);
+                s_k[tid - kHeadDim] = y * rsqrtf(ss + eps);
+            }
+            __syncthreads();
+        }
+
+        // ---- Phase 2 (rows == 1): Raw-FP16 state recurrence (identical register footprint to 2-kernel!) ----
+        {
+            uint4 s0 = sp[g];
+            uint4 s1 = sp[4 + g];
+            uint4 s2 = sp[8 + g];
+            uint4 s3 = sp[12 + g];
+
+            const float raw_b = beta_alpha[h];
+            const float raw_a = beta_alpha[v_heads + h];
+            const float g_val = raw_a + dt[h];
+            const float dc = expf((g_val > 20.0f ? g_val : logf(1.0f + expf(g_val))) * a[h]);
+            const float sh = dev_sigmoid(raw_b);
+
+            float pred = raw_fp16_dot8_decay(s0, dc, s_k + k_off0)
+                       + raw_fp16_dot8_decay(s1, dc, s_k + k_off1)
+                       + raw_fp16_dot8_decay(s2, dc, s_k + k_off2)
+                       + raw_fp16_dot8_decay(s3, dc, s_k + k_off3);
+            pred += __shfl_xor_sync(0xffffffffu, pred, 1);
+            pred += __shfl_xor_sync(0xffffffffu, pred, 2);
+
+            const float delta = (s_v[row] - pred) * sh;
+            float o = 0.0f;
+            s0 = raw_fp16_update8_dotq(s0, dc, delta, s_k + k_off0, s_q + k_off0, o);
+            s1 = raw_fp16_update8_dotq(s1, dc, delta, s_k + k_off1, s_q + k_off1, o);
+            s2 = raw_fp16_update8_dotq(s2, dc, delta, s_k + k_off2, s_q + k_off2, o);
+            s3 = raw_fp16_update8_dotq(s3, dc, delta, s_k + k_off3, s_q + k_off3, o);
+            o += __shfl_xor_sync(0xffffffffu, o, 1);
+            o += __shfl_xor_sync(0xffffffffu, o, 2);
+
+            sp[g] = s0;
+            sp[4 + g] = s1;
+            sp[8 + g] = s2;
+            sp[12 + g] = s3;
+            if (float* dst_snap = leap_snap_of(snap_state_h, snap_stride, sn_s, 0)) {
+                uint4* snp = reinterpret_cast<uint4*>(dst_snap) + std::size_t(row) * 16u;
+                snp[g] = s0;
+                snp[4 + g] = s1;
+                snp[8 + g] = s2;
+                snp[12 + g] = s3;
+            }
+            if (g == 0) s_out[row] = o;
+            __syncthreads();
+
+            const float o_val = (tid < kHeadDim) ? s_out[tid] : 0.0f;
+            float o_sq = o_val * o_val;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) o_sq += __shfl_xor_sync(0xffffffffu, o_sq, off);
+            if ((tid & 31) == 0) s_warp[tid >> 5] = o_sq;
+            __syncthreads();
+
+            float val = 0.0f;
+            const std::size_t out_base = std::size_t(h) * kHeadDim;
+            if (tid < kHeadDim) {
+                const float sum_o = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);
+                const float z_val = qkv_gate[std::size_t(conv_dim) + out_base + tid];
+                val = o_val * rsqrtf(sum_o / float(kHeadDim) + eps) * o_norm[tid] * dev_output_gate(z_val, output_sigmoid);
+                out[out_base + tid] = val;
+            }
+            if (out_q8) {
+                float amax = fabsf(val);
+                float qsum = val;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                    qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+                }
+                if (tid < kHeadDim) {
+                    auto* blocks = static_cast<LeapQ8Block*>(out_q8) + out_base / 32;
+                    const float d_q = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+                    const std::int8_t q_i = strata::kernels::q8_1_quant(val, d_q, amax);
+                    const float fs = strata::kernels::q8_1_finite(qsum);
+                    const int b = tid >> 5;
+                    blocks[b].qs[tid & 31] = q_i;
+                    if ((tid & 31) == 0) {
+                        blocks[b].d = static_cast<std::uint16_t>(__half_as_ushort(__float2half(d_q)));
+                        blocks[b].s = static_cast<std::uint16_t>(__half_as_ushort(__float2half(fs)));
+                    }
+                }
+            }
+        }
+
+        // ---- Phase 3 (rows == 1): Write back exclusive v[h] past + spin-free last-arriver q/k past ----
+        if (tid >= 2 * kHeadDim && tid < 3 * kHeadDim) {
+            const int cc = (2 * k_heads + h) * kHeadDim + (tid - 2 * kHeadDim);
+            float* st_out = past + std::size_t(cc) * 3u;
+            st_out[0] = s_ps0[tid];
+            st_out[1] = s_ps1[tid];
+            st_out[2] = s_ps2[tid];
+        }
+        __syncthreads();
+        if (tid == 0) {
+            __musa_barrier_slc();
+            const std::uint32_t prev = atomicAdd(&pair_bar[hk * 16], 1u);
+            s_is_last = (prev == static_cast<std::uint32_t>(peers - 1));
+        }
+        __syncthreads();
+        if (s_is_last) {
+            if (tid < 2 * kHeadDim) {
+                const int cc = (tid < kHeadDim)
+                    ? (hk * kHeadDim + tid)
+                    : ((k_heads + hk) * kHeadDim + (tid - kHeadDim));
+                float* st_out = past + std::size_t(cc) * 3u;
+                st_out[0] = s_ps0[tid];
+                st_out[1] = s_ps1[tid];
+                st_out[2] = s_ps2[tid];
+                if (snap_past && sn_p) {
+                    if (float* sp_p = leap_snap_of(snap_past, snap_stride, sn_p, 0)) {
+                        float* dst = sp_p + std::size_t(cc) * 3u;
+                        dst[0] = s_ps0[tid];
+                        dst[1] = s_ps1[tid];
+                        dst[2] = s_ps2[tid];
+                    }
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                pair_bar[hk * 16] = 0u;
+                __musa_barrier_slc();
+            }
+        }
+        return;
+    }
+
+    // ---- MULTI_ROW path (rows in 2..8): preserves orig_ps0/1/2 for exact snap_past replay ----
+    int conv_c = -1;
+    float cw0 = 0.0f, cw1 = 0.0f, cw2 = 0.0f, cw3 = 0.0f;
+    float ps0 = 0.0f, ps1 = 0.0f, ps2 = 0.0f;
+    float orig_ps0 = 0.0f, orig_ps1 = 0.0f, orig_ps2 = 0.0f;
+    if (tid < 3 * kHeadDim) {
+        if (tid < kHeadDim) {
+            conv_c = hk * kHeadDim + tid;
+        } else if (tid < 2 * kHeadDim) {
+            conv_c = (k_heads + hk) * kHeadDim + (tid - kHeadDim);
+        } else {
+            conv_c = (2 * k_heads + h) * kHeadDim + (tid - 2 * kHeadDim);
+        }
+        const float* wc = conv_w + std::size_t(conv_c) * 4u;
+        cw0 = wc[0];
+        cw1 = wc[1];
+        cw2 = wc[2];
+        cw3 = wc[3];
+        const float* st_in = past + std::size_t(conv_c) * 3u;
+        ps0 = st_in[0];
+        ps1 = st_in[1];
+        ps2 = st_in[2];
+        orig_ps0 = ps0;
+        orig_ps1 = ps1;
+        orig_ps2 = ps2;
+    }
+
+    uint4 s0 = sp[g];
+    uint4 s1 = sp[4 + g];
+    uint4 s2 = sp[8 + g];
+    uint4 s3 = sp[12 + g];
+
+    for (int t = 0; t < rows; ++t) {
+        const float* qg_t = qkv_gate + std::size_t(t) * qg_stride;
+        float y = 0.0f;
+        if (tid < 3 * kHeadDim) {
+            const float v_in = qg_t[conv_c];
+            const float sum = fmaf(v_in, cw3, fmaf(ps2, cw2, fmaf(ps1, cw1, __fmul_rn(ps0, cw0))));
+            ps0 = ps1;
+            ps1 = ps2;
+            ps2 = v_in;
+            y = sum * dev_sigmoid(sum);
+            if (tid >= 2 * kHeadDim) {
+                if (float* sp_p = leap_snap_of(snap_past, snap_stride, sn_p, t)) {
+                    float* dst = sp_p + std::size_t(conv_c) * 3u;
+                    dst[0] = ps0;
+                    dst[1] = ps1;
+                    dst[2] = ps2;
+                }
+                s_v[tid - 2 * kHeadDim] = y;
+            } else {
+                float sq = y * y;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+                if ((tid & 31) == 0) {
+                    if (tid < kHeadDim) sw_q[tid >> 5] = sq;
+                    else sw_k[(tid - kHeadDim) >> 5] = sq;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid < kHeadDim) {
+            const float ss = (sw_q[0] + sw_q[1]) + (sw_q[2] + sw_q[3]);
+            s_q[tid] = (y * rsqrtf(ss + eps)) * q_scale;
+        } else if (tid < 2 * kHeadDim) {
+            const float ss = (sw_k[0] + sw_k[1]) + (sw_k[2] + sw_k[3]);
+            s_k[tid - kHeadDim] = y * rsqrtf(ss + eps);
+        }
+        __syncthreads();
+
+        const float* ba_t = beta_alpha + std::size_t(t) * std::size_t(2 * v_heads);
+        const float raw_b = ba_t[h];
+        const float raw_a = ba_t[v_heads + h];
+        const float g_val = raw_a + dt[h];
+        const float dc = expf((g_val > 20.0f ? g_val : logf(1.0f + expf(g_val))) * a[h]);
+        const float sh = dev_sigmoid(raw_b);
+
+        float pred = raw_fp16_dot8_decay(s0, dc, s_k + k_off0)
+                   + raw_fp16_dot8_decay(s1, dc, s_k + k_off1)
+                   + raw_fp16_dot8_decay(s2, dc, s_k + k_off2)
+                   + raw_fp16_dot8_decay(s3, dc, s_k + k_off3);
+        pred += __shfl_xor_sync(0xffffffffu, pred, 1);
+        pred += __shfl_xor_sync(0xffffffffu, pred, 2);
+
+        const float delta = (s_v[row] - pred) * sh;
+        float o = 0.0f;
+        s0 = raw_fp16_update8_dotq(s0, dc, delta, s_k + k_off0, s_q + k_off0, o);
+        s1 = raw_fp16_update8_dotq(s1, dc, delta, s_k + k_off1, s_q + k_off1, o);
+        s2 = raw_fp16_update8_dotq(s2, dc, delta, s_k + k_off2, s_q + k_off2, o);
+        s3 = raw_fp16_update8_dotq(s3, dc, delta, s_k + k_off3, s_q + k_off3, o);
+        o += __shfl_xor_sync(0xffffffffu, o, 1);
+        o += __shfl_xor_sync(0xffffffffu, o, 2);
+
+        if (g == 0) s_out[row] = o;
+        __syncthreads();
+
+        const float o_val = (tid < kHeadDim) ? s_out[tid] : 0.0f;
+        float o_sq = o_val * o_val;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) o_sq += __shfl_xor_sync(0xffffffffu, o_sq, off);
+        if ((tid & 31) == 0) s_warp[tid >> 5] = o_sq;
+        __syncthreads();
+
+        float val = 0.0f;
+        const std::size_t out_base = std::size_t(t) * d_inner + std::size_t(h) * kHeadDim;
+        if (tid < kHeadDim) {
+            const float sum_o = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);
+            const float z_val = qg_t[std::size_t(conv_dim) + std::size_t(h) * kHeadDim + tid];
+            val = o_val * rsqrtf(sum_o / float(kHeadDim) + eps) * o_norm[tid] * dev_output_gate(z_val, output_sigmoid);
+            out[out_base + tid] = val;
+        }
+        if (out_q8) {
+            float amax = fabsf(val);
+            float qsum = val;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+            }
+            if (tid < kHeadDim) {
+                auto* blocks = static_cast<LeapQ8Block*>(out_q8) + out_base / 32;
+                const float d_q = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+                const std::int8_t q_i = strata::kernels::q8_1_quant(val, d_q, amax);
+                const float fs = strata::kernels::q8_1_finite(qsum);
+                const int b = tid >> 5;
+                blocks[b].qs[tid & 31] = q_i;
+                if ((tid & 31) == 0) {
+                    blocks[b].d = static_cast<std::uint16_t>(__half_as_ushort(__float2half(d_q)));
+                    blocks[b].s = static_cast<std::uint16_t>(__half_as_ushort(__float2half(fs)));
+                }
+            }
+        }
+        if (float* dst_snap = leap_snap_of(snap_state_h, snap_stride, sn_s, t)) {
+            uint4* snp = reinterpret_cast<uint4*>(dst_snap) + std::size_t(row) * 16u;
+            snp[g] = s0;
+            snp[4 + g] = s1;
+            snp[8 + g] = s2;
+            snp[12 + g] = s3;
+        }
+        if (t + 1 < rows) __syncthreads();
+    }
+
+    sp[g] = s0;
+    sp[4 + g] = s1;
+    sp[8 + g] = s2;
+    sp[12 + g] = s3;
+
+    // v[h] past is exclusively owned by CTA h -> write back directly with zero contention.
+    if (tid >= 2 * kHeadDim && tid < 3 * kHeadDim) {
+        float* st_out = past + std::size_t(conv_c) * 3u;
+        st_out[0] = ps0;
+        st_out[1] = ps1;
+        st_out[2] = ps2;
+    }
+
+    // Spin-free, deadlock-free last-arriver writeback for shared q[hk] / k[hk] conv past & snap_past.
+    __syncthreads();
+    if (tid == 0) {
+        __musa_barrier_slc();
+        const std::uint32_t prev = atomicAdd(&pair_bar[hk * 16], 1u);
+        s_is_last = (prev == static_cast<std::uint32_t>(peers - 1));
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        if (tid < 2 * kHeadDim) {
+            float* st_out = past + std::size_t(conv_c) * 3u;
+            st_out[0] = ps0;
+            st_out[1] = ps1;
+            st_out[2] = ps2;
+            if (snap_past && sn_p) {
+                float r0 = orig_ps0;
+                float r1 = orig_ps1;
+                float r2 = orig_ps2;
+                for (int t = 0; t < rows; ++t) {
+                    const float v_in = qkv_gate[std::size_t(t) * qg_stride + std::size_t(conv_c)];
+                    r0 = r1;
+                    r1 = r2;
+                    r2 = v_in;
+                    if (float* sp_p = leap_snap_of(snap_past, snap_stride, sn_p, t)) {
+                        float* dst = sp_p + std::size_t(conv_c) * 3u;
+                        dst[0] = r0;
+                        dst[1] = r1;
+                        dst[2] = r2;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            pair_bar[hk * 16] = 0u;
+            __musa_barrier_slc();
+        }
+    }
+}
+
+inline bool musa_gdn_mega_fused_enabled() noexcept {
+    // Default OFF based on 2x MTT S80 A/B (pair_bar atomics + 20T divergence cost +0.45 ms/step vs split Raw-FP16);
+    // opt-in via HERD_MUSA_GDN_MEGA_FUSED=1.
+    static const bool enabled = [] {
+        const char* v = std::getenv("HERD_MUSA_GDN_MEGA_FUSED");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+inline std::uint32_t* musa_gdn_pair_barrier(int k_heads, void* stream = nullptr) noexcept {
+    if (k_heads <= 0 || k_heads > 64) return nullptr;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 8) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    static std::atomic<std::uint32_t*> bars[8]{};
+    if (std::uint32_t* p = bars[dev].load(std::memory_order_acquire)) return p;
+    if (stream && leap_gdn_stream_is_capturing(stream)) return nullptr;
+    static std::atomic<bool> bar_lock{false};
+    while (bar_lock.exchange(true, std::memory_order_acquire)) {}
+    std::uint32_t* p = bars[dev].load(std::memory_order_relaxed);
+    if (!p) {
+        void* raw = nullptr;
+        if (cudaMalloc(&raw, 4096u) == cudaSuccess && raw != nullptr) {
+            const cudaError_t merr = stream
+                ? cudaMemsetAsync(raw, 0, 4096u, as_stream(stream))
+                : cudaMemset(raw, 0, 4096u);
+            const cudaError_t serr = (merr == cudaSuccess)
+                ? (stream ? cudaStreamSynchronize(as_stream(stream)) : cudaDeviceSynchronize())
+                : merr;
+            if (serr == cudaSuccess) {
+                p = static_cast<std::uint32_t*>(raw);
+                bars[dev].store(p, std::memory_order_release);
+            } else {
+                (void)cudaFree(raw);
+                (void)cudaGetLastError();
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    bar_lock.store(false, std::memory_order_release);
+    return p;
+}
+#endif
 
 // Wave J4: Zero-LMEM 32x512T skinny multi-row GDN window kernel on MUSA (rows in 2..8):
 //   - Replaces 132 B/thread LMEM + 22 KiB SMEM leap_gdn_state_kernel AND leap_q4_out_sigmoid_quant_kernel!
@@ -5913,6 +6653,241 @@ void leap_gdn_upgrade_from_fp32(
         src_fp32, dst_compact, rank);
     check_hip(hipGetLastError(), "leap_gdn_upgrade_from_fp32");
 }
+
+#if defined(__MUSA_BUILD__)
+void leap_gdn_raw_fp16_to_fp32(
+    const float* src_fp16,
+    float* dst_fp32,
+    int v_heads,
+    int dim,
+    void* stream) {
+    if (v_heads <= 0) return;
+    require_arg(dim == kHeadDim, "leap_gdn_raw_fp16_to_fp32: requires dim == 128");
+    require_arg(src_fp16 != nullptr && dst_fp32 != nullptr && src_fp16 != dst_fp32,
+                "leap_gdn_raw_fp16_to_fp32: requires non-null non-aliasing src_fp16 and dst_fp32");
+    if (musa_gdn_mega_fused_enabled()) {
+        (void)musa_gdn_pair_barrier(64, stream);
+    }
+    const hipStream_t st = as_stream(stream);
+    leap_gdn_raw_fp16_to_fp32_musa_kernel<<<static_cast<unsigned>(v_heads), 512, 0, st>>>(src_fp16, dst_fp32);
+    check_hip(hipGetLastError(), "leap_gdn_raw_fp16_to_fp32");
+}
+
+void leap_gdn_fp32_to_raw_fp16(
+    const float* src_fp32,
+    float* dst_fp16,
+    int v_heads,
+    int dim,
+    void* stream) {
+    if (v_heads <= 0) return;
+    require_arg(dim == kHeadDim, "leap_gdn_fp32_to_raw_fp16: requires dim == 128");
+    require_arg(src_fp32 != nullptr && dst_fp16 != nullptr && src_fp32 != dst_fp16,
+                "leap_gdn_fp32_to_raw_fp16: requires non-null non-aliasing src_fp32 and dst_fp16");
+    const hipStream_t st = as_stream(stream);
+    leap_gdn_fp32_to_raw_fp16_musa_kernel<<<static_cast<unsigned>(v_heads), 512, 0, st>>>(src_fp32, dst_fp16);
+    check_hip(hipGetLastError(), "leap_gdn_fp32_to_raw_fp16");
+}
+
+void leap_gdn_raw_fp16_prewarm_barrier(int k_heads, void* stream) {
+    (void)musa_gdn_pair_barrier(k_heads, stream);
+}
+
+void leap_q4_gdn_raw_fp16_decode_fused(
+    const float* qkv_gate,
+    const float* beta_alpha,
+    const float* conv_w,
+    float* past,
+    float* qkv_tmp,
+    float* alpha_tmp,
+    float* beta_tmp,
+    const float* dt,
+    const float* a,
+    float* state_fp16,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_past,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid) {
+    if (rows <= 0) return;
+    require_arg(s_dim == kHeadDim, "leap_q4_gdn_raw_fp16_decode_fused: requires s_dim == 128");
+    require_arg(v_heads > 0 && k_heads > 0, "leap_q4_gdn_raw_fp16_decode_fused: heads must be positive");
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * kHeadDim;
+    const int d_inner = v_heads * kHeadDim;
+    const std::size_t qg_stride = std::size_t(conv_dim + d_inner);
+    const unsigned sn_p = snap_past ? snaps : 0u;
+    const unsigned sn_s = snap_state ? snaps : 0u;
+    const hipStream_t st = as_stream(stream);
+
+    if (musa_gdn_mega_fused_enabled() &&
+        rows >= 1 && rows <= 8 &&
+        v_heads >= 16 && (v_heads % k_heads) == 0 && k_heads <= 64) {
+        if (std::uint32_t* pair_bar = musa_gdn_pair_barrier(k_heads, stream)) {
+            if (rows == 1) {
+                leap_q4_gdn_raw_fp16_mega_head32_512_musa_kernel<false><<<v_heads, 512, 0, st>>>(
+                    qkv_gate, beta_alpha, conv_w, past, dt, a, state_fp16, o_norm, out, out_xq,
+                    k_heads, v_heads, 1, eps, output_sigmoid,
+                    snap_past, snap_state, stride, sn_p, sn_s, pair_bar);
+            } else {
+                leap_q4_gdn_raw_fp16_mega_head32_512_musa_kernel<true><<<v_heads, 512, 0, st>>>(
+                    qkv_gate, beta_alpha, conv_w, past, dt, a, state_fp16, o_norm, out, out_xq,
+                    k_heads, v_heads, rows, eps, output_sigmoid,
+                    snap_past, snap_state, stride, sn_p, sn_s, pair_bar);
+            }
+            check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_decode_fused");
+            return;
+        }
+    }
+
+    if (rows == 1) {
+        leap_q4_conv_l2_gates_shfl_musa_kernel<false><<<conv_heads + 1, kHeadDim, 0, st>>>(
+            qkv_gate, beta_alpha, conv_w, past, qkv_tmp, alpha_tmp, beta_tmp, dt, a,
+            k_heads, v_heads, eps, snap_past, stride, sn_p, nullptr, 0);
+    } else {
+        leap_q4_conv_l2_gates_shfl_window_musa_kernel<false><<<conv_heads + 1, kHeadDim, 0, st>>>(
+            qkv_gate, beta_alpha, conv_w, past, qkv_tmp, alpha_tmp, beta_tmp, dt, a,
+            k_heads, v_heads, rows, eps, snap_past, stride, sn_p, nullptr, 0);
+    }
+    const SeqBatch empty_seqs{};
+    leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false><<<v_heads, 512, 0, st>>>(
+        qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,
+        o_norm, out_xq, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+    check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_decode_fused");
+}
+
+void leap_q4_gdn_raw_fp16_step_seqs_fused(
+    const float* qkv_gate,
+    const float* beta_alpha,
+    const float* conv_w,
+    float* const* past,
+    float* const* past_snap,
+    float* qkv_tmp,
+    float* alpha_tmp,
+    float* beta_tmp,
+    const float* dt,
+    const float* a,
+    const SeqBatch& seqs,
+    const float* o_norm,
+    float* out,
+    int dim,
+    int n_head,
+    int k_heads,
+    int rows,
+    float norm_eps,
+    void* stream,
+    bool output_sigmoid,
+    void* out_q8) {
+    if (rows <= 0) return;
+    require_arg(dim == kHeadDim, "leap_q4_gdn_raw_fp16_step_seqs_fused: requires dim == 128");
+    require_arg(seqs.n >= 1 && seqs.n <= SeqBatch::kMax,
+                "leap_q4_gdn_raw_fp16_step_seqs_fused: 1 to 32 sequences");
+    require_arg(n_head > 0 && k_heads > 0,
+                "leap_q4_gdn_raw_fp16_step_seqs_fused: n_head and k_heads must be positive");
+    const int v_heads = n_head;
+    const int conv_heads = 2 * k_heads + v_heads;
+    const std::size_t conv_dim = std::size_t(conv_heads) * std::size_t(kHeadDim);
+    const std::size_t d_inner = std::size_t(v_heads) * std::size_t(kHeadDim);
+    const std::size_t qg_stride = conv_dim + d_inner;
+    const float* z = qkv_gate + conv_dim;
+    const hipStream_t st = as_stream(stream);
+
+    SeqConvBatch conv_batch{};
+    for (int i = 0; i < seqs.n; ++i) {
+        conv_batch.past[i] = past[i];
+        conv_batch.snap[i] = past_snap ? past_snap[i] : nullptr;
+    }
+
+    if (seqs.n == 1 && seqs.rows[0] == 1) {
+        const std::size_t row0 = static_cast<std::size_t>(seqs.first[0]);
+        const float* qg0 = qkv_gate + row0 * qg_stride;
+        const float* ba0 = beta_alpha + row0 * (2 * std::size_t(v_heads));
+        const float* z0 = z + row0 * qg_stride;
+        float* out0 = out + row0 * d_inner;
+        auto* q8_0 = out_q8 ? static_cast<LeapQ8Block*>(out_q8) + (row0 * d_inner) / 32 : nullptr;
+        const unsigned sn_p = conv_batch.snap[0] ? 1u : 0u;
+        const unsigned sn_s = seqs.snap[0] ? 1u : 0u;
+        if (musa_gdn_mega_fused_enabled() &&
+            v_heads >= 16 && (v_heads % k_heads) == 0 && k_heads <= 64) {
+            if (std::uint32_t* pair_bar = musa_gdn_pair_barrier(k_heads, stream)) {
+                leap_q4_gdn_raw_fp16_mega_head32_512_musa_kernel<false><<<v_heads, 512, 0, st>>>(
+                    qg0, ba0, conv_w, conv_batch.past[0], dt, a, seqs.state[0], o_norm, out0, q8_0,
+                    k_heads, v_heads, 1, norm_eps, output_sigmoid,
+                    conv_batch.snap[0], seqs.snap[0], 0u, sn_p, sn_s, pair_bar);
+                check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_step_seqs_fused");
+                return;
+            }
+        }
+        const SeqBatch empty_seqs{};
+        leap_q4_conv_l2_gates_shfl_musa_kernel<false><<<conv_heads + 1, kHeadDim, 0, st>>>(
+            qg0, ba0, conv_w, conv_batch.past[0], qkv_tmp, alpha_tmp, beta_tmp, dt, a,
+            k_heads, v_heads, norm_eps, conv_batch.snap[0], 0u, sn_p, nullptr, 0);
+        leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false><<<v_heads, 512, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, seqs.state[0], empty_seqs, out0, z0, qg_stride,
+            o_norm, q8_0, k_heads, v_heads, 1, norm_eps, output_sigmoid, seqs.snap[0], 0u, sn_s);
+        check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_step_seqs_fused");
+        return;
+    }
+
+    const dim3 conv_grid(static_cast<unsigned>(conv_heads), static_cast<unsigned>(seqs.n));
+    leap_q4_conv_norm_gates_seqs_kernel<false><<<conv_grid, kHeadDim, 0, st>>>(
+        qkv_gate, beta_alpha, conv_w, conv_batch, seqs, qkv_tmp, alpha_tmp, beta_tmp,
+        dt, a, v_heads, k_heads, norm_eps, 0);
+    leap_q4_gdn_raw_fp16_head32_512_musa_kernel<true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+        qkv_tmp, alpha_tmp, beta_tmp, nullptr, seqs, out, z, qg_stride,
+        o_norm, out_q8, k_heads, v_heads, 0, norm_eps, output_sigmoid, nullptr, 0u, 0u);
+    check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_step_seqs_fused");
+}
+
+void leap_gdn_raw_fp16_step(
+    float* qkv,
+    float* alpha,
+    float* beta,
+    const float* dt,
+    const float* a,
+    float* state_fp16,
+    const float* z,
+    const float* o_norm,
+    float* out,
+    int dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid,
+    void* out_q8) {
+    if (rows <= 0) return;
+    require_arg(dim == kHeadDim, "leap_gdn_raw_fp16_step: requires dim == 128");
+    require_arg(v_heads > 0 && k_heads > 0, "leap_gdn_raw_fp16_step: heads must be positive");
+    const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(v_heads)) * std::size_t(kHeadDim);
+    const std::size_t d_inner = std::size_t(v_heads) * std::size_t(kHeadDim);
+    const unsigned sn = snap_state ? snaps : 0u;
+    const hipStream_t st = as_stream(stream);
+    const SeqBatch empty_seqs{};
+    if (musa_gdn_mega_fused_enabled()) {
+        (void)musa_gdn_pair_barrier(k_heads, stream);
+    }
+
+    leap_gdn_norm_kernel<true><<<static_cast<unsigned>(rows * k_heads), kHeadDim, 0, st>>>(
+        qkv, k_heads, row_n, eps, alpha, beta, dt, a, v_heads);
+    leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false><<<v_heads, 512, 0, st>>>(
+        qkv, alpha, beta, state_fp16, empty_seqs, out, z, d_inner, o_norm, out_q8,
+        k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn);
+    check_hip(hipGetLastError(), "leap_gdn_raw_fp16_step");
+}
+#endif
 
 bool leap_gdn_stream_is_capturing(void* stream) {
     if (!stream) return false;

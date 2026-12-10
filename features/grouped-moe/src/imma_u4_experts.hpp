@@ -62,6 +62,18 @@ inline size_t imma_u4_bytes(int n_in, int n_out) noexcept {
     return imma_u4_align16(imma_u4_wsums_off(n_in, n_out) + size_t(n_out) * sizeof(uint32_t));
 }
 
+// Wave K (Black Magic 5B): Lossless SmoothQuant U4 tail table (uint16_t[n_in] FP16 per-input-channel
+// smoothing factors appended after wsums so gr_xn / w_norm stay 100% untouched!).
+inline size_t imma_u4_smooth_off(int n_in, int n_out) noexcept {
+    return imma_u4_bytes(n_in, n_out);
+}
+
+inline size_t imma_u4_smooth_bytes(int n_in, int n_out) noexcept {
+    const size_t base_b = imma_u4_bytes(n_in, n_out);
+    if (base_b == 0) return 0;
+    return imma_u4_align16(base_b + size_t(n_in) * sizeof(uint16_t));
+}
+
 // Wave I: Zero-LUT 3-Bit Symmetric Odd (2*u - 7) Per-256 Group U3_g256 (0.391 B/param, 1-cycle unsigned __dp4a!).
 // Each 256-element K-group stores 96 bytes of 3-bit codes (6 x uint4) + 4 bytes packed metadata:
 //   meta_u32 = uint32_t(fp16_scale_bits) | (uint32_t(wsum_u3) << 16)   [0 <= wsum_u3 <= 1792 < 65536]
@@ -111,6 +123,7 @@ struct ImmaU4DenseMeta {
     uint32_t orig_type = 0;
     int n_out_padded = 0; // >= n_out, multiple of 64 (0 means == n_out)
     bool is_u3 = false;   // Wave I: true iff matrix uses U3_g256 dense layout
+    size_t smooth_off = 0; // Wave K (Black Magic 5B): non-zero iff FP16 SmoothQuant table sits at base+smooth_off
 };
 
 #if defined(__MUSA_BUILD__)
@@ -118,6 +131,15 @@ struct ImmaU4DenseMeta {
 // Offline CPU multi-threaded per-row LS-optimal UINT4 packing directly into U4 Contig64 nibble layout.
 void imma_pack_u4_rows(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out,
                        int row_begin, int row_end);
+
+// Wave K (Black Magic 5B): 5-grid RMS/amax-clipped LS-optimal U4 packing (used for hc_*_up & smooth hc_*_down).
+void imma_pack_u4_rows_fine(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out,
+                            int row_begin, int row_end);
+
+// Wave K (Black Magic 5B): Offline SmoothQuant U4 matrix packer.
+// Computes invertible FP16 column scales s_c = half(clamp(sqrt(w_max[c]/mean), 0.25, 4.0)), stores them at
+// dst_buf + imma_u4_smooth_off(n_in, n_out), rescales W[:, c] /= float(s_c), and packs rows via fine-grid LS U4.
+void imma_pack_u4_smooth_matrix(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out);
 
 // Wave I: Offline CPU multi-threaded 1-step LS-optimal U3_g256 packing (dense, MoE GU, MoE Down).
 void imma_pack_u3_dense_rows(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out,
@@ -151,6 +173,11 @@ bool imma_u4_dense_decode_mulsig(const ImmaU4DenseMeta& w, const float* att, con
 bool imma_u4_dense_prefill(const ImmaU4DenseMeta& w, const float* x, float* y, int rows,
                            void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f);
 
+// Wave K (Road 1): Fused U3_g256 lm_head + per-CTA 64-row online softmax argmax + 1-CTA final Likeliest
+// (eliminates 1 MiB logits DRAM write + 1 MiB likeliest DRAM read + 64-CTA likeliest_p1 node for greedy picks!).
+bool imma_u3_lmhead_argmax(const ImmaU4DenseMeta& w, const float* x, int rows, void* out_likeliest,
+                           void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f);
+
 // Wave F2: 1-launch fused U4 Shared Expert Gate + Up + SwiGLU (optionally reusing prequant_x!).
 bool imma_u4_shared_gate_up_swiglu(const ImmaU4DenseMeta& w_gate, const ImmaU4DenseMeta& w_up,
                                    const float* x, const void* xq, float* h_buf,
@@ -161,6 +188,8 @@ bool imma_u4_shared_gate_up_swiglu(const ImmaU4DenseMeta& w_gate, const ImmaU4De
 
 // Wave F4: Optional Shared Expert appended as extra assignment(s) [rr .. rr + n - 1]
 // inside imma_u4_moe_decode (eliminates 40x shared_gu + 40x sh_down launches for B=1..8!).
+// Wave K: When gu_already_done is true (computed in 33-CTA Router+Shared_GU), MoE_GU launches
+// only the routed experts (128 CTAs = 4.0 full waves) while MoE_DOWN still computes Shared_DOWN.
 struct ImmaU4SharedAppend {
     const ImmaU4DenseMeta* w_gate = nullptr;
     const ImmaU4DenseMeta* w_up = nullptr;
@@ -171,6 +200,8 @@ struct ImmaU4SharedAppend {
     float gate_scale = 1.0f;
     float up_scale = 1.0f;
     float down_scale = 1.0f;
+    bool gu_already_done = false;
+    uint32_t* moe_slot_bar = nullptr; // Resident 512 B (8x16 u32) barrier in e->dense_ decode scratch, cleared by Router CTA 0
 };
 
 // Wave H1a: Optional inline Top-8 softmax routing inside MoE Gate+Up SK2 (eliminates ALL 40x

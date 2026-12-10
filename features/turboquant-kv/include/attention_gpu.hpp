@@ -186,7 +186,9 @@ int saw_split_count(int room);
 // existing tests. at and max_keys keep attend()'s meaning: a non-null at points
 // on the device at the first position and max_keys bounds the visible cache, so
 // a recorded graph never needs the position on the host; with at null the call
-// falls back to pos and treats max_keys <= 0 as pos + tokens.
+// falls back to pos and treats max_keys <= 0 as pos + tokens. On MUSA SAW4
+// builds, non-null hot_k/hot_v routes to the zero-in-loop-branch two-segment
+// hybrid scan (cold SAW4 [0, n & ~63) + hot 128-slot H128-FP16 [n & ~63, n)).
 void attend_split_k_decode(const float* query, const int8_t* k_codes,
                            const uint16_t* k_scales, const uint8_t* v_blocks,
                            float* output, int dim, int heads, int kv_heads,
@@ -197,7 +199,9 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
                            bool k_turbo4 = false,
                            const uint16_t* v_scales = nullptr,
                            KvCodec codec = KvCodec::kTurbo3V,
-                           bool exact_saw = false);
+                           bool exact_saw = false,
+                           const uint16_t* hot_k = nullptr,
+                           const uint16_t* hot_v = nullptr);
 
 // Sparse split-K over per-query device-selected key IDs. Q is already in
 // the key codec's basis. IDs are [tokens, capacity], with a count per row;

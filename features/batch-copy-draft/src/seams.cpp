@@ -96,7 +96,7 @@ std::unique_ptr<Engine> open_engine(const strata::poly::Options& o) {
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
     const bool env_mtp = batch_mtp_env && std::strcmp(batch_mtp_env, "1") == 0;
     if (!disabled && o.batch > 0 && o.window > 1 && o.draft && !o.batch_mtp && !env_mtp &&
-        o.draft_model.empty()) {
+        o.draft_model.empty() && o.layer_split.empty()) {
         const strata::poly::Shards file(o.model);
         const auto* arch = file.get("general.architecture");
         if (arch && arch->s == "qwen4exp") {
@@ -507,7 +507,29 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
     return result;
 }
 
-bool steps_guesses(const Engine* e) { return verifying == e || original_guesses(e); }
+#if defined(__MUSA_BUILD__)
+bool musa_dual_batch_mtp_enabled(const Engine* e0) noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("HERD_MUSA_BATCH_MTP");
+        return !(v && v[0] == '0');
+    }();
+    if (!on || !e0 || !e0->opt_.batch_mtp || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
+    const Engine* e1 = e0->next_.get();
+    if (!e1 || e1->next_ || e1->device_ != 1 || !e1->draft_ || !e1->hn_) return false;
+    if (e0->draft_ || e0->block_guess_ || e1->block_guess_ || !e0->batch_heads() || !e1->batch_heads()) return false;
+    if (e0->opt_.window < 2 || e1->opt_.window < 2) return false;
+    if (e0->rec_n_ > 0 && !e0->step_snap_ && (!e0->snap_ || e0->snap_places_ <= 0)) return false;
+    if (e1->rec_n_ > 0 && !e1->step_snap_ && (!e1->snap_ || e1->snap_places_ <= 0)) return false;
+    return true;
+}
+#endif
+
+bool steps_guesses(const Engine* e) {
+#if defined(__MUSA_BUILD__)
+    if (musa_dual_batch_mtp_enabled(e)) return true;
+#endif
+    return verifying == e || original_guesses(e);
+}
 float* seq_state(const Engine* e, int s, const float* p) {
     // A CPU-expert step can finish one half's logits on the engine's aside
     // thread. Detect the sink from the engine, not scheduler thread-local state.

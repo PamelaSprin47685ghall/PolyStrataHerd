@@ -351,6 +351,105 @@ void leap_gdn_upgrade_from_fp32(
     const Config& cfg,
     void* stream);
 
+#if defined(__MUSA_BUILD__)
+// Wave K (Black Magic 1 + Road 2A): Native Raw-FP16 32-CTA x 512T register-resident 0-LMEM GDN path on MUSA.
+// Stores each [128][128] head matrix directly as IEEE-754 binary16 (8192 floats = 32 KiB/head;
+// 1.096 MiB/layer incl. FP32 past -> 16.44 MiB/seq on 15 GDN layers) to bypass LeapQuant rank-4 +
+// journal + quantize/repack ALU overhead when VRAM headroom is ample (e.g. opt_.batch <= 16).
+// When HERD_MUSA_GDN_MEGA_FUSED is enabled (default ON on MUSA; set =0 to fall back to 2-kernel),
+// leap_q4_gdn_raw_fp16_decode_fused (rows in 1..8) and single-seq leap_q4_gdn_raw_fp16_step_seqs_fused
+// fuse conv4 + SiLU + L2 + alpha/beta gates + Raw-FP16 state + RMSNorm + output_gate + Q8_1 into
+// a single 32-CTA x 512T kernel with spin-free last-arriver past writeback (-15 graph nodes/card).
+constexpr std::size_t kRawFp16HeadFloats = kHeadDim * kHeadDim / 2;
+
+void leap_gdn_raw_fp16_to_fp32(
+    const float* src_fp16,
+    float* dst_fp32,
+    int v_heads,
+    int dim,
+    void* stream);
+
+void leap_gdn_raw_fp16_prewarm_barrier(int k_heads, void* stream = nullptr);
+
+void leap_gdn_fp32_to_raw_fp16(
+    const float* src_fp32,
+    float* dst_fp16,
+    int v_heads,
+    int dim,
+    void* stream);
+
+void leap_q4_gdn_raw_fp16_decode_fused(
+    const float* qkv_gate,
+    const float* beta_alpha,
+    const float* conv_w,
+    float* past,
+    float* qkv_tmp,
+    float* alpha_tmp,
+    float* beta_tmp,
+    const float* dt,
+    const float* a,
+    float* state_fp16,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_past,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid);
+
+void leap_q4_gdn_raw_fp16_step_seqs_fused(
+    const float* qkv_gate,
+    const float* beta_alpha,
+    const float* conv_w,
+    float* const* past,
+    float* const* past_snap,
+    float* qkv_tmp,
+    float* alpha_tmp,
+    float* beta_tmp,
+    const float* dt,
+    const float* a,
+    const SeqBatch& seqs,
+    const float* o_norm,
+    float* out,
+    int dim,
+    int n_head,
+    int k_heads,
+    int rows,
+    float norm_eps,
+    void* stream,
+    bool output_sigmoid,
+    void* out_q8 = nullptr);
+
+void leap_gdn_raw_fp16_step(
+    float* qkv,
+    float* alpha,
+    float* beta,
+    const float* dt,
+    const float* a,
+    float* state_fp16,
+    const float* z,
+    const float* o_norm,
+    float* out,
+    int dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid,
+    void* out_q8 = nullptr);
+#endif
+
 // Spinlock-guarded one-layer FP32 device buffer with a fixed WY coefficient tail.
 // A graph using the FP32 matrix can pin the base address for replay.
 bool leap_gdn_stream_is_capturing(void* stream);

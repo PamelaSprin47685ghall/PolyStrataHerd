@@ -30,6 +30,11 @@ constexpr int kGroup = kSawGroupDim;
 constexpr int kCodesBytesPerHead = 128;
 constexpr int kScaleBytesPerGroup = 2;
 constexpr int kScaleBytesPerHead = kSawScalesPerHead * kScaleBytesPerGroup;
+// Wave K (Black Magic 2): 128-slot (2x64) H128-FP16 hot-tail ring buffer for QSA KV.
+// Keeping 2x kHotTailBlock slots guarantees window(t<=8) crossing a 64-token boundary
+// + keep() rollback can never overwrite unarchived rows in the previous 64-token block.
+constexpr int kHotTailBlock = 64;
+constexpr int kHotTailSlots = 128;
 
 inline constexpr int row_code_bytes(int width) noexcept {
     return (width / kSawGroupDim) * (kCodesBytesPerHead / kSawScalesPerHead);
@@ -128,7 +133,8 @@ void q4_prep_5in1_musa(const float* qg, const float* kraw, const float* vraw,
                        const float* idx_kraw, const float* idx_k_norm,
                        float* idx_raw_ring, float* idx_pool, int idx_block,
                        int n_rot, float theta_scale, int64_t pos, int64_t turn0,
-                       float eps, const long long* at, void* stream);
+                       float eps, const long long* at, void* stream,
+                       uint16_t* hot_k = nullptr, uint16_t* hot_v = nullptr);
 
 void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* vraw,
                               const float* q_norm, const float* k_norm,
@@ -138,7 +144,8 @@ void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* v
                               const float* idx_kraw, const float* idx_k_norm,
                               float* idx_raw_ring, float* idx_pool, int idx_block,
                               int n_rot, float theta_scale, int64_t pos, int64_t turn0,
-                              int rows, float eps, const long long* at, void* stream);
+                              int rows, float eps, const long long* at, void* stream,
+                              uint16_t* hot_k = nullptr, uint16_t* hot_v = nullptr);
 
 void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const float* vraw,
                                    const float* q_norm, const float* k_norm,
@@ -148,6 +155,46 @@ void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const flo
                                    const Q4IdxRowPtrs& idx_rows, int idx_block,
                                    int n_rot, float theta_scale, float eps,
                                    int rows, const long long* at, void* stream);
+
+// Wave K (Black Magic 2): 128-slot H128-FP16 hot-tail maintenance & dual-speed hybrid attention.
+// - saw4_flush_hot_range_musa: batch-quantizes [first, first+rows) from hot_k/hot_v into SAW4 planes
+//   (used before q4save / Hachi seal / sparse or q4rows transitions).
+// - saw4_fill_hot_from_kv_musa: rotates post-RoPE K and raw V into H128-FP16 hot_k/hot_v ring slots
+//   for the trailing <=128 rows written by prefill q4store.
+// - saw4_restore_hot_from_saw_musa: dequantizes trailing SAW4 rows (still in H128 basis) into hot_k/hot_v
+//   after q4load so subsequent decode and 64-block archival remain 100% consistent.
+void saw4_flush_hot_range_musa(const uint16_t* hot_k, const uint16_t* hot_v,
+                               void* k_codes, uint16_t* k_scales,
+                               void* v_codes, uint16_t* v_scales,
+                               int kv_heads, int64_t first, int rows, void* stream);
+
+void saw4_fill_hot_from_kv_musa(const float* k, const float* v,
+                                uint16_t* hot_k, uint16_t* hot_v,
+                                int kv_heads, int64_t pos, int rows,
+                                const long long* at, void* stream);
+
+void saw4_restore_hot_from_saw_musa(const void* k_codes, const uint16_t* k_scales,
+                                    const void* v_codes, const uint16_t* v_scales,
+                                    uint16_t* hot_k, uint16_t* hot_v,
+                                    int kv_heads, int64_t first, int rows, void* stream);
+
+// Zero-branch-in-loop two-segment hybrid attention on MUSA:
+//   [0, cold_end) reads SAW4 (cold_end = n & ~63); [cold_end, n) reads FP16 hot[idx & 127].
+void attend_saw4_hot_tail_musa(const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+                               const uint8_t* v_blocks, const uint16_t* v_scales,
+                               const uint16_t* hot_k, const uint16_t* hot_v,
+                               float* output, int heads, int kv_heads,
+                               int64_t pos, int tokens, bool whole, float scale, void* stream,
+                               float* score, int score_stride,
+                               const long long* at, int max_keys, bool exact_saw = false);
+
+void attend_saw4_selected_hot_tail_musa(const float* query, const int8_t* k_codes, const uint16_t* k_scales,
+                                        const uint8_t* v_blocks, const uint16_t* v_scales,
+                                        const uint16_t* hot_k, const uint16_t* hot_v,
+                                        const int32_t* ids, const int32_t* counts, int capacity,
+                                        int64_t total_pos, int total_rows, const long long* at,
+                                        float* output, int heads, int kv_heads, int tokens, float scale,
+                                        float* score, size_t score_floats, void* stream);
 #endif
 
 #if defined(__HIP_PLATFORM_AMD__)
