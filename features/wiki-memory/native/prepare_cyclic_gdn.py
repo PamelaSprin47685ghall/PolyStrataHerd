@@ -2,9 +2,21 @@
 from prepare_unaligned import prepare_unaligned_driver, prepare_unaligned_qwen4, replace
 
 INC = """#include <cerrno>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
 #include <spawn.h>
 #include <sys/wait.h>
 extern char **environ;
+
+namespace {
+void discard_cycle_exchange(const std::string& input, const std::string& output) {
+    // Successful layer exchanges have no downstream readers. Keep only the
+    // current layer on disk (or tmpfs); the host owns failure cleanup.
+    if (std::remove(input.c_str()) != 0 || std::remove(output.c_str()) != 0)
+        throw std::runtime_error("could not retire cyclic Wiki layer exchange");
+}
+}
 """
 
 FUNCTION = """void Qwen4::gdn(Block& B, int n) {
@@ -81,6 +93,8 @@ BODY = r"""    if (wiki_cycle) {
             in.peek() != std::char_traits<char>::eof() ||
             !std::all_of(shared.begin(), shared.end(), [](float x) { return std::isfinite(x); }))
             throw std::runtime_error("invalid solved cyclic GDN state");
+        in.close();
+        discard_cycle_exchange(input, output);
         std::vector<float> conv((size_t) 3 * conv_dim_);
         for (int c = 0; c < conv_dim_; ++c)
             for (int j = 0; j < 3; ++j)
@@ -241,6 +255,8 @@ ATTN_CYCLIC = r"""    if (const char* qsa_worker = pos == 0 && std::getenv("HERD
             in.peek() != std::char_traits<char>::eof() ||
             !std::all_of(readout.begin(), readout.end(), [](float x) { return std::isfinite(x); }))
             throw std::runtime_error("invalid cyclic QSA output");
+        in.close();
+        discard_cycle_exchange(input, output);
         h2d(att_, readout.data(), readout.size()*sizeof(float));
         ck(cudaStreamSynchronize(cs(st_)), "cyclic QSA readout fence");
         std::fprintf(stderr, "strata-poly: wiki cyclic QSA layer=%d rows=%d\n", il, n);
