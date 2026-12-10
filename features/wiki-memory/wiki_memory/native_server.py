@@ -42,6 +42,7 @@ def main():
     parser.add_argument("--gpu-experts", type=int, default=None)
     parser.add_argument("--vram-reserve", type=int, default=1536)
     parser.add_argument("--min-prefix", type=int, default=256)
+    parser.add_argument("--engine-log", type=Path, help="optional private native diagnostic log")
     args = parser.parse_args()
     from serve.frontend import ChatTemplate
     from serve import server as native
@@ -72,7 +73,8 @@ def main():
         "renderer": key([manifest(tokenizer), [[p, sha(upstream / p)] for p in ("server.py", "frontend.py")]]),
         "config": key([flags, env]),
     })
-    with closing(native.StrataEngine(str(exe), flags, env=env)) as engine:
+    with closing(native.StrataEngine(str(exe), flags, env=env,
+                                          log=str(args.engine_log) if args.engine_log else None)) as engine:
         svc = native.Service(engine, tok, ChatTemplate(template), model_name=args.model, fit_max_tokens=False)
         if not svc.qwen4:
             parser.error("only the native Qwen4 template is supported")

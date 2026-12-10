@@ -199,3 +199,8 @@ cached input. Scope is text-only. Archives can contain Wiki plaintext in the
 form of token IDs; treat them like the database. Obsolete files are not
 physically erased by a Wiki update. Do not expose this reference on the
 internet or treat it as a bounded production cache.
+
+For acceptance, pass `--engine-log` with a private new path for each run.
+Check the native `session saved` and `session restored` receipts as well as
+the first request's actual `reused + read` counters in the second process.
+A warm process alone cannot verify disk restore.
