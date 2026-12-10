@@ -38,7 +38,9 @@ def prefill_suffix(engine,base,receipt):
         if token is not None:
             cancel.set()
             raise ProtocolError("maintenance prefill generated an unexpected token")
-    if engine.reused!=len(base) or engine.last.get("finish")!="stop":
+    if (engine.last.get("finish")!="stop" or engine.last.get("generated")!=0
+            or engine.last.get("reused")!=len(base)
+            or engine.last.get("prompt_read")!=len(receipt)-len(base)):
         raise ProtocolError("native engine did not reuse the full base image")
 
 
