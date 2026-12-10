@@ -49,7 +49,8 @@ def run(projected,pages,readout):
     def normalize(x,w):
         return x*w/np.sqrt(np.mean(x*x,axis=-1,keepdims=True)+eps)
     kwargs={}
-    if len(partition(lengths,ratio).blocks)>top:
+    complete=len(partition(lengths,ratio).blocks)
+    if complete>top:
         if raw is None:
             raise ValueError("native cyclic capture did not provide sparse projections")
         page_ids=pages.with_name("page-ids").read_text().splitlines()
@@ -62,6 +63,9 @@ def run(projected,pages,readout):
                                     for index in range(count//ratio)))
     out=prefill(normalize(q,wq),normalize(k,wk),v,page_lengths=lengths,rotary=rot,
                 ratio=ratio,theta=theta,scale=scale,top_blocks=top,eps=eps,**kwargs).astype("<f4")
+    if complete>top:
+        print(f"wiki cyclic sparse QSA {projected.name} blocks={complete} selected={top}",
+              file=sys.stderr,flush=True)
     with readout.open("xb") as f:
         f.write(out.tobytes())
 

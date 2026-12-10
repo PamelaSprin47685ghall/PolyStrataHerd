@@ -69,6 +69,29 @@ def smoke(args):
         (p/(result+".json")).write_text(json.dumps(value,indent=2))
         return value
 
+    if args.sparse:
+        wiki=Store(db)
+        wiki.commit("smoke",wiki.read("smoke"),
+                    {"Project Alder":"jade-aurora-27",
+                     "Project Birch":"violet-river-36",
+                     "Archive":"Unrelated archive. "*390})
+        ask=("Do not change the Wiki. Give only the current Project Alder and "
+             "Project Birch labels, in that order, comma-separated.")
+        with server("cold"):
+            send(ask,"cold-answer")
+        snap=Store(db).read("smoke")
+        assert snap.revision==1 and snap.model_image
+        with server("fresh"):
+            answer=send(ask,"fresh-answer")
+        expected="jade-aurora-27, violet-river-36"
+        assert answer["choices"][0]["message"]["content"].strip()==expected
+        assert Store(db).read("smoke")==snap
+        evidence=(p/"native.log").read_text()
+        assert evidence.count("wiki cyclic sparse QSA ")==10
+        assert evidence.count("wiki cyclic GDN layer=")==30
+        print(json.dumps({"revision":snap.revision,"answer":expected,"cyclic_sparse_layers":10}),flush=True)
+        return
+
     with server("cold"):
         send("Please permanently remember this fact with the Wiki create tool: "
              "a page titled Project Alder with exact body jade-aurora-27. Reply briefly.","create")
@@ -88,4 +111,5 @@ if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     for name in ("engine","weights","tokenizer","out"):
         cli.add_argument("--"+name,required=True,type=Path)
+    cli.add_argument("--sparse",action="store_true")
     smoke(cli.parse_args())
