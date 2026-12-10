@@ -211,6 +211,36 @@ class WikiTest(unittest.TestCase):
         self.assertEqual(list(parse(io.BytesIO(wire + b"data: [DONE]\n\n"))),
                          [End("tool_calls", (Call("abc", "wiki__keep", "{}"),), data[-1]["usage"])])
 
+    def test_native_tool_cut_off_before_maintenance_cannot_complete(self):
+        with self.assertRaisesRegex(ProtocolError, "exhausted before Wiki maintenance"):
+            self.get(Script(self._cut_off_native_tool()))
+
+    def test_native_tool_cut_off_after_maintenance_is_length_not_a_call(self):
+        first = [End("tool_calls", (call("create", title="A", body="B"),))]
+        self.assertEqual(self.get(Script(first, self._cut_off_native_tool())),
+                         ["answer", End("length")])
+        self.assertEqual(self.store.read("a").pages, {"A": "B"})
+
+    def test_unreadable_or_unhidden_native_markup_still_fails(self):
+        for reason, chars in (("unreadable", 0), ("cut_off", 9)):
+            with self.subTest(reason=reason, chars=chars):
+                with self.assertRaisesRegex(ProtocolError, "unparsed native"):
+                    list(self._cut_off_native_tool(reason=reason, chars=chars))
+
+    @staticmethod
+    def _cut_off_native_tool(reason="cut_off", chars=0):
+        frames = [
+            {"choices": [{"index": 0, "delta": {"content": "answer"}}]},
+            {"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"id": "partial", "function": {"name": "wiki__delete", "arguments": "{"}}
+            ]}}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+             "usage": {"prompt_tokens": 40, "completion_tokens": 12},
+             "strata_unread_tool_markup": {"reason": reason, "chars": chars}},
+        ]
+        wire = "".join("data: " + encode(f) + "\n\n" for f in frames) + "data: [DONE]\n\n"
+        return parse(io.BytesIO(wire.encode()))
+
     def test_http_stream_done_means_wiki_committed_and_projected(self):
         script = Script(["okay", End("tool_calls", (call("create", title="name", body="秘密"),))],
                         [End("stop")])
