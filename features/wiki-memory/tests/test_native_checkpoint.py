@@ -37,6 +37,7 @@ class FakeArchives:
     def save(self, owner, revision, ids, writer):
         self.saved = "archive"
         writer(self.saved)
+        return self.saved
 
 
 class ControllerTest(unittest.TestCase):
@@ -67,3 +68,14 @@ class ControllerTest(unittest.TestCase):
         self.log.clear()
         self.assertEqual(self.call(3), ["result"])
         self.assertEqual(self.log, [Replay("bypass"), "generate"])
+
+    def test_only_fresh_engine_loads_disk_and_live_resume_is_left_to_native(self):
+        self.engine.engine.gen = 7
+        self.call(2)
+        self.log.clear()
+        self.assertEqual(self.call(2), ["result"])
+        self.assertEqual(self.log, [Replay("resident"), "generate"])
+        self.engine.engine.gen = 8
+        self.log.clear()
+        self.assertEqual(self.call(2), ["result"])
+        self.assertEqual(self.log, [("restore", "archive"), Replay("restored", 2), "generate"])

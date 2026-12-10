@@ -30,6 +30,7 @@ class CheckpointEngine:
         self.refused = refused
         self.min_tokens = min_tokens
         self.lock = RLock()
+        self.resident = None
 
     def run(self, namespace, revision, ids, anchor_tokens, cancel, generate, receipt):
         """Pass generator events through; report cache control separately from generation.
@@ -40,15 +41,25 @@ class CheckpointEngine:
         with self.lock:
             if (type(anchor_tokens) is not int or not self.min_tokens <= anchor_tokens < len(ids)
                     or cancel.is_set()):
+                self.resident = None
                 receipt(Replay("bypass"))
                 yield from generate()
                 return
             prefix = ids[:anchor_tokens]
             path = self.archives.get(namespace, revision, prefix)
-            if path is not None:
+            process = getattr(self.engine, "gen", None)
+            state = (process, path) if process is not None and path is not None else None
+            if state is not None and self.resident == state:
+                # The engine validates the common prefix and can retain more
+                # than the archived Wiki. Do not evict that live state by
+                # re-RESTOREing it. Only native counters attest actual reuse.
+                receipt(Replay("resident"))
+            elif path is not None:
+                self.resident = None
                 try:
                     restored = self.engine.session_file("restore", str(path))
                     if restored["tokens"] == len(prefix):
+                        self.resident = state
                         receipt(Replay("restored", len(prefix)))
                     else:
                         receipt(Replay("refused"))
@@ -58,6 +69,7 @@ class CheckpointEngine:
                 # The native state exists after prefill without a generated
                 # token. Preserve the accounting: its subsequent RAM reuse is
                 # not a hit on earlier work for this request.
+                self.resident = None
                 for _ in self.engine.generate(prefix, 0, {}, cancel, prefill_only=True):
                     yield None
                 if cancel.is_set():
@@ -67,11 +79,13 @@ class CheckpointEngine:
                 if type(read) is not int or not 0 <= read <= len(prefix):
                     read = len(prefix)
                 try:
-                    self.archives.save(namespace, revision, prefix,
+                    saved = self.archives.save(namespace, revision, prefix,
                                        lambda f: self.engine.session_file("save", str(f)))
                 except (self.refused, OSError, ValueError):
                     receipt(Replay("save-refused", len(prefix), read))
                 else:
+                    if process is not None:
+                        self.resident = (process, saved)
                     receipt(Replay("saved", len(prefix), read))
             if not cancel.is_set():
                 yield from generate()
