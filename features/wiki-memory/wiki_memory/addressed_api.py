@@ -10,7 +10,7 @@ from threading import Event,RLock
 import time
 
 from .backend import parse_frames
-from .canonical_projection import canonical_prefix, request_segment
+from .canonical_projection import canonical_prefix, dynamic_tools, request_segment
 from .loop import ProtocolError, encode
 from .model_image import Images, canonical, key
 from .native_image_transport import import_image
@@ -126,7 +126,7 @@ class AddressedAPI:
                         # The trusted text-only renderer has a logical limit
                         # independent of the native engine's physical window.
                         force=renderer.force_text(selected)
-                        full,thinking,max_new=renderer.prepare(m,t,kw,req.get("max_tokens"),
+                        full,thinking,max_new=renderer.prepare(m,dynamic_tools(t) if dynamic else t,kw,req.get("max_tokens"),
                                                                force=force,req=req,cancel=cancel)
                         if dynamic:
                             full=[*prefix.ids,*full]

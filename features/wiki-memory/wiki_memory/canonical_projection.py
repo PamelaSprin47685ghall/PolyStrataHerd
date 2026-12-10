@@ -72,7 +72,13 @@ def request_segment(pages,payload):
         raise ValueError("the request does not preserve the canonical Wiki frames")
     if payload.get("tools")==schemas() and payload.get("reasoning_effort")=="none":
         return payload,False
-    # The standalone native renderer will put the actual effort and function
-    # signatures in its normal system header, immediately after the immutable
-    # Wiki prefix. No external schema text is built into persistent state.
+    # The standalone native renderer will put the actual effort and public
+    # signatures in its normal system header after the immutable Wiki prefix.
+    # The persistent Wiki itself already carries the internal signatures.
     return {**payload,"messages":messages[len(wiki):]},True
+
+
+def dynamic_tools(tools):
+    """Late native render needs public schemas only; parsing still sees all tools."""
+    internal={s["function"]["name"] for s in schemas()}
+    return [t for t in tools if (t.get("function") or t).get("name") not in internal]

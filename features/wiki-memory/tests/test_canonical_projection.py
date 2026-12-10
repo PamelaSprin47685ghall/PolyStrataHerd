@@ -1,6 +1,6 @@
 import unittest
 
-from wiki_memory.canonical_projection import plan_prefix, request_segment
+from wiki_memory.canonical_projection import plan_prefix, request_segment, dynamic_tools
 from wiki_memory.loop import schemas, wiki_projection
 
 
@@ -33,3 +33,9 @@ class TestCanonicalProjection(unittest.TestCase):
         self.assertEqual(varied["messages"],wiki_projection(pages)+read)
         with self.assertRaisesRegex(ValueError,"canonical Wiki"):
             request_segment({"A":"changed"},varied)
+
+
+    def test_external_segment_does_not_repeat_the_fixed_tools(self):
+        external={"type":"function","function":{"name":"check"}}
+        self.assertEqual(dynamic_tools(schemas()+[external]),[external])
+        self.assertEqual(dynamic_tools(schemas()),[])
