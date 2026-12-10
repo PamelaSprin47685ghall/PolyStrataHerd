@@ -6,7 +6,7 @@ import shlex
 import subprocess
 
 from prepare_driver import prepare, prepare_state_probe
-from prepare_qsa_probe import prepare_qsa_gdn
+from prepare_qsa_probe import prepare_qsa_raw_tape
 
 
 def unique(items, label):
@@ -59,7 +59,7 @@ def main():
         raise ValueError("unrecognized shell wrapping in native link recipe")
     jobs = [recipe("main.cpp", prepare_state_probe if args.qsa_probe else prepare)]
     if args.qsa_probe:
-        jobs.append(recipe("qwen4.cpp", prepare_qsa_gdn))
+        jobs.append(recipe("qwen4.cpp", prepare_qsa_raw_tape))
     for obj_orig, obj, *_ in jobs:
         obj_idx = unique((i for i, t in enumerate(link) if t.endswith(".o")
                          and Path(build, t).resolve() == obj_orig), "original object")

@@ -385,3 +385,21 @@ computed the 71-token append. After the model deleted that last page, a
 third process restored the same 684-token Wiki; its first request read
 only the 30-token query tail. The deleted page answered UNKNOWN and the
 unrelated page still recalled its exact label.
+
+### Raw QSA material for arbitrary token-boundary edits (diagnostic)
+
+The isolated `--qsa-probe` driver can write a private all-layer raw indexer
+tape using `HERD_WIKI_QSA_RAW_TAPE` on a fresh sequential text-only prefill.
+The engine's ordinary checkpoint keeps only the unfinished group, which is
+not enough to derive new cross-boundary pools after a non-aligned edit.
+`research/splice_qsa_rows.py` combines existing rows and donor rows without
+rerunning their forward pass: it preserves V bytes, rebases K, and pools
+raw indexer projections in the new order including the unfinished tail.
+The tool is not a serving feature or an alternative to native mutable KV.
+
+On Qwen4-35B-A3B UD-IQ2_M Q8, a fixed 384-token native-rendered fixture
+captured 96 complete blocks at each of its ten QSA layers. The unmoved
+K/V planes matched byte-for-byte; the reconstructed QSA planes matched
+native at combined absolute and relative tolerances of 3e-5 (maximum
+absolute error 4.46e-5). This checks the serializer and source projections.
+It does not establish edited answer quality, persistence, or GDN updates.

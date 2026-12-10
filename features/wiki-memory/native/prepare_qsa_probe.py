@@ -137,3 +137,36 @@ QSA_WRITE = r"""            const char* wiki_scores = std::getenv("HERD_WIKI_QSA
             }
             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
 """
+
+
+# Capture all text-only raw QSA keys before the circular staging buffer
+# discards them. Kept in the diagnostic build; no normal engine I/O.
+RAW_TAPE = r'''    if (const char* path = std::getenv("HERD_WIKI_QSA_RAW_TAPE")) {
+        const auto layer = &B - blocks_.data();
+        if (at || baxes || first != pos || layer < 0 || layer >= n_layer_ ||
+            pos < 0 || n <= 0 || pos + n > 32768 || idx_dim_ <= 0 || idx_dim_ > 4096)
+            throw std::runtime_error("wiki raw tape requires bounded sequential text-only QSA");
+        std::vector<float> raw((size_t) n * idx_dim_), weight(idx_dim_);
+        ck(cudaStreamSynchronize(cs(st_)), "wiki qsa raw tape fence");
+        ck(cudaMemcpy(raw.data(), idx_kraw_, raw.size() * sizeof(float), cudaMemcpyDeviceToHost), "wiki qsa raw tape");
+        ck(cudaMemcpy(weight.data(), fp(B.idx_k_norm), weight.size() * sizeof(float),
+                      cudaMemcpyDeviceToHost), "wiki qsa raw tape norm");
+        std::ofstream out(path, std::ios::binary | std::ios::app);
+        const uint32_t header[] = {0x31515357, (uint32_t) layer, (uint32_t) pos,
+            (uint32_t) n, (uint32_t) idx_dim_, (uint32_t) B.idx_block, (uint32_t) n_rot_};
+        const float hparams[] = {theta_scale_, rms_eps_};
+        out.write((const char*) header, sizeof header);
+        out.write((const char*) hparams, sizeof hparams);
+        out.write((const char*) weight.data(), weight.size() * sizeof(float));
+        out.write((const char*) raw.data(), raw.size() * sizeof(float));
+        if (!out) throw std::runtime_error("cannot write wiki raw QSA tape");
+    }
+'''
+
+
+def prepare_qsa_raw_tape(source):
+    text = prepare_qsa_gdn(source)
+    anchor = '    // Private diagnostic build only. Capture the first QSA layer on a'
+    if text.count(anchor) != 1:
+        raise ValueError("ambiguous raw QSA tape insertion point")
+    return text.replace(anchor, RAW_TAPE + anchor, 1)
