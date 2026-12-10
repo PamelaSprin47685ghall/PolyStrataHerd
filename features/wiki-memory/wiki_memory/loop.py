@@ -319,7 +319,13 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8,
             # A native sampler name mask removes the need to re-render these tools.
             if text:
                 append_turn(messages, "".join(text), ())
-            messages.append({"role": "user", "content": "Finish the pending Wiki maintenance now. Do not repeat the answer."})
+            messages.append({
+                "role": "user",
+                "content": "Complete the required Wiki maintenance. Use wiki__keep unless "
+                           "the user's actual messages provide new long-term facts or request a "
+                           "change. Never store this reminder, generated answers, or guesses. "
+                           "Do not repeat the answer.",
+            })
             repair = True
             repaired_stop = first is None
             continue

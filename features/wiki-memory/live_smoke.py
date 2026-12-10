@@ -53,14 +53,19 @@ def main():
         turn("replace", f"Update your Wiki: the fictional project {marker} access label is now {newer}. Replace the obsolete label.")
         values = "\n".join(Store(db).read("writer").pages.values())
         assert newer in values and older not in values, "canonical Wiki still contains the obsolete value"
+        before = Store(db).read("writer").pages
         got = turn("recall-new", ask)
         assert newer in got and older not in got, "fresh chat did not recall the replacement"
+        assert Store(db).read("writer").pages == before, "recall mutated the Wiki"
         got = turn("different-key", ask, key="other")
         assert newer not in got and older not in got and "UNKNOWN" in got.upper(), "unexpected cross-key answer"
+        assert Store(db).read("other").pages == {}, "unknown query created Wiki content"
         turn("delete", f"Forget fictional project {marker} completely. Remove its page from your persistent Wiki.")
-        assert marker not in str(Store(db).read("writer").pages), "the Wiki still contains the deleted project"
+        before = Store(db).read("writer").pages
+        assert marker not in str(before), "the Wiki still contains the deleted project"
         got = turn("after-delete", ask)
         assert newer not in got and older not in got and "UNKNOWN" in got.upper(), "deleted value reappeared"
+        assert Store(db).read("writer").pages == before, "recall after deletion mutated the Wiki"
     print("LIVE_WIKI_SMOKE_PASS", flush=True)
 
 
