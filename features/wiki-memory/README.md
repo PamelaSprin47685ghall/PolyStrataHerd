@@ -156,7 +156,11 @@ quantization, but may trade prefill throughput for lower pinned RAM. The chosen
 mode is part of the native image identity; use the same setting when reopening.
 
 
-Writes evolve recurrent state from the real maintenance receipts. They patch
+Writes evolve recurrent state from the real maintenance receipts. A replacement
+uses the actual receipt's attention rows when its tool result contains a unique
+token-identical donor span. Otherwise a private staged read and bounded seam
+projection supply compatible rows, without advancing the persistent recurrent
+state past the real receipt. Writes patch
 only the affected logical row map, keep the unaffected physical pages, and
 reassemble the incomplete QSA block from raw rows. A canonical tail append can
 project the new page directly at its actual Wiki boundary without encoding
@@ -190,7 +194,12 @@ This seeds synthetic pages, builds a 2,345-token logical prefix with 30 cyclic
 GDN and 10 sparse QSA layers, and checks exact recall before and after the
 process restarts with a 256-token read window. No prebuilt replay is used.
 The manifest and SQLite revision must be unchanged by the restart read.
-Use `--mapped-experts` if needed for the test host.
+Use `--mapped-experts` if needed for the test host. The same fixture with
+`--lifecycle --read-context 1024` starts with an empty Wiki and checks create,
+in-place variable-length replacement, delete followed by different content,
+and restart reads against exact synthetic values. It also checks that the
+public SSE stream terminates successfully with the expected public tool
+arguments and no private tool frames.
 
 ## GDN equilibrium oracle
 

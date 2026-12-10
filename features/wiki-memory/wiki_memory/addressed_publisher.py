@@ -4,7 +4,7 @@ from threading import RLock
 
 from .addressed_write import advance
 from .canonical_projection import CONTROL, canonical_prefix
-from .donor_rows import rows as donor_rows
+from .donor_rows import exact_span, rows as donor_rows
 from .image_publish import stage_revision
 from .loop import Call, ProtocolError, append_turn, encode, execute, result_message, schemas, wiki_projection
 from .model_image import Images
@@ -38,7 +38,7 @@ def render_revision(step, renderer, before=None):
         m,t,kw=openai_to_messages({"messages":frames,"tools":schemas(),"reasoning_effort":"none"})
         return m,t,kw,tuple(renderer.encode_prompt(m,t,kw,store=False))
 
-    _,_,_,receipt=render()
+    m,t,kw,receipt=render()
     floor=len(before.ids)
     if receipt[:floor]!=before.ids:
         raise ValueError("the maintenance receipt did not preserve the Wiki prefix")
@@ -46,6 +46,16 @@ def render_revision(step, renderer, before=None):
     donors=[]
     repair=()
     if changed:
+        if step.operation=="replace":
+            # Use the actual successful receipt when it represents the target
+            # IDs exactly. Synthetic reads are only a donor fallback, not an
+            # extra source of authority and never part of the committed state.
+            result_start=renderer.resolve_prefix(
+                {"messages":len(frames)-1},m,t,kw,list(receipt)).get("tokens")
+            if type(result_start) is int:
+                direct=exact_span(changed,receipt,result_start,floor)
+                if direct is not None:
+                    return after,receipt,change,(direct,),()
         read=Call("wiki-staged-read","wiki__read",encode({"title":step.title}))
         result=execute(new,read)
         if not result["ok"]:

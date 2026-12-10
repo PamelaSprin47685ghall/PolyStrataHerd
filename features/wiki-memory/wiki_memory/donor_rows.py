@@ -9,6 +9,20 @@ def _unique(haystack,needle):
     return first,first+len(needle)
 
 
+def exact_span(wanted, receipt, start, base):
+    """Locate exactly one token-identical span inside a verified tool result."""
+    wanted=tuple(wanted)
+    if not wanted or not 0<=base<=start<=len(receipt):
+        return None
+    witness=tuple(receipt[start:])
+    matches=(i for i in range(len(witness)-len(wanted)+1)
+             if witness[i:i+len(wanted)]==wanted)
+    match=next(matches,None)
+    if match is None or next(matches,None) is not None:
+        return None
+    return start+match-base,len(wanted)
+
+
 def rows(target, interval, receipt, read_interval, base, *, payload, token_bytes, limit=128):
     """Return donors in target order and the exact missing Wiki token IDs.
 
