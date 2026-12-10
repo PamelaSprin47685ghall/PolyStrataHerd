@@ -66,7 +66,7 @@ class AddressedAPI:
     """
 
     def __init__(self,db,objects,model_identity,renderer_factory,engine_factory,
-                 reader,*,name_gate=True):
+                 reader,*,name_gate=True,scratch=None):
         self.db=db
         self.root=Path(objects)
         self.model=model_identity
@@ -74,6 +74,7 @@ class AddressedAPI:
         self.engine_factory=engine_factory
         self.reader=Path(reader).resolve(strict=True)
         self.name_gate=name_gate
+        self.scratch=Path(scratch).resolve(strict=True) if scratch else None
         self.lock=RLock()
 
     def wiki_turn(self,payload,namespace,revision,wiki_messages,*,first_maintenance):
@@ -93,7 +94,7 @@ class AddressedAPI:
                 image=depot.load(snapshot.model_image,revision=revision,model=self.model,token_digest=prefix.sha)
                 if len(prefix.ids)!=len(image.layout):
                     raise ValueError("the addressed Wiki image has incorrect row count")
-                with tempfile.TemporaryDirectory(prefix="wiki-api-") as tmp:
+                with tempfile.TemporaryDirectory(prefix="wiki-api-",dir=self.scratch) as tmp:
                     tmp=Path(tmp)
                     def link(blob,_name):
                         with depot.open(blob):

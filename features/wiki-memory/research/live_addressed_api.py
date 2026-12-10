@@ -1,0 +1,132 @@
+"""Smoke addressed reads through the actual Chat Completions gateway."""
+import argparse
+from contextlib import contextmanager, closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+from threading import Thread
+from urllib.request import Request,urlopen
+
+import numpy as np
+from serve import server as native
+from serve.frontend import ChatTemplate
+from tools.gguf_reader import GGUFFile
+
+from checkpoint_smoke import parse
+from exact_answer import matches
+from qsa_raw_tape import read_tape
+from wiki_memory.addressed_api import AddressedAPI
+from wiki_memory.canonical_projection import plan_request_prefix
+from wiki_memory.loop import wiki_projection,schemas,ProtocolError
+from wiki_memory.model_image import Images,ModelImage,PageData,digest,canonical
+from wiki_memory.row_map import Layout,Span
+from wiki_memory.server import Gateway
+from wiki_memory.store import Store,Keys
+from wiki_memory.weight_identity import identity
+
+
+def smoke(args):
+    p=args.out.resolve()
+    p.mkdir(mode=0o700,parents=True,exist_ok=False)
+    tok=native.load_tokenizer(args.tokenizer)
+    template=ChatTemplate(args.tokenizer/"chat_template.jinja")
+    def renderer():
+        svc=native.Service(native.MockEngine(tok,[""]),tok,template,model_name="qwen4",fit_max_tokens=False)
+        svc.set_family("qwen4")
+        return svc
+
+    pages={"Project Marigold":"crimson-82","Project Birch":"silver-harbor-89","Archive":"Unrelated archive. "*680}
+    text="Do not change the Wiki. Give only the current Project Marigold and Project Birch labels, in that order, comma-separated."
+    request={"model":"qwen4","messages":[{"role":"user","content":text}],"temperature":0,
+             "reasoning_effort":"none","max_completion_tokens":196}
+    seed=plan_request_prefix(pages,{**request,"messages":wiki_projection(pages)+request["messages"],
+                                  "tools":schemas()},renderer())
+    n=len(seed.ids)
+    if not 2052<n<3775:
+        raise ValueError(f"addressed sparse witness outside planned window: {n}")
+    weights=identity(args.weights,lambda path:GGUFFile(path).metadata)
+    with args.engine.open("rb") as file:
+        engine_sha=hashlib.file_digest(file,"sha256").hexdigest()
+    model=digest(canonical([weights,engine_sha,"actual-addressed-api-q8"]))
+    flags=["--model",str(args.weights.resolve()),"--serve","--batch","0","--no-draft",
+           "--lookup","0","--max-context","4096","--prompt-batch","64","--kv","q8_0",
+           "--threads","4","--vram-reserve-mib","1536","--no-graphs"]
+    runtime=dict(HERD_MODULES="none",STRATA_GPU_EXPERTS="768",STRATA_KEEP_LEFTOVERS="1",
+                 STRATA_OOMD_ROOM="0")
+    env=dict(os.environ,**runtime,HERD_WIKI_QSA_RAW_TAPE=str(p/"seed.raw"),
+             HERD_WIKI_EXPORT_FIRST="0",HERD_WIKI_EXPORT_COUNT=str(n),
+             HERD_WIKI_EXPORT_PATH=str(p/"seed.rows"),HERD_WIKI_EXPORT_STATE=str(p/"seed.state"))
+    req="GEN 0 prefill=1 "+",".join(map(str,seed.ids))+"\nWIKI_EXPORT_ROWS 1\nWIKI_EXPORT_STATE 1\nQUIT\n"
+    with (p/"seed.out").open("x") as out,(p/"seed.log").open("x") as err:
+        subprocess.run([str(args.engine.resolve()),*flags],input=req,text=True,stdout=out,stderr=err,
+                       env=env,check=True,timeout=240)
+    first,=parse((p/"seed.out").read_text())
+    assert first["reused"]==0 and first["read"]==n
+    with (p/"seed.raw").open("rb") as file:
+        raw,_,_=read_tape(file,count=n,layers=range(3,40,4))
+    np.save(p/"seed.index.npy",raw,allow_pickle=False)
+    tail=raw[:,-(n%4):] if n%4 else None
+    depot=Images(p/"objects","smoke")
+    def put(path):
+        with (p/path).open("rb") as f:
+            return depot.put(f)
+    shape=PageData(n,put("seed.rows"),put("seed.index.npy"))
+    physical=digest(canonical([shape.rows,shape.kv,shape.index]))
+    image=ModelImage(Layout((Span(physical,0,n,0),)),{physical:shape},put("seed.state"),
+                     seed.sha,model,1,depot.put_bytes(tail.tobytes()) if tail is not None else None)
+    db=Store(p/"wiki.sqlite")
+    db.commit("smoke",db.read("smoke"),pages,model_image=depot.seal(image))
+    with (p/"token-bytes.hex").open("x") as f:
+        for i in range(len(tok.tokens)): f.write(tok.token_bytes(i).hex()+"\n")
+
+    class Engine(native.StrataEngine):
+        @staticmethod
+        def sampling_keys(sampling,*,hy4=False):
+            base=native.StrataEngine.sampling_keys(sampling,hy4=hy4)
+            return base+(" wiki_name_gate=1" if sampling.get("_herd_wiki_name_gate") is True else "")
+
+    @contextmanager
+    def engine_factory(environ):
+        env=dict(environ,**runtime,HERD_WIKI_TOKEN_BYTES=str(p/"token-bytes.hex"))
+        log=p/("request-"+str(len(list(p.glob("request-*.log")))+1)+".log")
+        with closing(Engine(str(args.engine.resolve()),flags,env=env,log=str(log))) as engine:
+            if engine.info.get("wiki_name_gate")!=1:
+                raise ProtocolError("missing native first-name gate")
+            svc=native.Service(engine,tok,template,model_name="qwen4",fit_max_tokens=False)
+            svc.set_family("qwen4")
+            yield svc
+
+    class ReadOnly:
+        def prepare(self,*args):
+            raise ProtocolError("writes are intentionally excluded from this read smoke")
+
+    api=AddressedAPI(db,p/"objects",model,renderer,engine_factory,args.reader,scratch=p.parent)
+    secret="synthetic-addressed-api-test"
+    keys=Keys({digest(secret.encode()):"smoke"})
+    with Gateway(("127.0.0.1",0),db,keys,api,"qwen4",publisher=ReadOnly()) as gw:
+        th=Thread(target=gw.serve_forever,daemon=True); th.start()
+        try:
+            uri="http://127.0.0.1:"+str(gw.server_address[1])+"/v1/chat/completions"
+            wire=Request(uri,data=json.dumps(request).encode(),headers={"Content-Type":"application/json",
+                       "Authorization":"Bearer "+secret})
+            with urlopen(wire,timeout=390) as f:
+                result=json.load(f)
+        finally:
+            gw.shutdown()
+            th.join()
+    (p/"response.json").write_text(json.dumps(result,indent=2))
+    ans=result["choices"][0]["message"]
+    data={"correct":matches(ans["content"],"crimson-82","silver-harbor-89"),"result":result}
+    print(json.dumps(data,indent=2))
+    assert data["correct"] and "tool_calls" not in ans
+    assert len(list(p.glob("request-*.log")))>=2  # maintenance then answer
+    assert db.read("smoke").revision==1
+
+
+if __name__=="__main__":
+    cli=argparse.ArgumentParser(description=__doc__)
+    for name in ("engine","weights","tokenizer","reader","out"):
+        cli.add_argument("--"+name,required=True,type=Path)
+    smoke(cli.parse_args())
