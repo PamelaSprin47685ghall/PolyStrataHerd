@@ -288,3 +288,15 @@ with `check_gdn_probe.py --state-out`, pass it as
 `HERD_WIKI_GDN_HEAD0_REPLACEMENT`, and verify the resulting capture with
 `check_gdn_probe.py --state-expected`. These variables are only for the
 diagnostic build and must not be used by a gateway serving real requests.
+
+A separate same-position K/V splice probe uses the stock native archive
+row geometry. It captures four donor rows from an isolated four-token
+input (`HERD_WIKI_KV_CAPTURE_PAGE0`), restores a different 2,051-token
+archive, and replaces rows 0–3 immediately before reading one suffix
+token (`HERD_WIKI_KV_APPLY_PAGE0`). Readback
+(`HERD_WIKI_KV_READBACK`) verified all 64,000 changed bytes matched the
+donor exactly, and rows 4–7 were identical to the unmodified control.
+Both restore arms reported 2,051 reused and one read. This deliberately
+does not replace the rest of the causal state, test changed-Wiki recall,
+or persist the mixed snapshot. A normal name-gate driver does not
+compile any of these write controls.

@@ -5,7 +5,7 @@ from pathlib import Path
 import shlex
 import subprocess
 
-from prepare_driver import prepare
+from prepare_driver import prepare, prepare_state_probe
 from prepare_qsa_probe import prepare_qsa_gdn
 
 
@@ -57,7 +57,7 @@ def main():
         link = link[:-2]
     if set(link) & {"&&", "||", ";", "|", "<", ">"}:
         raise ValueError("unrecognized shell wrapping in native link recipe")
-    jobs = [recipe("main.cpp", prepare)]
+    jobs = [recipe("main.cpp", prepare_state_probe if args.qsa_probe else prepare)]
     if args.qsa_probe:
         jobs.append(recipe("qwen4.cpp", prepare_qsa_gdn))
     for obj_orig, obj, *_ in jobs:

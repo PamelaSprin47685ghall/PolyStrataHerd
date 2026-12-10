@@ -61,3 +61,55 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# These hooks are compiled only into isolated diagnostics; a normal name-gate
+# driver never honors state-write environment variables.
+KV_PROBE = (
+    ("        r.resume = kept.resume(ids);", r'''        r.resume = kept.resume(ids);
+        if (const char* path = std::getenv("HERD_WIKI_KV_APPLY_PAGE0")) {
+            if (r.resume != 2051 || n != 2052 || prefill_only || !pictures.at.empty() || !engine.row_bytes())
+                throw std::runtime_error("wiki KV probe requires the 2051/1 synthetic replay");
+            if (engine.row_bytes() > (1u << 20))
+                throw std::runtime_error("wiki KV probe row size is not supported");
+            const auto bytes = (std::streamsize) (4 * engine.row_bytes());
+            std::vector<uint8_t> rows((size_t) bytes);
+            std::ifstream in(path, std::ios::binary);
+            if (!in.read((char*) rows.data(), bytes) || in.peek() != std::char_traits<char>::eof())
+                throw std::runtime_error("invalid wiki page0 K/V replacement size");
+            engine.load_rows(rows.data(), 0, 4, 0, 4);
+        }
+        if (const char* path = std::getenv("HERD_WIKI_KV_READBACK")) {
+            if (r.resume != 2051 || n != 2052 || prefill_only || !pictures.at.empty() || !engine.row_bytes()
+                || engine.row_bytes() > (1u << 20))
+                throw std::runtime_error("wiki KV readback requires the 2051/1 synthetic replay");
+            const auto bytes = (std::streamsize) (4 * engine.row_bytes());
+            std::vector<uint8_t> rows((size_t) bytes);
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            for (int first : {0, 4}) {
+                engine.save_rows(first, 4, rows.data());
+                out.write((const char*) rows.data(), bytes);
+            }
+            if (!out) throw std::runtime_error("cannot write wiki K/V readback");
+        }'''),
+    ('        if (prefill_only) {\n            r.finish = "stop";', r'''        if (prefill_only) {
+            if (const char* path = std::getenv("HERD_WIKI_KV_CAPTURE_PAGE0")) {
+                if (n != 4 || !pictures.at.empty() || !engine.row_bytes() || engine.row_bytes() > (1u << 20))
+                    throw std::runtime_error("wiki K/V donor requires a four-token text-only prefill");
+                const auto bytes = (std::streamsize) (4 * engine.row_bytes());
+                std::vector<uint8_t> rows((size_t) bytes);
+                engine.save_rows(0, 4, rows.data());
+                std::ofstream out(path, std::ios::binary | std::ios::trunc);
+                out.write((const char*) rows.data(), bytes);
+                if (!out) throw std::runtime_error("cannot write wiki K/V donor");
+            }
+            r.finish = "stop";'''),
+)
+
+
+def prepare_state_probe(raw):
+    text = prepare(raw)
+    for before, after in KV_PROBE:
+        if text.count(before) != 1:
+            raise ValueError(f"ambiguous native state probe anchor: {before!r}")
+        text = text.replace(before, after, 1)
+    return text
