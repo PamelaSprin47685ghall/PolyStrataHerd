@@ -135,3 +135,25 @@ Singular or poorly conditioned systems fail instead of quietly inventing state.
 ```sh
 python3 features/wiki-memory/research/test_equilibrium.py
 ```
+
+### Reproduce the native archive gate
+
+`checkpoint_smoke.py` runs the stock single-slot engine three ways: continue
+in the process that saved the state, restore in a fresh process, and evaluate
+the full input cold. Give it a JSON array of 2,052 native token IDs (or set
+`--prefix` for a different boundary). For Qwen4 with QSA ratio 4/top-k 2048,
+2,051 prefix IDs plus one appended ID exercise the first length at which
+not all pooled blocks fit. Length alone is not a trace of a specific kernel.
+
+```sh
+python3 features/wiki-memory/checkpoint_smoke.py \
+  --tokens ids.json --out /path/to/private-new-dir /path/to/strata-poly /path/to/model.gguf \
+  --max-context 2112 --prompt-batch 64 --kv q8_0 --no-graphs
+```
+
+The harness records binary, model and input digests, raw engine receipts
+and per-arm counters. It fails unless live and restored each reuse 2,051 and
+read 1, cold reads all 2,052, and all eight greedy continuation IDs agree.
+This checks native cross-process replay, not durable gateway cache integration,
+full-vocabulary logit parity or an edited-Wiki fast path. Use synthetic input;
+a native state archive may contain prompt IDs. Keep the output private.
