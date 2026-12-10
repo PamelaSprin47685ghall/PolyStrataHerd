@@ -117,6 +117,7 @@ def execute(pages: dict[str, str], call: Call) -> dict:
             if title in pages:
                 raise ValueError("page already exists")
             pages[title] = args["body"]
+            return {"ok": True, "title": title, "created_body": pages[title]}
         elif title not in pages:
             raise ValueError("page not found")
         elif name == "read":
@@ -132,6 +133,9 @@ def execute(pages: dict[str, str], call: Call) -> dict:
             if len(replacement.encode()) > 256 * 1024:
                 raise ValueError("resulting page too large")
             pages[title] = replacement
+            # The committed new text is also the donor span for native KV
+            # surgery. Do not copy the full page or echo the obsolete value.
+            return {"ok": True, "title": title, "new_string": new}
         return {"ok": True, "title": title}
     except ValueError as exc:
         # Never put untrusted model arguments or old values in an error receipt.

@@ -36,6 +36,18 @@ class Script:
 
 
 class WikiTest(unittest.TestCase):
+    def test_write_receipt_contains_only_the_committed_donor_text(self):
+        pages = {}
+        created = execute(pages, call("create", title="p", body="A old Z"))
+        self.assertEqual(created, {"ok": True, "title": "p", "created_body": "A old Z"})
+        replaced = execute(pages, call("replace", title="p", old_string="old", new_string="新"))
+        self.assertEqual(replaced, {"ok": True, "title": "p", "new_string": "新"})
+        self.assertEqual(pages, {"p": "A 新 Z"})
+        refused = execute(pages, call("replace", title="p", old_string="old", new_string="ghost"))
+        self.assertFalse(refused["ok"])
+        self.assertNotIn("new_string", refused)
+        self.assertEqual(pages, {"p": "A 新 Z"})
+
     def setUp(self):
         self.root = self.enterContext(TemporaryDirectory())
         self.store = Store(Path(self.root) / "wiki.db")
