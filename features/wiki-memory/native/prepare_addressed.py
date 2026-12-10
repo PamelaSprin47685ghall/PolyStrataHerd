@@ -71,6 +71,8 @@ ADDRESSED = r'''    if (const char* dir = std::getenv("HERD_WIKI_ADDRESSED_DIR")
             throw std::runtime_error("invalid addressed QSA output");
         h2d(att_, readout.data(), readout.size()*sizeof(float));
         ck(cudaStreamSynchronize(cs(st_)), "addressed QSA readout fence");
+        in.close();
+        discard_wiki_exchange(input, output);
         std::fprintf(stderr, "strata-poly: wiki addressed QSA layer=%d pos=%lld new_rows=%d\n", il, (long long) pos, n);
     } else ''' + READOUT.strip()
 

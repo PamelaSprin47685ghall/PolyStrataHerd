@@ -10,11 +10,13 @@ INC = """#include <cerrno>
 extern char **environ;
 
 namespace {
-void discard_cycle_exchange(const std::string& input, const std::string& output) {
+void discard_wiki_exchange(const std::string& input, const std::string& output) {
     // Successful layer exchanges have no downstream readers. Keep only the
     // current layer on disk (or tmpfs); the host owns failure cleanup.
-    if (std::remove(input.c_str()) != 0 || std::remove(output.c_str()) != 0)
-        throw std::runtime_error("could not retire cyclic Wiki layer exchange");
+    const int input_status = std::remove(input.c_str());
+    const int output_status = std::remove(output.c_str());
+    if (input_status != 0 || output_status != 0)
+        throw std::runtime_error("could not retire Wiki layer exchange");
 }
 }
 """
@@ -94,7 +96,7 @@ BODY = r"""    if (wiki_cycle) {
             !std::all_of(shared.begin(), shared.end(), [](float x) { return std::isfinite(x); }))
             throw std::runtime_error("invalid solved cyclic GDN state");
         in.close();
-        discard_cycle_exchange(input, output);
+        discard_wiki_exchange(input, output);
         std::vector<float> conv((size_t) 3 * conv_dim_);
         for (int c = 0; c < conv_dim_; ++c)
             for (int j = 0; j < 3; ++j)
@@ -256,7 +258,7 @@ ATTN_CYCLIC = r"""    if (const char* qsa_worker = pos == 0 && std::getenv("HERD
             !std::all_of(readout.begin(), readout.end(), [](float x) { return std::isfinite(x); }))
             throw std::runtime_error("invalid cyclic QSA output");
         in.close();
-        discard_cycle_exchange(input, output);
+        discard_wiki_exchange(input, output);
         h2d(att_, readout.data(), readout.size()*sizeof(float));
         ck(cudaStreamSynchronize(cs(st_)), "cyclic QSA readout fence");
         std::fprintf(stderr, "strata-poly: wiki cyclic QSA layer=%d rows=%d\n", il, n);
