@@ -7,6 +7,7 @@ import subprocess
 
 from packed_qsa_rows import Q8Geometry, relocate
 
+from exact_answer import matches
 from serve.frontend import ChatTemplate
 from serve.server import MockEngine, Service, load_tokenizer, openai_to_messages
 from wiki_memory.loop import Call, append_turn, encode, execute, result_message, schemas
@@ -145,14 +146,12 @@ def main():
                         (exact,(first,len(new)-first)), (approx,(boundary,len(new)-boundary))):
         assert (got["reused"],got["read"])==expect,(got,expect)
 
-    def good(result):
-        text = result["answer"]
-        return label in text and RETAINED in text and forbidden not in text
+    controls_pass = (matches(cold["answer"], label, RETAINED)
+                     and matches(exact["answer"], label, RETAINED)
+                     and matches(stale["answer"], stale_want, RETAINED))
 
-    controls_pass = (good(cold) and good(exact) and stale_want in stale["answer"]
-                     and RETAINED in stale["answer"] and label not in stale["answer"])
     result = dict(operation=args.operation, shifted_rows=suffix, donor=d, stale=stale, cold=cold, exact=exact, graft=approx,
-                  controls_pass=controls_pass, graft_quality_pass=controls_pass and good(approx),
+                  controls_pass=controls_pass, graft_quality_pass=controls_pass and matches(approx["answer"], label, RETAINED),
                   computed_rows=dict(cold=cold["read"], exact=exact["read"], graft=d["read"]+approx["read"]))
     if args.state_ablation:
         fresh_state, fresh_suffix = work / "fresh.state", work / "fresh.rows"
@@ -165,10 +164,10 @@ def main():
             actual = arm(name, [f"RESTORE {base}", gen(new)],
                          interval | {"HERD_WIKI_APPLY_CHANGED_ROWS":str(donor)} | opts)
             assert (actual["reused"],actual["read"]) == (boundary,len(new)-boundary)
-            return dict(**actual, quality_pass=good(actual))
+            return dict(**actual, quality_pass=matches(actual["answer"], label, RETAINED))
         result["ablation"] = {
             "oracle_rows_not_a_local_optimization":receipt["read"],
-            "exact_recurrent":compare_ablation("ablate-recurrent", {"HERD_WIKI_ORACLE_STATE":str(fresh_state)}),
+            "exact_serialized_state":compare_ablation("ablate-recurrent", {"HERD_WIKI_ORACLE_STATE":str(fresh_state)}),
             "exact_suffix_kv":compare_ablation("ablate-suffix-kv", {"HERD_WIKI_SHIFTED_SUFFIX":str(fresh_suffix)}),
         }
     (work / "report.json").write_text(json.dumps(result, indent=2))

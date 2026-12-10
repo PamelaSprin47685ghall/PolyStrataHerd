@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 
+from exact_answer import matches
 from serve.frontend import ChatTemplate
 from serve.server import MockEngine, Service, load_tokenizer, openai_to_messages
 from wiki_memory.loop import Call, append_turn, encode, execute, result_message, schemas
@@ -105,14 +106,12 @@ def main():
                         (exact,(first,len(new)-first)), (approx,(boundary,len(new)-boundary))):
         assert (got["reused"],got["read"])==expect,(got,expect)
 
-    def good(result):
-        text = result["answer"]
-        return label in text and RETAINED in text and OLD not in text
+    controls_pass = (matches(cold["answer"], label, RETAINED)
+                     and matches(exact["answer"], label, RETAINED)
+                     and matches(stale["answer"], OLD, RETAINED))
 
-    controls_pass = (good(cold) and good(exact) and OLD in stale["answer"]
-                     and RETAINED in stale["answer"] and label not in stale["answer"])
     result = dict(donor=d, stale=stale, cold=cold, exact=exact, graft=approx,
-                  controls_pass=controls_pass, graft_quality_pass=controls_pass and good(approx),
+                  controls_pass=controls_pass, graft_quality_pass=controls_pass and matches(approx["answer"], label, RETAINED),
                   computed_rows=dict(cold=cold["read"], exact=exact["read"], graft=d["read"]+approx["read"]))
     (work / "report.json").write_text(json.dumps(result, indent=2))
     if not controls_pass:
