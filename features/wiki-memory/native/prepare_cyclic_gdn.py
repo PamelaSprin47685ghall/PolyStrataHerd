@@ -109,7 +109,7 @@ BODY = r"""    if (wiki_cycle) {
 def prepare_cyclic_qwen4(raw):
     text = prepare_unaligned_qwen4(raw)
     for old,new in ((FUNCTION, SETUP),(FUSED,FUSED.replace("if (!rows_of_", "if (!wiki_cycle && !rows_of_")),
-                    (BEFORE,BODY),(PLE_PREV,PLE_WRAP),(PLE_CONV,PLE_SEED),(ATTN_BRANCH,ATTN_CYCLIC)):
+                    (BEFORE,BODY),(PLE_PREV,PLE_WRAP),(PLE_CONV,PLE_SEED),(ATTN_BRANCH,ATTN_CYCLIC),(QSA_IDS,QSA_CAPTURE)):
         text = replace(text,old,new)
     return INC + text
 
@@ -204,3 +204,34 @@ ATTN_CYCLIC = r"""    if (const char* qsa_worker = pos == 0 && std::getenv("HERD
         std::fprintf(stderr, "strata-poly: wiki cyclic QSA layer=%d rows=%d\n", il, n);
     } else if (use_qsa) {
         head_norm_rope(idx_qraw_,"""
+
+
+QSA_IDS = """            q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8, vq8, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+"""
+QSA_CAPTURE = r"""            if (const char* path = std::getenv("HERD_WIKI_SPARSE_SELECTION")) {
+                if (il == 3 && !at && max_blocks > top_blocks && m > 0 && m <= 128 &&
+                    qsa_sel_cap_ > 0 && qsa_sel_cap_ <= 8192) {
+                    ck(cudaStreamSynchronize(cs(st_)), "wiki sparse receipt fence");
+                    std::vector<int32_t> ids((size_t) m*qsa_sel_cap_), counts(m);
+                    ck(cudaMemcpy(ids.data(), qsa_sel_ids_, ids.size()*sizeof(int32_t), cudaMemcpyDeviceToHost),
+                       "wiki sparse selected IDs");
+                    ck(cudaMemcpy(counts.data(), qsa_sel_count_, counts.size()*sizeof(int32_t), cudaMemcpyDeviceToHost),
+                       "wiki sparse selected counts");
+                    std::ofstream out(path, std::ios::binary | std::ios::app);
+                    for (int j = 0; j < m; ++j) {
+                        const int32_t count = counts[j];
+                        const int32_t position = (int32_t) (pos + off + j);
+                        const int32_t complete = (position + 1)/B.idx_block;
+                        if (complete <= top_blocks) continue;
+                        if (count != top_blocks*B.idx_block + (position + 1)%B.idx_block ||
+                            count > qsa_sel_cap_)
+                            throw std::runtime_error("invalid native sparse QSA selection");
+                        const int32_t header[] = {il, position, complete, top_blocks, count};
+                        out.write((const char*) header, sizeof header);
+                        out.write((const char*) (ids.data()+(size_t) j*qsa_sel_cap_),
+                                  count*sizeof(int32_t));
+                    }
+                    if (!out) throw std::runtime_error("cannot persist sparse QSA selection receipt");
+                }
+            }
+""" + QSA_IDS

@@ -451,3 +451,14 @@ states are now **bitwise equal**, and both arms executed all ten circular
 attention readouts. This addresses the observed round-off amplification on the
 short fixture; it is not evidence that sparse serving or durable publication
 has passed.
+
+The separate sparse replacement witness uses a 3,606-token query against a
+restored base, a remote updated label and retained label, and a nearby
+similarly named decoy. Layer 3 native QSA considered 901 complete blocks and
+selected 2,050 rows; the trace includes all changed/retained label rows.
+The evolved and cold arms returned the exact same two labels. The equal-K/V
+old-state arm returned two wrong labels. The evolved arm read 113 maintenance
+tokens plus 27 query tokens, but staged 57,279,360 host bytes for this slab
+fixture. That movement is not model computation, sparse device cache
+management, or a zero-copy claim. This check restores then edits the base;
+it is not a restart of an already published edited image.

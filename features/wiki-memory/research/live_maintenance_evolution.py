@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import os
 import subprocess
+import struct
 
 from serve.frontend import ChatTemplate
 from serve.server import MockEngine, Service, load_tokenizer, openai_to_messages
@@ -43,7 +44,7 @@ def native_slice(packed, raw, start, stop, g):
     return Rows(start, stop-start, b"".join(fields), raw[:, start:stop])
 
 
-def fixture(svc):
+def fixture(svc, *, sparse=False):
     title = "Project Marigold"
     keep = "silver-harbor-89"
     question = {"role": "user", "content": "Give only the current Project Marigold and Project Birch labels, in that order, comma-separated."}
@@ -69,7 +70,9 @@ def fixture(svc):
     # never by answer. Only the result is perturbed to locate the source span.
     old = "copper-fern-61"
     for label in ("crimson-82", "green-river-42", "violet-coral-318", "teal-87"):
-        pages = {title: old, "Project Birch": keep, "Archive": "Unrelated archive. " * 120}
+        pages = {title: old, "Project Birch": keep, "Archive": "Unrelated archive. " * (700 if sparse else 120)}
+        if sparse:
+            pages["Project Marigold Supplies"] = "bronze-coral-29"
         base = projection(pages)
         q_old = ids([*base, question])
         ment = [*base, {"role": "user", "content": "Change the stored Marigold label."}]
@@ -96,10 +99,44 @@ def fixture(svc):
         donor = [(i,i+len(put)) for i in range(max(base_end,donor_lo-4), min(len(receipt)-len(put)+1,donor_lo+5))
                  if receipt[i:i+len(put)] == put and i <= donor_lo < i+len(put)]
         if (len(donor) == 1 and put and left < old_last and new_last-left != old_last-left):
+            retained = ids([*projection({**pages, "Project Birch": "marker unlike any label"}), question])
+            keep_lo, keep_hi, _ = diff(q_new, retained)
             return dict(base=q_old[:base_end], prompt=q_new, end=target_end, receipt=receipt,
                         left=left, old_last=old_last,new_last=new_last, donor=donor[0],
-                        want=(label,keep), obsolete=old)
+                        retained=(keep_lo, keep_hi), want=(label,keep), obsolete=old)
     raise RuntimeError("no predetermined case had a unique actual Jinja donor span")
+
+
+def analyze_selection(path, fixture):
+    head = struct.Struct("<5i")
+    selected = None
+    with path.open("rb") as rec:
+        while record := rec.read(head.size):
+            if len(record) != head.size:
+                raise ValueError("truncated native sparse selection header")
+            layer, pos, candidates, budget, count = head.unpack(record)
+            if (layer != 3 or candidates <= budget or budget != 512 or
+                    count != budget*4 + (pos+1)%4):
+                raise ValueError("native trace did not use ordinary sparse QSA")
+            payload=rec.read(count*4)
+            if len(payload)!=count*4:
+                raise ValueError("truncated native sparse selected row IDs")
+            rows=struct.unpack(f"<{count}i",payload)
+            if tuple(sorted(set(rows)))!=rows or not 0<=rows[0]<=rows[-1]<=pos:
+                raise ValueError("invalid native sparse selected row order")
+            if pos==len(fixture["prompt"])-1:
+                if selected is not None:
+                    raise ValueError("ambiguous final query selection receipt")
+                visible=set(rows)
+                edited=list(range(fixture["left"],fixture["new_last"]))
+                kept=list(range(*fixture["retained"]))
+                selected=dict(position=pos, candidate_blocks=candidates,
+                              selected_count=count, edited=edited, retained=kept,
+                              edited_selected=bool(edited) and set(edited)<=visible,
+                              retained_selected=bool(kept) and set(kept)<=visible)
+    if selected is None:
+        raise ValueError("native sparse branch did not report final query selection")
+    return selected
 
 
 def run(args):
@@ -107,7 +144,7 @@ def run(args):
     p.mkdir(mode=0o700,parents=True,exist_ok=False)
     tok = load_tokenizer(args.tokenizer)
     svc = Service(MockEngine(tok, [""]), tok, ChatTemplate(args.tokenizer / "chat_template.jinja"))
-    f = fixture(svc)
+    f = fixture(svc, sparse=args.sparse)
     (p/"fixture.json").write_text(json.dumps(f,indent=2))
     env = dict(os.environ, HERD_MODULES="none", STRATA_GPU_EXPERTS="768",
                STRATA_KEEP_LEFTOVERS="1", STRATA_OOMD_ROOM="0")
@@ -147,7 +184,8 @@ def run(args):
     direct = gen("24 temperature=0 top_k=1",candidate)
     cold = go("cold",direct)[0]
     state = go("evolved",f"RESTORE {p/'base.state'}\n"+direct,
-               HERD_WIKI_SPLICE_EVOLUTION=str(p/"evolved.bin"),**opts)[0]
+               HERD_WIKI_SPLICE_EVOLUTION=str(p/"evolved.bin"),
+               **({"HERD_WIKI_SPARSE_SELECTION":str(p/"sparse.bin")} if args.sparse else {}),**opts)[0]
     stale = go("old-recurrence",f"RESTORE {p/'base.state'}\n"+direct,**opts)[0]
     def judge(row):
         return matches(tok.decode(row["tokens"]), *f["want"])
@@ -155,15 +193,21 @@ def run(args):
     for key in ("cold","updated_recurrence","old_recurrence"):
         row=report[key]
         row.update(text=tok.decode(row["tokens"]),correct=judge(row))
+    if args.sparse:
+        report["selection"] = analyze_selection(p/"sparse.bin", f)
+        report["kv_bytes_staged"] = len(result.packed) + result.raw_tail.nbytes
     print(json.dumps(report,indent=2),flush=True)
     (p/"report.json").write_text(json.dumps(report,indent=2))
     assert state["reused"]==f["end"] and state["read"]==len(candidate)-f["end"]
-    return judge(cold) and judge(state)
+    return (judge(cold) and judge(state) and
+            (not args.sparse or (report["selection"]["edited_selected"]
+                                 and report["selection"]["retained_selected"])))
 
 
 if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     for name in ("engine","weights","tokenizer","out"):
         cli.add_argument("--"+name,required=True,type=Path)
+    cli.add_argument("--sparse",action="store_true")
     args=cli.parse_args()
     raise SystemExit(0 if run(args) else 2)
