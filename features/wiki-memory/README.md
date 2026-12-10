@@ -531,3 +531,16 @@ read of the exact absent title in the query branch produced UNKNOWN and
 the retained label, using 111 new branch tokens and 3,580 reused rows.
 That is an explicit factual tool read, not postprocessing or a claim that
 unassisted deletion recall passed. These controls are not serving defaults.
+
+### Deletion contract
+
+Deletion is best-effort semantic supersession, not forensic erasure. The
+deleted page is no longer reachable through the committed logical layout.
+Historical model activations or obsolete on-disk objects can still contain
+traces. The acceptance criterion is that after installing a different or
+opposing current fact, those traces do not override the new fact. An isolated
+delete is not required to yield UNKNOWN; the diagnostic UNKNOWN experiments
+above remain fault-localization evidence, not a release gate. The acceptance
+fixture executes delete and create as two real operations, keeps an
+old-snapshot positive control, and compares local-edit output against the
+same newly authored cold Wiki.
