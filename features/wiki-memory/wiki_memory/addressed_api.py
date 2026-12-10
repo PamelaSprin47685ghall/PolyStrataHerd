@@ -37,7 +37,7 @@ def private_reader(program,directory,env):
 
 
 @contextmanager
-def addressed_reader(program,directory,depot,image,*,extra_env=None):
+def addressed_reader(program,directory,depot,image,*,extra_env=None,resident=None):
     """Expose one immutable image to an owned engine, without copying rows."""
     def object_path(blob):
         # Images.load validated each object's hash and private ownership.
@@ -46,7 +46,8 @@ def addressed_reader(program,directory,depot,image,*,extra_env=None):
     pages={page_id:{"native_rows":object_path(page.kv),"qsa_raw":object_path(page.index)}
            for page_id,page in image.pages.items()}
     (directory/"addressed.json").write_bytes(canonical({
-        "prefix_tokens":len(image.layout),"pages":pages,"layout":image.layout.manifest(),
+        "prefix_tokens":len(image.layout),"resident_prefix_tokens":len(image.layout) if resident is None else resident,
+        "pages":pages,"layout":image.layout.manifest(),
         "edited":[0,0],"retained":[0,0]}))
     env={k:v for k,v in os.environ.items() if not k.startswith(("HERD_","STRATA_"))}
     if extra_env:
@@ -61,6 +62,20 @@ def addressed_reader(program,directory,depot,image,*,extra_env=None):
         yield env
 
 
+def resident_query(prefix_length,prompt_length,generation,context,*,ratio=4,tail=16):
+    """Plan a small physical query; retain the raw-QSA pooling phase."""
+    if (any(type(n) is not int for n in (prefix_length,prompt_length,generation,context,ratio,tail))
+            or ratio<1 or tail<1 or generation<1 or not 1<=prefix_length<prompt_length):
+        raise ValueError("invalid addressed query window")
+    recent=prompt_length-prefix_length
+    local=prefix_length
+    if local+recent+generation>context:
+        local=min(local,tail+(prefix_length-tail)%ratio)
+    if local+recent+generation>context or recent+generation>512:
+        raise ValueError("the live request exceeds the private native working window")
+    return local
+
+
 class AddressedAPI:
     """No prefix-replay fallback: every addressed request needs a valid image.
 
@@ -70,7 +85,7 @@ class AddressedAPI:
     """
 
     def __init__(self,db,objects,model_identity,renderer_factory,engine_factory,
-                 reader,*,name_gate=True,scratch=None):
+                 reader,*,name_gate=True,scratch=None,resident_context=None):
         self.db=db
         self.root=Path(objects)
         self.model=model_identity
@@ -78,6 +93,7 @@ class AddressedAPI:
         self.engine_factory=engine_factory
         self.reader=Path(reader).resolve(strict=True)
         self.name_gate=name_gate
+        self.resident_context=resident_context
         self.scratch=Path(scratch).resolve(strict=True) if scratch else None
         self.lock=RLock()
 
@@ -100,16 +116,34 @@ class AddressedAPI:
                     raise ValueError("the addressed Wiki image has incorrect row count")
                 with tempfile.TemporaryDirectory(prefix="wiki-api-",dir=self.scratch) as tmp:
                     tmp=Path(tmp)
-                    with addressed_reader(self.reader,tmp,depot,image) as env:
-                        with self.engine_factory(env) as svc:
-                            cancel=Event()
-                            m,t,kw=openai_to_messages(req)
-                            force=svc.force_text(forced_call(req.get("tool_choice"),t))
-                            ids,thinking,max_new=svc.prepare(m,t,kw,req.get("max_tokens"),
+                    cancel=Event()
+                    m,t,kw=openai_to_messages(req)
+                    selected=forced_call(req.get("tool_choice"),t)
+                    prepared=None
+                    resident=len(prefix.ids)
+                    if self.resident_context is not None:
+                        # The trusted text-only renderer has a logical limit
+                        # independent of the native engine's physical window.
+                        force=renderer.force_text(selected)
+                        full,thinking,max_new=renderer.prepare(m,t,kw,req.get("max_tokens"),
                                                                force=force,req=req,cancel=cancel)
-                            if tuple(ids[:len(prefix.ids)])!=prefix.ids:
-                                raise ProtocolError("native request has a different Wiki prefix")
-                            import_image(svc.engine,prefix.ids)
+                        if tuple(full[:len(prefix.ids)])!=prefix.ids:
+                            raise ProtocolError("native request has a different Wiki prefix")
+                        resident=resident_query(len(prefix.ids),len(full),max_new,self.resident_context)
+                        prepared=(full[len(prefix.ids)-resident:],thinking,max_new)
+                    with addressed_reader(self.reader,tmp,depot,image,resident=resident) as env:
+                        with self.engine_factory(env) as svc:
+                            force=svc.force_text(selected)
+                            if prepared is None:
+                                ids,thinking,max_new=svc.prepare(m,t,kw,req.get("max_tokens"),
+                                                                   force=force,req=req,cancel=cancel)
+                                if tuple(ids[:len(prefix.ids)])!=prefix.ids:
+                                    raise ProtocolError("native request has a different Wiki prefix")
+                            else:
+                                ids,thinking,max_new=prepared
+                                if len(ids)+max_new>svc.engine.max_context:
+                                    raise ProtocolError("native context differs from addressed window")
+                            import_image(svc.engine,prefix.ids[-resident:])
 
                             def events():
                                 with closing(openai_chunks(svc,req,ids,thinking,t,max_new,cancel,

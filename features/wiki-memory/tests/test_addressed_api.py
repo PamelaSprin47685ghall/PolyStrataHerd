@@ -5,7 +5,7 @@ from threading import RLock
 import types
 import unittest
 
-from wiki_memory.addressed_api import import_image
+from wiki_memory.addressed_api import import_image, resident_query
 from wiki_memory.loop import ProtocolError
 
 
@@ -38,3 +38,14 @@ class TestImport(unittest.TestCase):
             with self.assertRaises(ProtocolError):
                 import_image(f,ids)
             self.assertEqual(f.proc.stdin.getvalue(),"")
+
+
+class TestResidentWindow(unittest.TestCase):
+    def test_external_prefix_retains_block_phase_and_real_tail(self):
+        self.assertEqual(resident_query(3579,3606,24,256),19)
+        self.assertEqual(resident_query(3579,3606,24,4096),3579)
+        self.assertEqual(resident_query(3564,3591,24,256),16)
+        with self.assertRaisesRegex(ValueError,"working window"):
+            resident_query(3579,3800,50,256)
+        with self.assertRaisesRegex(ValueError,"working window"):
+            resident_query(3500,4000,20,8192)
