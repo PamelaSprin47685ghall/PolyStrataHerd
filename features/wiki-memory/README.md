@@ -488,3 +488,9 @@ the contiguous import. Read accounting remains 3,579 reused / 27 read.
 This opt-in experiment does not claim fast GPU-native address selection:
 the CPU process-per-call witness took about 10.5 seconds of query prefill
 and 15.1 seconds to generate 14 tokens. It is not the public API default.
+
+The same fixture also runs through an owned, persistent Unix-socket reader
+(`--addressed --daemon`) rather than starting Python for every attention call.
+In the measured runs the 14 generated IDs were identical. Query prefill was
+14.44 s (versus 10.51 s process-per-call) and decode was 4.93 s (versus 15.12 s);
+one pair is not a stable latency benchmark and this remains a diagnostic.

@@ -18,7 +18,8 @@ def prepare_addressed_driver(raw):
 READOUT = '''    if (const char* qsa_worker = pos == 0 && std::getenv("HERD_WIKI_CYCLIC_GDN_DIR")'''
 ADDRESSED = r'''    if (const char* dir = std::getenv("HERD_WIKI_ADDRESSED_DIR")) {
         const char* worker = std::getenv("HERD_WIKI_ADDRESSED_WORKER");
-        if (!worker || *worker != '/' || !use_qsa || at || axes || first != pos ||
+        const char* socket = std::getenv("HERD_WIKI_ADDRESSED_SOCKET");
+        if ((!socket && (!worker || *worker != '/')) || !use_qsa || at || axes || first != pos ||
             n <= 0 || n > 128 || kv_ring() || basinkv_on() || opt_.kv_format != KvFmt::kQ8_0)
             throw std::runtime_error("invalid non-sparse or non-text Wiki addressed query");
         head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
@@ -48,16 +49,20 @@ ADDRESSED = r'''    if (const char* dir = std::getenv("HERD_WIKI_ADDRESSED_DIR")
         write_project(fp(B.idx_k_norm), idx_dim_);
         record.close();
         if (!record) throw std::runtime_error("addressed QSA projection record not written");
-        char* argv[] = {const_cast<char*>(worker), const_cast<char*>(dir), const_cast<char*>(input.c_str()),
-                        const_cast<char*>(output.c_str()), nullptr};
-        pid_t child = 0;
-        if (posix_spawn(&child, worker, nullptr, nullptr, argv, environ) != 0)
-            throw std::runtime_error("addressed QSA worker not started");
-        int status = 0;
-        pid_t waited;
-        do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
-        if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status))
-            throw std::runtime_error("addressed QSA worker failed");
+        if (socket) {
+            herd_wiki_diagnostic::addressed_call(socket, input, output);
+        } else {
+            char* argv[] = {const_cast<char*>(worker), const_cast<char*>(dir), const_cast<char*>(input.c_str()),
+                            const_cast<char*>(output.c_str()), nullptr};
+            pid_t child = 0;
+            if (posix_spawn(&child, worker, nullptr, nullptr, argv, environ) != 0)
+                throw std::runtime_error("addressed QSA worker not started");
+            int status = 0;
+            pid_t waited;
+            do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+            if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status))
+                throw std::runtime_error("addressed QSA worker failed");
+        }
         std::vector<float> readout((size_t) n*n_head_*head_dim_);
         std::ifstream in(output, std::ios::binary);
         if (!in.read((char*) readout.data(), readout.size()*sizeof(float)) ||
@@ -70,4 +75,4 @@ ADDRESSED = r'''    if (const char* dir = std::getenv("HERD_WIKI_ADDRESSED_DIR")
     } else ''' + READOUT.strip()
 
 def prepare_addressed_qwen4(raw):
-    return replace(prepare_cyclic_qwen4(raw), READOUT, ADDRESSED)
+    return '#include "addressed_client.hpp"\n' + replace(prepare_cyclic_qwen4(raw), READOUT, ADDRESSED)

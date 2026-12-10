@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 import numpy as np
 from qsa_raw_tape import read_tape
 from tempfile import TemporaryDirectory
@@ -29,10 +30,11 @@ def file_digest(path):
 
 
 def engine_identity(args):
+    token_assets=[[str(p.relative_to(args.tokenizer)),file_digest(p)]
+                  for p in sorted(args.tokenizer.rglob("*")) if p.is_file()]
     return digest(canonical([file_digest(args.engine),
                              identity(args.weights,lambda p:GGUFFile(p).metadata),
-                             file_digest(args.tokenizer/"chat_template.jinja"),
-                             "single-text-q8-0-v1"]))
+                             token_assets,"single-text-q8-0-v1"]))
 
 
 def stage(args,db,depot,fixture,model):
@@ -114,8 +116,29 @@ def restore(args,db,depot,fixture,model):
              "--prompt-batch","64","--kv","q8_0","--threads","4","--vram-reserve-mib","1536","--no-graphs"]
         req="WIKI_IMPORT_IMAGE "+",".join(map(str,tokens[:n]))+"\n"
         req+="GEN 24 temperature=0 top_k=1 "+",".join(map(str,tokens))+"\nQUIT\n"
-        with (args.out/"fresh.out").open("x") as out,(args.out/"fresh.log").open("x") as err:
-            subprocess.run(cli,input=req,text=True,stdout=out,stderr=err,env=env,check=True,timeout=480)
+        worker = None
+        try:
+            if args.daemon:
+                socket=tmp/"reader.sock"
+                program=Path(__file__).with_name("addressed_qsa_daemon.py").resolve()
+                with (args.out/"daemon.log").open("x") as diag:
+                    worker=subprocess.Popen([str(program),str(tmp)],env=env,stdout=diag,stderr=diag)
+                deadline=time.monotonic()+10
+                while not socket.is_socket():
+                    if worker.poll() is not None or time.monotonic()>=deadline:
+                        raise RuntimeError("private addressed daemon did not start")
+                    time.sleep(.025)
+                env["HERD_WIKI_ADDRESSED_SOCKET"]=str(socket)
+            with (args.out/"fresh.out").open("x") as out,(args.out/"fresh.log").open("x") as err:
+                subprocess.run(cli,input=req,text=True,stdout=out,stderr=err,env=env,check=True,timeout=480)
+        finally:
+            if worker is not None:
+                worker.terminate()
+                try:
+                    worker.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait()
         if args.addressed:
             import shutil
             trace=tmp/"lookup.jsonl"
@@ -148,7 +171,10 @@ if __name__=="__main__":
     for name in ("fixture","out","engine","weights","tokenizer"):
         cli.add_argument("--"+name,required=True,type=Path)
     cli.add_argument("--addressed",action="store_true")
+    cli.add_argument("--daemon",action="store_true")
     args=cli.parse_args()
+    if args.daemon and not args.addressed:
+        cli.error("--daemon requires --addressed")
     args.out.mkdir(mode=0o700,parents=True,exist_ok=True)
     file=Store(args.out/"wiki.sqlite")
     depot=Images(args.out/"objects","synthetic")
