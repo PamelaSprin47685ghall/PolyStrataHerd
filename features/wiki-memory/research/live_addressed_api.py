@@ -41,7 +41,7 @@ def smoke(args):
     pages={"Project Marigold":"crimson-82","Project Birch":"silver-harbor-89","Archive":"Unrelated archive. "*680}
     text="Do not change the Wiki. Give only the current Project Marigold and Project Birch labels, in that order, comma-separated."
     request={"model":"qwen4","messages":[{"role":"user","content":text}],"temperature":0,
-             "reasoning_effort":"none","max_completion_tokens":196}
+             "reasoning_effort":"none","max_completion_tokens":96 if args.resident_context else 196}
     seed=plan_request_prefix(pages,{**request,"messages":wiki_projection(pages)+request["messages"],
                                   "tools":schemas()},renderer())
     n=len(seed.ids)
@@ -89,11 +89,15 @@ def smoke(args):
             base=native.StrataEngine.sampling_keys(sampling,hy4=hy4)
             return base+(" wiki_name_gate=1" if sampling.get("_herd_wiki_name_gate") is True else "")
 
+    live_flags=list(flags)
+    if args.resident_context:
+        live_flags[live_flags.index("--max-context")+1]=str(args.resident_context)
+
     @contextmanager
     def engine_factory(environ):
         env=dict(environ,**runtime,HERD_WIKI_TOKEN_BYTES=str(p/"token-bytes.hex"))
         log=p/("request-"+str(len(list(p.glob("request-*.log")))+1)+".log")
-        with closing(Engine(str(args.engine.resolve()),flags,env=env,log=str(log))) as engine:
+        with closing(Engine(str(args.engine.resolve()),live_flags,env=env,log=str(log))) as engine:
             if engine.info.get("wiki_name_gate")!=1:
                 raise ProtocolError("missing native first-name gate")
             svc=native.Service(engine,tok,template,model_name="qwen4",fit_max_tokens=False)
@@ -104,7 +108,8 @@ def smoke(args):
         def prepare(self,*args):
             raise ProtocolError("writes are intentionally excluded from this read smoke")
 
-    api=AddressedAPI(db,p/"objects",model,renderer,engine_factory,args.reader,scratch=p.parent)
+    api=AddressedAPI(db,p/"objects",model,renderer,engine_factory,args.reader,scratch=p.parent,
+                     resident_context=args.resident_context)
     secret="synthetic-addressed-api-test"
     keys=Keys({digest(secret.encode()):"smoke"})
     publisher=(AddressedPublisher(p/"objects",model,renderer,engine_factory,args.reader,
@@ -151,4 +156,8 @@ if __name__=="__main__":
     for name in ("engine","weights","tokenizer","reader","out"):
         cli.add_argument("--"+name,required=True,type=Path)
     cli.add_argument("--write",action="store_true")
-    smoke(cli.parse_args())
+    cli.add_argument("--resident-context",type=int)
+    args=cli.parse_args()
+    if args.resident_context and args.write:
+        cli.error("the small-window HTTP proof covers the read path only")
+    smoke(args)
