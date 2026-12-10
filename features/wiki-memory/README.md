@@ -138,7 +138,8 @@ PYTHONPATH=features/wiki-memory:third_party/upstream/terminal \
 
 The HTTP service binds loopback and authenticates before initializing a Wiki.
 The first request solves the actual native page ring and stores a manifest tied
-to the namespace, revision, model assets and canonical token prefix. Later
+to the namespace, revision, model assets, numerical workers (including their
+local dependencies), and canonical token prefix. Later
 requests use the immutable physical rows through the private reader. The live
 request may use a much smaller resident window than the logical Wiki; token
 usage reflects the resident engine, not the number of logical rows queried.

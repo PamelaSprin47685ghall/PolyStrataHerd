@@ -44,6 +44,25 @@ def engine_config_key(flags, env):
     return key([flags, config])
 
 
+# Local numerical modules loaded by each sidecar. Entrypoints may live in a
+# relocated copy, so resolve siblings there, not in the gateway's checkout.
+_SIDECAR_MODULES = (
+    ("addressed_qsa_worker", "addressed_qsa", "global_qsa", "packed_qsa_rows", "qsa_edit"),
+    ("cyclic_gdn_layer", "gdn_groups"),
+    ("circular_qsa",),
+)
+
+
+def addressed_worker_manifest(sidecars):
+    """Fingerprint the selected native programs and their local dependencies."""
+    groups = []
+    for path, modules in zip(sidecars, _SIDECAR_MODULES, strict=True):
+        entry = path.resolve(strict=True)
+        groups.append([sha(entry), [[name, sha(entry.with_name(name + ".py"))]
+                                    for name in modules]])
+    return {"workers": groups, "row_map": sha(Path(__file__).with_name("row_map.py"))}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("db", "keys", "engine", "weights", "tokenizer", "archives"):
@@ -164,7 +183,7 @@ def main():
 
         physical=args.read_context or args.context
         lock=RLock()
-        native_id=key([identity,[sha(p.resolve(strict=True)) for p in sidecars],physical])
+        native_id=key([identity,addressed_worker_manifest(sidecars),physical])
         def renderer_factory():
             return service(native.MockEngine(tok,[""],max_context=1<<20))
         api=AddressedAPI(db,args.objects,native_id,renderer_factory,
