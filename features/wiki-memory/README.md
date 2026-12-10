@@ -170,3 +170,32 @@ separate edit controls, changing token 2051 (zero-based) reused 2051; changing
 token 2049 reused the earlier mark at 2048. Both matched their own cold
 outputs. These are native engine receipts, not a Wiki serving feature or a
 formal performance result.
+
+### Optional dedicated native checkpoint server
+
+Use a **separate** Qwen4 single-slot engine, not a shared or batch-enabled
+server. This launcher owns the engine and serves only the Wiki gateway on
+loopback. Point it at the matching tokenizer directory exported from the GGUF.
+Use a private archive directory with ample free space; native SAVE requires
+at least 4 GiB free even for small files.
+
+```sh
+PYTHONPATH=features/wiki-memory:third_party/upstream/terminal \
+  python3 -m wiki_memory.native_server \
+  --db ~/.local/state/herd-wiki/wiki.db \
+  --keys ~/.local/state/herd-wiki/keys.json \
+  --archives ~/.local/state/herd-wiki/archives \
+  --engine /path/to/strata-poly --weights /path/to/qwen4.gguf \
+  --tokenizer /path/to/tokenizer --context 8192
+```
+
+The cache takes its boundary from the final native token stream before the
+caller's messages. It archives the committed Wiki projection, not the
+conversation or the model's answer. A tenant, revision, exact token prefix,
+engine, weights, renderer or configuration change cannot select the old
+archive. Ordinary cold serving remains the fallback if native RESTORE refuses
+a file. Cache setup uses real prefill; that work is not reported as prior
+cached input. Scope is text-only. Archives can contain Wiki plaintext in the
+form of token IDs; treat them like the database. Obsolete files are not
+physically erased by a Wiki update. Do not expose this reference on the
+internet or treat it as a bounded production cache.
