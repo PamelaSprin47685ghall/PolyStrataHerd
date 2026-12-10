@@ -40,6 +40,10 @@ def smoke(args):
 
     pages={"Project Marigold":"crimson-82","Project Birch":"silver-harbor-89","Archive":"Unrelated archive. "*680}
     text="Do not change the Wiki. Give only the current Project Marigold and Project Birch labels, in that order, comma-separated."
+    if args.cold_control:
+        pages["Transport smoke"]="emerald-lake-42"
+        text=("Do not change the Wiki. Give only the current Transport smoke and "
+              "Project Birch labels, in that order, comma-separated.")
     request={"model":"qwen4","messages":[{"role":"user","content":text}],"temperature":0,
              "reasoning_effort":"none","max_completion_tokens":96 if args.resident_context else 196}
     seed=plan_request_prefix(pages,{**request,"messages":wiki_projection(pages)+request["messages"],
@@ -143,7 +147,7 @@ def smoke(args):
             th.join()
     (p/"response.json").write_text(json.dumps(result,indent=2))
     ans=result["choices"][0]["message"]
-    target="emerald-lake-42" if args.write else "crimson-82"
+    target="emerald-lake-42" if (args.write or args.cold_control) else "crimson-82"
     data={"correct":matches(ans["content"],target,"silver-harbor-89"),"result":result}
     print(json.dumps(data,indent=2))
     assert data["correct"] and "tool_calls" not in ans
@@ -157,7 +161,10 @@ if __name__=="__main__":
         cli.add_argument("--"+name,required=True,type=Path)
     cli.add_argument("--write",action="store_true")
     cli.add_argument("--resident-context",type=int)
+    cli.add_argument("--cold-control",action="store_true")
     args=cli.parse_args()
+    if args.write and args.cold_control:
+        cli.error("compare the cold construction and receipt-driven write in separate runs")
     if args.resident_context and args.write:
         cli.error("the small-window HTTP proof covers the read path only")
     smoke(args)
