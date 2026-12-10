@@ -62,18 +62,29 @@ def addressed_reader(program,directory,depot,image,*,extra_env=None,resident=Non
         yield env
 
 
-def resident_query(prefix_length,prompt_length,generation,context,*,ratio=4,tail=16):
-    """Plan a small physical query; retain the raw-QSA pooling phase."""
+def generation_window(prefix_length,prompt_length,generation,context,*,ratio=4,tail=16):
+    """Fit one native turn without exceeding the request-wide generation cap."""
     if (any(type(n) is not int for n in (prefix_length,prompt_length,generation,context,ratio,tail))
             or ratio<1 or tail<1 or generation<1 or not 1<=prefix_length<prompt_length):
         raise ValueError("invalid addressed query window")
     recent=prompt_length-prefix_length
-    local=prefix_length
-    if local+recent+generation>context:
-        local=min(local,tail+(prefix_length-tail)%ratio)
-    if local+recent+generation>context or recent+generation>512:
+    resident=prefix_length
+    if resident+recent+generation>context:
+        # Keep the whole raw-QSA pooling phase when moving older rows out.
+        resident=min(resident,tail+(prefix_length-tail)%ratio)
+    available=min(context-resident-recent,512-recent)
+    if available<1:
         raise ValueError("the live request exceeds the private native working window")
-    return local
+    return resident,min(generation,available)
+
+
+def resident_query(prefix_length,prompt_length,generation,context,*,ratio=4,tail=16):
+    """Plan a native operation that requires exactly the supplied headroom."""
+    resident,fitted=generation_window(prefix_length,prompt_length,generation,context,
+                                     ratio=ratio,tail=tail)
+    if fitted!=generation:
+        raise ValueError("the live request exceeds the private native working window")
+    return resident
 
 
 class AddressedAPI:
@@ -134,13 +145,10 @@ class AddressedAPI:
                             raise ProtocolError("native request has a different Wiki prefix")
                         physical=self.resident_context
                         if physical is not None:
-                            recent=len(full)-len(prefix.ids)
-                            if req.get("max_tokens") is None:
-                                # An omitted limit means as much as fits, not
-                                # an implicit demand for the logical window.
-                                floor=min(len(prefix.ids),16+len(prefix.ids)%4)
-                                max_new=min(max_new,physical-floor-recent,512-recent)
-                            resident=resident_query(len(prefix.ids),len(full),max_new,physical)
+                            # A public completion limit is a ceiling, not a reservation
+                            # on every turn. Private receipts consume context even though
+                            # they do not consume the request's generation allowance.
+                            resident,max_new=generation_window(len(prefix.ids),len(full),max_new,physical)
                         prepared=(full[len(prefix.ids)-resident:],thinking,max_new)
                     with addressed_reader(self.reader,tmp,depot,image,resident=resident) as env:
                         with self.engine_factory(env) as svc:

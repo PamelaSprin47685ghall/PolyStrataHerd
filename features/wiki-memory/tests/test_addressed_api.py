@@ -5,7 +5,7 @@ from threading import RLock
 import types
 import unittest
 
-from wiki_memory.addressed_api import import_image, resident_query
+from wiki_memory.addressed_api import generation_window, import_image, resident_query
 from wiki_memory.loop import ProtocolError
 
 
@@ -49,3 +49,14 @@ class TestResidentWindow(unittest.TestCase):
             resident_query(3579,3800,50,256)
         with self.assertRaisesRegex(ValueError,"working window"):
             resident_query(3500,4000,20,8192)
+
+    def test_receipt_reduces_native_headroom_not_public_budget(self):
+        self.assertEqual(generation_window(2345,2380,200,256),(17,200))
+        self.assertEqual(generation_window(2345,2416,184,256),(17,168))
+        self.assertEqual(generation_window(2345,2416,184,4096),(2345,184))
+
+    def test_generation_window_preserves_one_token_or_rejects(self):
+        self.assertEqual(generation_window(2345,2583,200,256),(17,1))
+        with self.assertRaisesRegex(ValueError,"working window"):
+            generation_window(2345,2584,200,256)
+        self.assertEqual(generation_window(3500,4000,20,8192),(3500,12))
