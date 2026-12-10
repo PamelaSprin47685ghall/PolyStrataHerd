@@ -7,9 +7,9 @@ not the model checkpoint, is authoritative.
 | Entry point | Scope |
 | --- | --- |
 | `wiki_memory.server` | HTTP proxy to a trusted native PolyStrata server; private Wiki CRUD, no owned disk cache |
-| `wiki_memory.native_server` | Owns a dedicated single-slot Qwen4 engine; exact native disk restores, optional exact page anchors |
-| `native/build_driver.py` | Separate opt-in driver for canonical Qwen4 first-tool-name masking |
-| `research/` and the diagnostic driver | Fixed-projection oracles and synthetic graft experiments, never selected by the gateway |
+| `wiki_memory.native_server` | Owns a single-slot Qwen4 engine; choose addressed images with `--objects`, or exact disk restore without it |
+| `native/build_driver.py` | Builds the opt-in name mask and, with `--qsa-probe`, the addressed and cyclic bridges |
+| `research/` | Native workers selected explicitly by the addressed launcher, plus separate reproducible controls and acceptance fixtures |
 
 The reference proxy uses upstream Qwen4 chat-template rendering and tool
 parsing unchanged. It does not need a second model. The same canonical Wiki
@@ -25,8 +25,8 @@ arguments and transient answers are not stored by the gateway.
 
 **Scope of the reference proxy:** it does not own the model's disk
 snapshots or enforce a native token-name mask. The dedicated options
-described below provide those capabilities. Neither launcher enables
-approximate KV surgery or equilibrium prefill. Neither guarantees
+described below provide those capabilities. The proxy and exact checkpoint
+mode do not perform local K/V updates or equilibrium initialization; addressed mode does. No mode guarantees
 physical erasure of old caches, a production throughput result or
 general model-quality parity. The Wiki snapshot is read
 through actual internal read operations and rendered as native tool history;
@@ -39,8 +39,8 @@ physical deletion. If the backend reports
 cached input for every engine turn, usage exposes the sum as
 `prompt_tokens_details.cached_tokens`.
 
-This implementation is a full-prefill
-correctness control for later backend work, not the optimized result.
+The proxy and exact mode provide correctness controls. Neither is used as a fallback
+for an addressed image that fails validation.
 
 ## Run
 
@@ -116,15 +116,52 @@ PYTHONPATH=features/wiki-memory:third_party/upstream/terminal \
   python3 features/wiki-memory/native_smoke.py
 ```
 
-## What remains experimental
+## Addressed native mode
 
-Page grafting is never part of the serving path. Before enabling it, a
-candidate would have to pass native changed-Wiki recall, retained-value
-recall, deleted/stale-value rejection and cross-key isolation, against
-cold exact encoding. The test must also count computed and transplanted
-rows separately. Native row transport and a one-layer cycle-map solve
-are not substitutes for this quality gate. The currently useful service
-optimization is exact prefix restore and suffix replay.
+Use the isolated driver built with `native/build_driver.py --qsa-probe`.
+Keep the model, tokenizer, and the pinned upstream matching the native build.
+Create the private key map as above, and provide paths to the reader and solver
+workers in this feature:
+
+```sh
+PYTHONPATH=features/wiki-memory:third_party/upstream/terminal \
+  python3 -m wiki_memory.native_server \
+  --db "$state/wiki.db" --keys "$state/keys.json" \
+  --archives "$state/archive" --objects "$state/images" \
+  --engine "$private_build/strata-poly" --weights "$weights" \
+  --tokenizer "$tokenizer" --require-name-gate \
+  --native-reader features/wiki-memory/research/addressed_qsa_daemon.py \
+  --cyclic-gdn-worker features/wiki-memory/research/cyclic_gdn_worker.py \
+  --cyclic-qsa-worker features/wiki-memory/research/cyclic_qsa_worker.py \
+  --context 4096 --read-context 1024
+```
+
+The HTTP service binds loopback and authenticates before initializing a Wiki.
+The first request solves the actual native page ring and stores a manifest tied
+to the namespace, revision, model assets and canonical token prefix. Later
+requests use the immutable physical rows through the private reader. The live
+request may use a much smaller resident window than the logical Wiki; token
+usage reflects the resident engine, not the number of logical rows queried.
+Changing request tool schemas and effort does not rewrite the persistent Wiki.
+
+Writes evolve recurrent state from the real maintenance receipts. They patch
+only the affected logical row map, keep the unaffected physical pages, and
+reassemble the incomplete QSA block from raw rows. A canonical tail append can
+project the new page directly at its actual Wiki boundary without encoding
+old pages again. The gateway commits text and the verified image pointer
+together; a stale writer never returns a successful finish or a public tool
+call.
+
+Deletion is **best effort**. The supported behavior is that after deleting a
+fact and writing different or opposite content, the old fact must not
+override the new fact. No physical erasure, forensic absence, or fixed answer
+between deletion and a new write is promised.
+
+The current implementation uses an explicitly bounded native bootstrap window
+and a file-backed reader. It is not a GPU-resident index or an unlimited
+bootstrap implementation. Report any quality or device checks separately from
+the small deterministic unit tests; do not infer general model-quality parity
+or throughput from a synthetic witness.
 
 ## GDN equilibrium oracle
 
