@@ -22,3 +22,7 @@ class TestDonorSpan(unittest.TestCase):
     def test_missing_bpe_match_produces_a_visible_local_edit(self):
         tokens={1:b"xy",2:b"x",3:b"y"}
         self.assertEqual(plan([1],[2,3],(0,2),(0,2),tokens.__getitem__),Donor(None,(1,),()))
+
+    def test_empty_payload_does_not_claim_a_crossing_token(self):
+        tokens={1:b"xy"}
+        self.assertEqual(plan([1],[1],(1,1),(1,1),tokens.__getitem__),Donor(None,(),()))

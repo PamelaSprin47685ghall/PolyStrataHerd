@@ -45,6 +45,8 @@ def plan(target, receipt, target_span, receipt_span, token_bytes):
     sl,sh=receipt_span
     if b"".join(tp)[tl:th]!=b"".join(sp)[sl:sh]:
         raise ValueError("rendered Wiki and maintenance payload bytes differ")
+    if tl==th:
+        return Donor(None,(),())
     # Include any target row touched by payload. A subword crossing one
     # edge cannot be donated even if some of its bytes are in the payload.
     changed=[i for i in range(len(target)) if tl<t[i+1] and t[i]<th]
