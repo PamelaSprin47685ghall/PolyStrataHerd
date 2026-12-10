@@ -16,13 +16,13 @@ from .row_map import Span
 class NativeAdvance:
     donor: Span
     page: PageData
-    state: str
+    state: str | None
     ratio: int
     layers: int
     width: int
 
 
-def advance(depot,image,base,receipt,reader,engine_factory,*,repair=(),scratch=None,resident_context=None):
+def advance(depot,image,base,receipt,reader,engine_factory,*,repair=(),scratch=None,resident_context=None,capture_state=True):
     """Evolve from the committed state, leaving retained physical pages alone.
 
     This only admits an append to the exact imported token history. The caller
@@ -58,7 +58,8 @@ def advance(depot,image,base,receipt,reader,engine_factory,*,repair=(),scratch=N
                     raise ProtocolError("native receipt exceeds its physical working window")
                 import_image(svc.engine,live_base)
                 prefill_suffix(svc.engine,live_base,live_receipt)
-                export_state(svc.engine,len(live_receipt),state)
+                if capture_state:
+                    export_state(svc.engine,len(live_receipt),state)
                 if repair:
                     # Repair token projections are donors only. The staged
                     # recurrent state is still exactly the real receipt state.
@@ -70,8 +71,10 @@ def advance(depot,image,base,receipt,reader,engine_factory,*,repair=(),scratch=N
         np.save(index,raw,allow_pickle=False)
         with rows.open("rb") as packed,index.open("rb") as projections:
             blob,page=stage_page(depot,count,packed,projections)
-        with state.open("rb") as recurrent:
-            # Packed K was written in the engine's *physical* coordinates.
-            # The indexed reader rebases it from that position as needed.
-            return NativeAdvance(Span(blob,0,count,first),page,depot.put(recurrent),
-                                 ratio,len(layers),width)
+        recurrent=None
+        if capture_state:
+            with state.open("rb") as stream:
+                recurrent=depot.put(stream)
+        # Packed K was written in the engine's *physical* coordinates.
+        # The indexed reader rebases it from that position as needed.
+        return NativeAdvance(Span(blob,0,count,first),page,recurrent,ratio,len(layers),width)

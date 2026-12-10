@@ -120,13 +120,15 @@ class AddressedPublisher:
                         # maintenance receipt, not from this geometry branch.
                         projection=advance(depot,image,prefix.ids,after.ids,self.reader,
                                            self.engine_factory,scratch=self.scratch,
-                                           resident_context=self.resident_context)
+                                           resident_context=self.resident_context,capture_state=False)
                         if (projection.ratio,projection.layers,projection.width)!=(
                                 result.ratio,result.layers,result.width):
                             raise ValueError("the append projection uses different native geometry")
                         spans=(projection.donor,)
                         pages[projection.donor.artifact]=projection.page
                     layout=image.layout if edit is None else edit.apply(image.layout,spans)
+                    if result.state is None:
+                        raise ValueError("the true Wiki maintenance state was not staged")
                     pointer=stage_revision(depot,layout,pages,result.state,after,self.model,
                                            revision,ratio=result.ratio,layers=result.layers,width=result.width)
                     image=depot.load(pointer,revision=revision,model=self.model,token_digest=after.sha)
