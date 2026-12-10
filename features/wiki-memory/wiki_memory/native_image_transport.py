@@ -44,12 +44,24 @@ def prefill_suffix(engine,base,receipt):
         raise ProtocolError("native engine did not reuse the full base image")
 
 
-def export_suffix(engine,first,count,rows,state):
-    """Validate acknowledgments against the exact private artifacts on disk."""
-    if type(first) is not int or type(count) is not int or first<0 or count<1:
-        raise ProtocolError("invalid maintenance export range")
-    row_size=_control(engine,"WIKI_EXPORT_ROWS 1","WIKI_EXPORTED",count)
-    state_size=_control(engine,"WIKI_EXPORT_STATE 1","WIKI_STATE_EXPORTED",first+count)
-    if (row_size<=0 or row_size%count or state_size<=0 or
-            rows.stat().st_size!=row_size or state.stat().st_size!=state_size):
+def _exact_export(engine,command,event,units,path):
+    size=_control(engine,command,event,units)
+    if size<=0 or path.stat().st_size!=size:
         raise ProtocolError("native Wiki export sizes do not match")
+    return size
+
+
+def export_state(engine,at,state):
+    """Snapshot the state after the real maintenance, before any local repair."""
+    if type(at) is not int or at<1:
+        raise ProtocolError("invalid native Wiki state position")
+    return _exact_export(engine,"WIKI_EXPORT_STATE 1","WIKI_STATE_EXPORTED",at,state)
+
+
+def export_rows(engine,count,rows):
+    if type(count) is not int or count<1:
+        raise ProtocolError("invalid maintenance export range")
+    size=_exact_export(engine,"WIKI_EXPORT_ROWS 1","WIKI_EXPORTED",count,rows)
+    if size%count:
+        raise ProtocolError("native Wiki row size is not integral")
+    return size//count
