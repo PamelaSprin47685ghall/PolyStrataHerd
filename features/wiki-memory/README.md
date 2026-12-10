@@ -1,0 +1,133 @@
+# Wiki memory, reference gateway
+
+An opt-in OpenAI Chat Completions endpoint for the normal PolyStrata server.
+It uses upstream Qwen4 chat-template rendering and tool parsing unchanged. It
+does not modify the engine, alter default server behavior, or need a second model.
+
+**What this reference proves:** a Bearer key selects a persistent Wiki; separate
+keys with separate memory IDs cannot read each other's pages; requests fork a
+snapshot; only successful Wiki CRUD can feed a write back; optimistic commits
+reject stale writers; internal tool messages are not returned to the caller.
+It preserves successful empty completions and emits a successful SSE terminal
+event only after commit. SQLite is the source of truth; chat, thoughts, tool
+arguments and transient answers are not stored by the gateway.
+
+**What it does not prove:** no native token-name mask, no saved QSA/KV or
+Gated DeltaNet state, no KV relocation, no no-reprefill replacement, no
+equilibrium prefill, no exact deletion of backend caches or on-disk remnants,
+no production performance or model-quality claim. The Wiki snapshot is read
+through actual internal read operations and rendered as native tool history;
+canonical text is sent each turn. The stock backend may reuse token-prefix cache,
+but the gateway does not assume any hit. On a dedicated, trusted engine,
+`--native-prefix` requests stock `strata_prefix.messages` reuse at the last
+Wiki-only message; the engine checks the exact token common prefix. This
+option is off by default because native caches are not managed by the
+gateway and may retain obsolete state. Reuse is not a persistent Wiki
+checkpoint or an attestation of physical deletion. If the backend reports
+cached input for every engine turn, usage exposes the sum as
+`prompt_tokens_details.cached_tokens`.
+
+This implementation is a full-prefill
+correctness control for later backend work, not the optimized result.
+
+## Run
+
+Start the usual PolyStrata OpenAI server with Qwen4, with a matching tokenizer
+and the native Qwen4 Jinja template. Set `HERD_WIKI_UPSTREAM_KEY` in the
+gateway environment only if the underlying server requires it. Do not send the
+Wiki to a third-party backend: it receives the caller's messages and Wiki contents.
+
+Create a private state directory and a key map (never commit these files):
+
+```sh
+umask 077
+mkdir -p ~/.local/state/herd-wiki
+python3 - <<'PY'
+import hashlib, json, pathlib, secrets
+secret = secrets.token_urlsafe(32)
+p = pathlib.Path.home() / ".local/state/herd-wiki/keys.json"
+with p.open("x") as f:
+    json.dump({hashlib.sha256(secret.encode()).hexdigest(): "local-wiki"}, f)
+print(secret)
+PY
+PYTHONPATH=features/wiki-memory python3 -m wiki_memory.server \
+  --db ~/.local/state/herd-wiki/wiki.db \
+  --keys ~/.local/state/herd-wiki/keys.json \
+  --upstream http://127.0.0.1:8080/v1 --model YOUR_SERVED_MODEL_ID
+```
+
+Use base URL `http://127.0.0.1:8488/v1` and the generated key. Ask it to
+remember a fact, then ask for the fact in a **new request with no history**.
+A cold start with the same DB recovers the canonical Wiki. Change a fact,
+then check that the new request receives the replacement and not the old text.
+Distinct key digests may intentionally map to the same memory ID to support
+rotation, or to distinct IDs for isolation.
+
+This reference supports one text completion, optional streaming and ordinary
+function tools. Requests may stream visible text before maintenance; if the
+model stops or attempts an external tool first, there is one bounded
+maintenance-only repair through upstream `tool_choice: required`. Until a
+successful maintenance call, no external tool is exposed. That is a server-side
+boundary gate, **not** a same-sampling-pass constraint. The real target is to
+replace repair with a native first-name allowlist at the function-name position,
+leaving thinking and text untouched. Empty text and an ordinary `stop` are
+valid when only maintenance occurred. The backend may not respect cancel
+until the stream closes; text already sent cannot be retracted. On a conflict or
+backend error an SSE response will not have a successful `[DONE]` marker.
+
+Use local trusted clients only. The reference does not offer quotas,
+backup/purge, or internet-facing auth hardening.
+
+```sh
+PYTHONPATH=features/wiki-memory python3 -m unittest discover -s features/wiki-memory/tests -v
+```
+
+For initial pages, the local administrator can import a JSON object of
+`{"page title":"Markdown body"}` in one transaction. Duplicate titles are rejected;
+there is no remote management endpoint.
+
+```sh
+PYTHONPATH=features/wiki-memory python3 -m wiki_memory.import_pages \
+  --db ~/.local/state/herd-wiki/wiki.db --memory-id local-wiki pages.json
+```
+
+With the pinned upstream submodule and its Jinja dependency installed, verify
+the actual HTTP frontend, native Qwen4 Jinja, streamed tool parsing and the
+prompt received by the engine (not model quality):
+
+```sh
+PYTHONPATH=features/wiki-memory:third_party/upstream/terminal \
+  python3 features/wiki-memory/native_smoke.py
+```
+
+## Next acceptance boundary
+
+1. Real Qwen4 native-protocol smoke against the normal engine on an approved
+   host: create → independently recall → replace → independently recall →
+   delete, plus isolate two keys. Record engine/weights/template IDs.
+2. Native name gate: keep the complete template unchanged across the
+   request; force only the first function-name namespace, and at premature EOS
+   enter maintenance without disallowing visible text.
+3. Save/restore the **entire** model prefix state for an unchanged Wiki:
+   QSA pooled keys and unfinished index block, K/V, positions, delta/convolution
+   state. Key it by model/config/template identity plus exact template token IDs;
+   verify greedy/logit parity and count actually evaluated prefill tokens.
+4. Only then enable experimental page-local replacement. Compare against this
+   full-prefill control for unaffected recall, new-value recall, and stale-value
+   failures; numerical RoPE parity alone is insufficient. The DeltaNet
+   equilibrium experiment remains independent of the product correctness gate.
+
+## GDN equilibrium oracle
+
+`research/equilibrium.py` is a separate NumPy correctness oracle, not
+wired into serving. With fixed normalized keys, values and activated gates,
+one token is an affine map on each head's K-by-V state. Compile page maps by
+rank-one updates, average the cyclic maps in linear-in-pages compositions,
+and solve `(I - mean(A)) S = mean(B)` directly. This proves an equilibrium for
+the mean map, not a common fixed point for every rotation; it neither solves
+cross-layer QSA/conv boundary semantics nor estimates end-to-end pass cost.
+Singular or poorly conditioned systems fail instead of quietly inventing state.
+
+```sh
+python3 features/wiki-memory/research/test_equilibrium.py
+```

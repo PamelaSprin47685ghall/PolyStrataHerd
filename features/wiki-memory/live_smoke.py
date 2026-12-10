@@ -1,0 +1,61 @@
+"""Run a bounded real Qwen4 memory smoke against an already-running server."""
+import argparse
+import os
+import secrets
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from wiki_memory.backend import NativeBackend
+from wiki_memory.loop import End, run
+from wiki_memory.store import Store
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--upstream", required=True)
+    parser.add_argument("--model", default="qwen4-35b-a3b")
+    parser.add_argument("--effort", default="low")
+    args = parser.parse_args()
+    base = NativeBackend(args.upstream, os.environ.get("HERD_WIKI_UPSTREAM_KEY"), timeout=90)
+    older, newer = (f"cobalt-{secrets.token_hex(4)}" for _ in range(2))
+    marker = "Herd-" + secrets.token_hex(6)
+    with TemporaryDirectory() as d:
+        db = Path(d) / "wiki.db"
+
+        def turn(name, text, key="writer"):
+            observed = []
+            def backend(payload):
+                for event in base(payload):
+                    if isinstance(event, End):
+                        observed.append((event.reason, [c.name for c in event.calls]))
+                    yield event
+            events = list(run(Store(db), key, {
+                "model": args.model, "messages": [{"role": "user", "content": text}],
+                "reasoning_effort": args.effort, "max_tokens": 512,
+            }, backend))
+            end = events[-1]
+            answer = "".join(e for e in events[:-1] if isinstance(e, str))
+            print(name, end.reason, observed, {"answer": answer, "usage": end.usage}, flush=True)
+            assert end.reason == "stop" and not end.calls
+            return answer
+
+        ask = f"What is the access label for the fictional project {marker}? Return the exact label or UNKNOWN."
+        turn("create", f"Please remember in your persistent Wiki: fictional project {marker} has access label {older}.")
+        assert older in "\n".join(Store(db).read("writer").pages.values()), "model did not store the value"
+        assert older in turn("recall", ask), "fresh chat did not recall initial value"
+        turn("replace", f"Update your Wiki: the fictional project {marker} access label is now {newer}. Replace the obsolete label.")
+        values = "\n".join(Store(db).read("writer").pages.values())
+        assert newer in values and older not in values, "canonical Wiki still contains the obsolete value"
+        got = turn("recall-new", ask)
+        assert newer in got and older not in got, "fresh chat did not recall the replacement"
+        got = turn("different-key", ask, key="other")
+        assert newer not in got and older not in got and "UNKNOWN" in got.upper(), "unexpected cross-key answer"
+        turn("delete", f"Forget fictional project {marker} completely. Remove its page from your persistent Wiki.")
+        assert marker not in str(Store(db).read("writer").pages), "the Wiki still contains the deleted project"
+        got = turn("after-delete", ask)
+        assert newer not in got and older not in got and "UNKNOWN" in got.upper(), "deleted value reappeared"
+    print("LIVE_WIKI_SMOKE_PASS", flush=True)
+
+
+if __name__ == "__main__":
+    main()
