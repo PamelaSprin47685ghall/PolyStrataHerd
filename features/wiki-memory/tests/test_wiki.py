@@ -59,6 +59,10 @@ class WikiTest(unittest.TestCase):
         self.assertEqual(list(run(self.store, "ns", make_request(), script, publisher=pub))[-1].reason, "stop")
         self.assertEqual(pub.seen, ("ns", 0, {"A": "B"}, [{"ok": True, "title": "A", "created_body": "B"}]))
         self.assertEqual(self.store.read("ns").model_image, "b" * 64)
+        (op,page_key),=self.store.audit("ns",1)
+        self.assertEqual(op,"create")
+        self.assertEqual(len(page_key),64)
+        self.assertEqual(self.store.audit("other",1),())
 
     def test_failed_native_publication_keeps_wiki_unmodified(self):
         class Publisher:
@@ -69,6 +73,7 @@ class WikiTest(unittest.TestCase):
         with self.assertRaisesRegex(ProtocolError, "durably stage"):
             list(run(self.store, "ns", make_request(), script, publisher=Publisher()))
         self.assertEqual((self.store.read("ns").revision, self.store.read("ns").pages), (0, {}))
+        self.assertEqual(self.store.audit("ns",1),())
 
     def setUp(self):
         self.root = self.enterContext(TemporaryDirectory())

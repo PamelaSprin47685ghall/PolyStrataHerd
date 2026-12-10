@@ -32,6 +32,11 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS wiki_model (
                 namespace TEXT PRIMARY KEY, revision INTEGER NOT NULL, image TEXT NOT NULL
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS wiki_operations (
+                namespace TEXT NOT NULL, revision INTEGER NOT NULL,
+                idx INTEGER NOT NULL, operation TEXT NOT NULL, page_key TEXT NOT NULL,
+                PRIMARY KEY (namespace,revision,idx)
+            )""")
 
     def connect(self):
         return sqlite3.connect(self.path, isolation_level=None, timeout=10)
@@ -46,7 +51,7 @@ class Store:
         return Snapshot(row[0], json.loads(row[1]), row[2]) if row else Snapshot(0, {})
 
     def commit(self, namespace: str, original: Snapshot, pages: dict[str, str], *,
-               model_image: str | None = None):
+               model_image: str | None = None, audit=()):
         """Publish text and the prepared immutable image pointer together.
 
         The caller must durably stage and validate the content-addressed image
@@ -58,6 +63,11 @@ class Store:
         if model_image is not None and (not isinstance(model_image, str)
                 or len(model_image) != 64 or any(c not in "0123456789abcdef" for c in model_image)):
             raise ValueError("model image must be a SHA-256 digest")
+        audit=tuple(audit)
+        if audit and (not changed or model_image is None or any(
+                op not in ("create","replace","delete") or not isinstance(page,str) or not page
+                for op,page in audit)):
+            raise ValueError("invalid native Wiki mutation journal")
         if not changed and model_image is None:
             return
         payload = json.dumps(pages, ensure_ascii=False, separators=(",", ":"))  # retain insertion order
@@ -92,7 +102,20 @@ class Store:
                     ON CONFLICT(namespace) DO UPDATE SET revision=excluded.revision, image=excluded.image""",
                     (namespace, revision, model_image),
                 )
+            for i,(op,page) in enumerate(audit):
+                # The durable audit records operation and key, not deleted
+                # text, model output, or user chat transcripts.
+                page_key=hashlib.sha256(
+                    b"poly-wiki-page-key\0"+namespace.encode()+b"\0"+page.encode()).hexdigest()
+                db.execute("INSERT INTO wiki_operations VALUES (?,?,?,?,?)",
+                           (namespace,revision,i,op,page_key))
             db.commit()
+
+    def audit(self,namespace,revision):
+        with closing(self.connect()) as db:
+            return tuple(db.execute(
+                """SELECT operation,page_key FROM wiki_operations
+                WHERE namespace=? AND revision=? ORDER BY idx""",(namespace,revision)))
 
 
 class Keys:

@@ -250,7 +250,9 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8, *, publi
             raise ProtocolError("could not durably stage native Wiki image") from exc
         # A failed durable stage, missing pointer, or lost SQLite compare
         # never becomes a success completion and never writes text alone.
-        store.commit(namespace, original, pages, model_image=pointer)
+        audit=tuple((item.call.name.removeprefix(PREFIX),
+                     strict_arguments(item.call.arguments)["title"]) for item in mutations)
+        store.commit(namespace, original, pages, model_image=pointer, audit=audit)
 
     messages = wiki_projection(pages)
     wiki_messages = len(messages) if pages else 0
