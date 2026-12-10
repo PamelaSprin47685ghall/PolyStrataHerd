@@ -66,52 +66,122 @@ if __name__ == "__main__":
 # driver never honors state-write environment variables.
 KV_PROBE = (
     ("namespace {", r'''namespace {
+int64_t wiki_probe_rows(const char* key, int64_t fallback = -1) {
+    const char* text = std::getenv(key);
+    if (!text || !*text) {
+        if (fallback >= 0) return fallback;
+        throw std::runtime_error("missing wiki probe row interval");
+    }
+    char* end = nullptr;
+    const auto value = std::strtoll(text, &end, 10);
+    if (!end || *end != '\0' || value < 0 || value > 8192 || value % 4)
+        throw std::runtime_error("wiki probe row interval must align to four");
+    return static_cast<int64_t>(value);
+}
 std::pair<int64_t, int64_t> wiki_probe_interval() {
-    const auto parse = [](const char* key) {
-        const char* text = std::getenv(key);
-        if (!text || !*text) throw std::runtime_error("missing wiki probe row interval");
-        char* end = nullptr;
-        const auto value = std::strtoll(text, &end, 10);
-        if (!end || *end != '\0' || value < 0 || value > 8192 || value % 4)
-            throw std::runtime_error("wiki probe row interval must align to four");
-        return static_cast<int64_t>(value);
-    };
-    const auto first = parse("HERD_WIKI_PATCH_FIRST");
-    const auto count = parse("HERD_WIKI_PATCH_COUNT");
-    if (count < 4 || count > 64) throw std::runtime_error("wiki probe interval must be 4..64 rows");
+    const auto first = wiki_probe_rows("HERD_WIKI_PATCH_FIRST");
+    const auto count = wiki_probe_rows("HERD_WIKI_PATCH_COUNT");
+    if (count > 128) throw std::runtime_error("wiki probe interval cannot exceed 128 rows");
     return {first, count};
 }
+std::vector<uint8_t> wiki_probe_read(const char* path, size_t bytes) {
+    if (!path || !bytes || bytes > (256u << 20))
+        throw std::runtime_error("invalid wiki probe slab bound");
+    std::vector<uint8_t> data(bytes);
+    std::ifstream in(path, std::ios::binary);
+    if (!in.read((char*) data.data(), (std::streamsize) bytes) ||
+        in.peek() != std::char_traits<char>::eof())
+        throw std::runtime_error("invalid wiki probe slab geometry");
+    return data;
+}
 '''),
+    ('        if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {',
+     r'''        if (line == "WIKI_EXPORT_STATE 1") {
+            try {
+                const int64_t end = (int64_t) ss.kept.seq().size();
+                const char* destination = std::getenv("HERD_WIKI_EXPORT_STATE");
+                if (!destination || std::getenv("HERD_WIKI_APPLY_CHANGED_ROWS") || !slots.empty() ||
+                    !end || engine.pos() != end || !engine.state_bytes() || engine.state_bytes() > (256u << 20))
+                    throw std::runtime_error("invalid wiki diagnostic state export");
+                std::vector<uint8_t> state(engine.state_bytes());
+                engine.save_state(state.data());
+                std::ofstream out(destination, std::ios::binary | std::ios::trunc);
+                out.write((const char*) state.data(), (std::streamsize) state.size());
+                if (!out) throw std::runtime_error("cannot persist wiki exported state");
+                std::printf("WIKI_STATE_EXPORTED %lld %zu\n", (long long) end, state.size());
+            } catch (const std::exception& e) {
+                std::printf("ERR %s\n", e.what());
+            }
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("WIKI_EXPORT_ROWS ", 0) == 0) {
+            try {
+                const auto first = wiki_probe_rows("HERD_WIKI_EXPORT_FIRST");
+                const auto count = wiki_probe_rows("HERD_WIKI_EXPORT_COUNT");
+                const auto end = (int64_t) ss.kept.seq().size();
+                const char* destination = std::getenv("HERD_WIKI_EXPORT_PATH");
+                if (line != "WIKI_EXPORT_ROWS 1" || !destination || !slots.empty() || !count ||
+                    first + count > end || engine.pos() != end || !engine.row_bytes() ||
+                    engine.row_bytes() > (1u << 20) || (size_t) count * engine.row_bytes() > (256u << 20))
+                    throw std::runtime_error("invalid wiki export request");
+                std::vector<uint8_t> rows((size_t) count * engine.row_bytes());
+                engine.save_rows(first, count, rows.data());
+                std::ofstream out(destination, std::ios::binary | std::ios::trunc);
+                out.write((const char*) rows.data(), (std::streamsize) rows.size());
+                if (!out) throw std::runtime_error("cannot persist wiki exported rows");
+                std::printf("WIKI_EXPORTED %lld %zu\n", (long long) count, rows.size());
+            } catch (const std::exception& e) {
+                std::printf("ERR %s\n", e.what());
+            }
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {'''),
     ('    if (save) {\n        const uint64_t body', r'''    if (save) {
         if (std::getenv("HERD_WIKI_APPLY_CHANGED_ROWS"))
             return refuse(SessionError::invalid, "experimental wiki branch cannot become a persistent archive");
         const uint64_t body'''),
     ("        r.resume = kept.resume(ids);", r'''        if (const char* path = std::getenv("HERD_WIKI_APPLY_CHANGED_ROWS")) {
             const auto [first, count] = wiki_probe_interval();
+            const auto old_count = wiki_probe_rows("HERD_WIKI_PATCH_OLD_COUNT", count);
             const auto& old = kept.seq();
-            const int64_t end = (int64_t) old.size();
-            if (prefill_only || !pictures.at.empty() || engine.pos() != end || n <= end ||
-                first + count > end || !engine.row_bytes() || engine.row_bytes() > (1u << 20))
-                throw std::runtime_error("wiki candidate needs an already restored equal-layout prefix");
-            bool changed = false;
-            for (int64_t i = 0; i < end; ++i) {
-                if (old[(size_t) i] == ids[(size_t) i]) continue;
-                if (i < first || i >= first + count)
-                    throw std::runtime_error("wiki candidate changed outside the donor interval");
-                changed = true;
+            const int64_t end = (int64_t) old.size(), delta = count - old_count;
+            const int64_t new_end = end + delta, suffix = end - first - old_count;
+            if (prefill_only || !pictures.at.empty() || engine.pos() != end || n <= new_end ||
+                suffix < 0 || old_count > 128 || !engine.row_bytes() || engine.row_bytes() > (1u << 20) ||
+                (delta && suffix < 64))
+                throw std::runtime_error("wiki candidate does not fit the restored layout");
+            if (!std::equal(old.begin(), old.begin() + first, ids.begin()) ||
+                !std::equal(old.begin() + first + old_count, old.end(), ids.begin() + first + count))
+                throw std::runtime_error("wiki candidate changed outside the donor interval");
+            if (!delta && std::equal(old.begin() + first, old.begin() + first + old_count, ids.begin() + first))
+                throw std::runtime_error("wiki candidate has no edited tokens");
+            if (delta) {
+                const auto shifted = wiki_probe_read(std::getenv("HERD_WIKI_SHIFTED_SUFFIX"),
+                                                     (size_t) suffix * engine.row_bytes());
+                std::vector<uint8_t> state(engine.state_bytes());
+                engine.save_state(state.data());
+                // Only an aligned long suffix is admitted. Relative raw ring
+                // positions are restored by load_state; the values themselves
+                // and GDN/PLE/conv remain approximate older projections.
+                engine.load_rows(shifted.data(), first + count, suffix, first + count, suffix);
+                engine.load_state(state.data(), new_end);
             }
-            if (!changed) throw std::runtime_error("wiki candidate has no edited tokens");
-            std::vector<uint8_t> rows((size_t) count * engine.row_bytes());
-            std::ifstream in(path, std::ios::binary);
-            if (!in.read((char*) rows.data(), (std::streamsize) rows.size()) ||
-                in.peek() != std::char_traits<char>::eof())
-                throw std::runtime_error("invalid wiki candidate row geometry");
-            engine.load_rows(rows.data(), first, count, first, count);
+            if (count) {
+                const auto rows = wiki_probe_read(path, (size_t) count * engine.row_bytes());
+                engine.load_rows(rows.data(), first, count, first, count);
+            }
+            if (const char* oracle = std::getenv("HERD_WIKI_ORACLE_STATE")) {
+                const auto state = wiki_probe_read(oracle, engine.state_bytes());
+                engine.load_state(state.data(), new_end);
+                std::fprintf(stderr, "strata-poly: wiki oracle state ablation (not local)\n");
+            }
             // Branch only. The derived recurrent/causal suffix is still
             // approximate; never publish this as a canonical Wiki archive.
-            kept.adopt(std::vector<int32_t>(ids.begin(), ids.begin() + end));
-            std::fprintf(stderr, "strata-poly: wiki experimental rows first=%lld count=%lld residual_state=old\n",
-                         (long long) first, (long long) count);
+            kept.adopt(std::vector<int32_t>(ids.begin(), ids.begin() + new_end));
+            std::fprintf(stderr, "strata-poly: wiki experimental rows first=%lld count=%lld shift=%lld residual_state=old\n",
+                         (long long) first, (long long) count, (long long) delta);
         }
         r.resume = kept.resume(ids);
         if (const char* path = std::getenv("HERD_WIKI_KV_APPLY_PAGE0")) {

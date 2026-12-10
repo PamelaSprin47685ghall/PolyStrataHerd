@@ -40,7 +40,7 @@ def prepare_qsa(raw):
     text = raw.decode("utf-8")
     if text.count(ANCHOR) != 1:
         raise ValueError("ambiguous Qwen4 indexer capture anchor")
-    return text.replace("#include <cstring>", "#include <cstring>\n#include <fstream>", 1).replace(ANCHOR, CAPTURE, 1)
+    return text.replace("#include <cstring>", "#include <cstring>\n#include <fstream>\n#include <string_view>", 1).replace(ANCHOR, CAPTURE, 1)
 
 GDN_MMA = '''#ifdef STRATA_POLY_GDN_MMA
     if (!(gdn_mma_.enabled() && !recording_ &&'''
@@ -49,9 +49,13 @@ GDN_READ = r'''    const char* wiki_gdn = std::getenv("HERD_WIKI_GDN_PROBE");
                             && !recording_ && n >= 4 && n <= 64 && s_dim_ <= 256;
     std::vector<float> wiki_initial;
     if (wiki_trace) {
-        wiki_initial.resize((size_t) s_dim_ * s_dim_);
+        const char* all = std::getenv("HERD_WIKI_GDN_ALL_HEADS");
+        const auto heads = all && std::string_view(all) == "1" ? v_heads_ : 1;
+        wiki_initial.resize((size_t) heads * s_dim_ * s_dim_);
         ck(cudaStreamSynchronize(cs(st_)), "wiki gdn before sync");
-        if (const char* replacement = std::getenv("HERD_WIKI_GDN_HEAD0_REPLACEMENT")) {
+        const char* replacement = heads == 1 ? std::getenv("HERD_WIKI_GDN_HEAD0_REPLACEMENT")
+                                              : std::getenv("HERD_WIKI_GDN_LAYER_REPLACEMENT");
+        if (replacement) {
             std::vector<float> edited(wiki_initial.size());
             std::ifstream in(replacement, std::ios::binary);
             const auto bytes = (std::streamsize) (edited.size() * sizeof(float));
@@ -59,7 +63,7 @@ GDN_READ = r'''    const char* wiki_gdn = std::getenv("HERD_WIKI_GDN_PROBE");
                 !std::all_of(edited.begin(), edited.end(), [](float x) { return std::isfinite(x); }))
                 throw std::runtime_error("invalid one-head Wiki GDN probe replacement");
             ck(cudaMemcpy(B.s, edited.data(), (size_t) bytes, cudaMemcpyHostToDevice),
-               "wiki gdn write exactly one recurrent head");
+               "wiki gdn write measured recurrent allocation");
         }
         ck(cudaMemcpy(wiki_initial.data(), B.s, wiki_initial.size() * sizeof(float), cudaMemcpyDeviceToHost),
            "wiki gdn initial");

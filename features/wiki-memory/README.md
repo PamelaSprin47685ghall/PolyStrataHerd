@@ -338,3 +338,24 @@ replay read 115 tokens. The splice computed eight new donor rows plus
 label, and did not return the old label. The old archive alone did return
 the old label. This is one equal-length quality case, not evidence that
 later causal state is exact, or that insert/delete can skip a suffix.
+
+Aligned insert/delete experiments use `research/live_shift_experiment.py`
+and the diagnostic-only driver. The shifted Q8 slab re-rotates/requantizes
+K, leaves V bytes alone, and rotates the QSA pooled keys only for complete
+four-token blocks. The old recurrent/PLE/convolution state is explicitly
+approximate and never published. On the first synthetic fixture, deleting
+the page moved 160 retained rows and read 35 new rows versus 195 under
+exact replay; the deleted value was absent. Inserting a page also moved
+160 rows and read 111 versus 271 exact, but returned a different project's
+label. The insertion is a **quality failure**, not a speedup.
+Use the normal exact gateway for all Wiki edits.
+
+The GDN projection probe also supports a single entire layer:
+`check_gdn_probe.py --group-state-out` emits the grouped equilibrium for
+the observed inputs. The diagnostic driver accepts it with
+`HERD_WIKI_GDN_ALL_HEADS=1` and `HERD_WIKI_GDN_LAYER_REPLACEMENT`.
+On 32 heads of dimension 128, the native starting state matched the
+uploaded float32 values exactly; the next native update agreed with the
+grouped affine map within 1.63e-7 absolute error. This validates physical
+layout and fixed-projection math for that layer, not a recurrent state
+synthesized for all layers of an edited Wiki.
