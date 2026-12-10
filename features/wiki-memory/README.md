@@ -206,3 +206,26 @@ For acceptance, pass `--engine-log` with a private new path for each run.
 Check the native `session saved` and `session restored` receipts as well as
 the first request's actual `reused + read` counters in the second process.
 A warm process alone cannot verify disk restore.
+
+### Optional native first-tool name gate
+
+Build a separate product driver from an existing, complete Ninja
+`strata-poly` build and its compile database. The source transform
+recognizes only the pinned upstream main TU and does not change it or the
+original binary. Reuse the same compiler, engine objects, and linked libraries.
+
+```sh
+python3 features/wiki-memory/native/build_driver.py \
+  --build /path/to/complete/ninja-build --out /path/to/new/private/driver
+```
+
+With this separate `strata-poly`, add `--require-name-gate` to the dedicated
+Wiki launcher. It refuses to enable the option on a regular engine. For the
+first turn requiring maintenance, the driver masks illegal token continuations
+of the **canonical Qwen4 XML function-name field** before the host sampler.
+Text before the opener is unconstrained; arguments and later tool names
+are not masked. Greedy GPU token selection and speculation cannot bypass the
+gate in that single-slot driver. The existing gateway checks still apply to
+malformed output and ensure that failure to execute maintenance cannot
+complete successfully. This is not a general grammar for every recovery
+dialect accepted by the HTTP parser, nor a formal throughput result.

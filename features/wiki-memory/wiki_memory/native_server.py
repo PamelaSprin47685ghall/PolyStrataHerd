@@ -6,6 +6,7 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
 
 from .archive import Archives
@@ -43,12 +44,18 @@ def main():
     parser.add_argument("--vram-reserve", type=int, default=1536)
     parser.add_argument("--min-prefix", type=int, default=256)
     parser.add_argument("--archive-mib", type=int, default=4096, help="cap on published native archives")
+    parser.add_argument("--require-name-gate", action="store_true",
+                        help="require an opt-in driver built with the Qwen4 first-name sampler gate")
     parser.add_argument("--engine-log", type=Path, help="optional private native diagnostic log")
     args = parser.parse_args()
     from serve.frontend import ChatTemplate
     from serve import server as native
 
     os.umask(0o077)
+    # This dedicated launcher owns its child only. Keep upstream's optional
+    # whole-install orphan cleanup and file-cache eviction disabled here.
+    os.environ["STRATA_KEEP_LEFTOVERS"] = "1"
+    os.environ["STRATA_OOMD_ROOM"] = "0"
     keys = Keys(json.loads(args.keys.read_text()))
     db = Store(args.db)
     model = args.weights.resolve(strict=True)
@@ -69,19 +76,43 @@ def main():
     if args.gpu_experts is not None:
         env["STRATA_GPU_EXPERTS"] = str(args.gpu_experts)
     upstream = Path(native.__file__).resolve().parent
+    renderer = key([manifest(tokenizer), [[p, sha(upstream / p)] for p in ("server.py", "frontend.py")]])
+    if args.require_name_gate:
+        archive_root = args.archives.absolute()
+        archive_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if archive_root.is_symlink() or archive_root.stat().st_uid != os.getuid() or archive_root.stat().st_mode & 0o077:
+            parser.error("archive root must be private and owned by this user")
+        path = archive_root / f"token-bytes-{renderer}.hex"
+        if not path.is_file():
+            with tempfile.TemporaryDirectory(dir=archive_root) as tmp:
+                staged = Path(tmp) / "token-bytes.hex"
+                with staged.open("x", encoding="ascii") as f:
+                    for i in range(len(tok.tokens)):
+                        f.write(tok.token_bytes(i).hex() + "\n")
+                os.replace(staged, path)
+        env["HERD_WIKI_TOKEN_BYTES"] = str(path)
     archives = Archives(args.archives, {
         "engine": sha(exe), "weights": sha(model),
-        "renderer": key([manifest(tokenizer), [[p, sha(upstream / p)] for p in ("server.py", "frontend.py")]]),
+        "renderer": renderer,
         "config": key([flags, env]),
     }, max_bytes=args.archive_mib * 1024**2)
-    with closing(native.StrataEngine(str(exe), flags, env=env,
+    class WikiEngine(native.StrataEngine):
+        @staticmethod
+        def sampling_keys(sampling, *, hy4=False):
+            options = native.StrataEngine.sampling_keys(sampling, hy4=hy4)
+            return options + (" wiki_name_gate=1" if sampling.get("_herd_wiki_name_gate") is True else "")
+
+    with closing(WikiEngine(str(exe), flags, env=env,
                                           log=str(args.engine_log) if args.engine_log else None)) as engine:
+        if args.require_name_gate and engine.info.get("wiki_name_gate") != 1:
+            parser.error("the chosen driver does not implement native Wiki name gating")
         svc = native.Service(engine, tok, ChatTemplate(template), model_name=args.model, fit_max_tokens=False)
         if not svc.qwen4:
             parser.error("only the native Qwen4 template is supported")
         svc.set_family("qwen4")
         backend = LocalBackend(svc, CheckpointEngine(engine, archives, native.SessionRefused,
-                                                    min_tokens=args.min_prefix))
+                                                    min_tokens=args.min_prefix),
+                               name_gate=args.require_name_gate)
         with Gateway(("127.0.0.1", args.port), db, keys, backend, args.model) as gateway:
             gateway.serve_forever()
 

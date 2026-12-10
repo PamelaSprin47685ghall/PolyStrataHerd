@@ -10,27 +10,30 @@ from .native_checkpoint import Replay
 
 
 class LocalBackend:
-    def __init__(self, service, checkpoints):
+    def __init__(self, service, checkpoints, *, name_gate=False):
         if service.engine is not checkpoints.engine:
             raise ValueError("renderer and checkpoint controller must share a native engine")
         self.service = service
         self.checkpoints = checkpoints
+        self.name_gate = name_gate
 
-    def wiki_turn(self, payload, namespace, revision, wiki_messages):
+    def wiki_turn(self, payload, namespace, revision, wiki_messages, *, first_maintenance):
         from serve.server import EngineDied, EngineStarting, EngineStuck
 
         try:
-            yield from self._wiki_turn(payload, namespace, revision, wiki_messages)
+            yield from self._wiki_turn(payload, namespace, revision, wiki_messages, first_maintenance)
         except (EngineDied, EngineStarting, EngineStuck) as exc:
             # Paths and diagnostics from an owned engine are not client output.
             raise ProtocolError("the private native engine did not finish") from exc
 
-    def _wiki_turn(self, payload, namespace, revision, wiki_messages):
+    def _wiki_turn(self, payload, namespace, revision, wiki_messages, first_maintenance):
         from serve.server import forced_call, openai_chunks, openai_to_messages
 
         svc = self.service
         ctl = self.checkpoints
         req = dict(payload)
+        if self.name_gate and first_maintenance:
+            req["_herd_wiki_name_gate"] = True
         # Match the native HTTP preparation of the subset the Wiki gateway
         # accepts. This path does not accept image/media, MCP, or custom pins.
         if any(isinstance(m.get("content"), list) for m in req["messages"]):

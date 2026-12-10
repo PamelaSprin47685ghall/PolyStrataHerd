@@ -87,6 +87,7 @@ class FirstNameGate {
     }
 
 public:
+    bool text_boundary() const { return phase_ == Phase::text && offset_ == 0; }
     bool complete() const { return phase_ == Phase::done; }
     bool in_name() const { return phase_ == Phase::name; }
 

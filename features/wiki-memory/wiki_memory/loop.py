@@ -266,7 +266,8 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8) -> Itera
         projection = VisibleText()
         end = None
         local_turn = getattr(backend, "wiki_turn", None)
-        projected = (local_turn(payload, namespace, original.revision, wiki_messages if not repair else 0)
+        projected = (local_turn(payload, namespace, original.revision, wiki_messages if not repair else 0,
+                                first_maintenance=not maintained)
                      if local_turn is not None else backend(payload))
         for event in projected:
             if end is not None:
