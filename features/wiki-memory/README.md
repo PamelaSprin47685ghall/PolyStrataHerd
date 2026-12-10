@@ -249,3 +249,23 @@ dialect accepted by the HTTP parser, nor a formal throughput result.
   projections, reconstruct the DeltaNet state for an edit, or mutate the
   serving model's state. The production Wiki edit still generates or restores
   only an exact prefix for the committed revision.
+
+For isolated research, build the separate driver with `--qsa-probe`.
+On synthetic text-only runs, `HERD_WIKI_QSA_PROBE` records one layer's
+raw index projections and native pooled keys; `HERD_WIKI_GDN_PROBE`
+records one head's before/after state and the normalized inputs of one
+ordinary recurrent kernel call. Use private new paths. Do not set these on
+a server with user traffic. The GDN probe intentionally uses the ordinary
+native recurrent kernel for the observed call rather than its optional
+MMA fast path. Run the corresponding `research/check_*_probe.py` on
+the files with a Python environment containing NumPy.
+
+On the test Qwen4 model, 39 synthetic input rows produced nine native
+QSA blocks; the float64 pool oracle differed by at most 1.73e-6.
+An aligned replacement with the same frozen projections reused eight
+of nine blocks; a one-row insertion reused none of the shifted blocks.
+For one GDN head (38 observed rows, dimension 128), the compiled affine
+map matched the final native state within 1.69e-8 absolute error. Solving
+the averaged rotation map on those inputs left a 1.12e-16 residual.
+Neither probe writes serving state or establishes a full-model result
+for a changed prompt.
