@@ -18,6 +18,7 @@ class Conflict(RuntimeError):
 class Snapshot:
     revision: int
     pages: dict[str, str]
+    model_image: str | None = None
 
 
 class Store:
@@ -28,6 +29,9 @@ class Store:
             db.execute("""CREATE TABLE IF NOT EXISTS wiki (
                 namespace TEXT PRIMARY KEY, revision INTEGER NOT NULL, pages TEXT NOT NULL
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS wiki_model (
+                namespace TEXT PRIMARY KEY, revision INTEGER NOT NULL, image TEXT NOT NULL
+            )""")
 
     def connect(self):
         return sqlite3.connect(self.path, isolation_level=None, timeout=10)
@@ -35,12 +39,26 @@ class Store:
     def read(self, namespace: str) -> Snapshot:
         with closing(self.connect()) as db:
             row = db.execute(
-                "SELECT revision, pages FROM wiki WHERE namespace=?", (namespace,)
+                """SELECT wiki.revision, wiki.pages, wiki_model.image
+                FROM wiki LEFT JOIN wiki_model ON wiki.namespace=wiki_model.namespace
+                AND wiki.revision=wiki_model.revision WHERE wiki.namespace=?""", (namespace,)
             ).fetchone()
-        return Snapshot(row[0], json.loads(row[1])) if row else Snapshot(0, {})
+        return Snapshot(row[0], json.loads(row[1]), row[2]) if row else Snapshot(0, {})
 
-    def commit(self, namespace: str, original: Snapshot, pages: dict[str, str]):
-        if pages == original.pages:
+    def commit(self, namespace: str, original: Snapshot, pages: dict[str, str], *,
+               model_image: str | None = None):
+        """Publish text and the prepared immutable image pointer together.
+
+        The caller must durably stage and validate the content-addressed image
+        before passing its digest here. The SQL transaction makes only the
+        winning, revision-matched pointer visible; readers never observe new
+        text with older model bytes. A text-only commit invalidates the image.
+        """
+        changed = pages != original.pages
+        if model_image is not None and (not isinstance(model_image, str)
+                or len(model_image) != 64 or any(c not in "0123456789abcdef" for c in model_image)):
+            raise ValueError("model image must be a SHA-256 digest")
+        if not changed and model_image is None:
             return
         payload = json.dumps(pages, ensure_ascii=False, separators=(",", ":"))  # retain insertion order
         if len(payload.encode()) > 2 * 1024 * 1024:
@@ -53,12 +71,27 @@ class Store:
             revision = row[0] if row else 0
             if revision != original.revision:
                 raise Conflict("Wiki changed concurrently; start a fresh request")
+            current_image = db.execute(
+                "SELECT image FROM wiki_model WHERE namespace=? AND revision=?",
+                (namespace, revision),
+            ).fetchone()
+            if (current_image[0] if current_image else None) != original.model_image:
+                raise Conflict("Wiki model image changed concurrently; start a fresh request")
+            revision += int(changed)
             db.execute(
                 """INSERT INTO wiki (namespace, revision, pages) VALUES (?, ?, ?)
                    ON CONFLICT(namespace) DO UPDATE SET
                    revision=excluded.revision, pages=excluded.pages""",
-                (namespace, revision + 1, payload),
+                (namespace, revision, payload),
             )
+            if model_image is None:
+                db.execute("DELETE FROM wiki_model WHERE namespace=?", (namespace,))
+            else:
+                db.execute(
+                    """INSERT INTO wiki_model (namespace, revision, image) VALUES (?, ?, ?)
+                    ON CONFLICT(namespace) DO UPDATE SET revision=excluded.revision, image=excluded.image""",
+                    (namespace, revision, model_image),
+                )
             db.commit()
 
 
