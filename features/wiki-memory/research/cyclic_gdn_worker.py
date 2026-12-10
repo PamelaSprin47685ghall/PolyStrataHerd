@@ -15,7 +15,7 @@ HEADER = struct.Struct("<6If")
 def run(projected, pages, state):
     with projected.open("rb") as f:
         magic,n,width,d,kh,vh,eps = HEADER.unpack(f.read(HEADER.size))
-        if (magic != 0x31444757 or not 4 <= n <= 128 or
+        if (magic != 0x31444757 or not 4 <= n <= 8192 or
                 not 0 < d <= 256 or not 0 < kh <= vh <= 256 or
                 width != (2*kh+vh)*d or width > 65536 or not math.isfinite(eps) or eps <= 0):
             raise ValueError("invalid native cyclic capture geometry")

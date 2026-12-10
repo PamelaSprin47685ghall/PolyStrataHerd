@@ -19,7 +19,7 @@ BEFORE = """    conv4_silu(proj, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
 BODY = r"""    if (wiki_cycle) {
         const auto layer = &B - blocks_.data();
         if (layer < 0 || layer >= n_layer_ || rows_of_ || recording_ || snap_bits_ ||
-            n < 4 || n > 128 || s_dim_ <= 0 || s_dim_ > 256 || conv_dim_ > 65536 ||
+            n < 4 || n > 8192 || s_dim_ <= 0 || s_dim_ > 256 || conv_dim_ > 65536 ||
             v_heads_ <= 0 || v_heads_ > 256)
             throw std::runtime_error("cyclic GDN requires one fresh complete text-only layer window");
         const char* worker = std::getenv("HERD_WIKI_CYCLIC_GDN_WORKER");
@@ -127,7 +127,7 @@ PLE_WRAP = r"""                if (pp < 0) {
 PLE_CONV = """        q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
 """
 PLE_SEED = r"""        if (pos_ == 0 && std::getenv("HERD_WIKI_CYCLIC_GDN_DIR")) {
-            if (n < 4 || n > 128 || ple_hist_len_ <= 0 || ple_hist_len_ > 16)
+            if (n < 4 || n > 8192 || ple_hist_len_ <= 0 || ple_hist_len_ > 16)
                 throw std::runtime_error("invalid cyclic PLE layer window");
             ck(cudaStreamSynchronize(cs(st_)), "cyclic PLE input fence");
             std::vector<float> rows((size_t) n * hc_dim_), tail((size_t) hc_dim_ * ple_hist_len_);
@@ -157,7 +157,7 @@ ATTN_BRANCH = "    if (use_qsa) {\n        head_norm_rope(idx_qraw_,"
 ATTN_CYCLIC = r"""    if (const char* qsa_worker = pos == 0 && std::getenv("HERD_WIKI_CYCLIC_GDN_DIR")
                                      ? std::getenv("HERD_WIKI_CYCLIC_QSA_WORKER") : nullptr) {
         const char* dir = std::getenv("HERD_WIKI_CYCLIC_GDN_DIR");
-        if (*qsa_worker != '/' || axes || at || first != pos || n < 4 || n > 128 ||
+        if (*qsa_worker != '/' || axes || at || first != pos || n < 4 || n > 8192 ||
             B.idx_block <= 0 || kv_ring() || basinkv_on())
             throw std::runtime_error("invalid cyclic text QSA window");
         const auto stem = std::string(dir) + "/attention-" + std::to_string(il);
@@ -166,8 +166,11 @@ ATTN_CYCLIC = r"""    if (const char* qsa_worker = pos == 0 && std::getenv("HERD
         const auto pages_path = std::string(dir) + "/pages";
         ck(cudaStreamSynchronize(cs(st_)), "cyclic QSA input fence");
         std::ofstream record(input, std::ios::binary | std::ios::trunc);
-        const uint32_t header[] = {0x31415157, (uint32_t) n, (uint32_t) head_dim_, (uint32_t) n_head_,
-                                    (uint32_t) n_kv_, (uint32_t) n_rot_, (uint32_t) B.idx_block};
+        const uint32_t header[] = {0x32415157, (uint32_t) n, (uint32_t) head_dim_, (uint32_t) n_head_,
+                                    (uint32_t) n_kv_, (uint32_t) n_rot_, (uint32_t) B.idx_block,
+                                    use_qsa ? (uint32_t) idx_heads_ : 0u,
+                                    use_qsa ? (uint32_t) idx_dim_ : 0u,
+                                    (uint32_t) qsa_top_blocks(B.idx_block)};
         const float hparams[] = {theta_scale_, attn_scale_, rms_eps_};
         record.write((const char*) header, sizeof header);
         record.write((const char*) hparams, sizeof hparams);
@@ -181,6 +184,12 @@ ATTN_CYCLIC = r"""    if (const char* qsa_worker = pos == 0 && std::getenv("HERD
         write_project(v_, (size_t) n*n_kv_*head_dim_);
         write_project(fp(B.q_norm), head_dim_);
         write_project(fp(B.k_norm), head_dim_);
+        if (use_qsa) {
+            write_project(idx_qraw_, (size_t) n*idx_heads_*idx_dim_);
+            write_project(idx_kraw_, (size_t) n*idx_dim_);
+            write_project(fp(B.idx_q_norm), idx_dim_);
+            write_project(fp(B.idx_k_norm), idx_dim_);
+        }
         record.close();
         if (!record) throw std::runtime_error("cyclic QSA projection record not written");
         char* argv[] = {const_cast<char*>(qsa_worker), const_cast<char*>(input.c_str()),
