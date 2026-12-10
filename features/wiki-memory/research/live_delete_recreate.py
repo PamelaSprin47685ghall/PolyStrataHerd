@@ -67,16 +67,19 @@ def construct(svc):
     final_end=len(final)-len(tail)
     a,last_old,last_mid=diff(old_query[:old_end],mid_query[:mid_end])
     b,last_mid_create,last_new=diff(mid_query[:mid_end],final[:final_end])
-    if a!=last_mid or b!=mid_end or last_mid_create!=mid_end or last_new!=final_end:
-        raise ValueError("the true native delete/recreate did not produce pure removal and pure append")
-    added=final[b:final_end]
+    # The donor inserts before the final two identical Jinja control IDs,
+    # not necessarily at the last native prefix row.
+    if a!=last_mid or b!=last_mid_create or b<a or final_end-last_new!=mid_end-b:
+        raise ValueError("the true native delete/recreate did not produce pure removal and insertion")
+    old_insert=b+(last_old-a)
+    added=final[b:last_new]
     positions=[i for i in range(old_end,len(maintenance)-len(added)+1)
                if maintenance[i:i+len(added)]==added]
     if len(positions)!=1:
         raise ValueError("could not uniquely identify the new native Wiki page in real tool results")
     donor=positions[0]
     return dict(base=old_query[:old_end],prompt=final,old_prompt=old_query,receipt=maintenance,
-                logical_end=final_end,removed=(a,last_old),donor=(donor,donor+len(added)),
+                logical_end=final_end,removed=(a,last_old),insert_before=old_insert,donor=(donor,donor+len(added)),
                 old=old,want=(new,keep))
 
 
@@ -111,7 +114,10 @@ def run(args):
     g=Q8Geometry(10,2,256,10,d,rot,r,theta)
     packed=(p/"raw.rows").read_bytes()
     a,last=f["removed"]
-    spans=[native_slice(packed,raw,*span,g) for span in ((0,a),(last,len(base)),f["donor"])]
+    old_insert=f["insert_before"]
+    spans=[native_slice(packed,raw,*span,g) for span in
+           ((0,a),(last,old_insert),f["donor"],(old_insert,len(base))) if span[0]<span[1]]
+    donor_len=f["donor"][1]-f["donor"][0]
     image=splice(spans,g,norm,eps)
     n=f["logical_end"]
     assert len(image.packed)==n*g.row_bytes
@@ -128,7 +134,7 @@ def run(args):
         m["text"]=tok.decode(m["tokens"])
         want=(f["old"],f["want"][1]) if arm=="old_positive" else f["want"]
         m["correct"]=matches(m["text"],*want)
-    report={"answers":checks,"forward":forward,"removed_rows":last-a,"created_rows":spans[-1].count}
+    report={"answers":checks,"forward":forward,"removed_rows":last-a,"created_rows":donor_len}
     (p/"report.json").write_text(json.dumps(report,indent=2))
     print(json.dumps(report,indent=2),flush=True)
     return (all(x["correct"] for x in checks.values()) and
