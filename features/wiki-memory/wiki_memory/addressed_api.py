@@ -10,7 +10,7 @@ from threading import Event,RLock
 import time
 
 from .backend import parse_frames
-from .canonical_projection import plan_request_prefix
+from .canonical_projection import canonical_prefix, request_segment
 from .loop import ProtocolError, encode
 from .model_image import Images, canonical, key
 from .native_image_transport import import_image
@@ -109,7 +109,8 @@ class AddressedAPI:
                 raise ProtocolError("requested addressed Wiki revision does not exist")
             renderer=self.renderer_factory()
             try:
-                prefix=plan_request_prefix(snapshot.pages,req,renderer)
+                prefix=canonical_prefix(snapshot.pages,renderer)
+                segment,dynamic=request_segment(snapshot.pages,req)
                 depot=Images(self.root,namespace)
                 image=depot.load(snapshot.model_image,revision=revision,model=self.model,token_digest=prefix.sha)
                 if len(prefix.ids)!=len(image.layout):
@@ -117,19 +118,29 @@ class AddressedAPI:
                 with tempfile.TemporaryDirectory(prefix="wiki-api-",dir=self.scratch) as tmp:
                     tmp=Path(tmp)
                     cancel=Event()
-                    m,t,kw=openai_to_messages(req)
+                    m,t,kw=openai_to_messages(segment)
                     selected=forced_call(req.get("tool_choice"),t)
                     prepared=None
                     resident=len(prefix.ids)
-                    if self.resident_context is not None:
+                    if self.resident_context is not None or dynamic:
                         # The trusted text-only renderer has a logical limit
                         # independent of the native engine's physical window.
                         force=renderer.force_text(selected)
                         full,thinking,max_new=renderer.prepare(m,t,kw,req.get("max_tokens"),
                                                                force=force,req=req,cancel=cancel)
+                        if dynamic:
+                            full=[*prefix.ids,*full]
                         if tuple(full[:len(prefix.ids)])!=prefix.ids:
                             raise ProtocolError("native request has a different Wiki prefix")
-                        resident=resident_query(len(prefix.ids),len(full),max_new,self.resident_context)
+                        physical=self.resident_context
+                        if physical is not None:
+                            recent=len(full)-len(prefix.ids)
+                            if req.get("max_tokens") is None:
+                                # An omitted limit means as much as fits, not
+                                # an implicit demand for the logical window.
+                                floor=min(len(prefix.ids),16+len(prefix.ids)%4)
+                                max_new=min(max_new,physical-floor-recent,512-recent)
+                            resident=resident_query(len(prefix.ids),len(full),max_new,physical)
                         prepared=(full[len(prefix.ids)-resident:],thinking,max_new)
                     with addressed_reader(self.reader,tmp,depot,image,resident=resident) as env:
                         with self.engine_factory(env) as svc:

@@ -1,7 +1,7 @@
 import unittest
 
-from wiki_memory.canonical_projection import plan_prefix
-from wiki_memory.loop import wiki_projection
+from wiki_memory.canonical_projection import plan_prefix, request_segment
+from wiki_memory.loop import schemas, wiki_projection
 
 
 class TestCanonicalProjection(unittest.TestCase):
@@ -18,3 +18,18 @@ class TestCanonicalProjection(unittest.TestCase):
         messages[-2]={"role":"user","content":"not the canonical tool result"}
         with self.assertRaisesRegex(ValueError,"canonical"):
             plan_prefix(pages,messages,[],{},tokens,Renderer())
+
+
+    def test_request_schema_and_effort_live_outside_stable_wiki(self):
+        pages={"A":"alpha"}
+        read=[{"role":"user","content":"query"}]
+        req={"messages":wiki_projection(pages)+read,"tools":schemas(),"reasoning_effort":"none"}
+        self.assertEqual(request_segment(pages,req),(req,False))
+        varied={**req,"tools":schemas()+[{"type":"function","function":{"name":"check"}}],
+                "reasoning_effort":"high"}
+        suffix,split=request_segment(pages,varied)
+        self.assertTrue(split)
+        self.assertEqual(suffix,{**varied,"messages":read})
+        self.assertEqual(varied["messages"],wiki_projection(pages)+read)
+        with self.assertRaisesRegex(ValueError,"canonical Wiki"):
+            request_segment({"A":"changed"},varied)

@@ -3,21 +3,12 @@ from pathlib import Path
 from threading import RLock
 
 from .addressed_write import advance
-from .canonical_projection import plan_request_prefix
+from .canonical_projection import CONTROL, canonical_prefix
 from .donor_rows import rows as donor_rows
 from .image_publish import stage_revision
 from .loop import Call, ProtocolError, append_turn, encode, execute, result_message, schemas, wiki_projection
 from .model_image import Images
 from .mutation_plan import plan, verify_receipts
-
-
-CONTROL = {"role":"user","content":"Apply the Wiki maintenance operation."}
-
-
-def canonical_prefix(pages, renderer):
-    frames=wiki_projection(pages)+[CONTROL]
-    return plan_request_prefix(pages,{"messages":frames,"tools":schemas(),
-                                      "reasoning_effort":"none"},renderer)
 
 
 def render_revision(step, renderer, before=None):

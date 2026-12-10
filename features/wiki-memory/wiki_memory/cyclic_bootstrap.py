@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import RLock
 
-from .addressed_publisher import canonical_prefix
+from .canonical_projection import canonical_prefix
 from .image_publish import stage_page, stage_revision
 from .loop import ProtocolError
 from .model_image import Images, canonical, digest

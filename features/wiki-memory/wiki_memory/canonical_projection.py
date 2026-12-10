@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .loop import wiki_projection
+from .loop import schemas, wiki_projection
 from .model_image import canonical, digest
 
 
@@ -52,3 +52,27 @@ def plan_request_prefix(pages,payload,service):
     messages,tools,kwargs=openai_to_messages(payload)
     ids=service.encode_prompt(messages,tools,kwargs,store=False)
     return plan_prefix(pages,payload["messages"],tools,kwargs,ids,service,normalized=messages)
+
+
+# Fixed Wiki controls are independent of request-supplied schemas and effort.
+CONTROL = {"role":"user","content":"Apply the Wiki maintenance operation."}
+
+
+def canonical_prefix(pages,renderer):
+    frames=wiki_projection(pages)+[CONTROL]
+    return plan_request_prefix(pages,{"messages":frames,"tools":schemas(),
+                                      "reasoning_effort":"none"},renderer)
+
+
+def request_segment(pages,payload):
+    """Split only canonical gateway messages from a dynamic native request."""
+    wiki=wiki_projection(pages)
+    messages=payload["messages"]
+    if list(messages[:len(wiki)])!=wiki or len(messages)<=len(wiki):
+        raise ValueError("the request does not preserve the canonical Wiki frames")
+    if payload.get("tools")==schemas() and payload.get("reasoning_effort")=="none":
+        return payload,False
+    # The standalone native renderer will put the actual effort and function
+    # signatures in its normal system header, immediately after the immutable
+    # Wiki prefix. No external schema text is built into persistent state.
+    return {**payload,"messages":messages[len(wiki):]},True
