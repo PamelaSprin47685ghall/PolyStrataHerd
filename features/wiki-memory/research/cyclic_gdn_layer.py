@@ -9,7 +9,7 @@ import hashlib
 
 import numpy as np
 
-from gdn_groups import average_rotations, page, solve
+from gdn_groups import average_rotations, page, solve_affine
 
 
 def sigmoid(x):
@@ -44,7 +44,7 @@ def project(conv_input, conv_weight, alpha, beta, dt, decay_weight, *, dim, key_
 @dataclass(frozen=True)
 class Layer:
     state: np.ndarray
-    readout: np.ndarray
+    readout: np.ndarray | None
     residual: float
 
 
@@ -69,7 +69,7 @@ def origin(keys):
     return min(i,j)
 
 
-def initialize(projected, page_lengths):
+def initialize(projected, page_lengths, *, readout=True):
     q,k,v,decay,beta = projected
     page_lengths = tuple(page_lengths)
     if (not page_lengths or any(type(n) is not int or n <= 0 for n in page_lengths)
@@ -90,9 +90,11 @@ def initialize(projected, page_lengths):
         signatures.append(h.digest())
     root=origin(signatures)
     cycles=cycles[root:]+cycles[:root]
-    state = solve(cycles)
     avg = average_rotations(cycles)
+    state = solve_affine(avg)
     residual = float(np.max(np.abs(avg.linear @ state + avg.bias-state)))
+    if not readout:
+        return Layer(state,None,residual)
     mapping = np.arange(v.shape[1]) % k.shape[1]
     result = np.empty_like(v,dtype=np.float64)
     for lo,hi in zip(bounds[:-1],bounds[1:],strict=True):

@@ -32,7 +32,7 @@ def run(projected, pages, state):
         if f.read(1):
             raise ValueError("extra native cyclic capture bytes")
     lengths=tuple(map(int,pages.read_text().split()))
-    solved=initialize(project(x,w,a,b,dt,g,dim=d,key_heads=kh,eps=eps), lengths)
+    solved=initialize(project(x,w,a,b,dt,g,dim=d,key_heads=kh,eps=eps), lengths, readout=False)
     raw=solved.state.swapaxes(-1,-2).astype("<f4")
     if not np.isfinite(raw).all():
         raise ValueError("nonfinite f32 equilibrium")

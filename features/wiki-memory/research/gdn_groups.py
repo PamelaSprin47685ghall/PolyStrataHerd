@@ -64,7 +64,10 @@ def average_rotations(pages):
 
 
 def solve(pages):
-    cycle = average_rotations(pages)
+    return solve_affine(average_rotations(pages))
+
+
+def solve_affine(cycle):
     lhs = np.eye(cycle.linear.shape[-1]) - cycle.linear
     singular = np.linalg.svd(lhs, compute_uv=False)
     if np.any(singular[:, -1] <= 1e-12 * np.maximum(1, singular[:, 0])):
