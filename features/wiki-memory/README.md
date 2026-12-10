@@ -423,3 +423,23 @@ recurrent state, the first answer was incorrectly `copper-harbor-89`.
 This witness uses the complete post-maintenance state (including
 conversation-dependent buffers), not an isolated causal attribution to
 DeltaNet alone. The diagnostic remains unable to publish an archive.
+
+### Circular initialization diagnostics (not enabled in serving)
+
+The private diagnostic driver can solve the common analytic state in every
+native GDN layer in one layerwise forward, run the original convolution and
+recurrence on each page, and retain the shared state. PLE wraps both discrete
+N-gram history and continuous dilated-convolution history. Its short circular
+attention worker replaces the readout using the real Q/K/V projections and
+retains the native output gate/projection. This worker is intentionally
+bounded and is not the long-context sparse retrieval path. Experimental
+cyclic or spliced states cannot be published with the stock archive command.
+
+On a true 39-token prompt, all 30 GDN layers ran the 38-row, three-page
+initialization in both rotations. The GDN-only first-layer state differed
+by at most 1.86e-9; periodic PLE also brought layers 1 and 2 below 4e-9.
+The first joint QSA+PLE+GDN run executed all 40 native layers, but the
+whole-model rotation gate was **red**: layers through 6 were close, a
+projection difference appeared at layer 7, and 24 later GDN states exceeded
+the combined absolute/relative tolerance. These are execution and diagnostic
+results, not a fully verified equilibrium or a serving claim.

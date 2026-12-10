@@ -6,7 +6,7 @@ import shlex
 import subprocess
 
 from prepare_driver import prepare
-from prepare_unaligned import prepare_unaligned_driver, prepare_unaligned_qwen4
+from prepare_cyclic_gdn import prepare_cyclic_driver, prepare_cyclic_qwen4
 
 
 def unique(items, label):
@@ -57,9 +57,9 @@ def main():
         link = link[:-2]
     if set(link) & {"&&", "||", ";", "|", "<", ">"}:
         raise ValueError("unrecognized shell wrapping in native link recipe")
-    jobs = [recipe("main.cpp", prepare_unaligned_driver if args.qsa_probe else prepare)]
+    jobs = [recipe("main.cpp", prepare_cyclic_driver if args.qsa_probe else prepare)]
     if args.qsa_probe:
-        jobs.append(recipe("qwen4.cpp", prepare_unaligned_qwen4))
+        jobs.append(recipe("qwen4.cpp", prepare_cyclic_qwen4))
     for obj_orig, obj, *_ in jobs:
         obj_idx = unique((i for i, t in enumerate(link) if t.endswith(".o")
                          and Path(build, t).resolve() == obj_orig), "original object")
