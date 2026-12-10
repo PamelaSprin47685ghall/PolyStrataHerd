@@ -58,6 +58,14 @@ class QsaEditTest(unittest.TestCase):
             np.testing.assert_array_equal(update.raw_tail, full.raw_tail)
             self.assertEqual((update.reused, update.repooled), counts)
 
+    def test_digest_cannot_outlive_mutation_of_projected_page(self):
+        raw = self.raw.copy()
+        p = ProjectedPage("page", raw)
+        raw[0] = 0
+        np.testing.assert_array_equal(p.projections, self.raw)
+        with self.assertRaises(ValueError):
+            p.projections.setflags(write=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,11 @@ from dataclasses import dataclass
 import numpy as np
 
 
+def _immutable(array):
+    """Use immutable backing bytes, not a reversible ndarray write flag."""
+    return np.frombuffer(array.tobytes(order="C"), dtype=array.dtype).reshape(array.shape)
+
+
 def rotate(keys, positions, *, n_rot, theta_scale):
     """Split-half RoPE used by Qwen4; scalar text positions or deltas per row."""
     keys = np.asarray(keys, dtype=np.float64)
@@ -94,7 +99,7 @@ class ProjectedPage:
         raw = np.array(self.projections, dtype="<f8", order="C", copy=True)
         if raw.ndim != 2 or not raw.shape[0] or not raw.shape[1] or not np.isfinite(raw).all():
             raise ValueError("invalid projected page")
-        raw.setflags(write=False)
+        raw = _immutable(raw)
         object.__setattr__(self, "projections", raw)
         import hashlib
         h = hashlib.sha256()
@@ -116,7 +121,7 @@ class PageIndex:
     def __init__(self, pages, norm, *, ratio, eps, n_rot, theta_scale, previous=None):
         pages = tuple(pages)
         norm = np.array(norm, dtype=np.float64, copy=True)
-        norm.setflags(write=False)
+        norm = _immutable(norm)
         if (len({p.page_id for p in pages}) != len(pages) or
                 norm.ndim != 1 or not len(norm) or
                 any(p.projections.shape[1:] != norm.shape for p in pages)):
@@ -152,13 +157,14 @@ class PageIndex:
                     raw = np.stack([p.projections[row] for p, row in pending])
                     vector = index_rows(raw, norm, start=pos, **self.config).pooled[0]
                     repooled += 1
-                vector.setflags(write=False)
+                if old is None or old.position != pos:
+                    vector = _immutable(vector)
                 blocks.append(PooledBlock(source, pos, vector))
                 pending.clear()
         self.blocks = tuple(blocks)
         self.raw_tail = (np.stack([p.projections[row] for p, row in pending])
                          if pending else np.empty((0, len(norm))))
-        self.raw_tail.setflags(write=False)
+        self.raw_tail = _immutable(self.raw_tail)
         self.reused, self.repooled = reused, repooled
 
     def edit(self, position, delete, replacements):
