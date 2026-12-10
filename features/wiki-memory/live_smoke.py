@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wiki_memory.backend import NativeBackend
+from wiki_memory.import_pages import load_pages
 from wiki_memory.loop import End, run
 from wiki_memory.store import Store
 
@@ -15,6 +16,8 @@ def main():
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--model", default="qwen4-35b-a3b")
     parser.add_argument("--effort", default="low")
+    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--start-at-replace", action="store_true")
     args = parser.parse_args()
     base = NativeBackend(args.upstream, os.environ.get("HERD_WIKI_UPSTREAM_KEY"), timeout=90)
     older, newer = (f"cobalt-{secrets.token_hex(4)}" for _ in range(2))
@@ -29,9 +32,10 @@ def main():
                     if isinstance(event, End):
                         observed.append((event.reason, [c.name for c in event.calls]))
                     yield event
+            print("start", name, flush=True)
             events = list(run(Store(db), key, {
                 "model": args.model, "messages": [{"role": "user", "content": text}],
-                "reasoning_effort": args.effort, "max_tokens": 512,
+                "reasoning_effort": args.effort, "max_tokens": args.max_tokens,
             }, backend))
             end = events[-1]
             answer = "".join(e for e in events[:-1] if isinstance(e, str))
@@ -40,9 +44,12 @@ def main():
             return answer
 
         ask = f"What is the access label for the fictional project {marker}? Return the exact label or UNKNOWN."
-        turn("create", f"Please remember in your persistent Wiki: fictional project {marker} has access label {older}.")
-        assert older in "\n".join(Store(db).read("writer").pages.values()), "model did not store the value"
-        assert older in turn("recall", ask), "fresh chat did not recall initial value"
+        if args.start_at_replace:
+            load_pages(Store(db), "writer", {f"Project {marker}": f"Access label: {older}"})
+        else:
+            turn("create", f"Please remember in your persistent Wiki: fictional project {marker} has access label {older}.")
+            assert older in "\n".join(Store(db).read("writer").pages.values()), "model did not store the value"
+            assert older in turn("recall", ask), "fresh chat did not recall initial value"
         turn("replace", f"Update your Wiki: the fictional project {marker} access label is now {newer}. Replace the obsolete label.")
         values = "\n".join(Store(db).read("writer").pages.values())
         assert newer in values and older not in values, "canonical Wiki still contains the obsolete value"
