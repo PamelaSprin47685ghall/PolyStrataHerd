@@ -173,10 +173,12 @@ bool imma_u4_dense_decode_mulsig(const ImmaU4DenseMeta& w, const float* att, con
 bool imma_u4_dense_prefill(const ImmaU4DenseMeta& w, const float* x, float* y, int rows,
                            void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f);
 
-// Wave K (Road 1): Fused U3_g256 lm_head + per-CTA 64-row online softmax argmax + 1-CTA final Likeliest
-// (eliminates 1 MiB logits DRAM write + 1 MiB likeliest DRAM read + 64-CTA likeliest_p1 node for greedy picks!).
+// Wave K (Road 1) + Wave L1B: Fused U3_g256 lm_head + per-CTA 64-row online softmax argmax + 1-CTA final Likeliest
+// (eliminates 1 MiB logits DRAM write + 1 MiB likeliest DRAM read + 64-CTA likeliest_p1 node for greedy picks!
+//  Optional logical_n_out_override > 0 truncates vocab scan to Engine::draft_rows() for blk.40 MTP draft steps!).
 bool imma_u3_lmhead_argmax(const ImmaU4DenseMeta& w, const float* x, int rows, void* out_likeliest,
-                           void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f);
+                           void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f,
+                           int logical_n_out_override = 0);
 
 // Wave F2: 1-launch fused U4 Shared Expert Gate + Up + SwiGLU (optionally reusing prequant_x!).
 bool imma_u4_shared_gate_up_swiglu(const ImmaU4DenseMeta& w_gate, const ImmaU4DenseMeta& w_up,

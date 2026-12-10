@@ -952,6 +952,12 @@ std::unordered_map<const Engine*, Q4HotTailArena>& q4_hot_tail_map() {
     return m;
 }
 
+#if defined(__MUSA_BUILD__)
+extern "C" void herd_musa_prewarm_qsa_done_cnt(void* stream) noexcept __attribute__((weak));
+extern "C" void herd_musa_free_qsa_done_cnt(int dev) noexcept __attribute__((weak));
+extern "C" void herd_musa_pre_engine_destroy(void* engine_ptr) noexcept __attribute__((weak));
+#endif
+
 void q4_hot_tail_init(Qwen4* e) {
     if (!q4_hot_tail_enabled() || !saw() || e->head_dim_ != 256 || e->n_head_ != 16 || e->n_kv_ != 2)
         return;
@@ -992,6 +998,9 @@ void q4_hot_tail_init(Qwen4* e) {
     std::lock_guard<std::mutex> lk(q4_hot_tail_mu());
     auto [it, inserted] = q4_hot_tail_map().emplace(e, std::move(arena));
     if (!inserted) (void)cudaFree(base);
+#if defined(__MUSA_BUILD__)
+    if (herd_musa_prewarm_qsa_done_cnt && e->st_) herd_musa_prewarm_qsa_done_cnt(e->st_);
+#endif
 }
 
 bool q4_hot_tail_has(const Engine* e) {
@@ -2736,7 +2745,10 @@ void destroy(Engine* e) {
         if (device!=e->device_) ck(cudaSetDevice(device),"CUDA attention restore device");
     }
 #if defined(__MUSA_BUILD__)
+    // Destroy all captured MUSA GraphExecs & P2P mailboxes BEFORE freeing hot_tail / QSA buffers / Engine::dev_allocs_!
+    if (herd_musa_pre_engine_destroy) herd_musa_pre_engine_destroy(e);
     q4_hot_tail_free(e);
+    if (herd_musa_free_qsa_done_cnt) herd_musa_free_qsa_done_cnt(e->device_);
 #endif
     original_destroy(e);
 }

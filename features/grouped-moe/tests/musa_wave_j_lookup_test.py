@@ -201,8 +201,10 @@ def check_contracts(files: dict[str, str]) -> None:
     ):
         assert tok in win_body, f"musa_sym_pp_window missing required contract token: {tok}"
 
-    # Graph cache cap must hold eval + window(2..8) + BGEN without thrashing
-    assert "return 12;" in seams and "if (n >= 0 && n <= 24) return n;" in seams
+    # Graph cache cap must hold eval + window(2..8) + BGEN + multi-seq Whole-Draft Graphs without thrashing
+    assert ("return 16;" in seams and "if (n >= 0 && n <= 32) return n;" in seams) or (
+        "return 12;" in seams and "if (n >= 0 && n <= 24) return n;" in seams
+    )
 
     # Tensor Core fence: q4_lin_mixed MUST stay n <= 2 (n >= 3 uses 1x fast_quant + Native IMMA Tensor Cores!)
     assert "if (ok_m && n >= 1 && n <= 2 && n_in == 2048 && count >= 2 && count <= 5 && e->xn_)" in seams, (
@@ -214,7 +216,10 @@ def check_contracts(files: dict[str, str]) -> None:
 
     # 3. imma_repack.hip: router+shgate tiled rows <= 8, u8 inline small-matrix gate, fused GR rows <= 8,
     #    and bit-exact 256T<->512T 16-warp GR RMSNorm + exact expf sigmoid parity
-    assert "if (rows >= 1 && rows <= 8 && w_router.n_in == 2048 && (w_router.n_out & 63) == 0)" in repack
+    assert (
+        "if (rows >= 1 && rows <= 8 && w_router.n_in == 2048 && w_router.n_out > 0 && (w_router.n_out & 63) == 0)" in repack
+        or "if (rows >= 1 && rows <= 8 && w_router.n_in == 2048 && (w_router.n_out & 63) == 0)" in repack
+    )
     assert "const dim3 rgrid(grid_x, unsigned((rows + 3) / 4));" in repack
     assert "(rows <= 2 || n_pad <= 512)" in repack, "imma_u8_decode rows 3..4 must be gated to n_pad <= 512"
     assert "if (hc != 4 || n_embd != 2048 || rows < 1 || rows > 8) return false;" in repack
@@ -299,8 +304,8 @@ def test_source_contracts_and_adversarial_mutations() -> None:
          "rows >= 1 && rows <= 4 && att && qg && q8 && stream"),
         # 10. Regressing inline router+shgate back to rows <= 4 (breaks sg_out 256T reduction parity at t=5..8!)
         ("imma_repack.hip",
-         "if (rows >= 1 && rows <= 8 && w_router.n_in == 2048 && (w_router.n_out & 63) == 0)",
-         "if (rows >= 1 && rows <= 4 && w_router.n_in == 2048 && (w_router.n_out & 63) == 0)"),
+         "if (rows >= 1 && rows <= 8 && w_router.n_in == 2048",
+         "if (rows >= 1 && rows <= 4 && w_router.n_in == 2048"),
         # 11. Breaking 256T<->512T 16-warp GR RMSNorm reduction parity (reintroduces 1-ULP diff between t<=4 & t>=5!)
         ("imma_repack.hip",
          "s_wrms[8 + (tid >> 5)] = ss1;",

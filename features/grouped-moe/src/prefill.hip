@@ -1399,3 +1399,41 @@ bool musa_gemm_f32(void* blas, const float* w, const float* x, float* y,
 #endif
 
 } // namespace herd::grouped_moe
+
+#if defined(__MUSA_BUILD__)
+extern "C" __attribute__((visibility("default"))) void herd_musa_free_prefill_scratches(int dev) noexcept {
+    if (dev < 0 || dev >= 16) return;
+    int prev_dev = 0;
+    const bool got = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (got && prev_dev != dev) (void)cudaSetDevice(dev);
+
+    // Strictly cudaFree only (NEVER cudaEventDestroy or mublasDestroy on mtgpu 5.2.0 teardown!).
+    {
+        auto& ctx = herd::grouped_moe::musa_sgemm_ctx(dev);
+        ctx.acquire();
+        if (ctx.scratch) {
+            if (ctx.has_last && ctx.last_stream) (void)cudaStreamSynchronize(ctx.last_stream);
+            (void)cudaFree(ctx.scratch);
+            ctx.scratch = nullptr;
+            ctx.cap_bytes = 0;
+            ctx.has_last = false;
+            ctx.last_stream = nullptr;
+        }
+        ctx.release();
+    }
+    {
+        auto& ctx = herd::grouped_moe::musa_compact_ctx(dev);
+        ctx.acquire();
+        if (ctx.buf) {
+            if (ctx.has_last && ctx.last_stream) (void)cudaStreamSynchronize(ctx.last_stream);
+            (void)cudaFree(ctx.buf);
+            ctx.buf = nullptr;
+            ctx.has_last = false;
+            ctx.last_stream = nullptr;
+        }
+        ctx.release();
+    }
+    (void)cudaGetLastError();
+    if (got && prev_dev != dev) (void)cudaSetDevice(prev_dev);
+}
+#endif

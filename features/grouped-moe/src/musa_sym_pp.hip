@@ -1355,4 +1355,8 @@ bool sym_ep2_moe_prefill(const SymEp2Context& ctx, int owner_dev, int layer_idx,
 
 } // namespace herd::grouped_moe
 
+extern "C" __attribute__((visibility("default"))) void herd_musa_sym_cleanup_all() noexcept {
+    herd::grouped_moe::sym_cleanup_all();
+}
+
 #endif // defined(__MUSA_BUILD__)

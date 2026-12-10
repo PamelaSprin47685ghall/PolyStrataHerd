@@ -20,11 +20,16 @@ bool gdn_mma_step_sigmoid(float*, float*, float*, const float*, const float*, fl
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+#if defined(__MUSA_BUILD__)
+#include <dlfcn.h>
+extern "C" bool herd_imma_has_u4_dense(const void* ptr) noexcept __attribute__((weak));
+#endif
 
 namespace herd::batch_copy {
 bool in_cohort(const strata::poly::Engine&) __attribute__((weak));
@@ -72,6 +77,30 @@ bool musa_gdn_raw_fp16_enabled(const Qwen4* e) {
     return false;
 #endif
 }
+
+#if defined(__MUSA_BUILD__)
+// Wave L2A (#4) + Wave L4A: Zero-coupling runtime probe via ELF weak symbol direct link
+// (with dlsym(RTLD_DEFAULT, "herd_imma_has_u4_dense") fallback for dynamic loading,
+// avoiding -rdynamic requirements on static-linked binaries) so MUSA GDN raw-FP16 kernels
+// skip dead Q8_1 quantization of e->gated_ ONLY when b.wo is repacked as U4 dense and takes
+// the n<=4 FP32-inline 4096-col kernel. Fails closed (false) when grouped-moe is not
+// linked/loaded, b.wo is non-U4, or HERD_MUSA_GDN_SKIP_WO_Q8=0.
+bool musa_gdn_skip_wo_q8(const Qwen4* e, const Qwen4::Block& b, int n) noexcept {
+    static const bool env_on = [] {
+        const char* v = std::getenv("HERD_MUSA_GDN_SKIP_WO_Q8");
+        return !(v && v[0] == '0');
+    }();
+    if (!env_on || !e || n < 1 || n > 4) return false;
+    if (!b.wo.p || b.wo.n_in != 4096 || b.wo.n_out < 1024) return false;
+    if (!e->gated_ || (reinterpret_cast<std::uintptr_t>(e->gated_) & 15u) != 0u) return false;
+    using HasU4DenseFn = bool (*)(const void*) noexcept;
+    static const HasU4DenseFn has_u4_dense = []() noexcept -> HasU4DenseFn {
+        if (&herd_imma_has_u4_dense != nullptr) return &herd_imma_has_u4_dense;
+        return reinterpret_cast<HasU4DenseFn>(dlsym(RTLD_DEFAULT, "herd_imma_has_u4_dense"));
+    }();
+    return has_u4_dense != nullptr && has_u4_dense(b.wo.p);
+}
+#endif
 
 std::size_t q4_layer_gdn_floats(const Qwen4* e) {
 #if defined(__MUSA_BUILD__)
@@ -126,12 +155,33 @@ std::size_t q4_ple_ws_offset(const Qwen4& e, bool v2) {
     return stride * std::size_t(e.n_gdn_);
 }
 
+struct DeviceGuard {
+    int prev = -1;
+    bool switched = false;
+    explicit DeviceGuard(int target) noexcept {
+        if (target < 0) return;
+        if (cudaGetDevice(&prev) == cudaSuccess && prev != target) {
+            if (cudaSetDevice(target) == cudaSuccess) switched = true;
+            else (void)cudaGetLastError();
+        }
+    }
+    ~DeviceGuard() noexcept {
+        if (switched) {
+            (void)cudaSetDevice(prev);
+            (void)cudaGetLastError();
+        }
+    }
+    DeviceGuard(const DeviceGuard&) = delete;
+    DeviceGuard& operator=(const DeviceGuard&) = delete;
+};
+
 std::size_t recurrent(const Qwen4* e) {
     if (e->n_gdn_) check_geometry(e);
 #if defined(__MUSA_BUILD__)
     if (e->n_gdn_ && musa_gdn_raw_fp16_enabled(e)) {
-        // Prewarm the per-device 4 KiB GDN pair barrier at load time so even a 1-token cold prompt
-        // entering Whole-Pass MUSA Graph capture immediately hits the 1-kernel mega-fused GDN path!
+        // Prewarm the per-device GDN barriers and split-V workspace on the engine's own GPU at load
+        // time so both GPU0 and GPU1 immediately hit the fused split-V path even on cold Graph capture.
+        DeviceGuard dev_guard(e->device_);
         herd::leapquant::leap_gdn_raw_fp16_prewarm_barrier(e->k_heads_, nullptr);
     }
 #endif
@@ -167,25 +217,6 @@ struct PrefillSlot {
     std::size_t bytes = 0;
     std::uint64_t gen = 0;
     int device = -1;
-};
-struct DeviceGuard {
-    int prev = -1;
-    bool switched = false;
-    explicit DeviceGuard(int target) noexcept {
-        if (target < 0) return;
-        if (cudaGetDevice(&prev) == cudaSuccess && prev != target) {
-            if (cudaSetDevice(target) == cudaSuccess) switched = true;
-            else (void)cudaGetLastError();
-        }
-    }
-    ~DeviceGuard() noexcept {
-        if (switched) {
-            (void)cudaSetDevice(prev);
-            (void)cudaGetLastError();
-        }
-    }
-    DeviceGuard(const DeviceGuard&) = delete;
-    DeviceGuard& operator=(const DeviceGuard&) = delete;
 };
 struct PrefillSlotLock {
     std::atomic<bool> flag{false};
@@ -452,15 +483,16 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         }
 #if defined(__MUSA_BUILD__)
         if (raw_fp16) {
+            void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
             herd::leapquant::leap_q4_gdn_raw_fp16_decode_fused(
                 e->qkv_gate_, e->beta_alpha_, strata::poly::fp(b.conv), b.past,
                 e->qkv_, e->alpha_, e->beta_, strata::poly::fp(b.dt), strata::poly::fp(b.a),
-                b.s, strata::poly::fp(b.o_norm), e->gated_, wo_q8,
+                b.s, strata::poly::fp(b.o_norm), e->gated_, raw_wo_q8,
                 e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
                 e->snap_bits_ ? e->snap_at_ + (b.past - e->state_) : nullptr,
                 e->snap_bits_ ? e->snap_at_ + (b.s - e->state_) : nullptr,
                 e->rec_n_, e->snap_bits_, cfg.output_sigmoid);
-            e->lin(b.wo, e->gated_, e->ao_, n, wo_q8);
+            e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
             return;
         }
 #endif
@@ -627,13 +659,14 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
             std::copy(delta.snap, delta.snap + delta.n, batch.snap);
 #if defined(__MUSA_BUILD__)
             if (raw_fp16) {
+                void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
                 if (packed_proj) {
                     herd::leapquant::leap_q4_gdn_raw_fp16_step_seqs_fused(
                         e->qkv_gate_, e->beta_alpha_, strata::poly::fp(b.conv), conv.state, conv.snap,
                         e->qkv_, e->alpha_, e->beta_, strata::poly::fp(b.dt), strata::poly::fp(b.a),
                         batch, strata::poly::fp(b.o_norm), e->gated_,
                         e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                        cfg.output_sigmoid, wo_q8);
+                        cfg.output_sigmoid, raw_wo_q8);
                 } else {
                     strata::poly::conv4_silu_seqs(proj, conv, strata::poly::fp(b.conv), e->qkv_, e->conv_dim_, e->st_);
                     for (int s_idx = 0; s_idx < batch.n; ++s_idx) {
@@ -641,8 +674,8 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                         const int m = batch.rows[s_idx];
                         const std::size_t c = std::size_t(i) * e->conv_dim_, h = std::size_t(i) * e->v_heads_,
                                            d = std::size_t(i) * e->d_inner_;
-                        void* q8_s = wo_q8
-                            ? static_cast<void*>(static_cast<char*>(wo_q8) + (d / 32) * 36)
+                        void* q8_s = raw_wo_q8
+                            ? static_cast<void*>(static_cast<char*>(raw_wo_q8) + (d / 32) * 36)
                             : nullptr;
                         herd::leapquant::leap_gdn_raw_fp16_step(
                             e->qkv_ + c, alpha + h, beta + h, strata::poly::fp(b.dt), strata::poly::fp(b.a),
@@ -651,7 +684,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                             batch.snap[s_idx], 0u, batch.snap[s_idx] ? 1u : 0u, cfg.output_sigmoid, q8_s);
                     }
                 }
-                e->lin(b.wo, e->gated_, e->ao_, n, wo_q8);
+                e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
                 return;
             }
 #endif
@@ -737,12 +770,13 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     } else {
 #if defined(__MUSA_BUILD__)
         if (raw_fp16) {
+            void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
             herd::leapquant::leap_gdn_raw_fp16_step(
                 e->qkv_, alpha, beta, strata::poly::fp(b.dt), strata::poly::fp(b.a), b.s,
                 z, strata::poly::fp(b.o_norm), e->gated_, e->s_dim_, e->v_heads_, e->k_heads_, n,
                 e->rms_eps_, e->st_, e->snap_bits_ ? e->snap_at_ + (b.s - e->state_) : nullptr,
-                e->rec_n_, e->snap_bits_, cfg.output_sigmoid, wo_q8);
-            e->lin(b.wo, e->gated_, e->ao_, n, wo_q8);
+                e->rec_n_, e->snap_bits_, cfg.output_sigmoid, raw_wo_q8);
+            e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
             return;
         }
 #endif

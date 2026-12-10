@@ -234,10 +234,14 @@ def audit_contracts(texts: dict[str, str]) -> list[str]:
     dn_idx = u4.find("imma_u4_moe_decode_down_fw512_r256_inline_q512_kernel")
     if gu_idx >= 0 and dn_idx > gu_idx:
         gu_body = u4[gu_idx:dn_idx]
-        if "if (tid + 128 == win_id) { s_tv[j] = v1; k1 = 0ULL; }\n                }\n                __syncthreads();" not in gu_body:
-            errs.append("missing end-of-iteration __syncthreads() in INLINE_TOP8 sk reduction loop")
-        if "#pragma unroll\n    for (int step" in gu_body or "g_nxt" in gu_body:
-            errs.append("gu_sk2_256_kernel must not double-buffer/unroll K-loop (causes 60B LMEM spill on mp_21)")
+        # Wave L1B replaced 40-barrier 128T sk[128] loop with single-warp 32T shuffle Top-8 + 1 CTA barrier
+        # and 0-VGPR-delta Gate/Up ping-pong 2-deep prefetch (max 2 live uint4s; u_nxt / full unroll forbidden!).
+        has_legacy_top8 = "if (tid + 128 == win_id) { s_tv[j] = v1; k1 = 0ULL; }\n                }\n                __syncthreads();" in gu_body
+        has_warp_top8 = ("if (tid + 224 == win_id) k7 = 0ULL;\n            }\n        }\n        __syncthreads();" in gu_body)
+        if not (has_legacy_top8 or has_warp_top8):
+            errs.append("missing CTA __syncthreads() after INLINE_TOP8 reduction in gu_sk2_256_kernel")
+        if "#pragma unroll\n    for (int step" in gu_body or "u_nxt" in gu_body:
+            errs.append("gu_sk2_256_kernel must not 4-register double-buffer/unroll K-loop (causes LMEM spill on mp_21)")
 
     # 4. Wave H3 lm_head native IMMA r1 dispatch
     if "if (n_pad >= 32768 && use_sx)" not in u4:
