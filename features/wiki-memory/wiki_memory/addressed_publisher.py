@@ -109,6 +109,23 @@ class AddressedPublisher:
                     spans=tuple(result.donor.sub(i,i+n) for i,n in donor)
                     if spans:
                         pages[result.donor.artifact]=result.page
+                    if (mutation.operation=="create" and edit is not None
+                            and edit.first==len(prefix.ids)
+                            and edit.new_repair_end==len(after.ids)):
+                        # A canonical append can project just the new page
+                        # in its actual Wiki context. Do not retain attention
+                        # rows contextualized by an extra maintenance prompt
+                        # when the exact phase can be computed without replay.
+                        # The recurrent state still comes from the actual
+                        # maintenance receipt, not from this geometry branch.
+                        projection=advance(depot,image,prefix.ids,after.ids,self.reader,
+                                           self.engine_factory,scratch=self.scratch,
+                                           resident_context=self.resident_context)
+                        if (projection.ratio,projection.layers,projection.width)!=(
+                                result.ratio,result.layers,result.width):
+                            raise ValueError("the append projection uses different native geometry")
+                        spans=(projection.donor,)
+                        pages[projection.donor.artifact]=projection.page
                     layout=image.layout if edit is None else edit.apply(image.layout,spans)
                     pointer=stage_revision(depot,layout,pages,result.state,after,self.model,
                                            revision,ratio=result.ratio,layers=result.layers,width=result.width)
