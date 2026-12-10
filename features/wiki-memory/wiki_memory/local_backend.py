@@ -5,7 +5,7 @@ from contextlib import closing
 from threading import Event
 
 from .backend import parse_frames
-from .loop import encode
+from .loop import ProtocolError, encode
 from .native_checkpoint import Replay
 
 
@@ -17,6 +17,15 @@ class LocalBackend:
         self.checkpoints = checkpoints
 
     def wiki_turn(self, payload, namespace, revision, wiki_messages):
+        from serve.server import EngineDied, EngineStarting, EngineStuck
+
+        try:
+            yield from self._wiki_turn(payload, namespace, revision, wiki_messages)
+        except (EngineDied, EngineStarting, EngineStuck) as exc:
+            # Paths and diagnostics from an owned engine are not client output.
+            raise ProtocolError("the private native engine did not finish") from exc
+
+    def _wiki_turn(self, payload, namespace, revision, wiki_messages):
         from serve.server import forced_call, openai_chunks, openai_to_messages
 
         svc = self.service
