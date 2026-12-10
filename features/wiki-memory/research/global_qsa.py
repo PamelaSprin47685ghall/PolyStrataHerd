@@ -14,7 +14,7 @@ class IndexShard:
     visible: np.ndarray | None = None  # optional tombstone mask before ranking
 
 
-def select(query, shards, *, visible_rows, ratio, top_blocks, chunk=4096):
+def select(query, shards, *, visible_rows, ratio, top_blocks, chunk=4096, ordered=False):
     """Return shortlisted absolute rows in native ordering, followed by raw tail.
 
     Each shard may live in a separate mmap/file. Only its local winners enter
@@ -30,7 +30,7 @@ def select(query, shards, *, visible_rows, ratio, top_blocks, chunk=4096):
     scale = np.float32(1/sqrt(query.shape[1]))
     heap=[]
     last=0
-    for shard in sorted(shards,key=lambda x:x.first_block):
+    for shard in shards if ordered else sorted(shards,key=lambda x:x.first_block):
         if type(shard.first_block) is not int or shard.first_block<last:
             raise ValueError("overlapping or invalid QSA shard")
         if shard.pooled.ndim!=2 or shard.pooled.shape[1]!=query.shape[1]:
