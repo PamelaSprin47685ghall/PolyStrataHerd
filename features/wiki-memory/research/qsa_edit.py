@@ -79,3 +79,93 @@ def relocate_complete_pool(pool, old_position, new_position, *, ratio, n_rot, th
         raise ValueError("QSA pool relocation needs aligned complete blocks")
     return rotate(pool, np.full(len(pool), new_position - old_position, dtype=np.int64),
                   n_rot=n_rot, theta_scale=theta_scale)
+
+
+@dataclass(frozen=True)
+class ProjectedPage:
+    """Immutable row projections, gathered under a declared encode condition.
+
+    page_id is logical; these bytes, not a title, determine block reuse.
+    """
+    page_id: str
+    projections: np.ndarray
+
+    def __post_init__(self):
+        raw = np.array(self.projections, dtype="<f8", order="C", copy=True)
+        if raw.ndim != 2 or not raw.shape[0] or not raw.shape[1] or not np.isfinite(raw).all():
+            raise ValueError("invalid projected page")
+        raw.setflags(write=False)
+        object.__setattr__(self, "projections", raw)
+        import hashlib
+        h = hashlib.sha256()
+        h.update(str(raw.shape).encode("ascii"))
+        h.update(raw.data)
+        object.__setattr__(self, "digest", h.digest())
+
+
+@dataclass(frozen=True)
+class PooledBlock:
+    source: tuple
+    position: int
+    vector: np.ndarray
+
+
+class PageIndex:
+    """Reference sparse-index maintenance on fixed projections, not model replay."""
+
+    def __init__(self, pages, norm, *, ratio, eps, n_rot, theta_scale, previous=None):
+        pages = tuple(pages)
+        norm = np.array(norm, dtype=np.float64, copy=True)
+        norm.setflags(write=False)
+        if (len({p.page_id for p in pages}) != len(pages) or
+                norm.ndim != 1 or not len(norm) or
+                any(p.projections.shape[1:] != norm.shape for p in pages)):
+            raise ValueError("page identities and projected index widths must agree")
+        self.config = dict(ratio=ratio, eps=eps, n_rot=n_rot, theta_scale=theta_scale)
+        index_rows(np.empty((0, len(norm))), norm, **self.config)
+        self.pages, self.norm = pages, norm
+        prior = {}
+        if previous is not None:
+            if previous.config != self.config or not np.array_equal(previous.norm, norm):
+                raise ValueError("cannot reuse blocks across different index layouts")
+            prior = {block.source: block for block in previous.blocks}
+        blocks = []
+        reused = repooled = 0
+        # Metadata only for reusable blocks; assemble and normalize raw
+        # arrays solely when block membership changed.
+        pending = []
+        for page in pages:
+            for i in range(len(page.projections)):
+                pending.append((page, i))
+                if len(pending) != ratio:
+                    continue
+                pos = len(blocks) * ratio
+                source = tuple((p.page_id, p.digest, row) for p, row in pending)
+                old = prior.get(source)
+                if old is not None:
+                    vector = old.vector if old.position == pos else relocate_complete_pool(
+                        old.vector[None], old.position, pos, ratio=ratio,
+                        n_rot=n_rot, theta_scale=theta_scale,
+                    )[0]
+                    reused += 1
+                else:
+                    raw = np.stack([p.projections[row] for p, row in pending])
+                    vector = index_rows(raw, norm, start=pos, **self.config).pooled[0]
+                    repooled += 1
+                vector.setflags(write=False)
+                blocks.append(PooledBlock(source, pos, vector))
+                pending.clear()
+        self.blocks = tuple(blocks)
+        self.raw_tail = (np.stack([p.projections[row] for p, row in pending])
+                         if pending else np.empty((0, len(norm))))
+        self.raw_tail.setflags(write=False)
+        self.reused, self.repooled = reused, repooled
+
+    def edit(self, position, delete, replacements):
+        edit_rows(len(self.pages), position, position + delete, len(replacements))
+        new = self.pages[:position] + tuple(replacements) + self.pages[position + delete:]
+        return PageIndex(new, self.norm, previous=self, **self.config)
+
+    def packed(self):
+        return IndexRows(np.stack([b.vector for b in self.blocks]) if self.blocks
+                         else np.empty((0, len(self.norm))), self.raw_tail)

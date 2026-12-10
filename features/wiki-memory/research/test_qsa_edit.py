@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from qsa_edit import edit_rows, index_rows, relocate_complete_pool, rotate
+from qsa_edit import PageIndex, ProjectedPage, edit_rows, index_rows, relocate_complete_pool, rotate
 
 
 class QsaEditTest(unittest.TestCase):
@@ -40,6 +40,23 @@ class QsaEditTest(unittest.TestCase):
             self.assertEqual(edit.new_suffix.start - edit.old_suffix.start, delta)
             self.assertEqual(len(edit.old_suffix), len(edit.new_suffix))
             self.assertEqual(len(edit.replacement), size)
+
+
+    def test_page_edits_reuse_only_identical_projected_block_membership(self):
+        old = [ProjectedPage("a", self.raw[:4]), ProjectedPage("b", self.raw[4:8]),
+               ProjectedPage("c", self.raw[8:])]
+        index = PageIndex(old, self.norm, **self.geometry)
+        for position, delete, replacement, counts in (
+                (0, 0, [ProjectedPage("new", self.raw[:4])], (2, 1)),
+                (0, 1, [], (1, 0)),
+                (1, 1, [ProjectedPage("b", self.raw[:4])], (1, 1)),
+                (0, 0, [ProjectedPage("new", self.raw[:1])], (0, 3))):
+            update = index.edit(position, delete, replacement)
+            full = index_rows(np.concatenate([page.projections for page in update.pages]),
+                              self.norm, **self.geometry)
+            np.testing.assert_allclose(update.packed().pooled, full.pooled, atol=1e-12)
+            np.testing.assert_array_equal(update.raw_tail, full.raw_tail)
+            self.assertEqual((update.reused, update.repooled), counts)
 
 
 if __name__ == "__main__":
