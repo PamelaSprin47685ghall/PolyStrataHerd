@@ -71,8 +71,14 @@ def prefill(q,k,v,*, page_lengths, rotary,theta,scale,ratio=4,top_blocks=512,
             winners=heapq.nsmallest(top_blocks,range(len(scores)),key=lambda i:(-scores[i],block_ids[i]))
             positions=np.asarray(sorted(row for i in winners for row in blocks[i])+
                                  list(neighborhood.tail),dtype=np.int64)
+        # Fixed summation order relative to the query. A physical cycle
+        # rotation otherwise changes floating-point reduction order, which
+        # can tip quantization or MoE routing in a later layer.
+        age=(pos-positions)%n
+        order=np.argsort(age)
+        positions=positions[order]
         key=k[positions][:,gqa,:]
-        distance=np.repeat(-((pos-positions)%n),h)
+        distance=np.repeat(-age[order],h)
         key=rotate(key.reshape(-1,d),distance,n_rot=rotary,theta_scale=theta).reshape(-1,h,d)
         score=np.einsum("rhd,hd->rh",key,q[pos])*scale
         weight=np.exp(score-score.max(axis=0))
