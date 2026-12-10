@@ -11,6 +11,7 @@ import numpy as np
 
 from addressed_qsa import AddressedLayer, PhysicalLayer
 from packed_qsa_rows import Q8Geometry, encode_q8
+from qsa_edit import rotate
 from wiki_memory.row_map import Layout, Span
 
 HEAD=struct.Struct("<12I3f")
@@ -63,8 +64,21 @@ def run(directory,projected,readout):
         old[source]=old_planes(Path(spec["native_rows"]),raw_old,g,li)
     layout=Layout.from_manifest(meta["layout"],{d:len(p.raw_index) for d,p in old.items()})
     base=len(layout)
-    if base!=meta["prefix_tokens"] or not base<=pos or pos+n-base>512:
+    local=meta.get("resident_prefix_tokens",base)
+    if (base!=meta["prefix_tokens"] or not 1<=local<=base or
+            (base-local)%ratio or not local<=pos or pos+n-local>512):
         raise ValueError("invalid addressed query position")
+    shift=base-local
+    pos+=shift
+    if shift:
+        # Keep recurrent/PLE positions in the small native working window.
+        # Apply the original RoPE coordinates to current Q/K and index Q
+        # before comparing them to global paged keys.
+        def rephase(x):
+            width=x.shape[-1]
+            return rotate(x.reshape(-1,width),np.full(x.size//width,shift,dtype=np.int64),
+                          n_rot=rot,theta_scale=theta).reshape(x.shape)
+        q,k,iq=map(rephase,(q,k,iq))
     path=directory/f"live-{layer}.npz"
     arrays=[k,v,raw]
     if pos!=base:

@@ -506,3 +506,28 @@ also supplied the near decoy instead of UNKNOWN, and the evolved branch
 did not return the required labels. The fixture with an explicit
 exact-title instruction is a separate follow-up, not a relabeling of
 that result.
+
+### Addressed Wiki larger than the engine's working window (diagnostic)
+
+With --resident-context 256, the real addressed reader loaded only the
+last 19 token IDs as native sequence history, while its immutable Wiki
+layout exposed 3,579 logical rows on disk. Relative phase was mapped back
+to the global positions for Q, K and index queries. Native accounted for
+19 resident rows plus 27 new query rows. The final selector still ranked
+901 complete blocks and read only its shortlist, and all 14 output IDs
+matched the 4,096-window control. This proves separation of the native
+working window from the Wiki extent on this fixture, not model quality
+beyond its trained RoPE context or API readiness.
+
+### Delete authority diagnostics
+
+After a real delete, an authoritative check may be needed for semantic
+absence. A durable absence projection (no original page body) made
+the cold control answer UNKNOWN but the local edit still failed. Neither
+substituting an exact recurrent state nor refreshing 128 neighboring rows
+repaired it. The oracle cold-KV replacement did, making residual or
+contextual K/V the leading issue for this fixture. A real, fresh Wiki
+read of the exact absent title in the query branch produced UNKNOWN and
+the retained label, using 111 new branch tokens and 3,580 reused rows.
+That is an explicit factual tool read, not postprocessing or a claim that
+unassisted deletion recall passed. These controls are not serving defaults.

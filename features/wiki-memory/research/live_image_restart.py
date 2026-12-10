@@ -79,6 +79,11 @@ def stage(args,db,depot,fixture,model):
 def restore(args,db,depot,fixture,model):
     n=fixture["end"]
     tokens=fixture["prompt"]
+    local=n
+    if args.resident_context:
+        local=16+n%4
+        if n<=args.resident_context or local+len(tokens)-n+24>=args.resident_context:
+            raise ValueError("invalid resident-context proof shape")
     snapshot=db.read("synthetic")
     if snapshot.pages!={"Marigold":fixture["want"][0],"Birch":fixture["want"][1]}:
         raise ValueError("Wiki content does not match fixture")
@@ -107,15 +112,16 @@ def restore(args,db,depot,fixture,model):
             env.update(HERD_WIKI_ADDRESSED_DIR=str(tmp),
                        HERD_WIKI_ADDRESSED_WORKER=str(Path(__file__).with_name("addressed_qsa_worker.py").resolve()))
             (tmp/"addressed.json").write_text(json.dumps({
-                "physical_id":spans[0].artifact,"prefix_tokens":n,"layout":image.layout.manifest(),
+                "physical_id":spans[0].artifact,"prefix_tokens":n,"resident_prefix_tokens":local,
+                "layout":image.layout.manifest(),
                 "native_rows":bind(p.kv,"source.rows"),"qsa_raw":bind(p.index,"raw-index.npy"),
                 "edited":[fixture["left"],fixture["new_last"]],"retained":fixture["retained"],
             }))
         cli=[str(args.engine.resolve()),"--model",str(args.weights.resolve()),"--serve",
-             "--batch","0","--no-draft","--lookup","0","--max-context","4096",
+             "--batch","0","--no-draft","--lookup","0","--max-context",str(args.resident_context or 4096),
              "--prompt-batch","64","--kv","q8_0","--threads","4","--vram-reserve-mib","1536","--no-graphs"]
-        req="WIKI_IMPORT_IMAGE "+",".join(map(str,tokens[:n]))+"\n"
-        req+="GEN 24 temperature=0 top_k=1 "+",".join(map(str,tokens))+"\nQUIT\n"
+        req="WIKI_IMPORT_IMAGE "+",".join(map(str,tokens[n-local:n]))+"\n"
+        req+="GEN 24 temperature=0 top_k=1 "+",".join(map(str,tokens[n-local:]))+"\nQUIT\n"
         worker = None
         try:
             if args.daemon:
@@ -145,7 +151,7 @@ def restore(args,db,depot,fixture,model):
             if trace.exists():
                 shutil.copyfile(trace,args.out/"lookup.jsonl")
     stdout=(args.out/"fresh.out").read_text()
-    if not any(row.startswith(f"WIKI_IMAGE_IMPORTED {n} ") for row in stdout.splitlines()):
+    if not any(row.startswith(f"WIKI_IMAGE_IMPORTED {local} ") for row in stdout.splitlines()):
         raise RuntimeError("no fresh native image import")
     result,=parse(stdout)
     result["text"]=load_tokenizer(args.tokenizer).decode(result["tokens"])
@@ -159,9 +165,11 @@ def restore(args,db,depot,fixture,model):
             raise ValueError("final addressed sparse selection did not fetch the complete edited span")
         result["selection"]=final[0]
         result["native_initial_kv_bytes"]=0
+        result["addressed_wiki_rows"]=n
+        result["configured_native_context"]=args.resident_context or 4096
     (args.out/"fresh.json").write_text(json.dumps(result,indent=2))
     print(json.dumps(result,indent=2))
-    if not result["correct"] or (result["reused"],result["read"])!=(n,len(tokens)-n):
+    if not result["correct"] or (result["reused"],result["read"])!=(local,len(tokens)-n):
         raise SystemExit(2)
 
 
@@ -172,7 +180,10 @@ if __name__=="__main__":
         cli.add_argument("--"+name,required=True,type=Path)
     cli.add_argument("--addressed",action="store_true")
     cli.add_argument("--daemon",action="store_true")
+    cli.add_argument("--resident-context",type=int)
     args=cli.parse_args()
+    if args.resident_context and (not args.addressed or args.resident_context<64):
+        cli.error("--resident-context requires --addressed and a window >=64")
     if args.daemon and not args.addressed:
         cli.error("--daemon requires --addressed")
     args.out.mkdir(mode=0o700,parents=True,exist_ok=True)
