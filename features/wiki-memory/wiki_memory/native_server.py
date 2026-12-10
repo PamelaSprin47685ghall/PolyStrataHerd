@@ -42,6 +42,7 @@ def main():
     parser.add_argument("--gpu-experts", type=int, default=None)
     parser.add_argument("--vram-reserve", type=int, default=1536)
     parser.add_argument("--min-prefix", type=int, default=256)
+    parser.add_argument("--archive-mib", type=int, default=4096, help="cap on published native archives")
     parser.add_argument("--engine-log", type=Path, help="optional private native diagnostic log")
     args = parser.parse_args()
     from serve.frontend import ChatTemplate
@@ -56,7 +57,7 @@ def main():
     template = tokenizer / "chat_template.jinja"
     if exe.name != "strata-poly" or not template.is_file() or not (tok := native.load_tokenizer(tokenizer)):
         parser.error("stock strata-poly and the matching complete native tokenizer/template are required")
-    if min(args.context, args.threads, args.min_prefix) < 1 or args.vram_reserve < 0:
+    if min(args.context, args.threads, args.min_prefix, args.archive_mib) < 1 or args.vram_reserve < 0:
         parser.error("invalid engine limits")
     flags = ["--model", str(model), "--serve", "--batch", "0", "--no-draft", "--lookup", "0",
              "--max-context", str(args.context), "--kv", "q8_0", "--no-graphs", "--prompt-batch", "64",
@@ -72,7 +73,7 @@ def main():
         "engine": sha(exe), "weights": sha(model),
         "renderer": key([manifest(tokenizer), [[p, sha(upstream / p)] for p in ("server.py", "frontend.py")]]),
         "config": key([flags, env]),
-    })
+    }, max_bytes=args.archive_mib * 1024**2)
     with closing(native.StrataEngine(str(exe), flags, env=env,
                                           log=str(args.engine_log) if args.engine_log else None)) as engine:
         svc = native.Service(engine, tok, ChatTemplate(template), model_name=args.model, fit_max_tokens=False)

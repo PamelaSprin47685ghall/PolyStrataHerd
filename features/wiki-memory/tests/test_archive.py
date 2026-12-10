@@ -46,3 +46,13 @@ class ArchiveTest(unittest.TestCase):
         self.assertIsNone(self.archives.get("alpha", 1, [1, 2]))
         with self.assertRaises(ValueError):
             self.archives.path("alpha", 1, [True])
+
+    def test_capacity_evicts_older_archives_and_preserves_unmanaged_files(self):
+        cache = Archives(self.root, self.identity, max_bytes=6)
+        cache.save("alpha", 1, [1, 2], self.writer)
+        unmanaged = self.root / "manual.state"
+        unmanaged.write_bytes(b"not managed")
+        cache.save("alpha", 2, [1, 2], self.writer)
+        self.assertIsNone(cache.get("alpha", 1, [1, 2]))
+        self.assertIsNotNone(cache.get("alpha", 2, [1, 2]))
+        self.assertEqual(unmanaged.read_bytes(), b"not managed")

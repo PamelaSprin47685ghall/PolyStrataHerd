@@ -198,7 +198,9 @@ a file. Cache setup uses real prefill; that work is not reported as prior
 cached input. Scope is text-only. Archives can contain Wiki plaintext in the
 form of token IDs; treat them like the database. Obsolete files are not
 physically erased by a Wiki update. Do not expose this reference on the
-internet or treat it as a bounded production cache.
+internet. A single launcher owns its archive directory. It caps published
+archives at 4 GiB by default (`--archive-mib`), evicting older saves first; one
+in-progress native save can temporarily use extra space.
 
 For acceptance, pass `--engine-log` with a private new path for each run.
 Check the native `session saved` and `session restored` receipts as well as
