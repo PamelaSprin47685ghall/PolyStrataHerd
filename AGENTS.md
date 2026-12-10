@@ -2,6 +2,12 @@
 
 本文件是 `/home/kunweiz/PolyStrataHerd` 的权威交接文档与工程约束。接手本仓库的下一任 agent 必须先完整阅读本文件及 `.agent/skills/feature-modules/SKILL.md`。
 
+> **防漂移阅读入口（Open-Closed 零 `sorry` 治理规则）**：
+> 本仓库在 `2× MTT S80 (mp_21)` 及多端战役中产生的所有优化思潮与黑话代号（「4 条路子」「6 大黑科技/黑魔法」「CDM + 伪硬同步大核 缝合怪」「PREFETCH 跨矩阵数据流水线」「无自旋末班车」「462→405 核瘦身」「Wave F–L 核弹」等）已统一收口于文末 **[§6. 优化思潮与黑话 Open-Closed 总表](#6-优化思潮与黑话-open-closed-总表2026-12-10-2-mtt-s80--qwen4)**。
+> - **OPEN 表** = 所有尚未落地、尚未实测、悬案未查清、**或仅测过失败特例但未穷尽变通法/变种**的条目；严禁遗忘或草率关闭。
+> - **CLOSED-DELIVERED 表** = 已集成默认开启并有回归门禁的条目；改动时严禁回退。
+> - **CLOSED-FALSIFIED 表（零 `sorry` 铁律）** = **仅允许收录具备显式、无 `sorry`、可追溯至第一性原理（代数恒等式、物理带宽/通信下界、鸽巢/Little's Law、调度偏斜死锁构造或硬件 ISA 指令级包含关系）严格数学证明的窄命题**；且关闭范围严格限定于证明前置假设，**绝不允许用“随便试了一个版本不行”封杀绕开该假设的变通法与变种**。
+
 当前构建与接手入口见 [HANDOFF.md](HANDOFF.md)。只使用根目录
 `cmake --preset wip-sage`，操作历史里的旧构建目录、历史零模块镜像
 和独立回放构建命令均只是证据来源，不是本分支的可选编译配置。
@@ -328,3 +334,132 @@ HERD_MODULES=turboquant-kv
 - **已交付的净收益（即使打不赢）**：`arm_rows` 的 `retryable` 修复（专家未全上卡时只跳过本轮、不再永久 disable——这是所有历史测量作废的根因）；`CommittedRows::adopt()` 一次性 `reserve(capacity_)`（512 token 下 `commit` 33.6 → 0.38 ms/轮）；`kSafeWindow=4` 消除 `FORCE_T=5` 状态分叉；`HERD_DFLASH2_EVERY=N` 稀疏投机（512 最优 N=3）；生产配置 `--vram-reserve-mib 512 --expert-gpu-reserve-mib 0 HERD_DFLASH2_WARMUP_ROUNDS=0`（10240/10240 专家、零 arm skip、accept 0.62）。
 - 接线已扩为 8 条 seam（新增 `dflash2.choose`，修 `DraftPolicy::choose` 的限窗缺陷）。
 - 未完成：token ~270 精度分叉裁决（见 §5）、`--batch 2` 双并发。详见 `features/dflash2/VERIFICATION.md` 第八/九轮。
+
+---
+
+## 6. 优化思潮与黑话 Open-Closed 总表（2026-12-10，2× MTT S80 / Qwen4）
+
+> **准入铁律（零 `sorry` 第一性原理原则）**：
+> 1. **任何思潮/方法进入 `CLOSED-FALSIFIED`，必须给出显式、无 `sorry`、可追溯至第一性原理的严格数学证明**（公理/硬件规范 → 显式推导 → 结论 → 严格适用边界）。
+> 2. **严禁以“随便试了一个版本跑慢了/报错了”就对整条路线判死刑**。凡未穷尽变通法与变种、或仅在某个受限配置下跑负的条目，**一律不得进入 `CLOSED-FALSIFIED`**，必须留在 **`OPEN` 表**（标记 `[已有失败特例·变种待探]`），如实记录已失败特例及其败因，并显式列出未证伪的变通方向。
+> 3. **当前代码基线**：`origin/main` @ `c3cfb6e`（远端 `2× MTT S80 (mp_21)` `kunweiz@172.24.14.181`，`Qwen4-35B-A3B-UD-IQ2_M-merged.gguf`，`--layer-split 21`，`HERD_MODULES=grouped-moe,leapquant-v3,turboquant-kv,batch-copy-draft`，`HERD_LEAP=1`，`HERD_TQ_KV=saw4k4v --kv q8_0`）。
+> 4. **开箱默认基线成绩（`c3cfb6e`，0 额外 env，全图 `0 B/thread LMEM`，`14196/14196 MiB` 0 泄漏）**：W1 无草稿 `53.33 / 53.64 tok/s`（18.64 ms）；Pure MTP `55.00 / 59.30 tok/s`（16.86 ms，4/4 域 100% EXACT）；MTP+Lookup4 `59.96 tok/s`；`--check-batch 2 --batch-mtp --max-new 80` `69.1 tok/s`（80/80+80/80 EXACT）；`BGEN B=2 --batch-mtp` Cross-Step Tik-Tok 纯 decode `+50.0%`（~90 tok/s，100% EXACT）；`BGEN B=4/8`（`--no-draft`）`81.72 / 88.89 tok/s`。
+
+### 6.1 `mp_21`（MTT S80）观测物理量与安全红线
+
+- **硬件参数**：$N_{\text{MP}} = 32$、`L2 = 0`、GDDR6 实测峰值 $\text{BW}_{\text{GDDR}} \approx 407.75\text{ GB/s}$、片上共享高速缓存（SLC）2–3 MB 实测 $499.2\text{ GB/s}$、`clock64()` 固定 `~12.5 MHz` 墙钟、`ASYNC_ENGINE_COUNT = 2`。
+- **关键微架构观测**：
+  - 空核 Graph 切核 `2.14–2.15 µs`（4B `END`）；访存核切核 `CsFence + InvCache` 实测耗 `10.5–13.4 µs` 且使跨核重复读 2 MB 从 `4.20 µs (499.2 GB/s)` 跌至 `17.61 µs (119.1 GB/s)`；
+  - 256T 核存在 **48-VGPR 占用率悬崖**（`<=48` 驻 4 CTA/MP，`>48` 掉档）；全图须维持 `HERD_MUSA_AUDIT_LMEM=1` 0 B/thread LMEM；
+  - 单层存在 10 段全向量数据依赖（`hc_attn_down → hc_attn_up → qkv → GDN/Attn → wo → hc_ffn_down → hc_ffn_up → Router → MoE_GU → MoE_DOWN`）；
+  - 任何跨 CTA 等待必须带 `clock64()` 超时保护；退出销毁必须遵守 **Mystery 2 偏序**（`P2P 清理 → GraphExec 销毁 → 静态缓冲释放 → 置空 P2P-touched e->st_ → ~Engine()`）；带伤必走 `watchdog-hard-reboot`，严禁 `kill -9` 或软重启。
+
+---
+
+### 6.2 OPEN 表（`O-01` ~ `O-22`：所有未落地、未实测、悬案未解、或仅有失败特例而变种未证伪的思潮）
+
+| ID | 状态标签 | 黑话 / 思潮代号 | 原始思潮、已有失败特例（若有）与尚未被证伪的变通法 / 变种 | 当前源码锚点 / 缺口 |
+|---|---|---|---|---|
+| **O-01** | `[未实测]` | **CDM 缝合怪·底层 Graph 节点**（`muGraphAddMem*` / `Conditional`） | `libmusa.so.5.2.0` 真实导出 `muGraphAddMemWaitWriteNode`、`muGraphAddMemAtomicNode`、`muGraphAddConditionalNode`。之前仅查 `CAN_USE_STREAM_MEM_OPS==0` 就跳过，**从未实调 3 个 Graph API** 验证能否走 CDM 硬件流（尤其是 `ConditionalNode` 在 GPU 侧闭环 MTP/循环） | 未写探针 |
+| **O-02** | `[未实测]` | **CDM 缝合怪·GPU 写下核参数**（`MUSA_KERNEL_STRUCT_WRITABLE=1`） | 官方 env 说明允许 GPU 核直接修改后续核参数 struct；可实现前核直接改写后核指针/位置/动态分支参数，零 Host 介入 | 未写探针 |
+| **O-03** | `[未实测]` | **CDM 缝合怪·剥除冗余 `InvCache` 保 SLC**（`ReadWriteNoBarrier` / `BarrierCommand` / `CmdBuffer`） | 针对跨核 `CsFence + InvCache` 烧 `10.5–13.4 µs` 且掀翻 `499 GB/s` SLC：反汇编/探查 `libmusa.so` 中 `ReadWriteNoBarrier` / `N4Musa14BarrierCommandE` / `N3Hal3M3d9CmdBufferE` 触发条件，查明能否在合法 Graph/HAL 路径中省略非必要 `InvCache`（或证实到底是清 L1 还是清 SLC） | 未反汇编/未实测 |
+| **O-04** | `[悬案未查]` | **无自旋末班车（Spin-Free Last-Arriver）+ `__musa_barrier_slc()` 暴亏谜团 & QSA Bug** | **未解矛盾**：空载微基准 `__musa_barrier_slc()` 4-CTA `3.92 µs` / 32-CTA `6.72 µs`，但 GDN `V=2` 暴亏 `+140 µs/层`、QSA `FUSE_MERGE` 暴亏 `+280 µs/层` 且 **`exact=False`**。尚未区分“满脏 2 MB SLC 下 64 CTA 重复调 `__musa_barrier_slc()` 引发刷洗风暴”vs“实现/L1 一致性 Bug（为什么 QSA 会错）”vs“用原子读/局部轻写替代全 SLC 刷洗的变种” | `gdn_leap.hip:3369,3718`（`SPLIT_V=0`, `SPLIT_MEGA=0`）；`attention_overhaul.hip:1824,3422`（`QSA_FUSE_MERGE=0`） |
+| **O-05** | `[未实现]` | **P0-2：`MoE_DOWN` 9-CTA 局部末班车吞 `moe_combine + r_io`** | 在 `MoE_DOWN` 每列组尾端用 9-CTA 局部无自旋 Last-Arriver 原地完成 `moe_combine` + `r_io` 更新，砍掉 38 层 × 2.88 MB = `115 MB/tok` `d_buf` 40× 冗余重读 + 下层 `hc_attn_down` 恢复 `80×256T`（预估 `-400 ~ -650 µs`）。尚未在轻写 9-CTA 局部同步下验证，不能被 GDN 64-CTA 脏写连坐 | 未实现（关联 O-04） |
+| **O-06** | `[未实现]` | **P1-2：`lm_head` 末班车吞 `argmax_final` + `out_hc_up` 产 CompactX** | ① 3880-CTA `lm_head` 尾端 Last-Arriver 吸收 `argmax_final`；② 在上游仅 64 CTA 的 `out_hc_up` 顺手产出 CompactX（规避了 3880-CTA 重复量化的读/归约放大，见 O-21） | 未实现 |
+| **O-07** | `[未实现]` | **P0-1：GDN `conv4+SiLU+past+alpha/beta` 零屏障融进 `imma_mixed2` epilogue**（462→405 瘦身 #1 核弹） | 直接在 `imma_mixed2_u4u8_r1` (`193×256T`) epilogue 原地算完 `conv4+SiLU+past+alpha/beta`（L2 norm 进 `gdn_raw_fp16` 开头 4 步 shfl）；**0 屏障、0 原子、直砍 30 核 = 30 次 `10.5–13.4 µs` CDM 切核 + 1.4 MB 中间读写**（预估 `-450 ~ -600 µs`） | 未实现（Wave L5 仅做 `conv` 65→64 CTA） |
+| **O-08** | `[未实现]` | **P1-1：QSA `q4_prep_5in1` 融进 `imma_mixed4` epilogue** | 10 层 Full-Attn `q4_prep_5in1`（Q/K norm+RoPE+hot_tail、V 零屏障直写、`idx_k`）融进 `imma_mixed4_u4u8_r1` epilogue（`-10` 核，预估 `-150 ~ -220 µs`；需隔离 64-slot 满边界 flush 保 `<=48` VGPR） | 未实现 |
+| **O-09** | `[未实现]` | **PREFETCH 2-deep 遗漏 #1：`MoE_GU` (`gu_sk2_256`，341 MB/tok 全模型 #1 热核)** | **0-额外-VGPR `g`/`u` 交错乒乓 2-deep**（峰值仍仅 2×`uint4`）。Wave L1B 因混改 8×`uint64_t` Top-8 顶到 55 regs 被连带回滚，从未单独保原 47-reg Top-8 拆测乒乓 2-deep | `imma_u4_experts.hip:2715-2728` 至今仍 1-deep |
+| **O-10** | `[未实现]` | **PREFETCH 2-deep 遗漏 #2：`moe_combine_norm_down` (92 MB/tok) & W2/W4 `u3_rN`** | ① 为 `moe_combine_norm_down` 设计保 `<=48` regs 的 2-deep（或被 O-05 取代）；② 多行 `imma_u3_g256_dense_rN_{prequant,argmax}` 内循环补齐 `wa/wbv/wcv` 交错 2-deep | `imma_repack.hip:2063-2090` 与 `imma_u4_experts.hip` `rN` 仍 1-deep |
+| **O-11** | `[未实现]` | **P1-3 尾项 & 路子 1 剩余零散前导吸收** | GPU0 L1 上游 `q4_ple_gate_norm` + `q4_ple_conv_res` 2→1 核（`ple_key+ple_value` 3→1 已在 C-D09 交付），以及首尾其余零散 norm/quant 前导核的冗余吸收 | 未实现 |
+| **O-12** | `[待标定]` | **黑科技 5B：`SmoothQuant GR U8→U4`（`smooth_off` 尾表）最终质量/速度标定** | 通过独立 FP16 `smooth_off` 尾表在线乘 `smooth_s`（已规避 `CF-03` 污染 `RMSNorm` 禁区）把 40 块 HC `down` 压到 U4 省 96 MB/卡。尚未完成 KL/top-1 + 4 域精度 + S80 速度完整 A/B 裁决 | `HERD_MUSA_GR_SMOOTH_U4=1` 已实现，`HERD_MUSA_IMMA_HC` 仍默认 `u8` |
+| **O-13** | `[未实现]` | **黑科技 6 扩展：`BGEN B=4/8 --batch-mtp` + `ATTN_XN_CACHE` 大 batch 重测** | 解除 `musa_sym_pp_bgen_mtp_tiktok` 对 `active_b.size() == 2` 的硬编码（每 2 槽成组 `rows=4` 走 Tik-Tok + MTP），并在 `B=4/8` 重测 `HERD_MUSA_ATTN_XN_CACHE=1`（此前仅在 `B=2` 测慢 0.9%） | `seams.cpp` 硬编码 `!= 2` 退出；`ATTN_XN_CACHE=0` |
+| **O-14** | `[已有失败特例·变种待探]` | **CDM 缝合怪·确定性驻留 & 无全 Grid 屏障持久核** | **失败特例**：普通 launch `32×512T` 全 Grid 阻塞自旋死锁（见 `CF-01`）。**未证伪变种**：① 实测驱动隐藏参数 `MUSA_EXECUTE_COUNT=1`（驱动定义：`Set the number of blocks dispatched to each core`）能否保证每 MP 确定性驻留 1 block；② **无全 Grid 阻塞屏障的 Work-Stealing / 单向无环任务队列持久核**（不构成循环等待，天然绕开 `CF-01` 前提） | 从未测试 `MUSA_EXECUTE_COUNT` 与 Work-Stealing 持久核 |
+| **O-15** | `[已有失败特例·变种待探]` | **CDM 缝合怪·驱动隐藏 env 开关（真实图 & 未测开关）** | **失败特例**：`MUSA_CDM_PREFETCH=1` / `MUSA_GRAPH_USERQ=1` / `BLOCK_ARBITRATION` / `BLOCK_SCHEDULE` 在合成小微基准 `T1..T6` 测得 `1.00×`。**未证伪部分**：① 从未在**真实 462-核大模型图**上测；② 未反汇编 `libmusa.so.5.2.0` 证明其在 `mp_21` 是代码级 no-op；③ 从未测同族其他隐藏开关（`MUSA_BLOCK_DISTRIBUTION_GRANULARITY`、`MUSA_BLOCK_DISTRIBUTION_MODE`、`MUSA_BLOCK_STARTING`、`MUSA_MEMCPY_PATH=5/6 (CDM/CDMShaderCopy)`、`MUSA_INFLIGHT_SUBMISSION_LIMIT`） | 仅测过合成微基准子集 |
+| **O-16** | `[已有失败特例·变种待探]` | **CDM 双队列 / Graph DAG 并发 + 路子 4 单向 Tile 流水（非对称/异构变种）** | **失败特例**：① 同质纯 ALU 双流在 Graph DAG 仅 `1.05×`；② `T5_MOE_1WAY_PIPE` 把 `128+64=192 CTA` 塞爆 32 MP 且打了 192 次 `__musa_barrier_slc()`，耗时 `283.8` 输串行 `211.0 µs`。**未证伪变种**：① 总 CTA $\le 32$ 或非对称轻配比（`16+16` / `24+8` CTA）避免阻塞排队；② 异构重叠（访存核 / Copy Engine `ASYNC_ENGINE_COUNT=2` ∥ 计算核）；③ 去除高频自旋与 192 次 SLC 刷洗的轻握手方案 | 仅测过 192-CTA 塞爆版与同质 ALU 版 |
+| **O-17** | `[已有失败特例·变种待探]` | **核内分工预热 499 GB/s SLC &（若 O-03 通）跨核预热** | **失败特例**：跨核 `T6_COMP_PREFETCH` 因跨核 `CsFence + InvCache` 掀翻 SLC 仅 `1.00×`。**未证伪变种**：① **同一个核内** Warp/CTA 分工（部分 CTA 算当前步，同时另一部分 CTA 并发把下个 2 MB 小矩阵热读进共享片上 SLC，**完全不经跨核 `CsFence`！**）；② 若 O-03 剥除 `InvCache`，重开跨核预热 | 同核内分工预热 SLC 从未实现/实测 |
+| **O-18** | `[已有失败特例·变种待探]` | **路子 3 隐藏 ISA 同步/预取指令 & 无 LUT 原生 IQ2/IQ3 代数解码 & 有符号 `__dp4a` ISA 核验** | **失败特例**：① `mcc` C++ 内建名 `__musa_membar_remote_signal` / `__musa_prefetch_only` 编译失败；② naive 32-槽 Gather-Bcast `62–80 µs`；③ SMEM 随机字节 LUT 原生解码 IQ2/IQ3 因 32-bank 冲突仅 35–99 GB/s；④ signed `__dp4a` 实测慢 `3.20×`（尚未补 ISA 反汇编证明）。**未证伪变种**：① 反汇编 `mp_21` 官方库/内联汇编确认 ISA 真实同步/预取指令；② 分层树/无 SLC 刷洗轻信号变种；③ **无 SMEM 冲突的代数解码 / 寄存器 `prmt` / Constant-Cache 原生 IQ2_S（2.56 bit/param，比 U4 省 36% 理论 DRAM 流量！）** | 未做 ISA 深度反汇编与无 LUT 代数 IQ2 解码 |
+| **O-19** | `[已有失败特例·变种待探]` | **PREFETCH 深预取（3-deep / 4-deep 在不跨 48-VGPR 档前提下）** | **失败特例**：512T 核硬加 4×`uint4` 4-deep 跨过 VGPR 悬崖，从 `358.2 GB/s` 跌至 `202.5 GB/s`。**未证伪变种**：按 occupancy-MLP 约束（$T_{\text{active}}(d)\cdot d$ 最大化），在轻循环体（128T/CTA 或 `uint2` 窄预取，总 VGPR 仍 $\le 48$）上验证 3-deep / 4-deep | 仅测过 512T 超寄存器 4-deep 版 |
+| **O-20** | `[已有失败特例·变种待探]` | **路子 2A/2B & 黑科技 3 的高并发（$G \ge 64$）负载均衡融合变种** | **失败特例**：32-CTA `GDN_MEGA_FUSED` (`+0.45 ms`)、32-CTA `MOE_MICRO_MEGA`、18-CTA `MOE_ZERO_BAR_FUSED`（W2，受 `CF-04` 空转限制慢 7–12%）、32-CTA `ROUTER_SHGU`（`+0.64 ms`，16+16 负载不均且 1 CTA/MP）。**未证伪变种**：① **P2-1**：`ROUTER_SHGU` 扩至 64 CTA 且按数据量负载均衡（如 `16 Router + 48 Shared_GU`）；② `MOE_ZERO_BAR_FUSED` 仅在 $B \ge 4$（$G \ge 36$）或单专家拆多 CTA（$G \ge 64$）重测；③ `GDN_MEGA` 降寄存器版（解除 138-reg 1-CTA/MP 瓶颈） | 旧版保留为 opt-in (`=0`)；高并发均衡变种未实现 |
+| **O-21** | `[已有失败特例·变种待探]` | **量化/图融合微变种（`U3_WQKV` 质量增强、`draft_rows+draft_step` 单图合捕、`QSA_QR` 只读缓存）** | **失败特例**：① 裸对称 `g=256` `U3_WQKV` 在 `nl_ids` 第 0 token 分叉（未测 KL/top-1 门槛，也未加 SmoothQuant/细分组/outlier 保护）；② `DRAFT_ROWS_GRAPH=1` 仅单捕 `draft_rows` 小图（未与 `draft_step` 合并成 1 张连续图消除中间同步）仅 58.70 vs 59.03；③ `QSA_QR_SMEM` 无增益（未测 Constant/RO 缓存）；④ 3880-CTA `U3_LMHEAD_INLINE_QUANT` 重复做 3880 遍块归约反亏 `+0.23 ms`（替代变种见 O-06） | 均留为 opt-in (`=0`)；改进变种未实测 |
+| **O-22** | `[未实现·新发掘]` | **TP=2 反向不等式特例：双卡并行切分超大 `lm_head`（199 MB → 每卡 100 MB，仅传 8B）** | 由 `CF-05` 第一性原理通信-计算不等式反推：当 $M \gg M_{\text{crit}} \approx 8.1\text{ MB}$ 且跨卡载荷极小时，双卡切分严格净赚！`lm_head` $M = 199\text{ MB}$（单卡 `507 µs`），双卡各算半个词表（100 MB）跨卡仅传 **8 字节 `(token, prob)`** 做最终 2-way argmax，理论直省 **`~200–240 µs/tok`**（且 GPU0 传完 L19 残差给 GPU1 后在单流 W1/纯 MTP 下原本闲置！） | 从未实现（此前被草率封杀 `TP2` 连带埋没） |
+
+---
+
+### 6.3 CLOSED — DELIVERED 表（`C-D01` ~ `C-D10`：已交付默认开启 — 严禁回退）
+
+| ID | 黑话 / 思潮代号（所属 Wave） | 实质方案与源码落点 | 默认开关状态 | S80 真机实证收益 |
+|---|---|---|---|---|
+| **C-D01** | **对称 PP=2 Direct DMA + Tik-Tok**（Wave F5.1） | `musa_sym_pp.{hpp,hip}` + `seams.cpp`：2-Engine Direct DMA D2D + Late-WaitFlag + burst=64 连续 Tik-Tok + Whole-Pass 0-LMEM MUSA Graph | `HERD_MUSA_SYM_PP=1`（默认 ON） | 双卡 `B=2` Tik-Tok 效率 97–98%，彻底打破 PCIe 同步气泡 |
+| **C-D02** | **Contig64 U4/U8 IMMA Roofline + 混合投影 + CompactX + Deferred `moe_combine`**（Wave F5.1 / G / H） | `imma_repack.hip`、`imma_u4_experts.hip`、`seams.cpp`：离线原地重排无移位 Contig64、`rows<=2` 无符号 `__dp4a`、`rows>=3` Native IMMA、1-launch `imma_mixed2/3/4/5`、`PendingMulSigmoid`、4-lane shfl epilogue、跨层延迟 `moe_combine`、跳 40 层 `moe_router` D2H | `HERD_MUSA_IMMA_REPACK/U4_DENSE/ALL_U4/SHEXP/ROUTER=1`（默认 ON） | W1 从 `none` `7.26 tok/s` 推至 `47.9 tok/s`（6.59×） |
+| **C-D03** | **Zero-LUT `U3_g256` + 路子 1 尾端融合在线 Softmax/Argmax**（Wave I / K / L2A） | `imma_u4_experts.hip:4291,4480`：3-bit 对称奇量化 `(2u-7)` 无 LUT + 2-deep `u3_stream128_u4` + 融合在线 softmax/argmax（`r1` 及多行 `rN<2,4>` + `logical_n_out_override`），消 `lm_head` 2 MiB logits 往返与上游 `likeliest` | `HERD_MUSA_U3_DENSE=1`, `HERD_MUSA_LMHEAD_FUSED_ARGMAX=1`（默认 ON） | `lm_head` `720→507 µs (392 GB/s)`，W2/W4 单遍读 199 MB 权重 |
+| **C-D04** | **Wave J Copy-Speculative `--lookup` 全图化**（Wave J） | `seams.cpp` + `gdn_leap.hip` + `saw4.hip` + `attention_overhaul.hip`：`Engine::window(2..8)` 全图化 + 0-LMEM 多行窗口核 + 5-in-1 QSA prep | 默认 ON（`--lookup N` 触发） | 重复/编辑域最高 `76.7 tok/s`（1.55×），`B=8` 最高 `170.0 tok/s`，0 LMEM |
+| **C-D05** | **黑科技 1 + 路子 2A（半程）：Raw-FP16 32-CTA 寄存器常驻 GDN**（Wave K / L4A / L5） | `gdn_leap.hip` + `seams_qwen4.cpp`：`32×512T` 全寄存器 `__half2` state 消除 LeapQuant 编解码税；Wave L4A weak-link `herd_imma_has_u4_dense` 跳过 30 层死 `wo_q8`（P1-4）；Wave L5 `conv_l2_gates` `65→64 CTA` 折叠 `alpha/beta` 消 30 层尾波 | `HERD_MUSA_GDN_RAW_FP16=1`, `HERD_MUSA_GDN_SKIP_WO_Q8=1`（默认 ON） | 相对 `HERD_LEAP=0` 避开 `-6.5%` 倒退，0 B LMEM，0-ULP 一致 |
+| **C-D06** | **黑科技 2：QSA 128-slot H128-FP16 热尾巴双速 KV + `splits==1` 零原子**（Wave K / L5） | `saw4.hip` + `attention_overhaul.hip`：最近 128 slot FP16 热尾 + 64-row 边界批量刷盘归档 SAW4 + 模板化 0-LMEM 冷热两段扫描 + 短上下文 `splits==1` 零原子直写 WHT128 | 默认 ON（`HERD_TQ_KV=saw4k4v` 下生效） | 0 B LMEM，消短上下文 `ov_saw_skinny_merge` 核 |
+| **C-D07** | **黑科技 4（用户改版）：全量零移位 Contig64 U4 专家 + Fisher-Yates 随机打乱**（Wave K） | `imma_u4_experts.hip` + `seams.cpp`：全部 40 层 + `blk.40`（10,496 专家）加载时全部打成零移位 Contig64 U4 并按每层 `splitmix64` 物理随机打乱消除通道冲突 | `HERD_MUSA_U3_EXPERTS=0`, `HERD_MUSA_PERMUTE_EXPERTS=1`（默认 ON） | 加载 ~45s（从 87s 压回），随机打乱 + 双缓冲提速 `+28.4%`，GPU1 余 ~3.8 GiB |
+| **C-D08** | **黑科技 5A & 黑科技 6（单流 + 双流 B=2 原生 MTP 全栈）**（Wave K / L3 / L3B / L5） | ① `--layer-split 21` 非对称切层；② `HERD_MUSA_DRAFT_DENSE_U8=1`（守住 `blk.40`/`nextn.eh_proj` 用无损 U8，`+18.5 MiB` 把接受率从 0–21% 拉回 **81–96%**）；③ Wave L3 Whole-Draft MUSA Graph（29 nodes, 0 LMEM）；④ Wave L5 `HERD_MUSA_MTP_FAST_PICKS=1`（`+2.72 tok/s`）；⑤ Wave L3B `BGEN B=2 --batch-mtp` Cross-Step 连续 Tik-Tok + MTP（`picks=true` 融合 8B Argmax） | `HERD_MUSA_DRAFT_DENSE_U8=1`, `HERD_MUSA_DRAFT_GRAPH=1`, `HERD_MUSA_MTP_FAST_PICKS=1`, `HERD_MUSA_BATCH_MTP=1`（默认 ON） | 纯 MTP `59.30 tok/s`（4/4 EXACT）；`--check-batch 2` `69.1 tok/s`（80/80 EXACT）；`BGEN B=2 --batch-mtp` 纯 decode `+50.0%` |
+| **C-D09** | **PREFETCH 2-deep 已完成核 + 48-VGPR 乒乓配方 + U8-first + 原位专家去重**（Wave L1 / L4A / L4B / L4D / L5） | ① 144-CTA `down_fw256_r128`（`2×uint4` 乒乓 2-deep，稳守 `<=44` VGPR，单项 `-0.70 ms/tok`）；② 64-CTA 2-deep `gr_norm_down_20x4x256`、`gr_finish_up`（0-VGPR 乒乓）、32-CTA `router` SK8、64×512T SK4 4096 `O-proj`、`imma_mixed2..5`；③ P1-3 前半：`PLE lin_pair` 并进 `imma_mixed2`（3→1 核）；④ `HERD_MUSA_MIXED_U8_FIRST=1`（`+0.24 tok/s`）；⑤ `HERD_MUSA_MOE_DEDUP=1`（2-deep 乒乓 + 轻量 `n`-CTA pre-router，W2 净赚 `-0.24 ms/tok` / `+0.84 tok/s`） | `HERD_MUSA_MOE_DOWN_MODE=1`, `HERD_MUSA_MOE_DEDUP=1`, `HERD_MUSA_MIXED_U8_FIRST=1`（默认 ON） | W1 `51.0 → 53.64 tok/s`（+5.2%），全图 0 B LMEM |
+| **C-D10** | **Mystery 2：GPU1 `720/772 MiB` 泄漏与退出 `rc=-6` 根治**（Wave L5） | `seams_cuda.cpp:destroy(Engine*)` 串联 `herd_musa_pre_engine_destroy` + 幂等 `herd_musa_sym_cleanup_all` + `herd_musa_free_prefill_scratches` + `herd_musa_free_qsa_done_cnt`，按严格偏序销毁并抑制 P2P-touched `e->st_` 销毁 | `HERD_MUSA_SKIP_P2P_STREAM_DESTROY=1`（默认 ON） | 连续 20+ 轮全 `rc=0`，双卡恒定 `14196/14196 MiB` 0 泄漏 |
+
+---
+
+### 6.4 CLOSED — FALSIFIED 表（`CF-01` ~ `CF-05`：仅收录具备显式、零 `sorry`、可追溯第一性原理证明的窄命题）
+
+> **审核标准**：每条必须显式写出 **(1) 第一性原理公理/事实、(2) 零 `sorry` 严格证明、(3) 精确关闭边界（不越界封杀变种）**。未达到此标准的历史负结果均已撤回至 **§6.2 OPEN 表（`O-14` ~ `O-22`）**。
+
+#### `CF-01`：无全 Grid 并发驻留契约下的阻塞式全 Grid 跨 CTA 屏障必存在死锁
+- **第一性原理公理**：Coffman 死锁四条件（互斥执行槽、不可抢占 CTA 执行期、持有槽位并等待、循环等待）；硬件/驱动公理：`mp_21` 上 `musaLaunchCooperativeKernel` 返回 `801 (operation not supported)`，普通 launch 不保证 $G$ 个 CTA 同时驻留于执行槽（调度偏斜下允许将 $\ge 2$ 个 CTA 串行排队到同一 MP/执行槽）。
+- **严格证明（反例构造，0 `sorry`）**：
+  设核内存在阻塞式全 Grid 屏障 `barrier(G)`，满足：$\forall b \in \{0,\dots,G-1\}$，CTA $b$ 只有在观测到全部 $G$ 个 CTA 均到达后才执行 `END` 释放其 MP 执行槽。取任意一次普通发射中，调度器已将 $k < G$ 个 CTA 装满活跃执行槽（设为集合 $A$），剩余 $G - k \ge 1$ 个 CTA（设为集合 $Q$）在 CDM/PDS 队列中等待 $A$ 中至少一个 CTA 退出并释放槽位。则：
+  1. $\forall a \in A$，因 $Q \neq \emptyset$ 尚未上线到达屏障，$a$ 永不退出释放槽位（持有并等待）；
+  2. $\forall q \in Q$，因活跃槽满且执行中 CTA 不可让出槽位（非合作抢占），$q$ 永不上线到达屏障；
+  构成严格依赖环 $A \xrightarrow{\text{等到达}} Q \xrightarrow{\text{等槽位}} A$。因此在无外部超时强制退出下，程序必死锁（实机普通发射 `32×512T` 已验证触发 GPU0 CDM 永久挂死）。$\blacksquare$
+- **严格边界（不关闭什么）**：仅关闭“无并发驻留契约下的阻塞式全 Grid 跨 CTA 屏障”；**绝不关闭** `MUSA_EXECUTE_COUNT=1` 确定性驻留探测、无全 Grid 屏障的 Work-Stealing 持久核或单向无环同步（见 **`O-14` / `O-16`**）。
+
+#### `CF-02`：同卡片上 SLC 一致性场景下，`__threadfence()` 被 `__musa_barrier_slc()` 严格支配
+- **第一性原理公理**：硬件内存层级包含偏序 $\text{L1} \subset \text{SLC} \subset \text{EXT}$（外部 GDDR6/PCIe）；`mp_21` 目标码实证反汇编（`probe.bc → llc`）：`__musa_barrier_slc()` 生成单条 SLC 域指令 `f6fc8195`（56B），`__threadfence()` 生成 `EXT` 域指令 `f6fcc195` + 全刷指令 `b6fcc495`（68B）。
+- **严格证明（指令动作集真包含，0 `sorry`）**：
+  对于仅需同卡多个 MP 之间建立全局内存可见性的同步点，所有 MP 共享片上一致点 SLC，故语义充分条件是“写操作落入 SLC 且可见”（动作集 $A(\text{SLC})$）。而 `__threadfence()` 执行的硬件刷新域为 `EXT`，其完成必先使数据穿过 SLC 再刷至外部总线域，即硬件刷洗与停顿事件满足真包含 $A(\text{SLC}) \subsetneq A(\text{EXT})$。由单调性知在任意工作负载下其硬件代价满足 $T(\text{EXT}) \ge T(\text{SLC})$，且额外刷出 SLC 至 EXT 会引入严格多余的外部总线等待（实机 4-CTA 实测 $19.01\ \mu\text{s}$ vs $3.92\ \mu\text{s}$）。故在同卡同步语义下 `__threadfence()` 被 `__musa_barrier_slc()` 严格支配。$\blacksquare$
+- **严格边界（不关闭什么）**：仅关闭“同卡 SLC 一致性场景下使用 `__threadfence()`”；**绝不关闭**跨卡 P2P/Host 可见同步（需 `EXT`/system 域），也**绝不关闭**寻找比 `__musa_barrier_slc()` 更轻量的同步原语（见 **`O-04` / `O-18`**）。
+
+#### `CF-03`：Qwen4 Hyper-Connection 中将非平凡 SmoothQuant 缩放直接折叠进共享 `RMSNorm.weight` 在代数上不可行
+- **第一性原理公理**：函数恒等性定义；Qwen4 HC 算子图结构：`gr_xn` $= \operatorname{RMSNorm}(r) \odot w_{\text{norm}} \in \mathbb{R}^{4\times d}$ 同时流入下游分支 1（线性投影 $y_1 = W_{\text{down}} \cdot \text{gr\_xn}$）和分支 2（门控聚合 $y_2 = \sum_{c=0}^{3} g_c \cdot \text{gr\_xn}_c$，其中 $g_c \in \mathbb{R}$ 为标量门、无通道矩阵乘法）。
+- **严格证明（代数不等价，0 `sorry`）**：
+  设 SmoothQuant 通道缩放矩阵为对角阵 $S = \operatorname{diag}(s_1,\dots,s_d)$ 且非平凡（$\exists i,\ s_i \neq 1$）。若将 $S^{-1}$ 吸收进共享 `w_norm` 得 $w'_{\text{norm}} = S^{-1} w_{\text{norm}}$、$W'_{\text{down}} = W_{\text{down}} S$，则：
+  1. 分支 1：$y'_1 = (W_{\text{down}} S)(S^{-1} \text{gr\_xn}) = W_{\text{down}} \cdot \text{gr\_xn} = y_1$（恒等）；
+  2. 分支 2：$y'_{2,i} = \sum_{c=0}^{3} g_c (s_i^{-1} \text{gr\_xn}_{c,i}) = s_i^{-1} \sum_{c=0}^{3} g_c \text{gr\_xn}_{c,i} = s_i^{-1} y_{2,i}$。
+  对任意非零输入使得 $y_{2,i} \neq 0$，由 $s_i \neq 1 \implies s_i^{-1} \neq 1$ 必得 $y'_{2,i} \neq y_{2,i}$，即精确算术下 $y'_2 \not\equiv y_2$，误差下界为 $|s_i^{-1} - 1| \cdot |y_{2,i}| > 0$（实机曾观测到 29.9% 输出误差）。因此该折叠变换在代数上不可能等价。$\blacksquare$
+- **严格边界（不关闭什么）**：仅关闭“把 $S^{-1}$ 折叠进共享 `w_norm`”；**绝不关闭**将 $S^{-1}$ 存为独立尾表 `smooth_off`、仅在 `gr_down` 量化前局部乘入从而保持 `gr_xn` 逐位不变的实现（见 **`O-12`**）。
+
+#### `CF-04`：网格规模 $G < N_{\text{MP}}$ 的核心物理空转定理与 Little's Law 带宽上界
+- **第一性原理公理**：鸽巢原理；Little's Law（稳态吞吐 $=$ 在途工作量 $/$ 往返延迟）；GPU 执行模型公理：单个 CTA 在执行期间严格绑定到 1 个 MP；MTT S80 硬件常数 $N_{\text{MP}} = 32$，每 MP 在途访存容量受物理寄存器与 MSHR 上限 $I_{\text{MP}}$ 约束，访存往返延迟为 $L_{\text{DRAM}}$。
+- **严格证明（计数与 Little's Law 上界，0 `sorry`）**：
+  设某核发射总网格数为 $G$（$1 \le G < N_{\text{MP}}$），令 $c_m \in \mathbb{Z}_{\ge 0}$ 表示分配到第 $m$ 个 MP 的 CTA 数，则 $\sum_{m=1}^{N_{\text{MP}}} c_m = G$。记非空 MP 集合 $M_+ = \{m \mid c_m \ge 1\}$，有 $|M_+| \le \sum_{m \in M_+} c_m = G$，故：
+  1. **严格算力/端口闲置下界**：物理闲置 MP 数 $N_{\text{idle}} = N_{\text{MP}} - |M_+| \ge N_{\text{MP}} - G > 0$，全芯片峰值算力与发射端口利用率严格受上界 $\frac{G}{N_{\text{MP}}}$ 约束（例如 `W=2` `MOE_ZERO_BAR_FUSED` 中 $G=18 \implies N_{\text{idle}} \ge 14$，至少 $43.75\%$ MP 物理空转）；
+  2. **Little's Law 访存带宽上界**：全芯片最大在途显存字节为 $|M_+| \cdot I_{\text{MP}} \le G \cdot I_{\text{MP}}$，故稳态访存带宽严格受限于
+     $$\text{BW}(G) \le \min\!\left(\frac{G \cdot I_{\text{MP}}}{L_{\text{DRAM}}},\ \text{BW}_{\text{GDDR}}\right)$$
+     因此，当且仅当 $G < G_{\text{crit}} \triangleq \frac{\text{BW}_{\text{GDDR}} \cdot L_{\text{DRAM}}}{I_{\text{MP}}}$（且在无 L2 的 $N_{\text{MP}}=32$ 芯片上，$G \ll 32$ 必然触发该下界）时，该网格配置在物理上严格不可能打满 $\text{BW}_{\text{GDDR}}$。$\blacksquare$
+- **严格边界（不关闭什么）**：仅关闭“算力受限下 $G < 32$ 的核心空转”及“无 L2 访存受限下 $G < G_{\text{crit}}$ 的欠饱和发射配置本身”；**绝不关闭**将同一融合算子改写为 Split-K / Split-N / 更高 batch 使 $G \ge \max(32, G_{\text{crit}})$（最好 $G \ge 64$ 且对齐 32 的倍数）的高并发变种（见 **`O-20`**）。
+
+#### `CF-05`：无超线性缓存跃迁假设下，小矩阵逐层同步双卡列切分 TP=2 的通信-计算下界不等式
+- **第一性原理公理**：物理传输下界（数据量 / 通道峰值带宽）与串行关键路径可加性；无 NVLink 双卡 P2P 同步单次延迟下界 $L_{\text{P2P}} > 0$；前置条件（无超线性缓存跃迁）：设单卡读取该矩阵的有效带宽为 $\text{BW}_1$，双卡列切分后每卡读取 $M/2$ 字节的有效带宽为 $\text{BW}_2$，且满足 $\text{BW}_2 \le \text{BW}_1$（冷读 GDDR6 矩阵成立）。
+- **严格证明（时间下界不等式，0 `sorry`）**：
+  考虑读取总字节数为 $M$ 的矩阵并在输出端产生 $S_{\text{act}}$ 字节同步激活的单次线性投影：
+  1. 单卡执行时间：$T_1 = \frac{M}{\text{BW}_1} + T_{\text{fixed}}$；
+  2. 双卡列切分 TP=2 且输出须立即跨卡汇合给下游时，通信与同步位于关键路径上：
+     $$T_2 \ge \frac{M/2}{\text{BW}_2} + L_{\text{P2P}} + \frac{S_{\text{act}}}{\text{BW}_{\text{PCIe}}} + T_{\text{fixed}}$$
+  在 $\text{BW}_2 \le \text{BW}_1$ 条件下，有 $\frac{M/2}{\text{BW}_2} \ge \frac{M}{2 \cdot \text{BW}_1}$，故 $T_2 < T_1$ 的**严格必要条件**为：
+  $$\frac{M}{2 \cdot \text{BW}_1} > L_{\text{P2P}} + \frac{S_{\text{act}}}{\text{BW}_{\text{PCIe}}} \iff M > M_{\text{crit}} \triangleq 2 \cdot \text{BW}_1 \cdot \left(L_{\text{P2P}} + \frac{S_{\text{act}}}{\text{BW}_{\text{PCIe}}}\right)$$
+  反之，对任意满足 $M \le M_{\text{crit}}$ 且 $\text{BW}_2 \le \text{BW}_1$ 的逐层同步投影，必有 $T_2 \ge T_1$（严格不可能净提速）。代入 $\text{BW}_1 \approx 407.75\text{ GB/s}$ 及保守下界 $L_{\text{P2P}} \ge 10\ \mu\text{s}$，得 $M_{\text{crit}} \gtrsim 8.15\text{ MB}$，故每层 $0.5\text{–}4\text{ MB}$ 冷读 dense 矩阵的逐层同步 TP=2 必然净负。$\blacksquare$
+- **严格边界（不关闭什么）**：仅关闭“同时满足 $\text{BW}_2 \le \text{BW}_1$、$M \le M_{\text{crit}}$ 且须逐层同步的 TP=2”；**绝不关闭**① $M \gg M_{\text{crit}}$ 且 $S_{\text{act}}$ 极小的超大矩阵双卡切分（如 **`O-22`：199 MB `lm_head` 双卡各算一半、仅传 8B 最终 argmax**），② 热重用矩阵分片后跨入每卡 2 MB SLC 容量悬崖导致超线性带宽跃迁（$\text{BW}_2 > \text{BW}_1$）的特例，③ 异步流水隐藏通信（对称 PP=2 Tik-Tok，见 `C-D01`）。
+
+---
+
+### 6.5 下一步推荐执行顺序（直接消耗 OPEN 表，零 `sorry` 推进）
+
+1. **30 秒真机探针一次性裁决 CDM 与 Last-Arriver 悬案（`O-01` + `O-02` + `O-03` + `O-04` + `O-14` `MUSA_EXECUTE_COUNT` + `O-15`）**：
+   - 真机实调 `muGraphAddMemWaitWriteNode/MemAtomic/Conditional`、`MUSA_KERNEL_STRUCT_WRITABLE=1`、`MUSA_EXECUTE_COUNT=1`、`ReadWriteNoBarrier` 探查，以及“脏写 2 MB 下 `__musa_barrier_slc()` 真实代价 + QSA `FUSE_MERGE` `exact=False` 根因”。
+2. **立刻收割三颗零玄学、零屏障的确定性高 ROI 核弹（`O-09` + `O-07` + `O-22`）**：
+   - **`O-09`**：单独给 `imma_u4_moe_decode_gu_sk2_256_kernel`（341 MB/tok #1 热核）上 0-额外-VGPR `g`/`u` 乒乓 2-deep（守 `<=48` regs + `0 B LMEM`）；
+   - **`O-07`**：落地 **P0-1**（30 层 GDN `conv4+SiLU+past+alpha/beta` 零屏障融进 `imma_mixed2` epilogue，真砍 30 核与 30 次 CDM `CsFence`）；
+   - **`O-22`**：验证双卡并行切分 199 MB `lm_head`（每卡 100 MB、跨卡仅传 8B `(token, prob)`，单流 W1/MTP 理论再抠 `~200 µs/tok`）。
+3. **按探针结果继续推进剩余 OPEN 项**：若 `O-04` 证明局部 9-CTA 同步可行则落地 **`O-05`（P0-2 砍 115 MB/tok）**；若 `O-17` 同核内分工预热 SLC 或 `O-20` 高并发均衡并核有戏则优先打穿；同步推进 `O-08`、`O-12`、`O-13`、`O-18`。
