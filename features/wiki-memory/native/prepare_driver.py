@@ -18,7 +18,7 @@ CHANGES = (
      '            s.wiki_name_gate = true;\n'
      '        }\n        else if (key == "prefill")'),
     ('        const auto pick = [&](const float* logits) {\n',
-     '        herd::wiki::DriverGate wiki_gate(s.wiki_name_gate, engine.n_vocab());\n'
+     '        herd::wiki::DriverGate wiki_gate(s.wiki_name_gate, engine.n_vocab(), eos);\n'
      '        const auto pick = [&](const float* logits) {\n'),
     ('return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);',
      'return (int32_t) sampler.pick(wiki_gate.mask(logits), engine.n_vocab(), s, history, rng);'),

@@ -22,4 +22,10 @@ int main() {
     live.observe(3);
     assert(live.mask(logits) == logits);
     live.observe(4);
+    herd::wiki::DriverGate eos(true, 6, {5});
+    assert(std::isinf(eos.mask(logits)[5]));
+    assert(eos.mask(logits)[0] == logits[0]);
+    eos.observe(1);
+    eos.observe(3);
+    assert(std::isinf(eos.mask(logits)[5])); // name closed; actual call still unfinished
 }

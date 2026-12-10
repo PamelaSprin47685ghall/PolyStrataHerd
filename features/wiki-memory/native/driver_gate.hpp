@@ -2,7 +2,9 @@
 #define HERD_WIKI_DRIVER_GATE_HPP
 
 #include "first_name_gate.hpp"
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
@@ -44,14 +46,20 @@ class DriverGate {
     FirstNameGate gate_;
     const std::vector<std::string>* vocab_ = nullptr;
     std::vector<float> logits_;
+    std::vector<int32_t> stops_;
     bool text_can_mask_ = false;
     std::size_t masked_steps_ = 0;
 public:
-    DriverGate(bool enabled, int n) {
+    DriverGate(bool enabled, int n, const std::vector<int32_t>& stops = {}) {
         if (enabled) {
             vocab_ = &vocabulary();
             if (n <= 0 || vocab_->size() != static_cast<std::size_t>(n))
                 throw std::runtime_error("wiki name gate vocabulary size does not match model");
+            for (int32_t stop : stops) {
+                if (stop < 0 || stop >= n)
+                    throw std::runtime_error("wiki name gate has an invalid native stop id");
+                stops_.push_back(stop);
+            }
             for (const auto& token : *vocab_) {
                 if (!gate_.allows(token)) {
                     text_can_mask_ = true;
@@ -62,13 +70,20 @@ public:
     }
 
     const float* mask(const float* orig) {
-        if (!vocab_ || gate_.complete() || (gate_.text_boundary() && !text_can_mask_)) return orig;
+        if (!vocab_ || gate_.tool_closed()) return orig;
+        if (gate_.complete() || (gate_.text_boundary() && !text_can_mask_)) {
+            if (stops_.empty()) return orig;
+            logits_.assign(orig, orig + vocab_->size());
+            for (const auto id : stops_) logits_[id] = -std::numeric_limits<float>::infinity();
+            return logits_.data();
+        }
         logits_.clear();
         std::size_t good = 0;
         for (std::size_t i = 0; i < vocab_->size(); ++i) {
             const auto& token = (*vocab_)[i];
             // Empty tokens are harmless in prose but must not stall a name.
-            if (!(gate_.in_name() && token.empty()) && gate_.allows(token)) {
+            const bool stop = std::find(stops_.begin(), stops_.end(), static_cast<int32_t>(i)) != stops_.end();
+            if (!stop && !(gate_.in_name() && token.empty()) && gate_.allows(token)) {
                 if (!logits_.empty()) logits_.push_back(orig[i]);
                 if (std::isfinite(orig[i])) ++good;
             } else {
@@ -83,7 +98,9 @@ public:
     }
 
     void observe(int token) {
-        if (!vocab_ || gate_.complete()) return;
+        if (!vocab_ || gate_.tool_closed()) return;
+        if (std::find(stops_.begin(), stops_.end(), token) != stops_.end())
+            throw std::runtime_error("wiki name gate: sampled a premature EOS");
         const auto& bytes = vocab_->at(static_cast<std::size_t>(token));
         if ((gate_.in_name() && bytes.empty()) || !gate_.advance(bytes))
             throw std::runtime_error("wiki name gate: sampled a rejected token");

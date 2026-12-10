@@ -28,6 +28,10 @@ int main() {
     assert(!gate.advance("X"));
     assert(gate.advance("ep>"));
     assert(gate.complete());
+    assert(!gate.tool_closed());
+    assert(gate.advance("argument</function></tool"));
+    assert(gate.advance("_call>"));
+    assert(gate.tool_closed());
 
     FirstNameGate whole;
     assert(!whole.allows("text<tool_call><function=other>"));

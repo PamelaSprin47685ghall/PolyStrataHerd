@@ -11,6 +11,7 @@ namespace herd::wiki {
 // outside the sampler and must not expose any pre-maintenance external call.
 class FirstNameGate {
     static constexpr std::string_view call = "<tool_call>";
+    static constexpr std::string_view end_call = "</tool_call>";
     static constexpr std::string_view function = "<function=";
     static constexpr std::array<std::string_view, 4> names{
         "wiki__keep", "wiki__create", "wiki__replace", "wiki__delete",
@@ -19,6 +20,8 @@ class FirstNameGate {
     enum class Phase { text, between, function_open, name, done };
     Phase phase_ = Phase::text;
     std::size_t offset_ = 0;
+    std::size_t close_offset_ = 0;
+    bool closed_ = false;
     unsigned choices_ = (1u << names.size()) - 1;
 
     static constexpr bool space(unsigned char ch) {
@@ -27,7 +30,15 @@ class FirstNameGate {
 
     bool accept_byte(unsigned char ch) {
         switch (phase_) {
-        case Phase::done: return true;
+        case Phase::done:
+            if (!closed_) {
+                if (ch == end_call[close_offset_]) {
+                    if (++close_offset_ == end_call.size()) closed_ = true;
+                } else {
+                    close_offset_ = ch == '<' ? 1 : 0;
+                }
+            }
+            return true;
         case Phase::text:
             if (ch == call[offset_]) {
                 if (++offset_ == call.size()) {
@@ -89,6 +100,7 @@ class FirstNameGate {
 public:
     bool text_boundary() const { return phase_ == Phase::text && offset_ == 0; }
     bool complete() const { return phase_ == Phase::done; }
+    bool tool_closed() const { return closed_; }
     bool in_name() const { return phase_ == Phase::name; }
 
     bool advance(std::string_view bytes) {
