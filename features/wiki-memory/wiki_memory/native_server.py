@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
 import tempfile
 from pathlib import Path
+from threading import RLock
 
 from .archive import Archives
 from .local_backend import LocalBackend
@@ -38,6 +39,11 @@ def main():
     for name in ("db", "keys", "engine", "weights", "tokenizer", "archives"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--model", default="qwen4")
+    parser.add_argument("--objects",type=Path,help="private addressed model image store")
+    parser.add_argument("--native-reader",type=Path)
+    parser.add_argument("--cyclic-gdn-worker",type=Path)
+    parser.add_argument("--cyclic-qsa-worker",type=Path)
+    parser.add_argument("--read-context",type=int,help="physical capacity for Wiki queries")
     parser.add_argument("--port", type=int, default=8488)
     parser.add_argument("--context", type=int, default=8192)
     parser.add_argument("--threads", type=int, default=4)
@@ -51,6 +57,12 @@ def main():
                         help="require an opt-in driver built with the Qwen4 first-name sampler gate")
     parser.add_argument("--engine-log", type=Path, help="optional private native diagnostic log")
     args = parser.parse_args()
+    sidecars=(args.native_reader,args.cyclic_gdn_worker,args.cyclic_qsa_worker)
+    if (args.objects is not None and (not all(sidecars) or not args.require_name_gate)) or (
+            args.objects is None and (any(sidecars) or args.read_context is not None)):
+        parser.error("addressed Wiki images require all native workers and --require-name-gate")
+    if args.read_context is not None and not 64<=args.read_context<=args.context:
+        parser.error("read context must fit within the initial native context")
     from serve.frontend import ChatTemplate
     from serve import server as native
     from tools.gguf_reader import GGUFFile
@@ -95,26 +107,68 @@ def main():
                         f.write(tok.token_bytes(i).hex() + "\n")
                 os.replace(staged, path)
         env["HERD_WIKI_TOKEN_BYTES"] = str(path)
-    archives = Archives(args.archives, {
-        "engine": sha(exe), "weights": weights_identity(model, lambda p: GGUFFile(p).metadata),
-        "renderer": renderer,
-        "config": key([flags, env]),
-    }, max_bytes=args.archive_mib * 1024**2)
+    identity={"engine":sha(exe),"weights":weights_identity(model,lambda p:GGUFFile(p).metadata),
+              "renderer":renderer,"config":key([flags,env])}
     class WikiEngine(native.StrataEngine):
         @staticmethod
         def sampling_keys(sampling, *, hy4=False):
             options = native.StrataEngine.sampling_keys(sampling, hy4=hy4)
             return options + (" wiki_name_gate=1" if sampling.get("_herd_wiki_name_gate") is True else "")
 
-    with closing(WikiEngine(str(exe), flags, env=env,
-                                          log=str(args.engine_log) if args.engine_log else None)) as engine:
-        if args.require_name_gate and engine.info.get("wiki_name_gate") != 1:
-            parser.error("the chosen driver does not implement native Wiki name gating")
+    def service(engine):
         svc = native.Service(engine, tok, ChatTemplate(template), model_name=args.model, fit_max_tokens=False)
         if not svc.qwen4:
-            parser.error("only the native Qwen4 template is supported")
+            raise ValueError("only the native Qwen4 template is supported")
         svc.set_family("qwen4")
-        backend = LocalBackend(svc, CheckpointEngine(engine, archives, native.SessionRefused,
+        return svc
+
+    def engine_flags(*,read=None,cycle=False):
+        result=list(flags)
+        if read is not None:
+            result[result.index("--max-context")+1]=str(read)
+        if cycle:
+            result[result.index("--prompt-batch")+1]=str(args.context)
+        return result
+
+    @contextmanager
+    def owned(private=None,*,read=None):
+        child_env=dict(env,**(private or {}))
+        # Never inherit launch settings from the user's shell over the
+        # exact settings chosen for this private native server.
+        for k,v in env.items():
+            child_env[k]=v
+        selected=engine_flags(read=read,cycle="HERD_WIKI_CYCLIC_COMPLETE" in child_env)
+        with closing(WikiEngine(str(exe), selected, env=child_env,
+                                log=str(args.engine_log) if args.engine_log else None)) as engine:
+            if args.require_name_gate and engine.info.get("wiki_name_gate")!=1:
+                raise ValueError("the chosen driver does not implement native Wiki name gating")
+            yield service(engine)
+
+    if args.objects is not None:
+        from .addressed_api import AddressedAPI
+        from .addressed_publisher import AddressedPublisher
+        from .cyclic_bootstrap import CyclicBootstrap
+
+        physical=args.read_context or args.context
+        lock=RLock()
+        native_id=key([identity,[sha(p.resolve(strict=True)) for p in sidecars],physical])
+        def renderer_factory():
+            return service(native.MockEngine(tok,[""],max_context=1<<20))
+        api=AddressedAPI(db,args.objects,native_id,renderer_factory,
+                         lambda e:owned(e,read=physical),args.native_reader,resident_context=physical)
+        api.lock=lock
+        publisher=AddressedPublisher(args.objects,native_id,renderer_factory,owned,
+                                     args.native_reader,lock=lock)
+        bootstrap=CyclicBootstrap(db,args.objects,native_id,renderer_factory,owned,
+                                  args.cyclic_gdn_worker,args.cyclic_qsa_worker,lock=lock)
+        with Gateway(("127.0.0.1",args.port),db,keys,api,args.model,publisher=publisher,
+                     bootstrap=bootstrap) as gateway:
+            gateway.serve_forever()
+        return
+
+    archives = Archives(args.archives, identity, max_bytes=args.archive_mib * 1024**2)
+    with owned() as svc:
+        backend = LocalBackend(svc, CheckpointEngine(svc.engine, archives, native.SessionRefused,
                                                     min_tokens=args.min_prefix),
                                name_gate=args.require_name_gate, page_anchors=args.page_anchors)
         with Gateway(("127.0.0.1", args.port), db, keys, backend, args.model) as gateway:

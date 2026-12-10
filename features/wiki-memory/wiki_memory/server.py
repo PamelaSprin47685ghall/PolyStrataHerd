@@ -28,10 +28,11 @@ def final_choice(end, text):
 class Gateway(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, store, keys, backend, model, *, publisher=None):
+    def __init__(self, address, store, keys, backend, model, *, publisher=None, bootstrap=None):
         super().__init__(address, Handler)
         self.store, self.keys, self.backend, self.model = store, keys, backend, model
         self.publisher = publisher
+        self.bootstrap = bootstrap
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -85,9 +86,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, "invalid_request_error", str(exc))
         info = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()),
                 "model": req["model"]}
-        job = run(self.server.store, namespace, req, self.server.backend,
-                  publisher=self.server.publisher)
+        job = None
         try:
+            if self.server.bootstrap is not None:
+                self.server.bootstrap.ensure(namespace)
+            job = run(self.server.store, namespace, req, self.server.backend,
+                      publisher=self.server.publisher)
             if req.get("stream"):
                 return self.stream(info, req, job)
             text = []
@@ -106,7 +110,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ProtocolError, URLError, TimeoutError, ValueError, sqlite3.Error):
             return self.error(502, "wiki_completion_failed", "The Wiki-backed completion did not finish")
         finally:
-            job.close()
+            if job is not None:
+                job.close()
 
     def stream(self, info, req, job):
         self.send_response(200)
