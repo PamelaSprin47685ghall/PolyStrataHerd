@@ -17,7 +17,7 @@ class FakeEngine:
 
     def generate(self, ids, new, sampling, cancel, *, prefill_only):
         self.log.append(("prefill", ids, new, prefill_only))
-        self.last = {"read": len(ids)}
+        self.last = {"prompt_read": len(ids)}
         yield None
 
     def session_file(self, action, path):

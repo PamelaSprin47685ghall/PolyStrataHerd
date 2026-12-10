@@ -74,5 +74,55 @@ class NativeIntegration(unittest.TestCase):
         self.assertEqual(Store(db).read("b").pages, {})
 
 
+    def test_gateway_local_backend_uses_native_rendering_on_save_and_restore(self):
+        from wiki_memory.archive import Archives
+        from wiki_memory.local_backend import LocalBackend
+        from wiki_memory.native_checkpoint import CheckpointEngine
+        import os
+        import json
+
+        class DiskScript(CaptureEngine):
+            batch = 0
+            disk_sessions = True
+
+            def generate(self, ids, *args, prefill_only=False, **kwargs):
+                if not prefill_only:
+                    yield from super().generate(ids, *args, **kwargs)
+                    return
+                self.prefix = list(ids)
+                self.last = {"prompt_read": len(ids)}
+                yield None
+
+            def session_file(self, action, path):
+                self.actions.append(action)
+                if action == "save":
+                    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
+                        json.dump(self.prefix, f)
+                else:
+                    self.prefix = json.loads(Path(path).read_text())
+                return {"tokens": len(self.prefix), "bytes": Path(path).stat().st_size}
+
+        work = Path(self.enterContext(TemporaryDirectory()))
+        archives = Archives(work / "cache", {k: "a"*64 for k in ("engine", "renderer", "config", "weights")})
+        tok = ByteTokenizer()
+        template = Path(__file__).resolve().parents[2] / "third_party/upstream/terminal/serve/fixtures/qwen4_template.jinja"
+        store = Store(work / "wiki.db")
+        store.commit("owner", store.read("owner"), {"project": "ONLY_WIKI_MARKER"})
+        for question, wanted in (("QUESTION_ONE", "save"), ("QUESTION_TWO", "restore")):
+            engine = DiskScript(tok, [tool("keep"), "done"])
+            engine.actions = []
+            service = Service(engine, tok, ChatTemplate(template))
+            backend = LocalBackend(service, CheckpointEngine(engine, archives, RuntimeError, min_tokens=1))
+            answer = list(run(store, "owner", {
+                "model": service.model, "messages": [{"role": "user", "content": question}],
+                "reasoning_effort": "none", "max_tokens": 1024,
+            }, backend))
+            self.assertEqual(answer[-1].reason, "stop")
+            self.assertEqual(engine.actions[0], wanted)
+            prefix = tok.decode(engine.prefix)
+            self.assertIn("ONLY_WIKI_MARKER", prefix)
+            self.assertNotIn(question, prefix)
+
+
 if __name__ == "__main__":
     unittest.main()

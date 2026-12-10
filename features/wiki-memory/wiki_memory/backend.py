@@ -35,10 +35,14 @@ def chunks(stream):
 
 
 def parse(stream):
+    yield from parse_frames(chunks(stream))
+
+
+def parse_frames(frames):
     pending = {}
     reason = None
     usage = None
-    for raw in chunks(stream):
+    for raw in frames:
         if raw == b"[DONE]":
             if reason not in ("stop", "tool_calls", "length"):
                 raise ProtocolError("missing or unsupported upstream finish_reason")

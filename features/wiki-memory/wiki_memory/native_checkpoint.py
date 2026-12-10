@@ -63,7 +63,7 @@ class CheckpointEngine:
                 if cancel.is_set():
                     return
                 native = self.engine.last or {}
-                read = native.get("read")
+                read = native.get("prompt_read")
                 if type(read) is not int or not 0 <= read <= len(prefix):
                     read = len(prefix)
                 try:

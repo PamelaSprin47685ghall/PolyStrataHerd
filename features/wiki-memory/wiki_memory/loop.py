@@ -221,6 +221,7 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8) -> Itera
             call = Call(f"wiki-snapshot-{i}", PREFIX + "read", encode({"title": title}))
             append_turn(messages, "", [call])
             messages.append(result_message(call, execute(pages, call)))
+    wiki_messages = len(messages) if pages else 0
     messages.extend(req["messages"])
     maintained = False
     repair = False
@@ -264,7 +265,10 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8) -> Itera
         text = []
         projection = VisibleText()
         end = None
-        for event in backend(payload):
+        local_turn = getattr(backend, "wiki_turn", None)
+        projected = (local_turn(payload, namespace, original.revision, wiki_messages if not repair else 0)
+                     if local_turn is not None else backend(payload))
+        for event in projected:
             if end is not None:
                 raise ProtocolError("backend sent data after terminal event")
             if isinstance(event, End):
