@@ -61,7 +61,7 @@ def advance(depot,image,base,receipt,reader,engine_factory,*,repair=(),scratch=N
                 if capture_state:
                     export_state(svc.engine,len(live_receipt),state)
                 if repair:
-                    # Repair token projections are donors only. The staged
+                    # Synthetic reads and seam projections are donors only. The staged
                     # recurrent state is still exactly the real receipt state.
                     prefill_suffix(svc.engine,live_receipt,live_repair)
                 export_rows(svc.engine,count,rows)

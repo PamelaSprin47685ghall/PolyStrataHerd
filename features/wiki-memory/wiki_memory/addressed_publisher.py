@@ -11,6 +11,14 @@ from .model_image import Images
 from .mutation_plan import plan, verify_receipts
 
 
+def separate_donor_tail(receipt, extended, boundary, seam=()):
+    """Keep the rendered maintenance state separate from synthetic KV donors."""
+    if (type(boundary) is not int or not 0 < boundary < len(extended)
+            or boundary > len(receipt) or extended[:boundary] != receipt[:boundary]):
+        raise ValueError("the donor render changed the maintenance receipt")
+    return extended[:boundary], (*extended[boundary:], *seam)
+
+
 def render_revision(step, renderer, before=None):
     """Render the receipt followed by a real read of the edited page, if needed."""
     from serve.frontend import openai_to_messages
@@ -69,7 +77,9 @@ def render_revision(step, renderer, before=None):
                                 payload=((page_start,page_end),encode(result).encode()),
                                 token_bytes=renderer.tok.token_bytes)
         donors.extend(spans)
-        receipt=extended
+        # The added read exists only to compute matching attention rows. A
+        # canonical mutation must not advance committed GDN through that read.
+        receipt,repair=separate_donor_tail(receipt,extended,first,repair)
     return after,receipt,change,tuple(donors),repair
 
 
