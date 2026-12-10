@@ -157,3 +157,17 @@ read 1, cold reads all 2,052, and all eight greedy continuation IDs agree.
 This checks native cross-process replay, not durable gateway cache integration,
 full-vocabulary logit parity or an edited-Wiki fast path. Use synthetic input;
 a native state archive may contain prompt IDs. Keep the output private.
+
+Pass `--edit-controls` before the engine path to mutate a token just after the
+archive boundary and another just before it. The former must preserve the
+anchor; the latter may reuse an earlier recurrent mark, never the changed
+anchor. Both must match their respective cold continuation.
+
+A JYSZ run used Qwen4-35B-A3B UD-IQ2_M on RTX 3070 Ti, native single-slot
+engine with all Herd features disabled, Q8 KV, and no graphs or drafts. The
+2051-token archive occupied 231,346,180 bytes. Live, restored and cold arms
+reused/read 2051/1, 2051/1 and 0/2052, with identical eight greedy IDs. In
+separate edit controls, changing token 2051 (zero-based) reused 2051; changing
+token 2049 reused the earlier mark at 2048. Both matched their own cold
+outputs. These are native engine receipts, not a Wiki serving feature or a
+formal performance result.

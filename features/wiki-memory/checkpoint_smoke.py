@@ -41,6 +41,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--prefix", type=int, default=2051)
     parser.add_argument("--tokens", type=Path, required=True, help="JSON array with prefix + 1 native IDs")
+    parser.add_argument("--edit-controls", action="store_true",
+                        help="also restore and cold-replay changes on both sides of the anchor")
     parser.add_argument("--timeout", type=int, default=1200)
     parser.add_argument("engine", type=Path)
     parser.add_argument("weights", type=Path)
@@ -49,6 +51,8 @@ def main():
     ids = json.loads(args.tokens.read_text())
     if not isinstance(ids, list) or len(ids) != args.prefix + 1 or any(type(t) is not int or t < 0 for t in ids):
         parser.error("expected a JSON array of prefix + 1 nonnegative token IDs")
+    if args.edit_controls and args.prefix < 2:
+        parser.error("--edit-controls requires --prefix >= 2")
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     snap = args.out.resolve() / "native.state"
     if any(c.isspace() for c in str(snap)):
@@ -87,6 +91,20 @@ def main():
         raise RuntimeError("reuse/read counters do not match test gates")
     if len(c["tokens"]) != 8 or not a["tokens"] == b["tokens"] == c["tokens"]:
         raise RuntimeError("greedy continuation mismatch")
+    if args.edit_controls:
+        for name, offset in (("after_anchor", args.prefix), ("before_anchor", args.prefix - 2)):
+            edited = ids.copy()
+            edited[offset] = 42 if edited[offset] != 42 else 43
+            edit_gen = "GEN 8 temperature=0 top_k=1 " + ",".join(map(str, edited))
+            restore_edit = run(name + "-restored", f"RESTORE {snap}\n{edit_gen}", "RESTORED ", 1)
+            cold_edit = run(name + "-cold", edit_gen, None, 1)
+            x, y = restore_edit["turns"][0], cold_edit["turns"][0]
+            report[name] = dict(offset=offset, restored=restore_edit, cold=cold_edit)
+            (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+            valid_anchor = x["reused"] == offset if name == "after_anchor" else x["reused"] <= offset
+            if (not valid_anchor or y["reused"] != 0 or y["read"] != len(ids)
+                    or x["prompt"] != len(ids) or len(y["tokens"]) != 8 or x["tokens"] != y["tokens"]):
+                raise RuntimeError(f"{name}: edit replay differed from exact cold control")
     print("NATIVE_CHECKPOINT_SMOKE_PASS", args.out / "report.json", flush=True)
 
 
