@@ -20,14 +20,17 @@ class Prefix:
         return digest(canonical(self.ids))
 
 
-def plan_prefix(pages, messages, tools, kwargs, token_ids, service):
+def plan_prefix(pages, messages, tools, kwargs, token_ids, service, *, normalized=None):
     """Check all page ends against the rendered request and native tokenizer."""
     limit=1 if not pages else 2
     expected=wiki_projection(pages)
     if list(messages[:len(expected)]) != expected or len(messages)<=len(expected):
         raise ValueError("request does not begin with the canonical Wiki projection")
+    native = messages if normalized is None else normalized
+    if len(native)!=len(messages):
+        raise ValueError("renderer changed Wiki message count before boundary resolution")
     def boundary(count):
-        result=service.resolve_prefix({"messages":count},messages,tools,kwargs,token_ids)
+        result=service.resolve_prefix({"messages":count},native,tools,kwargs,token_ids)
         n=result.get("tokens")
         if type(n) is not int or not 0<n<len(token_ids):
             raise ValueError("the native tokenizer provided no Wiki boundary")
@@ -42,3 +45,10 @@ def plan_prefix(pages, messages, tools, kwargs, token_ids, service):
         spans.append((title,start,end))
         start=end
     return Prefix(tuple(token_ids[:start]),controls,tuple(spans))
+
+def plan_request_prefix(pages,payload,service):
+    """Use the same pinned OpenAI-to-Jinja normalization as live generation."""
+    from serve.frontend import openai_to_messages
+    messages,tools,kwargs=openai_to_messages(payload)
+    ids=service.encode_prompt(messages,tools,kwargs,store=False)
+    return plan_prefix(pages,payload["messages"],tools,kwargs,ids,service,normalized=messages)

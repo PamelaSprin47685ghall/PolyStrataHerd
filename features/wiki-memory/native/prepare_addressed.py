@@ -19,9 +19,9 @@ READOUT = '''    if (const char* qsa_worker = pos == 0 && std::getenv("HERD_WIKI
 ADDRESSED = r'''    if (const char* dir = std::getenv("HERD_WIKI_ADDRESSED_DIR")) {
         const char* worker = std::getenv("HERD_WIKI_ADDRESSED_WORKER");
         const char* socket = std::getenv("HERD_WIKI_ADDRESSED_SOCKET");
-        if ((!socket && (!worker || *worker != '/')) || !use_qsa || at || axes || first != pos ||
+        if ((!socket && (!worker || *worker != '/')) || at || axes || first != pos ||
             n <= 0 || n > 128 || kv_ring() || basinkv_on() || opt_.kv_format != KvFmt::kQ8_0)
-            throw std::runtime_error("invalid non-sparse or non-text Wiki addressed query");
+            throw std::runtime_error("invalid non-text Wiki addressed query");
         head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
                        first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
         ck(cudaStreamSynchronize(cs(st_)), "addressed QSA query fence");

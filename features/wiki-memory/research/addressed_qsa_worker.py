@@ -50,11 +50,18 @@ def run(directory,projected,readout):
             raise ValueError("extra addressed projection bytes")
     g=Q8Geometry(10,nk,d,10,iw,rot,ratio,theta)
     li=layer//4
-    src=meta["physical_id"]
+    # New mutable snapshots may reference any number of immutable donor
+    # artifacts. Retain the original diagnostic manifest shape for replay.
+    specs=meta.get("pages")
+    if specs is None:
+        specs={meta["physical_id"]:{"native_rows":meta["native_rows"],"qsa_raw":meta["qsa_raw"]}}
     # Mmap only. Blocks use the compact raw index; actual K/V reads are
     # authorized by the shortlist, never by the logical row index alone.
-    raw_old=np.load(meta["qsa_raw"],mmap_mode="r",allow_pickle=False)[li]
-    layout=Layout.from_manifest(meta["layout"],{src:len(raw_old)})
+    old={}
+    for source,spec in specs.items():
+        raw_old=np.load(spec["qsa_raw"],mmap_mode="r",allow_pickle=False)[li]
+        old[source]=old_planes(Path(spec["native_rows"]),raw_old,g,li)
+    layout=Layout.from_manifest(meta["layout"],{d:len(p.raw_index) for d,p in old.items()})
     base=len(layout)
     if base!=meta["prefix_tokens"] or not base<=pos or pos+n-base>512:
         raise ValueError("invalid addressed query position")
@@ -72,8 +79,9 @@ def run(directory,projected,readout):
         c,s=encode_q8(x.reshape(live,g.scale_width,32))
         return c.reshape(live,g.kv_width),s
     kc,ks=codes(arrays[0]); vc,vs=codes(arrays[1])
-    pages={src:old_planes(Path(meta["native_rows"]),raw_old,g,li),
-           LIVE:PhysicalLayer(kc,ks,vc,vs,arrays[2])}
+    if LIVE in old:
+        raise ValueError("the transient address must not be a persistent artifact")
+    pages={**old,LIVE:PhysicalLayer(kc,ks,vc,vs,arrays[2])}
     layout=Layout((*layout.spans,Span(LIVE,0,live,base)))
     provider=AddressedLayer(layout,pages,g)
     keyheads=np.arange(nh)//(nh//nk)
