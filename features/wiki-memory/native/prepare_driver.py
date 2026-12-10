@@ -66,7 +66,7 @@ if __name__ == "__main__":
 # driver never honors state-write environment variables.
 KV_PROBE = (
     ("namespace {", r'''namespace {
-int64_t wiki_probe_rows(const char* key, int64_t fallback = -1) {
+int64_t wiki_probe_rows(const char* key, int64_t fallback = -1, bool align = true) {
     const char* text = std::getenv(key);
     if (!text || !*text) {
         if (fallback >= 0) return fallback;
@@ -74,7 +74,7 @@ int64_t wiki_probe_rows(const char* key, int64_t fallback = -1) {
     }
     char* end = nullptr;
     const auto value = std::strtoll(text, &end, 10);
-    if (!end || *end != '\0' || value < 0 || value > 8192 || value % 4)
+    if (!end || *end != '\0' || value < 0 || value > 8192 || (align && value % 4))
         throw std::runtime_error("wiki probe row interval must align to four");
     return static_cast<int64_t>(value);
 }
@@ -117,8 +117,8 @@ std::vector<uint8_t> wiki_probe_read(const char* path, size_t bytes) {
         }
         if (line.rfind("WIKI_EXPORT_ROWS ", 0) == 0) {
             try {
-                const auto first = wiki_probe_rows("HERD_WIKI_EXPORT_FIRST");
-                const auto count = wiki_probe_rows("HERD_WIKI_EXPORT_COUNT");
+                const auto first = wiki_probe_rows("HERD_WIKI_EXPORT_FIRST", -1, false);
+                const auto count = wiki_probe_rows("HERD_WIKI_EXPORT_COUNT", -1, false);
                 const auto end = (int64_t) ss.kept.seq().size();
                 const char* destination = std::getenv("HERD_WIKI_EXPORT_PATH");
                 if (line != "WIKI_EXPORT_ROWS 1" || !destination || !slots.empty() || !count ||

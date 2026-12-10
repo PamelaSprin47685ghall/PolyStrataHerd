@@ -403,3 +403,23 @@ K/V planes matched byte-for-byte; the reconstructed QSA planes matched
 native at combined absolute and relative tolerances of 3e-5 (maximum
 absolute error 4.46e-5). This checks the serializer and source projections.
 It does not establish edited answer quality, persistence, or GDN updates.
+
+### Live maintenance-state replacement witness (diagnostic)
+
+`research/live_maintenance_evolution.py` selects a fixed synthetic
+variable-length replacement using representability alone. The donor is the
+uniquely matched token span in the successful, native Jinja-rendered
+`wiki__replace` result. It compiles the replacement and the evolved
+recurrent state from the same existing snapshot. No edited-Wiki prefill runs
+on that branch. The old-state and full-prefill controls are separate.
+
+On the real Qwen4 UD-IQ2_M Q8 model, the native receipt forward reused
+1,195 Wiki tokens and read 113 new tokens. The edited branch reused its
+1,193 Wiki tokens and read the 27-token query, for 140 calculated prompt
+tokens after the original snapshot, compared with 1,220 for the cold
+edited prompt. Both the cold and the evolved branch answered exactly
+`crimson-82, silver-harbor-89`. With the same edited K/V but the old
+recurrent state, the first answer was incorrectly `copper-harbor-89`.
+This witness uses the complete post-maintenance state (including
+conversation-dependent buffers), not an isolated causal attribution to
+DeltaNet alone. The diagnostic remains unable to publish an archive.

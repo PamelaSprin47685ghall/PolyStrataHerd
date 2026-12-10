@@ -51,16 +51,19 @@ MAIN_EDIT = r'''        if (const char* path = std::getenv("HERD_WIKI_SPLICE_ROW
             const auto bytes = number("HERD_WIKI_SPLICE_TAIL_BYTES", 1 << 20);
             auto tail = bytes ? wiki_probe_read(std::getenv("HERD_WIKI_SPLICE_TAIL"), bytes)
                               : std::vector<uint8_t>{};
-            std::vector<uint8_t> state(engine.state_bytes());
-            engine.save_state(state.data());
+            const char* evolution = std::getenv("HERD_WIKI_SPLICE_EVOLUTION");
+            auto state = evolution ? wiki_probe_read(evolution, engine.state_bytes())
+                                   : std::vector<uint8_t>(engine.state_bytes());
+            if (!evolution) engine.save_state(state.data());
             engine.load_rows(data.data(), 0, revised, first, revised - first);
             {
                 const herd_wiki_diagnostic::TailScope install(tail);
                 engine.load_state(state.data(), revised);
             }
             kept.adopt(std::vector<int32_t>(ids.begin(), ids.begin() + revised));
-            std::fprintf(stderr, "strata-poly: wiki unaligned splice first=%lld old=%lld new=%lld tail_bytes=%zu residual_state=old\n",
-                         (long long) first, (long long) end, (long long) revised, tail.size());
+            std::fprintf(stderr, "strata-poly: wiki unaligned splice first=%lld old=%lld new=%lld tail_bytes=%zu residual_state=%s\n",
+                         (long long) first, (long long) end, (long long) revised, tail.size(),
+                         evolution ? "maintenance" : "old");
         }
 ''' + MAIN_ANCHOR
 

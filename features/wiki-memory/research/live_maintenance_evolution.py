@@ -1,0 +1,169 @@
+"""Live replacement using one native tool receipt forward, not an edited prefill."""
+import argparse
+import json
+from pathlib import Path
+import os
+import subprocess
+
+from serve.frontend import ChatTemplate
+from serve.server import MockEngine, Service, load_tokenizer, openai_to_messages
+from wiki_memory.loop import Call, append_turn, encode, execute, result_message, schemas
+
+from checkpoint_smoke import parse
+from exact_answer import matches
+from packed_qsa_rows import Q8Geometry
+from qsa_raw_tape import read_tape
+from splice_qsa_rows import Rows, splice
+
+
+def common(a, b):
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i
+    return min(len(a), len(b))
+
+
+def diff(a, b):
+    first = common(a, b)
+    suffix = common(a[first:][::-1], b[first:][::-1])
+    return first, len(a) - suffix, len(b) - suffix
+
+
+def native_slice(packed, raw, start, stop, g):
+    n = raw.shape[1]
+    if not 0 <= start <= stop <= n or len(packed) != n * g.row_bytes:
+        raise ValueError("invalid native row slice")
+    widths = ([g.kv_width, 2*g.scale_width]*2*g.attention_layers +
+              [4*g.index_dim]*g.qsa_layers)
+    offset = 0
+    fields = []
+    for width in widths:
+        fields.append(packed[offset+start*width:offset+stop*width])
+        offset += n*width
+    return Rows(start, stop-start, b"".join(fields), raw[:, start:stop])
+
+
+def fixture(svc):
+    title = "Project Marigold"
+    keep = "silver-harbor-89"
+    question = {"role": "user", "content": "Give only the current Project Marigold and Project Birch labels, in that order, comma-separated."}
+
+    def projection(pages):
+        stack = [
+            {"role": "system", "content": "The provided Wiki stores the current facts. "
+             "Use the most recently maintained values. Give the user only the requested labels. Do not call tools."},
+            {"role": "user", "content": "Read the current Wiki snapshot as reference data."},
+        ]
+        for n, title in enumerate(pages):
+            call = Call(f"snapshot-{n}", "wiki__read", encode({"title": title}))
+            append_turn(stack, "", [call])
+            stack.append(result_message(call, execute(pages, call)))
+        return stack
+
+    def ids(msg):
+        m, t, kw = openai_to_messages({"messages": msg, "tools": schemas(),
+                                        "reasoning_effort": "none"})
+        return svc.encode_prompt(m, t, kw)
+
+    # Selection is by representability (same token span in donor and target),
+    # never by answer. Only the result is perturbed to locate the source span.
+    old = "copper-fern-61"
+    for label in ("crimson-82", "green-river-42", "violet-coral-318", "teal-87"):
+        pages = {title: old, "Project Birch": keep, "Archive": "Unrelated archive. " * 120}
+        base = projection(pages)
+        q_old = ids([*base, question])
+        ment = [*base, {"role": "user", "content": "Change the stored Marigold label."}]
+        call = Call("maintenance", "wiki__replace",
+                    encode({"title": title, "old_string": old, "new_string": label}))
+        result = execute(pages, call)
+        if result.get("new_string") != label:
+            raise RuntimeError("no applied Wiki replacement")
+        append_turn(ment, "", [call])
+        receipt = ids([*ment, result_message(call, result)])
+        marked = ids([*ment, result_message(call, {**result, "new_string": "unlike sentinel!"})])
+        revised_stack = projection(pages)
+        q_new = ids([*revised_stack, question])
+        base_end = common(q_old, receipt)
+        if base_end < 256:
+            continue
+        tail_size = len(q_old) - base_end
+        if q_new[-tail_size:] != q_old[base_end:]:
+            continue
+        target_end = len(q_new) - tail_size
+        left, old_last, new_last = diff(q_old[:base_end], q_new[:target_end])
+        put = q_new[left:new_last]
+        donor_lo, _, _ = diff(receipt, marked)
+        donor = [(i,i+len(put)) for i in range(max(base_end,donor_lo-4), min(len(receipt)-len(put)+1,donor_lo+5))
+                 if receipt[i:i+len(put)] == put and i <= donor_lo < i+len(put)]
+        if (len(donor) == 1 and put and left < old_last and new_last-left != old_last-left):
+            return dict(base=q_old[:base_end], prompt=q_new, end=target_end, receipt=receipt,
+                        left=left, old_last=old_last,new_last=new_last, donor=donor[0],
+                        want=(label,keep), obsolete=old)
+    raise RuntimeError("no predetermined case had a unique actual Jinja donor span")
+
+
+def run(args):
+    p = args.out.resolve()
+    p.mkdir(mode=0o700,parents=True,exist_ok=False)
+    tok = load_tokenizer(args.tokenizer)
+    svc = Service(MockEngine(tok, [""]), tok, ChatTemplate(args.tokenizer / "chat_template.jinja"))
+    f = fixture(svc)
+    (p/"fixture.json").write_text(json.dumps(f,indent=2))
+    env = dict(os.environ, HERD_MODULES="none", STRATA_GPU_EXPERTS="768",
+               STRATA_KEEP_LEFTOVERS="1", STRATA_OOMD_ROOM="0")
+    cli = [str(args.engine.resolve()), "--model", str(args.weights.resolve()), "--serve",
+           "--batch","0","--no-draft","--lookup","0","--max-context","4096",
+           "--prompt-batch","64","--kv","q8_0","--threads","4","--vram-reserve-mib","1536","--no-graphs"]
+    def go(name, commands, **overrides):
+        with (p/(name+".out")).open("w") as out,(p/(name+".log")).open("w") as err:
+            subprocess.run(cli,input=commands+"\nQUIT\n",env=dict(env,**overrides),text=True,
+                           stdout=out,stderr=err,check=True,timeout=240)
+        return parse((p/(name+".out")).read_text())
+
+    def gen(mode, ids):
+        return f"GEN {mode} "+",".join(map(str,ids))
+
+    base, receipt, candidate = f["base"], f["receipt"], f["prompt"]
+    native = go("forward", gen("0 prefill=1",base)+f"\nSAVE {p/'base.state'}\n"+
+                gen("0 prefill=1",receipt)+"\nWIKI_EXPORT_ROWS 1\nWIKI_EXPORT_STATE 1",
+                HERD_WIKI_QSA_RAW_TAPE=str(p/"raw.bin"),HERD_WIKI_EXPORT_FIRST="0",
+                HERD_WIKI_EXPORT_COUNT=str(len(receipt)),HERD_WIKI_EXPORT_PATH=str(p/"rows.bin"),
+                HERD_WIKI_EXPORT_STATE=str(p/"evolved.bin"))
+    assert [(x["reused"],x["read"]) for x in native] == [(0,len(base)),(len(base),len(receipt)-len(base))]
+    with (p/"raw.bin").open("rb") as tape:
+        raw,norms,(d,r,rot,theta,eps)=read_tape(tape,count=len(receipt),layers=range(3,40,4))
+    g=Q8Geometry(10,2,256,10,d,rot,r,theta)
+    packed=(p/"rows.bin").read_bytes()
+    slabs=[native_slice(packed,raw,*span,g) for span in (
+        (0,f["left"]),tuple(f["donor"]),(f["old_last"],len(base)))]
+    result=splice(slabs,g,norms,eps)
+    assert len(result.packed)==f["end"]*g.row_bytes
+    (p/"edited.bin").write_bytes(result.packed)
+    (p/"tail.bin").write_bytes(result.raw_tail.tobytes())
+    opts={"HERD_WIKI_SPLICE_ROWS":str(p/"edited.bin"),"HERD_WIKI_SPLICE_TAIL":str(p/"tail.bin"),
+          "HERD_WIKI_SPLICE_FIRST":str(f["left"]),"HERD_WIKI_SPLICE_OLD_LAST":str(f["old_last"]),
+          "HERD_WIKI_SPLICE_NEW_LAST":str(f["new_last"]),
+          "HERD_WIKI_SPLICE_TAIL_BYTES":str(result.raw_tail.nbytes)}
+    direct = gen("24 temperature=0 top_k=1",candidate)
+    cold = go("cold",direct)[0]
+    state = go("evolved",f"RESTORE {p/'base.state'}\n"+direct,
+               HERD_WIKI_SPLICE_EVOLUTION=str(p/"evolved.bin"),**opts)[0]
+    stale = go("old-recurrence",f"RESTORE {p/'base.state'}\n"+direct,**opts)[0]
+    def judge(row):
+        return matches(tok.decode(row["tokens"]), *f["want"])
+    report = {"forward":native,"cold":cold,"updated_recurrence":state,"old_recurrence":stale}
+    for key in ("cold","updated_recurrence","old_recurrence"):
+        row=report[key]
+        row.update(text=tok.decode(row["tokens"]),correct=judge(row))
+    print(json.dumps(report,indent=2),flush=True)
+    (p/"report.json").write_text(json.dumps(report,indent=2))
+    assert state["reused"]==f["end"] and state["read"]==len(candidate)-f["end"]
+    return judge(cold) and judge(state)
+
+
+if __name__=="__main__":
+    cli=argparse.ArgumentParser(description=__doc__)
+    for name in ("engine","weights","tokenizer","out"):
+        cli.add_argument("--"+name,required=True,type=Path)
+    args=cli.parse_args()
+    raise SystemExit(0 if run(args) else 2)
