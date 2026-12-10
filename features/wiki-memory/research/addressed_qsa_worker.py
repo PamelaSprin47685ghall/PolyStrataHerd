@@ -98,16 +98,19 @@ def run(directory,projected,readout):
     pages={**old,LIVE:PhysicalLayer(kc,ks,vc,vs,arrays[2])}
     layout=Layout((*layout.spans,Span(LIVE,0,live,base)))
     provider=AddressedLayer(layout,pages,g)
-    keyheads=np.arange(nh)//(nh//nk)
+    groups=nh//nk
     out=np.empty_like(q)
     traces=[]
     for j in range(n):
         visible=pos+j+1
         selected,(keys,values,physical)=provider.shortlist(iq[j],mnorm,visible=visible,
                                                            eps=eps,top_blocks=budget)
-        scores=np.einsum("rhd,hd->rh",keys[:,keyheads,:],q[j])*scale
+        # No (rows x query_heads x dim) copy: multiple query heads
+        # share the same K/V heads in native grouped-query attention.
+        scores=np.einsum("rkd,khd->rkh",keys,q[j].reshape(nk,groups,d))*scale
         weights=np.exp(scores-scores.max(axis=0))
-        out[j]=np.einsum("rh,rhd->hd",weights,values[:,keyheads,:])/weights.sum(axis=0)[:,None]
+        read=np.einsum("rkh,rkd->khd",weights,values)/weights.sum(axis=0)[:,:,None]
+        out[j]=read.reshape(nh,d)
         facts=[meta[tag] for tag in ("edited","retained")]
         traces.append({"layer":layer,"position":visible-1,"blocks":visible//ratio,
                       "selected_rows":len(selected),"kv_payload_bytes":len(physical)*2*(g.kv_width+2*g.scale_width),
