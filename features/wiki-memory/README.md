@@ -494,3 +494,15 @@ The same fixture also runs through an owned, persistent Unix-socket reader
 In the measured runs the 14 generated IDs were identical. Query prefill was
 14.44 s (versus 10.51 s process-per-call) and decode was 4.93 s (versus 15.12 s);
 one pair is not a stable latency benchmark and this remains a diagnostic.
+
+The same native sparse harness now accepts `--operation create` or
+`--operation delete`. The real Create arm reused 3,515 old rows and
+forwarded the 62-token new canonical Jinja page; the subsequent query
+reused 3,577 rows and read 29 tokens. It returned both exact labels.
+Deletion physically removed 64 rows from the logical sequence and only
+forwarded the 70-token maintenance suffix plus the query. The first
+deletion case did **not** pass semantic acceptance: the cold comparator
+also supplied the near decoy instead of UNKNOWN, and the evolved branch
+did not return the required labels. The fixture with an explicit
+exact-title instruction is a separate follow-up, not a relabeling of
+that result.

@@ -44,15 +44,18 @@ def native_slice(packed, raw, start, stop, g):
     return Rows(start, stop-start, b"".join(fields), raw[:, start:stop])
 
 
-def fixture(svc, *, sparse=False):
+def fixture(svc, *, sparse=False, operation='replace'):
     title = "Project Marigold"
     keep = "silver-harbor-89"
-    question = {"role": "user", "content": "Give only the current Project Marigold and Project Birch labels, in that order, comma-separated."}
+    question = {"role": "user", "content": ("Give only the current Project Marigold and Project Birch labels, in that order, comma-separated."
+                  + (" Match the full title exactly; report UNKNOWN for a title without its own page."
+                     if operation=="delete" else ""))}
 
     def projection(pages):
         stack = [
             {"role": "system", "content": "The provided Wiki stores the current facts. "
-             "Use the most recently maintained values. Give the user only the requested labels. Do not call tools."},
+             "Use the most recently maintained values. Give the user only the requested labels. Do not call tools."
+             + (" Use UNKNOWN for a project not in the Wiki." if operation=="delete" else "")},
             {"role": "user", "content": "Read the current Wiki snapshot as reference data."},
         ]
         for n, title in enumerate(pages):
@@ -73,19 +76,31 @@ def fixture(svc, *, sparse=False):
         pages = {title: old, "Project Birch": keep, "Archive": "Unrelated archive. " * (700 if sparse else 120)}
         if sparse:
             pages["Project Marigold Supplies"] = "bronze-coral-29"
+        if operation=="create":
+            del pages[title]
         base = projection(pages)
         q_old = ids([*base, question])
-        ment = [*base, {"role": "user", "content": "Change the stored Marigold label."}]
-        call = Call("maintenance", "wiki__replace",
-                    encode({"title": title, "old_string": old, "new_string": label}))
+        if operation=="delete":
+            ment = [*base, {"role": "user", "content": "Delete the entire Project Marigold page."}]
+            call = Call("maintenance", "wiki__delete",encode({"title":title}))
+        elif operation=="create":
+            ment = [*base, {"role": "user", "content": "Create a Marigold page."}]
+            call = Call("maintenance", "wiki__create",encode({"title":title,"body":label}))
+        else:
+            ment = [*base, {"role": "user", "content": "Change the stored Marigold label."}]
+            call = Call("maintenance", "wiki__replace",
+                        encode({"title": title, "old_string": old, "new_string": label}))
         result = execute(pages, call)
-        if result.get("new_string") != label:
-            raise RuntimeError("no applied Wiki replacement")
+        if not result.get("ok"):
+            raise RuntimeError("no applied Wiki maintenance")
         append_turn(ment, "", [call])
         receipt = ids([*ment, result_message(call, result)])
-        marked = ids([*ment, result_message(call, {**result, "new_string": "unlike sentinel!"})])
         revised_stack = projection(pages)
         q_new = ids([*revised_stack, question])
+        if operation=="create":
+            # Create projects the new page itself, in its exact canonical
+            # Jinja read block. The encoder reads the appended page only.
+            receipt = q_new
         base_end = common(q_old, receipt)
         if base_end < 256:
             continue
@@ -95,15 +110,25 @@ def fixture(svc, *, sparse=False):
         target_end = len(q_new) - tail_size
         left, old_last, new_last = diff(q_old[:base_end], q_new[:target_end])
         put = q_new[left:new_last]
-        donor_lo, _, _ = diff(receipt, marked)
-        donor = [(i,i+len(put)) for i in range(max(base_end,donor_lo-4), min(len(receipt)-len(put)+1,donor_lo+5))
-                 if receipt[i:i+len(put)] == put and i <= donor_lo < i+len(put)]
-        if (len(donor) == 1 and put and left < old_last and new_last-left != old_last-left):
+        if operation=="delete":
+            donor = [(0,0)] if not put else []
+            label="UNKNOWN"
+        elif operation=="create":
+            if left!=base_end or old_last!=base_end or target_end<=base_end:
+                continue
+            receipt=q_new[:target_end]
+            donor=[(base_end,target_end)]
+        else:
+            marked = ids([*ment, result_message(call, {**result, "new_string": "unlike sentinel!"})])
+            donor_lo, _, _ = diff(receipt, marked)
+            donor = [(i,i+len(put)) for i in range(max(base_end,donor_lo-4), min(len(receipt)-len(put)+1,donor_lo+5))
+                     if receipt[i:i+len(put)] == put and i <= donor_lo < i+len(put)]
+        if (len(donor) == 1 and (left < old_last or operation=="create") and new_last-left != old_last-left):
             retained = ids([*projection({**pages, "Project Birch": "marker unlike any label"}), question])
             keep_lo, keep_hi, _ = diff(q_new, retained)
             return dict(base=q_old[:base_end], prompt=q_new, end=target_end, receipt=receipt,
                         left=left, old_last=old_last,new_last=new_last, donor=donor[0],
-                        retained=(keep_lo, keep_hi), want=(label,keep), obsolete=old)
+                        retained=(keep_lo, keep_hi), want=(label,keep), obsolete=old, operation=operation)
     raise RuntimeError("no predetermined case had a unique actual Jinja donor span")
 
 
@@ -144,7 +169,7 @@ def run(args):
     p.mkdir(mode=0o700,parents=True,exist_ok=False)
     tok = load_tokenizer(args.tokenizer)
     svc = Service(MockEngine(tok, [""]), tok, ChatTemplate(args.tokenizer / "chat_template.jinja"))
-    f = fixture(svc, sparse=args.sparse)
+    f = fixture(svc, sparse=args.sparse,operation=args.operation)
     (p/"fixture.json").write_text(json.dumps(f,indent=2))
     env = dict(os.environ, HERD_MODULES="none", STRATA_GPU_EXPERTS="768",
                STRATA_KEEP_LEFTOVERS="1", STRATA_OOMD_ROOM="0")
@@ -200,7 +225,7 @@ def run(args):
     (p/"report.json").write_text(json.dumps(report,indent=2))
     assert state["reused"]==f["end"] and state["read"]==len(candidate)-f["end"]
     return (judge(cold) and judge(state) and
-            (not args.sparse or (report["selection"]["edited_selected"]
+            (not args.sparse or ((args.operation=="delete" or report["selection"]["edited_selected"])
                                  and report["selection"]["retained_selected"])))
 
 
@@ -209,5 +234,6 @@ if __name__=="__main__":
     for name in ("engine","weights","tokenizer","out"):
         cli.add_argument("--"+name,required=True,type=Path)
     cli.add_argument("--sparse",action="store_true")
+    cli.add_argument("--operation",choices=("replace","create","delete"),default="replace")
     args=cli.parse_args()
     raise SystemExit(0 if run(args) else 2)
