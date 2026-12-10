@@ -60,6 +60,8 @@ def parse(stream):
         obj = json.loads(raw)
         if not isinstance(obj, dict) or obj.get("error"):
             raise ProtocolError("upstream reported a generation error")
+        if obj.get("strata_unread_tool_markup"):
+            raise ProtocolError("upstream emitted unparsed native tool markup")
         if isinstance(obj.get("usage"), dict) and all(
             type(obj["usage"].get(k)) is int and obj["usage"][k] >= 0
             for k in ("prompt_tokens", "completion_tokens")

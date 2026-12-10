@@ -97,6 +97,15 @@ class WikiTest(unittest.TestCase):
             self.get(script)
         self.assertEqual(self.store.read("a").revision, 0)
 
+    def test_native_markup_split_across_chunks_is_not_disclosed_or_committed(self):
+        script = Script([End("tool_calls", (call("create", title="A", body="B"),))],
+                        ["answer<tool_", "call><function=wiki__keep>", End("stop")])
+        job = run(self.store, "a", make_request(), script)
+        self.assertEqual(next(job), "answer")
+        with self.assertRaisesRegex(ProtocolError, "unparsed native"):
+            next(job)
+        self.assertEqual(self.store.read("a").revision, 0)
+
     def test_cancel_before_commit_rolls_back(self):
         script = Script([End("tool_calls", (call("create", title="A", body="B"),))], ["body", End("stop")])
         g = run(self.store, "a", make_request(), script)

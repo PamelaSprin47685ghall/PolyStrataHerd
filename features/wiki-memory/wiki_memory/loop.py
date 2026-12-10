@@ -59,6 +59,30 @@ class ProtocolError(RuntimeError):
     pass
 
 
+class VisibleText:
+    """Hold only a possible split Qwen tool/control marker; fail closed on raw markup."""
+
+    MARKERS = ("<tool_call", "</tool_call", "<tool_response", "</tool_response",
+               "<function=", "</function>", "<parameter=", "</parameter>",
+               "<think>", "</think>", "<|im_start|>", "<|im_end|>")
+
+    def __init__(self):
+        self.pending = ""
+
+    def feed(self, chunk):
+        text = self.pending + chunk
+        if any(marker in text for marker in self.MARKERS):
+            raise ProtocolError("unparsed native control markup in visible output")
+        keep = max((i for marker in self.MARKERS for i in range(1, len(marker))
+                    if text.endswith(marker[:i])), default=0)
+        self.pending = text[-keep:] if keep else ""
+        return text[:-keep] if keep else text
+
+    def finish(self):
+        text, self.pending = self.pending, ""
+        return text
+
+
 def strict_arguments(raw):
     def pairs(items):
         result = {}
@@ -243,6 +267,7 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8,
             # The upstream engine computes the exact token common prefix itself.
             payload["strata_prefix"] = {"messages": prefix_messages}
         text = []
+        projection = VisibleText()
         end = None
         for event in backend(payload):
             if end is not None:
@@ -250,10 +275,15 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8,
             if isinstance(event, End):
                 end = event
             else:
-                text.append(event)
-                yield event
+                visible = projection.feed(event)
+                if visible:
+                    text.append(visible)
+                    yield visible
         if end is None:
             raise ProtocolError("missing terminal backend event")
+        if visible := projection.finish():
+            text.append(visible)
+            yield visible
         if end.usage is None:
             usage_complete = False
             if budget is not None and end.reason == "tool_calls":

@@ -74,6 +74,10 @@ leaving thinking and text untouched. Empty text and an ordinary `stop` are
 valid when only maintenance occurred. The backend may not respect cancel
 until the stream closes; text already sent cannot be retracted. On a conflict or
 backend error an SSE response will not have a successful `[DONE]` marker.
+Malformed native tool/control markup reported as visible text fails closed
+rather than escaping to the public wire or committing an inconclusive request.
+Literal native control tags are therefore not part of this reference's public
+text surface.
 
 Use local trusted clients only. The reference does not offer quotas,
 backup/purge, or internet-facing auth hardening.
