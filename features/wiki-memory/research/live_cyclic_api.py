@@ -11,7 +11,6 @@ import time
 from urllib.request import Request, urlopen
 
 from wiki_memory.store import Store
-from exact_answer import matches
 
 
 def smoke(args):
@@ -80,7 +79,7 @@ def smoke(args):
         answer=send("Do not change the Wiki. Give only the current Project Alder label.","answer")
     out=answer["choices"][0]["message"]
     assert "tool_calls" not in out
-    assert matches(out["content"],"jade-aurora-27")
+    assert out["content"].strip()=="jade-aurora-27"
     assert Store(db).read("smoke")==snap
     print(json.dumps({"revision":snap.revision,"answer":out["content"]}),flush=True)
 
