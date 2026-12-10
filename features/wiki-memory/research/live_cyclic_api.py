@@ -41,7 +41,7 @@ def smoke(args):
         with (p/(name+".log")).open("wb") as stream:
             proc=subprocess.Popen(cmd,stdout=stream,stderr=subprocess.STDOUT)
             try:
-                until=time.monotonic()+15
+                until=time.monotonic()+300
                 while True:
                     try:
                         with urlopen(Request(base+"/models",headers=auth),timeout=1) as response:
