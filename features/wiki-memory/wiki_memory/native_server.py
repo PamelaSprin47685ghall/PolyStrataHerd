@@ -187,7 +187,7 @@ def main():
 
         physical=args.read_context or args.context
         lock=RLock()
-        native_id=key([identity,addressed_worker_manifest(sidecars),physical])
+        native_id=key(["causal-control-anchor-v1",identity,addressed_worker_manifest(sidecars),physical])
         def renderer_factory():
             return service(native.MockEngine(tok,[""],max_context=1<<20))
         api=AddressedAPI(db,args.objects,native_id,renderer_factory,

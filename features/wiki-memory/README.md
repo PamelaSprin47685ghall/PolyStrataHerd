@@ -140,7 +140,13 @@ The HTTP service binds loopback and authenticates before initializing a Wiki.
 The first request solves the actual native page ring and stores a manifest tied
 to the namespace, revision, model assets, numerical workers (including their
 local dependencies), and canonical token prefix. Later
-requests use the immutable physical rows through the private reader. The live
+requests use the immutable physical rows through the private reader. Immutable
+tool-protocol rows come from a short native causal prefill of the control
+prefix only; the editable Wiki pages and shared recurrent state come from the
+native cyclic solve. The cyclic solve sees the controls as conditioning.
+Both sets of rows keep their exact logical positions. A QSA pool that spans
+the control/page boundary is assembled from the corresponding raw rows, not
+from independently pooled fragments. The live
 request may use a much smaller resident window than the logical Wiki; token
 usage reflects the resident engine, not the number of logical rows queried.
 Changing request tool schemas and effort does not rewrite the persistent Wiki.
@@ -168,6 +174,23 @@ and a file-backed reader. It is not a GPU-resident index or an unlimited
 bootstrap implementation. Report any quality or device checks separately from
 the small deterministic unit tests; do not infer general model-quality parity
 or throughput from a synthetic witness.
+
+### Reproduce the sparse Wiki restart check
+
+With a matching addressed native binary, model, and tokenizer, run:
+
+```sh
+PYTHONPATH=features/wiki-memory:third_party/upstream/terminal \
+  python3 features/wiki-memory/research/live_cyclic_sparse_native.py \
+  --engine "$engine" --weights "$weights" --tokenizer "$tokenizer" \
+  --out "$private_new_dir" --read-context 256 --sparse
+```
+
+This seeds synthetic pages, builds a 2,345-token logical prefix with 30 cyclic
+GDN and 10 sparse QSA layers, and checks exact recall before and after the
+process restarts with a 256-token read window. No prebuilt replay is used.
+The manifest and SQLite revision must be unchanged by the restart read.
+Use `--mapped-experts` if needed for the test host.
 
 ## GDN equilibrium oracle
 

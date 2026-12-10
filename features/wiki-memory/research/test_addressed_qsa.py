@@ -48,3 +48,37 @@ class TestAddressedLayer(unittest.TestCase):
             self.assertEqual(direct[0],cached[0])
             self.assertEqual(direct[1][2],cached[1][2])
             np.testing.assert_array_equal(direct[1][0],cached[1][0])
+
+    def test_control_page_boundary_rebuilds_one_logical_pool_after_edit(self):
+        a,b,c="a"*64,"b"*64,"c"*64
+        rng=np.random.default_rng(42)
+        norm=np.array([.5,1.3,.7,1.9])
+        eps=1e-5
+        angle=612*np.array([1.,.1])
+        def physical(n):
+            codes=np.zeros((n,32),dtype="i1")
+            scale=np.ones((n,1),dtype="<f2")
+            raw=rng.normal(size=(n,4))
+            return PhysicalLayer(codes,scale,codes.copy(),scale.copy(),raw)
+
+        for count in range(612,616):
+            with self.subTest(control_rows=count):
+                control,body,donor=physical(count),physical(10),physical(5)
+                layout=Layout((Span(a,0,count,0),Span(b,0,10,count)))
+                before=control.raw_index.tobytes()
+                edits=(layout,layout.splice(count,count+4,(Span(c,0,5,900),)))
+                for edited,current in enumerate(edits):
+                    pages={a:control,b:body,**({c:donor} if edited else {})}
+                    model=AddressedLayer(current,pages,Q8Geometry(1,1,32,1,4,4,4,.1))
+                    wiki=(donor.raw_index,body.raw_index[4:]) if edited else (body.raw_index,)
+                    expected_rows=np.concatenate((control.raw_index,*wiki))
+                    pool=expected_rows[612:616].mean(axis=0)
+                    normalized=pool*norm/np.sqrt(np.mean(pool**2)+eps)
+                    x,y=normalized[:2],normalized[2:]
+                    expected=np.concatenate((x*np.cos(angle)-y*np.sin(angle),
+                                             x*np.sin(angle)+y*np.cos(angle)))
+                    shards=list(model.index(norm,eps=eps,visible=len(current),begin_block=153))
+                    self.assertEqual(shards[0].first_block,153)
+                    np.testing.assert_allclose(shards[0].pooled[0],expected,atol=1e-13)
+                self.assertEqual(tuple(edits[-1].between(0,count)),(Span(a,0,count,0),))
+                self.assertEqual(control.raw_index.tobytes(),before)

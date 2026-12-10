@@ -67,36 +67,65 @@ class CyclicBootstrap:
         except (OSError,ValueError,EngineDied,EngineStarting,EngineStuck) as exc:
             raise ProtocolError("could not initialize the native circular Wiki") from exc
 
-    def stage(self,depot,prefix,revision):
+    def _capture(self,depot,path,label,ids,first,*,cycle=None,save_state=False):
         import numpy as np
 
-        page_ids,lengths=page_geometry(prefix)
+        layers=tuple(range(3,40,4))
+        total=len(ids)
+        count=total-first
+        rows,state,tape=(path/(label+ext) for ext in (".rows",".state",".raw"))
+        env={k:v for k,v in os.environ.items() if not k.startswith(("HERD_","STRATA_"))}
+        env.update(HERD_WIKI_QSA_RAW_TAPE=str(tape),HERD_WIKI_EXPORT_FIRST=str(first),
+                   HERD_WIKI_EXPORT_COUNT=str(count),HERD_WIKI_EXPORT_PATH=str(rows))
+        if save_state:
+            env["HERD_WIKI_EXPORT_STATE"]=str(state)
+        if cycle is not None:
+            page_ids,lengths=cycle
+            (path/"pages").write_text(" ".join(map(str,lengths))+"\n")
+            (path/"page-ids").write_text("\n".join(page_ids)+"\n")
+            env.update(HERD_WIKI_CYCLIC_COMPLETE="1",HERD_WIKI_CYCLIC_WINDOW=str(total),
+                       HERD_WIKI_CYCLIC_GDN_DIR=str(path),
+                       HERD_WIKI_CYCLIC_GDN_WORKER=str(self.gdn_worker),
+                       HERD_WIKI_CYCLIC_QSA_WORKER=str(self.qsa_worker))
+        with self.engine_factory(env) as svc:
+            prefill_suffix(svc.engine,(),ids)
+            export_rows(svc.engine,count,rows)
+            if save_state:
+                export_state(svc.engine,total,state)
+        index=path/(label+".npy")
+        with tape.open("rb") as f:
+            raw,_,(width,ratio,_,_,_)=read_tape(f,count=total,layers=layers)
+        np.save(index,raw[:,first:],allow_pickle=False)
+        with rows.open("rb") as packed,index.open("rb") as projections:
+            ident,page=stage_page(depot,count,packed,projections)
+        recurrent=None
+        if save_state:
+            with state.open("rb") as rnn:
+                recurrent=depot.put(rnn)
+        return ident,page,recurrent,(ratio,len(layers),width)
+
+    def stage(self,depot,prefix,revision):
+        cycle=page_geometry(prefix)
         n=len(prefix.ids)
         if not 4<=n<=8192:
             raise ValueError("the full native circular initialization window is unavailable")
-        layers=tuple(range(3,40,4))
+        controls=prefix.controls
         with TemporaryDirectory(prefix="wiki-cyclic-bootstrap-",dir=self.scratch) as root:
             path=Path(root)
-            rows,state,tape=path/"cycle.rows",path/"cycle.state",path/"cycle.raw"
-            (path/"pages").write_text(" ".join(map(str,lengths))+"\n")
-            (path/"page-ids").write_text("\n".join(page_ids)+"\n")
-            env={k:v for k,v in os.environ.items() if not k.startswith(("HERD_","STRATA_"))}
-            env.update(HERD_WIKI_CYCLIC_COMPLETE="1",HERD_WIKI_CYCLIC_WINDOW=str(n),HERD_WIKI_CYCLIC_GDN_DIR=root,
-                       HERD_WIKI_CYCLIC_GDN_WORKER=str(self.gdn_worker),
-                       HERD_WIKI_CYCLIC_QSA_WORKER=str(self.qsa_worker),
-                       HERD_WIKI_QSA_RAW_TAPE=str(tape),HERD_WIKI_EXPORT_FIRST="0",
-                       HERD_WIKI_EXPORT_COUNT=str(n),HERD_WIKI_EXPORT_PATH=str(rows),
-                       HERD_WIKI_EXPORT_STATE=str(state))
-            with self.engine_factory(env) as svc:
-                prefill_suffix(svc.engine,(),prefix.ids)
-                export_rows(svc.engine,n,rows)
-                export_state(svc.engine,n,state)
-            index=path/"cycle.npy"
-            with tape.open("rb") as f:
-                raw,_,(width,ratio,_,_,_)=read_tape(f,count=n,layers=layers)
-            np.save(index,raw,allow_pickle=False)
-            with rows.open("rb") as packed,index.open("rb") as projections,state.open("rb") as rnn:
-                ident,page=stage_page(depot,n,packed,projections)
-                return stage_revision(depot,Layout((Span(ident,0,n,0),)),{ident:page},
-                                      depot.put(rnn),prefix,self.model,revision,ratio=ratio,
-                                      layers=len(layers),width=width)
+            ident,page,recurrent,geometry=self._capture(
+                depot,path,"controls",prefix.ids[:controls],0,save_state=not prefix.pages)
+            spans=[Span(ident,0,controls,0)]
+            pages={ident:page}
+            if prefix.pages:
+                # The tool protocol is an immutable causal anchor, not a Wiki
+                # fact. Keep its exact K/V and index rows; only retain cyclic
+                # representations of the pages and the shared recurrent state.
+                ident,page,recurrent,cyclic_geometry=self._capture(
+                    depot,path,"cycle",prefix.ids,controls,cycle=cycle,save_state=True)
+                if cyclic_geometry!=geometry:
+                    raise ValueError("native control and circular Wiki geometry differ")
+                spans.append(Span(ident,0,n-controls,controls))
+                pages[ident]=page
+            ratio,layers,width=geometry
+            return stage_revision(depot,Layout(tuple(spans)),pages,recurrent,
+                                  prefix,self.model,revision,ratio=ratio,layers=layers,width=width)
