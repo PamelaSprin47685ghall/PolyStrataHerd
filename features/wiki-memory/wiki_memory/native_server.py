@@ -122,12 +122,15 @@ def main():
         svc.set_family("qwen4")
         return svc
 
-    def engine_flags(*,read=None,cycle=False):
+    def engine_flags(*,read=None,cycle=None):
         result=list(flags)
         if read is not None:
             result[result.index("--max-context")+1]=str(read)
-        if cycle:
-            result[result.index("--prompt-batch")+1]=str(args.context)
+        if cycle is not None:
+            rows=int(cycle)
+            if not 4<=rows<args.context:
+                raise ValueError("the cyclic Wiki does not fit the configured initialization window")
+            result[result.index("--prompt-batch")+1]=str(rows)
         return result
 
     @contextmanager
@@ -137,7 +140,7 @@ def main():
         # exact settings chosen for this private native server.
         for k,v in env.items():
             child_env[k]=v
-        selected=engine_flags(read=read,cycle="HERD_WIKI_CYCLIC_COMPLETE" in child_env)
+        selected=engine_flags(read=read,cycle=child_env.get("HERD_WIKI_CYCLIC_WINDOW"))
         with closing(WikiEngine(str(exe), selected, env=child_env,
                                 log=str(args.engine_log) if args.engine_log else None)) as engine:
             if args.require_name_gate and engine.info.get("wiki_name_gate")!=1:

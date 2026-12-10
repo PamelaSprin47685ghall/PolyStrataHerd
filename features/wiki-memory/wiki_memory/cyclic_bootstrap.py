@@ -81,7 +81,7 @@ class CyclicBootstrap:
             (path/"pages").write_text(" ".join(map(str,lengths))+"\n")
             (path/"page-ids").write_text("\n".join(page_ids)+"\n")
             env={k:v for k,v in os.environ.items() if not k.startswith(("HERD_","STRATA_"))}
-            env.update(HERD_WIKI_CYCLIC_COMPLETE="1",HERD_WIKI_CYCLIC_GDN_DIR=root,
+            env.update(HERD_WIKI_CYCLIC_COMPLETE="1",HERD_WIKI_CYCLIC_WINDOW=str(n),HERD_WIKI_CYCLIC_GDN_DIR=root,
                        HERD_WIKI_CYCLIC_GDN_WORKER=str(self.gdn_worker),
                        HERD_WIKI_CYCLIC_QSA_WORKER=str(self.qsa_worker),
                        HERD_WIKI_QSA_RAW_TAPE=str(tape),HERD_WIKI_EXPORT_FIRST="0",
