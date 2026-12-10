@@ -144,6 +144,11 @@ requests use the immutable physical rows through the private reader. The live
 request may use a much smaller resident window than the logical Wiki; token
 usage reflects the resident engine, not the number of logical rows queried.
 Changing request tool schemas and effort does not rewrite the persistent Wiki.
+On hosts with tight pinned-memory capacity, use `--mapped-experts` to skip
+the upstream optional pinned host mirror. This retains the same weights and
+quantization, but may trade prefill throughput for lower pinned RAM. The chosen
+mode is part of the native image identity; use the same setting when reopening.
+
 
 Writes evolve recurrent state from the real maintenance receipts. They patch
 only the affected logical row map, keep the unaffected physical pages, and

@@ -77,6 +77,8 @@ def main():
     parser.add_argument("--context", type=int, default=8192)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--gpu-experts", type=int, default=None)
+    parser.add_argument("--mapped-experts", action="store_true",
+                        help="skip the optional pinned host copy of mapped expert weights")
     parser.add_argument("--vram-reserve", type=int, default=1536)
     parser.add_argument("--min-prefix", type=int, default=256)
     parser.add_argument("--archive-mib", type=int, default=4096, help="cap on published native archives")
@@ -118,6 +120,8 @@ def main():
            if not k.startswith(("HERD_", "STRATA_")) and k in {"PATH", "HOME", "LANG", "LD_LIBRARY_PATH",
                                                               "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"}}
     env["HERD_MODULES"] = "none"
+    if args.mapped_experts:
+        env["STRATA_POLY_MIRROR"] = "0"
     if args.gpu_experts is not None:
         env["STRATA_GPU_EXPERTS"] = str(args.gpu_experts)
     upstream = Path(native.__file__).resolve().parent

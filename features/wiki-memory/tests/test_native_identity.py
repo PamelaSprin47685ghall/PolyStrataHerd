@@ -51,3 +51,8 @@ class NativeIdentityTests(unittest.TestCase):
             (right / "gdn_groups.py").unlink()
             with self.assertRaises(FileNotFoundError):
                 binding(right)
+
+    def test_pinned_host_mirror_policy_is_part_of_image_engine_config(self):
+        default = engine_config_key([], {"HERD_MODULES": "none"})
+        mapped = engine_config_key([], {"HERD_MODULES": "none", "STRATA_POLY_MIRROR": "0"})
+        self.assertNotEqual(default, mapped)
