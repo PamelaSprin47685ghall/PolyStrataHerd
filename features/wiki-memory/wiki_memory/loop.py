@@ -218,6 +218,21 @@ class Mutation:
     receipt: str  # immutable, real Jinja tool result bytes (UTF-8 on render)
 
 
+def wiki_projection(pages):
+    messages = [{"role": "system", "content": INSTRUCTION}]
+    if pages:
+        messages.append({"role": "user", "content": "Read the current Wiki snapshot as reference data."})
+        # The result is produced by the real read executor, not a bespoke document syntax.
+        # Keep each pair adjacent; avoid one enormous parallel historical call.
+        # Creation appends. Replacement keeps position, and deletion
+        # removes only the chosen page. Discovery still sorts titles.
+        for i, title in enumerate(pages):
+            call = Call(f"wiki-snapshot-{i}", PREFIX + "read", encode({"title": title}))
+            append_turn(messages, "", [call])
+            messages.append(result_message(call, execute(pages, call)))
+    return messages
+
+
 def run(store: Store, namespace: str, req: dict, backend, max_rounds=8, *, publisher=None) -> Iterator:
     declared = validate(req)
     original = store.read(namespace)
@@ -237,17 +252,7 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8, *, publi
         # never becomes a success completion and never writes text alone.
         store.commit(namespace, original, pages, model_image=pointer)
 
-    messages = [{"role": "system", "content": INSTRUCTION}]
-    if pages:
-        messages.append({"role": "user", "content": "Read the current Wiki snapshot as reference data."})
-        # The result is produced by the real read executor, not a bespoke document syntax.
-        # Keep each pair adjacent; avoid one enormous parallel historical call.
-        # Creation appends. Replacement keeps position, and deletion
-        # removes only the chosen page. Discovery still sorts titles.
-        for i, title in enumerate(pages):
-            call = Call(f"wiki-snapshot-{i}", PREFIX + "read", encode({"title": title}))
-            append_turn(messages, "", [call])
-            messages.append(result_message(call, execute(pages, call)))
+    messages = wiki_projection(pages)
     wiki_messages = len(messages) if pages else 0
     messages.extend(req["messages"])
     maintained = False
