@@ -59,7 +59,7 @@ class Store:
         winning, revision-matched pointer visible; readers never observe new
         text with older model bytes. A text-only commit invalidates the image.
         """
-        changed = pages != original.pages
+        changed = tuple(pages.items()) != tuple(original.pages.items())
         if model_image is not None and (not isinstance(model_image, str)
                 or len(model_image) != 64 or any(c not in "0123456789abcdef" for c in model_image)):
             raise ValueError("model image must be a SHA-256 digest")

@@ -240,7 +240,7 @@ def run(store: Store, namespace: str, req: dict, backend, max_rounds=8, *, publi
     mutations = []
 
     def publish():
-        if publisher is None or pages == original.pages:
+        if publisher is None or tuple(pages.items()) == tuple(original.pages.items()):
             store.commit(namespace, original, pages)
             return
         from .model_image import key

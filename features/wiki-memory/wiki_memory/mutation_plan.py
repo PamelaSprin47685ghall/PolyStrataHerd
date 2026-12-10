@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 
 from .row_map import Layout
+from .loop import Call, MAINTENANCE, PREFIX, encode, execute, strict_arguments
 
 
 @dataclass(frozen=True)
@@ -66,3 +67,32 @@ def plan(old,new,title,*,op,repair_tokens=0):
         raise ValueError("a local Wiki operation changed token rows outside its page")
     repair=min(repair_tokens,len(prev)-end_old,len(post)-end_new)
     return Edit(first,end_old,end_new,end_old+repair,end_new+repair,len(prev),len(post))
+
+
+@dataclass(frozen=True)
+class VerifiedMutation:
+    operation: str
+    title: str
+    call: Call
+    receipt: str
+    before: tuple[tuple[str,str],...]
+    after: tuple[tuple[str,str],...]
+
+
+def verify_receipts(original, expected, receipts):
+    """Compile the real maintenance receipts, rejecting partial or fabricated histories."""
+    pages=dict(original)
+    steps=[]
+    for item in receipts:
+        call=item.call
+        if call.name not in MAINTENANCE or call.name==PREFIX+"keep":
+            raise ValueError("not a native Wiki mutation")
+        before=tuple(pages.items())
+        result=execute(pages,call)
+        if not result["ok"] or encode(result)!=item.receipt:
+            raise ValueError("native Wiki receipt differs from the authoritative mutation")
+        steps.append(VerifiedMutation(call.name.removeprefix(PREFIX),
+                     strict_arguments(call.arguments)["title"],call,item.receipt,before,tuple(pages.items())))
+    if tuple(pages.items())!=tuple(expected.items()):
+        raise ValueError("native Wiki mutations do not describe the requested revision")
+    return tuple(steps)

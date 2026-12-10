@@ -5,7 +5,6 @@ from contextlib import contextmanager, closing
 from pathlib import Path
 import tempfile
 import os
-import queue
 import subprocess
 from threading import Event,RLock
 import time
@@ -13,28 +12,8 @@ import time
 from .backend import parse_frames
 from .canonical_projection import plan_request_prefix
 from .loop import ProtocolError, encode
-from .model_image import Images, canonical
-
-
-def import_image(engine,ids):
-    """Use the owned single-slot process's existing ordered control channel."""
-    if not ids or any(type(i) is not int or i<0 for i in ids):
-        raise ProtocolError("invalid native image prefix")
-    with engine._exclusive_control():
-        try:
-            with engine.wlock:
-                engine.proc.stdin.write("WIKI_IMPORT_IMAGE " + ",".join(map(str,ids)) + "\n")
-                engine.proc.stdin.flush()
-            line=engine.lines.get(timeout=60)
-        except (OSError,queue.Empty) as exc:
-            engine.end_for_restart()
-            raise ProtocolError("native image import did not respond") from exc
-    p=line.split() if isinstance(line,str) else []
-    if len(p)!=3 or p[:2]!=["WIKI_IMAGE_IMPORTED",str(len(ids))] or not p[2].isdigit():
-        engine.end_for_restart()
-        raise ProtocolError("native engine rejected the Wiki image")
-    return int(p[2])
-
+from .model_image import Images, canonical, key
+from .native_image_transport import import_image
 
 @contextmanager
 def private_reader(program,directory,env):
@@ -55,6 +34,31 @@ def private_reader(program,directory,env):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+
+
+@contextmanager
+def addressed_reader(program,directory,depot,image,*,extra_env=None):
+    """Expose one immutable image to an owned engine, without copying rows."""
+    def object_path(blob):
+        # Images.load validated each object's hash and private ownership.
+        # Only exact content-addressed paths are handed to the native reader.
+        return str(depot.root/key(blob))
+    pages={page_id:{"native_rows":object_path(page.kv),"qsa_raw":object_path(page.index)}
+           for page_id,page in image.pages.items()}
+    (directory/"addressed.json").write_bytes(canonical({
+        "prefix_tokens":len(image.layout),"pages":pages,"layout":image.layout.manifest(),
+        "edited":[0,0],"retained":[0,0]}))
+    env={k:v for k,v in os.environ.items() if not k.startswith(("HERD_","STRATA_"))}
+    if extra_env:
+        env.update(extra_env)
+    env.update(HERD_WIKI_ADDRESSED_DIR=str(directory),HERD_WIKI_IMPORT_ROWS="not-staged",
+               HERD_WIKI_IMPORT_STATE=object_path(image.recurrent))
+    env.pop("HERD_WIKI_IMPORT_TAIL",None)
+    if image.raw_tail is not None:
+        env["HERD_WIKI_IMPORT_TAIL"]=object_path(image.raw_tail)
+    with private_reader(program,directory,env) as socket:
+        env["HERD_WIKI_ADDRESSED_SOCKET"]=str(socket)
+        yield env
 
 
 class AddressedAPI:
@@ -96,22 +100,7 @@ class AddressedAPI:
                     raise ValueError("the addressed Wiki image has incorrect row count")
                 with tempfile.TemporaryDirectory(prefix="wiki-api-",dir=self.scratch) as tmp:
                     tmp=Path(tmp)
-                    def link(blob,_name):
-                        with depot.open(blob):
-                            return str(depot.root/blob)
-                    pages={page_id:{"native_rows":link(v.kv,page_id+".rows"),
-                                    "qsa_raw":link(v.index,page_id+".raw.npy")}
-                           for page_id,v in image.pages.items()}
-                    (tmp/"addressed.json").write_bytes(canonical({
-                        "prefix_tokens":len(prefix.ids),"pages":pages,"layout":image.layout.manifest(),
-                        "edited":[0,0],"retained":[0,0]}))
-                    env={k:v for k,v in os.environ.items() if not k.startswith(("HERD_","STRATA_"))}
-                    env.update(HERD_WIKI_ADDRESSED_DIR=str(tmp),HERD_WIKI_IMPORT_ROWS="not-staged",
-                               HERD_WIKI_IMPORT_STATE=link(image.recurrent,"state"))
-                    if image.raw_tail is not None:
-                        env["HERD_WIKI_IMPORT_TAIL"]=link(image.raw_tail,"tail")
-                    with private_reader(self.reader,tmp,env) as socket:
-                        env["HERD_WIKI_ADDRESSED_SOCKET"]=str(socket)
+                    with addressed_reader(self.reader,tmp,depot,image) as env:
                         with self.engine_factory(env) as svc:
                             cancel=Event()
                             m,t,kw=openai_to_messages(req)
