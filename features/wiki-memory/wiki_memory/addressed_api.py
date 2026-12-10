@@ -105,7 +105,7 @@ class AddressedAPI:
             req["_herd_wiki_name_gate"]=True
         with self.lock:
             snapshot=self.db.read(namespace)
-            if snapshot.revision!=revision or snapshot.model_image is None or not wiki_messages:
+            if snapshot.revision!=revision or snapshot.model_image is None:
                 raise ProtocolError("requested addressed Wiki revision does not exist")
             renderer=self.renderer_factory()
             try:

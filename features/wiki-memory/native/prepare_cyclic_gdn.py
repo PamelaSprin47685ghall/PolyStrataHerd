@@ -144,10 +144,43 @@ PLE_SEED = r"""        if (pos_ == 0 && std::getenv("HERD_WIKI_CYCLIC_GDN_DIR"))
 """ + PLE_CONV
 
 
+COMPLETE_ANCHOR = "        // The last token goes in alone,"
+COMPLETE = r"""        if (std::getenv("HERD_WIKI_CYCLIC_COMPLETE")) {
+            if (!prefill_only || r.resume != 0 || !pictures.at.empty() || between || !co_read.empty() ||
+                n < 4 || n > 8192 || n > engine.max_read() ||
+                !std::getenv("HERD_WIKI_CYCLIC_GDN_DIR") || !std::getenv("HERD_WIKI_CYCLIC_QSA_WORKER"))
+                throw std::runtime_error("cyclic Wiki bootstrap requires a complete fresh native window");
+            // Initialization produces no logits. The ordinary split before
+            // the final token would leave the last row outside the ring.
+            const std::function<bool(int, int)> turn = [&](int done, int of) {
+                if (stop.load()) return false;
+                on_progress(n * done / of, n, ms_since(t0), false);
+                return true;
+            };
+            if (!engine.read(ids.data(), (int) n, nullptr, 0, &turn)) {
+                engine.end_read();
+                kept.drop();
+                r.finish = "cancel";
+                return r;
+            }
+            engine.end_read();
+            kept.read(ids.data(), n);
+            kept.prompt_was(n);
+            on_progress(n, n, ms_since(t0), false);
+            r.read = n;
+            r.prompt_ms = ms_since(t0);
+            r.finish = "stop";
+            return r;
+        }
+
+""" + COMPLETE_ANCHOR
+
+
 def prepare_cyclic_driver(raw):
     text = prepare_unaligned_driver(raw)
     old = 'if (std::getenv("HERD_WIKI_SPLICE_ROWS") || std::getenv("HERD_WIKI_APPLY_CHANGED_ROWS"))'
-    return replace(text, old, old.replace("if (", 'if (std::getenv("HERD_WIKI_CYCLIC_GDN_DIR") || ', 1))
+    text = replace(text, old, old.replace("if (", 'if (std::getenv("HERD_WIKI_CYCLIC_GDN_DIR") || ', 1))
+    return replace(text, COMPLETE_ANCHOR, COMPLETE)
 
 
 # This phase replaces only the attention readout during cyclic initialization.
