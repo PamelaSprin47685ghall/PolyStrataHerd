@@ -1,6 +1,7 @@
 import unittest
 import numpy as np
 from circular_qsa import partition,prefill
+from qsa_edit import rotate as native_rotate
 
 
 class TestCircularQSA(unittest.TestCase):
@@ -28,3 +29,21 @@ class TestCircularQSA(unittest.TestCase):
         b=prefill(rotate(q),rotate(k),rotate(v),page_lengths=(9,7,11),index_query=rotate(iq),
                   index_key=rotate(ik),block_ids=("c","d","e","a","b"),**args)
         np.testing.assert_allclose(rotate(a),b,atol=3e-15)
+
+
+    def test_grouped_path_matches_expanded_reference(self):
+        r=np.random.default_rng(16)
+        n,h,heads,d=73,12,3,16
+        q,k,v=r.normal(size=(n,h,d)),r.normal(size=(n,heads,d)),r.normal(size=(n,heads,d))
+        actual=prefill(q,k,v,page_lengths=(29,44),rotary=8,theta=.4,scale=.35)
+        reference=np.empty_like(q)
+        gqa=np.arange(h)//(h//heads)
+        order=np.arange(n)
+        for t in range(n):
+            pos=(t-order)%n
+            keys=k[pos][:,gqa,:].reshape(n*h,d)
+            rotated=native_rotate(keys,np.repeat(-order,h),n_rot=8,theta_scale=.4).reshape(n,h,d)
+            logits=np.einsum("rhd,hd->rh",rotated,q[t])*.35
+            weights=np.exp(logits-logits.max(axis=0))
+            reference[t]=np.einsum("rh,rhd->hd",weights,v[pos][:,gqa,:])/weights.sum(axis=0)[:,None]
+        np.testing.assert_array_equal(actual,reference)

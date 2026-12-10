@@ -3,7 +3,6 @@ from dataclasses import dataclass
 import heapq
 import numpy as np
 
-from qsa_edit import rotate
 
 
 @dataclass(frozen=True)
@@ -61,12 +60,29 @@ def prefill(q,k,v,*, page_lengths, rotary,theta,scale,ratio=4,top_blocks=512,
         pool=pool*w/np.sqrt(np.mean(pool**2,axis=-1,keepdims=True)+eps)
     n,h,d=q.shape
     out=np.empty_like(q)
-    gqa=np.arange(h)//(h//k.shape[1])
+    groups=h//k.shape[1]
+    if (type(rotary) is not int or rotary%2 or not 0<=rotary<=d or
+            not np.isfinite(theta) or not 0<theta<=1 or (sparse and rotary>pool.shape[-1])):
+        raise ValueError("invalid circular RoPE axes")
+    half=rotary//2
+    angles=-np.arange(n,dtype=np.int64)[:,None]*theta**np.arange(half)
+    cosine,sine=np.cos(angles),np.sin(angles)
+
+    def phasor(raw,age):
+        # Rotate each key head once, not once for every query head in its
+        # group. The phase table is shared by every row and all index heads.
+        shape=(len(age),)+(1,)*(raw.ndim-2)+(half,)
+        c,s=cosine[age].reshape(shape),sine[age].reshape(shape)
+        moved=raw.copy()
+        moved[...,:half]=raw[...,:half]*c-raw[...,half:rotary]*s
+        moved[...,half:rotary]=raw[...,:half]*s+raw[...,half:rotary]*c
+        return moved
+
+    all_positions=np.arange(n,dtype=np.int64)
     for pos in range(n):
-        positions=np.arange(n,dtype=np.int64)
+        positions=all_positions
         if sparse:
-            relative=-((pos-first)%n)
-            index=rotate(pool,relative,n_rot=rotary,theta_scale=theta)
+            index=phasor(pool,(pos-first)%n)
             scores=np.maximum(index @ iq[pos].T,0).sum(axis=-1)/np.sqrt(index.shape[-1])
             winners=heapq.nsmallest(top_blocks,range(len(scores)),key=lambda i:(-scores[i],block_ids[i]))
             positions=np.asarray(sorted(row for i in winners for row in blocks[i])+
@@ -77,10 +93,9 @@ def prefill(q,k,v,*, page_lengths, rotary,theta,scale,ratio=4,top_blocks=512,
         age=(pos-positions)%n
         order=np.argsort(age)
         positions=positions[order]
-        key=k[positions][:,gqa,:]
-        distance=np.repeat(-age[order],h)
-        key=rotate(key.reshape(-1,d),distance,n_rot=rotary,theta_scale=theta).reshape(-1,h,d)
-        score=np.einsum("rhd,hd->rh",key,q[pos])*scale
+        key=phasor(k[positions],age[order])
+        query=q[pos].reshape(k.shape[1],groups,d)
+        score=np.einsum("rkd,kgd->rkg",key,query)*scale
         weight=np.exp(score-score.max(axis=0))
-        out[pos]=np.einsum("rh,rhd->hd",weight,v[positions][:,gqa,:])/weight.sum(axis=0)[:,None]
+        out[pos]=(np.einsum("rkg,rkd->kgd",weight,v[positions])/weight.sum(axis=0)[...,None]).reshape(h,d)
     return out
