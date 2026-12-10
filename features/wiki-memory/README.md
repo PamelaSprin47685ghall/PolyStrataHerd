@@ -300,3 +300,22 @@ Both restore arms reported 2,051 reused and one read. This deliberately
 does not replace the rest of the causal state, test changed-Wiki recall,
 or persist the mixed snapshot. A normal name-gate driver does not
 compile any of these write controls.
+
+### Exact rollback across Wiki revisions
+
+The optional `--page-anchors` switch saves a second, immutable native
+prefix ending before the last page when there are at least two pages.
+A new Wiki revision may restore this prefix only if it recomputes the
+same exact token digest under the same tenant and engine identity.
+The rest of the new Wiki is evaluated normally; older full-revision
+archives are not selected. If an earlier page or template option changes
+the anchor tokens, the path does not match and the gateway rebuilds.
+A miss can incur an extra archive write; this is not a blanket speedup
+for small Wikis.
+
+In two real HTTP processes, the second answered with the new label,
+not the old one; its new 752-token Wiki projection restored 681 matching
+tokens and read 71. It then read the current request tail in the normal
+way. A separate exact-serving control also passed replacement, retained
+facts, key isolation, deletion and absent lookup. These are exact suffix
+replays, not the experimental skip-suffix candidate.
