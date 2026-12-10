@@ -51,20 +51,38 @@ def plan(old,new,title,*,op,repair_tokens=0):
             raise ValueError("invalid Wiki replace layout")
     else:
         raise ValueError("unknown mutable Wiki operation")
-    first=0
-    while first<min(len(prev),len(post)) and prev[first]==post[first]:
-        first+=1
-    end_old,end_new=len(prev),len(post)
-    while end_old>first and end_new>first and prev[end_old-1]==post[end_new-1]:
-        end_old-=1
-        end_new-=1
-    if first==end_old==end_new:
-        raise ValueError("no changed native Wiki tokens")
-    old_span=before.get(title,(first,first))
-    new_span=after.get(title,(first,first))
-    if (first < min(old_span[0],new_span[0])-1 or end_old>old_span[1]+1
-            or end_new>new_span[1]+1):
-        raise ValueError("a local Wiki operation changed token rows outside its page")
+    if op=="delete":
+        # Identical role/tool headers can let an unrestricted LCP legally
+        # describe the same token string by deleting the next page's header.
+        # The physical rows are contextual, so that is not the same edit.
+        first,end_old=before[title]
+        if not after:
+            first=min(first,new.controls)
+        end_new=first
+        exact=prev[:first]==post[:first] and prev[end_old:]==post[end_new:]
+    elif op=="create":
+        first,end_new=after[title]
+        if not before:
+            first=min(first,old.controls)
+        end_old=first
+        exact=prev[:first]==post[:first] and prev[end_old:]==post[end_new:]
+    else:
+        exact=False
+    if not exact:
+        first=0
+        while first<min(len(prev),len(post)) and prev[first]==post[first]:
+            first+=1
+        end_old,end_new=len(prev),len(post)
+        while end_old>first and end_new>first and prev[end_old-1]==post[end_new-1]:
+            end_old-=1
+            end_new-=1
+        if first==end_old==end_new:
+            raise ValueError("no changed native Wiki tokens")
+        old_span=before.get(title,(first,first))
+        new_span=after.get(title,(first,first))
+        if (first < min(old_span[0],new_span[0])-1 or end_old>old_span[1]+1
+                or end_new>new_span[1]+1):
+            raise ValueError("a local Wiki operation changed token rows outside its page")
     repair=min(repair_tokens,len(prev)-end_old,len(post)-end_new)
     return Edit(first,end_old,end_new,end_old+repair,end_new+repair,len(prev),len(post))
 
