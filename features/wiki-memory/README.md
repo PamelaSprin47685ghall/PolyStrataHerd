@@ -378,3 +378,10 @@ required an 864-row clean Wiki encode, so neither counts as localized
 insertion. This does not isolate a single faulty component. Production
 creation appends and uses exact earlier-page reuse; arbitrary middle
 mutations continue to use exact replay.
+
+The three-process lifecycle smoke passed on real Qwen4. After the model
+created a new page, the next process reused 684 of 755 Wiki tokens and
+computed the 71-token append. After the model deleted that last page, a
+third process restored the same 684-token Wiki; its first request read
+only the 30-token query tail. The deleted page answered UNKNOWN and the
+unrelated page still recalled its exact label.
