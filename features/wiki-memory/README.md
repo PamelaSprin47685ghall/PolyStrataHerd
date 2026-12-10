@@ -443,3 +443,11 @@ whole-model rotation gate was **red**: layers through 6 were close, a
 projection difference appeared at layer 7, and 24 later GDN states exceeded
 the combined absolute/relative tolerance. These are execution and diagnostic
 results, not a fully verified equilibrium or a serving claim.
+
+The follow-up kept the solver's matrix composition order identical for
+cyclically equal layer inputs. It reran the same two rotated real-model arms
+without canonicalizing their incoming token order. All 30 stored recurrent
+states are now **bitwise equal**, and both arms executed all ten circular
+attention readouts. This addresses the observed round-off amplification on the
+short fixture; it is not evidence that sparse serving or durable publication
+has passed.
