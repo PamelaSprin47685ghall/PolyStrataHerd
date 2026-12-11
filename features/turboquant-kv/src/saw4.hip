@@ -490,12 +490,14 @@ __global__ void encode_kv_rows(const float* k, const float* v, const RowCaches* 
                     blockIdx.y, blockIdx.x, at);
 }
 
+#if !defined(__MUSA_BUILD__)
 __global__ void encode_kv_rows_host(const float* k, const float* v, RowCaches kc, RowCaches vc,
                                     int width, const long long* at) {
     const bool value = blockIdx.z != 0;
     encode_row_half(value ? v : k, value ? vc : kc, width, width / kSawGroupDim,
                     blockIdx.y, blockIdx.x, at);
 }
+#endif
 
 #if defined(__MUSA_BUILD__)
 // Zero-local-memory scalar specializations for MUSA 4.3 Graph capture:
@@ -787,33 +789,40 @@ void store_kv_rows(const float* k, const float* v, const RowCaches& kc, const Ro
     }
     if (!rows) return;
 #if defined(__MUSA_BUILD__)
-    if (rows == 1) {
-        hipLaunchKernelGGL(encode_kv_rows_musa1, dim3(width / kSawGroupDim, 1, 2), dim3(kSawGroupDim),
-                           0, reinterpret_cast<hipStream_t>(stream), k, v,
-                           static_cast<uint8_t*>(kc.codes[0]), kc.scales[0],
-                           static_cast<uint8_t*>(vc.codes[0]), vc.scales[0],
-                           width, at);
+    // Wave M8-D (Bug A1): Always chunk arbitrary rows in 1..RowCaches::kMax into <=4-row
+    // scalar-pointer launches on MUSA so we NEVER fall into by-value RowCaches[32]
+    // encode_kv_rows_host (which spills 1,024 B/thread LMEM and explodes graph VRAM by ~1.28 GiB).
+    const unsigned groups = static_cast<unsigned>(width / kSawGroupDim);
+    for (int base = 0; base < rows; base += 4) {
+        const int chunk = (rows - base) >= 4 ? 4 : (rows - base);
+        if (chunk == 1) {
+            hipLaunchKernelGGL(encode_kv_rows_musa1, dim3(groups, 1, 2), dim3(kSawGroupDim),
+                               0, reinterpret_cast<hipStream_t>(stream),
+                               k + size_t(base) * size_t(width), v + size_t(base) * size_t(width),
+                               static_cast<uint8_t*>(kc.codes[base]), kc.scales[base],
+                               static_cast<uint8_t*>(vc.codes[base]), vc.scales[base],
+                               width, at + 2 * base);
+        } else {
+            const int r1 = base + (chunk > 1 ? 1 : 0);
+            const int r2 = base + (chunk > 2 ? 2 : 0);
+            const int r3 = base + (chunk > 3 ? 3 : 0);
+            hipLaunchKernelGGL(encode_kv_rows_musa4, dim3(groups, static_cast<unsigned>(chunk), 2), dim3(kSawGroupDim),
+                               0, reinterpret_cast<hipStream_t>(stream),
+                               k + size_t(base) * size_t(width), v + size_t(base) * size_t(width),
+                               static_cast<uint8_t*>(kc.codes[base]), kc.scales[base], static_cast<uint8_t*>(vc.codes[base]), vc.scales[base],
+                               static_cast<uint8_t*>(kc.codes[r1]), kc.scales[r1], static_cast<uint8_t*>(vc.codes[r1]), vc.scales[r1],
+                               static_cast<uint8_t*>(kc.codes[r2]), kc.scales[r2], static_cast<uint8_t*>(vc.codes[r2]), vc.scales[r2],
+                               static_cast<uint8_t*>(kc.codes[r3]), kc.scales[r3], static_cast<uint8_t*>(vc.codes[r3]), vc.scales[r3],
+                               width, at + 2 * base);
+        }
         check_launch();
-        return;
     }
-    if (rows <= 4) {
-        const int r1 = rows > 1 ? 1 : 0;
-        const int r2 = rows > 2 ? 2 : 0;
-        const int r3 = rows > 3 ? 3 : 0;
-        hipLaunchKernelGGL(encode_kv_rows_musa4, dim3(width / kSawGroupDim, rows, 2), dim3(kSawGroupDim),
-                           0, reinterpret_cast<hipStream_t>(stream), k, v,
-                           static_cast<uint8_t*>(kc.codes[0]), kc.scales[0], static_cast<uint8_t*>(vc.codes[0]), vc.scales[0],
-                           static_cast<uint8_t*>(kc.codes[r1]), kc.scales[r1], static_cast<uint8_t*>(vc.codes[r1]), vc.scales[r1],
-                           static_cast<uint8_t*>(kc.codes[r2]), kc.scales[r2], static_cast<uint8_t*>(vc.codes[r2]), vc.scales[r2],
-                           static_cast<uint8_t*>(kc.codes[r3]), kc.scales[r3], static_cast<uint8_t*>(vc.codes[r3]), vc.scales[r3],
-                           width, at);
-        check_launch();
-        return;
-    }
-#endif
+    return;
+#else
     hipLaunchKernelGGL(encode_kv_rows_host, dim3(width / kSawGroupDim, rows, 2), dim3(kSawGroupDim),
                        0, reinterpret_cast<hipStream_t>(stream), k, v, kc, vc, width, at);
     check_launch();
+#endif
 }
 
 void store_kv_rows_device(const float* k, const float* v, const RowCaches* kc, const RowCaches* vc,
@@ -979,8 +988,25 @@ __device__ __forceinline__ void saw4_encode_hot_row_256(
                       s_wpk, s_wss, s_werr, cand_bits, s_scale_bits, s_q);
 }
 
+// Wave M10-A1: Lift all 5-in-1 QSA prep shared scratch into ONE caller-owned struct so
+// q4_prep_5in1_window_musa_kernel's 3 template instantiations (<false,1>, <USE_HOT,2>, <false,3>)
+// share a single 1,532 B static allocation (~2,064 B ELF <= 3,072 B mp_21 4-Cluster cliff)
+// instead of tripling sv+sw_r to 4,176 B!
+struct Q4Prep5in1Smem {
+    float sv[2][kSawGroupDim];                  // 1,024 B
+    float sw_r[8];                              //    32 B
+    int s_bad[2];                               //     8 B
+    float s_wpk[2][4];                          //    32 B
+    float s_wss[2][4];                          //    32 B
+    float s_werr[2][kNumCandidates][4];         //   128 B
+    uint16_t cand_bits[2][kNumCandidates];      //    16 B
+    uint16_t s_scale_bits[2];                   //     4 B
+    uint8_t s_q[2][kSawGroupDim];               //   256 B
+};
+
 template <bool USE_HOT = false, int MODE = 0>
 __device__ __forceinline__ void q4_prep_5in1_body(
+    Q4Prep5in1Smem& sm,
     const float* __restrict__ qg_row,
     const float* __restrict__ kraw_row,
     const float* __restrict__ vraw_row,
@@ -1008,9 +1034,6 @@ __device__ __forceinline__ void q4_prep_5in1_body(
     const int sub = tid >> 7;
     const int lane = tid & 127;
 
-    __shared__ float sv[2][kSawGroupDim];
-    __shared__ float sw_r[8];
-
     if constexpr (MODE == 0 || MODE == 1) {
     if (blk < 16) {
         const float* xr = qg_row + size_t(blk) * 512u;
@@ -1018,10 +1041,10 @@ __device__ __forceinline__ void q4_prep_5in1_body(
         float ss = xval * xval;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-        if ((tid & 31) == 0) sw_r[tid >> 5] = ss;
+        if ((tid & 31) == 0) sm.sw_r[tid >> 5] = ss;
         __syncthreads();
-        ss = ((sw_r[0] + sw_r[1]) + (sw_r[2] + sw_r[3])) +
-             ((sw_r[4] + sw_r[5]) + (sw_r[6] + sw_r[7]));
+        ss = ((sm.sw_r[0] + sm.sw_r[1]) + (sm.sw_r[2] + sm.sw_r[3])) +
+             ((sm.sw_r[4] + sm.sw_r[5]) + (sm.sw_r[6] + sm.sw_r[7]));
         const float scale = 1.0f / sqrtf(ss * (1.0f / 256.0f) + eps);
         const int half = n_rot >> 1;
         float val;
@@ -1043,17 +1066,17 @@ __device__ __forceinline__ void q4_prep_5in1_body(
             const float peer = __shfl_xor_sync(0xffffffffu, x, h);
             x = (lane & h) ? (peer - x) : (x + peer);
         }
-        sv[sub][lane] = x;
+        sm.sv[sub][lane] = x;
         __syncthreads();
         {
-            const float peer = sv[sub][lane ^ 32];
+            const float peer = sm.sv[sub][lane ^ 32];
             x = (lane & 32) ? (peer - x) : (x + peer);
         }
         __syncthreads();
-        sv[sub][lane] = x;
+        sm.sv[sub][lane] = x;
         __syncthreads();
         {
-            const float peer = sv[sub][lane ^ 64];
+            const float peer = sm.sv[sub][lane ^ 64];
             x = (lane & 64) ? (peer - x) : (x + peer);
         }
         q_out_row[size_t(blk) * 256u + size_t(tid)] = x * (kInvSqrt128 * static_cast<float>(kSign2[lane]));
@@ -1073,10 +1096,10 @@ __device__ __forceinline__ void q4_prep_5in1_body(
             float ss = xval * xval;
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-            if ((tid & 31) == 0) sw_r[tid >> 5] = ss;
+            if ((tid & 31) == 0) sm.sw_r[tid >> 5] = ss;
             __syncthreads();
-            ss = ((sw_r[0] + sw_r[1]) + (sw_r[2] + sw_r[3])) +
-                 ((sw_r[4] + sw_r[5]) + (sw_r[6] + sw_r[7]));
+            ss = ((sm.sw_r[0] + sm.sw_r[1]) + (sm.sw_r[2] + sm.sw_r[3])) +
+                 ((sm.sw_r[4] + sm.sw_r[5]) + (sm.sw_r[6] + sm.sw_r[7]));
             const float scale = 1.0f / sqrtf(ss * (1.0f / 256.0f) + eps);
             const int half = n_rot >> 1;
             if (tid >= n_rot) {
@@ -1094,38 +1117,30 @@ __device__ __forceinline__ void q4_prep_5in1_body(
             raw = vraw_row[size_t(kvh) * 256u + size_t(tid)];
         }
 
-        __shared__ int s_bad[2];
-        __shared__ float s_wpk[2][4];
-        __shared__ float s_wss[2][4];
-        __shared__ float s_werr[2][kNumCandidates][4];
-        __shared__ uint16_t cand_bits[2][kNumCandidates];
-        __shared__ uint16_t s_scale_bits[2];
-        __shared__ uint8_t s_q[2][kSawGroupDim];
-
-        if (tid < 2) s_bad[tid] = 0;
+        if (tid < 2) sm.s_bad[tid] = 0;
         __syncthreads();
-        if (!isfinite(raw)) atomicOr(&s_bad[sub], 1);
+        if (!isfinite(raw)) atomicOr(&sm.s_bad[sub], 1);
         float x = isfinite(raw) ? (raw * static_cast<float>(kSign1[lane])) : 0.0f;
 #pragma unroll
         for (int h = 1; h <= 16; h <<= 1) {
             const float peer = __shfl_xor_sync(0xffffffffu, x, h);
             x = (lane & h) ? (peer - x) : (x + peer);
         }
-        sv[sub][lane] = x;
+        sm.sv[sub][lane] = x;
         __syncthreads();
         {
-            const float peer = sv[sub][lane ^ 32];
+            const float peer = sm.sv[sub][lane ^ 32];
             x = (lane & 32) ? (peer - x) : (x + peer);
         }
         __syncthreads();
-        sv[sub][lane] = x;
+        sm.sv[sub][lane] = x;
         __syncthreads();
         {
-            const float peer = sv[sub][lane ^ 64];
+            const float peer = sm.sv[sub][lane ^ 64];
             x = (lane & 64) ? (peer - x) : (x + peer);
         }
         float y = x * (kInvSqrt128 * static_cast<float>(kSign2[lane]));
-        if (!isfinite(y)) atomicOr(&s_bad[sub], 1);
+        if (!isfinite(y)) atomicOr(&sm.s_bad[sub], 1);
         __syncthreads();
 
         uint8_t* dst_codes_base = is_v ? v_codes_base : k_codes_base;
@@ -1139,7 +1154,8 @@ __device__ __forceinline__ void q4_prep_5in1_body(
         if (hot_k && hot_v) {
             uint16_t* hot_plane = is_v ? hot_v : hot_k;
             const size_t slot = size_t(target_pos & 127);
-            uint16_t hbits = (s_bad[sub] != 0)
+            const int cur_bad = sm.s_bad[sub];
+            uint16_t hbits = (cur_bad != 0)
                 ? uint16_t(0x7c00u)
                 : static_cast<uint16_t>(__half_as_ushort(__float2half_rn(y)));
             hot_plane[(slot * 2u + size_t(kvh)) * 256u + size_t(tid)] = hbits;
@@ -1147,20 +1163,36 @@ __device__ __forceinline__ void q4_prep_5in1_body(
             if ((target_pos & 63) == 63) {
                 static_assert(kHotTailBlock == 64 && kHotTailSlots == 128);
                 const long long blk_start = target_pos - 63;
-                for (int i = 0; i < 64; ++i) {
+#pragma unroll 1
+                for (int i = 0; i < 63; ++i) {
                     saw4_encode_hot_row_256(hot_plane, dst_codes_base, dst_scales_base,
                                             /*kv_heads=*/2, kvh, blk_start + i,
                                             tid, sub, lane,
-                                            s_bad, s_wpk, s_wss, s_werr, cand_bits, s_scale_bits, s_q);
+                                            sm.s_bad, sm.s_wpk, sm.s_wss, sm.s_werr,
+                                            sm.cand_bits, sm.s_scale_bits, sm.s_q);
                     __syncthreads();
                 }
+                // Wave M10-M2 + M10-N1: Archive the 64th (current) row directly from register hbits & cur_bad
+                // (avoids const __restrict__ read-back aliasing on hot_plane[slot], avoids sm.s_bad
+                // clobber from i=0..62, and folds FP16 overflow |y| > 65504.0f -> +-Inf into sm.s_bad[sub]
+                // across lanes to stay 0-ULP identical to saw4_encode_hot_row_256).
+                if (lane == 0) sm.s_bad[sub] = cur_bad;
+                __syncthreads();
+                const float y63 = (cur_bad != 0) ? 0.0f : __half2float(__ushort_as_half(hbits));
+                if (!isfinite(y63)) atomicOr(&sm.s_bad[sub], 1);
+                __syncthreads();
+                saw4_encode_y_256(y63, sm.s_bad[sub], dst_codes_base, dst_scales_base,
+                                  /*kv_heads=*/2, kvh, target_pos, sub, lane,
+                                  sm.s_wpk, sm.s_wss, sm.s_werr,
+                                  sm.cand_bits, sm.s_scale_bits, sm.s_q);
+                __syncthreads();
             }
             return;
         }
         } else {
-        saw4_encode_y_256(y, s_bad[sub], dst_codes_base, dst_scales_base,
+        saw4_encode_y_256(y, sm.s_bad[sub], dst_codes_base, dst_scales_base,
                           /*kv_heads=*/2, kvh, target_pos, sub, lane,
-                          s_wpk, s_wss, s_werr, cand_bits, s_scale_bits, s_q);
+                          sm.s_wpk, sm.s_wss, sm.s_werr, sm.cand_bits, sm.s_scale_bits, sm.s_q);
         return;
         }
         return;
@@ -1188,12 +1220,12 @@ __device__ __forceinline__ void q4_prep_5in1_body(
             float ss = m * m;
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-            if ((tid & 31) == 0) sw_r[tid >> 5] = ss;
+            if ((tid & 31) == 0) sm.sw_r[tid >> 5] = ss;
             __syncthreads();
-            const float total_ss = (sw_r[0] + sw_r[1]) + (sw_r[2] + sw_r[3]);
+            const float total_ss = (sm.sw_r[0] + sm.sw_r[1]) + (sm.sw_r[2] + sm.sw_r[3]);
             if (tid < kIdxDim) {
                 const float inv = rsqrtf(total_ss * (1.0f / float(kIdxDim)) + eps);
-                sv[0][tid] = m * inv * idx_k_norm[tid];
+                sm.sv[0][tid] = m * inv * idx_k_norm[tid];
             }
             __syncthreads();
             const long long b = target_pos / idx_block;
@@ -1204,11 +1236,11 @@ __device__ __forceinline__ void q4_prep_5in1_body(
                 const float theta = float(turn_first) * powf(theta_scale, float(tid));
                 float s, c;
                 sincosf(theta, &s, &c);
-                const float x0 = sv[0][tid], x1 = sv[0][tid + half];
+                const float x0 = sm.sv[0][tid], x1 = sm.sv[0][tid + half];
                 dst_pool[tid] = x0 * c - x1 * s;
                 dst_pool[tid + half] = x0 * s + x1 * c;
             } else if (tid >= n_rot && tid < kIdxDim) {
-                dst_pool[tid] = sv[0][tid];
+                dst_pool[tid] = sm.sv[0][tid];
             }
         }
         if (tid < kIdxDim) {
@@ -1241,17 +1273,18 @@ q4_prep_5in1_musa_kernel(const float* __restrict__ qg,
                          const long long* __restrict__ at,
                          uint16_t* __restrict__ hot_k,
                          uint16_t* __restrict__ hot_v) {
+    __shared__ Q4Prep5in1Smem sm;
     const long long p = at ? at[0] : pos;
     const long long trn = at ? at[1] : turn0;
-    q4_prep_5in1_body<USE_HOT, 0>(qg, kraw, vraw, q_norm, k_norm, q_out,
+    q4_prep_5in1_body<USE_HOT, 0>(sm, qg, kraw, vraw, q_norm, k_norm, q_out,
                                   k_codes, k_scales, v_codes, v_scales,
                                   idx_kraw, idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
                                   n_rot, theta_scale, p, p, trn, eps, hot_k, hot_v);
 }
 
-// Wave J3 + Wave K: 1-launch multi-row contiguous window 5-in-1 QSA prep (rows in 2..8, 0 B LMEM!).
-// Disjoint per-role compile-time specialization (MODE 1=Q, 2=KV, 3=IDX) + __launch_bounds__(256, 2)
-// eliminates cross-loop live-register bloat across all 24 kernel arguments -> strictly 0 B/thread LMEM!
+// Wave J3 + Wave K + Wave M10-A1: 1-launch multi-row contiguous window 5-in-1 QSA prep (rows in 2..8, 0 B LMEM!).
+// Disjoint per-role compile-time specialization (MODE 1=Q, 2=KV, 3=IDX) sharing ONE outer Q4Prep5in1Smem
+// cuts static SMEM from 4,176 B -> ~2,064 B (<= 3,072 B mp_21 4-Cluster cliff) with 0 B LMEM!
 template <bool USE_HOT>
 __global__ void __launch_bounds__(256, 2)
 q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
@@ -1276,12 +1309,14 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
                                 const long long* __restrict__ at,
                                 uint16_t* __restrict__ hot_k,
                                 uint16_t* __restrict__ hot_v) {
+    __shared__ Q4Prep5in1Smem sm;
     const int blk = int(blockIdx.x);
     const int r = int(blockIdx.y);
     if (blk < 16) {
         const long long p = at ? at[2 * r] : (pos + r);
         const long long trn = at ? at[2 * r + 1] : (turn0 + r);
         q4_prep_5in1_body<false, 1>(
+            sm,
             qg + size_t(r) * 8192u, nullptr, nullptr,
             q_norm, nullptr, q_out + size_t(r) * 4096u,
             nullptr, nullptr, nullptr, nullptr,
@@ -1297,6 +1332,7 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
                 const long long p = at ? at[2 * t] : (pos + t);
                 const long long trn = at ? at[2 * t + 1] : (turn0 + t);
                 q4_prep_5in1_body<true, 2>(
+                    sm,
                     nullptr, kraw + size_t(t) * 512u, vraw + size_t(t) * 512u,
                     nullptr, k_norm, nullptr,
                     k_codes, k_scales, v_codes, v_scales,
@@ -1308,6 +1344,7 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
             const long long p = at ? at[2 * r] : (pos + r);
             const long long trn = at ? at[2 * r + 1] : (turn0 + r);
             q4_prep_5in1_body<false, 2>(
+                sm,
                 nullptr, kraw + size_t(r) * 512u, vraw + size_t(r) * 512u,
                 nullptr, k_norm, nullptr,
                 k_codes, k_scales, v_codes, v_scales,
@@ -1324,6 +1361,7 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
             const long long p = at ? at[2 * t] : (pos + t);
             const long long trn = at ? at[2 * t + 1] : (turn0 + t);
             q4_prep_5in1_body<false, 3>(
+                sm,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                 nullptr, nullptr, nullptr, nullptr,
                 idx_kraw ? (idx_kraw + size_t(t) * 128u) : nullptr, idx_kraw,
@@ -1354,6 +1392,7 @@ q4_prep_5in1_rows_device_musa_kernel(const float* __restrict__ qg,
                                      float theta_scale,
                                      float eps,
                                      const long long* __restrict__ at) {
+    __shared__ Q4Prep5in1Smem sm;
     const int r = int(blockIdx.y);
     const long long p = at[2 * r];
     const long long trn = at[2 * r + 1];
@@ -1375,6 +1414,7 @@ q4_prep_5in1_rows_device_musa_kernel(const float* __restrict__ qg,
     const long long p0_idx = prev_same ? at[2 * (r - 1)] : p;
     const float* idx_cur = idx_kraw ? (idx_kraw + size_t(prev_same ? (r - 1) : r) * 128u) : nullptr;
     q4_prep_5in1_body(
+        sm,
         qg + size_t(r) * 8192u,
         kraw + size_t(r) * 512u,
         vraw + size_t(r) * 512u,
@@ -1382,6 +1422,72 @@ q4_prep_5in1_rows_device_musa_kernel(const float* __restrict__ qg,
         q_out + size_t(r) * 4096u,
         static_cast<uint8_t*>(kc->codes[r]), kc->scales[r],
         static_cast<uint8_t*>(vc->codes[r]), vc->scales[r],
+        idx_kraw ? (idx_kraw + size_t(r) * 128u) : nullptr,
+        idx_cur,
+        idx_k_norm, ring, pool, idx_block,
+        n_rot, theta_scale, p, p0_idx, trn, eps);
+}
+
+// Wave M9-C2: Zero-LMEM host-pointer 5-in-1 QSA prep for non-graph q4rows (B=2/4/8 packed MTP / BGEN).
+// Takes <=4 scalar pointer tuples by value (never RowCaches[32] or Q4IdxRowPtrs[32]) so MTGPU
+// allocates strictly 0 B/thread local memory while reusing q4_prep_5in1_body (<= 3 KiB SMEM).
+__global__ void __launch_bounds__(256, 4)
+q4_prep_5in1_rows_host4_musa_kernel(const float* __restrict__ qg,
+                                    const float* __restrict__ kraw,
+                                    const float* __restrict__ vraw,
+                                    const float* __restrict__ q_norm,
+                                    const float* __restrict__ k_norm,
+                                    float* __restrict__ q_out,
+                                    uint8_t* kc0, uint16_t* ks0, uint8_t* vc0, uint16_t* vs0,
+                                    uint8_t* kc1, uint16_t* ks1, uint8_t* vc1, uint16_t* vs1,
+                                    uint8_t* kc2, uint16_t* ks2, uint8_t* vc2, uint16_t* vs2,
+                                    uint8_t* kc3, uint16_t* ks3, uint8_t* vc3, uint16_t* vs3,
+                                    const float* __restrict__ idx_kraw,
+                                    const float* __restrict__ idx_k_norm,
+                                    float* rr0, float* pl0, float* rr1, float* pl1,
+                                    float* rr2, float* pl2, float* rr3, float* pl3,
+                                    int idx_block,
+                                    int n_rot,
+                                    float theta_scale,
+                                    float eps,
+                                    const long long* __restrict__ at) {
+    __shared__ Q4Prep5in1Smem sm;
+    const int r = int(blockIdx.y);
+    const long long p = at[2 * r];
+    const long long trn = at[2 * r + 1];
+    uint8_t* kc_r = kc0;
+    uint16_t* ks_r = ks0;
+    uint8_t* vc_r = vc0;
+    uint16_t* vs_r = vs0;
+    switch (r) {
+        case 0: kc_r = kc0; ks_r = ks0; vc_r = vc0; vs_r = vs0; break;
+        case 1: kc_r = kc1; ks_r = ks1; vc_r = vc1; vs_r = vs1; break;
+        case 2: kc_r = kc2; ks_r = ks2; vc_r = vc2; vs_r = vs2; break;
+        default: kc_r = kc3; ks_r = ks3; vc_r = vc3; vs_r = vs3; break;
+    }
+    auto pick_rr = [&](int idx) -> float* {
+        switch (idx) {
+            case 0: return rr0; case 1: return rr1; case 2: return rr2; default: return rr3;
+        }
+    };
+    auto pick_pl = [&](int idx) -> float* {
+        switch (idx) {
+            case 0: return pl0; case 1: return pl1; case 2: return pl2; default: return pl3;
+        }
+    };
+    float* ring = pick_rr(r);
+    float* pool = pick_pl(r);
+    const bool prev_same = (idx_kraw && ring && r > 0 && pick_rr(r - 1) == ring);
+    const long long p0_idx = prev_same ? at[2 * (r - 1)] : p;
+    const float* idx_cur = idx_kraw ? (idx_kraw + size_t(prev_same ? (r - 1) : r) * 128u) : nullptr;
+    q4_prep_5in1_body(
+        sm,
+        qg + size_t(r) * 8192u,
+        kraw + size_t(r) * 512u,
+        vraw + size_t(r) * 512u,
+        q_norm, k_norm,
+        q_out + size_t(r) * 4096u,
+        kc_r, ks_r, vc_r, vs_r,
         idx_kraw ? (idx_kraw + size_t(r) * 128u) : nullptr,
         idx_cur,
         idx_k_norm, ring, pool, idx_block,
@@ -1613,6 +1719,79 @@ void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const flo
                        rr(4), pl(4), rr(5), pl(5), rr(6), pl(6), rr(7), pl(7),
                        idx_block, n_rot, theta_scale, eps, at);
     check_launch();
+}
+
+void q4_prep_5in1_rows_host_musa(const float* qg, const float* kraw, const float* vraw,
+                                 const float* q_norm, const float* k_norm,
+                                 float* q_out,
+                                 const RowCaches& kc, const RowCaches& vc,
+                                 const float* idx_kraw, const float* idx_k_norm,
+                                 const Q4IdxRowPtrs& idx_rows, int idx_block,
+                                 int n_rot, float theta_scale, float eps,
+                                 int rows, const long long* at, void* stream) {
+    if (rows <= 0 || rows > 8 || !qg || !kraw || !vraw || !q_norm || !k_norm || !q_out || !at) {
+        std::fprintf(stderr, "SAW4: invalid q4_prep_5in1_rows_host_musa arguments\n");
+        std::abort();
+    }
+    for (int r = 0; r < rows; ++r) {
+        if (!kc.codes[r] || !kc.scales[r] || !vc.codes[r] || !vc.scales[r]) {
+            std::fprintf(stderr, "SAW4: null kv row cache in q4_prep_5in1_rows_host_musa\n");
+            std::abort();
+        }
+    }
+    const bool has_idx = (idx_kraw && idx_k_norm && idx_block > 0);
+    for (int base = 0; base < rows; ) {
+        int chunk = (rows - base) >= 4 ? 4 : (rows - base);
+        // Never split a 2-row same-sequence pair across a 4-row chunk boundary so
+        // prev_same inside q4_prep_5in1_rows_host4_musa_kernel always sees its pair mate.
+        if (base + chunk < rows) {
+            const bool same_kv = (kc.codes[base + chunk] == kc.codes[base + chunk - 1]);
+            const bool same_idx = has_idx &&
+                idx_rows.raw_ring[base + chunk] &&
+                idx_rows.raw_ring[base + chunk] == idx_rows.raw_ring[base + chunk - 1];
+            if (same_kv || same_idx) {
+                chunk = 3;
+            }
+        }
+        auto kcp = [&](int off) -> uint8_t* {
+            return static_cast<uint8_t*>(kc.codes[off < chunk ? (base + off) : base]);
+        };
+        auto ksp = [&](int off) -> uint16_t* {
+            return kc.scales[off < chunk ? (base + off) : base];
+        };
+        auto vcp = [&](int off) -> uint8_t* {
+            return static_cast<uint8_t*>(vc.codes[off < chunk ? (base + off) : base]);
+        };
+        auto vsp = [&](int off) -> uint16_t* {
+            return vc.scales[off < chunk ? (base + off) : base];
+        };
+        auto rr = [&](int off) -> float* {
+            return (has_idx && off < chunk) ? idx_rows.raw_ring[base + off] : nullptr;
+        };
+        auto pl = [&](int off) -> float* {
+            return (has_idx && off < chunk) ? idx_rows.pool[base + off] : nullptr;
+        };
+        hipLaunchKernelGGL(
+            q4_prep_5in1_rows_host4_musa_kernel,
+            dim3((idx_kraw && idx_k_norm && idx_block > 0) ? 21u : 20u, unsigned(chunk)),
+            dim3(256), 0,
+            reinterpret_cast<hipStream_t>(stream),
+            qg + size_t(base) * 8192u,
+            kraw + size_t(base) * 512u,
+            vraw + size_t(base) * 512u,
+            q_norm, k_norm,
+            q_out + size_t(base) * 4096u,
+            kcp(0), ksp(0), vcp(0), vsp(0),
+            kcp(1), ksp(1), vcp(1), vsp(1),
+            kcp(2), ksp(2), vcp(2), vsp(2),
+            kcp(3), ksp(3), vcp(3), vsp(3),
+            has_idx ? (idx_kraw + size_t(base) * 128u) : nullptr,
+            has_idx ? idx_k_norm : nullptr,
+            rr(0), pl(0), rr(1), pl(1), rr(2), pl(2), rr(3), pl(3),
+            has_idx ? idx_block : 0, n_rot, theta_scale, eps, at + 2 * base);
+        check_launch();
+        base += chunk;
+    }
 }
 
 void saw4_flush_hot_range_musa(const uint16_t* hot_k, const uint16_t* hot_v,

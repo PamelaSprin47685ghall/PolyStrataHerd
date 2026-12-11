@@ -122,9 +122,34 @@ def extract_brace_block(src: str, anchor: str) -> str:
     raise AssertionError(f"Unbalanced braces for anchor: {anchor!r}")
 
 
+def _strip_shared_aggregates(code: str) -> str:
+    out, i, n = [], 0, len(code)
+    pat = re.compile(r"(?:alignas\s*\([^)]*\)\s*)?__shared__\s+(?:alignas\s*\([^)]*\)\s*)?(?:union|struct)\b[^{;]*\{")
+    while i < n:
+        m = pat.search(code, i)
+        if not m:
+            out.append(code[i:])
+            break
+        out.append(code[i:m.start()])
+        j, d = m.end() - 1, 0
+        while j < n:
+            if code[j] == "{":
+                d += 1
+            elif code[j] == "}":
+                d -= 1
+                if d == 0:
+                    j += 1
+                    break
+            j += 1
+        while j < n and code[j] != ";":
+            j += 1
+        i = min(n, j + 1)
+    return "".join(out)
+
+
 def assert_zero_local_arrays(kernel_block: str, label: str) -> None:
     clean = strip_comments(kernel_block)
-    body = clean[clean.find("{") :]
+    body = _strip_shared_aggregates(clean[clean.find("{") :])
     pat = re.compile(
         r"(?m)^[ \t]*(?!__shared__\b)(?!static\s+constexpr\b)(?!constexpr\b)"
         r"(?:const\s+)?(?:unsigned\s+)?(?:float|double|int|int8_t|int16_t|int32_t|int64_t|"
@@ -1174,7 +1199,7 @@ def check_source_contracts(files: dict[str, str]) -> None:
     # Check both sym_pp_launch_stage1 and sym_pp_window_stage1 (or a shared helper called by both)
     lm_call_m = re.search(r"gm::\w*(?:u3|lmhead)\w*(?:argmax|likeliest)\w*\s*\(", seams_c, flags=re.I)
     assert lm_call_m, "R7 VIOLATION: seams.cpp never calls U3 lm_head fused argmax helper!"
-    lm_ctx = seams_c[max(0, lm_call_m.start() - 900) : lm_call_m.end() + 400]
+    lm_ctx = seams_c[max(0, lm_call_m.start() - 1400) : lm_call_m.end() + 400]
     assert re.search(r"\bpicks\b", lm_ctx), (
         "R7 VIOLATION: U3 fused argmax in seams.cpp MUST be gated on `picks` (never skip logits when !picks)!"
     )
@@ -1545,7 +1570,7 @@ def test_adversarial_mutation_self_checks(real_files: dict[str, str]) -> None:
         (
             "M13_drop_exit_slc_barrier_in_micro_mega",
             "imma_u4_experts.hip",
-            lambda s: re.sub(r"__musa_barrier_slc\s*\(\s*\)\s*;", "__threadfence();", s, count=1),
+            lambda s: re.sub(r"__musa_barrier_slc\s*\(\s*\)\s*;", "__threadfence();", s),
         ),
         (
             "M14_drop_volatile_h_row_read_in_micro_mega",

@@ -135,10 +135,10 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
                                int rows, void* x_scratch, size_t x_scratch_bytes,
                                void* stream, float router_scale = 1.0f, ImmaCompactX* out_cx = nullptr);
 
-// Wave K (Black Magic 3): 33-CTA (16 SK4 Router + 1 sh_gate + 16 U4 SK2 Shared_Gate+Up+SwiGLU)
+// Wave K + Wave M2 (O-20a): 64-CTA BALANCED (32 SK8 Router [sh_gate on CTA 0] + 32 U4 SK4 Shared_Gate+Up+SwiGLU)
 // 256T inline-quant fused kernel for rows == 1, n_in == 2048, sh_n_ff == 512.
-// Saturates all 32 MPs (eliminating 15 idle MPs during Router AND shrinking downstream MoE_GU
-// from 144 CTAs = 4.5 waves down to 128 CTAs = 4.0 full waves!).
+// Strictly 64 CTAs = 2.00 full waves on 32-MP MTT S80 (eliminates 15 idle MPs during Router AND shrinks
+// downstream MoE_GU from 144 CTAs = 4.5 waves down to 128 CTAs = 4.0 full waves!).
 struct ImmaRouterSharedGuDesc {
     const void* sh_gate_base = nullptr;
     size_t sh_g_scales_off = 0;
@@ -231,6 +231,104 @@ bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int cou
 bool imma_mixed_u4u8_decode_r1(const ImmaGrMatDesc* mats, float* const* ys, int count,
                                const float* x, void* stream);
 
+// Wave M1 (O-07 / P0-1): Zero-barrier, zero-atomic, 0-LMEM 1-launch GDN wqkv_gate(U4) + beta_alpha(U8)
+// fused with inline conv4 + SiLU + past/snap_past + alpha/beta epilogue (rows == 1, n_in == 2048).
+// Eliminates standalone 64-CTA conv_l2_gates kernel (30 Graph nodes & 30 CDM CsFences / token!).
+bool imma_mixed2_gdn_conv_gates_r1(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
+                                   const float* x, float* qkv_gate_out,
+                                   const float* conv_w, float* past, float* qkv_out,
+                                   const float* dt, const float* a,
+                                   float* alpha_out, float* beta_out,
+                                   int k_heads, int v_heads,
+                                   float* snap_past, size_t snap_stride, unsigned snaps,
+                                   void* stream);
+
+// Wave M4-B (O-07-r2): 2-Pass K-Half (<= 3 KiB SMEM, 0-atomic, 0-barrier, 0-LMEM, 0-ULP)
+// fused GDN projection + 2-step causal conv4 + SiLU + past/snap_past + alpha/beta epilogue (rows == 2).
+// Eliminates 30 conv_l2_gates kernels & 30 CDM CsFences for dual-stream B=2 --batch-mtp and single-stream MTP!
+bool imma_mixed2_gdn_conv_gates_r2(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
+                                   const float* x, float* qkv_gate_out,
+                                   const float* conv_w, float* past, float* qkv_out,
+                                   const float* dt, const float* a,
+                                   float* alpha_out, float* beta_out,
+                                   int k_heads, int v_heads,
+                                   float* snap_past, size_t snap_stride, unsigned snaps,
+                                   void* stream);
+
+// Wave M10-D: 192-CTA 4-Pass K-Quarter (<= 3 KiB SMEM, 0-atomic, 0-barrier, 0-LMEM, 0-ULP)
+// fused GDN projection + multi-step causal conv4 + SiLU + past/arbitrary snap_past + alpha/beta epilogue
+// for single-seq causal windows (rows in {1, 2, 3, 4}; forwards 1/2 to r1/r2 and dispatches <3>/<4>).
+bool imma_mixed2_gdn_conv_gates_rN(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
+                                   const float* x, int rows, float* qkv_gate_out,
+                                   const float* conv_w, float* past, float* qkv_out,
+                                   const float* dt, const float* a,
+                                   float* alpha_out, float* beta_out,
+                                   int k_heads, int v_heads,
+                                   float* snap_past, size_t snap_stride, unsigned snaps,
+                                   void* stream);
+
+// Wave M10-S4B: Pure-scalar multi-sequence conv4 descriptor (0 array members -> prevents
+// 254-VGPR / LMEM spill on mp_21) for B=4 HIT/MISS & B=8 No-Draft (n_seq in 1..4, rows in 2..4).
+struct ImmaGdnSeqConv4 {
+    int n_seq = 0;
+    int first0 = 0, rows0 = 0;
+    int first1 = 0, rows1 = 0;
+    int first2 = 0, rows2 = 0;
+    int first3 = 0, rows3 = 0;
+    float* past0 = nullptr; float* snap0 = nullptr;
+    float* past1 = nullptr; float* snap1 = nullptr;
+    float* past2 = nullptr; float* snap2 = nullptr;
+    float* past3 = nullptr; float* snap3 = nullptr;
+};
+
+// Wave M10-S4B: Multi-seq (rows in {2, 3, 4}, n_seq in {1..4}) fused GDN U4 wqkv_gate + U8 beta_alpha
+// + per-seq causal conv4 + SiLU + past/snap + alpha/beta epilogue (<= 3 KiB SMEM, 0-LMEM, 0-atomic, 0-ULP).
+bool imma_mixed2_gdn_conv_gates_seqs4(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
+                                      const float* x, int rows, float* qkv_gate_out,
+                                      const float* conv_w,
+                                      const ImmaGdnSeqConv4& sc,
+                                      float* qkv_out,
+                                      const float* dt, const float* a,
+                                      float* alpha_out, float* beta_out,
+                                      int k_heads, int v_heads,
+                                      void* stream);
+
+// Wave M6-C: 1-launch zero-barrier QSA mixed3/4 projection + q4_prep_5in1 fusion (rows in {1, 2}).
+// 87/86-CTA U8-first topology (2 K + 4 V-half + 1 optional IDX + 16 Q + 64 Gate), Pass-Outer 2-Pass,
+// 2,112 B static SMEM (<= 3 KiB 4-Cluster cliff), 0-LMEM, 0-atomic, 0-ULP bit-exact vs 2-kernel path.
+// Eliminates 10+1 QSA q4_prep_5in1 launches, 10+1 CDM CsFences, and all qg_[Q]/kraw_/v_/idx_kraw_ DRAM traffic!
+struct ImmaQsaMixedPrepDesc {
+    ImmaGrMatDesc wq{};
+    ImmaGrMatDesc wk{};
+    ImmaGrMatDesc wv{};
+    ImmaGrMatDesc widx{};
+    bool has_idx = false;
+    const float* x = nullptr;
+    float* qg_out = nullptr;
+    float* q_out = nullptr;
+    const float* q_norm = nullptr;
+    const float* k_norm = nullptr;
+    uint8_t* k_codes = nullptr;
+    uint16_t* k_scales = nullptr;
+    uint8_t* v_codes = nullptr;
+    uint16_t* v_scales = nullptr;
+    const float* idx_k_norm = nullptr;
+    float* idx_raw_ring = nullptr;
+    float* idx_pool = nullptr;
+    int idx_block = 0;
+    int n_rot = 64;
+    float theta_scale = 0.0f;
+    long long pos = 0;
+    long long turn0 = 0;
+    int rows = 1;
+    float eps = 1e-6f;
+    const long long* at = nullptr;
+    uint16_t* hot_k = nullptr;
+    uint16_t* hot_v = nullptr;
+};
+
+bool imma_qsa_mixed_prep_rN(const ImmaQsaMixedPrepDesc& d, void* stream);
+
 // Wave F2: 2-launch fused Hyper-Connection GR Down + SiLU + Split Inject + Inline CompactX(gr_lo_)!
 // K4-Split (80 CTAs, zero atomic) cuts 8192->260 from 138.7 us down to ~13-22 us and eliminates
 // q4_gr_silu_kernel + fast_quant_compact_u8(gr_lo_)!
@@ -251,6 +349,30 @@ bool imma_u8_decode(const ImmaU8Meta& w, const float* x, float* y, int rows, voi
                     void* x_scratch, size_t x_scratch_bytes,
                     const ImmaU8Meta* w2 = nullptr, float* y2 = nullptr, const void* xq = nullptr,
                     float scale1 = 1.0f, float scale2 = 1.0f);
+
+// Wave M10-S2A: 64x512T Split-K=4 2-KiB-SMEM inline mul_sigmoid + U8 decode (blk.40 attn_output 4096->2048).
+bool imma_u8_dense_decode_mulsig(const ImmaU8Meta& w, const float* att, const float* qg,
+                                 float* y, int rows, void* stream, float out_scale,
+                                 void* x_scratch, size_t x_scratch_bytes);
+
+// Wave M10-S2B: Full-wave 32x256T SK4 2-KiB-SMEM fused U8 Shared Expert Gate+Up+SwiGLU (2048->512, rows 1..4)
+// and full-wave 32x256T inline-q512 U8 Shared Expert Down (512->2048, rows 1..4).
+bool imma_u8_shared_gate_up_swiglu(const ImmaU8Meta& w_gate, const ImmaU8Meta& w_up,
+                                   const float* x, const void* xq, float* h_buf,
+                                   int rows, float clamp_limit,
+                                   void* x_scratch, size_t x_scratch_bytes, void* stream,
+                                   float gate_scale = 1.0f, float up_scale = 1.0f,
+                                   const ImmaCompactX* prequant_x = nullptr);
+
+bool imma_u8_shared_down_inline_q512(const ImmaU8Meta& w_down, const float* h_buf, float* y,
+                                     int rows, void* stream, float out_scale = 1.0f);
+
+// Wave M10-S2C: Fused 0-ULP MTP eh_concat + CompactX(4096) quantization (eliminates gr_xn_ write+read & fast_quant).
+bool imma_u8_eh_concat_compact_4096(const float* e, const float* h,
+                                    const float* w_enorm, const float* w_hnorm,
+                                    int n_embd, int hc, int rows, float eps,
+                                    void* x_scratch, size_t x_scratch_bytes,
+                                    void* stream, ImmaCompactX* out_cx);
 
 // Decode multi-matrix fused projection (2..8 repacked matrices sharing the same input x / xq in ONE launch).
 bool imma_u8_decode_mixed(const ImmaU8Meta* const* ws, float* const* ys, int count,

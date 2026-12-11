@@ -170,6 +170,8 @@ bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, float* y, in
 bool imma_u4_dense_decode_mulsig(const ImmaU4DenseMeta& w, const float* att, const float* qg,
                                  float* y, int rows, void* stream, float out_scale = 1.0f,
                                  void* x_scratch = nullptr, size_t x_scratch_bytes = 0);
+bool imma_u4_dense_decode_gdn_scale(const ImmaU4DenseMeta& w, const float* x_scaled, const float* ss,
+                                    float* y, int rows, float eps, void* stream, float out_scale = 1.0f);
 bool imma_u4_dense_prefill(const ImmaU4DenseMeta& w, const float* x, float* y, int rows,
                            void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f);
 
@@ -179,6 +181,30 @@ bool imma_u4_dense_prefill(const ImmaU4DenseMeta& w, const float* x, float* y, i
 bool imma_u3_lmhead_argmax(const ImmaU4DenseMeta& w, const float* x, int rows, void* out_likeliest,
                            void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f,
                            int logical_n_out_override = 0);
+
+// Wave M1B (O-22): Single-stream dual-S80 split U3 lm_head (1940+1940 blocks, 99.5 MB/GPU + 16B BAR2 merge).
+struct alignas(16) U3SplitPartial {
+    float max_val;
+    int32_t idx;
+    float sum_exp;
+    uint32_t pad;
+};
+static_assert(sizeof(U3SplitPartial) == 16, "U3SplitPartial must be 16 bytes");
+
+bool imma_u3_lmhead_argmax_half_prequant(const ImmaU4DenseMeta& w_half, const ImmaCompactX& cx, int rows,
+                                         int block_start, int num_blocks, int logical_n_out,
+                                         U3SplitPartial* out_partial, void* scratch, size_t scratch_bytes,
+                                         void* stream, float out_scale = 1.0f,
+                                         U3SplitPartial* peer_partial = nullptr,
+                                         uint32_t* local_seq_tx = nullptr,
+                                         volatile uint32_t* peer_flag = nullptr);
+
+bool imma_u3_lmhead_argmax_half_merge_peer(const ImmaU4DenseMeta& w_full, const ImmaCompactX& cx, int rows,
+                                           int block_start, int num_blocks, int logical_n_out,
+                                           volatile uint32_t* my_flag, uint32_t* local_seq_rx,
+                                           const U3SplitPartial* peer_partial, void* out_likeliest,
+                                           void* scratch, size_t scratch_bytes, void* stream,
+                                           float out_scale = 1.0f);
 
 // Wave F2: 1-launch fused U4 Shared Expert Gate + Up + SwiGLU (optionally reusing prequant_x!).
 bool imma_u4_shared_gate_up_swiglu(const ImmaU4DenseMeta& w_gate, const ImmaU4DenseMeta& w_up,
@@ -215,9 +241,23 @@ struct ImmaU4InlineRoute {
     float* d_wts = nullptr;
 };
 
-// Wave C/F2/F4/H1a MoE Decode (n = 1..31, MUSA-Graph safe, zero host sync, zero cudaMalloc;
+// Wave M2 (O-05 / P0-2 Option B): Optional 9-CTA local Last-Arriver MoE combine + 4-stream HC residual
+// write fused directly into MoE_DOWN fw256_r128 (rows == 1, n_embd == 2048, hc == 4, n_used == 8).
+// Eliminates 115 MB/tok redundant 9-row expert reads in next-layer hc_attn (restoring 80x256T 2-deep!)
+// AND cuts standalone L19/L39/blk.40 q4_moe_combine_gr_write kernels.
+struct ImmaU4DownCombine {
+    float* r_io = nullptr;
+    const float* sg = nullptr;
+    const float* d_wts = nullptr;
+    const float* prev_inj = nullptr;
+    uint32_t* slot_bar = nullptr; // 1024 B (16 x 16 u32 cache-line slots), zeroed on alloc & self-reset by Last-Arriver
+    int hc = 4;
+};
+
+// Wave C/F2/F4/H1a/M2 MoE Decode (n = 1..31, MUSA-Graph safe, zero host sync, zero cudaMalloc;
 // optionally reuses prequant_x from router_scores, inlines 2 KiB h_buf quant into Down,
-// appends the Shared Expert as assignment(s) [rr .. rr+n-1], and optionally inlines Top-8 routing!):
+// appends the Shared Expert as assignment(s) [rr .. rr+n-1], inlines Top-8 routing,
+// and optionally fuses 9-CTA Last-Arriver moe_combine + r_io update into MoE_DOWN!):
 bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
                         const void* const* d_slots_layer, const int32_t* d_ids,
                         const float* xn, float* h_buf, float* d_buf,
@@ -226,7 +266,9 @@ bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
                         int n, int n_used, float clamp_limit, void* stream,
                         const ImmaCompactX* prequant_x = nullptr,
                         const ImmaU4SharedAppend* shared_append = nullptr,
-                        const ImmaU4InlineRoute* inline_route = nullptr);
+                        const ImmaU4InlineRoute* inline_route = nullptr,
+                        const ImmaU4DownCombine* down_combine = nullptr,
+                        bool* out_combined = nullptr);
 
 // Wave C MoE Prefill (n >= 1, 100% GPU counting sort -> zero host route_wait!, zero cudaMalloc):
 bool imma_u4_moe_prefill(const ImmaU4ExpertLayer& info,

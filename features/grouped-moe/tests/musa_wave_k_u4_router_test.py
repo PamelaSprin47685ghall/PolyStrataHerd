@@ -104,11 +104,36 @@ def strip_comments(code: str) -> str:
     return code
 
 
+def _strip_shared_aggregates(code: str) -> str:
+    out, i, n = [], 0, len(code)
+    pat = re.compile(r"(?:alignas\s*\([^)]*\)\s*)?__shared__\s+(?:alignas\s*\([^)]*\)\s*)?(?:union|struct)\b[^{;]*\{")
+    while i < n:
+        m = pat.search(code, i)
+        if not m:
+            out.append(code[i:])
+            break
+        out.append(code[i:m.start()])
+        j, d = m.end() - 1, 0
+        while j < n:
+            if code[j] == "{":
+                d += 1
+            elif code[j] == "}":
+                d -= 1
+                if d == 0:
+                    j += 1
+                    break
+            j += 1
+        while j < n and code[j] != ";":
+            j += 1
+        i = min(n, j + 1)
+    return "".join(out)
+
+
 def assert_zero_local_arrays(kernel_body: str, label: str) -> None:
     """Reject non-__shared__ local array declarations inside GPU kernels (0 B LMEM invariant)."""
     clean = strip_comments(kernel_body)
     # Strip signature before first '{'
-    body = clean[clean.find("{") :]
+    body = _strip_shared_aggregates(clean[clean.find("{") :])
     pat = re.compile(
         r"(?m)^[ \t]*(?!__shared__\b)(?!static\s+constexpr\b)(?!constexpr\b)"
         r"(?:const\s+)?(?:unsigned\s+)?(?:float|double|int|int8_t|int16_t|int32_t|int64_t|"
@@ -714,13 +739,14 @@ def check_source_contracts(files: dict[str, str]) -> None:
     assert_zero_local_arrays(kern_body, kern_name)
     kern_clean = strip_comments(kern_body)
 
-    # Check full-wave 32-CTA partition: 0..15 router (with sh_gate piggybacked on blk==0), 16..31 shared_gu (16 CTAs x 32 rows = 512)
+    # Check full-wave 32-CTA (Wave K) or 64-CTA balanced (Wave M2 O-20a) partition:
+    # router (with sh_gate piggybacked on blk==0) + shared_gu
     assert re.search(r"SHGATE_BF16", kern_clean), f"R4 VIOLATION: {kern_name} must support SHGATE_BF16 true/false"
     assert re.search(r"blk\s*==\s*0\b", kern_clean) and "sg_out" in kern_clean, (
-        f"R4 VIOLATION: {kern_name} must piggyback sh_gate onto blk == 0 (for 32-CTA 1.00 full-wave execution)"
+        f"R4 VIOLATION: {kern_name} must piggyback sh_gate onto blk == 0 (for full-wave execution)"
     )
-    assert re.search(r"blk\s*>=\s*(?:n_b16|16)\b", kern_clean), (
-        f"R4 VIOLATION: {kern_name} missing 16-CTA Shared_GU partition (blk >= n_b16)"
+    assert re.search(r"(?:blk\s*>=\s*(?:n_b16|16)|b16\s*=\s*blk\s*-\s*n_b8)\b", kern_clean), (
+        f"R4 VIOLATION: {kern_name} missing Shared_GU partition (blk >= n_b16 or b16 = blk - n_b8)"
     )
     # Shared_GU partition must do U4 nibble __dp4a + SwiGLU + clamp_limit + gate/up scales
     assert "0x0F0F0F0Fu" in kern_clean and "__dp4a" in kern_clean, (
@@ -736,12 +762,12 @@ def check_source_contracts(files: dict[str, str]) -> None:
     assert re.search(r"blk\s*==\s*0\s*&&\s*xn_u32_out", kern_clean), (
         f"R4 VIOLATION: {kern_name} must write CompactX(xn_) from blk == 0 for downstream MoE reuse"
     )
-    # Launch site in imma_repack.hip must launch strictly 32 CTAs (n_b16 + 16, 1.00 full wave on 32-MP S80) for BOTH SHGATE_BF16 modes
-    assert re.search(rf"{re.escape(kern_name)}\s*<\s*true\s*>\s*<<<\s*(?:32|n_b16\s*\+\s*16u?|grid_x)\s*,\s*256", rep_hip) and re.search(
-        rf"{re.escape(kern_name)}\s*<\s*false\s*>\s*<<<\s*(?:32|n_b16\s*\+\s*16u?|grid_x)\s*,\s*256", rep_hip
-    ), f"R4 VIOLATION: {kern_name} must launch with 32 CTAs x 256T for both SHGATE_BF16=true and false"
-    assert re.search(r"(?:n_b16\s*\+\s*16u?|grid_x\s*=\s*32u?|<<<\s*32u?\s*,)", rep_hip), (
-        "R4 VIOLATION: Missing strict 32-CTA full-wave grid sizing (16 Router[+sh_gate on CTA 0] + 16 Shared_GU)"
+    # Launch site in imma_repack.hip must launch full-wave 32 CTAs (Wave K) or 64 CTAs (Wave M2 O-20a) for BOTH SHGATE_BF16 modes
+    assert re.search(rf"{re.escape(kern_name)}\s*<\s*true\s*>\s*<<<\s*(?:32|64|n_b16\s*\+\s*16u?|n_b8\s*\+\s*32u?|grid_x)\s*,\s*256", rep_hip) and re.search(
+        rf"{re.escape(kern_name)}\s*<\s*false\s*>\s*<<<\s*(?:32|64|n_b16\s*\+\s*16u?|n_b8\s*\+\s*32u?|grid_x)\s*,\s*256", rep_hip
+    ), f"R4 VIOLATION: {kern_name} must launch with full-wave 256T grid for both SHGATE_BF16=true and false"
+    assert re.search(r"(?:n_b16\s*\+\s*16u?|n_b8\s*\+\s*32u?|grid_x\s*=\s*(?:32|64)u?|<<<\s*(?:32|64)u?\s*,)", rep_hip), (
+        "R4 VIOLATION: Missing full-wave grid sizing (32-CTA Wave K or 64-CTA Wave M2 O-20a)"
     )
 
     # ---- R6: g_moe_xn_cache sh_gu_done_layer binding & zero-leakage ----

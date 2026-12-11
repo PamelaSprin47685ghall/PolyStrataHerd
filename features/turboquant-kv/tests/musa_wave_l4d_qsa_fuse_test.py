@@ -978,10 +978,35 @@ ALLOWED_REG_ARRAYS: set[tuple[str, str]] = {
 }
 
 
+def _strip_shared_aggregates(code: str) -> str:
+    out, i, n = [], 0, len(code)
+    pat = re.compile(r"(?:alignas\s*\([^)]*\)\s*)?__shared__\s+(?:alignas\s*\([^)]*\)\s*)?(?:union|struct)\b[^{;]*\{")
+    while i < n:
+        m = pat.search(code, i)
+        if not m:
+            out.append(code[i:])
+            break
+        out.append(code[i:m.start()])
+        j, d = m.end() - 1, 0
+        while j < n:
+            if code[j] == "{":
+                d += 1
+            elif code[j] == "}":
+                d -= 1
+                if d == 0:
+                    j += 1
+                    break
+            j += 1
+        while j < n and code[j] != ";":
+            j += 1
+        i = min(n, j + 1)
+    return "".join(out)
+
+
 def find_forbidden_local_arrays(body: str) -> list[str]:
     """Statement-by-statement check (split by ';') blocking same-line `__shared__ a[8]; float b[16];`."""
     # Replace braces with ';' so block boundaries isolate statements cleanly.
-    flat = body.replace("{", ";").replace("}", ";")
+    flat = _strip_shared_aggregates(body).replace("{", ";").replace("}", ";")
     # Strip preprocessor lines inside body (e.g., #pragma unroll)
     flat = re.sub(r"(?m)^\s*#.*$", "", flat)
     type_kw = (
@@ -1015,7 +1040,7 @@ def find_forbidden_local_arrays(body: str) -> list[str]:
     return bad
 
 
-def audit_attention_overhaul_source(src: str) -> set[str]:
+def audit_attention_overhaul_source(src: str, *, wave_m3_slc: bool = False) -> set[str]:
     """Audit attention_overhaul.hip against Wave L4D-QSA R1..R10; returns set of DEFECT_* codes."""
     defects: set[str] = set()
     clean = strip_comments_keep_lines(src)
@@ -1058,7 +1083,7 @@ def audit_attention_overhaul_source(src: str) -> set[str]:
     def iter_if_blocks(code: str, cond_pat: str) -> list[tuple[int, int, str]]:
         """Return list of (start, end, body_text) for `if (<cond_pat>) { ... }` or single-stmt `if (...) ...;`."""
         out_blocks: list[tuple[int, int, str]] = []
-        for im in re.finditer(r"\bif\s*\(", code):
+        for im in re.finditer(r"\bif(?:\s+constexpr)?\s*\(", code):
             p = im.end() - 1
             depth, end_p = 0, p
             while end_p < len(code):
@@ -1131,7 +1156,7 @@ def audit_attention_overhaul_source(src: str) -> set[str]:
                 if not (("-INFINITY" in ebody or "top[" in ebody) and ("0.f" in ebody or "0.0f" in ebody or "sum[" in ebody)):
                     defects.add("DEFECT_NO_EARLY_OUT_BEFORE_QR")
                 # Remove brace-balanced guarded returns (e.g., `if (!done_cnt) return;` or `if (out && splits == 1) { ... return; }`)
-                guarded_spans = iter_if_blocks(ebody, r"(?:done|fuse|splits\s*==\s*1|!\s*out|!\s*output)")
+                guarded_spans = iter_if_blocks(ebody, r"(?:done|fuse|splits\s*==\s*1|!\s*out|!\s*output|FuseMode|QsaFuseMode|kDirectSplit1|kSplit)")
                 ebody_rem = []
                 cursor = 0
                 for s_i, e_i, _ in sorted(guarded_spans):
@@ -1178,7 +1203,7 @@ def audit_attention_overhaul_source(src: str) -> set[str]:
             defects.add("DEFECT_MERGE_ROW_LOCALN_NO_SKIP")
 
     # --- R4: splits == 1 direct WHT128 reusing sk SMEM (0 score_ write, 0 atomics) ---
-    s1_blocks = iter_if_blocks(device_code, r"\bsplits\s*==\s*1\b")
+    s1_blocks = iter_if_blocks(device_code, r"(?:\bsplits\s*==\s*1\b|FuseMode\s*==\s*QsaFuseMode::kDirectSplit1)")
     has_direct_wht = (
         bool(s1_blocks)
         and "ov_wht128_wave" in device_code
@@ -1258,8 +1283,14 @@ def audit_attention_overhaul_source(src: str) -> set[str]:
     if not has_cacheline_stride:
         defects.add("DEFECT_DONE_CNT_STRIDE_NOT_CACHELINE")
 
-    # --- R7: __musa_barrier_slc strictly in if (tid == 0), NO __threadfence, NO spin-wait, volatile read, empty skip ---
-    if re.search(r"\b__threadfence(?:_system|_block)?\s*\(|\bmembar_gl\b", device_code):
+    # --- R7: MUSA active branch forbids __threadfence, NO spin-wait, SLC barrier semantics ---
+    # Strip `#if defined(__MUSACC__) ... #else <non-musa fallback> #endif` else-branches before threadfence scan.
+    musa_device_code = re.sub(
+        r"#\s*if\s+defined\s*\(\s*__MUSACC__\s*\)([\s\S]*?)#\s*else\b[\s\S]*?#\s*endif\b",
+        r"\1",
+        device_code,
+    )
+    if re.search(r"\b__threadfence(?:_system|_block)?\s*\(|\bmembar_gl\b", musa_device_code):
         defects.add("DEFECT_FORBIDDEN_THREADFENCE")
 
     # Spin-wait detection: while/do/for loop polling done_cnt or atomicAdd(..., 0)
@@ -1270,12 +1301,18 @@ def audit_attention_overhaul_source(src: str) -> set[str]:
         defects.add("DEFECT_FORBIDDEN_SPIN_WAIT")
 
     slc_cnt, all_tid0 = check_slc_barriers_inside_tid0(device_code)
-    if slc_cnt == 0 or not all_tid0:
-        defects.add("DEFECT_SLC_BARRIER_OUTSIDE_TID0")
+    if wave_m3_slc:
+        # Wave M3 (O-04) proved ALL 128T must invoke __musa_barrier_slc() for release+acquire
+        # (non-tid0 lanes must flush dirty L1 & invalidate stale L1; volatile is eliminated).
+        if slc_cnt < 2 or all_tid0:
+            defects.add("DEFECT_SLC_BARRIER_OUTSIDE_TID0")
+    else:
+        if slc_cnt == 0 or not all_tid0:
+            defects.add("DEFECT_SLC_BARRIER_OUTSIDE_TID0")
 
-    # Volatile cross-CTA read in Last-Arriver merge
-    if not re.search(r"\bvolatile\s+float\s*\*", device_code):
-        defects.add("DEFECT_NO_VOLATILE_CROSS_CTA_READ")
+        # Volatile cross-CTA read in Last-Arriver merge (legacy L4D model)
+        if not re.search(r"\bvolatile\s+float\s*\*", device_code):
+            defects.add("DEFECT_NO_VOLATILE_CROSS_CTA_READ")
 
     # Empty-split skip inside Last-Arriver fused merge (skip r[1] <= 0.f or f == 0.f)
     # Search in device_code after atomicAdd (or inside any fused merge helper)
@@ -1729,7 +1766,7 @@ def run_meta_qa_self_checks() -> None:
 
 def run_real_repo_audit() -> set[str]:
     assert ATTN_HIP.is_file(), f"Missing target source: {ATTN_HIP}"
-    return audit_attention_overhaul_source(ATTN_HIP.read_text(encoding="utf-8"))
+    return audit_attention_overhaul_source(ATTN_HIP.read_text(encoding="utf-8"), wave_m3_slc=True)
 
 
 def main(argv: list[str]) -> int:

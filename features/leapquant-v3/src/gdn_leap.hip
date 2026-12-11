@@ -1581,6 +1581,198 @@ struct SeqConvBatch {
 };
 
 #if defined(__MUSA_BUILD__)
+// Wave M8-B2: Zero-dynamic-index 4-slot scalar carriers for dual-card B=4/8 multi-stream (1..4 seqs/card).
+// Eliminates MTGPU backend lowering of 32-slot by-value SeqBatch/SeqConvBatch arrays into 248/254 VGPRs!
+struct SeqBatch4 {
+    int n = 0;
+    int first0 = 0, first1 = 0, first2 = 0, first3 = 0;
+    int rows0 = 0, rows1 = 0, rows2 = 0, rows3 = 0;
+    float* state0 = nullptr;
+    float* state1 = nullptr;
+    float* state2 = nullptr;
+    float* state3 = nullptr;
+    float* snap0 = nullptr;
+    float* snap1 = nullptr;
+    float* snap2 = nullptr;
+    float* snap3 = nullptr;
+};
+
+struct SeqConvBatch4 {
+    float* past0 = nullptr;
+    float* past1 = nullptr;
+    float* past2 = nullptr;
+    float* past3 = nullptr;
+    float* snap0 = nullptr;
+    float* snap1 = nullptr;
+    float* snap2 = nullptr;
+    float* snap3 = nullptr;
+};
+
+__device__ __forceinline__ int seq4_first(const SeqBatch4& b, int s) {
+    switch (s) {
+        case 0: return b.first0;
+        case 1: return b.first1;
+        case 2: return b.first2;
+        default: return b.first3;
+    }
+}
+
+__device__ __forceinline__ int seq4_rows(const SeqBatch4& b, int s) {
+    switch (s) {
+        case 0: return b.rows0;
+        case 1: return b.rows1;
+        case 2: return b.rows2;
+        default: return b.rows3;
+    }
+}
+
+__device__ __forceinline__ float* seq4_state(const SeqBatch4& b, int s) {
+    switch (s) {
+        case 0: return b.state0;
+        case 1: return b.state1;
+        case 2: return b.state2;
+        default: return b.state3;
+    }
+}
+
+__device__ __forceinline__ float* seq4_snap(const SeqBatch4& b, int s) {
+    switch (s) {
+        case 0: return b.snap0;
+        case 1: return b.snap1;
+        case 2: return b.snap2;
+        default: return b.snap3;
+    }
+}
+
+__device__ __forceinline__ float* conv4_past(const SeqConvBatch4& b, int s) {
+    switch (s) {
+        case 0: return b.past0;
+        case 1: return b.past1;
+        case 2: return b.past2;
+        default: return b.past3;
+    }
+}
+
+__device__ __forceinline__ float* conv4_snap(const SeqConvBatch4& b, int s) {
+    switch (s) {
+        case 0: return b.snap0;
+        case 1: return b.snap1;
+        case 2: return b.snap2;
+        default: return b.snap3;
+    }
+}
+
+inline SeqBatch4 pack_seq_batch4(const SeqBatch& s) noexcept {
+    SeqBatch4 out{};
+    out.n = s.n;
+    if (s.n > 0) { out.first0 = s.first[0]; out.rows0 = s.rows[0]; out.state0 = s.state[0]; out.snap0 = s.snap[0]; }
+    if (s.n > 1) { out.first1 = s.first[1]; out.rows1 = s.rows[1]; out.state1 = s.state[1]; out.snap1 = s.snap[1]; }
+    if (s.n > 2) { out.first2 = s.first[2]; out.rows2 = s.rows[2]; out.state2 = s.state[2]; out.snap2 = s.snap[2]; }
+    if (s.n > 3) { out.first3 = s.first[3]; out.rows3 = s.rows[3]; out.state3 = s.state[3]; out.snap3 = s.snap[3]; }
+    return out;
+}
+
+inline SeqConvBatch4 pack_seq_conv_batch4(const SeqConvBatch& c, int n) noexcept {
+    SeqConvBatch4 out{};
+    if (n > 0) { out.past0 = c.past[0]; out.snap0 = c.snap[0]; }
+    if (n > 1) { out.past1 = c.past[1]; out.snap1 = c.snap[1]; }
+    if (n > 2) { out.past2 = c.past[2]; out.snap2 = c.snap[2]; }
+    if (n > 3) { out.past3 = c.past[3]; out.snap3 = c.snap[3]; }
+    return out;
+}
+
+// Wave M10-A2: Zero-dynamic-index 8-slot scalar carriers for B=8 No-Draft (5..8 seqs/card).
+// Eliminates MTGPU backend lowering of 32-slot by-value SeqBatch/SeqConvBatch arrays into 248/254 VGPRs!
+struct SeqBatch8 {
+    int n = 0;
+    int first0 = 0, first1 = 0, first2 = 0, first3 = 0;
+    int first4 = 0, first5 = 0, first6 = 0, first7 = 0;
+    int rows0 = 0, rows1 = 0, rows2 = 0, rows3 = 0;
+    int rows4 = 0, rows5 = 0, rows6 = 0, rows7 = 0;
+    float* state0 = nullptr; float* state1 = nullptr; float* state2 = nullptr; float* state3 = nullptr;
+    float* state4 = nullptr; float* state5 = nullptr; float* state6 = nullptr; float* state7 = nullptr;
+    float* snap0 = nullptr;  float* snap1 = nullptr;  float* snap2 = nullptr;  float* snap3 = nullptr;
+    float* snap4 = nullptr;  float* snap5 = nullptr;  float* snap6 = nullptr;  float* snap7 = nullptr;
+};
+
+struct SeqConvBatch8 {
+    float* past0 = nullptr; float* past1 = nullptr; float* past2 = nullptr; float* past3 = nullptr;
+    float* past4 = nullptr; float* past5 = nullptr; float* past6 = nullptr; float* past7 = nullptr;
+    float* snap0 = nullptr; float* snap1 = nullptr; float* snap2 = nullptr; float* snap3 = nullptr;
+    float* snap4 = nullptr; float* snap5 = nullptr; float* snap6 = nullptr; float* snap7 = nullptr;
+};
+
+__device__ __forceinline__ int seq8_first(const SeqBatch8& b, int s) {
+    switch (s) {
+        case 0: return b.first0; case 1: return b.first1; case 2: return b.first2; case 3: return b.first3;
+        case 4: return b.first4; case 5: return b.first5; case 6: return b.first6; default: return b.first7;
+    }
+}
+
+__device__ __forceinline__ int seq8_rows(const SeqBatch8& b, int s) {
+    switch (s) {
+        case 0: return b.rows0; case 1: return b.rows1; case 2: return b.rows2; case 3: return b.rows3;
+        case 4: return b.rows4; case 5: return b.rows5; case 6: return b.rows6; default: return b.rows7;
+    }
+}
+
+__device__ __forceinline__ float* seq8_state(const SeqBatch8& b, int s) {
+    switch (s) {
+        case 0: return b.state0; case 1: return b.state1; case 2: return b.state2; case 3: return b.state3;
+        case 4: return b.state4; case 5: return b.state5; case 6: return b.state6; default: return b.state7;
+    }
+}
+
+__device__ __forceinline__ float* seq8_snap(const SeqBatch8& b, int s) {
+    switch (s) {
+        case 0: return b.snap0; case 1: return b.snap1; case 2: return b.snap2; case 3: return b.snap3;
+        case 4: return b.snap4; case 5: return b.snap5; case 6: return b.snap6; default: return b.snap7;
+    }
+}
+
+__device__ __forceinline__ float* conv8_past(const SeqConvBatch8& b, int s) {
+    switch (s) {
+        case 0: return b.past0; case 1: return b.past1; case 2: return b.past2; case 3: return b.past3;
+        case 4: return b.past4; case 5: return b.past5; case 6: return b.past6; default: return b.past7;
+    }
+}
+
+__device__ __forceinline__ float* conv8_snap(const SeqConvBatch8& b, int s) {
+    switch (s) {
+        case 0: return b.snap0; case 1: return b.snap1; case 2: return b.snap2; case 3: return b.snap3;
+        case 4: return b.snap4; case 5: return b.snap5; case 6: return b.snap6; default: return b.snap7;
+    }
+}
+
+inline SeqBatch8 pack_seq_batch8(const SeqBatch& s) noexcept {
+    SeqBatch8 out{};
+    out.n = s.n;
+    if (s.n > 0) { out.first0 = s.first[0]; out.rows0 = s.rows[0]; out.state0 = s.state[0]; out.snap0 = s.snap[0]; }
+    if (s.n > 1) { out.first1 = s.first[1]; out.rows1 = s.rows[1]; out.state1 = s.state[1]; out.snap1 = s.snap[1]; }
+    if (s.n > 2) { out.first2 = s.first[2]; out.rows2 = s.rows[2]; out.state2 = s.state[2]; out.snap2 = s.snap[2]; }
+    if (s.n > 3) { out.first3 = s.first[3]; out.rows3 = s.rows[3]; out.state3 = s.state[3]; out.snap3 = s.snap[3]; }
+    if (s.n > 4) { out.first4 = s.first[4]; out.rows4 = s.rows[4]; out.state4 = s.state[4]; out.snap4 = s.snap[4]; }
+    if (s.n > 5) { out.first5 = s.first[5]; out.rows5 = s.rows[5]; out.state5 = s.state[5]; out.snap5 = s.snap[5]; }
+    if (s.n > 6) { out.first6 = s.first[6]; out.rows6 = s.rows[6]; out.state6 = s.state[6]; out.snap6 = s.snap[6]; }
+    if (s.n > 7) { out.first7 = s.first[7]; out.rows7 = s.rows[7]; out.state7 = s.state[7]; out.snap7 = s.snap[7]; }
+    return out;
+}
+
+inline SeqConvBatch8 pack_seq_conv_batch8(const SeqConvBatch& c, int n) noexcept {
+    SeqConvBatch8 out{};
+    if (n > 0) { out.past0 = c.past[0]; out.snap0 = c.snap[0]; }
+    if (n > 1) { out.past1 = c.past[1]; out.snap1 = c.snap[1]; }
+    if (n > 2) { out.past2 = c.past[2]; out.snap2 = c.snap[2]; }
+    if (n > 3) { out.past3 = c.past[3]; out.snap3 = c.snap[3]; }
+    if (n > 4) { out.past4 = c.past[4]; out.snap4 = c.snap[4]; }
+    if (n > 5) { out.past5 = c.past[5]; out.snap5 = c.snap[5]; }
+    if (n > 6) { out.past6 = c.past[6]; out.snap6 = c.snap[6]; }
+    if (n > 7) { out.past7 = c.past[7]; out.snap7 = c.snap[7]; }
+    return out;
+}
+#endif
+
+#if defined(__MUSA_BUILD__)
 // Wave G5: 1-launch 0-cross-CTA-barrier GDN-Mega for 2:1 v_heads:k_heads (Qwen4: 32:16).
 // Each 512T CTA owns hk = blockIdx.x and its exact paired heads (h0=hk, h1=hk+k_heads),
 // fusing conv1d + SiLU + L2-norm + alpha/beta + zero-slot init + 4-slice recurrence +
@@ -2612,18 +2804,41 @@ __global__ void __launch_bounds__(kHeadDim, 8) leap_q4_conv_l2_gates_shfl_window
 // Thread mapping: 4 threads per row (row = tid >> 2 in 0..127, g = tid & 3 in 0..3).
 // Each thread holds 4 named uint4 registers (s0..s3 = 16 half2 = 32 FP16 elements) with 4-way coalesced
 // stride (k_block = p*4 + g, 8 contiguous FP16s/uint4 -> 100% coalesced 128B transactions, 0 B/thread LMEM!).
+// Wave M10-A2: Streaming 128-bit float4 LDS + per-word __half22float2 + __floats2half2_rn eliminates
+// 32 live f00..f37 FP32 registers across the pred warp reduction (drops VGPR 120-147 -> <=64-80, 0-ULP exact!).
 __device__ __forceinline__ float raw_fp16_dot8_decay(uint4 w, float dc, const float* __restrict__ k8) {
-    const float f0 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.x & 0xffffu))) * dc;
-    const float f1 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.x >> 16))) * dc;
-    const float f2 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.y & 0xffffu))) * dc;
-    const float f3 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.y >> 16))) * dc;
-    const float f4 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.z & 0xffffu))) * dc;
-    const float f5 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.z >> 16))) * dc;
-    const float f6 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.w & 0xffffu))) * dc;
-    const float f7 = __half2float(__ushort_as_half(static_cast<unsigned short>(w.w >> 16))) * dc;
-    float p = f0 * k8[0];
-    p = fmaf(f1, k8[1], p); p = fmaf(f2, k8[2], p); p = fmaf(f3, k8[3], p);
-    p = fmaf(f4, k8[4], p); p = fmaf(f5, k8[5], p); p = fmaf(f6, k8[6], p); p = fmaf(f7, k8[7], p);
+    const float4* k4 = reinterpret_cast<const float4*>(k8);
+    const float4 ka = k4[0];
+    const float4 kb = k4[1];
+    float p;
+    {
+        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&w.x));
+        const float f0 = v.x * dc;
+        const float f1 = v.y * dc;
+        p = f0 * ka.x;
+        p = fmaf(f1, ka.y, p);
+    }
+    {
+        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
+        const float f2 = v.x * dc;
+        const float f3 = v.y * dc;
+        p = fmaf(f2, ka.z, p);
+        p = fmaf(f3, ka.w, p);
+    }
+    {
+        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&w.z));
+        const float f4 = v.x * dc;
+        const float f5 = v.y * dc;
+        p = fmaf(f4, kb.x, p);
+        p = fmaf(f5, kb.y, p);
+    }
+    {
+        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&w.w));
+        const float f6 = v.x * dc;
+        const float f7 = v.y * dc;
+        p = fmaf(f6, kb.z, p);
+        p = fmaf(f7, kb.w, p);
+    }
     return p;
 }
 
@@ -2631,27 +2846,57 @@ __device__ __forceinline__ uint4 raw_fp16_update8_dotq(uint4 w, float dc, float 
                                                        const float* __restrict__ k8,
                                                        const float* __restrict__ q8,
                                                        float& o_acc) {
-    const float n0 = fmaf(delta, k8[0], __half2float(__ushort_as_half(static_cast<unsigned short>(w.x & 0xffffu))) * dc);
-    const float n1 = fmaf(delta, k8[1], __half2float(__ushort_as_half(static_cast<unsigned short>(w.x >> 16))) * dc);
-    const float n2 = fmaf(delta, k8[2], __half2float(__ushort_as_half(static_cast<unsigned short>(w.y & 0xffffu))) * dc);
-    const float n3 = fmaf(delta, k8[3], __half2float(__ushort_as_half(static_cast<unsigned short>(w.y >> 16))) * dc);
-    const float n4 = fmaf(delta, k8[4], __half2float(__ushort_as_half(static_cast<unsigned short>(w.z & 0xffffu))) * dc);
-    const float n5 = fmaf(delta, k8[5], __half2float(__ushort_as_half(static_cast<unsigned short>(w.z >> 16))) * dc);
-    const float n6 = fmaf(delta, k8[6], __half2float(__ushort_as_half(static_cast<unsigned short>(w.w & 0xffffu))) * dc);
-    const float n7 = fmaf(delta, k8[7], __half2float(__ushort_as_half(static_cast<unsigned short>(w.w >> 16))) * dc);
-    o_acc = fmaf(n0, q8[0], o_acc); o_acc = fmaf(n1, q8[1], o_acc);
-    o_acc = fmaf(n2, q8[2], o_acc); o_acc = fmaf(n3, q8[3], o_acc);
-    o_acc = fmaf(n4, q8[4], o_acc); o_acc = fmaf(n5, q8[5], o_acc);
-    o_acc = fmaf(n6, q8[6], o_acc); o_acc = fmaf(n7, q8[7], o_acc);
+    const float4* k4 = reinterpret_cast<const float4*>(k8);
+    const float4* q4 = reinterpret_cast<const float4*>(q8);
+    const float4 ka = k4[0];
+    const float4 kb = k4[1];
+    const float4 qa = q4[0];
+    const float4 qb = q4[1];
     uint4 out_w;
-    out_w.x = static_cast<unsigned>(__half_as_ushort(__float2half_rn(n0))) |
-              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(n1))) << 16);
-    out_w.y = static_cast<unsigned>(__half_as_ushort(__float2half_rn(n2))) |
-              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(n3))) << 16);
-    out_w.z = static_cast<unsigned>(__half_as_ushort(__float2half_rn(n4))) |
-              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(n5))) << 16);
-    out_w.w = static_cast<unsigned>(__half_as_ushort(__float2half_rn(n6))) |
-              (static_cast<unsigned>(__half_as_ushort(__float2half_rn(n7))) << 16);
+    {
+        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&w.x));
+        const float f0 = v.x * dc;
+        const float f1 = v.y * dc;
+        const float n0 = fmaf(delta, ka.x, f0);
+        const float n1 = fmaf(delta, ka.y, f1);
+        o_acc = fmaf(n0, qa.x, o_acc);
+        o_acc = fmaf(n1, qa.y, o_acc);
+        const __half2 h = __floats2half2_rn(n0, n1);
+        out_w.x = *reinterpret_cast<const unsigned int*>(&h);
+    }
+    {
+        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
+        const float f2 = v.x * dc;
+        const float f3 = v.y * dc;
+        const float n2 = fmaf(delta, ka.z, f2);
+        const float n3 = fmaf(delta, ka.w, f3);
+        o_acc = fmaf(n2, qa.z, o_acc);
+        o_acc = fmaf(n3, qa.w, o_acc);
+        const __half2 h = __floats2half2_rn(n2, n3);
+        out_w.y = *reinterpret_cast<const unsigned int*>(&h);
+    }
+    {
+        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&w.z));
+        const float f4 = v.x * dc;
+        const float f5 = v.y * dc;
+        const float n4 = fmaf(delta, kb.x, f4);
+        const float n5 = fmaf(delta, kb.y, f5);
+        o_acc = fmaf(n4, qb.x, o_acc);
+        o_acc = fmaf(n5, qb.y, o_acc);
+        const __half2 h = __floats2half2_rn(n4, n5);
+        out_w.z = *reinterpret_cast<const unsigned int*>(&h);
+    }
+    {
+        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&w.w));
+        const float f6 = v.x * dc;
+        const float f7 = v.y * dc;
+        const float n6 = fmaf(delta, kb.z, f6);
+        const float n7 = fmaf(delta, kb.w, f7);
+        o_acc = fmaf(n6, qb.z, o_acc);
+        o_acc = fmaf(n7, qb.w, o_acc);
+        const __half2 h = __floats2half2_rn(n6, n7);
+        out_w.w = *reinterpret_cast<const unsigned int*>(&h);
+    }
     return out_w;
 }
 
@@ -2704,7 +2949,160 @@ __global__ void __launch_bounds__(512) leap_gdn_fp32_to_raw_fp16_musa_kernel(
     }
 }
 
-template <bool USE_SEQS = false>
+template <bool INLINE_L2_QK, bool WRITE_Q8>
+__device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
+    const float* __restrict__ qkv_p,
+    const float* __restrict__ dec_p,
+    const float* __restrict__ shr_p,
+    float* __restrict__ state_h,
+    float* __restrict__ out_p,
+    const float* __restrict__ z_p,
+    std::size_t z_row_stride,
+    const float* __restrict__ o_norm,
+    void* __restrict__ q8_p,
+    int h, int k_heads, int v_heads, int rows,
+    float eps, bool output_sigmoid,
+    float* __restrict__ snap_state_h, std::size_t snap_stride, unsigned snaps) {
+    const int tid = int(threadIdx.x);
+    const int hk = h % k_heads;
+    const int row = tid >> 2;
+    const int g = tid & 3;
+    const std::size_t d_inner = std::size_t(v_heads) * kHeadDim;
+    const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(v_heads)) * kHeadDim;
+
+    __half2* sh_h2 = reinterpret_cast<__half2*>(state_h);
+    uint4* sp = reinterpret_cast<uint4*>(sh_h2) + std::size_t(row) * 16u;
+    uint4 s0 = sp[g];
+    uint4 s1 = sp[4 + g];
+    uint4 s2 = sp[8 + g];
+    uint4 s3 = sp[12 + g];
+
+    __shared__ float s_q[kHeadDim];
+    __shared__ float s_k[kHeadDim];
+    __shared__ float s_v[kHeadDim];
+    __shared__ float s_out[kHeadDim];
+    __shared__ float s_warp[16];
+
+    const int k_off0 = g * 8;
+    const int k_off1 = (4 + g) * 8;
+    const int k_off2 = (8 + g) * 8;
+    const int k_off3 = (12 + g) * 8;
+
+    for (int t = 0; t < rows; ++t) {
+        const float* qkv_t = qkv_p + std::size_t(t) * row_n;
+        float qk_val = 0.0f;
+        if (tid < kHeadDim) {
+            qk_val = qkv_t[hk * kHeadDim + tid];
+            if constexpr (!INLINE_L2_QK) s_q[tid] = qk_val;
+        } else if (tid < 2 * kHeadDim) {
+            qk_val = qkv_t[(hk + k_heads) * kHeadDim + (tid - kHeadDim)];
+            if constexpr (!INLINE_L2_QK) s_k[tid - kHeadDim] = qk_val;
+        } else if (tid < 3 * kHeadDim) {
+            s_v[tid - 2 * kHeadDim] = qkv_t[(2 * k_heads + h) * kHeadDim + (tid - 2 * kHeadDim)];
+        }
+        if constexpr (INLINE_L2_QK) {
+            float sq = qk_val * qk_val;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+            if ((tid & 31) == 0 && tid < 2 * kHeadDim) s_warp[tid >> 5] = sq;
+            __syncthreads();
+            if (tid < kHeadDim) {
+                const float ss = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);
+                s_q[tid] = qk_val * rsqrtf(ss + eps) * (1.0f / sqrtf(float(kHeadDim)));
+            } else if (tid < 2 * kHeadDim) {
+                const float ss = (s_warp[4] + s_warp[5]) + (s_warp[6] + s_warp[7]);
+                s_k[tid - kHeadDim] = qk_val * rsqrtf(ss + eps);
+            }
+            __syncthreads();
+        } else {
+            __syncthreads();
+        }
+
+        const float dc = dec_p[std::size_t(t) * std::size_t(v_heads) + h];
+        const float sh = shr_p[std::size_t(t) * std::size_t(v_heads) + h];
+
+        // Wave M10-A2: Streaming FP16 unpack/update (drops 32 live f00..f37 VGPRs -> <=64-80 VGPR, 0-LMEM, 0-ULP!)
+        float pred = raw_fp16_dot8_decay(s0, dc, s_k + k_off0)
+                   + raw_fp16_dot8_decay(s1, dc, s_k + k_off1)
+                   + raw_fp16_dot8_decay(s2, dc, s_k + k_off2)
+                   + raw_fp16_dot8_decay(s3, dc, s_k + k_off3);
+        pred += __shfl_xor_sync(0xffffffffu, pred, 1);
+        pred += __shfl_xor_sync(0xffffffffu, pred, 2);
+
+        const float delta = (s_v[row] - pred) * sh;
+        float o = 0.0f;
+        s0 = raw_fp16_update8_dotq(s0, dc, delta, s_k + k_off0, s_q + k_off0, o);
+        s1 = raw_fp16_update8_dotq(s1, dc, delta, s_k + k_off1, s_q + k_off1, o);
+        s2 = raw_fp16_update8_dotq(s2, dc, delta, s_k + k_off2, s_q + k_off2, o);
+        s3 = raw_fp16_update8_dotq(s3, dc, delta, s_k + k_off3, s_q + k_off3, o);
+        o += __shfl_xor_sync(0xffffffffu, o, 1);
+        o += __shfl_xor_sync(0xffffffffu, o, 2);
+
+        if (g == 0) s_out[row] = o;
+        float z_val = 0.0f;
+        float on_val = 0.0f;
+        if (tid < kHeadDim) {
+            z_val = z_p[std::size_t(t) * z_row_stride + std::size_t(h) * kHeadDim + tid];
+            on_val = o_norm[tid];
+        }
+        __syncthreads();
+
+        // Wave M5-B1: Disjoint s_warp[8..11] for RMSNorm breaks WAR with next-row INLINE_L2_QK s_warp[0..7],
+        // eliminating the inter-row __syncthreads() across rows >= 2 with zero extra SMEM!
+        float o_val = 0.0f;
+        if (tid < kHeadDim) {
+            o_val = s_out[tid];
+            float o_sq = o_val * o_val;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) o_sq += __shfl_xor_sync(0xffffffffu, o_sq, off);
+            if ((tid & 31) == 0) s_warp[8 + (tid >> 5)] = o_sq;
+        }
+        __syncthreads();
+
+        float val = 0.0f;
+        const std::size_t out_base = std::size_t(t) * d_inner + std::size_t(h) * kHeadDim;
+        if (tid < kHeadDim) {
+            const float sum = (s_warp[8] + s_warp[9]) + (s_warp[10] + s_warp[11]);
+            val = o_val * rsqrtf(sum / float(kHeadDim) + eps) * on_val * dev_output_gate(z_val, output_sigmoid);
+            out_p[out_base + tid] = val;
+        }
+        if constexpr (WRITE_Q8) {
+            if (q8_p && tid < kHeadDim) {
+                float amax = fabsf(val);
+                float qsum = val;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                    qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+                }
+                auto* blocks = static_cast<LeapQ8Block*>(q8_p) + out_base / 32;
+                const float d_q = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+                const std::int8_t q_i = strata::kernels::q8_1_quant(val, d_q, amax);
+                const float fs = strata::kernels::q8_1_finite(qsum);
+                const int b = tid >> 5;
+                blocks[b].qs[tid & 31] = q_i;
+                if ((tid & 31) == 0) {
+                    blocks[b].d = static_cast<std::uint16_t>(__half_as_ushort(__float2half(d_q)));
+                    blocks[b].s = static_cast<std::uint16_t>(__half_as_ushort(__float2half(fs)));
+                }
+            }
+        }
+        if (float* dst_snap = leap_snap_of(snap_state_h, snap_stride, snaps, t)) {
+            uint4* snp = reinterpret_cast<uint4*>(dst_snap) + std::size_t(row) * 16u;
+            snp[g] = s0;
+            snp[4 + g] = s1;
+            snp[8 + g] = s2;
+            snp[12 + g] = s3;
+        }
+    }
+
+    sp[g] = s0;
+    sp[4 + g] = s1;
+    sp[8 + g] = s2;
+    sp[12 + g] = s3;
+}
+
+template <bool USE_SEQS = false, bool INLINE_L2_QK = false, bool WRITE_Q8 = true>
 __global__ void __launch_bounds__(512) leap_q4_gdn_raw_fp16_head32_512_musa_kernel(
     const float* __restrict__ qkv,
     const float* __restrict__ decay,
@@ -2736,7 +3134,7 @@ __global__ void __launch_bounds__(512) leap_q4_gdn_raw_fp16_head32_512_musa_kern
     const float* shr_p = share;
     float* out_p = out;
     const float* z_p = z_base;
-    void* q8_p = out_q8;
+    void* q8_p = WRITE_Q8 ? out_q8 : nullptr;
 
     if constexpr (USE_SEQS) {
         const int s = int(blockIdx.y);
@@ -2751,7 +3149,9 @@ __global__ void __launch_bounds__(512) leap_q4_gdn_raw_fp16_head32_512_musa_kern
         shr_p = share + std::size_t(first) * std::size_t(v_heads);
         out_p = out + std::size_t(first) * d_inner;
         z_p = z_base + std::size_t(first) * z_row_stride;
-        q8_p = out_q8 ? (static_cast<LeapQ8Block*>(out_q8) + (std::size_t(first) * d_inner) / 32) : nullptr;
+        if constexpr (WRITE_Q8) {
+            q8_p = out_q8 ? (static_cast<LeapQ8Block*>(out_q8) + (std::size_t(first) * d_inner) / 32) : nullptr;
+        }
     } else {
         state_h = state_fp16 + std::size_t(h) * kRawFp16HeadFloats;
         snap_state_h = snap_state ? (snap_state + std::size_t(h) * kRawFp16HeadFloats) : nullptr;
@@ -2777,18 +3177,38 @@ __global__ void __launch_bounds__(512) leap_q4_gdn_raw_fp16_head32_512_musa_kern
 
     for (int t = 0; t < rows; ++t) {
         const float* qkv_t = qkv_p + std::size_t(t) * row_n;
+        float qk_val = 0.0f;
         if (tid < kHeadDim) {
-            s_q[tid] = qkv_t[hk * kHeadDim + tid];
+            qk_val = qkv_t[hk * kHeadDim + tid];
+            if constexpr (!INLINE_L2_QK) s_q[tid] = qk_val;
         } else if (tid < 2 * kHeadDim) {
-            s_k[tid - kHeadDim] = qkv_t[(hk + k_heads) * kHeadDim + (tid - kHeadDim)];
+            qk_val = qkv_t[(hk + k_heads) * kHeadDim + (tid - kHeadDim)];
+            if constexpr (!INLINE_L2_QK) s_k[tid - kHeadDim] = qk_val;
         } else if (tid < 3 * kHeadDim) {
             s_v[tid - 2 * kHeadDim] = qkv_t[(2 * k_heads + h) * kHeadDim + (tid - 2 * kHeadDim)];
         }
-        __syncthreads();
+        if constexpr (INLINE_L2_QK) {
+            float sq = qk_val * qk_val;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+            if ((tid & 31) == 0 && tid < 2 * kHeadDim) s_warp[tid >> 5] = sq;
+            __syncthreads();
+            if (tid < kHeadDim) {
+                const float ss = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);
+                s_q[tid] = qk_val * rsqrtf(ss + eps) * (1.0f / sqrtf(float(kHeadDim)));
+            } else if (tid < 2 * kHeadDim) {
+                const float ss = (s_warp[4] + s_warp[5]) + (s_warp[6] + s_warp[7]);
+                s_k[tid - kHeadDim] = qk_val * rsqrtf(ss + eps);
+            }
+            __syncthreads();
+        } else {
+            __syncthreads();
+        }
 
         const float dc = dec_p[std::size_t(t) * std::size_t(v_heads) + h];
         const float sh = shr_p[std::size_t(t) * std::size_t(v_heads) + h];
 
+        // Wave M10-A2: Streaming FP16 unpack/update (drops 32 live f00..f37 VGPRs -> <=64-80 VGPR, 0-LMEM, 0-ULP!)
         float pred = raw_fp16_dot8_decay(s0, dc, s_k + k_off0)
                    + raw_fp16_dot8_decay(s1, dc, s_k + k_off1)
                    + raw_fp16_dot8_decay(s2, dc, s_k + k_off2)
@@ -2806,32 +3226,42 @@ __global__ void __launch_bounds__(512) leap_q4_gdn_raw_fp16_head32_512_musa_kern
         o += __shfl_xor_sync(0xffffffffu, o, 2);
 
         if (g == 0) s_out[row] = o;
+        float z_val = 0.0f;
+        float on_val = 0.0f;
+        if (tid < kHeadDim) {
+            z_val = z_p[std::size_t(t) * z_row_stride + std::size_t(h) * kHeadDim + tid];
+            on_val = o_norm[tid];
+        }
         __syncthreads();
 
-        const float o_val = (tid < kHeadDim) ? s_out[tid] : 0.0f;
-        float o_sq = o_val * o_val;
+        // Wave M5-B1: Disjoint s_warp[8..11] for RMSNorm breaks WAR with next-row INLINE_L2_QK s_warp[0..7],
+        // eliminating the inter-row __syncthreads() across rows >= 2 with zero extra SMEM!
+        float o_val = 0.0f;
+        if (tid < kHeadDim) {
+            o_val = s_out[tid];
+            float o_sq = o_val * o_val;
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) o_sq += __shfl_xor_sync(0xffffffffu, o_sq, off);
-        if ((tid & 31) == 0) s_warp[tid >> 5] = o_sq;
+            for (int off = 16; off > 0; off >>= 1) o_sq += __shfl_xor_sync(0xffffffffu, o_sq, off);
+            if ((tid & 31) == 0) s_warp[8 + (tid >> 5)] = o_sq;
+        }
         __syncthreads();
 
         float val = 0.0f;
         const std::size_t out_base = std::size_t(t) * d_inner + std::size_t(h) * kHeadDim;
         if (tid < kHeadDim) {
-            const float sum = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);
-            const float z_val = z_p[std::size_t(t) * z_row_stride + std::size_t(h) * kHeadDim + tid];
-            val = o_val * rsqrtf(sum / float(kHeadDim) + eps) * o_norm[tid] * dev_output_gate(z_val, output_sigmoid);
+            const float sum = (s_warp[8] + s_warp[9]) + (s_warp[10] + s_warp[11]);
+            val = o_val * rsqrtf(sum / float(kHeadDim) + eps) * on_val * dev_output_gate(z_val, output_sigmoid);
             out_p[out_base + tid] = val;
         }
-        if (q8_p) {
-            float amax = fabsf(val);
-            float qsum = val;
+        if constexpr (WRITE_Q8) {
+            if (q8_p && tid < kHeadDim) {
+                float amax = fabsf(val);
+                float qsum = val;
 #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-                qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
-            }
-            if (tid < kHeadDim) {
+                for (int off = 16; off > 0; off >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                    qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+                }
                 auto* blocks = static_cast<LeapQ8Block*>(q8_p) + out_base / 32;
                 const float d_q = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
                 const std::int8_t q_i = strata::kernels::q8_1_quant(val, d_q, amax);
@@ -2851,13 +3281,232 @@ __global__ void __launch_bounds__(512) leap_q4_gdn_raw_fp16_head32_512_musa_kern
             snp[8 + g] = s2;
             snp[12 + g] = s3;
         }
-        if (t + 1 < rows) __syncthreads();
     }
 
     sp[g] = s0;
     sp[4 + g] = s1;
     sp[8 + g] = s2;
     sp[12 + g] = s3;
+}
+
+// Wave M10-Q3: Zero-atomic, zero-SLC-barrier 1-pass Split-V GDN Raw-FP16 state kernel.
+// V2 (64x512T, 2 CTA/MP = 32 warps/MP, SMEM 1,568 B) and V4 (128x256T, 4 CTA/MP = 32 warps/MP, SMEM 1,312 B).
+// 8 threads/row halves live FP16 state VGPRs (4 -> 2 uint4 = 8 VGPR, 0 LMEM) and applies exact
+// multiplicative commutativity `o * o_norm * dev_output_gate(z)` once per head here (eliminating 64x
+// redundant z/expf in wo), emitting 4x32-row partial sum-of-squares `ss_out[rows, v_heads, 4]` for wo inv_rms.
+template <int V_SPLITS, int BLOCK_T>
+__global__ void __launch_bounds__(BLOCK_T, BLOCK_T == 256 ? 4 : 2)
+leap_q4_gdn_fp16_splitv_scaled_musa_kernel(
+    const float* __restrict__ qkv,
+    const float* __restrict__ decay,
+    const float* __restrict__ share,
+    float* __restrict__ state_fp16,
+    float* __restrict__ out,
+    float* __restrict__ ss_out,
+    const float* __restrict__ z_base,
+    std::size_t z_row_stride,
+    const float* __restrict__ o_norm,
+    int k_heads, int v_heads, int rows,
+    float eps, bool output_sigmoid,
+    float* __restrict__ snap_state, std::size_t snap_stride, unsigned snaps) {
+    static_assert((V_SPLITS == 2 && BLOCK_T == 512) || (V_SPLITS == 4 && BLOCK_T == 256),
+                  "leap_q4_gdn_fp16_splitv_scaled_musa_kernel requires (2, 512) or (4, 256)");
+    constexpr int kRowsPerCta = kHeadDim / V_SPLITS;
+    const int h = int(blockIdx.x);
+    const int sub_v = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int hk = h % k_heads;
+    const int local_r = tid >> 3;
+    const int v0 = sub_v * kRowsPerCta;
+    const int row = v0 + local_r;
+    const int g = tid & 7;
+    const std::size_t d_inner = std::size_t(v_heads) * kHeadDim;
+    const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(v_heads)) * kHeadDim;
+
+    float* const state_h = state_fp16 + std::size_t(h) * kRawFp16HeadFloats;
+    float* const snap_state_h = snap_state ? (snap_state + std::size_t(h) * kRawFp16HeadFloats) : nullptr;
+
+    __half2* sh_h2 = reinterpret_cast<__half2*>(state_h);
+    uint4* sp = reinterpret_cast<uint4*>(sh_h2) + std::size_t(row) * 16u;
+    uint4 s0 = sp[g];
+    uint4 s1 = sp[8 + g];
+
+    __shared__ float s_q[kHeadDim];
+    __shared__ float s_k[kHeadDim];
+    __shared__ float s_v[kRowsPerCta];
+    __shared__ float s_out[kRowsPerCta];
+    __shared__ float s_warp[8];
+
+    const int k_off0 = g * 8;
+    const int k_off1 = (8 + g) * 8;
+
+    for (int t = 0; t < rows; ++t) {
+        const float* qkv_t = qkv + std::size_t(t) * row_n;
+        float qk_val = 0.0f;
+        if (tid < kHeadDim) {
+            qk_val = qkv_t[hk * kHeadDim + tid];
+        } else if (tid < 2 * kHeadDim) {
+            qk_val = qkv_t[(hk + k_heads) * kHeadDim + (tid - kHeadDim)];
+        }
+        if constexpr (BLOCK_T == 512) {
+            if (tid >= 2 * kHeadDim && tid < 2 * kHeadDim + kRowsPerCta) {
+                const int lv = tid - 2 * kHeadDim;
+                s_v[lv] = qkv_t[(2 * k_heads + h) * kHeadDim + v0 + lv];
+            }
+        } else {
+            if (tid < kRowsPerCta) {
+                s_v[tid] = qkv_t[(2 * k_heads + h) * kHeadDim + v0 + tid];
+            }
+        }
+        float sq = qk_val * qk_val;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+        if ((tid & 31) == 0 && tid < 2 * kHeadDim) s_warp[tid >> 5] = sq;
+        __syncthreads();
+
+        if (tid < kHeadDim) {
+            const float ss = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);
+            s_q[tid] = qk_val * rsqrtf(ss + eps) * (1.0f / sqrtf(float(kHeadDim)));
+        } else if (tid < 2 * kHeadDim) {
+            const float ss = (s_warp[4] + s_warp[5]) + (s_warp[6] + s_warp[7]);
+            s_k[tid - kHeadDim] = qk_val * rsqrtf(ss + eps);
+        }
+        __syncthreads();
+
+        const float dc = decay[std::size_t(t) * std::size_t(v_heads) + h];
+        const float sh = share[std::size_t(t) * std::size_t(v_heads) + h];
+
+        float pred = raw_fp16_dot8_decay(s0, dc, s_k + k_off0)
+                   + raw_fp16_dot8_decay(s1, dc, s_k + k_off1);
+        pred += __shfl_xor_sync(0xffffffffu, pred, 1);
+        pred += __shfl_xor_sync(0xffffffffu, pred, 2);
+        pred += __shfl_xor_sync(0xffffffffu, pred, 4);
+
+        const float delta = (s_v[local_r] - pred) * sh;
+        float o = 0.0f;
+        s0 = raw_fp16_update8_dotq(s0, dc, delta, s_k + k_off0, s_q + k_off0, o);
+        s1 = raw_fp16_update8_dotq(s1, dc, delta, s_k + k_off1, s_q + k_off1, o);
+        o += __shfl_xor_sync(0xffffffffu, o, 1);
+        o += __shfl_xor_sync(0xffffffffu, o, 2);
+        o += __shfl_xor_sync(0xffffffffu, o, 4);
+
+        if (g == 0) s_out[local_r] = o;
+        float z_val = 0.0f;
+        float on_val = 0.0f;
+        if (tid < kRowsPerCta) {
+            z_val = z_base[std::size_t(t) * z_row_stride + std::size_t(h) * kHeadDim + v0 + tid];
+            on_val = o_norm[v0 + tid];
+        }
+        __syncthreads();
+
+        if (tid < kRowsPerCta) {
+            const float o_val = s_out[tid];
+            float o_sq = o_val * o_val;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) o_sq += __shfl_xor_sync(0xffffffffu, o_sq, off);
+            if ((tid & 31) == 0) {
+                const int seg = (V_SPLITS == 2) ? (sub_v * 2 + (tid >> 5)) : sub_v;
+                ss_out[(std::size_t(t) * std::size_t(v_heads) + std::size_t(h)) * 4u + std::size_t(seg)] = o_sq;
+            }
+            const std::size_t out_idx = std::size_t(t) * d_inner + std::size_t(h) * kHeadDim + std::size_t(v0 + tid);
+            out[out_idx] = o_val * on_val * dev_output_gate(z_val, output_sigmoid);
+        }
+
+        if (float* dst_snap = leap_snap_of(snap_state_h, snap_stride, snaps, t)) {
+            uint4* snp = reinterpret_cast<uint4*>(dst_snap) + std::size_t(row) * 16u;
+            snp[g] = s0;
+            snp[8 + g] = s1;
+        }
+    }
+
+    sp[g] = s0;
+    sp[8 + g] = s1;
+}
+
+// Wave M8-B2 + Wave M10-S4B: 4-slot scalar multi-seq kernel (0 dynamic array indexing -> drops VGPR 248 -> ~120, 0 B LMEM, 0-ULP!).
+// INLINE_L2_QK=true enables O-07 seqs4 state-only path (skipping standalone conv_norm_gates_seqs4 kernel).
+template <bool WRITE_Q8 = true, bool INLINE_L2_QK = false>
+__global__ void __launch_bounds__(512) leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel(
+    const float* __restrict__ qkv,
+    const float* __restrict__ decay,
+    const float* __restrict__ share,
+    SeqBatch4 seqs4,
+    float* __restrict__ out,
+    const float* __restrict__ z_base,
+    std::size_t z_row_stride,
+    const float* __restrict__ o_norm,
+    void* __restrict__ out_q8,
+    int k_heads, int v_heads,
+    float eps, bool output_sigmoid) {
+    const int s = int(blockIdx.y);
+    if (s >= seqs4.n) return;
+    const int h = int(blockIdx.x);
+    const std::size_t d_inner = std::size_t(v_heads) * kHeadDim;
+    const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(v_heads)) * kHeadDim;
+
+    const int first = seq4_first(seqs4, s);
+    const int rows = seq4_rows(seqs4, s);
+    float* state_base = seq4_state(seqs4, s);
+    float* snap_base = seq4_snap(seqs4, s);
+    float* state_h = state_base + std::size_t(h) * kRawFp16HeadFloats;
+    float* snap_state_h = snap_base ? (snap_base + std::size_t(h) * kRawFp16HeadFloats) : nullptr;
+    const unsigned snaps = snap_base ? 1u : 0u;
+    const float* qkv_p = qkv + std::size_t(first) * row_n;
+    const float* dec_p = decay + std::size_t(first) * std::size_t(v_heads);
+    const float* shr_p = share + std::size_t(first) * std::size_t(v_heads);
+    float* out_p = out + std::size_t(first) * d_inner;
+    const float* z_p = z_base + std::size_t(first) * z_row_stride;
+    void* q8_p = nullptr;
+    if constexpr (WRITE_Q8) {
+        q8_p = out_q8 ? (static_cast<LeapQ8Block*>(out_q8) + (std::size_t(first) * d_inner) / 32) : nullptr;
+    }
+
+    leap_q4_gdn_raw_fp16_head32_512_musa_body<INLINE_L2_QK, WRITE_Q8>(
+        qkv_p, dec_p, shr_p, state_h, out_p, z_p, z_row_stride, o_norm, q8_p,
+        h, k_heads, v_heads, rows, eps, output_sigmoid, snap_state_h, 0u, snaps);
+}
+
+// Wave M10-A2: 8-slot scalar multi-seq kernel for B=8 No-Draft (5..8 seqs/card, 0 dynamic array indexing ->
+// eliminates 32-slot 248 VGPR cliff, 0 B LMEM, streaming FP16 0-ULP!).
+template <bool WRITE_Q8 = true>
+__global__ void __launch_bounds__(512) leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel(
+    const float* __restrict__ qkv,
+    const float* __restrict__ decay,
+    const float* __restrict__ share,
+    SeqBatch8 seqs8,
+    float* __restrict__ out,
+    const float* __restrict__ z_base,
+    std::size_t z_row_stride,
+    const float* __restrict__ o_norm,
+    void* __restrict__ out_q8,
+    int k_heads, int v_heads,
+    float eps, bool output_sigmoid) {
+    const int s = int(blockIdx.y);
+    if (s >= seqs8.n) return;
+    const int h = int(blockIdx.x);
+    const std::size_t d_inner = std::size_t(v_heads) * kHeadDim;
+    const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(v_heads)) * kHeadDim;
+
+    const int first = seq8_first(seqs8, s);
+    const int rows = seq8_rows(seqs8, s);
+    float* state_base = seq8_state(seqs8, s);
+    float* snap_base = seq8_snap(seqs8, s);
+    float* state_h = state_base + std::size_t(h) * kRawFp16HeadFloats;
+    float* snap_state_h = snap_base ? (snap_base + std::size_t(h) * kRawFp16HeadFloats) : nullptr;
+    const unsigned snaps = snap_base ? 1u : 0u;
+    const float* qkv_p = qkv + std::size_t(first) * row_n;
+    const float* dec_p = decay + std::size_t(first) * std::size_t(v_heads);
+    const float* shr_p = share + std::size_t(first) * std::size_t(v_heads);
+    float* out_p = out + std::size_t(first) * d_inner;
+    const float* z_p = z_base + std::size_t(first) * z_row_stride;
+    void* q8_p = nullptr;
+    if constexpr (WRITE_Q8) {
+        q8_p = out_q8 ? (static_cast<LeapQ8Block*>(out_q8) + (std::size_t(first) * d_inner) / 32) : nullptr;
+    }
+
+    leap_q4_gdn_raw_fp16_head32_512_musa_body<false, WRITE_Q8>(
+        qkv_p, dec_p, shr_p, state_h, out_p, z_p, z_row_stride, o_norm, q8_p,
+        h, k_heads, v_heads, rows, eps, output_sigmoid, snap_state_h, 0u, snaps);
 }
 
 // Wave K (Road 2A): Single-launch 32-CTA x 512T fully-fused GDN Mega kernel on MUSA.
@@ -4880,12 +5529,15 @@ inline bool musa_gdn_head32_enabled() noexcept {
 #endif
 
 template <bool InitSkinny>
-__global__ void __launch_bounds__(kHeadDim) leap_q4_conv_norm_gates_seqs_kernel(
+__device__ __forceinline__ void leap_q4_conv_norm_gates_seq_body(
     const float* __restrict__ qkv_gate,
     const float* __restrict__ beta_alpha,
     const float* __restrict__ conv_w,
-    const SeqConvBatch conv_batch,
-    const SeqBatch seqs,
+    float* __restrict__ past_seq,
+    float* __restrict__ snap_seq,
+    float* __restrict__ state_seq,
+    int first,
+    int cnt,
     float* __restrict__ qkv_tmp,
     float* __restrict__ alpha_tmp,
     float* __restrict__ beta_tmp,
@@ -4895,16 +5547,14 @@ __global__ void __launch_bounds__(kHeadDim) leap_q4_conv_norm_gates_seqs_kernel(
     int k_heads,
     float norm_eps,
     int rank) {
-    const int g = blockIdx.x, seq = blockIdx.y, tid = threadIdx.x;
-    if (seq >= seqs.n) return;
+    const int g = blockIdx.x, tid = threadIdx.x;
     const int conv_heads = 2 * k_heads + n_head;
     if (g >= conv_heads) return;
     const std::size_t conv_dim = std::size_t(conv_heads) * kHeadDim;
     const std::size_t d_inner = std::size_t(n_head) * kHeadDim;
     const std::size_t qg_stride = conv_dim + d_inner;
-    const int first = seqs.first[seq], cnt = seqs.rows[seq];
     const int c = g * kHeadDim + tid;
-    float* p = conv_batch.past[seq] + std::size_t(3) * c;
+    float* p = past_seq + std::size_t(3) * c;
     const float* w = conv_w + std::size_t(4) * c;
     float s0 = p[0], s1 = p[1], s2 = p[2];
     __shared__ float part[4];
@@ -4916,8 +5566,8 @@ __global__ void __launch_bounds__(kHeadDim) leap_q4_conv_norm_gates_seqs_kernel(
         s0 = s1;
         s1 = s2;
         s2 = x;
-        if (r == 0 && conv_batch.snap[seq]) {
-            float* ps = conv_batch.snap[seq] + std::size_t(3) * c;
+        if (r == 0 && snap_seq) {
+            float* ps = snap_seq + std::size_t(3) * c;
             ps[0] = s0;
             ps[1] = s1;
             ps[2] = s2;
@@ -4943,7 +5593,7 @@ __global__ void __launch_bounds__(kHeadDim) leap_q4_conv_norm_gates_seqs_kernel(
     if constexpr (InitSkinny) {
         if (g >= 2 * k_heads) {
             const int h = g - 2 * k_heads;
-            auto* ph = reinterpret_cast<PackedHead*>(seqs.state[seq] + std::size_t(h) * kPackedHeadFloats);
+            auto* ph = reinterpret_cast<PackedHead*>(state_seq + std::size_t(h) * kPackedHeadFloats);
             if (ph->hdr.magic != kPackMagic && zero_slot(reinterpret_cast<const float*>(ph))) {
                 if (tid == 0) ph->hdr = {kPackMagic, 0, static_cast<unsigned>(rank)};
                 for (auto& sm : ph->smooth) sm[tid] = dev_bits_half(1.0f);
@@ -4953,6 +5603,76 @@ __global__ void __launch_bounds__(kHeadDim) leap_q4_conv_norm_gates_seqs_kernel(
         }
     }
 }
+
+template <bool InitSkinny>
+__global__ void __launch_bounds__(kHeadDim) leap_q4_conv_norm_gates_seqs_kernel(
+    const float* __restrict__ qkv_gate,
+    const float* __restrict__ beta_alpha,
+    const float* __restrict__ conv_w,
+    const SeqConvBatch conv_batch,
+    const SeqBatch seqs,
+    float* __restrict__ qkv_tmp,
+    float* __restrict__ alpha_tmp,
+    float* __restrict__ beta_tmp,
+    const float* __restrict__ dt,
+    const float* __restrict__ a,
+    int n_head,
+    int k_heads,
+    float norm_eps,
+    int rank) {
+    const int seq = blockIdx.y;
+    if (seq >= seqs.n) return;
+    leap_q4_conv_norm_gates_seq_body<InitSkinny>(
+        qkv_gate, beta_alpha, conv_w, conv_batch.past[seq], conv_batch.snap[seq], seqs.state[seq],
+        seqs.first[seq], seqs.rows[seq], qkv_tmp, alpha_tmp, beta_tmp, dt, a, n_head, k_heads, norm_eps, rank);
+}
+
+#if defined(__MUSA_BUILD__)
+// Wave M8-B2: 4-slot scalar conv+norm+gates kernel (0 dynamic array indexing -> drops VGPR 254 -> ~25, 0 B LMEM, 0-ULP!).
+__global__ void __launch_bounds__(kHeadDim) leap_q4_conv_norm_gates_seqs4_kernel(
+    const float* __restrict__ qkv_gate,
+    const float* __restrict__ beta_alpha,
+    const float* __restrict__ conv_w,
+    const SeqConvBatch4 conv4,
+    const SeqBatch4 seqs4,
+    float* __restrict__ qkv_tmp,
+    float* __restrict__ alpha_tmp,
+    float* __restrict__ beta_tmp,
+    const float* __restrict__ dt,
+    const float* __restrict__ a,
+    int n_head,
+    int k_heads,
+    float norm_eps) {
+    const int seq = int(blockIdx.y);
+    if (seq >= seqs4.n) return;
+    leap_q4_conv_norm_gates_seq_body<false>(
+        qkv_gate, beta_alpha, conv_w, conv4_past(conv4, seq), conv4_snap(conv4, seq), nullptr,
+        seq4_first(seqs4, seq), seq4_rows(seqs4, seq), qkv_tmp, alpha_tmp, beta_tmp, dt, a, n_head, k_heads, norm_eps, 0);
+}
+
+// Wave M10-A2: 8-slot scalar conv+norm+gates kernel for B=8 No-Draft (5..8 seqs/card, 0 dynamic array indexing ->
+// eliminates 32-slot 254 VGPR cliff, 0 B LMEM, 0-ULP!).
+__global__ void __launch_bounds__(kHeadDim) leap_q4_conv_norm_gates_seqs8_kernel(
+    const float* __restrict__ qkv_gate,
+    const float* __restrict__ beta_alpha,
+    const float* __restrict__ conv_w,
+    const SeqConvBatch8 conv8,
+    const SeqBatch8 seqs8,
+    float* __restrict__ qkv_tmp,
+    float* __restrict__ alpha_tmp,
+    float* __restrict__ beta_tmp,
+    const float* __restrict__ dt,
+    const float* __restrict__ a,
+    int n_head,
+    int k_heads,
+    float norm_eps) {
+    const int seq = int(blockIdx.y);
+    if (seq >= seqs8.n) return;
+    leap_q4_conv_norm_gates_seq_body<false>(
+        qkv_gate, beta_alpha, conv_w, conv8_past(conv8, seq), conv8_snap(conv8, seq), nullptr,
+        seq8_first(seqs8, seq), seq8_rows(seqs8, seq), qkv_tmp, alpha_tmp, beta_tmp, dt, a, n_head, k_heads, norm_eps, 0);
+}
+#endif
 
 __global__ void __launch_bounds__(kStateThreads) leap_gdn_state_seqs_kernel(const float* __restrict__ qkv,
                                            const float* __restrict__ decay,
@@ -7853,11 +8573,127 @@ void leap_q4_gdn_raw_fp16_decode_fused(
             out, qkv_gate + conv_dim, qg_stride, o_norm, out_xq,
             k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s, ws, st);
     } else {
-        leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false><<<v_heads, 512, 0, st>>>(
-            qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,
-            o_norm, out_xq, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+        if (out_xq != nullptr) {
+            leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, false, true><<<v_heads, 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,
+                o_norm, out_xq, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+        } else {
+            leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, false, false><<<v_heads, 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,
+                o_norm, nullptr, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+        }
     }
     check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_decode_fused");
+}
+
+bool leap_q4_gdn_raw_fp16_conv_epilogue_allowed() noexcept {
+    return !musa_gdn_mega_fused_enabled() && musa_gdn_split_v_mode() == 0;
+}
+
+void leap_q4_gdn_raw_fp16_state_only_rN(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    float* state_fp16,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid) {
+    require_arg(s_dim == kHeadDim, "leap_q4_gdn_raw_fp16_state_only_rN: requires s_dim == 128");
+    require_arg(v_heads > 0 && k_heads > 0, "leap_q4_gdn_raw_fp16_state_only_rN: heads must be positive");
+    require_arg(rows >= 1, "leap_q4_gdn_raw_fp16_state_only_rN: rows must be positive");
+    const int conv_dim = (2 * k_heads + v_heads) * kHeadDim;
+    const int d_inner = v_heads * kHeadDim;
+    const std::size_t qg_stride = std::size_t(conv_dim + d_inner);
+    const unsigned sn_s = snap_state ? snaps : 0u;
+    const hipStream_t st = as_stream(stream);
+    const SeqBatch empty_seqs{};
+    if (out_xq != nullptr) {
+        leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, true, true><<<v_heads, 512, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,
+            o_norm, out_xq, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+    } else {
+        leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, true, false><<<v_heads, 512, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,
+            o_norm, nullptr, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+    }
+    check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_state_only_rN");
+}
+
+void leap_q4_gdn_raw_fp16_state_only_r1(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    float* state_fp16,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    float eps,
+    void* stream,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid) {
+    leap_q4_gdn_raw_fp16_state_only_rN(
+        qkv_gate, qkv_tmp, alpha_tmp, beta_tmp, state_fp16, o_norm, out, out_xq,
+        s_dim, v_heads, k_heads, 1, eps, stream, snap_state, stride, snaps, output_sigmoid);
+}
+
+void leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    float* state_fp16,
+    const float* o_norm,
+    float* out,
+    float* ss_out,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid,
+    int v_splits) {
+    require_arg(s_dim == kHeadDim, "leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN: requires s_dim == 128");
+    require_arg(v_heads > 0 && k_heads > 0, "leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN: heads must be positive");
+    require_arg(rows >= 1 && rows <= 4, "leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN: rows must be in 1..4");
+    require_arg(ss_out != nullptr, "leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN: ss_out must be non-null");
+    require_arg(v_splits == 2 || v_splits == 4,
+                "leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN: v_splits must be 2 or 4");
+    const int conv_dim = (2 * k_heads + v_heads) * kHeadDim;
+    const int d_inner = v_heads * kHeadDim;
+    const std::size_t qg_stride = std::size_t(conv_dim + d_inner);
+    const unsigned sn_s = snap_state ? snaps : 0u;
+    const hipStream_t st = as_stream(stream);
+    if (v_splits == 4) {
+        leap_q4_gdn_fp16_splitv_scaled_musa_kernel<4, 256><<<dim3(unsigned(v_heads), 4u), 256, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, qkv_gate + conv_dim, qg_stride,
+            o_norm, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+    } else {
+        leap_q4_gdn_fp16_splitv_scaled_musa_kernel<2, 512><<<dim3(unsigned(v_heads), 2u), 512, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, qkv_gate + conv_dim, qg_stride,
+            o_norm, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+    }
+    check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN");
 }
 
 void leap_q4_gdn_raw_fp16_step_seqs_fused(
@@ -7946,18 +8782,40 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
                 out0, z0, qg_stride, o_norm, q8_0,
                 k_heads, v_heads, 1, norm_eps, output_sigmoid, seqs.snap[0], 0u, sn_s, ws, st);
         } else {
-            leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false><<<v_heads, 512, 0, st>>>(
-                qkv_tmp, alpha_tmp, beta_tmp, seqs.state[0], empty_seqs, out0, z0, qg_stride,
-                o_norm, q8_0, k_heads, v_heads, 1, norm_eps, output_sigmoid, seqs.snap[0], 0u, sn_s);
+            if (q8_0 != nullptr) {
+                leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, false, true><<<v_heads, 512, 0, st>>>(
+                    qkv_tmp, alpha_tmp, beta_tmp, seqs.state[0], empty_seqs, out0, z0, qg_stride,
+                    o_norm, q8_0, k_heads, v_heads, 1, norm_eps, output_sigmoid, seqs.snap[0], 0u, sn_s);
+            } else {
+                leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, false, false><<<v_heads, 512, 0, st>>>(
+                    qkv_tmp, alpha_tmp, beta_tmp, seqs.state[0], empty_seqs, out0, z0, qg_stride,
+                    o_norm, nullptr, k_heads, v_heads, 1, norm_eps, output_sigmoid, seqs.snap[0], 0u, sn_s);
+            }
         }
         check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_step_seqs_fused");
         return;
     }
 
     const dim3 conv_grid(static_cast<unsigned>(conv_heads), static_cast<unsigned>(seqs.n));
-    leap_q4_conv_norm_gates_seqs_kernel<false><<<conv_grid, kHeadDim, 0, st>>>(
-        qkv_gate, beta_alpha, conv_w, conv_batch, seqs, qkv_tmp, alpha_tmp, beta_tmp,
-        dt, a, v_heads, k_heads, norm_eps, 0);
+    const bool use_seqs4 = (seqs.n <= 4);
+    const bool use_seqs8 = (!use_seqs4 && seqs.n <= 8);
+    const SeqBatch4 seqs4 = use_seqs4 ? pack_seq_batch4(seqs) : SeqBatch4{};
+    const SeqBatch8 seqs8 = use_seqs8 ? pack_seq_batch8(seqs) : SeqBatch8{};
+    if (use_seqs4) {
+        const SeqConvBatch4 conv4 = pack_seq_conv_batch4(conv_batch, seqs.n);
+        leap_q4_conv_norm_gates_seqs4_kernel<<<conv_grid, kHeadDim, 0, st>>>(
+            qkv_gate, beta_alpha, conv_w, conv4, seqs4, qkv_tmp, alpha_tmp, beta_tmp,
+            dt, a, v_heads, k_heads, norm_eps);
+    } else if (use_seqs8) {
+        const SeqConvBatch8 conv8 = pack_seq_conv_batch8(conv_batch, seqs.n);
+        leap_q4_conv_norm_gates_seqs8_kernel<<<conv_grid, kHeadDim, 0, st>>>(
+            qkv_gate, beta_alpha, conv_w, conv8, seqs8, qkv_tmp, alpha_tmp, beta_tmp,
+            dt, a, v_heads, k_heads, norm_eps);
+    } else {
+        leap_q4_conv_norm_gates_seqs_kernel<false><<<conv_grid, kHeadDim, 0, st>>>(
+            qkv_gate, beta_alpha, conv_w, conv_batch, seqs, qkv_tmp, alpha_tmp, beta_tmp,
+            dt, a, v_heads, k_heads, norm_eps, 0);
+    }
     if (split_mode > 0) {
         bool has_snap = false;
         for (int i = 0; i < seqs.n; ++i) {
@@ -7988,12 +8846,76 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
                     k_heads, v_heads, 0, norm_eps, output_sigmoid, nullptr, 0u, 0u, nullptr, nullptr);
             }
         }
+    } else if (use_seqs4) {
+        if (out_q8 != nullptr) {
+            leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, out, z, qg_stride,
+                o_norm, out_q8, k_heads, v_heads, norm_eps, output_sigmoid);
+        } else {
+            leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<false><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, out, z, qg_stride,
+                o_norm, nullptr, k_heads, v_heads, norm_eps, output_sigmoid);
+        }
+    } else if (use_seqs8) {
+        if (out_q8 != nullptr) {
+            leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel<true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs8, out, z, qg_stride,
+                o_norm, out_q8, k_heads, v_heads, norm_eps, output_sigmoid);
+        } else {
+            leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel<false><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs8, out, z, qg_stride,
+                o_norm, nullptr, k_heads, v_heads, norm_eps, output_sigmoid);
+        }
     } else {
-        leap_q4_gdn_raw_fp16_head32_512_musa_kernel<true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
-            qkv_tmp, alpha_tmp, beta_tmp, nullptr, seqs, out, z, qg_stride,
-            o_norm, out_q8, k_heads, v_heads, 0, norm_eps, output_sigmoid, nullptr, 0u, 0u);
+        if (out_q8 != nullptr) {
+            leap_q4_gdn_raw_fp16_head32_512_musa_kernel<true, false, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, nullptr, seqs, out, z, qg_stride,
+                o_norm, out_q8, k_heads, v_heads, 0, norm_eps, output_sigmoid, nullptr, 0u, 0u);
+        } else {
+            leap_q4_gdn_raw_fp16_head32_512_musa_kernel<true, false, false><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, nullptr, seqs, out, z, qg_stride,
+                o_norm, nullptr, k_heads, v_heads, 0, norm_eps, output_sigmoid, nullptr, 0u, 0u);
+        }
     }
     check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_step_seqs_fused");
+}
+
+void leap_q4_gdn_raw_fp16_state_only_seqs4(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    const SeqBatch& seqs,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    bool output_sigmoid) {
+    if (rows <= 0 || seqs.n <= 0) return;
+    require_arg(s_dim == kHeadDim, "leap_q4_gdn_raw_fp16_state_only_seqs4: requires dim == 128");
+    require_arg(v_heads > 0 && k_heads > 0 && seqs.n <= 4,
+                "leap_q4_gdn_raw_fp16_state_only_seqs4: requires 1 <= seqs.n <= 4");
+    const std::size_t conv_dim = (2 * std::size_t(k_heads) + std::size_t(v_heads)) * std::size_t(kHeadDim);
+    const std::size_t d_inner = std::size_t(v_heads) * std::size_t(kHeadDim);
+    const std::size_t qg_stride = conv_dim + d_inner;
+    const float* z = qkv_gate + conv_dim;
+    const hipStream_t st = as_stream(stream);
+    const SeqBatch4 seqs4 = pack_seq_batch4(seqs);
+    if (out_xq != nullptr) {
+        leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<true, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, seqs4, out, z, qg_stride,
+            o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid);
+    } else {
+        leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<false, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, seqs4, out, z, qg_stride,
+            o_norm, nullptr, k_heads, v_heads, eps, output_sigmoid);
+    }
+    check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_state_only_seqs4");
 }
 
 void leap_gdn_raw_fp16_step(

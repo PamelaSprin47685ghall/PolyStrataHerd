@@ -789,12 +789,14 @@ def _audit_attention_overhaul(raw: str, defects: list[Defect]) -> None:
             ("single", single_blk, "QSA_SINGLE"),
         )
         decoupled_re = re.compile(
-            r"\bconst\s+bool\s+fused\s*=\s*\(\s*skinny_splits\s*==\s*1\s*\)\s*\|\|\s*"
+            r"(?:\bconst\s+bool\s+fused\s*=\s*\(\s*skinny_splits\s*==\s*1\s*\)\s*\|\|\s*"
             r"\(\s*fuse_on\s*&&\s*skinny_splits\s*<=\s*kMusaQsaFuseMaxSplits\s*&&\s*done_cnt\s*!=\s*nullptr\s*\)"
+            r"|\bif\s*\(\s*skinny_splits\s*==\s*1\s*\)\s*\{[^}]*QsaFuseMode::kDirectSplit1)"
         )
         coupled_bad_re = re.compile(r"\bfused\s*=\s*fuse_on\s*&&\s*\(\s*skinny_splits\s*==\s*1\b")
         done_guard_re = re.compile(
-            r"done_cnt\s*=\s*\(\s*fuse_on\s*&&\s*skinny_splits\s*>=\s*2\s*&&\s*skinny_splits\s*<=\s*kMusaQsaFuseMaxSplits\s*\)"
+            r"(?:done_cnt\s*=\s*\(\s*fuse_on\s*&&\s*skinny_splits\s*>=\s*2\s*&&\s*skinny_splits\s*<=\s*kMusaQsaFuseMaxSplits\s*\)"
+            r"|if\s*\(\s*skinny_splits\s*==\s*1\s*\)\s*\{[^}]*\}\s*else\s*\{\s*uint32_t\s*\*\s*done_cnt\s*=\s*\(\s*fuse_on\s*&&\s*skinny_splits\s*<=\s*kMusaQsaFuseMaxSplits\s*\)\s*\?\s*ov_musa_qsa_done_cnt)"
         )
         for bname, blk, prefix in branch_specs:
             if not blk:

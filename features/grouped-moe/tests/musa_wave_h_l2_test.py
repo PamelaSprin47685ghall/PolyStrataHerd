@@ -217,9 +217,9 @@ def audit_contracts(texts: dict[str, str]) -> list[str]:
     if "dots[4]" in repack:
         errs.append("local array dots[4] found in imma_repack.hip (LMEM spill hazard)")
 
-    # 2. Wave H2 17-CTA SK4 router grid
-    if "(w_router.n_out >> 4) + 1" not in repack:
-        errs.append("router_and_shgate must use 17-CTA SK4 grid (n_out >> 4) + 1")
+    # 2. Wave H2 (17-CTA SK4) or Wave M2 O-20b (32-CTA SK8) router grid in router_and_shgate
+    if "const unsigned grid_x = unsigned((w_router.n_out >> 4) + 1)" not in repack and "const unsigned grid_x = unsigned((w_router.n_out + 7) >> 3)" not in repack:
+        errs.append("router_and_shgate must use 17-CTA SK4 or 32-CTA SK8 router grid")
 
     # 3. Wave H1a Inline-Top8 + SK2 MoE_GU + 8x512T MoE_DOWN + sk barrier + 0-LMEM loop
     for sym in (
@@ -236,7 +236,10 @@ def audit_contracts(texts: dict[str, str]) -> list[str]:
         gu_body = u4[gu_idx:dn_idx]
         # Wave L1B replaced 40-barrier 128T sk[128] loop with single-warp 32T shuffle Top-8 + 1 CTA barrier
         # and 0-VGPR-delta Gate/Up ping-pong 2-deep prefetch (max 2 live uint4s; u_nxt / full unroll forbidden!).
-        has_legacy_top8 = "if (tid + 128 == win_id) { s_tv[j] = v1; k1 = 0ULL; }\n                }\n                __syncthreads();" in gu_body
+        has_legacy_top8 = (
+            "if (tid + 128 == win_id) { s_tv[j] = v1; k1 = 0ULL; }\n                }\n                __syncthreads();" in gu_body
+            or "if (tid + 128 == win_id) { sm.top8.s_tv[j] = v1; k1 = 0ULL; }\n                }\n                __syncthreads();" in gu_body
+        )
         has_warp_top8 = ("if (tid + 224 == win_id) k7 = 0ULL;\n            }\n        }\n        __syncthreads();" in gu_body)
         if not (has_legacy_top8 or has_warp_top8):
             errs.append("missing CTA __syncthreads() after INLINE_TOP8 reduction in gu_sk2_256_kernel")
@@ -274,11 +277,11 @@ def test_source_contracts_and_adversarial_mutations() -> None:
 
     mutations = [
         ("imma_repack.hip", "prev_inj == out_inj", "false"),
-        ("imma_repack.hip", "(w_router.n_out >> 4) + 1", "(w_router.n_out >> 6) + 1"),
+        ("imma_repack.hip", "(w_router.n_out + 7) >> 3", "(w_router.n_out >> 6) + 1"),
         (
             "imma_u4_experts.hip",
-            "if (tid + 128 == win_id) { s_tv[j] = v1; k1 = 0ULL; }\n                }\n                __syncthreads();",
-            "if (tid + 128 == win_id) { s_tv[j] = v1; k1 = 0ULL; }\n                }",
+            "if (tid + 128 == win_id) { sm.top8.s_tv[j] = v1; k1 = 0ULL; }\n                }\n                __syncthreads();",
+            "if (tid + 128 == win_id) { sm.top8.s_tv[j] = v1; k1 = 0ULL; }\n                }",
         ),
         ("imma_u4_experts.hip", "if (n_pad >= 32768 && use_sx)", "if (false)"),
         ("grouped.hip", "__shared__ float sm[8];\n    __shared__ float ss[8];", "__shared__ float sm[8];"),

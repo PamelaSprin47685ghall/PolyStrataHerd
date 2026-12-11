@@ -261,10 +261,38 @@ def extract_launch_bounds(sig: str) -> tuple[int, int] | None:
     return t_val, min_cta
 
 
+def _strip_shared_aggregate_blocks(code: str) -> str:
+    """Replace `__shared__ [const|volatile]* (union|struct) [Name] { ... } [var];` with `;`."""
+    out: list[str] = []
+    pos = 0
+    pat = re.compile(r"\b__shared__\s+(?:(?:const|volatile)\s+)*(?:union|struct)\b[^{;]*\{")
+    while True:
+        m = pat.search(code, pos)
+        if not m:
+            out.append(code[pos:])
+            break
+        out.append(code[pos : m.start()])
+        depth = 0
+        i = m.end() - 1
+        while i < len(code):
+            if code[i] == "{":
+                depth += 1
+            elif code[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        semi = code.find(";", i)
+        pos = (semi + 1) if semi >= 0 else i
+        out.append(";")
+    return "".join(out)
+
+
 def find_local_stack_arrays(body: str) -> list[str]:
     """Per-statement 0-LMEM audit; penetrates same-line `__shared__` disguises."""
     # Split by `;` and `{` and `}` so same-line `__shared__ int s[8]; int bad[4];` is split!
-    stmts = re.split(r"[;{}]", body)
+    stmts = re.split(r"[;{}]", _strip_shared_aggregate_blocks(body))
     scalar_types = (
         r"(?:const\s+|volatile\s+|unsigned\s+|signed\s+|static\s+|constexpr\s+)*"
         r"(?:float|double|int|short|char|bool|long|size_t|__half|half|"
@@ -290,8 +318,8 @@ def find_local_stack_arrays(body: str) -> list[str]:
 
 
 def extract_compute_loops(body: str, weight_ptrs: Sequence[str]) -> list[tuple[int, str, str, str]]:
-    """Extract (start_idx, ivar, header, loop_body) for `for` loops doing dp4a/weight reads."""
-    loops: list[tuple[int, str, str, str]] = []
+    """Extract (start_idx, ivar, header, loop_body) for innermost `for` loops doing dp4a/weight reads."""
+    raw_loops: list[tuple[int, int, str, str, str]] = []
     ptr_alt = "|".join(re.escape(p) for p in weight_ptrs) if weight_ptrs else ""
     pat = re.compile(r"\bfor\s*\(")
     for m in pat.finditer(body):
@@ -316,7 +344,14 @@ def extract_compute_loops(body: str, weight_ptrs: Sequence[str]) -> list[tuple[i
             continue
         iv_m = re.search(r"\b(?:int|unsigned(?:\s+int)?|size_t|int32_t|uint32_t)\s+([A-Za-z_]\w*)", hdr)
         ivar = iv_m.group(1) if iv_m else "kt"
-        loops.append((m.start(), ivar, hdr, lbody))
+        raw_loops.append((m.start(), bend, ivar, hdr, lbody))
+    # Keep only innermost compute loops so an outer 4-row chunk loop (`for (int off = 0; ...)`)
+    # wrapping an inner K-loop (`for (int k = 0; ...)`) is not misclassified as a K-loop itself.
+    loops: list[tuple[int, str, str, str]] = []
+    for s, e, ivar, hdr, lbody in raw_loops:
+        if any(s2 > s and e2 < e for s2, e2, _, _, _ in raw_loops):
+            continue
+        loops.append((s, ivar, hdr, lbody))
     return loops
 
 
@@ -484,7 +519,7 @@ def audit_loop_2deep_prefetch(
         guarded = bool(
             re.search(
                 rf"if\s*\([^)]*(?:\b{iv}\s*\+\s*1\s*<|\b{iv}\s*<\s*(?:3|7|kt_end\s*-\s*1|k128\s*-\s*1))|"
-                rf"(?:\b{iv}\s*\+\s*1\s*<|\b{iv}\s*<\s*(?:3|7|kt_end\s*-\s*1))\s*\?",
+                rf"(?:\b{iv}\s*\+\s*1\s*<\s*\w+|\b{iv}\s*<\s*(?:3|7|kt_end\s*-\s*1))\s*\)?\s*\?",
                 ctx,
             )
         )
@@ -567,6 +602,12 @@ def audit_wave_l5_sources(hip_src: str, hpp_src: str) -> list[Violation]:
         if not d_wptrs:
             d_wptrs = ["wp", "wp0", "wp1", "wd_u4"]
         d_loops = extract_compute_loops(d_body, d_wptrs)
+        d_has_r4_helper = (
+            "dp_u4_r4" in d_body
+            and bool(re.search(r"\b(?:cnt|m_sub)\s*>=\s*2\b", d_body))
+            and bool(re.search(r"\b(?:cnt|m_sub)\s*>=\s*3\b", d_body))
+            and bool(re.search(r"\b(?:cnt|m_sub)\s*>=\s*4\b", d_body))
+        )
         if not d_loops:
             vs.append(Violation("A_DOWN_NO_2DEEP", "dedup_down has no compute weight loop"))
         else:
@@ -576,20 +617,24 @@ def audit_wave_l5_sources(hip_src: str, hpp_src: str) -> list[Violation]:
                     d_body, lpos, ivar, lhdr, lbody, d_wptrs, all_d_u4, "A_DOWN"
                 )
                 vs.extend(l_vs)
-                # Ensure every compute loop reuses prefetched weights across deduped rows (`cnt >= 2`).
-                if "cnt >= 2" not in lbody:
+                # Ensure every compute loop reuses prefetched weights across deduped rows (`cnt|m_sub >= 2` or dp_u4_r4 helper).
+                if not (re.search(r"\b(?:cnt|m_sub)\s*>=\s*2\b", lbody) or (d_has_r4_helper and "dp_u4_r4(" in lbody)):
                     vs.append(
                         Violation(
                             "A_DOWN_NO_REUSE",
-                            f"dedup_down {ivar}-loop #{idx_l} does not reuse prefetched weight across cnt>=2 rows",
+                            f"dedup_down {ivar}-loop #{idx_l} does not reuse prefetched weight across cnt|m_sub>=2 rows",
                         )
                     )
             all_d_loops_src = "\n".join(lb for _, _, _, lb in d_loops)
-            if "cnt >= 3" not in all_d_loops_src or "cnt >= 4" not in all_d_loops_src:
+            has_d_r4_reuse = (
+                (re.search(r"\b(?:cnt|m_sub)\s*>=\s*3\b", all_d_loops_src) and re.search(r"\b(?:cnt|m_sub)\s*>=\s*4\b", all_d_loops_src))
+                or (d_has_r4_helper and "dp_u4_r4(" in all_d_loops_src)
+            )
+            if not has_d_r4_reuse:
                 vs.append(
                     Violation(
                         "A_DOWN_NO_REUSE",
-                        "dedup_down compute loop(s) do not cover R==4 dedup reuse (cnt>=3 and cnt>=4)",
+                        "dedup_down compute loop(s) do not cover R==4/8 dedup reuse (cnt|m_sub>=3 and >=4)",
                     )
                 )
 
@@ -634,6 +679,12 @@ def audit_wave_l5_sources(hip_src: str, hpp_src: str) -> list[Violation]:
             )
         else:
             all_g_u4 = collect_uint4_value_vars(g_body)
+            g_has_r4_helper = (
+                "dp_u4_r4" in g_body
+                and bool(re.search(r"\b(?:cnt|m_sub)\s*>=\s*2\b", g_body))
+                and bool(re.search(r"\b(?:cnt|m_sub)\s*>=\s*3\b", g_body))
+                and bool(re.search(r"\b(?:cnt|m_sub)\s*>=\s*4\b", g_body))
+            )
             prefetched_gu_ptrs: set[str] = set()
             for idx_l, (lpos, ivar, lhdr, lbody) in enumerate(g_loops):
                 l_vs, p_ptrs = audit_loop_2deep_prefetch(
@@ -641,7 +692,7 @@ def audit_wave_l5_sources(hip_src: str, hpp_src: str) -> list[Violation]:
                 )
                 vs.extend(l_vs)
                 prefetched_gu_ptrs |= p_ptrs
-                if "cnt >= 2" not in lbody:
+                if not (re.search(r"\b(?:cnt|m_sub)\s*>=\s*2\b", lbody) or (g_has_r4_helper and "dp_u4_r4(" in lbody)):
                     vs.append(
                         Violation(
                             "A_GU_NO_REUSE",
@@ -656,11 +707,15 @@ def audit_wave_l5_sources(hip_src: str, hpp_src: str) -> list[Violation]:
                     )
                 )
             all_g_loops_src = "\n".join(lb for _, _, _, lb in g_loops)
-            if "cnt >= 3" not in all_g_loops_src or "cnt >= 4" not in all_g_loops_src:
+            has_g_r4_reuse = (
+                (re.search(r"\b(?:cnt|m_sub)\s*>=\s*3\b", all_g_loops_src) and re.search(r"\b(?:cnt|m_sub)\s*>=\s*4\b", all_g_loops_src))
+                or (g_has_r4_helper and "dp_u4_r4(" in all_g_loops_src)
+            )
+            if not has_g_r4_reuse:
                 vs.append(
                     Violation(
                         "A_GU_NO_REUSE",
-                        "dedup_gu compute loop(s) do not cover R==4 dedup reuse (cnt>=3 and cnt>=4)",
+                        "dedup_gu compute loop(s) do not cover R==4/8 dedup reuse (cnt|m_sub>=3 and >=4)",
                     )
                 )
 
@@ -765,14 +820,14 @@ def audit_wave_l5_sources(hip_src: str, hpp_src: str) -> list[Violation]:
                         )
                     )
 
-        # 3. Check `HERD_MUSA_MOE_DEDUP` fallback, `n in [2,4]` gate, `!info.is_u3` isolation, `rr + 1` grid.
+        # 3. Check `HERD_MUSA_MOE_DEDUP` fallback, `n in [2,4|8]` gate (strictly excludes n==1!), `!info.is_u3` isolation, `rr + 1` grid.
         if "HERD_MUSA_MOE_DEDUP" not in hip:
             vs.append(Violation("A_DEDUP_ENV_MISSING", "Missing `HERD_MUSA_MOE_DEDUP` env toggle"))
-        if not re.search(r"imma_musa_moe_dedup_enabled\s*\(\s*\)\s*&&\s*\(\s*n\s*>=\s*2\s*&&\s*n\s*<=\s*4\s*\)\s*&&\s*!info\.is_u3", dec_body):
+        if not re.search(r"imma_musa_moe_dedup_enabled\s*\(\s*\)\s*&&\s*\(\s*n\s*>=\s*2\s*&&\s*n\s*<=\s*(?:4|8)\s*\)\s*&&\s*!info\.is_u3", dec_body):
             vs.append(
                 Violation(
                     "A_DEDUP_GATE_BROKEN",
-                    "`use_dedup` must be strictly gated by `imma_musa_moe_dedup_enabled() && (n >= 2 && n <= 4) && !info.is_u3`",
+                    "`use_dedup` must be strictly gated by `imma_musa_moe_dedup_enabled() && (n >= 2 && n <= 4|8) && !info.is_u3`",
                 )
             )
         if re.search(r"\brr\s*\+\s*n\b", l_body):

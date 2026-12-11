@@ -185,10 +185,35 @@ LOCAL_ARRAY_PAT = re.compile(
 )
 
 
+def _strip_shared_aggregates(code: str) -> str:
+    out, i, n = [], 0, len(code)
+    pat = re.compile(r"(?:alignas\s*\([^)]*\)\s*)?__shared__\s+(?:alignas\s*\([^)]*\)\s*)?(?:union|struct)\b[^{;]*\{")
+    while i < n:
+        m = pat.search(code, i)
+        if not m:
+            out.append(code[i:])
+            break
+        out.append(code[i:m.start()])
+        j, d = m.end() - 1, 0
+        while j < n:
+            if code[j] == "{":
+                d += 1
+            elif code[j] == "}":
+                d -= 1
+                if d == 0:
+                    j += 1
+                    break
+            j += 1
+        while j < n and code[j] != ";":
+            j += 1
+        i = min(n, j + 1)
+    return "".join(out)
+
+
 def find_local_arrays(kernel_block: str) -> list[tuple[str, str]]:
     clean = strip_comments(kernel_block)
     brace = clean.find("{")
-    body = clean[brace:] if brace != -1 else clean
+    body = _strip_shared_aggregates(clean[brace:] if brace != -1 else clean)
     return LOCAL_ARRAY_PAT.findall(body)
 
 
@@ -567,6 +592,24 @@ def _audit_r4_k4096_2deep(hip_clean: str, kname: str, errs: list[str]) -> None:
 
     loop_m = re.search(r"for\s*\(\s*int\s+kt\s*=\s*0\s*;\s*kt\s*<\s*16\s*;\s*\+\+kt\s*\)", kblock)
     if not loop_m:
+        # Wave M3 (O-09e): 4-pass x 4-tile sx[1024], OR Wave M10-A4: 8-pass x 2-tile sx[512] (<= 3 KiB!) keeping 2-deep prefetch
+        pass_m = re.search(r"for\s*\(\s*int\s+pass\s*=\s*0\s*;\s*pass\s*<\s*(4|8)\s*;\s*\+\+pass\s*\)", kblock)
+        kt_m = re.search(r"for\s*\(\s*int\s+kt\s*=\s*0\s*;\s*kt\s*<\s*(4|2)\s*;\s*\+\+kt\s*\)", kblock)
+        if pass_m and kt_m and ((pass_m.group(1) == "4" and kt_m.group(1) == "4") or (pass_m.group(1) == "8" and kt_m.group(1) == "2")):
+            kt_lim = kt_m.group(1)
+            pass_block = extract_brace_block(kblock, pass_m.group(0), pass_m.start())
+            if "#pragma unroll 1" not in pass_block:
+                errs.append(f"R8-{kname}: missing `#pragma unroll 1` in {pass_m.group(1)}-pass K-loop")
+            if not re.search(r"\buint4\s+\w+\s*=\s*wp\s*\[\s*0u?\s*\]\s*;", pass_block):
+                errs.append(f"R8-{kname}: missing pre-loop `wp[0]` prefetch in {pass_m.group(1)}-pass K-loop")
+            kt_block = extract_brace_block(kblock, kt_m.group(0), kt_m.start())
+            if not re.search(rf"\(\s*kt\s*\+\s*1\s*<\s*{kt_lim}\s*\)", kt_block):
+                errs.append(f"R8-{kname}: missing `kt + 1 < {kt_lim}` OOB guard in {pass_m.group(1)}-pass K-loop")
+            if "wp[size_t(kt + 1) * 256u]" not in kt_block:
+                errs.append(f"R8-{kname}: missing next-tile prefetch `wp[size_t(kt + 1) * 256u]`")
+            if len(list(re.finditer(r"\bdp_row\s*\(", kt_block))) < 4:
+                errs.append(f"R8-{kname}: expected 4 `dp_row(...)` calls in {pass_m.group(1)}-pass K-loop")
+            return
         errs.append(f"R8-{kname}: missing `for (int kt = 0; kt < 16; ++kt)` loop")
         return
 
@@ -650,9 +693,11 @@ def audit_wave_l1b_contracts(hpp_src: str, hip_src: str, *, real_repo_l4a: bool 
             # Wave L4A 48-reg occupancy guard (regs=47 @ 4 CTAs/MP) supersedes L1B 55-reg single-warp k0..k7:
             if re.search(r"\buint64_t\b[^;]*\bk7\b", gu_block):
                 errs.append("R3-L4A: `gu_sk2_256_kernel` must not declare `k7` (breaks mp_21 48-reg cliff)")
-            for tok in ("b32 == 0 && slot == 0", "d_ids[", "d_wts[", "6.103515625e-5f", "- s_tv[0]"):
+            for tok in ("b32 == 0 && slot == 0", "d_ids[", "d_wts[", "6.103515625e-5f"):
                 if tok not in gu_block:
                     errs.append(f"R3-L4A: missing `{tok}` in gu_sk2_256_kernel INLINE_TOP8")
+            if "- s_tv[0]" not in gu_block and "- sm.top8.s_tv[0]" not in gu_block:
+                errs.append("R3-L4A: missing `- s_tv[0]` in gu_sk2_256_kernel INLINE_TOP8")
         else:
             _audit_moe_gu_pingpong(gu_block, errs)
             _audit_inline_top8_single_warp(gu_block, errs)

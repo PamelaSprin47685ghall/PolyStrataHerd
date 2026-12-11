@@ -266,8 +266,33 @@ _LOCAL_ARRAY_DECL_RE = re.compile(
 )
 
 
+def _strip_shared_aggregates(code: str) -> str:
+    out, i, n = [], 0, len(code)
+    pat = re.compile(r"(?:alignas\s*\([^)]*\)\s*)?__shared__\s+(?:alignas\s*\([^)]*\)\s*)?(?:union|struct)\b[^{;]*\{")
+    while i < n:
+        m = pat.search(code, i)
+        if not m:
+            out.append(code[i:])
+            break
+        out.append(code[i:m.start()])
+        j, d = m.end() - 1, 0
+        while j < n:
+            if code[j] == "{":
+                d += 1
+            elif code[j] == "}":
+                d -= 1
+                if d == 0:
+                    j += 1
+                    break
+            j += 1
+        while j < n and code[j] != ";":
+            j += 1
+        i = min(n, j + 1)
+    return "".join(out)
+
+
 def assert_zero_local_arrays(kernel_code: str, kernel_name: str) -> None:
-    clean = strip_comments(kernel_code)
+    clean = _strip_shared_aggregates(strip_comments(kernel_code))
     for line in clean.splitlines():
         for raw_stmt in line.split(";"):
             stmt = raw_stmt.strip()
@@ -300,6 +325,8 @@ def is_div32_expr(expr: str) -> bool:
         or re.search(r"\(n_pad>>5\)", c)
         or re.search(r"unsigned\(n_pad/32\)", c)
         or re.search(r"unsigned\(n_pad>>5\)", c)
+        or re.search(r"\(n_act\+31\)/32", c)
+        or re.search(r"\(n_act\+31\)>>5", c)
     )
 
 
@@ -395,45 +422,76 @@ def _audit_oproj_sk4_kernel_body(
     assert not re.search(r"\bb32\s*\*\s*(?:32u?\s*\*\s*256u?|8192u?)", clean), (
         f"[R1:{kernel_name}] FATAL Contig64 bug: weight stride multiplies `b32` by 64-row tile stride"
     )
-    assert re.search(
+    is_two_pass = bool(re.search(
         r"w_u4\s*\+\s*(?:size_t\s*\(\s*b64\s*\)|b64)\s*\*\s*(?:32u?\s*\*\s*256u?|8192u?)"
-        r"\s*\+\s*(?:size_t\s*\(\s*k_sub\s*\*\s*8\s*\)|k_sub\s*\*\s*8u?)\s*\*\s*256u?"
+        r"\s*\+\s*(?:size_t\s*\(\s*k_sub\s*\*\s*4\s*\)|k_sub\s*\*\s*4u?)\s*\*\s*256u?"
         r"\s*\+\s*(?:size_t\s*\(\s*lane256\s*\)|lane256)",
         clean,
-    ), f"[R1:{kernel_name}] Missing exact Contig64 SK4 weight base `w_u4 + b64*32*256 + (k_sub*8)*256 + lane256`"
+    )) and bool(re.search(r"wp1\s*=\s*wp0\s*\+\s*16u?\s*\*\s*256u?\s*;", clean))
 
-    # 8-tile K-loop with 2-deep register prefetch & strict tail guard (kt + 1 < 8)
-    assert re.search(r"\buint4\s+w_cur\s*=\s*wp\s*\[\s*0\s*\]\s*;", clean), (
-        f"[R1:{kernel_name}] Missing 2-deep prologue prefetch `uint4 w_cur = wp[0];`"
-    )
-    loop_m = re.search(r"for\s*\(\s*int\s+kt\s*=\s*0\s*;\s*kt\s*<\s*8\s*;\s*\+\+kt\s*\)", clean)
-    assert loop_m is not None, f"[R1:{kernel_name}] Missing 8-tile SK4 loop `for (int kt = 0; kt < 8; ++kt)`"
-    loop_body = extract_brace_block(clean, loop_m.group(0), loop_m.start())
-    assert re.search(
-        r"if\s*\(\s*kt\s*\+\s*1\s*<\s*8\s*\)\s*(?:\{\s*)?w_nxt\s*=\s*wp\s*\[\s*(?:size_t\s*\(\s*kt\s*\+\s*1\s*\)|kt\s*\+\s*1)\s*\*\s*256u?\s*\]",
-        loop_body,
-        re.DOTALL,
-    ), f"[R1:{kernel_name}] Missing tail-guarded 2-deep prefetch `if (kt + 1 < 8) w_nxt = wp[(kt + 1) * 256u]`"
-    assert re.search(r"\bw_cur\s*=\s*w_nxt\s*;", loop_body), (
-        f"[R1:{kernel_name}] Missing 2-deep register rotation `w_cur = w_nxt;`"
-    )
-    assert len(re.findall(r"__dp4a\s*\(", loop_body)) == 8, (
-        f"[R1:{kernel_name}] Inner K-loop must issue exactly 8 `__dp4a` ops per uint4 tile"
-    )
+    if is_two_pass:
+        # Wave M3 (O-09e): 2-pass x 4-tile streaming sx[512] (2,048 B <= 3 KiB S80 cliff)
+        assert re.search(r"\buint4\s+w_cur\s*=\s*wp0\s*\[\s*0\s*\]\s*;", clean), (
+            f"[R1:{kernel_name}] Missing 2-deep prologue prefetch `uint4 w_cur = wp0[0];`"
+        )
+        kt4_loops = list(re.finditer(r"for\s*\(\s*int\s+kt\s*=\s*0\s*;\s*kt\s*<\s*4\s*;\s*\+\+kt\s*\)", clean))
+        assert len(kt4_loops) == 2, f"[R1:{kernel_name}] Expected 2x 4-tile passes for K=4096 2-pass SK4"
+        for lp in kt4_loops:
+            lb = extract_brace_block(clean, lp.group(0), lp.start())
+            assert re.search(r"\bw_cur\s*=\s*w_nxt\s*;", lb), f"[R1:{kernel_name}] Missing `w_cur = w_nxt;` in 2-pass loop"
+            assert len(re.findall(r"__dp4a\s*\(", lb)) == 8, f"[R1:{kernel_name}] Expected 8 `__dp4a` ops per tile"
+        assert re.search(r"\bunsigned\s+int\s+sp\s*\[\s*(?:96|3\s*\*\s*32)\s*\]\s*;", clean), (
+            f"[R1:{kernel_name}] Must declare `unsigned int sp[96];` in shared union for 3-partial SK4 reduction"
+        )
+        assert re.search(
+            r"if\s*\(\s*k_sub\s*>\s*0\s*&&\s*k4\s*==\s*0\s*\)\s*(?:sm\.)?sp\s*\[\s*\(\s*k_sub\s*-\s*1\s*\)\s*\*\s*32\s*\+\s*\(\s*l128\s*>>\s*2\s*\)\s*\]\s*=\s*acc\s*;",
+            clean,
+        ), f"[R1:{kernel_name}] Missing `k_sub > 0 && k4 == 0` SMEM partial write to `sm.sp[...]`"
+        assert "__syncthreads();" in clean, f"[R1:{kernel_name}] Missing `__syncthreads()` before SK4 partial sum"
+        assert re.search(
+            r"acc\s*\+\s*(?:sm\.)?sp\s*\[\s*col\s*\]\s*\+\s*(?:sm\.)?sp\s*\[\s*32\s*\+\s*col\s*\]\s*\+\s*(?:sm\.)?sp\s*\[\s*64\s*\+\s*col\s*\]",
+            clean,
+        ), f"[R1:{kernel_name}] Must reduce all 4 SK4 partials: `acc + sm.sp[col] + sm.sp[32 + col] + sm.sp[64 + col]`"
+    else:
+        assert re.search(
+            r"w_u4\s*\+\s*(?:size_t\s*\(\s*b64\s*\)|b64)\s*\*\s*(?:32u?\s*\*\s*256u?|8192u?)"
+            r"\s*\+\s*(?:size_t\s*\(\s*k_sub\s*\*\s*8\s*\)|k_sub\s*\*\s*8u?)\s*\*\s*256u?"
+            r"\s*\+\s*(?:size_t\s*\(\s*lane256\s*\)|lane256)",
+            clean,
+        ), f"[R1:{kernel_name}] Missing exact Contig64 SK4 weight base `w_u4 + b64*32*256 + (k_sub*8)*256 + lane256`"
 
-    # 4-way Split-K SMEM reduction: sp[96], k_sub > 0 store, __syncthreads(), sum of all 4 partials
-    assert re.search(r"__shared__\s+unsigned\s+int\s+sp\s*\[\s*(?:96|3\s*\*\s*32)\s*\]\s*;", clean), (
-        f"[R1:{kernel_name}] Must declare `__shared__ unsigned int sp[96];` for 3-partial SK4 reduction"
-    )
-    assert re.search(
-        r"if\s*\(\s*k_sub\s*>\s*0\s*&&\s*k4\s*==\s*0\s*\)\s*sp\s*\[\s*\(\s*k_sub\s*-\s*1\s*\)\s*\*\s*32\s*\+\s*\(\s*l128\s*>>\s*2\s*\)\s*\]\s*=\s*acc\s*;",
-        clean,
-    ), f"[R1:{kernel_name}] Missing `k_sub > 0 && k4 == 0` SMEM partial write to `sp[(k_sub - 1) * 32 + (l128 >> 2)]`"
-    assert "__syncthreads();" in clean, f"[R1:{kernel_name}] Missing `__syncthreads()` before SK4 partial sum"
-    assert re.search(
-        r"acc\s*\+\s*sp\s*\[\s*col\s*\]\s*\+\s*sp\s*\[\s*32\s*\+\s*col\s*\]\s*\+\s*sp\s*\[\s*64\s*\+\s*col\s*\]",
-        clean,
-    ), f"[R1:{kernel_name}] Must reduce all 4 SK4 partials: `acc + sp[col] + sp[32 + col] + sp[64 + col]`"
+        # 8-tile K-loop with 2-deep register prefetch & strict tail guard (kt + 1 < 8)
+        assert re.search(r"\buint4\s+w_cur\s*=\s*wp\s*\[\s*0\s*\]\s*;", clean), (
+            f"[R1:{kernel_name}] Missing 2-deep prologue prefetch `uint4 w_cur = wp[0];`"
+        )
+        loop_m = re.search(r"for\s*\(\s*int\s+kt\s*=\s*0\s*;\s*kt\s*<\s*8\s*;\s*\+\+kt\s*\)", clean)
+        assert loop_m is not None, f"[R1:{kernel_name}] Missing 8-tile SK4 loop `for (int kt = 0; kt < 8; ++kt)`"
+        loop_body = extract_brace_block(clean, loop_m.group(0), loop_m.start())
+        assert re.search(
+            r"if\s*\(\s*kt\s*\+\s*1\s*<\s*8\s*\)\s*(?:\{\s*)?w_nxt\s*=\s*wp\s*\[\s*(?:size_t\s*\(\s*kt\s*\+\s*1\s*\)|kt\s*\+\s*1)\s*\*\s*256u?\s*\]",
+            loop_body,
+            re.DOTALL,
+        ), f"[R1:{kernel_name}] Missing tail-guarded 2-deep prefetch `if (kt + 1 < 8) w_nxt = wp[(kt + 1) * 256u]`"
+        assert re.search(r"\bw_cur\s*=\s*w_nxt\s*;", loop_body), (
+            f"[R1:{kernel_name}] Missing 2-deep register rotation `w_cur = w_nxt;`"
+        )
+        assert len(re.findall(r"__dp4a\s*\(", loop_body)) == 8, (
+            f"[R1:{kernel_name}] Inner K-loop must issue exactly 8 `__dp4a` ops per uint4 tile"
+        )
+
+        # 4-way Split-K SMEM reduction: sp[96], k_sub > 0 store, __syncthreads(), sum of all 4 partials
+        assert re.search(r"__shared__\s+unsigned\s+int\s+sp\s*\[\s*(?:96|3\s*\*\s*32)\s*\]\s*;", clean), (
+            f"[R1:{kernel_name}] Must declare `__shared__ unsigned int sp[96];` for 3-partial SK4 reduction"
+        )
+        assert re.search(
+            r"if\s*\(\s*k_sub\s*>\s*0\s*&&\s*k4\s*==\s*0\s*\)\s*sp\s*\[\s*\(\s*k_sub\s*-\s*1\s*\)\s*\*\s*32\s*\+\s*\(\s*l128\s*>>\s*2\s*\)\s*\]\s*=\s*acc\s*;",
+            clean,
+        ), f"[R1:{kernel_name}] Missing `k_sub > 0 && k4 == 0` SMEM partial write to `sp[(k_sub - 1) * 32 + (l128 >> 2)]`"
+        assert "__syncthreads();" in clean, f"[R1:{kernel_name}] Missing `__syncthreads()` before SK4 partial sum"
+        assert re.search(
+            r"acc\s*\+\s*sp\s*\[\s*col\s*\]\s*\+\s*sp\s*\[\s*32\s*\+\s*col\s*\]\s*\+\s*sp\s*\[\s*64\s*\+\s*col\s*\]",
+            clean,
+        ), f"[R1:{kernel_name}] Must reduce all 4 SK4 partials: `acc + sp[col] + sp[32 + col] + sp[64 + col]`"
 
     # Output row index, logical_n_out OOB guard, and unsigned->signed bias cancellation
     assert re.search(
@@ -479,15 +537,18 @@ def audit_r1_r2_oproj_sk4(imma_u4_src: str) -> None:
     )
     assert f32_b1 == "512", f"[R2:f32_4096] `rows == 1` MUST launch 512 threads/CTA, got {f32_b1!r}"
 
-    # Anti-blind-sed guard: r2 & r4 remain 64-row/CTA and MUST stay on `n_pad / 64`!
-    for k_other in ("imma_u4_c64_fw512_sk2_inline_f32_4096_r2_kernel",
-                    "imma_u4_c64_fw512_sk2_inline_f32_4096_r4_kernel"):
-        g_o, b_o = parse_launch_grid_block(f32_branch, k_other)
-        assert is_div64_expr(g_o), (
-            f"[R2:{k_other}] 64-row/CTA kernel MUST stay on `n_pad / 64` (got {g_o!r}); "
-            "changing r2/r4 to n_pad/32 causes 2x OOB writes!"
-        )
-        assert b_o == "512", f"[R2:{k_other}] Expected 512T, got {b_o!r}"
+    # Wave M10-P1: r2 upgraded to 32-row/CTA Split-K=4 (`n_pad / 32`); r4 remains 64-row/CTA (`n_pad / 64`)!
+    g_r2, b_r2 = parse_launch_grid_block(f32_branch, "imma_u4_c64_fw512_sk2_inline_f32_4096_r2_kernel")
+    assert is_div32_expr(g_r2) and not is_div64_expr(g_r2), (
+        f"[R2:imma_u4_c64_fw512_sk2_inline_f32_4096_r2_kernel] Wave M10-P1 32-row/CTA SK4 kernel MUST launch `n_pad / 32`, got {g_r2!r}"
+    )
+    assert b_r2 == "512", f"[R2:f32_4096_r2] Expected 512T, got {b_r2!r}"
+    g_r4, b_r4 = parse_launch_grid_block(f32_branch, "imma_u4_c64_fw512_sk2_inline_f32_4096_r4_kernel")
+    assert is_div64_expr(g_r4), (
+        f"[R2:imma_u4_c64_fw512_sk2_inline_f32_4096_r4_kernel] 64-row/CTA kernel MUST stay on `n_pad / 64` (got {g_r4!r}); "
+        "changing r4 to n_pad/32 causes 2x OOB writes!"
+    )
+    assert b_r4 == "512", f"[R2:f32_4096_r4] Expected 512T, got {b_r4!r}"
 
     mulsig_fn, mulsig_pos = extract_function_def(imma_u4_src, "imma_u4_dense_decode_mulsig")
     assert is_inside_musa_guard(imma_u4_src, mulsig_pos), (
@@ -501,14 +562,17 @@ def audit_r1_r2_oproj_sk4(imma_u4_src: str) -> None:
     )
     assert ms_b1 == "512", f"[R2:mulsig_4096] `rows == 1` MUST launch 512 threads/CTA, got {ms_b1!r}"
 
-    for k_other in ("imma_u4_c64_fw512_sk2_inline_mulsig_4096_r2_kernel",
-                    "imma_u4_c64_fw512_sk2_inline_mulsig_4096_r4_kernel"):
-        g_o, b_o = parse_launch_grid_block(mulsig_branch, k_other)
-        assert is_div64_expr(g_o), (
-            f"[R2:{k_other}] 64-row/CTA kernel MUST stay on `n_pad / 64` (got {g_o!r}); "
-            "changing r2/r4 to n_pad/32 causes 2x OOB writes!"
-        )
-        assert b_o == "512", f"[R2:{k_other}] Expected 512T, got {b_o!r}"
+    g_mr2, b_mr2 = parse_launch_grid_block(mulsig_branch, "imma_u4_c64_fw512_sk2_inline_mulsig_4096_r2_kernel")
+    assert is_div32_expr(g_mr2) and not is_div64_expr(g_mr2), (
+        f"[R2:imma_u4_c64_fw512_sk2_inline_mulsig_4096_r2_kernel] Wave M10-P1 32-row/CTA SK4 kernel MUST launch `n_pad / 32`, got {g_mr2!r}"
+    )
+    assert b_mr2 == "512", f"[R2:mulsig_4096_r2] Expected 512T, got {b_mr2!r}"
+    g_mr4, b_mr4 = parse_launch_grid_block(mulsig_branch, "imma_u4_c64_fw512_sk2_inline_mulsig_4096_r4_kernel")
+    assert is_div64_expr(g_mr4), (
+        f"[R2:imma_u4_c64_fw512_sk2_inline_mulsig_4096_r4_kernel] 64-row/CTA kernel MUST stay on `n_pad / 64` (got {g_mr4!r}); "
+        "changing r4 to n_pad/32 causes 2x OOB writes!"
+    )
+    assert b_mr4 == "512", f"[R2:mulsig_4096_r4] Expected 512T, got {b_mr4!r}"
 
     # R1: Audit the exact kernels dispatched for `rows == 1`.
     _audit_oproj_sk4_kernel_body(imma_u4_src, f32_k1, is_mulsig=False)
@@ -668,9 +732,10 @@ def audit_r6_r7_nuke4_weak_link(lq_seams_src: str) -> None:
 
     # Hardware preconditions preserved
     assert "HERD_MUSA_GDN_SKIP_WO_Q8" in fn_clean, "[R7] Missing env kill-switch `HERD_MUSA_GDN_SKIP_WO_Q8`"
-    assert re.search(r"n\s*<\s*1\s*\|\|\s*n\s*>\s*4|n\s*>=\s*1\s*&&\s*n\s*<=\s*4", fn_clean), (
-        "[R7] Missing `1 <= n <= 4` row-count precondition"
-    )
+    assert re.search(
+        r"n\s*<\s*1\s*\|\|\s*n\s*>\s*(?:4|31)|n\s*>=\s*1\s*&&\s*n\s*<=\s*(?:4|31)",
+        fn_clean,
+    ), "[R7] Missing `1 <= n <= 4` (or `1 <= n <= 31`) row-count precondition"
     assert re.search(r"b\.wo\.n_in\s*!=\s*4096|b\.wo\.n_in\s*==\s*4096", fn_clean), (
         "[R7] Missing `b.wo.n_in == 4096` precondition"
     )
@@ -1428,7 +1493,7 @@ bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, const void* 
             imma_u4_c64_fw512_sk2_inline_f32_4096_r1_kernel<<<n_pad / 32, 512, 0, st>>>(
                 w_u4, w_sc, w_su, x, y, w.n_out, out_scale);
         } else if (rows == 2) {
-            imma_u4_c64_fw512_sk2_inline_f32_4096_r2_kernel<<<n_pad / 64, 512, 0, st>>>(
+            imma_u4_c64_fw512_sk2_inline_f32_4096_r2_kernel<<<n_pad / 32, 512, 0, st>>>(
                 w_u4, w_sc, w_su, x, y, w.n_out, rows, out_scale);
         } else {
             imma_u4_c64_fw512_sk2_inline_f32_4096_r4_kernel<<<n_pad / 64, 512, 0, st>>>(
@@ -1446,7 +1511,7 @@ bool imma_u4_dense_decode_mulsig(const ImmaU4DenseMeta& w, const float* att, con
             imma_u4_c64_fw512_sk2_inline_mulsig_4096_r1_kernel<<<n_pad / 32, 512, 0, st>>>(
                 w_u4, w_sc, w_su, att, qg, y, w.n_out, out_scale);
         } else if (rows == 2) {
-            imma_u4_c64_fw512_sk2_inline_mulsig_4096_r2_kernel<<<n_pad / 64, 512, 0, st>>>(
+            imma_u4_c64_fw512_sk2_inline_mulsig_4096_r2_kernel<<<n_pad / 32, 512, 0, st>>>(
                 w_u4, w_sc, w_su, att, qg, y, w.n_out, rows, out_scale);
         } else {
             imma_u4_c64_fw512_sk2_inline_mulsig_4096_r4_kernel<<<n_pad / 64, 512, 0, st>>>(
@@ -1553,11 +1618,11 @@ def run_r9_golden_and_mutations() -> None:
             "R2:mulsig_4096",
         ),
         (
-            "M03_oproj_blind_sed_r2_div32",
+            "M03_oproj_blind_sed_r4_div32",
             "imma_u4_experts.hip",
-            "imma_u4_c64_fw512_sk2_inline_f32_4096_r2_kernel<<<n_pad / 64, 512, 0, st>>>",
-            "imma_u4_c64_fw512_sk2_inline_f32_4096_r2_kernel<<<n_pad / 32, 512, 0, st>>>",
-            "r2_kernel",
+            "imma_u4_c64_fw512_sk2_inline_f32_4096_r4_kernel<<<n_pad / 64, 512, 0, st>>>",
+            "imma_u4_c64_fw512_sk2_inline_f32_4096_r4_kernel<<<n_pad / 32, 512, 0, st>>>",
+            "r4_kernel",
         ),
         (
             "M04_oproj_f32_wrong_b32_stride",

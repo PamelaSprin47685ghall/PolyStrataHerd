@@ -156,6 +156,15 @@ void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const flo
                                    int n_rot, float theta_scale, float eps,
                                    int rows, const long long* at, void* stream);
 
+void q4_prep_5in1_rows_host_musa(const float* qg, const float* kraw, const float* vraw,
+                                 const float* q_norm, const float* k_norm,
+                                 float* q_out,
+                                 const RowCaches& kc, const RowCaches& vc,
+                                 const float* idx_kraw, const float* idx_k_norm,
+                                 const Q4IdxRowPtrs& idx_rows, int idx_block,
+                                 int n_rot, float theta_scale, float eps,
+                                 int rows, const long long* at, void* stream);
+
 // Wave K (Black Magic 2): 128-slot H128-FP16 hot-tail maintenance & dual-speed hybrid attention.
 // - saw4_flush_hot_range_musa: batch-quantizes [first, first+rows) from hot_k/hot_v into SAW4 planes
 //   (used before q4save / Hachi seal / sparse or q4rows transitions).

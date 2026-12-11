@@ -214,6 +214,22 @@ _LOCAL_ARRAY_DECL_RE = re.compile(
 
 def assert_zero_local_arrays(kernel_code: str, kernel_name: str) -> None:
     clean = strip_comments(kernel_code)
+    # Strip `__shared__ union/struct { ... }` bodies so SMEM union fields are not misclassified as local LMEM arrays.
+    while True:
+        m_sh = re.search(r"__shared__\s+(?:union|struct)\b[^{;]*\{", clean)
+        if not m_sh:
+            break
+        depth = 0
+        end_i = m_sh.end() - 1
+        for i in range(m_sh.end() - 1, len(clean)):
+            if clean[i] == "{":
+                depth += 1
+            elif clean[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    end_i = i + 1
+                    break
+        clean = clean[: m_sh.start()] + " __shared__ int _smem_agg_; " + clean[end_i:]
     for line in clean.splitlines():
         if "__shared__" in line or "__constant__" in line or "static " in line:
             continue
@@ -228,29 +244,50 @@ def assert_zero_local_arrays(kernel_code: str, kernel_name: str) -> None:
 # ---------------------------------------------------------------------------
 
 def check_b2_rN_2deep_prefetch(kernel_code: str, kernel_name: str) -> None:
-    """R2: Verify 2-deep register software prefetch ordering inside U3 rN kernel."""
+    """R2: Verify 2-deep (Wave L2A) or cross-c/g 4-step (Wave M2 O-10b) register software prefetch ordering."""
     clean = strip_comments(kernel_code)
+    dp_positions = [m.start() for m in re.finditer(r"u3_dp12_u4_rN\s*<", clean)]
+    assert len(dp_positions) == 4, (
+        f"[{kernel_name}] Expected 4 u3_dp12_u4_rN calls per 32-word chunk, got {len(dp_positions)}"
+    )
+    pos_wcv = clean.find("wc[512u]")
+    if pos_wcv == -1:
+        pos_wcv = clean.find("wc[512]")
     pos_wa = clean.find("wc[0]")
     pos_wbv = clean.find("wc[256u]")
     if pos_wbv == -1:
         pos_wbv = clean.find("wc[256]")
-    pos_wcv = clean.find("wc[512u]")
-    if pos_wcv == -1:
-        pos_wcv = clean.find("wc[512]")
-    dp_positions = [m.start() for m in re.finditer(r"u3_dp12_u4_rN\s*<", clean)]
 
-    assert pos_wa != -1 and pos_wbv != -1 and pos_wcv != -1, (
-        f"[{kernel_name}] Missing wc[0]/wc[256u]/wc[512u] loads in 2-deep prefetch loop"
-    )
-    assert len(dp_positions) == 4, (
-        f"[{kernel_name}] Expected 4 u3_dp12_u4_rN calls per 32-word chunk, got {len(dp_positions)}"
-    )
-    assert pos_wa < pos_wbv < dp_positions[0], (
-        f"[{kernel_name}] 2-deep prefetch violated: wbv=wc[256u] MUST issue BEFORE 1st u3_dp12_u4_rN"
-    )
-    assert dp_positions[0] < pos_wcv < dp_positions[1], (
-        f"[{kernel_name}] 2-deep prefetch violated: wcv=wc[512u] MUST issue between 1st and 2nd u3_dp12_u4_rN"
-    )
+    if pos_wa != -1 and pos_wbv != -1:
+        assert pos_wcv != -1, (
+            f"[{kernel_name}] Missing wc[512u] load in 2-deep prefetch loop"
+        )
+        assert pos_wa < pos_wbv < dp_positions[0], (
+            f"[{kernel_name}] 2-deep prefetch violated: wbv=wc[256u] MUST issue BEFORE 1st u3_dp12_u4_rN"
+        )
+        assert dp_positions[0] < pos_wcv < dp_positions[1], (
+            f"[{kernel_name}] 2-deep prefetch violated: wcv=wc[512u] MUST issue between 1st and 2nd u3_dp12_u4_rN"
+        )
+    else:
+        # Wave M2 O-10b cross-c/g 4-step prefetch:
+        # Either 3-reg (wp[0], wp[256u], wc[512u] before dp[0]) or tightened 2-reg
+        # (wa=wp[0] preloaded, wbv=wc[256u] < dp[0] < wcv=wc[512u] < dp[1], step+1<4 wa reload).
+        pos_p_wa = clean.find("wp[0]")
+        pos_p_wbv = clean.find("wp[256u]")
+        if pos_p_wa != -1 and pos_p_wbv != -1 and pos_wcv != -1:
+            assert pos_p_wa < pos_p_wbv < pos_wcv < dp_positions[0], (
+                f"[{kernel_name}] O-10b prefetch violated: wp[0], wp[256u], wc[512u] must issue BEFORE 1st u3_dp12_u4_rN"
+            )
+        else:
+            assert pos_p_wa != -1 and pos_wbv != -1 and pos_wcv != -1, (
+                f"[{kernel_name}] Missing wp[0]/wc[256u]/wc[512u] loads in O-10b cross-c/g prefetch loop"
+            )
+            assert pos_p_wa < pos_wbv < dp_positions[0] < pos_wcv < dp_positions[1], (
+                f"[{kernel_name}] Tightened 2-reg O-10b violated: wp[0] < wc[256u] < dp[0] < wc[512u] < dp[1]"
+            )
+        assert "step + 1 < 4" in clean, (
+            f"[{kernel_name}] O-10b prefetch missing strict `step + 1 < 4` tail guard"
+        )
     for off in ("xoff + 0", "xoff + 8", "xoff + 16", "xoff + 24"):
         assert off in clean, f"[{kernel_name}] Missing chunk offset {off!r} in u3_dp12_u4_rN calls"
 
@@ -278,7 +315,10 @@ def check_b2_contracts(imma_src: str) -> None:
         "rN_argmax must stride bmax/bidx/bsum by (row_base + ri) * num_blocks"
     )
     sm_pos = clean_argk.find("__shared__ float sm[64]")
-    assert sm_pos != -1, "rN_argmax must declare __shared__ float sm[64]"
+    if sm_pos == -1:
+        m_union_sm = re.search(r"__shared__\s+union\b[^{]*\{[^}]*\bfloat\s+sm\s*\[\s*64\s*\]\s*;", clean_argk)
+        sm_pos = m_union_sm.start() if m_union_sm else -1
+    assert sm_pos != -1, "rN_argmax must declare __shared__ float sm[64] (or inside __shared__ union)"
     post_sm = clean_argk[sm_pos:]
     sync_cnt = len(re.findall(r"__syncthreads\s*\(\s*\)", post_sm))
     assert sync_cnt >= 2, (
@@ -436,11 +476,11 @@ def check_nuke4_leapquant_contracts(lq_seams_src: str) -> None:
     scope_for_guards = clean[:gdn_pos] + "\n" + gdn_fn
 
     has_rows_guard = (
-        (re.search(r"\bn\s*>=\s*1\b", scope_for_guards) and re.search(r"\bn\s*<=\s*4\b", scope_for_guards))
-        or (re.search(r"\bn\s*<\s*1\b", scope_for_guards) and re.search(r"\bn\s*>\s*4\b", scope_for_guards))
+        (re.search(r"\bn\s*>=\s*1\b", scope_for_guards) and re.search(r"\bn\s*<=\s*(?:4|31)\b", scope_for_guards))
+        or (re.search(r"\bn\s*<\s*1\b", scope_for_guards) and re.search(r"\bn\s*>\s*(?:4|31)\b", scope_for_guards))
     )
     assert has_rows_guard, (
-        "Nuke #4 GDN wo_q8 skip must enforce 1 <= n <= 4 (either `n >= 1 && n <= 4` or `n < 1 || n > 4`)"
+        "Nuke #4 GDN wo_q8 skip must enforce 1 <= n <= 4/31 (either `n >= 1 && n <= 4/31` or `n < 1 || n > 4/31`)"
     )
     assert re.search(r"(?:b\.)?wo\.n_in\s*(?:==|!=)\s*4096\b", scope_for_guards), (
         "Nuke #4 GDN wo_q8 skip must enforce `b.wo.n_in == 4096` (or early `!= 4096`)"

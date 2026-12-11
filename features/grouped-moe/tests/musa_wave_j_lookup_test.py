@@ -202,14 +202,18 @@ def check_contracts(files: dict[str, str]) -> None:
         assert tok in win_body, f"musa_sym_pp_window missing required contract token: {tok}"
 
     # Graph cache cap must hold eval + window(2..8) + BGEN + multi-seq Whole-Draft Graphs without thrashing
-    assert ("return 16;" in seams and "if (n >= 0 && n <= 32) return n;" in seams) or (
-        "return 12;" in seams and "if (n >= 0 && n <= 24) return n;" in seams
+    assert (
+        ("return 24;" in seams and "if (n >= 0 && n <= 64) return n;" in seams)
+        or ("return 16;" in seams and "if (n >= 0 && n <= 32) return n;" in seams)
+        or ("return 12;" in seams and "if (n >= 0 && n <= 24) return n;" in seams)
     )
 
-    # Tensor Core fence: q4_lin_mixed MUST stay n <= 2 (n >= 3 uses 1x fast_quant + Native IMMA Tensor Cores!)
-    assert "if (ok_m && n >= 1 && n <= 2 && n_in == 2048 && count >= 2 && count <= 5 && e->xn_)" in seams, (
-        "q4_lin_mixed must keep n <= 2 Tensor Core fence to protect B=8 & window throughput"
-    )
+    # Wave M9-D: q4_lin_mixed unlocked to n <= 4 (default ON via HERD_MUSA_MIXED_R4, =0 falls back to <=2)
+    # backed by <=3 KiB 4-Pass K-Quarter mixed{2..5}<4>, strictly guarded by !any_smooth!
+    assert (
+        'std::getenv("HERD_MUSA_MIXED_R4")' in seams
+        and "if (ok_m && !any_smooth && n >= 1 && n <= max_inline_rows && n_in == 2048 && count >= 2 && count <= 5 && e->xn_)" in seams
+    ), "q4_lin_mixed must gate n <= 4 via HERD_MUSA_MIXED_R4 and !any_smooth"
     # 2-launch fused GR unlocked to n <= 8; deferred mul_sigmoid_q8_1 unlocked to rows <= 31 (eliminates Q8_1 double-quant!)
     assert "if (ds && n >= 1 && n <= 8 && e->n_embd_ == 2048 && e->hc_ == 4)" in seams
     assert "rows >= 1 && rows <= 31 && att && qg && q8 && stream" in seams
@@ -223,7 +227,9 @@ def check_contracts(files: dict[str, str]) -> None:
     assert "const dim3 rgrid(grid_x, unsigned((rows + 3) / 4));" in repack
     assert "(rows <= 2 || n_pad <= 512)" in repack, "imma_u8_decode rows 3..4 must be gated to n_pad <= 512"
     assert "if (hc != 4 || n_embd != 2048 || rows < 1 || rows > 8) return false;" in repack
-    assert "s_wrms[8 + (tid >> 5)] = ss1;" in repack, "256T GR norm_down must match 512T 16-warp RMSNorm tree"
+    assert repack.count("s_wrms[8 + (tid >> 5)] = ss1;") >= 5, (
+        "All five 256T GR norm_down (r1, r2, r4 & do_moe r2, r4) kernels must match 512T 16-warp RMSNorm tree"
+    )
     assert "if (tid == 0) s_sg = 1.0f / (1.0f + expf(-sg[row]));" in repack
 
     # 4. imma_u4_experts.hip: r4 inline/mulsig + rows 5..32 single-quant FP32 mulsig + u3_dp12_u4_rN + padded 520/130 SMEM
@@ -232,11 +238,13 @@ def check_contracts(files: dict[str, str]) -> None:
         "imma_u4_c64_fw512_sk2_inline_mulsig_4096_r4_kernel",
         "imma_quant_compact_mulsig_4096_kernel",
         "void u3_dp12_u4_rN(",
-        "u3_dp12_u4_rN<R, 520>(",
         "__shared__ uint32_t sx[520];",
         "__shared__ uint32_t sh[130];",
     ):
         assert tok in u4, f"imma_u4_experts.hip missing Wave J kernel/optimization: {tok}"
+    assert ("u3_dp12_u4_rN<R, 520>(" in u4 or "u3_dp12_u4_rN<R, kRowStride>(" in u4), (
+        "imma_u4_experts.hip missing Wave J/M5A2 u3_dp12_u4_rN<R, 520|kRowStride>( call"
+    )
 
     # 5. leapquant-v3/gdn_leap.hip: 0-LMEM window kernels + bit-identical deterministic conv4 fmaf!
     assert "leap_q4_conv_l2_gates_shfl_window_musa_kernel" in gdn
@@ -274,8 +282,9 @@ def test_source_contracts_and_adversarial_mutations() -> None:
     check_contracts(files)
 
     mutations = [
-        # 1. Regressing q4_lin_mixed Tensor Core fence to n <= 4 destroys B=8 & window speed
-        ("seams.cpp", "if (ok_m && n >= 1 && n <= 2 && n_in == 2048", "if (ok_m && n >= 1 && n <= 4 && n_in == 2048"),
+        # 1. Dropping !any_smooth guard on q4_lin_mixed breaks SmoothQuant parity
+        ("seams.cpp", "if (ok_m && !any_smooth && n >= 1 && n <= max_inline_rows && n_in == 2048",
+         "if (ok_m && n >= 1 && n <= max_inline_rows && n_in == 2048"),
         # 2. Removing small-matrix n_pad <= 512 gate on imma_u8_decode
         ("imma_repack.hip", "(rows <= 2 || n_pad <= 512)", "(rows <= 4)"),
         # 3. Dropping unsnapshotted t >= 5 e1->pass_ replay wiring

@@ -341,6 +341,36 @@ def _split_top_level_commas(s: str) -> list[str]:
     return parts
 
 
+def _strip_shared_aggregate_blocks(code: str) -> str:
+    """Replace `__shared__ [const|volatile]* (union|struct) [Name] { ... } [var];` with `;` so member arrays are not flagged as LMEM."""
+    out: list[str] = []
+    pos = 0
+    pat = re.compile(r"\b__shared__\s+(?:(?:const|volatile)\s+)*(?:union|struct)\b[^{;]*\{")
+    while True:
+        m = pat.search(code, pos)
+        if not m:
+            out.append(code[pos:])
+            break
+        out.append(code[pos : m.start()])
+        brace = m.end() - 1
+        depth = 0
+        i = brace
+        while i < len(code):
+            if code[i] == "{":
+                depth += 1
+            elif code[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        # Advance past trailing declarator up to and including `;`
+        semi = code.find(";", i)
+        pos = (semi + 1) if semi >= 0 else i
+        out.append(";")
+    return "".join(out)
+
+
 def find_local_stack_arrays(body: str) -> list[str]:
     """Per-statement 0-LMEM local stack array detector (penetrates same-line `__shared__`).
 
@@ -351,6 +381,7 @@ def find_local_stack_arrays(body: str) -> list[str]:
     # Remove outer `{` and `}`
     if code.startswith("{") and code.endswith("}"):
         code = code[1:-1]
+    code = _strip_shared_aggregate_blocks(code)
     offenders: list[str] = []
     for raw_stmt in re.split(r"[;{}]", code):
         stmt = raw_stmt.strip()
@@ -982,32 +1013,36 @@ def audit_wave_l4bd_sources(hip_src: str) -> list[AuditFailure]:
         for m in dedup_gu_launches:
             inst_r_values.add(m.group(1).replace(" ", "").split(",")[0])
     else:
-        # Check for a same-file template launcher helper called by `imma_u4_moe_decode` (e.g. `imma_launch_moe_dedup_rN<2/4>`)
-        helper_gu = gu_launch_re.search(clean)
-        if helper_gu:
+        # Check for a same-file template launcher helper called by `imma_u4_moe_decode` (e.g. `imma_launch_moe_dedup_rN<2/4/8>`)
+        seen_helpers: set[str] = set()
+        for helper_gu in gu_launch_re.finditer(clean):
             enc = find_enclosing_function_of_offset(hip_src, helper_gu.start())
-            if enc and enc[0] != "imma_u4_moe_decode":
-                hname, _, hbody, hoff = enc
-                helper_calls = list(re.finditer(rf"\b{re.escape(hname)}\s*<\s*(\d+)\s*>\s*\(", disp_body))
-                if helper_calls:
-                    if not is_inside_musa_build_guard(hip_src, hoff):
-                        fail("R6_MUSA_GUARD", f"Dedup launch helper `{hname}` is outside `#if defined(__MUSA_BUILD__)`")
-                    first_call = helper_calls[0].start()
-                    last_call = helper_calls[-1].end()
-                    if first_call < u3_end:
-                        fail("R6_IS_U3_ISOLATION", f"`{hname}` called inside `if (info.is_u3)` block")
-                    if_blk = extract_enclosing_if_block(disp_body, first_call, last_call)
-                    # Include preceding `const bool use_dedup = ...;` statement immediately above `if (use_dedup)`
-                    pre_start = disp_body.find(if_blk) if if_blk else first_call
-                    pre_win = disp_body[max(u3_end, pre_start - 360) : pre_start]
-                    # Trim pre_win to start after the previous `;` or `}` that precedes `use_dedup`
-                    ud_m = re.search(r"\b(?:const\s+)?bool\s+\w*dedup\w*\s*=", pre_win)
-                    pre_ctx = pre_win[ud_m.start() :] if ud_m else ""
-                    gate_region = pre_ctx + (if_blk if if_blk else disp_body[max(u3_end, first_call - 360) : last_call])
-                    launch_body = hbody
-                    dedup_gu_launches = list(gu_launch_re.finditer(hbody))
-                    dedup_dn_launches = list(dn_launch_re.finditer(hbody))
-                    inst_r_values = {c.group(1) for c in helper_calls}
+            if not enc or enc[0] == "imma_u4_moe_decode" or enc[0] in seen_helpers:
+                continue
+            hname, _, hbody, hoff = enc
+            seen_helpers.add(hname)
+            helper_calls = list(re.finditer(rf"\b{re.escape(hname)}\s*<\s*(\d+)\s*>\s*\(", disp_body))
+            if not helper_calls:
+                continue
+            if not is_inside_musa_build_guard(hip_src, hoff):
+                fail("R6_MUSA_GUARD", f"Dedup launch helper `{hname}` is outside `#if defined(__MUSA_BUILD__)`")
+            first_call = helper_calls[0].start()
+            last_call = helper_calls[-1].end()
+            if first_call < u3_end:
+                fail("R6_IS_U3_ISOLATION", f"`{hname}` called inside `if (info.is_u3)` block")
+            if_blk = extract_enclosing_if_block(disp_body, first_call, last_call)
+            # Include preceding `const bool use_dedup = ...;` statement immediately above `if (use_dedup)`
+            pre_start = disp_body.find(if_blk) if if_blk else first_call
+            pre_win = disp_body[max(u3_end, pre_start - 360) : pre_start]
+            # Trim pre_win to start after the previous `;` or `}` that precedes `use_dedup`
+            ud_m = re.search(r"\b(?:const\s+)?bool\s+\w*dedup\w*\s*=", pre_win)
+            pre_ctx = pre_win[ud_m.start() :] if ud_m else ""
+            gate_region = pre_ctx + (if_blk if if_blk else disp_body[max(u3_end, first_call - 360) : last_call])
+            launch_body = hbody
+            dedup_gu_launches = list(gu_launch_re.finditer(hbody))
+            dedup_dn_launches = list(dn_launch_re.finditer(hbody))
+            inst_r_values = {c.group(1) for c in helper_calls}
+            break
 
     if not dedup_gu_launches:
         fail("R6_DEDUP_GU_LAUNCH", "`imma_u4_moe_decode` never launches `imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel`")

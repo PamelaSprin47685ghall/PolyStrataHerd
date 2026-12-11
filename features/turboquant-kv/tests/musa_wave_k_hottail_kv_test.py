@@ -926,8 +926,13 @@ def check_source_contracts(files: dict[str, str]) -> None:
     assert re.search(r"&\s*63\w*\s*\)\s*==\s*63|%\s*64\w*\s*==\s*63|==\s*63\b", saw_ht_region), (
         "R2 VIOLATION: saw4.hip must trigger 64-row SAW4 archive flush strictly on 64-block boundary ((p & 63) == 63)"
     )
-    assert re.search(r"for\s*\([^;]*;\s*\w+\s*<\s*64\b", saw_ht_region), (
-        "R2 VIOLATION: saw4.hip boundary flush must iterate all 64 rows of the completed 64-token block into SAW4"
+    has_loop_64 = bool(re.search(r"for\s*\([^;]*;\s*\w+\s*<\s*64\b", saw_ht_region))
+    has_loop_63_plus_reg = bool(
+        re.search(r"for\s*\([^;]*;\s*\w+\s*<\s*63\b", saw_ht_region)
+        and re.search(r"saw4_encode_y_256\s*\([^;]*\btarget_pos\b", saw_ht_region)
+    )
+    assert has_loop_64 or has_loop_63_plus_reg, (
+        "R2 VIOLATION: saw4.hip boundary flush must iterate all 64 rows (either <64 loop or <63 + register 64th row) into SAW4"
     )
     # R2 race guard: if window 5-in-1 kernel accepts hot_k/hot_v, blk 16..19 MUST serialize rows on r == 0
     # (like blk 20 does for idx_raw_ring) so a flush at p=63 cannot race against concurrent blockIdx.y CTAs!
@@ -1193,7 +1198,7 @@ def test_adversarial_mutation_self_checks(files: dict[str, str]) -> None:
         (
             "M2_missing_boundary_flush_64",
             "saw4.hip",
-            lambda s: re.sub(r"for\s*\([^;]*;\s*\w+\s*<\s*64\b", "for (int r = 0; r < 0", s),
+            lambda s: re.sub(r"for\s*\([^;]*;\s*\w+\s*<\s*(?:64|63)\b", "for (int r = 0; r < 0", s),
         ),
         (
             "M3_lmem_local_array_in_hottail_kernel",

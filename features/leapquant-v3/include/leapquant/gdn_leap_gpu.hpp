@@ -404,6 +404,90 @@ void leap_q4_gdn_raw_fp16_decode_fused(
     unsigned snaps,
     bool output_sigmoid);
 
+bool leap_q4_gdn_raw_fp16_conv_epilogue_allowed() noexcept;
+
+void leap_q4_gdn_raw_fp16_state_only_rN(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    float* state_fp16,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid);
+
+void leap_q4_gdn_raw_fp16_state_only_r1(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    float* state_fp16,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    float eps,
+    void* stream,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid);
+
+// Wave M10-S4B: Multi-seq (seqs.n <= 4) raw-FP16 GDN state-only step with inline Q/K L2 norm
+// (pairs with grouped-moe imma_mixed2_gdn_conv_gates_seqs4_rN_kernel, eliminating 30 conv launches/beat!).
+void leap_q4_gdn_raw_fp16_state_only_seqs4(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    const SeqBatch& seqs,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    bool output_sigmoid);
+
+// Wave M10-Q3: Zero-atomic, zero-SLC-barrier 1-pass Split-V (V2=64x512T, V4=128x256T) GDN state kernel.
+// Emits pre-scaled `o * o_norm * gate(z)` (1x exact expf, 0 redundant 64x z/expf in wo) plus 4x32-row
+// partial sum-of-squares `ss_out[rows, v_heads, 4]` for scalar `inv_rms` scaling inside wo.
+void leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    float* state_fp16,
+    const float* o_norm,
+    float* out,
+    float* ss_out,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid,
+    int v_splits);
+
 void leap_q4_gdn_raw_fp16_step_seqs_fused(
     const float* qkv_gate,
     const float* beta_alpha,

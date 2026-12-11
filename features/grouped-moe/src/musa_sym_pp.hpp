@@ -37,6 +37,8 @@ class Engine;
 
 namespace herd::grouped_moe {
 
+struct ImmaU4DenseMeta;
+
 struct SymEp2Context {
     const void* engine0 = nullptr; // GPU0 Engine (layers [lo0, hi0))
     const void* engine1 = nullptr; // GPU1 Engine (layers [lo1, hi1))
@@ -64,6 +66,7 @@ struct SymEp2Context {
 // Environment configuration queries (MUSA-only)
 bool sym_pp_enabled_by_env() noexcept;
 bool sym_ep2_enabled_by_env() noexcept;
+bool sym_split_lmhead_enabled_by_env() noexcept;
 int sym_tiktok_burst() noexcept;
 
 // Runtime lifecycle (idempotent; enables 0<->1 BAR2 P2P, creates 2-Engine DMA streams,
@@ -94,6 +97,27 @@ bool sym_pp_recv_r_async(int slot, float* r1, size_t bytes, void* st1) noexcept;
 
 // Direct DMA D2D synchronous handoff for large single-stream eval/prefill (bypasses host copy).
 bool sym_pp_copy_r_direct_d2d(const float* r0, void* st0, float* r1, void* st1, size_t bytes) noexcept;
+
+// Wave M1B (O-22) + Wave M3 (O-22b/22c): Single-stream dual-S80 split U3 lm_head (1940+1940 full vocab,
+// and 1024+1024 blk.40 draft vocab reusing GPU0's resident [0..1940) mirror with 0 extra VRAM / 0 copies!).
+bool sym_lmhead_split_ensure(const ImmaU4DenseMeta& w_gpu1) noexcept;
+bool sym_lmhead_launch_gpu0(int rows, int logical_n_out, float out_scale, void* st0,
+                            int split_blocks_override = 0) noexcept;
+bool sym_lmhead_run_gpu1(const ImmaU4DenseMeta& w_gpu1, const float* x_gpu1, int rows,
+                         int logical_n_out, float out_scale, void* out_likeliest,
+                         void* scratch, size_t scratch_bytes, void* st1,
+                         int split_blocks_override = 0) noexcept;
+void sym_lmhead_abort_gpu0_wait(void* st1) noexcept;
+
+// Wave M4-E1: Multi-row Batched blk.40 MTP draft helpers (m in [2..4] non-contiguous seqs).
+struct SymMtpHPtrs {
+    const float* p[4];
+};
+bool sym_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs h_ptrs,
+                            const float* w_enorm, const float* w_hnorm,
+                            float* eh_in, int n_embd, int hc, int m, float eps,
+                            void* stream) noexcept;
+bool sym_pp_draft_picks_buf(void** out_d, void** out_h, int* out_cap) noexcept;
 
 // Plan B: Symmetric 40-layer 128+128 EP=2 registry & bidirectional execution (owner_dev in {0, 1}).
 bool sym_ep2_register(const SymEp2Context& ctx,
@@ -136,6 +160,12 @@ inline bool sym_ep2_enabled_by_env() noexcept { return false; }
 inline bool sym_pp_is_ready() noexcept { return false; }
 inline bool sym_ep2_is_ready() noexcept { return false; }
 inline const SymEp2Context* sym_ep2_lookup(const void*, int, int*) noexcept { return nullptr; }
+struct SymMtpHPtrs {
+    const float* p[4];
+};
+inline bool sym_mtp_eh_concat_ptrs(const float*, SymMtpHPtrs, const float*, const float*,
+                                   float*, int, int, int, float, void*) noexcept { return false; }
+inline bool sym_pp_draft_picks_buf(void**, void**, int*) noexcept { return false; }
 
 #endif
 

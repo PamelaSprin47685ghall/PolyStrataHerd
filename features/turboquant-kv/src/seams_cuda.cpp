@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <stdexcept>
 #include <string>
 
@@ -42,6 +43,24 @@
 // Only dedicated diagnostic executables define this symbol. A release or
 // service executable cannot opt into a layout that failed the quality gate.
 extern "C" void herd_cuda_turboquant_diagnostic() __attribute__((weak, visibility("hidden")));
+
+#if defined(__MUSA_BUILD__)
+// Wave M8-A (M6-C activation): Weak static binding avoids RTLD_DEFAULT returning nullptr
+// when strata-poly is linked without -rdynamic (preserves 0 header coupling with grouped-moe!).
+extern "C" __attribute__((weak)) bool herd_imma_qsa_mixed_prep_rN(
+    const void* wq_p, float wq_scale, int wq_n_in, int wq_n_out,
+    const void* wk_p, float wk_scale, int wk_n_in, int wk_n_out,
+    const void* wv_p, float wv_scale, int wv_n_in, int wv_n_out,
+    const void* widx_p, float widx_scale, int widx_n_in, int widx_n_out,
+    const float* x, float* qg_out, float* q_out,
+    const float* q_norm, const float* k_norm,
+    void* k_codes, uint16_t* k_scales, void* v_codes, uint16_t* v_scales,
+    const float* idx_k_norm, float* idx_raw_ring, float* idx_pool,
+    int idx_block, int n_rot, float theta_scale,
+    long long pos, long long turn0, int rows, float eps,
+    const long long* at, uint16_t* hot_k, uint16_t* hot_v,
+    void* stream) noexcept;
+#endif
 
 namespace {
 using namespace strata::poly;
@@ -933,6 +952,12 @@ bool q4_hot_tail_enabled() {
     return enabled;
 }
 
+enum HotTailSeqState : uint8_t {
+    kHotTailSync = 0,
+    kHotTailHotAhead = 1,
+    kHotTailColdAhead = 2,
+};
+
 struct Q4HotTailArena {
     uint16_t* base = nullptr;
     int device = 0;
@@ -940,6 +965,7 @@ struct Q4HotTailArena {
     int n_qsa = 0;
     size_t plane_elems = 0;
     std::vector<int> layer_to_qsa;
+    std::vector<uint8_t> seq_state;
 };
 
 std::mutex& q4_hot_tail_mu() {
@@ -968,7 +994,7 @@ void q4_hot_tail_init(Qwen4* e) {
     std::vector<int> l2q(e->blocks_.size(), -1);
     int n_qsa = 0;
     for (int il = 0; il < int(e->blocks_.size()); ++il) {
-        if (!e->runs(il) || e->blocks_[size_t(il)].gdn) continue;
+        if (il >= e->n_layer_ || !e->runs(il) || e->blocks_[size_t(il)].gdn) continue;
         l2q[size_t(il)] = n_qsa++;
     }
     if (n_qsa <= 0) return;
@@ -995,6 +1021,7 @@ void q4_hot_tail_init(Qwen4* e) {
     arena.n_qsa = n_qsa;
     arena.plane_elems = plane_elems;
     arena.layer_to_qsa = std::move(l2q);
+    arena.seq_state.assign(size_t(n_seqs), kHotTailSync);
     std::lock_guard<std::mutex> lk(q4_hot_tail_mu());
     auto [it, inserted] = q4_hot_tail_map().emplace(e, std::move(arena));
     if (!inserted) (void)cudaFree(base);
@@ -1006,6 +1033,24 @@ void q4_hot_tail_init(Qwen4* e) {
 bool q4_hot_tail_has(const Engine* e) {
     std::lock_guard<std::mutex> lk(q4_hot_tail_mu());
     return q4_hot_tail_map().count(e) != 0;
+}
+
+uint8_t q4_hot_tail_get_state(const Engine* e, int seq) {
+    std::lock_guard<std::mutex> lk(q4_hot_tail_mu());
+    auto it = q4_hot_tail_map().find(e);
+    if (it == q4_hot_tail_map().end()) return kHotTailSync;
+    const auto& a = it->second;
+    if (seq < 0 || seq >= int(a.seq_state.size())) return kHotTailSync;
+    return a.seq_state[size_t(seq)];
+}
+
+void q4_hot_tail_set_state(const Engine* e, int seq, uint8_t st) {
+    std::lock_guard<std::mutex> lk(q4_hot_tail_mu());
+    auto it = q4_hot_tail_map().find(e);
+    if (it == q4_hot_tail_map().end()) return;
+    auto& a = it->second;
+    if (seq < 0 || seq >= int(a.seq_state.size())) return;
+    a.seq_state[size_t(seq)] = st;
 }
 
 bool q4_hot_tail_ptrs(const Qwen4* e, int il, int seq, uint16_t*& hk, uint16_t*& hv) {
@@ -1047,12 +1092,18 @@ void q4_hot_tail_copy_seq(Engine* e, int from, int to) {
     uint16_t* base = nullptr;
     int device = 0, n_seqs = 0, n_qsa = 0;
     size_t plane_elems = 0;
+    uint8_t from_st = kHotTailSync;
     {
         std::lock_guard<std::mutex> lk(q4_hot_tail_mu());
         auto it = q4_hot_tail_map().find(e);
         if (it == q4_hot_tail_map().end()) return;
-        const auto& a = it->second;
+        auto& a = it->second;
         if (!a.base || from >= a.n_seqs || to >= a.n_seqs) return;
+        if (from < int(a.seq_state.size()) && to < int(a.seq_state.size())) {
+            from_st = a.seq_state[size_t(from)];
+            a.seq_state[size_t(to)] = from_st;
+        }
+        if (from_st == kHotTailColdAhead) return;
         base = a.base;
         device = a.device;
         n_seqs = a.n_seqs;
@@ -1085,6 +1136,118 @@ void q4_flush_hot_tail_layer(Qwen4* e, const Qwen4::Block& b, int il, int seq, i
     const Cache c = q4cache(e, b, seq);
     if (!c.k || !c.ks || !c.v || !c.vs) return;
     herd::saw4::saw4_flush_hot_range_musa(hk, hv, c.k, c.ks, c.v, c.vs, e->n_kv_, first, rows, e->st_);
+}
+
+void q4_restore_hot_tail_layer(Qwen4* e, const Qwen4::Block& b, int il, int seq, int64_t end_pos) {
+    if (end_pos <= 0 || (end_pos & (herd::saw4::kHotTailBlock - 1)) == 0) return;
+    uint16_t *hk = nullptr, *hv = nullptr;
+    if (!q4_hot_tail_ptrs(e, il, seq, hk, hv)) return;
+    const int64_t r_start = end_pos & ~int64_t(herd::saw4::kHotTailBlock - 1);
+    const int r_rows = int(end_pos - r_start);
+    const Cache c = q4cache(e, b, seq);
+    if (!c.k || !c.ks || !c.v || !c.vs) return;
+    herd::saw4::saw4_restore_hot_from_saw_musa(
+        c.k, c.ks, c.v, c.vs, hk, hv, e->n_kv_, r_start, r_rows, e->st_);
+}
+
+int64_t q4_hot_tail_resolve_pos(const Qwen4* q4, int seq, int64_t pos) noexcept {
+    if (pos >= 0) return pos;
+    if (seq == q4->bound_) return q4->pos_;
+    if (seq >= 0 && seq < int(q4->seqs_.size())) return q4->seqs_[size_t(seq)].pos;
+    return 0;
+}
+
+void q4_hot_tail_sync_all_layers(Qwen4* q4, int seq, int64_t pos) {
+    if (!q4 || !q4_hot_tail_has(q4)) return;
+    const uint8_t cur_st = q4_hot_tail_get_state(q4, seq);
+    // Wave M10-M2: Graph replay can advance hot_k/hot_v while seq_state remains kHotTailSync;
+    // never early-return on Sync — flush any non-ColdAhead state (HotAhead or Sync) before cold writes.
+    const int64_t cur_pos = q4_hot_tail_resolve_pos(q4, seq, pos);
+    if (cur_pos > 0 && (cur_pos & (herd::saw4::kHotTailBlock - 1)) != 0) {
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "Q4 hot-tail sync query device");
+        struct RestoreDev {
+            int dev;
+            ~RestoreDev() { (void)cudaSetDevice(dev); }
+        } restore{prev_dev};
+        if (prev_dev != q4->device_) ck(cudaSetDevice(q4->device_), "Q4 hot-tail sync set device");
+        for (int il = 0; il < int(q4->blocks_.size()); ++il) {
+            const auto& b = q4->blocks_[size_t(il)];
+            if (!q4->runs(il) || b.gdn) continue;
+            if (cur_st == kHotTailHotAhead || cur_st == kHotTailSync) q4_flush_hot_tail_layer(q4, b, il, seq, cur_pos);
+            else if (cur_st == kHotTailColdAhead) q4_restore_hot_tail_layer(q4, b, il, seq, cur_pos);
+        }
+    }
+    q4_hot_tail_set_state(q4, seq, kHotTailSync);
+}
+
+void q4_hot_tail_prepare_batch_seq_one(Qwen4* q4, int seq, int64_t pos) {
+    if (!q4 || !q4_hot_tail_has(q4)) return;
+    const uint8_t cur_st = q4_hot_tail_get_state(q4, seq);
+    // Wave M8-D (Bug A2): Single-seq MUSA Graph replay advances hot_k/hot_v without
+    // re-entering host q4attn(), so seq_state can remain kHotTailSync while hot_tail
+    // holds unarchived rows. Flush any non-kHotTailColdAhead state (HotAhead or Sync)
+    // while strictly skipping ColdAhead so we never overwrite newer cold SAW4 rows.
+    if (cur_st != kHotTailColdAhead) {
+        static_assert(kHotTailHotAhead != kHotTailColdAhead && kHotTailSync != kHotTailColdAhead,
+                      "Both kHotTailHotAhead and kHotTailSync must flush hot_tail before batch");
+        const int64_t cur_pos = q4_hot_tail_resolve_pos(q4, seq, pos);
+        if (cur_pos > 0 && (cur_pos & (herd::saw4::kHotTailBlock - 1)) != 0) {
+            int prev_dev = 0;
+            ck(cudaGetDevice(&prev_dev), "Q4 hot-tail prepare_batch query device");
+            struct RestoreDev {
+                int dev;
+                ~RestoreDev() { (void)cudaSetDevice(dev); }
+            } restore{prev_dev};
+            if (prev_dev != q4->device_) ck(cudaSetDevice(q4->device_), "Q4 hot-tail prepare_batch set device");
+            for (int il = 0; il < int(q4->blocks_.size()); ++il) {
+                const auto& b = q4->blocks_[size_t(il)];
+                if (!q4->runs(il) || b.gdn) continue;
+                q4_flush_hot_tail_layer(q4, b, il, seq, cur_pos);
+            }
+        }
+    }
+    q4_hot_tail_set_state(q4, seq, kHotTailColdAhead);
+}
+
+void q4_hot_tail_prepare_batch_seq(Engine* e, int seq, int64_t pos) {
+    for (Engine* cur = e; cur != nullptr; cur = cur->next_.get()) {
+        if (auto* q4 = dynamic_cast<Qwen4*>(cur)) {
+            q4_hot_tail_prepare_batch_seq_one(q4, seq, pos);
+        }
+    }
+}
+
+void q4_hot_tail_prepare_single_seq(Engine* e, int seq, int64_t pos) {
+    auto* q4 = dynamic_cast<Qwen4*>(e);
+    if (!q4 || !q4_hot_tail_has(q4)) return;
+    const uint8_t cur_st = q4_hot_tail_get_state(q4, seq);
+    if (cur_st == kHotTailColdAhead) {
+        const int64_t cur_pos = q4_hot_tail_resolve_pos(q4, seq, pos);
+        if (cur_pos > 0 && (cur_pos & (herd::saw4::kHotTailBlock - 1)) != 0) {
+            int prev_dev = 0;
+            ck(cudaGetDevice(&prev_dev), "Q4 hot-tail prepare_single query device");
+            struct RestoreDev {
+                int dev;
+                ~RestoreDev() { (void)cudaSetDevice(dev); }
+            } restore{prev_dev};
+            if (prev_dev != q4->device_) ck(cudaSetDevice(q4->device_), "Q4 hot-tail prepare_single set device");
+            for (int il = 0; il < int(q4->blocks_.size()); ++il) {
+                const auto& b = q4->blocks_[size_t(il)];
+                if (!q4->runs(il) || b.gdn) continue;
+                q4_restore_hot_tail_layer(q4, b, il, seq, cur_pos);
+            }
+        }
+    }
+    q4_hot_tail_set_state(q4, seq, kHotTailHotAhead);
+}
+
+void q4_hot_tail_mark_hot_ahead_one(Qwen4* q4, int seq, bool preserve_cold) {
+    if (!q4 || !q4_hot_tail_has(q4)) return;
+    // For downstream PP engines in the chain, never overwrite kHotTailColdAhead
+    // so a stage1 prepare_single(e1, seq) still restores cold->hot when needed.
+    if (preserve_cold && q4_hot_tail_get_state(q4, seq) == kHotTailColdAhead) return;
+    q4_hot_tail_set_state(q4, seq, kHotTailHotAhead);
 }
 #endif
 
@@ -1200,6 +1363,50 @@ void q4alloc(Qwen4* e) {
 void (*original_q4store)(Qwen4*, Qwen4::Block&, int64_t, int, bool);
 void q4store(Qwen4* e, Qwen4::Block& b, int64_t pos, int n, bool projected) {
     if (!q4compressed(e)) return original_q4store(e, b, pos, n, projected);
+    // Wave M10-N3 (DRWB): Multi-sequence batched KV store when rows_of_ is active (blk.40 commit).
+    // Uses 1x lin_mixed + 1x head_norm_rope_rows + 1x store_kv_rows (0 new GPU kernels, 0-ULP exact).
+    if (e->rows_of_ && e->n_rows_of_ == n && n > 1 && n <= RowCaches::kMax && e->at_ && saw()) {
+        bool any_hot = false;
+#if defined(__MUSA_BUILD__)
+        const ptrdiff_t b_idx_r = &b - e->blocks_.data();
+        const int il_r = (b_idx_r >= 0 && b_idx_r < ptrdiff_t(e->blocks_.size())) ? int(b_idx_r) : -1;
+        if (il_r >= 0) {
+            for (int r = 0; r < n; ++r) {
+                uint16_t *hk = nullptr, *hv = nullptr;
+                if (q4_hot_tail_ptrs(e, il_r, e->rows_of_[r].seq, hk, hv)) {
+                    any_hot = true;
+                    break;
+                }
+            }
+        }
+#endif
+        if (!any_hot) {
+            if (!projected) {
+                const Dev* w[]{&b.wk, &b.wv};
+                float* y[]{e->kraw_, e->v_};
+                if (!e->lin_mixed(w, y, 2, n)) e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
+            }
+            head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
+                                e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, e->at_ + 1);
+            herd::saw4::RowCaches skc{}, svc{};
+            for (int r = 0; r < n; ++r) {
+                const int seq = e->rows_of_[r].seq;
+                const auto c = q4cache(e, b, seq);
+                skc.codes[r] = c.k;
+                skc.scales[r] = c.ks;
+                svc.codes[r] = c.v;
+                svc.scales[r] = c.vs;
+            }
+            const int kv_width = e->n_kv_ * e->head_dim_;
+#if defined(__MUSA_BUILD__)
+            herd::saw4::store_kv_rows(e->k_, e->v_, skc, svc, kv_width, n, e->at_, e->st_);
+#else
+            herd::saw4::store_key_rows(e->k_, skc, kv_width, n, e->at_, e->st_);
+            herd::saw4::store_value_rows(e->v_, svc, kv_width, n, e->at_, e->st_);
+#endif
+            return;
+        }
+    }
     int64_t first;
     const auto* axes = e->turns(pos, n, &first);
     const auto* at = e->recording_ ? e->at_ : nullptr;
@@ -1215,14 +1422,18 @@ void q4store(Qwen4* e, Qwen4::Block& b, int64_t pos, int n, bool projected) {
     const ptrdiff_t b_idx = &b - e->blocks_.data();
     const int il_store = (b_idx >= 0 && b_idx < ptrdiff_t(e->blocks_.size())) ? int(b_idx) : -1;
     const bool has_hot = (il_store >= 0) && q4_hot_tail_ptrs(e, il_store, e->bound(), hot_k, hot_v);
-    // Flush any unarchived hot-tail prefix before non-recording SAW4 writes / prefill attention.
-    if (has_hot && !e->recording_ && pos > 0 && (pos & (herd::saw4::kHotTailBlock - 1)) != 0)
-        q4_flush_hot_tail_layer(e, b, il_store, e->bound(), pos);
+    // Synchronize all QSA layers before non-recording SAW4 writes / prefill attention:
+    // HOT_AHEAD -> flush unarchived hot-tail prefix; COLD_AHEAD -> restore trailing SAW4 rows into hot_tail.
+    if (has_hot && !e->recording_) {
+        q4_hot_tail_sync_all_layers(e, e->bound(), pos);
+    }
 #endif
     store(q4cache(e, b, e->bound()), e->k_, e->v_, e->n_kv_ * e->head_dim_, pos, n, at, e->st_);
 #if defined(__MUSA_BUILD__)
-    if (has_hot)
+    if (has_hot) {
         herd::saw4::saw4_fill_hot_from_kv_musa(e->k_, e->v_, hot_k, hot_v, e->n_kv_, pos, n, at, e->st_);
+        if (!e->recording_) q4_hot_tail_set_state(e, e->bound(), kHotTailSync);
+    }
 #endif
 }
 
@@ -1472,12 +1683,16 @@ void seal_qwen4_slots_cuda(Qwen4* e, const int* seqs, const int64_t* ends, int n
 
 void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
 #if defined(__MUSA_BUILD__)
-    if (!(e->recording_ && !e->direct_) && n > 0 && q4_hot_tail_has(e)) {
+    if (n > 0 && q4_hot_tail_has(e)) {
         for (int i = 0; i < n; ) {
             const auto& r = e->rows_of_[i];
             int m_slot = 1;
             while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
-            q4_flush_hot_tail_layer(e, b, il, r.seq, r.pos);
+            if (!(e->recording_ && !e->direct_)) {
+                q4_hot_tail_prepare_batch_seq_one(e, r.seq, r.pos);
+            } else {
+                q4_hot_tail_set_state(e, r.seq, kHotTailColdAhead);
+            }
             i += m_slot;
         }
     }
@@ -1505,22 +1720,8 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
     const int dim = e->head_dim_, width = dim * e->n_kv_;
     const size_t kv = size_t(width), hq = size_t(e->n_head_) * size_t(dim);
     const float scale = e->attn_scale_;
-    bool rows_idx_done = false;
-    bool rows_qkv_done = false;
-    if (b.idx_block > 0) {
-        const Dev* w5[]{&b.wq, &b.wk, &b.wv, &b.idx_q_proj, &b.idx_k_proj};
-        float* y5[]{e->qg_, e->kraw_, e->v_, e->idx_qraw_, e->idx_kraw_};
-        if (e->lin_mixed(w5, y5, 5, n)) rows_idx_done = rows_qkv_done = true;
-    }
-    if (!rows_qkv_done) {
-        const Dev* w3[]{&b.wq, &b.wk, &b.wv};
-        float* y3[]{e->qg_, e->kraw_, e->v_};
-        rows_qkv_done = e->lin_mixed(w3, y3, 3, n);
-    }
-    if (!rows_qkv_done) {
-        e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
-        e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
-    }
+    // Wave M9-C1: Compute pure-CPU any_sparse / row_sparse / pair_only BEFORE lin_mixed
+    // so dense batches skip 10 layers of idx_q_proj (-10.5 MB/beat, 0 ULP change).
     bool any_sparse = false;
     bool row_sparse[RowCaches::kMax]{};
     const auto row_room = [&](int64_t pos, int m) {
@@ -1531,7 +1732,6 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
     };
     bool pair_only = n <= Q4IdxSeqs::kMax;
     if (b.idx_block > 0) {
-        if (!rows_idx_done) e->lin_pair(b.idx_q_proj, b.idx_k_proj, e->xn_, e->idx_qraw_, e->idx_kraw_, n, nullptr);
         for (int i = 0; i < n;) {
             const auto& r = e->rows_of_[i];
             int m_slot = 1;
@@ -1549,6 +1749,37 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                 }
             }
             i += m_slot;
+        }
+    }
+    bool rows_idx_done = false;
+    bool rows_qkv_done = false;
+    if (b.idx_block > 0) {
+        if (any_sparse) {
+            const Dev* w5[]{&b.wq, &b.wk, &b.wv, &b.idx_q_proj, &b.idx_k_proj};
+            float* y5[]{e->qg_, e->kraw_, e->v_, e->idx_qraw_, e->idx_kraw_};
+            if (e->lin_mixed(w5, y5, 5, n)) rows_idx_done = rows_qkv_done = true;
+        } else {
+            const Dev* w4[]{&b.wq, &b.wk, &b.wv, &b.idx_k_proj};
+            float* y4[]{e->qg_, e->kraw_, e->v_, e->idx_kraw_};
+            if (e->lin_mixed(w4, y4, 4, n)) rows_idx_done = rows_qkv_done = true;
+        }
+    }
+    if (!rows_qkv_done) {
+        const Dev* w3[]{&b.wq, &b.wk, &b.wv};
+        float* y3[]{e->qg_, e->kraw_, e->v_};
+        rows_qkv_done = e->lin_mixed(w3, y3, 3, n);
+    }
+    if (!rows_qkv_done) {
+        e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
+        e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
+    }
+    if (b.idx_block > 0) {
+        if (!rows_idx_done) {
+            if (any_sparse) {
+                e->lin_pair(b.idx_q_proj, b.idx_k_proj, e->xn_, e->idx_qraw_, e->idx_kraw_, n, nullptr);
+            } else {
+                e->lin(b.idx_k_proj, e->xn_, e->idx_kraw_, n, nullptr);
+            }
         }
         if (any_sparse)
             head_norm_rope_rows(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_,
@@ -1595,61 +1826,6 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
         return;
     }
 #endif
-    if (b.idx_block > 0) {
-        if (pair_only) {
-            Q4IdxSeqs seqs{};
-            for (int i = 0; i < n; ++i) {
-                const int seq = e->rows_of_[i].seq;
-                seqs.raw_ring[i] = static_cast<float*>(e->seq_buf(seq, b.idx_raw_ring));
-                seqs.pool[i] = static_cast<float*>(e->seq_buf(seq, b.idx_pool));
-            }
-            q4_idx_store_pool_seqs(e->idx_kraw_, fp(b.idx_k_norm), seqs, at, e->idx_dim_, b.idx_block,
-                                   e->n_rot_, e->theta_scale_, e->sections_, n, e->rms_eps_, e->st_);
-        } else {
-            for (int i = 0; i < n;) {
-                const auto& r = e->rows_of_[i];
-                int m_slot = 1;
-                while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
-                if (auto* pool = static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)))
-                    q4_idx_store_pool(e->idx_kraw_ + size_t(i) * size_t(e->idx_dim_), fp(b.idx_k_norm),
-                        static_cast<float*>(e->seq_buf(r.seq, b.idx_raw_ring)), pool,
-                        e->idx_dim_, b.idx_block, e->n_rot_, e->theta_scale_, e->sections_,
-                        r.pos, 0, m_slot, e->rms_eps_, e->st_, at + 2 * i);
-                i += m_slot;
-            }
-        }
-    }
-    const auto norm = [&](const float* in, int stride, const Dev& nw, float* out, int d, int h) {
-        head_norm_rope_rows(in, stride, fp(nw), out, d, h, e->n_rot_, e->theta_scale_, n, e->rms_eps_,
-                            e->st_, e->sections_, at + 1);
-    };
-    norm(e->qg_, 2 * dim, b.q_norm, e->q_, dim, e->n_head_);
-    norm(e->kraw_, dim, b.k_norm, e->k_, dim, e->n_kv_);
-
-    if (!any_sparse && bh::q4_batch_attn_graph) {
-        const auto& graph = *bh::q4_batch_attn_graph;
-        const auto& shape = graph.launch[size_t(il)];
-        const auto* plan = graph.device + shape.plan_index;
-#if defined(__MUSA_BUILD__)
-        herd::saw4::store_kv_rows_device(e->k_, e->v_, &plan->k, &plan->v, int(kv), n, at, e->st_);
-#else
-        herd::saw4::store_rows_device(e->k_, &plan->k, int(kv), n, at, e->st_);
-        herd::saw4::store_rows_device(e->v_, &plan->v, int(kv), n, at, e->st_);
-#endif
-        herd::saw4::rotate_query_h128(e->q_, int(hq), n, e->st_);
-        if (shape.dense_splits)
-            herd::turbo3::attend_saw4_device(plan->dense, graph.slots, std::min(4, n - graph.slots + 1),
-                                             shape.dense_splits, e->n_kv_, scale, e->st_);
-        if (shape.compact.splits[0] || shape.compact.splits[1] || shape.compact.splits[2]) {
-            herd::hachi::decode_slots_device(&plan->compact, shape.compact_queries, shape.compact, scale, e->st_);
-            if (std::getenv("HERD_SEAM_TRACE"))
-                bh::trace("HachiWare", visit(e, Model::qwen4, e->rows_of_[0].seq, il, 0, il));
-        }
-        q4project_out(e, b, n);
-        if (n > 1) q4trace("rows-decode", il, n, b.idx_block > 0, true);
-        return;
-    }
-
     const size_t score_floats = e->score_floats_;
     size_t score_need = 0, max_slice = 0;
     int dense_rows = 0, overflow_row = -1;
@@ -1686,43 +1862,145 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
         ? (score_need - score_floats + row_stride - 1) / row_stride : 0;
     const bool overflow = saw() && state_ptr && state_ptr->q4_overflow_score &&
                           tail_heads <= size_t(e->n_head_) && tail_heads * row_stride <= state_ptr->q4_overflow_floats;
+
+#if defined(__MUSA_BUILD__)
+    herd::saw4::RowCaches host_skc{}, host_svc{};
+    // Wave M9-C2: Non-graph q4rows (B=2/4/8 packed MTP / BGEN) 0-LMEM 5-in-1 prep fusion.
+    // Strictly gated to guaranteed dense batched SAW4 path (dense_rows == n && !any_images &&
+    // (score_need <= score_floats || overflow)) so we NEVER fall into per-row fallback.
+    const bool use_qsa_5in1_rows_host = !bh::q4_batch_attn_graph && qsa_5in1_on &&
+        !any_sparse && pair_only && saw() && at && n >= 2 && n <= 8 &&
+        dim == 256 && e->n_head_ == 16 && e->n_kv_ == 2 &&
+        (b.idx_block <= 0 || (e->idx_dim_ == 128 && b.idx_block <= 31)) &&
+        dense_rows == n && !any_images && (score_need <= score_floats || overflow);
+    if (use_qsa_5in1_rows_host) {
+        herd::saw4::Q4IdxRowPtrs idx_rows{};
+        for (int r = 0; r < n; ++r) {
+            const int seq = e->rows_of_[r].seq;
+            const auto c = q4cache(e, b, seq);
+            host_skc.codes[r] = c.k;
+            host_skc.scales[r] = c.ks;
+            host_svc.codes[r] = c.v;
+            host_svc.scales[r] = c.vs;
+            if (b.idx_block > 0) {
+                idx_rows.raw_ring[r] = static_cast<float*>(e->seq_buf(seq, b.idx_raw_ring));
+                idx_rows.pool[r] = static_cast<float*>(e->seq_buf(seq, b.idx_pool));
+            }
+        }
+        herd::saw4::q4_prep_5in1_rows_host_musa(
+            e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
+            host_skc, host_svc,
+            b.idx_block > 0 ? e->idx_kraw_ : nullptr,
+            b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+            idx_rows, b.idx_block, e->n_rot_, e->theta_scale_, e->rms_eps_, n, at, e->st_);
+    }
+#else
+    constexpr bool use_qsa_5in1_rows_host = false;
+#endif
+    if (!use_qsa_5in1_rows_host && b.idx_block > 0) {
+        if (pair_only) {
+            Q4IdxSeqs seqs{};
+            for (int i = 0; i < n; ++i) {
+                const int seq = e->rows_of_[i].seq;
+                seqs.raw_ring[i] = static_cast<float*>(e->seq_buf(seq, b.idx_raw_ring));
+                seqs.pool[i] = static_cast<float*>(e->seq_buf(seq, b.idx_pool));
+            }
+            q4_idx_store_pool_seqs(e->idx_kraw_, fp(b.idx_k_norm), seqs, at, e->idx_dim_, b.idx_block,
+                                   e->n_rot_, e->theta_scale_, e->sections_, n, e->rms_eps_, e->st_);
+        } else {
+            for (int i = 0; i < n;) {
+                const auto& r = e->rows_of_[i];
+                int m_slot = 1;
+                while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
+                if (auto* pool = static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)))
+                    q4_idx_store_pool(e->idx_kraw_ + size_t(i) * size_t(e->idx_dim_), fp(b.idx_k_norm),
+                        static_cast<float*>(e->seq_buf(r.seq, b.idx_raw_ring)), pool,
+                        e->idx_dim_, b.idx_block, e->n_rot_, e->theta_scale_, e->sections_,
+                        r.pos, 0, m_slot, e->rms_eps_, e->st_, at + 2 * i);
+                i += m_slot;
+            }
+        }
+    }
+    if (!use_qsa_5in1_rows_host) {
+        const auto norm = [&](const float* in, int stride, const Dev& nw, float* out, int d, int h) {
+            head_norm_rope_rows(in, stride, fp(nw), out, d, h, e->n_rot_, e->theta_scale_, n, e->rms_eps_,
+                                e->st_, e->sections_, at + 1);
+        };
+        norm(e->qg_, 2 * dim, b.q_norm, e->q_, dim, e->n_head_);
+        norm(e->kraw_, dim, b.k_norm, e->k_, dim, e->n_kv_);
+    }
+
+    if (!any_sparse && bh::q4_batch_attn_graph) {
+        const auto& graph = *bh::q4_batch_attn_graph;
+        const auto& shape = graph.launch[size_t(il)];
+        const auto* plan = graph.device + shape.plan_index;
+#if defined(__MUSA_BUILD__)
+        herd::saw4::store_kv_rows_device(e->k_, e->v_, &plan->k, &plan->v, int(kv), n, at, e->st_);
+#else
+        herd::saw4::store_rows_device(e->k_, &plan->k, int(kv), n, at, e->st_);
+        herd::saw4::store_rows_device(e->v_, &plan->v, int(kv), n, at, e->st_);
+#endif
+        herd::saw4::rotate_query_h128(e->q_, int(hq), n, e->st_);
+        if (shape.dense_splits)
+            herd::turbo3::attend_saw4_device(plan->dense, graph.slots, std::min(4, n - graph.slots + 1),
+                                             shape.dense_splits, e->n_kv_, scale, e->st_);
+        if (shape.compact.splits[0] || shape.compact.splits[1] || shape.compact.splits[2]) {
+            herd::hachi::decode_slots_device(&plan->compact, shape.compact_queries, shape.compact, scale, e->st_);
+            if (std::getenv("HERD_SEAM_TRACE"))
+                bh::trace("HachiWare", visit(e, Model::qwen4, e->rows_of_[0].seq, il, 0, il));
+        }
+        q4project_out(e, b, n);
+        if (n > 1) q4trace("rows-decode", il, n, b.idx_block > 0, true);
+        return;
+    }
+
     if (dense_rows > 0 && !any_images && at && n <= RowCaches::kMax && (score_need <= score_floats || overflow)) {
         RowCaches keys{};
         herd::turbo3::Turbo3RowCaches vals{};
         herd::turbo4::Turbo4RowCaches keys4{};
         herd::saw4::RowCaches skc{}, svc{};
-        for (int r = 0; r < n; ++r) {
-            const int seq = e->rows_of_[r].seq;
-            const auto c = q4cache(e, b, seq);
-            keys4.blocks[r] = c.k;
-            if (saw()) {
-                skc.codes[r] = c.k;
-                skc.scales[r] = c.ks;
-                svc.codes[r] = c.v;
-                svc.scales[r] = c.vs;
-            } else {
-                if (!turbo4()) {
-                    keys.codes[r] = c.k;
-                    keys.scales[r] = c.ks;
+#if defined(__MUSA_BUILD__)
+        if (use_qsa_5in1_rows_host) {
+            skc = host_skc;
+            svc = host_svc;
+        } else
+#endif
+        {
+            for (int r = 0; r < n; ++r) {
+                const int seq = e->rows_of_[r].seq;
+                const auto c = q4cache(e, b, seq);
+                keys4.blocks[r] = c.k;
+                if (saw()) {
+                    skc.codes[r] = c.k;
+                    skc.scales[r] = c.ks;
+                    svc.codes[r] = c.v;
+                    svc.scales[r] = c.vs;
+                } else {
+                    if (!turbo4()) {
+                        keys.codes[r] = c.k;
+                        keys.scales[r] = c.ks;
+                    }
+                    vals.blocks[r] = c.v;
                 }
-                vals.blocks[r] = c.v;
             }
         }
-        if (turbo4()) {
-            herd::turbo4::store_key_rows(e->k_, keys4, int(kv), n, at, e->st_);
-            herd::turbo4::rotate_query(e->q_, int(hq), n, e->st_);
-            herd::turbo3::store_rows(e->v_, vals, int(kv), n, at, e->st_);
-        } else if (saw()) {
+        if (!use_qsa_5in1_rows_host) {
+            if (turbo4()) {
+                herd::turbo4::store_key_rows(e->k_, keys4, int(kv), n, at, e->st_);
+                herd::turbo4::rotate_query(e->q_, int(hq), n, e->st_);
+                herd::turbo3::store_rows(e->v_, vals, int(kv), n, at, e->st_);
+            } else if (saw()) {
 #if defined(__MUSA_BUILD__)
-            herd::saw4::store_kv_rows(e->k_, e->v_, skc, svc, int(kv), n, at, e->st_);
+                herd::saw4::store_kv_rows(e->k_, e->v_, skc, svc, int(kv), n, at, e->st_);
 #else
-            herd::saw4::store_key_rows(e->k_, skc, int(kv), n, at, e->st_);
-            herd::saw4::store_value_rows(e->v_, svc, int(kv), n, at, e->st_);
+                herd::saw4::store_key_rows(e->k_, skc, int(kv), n, at, e->st_);
+                herd::saw4::store_value_rows(e->v_, svc, int(kv), n, at, e->st_);
 #endif
-            herd::saw4::rotate_query_h128(e->q_, int(hq), n, e->st_);
-        } else {
-            store_q8_rows(e->k_, keys, int(kv), at, n, e->st_);
-            herd::turbo3::store_rows(e->v_, vals, int(kv), n, at, e->st_);
+                herd::saw4::rotate_query_h128(e->q_, int(hq), n, e->st_);
+            } else {
+                store_q8_rows(e->k_, keys, int(kv), at, n, e->st_);
+                herd::turbo3::store_rows(e->v_, vals, int(kv), n, at, e->st_);
+            }
         }
         herd::turbo3::Turbo3Seqs seqs{};
         bh::qh::DecodeSlot compact[RowCaches::kMax]{};
@@ -1810,7 +2088,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                         store(c, e->k_ + size_t(row_i) * width, e->v_ + size_t(row_i) * width,
                               width, r.pos + j, m, ai, e->st_);
                         q4apply(e, b, c, r.seq, il, row_i, r.pos + j, m, ai, room, pool,
-                                pool && room > e->qsa_dense_limit(b.idx_block), true);
+                                pool && room > e->qsa_dense_limit(b.idx_block), true, /*q_rotated=*/true);
                     }
                 }
                 i += m_slot;
@@ -1851,6 +2129,86 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
     const auto* at = e->recording_ ? e->at_ : nullptr;
     const int room = at ? e->room(n) : 0;
     const bool sparse = b.idx_block > 0 && (at ? room : pos + n) > e->qsa_dense_limit(b.idx_block);
+#if defined(__MUSA_BUILD__)
+    static const bool qsa_5in1_single_on = [] {
+        const char* v = std::getenv("HERD_MUSA_QSA_5IN1");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    bool hot_tail_prepared = false;
+    // Wave M6-C: 1-launch zero-barrier QSA mixed3/4 projection + q4_prep_5in1 fusion via zero-coupled dlsym C ABI!
+    // Eliminates 10+1 q4_prep_5in1 launches, 10+1 CDM CsFences, and all qg_[Q]/kraw_/v_/idx_kraw_ DRAM round-trips.
+    if (qsa_5in1_single_on && saw() && !axes && !sparse && (n == 1 || n == 2) &&
+        e->head_dim_ == 256 && e->n_head_ == 16 && e->n_kv_ == 2 && e->xn_ &&
+        (b.idx_block <= 0 || (e->idx_dim_ == 128 && b.idx_block <= 31))) {
+        bool hachi_may_run = false;
+        if (providers[1] && bh::images(*e, e->bound()).empty()) {
+            const auto& hcfg = bh::q4_hachi_cfg();
+            if (hcfg.enabled && pos + n - 1 >= hcfg.min_seal_keys) {
+                if (!e->recording_ || e->direct_) {
+                    hachi_may_run = true;
+                } else if (auto it = bh::states().find(e); it != bh::states().end()) {
+                    const auto info = visit(e, Model::qwen4, e->bound(), il, 0, il);
+                    if (auto sit = it->second.slots.find(bh::slot_key(info));
+                        sit != it->second.slots.end() && sit->second.qwen_bank.sealed) {
+                        hachi_may_run = true;
+                    }
+                }
+            }
+        }
+        using QsaFusedPrepFn = bool (*)(
+            const void*, float, int, int,
+            const void*, float, int, int,
+            const void*, float, int, int,
+            const void*, float, int, int,
+            const float*, float*, float*,
+            const float*, const float*,
+            void*, uint16_t*, void*, uint16_t*,
+            const float*, float*, float*,
+            int, int, float,
+            long long, long long, int, float,
+            const long long*, uint16_t*, uint16_t*,
+            void*) noexcept;
+        static const QsaFusedPrepFn fused_qsa_prep_fn = []() noexcept -> QsaFusedPrepFn {
+            const QsaFusedPrepFn weak_fn = &herd_imma_qsa_mixed_prep_rN;
+            if (weak_fn) return weak_fn;
+            return reinterpret_cast<QsaFusedPrepFn>(dlsym(RTLD_DEFAULT, "herd_imma_qsa_mixed_prep_rN"));
+        }();
+        if (!hachi_may_run && fused_qsa_prep_fn && b.wq.p && b.wk.p && b.wv.p &&
+            (b.idx_block <= 0 || b.idx_k_proj.p)) {
+            const Cache c = q4cache(e, b, e->bound());
+            uint16_t *hot_k = nullptr, *hot_v = nullptr;
+            q4_hot_tail_ptrs(e, il, e->bound(), hot_k, hot_v);
+            if (hot_k && hot_v && !e->recording_) {
+                q4_hot_tail_prepare_single_seq(e, e->bound(), pos);
+                hot_tail_prepared = true;
+            }
+            if (fused_qsa_prep_fn(
+                    b.wq.p, b.wq.scale, b.wq.n_in, b.wq.n_out,
+                    b.wk.p, b.wk.scale, b.wk.n_in, b.wk.n_out,
+                    b.wv.p, b.wv.scale, b.wv.n_in, b.wv.n_out,
+                    b.idx_block > 0 ? b.idx_k_proj.p : nullptr,
+                    b.idx_block > 0 ? b.idx_k_proj.scale : 1.0f,
+                    b.idx_block > 0 ? b.idx_k_proj.n_in : 0,
+                    b.idx_block > 0 ? b.idx_k_proj.n_out : 0,
+                    e->xn_, e->qg_, e->q_,
+                    fp(b.q_norm), fp(b.k_norm),
+                    c.k, c.ks, c.v, c.vs,
+                    b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+                    b.idx_block > 0 ? b.idx_raw_ring : nullptr,
+                    b.idx_block > 0 ? b.idx_pool : nullptr,
+                    b.idx_block, e->n_rot_, e->theta_scale_,
+                    pos, first, n, e->rms_eps_, at, hot_k, hot_v, e->st_)) {
+                if (hot_k && hot_v && e->recording_) {
+                    q4_hot_tail_set_state(e, e->bound(), kHotTailHotAhead);
+                }
+                q4apply(e, b, c, e->bound(), il, 0, pos, n, at, room, b.idx_pool, false, false, true,
+                        hot_k, hot_v);
+                q4project_out(e, b, n);
+                return;
+            }
+        }
+    }
+#endif
     bool projected = false;
     if (b.idx_block > 0) {
         if (sparse) {
@@ -1880,10 +2238,6 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
         }
     }
 #if defined(__MUSA_BUILD__)
-    static const bool qsa_5in1_single_on = [] {
-        const char* v = std::getenv("HERD_MUSA_QSA_5IN1");
-        return !(v && v[0] == '0' && v[1] == '\0');
-    }();
     if (qsa_5in1_single_on && saw() && !axes && !sparse && n >= 1 && n <= 8 &&
         e->head_dim_ == 256 && e->n_head_ == 16 && e->n_kv_ == 2 &&
         (b.idx_block <= 0 || (e->idx_dim_ == 128 && b.idx_block <= 31))) {
@@ -1906,6 +2260,13 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
             const Cache c = q4cache(e, b, e->bound());
             uint16_t *hot_k = nullptr, *hot_v = nullptr;
             q4_hot_tail_ptrs(e, il, e->bound(), hot_k, hot_v);
+            if (hot_k && hot_v && !hot_tail_prepared) {
+                if (!e->recording_) {
+                    q4_hot_tail_prepare_single_seq(e, e->bound(), pos);
+                } else {
+                    q4_hot_tail_set_state(e, e->bound(), kHotTailHotAhead);
+                }
+            }
             if (n == 1) {
                 herd::saw4::q4_prep_5in1_musa(
                     e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
@@ -2024,7 +2385,7 @@ void q4save(Qwen4* e, int64_t first, int64_t n, uint8_t* dst) {
     for (int64_t i = 0; i < n; ++i) std::memcpy(dst + i * sizeof(tag), &tag, sizeof(tag));
     dst += range.copy_bytes;
 #if defined(__MUSA_BUILD__)
-    if (q4_hot_tail_has(e)) {
+    if (q4_hot_tail_has(e) && q4_hot_tail_get_state(e, e->bound()) != kHotTailColdAhead) {
         const int64_t end = first + n;
         const int64_t tail_start = std::max(first, end & ~int64_t(herd::saw4::kHotTailBlock - 1));
         if (tail_start < end) {
@@ -2120,6 +2481,7 @@ void q4load(Qwen4* e, const uint8_t* src, int64_t from, int64_t count, int64_t f
             }
             if (launched) ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 hot-tail restore");
         }
+        q4_hot_tail_set_state(e, e->bound(), kHotTailSync);
     }
 #endif
     if (auto sit = bh::states().find(e); sit != bh::states().end()) {
@@ -2572,6 +2934,11 @@ void retire_ink(Engine* e,bh::State& state) {
 using Run=void (*)(Engine*,const int32_t*,int);
 Run original_run;
 void run(Engine* e,const int32_t* tokens,int n) {
+#if defined(__MUSA_BUILD__)
+    if (q4_hot_tail_has(e) && !e->recording_ && !e->rows_of_ && n >= 1 && n <= 4) {
+        q4_hot_tail_prepare_single_seq(e, e->bound(), e->pos_);
+    }
+#endif
     if ((q4_vmm && dynamic_cast<Qwen4*>(e)) || (q35_vmm && dynamic_cast<Qwen35*>(e))) {
         auto& state=bh::states().at(e);
         state.running=n==1 && !e->win_ && !e->windowed_ && e->images_.empty() &&
@@ -2779,6 +3146,24 @@ void keep(Engine* e,int n) {
     });
 }
 void reset(Engine* e) {
+    // Wave M10-R4 (P0): Upstream Engine::reset() ends with tail-recursive `if (next_) next_->reset();`,
+    // which GCC/Clang compiles into a TCO self-jump bypassing the Dobby hook on GPU1 (`e1`).
+    // Walk `e->next_` at the top frame before `if (!extensions_active())` and guard depth with RAII.
+    thread_local int reset_depth = 0;
+    const bool is_top = (reset_depth == 0);
+    (void)is_top;
+#if defined(__MUSA_BUILD__)
+    if (is_top) {
+        for (Engine* cur = e; cur != nullptr; cur = cur->next_.get()) {
+            if (q4_hot_tail_has(cur)) q4_hot_tail_set_state(cur, cur->bound(), kHotTailSync);
+        }
+    }
+#endif
+    struct ResetDepthGuard {
+        int& depth;
+        ~ResetDepthGuard() { --depth; }
+    } depth_guard{reset_depth};
+    ++reset_depth;
     if (!extensions_active()) return original_reset(e);
     const auto retired=e->rec_call_++;
     int previous_device;
@@ -2842,6 +3227,30 @@ void reset(Engine* e) {
 
 void (*original_load_state)(Engine*, const uint8_t*, int64_t);
 void load_state(Engine* e, const uint8_t* src, int64_t pos) {
+    // Wave M10-R4 (P0): Upstream Engine::load_state() ends with tail-recursive
+    // `if (next_) next_->load_state(src + card_state_bytes(), pos);`, which TCO compiles into a
+    // self-jump bypassing the Dobby hook on GPU1 (`e1`)! Snapshot every card's pre-load {pos_, state}
+    // BEFORE original_load_state() overwrites cur->pos_ = pos, then restore every card symmetrically.
+    thread_local int load_state_depth = 0;
+    const bool is_top = (load_state_depth == 0);
+    (void)is_top;
+#if defined(__MUSA_BUILD__)
+    struct LoadStateCardSnap {
+        Qwen4* q4 = nullptr;
+        int64_t old_pos = 0;
+        uint8_t old_state = kHotTailSync;
+    };
+    std::vector<LoadStateCardSnap> card_snaps;
+    if (is_top) {
+        for (Engine* cur = e; cur != nullptr; cur = cur->next_.get()) {
+            if (auto* q4 = dynamic_cast<Qwen4*>(cur); q4 && q4_hot_tail_has(q4)) {
+                card_snaps.push_back(LoadStateCardSnap{
+                    q4, q4->pos_, q4_hot_tail_get_state(q4, q4->bound()),
+                });
+            }
+        }
+    }
+#endif
     const int64_t old_pos = e->pos_;
     if (pos < old_pos && extensions_active()) {
         const bool vmm_or_ink = dynamic_cast<Inkling2*>(e) || (q35_vmm && dynamic_cast<Qwen35*>(e)) ||
@@ -2865,32 +3274,53 @@ void load_state(Engine* e, const uint8_t* src, int64_t pos) {
             else dispatch<&ExtensionV2::on_rollback>(info, Range{uint64_t(pos), uint64_t(old_pos - pos)});
         });
     }
-    original_load_state(e, src, pos);
+    {
+        struct LoadStateDepthGuard {
+            int& depth;
+            ~LoadStateDepthGuard() { --depth; }
+        } depth_guard{load_state_depth};
+        ++load_state_depth;
+        original_load_state(e, src, pos);
+    }
 #if defined(__MUSA_BUILD__)
-    if (pos < old_pos && pos > 0 &&
-        pos < (old_pos & ~int64_t(herd::saw4::kHotTailBlock - 1)) &&
-        (pos & (herd::saw4::kHotTailBlock - 1)) != 0) {
-        if (auto* q4 = dynamic_cast<Qwen4*>(e); q4 && q4_hot_tail_has(q4)) {
-            int prev_dev = 0;
-            ck(cudaGetDevice(&prev_dev), "Q4 hot-tail load_state device");
-            struct RestoreDev {
-                int dev;
-                ~RestoreDev() { (void)cudaSetDevice(dev); }
-            } restore{prev_dev};
-            if (prev_dev != q4->device_) ck(cudaSetDevice(q4->device_), "Q4 hot-tail load_state set device");
-            const int64_t r_start = pos & ~int64_t(herd::saw4::kHotTailBlock - 1);
-            const int r_rows = int(pos - r_start);
-            for (int il = 0; il < int(q4->blocks_.size()); ++il) {
-                const auto& b = q4->blocks_[size_t(il)];
-                if (!q4->runs(il) || b.gdn) continue;
-                uint16_t *hk = nullptr, *hv = nullptr;
-                if (!q4_hot_tail_ptrs(q4, il, q4->bound(), hk, hv)) continue;
-                const Cache c = q4cache(q4, b, q4->bound());
-                if (c.k && c.ks && c.v && c.vs) {
-                    herd::saw4::saw4_restore_hot_from_saw_musa(
-                        c.k, c.ks, c.v, c.vs, hk, hv, q4->n_kv_, r_start, r_rows, q4->st_);
+    if (is_top && !card_snaps.empty()) {
+        int prev_dev = 0;
+        bool have_prev_dev = false;
+        int cur_dev = -1;
+        struct RestoreDev {
+            bool& active;
+            int& dev;
+            ~RestoreDev() {
+                if (active) (void)cudaSetDevice(dev);
+            }
+        } restore{have_prev_dev, prev_dev};
+        for (const auto& snap : card_snaps) {
+            Qwen4* q4 = snap.q4;
+            const int seq = q4->bound();
+            // Always restore on crossed_block (even when old_pos <= pos_block + 128):
+            // prefill->eval(1024)->load_state(1023) leaves hot_tail[64..126] unwritten (zeros)!
+            const bool crossed_block =
+                pos < snap.old_pos && pos > 0 &&
+                pos < (snap.old_pos & ~int64_t(herd::saw4::kHotTailBlock - 1));
+            const bool was_cold_ahead = (snap.old_state == kHotTailColdAhead);
+            if ((crossed_block || was_cold_ahead) && pos > 0 &&
+                (pos & (herd::saw4::kHotTailBlock - 1)) != 0) {
+                if (!have_prev_dev) {
+                    ck(cudaGetDevice(&prev_dev), "Q4 hot-tail load_state device");
+                    cur_dev = prev_dev;
+                    have_prev_dev = true;
+                }
+                if (cur_dev != q4->device_) {
+                    ck(cudaSetDevice(q4->device_), "Q4 hot-tail load_state set device");
+                    cur_dev = q4->device_;
+                }
+                for (int il = 0; il < int(q4->blocks_.size()); ++il) {
+                    const auto& b = q4->blocks_[size_t(il)];
+                    if (!q4->runs(il) || b.gdn) continue;
+                    q4_restore_hot_tail_layer(q4, b, il, seq, pos);
                 }
             }
+            q4_hot_tail_set_state(q4, seq, kHotTailSync);
         }
     }
 #endif
@@ -2898,50 +3328,121 @@ void load_state(Engine* e, const uint8_t* src, int64_t pos) {
 
 void (*original_copy_seq)(Engine*, int, int);
 void copy_seq(Engine* e, int from, int to) {
-    original_copy_seq(e, from, to);
+    // Wave M10-K (P0 Bugfix): Upstream Engine::copy_seq ends with tail-recursive
+    // `if (next_) next_->copy_seq(from, to);`, which GCC/Clang compiles into a TCO
+    // self-jump (`jmp +0x60`), completely bypassing the Dobby hook on GPU1 (`e1`)!
+    // Without walking `e->next_` here, `e1->hot_tail[to]` stayed uncopied (all-zero or
+    // stale cross-request garbage) and M8-D `prepare_batch` flushed zeros over GPU1's
+    // cold SAW4 KV tail on `pos % 64 != 0` slots.
+    // Guard with thread_local RAII depth so non-TCO builds never double-copy `e1`.
+    thread_local int copy_seq_depth = 0;
+    const bool is_top = (copy_seq_depth == 0);
+    {
+        struct CopySeqDepthGuard {
+            int& depth;
+            ~CopySeqDepthGuard() { --depth; }
+        } depth_guard{copy_seq_depth};
+        ++copy_seq_depth;
+        original_copy_seq(e, from, to);
+    }
+    if (!is_top || from == to) return;
+
+    for (Engine* cur = e; cur != nullptr; cur = cur->next_.get()) {
 #if defined(__MUSA_BUILD__)
-    if (from != to) q4_hot_tail_copy_seq(e, from, to);
+        q4_hot_tail_copy_seq(cur, from, to);
 #endif
-    if (from == to || !extensions_active()) return;
-    auto state = bh::states().find(e);
-    if (state == bh::states().end()) return;
-    // Native copy transfers authoritative rows and recurrent state, not the
-    // destination's derived summaries or sealed bank. Its card guard is gone.
-    int previous_device;
-    ck(cudaGetDevice(&previous_device),"compressed KV copy device");
-    struct RestoreDevice { int device; ~RestoreDevice() { (void)cudaSetDevice(device); } } restore{previous_device};
-    if (previous_device != e->device_) ck(cudaSetDevice(e->device_),"compressed KV copy device");
-    if (state->second.graph_live) retire_ink(e, state->second);
-    state->second.bank_frontier = 0;
-    state->second.prompts.erase(unsigned(to));
-    bool had_qwen_seal = false;
-    if (auto* q4 = dynamic_cast<Qwen4*>(e)) {
-        for (int il = 0; il < int(q4->blocks_.size()); ++il) {
-            const auto info = visit(e, Model::qwen4, to, il, 0, il);
-            if (auto sit = state->second.slots.find(bh::slot_key(info)); sit != state->second.slots.end()) {
-                if (sit->second.qwen_bank.sealed) had_qwen_seal = true;
+        if (!extensions_active()) continue;
+        auto state = bh::states().find(cur);
+        if (state == bh::states().end()) continue;
+        // Native copy transfers authoritative rows and recurrent state, not the
+        // destination's derived summaries or sealed bank. Its card guard is gone.
+        int previous_device;
+        ck(cudaGetDevice(&previous_device), "compressed KV copy device");
+        struct RestoreDevice { int device; ~RestoreDevice() { (void)cudaSetDevice(device); } } restore{previous_device};
+        if (previous_device != cur->device_) ck(cudaSetDevice(cur->device_), "compressed KV copy device");
+        if (state->second.graph_live) retire_ink(cur, state->second);
+        state->second.bank_frontier = 0;
+        state->second.prompts.erase(unsigned(to));
+        bool had_qwen_seal = false;
+        if (auto* q4 = dynamic_cast<Qwen4*>(cur)) {
+            for (int il = 0; il < int(q4->blocks_.size()); ++il) {
+                const auto info = visit(cur, Model::qwen4, to, il, 0, il);
+                if (auto sit = state->second.slots.find(bh::slot_key(info)); sit != state->second.slots.end()) {
+                    if (sit->second.qwen_bank.sealed) had_qwen_seal = true;
+                }
             }
         }
-    }
-    engine_visits(e, to, [](const VisitV2& info) { dispatch<&ExtensionV2::on_reset>(info); });
-    if (had_qwen_seal) {
-        ++state->second.graph_epoch;
-        if (e->opt_.batch != 0) state->second.q4_sealed_recordings_stale = true;
-        if (e->opt_.graphs) {
-            e->drop_recordings();
-            e->trim_step_graphs(0, true);
+        engine_visits(cur, to, [](const VisitV2& info) { dispatch<&ExtensionV2::on_reset>(info); });
+        if (had_qwen_seal) {
+            ++state->second.graph_epoch;
+            if (cur->opt_.batch != 0) state->second.q4_sealed_recordings_stale = true;
+            if (cur->opt_.graphs) {
+                cur->drop_recordings();
+                cur->trim_step_graphs(0, true);
+            }
         }
     }
 }
 
 } // namespace
+
+#if defined(__MUSA_BUILD__)
+extern "C" __attribute__((visibility("default"))) void herd_q4_hot_tail_prepare_single(
+    void* engine_ptr, int seq, int64_t pos) noexcept {
+    if (!engine_ptr) return;
+    try {
+        q4_hot_tail_prepare_single_seq(static_cast<strata::poly::Engine*>(engine_ptr), seq, pos);
+    } catch (...) {
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) void herd_q4_hot_tail_prepare_batch(
+    void* engine_ptr, const int* seqs, int n) noexcept {
+    if (!engine_ptr || !seqs || n <= 0) return;
+    try {
+        auto* e = static_cast<strata::poly::Engine*>(engine_ptr);
+        for (int i = 0; i < n; ++i) {
+            q4_hot_tail_prepare_batch_seq(e, seqs[i], -1);
+        }
+    } catch (...) {
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) void herd_q4_hot_tail_mark_hot_ahead(
+    void* engine_ptr, int seq) noexcept {
+    if (!engine_ptr || seq < 0) return;
+    try {
+        auto* root = static_cast<strata::poly::Engine*>(engine_ptr);
+        for (Engine* cur = root; cur != nullptr; cur = cur->next_.get()) {
+            if (auto* q4 = dynamic_cast<Qwen4*>(cur)) {
+                q4_hot_tail_mark_hot_ahead_one(q4, seq, cur != root);
+            }
+        }
+    } catch (...) {
+    }
+}
+#endif
+
 namespace herd::hachi {
 void prepare_batch_step(strata::poly::Engine& engine, const int* slots, int count, const int32_t*);
 }
+#if defined(__MUSA_BUILD__)
+extern "C" bool herd_grouped_moe_owns_step4_hot_tail() noexcept __attribute__((weak));
+#endif
 namespace {
 using BatchStep = void (*)(Engine*, const int*, const int32_t*, int, const int32_t*);
 BatchStep original_batch_step = nullptr;
 void batch_step_cuda(Engine* e, const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
+#if defined(__MUSA_BUILD__)
+    // Wave M10-R4B (Bug #1): When grouped-moe's musa_sym_pp_step4 hook is active, defer hot_tail
+    // prepare_single vs prepare_batch routing to musa_sym_pp_step4/step3 so single-slot BGEN tail-off
+    // is NOT poisoned into ColdAhead -> 4-bit FP16 downgrade!
+    const bool step4_owned =
+        (herd_grouped_moe_owns_step4_hot_tail && herd_grouped_moe_owns_step4_hot_tail());
+    if (!step4_owned && e && !e->in_step_ && seqs && n > 0) {
+        herd_q4_hot_tail_prepare_batch(e, seqs, n);
+    }
+#endif
     if (providers[1] && !e->in_step_)
         herd::hachi::prepare_batch_step(*e, seqs, n, guesses);
     original_batch_step(e, seqs, tokens, n, guesses);

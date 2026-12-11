@@ -1341,9 +1341,34 @@ def extract_kernel_def(src: str, name: str) -> str:
     return extract_brace_block(src, src[m.start() : m.end()])
 
 
+def _strip_shared_aggregates(code: str) -> str:
+    out, i, n = [], 0, len(code)
+    pat = re.compile(r"(?:alignas\s*\([^)]*\)\s*)?__shared__\s+(?:alignas\s*\([^)]*\)\s*)?(?:union|struct)\b[^{;]*\{")
+    while i < n:
+        m = pat.search(code, i)
+        if not m:
+            out.append(code[i:])
+            break
+        out.append(code[i:m.start()])
+        j, d = m.end() - 1, 0
+        while j < n:
+            if code[j] == "{":
+                d += 1
+            elif code[j] == "}":
+                d -= 1
+                if d == 0:
+                    j += 1
+                    break
+            j += 1
+        while j < n and code[j] != ";":
+            j += 1
+        i = min(n, j + 1)
+    return "".join(out)
+
+
 def assert_zero_local_arrays(kernel_block: str, label: str) -> None:
     clean = strip_comments(kernel_block)
-    body = clean[clean.find("{") :]
+    body = _strip_shared_aggregates(clean[clean.find("{") :])
     pat = re.compile(
         r"(?m)^[ \t]*(?!__shared__\b)(?!static\s+constexpr\b)(?!constexpr\b)"
         r"(?:const\s+)?(?:unsigned\s+)?(?:float|double|int|int8_t|int16_t|int32_t|int64_t|"
@@ -1685,8 +1710,8 @@ def _check_r8_router(hip_src: str) -> None:
         r2_grid_val = m_decl2.group(1)
     else:
         r2_grid_val = r2_grid_expr
-    assert re.search(r"n_out\s*>>\s*4\s*\)\s*\+\s*1\b", r2_grid_val), (
-        f"R8: `rows >= 2` rN router grid was accidentally clobbered (`{r2_grid_val}`; must stay `(n_out >> 4) + 1`)!"
+    assert re.search(r"(?:n_out\s*>>\s*4\s*\)\s*\+\s*1|n_out\s*\+\s*7\s*\)\s*>>\s*3)\b", r2_grid_val), (
+        f"R8: `rows >= 2` rN router grid invalid (`{r2_grid_val}`; expected 17-CTA `(n_out >> 4) + 1` or Wave M2 O-20b 32-CTA `(n_out + 7) >> 3`)!"
     )
 
 
@@ -1701,8 +1726,8 @@ def _check_r4_moe_combine_l4a_48reg(hip_src: str) -> None:
             domoe_blk = cand
             break
     assert domoe_blk is not None, "R4-L4A: missing `if (do_moe)` kernel launch branch!"
-    assert re.search(r"pgrid\s*\([^)]*n_pad\s*/\s*32\b", domoe_blk), (
-        "R4-L4A: `do_moe` pgrid must stay at 40-CTA `n_pad / 32` (Wave L4A 48-reg occupancy guard)!"
+    assert re.search(r"pgrid\s*\([^)]*(?:n_pad|\(\s*n_act\s*\+\s*31\s*\))\s*/\s*32\b", domoe_blk), (
+        "R4-L4A: `do_moe` pgrid must stay at <=40-CTA `n_pad / 32` or `(n_act + 31) / 32` (Wave L4A 48-reg / M6-A zero-skip guard)!"
     )
     m_mc_call = re.search(r"\b(imma_gr_fused_moe_combine_norm_down\w*)\s*<\s*true\s*>\s*<<<\s*pgrid\s*,\s*512\b", domoe_blk)
     assert m_mc_call is not None, "R4-L4A: cannot resolve 512T `moe_combine_norm_down` kernel call in `do_moe`!"

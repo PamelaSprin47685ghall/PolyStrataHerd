@@ -27,6 +27,7 @@ constexpr int kSymPpMaxRows = 32;       // Max decode rows per beat (32 * 4 * 20
 constexpr int kSymEpMaxRows = 1344;     // Max prefill rows per symmetric EP=2 chunk
 constexpr int kSymEpMaxUsedHalf = 16;   // Max local experts/token (half of n_used)
 constexpr int kSymEpSlots = 2;          // Tik/Tok slots for symmetric EP=2
+constexpr int kSymPpHostAtSlots = 8;    // [0..1] stage0/1 & draft_step, [2..3] draft_rows/DRW2, [4..5] DRBT, [6..7] reserved
 
 struct SymPpRuntime {
     std::atomic<bool> init_attempted{false};
@@ -37,9 +38,9 @@ struct SymPpRuntime {
     cudaStream_t dma_st[2] = {nullptr, nullptr};
     cudaEvent_t ev_ready[2][kSymPpSlots] = {{nullptr, nullptr}, {nullptr, nullptr}};
     cudaEvent_t ev_dma_done[2][kSymPpSlots] = {{nullptr, nullptr}, {nullptr, nullptr}};
-    cudaEvent_t ev_h2d_done[2][kSymPpSlots] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    cudaEvent_t ev_h2d_done[2][kSymPpHostAtSlots]{};
     bool dma_armed[2][kSymPpSlots] = {{false, false}, {false, false}};
-    bool h2d_armed[2][kSymPpSlots] = {{false, false}, {false, false}};
+    bool h2d_armed[2][kSymPpHostAtSlots]{};
 
     // 2-Slot Double-Buffered PP Activation Mailboxes on GPU1 (written by GPU0 dma_st[0])
     uint8_t* pp_inbox1[kSymPpSlots] = {nullptr, nullptr};
@@ -48,10 +49,10 @@ struct SymPpRuntime {
     uint32_t* pp_flag1 = nullptr;   // [kSymPpSlots] on GPU1 (4B DMA target)
     uint32_t* pp_seq_rx1 = nullptr; // [kSymPpSlots] on GPU1 (monotonic expected seq)
 
-    // Double-buffered pinned host staging for zero-stall async H2D
+    // Double-buffered pinned host staging for zero-stall async H2D (8 slots for h_at)
     float* h_r0[kSymPpSlots] = {nullptr, nullptr};
     size_t h_r0_floats = 0;
-    long long* h_at[2][kSymPpSlots] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    long long* h_at[2][kSymPpHostAtSlots]{};
     size_t h_at_items[2] = {0, 0};
 
     // Bidirectional Symmetric EP=2 resources (allocated only when HERD_MUSA_SYM_EP2=1)
@@ -78,6 +79,29 @@ struct SymPpRuntime {
     uint8_t* ep_sc_b[2] = {nullptr, nullptr};
     int32_t* ep_tab[2] = {nullptr, nullptr};
     size_t ep_tab_ints = 0;
+
+    // Wave M1B (O-22): Single-stream dual-S80 split U3 lm_head resources
+    // (lazily initialized on first single-stream call; all device BOs freed in sym_cleanup_all!).
+    bool lm_ready = false;
+    const void* lm_w1_key = nullptr;
+    int lm_half_blocks = 0;
+    ImmaU4DenseMeta lm_w0_meta{};
+    uint8_t* lm_w0_buf = nullptr;          // GPU0: blocks [0, half_blocks) mirror (~94.7 MiB)
+    uint32_t* lm_cx_u32_0 = nullptr;       // GPU0: [8 * 512] CompactX inbox written via BAR2 from GPU1
+    float* lm_cx_scales_0 = nullptr;       // GPU0: [8] CompactX scales inbox written via BAR2 from GPU1
+    uint32_t* lm_flag0 = nullptr;          // GPU0: [1] monotonic completion flag from GPU1
+    uint32_t* lm_seq_rx0 = nullptr;        // GPU0: [1] expected seq counter
+    uint32_t* lm_seq_tx0 = nullptr;        // GPU0: [1] outgoing seq counter to GPU1
+    U3SplitPartial* lm_partial0 = nullptr; // GPU0: [8] local partial argmax results
+    uint8_t* lm_scratch0 = nullptr;        // GPU0: [1 MiB] bmax/bidx/bsum scratch
+    size_t lm_scratch0_bytes = 0;
+    uint32_t* lm_flag1 = nullptr;          // GPU1: [1] monotonic completion flag from GPU0
+    uint32_t* lm_seq_rx1 = nullptr;        // GPU1: [1] expected seq counter
+    uint32_t* lm_seq_tx1 = nullptr;        // GPU1: [1] outgoing seq counter to GPU0
+    U3SplitPartial* lm_partial1 = nullptr; // GPU1: [8] peer partial argmax inbox from GPU0
+    void* dr_picks_d = nullptr;            // GPU1: [8] dedicated Likeliest device picks for batched draft
+    void* dr_picks_h = nullptr;            // Pinned host: [8] dedicated Likeliest picks for batched draft
+    int dr_picks_cap = 0;
 };
 
 SymPpRuntime& sym_rt() noexcept {
@@ -220,6 +244,167 @@ sym_wait_flag_backoff_kernel(volatile uint32_t* __restrict__ my_flag,
         }
         __threadfence_system();
         local_seq_rx[slot] = want;
+    }
+}
+
+// Wave M5-A1: Single-CTA 256T fused Late-WaitFlag + 64 KiB float4 copy (pp_inbox1[slot] -> r1).
+// Eliminates separate 32T wait kernel + D2D cudaMemcpyAsync command + cross-kernel 12 us CsFence on GPU1!
+// Strictly 0 atomicAdd, 0 B SMEM, 0 B LMEM, clock64() fail-safe timeout, all-CTA __syncthreads() before copy.
+__global__ void __launch_bounds__(256)
+sym_wait_flag_and_copy_r_kernel(volatile uint32_t* __restrict__ my_flag,
+                                uint32_t* __restrict__ local_seq_rx,
+                                int slot,
+                                const float4* __restrict__ src,
+                                float4* __restrict__ dst,
+                                size_t n_f4) {
+    if (threadIdx.x == 0) {
+        const uint32_t want = local_seq_rx[slot] + 1u;
+        uint32_t polls = 0u;
+        while (my_flag[slot] < want) {
+            const long long t0 = clock64();
+            while ((clock64() - t0) < 8LL) {}
+            if (++polls > 20000000u) break; // ~12 s fail-safe prevents permanent hang
+        }
+        __threadfence_system();
+        local_seq_rx[slot] = want;
+    }
+    __syncthreads();
+    for (size_t i = size_t(threadIdx.x); i < n_f4; i += 256u) {
+        dst[i] = src[i];
+    }
+}
+
+// Wave M3 (O-22c): 1-CTA 256T fused FP32[2048] Compact-U8 quantizer + coalesced 16B BAR2 Posted Write -> GPU0!
+// Strictly 0 atomicAdd (.global_atomic_count == 0 for both MULTI_ROW=false & true!), 2,080 B SMEM <= 3 KiB, 0 B LMEM!
+// Eliminates separate imma_quant_compact_u8 + sym_bar2_push_compact_x_kernel launch + cross-kernel CsFence on GPU1.
+template <bool MULTI_ROW>
+__global__ void __launch_bounds__(256)
+sym_quant_and_bar2_push_compact_x_kernel(const float* __restrict__ x_f32,
+                                         uint32_t* __restrict__ local_u32,
+                                         float* __restrict__ local_scales,
+                                         uint32_t* __restrict__ peer_u32,
+                                         float* __restrict__ peer_scales,
+                                         uint32_t* __restrict__ local_seq_tx,
+                                         volatile uint32_t* __restrict__ peer_flag,
+                                         int rows) {
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ uint32_t s_q[512];
+    __shared__ float s_wmax[8];
+
+    auto pack4_u8 = [](float4 v, float inv) -> uint32_t {
+        const uint32_t b0 = uint32_t(max(-127, min(127, __float2int_rn(v.x * inv))) + 128);
+        const uint32_t b1 = uint32_t(max(-127, min(127, __float2int_rn(v.y * inv))) + 128);
+        const uint32_t b2 = uint32_t(max(-127, min(127, __float2int_rn(v.z * inv))) + 128);
+        const uint32_t b3 = uint32_t(max(-127, min(127, __float2int_rn(v.w * inv))) + 128);
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    };
+
+    const int n_rows = MULTI_ROW ? rows : 1;
+    for (int r = 0; r < n_rows; ++r) {
+        const float4* x4 = reinterpret_cast<const float4*>(x_f32 + size_t(r) * 2048u);
+        const float4 v0 = x4[tid];
+        const float4 v1 = x4[tid + 256];
+        float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
+        if (lane == 0) s_wmax[warp] = am;
+        __syncthreads();
+        if (tid < 8) {
+            float m = s_wmax[tid];
+            m = fmaxf(m, __shfl_xor_sync(0xffu, m, 4));
+            m = fmaxf(m, __shfl_xor_sync(0xffu, m, 2));
+            m = fmaxf(m, __shfl_xor_sync(0xffu, m, 1));
+            if (tid == 0) s_wmax[0] = m;
+        }
+        __syncthreads();
+        const float row_amax = s_wmax[0];
+        const float scale = (row_amax > 0.0f) ? (row_amax * (1.0f / 127.0f)) : 0.0f;
+        const float inv = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        if (row_amax > 0.0f) {
+            s_q[tid] = pack4_u8(v0, inv);
+            s_q[tid + 256] = pack4_u8(v1, inv);
+        } else {
+            s_q[tid] = 0x80808080u;
+            s_q[tid + 256] = 0x80808080u;
+        }
+        __syncthreads();
+        if (tid < 128) {
+            const uint4 qv = reinterpret_cast<const uint4*>(s_q)[tid];
+            reinterpret_cast<uint4*>(local_u32 + size_t(r) * 512u)[tid] = qv;
+            reinterpret_cast<uint4*>(peer_u32 + size_t(r) * 512u)[tid] = qv;
+        }
+        if (tid == 0) {
+            local_scales[r] = scale;
+            peer_scales[r] = scale;
+        }
+        if constexpr (MULTI_ROW) {
+            if (r + 1 < n_rows) __syncthreads();
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        const uint32_t nxt = local_seq_tx[0] + 1u;
+        local_seq_tx[0] = nxt;
+        peer_flag[0] = nxt;
+    }
+}
+
+// Wave M1B (O-22): 1-CTA BAR2 Posted Write of CompactX (2048B + 4B per row) from GPU1 -> GPU0 + monotonic flag.
+__global__ void __launch_bounds__(256)
+sym_bar2_push_compact_x_kernel(const uint32_t* __restrict__ src_u32,
+                               const float* __restrict__ src_scales,
+                               uint32_t* __restrict__ peer_u32,
+                               float* __restrict__ peer_scales,
+                               uint32_t* __restrict__ local_seq_tx,
+                               volatile uint32_t* __restrict__ peer_flag,
+                               int rows) {
+    const int tid = int(threadIdx.x);
+    const int n_vec4 = rows * 128; // rows * 512 u32 = rows * 128 uint4
+    const uint4* s4 = reinterpret_cast<const uint4*>(src_u32);
+    uint4* d4 = reinterpret_cast<uint4*>(peer_u32);
+    for (int i = tid; i < n_vec4; i += 256) {
+        d4[i] = s4[i];
+    }
+    if (tid < rows) peer_scales[tid] = src_scales[tid];
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        const uint32_t nxt = local_seq_tx[0] + 1u;
+        local_seq_tx[0] = nxt;
+        peer_flag[0] = nxt;
+    }
+}
+
+// Wave M1B (O-22): 1-CTA BAR2 Posted Write of rows x 16B U3SplitPartial from GPU0 -> GPU1 + monotonic flag.
+__global__ void __launch_bounds__(32)
+sym_bar2_push_u3_partial_kernel(const U3SplitPartial* __restrict__ src_partial,
+                                U3SplitPartial* __restrict__ peer_partial,
+                                uint32_t* __restrict__ local_seq_tx,
+                                volatile uint32_t* __restrict__ peer_flag,
+                                int rows) {
+    const int tid = int(threadIdx.x);
+    if (tid < rows) peer_partial[tid] = src_partial[tid];
+    __syncwarp();
+    if (tid == 0) {
+        __threadfence_system();
+        const uint32_t nxt = local_seq_tx[0] + 1u;
+        local_seq_tx[0] = nxt;
+        peer_flag[0] = nxt;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+sym_bar2_abort_flag_kernel(uint32_t* __restrict__ local_seq_tx,
+                           volatile uint32_t* __restrict__ peer_flag) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const uint32_t nxt = local_seq_tx[0] + 1u;
+        local_seq_tx[0] = nxt;
+        peer_flag[0] = nxt;
     }
 }
 
@@ -639,25 +824,43 @@ void sym_cleanup_all() noexcept {
         cudaSetDevice(d);
         for (int s = 0; s < kSymPpSlots; ++s) {
             if (d == 0 && rt.h_r0[s]) { cudaFreeHost(rt.h_r0[s]); rt.h_r0[s] = nullptr; }
-            if (rt.h_at[d][s]) { cudaFreeHost(rt.h_at[d][s]); rt.h_at[d][s] = nullptr; }
-            // NOTE: Do NOT call cudaEventDestroy / cudaStreamDestroy / cudaDeviceDisablePeerAccess
-            // inside std::atexit on mtgpu 5.2.0 / MUSA 4.3: destroying P2P-touched streams/events
-            // during process exit triggers glibc "corrupted double-linked list" inside libmusart
-            // and aborts before GPU1 BOs are freed. Freeing all VRAM BOs and pinned host buffers
-            // first and letting process exit close the driver fd cleanly yields zero BO leak!
             rt.ev_ready[d][s] = nullptr;
             rt.ev_dma_done[d][s] = nullptr;
+        }
+        for (int s = 0; s < kSymPpHostAtSlots; ++s) {
+            if (rt.h_at[d][s]) { cudaFreeHost(rt.h_at[d][s]); rt.h_at[d][s] = nullptr; }
             rt.ev_h2d_done[d][s] = nullptr;
+            rt.h2d_armed[d][s] = false;
         }
         if (d == 0) {
             if (rt.pp_seq_tx0) { cudaFree(rt.pp_seq_tx0); rt.pp_seq_tx0 = nullptr; }
+            if (rt.lm_w0_buf) { cudaFree(rt.lm_w0_buf); rt.lm_w0_buf = nullptr; }
+            if (rt.lm_cx_u32_0) { cudaFree(rt.lm_cx_u32_0); rt.lm_cx_u32_0 = nullptr; }
+            if (rt.lm_cx_scales_0) { cudaFree(rt.lm_cx_scales_0); rt.lm_cx_scales_0 = nullptr; }
+            if (rt.lm_flag0) { cudaFree(rt.lm_flag0); rt.lm_flag0 = nullptr; }
+            if (rt.lm_seq_rx0) { cudaFree(rt.lm_seq_rx0); rt.lm_seq_rx0 = nullptr; }
+            if (rt.lm_seq_tx0) { cudaFree(rt.lm_seq_tx0); rt.lm_seq_tx0 = nullptr; }
+            if (rt.lm_partial0) { cudaFree(rt.lm_partial0); rt.lm_partial0 = nullptr; }
+            if (rt.lm_scratch0) { cudaFree(rt.lm_scratch0); rt.lm_scratch0 = nullptr; }
+            rt.lm_scratch0_bytes = 0;
+            rt.lm_w0_meta = {};
         } else {
             for (int s = 0; s < kSymPpSlots; ++s) {
                 if (rt.pp_inbox1[s]) { cudaFree(rt.pp_inbox1[s]); rt.pp_inbox1[s] = nullptr; }
             }
             if (rt.pp_flag1) { cudaFree(rt.pp_flag1); rt.pp_flag1 = nullptr; }
             if (rt.pp_seq_rx1) { cudaFree(rt.pp_seq_rx1); rt.pp_seq_rx1 = nullptr; }
+            if (rt.lm_flag1) { cudaFree(rt.lm_flag1); rt.lm_flag1 = nullptr; }
+            if (rt.lm_seq_rx1) { cudaFree(rt.lm_seq_rx1); rt.lm_seq_rx1 = nullptr; }
+            if (rt.lm_seq_tx1) { cudaFree(rt.lm_seq_tx1); rt.lm_seq_tx1 = nullptr; }
+            if (rt.lm_partial1) { cudaFree(rt.lm_partial1); rt.lm_partial1 = nullptr; }
+            if (rt.dr_picks_d) { cudaFree(rt.dr_picks_d); rt.dr_picks_d = nullptr; }
+            if (rt.dr_picks_h) { cudaFreeHost(rt.dr_picks_h); rt.dr_picks_h = nullptr; }
+            rt.dr_picks_cap = 0;
         }
+        rt.lm_ready = false;
+        rt.lm_w1_key = nullptr;
+        rt.lm_half_blocks = 0;
         for (int s = 0; s < kSymEpSlots; ++s) {
             rt.ep_ev_send[d][s] = nullptr;
             if (rt.ep_in_buf[d][s]) { cudaFree(rt.ep_in_buf[d][s]); rt.ep_in_buf[d][s] = nullptr; }
@@ -775,6 +978,14 @@ bool sym_ep2_enabled_by_env() noexcept {
     return v && v[0] == '1';
 }
 
+bool sym_split_lmhead_enabled_by_env() noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_SPLIT_LMHEAD");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
 int sym_tiktok_burst() noexcept {
     const char* v = std::getenv("HERD_MUSA_SYM_TIKTOK_BURST");
     if (!v || !*v) return 64;
@@ -845,8 +1056,12 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
         }
         for (int s = 0; s < kSymPpSlots; ++s) {
             if (cudaEventCreateWithFlags(&rt.ev_ready[d][s], cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreateWithFlags(&rt.ev_dma_done[d][s], cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreateWithFlags(&rt.ev_h2d_done[d][s], cudaEventDisableTiming) != cudaSuccess) {
+                cudaEventCreateWithFlags(&rt.ev_dma_done[d][s], cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
+            }
+        }
+        for (int s = 0; s < kSymPpHostAtSlots; ++s) {
+            if (cudaEventCreateWithFlags(&rt.ev_h2d_done[d][s], cudaEventDisableTiming) != cudaSuccess) {
                 (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
             }
         }
@@ -867,6 +1082,23 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
             }
             cudaMemset(rt.pp_flag1, 0, kSymPpSlots * sizeof(uint32_t));
             cudaMemset(rt.pp_seq_rx1, 0, kSymPpSlots * sizeof(uint32_t));
+            // Wave M4-E1: Pre-allocate dedicated 8-slot GPU1 draft picks outside stream capture!
+            if (!rt.dr_picks_d || !rt.dr_picks_h) {
+                constexpr int kDrCap = 8;
+                constexpr size_t kDrBytes = size_t(kDrCap) * 16u;
+                void* d_buf = nullptr;
+                void* h_buf = nullptr;
+                if (cudaMalloc(&d_buf, kDrBytes) == cudaSuccess && d_buf &&
+                    cudaHostAlloc(&h_buf, kDrBytes, cudaHostAllocDefault) == cudaSuccess && h_buf) {
+                    rt.dr_picks_d = d_buf;
+                    rt.dr_picks_h = h_buf;
+                    rt.dr_picks_cap = kDrCap;
+                } else {
+                    (void)cudaGetLastError();
+                    if (h_buf) (void)cudaFreeHost(h_buf);
+                    if (d_buf) (void)cudaFree(d_buf);
+                }
+            }
         }
     }
 
@@ -921,13 +1153,13 @@ float* sym_pp_host_r(int slot, size_t min_floats) noexcept {
 long long* sym_pp_host_at(int dev, int slot, size_t min_items) noexcept {
     auto& rt = sym_rt();
     dev = (dev != 0) ? 1 : 0;
-    slot &= 1;
+    slot &= (kSymPpHostAtSlots - 1);
     if (rt.h_at[dev][slot] && rt.h_at_items[dev] >= min_items) return rt.h_at[dev][slot];
     int prev = 0;
     cudaGetDevice(&prev);
     if (prev != dev) cudaSetDevice(dev);
     const size_t want = std::max(min_items, size_t(kSymPpMaxRows) * 2u);
-    for (int s = 0; s < kSymPpSlots; ++s) {
+    for (int s = 0; s < kSymPpHostAtSlots; ++s) {
         if (rt.h_at[dev][s]) { cudaFreeHost(rt.h_at[dev][s]); rt.h_at[dev][s] = nullptr; }
         if (cudaMallocHost(&rt.h_at[dev][s], want * sizeof(long long)) != cudaSuccess) {
             (void)cudaGetLastError();
@@ -943,7 +1175,7 @@ long long* sym_pp_host_at(int dev, int slot, size_t min_items) noexcept {
 void sym_pp_wait_h2d_done(int dev, int slot) noexcept {
     auto& rt = sym_rt();
     dev = (dev != 0) ? 1 : 0;
-    slot &= 1;
+    slot &= (kSymPpHostAtSlots - 1);
     if (!rt.h2d_armed[dev][slot]) return;
     int prev = 0;
     cudaGetDevice(&prev);
@@ -957,7 +1189,7 @@ void sym_pp_wait_h2d_done(int dev, int slot) noexcept {
 void sym_pp_mark_h2d_done(int dev, int slot, void* st) noexcept {
     auto& rt = sym_rt();
     dev = (dev != 0) ? 1 : 0;
-    slot &= 1;
+    slot &= (kSymPpHostAtSlots - 1);
     if (!rt.ev_h2d_done[dev][slot] || !st) return;
     int prev = 0;
     cudaGetDevice(&prev);
@@ -1046,9 +1278,21 @@ bool sym_pp_recv_r_async(int slot, float* r1, size_t bytes, void* st1) noexcept 
     if (prev != 1) cudaSetDevice(1);
 
     cudaStream_t cs1 = static_cast<cudaStream_t>(st1);
-    sym_wait_flag_backoff_kernel<<<1, 32, 0, cs1>>>(rt.pp_flag1, rt.pp_seq_rx1, slot);
-    const auto err = cudaMemcpyAsync(r1, rt.pp_inbox1[slot], bytes, cudaMemcpyDeviceToDevice, cs1);
-    if (err != cudaSuccess) (void)cudaGetLastError();
+    cudaError_t err = cudaSuccess;
+    if ((bytes & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(r1) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(rt.pp_inbox1[slot]) & 15u) == 0u) {
+        sym_wait_flag_and_copy_r_kernel<<<1, 256, 0, cs1>>>(
+            rt.pp_flag1, rt.pp_seq_rx1, slot,
+            reinterpret_cast<const float4*>(rt.pp_inbox1[slot]),
+            reinterpret_cast<float4*>(r1),
+            bytes >> 4);
+        err = cudaGetLastError();
+    } else {
+        sym_wait_flag_backoff_kernel<<<1, 32, 0, cs1>>>(rt.pp_flag1, rt.pp_seq_rx1, slot);
+        err = cudaMemcpyAsync(r1, rt.pp_inbox1[slot], bytes, cudaMemcpyDeviceToDevice, cs1);
+        if (err != cudaSuccess) (void)cudaGetLastError();
+    }
     if (prev != 1) cudaSetDevice(prev);
     return err == cudaSuccess;
 }
@@ -1350,6 +1594,324 @@ bool sym_ep2_moe_prefill(const SymEp2Context& ctx, int owner_dev, int layer_idx,
     }
 
     if (prev_dev != owner_dev) cudaSetDevice(prev_dev);
+    return true;
+}
+
+// ============================================================================
+// Wave M1B (O-22): Single-Stream Dual-S80 Split U3 lm_head Implementation
+// ============================================================================
+
+bool sym_lmhead_split_ensure(const ImmaU4DenseMeta& w_gpu1) noexcept {
+    if (!sym_split_lmhead_enabled_by_env() || !sym_pp_is_ready() || sym_ep2_is_ready()) return false;
+    if (!w_gpu1.base || !w_gpu1.is_u3 || w_gpu1.n_in != 2048) return false;
+    const int n_pad = (w_gpu1.n_out_padded > 0) ? w_gpu1.n_out_padded : w_gpu1.n_out;
+    if (!imma_u3_eligible_shape(w_gpu1.n_in, n_pad) || n_pad < 128) return false;
+    const int total_blocks = n_pad / 64;
+    if (total_blocks < 2 || (total_blocks & 1) != 0) return false;
+
+    auto& rt = sym_rt();
+    if (rt.lm_ready && rt.lm_w1_key == w_gpu1.base && rt.lm_half_blocks == total_blocks / 2) {
+        return true;
+    }
+
+    const int half_blocks = total_blocks / 2;
+    const size_t w0_u4_bytes = size_t(half_blocks) * 12u * 256u * sizeof(uint4);
+    const size_t w0_meta_bytes = size_t(half_blocks) * 256u * sizeof(uint2);
+    const size_t w0_meta_off = imma_u4_align16(w0_u4_bytes);
+    const size_t w0_total_bytes = imma_u4_align16(w0_meta_off + w0_meta_bytes);
+    const size_t scratch0_need = imma_u4_align16(size_t(8) * size_t(half_blocks) * 12u + 4096u);
+
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+
+    // Allocate GPU0 half mirror + mailbox/scratch buffers (freed on GPU0 in sym_cleanup_all)
+    cudaSetDevice(0);
+    if (rt.lm_w0_buf) {
+        cudaFree(rt.lm_w0_buf);
+        rt.lm_w0_buf = nullptr;
+    }
+    if (cudaMalloc(&rt.lm_w0_buf, w0_total_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cudaSetDevice(prev_dev);
+        return false;
+    }
+    if (!rt.lm_cx_u32_0) {
+        if (cudaMalloc(&rt.lm_cx_u32_0, 8u * 512u * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&rt.lm_cx_scales_0, 8u * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&rt.lm_flag0, sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&rt.lm_seq_rx0, sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&rt.lm_seq_tx0, sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&rt.lm_partial0, 8u * sizeof(U3SplitPartial)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaSetDevice(prev_dev);
+            return false;
+        }
+        cudaMemset(rt.lm_flag0, 0, sizeof(uint32_t));
+        cudaMemset(rt.lm_seq_rx0, 0, sizeof(uint32_t));
+        cudaMemset(rt.lm_seq_tx0, 0, sizeof(uint32_t));
+    }
+    if (!rt.lm_scratch0 || rt.lm_scratch0_bytes < scratch0_need) {
+        if (rt.lm_scratch0) {
+            cudaFree(rt.lm_scratch0);
+            rt.lm_scratch0 = nullptr;
+            rt.lm_scratch0_bytes = 0;
+        }
+        if (cudaMalloc(&rt.lm_scratch0, scratch0_need) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaSetDevice(prev_dev);
+            return false;
+        }
+        rt.lm_scratch0_bytes = scratch0_need;
+    }
+
+    // Allocate GPU1 partial inbox & flags (freed on GPU1 in sym_cleanup_all)
+    cudaSetDevice(1);
+    if (!rt.lm_flag1) {
+        if (cudaMalloc(&rt.lm_flag1, sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&rt.lm_seq_rx1, sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&rt.lm_seq_tx1, sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&rt.lm_partial1, 8u * sizeof(U3SplitPartial)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaSetDevice(prev_dev);
+            return false;
+        }
+        cudaMemset(rt.lm_flag1, 0, sizeof(uint32_t));
+        cudaMemset(rt.lm_seq_rx1, 0, sizeof(uint32_t));
+        cudaMemset(rt.lm_seq_tx1, 0, sizeof(uint32_t));
+    }
+
+    // Copy blocks [0, half_blocks) from GPU1 full U3 output.weight to GPU0 mirror via unified P2P D2D
+    // (must use cudaMemcpyDeviceToDevice, NOT cudaMemcpyPeer, which maps to broken musaMemcpyPeer on MUSA 4.3!).
+    // GPU1 retains its full 199 MiB weight untouched for multi-stream Tik-Tok / blk.40 draft / non-greedy!
+    cudaSetDevice(0);
+    const auto* src_base = static_cast<const uint8_t*>(w_gpu1.base);
+    if (cudaMemcpy(rt.lm_w0_buf, src_base, w0_u4_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+        cudaMemcpy(rt.lm_w0_buf + w0_meta_off, src_base + w_gpu1.scales_off, w0_meta_bytes,
+                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cudaSetDevice(prev_dev);
+        return false;
+    }
+
+    ImmaU4DenseMeta m0 = w_gpu1;
+    m0.base = rt.lm_w0_buf;
+    m0.n_out_padded = half_blocks * 64;
+    m0.scales_off = w0_meta_off;
+    m0.total_bytes = w0_total_bytes;
+    rt.lm_w0_meta = m0;
+    rt.lm_w1_key = w_gpu1.base;
+    rt.lm_half_blocks = half_blocks;
+    rt.lm_ready = true;
+
+    cudaSetDevice(prev_dev);
+    if (std::getenv("HERD_DEBUG") && std::strcmp(std::getenv("HERD_DEBUG"), "1") == 0) {
+        std::fprintf(stderr, "[herd-sym-pp] O-22 split U3 lm_head armed: GPU0 half=%d blocks (%.1f MiB), GPU1 full=%d blocks\n",
+                     half_blocks, double(w0_total_bytes) / (1024.0 * 1024.0), total_blocks);
+    }
+    return true;
+}
+
+bool sym_lmhead_launch_gpu0(int rows, int logical_n_out, float out_scale, void* st0,
+                            int split_blocks_override) noexcept {
+    auto& rt = sym_rt();
+    // Pre-validate every precondition of imma_u3_lmhead_argmax_half_prequant BEFORE launching
+    // sym_wait_flag_backoff_kernel so GPU0 can NEVER be left with an orphan wait kernel!
+    if (!rt.lm_ready || !st0 || rows < 1 || rows > 8 || rt.lm_half_blocks < 1 || logical_n_out < 1 ||
+        split_blocks_override < 0) return false;
+    if (!rt.lm_w0_meta.base || !rt.lm_w0_meta.is_u3 || rt.lm_w0_meta.n_in != 2048 ||
+        !rt.lm_cx_u32_0 || !rt.lm_cx_scales_0 || !rt.lm_partial0 || !rt.lm_partial1 ||
+        !rt.lm_seq_tx0 || !rt.lm_flag1 || !rt.lm_scratch0) return false;
+    const int use_half = (split_blocks_override > 0) ? split_blocks_override : rt.lm_half_blocks;
+    const int total_use = (logical_n_out + 63) / 64;
+    if (use_half < 1 || use_half > rt.lm_half_blocks || total_use <= use_half) return false;
+    const int n_pad0 = (rt.lm_w0_meta.n_out_padded > 0) ? rt.lm_w0_meta.n_out_padded : rt.lm_w0_meta.n_out;
+    if (use_half * 64 > n_pad0) return false;
+    const size_t b_m = imma_u4_align16(size_t(rows) * size_t(use_half) * sizeof(float));
+    const size_t b_i = imma_u4_align16(size_t(rows) * size_t(use_half) * sizeof(int32_t));
+    const size_t b_s = imma_u4_align16(size_t(rows) * size_t(use_half) * sizeof(float));
+    if (b_m + b_i + b_s > rt.lm_scratch0_bytes) return false;
+
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    cudaSetDevice(0);
+    cudaStream_t s0 = static_cast<cudaStream_t>(st0);
+
+    sym_wait_flag_backoff_kernel<<<1u, 32u, 0, s0>>>(rt.lm_flag0, rt.lm_seq_rx0, 0);
+    ImmaCompactX cx0{};
+    cx0.x_u32 = rt.lm_cx_u32_0;
+    cx0.x_scales = rt.lm_cx_scales_0;
+    cx0.n_in = 2048;
+    cx0.rows = rows;
+    // Wave M3 (O-22c): Fused GPU0 partial argmax reduction + BAR2 push (cuts 1 kernel + 1 CsFence!)
+    const bool ok = imma_u3_lmhead_argmax_half_prequant(
+        rt.lm_w0_meta, cx0, rows, /*block_start=*/0, use_half, logical_n_out,
+        rt.lm_partial0, rt.lm_scratch0, rt.lm_scratch0_bytes, st0, out_scale,
+        rt.lm_partial1, rt.lm_seq_tx0, rt.lm_flag1);
+    if (prev_dev != 0) cudaSetDevice(prev_dev);
+    return ok;
+}
+
+bool sym_lmhead_run_gpu1(const ImmaU4DenseMeta& w_gpu1, const float* x_gpu1, int rows,
+                         int logical_n_out, float out_scale, void* out_likeliest,
+                         void* scratch, size_t scratch_bytes, void* st1,
+                         int split_blocks_override) noexcept {
+    auto& rt = sym_rt();
+    if (!rt.lm_ready || rt.lm_w1_key != w_gpu1.base || !x_gpu1 || !out_likeliest || !scratch || !st1) return false;
+    if (rows < 1 || rows > 8 || rt.lm_half_blocks < 1 || logical_n_out < 1 || w_gpu1.n_in != 2048 ||
+        split_blocks_override < 0) return false;
+    const int n_pad = (w_gpu1.n_out_padded > 0) ? w_gpu1.n_out_padded : w_gpu1.n_out;
+    const int total_blocks = n_pad / 64;
+    const int use_half = (split_blocks_override > 0) ? split_blocks_override : rt.lm_half_blocks;
+    const int total_use = (split_blocks_override > 0) ? std::min(total_blocks, (logical_n_out + 63) / 64) : total_blocks;
+    const int hi_blocks = total_use - use_half;
+    if (use_half < 1 || use_half > rt.lm_half_blocks || hi_blocks < 1) return false;
+
+    const size_t x_need = imma_compact_x_bytes(w_gpu1.n_in, rows);
+    if (x_need == 0 || x_need >= scratch_bytes) return false;
+
+    const size_t codes_b = imma_u4_align16(size_t(rows) * size_t(w_gpu1.n_in));
+    auto* base = static_cast<uint8_t*>(scratch);
+    auto* local_u32 = reinterpret_cast<uint32_t*>(base);
+    auto* local_scales = reinterpret_cast<float*>(base + codes_b);
+    ImmaCompactX cx{};
+    cx.x_u32 = local_u32;
+    cx.x_scales = local_scales;
+    cx.x_sums = nullptr;
+    cx.n_in = w_gpu1.n_in;
+    cx.rows = rows;
+
+    // Wave M3 (O-22c): Fused GPU1 Compact-U8 quantizer + coalesced 16B BAR2 push -> GPU0 (0 atomicAdd!)
+    cudaStream_t s1 = static_cast<cudaStream_t>(st1);
+    if (rows == 1) {
+        sym_quant_and_bar2_push_compact_x_kernel<false><<<1u, 256u, 0, s1>>>(
+            x_gpu1, local_u32, local_scales, rt.lm_cx_u32_0, rt.lm_cx_scales_0, rt.lm_seq_tx1, rt.lm_flag0, 1);
+    } else {
+        sym_quant_and_bar2_push_compact_x_kernel<true><<<1u, 256u, 0, s1>>>(
+            x_gpu1, local_u32, local_scales, rt.lm_cx_u32_0, rt.lm_cx_scales_0, rt.lm_seq_tx1, rt.lm_flag0, rows);
+    }
+
+    auto* rem_scratch = base + x_need;
+    const size_t rem_bytes = scratch_bytes - x_need;
+    return imma_u3_lmhead_argmax_half_merge_peer(
+        w_gpu1, cx, rows, /*block_start=*/use_half, hi_blocks, logical_n_out,
+        rt.lm_flag1, rt.lm_seq_rx1, rt.lm_partial1, out_likeliest,
+        rem_scratch, rem_bytes, st1, out_scale);
+}
+
+void sym_lmhead_abort_gpu0_wait(void* st1) noexcept {
+    auto& rt = sym_rt();
+    if (!rt.lm_ready || !st1) return;
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    cudaSetDevice(1);
+    cudaStream_t s1 = static_cast<cudaStream_t>(st1);
+    sym_bar2_abort_flag_kernel<<<1u, 32u, 0, s1>>>(rt.lm_seq_tx1, rt.lm_flag0);
+    sym_wait_flag_backoff_kernel<<<1u, 32u, 0, s1>>>(rt.lm_flag1, rt.lm_seq_rx1, 0);
+    (void)cudaStreamSynchronize(s1);
+    if (prev_dev != 1) cudaSetDevice(prev_dev);
+}
+
+// Wave M4-E1: Zero-atomic, 0-LMEM multi-seq MTP eh_concat reading non-contiguous seq hn_ pointers.
+__device__ __forceinline__ float sym_mtp_block_sum_256(float v, float* part) {
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    if (lane == 0) part[warp] = v;
+    __syncthreads();
+    float s = 0.0f;
+    if (warp == 0) {
+        s = (lane < 8) ? part[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) part[0] = s;
+    }
+    __syncthreads();
+    return part[0];
+}
+
+__global__ void __launch_bounds__(256)
+sym_mtp_eh_concat_ptrs_kernel(const float* __restrict__ e, SymMtpHPtrs h_ptrs,
+                              const float* __restrict__ w_enorm, const float* __restrict__ w_hnorm,
+                              float* __restrict__ eh_in, int n_embd, int hc, float eps) {
+    __shared__ float part[8];
+    const int b = int(blockIdx.x);
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const int tid = int(threadIdx.x);
+    const float* er = e + size_t(t) * size_t(n_embd);
+    const float* hr = h_ptrs.p[t] + size_t(c) * size_t(n_embd);
+    const float* wh = w_hnorm + size_t(c) * size_t(n_embd);
+    float* dst = eh_in + (size_t(t) * size_t(hc) + size_t(c)) * size_t(2 * n_embd);
+
+    float sse = 0.0f, ssh = 0.0f;
+    for (int d = tid; d < n_embd; d += 256) {
+        const float ev = er[d], hv = hr[d];
+        sse = fmaf(ev, ev, sse);
+        ssh = fmaf(hv, hv, ssh);
+    }
+    const float sum_e = sym_mtp_block_sum_256(sse, part);
+    __syncthreads(); // WAR barrier before reusing part[8] for ssh!
+    const float sum_h = sym_mtp_block_sum_256(ssh, part);
+    const float inv_e = rsqrtf(sum_e / float(n_embd) + eps);
+    const float inv_h = rsqrtf(sum_h / float(n_embd) + eps);
+    for (int d = tid; d < n_embd; d += 256) {
+        dst[d] = er[d] * inv_e * w_enorm[d];
+        dst[n_embd + d] = hr[d] * inv_h * wh[d];
+    }
+}
+
+bool sym_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs h_ptrs,
+                            const float* w_enorm, const float* w_hnorm,
+                            float* eh_in, int n_embd, int hc, int m, float eps,
+                            void* stream) noexcept {
+    if (!e || !w_enorm || !w_hnorm || !eh_in || n_embd <= 0 || hc <= 0 || m < 1 || m > 4) return false;
+    for (int k = 0; k < m; ++k) {
+        if (!h_ptrs.p[k]) return false;
+    }
+    sym_mtp_eh_concat_ptrs_kernel<<<unsigned(m * hc), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        e, h_ptrs, w_enorm, w_hnorm, eh_in, n_embd, hc, eps);
+    return true;
+}
+
+bool sym_pp_draft_picks_buf(void** out_d, void** out_h, int* out_cap) noexcept {
+    if (!out_d || !out_h || !out_cap) return false;
+    auto& rt = sym_rt();
+    if (!rt.dr_picks_d || !rt.dr_picks_h || rt.dr_picks_cap <= 0) {
+        constexpr int kCap = 8;
+        constexpr size_t kBytes = size_t(kCap) * 16u; // >= 8 * sizeof(Likeliest)
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(1);
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(nullptr, &cap_st) == cudaSuccess &&
+            cap_st != cudaStreamCaptureStatusNone) {
+            if (prev_dev != 1) cudaSetDevice(prev_dev);
+            return false;
+        }
+        (void)cudaGetLastError();
+        void* d_buf = nullptr;
+        void* h_buf = nullptr;
+        if (cudaMalloc(&d_buf, kBytes) != cudaSuccess || !d_buf) {
+            (void)cudaGetLastError();
+            if (prev_dev != 1) cudaSetDevice(prev_dev);
+            return false;
+        }
+        if (cudaHostAlloc(&h_buf, kBytes, cudaHostAllocDefault) != cudaSuccess || !h_buf) {
+            (void)cudaGetLastError();
+            (void)cudaFree(d_buf);
+            if (prev_dev != 1) cudaSetDevice(prev_dev);
+            return false;
+        }
+        rt.dr_picks_d = d_buf;
+        rt.dr_picks_h = h_buf;
+        rt.dr_picks_cap = kCap;
+        if (prev_dev != 1) cudaSetDevice(prev_dev);
+    }
+    *out_d = rt.dr_picks_d;
+    *out_h = rt.dr_picks_h;
+    *out_cap = rt.dr_picks_cap;
     return true;
 }
 

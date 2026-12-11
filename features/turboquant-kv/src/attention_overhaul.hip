@@ -1112,6 +1112,42 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
 }
 
 #if defined(__MUSA_BUILD__)
+// Wave M10-Q2: Shared 0-ULP SAW4 dot & float4-vectorized 8-head V-accum helpers for MUSA QSA scans.
+__device__ __forceinline__ float ov_saw_dot_s4_f4(
+    uint32_t w0, uint32_t w1,
+    const float4& q0, const float4& q1, const float4& q2, const float4& q3) {
+    float d = 0.f;
+    d = fmaf(float(ov_s4_unpack_nib(w0)),       q0.x, d);
+    d = fmaf(float(ov_s4_unpack_nib(w0 >> 4)),  q0.y, d);
+    d = fmaf(float(ov_s4_unpack_nib(w0 >> 8)),  q0.z, d);
+    d = fmaf(float(ov_s4_unpack_nib(w0 >> 12)), q0.w, d);
+    d = fmaf(float(ov_s4_unpack_nib(w0 >> 16)), q1.x, d);
+    d = fmaf(float(ov_s4_unpack_nib(w0 >> 20)), q1.y, d);
+    d = fmaf(float(ov_s4_unpack_nib(w0 >> 24)), q1.z, d);
+    d = fmaf(float(ov_s4_unpack_nib(w0 >> 28)), q1.w, d);
+    d = fmaf(float(ov_s4_unpack_nib(w1)),       q2.x, d);
+    d = fmaf(float(ov_s4_unpack_nib(w1 >> 4)),  q2.y, d);
+    d = fmaf(float(ov_s4_unpack_nib(w1 >> 8)),  q2.z, d);
+    d = fmaf(float(ov_s4_unpack_nib(w1 >> 12)), q2.w, d);
+    d = fmaf(float(ov_s4_unpack_nib(w1 >> 16)), q3.x, d);
+    d = fmaf(float(ov_s4_unpack_nib(w1 >> 20)), q3.y, d);
+    d = fmaf(float(ov_s4_unpack_nib(w1 >> 24)), q3.z, d);
+    d = fmaf(float(ov_s4_unpack_nib(w1 >> 28)), q3.w, d);
+    return d;
+}
+
+__device__ __forceinline__ void ov_saw_accum_v8_f4(
+    float (&acc)[8][2], const float4& w03, const float4& w47, float lo, float hi) {
+    acc[0][0] = fmaf(w03.x, lo, acc[0][0]); acc[0][1] = fmaf(w03.x, hi, acc[0][1]);
+    acc[1][0] = fmaf(w03.y, lo, acc[1][0]); acc[1][1] = fmaf(w03.y, hi, acc[1][1]);
+    acc[2][0] = fmaf(w03.z, lo, acc[2][0]); acc[2][1] = fmaf(w03.z, hi, acc[2][1]);
+    acc[3][0] = fmaf(w03.w, lo, acc[3][0]); acc[3][1] = fmaf(w03.w, hi, acc[3][1]);
+    acc[4][0] = fmaf(w47.x, lo, acc[4][0]); acc[4][1] = fmaf(w47.x, hi, acc[4][1]);
+    acc[5][0] = fmaf(w47.y, lo, acc[5][0]); acc[5][1] = fmaf(w47.y, hi, acc[5][1]);
+    acc[6][0] = fmaf(w47.z, lo, acc[6][0]); acc[6][1] = fmaf(w47.z, hi, acc[6][1]);
+    acc[7][0] = fmaf(w47.w, lo, acc[7][0]); acc[7][1] = fmaf(w47.w, hi, acc[7][1]);
+}
+
 // MTT S80 (mp_21) has no v_dot8_i32_i4 instruction (making scalar ov_saw_dot8 ~10x slower
 // than FP32 FMA). Pin all 16 FP32 Q dims per thread in registers (8 heads x 16 lanes = 128)
 // and reuse a single 4 KiB sk[32][8] SMEM tile for K then V (~5.5 KiB total -> 4-5 CTAs/MP).
@@ -1122,12 +1158,16 @@ __device__ __forceinline__ void ov_saw_regq_scan(
     const uint16_t* __restrict__ vs, float* __restrict__ rec, int kv_heads,
     int64_t pos, int room, int delta, float scale, int splits, int stride, int kh, int split,
     float* tail = nullptr, int main_heads = INT_MAX, const int32_t* __restrict__ sel_ids = nullptr) {
+    // Wave M8-B1: Keep logical Tile=32 softmax chunking (strict 0-ULP bit-exact!) while
+    // streaming K/V in 4x8-row SubTile=8 slices so static SMEM drops from 5,568 B -> 2,176 B
+    // (mp_21 ELF SMEM 6,080 B -> ~2,696 B <= 3,072 B 4-Cluster cliff!).
     constexpr int Tile = 32;
-    alignas(16) __shared__ uint4 sk[Tile][8];
-    __shared__ float sks[Tile][2];
-    __shared__ float weights[Tile][9];
-    __shared__ float shrink[8];
-    __shared__ uint8_t valid[Tile];
+    constexpr int SubTile = 8;
+    alignas(16) __shared__ uint4 sk[SubTile][8];   // 1,024 B
+    __shared__ float sks[SubTile][2];              //    64 B
+    alignas(16) __shared__ float weights[Tile][8]; // 1,024 B (16B-aligned for float4 LDS)
+    __shared__ float shrink[8];                    //    32 B
+    __shared__ uint8_t valid[Tile];                //    32 B -> 2,176 B total
 
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int h = tid >> 4, l16 = tid & 15, half_id = l16 >> 3;
@@ -1154,87 +1194,57 @@ __device__ __forceinline__ void ov_saw_regq_scan(
 
     for (int base = begin; base < end; base += Tile) {
         const int count = min(Tile, end - base);
-        if (i0 < count) {
-            const int64_t p0 = Selected ? int64_t(sel_ids[base + i0]) : int64_t(base + i0);
-            const bool pair = i0 + 16 < count;
-            const int64_t p1 = pair ? (Selected ? int64_t(sel_ids[base + i0 + 16]) : int64_t(base + i0 + 16)) : 0;
-            const bool ok0 = !Selected || p0 >= 0;
-            const bool ok1 = pair && (!Selected || p1 >= 0);
-            const size_t row0 = ok0 ? size_t(p0) * kv_heads + kh : 0;
-            const size_t row1 = ok1 ? size_t(p1) * kv_heads + kh : 0;
-            sk[i0][sub] = ok0 ? key[row0 * 8 + sub] : uint4{};
-            if (pair) sk[i0 + 16][sub] = ok1 ? key[row1 * 8 + sub] : uint4{};
-        }
-        if (tid < count) {
-            const int64_t kp = Selected ? int64_t(sel_ids[base + tid]) : int64_t(base + tid);
-            const bool ok = !Selected || kp >= 0;
-            valid[tid] = ok ? 1u : 0u;
-            if (ok) {
-                const auto* ksp = ks + (size_t(kp) * kv_heads + kh) * 2;
-                sks[tid][0] = __half2float(__ushort_as_half(ksp[0]));
-                sks[tid][1] = __half2float(__ushort_as_half(ksp[1]));
-            } else {
-                sks[tid][0] = 0.f;
-                sks[tid][1] = 0.f;
+        for (int sub_off = 0; sub_off < count; sub_off += SubTile) {
+            const int scnt = min(SubTile, count - sub_off);
+            if (i0 < scnt) {
+                const int64_t p0 = Selected ? int64_t(sel_ids[base + sub_off + i0]) : int64_t(base + sub_off + i0);
+                const bool ok0 = !Selected || p0 >= 0;
+                const size_t row0 = ok0 ? size_t(p0) * kv_heads + kh : 0;
+                sk[i0][sub] = ok0 ? key[row0 * 8 + sub] : uint4{};
             }
-        }
-        __syncthreads();
+            if (tid < scnt) {
+                const int64_t kp = Selected ? int64_t(sel_ids[base + sub_off + tid]) : int64_t(base + sub_off + tid);
+                const bool ok = !Selected || kp >= 0;
+                valid[sub_off + tid] = ok ? 1u : 0u;
+                if (ok) {
+                    const auto* ksp = ks + (size_t(kp) * kv_heads + kh) * 2;
+                    sks[tid][0] = __half2float(__ushort_as_half(ksp[0]));
+                    sks[tid][1] = __half2float(__ushort_as_half(ksp[1]));
+                } else {
+                    sks[tid][0] = 0.f;
+                    sks[tid][1] = 0.f;
+                }
+            }
+            __syncthreads();
 
-        const uint32_t* sk_u32 = reinterpret_cast<const uint32_t*>(sk);
-        for (int i = 0; i < count; ++i) {
-            if (Selected && !valid[i]) {
-                if (l16 == 0) weights[i][h] = -INFINITY;
-                continue;
-            }
-            const uint32_t w0 = sk_u32[i * 32 + l16 * 2];
-            const uint32_t w1 = sk_u32[i * 32 + l16 * 2 + 1];
-            float d = 0.f;
-            d = fmaf(float(ov_s4_unpack_nib(w0)),       qr[0].x, d);
-            d = fmaf(float(ov_s4_unpack_nib(w0 >> 4)),  qr[0].y, d);
-            d = fmaf(float(ov_s4_unpack_nib(w0 >> 8)),  qr[0].z, d);
-            d = fmaf(float(ov_s4_unpack_nib(w0 >> 12)), qr[0].w, d);
-            d = fmaf(float(ov_s4_unpack_nib(w0 >> 16)), qr[1].x, d);
-            d = fmaf(float(ov_s4_unpack_nib(w0 >> 20)), qr[1].y, d);
-            d = fmaf(float(ov_s4_unpack_nib(w0 >> 24)), qr[1].z, d);
-            d = fmaf(float(ov_s4_unpack_nib(w0 >> 28)), qr[1].w, d);
-            d = fmaf(float(ov_s4_unpack_nib(w1)),       qr[2].x, d);
-            d = fmaf(float(ov_s4_unpack_nib(w1 >> 4)),  qr[2].y, d);
-            d = fmaf(float(ov_s4_unpack_nib(w1 >> 8)),  qr[2].z, d);
-            d = fmaf(float(ov_s4_unpack_nib(w1 >> 12)), qr[2].w, d);
-            d = fmaf(float(ov_s4_unpack_nib(w1 >> 16)), qr[3].x, d);
-            d = fmaf(float(ov_s4_unpack_nib(w1 >> 20)), qr[3].y, d);
-            d = fmaf(float(ov_s4_unpack_nib(w1 >> 24)), qr[3].z, d);
-            d = fmaf(float(ov_s4_unpack_nib(w1 >> 28)), qr[3].w, d);
-            d *= sks[i][half_id];
+            const uint2* sk_u64 = reinterpret_cast<const uint2*>(sk);
+            if (scnt > 0) {
+                uint2 w01 = sk_u64[l16];
+                float sk_s = sks[0][half_id];
+                for (int i = 0; i < scnt; ++i) {
+                    const int idx = sub_off + i;
+                    uint2 w01_next{};
+                    float sk_s_next = 0.f;
+                    if (i + 1 < scnt) {
+                        w01_next = sk_u64[(i + 1) * 16 + l16];
+                        sk_s_next = sks[i + 1][half_id];
+                    }
+                    if (Selected && !valid[idx]) {
+                        if (l16 == 0) weights[idx][h] = -INFINITY;
+                    } else {
+                        float d = ov_saw_dot_s4_f4(w01.x, w01.y, qr[0], qr[1], qr[2], qr[3]) * sk_s;
 #pragma unroll
-            for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
-            if (l16 == 0) weights[i][h] = d;
-        }
-        __syncthreads();
-
-        // Reuse the same sk/sks SMEM for V while computing online softmax weights.
-        if (i0 < count) {
-            const int64_t p0 = Selected ? int64_t(sel_ids[base + i0]) : int64_t(base + i0);
-            const bool pair = i0 + 16 < count;
-            const int64_t p1 = pair ? (Selected ? int64_t(sel_ids[base + i0 + 16]) : int64_t(base + i0 + 16)) : 0;
-            const bool ok0 = !Selected || p0 >= 0;
-            const bool ok1 = pair && (!Selected || p1 >= 0);
-            const size_t row0 = ok0 ? size_t(p0) * kv_heads + kh : 0;
-            const size_t row1 = ok1 ? size_t(p1) * kv_heads + kh : 0;
-            sk[i0][sub] = ok0 ? value[row0 * 8 + sub] : uint4{};
-            if (pair) sk[i0 + 16][sub] = ok1 ? value[row1 * 8 + sub] : uint4{};
-        }
-        if (tid < count) {
-            const int64_t vp = Selected ? int64_t(sel_ids[base + tid]) : int64_t(base + tid);
-            if (!Selected || vp >= 0) {
-                const auto* vsp = vs + (size_t(vp) * kv_heads + kh) * 2;
-                sks[tid][0] = __half2float(__ushort_as_half(vsp[0]));
-                sks[tid][1] = __half2float(__ushort_as_half(vsp[1]));
-            } else {
-                sks[tid][0] = 0.f;
-                sks[tid][1] = 0.f;
+                        for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
+                        if (l16 == 0) weights[idx][h] = d;
+                    }
+                    w01 = w01_next;
+                    sk_s = sk_s_next;
+                }
             }
+            __syncthreads();
         }
+
+        // Exact Tile=32 online softmax (0-ULP identical to single-load version).
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int hh = 2 * wave + j;
@@ -1258,20 +1268,49 @@ __device__ __forceinline__ void ov_saw_regq_scan(
             acc[hh][0] *= shrink[hh];
             acc[hh][1] *= shrink[hh];
         }
-        for (int j = 0; j < count; ++j) {
-            const unsigned word = reinterpret_cast<const uint32_t*>(sk[j])[tid >> 2];
-            const unsigned byte = word >> ((tid & 3) * 8);
-            const float norm = sks[j][tid >> 6];
-            const float lo = float(ov_s4_unpack_nib(byte)) * norm;
-            const float hi = float(ov_s4_unpack_nib(byte >> 4)) * norm;
-#pragma unroll
-            for (int hh = 0; hh < 8; ++hh) {
-                const float w = weights[j][hh];
-                acc[hh][0] = fmaf(w, lo, acc[hh][0]);
-                acc[hh][1] = fmaf(w, hi, acc[hh][1]);
+        for (int sub_off = 0; sub_off < count; sub_off += SubTile) {
+            const int scnt = min(SubTile, count - sub_off);
+            if (i0 < scnt) {
+                const int64_t p0 = Selected ? int64_t(sel_ids[base + sub_off + i0]) : int64_t(base + sub_off + i0);
+                const bool ok0 = !Selected || p0 >= 0;
+                const size_t row0 = ok0 ? size_t(p0) * kv_heads + kh : 0;
+                sk[i0][sub] = ok0 ? value[row0 * 8 + sub] : uint4{};
             }
+            if (tid < scnt) {
+                const int64_t vp = Selected ? int64_t(sel_ids[base + sub_off + tid]) : int64_t(base + sub_off + tid);
+                if (!Selected || vp >= 0) {
+                    const auto* vsp = vs + (size_t(vp) * kv_heads + kh) * 2;
+                    sks[tid][0] = __half2float(__ushort_as_half(vsp[0]));
+                    sks[tid][1] = __half2float(__ushort_as_half(vsp[1]));
+                } else {
+                    sks[tid][0] = 0.f;
+                    sks[tid][1] = 0.f;
+                }
+            }
+            __syncthreads();
+
+            if (scnt > 0) {
+                const uint32_t* sk_v32 = reinterpret_cast<const uint32_t*>(sk);
+                unsigned word = sk_v32[tid >> 2];
+                float norm = sks[0][tid >> 6];
+                for (int j = 0; j < scnt; ++j) {
+                    unsigned word_next = 0u;
+                    float norm_next = 0.f;
+                    if (j + 1 < scnt) {
+                        word_next = sk_v32[(j + 1) * 32 + (tid >> 2)];
+                        norm_next = sks[j + 1][tid >> 6];
+                    }
+                    const unsigned byte = word >> ((tid & 3) * 8);
+                    const float lo = float(ov_s4_unpack_nib(byte)) * norm;
+                    const float hi = float(ov_s4_unpack_nib(byte >> 4)) * norm;
+                    const float4* wp = reinterpret_cast<const float4*>(weights[sub_off + j]);
+                    ov_saw_accum_v8_f4(acc, wp[0], wp[1], lo, hi);
+                    word = word_next;
+                    norm = norm_next;
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     const auto record = [&](int hh) {
@@ -1341,29 +1380,6 @@ __device__ __forceinline__ void ov_saw_wht128_store(
     for (int j = 0; j < 4; ++j) dst[j * 32] = ov_signed(x[j] * denom, ov_sign1, j * 32 + lane);
 }
 
-__device__ __forceinline__ float ov_saw_dot_s4_f4(
-    uint32_t w0, uint32_t w1,
-    const float4& q0, const float4& q1, const float4& q2, const float4& q3) {
-    float d = 0.f;
-    d = fmaf(float(ov_s4_unpack_nib(w0)),       q0.x, d);
-    d = fmaf(float(ov_s4_unpack_nib(w0 >> 4)),  q0.y, d);
-    d = fmaf(float(ov_s4_unpack_nib(w0 >> 8)),  q0.z, d);
-    d = fmaf(float(ov_s4_unpack_nib(w0 >> 12)), q0.w, d);
-    d = fmaf(float(ov_s4_unpack_nib(w0 >> 16)), q1.x, d);
-    d = fmaf(float(ov_s4_unpack_nib(w0 >> 20)), q1.y, d);
-    d = fmaf(float(ov_s4_unpack_nib(w0 >> 24)), q1.z, d);
-    d = fmaf(float(ov_s4_unpack_nib(w0 >> 28)), q1.w, d);
-    d = fmaf(float(ov_s4_unpack_nib(w1)),       q2.x, d);
-    d = fmaf(float(ov_s4_unpack_nib(w1 >> 4)),  q2.y, d);
-    d = fmaf(float(ov_s4_unpack_nib(w1 >> 8)),  q2.z, d);
-    d = fmaf(float(ov_s4_unpack_nib(w1 >> 12)), q2.w, d);
-    d = fmaf(float(ov_s4_unpack_nib(w1 >> 16)), q3.x, d);
-    d = fmaf(float(ov_s4_unpack_nib(w1 >> 20)), q3.y, d);
-    d = fmaf(float(ov_s4_unpack_nib(w1 >> 24)), q3.z, d);
-    d = fmaf(float(ov_s4_unpack_nib(w1 >> 28)), q3.w, d);
-    return d;
-}
-
 __device__ __forceinline__ float ov_saw_dot_f16x8(
     uint4 k, const float4& qa, const float4& qb, float d) {
     d = fmaf(__half2float(__ushort_as_half(k.x & 0xffffu)), qa.x, d);
@@ -1377,15 +1393,36 @@ __device__ __forceinline__ float ov_saw_dot_f16x8(
     return d;
 }
 
-// Wave K (Black Magic 2) + Wave L4D-QSA: Zero-extra-SMEM dual-speed SAW4 + H128-FP16 hot-tail scan
-// with empty-split 64B fast exit, splits==1 direct WHT128 write (0 score_ / 0 atomics), and
-// Spin-Free Last-Arriver fused merge (2 <= splits <= 16, single-thread __musa_barrier_slc()).
-// Reuses sk[32][8] (4096 B) as sh_hot[8][32] (4096 B) and as smem_v[2][256] (2048 B) when splits==1,
-// preserving __launch_bounds__(128, 5) occupancy and 0 B/thread LMEM.
+// Wave K (Black Magic 2) + Wave L4D-QSA + Wave M3 (O-04 + 3 KiB SMEM cliff):
+// Zero-extra-SMEM dual-speed SAW4 + H128-FP16 hot-tail scan with empty-split 64B fast exit,
+// splits==1 direct WHT128 write (0 score_ / 0 atomics), and Spin-Free Last-Arriver fused merge
+// (2 <= splits <= 16, all-128T SLC release/acquire fence + immediate self-reset + non-volatile loads).
+// On MUSA (mp_21), Tile=16 & HotTile=4 + union(sk, fuse) shrink QrSmem=false SMEM from 5,688 B -> ~2,796 B
+// (<= 3,072 B 4-Cluster cliff -> full 32/32 CTA concurrency), while reusing smem_u.sk (2048 B on MUSA,
+// 4096 B non-MUSA) as sh_hot[HotTile][32], smem_v[2][256] (2048 B), and smem_u.fuse (136 B).
 // - !Selected: disjoint two-segment loop [begin, min(end, cold_end)) SAW4 + [max(begin, cold_end), end) FP16
-//   where cold_end = n & ~63 (a multiple of Tile = 32) -> 0 branches inside inner loops!
-// - Selected: HotTile = 8 loop reading hot FP16 for p >= sel_cold_end and SAW4 for p < sel_cold_end.
-template<bool Selected = false, bool Fused = false, bool QrSmem = false>
+//   where cold_end = n & ~63 (a multiple of Tile in {16, 32}) -> 0 branches inside inner loops!
+// - Selected: HotTile in {4, 8} loop reading hot FP16 for p >= sel_cold_end and SAW4 for p < sel_cold_end.
+// Wave M4-A: 3-state compile-time FuseMode separates splits==1 direct epilogue (kDirectSplit1,
+// strictly 0 atomicAdd / 0 __musa_barrier_slc) from multi-split Last-Arriver (kFusedMulti, atom=1)
+// so short-context default QSA never triggers mp_21's Static Global-Atomic ~3.65x Degrade Law!
+enum class QsaFuseMode : int {
+    kSplit = 0,
+    kDirectSplit1 = 1,
+    kFusedMulti = 2,
+};
+
+template<bool Enable>
+struct OvSmemSqStorage {
+    __device__ __forceinline__ float* row(int) { return nullptr; }
+};
+template<>
+struct OvSmemSqStorage<true> {
+    alignas(16) float data[8][256];
+    __device__ __forceinline__ float* row(int h) { return data[h]; }
+};
+
+template<bool Selected = false, QsaFuseMode FuseMode = QsaFuseMode::kSplit, bool QrSmem = false>
 __device__ __forceinline__ void ov_saw_regq_hottail_scan(
     const float* __restrict__ query, const uint8_t* __restrict__ kc,
     const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
@@ -1396,17 +1433,47 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
     int64_t sel_cold_end = 0, const int32_t* __restrict__ sel_ids = nullptr,
     float* __restrict__ out = nullptr, uint32_t* __restrict__ done_cnt = nullptr,
     int slot = 0) {
+#if defined(__MUSA_BUILD__)
+    constexpr int Tile = 16;
+    constexpr int HotTile = 4;
+#else
     constexpr int Tile = 32;
     constexpr int HotTile = 8;
-    alignas(16) __shared__ uint4 sk[Tile][8];
-    __shared__ float sks[Tile][2];
-    __shared__ float weights[Tile][9];
+#endif
+    constexpr int SubTile = HotTile * 2;
+    static_assert(Tile == 16 || Tile == 32, "ov_saw_regq_hottail_scan requires Tile in {16, 32}");
+    static_assert(HotTile == 4 || HotTile == 8, "ov_saw_regq_hottail_scan requires HotTile in {4, 8}");
+    static_assert(SubTile <= 16 && (Tile % SubTile) == 0, "ov_saw_regq_hottail_scan SubTile must divide Tile");
+    static_assert(HotTile <= Tile, "HotTile must not exceed Tile");
+    // Wave M8-B1: Disjoint-phase SMEM union keeps static SMEM at 2,228 B on mp_21
+    // (ELF SMEM ~2,748 B <= 3,072 B 4-Cluster cliff vs old 3,328 B / 3,204 B) while
+    // preserving exact Tile=16 cold softmax & HotTile=4 hot softmax (strict 0-ULP!).
+    alignas(16) __shared__ union {
+        uint4 sk[HotTile * 32];        // 2,048 B alias for kDirectSplit1 smem_v[2][256] (0 extra SMEM)
+        struct {
+            uint4 sk[HotTile * 2][8];      // MUSA: 1,024 B (SubTile=8)
+            float sks[HotTile * 2][2];     // MUSA:    64 B
+            float weights[Tile][8];        // MUSA:   512 B -> 1,600 B total
+        } cold;
+        struct {
+            uint4 sh[HotTile * 32];    // MUSA: 2,048 B
+            float weights[HotTile][8]; // MUSA:   128 B
+            uint8_t valid[HotTile];    // MUSA:     4 B -> 2,180 B (aligned 2,192 B)
+        } hot;
+        struct {
+            float fac[2][kMusaQsaFuseMaxSplits];
+            float denom[2];
+        } fuse;
+    } smem_u;
+    static_assert(sizeof(smem_u.sk) >= 2u * 256u * sizeof(float),
+                  "smem_u.sk must hold splits==1 smem_v[2][256] (2048 B)");
+    static_assert(sizeof(smem_u.hot.sh) >= size_t(HotTile) * 256u * sizeof(uint16_t),
+                  "smem_u.hot.sh must hold HotTile x 256 FP16 rows");
+    static_assert(sizeof(smem_u) >= sizeof(smem_u.fuse),
+                  "smem_u must cover fused merge scratch without growing SMEM");
     __shared__ float shrink[8];
-    __shared__ uint8_t valid[HotTile];
-    alignas(16) __shared__ float sq[QrSmem ? 8 : 1][QrSmem ? 256 : 1];
+    __shared__ OvSmemSqStorage<QrSmem> sq;
     __shared__ int s_is_last;
-    __shared__ float s_fac[2][kMusaQsaFuseMaxSplits];
-    __shared__ float s_denom[2];
 
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int h = tid >> 4, l16 = tid & 15, half_id = l16 >> 3;
@@ -1429,26 +1496,28 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
     }
 
     // Wave L4D-QSA: empty-split 64B fast path (skips query load and 8,192 B acc write).
-    // When Fused && splits >= 2, empty splits MUST still participate in done_cnt arrival
+    // When FuseMode == kFusedMulti && splits >= 2, empty splits MUST still participate in done_cnt arrival
     // (an empty split can legitimately be the last-arriver CTA that performs the fused merge).
     if constexpr (!Selected) {
         if (begin >= end) {
-            if constexpr (Fused) {
-                if (splits == 1) {
-                    const float2 z2 = make_float2(0.0f, 0.0f);
+            if constexpr (FuseMode == QsaFuseMode::kDirectSplit1) {
+                const float2 z2 = make_float2(0.0f, 0.0f);
 #pragma unroll
-                    for (int hh = 0; hh < 8; ++hh) {
-                        reinterpret_cast<float2*>(out + size_t(kh * 8 + hh) * 256u)[tid] = z2;
-                    }
-                    return;
+                for (int hh = 0; hh < 8; ++hh) {
+                    reinterpret_cast<float2*>(out + size_t(kh * 8 + hh) * 256u)[tid] = z2;
                 }
+                return;
             }
             if (tid < 8) {
                 float* hdr = ov_saw_record(rec, kh, tid, stride, split);
                 hdr[0] = -INFINITY;
                 hdr[1] = 0.0f;
             }
-            if (!done_cnt) return;
+            if constexpr (FuseMode != QsaFuseMode::kFusedMulti) {
+                return;
+            } else {
+                if (!done_cnt) return;
+            }
         }
     }
 
@@ -1456,7 +1525,7 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
         float4 qr[4];
         const float4* qh = reinterpret_cast<const float4*>(query) + (kh * 8 + h) * 64 + l16 * 4;
         if constexpr (QrSmem) {
-            float4* sq_dst = reinterpret_cast<float4*>(sq[h]) + l16 * 4;
+            float4* sq_dst = reinterpret_cast<float4*>(sq.row(h)) + l16 * 4;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float4 qv = qh[j];
@@ -1472,7 +1541,6 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
 
         float acc[8][2]{};
         float top[2]{-INFINITY, -INFINITY}, sum[2]{};
-        uint4* sh_hot = reinterpret_cast<uint4*>(sk);
         const auto* hot_k_u4 = reinterpret_cast<const uint4*>(hot_k);
         const auto* hot_v_u4 = reinterpret_cast<const uint4*>(hot_v);
 
@@ -1484,84 +1552,61 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
             const auto* key = reinterpret_cast<const uint4*>(kc);
             const auto* value = reinterpret_cast<const uint4*>(vc);
 
-            // Segment 1: Cold SAW4 [begin, cold_hi)
+            // Segment 1: Cold SAW4 [begin, cold_hi) — 2x8-row SubTile streaming preserves exact Tile=16 softmax.
             for (int base = begin; base < cold_hi; base += Tile) {
                 const int count = min(Tile, cold_hi - base);
-                if (i0 < count) {
-                    const bool pair = i0 + 16 < count;
-                    const size_t row0 = size_t(base + i0) * kv_heads + kh;
-                    const size_t row1 = pair ? size_t(base + i0 + 16) * kv_heads + kh : 0;
-                    sk[i0][sub] = key[row0 * 8 + sub];
-                    if (pair) sk[i0 + 16][sub] = key[row1 * 8 + sub];
-                }
-                if (tid < count) {
-                    const auto* ksp = ks + (size_t(base + tid) * kv_heads + kh) * 2;
-                    sks[tid][0] = __half2float(__ushort_as_half(ksp[0]));
-                    sks[tid][1] = __half2float(__ushort_as_half(ksp[1]));
-                }
-                __syncthreads();
-
-                const uint32_t* sk_u32 = reinterpret_cast<const uint32_t*>(sk);
-                for (int i = 0; i < count; ++i) {
-                    float d = 0.f;
-                    if constexpr (QrSmem) {
-                        const float4* sq_h = reinterpret_cast<const float4*>(sq[h]) + l16 * 4;
-                        const uint32_t w0 = sk_u32[i * 32 + l16 * 2];
-                        const float4 q0 = sq_h[0];
-                        d = fmaf(float(ov_s4_unpack_nib(w0)),       q0.x, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w0 >> 4)),  q0.y, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w0 >> 8)),  q0.z, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w0 >> 12)), q0.w, d);
-                        const float4 q1 = sq_h[1];
-                        d = fmaf(float(ov_s4_unpack_nib(w0 >> 16)), q1.x, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w0 >> 20)), q1.y, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w0 >> 24)), q1.z, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w0 >> 28)), q1.w, d);
-                        const uint32_t w1 = sk_u32[i * 32 + l16 * 2 + 1];
-                        const float4 q2 = sq_h[2];
-                        d = fmaf(float(ov_s4_unpack_nib(w1)),       q2.x, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w1 >> 4)),  q2.y, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w1 >> 8)),  q2.z, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w1 >> 12)), q2.w, d);
-                        const float4 q3 = sq_h[3];
-                        d = fmaf(float(ov_s4_unpack_nib(w1 >> 16)), q3.x, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w1 >> 20)), q3.y, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w1 >> 24)), q3.z, d);
-                        d = fmaf(float(ov_s4_unpack_nib(w1 >> 28)), q3.w, d);
-                    } else {
-                        const uint32_t w0 = sk_u32[i * 32 + l16 * 2];
-                        const uint32_t w1 = sk_u32[i * 32 + l16 * 2 + 1];
-                        d = ov_saw_dot_s4_f4(w0, w1, qr[0], qr[1], qr[2], qr[3]);
+                for (int sub_off = 0; sub_off < count; sub_off += SubTile) {
+                    const int scnt = min(SubTile, count - sub_off);
+                    if (i0 < scnt) {
+                        const size_t row0 = size_t(base + sub_off + i0) * kv_heads + kh;
+                        smem_u.cold.sk[i0][sub] = key[row0 * 8 + sub];
                     }
-                    d *= sks[i][half_id];
-#pragma unroll
-                    for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
-                    if (l16 == 0) weights[i][h] = d;
-                }
-                __syncthreads();
+                    if (tid < scnt) {
+                        const auto* ksp = ks + (size_t(base + sub_off + tid) * kv_heads + kh) * 2;
+                        smem_u.cold.sks[tid][0] = __half2float(__ushort_as_half(ksp[0]));
+                        smem_u.cold.sks[tid][1] = __half2float(__ushort_as_half(ksp[1]));
+                    }
+                    __syncthreads();
 
-                if (i0 < count) {
-                    const bool pair = i0 + 16 < count;
-                    const size_t row0 = size_t(base + i0) * kv_heads + kh;
-                    const size_t row1 = pair ? size_t(base + i0 + 16) * kv_heads + kh : 0;
-                    sk[i0][sub] = value[row0 * 8 + sub];
-                    if (pair) sk[i0 + 16][sub] = value[row1 * 8 + sub];
+                    const uint2* sk_u64 = reinterpret_cast<const uint2*>(smem_u.cold.sk);
+                    if (scnt > 0) {
+                        uint2 w01 = sk_u64[l16];
+                        float sk_s = smem_u.cold.sks[0][half_id];
+                        for (int i = 0; i < scnt; ++i) {
+                            uint2 w01_next{};
+                            float sk_s_next = 0.f;
+                            if (i + 1 < scnt) {
+                                w01_next = sk_u64[(i + 1) * 16 + l16];
+                                sk_s_next = smem_u.cold.sks[i + 1][half_id];
+                            }
+                            float d = 0.f;
+                            if constexpr (QrSmem) {
+                                const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
+                                d = ov_saw_dot_s4_f4(w01.x, w01.y, sq_h[0], sq_h[1], sq_h[2], sq_h[3]);
+                            } else {
+                                d = ov_saw_dot_s4_f4(w01.x, w01.y, qr[0], qr[1], qr[2], qr[3]);
+                            }
+                            d *= sk_s;
+#pragma unroll
+                            for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
+                            if (l16 == 0) smem_u.cold.weights[sub_off + i][h] = d;
+                            w01 = w01_next;
+                            sk_s = sk_s_next;
+                        }
+                    }
+                    __syncthreads();
                 }
-                if (tid < count) {
-                    const auto* vsp = vs + (size_t(base + tid) * kv_heads + kh) * 2;
-                    sks[tid][0] = __half2float(__ushort_as_half(vsp[0]));
-                    sks[tid][1] = __half2float(__ushort_as_half(vsp[1]));
-                }
+
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     const int hh = 2 * wave + j;
-                    const float dot = lane < count ? weights[lane][hh] : -INFINITY;
+                    const float dot = lane < count ? smem_u.cold.weights[lane][hh] : -INFINITY;
                     float peak = fmaxf(top[j], dot);
 #pragma unroll
                     for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
                     const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
                     float z = peak == -INFINITY ? 0.f : expf(dot - peak);
-                    weights[lane][hh] = z;
+                    if (lane < count) smem_u.cold.weights[lane][hh] = z;
 #pragma unroll
                     for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
                     sum[j] = fmaf(sum[j], factor, z);
@@ -1575,77 +1620,102 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                     acc[hh][0] *= shrink[hh];
                     acc[hh][1] *= shrink[hh];
                 }
-                for (int j = 0; j < count; ++j) {
-                    const unsigned word = reinterpret_cast<const uint32_t*>(sk[j])[tid >> 2];
-                    const unsigned byte = word >> ((tid & 3) * 8);
-                    const float norm = sks[j][tid >> 6];
-                    const float lo = float(ov_s4_unpack_nib(byte)) * norm;
-                    const float hi = float(ov_s4_unpack_nib(byte >> 4)) * norm;
-#pragma unroll
-                    for (int hh = 0; hh < 8; ++hh) {
-                        const float w = weights[j][hh];
-                        acc[hh][0] = fmaf(w, lo, acc[hh][0]);
-                        acc[hh][1] = fmaf(w, hi, acc[hh][1]);
+                for (int sub_off = 0; sub_off < count; sub_off += SubTile) {
+                    const int scnt = min(SubTile, count - sub_off);
+                    if (i0 < scnt) {
+                        const size_t row0 = size_t(base + sub_off + i0) * kv_heads + kh;
+                        smem_u.cold.sk[i0][sub] = value[row0 * 8 + sub];
                     }
+                    if (tid < scnt) {
+                        const auto* vsp = vs + (size_t(base + sub_off + tid) * kv_heads + kh) * 2;
+                        smem_u.cold.sks[tid][0] = __half2float(__ushort_as_half(vsp[0]));
+                        smem_u.cold.sks[tid][1] = __half2float(__ushort_as_half(vsp[1]));
+                    }
+                    __syncthreads();
+
+                    if (scnt > 0) {
+                        const uint32_t* sk_v32 = reinterpret_cast<const uint32_t*>(smem_u.cold.sk);
+                        unsigned word = sk_v32[tid >> 2];
+                        float norm = smem_u.cold.sks[0][tid >> 6];
+                        for (int j = 0; j < scnt; ++j) {
+                            unsigned word_next = 0u;
+                            float norm_next = 0.f;
+                            if (j + 1 < scnt) {
+                                word_next = sk_v32[(j + 1) * 32 + (tid >> 2)];
+                                norm_next = smem_u.cold.sks[j + 1][tid >> 6];
+                            }
+                            const unsigned byte = word >> ((tid & 3) * 8);
+                            const float lo = float(ov_s4_unpack_nib(byte)) * norm;
+                            const float hi = float(ov_s4_unpack_nib(byte >> 4)) * norm;
+                            const float4* wp = reinterpret_cast<const float4*>(smem_u.cold.weights[sub_off + j]);
+                            ov_saw_accum_v8_f4(acc, wp[0], wp[1], lo, hi);
+                            word = word_next;
+                            norm = norm_next;
+                        }
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
             }
 
-            // Segment 2: Hot H128-FP16 [hot_lo, end) reusing sk as sh_hot[8][32]
+            // Segment 2: Hot H128-FP16 [hot_lo, end) using smem_u.hot (strictly disjoint from smem_u.cold)
             for (int base = hot_lo; base < end; base += HotTile) {
                 const int count = min(HotTile, end - base);
                 if (wave < count) {
                     const size_t row0 = size_t((base + wave) & 127) * kv_heads + kh;
-                    sh_hot[wave * 32 + lane] = hot_k_u4[row0 * 32 + lane];
+                    smem_u.hot.sh[wave * 32 + lane] = hot_k_u4[row0 * 32 + lane];
                 }
-                if (wave + 4 < count) {
-                    const size_t row1 = size_t((base + wave + 4) & 127) * kv_heads + kh;
-                    sh_hot[(wave + 4) * 32 + lane] = hot_k_u4[row1 * 32 + lane];
+                if constexpr (HotTile > 4) {
+                    if (wave + 4 < count) {
+                        const size_t row1 = size_t((base + wave + 4) & 127) * kv_heads + kh;
+                        smem_u.hot.sh[(wave + 4) * 32 + lane] = hot_k_u4[row1 * 32 + lane];
+                    }
                 }
                 __syncthreads();
 
                 for (int i = 0; i < count; ++i) {
                     float d = 0.f;
                     if constexpr (QrSmem) {
-                        const float4* sq_h = reinterpret_cast<const float4*>(sq[h]) + l16 * 4;
+                        const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
                         {
-                            const uint4 k0 = sh_hot[i * 32 + l16 * 2];
+                            const uint4 k0 = smem_u.hot.sh[i * 32 + l16 * 2];
                             d = ov_saw_dot_f16x8(k0, sq_h[0], sq_h[1], d);
                         }
                         {
-                            const uint4 k1 = sh_hot[i * 32 + l16 * 2 + 1];
+                            const uint4 k1 = smem_u.hot.sh[i * 32 + l16 * 2 + 1];
                             d = ov_saw_dot_f16x8(k1, sq_h[2], sq_h[3], d);
                         }
                     } else {
-                        const uint4 k0 = sh_hot[i * 32 + l16 * 2];
-                        const uint4 k1 = sh_hot[i * 32 + l16 * 2 + 1];
+                        const uint4 k0 = smem_u.hot.sh[i * 32 + l16 * 2];
+                        const uint4 k1 = smem_u.hot.sh[i * 32 + l16 * 2 + 1];
                         d = ov_saw_dot_f16x8(k0, qr[0], qr[1], d);
                         d = ov_saw_dot_f16x8(k1, qr[2], qr[3], d);
                     }
 #pragma unroll
                     for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
-                    if (l16 == 0) weights[i][h] = d;
+                    if (l16 == 0) smem_u.hot.weights[i][h] = d;
                 }
                 __syncthreads();
 
                 if (wave < count) {
                     const size_t row0 = size_t((base + wave) & 127) * kv_heads + kh;
-                    sh_hot[wave * 32 + lane] = hot_v_u4[row0 * 32 + lane];
+                    smem_u.hot.sh[wave * 32 + lane] = hot_v_u4[row0 * 32 + lane];
                 }
-                if (wave + 4 < count) {
-                    const size_t row1 = size_t((base + wave + 4) & 127) * kv_heads + kh;
-                    sh_hot[(wave + 4) * 32 + lane] = hot_v_u4[row1 * 32 + lane];
+                if constexpr (HotTile > 4) {
+                    if (wave + 4 < count) {
+                        const size_t row1 = size_t((base + wave + 4) & 127) * kv_heads + kh;
+                        smem_u.hot.sh[(wave + 4) * 32 + lane] = hot_v_u4[row1 * 32 + lane];
+                    }
                 }
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     const int hh = 2 * wave + j;
-                    const float dot = lane < count ? weights[lane][hh] : -INFINITY;
+                    const float dot = lane < count ? smem_u.hot.weights[lane][hh] : -INFINITY;
                     float peak = fmaxf(top[j], dot);
 #pragma unroll
                     for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
                     const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
                     float z = peak == -INFINITY ? 0.f : expf(dot - peak);
-                    weights[lane][hh] = z;
+                    if (lane < count) smem_u.hot.weights[lane][hh] = z;
 #pragma unroll
                     for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
                     sum[j] = fmaf(sum[j], factor, z);
@@ -1659,17 +1729,13 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                     acc[hh][0] *= shrink[hh];
                     acc[hh][1] *= shrink[hh];
                 }
-                const uint32_t* sh_u32 = reinterpret_cast<const uint32_t*>(sh_hot);
+                const uint32_t* sh_u32 = reinterpret_cast<const uint32_t*>(smem_u.hot.sh);
                 for (int j = 0; j < count; ++j) {
                     const uint32_t vp = sh_u32[j * 128 + tid];
                     const float lo = __half2float(__ushort_as_half(vp & 0xffffu));
                     const float hi = __half2float(__ushort_as_half(vp >> 16));
-#pragma unroll
-                    for (int hh = 0; hh < 8; ++hh) {
-                        const float w = weights[j][hh];
-                        acc[hh][0] = fmaf(w, lo, acc[hh][0]);
-                        acc[hh][1] = fmaf(w, hi, acc[hh][1]);
-                    }
+                    const float4* wp = reinterpret_cast<const float4*>(smem_u.hot.weights[j]);
+                    ov_saw_accum_v8_f4(acc, wp[0], wp[1], lo, hi);
                 }
                 __syncthreads();
             }
@@ -1679,67 +1745,71 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
 
             for (int base = begin; base < end; base += HotTile) {
                 const int count = min(HotTile, end - base);
-                if (tid < count) valid[tid] = (sel_ids[base + tid] >= 0) ? 1u : 0u;
+                if (tid < count) smem_u.hot.valid[tid] = (sel_ids[base + tid] >= 0) ? 1u : 0u;
                 if (wave < count) {
                     const int64_t p0 = int64_t(sel_ids[base + wave]);
-                    sh_hot[wave * 32 + lane] = ov_load_selected_hot_row(
+                    smem_u.hot.sh[wave * 32 + lane] = ov_load_selected_hot_row(
                         p0, sel_cold_end, kc_u32, ks, hot_k_u4, kv_heads, kh, lane);
                 }
-                if (wave + 4 < count) {
-                    const int64_t p1 = int64_t(sel_ids[base + wave + 4]);
-                    sh_hot[(wave + 4) * 32 + lane] = ov_load_selected_hot_row(
-                        p1, sel_cold_end, kc_u32, ks, hot_k_u4, kv_heads, kh, lane);
+                if constexpr (HotTile > 4) {
+                    if (wave + 4 < count) {
+                        const int64_t p1 = int64_t(sel_ids[base + wave + 4]);
+                        smem_u.hot.sh[(wave + 4) * 32 + lane] = ov_load_selected_hot_row(
+                            p1, sel_cold_end, kc_u32, ks, hot_k_u4, kv_heads, kh, lane);
+                    }
                 }
                 __syncthreads();
 
                 for (int i = 0; i < count; ++i) {
-                    if (!valid[i]) {
-                        if (l16 == 0) weights[i][h] = -INFINITY;
+                    if (!smem_u.hot.valid[i]) {
+                        if (l16 == 0) smem_u.hot.weights[i][h] = -INFINITY;
                         continue;
                     }
                     float d = 0.f;
                     if constexpr (QrSmem) {
-                        const float4* sq_h = reinterpret_cast<const float4*>(sq[h]) + l16 * 4;
+                        const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
                         {
-                            const uint4 k0 = sh_hot[i * 32 + l16 * 2];
+                            const uint4 k0 = smem_u.hot.sh[i * 32 + l16 * 2];
                             d = ov_saw_dot_f16x8(k0, sq_h[0], sq_h[1], d);
                         }
                         {
-                            const uint4 k1 = sh_hot[i * 32 + l16 * 2 + 1];
+                            const uint4 k1 = smem_u.hot.sh[i * 32 + l16 * 2 + 1];
                             d = ov_saw_dot_f16x8(k1, sq_h[2], sq_h[3], d);
                         }
                     } else {
-                        const uint4 k0 = sh_hot[i * 32 + l16 * 2];
-                        const uint4 k1 = sh_hot[i * 32 + l16 * 2 + 1];
+                        const uint4 k0 = smem_u.hot.sh[i * 32 + l16 * 2];
+                        const uint4 k1 = smem_u.hot.sh[i * 32 + l16 * 2 + 1];
                         d = ov_saw_dot_f16x8(k0, qr[0], qr[1], d);
                         d = ov_saw_dot_f16x8(k1, qr[2], qr[3], d);
                     }
 #pragma unroll
                     for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
-                    if (l16 == 0) weights[i][h] = d;
+                    if (l16 == 0) smem_u.hot.weights[i][h] = d;
                 }
                 __syncthreads();
 
                 if (wave < count) {
                     const int64_t p0 = int64_t(sel_ids[base + wave]);
-                    sh_hot[wave * 32 + lane] = ov_load_selected_hot_row(
+                    smem_u.hot.sh[wave * 32 + lane] = ov_load_selected_hot_row(
                         p0, sel_cold_end, vc_u32, vs, hot_v_u4, kv_heads, kh, lane);
                 }
-                if (wave + 4 < count) {
-                    const int64_t p1 = int64_t(sel_ids[base + wave + 4]);
-                    sh_hot[(wave + 4) * 32 + lane] = ov_load_selected_hot_row(
-                        p1, sel_cold_end, vc_u32, vs, hot_v_u4, kv_heads, kh, lane);
+                if constexpr (HotTile > 4) {
+                    if (wave + 4 < count) {
+                        const int64_t p1 = int64_t(sel_ids[base + wave + 4]);
+                        smem_u.hot.sh[(wave + 4) * 32 + lane] = ov_load_selected_hot_row(
+                            p1, sel_cold_end, vc_u32, vs, hot_v_u4, kv_heads, kh, lane);
+                    }
                 }
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     const int hh = 2 * wave + j;
-                    const float dot = lane < count ? weights[lane][hh] : -INFINITY;
+                    const float dot = lane < count ? smem_u.hot.weights[lane][hh] : -INFINITY;
                     float peak = fmaxf(top[j], dot);
 #pragma unroll
                     for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
                     const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
                     float z = peak == -INFINITY ? 0.f : expf(dot - peak);
-                    weights[lane][hh] = z;
+                    if (lane < count) smem_u.hot.weights[lane][hh] = z;
 #pragma unroll
                     for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
                     sum[j] = fmaf(sum[j], factor, z);
@@ -1753,51 +1823,45 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                     acc[hh][0] *= shrink[hh];
                     acc[hh][1] *= shrink[hh];
                 }
-                const uint32_t* sh_u32 = reinterpret_cast<const uint32_t*>(sh_hot);
+                const uint32_t* sh_u32 = reinterpret_cast<const uint32_t*>(smem_u.hot.sh);
                 for (int j = 0; j < count; ++j) {
                     const uint32_t vp = sh_u32[j * 128 + tid];
                     const float lo = __half2float(__ushort_as_half(vp & 0xffffu));
                     const float hi = __half2float(__ushort_as_half(vp >> 16));
-#pragma unroll
-                    for (int hh = 0; hh < 8; ++hh) {
-                        const float w = weights[j][hh];
-                        acc[hh][0] = fmaf(w, lo, acc[hh][0]);
-                        acc[hh][1] = fmaf(w, hi, acc[hh][1]);
-                    }
+                    const float4* wp = reinterpret_cast<const float4*>(smem_u.hot.weights[j]);
+                    ov_saw_accum_v8_f4(acc, wp[0], wp[1], lo, hi);
                 }
                 __syncthreads();
             }
         }
 
-        if constexpr (Fused) {
-            if (splits == 1) {
-                // splits == 1 direct WHT128 epilogue: reuses sk (4096 B) as smem_v[2][256] (2048 B)
-                // and shrink[8] for per-head sums -> 0 score_ traffic, 0 atomics, 0 extra SMEM.
-                if (lane == 0) {
+        if constexpr (FuseMode == QsaFuseMode::kDirectSplit1) {
+            // splits == 1 direct WHT128 epilogue: reuses smem_u.sk (>= 2048 B) as smem_v[2][256] (2048 B)
+            // and shrink[8] for per-head sums -> 0 score_ traffic, 0 atomics (.global_atomic_count == 0!), 0 extra SMEM.
+            if (lane == 0) {
 #pragma unroll
-                    for (int j = 0; j < 2; ++j) shrink[wave * 2 + j] = sum[j];
-                }
-                __syncthreads();
-                float (*smem_v)[256] = reinterpret_cast<float (*)[256]>(sk);
-                const int hid = tid >> 6;
-                const int group = (tid >> 5) & 1;
-#pragma unroll
-                for (int hb = 0; hb < 8; hb += 2) {
-                    reinterpret_cast<float2*>(smem_v[0])[tid] = make_float2(acc[hb][0], acc[hb][1]);
-                    reinterpret_cast<float2*>(smem_v[1])[tid] = make_float2(acc[hb + 1][0], acc[hb + 1][1]);
-                    __syncthreads();
-                    const float total = shrink[hb + hid];
-                    const float denom = total > 0.f ? kUnit / total : 0.f;
-                    float x[4];
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        x[j] = smem_v[hid][group * 128 + j * 32 + lane];
-                    }
-                    ov_saw_wht128_store(x, denom, out, kh * 8 + hb + hid, group, lane);
-                    if (hb < 6) __syncthreads();
-                }
-                return;
+                for (int j = 0; j < 2; ++j) shrink[wave * 2 + j] = sum[j];
             }
+            __syncthreads();
+            float (*smem_v)[256] = reinterpret_cast<float (*)[256]>(smem_u.sk);
+            const int hid = tid >> 6;
+            const int group = (tid >> 5) & 1;
+#pragma unroll
+            for (int hb = 0; hb < 8; hb += 2) {
+                reinterpret_cast<float2*>(smem_v[0])[tid] = make_float2(acc[hb][0], acc[hb][1]);
+                reinterpret_cast<float2*>(smem_v[1])[tid] = make_float2(acc[hb + 1][0], acc[hb + 1][1]);
+                __syncthreads();
+                const float total = shrink[hb + hid];
+                const float denom = total > 0.f ? kUnit / total : 0.f;
+                float x[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    x[j] = smem_v[hid][group * 128 + j * 32 + lane];
+                }
+                ov_saw_wht128_store(x, denom, out, kh * 8 + hb + hid, group, lane);
+                if (hb < 6) __syncthreads();
+            }
+            return;
         }
 
         if (lane == 0) {
@@ -1815,27 +1879,44 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
         }
     }
 
-    if constexpr (Fused) {
-        // Wave L4D-QSA: Spin-Free Last-Arriver fused merge (2 <= splits <= 16).
-        // Single-thread (tid == 0) __musa_barrier_slc() + atomicAdd avoids both __threadfence()
-        // (4.85x slower on mp_21) and spin-wait deadlocks/SLC storms.
+    if constexpr (FuseMode == QsaFuseMode::kFusedMulti) {
+        // Wave M3 (O-04): Spin-Free Last-Arriver fused merge (2 <= splits <= 16).
+        // 1. All 128T execute SLC release barrier BEFORE tid==0 atomicAdd so every thread's rec
+        //    stores (including empty-split headers from tid 0..7) reach SLC before arrival.
+        // 2. Last-arriver immediately resets done_cnt[slot * stride] = 0u, then all 128T execute
+        //    SLC acquire barrier + __syncthreads() to flush reset & invalidate stale L1 lines.
+        // 3. Plain const float* loads avoid mp_21 volatile per-load SLC flushinv tax.
+#if defined(__MUSACC__)
+        __musa_barrier_slc();
+#else
+        __threadfence();
+#endif
         __syncthreads();
         if (tid == 0) {
-            __musa_barrier_slc();
             const uint32_t prev = atomicAdd(&done_cnt[slot * kMusaQsaDoneStride], 1u);
             s_is_last = (prev + 1u == static_cast<uint32_t>(splits)) ? 1 : 0;
-            if (s_is_last) __musa_barrier_slc();
         }
         __syncthreads();
         if (!s_is_last) return;
 
+        // Immediate self-reset for idempotent MUSA Graph replay + all-128T acquire fence.
+        if (tid == 0) {
+            done_cnt[slot * kMusaQsaDoneStride] = 0u;
+        }
+#if defined(__MUSACC__)
+        __musa_barrier_slc();
+#else
+        __threadfence();
+#endif
+        __syncthreads();
+
         // Last-arriver CTA merges all 8 query heads in 4 passes x 2 heads (64T/head),
-        // reading score_ via volatile pointers to bypass L1 stale lines on mp_21.
+        // reusing smem_u.fuse (lifetime disjoint from smem_u.sk) and plain const float* loads.
         const int hid = tid >> 6;
         const int group = (tid >> 5) & 1;
         for (int hb = 0; hb < 8; hb += 2) {
             const int head = kh * 8 + hb + hid;
-            const volatile float* vrec = rec + size_t(head) * size_t(stride);
+            const float* vrec = rec + size_t(head) * size_t(stride);
             if (group == 0) {
                 float top_s = -INFINITY, sum_s = 0.f;
                 if (lane < splits) {
@@ -1846,37 +1927,30 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
 #pragma unroll
                 for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 32));
                 const float f = (lane < splits && sum_s > 0.f) ? expf(top_s - m) : 0.f;
-                if (lane < splits) s_fac[hid][lane] = f;
+                if (lane < splits) smem_u.fuse.fac[hid][lane] = f;
                 float total = f * sum_s;
 #pragma unroll
                 for (int off = 16; off; off >>= 1) total += __shfl_xor(total, off, 32);
-                if (lane == 0) s_denom[hid] = total > 0.f ? kUnit / total : 0.f;
+                if (lane == 0) smem_u.fuse.denom[hid] = total > 0.f ? kUnit / total : 0.f;
             }
             __syncthreads();
 
             float x[4]{0.f, 0.f, 0.f, 0.f};
             for (int s = 0; s < splits; ++s) {
-                const float f = s_fac[hid][s];
+                const float f = smem_u.fuse.fac[hid][s];
                 if (f == 0.f) continue;
-                const volatile float* src =
+                const float* src =
                     vrec + size_t(s) * size_t(kRecord) + 2u + size_t(group) * 128u + size_t(lane);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) x[j] = fmaf(f, src[j * 32], x[j]);
             }
-            ov_saw_wht128_store(x, s_denom[hid], out, head, group, lane);
+            ov_saw_wht128_store(x, smem_u.fuse.denom[hid], out, head, group, lane);
             if (hb < 6) __syncthreads();
-        }
-
-        // Self-reset counter to 0 for idempotent MUSA Graph replay.
-        __syncthreads();
-        if (tid == 0) {
-            done_cnt[slot * kMusaQsaDoneStride] = 0u;
-            __musa_barrier_slc();
         }
     }
 }
 
-template<bool Fused = false, bool QrSmem = false>
+template<QsaFuseMode FuseMode = QsaFuseMode::kSplit, bool QrSmem = false>
 __global__ void __launch_bounds__(128, 5) ov_saw_skinny_hot(
     const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
     const uint16_t* vs, const uint16_t* hot_k, const uint16_t* hot_v,
@@ -1884,13 +1958,13 @@ __global__ void __launch_bounds__(128, 5) ov_saw_skinny_hot(
     int room, int delta, float scale, int splits, int stride,
     float* out = nullptr, uint32_t* done_cnt = nullptr) {
     const int kh = int(blockIdx.x);
-    ov_saw_regq_hottail_scan<false, Fused, QrSmem>(
+    ov_saw_regq_hottail_scan<false, FuseMode, QrSmem>(
         query, kc, ks, vc, vs, hot_k, hot_v, rec, kv_heads,
         at ? *at : pos, room, delta, scale, splits, stride, kh, int(blockIdx.y),
         0, nullptr, out, done_cnt, kh);
 }
 
-template<bool Fused = false, bool QrSmem = false>
+template<QsaFuseMode FuseMode = QsaFuseMode::kSplit, bool QrSmem = false>
 __global__ void __launch_bounds__(128, 5) ov_saw_skinny_window_hot(
     const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
     const uint16_t* vs, const uint16_t* hot_k, const uint16_t* hot_v,
@@ -1905,10 +1979,596 @@ __global__ void __launch_bounds__(128, 5) ov_saw_skinny_window_hot(
     const size_t o_off = size_t(first + t) * size_t(heads) * 256u;
     const int delta = whole ? (first + tokens) : (first + t + 1);
     const int slot = t * kv_heads + kh;
-    ov_saw_regq_hottail_scan<false, Fused, QrSmem>(
+    ov_saw_regq_hottail_scan<false, FuseMode, QrSmem>(
         query + q_off, kc, ks, vc, vs, hot_k, hot_v, rec + r_off, kv_heads,
         at ? *at : pos, room, delta, scale, splits, stride, kh, int(blockIdx.y),
         0, nullptr, out ? (out + o_off) : nullptr, done_cnt, slot);
+}
+
+#if defined(__MUSA_BUILD__)
+// Wave M10-T2: 256T 2-Token Shared-KV Merged Scan (halves L2=0 GDDR6 cold/hot KV traffic).
+// Grid: dim3(kv_heads, splits, tokens >> 1), Block: 256 (tloc = tid >> 7 in {0, 1}, ltid = tid & 127).
+// Static SMEM = max(cold: 2,112 B, hot: 2,304 B) + shrink[2][8] (64 B) = 2,368 B (ELF ~2,900 B <= 3,072 B).
+// Strictly 0-ULP bit-exact with ov_saw_regq_hottail_scan<false, kSplit, false> across all causal boundaries
+// (including n0%16==0, n0%64==63 cold/hot split divergence, and single/dual empty splits).
+__global__ void __launch_bounds__(256, 2) ov_saw_skinny_window2_hot(
+    const float* __restrict__ query, const uint8_t* __restrict__ kc,
+    const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
+    const uint16_t* __restrict__ vs,
+    const uint16_t* __restrict__ hot_k, const uint16_t* __restrict__ hot_v,
+    float* __restrict__ rec, int heads, int kv_heads, int64_t pos, const long long* at,
+    int room, int first, int tokens, bool whole, float scale, int splits, int stride) {
+    constexpr int Tile = 16;
+    constexpr int HotTile = 4;
+    constexpr int SubTile = 8;
+
+    const int t_pair = int(blockIdx.z) * 2;
+    if (t_pair + 1 >= tokens) return;
+    const int kh = int(blockIdx.x);
+    const int split = int(blockIdx.y);
+
+    alignas(16) __shared__ union {
+        struct {
+            uint4 sk[SubTile][8];       // 1,024 B (shared across 2 tokens)
+            float sks[SubTile][2];      //    64 B (shared across 2 tokens)
+            float weights[2][Tile][8];  // 1,024 B (16B-aligned per token) -> 2,112 B
+        } cold;
+        struct {
+            uint4 sh[HotTile * 32];        // 2,048 B (shared across 2 tokens)
+            float weights[2][HotTile][8];  //   256 B (16B-aligned per token) -> 2,304 B
+        } hot;
+    } smem_u;
+    __shared__ float shrink[2][8];  // 64 B -> total 2,368 B static SMEM
+    static_assert(sizeof(smem_u) + sizeof(shrink) <= 2540u,
+                  "ov_saw_skinny_window2_hot static SMEM must stay <= 2,540 B for mp_21 3 KiB cliff");
+
+    const int tid = int(threadIdx.x);
+    const int tloc = tid >> 7;
+    const int ltid = tid & 127;
+    const int lane = ltid & 31;
+    const int wave = ltid >> 5;
+    const int h = ltid >> 4;
+    const int l16 = ltid & 15;
+    const int half_id = l16 >> 3;
+    const int sub = ltid & 7;
+    const int i0 = ltid >> 3;
+
+    const int64_t p_cur = at ? *at : pos;
+    const int delta0 = whole ? (first + tokens) : (first + t_pair + 1);
+    const int delta1 = whole ? (first + tokens) : (first + t_pair + 2);
+    const int n0 = int(ov_visible(p_cur, delta0, room));
+    const int n1 = int(ov_visible(p_cur, delta1, room));
+
+    const int tiles0 = n0 > 0 ? (n0 - 1) / Tile + 1 : 0;
+    const int begin0 = int(int64_t(tiles0) * split / splits) * Tile;
+    const int end0 = min(n0, int(int64_t(tiles0) * (split + 1) / splits) * Tile);
+
+    const int tiles1 = n1 > 0 ? (n1 - 1) / Tile + 1 : 0;
+    const int begin1 = int(int64_t(tiles1) * split / splits) * Tile;
+    const int end1 = min(n1, int(int64_t(tiles1) * (split + 1) / splits) * Tile);
+
+    const bool empty0 = (begin0 >= end0);
+    const bool empty1 = (begin1 >= end1);
+
+    const int my_t = t_pair + tloc;
+    float* my_rec = rec + size_t(my_t) * size_t(heads) * size_t(stride);
+
+    if (empty0 && empty1) {
+        if (ltid < 8) {
+            float* hdr = ov_saw_record(my_rec, kh, ltid, stride, split);
+            hdr[0] = -INFINITY;
+            hdr[1] = 0.0f;
+        }
+        return;
+    }
+
+    const int my_begin = (tloc == 0) ? begin0 : begin1;
+    const int my_end = (tloc == 0) ? end0 : end1;
+    const bool my_empty = (tloc == 0) ? empty0 : empty1;
+
+    float4 qr[4];
+    if (!my_empty) {
+        const size_t q_off = size_t(first + my_t) * size_t(heads) * 256u;
+        const float4* qh = reinterpret_cast<const float4*>(query + q_off) + (kh * 8 + h) * 64 + l16 * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float4 qv = qh[j];
+            qr[j] = make_float4(qv.x * scale, qv.y * scale, qv.z * scale, qv.w * scale);
+        }
+    }
+
+    float acc[8][2]{};
+    float top[2]{-INFINITY, -INFINITY};
+    float sum[2]{};
+
+    const int cold_end0 = n0 & ~63;
+    const int cold_hi0 = min(end0, cold_end0);
+    const int hot_lo0 = max(begin0, cold_end0);
+
+    const int cold_end1 = n1 & ~63;
+    const int cold_hi1 = min(end1, cold_end1);
+    const int hot_lo1 = max(begin1, cold_end1);
+
+    const int my_cold_hi = (tloc == 0) ? cold_hi0 : cold_hi1;
+    const int my_hot_lo = (tloc == 0) ? hot_lo0 : hot_lo1;
+
+    // Segment 1: Cold SAW4 union [c_beg, c_end) across active tokens (Tile=16, SubTile=8).
+    const bool has_c0 = (begin0 < cold_hi0);
+    const bool has_c1 = (begin1 < cold_hi1);
+    if (has_c0 || has_c1) {
+        const int c_beg = (has_c0 && has_c1) ? min(begin0, begin1) : (has_c0 ? begin0 : begin1);
+        const int c_end = (has_c0 && has_c1) ? max(cold_hi0, cold_hi1) : (has_c0 ? cold_hi0 : cold_hi1);
+        const auto* key = reinterpret_cast<const uint4*>(kc);
+        const auto* value = reinterpret_cast<const uint4*>(vc);
+
+        for (int base = c_beg; base < c_end; base += Tile) {
+            const int load_cnt = min(Tile, c_end - base);
+            const bool my_act = !my_empty && (base >= my_begin && base < my_cold_hi);
+            const int my_cnt = my_act ? min(Tile, my_cold_hi - base) : 0;
+
+            for (int sub_off = 0; sub_off < load_cnt; sub_off += SubTile) {
+                const int scnt = min(SubTile, load_cnt - sub_off);
+                if (tloc == 0 && i0 < scnt) {
+                    const size_t row0 = size_t(base + sub_off + i0) * kv_heads + kh;
+                    smem_u.cold.sk[i0][sub] = key[row0 * 8 + sub];
+                }
+                if (tid < scnt) {
+                    const auto* ksp = ks + (size_t(base + sub_off + tid) * kv_heads + kh) * 2;
+                    smem_u.cold.sks[tid][0] = __half2float(__ushort_as_half(ksp[0]));
+                    smem_u.cold.sks[tid][1] = __half2float(__ushort_as_half(ksp[1]));
+                }
+                __syncthreads();
+
+                if (my_act && sub_off < my_cnt) {
+                    const int my_scnt = min(SubTile, my_cnt - sub_off);
+                    const uint2* sk_u64 = reinterpret_cast<const uint2*>(smem_u.cold.sk);
+                    uint2 w01 = sk_u64[l16];
+                    float sk_s = smem_u.cold.sks[0][half_id];
+                    for (int i = 0; i < my_scnt; ++i) {
+                        uint2 w01_next{};
+                        float sk_s_next = 0.f;
+                        if (i + 1 < my_scnt) {
+                            w01_next = sk_u64[(i + 1) * 16 + l16];
+                            sk_s_next = smem_u.cold.sks[i + 1][half_id];
+                        }
+                        float d = ov_saw_dot_s4_f4(w01.x, w01.y, qr[0], qr[1], qr[2], qr[3]) * sk_s;
+#pragma unroll
+                        for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
+                        if (l16 == 0) smem_u.cold.weights[tloc][sub_off + i][h] = d;
+                        w01 = w01_next;
+                        sk_s = sk_s_next;
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (my_act) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int hh = 2 * wave + j;
+                    const float dot = lane < my_cnt ? smem_u.cold.weights[tloc][lane][hh] : -INFINITY;
+                    float peak = fmaxf(top[j], dot);
+#pragma unroll
+                    for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+                    const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
+                    float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+                    if (lane < my_cnt) smem_u.cold.weights[tloc][lane][hh] = z;
+#pragma unroll
+                    for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
+                    sum[j] = fmaf(sum[j], factor, z);
+                    top[j] = peak;
+                    if (lane == 0) shrink[tloc][hh] = factor;
+                }
+            }
+            __syncthreads();
+
+            if (my_act) {
+#pragma unroll
+                for (int hh = 0; hh < 8; ++hh) {
+                    acc[hh][0] *= shrink[tloc][hh];
+                    acc[hh][1] *= shrink[tloc][hh];
+                }
+            }
+            for (int sub_off = 0; sub_off < load_cnt; sub_off += SubTile) {
+                const int scnt = min(SubTile, load_cnt - sub_off);
+                if (tloc == 0 && i0 < scnt) {
+                    const size_t row0 = size_t(base + sub_off + i0) * kv_heads + kh;
+                    smem_u.cold.sk[i0][sub] = value[row0 * 8 + sub];
+                }
+                if (tid < scnt) {
+                    const auto* vsp = vs + (size_t(base + sub_off + tid) * kv_heads + kh) * 2;
+                    smem_u.cold.sks[tid][0] = __half2float(__ushort_as_half(vsp[0]));
+                    smem_u.cold.sks[tid][1] = __half2float(__ushort_as_half(vsp[1]));
+                }
+                __syncthreads();
+
+                if (my_act && sub_off < my_cnt) {
+                    const int my_scnt = min(SubTile, my_cnt - sub_off);
+                    const uint32_t* sk_v32 = reinterpret_cast<const uint32_t*>(smem_u.cold.sk);
+                    unsigned word = sk_v32[ltid >> 2];
+                    float norm = smem_u.cold.sks[0][ltid >> 6];
+                    for (int j = 0; j < my_scnt; ++j) {
+                        unsigned word_next = 0u;
+                        float norm_next = 0.f;
+                        if (j + 1 < my_scnt) {
+                            word_next = sk_v32[(j + 1) * 32 + (ltid >> 2)];
+                            norm_next = smem_u.cold.sks[j + 1][ltid >> 6];
+                        }
+                        const unsigned byte = word >> ((ltid & 3) * 8);
+                        const float lo = float(ov_s4_unpack_nib(byte)) * norm;
+                        const float hi = float(ov_s4_unpack_nib(byte >> 4)) * norm;
+                        const float4* wp = reinterpret_cast<const float4*>(smem_u.cold.weights[tloc][sub_off + j]);
+                        ov_saw_accum_v8_f4(acc, wp[0], wp[1], lo, hi);
+                        word = word_next;
+                        norm = norm_next;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    // Segment 2: Hot H128-FP16 union [h_beg, h_end) across active tokens (HotTile=4).
+    const bool has_h0 = (hot_lo0 < end0);
+    const bool has_h1 = (hot_lo1 < end1);
+    if (has_h0 || has_h1) {
+        const int h_beg = (has_h0 && has_h1) ? min(hot_lo0, hot_lo1) : (has_h0 ? hot_lo0 : hot_lo1);
+        const int h_end = (has_h0 && has_h1) ? max(end0, end1) : (has_h0 ? end0 : end1);
+        const auto* hot_k_u4 = reinterpret_cast<const uint4*>(hot_k);
+        const auto* hot_v_u4 = reinterpret_cast<const uint4*>(hot_v);
+
+        for (int base = h_beg; base < h_end; base += HotTile) {
+            const int h_load_cnt = min(HotTile, h_end - base);
+            const int my_cnt = (!my_empty && base >= my_hot_lo && base < my_end)
+                                   ? min(HotTile, my_end - base)
+                                   : 0;
+            if (tloc == 0 && wave < h_load_cnt) {
+                const size_t row0 = size_t((base + wave) & 127) * kv_heads + kh;
+                smem_u.hot.sh[wave * 32 + lane] = hot_k_u4[row0 * 32 + lane];
+            }
+            __syncthreads();
+
+            if (my_cnt > 0) {
+                for (int i = 0; i < my_cnt; ++i) {
+                    const uint4 k0 = smem_u.hot.sh[i * 32 + l16 * 2];
+                    const uint4 k1 = smem_u.hot.sh[i * 32 + l16 * 2 + 1];
+                    float d = ov_saw_dot_f16x8(k0, qr[0], qr[1], 0.f);
+                    d = ov_saw_dot_f16x8(k1, qr[2], qr[3], d);
+#pragma unroll
+                    for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
+                    if (l16 == 0) smem_u.hot.weights[tloc][i][h] = d;
+                }
+            }
+            __syncthreads();
+
+            if (tloc == 0 && wave < h_load_cnt) {
+                const size_t row0 = size_t((base + wave) & 127) * kv_heads + kh;
+                smem_u.hot.sh[wave * 32 + lane] = hot_v_u4[row0 * 32 + lane];
+            }
+            if (my_cnt > 0) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int hh = 2 * wave + j;
+                    const float dot = lane < my_cnt ? smem_u.hot.weights[tloc][lane][hh] : -INFINITY;
+                    float peak = fmaxf(top[j], dot);
+#pragma unroll
+                    for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+                    const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
+                    float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+                    if (lane < my_cnt) smem_u.hot.weights[tloc][lane][hh] = z;
+#pragma unroll
+                    for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
+                    sum[j] = fmaf(sum[j], factor, z);
+                    top[j] = peak;
+                    if (lane == 0) shrink[tloc][hh] = factor;
+                }
+            }
+            __syncthreads();
+
+            if (my_cnt > 0) {
+#pragma unroll
+                for (int hh = 0; hh < 8; ++hh) {
+                    acc[hh][0] *= shrink[tloc][hh];
+                    acc[hh][1] *= shrink[tloc][hh];
+                }
+                const uint32_t* sh_u32 = reinterpret_cast<const uint32_t*>(smem_u.hot.sh);
+                for (int j = 0; j < my_cnt; ++j) {
+                    const uint32_t vp = sh_u32[j * 128 + ltid];
+                    const float lo = __half2float(__ushort_as_half(vp & 0xffffu));
+                    const float hi = __half2float(__ushort_as_half(vp >> 16));
+                    const float4* wp = reinterpret_cast<const float4*>(smem_u.hot.weights[tloc][j]);
+                    ov_saw_accum_v8_f4(acc, wp[0], wp[1], lo, hi);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (my_empty) {
+        if (ltid < 8) {
+            float* hdr = ov_saw_record(my_rec, kh, ltid, stride, split);
+            hdr[0] = -INFINITY;
+            hdr[1] = 0.0f;
+        }
+        return;
+    }
+
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float* hdr = ov_saw_record(my_rec, kh, wave * 2 + j, stride, split);
+            hdr[0] = top[j];
+            hdr[1] = sum[j];
+        }
+    }
+#pragma unroll
+    for (int hh = 0; hh < 8; ++hh) {
+        reinterpret_cast<float2*>(ov_saw_record(my_rec, kh, hh, stride, split) + 2)[ltid] =
+            make_float2(acc[hh][0], acc[hh][1]);
+    }
+}
+#endif
+
+// Wave M10-L: QGroups=4 (2 Q-Heads/CTA, 64T/head) 0-Atomic 0-Merge Direct WHT128 Attention!
+// Expands B=2 (tokens=2, kv_heads=2) from 4 CTAs -> 16 CTAs (and B=4 -> 32 CTAs) with ZERO
+// score_ traffic, ZERO atomics, ZERO merge launches, -24 VGPR (1 float4 qr + acc[2][2]),
+// and 2,160 B raw SMEM (ELF ~2,692 B <= 3,072 B S80 4-Cluster cliff) across bound <= 2048!
+__device__ __forceinline__ void ov_saw_regq_hottail_qg4_scan(
+    const float* __restrict__ query, const uint8_t* __restrict__ kc, const uint16_t* __restrict__ ks,
+    const uint8_t* __restrict__ vc, const uint16_t* __restrict__ vs,
+    const uint16_t* __restrict__ hot_k, const uint16_t* __restrict__ hot_v,
+    int kv_heads, int64_t pos, int room, int delta, float scale,
+    int kh, int qg, float* __restrict__ out) {
+    constexpr int Tile = 16;
+    constexpr int HotTile = 4;
+    constexpr int SubTile = 8;
+    alignas(16) __shared__ union {
+        uint4 sk[HotTile * 32]; // 2,048 B alias for 1-pass WHT128 smem_v[2][256]
+        struct {
+            uint4 sk[SubTile][8];      // 1,024 B
+            float sks[SubTile][2];     //    64 B
+            float dots[Tile][2][2];    //   256 B
+            float weights[Tile][2];    //   128 B -> 1,472 B
+        } cold;
+        struct {
+            uint4 sh[HotTile * 32];    // 2,048 B
+            float dots[HotTile][2][2]; //    64 B
+            float weights[HotTile][2]; //    32 B -> 2,144 B
+        } hot;
+    } smem_u;
+    static_assert(sizeof(smem_u.sk) >= 2u * 256u * sizeof(float),
+                  "smem_u.sk must hold 1-pass smem_v[2][256] (2048 B)");
+    __shared__ float shrink[2];
+    __shared__ float s_sum[2];
+
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int h_loc = tid >> 6;         // 0..1 (2 Q heads per CTA)
+    const int l64 = tid & 63;           // 0..63 (4 dims per thread)
+    const int half_id = l64 >> 5;       // 0..1 (0: d[0..127], 1: d[128..255])
+    const int sub = tid & 7;
+    const int i0 = tid >> 3;
+    const int head_base = kh * 8 + qg * 2;
+    const int n = int(ov_visible(pos, delta, room));
+
+    if (n <= 0) {
+        const float2 z2 = make_float2(0.0f, 0.0f);
+        reinterpret_cast<float2*>(out + size_t(head_base + 0) * 256u)[tid] = z2;
+        reinterpret_cast<float2*>(out + size_t(head_base + 1) * 256u)[tid] = z2;
+        return;
+    }
+
+    const float4 qv = reinterpret_cast<const float4*>(query)[size_t(head_base + h_loc) * 64u + size_t(l64)];
+    const float4 qr = make_float4(qv.x * scale, qv.y * scale, qv.z * scale, qv.w * scale);
+
+    float acc[2][2]{};
+    float top = -INFINITY;
+    float sum = 0.0f;
+
+    const int cold_end = n & ~63;
+    const auto* key = reinterpret_cast<const uint4*>(kc);
+    const auto* value = reinterpret_cast<const uint4*>(vc);
+    const auto* hot_k_u4 = reinterpret_cast<const uint4*>(hot_k);
+    const auto* hot_v_u4 = reinterpret_cast<const uint4*>(hot_v);
+
+    // Segment 1: Cold SAW4 [0, cold_end) — 2x8-row SubTile streaming preserves exact Tile=16 softmax.
+    for (int base = 0; base < cold_end; base += Tile) {
+        const int count = min(Tile, cold_end - base);
+        for (int sub_off = 0; sub_off < count; sub_off += SubTile) {
+            const int scnt = min(SubTile, count - sub_off);
+            if (i0 < scnt) {
+                const size_t row0 = size_t(base + sub_off + i0) * size_t(kv_heads) + size_t(kh);
+                smem_u.cold.sk[i0][sub] = key[row0 * 8u + size_t(sub)];
+            }
+            if (tid < scnt) {
+                const auto* ksp = ks + (size_t(base + sub_off + tid) * size_t(kv_heads) + size_t(kh)) * 2u;
+                smem_u.cold.sks[tid][0] = __half2float(__ushort_as_half(ksp[0]));
+                smem_u.cold.sks[tid][1] = __half2float(__ushort_as_half(ksp[1]));
+            }
+            __syncthreads();
+
+            const uint32_t* sk_u32 = reinterpret_cast<const uint32_t*>(smem_u.cold.sk);
+            const int w_idx = l64 >> 1;
+            const int nib_shift = (l64 & 1) * 16;
+            for (int i = 0; i < scnt; ++i) {
+                const uint32_t w = sk_u32[i * 32 + w_idx] >> nib_shift;
+                float d = fmaf(float(ov_s4_unpack_nib(w)), qr.x, 0.0f);
+                d = fmaf(float(ov_s4_unpack_nib(w >> 4)), qr.y, d);
+                d = fmaf(float(ov_s4_unpack_nib(w >> 8)), qr.z, d);
+                d = fmaf(float(ov_s4_unpack_nib(w >> 12)), qr.w, d);
+                d *= smem_u.cold.sks[i][half_id];
+#pragma unroll
+                for (int off = 16; off; off >>= 1) d += __shfl_xor(d, off, 32);
+                if (lane == 0) smem_u.cold.dots[sub_off + i][h_loc][half_id] = d;
+            }
+            __syncthreads();
+        }
+
+        if (half_id == 0) {
+            const float dot = lane < count
+                ? (smem_u.cold.dots[lane][h_loc][0] + smem_u.cold.dots[lane][h_loc][1])
+                : -INFINITY;
+            float peak = fmaxf(top, dot);
+#pragma unroll
+            for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+            const float factor = (peak == -INFINITY) ? 1.0f : expf(top - peak);
+            float z = (peak == -INFINITY) ? 0.0f : expf(dot - peak);
+            if (lane < count) smem_u.cold.weights[lane][h_loc] = z;
+#pragma unroll
+            for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
+            sum = fmaf(sum, factor, z);
+            top = peak;
+            if (lane == 0) shrink[h_loc] = factor;
+        }
+        __syncthreads();
+
+        acc[0][0] *= shrink[0];
+        acc[0][1] *= shrink[0];
+        acc[1][0] *= shrink[1];
+        acc[1][1] *= shrink[1];
+
+        for (int sub_off = 0; sub_off < count; sub_off += SubTile) {
+            const int scnt = min(SubTile, count - sub_off);
+            if (i0 < scnt) {
+                const size_t row0 = size_t(base + sub_off + i0) * size_t(kv_heads) + size_t(kh);
+                smem_u.cold.sk[i0][sub] = value[row0 * 8u + size_t(sub)];
+            }
+            if (tid < scnt) {
+                const auto* vsp = vs + (size_t(base + sub_off + tid) * size_t(kv_heads) + size_t(kh)) * 2u;
+                smem_u.cold.sks[tid][0] = __half2float(__ushort_as_half(vsp[0]));
+                smem_u.cold.sks[tid][1] = __half2float(__ushort_as_half(vsp[1]));
+            }
+            __syncthreads();
+
+            for (int j = 0; j < scnt; ++j) {
+                const unsigned word = reinterpret_cast<const uint32_t*>(smem_u.cold.sk[j])[tid >> 2];
+                const unsigned byte = word >> ((tid & 3) * 8);
+                const float norm = smem_u.cold.sks[j][tid >> 6];
+                const float lo = float(ov_s4_unpack_nib(byte)) * norm;
+                const float hi = float(ov_s4_unpack_nib(byte >> 4)) * norm;
+                const float w0 = smem_u.cold.weights[sub_off + j][0];
+                const float w1 = smem_u.cold.weights[sub_off + j][1];
+                acc[0][0] = fmaf(w0, lo, acc[0][0]);
+                acc[0][1] = fmaf(w0, hi, acc[0][1]);
+                acc[1][0] = fmaf(w1, lo, acc[1][0]);
+                acc[1][1] = fmaf(w1, hi, acc[1][1]);
+            }
+            __syncthreads();
+        }
+    }
+
+    // Segment 2: Hot H128-FP16 [cold_end, n) using 128-ring (& 127) and smem_u.hot.
+    for (int base = cold_end; base < n; base += HotTile) {
+        const int count = min(HotTile, n - base);
+        if (wave < count) {
+            const size_t row0 = size_t((base + wave) & 127) * size_t(kv_heads) + size_t(kh);
+            smem_u.hot.sh[wave * 32 + lane] = hot_k_u4[row0 * 32u + size_t(lane)];
+        }
+        __syncthreads();
+
+        for (int i = 0; i < count; ++i) {
+            const uint2 kp = reinterpret_cast<const uint2*>(smem_u.hot.sh + i * 32)[l64];
+            float d = fmaf(__half2float(__ushort_as_half(kp.x & 0xffffu)), qr.x, 0.0f);
+            d = fmaf(__half2float(__ushort_as_half(kp.x >> 16)), qr.y, d);
+            d = fmaf(__half2float(__ushort_as_half(kp.y & 0xffffu)), qr.z, d);
+            d = fmaf(__half2float(__ushort_as_half(kp.y >> 16)), qr.w, d);
+#pragma unroll
+            for (int off = 16; off; off >>= 1) d += __shfl_xor(d, off, 32);
+            if (lane == 0) smem_u.hot.dots[i][h_loc][half_id] = d;
+        }
+        __syncthreads();
+
+        if (wave < count) {
+            const size_t row0 = size_t((base + wave) & 127) * size_t(kv_heads) + size_t(kh);
+            smem_u.hot.sh[wave * 32 + lane] = hot_v_u4[row0 * 32u + size_t(lane)];
+        }
+        if (half_id == 0) {
+            const float dot = lane < count
+                ? (smem_u.hot.dots[lane][h_loc][0] + smem_u.hot.dots[lane][h_loc][1])
+                : -INFINITY;
+            float peak = fmaxf(top, dot);
+#pragma unroll
+            for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+            const float factor = (peak == -INFINITY) ? 1.0f : expf(top - peak);
+            float z = (peak == -INFINITY) ? 0.0f : expf(dot - peak);
+            if (lane < count) smem_u.hot.weights[lane][h_loc] = z;
+#pragma unroll
+            for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
+            sum = fmaf(sum, factor, z);
+            top = peak;
+            if (lane == 0) shrink[h_loc] = factor;
+        }
+        __syncthreads();
+
+        acc[0][0] *= shrink[0];
+        acc[0][1] *= shrink[0];
+        acc[1][0] *= shrink[1];
+        acc[1][1] *= shrink[1];
+
+        const uint32_t* sh_u32 = reinterpret_cast<const uint32_t*>(smem_u.hot.sh);
+        for (int j = 0; j < count; ++j) {
+            const uint32_t vp = sh_u32[j * 128 + tid];
+            const float lo = __half2float(__ushort_as_half(vp & 0xffffu));
+            const float hi = __half2float(__ushort_as_half(vp >> 16));
+            const float w0 = smem_u.hot.weights[j][0];
+            const float w1 = smem_u.hot.weights[j][1];
+            acc[0][0] = fmaf(w0, lo, acc[0][0]);
+            acc[0][1] = fmaf(w0, hi, acc[0][1]);
+            acc[1][0] = fmaf(w1, lo, acc[1][0]);
+            acc[1][1] = fmaf(w1, hi, acc[1][1]);
+        }
+        __syncthreads();
+    }
+
+    // 1-Pass Direct WHT128 Epilogue: both heads fit in smem_u.sk (2,048 B -> smem_v[2][256]).
+    if (half_id == 0 && lane == 0) {
+        s_sum[h_loc] = sum;
+    }
+    float (*smem_v)[256] = reinterpret_cast<float (*)[256]>(smem_u.sk);
+    reinterpret_cast<float2*>(smem_v[0])[tid] = make_float2(acc[0][0], acc[0][1]);
+    reinterpret_cast<float2*>(smem_v[1])[tid] = make_float2(acc[1][0], acc[1][1]);
+    __syncthreads();
+
+    const int hid = tid >> 6;
+    const int group = (tid >> 5) & 1;
+    const float total = s_sum[hid];
+    const float denom = (total > 0.0f) ? (kUnit / total) : 0.0f;
+    float x[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        x[j] = smem_v[hid][group * 128 + j * 32 + lane];
+    }
+    ov_saw_wht128_store(x, denom, out, head_base + hid, group, lane);
+}
+
+__global__ void __launch_bounds__(128, 6) ov_saw_skinny_hot_qg4(
+    const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
+    const uint16_t* vs, const uint16_t* hot_k, const uint16_t* hot_v,
+    int kv_heads, int64_t pos, const long long* at,
+    int room, int delta, float scale, float* out) {
+    const int kh = int(blockIdx.x) >> 2;
+    const int qg = int(blockIdx.x) & 3;
+    ov_saw_regq_hottail_qg4_scan(
+        query, kc, ks, vc, vs, hot_k, hot_v, kv_heads,
+        at ? *at : pos, room, delta, scale, kh, qg, out);
+}
+
+__global__ void __launch_bounds__(128, 6) ov_saw_skinny_window_hot_qg4(
+    const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
+    const uint16_t* vs, const uint16_t* hot_k, const uint16_t* hot_v,
+    int heads, int kv_heads, int64_t pos, const long long* at,
+    int room, int first, int tokens, bool whole, float scale, float* out) {
+    const int t = int(blockIdx.z);
+    if (t >= tokens) return;
+    const int kh = int(blockIdx.x) >> 2;
+    const int qg = int(blockIdx.x) & 3;
+    const size_t q_off = size_t(first + t) * size_t(heads) * 256u;
+    const size_t o_off = size_t(first + t) * size_t(heads) * 256u;
+    const int delta = whole ? (first + tokens) : (first + t + 1);
+    ov_saw_regq_hottail_qg4_scan(
+        query + q_off, kc, ks, vc, vs, hot_k, hot_v, kv_heads,
+        at ? *at : pos, room, delta, scale, kh, qg, out + o_off);
 }
 
 __global__ void __launch_bounds__(128, 5) ov_saw_selected_hot(
@@ -2378,8 +3038,14 @@ template<int Parts, int Workers = Parts>
 __device__ __forceinline__ void ov_saw_skinny_merge_row(
     const float* rec, float* out, int stride, int splits, int head) {
     constexpr int Local = Parts / Workers;
-    __shared__ float factors[kSkinnySplits];
-    __shared__ float denom, partial[(Workers - 1) * Local * 256 + 1];
+    // Wave M8-B1: factors[] is strictly dead once the split-accumulation loop finishes;
+    // aliasing factors[] and partial[] in a shared union + convergent WAR barrier keeps
+    // Parts=4, Workers=2 static SMEM at 2,056 B (mp_21 ELF ~2,592 B <= 3,072 B cliff, 0-ULP!).
+    __shared__ union {
+        float factors[kSkinnySplits];
+        float partial[(Workers - 1) * Local * 256 + 1];
+    } smem_m;
+    __shared__ float denom;
     const int tid = threadIdx.x, lane = tid & 31, group = (tid >> 5) & 1, part = tid >> 6;
     const float* base = rec + size_t(head) * stride;
     if (tid < 32) {
@@ -2390,7 +3056,7 @@ __device__ __forceinline__ void ov_saw_skinny_merge_row(
         for (int s = lane; s < splits; s += 32) {
             const float* r = base + s * kRecord;
             const float f = r[1] > 0.f ? expf(r[0] - m) : 0.f;
-            factors[s] = f;
+            smem_m.factors[s] = f;
             total = fmaf(f, r[1], total);
         }
         for (int off = 16; off; off >>= 1) total += __shfl_xor(total, off, 32);
@@ -2402,7 +3068,7 @@ __device__ __forceinline__ void ov_saw_skinny_merge_row(
     if constexpr (Local == 1) {
 #pragma unroll 4
         for (int s = part; s < splits; s += Parts) {
-            const float f = factors[s];
+            const float f = smem_m.factors[s];
             if (f == 0.f) continue;
             const float* src = base + s * kRecord + 2 + group * 128 + lane;
 #pragma unroll
@@ -2413,7 +3079,7 @@ __device__ __forceinline__ void ov_saw_skinny_merge_row(
         for (int s = part * Local; s < splits; s += Parts) {
 #pragma unroll
             for (int k = 0; k < Local; ++k) if (s + k < splits) {
-                const float f = factors[s + k];
+                const float f = smem_m.factors[s + k];
                 if (f == 0.f) continue;
                 const float* src = base + (s + k) * kRecord + 2 + group * 128 + lane;
 #pragma unroll
@@ -2423,12 +3089,15 @@ __device__ __forceinline__ void ov_saw_skinny_merge_row(
     }
     auto& acc = sums[0];
     if constexpr (Parts > 1) {
+        // Convergent WAR guard: ensure all workers finish reading smem_m.factors before
+        // any worker writes smem_m.partial (strictly outside `if (part)` -> zero divergence!).
+        if constexpr (Workers > 1) __syncthreads();
         if (part)
 #pragma unroll
             for (int k = 0; k < Local; ++k)
 #pragma unroll
                 for (int j = 0; j < 4; ++j)
-                    partial[((part - 1) * Local + k) * 256 + group * 128 + j * 32 + lane] = sums[k][j];
+                    smem_m.partial[((part - 1) * Local + k) * 256 + group * 128 + j * 32 + lane] = sums[k][j];
         if constexpr (Workers > 1) __syncthreads();
         if (part) return;
 #pragma unroll
@@ -2439,7 +3108,7 @@ __device__ __forceinline__ void ov_saw_skinny_merge_row(
         for (int k = 0; k < Parts - Local; ++k)
 #pragma unroll
             for (int j = 0; j < 4; ++j)
-                acc[j] += partial[k * 256 + group * 128 + j * 32 + lane];
+                acc[j] += smem_m.partial[k * 256 + group * 128 + j * 32 + lane];
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[j] = ov_signed(acc[j], ov_sign2, j * 32 + lane);
@@ -2558,9 +3227,10 @@ __global__ void ov_saw_skinny_merge_seqs(Rows seqs, int heads) {
         : row.score_tail + size_t(r * row.tail_heads + h - main_heads) * stride;
     float* out = row.out + size_t(r * heads + h) * 256;
 #if defined(__MUSA_BUILD__)
-    // MTT S80 has 128-lane native warps; engage 4-part/2-worker (128-thread) merge at >= 8 splits.
-    if (split_count >= 8) ov_saw_skinny_merge_row<4, Workers>(records, out, stride, split_count, 0);
-    else ov_saw_skinny_merge_row<1>(records, out, stride, split_count, 0);
+    // Wave M8-B1: Instantiate ONLY ov_saw_skinny_merge_row<4, Workers> (handles any split_count >= 1
+    // bit-identically with 0-ULP!) so mcc does not sum function-scope __shared__ SMEM of two
+    // distinct template instantiations (<4,2> + <1> = 3,084 B -> 3,612 B > 3 KiB cliff -> now ~2,592 B!).
+    ov_saw_skinny_merge_row<4, Workers>(records, out, stride, split_count, 0);
 #else
     if (split_count >= 32) ov_saw_skinny_merge_row<4, Workers>(records, out, stride, split_count, 0);
     else ov_saw_skinny_merge_row<1>(records, out, stride, split_count, 0);
@@ -3487,6 +4157,117 @@ static inline bool ov_musa_qsa_qr_smem_enabled() {
     return enabled;
 }
 
+// Wave M5-A3b + Wave M10-M1: Configurable split step for QSA skinny window/single-token attention.
+// When HERD_MUSA_QSA_SPLIT_STEP is explicitly set, returns clamped value in [64, 4096] (strict fixed step);
+// when unset/invalid/non-positive, returns 0 sentinel to engage CF-04 32-MP adaptive splitting below.
+static inline int ov_musa_qsa_split_step() {
+    static const int step = []() -> int {
+        const char* v = std::getenv("HERD_MUSA_QSA_SPLIT_STEP");
+        if (!v || !*v) return 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0' || parsed <= 0) return 0;
+        if (parsed < 64) return 64;
+        if (parsed > 4096) return 4096;
+        return int(parsed);
+    }();
+    return step;
+}
+
+// Wave M10-N1 + Wave M10-Q2 (CF-04 32-MP saturation + MTP==NoDraft bit-exactness):
+// Adaptive split count when env_step == 0:
+//   - bound <= 64: 1-split 0-merge direct path;
+//   - bound <= 1024: step 64 (2..16 splits, covering doc_288..doc_1024);
+//   - bound <= 2048: 16 splits (= kMusaQsaFuseMaxSplits -> 32 CTA / 1.0 wave at tokens=1,
+//     64 CTA / 2.0 waves 0-tail at tokens=2, 128 CTA / 4.0 waves at tokens=4, 0 extra merge);
+//   - bound > 2048: step 128 (>= 17 splits, monotone continuous across 2048).
+// Independent of tokens/kv_heads so MTP (tokens>=2) and NoDraft (tokens=1) select identical
+// split partitions (strict 0-ULP merge parity).
+static inline int ov_musa_qsa_calc_splits(int bound, int tokens, int kv_heads,
+                                          int env_step, int max_splits) {
+    (void)tokens;
+    (void)kv_heads;
+    if (max_splits <= 1) return 1;
+    if (env_step > 0) {
+        return std::max(1, std::min(max_splits, (bound - 1) / env_step + 1));
+    }
+    if (bound <= 64) return 1;
+    if (bound <= 1024) {
+        return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));
+    }
+    if (bound <= 2048) {
+        return std::min(max_splits, kMusaQsaFuseMaxSplits);
+    }
+    return std::max(1, std::min(max_splits, (bound - 1) / 128 + 1));
+}
+
+// Wave M10-L + Wave M10-M1: QGroups=4 (2 Q-Heads/CTA) 0-atomic 0-merge direct WHT128 attention control.
+// Hardware verdict on MTT S80 (L2=0): splitting 8 Q-heads across 4 CTAs amplifies cold KV DRAM reads 4x
+// (-20% to -46% on bound 288..1280 vs 1x-KV skinny_splits). Default OFF (1); opt-in via =4 for A/B only.
+static inline int ov_musa_qsa_direct_qgroups() {
+    static const int qg = []() -> int {
+        const char* v = std::getenv("HERD_MUSA_QSA_DIRECT_QGROUPS");
+        if (!v || !*v) return 1;
+        if (v[0] == '0' && v[1] == '\0') return 0;
+        if (v[0] == '1' && v[1] == '\0') return 1;
+        if (v[0] == '4' && v[1] == '\0') return 4;
+        return 1;
+    }();
+    return qg;
+}
+
+static inline int ov_musa_qsa_direct_max_keys() {
+    static const int max_k = []() -> int {
+        const char* v = std::getenv("HERD_MUSA_QSA_DIRECT_MAX_KEYS");
+        if (!v || !*v) return 2048;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0' || parsed <= 0) return 2048;
+        if (parsed < 64) return 64;
+        if (parsed > 4096) return 4096;
+        return int(parsed);
+    }();
+    return max_k;
+}
+
+// Wave M10-T2 / M10-V3: 2-Token Shared-KV 256T merged scan (opt-in; 111 VGPR 1-Cluster slightly trails 128T on b2_288/b2_1280).
+// HERD_MUSA_QSA_SHARED_KV2:
+//   unset / "" / "0" (default): disabled (128T per-token window scan, faster on S80 b2_288/b2_1280)
+//   "1": auto opt-in — enable iff kv_heads * skinny_splits * (tokens >> 1) >= 32 (CF-04 full wave)
+//   "2": force opt-in for any even tokens >= 2 and skinny_splits >= 2 (A/B probe on short ctx)
+static inline int ov_musa_qsa_shared_kv2_mode() {
+    static const int mode = []() -> int {
+        const char* v = std::getenv("HERD_MUSA_QSA_SHARED_KV2");
+        if (!v || !*v) return 0;
+        if (v[0] == '0' && v[1] == '\0') return 0;
+        if (v[0] == '1' && v[1] == '\0') return 1;
+        if (v[0] == '2' && v[1] == '\0') return 2;
+        return 0;
+    }();
+    return mode;
+}
+
+static inline bool ov_try_launch_saw4_window2_hot(
+    const float* query, const uint8_t* kc_u8, const uint16_t* k_scales,
+    const uint8_t* v_blocks, const uint16_t* v_scales,
+    const uint16_t* hot_k, const uint16_t* hot_v, float* score,
+    int heads, int kv_heads, int64_t pos, const long long* at,
+    int room, int tokens, bool whole, float scale,
+    int skinny_splits, int rec_stride, bool qr_smem, hipStream_t s) {
+    const int mode = ov_musa_qsa_shared_kv2_mode();
+    if (mode <= 0 || qr_smem || tokens < 2 || (tokens & 1) != 0 || skinny_splits < 2) {
+        return false;
+    }
+    const int pairs = tokens >> 1;
+    if (mode != 2 && (kv_heads * skinny_splits * pairs) < 32) {
+        return false;
+    }
+    ov_saw_skinny_window2_hot<<<dim3(kv_heads, skinny_splits, pairs), 256, 0, s>>>(
+        query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
+        heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride);
+    return true;
+}
+
 static void ov_launch_saw4_hot_tail_musa(
     const float* query, const int8_t* k_codes, const uint16_t* k_scales,
     const uint8_t* v_blocks, const uint16_t* v_scales,
@@ -3511,84 +4292,128 @@ static void ov_launch_saw4_hot_tail_musa(
     const auto* kc_u8 = reinterpret_cast<const uint8_t*>(k_codes);
     const int room = at ? max_keys : (max_keys > 0 ? max_keys : int(pos + tokens));
     const int bound = std::max(1, at ? room : int(pos + tokens));
+    const int split_step = ov_musa_qsa_split_step();
     const bool fuse_on = ov_musa_qsa_fuse_merge_enabled();
     const bool qr_smem = ov_musa_qsa_qr_smem_enabled();
+    const bool direct_qg4 = (ov_musa_qsa_direct_qgroups() == 4) && (bound <= ov_musa_qsa_direct_max_keys());
     if (tokens >= 2 && tokens <= 8) {
-        const int skinny_splits = std::min({kSkinnySplits, (bound - 1) / 64 + 1,
-                                            score_stride / (tokens * kRecord)});
+        if (direct_qg4) {
+            ov_saw_skinny_window_hot_qg4<<<dim3(kv_heads * 4, 1, tokens), 128, 0, s>>>(
+                query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v,
+                heads, kv_heads, pos, at, room, 0, tokens, whole, scale, output);
+            ov_check("attend_saw4_hot_tail_musa");
+            return;
+        }
+        const int max_win_splits = std::min(kSkinnySplits, score_stride / (tokens * kRecord));
+        const int skinny_splits = (max_win_splits >= 1)
+            ? ov_musa_qsa_calc_splits(bound, tokens, kv_heads, split_step, max_win_splits)
+            : 0;
         if (skinny_splits >= 1) {
             const int rec_stride = skinny_splits * kRecord;
-            uint32_t* done_cnt = (fuse_on && skinny_splits >= 2 && skinny_splits <= kMusaQsaFuseMaxSplits)
-                                     ? ov_musa_qsa_done_cnt(kv_heads * tokens, s)
-                                     : nullptr;
-            const bool fused = (skinny_splits == 1) ||
-                               (fuse_on && skinny_splits <= kMusaQsaFuseMaxSplits && done_cnt != nullptr);
-            if (fused) {
+            if (skinny_splits == 1) {
                 if (qr_smem)
-                    ov_saw_skinny_window_hot<true, true><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
+                    ov_saw_skinny_window_hot<QsaFuseMode::kDirectSplit1, true><<<dim3(kv_heads, 1, tokens), 128, 0, s>>>(
                         query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
-                        heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride,
-                        output, done_cnt);
+                        heads, kv_heads, pos, at, room, 0, tokens, whole, scale, 1, rec_stride,
+                        output, nullptr);
                 else
-                    ov_saw_skinny_window_hot<true, false><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
+                    ov_saw_skinny_window_hot<QsaFuseMode::kDirectSplit1, false><<<dim3(kv_heads, 1, tokens), 128, 0, s>>>(
                         query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
-                        heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride,
-                        output, done_cnt);
+                        heads, kv_heads, pos, at, room, 0, tokens, whole, scale, 1, rec_stride,
+                        output, nullptr);
             } else {
-                if (qr_smem)
-                    ov_saw_skinny_window_hot<false, true><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
-                        query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
-                        heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride);
-                else
-                    ov_saw_skinny_window_hot<false, false><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
-                        query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
-                        heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride);
-                if (skinny_splits >= 8)
-                    ov_saw_skinny_merge_window<4, 2><<<dim3(heads, tokens), 128, 0, s>>>(
-                        score, output, heads, 0, rec_stride, skinny_splits);
-                else
-                    ov_saw_skinny_merge_window<1><<<dim3(heads, tokens), 64, 0, s>>>(
-                        score, output, heads, 0, rec_stride, skinny_splits);
+                uint32_t* done_cnt = (fuse_on && skinny_splits <= kMusaQsaFuseMaxSplits)
+                                         ? ov_musa_qsa_done_cnt(kv_heads * tokens, s)
+                                         : nullptr;
+                if (fuse_on && skinny_splits <= kMusaQsaFuseMaxSplits && done_cnt != nullptr) {
+                    if (qr_smem)
+                        ov_saw_skinny_window_hot<QsaFuseMode::kFusedMulti, true><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
+                            query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
+                            heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride,
+                            output, done_cnt);
+                    else
+                        ov_saw_skinny_window_hot<QsaFuseMode::kFusedMulti, false><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
+                            query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
+                            heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride,
+                            output, done_cnt);
+                } else {
+                    if (!ov_try_launch_saw4_window2_hot(
+                            query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
+                            heads, kv_heads, pos, at, room, tokens, whole, scale,
+                            skinny_splits, rec_stride, qr_smem, s)) {
+                        if (qr_smem)
+                            ov_saw_skinny_window_hot<QsaFuseMode::kSplit, true><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
+                                query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
+                                heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride);
+                        else
+                            ov_saw_skinny_window_hot<QsaFuseMode::kSplit, false><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
+                                query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
+                                heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride);
+                    }
+                    if (skinny_splits >= 8)
+                        ov_saw_skinny_merge_window<4, 2><<<dim3(heads, tokens), 128, 0, s>>>(
+                            score, output, heads, 0, rec_stride, skinny_splits);
+                    else
+                        ov_saw_skinny_merge_window<1><<<dim3(heads, tokens), 64, 0, s>>>(
+                            score, output, heads, 0, rec_stride, skinny_splits);
+                }
             }
             ov_check("attend_saw4_hot_tail_musa");
             return;
         }
     }
     for (int t = 0; t < tokens; ++t) {
-        const int skinny_splits = std::max(1, std::min({kSkinnySplits, (bound - 1) / 64 + 1,
-                                                        score_stride / kRecord}));
-        const int rec_stride = skinny_splits * kRecord;
         const size_t offset = size_t(t) * size_t(heads) * 256u;
         const int delta = whole ? tokens : (t + 1);
-        uint32_t* done_cnt = (fuse_on && skinny_splits >= 2 && skinny_splits <= kMusaQsaFuseMaxSplits)
-                                 ? ov_musa_qsa_done_cnt(kv_heads, s)
-                                 : nullptr;
-        const bool fused = (skinny_splits == 1) ||
-                           (fuse_on && skinny_splits <= kMusaQsaFuseMaxSplits && done_cnt != nullptr);
-        if (fused) {
+        if (direct_qg4) {
+            ov_saw_skinny_hot_qg4<<<dim3(kv_heads * 4, 1), 128, 0, s>>>(
+                query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v,
+                kv_heads, pos, at, room, delta, scale, output + offset);
+            continue;
+        }
+        const int max_s_splits = std::max(1, std::min(kSkinnySplits, score_stride / kRecord));
+        const int skinny_splits = ov_musa_qsa_calc_splits(bound, 1, kv_heads, split_step, max_s_splits);
+        const int rec_stride = skinny_splits * kRecord;
+        if (skinny_splits == 1) {
             if (qr_smem)
-                ov_saw_skinny_hot<true, true><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
+                ov_saw_skinny_hot<QsaFuseMode::kDirectSplit1, true><<<dim3(kv_heads, 1), 128, 0, s>>>(
                     query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
-                    kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride,
-                    output + offset, done_cnt);
+                    kv_heads, pos, at, room, delta, scale, 1, rec_stride,
+                    output + offset, nullptr);
             else
-                ov_saw_skinny_hot<true, false><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
+                ov_saw_skinny_hot<QsaFuseMode::kDirectSplit1, false><<<dim3(kv_heads, 1), 128, 0, s>>>(
                     query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
-                    kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride,
-                    output + offset, done_cnt);
+                    kv_heads, pos, at, room, delta, scale, 1, rec_stride,
+                    output + offset, nullptr);
         } else {
-            if (qr_smem)
-                ov_saw_skinny_hot<false, true><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
-                    query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
-                    kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride);
-            else
-                ov_saw_skinny_hot<false, false><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
-                    query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
-                    kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride);
-            if (skinny_splits >= 8)
-                ov_saw_skinny_merge<4, 2><<<heads, 128, 0, s>>>(score, output + offset, rec_stride, skinny_splits);
-            else
-                ov_saw_skinny_merge<1><<<heads, 64, 0, s>>>(score, output + offset, rec_stride, skinny_splits);
+            uint32_t* done_cnt = (fuse_on && skinny_splits <= kMusaQsaFuseMaxSplits)
+                                     ? ov_musa_qsa_done_cnt(kv_heads, s)
+                                     : nullptr;
+            if (fuse_on && skinny_splits <= kMusaQsaFuseMaxSplits && done_cnt != nullptr) {
+                if (qr_smem)
+                    ov_saw_skinny_hot<QsaFuseMode::kFusedMulti, true><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
+                        query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
+                        kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride,
+                        output + offset, done_cnt);
+                else
+                    ov_saw_skinny_hot<QsaFuseMode::kFusedMulti, false><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
+                        query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
+                        kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride,
+                        output + offset, done_cnt);
+            } else {
+                if (qr_smem)
+                    ov_saw_skinny_hot<QsaFuseMode::kSplit, true><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
+                        query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
+                        kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride);
+                else
+                    ov_saw_skinny_hot<QsaFuseMode::kSplit, false><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
+                        query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
+                        kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride);
+                if (skinny_splits >= 8)
+                    ov_saw_skinny_merge<4, 2><<<heads, 128, 0, s>>>(score, output + offset, rec_stride, skinny_splits);
+                else
+                    ov_saw_skinny_merge<1><<<heads, 64, 0, s>>>(score, output + offset, rec_stride, skinny_splits);
+            }
         }
     }
     ov_check("attend_saw4_hot_tail_musa");
