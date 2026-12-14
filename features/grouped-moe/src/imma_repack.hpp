@@ -120,8 +120,10 @@ struct ImmaGrMatDesc {
 };
 
 // Quantize FP32 (or Q8_1) activations into compact linear per-row U8 layout (1 CTA/row, 0 local mem).
+// Optional w_smooth (FP16 per-input-channel SmoothQuant table) scales values strictly before quantization.
 bool imma_quant_compact_u8(const float* x, const void* xq, int n_in, int rows,
-                           void* scratch, size_t scratch_bytes, void* stream, ImmaCompactX* out);
+                           void* scratch, size_t scratch_bytes, void* stream, ImmaCompactX* out,
+                           const uint16_t* w_smooth = nullptr);
 
 // Decode (rows 1..32) consuming an already-quantized ImmaCompactX (zero redundant quant!).
 bool imma_u8_decode_prequant(const ImmaU8Meta& w, const ImmaCompactX& cx, float* y,
@@ -231,6 +233,9 @@ bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int cou
 bool imma_mixed_u4u8_decode_r1(const ImmaGrMatDesc* mats, float* const* ys, int count,
                                const float* x, void* stream);
 
+bool imma_mixed_u4u8_decode_prequant(const ImmaGrMatDesc* mats, float* const* ys, int count,
+                                     const ImmaCompactX& cx, void* stream);
+
 // Wave M1 (O-07 / P0-1): Zero-barrier, zero-atomic, 0-LMEM 1-launch GDN wqkv_gate(U4) + beta_alpha(U8)
 // fused with inline conv4 + SiLU + past/snap_past + alpha/beta epilogue (rows == 1, n_in == 2048).
 // Eliminates standalone 64-CTA conv_l2_gates kernel (30 Graph nodes & 30 CDM CsFences / token!).
@@ -292,6 +297,37 @@ bool imma_mixed2_gdn_conv_gates_seqs4(const ImmaGrMatDesc& wqkv, const ImmaGrMat
                                       float* alpha_out, float* beta_out,
                                       int k_heads, int v_heads,
                                       void* stream);
+
+// Wave CDM-9C2: Prequantized multi-seq (rows in 2..8, n_seq in 1..4) 193-CTA fused GDN U4 wqkv_gate
+// + U8 beta_alpha + 0-ULP non-fmaf causal conv4 + SiLU + past/snap + alpha/beta epilogue.
+// Reuses ImmaCompactX and union-aliased SMEM (sx[512] <-> sv[R][64] == 2,048 B raw) to cut VGPR <= 64.
+bool imma_mixed2_u4u8_prequant_gdn_conv_seqs4(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
+                                              const ImmaCompactX& cx, float* qkv_gate_out,
+                                              const float* conv_w,
+                                              const ImmaGdnSeqConv4& sc,
+                                              float* qkv_out,
+                                              const float* dt, const float* a,
+                                              float* alpha_out, float* beta_out,
+                                              int k_heads, int v_heads,
+                                              void* stream);
+
+// Wave CDM-9E (E1): Prequantized 2-row single-seq 193-CTA fused GDN U4 wqkv_gate + U8 beta_alpha
+// + 0-ULP fmaf causal conv4 + SiLU + arbitrary snap mask + alpha/beta epilogue (<= 48 VGPR, 4-CTA/MP).
+bool imma_mixed2_u4u8_prequant_gdn_conv_r2(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
+                                           const ImmaCompactX& cx, float* qkv_gate_out,
+                                           const float* conv_w, float* past, float* qkv_out,
+                                           const float* dt, const float* a,
+                                           float* alpha_out, float* beta_out,
+                                           int k_heads, int v_heads,
+                                           float* snap_past, size_t snap_stride, unsigned snaps,
+                                           void* stream);
+
+// Pre-warmed per-device 32 KiB scratch quantizer for GDN prequant fusion (capture-safe, 0 graph alloc).
+bool imma_quant_compact_u8_gdn_scratch(const float* x, int n_in, int rows,
+                                       void* stream, ImmaCompactX* out_cx) noexcept;
+
+// Mystery 2 teardown: release per-device persistent repack scratch buffers cleanly.
+void imma_release_repack_scratch(int dev) noexcept;
 
 // Wave M6-C: 1-launch zero-barrier QSA mixed3/4 projection + q4_prep_5in1 fusion (rows in {1, 2}).
 // 87/86-CTA U8-first topology (2 K + 4 V-half + 1 optional IDX + 16 Q + 64 Gate), Pass-Outer 2-Pass,
@@ -367,12 +403,30 @@ bool imma_u8_shared_gate_up_swiglu(const ImmaU8Meta& w_gate, const ImmaU8Meta& w
 bool imma_u8_shared_down_inline_q512(const ImmaU8Meta& w_down, const float* h_buf, float* y,
                                      int rows, void* stream, float out_scale = 1.0f);
 
-// Wave M10-S2C: Fused 0-ULP MTP eh_concat + CompactX(4096) quantization (eliminates gr_xn_ write+read & fast_quant).
+// Wave M10-S2C + Wave CDM-9B (B2): Fused 0-ULP MTP eh_concat + CompactX(4096) quantization
+// (eliminates gr_xn_ write+read & fast_quant for both contiguous h and DRBT device pointer table d_h_ptrs).
 bool imma_u8_eh_concat_compact_4096(const float* e, const float* h,
                                     const float* w_enorm, const float* w_hnorm,
                                     int n_embd, int hc, int rows, float eps,
                                     void* x_scratch, size_t x_scratch_bytes,
                                     void* stream, ImmaCompactX* out_cx);
+
+bool imma_u8_eh_concat_compact_4096_dptrs(const float* e, const float* const* d_h_ptrs,
+                                          const float* w_enorm, const float* w_hnorm,
+                                          int n_embd, int hc, int rows, float eps,
+                                          void* x_scratch, size_t x_scratch_bytes,
+                                          void* stream, ImmaCompactX* out_cx);
+
+// Wave CDM-9E (E3): By-value 4-pointer table variant for DRWB (zero device staging, 0 gr_xn_ traffic).
+struct ImmaEhHPtrs4 {
+    const float* p[4];
+};
+
+bool imma_u8_eh_concat_compact_4096_ptrs(const float* e, ImmaEhHPtrs4 h_ptrs,
+                                         const float* w_enorm, const float* w_hnorm,
+                                         int n_embd, int hc, int rows, float eps,
+                                         void* x_scratch, size_t x_scratch_bytes,
+                                         void* stream, ImmaCompactX* out_cx);
 
 // Decode multi-matrix fused projection (2..8 repacked matrices sharing the same input x / xq in ONE launch).
 bool imma_u8_decode_mixed(const ImmaU8Meta* const* ws, float* const* ys, int count,

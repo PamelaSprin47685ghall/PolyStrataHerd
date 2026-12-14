@@ -97,9 +97,13 @@ def test_attention_overhaul_musa_regq_and_merge() -> None:
     regq_body = extract_function_body(musa, "ov_saw_regq_scan(")
     regq_code = re.sub(r"//.*", "", regq_body)
     require("ov_saw_dot8" not in regq_code, "ov_saw_regq_scan must NEVER call scalar ov_saw_dot8")
-    require("float4 qr[4]" in regq_code, "ov_saw_regq_scan must pin 16 FP32 Q dims in thread registers qr[4]")
-    require("sk[Tile][8]" in regq_code or "sk[32][8]" in regq_code,
-            "ov_saw_regq_scan must use single shared uint4 sk[32][8] buffer reused for K and V")
+    require(
+        ("float4 qr[4]" in regq_code)
+        or ("q4_scaled" in regq_code and "OvSawQ16" in regq_code and "ov_saw_quant_q128_u16_pair" in regq_code),
+        "ov_saw_regq_scan must pin Q in thread registers (float4 qr[4] or on-demand q4_scaled + OvSawQ16 dp4a pair)",
+    )
+    require("sk[Tile][8]" in regq_code or "sk[32][8]" in regq_code or "sk[SubTile][8]" in regq_code,
+            "ov_saw_regq_scan must use single shared uint4 sk[Tile|SubTile|32][8] buffer reused for K and V")
     require("values[" not in regq_code and "q[8]" not in regq_code,
             "ov_saw_regq_scan must NOT allocate separate values[32][8] or q[8][8][8] SMEM (keep SMEM <= 6 KiB)")
     require("Selected" in regq_code and "-INFINITY" in regq_code,
@@ -116,8 +120,8 @@ def test_attention_overhaul_musa_regq_and_merge() -> None:
         require("ov_saw_skinny_scan<" not in body, f"MUSA {fn} must NOT fall into scalar ov_saw_dot8 skinny_scan")
 
     merge_seqs = re.sub(r"//.*", "", extract_function_body(musa, "ov_saw_skinny_merge_seqs("))
-    require("split_count >= 8" in merge_seqs,
-            "MUSA ov_saw_skinny_merge_seqs must engage 4-part/2-worker merge at split_count >= 8")
+    require("split_count >= 8" in merge_seqs or "ov_saw_skinny_merge_row<4, Workers>" in merge_seqs,
+            "MUSA ov_saw_skinny_merge_seqs must engage 4-part/2-worker merge (at split_count >= 8 or unconditionally)")
     launch_seqs = re.sub(r"//.*", "", extract_function_body(musa, "ov_launch_saw_seqs("))
     require("ov_saw_skinny_merge_seqs<Rows, 2><<<merge, 128" in launch_seqs,
             "MUSA ov_launch_saw_seqs must launch merge with 128 threads (Workers=2, zero wasted lanes)")

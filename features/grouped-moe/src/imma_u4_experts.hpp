@@ -124,6 +124,10 @@ struct ImmaU4DenseMeta {
     int n_out_padded = 0; // >= n_out, multiple of 64 (0 means == n_out)
     bool is_u3 = false;   // Wave I: true iff matrix uses U3_g256 dense layout
     size_t smooth_off = 0; // Wave K (Black Magic 5B): non-zero iff FP16 SmoothQuant table sits at base+smooth_off
+    int asym_group = 0;         // Wave CDM-12: 64 or 128 iff asymmetric grouped U4 + S8 tail layout
+    int u8_tail_rows = 0;       // Wave CDM-12: trailing S8 rows (e.g. 4 inject rows for n_out=260)
+    size_t tail_off = 0;        // Wave CDM-12: byte offset of packed S8 tail weights
+    size_t tail_scales_off = 0; // Wave CDM-12: byte offset of FP32 per-row tail scales
 };
 
 #if defined(__MUSA_BUILD__)
@@ -171,7 +175,9 @@ bool imma_u4_dense_decode_mulsig(const ImmaU4DenseMeta& w, const float* att, con
                                  float* y, int rows, void* stream, float out_scale = 1.0f,
                                  void* x_scratch = nullptr, size_t x_scratch_bytes = 0);
 bool imma_u4_dense_decode_gdn_scale(const ImmaU4DenseMeta& w, const float* x_scaled, const float* ss,
-                                    float* y, int rows, float eps, void* stream, float out_scale = 1.0f);
+                                    float* y, int rows, float eps, void* stream, float out_scale = 1.0f,
+                                    const float* o_norm = nullptr, const float* z_base = nullptr,
+                                    size_t z_row_stride = 0, bool output_sigmoid = false);
 bool imma_u4_dense_prefill(const ImmaU4DenseMeta& w, const float* x, float* y, int rows,
                            void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f);
 
@@ -241,23 +247,16 @@ struct ImmaU4InlineRoute {
     float* d_wts = nullptr;
 };
 
-// Wave M2 (O-05 / P0-2 Option B): Optional 9-CTA local Last-Arriver MoE combine + 4-stream HC residual
-// write fused directly into MoE_DOWN fw256_r128 (rows == 1, n_embd == 2048, hc == 4, n_used == 8).
-// Eliminates 115 MB/tok redundant 9-row expert reads in next-layer hc_attn (restoring 80x256T 2-deep!)
-// AND cuts standalone L19/L39/blk.40 q4_moe_combine_gr_write kernels.
+// Optional Qwen4 residual destination. Only the combined path owns r_io.
 struct ImmaU4DownCombine {
     float* r_io = nullptr;
     const float* sg = nullptr;
     const float* d_wts = nullptr;
     const float* prev_inj = nullptr;
-    uint32_t* slot_bar = nullptr; // 1024 B (16 x 16 u32 cache-line slots), zeroed on alloc & self-reset by Last-Arriver
     int hc = 4;
 };
 
-// Wave C/F2/F4/H1a/M2 MoE Decode (n = 1..31, MUSA-Graph safe, zero host sync, zero cudaMalloc;
-// optionally reuses prequant_x from router_scores, inlines 2 KiB h_buf quant into Down,
-// appends the Shared Expert as assignment(s) [rr .. rr+n-1], inlines Top-8 routing,
-// and optionally fuses 9-CTA Last-Arriver moe_combine + r_io update into MoE_DOWN!):
+// out_combined signals that the caller must not consume d_buf or sh_out.
 bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
                         const void* const* d_slots_layer, const int32_t* d_ids,
                         const float* xn, float* h_buf, float* d_buf,
@@ -278,6 +277,9 @@ bool imma_u4_moe_prefill(const ImmaU4ExpertLayer& info,
                          void* mq2_buf, size_t mq2_bytes,
                          int32_t* tab_scratch, size_t tab_ints,
                          int n, int n_used, float clamp_limit, void* stream);
+
+// Mystery 2 teardown: release per-device persistent U4/U3 decode scratch buffers cleanly.
+void imma_release_u4_scratch(int dev) noexcept;
 
 #endif
 

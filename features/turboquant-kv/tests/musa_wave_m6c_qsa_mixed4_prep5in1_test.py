@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Wave M6-C Adversarial TDD RED & Constrained Combinatorial Test (CCT) Suite:
-  Zero-barrier 1-launch QSA 10+1 layer `imma_mixed{3,4}` + `q4_prep_5in1` fusion
+  QSA 10+1 layer `imma_mixed{3,4}` + `q4_prep_5in1` fusion
   for `rows in {1, 2}` on 2x MTT S80 (`mp_21`).
 
 Zero-dependency standalone runner (compatible with pytest and direct python3 execution):
@@ -28,9 +28,10 @@ Ordered Requirement Vector (N = 5 primary groups, error-prone blind spots first)
      - `features/grouped-moe/src/imma_repack.hpp`: declares `struct ImmaQsaMixedPrepDesc` and
        `bool imma_qsa_mixed_prep_rN(...)`.
   R2 [87/86-CTA U8-First Topology & Interleaved Contig64 Q/Gate + V-Half Split]:
-     - Guarded under `#if defined(__MUSA_BUILD__)`, grid = `has_idx ? 87 : 86` x 256T (never
+     - Guarded under `#if defined(__MUSA_BUILD__)`, total `has_idx ? 87 : 86` x 256T (never
        20/21-CTA gate-stuffed starvation).
-     - U8-first 5 roles: K-Fused (`blk 0..1`, 4 C64 blocks `kvh*4+0..3`, no `kraw` write),
+     - N5A splits the roles into K/Q (18 CTAs) and gate/V/optional IDX (68 or 69 CTAs).
+     - Original U8-first 5 roles: K-Fused (`blk 0..1`, 4 C64 blocks `kvh*4+0..3`, no `kraw` write),
        V-Half-Fused (`blk 2..5`, 2 C64 blocks `kvh*4+vh*2+0..1`, half-head `vh`, group `kvh*2+vh`,
        no `v_` write), IDX-Fused (`blk 6` if `has_idx`, 2 C64 blocks, no `idx_kraw` write),
        Q-Fused (`q_base..+15`, 4 C64 blocks `h*8+0..3`, zero `qg_out[Q]` write, writes `q_out`),
@@ -721,8 +722,8 @@ def audit_r1_cross_module_abi(
                 ("!sparse", r"!\s*sparse\b"),
                 ("n in {1, 2}", r"(?:n\s*==\s*1\s*\|\|\s*n\s*==\s*2|n\s*>=\s*1\s*&&\s*n\s*<=\s*2|n\s*<=\s*2\s*&&\s*n\s*>=\s*1|\(?\s*n\s*==\s*1\b.*n\s*==\s*2\b)"),
                 ("head_dim_ == 256", r"head_dim_\s*==\s*256\b"),
-                ("n_head_ == 16", r"n_head_\s*==\s*16\b"),
-                ("n_kv_ == 2", r"n_kv_\s*==\s*2\b"),
+                ("n_head_ == 16", r"(?:n_head_\s*==\s*16\b|q4_prep5in1_heads_ok\s*\(\s*e->n_head_\s*,\s*e->n_kv_\s*\))"),
+                ("n_kv_ == 2", r"(?:n_kv_\s*==\s*2\b|q4_prep5in1_heads_ok\s*\(\s*e->n_head_\s*,\s*e->n_kv_\s*\))"),
                 ("idx_block / idx_dim_ == 128 & <= 31", r"idx_dim_\s*==\s*128\b.*idx_block\s*<=\s*31\b|idx_block\s*<=\s*31\b.*idx_dim_\s*==\s*128\b"),
                 ("hachi_may_run guard", r"hachi_may_run"),
             ]
@@ -886,6 +887,42 @@ def audit_r2_topology_and_mapping(repack_hip_src: str) -> List[str]:
         v.append("R2_MUSA_BUILD_GUARD: QSA fused kernel is NOT inside `#if defined(__MUSA_BUILD__)`")
     if not is_pos_under_musa_build(repack_hip_src, l_pos):
         v.append("R2_MUSA_BUILD_GUARD: imma_qsa_mixed_prep_rN launcher is NOT inside `#if defined(__MUSA_BUILD__)`")
+
+    # N5A splits the old grid into two independently specialized kernels. The
+    # N5A host witness exercises both projection bodies with guarded weights;
+    # ensure the actual entry point submits those roles for each row/hot pair.
+    if re.search(r"\bROLE\b", k_hdr):
+        src = strip_cpp_comments(repack_hip_src)
+        grids = dict(re.findall(r"constexpr\s+int\s+(kQsaPrep\w+Ctas)\s*=\s*(\d+)\s*;", src))
+        launch = re.compile(
+            r"imma_qsa_mixed_prep_rN_kernel<(\d+),(false|true),(\d+),(\d+)>"
+            r"<<<(\w+),256,0,s>>>\(args\);"
+        )
+        host = re.sub(r"\s+", "", l_body)
+        required = [(str(n), hot, role, tiles, grid)
+                    for n in (1, 2) for hot in ("true", "false")
+                    for role, tiles, grid in (("0", "4", "grid_kq"), ("1", "2", "grid_rest"))]
+        if (grids.get("kQsaPrepKqCtas") != "18" or grids.get("kQsaPrepRestCtas") != "68"
+                or "grid_kq=kQsaPrepKqCtas;" not in host
+                or "grid_rest=kQsaPrepRestCtas+int(d.has_idx);" not in host
+                or launch.findall(host) != required):
+            v.append("R2_GRID_87_86: expected 18 K/Q and 68 (+1 IDX) gate/V blocks of 256 lanes for each specialization")
+        body = re.sub(r"\s+", "", k_body)
+        projections = {
+            "K": ("is_k=(blk<2);", "mat=d.wk;b64_0=blk*4;"),
+            "Q": ("if(blk>=2){constinth=blk-2;mat=d.wq;b64_0=h*8;", "d.q_out["),
+            "gate": ("is_gate=ROLE==1&&blk<64;", "b64_0=(g>>2)*8+4+(g&3);",
+                     "mr=(b64_0+c)*64+r64;", "d.qg_out[mr]=", "d.qg_out[8192u+size_t(mr)]="),
+            "V": ("if(blk>=64&&blk<68)", "v_local=blk-64;", "kvh=v_local>>1;",
+                  "vh=v_local&1;", "mat=d.wv;b64_0=kvh*4+vh*2;"),
+            "IDX": ("if(blk==kQsaPrepRestCtas)", "mat=d.widx;", "d.idx_pool", "d.idx_raw_ring["),
+        }
+        for role, markers in projections.items():
+            if not all(marker in body for marker in markers):
+                v.append(f"R2_U8_FIRST_ROLES: missing or misaddressed {role} role")
+        if re.search(r"\b(?:kraw|vraw|v_out|idx_kraw)\b", k_hdr):
+            v.append("R2_NO_DEAD_INTERMEDIATE_WRITES: dead intermediate output buffers")
+        return v
 
     # 2. Grid == has_idx ? 87 : 86 (and 256 threads)
     has_87_86 = bool(

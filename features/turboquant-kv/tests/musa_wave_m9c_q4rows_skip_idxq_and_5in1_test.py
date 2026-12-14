@@ -525,10 +525,15 @@ def audit_m9c2_hip(hip_raw: str) -> List[Violation]:
         if not has_prev_same:
             v.append(Violation("R4_HOST4_KERNEL_0LMEM", "broken_prev_same_in_host4",
                                "host4 kernel must propagate prev_same -> p0_idx = at[2*(r-1)] and idx_cur = idx_kraw + (r-1)*128 when r>0 shares raw_ring"))
-        # Check q4_prep_5in1_body call with standard strides
-        if "q4_prep_5in1_body" not in k_body or not all(
-            tok in k_body for tok in ("8192", "512", "4096", "128")
-        ):
+        # Check q4_prep_5in1_body call with standard strides (either literal 8192/512/4096/128 or parameterized N_HEAD*512/N_KV*256/N_HEAD*256/128)
+        has_lit_strides = all(tok in k_body for tok in ("8192", "512", "4096", "128"))
+        has_param_strides = (
+            re.search(r"N_HEAD\s*\)\s*\*\s*512u?", k_body)
+            and re.search(r"N_KV\s*\)\s*\*\s*256u?", k_body)
+            and re.search(r"N_HEAD\s*\)\s*\*\s*256u?", k_body)
+            and "128" in k_body
+        )
+        if "q4_prep_5in1_body" not in k_body or not (has_lit_strides or has_param_strides):
             v.append(Violation("R4_HOST4_KERNEL_0LMEM", "missing_body_call_or_strides",
                                "host4 kernel must delegate to q4_prep_5in1_body with 8192/512/4096/128 row strides"))
 
@@ -562,11 +567,11 @@ def audit_m9c2_hip(hip_raw: str) -> List[Violation]:
         if not (has_same_seq_cmp and has_shrink_to_3):
             v.append(Violation("R5_HOST_CHUNK_NO_SPLIT", "missing_same_seq_shrink_to_3",
                                "Host launcher must shrink chunk 4 -> 3 whenever chunk_end < rows and rows (end-1, end) share sequence"))
-        # Must advance all 6 base-relative pointers
+        # Must advance all 6 base-relative pointers (literal 8192/512/4096 or parameterized qg_stride/kv_stride/qout_stride)
         required_offsets = [
-            ("qg_8192", r"\*\s*8192u?\b"),
-            ("kv_512", r"\*\s*512u?\b"),
-            ("qout_4096", r"\*\s*4096u?\b"),
+            ("qg_8192", r"\*\s*(?:8192u?|qg_stride)\b"),
+            ("kv_512", r"\*\s*(?:512u?|kv_stride)\b"),
+            ("qout_4096", r"\*\s*(?:4096u?|qout_stride)\b"),
             ("idx_128", r"\*\s*128u?\b"),
             ("at_2x", r"\bat\s*\+\s*(?:2\s*\*\s*\w+|\w+\s*\*\s*2u?|size_t\s*\(\s*\w+\s*\)\s*\*\s*2u?)"),
         ]
@@ -579,15 +584,20 @@ def audit_m9c2_hip(hip_raw: str) -> List[Violation]:
         if not re.search(r"(?:<\s*chunk|<\s*rows)\s*\)?\s*\?", h_body):
             v.append(Violation("R5_HOST_CHUNK_NO_SPLIT", "missing_slot_clamp",
                                "Host launcher must guard per-slot pointer reads with `< chunk ? ...` or `< rows ? ...`"))
-        # Must launch host4 kernel with dim3(21 vs 20, chunk) and block 256
+        # Must launch host4 kernel with dim3(21 vs 20 or n_head+2*n_kv+idx, chunk) and block 256
         has_idx_flag = bool(re.search(r"\bconst\s+bool\s+(\w+)\s*=\s*[^;]*\bidx_kraw\b", h_body))
         has_21_20 = bool(
             re.search(r"\bidx_kraw\b[^;]*\?\s*21u?\s*:\s*20u?", h_body)
             or (has_idx_flag and re.search(r"\?\s*21u?\s*:\s*20u?", h_body))
+            or (has_idx_flag and re.search(r"unsigned\s*\(\s*n_head\s*\+\s*2\s*\*\s*n_kv\s*\)\s*\+\s*\(\s*\w+\s*\?\s*1u?\s*:\s*0u?\s*\)", h_body))
         )
         has_launch = bool(
             re.search(
                 r"hipLaunchKernelGGL\s*\(\s*q4_prep_5in1_rows_host4_musa_kernel\s*,\s*dim3\s*\([^,]+,\s*(?:unsigned\s*\(\s*chunk\s*\)|static_cast<\s*unsigned\s*>\s*\(\s*chunk\s*\)|chunk)\s*\)\s*,\s*dim3\s*\(\s*256u?\s*\)",
+                h_body,
+            )
+            or re.search(
+                r"q4_prep_5in1_rows_host4_musa_kernel\s*<[^>]+>\s*<<<\s*dim3\s*\([^,]+,\s*(?:unsigned\s*\(\s*chunk\s*\)|static_cast<\s*unsigned\s*>\s*\(\s*chunk\s*\)|chunk)\s*\)\s*,\s*dim3\s*\(\s*256u?\s*\)",
                 h_body,
             )
         )
@@ -661,8 +671,8 @@ def audit_m9c2_seams(seams_raw: str) -> List[Violation]:
         ("n_ge_2", r"\bn\s*>=\s*2\b|\bn\s*>\s*1\b"),
         ("n_le_8", r"\bn\s*<=\s*8\b"),
         ("dim_256", r"\bdim\s*==\s*256\b"),
-        ("n_head_16", r"\be->n_head_\s*==\s*16\b"),
-        ("n_kv_2", r"\be->n_kv_\s*==\s*2\b"),
+        ("n_head_16", r"\be->n_head_\s*==\s*16\b|\bq4_prep5in1_heads_ok\s*\(\s*e->n_head_\s*,\s*e->n_kv_\s*\)"),
+        ("n_kv_2", r"\be->n_kv_\s*==\s*2\b|\bq4_prep5in1_heads_ok\s*\(\s*e->n_head_\s*,\s*e->n_kv_\s*\)"),
         ("idx_geom", r"\be->idx_dim_\s*==\s*128\b[^;]*\bb\.idx_block\s*<=\s*31\b"),
         ("dense_rows_eq_n", r"\bdense_rows\s*==\s*n\b"),
         ("not_any_images", r"!\s*any_images\b"),

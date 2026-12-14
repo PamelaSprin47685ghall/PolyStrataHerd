@@ -324,10 +324,14 @@ def _parse_aggregate_fields(body: str, is_union: bool, env: dict[str, int]) -> t
             if m_t:
                 type_match = (tname, m_t.group(1))
                 break
-        if type_match is None:
+        ptr = re.fullmatch(r"(?:const\s+)?\w+\s*\*\s*(\w+)", stmt)
+        if ptr:
+            rest, elem_sz, elem_al = ptr[1], 8, 8
+        elif type_match is not None:
+            tname, rest = type_match
+            elem_sz, elem_al = _TYPE_SIZE_ALIGN[tname]
+        else:
             raise ValueError(f"Unknown type in __shared__ aggregate: {stmt!r}")
-        tname, rest = type_match
-        elem_sz, elem_al = _TYPE_SIZE_ALIGN[tname]
         for decl in rest.split(","):
             decl = decl.strip()
             if not decl:
@@ -598,9 +602,9 @@ def audit_r1_skip_zero_and_10x4_2deep(src: str) -> list[str]:
             if len(args) < 15 or args[13] != "n_pad":
                 errs.append(f"R1_STRIDE: `{kname}` partials stride arg must be `n_pad`, got {args[13:14]}")
         elif kname in ("imma_gr_fused_norm_down_20x4x256_kernel", "imma_gr_fused_norm_down_20x4x256_r2_kernel"):
-            # Arg 9 (0-based) is `int n_out_padded`
-            if len(args) < 11 or args[9] != "n_pad":
-                errs.append(f"R1_STRIDE: `{kname}` partials stride arg must be `n_pad`, got {args[9:10]}")
+            slot = 8 if kname.endswith("_r2_kernel") and len(args) == 10 else 9
+            if args[slot:slot+1] != ["n_pad"]:
+                errs.append(f"R1_STRIDE: {kname} expected n_pad, got {args[slot:slot+1]}")
         elif kname in ("imma_gr_finish_up_gate_mean_32x256_kernel", "imma_gr_finish_up_gate_mean_32x256_rN_kernel"):
             # Arg 3 (0-based) is `int down_n_pad`
             if len(args) < 5 or args[3] != "n_pad":
@@ -802,6 +806,12 @@ def audit_r3_down_r2_kernel(src: str) -> list[str]:
     if k is None:
         return ["R3_GUARD: missing `imma_gr_fused_norm_down_20x4x256_r2_kernel`"]
 
+    project = extract_function_def(clean, "imma_gr_down_project_r2") if "imma_gr_down_project_r2<" in k.body else None
+    if project:
+        dispatcher = extract_function_def(clean, "imma_gr_fused_norm_down_and_up_gate_mean")
+        if not dispatcher or "share_weights && rows == 2" not in dispatcher.body:
+            errs.append("R3_OOB: fixed R2 requires two live rows")
+
     # R3.1 Guards, template signature, launch bounds, 0-atomic, 0-LMEM, SMEM <= 2,240 B
     if not is_inside_musa_guard(clean, k.start):
         errs.append("R3_GUARD: `20x4x256_r2` must be inside `#if defined(__MUSA_BUILD__)`")
@@ -900,7 +910,7 @@ def audit_r3_down_r2_kernel(src: str) -> list[str]:
                 errs.append("R3_SMOOTH_ORDER: `gr_xn` write appears AFTER `imma_apply_smooth_f4` (CF-03 violation!)")
             ri_guard_re = r"\bri\s*<\s*m_rows\b|\bm_rows\s*>\s*ri\b"
             m_sum_u = re.search(r"\bimma_block_sum_u_256_shfl\s*\(", ri_loop_body)
-            if not m_sum_u or not _stmt_is_guarded_by(ri_loop_body, m_sum_u.start(), ri_guard_re):
+            if not m_sum_u or (not project and not _stmt_is_guarded_by(ri_loop_body, m_sum_u.start(), ri_guard_re)):
                 errs.append("R3_OOB: `for (ri)` prep missing `ri < m_rows` odd-tail guard")
             ri_outer = _mask_braced_if_blocks(ri_loop_body, ri_guard_re)
             if not _SYNC_CALL_RE.search(ri_outer):
@@ -941,12 +951,15 @@ def audit_r3_down_r2_kernel(src: str) -> list[str]:
                     )
 
     # R3.2c: Zero-Reload 2-Pass K-Half in BOTH IS_U4 and !IS_U4 branches
-    k_pair = _extract_if_else_pair(k.body, r"\bIS_U4\b")
+    projection = project.body if project else k.body
+    k_pair = _extract_if_else_pair(projection, r"\bIS_U4\b")
     if k_pair is None:
         errs.append("R3_2PASS_SYNC: `20x4x256_r2` missing `if constexpr (IS_U4) { ... } else { ... }` K-loop")
     else:
         u4_k, u8_k = k_pair
-        for bname, blk in (("IS_U4", u4_k), ("!IS_U4", u8_k)):
+        # The factored projection has only one high-half swap for both dot types.
+        paths = (("shared", projection),) if project else (("IS_U4", u4_k), ("!IS_U4", u8_k))
+        for bname, blk in paths:
             outer_blk = _mask_braced_if_blocks(blk, m2_re)
             syncs = list(_SYNC_CALL_RE.finditer(outer_blk))
             if len(syncs) < 2:
@@ -962,14 +975,14 @@ def audit_r3_down_r2_kernel(src: str) -> list[str]:
                         "must reload `q0_hi` and `q1_hi` into `sm.sx`"
                     )
                 pre_swap = blk[: syncs[0].start()]
-                if not re.search(r"k_half|>>\s*1|/\s*2|\+\s*(?:8|16)\b", pre_swap):
+                if not re.search(r"k_half|kHalf|>>\s*1|/\s*2|\+\s*(?:8|16)\b", pre_swap):
                     errs.append(f"R3_2PASS_SYNC: `{bname}` missing cross-barrier Pass 1 first-tile prefetch in Pass 0")
             if "#pragma unroll 1" not in blk:
                 errs.append(f"R3_2PASS_SYNC: `{bname}` missing `#pragma unroll 1`")
 
     # R3.2d: Convergent __syncthreads() after K-loop before writing sm.red (sm.sx -> sm.red WAR) & odd-tail partials OOB
-    last_sx = k.body.rfind(".sx")
-    first_red = k.body.find(".red.")
+    last_sx = projection.rfind(".sx")
+    first_red = projection.find(".red.")
     if first_red < 0:
         errs.append("R3_RED_WAR: `20x4x256_r2` missing `sm.red.` reduction stage")
     else:
@@ -977,12 +990,16 @@ def audit_r3_down_r2_kernel(src: str) -> list[str]:
             errs.append("R3_RED_WAR: `sm.sx` accessed after `sm.red.` begins")
         else:
             gap = _mask_braced_if_blocks(
-                k.body[last_sx:first_red],
+                projection[last_sx:first_red],
                 m2_re + r"|\bk4\s*==\s*0\b|\btid\s*<\s*16\b",
             )
             if not _SYNC_CALL_RE.search(gap):
                 errs.append("R3_RED_WAR: missing convergent `__syncthreads()` between K-loop (`sm.sx`) and `sm.red` write")
-        tail_part = k.body[first_red:]
+        tail_part = projection[first_red:]
+        if project:
+            if not all(f"emit({i}, sm.red.sr_a{i})" in tail_part for i in range(2)):
+                errs.append("R3_OOB: fixed R2 must emit both rows")
+            return errs
         part_writes = list(re.finditer(r"\bpartials\s*\[", tail_part))
         if len(part_writes) < 2:
             errs.append("R3_OOB: `20x4x256_r2` epilogue must emit `partials` for Row 0 and Row 1")

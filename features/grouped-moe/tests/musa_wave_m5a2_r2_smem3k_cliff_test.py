@@ -35,6 +35,7 @@ Targets (100% 0-ULP bit-identical / 0-atomic / 0-LMEM / <= 3,072 B static SMEM):
 
 from __future__ import annotations
 
+import importlib
 import math
 import os
 import re
@@ -44,6 +45,10 @@ import unittest
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+_schedule = importlib.import_module(".musa_wave_m2_o20_router64_and_o10b_test", __package__) if __package__ else (
+    importlib.import_module("musa_wave_m2_o20_router64_and_o10b_test")
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXPERTS_HIP = REPO_ROOT / "features/grouped-moe/src/imma_u4_experts.hip"
@@ -681,6 +686,9 @@ def audit_r2_gu_sk2_dedup_r2(experts_src: str) -> List[str]:
     # R2.2: Prune body for R == 2, INLINE_TOP8 == false and verify Zero-Reload 2-Pass K-Half!
     env2 = eval_constexpr_bindings(fn.body, {"R": 2, "HAS_SHARED": 1, "INLINE_TOP8": 0})
     b2 = strip_inactive_constexpr_branches(fn.body, env2)
+    # This audit covers K-split GU; N18A1 exercises both projection layouts.
+    if re.search(r"constexpr int stripes = SPLIT_PROJ \? 8 : 4;", b2):
+        b2 = re.sub(r"\bstripes\b", "4", b2)
 
     # Check q0_hi / q1_hi register staging of K[1024..2047] from x_u32
     has_qhi_decl = bool(re.search(r"\bq0_hi\b", b2) and re.search(r"\bq1_hi\b", b2))
@@ -849,7 +857,9 @@ def audit_r3_u3_rN_smem3k(experts_src: str) -> List[str]:
         else:
             _, s_end, s_body = step_loop
             # O-10b 2-deep prefetch check
-            if not (re.search(r"\bwa\s*=\s*wp\s*\[", b2) and re.search(r"step\s*\+\s*1\s*<\s*4", s_body)):
+            if "u3_stream128_u4_rN" in s_body:
+                errs.extend(_schedule.audit_stream_step(experts_src, kname))
+            elif not (re.search(r"\bwa\s*=\s*wp\s*\[", b2) and re.search(r"step\s*\+\s*1\s*<\s*4", s_body)):
                 errs.append(f"R3.2_{tag}_NO_O10B_PREFETCH: `{kname}<2>` missing O-10b 2-deep `wa` prefetch")
             # 2-Pass page swap at step == 1 (or nested `if (g == 0)` inside `if (c == 1)`) bracketed by __syncthreads()
             sw_blk = _find_g1_swap_block(s_body)
@@ -883,7 +893,7 @@ def audit_r3_u3_rN_smem3k(experts_src: str) -> List[str]:
                 errs.append(
                     f"R3.2_{tag}_XOFF_NOT_K4: `{kname}<2>` must compute `xoff = k4 * 65 + c * 32` (or `((R == 2) ? k4 : gidx) * 65 + c * 32`)"
                 )
-            dp_m = re.search(r"u3_dp12_u4_rN\s*<\s*(?:R|2)\s*,\s*([A-Za-z0-9_]+)\s*>", s_body)
+            dp_m = re.search(r"u3_(?:dp12|stream128)_u4_rN\s*<\s*(?:R|2)\s*,\s*([A-Za-z0-9_]+)\s*>", s_body)
             stride_ok = False
             if dp_m is not None:
                 s_tok = dp_m.group(1)
@@ -893,7 +903,7 @@ def audit_r3_u3_rN_smem3k(experts_src: str) -> List[str]:
                     stride_ok = True
             if not stride_ok:
                 errs.append(
-                    f"R3.2_{tag}_BAD_ROW_STRIDE: `{kname}<2>` must pass RowStride==260 (literal or constexpr evaluating to 260) to `u3_dp12_u4_rN`"
+                    f"R3.2_{tag}_BAD_ROW_STRIDE: `{kname}<2>` must pass RowStride==260 (literal or constexpr evaluating to 260) to the U3 dot schedule"
                 )
 
             # R3.3: Mandatory WAR __syncthreads() after step loop BEFORE `emit_row` writes union-aliased `sm[r]`

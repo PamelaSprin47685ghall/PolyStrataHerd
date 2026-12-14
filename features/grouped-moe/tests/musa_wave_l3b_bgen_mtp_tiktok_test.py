@@ -30,11 +30,9 @@ Ordered requirement set (N = 9, hazard & lifecycle precedence):
       - `HERD_MUSA_BGEN_MTP_TIKTOK` defaults ON (`'0'` disables); fail-closed on
         `active_b.size() != 2`, `sym_ep2_is_ready()`, `wlogits_rows_ < 3`, missing `step_snap_`
         when `rec_n_ > 0`, non-empty `sym_batch_mtp_map()`, `p0 != p1`, `max_context`.
-  R4: Disjoint Pick/Host Slots, Fused `picks=true`, & Lightweight `ev_dr` Overlap (Source Contract):
-      - `sym_pp_window_stage1` passes `picks=true`, `out_row_off=0`, `slot=other`.
-      - Steady loop calls `launch_draft_slot(cur, 2, cur, ev_dr)`, queues `stage1(other)`, then
-        calls ONLY `cudaEventSynchronize(ev_dr)` (FORBIDDEN: `cudaStreamSynchronize(st1)` between
-        `stage1(other)` enqueue and `ev_dr` harvest) and reads `e1->h_picks_[2].token`.
+  R4: Draft completion event creation and recording. The B2 host scheduler in
+      `musa_wave_n4b_g0_blk40_pipeline_test.py` checks isolated pick and host slots
+      and rejects consumption before the event, or a full stream wait that serializes verification.
   R5: Per-Seq GDN Rollback, `blk.40` `draft_rows` Sync, Clean Drain & RAII `CleanupGuard` (Source):
       - `snap0`/`snap1` indexed by `size_t(s) * size_t(rec_n_)`, D2D rewind on `kept < wlen`.
       - `keep_gpu1` computes `first = (ahead_pos_ == pos_ && toks[0] == ahead_tok_) ? 1 : 0`,
@@ -50,8 +48,7 @@ Ordered requirement set (N = 9, hazard & lifecycle precedence):
         returning `false` without resetting `e0.win_ = 0` causes upstream `Engine::bind()` to throw
         `"bind: a window's tokens are not kept yet"`).
   R8: Strict `#if defined(__MUSA_BUILD__)` Compilation Guard Isolation.
-  R9: 16 Targeted Adversarial In-Memory Negative Mutations (100% catch rate with error-substring
-      matching to prevent false-positive catches).
+  R9: Adversarial In-Memory Negative Mutations (require the relevant error, not any failure).
 """
 
 from __future__ import annotations
@@ -1028,61 +1025,6 @@ def audit_core_contracts(src: str) -> None:
     # Extract steady loop body specifically
     steady_loop = extract_brace_block(fn_tiktok, "for (int beat = 0; beat < max_beats; ++beat)")
 
-    # Wave M10-F allows `dr0_dst = b2_wlen3_ready ? 3 : 2` (always >= 2, disjoint from stage1[0..1] and stage1[0..2] under wlen3).
-    dr_dst_var = None
-    m_dr_dst = re.search(r"\bconst\s+int\s+(\w+)\s*=\s*[^;]*\?\s*([3-9])\s*:\s*([2-9])\s*;", fn_tiktok)
-    if m_dr_dst:
-        dr_dst_var = m_dr_dst.group(1)
-    dst_pat = rf"(?:2|{re.escape(dr_dst_var)})" if dr_dst_var else r"2"
-
-    m_dr_call = re.search(
-        rf"launch_draft_slot\s*\(\s*cur\s*,\s*{dst_pat}\s*,\s*(?:cur|mb_cur)\s*,\s*ev_dr\s*(?:,\s*[^)]*)?\)",
-        steady_loop,
-    )
-    assert m_dr_call is not None, (
-        "[R4-DISJOINT-DRAFT] Steady loop MUST call launch_draft_slot(cur, 2|dr0_dst>=2, cur|mb_cur, ev_dr) "
-        "(dst_slot>=2 isolated from stage1[0..1], host_slot isolated from peer)"
-    )
-
-    m_ev_sync = re.search(r"cudaEventSynchronize\s*\(\s*ev_dr\s*\)", steady_loop)
-    assert m_ev_sync is not None, "[R4-EV-SYNC] Steady loop MUST synchronize ONLY on lightweight ev_dr"
-    m_st1_other = re.search(
-        r"sym_pp_window_stage1\s*\(\s*e1\s*,\s*S\s*\[\s*(?:other|size_t\s*\(\s*nxt\s*\))\s*\]\.toks\s*,\s*S\s*\[\s*(?:other|size_t\s*\(\s*nxt\s*\))\s*\]\.wlen\s*,\s*true\s*,\s*(?:other|mb_nxt)\s*,\s*0\s*,\s*S\s*\[\s*(?:other|size_t\s*\(\s*nxt\s*\))\s*\]\.snap1\s*,\s*S\s*\[\s*(?:other|size_t\s*\(\s*nxt\s*\))\s*\]\.snap_key\s*\)",
-        steady_loop[: m_ev_sync.start()],
-        flags=re.S,
-    )
-    assert m_st1_other is not None, (
-        "[R4-STAGE1-PICKS-TRUE] Steady loop MUST call sym_pp_window_stage1(e1, S[nxt].toks, "
-        "S[nxt].wlen, true, mb_nxt, 0, S[nxt].snap1, S[nxt].snap_key)"
-    )
-    assert not re.search(
-        r"sym_pp_window_stage1\s*\(\s*e1\s*,\s*S\s*\[\s*(?:other|size_t\s*\(\s*nxt\s*\))\s*\]\.toks\s*,\s*S\s*\[\s*(?:other|size_t\s*\(\s*nxt\s*\))\s*\]\.wlen\s*,\s*false\s*,",
-        steady_loop,
-        flags=re.S,
-    ), "[R4-STAGE1-PICKS-TRUE] FORBIDDEN picks=false in steady loop sym_pp_window_stage1(nxt)!"
-    assert m_dr_call.start() < m_st1_other.start() < m_ev_sync.start(), (
-        "[R4-OVERLAP-ORDER] Required order: launch_draft_slot(cur,2|dr0_dst,mb_cur,ev_dr) -> "
-        "enqueue stage1(nxt) -> cudaEventSynchronize(ev_dr)"
-    )
-
-    # FORBIDDEN: full-stream cudaStreamSynchronize(st1) between enqueueing stage1(nxt) and reading h_picks_[2|dr0_dst]
-    m_read_pick2 = re.search(rf"e1->h_picks_\s*\[\s*{dst_pat}\s*\]\.token", steady_loop[m_ev_sync.start():])
-    assert m_read_pick2 is not None, (
-        "[R4-PICK2-READ] Must read e1->h_picks_[2|dr0_dst].token strictly AFTER cudaEventSynchronize(ev_dr)"
-    )
-    pick2_abs_end = m_ev_sync.start() + m_read_pick2.end()
-    between_st1_and_pick2 = steady_loop[m_st1_other.end() : pick2_abs_end]
-    assert not re.search(r"cudaStreamSynchronize\s*\(\s*st1\s*\)", between_st1_and_pick2), (
-        "[R4-NO-ST1-SERIALIZE] FORBIDDEN cudaStreamSynchronize(st1) between stage1(nxt) enqueue and ev_dr harvest!"
-    )
-
-    # Prime stage1(0) must also pass picks=true
-    assert re.search(
-        r"sym_pp_window_stage1\s*\(\s*e1\s*,\s*S\s*\[\s*0\s*\]\.toks\s*,\s*S\s*\[\s*0\s*\]\.wlen\s*,\s*true\s*,\s*0\s*,\s*0\s*,",
-        fn_tiktok,
-        flags=re.S,
-    ), "[R4-PRIME-PICKS-TRUE] Prime sym_pp_window_stage1(S[0]) must pass picks=true"
-
     # --- R5: Per-Seq GDN Snap Rollback, blk.40 draft_rows, Clean Drain & RAII CleanupGuard ---
     assert re.search(r"e0\.step_snap_\s*\+\s*size_t\s*\(\s*s\s*\)\s*\*\s*size_t\s*\(\s*e0\.rec_n_\s*\)", fn_tiktok), (
         "[R5-SNAP0-OFFSET] snap0 must index e0.step_snap_ by size_t(s) * size_t(e0.rec_n_)"
@@ -1131,10 +1073,12 @@ def audit_core_contracts(src: str) -> None:
     catch_idx = fn_tiktok.find("catch", after_loop_idx)
     assert catch_idx != -1, "[R5-CATCH] Missing catch block in musa_sym_pp_bgen_mtp_tiktok"
     drain_region = fn_tiktok[after_loop_idx:catch_idx]
+    # The prime-only and steady exits share the same final stream fence.
+    drain_region = drain_region.replace("finish_profile();", extract_brace_block(fn_tiktok, "auto finish_profile"))
     for tag, pat in (
         ("R5-DRAIN-EMIT-OTHER", r"emit_mtp_slot\s*\(\s*(?:other|nxt)\s*,\s*(?:kept_other|kept_nxt)\s*\)"),
         ("R5-DRAIN-KEEP1-OTHER", r"keep_gpu1\s*\(\s*(?:other|nxt)\s*,\s*(?:kept_other|kept_nxt)\s*\)"),
-        ("R5-DRAIN-KEEP0-OTHER", r"keep_gpu0\s*\(\s*(?:other|nxt)\s*,\s*(?:kept_other|kept_nxt)\s*\)"),
+        ("R5-DRAIN-KEEP0-OTHER", r"keep_gpu1\s*\(\s*(?:other|nxt)\s*,\s*(?:kept_other|kept_nxt)\s*\)\s*;\s*keep_gpu0\s*\(\s*(?:other|nxt)\s*,\s*(?:kept_other|kept_nxt)\s*\)"),
         ("R5-DRAIN-SYNC-ST1", r"cudaStreamSynchronize\s*\(\s*st1\s*\)"),
         ("R5-DRAIN-SYNC-ST0", r"cudaStreamSynchronize\s*\(\s*st0\s*\)"),
     ):
@@ -1228,7 +1172,7 @@ def audit_adversarial_edge_hazards(src: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# R9: 16 Targeted Adversarial In-Memory Negative Mutations (0 False Negatives)
+# R9: Adversarial In-Memory Negative Mutations
 # ---------------------------------------------------------------------------
 
 def test_r9_adversarial_negative_mutations(golden_src: str) -> None:
@@ -1237,36 +1181,6 @@ def test_r9_adversarial_negative_mutations(golden_src: str) -> None:
 
     mutations: list[tuple[str, str, str, str]] = [
         # (name, target_substr, replacement_substr, expected_error_tag)
-        (
-            "M01_draft_slot_collision_dst0",
-            "launch_draft_slot(cur, dr0_dst, mb_cur, ev_dr",
-            "launch_draft_slot(cur, 0, mb_cur, ev_dr",
-            "R4-DISJOINT-DRAFT",
-        ),
-        (
-            "M02_draft_host_slot_collision_other",
-            "launch_draft_slot(cur, dr0_dst, mb_cur, ev_dr",
-            "launch_draft_slot(cur, dr0_dst, mb_nxt, ev_dr",
-            "R4-DISJOINT-DRAFT",
-        ),
-        (
-            "M03_replace_ev_dr_with_st1_stream_sync",
-            "(void)cudaEventSynchronize(ev_dr);",
-            "(void)cudaStreamSynchronize(st1);",
-            "R4-EV-SYNC",
-        ),
-        (
-            "M04_inject_extra_st1_sync_before_ev_dr",
-            "(void)cudaEventSynchronize(ev_dr);",
-            "(void)cudaStreamSynchronize(st1); (void)cudaEventSynchronize(ev_dr);",
-            "R4-NO-ST1-SERIALIZE",
-        ),
-        (
-            "M05_stage1_other_picks_false_full_vocab_d2h",
-            "e1, S[size_t(nxt)].toks, S[size_t(nxt)].wlen, /*picks=*/true, mb_nxt, 0,\n                    S[size_t(nxt)].snap1, S[size_t(nxt)].snap_key",
-            "e1, S[size_t(nxt)].toks, S[size_t(nxt)].wlen, /*picks=*/false, mb_nxt, 0,\n                    S[size_t(nxt)].snap1, S[size_t(nxt)].snap_key",
-            "R4-STAGE1-PICKS-TRUE",
-        ),
         (
             "M06_wlogits_rows_lt2_allows_pick2_oob",
             "e0.wlogits_rows_ < 2 || e1->wlogits_rows_ < 3",
@@ -1317,14 +1231,14 @@ def test_r9_adversarial_negative_mutations(golden_src: str) -> None:
         ),
         (
             "M14_drop_clean_drain_keep_gpu0_other",
-            "keep_gpu1(nxt, kept_nxt);\n        keep_gpu0(nxt, kept_nxt);",
-            "keep_gpu1(nxt, kept_nxt);\n        /* dropped keep0(nxt) */",
+            "keep_gpu1(nxt, kept_nxt);\n            keep_gpu0(nxt, kept_nxt);",
+            "keep_gpu1(nxt, kept_nxt);\n            /* dropped keep0(nxt) */",
             "R5-DRAIN-KEEP0-OTHER",
         ),
         (
             "M15_drop_keep1_gdn_snap_rollback",
-            "(void)cudaMemcpyAsync(e1->state_, snap_src, size_t(e1->rec_n_) * sizeof(float),",
-            "// dropped snap1 rollback\n                (void)0; if (false) (void)cudaMemcpyAsync(nullptr, nullptr, 0,",
+            "} else {\n                    bgen_check_cuda(cudaMemcpyAsync(e1->state_, snap_src, size_t(e1->rec_n_) * sizeof(float),",
+            "} else {\n                    bgen_check_cuda(cudaMemcpyAsync(nullptr, nullptr, 0,",
             "R5-KEEP1-ROLLBACK",
         ),
         (
@@ -1352,10 +1266,7 @@ def test_r9_adversarial_negative_mutations(golden_src: str) -> None:
         ring_pos = golden_src.find("bool musa_sym_pp_bgen_mtp_tiktok(")
         if ring_pos != -1 and not name.startswith(("M16_", "M17_", "M18_")):
             assert target in golden_src[ring_pos:], f"Mutation setup error ({name}): target anchor not found in ring fn"
-            count = 0 if name == "M03_replace_ev_dr_with_st1_stream_sync" else 1
-            mutated = golden_src[:ring_pos] + (
-                golden_src[ring_pos:].replace(target, repl) if count == 0 else golden_src[ring_pos:].replace(target, repl, 1)
-            )
+            mutated = golden_src[:ring_pos] + golden_src[ring_pos:].replace(target, repl, 1)
         else:
             assert target in golden_src, f"Mutation setup error ({name}): target anchor not found in seams.cpp"
             mutated = golden_src.replace(target, repl, 1)
@@ -1396,7 +1307,7 @@ def main() -> int:
         ("R1_physical_slot_zero_race_and_overlap", test_r1_physical_slot_zero_race_and_overlap),
         ("R2_cct_state_machine_matrix_12x_and_4ce", test_r2_cct_state_machine_matrix_and_counterexamples),
         ("R3_R6_R8_core_source_contracts", lambda: audit_core_contracts(src)),
-        ("R9_adversarial_negative_mutations_18x", lambda: test_r9_adversarial_negative_mutations(src)),
+        ("R9_adversarial_negative_mutations", lambda: test_r9_adversarial_negative_mutations(src)),
         ("R7_adversarial_edge_hazards_real_bugs", lambda: audit_adversarial_edge_hazards(src)),
     ]
     passed = 0

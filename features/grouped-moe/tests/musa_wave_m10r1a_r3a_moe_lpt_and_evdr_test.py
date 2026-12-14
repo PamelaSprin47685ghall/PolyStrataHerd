@@ -515,6 +515,8 @@ def split_cpp_stmts(block: str) -> List[str]:
             break
         if block.startswith("if", i) and (i + 2 == n or not (block[i + 2].isalnum() or block[i + 2] == "_")):
             end = _consume_if_stmt(block, i)
+            if end <= i:
+                raise ValueError(f"Incomplete statement: {block[i:i + 80]!r}")
             stmts.append(block[i:end].strip())
             i = end
             continue
@@ -865,8 +867,9 @@ def audit_r1_r2_dedup_lpt(u4_src: str) -> List[Violation]:
             ln for ln in pre_launch.splitlines() if not re.match(r"^\s*if\s*\(", ln)
         )
         for tag, kname, sh_lit, sh_flag in launch_specs:
+            layout_flag = "split_proj" if kname == GU_SUBR2_KERN else "serial_tile"
             m_k = re.search(
-                rf"\b{re.escape(kname)}\s*<\s*R\s*,\s*{sh_lit}\s*>\s*<<<\s*dim3\s*\(([^)]+)\)",
+                rf"\b{re.escape(kname)}\s*<\s*R\s*,\s*{sh_lit}(?:\s*,\s*{layout_flag})?(?:\s*,\s*(?:true|false))?\s*>\s*<<<\s*dim3\s*\(([^)]+)\)",
                 fn_s2_disp.body,
             )
             if not m_k:
@@ -1028,7 +1031,9 @@ def audit_r1_r2_dedup_lpt(u4_src: str) -> List[Violation]:
             viols.append(Violation(rule_id, f"{fn.name} epilogue missing `ep_is_sh` recomputation"))
             return
         ep_sh_v = m_ep_sh.group(1)
-        prefix_ep = ep_blk[: m_ep_sh.end()]
+        # Evaluate the recomputation in its own scope, including the legacy branch of a split layout.
+        scope_start = ep_blk.rfind("{", 0, m_ep_sh.start()) + 1
+        prefix_ep = ep_blk[scope_start : m_ep_sh.end()]
         # Strip asm volatile line before scalar evaluation
         prefix_no_asm = re.sub(r"asm\s+volatile\s*\([^;]*\)\s*;", "", prefix_ep)
         for has_sh in (0, 1):
@@ -1277,17 +1282,48 @@ def audit_r3_evdr_deferred_state_restore(seams_src: str) -> List[Violation]:
         defer_var = m_kg1_call.group(1)
         m_draft = re.search(r"\blaunch_draft_slot\s*\(", nw3_blk)
         m_stage1 = re.search(r"\bsym_pp_window_stage1\s*\(", nw3_blk)
-        # Find deferred `cudaMemcpyAsync` using `defer_var`
-        m_def_cpy = re.search(
+        # Find all deferred `cudaMemcpyAsync` calls using `defer_var` (distinguish opt-in `overlap_st1` on `st1_copy` from default `st1`)
+        all_cpys = list(re.finditer(
             rf"cudaMemcpyAsync\s*\([^;]*\b{re.escape(defer_var)}\b[^;]*\)",
             nw3_blk,
             flags=re.S,
-        )
+        ))
         if not m_draft:
             viols.append(Violation("R3.2_EVDR_STRICT_ORDERING", "Missing `launch_draft_slot` in `!want_wlen3_cur`"))
         if not m_stage1:
             viols.append(Violation("R3.2_EVDR_STRICT_ORDERING", "Missing `sym_pp_window_stage1` in `!want_wlen3_cur`"))
-        if not m_def_cpy:
+        overlap_cpys = []
+        default_cpys = []
+        for mc in all_cpys:
+            cpy_txt = mc.group(0)
+            cpy_lp = cpy_txt.find("(")
+            cpy_rp = find_matching(cpy_txt, cpy_lp, "(", ")")
+            cpy_args = split_top_level(cpy_txt[cpy_lp + 1 : cpy_rp], ",")
+            anc = _enclosing_if_conditions(nw3_blk, mc.start())
+            if len(cpy_args) == 5 and cpy_args[4].strip() == "st1_copy" and any("overlap_st1" in c for c in anc):
+                overlap_cpys.append((mc, cpy_args, anc))
+            else:
+                default_cpys.append((mc, cpy_args, anc))
+
+        # Verify opt-in overlap_st1 path joins onto st1 strictly after launch_draft_slot and before sym_pp_window_stage1
+        for mc, cpy_args, _ in overlap_cpys:
+            if cpy_args[3].strip() != "cudaMemcpyDeviceToDevice":
+                viols.append(
+                    Violation(
+                        "R3.2_EVDR_STRICT_ORDERING",
+                        f"Overlap cudaMemcpyAsync direction must be cudaMemcpyDeviceToDevice, got `{cpy_args[3]}`",
+                    )
+                )
+            m_join = re.search(r"\bcudaStreamWaitEvent\s*\(\s*st1\s*,", nw3_blk)
+            if not m_join or (m_draft and m_join.start() <= m_draft.start()) or (m_stage1 and m_join.start() >= m_stage1.start()):
+                viols.append(
+                    Violation(
+                        "R3.2_EVDR_STRICT_ORDERING",
+                        "Opt-in `st1_copy` restore must join onto `st1` via `cudaStreamWaitEvent` strictly between `launch_draft_slot` and `sym_pp_window_stage1`",
+                    )
+                )
+
+        if not default_cpys:
             viols.append(
                 Violation(
                     "R3.2_EVDR_STRICT_ORDERING",
@@ -1295,10 +1331,7 @@ def audit_r3_evdr_deferred_state_restore(seams_src: str) -> List[Violation]:
                 )
             )
         else:
-            cpy_txt = m_def_cpy.group(0)
-            cpy_lp = cpy_txt.find("(")
-            cpy_rp = find_matching(cpy_txt, cpy_lp, "(", ")")
-            cpy_args = split_top_level(cpy_txt[cpy_lp + 1 : cpy_rp], ",")
+            m_def_cpy, cpy_args, ancestors = default_cpys[0]
             if len(cpy_args) != 5:
                 viols.append(
                     Violation("R3.2_EVDR_STRICT_ORDERING", f"Deferred cudaMemcpyAsync expected 5 args, got {len(cpy_args)}")
@@ -1338,7 +1371,6 @@ def audit_r3_evdr_deferred_state_restore(seams_src: str) -> List[Violation]:
                 )
 
             # R3.3: Unconditional restore on early exit — FORBID enclosing `want_next_cur` or `has_dr` guards!
-            ancestors = _enclosing_if_conditions(nw3_blk, pos_cpy)
             for cond in ancestors:
                 if re.search(r"\bwant_next_cur\b|\bhas_dr\b", cond):
                     viols.append(

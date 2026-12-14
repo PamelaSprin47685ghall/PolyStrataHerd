@@ -63,14 +63,16 @@ bool q4_gr_norm_musa(float* r, const float* block_out, const float* prev_inject,
 bool q4_gr_norm_compact_musa(float* r, const float* block_out, const float* prev_inject,
                              const float* w_norm, float* xn,
                              uint32_t* seg_u32, float* seg_scales, uint32_t* seg_sums,
-                             int n_embd, int hc, int rows, float eps, bool write_prev, void* stream);
+                             int n_embd, int hc, int rows, float eps, bool write_prev, void* stream,
+                             const uint16_t* w_smooth = nullptr);
 // Wave F4: Deferred previous-layer MoE combine + GR write fused directly into next-layer GR RMSNorm +
 // per-stream CompactX U8 quantization (eliminates 37x q4_moe_combine_gr_write + 37x 64 KiB r_ round-trips!).
 bool q4_moe_combine_gr_norm_compact_musa(float* r, const float* fo, const float* sg,
                                          const float* d, const float* w, const float* prev_inject,
                                          const float* w_norm, float* xn,
                                          uint32_t* seg_u32, float* seg_scales, uint32_t* seg_sums,
-                                         int n_embd, int n_used, int hc, int rows, float eps, void* stream);
+                                         int n_embd, int n_used, int hc, int rows, float eps, void* stream,
+                                         const uint16_t* w_smooth = nullptr);
 bool q4_mul_sigmoid_q8_1_musa(const float* att, const float* qg, void* q8,
                               int head_dim, int n_head, int rows, void* stream);
 bool q4_moe_combine_gr_write_musa(float* r, const float* fo, const float* sg, const float* d,

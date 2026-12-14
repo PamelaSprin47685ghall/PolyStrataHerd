@@ -855,7 +855,13 @@ def audit_wave_l4bd_sources(hip_src: str) -> list[AuditFailure]:
                 fail("R5_QUANT_HELPER", qe)
             if "u4_block_max_256_shfl" not in qd_body or "u4_block_sum_256_shfl" not in qd_body:
                 fail("R5_USE_256_SHFL", f"`{dd_name}` must use `u4_block_max_256_shfl` & `u4_block_sum_256_shfl`")
-            if re.search(r"\bif\s*\(\s*tid\s*<\s*128\b", qd_body):
+            # Strip `if constexpr (PREQUANT_H) { ... }` (full-256T split-row prequantized load: tid<128 row0, else row1),
+            # while still strictly forbidding legacy `if (tid < 128)` idle quantization in the inline quant path!
+            qd_inline_only = qd_body
+            for m_pq in reversed(list(re.finditer(r"\bif\s+constexpr\s*\(\s*PREQUANT_H\s*\)\s*\{", qd_inline_only))):
+                _, pq_end = extract_balanced_block(qd_inline_only, m_pq.end() - 1)
+                qd_inline_only = qd_inline_only[:m_pq.start()] + qd_inline_only[pq_end + 1:]
+            if re.search(r"\bif\s*\(\s*tid\s*<\s*128\b", qd_inline_only):
                 fail("R5_TID_LT_128_IDLE", f"`{dd_name}` retains legacy `if (tid < 128)` idle quantization")
             u4_d_vars = set(find_value_var_decls(body_d, "uint4"))
             if len(u4_d_vars) > 2:

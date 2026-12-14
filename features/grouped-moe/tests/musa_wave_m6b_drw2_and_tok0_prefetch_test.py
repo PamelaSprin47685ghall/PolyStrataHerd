@@ -16,8 +16,8 @@ Ordered Requirement Vector (N = 10, precedence & sequence preserved):
   R1_2_DRW2_GUARDS               Entry guards: rows_ >= 12 (or kDraftRowsHrBase + 2*kDraftRowsMaxM),
                                  step_cap >= 2, tok_keep/tok_next in [0, n_vocab_), !image_at(pos+1),
                                  !image_at(pos+2), can_record(1), pos+2 < room(1), cover(pos+3).
-  R1_3_DRW2_ZERO_ALLOC_H2D       Reuses draft_rows_hr_ring (base=4, 1x 2*e_row H2D to cur_) and
-                                 at_slot = 2 + (host_slot & 1) (host_at >= 4, wait/mark_h2d_done,
+  R1_3_DRW2_ZERO_ALLOC_H2D       Reuses the draft host slabs (base=4, 1x 2*e_row H2D to cur_) and
+                                 at_slot = 2 + (host_slot & 1) (GPU1 host_at >= 4,
                                  1x 4*sizeof(long long) H2D to at_ with {pos+1, turn, pos+2, turn}).
   R1_4_DRW2_GRAPH_CONTRACT       wkey namespace 0x44525732 ('DRW2') with bound_, head_key(il,1),
                                  dr, dst_slot, lent, split_blocks; WholeRecGuard + DeferMoeCombineGuard
@@ -61,6 +61,11 @@ import pathlib
 import re
 import unittest
 from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+if __package__:
+    from .musa_wave_m1b_o13_bgen_mtp_ring_test import expand_native_waits
+else:
+    from musa_wave_m1b_o13_bgen_mtp_ring_test import expand_native_waits
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 SEAMS_CPP = REPO_ROOT / "features" / "grouped-moe" / "src" / "seams.cpp"
@@ -365,8 +370,12 @@ def audit_seams_source(raw_src: str) -> List[Violation]:
         if re.search(r"\b(?:cudaMalloc|cudaMallocHost|hmalloc)\s*\(", drw2_body):
             add("R1_3_DRW2_ZERO_ALLOC_H2D", "DRW2 must NOT allocate any new host/device buffer")
 
-        if not re.search(r"\bdraft_rows_hr_ring\s*\(", drw2_body):
-            add("R1_3_DRW2_ZERO_ALLOC_H2D", "DRW2 must reuse `draft_rows_hr_ring(dev_idx)` for h_r_ ping-pong")
+        # DRW2 can stage directly into the mailbox slabs once the previous
+        # verify stream has completed. The N4B controller witness injects
+        # completion failures before issuing the next draft.
+        owned_slab = re.search(r"hr_row_off\s*=\s*size_t\(kDraftRowsHrBase\s*\+\s*\(host_slot\s*&\s*1\)\s*\*\s*kDraftRowsMaxM\)", drw2_body)
+        if not (owned_slab or re.search(r"\bdraft_rows_hr_ring\s*\(", drw2_body)):
+            add("R1_3_DRW2_ZERO_ALLOC_H2D", "DRW2 must alternate disjoint embedding slabs")
 
         # Must offset h_r_ by base 4 (kDraftRowsHrBase or kHrOffset = 4, slot stride 4 -> [4..5] / [8..9])
         if not (
@@ -402,10 +411,11 @@ def audit_seams_source(raw_src: str) -> List[Violation]:
 
         if not re.search(r"sym_pp_host_at\s*\([^,]+,\s*at_slot\s*,\s*4u?\s*\)", pre_graph):
             add("R1_3_DRW2_ZERO_ALLOC_H2D", "DRW2 must request `sym_pp_host_at(dev_idx, at_slot, 4u)`")
-        if not re.search(r"sym_pp_wait_h2d_done\s*\([^,]+,\s*at_slot\s*\)", pre_graph):
-            add("R1_3_DRW2_ZERO_ALLOC_H2D", "DRW2 must call `sym_pp_wait_h2d_done(dev_idx, at_slot)` before writing h_at")
-        if not re.search(r"sym_pp_mark_h2d_done\s*\([^,]+,\s*at_slot\s*,", pre_graph):
-            add("R1_3_DRW2_ZERO_ALLOC_H2D", "DRW2 must call `sym_pp_mark_h2d_done(dev_idx, at_slot, ...)` after at_ H2D")
+        if not owned_slab:
+            if not re.search(r"sym_pp_wait_h2d_done\s*\([^,]+,\s*at_slot\s*\)", pre_graph):
+                add("R1_3_DRW2_ZERO_ALLOC_H2D", "ring path must wait for the previous upload")
+            if not re.search(r"sym_pp_mark_h2d_done\s*\([^,]+,\s*at_slot\s*,", pre_graph):
+                add("R1_3_DRW2_ZERO_ALLOC_H2D", "ring path must record upload completion")
 
         # Verify all 4 h_at entries written and 1x 4*sizeof(long long) H2D to e->at_
         for idx in (0, 1, 2, 3):
@@ -553,6 +563,7 @@ def audit_seams_source(raw_src: str) -> List[Violation]:
         add("R2_1_N2_DRW2_GATE", "Missing `musa_sym_pp_bgen_mtp_tiktok`")
     else:
         _, tk_body, _ = tiktok_fn
+        tk_body = expand_native_waits(tk_body)
         n2_candidates = extract_if_blocks(tk_body, r"N\s*==\s*2")
         n2_blk_info = next((b for b in n2_candidates if "sym_pp_window_stage1" in b[0]), None)
         if n2_blk_info is None and n2_candidates:
@@ -615,7 +626,10 @@ def audit_seams_source(raw_src: str) -> List[Violation]:
                     add("R2_2_N2_DRW2_COMMIT_FALLBACK", "N==2 loop must retain `sym_lmhead_abort_gpu0_wait(st1)` guard against GPU0 deadlock")
 
             # R2.3: stage0 failure early-break hn_[0] copy2 recovery (MUST target cur's seq!)
-            st0_if = re.search(r"if\s*\(\s*!\s*sym_pp_window_stage0\s*\(", n2_blk)
+            st0_if = re.search(
+                r"if\s*\(\s*!\s*(?:stage0_with_profile\s*\(\s*\[&\]\s*\{\s*return\s+)?"
+                r"sym_pp_window_stage0\s*\(", n2_blk,
+            )
             if not st0_if:
                 add("R2_3_N2_STAGE0_FAIL_HN0_GUARD", "Missing `if (!sym_pp_window_stage0(...))` failure handler in N==2 loop")
             else:

@@ -67,6 +67,7 @@ struct SymEp2Context {
 bool sym_pp_enabled_by_env() noexcept;
 bool sym_ep2_enabled_by_env() noexcept;
 bool sym_split_lmhead_enabled_by_env() noexcept;
+bool sym_pp_gpu0_draft_enabled_by_env() noexcept;
 int sym_tiktok_burst() noexcept;
 
 // Runtime lifecycle (idempotent; enables 0<->1 BAR2 P2P, creates 2-Engine DMA streams,
@@ -95,11 +96,21 @@ bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0,
 void sym_pp_wait_dma_done(int slot) noexcept;
 bool sym_pp_recv_r_async(int slot, float* r1, size_t bytes, void* st1) noexcept;
 
+// Wave CDM-11: Reverse GPU1 -> GPU0 2-Engine Direct DMA D2D handoff for blk.40 draft hn_ (64 KiB/beat):
+//   - protect_hn1: GPU1 st1 waits on ev_dma_done[1][prev_slot] before overwriting e1->hn_+dh.
+//   - send_hn_to_gpu0: GPU1 st1 bumps monotonic pp_hn_seq_tx1[slot] & forks dma_st[1] to push
+//     e1->hn_+dh -> pp_hn_inbox0[slot] and 4B pp_hn_flag0[slot] on GPU0 (0 host sync!).
+//   - wait_hn_dma_done: host-synchronizes ev_dma_done[1][slot] for clean exit drain.
+//   - recv_hn_on_gpu0: GPU0 draft stream waits on pp_hn_flag0[slot] and copies pp_hn_inbox0[slot] -> hn0.
+bool sym_pp_protect_hn1(int prev_slot, void* st1) noexcept;
+bool sym_pp_send_hn_to_gpu0_async(int slot, const float* hn1, size_t bytes, void* st1) noexcept;
+void sym_pp_wait_hn_dma_done(int slot) noexcept;
+bool sym_pp_recv_hn_on_gpu0_async(int slot, float* hn0, size_t bytes, void* st0) noexcept;
+
 // Direct DMA D2D synchronous handoff for large single-stream eval/prefill (bypasses host copy).
 bool sym_pp_copy_r_direct_d2d(const float* r0, void* st0, float* r1, void* st1, size_t bytes) noexcept;
 
-// Wave M1B (O-22) + Wave M3 (O-22b/22c): Single-stream dual-S80 split U3 lm_head (1940+1940 full vocab,
-// and 1024+1024 blk.40 draft vocab reusing GPU0's resident [0..1940) mirror with 0 extra VRAM / 0 copies!).
+// Wave M1B (O-22) + Wave M3 (O-22b/22c): Single-stream dual-S80 split U3 lm_head (1940+1940).
 bool sym_lmhead_split_ensure(const ImmaU4DenseMeta& w_gpu1) noexcept;
 bool sym_lmhead_launch_gpu0(int rows, int logical_n_out, float out_scale, void* st0,
                             int split_blocks_override = 0) noexcept;
@@ -109,7 +120,7 @@ bool sym_lmhead_run_gpu1(const ImmaU4DenseMeta& w_gpu1, const float* x_gpu1, int
                          int split_blocks_override = 0) noexcept;
 void sym_lmhead_abort_gpu0_wait(void* st1) noexcept;
 
-// Wave M4-E1: Multi-row Batched blk.40 MTP draft helpers (m in [2..4] non-contiguous seqs).
+// Wave M4-E1 + Wave N4-A: Multi-row Batched blk.40 MTP draft helpers (m in [1..4] non-contiguous seqs).
 struct SymMtpHPtrs {
     const float* p[4];
 };
@@ -117,7 +128,19 @@ bool sym_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs h_ptrs,
                             const float* w_enorm, const float* w_hnorm,
                             float* eh_in, int n_embd, int hc, int m, float eps,
                             void* stream) noexcept;
+// Wave N4-A (X-Ray Mine B): Device-side 4-pointer table staged outside DRBT graph (0 copy2, 0 graph-key blowup!).
+bool sym_pp_stage_drbt_hptrs(int slot, const SymMtpHPtrs& h_ptrs, void* st1,
+                             const float* const** out_d_ptrs) noexcept;
+bool sym_mtp_eh_concat_dptrs(const float* e, const float* const* d_h_ptrs,
+                             const float* w_enorm, const float* w_hnorm,
+                             float* eh_in, int n_embd, int hc, int m, float eps,
+                             void* stream) noexcept;
 bool sym_pp_draft_picks_buf(void** out_d, void** out_h, int* out_cap) noexcept;
+// Wave CDM-9B (B1): GPU 1->streams broadcast of compact [tot_rows, n_embd] embeddings in cur_in
+// into [tot_rows, streams, n_embd] in r_out (4x smaller H2D & 0 redundant CPU stream memcpy).
+bool sym_pp_broadcast_hc_rows(const float* cur_in, float* r_out,
+                              int tot_rows, int streams, int n_embd,
+                              void* stream) noexcept;
 
 // Plan B: Symmetric 40-layer 128+128 EP=2 registry & bidirectional execution (owner_dev in {0, 1}).
 bool sym_ep2_register(const SymEp2Context& ctx,
@@ -157,15 +180,24 @@ bool musa_sym_pp_bgen_step(strata::poly::Engine& e, void* session,
 
 inline bool sym_pp_enabled_by_env() noexcept { return false; }
 inline bool sym_ep2_enabled_by_env() noexcept { return false; }
+inline bool sym_pp_gpu0_draft_enabled_by_env() noexcept { return false; }
 inline bool sym_pp_is_ready() noexcept { return false; }
 inline bool sym_ep2_is_ready() noexcept { return false; }
+inline bool sym_pp_protect_hn1(int, void*) noexcept { return false; }
+inline bool sym_pp_send_hn_to_gpu0_async(int, const float*, size_t, void*) noexcept { return false; }
+inline void sym_pp_wait_hn_dma_done(int) noexcept {}
+inline bool sym_pp_recv_hn_on_gpu0_async(int, float*, size_t, void*) noexcept { return false; }
 inline const SymEp2Context* sym_ep2_lookup(const void*, int, int*) noexcept { return nullptr; }
 struct SymMtpHPtrs {
     const float* p[4];
 };
 inline bool sym_mtp_eh_concat_ptrs(const float*, SymMtpHPtrs, const float*, const float*,
                                    float*, int, int, int, float, void*) noexcept { return false; }
+inline bool sym_pp_stage_drbt_hptrs(int, const SymMtpHPtrs&, void*, const float* const**) noexcept { return false; }
+inline bool sym_mtp_eh_concat_dptrs(const float*, const float* const*, const float*, const float*,
+                                    float*, int, int, int, float, void*) noexcept { return false; }
 inline bool sym_pp_draft_picks_buf(void**, void**, int*) noexcept { return false; }
+inline bool sym_pp_broadcast_hc_rows(const float*, float*, int, int, int, void*) noexcept { return false; }
 
 #endif
 

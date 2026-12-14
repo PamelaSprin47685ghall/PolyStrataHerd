@@ -907,6 +907,13 @@ void qprefetch(Qwen35*, int, int) {} // Resident compressed planes require no na
 
 // Native-only combinations never allocate compressed planes. Once a slot has
 // compressed planes, none of its forwards or archives enter the native owner.
+inline bool q4_prep5in1_heads_ok(int n_head, int n_kv) noexcept {
+    return (n_head == 16 && n_kv == 2) || (n_head == 8 && n_kv == 1);
+}
+#if defined(__MUSA_BUILD__)
+extern "C" void herd_musa_sym_tp2_on_q4_geometry(void* qwen4_ptr) noexcept __attribute__((weak));
+#endif
+
 bool q4compressed(const Qwen4* e) {
     return e->opt_.kv_format == KvFmt::kQ8_0 && !e->basinkv_on() && !e->kv_ring();
 }
@@ -923,6 +930,9 @@ void q4geometry(Qwen4* e) {
     if (!q4compressed(e)) {
         if (std::getenv("HERD_SEAM_TRACE"))
             std::fprintf(stderr, "[herd] Qwen4 native KV (--kv is not q8_0, BasinKV, or streamed KV)\n");
+#if defined(__MUSA_BUILD__)
+        if (herd_musa_sym_tp2_on_q4_geometry) herd_musa_sym_tp2_on_q4_geometry(e);
+#endif
         return;
     }
     if (e->head_dim_ != 256 || e->n_head_ / e->n_kv_ > 8)
@@ -935,6 +945,9 @@ void q4geometry(Qwen4* e) {
              ratio > e->idx_top_k_ || e->idx_top_k_ % ratio))
             fail("Qwen4 (qwen4exp) incompatible QSA indexer geometry");
     }
+#if defined(__MUSA_BUILD__)
+    if (herd_musa_sym_tp2_on_q4_geometry) herd_musa_sym_tp2_on_q4_geometry(e);
+#endif
 }
 
 Cache q4cache(Qwen4* e, const Qwen4::Block& b, int seq) {
@@ -985,7 +998,7 @@ extern "C" void herd_musa_pre_engine_destroy(void* engine_ptr) noexcept __attrib
 #endif
 
 void q4_hot_tail_init(Qwen4* e) {
-    if (!q4_hot_tail_enabled() || !saw() || e->head_dim_ != 256 || e->n_head_ != 16 || e->n_kv_ != 2)
+    if (!q4_hot_tail_enabled() || !saw() || e->head_dim_ != 256 || !q4_prep5in1_heads_ok(e->n_head_, e->n_kv_))
         return;
     {
         std::lock_guard<std::mutex> lk(q4_hot_tail_mu());
@@ -1324,7 +1337,7 @@ void q4alloc(Qwen4* e) {
         if (layout != KvLayout::turbo3v)
             st.query.get(size_t(std::max(e->rows_, 16)) * size_t(e->n_head_) * size_t(e->head_dim_) * sizeof(float));
     }
-    if (saw() && e->opt_.batch != 0 && e->n_head_ == 16 && e->n_kv_ == 2) {
+    if (saw() && e->opt_.batch != 0 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_)) {
         const size_t slice = size_t(2) * e->n_head_ * herd::turbo3::saw_record_floats(int(e->opt_.max_context));
         const size_t arena = e->score_floats_;
         if (8 * slice > arena && 7 * slice <= arena) {
@@ -1360,17 +1373,22 @@ void q4alloc(Qwen4* e) {
     }
 }
 
+bool q4_saw4_store_rows_ready(const Qwen4* e, int n) noexcept {
+    return n > 1 && n <= RowCaches::kMax && e->at_ && saw();
+}
+
 void (*original_q4store)(Qwen4*, Qwen4::Block&, int64_t, int, bool);
 void q4store(Qwen4* e, Qwen4::Block& b, int64_t pos, int n, bool projected) {
     if (!q4compressed(e)) return original_q4store(e, b, pos, n, projected);
     // Wave M10-N3 (DRWB): Multi-sequence batched KV store when rows_of_ is active (blk.40 commit).
     // Uses 1x lin_mixed + 1x head_norm_rope_rows + 1x store_kv_rows (0 new GPU kernels, 0-ULP exact).
-    if (e->rows_of_ && e->n_rows_of_ == n && n > 1 && n <= RowCaches::kMax && e->at_ && saw()) {
+    if (e->rows_of_ && e->n_rows_of_ == n && q4_saw4_store_rows_ready(e, n)) {
         bool any_hot = false;
 #if defined(__MUSA_BUILD__)
         const ptrdiff_t b_idx_r = &b - e->blocks_.data();
         const int il_r = (b_idx_r >= 0 && b_idx_r < ptrdiff_t(e->blocks_.size())) ? int(b_idx_r) : -1;
-        if (il_r >= 0) {
+        // The draft block is not part of the hot-tail arena.
+        if (il_r >= 0 && il_r < e->n_layer_) {
             for (int r = 0; r < n; ++r) {
                 uint16_t *hk = nullptr, *hv = nullptr;
                 if (q4_hot_tail_ptrs(e, il_r, e->rows_of_[r].seq, hk, hv)) {
@@ -1793,7 +1811,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
     }();
     const bool use_qsa_5in1_rows = qsa_5in1_on && !any_sparse && bh::q4_batch_attn_graph &&
         pair_only && saw() && at && n >= 1 && n <= 8 &&
-        dim == 256 && e->n_head_ == 16 && e->n_kv_ == 2 &&
+        dim == 256 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_) &&
         (b.idx_block <= 0 || (e->idx_dim_ == 128 && b.idx_block <= 31));
     if (use_qsa_5in1_rows) {
         const auto& graph = *bh::q4_batch_attn_graph;
@@ -1812,7 +1830,8 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
             &plan->k, &plan->v,
             b.idx_block > 0 ? e->idx_kraw_ : nullptr,
             b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
-            idx_rows, b.idx_block, e->n_rot_, e->theta_scale_, e->rms_eps_, n, at, e->st_);
+            idx_rows, b.idx_block, e->n_rot_, e->theta_scale_, e->rms_eps_, n, at, e->st_,
+            e->n_head_, e->n_kv_);
         if (shape.dense_splits)
             herd::turbo3::attend_saw4_device(plan->dense, graph.slots, std::min(4, n - graph.slots + 1),
                                              shape.dense_splits, e->n_kv_, scale, e->st_);
@@ -1870,7 +1889,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
     // (score_need <= score_floats || overflow)) so we NEVER fall into per-row fallback.
     const bool use_qsa_5in1_rows_host = !bh::q4_batch_attn_graph && qsa_5in1_on &&
         !any_sparse && pair_only && saw() && at && n >= 2 && n <= 8 &&
-        dim == 256 && e->n_head_ == 16 && e->n_kv_ == 2 &&
+        dim == 256 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_) &&
         (b.idx_block <= 0 || (e->idx_dim_ == 128 && b.idx_block <= 31)) &&
         dense_rows == n && !any_images && (score_need <= score_floats || overflow);
     if (use_qsa_5in1_rows_host) {
@@ -1892,7 +1911,8 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
             host_skc, host_svc,
             b.idx_block > 0 ? e->idx_kraw_ : nullptr,
             b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
-            idx_rows, b.idx_block, e->n_rot_, e->theta_scale_, e->rms_eps_, n, at, e->st_);
+            idx_rows, b.idx_block, e->n_rot_, e->theta_scale_, e->rms_eps_, n, at, e->st_,
+            e->n_head_, e->n_kv_);
     }
 #else
     constexpr bool use_qsa_5in1_rows_host = false;
@@ -2056,7 +2076,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
         }
         if (seqs.n) herd::turbo3::attend_seqs_turbo3(seqs, dim, e->n_head_, e->n_kv_, scale, e->st_);
         if (compact_count) {
-            if (e->n_head_ != 16 || e->n_kv_ != 2 ||
+            if (!q4_prep5in1_heads_ok(e->n_head_, e->n_kv_) ||
                 !bh::qh::decode_slots(compact, compact_count, e->score_, score_floats, scale, e->st_)) {
                 for (int k = 0; k < compact_count; ++k) {
                     const auto& row = compact[k].rows;
@@ -2134,11 +2154,20 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
         const char* v = std::getenv("HERD_MUSA_QSA_5IN1");
         return !(v && v[0] == '0' && v[1] == '\0');
     }();
+    // Wave CDM-13C: Allow sparse QSA (ctx > qsa_dense_limit) to reuse fused Q/K/V/idx_k prep
+    // while computing idx_q_proj + head_norm_rope(idx_q) and preserving exact sparse topk attention!
+    static const bool qsa_sparse_fused_prep_on = [] {
+        const char* v = std::getenv("HERD_MUSA_QSA_SPARSE_FUSED_PREP");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    const bool allow_sparse_fused =
+        !sparse || (qsa_sparse_fused_prep_on && b.idx_block > 0 && b.idx_q_proj.p != nullptr &&
+                    b.idx_q_norm.p != nullptr);
     bool hot_tail_prepared = false;
-    // Wave M6-C: 1-launch zero-barrier QSA mixed3/4 projection + q4_prep_5in1 fusion via zero-coupled dlsym C ABI!
+    // Wave M6-C + Wave CDM-13C: 1-launch zero-barrier QSA mixed3/4 projection + q4_prep_5in1 fusion via zero-coupled dlsym C ABI!
     // Eliminates 10+1 q4_prep_5in1 launches, 10+1 CDM CsFences, and all qg_[Q]/kraw_/v_/idx_kraw_ DRAM round-trips.
-    if (qsa_5in1_single_on && saw() && !axes && !sparse && (n == 1 || n == 2) &&
-        e->head_dim_ == 256 && e->n_head_ == 16 && e->n_kv_ == 2 && e->xn_ &&
+    if (qsa_5in1_single_on && saw() && !axes && allow_sparse_fused && (n == 1 || n == 2) &&
+        e->head_dim_ == 256 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_) && e->xn_ &&
         (b.idx_block <= 0 || (e->idx_dim_ == 128 && b.idx_block <= 31))) {
         bool hachi_may_run = false;
         if (providers[1] && bh::images(*e, e->bound()).empty()) {
@@ -2201,7 +2230,13 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
                 if (hot_k && hot_v && e->recording_) {
                     q4_hot_tail_set_state(e, e->bound(), kHotTailHotAhead);
                 }
-                q4apply(e, b, c, e->bound(), il, 0, pos, n, at, room, b.idx_pool, false, false, true,
+                if (sparse) {
+                    e->lin(b.idx_q_proj, e->xn_, e->idx_qraw_, n, e->xq_);
+                    head_norm_rope(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_,
+                                   e->idx_heads_, e->n_rot_, e->theta_scale_, first, n, e->rms_eps_,
+                                   e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
+                }
+                q4apply(e, b, c, e->bound(), il, 0, pos, n, at, room, b.idx_pool, sparse, false, true,
                         hot_k, hot_v);
                 q4project_out(e, b, n);
                 return;
@@ -2238,8 +2273,8 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
         }
     }
 #if defined(__MUSA_BUILD__)
-    if (qsa_5in1_single_on && saw() && !axes && !sparse && n >= 1 && n <= 8 &&
-        e->head_dim_ == 256 && e->n_head_ == 16 && e->n_kv_ == 2 &&
+    if (qsa_5in1_single_on && saw() && !axes && allow_sparse_fused && n >= 1 && n <= 8 &&
+        e->head_dim_ == 256 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_) &&
         (b.idx_block <= 0 || (e->idx_dim_ == 128 && b.idx_block <= 31))) {
         bool hachi_may_run = false;
         if (providers[1] && bh::images(*e, e->bound()).empty()) {
@@ -2276,7 +2311,7 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
                     b.idx_block > 0 ? b.idx_raw_ring : nullptr,
                     b.idx_block > 0 ? b.idx_pool : nullptr,
                     b.idx_block, e->n_rot_, e->theta_scale_, pos, first, e->rms_eps_, at, e->st_,
-                    hot_k, hot_v);
+                    hot_k, hot_v, e->n_head_, e->n_kv_);
             } else {
                 herd::saw4::q4_prep_5in1_window_musa(
                     e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
@@ -2286,9 +2321,14 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
                     b.idx_block > 0 ? b.idx_raw_ring : nullptr,
                     b.idx_block > 0 ? b.idx_pool : nullptr,
                     b.idx_block, e->n_rot_, e->theta_scale_, pos, first, n, e->rms_eps_, at, e->st_,
-                    hot_k, hot_v);
+                    hot_k, hot_v, e->n_head_, e->n_kv_);
             }
-            q4apply(e, b, c, e->bound(), il, 0, pos, n, at, room, b.idx_pool, false, false, true,
+            if (sparse) {
+                head_norm_rope(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_,
+                               e->idx_heads_, e->n_rot_, e->theta_scale_, first, n, e->rms_eps_,
+                               e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
+            }
+            q4apply(e, b, c, e->bound(), il, 0, pos, n, at, room, b.idx_pool, sparse, false, true,
                     hot_k, hot_v);
             q4project_out(e, b, n);
             return;
@@ -3387,6 +3427,14 @@ void copy_seq(Engine* e, int from, int to) {
 } // namespace
 
 #if defined(__MUSA_BUILD__)
+// Admit only stores to the Qwen4 draft block. Main blocks can have a hot tail.
+extern "C" __attribute__((visibility("default"))) bool herd_q4_saw4_draft_rows_ready(
+    const void* engine_ptr, int n) noexcept {
+    const auto* q4 = dynamic_cast<const strata::poly::Qwen4*>(
+        static_cast<const strata::poly::Engine*>(engine_ptr));
+    return original_q4store && q4 && q4compressed(q4) && q4_saw4_store_rows_ready(q4, n);
+}
+
 extern "C" __attribute__((visibility("default"))) void herd_q4_hot_tail_prepare_single(
     void* engine_ptr, int seq, int64_t pos) noexcept {
     if (!engine_ptr) return;
@@ -3524,7 +3572,7 @@ bool plan_batch_graph(strata::poly::Engine& base, const strata::poly::Engine::Ro
     auto cfg = base_cfg;
     if (!cfg.enabled) return false;
     auto& e = *q4;
-    if (e.n_kv_ != 2 || e.n_head_ != 16 || e.head_dim_ != 256 || slots < 1 || slots > 8 ||
+    if (!q4_prep5in1_heads_ok(e.n_head_, e.n_kv_) || e.head_dim_ != 256 || slots < 1 || slots > 8 ||
         count < slots || count > std::min(e.rows_, std::min(16, slots + 8))) return false;
     int groups = 0;
     for (int i = 0; i < count; ++groups) i += causal_rows(rows, i, count);
@@ -3633,7 +3681,7 @@ bool multi_draft_active_v2(const strata::poly::Engine& base) {
     const auto* e = dynamic_cast<const strata::poly::Qwen4*>(&base);
     static const auto base_cfg = bh::qh::parse_config_from_env();
     return e && saw() && providers[1] && base_cfg.enabled && q4compressed(e) &&
-        e->opt_.batch && e->rows_ >= 4 && e->n_kv_ == 2 && e->n_head_ == 16 && e->head_dim_ == 256;
+        e->opt_.batch && e->rows_ >= 4 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_) && e->head_dim_ == 256;
 }
 
 void prepare_batch_step_v2(strata::poly::Engine& engine, const int* slots, int count, uint32_t offers_packed) {

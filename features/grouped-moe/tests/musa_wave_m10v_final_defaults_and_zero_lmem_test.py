@@ -865,14 +865,15 @@ def simulate_kv2_launch_gate(
     launch_idx = fn_body.find("<<<")
     if launch_idx < 0:
         raise AssertionError("ov_try_launch_saw4_window2_hot missing kernel launch <<<")
-    guard_region = fn_body[:launch_idx]
+    # Keep whole braces: the first launch can be inside the DP4A vs FP32
+    # selection. Only rejection guards determine admission.
+    guard_region = fn_body
 
     pos = 0
-    n = len(guard_region)
-    while pos < n:
+    while pos < launch_idx:
         m = re.search(
             r"\bif\s*\(|\b(?:const\s+)?int\s+(\w+)\s*=\s*([^;]+);",
-            guard_region[pos:],
+            guard_region[pos:launch_idx],
         )
         if not m:
             break
@@ -1401,7 +1402,8 @@ def audit_v3_kv2_default_off(attn_src: str) -> List[str]:
         r"ov_saw_skinny_window2_hot\s*(?:<[^>]+>)?\s*<<<\s*"
         r"dim3\s*\(\s*kv_heads\s*,\s*skinny_splits\s*,\s*pairs\s*\)\s*,\s*256\b"
     )
-    if not geom_re.search(launch_fn.body):
+    launches = re.findall(r"\bov_saw_skinny_window2_hot\s*(?:<[^>]+>)?\s*<<<", launch_fn.body)
+    if not launches or len(geom_re.findall(launch_fn.body)) != len(launches):
         errs.append(
             "V3_KV2_LAUNCH_GEOM: expected ov_saw_skinny_window2_hot<<<dim3(kv_heads, skinny_splits, pairs), 256, ...>>>"
         )

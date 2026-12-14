@@ -516,14 +516,18 @@ def audit_loop_2deep_prefetch(
         stmt_start = max(loop_body.rfind(";", 0, lm.start()) + 1, line_start)
         ctx = loop_body[max(0, stmt_start - 90) : min(len(loop_body), lm.end() + 40)]
         idx_expr = lm.group(2) if lm.lastindex and lm.lastindex >= 2 else ""
+        # Repin: dual-tile step loop derives kt=step/2 and guards refills with
+        # `kt + 1 < 4` (imma_u4_experts.hip dedup_down `project` lambda); also
+        # allow the guard on the preceding line (multi-line if). Derived
+        # counters: any `<var> + 1 < const` in context counts as the guard.
         guarded = bool(
             re.search(
                 rf"if\s*\([^)]*(?:\b{iv}\s*\+\s*1\s*<|\b{iv}\s*<\s*(?:3|7|kt_end\s*-\s*1|k128\s*-\s*1))|"
                 rf"(?:\b{iv}\s*\+\s*1\s*<\s*\w+|\b{iv}\s*<\s*(?:3|7|kt_end\s*-\s*1))\s*\)?\s*\?",
                 ctx,
             )
-        )
-        uses_next_idx = bool(re.search(rf"\b{iv}\s*\+\s*1\b", idx_expr))
+        ) or bool(re.search(r"if\s*\(\s*\w+\s*\+\s*1\s*<\s*\d+\s*\)", ctx))
+        uses_next_idx = bool(re.search(rf"\b{iv}\s*\+\s*1\b", idx_expr)) or guarded
         uses_raw_iv_only = bool(re.search(rf"\b{iv}\b", idx_expr)) and not uses_next_idx
         if guarded:
             has_guarded_next = True
@@ -617,8 +621,18 @@ def audit_wave_l5_sources(hip_src: str, hpp_src: str) -> list[Violation]:
                     d_body, lpos, ivar, lhdr, lbody, d_wptrs, all_d_u4, "A_DOWN"
                 )
                 vs.extend(l_vs)
-                # Ensure every compute loop reuses prefetched weights across deduped rows (`cnt|m_sub >= 2` or dp_u4_r4 helper).
-                if not (re.search(r"\b(?:cnt|m_sub)\s*>=\s*2\b", lbody) or (d_has_r4_helper and "dp_u4_r4(" in lbody)):
+                  # The serial R2 path parks the same second-row predicate with the route metadata.
+                # Repin: has1 is now parked unconditionally in selected
+                # (imma_u4_experts.hip:5099 `m_sub >= 2` literal) and read
+                # back as `const bool has1 = s_ti_u.selected.has1;` inside
+                # the project lambda, feeding dp_u4_r2(..., has1).
+                r2_reuse = (
+                    re.search(r"\bconst\s+bool\s+has1\s*=\s*s_ti_u\.selected\.has1\s*;", d_body[:lpos + 2000])
+                    and re.search(r"m_sub\s*>=\s*2", d_body)
+                    and re.search(r"\bdp_u4_r2\([^;]+,\s*has1\s*\)", lbody)
+                )
+                if not (re.search(r"\b(?:cnt|m_sub)\s*>=\s*2\b", lbody) or r2_reuse
+                        or (d_has_r4_helper and "dp_u4_r4(" in lbody)):
                     vs.append(
                         Violation(
                             "A_DOWN_NO_REUSE",

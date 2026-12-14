@@ -44,7 +44,8 @@ Ordered requirement contract (N = 4 primary groups):
          1. `imma_u3_g256_dense_rN_prequant_kernel`
          2. `imma_u3_g256_dense_rN_argmax_kernel`
          3. `imma_u3_g256_dense_rN_argmax_range_kernel`
-     - Each kernel MUST preload initial chunk (`step == 0`) weight `wa` from `wp[0]` BEFORE the
+     - Streamed argmax variants load three uint4 per step and consume four packed triples.
+     - The unrolled schedule must preload initial chunk (`step == 0`) weight `wa` from `wp[0]` BEFORE the
        weight compute loop, keep `#pragma unroll 1`, declare <= 3 `uint4` weight variables
        (strictly 0-extra-VGPR in-place reuse of `wa`/`wbv`/`wcv`, no `wa_nxt`/`wbv_nxt`), and
        have ZERO non-`__shared__` local arrays.
@@ -66,12 +67,15 @@ Usage:
 
 from __future__ import annotations
 
+import functools
 import math
 import pathlib
 import random
 import re
 import struct
+import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
@@ -618,6 +622,110 @@ def audit_o20b_router32_rN(repack_src: str) -> list[str]:
     return errs
 
 
+# Record actual weight reads and the (packed triple, activation offset) handed to
+# the dot. N3 checks the full CTA, including metadata, swaps and the epilogue.
+_STREAM_TRACE = r'''
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+struct uint4 { uint32_t x, y, z, w; };
+static uint4 weights[12 * 256];
+static int lane, reads, dots, active_rows;
+static uint4 load(const uint4* p, size_t index) {
+    const auto at = p - weights + index;
+    if (reads >= 12 || at != size_t(lane + 256 * reads)) throw "weight address or count";
+    ++reads;
+    return weights[at];
+}
+template<int Rows, int Stride>
+static void u3_dp12_u4_rN(uint32_t a, uint32_t b, uint32_t c, const uint32_t* sx,
+                          int offset, int rem, uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3) {
+    static_assert(Stride == (Rows == 2 ? 260 : 132));
+    const int step = dots / 4;
+    const int in_step = dots % 4;
+    const int first = dots * 3;
+    if (a != first || b != first + 1 || c != first + 2) throw "packed words";
+    if (reads != 3 * step + (in_step == 0 ? 2 : 3)) throw "prefetch distance";
+    int want = (lane % 4) * (Stride / 4) + (Rows == 2 ? (step % 2) * 32 : 0) + in_step * 8;
+    if (rem != active_rows || offset != want) throw "activation address or tail";
+    ++dots;
+}
+@HELPER@
+template<int R> static void trace(int tid, int rem) {
+    const int k4 = tid & 3;
+    constexpr int kRowStride = R == 2 ? 260 : 132;
+    struct { uint32_t sx[R * kRowStride]; } u{};
+    uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    const uint4* wp = weights + tid;
+    for (int step = 0; step < 4; ++step) {
+        @ISSUE@
+    }
+}
+int main() {
+    for (lane = 0; lane < 256; ++lane) {
+        for (uint32_t i = 0; i < 12; ++i)
+            weights[lane + i * 256] = {4*i, 4*i+1, 4*i+2, 4*i+3};
+        for (active_rows = 1; active_rows <= 4; ++active_rows) {
+            for (int rows = 2; rows <= 4; rows += 2) {
+                if (active_rows > rows) continue;
+                reads = dots = 0;
+                try {
+                    if (rows == 2) trace<2>(lane, active_rows);
+                    else trace<4>(lane, active_rows);
+                    if (reads != 12 || dots != 16) throw "short read or missing dot";
+                } catch (const char* reason) {
+                    std::fprintf(stderr, "%s lane=%d rows=%d rem=%d", reason, lane, rows, active_rows);
+                    return 1;
+                }
+            }
+        }
+    }
+}
+'''
+
+
+@functools.lru_cache(maxsize=4)
+def _trace_stream_step(issue: str, helper: str) -> str:
+    # The host compiler does not implement mp_21 empty register constraints.
+    helper = re.sub(r'asm\s+volatile\(\s*""[^;]*;', '', helper)
+    helper = re.sub(r'\bwp\s*\[([^]]+)\]', r'load(wp, \1)', helper)
+    source = _STREAM_TRACE.replace('@HELPER@', helper).replace('@ISSUE@', issue)
+    with tempfile.TemporaryDirectory() as work:
+        exe = pathlib.Path(work) / 'trace'
+        build = subprocess.run(['c++', '-std=c++17', '-x', 'c++', '-', '-o', str(exe)],
+                               input=source, capture_output=True, text=True, timeout=20)
+        if build.returncode:
+            return build.stderr
+        test = subprocess.run([exe], capture_output=True, text=True, timeout=5)
+        return '' if not test.returncode else test.stderr or f'trace exited {test.returncode}'
+
+
+def audit_stream_step(src: str, kname: str) -> list[str]:
+    """Check the four-step argmax path without inferring work from call-site count."""
+    tag = f'O10B_{kname}_STREAM'
+    if kname not in U3_RN_KERNELS[1:]:
+        return [f'{tag}: prequant must retain cross-step prefetch']
+    try:
+        _, body, _ = extract_function(src, kname, require_global=True)
+        header, helper, _ = extract_function(src, 'u3_stream128_u4_rN')
+    except ValueError as exc:
+        return [f'{tag}: {exc}']
+    loop = re.search(r'for\s*\(\s*int\s+step\s*=\s*0\s*;\s*step\s*<\s*4\s*;\s*\+\+step\s*\)', body)
+    if not loop:
+        return [f'{tag}: expected four steps']
+    block, _ = extract_brace_block(body, loop.end())
+    issue, sep, _ = block[1:].partition('if (c == 1)')
+    if not sep or re.search(r'\b(return|continue|break)\b', block + helper):
+        return [f'{tag}: missing group boundary or early exit']
+    if re.search(r'\bwp\s*\[|\bu3_dp12_u4_rN\s*<', body):
+        return [f'{tag}: direct reads in addition to the streamed projection']
+    if find_non_shared_local_arrays(helper) or re.search(r'\batomic\w+\s*\(', helper):
+        return [f'{tag}: local array or atomic operation in stream']
+    decl = header[header.rfind('template'):].replace('__device__', '').replace('__forceinline__', '')
+    result = _trace_stream_step(issue, decl + helper)
+    return [f'{tag}: {result}'] if result else []
+
+
 def _audit_single_u3_rN_kernel(u4_src: str, kname: str) -> list[str]:
     errs: list[str] = []
     try:
@@ -654,6 +762,16 @@ def _audit_single_u3_rN_kernel(u4_src: str, kname: str) -> list[str]:
     if not re.search(r"#\s*pragma\s+unroll\s+1", pre_sec[-160:]):
         errs.append(f"O10B_{kname}_UNROLL1: missing `#pragma unroll 1` above weight loop")
 
+    if 'u3_stream128_u4_rN' in loop_blk:
+        errs.extend(audit_stream_step(u4_src, kname))
+    else:
+        errs.extend(_audit_unrolled_prefetch(kname, pre_sec, loop_blk))
+
+    return errs + _audit_group_accumulation(kname, loop_hdr, loop_blk)
+
+
+def _audit_unrolled_prefetch(kname: str, pre_sec: str, loop_blk: str) -> list[str]:
+    errs: list[str] = []
     # 2. Must preload initial chunk weight `wa` from `wp[0]` BEFORE the loop (forbids legacy 1-deep!)
     m_pre_wa = re.search(r"\buint4\s+(\w+)\s*=\s*wp\s*\[\s*0u?\s*\]", pre_sec)
     if not m_pre_wa:
@@ -748,6 +866,11 @@ def _audit_single_u3_rN_kernel(u4_src: str, kname: str) -> list[str]:
             if not inside_guard:
                 errs.append(f"O10B_{kname}_UNGUARDED_OOB: unguarded next-chunk read risks reading wp + 12*256 OOB!")
 
+    return errs
+
+
+def _audit_group_accumulation(kname: str, loop_hdr: str, loop_blk: str) -> list[str]:
+    errs: list[str] = []
     # 6. If flattened 4-step single loop, MUST reset `a0..a3 = 0u` after `g=0` group accumulation!
     is_flat_4 = bool(re.search(r"<\s*4\b", loop_hdr))
     if is_flat_4:
@@ -762,6 +885,25 @@ def _audit_single_u3_rN_kernel(u4_src: str, kname: str) -> list[str]:
             errs.append(f"O10B_{kname}_GROUP_META: loop must select wm.x (g=0) and wm.y (g=1)")
 
     return errs
+
+
+def _check_stream_faults(src: str) -> list[str]:
+    errors = []
+    _, helper, _ = extract_function(src, 'u3_stream128_u4_rN')
+    faults = (
+        ('tail', 'wp[stride * 2u]', 'wp[stride * 3u]', 'weight address'),
+        ('carry', 'w0 = a.w;', 'w0 = b.w;', 'packed words'),
+        ('activation', 'c * 8;', 'c * 7;', 'activation address'),
+        ('early-exit', 'if (c == 0)', 'if (c == 3) return; if (c == 0)', 'early exit'),
+    )
+    # Mutate only this helper. Other U3 paths use the same local names.
+    clean = strip_comments(src)
+    for tag, old, new, diagnostic in faults:
+        changed = helper.replace(old, new, 1)
+        findings = audit_stream_step(clean.replace(helper, changed, 1), U3_RN_KERNELS[1])
+        if changed == helper or not any(diagnostic in e for e in findings):
+            errors.append(f'{tag}: expected {diagnostic}, got {findings}')
+    return errors
 
 
 def audit_o10b_u3_rN(u4_src: str) -> list[str]:
@@ -2001,6 +2143,7 @@ def main() -> int:
         ("R1.LIVE_O20A (Router64+ShGU)",  audit_o20a_router64(repack_src, seams_src)),
         ("R2.LIVE_O20B (Router32 rN)",    audit_o20b_router32_rN(repack_src)),
         ("R3.LIVE_O10B (3x u3_rN)",       audit_o10b_u3_rN(u4_src)),
+        ("R3.STREAM (4 faults)",           _check_stream_faults(u4_src)),
     ]
 
     total_errs = 0

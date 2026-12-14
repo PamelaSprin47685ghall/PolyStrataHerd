@@ -309,6 +309,12 @@ void leap_q4_ple_conv_res_verify(const PleVerifyPlan& plan, float* ple_ws,
 void leap_q4_ple_conv_res_verify_device(const PleVerifyPlan* plan, int slots, float* ple_ws,
     const float* conv_in, const float* gated, const float* w_conv, float* hidden,
     int channels, int conv_k, int dil, void* stream, bool v2);
+void leap_q4_ple_gate_norm_conv_verify(const PleVerifyPlan& plan, float* ple_ws,
+    const float* ple_k, const float* ple_v, const float* w_nk, const float* w_nq, const float* w_nc,
+    const float* w_conv, float* hidden, int n_embd, int hc, int conv_k, int dil, float eps, void* stream);
+void leap_q4_ple_gate_norm_conv_verify_device(const PleVerifyPlan* plan, int slots, float* ple_ws,
+    const float* ple_k, const float* ple_v, const float* w_nk, const float* w_nq, const float* w_nc,
+    const float* w_conv, float* hidden, int n_embd, int hc, int conv_k, int dil, float eps, void* stream);
 void leap_q4_ple_keep(const PleVerifyPlan& plan, const float* ple_ws, std::uint32_t kept_packed,
     int channels, int hist_len, void* stream, bool v2);
 

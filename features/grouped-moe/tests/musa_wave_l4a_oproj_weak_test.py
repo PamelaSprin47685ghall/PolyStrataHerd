@@ -527,10 +527,12 @@ def audit_r1_r2_oproj_sk4(imma_u4_src: str) -> None:
         "[R2:imma_u4_dense_decode] Must be guarded inside `#if defined(__MUSA_BUILD__)`"
     )
     dense_clean = strip_comments(dense_fn)
-    f32_branch = extract_brace_block(
-        dense_clean,
-        "if (rows >= 1 && rows <= 4 && !xq && x && w.n_in == 4096",
+    f32_anchor = (
+        "if (rows >= 1 && rows < wo_preq_min_rows && !xq && x && w.smooth_off == 0u && w.n_in == 4096"
+        if "rows < wo_preq_min_rows" in dense_clean
+        else "if (rows >= 1 && rows <= 4 && !xq && x && w.smooth_off == 0u && w.n_in == 4096"
     )
+    f32_branch = extract_brace_block(dense_clean, f32_anchor)
     f32_k1, f32_g1, f32_b1 = _extract_rows1_kernel_in_dispatch(f32_branch, "R2:f32_4096")
     assert is_div32_expr(f32_g1) and not is_div64_expr(f32_g1), (
         f"[R2:f32_4096] `rows == 1` MUST launch `n_pad / 32` (64 CTAs), got grid={f32_g1!r}"
@@ -555,7 +557,9 @@ def audit_r1_r2_oproj_sk4(imma_u4_src: str) -> None:
         "[R2:imma_u4_dense_decode_mulsig] Must be guarded inside `#if defined(__MUSA_BUILD__)`"
     )
     mulsig_clean = strip_comments(mulsig_fn)
-    mulsig_branch = extract_brace_block(mulsig_clean, "if (rows <= 4)")
+    m_ms_r4 = re.search(r"if\s*\(\s*rows\s*<=\s*4(?:\s*&&\s*!\s*\([^)]*\))?\s*\)", mulsig_clean)
+    assert m_ms_r4 is not None, "[R2:imma_u4_dense_decode_mulsig] Missing `if (rows <= 4 ...)` branch"
+    mulsig_branch = extract_brace_block(mulsig_clean[m_ms_r4.start():], m_ms_r4.group(0))
     ms_k1, ms_g1, ms_b1 = _extract_rows1_kernel_in_dispatch(mulsig_branch, "R2:mulsig_4096")
     assert is_div32_expr(ms_g1) and not is_div64_expr(ms_g1), (
         f"[R2:mulsig_4096] `rows == 1` MUST launch `n_pad / 32` (64 CTAs), got grid={ms_g1!r}"
@@ -1487,7 +1491,7 @@ imma_u4_moe_decode_gu_sk2_256_kernel(const void* const* __restrict__ d_slots_lay
 
 bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, const void* xq,
                           float* y, int rows, void* stream, float out_scale) {
-    if (rows >= 1 && rows <= 4 && !xq && x && w.n_in == 4096 && n_pad >= 1024 &&
+    if (rows >= 1 && rows <= 4 && !xq && x && w.smooth_off == 0u && w.n_in == 4096 && n_pad >= 1024 &&
         ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u)) {
         if (rows == 1) {
             imma_u4_c64_fw512_sk2_inline_f32_4096_r1_kernel<<<n_pad / 32, 512, 0, st>>>(

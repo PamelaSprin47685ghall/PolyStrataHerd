@@ -3946,6 +3946,19 @@ musa_route_top8_kernel(const float* __restrict__ logits, int n_expert,
     }
 }
 
+// Wave N1 (O-12): SmoothQuant FP16 per-channel scaling applied strictly AFTER writing gr_xn (CF-03 safe!).
+__device__ __forceinline__ float4 q4_gr_apply_smooth_f4(float4 x, const uint16_t* __restrict__ sm_ptr, int idx4) {
+    const uint2 p = reinterpret_cast<const uint2*>(sm_ptr)[idx4];
+    const uint16_t h0 = uint16_t(p.x & 0xffffu);
+    const uint16_t h1 = uint16_t(p.x >> 16);
+    const uint16_t h2 = uint16_t(p.y & 0xffffu);
+    const uint16_t h3 = uint16_t(p.y >> 16);
+    return {x.x * __half2float(*reinterpret_cast<const __half*>(&h0)),
+            x.y * __half2float(*reinterpret_cast<const __half*>(&h1)),
+            x.z * __half2float(*reinterpret_cast<const __half*>(&h2)),
+            x.w * __half2float(*reinterpret_cast<const __half*>(&h3))};
+}
+
 // Wave F4: Deferred previous-layer MoE combine + GR write fused directly into next-layer
 // GR RMSNorm + per-stream CompactX U8 quantization (n_embd == 2048, n_used == 8, hc == 4).
 // All 2x float4 vectors stay strictly in named scalar registers -> 0 local arrays = 0 LMEM!
@@ -3955,7 +3968,7 @@ __global__ void __launch_bounds__(256) q4_moe_combine_gr_norm_compact_musa_kerne
     const float* __restrict__ prev_inject, const float* __restrict__ w_norm,
     float* __restrict__ xn,
     uint32_t* __restrict__ seg_u32, float* __restrict__ seg_scales, uint32_t* __restrict__ seg_sums,
-    int n_embd, int n_used, int hc, float eps) {
+    int n_embd, int n_used, int hc, float eps, const uint16_t* __restrict__ w_smooth) {
     __shared__ float s_w[16];
     __shared__ float s_sg;
     __shared__ float s_wrms[8];
@@ -4030,6 +4043,13 @@ __global__ void __launch_bounds__(256) q4_moe_combine_gr_norm_compact_musa_kerne
     xn4[tid] = x0;
     xn4[256 + tid] = x1;
 
+    // Apply SmoothQuant scales strictly AFTER gr_xn write (CF-03: branch-2 gate aggregation reads gr_xn untouched).
+    if (w_smooth) {
+        const uint16_t* smooth_s = w_smooth + w_off;
+        x0 = q4_gr_apply_smooth_f4(x0, smooth_s, tid);
+        x1 = q4_gr_apply_smooth_f4(x1, smooth_s, 256 + tid);
+    }
+
     float am = fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x0.z), fabsf(x0.w)));
     am = fmaxf(am, fmaxf(fmaxf(fabsf(x1.x), fabsf(x1.y)), fmaxf(fabsf(x1.z), fabsf(x1.w))));
     am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
@@ -4083,7 +4103,7 @@ __global__ void __launch_bounds__(256) q4_gr_norm_compact_musa_kernel(
     const float* __restrict__ prev_inject, const float* __restrict__ w_norm,
     float* __restrict__ xn,
     uint32_t* __restrict__ seg_u32, float* __restrict__ seg_scales, uint32_t* __restrict__ seg_sums,
-    int n_embd, int hc, float eps) {
+    int n_embd, int hc, float eps, const uint16_t* __restrict__ w_smooth) {
     __shared__ float s_wmax[8];
     __shared__ float s_wrms[8];
     __shared__ uint32_t s_wsum[8];
@@ -4138,6 +4158,13 @@ __global__ void __launch_bounds__(256) q4_gr_norm_compact_musa_kernel(
     xn4[tid] = x0;
     xn4[256 + tid] = x1;
 
+    // Apply SmoothQuant scales strictly AFTER gr_xn write (CF-03: branch-2 gate aggregation reads gr_xn untouched).
+    if (w_smooth) {
+        const uint16_t* smooth_s = w_smooth + w_off;
+        x0 = q4_gr_apply_smooth_f4(x0, smooth_s, tid);
+        x1 = q4_gr_apply_smooth_f4(x1, smooth_s, 256 + tid);
+    }
+
     // Per-stream CompactX U8 quantization strictly in registers (zero xn re-read!)
     float am = fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x0.z), fabsf(x0.w)));
     am = fmaxf(am, fmaxf(fmaxf(fabsf(x1.x), fabsf(x1.y)), fmaxf(fabsf(x1.z), fabsf(x1.w))));
@@ -4188,7 +4215,8 @@ __global__ void __launch_bounds__(256) q4_gr_norm_compact_musa_kernel(
 bool q4_gr_norm_compact_musa(float* r, const float* block_out, const float* prev_inject,
                              const float* w_norm, float* xn,
                              uint32_t* seg_u32, float* seg_scales, uint32_t* seg_sums,
-                             int n_embd, int hc, int rows, float eps, bool write_prev, void* stream) {
+                             int n_embd, int hc, int rows, float eps, bool write_prev, void* stream,
+                             const uint16_t* w_smooth) {
     if (!r || !w_norm || !xn || !seg_u32 || !seg_scales || !seg_sums || !stream) return false;
     if (n_embd != 2048 || hc < 1 || hc > 8 || rows < 1) return false;
     if (write_prev && (!block_out || !prev_inject)) return false;
@@ -4199,10 +4227,10 @@ bool q4_gr_norm_compact_musa(float* r, const float* block_out, const float* prev
     const unsigned blocks = unsigned(rows * hc);
     if (write_prev) {
         q4_gr_norm_compact_musa_kernel<true><<<blocks, 256, 0, s>>>(
-            r, block_out, prev_inject, w_norm, xn, seg_u32, seg_scales, seg_sums, n_embd, hc, eps);
+            r, block_out, prev_inject, w_norm, xn, seg_u32, seg_scales, seg_sums, n_embd, hc, eps, w_smooth);
     } else {
         q4_gr_norm_compact_musa_kernel<false><<<blocks, 256, 0, s>>>(
-            r, nullptr, nullptr, w_norm, xn, seg_u32, seg_scales, seg_sums, n_embd, hc, eps);
+            r, nullptr, nullptr, w_norm, xn, seg_u32, seg_scales, seg_sums, n_embd, hc, eps, w_smooth);
     }
     check_launch("q4_gr_norm_compact_musa");
     return true;
@@ -4212,7 +4240,8 @@ bool q4_moe_combine_gr_norm_compact_musa(float* r, const float* fo, const float*
                                          const float* d, const float* w, const float* prev_inject,
                                          const float* w_norm, float* xn,
                                          uint32_t* seg_u32, float* seg_scales, uint32_t* seg_sums,
-                                         int n_embd, int n_used, int hc, int rows, float eps, void* stream) {
+                                         int n_embd, int n_used, int hc, int rows, float eps, void* stream,
+                                         const uint16_t* w_smooth) {
     if (!r || !fo || !sg || !d || !w || !prev_inject || !w_norm || !xn ||
         !seg_u32 || !seg_scales || !seg_sums || !stream) return false;
     if (n_embd != 2048 || n_used < 1 || n_used > 16 || hc < 1 || hc > 8 || rows < 1) return false;
@@ -4223,7 +4252,7 @@ bool q4_moe_combine_gr_norm_compact_musa(float* r, const float* fo, const float*
     const unsigned blocks = unsigned(rows * hc);
     q4_moe_combine_gr_norm_compact_musa_kernel<<<blocks, 256, 0, s>>>(
         r, fo, sg, d, w, prev_inject, w_norm, xn, seg_u32, seg_scales, seg_sums,
-        n_embd, n_used, hc, eps);
+        n_embd, n_used, hc, eps, w_smooth);
     check_launch("q4_moe_combine_gr_norm_compact_musa");
     return true;
 }

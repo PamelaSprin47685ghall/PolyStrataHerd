@@ -1444,7 +1444,7 @@ class TestWaveM2HardeningMetaQAMutations(unittest.TestCase):
                 "M14_missing_prime_stream_sync",
                 lambda s: sub_once(
                     s,
-                    "if (any_dr) (void)cudaStreamSynchronize(st1);",
+                    'if (any_dr) bgen_check_cuda(cudaStreamSynchronize(st1), "finish native draft prime");',
                     "/* missing sync! */",
                 ),
             ),

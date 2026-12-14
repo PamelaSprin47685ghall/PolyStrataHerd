@@ -61,6 +61,11 @@ import sys
 import unittest
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+if __package__:
+    from .musa_wave_m1b_o13_bgen_mtp_ring_test import expand_native_waits
+else:
+    from musa_wave_m1b_o13_bgen_mtp_ring_test import expand_native_waits
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 SEAMS_CPP = REPO_ROOT / "features" / "grouped-moe" / "src" / "seams.cpp"
 
@@ -299,6 +304,8 @@ def audit_seams_source(raw_src: str) -> AuditReport:
     except ValueError as e:
         return AuditReport({"R0_FUNC": (False, str(e))})
 
+    fn_body = expand_native_waits(fn_body)
+
     # Also gather any file-scope helper called by musa_sym_pp_bgen_mtp_tiktok (e.g., musa_b2_split_draft_enabled)
     helper_text = ""
     for m in re.finditer(r"\b(musa_b2_split_draft\w*|sym_b2_split_draft\w*)\s*\(\s*\)", fn_body):
@@ -365,7 +372,9 @@ def audit_seams_source(raw_src: str) -> AuditReport:
             raise ValueError("missing steady `for (int beat = 0; ...)` loop")
         loop_blk, _ = extract_brace_block(fn_body, fn_body.find("{", m_loop.end()))
         n2_blk, n3_blk, n2_if_pos = extract_if_else_branches(loop_blk, r"\bif\s*\(\s*N\s*==\s*2\s*\)")
-        pre_n2_loop = loop_blk[:n2_if_pos]
+        m_g0_n2 = re.search(r"\bif\s*\(\s*N\s*==\s*2\s*&&\s*use_gpu0_draft\s*\)", loop_blk)
+        pre_n2_end = m_g0_n2.start() if (m_g0_n2 and m_g0_n2.start() < n2_if_pos) else n2_if_pos
+        pre_n2_loop = loop_blk[:pre_n2_end]
         draft_lambda = extract_lambda_body(fn_body, "launch_draft_slot")
     except ValueError as e:
         res["R2_KEEP0_HOIST"] = (False, str(e))
@@ -380,7 +389,10 @@ def audit_seams_source(raw_src: str) -> AuditReport:
     emit_calls_pre = find_calls(pre_n2_loop, "emit_mtp_slot")
     keep0_calls_pre = find_calls(pre_n2_loop, "keep_gpu0")
     keep0_calls_n2 = find_calls(n2_blk, "keep_gpu0")
-    ev_sync_calls_n2 = find_calls(n2_blk, "cudaEventSynchronize")
+    def draft_waits(block: str):
+        return [(p, arg) for p, arg in find_calls(block, "cudaEventSynchronize") if arg.strip() == "ev_dr"]
+
+    ev_sync_calls_n2 = draft_waits(n2_blk)
 
     if not emit_calls_pre:
         r2_errs.append("missing emit_mtp_slot(cur, kept_cur) before if (N == 2)")
@@ -409,8 +421,8 @@ def audit_seams_source(raw_src: str) -> AuditReport:
             k_pre_w2 = find_calls(pre_w2, "keep_gpu0")
             k_w2 = find_calls(w2_blk, "keep_gpu0")
             k_w3 = find_calls(w3_blk, "keep_gpu0")
-            ev_w2 = find_calls(w2_blk, "cudaEventSynchronize")
-            ev_w3 = find_calls(w3_blk, "cudaEventSynchronize")
+            ev_w2 = draft_waits(w2_blk)
+            ev_w3 = draft_waits(w3_blk)
             if (
                 len(k_pre_w2) == 1 and len(k_w2) == 1 and len(k_w3) == 1
                 and bool(re.search(r"\bif\s*\(\s*b2_split_b\s*>\s*0\s*\)\s*\{[^}]*\bkeep_gpu0\s*\([^)]*\)\s*;[^}]*\bkeep0_done\s*=\s*true\s*;", pre_w2, re.S))
@@ -594,6 +606,8 @@ def audit_seams_source(raw_src: str) -> AuditReport:
             )
 
     # 4.2 N >= 3 branch MUST NOT launch GPU0 split lm_head or pass non-zero split_blocks
+    if draft_waits(n3_blk):
+        r4_errs.append("N >= 3 must use the previous stage1 completion, not a blocking draft wait")
     if find_calls(n3_blk, "sym_lmhead_launch_gpu0"):
         r4_errs.append("N >= 3 branch MUST NOT call sym_lmhead_launch_gpu0 (GPU0 is busy with stage0(nxt2)!)")
     for _, n3_dl_argstr in find_calls(n3_blk, "launch_draft_slot"):

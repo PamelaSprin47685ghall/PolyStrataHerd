@@ -1,3 +1,5 @@
+#include <atomic>
+#include <cuda_runtime.h>
 // Qwen4 compact GDN state port.  The codec and kernel are shared with Qwen35;
 // only the architecture binding, PLE verification state, and output gate differ.
 #include "qwen4.hpp"
@@ -73,6 +75,11 @@ extern "C" __attribute__((weak)) bool herd_imma_u4_dense_gdn_scale_decode(
     const void* wo_p, float out_scale, int n_in, int n_out,
     const float* x_scaled, const float* ss, float* y,
     int rows, float eps, void* stream) noexcept;
+extern "C" __attribute__((weak)) bool herd_imma_u4_dense_gdn_scale_gate_decode(
+    const void* wo_p, float out_scale, int n_in, int n_out,
+    const float* x_raw, const float* ss, const float* o_norm,
+    const float* z_base, std::size_t z_row_stride, bool output_sigmoid,
+    float* y, int rows, float eps, void* stream) noexcept;
 #endif
 
 namespace herd::batch_copy {
@@ -137,7 +144,7 @@ bool musa_gdn_skip_wo_q8(const Qwen4* e, const Qwen4::Block& b, int n) noexcept 
     // Wave M10-A2: Align with grouped-moe/src/seams.cpp (`is_gdn_gated` drops e->q8_ for all n < 32),
     // eliminating 30-layer dead Q8_1 writes (1.11 MB/beat) and lowering GDN VGPR on B=8 (n=5..8)!
     if (!env_on || !e || n < 1 || n > 31) return false;
-    if (!b.wo.p || b.wo.n_in != 4096 || b.wo.n_out < 1024) return false;
+    if (!b.wo.p || (b.wo.n_in != 4096 && b.wo.n_in != 2048) || b.wo.n_out < 1024) return false;
     if (!e->gated_ || (reinterpret_cast<std::uintptr_t>(e->gated_) & 15u) != 0u) return false;
     using HasU4DenseFn = bool (*)(const void*) noexcept;
     static const HasU4DenseFn has_u4_dense = []() noexcept -> HasU4DenseFn {
@@ -168,6 +175,22 @@ int musa_gdn_vsplit_wo_mode() noexcept {
         return 0;
     }();
     return mode;
+}
+
+// Wave CDM-14: Fail-closed gate-in-SplitV switch (default ON = 1/unset/""; =0 falls back to
+// legacy wo-side use_exact_gate path for same-binary A/B). Invalid values abort fail-closed.
+bool musa_gdn_vsplit_gate_in_splitv_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_GDN_VSPLIT_GATE_IN_SPLITV");
+        if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        std::fprintf(stderr,
+                     "[herd-musa] invalid HERD_MUSA_GDN_VSPLIT_GATE_IN_SPLITV='%s' "
+                     "(expected 0|1); refusing to guess\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
 }
 
 using HasU4GdnScaleWoFn = bool (*)(const void*, int, int, int) noexcept;
@@ -201,6 +224,26 @@ bool musa_gdn_vsplit_wo_decode(const void* wo_p, float out_scale, int n_in, int 
                                int rows, float eps, void* stream) noexcept {
     const U4DenseGdnScaleDecodeFn dec_fn = resolve_u4_dense_gdn_scale_decode();
     return dec_fn != nullptr && dec_fn(wo_p, out_scale, n_in, n_out, x_scaled, ss, y, rows, eps, stream);
+}
+
+using U4DenseGdnScaleGateDecodeFn = bool (*)(
+    const void*, float, int, int, const float*, const float*, const float*,
+    const float*, std::size_t, bool, float*, int, float, void*) noexcept;
+
+U4DenseGdnScaleGateDecodeFn resolve_u4_dense_gdn_scale_gate_decode() noexcept {
+    static const U4DenseGdnScaleGateDecodeFn fn = []() noexcept -> U4DenseGdnScaleGateDecodeFn {
+        if (&herd_imma_u4_dense_gdn_scale_gate_decode != nullptr) return &herd_imma_u4_dense_gdn_scale_gate_decode;
+        return reinterpret_cast<U4DenseGdnScaleGateDecodeFn>(dlsym(RTLD_DEFAULT, "herd_imma_u4_dense_gdn_scale_gate_decode"));
+    }();
+    return fn;
+}
+
+bool musa_gdn_vsplit_wo_gate_decode(const void* wo_p, float out_scale, int n_in, int n_out,
+                                    const float* x_raw, const float* ss, const float* o_norm,
+                                    const float* z_base, std::size_t z_row_stride, bool output_sigmoid,
+                                    float* y, int rows, float eps, void* stream) noexcept {
+    const U4DenseGdnScaleGateDecodeFn dec_fn = resolve_u4_dense_gdn_scale_gate_decode();
+    return dec_fn != nullptr && dec_fn(wo_p, out_scale, n_in, n_out, x_raw, ss, o_norm, z_base, z_row_stride, output_sigmoid, y, rows, eps, stream);
 }
 #endif
 
@@ -517,16 +560,27 @@ void ple_q4(Qwen4* e, Qwen4::Block& b, int n) {
         }
     }
 
+    static const bool ple_fused_on = [] {
+        const char* v = std::getenv("HERD_MUSA_PLE_FUSED_GATE_CONV");
+        return v && v[0] == '1';
+    }();
     e->lin_pair(b.ple_key, b.ple_value, e->ple_emb_, e->ple_k_, e->ple_v_, n, nullptr);
-    strata::poly::q4_ple_gate_norm(e->ple_k_, e->ple_v_, e->r_,
-        strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
-        strata::poly::fp(b.ple_norm_conv), e->ple_gated_, e->ple_conv_in_,
-        e->n_embd_, e->hc_, n, e->rms_eps_, e->st_);
 
     if (chain_rows || graph_verifier) {
         const bool v2 = chain_rows != 0;
         float* ple_ws = e->step_snap_ + q4_ple_ws_offset(*e, v2);
         const auto* dev_plan = reinterpret_cast<const PleVerifyPlan*>(graph_verifier + e->n_gdn_);
+        if (ple_fused_on && !v2 && graph_slots >= 2) {
+            herd::leapquant::leap_q4_ple_gate_norm_conv_verify_device(dev_plan, graph_slots, ple_ws,
+                e->ple_k_, e->ple_v_, strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
+                strata::poly::fp(b.ple_norm_conv), strata::poly::fp(b.ple_conv1d), e->r_,
+                e->n_embd_, e->hc_, e->ple_conv_k_, e->ple_dil_, e->rms_eps_, e->st_);
+            return;
+        }
+        strata::poly::q4_ple_gate_norm(e->ple_k_, e->ple_v_, e->r_,
+            strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
+            strata::poly::fp(b.ple_norm_conv), e->ple_gated_, e->ple_conv_in_,
+            e->n_embd_, e->hc_, n, e->rms_eps_, e->st_);
         herd::leapquant::leap_q4_ple_conv_res_verify_device(dev_plan, graph_slots, ple_ws,
             e->ple_conv_in_, e->ple_gated_, strata::poly::fp(b.ple_conv1d), e->r_,
             e->hc_dim_, e->ple_conv_k_, e->ple_dil_, e->st_, v2);
@@ -547,6 +601,17 @@ void ple_q4(Qwen4* e, Qwen4::Block& b, int n) {
         i += 1 + paired;
     }
     float* ple_ws = e->step_snap_ + q4_ple_ws_offset(*e, false);
+    if (ple_fused_on && plan.n >= 2) {
+        herd::leapquant::leap_q4_ple_gate_norm_conv_verify(plan, ple_ws,
+            e->ple_k_, e->ple_v_, strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
+            strata::poly::fp(b.ple_norm_conv), strata::poly::fp(b.ple_conv1d), e->r_,
+            e->n_embd_, e->hc_, e->ple_conv_k_, e->ple_dil_, e->rms_eps_, e->st_);
+        return;
+    }
+    strata::poly::q4_ple_gate_norm(e->ple_k_, e->ple_v_, e->r_,
+        strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
+        strata::poly::fp(b.ple_norm_conv), e->ple_gated_, e->ple_conv_in_,
+        e->n_embd_, e->hc_, n, e->rms_eps_, e->st_);
     herd::leapquant::leap_q4_ple_conv_res_verify(plan, ple_ws,
         e->ple_conv_in_, e->ple_gated_, strata::poly::fp(b.ple_conv1d), e->r_,
         e->hc_dim_, e->ple_conv_k_, e->ple_dil_, e->st_, false);
@@ -640,21 +705,32 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
             if (fused_ok) {
                 void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
                 const int vsplit_wo = musa_gdn_vsplit_wo_mode();
-                if (vsplit_wo > 0 && raw_wo_q8 == nullptr && e->v_heads_ == 32 &&
+                if (vsplit_wo > 0 && raw_wo_q8 == nullptr && (e->v_heads_ == 32 || e->v_heads_ == 16) &&
                     e->gated_ != nullptr && e->q8_ != nullptr &&
                     ((reinterpret_cast<std::uintptr_t>(e->gated_) |
                       reinterpret_cast<std::uintptr_t>(e->q8_)) & 15u) == 0u &&
                     musa_gdn_vsplit_wo_eligible(b.wo.p, int(b.wo.n_in), int(b.wo.n_out), n)) {
                     float* const ss_buf = reinterpret_cast<float*>(e->q8_);
+                    const bool gate_in_splitv = musa_gdn_vsplit_gate_in_splitv_enabled();
+                    const bool use_exact_gate = !gate_in_splitv && (resolve_u4_dense_gdn_scale_gate_decode() != nullptr);
+                    const int conv_dim = (2 * e->k_heads_ + e->v_heads_) * e->s_dim_;
+                    const std::size_t qg_stride = std::size_t(conv_dim + e->v_heads_ * e->s_dim_);
                     herd::leapquant::leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
-                        e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
-                        b.s, strata::poly::fp(b.o_norm), e->gated_, ss_buf,
+                        use_exact_gate ? nullptr : e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
+                        b.s, use_exact_gate ? nullptr : strata::poly::fp(b.o_norm), e->gated_, ss_buf,
                         e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
                         e->snap_bits_ ? e->snap_at_ + (b.s - e->state_) : nullptr,
                         e->rec_n_, e->snap_bits_, cfg.output_sigmoid, vsplit_wo);
-                    if (!musa_gdn_vsplit_wo_decode(
+                    const bool ok = use_exact_gate
+                        ? musa_gdn_vsplit_wo_gate_decode(
                             b.wo.p, b.wo.scale, int(b.wo.n_in), int(b.wo.n_out),
-                            e->gated_, ss_buf, e->ao_, n, e->rms_eps_, e->st_)) {
+                            e->gated_, ss_buf, strata::poly::fp(b.o_norm),
+                            e->qkv_gate_ + conv_dim, qg_stride, cfg.output_sigmoid,
+                            e->ao_, n, e->rms_eps_, e->st_)
+                        : musa_gdn_vsplit_wo_decode(
+                            b.wo.p, b.wo.scale, int(b.wo.n_in), int(b.wo.n_out),
+                            e->gated_, ss_buf, e->ao_, n, e->rms_eps_, e->st_);
+                    if (!ok) {
                         std::fprintf(stderr, "leapquant-v3: GDN splitv_wo decode rejected after eligible probe\n");
                         std::abort();
                     }
@@ -728,7 +804,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     // Wave M10-S4B: Multi-seq (n in 2..4, seqs.n <= 4) O-07 fusion for B=4 HIT/MISS & B=8 No-Draft.
     // Fuses wqkv_gate(U4) + beta_alpha(U8) + per-seq conv4+SiLU+past/snap into 1 launch, paired with
     // leap_q4_gdn_raw_fp16_state_only_seqs4 (INLINE_L2_QK=true), eliminating 30 conv launches/beat + 193-CTA tail!
-    if (raw_fp16 && fused_seqs && packed_proj && n >= 2 && n <= 4 &&
+    if (raw_fp16 && fused_seqs && packed_proj && n >= 2 && n <= 8 &&
         musa_gdn_fuse_conv_epilogue_enabled() &&
         herd::leapquant::leap_q4_gdn_raw_fp16_conv_epilogue_allowed()) {
         strata::poly::SeqStates conv, delta;
@@ -807,6 +883,24 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     const float* alpha_in = nullptr;
     const float* beta_in = nullptr;
     int gate_stride = 0;
+    static const bool prof_gdn = [] {
+        const char* v = std::getenv("HERD_MUSA_PROFILE_GDN");
+        return v && v[0] == '1';
+    }();
+    static std::atomic<int> prof_gdn_cnt[16]{};
+    bool do_pg = false;
+    if (prof_gdn && (n == 4 || n == 8)) {
+        cudaStreamCaptureStatus cstat = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(static_cast<cudaStream_t>(e->st_), &cstat) == cudaSuccess &&
+            cstat == cudaStreamCaptureStatusNone) {
+            do_pg = (prof_gdn_cnt[n].fetch_add(1, std::memory_order_relaxed) == 5);
+        }
+    }
+    cudaEvent_t pgev[6]{};
+    if (do_pg) {
+        for (int k = 0; k < 6; ++k) cudaEventCreate(&pgev[k]);
+        cudaEventRecord(pgev[0], static_cast<cudaStream_t>(e->st_));
+    }
     if (packed_proj) {
         const strata::poly::Dev* ws[2] = {&b.wqkv_gate, &b.beta_alpha};
         float* ys[2] = {e->qkv_gate_, e->beta_alpha_};
@@ -814,6 +908,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
             e->lin(b.wqkv_gate, e->xn_, e->qkv_gate_, n, e->xq_);
             e->lin(b.beta_alpha, e->xn_, e->beta_alpha_, n, e->xq_);
         }
+        if (do_pg) cudaEventRecord(pgev[1], static_cast<cudaStream_t>(e->st_));
         proj = e->qkv_gate_;
         z = e->qkv_gate_ + e->conv_dim_;
         proj_stride = e->conv_dim_ + e->d_inner_;
@@ -941,12 +1036,14 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
             if (raw_fp16) {
                 void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
                 if (packed_proj) {
+                    if (do_pg) cudaEventRecord(pgev[2], static_cast<cudaStream_t>(e->st_));
                     herd::leapquant::leap_q4_gdn_raw_fp16_step_seqs_fused(
                         e->qkv_gate_, e->beta_alpha_, strata::poly::fp(b.conv), conv.state, conv.snap,
                         e->qkv_, e->alpha_, e->beta_, strata::poly::fp(b.dt), strata::poly::fp(b.a),
                         batch, strata::poly::fp(b.o_norm), e->gated_,
                         e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
                         cfg.output_sigmoid, raw_wo_q8);
+                    if (do_pg) cudaEventRecord(pgev[3], static_cast<cudaStream_t>(e->st_));
                 } else {
                     strata::poly::conv4_silu_seqs(proj, conv, strata::poly::fp(b.conv), e->qkv_, e->conv_dim_, e->st_);
                     for (int s_idx = 0; s_idx < batch.n; ++s_idx) {
@@ -965,6 +1062,18 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                     }
                 }
                 e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
+                if (do_pg) {
+                    cudaEventRecord(pgev[4], static_cast<cudaStream_t>(e->st_));
+                    cudaEventSynchronize(pgev[4]);
+                    float t_proj=0, t_step=0, t_wo=0, t_tot=0;
+                    cudaEventElapsedTime(&t_proj, pgev[0], pgev[1]);
+                    cudaEventElapsedTime(&t_step, pgev[2], pgev[3]);
+                    cudaEventElapsedTime(&t_wo, pgev[3], pgev[4]);
+                    cudaEventElapsedTime(&t_tot, pgev[0], pgev[4]);
+                    std::fprintf(stderr, "[herd-prof-gdn] n=%d seqs=%d raw_wo_q8=%d: tot=%.3fms (proj=%.3fms step_conv+rec=%.3fms wo=%.3fms)\n",
+                                 n, batch.n, raw_wo_q8 != nullptr ? 1 : 0, t_tot, t_proj, t_step, t_wo);
+                    for (int k = 0; k < 6; ++k) cudaEventDestroy(pgev[k]);
+                }
                 return;
             }
 #endif

@@ -792,7 +792,10 @@ def audit_source(raw_source: str) -> Dict[str, List[str]]:
         res["R3"].append("R3_2: missing `imma_u4_dense_decode_mulsig`")
     else:
         hb = fn_host.body
-        m_r4 = re.search(r"\bif\s*\(\s*rows\s*<=\s*4\s*\)\s*\{", hb)
+        m_r4 = re.search(
+            r"\bif\s*\(\s*rows\s*<=\s*4(?:\s*&&\s*!\s*\([^)]*mulsig_128cta[^)]*\))?\s*\)\s*\{",
+            hb,
+        )
         if not m_r4:
             res["R3"].append("R3_2: missing `if (rows <= 4)` branch in `imma_u4_dense_decode_mulsig`")
         else:

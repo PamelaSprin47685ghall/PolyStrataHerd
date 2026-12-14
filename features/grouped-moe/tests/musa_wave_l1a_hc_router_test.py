@@ -1722,7 +1722,9 @@ def _check_r4_moe_combine_l4a_48reg(hip_src: str) -> None:
     domoe_blk = None
     for m_domoe in re.finditer(r"if\s*\(\s*do_moe\s*\)", gr_fn_clean):
         cand = extract_brace_block(gr_fn_clean[m_domoe.start() :], m_domoe.group(0))
-        if "pgrid" in cand or "<<<" in cand:
+        if "imma_gr_prep_norm_quant_kernel" in cand:
+            continue
+        if "pgrid" in cand or "imma_gr_fused_moe_combine_norm_down" in cand:
             domoe_blk = cand
             break
     assert domoe_blk is not None, "R4-L4A: missing `if (do_moe)` kernel launch branch!"

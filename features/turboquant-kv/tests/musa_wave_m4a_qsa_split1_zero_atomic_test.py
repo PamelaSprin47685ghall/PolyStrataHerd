@@ -389,9 +389,14 @@ def parse_fuse_enum_and_signatures(code: str) -> tuple[FuseEnumInfo | None, list
     assert fn_scan and fn_skinny and fn_window and fn_selected
 
     scan_tpl = split_top_level_commas(fn_scan.template_params)
-    if len(scan_tpl) != 3:
-        errs.append(f"R1: ov_saw_regq_hottail_scan must have 3 template params, got {scan_tpl}")
+    # Wave CDM-13D added a 6th trailing `bool Cold16Fast = false` param.
+    if len(scan_tpl) not in (3, 4, 5, 6):
+        errs.append(f"R1: ov_saw_regq_hottail_scan must have 3..6 template params, got {scan_tpl}")
         return None, errs
+    for extra_p in scan_tpl[3:]:
+        _, _, extra_def = parse_tpl_param(extra_p)
+        if not extra_def:
+            errs.append(f"R1: ov_saw_regq_hottail_scan trailing template param `{extra_p}` must have a default value")
 
     sel_ty, sel_nm, _ = parse_tpl_param(scan_tpl[0])
     mode_ty, mode_nm, mode_def = parse_tpl_param(scan_tpl[1])
@@ -461,8 +466,8 @@ def parse_fuse_enum_and_signatures(code: str) -> tuple[FuseEnumInfo | None, list
     wrapper_params: dict[str, tuple[str, str]] = {}
     for wname, wfn in [("ov_saw_skinny_hot", fn_skinny), ("ov_saw_skinny_window_hot", fn_window)]:
         wtpl = split_top_level_commas(wfn.template_params)
-        if len(wtpl) != 2:
-            errs.append(f"R1: {wname} must have 2 template params `<{mode_ty}, bool>`, got {wtpl}")
+        if len(wtpl) not in (2, 3):
+            errs.append(f"R1: {wname} must have 2..3 template params `<{mode_ty}, bool[, bool]>`, got {wtpl}")
             continue
         w_mty, w_mnm, w_mdef = parse_tpl_param(wtpl[0])
         w_qty, w_qnm, _ = parse_tpl_param(wtpl[1])
@@ -472,9 +477,13 @@ def parse_fuse_enum_and_signatures(code: str) -> tuple[FuseEnumInfo | None, list
             errs.append(f"R1: {wname} 2nd template param must be `bool`, got `{w_qty}`")
         if w_mdef and w_mdef != k_split:
             errs.append(f"R1: {wname} default Mode must be `{k_split}`, got `{w_mdef}`")
-        # Check exact forwarding to ov_saw_regq_hottail_scan<false, w_mnm, w_qnm>
+        if len(wtpl) == 3:
+            w_cty, _, w_cdef = parse_tpl_param(wtpl[2])
+            if w_cty != "bool" or not w_cdef:
+                errs.append(f"R1: {wname} optional 3rd template param must be `bool` with default, got `{wtpl[2]}`")
+        # Check exact forwarding to ov_saw_regq_hottail_scan<false, w_mnm, w_qnm[, ...]>
         fwd_pat = re.compile(
-            rf"ov_saw_regq_hottail_scan\s*<\s*false\s*,\s*{re.escape(w_mnm)}\s*,\s*{re.escape(w_qnm)}\s*>\s*\("
+            rf"ov_saw_regq_hottail_scan\s*<\s*false\s*,\s*{re.escape(w_mnm)}\s*,\s*{re.escape(w_qnm)}(?:\s*,\s*[^<>]+)?\s*>\s*\("
         )
         if not fwd_pat.search(wfn.body):
             errs.append(
@@ -544,8 +553,8 @@ def eval_constexpr_cond(
     # Normalize tokens carefully
     expr = cond.strip()
 
-    # Check if expression mentions Mode or Selected at all; if not, keep conservative None
-    if not re.search(rf"\b(?:{re.escape(info.mode_param_scan)}|{re.escape(info.selected_param_scan)})\b", expr):
+    # Check if expression mentions Mode, Selected, or Phase (default Phase = 0) at all; if not, keep conservative None
+    if not re.search(rf"\b(?:{re.escape(info.mode_param_scan)}|{re.escape(info.selected_param_scan)}|Phase)\b", expr):
         return None
 
     # Replace qualified enum constants FIRST
@@ -555,6 +564,7 @@ def eval_constexpr_cond(
 
     sub = re.sub(rf"\b{re.escape(info.mode_param_scan)}\b", str(mode_num), sub)
     sub = re.sub(rf"\b{re.escape(info.selected_param_scan)}\b", "True" if selected_val else "False", sub)
+    sub = re.sub(r"\bPhase\b", "0", sub)
 
     # Check if any unknown identifiers remain
     rem = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", sub)) - {"True", "False"}
@@ -1040,8 +1050,11 @@ def audit_source(raw_source: str) -> dict[str, list[str]]:
             }
             for lm in launch_pat.finditer(bcode):
                 targs = split_top_level_commas(lm.group(1))
-                if len(targs) != 2:
-                    results["R3"].append(f"R3[{branch_name}]: {kernel_name}<{lm.group(1)}> must have 2 template args")
+                if len(targs) not in (2, 3):
+                    results["R3"].append(f"R3[{branch_name}]: {kernel_name}<{lm.group(1)}> must have 2..3 template args")
+                    continue
+                if len(targs) == 3 and targs[2] not in ("true", "false"):
+                    results["R3"].append(f"R3[{branch_name}]: {kernel_name} 3rd template arg must be bool, got `{targs[2]}`")
                     continue
                 m_arg, q_arg = targs[0], targs[1]
                 if m_arg not in found_modes:

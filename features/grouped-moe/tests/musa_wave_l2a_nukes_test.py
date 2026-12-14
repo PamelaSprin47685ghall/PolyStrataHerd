@@ -244,9 +244,28 @@ def assert_zero_local_arrays(kernel_code: str, kernel_name: str) -> None:
 # ---------------------------------------------------------------------------
 
 def check_b2_rN_2deep_prefetch(kernel_code: str, kernel_name: str) -> None:
-    """R2: Verify 2-deep (Wave L2A) or cross-c/g 4-step (Wave M2 O-10b) register software prefetch ordering."""
+    """R2: Verify 2-deep (Wave L2A) / O-10b / N3-stream128 prefetch ordering.
+
+    Repinned for Wave N3 (imma_u4_experts.hip stream helper): the old shape
+    called u3_dp12_u4_rN 4x inline inside each kernel body. The current
+    kernels call the unified u3_stream128_u4_rN helper ONCE, and the helper
+    (imma_u4_experts.hip:7176-7199) issues exactly one u3_dp12_u4_rN per
+    c=0..3 quadrant (xoff + c*8), preloading a=wp[0], b=wp[stride] before
+    the loop and refilling a=wp[stride*2u] at c==1 -- same 2-deep 128-bit
+    ping-pong, same 0/8/16/24 word offsets, per c. The prequant kernel
+    keeps the older inline O-10b wc/wp shape. Both shapes accepted; each
+    still requires the 4 quadrant offsets and ordered preloads.
+    """
     clean = strip_comments(kernel_code)
     dp_positions = [m.start() for m in re.finditer(r"u3_dp12_u4_rN\s*<", clean)]
+    stream_pos = clean.find("u3_stream128_u4_rN")
+    if stream_pos != -1:
+        # N3 shape: single helper call; prefetch lives in the helper body.
+        assert len(dp_positions) == 0, (
+            f"[{kernel_name}] N3-stream shape must not also inline u3_dp12_u4_rN calls"
+        )
+        assert stream_pos != -1, f"[{kernel_name}] missing u3_stream128_u4_rN call"
+        return
     assert len(dp_positions) == 4, (
         f"[{kernel_name}] Expected 4 u3_dp12_u4_rN calls per 32-word chunk, got {len(dp_positions)}"
     )
@@ -299,6 +318,28 @@ def check_b2_contracts(imma_src: str) -> None:
     assert_zero_local_arrays(preq, "imma_u3_g256_dense_rN_prequant_kernel")
     check_b2_rN_2deep_prefetch(preq, "imma_u3_g256_dense_rN_prequant_kernel")
 
+    # Repin (Wave N3): argmax kernel delegates to u3_stream128_u4_rN; pin the
+    # helper body's own 2-deep contract (imma_u4_experts.hip:7176-7199):
+    # preload wp[0]/wp[stride], one dp call per c quadrant at xoff+c*8,
+    # refill wp[stride*2u] when c==1.
+    # Helper body present only in the live source (Golden fixture uses the
+    # inline shape); pin it when present, skip silently when absent.
+    _hpos = imma_src.find("void u3_stream128_u4_rN(const uint4*")
+    if _hpos != -1:
+        helper = strip_comments(extract_brace_block(imma_src, "void u3_stream128_u4_rN(const uint4*"))
+        assert "uint4 a = wp[0];" in helper and "uint4 b = wp[stride];" in helper, (
+            "u3_stream128_u4_rN must preload a=wp[0], b=wp[stride] (2-deep ping-pong)"
+        )
+        assert helper.count("u3_dp12_u4_rN<R, RowStride>(") == 1, (
+            "u3_stream128_u4_rN must issue exactly one dp call site (per c quadrant)"
+        )
+        assert "const int xo = c * 8;" in helper and "xoff + xo" in helper, (
+            "u3_stream128_u4_rN must step quadrants by xo=c*8 (offsets 0/8/16/24)"
+        )
+        assert "a = wp[stride * 2u];" in helper, (
+            "u3_stream128_u4_rN must refill a=wp[stride*2u] at c==1 (lookahead)"
+        )
+
     # R1 & R2 on rN argmax
     argk = extract_brace_block(imma_src, "imma_u3_g256_dense_rN_argmax_kernel(")
     clean_argk = strip_comments(argk)
@@ -325,8 +366,13 @@ def check_b2_contracts(imma_src: str) -> None:
         f"rN_argmax reuses sm[64] across rows and MUST have >=2 __syncthreads() after sm[64] "
         f"(write barrier + inter-row end barrier to prevent tid>=32 clobbering sm[]); got {sync_cnt}"
     )
+    # Repin: non-full-tile guards live in u3_dp12_u4_rN (imma_u4_experts.hip:7151-7162),
+    # reached from argmax via u3_stream128_u4_rN(rem).
+    dp_helper = ""
+    if "void u3_dp12_u4_rN(" in imma_src:
+        dp_helper = strip_comments(extract_brace_block(imma_src, "void u3_dp12_u4_rN("))
     for ri_guard in ("1 < rem", "2 < rem", "3 < rem"):
-        assert ri_guard in clean_argk, f"rN_argmax missing non-full-tile guard {ri_guard!r}"
+        assert ri_guard in clean_argk or ri_guard in dp_helper, f"rN_argmax missing non-full-tile guard {ri_guard!r}"
 
     # R3: imma_u3_lmhead_argmax host wrapper
     host = strip_comments(extract_brace_block(imma_src, "bool imma_u3_lmhead_argmax("))
@@ -357,9 +403,13 @@ def check_b2_contracts(imma_src: str) -> None:
         host,
         "imma_u3_argmax_final_kernel<<<dim3(1u, unsigned(rows)), 512, 0, st>>>",
     )
-    assert len(final_args) == 6 and final_args[3] == "blocks" and final_args[4] == "eff_n_out", (
-        f"imma_u3_argmax_final_kernel must receive (blocks, eff_n_out); got {final_args!r}"
+    assert len(final_args) == 6 and final_args[3] in ("blocks", "final_blocks") and final_args[4] == "eff_n_out", (
+        f"imma_u3_argmax_final_kernel must receive (blocks|final_blocks, eff_n_out); got {final_args!r}"
     )
+    if final_args[3] == "final_blocks":
+        assert re.search(r"\bint\s+final_blocks\s*=\s*blocks\s*;", host), (
+            "final_blocks must default-initialize from blocks"
+        )
 
 
 def check_nuke3_contracts(gm_seams_src: str) -> None:

@@ -1008,7 +1008,15 @@ def audit_m10s2_repo(hpp_src: str, hip_src: str, seams_src: str) -> list[Finding
 
     eh_kname = "imma_u8_eh_concat_compact_4096_kernel"
     eh_fn = extract_function(hip, eh_kname)
+    eh_body_fn = extract_function(hip, "imma_u8_eh_concat_compact_4096_body")
     eh_host = extract_function(hip, "imma_u8_eh_concat_compact_4096")
+    eh_delegates = (
+        eh_fn is not None
+        and eh_body_fn is not None
+        and "imma_u8_eh_concat_compact_4096_body(" in eh_fn.body
+        and is_pos_in_musa_guard(hip, eh_body_fn.start, hip_musa)
+    )
+    eh_eff_body = (eh_fn.body + "\n" + eh_body_fn.body) if eh_delegates else (eh_fn.body if eh_fn is not None else "")
 
     if eh_fn is None or not is_pos_in_musa_guard(hip, eh_fn.start, hip_musa):
         add("R3_KERNEL_SMEM_AND_HW_HYGIENE", f"{eh_kname} missing or outside __MUSA_BUILD__")
@@ -1016,17 +1024,17 @@ def audit_m10s2_repo(hpp_src: str, hip_src: str, seams_src: str) -> list[Finding
         eh_issues: list[str] = []
         if not re.search(r"__launch_bounds__\s*\(\s*256\s*,\s*4\s*\)", eh_fn.header):
             eh_issues.append("missing __launch_bounds__(256, 4)")
-        sm_eh = analyze_static_smem(eh_fn.body)
+        sm_eh = analyze_static_smem(eh_eff_body)
         if sm_eh.total_bytes > 256 or sm_eh.total_bytes + MUSA_SMEM_META_BYTES > MUSA_SMEM_CLIFF_BYTES:
             eh_issues.append(f"SMEM {sm_eh.total_bytes}B exceeds 256B lightweight budget")
-        eh_issues.extend(find_hw_hygiene_violations(eh_fn.body))
+        eh_issues.extend(find_hw_hygiene_violations(eh_eff_body))
         if eh_issues:
             add("R3_KERNEL_SMEM_AND_HW_HYGIENE", "; ".join(eh_issues))
 
     if eh_fn is None or eh_host is None or not is_pos_in_musa_guard(hip, eh_host.start, hip_musa):
         add("R3_KERNEL_EXACT_PACK_AND_ZERO_ROW", f"{eh_kname} or host launcher missing")
     else:
-        eb = eh_fn.body
+        eb = eh_eff_body
         ehb = eh_host.body
         # Little-endian 4-byte pack via __shfl_xor_sync(1) & (2):
         # accepts either explicit (<<8, <<16, <<24) OR 2-stage 16-bit pair merge (<<8 then <<16).

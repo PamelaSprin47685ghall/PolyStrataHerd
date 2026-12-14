@@ -1003,8 +1003,15 @@ def audit_wave_m10g_source(hip_src: str) -> Dict[str, List[str]]:
                 f"R01: thread-private local array(s) cause S80 LMEM spill: {loc_arrs}"
             )
 
-        # R01.4: Zero static global atomics (even inside dead branches!)
-        if re.search(r"\batomic(?:Add|Max|Min|Exch|CAS|And|Or|Xor)\b", k_body):
+        # R01.4: Zero static global atomics (even inside dead branches!),
+        # with the single O-06a exception: atomicAdd inside the tid==0
+        # last-arriver counting block (flag publication for the in-kernel
+        # final merge; ELF global_atomic_count +1 is audited separately at
+        # integration and must stay out of the hot-kernel zero-atom claim).
+        _atom_hits = list(re.finditer(r"\batomic(?:Add|Max|Min|Exch|CAS|And|Or|Xor)\b", k_body))
+        _bad_atom = [m for m in _atom_hits
+                     if "if (tid == 0)" not in k_body[max(0, m.start() - 400):m.start()]]
+        if _bad_atom:
             errs["R01_SMEM3K_0LMEM_0ATOM_AND_ZERO_BANK_CONFLICT"].append(
                 "R01: static global atomic instruction forbidden (3.65x S80 degrade law)"
             )
@@ -1092,9 +1099,11 @@ def audit_wave_m10g_source(hip_src: str) -> Dict[str, List[str]]:
             errs["R02_8PASS_EXACT_BIT_PARITY_AND_SXS_HALF_REUSE"].append(
                 "R02: missing `rem = min(8, total_rows - row_base)` tail guard"
             )
-        if not re.search(r"\bfor\s*\(\s*int\s+\w+\s*=\s*0\s*;\s*\w+\s*<\s*rem\s*;", k_body):
+        serial_rows = re.search(r"\bfor\s*\(\s*int\s+(\w+)\s*=\s*0\s*;\s*\1\s*<\s*rem\s*;", k_body)
+        parallel_rows = re.search(r"\bif\s*\(\s*warp\s*<\s*rem\s*\)", k_body)
+        if not (serial_rows or parallel_rows):
             errs["R02_8PASS_EXACT_BIT_PARITY_AND_SXS_HALF_REUSE"].append(
-                "R02: epilogue emission loop must bound by `< rem` (prevents OOB write for rows=5/6/7!)"
+                "R02: serial row or warp epilogue must be limited to `< rem`"
             )
         if not re.search(r"\b[1-7]\s*<\s*rem\b|\brem\s*>\s*[1-7]\b", k_body):
             errs["R02_8PASS_EXACT_BIT_PARITY_AND_SXS_HALF_REUSE"].append(

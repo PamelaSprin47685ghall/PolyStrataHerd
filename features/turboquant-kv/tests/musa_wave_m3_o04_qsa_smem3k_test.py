@@ -876,8 +876,8 @@ def audit_source(raw_src: str) -> dict[str, list[str]]:
 
     # --- R9: Single, Window, Selected entry points + splits==1 sk reuse & n==0 zero-out ---
     for kname, alts in (
-        ("ov_saw_skinny_hot", ("ov_saw_regq_hottail_scan<false, Fused, QrSmem>", "ov_saw_regq_hottail_scan<false, FuseMode, QrSmem>")),
-        ("ov_saw_skinny_window_hot", ("ov_saw_regq_hottail_scan<false, Fused, QrSmem>", "ov_saw_regq_hottail_scan<false, FuseMode, QrSmem>")),
+        ("ov_saw_skinny_hot", ("ov_saw_regq_hottail_scan<false, Fused, QrSmem>", "ov_saw_regq_hottail_scan<false, FuseMode, QrSmem>", "ov_saw_regq_hottail_scan<false, FuseMode, QrSmem, ColdDp4a>")),
+        ("ov_saw_skinny_window_hot", ("ov_saw_regq_hottail_scan<false, Fused, QrSmem>", "ov_saw_regq_hottail_scan<false, FuseMode, QrSmem>", "ov_saw_regq_hottail_scan<false, FuseMode, QrSmem, ColdDp4a>")),
         ("ov_saw_selected_hot", ("ov_saw_regq_hottail_scan<true>",)),
     ):
         kb = extract_function_body(musa_src, kname)

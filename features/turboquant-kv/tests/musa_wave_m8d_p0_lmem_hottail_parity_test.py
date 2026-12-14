@@ -36,9 +36,12 @@ Run standalone or with unittest/pytest:
 
 from __future__ import annotations
 
+import functools
 import pathlib
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -733,73 +736,92 @@ def _audit_r5_mulsig_expf_parity(imma_u4_clean: str) -> List[Violation]:
     return v
 
 
-def _audit_r6_packed_mtp_wkey(gm_seams_clean: str) -> List[Violation]:
-    v: List[Violation] = []
-    for fn_name, eng_var in (("sym_pp_packed_mtp_stage0", "e0"), ("sym_pp_packed_mtp_stage1", "e1")):
-        body = extract_function_body(gm_seams_clean, fn_name)
-        if not body:
-            v.append(Violation("R6", "grouped-moe/src/seams.cpp", f"{fn_name} not found"))
-            continue
-        wm = re.search(r"if\s*\(\s*whole_ok\s*\)\s*\{", body)
-        if not wm:
-            v.append(Violation("R6", "grouped-moe/src/seams.cpp", f"{fn_name} missing `if (whole_ok)` wkey block"))
-            continue
-        lo, hi = find_balanced_block(body, wm.end() - 1)
-        wblock = body[lo:hi]
+# Replay the real key builder, whether shared or inline. The two rows of
+# a slot have the same sequence, and only the first can carry a snapshot.
+@functools.lru_cache(maxsize=12)
+def _replay_keys(helper: str, plan0: str, plan1: str) -> str:
+    cpp = r'''
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+using Key = std::vector<int>;
+struct Engine {
+    struct Row { int seq; int64_t pos; bool snap; };
+    int lo_ = 3, hi_ = 6;
+    int64_t pos_ = 99;
+    int room(int n) const { return (int(pos_) + n + 63) / 64; }
+    std::vector<std::array<int, 3>> calls;
+    int head_key(int layer, int n) {
+        calls.push_back({layer, int(pos_), n});
+        return room(n);
+    }
+};
+@HELPER@
+int main() {
+    for (int gpu : {0, 1}) {
+        Key first;
+        for (int change = 0; change < 5; ++change) {
+            Engine engine;
+            const bool whole_ok = true;
+            const int m = 4, tot_rows = 6;
+            const int wlens[] = {1, 2, 1, 2};
+            // Width two starting at 62 ends in room 1, at 63 in room 2.
+            const int pos = 62 + (change == 1);
+            const int seq = 8 + (change == 2);
+            std::array<Engine::Row, 6> rows{{{1, 7, false}, {2, 55, true},
+                {2, 56, false}, {5, 23, false}, {seq, pos, change != 3}, {seq, pos + 1, false}}};
+            auto compute = [&]() -> Key {
+                Key wkey;
+                if (gpu == 0) { auto* e0 = &engine; @PLAN0@ }
+                else { auto* e1 = &engine; @PLAN1@ }
+                return wkey;
+            };
+            Key key = compute();
+            decltype(engine.calls) expected;
+            int row = 0;
+            for (int n : wlens) {
+                for (int layer = engine.lo_; layer < engine.hi_; ++layer)
+                    expected.push_back({layer, int(rows[row].pos), n});
+                row += n;
+            }
+            if (change == 0) first = key;
+            if (engine.pos_ != 99 || engine.calls != expected || (key == first) != (change == 0 || change == 4)) {
+                std::fprintf(stderr, "stage%d case%d: wrong per-slot head, position or cache identity", gpu, change);
+                return 1;
+            }
+        }
+    }
+}
+'''.replace('@HELPER@', helper).replace('@PLAN0@', plan0).replace('@PLAN1@', plan1)
+    with tempfile.TemporaryDirectory() as work:
+        exe = pathlib.Path(work) / "packed-key"
+        subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-o", exe],
+                       input=cpp, text=True, check=True, timeout=20)
+        result = subprocess.run([exe], capture_output=True, text=True, timeout=5)
+        return (result.stderr or f"key replay failed: {result.returncode}") if result.returncode else ""
 
-        # 1. Must NEVER hardcode head_key(il, 1)
-        if re.search(r"->\s*head_key\s*\(\s*\w+\s*,\s*1\s*\)", wblock):
-            v.append(
-                Violation(
-                    "R6",
-                    "grouped-moe/src/seams.cpp",
-                    f"{fn_name} still hardcodes `head_key(il, 1)` instead of per-slot `wlens[k]`!",
-                )
-            )
-        # 2. Must call head_key(il, wl) or head_key(il, wlens[k])
-        if not re.search(
-            rf"{eng_var}\s*->\s*head_key\s*\(\s*\w+\s*,\s*(?:wlens\s*\[[^\]]+\]|wl|\w*len\w*)\s*\)",
-            wblock,
-        ):
-            v.append(
-                Violation(
-                    "R6",
-                    "grouped-moe/src/seams.cpp",
-                    f"{fn_name} wkey block must invoke `{eng_var}->head_key(il, wlens[k])` per slot",
-                )
-            )
-        # 3. Must save and restore `eng_var->pos_`
-        save_m = re.search(rf"const\s+(?:int64_t|long\s+long|auto)\s+(\w+)\s*=\s*{eng_var}\s*->\s*pos_\s*;", wblock)
-        if not save_m:
-            v.append(Violation("R6", "grouped-moe/src/seams.cpp", f"{fn_name} wkey block missing saved keep_pos"))
+
+def _audit_r6_packed_mtp_wkey(gm_seams_clean: str) -> List[Violation]:
+    helper = ""
+    decl = re.search(r"\bvoid\s+packed_graph_key\s*\([^;{}]*\)\s*\{", gm_seams_clean)
+    if decl:
+        _, end = find_balanced_block(gm_seams_clean, decl.end() - 1)
+        helper = gm_seams_clean[decl.start():end]
+    plans = []
+    for gpu in (0, 1):
+        name = f"sym_pp_packed_mtp_stage{gpu}"
+        body = extract_function_body(gm_seams_clean, name) or ""
+        guard = re.search(r"\bif\s*\(\s*whole_ok\s*\)\s*", body)
+        if not guard:
+            return [Violation("R6", "grouped-moe/src/seams.cpp", f"{name} missing graph plan")]
+        if body[guard.end()] == "{":
+            _, end = find_balanced_block(body, guard.end())
         else:
-            kp = save_m.group(1)
-            if not re.search(rf"{eng_var}\s*->\s*pos_\s*=\s*{re.escape(kp)}\s*;", wblock):
-                v.append(
-                    Violation(
-                        "R6",
-                        "grouped-moe/src/seams.cpp",
-                        f"{fn_name} wkey block fails to restore `{eng_var}->pos_ = {kp}`!",
-                    )
-                )
-        # 4. Must set slot start pos from rows[...] and keep per-row seq & snap discriminators
-        if not re.search(rf"{eng_var}\s*->\s*pos_\s*=\s*rows\s*\[[^\]]+\]\.pos\s*;", wblock):
-            v.append(
-                Violation(
-                    "R6",
-                    "grouped-moe/src/seams.cpp",
-                    f"{fn_name} wkey block must assign `{eng_var}->pos_ = rows[...].pos` for each slot",
-                )
-            )
-        if not (re.search(r"rows\s*\[[^\]]+\]\.seq", wblock) and re.search(r"rows\s*\[[^\]]+\]\.snap", wblock)):
-            v.append(
-                Violation(
-                    "R6",
-                    "grouped-moe/src/seams.cpp",
-                    f"{fn_name} wkey block dropped per-row `.seq`/`.snap` discriminators!",
-                )
-            )
-    return v
+            end = body.index(";", guard.end()) + 1
+        plans.append(body[guard.start():end])
+    error = _replay_keys(helper, *plans)
+    return [Violation("R6", "grouped-moe/src/seams.cpp", error)] if error else []
 
 
 def _audit_r7_qsa_mixed4_default_off(gm_seams_clean: str) -> List[Violation]:

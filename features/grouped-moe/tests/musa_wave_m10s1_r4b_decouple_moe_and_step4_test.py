@@ -668,10 +668,10 @@ def audit_r1_decouple_moe_combine(repack_src: str) -> List[Violation]:
                 )
             )
 
-    # Locate launch `if (do_moe)` block
+    # Locate launch `if (do_moe)` block (skip `use_fast_down` prequant branch)
     domoe_blks = [
         tb for _, cond, tb, _ in iter_control_blocks(d_body, "if")
-        if cond == "do_moe" and "<<<" in tb
+        if cond == "do_moe" and "<<<" in tb and "imma_gr_prep_norm_quant_kernel" not in tb
     ]
     if not domoe_blks:
         v.append(Violation("R1_5_DOMOE_DECOUPLED_DISPATCH_AND_FULL_WAVES", dname, "missing launch `if (do_moe)` block"))
@@ -745,13 +745,13 @@ def audit_r1_decouple_moe_combine(repack_src: str) -> List[Violation]:
                 )
             else:
                 seen_tmpls.add(tparts[0])
-            if len(args) < 12 or args[2] != "comb_buf" or args[3] != "moe_combine->inject" or args[9] != "n_pad":
+            tail = ["n_pad", "eps"] if tag.endswith("_r2_kernel") else ["w_down.n_in", "n_pad", "rows", "eps"]
+            if args[2:4] != ["comb_buf", "moe_combine->inject"] or args[8:] != tail:
                 v.append(
                     Violation(
                         "R1_5_DOMOE_DECOUPLED_DISPATCH_AND_FULL_WAVES",
                         tag,
-                        f"`{tag}` args must pass [2]=comb_buf, [3]=moe_combine->inject, [9]=n_pad; got "
-                        f"[2]={args[2] if len(args)>2 else None}, [3]={args[3] if len(args)>3 else None}, [9]={args[9] if len(args)>9 else None}",
+                        f"`{tag}` expected comb_buf, moe_combine->inject and tail {tail}; got {args[2:4]}, {args[8:]}",
                     )
                 )
             if min_comb_pos >= 0 and lpos < min_comb_pos:
@@ -930,30 +930,23 @@ def audit_r2_cross_module_step4_ownership(moe_seams_src: str, tq_seams_src: str)
 def audit_r3_qsa_mixed_prep_row63_reg(repack_src: str) -> List[Violation]:
     v: List[Violation] = []
     clean = strip_cpp_comments(repack_src)
-    kdef = extract_function_def(clean, "imma_qsa_mixed_prep_rN_kernel")
+    kdef = (extract_function_def(clean, "qsa_mixed_prep_body")
+            or extract_function_def(clean, "imma_qsa_mixed_prep_rN_kernel"))
     if kdef is None:
         v.append(Violation("R3_1_ROLE1_K_NARROW_LOOP_AND_PREV_HBITS", "imma_qsa_mixed_prep_rN_kernel", "missing kernel"))
         return v
     _, _, k_body, _ = kdef
 
-    # Extract Role 1 (`if (blk < 2)` or Wave M10-T1 merged `if (blk < 2 || blk >= q_base)` containing d.hot_k)
-    # and Role 2 (`if (blk < 6)` containing d.hot_v)
-    role1_body: Optional[str] = None
-    role2_body: Optional[str] = None
-    merged_role1_body: Optional[str] = None
-    for _, cond, blk_body, _ in iter_control_blocks(k_body, "if"):
-        if re.fullmatch(r"blk\s*<\s*2", cond) and "hot_k" in blk_body:
-            if any(re.search(r"\bri\s*<\s*R\b", lc) for _, lc, _, _ in iter_control_blocks(blk_body, "for")):
-                role1_body = blk_body
-        elif re.search(r"\bblk\s*<\s*2\b", cond) and "hot_k" in blk_body:
-            if merged_role1_body is None and any(
-                re.search(r"\bri\s*<\s*R\b", lc) for _, lc, _, _ in iter_control_blocks(blk_body, "for")
-            ):
-                merged_role1_body = blk_body
-        elif re.fullmatch(r"blk\s*<\s*6", cond) and "hot_v" in blk_body:
-            role2_body = blk_body
-    if role1_body is None:
-        role1_body = merged_role1_body
+    def archive_scope(plane: str) -> Optional[str]:
+        # The outer role may be indexed by local CTA or compiled as a template.
+        # Find the smallest branch that owns the row loop for this plane.
+        return min((branch for _, _, branch, _ in iter_control_blocks(k_body, "if")
+                    if any(plane in loop and re.search(r"\bri\s*<\s*R\b", cond)
+                           for _, cond, loop, _ in iter_control_blocks(branch, "for"))),
+                   key=len, default=None)
+
+    role1_body = archive_scope("hot_k")
+    role2_body = archive_scope("hot_v")
 
     def _audit_role(
         role_body: Optional[str],
@@ -995,19 +988,24 @@ def audit_r3_qsa_mixed_prep_row63_reg(repack_src: str) -> List[Violation]:
             return
         arch = arch_blks[0]
 
-        # 3. Narrow archive loop MUST be strictly `i < 63` (NOT `i < 64` or `i <= 63`)
+        # 3. Archive loop MUST either be `i < 63` (with post-loop direct row-63 encode) OR unified `i < 64`
+        #    with explicit `(i == 63) ? hbits` register bypass (zero row-63 global readback!).
         i_loops = [
             (ls, lc, lb, le) for ls, lc, lb, le in iter_control_blocks(arch, "for")
             if re.search(r"\bi\s*<\s*\d+|\bi\s*<=\s*\d+", lc)
         ]
         if not i_loops:
-            v.append(Violation(rule_loop, tag, "missing archive `for (int i = 0; i < 63; ++i)` loop"))
+            v.append(Violation(rule_loop, tag, "missing archive `for (int i = 0; i < 63|64; ++i)` loop"))
             return
         _, i_cond, i_body, i_end = i_loops[0]
-        if not re.search(r"\bi\s*<\s*63\b", i_cond) or re.search(r"\bi\s*<\s*64\b|\bi\s*<=\s*63\b", i_cond):
-            v.append(Violation(rule_loop, tag, f"archive loop MUST be strictly `i < 63` (no row-63 global readback), got `for ({i_cond})`"))
+        unified_i64 = bool(
+            re.search(r"\bi\s*<\s*64\b", i_cond)
+            and re.search(r"\(\s*i\s*==\s*63\s*\)\s*\?\s*\w*hbits\w*", i_body)
+        )
+        if not unified_i64 and (not re.search(r"\bi\s*<\s*63\b", i_cond) or re.search(r"\bi\s*<\s*64\b|\bi\s*<=\s*63\b", i_cond)):
+            v.append(Violation(rule_loop, tag, f"archive loop MUST be strictly `i < 63` or unified `i < 64` with `(i == 63) ? hbits` (no row-63 global readback), got `for ({i_cond})`"))
 
-        # 4. Inside `i < 63` loop, check prev_hbits handoff guarded by R==2 & ri==1 & (p0==target_pos-1 or rp==p0)
+        # 4. Inside archive loop, check prev_hbits handoff guarded by R==2 & ri==1 & (p0==target_pos-1 or rp==p0)
         if prev_var is not None:
             uses_prev = bool(re.search(rf"\b{re.escape(prev_var)}\b", i_body))
             guards_r2_ri1 = bool(re.search(r"\bR\s*==\s*2\b", i_body) and re.search(r"\bri\s*==\s*1\b", i_body))
@@ -1032,24 +1030,40 @@ def audit_r3_qsa_mixed_prep_row63_reg(repack_src: str) -> List[Violation]:
             if not re.search(rf"\b{re.escape(prev_var)}\s*=\s*\w*hbits\w*", ri_without_arch):
                 v.append(Violation(rule_loop, tag, f"`{prev_var}` must capture row-0 `hbits` on `ri == 0` OUTSIDE `if ((target_pos & 63) == 63)`"))
 
-        # 5. Post-loop row-63 direct register encode (ZERO global hot_k/hot_v readback!)
-        post_loop = arch[i_end:]
-        if re.search(rf"\b{re.escape(plane)}\s*\[", post_loop):
-            v.append(Violation(rule_row63, tag, f"row 63 MUST NOT read back global `{plane}[...]`; encode directly from register `hbits`!"))
-        if not re.search(r"__half2float\s*\(\s*__ushort_as_half\s*\(\s*\w*hbits\w*\s*\)\s*\)", post_loop):
-            v.append(Violation(rule_row63, tag, "row 63 must unpack FP16 directly via `__half2float(__ushort_as_half(hbits))`"))
-        if not re.search(r"\bqsa_saw4_encode_convergent\s*\([^;]*\btarget_pos\b", post_loop):
-            v.append(Violation(rule_row63, tag, "row 63 must call `qsa_saw4_encode_convergent(..., target_pos, ...)`"))
-        if not re.search(r"!\s*isfinite\s*\(", post_loop) or not re.search(r"\b(?:ballot_bad_128|__ballot_sync)\s*\(", post_loop):
-            v.append(
-                Violation(
-                    rule_row63,
-                    tag,
-                    "row 63 must run convergent `!isfinite(hy63)` ballot (catches both bad->0x7c00 AND FP16 overflow |y|>65504->Inf)",
+        # 5. Row-63 direct register encode (ZERO global hot_k/hot_v readback!)
+        if unified_i64:
+            if not re.search(r"__half2float\s*\(\s*__ushort_as_half\s*\(\s*\w+\s*\)\s*\)", i_body):
+                v.append(Violation(rule_row63, tag, "unified row 63 must unpack FP16 via `__half2float(__ushort_as_half(...))`"))
+            if not re.search(r"\bqsa_saw4_encode_convergent\s*\([^;]*\brp\b", i_body):
+                v.append(Violation(rule_row63, tag, "unified row 63 must call `qsa_saw4_encode_convergent(..., rp, ...)`"))
+            if not re.search(r"!\s*isfinite\s*\(", i_body) or not re.search(r"\b(?:ballot_bad_128|__ballot_sync)\s*\(", i_body):
+                v.append(
+                    Violation(
+                        rule_row63,
+                        tag,
+                        "unified row 63 must run convergent `!isfinite(hy)` ballot",
+                    )
                 )
-            )
-        if not re.search(r"\b__syncthreads\s*\(\s*\)", post_loop):
-            v.append(Violation(rule_row63, tag, "row 63 missing trailing `__syncthreads()`"))
+            if not re.search(r"\b__syncthreads\s*\(\s*\)", i_body):
+                v.append(Violation(rule_row63, tag, "unified row 63 missing trailing `__syncthreads()`"))
+        else:
+            post_loop = arch[i_end:]
+            if re.search(rf"\b{re.escape(plane)}\s*\[", post_loop):
+                v.append(Violation(rule_row63, tag, f"row 63 MUST NOT read back global `{plane}[...]`; encode directly from register `hbits`!"))
+            if not re.search(r"__half2float\s*\(\s*__ushort_as_half\s*\(\s*\w*hbits\w*\s*\)\s*\)", post_loop):
+                v.append(Violation(rule_row63, tag, "row 63 must unpack FP16 directly via `__half2float(__ushort_as_half(hbits))`"))
+            if not re.search(r"\bqsa_saw4_encode_convergent\s*\([^;]*\btarget_pos\b", post_loop):
+                v.append(Violation(rule_row63, tag, "row 63 must call `qsa_saw4_encode_convergent(..., target_pos, ...)`"))
+            if not re.search(r"!\s*isfinite\s*\(", post_loop) or not re.search(r"\b(?:ballot_bad_128|__ballot_sync)\s*\(", post_loop):
+                v.append(
+                    Violation(
+                        rule_row63,
+                        tag,
+                        "row 63 must run convergent `!isfinite(hy63)` ballot (catches both bad->0x7c00 AND FP16 overflow |y|>65504->Inf)",
+                    )
+                )
+            if not re.search(r"\b__syncthreads\s*\(\s*\)", post_loop):
+                v.append(Violation(rule_row63, tag, "row 63 missing trailing `__syncthreads()`"))
 
         # 6. Role 2 convergence law: EVERY __syncthreads() in Role 2 MUST be outside `if (tid < 128)`!
         if is_v_half:
@@ -1552,10 +1566,10 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(int rows, int n_pad, bool do_moe) 
                 const dim3 pgrid(unsigned((n_act + 15) / 16), 4u, 1u);
                 if (w_down.is_u4) {
                     imma_gr_fused_norm_down_20x4x256_r2_kernel<true, true><<<pgrid, 256, 0, s>>>(
-                        wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, wd_sm, gr_xn, partials, w_down.n_in, n_pad, rows, eps);
+                        wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, wd_sm, gr_xn, partials, n_pad, eps);
                 } else {
                     imma_gr_fused_norm_down_20x4x256_r2_kernel<false, true><<<pgrid, 256, 0, s>>>(
-                        wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, nullptr, gr_xn, partials, w_down.n_in, n_pad, rows, eps);
+                        wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, nullptr, gr_xn, partials, n_pad, eps);
                 }
             }
         } else if (share_weights && rows >= 3) {
@@ -1794,10 +1808,10 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(int rows, int n_pad, bool do_moe) 
             const dim3 pgrid(unsigned((n_act + 15) / 16), 4u, 1u);
             if (w_down.is_u4) {
                 imma_gr_fused_norm_down_20x4x256_r2_kernel<true, true><<<pgrid, 256, 0, s>>>(
-                    wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, wd_sm, gr_xn, partials, w_down.n_in, n_pad, rows, eps);
+                    wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, wd_sm, gr_xn, partials, n_pad, eps);
             } else {
                 imma_gr_fused_norm_down_20x4x256_r2_kernel<false, true><<<pgrid, 256, 0, s>>>(
-                    wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, nullptr, gr_xn, partials, w_down.n_in, n_pad, rows, eps);
+                    wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, nullptr, gr_xn, partials, n_pad, eps);
             }
         } else if (share_weights && rows >= 3) {
             imma_gr_fused_moe_combine_norm_down_20x4x256_r4_kernel<true><<<pgrid, 256, 0, s>>>(wd_u4, r_io, comb_buf);
@@ -2055,8 +2069,8 @@ MUTANT_SUITE: Tuple[MutantCase, ...] = (
         "repack",
         lambda s: _replace_once(
             s,
-            "imma_gr_moe_combine_only_kernel<128><<<dim3(16u, 2u), 128, 0, s>>>(\n                    moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w, comb_buf, moe_combine->n_used);\n                const dim3 pgrid(unsigned((n_act + 15) / 16), 4u, 1u);\n                if (w_down.is_u4) {\n                    imma_gr_fused_norm_down_20x4x256_r2_kernel<true, true><<<pgrid, 256, 0, s>>>(\n                        wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, wd_sm, gr_xn, partials, w_down.n_in, n_pad, rows, eps);\n                }",
-            "const dim3 pgrid(unsigned((n_act + 15) / 16), 4u, 1u);\n                if (w_down.is_u4) {\n                    imma_gr_fused_norm_down_20x4x256_r2_kernel<true, true><<<pgrid, 256, 0, s>>>(\n                        wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, wd_sm, gr_xn, partials, w_down.n_in, n_pad, rows, eps);\n                }\n                imma_gr_moe_combine_only_kernel<128><<<dim3(16u, 2u), 128, 0, s>>>(\n                    moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w, comb_buf, moe_combine->n_used);",
+            "imma_gr_moe_combine_only_kernel<128><<<dim3(16u, 2u), 128, 0, s>>>(\n                    moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w, comb_buf, moe_combine->n_used);\n                const dim3 pgrid(unsigned((n_act + 15) / 16), 4u, 1u);\n                if (w_down.is_u4) {\n                    imma_gr_fused_norm_down_20x4x256_r2_kernel<true, true><<<pgrid, 256, 0, s>>>(\n                        wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, wd_sm, gr_xn, partials, n_pad, eps);\n                }",
+            "const dim3 pgrid(unsigned((n_act + 15) / 16), 4u, 1u);\n                if (w_down.is_u4) {\n                    imma_gr_fused_norm_down_20x4x256_r2_kernel<true, true><<<pgrid, 256, 0, s>>>(\n                        wd_u4, r_io, comb_buf, moe_combine->inject, w_norm, wd_sm, gr_xn, partials, n_pad, eps);\n                }\n                imma_gr_moe_combine_only_kernel<128><<<dim3(16u, 2u), 128, 0, s>>>(\n                    moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w, comb_buf, moe_combine->n_used);",
         ),
     ),
     MutantCase(

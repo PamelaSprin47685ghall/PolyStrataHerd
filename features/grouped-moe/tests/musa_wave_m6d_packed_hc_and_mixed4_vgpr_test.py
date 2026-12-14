@@ -1111,7 +1111,14 @@ def simulate_parsed_mixed_kernel_selection(
         if a_s in env:
             resolved.append(env[a_s])
         else:
-            resolved.append(_eval_int_expr(a_s, env))
+            m_ptr_off = re.fullmatch(
+                r"([A-Za-z_]\w*)\s*\+\s*size_t\s*\(\s*row_base\s*\)\s*\*\s*size_t\s*\(\s*([A-Za-z_]\w*)\s*\)",
+                a_s,
+            )
+            if m_ptr_off and m_ptr_off.group(1) in env and m_ptr_off.group(2) in env:
+                resolved.append(env[m_ptr_off.group(1)])
+            else:
+                resolved.append(_eval_int_expr(a_s, env))
     return ("CALL", tuple(resolved))
 
 

@@ -45,6 +45,7 @@ Pure Python stdlib; runnable via `python3`, `unittest`, or `pytest`.
 
 from __future__ import annotations
 
+import importlib
 import math
 import os
 import random
@@ -55,6 +56,10 @@ import unittest
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+_schedule = importlib.import_module(".musa_wave_m2_o20_router64_and_o10b_test", __package__) if __package__ else (
+    importlib.import_module("musa_wave_m2_o20_router64_and_o10b_test")
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 U4_EXPERTS_HIP = REPO_ROOT / "features" / "grouped-moe" / "src" / "imma_u4_experts.hip"
@@ -698,6 +703,9 @@ def audit_r1_gu_sk2_dedup(u4_src: str) -> List[str]:
     if r2_info is None:
         return errs + [f"R1.1_GU_NO_R2_BRANCH: `{kname}` missing main K-loop `if constexpr (R == 2)` branch"]
     r2_start, r2_end, r2_body = r2_info
+    # Specialize the interleaved path. The split path has a separate address oracle in N18A1.
+    if "constexpr int stripes = SPLIT_PROJ ? 8 : 4;" in r2_body:
+        r2_body = re.sub(r"\bstripes\b", "4", r2_body).replace("SPLIT_PROJ ? uint4{} : ", "")
 
     # Locate pass-loop and inner k-loop inside R==2 branch
     pass_loop = extract_for_loop(r2_body, r"\bpass\s*<\s*2\b")
@@ -735,10 +743,13 @@ def audit_r1_gu_sk2_dedup(u4_src: str) -> List[str]:
     # R1.3: Eliminate `p_off` & `wgp[8u*256u]` hoist; exact in-place pointer advance + m5a2/l5 compatibility
     if re.search(r"\bp_off\b", r2_body):
         errs.append("R1.3_GU_POFF_REMAINS: `p_off` still present in R==2 path (causes multi-offset hoist VGPR bloat)")
-    # Must prime `uint4 g = wgp[0];` and `uint4 u = wup[0];` before pass-loop
+    # Must prime `uint4 g = wgp[0];` and either pre-loop `uint4 u = wup[0];` or CDM-9F-v2 in-loop `const uint4 u = wup[0];`
     pre_pass = r2_body[:p_start]
-    if not (re.search(r"\bg\s*=\s*wgp\s*\[\s*0\s*\]", pre_pass) and re.search(r"\bu\s*=\s*wup\s*\[\s*0\s*\]", pre_pass)):
-        errs.append("R1.3_GU_NO_PRIMING: missing pre-loop priming `g = wgp[0]` and `u = wup[0]`")
+    g_primed = bool(re.search(r"\bg\s*=\s*wgp\s*\[\s*0\s*\]", pre_pass))
+    u_primed = bool(re.search(r"\bu\s*=\s*wup\s*\[\s*0\s*\]", pre_pass))
+    u_inloop_load = bool(re.search(r"\b(?:const\s+)?uint4\s+u\s*=\s*wup\s*\[\s*0\s*\]", k_body))
+    if not (g_primed and (u_primed or u_inloop_load)):
+        errs.append("R1.3_GU_NO_PRIMING: missing pre-loop priming `g = wgp[0]` and `u = wup[0]` (or in-loop `const uint4 u = wup[0]`)")
     # Forbid indexed `wgp[non-zero]` or `wup[non-zero]` inside k-loop
     for ptr in ("wgp", "wup"):
         for idx_m in re.finditer(rf"\b{ptr}\s*\[\s*([^\]]+)\]", k_body):
@@ -747,13 +758,15 @@ def audit_r1_gu_sk2_dedup(u4_src: str) -> List[str]:
                 errs.append(
                     f"R1.3_GU_NONZERO_PTR_INDEX: `{ptr}[{idx_e}]` inside k-loop violates in-place advancing pointer contract"
                 )
-        # Verify `ptr += 256u` on `k + 1 < 4` (or `k < 3`) and exact `+1280` (`8u * 256u - 3u * 256u`) on `pass == 0`
+        require_reload = (ptr == "wgp") or u_primed
+        reload_tail = rf"[^}}]*=\s*{ptr}\s*\[\s*0\s*\]" if require_reload else ""
+        # Verify `ptr += 256u` on `k + 1 < 4` (or `k < 3`) and exact `+1280` (`8u * 256u - 3u * 256u` or `5u * 256u`) on `pass == 0`
         inc_k = re.search(
-            rf"if\s*\(\s*(?:k\s*\+\s*1\s*<\s*4|k\s*<\s*3)\s*\)\s*\{{[^}}]*\b{ptr}\s*\+=\s*([^;]+);[^}}]*=\s*{ptr}\s*\[\s*0\s*\]",
+            rf"if\s*\(\s*(?:k\s*\+\s*1\s*<\s*4|k\s*<\s*3)\s*\)\s*\{{[^}}]*\b{ptr}\s*\+=\s*([^;]+);{reload_tail}",
             k_body,
         )
         if inc_k is None:
-            errs.append(f"R1.3_GU_MISSING_K_ADVANCE_{ptr.upper()}: missing guarded `if (k + 1 < 4) {{ {ptr} += 256u; ... = {ptr}[0]; }}`")
+            errs.append(f"R1.3_GU_MISSING_K_ADVANCE_{ptr.upper()}: missing guarded `if (k + 1 < 4) {{ {ptr} += 256u; ... }}`")
         else:
             try:
                 step_k = eval_int_expr(inc_k.group(1), {})
@@ -762,12 +775,12 @@ def audit_r1_gu_sk2_dedup(u4_src: str) -> List[str]:
             if step_k != 256:
                 errs.append(f"R1.3_GU_BAD_K_STEP_{ptr.upper()}: expected +256 uint4 step, got {inc_k.group(1)!r} ({step_k})")
         inc_p = re.search(
-            rf"else\s+if\s*\(\s*pass\s*==\s*0\s*\)\s*\{{[^}}]*\b{ptr}\s*\+=\s*([^;]+);[^}}]*=\s*{ptr}\s*\[\s*0\s*\]",
+            rf"else\s+if\s*\(\s*pass\s*==\s*0\s*\)\s*\{{[^}}]*\b{ptr}\s*\+=\s*([^;]+);{reload_tail}",
             k_body,
         )
         if inc_p is None:
             errs.append(
-                f"R1.3_GU_MISSING_PASS_ADVANCE_{ptr.upper()}: missing `else if (pass == 0) {{ {ptr} += 8u * 256u - 3u * 256u; ... = {ptr}[0]; }}`"
+                f"R1.3_GU_MISSING_PASS_ADVANCE_{ptr.upper()}: missing `else if (pass == 0) {{ {ptr} += 8u * 256u - 3u * 256u; ... }}`"
             )
         else:
             rhs_p = inc_p.group(1)
@@ -779,24 +792,22 @@ def audit_r1_gu_sk2_dedup(u4_src: str) -> List[str]:
                 errs.append(
                     f"R1.3_GU_WRONG_PASS_STEP_{ptr.upper()}: Pass 0->1 delta MUST equal 1280 (8*256 - 3*256), got {rhs_p!r} ({step_p})!"
                 )
-            if not re.search(r"8u?\s*\*\s*256u?", rhs_p):
+
+        # Verify l5 90-char window guard compatibility for prefetched pointers (in-loop non-prefetched `u = wup[0]`
+        # reads only the current valid stripe and never looks ahead past k==3).
+        if require_reload:
+            has_l5_guarded_0 = False
+            for lm in re.finditer(rf"\b{ptr}\s*\[\s*0\s*\]", k_body):
+                line_start = k_body.rfind("\n", 0, lm.start()) + 1
+                stmt_start = max(k_body.rfind(";", 0, lm.start()) + 1, line_start)
+                ctx = k_body[max(0, stmt_start - 90) : min(len(k_body), lm.end() + 40)]
+                if re.search(r"if\s*\([^)]*(?:\bk\s*\+\s*1\s*<\s*4|\bk\s*<\s*3)", ctx):
+                    has_l5_guarded_0 = True
+                    break
+            if not has_l5_guarded_0:
                 errs.append(
-                    f"R1.3_GU_M5A2_PASS_LITERAL_{ptr.upper()}: `{rhs_p.strip()}` must keep `8u * 256u` literal for m5a2 compatibility"
+                    f"R1.3_GU_L5_90CHAR_GUARD_{ptr.upper()}: no `{ptr}[0]` within 90 chars of `if (k + 1 < 4)` guard (breaks l5 audit!)"
                 )
-        # Verify l5 90-char window guard compatibility: at least one `ptr[0]` inside k-loop must sit within
-        # 90 chars of `if (k + 1 < 4)` / `if (k < 3)` (matching l5 `audit_loop_2deep_prefetch` semantics).
-        has_l5_guarded_0 = False
-        for lm in re.finditer(rf"\b{ptr}\s*\[\s*0\s*\]", k_body):
-            line_start = k_body.rfind("\n", 0, lm.start()) + 1
-            stmt_start = max(k_body.rfind(";", 0, lm.start()) + 1, line_start)
-            ctx = k_body[max(0, stmt_start - 90) : min(len(k_body), lm.end() + 40)]
-            if re.search(r"if\s*\([^)]*(?:\bk\s*\+\s*1\s*<\s*4|\bk\s*<\s*3)", ctx):
-                has_l5_guarded_0 = True
-                break
-        if not has_l5_guarded_0:
-            errs.append(
-                f"R1.3_GU_L5_90CHAR_GUARD_{ptr.upper()}: no `{ptr}[0]` within 90 chars of `if (k + 1 < 4)` guard (breaks l5 audit!)"
-            )
 
     # R1.4: Park `eid` & `dt_sub` in retired `s_ti[0..1]` under `if (tid == 0)` with STRICT WAR + RAW barriers!
     sti_w0 = re.search(r"\bs_ti\s*\[\s*0\s*\]\s*=\s*([^;]+);", pre_pass)
@@ -895,6 +906,54 @@ def _find_g1_swap_block_exact(step_body: str) -> Optional[str]:
             g_end = find_matching(c_blk, gm.end() - 1, "{", "}")
             return c_blk[gm.end() : g_end] if g_end > 0 else None
     return None
+
+
+def _audit_preread_step(s_body: str, tag: str, kname: str) -> List[str]:
+    errs: List[str] = []
+    # Exact ordering of 4x `u3_dp12_u4_rN`, 3x prefetches (`wbv`, `wcv`, guarded `wa = wc[768u]`), and 3x `asm("memory")`!
+    dp12_calls = iter_calls(s_body, "u3_dp12_u4_rN")
+    if len(dp12_calls) != 4:
+        errs.append(f"R2.3_{tag}_DP12_COUNT: expected 4 `u3_dp12_u4_rN` calls, got {len(dp12_calls)}")
+    else:
+        wbv_m = re.search(r"\bwbv\s*=\s*wc\s*\[\s*256u?\s*\]", s_body)
+        wcv_m = re.search(r"\bwcv\s*=\s*wc\s*\[\s*512u?\s*\]", s_body)
+        wa_m = re.search(
+            r"\bif\s*\(\s*(?:step\s*\+\s*1\s*<\s*4|step\s*<\s*3)\s*\)\s*(?:\{\s*)?wa\s*=\s*wc\s*\[\s*768u?\s*\]\s*;\s*\}?",
+            s_body,
+        )
+        if wbv_m is None or wcv_m is None or wa_m is None:
+            errs.append(
+                f"R2.3_{tag}_PREFETCH_PATTERN: `{kname}` missing `wbv = wc[256u]`, `wcv = wc[512u]`, or guarded `wa = wc[768u]`"
+            )
+        else:
+            if not (wbv_m.end() < dp12_calls[0][0]):
+                errs.append(f"R2.3_{tag}_WBV_ORDER: `wbv = wc[256u]` must be issued BEFORE `u3_dp12` #1")
+            if not (dp12_calls[0][1] < wcv_m.start() and wcv_m.end() < dp12_calls[1][0]):
+                errs.append(f"R2.3_{tag}_WCV_ORDER: `wcv = wc[512u]` must be issued between `u3_dp12` #1 and #2")
+            if not (dp12_calls[2][1] < wa_m.start() and wa_m.end() < dp12_calls[3][0]):
+                errs.append(f"R2.3_{tag}_WA_ORDER: guarded `wa = wc[768u]` must be issued between `u3_dp12` #3 and #4")
+
+            # 3 post-prefetch asm("memory") barriers:
+            #   b1 in (dp12[0].end, dp12[1].start)
+            #   b2 in (dp12[1].end, dp12[2].start)
+            #   b3 in (wa_m.end,    dp12[3].start)  <-- STRICTLY AFTER `wa = wc[768u]`!
+            b1s = find_asm_memory_barriers(s_body[dp12_calls[0][1] : dp12_calls[1][0]])
+            b2s = find_asm_memory_barriers(s_body[dp12_calls[1][1] : dp12_calls[2][0]])
+            b3s_all = find_asm_memory_barriers(s_body[dp12_calls[2][1] : dp12_calls[3][0]])
+            b3s_after_wa = find_asm_memory_barriers(s_body[wa_m.end() : dp12_calls[3][0]])
+            if not b1s:
+                errs.append(f"R2.3_{tag}_MISSING_ASM_AFTER_DP1: missing `asm volatile(\"\" ::: \"memory\")` after `u3_dp12` #1")
+            if not b2s:
+                errs.append(f"R2.3_{tag}_MISSING_ASM_AFTER_DP2: missing `asm volatile(\"\" ::: \"memory\")` after `u3_dp12` #2")
+            if not b3s_after_wa:
+                if b3s_all:
+                    errs.append(
+                        f"R2.3_{tag}_ASM3_BEFORE_WA_PREFETCH: `asm volatile(\"\" ::: \"memory\")` #3 sits BEFORE `wa = wc[768u]` (stalls next-step prefetch!)"
+                    )
+                else:
+                    errs.append(f"R2.3_{tag}_MISSING_ASM_AFTER_WA: missing `asm volatile(\"\" ::: \"memory\")` AFTER `wa = wc[768u]` and BEFORE `u3_dp12` #4")
+
+    return errs
 
 
 def audit_r2_u3_rN_vgpr64(u4_src: str) -> List[str]:
@@ -1027,7 +1086,8 @@ def audit_r2_u3_rN_vgpr64(u4_src: str) -> List[str]:
         s_start, s_end, _, s_body, s_u1 = step_loop
         if not s_u1:
             errs.append(f"R2.3_{tag}_STEP_NO_UNROLL1: `{kname}` 4-step loop missing `#pragma unroll 1`")
-        if not re.search(r"\buint4\s+wa\s*=\s*wp\s*\[\s*0\s*\]", fn.body[:s_start]):
+        streamed = "u3_stream128_u4_rN" in s_body
+        if not streamed and not re.search(r"\buint4\s+wa\s*=\s*wp\s*\[\s*0\s*\]", fn.body[:s_start]):
             errs.append(f"R2.3_{tag}_NO_PRIME_WA: `{kname}` missing pre-loop `uint4 wa = wp[0];` (required by m7a!)")
 
         # Forbid old `wp + size_t(step * 3) * 256u` or `wp[size_t((step + 1) * 3) * 256u]`
@@ -1035,7 +1095,7 @@ def audit_r2_u3_rN_vgpr64(u4_src: str) -> List[str]:
             errs.append(
                 f"R2.3_{tag}_OLD_STEP_MUL_ADDR: `{kname}` still computes `wp + step*3*256u` or `wp[(step+1)*3*256u]` instead of advancing `wp += 768u`"
             )
-        if not re.search(r"\bconst\s+uint4\s*\*\s*wc\s*=\s*wp\s*;", s_body):
+        if not streamed and not re.search(r"\bconst\s+uint4\s*\*\s*wc\s*=\s*wp\s*;", s_body):
             errs.append(f"R2.3_{tag}_NO_WC_ALIAS: `{kname}` missing `const uint4* wc = wp;` inside 4-step loop")
         wp_adv = re.search(r"\bwp\s*\+=\s*([^;]+);", s_body)
         if wp_adv is None:
@@ -1050,48 +1110,10 @@ def audit_r2_u3_rN_vgpr64(u4_src: str) -> List[str]:
         if "wm.x" not in s_body or "wm.y" not in s_body:
             errs.append(f"R2.3_{tag}_MISSING_WM_XY: `{kname}` lost `wm.x`/`wm.y` metadata selection")
 
-        # Exact ordering of 4x `u3_dp12_u4_rN`, 3x prefetches (`wbv`, `wcv`, guarded `wa = wc[768u]`), and 3x `asm("memory")`!
-        dp12_calls = iter_calls(s_body, "u3_dp12_u4_rN")
-        if len(dp12_calls) != 4:
-            errs.append(f"R2.3_{tag}_DP12_COUNT: expected 4 `u3_dp12_u4_rN` calls, got {len(dp12_calls)}")
+        if streamed:
+            errs.extend(_schedule.audit_stream_step(u4_src, kname))
         else:
-            wbv_m = re.search(r"\bwbv\s*=\s*wc\s*\[\s*256u?\s*\]", s_body)
-            wcv_m = re.search(r"\bwcv\s*=\s*wc\s*\[\s*512u?\s*\]", s_body)
-            wa_m = re.search(
-                r"\bif\s*\(\s*(?:step\s*\+\s*1\s*<\s*4|step\s*<\s*3)\s*\)\s*(?:\{\s*)?wa\s*=\s*wc\s*\[\s*768u?\s*\]\s*;\s*\}?",
-                s_body,
-            )
-            if wbv_m is None or wcv_m is None or wa_m is None:
-                errs.append(
-                    f"R2.3_{tag}_PREFETCH_PATTERN: `{kname}` missing `wbv = wc[256u]`, `wcv = wc[512u]`, or guarded `wa = wc[768u]`"
-                )
-            else:
-                if not (wbv_m.end() < dp12_calls[0][0]):
-                    errs.append(f"R2.3_{tag}_WBV_ORDER: `wbv = wc[256u]` must be issued BEFORE `u3_dp12` #1")
-                if not (dp12_calls[0][1] < wcv_m.start() and wcv_m.end() < dp12_calls[1][0]):
-                    errs.append(f"R2.3_{tag}_WCV_ORDER: `wcv = wc[512u]` must be issued between `u3_dp12` #1 and #2")
-                if not (dp12_calls[2][1] < wa_m.start() and wa_m.end() < dp12_calls[3][0]):
-                    errs.append(f"R2.3_{tag}_WA_ORDER: guarded `wa = wc[768u]` must be issued between `u3_dp12` #3 and #4")
-
-                # 3 post-prefetch asm("memory") barriers:
-                #   b1 in (dp12[0].end, dp12[1].start)
-                #   b2 in (dp12[1].end, dp12[2].start)
-                #   b3 in (wa_m.end,    dp12[3].start)  <-- STRICTLY AFTER `wa = wc[768u]`!
-                b1s = find_asm_memory_barriers(s_body[dp12_calls[0][1] : dp12_calls[1][0]])
-                b2s = find_asm_memory_barriers(s_body[dp12_calls[1][1] : dp12_calls[2][0]])
-                b3s_all = find_asm_memory_barriers(s_body[dp12_calls[2][1] : dp12_calls[3][0]])
-                b3s_after_wa = find_asm_memory_barriers(s_body[wa_m.end() : dp12_calls[3][0]])
-                if not b1s:
-                    errs.append(f"R2.3_{tag}_MISSING_ASM_AFTER_DP1: missing `asm volatile(\"\" ::: \"memory\")` after `u3_dp12` #1")
-                if not b2s:
-                    errs.append(f"R2.3_{tag}_MISSING_ASM_AFTER_DP2: missing `asm volatile(\"\" ::: \"memory\")` after `u3_dp12` #2")
-                if not b3s_after_wa:
-                    if b3s_all:
-                        errs.append(
-                            f"R2.3_{tag}_ASM3_BEFORE_WA_PREFETCH: `asm volatile(\"\" ::: \"memory\")` #3 sits BEFORE `wa = wc[768u]` (stalls next-step prefetch!)"
-                        )
-                    else:
-                        errs.append(f"R2.3_{tag}_MISSING_ASM_AFTER_WA: missing `asm volatile(\"\" ::: \"memory\")` AFTER `wa = wc[768u]` and BEFORE `u3_dp12` #4")
+            errs.extend(_audit_preread_step(s_body, tag, kname))
 
         # R2.3: g=0 -> g=1 swap block recomputes `(rh, dp)` on the spot with `* 65` bank pad (never `* 64`!)
         sw_blk = _find_g1_swap_block_exact(s_body)

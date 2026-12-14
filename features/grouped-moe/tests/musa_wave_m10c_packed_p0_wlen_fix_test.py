@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
+import tempfile
 import unittest
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -332,19 +334,12 @@ def audit_seams_cpp(src: str) -> List[Tuple[str, str]]:
     else:
         drbt_params, drbt_body = drbt
         plist = split_top_level_args(drbt_params)
-        slot_param = None
-        if len(plist) >= 7:
-            # Wave M10-I allows an optional trailing `bool need_own = ...` after `int <slot> = 0`.
-            cand_list = [plist[-1]]
-            if len(plist) >= 8 and re.search(r"\bbool\s+\w+\s*=\s*(?:true|false)\b", plist[-1]):
-                cand_list.append(plist[-2])
-            for cand in cand_list:
-                m_def = re.search(r"\bint\s+(\w+)\s*=\s*0\b", cand)
-                if m_def:
-                    slot_param = m_def.group(1)
-                    break
+        # The seventh argument selects the staging bank, even when the caller
+        # supplies ownership and per-sequence offsets after it.
+        slot = re.fullmatch(r"int\s+(\w+)\s*=\s*0", plist[6]) if len(plist) >= 7 else None
+        slot_param = slot.group(1) if slot else None
         if not slot_param:
-            errs.append(("R02.drbt_param", "sym_pp_draft_batch_fused_argmax must accept trailing `int <slot> = 0`"))
+            errs.append(("R02.drbt_param", "sym_pp_draft_batch_fused_argmax must accept `int <slot> = 0` at position 7"))
 
         # R02.2: at_slot must map to [4..5] and be consistent across host_at / wait_h2d / mark_h2d
         c_host = find_calls(drbt_body, "sym_pp_host_at")
@@ -487,9 +482,10 @@ def audit_seams_cpp(src: str) -> List[Tuple[str, str]]:
         if not m_tail:
             errs.append(("R03.layer_tail_missing", "DRBT missing `e->layer_tail(L, il, m);`"))
         else:
-            pre_tail = drbt_body[max(0, m_tail.start() - 220) : m_tail.start()]
-            post_tail = drbt_body[m_tail.end() : m_tail.end() + 900]
-            if not defer_var or not re.search(rf"\bg_allow_defer_moe_combine\s*=\s*{re.escape(defer_var)}\s*;", pre_tail):
+            pre_tail = drbt_body[:m_tail.start()]
+            post_tail = drbt_body[m_tail.end():]
+            modes = re.findall(r"\bg_allow_defer_moe_combine\s*=\s*([^;]+);", pre_tail)
+            if not defer_var or not modes or modes[-1].strip() != defer_var:
                 errs.append(("R03.defer_set", "DRBT must set `g_allow_defer_moe_combine = defer_head` before `layer_tail`"))
             m_reset = re.search(r"\bg_allow_defer_moe_combine\s*=\s*false\s*;", post_tail)
             m_own_if = re.search(r"\bif\s*\(\s*e->opt_\.window\s*>\s*2\s*\)\s*\{", post_tail)
@@ -607,10 +603,11 @@ def audit_seams_cpp(src: str) -> List[Tuple[str, str]]:
 
     # Check idempotency check in flush function (`if (...flushed) return;`)
     flush_fn = None
-    for m_fl in re.finditer(r"\b(flush_\w+)\s*=\s*\[", pbody):
-        flush_fn = extract_lambda_or_fn(pbody, m_fl.group(1))
-        if flush_fn:
-            break
+    eg = extract_lambda_or_fn(pbody, "emit_group")
+    if eg:
+        immediate = re.search(r"\bif\s*\(\s*!\s*\w+\s*\)\s*(flush_\w+)\s*\(", eg[1])
+        if immediate:
+            flush_fn = extract_lambda_or_fn(pbody, immediate.group(1))
     if not flush_fn:
         errs.append(("R05.flush_fn_missing", "missing deferred `flush_*` helper lambda/function"))
     else:
@@ -619,7 +616,6 @@ def audit_seams_cpp(src: str) -> List[Tuple[str, str]]:
             errs.append(("R05.flush_idempotent", "deferred flush helper must short-circuit on `flushed` and set `flushed = true`"))
 
     # R05.2: emit_group supports optional deferred pointer (default nullptr)
-    eg = extract_lambda_or_fn(pbody, "emit_group")
     if not eg:
         errs.append(("R05.emit_group_missing", "missing `emit_group`"))
     else:
@@ -635,6 +631,11 @@ def audit_seams_cpp(src: str) -> List[Tuple[str, str]]:
         errs.append(("R05.draft_group_missing", "missing `draft_group_and_maybe_launch_nxt`"))
     else:
         dg_params, dg_body = dg
+        # Resolve the profiled wait at its actual call sites. A synchronization
+        # in the chunk fallback must not discharge the batched path's wait.
+        wait = extract_lambda_or_fn(pbody, "wait_draft")
+        if wait:
+            dg_body = re.sub(r"\bwait_draft\s*\([^;]*?\)\s*;", lambda _: wait[1], dg_body)
         dg_plist = split_top_level_args(dg_params)
         if len(dg_plist) < 8:
             errs.append(("R05.draft_group_sig", f"`draft_group_and_maybe_launch_nxt` must accept drbt_slot and hook (>= 8 params), got {len(dg_plist)}"))
@@ -832,78 +833,77 @@ def simulate_drbt_defer_head(
     }
 
 
-def simulate_pending_group_emit(
-    slots_spec: Sequence[Tuple[int, int, int, Optional[str], Optional[str]]],
-    buf_cap: int = 12,
-    throw_stage: str = "none",
-) -> Dict[str, object]:
-    """Simulate synchronous emit_group vs deferred PendingGroupEmit + RAII guard.
+def packed_witness() -> str:
+    """Run the production completion and flush hooks with injected GPU results."""
+    src = strip_cpp_comments_and_strings(SEAMS_CPP.read_text(encoding="utf-8"), keep_strings=True)
+    _, body = extract_function(src, "musa_sym_pp_bgen_mtp_packed_tiktok")
 
-    slots_spec item: (b, wlen, kept, fin0, fin1)
-    throw_stage: 'none' | 'before_emit' | 'after_emit_before_hook' | 'inside_hook'
-    """
-    # Synchronous oracle stdout
-    sync_lines: List[str] = []
-    for b, wlen, kept, fin0, fin1 in slots_spec:
-        sync_lines.append(f"BT {b} {100 + b * 10}")
-        if fin0:
-            sync_lines.append(f"BDONE {b} 1 {fin0} 1.0")
-            continue
-        if wlen == 2 and kept == 2:
-            sync_lines.append(f"BT {b} {101 + b * 10}")
-            if fin1:
-                sync_lines.append(f"BDONE {b} 2 {fin1} 1.0")
+    def declaration(kind: str, name: str) -> str:
+        start = body.index(f"{kind} {name}")
+        _, end = extract_balanced(body, body.index("{", start))
+        return body[start:body.index(";", end) + 1]
 
-    # Deferred path with RAII guard
-    entries: List[str] = []
-    flushed = True
-    out_lines: List[str] = []
-    flush_calls = 0
-
-    def flush() -> None:
-        nonlocal flushed, flush_calls
-        if flushed:
-            return
-        out_lines.extend(entries)
-        flush_calls += 1
-        flushed = True
-
-    caught_exc = False
-    try:
-        if throw_stage == "before_emit":
-            raise RuntimeError("boom_before_emit")
-        entries = []
-        flushed = False
-        for b, wlen, kept, fin0, fin1 in slots_spec:
-            if len(entries) < buf_cap:
-                entries.append(f"BT {b} {100 + b * 10}")
-            if fin0:
-                if len(entries) < buf_cap:
-                    entries.append(f"BDONE {b} 1 {fin0} 1.0")
-                continue
-            if wlen == 2 and kept == 2:
-                if len(entries) < buf_cap:
-                    entries.append(f"BT {b} {101 + b * 10}")
-                if fin1:
-                    if len(entries) < buf_cap:
-                        entries.append(f"BDONE {b} 2 {fin1} 1.0")
-        if throw_stage == "after_emit_before_hook":
-            raise RuntimeError("boom_after_emit")
-        if throw_stage == "inside_hook":
-            raise RuntimeError("boom_inside_hook")
-        flush()
-    except RuntimeError:
-        caught_exc = True
-    finally:
-        # RAII PendingGroupEmitFlushGuard::~PendingGroupEmitFlushGuard()
-        flush()
-
-    return {
-        "sync_lines": sync_lines,
-        "out_lines": out_lines,
-        "flush_calls": flush_calls,
-        "caught_exc": caught_exc,
+    hooks = "\n".join(declaration("auto", name) for name in ("wait_draft", "verify_group", "flush_emitted_group"))
+    return r'''
+#include <cstdio>
+#include <cstdint>
+#include <exception>
+#include <stdexcept>
+#include <string>
+namespace bp { enum class Host { wait_dr, wait_st1 }; }
+struct Profile {
+    std::string calls;
+    int flushes = 0;
+    template<class F> int host(bp::Host, F fn) { return fn(); }
+    void verification_complete(bool ok, int group) {
+        if (!ok || group != 1) throw std::logic_error("wrong group");
+        calls += 'v';
     }
+    void trace_event(const char*) { ++flushes; }
+};
+int main(int argc, char** argv) {
+    Profile prof;
+    std::string mode(argv[1]);
+    int ev_dr = 71, st1 = 36;
+    auto cudaEventSynchronize = [&](int e) {
+        prof.calls += 'd';
+        return e == 71 && mode != "draft-error" ? 0 : 11;
+    };
+    auto cudaStreamSynchronize = [&](int s) {
+        prof.calls += 's';
+        return s == 36 && mode != "verify-error" ? 0 : 12;
+    };
+    auto packed_check_cuda = [&](int rc, const char* operation) {
+        if (rc) throw std::runtime_error(std::string(operation) + std::to_string(rc));
+    };
+    @QUEUE@
+    @HOOKS@
+    try {
+        verify_group(1, "verify");
+        PendingGroupEmit pending_emit{};
+        @GUARD@
+        pending_emit.flushed = false;
+        for (int i = 0; i < (mode == "mixed" ? 2 : 4); ++i) {
+            auto append = [&](bool done, int token) {
+                if (pending_emit.count >= int(sizeof(pending_emit.entries) / sizeof(pending_emit.entries[0])))
+                    throw std::logic_error("group emission truncated");
+                pending_emit.entries[pending_emit.count++] = {done, i, token, 2, "stop", 1.5};
+            };
+            append(false, i * 10 + 1);
+            if (mode != "mixed") append(false, i * 10 + 2);
+            if (mode != "mixed" || i == 1) append(true, 0);
+        }
+        if (mode == "keep-error") throw std::runtime_error("keep");
+        if (mode != "scope") {
+            flush_emitted_group(pending_emit);
+            flush_emitted_group(pending_emit);
+        }
+        wait_draft("draft");
+    } catch (const std::runtime_error& e) { prof.calls += e.what(); }
+    std::fprintf(stderr, "%s:%d", prof.calls.c_str(), prof.flushes);
+}
+'''.replace('@QUEUE@', declaration("struct", "PendingGroupEmit")).replace('@HOOKS@', hooks).replace(
+        '@GUARD@', declaration("struct", "PendingGroupEmitFlushGuard"))
 
 
 def simulate_draft_group_schedule(
@@ -1502,41 +1502,25 @@ class WaveM10CPackedP0AndWlenFixTests(unittest.TestCase):
     # Test 4: R05 PendingGroupEmit + RAII Guard + Exact-Once Overlap Hook CCT
     # -----------------------------------------------------------------------
     def test_04_r05_deferred_emit_and_exact_once_overlap_cct(self) -> None:
-        # 4A: Deferred PendingGroupEmit byte-for-byte parity, 12-entry worst case, and exception safety
-        worst_case_4slots = [
-            (0, 2, 2, None, "stop"),
-            (1, 2, 2, None, "cancel"),
-            (2, 2, 2, None, "length"),
-            (3, 2, 2, None, "length"),
-        ]  # 8 BT + 4 BDONE = 12 entries!
-        mixed_2slots = [
-            (0, 2, 1, None, None),
-            (1, 1, 1, "stop", None),
-        ]
-
-        emit_cases = [
-            # (name, slots_spec, buf_cap, throw_stage, exp_exact_match, exp_flush_calls, exp_exc)
-            ("b8_max12_normal", worst_case_4slots, 12, "none", True, 1, False),
-            ("b8_max12_exc_after_emit", worst_case_4slots, 12, "after_emit_before_hook", True, 1, True),
-            ("b8_max12_exc_in_hook", worst_case_4slots, 12, "inside_hook", True, 1, True),
-            ("b8_exc_before_emit_noop", worst_case_4slots, 12, "before_emit", False, 0, True),
-            ("b4_mixed_normal", mixed_2slots, 12, "none", True, 1, False),
-            ("counterexample_cap8_truncates", worst_case_4slots, 8, "none", False, 1, False),
-        ]
-        for name, spec, cap, stage, exp_match, exp_flushes, exp_exc in emit_cases:
-            with self.subTest(emit_case=name):
-                r = simulate_pending_group_emit(spec, buf_cap=cap, throw_stage=stage)
-                self.assertEqual(r["caught_exc"], exp_exc)
-                self.assertEqual(r["flush_calls"], exp_flushes)
-                if stage == "before_emit":
-                    self.assertEqual(r["out_lines"], [])
-                elif exp_match:
-                    self.assertEqual(r["out_lines"], r["sync_lines"])
-                    if spec is worst_case_4slots:
-                        self.assertEqual(len(r["out_lines"]), 12)
-                else:
-                    self.assertNotEqual(r["out_lines"], r["sync_lines"])
-                    self.assertEqual(len(r["out_lines"]), 8)
+        # 4A: A failure before keep commits must not flush uncommitted tokens.
+        # Failure after a successful flush must never print those tokens twice.
+        worst = "".join(f"BT {i} {10*i+1}\nBT {i} {10*i+2}\nBDONE {i} 2 stop 1.5\n" for i in range(4))
+        cases = (
+            ("normal", "svd:1", worst),
+            ("scope", "svd:1", worst),
+            ("mixed", "svd:1", "BT 0 1\nBT 1 11\nBDONE 1 2 stop 1.5\n"),
+            ("verify-error", "sverify12:0", ""),
+            ("keep-error", "svkeep:0", ""),
+            ("draft-error", "svddraft11:1", worst),
+        )
+        with tempfile.TemporaryDirectory() as work:
+            exe = pathlib.Path(work) / "packed-handoff"
+            subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-o", exe],
+                           input=packed_witness(), text=True, check=True, timeout=20)
+            for mode, trace, expected in cases:
+                with self.subTest(mode=mode):
+                    result = subprocess.run([exe, mode], capture_output=True, text=True, timeout=5)
+                    self.assertEqual((result.returncode, result.stderr, result.stdout), (0, trace, expected))
 
         # 4B: All 4 draft_group_and_maybe_launch_nxt execution paths + Prime/Drain
         sched_cases = [

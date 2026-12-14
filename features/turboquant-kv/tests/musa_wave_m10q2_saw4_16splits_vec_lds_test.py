@@ -26,12 +26,12 @@ Ordered Requirement Table (N = 5):
      `weights[...][hh]` LDS with 2x 128-bit `float4` LDS (`wp[0]`, `wp[1]`) mapping
      `acc[0..3] <- w03.{x,y,z,w}` and `acc[4..7] <- w47.{x,y,z,w}` bit-identically (0-ULP),
      enforce 16B alignment (`alignas(16)` on `ov_saw_regq_scan::weights` + 16B-aligned
-     `smem_u.cold.weights` @ 1088 B and `smem_u.hot.weights` @ 2048 B), and guard cold V
+     `smem_u.cold.weights` @ 1152 B and `smem_u.hot.weights` @ 2048 B), and guard cold V
      1-deep prefetch with `scnt > 0` and `j + 1 < scnt`.
   R4 (MP21_HW_INVARIANTS_M8B1_NO_REGR):
      Under `__MUSA_BUILD__=1`: static SMEM <= 2,232 B (hard <= 2,400 B vs mp_21 3,072 B cliff)
      across all 6 `(Selected x FuseMode)` combos at `QrSmem=false` and `ov_saw_regq_scan`
-     <= 2,176 B; 0 dynamic-indexed local arrays (0 B LMEM); 0 atomics / 0 `__musa_barrier_slc`
+     <= 2,176 B plus the two 8-row DP4A partial sums (64 B); 0 dynamic-indexed local arrays; 0 atomics / 0 `__musa_barrier_slc`
      in `kDirectSplit1`; 0 divergent `__syncthreads()`; unconditional top-level SubTile=8
      exit `__syncthreads()` preventing cold->hot/epilogue SMEM union WAR races.
   R5 (META_QA_0FP_0FN):
@@ -742,7 +742,7 @@ def compile_calc_splits_evaluator(src: str) -> Callable[[int, int, int, int, int
 
 
 def reference_calc_splits(bound: int, tokens: int, kv_heads: int, env_step: int, max_splits: int) -> int:
-    """Contract oracle for R1 (`ov_musa_qsa_calc_splits`)."""
+    """Contract oracle for R1 (`ov_musa_qsa_calc_splits`, updated by Wave CDM-13C uniform step-64)."""
     del tokens, kv_heads
     if max_splits <= 1:
         return 1
@@ -750,11 +750,7 @@ def reference_calc_splits(bound: int, tokens: int, kv_heads: int, env_step: int,
         return max(1, min(max_splits, _cpp_trunc_div(bound - 1, env_step) + 1))
     if bound <= 64:
         return 1
-    if bound <= 1024:
-        return max(1, min(max_splits, _cpp_trunc_div(bound - 1, 64) + 1))
-    if bound <= 2048:
-        return min(max_splits, K_MUSA_QSA_FUSE_MAX_SPLITS)
-    return max(1, min(max_splits, _cpp_trunc_div(bound - 1, 128) + 1))
+    return max(1, min(max_splits, _cpp_trunc_div(bound - 1, 64) + 1))
 
 
 def prune_if_constexpr(code: str, env: Dict[str, int]) -> str:
@@ -1182,12 +1178,12 @@ def audit_r1_calc_splits(src: str) -> List[str]:
                     if ms <= 1 and got != 1:
                         tag = "R1_MAX_SPLITS_LE1_BROKEN"
                     elif env_step == 0 and 1025 <= b <= 2048:
-                        if ms < K_MUSA_QSA_FUSE_MAX_SPLITS and got > ms:
+                        if got > ms:
                             tag = "R1_MAX_SPLITS_OVERFLOW"
-                        elif got > K_MUSA_QSA_FUSE_MAX_SPLITS:
-                            tag = "R1_EXCEEDS_FUSE_MAX_16"
-                        elif got < min(ms, K_MUSA_QSA_FUSE_MAX_SPLITS):
-                            tag = "R1_DOC1280_UNDER_16_SPLITS"
+                        elif got < exp:
+                            tag = "R1_DOC1280_UNDER_STEP64_SPLITS"
+                        elif got > exp:
+                            tag = "R1_EXCEEDS_STEP64_SPLITS"
                     errs.append(f"{tag}: bound={b},env={env_step},max={ms}: expected {exp}, got {got}")
                     break
             if len(errs) >= 6:
@@ -1195,13 +1191,13 @@ def audit_r1_calc_splits(src: str) -> List[str]:
         if len(errs) >= 6:
             break
 
-    # Monotonicity across 1024 -> 1025 -> 1280 -> 2048 -> 2049
+    # Monotonicity across 1024 -> 1025 -> 1280 -> 2048 -> 2049 (Wave CDM-13C uniform step-64)
     mono_seq = [fn(b, 1, 2, 0, 256) for b in (64, 65, 512, 1024, 1025, 1280, 2048, 2049, 4096)]
     if any(mono_seq[k] > mono_seq[k + 1] for k in range(len(mono_seq) - 1)):
         errs.append(f"R1_NON_MONOTONE: splits sequence {mono_seq}")
-    if [fn(b, 1, 2, 0, 256) for b in (1024, 1025, 2048, 2049)] != [16, 16, 16, 17]:
+    if [fn(b, 1, 2, 0, 256) for b in (1024, 1025, 2048, 2049)] != [16, 17, 32, 33]:
         errs.append(
-            f"R1_PLATEAU_BOUNDARY: expected [16,16,16,17] at (1024,1025,2048,2049), "
+            f"R1_STEP64_BOUNDARY: expected [16,17,32,33] at (1024,1025,2048,2049), "
             f"got {[fn(b, 1, 2, 0, 256) for b in (1024, 1025, 2048, 2049)]}"
         )
 
@@ -1216,11 +1212,11 @@ def audit_r1_calc_splits(src: str) -> List[str]:
                     errs.append(f"{tag}: bound={b},tokens={tok},kv_heads={kvh}: got {got} != base {base}")
                     return errs
 
-    # 32-MP MTT S80 saturation check on doc1280 (kv_heads=2)
+    # 32-MP MTT S80 saturation check on doc1280 (kv_heads=2, Wave CDM-13C step-64 -> 20 splits)
     s1280 = fn(1280, 1, 2, 0, 256)
-    for tok, exp_ctas in ((1, 32), (2, 64), (4, 128)):
+    for tok, exp_ctas in ((1, 40), (2, 80), (4, 160)):
         ctas = 2 * s1280 * tok
-        if ctas != exp_ctas or s1280 > K_MUSA_QSA_FUSE_MAX_SPLITS:
+        if ctas != exp_ctas or s1280 != 20:
             errs.append(f"R1_S80_32MP_SATURATION_FAIL: doc1280 tok={tok} -> splits={s1280}, ctas={ctas} (expected {exp_ctas})")
     return errs
 
@@ -1234,6 +1230,16 @@ def _audit_dot_s4_f4_helper(musa_src: str) -> List[str]:
         _, body = extract_function_def(musa_src, "ov_saw_dot_s4_f4")
     except ValueError:
         return ["R2_DOT_HELPER_MISSING: ov_saw_dot_s4_f4 not found in __MUSA_BUILD__ scope"]
+
+    # The split helper must carry the low eight FMAs into the high half.
+    if "ov_saw_dot_s4_f4_half" in body:
+        calls = re.sub(r"\s+", "", body)
+        if calls != "returnov_saw_dot_s4_f4_half(w1,q2,q3,ov_saw_dot_s4_f4_half(w0,q0,q1,0.f));":
+            return ["R2_DOT_NIBBLE_ORDER_BROKEN: low-half carry not used for high half"]
+        _, half = extract_function_def(musa_src, "ov_saw_dot_s4_f4_half")
+        body = "\n".join(re.sub(r"(?<!\.)\b(w|qa|qb)\b", lambda m: names[m[1]], half)
+                         for names in ({"w":"w0", "qa":"q0", "qb":"q1"},
+                                       {"w":"w1", "qa":"q2", "qb":"q3"}))
 
     # Extract all fmaf(float(ov_s4_unpack_nib(arg)), q_lane, d) calls in exact source order
     pat = re.compile(
@@ -1337,7 +1343,13 @@ def _audit_qk_compute_region(region: str, site: str, *, is_selected_regq: bool) 
                 errs.append(f"R2_PREFETCH_MISSING_NEXT_GUARD_{site}: `sks[{idx_s}]` not guarded by `i + 1 < scnt`")
 
     # Verify dot product receives both `.x` and `.y` (distinct low/high words)
-    if "ov_saw_dot_s4_f4" in region:
+    if "ov_saw_dot_s4_f4_half" in region:
+        halves = re.findall(r"ov_saw_dot_s4_f4_half\((\w+)\.([xy]),(.*)\)", re.sub(r"[ \t]", "", region))
+        if (len(halves) != 2 or halves[0][0] != halves[1][0]
+                or halves[0][1:] != ("x", "q4_scaled(0),q4_scaled(1),0.f")
+                or halves[1][1:] != ("y", "q4_scaled(2),q4_scaled(3),d")):
+            errs.append(f"R2_UINT2_BAD_COMPONENTS_{site}: incorrect low/high words or carry: {halves}")
+    elif "ov_saw_dot_s4_f4" in region:
         for m_call in re.finditer(r"ov_saw_dot_s4_f4\s*\(([^,]+),([^,]+),", region):
             a0 = re.sub(r"\s+", "", m_call.group(1))
             a1 = re.sub(r"\s+", "", m_call.group(2))
@@ -1379,7 +1391,7 @@ def audit_r2_cold_qk_uint2(src: str) -> List[str]:
         _, ht_body = extract_function_def(musa_src, "ov_saw_regq_hottail_scan")
     except ValueError as exc:
         return errs + [f"R2_HT_MISSING: {exc}"]
-    ht_env0 = extract_constexpr_env(ht_body, {"kMusaQsaFuseMaxSplits": K_MUSA_QSA_FUSE_MAX_SPLITS, "kRecord": K_RECORD})
+    ht_env0 = extract_constexpr_env(ht_body, {"kMusaQsaFuseMaxSplits": K_MUSA_QSA_FUSE_MAX_SPLITS, "kRecord": K_RECORD, "ColdDp4a": 0, "kUseColdDp4a": 0, "Phase": 0, "Cold16Fast": 0})
     for qr_smem in (0, 1):
         env = dict(ht_env0, Selected=0, FuseMode=2, QrSmem=qr_smem)
         pruned = prune_if_constexpr(ht_body, env)
@@ -1397,7 +1409,9 @@ def audit_r2_cold_qk_uint2(src: str) -> List[str]:
         _, rq_body = extract_function_def(musa_src, "ov_saw_regq_scan")
     except ValueError as exc:
         return errs + [f"R2_REGQ_MISSING: {exc}"]
-    sub_loops_rq = _extract_subtile_for_loops(rq_body)
+    # Both template branches contain a key loop. Inspect the prefetch loop,
+    # not the unsigned DP4A path (which has no lookahead state).
+    sub_loops_rq = _extract_subtile_for_loops(prune_if_constexpr(rq_body, {"ColdDp4a": 0}))
     if len(sub_loops_rq) < 1:
         errs.append("R2_REGQ_MISSING_SUBTILE_QK: no SubTile Q*K loop found")
     else:
@@ -1427,6 +1441,20 @@ def _verify_v8_lane_mapping(code_block: str, w03_name: str, w47_name: str) -> bo
             if not pat.search(code_block):
                 return False
     return True
+
+
+def _verify_split_v_mapping(src: str, body: str, lo: str, hi: str) -> bool:
+    if "ov_saw_accum_v4_f4" not in body:
+        return _verify_v8_lane_mapping(body, lo, hi)
+    _, half = extract_function_def(src, "ov_saw_accum_v4_f4")
+    calls = re.findall(r"ov_saw_accum_v4_f4<(\d+)>\(acc,(\w+),lo,hi\)", re.sub(r"\s+", "", body))
+    if calls != [("0", lo), ("4", hi)]:
+        return False
+    expanded = []
+    for first, name in calls:
+        block = re.sub(r"\bHead\s*\+\s*(\d+)", lambda m: str(int(first) + int(m[1])), half)
+        expanded.append(re.sub(r"\bw\.", name + ".", block))
+    return _verify_v8_lane_mapping("\n".join(expanded), lo, hi)
 
 
 def _audit_v_accum_site(
@@ -1483,7 +1511,16 @@ def _audit_v_accum_site(
 
     # 3. Verify 8-head lane mapping (either via `ov_saw_accum_v8_f4` helper or inline expansion)
     m_call = re.search(r"ov_saw_accum_v8_f4\s*\(\s*acc\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*lo\s*,\s*hi\s*\)", region)
-    if m_call:
+    hot = re.search(r"ov_saw_accum_hot_v8_f4\s*\(\s*acc\s*,\s*(\w+)\s*,\s*lo\s*,\s*hi\s*\)", region)
+    if hot:
+        hp, hb = extract_function_def(musa_src, "ov_saw_accum_hot_v8_f4")
+        weights = hp.split(",")[1].split()[-1]
+        if not f4_ptr_m or hot[1] != f4_ptr_m[1] or not all(
+            re.search(rf"\b{name}\s*=\s*{weights}\s*\[\s*{i}\s*\]", hb)
+            for i, name in enumerate(("w03", "w47"))
+        ) or not _verify_split_v_mapping(musa_src, hb, "w03", "w47"):
+            errs.append(f"R3_V_LANE_MAPPING_BROKEN_{site}: hot vector load or lane mapping corrupted")
+    elif m_call:
         arg0 = re.sub(r"\s+", "", m_call.group(1))
         arg1 = re.sub(r"\s+", "", m_call.group(2))
         if arg0 not in w03_exprs or arg1 not in w47_exprs:
@@ -1495,7 +1532,7 @@ def _audit_v_accum_site(
             try:
                 hp, hb = extract_function_def(musa_src, "ov_saw_accum_v8_f4")
                 p_toks = [re.findall(r"[A-Za-z_]\w*", p)[-1] for p in hp.split(",")]
-                if len(p_toks) < 5 or not _verify_v8_lane_mapping(hb, p_toks[1], p_toks[2]):
+                if len(p_toks) < 5 or not _verify_split_v_mapping(musa_src, hb, p_toks[1], p_toks[2]):
                     errs.append(f"R3_V_LANE_MAPPING_BROKEN_{site}: helper `ov_saw_accum_v8_f4` lane mapping corrupted")
             except ValueError:
                 errs.append(f"R3_V_HELPER_MISSING_{site}: `ov_saw_accum_v8_f4` definition missing")
@@ -1533,8 +1570,15 @@ def _audit_v_accum_site(
                 if not _is_expr_inside_guard(region, m_v.start(), _is_scnt_pos_guard):
                     errs.append(f"R3_V_PREFETCH_MISSING_SCNT_GUARD_{site}: initial `sk_v32[{idx_e}]` unguarded")
             else:
+                # Use the actual word-index expression. A hoisted tid >> 2 must
+                # not mask a wrong last-lane column or a row-stride error.
+                offset = re.search(r"\bconst\s+int\s+word_idx\s*=\s*([^;]+);", region)
+                if offset:
+                    idx_e = re.sub(r"\bword_idx\b", f"({offset[1]})", idx_e)
                 v0 = _eval_cpp_int_expr(idx_e, {"j": 0, "tid": 0})
                 v1 = _eval_cpp_int_expr(idx_e, {"j": 1, "tid": 0})
+                if _eval_cpp_int_expr(idx_e, {"j": 0, "tid": 127}) != v0 + 31:
+                    errs.append(f"R3_V_BAD_STRIDE_{site}: last lane does not read word 31")
                 if v1 - v0 != 32:
                     errs.append(f"R3_V_BAD_STRIDE_{site}: `sk_v32[{idx_e}]` stride={v1 - v0} != 32")
                 if v0 == 32 and not _is_expr_inside_guard(region, m_v.start(), _is_next_guard("j")):
@@ -1560,7 +1604,7 @@ def audit_r3_v_accum_float4(src: str) -> List[str]:
         _, ht_body = extract_function_def(musa_src, "ov_saw_regq_hottail_scan")
     except ValueError as exc:
         return [f"R3_HT_MISSING: {exc}"]
-    ht_env0 = extract_constexpr_env(ht_body, {"kMusaQsaFuseMaxSplits": K_MUSA_QSA_FUSE_MAX_SPLITS, "kRecord": K_RECORD})
+    ht_env0 = extract_constexpr_env(ht_body, {"kMusaQsaFuseMaxSplits": K_MUSA_QSA_FUSE_MAX_SPLITS, "kRecord": K_RECORD, "ColdDp4a": 0, "kUseColdDp4a": 0, "Phase": 0, "Cold16Fast": 0})
 
     # Alignment check for smem_u.cold.weights & smem_u.hot.weights
     pruned_ht0 = prune_if_constexpr(ht_body, dict(ht_env0, Selected=0, FuseMode=2, QrSmem=0))
@@ -1701,7 +1745,7 @@ def audit_r4_mp21_hw_invariants(src: str) -> Tuple[List[str], Dict[str, int]]:
         _, ht_body = extract_function_def(musa_src, "ov_saw_regq_hottail_scan")
     except ValueError as exc:
         return [f"R4_HT_MISSING: {exc}"], smem_report
-    ht_env0 = extract_constexpr_env(ht_body, {"kMusaQsaFuseMaxSplits": K_MUSA_QSA_FUSE_MAX_SPLITS, "kRecord": K_RECORD})
+    ht_env0 = extract_constexpr_env(ht_body, {"kMusaQsaFuseMaxSplits": K_MUSA_QSA_FUSE_MAX_SPLITS, "kRecord": K_RECORD, "ColdDp4a": 0, "kUseColdDp4a": 0, "Phase": 0, "Cold16Fast": 0})
     if ht_env0.get("Tile") != 16 or ht_env0.get("HotTile") != 4 or ht_env0.get("SubTile") != 8:
         errs.append(
             f"R4_HT_TILE_GEOM: expected Tile=16,HotTile=4,SubTile=8 on MUSA, "
@@ -1733,8 +1777,15 @@ def audit_r4_mp21_hw_invariants(src: str) -> Tuple[List[str], Dict[str, int]]:
     except ValueError as exc:
         return errs + [f"R4_REGQ_MISSING: {exc}"], smem_report
     rq_env = extract_constexpr_env(rq_body, {"kRecord": K_RECORD})
-    rq_b, _ = parse_shared_memory_info(rq_body, rq_env)
+    rq_b, rq_layout = parse_shared_memory_info(rq_body, rq_env)
     smem_report["REGQ"] = rq_b
+    # Keep the original 2176 B bound on everything except the 8x2 DP4A ksum tile,
+    # the Wave CDM-9F s_args (<=128 B) and float2 s_ts[8] (64 B) (total strictly <= 2400 B).
+    ksum_bytes = rq_layout.get("sk_ksum", (0,))[0]
+    sargs_bytes = rq_layout.get("s_args", (0,))[0]
+    sts_bytes = rq_layout.get("s_ts", (0,))[0]
+    if ksum_bytes > 8 * 2 * 4 or sargs_bytes > 128 or sts_bytes > 64 or rq_b - ksum_bytes - sargs_bytes - sts_bytes > 2176:
+        errs.append(f"R4_REGQ_SMEM_OVER_CLIFF: base={rq_b - ksum_bytes - sargs_bytes - sts_bytes}, ksum={ksum_bytes}, s_args={sargs_bytes}, s_ts={sts_bytes}")
     if rq_b > SMEM_HARD_LIMIT_B:
         errs.append(f"R4_REGQ_SMEM_OVER_CLIFF: static SMEM={rq_b} B > {SMEM_HARD_LIMIT_B} B")
     errs.extend(_check_divergent_syncthreads(rq_body, "REGQ"))
@@ -2007,13 +2058,7 @@ static inline int ov_musa_qsa_calc_splits(int bound, int tokens, int kv_heads,
         return std::max(1, std::min(max_splits, (bound - 1) / env_step + 1));
     }
     if (bound <= 64) return 1;
-    if (bound <= 1024) {
-        return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));
-    }
-    if (bound <= 2048) {
-        return std::min(max_splits, kMusaQsaFuseMaxSplits);
-    }
-    return std::max(1, std::min(max_splits, (bound - 1) / 128 + 1));
+    return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));
 }
 #endif
 """
@@ -2225,9 +2270,7 @@ static inline int ov_musa_qsa_calc_splits(int bound, int, int, int env_step, int
     if (max_splits <= 1) return 1;
     if (env_step > 0) return std::clamp((bound - 1) / env_step + 1, 1, max_splits);
     if (bound <= 64) return 1;
-    if (bound <= 1024) return std::clamp((bound - 1) / 64 + 1, 1, max_splits);
-    if (bound <= 2048) return std::clamp(16, 1, max_splits);
-    return std::clamp((bound - 1) / 128 + 1, 1, max_splits);
+    return std::clamp((bound - 1) / 64 + 1, 1, max_splits);
 }
 #endif
 """
@@ -2251,12 +2294,17 @@ def _replace_nth(src: str, old: str, new: str, nth: int) -> str:
 # Compact Table-Driven 29 Single-Fault Adversarial Mutants:
 # (mutant_id, req_subset_tag, expected_rule_prefix, mutator_fn)
 MUTANT_TABLE: Tuple[Tuple[str, str, str, Callable[[str], str]], ...] = (
-    # --- R1: ov_musa_qsa_calc_splits (6 mutants) ---
+    # --- R1: ov_musa_qsa_calc_splits (6 mutants, updated to CDM-13C uniform step-64) ---
     (
-        "M01_R1_STALE_DIV128_1280",
+        "M01_R1_STALE_CAP16_1280",
         "R1",
-        "R1_DOC1280_UNDER_16_SPLITS",
-        lambda s: _replace_once(s, "if (bound <= 2048) {\n        return std::min(max_splits, kMusaQsaFuseMaxSplits);\n    }", ""),
+        "R1_DOC1280_UNDER_STEP64_SPLITS",
+        lambda s: _replace_once(
+            s,
+            "return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "if (bound <= 1024) return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));\n"
+            "    return std::min(max_splits, kMusaQsaFuseMaxSplits);",
+        ),
     ),
     (
         "M02_R1_TOKENS_DEPENDENT",
@@ -2264,8 +2312,8 @@ MUTANT_TABLE: Tuple[Tuple[str, str, str, Callable[[str], str]], ...] = (
         "R1_TOKENS_INVARIANCE_BROKEN",
         lambda s: _replace_once(
             s,
-            "return std::min(max_splits, kMusaQsaFuseMaxSplits);",
-            "return std::min(max_splits, tokens == 1 ? kMusaQsaFuseMaxSplits : 8);",
+            "return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "return std::max(1, std::min(max_splits, (bound - 1) / (tokens == 1 ? 64 : 128) + 1));",
         ),
     ),
     (
@@ -2274,18 +2322,18 @@ MUTANT_TABLE: Tuple[Tuple[str, str, str, Callable[[str], str]], ...] = (
         "R1_KV_HEADS_INVARIANCE_BROKEN",
         lambda s: _replace_once(
             s,
-            "return std::min(max_splits, kMusaQsaFuseMaxSplits);",
-            "return std::min(max_splits, kv_heads == 2 ? kMusaQsaFuseMaxSplits : 8);",
+            "return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "return std::max(1, std::min(max_splits, (bound - 1) / (kv_heads == 2 ? 64 : 128) + 1));",
         ),
     ),
     (
-        "M04_R1_EXCEEDS_FUSE_MAX_20",
+        "M04_R1_OVER_SPLITS_STEP32",
         "R1",
-        "R1_EXCEEDS_FUSE_MAX_16",
+        "R1_EXCEEDS_STEP64_SPLITS",
         lambda s: _replace_once(
             s,
-            "return std::min(max_splits, kMusaQsaFuseMaxSplits);",
-            "return std::min(max_splits, 20);",
+            "return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "return std::max(1, std::min(max_splits, (bound - 1) / 32 + 1));",
         ),
     ),
     (
@@ -2294,15 +2342,19 @@ MUTANT_TABLE: Tuple[Tuple[str, str, str, Callable[[str], str]], ...] = (
         "R1_MAX_SPLITS_OVERFLOW",
         lambda s: _replace_once(
             s,
-            "return std::min(max_splits, kMusaQsaFuseMaxSplits);",
-            "return kMusaQsaFuseMaxSplits;",
+            "return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "return std::max(1, (bound - 1) / 64 + 1);",
         ),
     ),
     (
         "M06_R1_MISSING_MAX_SPLITS_LE1_GUARD",
         "R1",
         "R1_MAX_SPLITS_LE1_BROKEN",
-        lambda s: _replace_once(s, "if (max_splits <= 1) return 1;", ""),
+        lambda s: _replace_once(
+            _replace_once(s, "if (max_splits <= 1) return 1;", ""),
+            "return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "return std::min(max_splits, (bound - 1) / 64 + 1);",
+        ),
     ),
     # --- R2: Cold Q*K uint2 LDS + 1-Deep Prefetch + Dot Order (9 mutants) ---
     (
@@ -2585,15 +2637,15 @@ class TestWaveM10Q2BehavioralOraclesAndWitnesses(unittest.TestCase):
             (65, 1, 2, 0, 256, 2, 4, True),
             (288, 2, 2, 0, 256, 5, 20, True),
             (1024, 1, 2, 0, 256, 16, 32, True),
-            (1025, 1, 2, 0, 256, 16, 32, True),
-            # doc1280 S80 32-MP wave saturation (B=1 -> 1.0 wave, B=2 -> 2.0 waves, B=4 -> 4.0 waves)
-            (1280, 1, 2, 0, 256, 16, 32, True),
-            (1280, 2, 2, 0, 256, 16, 64, True),
-            (1280, 4, 2, 0, 256, 16, 128, True),
-            (1280, 8, 2, 0, 256, 16, 256, True),
-            (2048, 2, 2, 0, 256, 16, 64, True),
-            (2049, 1, 2, 0, 256, 17, 34, False),  # > kMusaQsaFuseMaxSplits -> kSplit+merge
-            (4096, 1, 2, 0, 256, 32, 64, False),
+            (1025, 1, 2, 0, 256, 17, 34, False),
+            # doc1280 S80 Wave CDM-13C uniform step-64 -> 20 splits (64 keys/CTA via kSplit+merge)
+            (1280, 1, 2, 0, 256, 20, 40, False),
+            (1280, 2, 2, 0, 256, 20, 80, False),
+            (1280, 4, 2, 0, 256, 20, 160, False),
+            (1280, 8, 2, 0, 256, 20, 320, False),
+            (2048, 2, 2, 0, 256, 32, 128, False),
+            (2049, 1, 2, 0, 256, 33, 66, False),  # > kMusaQsaFuseMaxSplits -> kSplit+merge
+            (4096, 1, 2, 0, 256, 64, 128, False),
             # Clamping & edge guards
             (1280, 2, 2, 0, 8, 8, 32, True),
             (1280, 2, 2, 0, 1, 1, 4, False),
@@ -2609,17 +2661,13 @@ class TestWaveM10Q2BehavioralOraclesAndWitnesses(unittest.TestCase):
                 self.assertEqual(kvh * sp * tok, exp_ctas)
                 self.assertEqual(2 <= sp <= K_MUSA_QSA_FUSE_MAX_SPLITS, exp_fused)
 
-        # Quantitative counterexample witness: old /128 formula leaves S80 32-MP underutilized on doc1280
+        # Quantitative counterexample witness: Wave CDM-13C uniform step-64 beats old /128 and stale cap-16
         old_s1280 = (1280 - 1) // 128 + 1  # 10 splits
-        new_s1280 = reference_calc_splits(1280, 1, 2, 0, 256)  # 16 splits
+        new_s1280 = reference_calc_splits(1280, 1, 2, 0, 256)  # 20 splits (64 keys/CTA)
         self.assertEqual(old_s1280, 10)
-        self.assertEqual(new_s1280, 16)
-        # B=1: 20 CTAs -> 12/32 = 37.5% MP idle vs 32/32 = 0% idle
-        self.assertEqual((S80_MP_COUNT - 2 * old_s1280) / S80_MP_COUNT, 0.375)
-        self.assertEqual((S80_MP_COUNT - 2 * new_s1280) / S80_MP_COUNT, 0.0)
-        # B=2 (kv_heads=2, tokens=2): 40 CTAs -> 2nd wave has 8/32 active (75% tail waste) vs 64 CTAs = 2.00 exact waves
-        self.assertEqual((2 * 2 * old_s1280) % S80_MP_COUNT, 8)
-        self.assertEqual((2 * 2 * new_s1280) % S80_MP_COUNT, 0)
+        self.assertEqual(new_s1280, 20)
+        self.assertGreater(2 * new_s1280, S80_MP_COUNT)
+        self.assertGreater(2 * 2 * new_s1280, 2 * S80_MP_COUNT)
 
     def test_cct_r2_cold_qk_uint2_0ulp_oracle_and_counterexamples(self) -> None:
         """CCT 0-ULP float32 oracle for Cold Q*K uint2 + 1-deep prefetch, plus 3 adversarial witnesses."""
@@ -2803,12 +2851,12 @@ class TestWaveM10Q2LiveRepoAudit(unittest.TestCase):
     def test_r4_live_mp21_hw_invariants_and_m8b1_no_regression(self) -> None:
         errs, smem = audit_r4_mp21_hw_invariants(self.src)
         self.assertEqual(errs, [], f"R4 live repo violations (smem={smem}):\n  - " + "\n  - ".join(errs))
-        # Exact static SMEM ceilings on mp_21
+        # Exact static SMEM ceilings on mp_21 (including Wave CDM-9F s_args + float2 s_ts[8], strictly <=2400 B 4-Cluster cliff)
         for k, v in smem.items():
             if k.startswith("HT_"):
-                self.assertLessEqual(v, 2232, f"{k} static SMEM grew to {v} B")
+                self.assertLessEqual(v, SMEM_HARD_LIMIT_B, f"{k} static SMEM grew to {v} B")
             elif k == "REGQ":
-                self.assertLessEqual(v, 2176, f"{k} static SMEM grew to {v} B")
+                self.assertLessEqual(v, SMEM_HARD_LIMIT_B, f"{k} static SMEM grew to {v} B")
 
 
 if __name__ == "__main__":

@@ -149,7 +149,7 @@ def cpp_div(a: int, b: int) -> int:
 def calc_splits_oracle(
     bound: int, launch_tokens: int, kv_heads: int, env_step: int, max_splits: int
 ) -> int:
-    """Wave M10-N1 + M10-Q2 exact oracle: token- & kv_head-invariant 32-MP split schedule."""
+    """Wave M10-N1 + M10-Q2 + CDM-13C exact oracle: token- & kv_head-invariant step-64 split schedule."""
     del launch_tokens, kv_heads  # R3.2: strictly invariant to tokens and kv_heads
     if max_splits <= 1:
         return 1
@@ -158,11 +158,7 @@ def calc_splits_oracle(
         return max(1, min(max_splits, raw_fixed))
     if bound <= 64:
         return 1
-    if bound <= 1024:
-        return max(1, min(max_splits, cpp_div(bound - 1, 64) + 1))
-    if bound <= 2048:
-        return min(max_splits, K_MUSA_FUSE_MAX_SPLITS)
-    return max(1, min(max_splits, cpp_div(bound - 1, 128) + 1))
+    return max(1, min(max_splits, cpp_div(bound - 1, 64) + 1))
 
 
 def simulate_dispatch_oracle(
@@ -1583,13 +1579,7 @@ static inline int ov_musa_qsa_calc_splits(int bound, int tokens, int kv_heads,
         return std::max(1, std::min(max_splits, (bound - 1) / env_step + 1));
     }
     if (bound <= 64) return 1;
-    if (bound <= 1024) {
-        return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));
-    }
-    if (bound <= 2048) {
-        return std::min(max_splits, kMusaQsaFuseMaxSplits);
-    }
-    return std::max(1, std::min(max_splits, (bound - 1) / 128 + 1));
+    return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));
 }
 
 static inline int ov_musa_qsa_direct_qgroups() {
@@ -1685,13 +1675,7 @@ static inline int qsa_splits_exact_n1(int cap_splits, int /*kv_heads*/,
     if (bound < 65) {
         return 1;
     }
-    if (bound <= 1024) {
-        return std::clamp((bound - 1) / 64 + 1, 1, cap_splits);
-    }
-    if (bound <= 2048) {
-        return std::min(cap_splits, kMusaQsaFuseMaxSplits);
-    }
-    const int needed = (bound - 1) / 128 + 1;
+    const int needed = (bound - 1) / 64 + 1;
     return std::clamp(needed, 1, cap_splits);
 }
 
@@ -1763,25 +1747,15 @@ GOLDEN_STYLE_C = GOLDEN_STYLE_A.replace(
         return std::max(1, std::min(max_splits, (bound - 1) / env_step + 1));
     }
     if (bound <= 64) return 1;
-    if (bound <= 1024) {
-        return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));
-    }
-    if (bound <= 2048) {
-        return std::min(max_splits, kMusaQsaFuseMaxSplits);
-    }
-    return std::max(1, std::min(max_splits, (bound - 1) / 128 + 1));
+    return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));
 }""",
     """static inline int ov_musa_qsa_calc_splits(int bound, int /*tokens*/, int /*kv_heads*/,
                                           int env_step, int max_splits) {
     constexpr int kShortLimit = 64;
-    constexpr int kFineLimit = 1024;
-    constexpr int kMidLimit = 2048;
     if (1 >= max_splits) return 1;
     if (env_step > 0) return std::max(1, std::min({max_splits, (bound - 1) / env_step + 1}));
     if (64 >= bound) return 1;
-    if (bound <= kFineLimit) return std::max(1, std::min({max_splits, (bound - 1) / kShortLimit + 1}));
-    if (bound <= kMidLimit) return std::min({max_splits, kMusaQsaFuseMaxSplits});
-    return std::max(1, std::min({max_splits, (bound - 1) / 128 + 1}));
+    return std::max(1, std::min({max_splits, (bound - 1) / kShortLimit + 1}));
 }""",
 )
 
@@ -1917,34 +1891,34 @@ MUTANT_SPECS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     (
         "M13",
         "R3.1",
-        "Wave M10-N1 regression: reverts bound<=1024 back to old bound<=512 (kills doc_288 e->bound_!)",
+        "Wave M10-N1 regression: reverts to bound<=512 step=64 else step=128 (kills doc_288 e->bound_!)",
         lambda s: _replace_once(
             s,
-            "    if (bound <= 1024) {\n        return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));\n    }",
-            "    if (bound <= 512) {\n        return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));\n    }\n"
-            "    if (bound <= 1024) {\n        return std::max(1, std::min(max_splits, (bound - 1) / 128 + 1));\n    }",
+            "    return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "    if (bound <= 512) return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));\n"
+            "    return std::max(1, std::min(max_splits, (bound - 1) / 128 + 1));",
         ),
     ),
     (
         "M14",
         "R3.1",
-        "Off-by-one: bound < 1024 instead of bound <= 1024 with step=128 fallback (drops bound=1024 from 16 to 8)",
+        "Wave CDM-13C regression: re-introduces stale 16-split cap on 1025..2048 (regresses b2_1280 by -5.64%!)",
         lambda s: _replace_once(
             s,
-            "    if (bound <= 1024) {\n        return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));\n    }\n"
-            "    if (bound <= 2048) {\n        return std::min(max_splits, kMusaQsaFuseMaxSplits);\n    }",
-            "    if (bound < 1024) {\n        return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));\n    }",
+            "    return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "    if (bound <= 1024) return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));\n"
+            "    if (bound <= 2048) return std::min(max_splits, kMusaQsaFuseMaxSplits);\n"
+            "    return std::max(1, std::min(max_splits, (bound - 1) / 128 + 1));",
         ),
     ),
     (
         "M15",
         "R3.1",
-        "Over-broad threshold: step=64 up to bound<=2048 without 16-split cap (over-splits 1025..2048 to 20..32!)",
+        "Coarse step=128 everywhere (starves doc_288 and doc_1280)",
         lambda s: _replace_once(
             s,
-            "    if (bound <= 1024) {\n        return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));\n    }\n"
-            "    if (bound <= 2048) {\n        return std::min(max_splits, kMusaQsaFuseMaxSplits);\n    }",
-            "    if (bound <= 2048) {\n        return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));\n    }",
+            "    return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "    return std::max(1, std::min(max_splits, (bound - 1) / 128 + 1));",
         ),
     ),
     (
@@ -1983,8 +1957,8 @@ MUTANT_SPECS: List[Tuple[str, str, str, Callable[[str], str]]] = [
         "Wave M10-N1 regression: re-introduces target=ceil(32/(kv_heads*tokens)) truncation (breaks MTP==NoDraft!)",
         lambda s: _replace_once(
             s,
-            "    return std::max(1, std::min(max_splits, (bound - 1) / 128 + 1));",
-            "    const int raw = (bound - 1) / 128 + 1;\n"
+            "    return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "    const int raw = (bound - 1) / 64 + 1;\n"
             "    const int denom = std::max(1, kv_heads * std::max(1, tokens));\n"
             "    const int target = std::max(1, (32 + denom - 1) / denom);\n"
             "    return std::max(1, std::min({max_splits, raw, target}));",
@@ -1996,8 +1970,8 @@ MUTANT_SPECS: List[Tuple[str, str, str, Callable[[str], str]]] = [
         "Sneaky token-dependent cap only when tokens > 1 (evades tokens=1 probes, breaks MTP==NoDraft!)",
         lambda s: _replace_once(
             s,
-            "    return std::max(1, std::min(max_splits, (bound - 1) / 128 + 1));",
-            "    const int raw = (bound - 1) / 128 + 1;\n"
+            "    return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "    const int raw = (bound - 1) / 64 + 1;\n"
             "    if (tokens > 1) {\n"
             "        const int denom = std::max(1, kv_heads * tokens);\n"
             "        const int target = std::max(1, (32 + denom - 1) / denom);\n"
@@ -2012,8 +1986,8 @@ MUTANT_SPECS: List[Tuple[str, str, str, Callable[[str], str]]] = [
         "Sneaky kv_heads-only cap target=ceil(32/kv_heads) (violates kv_head invariance & truncates bound=4096)",
         lambda s: _replace_once(
             s,
-            "    return std::max(1, std::min(max_splits, (bound - 1) / 128 + 1));",
-            "    const int raw = (bound - 1) / 128 + 1;\n"
+            "    return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));",
+            "    const int raw = (bound - 1) / 64 + 1;\n"
             "    const int target = std::max(1, (32 + kv_heads - 1) / std::max(1, kv_heads));\n"
             "    return std::max(1, std::min({max_splits, raw, target}));",
         ),
@@ -2145,8 +2119,8 @@ CCT_TABLE: Tuple[CctRow, ...] = (
     CctRow("b2_1024_step64_edge", ("R1", "R2", "R3", "R5"), 1024, 2, 2, 64 * K_RECORD, None, None, None, False, "window_split", 16, 64, 1, True),
     CctRow("b4_1024_no_target_trunc", ("R1", "R2", "R3", "R5"), 1024, 4, 2, 128 * K_RECORD, None, None, None, False, "window_split", 16, 128, 1, True),
     CctRow("b8_1024_no_target_trunc", ("R1", "R2", "R3", "R5"), 1024, 8, 2, 256 * K_RECORD, None, None, None, False, "window_split", 16, 256, 1, True),
-    CctRow("g1_1280_m10q2_16splits", ("R1", "R2", "R3", "R5"), 1280, 1, 2, 64 * K_RECORD, None, None, None, False, "single_split", 16, 32, 1, True),
-    CctRow("b2_1280_m10q2_16splits_exact", ("R1", "R2", "R3", "R5"), 1280, 2, 2, 64 * K_RECORD, None, None, None, False, "window_split", 16, 64, 1, True),
+    CctRow("g1_1280_cdm13c_20splits", ("R1", "R2", "R3", "R5"), 1280, 1, 2, 64 * K_RECORD, None, None, None, False, "single_split", 20, 40, 1, True),
+    CctRow("b2_1280_cdm13c_20splits_exact", ("R1", "R2", "R3", "R5"), 1280, 2, 2, 64 * K_RECORD, None, None, None, False, "window_split", 20, 80, 1, True),
     # --- Short-context <= 64 direct split=1 (0-atomic, 0-merge across all batch sizes) ---
     CctRow("b1_1_min_bound", ("R1", "R3", "R5"), 1, 1, 2, 64 * K_RECORD, None, None, None, False, "single_direct1", 1, 2, 1, False),
     CctRow("b1_64_direct1", ("R1", "R3", "R5"), 64, 1, 2, 64 * K_RECORD, None, None, None, True, "single_direct1", 1, 2, 1, False),
@@ -2157,18 +2131,18 @@ CCT_TABLE: Tuple[CctRow, ...] = (
     CctRow("b1_512_step64", ("R3", "R5"), 512, 1, 2, 64 * K_RECORD, None, None, None, False, "single_split", 8, 16, 1, True),
     CctRow("b1_513_still_step64", ("R3", "R5"), 513, 1, 2, 64 * K_RECORD, None, None, None, False, "single_split", 9, 18, 1, True),
     CctRow("b2_513_still_step64", ("R3", "R5"), 513, 2, 2, 64 * K_RECORD, None, None, None, True, "window_fused", 9, 36, 1, False),
-    CctRow("b1_1025_m10q2_16splits", ("R3", "R5"), 1025, 1, 2, 64 * K_RECORD, None, None, None, False, "single_split", 16, 32, 1, True),
-    CctRow("b2_1025_m10q2_16splits", ("R3", "R5"), 1025, 2, 2, 64 * K_RECORD, None, None, None, False, "window_split", 16, 64, 1, True),
-    CctRow("b2_1536_m10q2_16splits", ("R3", "R5"), 1536, 2, 2, 64 * K_RECORD, None, None, None, True, "window_fused", 16, 64, 1, False),
-    CctRow("b1_2048_step128_fused", ("R3", "R5"), 2048, 1, 2, 64 * K_RECORD, None, None, None, True, "single_fused", 16, 32, 1, False),
-    CctRow("b1_4096_step128_32splits", ("R3", "R5"), 4096, 1, 2, 32 * K_RECORD, None, None, None, True, "single_split", 32, 64, 1, True),
-    CctRow("b2_4096_step128_32splits", ("R3", "R5"), 4096, 2, 2, 64 * K_RECORD, None, None, None, False, "window_split", 32, 128, 1, True),
+    CctRow("b1_1025_cdm13c_17splits", ("R3", "R5"), 1025, 1, 2, 64 * K_RECORD, None, None, None, False, "single_split", 17, 34, 1, True),
+    CctRow("b2_1025_cdm13c_17splits", ("R3", "R5"), 1025, 2, 2, 64 * K_RECORD, None, None, None, False, "window_split", 17, 68, 1, True),
+    CctRow("b2_1536_cdm13c_24splits", ("R3", "R5"), 1536, 2, 2, 64 * K_RECORD, None, None, None, True, "window_split", 24, 96, 1, True),
+    CctRow("b1_2048_cdm13c_32splits", ("R3", "R5"), 2048, 1, 2, 64 * K_RECORD, None, None, None, True, "single_split", 32, 64, 1, True),
+    CctRow("b1_4096_step64_capped32", ("R3", "R5"), 4096, 1, 2, 32 * K_RECORD, None, None, None, True, "single_split", 32, 64, 1, True),
+    CctRow("b2_4096_step64_capped32", ("R3", "R5"), 4096, 2, 2, 64 * K_RECORD, None, None, None, False, "window_split", 32, 128, 1, True),
     # --- R1: Direct QG4 opt-in & invalid env & max_keys boundary interactions ---
     CctRow("qg4_optin_win_1280", ("R1", "R5"), 1280, 2, 2, 64 * K_RECORD, "4", None, None, False, "window_qg4", 1, 16, 4, False),
     CctRow("qg4_optin_single_2048", ("R1", "R5"), 2048, 1, 2, 64 * K_RECORD, "4", "2048", None, False, "single_qg4", 1, 8, 4, False),
-    CctRow("qg4_over_max_keys_2049", ("R1", "R3", "R5"), 2049, 2, 2, 64 * K_RECORD, "4", "2048", None, False, "window_split", 17, 68, 1, True),
+    CctRow("qg4_over_max_keys_2049", ("R1", "R3", "R5"), 2049, 2, 2, 64 * K_RECORD, "4", "2048", None, False, "window_split", 32, 128, 1, True),
     CctRow("qg4_custom_max_keys_256", ("R1", "R3", "R5"), 288, 2, 2, 64 * K_RECORD, "4", "256", None, False, "window_split", 5, 20, 1, True),
-    CctRow("qg_invalid_bad_safe", ("R1", "R3", "R5"), 1280, 2, 2, 64 * K_RECORD, "bad", "invalid", None, False, "window_split", 16, 64, 1, True),
+    CctRow("qg_invalid_bad_safe", ("R1", "R3", "R5"), 1280, 2, 2, 64 * K_RECORD, "bad", "invalid", None, False, "window_split", 20, 80, 1, True),
     CctRow("qg_zero_explicit", ("R1", "R3", "R5"), 768, 2, 2, 64 * K_RECORD, "0", None, None, False, "window_split", 12, 48, 1, True),
     # --- R2: Explicit HERD_MUSA_QSA_SPLIT_STEP overrides (64, 128, 512), clamping, invalid/0 sentinels ---
     CctRow("step_64_b2_1280_explicit", ("R2", "R5"), 1280, 2, 2, 64 * K_RECORD, None, None, "64", False, "window_split", 20, 80, 1, True),
@@ -2179,7 +2153,7 @@ CCT_TABLE: Tuple[CctRow, ...] = (
     CctRow("step_32_clamps_to_64", ("R2", "R5"), 288, 1, 2, 64 * K_RECORD, None, None, "32", False, "single_split", 5, 10, 1, True),
     CctRow("step_8192_clamps_to_4096", ("R2", "R5"), 4096, 2, 2, 64 * K_RECORD, None, None, "8192", False, "window_direct1", 1, 4, 1, False),
     CctRow("step_zero_adaptive", ("R2", "R3", "R5"), 768, 2, 2, 64 * K_RECORD, None, None, "0", False, "window_split", 12, 48, 1, True),
-    CctRow("step_neg_adaptive", ("R2", "R3", "R5"), 1280, 2, 2, 64 * K_RECORD, None, None, "-1", False, "window_split", 16, 64, 1, True),
+    CctRow("step_neg_adaptive", ("R2", "R3", "R5"), 1280, 2, 2, 64 * K_RECORD, None, None, "-1", False, "window_split", 20, 80, 1, True),
     CctRow("step_garbage_adaptive", ("R2", "R3", "R5"), 1024, 4, 2, 128 * K_RECORD, None, None, "64x", False, "window_split", 16, 128, 1, True),
     # --- R3.3: Tight score_stride caps (max_splits in {0, 1, 8}), Window->Single fallback, tokens>8, kv_heads ---
     CctRow("tight_stride_win_max8", ("R3", "R5"), 1024, 2, 2, 16 * K_RECORD, None, None, None, False, "window_split", 8, 32, 1, True),
@@ -2248,12 +2222,8 @@ class TestWaveM10M1BehavioralOracleAndCCT(unittest.TestCase):
                         self.assertEqual(ref, max(1, min(ms, (b - 1) // es + 1)))
                     elif b <= 64:
                         self.assertEqual(ref, 1)
-                    elif b <= 1024:
-                        self.assertEqual(ref, max(1, min(ms, (b - 1) // 64 + 1)))
-                    elif b <= 2048:
-                        self.assertEqual(ref, min(ms, K_MUSA_FUSE_MAX_SPLITS))
                     else:
-                        self.assertEqual(ref, max(1, min(ms, (b - 1) // 128 + 1)))
+                        self.assertEqual(ref, max(1, min(ms, (b - 1) // 64 + 1)))
 
                     # Token-count & kv_head invariance (MTP == NoDraft bit-exactness)
                     for t in R5_TOKENS:
@@ -2316,8 +2286,8 @@ class TestWaveM10M1BehavioralOracleAndCCT(unittest.TestCase):
         self.assertNotEqual(calc_old_target(1280, 1, 2, 0, 32), calc_old_target(1280, 2, 2, 0, 32))  # 10 vs 8
         self.assertNotEqual(calc_old_target(1280, 1, 2, 0, 32), calc_old_target(1280, 4, 2, 0, 32))  # 10 vs 4
         self.assertNotEqual(calc_old_target(1280, 1, 2, 0, 32), calc_old_target(1280, 8, 2, 0, 32))  # 10 vs 2
-        # Wave M10-N1 + M10-Q2 oracle keeps identical reduction tree across all token counts:
-        for b, exp in ((1024, 16), (1280, 16), (4096, 32)):
+        # Wave M10-N1 + M10-Q2 + CDM-13C oracle keeps identical reduction tree across all token counts:
+        for b, exp in ((1024, 16), (1280, 20), (4096, 32)):
             for t in (1, 2, 4, 8):
                 self.assertEqual(calc_splits_oracle(b, t, 2, 0, 32), exp)
 
@@ -2352,16 +2322,18 @@ class TestWaveM10M1BehavioralOracleAndCCT(unittest.TestCase):
         self.assertEqual(simulate_dispatch_oracle(bound=1024, tokens=1, calc_fn=calc_lt1024).splits, 8)
         self.assertEqual(simulate_dispatch_oracle(bound=1024, tokens=1).splits, 16)
 
-        # W7: Over-broad `bound <= 2048` over-splits 1025..2048 (breaks kMusaQsaFuseMaxSplits=16!)
-        def calc_le2048(b: int, t: int, kv: int, es: int, ms: int) -> int:
+        # W7 (Wave CDM-13C witness): Stale 16-split cap on 1025..2048 starves doc1280 at 88 keys/CTA (-5.64%);
+        # uniform step=64 gives 20 splits (64 keys/CTA) via kSplit+merge while keeping bound<=1024 fused.
+        def calc_old_cap16(b: int, t: int, kv: int, es: int, ms: int) -> int:
             del t, kv, es
-            step = 64 if b <= 2048 else 128
-            return max(1, min(ms, (b - 1) // step + 1))
+            if b <= 1024:
+                return max(1, min(ms, (b - 1) // 64 + 1))
+            return min(ms, K_MUSA_FUSE_MAX_SPLITS)
 
-        w7 = simulate_dispatch_oracle(bound=1280, tokens=2, fuse_on=True, calc_fn=calc_le2048)
-        self.assertEqual((w7.splits, w7.uses_merge), (20, True))
+        w7 = simulate_dispatch_oracle(bound=1280, tokens=2, fuse_on=True, calc_fn=calc_old_cap16)
+        self.assertEqual((w7.splits, w7.uses_merge), (16, False))
         ok7 = simulate_dispatch_oracle(bound=1280, tokens=2, fuse_on=True)
-        self.assertEqual((ok7.splits, ok7.uses_merge), (16, False))
+        self.assertEqual((ok7.splits, ok7.uses_merge), (20, True))
 
         # W8: Lazy `bound <= 128 -> 1` kills parallelism at bound=65 & bound=128; bound<=64 stays 1-split
         def calc_le128(b: int, t: int, kv: int, es: int, ms: int) -> int:

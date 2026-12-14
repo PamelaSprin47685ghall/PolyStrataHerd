@@ -40,6 +40,11 @@ import unittest
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+if __package__:
+    from .musa_wave_m1b_o13_bgen_mtp_ring_test import expand_native_waits
+else:
+    from musa_wave_m1b_o13_bgen_mtp_ring_test import expand_native_waits
+
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 U4_PATH = ROOT / "features" / "grouped-moe" / "src" / "imma_u4_experts.hip"
 SEAMS_PATH = ROOT / "features" / "grouped-moe" / "src" / "seams.cpp"
@@ -1535,6 +1540,8 @@ def audit_r8_r9_b2_keep0_defer(seams_src: str) -> List[str]:
     if fn is None:
         return ["R08_MISSING_BGEN_MTP_TIKTOK: `musa_sym_pp_bgen_mtp_tiktok` not found in seams.cpp"]
     _, body, _, _ = fn
+
+    body = expand_native_waits(body)
 
     # Locate the steady-state `if (N == 2)` block inside the beat loop (skipping warmup/init `if (N == 2)` blocks)
     n2_blocks = extract_all_if_else_branches(body, r"\bN\s*==\s*2\b")

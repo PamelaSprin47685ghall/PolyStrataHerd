@@ -227,8 +227,8 @@ def check_contracts(files: dict[str, str]) -> None:
     assert "const dim3 rgrid(grid_x, unsigned((rows + 3) / 4));" in repack
     assert "(rows <= 2 || n_pad <= 512)" in repack, "imma_u8_decode rows 3..4 must be gated to n_pad <= 512"
     assert "if (hc != 4 || n_embd != 2048 || rows < 1 || rows > 8) return false;" in repack
-    assert repack.count("s_wrms[8 + (tid >> 5)] = ss1;") >= 5, (
-        "All five 256T GR norm_down (r1, r2, r4 & do_moe r2, r4) kernels must match 512T 16-warp RMSNorm tree"
+    assert repack.count("s_wrms[8 + (tid >> 5)] = ss1;") >= 6, (
+        "All six 256T GR norm_down / prep_norm_quant kernels must match 512T 16-warp RMSNorm tree"
     )
     assert "if (tid == 0) s_sg = 1.0f / (1.0f + expf(-sg[row]));" in repack
 
@@ -238,7 +238,7 @@ def check_contracts(files: dict[str, str]) -> None:
         "imma_u4_c64_fw512_sk2_inline_mulsig_4096_r4_kernel",
         "imma_quant_compact_mulsig_4096_kernel",
         "void u3_dp12_u4_rN(",
-        "__shared__ uint32_t sx[520];",
+        "__shared__ uint32_t sx[R * kRowStride];",
         "__shared__ uint32_t sh[130];",
     ):
         assert tok in u4, f"imma_u4_experts.hip missing Wave J kernel/optimization: {tok}"
@@ -302,7 +302,7 @@ def test_source_contracts_and_adversarial_mutations() -> None:
         # 6. Dropping ShiftRestoreGuard in chunked window MoE
         ("seams.cpp", "eng->shift_rows(-sh);", "// leaked shift_rows"),
         # 7. Regressing U3 MoE GU padded SMEM back to bank-conflicted 512
-        ("imma_u4_experts.hip", "__shared__ uint32_t sx[520];", "__shared__ uint32_t sx[512];"),
+        ("imma_u4_experts.hip", "__shared__ uint32_t sx[R * kRowStride];", "__shared__ uint32_t sx[512];"),
         # 8. Breaking QSA 5-in-1 n <= 8 dispatch
         ("seams_cuda.cpp",
          "qsa_5in1_single_on && saw() && !axes && !sparse && n >= 1 && n <= 8",

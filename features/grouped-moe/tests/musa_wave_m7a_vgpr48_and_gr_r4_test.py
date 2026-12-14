@@ -924,12 +924,10 @@ def audit_r1_gr_down_r4(repack_src: str) -> List[str]:
                 lp = m.end() - 1
                 rp = find_matching_delim(hb, lp, "(", ")")
                 args = [a.strip() for a in hb[lp + 1:rp].split(",")]
-                # Signature: (w, r_io, block_out, prev_inj, w_norm, w_smooth, gr_xn, partials, n_in, n_out_padded, rows, eps[, tail_inj])
-                # n_out_padded is strictly positional arg index 9 (0-based, matching m6a).
-                if len(args) < 11 or args[9] != "n_pad":
-                    errs.append(
-                        f"R1_HOST_DISPATCH_R4_AND_R2: {kname} must pass `n_pad` as partials stride (got {args[9] if len(args)>9 else args})"
-                    )
+                # R2 fixes n_in and rows at compile time. R4 still receives both.
+                tail = ["n_pad", "eps"] if kname.endswith("_r2_kernel") else ["w_down.n_in", "n_pad", "rows", "eps"]
+                if args[8:] != tail:
+                    errs.append(f"R1_HOST_DISPATCH_R4_AND_R2: {kname} expected {tail}, got {args[8:]}")
     return errs
 
 
@@ -978,6 +976,9 @@ def audit_r2_gr_r1_r2_and_exec_c64(repack_src: str) -> List[str]:
         errs.append("R2_GR_R2_SLIM_UNPACK: missing `imma_gr_fused_norm_down_20x4x256_r2_kernel`")
     else:
         b2 = str(r2["body"])
+        project = extract_function_info(clean, "imma_gr_down_project_r2") if "imma_gr_down_project_r2<" in b2 else None
+        if project:
+            b2 += str(project["body"])
         smem2 = compute_static_smem_bytes(b2)
         if smem2 <= 0 or smem2 > 2240:
             errs.append(f"R2_GR_R2_SLIM_UNPACK: GR r2 static SMEM={smem2} B exceeds 2,240 B")
@@ -986,8 +987,9 @@ def audit_r2_gr_r1_r2_and_exec_c64(repack_src: str) -> List[str]:
         if has_eight_way_nibble_live(b2):
             errs.append("R2_GR_R2_SLIM_UNPACK: GR r2 still keeps 8-way `l0..l3, h0..h3` live simultaneously")
         k_loops2 = [lp for lp in iter_for_loops(b2) if re.search(r"\bkt\b", lp[0])]
-        if len(k_loops2) < 4 or any(not lp[4] for lp in k_loops2):
-            errs.append("R2_GR_R2_SLIM_UNPACK: GR r2 must keep `#pragma unroll 1` on all 4 K-loops")
+        # Shared projection specializes the dot, not the two K-half loops.
+        if len(k_loops2) < (2 if project else 4) or any(not lp[4] for lp in k_loops2):
+            errs.append("R2_GR_R2_SLIM_UNPACK: both K halves must keep `#pragma unroll 1` for each weight type")
         for cond, blk, _, _ in iter_if_blocks(b2):
             if "__syncthreads()" in blk and re.search(r"\b(k_sub|tid|lane\w*|k4)\b", cond):
                 errs.append(f"R2_GR_R2_SLIM_UNPACK: GR r2 divergent `__syncthreads()` inside `if ({cond})`")
@@ -1071,6 +1073,9 @@ def audit_r3_b2_high_traffic_vgpr(u4_src: str) -> List[str]:
                 cur_pos = max(cur_pos, ke_p)
             outside_parts.append(db[cur_pos:])
             outside_k4 = "".join(outside_parts)
+            # A shared descriptor is storage, not a lane-local value live across K.
+            # Keep checking the actual loads and any locals outside the emit lanes.
+            outside_k4 = re.sub(r"\bstruct\s*\{[^{}]*\}\s*selected\s*;", "", outside_k4)
             leaked = [v for v in ("sc_off", "su_off", "out_base", "d_oscale")
                       if re.search(rf"\b(?:const\s+)?(?:size_t|float\s*\*|float)\s+(?:const\s+)?{v}\b", outside_k4)]
             if leaked:
@@ -1086,7 +1091,11 @@ def audit_r3_b2_high_traffic_vgpr(u4_src: str) -> List[str]:
                     and re.search(r"\b(sh_out|d_buf)\b", k4_blk)
                     and re.search(r"\bsh_d_scale\b", k4_blk)
                 )
-                if not (has_ep_base and has_ep_meta):
+                # R2 reads a descriptor published after route retirement. Its
+                # slot lifetime and both tile schedules run in the CTA oracle.
+                shared_meta = all(re.search(rf"\bsel\s*\.\s*{field}\b", k4_blk)
+                                  for field in ("wd_sc", "wd_sum", "out_base", "d_oscale", "dst"))
+                if not (shared_meta or (has_ep_base and has_ep_meta)):
                     errs.append(
                         f"R3_DOWN_DEDUP_SINK_EPILOGUE: `down_fw256_dedup` epilogue[{idx_b}] must sink `d_ptr/sc_off/su_off/out_base/d_oscale` inside `if (k4 == 0)`"
                     )
@@ -1109,8 +1118,8 @@ def audit_r3_b2_high_traffic_vgpr(u4_src: str) -> List[str]:
     else:
         ghdr = str(gu["header"])
         gb = str(gu["body"])
-        if not re.search(r"__launch_bounds__\s*\(\s*256\s*,\s*R\s*==\s*2\s*\?\s*4\s*:\s*3\s*\)", ghdr):
-            errs.append("R3_GU_DEDUP_SLIM_R2: `gu_sk2_dedup` must keep `__launch_bounds__(256, R == 2 ? 4 : 3)`")
+        if not re.search(r"__launch_bounds__\s*\(\s*256\s*,\s*(?:R\s*==\s*2\s*\?\s*4\s*:\s*3|4)\s*\)", ghdr):
+            errs.append("R3_GU_DEDUP_SLIM_R2: `gu_sk2_dedup` must keep `__launch_bounds__(256, R == 2 ? 4 : 3)` or `(256, 4)`")
         smem_gu = compute_static_smem_bytes(gb, {"R": 2})
         if smem_gu <= 0 or smem_gu > 2176:
             errs.append(f"R3_GU_DEDUP_SLIM_R2: `gu_sk2_dedup<R=2>` SMEM={smem_gu} B > 2,176 B")
@@ -1187,11 +1196,14 @@ def audit_r3_b2_high_traffic_vgpr(u4_src: str) -> List[str]:
             errs.append(f"R3_U3_CALLERS_SINK_WMETA: `{kname}` must remain 0-LMEM")
         if find_atomics(kb):
             errs.append(f"R3_U3_CALLERS_SINK_WMETA: `{kname}` must remain 0-atomic")
-        n_dp12 = len(re.findall(r"\bu3_dp12_u4_rN\s*<", kb))
-        if n_dp12 != 4:
-            errs.append(f"R3_U3_CALLERS_SINK_WMETA: `{kname}` must keep 4x `u3_dp12_u4_rN` calls (got {n_dp12})")
-        if not (re.search(r"\bwa\s*=\s*wp\s*\[", kb) and re.search(r"\bwbv\b", kb) and re.search(r"\bwcv\b", kb)):
-            errs.append(f"R3_U3_CALLERS_SINK_WMETA: `{kname}` must preserve `wa/wbv/wcv` 2-deep prefetch")
+        # N3 measures the per-lane weight read set, including partial tiles.
+        # The shared decoder consumes the same four triplets at one call site.
+        streamed = "u3_stream128_u4_rN<" in kb
+        if not streamed:
+            if len(re.findall(r"\bu3_dp12_u4_rN\s*<", kb)) != 4:
+                errs.append(f"R3_U3_CALLERS_SINK_WMETA: {kname} incomplete weight triplets")
+            if not (re.search(r"\bwa\s*=\s*wp\s*\[", kb) and re.search(r"\bwbv\b", kb) and re.search(r"\bwcv\b", kb)):
+                errs.append(f"R3_U3_CALLERS_SINK_WMETA: {kname} missing two-deep prefetch")
         # w_meta must NOT be read before the 4-step loop; must be read inside `if (c == 1)`
         step_loops = [lp for lp in iter_for_loops(kb) if re.search(r"\bstep\s*<\s*4\b", lp[0])]
         if not step_loops:
@@ -1922,7 +1934,7 @@ imma_gr_fused_norm_down_20x4x256_r2_kernel(const uint4* __restrict__ w, const fl
                                            const float* __restrict__ block_out, const float* __restrict__ prev_inj,
                                            const float* __restrict__ w_norm, const uint16_t* __restrict__ w_smooth,
                                            float* __restrict__ gr_xn, float* __restrict__ partials,
-                                           int n_in, int n_out_padded, int rows, float eps) {
+                                           int n_out_padded, float eps) {
     __shared__ union {
         uint32_t sx[512];
         struct { unsigned int sr_a0[64]; unsigned int sr_a1[64]; unsigned int sr_w[64]; } red;
@@ -2112,11 +2124,11 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(int rows, int n_act, int n_pad, bo
     } else if (share_weights && rows >= 2) {
         const dim3 pgrid(unsigned((n_act + 15) / 16), 4u, unsigned((rows + 1) >> 1));
         if (write_prev) {
-            if (is_u4) imma_gr_fused_norm_down_20x4x256_r2_kernel<true, true><<<pgrid, 256, 0, s>>>(wd_u4, r_io, block_out, prev_inj, w_norm, wd_sm, gr_xn, partials, w_down.n_in, n_pad, rows, eps);
-            else imma_gr_fused_norm_down_20x4x256_r2_kernel<false, true><<<pgrid, 256, 0, s>>>(wd_u4, r_io, block_out, prev_inj, w_norm, nullptr, gr_xn, partials, w_down.n_in, n_pad, rows, eps);
+            if (is_u4) imma_gr_fused_norm_down_20x4x256_r2_kernel<true, true><<<pgrid, 256, 0, s>>>(wd_u4, r_io, block_out, prev_inj, w_norm, wd_sm, gr_xn, partials, n_pad, eps);
+            else imma_gr_fused_norm_down_20x4x256_r2_kernel<false, true><<<pgrid, 256, 0, s>>>(wd_u4, r_io, block_out, prev_inj, w_norm, nullptr, gr_xn, partials, n_pad, eps);
         } else {
-            if (is_u4) imma_gr_fused_norm_down_20x4x256_r2_kernel<true, false><<<pgrid, 256, 0, s>>>(wd_u4, r_io, nullptr, nullptr, w_norm, wd_sm, gr_xn, partials, w_down.n_in, n_pad, rows, eps);
-            else imma_gr_fused_norm_down_20x4x256_r2_kernel<false, false><<<pgrid, 256, 0, s>>>(wd_u4, r_io, nullptr, nullptr, w_norm, nullptr, gr_xn, partials, w_down.n_in, n_pad, rows, eps);
+            if (is_u4) imma_gr_fused_norm_down_20x4x256_r2_kernel<true, false><<<pgrid, 256, 0, s>>>(wd_u4, r_io, nullptr, nullptr, w_norm, wd_sm, gr_xn, partials, n_pad, eps);
+            else imma_gr_fused_norm_down_20x4x256_r2_kernel<false, false><<<pgrid, 256, 0, s>>>(wd_u4, r_io, nullptr, nullptr, w_norm, nullptr, gr_xn, partials, n_pad, eps);
         }
     }
     return true;

@@ -24,6 +24,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+if __package__:
+    from .musa_wave_m1b_o13_bgen_mtp_ring_test import expand_native_waits
+else:
+    from musa_wave_m1b_o13_bgen_mtp_ring_test import expand_native_waits
+
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SEAMS_PATH = REPO_ROOT / "features" / "grouped-moe" / "src" / "seams.cpp"
 
@@ -330,17 +336,17 @@ def _collect_pick_symbols(scope: str) -> Tuple[Dict[str, int], set]:
         if val is not None:
             sym_when_wlen3[m.group(1)] = val
 
-    # Ternary slot selectors: `const int dr0_dst = b2_wlen3_ready ? 3 : 2;` or `!ready ? 2 : 3;`
+    # Ternary slot selectors: `const int dr0_dst = b2_wlen3_ready ? 3 : 2;` or nested false-branch `? 3 : (...)`
     for m in re.finditer(
-        r"\b(?:const\s+)?(?:int|size_t|unsigned)\s+(\w+)\s*=\s*(!?)\s*(\w+)\s*\?\s*(\d+[uUlL]*)\s*:\s*(\d+[uUlL]*)\s*;",
+        r"\b(?:const\s+)?(?:int|size_t|unsigned)\s+(\w+)\s*=\s*(!?)\s*(\w+)\s*\?\s*([^:;]+)\s*:\s*([^;]+);",
         scope,
     ):
-        vname, neg, cond_var, t_tok, f_tok = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
-        tv, fv = _parse_int_lit(t_tok), _parse_int_lit(f_tok)
-        if tv is None or fv is None:
-            continue
+        vname, neg, cond_var, t_tok, f_tok = m.group(1), m.group(2), m.group(3), m.group(4).strip(), m.group(5).strip()
         if cond_var in ready_flags or re.search(r"wlen3|dual_snap", cond_var, re.I):
-            sym_when_wlen3[vname] = fv if neg == "!" else tv
+            chosen = f_tok if neg == "!" else t_tok
+            cv = _parse_int_lit(chosen)
+            if cv is not None:
+                sym_when_wlen3[vname] = cv
 
     return sym_when_wlen3, ready_flags
 
@@ -473,7 +479,7 @@ def audit_m10f_source(raw_seams_src: str) -> Dict[str, List[str]]:
         return errs
 
     tbody_str = tiktok_keep_def[1]
-    tbody = tiktok_def[1]
+    tbody = expand_native_waits(tiktok_def[1])
 
     # ------------------------------------------------------------------
     # R02: HERD_MUSA_B2_WLEN3 (0=off default, 1=EMA, 2=force), 7 guards,
@@ -651,18 +657,26 @@ def audit_m10f_source(raw_seams_src: str) -> Dict[str, List[str]]:
             errs["R04_EMIT_MTP_SLOT_WLEN3_AND_PENDING_EMIT_CAP3"].append(
                 "R04: `emit_mtp_slot` checks strict `wlen == 2` (breaks wlen == 3 acceptance! MUST use `wlen >= 2`)"
             )
-        if not re.search(r"\bwlen\s*>=\s*2\b|\bwlen\s*>\s*1\b", ebody):
-            errs["R04_EMIT_MTP_SLOT_WLEN3_AND_PENDING_EMIT_CAP3"].append(
-                "R04: `emit_mtp_slot` missing `wlen >= 2` first-speculation acceptance check"
-            )
-        if not (
-            re.search(r"h_picks_\s*\[\s*2\s*\]", ebody)
-            and re.search(r"toks\s*\[\s*2\s*\]", ebody)
-            and re.search(r"out_kept\s*=\s*3\b", ebody)
-        ):
-            errs["R04_EMIT_MTP_SLOT_WLEN3_AND_PENDING_EMIT_CAP3"].append(
-                "R04: `emit_mtp_slot` missing 3rd token verification (`h_picks_[2]`, `toks[2]`, `out_kept = 3`)"
-            )
+        has_general_wlen_loop = bool(
+            re.search(r"for\s*\(\s*int\s+(\w+)\s*=\s*1\s*;\s*\1\s*<\s*(?:S\s*\[\s*size_t\s*\(\s*idx\s*\)\s*\]|\w+)\.wlen\b", ebody)
+            and re.search(r"if\s*\(\s*!\s*alive\s*\|\|\s*\w+\s*!=\s*(?:S\s*\[\s*size_t\s*\(\s*idx\s*\)\s*\]|\w+)\.toks\s*\[\s*\w+\s*\]\s*\)\s*break\s*;", ebody)
+            and re.search(r"h_picks_\s*\[\s*\w+\s*\]", ebody)
+            and re.search(r"out_kept\s*=\s*\w+\s*\+\s*1\b", ebody)
+            and re.search(r"alive\s*=\s*record_one\s*\(", ebody)
+        )
+        if not has_general_wlen_loop:
+            if not re.search(r"\bwlen\s*>=\s*2\b|\bwlen\s*>\s*1\b", ebody):
+                errs["R04_EMIT_MTP_SLOT_WLEN3_AND_PENDING_EMIT_CAP3"].append(
+                    "R04: `emit_mtp_slot` missing `wlen >= 2` first-speculation acceptance check"
+                )
+            if not (
+                re.search(r"h_picks_\s*\[\s*2\s*\]", ebody)
+                and re.search(r"toks\s*\[\s*2\s*\]", ebody)
+                and re.search(r"out_kept\s*=\s*3\b", ebody)
+            ):
+                errs["R04_EMIT_MTP_SLOT_WLEN3_AND_PENDING_EMIT_CAP3"].append(
+                    "R04: `emit_mtp_slot` missing 3rd token verification (`h_picks_[2]`, `toks[2]`, `out_kept = 3`)"
+                )
         tok2_pos = ebody.find("toks[2]")
         if tok2_pos >= 0:
             before_tok2 = ebody[:tok2_pos]
@@ -800,6 +814,16 @@ def audit_m10f_source(raw_seams_src: str) -> Dict[str, List[str]]:
             preload_calls = [m.start() for m in re.finditer(r"\bsym_pp_preload_stage0_row0\s*\(", branch2)]
 
             sync0, sync1 = ev_syncs[0], ev_syncs[1]
+            # Missing a wait on either step can look like two waits when the
+            # single-draft branch is included. Check each published pick too.
+            picks = [(_eval_pick_slot(m.group(1), sym_wlen3), m.start()) for m in
+                     re.finditer(r"h_picks_\s*\[\s*([^\]]+)\s*\]\s*\.token", branch2)]
+            if (len(ev_syncs) != 2 or len(picks) != 2 or picks[0][0] not in i0_dsts
+                    or picks[1][0] not in i1_dsts or not sync0 < picks[0][1] < sync1 < picks[1][1]
+                    or not any(picks[0][1] < p < sync1 for p, _, step in step_dsts_found if step == 1)):
+                errs["R05_TWO_STEP_DRAFT_PICK_ISOLATION_AND_AHEAD_INVARIANT"].append(
+                    "R05: each draft pick must follow its own completion and precede its dependent launch"
+                )
             if not any(pos < sync0 for pos in keep0_calls):
                 errs["R05_TWO_STEP_DRAFT_PICK_ISOLATION_AND_AHEAD_INVARIANT"].append(
                     "R05: in 2-step draft, `keep_gpu0` must execute BEFORE 1st `cudaEventSynchronize(ev_dr)`!"

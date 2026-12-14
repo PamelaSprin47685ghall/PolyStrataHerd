@@ -1238,8 +1238,13 @@ def audit_r1_n8_dedup(u4_src: str) -> dict[str, list[str]]:
             errs["R1.2"].append(f"R1.2[{tag}]: static_assert must allow `R == 8` (got `{sa_m.group(1) if sa_m else 'none'}`)")
 
         body_prod = prune_constexpr_inline_top8_false(body) if is_gu else body
-        # Check s_ti array dimension for R == 8
-        sti_m = re.search(r"\bint32_t\s+(?:s_ti|ti)\s*\[([^\]]+)\]", body_prod)
+        # Check s_ti array dimension for R == 8.
+        # Repin (Wave M10-P2 union routing scratch): bare `int32_t s_ti[...]`
+        # became a union member `int32_t ids[kMaxSlots]` (kMaxSlots=R*8,
+        # imma_u4_experts.hip:4356 GU / :4949 DOWN) aliased by
+        # `auto& s_ti = s_ti_u.ids;` (GU) / `route.ids` (DOWN). Accept the
+        # union declaration, still require it evals to >=64 slots at R==8.
+        sti_m = re.search(r"\bint32_t\s+(?:s_ti|ti|ids)\s*\[([^\]]+)\]", body_prod)
         if not sti_m:
             errs["R1.2"].append(f"R1.2[{tag}]: missing `int32_t s_ti[...]` shared routing table")
         else:
@@ -1252,7 +1257,13 @@ def audit_r1_n8_dedup(u4_src: str) -> dict[str, list[str]]:
                 errs["R1.2"].append(f"R1.2[{tag}]: s_ti length for R==8 is {sti_len} (< 64 slots!)")
 
         # Check s_ti load upper bound (must NOT hardcode `tid < 32` for R==8!)
+        # Repin: DOWN loads via `if (tid < kMaxSlots) s_ti[tid] = ...`
+        # (imma_u4_experts.hip:4975); GU loads per-group via lt<kMaxSlots
+        # writes (`s_ti[grp * 8 + j]`, :4408) -- accept either guarded form,
+        # still require the bound evals to >=64 at R==8.
         load_m = re.search(r"if\s*\(\s*tid\s*<\s*([^)&|]+)\)\s*[\w.->]*(?:s_ti|ti)\s*\[\s*tid\s*\]\s*=", body_prod)
+        if not load_m:
+            load_m = re.search(r"if\s*\(\s*(?:lt|tid)\s*<\s*([^)&|]+)\)[\s\S]{0,120}?\bs_ti\s*\[", body_prod)
         if not load_m:
             errs["R1.2"].append(f"R1.2[{tag}]: missing `if (tid < ...) s_ti[tid] = ...` routing load")
         else:

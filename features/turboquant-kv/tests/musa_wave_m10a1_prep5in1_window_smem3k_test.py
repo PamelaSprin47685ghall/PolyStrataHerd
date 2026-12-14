@@ -883,7 +883,12 @@ def audit_saw4_source(src: str) -> Tuple[List[Violation], Dict[str, object]]:
 
         # Window kernel extra invariants: R3 specialization coverage + R5 convergent WAR barriers
         if kname == "q4_prep_5in1_window_musa_kernel":
-            targs_set = {targs for _, targs, _ in calls}
+            # Normalize optional trailing `<..., N_HEAD, N_KV>` template args (Wave CDM-10B half-width QSA)
+            def _norm_spec(t: str) -> str:
+                parts = [p.strip() for p in t.split(",")]
+                return ",".join(parts[:2])
+
+            targs_set = {_norm_spec(targs) for _, targs, _ in calls}
             expected_specs = {"false,1", "true,2", "false,2", "false,3"}
             missing_specs = sorted(expected_specs - targs_set)
             if missing_specs:
@@ -907,7 +912,7 @@ def audit_saw4_source(src: str) -> Tuple[List[Violation], Dict[str, object]]:
             saw_idx_loop = False
             for hdr, lbody in body_loops:
                 lcalls = find_calls_to(lbody, "q4_prep_5in1_body")
-                loop_targs = {t for _, t, _ in lcalls}
+                loop_targs = {_norm_spec(t) for _, t, _ in lcalls}
                 if "true,2" in loop_targs:
                     saw_hot_loop = True
                     label = "USE_HOT KV loop"

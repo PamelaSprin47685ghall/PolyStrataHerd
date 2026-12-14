@@ -934,14 +934,22 @@ def check_source_contracts(files: dict[str, str]) -> None:
     assert has_loop_64 or has_loop_63_plus_reg, (
         "R2 VIOLATION: saw4.hip boundary flush must iterate all 64 rows (either <64 loop or <63 + register 64th row) into SAW4"
     )
-    # R2 race guard: if window 5-in-1 kernel accepts hot_k/hot_v, blk 16..19 MUST serialize rows on r == 0
-    # (like blk 20 does for idx_raw_ring) so a flush at p=63 cannot race against concurrent blockIdx.y CTAs!
+    # R2 race guard: if window 5-in-1 kernel accepts hot_k/hot_v, blk [N_HEAD..N_HEAD+2*N_KV) MUST serialize
+    # rows on r == 0 (like idx block does for idx_raw_ring) so a flush at p=63 cannot race across blockIdx.y CTAs!
     if "q4_prep_5in1_window_musa_kernel(" in saw_hip:
         win_body = strip_comments(extract_brace_block(saw_hip, "q4_prep_5in1_window_musa_kernel("))
         if "hot_k" in win_body:
-            assert re.search(r"blk\s*>=\s*16|blk\s*==\s*20[\s\S]{0,400}hot_k", win_body), (
-                "R2 RACE VIOLATION: q4_prep_5in1_window_musa_kernel with hot_k MUST serialize blk 16..19 on r == 0 "
-                "across rows to prevent cross-CTA data race when flushing a completed 64-token block!"
+            has_kv_blk_guard = bool(
+                re.search(r"blk\s*>=\s*(?:16|N_HEAD)\b|blk\s*==\s*(?:20|kKvEnd)\b[\s\S]{0,400}hot_k", win_body)
+            )
+            has_r0_serial = bool(
+                re.search(r"if\s*\(\s*r\s*!=\s*0\s*\)\s*return\s*;", win_body)
+                and re.search(r"for\s*\([^;]*;\s*\w+\s*<\s*rows\b", win_body)
+            )
+            assert has_kv_blk_guard and has_r0_serial, (
+                "R2 RACE VIOLATION: q4_prep_5in1_window_musa_kernel with hot_k MUST serialize KV blocks "
+                "(blk >= 16 or blk >= N_HEAD) on r == 0 across rows to prevent cross-CTA data race when flushing "
+                "a completed 64-token block!"
             )
     # R10: Negative target_pos guard + NaN/Inf 0x7c00 sentinel preserved
     assert "HERD_GPU_TRAP()" in saw_hip_c and "0x7c00" in saw_hip_c, (

@@ -1225,7 +1225,11 @@ def _audit_single_subr2_kernel(
         errs.append(f"R4_{tag}_MISSING_INTER_CHUNK_SYNC: missing `if (off + kSubR < cnt) __syncthreads();`")
 
     # ---- s_ti Parking Verification (WAR barrier -> if (tid == 0) park writes -> RAW barrier -> off loop) ----
-    init_load = re.search(r"\bs_ti\s*\[\s*tid\s*\]\s*=(?!=)", before_off)
+    route_ids = r"\bs_ti"
+    alias = re.search(r"\bauto\s*&\s*s_ti\s*=\s*(\w+)\s*\.\s*ids\s*;", before_off)
+    if alias:
+        route_ids = rf"\b(?:s_ti|{re.escape(alias[1])}\s*\.\s*ids)"
+    init_load = re.search(rf"{route_ids}\s*\[\s*tid\s*\]\s*=(?!=)", before_off)
     if init_load is None:
         errs.append(f"R4_{tag}_NO_INIT_STI_LOAD: missing initial `s_ti[tid] = ...` load")
         return errs
@@ -1233,7 +1237,7 @@ def _audit_single_subr2_kernel(
     after_init = before_off[scan_from:]
 
     # Locate all parking writes `s_ti[<idx>] = ...` after initial load
-    park_writes = list(re.finditer(r"\bs_ti\s*\[\s*([^\]]+)\s*\]\s*=(?!=)([^;]+);", after_init))
+    park_writes = list(re.finditer(rf"{route_ids}\s*\[\s*([^\]]+)\s*\]\s*=(?!=)([^;]+);", after_init))
     if not park_writes:
         errs.append(f"R4_{tag}_NO_STI_PARKING: missing `s_ti[0..{min_park_slots - 1}]` parking before `for (off)` loop")
     else:
@@ -1277,7 +1281,7 @@ def _audit_single_subr2_kernel(
         # Convergent WAR barrier strictly AFTER last dedup read of `s_ti` and BEFORE parking writes
         dedup_reads = [
             scan_from + m.end()
-            for m in re.finditer(r"\bs_ti\s*\[[^\]]+\]", before_off[scan_from:park_block_start])
+            for m in re.finditer(rf"{route_ids}\s*\[[^\]]+\]", before_off[scan_from:park_block_start])
             if not re.match(r"\s*=(?!=)", before_off[scan_from + m.end() :])
         ]
         last_dedup_read = dedup_reads[-1] if dedup_reads else scan_from
@@ -1293,9 +1297,15 @@ def _audit_single_subr2_kernel(
             )
 
     # ---- Unsigned Bit-31-Safe Unpacking & No Outer dst_pack/tok_pack Leaks in `off` Loop ----
-    if re.search(r"\bdst_pack\b", off_body):
+    outer_reads = off_body
+    if alias:
+        # A volatile view of the selected descriptor reads the parked bits, not the outer scalars.
+        views = re.findall(rf"\bconst\s+volatile\s+auto\s*&\s*(\w+)\s*=\s*{re.escape(alias[1])}\s*\.\s*selected\s*;", off_body)
+        for view in set(views):
+            outer_reads = re.sub(rf"\b{re.escape(view)}\s*\.\s*(?:dst_pack|tok_pack)\b", "", outer_reads)
+    if re.search(r"\bdst_pack\b", outer_reads):
         errs.append(f"R4_{tag}_OUTER_DST_PACK_LEAK: `off` loop still reads outer `dst_pack` instead of parked `s_ti`")
-    if need_tok_pack and re.search(r"\btok_pack\b", off_body):
+    if need_tok_pack and re.search(r"\btok_pack\b", outer_reads):
         errs.append(f"R4_{tag}_OUTER_TOK_PACK_LEAK: `off` loop still reads outer `tok_pack` instead of parked `s_ti`")
 
     # Bit-31 sign extension bug checks!

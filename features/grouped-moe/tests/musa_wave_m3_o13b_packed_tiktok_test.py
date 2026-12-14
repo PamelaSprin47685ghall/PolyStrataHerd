@@ -14,7 +14,7 @@ Ordered Requirement Vector (N=7, most error-prone DevOps blind spots first):
   R3  Dedicated Whole-Pass Graph namespace (disjoint from 0x53594D00/10/20/30) and complete
       wkey encoding (tot_rows, per-slot/row seq, per-slot wlen or has_snap, per-layer head_key).
   R4  SAW4 hot_tail bidirectional coherence: invoke weak C ABI herd_q4_hot_tail_prepare_batch
-      on BOTH GPU0 (&e0) and GPU1 (e1) before entering multi-row q4rows packed execution.
+      once at the PP root before multi-row q4rows. The hook traverses both cards.
   R5  2-slot at_slot batch draft chunking (chunk <= 2, host_slot = off & 1, cudaStreamSynchronize(st1)
       and h_picks_ harvest between chunks and strictly before next stage0 for that group).
   R6  Env toggle HERD_MUSA_BGEN_MTP_PACKED (default ON; disabled only when == '0') and
@@ -28,9 +28,13 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import os
 import pathlib
 import re
+import signal
+import subprocess
 import sys
+import tempfile
 import unittest
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -975,7 +979,13 @@ def audit_seams_source(raw_src: str) -> Dict[str, List[str]]:
     # -------------------------------------------------------------------------
     # S02: Engine::Row packing, j==0 snap / j==1 nullptr, rows_of_ cleanup
     # -------------------------------------------------------------------------
-    if "Engine::Row" not in stages_combined or "rows_of_" not in stages_combined or "n_rows_of_" not in stages_combined:
+    row_storage = stages_combined
+    if re.search(r"\bPackedStageRows\s+\w+\s*\(", stages_combined):
+        decl = re.search(r"\bstruct\s+PackedStageRows\s*\{", code)
+        if decl:
+            end = _match_balanced(code, decl.end() - 1, "{", "}")
+            row_storage += code[decl.start():end + 1]
+    if "Engine::Row" not in row_storage or "rows_of_" not in stages_combined or "n_rows_of_" not in stages_combined:
         errors["S02"].append("Packed stage0/1 must pack Engine::Row into e->rows_of_ and e->n_rows_of_")
     else:
         # Must assign non-null snap conditionally when wlen==2/wlen>1 for j==0, and nullptr for j==1
@@ -1005,9 +1015,9 @@ def audit_seams_source(raw_src: str) -> Dict[str, List[str]]:
             errors["S02"].append("Packed stage must attach step_snap only on j==0 when wlen==2 (else nullptr)")
         if not has_second_row_null or bad_second_row_snap or bad_loop_snap:
             errors["S02"].append("Packed stage j==1 speculative row must ALWAYS set .snap = nullptr")
-        if not re.search(r"rows_of_\s*=\s*nullptr\s*;", stages_combined):
+        if not re.search(r"\brows_of_\s*=\s*nullptr\s*;", row_storage):
             errors["S02"].append("Packed stage must clear e->rows_of_ = nullptr after use")
-        if not re.search(r"n_rows_of_\s*=\s*0\s*;", stages_combined):
+        if not re.search(r"\bn_rows_of_\s*=\s*0\s*;", row_storage):
             errors["S02"].append("Packed stage must clear e->n_rows_of_ = 0 after use")
 
     # -------------------------------------------------------------------------
@@ -1093,11 +1103,16 @@ def audit_seams_source(raw_src: str) -> Dict[str, List[str]]:
                     errors["S04"].append("Qwen4 hn_ writeback src must index `e1->r_ + row_off * dh` (not xn_ or flat r_)")
         else:
             good_copy = False
+            # Qwen4 selects the residual stream before the copy; other models use xn_.
+            q4_src = re.search(r"\bconst float\s*\*\s*(\w+)\s*=\s*q4_1\s*\?\s*e1->r_\s*:\s*e1->xn_\s*;", s1_body)
             for cp in hn_copies:
                 has_dst_plus_dh = bool(
                     re.search(r"hn_\s*\)\s*\+\s*(?:size_t\s*\(\s*1\s*\)\s*\*\s*)?(?:dh|r_row|hc_dim\w*|stride\w*)", cp)
                 )
                 has_src_r_off = bool(re.search(r"->r_\s*\+\s*[^,;]*\*", cp)) and ("xn_" not in cp)
+                if q4_src and q4_src.end() <= s1_body.index(cp):
+                    has_src_r_off |= bool(re.search(
+                        rf",\s*{re.escape(q4_src[1])}\s*\+\s*size_t\(row_off\)\s*\*\s*dh\s*,", cp))
                 has_wlen_bytes = bool(re.search(r"\bwlen\w*[^,;]*\*[^,;]*(?:dh|r_row|hc_dim\w*|stride\w*)", cp))
                 if has_dst_plus_dh and has_src_r_off and has_wlen_bytes:
                     good_copy = True
@@ -1114,13 +1129,8 @@ def audit_seams_source(raw_src: str) -> Dict[str, List[str]]:
     if not pb_calls:
         errors["S05"].append("Packed path missing herd_q4_hot_tail_prepare_batch call before multi-row q4rows")
     else:
-        joined_pb = "\n".join(pb_calls)
-        has_e0 = bool(re.search(r"(?:&\s*e0\b|\be0\b)", joined_pb))
-        has_e1 = bool(re.search(r"\be1\b", joined_pb))
-        # Also allow loop over `{&e0, e1}`
-        has_pair_loop = bool(re.search(r"\{\s*&\s*e0\s*,\s*e1\s*\}", ctrl_body))
-        if not ((has_e0 and has_e1) or has_pair_loop):
-            errors["S05"].append("herd_q4_hot_tail_prepare_batch must be invoked on BOTH GPU0 (&e0) and GPU1 (e1)")
+        if len(pb_calls) != 1 or not re.match(r"\s*&\s*e0\s*,", pb_calls[0]):
+            errors["S05"].append("Packed preparation must enter the PP chain once at &e0")
 
     # -------------------------------------------------------------------------
     # S06: 2-slot at_slot draft chunking (<= 2) + st1 sync + h_picks_ harvest
@@ -1145,18 +1155,33 @@ def audit_seams_source(raw_src: str) -> Dict[str, List[str]]:
     restores_bound = "bound_" in ctrl_body and "hold(" in ctrl_body
     restores_rec = "recorded_" in ctrl_body
     restores_dev = "cudaSetDevice(prev_dev)" in ctrl_body
-    has_catch_sync = False
-    for cm in re.finditer(r"\bcatch\s*\([^)]*\)\s*\{", ctrl_body):
-        cb_end = _match_balanced(ctrl_body, cm.end() - 1, "{", "}")
-        if cb_end > cm.end():
-            cbody = ctrl_body[cm.end() - 1:cb_end + 1]
-            if "cudaStreamSynchronize(st0)" in cbody and "cudaStreamSynchronize(st1)" in cbody:
-                has_catch_sync = True
-    has_both_sync = ("cudaStreamSynchronize(st0)" in ctrl_body and "cudaStreamSynchronize(st1)" in ctrl_body)
+    def drains_pair(body: str) -> bool:
+        return all(f"cudaStreamSynchronize(st{dev})" in body for dev in (0, 1))
+
+    # Inspect the controller's scheduling try, not short hold() guards in destructors.
+    # A drain in a catch is no evidence of a drain on successful return.
+    has_both_sync = False
+    catches = []
+    for tm in re.finditer(r"\btry\s*\{", ctrl_body):
+        end = _match_balanced(ctrl_body, tm.end() - 1, "{", "}")
+        body = ctrl_body[tm.end():end]
+        if "return true;" not in body:
+            continue
+        has_both_sync = drains_pair(body)
+        handlers = ctrl_body[end + 1:]
+        while cm := re.match(r"\s*catch\s*\([^)]*\)\s*\{", handlers):
+            stop = _match_balanced(handlers, cm.end() - 1, "{", "}")
+            if stop == -1:
+                break
+            handler = handlers[cm.end():stop]
+            terminal = re.search(r"\bstd::abort\(\)\s*;\s*$", handler) and "return" not in handler
+            catches.append(bool(terminal) or drains_pair(handler))
+            handlers = handlers[stop + 1:]
+        break
     if not (has_raii_dtor and restores_bound and restores_rec and restores_dev):
         errors["S07"].append("Packed path missing RAII CleanupGuard restoring bound_, recorded_, and prev_dev")
-    if not (has_both_sync and has_catch_sync):
-        errors["S07"].append("Packed path must drain/synchronize BOTH st0 and st1 on clean drain and catch paths")
+    if not (has_both_sync and catches and all(catches)):
+        errors["S07"].append("Packed path must drain both cards on success and on recoverable exceptions")
 
     return errors
 
@@ -1270,7 +1295,6 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session,
     for (int i = 0; i < N; ++i) all_seqs[size_t(i)] = active_b[size_t(i)] + 1;
     if (herd_q4_hot_tail_prepare_batch) {
         herd_q4_hot_tail_prepare_batch(&e0, all_seqs.data(), N);
-        herd_q4_hot_tail_prepare_batch(e1, all_seqs.data(), N);
     }
 
     const bool prev_rec0 = std::exchange(e0.recorded_, false);
@@ -1413,9 +1437,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         if (cap_ok) {
             std::vector<int> seqs(size_t(N));
             if (herd_q4_hot_tail_prepare_batch) {
-                for (Engine* eng : {&e0, e1}) {
-                    herd_q4_hot_tail_prepare_batch(eng, seqs.data(), N);
-                }
+                herd_q4_hot_tail_prepare_batch(&e0, seqs.data(), N);
             }
             const bool prev_rec0 = std::exchange(e0.recorded_, false);
             const bool prev_rec1 = std::exchange(e1->recorded_, false);
@@ -1550,9 +1572,9 @@ def build_mutants() -> List[Tuple[str, str, str]]:
             a.replace("e1->seq_state(seqs[i], e1->hn_) + dh,", "e1->seq_state(seqs[i], e1->hn_),"),
         ),
         (
-            "M15_missing_prepare_batch_gpu1",
+            "M15_skipped_prepare_batch_root",
             "S05",
-            a.replace("herd_q4_hot_tail_prepare_batch(e1, all_seqs.data(), N);", "// forgot GPU1"),
+            a.replace("herd_q4_hot_tail_prepare_batch(&e0,", "herd_q4_hot_tail_prepare_batch(e1,"),
         ),
         (
             "M16_draft_unchunked_gt2",
@@ -1634,6 +1656,618 @@ CCT_TABLE: List[SimConfig] = [
 # =============================================================================
 # 5. Unittest Suite (Part A: CCT, Part B: Counterexamples, Part C: Meta-QA, Part D: Real Repo)
 # =============================================================================
+
+PROFILE_CUDA_WITNESS = r'''
+// A timing event observes the stream; it cannot complete jobs for the controller.
+constexpr int cudaEventDefault = 0, cudaErrorNotReady = 91, timing_failure = 92;
+struct ProfileCudaWitness {
+    struct Mark {
+        int owner;
+        cudaStream_t stream = nullptr;
+        size_t fence = 0;
+        bool queried = false, blocked = false;
+    };
+    std::map<cudaEvent_t, Mark> live;
+    std::array<std::vector<char>, 2> work;
+    int device_ops = 0, event_sync = 0, ordinary_records = 0, ordinary_creates = 0, ordinary_destroys = 0;
+    int creates = 0, destroys = 0, records = 0, not_ready = 0, elapsed_calls = 0;
+    int stream_sync[2]{};
+    bool injected = false;
+    bool fault(const char* type) {
+        const char* setting = std::getenv("TEST_TIMING_FAULT");
+        if (injected || !setting || std::strcmp(setting, type) != 0) return false;
+        injected = true;
+        return true;
+    }
+    void submit(int owner, char stage) { work[owner].push_back(stage); }
+    int create(cudaEvent_t* out) {
+        if (creates == 1 && fault("create")) return timing_failure;
+        *out = new std::remove_pointer_t<cudaEvent_t>{};
+        live.emplace(*out, Mark{device});
+        ++creates;
+        return cudaSuccess;
+    }
+    bool timing(cudaEvent_t e) const { return live.count(e) != 0; }
+    Mark& event(cudaEvent_t e) {
+        require(timing(e), "timing operation used a completion event or a dead handle");
+        auto& m = live.at(e);
+        require(device == m.owner, "timing event used on the wrong device");
+        return m;
+    }
+    int record(cudaEvent_t e, cudaStream_t st, int owner) {
+        require(device == owner, "timing marker recorded on a foreign stream");
+        auto& m = event(e);
+        require(!m.blocked, "timing marker overwritten while not ready");
+        if (records == 1 && fault("record")) return timing_failure;
+        m = {owner, st, work[owner].size(), false, false};
+        ++records;
+        return cudaSuccess;
+    }
+    int query(cudaEvent_t e) {
+        auto& m = event(e);
+        require(m.stream != nullptr, "queried timing event before record");
+        const char* setting = std::getenv("TEST_TIMING_FAULT");
+        if (setting && std::strcmp(setting, "not-ready") == 0) {
+            m.blocked = true;
+            ++not_ready;
+            return cudaErrorNotReady;
+        }
+        m.queried = true;
+        return cudaSuccess;
+    }
+    int elapsed(float* ms, cudaEvent_t start, cudaEvent_t stop) {
+        const auto& a = event(start);
+        const auto& b = event(stop);
+        require(a.stream && a.stream == b.stream && b.queried && !b.blocked,
+                "elapsed called before a matching stop became ready");
+        require(a.fence < b.fence, "timed work not submitted on the measured stream");
+        const auto& order = work[a.owner];
+        const char stage = order[a.fence];
+        for (size_t i = a.fence + 1; i < b.fence; ++i) {
+            require(order[i] == stage, "one device sample conflated different pipeline stages");
+        }
+        ++elapsed_calls;
+        if (fault("elapsed")) return timing_failure;
+        *ms = float((1 + a.owner) * (b.fence - a.fence));
+        std::fprintf(stderr, "PROFILE_SAMPLE %c %d %.0f\n", stage, a.owner, *ms * 1000.0);
+        return cudaSuccess;
+    }
+    int destroy(cudaEvent_t e) {
+        (void)event(e);
+        live.erase(e);
+        delete e;
+        ++destroys;
+        return cudaSuccess;
+    }
+    void print() const {
+        std::fprintf(stderr, "PROFILE_CUDA sync0=%d sync1=%d evsync=%d evrec=%d devops=%d ordinary_create=%d ordinary_destroy=%d"
+                     " create=%d destroy=%d record=%d live=%zu notready=%d elapsed=%d injected=%d\n",
+                     stream_sync[0], stream_sync[1], event_sync, ordinary_records, device_ops,
+                     ordinary_creates, ordinary_destroys,
+                     creates, destroys, records, live.size(), not_ready, elapsed_calls, int(injected));
+    }
+};
+static ProfileCudaWitness profile_cuda;
+static int cudaPeekAtLastError() { ++profile_cuda.device_ops; return cudaSuccess; }
+static int cudaEventCreate(cudaEvent_t* e) { return profile_cuda.create(e); }
+static int cudaEventQuery(cudaEvent_t e) { return profile_cuda.query(e); }
+static int cudaEventElapsedTime(float* ms, cudaEvent_t first, cudaEvent_t last) {
+    return profile_cuda.elapsed(ms, first, last);
+}
+'''
+
+# Keep the existing completion regression runnable on the pre-profile revision.
+# Once the controller uses the profiler, this includes the real implementation.
+PROFILE_INCLUDE = r'''
+#if __has_include("musa_bgen_profile.hpp")
+#include "musa_bgen_profile.hpp"
+namespace bgen_prof = herd::grouped_moe::bgen_prof;
+namespace gm { namespace bgen_prof = ::bgen_prof; }
+#endif
+'''
+
+
+def bgen_witness(test, work, name, program):
+    exe = pathlib.Path(work) / name
+    program = program.replace("@PROFILE_CUDA@", PROFILE_CUDA_WITNESS).replace("@PROFILE_INCLUDE@", PROFILE_INCLUDE)
+    built = subprocess.run(["c++", "-std=c++17", "-O1", "-I", str(SEAMS_CPP.parent),
+                            "-x", "c++", "-", "-o", str(exe)], input=program,
+                           capture_output=True, text=True, timeout=20)
+    test.assertEqual(built.returncode, 0, built.stderr)
+    return exe
+
+
+def run_bgen_witness(exe, scenario, level=None, trace=None, fault=None, **extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HERD_") and k != "TEST_TIMING_FAULT"}
+    for key, value in (("HERD_MUSA_BGEN_PROF", level), ("HERD_MUSA_BGEN_TRACE", trace),
+                       ("TEST_TIMING_FAULT", fault)):
+        if value is not None:
+            env[key] = value
+    return subprocess.run([exe, scenario], capture_output=True, text=True, env=env | extra, timeout=5)
+
+
+def _profile_line(test, run, prefix):
+    lines = [line for line in run.stderr.splitlines() if line.startswith(prefix)]
+    test.assertEqual(len(lines), 1, run.stderr)
+    return lines[0]
+
+
+def _fields(line):
+    return dict(re.findall(r"(\w+)=([^\s()]+)", line))
+
+
+def bgen_counters(test, run):
+    return {key: int(value) for key, value in _fields(_profile_line(test, run, "PROFILE_CUDA ")).items()}
+
+
+def check_bgen_unchanged(test, base, run, level):
+    test.assertEqual(run.returncode, base.returncode, run.stderr)
+    protocol = lambda text: [line.rsplit(" ", 1)[0] if line.startswith("BDONE ") else line
+                             for line in text.splitlines()]
+    test.assertEqual(protocol(run.stdout), protocol(base.stdout), run.stderr)
+    test.assertEqual(re.findall(r"(?m)^KEEP .*", run.stderr), re.findall(r"(?m)^KEEP .*", base.stderr))
+    old, now = bgen_counters(test, base), bgen_counters(test, run)
+    for key in ("sync0", "sync1", "evsync", "evrec", "ordinary_create", "ordinary_destroy"):
+        test.assertEqual(now[key], old[key], run.stderr)
+    if level != "2":
+        test.assertEqual(now, old, run.stderr)
+    else:
+        test.assertEqual(now["create"], now["destroy"], run.stderr)
+        test.assertEqual(now["live"], 0, run.stderr)
+    return now
+
+
+def check_bgen_summary(test, run, expected, gpu=None):
+    line = _profile_line(test, run, "[herd-bgen-prof]")
+    fields = _fields(line)
+    for key, value in expected.items():
+        test.assertEqual(fields.get(key), str(value), line)
+    if "offered" in expected:
+        if expected["offered"]:
+            test.assertAlmostEqual(float(fields["acc_pct"]), 100 * expected["accepted"] / expected["offered"], delta=0.05)
+        else:
+            test.assertEqual(fields["acc_pct"], "n/a", line)
+    host = re.search(r"host_us\(wait_st1=([\d.]+) emit_keep=([\d.]+) wait_dr=([\d.]+)"
+                     r" st0_enq=([\d.]+) beat=([\d.]+)\)", line)
+    test.assertIsNotNone(host, line)
+    if gpu is None:
+        test.assertNotIn("gpu_us(", line)
+        return
+    # The GPU summary must agree with the mock runtime's successful observations;
+    # samples must enclose real work, not just two events on any convenient card.
+    timing = r"(n/a|[\d.]+)"
+    suffix = re.search(rf"gpu_us\(st1={timing}/n=(\d+) dr={timing}/n=(\d+)"
+                       rf" st0={timing}/n=(\d+) ok=([01])\)", line)
+    test.assertIsNotNone(suffix, line)
+    ready, draft_owner, healthy = gpu
+    test.assertEqual(int(suffix[7]), healthy, line)
+    for i, (stage, owner) in enumerate((("1", 1), ("d", draft_owner), ("0", 0))):
+        observations = re.findall(rf"(?m)^PROFILE_SAMPLE {stage} (\d) (\d+)$", run.stderr)
+        test.assertEqual(int(suffix[2 * i + 2]), len(observations), line)
+        if observations:
+            test.assertTrue(ready, run.stderr)
+            test.assertEqual({int(d) for d, _ in observations}, {owner}, run.stderr)
+            test.assertAlmostEqual(float(suffix[2 * i + 1]),
+                                   sum(int(t) for _, t in observations) / len(observations), delta=0.05)
+        else:
+            test.assertEqual(suffix[2 * i + 1], "n/a", line)
+            if ready and healthy:
+                test.fail(f"Missing device timing for stage {stage}: {line}")
+
+
+def check_bgen_trace(test, run):
+    lines = [line for line in run.stderr.splitlines() if line.startswith("[herd-bgen-trace]")]
+    marks = ("prime_submitted", "stage1_submitted", "stage1_completed", "stdout_flushed", "final_drain_completed")
+    for mark in marks:
+        test.assertTrue(any(re.search(rf"\b{mark}\b", line) for line in lines), run.stderr)
+    test.assertIn("final_drain_completed", lines[-1], run.stderr)
+    test.assertNotIn("[herd-bgen-prof]", run.stderr)
+
+
+PACKED_COMPLETION_WITNESS = r'''
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <type_traits>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/resource.h>
+#include <utility>
+#include <vector>
+
+constexpr int poison = 8888;
+using cudaError_t = int;
+constexpr auto cudaSuccess = 0, mock_error = 51;
+constexpr int cudaMemcpyDeviceToDevice = 1, cudaMemcpyDeviceToHost = 2, cudaEventDisableTiming = 2;
+constexpr unsigned cudaStreamNonBlocking = 1;
+
+struct Stream {
+    explicit Stream(int d) : device(d) {}
+    int device;
+    int syncs = 0;
+    size_t done = 0;
+    std::vector<std::function<void()>> jobs;
+    void finish(size_t fence) {
+        while (done < fence) jobs[done++]();
+    }
+};
+using cudaStream_t = Stream*;
+struct Event { Stream* stream = nullptr; size_t fence = 0; std::string_view kind; };
+using cudaEvent_t = Event*;
+
+static std::string_view mode, draft_kind;
+static bool failed = false;
+static bool prime_short() { return mode.substr(0, 11) == "prime-short"; }
+static bool final_short() { return mode.substr(0, 6) == "final-"; }
+static int device = 0, records = 0, waits = 0;
+static bool inject(std::string_view boundary) {
+    if (failed || boundary.empty() || mode != boundary) return false;
+    failed = true;
+    std::fprintf(stderr, "INJECT %.*s\n", int(boundary.size()), boundary.data());
+    return true;
+}
+static void require(bool condition, const char* message) {
+    if (!condition) throw std::logic_error(message);
+}
+@PROFILE_CUDA@
+static int cudaSetDevice(int d) { ++profile_cuda.device_ops; device = d; return cudaSuccess; }
+static int cudaGetDevice(int* d) { ++profile_cuda.device_ops; *d = device; return cudaSuccess; }
+static int cudaGetLastError() { ++profile_cuda.device_ops; return cudaSuccess; }
+static const char* cudaGetErrorString(cudaError_t) { return "mock CUDA completion error"; }
+static int cudaEventCreateWithFlags(Event** e, unsigned flags) {
+    if (flags == cudaEventDefault) return cudaEventCreate(e);
+    ++profile_cuda.ordinary_creates;
+    *e = new Event;
+    return cudaSuccess;
+}
+static int cudaEventDestroy(Event* e) {
+    if (profile_cuda.timing(e)) return profile_cuda.destroy(e);
+    ++profile_cuda.ordinary_destroys;
+    delete e;
+    return cudaSuccess;
+}
+static int cudaEventRecord(Event* e, Stream* st) {
+    if (profile_cuda.timing(e)) return profile_cuda.record(e, st, st->device);
+    ++profile_cuda.ordinary_records;
+    ++records;
+    require(device == 1 && st->device == 1 && !draft_kind.empty(), "record without a queued draft");
+    if (inject(std::string(draft_kind) + "-record")) return mock_error;
+    *e = {st, st->jobs.size(), draft_kind};
+    return cudaSuccess;
+}
+static int cudaEventSynchronize(Event* e) {
+    require(!profile_cuda.timing(e), "explicitly waited on a profiling marker");
+    ++profile_cuda.event_sync;
+    ++waits;
+    require(device == 1, "draft wait on the wrong device");
+    if (!e->stream || inject(std::string(e->kind) + "-wait")) return mock_error;
+    e->stream->finish(e->fence);
+    return cudaSuccess;
+}
+static int cudaStreamCreateWithFlags(Stream** st, unsigned) {
+    *st = new Stream(device);
+    return cudaSuccess;
+}
+static int cudaStreamDestroy(Stream* st) {
+    delete st;
+    return cudaSuccess;
+}
+static int cudaStreamWaitEvent(Stream* st, Event* e, unsigned) {
+    require(device == st->device, "stream wait event on the wrong device");
+    if (e && e->stream) e->stream->finish(e->fence);
+    return cudaSuccess;
+}
+static int cudaStreamSynchronize(Stream* st) {
+    require(device == st->device, "stream wait on the wrong device");
+    ++profile_cuda.stream_sync[st->device];
+    const int n = ++st->syncs;
+    std::string_view boundary;
+    if (prime_short()) {
+        boundary = st->device == 0 ? "prime-short-close0" : n == 1 ? "prime-short-verify" : "prime-short-close1";
+    } else if (final_short()) {
+        if (st->device == 0) boundary = "final-close0";
+        else if (n == 2) boundary = "final-verify";
+        else if (n == 3) boundary = "final-close1";
+    } else if (st->device == 1 && n == 2) {
+        boundary = "steady-verify1";
+    }
+    if (inject(boundary)) return mock_error;
+    st->finish(st->jobs.size());
+    return cudaSuccess;
+}
+static int cudaMemcpyAsync(void* dst, const void* src, size_t bytes, int kind, Stream* st) {
+    require(device == st->device, "copy submitted on the wrong device");
+    if (kind == cudaMemcpyDeviceToHost && inject("single-pick-copy")) return mock_error;
+    st->jobs.emplace_back([=] { std::memmove(dst, src, bytes); });
+    return cudaSuccess;
+}
+
+@PROFILE_INCLUDE@
+
+namespace strata::poly {
+    struct Likeliest { int32_t token = poison; };
+    struct Image { int64_t at, n; };
+    struct Seq {
+        int64_t pos = 20, ahead_pos = -1;
+        int32_t ahead_tok = -1;
+        float* state = nullptr;
+        std::vector<Image> images;
+        std::array<float, 12> hn{};
+    };
+    struct Engine {
+        explicit Engine(Stream& stream) : st_(&stream), stream(stream) { hn_ = seqs_[0].hn.data(); }
+        virtual ~Engine() = default;
+        void* st_;
+        Stream& stream;
+        std::unique_ptr<Engine> next_;
+        struct { int window = 2, max_context = 256; } opt_;
+        struct { int tokens = 0; } stats_;
+        std::array<Seq, 9> seqs_{};
+        std::vector<Image> images_;
+        bool draft_ = false, recorded_ = false;
+        int bound_ = 0, rec_n_ = 0, rows_ = 8, wlogits_rows_ = 8, n_used_ = 8, n_embd_ = 4, n_vocab_ = 10000, win_ = 0;
+        int64_t pos_ = 20, ahead_pos_ = -1;
+        int32_t ahead_tok_ = -1;
+        float* hn_ = nullptr;
+        float *step_snap_ = nullptr, *state_ = nullptr, *logits_ = nullptr;
+        std::array<Likeliest, 10> on_device{}, pinned{};
+        Likeliest* d_picks_ = on_device.data();
+        Likeliest* h_picks_ = pinned.data();
+        bool batch_heads() const { return true; }
+        bool rows_snaps() const { return true; }
+        int card_rows() const { return 64; }
+        int sequences() const { return int(seqs_.size()); }
+        int draft_rows() const { return n_vocab_; }
+        int draft_h_floats() const { return 4; }
+        int max_context() const { return opt_.max_context; }
+        const Image* image_at(int64_t) const { return nullptr; }
+        float embed_scale() const { return 1; }
+        bool input(int32_t, int64_t, float*) const { return true; }
+        void embed(int32_t, float* dst) const {
+            if (dst) std::memset(dst, 0, size_t(n_embd_) * sizeof(float));
+        }
+        void end_read() {}
+        void cover(int64_t) {}
+        void hold(int s) {
+            require(device == stream.device, "held sequence on wrong device");
+            seqs_[bound_].pos = pos_;
+            seqs_[bound_].ahead_pos = ahead_pos_;
+            seqs_[bound_].ahead_tok = ahead_tok_;
+            seqs_[bound_].images = images_;
+            bound_ = s;
+            pos_ = seqs_[s].pos;
+            ahead_pos_ = seqs_[s].ahead_pos;
+            ahead_tok_ = seqs_[s].ahead_tok;
+            images_ = seqs_[s].images;
+            hn_ = seqs_[s].hn.data();
+        }
+        float* seq_state(int s, const float*) { return seqs_[s].hn.data(); }
+        void on_keep(int64_t pos, int kept) {
+            require(device == stream.device && pos == pos_, "kept a different sequence position");
+            std::fprintf(stderr, "KEEP %d %d %lld %d\n", device, bound_, static_cast<long long>(pos), kept);
+        }
+        void on_after_keep(int64_t) {}
+        void on_keep_truncate(int64_t, int, int) {}
+        float draft_token;
+        void draft_step(int32_t tok, int) {
+            require(mode == "single-pick-copy", "unexpected unfused draft");
+            draft_token = float(tok + 1);
+            logits_ = &draft_token;
+        }
+        void draft_rows(const int32_t*, int, int) {}
+    };
+    struct Qwen4 : Engine {
+        using Engine::Engine;
+        void* df2_ = nullptr;
+        bool basinkv_on() const { return false; }
+    };
+    void likeliest(const float* logits, int, Likeliest* dst, void*) {
+        // Supply a valid device result; only its copy to the pinned slot fails.
+        dst->token = int32_t(*logits);
+    }
+}
+using strata::poly::Engine;
+using strata::poly::Qwen4;
+using strata::poly::Likeliest;
+
+struct SeqPosRef {
+    Engine* e;
+    int s;
+    int64_t& ref;
+    operator int64_t() const noexcept { return ref; }
+    int64_t& operator+=(int64_t kept) {
+        require(device == e->stream.device, "fast_keep committed sequence on wrong device");
+        std::fprintf(stderr, "KEEP %d %d %lld %lld\n", device, s,
+                     static_cast<long long>(ref), static_cast<long long>(kept));
+        ref += kept;
+        return ref;
+    }
+};
+static inline SeqPosRef seq_pos_ref(Engine* e, int s) noexcept {
+    return {e, s, (s == e->bound_) ? e->pos_ : e->seqs_[size_t(s)].pos};
+}
+static inline int64_t& seq_ahead_pos_ref(Engine* e, int s) noexcept {
+    return (s == e->bound_) ? e->ahead_pos_ : e->seqs_[size_t(s)].ahead_pos;
+}
+static inline int32_t& seq_ahead_tok_ref(Engine* e, int s) noexcept {
+    return (s == e->bound_) ? e->ahead_tok_ : e->seqs_[size_t(s)].ahead_tok;
+}
+static inline float* seq_state_ptr(Engine* e, int s) noexcept {
+    return (s == e->bound_) ? e->state_ : e->seqs_[size_t(s)].state;
+}
+static inline const std::vector<strata::poly::Image>& seq_images_ref(const Engine* e, int s) noexcept {
+    return (s == e->bound_) ? e->images_ : e->seqs_[size_t(s)].images;
+}
+static inline const strata::poly::Image* seq_image_at(const Engine* e, int s, int64_t row) noexcept {
+    for (const auto& im : seq_images_ref(e, s)) {
+        if (row >= im.at && row < im.at + im.n) return &im;
+    }
+    return nullptr;
+}
+
+struct SymSlotLayout {
+    bool active = true, stop = false;
+    int produced = 1, max_new = 5;
+    int32_t next = 0;
+    std::vector<int32_t> held;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+};
+struct PackedRow0Preload {
+    bool valid = false;
+    int m = 0;
+    size_t e_row = 0;
+    float* buf = nullptr;
+    int32_t toks[4]{};
+    int64_t pos[4]{};
+};
+static int sym_tiktok_burst() { return final_short() ? 1 : 2; }
+static bool musa_batch_mtp_enabled() { return true; }
+static bool sym_ep2_is_ready() { return false; }
+static bool sym_pp_can_take_pair(Engine*, int) { return true; }
+static std::mutex& sym_batch_mtp_mu() { static std::mutex mu; return mu; }
+static std::set<Engine*> sym_batch_mtp_map() { return {}; }
+static Engine* root;
+static std::vector<int> expected_seqs;
+static int preparations;
+extern "C" __attribute__((weak)) void herd_q4_hot_tail_prepare_batch(Engine* first, const int* seqs, int n) noexcept {
+    require(first == root && ++preparations == 1, "expected one preparation starting on GPU0");
+    require(n == int(expected_seqs.size()) && seqs && std::equal(expected_seqs.begin(), expected_seqs.end(), seqs),
+            "prepared inactive slots or omitted a live sequence");
+}
+static void* imma_lookup_decode_scratch(Engine*, size_t*) { return nullptr; }
+static size_t imma_work_scratch_bytes(size_t n) { return n; }
+static bool likeliest_rows_musa(const float*, int, int, Likeliest*, void*, size_t, void*) { return false; }
+
+namespace gm {
+    static Likeliest dr_d[4], dr_h[4];
+    bool sym_pp_draft_picks_buf(void** d, void** h, int* cap) {
+        *d = dr_d;
+        *h = dr_h;
+        *cap = 4;
+        return true;
+    }
+}
+static void queue_pick(Stream& st, Likeliest* dst, int32_t token) {
+    dst->token = poison;
+    st.jobs.emplace_back([=] { dst->token = token; });
+}
+static bool mixed_profile() { return mode == "profile-mixed8"; }
+static int32_t draft_pick(int seq, int32_t token) {
+    return mixed_profile() && (seq % 2 == 0) ? -1 : token + 1;
+}
+struct PackedTelemetry { std::atomic<uint64_t> graph_hit[2]{}; };
+static PackedTelemetry& sym_pp_tel() { static PackedTelemetry telemetry; return telemetry; }
+static bool sym_pp_draft_batch_fused_argmax(Qwen4* e, const int* seqs, const int32_t* tokens,
+                                           int m, Likeliest*, Likeliest* dst, int, bool, const int*) {
+    if (seqs[0] > 2) return false;
+    draft_kind = "drbt";
+    profile_cuda.submit(1, 'd');
+    for (int k = 0; k < m; ++k) queue_pick(e->stream, dst + k, draft_pick(seqs[k], tokens[k]));
+    return true;
+}
+static bool sym_pp_draft_step_fused_argmax(Qwen4* e, int32_t tok, int, Likeliest*, Likeliest* dst,
+                                           int, int, int, bool) {
+    draft_kind = "single";
+    if (mode == "single-pick-copy") return false;
+    profile_cuda.submit(1, 'd');
+    queue_pick(e->stream, dst, draft_pick(e->bound_, tok));
+    return true;
+}
+static bool sym_pp_draft_rows_batch(Qwen4*, const int*, const int32_t*, int, bool) { return true; }
+static bool sym_pp_packed_mtp_stage0(Engine*, const int* seqs, const int32_t* const* toks,
+                                     const int* wlens, float* const*, int m, int, int,
+                                     const PackedRow0Preload*) {
+    require(preparations == 1, "verification started before PP preparation");
+    cudaSetDevice(0);
+    if (prime_short() && seqs[0] == 3) return false;
+    profile_cuda.submit(0, '0');
+    for (int k = 0; k < m; ++k) {
+        std::fprintf(stderr, "STAGE0 %d %d %d %d\n", seqs[k], wlens[k], toks[k][0], wlens[k] == 2 ? toks[k][1] : -1);
+    }
+    return true;
+}
+static bool sym_pp_packed_mtp_stage1(Engine* e, const int* seqs, const int32_t* const* toks,
+                                     const int* wlens, float* const*, int m, int) {
+    cudaSetDevice(1);
+    std::fprintf(stderr, "VERIFY %d\n", seqs[0]);
+    const bool prime = seqs[0] == 1;
+    if (inject(prime ? "prime-reject" : "steady-reject")) return false;
+    if (inject(prime ? "prime-throw" : "steady-throw")) throw std::runtime_error("stage1 submit");
+    profile_cuda.submit(1, '1');
+    if (seqs[0] != 1) ++sym_pp_tel().graph_hit[1];
+    int off = 0;
+    for (int k = 0; k < m; ++k) {
+        const int miss = mixed_profile() && seqs[k] % 4 == 3 ? 1 : 0;
+        for (int r = 0; r < wlens[k]; ++r) queue_pick(e->stream, e->h_picks_ + off++, toks[k][0] + r + 1 + miss);
+    }
+    return true;
+}
+
+static bool packed(Engine& e0, void* session, SymSlotLayout* slots, const std::vector<int>& active_b,
+                   bool (*is_eos_fn)(const void*, int32_t)) noexcept @CONTROLLER@
+
+int main(int argc, char** argv) {
+    const rlimit no_core{0, 0};
+    if (argc != 2 || setrlimit(RLIMIT_CORE, &no_core) != 0) return 2;
+    mode = argv[1];
+    Stream st0(0), st1(1);
+    Engine e0(st0);
+    e0.next_ = std::make_unique<Qwen4>(st1);
+    auto& e1 = *e0.next_;
+    e1.draft_ = true;
+    const int n = mixed_profile() ? 8 : 4;
+    if (n == 8) e1.wlogits_rows_ = 10;
+    SymSlotLayout slots[8];
+    std::vector<int> active;
+    for (int b = 0; b < n; ++b) {
+        active.push_back(b);
+        slots[b].next = 100 * (b + 1);
+        if (final_short() && b >= 2) slots[b].max_new = 3;
+        if (mixed_profile()) slots[b].max_new = 100;
+        if (mode == "profile-zero") slots[b].max_new = 2;
+    }
+    // Noncontiguous slots make a synthetic sequence list 1..N observably wrong.
+    if (mode == "sparse" || mode == "sparse-invalid") {
+        active = {0, 2, 4, 7};
+        for (int b : active) slots[b].next = 100 * (b + 1);
+        if (mode == "sparse-invalid") ++e1.seqs_[8].pos;
+    }
+    root = &e0;
+    for (int b : active) expected_seqs.push_back(b + 1);
+    const int caller_device = mode == "healthy" ? 0 : 1;
+    device = caller_device;
+    const bool ok = packed(e0, nullptr, slots, active, [](const void*, int32_t) { return false; });
+    require(device == caller_device, "burst did not restore the caller device");
+    if (mode == "sparse-invalid") {
+        require(!ok && preparations == 0, "invalid last slot prepared a partial batch");
+        return 0;
+    }
+    require(preparations == 1, "missing preparation of live slots");
+    profile_cuda.print();
+    std::fprintf(stderr, "RETURN %d\n", int(ok));
+    if (mode == "healthy") {
+        require(ok && device == 0 && e0.bound_ == 0 && e1.bound_ == 0, "healthy burst left wrong host state");
+        require(waits <= 4 && records <= 4 && st1.syncs <= 5 && st0.syncs <= 1, "extra synchronization in healthy burst");
+        for (int s = 1; s <= 4; ++s) {
+            require(e0.seqs_[s].pos == 24 && e1.seqs_[s].pos == 24 && slots[s - 1].produced == 5,
+                    "healthy burst did not commit equally on both cards");
+        }
+    }
+    return ok ? 0 : 1;
+}
+'''
+
 
 class TestWaveM3O13bPackedTikTok(unittest.TestCase):
 
@@ -1730,6 +2364,138 @@ class TestWaveM3O13bPackedTikTok(unittest.TestCase):
                 for msg in failing[k]:
                     lines.append(f"  - [{k}] {msg}")
             self.fail("\n".join(lines))
+
+
+    def test_packed_completion_errors_never_consume_pending_picks(self) -> None:
+        source = strip_comments(SEAMS_CPP.read_text(encoding="utf-8"))
+        body = extract_function_body(source, "musa_sym_pp_bgen_mtp_packed_tiktok")
+        self.assertIsNotNone(body, "Packed controller missing")
+        program = PACKED_COMPLETION_WITNESS.replace("@CONTROLLER@", body)
+        with tempfile.TemporaryDirectory() as work:
+            exe = bgen_witness(self, work, "packed-completion", program)
+            for mode in ("sparse", "sparse-invalid"):
+                with self.subTest(preparation=mode):
+                    run = run_bgen_witness(exe, mode)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    staged = {int(s) for s in re.findall(r"(?m)^STAGE0 (\d+) ", run.stderr)}
+                    self.assertEqual(staged, {1, 3, 5, 8} if mode == "sparse" else set(), run.stderr)
+            # A row gives the ordered verification groups that may have committed
+            # before the injected error. Each accepted draft adds one token.
+            matrix = (
+                ("healthy", (0, 1, 0, 1), {0: 5, 1: 5}),
+                ("drbt-record", (), {}),
+                ("drbt-wait", (), {}),
+                ("single-record", (), {}),
+                ("single-wait", (), {}),
+                ("single-pick-copy", (), {}),
+                ("prime-reject", (), {}),
+                ("prime-throw", (), {}),
+                # In the steady hand-off only GPU1 has kept group 0. GPU0's
+                # queued keep and BT/BDONE flush must not run after rejection.
+                ("steady-reject", (), {}),
+                ("steady-throw", (), {}),
+                ("prime-short-verify", (), {}),
+                ("prime-short-close1", (0,), {}),
+                ("prime-short-close0", (0,), {}),
+                ("steady-verify1", (0,), {}),
+                ("final-verify", (0,), {}),
+                ("final-close1", (0, 1), {1: 3}),
+                ("final-close0", (0, 1), {1: 3}),
+            )
+            for mode, groups, terminal in matrix:
+                with self.subTest(failure_mode=mode):
+                    run = run_bgen_witness(exe, mode)
+                    witness = f"{mode} rc={run.returncode}\nstdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+                    counts = [0, 0]
+                    output = []
+                    keeps = []
+                    for group in groups:
+                        step = counts[group]
+                        counts[group] += 1
+                        bs = (2 * group, 2 * group + 1)
+                        for b in bs:
+                            first = 100 * (b + 1) + 2 * step + 1
+                            output.extend((("BT", str(b), str(first)), ("BT", str(b), str(first + 1))))
+                            if terminal.get(group) == 1 + 2 * counts[group]:
+                                output.append(("BDONE", str(b), str(terminal[group]), "length"))
+                        keeps.extend((d, b + 1, 20 + 2 * step, 2) for d in (1, 0) for b in bs)
+                    if mode in ("steady-reject", "steady-throw"):
+                        keeps.extend((1, s, 20, 2) for s in (1, 2))
+                    if mode == "healthy":
+                        self.assertEqual(run.returncode, 0, witness)
+                        self.assertIn("RETURN 1", run.stderr, witness)
+                    else:
+                        before, sep, after = run.stderr.partition(f"INJECT {mode}\n")
+                        self.assertTrue(sep, witness)
+                        self.assertEqual(run.returncode, -signal.SIGABRT, witness)
+                        self.assertRegex(after, r"(?i)packed[^\n]*(?:draft|event|stream|verify|drain|commit|CUDA|stage1|copy|exception)")
+                        if mode.endswith(("-reject", "-throw")):
+                            self.assertIn("VERIFY 1" if mode.startswith("prime-") else "VERIFY 3", before, witness)
+                        self.assertNotRegex(after, r"(?m)^(?:RETURN|KEEP|VERIFY|STAGE0) ", witness)
+                        if mode.startswith(("drbt-", "single-")):
+                            self.assertNotIn("STAGE0 ", before, witness)
+                    actual = [tuple(x.split()[:4] if x.startswith("BDONE ") else x.split())
+                              for x in run.stdout.splitlines() if x.startswith(("BT ", "BDONE "))]
+                    self.assertEqual(actual, output, witness)
+                    self.assertEqual([tuple(map(int, x.split()[1:])) for x in run.stderr.splitlines()
+                                      if x.startswith("KEEP ")], keeps, witness)
+                    self.assertNotRegex(run.stderr, r"(?m)^STAGE0 .* 8888(?: |$)", witness)
+
+    def test_packed_profiler_measures_committed_windows_without_new_waits(self) -> None:
+        source = strip_comments(SEAMS_CPP.read_text(encoding="utf-8"))
+        body = extract_function_body(source, "musa_sym_pp_bgen_mtp_packed_tiktok")
+        self.assertIsNotNone(body, "Packed controller missing")
+        program = PACKED_COMPLETION_WITNESS.replace("@CONTROLLER@", body)
+        # Two groups alternate. In the B8 arm each group verifies [2,1,2,1];
+        # only its first slot accepts. The second group cannot use DRBT.
+        expected = {
+            "healthy": dict(slots=4, beats=4, timed_beats=3, offered=8, accepted=8, wlen="0/8/0", drwb=4, drbt=2, fb_dr=4),
+            "profile-mixed8": dict(slots=8, beats=4, timed_beats=3, offered=8, accepted=4, wlen="8/8/0", drwb=4, drbt=2, fb_dr=8),
+            "profile-zero": dict(slots=4, beats=2, timed_beats=1, offered=0, accepted=0, wlen="4/0/0", drwb=0, drbt=0, fb_dr=0),
+            "prime-short-healthy": dict(slots=4, beats=1, timed_beats=0, offered=2, accepted=2, wlen="0/2/0", drwb=1, drbt=1, fb_dr=2),
+        }
+        cases = (
+            ("healthy", "", None, None), ("healthy", "3", None, None),
+            ("healthy", "10", "11", None), ("healthy", None, "1", None),
+            ("healthy", "1", None, None), ("healthy", "2", None, None),
+            ("profile-mixed8", "1", None, None), ("profile-mixed8", "2", None, None),
+            ("profile-mixed8", "2", None, "not-ready"),
+            ("profile-mixed8", "2", None, "elapsed"),
+            ("profile-mixed8", "2", None, "create"),
+            ("profile-mixed8", "2", None, "record"),
+            ("profile-zero", "1", None, None), ("prime-short-healthy", "1", None, None),
+        )
+        with tempfile.TemporaryDirectory() as work:
+            exe = bgen_witness(self, work, "packed-profile", program)
+            baseline = {name: run_bgen_witness(exe, name) for name in expected}
+            for run in baseline.values():
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertNotIn("[herd-bgen-", run.stderr)
+                self.assertEqual(bgen_counters(self, run)["create"], 0, run.stderr)
+            for name, level, trace, fault in cases:
+                with self.subTest(case=name, prof=level, trace=trace, timing_fault=fault):
+                    run = run_bgen_witness(exe, name, level, trace, fault)
+                    now = check_bgen_unchanged(self, baseline[name], run, level)
+                    if level in ("1", "2"):
+                        gpu = (fault != "not-ready", 1, int(fault in (None, "not-ready"))) if level == "2" else None
+                        check_bgen_summary(self, run, dict(mode="packed", valid=1, drw2=0, **expected[name]), gpu)
+                    else:
+                        self.assertNotIn("[herd-bgen-prof]", run.stderr)
+                    if trace == "1":
+                        check_bgen_trace(self, run)
+                    else:
+                        self.assertNotIn("[herd-bgen-trace]", run.stderr)
+                    if fault == "not-ready":
+                        self.assertGreater(now["notready"], 0, run.stderr)
+                        self.assertEqual(now["elapsed"], 0, run.stderr)
+                    elif fault:
+                        self.assertEqual(now["injected"], 1, run.stderr)
+            fault = run_bgen_witness(exe, "steady-verify1", "2", "1")
+            self.assertEqual(fault.returncode, -signal.SIGABRT, fault.stderr)
+            before, separator, after = fault.stderr.partition("INJECT steady-verify1\n")
+            self.assertTrue(separator, fault.stderr)
+            self.assertIn("stage1_completed", before, fault.stderr)
+            self.assertNotRegex(after, r"stage1_completed|\[herd-bgen-prof\]|(?m:^KEEP )", fault.stderr)
 
 
 if __name__ == "__main__":

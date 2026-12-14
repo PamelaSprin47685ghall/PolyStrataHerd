@@ -6,7 +6,7 @@ Covers three MTT S80 (mp_21) roofline targets in `features/grouped-moe/src/imma_
     (piggybacking 1 row of U8 beta_alpha onto `tid < 4` of CTAs `b64 < ba_n_out`, guarding
     `nb_wqkv >= ba.n_out`, strictly convergent barriers, and exact `expf`/`logf` 0-ULP parity).
   - Group 2 (R04..R05): `imma_gr_fused_norm_down_20x4x256_r2_kernel` VGPR trim (`67 -> <=64` cliff)
-    preserving `<= 2,708 B` SMEM, 0-LMEM, 16-warp 0-ULP RMSNorm, `CF-03` `gr_xn`-before-`w_smooth`,
+    preserving the 3 KiB SMEM tier, 0-LMEM, 16-warp 0-ULP RMSNorm, `CF-03` `gr_xn`-before-`w_smooth`,
     and zero WAR hazard on retired `s_wrms` / convergent Pass 0->1 swap.
   - Group 3 (R06..R08): `imma_u8_router_shgate_inline_rN_kernel<SHGATE_BF16, 4>` 4-Pass K-Quarter
     `sx[512]` breaking the 3 KiB 4-Cluster SMEM cliff (`8,788 B -> <= 2,676 B`), including full
@@ -26,6 +26,7 @@ Pure Python stdlib; runnable via `python3`, `unittest`, or `pytest`.
 
 from __future__ import annotations
 
+import importlib
 import math
 import pathlib
 import random
@@ -41,6 +42,10 @@ REPACK_PATH = REPO_ROOT / "features" / "grouped-moe" / "src" / "imma_repack.hip"
 # MTT S80 mp_21 hardware SMEM 4-Cluster cliff and driver metadata budget.
 MP21_3K_CLIFF_BYTES = 3072
 MP21_META_EST = 532
+
+_resource_test = "musa_wave_m8a2_repack_vgpr64_and_m6c_weak_test"
+RESOURCES = (importlib.import_module(f".{_resource_test}", __package__) if __package__
+             else importlib.import_module(_resource_test))
 
 # Ordered Requirements List (N = 8, highest-risk / most error-prone first).
 ORDERED_REQUIREMENTS: Tuple[str, ...] = (
@@ -596,6 +601,10 @@ def audit_group2_gr_r2_vgpr64(src: str) -> List[str]:
 
     kh = str(kf["header"])
     kb = str(kf["body"])
+    helper = extract_function(clean, "imma_gr_down_project_r2") if "imma_gr_down_project_r2<" in kb else None
+    projection = str(helper["body"]) if helper else kb
+    if helper:
+        kb += projection
     if not is_inside_musa_guard(clean, int(kf["start"])):
         errs.append(f"R04_GR_R2_SMEM3K_0LMEM_AND_0ULP_INVARIANTS: `{kname}` outside __MUSA_BUILD__")
     if not re.search(r"__launch_bounds__\s*\(\s*256\s*,\s*4\s*\)", kh):
@@ -606,12 +615,12 @@ def audit_group2_gr_r2_vgpr64(src: str) -> List[str]:
     if bad_arr:
         errs.append(f"R04_GR_R2_SMEM3K_0LMEM_AND_0ULP_INVARIANTS: `{kname}` local stack arrays {bad_arr} risk LMEM")
 
-    # Symbolic SMEM <= 2,708 B (raw <= 2,176 B) <= 3,072 B
-    raw_smem = parse_shared_bytes(kb, {})
+    # Include the 64-bit pointer fields and alignment of the projection descriptor.
+    raw_smem, _ = RESOURCES.compute_static_smem_bytes(kb, {})
     if raw_smem + MP21_META_EST > MP21_3K_CLIFF_BYTES:
         errs.append(f"R04_GR_R2_SMEM3K_0LMEM_AND_0ULP_INVARIANTS: `{kname}` SMEM {raw_smem}+{MP21_META_EST} > {MP21_3K_CLIFF_BYTES} B")
-    if raw_smem > 2176:
-        errs.append(f"R04_GR_R2_SMEM3K_0LMEM_AND_0ULP_INVARIANTS: `{kname}` grew raw SMEM to {raw_smem} B > 2,176 B baseline")
+    if raw_smem > 2240:
+        errs.append(f"R04_GR_R2_SMEM3K_0LMEM_AND_0ULP_INVARIANTS: `{kname}` raw SMEM {raw_smem} B exceeds GR budget (2240 B)")
 
     # 16-warp RMSNorm tree, exact expf (no __expf), CF-03 gr_xn before w_smooth
     if "s_wrms[8 + (tid >> 5)] = ss1;" not in kb:
@@ -641,7 +650,10 @@ def audit_group2_gr_r2_vgpr64(src: str) -> List[str]:
             and re.search(r"\bblockIdx\.y\b", ep_blk)
             and re.search(r"\bblockIdx\.x\b", ep_blk)
         )
-        if not (parked_meta or recomputed_meta):
+        # Fixed two-row projection has no row_base/m_rows; the two tile indices
+        # live in the CTA descriptor instead of aliasing the RMS scratch.
+        fixed_meta = helper and all(re.search(rf"\bs_ep\s*\[\s*{i}\s*\]", ep_blk) for i in (4, 5))
+        if not (parked_meta or recomputed_meta or fixed_meta):
             errs.append(
                 f"R05_GR_R2_VGPR_TRIM_AND_WAR_SAFETY: `{kname}` epilogue still keeps `row_base`/`m_rows`/`ks`/`sub_g` "
                 "live across the K-loop (must park in retired `s_wrms[4..7]` or rematerialize from `blockIdx` inside `if (tid < 16)`!)"
@@ -675,12 +687,15 @@ def audit_group2_gr_r2_vgpr64(src: str) -> List[str]:
 
     # 2. Inner K-loop VGPR trim: must have `#pragma unroll 1` AND break LLVM SMEM GVN / advance `wp` in-place
     #    (at least one of: `asm volatile("" ::: "memory")` inside K-loop, or `wp +=` in-place advance)
-    if_is_u4 = extract_if_else_branches(kb, r"\bIS_U4\b")
+    if_is_u4 = extract_if_else_branches(projection, r"\bIS_U4\b")
     if not if_is_u4 or if_is_u4[1] is None:
         errs.append(f"R05_GR_R2_VGPR_TRIM_AND_WAR_SAFETY: `{kname}` missing `if constexpr (IS_U4) ... else ...` K-loops")
     else:
         u4_blk, u8_blk, _, _ = if_is_u4
-        for tag, blk in (("IS_U4=true", u4_blk), ("IS_U4=false", u8_blk)):
+        # The factored implementation shares both passes and the swap; only
+        # the per-word dot is inside the U4/U8 specialization.
+        passes = (("shared", projection),) if helper else (("IS_U4=true", u4_blk), ("IS_U4=false", u8_blk))
+        for tag, blk in passes:
             if "#pragma unroll 1" not in blk:
                 errs.append(f"R05_GR_R2_VGPR_TRIM_AND_WAR_SAFETY: `{kname}` ({tag}) missing `#pragma unroll 1`")
             has_kloop_trim = bool(
@@ -693,7 +708,7 @@ def audit_group2_gr_r2_vgpr64(src: str) -> List[str]:
                     '(`wp +=` in-place advance or `asm volatile("" ::: "memory")` GVN break to cross <=64 VGPR cliff!)'
                 )
             # Convergent Pass 0 -> Pass 1 swap must NOT sit inside `if (k_sub < k_half)`
-            for div_e in find_divergent_syncthreads(blk, (r"\bk_sub\s*<\s*k_half\b",)):
+            for div_e in find_divergent_syncthreads(blk, (r"\bk_sub\s*<\s*(?:k_half|kHalf)\b",)):
                 errs.append(f"R05_GR_R2_VGPR_TRIM_AND_WAR_SAFETY: `{kname}` ({tag}) {div_e}")
             # Must still have both WAR and RAW `__syncthreads()` around `sm.sx[tid] = q0_hi;`
             m_sw = re.search(r"\bsm\.sx\s*\[\s*tid\s*\]\s*=\s*q0_hi\s*;", blk)

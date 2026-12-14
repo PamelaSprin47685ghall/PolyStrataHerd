@@ -157,6 +157,8 @@ if(HERD_BUILD_UPSTREAM)
         add_compile_definitions(__MUSA_BUILD__=1)
         set(CMAKE_CUDA_RESOLVE_DEVICE_SYMBOLS OFF CACHE BOOL "" FORCE)
         add_link_options(-no-pie)
+        # Overlay & runtime-shim targets compile .cu sources in root/features scope.
+        enable_language(CUDA)
         add_library(herd_musa_runtime_shims STATIC
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/musa/musa_runtime_shims.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/musa/musa_gemm_fallback.cu")

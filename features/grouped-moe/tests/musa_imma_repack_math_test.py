@@ -195,8 +195,31 @@ def check_imma_repack_sources(hpp_text: str, hip_text: str) -> None:
             "MUSA imma_repack.hip must implement both Decode and Prefill IMMA kernels")
     require("__activemask(" not in musa_code,
             "MUSA imma_repack.hip must NEVER call __activemask()")
-    require("cudaMalloc(" not in musa_code and "musaMalloc(" not in musa_code,
+    # Allow ONLY capture-guarded one-time per-device persistent scratch helper paired with imma_release_repack_scratch
+    allowed_scratch_helpers = ("imma_repack_gdn_cx_scratch",)
+    musa_no_scratch = musa_code
+    for hname in allowed_scratch_helpers:
+        m_h = re.search(rf"static\s+uint8_t\s*\*\s*{hname}\s*\([^)]*\)[^;{{]*\{{", musa_no_scratch)
+        if m_h:
+            depth = 0
+            end_i = m_h.end()
+            for j in range(m_h.end() - 1, len(musa_no_scratch)):
+                if musa_no_scratch[j] == "{":
+                    depth += 1
+                elif musa_no_scratch[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_i = j + 1
+                        break
+            hblk = musa_no_scratch[m_h.start():end_i]
+            require("cudaStreamIsCapturing" in hblk,
+                    f"CAPTURE-SAFETY VIOLATION: {hname} must guard cudaMalloc with cudaStreamIsCapturing")
+            musa_no_scratch = musa_no_scratch[:m_h.start()] + musa_no_scratch[end_i:]
+    require("cudaMalloc(" not in musa_no_scratch and "musaMalloc(" not in musa_no_scratch,
             "MUSA imma_repack.hip decode/prefill runtime kernels must NOT call cudaMalloc/musaMalloc")
+    if "cudaMalloc(" in musa_code:
+        require("imma_release_repack_scratch(" in hpp_text and "imma_release_repack_scratch(" in musa_code,
+                "MYSTERY-2 VIOLATION: persistent scratch helper must have symmetric imma_release_repack_scratch teardown")
     require("uint4" in musa_code,
             "MUSA imma_repack.hip must use 128-bit uint4 coalesced loads")
 
@@ -228,6 +251,34 @@ def test_self_adversarial_negatives() -> None:
     except AssertionError:
         caught = True
     require(caught, "Self-test failed: __activemask() in MUSA kernel was NOT caught!")
+
+    # 3. Direct cudaMalloc outside allowed scratch helper caught
+    bad_hip_malloc = "#if defined(__MUSA_BUILD__)\nvoid imma_u8_decode() { __musa_imma_m16n8k16_mma(0); uint4 v; void* p; cudaMalloc(&p, 64); }\nvoid imma_u8_prefill() {}\n#endif"
+    caught = False
+    try:
+        check_imma_repack_sources(bad_hpp, bad_hip_malloc)
+    except AssertionError:
+        caught = True
+    require(caught, "Self-test failed: hot-path cudaMalloc in MUSA kernel was NOT caught!")
+
+    # 4. Scratch helper without cudaStreamIsCapturing caught
+    bad_hip_nocap = "#if defined(__MUSA_BUILD__)\nstatic uint8_t* imma_repack_gdn_cx_scratch(int d, cudaStream_t s) { void* p; cudaMalloc(&p, 64); return (uint8_t*)p; }\nvoid imma_release_repack_scratch(int d) {}\nvoid imma_u8_decode() { __musa_imma_m16n8k16_mma(0); uint4 v; }\nvoid imma_u8_prefill() {}\n#endif"
+    bad_hpp_rel = bad_hpp + " void imma_release_repack_scratch(int);"
+    caught = False
+    try:
+        check_imma_repack_sources(bad_hpp_rel, bad_hip_nocap)
+    except AssertionError:
+        caught = True
+    require(caught, "Self-test failed: unguarded scratch cudaMalloc was NOT caught!")
+
+    # 5. Capture-guarded scratch helper without symmetric imma_release_repack_scratch caught
+    bad_hip_norel = "#if defined(__MUSA_BUILD__)\nstatic uint8_t* imma_repack_gdn_cx_scratch(int d, cudaStream_t s) { cudaStreamIsCapturing(s, 0); void* p; cudaMalloc(&p, 64); return (uint8_t*)p; }\nvoid imma_u8_decode() { __musa_imma_m16n8k16_mma(0); uint4 v; }\nvoid imma_u8_prefill() {}\n#endif"
+    caught = False
+    try:
+        check_imma_repack_sources(bad_hpp, bad_hip_norel)
+    except AssertionError:
+        caught = True
+    require(caught, "Self-test failed: missing symmetric imma_release_repack_scratch was NOT caught!")
     print("PASS: self-test adversarial negative checks")
 
 

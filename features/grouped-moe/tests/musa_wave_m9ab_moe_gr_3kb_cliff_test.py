@@ -788,7 +788,8 @@ def audit_m9a1_gr_domoe_r2r4(repack_src: str) -> List[Violation]:
         )
     else:
         domoe_blocks = [
-            tb for _, tb, _, _, _ in iter_if_blocks(disp_body, lambda c: c.strip() == "do_moe") if "pgrid" in tb or "<<<" in tb
+            tb for _, tb, _, _, _ in iter_if_blocks(disp_body, lambda c: c.strip() == "do_moe")
+            if ("pgrid" in tb or "<<<" in tb) and "imma_gr_prep_norm_quant_kernel" not in tb
         ]
         if not domoe_blocks:
             violations.append(
@@ -912,12 +913,17 @@ def audit_m9a1_gr_domoe_r2r4(repack_src: str) -> List[Violation]:
             "gr_xn" in tb
             for _, tb, _, _, _ in iter_if_blocks(kb, lambda c: bool(re.search(r"\bsub_g\s*==\s*0\b", c)))
         )
+        if "post.gr_xn" in kb:
+            gr_xn_guarded = ("xn4 = sub_g == 0 ?" in kb and
+                             all(f"if (sub_g == 0) xn4[{offset}]" in kb for offset in ("tid", "256 + tid")))
         if not gr_xn_guarded:
             violations.append(
                 Violation("R09_M9A1_DOMOE_GUARDS_CF03", kname, "gr_xn write must be guarded by `sub_g == 0`")
             )
         m_grxn = re.search(r"\bgr_xn\b", kb)
-        m_smooth = re.search(r"\bif\s*\(\s*w_smooth\s*\)", kb)
+        if "post.gr_xn" in kb:
+            m_grxn = re.search(r"\bxn4\[256 \+ tid\] =", kb)
+        m_smooth = re.search(r"\bif\s*\(\s*(?:w_smooth|sm_base)\s*\)", kb)
         if not (m_grxn and m_smooth and m_grxn.start() < m_smooth.start()):
             violations.append(
                 Violation(
@@ -1050,9 +1056,9 @@ def audit_m9a2_m9d_mixed_r4_3kb(repack_src: str, seams_src: str) -> List[Violati
     if dec_body is None:
         violations.append(Violation("R11_M9A2_MIXED_R4_4PASS_BOTH_U4U8", "imma_mixed_u4u8_decode", "missing host launcher"))
     else:
-        if not re.search(r"rows\s*<\s*1\s*\|\|\s*rows\s*>\s*4", dec_body):
+        if not re.search(r"rows\s*<\s*1\s*\|\|\s*rows\s*>\s*[48]", dec_body):
             violations.append(
-                Violation("R11_M9A2_MIXED_R4_4PASS_BOTH_U4U8", "imma_mixed_u4u8_decode", "missing `rows < 1 || rows > 4` guard")
+                Violation("R11_M9A2_MIXED_R4_4PASS_BOTH_U4U8", "imma_mixed_u4u8_decode", "missing `rows < 1 || rows > 4|8` guard")
             )
         u3_blocks = iter_if_blocks(dec_body, lambda c: "any_u3" in c)
         if not u3_blocks or not re.search(r"rows\s*<=\s*2", u3_blocks[0][1]):
@@ -1070,7 +1076,7 @@ def audit_m9a2_m9d_mixed_r4_3kb(repack_src: str, seams_src: str) -> List[Violati
     if m_mix_call is None:
         violations.append(Violation("R12_M9D_SEAMS_MIXED_R4_SMOOTH_GUARD", "seams.cpp", "missing imma_mixed_u4u8_decode call"))
     else:
-        win_start = max(0, m_mix_call.start() - 2200)
+        win_start = max(0, m_mix_call.start() - 4000)
         ctx = sm_clean[win_start : m_mix_call.end() + 200]
         if "HERD_MUSA_MIXED_R4" not in ctx:
             violations.append(

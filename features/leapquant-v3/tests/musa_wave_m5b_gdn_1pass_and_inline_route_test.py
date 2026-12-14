@@ -1323,22 +1323,27 @@ def audit_gdn_leap_m5b1(src: str) -> List[Violation]:
 
     if not is_inside_musa_build_guard(clean, kpos):
         vs.append(Violation("R1.1_KERNEL_MUSA_GUARD", "head32_512 kernel is outside `#if defined(__MUSA_BUILD__)`"))
+    if "leap_q4_gdn_raw_fp16_head32_512_musa_body<" in kbody:
+        bfn = extract_function(clean, "leap_q4_gdn_raw_fp16_head32_512_musa_body", require_global=False)
+        if bfn is not None:
+            if not is_inside_musa_build_guard(clean, bfn[2]):
+                vs.append(Violation("R1.1_KERNEL_MUSA_GUARD", "head32_512 body is outside `#if defined(__MUSA_BUILD__)`"))
+            kbody = kbody + "\n" + bfn[1]
 
-    # --- R1.1: 3-parameter template + `if constexpr (WRITE_Q8)` ---
+    # WRITE_Q8 stays the third parameter, even when the kernel supports fixed rows.
     m_tpl = re.search(r"template\s*<([^>]+)>", khdr)
     write_q8_param: Optional[str] = None
     if not m_tpl:
         vs.append(Violation("R1.1_TPL_MISSING", "head32_512 missing `template<...>` header"))
     else:
         tparams = split_top_level(m_tpl.group(1))
-        if len(tparams) != 3:
-            vs.append(
-                Violation(
-                    "R1.1_TPL_NOT_3_PARAMS",
-                    f"head32_512 must have 3 bool template params (USE_SEQS, INLINE_L2_QK, WRITE_Q8=true), got: {tparams}",
-                )
-            )
+        if len(tparams) not in (3, 4):
+            vs.append(Violation("R1.1_TPL_ARITY", f"expected three bool parameters and an optional row count: {tparams}"))
         else:
+            if not all(re.fullmatch(r"bool\s+[A-Za-z_]\w*\s*=\s*false", p.strip()) for p in tparams[:2]):
+                vs.append(Violation("R1.1_TPL_BOOL_DEFAULTS", "USE_SEQS and INLINE_L2_QK must default to false"))
+            if len(tparams) == 4 and not re.fullmatch(r"int\s+[A-Za-z_]\w*\s*=\s*0", tparams[3].strip()):
+                vs.append(Violation("R1.1_TPL_ROWS_DEFAULT", "the optional row count must default to dynamic (0)"))
             m_p3 = re.match(r"bool\s+([A-Za-z_]\w*)\s*=\s*true$", tparams[2].strip())
             if not m_p3:
                 vs.append(
@@ -1595,12 +1600,12 @@ def audit_gdn_leap_m5b1(src: str) -> List[Violation]:
             )
 
     # Inter-iteration tail sync `if (t + 1 < rows) __syncthreads();` MUST be deleted!
-    m_for_t = extract_block_after_regex(kbody, r"\bfor\s*\(\s*int\s+t\s*=\s*0\s*;\s*t\s*<\s*rows\s*;")
+    m_for_t = extract_block_after_regex(kbody, r"\bfor\s*\(\s*int\s+t\s*=\s*0\s*;\s*t\s*<\s*(?:rows|loop_rows)\s*;")
     if m_for_t is None:
         vs.append(Violation("R1.3_MAIN_LOOP_MISSING", "Missing `for (int t = 0; t < rows; ++t)` loop"))
     else:
         loop_txt = m_for_t[0]
-        if re.search(r"if\s*\(\s*t\s*\+\s*1\s*<\s*rows\s*\)\s*(?:\{\s*)?__syncthreads\s*\(\s*\)", loop_txt):
+        if re.search(r"if\s*\(\s*t\s*\+\s*1\s*<\s*(?:rows|loop_rows)\s*\)\s*(?:\{\s*)?__syncthreads\s*\(\s*\)", loop_txt):
             vs.append(
                 Violation(
                     "R1.3_TAIL_SYNC_NOT_REMOVED",
@@ -2818,7 +2823,7 @@ class TestWaveM5B_GDN1PassAndDedupInlineRoute(unittest.TestCase):
                 "M01_drop_write_q8_tparam",
                 "template <bool USE_SEQS = false, bool INLINE_L2_QK = false, bool WRITE_Q8 = true>",
                 "template <bool USE_SEQS = false, bool INLINE_L2_QK = false>",
-                "R1.1_TPL_NOT_3_PARAMS",
+                "R1.1_TPL_ARITY",
             ),
             (
                 "M02_drop_if_constexpr_write_q8",

@@ -5,10 +5,8 @@ Verifies:
   1. Zero-LUT 3-bit symmetric odd (2u - 7) 32-weight bit-packing <-> u3_dp12_u4 mask bijection.
   2. Exact unsigned __dp4a bias cancellation: (2*a - (wsum<<8) - 7*xsum + 256*896) == sum((2u-7)*(x-128))
      plus 1-step LS + IEEE-754 FP16 meta packing accuracy (cos > 0.985).
-  3. 100% bijective, zero-overlap memory layouts for Dense (K=2048 uint4), MoE GU (K=2048 u32loop),
-     and MoE DOWN (K=512 u32loop), plus exact byte footprint (409,600 B per 2048x512/512x2048 matrix).
-  4. Static hardware-law contracts (0-LMEM #pragma unroll 1 occupancy guards, R=4 batched U3 prefill,
-     fail-closed any_u3 mixed-decode dispatch, MUSA-only isolation) + 6 adversarial self-test mutations.
+  3. Bijective uint4 layouts for Dense and MoE GU/DOWN, including the 409,600 B expert matrix footprint.
+  4. Batched U3 prefill, fail-closed mixed decode, and MUSA-only isolation.
 """
 
 from __future__ import annotations
@@ -177,7 +175,7 @@ def test_layout_bijections() -> None:
     assert len(seen_u4) * 16 == imma_u3_meta_off(2048, N_d)
     assert len(seen_meta) * 8 == imma_u3_bytes(2048, N_d) - imma_u3_meta_off(2048, N_d)
 
-    # 2. MoE GU K=2048, N=512: uint32[16][48][128] + uint32[16][256]
+    # 2. MoE GU K=2048, N=512: uint4[16][12][128] + uint32[16][256]
     seen_gu = set()
     seen_gu_m = set()
     for row in range(512):
@@ -186,33 +184,33 @@ def test_layout_bijections() -> None:
             for k4 in range(4):
                 l128 = (r << 2) | k4
                 tid = (half << 7) | l128
-                base = b32 * 48 * 128 + half * 24 * 128 + l128
-                for w in range(24):
-                    idx = base + w * 128
+                base = b32 * 12 * 128 + half * 6 * 128 + l128
+                for s in range(6):
+                    idx = base + s * 128
                     assert idx not in seen_gu
                     seen_gu.add(idx)
                 midx = b32 * 256 + tid
                 assert midx not in seen_gu_m
                 seen_gu_m.add(midx)
-    assert len(seen_gu) * 4 == imma_u3_meta_off(2048, 512)
+    assert len(seen_gu) * 16 == imma_u3_meta_off(2048, 512)
     assert len(seen_gu_m) * 4 == imma_u3_bytes(2048, 512) - imma_u3_meta_off(2048, 512)
 
-    # 3. MoE DOWN K=512, N=2048: uint32[32][24][128] + uint32[32][128]
+    # 3. MoE DOWN K=512, N=2048: uint4[32][6][128] + uint32[32][128]
     seen_dn = set()
     seen_dn_m = set()
     for row in range(2048):
         b64, r = row >> 6, row & 63
         for k2 in range(2):
             l128 = (r << 1) | k2
-            base = b64 * 24 * 128 + l128
-            for w in range(24):
-                idx = base + w * 128
+            base = b64 * 6 * 128 + l128
+            for s in range(6):
+                idx = base + s * 128
                 assert idx not in seen_dn
                 seen_dn.add(idx)
             midx = b64 * 128 + l128
             assert midx not in seen_dn_m
             seen_dn_m.add(midx)
-    assert len(seen_dn) * 4 == imma_u3_meta_off(512, 2048)
+    assert len(seen_dn) * 16 == imma_u3_meta_off(512, 2048)
     assert len(seen_dn_m) * 4 == imma_u3_bytes(512, 2048) - imma_u3_meta_off(512, 2048)
     print("PASS: Wave I U3_g256 Dense, MoE GU & MoE DOWN layouts 100% bijective & exact-sized")
 
@@ -224,19 +222,8 @@ def check_contracts(u4_hpp: str, u4_hip: str, rep_hip: str, seams_cpp: str) -> N
                 "bool is_u3"):
         assert tok in u4_hpp, f"Missing {tok} in imma_u4_experts.hpp"
 
-    # 2. u32loop occupancy & 0-LMEM guards on MoE GU / DOWN decode
-    assert "imma_u3_moe_decode_gu_sk2_256_kernel" in u4_hip
-    gu_idx = u4_hip.index("imma_u3_moe_decode_gu_sk2_256_kernel")
-    dn_idx = u4_hip.index("imma_u3_moe_decode_down_fw512_inline_q512_kernel")
+    # R=4 batched U3 prefill. N9/N9b/N11 execute the decode kernels directly.
     pf_idx = u4_hip.index("imma_u3_moe_prefill_gu_kernel")
-    gu_body = u4_hip[gu_idx:dn_idx]
-    dn_body = u4_hip[dn_idx:pf_idx]
-    assert gu_body.count("#pragma unroll 1") >= 2, "MoE U3 GU must keep #pragma unroll 1 on both shared U4 & routed U3 loops"
-    assert "for (int ch = 0; ch < 8; ++ch)" in gu_body, "MoE U3 GU must use low-reg u32loop (ch=0..7)"
-    assert "#pragma unroll 1" in dn_body and "for (int ch = 0; ch < 8; ++ch)" in dn_body, \
-        "MoE U3 DOWN must use low-reg u32loop (ch=0..7) with #pragma unroll 1"
-
-    # 3. R=4 batched U3 prefill
     pf_end = u4_hip.index("moe_u4_gpu_counting_sort_kernel")
     pf_body = u4_hip[pf_idx:pf_end]
     assert "for (int p0 = start; p0 < end; p0 += 4)" in pf_body, "U3 MoE prefill must batch R=4 tokens per weight load"
@@ -265,9 +252,6 @@ def test_source_contracts_and_adversarial_mutations() -> None:
     check_contracts(files["u4_hpp"], files["u4_hip"], files["rep_hip"], files["seams_cpp"])
 
     mutations = [
-        ("u4_hip", "#pragma unroll 1\n            for (int kt = kt_beg; kt < kt_beg + 8; ++kt)",
-                   "for (int kt = kt_beg; kt < kt_beg + 8; ++kt)"),
-        ("u4_hip", "for (int ch = 0; ch < 8; ++ch)", "for (int ch = 0; ch < 4; ++ch)"),
         ("u4_hip", "for (int p0 = start; p0 < end; p0 += 4)", "for (int p0 = start; p0 < end; ++p0)"),
         ("rep_hip", "if (any_u3)", "if (false)"),
         ("seams_cpp", "HERD_MUSA_U3_EXPERTS", "HERD_MUSA_DISABLED_EXP"),

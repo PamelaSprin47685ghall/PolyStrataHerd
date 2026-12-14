@@ -117,8 +117,9 @@ void store_kv_rows_device(const float* k, const float* v, const RowCaches* kc, c
 
 #if defined(__MUSA_BUILD__)
 // Wave G6: 1-launch 21-CTA x 256T 5-in-1 QSA prep on MUSA mp_21:
-// fuses Q head_norm_rope+rotate_h128 (blks 0..15), K head_norm_rope+SAW4 encode (blks 16..17),
-// V SAW4 encode (blks 18..19), and optional QSA idx_store_pool (blk 20).
+// fuses Q head_norm_rope+rotate_h128 (blks 0..N_HEAD-1), K head_norm_rope+SAW4 encode (blks N_HEAD..N_HEAD+N_KV-1),
+// V SAW4 encode (blks N_HEAD+N_KV..N_HEAD+2*N_KV-1), and optional QSA idx_store_pool (blk N_HEAD+2*N_KV).
+// Supports (n_head, n_kv) in {(16, 2), (8, 1)}; unsupported shapes fail-closed.
 struct Q4IdxRowPtrs {
     static constexpr int kMax = RowCaches::kMax;
     float* raw_ring[kMax] = {};
@@ -134,7 +135,8 @@ void q4_prep_5in1_musa(const float* qg, const float* kraw, const float* vraw,
                        float* idx_raw_ring, float* idx_pool, int idx_block,
                        int n_rot, float theta_scale, int64_t pos, int64_t turn0,
                        float eps, const long long* at, void* stream,
-                       uint16_t* hot_k = nullptr, uint16_t* hot_v = nullptr);
+                       uint16_t* hot_k = nullptr, uint16_t* hot_v = nullptr,
+                       int n_head = 16, int n_kv = 2);
 
 void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* vraw,
                               const float* q_norm, const float* k_norm,
@@ -145,7 +147,8 @@ void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* v
                               float* idx_raw_ring, float* idx_pool, int idx_block,
                               int n_rot, float theta_scale, int64_t pos, int64_t turn0,
                               int rows, float eps, const long long* at, void* stream,
-                              uint16_t* hot_k = nullptr, uint16_t* hot_v = nullptr);
+                              uint16_t* hot_k = nullptr, uint16_t* hot_v = nullptr,
+                              int n_head = 16, int n_kv = 2);
 
 void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const float* vraw,
                                    const float* q_norm, const float* k_norm,
@@ -154,7 +157,8 @@ void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const flo
                                    const float* idx_kraw, const float* idx_k_norm,
                                    const Q4IdxRowPtrs& idx_rows, int idx_block,
                                    int n_rot, float theta_scale, float eps,
-                                   int rows, const long long* at, void* stream);
+                                   int rows, const long long* at, void* stream,
+                                   int n_head = 16, int n_kv = 2);
 
 void q4_prep_5in1_rows_host_musa(const float* qg, const float* kraw, const float* vraw,
                                  const float* q_norm, const float* k_norm,
@@ -163,7 +167,8 @@ void q4_prep_5in1_rows_host_musa(const float* qg, const float* kraw, const float
                                  const float* idx_kraw, const float* idx_k_norm,
                                  const Q4IdxRowPtrs& idx_rows, int idx_block,
                                  int n_rot, float theta_scale, float eps,
-                                 int rows, const long long* at, void* stream);
+                                 int rows, const long long* at, void* stream,
+                                 int n_head = 16, int n_kv = 2);
 
 // Wave K (Black Magic 2): 128-slot H128-FP16 hot-tail maintenance & dual-speed hybrid attention.
 // - saw4_flush_hot_range_musa: batch-quantizes [first, first+rows) from hot_k/hot_v into SAW4 planes

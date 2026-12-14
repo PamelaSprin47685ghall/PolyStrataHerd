@@ -1159,8 +1159,8 @@ def check_source_contracts(files: dict[str, str]) -> None:
     lm_s1_c = strip_comments(lm_s1_body)
     assert_zero_local_arrays(lm_s1_body, lm_s1_name)
     # Must guard OOB tail rows (row < logical_n_out) AND compute expf / sum for prob!
-    assert re.search(r"row\s*<\s*logical_n_out|g\s*<\s*logical_n_out|idx\s*<\s*n_vocab", lm_s1_c), (
-        f"R7 VIOLATION: {lm_s1_name} missing `row < logical_n_out` tail OOB guard!"
+    assert re.search(r"row\s*<\s*(?:logical_n_out|e_n_out)|g\s*<\s*(?:logical_n_out|e_n_out)|idx\s*<\s*n_vocab", lm_s1_c), (
+        f"R7 VIOLATION: {lm_s1_name} missing `row < logical_n_out|e_n_out` tail OOB guard!"
     )
     assert re.search(r"__expf\s*\(|expf\s*\(", lm_s1_c), (
         f"R7 VIOLATION: {lm_s1_name} must accumulate local softmax exp sum for Likeliest::prob!"
@@ -1525,7 +1525,7 @@ def test_adversarial_mutation_self_checks(real_files: dict[str, str]) -> None:
         (
             "M7_drop_lmhead_tail_oob_guard",
             "imma_u4_experts.hip",
-            lambda s: re.sub(r"row\s*<\s*logical_n_out|g\s*<\s*logical_n_out|idx\s*<\s*n_vocab", "true", s),
+            lambda s: re.sub(r"row\s*<\s*(?:logical_n_out|e_n_out)|g\s*<\s*(?:logical_n_out|e_n_out)|idx\s*<\s*n_vocab", "true", s),
         ),
         (
             "M8_apply_smooth_before_gr_xn_store_polluting_out_mixed",

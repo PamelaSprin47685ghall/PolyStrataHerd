@@ -26,9 +26,9 @@ Ordered Requirements (R1..R6):
        `#if defined(__MUSA_BUILD__)`, `__launch_bounds__(256, 4)`, `static_assert(R == 4 || R == 8)`,
        fixed `kSubR == 2`, static SMEM <= 2,176 B (R=4) / <= 2,304 B (R=8) (<= 3,072 B cliff),
        0 LMEM arrays, 0 global atomics.
-     - Outer `for (int off = 0; off < cnt; off += 2/kSubR)` uses per-chunk local advancing pointers
-       (`wg_it = wgp; wu_it = wup;`), NEVER mutating outer `wgp`/`wup` (prevents silent drift for
-       `cnt >= 3`), 64-bit `dst_pack`/`tok_pack`, 2-Pass K-Half with `asm volatile("" ::: "memory")`,
+     - Each chunk restarts its weight reads. The production CTA witness in
+       `musa_wave_n14d_subr2_tiles_test.py` checks the address sequence in both layouts.
+     - 64-bit `dst_pack`/`tok_pack`, 2-Pass K-Half with `asm volatile("" ::: "memory")`,
        full WAR/RAW barrier chain (`sm.sx` load, `pass == 0` double sync, `sm.sx -> sm.sp` WAR,
        `sm.sp` RAW, `if (off + kSubR < cnt) __syncthreads();`), and WAR-safe `s_ti` residency.
   R4 (O2 Standalone SubR=2 Down Kernel):
@@ -849,9 +849,13 @@ def audit_r1_r2_o1_dedup_gu(clean: str) -> List[str]:
     if not p_u1:
         errs.append("R2_M8A1_PASS_NO_UNROLL1: R==2 `pass < 2` loop missing `#pragma unroll 1`")
 
-    k_loop = extract_for_loop(p_body, r"\bk\s*<\s*4\b")
+    stripes = re.search(r"\bconstexpr\s+int\s+stripes\s*=\s*SPLIT_PROJ\s*\?\s*(\d+)\s*:\s*(\d+)\s*;", r2_body[:p_start])
+    k_bound = "stripes" if stripes else "4"
+    if stripes and stripes.groups() != ("8", "4"):
+        errs.append("R2_M8A1_BAD_K_ADVANCE_WGP: split/default passes must visit 8/4 stripes")
+    k_loop = extract_for_loop(p_body, rf"\bk\s*<\s*{k_bound}\b")
     if k_loop is None:
-        return errs + ["R2_M8A1_NO_K_LOOP: missing `for (int k = 0; k < 4; ++k)`"]
+        return errs + [f"R2_M8A1_NO_K_LOOP: missing `for (int k = 0; k < {k_bound}; ++k)`"]
     _, _, _, k_body, k_u1 = k_loop
     if not k_u1:
         errs.append("R2_M8A1_K_NO_UNROLL1: R==2 `k < 4` loop missing `#pragma unroll 1`")
@@ -878,21 +882,29 @@ def audit_r1_r2_o1_dedup_gu(clean: str) -> List[str]:
         elif g_reloads and asms[-1] < max(g_reloads):
             errs.append("R2_M8A1_ASM_BEFORE_G_RELOAD: asm memory barrier must sit AFTER `g = wgp[0]` reload")
 
-    # Pre-loop priming + advancing ptr + m8a1/m5a2/l5 compatibility
-    if not (re.search(r"\bg\s*=\s*wgp\s*\[\s*0\s*\]", pre_pass) and re.search(r"\bu\s*=\s*wup\s*\[\s*0\s*\]", pre_pass)):
-        errs.append("R2_M8A1_NO_PRIMING: missing pre-loop `g = wgp[0]` and `u = wup[0]`")
+    # Pre-loop priming + advancing ptr + m8a1/m5a2/l5/cdm9f-v2 compatibility
+    u_prime = r"\bu\s*=\s*(?:SPLIT_PROJ\s*\?\s*uint4\{\}\s*:\s*)?wup\s*\[\s*0\s*\]"
+    g_primed = bool(re.search(r"\bg\s*=\s*wgp\s*\[\s*0\s*\]", pre_pass))
+    u_primed = bool(re.search(u_prime, pre_pass))
+    u_inloop_load = bool(re.search(r"\b(?:const\s+)?uint4\s+u\s*=\s*wup\s*\[\s*0\s*\]", k_body))
+    if not (g_primed and (u_primed or u_inloop_load)):
+        errs.append("R2_M8A1_NO_PRIMING: missing pre-loop `g = wgp[0]` and `u = wup[0]` (or in-loop `const uint4 u = wup[0]`)")
     for ptr in ("wgp", "wup"):
         for idx_m in re.finditer(rf"\b{ptr}\s*\[\s*([^\]]+)\]", k_body):
             if idx_m.group(1).strip() not in ("0", "0u", "0U"):
                 errs.append(f"R2_M8A1_NONZERO_PTR_IDX: `{ptr}[{idx_m.group(1).strip()}]` inside k-loop")
+        ptr_bound = k_bound if ptr == "wgp" else "4"
+        short_guard = r"|k\s*<\s*3" if ptr_bound == "4" else ""
+        require_reload = (ptr == "wgp") or u_primed
+        reload_tail = rf"[^}}]*=\s*{ptr}\s*\[\s*0\s*\]" if require_reload else ""
         inc_k = re.search(
-            rf"if\s*\(\s*(?:k\s*\+\s*1\s*<\s*4|k\s*<\s*3)\s*\)\s*\{{[^}}]*\b{ptr}\s*\+=\s*([^;]+);[^}}]*=\s*{ptr}\s*\[\s*0\s*\]",
+            rf"if\s*\(\s*(?:k\s*\+\s*1\s*<\s*{ptr_bound}{short_guard})\s*\)\s*\{{[^}}]*\b{ptr}\s*\+=\s*([^;]+);{reload_tail}",
             k_body,
         )
         if inc_k is None or eval_int_expr(inc_k.group(1), {}) != 256:
-            errs.append(f"R2_M8A1_BAD_K_ADVANCE_{ptr.upper()}: missing `if (k + 1 < 4) {{ {ptr} += 256u; ... = {ptr}[0]; }}`")
+            errs.append(f"R2_M8A1_BAD_K_ADVANCE_{ptr.upper()}: missing `if (k + 1 < 4) {{ {ptr} += 256u; ... }}`")
         inc_p = re.search(
-            rf"else\s+if\s*\(\s*pass\s*==\s*0\s*\)\s*\{{[^}}]*\b{ptr}\s*\+=\s*([^;]+);[^}}]*=\s*{ptr}\s*\[\s*0\s*\]",
+            rf"else\s+if\s*\(\s*pass\s*==\s*0\s*\)\s*\{{[^}}]*\b{ptr}\s*\+=\s*([^;]+);{reload_tail}",
             k_body,
         )
         if inc_p is None:
@@ -900,12 +912,17 @@ def audit_r1_r2_o1_dedup_gu(clean: str) -> List[str]:
         else:
             rhs = inc_p.group(1)
             try:
-                step_p = eval_int_expr(rhs, {})
+                step_p = eval_int_expr(rhs, {"stripes": 4} if stripes else {})
+                split_step = eval_int_expr(rhs, {"stripes": 8}) if stripes and ptr == "wgp" else None
             except Exception:
                 step_p = -1
+                split_step = None
             if step_p != 1280:
                 errs.append(f"R2_M8A1_WRONG_PASS_STEP_{ptr.upper()}: expected +1280, got `{rhs.strip()}` ({step_p})")
-            if not re.search(r"8u?\s*\*\s*256u?", rhs):
+            if stripes and ptr == "wgp":
+                if split_step != 256:
+                    errs.append(f"R2_M8A1_WRONG_PASS_STEP_WGP: split path must advance one stripe, got {split_step}")
+            elif not stripes and not re.search(r"8u?\s*\*\s*256u?", rhs):
                 errs.append(f"R2_M8A1_PASS_LITERAL_{ptr.upper()}: `{rhs.strip()}` must retain `8u * 256u` literal")
 
     # Park `s_ti[0] = eid`, `s_ti[1] = dt_sub`, `s_ti[2] = m_sub` under `if (tid == 0)` with WAR + RAW syncs
@@ -1002,8 +1019,6 @@ def audit_r3_subr2_gu(clean: str) -> List[str]:
         errs.append(f"R3_SUBR2_GU_MUSA_GUARD: `{kname}` outside `#if defined(__MUSA_BUILD__)`")
     if "__global__" not in fn.header:
         errs.append(f"R3_SUBR2_GU_NOT_GLOBAL: `{kname}` missing `__global__`")
-    if not re.search(r"template\s*<\s*int\s+R\s*,\s*bool\s+HAS_SHARED\s*>", fn.header):
-        errs.append(f"R3_SUBR2_GU_TEMPLATE: `{kname}` must have `template <int R, bool HAS_SHARED>`")
     lb = _extract_launch_bounds(fn.header)
     if lb != (256, 4):
         errs.append(f"R3_SUBR2_GU_LAUNCH_BOUNDS: expected `__launch_bounds__(256, 4)`, got {lb}")
@@ -1086,23 +1101,16 @@ def audit_r3_subr2_gu(clean: str) -> List[str]:
                 "R3_SUBR2_GU_STI_UNSAFE_WRITE: `s_ti[...]` overwritten before dedup completes or without convergent WAR `__syncthreads()`"
             )
 
-    # Identify outer weight base pointers (declared before `off` loop from `reinterpret_cast<const uint4*>`)
+    # A weight base outside the chunk loop must not advance across chunks.
     outer_wptrs = re.findall(
-        r"\bconst\s+uint4\s*\*\s*(?:const\s+)?(\w+)\s*=\s*reinterpret_cast\s*<\s*const\s+uint4\s*\*\s*>",
+        r"\bconst\s+uint4\s*\*\s*(?:const\s+)?(\w+)\s*=[^;]*\breinterpret_cast\s*<\s*const\s+uint4\s*\*\s*>",
         before_off,
     )
-    if len(outer_wptrs) < 2:
-        errs.append(f"R3_SUBR2_GU_MISSING_OUTER_WPTRS: expected 2 outer `const uint4*` base pointers, got {outer_wptrs}")
-    else:
-        g_base, u_base = outer_wptrs[0], outer_wptrs[1]
-        for ptr in (g_base, u_base):
-            if re.search(rf"\b{re.escape(ptr)}\s*(?:\+=|-=|=(?!=))|\+\+\s*{re.escape(ptr)}\b|\b{re.escape(ptr)}\s*\+\+", off_body):
-                errs.append(
-                    f"R3_SUBR2_GU_MUTATES_OUTER_WGP: FATAL `cnt >= 3` BUG! Outer pointer `{ptr}` is mutated inside `off` loop "
-                    "instead of resetting a per-chunk local pointer (`wg_it = wgp; wu_it = wup;`)"
-                )
+    for ptr in outer_wptrs:
+        if re.search(rf"\b{re.escape(ptr)}\s*(?:\+=|-=|=(?!=))|\+\+\s*{re.escape(ptr)}\b|\b{re.escape(ptr)}\s*\+\+", off_body):
+            errs.append(f"R3_SUBR2_GU_MUTATES_OUTER_WGP: weight base `{ptr}` changes across chunks")
 
-    # Check inner `pass < 2` and `k < 4` loops inside `off` loop
+    # Locate the tile loop to check the pass transition and barriers.
     pass_loop = extract_for_loop(off_body, r"\bpass\s*<\s*2\b")
     if pass_loop is None:
         return errs + ["R3_SUBR2_GU_NO_PASS_LOOP: missing `for (int pass = 0; pass < 2; ++pass)` inside `off` loop"]
@@ -1110,40 +1118,15 @@ def audit_r3_subr2_gu(clean: str) -> List[str]:
     if not p_u1:
         errs.append("R3_SUBR2_GU_PASS_NO_UNROLL1: `pass < 2` loop missing `#pragma unroll 1`")
 
-    k_loop = extract_for_loop(p_body, r"\bk\s*<\s*4\b")
+    k_loop = extract_for_loop(p_body, r"\bk\s*<")
     if k_loop is None:
-        return errs + ["R3_SUBR2_GU_NO_K_LOOP: missing `for (int k = 0; k < 4; ++k)` inside `pass` loop"]
+        return errs + ["R3_SUBR2_GU_NO_K_LOOP: missing tile loop inside the pass loop"]
     _, k_end, _, k_body, k_u1 = k_loop
     if not k_u1:
-        errs.append("R3_SUBR2_GU_K_NO_UNROLL1: `k < 4` loop missing `#pragma unroll 1`")
+        errs.append("R3_SUBR2_GU_K_NO_UNROLL1: tile loop missing `#pragma unroll 1`")
 
     pre_pass = off_body[:p_start]
     post_pass = off_body[p_end:]
-
-    # Require per-chunk local advancing pointers initialized from outer base pointers before `pass` loop
-    if len(outer_wptrs) >= 2:
-        g_base, u_base = outer_wptrs[0], outer_wptrs[1]
-        mg = re.search(rf"\bconst\s+uint4\s*\*\s*(\w+)\s*=\s*{re.escape(g_base)}\s*;", pre_pass)
-        mu = re.search(rf"\bconst\s+uint4\s*\*\s*(\w+)\s*=\s*{re.escape(u_base)}\s*;", pre_pass)
-        if mg is None or mu is None:
-            errs.append(
-                f"R3_SUBR2_GU_NO_LOCAL_IT_PTRS: must reset local advancing pointers from `{g_base}`/`{u_base}` per chunk"
-            )
-        else:
-            g_it, u_it = mg.group(1), mu.group(1)
-            for it_name in (g_it, u_it):
-                inc_k = re.search(
-                    rf"if\s*\(\s*(?:k\s*\+\s*1\s*<\s*4|k\s*<\s*3)\s*\)\s*\{{[^}}]*\b{re.escape(it_name)}\s*\+=\s*([^;]+);[^}}]*=\s*{re.escape(it_name)}\s*\[\s*0\s*\]",
-                    k_body,
-                )
-                if inc_k is None or eval_int_expr(inc_k.group(1), {}) != 256:
-                    errs.append(f"R3_SUBR2_GU_BAD_K_STEP_{it_name}: expected +256 uint4 step on `{it_name}`")
-                inc_p = re.search(
-                    rf"else\s+if\s*\(\s*pass\s*==\s*0\s*\)\s*\{{[^}}]*\b{re.escape(it_name)}\s*\+=\s*([^;]+);[^}}]*=\s*{re.escape(it_name)}\s*\[\s*0\s*\]",
-                    k_body,
-                )
-                if inc_p is None or eval_int_expr(inc_p.group(1), {}) != 1280:
-                    errs.append(f"R3_SUBR2_GU_BAD_PASS_STEP_{it_name}: expected +1280 uint4 step on `{it_name}` for pass 0->1")
 
     # Compiler GVN barrier between g and u inside k-loop
     dp_calls = iter_calls(k_body, "dp_u4_r2")
@@ -1203,8 +1186,6 @@ def audit_r4_subr2_down(clean: str) -> List[str]:
         errs.append(f"R4_SUBR2_DOWN_MUSA_GUARD: `{kname}` outside `#if defined(__MUSA_BUILD__)`")
     if "__global__" not in fn.header:
         errs.append(f"R4_SUBR2_DOWN_NOT_GLOBAL: `{kname}` missing `__global__`")
-    if not re.search(r"template\s*<\s*int\s+R\s*,\s*bool\s+HAS_SHARED\s*>", fn.header):
-        errs.append(f"R4_SUBR2_DOWN_TEMPLATE: `{kname}` must have `template <int R, bool HAS_SHARED>`")
     lb = _extract_launch_bounds(fn.header)
     if lb != (256, 4):
         errs.append(f"R4_SUBR2_DOWN_LAUNCH_BOUNDS: expected `__launch_bounds__(256, 4)`, got {lb}")

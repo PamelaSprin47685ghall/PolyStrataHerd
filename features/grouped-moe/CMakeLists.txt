@@ -8,6 +8,7 @@ herd_declare_feature(grouped-moe
     CUDA_SOURCES src/grouped.cu src/decode.cu src/inkling_prefill.cu src/inkling_prefill_i8.cu
     PRIVATE_INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
         ${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda
+        ${CMAKE_SOURCE_DIR}/features/batch-copy-draft/src
     LINK_PRIVATE strata_kernels $<$<BOOL:${STRATA_ENABLE_HIP}>:strata_hip_runtime>
     HOOK_UPSTREAM_TUS src/poly/../kernels/cuda/native_mmvq.cu src/poly/../kernels/cuda/i8_mma.cu
         src/poly/engine.cpp src/poly/qwen35.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/kernels.cu)

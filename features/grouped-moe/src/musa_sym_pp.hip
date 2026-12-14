@@ -49,6 +49,13 @@ struct SymPpRuntime {
     uint32_t* pp_flag1 = nullptr;   // [kSymPpSlots] on GPU1 (4B DMA target)
     uint32_t* pp_seq_rx1 = nullptr; // [kSymPpSlots] on GPU1 (monotonic expected seq)
 
+    // Wave CDM-11: 2-Slot Double-Buffered Reverse Draft hn_ Mailboxes on GPU0 (written by GPU1 dma_st[1])
+    uint8_t* pp_hn_inbox0[kSymPpSlots] = {nullptr, nullptr};
+    size_t pp_hn_inbox_bytes = 0;
+    uint32_t* pp_hn_seq_tx1 = nullptr; // [kSymPpSlots] on GPU1 (monotonic self-incrementing)
+    uint32_t* pp_hn_flag0 = nullptr;   // [kSymPpSlots] on GPU0 (4B DMA target)
+    uint32_t* pp_hn_seq_rx0 = nullptr; // [kSymPpSlots] on GPU0 (monotonic expected seq)
+
     // Double-buffered pinned host staging for zero-stall async H2D (8 slots for h_at)
     float* h_r0[kSymPpSlots] = {nullptr, nullptr};
     size_t h_r0_floats = 0;
@@ -102,6 +109,12 @@ struct SymPpRuntime {
     void* dr_picks_d = nullptr;            // GPU1: [8] dedicated Likeliest device picks for batched draft
     void* dr_picks_h = nullptr;            // Pinned host: [8] dedicated Likeliest picks for batched draft
     int dr_picks_cap = 0;
+    // Wave N4-A (X-Ray Mine B): 2-slot ping-pong device/pinned 4-pointer table for DRBT zero-copy2 hn_off!
+    const float** d_drbt_hptrs[2] = {nullptr, nullptr};
+    const float** h_drbt_hptrs[2] = {nullptr, nullptr};
+    cudaEvent_t ev_drbt_hptrs[2] = {nullptr, nullptr};
+    bool ev_drbt_hptrs_armed[2] = {false, false};
+    bool drbt_hptrs_unusable[2] = {false, false};
 };
 
 SymPpRuntime& sym_rt() noexcept {
@@ -826,6 +839,7 @@ void sym_cleanup_all() noexcept {
             if (d == 0 && rt.h_r0[s]) { cudaFreeHost(rt.h_r0[s]); rt.h_r0[s] = nullptr; }
             rt.ev_ready[d][s] = nullptr;
             rt.ev_dma_done[d][s] = nullptr;
+            rt.dma_armed[d][s] = false;
         }
         for (int s = 0; s < kSymPpHostAtSlots; ++s) {
             if (rt.h_at[d][s]) { cudaFreeHost(rt.h_at[d][s]); rt.h_at[d][s] = nullptr; }
@@ -834,6 +848,12 @@ void sym_cleanup_all() noexcept {
         }
         if (d == 0) {
             if (rt.pp_seq_tx0) { cudaFree(rt.pp_seq_tx0); rt.pp_seq_tx0 = nullptr; }
+            for (int s = 0; s < kSymPpSlots; ++s) {
+                if (rt.pp_hn_inbox0[s]) { cudaFree(rt.pp_hn_inbox0[s]); rt.pp_hn_inbox0[s] = nullptr; }
+            }
+            rt.pp_hn_inbox_bytes = 0;
+            if (rt.pp_hn_flag0) { cudaFree(rt.pp_hn_flag0); rt.pp_hn_flag0 = nullptr; }
+            if (rt.pp_hn_seq_rx0) { cudaFree(rt.pp_hn_seq_rx0); rt.pp_hn_seq_rx0 = nullptr; }
             if (rt.lm_w0_buf) { cudaFree(rt.lm_w0_buf); rt.lm_w0_buf = nullptr; }
             if (rt.lm_cx_u32_0) { cudaFree(rt.lm_cx_u32_0); rt.lm_cx_u32_0 = nullptr; }
             if (rt.lm_cx_scales_0) { cudaFree(rt.lm_cx_scales_0); rt.lm_cx_scales_0 = nullptr; }
@@ -850,6 +870,7 @@ void sym_cleanup_all() noexcept {
             }
             if (rt.pp_flag1) { cudaFree(rt.pp_flag1); rt.pp_flag1 = nullptr; }
             if (rt.pp_seq_rx1) { cudaFree(rt.pp_seq_rx1); rt.pp_seq_rx1 = nullptr; }
+            if (rt.pp_hn_seq_tx1) { cudaFree(rt.pp_hn_seq_tx1); rt.pp_hn_seq_tx1 = nullptr; }
             if (rt.lm_flag1) { cudaFree(rt.lm_flag1); rt.lm_flag1 = nullptr; }
             if (rt.lm_seq_rx1) { cudaFree(rt.lm_seq_rx1); rt.lm_seq_rx1 = nullptr; }
             if (rt.lm_seq_tx1) { cudaFree(rt.lm_seq_tx1); rt.lm_seq_tx1 = nullptr; }
@@ -857,6 +878,13 @@ void sym_cleanup_all() noexcept {
             if (rt.dr_picks_d) { cudaFree(rt.dr_picks_d); rt.dr_picks_d = nullptr; }
             if (rt.dr_picks_h) { cudaFreeHost(rt.dr_picks_h); rt.dr_picks_h = nullptr; }
             rt.dr_picks_cap = 0;
+            for (int s = 0; s < 2; ++s) {
+                if (rt.d_drbt_hptrs[s]) { cudaFree(rt.d_drbt_hptrs[s]); rt.d_drbt_hptrs[s] = nullptr; }
+                if (rt.h_drbt_hptrs[s]) { cudaFreeHost(rt.h_drbt_hptrs[s]); rt.h_drbt_hptrs[s] = nullptr; }
+                rt.ev_drbt_hptrs[s] = nullptr;
+                rt.ev_drbt_hptrs_armed[s] = false;
+                rt.drbt_hptrs_unusable[s] = false;
+            }
         }
         rt.lm_ready = false;
         rt.lm_w1_key = nullptr;
@@ -986,6 +1014,18 @@ bool sym_split_lmhead_enabled_by_env() noexcept {
     return on;
 }
 
+bool sym_pp_gpu0_draft_enabled_by_env() noexcept {
+    static const bool enabled = [] {
+        const char* v = std::getenv("HERD_MUSA_B2_GPU0_DRAFT");
+        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "FATAL: invalid HERD_MUSA_B2_GPU0_DRAFT='%s' (expected unset, 0, or 1)\n", v);
+        std::abort();
+    }();
+    return enabled;
+}
+
 int sym_tiktok_burst() noexcept {
     const char* v = std::getenv("HERD_MUSA_SYM_TIKTOK_BURST");
     if (!v || !*v) return 64;
@@ -1049,6 +1089,7 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
     }
 
     rt.pp_inbox_bytes = size_t(kSymPpMaxRows) * 4u * 2048u * sizeof(float); // 1 MiB/slot
+    rt.pp_hn_inbox_bytes = size_t(8) * 4u * 2048u * sizeof(float); // 256 KiB/slot (up to 8 rows)
     for (int d = 0; d < 2; ++d) {
         cudaSetDevice(d);
         if (cudaStreamCreateWithFlags(&rt.dma_st[d], cudaStreamNonBlocking) != cudaSuccess) {
@@ -1070,6 +1111,17 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
                 (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
             }
             cudaMemset(rt.pp_seq_tx0, 0, kSymPpSlots * sizeof(uint32_t));
+            for (int s = 0; s < kSymPpSlots; ++s) {
+                if (cudaMalloc(&rt.pp_hn_inbox0[s], rt.pp_hn_inbox_bytes) != cudaSuccess) {
+                    (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
+                }
+            }
+            if (cudaMalloc(&rt.pp_hn_flag0, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc(&rt.pp_hn_seq_rx0, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess) {
+                (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
+            }
+            cudaMemset(rt.pp_hn_flag0, 0, kSymPpSlots * sizeof(uint32_t));
+            cudaMemset(rt.pp_hn_seq_rx0, 0, kSymPpSlots * sizeof(uint32_t));
         } else {
             for (int s = 0; s < kSymPpSlots; ++s) {
                 if (cudaMalloc(&rt.pp_inbox1[s], rt.pp_inbox_bytes) != cudaSuccess) {
@@ -1077,11 +1129,13 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
                 }
             }
             if (cudaMalloc(&rt.pp_flag1, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess ||
-                cudaMalloc(&rt.pp_seq_rx1, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess) {
+                cudaMalloc(&rt.pp_seq_rx1, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc(&rt.pp_hn_seq_tx1, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess) {
                 (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
             }
             cudaMemset(rt.pp_flag1, 0, kSymPpSlots * sizeof(uint32_t));
             cudaMemset(rt.pp_seq_rx1, 0, kSymPpSlots * sizeof(uint32_t));
+            cudaMemset(rt.pp_hn_seq_tx1, 0, kSymPpSlots * sizeof(uint32_t));
             // Wave M4-E1: Pre-allocate dedicated 8-slot GPU1 draft picks outside stream capture!
             if (!rt.dr_picks_d || !rt.dr_picks_h) {
                 constexpr int kDrCap = 8;
@@ -1294,6 +1348,97 @@ bool sym_pp_recv_r_async(int slot, float* r1, size_t bytes, void* st1) noexcept 
         if (err != cudaSuccess) (void)cudaGetLastError();
     }
     if (prev != 1) cudaSetDevice(prev);
+    return err == cudaSuccess;
+}
+
+bool sym_pp_protect_hn1(int prev_slot, void* st1) noexcept {
+    auto& rt = sym_rt();
+    if (!rt.ready.load(std::memory_order_acquire) || !st1) return false;
+    prev_slot &= 1;
+    if (!rt.dma_armed[1][prev_slot]) return true;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (prev != 1) cudaSetDevice(1);
+    const auto err = cudaStreamWaitEvent(static_cast<cudaStream_t>(st1), rt.ev_dma_done[1][prev_slot], 0);
+    if (err != cudaSuccess) (void)cudaGetLastError();
+    rt.dma_armed[1][prev_slot] = false;
+    if (prev != 1) cudaSetDevice(prev);
+    return err == cudaSuccess;
+}
+
+bool sym_pp_send_hn_to_gpu0_async(int slot, const float* hn1, size_t bytes, void* st1) noexcept {
+    auto& rt = sym_rt();
+    if (!rt.ready.load(std::memory_order_acquire) || !hn1 || !st1 || bytes == 0 || bytes > rt.pp_hn_inbox_bytes)
+        return false;
+    slot &= 1;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (prev != 1) cudaSetDevice(1);
+
+    cudaStream_t cs1 = static_cast<cudaStream_t>(st1);
+    cudaStream_t ds1 = rt.dma_st[1];
+
+    // 1. Bump GPU1 monotonic sequence number & record same-device fork event
+    sym_bump_seq_kernel<<<1, 32, 0, cs1>>>(rt.pp_hn_seq_tx1, slot);
+    if (cudaEventRecord(rt.ev_ready[1][slot], cs1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (prev != 1) cudaSetDevice(prev);
+        return false;
+    }
+
+    // 2. Dedicated GPU1 Copy Engine (dma_st[1]): Direct DMA D2D payload -> GPU0 inbox + 4B flag!
+    if (cudaStreamWaitEvent(ds1, rt.ev_ready[1][slot], 0) != cudaSuccess ||
+        cudaMemcpyAsync(rt.pp_hn_inbox0[slot], hn1, bytes, cudaMemcpyDeviceToDevice, ds1) != cudaSuccess ||
+        cudaMemcpyAsync(rt.pp_hn_flag0 + slot, rt.pp_hn_seq_tx1 + slot, sizeof(uint32_t), cudaMemcpyDeviceToDevice, ds1) != cudaSuccess ||
+        cudaEventRecord(rt.ev_dma_done[1][slot], ds1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (prev != 1) cudaSetDevice(prev);
+        return false;
+    }
+    rt.dma_armed[1][slot] = true;
+    if (prev != 1) cudaSetDevice(prev);
+    return true;
+}
+
+void sym_pp_wait_hn_dma_done(int slot) noexcept {
+    auto& rt = sym_rt();
+    slot &= 1;
+    if (!rt.dma_armed[1][slot]) return;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (prev != 1) cudaSetDevice(1);
+    (void)cudaEventSynchronize(rt.ev_dma_done[1][slot]);
+    (void)cudaGetLastError();
+    rt.dma_armed[1][slot] = false;
+    if (prev != 1) cudaSetDevice(prev);
+}
+
+bool sym_pp_recv_hn_on_gpu0_async(int slot, float* hn0, size_t bytes, void* st0) noexcept {
+    auto& rt = sym_rt();
+    if (!rt.ready.load(std::memory_order_acquire) || !hn0 || !st0 || bytes == 0 || bytes > rt.pp_hn_inbox_bytes)
+        return false;
+    slot &= 1;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (prev != 0) cudaSetDevice(0);
+
+    cudaStream_t cs0 = static_cast<cudaStream_t>(st0);
+    cudaError_t err = cudaSuccess;
+    if ((bytes & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(hn0) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(rt.pp_hn_inbox0[slot]) & 15u) == 0u) {
+        sym_wait_flag_and_copy_r_kernel<<<1, 256, 0, cs0>>>(
+            rt.pp_hn_flag0, rt.pp_hn_seq_rx0, slot,
+            reinterpret_cast<const float4*>(rt.pp_hn_inbox0[slot]),
+            reinterpret_cast<float4*>(hn0),
+            bytes >> 4);
+        err = cudaGetLastError();
+    } else {
+        sym_wait_flag_backoff_kernel<<<1, 32, 0, cs0>>>(rt.pp_hn_flag0, rt.pp_hn_seq_rx0, slot);
+        err = cudaMemcpyAsync(hn0, rt.pp_hn_inbox0[slot], bytes, cudaMemcpyDeviceToDevice, cs0);
+        if (err != cudaSuccess) (void)cudaGetLastError();
+    }
+    if (prev != 0) cudaSetDevice(prev);
     return err == cudaSuccess;
 }
 
@@ -1696,6 +1841,7 @@ bool sym_lmhead_split_ensure(const ImmaU4DenseMeta& w_gpu1) noexcept {
     ImmaU4DenseMeta m0 = w_gpu1;
     m0.base = rt.lm_w0_buf;
     m0.n_out_padded = half_blocks * 64;
+    m0.n_out = std::min(w_gpu1.n_out, m0.n_out_padded);
     m0.scales_off = w0_meta_off;
     m0.total_bytes = w0_total_bytes;
     rt.lm_w0_meta = m0;
@@ -1875,6 +2021,112 @@ bool sym_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs h_ptrs,
     return true;
 }
 
+__global__ void __launch_bounds__(256)
+sym_mtp_eh_concat_dptrs_kernel(const float* __restrict__ e, const float* const* __restrict__ d_h_ptrs,
+                               const float* __restrict__ w_enorm, const float* __restrict__ w_hnorm,
+                               float* __restrict__ eh_in, int n_embd, int hc, float eps) {
+    __shared__ float part[8];
+    const int b = int(blockIdx.x);
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const int tid = int(threadIdx.x);
+    const float* er = e + size_t(t) * size_t(n_embd);
+    const float* hr = d_h_ptrs[t] + size_t(c) * size_t(n_embd);
+    const float* wh = w_hnorm + size_t(c) * size_t(n_embd);
+    float* dst = eh_in + (size_t(t) * size_t(hc) + size_t(c)) * size_t(2 * n_embd);
+
+    float sse = 0.0f, ssh = 0.0f;
+    for (int d = tid; d < n_embd; d += 256) {
+        const float ev = er[d], hv = hr[d];
+        sse = fmaf(ev, ev, sse);
+        ssh = fmaf(hv, hv, ssh);
+    }
+    const float sum_e = sym_mtp_block_sum_256(sse, part);
+    __syncthreads(); // WAR barrier before reusing part[8] for ssh!
+    const float sum_h = sym_mtp_block_sum_256(ssh, part);
+    const float inv_e = rsqrtf(sum_e / float(n_embd) + eps);
+    const float inv_h = rsqrtf(sum_h / float(n_embd) + eps);
+    for (int d = tid; d < n_embd; d += 256) {
+        dst[d] = er[d] * inv_e * w_enorm[d];
+        dst[n_embd + d] = hr[d] * inv_h * wh[d];
+    }
+}
+
+// Called only by staging, after the actual stream passes the capture check.
+static bool sym_pp_drbt_hptrs_buf(int sb, const float*** out_d, const float*** out_h) noexcept {
+    auto& rt = sym_rt();
+    if (!rt.d_drbt_hptrs[sb] || !rt.h_drbt_hptrs[sb] || !rt.ev_drbt_hptrs[sb]) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(1);
+        const float** dp = nullptr;
+        const float** hp = nullptr;
+        cudaEvent_t ev = nullptr;
+        if (cudaMalloc(&dp, 4u * sizeof(const float*)) != cudaSuccess || !dp ||
+            cudaHostAlloc(&hp, 4u * sizeof(const float*), cudaHostAllocDefault) != cudaSuccess || !hp ||
+            cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess || !ev) {
+            (void)cudaGetLastError();
+            if (ev) (void)cudaEventDestroy(ev);
+            if (hp) (void)cudaFreeHost(hp);
+            if (dp) (void)cudaFree(dp);
+            if (prev_dev != 1) cudaSetDevice(prev_dev);
+            return false;
+        }
+        rt.d_drbt_hptrs[sb] = dp;
+        rt.h_drbt_hptrs[sb] = hp;
+        rt.ev_drbt_hptrs[sb] = ev;
+        rt.ev_drbt_hptrs_armed[sb] = false;
+        if (prev_dev != 1) cudaSetDevice(prev_dev);
+    }
+    *out_d = rt.d_drbt_hptrs[sb];
+    *out_h = rt.h_drbt_hptrs[sb];
+    return true;
+}
+
+bool sym_pp_stage_drbt_hptrs(int slot, const SymMtpHPtrs& h_ptrs, void* st1,
+                             const float* const** out_d_ptrs) noexcept {
+    if (!st1 || !out_d_ptrs || !sym_pp_is_ready()) return false;
+    const int sb = slot & 1;
+    auto& rt = sym_rt();
+    if (rt.drbt_hptrs_unusable[sb]) return false;
+    cudaStream_t s1 = static_cast<cudaStream_t>(st1);
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s1, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    const float** dp = nullptr;
+    const float** hp = nullptr;
+    if (!sym_pp_drbt_hptrs_buf(sb, &dp, &hp)) return false;
+    const auto event = rt.ev_drbt_hptrs[sb];
+    if (rt.ev_drbt_hptrs_armed[sb]) {
+        if (cudaEventSynchronize(event) != cudaSuccess) return false;
+        rt.ev_drbt_hptrs_armed[sb] = false;
+    }
+    for (int k = 0; k < 4; ++k) hp[k] = h_ptrs.p[k];
+    if (cudaMemcpyAsync(dp, hp, 4u * sizeof(const float*), cudaMemcpyHostToDevice, s1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaEventRecord(event, s1) != cudaSuccess) {
+        // The copy can still read hp. Do not reuse this slot before teardown.
+        rt.drbt_hptrs_unusable[sb] = true;
+        return false;
+    }
+    rt.ev_drbt_hptrs_armed[sb] = true;
+    *out_d_ptrs = dp;
+    return true;
+}
+
+bool sym_mtp_eh_concat_dptrs(const float* e, const float* const* d_h_ptrs,
+                             const float* w_enorm, const float* w_hnorm,
+                             float* eh_in, int n_embd, int hc, int m, float eps,
+                             void* stream) noexcept {
+    if (!e || !d_h_ptrs || !w_enorm || !w_hnorm || !eh_in || n_embd <= 0 || hc <= 0 || m < 1 || m > 4) return false;
+    sym_mtp_eh_concat_dptrs_kernel<<<unsigned(m * hc), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        e, d_h_ptrs, w_enorm, w_hnorm, eh_in, n_embd, hc, eps);
+    return true;
+}
+
 bool sym_pp_draft_picks_buf(void** out_d, void** out_h, int* out_cap) noexcept {
     if (!out_d || !out_h || !out_cap) return false;
     auto& rt = sym_rt();
@@ -1912,6 +2164,38 @@ bool sym_pp_draft_picks_buf(void** out_d, void** out_h, int* out_cap) noexcept {
     *out_d = rt.dr_picks_d;
     *out_h = rt.dr_picks_h;
     *out_cap = rt.dr_picks_cap;
+    return true;
+}
+
+// Wave CDM-9B (B1): 0-SMEM, 0-LMEM, 0-atomic float4 broadcast from compact cur_in [tot_rows, n_embd]
+// to multi-stream r_out [tot_rows, streams, n_embd].
+__global__ void __launch_bounds__(256, 4)
+sym_broadcast_hc_rows_kernel(const float4* __restrict__ cur_in,
+                             float4* __restrict__ r_out,
+                             int streams, int n_embd4) {
+    const int r = int(blockIdx.x);
+    const int h = int(blockIdx.y);
+    const float4* src = cur_in + size_t(r) * size_t(n_embd4);
+    float4* dst = r_out + (size_t(r) * size_t(streams) + size_t(h)) * size_t(n_embd4);
+    for (int d = int(threadIdx.x); d < n_embd4; d += 256) {
+        dst[d] = src[d];
+    }
+}
+
+bool sym_pp_broadcast_hc_rows(const float* cur_in, float* r_out,
+                              int tot_rows, int streams, int n_embd,
+                              void* stream) noexcept {
+    if (!cur_in || !r_out || !stream || tot_rows <= 0 || streams <= 0 || n_embd <= 0 || (n_embd & 3) != 0) {
+        return false;
+    }
+    if (((reinterpret_cast<uintptr_t>(cur_in) | reinterpret_cast<uintptr_t>(r_out)) & 15u) != 0u) {
+        return false;
+    }
+    sym_broadcast_hc_rows_kernel<<<dim3(unsigned(tot_rows), unsigned(streams)), 256u, 0,
+                                   static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float4*>(cur_in),
+        reinterpret_cast<float4*>(r_out),
+        streams, n_embd >> 2);
     return true;
 }
 

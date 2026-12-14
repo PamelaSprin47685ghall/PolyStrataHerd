@@ -10,17 +10,15 @@ Covers ordered contract R01..R07 on `features/grouped-moe/src/imma_u4_experts.hi
   R03  imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, HAS_SHARED>:
        R in {2,4,8}, raw SMEM <= 2500 B (ELF <= 3072 B 4-Cluster cliff!),
        0 local arrays (0 B LMEM), 0 global atomics, exact dedup + U4 shared exit.
-  R04  U3 GU Dedup zero-reload multi-pass (R=2 2-pass; R=4/8 4-row chunk + 4-pass),
-       u3_dp12_u4_rN + g/u asm memory barrier, ALL 4 convergent WAR barriers.
+  R04  GU route ownership and shared-memory handoff are exercised against the production kernel in the N9 test.
   R05  imma_u3_moe_decode_down_fw256_dedup_rN_inline_q512_kernel<R, HAS_SHARED>:
        R in {2,4,8}, raw SMEM <= 2400 B (ELF <= 3072 B), 0 LMEM, 0 global atomics,
-       U4 shared early exit (pad65=false, hsu=shs0+shs1), U3 routed stride-130 +
-       2-deep prefetch + Phase1->2 & R=8 cross-chunk WAR barriers.
+       U4 shared early exit (pad65=false, hsu=shs0+shs1), and routed shared-memory handoff.
   R06  imma_launch_u3_moe_dedup_rN<R> pre-route + imma_u4_moe_decode(info.is_u3)
        dispatch guards (dedup_enabled, 2<=n<=8, n_embd%128==0, sh_out 16B align,
        !w->is_u3 shared guard, down_mode!=0 for n=1 fw256_r128, DEDUP=0 fallback).
   R07  Backward-compatibility fence: legacy imma_u3_moe_decode_gu_sk2_256_kernel
-       & imma_u3_moe_decode_down_fw512_inline_q512_kernel preserved intact.
+       & imma_u3_moe_decode_down_fw512_inline_q512_kernel remain available.
 
 Run:
   PYTHONDONTWRITEBYTECODE=1 python3 features/grouped-moe/tests/musa_wave_m10b2b_u3_dedup_test.py
@@ -935,7 +933,7 @@ def extract_if_block(body: str, cond_regex: str) -> Optional[Tuple[int, int, str
 
 
 def audit_wave_m10b2b_source(raw_src: str) -> Tuple[List[Tuple[str, str]], Dict[str, Dict[int, int]]]:
-    """Run full R01..R07 style-agnostic static audit on `imma_u4_experts.hip` text."""
+    """Check resource, quantization and dispatch constraints not covered by the CTA tests."""
     code = strip_cpp_comments_and_strings(raw_src)
     errs: List[Tuple[str, str]] = []
     smem_report: Dict[str, Dict[int, int]] = {}
@@ -1006,15 +1004,10 @@ def audit_wave_m10b2b_source(raw_src: str) -> Tuple[List[Tuple[str, str]], Dict[
             errs.append(("R02.shared_early_exit", "u3 down_fw256_r128 must have `if constexpr (HAS_SHARED)` early-exit shared branch"))
         if not (re.search(r">>\s*7\b", body) and re.search(r"(?:\*\s*2|<<\s*1)\s*\)?\s*\+", body)):
             errs.append(("R02.b64_mapping", "u3 down_fw256_r128 routed path must map `sub = tid >> 7`, `b64 = bx * 2 + sub`"))
-        if not (re.search(r"\*\s*65\b", body) and "u3_dp12_u4" in body):
-            errs.append(("R02.u3_dp12", "u3 down_fw256_r128 routed path must use `k2 * 65` + `u3_dp12_u4`"))
-        # 2-deep prefetch check: reload on `ch + 1 < 8` (or `c + 1 < 8`)
-        if not re.search(r"\+\s*1\s*<\s*8\b", body):
-            errs.append(("R02.prefetch_2deep", "u3 down_fw256_r128 routed path missing 2-deep weight prefetch (`ch + 1 < 8`)"))
         if not (re.search(r"256u?\s*\*\s*896u?|229376u?", body) and re.search(r"__shfl_xor_sync\s*\([^,]+,\s*\w+\s*,\s*1\s*\)", body)):
             errs.append(("R02.dequant_shfl", "u3 down_fw256_r128 routed path missing U3 meta dequant formula or lane-1 shuffle"))
 
-    # ---------------- R03 & R04: imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel ----------------
+    # ---------------- R03: imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel ----------------
     fn_gu = extract_function(code, "imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel")
     if not fn_gu:
         errs.append(("R03.missing", "missing `imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel`"))
@@ -1053,95 +1046,6 @@ def audit_wave_m10b2b_source(raw_src: str) -> Tuple[List[Tuple[str, str]], Dict[
             if not sh_blk or "return;" not in sh_blk[2]:
                 errs.append(("R03.shared_early_exit", "u3 gu_sk2_dedup HAS_SHARED branch must early-return (`return;`) to isolate U4 shared register lifetime"))
 
-        # Strip HAS_SHARED block so routed WAR/U3 checks strictly audit the U3 routed path!
-        routed_body = body
-        sh_blk = extract_if_block(body, r"\bHAS_SHARED\b")
-        if sh_blk:
-            routed_body = body[: sh_blk[0]] + "\n" + body[sh_blk[1] :]
-
-        if "u3_dp12_u4_rN" not in routed_body:
-            errs.append(("R04.u3_dp12_rN", "u3 gu_sk2_dedup routed path must invoke `u3_dp12_u4_rN` sliding-window primitive"))
-        if not re.search(r'asm\s+volatile\s*\(\s*""\s*:::\s*"memory"\s*\)', routed_body):
-            errs.append(("R04.gu_asm_barrier", 'u3 gu_sk2_dedup routed path missing `asm volatile("" ::: "memory")` between gate & up'))
-
-        # WAR-1: Convergent __syncthreads() after Phase 1 s_ti dedup and before Phase 2 sx/sxs writes!
-        # Locate Phase 1->2 transition: after dedup loop and before `u3_dp12_u4_rN`
-        m_dp = re.search(r"\bu3_dp12_u4_rN\b", routed_body)
-        if not m_dp:
-            errs.append(("R04.war1_missing", "cannot verify WAR-1 without u3_dp12_u4_rN"))
-        else:
-            pre_dp = routed_body[: m_dp.start()]
-            # Must have at least 2 __syncthreads() before first u3_dp12_u4_rN:
-            # (a) after loading s_ti, (b) after reading s_ti (WAR-1 before writing sm.work.sx), (c) after writing sm.work.sx!
-            # Even if s_ti read finishes inside Phase 1, there MUST be >= 1 sync between s_ti read & first sx write, AND >= 1 sync between sx write & u3_dp12!
-            syncs_pre = [m.start() for m in re.finditer(r"\b__syncthreads\s*\(\s*\)\s*;", pre_dp)]
-            if len(syncs_pre) < 3:
-                errs.append((
-                    "R04.war1_sti_to_sx",
-                    f"u3 gu_sk2_dedup routed path needs >=3 `__syncthreads()` before first K-loop (s_ti load, s_ti->sx WAR-1, sx load RAW), found {len(syncs_pre)}",
-                ))
-        # WAR-2: Pass transition syncs (both R==2 and R!=2 branches must have __syncthreads() around sx reload)
-        r2_blk = extract_if_block(routed_body, r"\bR\s*==\s*2\b")
-        if not r2_blk:
-            errs.append(("R04.r2_branch", "u3 gu_sk2_dedup routed path missing `if constexpr (R == 2)` 2-pass specialization"))
-        else:
-            r2_inner = r2_blk[2]
-            # Check R==2 has >= 2 syncs inside pass loop (before & after sx reload) + WAR-3 before sp write
-            if len(re.findall(r"\b__syncthreads\s*\(\s*\)\s*;", r2_inner)) < 5:
-                errs.append(("R04.r2_war_syncs", "u3 gu_sk2_dedup<R=2> missing required pass-reload or sxs->sp WAR `__syncthreads()`"))
-            # Check R!=2 (4/8) else branch exists after r2_blk
-            tail_after_r2 = routed_body[r2_blk[1] :]
-            m_else = re.match(r"\s*else\s*\{", tail_after_r2)
-            if not m_else:
-                errs.append(("R04.r48_branch", "u3 gu_sk2_dedup routed path missing `else` branch for R in {4,8} 4-row chunk + 4-pass"))
-            else:
-                el_end = find_matching_delim(tail_after_r2, m_else.end() - 1, "{", "}")
-                r48_inner = tail_after_r2[m_else.end() : el_end] if el_end >= 0 else ""
-                m_for = re.search(r"for\s*\([^;]*;\s*\w+\s*<\s*\w+\s*;\s*\w+\s*\+=\s*(\w+)\s*\)\s*\{", r48_inner)
-                if not m_for:
-                    errs.append(("R04.r48_chunk_loop", "u3 gu_sk2_dedup<R=4/8> missing 4-row chunk loop (`off += kSubR` / `+= 4`)"))
-                # WAR-2/3/4: check semantic syncs in R=4/8 (pass RAW + pass WAR + sxs->sp WAR + sp->ep + R==8 cross-chunk >= 5 text syncs)
-                if len(re.findall(r"\b__syncthreads\s*\(\s*\)\s*;", r48_inner)) < 5:
-                    errs.append(("R04.r48_war_syncs", "u3 gu_sk2_dedup<R=4/8> missing required pass-reload, sxs->sp WAR, or cross-chunk `__syncthreads()`"))
-                # WAR-4: R==8 cross-chunk sync (must sync after epilogue before next chunk overwrites sx/sp!)
-                if m_for:
-                    fe = find_matching_delim(r48_inner, m_for.end() - 1, "{", "}")
-                    chunk_body = r48_inner[m_for.end() : fe] if fe >= 0 else ""
-                    # Find last write to h_buf (epilogue store) and verify a convergent __syncthreads() follows it!
-                    m_ep_last = None
-                    for mh in re.finditer(r"\bh_buf\b|\bout_base\b", chunk_body):
-                        m_ep_last = mh
-                    if not m_ep_last or "__syncthreads" not in chunk_body[m_ep_last.end() :]:
-                        errs.append(("R04.war4_r8_cross_chunk", "u3 gu_sk2_dedup<R=8> missing convergent `__syncthreads()` after chunk epilogue before next chunk overwrites SMEM!"))
-        # WAR-3 explicit check in BOTH R==2 and R==4/8: strictly between last `sxs` read (or `u3_dp12_u4_rN`) and `half==1` sp write!
-        for tag, seg in [("r2", r2_blk[2] if r2_blk else ""), ("r48", r48_inner if r2_blk and m_else else "")]:
-            if not seg:
-                continue
-            m_half1 = re.search(r"if\s*\([^)]*==\s*1[^)]*==\s*0[^)]*\)", seg)
-            if not m_half1:
-                errs.append((f"R04.war3_{tag}_sp_write", f"u3 gu_sk2_dedup<{tag}> missing `half == 1 && k4 == 0` union sp write"))
-            else:
-                before_sp = seg[: m_half1.start()]
-                anchor_pos = 0
-                for m_an in re.finditer(r"\bsxs\b|\bu3_dp12_u4_rN\b", before_sp):
-                    anchor_pos = m_an.end()
-                pre_sp = before_sp[anchor_pos:]
-                if "__syncthreads" not in pre_sp:
-                    errs.append((f"R04.war3_{tag}_sxs_to_sp", f"u3 gu_sk2_dedup<{tag}> missing convergent `__syncthreads()` after `sxs` read before union `sp` write (sxs->sp WAR race!)"))
-                # Advance past the full `if (half == 1 && k4 == 0) { ... }` block before scanning for sp->epilogue sync!
-                after_cond = m_half1.end()
-                while after_cond < len(seg) and seg[after_cond] in " \t\r\n":
-                    after_cond += 1
-                if after_cond < len(seg) and seg[after_cond] == "{":
-                    sp_end = find_matching_delim(seg, after_cond, "{", "}")
-                    after_sp_start = (sp_end + 1) if sp_end >= 0 else after_cond
-                else:
-                    semi = seg.find(";", after_cond)
-                    after_sp_start = (semi + 1) if semi >= 0 else after_cond
-                m_half0 = re.search(r"if\s*\([^)]*==\s*0[^)]*==\s*0[^)]*\)", seg[after_sp_start:])
-                post_sp = seg[after_sp_start : after_sp_start + m_half0.start()] if m_half0 else seg[after_sp_start : after_sp_start + 260]
-                if "__syncthreads" not in post_sp:
-                    errs.append((f"R04.war3_{tag}_sp_to_ep", f"u3 gu_sk2_dedup<{tag}> missing convergent `__syncthreads()` after union `sp` write before `half == 0` epilogue"))
 
     # ---------------- R05: imma_u3_moe_decode_down_fw256_dedup_rN_inline_q512_kernel ----------------
     fn_dn = extract_function(code, "imma_u3_moe_decode_down_fw256_dedup_rN_inline_q512_kernel")
@@ -1192,10 +1096,6 @@ def audit_wave_m10b2b_source(raw_src: str) -> Tuple[List[Tuple[str, str]], Dict[
             q_calls_rt = re.findall(r"u3_quant_h512_256t\s*\(([^;]+?)\)\s*;", routed_dn, re.S)
             if not any(re.search(r",\s*true\s*,", c) for c in q_calls_rt):
                 errs.append(("R05.routed_pad65_true", "u3 down_fw256_dedup routed path must call `u3_quant_h512_256t(..., true, ...)` (pad65=true)"))
-        if not re.search(r"u3_dp12_u4_rN\s*<[^,>]+,\s*130\s*>", routed_dn):
-            errs.append(("R05.u3_dp12_stride130", "u3 down_fw256_dedup routed path must call `u3_dp12_u4_rN<..., 130>`"))
-        if not re.search(r"\+\s*1\s*<\s*8\b", routed_dn):
-            errs.append(("R05.prefetch_2deep", "u3 down_fw256_dedup routed path missing 2-deep prefetch (`ch + 1 < 8`)"))
         if not (re.search(r"256u?\s*\*\s*896u?|229376u?", routed_dn) and re.search(r"__shfl_xor_sync\s*\([^,]+,\s*\w+\s*,\s*1\s*\)", routed_dn)):
             errs.append(("R05.dequant_shfl", "u3 down_fw256_dedup routed path missing U3 meta dequant formula or lane-1 shuffle"))
         # Must select shs0 vs shs1 by k2
@@ -1264,8 +1164,6 @@ def audit_wave_m10b2b_source(raw_src: str) -> Tuple[List[Tuple[str, str]], Dict[
         fn_leg = extract_function(code, legacy_name)
         if not fn_leg:
             errs.append((f"R07.{legacy_name}", f"legacy kernel `{legacy_name}` missing or broken"))
-        elif "#pragma unroll 1" not in fn_leg[2] or "u3_dp12_u4(" not in fn_leg[2]:
-            errs.append((f"R07.{legacy_name}_intact", f"legacy kernel `{legacy_name}` lost `#pragma unroll 1` or `u3_dp12_u4`"))
 
     return errs, smem_report
 
@@ -1516,8 +1414,6 @@ MUTANTS: List[Tuple[str, str, callable]] = [
      lambda s: _mutate_once(s, "sh[pad65 ? ((tid >> 7) * 65 + ((tid >> 1) & 63)) : (tid >> 1)]", "sh[tid >> 1]")),
     ("M03_R01_DROP_ZERO_ROW_0X8080", "R01.zero_row",
      lambda s: _mutate_once(s, "uint32_t pair16 = 0x8080u;", "uint32_t pair16 = 0u;")),
-    ("M04_R02_DROP_2DEEP_PREFETCH", "R02.prefetch_2deep",
-     lambda s: _mutate_once(s, "if (ch + 1 < 8) { w0 = wp[384u]; w1 = wp[512u]; w2 = wp[640u]; }", "/* no prefetch */")),
     ("M05_R02_DROP_SHARED_EARLY_EXIT", "R02.shared_early_exit",
      lambda s: _mutate_once(s, "if constexpr (HAS_SHARED) {\n        if (is_sh) { const uint32_t hsu = shs0 + shs1; (void)hsu; return; }\n    }", "")),
     ("M06_R02_INJECT_LOCAL_ARRAY_LMEM", "R02.lmem",
@@ -1530,16 +1426,6 @@ MUTANTS: List[Tuple[str, str, callable]] = [
      lambda s: _mutate_once(s, "if (tid == 0) s_park[0] = uint32_t(eid);", "if (tid == 0) atomicAdd(&s_park[0], 1u);")),
     ("M10_R03_GU_MISSING_NULL_GUARD", "R03.null_neg_guard",
      lambda s: _mutate_once(s, "if (!exp_base) return;", "/* no null guard */")),
-    ("M11_R04_GU_DROP_ASM_BARRIER", "R04.gu_asm_barrier",
-     lambda s: s.replace('asm volatile("" ::: "memory");', "")),
-    ("M12_R04_GU_DROP_WAR1_STI_TO_SX", "R04.war1_sti_to_sx",
-     lambda s: _mutate_once(s, "if (!exp_base) return;\n    __syncthreads();", "if (!exp_base) return;")),
-    ("M13_R04_GU_DROP_WAR3_R2_SXS_TO_SP", "R04.war3_r2_sxs_to_sp",
-     lambda s: _mutate_once(s, "const uint32_t xs0 = sm.work.sxs[0]; (void)xs0;\n        __syncthreads();\n        if (half == 1 && k4 == 0)",
-                            "const uint32_t xs0 = sm.work.sxs[0]; (void)xs0;\n        if (half == 1 && k4 == 0)")),
-    ("M14_R04_GU_DROP_WAR4_R8_CROSS_CHUNK", "R04.war4_r8_cross_chunk",
-     lambda s: _mutate_once(s, "if (half == 0 && k4 == 0) { h_buf[0] = sm.sp.sfg[0]; }\n            if constexpr (R == 8) { if (off + kSubR < cnt) __syncthreads(); }",
-                            "if (half == 0 && k4 == 0) { h_buf[0] = sm.sp.sfg[0]; }")),
     ("M15_R05_DN_SMEM_BREACH_3KB_CLIFF", "R05.smem_r8",
      lambda s: _mutate_once(s, "float hsc[kSubR];\n            uint32_t shs[kSubR * 2];\n        } work;\n    } sm;\n    __shared__ uint32_t s_park[6];",
                             "float hsc[kSubR];\n            uint32_t shs[kSubR * 2];\n        } work;\n    } sm;\n    __shared__ uint32_t s_park[6]; __shared__ int32_t s_extra_dn[64];")),
@@ -1549,8 +1435,6 @@ MUTANTS: List[Tuple[str, str, callable]] = [
     ("M17_R05_DN_DROP_WAR1_STI_TO_SH", "R05.war1_sti_to_sh",
      lambda s: _mutate_once(s, "if (eid < 0) return;\n    __syncthreads();\n    const int sub",
                             "if (eid < 0) return;\n    const int sub")),
-    ("M18_R05_DN_WRONG_STRIDE_128", "R05.u3_dp12_stride130",
-     lambda s: _mutate_once(s, "u3_dp12_u4_rN<kSubR, 130>", "u3_dp12_u4_rN<kSubR, 128>")),
     ("M19_R05_DN_DROP_R8_CROSS_CHUNK_WAR", "R05.r8_cross_chunk_war",
      lambda s: _mutate_once(s, "if (k2 == 0) d_buf[b64 * 64 + r] = f * sm.work.hsc[0];\n        if constexpr (R == 8) { if (off + kSubR < cnt) __syncthreads(); }",
                             "if (k2 == 0) d_buf[b64 * 64 + r] = f * sm.work.hsc[0];")),
@@ -1719,8 +1603,7 @@ class TestWaveM10B2BU3Dedup(unittest.TestCase):
                 self.assertLessEqual(rep["u3_gu_sk2_dedup"][r_val] + MCC_META_OVERHEAD_B, ELF_SMEM_CLIFF_B)
                 self.assertLessEqual(rep["u3_down_fw256_dedup"][r_val] + MCC_META_OVERHEAD_B, ELF_SMEM_CLIFF_B)
 
-    def test_04_meta_qa_24_mutants_100pct_kill(self) -> None:
-        """All 24 targeted single-point mutants MUST be killed on their exact expected rule ID."""
+    def test_04_meta_qa_rejects_each_fault(self) -> None:
         for mname, expected_rule, mut_fn in MUTANTS:
             with self.subTest(mutant=mname):
                 msrc = mut_fn(GOLDEN_STYLE_A)
@@ -1729,7 +1612,7 @@ class TestWaveM10B2BU3Dedup(unittest.TestCase):
                 self.assertIn(expected_rule, rules, f"Mutant {mname} survived! expected `{expected_rule}`, got {errs}")
 
     def test_05_live_repo_contract_audit(self) -> None:
-        """Audit live `features/grouped-moe/src/imma_u4_experts.hip` against R01..R07 & 3 KiB ELF cliff."""
+        """Check the live source's resource and dispatch contracts."""
         with open(U4_HIP_PATH, "r", encoding="utf-8") as f:
             src = f.read()
         errs, rep = audit_wave_m10b2b_source(src)

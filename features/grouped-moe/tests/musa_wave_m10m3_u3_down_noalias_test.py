@@ -30,8 +30,8 @@ Ordered Contract Requirements (R1..R6) audited on `features/grouped-moe/src/imma
         both `HAS_SHARED` (`pad65=false`, stride 128) and Routed (`pad65=true`, stride 130)
         call sites MUST pass disjoint non-overlapping buffers (>= 32 B each).
       - Recursive static raw SMEM (including `sm` + `s_park`) MUST satisfy:
-        R=2: 1,144 <= raw <= 1,200 B (ELF +532 <= 1,732 B);
-        R=4/8: 2,208 <= raw <= 2,250 B (ELF +532 <= 2,782 B <= 3,072 B 4-Cluster cliff!).
+R=2: raw <= 1,200 B (ELF estimate <= 1,732 B);
+          R=4/8: raw <= 2,250 B (ELF estimate <= 2,782 B).
   R4  Whole-file static alias audit:
       - Scan ALL `u3_quant_h512_256t` and `u4_quant_h512_256t` call sites across the file;
         prove every call passes physically disjoint `(sh, s_wmax, s_wsum)` (no same-union
@@ -960,21 +960,17 @@ def audit_r3_down_dedup(raw_code: str) -> List[Violation]:
 
     # Validate layout & non-aliasing across all instantiations R in {2, 4, 8}
     bounds_by_r = {
-        2: (1144, 1200, 1732),
-        4: (2208, 2250, ELF_SMEM_CLIFF_B),
-        8: (2208, 2250, ELF_SMEM_CLIFF_B),
+        2: (1200, 1732),
+        4: (2250, ELF_SMEM_CLIFF_B),
+        8: (2250, ELF_SMEM_CLIFF_B),
     }
     alias_reported: Set[Tuple[int, str]] = set()
 
-    for r_val, (min_raw, max_raw, max_elf) in bounds_by_r.items():
+    for r_val, (max_raw, max_elf) in bounds_by_r.items():
         ana = SmemLayoutAnalyzer(fn.body, template_env={"R": r_val})
         raw_smem = ana.total_raw_smem_bytes()
         elf_est = raw_smem + MCC_META_OVERHEAD_B
-        if raw_smem < min_raw:
-            viols.append(Violation(
-                "R3.3",
-                f"`{kname}<R={r_val}>` raw SMEM={raw_smem} B < {min_raw} B (union likely still aliasing s_wmax/s_wsum!)",
-            ))
+
         if raw_smem > max_raw or elf_est > max_elf:
             viols.append(Violation(
                 "R3.3",

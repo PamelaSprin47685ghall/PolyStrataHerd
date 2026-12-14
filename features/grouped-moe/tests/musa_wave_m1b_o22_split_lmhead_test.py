@@ -434,7 +434,8 @@ def audit_r1_u3_split_kernels(files: Dict[str, str]) -> List[str]:
                 errs.append(
                     f"R1.4: `{rk}` declares `{bs_var}` but never adds it to global block/token id (off-by-half_blocks bug)"
                 )
-        if not re.search(r"\blogical_n_out\b", params) or not re.search(r"<\s*logical_n_out\b", body):
+        # repinned: r1 range kernel now aliases logical_n_out via s_ep[2]->e_n_out (imma_u4_experts.hip)
+        if not re.search(r"\blogical_n_out\b", params) or not re.search(r"<\s*(?:logical_n_out|e_n_out)\b", body):
             errs.append(f"R1.4: `{rk}` missing `row < logical_n_out` out-of-bounds tail masking")
         if "isnan" not in body:
             errs.append(f"R1.4: `{rk}` missing NaN guard (`!isnan(...)`) before block reduction")

@@ -739,12 +739,17 @@ def audit_r3_gdn_inline_l2(gdn_hip_src: str) -> list[str]:
         return [f"R3-MISSING-KERNEL: `{kname}` not found in gdn_leap.hip"]
     hdr, body, _ = found
 
-    # Template parameter `bool INLINE_L2_QK = false` (first param may optionally default to false, 3rd WRITE_Q8 optional)
+    # Template parameter `bool INLINE_L2_QK = false` (first param may optionally default to false, 3rd WRITE_Q8 & 4th FIXED_ROWS optional)
     if not re.search(
-        r"template\s*<\s*bool\s+\w+(?:\s*=\s*false)?\s*,\s*bool\s+INLINE_L2_QK\s*=\s*false(?:\s*,\s*bool\s+WRITE_Q8\s*=\s*true)?\s*>",
+        r"template\s*<\s*bool\s+\w+(?:\s*=\s*false)?\s*,\s*bool\s+INLINE_L2_QK\s*=\s*false(?:\s*,\s*bool\s+WRITE_Q8\s*=\s*true)?(?:\s*,\s*int\s+\w+\s*=\s*0)?\s*>",
         hdr,
     ):
-        errs.append(f"R3-TEMPLATE-PARAM: `{kname}` must declare `template <bool USE_SEQS [= false], bool INLINE_L2_QK = false[, bool WRITE_Q8 = true]>`")
+        errs.append(f"R3-TEMPLATE-PARAM: `{kname}` must declare `template <bool USE_SEQS [= false], bool INLINE_L2_QK = false[, bool WRITE_Q8 = true][, int FIXED_ROWS = 0]>`")
+
+    if "leap_q4_gdn_raw_fp16_head32_512_musa_body<" in body:
+        bfound = find_function_def(clean, "leap_q4_gdn_raw_fp16_head32_512_musa_body")
+        if bfound is not None:
+            body = body + "\n" + bfound[1]
 
     # 0-LMEM guard
     local_arrs = find_local_arrays(body)
@@ -785,15 +790,39 @@ def audit_r3_gdn_inline_l2(gdn_hip_src: str) -> list[str]:
             if last_sync < last_sq_write or last_sync < last_sk_write:
                 errs.append("R3-L2-TRAILING-SYNC: trailing `__syncthreads()` must follow all `s_q`/`s_k` writes")
 
-            # Verify Q vs K scaling asymmetry: Q gets `1/sqrt(kHeadDim)`, K does NOT, V untouched
-            post_warp_sync = l2_block[sync_positions[0] : last_sync]
+            # Verify Q vs K scaling asymmetry: Q gets `1/sqrt(kHeadDim)`, K does NOT, V untouched.
+            # Use sync_positions[-2] so both 2-barrier (rsqrt-only) and 3-barrier (EXACT_SQRT + rsqrt)
+            # implementations isolate the post-warp-reduction Q/K normalization region.
+            post_warp_sync = l2_block[sync_positions[-2] : last_sync]
             if re.search(r"\bs_v\s*\[", post_warp_sync):
                 errs.append("R3-L2-V-POLLUTE: `INLINE_L2_QK` must NOT modify `s_v`")
 
-            q_scale_pat = r"1\.0f\s*/\s*sqrtf\s*\(\s*float\s*\(\s*kHeadDim\s*\)\s*\)|rsqrtf\s*\(\s*float\s*\(\s*kHeadDim\s*\)\s*\)|0\.088388347"
-            # Locate `s_q[...] = ...;` and `s_k[...] = ...;` statements
-            sq_stmts = re.findall(r"if\s*\([^)]*tid\s*<\s*kHeadDim[^)]*\)\s*\{[^}]*\}", post_warp_sync)
-            sk_stmts = re.findall(r"else\s+if\s*\([^)]*2\s*\*\s*kHeadDim[^)]*\)\s*\{[^}]*\}", post_warp_sync)
+            # Allow verified `kInvSqrtHeadDim` constant only when defined as exact 1/sqrt(128) (or 1/sqrt(kHeadDim)).
+            inv_const_pat = (
+                r"constexpr\s+float\s+kInvSqrtHeadDim\s*=\s*"
+                r"(?:1\.0f\s*/\s*sqrtf\s*\(\s*float\s*\(\s*kHeadDim\s*\)\s*\)|0\.08838834764831845f?)\s*;"
+            )
+            has_valid_inv_const = bool(
+                re.search(inv_const_pat, l2_block)
+                and (
+                    re.search(r"1\.0f\s*/\s*sqrtf\s*\(\s*float\s*\(\s*kHeadDim\s*\)\s*\)", l2_block)
+                    or re.search(r"static_assert\s*\(\s*kHeadDim\s*==\s*128\b", l2_block)
+                )
+            )
+            q_scale_pat = (
+                r"1\.0f\s*/\s*sqrtf\s*\(\s*float\s*\(\s*kHeadDim\s*\)\s*\)|rsqrtf\s*\(\s*float\s*\(\s*kHeadDim\s*\)\s*\)|0\.088388347"
+                + (r"|\bkInvSqrtHeadDim\b" if has_valid_inv_const else "")
+            )
+            # Extract outer Q (`tid < kHeadDim`) and K (`2 * kHeadDim`) blocks via brace balancing
+            # so nested `if constexpr (...) { ... } else { ... }` inside the branches are preserved intact.
+            sq_stmts = [
+                extract_brace_block(post_warp_sync, m.end() - 1)
+                for m in re.finditer(r"\bif\s*\([^)]*tid\s*<\s*kHeadDim[^)]*\)\s*\{", post_warp_sync)
+            ]
+            sk_stmts = [
+                extract_brace_block(post_warp_sync, m.end() - 1)
+                for m in re.finditer(r"\belse\s+if\s*\([^)]*2\s*\*\s*kHeadDim[^)]*\)\s*\{", post_warp_sync)
+            ]
             if not sq_stmts:
                 # Also allow single-statement branch without braces
                 sq_stmts = re.findall(r"\bs_q\s*\[[^\]]+\]\s*[^;]*;", post_warp_sync)
@@ -831,7 +860,7 @@ def audit_r3_gdn_inline_l2(gdn_hip_src: str) -> list[str]:
                 if re.search(r"leap_q4_conv_l2_gates", target_body):
                     errs.append(f"R3-STATE-ONLY-NO-CONV: `leap_q4_gdn_raw_fp16_state_only_rN` MUST NOT launch any `leap_q4_conv_l2_gates*` kernel!")
         if not re.search(
-            rf"{re.escape(kname)}\s*<\s*false\s*,\s*true(?:\s*,\s*(?:true|false))?\s*>\s*<<<\s*v_heads\s*,\s*512\s*,",
+            rf"{re.escape(kname)}\s*<\s*false\s*,\s*true(?:\s*,\s*(?:true|false))?(?:\s*,\s*\w+)?\s*>\s*<<<\s*v_heads\s*,\s*512\s*,",
             target_body,
         ):
             errs.append(

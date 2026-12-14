@@ -7,7 +7,7 @@ Targets (strictly disjoint from source edits):
              unset/empty/invalid -> 1 (G=1 wins on 2x MTT S80); "0"->0, "1"->1, "2"->2, "3"->3.
       * R1.2 `imma_repack.hip::imma_mixed2_gdn_conv_gates_seqs4_rN_kernel`:
              `__launch_bounds__(256, 2)` (eliminates <4, 2/3> 32 B LMEM spill).
-      * R1.3 `seams.cpp`: `HERD_MUSA_GDN_FUSE_CONV_SEQS4` defaults OFF (explicit `=1` opt-in).
+      * R1.3 `seams.cpp`: `HERD_MUSA_GDN_FUSE_CONV_SEQS4` defaults ON (Wave CDM-9C2 strict `1|0`: unset/`"1"`->true, `"0"`->false, invalid->named `std::fprintf` + `std::abort()`).
       * R1.4 `imma_u4_experts.hip::imma_musa_wo_r4_sk4_enabled()` (`HERD_MUSA_WO_R4_SK4`):
              defaults OFF (explicit `=1` opt-in).
   - R2 (Wave M10-U1-a — B=4/8 Packed Tik-Tok R3a Deferred `e1->state_` Restore):
@@ -397,8 +397,12 @@ def eval_int_env_lambda(body: str, env_name: str, v: Optional[str]) -> int:
     raise ValueError("Int env lambda fell off end without returning")
 
 
-def eval_bool_env_lambda(body: str, env_name: str, v: Optional[str]) -> bool:
-    """Symbolically execute a C++ bool `getenv` initializer lambda."""
+def eval_bool_env_lambda(body: str, env_name: str, v: Optional[str]) -> object:
+    """Symbolically execute a C++ bool `getenv` initializer lambda.
+
+    Returns bool for normal returns, or `"ABORT"` when the path emits a named
+    `std::fprintf(stderr, ...)` mentioning `env_name` and calls `std::abort();`.
+    """
     m_env = re.search(
         rf"const\s+char\s*\*\s*(\w+)\s*=\s*std::getenv\s*\(\s*\"{re.escape(env_name)}\"\s*\)\s*;",
         body,
@@ -413,6 +417,7 @@ def eval_bool_env_lambda(body: str, env_name: str, v: Optional[str]) -> bool:
     if lam_end >= 0:
         rest = rest[:lam_end]
 
+    saw_named_diag = False
     pos = 0
     while pos < len(rest):
         sub = rest[pos:].lstrip()
@@ -432,6 +437,50 @@ def eval_bool_env_lambda(body: str, env_name: str, v: Optional[str]) -> bool:
                 return m_ret.group(1) == "true"
             pos = p_close + 1 + (len(rest[p_close + 1 :]) - len(after)) + m_ret.end()
             continue
+        m_fp = re.match(r"(?:std::)?fprintf\s*\(", sub)
+        if m_fp:
+            # Quote-aware scan to matching closing paren + semicolon
+            i = pos + m_fp.end() - 1
+            depth = 0
+            in_str = False
+            esc = False
+            stmt_end = -1
+            while i < len(rest):
+                ch = rest[i]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                else:
+                    if ch == '"':
+                        in_str = True
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            j = i + 1
+                            while j < len(rest) and rest[j].isspace():
+                                j += 1
+                            if j < len(rest) and rest[j] == ";":
+                                stmt_end = j + 1
+                                break
+                i += 1
+            if stmt_end < 0:
+                raise ValueError(f"Unterminated fprintf in bool env lambda: {sub[:80]!r}")
+            stmt = rest[pos:stmt_end]
+            if env_name in stmt:
+                saw_named_diag = True
+            pos = stmt_end
+            continue
+        m_abort = re.match(r"(?:std::)?abort\s*\(\s*\)\s*;", sub)
+        if m_abort:
+            if not saw_named_diag:
+                raise ValueError(f"std::abort() without named fprintf diagnostic for {env_name}")
+            return "ABORT"
         m_ret = re.match(r"return\s+([^;]+);", sub)
         if m_ret:
             expr = m_ret.group(1).strip()
@@ -506,10 +555,7 @@ def audit_r1_s4_convergence(
                     f"R1.2: seqs4_rN_kernel launch_bounds must be (256, 2) to eliminate 32 B LMEM spill, got ({th}, {min_b})",
                 )
 
-    # R1.3: HERD_MUSA_GDN_FUSE_CONV_SEQS4 defaults OFF (explicit =1 opt-in)
-    m_s4b = re.search(
-        r"static\s+const\s+bool\s+\w+\s*=\s*\[\s*\]\s*(?:noexcept\s*)?\{", seams
-    )
+    # R1.3: HERD_MUSA_GDN_FUSE_CONV_SEQS4 defaults ON with strict 1|0 fail-closed abort (Wave CDM-9C2)
     s4b_pos = seams.find('"HERD_MUSA_GDN_FUSE_CONV_SEQS4"')
     if s4b_pos < 0:
         rep.add("R1", "R1.3: missing HERD_MUSA_GDN_FUSE_CONV_SEQS4 in seams.cpp")
@@ -521,8 +567,8 @@ def audit_r1_s4_convergence(
         else:
             lam_body = seams[lam_open + 1 : lam_close]
             for env_v, expected in [
-                (None, False), ("", False), ("0", False), ("1", True),
-                ("2", False), ("true", False), (" 1", False),
+                (None, True), ("1", True), ("0", False),
+                ("", "ABORT"), ("2", "ABORT"), ("true", "ABORT"), (" 1", "ABORT"),
             ]:
                 try:
                     got = eval_bool_env_lambda(lam_body, "HERD_MUSA_GDN_FUSE_CONV_SEQS4", env_v)
@@ -532,7 +578,7 @@ def audit_r1_s4_convergence(
                 if got != expected:
                     rep.add(
                         "R1",
-                        f"R1.3: HERD_MUSA_GDN_FUSE_CONV_SEQS4({env_v!r}) returned {got}, expected {expected} (must default OFF!)",
+                        f"R1.3: HERD_MUSA_GDN_FUSE_CONV_SEQS4({env_v!r}) returned {got}, expected {expected} (strict 1|0 default ON!)",
                     )
 
     # R1.4: imma_musa_wo_r4_sk4_enabled() defaults OFF (explicit =1 opt-in)
@@ -1642,10 +1688,13 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session)
     } catch (...) { return false; }
 }
 
-extern "C" bool herd_imma_gdn_mixed2_conv_gates_seqs4() {
-    static const bool enabled = [] {
+static inline bool musa_gdn_fuse_conv_seqs4_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("HERD_MUSA_GDN_FUSE_CONV_SEQS4");
-        return v && v[0] == '1' && v[1] == '\0';
+        if (!v || (v[0] == '1' && v[1] == '\0')) return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        std::fprintf(stderr, "[herd-musa] invalid HERD_MUSA_GDN_FUSE_CONV_SEQS4='%s'\n", v);
+        std::abort();
     }();
     return enabled;
 }
@@ -1789,11 +1838,14 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session)
     } catch (...) { return false; }
 }
 
-extern "C" bool herd_imma_gdn_mixed2_conv_gates_seqs4() {
-    static const bool enabled = [] {
+static inline bool musa_gdn_fuse_conv_seqs4_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("HERD_MUSA_GDN_FUSE_CONV_SEQS4");
-        if (!v) return false;
-        return v[0] == '1' && v[1] == '\0';
+        if (!v) return true;
+        if (std::strcmp(v, "1") == 0) return true;
+        if (std::strcmp(v, "0") == 0) return false;
+        std::fprintf(stderr, "invalid HERD_MUSA_GDN_FUSE_CONV_SEQS4=%s\n", v);
+        std::abort();
     }();
     return enabled;
 }
@@ -1878,7 +1930,7 @@ MUTANTS: Tuple[MutantSpec, ...] = (
     MutantSpec("M02_G_ZERO_BROKEN", "R1", "repack", "if (v[0] == '0' && v[1] == '\\0') return 0;", "if (v[0] == '0' && v[1] == '\\0') return 1;", "GDN group ignores =0"),
     MutantSpec("M03_G_INVALID_TO_3", "R1", "repack", "return 1;\n    }();", "return 3;\n    }();", "GDN group invalid fallback returns 3"),
     MutantSpec("M04_SEQS4_LB_4", "R1", "repack", "__launch_bounds__(256, 2)", "__launch_bounds__(256, 4)", "seqs4 retains (256,4) 32B LMEM spill"),
-    MutantSpec("M05_S4B_DEFAULT_ON", "R1", "seams", "return v && v[0] == '1' && v[1] == '\\0';", "return !v || v[0] != '0';", "HERD_MUSA_GDN_FUSE_CONV_SEQS4 still defaults ON"),
+    MutantSpec("M05_S4B_SILENT_GARBAGE", "R1", "seams", "if (v[0] == '0' && v[1] == '\\0') return false;", "return v[0] != '0';", "HERD_MUSA_GDN_FUSE_CONV_SEQS4 silently accepts invalid values instead of aborting"),
     MutantSpec("M06_S4C_DEFAULT_ON", "R1", "u4", "return v && v[0] == '1' && v[1] == '\\0';", "return !(v && v[0] == '0');", "HERD_MUSA_WO_R4_SK4 still defaults ON"),
     MutantSpec("M07_KEEP1_NO_DEFER", "R2", "seams",
                "defer_st1->items[defer_st1->n++] = {e1->state_, S[idx].snap1, bytes};",

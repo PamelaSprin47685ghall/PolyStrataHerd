@@ -233,8 +233,31 @@ def check_u4_expert_sources(hpp_text: str, hip_text: str) -> None:
             "MUSA U4 experts must perform in-register 0x0F0F0F0F nibble unpacking")
     require("uint4" in musa_code, "MUSA U4 experts must use 128-bit uint4 coalesced loads")
     require("__activemask(" not in musa_code, "MUSA U4 experts must NEVER call __activemask()")
-    require("cudaMalloc(" not in musa_code and "musaMalloc(" not in musa_code,
-            "ZERO-DUPLICATE/ZERO-ALLOC VIOLATION: imma_u4_experts.hip must NEVER call cudaMalloc/musaMalloc")
+    # Allow ONLY capture-guarded one-time per-device persistent scratch helpers paired with imma_release_u4_scratch
+    allowed_scratch_helpers = ("imma_moe_h_preq_scratch", "imma_gdn_scale_cx_scratch", "imma_u3_r8_16row_scratch")
+    musa_no_scratch = musa_code
+    for hname in allowed_scratch_helpers:
+        m_h = re.search(rf"static\s+uint8_t\s*\*\s*{hname}\s*\([^)]*\)[^;{{]*\{{", musa_no_scratch)
+        if m_h:
+            depth = 0
+            end_i = m_h.end() - 1
+            for j in range(m_h.end() - 1, len(musa_no_scratch)):
+                if musa_no_scratch[j] == "{":
+                    depth += 1
+                elif musa_no_scratch[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_i = j + 1
+                        break
+            hblk = musa_no_scratch[m_h.start():end_i]
+            require("cudaStreamIsCapturing" in hblk,
+                    f"CAPTURE-SAFETY VIOLATION: {hname} must guard cudaMalloc with cudaStreamIsCapturing")
+            musa_no_scratch = musa_no_scratch[:m_h.start()] + musa_no_scratch[end_i:]
+    require("cudaMalloc(" not in musa_no_scratch and "musaMalloc(" not in musa_no_scratch,
+            "ZERO-DUPLICATE/ZERO-ALLOC VIOLATION: imma_u4_experts.hip hot/launch paths must NEVER call cudaMalloc/musaMalloc")
+    if "cudaMalloc(" in musa_code:
+        require("imma_release_u4_scratch(" in hpp_text and "imma_release_u4_scratch(" in musa_code,
+                "MYSTERY-2 VIOLATION: persistent scratch helpers must have symmetric imma_release_u4_scratch teardown")
 
     for label, defs in (("CUDA", {"__CUDACC__"}), ("HIP", {"__HIPCC__", "STRATA_USE_HIP", "__HIP_PLATFORM_AMD__"})):
         other = preprocess_conditional(hip_text, defs)

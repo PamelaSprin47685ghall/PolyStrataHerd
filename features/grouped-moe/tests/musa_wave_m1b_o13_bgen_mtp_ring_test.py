@@ -37,9 +37,11 @@ Ordered Requirement Vector (N=12 -> physically meaningful subsets of 2^N, error-
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import pathlib
 import re
 import sys
+import tempfile
 import unittest
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -167,6 +169,22 @@ def extract_function_body(clean_src: str, sig_pattern: str) -> Optional[str]:
     return None
 
 
+def local_lambda(body: str, name: str) -> str:
+    decl = re.search(rf"\bauto\s+{name}\s*=\s*\[[^\]]*\]\s*(?:\([^)]*\)\s*)?{{", body)
+    if not decl:
+        raise ValueError(f"missing local lambda: {name}")
+    return extract_brace_block(body, decl.end() - 1)
+
+
+def expand_native_waits(body: str) -> str:
+    """Use the real local callback at each wait site, not its name as a fence."""
+    call = re.compile(r"\bwait_native_draft\s*\(\s*\)\s*;")
+    if not call.search(body):
+        return body
+    wrapper = local_lambda(body, "wait_native_draft")
+    return call.sub(lambda _: wrapper, body)
+
+
 def find_enclosing_if_conditions(block: str, target_pos: int) -> List[str]:
     """Return all `if (<cond>)` expressions whose controlled statement/block covers target_pos."""
     conds: List[str] = []
@@ -273,6 +291,8 @@ def audit_r2_bgen_mtp_ring(clean_src: str) -> List[Tuple[str, str]]:
     if body is None or fn_pos is None:
         return [("R2_FUNC_MISSING", "musa_sym_pp_bgen_mtp_tiktok() definition not found")]
 
+    body = expand_native_waits(body)
+
     # MUSA build guard wrapping tiktok
     prefix = clean_src[: fn_pos.start()]
     if len(re.findall(r"#\s*if[^\n]*__MUSA_BUILD__", prefix)) == 0:
@@ -310,7 +330,7 @@ def audit_r2_bgen_mtp_ring(clean_src: str) -> List[Tuple[str, str]]:
     else:
         # R2.c: cudaEventSynchronize(ev_dr) must exist (for N==2) AND be strictly gated to N==2
         ev_syncs = list(re.finditer(r"\bcudaEventSynchronize\s*\(\s*(\w+)\s*\)", steady_loop))
-        if not ev_syncs:
+        if not any(call.group(1) == "ev_dr" for call in ev_syncs):
             errs.append(("R2_N2_EVDR_SYNC_MISSING", "missing cudaEventSynchronize(ev_dr) for N==2 path"))
         else:
             scope_for_flags = body[:steady_start] + "\n" + steady_loop
@@ -1466,6 +1486,85 @@ class TestWaveM1BO13SourceAudit(unittest.TestCase):
     def test_r3_step4_2slot_event_contract(self) -> None:
         errs = audit_r3_step4_2slot_event(self.clean_src)
         self.assertEqual(errs, [], f"R3 step4 2-slot event violations: {errs}")
+
+
+    def test_native_pick_publication_at_event_not_stream_completion(self) -> None:
+        """Run the actual wait and pick consumers at every profiling level."""
+        name = 'musa_wave_m3_o13b_packed_tiktok_test'
+        packed = importlib.import_module(f'.{name}', __package__) if __package__ else importlib.import_module(name)
+        controller = extract_function_body(self.clean_src, r'\bbool\s+musa_sym_pp_bgen_mtp_tiktok\s*\(')
+        self.assertIsNotNone(controller)
+        program = packed.PACKED_COMPLETION_WITNESS.split('@PROFILE_INCLUDE@', 1)[0] + '@PROFILE_INCLUDE@\n'
+        program += 'static void bgen_check_cuda(cudaError_t rc, const char* operation) ' + extract_function_body(
+            self.clean_src, r'\bvoid\s+bgen_check_cuda\s*\(')
+        program += r'''
+        namespace bp = bgen_prof;
+        int main(int argc, char** argv) {
+            mode = argv[1];
+            bp::BgenBurstProfile prof("b2_g1", 2, bp::level(), false);
+            auto beat = prof.steady_beat();
+            Stream stream{1};
+            Event event;
+            auto ev_dr = &event;
+            struct Pick { int token = poison; };
+            struct Engine { Pick h_picks_[5]; } gpu;
+            auto* e1 = &gpu;
+            const std::string_view scenario = mode;
+            const bool single = scenario.substr(0, 6) == "single";
+            const int dr0_dst = scenario == "single" || scenario == "single-fail" ? 2 : 3;
+            const int kDr1Dst = 4;
+            if (scenario == "single-fail") mode = "first-wait";
+            int g_next = -1, g_next2 = -1;
+            bool row0_preloaded = false;
+            int e0 = 0, mb_cur = 0;
+            struct { int next = 11; } sl_cur;
+            auto sym_pp_preload_stage0_row0 = [&](int*, int, int) { return waits == 0; };
+            auto stage0_with_profile = [&](auto&& launch) @STAGE0@;
+            auto wait_native_draft = [&] @WAIT@;
+            for (bool ok : {false, true}) {
+                int calls = 0;
+                require(stage0_with_profile([&]{ ++calls; return ok; }) == ok && calls == 1,
+                        "verification failure or success was not forwarded exactly once");
+            }
+            for (int step = 0; step < (single ? 1 : 2); ++step) {
+                const bool has_dr = single, has_dr0 = !single && step == 0, has_dr1 = step == 1;
+                const int slot = step ? kDr1Dst : dr0_dst;
+                stream.jobs.emplace_back([&, slot]{ gpu.h_picks_[slot].token = 100 + slot; });
+                draft_kind = step ? "second" : "first";
+                cudaSetDevice(1);
+                require(cudaEventRecord(ev_dr, &stream) == cudaSuccess, "event record failed");
+                bool later = false;
+                stream.jobs.emplace_back([&]{ later = true; });
+                cudaSetDevice(0);
+                bool error = false;
+                try {
+                    @READS@
+                } catch (const std::runtime_error&) { error = true; }
+                bool must_fail = mode == (step ? "second-wait" : "first-wait");
+                require(error == must_fail && waits == step + 1 && !later, "incorrect completion fence");
+                require((step ? g_next2 : g_next) == (must_fail ? -1 : 100 + slot), "read stale draft");
+                if (must_fail) break;
+                stream.finish(stream.jobs.size());
+            }
+        }
+        '''
+        m_native_n2 = re.search(r'\belse\s+if\s*\(\s*N\s*==\s*2\s*\)\s*\{', controller)
+        native_scope = extract_brace_block(controller, m_native_n2.end() - 1) if m_native_n2 else controller
+        consumers = []
+        for flag in ('has_dr', 'has_dr0', 'has_dr1'):
+            match = re.search(rf'\bif\s*\(\s*{flag}\s*\)\s*\{{', native_scope)
+            self.assertIsNotNone(match, flag)
+            consumers.append(match[0][:-1] + extract_brace_block(native_scope, match.end() - 1))
+        program = (program.replace('@STAGE0@', local_lambda(controller, 'stage0_with_profile'))
+                   .replace('@WAIT@', local_lambda(controller, 'wait_native_draft'))
+                   .replace('@READS@', '\n'.join(consumers)))
+        with tempfile.TemporaryDirectory() as work:
+            exe = packed.bgen_witness(self, work, 'native-wait', program)
+            for level in (None, '1', '2'):
+                for case in ('single', 'single-fail', 'single-wide', 'pair', 'first-wait', 'second-wait'):
+                    with self.subTest(level=level, case=case):
+                        run = packed.run_bgen_witness(exe, case, level)
+                        self.assertEqual(run.returncode, 0, run.stderr)
 
 
 class TestWaveM1BO13RingCCTSimulation(unittest.TestCase):

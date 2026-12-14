@@ -633,23 +633,29 @@ def _audit_draft_kernel_fn(
     # --- R01: Signature & poka-yoke default ---
     if len(params) < 2:
         return [f"R01_{tag}_SIG_SHORT: `{fn_name}` has fewer than 2 parameters"]
+    # DRBT accepts a ninth argument: per-sequence offsets into the hidden
+    # state ring. Do not mistake its default for the ownership policy.
+    if tag == "DRBT" and len(params) == 9:
+        kind, _, default = parse_param(params.pop())
+        if not re.fullmatch(r"(?:const int|int const)\s*\*", kind) or default != "nullptr":
+            errs.append("R01_DRBT_SIG: optional hidden offsets must default to nullptr")
     prev_type, _, _ = parse_param(params[-2])
     last_type, need_own_param, last_default = parse_param(params[-1])
     if last_type != "bool" or not need_own_param:
         errs.append(
-            f"R01_{tag}_SIG: trailing parameter of `{fn_name}` must be `bool <name> = "
+            f"R01_{tag}_SIG: ownership parameter of `{fn_name}` must be `bool <name> = "
             f"{str(expected_default).lower()}`, got `{params[-1]}`"
         )
         return errs
     if prev_type != expected_prev_param_type:
         errs.append(
-            f"R01_{tag}_SIG_PREV: penultimate parameter of `{fn_name}` must have type "
+            f"R01_{tag}_SIG_PREV: parameter preceding ownership in `{fn_name}` must have type "
             f"`{expected_prev_param_type}`, got `{params[-2]}`"
         )
     expected_def_str = "true" if expected_default else "false"
     if last_default != expected_def_str:
         errs.append(
-            f"R01_{tag}_DEFAULT: `{fn_name}` trailing bool `{need_own_param}` must default to "
+            f"R01_{tag}_DEFAULT: `{fn_name}` bool `{need_own_param}` must default to "
             f"`{expected_def_str}` (poka-yoke), got `{last_default}`"
         )
 
@@ -688,10 +694,14 @@ def _audit_draft_kernel_fn(
         return errs
 
     before_tail = graph_body[: m_tail.start()].rstrip()
-    m_set = re.search(r"g_allow_defer_moe_combine\s*=\s*([^;]+);\s*$", before_tail)
-    if not m_set:
+    # DOWN and the tail must see the same policy. If the graph includes a
+    # card projection, the last assignment has to precede that projection.
+    assignments = list(re.finditer(r"\bg_allow_defer_moe_combine\s*=\s*([^;]+);", before_tail))
+    m_set = assignments[-1] if assignments else None
+    card = re.search(r"\be->moe_card\s*\(", before_tail)
+    if not m_set or (card and card.start() < m_set.end()):
         errs.append(
-            f"R04_DEFER_BRACKET_{tag}: statement immediately before `e->layer_tail(...)` must assign "
+            f"R04_DEFER_BRACKET_{tag}: before DOWN and `e->layer_tail(...)` must assign "
             f"`g_allow_defer_moe_combine = <defer_head>`"
         )
     else:

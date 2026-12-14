@@ -1143,7 +1143,11 @@ def audit_attention_overhaul_source(src: str, *, wave_m3_slc: bool = False) -> s
         defects.add("DEFECT_NO_EARLY_OUT_BEFORE_QR")
     else:
         # Check that acc float2 write (8192B) is guarded against empty splits (not unconditionally executed on empty split)
-        acc_write = re.search(r"reinterpret_cast<\s*float2\s*\*>\s*\([^)]*record\s*\(", scan.body)
+        acc_write = re.search(
+            r"reinterpret_cast<\s*float2\s*\*>\s*\([^)]*record\s*\(|"
+            r"record\s*\([^;]*\+\s*2\s*;[\s\S]{0,120}?reinterpret_cast<\s*float2\s*\*>",
+            scan.body,
+        )
         if not acc_write:
             defects.add("DEFECT_NO_EARLY_OUT_BEFORE_QR")
         else:

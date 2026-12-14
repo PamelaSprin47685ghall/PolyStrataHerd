@@ -786,34 +786,39 @@ def check_source_contracts(files: dict[str, str]) -> None:
         kbody = extract_brace_block(hip_musa, f"{kname}(")
         # R4 hard red line: ZERO local stack arrays in EVERY Raw-FP16 __global__ kernel!
         assert_zero_local_arrays(kbody, kname)
+        eff_kbody = kbody
+        if "leap_q4_gdn_raw_fp16_head32_512_musa_body<" in kbody:
+            bbody = extract_brace_block(hip_musa, "leap_q4_gdn_raw_fp16_head32_512_musa_body(")
+            assert_zero_local_arrays(bbody, "leap_q4_gdn_raw_fp16_head32_512_musa_body")
+            eff_kbody = kbody + "\n" + bbody
         # Check if this is the main 32-CTA x 512T GDN state kernel (not just a small fp16<->fp32 converter)
         is_state_kern = bool(
-            re.search(r"snap_state|leap_snap_of", kbody)
-            or re.search(r"o_norm", kbody)
-            or re.search(r"k_heads", kbody)
+            re.search(r"snap_state|leap_snap_of", eff_kbody)
+            or re.search(r"o_norm", eff_kbody)
+            or re.search(r"k_heads", eff_kbody)
         )
         if is_state_kern:
             found_512_gdn_kern = True
             # R2: MUST use h % k_heads, MUST NOT use h / 2 or h >> 1 for hk!
-            assert re.search(r"\bhk\s*=\s*\w+\s*%\s*k_heads\b|\b\w+\s*%\s*k_heads\b", kbody), (
+            assert re.search(r"\bhk\s*=\s*\w+\s*%\s*k_heads\b|\b\w+\s*%\s*k_heads\b", eff_kbody), (
                 f"R2 VIOLATION in {kname}: must compute key head via `h % k_heads`"
             )
-            assert not re.search(r"\bhk\s*=\s*\w+\s*(?:/\s*2|>>\s*1)\b", kbody), (
+            assert not re.search(r"\bhk\s*=\s*\w+\s*(?:/\s*2|>>\s*1)\b", eff_kbody), (
                 f"R2 VIOLATION in {kname}: FORBIDDEN wrong head map `h / 2` or `h >> 1` (must be `h % k_heads`)"
             )
             # R4: Must use __half2 / half2 / uint4 vectorized FP16 state access
-            assert re.search(r"__half2|half2|__half22float2|__float22half2_rn|__half2float", kbody), (
+            assert re.search(r"__half2|half2|__half22float2|__float22half2_rn|__half2float", eff_kbody), (
                 f"R4/R8 VIOLATION in {kname}: must load/store FP16 state via __half2/half intrinsics"
             )
             # R5: Must support snap_state snapshots via leap_snap_of (popcount offset)
-            assert "leap_snap_of" in kbody and re.search(r"snap_state|snap", kbody), (
+            assert "leap_snap_of" in eff_kbody and re.search(r"snap_state|snap", eff_kbody), (
                 f"R5/R8 VIOLATION in {kname}: must write snapshots via leap_snap_of() for window/keep() rollback"
             )
             # R6: Must compute o_norm + output gate (output_sigmoid) + optional out_q8
-            assert "o_norm" in kbody and re.search(r"dev_output_gate|output_sigmoid|dev_sigmoid", kbody), (
+            assert "o_norm" in eff_kbody and re.search(r"dev_output_gate|output_sigmoid|dev_sigmoid", eff_kbody), (
                 f"R6/R8 VIOLATION in {kname}: must fuse RMSNorm * o_norm * output_gate(z, output_sigmoid)"
             )
-            assert re.search(r"out_q8|out_xq|leap_q8_put", kbody), (
+            assert re.search(r"out_q8|out_xq|leap_q8_put", eff_kbody), (
                 f"R6/R8 VIOLATION in {kname}: must support optional out_q8 / LeapQ8Block output quantization"
             )
             # R8: Launch site must use 512 threads and v_heads CTAs (32 CTAs x 512T = 16,384 threads on S80!)

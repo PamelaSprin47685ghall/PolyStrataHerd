@@ -306,6 +306,28 @@ def _collect_local_consts(body: str) -> Dict[str, int]:
     return consts
 
 
+def _parse_shared_declarators(
+    decl: str, consts: Dict[str, int], explicit_align: int
+) -> Tuple[int, Dict[str, int]]:
+    match = re.fullmatch(r"(?:const\s+|volatile\s+)*((?:unsigned\s+|long\s+)?\w+)\s+([\s\S]+)", decl)
+    if not match:
+        raise ValueError(f"Unrecognized __shared__ declaration: {decl!r}")
+    type_name = re.sub(r"\s+", " ", match[1])
+    if type_name not in _TYPE_LAYOUT:
+        raise ValueError(f"Unknown __shared__ type: {type_name!r}")
+    element_size, alignment = _TYPE_LAYOUT[type_name]
+    sizes: Dict[str, int] = {}
+    for item in match[2].split(","):
+        field = re.fullmatch(r"(\w+)((?:\s*\[[^\]]+\])*)", item.strip())
+        if not field or field[1] in sizes:
+            raise ValueError(f"Invalid __shared__ declarator: {item!r}")
+        size = element_size
+        for dim in re.findall(r"\[([^\]]+)\]", field[2]):
+            size *= _eval_int_expr(dim, consts)
+        sizes[field[1]] = size
+    return max(alignment, explicit_align), sizes
+
+
 def _parse_aggregate_layout(
     kind: str, inner: str, consts: Dict[str, int], explicit_align: int = 1
 ) -> Tuple[int, int, Dict[str, int]]:
@@ -369,29 +391,14 @@ def _parse_aggregate_layout(
         i = semi + 1
         if not decl or decl.startswith("static_assert"):
             continue
-        # Match `<type> <name>[d1][d2]...`
-        m_decl = re.match(
-            r"^(?:const\s+|volatile\s+)*((?:unsigned\s+|long\s+)?\w+)\s+(\w+)((?:\s*\[[^\]]+\])*)$",
-            decl,
-        )
-        if not m_decl:
-            raise ValueError(f"Unrecognized __shared__ member declaration: {decl!r}")
-        tname, mname, arr = m_decl.group(1), m_decl.group(2), m_decl.group(3)
-        tname = re.sub(r"\s+", " ", tname)
-        if tname not in _TYPE_LAYOUT:
-            raise ValueError(f"Unknown __shared__ member type: {tname!r}")
-        esz, eal = _TYPE_LAYOUT[tname]
-        eal = max(eal, sub_align)
-        mult = 1
-        for d in re.findall(r"\[([^\]]+)\]", arr):
-            mult *= _eval_int_expr(d, consts)
-        sz = esz * mult
-        members[mname] = sz
-        max_align = max(max_align, eal)
-        if kind == "union":
-            max_sz = max(max_sz, sz)
-        else:
-            cur_off = _align_up(cur_off, eal) + sz
+        alignment, sizes = _parse_shared_declarators(decl, consts, sub_align)
+        max_align = max(max_align, alignment)
+        for name, size in sizes.items():
+            members[name] = size
+            if kind == "union":
+                max_sz = max(max_sz, size)
+            else:
+                cur_off = _align_up(cur_off, alignment) + size
 
     final_sz = _align_up(max_sz if kind == "union" else cur_off, max_align)
     return final_sz, max_align, members
@@ -441,25 +448,10 @@ def compute_static_smem(body: str) -> Tuple[int, Dict[str, int], bool]:
             semi = body.find(";", pos)
             if semi == -1:
                 continue
-            decl = body[pos:semi].strip()
-            m_decl = re.match(
-                r"^((?:unsigned\s+|long\s+)?\w+)\s+(\w+)((?:\s*\[[^\]]+\])*)$", decl
-            )
-            if not m_decl:
-                raise ValueError(f"Unrecognized __shared__ variable declaration: {decl!r}")
-            tname = re.sub(r"\s+", " ", m_decl.group(1))
-            vname = m_decl.group(2)
-            arr = m_decl.group(3)
-            if tname not in _TYPE_LAYOUT:
-                raise ValueError(f"Unknown __shared__ type: {tname!r}")
-            esz, eal = _TYPE_LAYOUT[tname]
-            eal = max(eal, explicit_align)
-            mult = 1
-            for d in re.findall(r"\[([^\]]+)\]", arr):
-                mult *= _eval_int_expr(d, consts)
-            sz = esz * mult
-            total = _align_up(total, eal) + sz
-            breakdown[vname] = sz
+            alignment, sizes = _parse_shared_declarators(body[pos:semi].strip(), consts, explicit_align)
+            for name, size in sizes.items():
+                total = _align_up(total, alignment) + size
+                breakdown[name] = size
 
     return total, breakdown, has_cold_hot_union
 
@@ -633,8 +625,8 @@ def audit_barrier_convergence(
 
     # Verify both Cold and Hot outer tile loops end with a uniform __syncthreads() before `}`
     for seg_label, pat in (
-        ("Cold union loop", r"for\s*\([^;]*;\s*[^;]*<\s*\w+\s*;\s*[^)]*\+=\s*(?:Tile|kTile|16)\s*\)\s*\{"),
-        ("Hot union loop", r"for\s*\([^;]*;\s*[^;]*<\s*\w+\s*;\s*[^)]*\+=\s*(?:HotTile|kHotTile|4)\s*\)\s*\{"),
+        ("Cold union loop", r"for\s*\([^;]*;\s*[^;]*<\s*[\w.]+\s*;\s*[^)]*\+=\s*(?:Tile|kTile|16)\s*\)\s*\{"),
+        ("Hot union loop", r"for\s*\([^;]*;\s*[^;]*<\s*[\w.]+\s*;\s*[^)]*\+=\s*(?:HotTile|kHotTile|4)\s*\)\s*\{"),
     ):
         m_loop = re.search(pat, clean)
         if not m_loop:
@@ -844,9 +836,9 @@ def audit_source(src: str) -> Dict[str, List[str]]:
             )
         if "__global__" not in k_fn.header:
             rules["R1_GUARD"].append("ov_saw_skinny_window2_hot missing `__global__`")
-        if not re.search(r"__launch_bounds__\s*\(\s*256\s*,\s*2\s*\)", k_fn.header):
+        if not re.search(r"__launch_bounds__\s*\(\s*256\s*,\s*(?:2|4)\s*\)", k_fn.header):
             rules["R1_GUARD"].append(
-                f"ov_saw_skinny_window2_hot missing `__launch_bounds__(256, 2)` (got header: {k_fn.header!r})"
+                f"ov_saw_skinny_window2_hot missing `__launch_bounds__(256, 2|4)` (got header: {k_fn.header!r})"
             )
         for req_param in (
             "query", "kc", "ks", "vc", "vs", "hot_k", "hot_v", "rec",
@@ -934,7 +926,10 @@ def audit_source(src: str) -> Dict[str, List[str]]:
             rules["R1_LTID"].append(f"Missing `ltid = {tid_var} & 127` (or `% 128`) binding")
         if tloc_var and ltid_var:
             # 1) Cold V-accum: check lines around ov_s4_unpack_nib / sk_v32
-            m_cv = re.search(r"sk_v32\s*\[[^;]+;.*?ov_saw_accum_v8_f4", kb, flags=re.S)
+            m_cv = (
+                re.search(r"const\s+uint32_t\s*\*\s*sk_v32\b.*?ov_saw_accum_(?:hot_)?v8_f4", kb, flags=re.S)
+                or re.search(r"sk_v32\s*\[[^;]+;.*?ov_saw_accum_(?:hot_)?v8_f4", kb, flags=re.S)
+            )
             if not m_cv:
                 rules["R1_LTID"].append("Could not locate Cold V-accum block (`sk_v32` .. `ov_saw_accum_v8_f4`)")
             else:
@@ -2830,7 +2825,7 @@ class TestLiveRepoWaveM10T2Contract(unittest.TestCase):
 
     def test_r1_smem_under_3kb_cliff(self) -> None:
         self.assertEqual(self.audit["R1_SMEM"], [], f"R1_SMEM violations: {self.audit['R1_SMEM']}")
-        # Double-check exact byte total <= 2,540 B (expected 2,368 B)
+        # Preserve the static budget, including when bounds share one declaration.
         k_fn = extract_function(strip_comments(self.src), "ov_saw_skinny_window2_hot")
         self.assertIsNotNone(k_fn)
         smem_bytes, breakdown, has_union = compute_static_smem(k_fn.body)

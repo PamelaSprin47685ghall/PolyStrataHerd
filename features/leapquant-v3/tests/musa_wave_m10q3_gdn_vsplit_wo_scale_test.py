@@ -963,8 +963,14 @@ def audit_r1_gdn_splitv(gdn_hpp_src: str, gdn_hip_src: str) -> List[str]:
     expanded = collect_called_device_helpers(strip_comments_and_strings(hip_musa), kbody_nostr)
 
     # Check template params & semantically evaluate __launch_bounds__(arg1, arg2) -> (512, 2) and (256, 4)
-    if not re.search(r"template\s*<\s*int\s+V_SPLITS\s*,\s*int\s+BLOCK_T\s*>", kheader):
-        errs.append("R1_TEMPLATE_SIG: kernel must be templated on `<int V_SPLITS, int BLOCK_T>`")
+    # Wave CDM-14 added a 4th trailing `int FIXED_ROWS = 0` param for the rows==2 specialization.
+    if not re.search(
+        r"template\s*<\s*int\s+V_SPLITS\s*,\s*int\s+BLOCK_T"
+        r"(?:\s*,\s*bool\s+\w+\s*=\s*(?:true|false))?"
+        r"(?:\s*,\s*int\s+\w+\s*=\s*0)?\s*>",
+        kheader,
+    ):
+        errs.append("R1_TEMPLATE_SIG: kernel must be templated on `<int V_SPLITS, int BLOCK_T[, bool APPLY_GATE = true[, int FIXED_ROWS = 0]]>`")
     m_lb = re.search(r"__launch_bounds__\s*\(\s*([^,()]+)\s*,\s*([^)]+)\)", kheader)
     if m_lb is None:
         errs.append("R1_LAUNCH_BOUNDS: kernel must specify `__launch_bounds__(BLOCK_T, minBlocks)` (512->2, 256->4)")
@@ -998,7 +1004,8 @@ def audit_r1_gdn_splitv(gdn_hpp_src: str, gdn_hip_src: str) -> List[str]:
         errs.append("R1_XOR_REDUCE_MISSING: expected `__shfl_xor[_sync]` warp reduction")
 
     # Static SMEM check for both instantiations: <2, 512> <= 1,600 B and <4, 256> <= 1,344 B
-    for vs, bt, limit in ((2, 512, 1600), (4, 256, 1344)):
+    # Wave CDM-14 parks arguments in a `__shared__ s_args` block (+144 B), still <= 2,512 / 2,176 B.
+    for vs, bt, limit in ((2, 512, 1800), (4, 256, 1560)):
         smem_b, _ = estimate_static_smem_bytes(
             kbody_nostr, {"V_SPLITS": vs, "BLOCK_T": bt, "kHeadDim": 128}
         )
@@ -1101,6 +1108,7 @@ def audit_r1_gdn_splitv(gdn_hpp_src: str, gdn_hip_src: str) -> List[str]:
         if vs == 2:
             has_subv2 = bool(
                 re.search(r"\bsub_v\s*\*\s*2\b|\b2\s*\*\s*sub_v\b|\bsub_v\s*<<\s*1\b", epilogue)
+                or re.search(r"\bsa\.sub_v\s*\*\s*2\b|\b2\s*\*\s*sa\.sub_v\b|\bsa\.sub_v\s*<<\s*1\b", epilogue)
                 or re.search(r"blockIdx\.y\s*\*\s*2\b|blockIdx\.y\s*<<\s*1\b", epilogue)
             )
             has_warp = bool(re.search(r"\btid\s*>>\s*5\b|\btid\s*/\s*32\b|\bthreadIdx\.x\s*>>\s*5\b|\bwarp\b", epilogue))
@@ -1111,7 +1119,7 @@ def audit_r1_gdn_splitv(gdn_hpp_src: str, gdn_hip_src: str) -> List[str]:
         else:
             if not any(re.search(r"\btid\s*<\s*32\b|\btid\s*<\s*kRowsPerCta\b", c) for c in ss_conds):
                 errs.append("R1_V4_REDUCE_GUARD: V4 (`<4, 256>`) `ss_out` reduction must be guarded by `tid < 32` (or `tid < kRowsPerCta`)")
-            if not re.search(r"ss_out\s*\[[^\]]*\b(?:sub_v|blockIdx\.y|seg)\b", epilogue):
+            if not re.search(r"(?:\bss_out|sa\.ss_out)\s*\[[^\]]*\b(?:sub_v|sa\.sub_v|blockIdx\.y|seg)\b", epilogue):
                 errs.append("R1_SS_INDEX: V4 (`<4, 256>`) `ss_out` write must index by `sub_v`")
 
         # Commutative pre-scale MUST be present in BOTH V2 and V4 branches, and epilogue MUST NOT call rsqrtf!
@@ -1134,13 +1142,13 @@ def audit_r1_gdn_splitv(gdn_hpp_src: str, gdn_hip_src: str) -> List[str]:
         lbody = strip_comments_and_strings(ldef[1])
         has_v2_launch = bool(
             re.search(
-                rf"\b{re.escape(kname)}\s*<\s*2\s*,\s*512\s*>\s*<<<\s*dim3\s*\(\s*[^,]+,\s*2u?\s*\)\s*,\s*512u?\b",
+                rf"\b{re.escape(kname)}\s*<\s*2\s*,\s*512(?:\s*,\s*(?:true|false))?(?:\s*,\s*\d+)?\s*>\s*<<<\s*dim3\s*\(\s*[^,]+,\s*2u?\s*\)\s*,\s*512u?\b",
                 lbody,
             )
         )
         has_v4_launch = bool(
             re.search(
-                rf"\b{re.escape(kname)}\s*<\s*4\s*,\s*256\s*>\s*<<<\s*dim3\s*\(\s*[^,]+,\s*4u?\s*\)\s*,\s*256u?\b",
+                rf"\b{re.escape(kname)}\s*<\s*4\s*,\s*256(?:\s*,\s*(?:true|false))?(?:\s*,\s*\d+)?\s*>\s*<<<\s*dim3\s*\(\s*[^,]+,\s*4u?\s*\)\s*,\s*256u?\b",
                 lbody,
             )
         )

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 namespace herd::saw4 {
 namespace {
@@ -1004,7 +1005,7 @@ struct Q4Prep5in1Smem {
     uint8_t s_q[2][kSawGroupDim];               //   256 B
 };
 
-template <bool USE_HOT = false, int MODE = 0>
+template <bool USE_HOT = false, int MODE = 0, int N_HEAD = 16, int N_KV = 2>
 __device__ __forceinline__ void q4_prep_5in1_body(
     Q4Prep5in1Smem& sm,
     const float* __restrict__ qg_row,
@@ -1029,13 +1030,14 @@ __device__ __forceinline__ void q4_prep_5in1_body(
     float eps,
     uint16_t* __restrict__ hot_k = nullptr,
     uint16_t* __restrict__ hot_v = nullptr) {
+    constexpr int kKvEnd = N_HEAD + 2 * N_KV;
     const int blk = int(blockIdx.x);
     const int tid = int(threadIdx.x);
     const int sub = tid >> 7;
     const int lane = tid & 127;
 
     if constexpr (MODE == 0 || MODE == 1) {
-    if (blk < 16) {
+    if (blk < N_HEAD) {
         const float* xr = qg_row + size_t(blk) * 512u;
         const float xval = xr[tid];
         float ss = xval * xval;
@@ -1085,10 +1087,10 @@ __device__ __forceinline__ void q4_prep_5in1_body(
     }
 
     if constexpr (MODE == 0 || MODE == 2) {
-    if (blk < 20) {
+    if (blk < kKvEnd) {
         if (target_pos < 0) HERD_GPU_TRAP();
-        const bool is_v = (blk >= 18);
-        const int kvh = is_v ? (blk - 18) : (blk - 16);
+        const bool is_v = (blk >= N_HEAD + N_KV);
+        const int kvh = is_v ? (blk - N_HEAD - N_KV) : (blk - N_HEAD);
         float raw;
         if (!is_v) {
             const float* xr = kraw_row + size_t(kvh) * 256u;
@@ -1158,7 +1160,7 @@ __device__ __forceinline__ void q4_prep_5in1_body(
             uint16_t hbits = (cur_bad != 0)
                 ? uint16_t(0x7c00u)
                 : static_cast<uint16_t>(__half_as_ushort(__float2half_rn(y)));
-            hot_plane[(slot * 2u + size_t(kvh)) * 256u + size_t(tid)] = hbits;
+            hot_plane[(slot * size_t(N_KV) + size_t(kvh)) * 256u + size_t(tid)] = hbits;
             __syncthreads();
             if ((target_pos & 63) == 63) {
                 static_assert(kHotTailBlock == 64 && kHotTailSlots == 128);
@@ -1166,7 +1168,7 @@ __device__ __forceinline__ void q4_prep_5in1_body(
 #pragma unroll 1
                 for (int i = 0; i < 63; ++i) {
                     saw4_encode_hot_row_256(hot_plane, dst_codes_base, dst_scales_base,
-                                            /*kv_heads=*/2, kvh, blk_start + i,
+                                            /*kv_heads=*/N_KV, kvh, blk_start + i,
                                             tid, sub, lane,
                                             sm.s_bad, sm.s_wpk, sm.s_wss, sm.s_werr,
                                             sm.cand_bits, sm.s_scale_bits, sm.s_q);
@@ -1182,7 +1184,7 @@ __device__ __forceinline__ void q4_prep_5in1_body(
                 if (!isfinite(y63)) atomicOr(&sm.s_bad[sub], 1);
                 __syncthreads();
                 saw4_encode_y_256(y63, sm.s_bad[sub], dst_codes_base, dst_scales_base,
-                                  /*kv_heads=*/2, kvh, target_pos, sub, lane,
+                                  /*kv_heads=*/N_KV, kvh, target_pos, sub, lane,
                                   sm.s_wpk, sm.s_wss, sm.s_werr,
                                   sm.cand_bits, sm.s_scale_bits, sm.s_q);
                 __syncthreads();
@@ -1191,7 +1193,7 @@ __device__ __forceinline__ void q4_prep_5in1_body(
         }
         } else {
         saw4_encode_y_256(y, sm.s_bad[sub], dst_codes_base, dst_scales_base,
-                          /*kv_heads=*/2, kvh, target_pos, sub, lane,
+                          /*kv_heads=*/N_KV, kvh, target_pos, sub, lane,
                           sm.s_wpk, sm.s_wss, sm.s_werr, sm.cand_bits, sm.s_scale_bits, sm.s_q);
         return;
         }
@@ -1199,9 +1201,9 @@ __device__ __forceinline__ void q4_prep_5in1_body(
     }
     }
 
-    // Block 20: QSA idx_store_pool (idx_dim == 128, kIdxRawRing == 32).
+    // Block N_HEAD + 2 * N_KV: QSA idx_store_pool (idx_dim == 128, kIdxRawRing == 32).
     if constexpr (MODE == 0 || MODE == 3) {
-    if (blk == 20 && idx_kraw_row && idx_raw_ring && idx_pool && idx_block > 0) {
+    if (blk == kKvEnd && idx_kraw_row && idx_raw_ring && idx_pool && idx_block > 0) {
         constexpr int kIdxDim = 128;
         constexpr int kIdxRing = 32;
         if (target_pos % idx_block == idx_block - 1) {
@@ -1250,7 +1252,7 @@ __device__ __forceinline__ void q4_prep_5in1_body(
     }
 }
 
-template <bool USE_HOT>
+template <bool USE_HOT, int N_HEAD = 16, int N_KV = 2>
 __global__ void __launch_bounds__(256, 4)
 q4_prep_5in1_musa_kernel(const float* __restrict__ qg,
                          const float* __restrict__ kraw,
@@ -1276,16 +1278,16 @@ q4_prep_5in1_musa_kernel(const float* __restrict__ qg,
     __shared__ Q4Prep5in1Smem sm;
     const long long p = at ? at[0] : pos;
     const long long trn = at ? at[1] : turn0;
-    q4_prep_5in1_body<USE_HOT, 0>(sm, qg, kraw, vraw, q_norm, k_norm, q_out,
-                                  k_codes, k_scales, v_codes, v_scales,
-                                  idx_kraw, idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
-                                  n_rot, theta_scale, p, p, trn, eps, hot_k, hot_v);
+    q4_prep_5in1_body<USE_HOT, 0, N_HEAD, N_KV>(sm, qg, kraw, vraw, q_norm, k_norm, q_out,
+                                                k_codes, k_scales, v_codes, v_scales,
+                                                idx_kraw, idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
+                                                n_rot, theta_scale, p, p, trn, eps, hot_k, hot_v);
 }
 
-// Wave J3 + Wave K + Wave M10-A1: 1-launch multi-row contiguous window 5-in-1 QSA prep (rows in 2..8, 0 B LMEM!).
+// Wave J3 + Wave K + Wave M10-A1 + Wave CDM-10B: 1-launch multi-row contiguous window 5-in-1 QSA prep (rows in 2..8, 0 B LMEM!).
 // Disjoint per-role compile-time specialization (MODE 1=Q, 2=KV, 3=IDX) sharing ONE outer Q4Prep5in1Smem
 // cuts static SMEM from 4,176 B -> ~2,064 B (<= 3,072 B mp_21 4-Cluster cliff) with 0 B LMEM!
-template <bool USE_HOT>
+template <bool USE_HOT, int N_HEAD = 16, int N_KV = 2>
 __global__ void __launch_bounds__(256, 2)
 q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
                                 const float* __restrict__ kraw,
@@ -1309,31 +1311,35 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
                                 const long long* __restrict__ at,
                                 uint16_t* __restrict__ hot_k,
                                 uint16_t* __restrict__ hot_v) {
+    constexpr int kKvEnd = N_HEAD + 2 * N_KV;
+    constexpr size_t kQgStride = size_t(N_HEAD) * 512u;
+    constexpr size_t kKvStride = size_t(N_KV) * 256u;
+    constexpr size_t kQOutStride = size_t(N_HEAD) * 256u;
     __shared__ Q4Prep5in1Smem sm;
     const int blk = int(blockIdx.x);
     const int r = int(blockIdx.y);
-    if (blk < 16) {
+    if (blk < N_HEAD) {
         const long long p = at ? at[2 * r] : (pos + r);
         const long long trn = at ? at[2 * r + 1] : (turn0 + r);
-        q4_prep_5in1_body<false, 1>(
+        q4_prep_5in1_body<false, 1, N_HEAD, N_KV>(
             sm,
-            qg + size_t(r) * 8192u, nullptr, nullptr,
-            q_norm, nullptr, q_out + size_t(r) * 4096u,
+            qg + size_t(r) * kQgStride, nullptr, nullptr,
+            q_norm, nullptr, q_out + size_t(r) * kQOutStride,
             nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, 0,
             n_rot, theta_scale, p, p, trn, eps, nullptr, nullptr);
         return;
     }
-    if (blk >= 16 && blk < 20) {
+    if (blk >= N_HEAD && blk < kKvEnd) {
         if constexpr (USE_HOT) {
             if (r != 0) return;
 #pragma unroll 1
             for (int t = 0; t < rows; ++t) {
                 const long long p = at ? at[2 * t] : (pos + t);
                 const long long trn = at ? at[2 * t + 1] : (turn0 + t);
-                q4_prep_5in1_body<true, 2>(
+                q4_prep_5in1_body<true, 2, N_HEAD, N_KV>(
                     sm,
-                    nullptr, kraw + size_t(t) * 512u, vraw + size_t(t) * 512u,
+                    nullptr, kraw + size_t(t) * kKvStride, vraw + size_t(t) * kKvStride,
                     nullptr, k_norm, nullptr,
                     k_codes, k_scales, v_codes, v_scales,
                     nullptr, nullptr, nullptr, nullptr, nullptr, 0,
@@ -1343,9 +1349,9 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
         } else {
             const long long p = at ? at[2 * r] : (pos + r);
             const long long trn = at ? at[2 * r + 1] : (turn0 + r);
-            q4_prep_5in1_body<false, 2>(
+            q4_prep_5in1_body<false, 2, N_HEAD, N_KV>(
                 sm,
-                nullptr, kraw + size_t(r) * 512u, vraw + size_t(r) * 512u,
+                nullptr, kraw + size_t(r) * kKvStride, vraw + size_t(r) * kKvStride,
                 nullptr, k_norm, nullptr,
                 k_codes, k_scales, v_codes, v_scales,
                 nullptr, nullptr, nullptr, nullptr, nullptr, 0,
@@ -1353,14 +1359,14 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
         }
         return;
     }
-    if (blk == 20) {
+    if (blk == kKvEnd) {
         if (r != 0) return;
         const long long p0_idx = at ? at[0] : pos;
 #pragma unroll 1
         for (int t = 0; t < rows; ++t) {
             const long long p = at ? at[2 * t] : (pos + t);
             const long long trn = at ? at[2 * t + 1] : (turn0 + t);
-            q4_prep_5in1_body<false, 3>(
+            q4_prep_5in1_body<false, 3, N_HEAD, N_KV>(
                 sm,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                 nullptr, nullptr, nullptr, nullptr,
@@ -1372,6 +1378,7 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
     }
 }
 
+template <int N_HEAD = 16, int N_KV = 2>
 __global__ void __launch_bounds__(256, 4)
 q4_prep_5in1_rows_device_musa_kernel(const float* __restrict__ qg,
                                      const float* __restrict__ kraw,
@@ -1392,6 +1399,9 @@ q4_prep_5in1_rows_device_musa_kernel(const float* __restrict__ qg,
                                      float theta_scale,
                                      float eps,
                                      const long long* __restrict__ at) {
+    constexpr size_t kQgStride = size_t(N_HEAD) * 512u;
+    constexpr size_t kKvStride = size_t(N_KV) * 256u;
+    constexpr size_t kQOutStride = size_t(N_HEAD) * 256u;
     __shared__ Q4Prep5in1Smem sm;
     const int r = int(blockIdx.y);
     const long long p = at[2 * r];
@@ -1413,13 +1423,13 @@ q4_prep_5in1_rows_device_musa_kernel(const float* __restrict__ qg,
     const bool prev_same = (idx_kraw && ring && r > 0 && pick_rr(r - 1) == ring);
     const long long p0_idx = prev_same ? at[2 * (r - 1)] : p;
     const float* idx_cur = idx_kraw ? (idx_kraw + size_t(prev_same ? (r - 1) : r) * 128u) : nullptr;
-    q4_prep_5in1_body(
+    q4_prep_5in1_body<false, 0, N_HEAD, N_KV>(
         sm,
-        qg + size_t(r) * 8192u,
-        kraw + size_t(r) * 512u,
-        vraw + size_t(r) * 512u,
+        qg + size_t(r) * kQgStride,
+        kraw + size_t(r) * kKvStride,
+        vraw + size_t(r) * kKvStride,
         q_norm, k_norm,
-        q_out + size_t(r) * 4096u,
+        q_out + size_t(r) * kQOutStride,
         static_cast<uint8_t*>(kc->codes[r]), kc->scales[r],
         static_cast<uint8_t*>(vc->codes[r]), vc->scales[r],
         idx_kraw ? (idx_kraw + size_t(r) * 128u) : nullptr,
@@ -1428,9 +1438,10 @@ q4_prep_5in1_rows_device_musa_kernel(const float* __restrict__ qg,
         n_rot, theta_scale, p, p0_idx, trn, eps);
 }
 
-// Wave M9-C2: Zero-LMEM host-pointer 5-in-1 QSA prep for non-graph q4rows (B=2/4/8 packed MTP / BGEN).
+// Wave M9-C2 + Wave CDM-10B: Zero-LMEM host-pointer 5-in-1 QSA prep for non-graph q4rows (B=2/4/8 packed MTP / BGEN).
 // Takes <=4 scalar pointer tuples by value (never RowCaches[32] or Q4IdxRowPtrs[32]) so MTGPU
 // allocates strictly 0 B/thread local memory while reusing q4_prep_5in1_body (<= 3 KiB SMEM).
+template <int N_HEAD = 16, int N_KV = 2>
 __global__ void __launch_bounds__(256, 4)
 q4_prep_5in1_rows_host4_musa_kernel(const float* __restrict__ qg,
                                     const float* __restrict__ kraw,
@@ -1451,6 +1462,9 @@ q4_prep_5in1_rows_host4_musa_kernel(const float* __restrict__ qg,
                                     float theta_scale,
                                     float eps,
                                     const long long* __restrict__ at) {
+    constexpr size_t kQgStride = size_t(N_HEAD) * 512u;
+    constexpr size_t kKvStride = size_t(N_KV) * 256u;
+    constexpr size_t kQOutStride = size_t(N_HEAD) * 256u;
     __shared__ Q4Prep5in1Smem sm;
     const int r = int(blockIdx.y);
     const long long p = at[2 * r];
@@ -1480,13 +1494,13 @@ q4_prep_5in1_rows_host4_musa_kernel(const float* __restrict__ qg,
     const bool prev_same = (idx_kraw && ring && r > 0 && pick_rr(r - 1) == ring);
     const long long p0_idx = prev_same ? at[2 * (r - 1)] : p;
     const float* idx_cur = idx_kraw ? (idx_kraw + size_t(prev_same ? (r - 1) : r) * 128u) : nullptr;
-    q4_prep_5in1_body(
+    q4_prep_5in1_body<false, 0, N_HEAD, N_KV>(
         sm,
-        qg + size_t(r) * 8192u,
-        kraw + size_t(r) * 512u,
-        vraw + size_t(r) * 512u,
+        qg + size_t(r) * kQgStride,
+        kraw + size_t(r) * kKvStride,
+        vraw + size_t(r) * kKvStride,
         q_norm, k_norm,
-        q_out + size_t(r) * 4096u,
+        q_out + size_t(r) * kQOutStride,
         kc_r, ks_r, vc_r, vs_r,
         idx_kraw ? (idx_kraw + size_t(r) * 128u) : nullptr,
         idx_cur,
@@ -1623,6 +1637,14 @@ saw4_restore_hot_from_saw_musa_kernel(const uint8_t* __restrict__ k_codes,
     hot_plane[(slot * size_t(kv_heads) + size_t(kvh)) * 256u + size_t(tid)] = hbits;
 }
 
+inline bool q4_prep5in1_is_half_heads(int n_head, int n_kv, const char* caller) noexcept {
+    if (n_head == 16 && n_kv == 2) return false;
+    if (n_head == 8 && n_kv == 1) return true;
+    std::fprintf(stderr, "SAW4: unsupported (n_head=%d, n_kv=%d) in %s (only (16,2) and (8,1) supported)\n",
+                 n_head, n_kv, caller);
+    std::abort();
+}
+
 }  // namespace
 
 void q4_prep_5in1_musa(const float* qg, const float* kraw, const float* vraw,
@@ -1634,26 +1656,31 @@ void q4_prep_5in1_musa(const float* qg, const float* kraw, const float* vraw,
                        float* idx_raw_ring, float* idx_pool, int idx_block,
                        int n_rot, float theta_scale, int64_t pos, int64_t turn0,
                        float eps, const long long* at, void* stream,
-                       uint16_t* hot_k, uint16_t* hot_v) {
-    const unsigned n_ctas = (idx_kraw && idx_raw_ring && idx_pool && idx_block > 0) ? 21u : 20u;
-    if (hot_k && hot_v) {
-        q4_prep_5in1_musa_kernel<true><<<dim3(n_ctas), dim3(256), 0,
-                                         reinterpret_cast<cudaStream_t>(stream)>>>(
+                       uint16_t* hot_k, uint16_t* hot_v,
+                       int n_head, int n_kv) {
+    const bool is_half = q4_prep5in1_is_half_heads(n_head, n_kv, "q4_prep_5in1_musa");
+    const bool has_idx = (idx_kraw && idx_raw_ring && idx_pool && idx_block > 0);
+    const unsigned n_ctas = unsigned(n_head + 2 * n_kv) + (has_idx ? 1u : 0u);
+    auto st = reinterpret_cast<cudaStream_t>(stream);
+    auto launch = [&](auto tag_hot, auto tag_half) {
+        constexpr bool kHot = decltype(tag_hot)::value;
+        constexpr int kNH = decltype(tag_half)::value ? 8 : 16;
+        constexpr int kNK = decltype(tag_half)::value ? 1 : 2;
+        q4_prep_5in1_musa_kernel<kHot, kNH, kNK><<<dim3(n_ctas), dim3(256), 0, st>>>(
             qg, kraw, vraw, q_norm, k_norm, q_out,
             static_cast<uint8_t*>(k_codes), k_scales,
             static_cast<uint8_t*>(v_codes), v_scales,
             idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
             n_rot, theta_scale, static_cast<long long>(pos), static_cast<long long>(turn0),
-            eps, at, hot_k, hot_v);
+            eps, at, kHot ? hot_k : nullptr, kHot ? hot_v : nullptr);
+    };
+    const bool use_hot = (hot_k && hot_v);
+    if (use_hot) {
+        if (is_half) launch(std::true_type{}, std::true_type{});
+        else launch(std::true_type{}, std::false_type{});
     } else {
-        q4_prep_5in1_musa_kernel<false><<<dim3(n_ctas), dim3(256), 0,
-                                          reinterpret_cast<cudaStream_t>(stream)>>>(
-            qg, kraw, vraw, q_norm, k_norm, q_out,
-            static_cast<uint8_t*>(k_codes), k_scales,
-            static_cast<uint8_t*>(v_codes), v_scales,
-            idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
-            n_rot, theta_scale, static_cast<long long>(pos), static_cast<long long>(turn0),
-            eps, at, nullptr, nullptr);
+        if (is_half) launch(std::false_type{}, std::true_type{});
+        else launch(std::false_type{}, std::false_type{});
     }
     check_launch();
 }
@@ -1667,34 +1694,40 @@ void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* v
                               float* idx_raw_ring, float* idx_pool, int idx_block,
                               int n_rot, float theta_scale, int64_t pos, int64_t turn0,
                               int rows, float eps, const long long* at, void* stream,
-                              uint16_t* hot_k, uint16_t* hot_v) {
+                              uint16_t* hot_k, uint16_t* hot_v,
+                              int n_head, int n_kv) {
+    const bool is_half = q4_prep5in1_is_half_heads(n_head, n_kv, "q4_prep_5in1_window_musa");
     if (rows <= 0 || rows > 8) return;
     if (rows == 1) {
         q4_prep_5in1_musa(qg, kraw, vraw, q_norm, k_norm, q_out,
                           k_codes, k_scales, v_codes, v_scales,
                           idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
-                          n_rot, theta_scale, pos, turn0, eps, at, stream, hot_k, hot_v);
+                          n_rot, theta_scale, pos, turn0, eps, at, stream, hot_k, hot_v,
+                          n_head, n_kv);
         return;
     }
-    const unsigned n_ctas = (idx_kraw && idx_raw_ring && idx_pool && idx_block > 0) ? 21u : 20u;
-    if (hot_k && hot_v) {
-        q4_prep_5in1_window_musa_kernel<true><<<dim3(n_ctas, unsigned(rows)), dim3(256), 0,
-                                                reinterpret_cast<cudaStream_t>(stream)>>>(
+    const bool has_idx = (idx_kraw && idx_raw_ring && idx_pool && idx_block > 0);
+    const unsigned n_ctas = unsigned(n_head + 2 * n_kv) + (has_idx ? 1u : 0u);
+    auto st = reinterpret_cast<cudaStream_t>(stream);
+    auto launch = [&](auto tag_hot, auto tag_half) {
+        constexpr bool kHot = decltype(tag_hot)::value;
+        constexpr int kNH = decltype(tag_half)::value ? 8 : 16;
+        constexpr int kNK = decltype(tag_half)::value ? 1 : 2;
+        q4_prep_5in1_window_musa_kernel<kHot, kNH, kNK><<<dim3(n_ctas, unsigned(rows)), dim3(256), 0, st>>>(
             qg, kraw, vraw, q_norm, k_norm, q_out,
             static_cast<uint8_t*>(k_codes), k_scales,
             static_cast<uint8_t*>(v_codes), v_scales,
             idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
             n_rot, theta_scale, static_cast<long long>(pos), static_cast<long long>(turn0),
-            rows, eps, at, hot_k, hot_v);
+            rows, eps, at, kHot ? hot_k : nullptr, kHot ? hot_v : nullptr);
+    };
+    const bool use_hot = (hot_k && hot_v);
+    if (use_hot) {
+        if (is_half) launch(std::true_type{}, std::true_type{});
+        else launch(std::true_type{}, std::false_type{});
     } else {
-        q4_prep_5in1_window_musa_kernel<false><<<dim3(n_ctas, unsigned(rows)), dim3(256), 0,
-                                                 reinterpret_cast<cudaStream_t>(stream)>>>(
-            qg, kraw, vraw, q_norm, k_norm, q_out,
-            static_cast<uint8_t*>(k_codes), k_scales,
-            static_cast<uint8_t*>(v_codes), v_scales,
-            idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
-            n_rot, theta_scale, static_cast<long long>(pos), static_cast<long long>(turn0),
-            rows, eps, at, nullptr, nullptr);
+        if (is_half) launch(std::false_type{}, std::true_type{});
+        else launch(std::false_type{}, std::false_type{});
     }
     check_launch();
 }
@@ -1706,18 +1739,27 @@ void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const flo
                                    const float* idx_kraw, const float* idx_k_norm,
                                    const Q4IdxRowPtrs& idx_rows, int idx_block,
                                    int n_rot, float theta_scale, float eps,
-                                   int rows, const long long* at, void* stream) {
+                                   int rows, const long long* at, void* stream,
+                                   int n_head, int n_kv) {
+    const bool is_half = q4_prep5in1_is_half_heads(n_head, n_kv, "q4_prep_5in1_rows_device_musa");
     if (rows <= 0 || rows > 8) return;
-    const unsigned n_ctas = (idx_kraw && idx_block > 0) ? 21u : 20u;
+    const bool has_idx = (idx_kraw && idx_block > 0);
+    const unsigned n_ctas = unsigned(n_head + 2 * n_kv) + (has_idx ? 1u : 0u);
     auto rr = [&](int i) { return i < rows ? idx_rows.raw_ring[i] : nullptr; };
     auto pl = [&](int i) { return i < rows ? idx_rows.pool[i] : nullptr; };
-    hipLaunchKernelGGL(q4_prep_5in1_rows_device_musa_kernel, dim3(n_ctas, unsigned(rows)), dim3(256), 0,
-                       reinterpret_cast<hipStream_t>(stream),
-                       qg, kraw, vraw, q_norm, k_norm, q_out,
-                       kc, vc, idx_kraw, idx_k_norm,
-                       rr(0), pl(0), rr(1), pl(1), rr(2), pl(2), rr(3), pl(3),
-                       rr(4), pl(4), rr(5), pl(5), rr(6), pl(6), rr(7), pl(7),
-                       idx_block, n_rot, theta_scale, eps, at);
+    auto st = reinterpret_cast<cudaStream_t>(stream);
+    auto launch = [&](auto tag_half) {
+        constexpr int kNH = decltype(tag_half)::value ? 8 : 16;
+        constexpr int kNK = decltype(tag_half)::value ? 1 : 2;
+        q4_prep_5in1_rows_device_musa_kernel<kNH, kNK><<<dim3(n_ctas, unsigned(rows)), dim3(256), 0, st>>>(
+            qg, kraw, vraw, q_norm, k_norm, q_out,
+            kc, vc, idx_kraw, idx_k_norm,
+            rr(0), pl(0), rr(1), pl(1), rr(2), pl(2), rr(3), pl(3),
+            rr(4), pl(4), rr(5), pl(5), rr(6), pl(6), rr(7), pl(7),
+            idx_block, n_rot, theta_scale, eps, at);
+    };
+    if (is_half) launch(std::true_type{});
+    else launch(std::false_type{});
     check_launch();
 }
 
@@ -1728,7 +1770,9 @@ void q4_prep_5in1_rows_host_musa(const float* qg, const float* kraw, const float
                                  const float* idx_kraw, const float* idx_k_norm,
                                  const Q4IdxRowPtrs& idx_rows, int idx_block,
                                  int n_rot, float theta_scale, float eps,
-                                 int rows, const long long* at, void* stream) {
+                                 int rows, const long long* at, void* stream,
+                                 int n_head, int n_kv) {
+    const bool is_half = q4_prep5in1_is_half_heads(n_head, n_kv, "q4_prep_5in1_rows_host_musa");
     if (rows <= 0 || rows > 8 || !qg || !kraw || !vraw || !q_norm || !k_norm || !q_out || !at) {
         std::fprintf(stderr, "SAW4: invalid q4_prep_5in1_rows_host_musa arguments\n");
         std::abort();
@@ -1740,6 +1784,11 @@ void q4_prep_5in1_rows_host_musa(const float* qg, const float* kraw, const float
         }
     }
     const bool has_idx = (idx_kraw && idx_k_norm && idx_block > 0);
+    const unsigned n_ctas = unsigned(n_head + 2 * n_kv) + (has_idx ? 1u : 0u);
+    const size_t qg_stride = size_t(n_head) * 512u;
+    const size_t kv_stride = size_t(n_kv) * 256u;
+    const size_t qout_stride = size_t(n_head) * 256u;
+    auto st = reinterpret_cast<cudaStream_t>(stream);
     for (int base = 0; base < rows; ) {
         int chunk = (rows - base) >= 4 ? 4 : (rows - base);
         // Never split a 2-row same-sequence pair across a 4-row chunk boundary so
@@ -1771,24 +1820,26 @@ void q4_prep_5in1_rows_host_musa(const float* qg, const float* kraw, const float
         auto pl = [&](int off) -> float* {
             return (has_idx && off < chunk) ? idx_rows.pool[base + off] : nullptr;
         };
-        hipLaunchKernelGGL(
-            q4_prep_5in1_rows_host4_musa_kernel,
-            dim3((idx_kraw && idx_k_norm && idx_block > 0) ? 21u : 20u, unsigned(chunk)),
-            dim3(256), 0,
-            reinterpret_cast<hipStream_t>(stream),
-            qg + size_t(base) * 8192u,
-            kraw + size_t(base) * 512u,
-            vraw + size_t(base) * 512u,
-            q_norm, k_norm,
-            q_out + size_t(base) * 4096u,
-            kcp(0), ksp(0), vcp(0), vsp(0),
-            kcp(1), ksp(1), vcp(1), vsp(1),
-            kcp(2), ksp(2), vcp(2), vsp(2),
-            kcp(3), ksp(3), vcp(3), vsp(3),
-            has_idx ? (idx_kraw + size_t(base) * 128u) : nullptr,
-            has_idx ? idx_k_norm : nullptr,
-            rr(0), pl(0), rr(1), pl(1), rr(2), pl(2), rr(3), pl(3),
-            has_idx ? idx_block : 0, n_rot, theta_scale, eps, at + 2 * base);
+        auto launch = [&](auto tag_half) {
+            constexpr int kNH = decltype(tag_half)::value ? 8 : 16;
+            constexpr int kNK = decltype(tag_half)::value ? 1 : 2;
+            q4_prep_5in1_rows_host4_musa_kernel<kNH, kNK><<<dim3(n_ctas, unsigned(chunk)), dim3(256), 0, st>>>(
+                qg + size_t(base) * qg_stride,
+                kraw + size_t(base) * kv_stride,
+                vraw + size_t(base) * kv_stride,
+                q_norm, k_norm,
+                q_out + size_t(base) * qout_stride,
+                kcp(0), ksp(0), vcp(0), vsp(0),
+                kcp(1), ksp(1), vcp(1), vsp(1),
+                kcp(2), ksp(2), vcp(2), vsp(2),
+                kcp(3), ksp(3), vcp(3), vsp(3),
+                has_idx ? (idx_kraw + size_t(base) * 128u) : nullptr,
+                has_idx ? idx_k_norm : nullptr,
+                rr(0), pl(0), rr(1), pl(1), rr(2), pl(2), rr(3), pl(3),
+                has_idx ? idx_block : 0, n_rot, theta_scale, eps, at + 2 * base);
+        };
+        if (is_half) launch(std::true_type{});
+        else launch(std::false_type{});
         check_launch();
         base += chunk;
     }

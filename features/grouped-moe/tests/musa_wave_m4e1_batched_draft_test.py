@@ -764,16 +764,38 @@ def audit_r2_batched_draft_seams(seams_raw: str) -> List[AuditFinding]:
         r2_4_errs.append("wkey missing `m`")
     if not re.search(r"wkey\.push_back\s*\([^)]*seqs\s*\[", wkey_sec):
         r2_4_errs.append("wkey missing per-slot `seqs[k]`")
-    # Per-slot head_key(il, 1): either queried directly inside wkey loop OR cached in an array in a 0..m loop then pushed into wkey
-    direct_hk = bool(
-        re.search(r"for\s*\([^)]*<\s*m\b[^)]*\)[^{;]*\{[^}]*head_key\s*\(\s*il\s*,\s*1\s*\)", wkey_sec, re.DOTALL)
+    # Per-slot head_key(il, 1): either queried directly inside wkey loop (brace-balanced to allow inner if/else)
+    # OR cached in an array in a 0..m loop then pushed into wkey
+    def _extract_for_m_bodies(src: str) -> List[str]:
+        bodies: List[str] = []
+        for fm in re.finditer(r"for\s*\([^)]*<\s*m\b[^)]*\)[^{;]*\{", src, re.DOTALL):
+            open_pos = fm.end() - 1
+            depth = 0
+            end_pos = -1
+            for ci in range(open_pos, len(src)):
+                ch = src[ci]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_pos = ci + 1
+                        break
+            if end_pos > open_pos:
+                bodies.append(src[open_pos:end_pos])
+        return bodies
+
+    direct_hk = any(
+        re.search(r"head_key\s*\(\s*il\s*,\s*1\s*\)", lb)
+        and re.search(r"wkey\.push_back\s*\([^)]*(?:head_key\s*\(\s*il\s*,\s*1\s*\)|seq_room_key_for)", lb)
+        for lb in _extract_for_m_bodies(wkey_sec)
     )
-    cached_hk_m = re.search(
-        r"for\s*\([^)]*<\s*m\b[^)]*\)[^{;]*\{[^}]*\b([A-Za-z_]\w*)\s*\[\s*\w+\s*\]\s*=\s*e->head_key\s*\(\s*il\s*,\s*1\s*\)",
-        pre_graph,
-        re.DOTALL,
-    )
-    cached_hk = bool(cached_hk_m and re.search(rf"wkey\.push_back\s*\([^)]*\b{re.escape(cached_hk_m.group(1))}\s*\[", wkey_sec))
+    cached_hk = False
+    for lb in _extract_for_m_bodies(pre_graph):
+        cm = re.search(r"\b([A-Za-z_]\w*)\s*\[\s*\w+\s*\]\s*=\s*e->head_key\s*\(\s*il\s*,\s*1\s*\)", lb)
+        if cm and re.search(rf"wkey\.push_back\s*\([^)]*\b{re.escape(cm.group(1))}\s*\[", wkey_sec):
+            cached_hk = True
+            break
     if not (direct_hk or cached_hk):
         r2_4_errs.append("wkey missing per-slot `e->head_key(il, 1)` gathered in a `0..m` loop")
     if not re.search(r"wkey\.push_back\s*\(\s*dr\s*\)", wkey_sec):
@@ -926,7 +948,12 @@ def audit_r3_packed_tiktok_wiring(seams_raw: str) -> List[AuditFinding]:
     else:
         b_idx = dr_lam.find("sym_pp_draft_batch_fused_argmax")
         before_b = dr_lam[:b_idx]
-        after_b = dr_lam[b_idx:]
+        # Restrict the audit to the successful batched arm. The fallback can
+        # synchronize the same event, but cannot protect batched picks.
+        after_b = re.split(r"\breturn\s*;", dr_lam[b_idx:], maxsplit=1)[0]
+        wait = extract_named_lambda_body(pk_body, "wait_draft")
+        if wait:
+            after_b = re.sub(r"\bwait_draft\s*\([^;]*?\)\s*;", lambda _: wait, after_b)
         m_rec = re.search(r"cudaEventRecord\s*\(\s*ev_dr\s*,\s*st1\s*\)", after_b)
         m_sync = re.search(r"cudaEventSynchronize\s*\(\s*ev_dr\s*\)", after_b)
         if not m_rec:
@@ -989,13 +1016,25 @@ def audit_r3_packed_tiktok_wiring(seams_raw: str) -> List[AuditFinding]:
         m_ret = re.search(r"\breturn\s*;", batch_sec)
         if m_ret:
             batch_sec = batch_sec[: m_ret.end()]
-        if "ahead_pos_" not in batch_sec or "ahead_tok_" not in batch_sec:
-            r3_2_errs.append(
-                "batched draft success path missing per-slot `e1->ahead_pos_ = ...` and `e1->ahead_tok_ = ...` "
-                "(causes keep_slot_gpu1 to fall back to first=0 and recompute draft_rows!)"
-            )
-        elif not re.search(r"e1->hold\s*\(", batch_sec):
-            r3_2_errs.append("batched draft updates ahead_pos_/ahead_tok_ without calling `e1->hold(seq)` per slot!")
+        has_seq_ref_update = bool(
+            re.search(r"seq_ahead_pos_ref\s*\(\s*e1\s*,", batch_sec)
+            and re.search(r"seq_ahead_tok_ref\s*\(\s*e1\s*,", batch_sec)
+        )
+        has_hold_update = (
+            "ahead_pos_" in batch_sec
+            and "ahead_tok_" in batch_sec
+            and bool(re.search(r"e1->hold\s*\(", batch_sec))
+        )
+        if not (has_hold_update or has_seq_ref_update):
+            if "ahead_pos_" not in batch_sec or "ahead_tok_" not in batch_sec:
+                r3_2_errs.append(
+                    "batched draft success path missing per-slot `e1->ahead_pos_ = ...` and `e1->ahead_tok_ = ...` "
+                    "(causes keep_slot_gpu1 to fall back to first=0 and recompute draft_rows!)"
+                )
+            else:
+                r3_2_errs.append(
+                    "batched draft updates ahead_pos_/ahead_tok_ without calling `e1->hold(seq)` or `seq_ahead_*_ref(e1, s)` per slot!"
+                )
     findings.append(AuditFinding("R3.2", not r3_2_errs, "OK" if not r3_2_errs else "; ".join(r3_2_errs)))
 
     # --- R3.3 Clean fallback to launch_draft_one ---
