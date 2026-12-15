@@ -15377,11 +15377,11 @@ imma_u4_c64_perhead128_256cta_rN_kernel(const uint4* __restrict__ w_u4,
             dot1 = __dp4a(lo, sm.sx[xp0_off + kStride + off], dot1); dot1 = __dp4a(hi, sm.sx[xp0_off + kStride + off + 4], dot1);
         };
         dp_u4_w(wv.x, 0);
-        asm volatile("" ::: "memory");
+        if constexpr (R == 2) { asm volatile("" ::: "memory"); }
         dp_u4_w(wv.y, 8);
-        asm volatile("" ::: "memory");
+        if constexpr (R == 2) { asm volatile("" ::: "memory"); }
         dp_u4_w(wv.z, 16);
-        asm volatile("" ::: "memory");
+        if constexpr (R == 2) { asm volatile("" ::: "memory"); }
         dp_u4_w(wv.w, 24);
 
         const uint32_t wsu7 = wsu_g << 7;

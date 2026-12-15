@@ -473,7 +473,7 @@ def audit_r2_vgpr_clamp_and_no_swarp_park_triview(raw_src: str) -> List[Violatio
                 errs.append(
                     Violation(
                         f"R2_MISSING_STATE_UNPACK_BARRIER_{sreg.upper()}",
-                        f"Missing in-loop `\"+R\"({sreg}.*)` guard before `raw_fp16_dot8_decay` (prevents bb.7 premature >>16 stall)",
+                        f"Missing in-loop `\"+R\"({sreg}.*)` guard before `raw_fp16_dot8_decay` (prevents bb.7 premature >>16 stall / V=124 PRIV=140 LMEM spill)",
                     )
                 )
 

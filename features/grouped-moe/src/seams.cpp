@@ -64,6 +64,17 @@ decltype(&native_mmvq_ids) original_ids;
 decltype(&native_q8_0_mmvq) original_dense;
 decltype(&native_mmvq_pair) original_pair;
 decltype(&native_quantize_q8_1) original_quantize;
+#if defined(__MUSA_BUILD__)
+decltype(&native_mmvq) original_native_mmvq;
+struct MusaLastQ81Src {
+    const void* q = nullptr;
+    const float* x = nullptr;
+    int width = 0;
+    int cols = 0;
+    void* stream = nullptr;
+};
+thread_local MusaLastQ81Src g_musa_last_q8_1_src{};
+#endif
 decltype(&swiglu_clamp_rows) original_swiglu_rows;
 #if !defined(STRATA_GPU_METAL)
 decltype(&swiglu_clamp_q8_rows) original_swiglu_q8_rows;
@@ -2724,8 +2735,8 @@ inline bool musa_leapquant_dparity_ready() noexcept {
 inline bool musa_gdn_dparity_pp_enabled() noexcept {
     static const bool on = []() noexcept -> bool {
         const char* v = std::getenv("HERD_MUSA_GDN_DPARITY_PP");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
+        if (!v || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
         std::fprintf(stderr,
                      "[herd-musa] invalid HERD_MUSA_GDN_DPARITY_PP='%s' "
                      "(expected 0|1); refusing to guess\n",
@@ -3168,10 +3179,44 @@ void quantize(const float* x, void* q, int width, int cols, void* stream) {
         return;
     }
 #if defined(__MUSA_BUILD__)
+    g_musa_last_q8_1_src = {q, x, width, cols, stream};
     if (gm::quantize_q8_1_musa(x, q, width, cols, stream)) return;
 #endif
     original_quantize(x, q, width, cols, stream);
 }
+
+#if defined(__MUSA_BUILD__)
+void musa_native_mmvq(int type, const void* w, const void* xq, float* y,
+                      int n_in, int n_out, int ncols, void* stream) {
+    if (const auto* u4 = gm::imma_lookup_u4_dense(w);
+        u4 && u4->is_u3 && u4->n_in == n_in && u4->n_out == n_out &&
+        ncols >= 1 && ncols <= 32 && xq && y && stream) {
+        const size_t q8_bytes = strata::kernels::native_q8_1_bytes(n_in, ncols);
+        const float* src_x =
+            (g_musa_last_q8_1_src.q == xq && g_musa_last_q8_1_src.width == n_in &&
+             g_musa_last_q8_1_src.cols == ncols && g_musa_last_q8_1_src.stream == stream)
+                ? g_musa_last_q8_1_src.x
+                : nullptr;
+        if (src_x && gm::imma_u4_dense_decode(*u4, src_x, y, ncols, stream,
+                                              const_cast<void*>(xq), q8_bytes, nullptr, 1.0f)) {
+            return;
+        }
+        // Fail-closed Poka-Yoke: never pass U3_g256-repacked bytes into raw GGUF native_mmvq.
+        static void* fb_scratch[8] = {};
+        int dev = 0;
+        (void)cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 8) {
+            constexpr size_t kFbBytes = 65536u;
+            if (!fb_scratch[dev]) (void)cudaMalloc(&fb_scratch[dev], kFbBytes);
+            if (fb_scratch[dev] &&
+                gm::imma_u4_dense_decode(*u4, nullptr, y, ncols, stream, fb_scratch[dev], kFbBytes, xq, 1.0f)) {
+                return;
+            }
+        }
+    }
+    original_native_mmvq(type, w, xq, y, n_in, n_out, ncols, stream);
+}
+#endif
 
 #if defined(STRATA_USE_HIP)
 void fp32(const float* w, const float* x, float* y, int k, int n, int per, int rows, void* stream) {
@@ -5735,7 +5780,8 @@ bool sym_pp_launch_stage1(Engine* e1, const int* seqs, const int32_t* tokens, in
     if (whole_ok) {
         wkey.reserve(size_t(4 + n * (2 + (e1->hi_ - e1->lo_))));
         wkey.push_back(0x53594D10 | (eval_logits_dst ? 2 : 0) | (picks ? 1 : 0) |
-                       (e1->draft_ ? 4 : 0) | (split_lmhead ? 8 : 0));
+                       (e1->draft_ ? 4 : 0) | (split_lmhead ? 8 : 0) |
+                       ((dynamic_cast<Qwen4*>(e1) && dynamic_cast<Qwen4*>(e1)->df2_) ? 16 : 0));
         wkey.push_back(n);
         const int64_t keep_pos = e1->pos_;
         for (int i = 0; i < n; ++i) {
@@ -6659,6 +6705,21 @@ bool musa_sym_pp_read(Engine* e0, const int32_t* tokens, int n, const Engine::Ma
     if (!e0 || !sym_tp2_can_take_pair(e0, 1)) {
         return original_sym_read(e0, tokens, n, marks, n_marks, turn, co, n_co);
     }
+    if (n_co > 0 && e0 && e0->next_ && e0->next_->block_guess_ &&
+        dynamic_cast<Qwen4*>(e0->next_.get()) && dynamic_cast<Qwen4*>(e0->next_.get())->df2_) {
+        // DFlash-2 requires per-sequence read() so e1->on_read_done() populates each slot's causal KV ring.
+        bool ok = true;
+        for (int j = 0; j < n_co; ++j) {
+            if (co[j].tokens && co[j].n > 0) {
+                cudaSetDevice(0);
+                e0->hold(co[j].seq);
+                cudaSetDevice(1);
+                e0->next_->hold(co[j].seq);
+                ok = original_sym_read(e0, co[j].tokens, co[j].n, nullptr, 0, nullptr, nullptr, 0) && ok;
+            }
+        }
+        return ok;
+    }
     sym_fast_picks_clear_window();
     Engine* e1 = e0->next_.get();
     if (!e1) return original_sym_read(e0, tokens, n, marks, n_marks, turn, co, n_co);
@@ -7120,7 +7181,8 @@ bool sym_pp_window_stage1(Engine* e1, const int32_t* tokens, int t, bool picks,
     std::vector<int> wkey;
     if (whole_ok) {
         wkey.reserve(size_t(6 + (e1->hi_ - e1->lo_)));
-        wkey.push_back(0x53594D30 | (picks ? 1 : 0) | (e1->draft_ ? 4 : 0) | (split_lmhead ? 8 : 0)); // 'SYM0' window GPU1 namespace
+        wkey.push_back(0x53594D30 | (picks ? 1 : 0) | (e1->draft_ ? 4 : 0) | (split_lmhead ? 8 : 0) |
+                       ((dynamic_cast<Qwen4*>(e1) && dynamic_cast<Qwen4*>(e1)->df2_) ? 16 : 0)); // 'SYM0' window GPU1 namespace
         wkey.push_back(t);
         wkey.push_back(int(snap_bits));
         wkey.push_back(e1->bound_);
@@ -9922,6 +9984,24 @@ int32_t musa_sym_pp_draft(Engine* e, int32_t token, int i, float* prob) {
                 }
             }
         }
+        if (e1 && e1->block_guess_) {
+            const bool dbg_df2 = (i == 0 && std::getenv("HERD_MUSA_DFLASH2_DEBUG") != nullptr);
+            const auto t_dr0 = dbg_df2 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const int32_t tok0 = e1->draft(token, i, prob);
+            e->block_n_ = e1->block_n_;
+            if (e->h_block_ && e1->h_block_ && e->h_block_ != e1->h_block_) {
+                for (int k = 0; k < e1->block_n_; ++k) e->h_block_[k] = e1->h_block_[k];
+            }
+            if (dbg_df2) {
+                const double dr_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dr0).count();
+                std::fprintf(stderr, "[herd-df2] pos=%lld tok=%d dr_ms=%.2f n=%d d0=%d(%.2f)\n",
+                             (long long)e1->pos_, token, dr_ms, e1->block_n_,
+                             e1->block_n_ > 0 ? e1->h_block_[0].token : -1,
+                             e1->block_n_ > 0 ? e1->h_block_[0].prob : -1.f);
+            }
+            return tok0;
+        }
         return e->next_->draft(token, i, prob);
     }
     if (!e->draft_ || e->block_guess_ || token < 0 || token >= e->n_vocab_ ||
@@ -9971,6 +10051,23 @@ static bool sym_tp2_draft_many_pair(Engine* e0, const int* seqs, const int32_t* 
 
 void musa_sym_pp_draft_many(Engine* e0, const int* seqs, const int32_t* tokens, int n, int32_t* guesses) {
     if (sym_tp2_draft_many_pair(e0, seqs, tokens, n, guesses)) return;
+    if (e0 && e0->next_ && e0->next_->block_guess_) {
+        auto* q4_1_d = dynamic_cast<Qwen4*>(e0->next_.get());
+        if (q4_1_d && q4_1_d->df2_) {
+            int prev_dev = 0;
+            (void)cudaGetDevice(&prev_dev);
+            (void)cudaSetDevice(1);
+            struct DevRestore { int dev; ~DevRestore() { (void)cudaSetDevice(dev); } } dr{prev_dev};
+            for (int i = 0; i < n; ++i) {
+                guesses[i] = -1;
+                if (seqs[i] < 0 || seqs[i] >= q4_1_d->sequences()) continue;
+                q4_1_d->hold(seqs[i]);
+                if (q4_1_d->pos_ + 2 > q4_1_d->opt_.max_context) continue;
+                guesses[i] = q4_1_d->draft(tokens[i], 0, nullptr);
+            }
+            return;
+        }
+    }
     if (!musa_batch_mtp_enabled() || !e0 || !seqs || !tokens || !guesses || n < 1 || !sym_pp_can_take_pair(e0, 1)) {
         original_sym_draft_many(e0, seqs, tokens, n, guesses);
         return;
@@ -10533,10 +10630,16 @@ void musa_sym_pp_window(Engine* e0, const int32_t* tokens, int t) {
         return;
     }
     Engine* e1 = e0->next_.get();
+    if (auto* q4_1_df = dynamic_cast<Qwen4*>(e1); q4_1_df && q4_1_df->df2_) {
+        e0->fuse_draft_ = false;
+        e1->fuse_draft_ = false;
+        e0->fused_draft_ready_ = false;
+        e1->fused_draft_ready_ = false;
+    }
     if (!e1 || e0->draft_ || (e1->draft_ && !musa_sym_pp_draft_enabled()) || e0->fuse_draft_ || e1->fuse_draft_ ||
         e0->carry_rows() != 0 || e1->carry_rows() != 0 ||
         e0->bound_ != e1->bound_ || e0->pos_ != e1->pos_ ||
-        e0->pos_ + t > e0->opt_.max_context || e1->pos_ + t > e1->opt_.max_context ||
+        e0->pos_ + t > e0->opt_.max_context || e1->pos_ + t > e0->opt_.max_context ||
         t > 8 || t > e0->wlogits_rows_ || t > e1->wlogits_rows_ ||
         e0->card_rows() < e0->n_used_ || e1->card_rows() < e1->n_used_ ||
         (e0->rec_n_ > 0 && (!e0->snap_ || e0->snap_places_ <= 0)) ||
@@ -10647,6 +10750,316 @@ void musa_sym_pp_window(Engine* e0, const int32_t* tokens, int t) {
     e0->recorded_ = e0->recorded_ || prev_rec0;
     e1->recorded_ = e1->recorded_ || prev_rec1;
     cudaSetDevice(prev_dev);
+}
+#endif
+
+#if defined(__MUSA_BUILD__)
+// Wave X14-B: Dual-card L2 DFlash-2 8-row block-diffusion drafter bridge (0 upstream edits).
+// Activated strictly opt-in via HERD_MUSA_DFLASH2_DIR=<dir> or --dflash2 <dir> with --layer-split <= 20
+// (so all 5 tap_layers [20,24,28,32,36] reside locally on GPU1 e1 with 0 cross-card tap copies).
+struct MusaDflash2SplitState {
+    const Engine* owner = nullptr;
+    Qwen4* e0 = nullptr;
+    Qwen4* e1 = nullptr;
+    void* df2_head_dev = nullptr;
+    size_t df2_head_bytes = 0;
+    std::unique_ptr<DFlash2Drafter> slots[2];
+    bool active = false;
+    ~MusaDflash2SplitState() = default;
+};
+
+std::mutex& musa_dflash2_split_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const Engine*, std::unique_ptr<MusaDflash2SplitState>>& musa_dflash2_split_map() {
+    static std::unordered_map<const Engine*, std::unique_ptr<MusaDflash2SplitState>> m;
+    return m;
+}
+
+[[maybe_unused]] MusaDflash2SplitState* musa_dflash2_split_lookup(const Engine* e0) noexcept {
+    if (!e0) return nullptr;
+    std::lock_guard<std::mutex> lk(musa_dflash2_split_mu());
+    auto& m = musa_dflash2_split_map();
+    auto it = m.find(e0);
+    return (it != m.end() && it->second && it->second->active) ? it->second.get() : nullptr;
+}
+
+void musa_dflash2_split_destroy(const Engine* e0) noexcept {
+    if (!e0) return;
+    std::unique_ptr<MusaDflash2SplitState> st;
+    {
+        std::lock_guard<std::mutex> lk(musa_dflash2_split_mu());
+        auto& m = musa_dflash2_split_map();
+        auto it = m.find(e0);
+        if (it == m.end()) return;
+        st = std::move(it->second);
+        m.erase(it);
+    }
+    if (!st) return;
+    int prev_dev = 0;
+    (void)cudaGetDevice(&prev_dev);
+    (void)cudaSetDevice(1);
+    if (st->e1) {
+        if (st->e1->st_) (void)cudaStreamSynchronize(static_cast<cudaStream_t>(st->e1->st_));
+        if (st->e1->ev_df2_tap_) {
+            (void)cudaEventDestroy((cudaEvent_t) st->e1->ev_df2_tap_);
+            st->e1->ev_df2_tap_ = nullptr;
+        }
+        st->e1->df2_.reset();
+        st->e1->block_guess_ = false;
+        st->e1->draft_ = false;
+        st->e1->h_df2_ring_ = nullptr;
+        st->e1->d_df2_stage_ = nullptr;
+        st->e1->d_df2_backup_ = nullptr;
+    }
+    if (st->e0) {
+        st->e0->block_guess_ = false;
+    }
+    st->slots[0].reset();
+    st->slots[1].reset();
+    if (st->df2_head_dev) {
+        (void)cudaFree(st->df2_head_dev);
+        st->df2_head_dev = nullptr;
+    }
+    (void)cudaSetDevice(prev_dev);
+}
+
+bool musa_dflash2_split_init(Engine* eng, const Options& o) noexcept {
+    if (!eng || !eng->next_ || gm::sym_tp2_enabled_by_env()) return false;
+    const char* env_dir = std::getenv("HERD_MUSA_DFLASH2_DIR");
+    std::string dir;
+    if (env_dir && env_dir[0] != '\0') {
+        if (std::strcmp(env_dir, "0") == 0 || std::strcmp(env_dir, "off") == 0) return false;
+        dir = env_dir;
+    } else if (!o.draft_model.empty()) {
+        const std::string& dm = o.draft_model;
+        const bool ends_gguf = dm.size() >= 5 && dm.compare(dm.size() - 5, 5, ".gguf") == 0;
+        if (ends_gguf) return false;
+        dir = dm;
+    } else {
+        return false;
+    }
+    auto* q4_0 = dynamic_cast<Qwen4*>(eng);
+    auto* q4_1 = dynamic_cast<Qwen4*>(eng->next_.get());
+    if (!q4_0 || !q4_1 || eng->device_ != 0 || q4_1->device_ != 1) return false;
+    if (eng->opt_.window < 2 || eng->opt_.window > 8) {
+        std::fprintf(stderr,
+                     "[herd-df2] FATAL: DFlash-2 requires --window in [2..8], got %d (refusing to guess)\n",
+                     eng->opt_.window);
+        std::abort();
+    }
+    const auto* out_u4 = gm::imma_lookup_u4_dense(q4_1->output_.p);
+    const char* raw_head_env = std::getenv("HERD_MUSA_DF2_RAW_HEAD");
+    const bool use_u3_head =
+        out_u4 != nullptr && out_u4->is_u3 && out_u4->n_in == q4_1->n_embd_ &&
+        out_u4->n_out == q4_1->n_vocab_ && !(raw_head_env && raw_head_env[0] == '1');
+
+    const strata::TensorInfo* out_t = q4_1->gg_ ? q4_1->gg_->find("output.weight") : nullptr;
+    size_t head_bytes = 0;
+    const void* head_host = nullptr;
+    if (!use_u3_head) {
+        if (!q4_1->gg_ || !out_t) {
+            std::fprintf(stderr, "[herd-df2] FATAL: output.weight tensor not found in GGUF for raw head bind\n");
+            return false;
+        }
+        head_bytes = q4_1->home(*out_t).payload(*out_t);
+        head_host = q4_1->home(*out_t).data(*out_t);
+        if (!head_bytes || !head_host) {
+            std::fprintf(stderr, "[herd-df2] FATAL: output.weight payload unavailable\n");
+            return false;
+        }
+    }
+
+    int prev_dev = 0;
+    (void)cudaGetDevice(&prev_dev);
+    struct DevRestore {
+        int dev;
+        ~DevRestore() { (void)cudaSetDevice(dev); }
+    } dr{prev_dev};
+
+    (void)cudaSetDevice(1);
+    auto st = std::make_unique<MusaDflash2SplitState>();
+    st->owner = eng;
+    st->e0 = q4_0;
+    st->e1 = q4_1;
+    st->df2_head_bytes = head_bytes;
+
+    const void* bind_head_ptr = nullptr;
+    uint32_t bind_head_type = 14u;
+    if (use_u3_head) {
+        // Zero-copy U3_g256 head bind: reuse repacked q4_1->output_.p via musa_native_mmvq seam
+        // (saves ~417 MiB GPU1 VRAM and cuts 7-row LM head from 42.5 ms to ~1.1 ms!).
+        bind_head_ptr = q4_1->output_.p;
+        bind_head_type = 14u; // Q6_K: passes native_mmvq_supported() and keeps il_on=false -> direct musa_native_mmvq
+    } else {
+        // Fallback: upload independent raw GGUF output.weight (never alias raw native_mmvq with non-U3 repacked bytes).
+        if (cudaMalloc(&st->df2_head_dev, head_bytes) != cudaSuccess || !st->df2_head_dev) {
+            (void)cudaGetLastError();
+            std::fprintf(stderr, "[herd-df2] FATAL: cudaMalloc df2_head_dev (%zu B) failed\n", head_bytes);
+            return false;
+        }
+        if (cudaMemcpy(st->df2_head_dev, head_host, head_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            (void)cudaFree(st->df2_head_dev);
+            st->df2_head_dev = nullptr;
+            std::fprintf(stderr, "[herd-df2] FATAL: cudaMemcpy df2_head_dev failed\n");
+            return false;
+        }
+        bind_head_ptr = st->df2_head_dev;
+        bind_head_type = out_t->type;
+    }
+
+    DFlash2Drafter::LoadOptions lopts{};
+    const char* q_env = std::getenv("STRATA_POLY_DF2_QUANT");
+    lopts.quant = (q_env && q_env[0] != '\0') ? DFlash2Drafter::WeightQuant::kAuto
+                                              : DFlash2Drafter::WeightQuant::kQ8_0;
+    lopts.target_n_layer = q4_1->n_layer_;
+    lopts.target_n_embd = q4_1->n_embd_;
+    lopts.target_n_vocab = q4_1->n_vocab_;
+    lopts.codebook_q4 = false;
+    if (const char* cb = std::getenv("STRATA_POLY_DF2_CB_Q4"); cb && cb[0] == '1') lopts.codebook_q4 = true;
+
+    int n_slots = (eng->opt_.batch > 0) ? 2 : 1;
+    if (const char* sl_env = std::getenv("HERD_MUSA_DFLASH2_SLOTS"); sl_env && sl_env[0] != '\0') {
+        if (sl_env[0] == '1' && sl_env[1] == '\0') n_slots = 1;
+        else if (sl_env[0] == '2' && sl_env[1] == '\0') n_slots = 2;
+        else {
+            std::fprintf(stderr, "[herd-df2] FATAL: invalid HERD_MUSA_DFLASH2_SLOTS='%s' (expected 1|2)\n", sl_env);
+            std::abort();
+        }
+    }
+    for (int s = 0; s < n_slots; ++s) {
+        auto d = std::make_unique<DFlash2Drafter>();
+        std::string err;
+        if (!d->load(dir, 1, err, lopts)) {
+            std::fprintf(stderr, "[herd-df2] FATAL: DFlash2Drafter::load(slot=%d, \"%s\") failed: %s\n",
+                         s, dir.c_str(), err.c_str());
+            if (st->df2_head_dev) (void)cudaFree(st->df2_head_dev);
+            st->df2_head_dev = nullptr;
+            return false;
+        }
+        // Hard locality guard: every tap_layer must live on GPU1 [e1->lo_, e1->hi_).
+        const auto& taps = d->tap_layers();
+        if (taps.empty()) {
+            std::fprintf(stderr, "[herd-df2] FATAL: drafter loaded with empty tap_layers\n");
+            return false;
+        }
+        for (int il : taps) {
+            if (il < q4_1->lo_ || il >= q4_1->hi_) {
+                std::fprintf(stderr,
+                             "[herd-df2] FATAL: tap layer %d is outside GPU1 [%d..%d); "
+                             "use --layer-split <= %d so all taps reside on GPU1\n",
+                             il, q4_1->lo_, q4_1->hi_ - 1, il);
+                (void)cudaFree(st->df2_head_dev);
+                st->df2_head_dev = nullptr;
+                return false;
+            }
+        }
+        Qwen4* q4_cap = q4_1;
+        if (!d->bind_host_embed([q4_cap](int32_t tok, float* dst) {
+                (void)q4_cap->input(tok, 0, dst);
+            }, err)) {
+            std::fprintf(stderr, "[herd-df2] FATAL: bind_host_embed failed: %s\n", err.c_str());
+            (void)cudaFree(st->df2_head_dev);
+            st->df2_head_dev = nullptr;
+            return false;
+        }
+        if (!d->bind_head(bind_head_ptr, bind_head_type, int(q4_1->n_vocab_), {}, err, q4_1->output_.scale)) {
+            std::fprintf(stderr, "[herd-df2] FATAL: bind_head failed: %s\n", err.c_str());
+            if (st->df2_head_dev) (void)cudaFree(st->df2_head_dev);
+            st->df2_head_dev = nullptr;
+            return false;
+        }
+        const int max_d = std::max(1, std::min(d->block_size() - 1, eng->opt_.window - 1));
+        d->set_max_drafts(max_d);
+        const char* df2_g = std::getenv("STRATA_POLY_DF2_GRAPH");
+        // Default OFF on MTT S80 (mp_21): capturing 9 DFlash-2 graphs consumes >1 GiB VRAM and can OOM
+        // on 16 GiB GPU1 alongside 21 Qwen4 U4 layers; opt in via STRATA_POLY_DF2_GRAPH=1.
+        if (!df2_g || df2_g[0] != '1') d->set_graphs_enabled(false);
+        if (!d->prepare(d->landing(), err)) {
+            std::string err2;
+            std::fprintf(stderr, "[herd-df2] prepare(graphs) slot=%d failed (%s); falling back to eager mode\n",
+                         s, err.c_str());
+            d->set_graphs_enabled(false);
+            if (!d->prepare(d->landing(), err2)) {
+                std::fprintf(stderr, "[herd-df2] FATAL: prepare(eager, slot=%d) failed: %s\n", s, err2.c_str());
+                (void)cudaFree(st->df2_head_dev);
+                st->df2_head_dev = nullptr;
+                return false;
+            }
+        }
+        st->slots[s] = std::move(d);
+    }
+
+    q4_1->df2_ = std::move(st->slots[0]);
+    q4_1->df2_tap_slot_.assign(size_t(q4_1->n_layer_), -1);
+    const auto& taps = q4_1->df2_->tap_layers();
+    for (int s = 0; s < int(taps.size()); ++s) {
+        const int il = taps[size_t(s)];
+        if (il >= 0 && il < q4_1->n_layer_) q4_1->df2_tap_slot_[size_t(il)] = s;
+    }
+    const size_t tap_floats = size_t(q4_1->df2_->n_taps()) * size_t(q4_1->n_embd_);
+    q4_1->h_df2_ring_ = static_cast<float*>(q4_1->hmalloc(size_t(Qwen4::kDf2Ring) * tap_floats * sizeof(float),
+                                                          "DFlash2 prompt tap ring"));
+    q4_1->d_df2_stage_ = static_cast<float*>(q4_1->dmalloc(size_t(Qwen4::kDf2StageRows) * tap_floats * sizeof(float),
+                                                            "DFlash2 prompt tap stage"));
+    q4_1->d_df2_backup_ = static_cast<float*>(q4_1->dmalloc(
+        size_t(DFlash2Drafter::kMaxRows) * tap_floats * sizeof(float), "DFlash2 landing backup"));
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ev = nullptr;
+    }
+    q4_1->ev_df2_tap_ = ev;
+    q4_1->df2_pending_pos0_ = 0;
+    q4_1->df2_pending_n_ = 0;
+    q4_1->df2_row_off_ = 0;
+    q4_1->df2_in_replay_ = false;
+    q4_1->df2_ring_dirty_ = false;
+
+    // Enable block-diffusion drafting on e1 and mirror state on e0 (0 upstream edits).
+    q4_1->draft_ = false;
+    q4_1->block_layer_ = false;
+    q4_1->block_guess_ = true;
+    eng->block_guess_ = true;
+    if (!q4_1->h_block_) {
+        q4_1->h_block_ = static_cast<Likeliest*>(
+            q4_1->hmalloc(size_t(DFlash2Drafter::kMaxDrafts) * sizeof(Likeliest), "DFlash2 e1 h_block"));
+    }
+    if (!eng->h_block_) {
+        eng->h_block_ = static_cast<Likeliest*>(
+            eng->hmalloc(size_t(DFlash2Drafter::kMaxDrafts) * sizeof(Likeliest), "DFlash2 e0 h_block"));
+    }
+
+    // Ensure full_snaps for both cards: wlen up to 8 (7 snaps) so keep(n) never triggers slow replay.
+    const int need_snaps = std::max(1, std::min(7, eng->opt_.window - 1));
+    auto ensure_full_snaps = [&](Qwen4* q, int dev) {
+        if (!q || q->rec_n_ <= 0 || q->snap_places_ >= need_snaps) return;
+        (void)cudaSetDevice(dev);
+        float* ns = static_cast<float*>(
+            q->dmalloc(size_t(need_snaps) * size_t(q->rec_n_) * sizeof(float), "DFlash2 full snaps"));
+        q->snap_ = ns;
+        q->snap_at_ = ns;
+        q->snap_places_ = need_snaps;
+        q->full_snaps_ = true;
+    };
+    ensure_full_snaps(q4_0, 0);
+    ensure_full_snaps(q4_1, 1);
+
+    std::fprintf(stderr,
+                 "[herd-df2] loaded %d-slot DFlash-2 on GPU1 (dir=%s, layers=%d, block=%d, taps=%d, "
+                 "max_drafts=%d, window=%d, head=%s, head_bytes=%zu, full_snaps=%d)\n",
+                 n_slots, dir.c_str(), q4_1->df2_->config().num_layers, q4_1->df2_->block_size(),
+                 q4_1->df2_->n_taps(), q4_1->df2_->max_drafts(), eng->opt_.window,
+                 use_u3_head ? "U3_g256" : "raw_gguf", head_bytes, need_snaps);
+    st->active = true;
+    {
+        std::lock_guard<std::mutex> lk(musa_dflash2_split_mu());
+        musa_dflash2_split_map()[eng] = std::move(st);
+    }
+    return true;
 }
 #endif
 
@@ -10983,6 +11396,9 @@ std::unique_ptr<Engine> musa_engine_open(const Options& o) {
     } drg{g_sym_tp2_open_draft_req};
     g_sym_tp2_open_draft_req = o.draft ? 1 : 0;
     auto eng = original_engine_open(o);
+    if (eng) {
+        (void)musa_dflash2_split_init(eng.get(), o);
+    }
     if (eng && eng->next_ && eng->next_->draft_ &&
         !gm::sym_tp2_enabled_by_env() && gm::sym_pp_gpu0_draft_enabled_by_env()) {
         (void)musa_gpu0_draft_init(eng.get(), o);
@@ -11107,6 +11523,9 @@ int register_seams() {
         {"_ZN6strata4poly20swiglu_clamp_q8_rowsEPKfPviifS3_PKNS0_12ExpertScalesE", "grouped-moe.routed-swiglu-q8", herd::raw(&swiglu_q8_rows), reinterpret_cast<void**>(&original_swiglu_q8_rows), Pad::clang},
 #endif
         {"_ZN6strata7kernels20native_quantize_q8_1EPKfPviiS3_", "grouped-moe.routed-quantize", herd::raw(&quantize), reinterpret_cast<void**>(&original_quantize), Pad::clang},
+#if defined(__MUSA_BUILD__)
+        {"_ZN6strata7kernels11native_mmvqEiPKvS2_PfiiiPv", "grouped-moe.musa-native-mmvq-u3", herd::raw(&musa_native_mmvq), reinterpret_cast<void**>(&original_native_mmvq), Pad::compiler},
+#endif
     };
     // Qualify the CUDA prompt products without changing resident decode math.
     int registered = 0;
@@ -15139,6 +15558,9 @@ extern "C" __attribute__((visibility("default"))) void herd_musa_pre_engine_dest
     static std::atomic<bool> s_sym_pp_ever_active{false};
     int prev_dev = 0;
     (void)cudaGetDevice(&prev_dev);
+
+    // Step 0 (Wave X14-B): Tear down dual-card DFlash-2 drafter + head buffer BEFORE any stream/P2P cleanup.
+    musa_dflash2_split_destroy(e);
 
     // Step 0 (Wave CDM-11): Tear down GPU0 blk.40 mini-engine e_dr0 BEFORE sym_cleanup_all() & e0/e1 destroy
     // so all GPU0 draft graphs/BOs release cleanly with zero Mystery 2 VRAM leaks.

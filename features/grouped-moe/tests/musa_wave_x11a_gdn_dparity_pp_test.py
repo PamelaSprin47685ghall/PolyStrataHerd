@@ -73,8 +73,8 @@ MUSA_HOST_MACROS = {"__MUSA_BUILD__": 1, "__MUSA_ARCH__": 0}
 NON_MUSA_MACROS: Dict[str, int] = {}
 
 R1_ENV_COORDS: Tuple[Tuple[str, Optional[str], str], ...] = (
-    ("unset",      None,    "false"),
-    ("empty",      "",      "false"),
+    ("unset",      None,    "true"),
+    ("empty",      "",      "true"),
     ("zero",       "0",     "false"),
     ("one",        "1",     "true"),
     ("two_bad",    "2",     "abort"),

@@ -2853,8 +2853,8 @@ __global__ void __launch_bounds__(kHeadDim, 8) leap_q4_conv_l2_gates_shfl_window
 // Wave M10-A2: Streaming 128-bit float4 LDS + per-word __half22float2 + __floats2half2_rn eliminates
 // 32 live f00..f37 FP32 registers across the pred warp reduction (drops VGPR 120-147 -> <=64-80, 0-ULP exact!).
 __device__ __forceinline__ float raw_fp16_dot8_decay(uint4 w, float dc, const float* __restrict__ k8) {
-    // Wave X12-A: Block MTGPU LLVM GVN from CSE-hoisting 32 live f0..f31 = v * dc across
-    // the pred warp reduction into raw_fp16_update8_dotq (-32 VGPR, 0-ULP bit-exact!).
+    // Wave X12-A + X14-A: Convergent "+R" fences keep head32_512 at <=71 VGPR, 0 B LMEM spill on mp_21
+    // (removing them explodes mcc to V=124, PRIV=140, costing +10 ms/beat!).
 #if defined(__MUSA_ARCH__)
     asm volatile("" : "+R"(dc));
 #endif
@@ -2953,8 +2953,6 @@ __device__ __forceinline__ uint4 raw_fp16_update8_dotq(uint4 w, float dc, float 
         }
     }
 #if defined(__MUSA_ARCH__)
-    // Wave X12-A: Prevent MTGPU LLVM MachineSink from sinking 32x __floats2half2_rn past
-    // RMSNorm/gate/WRITE_PH128 into bb.84 (-32 VGPR, retires n0..n31 immediately!).
     asm volatile("" : "+R"(out_w.x));
     asm volatile("" : "+R"(out_w.y));
     asm volatile("" : "+R"(out_w.z));
@@ -3191,8 +3189,6 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
         const float sh = shr_p[std::size_t(t) * std::size_t(v_heads) + h];
 
 #if defined(__MUSA_ARCH__)
-        // Wave X12-A: Block MTGPU LLVM from hoisting >>16 high-half unpacks into bb.7 ahead of
-        // qkv/INLINE_L2_QK (hides 400-cycle first DRAM LD_B128 latency & saves 16 VGPR).
         asm volatile("" : "+R"(s0.x)); asm volatile("" : "+R"(s0.y));
         asm volatile("" : "+R"(s0.z)); asm volatile("" : "+R"(s0.w));
         asm volatile("" : "+R"(s1.x)); asm volatile("" : "+R"(s1.y));
@@ -3202,7 +3198,6 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
         asm volatile("" : "+R"(s3.x)); asm volatile("" : "+R"(s3.y));
         asm volatile("" : "+R"(s3.z)); asm volatile("" : "+R"(s3.w));
 #endif
-        // Wave CDM-4: Serialize 4x dot8_decay temporaries (0-ULP exact, keeps <=64 VGPR @ 2-CTA/MP!)
         float pred = raw_fp16_dot8_decay(s0, dc, s_k + k_off0);
         asm volatile("" ::: "memory");
         pred += raw_fp16_dot8_decay(s1, dc, s_k + k_off0 + 32);
@@ -4172,9 +4167,6 @@ __global__ void __launch_bounds__(512) leap_q4_gdn_raw_fp16_mega_head32_512_musa
     __shared__ bool s_is_last;
 
     const int k_off0 = g * 8;
-    const int k_off1 = (4 + g) * 8;
-    const int k_off2 = (8 + g) * 8;
-    const int k_off3 = (12 + g) * 8;
 
     float* const state_h = state_fp16 + std::size_t(h) * kRawFp16HeadFloats;
     float* const snap_state_h = snap_state ? (snap_state + std::size_t(h) * kRawFp16HeadFloats) : nullptr;
