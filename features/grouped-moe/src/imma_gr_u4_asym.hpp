@@ -13,29 +13,36 @@
 
 namespace herd::grouped_moe {
 
-// Wave CDM-12: Lossless Asymmetric Group-Quantized U4 (asym_g64 / asym_g128) + S8 Inject Tail
+// Wave CDM-12C: Lossless Asymmetric Group-Quantized U4 (asym_g64 / asym_g128) + U8 Inject Tail
 // for 40-layer 2xGR Hyper-Connection matrices (hc_down_inject [8192, 260] & hc_up [256, 8192]).
 //
-// Mathematical contract (zero wsum DP4A, zero extra barrier):
-//   Weight group g (G in {64, 128}): w_i = m_g + s_g * u_i,  u_i in [0, 15] (signed int8 >= 0).
+// Mathematical contract (1-cycle unsigned __dp4a, zero wsum DP4A, zero FP32 cancellation):
+//   Weight group g (G in {64, 128}): w_i = m_g + s_g * u_i,  u_i in [0, 15].
 //   Group metadata: 4 B packed IEEE-754 half2: lo16 = s_g, hi16 = m_g.
-//   Signed int8 activation: q_{x,i} in [-127, +127], pre-scaled group sum gsum_q4 = 0.25f * sum_{i in g} q_{x,i}.
-//   4-lane k4=0..3 signed __dp4a(int(u_nibble), int(qx_s8), d):
-//     facc_k4 = fmaf(s_g, float(d_g_k4), fmaf(m_g, gsum_q4, facc_k4))
-//   Single shfl4(facc) at K-loop exit yields exact sum_g [s_g * dot(u, qx) + m_g * sum(qx)].
+//   Unsigned offset activation: q_{x,i} in [-127, +127], x_{u,i} = q_{x,i} + 128 in [1, 255].
+//   Pre-scaled group sum: gsum_q4 = 0.25f * sum_{i in g} q_{x,i}.
+//   4-lane k4=0..3 1-cycle unsigned __dp4a(u_nibble, x_u8, uacc) with centered constant C_G = 8*128*(G/4):
+//     d'_k4   = int32_t(udot_k4) - C_G          (zero-mean -> eliminates FP32 DC cancellation!)
+//     facc_k4 = fmaf(s_g, float(d'_k4), fmaf(m_g, gsum_q4, facc_k4))
+//   Terminal shfl4 + single offline centered bias subtraction B'_{seg,r} = 128 * sum_{g in seg} s_g * sum(u_i - 8):
+//     sum_g [s_g * (dot(u, x_u) - 8*128*G) + m_g * sum(qx)] - B'_{seg,r} == sum_g [s_g * dot(u, qx) + m_g * sum(qx)].
+//   Inject tail rows (up to 4): unsigned U8 w_{u,i} = q_{w,i} + 128 in [1, 255], exact 0-ULP 32-bit recovery:
+//     sdot = int32_t(udot - (tail_u8_sum << 7) - (uint32_t(xsum_s32) << 7)).
 //
 // Buffer byte layout (all offsets 16-byte aligned):
-//   [0 .. u4_bytes):                 Contig64 U4 nibbles for rows [0 .. u4_rows-1]
-//   [meta_off .. tail_off):          FP16 half2(s_g, m_g) metadata:
-//                                      meta_rowmajor == true  (n_in == 256):
-//                                        G=64:  uint4[u4_rows] (4 groups per row, 1x 128-bit load)
-//                                        G=128: uint2[u4_rows] (2 groups per row, 1x 64-bit load)
-//                                      meta_rowmajor == false (n_in > 256):
-//                                        G=64:  uint2[b64][k128][sub=4][r16=16] (128 B coalesced)
-//                                        G=128: uint32_t[b64][k128][sub=4][r16=16] (64 B coalesced)
-//   [tail_off .. tail_scales_off):   Symmetric per-row S8 tail for rows [u4_rows .. n_out-1],
-//                                    packed as uint4[k64][tail_rows][k4=4] matching SMEM sx layout
-//   [tail_scales_off .. total_bytes): float[tail_rows] scales (padded to 16 B alignment)
+//   [0 .. u4_bytes):                     Contig64 U4 nibbles for rows [0 .. u4_rows-1]
+//   [meta_off .. tail_off):              FP16 half2(s_g, m_g) metadata:
+//                                          meta_rowmajor == true  (n_in == 256):
+//                                            G=64:  uint4[u4_rows] (4 groups per row, 1x 128-bit load)
+//                                            G=128: uint2[u4_rows] (2 groups per row, 1x 64-bit load)
+//                                          meta_rowmajor == false (n_in > 256):
+//                                            G=64:  uint2[b64][k128][sub=4][r16=16] (128 B coalesced)
+//                                            G=128: uint32_t[b64][k128][sub=4][r16=16] (64 B coalesced)
+//   [tail_off .. tail_scales_off):       Unsigned-offset U8 tail for rows [u4_rows .. n_out-1],
+//                                        packed as uint4[k64][tail_rows][k4=4] matching SMEM sx layout
+//   [tail_scales_off .. u4_bias_off):    float[tail_rows] scales (padded to 16 B alignment)
+//   [u4_bias_off .. tail_bias_off):      float[n_bias_segs][u4_rows] centered U4 biases (16 B aligned)
+//   [tail_bias_off .. total_bytes):      uint32_t[n_bias_segs][tail_rows] tail U8 sums (16 B aligned)
 
 struct ImmaGrAsymLayout {
     int n_in = 0;
@@ -43,6 +50,7 @@ struct ImmaGrAsymLayout {
     int group_size = 0;
     int u4_rows = 0;
     int tail_rows = 0;
+    int n_bias_segs = 0;
     bool meta_rowmajor = false;
     size_t u4_bytes = 0;
     size_t meta_off = 0;
@@ -51,6 +59,10 @@ struct ImmaGrAsymLayout {
     size_t tail_bytes = 0;
     size_t tail_scales_off = 0;
     size_t tail_scales_bytes = 0;
+    size_t u4_bias_off = 0;
+    size_t u4_bias_bytes = 0;
+    size_t tail_bias_off = 0;
+    size_t tail_bias_bytes = 0;
     size_t total_bytes = 0;
 };
 
@@ -59,10 +71,13 @@ struct ImmaGrAsymDesc {
     size_t meta_off = 0;
     size_t tail_off = 0;
     size_t tail_scales_off = 0;
+    size_t u4_bias_off = 0;
+    size_t tail_bias_off = 0;
     int n_in = 0;
     int n_out = 0;
     int u4_rows = 0;
     int tail_rows = 0;
+    int n_bias_segs = 0;
     int group_size = 0; // 64 or 128
     float out_scale = 1.0f;
 };
@@ -74,6 +89,7 @@ inline ImmaGrAsymLayout imma_gr_asym_layout(int n_in, int n_out, int group_size)
 
     const int u4_rows = (n_out / 64) * 64;
     const int tail_rows = n_out - u4_rows;
+    const int n_bias_segs = (n_in == 8192) ? 4 : 1;
     const int k128 = n_in >> 7;
     const int n_groups = n_in / group_size;
 
@@ -85,13 +101,20 @@ inline ImmaGrAsymLayout imma_gr_asym_layout(int n_in, int n_out, int group_size)
     const size_t tail_scales_off = tail_off + tail_bytes;
     const size_t tail_scales_bytes =
         (tail_rows > 0) ? imma_align16(size_t(tail_rows) * sizeof(float)) : 0u;
-    const size_t total_bytes = tail_scales_off + tail_scales_bytes;
+    const size_t u4_bias_off = tail_scales_off + tail_scales_bytes;
+    const size_t u4_bias_bytes =
+        (u4_rows > 0) ? imma_align16(size_t(n_bias_segs) * size_t(u4_rows) * sizeof(float)) : 0u;
+    const size_t tail_bias_off = u4_bias_off + u4_bias_bytes;
+    const size_t tail_bias_bytes =
+        (tail_rows > 0) ? imma_align16(size_t(n_bias_segs) * size_t(tail_rows) * sizeof(uint32_t)) : 0u;
+    const size_t total_bytes = tail_bias_off + tail_bias_bytes;
 
     lay.n_in = n_in;
     lay.n_out = n_out;
     lay.group_size = group_size;
     lay.u4_rows = u4_rows;
     lay.tail_rows = tail_rows;
+    lay.n_bias_segs = n_bias_segs;
     lay.meta_rowmajor = (n_in == 256);
     lay.u4_bytes = u4_bytes;
     lay.meta_off = meta_off;
@@ -100,6 +123,10 @@ inline ImmaGrAsymLayout imma_gr_asym_layout(int n_in, int n_out, int group_size)
     lay.tail_bytes = tail_bytes;
     lay.tail_scales_off = tail_scales_off;
     lay.tail_scales_bytes = tail_scales_bytes;
+    lay.u4_bias_off = u4_bias_off;
+    lay.u4_bias_bytes = u4_bias_bytes;
+    lay.tail_bias_off = tail_bias_off;
+    lay.tail_bias_bytes = tail_bias_bytes;
     lay.total_bytes = total_bytes;
     return lay;
 }
@@ -111,10 +138,13 @@ inline ImmaGrAsymDesc imma_gr_asym_make_desc(const void* base, const ImmaGrAsymL
     d.meta_off = lay.meta_off;
     d.tail_off = lay.tail_off;
     d.tail_scales_off = lay.tail_scales_off;
+    d.u4_bias_off = lay.u4_bias_off;
+    d.tail_bias_off = lay.tail_bias_off;
     d.n_in = lay.n_in;
     d.n_out = lay.n_out;
     d.u4_rows = lay.u4_rows;
     d.tail_rows = lay.tail_rows;
+    d.n_bias_segs = lay.n_bias_segs;
     d.group_size = lay.group_size;
     d.out_scale = out_scale;
     return d;
@@ -293,8 +323,15 @@ inline bool imma_gr_asym_pack_host(const float* src_f32_rowmajor, int n_in, int 
 
     auto* dst_u32 = reinterpret_cast<uint32_t*>(dst_buf);
     auto* meta_u32 = reinterpret_cast<uint32_t*>(dst_buf + lay.meta_off);
+    auto* u4_bias = reinterpret_cast<float*>(dst_buf + lay.u4_bias_off);
     const int k128 = n_in >> 7;
     const int n_groups = n_in / group_size;
+    const int seg_groups = n_groups / lay.n_bias_segs;
+
+    if (lay.u4_bias_bytes > size_t(lay.n_bias_segs) * size_t(lay.u4_rows) * sizeof(float)) {
+        std::memset(dst_buf + lay.u4_bias_off + size_t(lay.n_bias_segs) * size_t(lay.u4_rows) * sizeof(float),
+                    0, lay.u4_bias_bytes - size_t(lay.n_bias_segs) * size_t(lay.u4_rows) * sizeof(float));
+    }
 
     // 1. Pack U4 rows [0 .. lay.u4_rows - 1] in parallel across up to 16 host threads.
     if (lay.u4_rows > 0) {
@@ -307,6 +344,24 @@ inline bool imma_gr_asym_pack_host(const float* src_f32_rowmajor, int n_in, int 
                     h2_row[size_t(g)] = detail::gr_asym_quantize_group_host(
                         w_row + size_t(g) * size_t(group_size), group_size,
                         q.data() + size_t(g) * size_t(group_size));
+                }
+
+                // Offline centered U4 bias per segment: B'_{seg,r} = 128 * sum_{g in seg} s_q * sum(u_i - 8)
+                for (int seg = 0; seg < lay.n_bias_segs; ++seg) {
+                    double b_acc = 0.0;
+                    for (int lg = 0; lg < seg_groups; ++lg) {
+                        const int g = seg * seg_groups + lg;
+                        float s_q = 0.0f;
+                        float m_q = 0.0f;
+                        gr_asym_unpack_h2_host(h2_row[size_t(g)], s_q, m_q);
+                        int sum_u_centered = 0;
+                        const uint8_t* qg = q.data() + size_t(g) * size_t(group_size);
+                        for (int i = 0; i < group_size; ++i) {
+                            sum_u_centered += int(qg[i]) - 8;
+                        }
+                        b_acc += 128.0 * double(s_q) * double(sum_u_centered);
+                    }
+                    u4_bias[size_t(seg) * size_t(lay.u4_rows) + size_t(r)] = float(b_acc);
                 }
 
                 const int b64 = r >> 6;
@@ -387,17 +442,24 @@ inline bool imma_gr_asym_pack_host(const float* src_f32_rowmajor, int n_in, int 
         }
     }
 
-    // 2. Pack symmetric per-row S8 tail rows [lay.u4_rows .. n_out - 1]
+    // 2. Pack unsigned-offset U8 tail rows [lay.u4_rows .. n_out - 1]
+    //    q_s8 in [-127, +127], stored as w_u8 = uint8_t(q_s8 + 128) in [1, 255].
     //    Layout: uint4[k64 = n_in / 64][tail_rows][k4 = 4] (16 B per lane, aligned to SMEM sx).
     if (lay.tail_rows > 0) {
         auto* tail_u32 = reinterpret_cast<uint32_t*>(dst_buf + lay.tail_off);
         auto* tail_sc = reinterpret_cast<float*>(dst_buf + lay.tail_scales_off);
+        auto* tail_bias = reinterpret_cast<uint32_t*>(dst_buf + lay.tail_bias_off);
         if (lay.tail_scales_bytes > size_t(lay.tail_rows) * sizeof(float)) {
             std::memset(dst_buf + lay.tail_scales_off + size_t(lay.tail_rows) * sizeof(float), 0,
                         lay.tail_scales_bytes - size_t(lay.tail_rows) * sizeof(float));
         }
+        if (lay.tail_bias_bytes > size_t(lay.n_bias_segs) * size_t(lay.tail_rows) * sizeof(uint32_t)) {
+            std::memset(dst_buf + lay.tail_bias_off + size_t(lay.n_bias_segs) * size_t(lay.tail_rows) * sizeof(uint32_t),
+                        0, lay.tail_bias_bytes - size_t(lay.n_bias_segs) * size_t(lay.tail_rows) * sizeof(uint32_t));
+        }
         const int k64 = n_in >> 6;
-        std::vector<int8_t> qs(static_cast<size_t>(n_in), 0);
+        const int seg_elems = n_in / lay.n_bias_segs;
+        std::vector<uint8_t> qu(static_cast<size_t>(n_in), 128u);
         for (int tr = 0; tr < lay.tail_rows; ++tr) {
             const float* w_row = src_f32_rowmajor + size_t(lay.u4_rows + tr) * size_t(n_in);
             float amax = 0.0f;
@@ -412,10 +474,18 @@ inline bool imma_gr_asym_pack_host(const float* src_f32_rowmajor, int n_in, int 
                 for (int i = 0; i < n_in; ++i) {
                     const float qf = std::round(w_row[i] * inv);
                     const int qi = (qf < -127.0f) ? -127 : ((qf > 127.0f) ? 127 : int(qf));
-                    qs[size_t(i)] = int8_t(qi);
+                    qu[size_t(i)] = uint8_t(qi + 128);
                 }
             } else {
-                std::memset(qs.data(), 0, size_t(n_in));
+                std::memset(qu.data(), 128, size_t(n_in));
+            }
+            for (int seg = 0; seg < lay.n_bias_segs; ++seg) {
+                uint32_t sum_u8 = 0u;
+                const uint8_t* qseg = qu.data() + size_t(seg) * size_t(seg_elems);
+                for (int i = 0; i < seg_elems; ++i) {
+                    sum_u8 += uint32_t(qseg[i]);
+                }
+                tail_bias[size_t(seg) * size_t(lay.tail_rows) + size_t(tr)] = sum_u8;
             }
             for (int kt64 = 0; kt64 < k64; ++kt64) {
                 const int kbase = kt64 * 64;
@@ -425,10 +495,10 @@ inline bool imma_gr_asym_pack_host(const float* src_f32_rowmajor, int n_in, int 
                     uint32_t* out_p = tail_u32 + u4_idx * 4u;
                     for (int p = 0; p < 4; ++p) {
                         const int off = kbase + p * 16 + k4 * 4;
-                        const uint32_t b0 = uint32_t(uint8_t(qs[size_t(off + 0)]));
-                        const uint32_t b1 = uint32_t(uint8_t(qs[size_t(off + 1)]));
-                        const uint32_t b2 = uint32_t(uint8_t(qs[size_t(off + 2)]));
-                        const uint32_t b3 = uint32_t(uint8_t(qs[size_t(off + 3)]));
+                        const uint32_t b0 = uint32_t(qu[size_t(off + 0)]);
+                        const uint32_t b1 = uint32_t(qu[size_t(off + 1)]);
+                        const uint32_t b2 = uint32_t(qu[size_t(off + 2)]);
+                        const uint32_t b3 = uint32_t(qu[size_t(off + 3)]);
                         out_p[p] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
                     }
                 }

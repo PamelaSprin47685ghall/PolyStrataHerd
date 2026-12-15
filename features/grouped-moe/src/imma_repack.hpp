@@ -225,6 +225,29 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
                                               const ImmaGrFusedMoeCombine* moe_combine,
                                               void* work_scratch, size_t work_bytes, void* stream);
 
+// Wave X8-C: 3-launch Single-Pass GR (prep -> 32-CTA single-pass down -> 128-CTA 0-shfl inline-lo up).
+// Eliminates 80x/beat finish_lo_quant launches, partials global traffic, and 68-CTA 4-CTA tail wave (0-ULP).
+bool imma_gr_singlepass_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
+                                                   float* r_io, const float* block_out, const float* prev_inj,
+                                                   const float* w_norm, float* gr_xn, float* gr_lo,
+                                                   float* out_inj, float* out_mixed,
+                                                   int hc_lr, int n_embd, int hc, int rows, float eps,
+                                                   bool write_prev, bool fused_inj,
+                                                   const ImmaGrFusedMoeCombine* moe_combine,
+                                                   void* work_scratch, size_t work_bytes, void* stream);
+
+// Wave X10-A: 3-launch Zero-Tail 64-CTA GR (prep -> 64-CTA full-wave down with LPT out_inj ->
+// 128-CTA 0-shfl/64T-float4/SFU finish_up). Eliminates 80x/beat finish_lo_quant launches and
+// 80x/beat 4-CTA down tail waves while keeping 100% 0-ULP equivalence to the 4-launch path.
+bool imma_gr_64cta_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
+                                                    float* r_io, const float* block_out, const float* prev_inj,
+                                                    const float* w_norm, float* gr_xn, float* gr_lo,
+                                                    float* out_inj, float* out_mixed,
+                                                    int hc_lr, int n_embd, int hc, int rows, float eps,
+                                                    bool write_prev, bool fused_inj,
+                                                    const ImmaGrFusedMoeCombine* moe_combine,
+                                                    void* work_scratch, size_t work_bytes, void* stream);
+
 // Wave F3/F5: 1-launch heterogeneous U4+U8 mixed decode for rows in {1..4} (count in {2, 3, 5}, n_in == 2048).
 // Inlines 8 KiB/row FP32 quantization into SMEM and uses unrolled scalar kernel args (ZERO LMEM!).
 bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int count,
@@ -284,6 +307,8 @@ struct ImmaGdnSeqConv4 {
     float* past1 = nullptr; float* snap1 = nullptr;
     float* past2 = nullptr; float* snap2 = nullptr;
     float* past3 = nullptr; float* snap3 = nullptr;
+    // Wave X11-A: Optional device-side per-seq bank parity (0=past/snap, 1=snap/past) for zero-copy packed ping-pong.
+    const uint8_t* d_parity = nullptr;
 };
 
 // Wave M10-S4B: Multi-seq (rows in {2, 3, 4}, n_seq in {1..4}) fused GDN U4 wqkv_gate + U8 beta_alpha
@@ -310,6 +335,18 @@ bool imma_mixed2_u4u8_prequant_gdn_conv_seqs4(const ImmaGrMatDesc& wqkv, const I
                                               float* alpha_out, float* beta_out,
                                               int k_heads, int v_heads,
                                               void* stream);
+
+// Wave X10-B2: 192-CTA 0-shfl SFU inline-quant GDN wqkv_gate + LPT beta_alpha + seqs4 conv4 (rows in 1..4).
+// Controlled by fail-closed HERD_MUSA_GDN_INLINE_0SHFL=2; eliminates 30x/beat fast_quant(2048) drains (0-ULP).
+bool imma_mixed2_u4u8_inline_gdn_conv_seqs4(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
+                                            const float* x, int rows, float* qkv_gate_out,
+                                            const float* conv_w,
+                                            const ImmaGdnSeqConv4& sc,
+                                            float* qkv_out,
+                                            const float* dt, const float* a,
+                                            float* alpha_out, float* beta_out,
+                                            int k_heads, int v_heads,
+                                            void* stream);
 
 // Wave CDM-9E (E1): Prequantized 2-row single-seq 193-CTA fused GDN U4 wqkv_gate + U8 beta_alpha
 // + 0-ULP fmaf causal conv4 + SiLU + arbitrary snap mask + alpha/beta epilogue (<= 48 VGPR, 4-CTA/MP).

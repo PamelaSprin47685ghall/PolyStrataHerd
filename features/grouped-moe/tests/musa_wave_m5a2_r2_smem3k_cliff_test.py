@@ -728,9 +728,10 @@ def audit_r2_gu_sk2_dedup_r2(experts_src: str) -> List[str]:
     if not re.search(r"2048u?\s*<<\s*10", b2):
         errs.append(f"R2.2_GU_R2_BIAS_MISSING: `{kname}<2>` missing `2048u << 10` bias!")
 
-    # Verify WAR sync before writing sm.sp
+    # Verify WAR sync before writing sm.sp (accepts direct __syncthreads() or 0-shfl u4_reduce4_u32_pair_smem which ends in __syncthreads())
     sp_pos = b2.find("sm.sp")
-    if sp_pos < 0 or "__syncthreads()" not in b2[max(0, sp_pos - 360) : sp_pos]:
+    pre_sp = b2[max(0, sp_pos - 460) : sp_pos] if sp_pos >= 0 else ""
+    if sp_pos < 0 or ("__syncthreads()" not in pre_sp and "u4_reduce4_u32_pair_smem" not in pre_sp):
         errs.append(f"R2.2_GU_R2_SP_WAR_SYNC: `{kname}<2>` missing WAR `__syncthreads()` before `sm.sp` write!")
 
     # R2.3: Epilogue pointer/scalar sinking into `if (half == 0 && k4 == 0)`

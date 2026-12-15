@@ -200,7 +200,9 @@ void attend_saw4_hot_tail_musa(const float* query, const int8_t* k_codes, const 
                                float* output, int heads, int kv_heads,
                                int64_t pos, int tokens, bool whole, float scale, void* stream,
                                float* score, int score_stride,
-                               const long long* at, int max_keys, bool exact_saw = false);
+                               const long long* at, int max_keys, bool exact_saw = false,
+                               const float* qg_gate = nullptr, void* ph128_out = nullptr,
+                               bool* out_ph128_done = nullptr);
 
 void attend_saw4_selected_hot_tail_musa(const float* query, const int8_t* k_codes, const uint16_t* k_scales,
                                         const uint8_t* v_blocks, const uint16_t* v_scales,
@@ -208,7 +210,20 @@ void attend_saw4_selected_hot_tail_musa(const float* query, const int8_t* k_code
                                         const int32_t* ids, const int32_t* counts, int capacity,
                                         int64_t total_pos, int total_rows, const long long* at,
                                         float* output, int heads, int kv_heads, int tokens, float scale,
-                                        float* score, size_t score_floats, void* stream);
+                                        float* score, size_t score_floats, void* stream,
+                                        const float* qg_gate = nullptr, void* ph128_out = nullptr,
+                                        bool* out_ph128_done = nullptr);
+
+// Wave CDM-15B: 0-SMEM 2-row-shared QSA indexer score + 0-atomic 4-bit radix topk (2,120 B SMEM).
+void q4_qsa_score_musa(const float* idx_q, const float* idx_pool,
+                       float* score, int score_stride, int max_blocks,
+                       int idx_heads, int idx_dim, int idx_block,
+                       int64_t pos, int rows, const long long* at, void* stream);
+
+void q4_qsa_topk_musa(const float* score, int score_stride,
+                      int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                      int top_blocks, int idx_block,
+                      int64_t pos, int rows, const long long* at, void* stream);
 #endif
 
 #if defined(__HIP_PLATFORM_AMD__)

@@ -31,6 +31,7 @@
 #include <mmq.hpp>
 #include <lfm2moe.hpp>
 #include <runtime.hpp>
+#include <qsa_fp16_musa.hpp>
 #include <saw4_gpu.hpp>
 #include <turbo3_gpu.hpp>
 #include <turbo4_gpu.hpp>
@@ -60,6 +61,10 @@ extern "C" __attribute__((weak)) bool herd_imma_qsa_mixed_prep_rN(
     long long pos, long long turn0, int rows, float eps,
     const long long* at, uint16_t* hot_k, uint16_t* hot_v,
     void* stream) noexcept;
+extern "C" __attribute__((weak)) bool herd_imma_can_perhead128_wo(
+    const void* wo_p, int n_in, int n_out, int rows) noexcept;
+extern "C" __attribute__((weak)) void herd_imma_arm_pending_perhead128(
+    const void* expected_x, void* q8_buf, int n_in, int rows, void* stream) noexcept;
 #endif
 
 namespace {
@@ -609,6 +614,23 @@ void add(ExtensionRegistryV2& registry) {
 }
 } // namespace bh
 
+bool q4_fp16_kv_env_enabled() noexcept {
+#if defined(__MUSA_BUILD__)
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_QSA_FP16_KV");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "turboquant-kv: invalid HERD_MUSA_QSA_FP16_KV='%s' (expected 0|1)\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
 void preflight() {
     layout_name = std::getenv("HERD_TQ_KV");
     if (!layout_name || !*layout_name) layout_name = "none";
@@ -647,6 +669,14 @@ void preflight() {
         if (std::getenv("HERD_SEAM_TRACE"))
             std::fprintf(stderr,"[herd] registered CUDA V2 provider %s for %s\n",
                          extension_names[i],layout_name);
+    }
+    if (q4_fp16_kv_env_enabled()) {
+        if (layout == KvLayout::native || layout != KvLayout::saw4k4v)
+            fail("HERD_MUSA_QSA_FP16_KV=1 requires HERD_TQ_KV=saw4k4v (incompatible with native or non-SAW4 layout)");
+        if (q4_vmm || q35_vmm)
+            fail("HERD_MUSA_QSA_FP16_KV=1 is incompatible with HERD_QWEN4_HACHI_VMM / HERD_SAGE_HACHI_VMM");
+        if (extensions_active())
+            fail("HERD_MUSA_QSA_FP16_KV=1 is incompatible with HERD_BFLA=1 / HERD_HACHI=1");
     }
 }
 
@@ -917,6 +947,16 @@ extern "C" void herd_musa_sym_tp2_on_q4_geometry(void* qwen4_ptr) noexcept __att
 bool q4compressed(const Qwen4* e) {
     return e->opt_.kv_format == KvFmt::kQ8_0 && !e->basinkv_on() && !e->kv_ring();
 }
+bool q4_fp16_kv_active(const Qwen4* e) noexcept {
+    return e && q4_fp16_kv_env_enabled() && q4compressed(e);
+}
+Planes q4_planes(const Qwen4* e) {
+    const int width = e->n_kv_ * e->head_dim_;
+    if (q4_fp16_kv_active(e)) {
+        return {size_t(width) * sizeof(uint16_t), 0, size_t(width) * sizeof(uint16_t), 0};
+    }
+    return planes(width);
+}
 void (*original_q4geometry)(Qwen4*);
 void q4geometry(Qwen4* e) {
     if (layout==KvLayout::turbo4v || layout==KvLayout::q4kv) fail("turbo4v/q4kv is Inkling2-only");
@@ -928,6 +968,8 @@ void q4geometry(Qwen4* e) {
     if (providers[1] && e->n_kv_ != 2)
         fail("Qwen4 (qwen4exp) Hachi requires two KV heads");
     if (!q4compressed(e)) {
+        if (q4_fp16_kv_env_enabled())
+            fail("HERD_MUSA_QSA_FP16_KV=1 requires resident compressed Qwen4 KV (--kv q8_0 without BasinKV/ring)");
         if (std::getenv("HERD_SEAM_TRACE"))
             std::fprintf(stderr, "[herd] Qwen4 native KV (--kv is not q8_0, BasinKV, or streamed KV)\n");
 #if defined(__MUSA_BUILD__)
@@ -937,6 +979,12 @@ void q4geometry(Qwen4* e) {
     }
     if (e->head_dim_ != 256 || e->n_head_ / e->n_kv_ > 8)
         fail("Qwen4 (qwen4exp) compressed KV requires 256-wide heads and at most eight query heads per KV head");
+    if (q4_fp16_kv_active(e)) {
+        if (e->head_dim_ != 256 || !q4_prep5in1_heads_ok(e->n_head_, e->n_kv_))
+            fail("HERD_MUSA_QSA_FP16_KV=1 requires Qwen4 head_dim=256 and (n_head,n_kv) in {(16,2),(8,1)}");
+        if (!saw() || q4_vmm || extensions_active())
+            fail("HERD_MUSA_QSA_FP16_KV=1 requires HERD_TQ_KV=saw4k4v without BFLA/Hachi/VMM");
+    }
     const int window = std::max(2, e->opt_.window ? e->opt_.window : 8);
     for (size_t i = 0; i < e->compress_ratios_.size(); ++i) {
         const int ratio = e->compress_ratios_[i];
@@ -998,6 +1046,7 @@ extern "C" void herd_musa_pre_engine_destroy(void* engine_ptr) noexcept __attrib
 #endif
 
 void q4_hot_tail_init(Qwen4* e) {
+    if (q4_fp16_kv_active(e)) return;
     if (!q4_hot_tail_enabled() || !saw() || e->head_dim_ != 256 || !q4_prep5in1_heads_ok(e->n_head_, e->n_kv_))
         return;
     {
@@ -1269,7 +1318,7 @@ void q4alloc(Qwen4* e) {
         reinterpret_cast<herd::qwen4_cache::Allocate>(herd::qwen4_cache::original)(e);
     herd::qwen4_cache::bind_recurrent(*e);
     if (!q4compressed(e)) return;
-    const auto p = planes(e->n_kv_ * e->head_dim_);
+    const auto p = q4_planes(e);
     const size_t idx_bytes = size_t(e->idx_dim_) * sizeof(float);
     size_t grain=0;
     int min_seal=0;
@@ -1406,6 +1455,19 @@ void q4store(Qwen4* e, Qwen4::Block& b, int64_t pos, int n, bool projected) {
             }
             head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
                                 e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, e->at_ + 1);
+            const int kv_width = e->n_kv_ * e->head_dim_;
+#if defined(__MUSA_BUILD__)
+            if (q4_fp16_kv_active(e)) {
+                herd::qsa_fp16::Fp16RowCaches fkc{}, fvc{};
+                for (int r = 0; r < n; ++r) {
+                    const auto c = q4cache(e, b, e->rows_of_[r].seq);
+                    fkc.ptr[r] = reinterpret_cast<uint16_t*>(c.k);
+                    fvc.ptr[r] = reinterpret_cast<uint16_t*>(c.v);
+                }
+                herd::qsa_fp16::store_fp16_rows_musa(e->k_, e->v_, fkc, fvc, kv_width, n, e->at_, e->st_);
+                return;
+            }
+#endif
             herd::saw4::RowCaches skc{}, svc{};
             for (int r = 0; r < n; ++r) {
                 const int seq = e->rows_of_[r].seq;
@@ -1415,7 +1477,6 @@ void q4store(Qwen4* e, Qwen4::Block& b, int64_t pos, int n, bool projected) {
                 svc.codes[r] = c.v;
                 svc.scales[r] = c.vs;
             }
-            const int kv_width = e->n_kv_ * e->head_dim_;
 #if defined(__MUSA_BUILD__)
             herd::saw4::store_kv_rows(e->k_, e->v_, skc, svc, kv_width, n, e->at_, e->st_);
 #else
@@ -1436,6 +1497,14 @@ void q4store(Qwen4* e, Qwen4::Block& b, int64_t pos, int n, bool projected) {
     head_norm_rope(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
                    e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
 #if defined(__MUSA_BUILD__)
+    if (q4_fp16_kv_active(e)) {
+        const auto c = q4cache(e, b, e->bound());
+        herd::qsa_fp16::store_fp16_musa(
+            e->k_, e->v_,
+            reinterpret_cast<uint16_t*>(c.k), reinterpret_cast<uint16_t*>(c.v),
+            e->n_kv_ * e->head_dim_, pos, n, at, e->st_);
+        return;
+    }
     uint16_t *hot_k = nullptr, *hot_v = nullptr;
     const ptrdiff_t b_idx = &b - e->blocks_.data();
     const int il_store = (b_idx >= 0 && b_idx < ptrdiff_t(e->blocks_.size())) ? int(b_idx) : -1;
@@ -1476,15 +1545,113 @@ void q4trace(const char* path, int layer, int rows, bool indexed, bool batch = f
                      layout_name, path, layer, rows, batch ? " batch" : "");
 }
 
+#if defined(__MUSA_BUILD__)
+// Wave X8-D: Default ON (unset/""/"1" -> true, "0" -> false, fail-closed abort on invalid).
+bool q4_wo_perhead128_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_WO_PERHEAD128");
+        if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        std::fprintf(stderr,
+                     "[herd-musa] invalid HERD_MUSA_WO_PERHEAD128='%s' "
+                     "(expected 0|1); refusing to guess\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
+bool q4_can_perhead128_wo(const Qwen4* e, const Qwen4::Block& b, int n) noexcept {
+    if (!e || !q4_wo_perhead128_enabled() || e->opt_.dump || !e->q8_ || !e->qg_ || !b.wo.p) return false;
+    if (n < 1 || n > 8 || e->head_dim_ != 256 || e->n_head_ * e->head_dim_ != int(b.wo.n_in)) return false;
+    if (&herd_imma_can_perhead128_wo == nullptr || &herd_imma_arm_pending_perhead128 == nullptr) return false;
+    return herd_imma_can_perhead128_wo(b.wo.p, int(b.wo.n_in), int(b.wo.n_out), n);
+}
+#endif
+
 void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row, int64_t pos, int n,
              const long long* at, int room, const float* idx_pool, bool sparse, bool batch, bool q_rotated = false,
-             const uint16_t* hot_k = nullptr, const uint16_t* hot_v = nullptr) {
+             const uint16_t* hot_k = nullptr, const uint16_t* hot_v = nullptr,
+             bool* out_ph128_done = nullptr) {
     (void)hot_k;
     (void)hot_v;
+    if (out_ph128_done) *out_ph128_done = false;
     const int dim = e->head_dim_, heads = e->n_head_, kv = e->n_kv_;
     const size_t hq = size_t(heads) * dim;
     float* q = e->q_ + row * hq;
     float* out = e->att_ + row * hq;
+#if defined(__MUSA_BUILD__)
+    if (q4_fp16_kv_active(e)) {
+        const auto* k_fp16 = reinterpret_cast<const uint16_t*>(c.k);
+        const auto* v_fp16 = reinterpret_cast<const uint16_t*>(c.v);
+        if (sparse) {
+            const int max_blocks = std::max(1, int((at ? room : pos + n) / b.idx_block));
+            const int chunk = at ? n : std::max(1, int(std::min<size_t>(size_t(n), e->score_floats_ / size_t(max_blocks))));
+            const size_t iq = size_t(e->idx_heads_) * e->idx_dim_;
+            static const bool qsa_fast_topk_on = []() noexcept -> bool {
+                const char* v = std::getenv("HERD_MUSA_QSA_FAST_TOPK");
+                if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
+                if (v[0] == '0' && v[1] == '\0') return false;
+                std::fprintf(stderr,
+                             "[herd-musa] invalid HERD_MUSA_QSA_FAST_TOPK='%s' "
+                             "(expected 0|1); refusing to guess\n",
+                             v);
+                std::abort();
+            }();
+            for (int off = 0; off < n; off += chunk) {
+                const int m = std::min(chunk, n - off);
+                const auto* ai = at ? at + 2 * off : nullptr;
+                if (qsa_fast_topk_on) {
+                    herd::saw4::q4_qsa_score_musa(e->idx_q_ + (row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
+                                                  e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, ai, e->st_);
+                    herd::saw4::q4_qsa_topk_musa(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
+                                                 e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, ai, e->st_);
+                } else {
+                    q4_qsa_score(e->idx_q_ + (row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
+                                 e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, e->st_, ai);
+                    q4_qsa_topk(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
+                                e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, e->st_, ai);
+                }
+                const bool try_ph128_sel = (out_ph128_done != nullptr && row == 0 && !batch && off == 0 && m == n &&
+                                            q4_can_perhead128_wo(e, b, n));
+                bool ph_done = false;
+                herd::qsa_fp16::attend_fp16_selected_musa(
+                    q + off * hq, k_fp16, v_fp16,
+                    e->qsa_sel_ids_, e->qsa_sel_count_, e->qsa_sel_cap_,
+                    pos + off, m, ai, out + off * hq,
+                    heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_,
+                    try_ph128_sel ? e->qg_ : nullptr, try_ph128_sel ? e->q8_ : nullptr,
+                    try_ph128_sel ? &ph_done : nullptr);
+                if (ph_done) {
+                    herd_imma_arm_pending_perhead128(e->att_, e->q8_, int(b.wo.n_in), n, e->st_);
+                    *out_ph128_done = true;
+                }
+            }
+            q4trace("fp16-qsa", il, n, true, batch);
+            return;
+        }
+        if (!at && n >= kStageRows && e->awork_ != nullptr && e->blas_ != nullptr) {
+            attend_batch(e->blas_, q, k_fp16, v_fp16, pos, n, e->score_, e->score_floats_,
+                         e->awork_, out, dim, heads, kv, e->attn_scale_, e->st_, 0, 0, false);
+            q4trace("fp16-prefill", il, n, false, batch);
+            return;
+        }
+        const bool try_ph128_dec = (out_ph128_done != nullptr && row == 0 && !batch &&
+                                    q4_can_perhead128_wo(e, b, n));
+        bool ph_done = false;
+        herd::qsa_fp16::attend_fp16_dense_musa(
+            q, k_fp16, v_fp16, out, heads, kv, pos, n, false,
+            e->attn_scale_, e->st_, e->score_, int(e->score_floats_ / heads), at, room,
+            try_ph128_dec ? e->qg_ : nullptr, try_ph128_dec ? e->q8_ : nullptr,
+            try_ph128_dec ? &ph_done : nullptr);
+        if (ph_done) {
+            herd_imma_arm_pending_perhead128(e->att_, e->q8_, int(b.wo.n_in), n, e->st_);
+            *out_ph128_done = true;
+        }
+        q4trace("fp16-decode", il, n, false, batch);
+        return;
+    }
+#endif
     auto* v = reinterpret_cast<const uint8_t*>(c.v);
     const KvCodec codec = bh::codec(layout);
     // Do not approximate the native QSA index or drop its selected support.
@@ -1519,20 +1686,51 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
         const bool sel_hot = !batch && saw() && dim == 256 && heads == kv * 8 &&
             q4_hot_tail_ptrs(e, il, seq, sh_k, sh_v);
 #endif
+#if defined(__MUSA_BUILD__)
+        static const bool qsa_fast_topk_on = []() noexcept -> bool {
+            const char* v = std::getenv("HERD_MUSA_QSA_FAST_TOPK");
+            if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
+            if (v[0] == '0' && v[1] == '\0') return false;
+            std::fprintf(stderr,
+                         "[herd-musa] invalid HERD_MUSA_QSA_FAST_TOPK='%s' "
+                         "(expected 0|1); refusing to guess\n",
+                         v);
+            std::abort();
+        }();
+#endif
         for (int off = 0; off < n; off += chunk) {
             const int m = std::min(chunk, n - off);
             const auto* ai = at ? at + 2 * off : nullptr;
-            q4_qsa_score(e->idx_q_ + (row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
-                         e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, e->st_, ai);
-            q4_qsa_topk(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
-                        e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, e->st_, ai);
+#if defined(__MUSA_BUILD__)
+            if (qsa_fast_topk_on) {
+                herd::saw4::q4_qsa_score_musa(e->idx_q_ + (row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
+                                              e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, ai, e->st_);
+                herd::saw4::q4_qsa_topk_musa(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
+                                             e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, ai, e->st_);
+            } else
+#endif
+            {
+                q4_qsa_score(e->idx_q_ + (row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
+                             e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, e->st_, ai);
+                q4_qsa_topk(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
+                            e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, e->st_, ai);
+            }
 #if defined(__MUSA_BUILD__)
             if (sel_hot) {
+                const bool try_ph128_sel = (out_ph128_done != nullptr && row == 0 && !batch && off == 0 && m == n &&
+                                            q4_can_perhead128_wo(e, b, n));
+                bool ph_done = false;
                 herd::saw4::attend_saw4_selected_hot_tail_musa(
                     q + off * hq, c.k, c.ks, v, c.vs, sh_k, sh_v,
                     e->qsa_sel_ids_, e->qsa_sel_count_, e->qsa_sel_cap_,
-                    pos, n, at, out + off * hq,
-                    heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_);
+                    pos + off, m, ai, out + off * hq,
+                    heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_,
+                    try_ph128_sel ? e->qg_ : nullptr, try_ph128_sel ? e->q8_ : nullptr,
+                    try_ph128_sel ? &ph_done : nullptr);
+                if (ph_done) {
+                    herd_imma_arm_pending_perhead128(e->att_, e->q8_, int(b.wo.n_in), n, e->st_);
+                    *out_ph128_done = true;
+                }
                 continue;
             }
 #endif
@@ -1551,9 +1749,18 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
 #if defined(__MUSA_BUILD__)
         if (hot_k && hot_v && saw() && dim == 256 && heads == kv * 8) {
             if (!q_rotated) herd::saw4::rotate_query_h128(q, int(hq), n, e->st_);
+            const bool try_ph128_dec = (out_ph128_done != nullptr && row == 0 && !batch &&
+                                        q4_can_perhead128_wo(e, b, n));
+            bool ph_done = false;
             herd::saw4::attend_saw4_hot_tail_musa(
                 q, c.k, c.ks, v, c.vs, hot_k, hot_v, out, heads, kv, pos, n, false,
-                e->attn_scale_, e->st_, e->score_, int(e->score_floats_ / heads), at, room, false);
+                e->attn_scale_, e->st_, e->score_, int(e->score_floats_ / heads), at, room, false,
+                try_ph128_dec ? e->qg_ : nullptr, try_ph128_dec ? e->q8_ : nullptr,
+                try_ph128_dec ? &ph_done : nullptr);
+            if (ph_done) {
+                herd_imma_arm_pending_perhead128(e->att_, e->q8_, int(b.wo.n_in), n, e->st_);
+                *out_ph128_done = true;
+            }
             q4trace("decode", il, n, false, batch);
             return;
         }
@@ -1791,24 +1998,211 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
         e->lin(b.wq, e->xn_, e->qg_, n, e->xq_);
         e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
     }
-    if (b.idx_block > 0) {
-        if (!rows_idx_done) {
-            if (any_sparse) {
-                e->lin_pair(b.idx_q_proj, b.idx_k_proj, e->xn_, e->idx_qraw_, e->idx_kraw_, n, nullptr);
-            } else {
-                e->lin(b.idx_k_proj, e->xn_, e->idx_kraw_, n, nullptr);
-            }
+    if (b.idx_block > 0 && !rows_idx_done) {
+        if (any_sparse) {
+            e->lin_pair(b.idx_q_proj, b.idx_k_proj, e->xn_, e->idx_qraw_, e->idx_kraw_, n, nullptr);
+        } else {
+            e->lin(b.idx_k_proj, e->xn_, e->idx_kraw_, n, nullptr);
         }
-        if (any_sparse)
+    }
+    auto emit_idx_q_rows = [&]() {
+        if (b.idx_block > 0 && any_sparse) {
             head_norm_rope_rows(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_,
                                 e->idx_heads_, e->n_rot_, e->theta_scale_, n, e->rms_eps_, e->st_,
                                 e->sections_, at + 1);
-    }
+        }
+    };
+#if !defined(__MUSA_BUILD__)
+    emit_idx_q_rows();
+#endif
 #if defined(__MUSA_BUILD__)
     static const bool qsa_5in1_on = [] {
         const char* v = std::getenv("HERD_MUSA_QSA_5IN1");
         return !(v && v[0] == '0' && v[1] == '\0');
     }();
+    if (q4_fp16_kv_active(e)) {
+        const size_t score_floats = e->score_floats_;
+        size_t score_need = 0;
+        int dense_rows = 0;
+        if (at && n <= herd::qsa_fp16::Fp16RowCaches::kMax) {
+            for (int i = 0, m; i < n; i += m) {
+                const auto& r = e->rows_of_[i];
+                m = causal_rows(e->rows_of_, i, n);
+                if (row_sparse[i]) continue;
+                dense_rows += m;
+                const int sized = row_room(r.pos, m);
+                const int sp = herd::qsa_fp16::calc_fp16_splits(std::max(1, sized), herd::qsa_fp16::kFp16MaxSplits);
+                score_need += size_t(m) * size_t(e->n_head_) * size_t(sp) * size_t(herd::qsa_fp16::kFp16RecordFloats);
+            }
+        }
+        const bool use_fp16_prep_rows = qsa_5in1_on && pair_only && at &&
+            n >= 1 && n <= herd::qsa_fp16::Fp16RowCaches::kMax &&
+            dim == 256 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_) &&
+            (b.idx_block <= 0 || (e->idx_dim_ == 128 && b.idx_block <= 31));
+        herd::qsa_fp16::Fp16RowCaches fkc{}, fvc{};
+        for (int r = 0; r < n && r < herd::qsa_fp16::Fp16RowCaches::kMax; ++r) {
+            const auto c = q4cache(e, b, e->rows_of_[r].seq);
+            fkc.ptr[r] = reinterpret_cast<uint16_t*>(c.k);
+            fvc.ptr[r] = reinterpret_cast<uint16_t*>(c.v);
+        }
+        if (use_fp16_prep_rows) {
+            herd::qsa_fp16::Fp16IdxRowPtrs idx_rows{};
+            if (b.idx_block > 0) {
+                for (int r = 0; r < n; ++r) {
+                    const int seq = e->rows_of_[r].seq;
+                    idx_rows.raw_ring[r] = static_cast<float*>(e->seq_buf(seq, b.idx_raw_ring));
+                    idx_rows.pool[r] = static_cast<float*>(e->seq_buf(seq, b.idx_pool));
+                }
+            }
+            const bool fuse_idx_q = (b.idx_block > 0 && any_sparse && e->idx_dim_ == 128 && e->idx_heads_ > 0);
+            herd::qsa_fp16::q4_prep_fp16_rows_host_musa(
+                e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
+                fkc, fvc,
+                b.idx_block > 0 ? e->idx_kraw_ : nullptr,
+                b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+                idx_rows, b.idx_block, e->n_rot_, e->theta_scale_, e->rms_eps_, n, at, e->st_,
+                e->n_head_, e->n_kv_,
+                fuse_idx_q ? e->idx_qraw_ : nullptr,
+                fuse_idx_q ? fp(b.idx_q_norm) : nullptr,
+                fuse_idx_q ? e->idx_q_ : nullptr,
+                fuse_idx_q ? e->idx_heads_ : 0);
+            if (!fuse_idx_q) emit_idx_q_rows();
+        } else {
+            emit_idx_q_rows();
+            if (b.idx_block > 0) {
+                if (pair_only) {
+                    Q4IdxSeqs seqs{};
+                    for (int i = 0; i < n; ++i) {
+                        const int seq = e->rows_of_[i].seq;
+                        seqs.raw_ring[i] = static_cast<float*>(e->seq_buf(seq, b.idx_raw_ring));
+                        seqs.pool[i] = static_cast<float*>(e->seq_buf(seq, b.idx_pool));
+                    }
+                    q4_idx_store_pool_seqs(e->idx_kraw_, fp(b.idx_k_norm), seqs, at, e->idx_dim_, b.idx_block,
+                                           e->n_rot_, e->theta_scale_, e->sections_, n, e->rms_eps_, e->st_);
+                } else {
+                    for (int i = 0; i < n;) {
+                        const auto& r = e->rows_of_[i];
+                        int m_slot = 1;
+                        while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
+                        if (auto* pool = static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)))
+                            q4_idx_store_pool(e->idx_kraw_ + size_t(i) * size_t(e->idx_dim_), fp(b.idx_k_norm),
+                                static_cast<float*>(e->seq_buf(r.seq, b.idx_raw_ring)), pool,
+                                e->idx_dim_, b.idx_block, e->n_rot_, e->theta_scale_, e->sections_,
+                                r.pos, 0, m_slot, e->rms_eps_, e->st_, at + 2 * i);
+                        i += m_slot;
+                    }
+                }
+            }
+            head_norm_rope_rows(e->qg_, 2 * dim, fp(b.q_norm), e->q_, dim, e->n_head_,
+                                e->n_rot_, e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+            head_norm_rope_rows(e->kraw_, dim, fp(b.k_norm), e->k_, dim, e->n_kv_,
+                                e->n_rot_, e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+            if (at && n <= herd::qsa_fp16::Fp16RowCaches::kMax) {
+                herd::qsa_fp16::store_fp16_rows_musa(e->k_, e->v_, fkc, fvc, int(kv), n, at, e->st_);
+            } else {
+                for (int i = 0; i < n;) {
+                    const auto& r = e->rows_of_[i];
+                    int m_slot = 1;
+                    while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
+                    const auto c = q4cache(e, b, r.seq);
+                    herd::qsa_fp16::store_fp16_musa(
+                        e->k_ + size_t(i) * width, e->v_ + size_t(i) * width,
+                        reinterpret_cast<uint16_t*>(c.k), reinterpret_cast<uint16_t*>(c.v),
+                        width, r.pos, m_slot, at ? (at + 2 * i) : nullptr, e->st_);
+                    i += m_slot;
+                }
+            }
+        }
+        bool ph128_done = false;
+        if (dense_rows > 0 && at && n <= herd::qsa_fp16::Fp16Seqs::kMax && score_need <= score_floats) {
+            herd::qsa_fp16::Fp16Seqs fseqs{};
+            float* score_at = e->score_;
+            for (int i = 0, m; i < n; i += m) {
+                const auto& r = e->rows_of_[i];
+                m = causal_rows(e->rows_of_, i, n);
+                if (row_sparse[i]) continue;
+                const int64_t keep = e->pos_;
+                e->pos_ = r.pos;
+                const int keys1 = e->room(1);
+                const int last_room = (m > 1) ? e->room(m) : keys1;
+                e->pos_ = keep;
+                auto& row = fseqs.row[fseqs.n++];
+                row = {};
+                row.q = e->q_ + size_t(i) * hq;
+                row.out = e->att_ + size_t(i) * hq;
+                row.k_fp16 = fkc.ptr[i];
+                row.v_fp16 = fvc.ptr[i];
+                row.at = at + 2 * i;
+                row.keys = keys1;
+                if (m > 1 && last_room != keys1) {
+                    row.second_room = last_room;
+                    row.room_change = int(keys1 - r.pos);
+                }
+                row.tokens = m;
+                row.row_base = i;
+                const int sp = herd::qsa_fp16::calc_fp16_splits(
+                    std::max(1, row.max_room()), herd::qsa_fp16::kFp16MaxSplits);
+                const size_t stride = size_t(m) * size_t(sp) * size_t(herd::qsa_fp16::kFp16RecordFloats);
+                row.score = score_at;
+                row.score_stride = int(stride);
+                score_at += size_t(e->n_head_) * stride;
+            }
+            if (fseqs.n) {
+                const bool use_ph128 = (!any_sparse && dense_rows == n && q4_can_perhead128_wo(e, b, n));
+                herd::qsa_fp16::attend_fp16_seqs_musa(
+                    fseqs, e->n_head_, e->n_kv_, scale, e->st_,
+                    use_ph128 ? e->qg_ : nullptr,
+                    use_ph128 ? e->q8_ : nullptr,
+                    use_ph128 ? n : 0,
+                    use_ph128 ? &ph128_done : nullptr);
+                if (ph128_done) {
+                    herd_imma_arm_pending_perhead128(e->att_, e->q8_, int(b.wo.n_in), n, e->st_);
+                }
+            }
+            if (any_sparse) {
+                for (int i = 0; i < n;) {
+                    const auto& r = e->rows_of_[i];
+                    int m_slot = 1;
+                    while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
+                    if (row_sparse[i]) {
+                        auto* pool = b.idx_block > 0 ? static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)) : nullptr;
+                        const auto c = q4cache(e, b, r.seq);
+                        for (int j = 0; j < m_slot; j += 2) {
+                            const int row_i = i + j;
+                            const int m = std::min(2, m_slot - j);
+                            const auto* ai = at + 2 * row_i;
+                            const int room = row_room(r.pos + j, m);
+                            q4apply(e, b, c, r.seq, il, row_i, r.pos + j, m, ai, room, pool,
+                                    pool && room > e->qsa_dense_limit(b.idx_block), true, false);
+                        }
+                    }
+                    i += m_slot;
+                }
+            }
+        } else {
+            for (int i = 0; i < n;) {
+                const auto& r = e->rows_of_[i];
+                int m_slot = 1;
+                while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
+                auto* pool = b.idx_block > 0 ? static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)) : nullptr;
+                const auto c = q4cache(e, b, r.seq);
+                for (int j = 0; j < m_slot; j += 2) {
+                    const int row_i = i + j;
+                    const int m = std::min(2, m_slot - j);
+                    const auto* ai = at ? (at + 2 * row_i) : nullptr;
+                    const int room = row_room(r.pos + j, m);
+                    q4apply(e, b, c, r.seq, il, row_i, r.pos + j, m, ai, room, pool,
+                            pool && room > e->qsa_dense_limit(b.idx_block), true, false);
+                }
+                i += m_slot;
+            }
+        }
+        if (ph128_done) e->lin(b.wo, e->att_, e->ao_, n);
+        else q4project_out(e, b, n);
+        if (n > 1) q4trace("fp16-rows-decode", il, n, b.idx_block > 0, true);
+        return;
+    }
+    emit_idx_q_rows();
     const bool use_qsa_5in1_rows = qsa_5in1_on && !any_sparse && bh::q4_batch_attn_graph &&
         pair_only && saw() && at && n >= 1 && n <= 8 &&
         dim == 256 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_) &&
@@ -2166,6 +2560,8 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
     bool hot_tail_prepared = false;
     // Wave M6-C + Wave CDM-13C: 1-launch zero-barrier QSA mixed3/4 projection + q4_prep_5in1 fusion via zero-coupled dlsym C ABI!
     // Eliminates 10+1 q4_prep_5in1 launches, 10+1 CDM CsFences, and all qg_[Q]/kraw_/v_/idx_kraw_ DRAM round-trips.
+    // Skipped under HERD_MUSA_QSA_FP16_KV=1 (herd_imma_qsa_mixed_prep_rN is SAW4-only).
+    if (!q4_fp16_kv_active(e))
     if (qsa_5in1_single_on && saw() && !axes && allow_sparse_fused && (n == 1 || n == 2) &&
         e->head_dim_ == 256 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_) && e->xn_ &&
         (b.idx_block <= 0 || (e->idx_dim_ == 128 && b.idx_block <= 31))) {
@@ -2236,9 +2632,11 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
                                    e->idx_heads_, e->n_rot_, e->theta_scale_, first, n, e->rms_eps_,
                                    e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
                 }
+                bool ph128_done = false;
                 q4apply(e, b, c, e->bound(), il, 0, pos, n, at, room, b.idx_pool, sparse, false, true,
-                        hot_k, hot_v);
-                q4project_out(e, b, n);
+                        hot_k, hot_v, &ph128_done);
+                if (ph128_done) e->lin(b.wo, e->att_, e->ao_, n);
+                else q4project_out(e, b, n);
                 return;
             }
         }
@@ -2293,6 +2691,49 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
         }
         if (!hachi_may_run) {
             const Cache c = q4cache(e, b, e->bound());
+            if (q4_fp16_kv_active(e)) {
+                const bool fuse_idx_q = (b.idx_block > 0 && sparse && !axes && e->idx_dim_ == 128 && e->idx_heads_ > 0);
+                if (n == 1) {
+                    herd::qsa_fp16::q4_prep_fp16_musa(
+                        e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
+                        reinterpret_cast<uint16_t*>(c.k), reinterpret_cast<uint16_t*>(c.v),
+                        b.idx_block > 0 ? e->idx_kraw_ : nullptr,
+                        b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+                        b.idx_block > 0 ? b.idx_raw_ring : nullptr,
+                        b.idx_block > 0 ? b.idx_pool : nullptr,
+                        b.idx_block, e->n_rot_, e->theta_scale_, pos, first, e->rms_eps_, at, e->st_,
+                        e->n_head_, e->n_kv_,
+                        fuse_idx_q ? e->idx_qraw_ : nullptr,
+                        fuse_idx_q ? fp(b.idx_q_norm) : nullptr,
+                        fuse_idx_q ? e->idx_q_ : nullptr,
+                        fuse_idx_q ? e->idx_heads_ : 0);
+                } else {
+                    herd::qsa_fp16::q4_prep_fp16_window_musa(
+                        e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
+                        reinterpret_cast<uint16_t*>(c.k), reinterpret_cast<uint16_t*>(c.v),
+                        b.idx_block > 0 ? e->idx_kraw_ : nullptr,
+                        b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+                        b.idx_block > 0 ? b.idx_raw_ring : nullptr,
+                        b.idx_block > 0 ? b.idx_pool : nullptr,
+                        b.idx_block, e->n_rot_, e->theta_scale_, pos, first, n, e->rms_eps_, at, e->st_,
+                        e->n_head_, e->n_kv_,
+                        fuse_idx_q ? e->idx_qraw_ : nullptr,
+                        fuse_idx_q ? fp(b.idx_q_norm) : nullptr,
+                        fuse_idx_q ? e->idx_q_ : nullptr,
+                        fuse_idx_q ? e->idx_heads_ : 0, false);
+                }
+                if (sparse && !fuse_idx_q) {
+                    head_norm_rope(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_,
+                                   e->idx_heads_, e->n_rot_, e->theta_scale_, first, n, e->rms_eps_,
+                                   e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
+                }
+                bool ph128_done = false;
+                q4apply(e, b, c, e->bound(), il, 0, pos, n, at, room, b.idx_pool, sparse, false, false,
+                        nullptr, nullptr, &ph128_done);
+                if (ph128_done) e->lin(b.wo, e->att_, e->ao_, n);
+                else q4project_out(e, b, n);
+                return;
+            }
             uint16_t *hot_k = nullptr, *hot_v = nullptr;
             q4_hot_tail_ptrs(e, il, e->bound(), hot_k, hot_v);
             if (hot_k && hot_v && !hot_tail_prepared) {
@@ -2328,9 +2769,11 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
                                e->idx_heads_, e->n_rot_, e->theta_scale_, first, n, e->rms_eps_,
                                e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
             }
+            bool ph128_done = false;
             q4apply(e, b, c, e->bound(), il, 0, pos, n, at, room, b.idx_pool, sparse, false, true,
-                    hot_k, hot_v);
-            q4project_out(e, b, n);
+                    hot_k, hot_v, &ph128_done);
+            if (ph128_done) e->lin(b.wo, e->att_, e->ao_, n);
+            else q4project_out(e, b, n);
             return;
         }
     }
@@ -2345,8 +2788,11 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
     head_norm_rope(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
                    e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
     q4store(e, b, pos, n, projected);
-    q4apply(e, b, q4cache(e, b, e->bound()), e->bound(), il, 0, pos, n, at, room, b.idx_pool, sparse, false);
-    q4project_out(e, b, n);
+    bool ph128_done = false;
+    q4apply(e, b, q4cache(e, b, e->bound()), e->bound(), il, 0, pos, n, at, room, b.idx_pool, sparse, false,
+            false, nullptr, nullptr, &ph128_done);
+    if (ph128_done) e->lin(b.wo, e->att_, e->ao_, n);
+    else q4project_out(e, b, n);
 }
 
 int (*original_q4_head_key)(const Qwen4*, int, int) = nullptr;
@@ -2391,13 +2837,16 @@ int q4_head_key(const Qwen4* ce, int il, int n) {
 // owners. Preserve native QSA's one index record at each completed-block row;
 // the incomplete raw tail is still saved/restored by Qwen4::save_layer/load_extra.
 constexpr uint32_t q4_archive_version = 0x51340100u;
+uint32_t q4_archive_tag(const Qwen4* e) noexcept {
+    return q4_fp16_kv_active(e) ? (q4_archive_version | 0x80u) : (q4_archive_version | uint32_t(layout));
+}
 size_t (*original_q4row_bytes)(const Qwen4*);
 void (*original_q4save)(Qwen4*, int64_t, int64_t, uint8_t*);
 void (*original_q4load)(Qwen4*, const uint8_t*, int64_t, int64_t, int64_t, int64_t);
 template<class Fn> void engine_visits(Engine* e, int seq, Fn&& fn);
 
 template<class Fn> void q4planes(const Qwen4* e, Fn&& fn) {
-    const auto p = planes(e->n_kv_ * e->head_dim_);
+    const auto p = q4_planes(e);
     for (int il = 0; il < int(e->blocks_.size()); ++il) {
         const auto& b = e->blocks_[il];
         if (!e->runs(il) || b.gdn) continue;
@@ -2421,7 +2870,7 @@ void q4save(Qwen4* e, int64_t first, int64_t n, uint8_t* dst) {
         fail("Qwen4 save rows outside context");
     if (!n) return;
     const auto state=bh::states().find(e);
-    const uint32_t tag = q4_archive_version | uint32_t(layout);
+    const uint32_t tag = q4_archive_tag(e);
     for (int64_t i = 0; i < n; ++i) std::memcpy(dst + i * sizeof(tag), &tag, sizeof(tag));
     dst += range.copy_bytes;
 #if defined(__MUSA_BUILD__)
@@ -2469,15 +2918,16 @@ void q4load(Qwen4* e, const uint8_t* src, int64_t from, int64_t count, int64_t f
     if (!herd::turbo_kv::row_slice(e->opt_.max_context, from, count, first, n, sizeof(uint32_t), range))
         fail("Qwen4 load rows outside saved context");
     if (!n) return;
+    const uint32_t expect_tag = q4_archive_tag(e);
     for (int64_t i = 0; i < n; ++i) {
         uint32_t tag;
         std::memcpy(&tag, src + range.archive_offset + i * sizeof(tag), sizeof(tag));
-        if (tag != (q4_archive_version | uint32_t(layout))) fail("Qwen4 archive layout/version mismatch");
+        if (tag != expect_tag) fail("Qwen4 archive layout/version mismatch");
     }
     if (auto i = bh::states().find(e); i != bh::states().end()) i->second.restore(e->st_);
     if (extensions_active()) engine_visits(e, e->bound(), [&](const VisitV2& info) {
         ArchiveIdentity id{};
-        id.schema = q4_archive_version | uint32_t(layout);
+        id.schema = expect_tag;
         id.prefix_tokens = from + count;
         const ArchiveV2 a{info, id, {uint64_t(first), uint64_t(n)}, const_cast<uint8_t*>(src),
                           size_t(count) * q4row_bytes(e)};
@@ -3468,6 +3918,434 @@ extern "C" __attribute__((visibility("default"))) void herd_q4_hot_tail_mark_hot
         }
     } catch (...) {
     }
+}
+
+// Wave CDM-15C: Full-wave 146-CTA (dense) / 154-CTA (sparse) DRW2 blk.40 pair prep
+// (lin_mixed(n=2) + q4_prep_5in1_window_musa(rows=2, hot=nullptr) + optional sparse row1 idx_q RoPE)
+// + row-1 attention/wo companion. Strictly avoids 18-CTA CF-04 herd_imma_qsa_mixed_prep_rN!
+extern "C" __attribute__((visibility("default"))) bool herd_q4_drw2_prep_pair(
+    void* engine_ptr, int il, int64_t pos_keep) noexcept {
+    if (!engine_ptr || !original_q4attn || !original_q4store) return false;
+    try {
+        auto* e = dynamic_cast<Qwen4*>(static_cast<Engine*>(engine_ptr));
+        if (!e || !q4compressed(e) || !saw() || e->rows_of_) return false;
+        if (il < 0 || il >= int(e->blocks_.size()) || il != e->n_layer_) return false;
+        auto& b = e->blocks_[size_t(il)];
+        if (b.gdn || e->head_dim_ != 256 || !q4_prep5in1_heads_ok(e->n_head_, e->n_kv_)) return false;
+        if (e->buf_rows_ < 2 || !e->xn_ || !e->qg_ || !e->q_ || !e->kraw_ || !e->v_) return false;
+        if (!b.wq.p || !b.wk.p || !b.wv.p || !b.q_norm.p || !b.k_norm.p) return false;
+
+        int64_t first0 = 0;
+        const auto* axes = e->turns(pos_keep, 2, &first0);
+        if (axes) return false;
+
+        // Draft block must never have a hot-tail arena; fail closed if one exists.
+        uint16_t *hk = nullptr, *hv = nullptr;
+        if (q4_hot_tail_ptrs(e, il, e->bound(), hk, hv)) return false;
+
+        const auto* at = e->recording_ ? e->at_ : nullptr;
+        const int room = at ? e->room(1) : 0;
+        const int64_t pos_next = pos_keep + 1;
+        const bool sparse = b.idx_block > 0 && (at ? room : pos_next + 1) > e->qsa_dense_limit(b.idx_block);
+
+        static const bool qsa_5in1_single_on = [] {
+            const char* v = std::getenv("HERD_MUSA_QSA_5IN1");
+            return !(v && v[0] == '0' && v[1] == '\0');
+        }();
+        static const bool qsa_sparse_fused_prep_on = [] {
+            const char* v = std::getenv("HERD_MUSA_QSA_SPARSE_FUSED_PREP");
+            return !(v && v[0] == '0' && v[1] == '\0');
+        }();
+        if (!qsa_5in1_single_on) return false;
+        if (sparse && !qsa_sparse_fused_prep_on) return false;
+
+        if (b.idx_block > 0) {
+            if (e->idx_dim_ != 128 || b.idx_block > 31 || !b.idx_k_proj.p || !b.idx_k_norm.p ||
+                !b.idx_raw_ring || !b.idx_pool || !e->idx_kraw_) {
+                return false;
+            }
+            if (sparse && (!b.idx_q_proj.p || !b.idx_q_norm.p || !e->idx_qraw_ || !e->idx_q_)) {
+                return false;
+            }
+        }
+
+        // Preserve HachiWare / sealed-bank bypass parity with q4attn().
+        if (providers[1] && bh::images(*e, e->bound()).empty()) {
+            const auto& hcfg = bh::q4_hachi_cfg();
+            if (hcfg.enabled && pos_next >= hcfg.min_seal_keys) {
+                if (!e->recording_ || e->direct_) return false;
+                if (auto it = bh::states().find(e); it != bh::states().end()) {
+                    const auto info = visit(e, Model::qwen4, e->bound(), il, 0, il);
+                    if (auto sit = it->second.slots.find(bh::slot_key(info));
+                        sit != it->second.slots.end() && sit->second.qwen_bank.sealed) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        const Cache c = q4cache(e, b, e->bound());
+        const bool fp16_kv = q4_fp16_kv_active(e);
+        if (fp16_kv) {
+            if (!c.k || !c.v) return false;
+        } else {
+            if (!c.k || !c.ks || !c.v || !c.vs) return false;
+        }
+
+        // Full-wave lin_mixed(n=2): 4 matrices (146 CTA) in dense mode, 5 matrices (154 CTA) in sparse mode.
+        bool projected = false;
+        if (b.idx_block > 0) {
+            if (sparse) {
+                const Dev* w5[]{&b.wq, &b.wk, &b.wv, &b.idx_q_proj, &b.idx_k_proj};
+                float* y5[]{e->qg_, e->kraw_, e->v_, e->idx_qraw_, e->idx_kraw_};
+                projected = e->lin_mixed(w5, y5, 5, 2);
+            } else {
+                const Dev* w4[]{&b.wq, &b.wk, &b.wv, &b.idx_k_proj};
+                float* y4[]{e->qg_, e->kraw_, e->v_, e->idx_kraw_};
+                projected = e->lin_mixed(w4, y4, 4, 2);
+            }
+        } else {
+            const Dev* w3[]{&b.wq, &b.wk, &b.wv};
+            float* y3[]{e->qg_, e->kraw_, e->v_};
+            projected = e->lin_mixed(w3, y3, 3, 2);
+        }
+        if (!projected) return false;
+
+        const bool fuse_idx_q = (fp16_kv && b.idx_block > 0 && sparse && e->idx_dim_ == 128 && e->idx_heads_ > 0);
+        if (fp16_kv) {
+            herd::qsa_fp16::q4_prep_fp16_window_musa(
+                e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
+                reinterpret_cast<uint16_t*>(c.k), reinterpret_cast<uint16_t*>(c.v),
+                b.idx_block > 0 ? e->idx_kraw_ : nullptr,
+                b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+                b.idx_block > 0 ? b.idx_raw_ring : nullptr,
+                b.idx_block > 0 ? b.idx_pool : nullptr,
+                b.idx_block, e->n_rot_, e->theta_scale_, pos_keep, first0, 2, e->rms_eps_, at, e->st_,
+                e->n_head_, e->n_kv_,
+                fuse_idx_q ? e->idx_qraw_ : nullptr,
+                fuse_idx_q ? fp(b.idx_q_norm) : nullptr,
+                fuse_idx_q ? e->idx_q_ : nullptr,
+                fuse_idx_q ? e->idx_heads_ : 0, fuse_idx_q);
+        } else {
+            herd::saw4::q4_prep_5in1_window_musa(
+                e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
+                c.k, c.ks, c.v, c.vs,
+                b.idx_block > 0 ? e->idx_kraw_ : nullptr,
+                b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+                b.idx_block > 0 ? b.idx_raw_ring : nullptr,
+                b.idx_block > 0 ? b.idx_pool : nullptr,
+                b.idx_block, e->n_rot_, e->theta_scale_, pos_keep, first0, 2, e->rms_eps_, at, e->st_,
+                nullptr, nullptr, e->n_head_, e->n_kv_);
+        }
+
+        if (sparse && !fuse_idx_q) {
+            const size_t iq = size_t(e->idx_heads_) * size_t(e->idx_dim_);
+            head_norm_rope(e->idx_qraw_ + iq, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_,
+                           e->idx_heads_, e->n_rot_, e->theta_scale_, first0 + 1, 1, e->rms_eps_,
+                           e->st_, nullptr, nullptr, e->sections_, at ? at + 3 : nullptr);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) void herd_q4_drw2_attend_row1(
+    void* engine_ptr, int il, int64_t pos_next) {
+    auto* e = dynamic_cast<Qwen4*>(static_cast<Engine*>(engine_ptr));
+    if (!e || il < 0 || il >= int(e->blocks_.size())) {
+        fail("herd_q4_drw2_attend_row1: invalid engine or layer");
+    }
+    auto& b = e->blocks_[size_t(il)];
+    const auto* at = e->recording_ ? e->at_ : nullptr;
+    const int room = at ? e->room(1) : 0;
+    const bool sparse = b.idx_block > 0 && (at ? room : pos_next + 1) > e->qsa_dense_limit(b.idx_block);
+    const Cache c = q4cache(e, b, e->bound());
+    const size_t hq = size_t(e->n_head_) * size_t(e->head_dim_);
+
+    // Exception-safe RAII guard: shift ONLY q_ and qg_ to row 1; NEVER shift att_ (q4apply writes att_[0]
+    // and q4project_out reads att_[0] + shifted qg_ gate to write ao_[0]!).
+    struct Drw2QShiftGuard {
+        Qwen4* q4;
+        float* saved_q;
+        float* saved_qg;
+        ~Drw2QShiftGuard() {
+            q4->q_ = saved_q;
+            q4->qg_ = saved_qg;
+        }
+    } q_guard{e, e->q_, e->qg_};
+    e->q_ = q_guard.saved_q + hq;
+    e->qg_ = q_guard.saved_qg + 2u * hq;
+
+    const bool fp16_kv = q4_fp16_kv_active(e);
+    bool ph128_done = false;
+    q4apply(e, b, c, e->bound(), il, 0, pos_next, 1, at, room, b.idx_pool, sparse, false,
+            /*q_rotated=*/!fp16_kv, nullptr, nullptr, &ph128_done);
+    if (ph128_done) e->lin(b.wo, e->att_, e->ao_, 1);
+    else q4project_out(e, b, 1);
+}
+
+// Wave X9-B1: Merged DRW2B (DRWB hit rows + DRBT sub rows) FP16 QSA prep + attend split.
+// Layout: e->rows_of_[0 .. hit_n - 1] = hit rows (KV + idx_k commit only),
+//         e->rows_of_[hit_n .. hit_n + sub_m - 1] = sub rows (KV + idx_k + Q + optional idx_q + attend).
+extern "C" __attribute__((visibility("default"))) bool herd_q4_drw2b_prep_all(
+    void* engine_ptr, int il, int hit_n, int sub_m, bool* out_any_sparse) noexcept {
+    if (out_any_sparse) *out_any_sparse = false;
+    if (!engine_ptr || !out_any_sparse || !original_q4attn || !original_q4store) return false;
+    if (hit_n < 1 || hit_n > 4 || sub_m < 2 || sub_m > 4) return false;
+    const int tot_m = hit_n + sub_m;
+    if (tot_m < 3 || tot_m > herd::qsa_fp16::Fp16RowCaches::kMax) return false;
+    try {
+        auto* e = dynamic_cast<Qwen4*>(static_cast<Engine*>(engine_ptr));
+        if (!e || !q4compressed(e) || !saw() || !q4_fp16_kv_active(e)) return false;
+        if (!e->rows_of_ || e->n_rows_of_ != tot_m) return false;
+        if (il < 0 || il >= int(e->blocks_.size()) || il != e->n_layer_) return false;
+        auto& b = e->blocks_[size_t(il)];
+        if (b.gdn || e->head_dim_ != 256 || !q4_prep5in1_heads_ok(e->n_head_, e->n_kv_)) return false;
+        if (tot_m > e->buf_rows_ || !e->at_ || !e->xn_ || !e->qg_ || !e->q_ || !e->kraw_ || !e->v_) return false;
+        if (!b.wq.p || !b.wk.p || !b.wv.p || !b.q_norm.p || !b.k_norm.p) return false;
+
+        static const bool qsa_5in1_on = [] {
+            const char* v = std::getenv("HERD_MUSA_QSA_5IN1");
+            return !(v && v[0] == '0' && v[1] == '\0');
+        }();
+        static const bool qsa_sparse_fused_prep_on = [] {
+            const char* v = std::getenv("HERD_MUSA_QSA_SPARSE_FUSED_PREP");
+            return !(v && v[0] == '0' && v[1] == '\0');
+        }();
+        if (!qsa_5in1_on) return false;
+
+        // Draft block must never have a hot-tail arena or multimodal 3D M-RoPE axes on any row.
+        // NOTE: NEVER check `e->axes_` (permanent dmalloc buffer allocated in alloc_caches, always non-null on GPU!).
+        for (int r = 0; r < tot_m; ++r) {
+            uint16_t *hk = nullptr, *hv = nullptr;
+            if (q4_hot_tail_ptrs(e, il, e->rows_of_[r].seq, hk, hv)) return false;
+            int64_t f0 = 0;
+            if (e->turns(e->rows_of_[r].pos, 1, &f0) != nullptr) return false;
+        }
+
+        const auto row_room = [&](int64_t pos, int m) {
+            const auto bound = std::exchange(e->pos_, pos);
+            const int room = e->room(m);
+            e->pos_ = bound;
+            return room;
+        };
+
+        // Determine sparse mode strictly from sub rows [hit_n .. tot_m - 1] (hit rows only commit KV + idx_k).
+        bool any_sparse = false;
+        if (b.idx_block > 0) {
+            for (int r = hit_n; r < tot_m; ++r) {
+                if (row_room(e->rows_of_[r].pos, 1) > e->qsa_dense_limit(b.idx_block)) {
+                    any_sparse = true;
+                    break;
+                }
+            }
+        }
+        if (any_sparse && !qsa_sparse_fused_prep_on) return false;
+
+        if (b.idx_block > 0) {
+            if (e->idx_dim_ != 128 || b.idx_block > 31 || !b.idx_k_proj.p || !b.idx_k_norm.p ||
+                !b.idx_raw_ring || !b.idx_pool || !e->idx_kraw_) {
+                return false;
+            }
+            if (any_sparse && (!b.idx_q_proj.p || !b.idx_q_norm.p || !e->idx_qraw_ || !e->idx_q_)) {
+                return false;
+            }
+        }
+
+        // Preserve HachiWare / sealed-bank bypass parity with q4attn() and herd_q4_drw2_prep_pair().
+        if (providers[1]) {
+            const auto& hcfg = bh::q4_hachi_cfg();
+            if (hcfg.enabled) {
+                const auto it = bh::states().find(e);
+                const auto* st_ptr = (it != bh::states().end()) ? &it->second : nullptr;
+                for (int r = hit_n; r < tot_m; ++r) {
+                    const int seq = e->rows_of_[r].seq;
+                    if (bh::images(*e, seq).empty() && e->rows_of_[r].pos >= hcfg.min_seal_keys) {
+                        if (!e->recording_ || e->direct_) return false;
+                        if (st_ptr) {
+                            const auto info = visit(e, Model::qwen4, seq, il, 0, il);
+                            if (auto sit = st_ptr->slots.find(bh::slot_key(info));
+                                sit != st_ptr->slots.end() && sit->second.qwen_bank.sealed) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        herd::qsa_fp16::Fp16RowCaches fkc{}, fvc{};
+        herd::qsa_fp16::Fp16IdxRowPtrs idx_rows{};
+        for (int r = 0; r < tot_m; ++r) {
+            const int seq = e->rows_of_[r].seq;
+            const Cache c = q4cache(e, b, seq);
+            if (!c.k || !c.v) return false;
+            fkc.ptr[r] = reinterpret_cast<uint16_t*>(c.k);
+            fvc.ptr[r] = reinterpret_cast<uint16_t*>(c.v);
+            if (b.idx_block > 0) {
+                idx_rows.raw_ring[r] = static_cast<float*>(e->seq_buf(seq, b.idx_raw_ring));
+                idx_rows.pool[r] = static_cast<float*>(e->seq_buf(seq, b.idx_pool));
+                if (!idx_rows.raw_ring[r] || !idx_rows.pool[r]) return false;
+            }
+        }
+
+        bool rows_idx_done = false;
+        bool rows_qkv_done = false;
+        if (b.idx_block > 0) {
+            if (any_sparse) {
+                const Dev* w5[]{&b.wq, &b.wk, &b.wv, &b.idx_q_proj, &b.idx_k_proj};
+                float* y5[]{e->qg_, e->kraw_, e->v_, e->idx_qraw_, e->idx_kraw_};
+                if (e->lin_mixed(w5, y5, 5, tot_m)) rows_idx_done = rows_qkv_done = true;
+            } else {
+                const Dev* w4[]{&b.wq, &b.wk, &b.wv, &b.idx_k_proj};
+                float* y4[]{e->qg_, e->kraw_, e->v_, e->idx_kraw_};
+                if (e->lin_mixed(w4, y4, 4, tot_m)) rows_idx_done = rows_qkv_done = true;
+            }
+        }
+        if (!rows_qkv_done) {
+            const Dev* w3[]{&b.wq, &b.wk, &b.wv};
+            float* y3[]{e->qg_, e->kraw_, e->v_};
+            rows_qkv_done = e->lin_mixed(w3, y3, 3, tot_m);
+        }
+        if (!rows_qkv_done) {
+            e->lin(b.wq, e->xn_, e->qg_, tot_m, e->xq_);
+            e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, tot_m, e->xq_);
+        }
+        if (b.idx_block > 0 && !rows_idx_done) {
+            if (any_sparse) {
+                e->lin_pair(b.idx_q_proj, b.idx_k_proj, e->xn_, e->idx_qraw_, e->idx_kraw_, tot_m, nullptr);
+            } else {
+                e->lin(b.idx_k_proj, e->xn_, e->idx_kraw_, tot_m, nullptr);
+            }
+        }
+
+        const auto* at = e->at_;
+        const bool fuse_idx_q = (b.idx_block > 0 && any_sparse && e->idx_dim_ == 128 && e->idx_heads_ > 0);
+        herd::qsa_fp16::q4_prep_fp16_rows_host_musa(
+            e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
+            fkc, fvc,
+            b.idx_block > 0 ? e->idx_kraw_ : nullptr,
+            b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+            idx_rows, b.idx_block, e->n_rot_, e->theta_scale_, e->rms_eps_, tot_m, at, e->st_,
+            e->n_head_, e->n_kv_,
+            fuse_idx_q ? e->idx_qraw_ : nullptr,
+            fuse_idx_q ? fp(b.idx_q_norm) : nullptr,
+            fuse_idx_q ? e->idx_q_ : nullptr,
+            fuse_idx_q ? e->idx_heads_ : 0);
+
+        if (b.idx_block > 0 && any_sparse && !fuse_idx_q && e->idx_heads_ > 0) {
+            const size_t iq = size_t(e->idx_heads_) * size_t(e->idx_dim_);
+            head_norm_rope_rows(e->idx_qraw_ + size_t(hit_n) * iq, e->idx_dim_, fp(b.idx_q_norm),
+                                e->idx_q_ + size_t(hit_n) * iq, e->idx_dim_,
+                                e->idx_heads_, e->n_rot_, e->theta_scale_, sub_m, e->rms_eps_,
+                                e->st_, e->sections_, at + 2 * hit_n + 1);
+        }
+        *out_any_sparse = any_sparse;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) void herd_q4_drw2b_attend_sub(
+    void* engine_ptr, int il, int sub_m, bool any_sparse) {
+    auto* e = dynamic_cast<Qwen4*>(static_cast<Engine*>(engine_ptr));
+    if (!e || il < 0 || il >= int(e->blocks_.size()) || !e->rows_of_ || sub_m < 1 ||
+        sub_m > herd::qsa_fp16::Fp16RowCaches::kMax || e->n_rows_of_ != sub_m) {
+        fail("herd_q4_drw2b_attend_sub: invalid engine, layer, or sub_m");
+    }
+    auto& b = e->blocks_[size_t(il)];
+    const auto* at = e->at_;
+    const int dim = e->head_dim_;
+    const size_t hq = size_t(e->n_head_) * size_t(dim);
+    const float scale = e->attn_scale_;
+    const auto row_room = [&](int64_t pos, int m) {
+        const auto bound = std::exchange(e->pos_, pos);
+        const int room = e->room(m);
+        e->pos_ = bound;
+        return room;
+    };
+
+    bool row_sparse[herd::qsa_fp16::Fp16RowCaches::kMax]{};
+    herd::qsa_fp16::Fp16RowCaches fkc{}, fvc{};
+    int dense_rows = 0;
+    size_t score_need = 0;
+    for (int i = 0; i < sub_m; ++i) {
+        const auto& r = e->rows_of_[i];
+        const auto c = q4cache(e, b, r.seq);
+        fkc.ptr[i] = reinterpret_cast<uint16_t*>(c.k);
+        fvc.ptr[i] = reinterpret_cast<uint16_t*>(c.v);
+        const int room = row_room(r.pos, 1);
+        const bool is_sp = (any_sparse && b.idx_block > 0 && room > e->qsa_dense_limit(b.idx_block));
+        row_sparse[i] = is_sp;
+        if (!is_sp) {
+            ++dense_rows;
+            const int sp = herd::qsa_fp16::calc_fp16_splits(std::max(1, room), herd::qsa_fp16::kFp16MaxSplits);
+            score_need += size_t(e->n_head_) * size_t(sp) * size_t(herd::qsa_fp16::kFp16RecordFloats);
+        }
+    }
+
+    bool ph128_done = false;
+    if (dense_rows > 0 && at && sub_m <= herd::qsa_fp16::Fp16Seqs::kMax && score_need <= e->score_floats_) {
+        herd::qsa_fp16::Fp16Seqs fseqs{};
+        float* score_at = e->score_;
+        for (int i = 0; i < sub_m; ++i) {
+            if (row_sparse[i]) continue;
+            const auto& r = e->rows_of_[i];
+            const int keys1 = row_room(r.pos, 1);
+            auto& row = fseqs.row[fseqs.n++];
+            row = {};
+            row.q = e->q_ + size_t(i) * hq;
+            row.out = e->att_ + size_t(i) * hq;
+            row.k_fp16 = fkc.ptr[i];
+            row.v_fp16 = fvc.ptr[i];
+            row.at = at + 2 * i;
+            row.keys = keys1;
+            row.tokens = 1;
+            row.row_base = i;
+            const int sp = herd::qsa_fp16::calc_fp16_splits(
+                std::max(1, row.max_room()), herd::qsa_fp16::kFp16MaxSplits);
+            const size_t stride = size_t(sp) * size_t(herd::qsa_fp16::kFp16RecordFloats);
+            row.score = score_at;
+            row.score_stride = int(stride);
+            score_at += size_t(e->n_head_) * stride;
+        }
+        if (fseqs.n) {
+            const bool use_ph128 = (!any_sparse && dense_rows == sub_m && q4_can_perhead128_wo(e, b, sub_m));
+            herd::qsa_fp16::attend_fp16_seqs_musa(
+                fseqs, e->n_head_, e->n_kv_, scale, e->st_,
+                use_ph128 ? e->qg_ : nullptr,
+                use_ph128 ? e->q8_ : nullptr,
+                use_ph128 ? sub_m : 0,
+                use_ph128 ? &ph128_done : nullptr);
+            if (ph128_done) {
+                herd_imma_arm_pending_perhead128(e->att_, e->q8_, int(b.wo.n_in), sub_m, e->st_);
+            }
+        }
+        if (any_sparse) {
+            for (int i = 0; i < sub_m; ++i) {
+                if (!row_sparse[i]) continue;
+                const auto& r = e->rows_of_[i];
+                auto* pool = b.idx_block > 0 ? static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)) : nullptr;
+                const auto c = q4cache(e, b, r.seq);
+                const int room = row_room(r.pos, 1);
+                q4apply(e, b, c, r.seq, il, i, r.pos, 1, at + 2 * i, room, pool,
+                        pool && room > e->qsa_dense_limit(b.idx_block), true, false);
+            }
+        }
+    } else {
+        for (int i = 0; i < sub_m; ++i) {
+            const auto& r = e->rows_of_[i];
+            auto* pool = b.idx_block > 0 ? static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)) : nullptr;
+            const auto c = q4cache(e, b, r.seq);
+            const int room = row_room(r.pos, 1);
+            q4apply(e, b, c, r.seq, il, i, r.pos, 1, at ? (at + 2 * i) : nullptr, room, pool,
+                    row_sparse[i] && pool != nullptr, true, false);
+        }
+    }
+    if (ph128_done) e->lin(b.wo, e->att_, e->ao_, sub_m);
+    else q4project_out(e, b, sub_m);
 }
 #endif
 

@@ -806,7 +806,7 @@ int main() {
         {"bad_emb",       dummy_f, dummy_ptrs, 1024, 4, 1, small_sb.size(),     &st},
         {"zero_hc",       dummy_f, dummy_ptrs, 2048, 0, 1, small_sb.size(),     &st},
         {"zero_rows",     dummy_f, dummy_ptrs, 2048, 4, 0, small_sb.size(),     &st},
-        {"rows_gt_4",     dummy_f, dummy_ptrs, 2048, 4, 5, small_sb.size() * 8, &st},
+        {"rows_gt_8",     dummy_f, dummy_ptrs, 2048, 4, 9, small_sb.size() * 16, &st},
         {"short_scratch", dummy_f, dummy_ptrs, 2048, 4, 1, small_sb.size() - 1, &st},
     };
     for (const auto& g : guards) {
@@ -1226,12 +1226,23 @@ class WaveCdm9bHostDrbtAdversarialTest(unittest.TestCase):
             "d_h_ptrs[0]",
             "b2_mut_dptrs0",
         )
-        body_mut_wn = mutate_once(
-            body.replace("imma_u8_eh_concat_compact_4096_body", "imma_u8_eh_concat_compact_4096_body_mut_wn", 1),
-            r"emit_u8_lane\(hr\x5bd\x5d\s*\*\s*inv_h\s*\*\s*wh\x5bd\x5d",
-            "emit_u8_lane(hr[d] * inv_h",
-            "b2_mut_nowhnorm",
+        body_wn_renamed = body.replace(
+            "imma_u8_eh_concat_compact_4096_body", "imma_u8_eh_concat_compact_4096_body_mut_wn", 1
         )
+        if re.search(r"emit_u8_lane\(hr\x5bd\x5d\s*\*\s*inv_h\s*\*\s*wh\x5bd\x5d", body_wn_renamed):
+            body_mut_wn = mutate_once(
+                body_wn_renamed,
+                r"emit_u8_lane\(hr\x5bd\x5d\s*\*\s*inv_h\s*\*\s*wh\x5bd\x5d",
+                "emit_u8_lane(hr[d] * inv_h",
+                "b2_mut_nowhnorm",
+            )
+        else:
+            body_mut_wn, n_wn = re.subn(
+                r"\b(h[0-7])\s*=\s*\1\s*\*\s*inv_h\s*\*\s*wh\s*\[[^\]]+\]",
+                r"\1 = \1 * inv_h",
+                body_wn_renamed,
+            )
+            self.assertGreaterEqual(n_wn, 8, "b2_mut_nowhnorm failed to strip wh[...] from 1-pass h0..h7")
         kern_mut_wn = (
             kern
             .replace("imma_u8_eh_concat_compact_4096_dptrs_kernel", "imma_u8_eh_concat_compact_4096_dptrs_kernel_mut_wn", 1)

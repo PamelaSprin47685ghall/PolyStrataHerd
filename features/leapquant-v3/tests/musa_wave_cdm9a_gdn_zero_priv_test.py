@@ -610,6 +610,8 @@ def build_gdn_prod_bundle(src_clean: str) -> str:
         ("dev_sigmoid", False),
         ("dev_output_gate", False),
         ("musa_fold_sum128_lane", False),
+        ("leap_snap_hit", False),
+        ("leap_snap_off", False),
         ("leap_snap_of", False),
         ("raw_fp16_dot8_decay", False),
         ("raw_fp16_update8_dotq", False),
@@ -633,9 +635,9 @@ def mutate_ignore_fixed_rows(bundle: str) -> str:
 
 def mutate_snap_index(bundle: str) -> str:
     pat = r"__popc\s*\(\s*snaps\s*&\s*\(\s*\(\s*1u\s*<<\s*row\s*\)\s*-\s*1u\s*\)\s*\)"
-    mut, n = re.subn(pat, "unsigned(row)", bundle, count=1)
-    if n != 1:
-        raise AssertionError("cannot locate leap_snap_of __popc offset to inject mutant")
+    mut, n = re.subn(pat, "unsigned(row)", bundle)
+    if n < 1:
+        raise AssertionError("cannot locate leap_snap_of/leap_snap_off __popc offset to inject mutant")
     return mut
 
 

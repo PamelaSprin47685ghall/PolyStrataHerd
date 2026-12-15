@@ -1,5 +1,5 @@
 set(_tq_kernels src/turbo3.hip src/turbo4.hip src/attention.hip
-    src/attention_overhaul.hip src/saw4.hip src/vmm_kv_plane.hip)
+    src/attention_overhaul.hip src/saw4.hip src/qsa_fp16_musa.hip src/vmm_kv_plane.hip)
 set(_tq_hooks src/poly/qwen35.cpp src/poly/engine.cpp src/poly/qwen4.cpp)
 if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     set(_tq_runtime CUDA::cudart CUDA::cuda_driver)
@@ -51,7 +51,7 @@ elseif(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
     target_compile_options(herd_feature_turboquant-kv PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-access-control>)
     set_target_properties(herd_feature_turboquant-kv PROPERTIES CXX_STANDARD 20 HIP_STANDARD 17)
     set_source_files_properties(src/turbo3.hip src/turbo4.hip src/attention.hip
-    src/attention_overhaul.hip src/saw4.hip src/bfla_prefill.hip src/hachi_attention.hip
+    src/attention_overhaul.hip src/saw4.hip src/qsa_fp16_musa.hip src/bfla_prefill.hip src/hachi_attention.hip
     src/vmm_kv_plane.hip PROPERTIES LANGUAGE HIP)
     if(HERD_BUILD_TESTS)
         # Diagnostic hooks are absent from production feature builds.

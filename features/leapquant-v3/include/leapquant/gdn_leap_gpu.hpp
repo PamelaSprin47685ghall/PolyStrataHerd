@@ -430,7 +430,8 @@ void leap_q4_gdn_raw_fp16_state_only_rN(
     float* snap_state,
     std::size_t stride,
     unsigned snaps,
-    bool output_sigmoid);
+    bool output_sigmoid,
+    bool write_ph128 = false);
 
 void leap_q4_gdn_raw_fp16_state_only_r1(
     const float* qkv_gate,
@@ -449,7 +450,8 @@ void leap_q4_gdn_raw_fp16_state_only_r1(
     float* snap_state,
     std::size_t stride,
     unsigned snaps,
-    bool output_sigmoid);
+    bool output_sigmoid,
+    bool write_ph128 = false);
 
 // Wave M10-S4B: Multi-seq (seqs.n <= 4) raw-FP16 GDN state-only step with inline Q/K L2 norm
 // (pairs with grouped-moe imma_mixed2_gdn_conv_gates_seqs4_rN_kernel, eliminating 30 conv launches/beat!).
@@ -468,7 +470,42 @@ void leap_q4_gdn_raw_fp16_state_only_seqs4(
     int rows,
     float eps,
     void* stream,
-    bool output_sigmoid);
+    bool output_sigmoid,
+    bool write_ph128 = false);
+
+// Wave X11-A: Zero-cold-record 4-Byte d_parity 2-Bank state ping-pong for packed_tiktok (0-ULP).
+// Legacy 16-arg leap_q4_gdn_raw_fp16_state_only_seqs4 above remains strictly untouched.
+void leap_q4_gdn_raw_fp16_state_only_seqs4_dparity(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    const SeqBatch& seqs,
+    const std::uint8_t* d_parity,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    bool output_sigmoid,
+    bool write_ph128 = false);
+
+// Wave X11-A: GPU0 1-layer PLE ple_hist 4-Byte d_parity 2-Bank ping-pong (keeps rec_n_ 3-state sync 0-ULP).
+void leap_q4_ple_conv_res_seqs4_dparity(
+    const float* conv_in,
+    const float* gated,
+    const float* w_conv,
+    const SeqBatch& seqs,
+    const std::uint8_t* d_parity,
+    float* hidden,
+    int channels,
+    int conv_k,
+    int dil,
+    void* stream);
 
 // Wave M10-Q3: Zero-atomic, zero-SLC-barrier 1-pass Split-V (V2=64x512T, V4=128x256T) GDN state kernel.
 // Emits pre-scaled `o * o_norm * gate(z)` (1x exact expf, 0 redundant 64x z/expf in wo) plus 4x32-row

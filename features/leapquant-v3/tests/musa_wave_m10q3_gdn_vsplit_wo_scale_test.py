@@ -516,25 +516,181 @@ def prune_if_constexpr(body: str, env: Dict[str, int]) -> str:
     return "".join(out)
 
 
+def fold_ternary_v_splits(body: str, vs: int) -> str:
+    """Statically fold compile-time `(V_SPLITS == 2) ? <A> : <B>` (and `== 4` / `!= 2` / `!= 4`) ternaries."""
+    cond_re = re.compile(
+        r"\b(?:V_SPLITS\s*(==|!=)\s*([24])|([24])\s*(==|!=)\s*V_SPLITS)\b"
+    )
+    txt = body
+    for _ in range(16):
+        changed = False
+        out: List[str] = []
+        i = 0
+        n = len(txt)
+        while i < n:
+            m = cond_re.search(txt, i)
+            if not m:
+                out.append(txt[i:])
+                break
+            if m.group(1) is not None:
+                op, num = m.group(1), int(m.group(2))
+            else:
+                num, op = int(m.group(3)), m.group(4)
+
+            start = m.start()
+            end = m.end()
+            # Consume balanced wrapping parens around the condition ONLY when both sides match
+            while True:
+                ls = start - 1
+                while ls >= i and txt[ls].isspace():
+                    ls -= 1
+                rs = end
+                while rs < n and txt[rs].isspace():
+                    rs += 1
+                if ls >= i and txt[ls] == "(" and rs < n and txt[rs] == ")":
+                    start = ls
+                    end = rs + 1
+                else:
+                    break
+
+            q_pos = end
+            while q_pos < n and txt[q_pos].isspace():
+                q_pos += 1
+            if q_pos >= n or txt[q_pos] != "?":
+                out.append(txt[i : m.end()])
+                i = m.end()
+                continue
+
+            # Scan true branch until matching top-level single `:` (ignoring `::`)
+            p_d = b_d = c_d = q_d = 0
+            colon_pos = -1
+            k = q_pos + 1
+            while k < n:
+                ch = txt[k]
+                if ch == "(":
+                    p_d += 1
+                elif ch == ")":
+                    if p_d == 0:
+                        break
+                    p_d -= 1
+                elif ch == "[":
+                    b_d += 1
+                elif ch == "]":
+                    if b_d == 0:
+                        break
+                    b_d -= 1
+                elif ch == "{":
+                    c_d += 1
+                elif ch == "}":
+                    if c_d == 0:
+                        break
+                    c_d -= 1
+                elif ch == "?" and p_d == 0 and b_d == 0 and c_d == 0:
+                    q_d += 1
+                elif ch == ":" and p_d == 0 and b_d == 0 and c_d == 0:
+                    prev_colon = k > 0 and txt[k - 1] == ":"
+                    next_colon = k + 1 < n and txt[k + 1] == ":"
+                    if not prev_colon and not next_colon:
+                        if q_d == 0:
+                            colon_pos = k
+                            break
+                        q_d -= 1
+                k += 1
+            if colon_pos < 0:
+                out.append(txt[i : q_pos + 1])
+                i = q_pos + 1
+                continue
+
+            # Scan false branch until top-level terminator (`;`, `,`, `)`, `]`, `}`, or outer `:`)
+            p_d = b_d = c_d = q_d = 0
+            k = colon_pos + 1
+            while k < n:
+                ch = txt[k]
+                if ch == "(":
+                    p_d += 1
+                elif ch == ")":
+                    if p_d == 0:
+                        break
+                    p_d -= 1
+                elif ch == "[":
+                    b_d += 1
+                elif ch == "]":
+                    if b_d == 0:
+                        break
+                    b_d -= 1
+                elif ch == "{":
+                    c_d += 1
+                elif ch == "}":
+                    if c_d == 0:
+                        break
+                    c_d -= 1
+                elif ch == "?" and p_d == 0 and b_d == 0 and c_d == 0:
+                    q_d += 1
+                elif ch == ":" and p_d == 0 and b_d == 0 and c_d == 0:
+                    prev_colon = k > 0 and txt[k - 1] == ":"
+                    next_colon = k + 1 < n and txt[k + 1] == ":"
+                    if not prev_colon and not next_colon:
+                        if q_d == 0:
+                            break
+                        q_d -= 1
+                elif ch in (";", ",") and p_d == 0 and b_d == 0 and c_d == 0 and q_d == 0:
+                    break
+                k += 1
+            false_end = k
+
+            true_expr = txt[q_pos + 1 : colon_pos].strip()
+            false_expr = txt[colon_pos + 1 : false_end].strip()
+            cond_val = (vs == num) if op == "==" else (vs != num)
+            chosen = true_expr if cond_val else false_expr
+            out.append(txt[i:start])
+            out.append(f"({chosen})")
+            i = false_end
+            changed = True
+        txt = "".join(out)
+        if not changed:
+            break
+    return txt
+
+
 _SCALAR_TYPE_BYTES: Dict[str, Tuple[int, int]] = {
     "float": (4, 4),
     "int": (4, 4),
     "int32_t": (4, 4),
+    "std::int32_t": (4, 4),
     "uint32_t": (4, 4),
+    "std::uint32_t": (4, 4),
     "unsigned int": (4, 4),
     "unsigned": (4, 4),
     "uint16_t": (2, 2),
+    "std::uint16_t": (2, 2),
     "int16_t": (2, 2),
+    "std::int16_t": (2, 2),
     "half": (2, 2),
     "__half": (2, 2),
+    "__half2": (4, 4),
+    "half2": (4, 4),
     "uint8_t": (1, 1),
+    "std::uint8_t": (1, 1),
     "int8_t": (1, 1),
+    "std::int8_t": (1, 1),
     "char": (1, 1),
+    "unsigned char": (1, 1),
+    "signed char": (1, 1),
+    "bool": (1, 1),
     "uint64_t": (8, 8),
+    "std::uint64_t": (8, 8),
     "int64_t": (8, 8),
+    "std::int64_t": (8, 8),
+    "size_t": (8, 8),
+    "std::size_t": (8, 8),
+    "uintptr_t": (8, 8),
+    "std::uintptr_t": (8, 8),
+    "intptr_t": (8, 8),
+    "std::intptr_t": (8, 8),
     "double": (8, 8),
     "float2": (8, 8),
     "uint2": (8, 8),
+    "int2": (8, 8),
     "float4": (16, 16),
     "uint4": (16, 16),
     "int4": (16, 16),
@@ -557,13 +713,20 @@ def _size_block(kind: str, content: str, env: Dict[str, int]) -> Tuple[int, int]
             i += 1
         if i >= n:
             break
+        explicit_al = 1
+        m_al = re.match(r"alignas\s*\(([^)]*)\)\s*", content[i:])
+        if m_al:
+            al_v = eval_int_expr(m_al.group(1), env)
+            if al_v is not None and al_v > 0:
+                explicit_al = al_v
+            i += m_al.end()
         m_sub = re.match(r"(struct|union)\s*(?:\w+\s*)?\{", content[i:])
         if m_sub:
             sub_kind = m_sub.group(1)
             lb = i + m_sub.end() - 1
             rb = find_matching(content, lb, "{", "}")
             if rb < 0:
-                break
+                return 999999, 8
             sub_sz, sub_al = _size_block(sub_kind, content[lb + 1 : rb], env)
             semi = content.find(";", rb)
             tail = content[rb + 1 : semi] if semi > rb else ""
@@ -571,10 +734,11 @@ def _size_block(kind: str, content: str, env: Dict[str, int]) -> Tuple[int, int]
             mult = 1
             for dm in re.finditer(r"\[\s*([^\]]+)\s*\]", tail):
                 dval = eval_int_expr(dm.group(1), env)
-                if dval is not None:
-                    mult *= dval
-            sz = _align_up(sub_sz, sub_al) * mult
-            al = sub_al
+                if dval is None:
+                    return 999999, max(sub_al, explicit_al)
+                mult *= dval
+            al = max(sub_al, explicit_al)
+            sz = _align_up(sub_sz, al) * mult
             i = (semi + 1) if semi > rb else n
         else:
             semi = content.find(";", i)
@@ -583,6 +747,7 @@ def _size_block(kind: str, content: str, env: Dict[str, int]) -> Tuple[int, int]
             if not stmt:
                 continue
             sz, al = _size_field_stmt(stmt, env)
+            al = max(al, explicit_al)
         max_al = max(max_al, al)
         if kind == "union":
             max_sz = max(max_sz, sz)
@@ -593,39 +758,78 @@ def _size_block(kind: str, content: str, env: Dict[str, int]) -> Tuple[int, int]
 
 
 def _size_field_stmt(stmt: str, env: Dict[str, int]) -> Tuple[int, int]:
-    """Compute (size_bytes, align_bytes) for a field or __shared__ declaration statement."""
+    """Compute (size_bytes, align_bytes) for a field or __shared__ declaration statement.
+    Fail-closed: unknown scalar/aggregate types or unresolved array dimensions return `(999999, 8)`.
+    Pointer declarators (`*`) take precedence as 64-bit `(8, 8)` over their pointee base type.
+    """
+    explicit_al = 1
+    m_al = re.search(r"\balignas\s*\(([^)]*)\)", stmt)
+    if m_al:
+        al_v = eval_int_expr(m_al.group(1), env)
+        if al_v is not None and al_v > 0:
+            explicit_al = al_v
     s = re.sub(r"\balignas\s*\([^)]*\)", "", stmt).strip()
-    s = re.sub(r"\b(?:volatile|const|static)\b", "", s).strip()
-    # Match known scalar type prefix
-    matched_type = None
+    s = re.sub(r"\b(?:volatile|__volatile__|const|static|__restrict__|restrict)\b", "", s).strip()
+
+    # Match known scalar type prefix first; fall back to pointer-to-unknown/void type before failing closed.
+    matched_type: Optional[str] = None
+    rest = ""
     for tname in sorted(_SCALAR_TYPE_BYTES.keys(), key=len, reverse=True):
-        m = re.match(rf"^{re.escape(tname)}\b(.*)$", s)
+        m = re.match(rf"^{re.escape(tname)}(?![A-Za-z0-9_:])(.*)$", s)
         if m:
             matched_type = tname
             rest = m.group(1).strip()
             break
-    if matched_type is None:
-        return 0, 1
-    elem_sz, elem_al = _SCALAR_TYPE_BYTES[matched_type]
-    # Support comma-separated declarators e.g. `float a[32], b[32]`
+
+    base_sz = 0
+    base_al = 1
+    unknown_pointee = False
+    if matched_type is not None:
+        base_sz, base_al = _SCALAR_TYPE_BYTES[matched_type]
+    else:
+        # Allow pointer declarations to void or opaque types (e.g. `void* p;`, `const Foo* p;`),
+        # while strictly failing closed on non-pointer unknown types (`UnknownT bloat[1];`).
+        m_ptr_base = re.match(r"^(?:(?:struct|union|class)\s+)?[A-Za-z_:][\w:]*(?=\s*\*)(.*)$", s)
+        if m_ptr_base is None:
+            return 999999, max(8, explicit_al)
+        rest = m_ptr_base.group(1).strip()
+        unknown_pointee = True
+
+    # Support comma-separated declarators e.g. `float a[32], b[32]` or `float *a, *b`
     total = 0
+    max_al = explicit_al
+    seen_decl = False
     for decl in rest.split(","):
         decl = decl.strip()
         if not decl:
             continue
+        seen_decl = True
+        decl_no_dims = re.sub(r"\[[^\]]*\]", "", decl)
+        is_ptr = "*" in decl_no_dims
+        if is_ptr:
+            elem_sz, elem_al = 8, 8
+        elif unknown_pointee:
+            return 999999, max(8, explicit_al)
+        else:
+            elem_sz, elem_al = base_sz, base_al
         mult = 1
         for dm in re.finditer(r"\[\s*([^\]]+)\s*\]", decl):
             dval = eval_int_expr(dm.group(1), env)
-            if dval is None:
-                return 999999, elem_al
+            if dval is None or dval < 0:
+                return 999999, max(elem_al, explicit_al)
             mult *= dval
-        total += elem_sz * mult
-    return total, elem_al
+        max_al = max(max_al, elem_al)
+        total = _align_up(total, elem_al) + elem_sz * mult
+    if not seen_decl:
+        return 999999, max(8, explicit_al)
+    return _align_up(total, max_al), max_al
 
 
 def estimate_static_smem_bytes(body: str, env: Dict[str, int]) -> Tuple[int, List[Tuple[str, int]]]:
-    """Estimate total static `__shared__` bytes in a pruned kernel body."""
+    """Estimate total static `__shared__` bytes in a pruned kernel body (fail-closed, aligned)."""
     pruned = prune_if_constexpr(body, env)
+    if "V_SPLITS" in env:
+        pruned = fold_ternary_v_splits(pruned, env["V_SPLITS"])
     full_env = extract_constexpr_env(pruned, env)
     total = 0
     items: List[Tuple[str, int]] = []
@@ -639,9 +843,12 @@ def estimate_static_smem_bytes(body: str, env: Dict[str, int]) -> Tuple[int, Lis
         j = m.end()
         while j < n and pruned[j].isspace():
             j += 1
-        # Check for alignas(...) before struct/union
-        m_al = re.match(r"alignas\s*\([^)]*\)\s*", pruned[j:])
+        explicit_al = 1
+        m_al = re.match(r"alignas\s*\(([^)]*)\)\s*", pruned[j:])
         if m_al:
+            al_v = eval_int_expr(m_al.group(1), full_env)
+            if al_v is not None and al_v > 0:
+                explicit_al = al_v
             j += m_al.end()
         m_agg = re.match(r"(struct|union)\s*(?:\w+\s*)?\{", pruned[j:])
         if m_agg:
@@ -649,17 +856,19 @@ def estimate_static_smem_bytes(body: str, env: Dict[str, int]) -> Tuple[int, Lis
             lb = j + m_agg.end() - 1
             rb = find_matching(pruned, lb, "{", "}")
             if rb < 0:
-                break
+                return 999999, items
             sz, al = _size_block(kind, pruned[lb + 1 : rb], full_env)
+            al = max(al, explicit_al)
             semi = pruned.find(";", rb)
             tail = pruned[rb + 1 : semi].strip() if semi > rb else ""
             mult = 1
             for dm in re.finditer(r"\[\s*([^\]]+)\s*\]", tail):
                 dval = eval_int_expr(dm.group(1), full_env)
-                if dval is not None:
-                    mult *= dval
+                if dval is None or dval < 0:
+                    return 999999, items
+                mult *= dval
             item_sz = _align_up(sz, al) * mult
-            total += item_sz
+            total = _align_up(total, al) + item_sz
             items.append((f"{kind} {tail}", item_sz))
             i = (semi + 1) if semi > rb else n
         else:
@@ -667,8 +876,9 @@ def estimate_static_smem_bytes(body: str, env: Dict[str, int]) -> Tuple[int, Lis
             if semi < 0:
                 break
             stmt = pruned[j:semi].strip()
-            sz, _ = _size_field_stmt(stmt, full_env)
-            total += sz
+            sz, al = _size_field_stmt(stmt, full_env)
+            al = max(al, explicit_al)
+            total = _align_up(total, al) + sz
             items.append((stmt, sz))
             i = semi + 1
     return total, items
@@ -999,21 +1209,25 @@ def audit_r1_gdn_splitv(gdn_hpp_src: str, gdn_hip_src: str) -> List[str]:
     if re.search(r"\b__threadfence(?:_system|_block)?\s*\(", expanded):
         errs.append("R1_ZERO_THREADFENCE: forbidden `__threadfence*` found in Split-V kernel")
     if re.search(r"\b__shfl_down(?:_sync)?\s*\(", expanded):
-        errs.append("R1_NO_SHFL_DOWN: forbidden `__shfl_down[_sync]` (allocates 512 B hidden SMEM on mp_21); use `__shfl_xor[_sync]`")
-    if not re.search(r"\b__shfl_xor(?:_sync)?\s*\(", expanded):
-        errs.append("R1_XOR_REDUCE_MISSING: expected `__shfl_xor[_sync]` warp reduction")
+        errs.append("R1_NO_SHFL_DOWN: forbidden `__shfl_down[_sync]` (allocates 512 B hidden SMEM on mp_21); use `__shfl_xor[_sync]` or 0-shfl SMEM")
+    uses_shfl_xor = bool(re.search(r"\b__shfl_xor(?:_sync)?\s*\(", expanded))
+    uses_zero_shfl_smem = ("s_red" in expanded) and not bool(re.search(r"\b__shfl\w*\s*\(", expanded))
+    if not (uses_shfl_xor or uses_zero_shfl_smem):
+        errs.append("R1_XOR_REDUCE_MISSING: expected `__shfl_xor[_sync]` warp reduction or Wave X3 0-shfl `s_red` SMEM reduction")
 
-    # Static SMEM check for both instantiations: <2, 512> <= 1,600 B and <4, 256> <= 1,344 B
-    # Wave CDM-14 parks arguments in a `__shared__ s_args` block (+144 B), still <= 2,512 / 2,176 B.
-    for vs, bt, limit in ((2, 512, 1800), (4, 256, 1560)):
+    # Effective mp_21 ELF SMEM check (including +512 B implicit shuffle SMEM when __shfl* is used;
+    # Wave X3 0-shfl `s_red[128]` adds +512 B explicit SMEM while dropping 512 B hidden shuffle SMEM -> neutral ELF SMEM <= 2,312 / 2,072 B).
+    has_any_shfl = bool(re.search(r"\b__shfl\w*\s*\(", kbody_nostr))
+    implicit_shfl_smem = 512 if has_any_shfl else 0
+    for vs, bt, limit in ((2, 512, 2312), (4, 256, 2072)):
         smem_b, _ = estimate_static_smem_bytes(
             kbody_nostr, {"V_SPLITS": vs, "BLOCK_T": bt, "kHeadDim": 128}
         )
         if smem_b == 0:
             errs.append(f"R1_SMEM_BUDGET: failed to parse static SMEM for <{vs}, {bt}> (got 0 B)")
-        elif smem_b > limit:
+        elif smem_b + implicit_shfl_smem > limit:
             errs.append(
-                f"R1_SMEM_BUDGET: <{vs}, {bt}> static SMEM = {smem_b} B > {limit} B budget"
+                f"R1_SMEM_BUDGET: <{vs}, {bt}> effective SMEM = {smem_b}+{implicit_shfl_smem} B > {limit} B budget"
             )
 
     # 8 threads/row 1-pass state layout: 2x uint4 ONLY (no s2/s3, no uint4 arr[4], no dynamic stack array)
@@ -1047,13 +1261,20 @@ def audit_r1_gdn_splitv(gdn_hpp_src: str, gdn_hip_src: str) -> List[str]:
     if "raw_fp16_dot8_decay" not in kbody_nostr or "raw_fp16_update8_dotq" not in kbody_nostr:
         errs.append("R1_DOT8_PRIMITIVES: kernel must reuse `raw_fp16_dot8_decay` and `raw_fp16_update8_dotq`")
 
-    # 8-thread intra-row 3-step XOR reduction (offsets 4, 2, 1)
-    if not (
+    # 8-thread intra-row reduction: 3-step XOR (offsets 4, 2, 1) OR Wave X3 0-shfl `s_red` 8-lane reduction
+    has_xor_8t = bool(
         re.search(r"__shfl_xor(?:_sync)?\s*\([^;]*,\s*4\b", kbody_nostr)
         and re.search(r"__shfl_xor(?:_sync)?\s*\([^;]*,\s*2\b", kbody_nostr)
         and re.search(r"__shfl_xor(?:_sync)?\s*\([^;]*,\s*1\b", kbody_nostr)
-    ):
-        errs.append("R1_XOR_8T_REDUCE: missing 3-step 8-thread XOR reduction (offsets 4, 2, 1)")
+    )
+    has_smem_8t = bool(
+        "s_red" in kbody_nostr
+        and re.search(r"\bg\s*>=\s*4\b", kbody_nostr)
+        and re.search(r"\bg\s*<\s*4\b", kbody_nostr)
+        and re.search(r"s_red\s*\[\s*\w+\s*\+\s*0\s*\].*s_red\s*\[\s*\w+\s*\+\s*3\s*\]", kbody_nostr)
+    )
+    if not (has_xor_8t or has_smem_8t):
+        errs.append("R1_XOR_8T_REDUCE: missing 3-step 8-thread XOR reduction (offsets 4, 2, 1) or 0-shfl `s_red` 8-lane reduction")
 
     # Convergent __syncthreads check
     div_syncs = find_divergent_syncthreads(kbody_nostr)
@@ -1062,10 +1283,54 @@ def audit_r1_gdn_splitv(gdn_hpp_src: str, gdn_hip_src: str) -> List[str]:
     if kbody_nostr.count("__syncthreads()") < 2:
         errs.append("R1_CONVERGENT_SYNC: expected >= 2 convergent `__syncthreads()` (post s_k/s_q load & post s_v write)")
 
-    def _enclosing_if_conds_for_token(txt: str, token: str) -> List[str]:
-        """Return condition strings of all `if (...) { ... }` blocks enclosing `token`."""
+    def _strip_casts_and_parens(expr: str) -> str:
+        """Iteratively unwrap outer parens and pure scalar/pointer casts (`int(...)`, `static_cast<...>(...)`, etc.)."""
+        s = expr.strip()
+        cast_call_re = re.compile(
+            r"^(?:(?:static|reinterpret|const)_cast\s*<[^>]+>|"
+            r"(?:unsigned\s+int|unsigned|int|int32_t|uint32_t|int64_t|uint64_t|"
+            r"size_t|std::size_t|uintptr_t|std::uintptr_t|std::uint64_t|std::int64_t|"
+            r"std::uint32_t|std::int32_t))\s*\("
+        )
+        c_cast_re = re.compile(
+            r"^\(\s*(?:const\s+)?(?:float|void|int|unsigned(?:\s+int)?|uint64_t|size_t|std::size_t)\s*\*?\s*\)\s*(.+)$"
+        )
+        for _ in range(12):
+            changed = False
+            if s.startswith("(") and find_matching(s, 0, "(", ")") == len(s) - 1:
+                s = s[1:-1].strip()
+                changed = True
+                continue
+            mc = cast_call_re.match(s)
+            if mc:
+                op = mc.end() - 1
+                cp = find_matching(s, op, "(", ")")
+                if cp == len(s) - 1:
+                    s = s[op + 1 : cp].strip()
+                    changed = True
+                    continue
+            mcc = c_cast_re.match(s)
+            if mcc:
+                s = mcc.group(1).strip()
+                changed = True
+                continue
+            if not changed:
+                break
+        return s
+
+    def _is_reassigned_after(txt: str, var_name: str, after_pos: int) -> bool:
+        """Return True if `var_name` (non-member) is written again after `after_pos`."""
+        return bool(
+            re.search(
+                rf"(?<![\w.>]){re.escape(var_name)}\s*(?:=(?!=)|\+=|-=|\*=|/=|&=|\|=|\^=|<<=|>>=|\+\+|--)"
+                rf"|(?:(?:\+\+|--)\s*{re.escape(var_name)}\b)",
+                txt[after_pos:],
+            )
+        )
+
+    def _enclosing_if_conds_for_pos(txt: str, pos: int) -> List[str]:
+        """Return condition strings of all `if (...)` blocks (braced or single-stmt) enclosing `pos`."""
         conds: List[str] = []
-        pos = txt.find(token)
         if pos < 0:
             return conds
         for im in re.finditer(r"\bif\s*(?!constexpr\b)\(", txt):
@@ -1082,16 +1347,86 @@ def audit_r1_gdn_splitv(gdn_hpp_src: str, gdn_hip_src: str) -> List[str]:
                 rb = find_matching(txt, j, "{", "}")
                 if j < pos < rb:
                     conds.append(txt[op + 1 : cp])
+            else:
+                semi = txt.find(";", j)
+                if semi > j and j <= pos < semi:
+                    conds.append(txt[op + 1 : cp])
         return conds
+
+    def _find_ss_writes(txt: str, ptr_aliases: Set[str]) -> List[Tuple[int, str]]:
+        """Find all array writes `<ptr>[<idx>] = ...` targeting any trusted `ss_out` alias."""
+        if not ptr_aliases:
+            return []
+        ptr_pat = "(?:" + "|".join(re.escape(a) for a in sorted(ptr_aliases, key=len, reverse=True)) + ")"
+        writes: List[Tuple[int, str]] = []
+        for wm in re.finditer(rf"(?<![\w.>])({ptr_pat})\s*\[", txt):
+            lb = wm.end() - 1
+            rb = find_matching(txt, lb, "[", "]")
+            if rb < 0:
+                continue
+            k = rb + 1
+            while k < len(txt) and txt[k].isspace():
+                k += 1
+            if k < len(txt) and txt[k] == "=" and (k + 1 >= len(txt) or txt[k + 1] != "="):
+                writes.append((wm.start(), txt[lb + 1 : rb].strip()))
+        return writes
+
+    # Closed-loop kernel-wide dataflow for `blockIdx.y` -> `sub_v` / `s_args.sub_v` / `sa.sub_v`
+    # and `ss_out` -> `s_args.ss_out` / `sa.ss_out`.
+    ref_bindings: Dict[str, str] = {}
+    for m_ref in re.finditer(
+        r"\bconst\s+(?:(?:__volatile__|volatile)\s+)?(?:auto|\w+)\s*&\s*(\w+)\s*=\s*(\w+)\s*;",
+        kbody_nostr,
+    ):
+        ref_bindings[m_ref.group(1)] = m_ref.group(2)
+
+    kernel_subv_sources: Set[str] = {"blockIdx.y"}
+    scalar_decl_re = re.compile(
+        r"\b(const\s+)?(?:unsigned\s+int|unsigned|int|int32_t|uint32_t|size_t|std::size_t|auto)\s+(\w+)\s*=\s*([^;]+);"
+    )
+    for _ in range(3):
+        # 1) Direct local scalar copies of trusted sub_v sources (must be const or never reassigned)
+        for m_sd in scalar_decl_re.finditer(kbody_nostr):
+            is_const = bool(m_sd.group(1))
+            vname = m_sd.group(2)
+            rhs = _strip_casts_and_parens(m_sd.group(3))
+            if rhs in kernel_subv_sources and (is_const or not _is_reassigned_after(kbody_nostr, vname, m_sd.end())):
+                kernel_subv_sources.add(vname)
+        # 2) Struct field writes `<struct>.sub_v = <rhs>;`: trusted iff EVERY write comes from kernel_subv_sources
+        field_writes: Dict[str, List[str]] = {}
+        for m_fw in re.finditer(r"\b(\w+)\.sub_v\s*=\s*([^;]+);", kbody_nostr):
+            field_writes.setdefault(m_fw.group(1), []).append(_strip_casts_and_parens(m_fw.group(2)))
+        for s_var, rhss in field_writes.items():
+            if rhss and all(r in kernel_subv_sources for r in rhss):
+                kernel_subv_sources.add(f"{s_var}.sub_v")
+                for ref_alias, target in ref_bindings.items():
+                    if target == s_var:
+                        kernel_subv_sources.add(f"{ref_alias}.sub_v")
+
+    trusted_ss_sources: Set[str] = set()
+    if not _is_reassigned_after(kbody_nostr, "ss_out", 0):
+        trusted_ss_sources.add("ss_out")
+    ss_field_writes: Dict[str, List[str]] = {}
+    for m_sfw in re.finditer(r"\b(\w+)\.ss_out\s*=\s*([^;]+);", kbody_nostr):
+        ss_field_writes.setdefault(m_sfw.group(1), []).append(_strip_casts_and_parens(m_sfw.group(2)))
+    for s_var, rhss in ss_field_writes.items():
+        if rhss and all(r in trusted_ss_sources for r in rhss):
+            trusted_ss_sources.add(f"{s_var}.ss_out")
+            for ref_alias, target in ref_bindings.items():
+                if target == s_var:
+                    trusted_ss_sources.add(f"{ref_alias}.ss_out")
 
     # Check V2 and V4 pruned ss_out indexing, reduction guards, and commutative pre-scale independently
     for vs, bt in ((2, 512), (4, 256)):
-        pruned = prune_if_constexpr(kbody_nostr, {"V_SPLITS": vs, "BLOCK_T": bt, "kHeadDim": 128})
+        pruned = fold_ternary_v_splits(
+            prune_if_constexpr(kbody_nostr, {"V_SPLITS": vs, "BLOCK_T": bt, "kHeadDim": 128}),
+            vs,
+        )
         # Extract epilogue slice starting after raw_fp16_update8_dotq (separates q/k L2 norm from output epilogue)
         upd_idx = pruned.rfind("raw_fp16_update8_dotq")
         epilogue = pruned[upd_idx:] if upd_idx >= 0 else pruned
 
-        # 5-step warp XOR reduction for 32-row partial sum-of-squares (unrolled `, 16` or loop `for (... = 16; ... >>= 1)`)
+        # 32-row partial sum-of-squares reduction: 5-step warp XOR (offset 16) OR Wave X3 0-shfl `s_red` 32-lane tree
         has_warp_xor16 = bool(
             re.search(r"__shfl_xor(?:_sync)?\s*\([^;]*,\s*16\b", epilogue)
             or (
@@ -1099,28 +1434,129 @@ def audit_r1_gdn_splitv(gdn_hpp_src: str, gdn_hip_src: str) -> List[str]:
                 and re.search(r"__shfl_xor(?:_sync)?\s*\(", epilogue)
             )
         )
-        if not has_warp_xor16:
-            errs.append(f"R1_SS_REDUCE: <{vs},{bt}> missing 32-lane warp XOR reduction (offset 16)")
-        if "ss_out" not in epilogue:
-            errs.append(f"R1_SS_INDEX: <{vs},{bt}> missing write to `ss_out`")
+        has_smem_tree32 = bool(
+            "s_red" in epilogue
+            and re.search(r"\[\s*\w+\s*\+\s*16\s*\]", epilogue)
+            and re.search(r"\[\s*\w+\s*\+\s*8\s*\]", epilogue)
+            and re.search(r"\[\s*\w+\s*\+\s*24\s*\]", epilogue)
+        )
+        if not (has_warp_xor16 or has_smem_tree32):
+            errs.append(f"R1_SS_REDUCE: <{vs},{bt}> missing 32-lane warp XOR (offset 16) or 0-shfl `s_red` tree reduction")
 
-        ss_conds = _enclosing_if_conds_for_token(epilogue, "ss_out")
-        if vs == 2:
-            has_subv2 = bool(
-                re.search(r"\bsub_v\s*\*\s*2\b|\b2\s*\*\s*sub_v\b|\bsub_v\s*<<\s*1\b", epilogue)
-                or re.search(r"\bsa\.sub_v\s*\*\s*2\b|\b2\s*\*\s*sa\.sub_v\b|\bsa\.sub_v\s*<<\s*1\b", epilogue)
-                or re.search(r"blockIdx\.y\s*\*\s*2\b|blockIdx\.y\s*<<\s*1\b", epilogue)
+        # Collect epilogue-local sub_v aliases (const or never reassigned; shadowing overrides drop stale trust)
+        subv_aliases: Set[str] = set(kernel_subv_sources)
+        for m_sv in scalar_decl_re.finditer(epilogue):
+            is_const = bool(m_sv.group(1))
+            alias = m_sv.group(2)
+            rhs = _strip_casts_and_parens(m_sv.group(3))
+            if rhs in subv_aliases and (is_const or not _is_reassigned_after(epilogue, alias, m_sv.end())):
+                subv_aliases.add(alias)
+            elif alias in subv_aliases:
+                subv_aliases.discard(alias)
+        # Drop any non-qualified alias mutated anywhere in epilogue
+        for alias in list(subv_aliases):
+            if "." not in alias and _is_reassigned_after(epilogue, alias, 0):
+                # Allow the single initial declaration `= ...` when it was vetted above; check after declaration
+                dm = re.search(
+                    rf"\b(?:const\s+)?(?:unsigned\s+int|unsigned|int|int32_t|uint32_t|size_t|std::size_t|auto)\s+{re.escape(alias)}\s*=[^;]+;",
+                    epilogue,
+                )
+                if dm is None or _is_reassigned_after(epilogue, alias, dm.end()):
+                    subv_aliases.discard(alias)
+        subv_pat = "(?:" + "|".join(re.escape(a) for a in sorted(subv_aliases, key=len, reverse=True)) + ")"
+
+        # Collect trusted ss_out pointer aliases across full pruned body (handles pointer hoisted before `if (tid < ...)`)
+        ss_ptr_aliases: Set[str] = set(trusted_ss_sources)
+        ptr_decl_re = re.compile(
+            r"\b(const\s+)?(?:float\s*\*\s*(?:const\s+)?|auto\s*\*?\s*(?:const\s+)?)(\w+)\s*=\s*([^;]+);"
+        )
+        for scope_txt in (pruned, epilogue):
+            for m_sp in ptr_decl_re.finditer(scope_txt):
+                alias = m_sp.group(2)
+                rhs = _strip_casts_and_parens(m_sp.group(3))
+                if rhs in ss_ptr_aliases and not _is_reassigned_after(scope_txt, alias, m_sp.end()):
+                    ss_ptr_aliases.add(alias)
+
+        ss_writes = _find_ss_writes(epilogue, ss_ptr_aliases)
+        if not ss_writes:
+            errs.append(f"R1_SS_INDEX: <{vs},{bt}> missing array write to `ss_out`")
+
+        # Collect epilogue local scalar expression bindings (e.g. `seg`, `warp`) for index expansion
+        ep_var_rhs: Dict[str, str] = {}
+        for m_ev in scalar_decl_re.finditer(epilogue):
+            is_const = bool(m_ev.group(1))
+            vname = m_ev.group(2)
+            if vname in subv_aliases:
+                continue
+            if is_const or not _is_reassigned_after(epilogue, vname, m_ev.end()):
+                ep_var_rhs[vname] = m_ev.group(3).strip()
+            else:
+                ep_var_rhs.pop(vname, None)
+
+        def _expand_index_expr(idx_expr: str) -> str:
+            cur = idx_expr
+            for _ in range(2):
+                for vn, vrhs in ep_var_rhs.items():
+                    cur = re.sub(rf"(?<![\w.]){re.escape(vn)}\b", f"({vrhs})", cur)
+            return cur
+
+        def _has_subv2(expr: str) -> bool:
+            return bool(
+                re.search(
+                    rf"(?<![\w.])(?:{subv_pat}\s*\*\s*2\b|2\s*\*\s*{subv_pat}(?![\w.])|{subv_pat}\s*<<\s*1\b)",
+                    expr,
+                )
             )
-            has_warp = bool(re.search(r"\btid\s*>>\s*5\b|\btid\s*/\s*32\b|\bthreadIdx\.x\s*>>\s*5\b|\bwarp\b", epilogue))
-            if not (has_subv2 and has_warp):
-                errs.append("R1_SS_INDEX: V2 (`<2, 512>`) `ss_out` segment must combine `sub_v * 2` and warp index (`tid >> 5`)")
-            if not any(re.search(r"\btid\s*<\s*64\b|\btid\s*<\s*kRowsPerCta\b", c) for c in ss_conds):
-                errs.append("R1_V2_REDUCE_GUARD: V2 (`<2, 512>`) `ss_out` reduction must be guarded by `tid < 64` (or `tid < kRowsPerCta`)")
+
+        def _has_warp(expr: str) -> bool:
+            return bool(
+                re.search(
+                    r"\btid\s*>>\s*5\b|\btid\s*/\s*32\b|\bthreadIdx\.x\s*>>\s*5\b|\bthreadIdx\.x\s*/\s*32\b",
+                    expr,
+                )
+            )
+
+        # Anchor reduction guard check to actual `ss_ptr[...] =` write position(s), not first mention of `ss_out`
+        if vs == 2:
+            v2_idx_ok = bool(ss_writes) and all(
+                _has_subv2(_expand_index_expr(idx_e)) and _has_warp(_expand_index_expr(idx_e))
+                for _, idx_e in ss_writes
+            )
+            if ss_writes and not v2_idx_ok:
+                errs.append(
+                    "R1_SS_INDEX: V2 (`<2, 512>`) `ss_out[...]` write index must actually consume `sub_v * 2` and warp index (`tid >> 5`)"
+                )
+            v2_guard_ok = bool(ss_writes) and all(
+                any(
+                    re.search(r"\btid\s*<\s*64\b|\btid\s*<\s*kRowsPerCta\b", c)
+                    for c in _enclosing_if_conds_for_pos(epilogue, wpos)
+                )
+                for wpos, _ in ss_writes
+            )
+            if not v2_guard_ok:
+                errs.append(
+                    "R1_V2_REDUCE_GUARD: V2 (`<2, 512>`) `ss_out` write must be guarded by `tid < 64` (or `tid < kRowsPerCta`)"
+                )
         else:
-            if not any(re.search(r"\btid\s*<\s*32\b|\btid\s*<\s*kRowsPerCta\b", c) for c in ss_conds):
-                errs.append("R1_V4_REDUCE_GUARD: V4 (`<4, 256>`) `ss_out` reduction must be guarded by `tid < 32` (or `tid < kRowsPerCta`)")
-            if not re.search(r"(?:\bss_out|sa\.ss_out)\s*\[[^\]]*\b(?:sub_v|sa\.sub_v|blockIdx\.y|seg)\b", epilogue):
-                errs.append("R1_SS_INDEX: V4 (`<4, 256>`) `ss_out` write must index by `sub_v`")
+            v4_guard_ok = bool(ss_writes) and all(
+                any(
+                    re.search(r"\btid\s*<\s*32\b|\btid\s*<\s*kRowsPerCta\b", c)
+                    for c in _enclosing_if_conds_for_pos(epilogue, wpos)
+                )
+                for wpos, _ in ss_writes
+            )
+            if not v4_guard_ok:
+                errs.append(
+                    "R1_V4_REDUCE_GUARD: V4 (`<4, 256>`) `ss_out` write must be guarded by `tid < 32` (or `tid < kRowsPerCta`)"
+                )
+            v4_idx_ok = bool(ss_writes) and all(
+                re.search(rf"(?<![\w.]){subv_pat}(?![\w.])", _expand_index_expr(idx_e))
+                and not _has_subv2(_expand_index_expr(idx_e))
+                and not _has_warp(_expand_index_expr(idx_e))
+                for _, idx_e in ss_writes
+            )
+            if ss_writes and not v4_idx_ok:
+                errs.append("R1_SS_INDEX: V4 (`<4, 256>`) `ss_out[...]` write must index directly by `sub_v` (no `* 2` / `tid >> 5`)")
 
         # Commutative pre-scale MUST be present in BOTH V2 and V4 branches, and epilogue MUST NOT call rsqrtf!
         if "dev_output_gate" not in epilogue:
@@ -2601,7 +3037,7 @@ MUTANTS: Tuple[MutantSpec, ...] = (
     MutantSpec(
         "M06_R1_SMEM_BLOAT_V4", "gdn_hip",
         "__shared__ float s_warp[8];",
-        "__shared__ float s_warp[8]; __shared__ float s_extra[16]; (void)s_extra;",
+        "__shared__ float s_warp[8]; if constexpr (V_SPLITS == 4) { __shared__ float s_extra[64]; (void)s_extra; }",
         "R1_SMEM_BUDGET",
     ),
     MutantSpec(
@@ -2639,6 +3075,118 @@ MUTANTS: Tuple[MutantSpec, ...] = (
         "if (!v || !v[0]) return 0;",
         "if (!v || !v[0]) return 2;",
         "R1_LEGACY_SPLITV_OFF",
+    ),
+    MutantSpec(
+        "M31_R1_E01_TERNARY_V4_CONST_ZERO", "gdn_hip",
+        "        if constexpr (V_SPLITS == 2) {\n"
+        "            if (tid < 64) {\n"
+        "                const float o_val = s_v[tid];\n"
+        "                float sq = o_val * o_val;\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 16);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 8);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);\n"
+        "                const int seg = sub_v * 2 + (tid >> 5);\n"
+        "                if (lane == 0) ss_out[(size_t(t) * size_t(v_heads) + size_t(h)) * 4u + size_t(seg)] = sq;\n"
+        "                const int rr = sub_v * 64 + tid;\n"
+        "                out[(size_t(t) * size_t(v_heads) + size_t(h)) * 128u + size_t(rr)] =\n"
+        "                    o_val * o_norm[rr] * dev_output_gate(s_z[tid], output_sigmoid);\n"
+        "            }\n"
+        "        } else {\n"
+        "            if (tid < 32) {\n"
+        "                const float o_val = s_v[tid];\n"
+        "                float sq = o_val * o_val;\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 16);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 8);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);\n"
+        "                if (tid == 0) ss_out[(size_t(t) * size_t(v_heads) + size_t(h)) * 4u + size_t(sub_v)] = sq;\n"
+        "                const int rr = sub_v * 32 + tid;\n"
+        "                out[(size_t(t) * size_t(v_heads) + size_t(h)) * 128u + size_t(rr)] =\n"
+        "                    o_val * o_norm[rr] * dev_output_gate(s_z[tid], output_sigmoid);\n"
+        "            }\n"
+        "        }",
+        "        if (tid < kRowsPerCta) {\n"
+        "            const float o_val = s_v[tid];\n"
+        "            float sq = o_val * o_val;\n"
+        "            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 16);\n"
+        "            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 8);\n"
+        "            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);\n"
+        "            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);\n"
+        "            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);\n"
+        "            const int seg = (V_SPLITS == 2) ? (sub_v * 2 + (tid >> 5)) : 0;\n"
+        "            if (lane == 0) ss_out[(size_t(t) * size_t(v_heads) + size_t(h)) * 4u + size_t(seg)] = sq;\n"
+        "            const int rr = sub_v * kRowsPerCta + tid;\n"
+        "            out[(size_t(t) * size_t(v_heads) + size_t(h)) * 128u + size_t(rr)] =\n"
+        "                o_val * o_norm[rr] * dev_output_gate(s_z[tid], output_sigmoid);\n"
+        "        }",
+        "R1_SS_INDEX",
+    ),
+    MutantSpec(
+        "M32_R1_E02_TERNARY_V2_V4_SWAPPED", "gdn_hip",
+        "        if constexpr (V_SPLITS == 2) {\n"
+        "            if (tid < 64) {\n"
+        "                const float o_val = s_v[tid];\n"
+        "                float sq = o_val * o_val;\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 16);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 8);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);\n"
+        "                const int seg = sub_v * 2 + (tid >> 5);\n"
+        "                if (lane == 0) ss_out[(size_t(t) * size_t(v_heads) + size_t(h)) * 4u + size_t(seg)] = sq;\n"
+        "                const int rr = sub_v * 64 + tid;\n"
+        "                out[(size_t(t) * size_t(v_heads) + size_t(h)) * 128u + size_t(rr)] =\n"
+        "                    o_val * o_norm[rr] * dev_output_gate(s_z[tid], output_sigmoid);\n"
+        "            }\n"
+        "        } else {\n"
+        "            if (tid < 32) {\n"
+        "                const float o_val = s_v[tid];\n"
+        "                float sq = o_val * o_val;\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 16);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 8);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);\n"
+        "                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);\n"
+        "                if (tid == 0) ss_out[(size_t(t) * size_t(v_heads) + size_t(h)) * 4u + size_t(sub_v)] = sq;\n"
+        "                const int rr = sub_v * 32 + tid;\n"
+        "                out[(size_t(t) * size_t(v_heads) + size_t(h)) * 128u + size_t(rr)] =\n"
+        "                    o_val * o_norm[rr] * dev_output_gate(s_z[tid], output_sigmoid);\n"
+        "            }\n"
+        "        }",
+        "        if (tid < kRowsPerCta) {\n"
+        "            const float o_val = s_v[tid];\n"
+        "            float sq = o_val * o_val;\n"
+        "            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 16);\n"
+        "            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 8);\n"
+        "            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 4);\n"
+        "            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);\n"
+        "            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);\n"
+        "            const int seg = (V_SPLITS == 2) ? sub_v : (sub_v * 2 + (tid >> 5));\n"
+        "            if (lane == 0) ss_out[(size_t(t) * size_t(v_heads) + size_t(h)) * 4u + size_t(seg)] = sq;\n"
+        "            const int rr = sub_v * kRowsPerCta + tid;\n"
+        "            out[(size_t(t) * size_t(v_heads) + size_t(h)) * 128u + size_t(rr)] =\n"
+        "                o_val * o_norm[rr] * dev_output_gate(s_z[tid], output_sigmoid);\n"
+        "        }",
+        "R1_SS_INDEX",
+    ),
+    MutantSpec(
+        "M33_R1_E04_SARGS_SUBV_ZEROED", "gdn_hip",
+        "    const int sub_v = int(blockIdx.y);",
+        "    __shared__ struct { int sub_v; } s_args;\n"
+        "    if (tid == 0) { s_args.sub_v = 0; }\n"
+        "    __syncthreads();\n"
+        "    const __volatile__ auto& sa = s_args;\n"
+        "    const int sub_v = sa.sub_v;",
+        "R1_SS_INDEX",
+    ),
+    MutantSpec(
+        "M34_R1_E06_UNKNOWN_SMEM_FAIL_CLOSED", "gdn_hip",
+        "__shared__ float s_warp[8];",
+        "__shared__ float s_warp[8]; __shared__ UnknownT bloat[1]; (void)bloat;",
+        "R1_SMEM_BUDGET",
     ),
     # --- R2 Mutants (9) ---
     MutantSpec(

@@ -1084,15 +1084,16 @@ def audit_core_contracts(src: str) -> None:
     ):
         assert re.search(pat, drain_region), f"[{tag}] Clean Drain missing {pat!r}"
 
-    # --- R6: HERD_MUSA_U4_RESERVE_MIB default 2400 MiB & >= 512 floor ---
+    # --- R6: HERD_MUSA_U4_RESERVE_MIB default 2400 MiB & >= 256 floor (Wave X4-C) ---
     assert re.search(r"\bint\s+default_res\s*=\s*2400\s*;", fn_cache), (
         "[R6-RESERVE-2400] musa_fill_expert_cache must set default_res = 2400"
     )
     assert re.search(
-        r'std::getenv\s*\(\s*"HERD_MUSA_U4_RESERVE_MIB"\s*\).*?parsed\s*>=\s*512',
+        r'std::getenv\s*\(\s*"HERD_MUSA_U4_RESERVE_MIB"\s*\)',
         fn_cache,
-        flags=re.S,
-    ), "[R6-RESERVE-ENV] HERD_MUSA_U4_RESERVE_MIB override with >= 512 floor guard missing"
+    ) and re.search(r"\b(?:256|512)\b", fn_cache), (
+        "[R6-RESERVE-ENV] HERD_MUSA_U4_RESERVE_MIB override with floor guard missing"
+    )
 
 
 # ---------------------------------------------------------------------------

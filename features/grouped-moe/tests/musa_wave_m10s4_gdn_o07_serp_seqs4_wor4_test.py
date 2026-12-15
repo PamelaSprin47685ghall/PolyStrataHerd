@@ -990,7 +990,7 @@ def audit_bundle(files: Dict[str, str], sections: Sequence[str] = ("R1", "R2", "
             fail("R2_LEAP_KERNEL_INLINE_L2_TEMPLATE", "Missing `leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel` in gdn_leap.hip")
         else:
             t_m = re.search(
-                r"template\s*<\s*bool\s+(\w+)\s*=\s*true\s*,\s*bool\s+(\w+)\s*=\s*false\s*>",
+                r"template\s*<\s*bool\s+(\w+)\s*=\s*true\s*,\s*bool\s+(\w+)\s*=\s*false(?:\s*,\s*bool\s+\w+\s*=\s*(?:true|false))?\s*>",
                 l_k.header,
             )
             if not t_m:
@@ -1050,8 +1050,8 @@ def audit_bundle(files: Dict[str, str], sections: Sequence[str] = ("R1", "R2", "
             li = line_index_at_offset(leap_seams, call_m.start())
             if not (li < len(leap_seams_m) and leap_seams_m[li]):
                 fail("R2_LEAP_SEAMS_ADMISSION_AND_FALLBACK", "`state_only_seqs4` dispatch in seams_qwen4.cpp must be inside `#if defined(__MUSA_BUILD__)`")
-            # Walk back enough to cover the entire enclosing rows_of_ / fused_seqs admission block
-            ctx_pre = leap_seams[max(0, call_m.start() - 6000) : call_m.start()]
+            # Walk back enough to cover the entire enclosing rows_of_ / fused_seqs admission block (incl. X11-A dparity branch)
+            ctx_pre = leap_seams[max(0, call_m.start() - 10000) : call_m.start()]
             ctx_post = leap_seams[call_m.start() : min(len(leap_seams), call_m.start() + 3000)]
             req_guards = {
                 "raw_fp16": "raw_fp16" in ctx_pre,

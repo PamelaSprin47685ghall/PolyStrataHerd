@@ -8,9 +8,10 @@
 > - **CLOSED-DELIVERED 表** = 已集成默认开启并有回归门禁的条目；改动时严禁回退。
 > - **CLOSED-FALSIFIED 表（零 `sorry` 铁律）** = **仅允许收录具备显式、无 `sorry`、可追溯至第一性原理（代数恒等式、物理带宽/通信下界、鸽巢/Little's Law、调度偏斜死锁构造或硬件 ISA 指令级包含关系）严格数学证明的窄命题**；且关闭范围严格限定于证明前置假设，**绝不允许用“随便试了一个版本不行”封杀绕开该假设的变通法与变种**。
 
-**最新移交快照（2026-12-14，Wave CDM-11 → CDM-15 收口）**：见文末 **[§7.11 本轮 Wave CDM-11 → CDM-15 来龙去脉、实测账本与移交清单](#711-本轮2026-12-14wave-cdm-11--cdm-15-来龙去脉实测账本与移交清单)**。此前基线见 **§7.10**（`HERD_MUSA_SYM_TP2=1` 全精度闭环）与 **§7（Wave CDM-8C，`md5=378b591b…`）**。
-> **本条快照一句话**：S80 双卡真机当前**默认开箱**（零额外 env，`2× MTT S80`，`UD-Q4_K_XL`，`--layer-split 22 --batch-mtp --kv q8_0 --lookup 0`）为 `b2_288 ≈ 120.7–123.0` / `b2_1280 ≈ 114.6–115.6` / `b2_2200 ≈ 105.4–111.1` / `g1 ≈ 57–60 tok/s`，全程 `14196/14196 MiB` 零泄漏、`third_party/upstream` 0 脏行；本轮新增资产全部为 **opt-in**（`HERD_MUSA_SYM_TP2`、`HERD_MUSA_B2_GPU0_DRAFT`、`HERD_MUSA_GR_U4_ASYM`、`HERD_MUSA_GR_U4_ASYM_FUSED2`、`HERD_MUSA_B2_SUFFIX_MTP`），**默认生产路径未变**。
-> **待办**：`m10q3` 1 项静态审计口径未对齐（源码无问题，见 §7.11.11）；`CDM-12C`（有符号 `__dp4a` / 软件 `half2float` 两大 SDK 陷阱）是下一波最大杠杆，见 §7.11.8、§7.11.12。
+**最新移交快照（2026-12-14 晚，Wave X1 源码落盘 + 三条 `mp_21` 硬件定律 + 单卡 `DP=2` 翻案）**：见文末 **[§7.12 本轮 Wave X1 落盘、`mp_21` 三条硬件定律与单卡 `DP=2` 翻案](#712-本轮2026-12-14-晚wave-x1-落盘mp_21-三条硬件定律与单卡-dp2-翻案)**。此前基线见 **§7.11**（Wave CDM-11 → CDM-15）与 **§7.10**（`HERD_MUSA_SYM_TP2=1` 全精度闭环）。
+> **本条快照一句话**：远端生产二进制仍是 **`a2af15d8`（16:50 编，不含 Wave X1）**，默认口径 `b2_288 ≈ 118–125` / `b2_1280 ≈ 115–123` / `g1 ≈ 65–70 tok/s` 未变；Wave X1（`mp_21` 原生 SFU + 0-Ballot TopK + `FIXED_ROWS=1..4` + `prequant_gdn_conv_rN<3,4>`）**已在本地全绿并同步到远端 4 个 `.o`，但 `strata-poly` 尚未重链**，必须补一次 `cmake --build` 再跑真机 A/B（§7.12.5、§7.12.6）。`third_party/upstream` 仍 0 脏行。
+> **待办（按杠杆从大到小）**：① `a2af15d8` 的 **`b2_2200` 2.02× 回归**已二分锁定在 `q4_qsa_topk` 的 `__ballot_sync`，本地已重写为 0-Ballot SMEM 直方图，待真机确认（§7.12.6）；② **Wave X2**：清剿全仓 **1,193 处 `__shfl_*`**（`mp_21` 上是 `MUTEX_LOCK_CLUSTER`+512 B 隐式 LMEM，实测换 SMEM 树规约 **4.35×**）与残余 5 处 `__ballot_sync`（§7.12.1、§7.12.7）；③ **Wave X3**：破 `wlen=2` 墙（`--draft-vocab 32768` 已实测 `dr 1668→1405 µs` 且输出逐 token 一致）。
+> **已作废的历史结论**：§7.11.8 第 2 条「`__low2float/__half2float` 是软件循环」**已证伪**，见 §7.11.8 更正框与 §7.12.3。
 
 当前构建与接手入口见 [HANDOFF.md](HANDOFF.md)。只使用根目录
 `cmake --preset wip-sage`，操作历史里的旧构建目录、历史零模块镜像
@@ -401,6 +402,7 @@ HERD_MODULES=turboquant-kv
 ### 6.2 OPEN 表（仍开放条目：2026-12-12 实机 6 大项目裁决实时更新）
 
 > **2026-12-14 增量**：本轮 Wave CDM-11→CDM-15 的全部新证据、新 OPEN 项（`CDM-12C` SDK 陷阱、`q4_qsa_topk` 0-atomic、`DRW2` 合并、`blk.40` 稀疏、U3 dedup 压 VGPR、`SuffixDrafter` 门控）与真机账本，集中在 **§7.11**；下表未逐条回填，避免与历史条目冲突。
+> **2026-12-14 晚增量（Wave X1）**：新增 **`O-23`**（`mp_21` 三条硬件税：`__shfl_*`=集群互斥、`__ballot_*`=串行分支树、标准数学库=软件巨展开），证据与微基准见 **§7.12.1**；同时 **§7.11.8 第 2 条（`half2float` 软件循环）已证伪**，见 §7.11.8 更正框。
 
 > 原 O-07、09、10、13、22 的已交付范围见 §6.3。以下记录针对具体配置；微基准不等同于正常引擎净收益。
 
@@ -423,6 +425,7 @@ HERD_MODULES=turboquant-kv
 | **O-19** | `[已有失败特例·变种待探]` | **PREFETCH 深预取（3-deep / 4-deep 在不跨 48-VGPR 档前提下）** | **失败特例**：512T 核硬加 4×`uint4` 4-deep 跨过 VGPR 悬崖从 `358.2` 跌至 `202.5 GB/s`。**未证伪变种**：在 `<=48 VGPR` 轻循环体（128T/CTA 或 `uint2`）上验证 3/4-deep | 仅测过 512T 超寄存器 4-deep 版 |
 | **O-20** | `[主核压档·换序末槽未闭环]` | 高并发融合与寄存器压力 | O1 R1 argmax 88→46 VGPR；O2 GR R2 43–57 VGPR。O3 去掉 `qr[4]` 加限制展开后 `e09ea8fe` 单/双 token window split 仍为 96/101 VGPR；源码形状不能代替 ELF。 | `o20-aUBkkZ`、`4f8de896`、O5=0：单改 SUBR2_LAYOUT=gu，B4 138.53（4/4），B8 177.45（7/8，槽 7 第 20 个零基位置 26→13）；加 FIXED 为 137.69/181.07，20/20。R2_LAYOUT=off 的 B2 为 109.66/101.26，慢于 A2。同一 FIXED+gu 关融合在 d6d8e614 再得 20/20，B4/B8=137.86/181.28。第三版曾将 SUBR2_LAYOUT=gu 和 FP16_FIXED=1 组合试作默认（代码现已把二者落为未设即生效的默认，并对未知取值具名拒绝/abort，不再静默回退），R2 规约仍按 0..15 左结合，每批展开五次。倒序末槽首差仍未闭环（见下）。`35aa0ef9` 首臂 20/20，`boundary.elf.json`：decode 343 个核均 priv=0，但有 5 个含原子，不能称全表零原子；warp DOWN R1/R2 47/55 VGPR，GR R2 43–57，非 inline argmax R2/R4 98/115，window_hot/window2_hot FP32 96/101，DP4A 94/93，未达 64。GR 步幅须容纳真实输出（如 256+4 个注入分量要 pad 至 320，不能仅查 64 对齐），三种入口都必须在发射前检查。`e41f0f45` 把 full/range 共四次 dp12 复用为单个 128 位解码点，R2/R4 98/115→56/72，B4/B8 144.26/194.66，19/20（B8 槽3@120）。B8 各臂的偶发差异集中于组尾槽 3/7，`streamrot` 轮移/逆序/原序 24/24，同提示复制八槽仅槽 3@126 异常。`dualbyte.transfer`：生产 DMA 发送/接收 1600 帧、60620800 个变动字无错，未覆盖全模型并发。`c95323b0` 四行非 inline 每 16 lane 协作装入当前页，full/range 均 64 VGPR、2772 B SMEM，无私有内存与原子。`q16default.json`（8618f2a0，默认未量化查询）B4/B8=145.59/196.52，20/20；`q16rot` 倒序 B8 槽7@64 首差，换位的是原槽0输入，另三种顺序全对。`f1358931` 清理 IMMA 非供给 lane 后，原序 20/20，B4/B8=144.56/194.54；倒序仍有槽3@127（原提示4）首差。不能归因于未初始化操作数。额外 D2H 观测、组 0 改绑首槽时，`frames.txt` 记录 610 帧两端逐字相同，32/32 槽匹配；观测会改时序，不能据此排除 DMA。独立资源目标仍红：GR R4 / UP 部分 68–82、U3 专家去重 67–82、QSA PREP 至 89、窗口 96–104 VGPR；可选 fused merge 仍有原子。  本波复测（md5 057ee57b，wave-remote1/wave-remote2 证据）：ELF 审计 decode 343 核 priv≠0 为 0、atom≠0 5（同基线）；window2_hot 实测 true/false=97/101、window_hot<Split> 94–104、skinny_seqs 102–104，≤64 门仍红（守卫改动未降 VGPR，常驻账下限约 52–56+双段共存，须物理拆核路线）。512 完整口径与 f1358931 基本持平（MTP 单流 63.25/双流 109.65、NoDraft 54.98/93.58，p95 47.03·31.76·34.07 与 18.75·20.42·20.30ms）；换序首跑四序 32/32 全对——单次复跑通过≠归因关闭，历史偶发仍需双跑/多跑取证，本条继续 OPEN。 **Wave P1 (`2beed79b`)**：实现 256T 1-warp-per-head QSA 核群（`HERD_MUSA_QSA_256T`，6 核全达 `61–64 VGPR, <=2752 B SMEM, priv=0, atom=0`，较旧 128T 降 33–43 VGPR），但同二进制实测因 `#pragma unroll 1` 标量 K-dot 与 `Tile=8` 双倍屏障全线慢 `-2.5..-10.3 tok/s` 且 1-ULP `Tile=8` 规约漂移（0/20 exact），已设为 opt-in 默认 `0`。 **Wave P2C (`3e18d372`, 0-extra-env 默认)**：U3 MoE GU/DOWN 与 U4 GU 升级 `__launch_bounds__(256, 4)` + U3 DOWN `m_inv` 环外提升与 Shared 路径瘦身；实机 2× MTT S80 128-tok **`b4_mix 145.11`**（+0.55 vs `f1358931`）、**`b8_mix 195.76`**（+1.22 vs `f1358931`）、**`b2_1280 114.33`**（+11.91 vs `f1358931`）、**`g1_doc1024 50.63`**（+1.21 vs `p1i_off`）、`b2_288 110.38`（`rc=0`, P2P 干净）；512-tok `b2_288` **120.76 tok/s**。下一攻关：U3 DOWN `<R,true>` `67→<=64`、GR R4 `68→<=64`、U3 GU `69/82→<=64 VGPR`。 **Wave CDM-3（`300bd7de`）**：拆 Shared 路径使 `U3 DOWN <2/4/8,false>` 实达 `64 VGPR`、`U3 GU <2,false>` 达 `63 VGPR`（`B2` 净胜 `+0.15..+0.41 tok/s`，`16/16` exact），同时定位 `U3 GU <4/8,false>` 仍为 `76 VGPR` 的根因——外层 `for (off=0; off<tot_cnt; off+=2)` 迫使 `weight/meta` 等基址跨 `project_chunk` 存活（`R==2` 无外层循环即 `63 VGPR`）；下一攻关：压 `U3 GU <4/8,false>` `76→<=64 VGPR` 及结合全阶段耗时剖析锁定 #1 墙钟热点。 **Wave CDM-4 全阶段剖析 + GDN 512T 主力核 2-CTA/MP 实机突破（2026-12-12，`f9e37069`，0-extra-env 默认生效）**：① 实机 `HERD_MUSA_PROFILE_STAGE=1` + `HERD_MUSA_BGEN_PROF=2` 揭穿头号热点：`Qwen4-35B-A3B-UD-IQ2_M` 实际装入 **`0 U3_g256 + 41 U4`** 专家，且 **30 层 GDN 占全模型 GPU 时间 ~40%（`11.05 ms`：`GPU0 6.31 + GPU1 4.74 ms`）**，远超 Routed MoE（`6.92 ms`）与 QSA（`5.52 ms`）；同时 `gdn_leap.cu.o` 全表扫描发现主力 512T 核 `seqs4`/`seqs8`/`head32_512` 均处 `128–152 VGPR`（仅超 `mp_21` 512T 双驻留 `124 VGPR` 悬崖 `4–28 VGPR`，跌至 1-CTA/MP）。② 在 `features/leapquant-v3/src/gdn_leap.hip` 中将 `raw_fp16_dot8_decay` 延迟装入 `kb`、收缩 `d_inner/row_n/z_row_stride` 至 `uint32_t`、延迟 `z_val/on_val` 至屏障后、串行化 4 组 `dot8`/`update8_dotq` 临时生命周期并升级 `__launch_bounds__(512, 2)`：`seqs4<true/false,false>` 与 `seqs8<true/false>` 全部压至 **`123/115 VGPR, priv=0`**（**2-CTA/MP = 1024T/MP 驻留翻倍，零 LMEM 溢出**）。③ 2× MTT S80 同口径实测（`f9e37069`, 0-extra-env 默认，`rc=0`, P2P 干净）：**`b4_mix 147.32 tok/s`**（`+1.67` vs CDM-3 `145.65`、`+2.17` vs CDM-2 `145.15`，`4/4` 对 `wm10v` exact）、**`b8_mix 196.22 tok/s`**（`+0.58` vs CDM-3 `195.64`、`+0.79` vs CDM-2 `195.43`，`8/8` 对 `wm10v` exact）、`g1_nl 56.48`、`g1_doc288a 54.93`、`g1_doc288 54.49`、`g1_doc1024 49.82`、`b2_288 110.54`、`b2_1280 114.56`；叠加 `PACKED_COPY_OVERLAP=1 + PLE_FUSED_GATE_CONV=1`（`gdn2cta_bc`）得 `b2_288 111.01`, `b4_mix 146.45`, `b8_mix 196.24`, `19/20`（`b8_mix[3]@102`），故二者仍保持 opt-in `0`。下一攻关：① 清理 `head32_512<FIXED_ROWS=2>` 剩余 1 寄存器（`p=4→0`）及压 `imma_mixed2_gdn_conv_gates_rN<4>` `81→<=64 VGPR`；② 消除 `B8` `emit_keep (469 µs) + st0_enq (298 µs) = 767 µs` 关键路径气泡；③ 压 QSA `ov_saw_skinny` (`5.52 ms`, `96–104 VGPR`)。 **Wave CDM-5A/5B（2026-12-12，`0fd201be`→`3cb44040`，0-extra-env 默认生效）**：① 实机 `HERD_MUSA_PROFILE_STAGE=3` + `HERD_MUSA_PROFILE_GDN=1`（`profgdn`, 12/12 exact）完成 `B4/B8` 全景 X 光：`b8_mix` 单卡 22 层 GPU0 总耗时 `31.71 ms` 中，`17×GDN_head=17.44 ms`（其中 `gdn_core=0.463 ms/L` → `7.87 ms`，`hc_attn+hc_ffn+moe_router=0.567 ms/L`）、`5×QSA_head=6.13 ms`、`22×Routed MoE=9.74 ms`、`22×Shared=0.39 ms`、`22×Tail=0.43 ms` — **GR (`hc_attn+hc_ffn`, 全为 `U8`, `hc_lr=256`, `4.23 MB/call × 44 = 186 MB/beat`) + router 合计 `~12.5 ms/beat`（38.5%）为当前头号结构性瓶颈**。② **反面实证（Wave CDM-5A `0fd201be`）**：将 `imma_gr_finish_up_gate_mean_32x256_rN` 与 `norm_down_r4`/`moe_combine_norm_down_r4` 的 `uint4` 双缓冲 ping-pong 改为单字串行虽将 VGPR 压至 `121→64 / 81→58 / 74→59`（4-CTA/MP），但丧失内存延迟隐藏导致 `b4_mix 147.32→144.64`（`-2.68`）、`b8_mix 196.22→194.70`（`-1.52`），已立即回退；**铁律**：`mp_21` 压缩 VGPR 绝不能牺牲 K-loop `uint4` 预取重叠。③ **默认转正（Wave CDM-5B `3cb44040`, 0-extra-env 默认）**：扩展 `imma_mixed_u4u8_decode`（`mixed2/3/4/5_u4u8_rN<4>` 经 ELF 审计全部 `58–60 VGPR, priv=0` 4-CTA/MP）支持 `rows in 5..8`（`HERD_MUSA_MIXED_R8` 默认 ON，opt-out `=0`），2× MTT S80 实测 **`b8_mix = 197.57 tok/s`**（历史新高，`+1.35 tok/s` vs CDM-4 `196.22`，`8/8` exact）、`b2_288 110.58`、`b2_1280 114.84`、`b4_mix 144.91`（`4/4` exact），`rc=0`，`p2p_after == p2p_before`。④ **Wave CDM-6（+20..+30 tok/s 结构性主攻方向）**：(a) `GR_DOWN` `r8` 真 8 行权重共享（消除 `pgrid.z=2` 对 `2.13 MB U8 w_down` 的 2× 重读 `-93.7 MB/beat` 及 `17×` 冗余 `moe_combine`）；(b) `mixed_u4u8_r8` 真 8 行单次读权（消除 `grid.y=2` 权重重读）；(c) `Routed MoE`（`9.74 ms`）与 `QSA`（`6.13 ms`）高 VGPR/带宽突破；(d) 消除 `b8_mix` 主机侧 `emit_keep (455 µs) + st0_enq (278 µs)` 气泡。 **Wave CDM-6A/6B（2026-12-13，`befe0d83`→`2179b80e`，0-extra-env 默认生效，史诗级 `+30 tok/s` 突破）**：① 实机 `HERD_MUSA_PROFILE_GR=1`（`2750a759`, capture-guarded）证实全模型 GR 权重 100% 为 `U8`（`hc_lr=256`, `4.23 MB/call × 44 = 186 MB/beat`），且旧 GR 独占 GPU0 `11.26 ms`（`n=4`, 53.4%）与 `14.32 ms`（`n=8`, 45.2%）。② **Wave CDM-6A (`befe0d83`)**：新增 4 个超低 VGPR + 满 `uint4` ping-pong GR 核（`imma_gr_prep_norm_quant_kernel` `40–43 VGPR`, `imma_gr_down_prequant_rN_kernel<4/8>` `42–45 VGPR, sm=2836 B`, `imma_gr_finish_lo_quant_kernel` `22 VGPR`, `imma_gr_up_gate_mean_128cta_rN_kernel<4/8>` `22–31 VGPR` vs 旧 `121 VGPR`，全 128 MP 满载、`priv=0, atom=0`），彻底消除 17× 冗余 `moe_combine`/RMSNorm 与 `w_down` 2× 重读（`-93.7 MB/beat`）。2× MTT S80 实测：`HERD_MUSA_GR_FAST=1` **`b4_mix = 159.64`**、`b8_mix = 217.75`（`+21.53` vs CDM-4, `12/12` 0-ULP exact）；单开 UP (`=2`) `151.27 / 208.32`（`12/12` exact）；单开 DOWN (`=3`) `154.23 / 205.81`（`12/12` exact）。③ **Wave CDM-6B (`2179b80e`, 0-extra-env 默认生效)**：将 `HERD_MUSA_GR_FAST=1`（`MIN_ROWS=2`）转正默认，并在 `imma_repack.hip`/`seams.cpp` 新增真 4/8 行单次读权 `imma_mixed{2..5}_u4u8_prequant_rN_kernel<4/8>`（ELF 实测 `49–53 VGPR <= 64, priv=0, sm=2580 B <= 3072 B, atom=0`，4-CTA/MP 满载，彻底消除 `b8_mix` 上 `wqkv+wz+ba/wq+wk+wv` 的 `grid.y=2` 2× 权重重读与 320–512× 冗余 FP32 量化，`HERD_MUSA_MIXED_PREQ_MIN_ROWS=3` 默认生效）。2× MTT S80 0-extra-env 默认全套实测（`2179b80e`, `rc=0`, P2P `{0:[14196,16335], 1:[14196,16335]}`）：**`b8_mix = 225.52 tok/s`**（`prof3` 臂 `226.89`, `sk4_preq5` 臂 `226.40`，较 CDM-4 `196.22` **`+29.30..+30.67 tok/s`**，较 `wm10v` `170.29` **`+55.23..+56.60 tok/s`**，**`8/8` 0-ULP exact**）、**`b4_mix = 161.60 tok/s`**（`prof3` 臂 `163.32`，较 CDM-4 `147.32` **`+14.28..+16.00 tok/s`**，**`4/4` 0-ULP exact**）、**`b2_288 = 118.22`**（`+7.68`）、**`b2_1280 = 121.42`**（`+6.86`）、**`g1_nl = 58.04`**（`+1.56`），`VERDICT 12/20`（`b4/b8` `12/12` exact，与 CDM-4 一致）。反面实证：`GR_DOWN_SPLITK=8`（136 CTA）因 8 CTA 溢出至次波且 80 KiB raw partial 归约反慢至 `212.92`，已彻底移除。④ **新 #1 瓶颈（`cdm6b_prof3` `STAGE=3` 实测）**：`n=8` GPU0 `17×GDN` 已由 `17.44→14.02 ms`、`5×QSA` 由 `6.13→4.86 ms`；当前头号瓶颈已转移至 **`22× Routed MoE (U4) = 9.72 ms`**（主核 `u4_moe_decode_gu/down_dedup_subr2` 处于 `79–98 VGPR` 仅 2-CTA/MP 驻留！）与 **`22× wo` (`imma_u8_c64_direct_decode_kernel<2>` 仅 64 CTA × 128T，50% MP 闲置)**，下一波 Wave CDM-6C 直击这两大热点！ |
 | **O-21** | `[默认稳定·DP4A质量未过]` | 多行 HWR / GDN / QSA | 恢复 LM head 后 `d9711278` 仍 HWR；R4 MoE combine + norm down 独立同步返回 700，之后的超时不能当新证据。撤去 R4 门值预读及计数器寄存器约束后，`4f8de896` 默认窗口完成 4 臂；未单独证明哪条改动是原因。`MUSA_LAUNCH_BLOCKING=1` 会人为卡住先发的 split lm_head 等待，定位时必须关 split。 | `o5_ab_20261212.json` A3 FIXED+gu+SEQS4 16/20，B4 首差 9/3/18/5；A4 FIXED+gu+DP4A 0/20。两组都混杂，不作独立归因，`35aa0ef9` 单独开 DP4A，B2_288 110.84→103.41，B2_1280 102.35→110.84；8 个槽均有分叉，不能用生成速度代替质量。`coldquality.json`（35aa0ef9，doc_1280_a，--no-draft --lookup 0 --follow 固定24步，按 ID 对齐 248320 个 %.6g 概率）：KL(off‖on) 均值 0.0162922 > 0.01，最大 0.060223，top1 23/24，**质量未过**。两臂 10240 专家全驻留；非多流窗口验收。继续用双字节重组 16 位查询的整数点积；极小峰值如 2^-114 可使 32767/am 溢出，先等比上移指数再取倒数；2^-149 × 2^32 仍不足，需乘 2^64。`8618f2a0` 的双字节 opt-in，`q16quality.json` 同口径 KL 均值 0.0156044、最大 0.05477、top1 22/24，**仍未通过**；B2 短/长 106.14/95.79，均慢于默认。仅提高查询位宽不足以解决。SEQS4 和 DP4A 均不自动开启。  冷段 DP4A 量化入口已加非有限守卫（inf/NaN lane 隔离为 0、有限路径不变），该守卫不改变质量红线：两轮 KL 仍未过，仍保持 opt-in 不得默认。|
+| **O-23** | `[真机实证·清剿进行中]` | `mp_21` 三条硬件税：`__shfl_*`=集群互斥、`__ballot_*`=串行分支树、标准数学库=软件巨展开 | `mcc 4.3.0` + `llc -march=mtgpu -mcpu=mp_21` 真实 MIR：`__shfl_xor_sync` 与 `__shfl_down_sync` 展开**完全相同**（`MUTEX_LOCK_CLUSTER → [BIT_LUT_XOR] → LM_STORE_B32 → LM_LOAD_B32 → MUTEX_REL_CLUSTER`，22 MIs、532 B 隐式 SMEM）；`__ballot_sync` 展开 16+ BB 的 `MTGPU_BRANCH_CC` 树、`__all_sync` 另带 `bb.5.Flow255 / bb.8.Flow254` 回边；`powf` 381 MIs/53 BBs/14 VGPR/70 SREG、`rsqrtf` 45、`logf` 65、`expf` 34、`__expf` 27、`a/b` 与 `__fdividef` 同 27 MIs。真机微基准（`/tmp/probe_x/hw_probe{,2}`）：32-lane 规约换 SMEM 树 `394.01→90.66 µs`（**4.35×**）、GDN 4-lane `72.85→35.70`（**2.04×**）、QSA `ctx=1280` 单层 80 CTA `197.43→115.69`（**1.71×**）、`pow 2.97× / log 2.83× / rsqrt 1.71× / exp 1.35×`。 | 全仓 **1,193 处 `__shfl_*`**（`imma_u4_experts` 418、`imma_repack` 404、`gdn_leap` 138、`imma_gr_u4_asym` 130、`attention_overhaul` 83、`saw4` 20）与**残余 5 处 `__ballot_sync`**（`imma_repack.hip:12252,12392,12421,12457`、`attention_overhaul.hip:2446`）尚未清剿；Wave X1 已落地 `herd_musa_fast_math.cuh` 与 0-Ballot `q4_qsa_topk_musa_kernel`（§7.12.1/§7.12.5），整机净收益**未实测**。另：`CF-06/07/08` 属硬件观测，按 §6.4 铁律**不得**写入 CLOSED-FALSIFIED 表。 |
 
 ---
 
@@ -943,7 +946,8 @@ HERD_MODULES=turboquant-kv
 #### 7.11.8 Wave CDM-12C 侦察：`mp_21` 两枚 SDK 软件展开陷阱（下一波最大杠杆）
 
 1. **有符号 `__dp4a(int,int,int)` 不是硬件指令**：`/usr/local/musa/include/mp_ext_61_intrinsics.hpp:32-72` 显示 `mp_21` 上只有无符号 `__dp4a(unsigned,unsigned,unsigned) → __musa_dot8_u32` 是 1 条硬件指令；有符号版本被展开成「逐字节移位+符号扩展装入两个 `int4`（8 VGPR + ~16 条标量指令）+ `__musa_dot8_s32`」。
-2. **`__low2float/__high2float` 是纯软件**：`musa_fp16.hpp:903-966` 的 `__internal_half2float` 带 3 层 `if/else` + `do{...}while(msb==0)` 规格化循环（文件内自带 `// FIXME: ptx implementation.`）。
+2. **`__low2float/__high2float` 是纯软件**：`musa_fp16.hpp:903-966` 的 `__internal_half2float` 带 3 层 `if/else` + `do{...}while(msb==0)` 规格化循环（文件内自带 `// FIXME. ptx implementation.`）。
+   > **⚠️ 本条已被证伪（2026-12-14 晚，见 §7.12.3）**：`/usr/local/musa/include/musa_fp16.h:62` 强制 `#define __MUSA_USE_NEW_FP16__`，实际走 `musa_fp16_mtgpu.h:1068` 的 `_Float16` 强转。`mcc 4.3.0` 真实 MIR 显示 `__half2float` / `_Float16→float` **逐字节相同**（`MOV_DST0_FH`），`__low2float+__high2float` 15 MIs、`__half22float2` 19 MIs、`__float2half_rn` 单条 `FMUL_DST0_LO_HFF`——**没有软件 do-while**。真正仍是软件展开的是 **`__hfma2`**（拆成 2×`FMA_DST0_HHHH` + 2×`IZEXT_U32_U16`）与**标准数学库**（`powf`/`rsqrtf`/`expf`/`logf`，见 §7.12.1）。`imma_gr_u4_asym` 的 `v=88/89` 已由 CDM-12C 的无符号 `__dp4a` 压到 `49–55`（§7.11.3），**不是 half 转换造成的**。
 
 这两点直接解释了 `imma_gr_u4_asym` 的 `v=88/89` 与代码膨胀 3.4×。**修复蓝图**（尚未实施）：
 - 改用无符号 `__dp4a(u32,u32,u32)` + 静态 `bias_off`（把 `128·Σs_g·Σu_i` 预算成每行/每段的 FP32 常数，终结时减一次），从而 0 `wsum` 循环；
@@ -990,3 +994,155 @@ HERD_MODULES=turboquant-kv
 4. **VMM 分配（`cuMemMap`+`cuMemSetAccess(1)）禁止跨卡直接 D2D**；跨卡一律走 `D2H→H2D` 或先在分配时显式给双卡访问。
 5. **不要给 `Engine::open/load` 之外的前向入口漏钩**：Prompt 预填走 `Engine::read()`，`--tokens` 走 `Engine::eval()`，两条都要在 `sym_tp2` 路径上锁步。
 6. **`blk.40` 的 `mn` 特殊**：`q4_hot_tail_init` 跳过所有 `il >= n_layer_`，因此 `blk.40` 永远走冷 SAW4/`ov_saw_selected`，改 `hot_tail` 不影响它。
+
+---
+
+### 7.12 本轮（2026-12-14 晚）Wave X1 落盘、`mp_21` 三条硬件定律与单卡 `DP=2` 翻案
+
+> 本节只记录**真机实证 + MIR 反汇编 + 本地全绿回归**。所有数字均可用文中命令复现；未跑过的项一律标注「未实测」。
+
+#### 7.12.1 三条 `mp_21` 实证硬件定律（记入 OPEN 表 `O-23`，**不进 CLOSED-FALSIFIED**）
+
+这三条是**硬件/编译器观测**（可复现的 MIR 与微秒数），不是代数证明，按 §6.4 的准入铁律不得写入 CLOSED-FALSIFIED 表。
+
+**`CF-06`：`mp_21` 没有寄存器级 warp shuffle，`__shfl_*` 一律是「集群互斥锁 + 隐式 LMEM」。**
+- MIR 实锤（`llc -march=mtgpu -mcpu=mp_21 -O3 -stop-after=prologepilog`）：`__shfl_xor_sync` 与 `__shfl_down_sync` 展开**完全相同**：
+  `MUTEX_LOCK_CLUSTER → [BIT_LUT_XOR] → LM_STORE_B32 → LM_LOAD_B32 → MUTEX_REL_CLUSTER`，各 **22 MIs / 532 B 隐式 SMEM**（20 B 基线 + 512 B 池）。
+- 影响面：6 个热核文件共 **1,193 处 `__shfl_*`**（`imma_u4_experts` 418、`imma_repack` 404、`gdn_leap` 138、`imma_gr_u4_asym` 130、`attention_overhaul` 83、`saw4` 20）。每处都是一次集群互斥，且 512 B 隐式 SMEM 把 `3 KiB` 4-Cluster 悬崖的实际可用预算从 `~2,500 B` 压到 `~2,000 B`。
+- 真机微基准（`/tmp/probe_x/hw_probe{,2}`，256T×128CTA）：
+  - 通用 32-lane 规约 ×100：`394.01 µs → 90.66 µs`（**4.35×**）
+  - GDN 4-lane 规约（32×512T）×100：`72.85 µs → 35.70 µs`（**2.04×**）
+  - QSA `ctx=1280` 单层 80 CTA：`197.43 µs → 115.69 µs`（**1.71×**，`P5B` 无 shuffle 版）
+
+**`CF-07`：`__ballot_sync` / `__all_sync` / `__any_sync` 编译成 16–256 BB 的串行分支树。**
+- MIR 实锤：`__ballot_sync` 展开为 `bb.0..bb.16+` 的 `MTGPU_BRANCH_CC` 链；`__all_sync` 另带 `bb.5.Flow255 / bb.8.Flow254` 回边循环。**没有对应硬件指令**。
+- 真机后果（100% 二分实锤）：`a2af15d8` 上 `b2_2200` `beat 15.9 → 31.28 ms`（**2.02×**）、`43.36 tok/s`；`HERD_MUSA_QSA_FAST_TOPK=0` 立刻回到 `beat 16.77 ms`。归因：`q4_qsa_topk_musa_kernel` 每 pass 5 次 `__ballot_sync` × 8 pass × `per`，**20 层 QSA + `blk.40` 每拍合计 120+ 次**。
+- 仍残余 **5 处现役炸弹**：`imma_repack.hip:12252,12392,12421,12457`（`imma_qsa_mixed_prep_rN_kernel` 的 `isfinite` 守卫）× 10L QSA；`attention_overhaul.hip:2446`（稀疏 `Cold16Fast` 的 `__all_sync`）。
+
+**`CF-08`：标准数学库在 `mp_21` 上是巨型软件展开；原生 SFU 是单指令。**
+- MIR 实锤：`powf` **381 MIs / 53 BBs / 14 VGPR / 70 SREG**；`rsqrtf` 45 MIs / 7 BBs；`logf` 65 MIs；`expf` 34 MIs；`__expf` 27 MIs；`a/b` 与 `__fdividef` 同为 27 MIs（**`__fdividef` 不提速**）。
+- 原生替代（单指令）：`__musa_exp2_f`（`EXP2_FF`）、`__musa_rsqrt_rn_f`（`RSQ_FF`）、`__musa_sqrt_f`（`SQRT_FF`）、`__musa_fast_log_f`（`LOG2F_FF`）、`__musa_rcp_rn_f`（`RCP_FF`）、`__musa_tanh_f`（`TANH_FF`，`__clang_musa_math.h:771` 只对 `310/320` 打开，漏了 `mp_21`）。
+- 真机微基准（128 CTA×256T）：`pow 45.70→15.40 µs`（**2.97×**）、`log 39.44→13.94 µs`（**2.83×**）、`rsqrt 27.28→15.98 µs`（**1.71×**）、`exp 22.17→16.44 µs`（**1.35×**）。
+- 设备侧开关真相（本机 `mcc --offload-arch=mp_21 -E` 实测）：**device pass 里 `__MUSA_ARCH__ == 210` 已定义**；host pass 未定义。因此**内建选择必须用 `__MUSA_ARCH__` 判定，不能用 `__MUSA_BUILD__`**（后者只由 cmake 命令行 `-D__MUSA_BUILD__=1` 提供，两个 pass 都真）。`herd_musa_fast_math.cuh` 已按此实现。
+
+#### 7.12.2 精确 Roofline vs 实测（含对 §7.7 的纠偏）
+
+`Swift-Qwen4-35B-A3B-UD-Q4_K_XL`（912 张量，`split=22`），`407.75 GB/s/卡`、双卡 `815.5 GB/s`：
+
+| 分段 | 精确流量 | Roofline | 实测 | 差距 | 实效带宽 |
+|---|---:|---:|---:|---:|---:|
+| GPU0 `st0`（22L） | `1,234.81 MB` | `3.03 ms` | `13.38–13.49 ms` | **4.42×** | `92.3 GB/s`（**22.6%**） |
+| GPU1 `st1`（18L+out） | `1,192.32 MB` | `2.92 ms` | `11.78–11.96 ms` | **4.03×** | `101.3 GB/s`（**24.8%**） |
+| GPU1 `dr`（`blk.40`,`M=1`,`dr=131k`） | `172.24 MB` | `0.42 ms` | `1.67 ms` | **3.96×** | `103.0 GB/s`（**25.3%**） |
+
+全范式理论上限（`B=2, ctx=288, acc=0.70`）：
+
+| 范式 | `B=2` 上限 | 说明 |
+|---|---:|---|
+| `PP=2` NoDraft（现格式） | `417.4 tok/s` | — |
+| `PP=2` 1-MTP（现格式） | **`522.0 tok/s`** | 实测 `118–125` = **23.4%** |
+| `TP+EP=2` 1-MTP | `561.3 tok/s` | **纠偏 §7.7 的 `639.9`**：未计 MoE 随 `M` 线性翻倍、两卡重复 `80×GR`+`40×Router`（+403 MB）与 BAR2 开销；真实仅比 `PP=2` 高 **+7.5%** |
+| 压缩 `DP=2` 1-MTP | **`701.3 tok/s`** | U3 专家 + U4_asym GR + FP8 GDN 免 snap |
+| 压缩 `DP=2` Spec4 | **`742.7 tok/s`** | `wlen=4`，实测约为其 **16.4%**（`6.1×`） |
+| `B=8` 压缩 `DP=2` 1-MTP | `1,327.5 tok/s` | 实测 `228–240` |
+
+**结论**：4×–6× 的差距**不是并行范式选错**（换 `TP+EP=2` 只值 +7.5%），而是 `CF-06/07/08` 三条核内税 + 736 核/拍的微核发射墙 + `wlen=2` 步长。
+
+#### 7.12.3 已证伪的「伪方向」（本轮真机/编译实测，勿再投入）
+
+1. **`__half2float`/`__low2float` 软件循环论** —— 证伪，见 §7.11.8 更正框。`__hfma2` 仍是 2× 标量。
+2. **PDL（`MU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` / `LAUNCH_ORDER` / `muGraphAddDependencies_v2` / `muLaunchKernelEx`）**：驱动 `rc=0` 全部接受，但 200 节点 Graph `577.80 → 577.97 µs`（**1.00×**），40×16CTA 负载 `1633.62 → 1633.61 µs`（**1.00×**）。**空操作**。
+3. **SLC 持久化窗口**：`MaxPersistingL2CacheSize=0`、`MaxAccessPolicyWindowSize=0`；`muLimitPersistingL2CacheSize(1MB)` → `rc=215 (limit not supported)`；`muStreamSetAttribute(PERSISTING)` → `rc=1`。热/冷交替 `80.28` vs `78.55 µs`。**不可用**。
+4. **编译器玄学开关**：`--mtgpu-enable-cse=true` 总代码 `-0.38%`（`gdn_leap`，且 14 核 VGPR +1 风险）/ `saw4` `-0.01%`；`--mtgpu-high-latency-scheduling`、`--mtgpu-enable-sync-use-barrier`、`--mtgpu-enable-const-ld-L1-persist`、`-ffast-math`/`--mtgpu-fastmath`/`-ffp-contract=fast -fno-math-errno` 对 `expf`/`div`/`sqrtf` **0 字节变化**。根因：这些路径由 `libdevice.bc` 前端展开，不走后端开关。
+5. **`__ldcs`/`__ldcg`/`__builtin_nontemporal_load`**：`mp_ext_32_intrinsics.h` 只声明不实现（`lld: undefined symbol`）；普通 `*p` / `__ldg` / `nontemporal` 生成 **128 B 逐字节相同**的 `LD_B128...`。`volatile` 会插入 `DMA_CFI_FLUSHINV_SLC_NEW_ALLOC`，**严禁用于权重**。
+6. **全层 Persistent Megakernel**：`atomicAdd` 即使死分支也触发 `3.35–3.65×` 退化；1-CTA/MP 不满足 Little's Law（`I_MP,min ≈ 6.4 KiB`，单 CTA 2-deep `uint4` 仅 `2.5–4.0 KiB`）；软件树屏障 `19.35/36.64 µs` 远慢于 Graph 发射 `4.03 µs`。**净负**。
+7. **主 `lm_head` 2-stage 粗精排**：现核已达 `392 GB/s`（96% 峰值，`0.51 ms` = beat 的 3.8%），极限仅省 `0.31–0.35 ms`（+2.4–2.7%）。**优先级低**。
+
+#### 7.12.4 单卡 `DP=2` 假 OOM 翻案（真机，`MUSA_VISIBLE_DEVICES=0`）
+
+- **成功臂**（`--no-draft --batch 0 --prompt-batch 256 --stage-mib 1 --window 1 --max-context 4096 --kv q8_0`，`HERD_MUSA_U4_RESERVE_MIB=512 HERD_MUSA_U3_EXPERTS=1 HERD_MUSA_GR_U4_ASYM=g128 HERD_MUSA_U3_WQKV=1`）：
+  `packed 40 U3_g256 + 0 U4 + 0 native / 40 layers × 256 experts (12,002 MiB exp_, zero duplicate; dev=0, real free=808 MiB)`；load `52.4 s`；`10240/10240` 专家全驻留；`prompt 288 = 185.5 tok/s`、`64 generated = 50.5 tok/s`；结束 `701 MiB` free；`rc=0`；`0 of 304 prompt tokens were not read again`。**即 `DP=2` NoDraft ≈ `101 tok/s` 的物料已就位。**
+- **失败臂（41L 含 `blk.40`）**：`12,302 MiB need vs 10,338 MiB budget, 2400 MiB reserve` → 回退 `5867/10496` 专家、`12.9 tok/s`。
+- **根因（源码实锤）**：`features/grouped-moe/src/seams.cpp:2063-2075` 硬编码 `int default_res = 2400;`，且解析门槛是 **`if (parsed >= 512)`**——**低于 512 的值（如 `384`）被静默忽略**并回落到 `2400`。这就是 §7.8 探针 D2「差 65 MiB」的全部原因。
+- **可合法抠出的显存（均已落地或一行开关）**：`GR_U4_ASYM=g64/g128` `−181/−190 MiB`；`--stage-mib 1` `−126 MiB`（`ensure_stage()` 在 `fill_expert_cache()` 之前分配的死内存）；`--window 1/2` `−132/−99 MiB`；`prompt-batch 128 + score_ 32 MiB + blk40_u4` `−80~95 MiB`。
+- **档位结论**：40L 全 U3 余 `~857 MiB`（稳）；41L+`blk.40` 全 U3 余 `~486–570 MiB`（临界）；41L + 8 层改 `U2_g256` 余 `~1,254 MiB`（宽裕）。
+- **注意**：`DP=2` 的定位是**异构/不等长双流解耦**（消灭 `PP=2` 锁步按 `max(T_A,T_B)` 拖慢快流），**不是**同长静态双流的 2× 跃迁；静态同长下仅 +4–5%（+ 字节压缩后与 `PP=2` 同量级提速）。
+
+#### 7.12.5 Wave X1 落盘清单（本地全绿；远端 object 已编但**未重链**）
+
+| 文件 | 改动 | 本地门禁 |
+|---|---|---|
+| `features/musa-compat/include/herd_musa_fast_math.cuh`（新） | `namespace herd::musa_math`：`exp2f_fast/expf_fast/rsqrtf_fast/sqrtf_fast/logf_fast/rcpf_fast/sigmoidf_fast/softplusf_fast/pow_pos_int_fast`；device 用 `__MUSA_ARCH__` 判原生 SFU，host/非 MUSA 走标准库；`pow_pos_int_fast` 保 `j==0→1.0f`、`base<=0→0.0f`；`softplusf_fast` 保 `x>20→x` | 宿主机 `g++ -std=c++20 -Wall -Wextra -Werror` `FAST_MATH_SMOKE_PASS`（`j=0..127` RoPE 相对误差 `<1e-4`、`base<=0`/NaN 零污染） |
+| `features/turboquant-kv/src/saw4.hip` | `q4_prep_5in1_body` 3× `powf`→`pow_pos_int_fast`、3× `1/sqrtf`/`rsqrtf`→`rsqrtf_fast`；`q4_qsa_score_r1/r2` 用编译期 `0.08838834764831845f` / `__musa_rsqrt_rn_f` | `musa_wave_cdm15b` 7/7、`cdm13d` 6/6 |
+| 同上（`q4_qsa_topk_musa_kernel`） | **0-Ballot 重写**：`union{struct{uint8_t digits[256]; int whist[8][16];} hist; struct{int a[256],b[256];} scan;}`，每 pass 写 `digits[tid]` + 2×`__syncthreads`，`lane<16` 扫本 wave 32 个字节计数；SMEM 仍 `2,120 B`、0 atomic、0 ballot | 2500 B 预算内；`cdm15b` 7/7（含 256-fiber 仿真 12 Score + 12 TopK bit-exact） |
+| `features/turboquant-kv/src/attention_overhaul.hip` | 新增 DRY `ov_saw_expf`（MUSA→`expf_fast`），替换 6 处在线 softmax/merge 的 `expf`，保留 `peak == -INFINITY` 守卫 | `cdm13d` 6/6 |
+| `features/leapquant-v3/src/gdn_leap.hip` | `dev_sigmoid` 保名改原生；非 `EXACT_SQRT` 的 `rsqrtf`/`alpha` `softplus*expf` 走 SFU；**`FIXED_ROWS` 扩到 `{1,2,3,4}`**（`static_assert` 同步放宽到 `1..4`）；`splitv_scaled` 的 `FIXED_ROWS==0||2` **未动** | `n12a` 6/6（1 skip）、`cdm14` 5/5、`m10q3` 9/9、`cdm9a`/`n1b`/`l5`/`l4c`/`k_gdn_mega`/`m1_o07`/`m5b` 全 PASS |
+| `features/grouped-moe/src/imma_repack.hip` | `qsa_rope_sincos` 去 381-MI `powf`（保 `__forceinline__ float2` 值返回）；GR `prep/up/finish` 与 `prequant_gdn_conv_r2` 走 SFU；**新增 `imma_mixed2_u4u8_prequant_gdn_conv_rN_kernel<R>`**（`R∈{3,4}`,`__launch_bounds__(256,4)`,`sizeof(sm)==2048 B`,`kStride=128,kPasses=4`,0 atomic,0 `__shfl_down`,LPT piggyback `ba`,稀疏 `snaps` 压缩槽）并接进 `imma_mixed2_gdn_conv_gates_rN` 的 `rows==3/4` 分支 | `cdm10a` 4/4、`cdm15c_gdn192` 6/6、`m10v` 8/8、`cdm9g` 4/4；`cdm9e` 3/5（2 项为 CDM-15C `193→192` 预存钉） |
+| 测试 | 新增 `musa_wave_x1_sfu_fastmath_test.py`（4/4，15/15 mutants）、`musa_wave_x1_gdn_sfu_r34_test.py`（3/3，15/15 mutants，C++20 0-ULP oracle `X1_GDN_R34_ORACLE_PASS`）；改 `musa_wave_n12a_gdn_fp16_liveness_test.py:583`（`rows <= 2` → `rows <= 4`） | 全绿 |
+
+**远端状态（必须知道）**：4 个 object 已重编（`saw4.hip.o` 21:33、`attention_overhaul.hip.o` 21:34、`gdn_leap.cu.o` 21:34、`decode.cu.o` 21:35），但 **`upstream/strata-poly` 仍是 `a2af15d8`（16:50）未重链**——构建在 `iq_kernels.cu`（18 min 单 TU）阶段被中断。`/tmp/probe_x/` 仍留 `hw_probe{,2}{,.cu}`、`run_*.py`、`dp1_*.err`、`ballot_mir.*`，收尾时清理。
+
+**ELF 实测（新编 object）**：
+- `decode.cu.o`：`prequant_gdn_conv_rN<3>` **`v=43`**、`<4>` **`v=47`**（均 `sm=2580 B, priv=0, atom=0`）；`gr_prep_norm_quant` `39–45`、`gr_up_gate_mean_128cta` `20–31`（与改前一致）；`imma_qsa_mixed_prep_rN` `52–88`（**未变**，说明 `powf` 只减指令数、不压 VGPR）。
+- `gdn_leap.cu.o`：`head32_512<false,true,false,2>` 仍 `121 VGPR / 2644 B / priv=0`；`<true,*,...>` 系列仍 `priv=68/76`（`USE_SEQS` 支线，非 `b2` 主路径）。
+- `attention_overhaul.hip.o`：`ov_saw_skinny_window_hot<*,false,false>` 仍 `64`；**`ov_saw_selected_hot<true,true>` 由 `107 → 120 VGPR`**（`ColdDp4a` 实例化变体，需单独复核）。
+
+#### 7.12.6 高危红旗与未决项
+
+1. **`a2af15d8` 的 `b2_2200` 2.02× 回归**：`def beat=31,282 µs / st0=29,325 / st1=28,009 / dr=4,511` vs `FAST_TOPK=0 beat=16,768 µs / st0=17,066 / st1=15,488 / dr=1,979`。已在本地用 0-Ballot SMEM 直方图重写，**待真机确认清零**。
+2. **残余 5 处 `__ballot_sync`**（§7.12.1 `CF-07`）：`imma_repack` 4 处、`attention_overhaul` 1 处，每拍在 10 层 QSA 上各一次 → 这是 `g1`/`b2` 共同税。
+3. **`ov_saw_selected_hot<true,true>` VGPR 107→120**：`ColdDp4a` 模板变体在本次改动后跨过 64 悬崖之上的次档，需 ELF 复查是否影响 `b2_2200` 稀疏路径。
+4. **`iq_kernels.cu` 构建墙**：单 TU 18 min，且**并发两个 ninja 会各自重跑同一 TU**（本轮实测：`1225660` 与 `1231051` 两个 `clang-14` 各占 99% CPU 跑同一 `iq_kernels_*.cu`）。改全局 header 会触发它重编——这是本轮把 10 分钟工作拖成 40 分钟的直接原因。
+
+#### 7.12.7 下一步顺序（按杠杆从大到小）
+
+1. **收尾 Wave X1**：远端补 `cmake --build`（**只允许一个 ninja**）→ 审计 `saw4.hip.o`（`q4_prep_5in1_window` 的 VGPR/SREG 应从 `147` 下降）→ 双卡真机 A/B（`b2_288 / b2_1280 / b2_2200 / b4_mix / g1_doc288a`，并确认 `b2_2200` 回归清零）。
+2. **Wave X2（核微架构，最大单点杠杆）**：按 ROI 清剿 1,193 处 `__shfl_*` + 5 处 ballot：
+   `attention_overhaul` 冷热 softmax/merge（探针已证 `1.71×`）→ `gdn_leap` `head32_512` 的 4-lane/32-lane（`2.04×`）→ `imma_repack`/`imma_u4_experts` 的 4-lane 归约（`2.04×`，但调用点最多）→ `saw4` 的 WHT 蝶形（可用 SMEM 原地蝶形，消 8 步互斥）。
+   收益侧写：每核腾出 512 B 后，`2,500 B` 预算等效抬到 `~3,000 B`，可回收此前被迫降档的核。
+3. **Wave X3（破 `wlen=2`，0-KL）**：`--draft-vocab` 已实测（下表）；叠加 `blk.40` Top-4 路由 + U3/U2 专家把 `dr` 压到 `~0.6–0.7 ms`；把前 65,536 行 `IQ4_NL token_embd`（`72 MiB`）常驻 GPU1 + 1-CTA 设备端查表核 → **零 Host 同步单 Graph `DRFT_2/3`**，对接 Wave X1 的 `R=3/4` GDN 核。
+
+   | `--draft-vocab` | `dr` | `acc` | 输出一致性 |
+   |---|---:|---:|---|
+   | `131072` | `1,668.35 µs` | `73.59%` | REF |
+   | `65536` | `1,495.67 µs` | `73.59%` | `eq=[True,True]` |
+   | `49152` | `1,453.09 µs` | `73.59%` | `eq=[True,True]` |
+   | `32768` | `1,404.56 µs` | `73.59%` | `eq=[True,True]` |
+
+4. **Wave X4（流量减半）**：GDN state per-row INT8 + 零拷贝 ping-pong（`103 → 37 MB/beat`，`−64%`，消 snap 写与 miss D2D）；原生 FP16 / 未旋转 Q8_0 的 **0-shfl 1-pass FlashDecoding**（`1.71×`，双卡空闲 8.2 GiB 足够：5L×2 KV head FP16 KV 仅 `2 KiB/tok/L`）；U3 `dedup` 压 `<=64 VGPR` 后开 `DP=2`。
+
+#### 7.12.8 铁律补充（本轮新增，勿再犯）
+
+1. **禁止为省事改全局 header**（`herd_musa_postwrap.h` 等 `-include` 级头）：会触发 `iq_kernels.cu` 的 18 min 全量重编。新工具头**只在需要的 `.hip` 内 `#include`**。
+2. **并发构建只允许一个 ninja**：重复 `cmake --build` 会争抢同一 `iq_kernels.cu` 临时源并各自跑满 18 min（本轮实测两进程各 99% CPU）。
+3. **`mp_21` 上 `__shfl_*` 一律按「mutex + 512 B LMEM」计价**；热核规约默认写 SMEM 树，不写 shuffle。SMEM 预算因此可按 `+512 B/核` 回收。
+4. **热核禁止 `__ballot_sync`/`__all_sync`/`__any_sync`**（16–256 BB 串行树）；守卫用 SMEM 字节直方图或标量 `isfinite` 累加。
+5. **设备侧内建判据用 `__MUSA_ARCH__`**（device pass 实测 `=210`），不要用 `__MUSA_BUILD__`（host pass 也真，会把内建带进主机路径）。
+6. **`HERD_MUSA_U4_RESERVE_MIB` 硬下限 512 MiB**：低于 512 静默忽略并回落 2400；单卡 `DP=2` 实验别再用 `384`。
+7. **有符号 `__dp4a` 仍然禁止**（§7.11.13 第 1 条）；本轮复查 `prefill.hip:217,233,235` 与 `grouped.hip:40` 仍为有符号，属 MUSA prefill 路径，尚未修。
+
+#### 7.12.9 当前测试态（如实记录）
+
+**A. 主循环在最后一次源码改动之后亲自重跑（可直接作为证据）**
+- `tools/verify_modules.py` → **21/21 PASS**
+- `musa_wave_x1_sfu_fastmath_test.py` → **4/4 OK**（内含 **15** 个 mutant 条目；方法名遗留写 `14`）
+- `musa_wave_x1_gdn_sfu_r34_test.py` → **3/3 OK**（**15** 个 mutant 条目 + `g++ -std=c++20 -O2 -Wall -Wextra -Werror` 的 0-ULP oracle `X1_GDN_R34_ORACLE_PASS`）
+- `musa_wave_n12a_gdn_fp16_liveness_test.py` → **6/6 OK（1 skip：无 source-matched ELF JSON）**
+- `musa_wave_m10q3_gdn_vsplit_wo_scale_test.py` → **9/9 OK**（§7.11.11 记的未绿项可关闭）
+- `musa_wave_cdm15b_qsa_topk_cold16_test.py` → **7/7 OK**（含 256-fiber GPU 仿真 12 Score + 12 TopK bit-exact）
+- `musa_wave_cdm13d_sparse_cold16_test.py` → **6/6 OK**
+- `git -C third_party/upstream status --porcelain` → **0 行**
+
+**B. 由切片 worker 在其自身改动后跑过，主循环未重跑（记录为「worker 报告」，非主循环复核）**
+- `musa_wave_cdm10a_gdn_conv_inline_test.py` 4/4、`musa_wave_cdm15c_gdn_192cta_eh1pass_test.py` 6/6、`musa_wave_m10v_final_defaults_and_zero_lmem_test.py` 8/8、`musa_wave_cdm9g_gr_fuse_finish_test.py` 4/4（`devops-x1-repack`）
+- `musa_wave_cdm14_gdn_splitv_test.py` 5/5、`musa_wave_cdm9a_gdn_zero_priv_test.py`、`musa_wave_n1b_gdn_seqs4_exact_sqrt_test.py`、`musa_wave_l5_gdn_64cta_test.py`、`musa_wave_l4c_gdn_split_test.py`、`musa_wave_k_gdn_mega_test.py`、`musa_wave_m1_o07_gdn_conv_epilogue_test.py`、`musa_wave_m5b_gdn_1pass_and_inline_route_test.py`（`devops-x1-gdn`）
+
+**C. 已知未绿（预存，与本轮改动无关）**
+- `musa_wave_cdm9e_gdn_r2_and_l2norm_test.py` **3/5**——`test_r1b`/`test_r2b` 钉死 CDM-15C 的 `193→192 CTA` LPT piggyback 前形态，属测试侧口径，未修。
+
+**D. 未实测（不得当成通过）**
+- 远端 `strata-poly` 重链与 Wave X1 真机 A/B（二进制仍 `a2af15d8`）。
+- `saw4.hip.o` 的 `q4_prep_5in1_window` 新 VGPR/SREG（预期从 `147 VGPR / 177 SREG` 下降）。
+- `b2_2200` 的 2.02× 回归是否被 0-Ballot TopK 清除。
+- `ov_saw_selected_hot<true,true>` VGPR `107→120` 对稀疏路径的实际影响。
+- `wlen=3/4` 下 `prequant_gdn_conv_rN<3,4>` 的真机净收益（静态 ELF 已达标：`v=43/47, sm=2580 B, priv=0, atom=0`）。

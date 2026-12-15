@@ -1135,17 +1135,17 @@ def audit_v1_zero_lmem_rope(repack_src: str) -> List[str]:
             )
 
     # 2. Kernel structural invariants
-    # Single input-quantization loop: imma_block_max_256_shfl & imma_block_sum_u_256_shfl
+    # Single input-quantization loop: imma_block_max_256_{shfl|smem} & imma_block_sum_u_256_{shfl|smem}
     # each appear exactly once inside a `for (int ri = 0; ri < R; ++ri)` loop.
     quant_loops = 0
     for m_for in re.finditer(r"for\s*\(\s*int\s+ri\s*=\s*0\s*;\s*ri\s*<\s*R\s*;\s*\+\+ri\s*\)\s*\{", kernel.body):
         b_open = kernel.body.find("{", m_for.start())
         b_close = find_matching_delim(kernel.body, b_open, "{", "}")
         loop_body = kernel.body[b_open + 1:b_close]
-        if "imma_block_max_256_shfl" in loop_body and "imma_block_sum_u_256_shfl" in loop_body:
+        if re.search(r"\bimma_block_max_256_(?:shfl|smem)\s*\(", loop_body) and re.search(r"\bimma_block_sum_u_256_(?:shfl|smem)\s*\(", loop_body):
             quant_loops += 1
-    max_cnt = len(re.findall(r"\bimma_block_max_256_shfl\s*\(", kernel.body))
-    sum_cnt = len(re.findall(r"\bimma_block_sum_u_256_shfl\s*\(", kernel.body))
+    max_cnt = len(re.findall(r"\bimma_block_max_256_(?:shfl|smem)\s*\(", kernel.body))
+    sum_cnt = len(re.findall(r"\bimma_block_sum_u_256_(?:shfl|smem)\s*\(", kernel.body))
     if quant_loops != 1 or max_cnt != 1 or sum_cnt != 1:
         errs.append(
             f"V1_SINGLE_QUANT_LOOP: expected 1 fused quant for(ri<R) loop "

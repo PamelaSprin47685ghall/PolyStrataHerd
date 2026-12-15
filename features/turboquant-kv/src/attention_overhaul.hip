@@ -15,6 +15,10 @@
 #include "turbo3_gpu.hpp"
 
 #include <herd_gpu/runtime.hpp>
+#if defined(__MUSA_BUILD__)
+#include "herd_musa_fast_math.cuh"
+#include "herd_musa_no_shfl.cuh"
+#endif
 
 // After the HIP headers: the header-only GEMM spells __half and the launch macros.
 #include "gemm_saw4.cuh"
@@ -57,6 +61,14 @@ constexpr auto hipStreamCaptureStatusNone = cudaStreamCaptureStatusNone;
 
 namespace herd::turbo3 {
 namespace {
+
+__device__ __forceinline__ float ov_saw_expf(float x) {
+#if defined(__MUSA_BUILD__)
+    return herd::musa_math::expf_fast(x);
+#else
+    return expf(x);
+#endif
+}
 
 __device__ __constant__ unsigned ov_sign1[4] = {
     0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u
@@ -1260,6 +1272,77 @@ __device__ __forceinline__ float ov_saw_dot_u4_dp4a_half(
     return d + __shfl_xor_sync(0xffffffffu, d, 8);
 }
 
+#if defined(__MUSA_BUILD__)
+// Wave X3.5 (CF-06): 0-shfl ColdDp4a helpers reusing idle s_args.red[128] (+0 B SMEM,
+// eliminates last 12x MUTEX_LOCK_CLUSTER in USE_COLD=true kernels & drops ELF SMEM 3,456 -> 2,944 B!).
+__device__ __forceinline__ OvSawQ16 ov_saw_quant_q128_u16_pair_smem(
+    const float4* __restrict__ qh, float scale, float* s_red128, int tid) {
+    float4 q0 = qh[0], q1 = qh[1], q2 = qh[2], q3 = qh[3];
+    const auto peak = [](float4 v) {
+        return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    };
+    const auto finite4 = [](float4 v) {
+        const auto f = [](float x) { return std::isfinite(x) ? x : 0.f; };
+        return make_float4(f(v.x), f(v.y), f(v.z), f(v.w));
+    };
+    q0 = finite4(q0); q1 = finite4(q1); q2 = finite4(q2); q3 = finite4(q3);
+    float am = fmaxf(fmaxf(peak(q0), peak(q1)), fmaxf(peak(q2), peak(q3)));
+    s_red128[tid] = am;
+    __syncthreads();
+    const int b8 = tid & ~7;
+    am = fmaxf(fmaxf(fmaxf(s_red128[b8 + 0], s_red128[b8 + 1]), fmaxf(s_red128[b8 + 2], s_red128[b8 + 3])),
+               fmaxf(fmaxf(s_red128[b8 + 4], s_red128[b8 + 5]), fmaxf(s_red128[b8 + 6], s_red128[b8 + 7])));
+    __syncthreads(); // Convergent WAR guard before reusing s_red128 for uint32_t q.sum
+    OvSawQ16 q{};
+    q.scale = (am * (1.f / 32767.f)) * scale;
+    if (am > 0.f && am < 0x1p-112f) {
+        const auto lift = [](float4 v) {
+            return make_float4(v.x * 0x1p64f, v.y * 0x1p64f, v.z * 0x1p64f, v.w * 0x1p64f);
+        };
+        q0 = lift(q0); q1 = lift(q1); q2 = lift(q2); q3 = lift(q3);
+        am *= 0x1p64f;
+    }
+    const float inv = am > 0.f ? 32767.f / am : 0.f;
+    ov_saw_pack4_u16(q0.x, q0.z, q1.x, q1.z, inv, q.lo.x, q.hi.x, q.sum);
+    ov_saw_pack4_u16(q0.y, q0.w, q1.y, q1.w, inv, q.lo.y, q.hi.y, q.sum);
+    ov_saw_pack4_u16(q2.x, q2.z, q3.x, q3.z, inv, q.lo.z, q.hi.z, q.sum);
+    ov_saw_pack4_u16(q2.y, q2.w, q3.y, q3.w, inv, q.lo.w, q.hi.w, q.sum);
+    uint32_t* s_u = reinterpret_cast<uint32_t*>(s_red128);
+    s_u[tid] = q.sum;
+    __syncthreads();
+    q.sum = ((s_u[b8 + 0] + s_u[b8 + 1]) + (s_u[b8 + 2] + s_u[b8 + 3])) +
+            ((s_u[b8 + 4] + s_u[b8 + 5]) + (s_u[b8 + 6] + s_u[b8 + 7]));
+    __syncthreads(); // Convergent WAR guard before K-load writes s_red128
+    return q;
+}
+
+__device__ __forceinline__ float ov_saw_dot_u4_dp4a_half_smem(
+    uint32_t wu0, uint32_t wu1, const OvSawQ16& q, uint32_t ksum_u, float sk_s,
+    float* s_red128, int tid) {
+    const auto dot = [=](uint4 p) {
+        constexpr uint32_t mask = 0x0f0f0f0fu;
+        uint32_t s = __dp4a(wu0 & mask, p.x, 0u);
+        s = __dp4a((wu0 >> 4) & mask, p.y, s);
+        s = __dp4a(wu1 & mask, p.z, s);
+        return __dp4a((wu1 >> 4) & mask, p.w, s);
+    };
+    uint32_t du = (dot(q.hi) << 8) + dot(q.lo);
+    uint32_t* s_u = reinterpret_cast<uint32_t*>(s_red128);
+    s_u[tid] = du;
+    __syncthreads();
+    if ((tid & 7) == 0) {
+        const uint32_t d_sum = ((s_u[tid + 0] + s_u[tid + 1]) + (s_u[tid + 2] + s_u[tid + 3])) +
+                               ((s_u[tid + 4] + s_u[tid + 5]) + (s_u[tid + 6] + s_u[tid + 7]));
+        const int32_t sd = int32_t(d_sum) - int32_t(q.sum << 3) - int32_t(ksum_u << 15) + 128 * 8 * 32768;
+        s_red128[tid] = float(sd) * (q.scale * sk_s);
+    }
+    __syncthreads();
+    const float out = ((tid & 15) == 0) ? (s_red128[tid] + s_red128[tid + 8]) : 0.f;
+    __syncthreads(); // Convergent WAR guard before next key writes s_red128
+    return out;
+}
+#endif
+
 static inline bool ov_musa_qsa_cold_dp4a_enabled() {
     static const bool enabled = []() -> bool {
         const char* v = std::getenv("HERD_MUSA_QSA_COLD_DP4A");
@@ -1339,6 +1422,9 @@ __device__ __forceinline__ void ov_saw_regq_scan(
         int split;
         int stride;
         int main_heads;
+#if defined(__MUSA_BUILD__)
+        alignas(16) float red[128];                // 512 B (0-shfl K-dot scratch; offset by -512 B implicit shfl SMEM)
+#endif
     } s_args;                                      //    84 B -> 2,388 B total (<= 2,400 B cliff)
 
     const int tid = int(threadIdx.x);
@@ -1372,7 +1458,11 @@ __device__ __forceinline__ void ov_saw_regq_scan(
     };
     OvSawQ16 q16{};
     if constexpr (ColdDp4a) {
+#if defined(__MUSA_BUILD__)
+        q16 = ov_saw_quant_q128_u16_pair_smem(qh, scale, s_args.red, tid);
+#else
         q16 = ov_saw_quant_q128_u16_pair(qh, scale);
+#endif
     }
 
     float acc[8][2]{};
@@ -1402,11 +1492,21 @@ __device__ __forceinline__ void ov_saw_regq_scan(
                     sk[i0][sub] = kv;
                 }
                 if constexpr (ColdDp4a) {
+#if defined(__MUSA_BUILD__)
+                    // Wave X3.5 (CF-06): 0-shfl 4-lane ksum reduction via idle s_args.red (eliminates last LOCK & -512 B SMEM).
+                    reinterpret_cast<uint32_t*>(s_args.red)[tid] = ksum_part;
+                    __syncthreads();
+                    if (i0 < scnt && (sub & 3) == 0) {
+                        const uint32_t* kr = reinterpret_cast<const uint32_t*>(s_args.red);
+                        sk_ksum[i0][sub >> 2] = (kr[tid] + kr[tid + 1]) + (kr[tid + 2] + kr[tid + 3]);
+                    }
+#else
                     ksum_part += __shfl_xor_sync(0xffffffffu, ksum_part, 1);
                     ksum_part += __shfl_xor_sync(0xffffffffu, ksum_part, 2);
                     if (i0 < scnt && (sub & 3) == 0) {
                         sk_ksum[i0][sub >> 2] = ksum_part;
                     }
+#endif
                 }
                 if (tid < scnt) {
                     const int64_t kp = Selected ? int64_t(sel_p[base + sub_off + tid]) : int64_t(base + sub_off + tid);
@@ -1436,8 +1536,13 @@ __device__ __forceinline__ void ov_saw_regq_scan(
                             if (l16 == 0) weights[idx][h] = -INFINITY;
                         } else {
                             const uint2 w01 = sk_u64[i * 16 + l16];
+#if defined(__MUSA_BUILD__)
+                            const float d = ov_saw_dot_u4_dp4a_half_smem(
+                                w01.x, w01.y, q16, sk_ksum[i][half_id], sks[i][half_id], s_args.red, tid);
+#else
                             const float d = ov_saw_dot_u4_dp4a_half(
                                 w01.x, w01.y, q16, sk_ksum[i][half_id], sks[i][half_id]);
+#endif
                             if (l16 == 0) weights[idx][h] = d;
                         }
                     }
@@ -1447,16 +1552,25 @@ __device__ __forceinline__ void ov_saw_regq_scan(
                         const int idx = sub_off + i;
                         if (Selected && !valid[idx]) {
                             if (l16 == 0) weights[idx][h] = -INFINITY;
-                        } else {
-                            const uint2 w01 = sk_u64[i * 16 + l16];
-                            const float sk_s = sks[i][half_id];
-                            float d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
-                            asm volatile("" ::: "memory");
-                            d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d) * sk_s;
-#pragma unroll
-                            for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
-                            if (l16 == 0) weights[idx][h] = d;
+                            continue;
                         }
+                        const uint2 w01 = sk_u64[i * 16 + l16];
+                        const float sk_s = sks[i][half_id];
+                        float d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
+                        asm volatile("" ::: "memory");
+                        d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d) * sk_s;
+#if defined(__MUSA_BUILD__)
+                        s_args.red[tid] = d;
+                        __syncthreads();
+                        if (l16 == 0) {
+                            weights[idx][h] = herd::musa_reduce::reduce16_sum_aligned_f4(s_args.red + h * 16);
+                        }
+                        if (i + 1 < scnt) __syncthreads();
+#else
+#pragma unroll
+                        for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
+                        if (l16 == 0) weights[idx][h] = d;
+#endif
                     }
                 }
             }
@@ -1465,6 +1579,23 @@ __device__ __forceinline__ void ov_saw_regq_scan(
 
         // Exact Tile=32 online softmax (0-ULP identical to single-load version).
         {
+#if defined(__MUSA_BUILD__)
+            if (tid < 8) {
+                const int hh = tid;
+                const float prev_top = s_ts[hh].x;
+                const float peak = herd::musa_reduce::reduce32_max_strided<8>(&weights[0][hh], count, prev_top);
+                const float factor = peak == -INFINITY ? 1.f : ov_saw_expf(prev_top - peak);
+#pragma unroll 1
+                for (int k = 0; k < count; ++k) {
+                    const float dot = weights[k][hh];
+                    weights[k][hh] = peak == -INFINITY ? 0.f : ov_saw_expf(dot - peak);
+                }
+                const float z = herd::musa_reduce::reduce32_sum_strided<8>(&weights[0][hh], count);
+                s_ts[hh].y = fmaf(s_ts[hh].y, factor, z);
+                s_ts[hh].x = peak;
+                shrink[hh] = factor;
+            }
+#else
             const int lane = tid & 31, wave = tid >> 5;
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
@@ -1474,8 +1605,8 @@ __device__ __forceinline__ void ov_saw_regq_scan(
                 float peak = fmaxf(prev_top, dot);
 #pragma unroll
                 for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
-                const float factor = peak == -INFINITY ? 1.f : expf(prev_top - peak);
-                float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+                const float factor = peak == -INFINITY ? 1.f : ov_saw_expf(prev_top - peak);
+                float z = peak == -INFINITY ? 0.f : ov_saw_expf(dot - peak);
                 weights[lane][hh] = z;
 #pragma unroll
                 for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
@@ -1485,6 +1616,7 @@ __device__ __forceinline__ void ov_saw_regq_scan(
                     shrink[hh] = factor;
                 }
             }
+#endif
         }
         __syncthreads();
 
@@ -1867,6 +1999,54 @@ __device__ __forceinline__ void ov_saw_wht128_store(
     for (int j = 0; j < 4; ++j) dst[j * 32] = ov_signed(x[j] * denom, ov_sign1, j * 32 + lane);
 }
 
+#if defined(__MUSA_BUILD__)
+// Wave X2 (CF-06): 0-shfl 128T ping-pong SMEM WHT128 epilogue (2x 128-dim groups, 0-ULP).
+// Caller writes ov_signed(raw, ov_sign2, dim & 127) into buf[0][0..255] and executes __syncthreads().
+__device__ __forceinline__ void ov_saw_wht128_store_smem_128t(
+    float (*buf)[256], float denom, float* __restrict__ out, int head, int tid) {
+    const float2 res = herd::musa_reduce::wht128_smem_pingpong_2x128(buf, tid);
+    float* dst = out + size_t(head) * 256u;
+    dst[tid]       = ov_signed(res.x * denom, ov_sign1, tid);
+    dst[128 + tid] = ov_signed(res.y * denom, ov_sign1, tid);
+}
+
+// Convergent 0-shfl WHT128 epilogue for Parts==1 (safe for both 64T and 128T launches;
+// every __syncthreads() stays strictly outside `if (tid < 64)`).
+__device__ __forceinline__ void ov_saw_wht128_store_smem_64t(
+    float (*buf)[256], float denom, float* __restrict__ out, int head, int tid) {
+#pragma unroll
+    for (int s = 0; s < 6; ++s) {
+        const int st = 1 << s;
+        const int src_i = s & 1;
+        const int dst_i = src_i ^ 1;
+        if (tid < 64) {
+            const int l0 = tid;
+            const int l1 = tid + 64;
+            const float a0 = buf[src_i][l0], p0 = buf[src_i][l0 ^ st];
+            buf[dst_i][l0] = (l0 & st) ? (p0 - a0) : (a0 + p0);
+            const float a1 = buf[src_i][l1], p1 = buf[src_i][l1 ^ st];
+            buf[dst_i][l1] = (l1 & st) ? (p1 - a1) : (a1 + p1);
+            const float b0 = buf[src_i][128 + l0], q0 = buf[src_i][128 + (l0 ^ st)];
+            buf[dst_i][128 + l0] = (l0 & st) ? (q0 - b0) : (b0 + q0);
+            const float b1 = buf[src_i][128 + l1], q1 = buf[src_i][128 + (l1 ^ st)];
+            buf[dst_i][128 + l1] = (l1 & st) ? (q1 - b1) : (b1 + q1);
+        }
+        __syncthreads();
+    }
+    if (tid < 64) {
+        const int l0 = tid;
+        const int l1 = tid + 64;
+        float* dst = out + size_t(head) * 256u;
+        const float x0 = buf[0][l0], x1 = buf[0][l1];
+        dst[l0] = ov_signed((x0 + x1) * denom, ov_sign1, l0);
+        dst[l1] = ov_signed((x0 - x1) * denom, ov_sign1, l1);
+        const float y0 = buf[0][128 + l0], y1 = buf[0][128 + l1];
+        dst[128 + l0] = ov_signed((y0 + y1) * denom, ov_sign1, l0);
+        dst[128 + l1] = ov_signed((y0 - y1) * denom, ov_sign1, l1);
+    }
+}
+#endif
+
 __device__ __forceinline__ float ov_saw_dot_f16x8(
     uint4 k, const float4& qa, const float4& qb, float d) {
     d = fmaf(__half2float(__ushort_as_half(k.x & 0xffffu)), qa.x, d);
@@ -1975,7 +2155,10 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
             uint4 sk[HotTile * 2][8];      // MUSA: 1,024 B (SubTile=8)
             float sks[HotTile * 2][2];     // MUSA:    64 B
             uint32_t sk_ksum[HotTile * 2][2]; // MUSA: 64 B (ColdDp4a shared 128-dim ksum)
-            float weights[Tile][8];        // MUSA:   512 B -> 1,664 B total (<= 2,192 B)
+            float weights[Tile][8];        // MUSA:   512 B
+#if defined(__MUSA_BUILD__)
+            alignas(16) float red2[128];   // MUSA:   512 B -> 2,176 B total (<= 2,192 B union, +0 B SMEM!)
+#endif
         } cold;
         struct {
             uint4 sh[HotTile * 32];    // MUSA: 2,048 B
@@ -2015,6 +2198,9 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
         uint16_t kv_heads;
         uint16_t kh;
         uint16_t split;
+#if defined(__MUSA_BUILD__)
+        alignas(16) float red[128]; // 512 B (0-shfl 16-lane K-dot scratch; offset by -512 B implicit shfl SMEM)
+#endif
     } s_args;
 
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -2132,7 +2318,7 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
 #if defined(__MUSA_BUILD__)
                 OvSawQ16 q16{};
                 if constexpr (kUseColdDp4a) {
-                    q16 = ov_saw_quant_q128_u16_pair(qh, scale);
+                    q16 = ov_saw_quant_q128_u16_pair_smem(qh, scale, s_args.red, tid);
                 }
 #endif
 #pragma unroll 1
@@ -2160,10 +2346,12 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                             }
 #if defined(__MUSA_BUILD__)
                             if constexpr (kUseColdDp4a) {
-                                ksum_part += __shfl_xor_sync(0xffffffffu, ksum_part, 1);
-                                ksum_part += __shfl_xor_sync(0xffffffffu, ksum_part, 2);
+                                // Wave X3.5 (CF-06): 0-shfl 4-lane ksum reduction via idle s_args.red (eliminates last LOCK & -512 B SMEM).
+                                reinterpret_cast<uint32_t*>(s_args.red)[tid] = ksum_part;
+                                __syncthreads();
                                 if (i0 < scnt && (sub & 3) == 0) {
-                                    smem_u.cold.sk_ksum[i0][sub >> 2] = ksum_part;
+                                    const uint32_t* kr = reinterpret_cast<const uint32_t*>(s_args.red);
+                                    smem_u.cold.sk_ksum[i0][sub >> 2] = (kr[tid] + kr[tid + 1]) + (kr[tid + 2] + kr[tid + 3]);
                                 }
                             }
 #endif
@@ -2184,13 +2372,55 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
 #pragma unroll 1
                                 for (int i = 0; i < scnt; ++i) {
                                     const uint2 w01 = sk_u64[i * 16 + l16];
-                                    const float d = ov_saw_dot_u4_dp4a_half(
-                                        w01.x, w01.y, q16, smem_u.cold.sk_ksum[i][half_id], smem_u.cold.sks[i][half_id]);
+                                    const float d = ov_saw_dot_u4_dp4a_half_smem(
+                                        w01.x, w01.y, q16, smem_u.cold.sk_ksum[i][half_id], smem_u.cold.sks[i][half_id], s_args.red, tid);
                                     if (l16 == 0) smem_u.cold.weights[sub_off + i][h] = d;
                                 }
                             } else
 #endif
                             {
+#if defined(__MUSA_BUILD__)
+                                // Wave X2-B2: 2-Key K-dot batching using free smem_u.cold.red2 (+0 B SMEM, halves barriers!).
+#pragma unroll 1
+                                for (int i = 0; i < scnt; i += 2) {
+                                    {
+                                        const uint2 w01 = sk_u64[i * 16 + l16];
+                                        const float sk_s = smem_u.cold.sks[i][half_id];
+                                        float d = 0.f;
+                                        if constexpr (QrSmem) {
+                                            const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
+                                            d = ov_saw_dot_s4_f4(w01.x, w01.y, sq_h[0], sq_h[1], sq_h[2], sq_h[3]);
+                                        } else {
+                                            d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
+                                            d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d);
+                                        }
+                                        s_args.red[tid] = d * sk_s;
+                                    }
+                                    if (i + 1 < scnt) {
+                                        const uint2 w01 = sk_u64[(i + 1) * 16 + l16];
+                                        const float sk_s = smem_u.cold.sks[i + 1][half_id];
+                                        float d = 0.f;
+                                        if constexpr (QrSmem) {
+                                            const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
+                                            d = ov_saw_dot_s4_f4(w01.x, w01.y, sq_h[0], sq_h[1], sq_h[2], sq_h[3]);
+                                        } else {
+                                            d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
+                                            d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d);
+                                        }
+                                        smem_u.cold.red2[tid] = d * sk_s;
+                                    }
+                                    __syncthreads();
+                                    if (l16 == 0) {
+                                        smem_u.cold.weights[sub_off + i][h] =
+                                            herd::musa_reduce::reduce16_sum_aligned_f4(s_args.red + h * 16);
+                                        if (i + 1 < scnt) {
+                                            smem_u.cold.weights[sub_off + i + 1][h] =
+                                                herd::musa_reduce::reduce16_sum_aligned_f4(smem_u.cold.red2 + h * 16);
+                                        }
+                                    }
+                                    if (i + 2 < scnt) __syncthreads();
+                                }
+#else
 #pragma unroll 1
                                 for (int i = 0; i < scnt; ++i) {
                                     const uint2 w01 = sk_u64[i * 16 + l16];
@@ -2208,11 +2438,38 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                     for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
                                     if (l16 == 0) smem_u.cold.weights[sub_off + i][h] = d;
                                 }
+#endif
                             }
                         }
                         __syncthreads();
                     }
 
+#if defined(__MUSA_BUILD__)
+                    // Wave X2-B2: 128T parallel softmax expf (eliminates 8T x 16 serial expf bottleneck, 0-ULP).
+                    if (tid < 8) {
+                        const int hh = tid;
+                        const float prev_top = s_ts[hh].x;
+                        const float peak = herd::musa_reduce::reduce16_max_strided<8>(
+                            &smem_u.cold.weights[0][hh], count, prev_top);
+                        const float factor = peak == -INFINITY ? 1.f : ov_saw_expf(prev_top - peak);
+                        s_ts[hh].x = peak;
+                        shrink[hh] = factor;
+                    }
+                    __syncthreads();
+                    if (tid < count * 8) {
+                        const int kk = tid >> 3, hh = tid & 7;
+                        const float peak = s_ts[hh].x;
+                        const float dot = smem_u.cold.weights[kk][hh];
+                        smem_u.cold.weights[kk][hh] = peak == -INFINITY ? 0.f : ov_saw_expf(dot - peak);
+                    }
+                    __syncthreads();
+                    if (tid < 8) {
+                        const int hh = tid;
+                        const float z = herd::musa_reduce::reduce16_sum_strided<8>(
+                            &smem_u.cold.weights[0][hh], count);
+                        s_ts[hh].y = fmaf(s_ts[hh].y, shrink[hh], z);
+                    }
+#else
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         const int hh = 2 * wave + j;
@@ -2221,8 +2478,8 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                         float peak = fmaxf(prev_top, dot);
 #pragma unroll
                         for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
-                        const float factor = peak == -INFINITY ? 1.f : expf(prev_top - peak);
-                        float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+                        const float factor = peak == -INFINITY ? 1.f : ov_saw_expf(prev_top - peak);
+                        float z = peak == -INFINITY ? 0.f : ov_saw_expf(dot - peak);
                         if (lane < count) smem_u.cold.weights[lane][hh] = z;
 #pragma unroll
                         for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
@@ -2232,6 +2489,7 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                             shrink[hh] = factor;
                         }
                     }
+#endif
                     __syncthreads();
 
 #pragma unroll
@@ -2353,9 +2611,19 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                     d = ov_saw_dot_f16x8(k1, q4_scaled(2), q4_scaled(3), d);
                                 }
                             }
+#if defined(__MUSA_BUILD__)
+                            s_args.red[tid] = d;
+                            __syncthreads();
+                            if (l16 == 0) {
+                                smem_u.hot.weights[i][h] =
+                                    herd::musa_reduce::reduce16_sum_aligned_f4(s_args.red + h * 16);
+                            }
+                            if (i + 1 < count) __syncthreads();
+#else
 #pragma unroll
                             for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
                             if (l16 == 0) smem_u.hot.weights[i][h] = d;
+#endif
                         }
                     }
                     __syncthreads();
@@ -2374,6 +2642,30 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                             }
                         }
                     }
+#if defined(__MUSA_BUILD__)
+                    if (tid < 8) {
+                        const int hh = tid;
+                        const float prev_top = s_ts[hh].x;
+                        const float d0 = (0 < count) ? fmaxf(prev_top, smem_u.hot.weights[0][hh]) : prev_top;
+                        const float d1 = (1 < count) ? fmaxf(prev_top, smem_u.hot.weights[1][hh]) : prev_top;
+                        const float d2 = (2 < count) ? fmaxf(prev_top, smem_u.hot.weights[2][hh]) : prev_top;
+                        const float d3 = (3 < count) ? fmaxf(prev_top, smem_u.hot.weights[3][hh]) : prev_top;
+                        const float peak = fmaxf(fmaxf(d0, d1), fmaxf(d2, d3));
+                        const float factor = peak == -INFINITY ? 1.f : ov_saw_expf(prev_top - peak);
+                        const float z0 = (peak == -INFINITY || !(0 < count)) ? 0.f : ov_saw_expf(smem_u.hot.weights[0][hh] - peak);
+                        const float z1 = (peak == -INFINITY || !(1 < count)) ? 0.f : ov_saw_expf(smem_u.hot.weights[1][hh] - peak);
+                        const float z2 = (peak == -INFINITY || !(2 < count)) ? 0.f : ov_saw_expf(smem_u.hot.weights[2][hh] - peak);
+                        const float z3 = (peak == -INFINITY || !(3 < count)) ? 0.f : ov_saw_expf(smem_u.hot.weights[3][hh] - peak);
+                        if (0 < count) smem_u.hot.weights[0][hh] = z0;
+                        if (1 < count) smem_u.hot.weights[1][hh] = z1;
+                        if (2 < count) smem_u.hot.weights[2][hh] = z2;
+                        if (3 < count) smem_u.hot.weights[3][hh] = z3;
+                        const float z = (z0 + z1) + (z2 + z3);
+                        s_ts[hh].y = fmaf(s_ts[hh].y, factor, z);
+                        s_ts[hh].x = peak;
+                        shrink[hh] = factor;
+                    }
+#else
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         const int hh = 2 * wave + j;
@@ -2382,8 +2674,8 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                         float peak = fmaxf(prev_top, dot);
 #pragma unroll
                         for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
-                        const float factor = peak == -INFINITY ? 1.f : expf(prev_top - peak);
-                        float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+                        const float factor = peak == -INFINITY ? 1.f : ov_saw_expf(prev_top - peak);
+                        float z = peak == -INFINITY ? 0.f : ov_saw_expf(dot - peak);
                         if (lane < count) smem_u.hot.weights[lane][hh] = z;
 #pragma unroll
                         for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
@@ -2393,6 +2685,7 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                             shrink[hh] = factor;
                         }
                     }
+#endif
                     __syncthreads();
 
 #pragma unroll
@@ -2418,7 +2711,7 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
 #if defined(__MUSA_BUILD__)
             OvSawQ16 q16{};
             if constexpr (Cold16Fast && kUseColdDp4a) {
-                q16 = ov_saw_quant_q128_u16_pair(qh, scale);
+                q16 = ov_saw_quant_q128_u16_pair_smem(qh, scale, s_args.red, tid);
             }
 #endif
 #pragma unroll 1
@@ -2427,14 +2720,28 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                     static_assert(FuseMode != QsaFuseMode::kFusedMulti,
                                   "Selected Cold16Fast requires non-kFusedMulti FuseMode (reuses s_is_last)");
                     if (base + Tile <= sa.end) {
+#if defined(__MUSA_BUILD__)
+                        // Wave X2 (CF-07): 0-ballot full 16-lane cold-range check (eliminates __all_sync
+                        // Flow255/254 loop while checking every lane 0..Tile-1 with zero endpoints shortcut).
+                        if (tid == 0) {
+                            const auto* sel_p = reinterpret_cast<const int32_t*>(static_cast<size_t>(sa.sel_ids));
+                            int all_ok = 1;
+#pragma unroll
+                            for (int k = 0; k < Tile; ++k) {
+                                const int32_t pi = sel_p[base + k];
+                                const bool lane_ok = (pi >= 0 && int64_t(pi) < sa.sel_cold_end);
+                                if (!lane_ok) { all_ok = 0; break; }
+                            }
+                            s_is_last = all_ok;
+                        }
+#else
                         if (wave == 0) {
                             const auto* sel_p = reinterpret_cast<const int32_t*>(static_cast<size_t>(sa.sel_ids));
-                            const int32_t p0 = sel_p[base];
                             const int32_t pi = (lane < Tile) ? sel_p[base + lane] : 0;
+                            // Wave CDM-15B: Any 16 valid cold keys (including non-contiguous 4-key QSA blocks)
+                            // take Tile=16 smem_u.cold directly with 128B row-coalesced loads -> ~97-98% hit rate!
                             const bool lane_ok = (lane >= Tile) ||
-                                (p0 >= 0 &&
-                                 int64_t(pi) == int64_t(p0) + int64_t(lane) &&
-                                 (int64_t(p0) + int64_t(Tile - 1)) < sa.sel_cold_end);
+                                (pi >= 0 && int64_t(pi) < sa.sel_cold_end);
 #if defined(__MUSACC__) || defined(__HIPCC__) || defined(__CUDACC__)
                             const int all_ok = (__all_sync(0xffffffffu, lane_ok) != 0) ? 1 : 0;
 #else
@@ -2444,20 +2751,21 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
 #endif
                             if (lane == 0) s_is_last = all_ok;
                         }
+#endif
                         __syncthreads();
                         if (s_is_last != 0) {
-                            const int64_t cold_p0 = int64_t(
-                                reinterpret_cast<const int32_t*>(static_cast<size_t>(sa.sel_ids))[base]);
 #pragma unroll 1
                             for (int sub_off = 0; sub_off < Tile; sub_off += SubTile) {
                                 {
                                     const int sub = tid & 7, i0 = tid >> 3;
                                     const int kvh = sa.kv_heads, kh_l = sa.kh;
+                                    const auto* sel_p = reinterpret_cast<const int32_t*>(static_cast<size_t>(sa.sel_ids));
 #if defined(__MUSA_BUILD__)
                                     uint32_t ksum_part = 0u;
 #endif
                                     if (i0 < SubTile) {
-                                        const size_t row0 = size_t(cold_p0 + sub_off + i0) * kvh + kh_l;
+                                        const int64_t kp = int64_t(sel_p[base + sub_off + i0]);
+                                        const size_t row0 = size_t(kp) * kvh + kh_l;
                                         const auto* key = reinterpret_cast<const uint4*>(static_cast<size_t>(sa.kc));
                                         uint4 kv = key[row0 * 8 + sub];
 #if defined(__MUSA_BUILD__)
@@ -2469,16 +2777,19 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                     }
 #if defined(__MUSA_BUILD__)
                                     if constexpr (kUseColdDp4a) {
-                                        ksum_part += __shfl_xor_sync(0xffffffffu, ksum_part, 1);
-                                        ksum_part += __shfl_xor_sync(0xffffffffu, ksum_part, 2);
+                                        // Wave X3.5 (CF-06): 0-shfl 4-lane ksum reduction via idle s_args.red (eliminates last LOCK & -512 B SMEM).
+                                        reinterpret_cast<uint32_t*>(s_args.red)[tid] = ksum_part;
+                                        __syncthreads();
                                         if (i0 < SubTile && (sub & 3) == 0) {
-                                            smem_u.cold.sk_ksum[i0][sub >> 2] = ksum_part;
+                                            const uint32_t* kr = reinterpret_cast<const uint32_t*>(s_args.red);
+                                            smem_u.cold.sk_ksum[i0][sub >> 2] = (kr[tid] + kr[tid + 1]) + (kr[tid + 2] + kr[tid + 3]);
                                         }
                                     }
 #endif
                                     if (tid < SubTile) {
+                                        const int64_t kp = int64_t(sel_p[base + sub_off + tid]);
                                         const auto* ksp = reinterpret_cast<const uint16_t*>(static_cast<size_t>(sa.ks)) +
-                                                          (size_t(cold_p0 + sub_off + tid) * kvh + kh_l) * 2;
+                                                          (size_t(kp) * kvh + kh_l) * 2;
                                         smem_u.cold.sks[tid][0] = __half2float(__ushort_as_half(ksp[0]));
                                         smem_u.cold.sks[tid][1] = __half2float(__ushort_as_half(ksp[1]));
                                     }
@@ -2493,13 +2804,53 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
 #pragma unroll 1
                                         for (int i = 0; i < SubTile; ++i) {
                                             const uint2 w01 = sk_u64[i * 16 + l16];
-                                            const float d = ov_saw_dot_u4_dp4a_half(
-                                                w01.x, w01.y, q16, smem_u.cold.sk_ksum[i][half_id], smem_u.cold.sks[i][half_id]);
+                                            const float d = ov_saw_dot_u4_dp4a_half_smem(
+                                                w01.x, w01.y, q16, smem_u.cold.sk_ksum[i][half_id], smem_u.cold.sks[i][half_id], s_args.red, tid);
                                             if (l16 == 0) smem_u.cold.weights[sub_off + i][h] = d;
                                         }
                                     } else
 #endif
                                     {
+#if defined(__MUSA_BUILD__)
+                                        // Wave X2-B2: 2-Key K-dot batching using free smem_u.cold.red2 (+0 B SMEM, halves barriers!).
+#pragma unroll 1
+                                        for (int i = 0; i < SubTile; i += 2) {
+                                            {
+                                                const uint2 w01 = sk_u64[i * 16 + l16];
+                                                const float sk_s = smem_u.cold.sks[i][half_id];
+                                                float d = 0.f;
+                                                if constexpr (QrSmem) {
+                                                    const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
+                                                    d = ov_saw_dot_s4_f4(w01.x, w01.y, sq_h[0], sq_h[1], sq_h[2], sq_h[3]);
+                                                } else {
+                                                    d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
+                                                    d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d);
+                                                }
+                                                s_args.red[tid] = d * sk_s;
+                                            }
+                                            {
+                                                const uint2 w01 = sk_u64[(i + 1) * 16 + l16];
+                                                const float sk_s = smem_u.cold.sks[i + 1][half_id];
+                                                float d = 0.f;
+                                                if constexpr (QrSmem) {
+                                                    const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
+                                                    d = ov_saw_dot_s4_f4(w01.x, w01.y, sq_h[0], sq_h[1], sq_h[2], sq_h[3]);
+                                                } else {
+                                                    d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
+                                                    d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d);
+                                                }
+                                                smem_u.cold.red2[tid] = d * sk_s;
+                                            }
+                                            __syncthreads();
+                                            if (l16 == 0) {
+                                                smem_u.cold.weights[sub_off + i][h] =
+                                                    herd::musa_reduce::reduce16_sum_aligned_f4(s_args.red + h * 16);
+                                                smem_u.cold.weights[sub_off + i + 1][h] =
+                                                    herd::musa_reduce::reduce16_sum_aligned_f4(smem_u.cold.red2 + h * 16);
+                                            }
+                                            if (i + 2 < SubTile) __syncthreads();
+                                        }
+#else
 #pragma unroll 1
                                         for (int i = 0; i < SubTile; ++i) {
                                             const uint2 w01 = sk_u64[i * 16 + l16];
@@ -2517,11 +2868,38 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                             for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
                                             if (l16 == 0) smem_u.cold.weights[sub_off + i][h] = d;
                                         }
+#endif
                                     }
                                 }
                                 __syncthreads();
                             }
 
+#if defined(__MUSA_BUILD__)
+                            // Wave X2-B2: 128T parallel softmax expf (Tile==16 -> 128 threads x 1 expf each, 0-ULP).
+                            if (tid < 8) {
+                                const int hh = tid;
+                                const float prev_top = s_ts[hh].x;
+                                const float peak = herd::musa_reduce::reduce16_max_strided<8>(
+                                    &smem_u.cold.weights[0][hh], Tile, prev_top);
+                                const float factor = peak == -INFINITY ? 1.f : ov_saw_expf(prev_top - peak);
+                                s_ts[hh].x = peak;
+                                shrink[hh] = factor;
+                            }
+                            __syncthreads();
+                            {
+                                const int kk = tid >> 3, hh = tid & 7;
+                                const float peak = s_ts[hh].x;
+                                const float dot = smem_u.cold.weights[kk][hh];
+                                smem_u.cold.weights[kk][hh] = peak == -INFINITY ? 0.f : ov_saw_expf(dot - peak);
+                            }
+                            __syncthreads();
+                            if (tid < 8) {
+                                const int hh = tid;
+                                const float z = herd::musa_reduce::reduce16_sum_strided<8>(
+                                    &smem_u.cold.weights[0][hh], Tile);
+                                s_ts[hh].y = fmaf(s_ts[hh].y, shrink[hh], z);
+                            }
+#else
 #pragma unroll
                             for (int j = 0; j < 2; ++j) {
                                 const int hh = 2 * wave + j;
@@ -2530,8 +2908,8 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                 float peak = fmaxf(prev_top, dot);
 #pragma unroll
                                 for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
-                                const float factor = peak == -INFINITY ? 1.f : expf(prev_top - peak);
-                                float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+                                const float factor = peak == -INFINITY ? 1.f : ov_saw_expf(prev_top - peak);
+                                float z = peak == -INFINITY ? 0.f : ov_saw_expf(dot - peak);
                                 if (lane < Tile) smem_u.cold.weights[lane][hh] = z;
 #pragma unroll
                                 for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
@@ -2541,6 +2919,7 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                     shrink[hh] = factor;
                                 }
                             }
+#endif
                             __syncthreads();
 
 #pragma unroll
@@ -2555,14 +2934,17 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                 {
                                     const int sub = tid & 7, i0 = tid >> 3;
                                     const int kvh = sa.kv_heads, kh_l = sa.kh;
+                                    const auto* sel_p = reinterpret_cast<const int32_t*>(static_cast<size_t>(sa.sel_ids));
                                     if (i0 < SubTile) {
-                                        const size_t row0 = size_t(cold_p0 + sub_off + i0) * kvh + kh_l;
+                                        const int64_t vp = int64_t(sel_p[base + sub_off + i0]);
+                                        const size_t row0 = size_t(vp) * kvh + kh_l;
                                         const auto* value = reinterpret_cast<const uint4*>(static_cast<size_t>(sa.vc));
                                         smem_u.cold.sk[i0][sub] = value[row0 * 8 + sub];
                                     }
                                     if (tid < SubTile) {
+                                        const int64_t vp = int64_t(sel_p[base + sub_off + tid]);
                                         const auto* vsp = reinterpret_cast<const uint16_t*>(static_cast<size_t>(sa.vs)) +
-                                                          (size_t(cold_p0 + sub_off + tid) * kvh + kh_l) * 2;
+                                                          (size_t(vp) * kvh + kh_l) * 2;
                                         smem_u.cold.sks[tid][0] = __half2float(__ushort_as_half(vsp[0]));
                                         smem_u.cold.sks[tid][1] = __half2float(__ushort_as_half(vsp[1]));
                                     }
@@ -2647,9 +3029,19 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                 d = ov_saw_dot_f16x8(k1, q4_scaled(2), q4_scaled(3), d);
                             }
                         }
+#if defined(__MUSA_BUILD__)
+                        s_args.red[tid] = d;
+                        __syncthreads();
+                        if (l16 == 0) {
+                            smem_u.hot.weights[i][h] =
+                                herd::musa_reduce::reduce16_sum_aligned_f4(s_args.red + h * 16);
+                        }
+                        if (i + 1 < count) __syncthreads();
+#else
 #pragma unroll
                         for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
                         if (l16 == 0) smem_u.hot.weights[i][h] = d;
+#endif
                     }
                 }
                 __syncthreads();
@@ -2674,6 +3066,30 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                         }
                     }
                 }
+#if defined(__MUSA_BUILD__)
+                if (tid < 8) {
+                    const int hh = tid;
+                    const float prev_top = s_ts[hh].x;
+                    const float d0 = (0 < count) ? fmaxf(prev_top, smem_u.hot.weights[0][hh]) : prev_top;
+                    const float d1 = (1 < count) ? fmaxf(prev_top, smem_u.hot.weights[1][hh]) : prev_top;
+                    const float d2 = (2 < count) ? fmaxf(prev_top, smem_u.hot.weights[2][hh]) : prev_top;
+                    const float d3 = (3 < count) ? fmaxf(prev_top, smem_u.hot.weights[3][hh]) : prev_top;
+                    const float peak = fmaxf(fmaxf(d0, d1), fmaxf(d2, d3));
+                    const float factor = peak == -INFINITY ? 1.f : ov_saw_expf(prev_top - peak);
+                    const float z0 = (peak == -INFINITY || !(0 < count)) ? 0.f : ov_saw_expf(smem_u.hot.weights[0][hh] - peak);
+                    const float z1 = (peak == -INFINITY || !(1 < count)) ? 0.f : ov_saw_expf(smem_u.hot.weights[1][hh] - peak);
+                    const float z2 = (peak == -INFINITY || !(2 < count)) ? 0.f : ov_saw_expf(smem_u.hot.weights[2][hh] - peak);
+                    const float z3 = (peak == -INFINITY || !(3 < count)) ? 0.f : ov_saw_expf(smem_u.hot.weights[3][hh] - peak);
+                    if (0 < count) smem_u.hot.weights[0][hh] = z0;
+                    if (1 < count) smem_u.hot.weights[1][hh] = z1;
+                    if (2 < count) smem_u.hot.weights[2][hh] = z2;
+                    if (3 < count) smem_u.hot.weights[3][hh] = z3;
+                    const float z = (z0 + z1) + (z2 + z3);
+                    s_ts[hh].y = fmaf(s_ts[hh].y, factor, z);
+                    s_ts[hh].x = peak;
+                    shrink[hh] = factor;
+                }
+#else
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     const int hh = 2 * wave + j;
@@ -2682,8 +3098,8 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                     float peak = fmaxf(prev_top, dot);
 #pragma unroll
                     for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
-                    const float factor = peak == -INFINITY ? 1.f : expf(prev_top - peak);
-                    float z = peak == -INFINITY ? 0.f : expf(dot - peak);
+                    const float factor = peak == -INFINITY ? 1.f : ov_saw_expf(prev_top - peak);
+                    float z = peak == -INFINITY ? 0.f : ov_saw_expf(dot - peak);
                     if (lane < count) smem_u.hot.weights[lane][hh] = z;
 #pragma unroll
                     for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
@@ -2693,6 +3109,7 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                         shrink[hh] = factor;
                     }
                 }
+#endif
                 __syncthreads();
 
 #pragma unroll
@@ -2727,10 +3144,24 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
             }
             __syncthreads();
             float (*smem_v)[256] = reinterpret_cast<float (*)[256]>(smem_u.sk);
-            const int hid = tid >> 6;
-            const int group = (tid >> 5) & 1;
             float* out_e = reinterpret_cast<float*>(static_cast<size_t>(sa.out));
             const int kh_e = sa.kh;
+#if defined(__MUSA_BUILD__)
+            // Wave X2 (CF-06): 0-shfl ping-pong SMEM WHT128 (reuses smem_v[2][256], 0 extra SMEM, 0-ULP).
+#pragma unroll 1
+            for (int hh = 0; hh < 8; ++hh) {
+                const int d0 = tid * 2;
+                smem_v[0][d0]     = ov_signed(acc[hh][0], ov_sign2, d0 & 127);
+                smem_v[0][d0 + 1] = ov_signed(acc[hh][1], ov_sign2, (d0 + 1) & 127);
+                __syncthreads();
+                const float total = shrink[hh];
+                const float denom = total > 0.f ? kUnit / total : 0.f;
+                ov_saw_wht128_store_smem_128t(smem_v, denom, out_e, kh_e * 8 + hh, tid);
+                if (hh < 7) __syncthreads();
+            }
+#else
+            const int hid = tid >> 6;
+            const int group = (tid >> 5) & 1;
 #pragma unroll
             for (int hb = 0; hb < 8; hb += 2) {
                 reinterpret_cast<float2*>(smem_v[0])[tid] = make_float2(acc[hb][0], acc[hb][1]);
@@ -2746,6 +3177,7 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                 ov_saw_wht128_store(x, denom, out_e, kh_e * 8 + hb + hid, group, lane);
                 if (hb < 6) __syncthreads();
             }
+#endif
             return;
         }
 
@@ -2799,8 +3231,48 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
 #endif
         __syncthreads();
 
-        // Last-arriver CTA merges all 8 query heads in 4 passes x 2 heads (64T/head),
-        // reusing smem_u.fuse (lifetime disjoint from smem_u.sk) and plain const float* loads.
+        // Last-arriver CTA merges all 8 query heads, reusing smem_u without growing SMEM.
+#if defined(__MUSA_BUILD__)
+        // Wave X2 (CF-06): 0-shfl split reduction + ping-pong SMEM WHT128 (0 extra SMEM, 0-ULP).
+        float (*smem_v)[256] = reinterpret_cast<float (*)[256]>(smem_u.sk);
+#pragma unroll 1
+        for (int hh = 0; hh < 8; ++hh) {
+            const int head = kh * 8 + hh;
+            const float* vrec = rec + size_t(head) * size_t(stride);
+            if (tid == 0) {
+                float m = -INFINITY;
+                for (int s = 0; s < splits; ++s) {
+                    const float sum_s = vrec[size_t(s) * size_t(kRecord) + 1u];
+                    if (sum_s > 0.f) m = fmaxf(m, vrec[size_t(s) * size_t(kRecord)]);
+                }
+                float total = 0.f;
+                for (int s = 0; s < splits; ++s) {
+                    const float top_s = vrec[size_t(s) * size_t(kRecord)];
+                    const float sum_s = vrec[size_t(s) * size_t(kRecord) + 1u];
+                    const float f = sum_s > 0.f ? ov_saw_expf(top_s - m) : 0.f;
+                    smem_u.fuse.fac[0][s] = f;
+                    total += f * sum_s;
+                }
+                shrink[0] = total > 0.f ? kUnit / total : 0.f;
+            }
+            __syncthreads();
+
+            float v0 = 0.f, v1 = 0.f;
+            for (int s = 0; s < splits; ++s) {
+                const float f = smem_u.fuse.fac[0][s];
+                if (f == 0.f) continue;
+                const float* src = vrec + size_t(s) * size_t(kRecord) + 2u;
+                v0 = fmaf(f, src[tid], v0);
+                v1 = fmaf(f, src[128 + tid], v1);
+            }
+            __syncthreads();
+            smem_v[0][tid]       = ov_signed(v0, ov_sign2, tid);
+            smem_v[0][128 + tid] = ov_signed(v1, ov_sign2, tid);
+            __syncthreads();
+            ov_saw_wht128_store_smem_128t(smem_v, shrink[0], out, head, tid);
+            if (hh < 7) __syncthreads();
+        }
+#else
         const int hid = tid >> 6;
         const int group = (tid >> 5) & 1;
         for (int hb = 0; hb < 8; hb += 2) {
@@ -2815,7 +3287,7 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                 float m = sum_s > 0.f ? top_s : -INFINITY;
 #pragma unroll
                 for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 32));
-                const float f = (lane < splits && sum_s > 0.f) ? expf(top_s - m) : 0.f;
+                const float f = (lane < splits && sum_s > 0.f) ? ov_saw_expf(top_s - m) : 0.f;
                 if (lane < splits) smem_u.fuse.fac[hid][lane] = f;
                 float total = f * sum_s;
 #pragma unroll
@@ -2836,6 +3308,7 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
             ov_saw_wht128_store(x, smem_u.fuse.denom[hid], out, head, group, lane);
             if (hb < 6) __syncthreads();
         }
+#endif
     }
 }
 
@@ -4072,11 +4545,14 @@ __global__ void __launch_bounds__(128, 8) ov_saw_selected_hot(
     int64_t total_pos, int total_rows, const long long* __restrict__ at,
     float* __restrict__ rec, int heads, int kv_heads, int first_tok,
     int splits, int stride, float scale) {
+    (void)total_rows;
     const int row = blockIdx.z, token = first_tok + row;
     const int32_t cnt = counts[token];
     const int visible = cnt < 0 ? 0 : (cnt > capacity ? capacity : cnt);
     const int32_t* tok_ids = ids + size_t(token) * capacity;
-    const int64_t sel_cold_end = ((at ? int64_t(*at) : total_pos) + int64_t(total_rows)) & ~int64_t(63);
+    // Wave CDM-15B: Use per-token visible length (token + 1) matching dense hot_tail cold_end,
+    // ensuring 0-ULP window-length invariance (wlen=1/2/3/4) across 64-token archival boundaries!
+    const int64_t sel_cold_end = ((at ? int64_t(*at) : total_pos) + int64_t(token + 1)) & ~int64_t(63);
     if constexpr (!Cold16Fast && !ColdDp4a) {
         ov_saw_regq_hottail_scan<true>(
             query + size_t(token) * heads * 256, kc, ks, vc, vs, hot_k, hot_v,
@@ -4125,6 +4601,7 @@ __global__ void __launch_bounds__(128, 8) ov_saw_skinny(
 #endif
 }
 
+template<bool ColdDp4a = false>
 __global__ void __launch_bounds__(128, 8) ov_saw_selected(
     const float* __restrict__ query, const uint8_t* __restrict__ kc,
     const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
@@ -4136,7 +4613,7 @@ __global__ void __launch_bounds__(128, 8) ov_saw_selected(
     const int visible = cnt < 0 ? 0 : (cnt > capacity ? capacity : cnt);
     const int32_t* tok_ids = ids + size_t(token) * capacity;
 #if defined(__MUSA_BUILD__)
-    ov_saw_regq_scan<true>(
+    ov_saw_regq_scan<true, ColdDp4a>(
         query + size_t(token) * heads * 256, kc, ks, vc, vs,
         rec + size_t(row) * heads * stride, kv_heads,
         0, visible, visible, scale, splits, stride, blockIdx.x, blockIdx.y,
@@ -4537,18 +5014,123 @@ __device__ void ov_merge_core(const float* records, float* out, int splits, bool
 // the stripe-local FMAs and the final sum are still in the original order.
 template<int Parts, int Workers = Parts>
 __device__ __forceinline__ void ov_saw_skinny_merge_row(
-    const float* rec, float* out, int stride, int splits, int head) {
+    const float* rec, float* out, int stride, int splits, int head,
+    const float* qg_gate = nullptr, void* ph128_out = nullptr,
+    int heads = 0, int ph128_total_rows = 0, int ph128_row_idx = 0) {
     constexpr int Local = Parts / Workers;
     // Wave M8-B1: factors[] is strictly dead once the split-accumulation loop finishes;
     // aliasing factors[] and partial[] in a shared union + convergent WAR barrier keeps
     // Parts=4, Workers=2 static SMEM at 2,056 B (mp_21 ELF ~2,592 B <= 3,072 B cliff, 0-ULP!).
     __shared__ union {
+#if 0 // Wave X3.5 (CF-06b): 32-CTA merge is contention-free; warp-shuffle WHT128 beats 7-barrier SMEM by -31.7 us/GPU & -512 B SMEM
+        struct {
+            float factors[kSkinnySplits];
+            float red[32];
+            float mx;
+        } init;
+        float wht[2][256];
+#endif
         float factors[kSkinnySplits];
         float partial[(Workers - 1) * Local * 256 + 1];
     } smem_m;
     __shared__ float denom;
     const int tid = threadIdx.x, lane = tid & 31, group = (tid >> 5) & 1, part = tid >> 6;
     const float* base = rec + size_t(head) * stride;
+#if 0 // Wave X3.5 (CF-06b): 32-CTA merge is contention-free (1 CTA/Cluster); warp-shuffle WHT128 + native SFU ov_saw_expf wins by -31.7 us/GPU & -512 B SMEM.
+    if (tid < 32) {
+        float m_loc = -INFINITY;
+        for (int s = lane; s < splits; s += 32) m_loc = fmaxf(m_loc, base[s * kRecord]);
+        smem_m.init.red[lane] = m_loc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        smem_m.init.mx = herd::musa_reduce::reduce32_max_tree(smem_m.init.red);
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const float m = smem_m.init.mx;
+        float total_loc = 0.f;
+        for (int s = lane; s < splits; s += 32) {
+            const float* r = base + s * kRecord;
+            const float f = r[1] > 0.f ? ov_saw_expf(r[0] - m) : 0.f;
+            smem_m.init.factors[s] = f;
+            total_loc = fmaf(f, r[1], total_loc);
+        }
+        smem_m.init.red[lane] = total_loc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float total = herd::musa_reduce::reduce32_sum_tree(smem_m.init.red);
+        denom = total > 0.f ? kUnit / total : 0.f;
+    }
+    __syncthreads();
+    const bool active_worker = (Parts == 1) ? (tid < 64) : true;
+    float sums[Local][4]{};
+    if (active_worker) {
+        if constexpr (Local == 1) {
+#pragma unroll 4
+            for (int s = part; s < splits; s += Parts) {
+                const float f = smem_m.init.factors[s];
+                if (f == 0.f) continue;
+                const float* src = base + s * kRecord + 2 + group * 128 + lane;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sums[0][j] = fmaf(f, src[j * 32], sums[0][j]);
+            }
+        } else {
+#pragma unroll 2
+            for (int s = part * Local; s < splits; s += Parts) {
+#pragma unroll
+                for (int k = 0; k < Local; ++k) if (s + k < splits) {
+                    const float f = smem_m.init.factors[s + k];
+                    if (f == 0.f) continue;
+                    const float* src = base + (s + k) * kRecord + 2 + group * 128 + lane;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) sums[k][j] = fmaf(f, src[j * 32], sums[k][j]);
+                }
+            }
+        }
+    }
+    auto& acc = sums[0];
+    if constexpr (Parts > 1) {
+        if constexpr (Workers > 1) __syncthreads();
+        if (part) {
+#pragma unroll
+            for (int k = 0; k < Local; ++k)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    smem_m.partial[((part - 1) * Local + k) * 256 + group * 128 + j * 32 + lane] = sums[k][j];
+        }
+        if constexpr (Workers > 1) __syncthreads();
+        if (part == 0) {
+#pragma unroll
+            for (int k = 1; k < Local; ++k)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[j] += sums[k][j];
+#pragma unroll
+            for (int k = 0; k < Parts - Local; ++k)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    acc[j] += smem_m.partial[k * 256 + group * 128 + j * 32 + lane];
+        }
+        // Convergent WAR guard: part==0 finishes reading smem_m.partial before writing smem_m.wht[0].
+        __syncthreads();
+    } else {
+        // Convergent WAR guard: finishes reading smem_m.init.factors before writing smem_m.wht[0].
+        __syncthreads();
+    }
+    if ((Parts == 1 && tid < 64) || (Parts > 1 && part == 0)) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            smem_m.wht[0][group * 128 + j * 32 + lane] = ov_signed(acc[j], ov_sign2, j * 32 + lane);
+        }
+    }
+    __syncthreads();
+    if constexpr (Workers == 2) {
+        ov_saw_wht128_store_smem_128t(smem_m.wht, denom, out, head, tid);
+    } else {
+        ov_saw_wht128_store_smem_64t(smem_m.wht, denom, out, head, tid);
+    }
+#else
     if (tid < 32) {
         float m = -INFINITY;
         for (int s = lane; s < splits; s += 32) m = fmaxf(m, base[s * kRecord]);
@@ -4556,7 +5138,7 @@ __device__ __forceinline__ void ov_saw_skinny_merge_row(
         float total = 0.f;
         for (int s = lane; s < splits; s += 32) {
             const float* r = base + s * kRecord;
-            const float f = r[1] > 0.f ? expf(r[0] - m) : 0.f;
+            const float f = r[1] > 0.f ? ov_saw_expf(r[0] - m) : 0.f;
             smem_m.factors[s] = f;
             total = fmaf(f, r[1], total);
         }
@@ -4614,36 +5196,116 @@ __device__ __forceinline__ void ov_saw_skinny_merge_row(
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[j] = ov_signed(acc[j], ov_sign2, j * 32 + lane);
     ov_wht128_wave(acc, lane);
-    float* dst = out + size_t(head) * 256 + group * 128 + lane;
+    if (ph128_out != nullptr && qg_gate != nullptr) {
+        // Wave X4-A: Fuse QSA sigmoid(qg_gate) + 2x128 independent per-head compact U8 quantization
+        // directly into e->q8_ and skip FP32 `att_`/`out` write (+0 B SMEM, 0 divergent barriers).
+        const int grp = group; // 0 -> dims [0..127], 1 -> dims [128..255]
+        const float* g_ptr = qg_gate + size_t(head) * 512u + 256u + size_t(grp * 128 + lane);
+        float v0 = ov_signed(acc[0] * denom, ov_sign1, 0 * 32 + lane);
+        float v1 = ov_signed(acc[1] * denom, ov_sign1, 1 * 32 + lane);
+        float v2 = ov_signed(acc[2] * denom, ov_sign1, 2 * 32 + lane);
+        float v3 = ov_signed(acc[3] * denom, ov_sign1, 3 * 32 + lane);
+#if defined(__MUSA_ARCH__)
+        v0 *= herd::musa_math::sigmoidf_fast(g_ptr[0 * 32]);
+        v1 *= herd::musa_math::sigmoidf_fast(g_ptr[1 * 32]);
+        v2 *= herd::musa_math::sigmoidf_fast(g_ptr[2 * 32]);
+        v3 *= herd::musa_math::sigmoidf_fast(g_ptr[3 * 32]);
+#else
+        auto sig_f = [](float x) -> float { return 1.0f / (1.0f + expf(-x)); };
+        v0 *= sig_f(g_ptr[0 * 32]);
+        v1 *= sig_f(g_ptr[1 * 32]);
+        v2 *= sig_f(g_ptr[2 * 32]);
+        v3 *= sig_f(g_ptr[3 * 32]);
+#endif
+        float am = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        am = fmaxf(am, __shfl_xor(am, 16, 32));
+        am = fmaxf(am, __shfl_xor(am, 8, 32));
+        am = fmaxf(am, __shfl_xor(am, 4, 32));
+        am = fmaxf(am, __shfl_xor(am, 2, 32));
+        am = fmaxf(am, __shfl_xor(am, 1, 32));
+        const float inv = (am > 0.f) ? (127.f / am) : 0.f;
+        const float hsc = (am > 0.f) ? (am * (1.f / 127.f)) : 0.f;
+        auto q_u8 = [&](float x) -> uint32_t {
+            if (!(am > 0.f)) return 128u;
+#if defined(__MUSA_ARCH__)
+            int q = __float2int_rn(x * inv);
+#else
+            int q = int(rintf(x * inv));
+#endif
+            q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
+            return uint32_t(q + 128);
+        };
+        const uint32_t b0 = q_u8(v0), b1 = q_u8(v1), b2 = q_u8(v2), b3 = q_u8(v3);
+        const size_t n_in_ph = size_t(heads) * 256u;
+        auto* base_u8 = static_cast<uint8_t*>(ph128_out);
+        uint8_t* dst_u8 = base_u8 + size_t(ph128_row_idx) * n_in_ph + size_t(head) * 256u + size_t(grp * 128 + lane);
+        dst_u8[0 * 32] = static_cast<uint8_t>(b0);
+        dst_u8[1 * 32] = static_cast<uint8_t>(b1);
+        dst_u8[2 * 32] = static_cast<uint8_t>(b2);
+        dst_u8[3 * 32] = static_cast<uint8_t>(b3);
+        uint32_t lsum = b0 + b1 + b2 + b3;
+        lsum += __shfl_xor(lsum, 16, 32);
+        lsum += __shfl_xor(lsum, 8, 32);
+        lsum += __shfl_xor(lsum, 4, 32);
+        lsum += __shfl_xor(lsum, 2, 32);
+        lsum += __shfl_xor(lsum, 1, 32);
+        if (lane == 0) {
+            const size_t n_heads_ph = size_t(heads) * 2u;
+            auto* h_scale = reinterpret_cast<float*>(base_u8 + size_t(ph128_total_rows) * n_in_ph);
+            auto* h_bias = reinterpret_cast<int32_t*>(
+                base_u8 + size_t(ph128_total_rows) * (n_in_ph + n_heads_ph * sizeof(float)));
+            const size_t head_base = size_t(ph128_row_idx) * n_heads_ph + size_t(head * 2);
+            h_scale[head_base + grp] = hsc;
+            h_bias[head_base + grp] = int32_t(131072u - (lsum << 3));
+        }
+        return;
+    } else {
+        float* dst = out + size_t(head) * 256 + group * 128 + lane;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) dst[j * 32] = ov_signed(acc[j] * denom, ov_sign1, j * 32 + lane);
+        for (int j = 0; j < 4; ++j) dst[j * 32] = ov_signed(acc[j] * denom, ov_sign1, j * 32 + lane);
+    }
+#endif
 }
 
 template<int Parts, int Workers = Parts>
-__global__ void ov_saw_skinny_merge(const float* rec, float* out, int stride, int splits) {
-    ov_saw_skinny_merge_row<Parts, Workers>(rec, out, stride, splits, blockIdx.x);
+__global__ void ov_saw_skinny_merge(const float* rec, float* out, int stride, int splits,
+                                    const float* qg_gate = nullptr, void* ph128_out = nullptr,
+                                    int heads = 0, int ph128_total_rows = 0, int ph128_row_idx = 0) {
+    ov_saw_skinny_merge_row<Parts, Workers>(
+        rec, out, stride, splits, blockIdx.x,
+        qg_gate, ph128_out, heads, ph128_total_rows, ph128_row_idx);
 }
 
 #if defined(__MUSA_BUILD__)
 template<int Parts, int Workers = Parts>
 __global__ void ov_saw_skinny_merge_window(const float* rec, float* out, int heads, int first,
-                                           int stride, int splits) {
+                                           int stride, int splits,
+                                           const float* qg_gate = nullptr, void* ph128_out = nullptr,
+                                           int ph128_total_rows = 0) {
     const int t = int(blockIdx.y);
+    const int row_idx = first + t;
     ov_saw_skinny_merge_row<Parts, Workers>(
         rec + size_t(t) * size_t(heads) * size_t(stride),
-        out + size_t(first + t) * size_t(heads) * 256u,
-        stride, splits, blockIdx.x);
+        out + size_t(row_idx) * size_t(heads) * 256u,
+        stride, splits, blockIdx.x,
+        qg_gate ? (qg_gate + size_t(row_idx) * size_t(heads) * 512u) : nullptr,
+        ph128_out, heads, ph128_total_rows, row_idx);
 }
 #endif
 
 template<int Parts, int Workers = Parts>
 __global__ void ov_saw_selected_merge(const float* rec, float* out, int heads, int stride,
-                                      int first_tok, int splits) {
+                                      int first_tok, int splits,
+                                      const float* qg_gate = nullptr, void* ph128_out = nullptr,
+                                      int ph128_total_rows = 0) {
     const int row = blockIdx.y;
+    const int row_idx = first_tok + row;
     ov_saw_skinny_merge_row<Parts, Workers>(
         rec + size_t(row) * heads * stride,
-        out + size_t(first_tok + row) * heads * 256,
-        stride, splits, blockIdx.x);
+        out + size_t(row_idx) * heads * 256,
+        stride, splits, blockIdx.x,
+        qg_gate ? (qg_gate + size_t(row_idx) * size_t(heads) * 512u) : nullptr,
+        ph128_out, heads, ph128_total_rows, row_idx);
 }
 
 __host__ __device__ int saw_splits(int room, int capacity) {
@@ -5437,7 +6099,9 @@ static void ov_launch_saw4_hot_tail_musa(
     float* output, int heads, int kv_heads,
     int64_t pos, int tokens, bool whole, float scale, void* stream,
     float* score, int score_stride,
-    const long long* at, int max_keys, bool exact_saw);
+    const long long* at, int max_keys, bool exact_saw,
+    const float* qg_gate = nullptr, void* ph128_out = nullptr,
+    bool* out_ph128_done = nullptr);
 #endif
 
 void attend_split_k_decode(const float* query, const int8_t* k_codes,
@@ -5504,9 +6168,18 @@ void attend_selected_turbo3(const float* query, const int8_t* k_codes, const uin
         const int chunk = int(std::min<size_t>(tokens, score_floats / heads / stride));
         for (int first = 0; first < tokens; first += chunk) {
             const int n = std::min(chunk, tokens - first);
-            ov_saw_selected<<<dim3(kv_heads, splits, n), 128, 0, st>>>(
-                query, reinterpret_cast<const uint8_t*>(k_codes), k_scales, v_blocks, v_scales,
-                ids, counts, capacity, score, heads, kv_heads, first, splits, stride, scale);
+#if defined(__MUSA_BUILD__)
+            if (ov_musa_qsa_cold_dp4a_enabled()) {
+                ov_saw_selected<true><<<dim3(kv_heads, splits, n), 128, 0, st>>>(
+                    query, reinterpret_cast<const uint8_t*>(k_codes), k_scales, v_blocks, v_scales,
+                    ids, counts, capacity, score, heads, kv_heads, first, splits, stride, scale);
+            } else
+#endif
+            {
+                ov_saw_selected<false><<<dim3(kv_heads, splits, n), 128, 0, st>>>(
+                    query, reinterpret_cast<const uint8_t*>(k_codes), k_scales, v_blocks, v_scales,
+                    ids, counts, capacity, score, heads, kv_heads, first, splits, stride, scale);
+            }
             if (splits >= 32)
 #if defined(__MUSA_BUILD__)
                 ov_saw_selected_merge<4, 2><<<dim3(heads, n), 128, 0, st>>>(score, output, heads, stride, first, splits);
@@ -5722,8 +6395,9 @@ static inline bool ov_musa_qsa_qr_smem_enabled() {
     return enabled;
 }
 
-// Wave M5-A3b + Wave M10-M1: Configurable split step for QSA skinny window/single-token attention.
-// When HERD_MUSA_QSA_SPLIT_STEP is explicitly set, returns clamped value in [64, 4096] (strict fixed step);
+// Wave M5-A3b + Wave M10-M1 + Wave X3 (B1): Configurable split step for QSA skinny window/single-token attention.
+// When HERD_MUSA_QSA_SPLIT_STEP is explicitly set, returns clamped value in [16, 4096] (strict fixed step,
+// unlocking 16/24/32 fine-grained splits on short contexts without KV amplification);
 // when unset/invalid/non-positive, returns 0 sentinel to engage CF-04 32-MP adaptive splitting below.
 static inline int ov_musa_qsa_split_step() {
     static const int step = []() -> int {
@@ -5732,7 +6406,7 @@ static inline int ov_musa_qsa_split_step() {
         char* end = nullptr;
         const long parsed = std::strtol(v, &end, 10);
         if (end == v || *end != '\0' || parsed <= 0) return 0;
-        if (parsed < 64) return 64;
+        if (parsed < 16) return 16;
         if (parsed > 4096) return 4096;
         return int(parsed);
     }();
@@ -5841,7 +6515,10 @@ static void ov_launch_saw4_hot_tail_musa(
     float* output, int heads, int kv_heads,
     int64_t pos, int tokens, bool whole, float scale, void* stream,
     float* score, int score_stride,
-    const long long* at, int max_keys, bool exact_saw) {
+    const long long* at, int max_keys, bool exact_saw,
+    const float* qg_gate, void* ph128_out,
+    bool* out_ph128_done) {
+    if (out_ph128_done) *out_ph128_done = false;
     if (!hot_k || !hot_v) {
         attend_split_k_decode(query, k_codes, k_scales, v_blocks, output, 256, heads, kv_heads,
                               pos, tokens, whole, scale, stream, false, score, 0, score_stride,
@@ -5993,12 +6670,16 @@ static void ov_launch_saw4_hot_tail_musa(
                                 query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
                                 heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride);
                     }
+                    const bool do_ph128 = (qg_gate != nullptr && ph128_out != nullptr);
                     if (skinny_splits >= 8)
                         ov_saw_skinny_merge_window<4, 2><<<dim3(heads, tokens), 128, 0, s>>>(
-                            score, output, heads, 0, rec_stride, skinny_splits);
+                            score, output, heads, 0, rec_stride, skinny_splits,
+                            do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr, tokens);
                     else
                         ov_saw_skinny_merge_window<1><<<dim3(heads, tokens), 64, 0, s>>>(
-                            score, output, heads, 0, rec_stride, skinny_splits);
+                            score, output, heads, 0, rec_stride, skinny_splits,
+                            do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr, tokens);
+                    if (do_ph128 && out_ph128_done) *out_ph128_done = true;
                 }
             }
             ov_check("attend_saw4_hot_tail_musa");
@@ -6075,10 +6756,18 @@ static void ov_launch_saw4_hot_tail_musa(
                     ov_saw_skinny_hot<QsaFuseMode::kSplit, false><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
                         query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
                         kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride);
+                const bool do_ph128_1 = (tokens == 1 && qg_gate != nullptr && ph128_out != nullptr);
                 if (skinny_splits >= 8)
-                    ov_saw_skinny_merge<4, 2><<<heads, 128, 0, s>>>(score, output + offset, rec_stride, skinny_splits);
+                    ov_saw_skinny_merge<4, 2><<<heads, 128, 0, s>>>(
+                        score, output + offset, rec_stride, skinny_splits,
+                        do_ph128_1 ? qg_gate : nullptr, do_ph128_1 ? ph128_out : nullptr,
+                        heads, 1, 0);
                 else
-                    ov_saw_skinny_merge<1><<<heads, 64, 0, s>>>(score, output + offset, rec_stride, skinny_splits);
+                    ov_saw_skinny_merge<1><<<heads, 64, 0, s>>>(
+                        score, output + offset, rec_stride, skinny_splits,
+                        do_ph128_1 ? qg_gate : nullptr, do_ph128_1 ? ph128_out : nullptr,
+                        heads, 1, 0);
+                if (do_ph128_1 && out_ph128_done) *out_ph128_done = true;
             }
         }
     }
@@ -6092,7 +6781,10 @@ static void ov_launch_saw4_selected_hot_tail_musa(
     const int32_t* ids, const int32_t* counts, int capacity,
     int64_t total_pos, int total_rows, const long long* at,
     float* output, int heads, int kv_heads, int tokens, float scale,
-    float* score, size_t score_floats, void* stream) {
+    float* score, size_t score_floats, void* stream,
+    const float* qg_gate = nullptr, void* ph128_out = nullptr,
+    bool* out_ph128_done = nullptr) {
+    if (out_ph128_done) *out_ph128_done = false;
     if (!hot_k || !hot_v) {
         attend_selected_turbo3(query, k_codes, k_scales, v_blocks, v_scales, KvCodec::kSaw4K4V,
                                ids, counts, capacity, output, heads, kv_heads, tokens, scale,
@@ -6129,11 +6821,17 @@ static void ov_launch_saw4_selected_hot_tail_musa(
                 hot_k, hot_v, ids, counts, capacity, total_pos, total_rows, at,
                 score, heads, kv_heads, first, splits, stride, scale);
         }
+        const bool do_ph128_sel = (qg_gate != nullptr && ph128_out != nullptr);
         if (splits >= 32)
-            ov_saw_selected_merge<4, 2><<<dim3(heads, n), 128, 0, st>>>(score, output, heads, stride, first, splits);
+            ov_saw_selected_merge<4, 2><<<dim3(heads, n), 128, 0, st>>>(
+                score, output, heads, stride, first, splits,
+                do_ph128_sel ? qg_gate : nullptr, do_ph128_sel ? ph128_out : nullptr, tokens);
         else
-            ov_saw_selected_merge<1><<<dim3(heads, n), 128, 0, st>>>(score, output, heads, stride, first, splits);
+            ov_saw_selected_merge<1><<<dim3(heads, n), 128, 0, st>>>(
+                score, output, heads, stride, first, splits,
+                do_ph128_sel ? qg_gate : nullptr, do_ph128_sel ? ph128_out : nullptr, tokens);
     }
+    if (qg_gate != nullptr && ph128_out != nullptr && out_ph128_done) *out_ph128_done = true;
     ov_check("attend_saw4_selected_hot_tail_musa");
 }
 #endif
@@ -6149,11 +6847,14 @@ void attend_saw4_hot_tail_musa(const float* query, const int8_t* k_codes, const 
                                float* output, int heads, int kv_heads,
                                int64_t pos, int tokens, bool whole, float scale, void* stream,
                                float* score, int score_stride,
-                               const long long* at, int max_keys, bool exact_saw) {
+                               const long long* at, int max_keys, bool exact_saw,
+                               const float* qg_gate, void* ph128_out,
+                               bool* out_ph128_done) {
     herd::turbo3::ov_launch_saw4_hot_tail_musa(
         query, k_codes, k_scales, v_blocks, v_scales, hot_k, hot_v,
         output, heads, kv_heads, pos, tokens, whole, scale, stream,
-        score, score_stride, at, max_keys, exact_saw);
+        score, score_stride, at, max_keys, exact_saw,
+        qg_gate, ph128_out, out_ph128_done);
 }
 
 void attend_saw4_selected_hot_tail_musa(const float* query, const int8_t* k_codes, const uint16_t* k_scales,
@@ -6162,11 +6863,14 @@ void attend_saw4_selected_hot_tail_musa(const float* query, const int8_t* k_code
                                         const int32_t* ids, const int32_t* counts, int capacity,
                                         int64_t total_pos, int total_rows, const long long* at,
                                         float* output, int heads, int kv_heads, int tokens, float scale,
-                                        float* score, size_t score_floats, void* stream) {
+                                        float* score, size_t score_floats, void* stream,
+                                        const float* qg_gate, void* ph128_out,
+                                        bool* out_ph128_done) {
     herd::turbo3::ov_launch_saw4_selected_hot_tail_musa(
         query, k_codes, k_scales, v_blocks, v_scales, hot_k, hot_v,
         ids, counts, capacity, total_pos, total_rows, at,
-        output, heads, kv_heads, tokens, scale, score, score_floats, stream);
+        output, heads, kv_heads, tokens, scale, score, score_floats, stream,
+        qg_gate, ph128_out, out_ph128_done);
 }
 
 }  // namespace herd::saw4

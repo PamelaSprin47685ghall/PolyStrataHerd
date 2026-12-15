@@ -707,8 +707,15 @@ def audit_gdn_leap_r1(gdn_src: str) -> List[str]:
                 errs.append("Q4_GATED_SS_OUT_CONTAMINATION: `o_norm` or `dev_output_gate` appears before `ss_out` computation")
         if not re.search(r"V_SPLITS\s*==\s*2\s*\)?\s*\?[^;]*\*\s*2\s*\+\s*\(\s*tid\s*>>\s*5\s*\)", ob):
             errs.append("Q4_SEG_FORMULA_BAD: missing exact V2/V4 segment mapping `(V_SPLITS == 2) ? (sub_v * 2 + (tid >> 5)) : sub_v`")
-        if "__shfl_xor_sync" not in ob:
-            errs.append("Q4_WARP_XOR_MISSING: missing `__shfl_xor_sync` warp reduction for `ss_out`")
+        has_warp_xor = "__shfl_xor_sync" in ob
+        has_smem_tree32 = (
+            "s_red" in ob
+            and bool(re.search(r"\[\s*\w+\s*\+\s*16\s*\]", ob))
+            and bool(re.search(r"\[\s*\w+\s*\+\s*8\s*\]", ob))
+            and bool(re.search(r"\[\s*\w+\s*\+\s*24\s*\]", ob))
+        )
+        if not (has_warp_xor or has_smem_tree32):
+            errs.append("Q4_WARP_XOR_MISSING: missing `__shfl_xor_sync` or 0-shfl `s_red` 32-lane tree reduction for `ss_out`")
 
     if "leap_snap_of" not in kdef.body:
         errs.append("Q4_SNAP_MISSING: `leap_snap_of` snapshot writeback missing")

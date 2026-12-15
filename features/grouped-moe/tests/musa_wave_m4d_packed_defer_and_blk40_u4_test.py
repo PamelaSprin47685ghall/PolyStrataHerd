@@ -794,7 +794,18 @@ def _audit_upload_as_and_draft_step(clean_src: str) -> List[str]:
                 ("blk.40.ffn_gate_inp.weight",    "f32",  False, False, False, False),
                 ("blk.40.attn_k.weight",          "bf16", False, False, False, False),
             ]
-            # Check default + degenerate/malformed envs (hc_mode=8): nextn.eh_proj MUST stay U8!
+            # Detect Wave X9-B default-ON selective blk.40 U4 (when HERD_MUSA_DRAFT_BLK40_U4="0" explicitly falls back to U8).
+            default_selective_u4 = False
+            try:
+                got_def_q, _ = simulate_upload_as_decision(up_body, "blk.40.attn_q.weight", "q4_K", {}, hc_mode=8)
+                got_off_q, _ = simulate_upload_as_decision(
+                    up_body, "blk.40.attn_q.weight", "q4_K", {"HERD_MUSA_DRAFT_BLK40_U4": "0"}, hc_mode=8
+                )
+                default_selective_u4 = (got_def_q is True and got_off_q is False)
+            except Exception:
+                default_selective_u4 = False
+
+            # Check default + degenerate/malformed envs (hc_mode=8): nextn.eh_proj MUST ALWAYS stay U8!
             for deg_name, deg_env in [
                 ("default", {}),
                 ("blk40_u4=0", {"HERD_MUSA_DRAFT_BLK40_U4": "0"}),
@@ -802,7 +813,8 @@ def _audit_upload_as_and_draft_step(clean_src: str) -> List[str]:
                 ("dense_u8=e_trunc", {"HERD_MUSA_DRAFT_DENSE_U8": "e"}),
                 ("dense_u8=invalid", {"HERD_MUSA_DRAFT_DENSE_U8": "bogus"}),
             ]:
-                for tname, gtype, exp_def, _, _, _ in tensors:
+                use_sel_exp = default_selective_u4 and deg_name != "blk40_u4=0"
+                for tname, gtype, exp_def, exp_sel_hc8, _, _ in tensors:
                     try:
                         got_def, _ = simulate_upload_as_decision(up_body, tname, gtype, deg_env, hc_mode=8)
                     except Exception as exc:
@@ -817,8 +829,10 @@ def _audit_upload_as_and_draft_step(clean_src: str) -> List[str]:
                         "blk.40.hc_attn_down.weight",
                         "blk.40.ffn_gate_inp.weight",
                         "blk.40.attn_k.weight",
-                    ) and got_def != exp_def:
-                        errs.append(f"R3.2_DEFAULT_WRONG_U4 [{deg_name}/{tname}]: expected {exp_def}, got {got_def}")
+                    ):
+                        want_def = exp_sel_hc8 if use_sel_exp else exp_def
+                        if got_def != want_def:
+                            errs.append(f"R3.2_DEFAULT_WRONG_U4 [{deg_name}/{tname}]: expected {want_def}, got {got_def}")
 
             # Check selective env(s)
             for cfg_name, emap, hcm in selective_envs:

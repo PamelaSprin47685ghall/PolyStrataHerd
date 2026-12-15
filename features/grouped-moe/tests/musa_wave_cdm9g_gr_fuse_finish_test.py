@@ -260,6 +260,24 @@ def rewrite_kernels_for_tracked_cta(src_blob: str, union_finish_wmax_wsum: bool 
         "template <typename SwPtr>\n__device__ __forceinline__ uint32_t",
         s,
     )
+    # Wave X2 0-shfl helper template generalization for TrackedPtr/TrackedArray.
+    for sig, repl in (
+        (r"__device__ __forceinline__ float imma_tree32_max_f\(const float\* p\)",
+         "template <typename Ptr>\n__device__ __forceinline__ float imma_tree32_max_f(Ptr p)"),
+        (r"__device__ __forceinline__ float imma_tree32_sum_f\(const float\* p\)",
+         "template <typename Ptr>\n__device__ __forceinline__ float imma_tree32_sum_f(Ptr p)"),
+        (r"__device__ __forceinline__ uint32_t imma_tree32_sum_u\(const uint32_t\* p\)",
+         "template <typename Ptr>\n__device__ __forceinline__ uint32_t imma_tree32_sum_u(Ptr p)"),
+        (r"__device__ __forceinline__ float imma_block_max_256_smem\(float v, float\* s256, float\* sw8\)",
+         "template <typename P1, typename P2>\n__device__ __forceinline__ float imma_block_max_256_smem(float v, P1 s256, P2 sw8)"),
+        (r"__device__ __forceinline__ uint32_t imma_block_sum_u_256_smem\(uint32_t v, uint32_t\* s256, uint32_t\* sw8\)",
+         "template <typename P1, typename P2>\n__device__ __forceinline__ uint32_t imma_block_sum_u_256_smem(uint32_t v, P1 s256, P2 sw8)"),
+        (r"__device__ __forceinline__ void imma_reduce4_u32_smem\(unsigned int& v, uint32_t\* s256\)",
+         "template <typename Ptr>\n__device__ __forceinline__ void imma_reduce4_u32_smem(unsigned int& v, Ptr s256)"),
+        (r"__device__ __forceinline__ void imma_reduce4_u32_pair_smem\(\s*unsigned int& a, unsigned int& b, uint32_t\* s512\)",
+         "template <typename Ptr>\n__device__ __forceinline__ void imma_reduce4_u32_pair_smem(unsigned int& a, unsigned int& b, Ptr s512)"),
+    ):
+        s = re.sub(sig, repl, s)
     s = s.replace("const uint32_t* xp, unsigned int& a", "auto xp, unsigned int& a")
     s = s.replace("const float* m4 = &buf.s_mix[", "auto m4 = &buf.s_mix[")
 
@@ -287,12 +305,37 @@ def rewrite_kernels_for_tracked_cta(src_blob: str, union_finish_wmax_wsum: bool 
     )
     s = s.replace("rw.s_wmax", "rw.first").replace("rw.s_wsum", "rw.second")
 
+    # Wave X2 0-shfl s_red union in prep (512) and finish_lo (256 + byte pack).
     s = re.sub(
-        r"__shared__\s+union\s*\{\s*uint32_t\s+s_lo\[R \* 64\];\s*float\s+s_mix\[R \* 64\];\s*\}\s*buf;",
-        "static TrackedUnion<uint32_t, float> buf(&cta->a_buf, R * 64);",
+        r"__shared__\s+union\s*\{\s*float\s+f\[512\];\s*uint32_t\s+u\[(?:256|512)\];\s*\}\s*s_red;",
+        "static TrackedUnion<float, uint32_t> s_red(&cta->a_sred, 512);",
         s,
     )
-    s = s.replace("buf.s_lo", "buf.first").replace("buf.s_mix", "buf.second")
+    s = re.sub(
+        r"__shared__\s+union\s*\{\s*float\s+f\[256\];\s*uint32_t\s+u\[256\];\s*alignas\(4\)\s+uint8_t\s+b\[256\];\s*\}\s*s_red;",
+        "static TrackedUnion<float, uint32_t> s_red(&cta->a_sred, 256);",
+        s,
+    )
+    s = s.replace("s_red.b[tid] = static_cast<uint8_t>(u & 0xFFu);", "s_red.second[tid] = (u & 0xFFu);")
+    s = re.sub(
+        r"reinterpret_cast<const uint32_t\*>\(s_red\.b\)\[tid >> 2\]",
+        "(uint32_t(s_red.second[tid]) | (uint32_t(s_red.second[tid + 1]) << 8) | (uint32_t(s_red.second[tid + 2]) << 16) | (uint32_t(s_red.second[tid + 3]) << 24))",
+        s,
+    )
+    s = s.replace("s_red.f", "s_red.first").replace("s_red.u", "s_red.second")
+
+    def _repl_buf_union(m: re.Match) -> str:
+        sred_expr = (m.group(1) or "").strip()
+        if sred_expr == "512":
+            return "static TrackedUnion<uint32_t, float> buf(&cta->a_buf, (R * 64 > 512) ? (R * 64) : 512);"
+        return "static TrackedUnion<uint32_t, float> buf(&cta->a_buf, (R * 64 > ((R == 8) ? 512 : 256)) ? (R * 64) : ((R == 8) ? 512 : 256));"
+
+    s = re.sub(
+        r"__shared__\s+union\s*\{\s*uint32_t\s+s_lo\[R \* 64\];\s*float\s+s_mix\[R \* 64\];(?:\s*uint32_t\s+s_red\[([^\]]+)\];)?\s*\}\s*buf;",
+        _repl_buf_union,
+        s,
+    )
+    s = s.replace("buf.s_lo", "buf.first").replace("buf.s_mix", "buf.second").replace("buf.s_red", "buf.first")
     s = re.sub(
         r"__shared__\s+float\s+s_lo_sc\[R\];",
         "static TrackedArray<float> s_lo_sc(&cta->a_lo_sc, 0, R);",
@@ -523,18 +566,19 @@ struct CtaRuntime {
     std::exception_ptr error;
     int epoch = 0;
 
-    TrackedArenaBase a_wrms, a_rbuf, a_wm, a_rw, a_buf, a_lo_sc, a_lo_su, a_wmax, a_wsum;
+    TrackedArenaBase a_wrms, a_rbuf, a_wm, a_rw, a_buf, a_lo_sc, a_lo_su, a_wmax, a_wsum, a_sred;
 
     void reset_smem(int r_cap) {
         a_wrms.reset("s_wrms", 16);
         a_rbuf.reset("rbuf", 8);
         a_wm.reset("s_wm", 16);
         a_rw.reset("rw", 8);
-        a_buf.reset("buf", r_cap * 64);
+        a_buf.reset("buf", (r_cap * 64 > 512) ? (r_cap * 64) : 512);
         a_lo_sc.reset("s_lo_sc", r_cap);
         a_lo_su.reset("s_lo_su", r_cap);
         a_wmax.reset("s_wmax", 8);
         a_wsum.reset("s_wsum", 8);
+        a_sred.reset("s_red", 512);
     }
 };
 static CtaRuntime* cta = nullptr;
@@ -1017,6 +1061,13 @@ def build_cta_witness_cpp(
     mutant: str | None = None,
 ) -> str:
     helpers = "\n".join([
+        extract_definition(src_text, "imma_tree32_max_f"),
+        extract_definition(src_text, "imma_tree32_sum_f"),
+        extract_definition(src_text, "imma_tree32_sum_u"),
+        extract_definition(src_text, "imma_block_max_256_smem"),
+        extract_definition(src_text, "imma_block_sum_u_256_smem"),
+        extract_definition(src_text, "imma_reduce4_u32_smem"),
+        extract_definition(src_text, "imma_reduce4_u32_pair_smem"),
         extract_definition(src_text, "imma_block_max_256_shfl"),
         extract_definition(src_text, "imma_block_sum_u_256_shfl"),
         extract_definition(src_text, "pack4_u8_from_f4"),
@@ -1532,7 +1583,8 @@ class TestWaveCdm9gGrFuseFinish(unittest.TestCase):
     def _run_dispatch(self, exe: pathlib.Path, env_over: dict[str, str | None], args: list[int]) -> dict:
         env = os.environ.copy()
         for k in ("HERD_MUSA_GR_FAST", "HERD_MUSA_GR_SHARE_WEIGHTS",
-                  "HERD_MUSA_GR_FAST_MIN_ROWS", "HERD_MUSA_DECOUPLE_MOE_COMBINE", ENV_NAME):
+                  "HERD_MUSA_GR_FAST_MIN_ROWS", "HERD_MUSA_DECOUPLE_MOE_COMBINE",
+                  "HERD_MUSA_GR_INPLACE_R", ENV_NAME):
             env.pop(k, None)
         for k, v in env_over.items():
             if v is not None:
@@ -1631,17 +1683,17 @@ class TestWaveCdm9gGrFuseFinish(unittest.TestCase):
                  ("imma_gr_fused_moe_combine_norm_down_20x4x256_r4_kernel", "true", (17, 4, 1), None, None),
                  (FUSE_KERNEL, "4,true,true", (128, 1, 1), 1, 1),
              ])),
-            # Default (unset) & explicit HERD_MUSA_GR_FUSE_FINISH=0 preserve exact 4-launch finish_lo_quant + up_gate_mean_128cta
+            # Default (unset): 4-launch finish_lo_quant + up_gate_mean_128cta with Wave X3 default HERD_MUSA_GR_INPLACE_R=1
             ("d09_default_unset_moe_4launch_fast_path", (ORDERED_REQS[0],), {}, [4, 1, 1, 2, 1, 256, 0, 0, 4],
              (1, [
-                 (PREP_KERNEL, "true,false,false", (4, 4, 1), 1, None), # writes comb_out!
+                 (PREP_KERNEL, "true,false,true", (4, 4, 1), 0, None), # Wave X3 default inplace_r=1 skips comb_out!
                  ("imma_gr_down_prequant_rN_kernel", "4,true", (17, 4, 1), None, None),
                  (FALLBACK_LO_KERNEL, "", (4, 1, 1), None, None),
-                 (FALLBACK_UP_KERNEL, "4,true,true", (128, 1, 1), 1, 1),
+                 (FALLBACK_UP_KERNEL, "4,true,false", (128, 1, 1), 0, 0),
              ])),
-            ("d09b_fuse0_moe_4launch_fallback", (ORDERED_REQS[0],), {ENV_NAME: "0"}, [4, 1, 1, 2, 1, 256, 0, 0, 4],
+            ("d09b_fuse0_moe_4launch_fallback", (ORDERED_REQS[0],), {ENV_NAME: "0", "HERD_MUSA_GR_INPLACE_R": "0"}, [4, 1, 1, 2, 1, 256, 0, 0, 4],
              (1, [
-                 (PREP_KERNEL, "true,false,false", (4, 4, 1), 1, None), # writes comb_out!
+                 (PREP_KERNEL, "true,false,false", (4, 4, 1), 1, None), # explicit INPLACE_R=0 writes comb_out!
                  ("imma_gr_down_prequant_rN_kernel", "4,true", (17, 4, 1), None, None),
                  (FALLBACK_LO_KERNEL, "", (4, 1, 1), None, None),
                  (FALLBACK_UP_KERNEL, "4,true,true", (128, 1, 1), 1, 1),
@@ -1657,7 +1709,15 @@ class TestWaveCdm9gGrFuseFinish(unittest.TestCase):
                  (FALLBACK_LO_KERNEL, "", (8, 1, 1), None, None),
                  (FALLBACK_UP_KERNEL, "8,true,true", (128, 1, 1), 1, 1),
              ])),
-            ("d15_grfast3_down_only_must_not_inplace", (ORDERED_REQS[0],), {ENV_NAME: "1", "HERD_MUSA_GR_FAST": "3"}, [4, 1, 1, 2, 1, 256, 0, 0, 4],
+            # Wave X3 Contract A: inplace_r_in_prep is decoupled from use_fast_up, so GR_FAST=3 takes inplace_r when FUSE_FINISH=1 (or INPLACE_R=1),
+            # and falls back to comb_buf + UPDATE_R=true when both FUSE_FINISH=0 and INPLACE_R=0.
+            ("d15_grfast3_down_only_decoupled_inplace", (ORDERED_REQS[0],), {ENV_NAME: "1", "HERD_MUSA_GR_FAST": "3"}, [4, 1, 1, 2, 1, 256, 0, 0, 4],
+             (1, [
+                 (PREP_KERNEL, "true,false,true", (4, 4, 1), 0, None), # Wave X3 decoupled inplace_r skips comb_buf!
+                 ("imma_gr_down_prequant_rN_kernel", "4,true", (17, 4, 1), None, None),
+                 ("imma_gr_finish_up_gate_mean_32x256_rN_kernel", "4,true,false", (64, 1, 1), None, None),
+             ])),
+            ("d15b_grfast3_down_only_explicit_no_inplace", (ORDERED_REQS[0],), {ENV_NAME: "0", "HERD_MUSA_GR_INPLACE_R": "0", "HERD_MUSA_GR_FAST": "3"}, [4, 1, 1, 2, 1, 256, 0, 0, 4],
              (1, [
                  (PREP_KERNEL, "true,false,false", (4, 4, 1), 1, None), # writes comb_buf!
                  ("imma_gr_down_prequant_rN_kernel", "4,true", (17, 4, 1), None, None),

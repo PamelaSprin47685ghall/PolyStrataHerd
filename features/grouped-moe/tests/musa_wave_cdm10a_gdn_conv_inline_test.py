@@ -281,6 +281,21 @@ def instrument_shared_for_tracked_cta(src_blob: str) -> str:
         "template <typename SwPtr>\n__device__ __forceinline__ uint32_t imma_block_sum_u_256_shfl(uint32_t v, SwPtr sw)",
         s,
     )
+    s = re.sub(
+        r"__device__\s+__forceinline__\s+uint32_t\s+imma_tree32_sum_u\s*\(\s*const\s+uint32_t\s*\*\s*p\s*\)",
+        "template <typename SwPtr>\n__device__ __forceinline__ uint32_t imma_tree32_sum_u(SwPtr p)",
+        s,
+    )
+    s = re.sub(
+        r"__device__\s+__forceinline__\s+void\s+imma_reduce4_u32_smem\s*\(\s*unsigned\s+int&\s*v\s*,\s*uint32_t\s*\*\s*s256\s*\)",
+        "template <typename SwPtr>\n__device__ __forceinline__ void imma_reduce4_u32_smem(unsigned int& v, SwPtr s256)",
+        s,
+    )
+    s = re.sub(
+        r"__device__\s+__forceinline__\s+void\s+imma_reduce4_u32_pair_smem\s*\(\s*unsigned\s+int&\s*a\s*,\s*unsigned\s+int&\s*b\s*,\s*uint32_t\s*\*\s*s512\s*\)",
+        "template <typename SwPtr>\n__device__ __forceinline__ void imma_reduce4_u32_pair_smem(unsigned int& a, unsigned int& b, SwPtr s512)",
+        s,
+    )
 
     arena_id = 0
     out: list[str] = []
@@ -500,7 +515,8 @@ def build_dispatch_harness_cpp(src_text: str, hdr_text: str, mutant: str | None 
         align_expr = r"(?:reinterpret_cast<\s*uintptr_t\s*>\s*\(\s*x\s*\)|uintptr_t\s*\(\s*x\s*\)|\(\s*uintptr_t\s*\)\s*x)"
         align_pat = rf"\(\s*{align_expr}\s*&\s*(?:15u?|0x[fF]u?)\s*\)\s*==\s*0u?"
         if re.search(align_pat, disp_only):
-            mut_disp = mutate_once(disp_only, align_pat, "true", "M7_disp_align")
+            mut_disp, n_sub = re.subn(align_pat, "true", disp_only)
+            assert n_sub >= 1, "M7_disp_align matched 0 times"
             work_src = work_src.replace(disp_only, mut_disp, 1)
         elif re.search(align_pat, wrap_only):
             mut_wrap = mutate_once(wrap_only, align_pat, "true", "M7_wrap_align")
@@ -546,6 +562,17 @@ static uint32_t g_dummy_su[4] = {0};
 
 static void record_launch_meta(const char* k, const char* t, dim3 g, unsigned blk) {
     g_cur_k = k; g_cur_t = t; g_cur_g = g; g_cur_blk = blk;
+}
+
+static inline int imma_musa_gdn_inline_0shfl_mode() noexcept { return 0; }
+
+static void mock_imma_mixed2_u4u8_inline_gdn_conv_192_0shfl_r2_kernel(
+    const float* x,
+    const void*, size_t, size_t, int, int, float,
+    const void*, size_t, size_t, int, float,
+    float*, const float*, float*, float*, const float*, const float*,
+    float*, float*, int, int, float*, size_t, unsigned snaps) {
+    g_events.push_back({g_cur_k, g_cur_t, g_cur_g, g_cur_blk, snaps, reinterpret_cast<uintptr_t>(x)});
 }
 
 static void mock_imma_mixed2_u4u8_inline_gdn_conv_r2_kernel(
@@ -1021,6 +1048,9 @@ def build_cta_witness_cpp(src_text: str, mutant: str | None = None) -> str:
     """Compile real extracted baseline + inline GDN conv_r2 kernels in live 256-lane CTA harness."""
     h_max = extract_definition(src_text, "imma_block_max_256_shfl")
     h_sum = extract_definition(src_text, "imma_block_sum_u_256_shfl")
+    h_t32u = extract_definition(src_text, "imma_tree32_sum_u", required=False) or ""
+    h_r4 = extract_definition(src_text, "imma_reduce4_u32_smem", required=False) or ""
+    h_r4p = extract_definition(src_text, "imma_reduce4_u32_pair_smem", required=False) or ""
     h_pack = extract_definition(src_text, "pack4_u8_from_f4")
     h_q81 = extract_definition(src_text, "load_q81_f4")
     h_sm = extract_definition(src_text, "imma_apply_smooth_f4")
@@ -1077,7 +1107,7 @@ def build_cta_witness_cpp(src_text: str, mutant: str | None = None) -> str:
         else:
             raise ValueError(f"Unknown CTA mutant: {mutant}")
 
-    dev_blob = "\n\n".join([h_max, h_sum, h_pack, h_q81, h_sm, k_fq, k_preq, k_inl])
+    dev_blob = "\n\n".join([x for x in (h_max, h_sum, h_t32u, h_r4, h_r4p, h_pack, h_q81, h_sm, k_fq, k_preq, k_inl) if x])
     dev_inst = instrument_shared_for_tracked_cta(dev_blob)
 
     driver = r"""
@@ -1215,16 +1245,42 @@ static bool run_cct_case(const CctCase& c, std::string& err) {
     }
     const float wqkv_os = 0.75f;
     const float ba_os = 1.125f;
-    cta->run(dim3(unsigned(c.raw_blk), 1, 1), dim3(unsigned(c.nb_wqkv + 1), 1, 1), [&]() {
-        imma_mixed2_u4u8_prequant_gdn_conv_r2_kernel(
-            x_u32.data(), x_sc.data(), x_su.data(),
-            wqkv_mem.ptr, wqkv_sc_off, wqkv_ws_off, c.wqkv_n_out, c.nb_wqkv, wqkv_os,
-            ba_mem.ptr, ba_sc_off, ba_ws_off, c.ba_n_out, ba_os,
-            gate_ref.ptr, conv_w.data(), past_ref.ptr, qkv_ref.ptr,
-            dt.data(), a_vec.data(), alpha_ref.ptr, beta_ref.ptr,
-            c.conv_dim, c.v_heads,
-            c.has_snap_past ? snap_ref.ptr : nullptr, snap_stride, c.has_snap_past ? c.snaps : 0u);
-    });
+    if (c.raw_blk == 0) {
+        // Wave CDM-15C: prequant_gdn_conv_r2_kernel is 192-CTA (1 ba row per CTA);
+        // sweep bi in [0, c.ba_n_out) with conv_dim=0 to assemble exact reference alpha/beta.
+        const int nb_ref = std::max(c.nb_wqkv, c.ba_n_out);
+        const size_t dummy_u4_words = size_t(nb_ref) * 16u * 256u;
+        const size_t dummy_sc_off = dummy_u4_words * sizeof(uint4);
+        const size_t dummy_ws_off = dummy_sc_off + size_t(nb_ref * 64) * sizeof(float);
+        std::vector<uint8_t> wqkv_dummy(dummy_ws_off + size_t(nb_ref * 64) * sizeof(uint32_t), 0u);
+        std::vector<float> gate_dummy(size_t(ROWS) * size_t(nb_ref * 64), 0.0f);
+        for (int bi = 0; bi < c.ba_n_out; ++bi) {
+            cta->run(dim3(unsigned(bi), 1, 1), dim3(unsigned(nb_ref), 1, 1), [&]() {
+                imma_mixed2_u4u8_prequant_gdn_conv_r2_kernel(
+                    x_u32.data(), x_sc.data(), x_su.data(),
+                    wqkv_dummy.data(), dummy_sc_off, dummy_ws_off, nb_ref * 64, nb_ref, wqkv_os,
+                    ba_mem.ptr, ba_sc_off, ba_ws_off, c.ba_n_out, ba_os,
+                    gate_dummy.data(), conv_w.data(), past_ref.ptr, qkv_ref.ptr,
+                    dt.data(), a_vec.data(), alpha_ref.ptr, beta_ref.ptr,
+                    0, c.v_heads,
+                    nullptr, snap_stride, 0u);
+            });
+        }
+    } else {
+        std::vector<float> alpha_tmp(ba_out_n, 0.0f);
+        std::vector<float> beta_tmp(ba_out_n, 0.0f);
+        const int blk_ref = c.raw_blk - 1;
+        cta->run(dim3(unsigned(blk_ref), 1, 1), dim3(unsigned(c.nb_wqkv), 1, 1), [&]() {
+            imma_mixed2_u4u8_prequant_gdn_conv_r2_kernel(
+                x_u32.data(), x_sc.data(), x_su.data(),
+                wqkv_mem.ptr, wqkv_sc_off, wqkv_ws_off, c.wqkv_n_out, c.nb_wqkv, wqkv_os,
+                ba_mem.ptr, ba_sc_off, ba_ws_off, c.ba_n_out, ba_os,
+                gate_ref.ptr, conv_w.data(), past_ref.ptr, qkv_ref.ptr,
+                dt.data(), a_vec.data(), alpha_tmp.data(), beta_tmp.data(),
+                c.conv_dim, c.v_heads,
+                c.has_snap_past ? snap_ref.ptr : nullptr, snap_stride, c.has_snap_past ? c.snaps : 0u);
+        });
+    }
 
     // 4. Arm hardware MMU traps on outputs/weights that target raw_blk MUST NOT touch!
     const bool is_oob = (c.raw_blk > c.nb_wqkv);
@@ -1418,17 +1474,17 @@ class TestWaveCdm10aGdnConvInline(unittest.TestCase):
         disp_exe = compile_cached_cpp(build_dispatch_harness_cpp(self.src_text, self.hdr_text), "dispatch_base")
         dispatch_table = [
             ("d01_default_unset_fallback_prequant", (ORDERED_REQS[0],), {}, [0, 1, 1, 1, 1, 2048, 64, 0],
-             (1, [("imma_quant_compact_u8_gdn_scratch", 2, 256, None), (PREQUANT_KERNEL, 193, 256, 1)])),
+             (1, [("imma_quant_compact_u8_gdn_scratch", 2, 256, None), (PREQUANT_KERNEL, 192, 256, 1)])),
             ("d01b_preq_unset_inline1_aligned_inline", (ORDERED_REQS[0],), {INLINE_ENV: "1"}, [0, 1, 1, 1, 1, 2048, 64, 0],
              (1, [(INLINE_KERNEL, 193, 256, 1)])),
             ("d02_explicit_1_1_aligned_inline", (ORDERED_REQS[0],), {PREQ_ENV: "1", INLINE_ENV: "1"}, [0, 1, 1, 3, 1, 2048, 64, 0],
              (1, [(INLINE_KERNEL, 193, 256, 3)])),
             ("d03_preq_unset_inline0_fallback_prequant", (ORDERED_REQS[0],), {INLINE_ENV: "0"}, [0, 1, 1, 2, 1, 2048, 64, 0],
-             (1, [("imma_quant_compact_u8_gdn_scratch", 2, 256, None), (PREQUANT_KERNEL, 193, 256, 2)])),
+             (1, [("imma_quant_compact_u8_gdn_scratch", 2, 256, None), (PREQUANT_KERNEL, 192, 256, 2)])),
             ("d04_unaligned4_must_not_inline", (ORDERED_REQS[0],), {PREQ_ENV: "1", INLINE_ENV: "1"}, [4, 1, 1, 1, 1, 2048, 64, 0],
-             (1, [("imma_quant_compact_u8_gdn_scratch", 2, 256, None), (PREQUANT_KERNEL, 193, 256, 1)])),
+             (1, [("imma_quant_compact_u8_gdn_scratch", 2, 256, None), (PREQUANT_KERNEL, 192, 256, 1)])),
             ("d05_unaligned8_must_not_inline", (ORDERED_REQS[0],), {INLINE_ENV: "1"}, [8, 1, 1, 0, 0, 2048, 64, 0],
-             (1, [("imma_quant_compact_u8_gdn_scratch", 2, 256, None), (PREQUANT_KERNEL, 193, 256, 0)])),
+             (1, [("imma_quant_compact_u8_gdn_scratch", 2, 256, None), (PREQUANT_KERNEL, 192, 256, 0)])),
             ("d06_unaligned12_scratch_fail_to_serp", (ORDERED_REQS[0],), {INLINE_ENV: "1"}, [12, 0, 1, 1, 1, 2048, 64, 0],
              (1, [("imma_quant_compact_u8_gdn_scratch", 2, 256, None), ("serp_r2", 192, 256, 1)])),
             ("d07_preq0_inline1_preserves_cdm9e_serp", (ORDERED_REQS[0],), {PREQ_ENV: "0", INLINE_ENV: "1"}, [0, 1, 1, 1, 1, 2048, 64, 0],

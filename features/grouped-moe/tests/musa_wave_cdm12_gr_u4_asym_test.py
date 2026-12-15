@@ -334,11 +334,11 @@ def _collect_kernel_instantiations(clean_hip: str, kname: str, sig: str) -> List
                 insts.append(env)
     if insts:
         return insts
-    # Fallback conservative grid over common R and G values
+    # Fallback conservative grid over common R and G values (respecting static_assert(R <= 4) on 32x256 finish_up)
     base: Dict[str, int] = {}
     for tp in tparams:
         if tp in ("R", "ROWS", "kRows", "NROWS"):
-            base[tp] = 8
+            base[tp] = 4 if "32x256" in kname else 8
         elif tp in ("G", "GROUP", "kGroup", "ASYM_G", "GROUP_SIZE"):
             base[tp] = 64
         elif tp in ("HC", "kHc"):
@@ -516,10 +516,10 @@ def extract_env_parser_snippet(clean_seams: str, env_name: str = "HERD_MUSA_GR_U
 
 EXPECTED_LAYOUT_CASES: Tuple[Tuple[str, int, int, int, int, int], ...] = (
     # (label, n_in, n_out, group, tail_rows, expected_total_bytes)
-    ("hc_down_g64",  8192,  260,  64, 4, 1_212_432),
-    ("hc_down_g128", 8192,  260, 128, 4, 1_146_896),
-    ("hc_up_g64",     256, 8192,  64, 0, 1_179_648),
-    ("hc_up_g128",    256, 8192, 128, 0, 1_114_112),
+    ("hc_down_g64",  8192,  260,  64, 4, 1_216_592),
+    ("hc_down_g128", 8192,  260, 128, 4, 1_151_056),
+    ("hc_up_g64",     256, 8192,  64, 0, 1_212_416),
+    ("hc_up_g128",    256, 8192, 128, 0, 1_146_880),
 )
 
 ENV_CCT_CASES: Tuple[Tuple[str, Optional[str], Optional[int]], ...] = (
@@ -856,7 +856,7 @@ def _verify_header_layout_bytes_if_present(clean_hpp: str) -> List[str]:
                                 uint32_t w = in_p[p];
                                 int off = kt64 * 64 + p * 16 + k4 * 4;
                                 for (int j = 0; j < 4; ++j) {
-                                    int8_t qs = static_cast<int8_t>((w >> (8 * j)) & 0xffu);
+                                    int qs = int((w >> (8 * j)) & 0xffu) - 128;
                                     double rv = double(W[size_t(L.u4_rows + tr) * size_t(n_in) + size_t(off + j)]);
                                     double gv = double(qs) * double(t_sc[tr]);
                                     tsig += rv * rv;
@@ -1951,10 +1951,14 @@ inline constexpr size_t imma_u4_asym_tail_scales_bytes(int tail_rows) noexcept {
 }
 inline constexpr size_t imma_u4_asym_dense_bytes(int n_in, int n_out, int group, int tail_rows) noexcept {
     const int u4_rows = n_out - tail_rows;
+    const int n_segs = (n_in == 8192) ? 4 : 1;
+    const size_t u4_bias_b = (u4_rows > 0) ? imma_align16(size_t(n_segs) * size_t(u4_rows) * sizeof(float)) : 0u;
+    const size_t tail_bias_b = (tail_rows > 0) ? imma_align16(size_t(n_segs) * size_t(tail_rows) * sizeof(uint32_t)) : 0u;
     return imma_u4_asym_nibbles_bytes(n_in, u4_rows) +
            imma_u4_asym_meta_bytes(n_in, u4_rows, group) +
            imma_u4_asym_tail_bytes(n_in, tail_rows) +
-           imma_u4_asym_tail_scales_bytes(tail_rows);
+           imma_u4_asym_tail_scales_bytes(tail_rows) +
+           u4_bias_b + tail_bias_b;
 }
 
 void imma_pack_u4_asym_matrix(const float* src_f32, uint8_t* dst_buf,
@@ -2178,14 +2182,17 @@ inline ImmaGrAsymLayout imma_gr_asym_layout(int n_in, int n_out, int group_size)
     l.n_in = n_in; l.n_out = n_out; l.group_size = group_size;
     l.u4_rows = (n_out / 64) * 64;
     l.tail_rows = n_out - l.u4_rows;
+    const int n_segs = (n_in == 8192) ? 4 : 1;
     const size_t nib = imma_align16((size_t(l.u4_rows) * size_t(n_in)) >> 1);
     const size_t tail = imma_align16(size_t(l.tail_rows) * size_t(n_in));
     const size_t tsc = (l.tail_rows > 0) ? imma_align16(size_t(l.tail_rows) * 4u) : 0u;
     const size_t meta = imma_align16(size_t(l.u4_rows) * size_t(n_in / group_size) * 4u);
+    const size_t u4b = (l.u4_rows > 0) ? imma_align16(size_t(n_segs) * size_t(l.u4_rows) * 4u) : 0u;
+    const size_t tb = (l.tail_rows > 0) ? imma_align16(size_t(n_segs) * size_t(l.tail_rows) * 4u) : 0u;
     l.tail_off = nib;
     l.tail_scales_off = nib + tail;
     l.meta_off = l.tail_scales_off + tsc;
-    l.total_bytes = l.meta_off + meta;
+    l.total_bytes = l.meta_off + meta + u4b + tb;
     return l;
 }
 void imma_gr_asym_pack_rows(const float* src, uint8_t* dst, int n_in, int n_out, int group, int tail_rows);

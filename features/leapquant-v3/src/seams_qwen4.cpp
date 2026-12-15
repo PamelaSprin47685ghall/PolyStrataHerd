@@ -31,6 +31,10 @@ bool gdn_mma_step_sigmoid(float*, float*, float*, const float*, const float*, fl
 #if defined(__MUSA_BUILD__)
 #include <dlfcn.h>
 extern "C" bool herd_imma_has_u4_dense(const void* ptr) noexcept __attribute__((weak));
+extern "C" __attribute__((weak)) bool herd_imma_can_perhead128_wo(
+    const void* wo_p, int n_in, int n_out, int rows) noexcept;
+extern "C" __attribute__((weak)) void herd_imma_arm_pending_perhead128(
+    const void* expected_x, void* q8_buf, int n_in, int rows, void* stream) noexcept;
 extern "C" __attribute__((weak)) bool herd_imma_gdn_mixed2_conv_gates_r1(
     const void* wqkv_gate_p, float wqkv_scale, int wqkv_n_in, int wqkv_n_out,
     const void* ba_p, float ba_scale, int ba_n_in, int ba_n_out,
@@ -80,6 +84,32 @@ extern "C" __attribute__((weak)) bool herd_imma_u4_dense_gdn_scale_gate_decode(
     const float* x_raw, const float* ss, const float* o_norm,
     const float* z_base, std::size_t z_row_stride, bool output_sigmoid,
     float* y, int rows, float eps, void* stream) noexcept;
+extern "C" __attribute__((weak)) bool herd_imma_rec_state_banks(
+    const void* engine, float** out_cur_base, float** out_alt_base) noexcept;
+extern "C" __attribute__((weak)) bool herd_imma_packed_dparity_ptr(
+    const void* engine, const std::uint8_t** out_d_parity) noexcept;
+namespace {
+std::atomic<bool> g_q4_rec_pingpong_ready{false};
+} // namespace
+extern "C" __attribute__((visibility("default"))) bool herd_leapquant_qwen4_rec_pingpong_ready() noexcept {
+    return g_q4_rec_pingpong_ready.load(std::memory_order_acquire);
+}
+extern "C" __attribute__((visibility("default"))) bool herd_leapquant_qwen4_dparity_ready() noexcept {
+    return g_q4_rec_pingpong_ready.load(std::memory_order_acquire);
+}
+namespace {
+const std::uint8_t* resolve_packed_dparity_ptr(const void* engine) noexcept {
+    using PackedDParityFn = bool (*)(const void*, const std::uint8_t**) noexcept;
+    static const PackedDParityFn cached_fn = []() noexcept -> PackedDParityFn {
+        if (&herd_imma_packed_dparity_ptr != nullptr) return &herd_imma_packed_dparity_ptr;
+        return reinterpret_cast<PackedDParityFn>(dlsym(RTLD_DEFAULT, "herd_imma_packed_dparity_ptr"));
+    }();
+    const PackedDParityFn fn =
+        (&herd_imma_packed_dparity_ptr != nullptr) ? &herd_imma_packed_dparity_ptr : cached_fn;
+    const std::uint8_t* d_parity = nullptr;
+    return (fn != nullptr && fn(engine, &d_parity)) ? d_parity : nullptr;
+}
+} // namespace
 #endif
 
 namespace herd::batch_copy {
@@ -191,6 +221,41 @@ bool musa_gdn_vsplit_gate_in_splitv_enabled() noexcept {
         std::abort();
     }();
     return enabled;
+}
+
+// Wave X4-A + Wave X8-D: Fail-closed PerHead128 wo fusion switch (default ON = 1/unset/"";
+// S80 11-arm ablation: beat -117..-259 us across all workloads, b4_mix +6.87 tok/s, 0-ULP; =0 disables).
+bool musa_wo_perhead128_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_WO_PERHEAD128");
+        if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        std::fprintf(stderr,
+                     "[herd-musa] invalid HERD_MUSA_WO_PERHEAD128='%s' "
+                     "(expected 0|1); refusing to guess\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
+using CanPerHead128WoFn = bool (*)(const void*, int, int, int) noexcept;
+using ArmPendingPerHead128Fn = void (*)(const void*, void*, int, int, void*) noexcept;
+
+CanPerHead128WoFn resolve_can_perhead128_wo() noexcept {
+    static const CanPerHead128WoFn fn = []() noexcept -> CanPerHead128WoFn {
+        if (&herd_imma_can_perhead128_wo != nullptr) return &herd_imma_can_perhead128_wo;
+        return reinterpret_cast<CanPerHead128WoFn>(dlsym(RTLD_DEFAULT, "herd_imma_can_perhead128_wo"));
+    }();
+    return fn;
+}
+
+ArmPendingPerHead128Fn resolve_arm_pending_perhead128() noexcept {
+    static const ArmPendingPerHead128Fn fn = []() noexcept -> ArmPendingPerHead128Fn {
+        if (&herd_imma_arm_pending_perhead128 != nullptr) return &herd_imma_arm_pending_perhead128;
+        return reinterpret_cast<ArmPendingPerHead128Fn>(dlsym(RTLD_DEFAULT, "herd_imma_arm_pending_perhead128"));
+    }();
+    return fn;
 }
 
 using HasU4GdnScaleWoFn = bool (*)(const void*, int, int, int) noexcept;
@@ -536,6 +601,48 @@ void prepare_ple_q4(Qwen4* e, const std::int32_t* tokens, int n, bool async_stre
     q4_ple_pending = pending;
 }
 
+struct Q4RecStateBanks {
+    float* cur_base = nullptr;
+    float* alt_base = nullptr;
+    bool overridden = false;
+};
+
+inline Q4RecStateBanks resolve_q4_rec_state_banks(const Qwen4* e) noexcept {
+    Q4RecStateBanks b{};
+#if defined(__MUSA_BUILD__)
+    if (!e || e->rows_of_ != nullptr || e->state_ == nullptr) return b;
+    using BanksFn = bool (*)(const void*, float**, float**) noexcept;
+    static const BanksFn cached_fn = []() noexcept -> BanksFn {
+        if (herd_imma_rec_state_banks != nullptr) return &herd_imma_rec_state_banks;
+        return reinterpret_cast<BanksFn>(dlsym(RTLD_DEFAULT, "herd_imma_rec_state_banks"));
+    }();
+    const BanksFn fn = (herd_imma_rec_state_banks != nullptr) ? &herd_imma_rec_state_banks : cached_fn;
+    if (fn != nullptr) {
+        float* cur = nullptr;
+        float* alt = nullptr;
+        if (fn(e, &cur, &alt) && cur != nullptr && alt != nullptr) {
+            b.cur_base = cur;
+            b.alt_base = alt;
+            b.overridden = true;
+        }
+    }
+#else
+    (void)e;
+#endif
+    return b;
+}
+
+inline float* q4_bank_cur_ptr(const Qwen4* e, const Q4RecStateBanks& banks, float* p) noexcept {
+    if (!p) return nullptr;
+    return banks.overridden ? (banks.cur_base + (p - e->state_)) : p;
+}
+
+inline float* q4_bank_snap_ptr(const Qwen4* e, const Q4RecStateBanks& banks, float* p) noexcept {
+    if (!p || !e->snap_bits_) return nullptr;
+    float* const base = banks.overridden ? banks.alt_base : e->snap_at_;
+    return base ? (base + (p - e->state_)) : nullptr;
+}
+
 void ple_q4(Qwen4* e, Qwen4::Block& b, int n) {
     const VerifyBatch* graph_verifier = nullptr;
     int graph_slots = 0;
@@ -543,6 +650,88 @@ void ple_q4(Qwen4* e, Qwen4::Block& b, int n) {
     herd::leapquant::detail::get_batch_verifier_state(graph_verifier, graph_slots, chain_rows);
     const bool cohort = herd::batch_copy::in_cohort && herd::batch_copy::in_cohort(*e);
     if (!chain_rows && !graph_verifier && !cohort) {
+#if defined(__MUSA_BUILD__)
+        const Q4RecStateBanks banks = resolve_q4_rec_state_banks(e);
+        if (banks.overridden && !e->rows_of_ && b.ple_hist != nullptr) {
+            if (!e->recording_) {
+                if (e->ple_prepared_rows_ >= n) {
+                    if (e->ple_wait_needed_) {
+                        if (e->ev_ple_) {
+                            (void)cudaStreamWaitEvent(static_cast<cudaStream_t>(e->st_),
+                                                      static_cast<cudaEvent_t>(e->ev_ple_), 0);
+                        } else {
+                            herd::leapquant::leap_gdn_stream_sync(e->ple_stream_);
+                        }
+                        e->ple_wait_needed_ = false;
+                    }
+                    e->ple_prepared_rows_ -= n;
+                } else {
+                    e->prepare_ple(e->tok_, n, false);
+                    e->ple_prepared_rows_ = 0;
+                }
+            }
+            e->lin_pair(b.ple_key, b.ple_value, e->ple_emb_, e->ple_k_, e->ple_v_, n, nullptr);
+            strata::poly::q4_ple_gate_norm(e->ple_k_, e->ple_v_, e->r_,
+                strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
+                strata::poly::fp(b.ple_norm_conv), e->ple_gated_, e->ple_conv_in_,
+                e->n_embd_, e->hc_, n, e->rms_eps_, e->st_);
+            strata::poly::q4_ple_conv_res(e->ple_conv_in_, e->ple_gated_, strata::poly::fp(b.ple_conv1d),
+                q4_bank_cur_ptr(e, banks, b.ple_hist), e->r_, e->hc_dim_, e->ple_conv_k_, e->ple_dil_,
+                n, e->st_, q4_bank_snap_ptr(e, banks, b.ple_hist), e->rec_n_, e->snap_bits_);
+            return;
+        }
+        if (e->rows_of_ != nullptr && b.ple_hist != nullptr && n >= 1 && n <= 8) {
+            const std::uint8_t* const d_parity = resolve_packed_dparity_ptr(e);
+            if (d_parity != nullptr) {
+                herd::leapquant::SeqBatch batch;
+                batch.n = 0;
+                bool valid_seq_rows = true;
+                int i = 0;
+                for (int m; i < n && batch.n < 4; i += m) {
+                    const int seq = e->rows_of_[i].seq;
+                    m = (i + 1 < n && e->rows_of_[i + 1].seq == seq) ? 2 : 1;
+                    if (i + m < n && e->rows_of_[i + m].seq == seq) {
+                        valid_seq_rows = false;
+                        break;
+                    }
+                    float* snap = e->rows_of_[i].snap;
+                    batch.first[batch.n] = i;
+                    batch.rows[batch.n] = m;
+                    batch.state[batch.n] = e->seq_state(seq, b.ple_hist);
+                    batch.snap[batch.n] = snap ? (snap + (b.ple_hist - e->state_)) : nullptr;
+                    ++batch.n;
+                }
+                if (valid_seq_rows && i == n && batch.n >= 1 && batch.n <= 4) {
+                    if (!e->recording_) {
+                        if (e->ple_prepared_rows_ >= n) {
+                            if (e->ple_wait_needed_) {
+                                if (e->ev_ple_) {
+                                    (void)cudaStreamWaitEvent(static_cast<cudaStream_t>(e->st_),
+                                                              static_cast<cudaEvent_t>(e->ev_ple_), 0);
+                                } else {
+                                    herd::leapquant::leap_gdn_stream_sync(e->ple_stream_);
+                                }
+                                e->ple_wait_needed_ = false;
+                            }
+                            e->ple_prepared_rows_ -= n;
+                        } else {
+                            e->prepare_ple(e->tok_, n, false);
+                            e->ple_prepared_rows_ = 0;
+                        }
+                    }
+                    e->lin_pair(b.ple_key, b.ple_value, e->ple_emb_, e->ple_k_, e->ple_v_, n, nullptr);
+                    strata::poly::q4_ple_gate_norm(e->ple_k_, e->ple_v_, e->r_,
+                        strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
+                        strata::poly::fp(b.ple_norm_conv), e->ple_gated_, e->ple_conv_in_,
+                        e->n_embd_, e->hc_, n, e->rms_eps_, e->st_);
+                    herd::leapquant::leap_q4_ple_conv_res_seqs4_dparity(
+                        e->ple_conv_in_, e->ple_gated_, strata::poly::fp(b.ple_conv1d),
+                        batch, d_parity, e->r_, e->hc_dim_, e->ple_conv_k_, e->ple_dil_, e->st_);
+                    return;
+                }
+            }
+        }
+#endif
         ple_orig(e, b, n);
         return;
     }
@@ -639,6 +828,11 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     void* const wo_q8 = q_wo ? e->q8_ : nullptr;
 
     const bool raw_fp16 = musa_gdn_raw_fp16_enabled(e);
+    const Q4RecStateBanks rec_banks = resolve_q4_rec_state_banks(e);
+    float* const cur_past = q4_bank_cur_ptr(e, rec_banks, b.past);
+    float* const snap_past = q4_bank_snap_ptr(e, rec_banks, b.past);
+    float* const cur_s = q4_bank_cur_ptr(e, rec_banks, b.s);
+    float* const snap_s = q4_bank_snap_ptr(e, rec_banks, b.s);
 
     if (!e->rows_of_ && b.wqkv_gate.p && b.beta_alpha.p &&
         e->s_dim_ == herd::leapquant::kHeadDim && n < 16) {
@@ -684,10 +878,10 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                     b.wqkv_gate.p, b.wqkv_gate.scale, int(b.wqkv_gate.n_in), int(b.wqkv_gate.n_out),
                     b.beta_alpha.p, b.beta_alpha.scale, int(b.beta_alpha.n_in), int(b.beta_alpha.n_out),
                     e->xn_, e->qkv_gate_,
-                    strata::poly::fp(b.conv), b.past, e->qkv_,
+                    strata::poly::fp(b.conv), cur_past, e->qkv_,
                     strata::poly::fp(b.dt), strata::poly::fp(b.a), e->alpha_, e->beta_,
                     e->k_heads_, e->v_heads_,
-                    e->snap_bits_ ? e->snap_at_ + (b.past - e->state_) : nullptr,
+                    snap_past,
                     e->rec_n_, e->snap_bits_, e->st_);
             } else {
                 const GdnMixedConvRnFn fn =
@@ -696,10 +890,10 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                     b.wqkv_gate.p, b.wqkv_gate.scale, int(b.wqkv_gate.n_in), int(b.wqkv_gate.n_out),
                     b.beta_alpha.p, b.beta_alpha.scale, int(b.beta_alpha.n_in), int(b.beta_alpha.n_out),
                     e->xn_, n, e->qkv_gate_,
-                    strata::poly::fp(b.conv), b.past, e->qkv_,
+                    strata::poly::fp(b.conv), cur_past, e->qkv_,
                     strata::poly::fp(b.dt), strata::poly::fp(b.a), e->alpha_, e->beta_,
                     e->k_heads_, e->v_heads_,
-                    e->snap_bits_ ? e->snap_at_ + (b.past - e->state_) : nullptr,
+                    snap_past,
                     e->rec_n_, e->snap_bits_, e->st_);
             }
             if (fused_ok) {
@@ -717,9 +911,9 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                     const std::size_t qg_stride = std::size_t(conv_dim + e->v_heads_ * e->s_dim_);
                     herd::leapquant::leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
                         use_exact_gate ? nullptr : e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
-                        b.s, use_exact_gate ? nullptr : strata::poly::fp(b.o_norm), e->gated_, ss_buf,
+                        cur_s, use_exact_gate ? nullptr : strata::poly::fp(b.o_norm), e->gated_, ss_buf,
                         e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                        e->snap_bits_ ? e->snap_at_ + (b.s - e->state_) : nullptr,
+                        snap_s,
                         e->rec_n_, e->snap_bits_, cfg.output_sigmoid, vsplit_wo);
                     const bool ok = use_exact_gate
                         ? musa_gdn_vsplit_wo_gate_decode(
@@ -736,20 +930,32 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                     }
                     return;
                 }
+                const CanPerHead128WoFn can_ph128 = resolve_can_perhead128_wo();
+                const ArmPendingPerHead128Fn arm_ph128 = resolve_arm_pending_perhead128();
+                const bool use_ph128 = musa_wo_perhead128_enabled() && raw_wo_q8 == nullptr &&
+                    !e->opt_.dump && e->q8_ != nullptr && n >= 1 && n <= 8 &&
+                    (e->v_heads_ * e->s_dim_ == int(b.wo.n_in)) &&
+                    can_ph128 != nullptr && arm_ph128 != nullptr &&
+                    can_ph128(b.wo.p, int(b.wo.n_in), int(b.wo.n_out), n);
+                void* const gdn_out_q = use_ph128 ? e->q8_ : raw_wo_q8;
+                float* const gdn_out_fp32 = use_ph128 ? nullptr : e->gated_;
                 if (n == 1) {
                     herd::leapquant::leap_q4_gdn_raw_fp16_state_only_r1(
                         e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
-                        b.s, strata::poly::fp(b.o_norm), e->gated_, raw_wo_q8,
+                        cur_s, strata::poly::fp(b.o_norm), gdn_out_fp32, gdn_out_q,
                         e->s_dim_, e->v_heads_, e->k_heads_, e->rms_eps_, e->st_,
-                        e->snap_bits_ ? e->snap_at_ + (b.s - e->state_) : nullptr,
-                        e->rec_n_, e->snap_bits_, cfg.output_sigmoid);
+                        snap_s,
+                        e->rec_n_, e->snap_bits_, cfg.output_sigmoid, use_ph128);
                 } else {
                     herd::leapquant::leap_q4_gdn_raw_fp16_state_only_rN(
                         e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
-                        b.s, strata::poly::fp(b.o_norm), e->gated_, raw_wo_q8,
+                        cur_s, strata::poly::fp(b.o_norm), gdn_out_fp32, gdn_out_q,
                         e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                        e->snap_bits_ ? e->snap_at_ + (b.s - e->state_) : nullptr,
-                        e->rec_n_, e->snap_bits_, cfg.output_sigmoid);
+                        snap_s,
+                        e->rec_n_, e->snap_bits_, cfg.output_sigmoid, use_ph128);
+                }
+                if (use_ph128) {
+                    arm_ph128(e->gated_, e->q8_, int(b.wo.n_in), n, e->st_);
                 }
                 e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
                 return;
@@ -766,24 +972,24 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         if (raw_fp16) {
             void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
             herd::leapquant::leap_q4_gdn_raw_fp16_decode_fused(
-                e->qkv_gate_, e->beta_alpha_, strata::poly::fp(b.conv), b.past,
+                e->qkv_gate_, e->beta_alpha_, strata::poly::fp(b.conv), cur_past,
                 e->qkv_, e->alpha_, e->beta_, strata::poly::fp(b.dt), strata::poly::fp(b.a),
-                b.s, strata::poly::fp(b.o_norm), e->gated_, raw_wo_q8,
+                cur_s, strata::poly::fp(b.o_norm), e->gated_, raw_wo_q8,
                 e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                e->snap_bits_ ? e->snap_at_ + (b.past - e->state_) : nullptr,
-                e->snap_bits_ ? e->snap_at_ + (b.s - e->state_) : nullptr,
+                snap_past,
+                snap_s,
                 e->rec_n_, e->snap_bits_, cfg.output_sigmoid);
             e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
             return;
         }
 #endif
         herd::leapquant::leap_q4_gdn_decode_fused(
-            e->qkv_gate_, e->beta_alpha_, strata::poly::fp(b.conv), b.past,
+            e->qkv_gate_, e->beta_alpha_, strata::poly::fp(b.conv), cur_past,
             e->qkv_, e->alpha_, e->beta_, strata::poly::fp(b.dt), strata::poly::fp(b.a),
-            b.s, strata::poly::fp(b.o_norm), e->gated_, wo_q8,
+            cur_s, strata::poly::fp(b.o_norm), e->gated_, wo_q8,
             e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-            e->snap_bits_ ? e->snap_at_ + (b.past - e->state_) : nullptr,
-            e->snap_bits_ ? e->snap_at_ + (b.s - e->state_) : nullptr,
+            snap_past,
+            snap_s,
             e->rec_n_, e->snap_bits_, cfg, need_repair);
         e->lin(b.wo, e->gated_, e->ao_, n, wo_q8);
         return;
@@ -846,7 +1052,46 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                 (herd_imma_gdn_mixed2_conv_gates_seqs4 != nullptr)
                     ? &herd_imma_gdn_mixed2_conv_gates_seqs4
                     : gdn_mixed2_conv_seqs4;
-            if (fn != nullptr && fn(
+            const std::uint8_t* const d_parity = resolve_packed_dparity_ptr(e);
+            if (d_parity != nullptr) {
+                if (fn != nullptr && fn(
+                        b.wqkv_gate.p, b.wqkv_gate.scale, int(b.wqkv_gate.n_in), int(b.wqkv_gate.n_out),
+                        b.beta_alpha.p, b.beta_alpha.scale, int(b.beta_alpha.n_in), int(b.beta_alpha.n_out),
+                        e->xn_, n, e->qkv_gate_,
+                        strata::poly::fp(b.conv),
+                        conv.n, conv.first, conv.rows, conv.state, conv.snap,
+                        e->qkv_,
+                        strata::poly::fp(b.dt), strata::poly::fp(b.a), e->alpha_, e->beta_,
+                        e->k_heads_, e->v_heads_,
+                        e->st_)) {
+                    herd::leapquant::SeqBatch batch;
+                    batch.n = conv.n;
+                    std::copy(conv.first, conv.first + conv.n, batch.first);
+                    std::copy(conv.rows, conv.rows + conv.n, batch.rows);
+                    std::copy(delta.state, delta.state + delta.n, batch.state);
+                    std::copy(delta.snap, delta.snap + delta.n, batch.snap);
+                    void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
+                    const CanPerHead128WoFn can_ph128 = resolve_can_perhead128_wo();
+                    const ArmPendingPerHead128Fn arm_ph128 = resolve_arm_pending_perhead128();
+                    const bool use_ph128 = musa_wo_perhead128_enabled() && raw_wo_q8 == nullptr &&
+                        !e->opt_.dump && e->q8_ != nullptr && n >= 1 && n <= 8 &&
+                        (e->v_heads_ * e->s_dim_ == int(b.wo.n_in)) &&
+                        can_ph128 != nullptr && arm_ph128 != nullptr &&
+                        can_ph128(b.wo.p, int(b.wo.n_in), int(b.wo.n_out), n);
+                    void* const gdn_out_q = use_ph128 ? e->q8_ : raw_wo_q8;
+                    float* const gdn_out_fp32 = use_ph128 ? nullptr : e->gated_;
+                    herd::leapquant::leap_q4_gdn_raw_fp16_state_only_seqs4_dparity(
+                        e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
+                        batch, d_parity, strata::poly::fp(b.o_norm), gdn_out_fp32, gdn_out_q,
+                        e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
+                        cfg.output_sigmoid, use_ph128);
+                    if (use_ph128) {
+                        arm_ph128(e->gated_, e->q8_, int(b.wo.n_in), n, e->st_);
+                    }
+                    e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
+                    return;
+                }
+            } else if (fn != nullptr && fn(
                     b.wqkv_gate.p, b.wqkv_gate.scale, int(b.wqkv_gate.n_in), int(b.wqkv_gate.n_out),
                     b.beta_alpha.p, b.beta_alpha.scale, int(b.beta_alpha.n_in), int(b.beta_alpha.n_out),
                     e->xn_, n, e->qkv_gate_,
@@ -863,11 +1108,23 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                 std::copy(delta.state, delta.state + delta.n, batch.state);
                 std::copy(delta.snap, delta.snap + delta.n, batch.snap);
                 void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
+                const CanPerHead128WoFn can_ph128 = resolve_can_perhead128_wo();
+                const ArmPendingPerHead128Fn arm_ph128 = resolve_arm_pending_perhead128();
+                const bool use_ph128 = musa_wo_perhead128_enabled() && raw_wo_q8 == nullptr &&
+                    !e->opt_.dump && e->q8_ != nullptr && n >= 1 && n <= 8 &&
+                    (e->v_heads_ * e->s_dim_ == int(b.wo.n_in)) &&
+                    can_ph128 != nullptr && arm_ph128 != nullptr &&
+                    can_ph128(b.wo.p, int(b.wo.n_in), int(b.wo.n_out), n);
+                void* const gdn_out_q = use_ph128 ? e->q8_ : raw_wo_q8;
+                float* const gdn_out_fp32 = use_ph128 ? nullptr : e->gated_;
                 herd::leapquant::leap_q4_gdn_raw_fp16_state_only_seqs4(
                     e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
-                    batch, strata::poly::fp(b.o_norm), e->gated_, raw_wo_q8,
+                    batch, strata::poly::fp(b.o_norm), gdn_out_fp32, gdn_out_q,
                     e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                    cfg.output_sigmoid);
+                    cfg.output_sigmoid, use_ph128);
+                if (use_ph128) {
+                    arm_ph128(e->gated_, e->q8_, int(b.wo.n_in), n, e->st_);
+                }
                 e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
                 return;
             }
@@ -1121,8 +1378,8 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         return;
     }
 
-    strata::poly::conv4_silu(proj, b.past, strata::poly::fp(b.conv), e->qkv_, e->conv_dim_, n, e->st_,
-        e->snap_bits_ ? e->snap_at_ + (b.past - e->state_) : nullptr, e->rec_n_, e->snap_bits_);
+    strata::poly::conv4_silu(proj, cur_past, strata::poly::fp(b.conv), e->qkv_, e->conv_dim_, n, e->st_,
+        snap_past, e->rec_n_, e->snap_bits_);
     if (n >= 32 && !e->snap_bits_ && !e->recording_) {
         const auto slot = acquire_q4_prefill_slot(e);
 #if defined(__MUSA_BUILD__)
@@ -1130,11 +1387,11 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
             auto* state_fp32 = static_cast<float*>(slot.ptr);
             void* wy_ws = state_fp32 + std::size_t(e->v_heads_) *
                           (std::size_t(herd::leapquant::kHeadDim) * herd::leapquant::kHeadDim);
-            herd::leapquant::leap_gdn_raw_fp16_to_fp32(b.s, state_fp32, e->v_heads_, e->s_dim_, e->st_);
+            herd::leapquant::leap_gdn_raw_fp16_to_fp32(cur_s, state_fp32, e->v_heads_, e->s_dim_, e->st_);
             herd::leapquant::leap_gdn_prefill_fp32(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
                 strata::poly::fp(b.a), state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
                 e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
-            herd::leapquant::leap_gdn_fp32_to_raw_fp16(state_fp32, b.s, e->v_heads_, e->s_dim_, e->st_);
+            herd::leapquant::leap_gdn_fp32_to_raw_fp16(state_fp32, cur_s, e->v_heads_, e->s_dim_, e->st_);
             e->lin(b.wo, e->gated_, e->ao_, n);
             return;
         }
@@ -1142,18 +1399,18 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
         if (e->gdn_mma_.enabled() && strata::poly::gdn_mma_step_sigmoid) {
             auto* state_fp32 = static_cast<float*>(slot.ptr);
-            herd::leapquant::leap_gdn_materialize(b.s, state_fp32, e->v_heads_, e->s_dim_, e->st_);
+            herd::leapquant::leap_gdn_materialize(cur_s, state_fp32, e->v_heads_, e->s_dim_, e->st_);
             if (strata::poly::gdn_mma_step_sigmoid(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
                     strata::poly::fp(b.a), state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
                     e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, false)) {
-                herd::leapquant::leap_gdn_upgrade_from_fp32(state_fp32, b.s, e->v_heads_, e->s_dim_, cfg, e->st_);
+                herd::leapquant::leap_gdn_upgrade_from_fp32(state_fp32, cur_s, e->v_heads_, e->s_dim_, cfg, e->st_);
                 e->lin(b.wo, e->gated_, e->ao_, n);
                 return;
             }
         }
 #endif
         herd::leapquant::leap_gdn_prefill_with_workspace(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
-            strata::poly::fp(b.a), b.s, z, strata::poly::fp(b.o_norm), e->gated_,
+            strata::poly::fp(b.a), cur_s, z, strata::poly::fp(b.o_norm), e->gated_,
             e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, cfg, slot.ptr, slot.bytes);
         e->lin(b.wo, e->gated_, e->ao_, n);
     } else {
@@ -1161,18 +1418,18 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         if (raw_fp16) {
             void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
             herd::leapquant::leap_gdn_raw_fp16_step(
-                e->qkv_, alpha, beta, strata::poly::fp(b.dt), strata::poly::fp(b.a), b.s,
+                e->qkv_, alpha, beta, strata::poly::fp(b.dt), strata::poly::fp(b.a), cur_s,
                 z, strata::poly::fp(b.o_norm), e->gated_, e->s_dim_, e->v_heads_, e->k_heads_, n,
-                e->rms_eps_, e->st_, e->snap_bits_ ? e->snap_at_ + (b.s - e->state_) : nullptr,
+                e->rms_eps_, e->st_, snap_s,
                 e->rec_n_, e->snap_bits_, cfg.output_sigmoid, raw_wo_q8);
             e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
             return;
         }
 #endif
         (void)raw_fp16;
-        step(e->qkv_, alpha, beta, strata::poly::fp(b.dt), strata::poly::fp(b.a), b.s,
+        step(e->qkv_, alpha, beta, strata::poly::fp(b.dt), strata::poly::fp(b.a), cur_s,
             z, strata::poly::fp(b.o_norm), e->gated_, e->s_dim_, e->v_heads_, e->k_heads_, n,
-            e->rms_eps_, e->st_, e->snap_bits_ ? e->snap_at_ + (b.s - e->state_) : nullptr,
+            e->rms_eps_, e->st_, snap_s,
             e->rec_n_, e->snap_bits_, wo_q8);
         e->lin(b.wo, e->gated_, e->ao_, n, wo_q8);
     }
@@ -1366,6 +1623,9 @@ int install_qwen4_seams() {
             std::abort();
         }
     }
+#if defined(__MUSA_BUILD__)
+    g_q4_rec_pingpong_ready.store(true, std::memory_order_release);
+#endif
     std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 sigmoid GDN compact state active (+ batch verify, %zu B/head)\n",
                  herd::leapquant::kPackedHeadBytes);
     return int(std::size(entries)) + herd::qwen4_cache::register_allocator("leapquant-v3");

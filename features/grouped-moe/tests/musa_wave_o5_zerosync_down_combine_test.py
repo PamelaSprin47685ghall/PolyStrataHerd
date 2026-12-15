@@ -161,8 +161,11 @@ def witness():
     host = host.replace('std::array<Lane, threads> lanes;', 'std::vector<Lane> lanes;')
     host = host.replace('int base = threads - warp_size', 'int base = int(cta->lanes.size()) - warp_size')
     src = re.sub(r'//[^\n]*|/\*.*?\*/', '', CTA['SRC'].read_text(), flags=re.S)
-    code = [CTA['definition'](src, name) for name in (
-        'u4_block_max_128_shfl', 'u4_block_sum_128_shfl', 'u4_pack4_u8',
+    m_red = re.search(r'union\s+U4Red128Smem\s*\{[^}]*\};', src)
+    red_decl = [m_red.group(0)] if m_red else []
+    code = red_decl + [CTA['definition'](src, name) for name in (
+        'u4_block_max_128_shfl', 'u4_block_sum_128_shfl',
+        'u4_block_max_128_smem', 'u4_block_sum_128_smem', 'u4_pack4_u8',
         'imma_u4_quant_h512_batch_kernel', 'u4_down_warp_dot', KERNEL)]
     order = CTA['mutate'](code[-1], r'int k = 0; k < Rows \* 8; \+\+k\) \{',
                           'int j = 0; j < Rows * 8; ++j) { const int k = j < 8 ? j : 23 - j;')

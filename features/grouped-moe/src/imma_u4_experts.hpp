@@ -167,8 +167,43 @@ size_t imma_u4_x_per256_bytes(int n_in, int rows) noexcept;
 
 // U4 Dense Decode (rows 1..32) & Prefill (rows >= 1):
 //   Wave F Direct-Reg Contig64 Decode (hits 366 GB/s = 98.2% S80 peak!) + prequant shared-X path.
+// Wave X4-A: Zero-alloc Per-Head 128-element compact U8 activation view reusing existing e->q8_
+// (n_in=4096 -> 4,096 + 128 + 128 = 4,352 B <= 4,608 B Q8_1;
+//  n_in=2048 -> 2,048 + 64 + 64 = 2,176 B <= 2,304 B Q8_1).
+constexpr size_t kPerHead128RowBytes = 4352u;
+inline constexpr size_t imma_ph128_row_bytes(int n_in) noexcept {
+    return size_t(n_in) + size_t(n_in >> 7) * (sizeof(float) + sizeof(int32_t));
+}
+static_assert(imma_ph128_row_bytes(4096) == 4352u && imma_ph128_row_bytes(4096) <= 4608u,
+              "PerHead128 row layout (n_in=4096) must fit inside existing Q8_1 row buffer (4,608 B)");
+static_assert(imma_ph128_row_bytes(2048) == 2176u && imma_ph128_row_bytes(2048) <= 2304u,
+              "PerHead128 row layout (n_in=2048) must fit inside existing Q8_1 row buffer (2,304 B)");
+
+struct ImmaPerHead128X {
+    const uint32_t* x_u32 = nullptr;   // [rows, n_in / 4] packed u8 codes (+128 offset)
+    const float*    h_scale = nullptr; // [rows, n_in / 128] per-128-dim block scale
+    const int32_t*  h_bias = nullptr;  // [rows, n_in / 128] = 131072 - (h_sum << 3)
+    int n_in = 0;
+    int rows = 0;
+};
+
+inline ImmaPerHead128X imma_ph128_view_from_q8(const void* q8_buf, int n_in, int rows) noexcept {
+    const auto* base = static_cast<const uint8_t*>(q8_buf);
+    const size_t u8_bytes = size_t(rows) * size_t(n_in);
+    const size_t sc_bytes = size_t(rows) * size_t(n_in >> 7) * sizeof(float);
+    ImmaPerHead128X v{};
+    v.x_u32   = reinterpret_cast<const uint32_t*>(base);
+    v.h_scale = reinterpret_cast<const float*>(base + u8_bytes);
+    v.h_bias  = reinterpret_cast<const int32_t*>(base + u8_bytes + sc_bytes);
+    v.n_in = n_in;
+    v.rows = rows;
+    return v;
+}
+
 bool imma_u4_dense_decode_prequant(const ImmaU4DenseMeta& w, const ImmaCompactX& cx, float* y,
                                    void* stream, float out_scale = 1.0f);
+bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead128X& px, float* y,
+                                     void* stream, float out_scale = 1.0f);
 bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, float* y, int rows, void* stream,
                           void* x_scratch, size_t x_scratch_bytes, const void* xq = nullptr, float out_scale = 1.0f);
 bool imma_u4_dense_decode_mulsig(const ImmaU4DenseMeta& w, const float* att, const float* qg,

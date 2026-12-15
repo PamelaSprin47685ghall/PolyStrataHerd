@@ -946,9 +946,11 @@ def audit_wave_m10b2b_source(raw_src: str) -> Tuple[List[Tuple[str, str]], Dict[
         _, q_params, q_body = fn_q
         if "float2" not in q_body:
             errs.append(("R01.float2", "u3_quant_h512_256t must vector-load float2 (256T x 2 = 512 elems)"))
-        m_bmax = re.search(r"\bu4_block_max_256_shfl\s*\(", q_body)
+        m_bmax = re.search(r"\bu4_block_max_256_shfl\s*\(", q_body) or re.search(
+            r"\brow_amax\s*=[^;]*s_wmax\s*\[", q_body
+        )
         if not m_bmax:
-            errs.append(("R01.block_max", "u3_quant_h512_256t must call `u4_block_max_256_shfl`"))
+            errs.append(("R01.block_max", "u3_quant_h512_256t must call `u4_block_max_256_shfl` or 0-shfl `row_amax` SMEM reduction"))
         else:
             # Find first write to wsum parameter (4th arg)
             q_plist = [p.strip() for p in q_params.split(",")]
@@ -1004,8 +1006,12 @@ def audit_wave_m10b2b_source(raw_src: str) -> Tuple[List[Tuple[str, str]], Dict[
             errs.append(("R02.shared_early_exit", "u3 down_fw256_r128 must have `if constexpr (HAS_SHARED)` early-exit shared branch"))
         if not (re.search(r">>\s*7\b", body) and re.search(r"(?:\*\s*2|<<\s*1)\s*\)?\s*\+", body)):
             errs.append(("R02.b64_mapping", "u3 down_fw256_r128 routed path must map `sub = tid >> 7`, `b64 = bx * 2 + sub`"))
-        if not (re.search(r"256u?\s*\*\s*896u?|229376u?", body) and re.search(r"__shfl_xor_sync\s*\([^,]+,\s*\w+\s*,\s*1\s*\)", body)):
-            errs.append(("R02.dequant_shfl", "u3 down_fw256_r128 routed path missing U3 meta dequant formula or lane-1 shuffle"))
+        has_lane1_red = bool(
+            re.search(r"__shfl_xor_sync\s*\([^,]+,\s*\w+\s*,\s*1\s*\)", body)
+            or re.search(r"\(\s*f\s*\+\s*reinterpret_cast<\s*const\s+float\s*\*\s*>\s*\(\s*sh\s*\)\s*\[\s*tid\s*>>\s*1\s*\]\s*\)", body)
+        )
+        if not (re.search(r"256u?\s*\*\s*896u?|229376u?", body) and has_lane1_red):
+            errs.append(("R02.dequant_shfl", "u3 down_fw256_r128 routed path missing U3 meta dequant formula or 2-lane reduction"))
 
     # ---------------- R03: imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel ----------------
     fn_gu = extract_function(code, "imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel")
@@ -1096,8 +1102,12 @@ def audit_wave_m10b2b_source(raw_src: str) -> Tuple[List[Tuple[str, str]], Dict[
             q_calls_rt = re.findall(r"u3_quant_h512_256t\s*\(([^;]+?)\)\s*;", routed_dn, re.S)
             if not any(re.search(r",\s*true\s*,", c) for c in q_calls_rt):
                 errs.append(("R05.routed_pad65_true", "u3 down_fw256_dedup routed path must call `u3_quant_h512_256t(..., true, ...)` (pad65=true)"))
-        if not (re.search(r"256u?\s*\*\s*896u?|229376u?", routed_dn) and re.search(r"__shfl_xor_sync\s*\([^,]+,\s*\w+\s*,\s*1\s*\)", routed_dn)):
-            errs.append(("R05.dequant_shfl", "u3 down_fw256_dedup routed path missing U3 meta dequant formula or lane-1 shuffle"))
+        has_dn_lane1_red = bool(
+            re.search(r"__shfl_xor_sync\s*\([^,]+,\s*\w+\s*,\s*1\s*\)", routed_dn)
+            or re.search(r"\(\s*f0\s*\+\s*rf\s*\[\s*tid\s*>>\s*1\s*\]\s*\)", routed_dn)
+        )
+        if not (re.search(r"256u?\s*\*\s*896u?|229376u?", routed_dn) and has_dn_lane1_red):
+            errs.append(("R05.dequant_shfl", "u3 down_fw256_dedup routed path missing U3 meta dequant formula or 2-lane reduction"))
         # Must select shs0 vs shs1 by k2
         if not re.search(r"\?\s*[^:;]*0[^:;]*:\s*[^;]*1|\[\s*\w*\s*\*\s*2\s*\+\s*\w*k2|\[\s*\w*k2\s*\]", routed_dn):
             errs.append(("R05.shs_k2_select", "u3 down_fw256_dedup routed path must select per-256-group `shs0`/`shs1` by `k2`"))

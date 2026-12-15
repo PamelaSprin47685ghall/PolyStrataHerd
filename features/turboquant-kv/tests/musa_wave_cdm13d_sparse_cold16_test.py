@@ -528,10 +528,12 @@ def audit_cdm13d_source(raw_src: str) -> List[str]:
                 errs.append(f"R8_DIVERGENT_BARRIER: {de}")
 
             # R4: q16 quantization before loop under Cold16Fast && kUseColdDp4a
-            if not re.search(r"ov_saw_quant_q128_u16_pair\s*\(\s*qh\s*,\s*(?:sa\.)?scale\s*\)", sel_branch):
+            # Accepts both legacy ov_saw_quant_q128_u16_pair(qh, scale) and Wave X3.5 0-shfl
+            # ov_saw_quant_q128_u16_pair_smem(qh, scale, s_args.red, tid).
+            if not re.search(r"ov_saw_quant_q128_u16_pair(?:_smem)?\s*\(\s*qh\s*,\s*(?:sa\.)?scale\b", sel_branch):
                 errs.append(
                     "R4_SELECTED_Q16_QUANT_MISSING: Selected=true branch must quantize "
-                    "`q16 = ov_saw_quant_q128_u16_pair(qh, scale)` for ColdDp4a fast path"
+                    "`q16 = ov_saw_quant_q128_u16_pair[_smem](qh, scale, ...)` for ColdDp4a fast path"
                 )
 
             # R5: Variable-stride loop (not fixed `base += HotTile` in header)
@@ -545,70 +547,93 @@ def audit_cdm13d_source(raw_src: str) -> List[str]:
                     f"R5_FIXED_HOTTILE_LOOP_STEP: loop header still hardcodes `{loop_m.group(1).strip()}`"
                 )
 
-            # R5: Full Tile-lane __all_sync verification (forbids endpoints-only shortcut!)
+            # R5: Full Tile-lane verification (allows Wave X2 0-ballot full-Tile loop OR legacy __all_sync;
+            # endpoints-only shortcut remains strictly forbidden!).
             if not re.search(r"if\s+constexpr\s*\(\s*Cold16Fast\s*\)", sel_branch):
                 errs.append("R5_COLD16FAST_GUARD_MISSING: missing `if constexpr (Cold16Fast)` in Selected branch")
             if not re.search(r"\bbase\s*\+\s*Tile\s*<=\s*sa\.end\b", sel_branch):
                 errs.append("R5_END_BOUND_MISSING: missing `base + Tile <= sa.end` guard")
-            if not re.search(r"__all_sync\s*\(\s*0xffffffffu?\s*,", sel_branch):
+            has_all_sync = bool(re.search(r"__all_sync\s*\(\s*0xffffffffu?\s*,", sel_branch))
+            has_full_tile_loop = bool(
+                re.search(r"for\s*\(\s*int\s+(\w+)\s*=\s*0\s*;\s*\1\s*<\s*Tile\s*;\s*\+\+\1\s*\)", sel_branch)
+                and re.search(r"sel_p\s*\[\s*base\s*\+\s*\w+\s*\]", sel_branch)
+            )
+            if not (has_all_sync or has_full_tile_loop):
                 errs.append(
                     "R5_ALL_SYNC_MISSING: must verify all 16 lanes via `__all_sync(0xffffffffu, ...)` "
-                    "(endpoints-only check is forbidden)"
+                    "or full 0-ballot `for (int k = 0; k < Tile; ++k)` loop (endpoints-only check is forbidden)"
                 )
             if not re.search(r"\bs_is_last\s*=", sel_branch):
                 errs.append("R5_REUSE_S_IS_LAST_MISSING: must publish probe verdict through reused `s_is_last`")
 
-            # R5: 64-bit overflow-safe contiguity and cold_end checks
-            # Accepts either explicit int64_t(...) / static_cast<int64_t>(...) casts OR
-            # promoting the base index local variable itself to `int64_t`.
-            i64_base_vars = re.findall(
-                r"\bint64_t\s+(\w+)\s*=\s*(?:static_cast<int64_t>\s*\()?\s*sel_p\s*\[\s*base\s*\]",
-                sel_branch,
-            )
-            has_64_contig = bool(
+            # R5: 64-bit overflow-safe cold16 probe checks.
+            # Supports two strictly verified modes:
+            #   (A) Contiguous-16 mode (CDM-13D): 64-bit contiguity + `(int64_t(p0) + (Tile-1)) < sa.sel_cold_end`
+            #   (B) Gather-any-16 mode (CDM-15B Cold16Any): every lane checks `pi >= 0 && int64_t(pi) < sa.sel_cold_end`
+            #       AND all 4 K/V code & scale inner loads explicitly gather via `sel_p[base + sub_off + ...]`.
+            gather_loads = re.findall(r"sel_p\s*\[\s*base\s*\+\s*sub_off\s*\+", sel_branch)
+            has_64_per_lane_cold = bool(
                 re.search(
-                    r"(?:int64_t\s*\([^)]+\)|static_cast<int64_t>\s*\([^)]+\))\s*==\s*"
-                    r"(?:int64_t\s*\([^)]+\)|static_cast<int64_t>\s*\([^)]+\))\s*\+\s*"
-                    r"(?:(?:int64_t|static_cast<int64_t>)\s*\()?\s*lane",
+                    r"\bpi\s*>=\s*0\s*&&\s*(?:int64_t\s*\(\s*pi\s*\)|static_cast<int64_t>\s*\(\s*pi\s*\))\s*<\s*sa\.sel_cold_end",
                     sel_branch,
                 )
                 or re.search(
-                    r"(?:int64_t\s*\([^)]+\)|static_cast<int64_t>\s*\([^)]+\))\s*\+\s*"
-                    r"(?:int64_t|static_cast<int64_t>)\s*\(\s*lane\s*\)",
+                    r"\bint64_t\s+pi\s*=.*?pi\s*>=\s*0\s*&&\s*pi\s*<\s*sa\.sel_cold_end",
                     sel_branch,
-                )
-                or any(
-                    re.search(
-                        rf"==\s*{re.escape(v)}\s*\+\s*(?:(?:int64_t|static_cast<int64_t>)\s*\()?\s*lane",
-                        sel_branch,
-                    )
-                    for v in i64_base_vars
+                    re.S,
                 )
             )
-            has_64_cold_end = bool(
-                re.search(
-                    r"(?:int64_t\s*\([^)]+\)|static_cast<int64_t>\s*\([^)]+\))\s*\+\s*"
-                    r"(?:(?:int64_t|static_cast<int64_t>)\s*\()?\s*\(?\s*Tile\s*-\s*1\s*\)?\s*\)?\s*\)?\s*<\s*sa\.sel_cold_end",
+            is_cold16_any = (len(gather_loads) >= 4) and has_64_per_lane_cold
+
+            if not is_cold16_any:
+                i64_base_vars = re.findall(
+                    r"\bint64_t\s+(\w+)\s*=\s*(?:static_cast<int64_t>\s*\()?\s*sel_p\s*\[\s*base\s*\]",
                     sel_branch,
                 )
-                or any(
+                has_64_contig = bool(
                     re.search(
-                        rf"\b{re.escape(v)}\s*\+\s*(?:(?:int64_t|static_cast<int64_t>)\s*\()?\s*\(?\s*Tile\s*-\s*1\s*\)?\s*\)?\s*\)?\s*<\s*sa\.sel_cold_end",
+                        r"(?:int64_t\s*\([^)]+\)|static_cast<int64_t>\s*\([^)]+\))\s*==\s*"
+                        r"(?:int64_t\s*\([^)]+\)|static_cast<int64_t>\s*\([^)]+\))\s*\+\s*"
+                        r"(?:(?:int64_t|static_cast<int64_t>)\s*\()?\s*lane",
                         sel_branch,
                     )
-                    for v in i64_base_vars
+                    or re.search(
+                        r"(?:int64_t\s*\([^)]+\)|static_cast<int64_t>\s*\([^)]+\))\s*\+\s*"
+                        r"(?:int64_t|static_cast<int64_t>)\s*\(\s*lane\s*\)",
+                        sel_branch,
+                    )
+                    or any(
+                        re.search(
+                            rf"==\s*{re.escape(v)}\s*\+\s*(?:(?:int64_t|static_cast<int64_t>)\s*\()?\s*lane",
+                            sel_branch,
+                        )
+                        for v in i64_base_vars
+                    )
                 )
-            )
-            if not has_64_contig:
-                errs.append(
-                    "R5_INT64_CONTIG_MISSING: lane contiguity check must use 64-bit `int64_t` "
-                    "arithmetic (`int64_t(pi) == int64_t(p0) + int64_t(lane)` or `const int64_t p0 = sel_p[base];`)"
+                has_64_cold_end = bool(
+                    re.search(
+                        r"(?:int64_t\s*\([^)]+\)|static_cast<int64_t>\s*\([^)]+\))\s*\+\s*"
+                        r"(?:(?:int64_t|static_cast<int64_t>)\s*\()?\s*\(?\s*Tile\s*-\s*1\s*\)?\s*\)?\s*\)?\s*<\s*sa\.sel_cold_end",
+                        sel_branch,
+                    )
+                    or any(
+                        re.search(
+                            rf"\b{re.escape(v)}\s*\+\s*(?:(?:int64_t|static_cast<int64_t>)\s*\()?\s*\(?\s*Tile\s*-\s*1\s*\)?\s*\)?\s*\)?\s*<\s*sa\.sel_cold_end",
+                            sel_branch,
+                        )
+                        for v in i64_base_vars
+                    )
                 )
-            if not has_64_cold_end:
-                errs.append(
-                    "R5_INT64_COLD_END_MISSING: cold-end bound must use 64-bit `int64_t` "
-                    "arithmetic (`(int64_t(p0) + int64_t(Tile - 1)) < sa.sel_cold_end`) to prevent INT32_MAX overflow"
-                )
+                if not has_64_contig:
+                    errs.append(
+                        "R5_INT64_CONTIG_MISSING: lane contiguity check must use 64-bit `int64_t` "
+                        "arithmetic (`int64_t(pi) == int64_t(p0) + int64_t(lane)` or `const int64_t p0 = sel_p[base];`)"
+                    )
+                if not has_64_cold_end:
+                    errs.append(
+                        "R5_INT64_COLD_END_MISSING: cold-end bound must use 64-bit `int64_t` "
+                        "arithmetic (`(int64_t(p0) + int64_t(Tile - 1)) < sa.sel_cold_end`) to prevent INT32_MAX overflow"
+                    )
             # Detect endpoints-only shortcut explicitly
             if re.search(r"sel_p\s*\[\s*base\s*\+\s*(?:Tile\s*-\s*1|15)\s*\]", sel_branch):
                 errs.append(
@@ -885,15 +910,17 @@ static void ov_saw_selected_hot_launch(
 template<int Parts, int Workers = Parts>
 static void ov_saw_selected_merge_launch(
     dim3 grid, int threads, size_t, hipStream_t,
-    const float*, float*, int, int, int first, int splits) {{
+    const float*, float*, int, int, int first, int splits,
+    const float* = nullptr, void* = nullptr, int = 1) {{
     g_events.push_back({{"merge", Parts, Workers, threads, splits, first, int(grid.y)}});
 }}
 
+template<bool ColdDp4a = false>
 static void ov_saw_selected_launch(
     dim3 grid, int threads, size_t, hipStream_t,
     const float*, const uint8_t*, const uint16_t*, const uint8_t*, const uint16_t*,
     const int32_t*, const int32_t*, int, float*, int, int, int first, int splits, int, float) {{
-    g_events.push_back({{"selected", 0, 0, threads, splits, first, int(grid.z)}});
+    g_events.push_back({{"selected", ColdDp4a ? 1 : 0, 0, threads, splits, first, int(grid.z)}});
 }}
 
 static void ov_split_selected_launch(

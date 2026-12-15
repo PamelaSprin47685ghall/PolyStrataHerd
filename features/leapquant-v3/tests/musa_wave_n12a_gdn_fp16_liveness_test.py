@@ -61,7 +61,8 @@ def scheduler_source():
 
 def production_source():
     src = re.sub(r"//[^\n]*|/\*.*?\*/", "", GDN.read_text(encoding="utf-8"), flags=re.S)
-    names = ("dev_sigmoid", "dev_output_gate", "musa_fold_sum128_lane", "leap_snap_of",
+    names = ("dev_sigmoid", "dev_output_gate", "musa_fold_sum128_lane",
+             "leap_snap_hit", "leap_snap_off", "leap_snap_of",
              "raw_fp16_dot8_decay", "raw_fp16_update8_dotq", BODY, KERNEL)
     update = "raw_fp16_update8_dotq"
     definitions = {name: function(src, name, template=name in (BODY, KERNEL)) for name in names}
@@ -580,7 +581,7 @@ static void record_launch(int grid, int block, int shared, hipStream_t stream,
                           const float* norm, void* q8, int k_heads, int v_heads, int rows,
                           float eps, bool sigmoid, float* snap, std::size_t snap_stride, unsigned mask) {
     auto& d = *dispatch;
-    const int fixed = d.fixed_enabled && !d.write_q8 && d.rows <= 2 ? d.rows : 0;
+    const int fixed = d.fixed_enabled && !d.write_q8 && d.rows <= 4 ? d.rows : 0;
     require_arg(!Seqs && InlineL2 && WriteQ8 == d.write_q8 && FixedRows == fixed, "wrong GDN specialization");
     require_arg(d.launches++ == 0 && grid == kHeads && block == 512 && shared == 0 && stream == &d,
                 "wrong GDN launch configuration");

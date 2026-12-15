@@ -120,9 +120,12 @@ bool sym_lmhead_run_gpu1(const ImmaU4DenseMeta& w_gpu1, const float* x_gpu1, int
                          int split_blocks_override = 0) noexcept;
 void sym_lmhead_abort_gpu0_wait(void* st1) noexcept;
 
-// Wave M4-E1 + Wave N4-A: Multi-row Batched blk.40 MTP draft helpers (m in [1..4] non-contiguous seqs).
+// Wave M4-E1 + Wave N4-A + Wave X9-B: Multi-row Batched blk.40 MTP draft helpers (m in [1..8] non-contiguous seqs).
 struct SymMtpHPtrs {
     const float* p[4];
+};
+struct SymMtpHPtrs8 {
+    const float* p[8];
 };
 bool sym_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs h_ptrs,
                             const float* w_enorm, const float* w_hnorm,
@@ -131,6 +134,12 @@ bool sym_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs h_ptrs,
 // Wave N4-A (X-Ray Mine B): Device-side 4-pointer table staged outside DRBT graph (0 copy2, 0 graph-key blowup!).
 bool sym_pp_stage_drbt_hptrs(int slot, const SymMtpHPtrs& h_ptrs, void* st1,
                              const float* const** out_d_ptrs) noexcept;
+// Wave X9-B: Device-side 8-pointer table staged outside DRW2B merged graph (hit_n + sub_m <= 8, 0 graph-key blowup!).
+bool sym_pp_stage_drw2b_hptrs(int slot, const SymMtpHPtrs8& h_ptrs, int count, void* st1,
+                              const float* const** out_d_ptrs) noexcept;
+// Wave X11-A: Zero-cold-record 4-byte device-side parity table staged outside packed_tiktok graphs (2 devs x 2 mb_slots).
+bool sym_pp_stage_gdn_parity(int dev, int mb_slot, const uint8_t* h_parity, int count,
+                             void* stream, const uint8_t** out_d_parity) noexcept;
 bool sym_mtp_eh_concat_dptrs(const float* e, const float* const* d_h_ptrs,
                              const float* w_enorm, const float* w_hnorm,
                              float* eh_in, int n_embd, int hc, int m, float eps,
@@ -141,6 +150,14 @@ bool sym_pp_draft_picks_buf(void** out_d, void** out_h, int* out_cap) noexcept;
 bool sym_pp_broadcast_hc_rows(const float* cur_in, float* r_out,
                               int tot_rows, int streams, int n_embd,
                               void* stream) noexcept;
+
+// Wave X3-C: Lazy GPU-resident draft tok_embd (first `dev_vocab` rows) + 1-CTA 0-shfl
+// device-side embedding lookup & optional in-place at_io[0..1] advance from a Likeliest pick.
+bool sym_pp_dev_embed_ensure(int dev, const void* host_tok_embd, uint32_t tok_type,
+                             size_t tok_row_bytes, int dev_vocab, int n_embd) noexcept;
+bool sym_pp_dev_embed_from_pick(int dev, const void* src_pick_likeliest, float* dst_cur,
+                                long long* at_io, int src_at_row, void* stream) noexcept;
+void sym_pp_dev_embed_cleanup() noexcept;
 
 // Plan B: Symmetric 40-layer 128+128 EP=2 registry & bidirectional execution (owner_dev in {0, 1}).
 bool sym_ep2_register(const SymEp2Context& ctx,
@@ -191,13 +208,21 @@ inline const SymEp2Context* sym_ep2_lookup(const void*, int, int*) noexcept { re
 struct SymMtpHPtrs {
     const float* p[4];
 };
+struct SymMtpHPtrs8 {
+    const float* p[8];
+};
 inline bool sym_mtp_eh_concat_ptrs(const float*, SymMtpHPtrs, const float*, const float*,
                                    float*, int, int, int, float, void*) noexcept { return false; }
 inline bool sym_pp_stage_drbt_hptrs(int, const SymMtpHPtrs&, void*, const float* const**) noexcept { return false; }
+inline bool sym_pp_stage_drw2b_hptrs(int, const SymMtpHPtrs8&, int, void*, const float* const**) noexcept { return false; }
+inline bool sym_pp_stage_gdn_parity(int, int, const uint8_t*, int, void*, const uint8_t**) noexcept { return false; }
 inline bool sym_mtp_eh_concat_dptrs(const float*, const float* const*, const float*, const float*,
                                     float*, int, int, int, float, void*) noexcept { return false; }
 inline bool sym_pp_draft_picks_buf(void**, void**, int*) noexcept { return false; }
 inline bool sym_pp_broadcast_hc_rows(const float*, float*, int, int, int, void*) noexcept { return false; }
+inline bool sym_pp_dev_embed_ensure(int, const void*, uint32_t, size_t, int, int) noexcept { return false; }
+inline bool sym_pp_dev_embed_from_pick(int, const void*, float*, long long*, int, void*) noexcept { return false; }
+inline void sym_pp_dev_embed_cleanup() noexcept {}
 
 #endif
 

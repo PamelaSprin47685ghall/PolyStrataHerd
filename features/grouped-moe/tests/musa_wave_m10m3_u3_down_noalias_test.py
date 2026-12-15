@@ -852,12 +852,15 @@ def audit_r1_u3_quant(raw_code: str) -> List[Violation]:
     p_shs1 = param_ident(fn.params[8], "out_shs1")
 
     syncs = find_convergent_top_level_syncs(fn.body)
-    m_bmax = re.search(r"\bu4_block_max_256_shfl\s*\(", fn.body)
+    p_wmax = param_ident(fn.params[2], "s_wmax")
+    m_bmax = re.search(r"\bu4_block_max_256_shfl\s*\(", fn.body) or re.search(
+        rf"\brow_amax\s*=[^;]*\b{re.escape(p_wmax)}\s*\[", fn.body
+    )
     m_wsum_wr = re.search(rf"\b{re.escape(p_wsum)}\s*\[[^\]]+\]\s*=", fn.body)
     m_shs1_rd = re.search(rf"\b{re.escape(p_shs1)}\s*=[^;]*\b{re.escape(p_wsum)}\s*\[\s*7\s*\]", fn.body)
 
     if not m_bmax:
-        viols.append(Violation("R1.3", "`u3_quant_h512_256t` missing `u4_block_max_256_shfl` call"))
+        viols.append(Violation("R1.3", "`u3_quant_h512_256t` missing `u4_block_max_256_shfl` or 0-shfl `row_amax` reduction"))
     if not m_wsum_wr:
         viols.append(Violation("R1.3", f"`u3_quant_h512_256t` missing write to `{p_wsum}[...]`"))
     if not m_shs1_rd:
