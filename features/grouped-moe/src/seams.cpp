@@ -5879,8 +5879,11 @@ bool sym_pp_launch_stage1(Engine* e1, const int* seqs, const int32_t* tokens, in
             if (!L.moe) continue;
             e1->moe_shared(L, il, n);
             const int nxt = e1->next_layer(il);
+            const bool is_df2_tap =
+                (q4_1 != nullptr && q4_1->df2_ != nullptr &&
+                 il < int(q4_1->df2_tap_slot_.size()) && q4_1->df2_tap_slot_[size_t(il)] >= 0);
             g_allow_defer_moe_combine =
-                (q4_1 != nullptr && !q4_1->df2_ && !q4_1->opt_.dump &&
+                (q4_1 != nullptr && !is_df2_tap && !q4_1->opt_.dump &&
                  (nxt < e1->hi_ ? (nxt < int(q4_1->blocks_.size()) && !q4_1->blocks_[size_t(nxt)].has_ple) : true));
             e1->moe_card(L, il, n, false, -1, 0, false);
             e1->layer_tail(L, il, n);
@@ -7211,8 +7214,13 @@ bool sym_pp_window_stage1(Engine* e1, const int32_t* tokens, int t, bool picks,
             e1->layer_head(L, il, t);
             if (!L.moe) continue;
             const int nxt = e1->next_layer(il);
+            // Wave X16-A: Narrow df2_ defer exclusion to tap layers only (matches qwen4.cpp:2341),
+            // preserving deferred moe_combine on all non-tap GPU1 layers while guaranteeing tap writes.
+            const bool is_df2_tap =
+                (q4_1 != nullptr && q4_1->df2_ != nullptr &&
+                 il < int(q4_1->df2_tap_slot_.size()) && q4_1->df2_tap_slot_[size_t(il)] >= 0);
             const bool allow_defer =
-                (q4_1 != nullptr && !q4_1->df2_ && !q4_1->opt_.dump &&
+                (q4_1 != nullptr && !is_df2_tap && !q4_1->opt_.dump &&
                  (nxt < e1->hi_ ? (nxt < int(q4_1->blocks_.size()) && !q4_1->blocks_[size_t(nxt)].has_ple) : true));
             sym_pp_window_moe_layer(e1, L, il, t, allow_defer);
         }
@@ -10946,7 +10954,9 @@ bool musa_dflash2_split_init(Engine* eng, const Options& o) noexcept {
     lopts.target_n_embd = q4_1->n_embd_;
     lopts.target_n_vocab = q4_1->n_vocab_;
 
-    int n_slots = (eng->opt_.batch > 0) ? 2 : 1;
+    // Wave X16-A: When MusaFastDflash2 handles all compute, load only 1 upstream DFlash2 shell by default
+    // (avoids duplicating unused second shell VRAM & startup time; explicit HERD_MUSA_DFLASH2_SLOTS=2 still honored).
+    int n_slots = (want_fast_df2 || eng->opt_.batch <= 0) ? 1 : 2;
     if (const char* sl_env = std::getenv("HERD_MUSA_DFLASH2_SLOTS"); sl_env && sl_env[0] != '\0') {
         if (sl_env[0] == '1' && sl_env[1] == '\0') n_slots = 1;
         else if (sl_env[0] == '2' && sl_env[1] == '\0') n_slots = 2;

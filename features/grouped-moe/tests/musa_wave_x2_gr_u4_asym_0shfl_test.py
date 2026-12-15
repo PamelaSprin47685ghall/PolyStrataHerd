@@ -82,7 +82,7 @@ GR_ASYM_HIP = REPO_ROOT / "features" / "grouped-moe" / "src" / "imma_gr_u4_asym.
 
 TARGET_KERNELS: Tuple[Tuple[str, Dict[str, int], int], ...] = (
     ("imma_gr_prep_norm_quant_s8_kernel", {"G": 64}, 2500),
-    ("imma_gr_down_u4_asym_rN_kernel", {"G": 64, "R": 8}, 2176),
+    ("imma_gr_down_u4_asym_rN_kernel", {"G": 64, "R": 8}, 2240),
     ("imma_gr_finish_lo_quant_s8_kernel", {"G": 64}, 2500),
     ("imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel", {"G": 64, "R": 8}, 2336),
     ("imma_quant_compact_s8_grouped_kernel", {"G": 64}, 2500),

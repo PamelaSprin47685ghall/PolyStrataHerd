@@ -2262,8 +2262,8 @@ class WaveCDM12CUnsignedDp4aTest(unittest.TestCase):
         smem_witnesses = (
             ("imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel", {"G": 64, "R": 8}, 2336),
             ("imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel", {"G": 128, "R": 8}, 2272),
-            ("imma_gr_down_u4_asym_rN_kernel", {"G": 64, "R": 4}, 2176),
-            ("imma_gr_down_u4_asym_rN_kernel", {"G": 128, "R": 4}, 2112),
+            ("imma_gr_down_u4_asym_rN_kernel", {"G": 64, "R": 4}, 2240),
+            ("imma_gr_down_u4_asym_rN_kernel", {"G": 128, "R": 4}, 2176),
             ("imma_u4_asym_dense_rN_prequant_kernel", {"G": 64, "R": 4}, 2264),
             ("imma_gr_fused_norm_down_u4_asym_r2_kernel", {"G": 64, "R": 2}, 2344),
             ("imma_gr_finish_up_gate_mean_u4_asym_32x256_rN_kernel", {"G": 64, "R": 4}, 2304),

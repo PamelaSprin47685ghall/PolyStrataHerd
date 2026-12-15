@@ -10292,6 +10292,42 @@ __device__ __forceinline__ void u3_stream128_u4_rN(const uint4* __restrict__ wp,
     }
 }
 
+// Wave X16-B: Straight-line 2-row U3_g256 lean helpers (strictly 0-ULP identical accumulation order
+// to u3_stream128_u4_rN<2>, eliminating loop-carried uint4 PHI and 32x runtime `1 < rem` checks).
+template <int RowStride, bool HAS1>
+__device__ __forceinline__ void u3_dp12_u4_r2(uint32_t w0, uint32_t w1, uint32_t w2,
+                                              const uint32_t* __restrict__ sx, int xoff,
+                                              uint32_t& a0, uint32_t& a1) {
+    auto dp2 = [&](uint32_t ka, uint32_t kb, int off) {
+        const uint32_t* p0 = sx + xoff + off;
+        a0 = __dp4a(ka, p0[0], a0);
+        a0 = __dp4a(kb, p0[1], a0);
+        if constexpr (HAS1) {
+            const uint32_t* p1 = p0 + RowStride;
+            a1 = __dp4a(ka, p1[0], a1);
+            a1 = __dp4a(kb, p1[1], a1);
+        }
+    };
+    dp2(w0 & 0x07070707u, (w0 >> 3) & 0x07070707u, 0);
+    dp2(((w0 >> 6) & 0x03030303u) | ((w1 << 2) & 0x04040404u), (w1 >> 1) & 0x07070707u, 2);
+    dp2((w1 >> 4) & 0x07070707u, ((w1 >> 7) & 0x01010101u) | ((w2 << 1) & 0x06060606u), 4);
+    dp2((w2 >> 2) & 0x07070707u, (w2 >> 5) & 0x07070707u, 6);
+}
+
+template <int RowStride, bool HAS1>
+__device__ __forceinline__ void u3_stream128_u4_r2_lean(const uint4* __restrict__ wp, size_t stride,
+                                                        const uint32_t* __restrict__ sx, int xoff,
+                                                        uint32_t& a0, uint32_t& a1) {
+    uint4 a = wp[0];
+    const uint4 b = wp[stride];
+    u3_dp12_u4_r2<RowStride, HAS1>(a.x, a.y, a.z, sx, xoff + 0, a0, a1);
+    const uint32_t a0_w = a.w;
+    a = wp[stride * 2u];
+    u3_dp12_u4_r2<RowStride, HAS1>(a0_w, b.x, b.y, sx, xoff + 8, a0, a1);
+    u3_dp12_u4_r2<RowStride, HAS1>(b.z, b.w, a.x, sx, xoff + 16, a0, a1);
+    u3_dp12_u4_r2<RowStride, HAS1>(a.y, a.z, a.w, sx, xoff + 24, a0, a1);
+}
+
 // Wave O-1A + Wave X2: 0-shfl + native SFU + 0 B extra SMEM (reclaims 512 B implicit shfl SMEM!).
 __global__ void __launch_bounds__(256, 2)
 imma_u3_g256_dense_r1_argmax_kernel(const uint4* __restrict__ w_u4,
@@ -13215,28 +13251,24 @@ imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
     __syncthreads();
 
     const volatile auto& pk = s_park.rt;
-    int tot_cnt = int(pk.cnt);
-    asm volatile("" : "+R"(tot_cnt) :: "memory");
-    const int proj = tid >> 7;
-    const int l128 = tid & 127;
-    const int r = l128 >> 2;
-    const int k4 = l128 & 3;
-    const int load_row = tid >> 7;
-    const int group = l128 >> 5;
-    const int l32 = tid & 31;
+    const int tot_cnt = int(pk.cnt);
 
     auto project_chunk = [&](uint32_t d_sub, int m_sub) {
         float f0 = 0.0f, f1 = 0.0f;
 #pragma unroll 1
         for (int h = 0; h < 2; ++h) {
             asm volatile("" : "+R"(h) :: "memory");
+            const int load_row = tid >> 7;
             if (load_row < m_sub) {
+                const int l128_l = tid & 127;
+                const int group_l = l128_l >> 5;
+                const int l32_l = l128_l & 31;
                 const int dst_idx = int((d_sub >> (load_row * 8)) & 0xFFu);
                 const int tk = dst_idx >> 3;
                 const uint32_t* x_base = reinterpret_cast<const uint32_t*>(uintptr_t(pk.x_u32_addr));
-                const uint32_t* x = x_base + size_t(tk) * 512u + (h * 4 + group) * 64 + l32;
+                const uint32_t* x = x_base + size_t(tk) * 512u + (h * 4 + group_l) * 64 + l32_l;
                 const uint32_t lo = x[0], hi = x[32];
-                const int to = load_row * kHalfStride + group * 65 + l32;
+                const int to = load_row * kHalfStride + group_l * 65 + l32_l;
                 sm.work.sx[to] = lo;
                 sm.work.sx[to + 32] = hi;
             }
@@ -13255,19 +13287,28 @@ imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
             }
             __syncthreads();
 
+            const int proj_w = tid >> 7;
+            const int l128 = tid & 127;
+            const int k4 = l128 & 3;
             const uint8_t* p_base = reinterpret_cast<const uint8_t*>(
-                uintptr_t(proj ? pk.up_base_addr : pk.gate_base_addr));
+                uintptr_t(proj_w ? pk.up_base_addr : pk.gate_base_addr));
             const uint4* wp = reinterpret_cast<const uint4*>(p_base) +
                               size_t(b32) * 12u * 128u + size_t(l128) + size_t(h) * 6u * 128u;
-            uint32_t a0 = 0u, a1 = 0u, unused2 = 0u, unused3 = 0u;
+            uint32_t a0 = 0u, a1 = 0u;
 #pragma unroll 1
             for (int seg = 0; seg < 2; ++seg) {
                 asm volatile("" : "+R"(seg) :: "memory");
-                u3_stream128_u4_rN<2, kHalfStride>(wp + size_t(seg) * 3u * 128u, 128u, sm.work.sx,
-                                                   k4 * 65 + seg * 32, m_sub, a0, a1, unused2, unused3);
+                const uint4* wseg = wp + size_t(seg) * 3u * 128u;
+                if (m_sub >= 2) {
+                    u3_stream128_u4_r2_lean<kHalfStride, true>(wseg, 128u, sm.work.sx,
+                                                               k4 * 65 + seg * 32, a0, a1);
+                } else {
+                    u3_stream128_u4_r2_lean<kHalfStride, false>(wseg, 128u, sm.work.sx,
+                                                                k4 * 65 + seg * 32, a0, a1);
+                }
             }
             const uint8_t* p_meta_base = reinterpret_cast<const uint8_t*>(
-                uintptr_t(proj ? pk.up_base_addr : pk.gate_base_addr));
+                uintptr_t(proj_w ? pk.up_base_addr : pk.gate_base_addr));
             const uint32_t m = reinterpret_cast<const uint32_t*>(
                 p_meta_base + size_t(pk.gu_meta_off))[size_t(b32) * 256u + size_t(l128) + size_t(h) * 128u];
             const float v0 = u3_gu_half_sum(a0, m, sm.work.sxs[k4]);
@@ -13291,14 +13332,18 @@ imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
         }
 
         __syncthreads();
-        if (proj == 1 && k4 == 0) {
-            sm.sp.sfu[r] = f0;
-            if (m_sub >= 2) sm.sp.sfu[32 + r] = f1;
+        const int proj_e = tid >> 7;
+        const int l128_e = tid & 127;
+        const int k4_e = l128_e & 3;
+        const int r_e = l128_e >> 2;
+        if (proj_e == 1 && k4_e == 0) {
+            sm.sp.sfu[r_e] = f0;
+            if (m_sub >= 2) sm.sp.sfu[32 + r_e] = f1;
         }
         __syncthreads();
 
-        if (proj == 0 && k4 == 0) {
-            const int row = b32 * 32 + r;
+        if (proj_e == 0 && k4_e == 0) {
+            const int row = b32 * 32 + r_e;
             const float* xsc_ptr = reinterpret_cast<const float*>(uintptr_t(pk.x_sc_addr));
             float* h_out = reinterpret_cast<float*>(uintptr_t(pk.h_buf_addr));
             const float cl = pk.clamp_limit;
@@ -13317,8 +13362,8 @@ imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
                 h_out[size_t(dst_idx) * 512u + size_t(row)] = (gv / (1.0f + __expf(-gv))) * uv;
 #endif
             };
-            emit_u3(int(d_sub & 0xFFu), f0, sm.sp.sfu[r]);
-            if (m_sub >= 2) emit_u3(int((d_sub >> 8) & 0xFFu), f1, sm.sp.sfu[32 + r]);
+            emit_u3(int(d_sub & 0xFFu), f0, sm.sp.sfu[r_e]);
+            if (m_sub >= 2) emit_u3(int((d_sub >> 8) & 0xFFu), f1, sm.sp.sfu[32 + r_e]);
         }
     };
 
@@ -13328,7 +13373,6 @@ imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
     } else {
 #pragma unroll 1
         for (int off = 0; off < tot_cnt; off += kSubR) {
-            asm volatile("" : "+R"(off) :: "memory");
             // 32-bit packed destination lookup (eliminates 64-bit shift VGPR pair).
             const uint32_t d_sub = pk.dst[off >> 2] >> ((off & 2) * 8);
             project_chunk(d_sub, min(kSubR, tot_cnt - off));
@@ -13545,8 +13589,7 @@ imma_u3_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
 
     // U3_g256 Routed Deduplicated Path (128-lane warp -> 1 b64 = 64 output rows, m_inv sunk after for(seg)!).
     const volatile auto& pk = s_park.rt;
-    int tot_cnt = int(pk.cnt);
-    asm volatile("" : "+R"(tot_cnt) :: "memory");
+    const int tot_cnt = int(pk.cnt);
     const int sub = tid >> 7;
     const int l128 = tid & 127;
     const int r = l128 >> 1;
@@ -13554,7 +13597,6 @@ imma_u3_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
 
 #pragma unroll 1
     for (int off = 0; off < tot_cnt; off += kSubR) {
-        asm volatile("" : "+R"(off) :: "memory");
         const int m_sub = min(kSubR, tot_cnt - off);
         const uint32_t d_sub = pk.dst[off >> 2] >> ((off & 2) * 8);
 
@@ -13577,13 +13619,17 @@ imma_u3_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
         const int b64 = pk.bx * 2 + sub;
         const uint8_t* d_ptr0 = reinterpret_cast<const uint8_t*>(uintptr_t(pk.d_ptr_addr));
         const uint4* wp = reinterpret_cast<const uint4*>(d_ptr0) + size_t(b64) * 6u * 128u + size_t(l128);
-        uint32_t a0 = 0u, a1 = 0u, d2 = 0u, d3 = 0u;
+        uint32_t a0 = 0u, a1 = 0u;
         // Both segments use the same group scale, loaded AFTER the integer dot loop completes.
 #pragma unroll 1
         for (int seg = 0; seg < 2; ++seg) {
             asm volatile("" : "+R"(seg) :: "memory");
-            u3_stream128_u4_rN<2, 130>(wp + size_t(seg) * 3u * 128u, 128u, sm.w.sh,
-                                       k2 * 65 + seg * 32, m_sub, a0, a1, d2, d3);
+            const uint4* wseg = wp + size_t(seg) * 3u * 128u;
+            if (m_sub >= 2) {
+                u3_stream128_u4_r2_lean<130, true>(wseg, 128u, sm.w.sh, k2 * 65 + seg * 32, a0, a1);
+            } else {
+                u3_stream128_u4_r2_lean<130, false>(wseg, 128u, sm.w.sh, k2 * 65 + seg * 32, a0, a1);
+            }
         }
 
         // Wave CDM-15D: Sink m_inv load strictly after for(seg) so scale/bias VGPRs never live across inner dot!
@@ -13930,9 +13976,12 @@ static inline void imma_launch_u3_moe_dedup_rN(const void* const* d_slots_layer,
         imma_u4_route_top8_batch_kernel<<<unsigned(n), 256, 0, st>>>(
             inline_route->rl, inline_route->n_expert, inline_route->d_ids, inline_route->d_wts);
     }
-    static const int split_sh_mode = [] {
+    static const int split_sh_mode = []() {
         const char* v = std::getenv("HERD_MUSA_U3_SPLIT_SH");
-        return (v && v[0] >= '0' && v[0] <= '3') ? (v[0] - '0') : 0;
+        if (!v || !v[0]) return 1;
+        if (v[1] == '\0' && v[0] >= '0' && v[0] <= '3') return int(v[0] - '0');
+        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_U3_SPLIT_SH='%s' (expected '0', '1', '2', or '3')\n", v);
+        std::abort();
     }();
     if (split_sh_mode == 2 && run_sh_gu && append_sh) {
         cudaStream_t st_sh = nullptr;

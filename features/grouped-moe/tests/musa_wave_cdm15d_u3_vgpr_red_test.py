@@ -62,8 +62,10 @@ TARGET_KERNELS = (
 ALLOWED_EXTERNAL_DEVICE_HELPERS = frozenset({
     "u3_dp12_u4",
     "u3_dp12_u4_rN",
+    "u3_dp12_u4_r2",
     "u3_stream128_u4",
     "u3_stream128_u4_rN",
+    "u3_stream128_u4_r2_lean",
     "u3_gu_half_sum",
     "u3_quant_h512_256t",
     "u4_block_max_256_shfl",
