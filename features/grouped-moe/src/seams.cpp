@@ -7,6 +7,7 @@
 #include "imma_repack.hpp"
 #include "imma_gr_u4_asym.hpp"
 #include "imma_u4_experts.hpp"
+#include "musa_fast_dflash2.hpp"
 #include "musa_sym_pp.hpp"
 #include "musa_sym_tp2.hpp"
 #include "musa_tp2.hpp"
@@ -95,6 +96,9 @@ void (*original_q4_mtp_eh_concat)(const float*, const float*, const float*, cons
 void (*original_q4_moe_combine_gr_write)(float*, const float*, const float*, const float*, const float*,
                                          const float*, const int32_t*, const float*, float*, int64_t,
                                          int, int, int, int, void*);
+void (*original_q4_on_read_done)(Qwen4*, int64_t, int) = nullptr;
+void (*original_q4_guess_block)(Qwen4*, int32_t) = nullptr;
+void (*original_q4_on_reset)(Qwen4*) = nullptr;
 bool (*original_q4_lin_mixed)(Qwen4*, const Dev* const*, float* const*, int, int);
 bool (*original_q4_moe_sum_later)(const Qwen4*, int);
 void (*original_gemm_f32)(void*, const float*, const float*, float*, int, int, int, int);
@@ -10764,6 +10768,7 @@ struct MusaDflash2SplitState {
     void* df2_head_dev = nullptr;
     size_t df2_head_bytes = 0;
     std::unique_ptr<DFlash2Drafter> slots[2];
+    std::unique_ptr<gm::MusaFastDflash2> fast_df2;
     bool active = false;
     ~MusaDflash2SplitState() = default;
 };
@@ -10786,6 +10791,15 @@ std::unordered_map<const Engine*, std::unique_ptr<MusaDflash2SplitState>>& musa_
     return (it != m.end() && it->second && it->second->active) ? it->second.get() : nullptr;
 }
 
+MusaDflash2SplitState* musa_dflash2_split_lookup_by_e1(const Qwen4* q1) noexcept {
+    if (!q1) return nullptr;
+    std::lock_guard<std::mutex> lk(musa_dflash2_split_mu());
+    for (auto& kv : musa_dflash2_split_map()) {
+        if (kv.second && kv.second->active && kv.second->e1 == q1) return kv.second.get();
+    }
+    return nullptr;
+}
+
 void musa_dflash2_split_destroy(const Engine* e0) noexcept {
     if (!e0) return;
     std::unique_ptr<MusaDflash2SplitState> st;
@@ -10801,6 +10815,10 @@ void musa_dflash2_split_destroy(const Engine* e0) noexcept {
     int prev_dev = 0;
     (void)cudaGetDevice(&prev_dev);
     (void)cudaSetDevice(1);
+    if (st->fast_df2) {
+        st->fast_df2->release();
+        st->fast_df2.reset();
+    }
     if (st->e1) {
         if (st->e1->st_) (void)cudaStreamSynchronize(static_cast<cudaStream_t>(st->e1->st_));
         if (st->e1->ev_df2_tap_) {
@@ -10911,15 +10929,22 @@ bool musa_dflash2_split_init(Engine* eng, const Options& o) noexcept {
         bind_head_type = out_t->type;
     }
 
+    const bool want_fast_df2 = gm::musa_fast_dflash2_enabled();
     DFlash2Drafter::LoadOptions lopts{};
     const char* q_env = std::getenv("STRATA_POLY_DF2_QUANT");
-    lopts.quant = (q_env && q_env[0] != '\0') ? DFlash2Drafter::WeightQuant::kAuto
-                                              : DFlash2Drafter::WeightQuant::kQ8_0;
+    if (want_fast_df2) {
+        // Minimize upstream DFlash2 shell footprint when MusaFastDflash2 serves all forward compute.
+        lopts.quant = DFlash2Drafter::WeightQuant::kQ4_0;
+        lopts.codebook_q4 = true;
+    } else {
+        lopts.quant = (q_env && q_env[0] != '\0') ? DFlash2Drafter::WeightQuant::kAuto
+                                                  : DFlash2Drafter::WeightQuant::kQ8_0;
+        lopts.codebook_q4 = false;
+        if (const char* cb = std::getenv("STRATA_POLY_DF2_CB_Q4"); cb && cb[0] == '1') lopts.codebook_q4 = true;
+    }
     lopts.target_n_layer = q4_1->n_layer_;
     lopts.target_n_embd = q4_1->n_embd_;
     lopts.target_n_vocab = q4_1->n_vocab_;
-    lopts.codebook_q4 = false;
-    if (const char* cb = std::getenv("STRATA_POLY_DF2_CB_Q4"); cb && cb[0] == '1') lopts.codebook_q4 = true;
 
     int n_slots = (eng->opt_.batch > 0) ? 2 : 1;
     if (const char* sl_env = std::getenv("HERD_MUSA_DFLASH2_SLOTS"); sl_env && sl_env[0] != '\0') {
@@ -11048,18 +11073,139 @@ bool musa_dflash2_split_init(Engine* eng, const Options& o) noexcept {
     ensure_full_snaps(q4_0, 0);
     ensure_full_snaps(q4_1, 1);
 
+    if (want_fast_df2) {
+        auto fdf2 = std::make_unique<gm::MusaFastDflash2>();
+        std::string ferr;
+        Qwen4* q4_cap = q4_1;
+        if (fdf2->load(dir, 1, ferr) &&
+            fdf2->bind_host_embed([q4_cap](int32_t tok, float* dst) {
+                (void)q4_cap->input(tok, 0, dst);
+            }, ferr) &&
+            fdf2->bind_head(bind_head_ptr, bind_head_type, int64_t(q4_1->n_vocab_), q4_1->output_.scale, ferr)) {
+            st->fast_df2 = std::move(fdf2);
+        } else {
+            std::fprintf(stderr,
+                         "[herd-fast-df2] WARNING: MusaFastDflash2 init failed (%s); falling back to upstream DFlash2Drafter\n",
+                         ferr.c_str());
+        }
+    }
+
     std::fprintf(stderr,
                  "[herd-df2] loaded %d-slot DFlash-2 on GPU1 (dir=%s, layers=%d, block=%d, taps=%d, "
-                 "max_drafts=%d, window=%d, head=%s, head_bytes=%zu, full_snaps=%d)\n",
+                 "max_drafts=%d, window=%d, head=%s, head_bytes=%zu, full_snaps=%d, fast_imma=%d, fast_vram_mb=%.1f)\n",
                  n_slots, dir.c_str(), q4_1->df2_->config().num_layers, q4_1->df2_->block_size(),
                  q4_1->df2_->n_taps(), q4_1->df2_->max_drafts(), eng->opt_.window,
-                 use_u3_head ? "U3_g256" : "raw_gguf", head_bytes, need_snaps);
+                 use_u3_head ? "U3_g256" : "raw_gguf", head_bytes, need_snaps,
+                 st->fast_df2 ? 1 : 0, st->fast_df2 ? double(st->fast_df2->vram_bytes()) / (1024.0 * 1024.0) : 0.0);
     st->active = true;
     {
         std::lock_guard<std::mutex> lk(musa_dflash2_split_mu());
         musa_dflash2_split_map()[eng] = std::move(st);
     }
     return true;
+}
+
+void musa_q4_on_read_done(Qwen4* self, int64_t pos0, int n) {
+    MusaDflash2SplitState* st = musa_dflash2_split_lookup_by_e1(self);
+    if (!st || !st->fast_df2 || !self || !self->df2_ || n <= 0) {
+        original_q4_on_read_done(self, pos0, n);
+        return;
+    }
+    int prev_dev = 0;
+    (void)cudaGetDevice(&prev_dev);
+    (void)cudaSetDevice(1);
+    struct DevRestore {
+        int dev;
+        ~DevRestore() { (void)cudaSetDevice(dev); }
+    } dr{prev_dev};
+    std::string err;
+    if (self->df2_pending_n_ > 0) {
+        if (self->ev_df2_tap_) {
+            (void)cudaStreamWaitEvent(static_cast<cudaStream_t>(st->fast_df2->stream()),
+                                      (cudaEvent_t) self->ev_df2_tap_, 0);
+        }
+        if (!st->fast_df2->context(self->df2_->landing(), self->df2_pending_n_, self->df2_pending_pos0_,
+                                   st->fast_df2->stream(), err)) {
+            throw std::runtime_error("MusaFastDflash2 pending context failed: " + err);
+        }
+        self->df2_pending_n_ = 0;
+    }
+    if (self->df2_ring_dirty_) {
+        (void)cudaStreamSynchronize(static_cast<cudaStream_t>(self->st_));
+        const size_t tap_floats = size_t(self->df2_->n_taps()) * size_t(self->n_embd_);
+        const auto& cfg = st->fast_df2->config();
+        const int64_t keep = cfg.use_sliding_window ? int64_t(cfg.sliding_window) : int64_t(Qwen4::kDf2Ring);
+        const int64_t end = pos0 + int64_t(n);
+        int64_t cur = std::max(pos0, end - keep);
+        while (cur < end) {
+            const int rslot = int(cur % Qwen4::kDf2Ring);
+            const int m = int(std::min<int64_t>({int64_t(Qwen4::kDf2StageRows), end - cur,
+                                                 int64_t(Qwen4::kDf2Ring - rslot)}));
+            if (cudaMemcpy(self->d_df2_stage_, self->h_df2_ring_ + size_t(rslot) * tap_floats,
+                           size_t(m) * tap_floats * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                throw std::runtime_error("MusaFastDflash2 ring stage h2d failed");
+            }
+            if (!st->fast_df2->context(self->d_df2_stage_, m, cur, st->fast_df2->stream(), err)) {
+                throw std::runtime_error("MusaFastDflash2 prefill context failed: " + err);
+            }
+            cur += m;
+        }
+        self->df2_ring_dirty_ = false;
+    }
+}
+
+void musa_q4_guess_block(Qwen4* self, int32_t token) {
+    MusaDflash2SplitState* st = musa_dflash2_split_lookup_by_e1(self);
+    if (!st || !st->fast_df2 || !self || !self->df2_) {
+        original_q4_guess_block(self, token);
+        return;
+    }
+    self->block_n_ = 0;
+    const int room = int(std::min<int64_t>(int64_t(self->opt_.window - 1), self->opt_.max_context - self->pos_ - 1));
+    const int nd = std::min(room, st->fast_df2->config().block_size - 1);
+    if (nd < 1) return;
+
+    int prev_dev = 0;
+    (void)cudaGetDevice(&prev_dev);
+    (void)cudaSetDevice(1);
+    struct DevRestore {
+        int dev;
+        ~DevRestore() { (void)cudaSetDevice(dev); }
+    } dr{prev_dev};
+
+    int n_new = 0;
+    int64_t pos0 = self->pos_;
+    const float* taps = nullptr;
+    if (self->df2_pending_n_ > 0) {
+        if (self->df2_pending_pos0_ + self->df2_pending_n_ == self->pos_) {
+            if (self->ev_df2_tap_) {
+                (void)cudaStreamWaitEvent(static_cast<cudaStream_t>(st->fast_df2->stream()),
+                                          (cudaEvent_t) self->ev_df2_tap_, 0);
+            }
+            n_new = self->df2_pending_n_;
+            pos0 = self->df2_pending_pos0_;
+            taps = self->df2_->landing();
+        }
+        self->df2_pending_n_ = 0;
+    }
+    int32_t toks[gm::MusaFastDflash2::kMaxDrafts] = {};
+    float probs[gm::MusaFastDflash2::kMaxDrafts] = {};
+    std::string err;
+    if (!st->fast_df2->draft(taps, n_new, pos0, token, nd, toks, probs, st->fast_df2->stream(), err)) {
+        throw std::runtime_error("MusaFastDflash2 draft failed: " + err);
+    }
+    for (int i = 0; i < nd; ++i) {
+        self->h_block_[i].token = toks[i];
+        self->h_block_[i].prob = probs[i];
+    }
+    self->block_n_ = nd;
+}
+
+void musa_q4_on_reset(Qwen4* self) {
+    if (MusaDflash2SplitState* st = musa_dflash2_split_lookup_by_e1(self); st && st->fast_df2) {
+        st->fast_df2->reset();
+    }
+    original_q4_on_reset(self);
 }
 #endif
 
@@ -11525,6 +11671,9 @@ int register_seams() {
         {"_ZN6strata7kernels20native_quantize_q8_1EPKfPviiS3_", "grouped-moe.routed-quantize", herd::raw(&quantize), reinterpret_cast<void**>(&original_quantize), Pad::clang},
 #if defined(__MUSA_BUILD__)
         {"_ZN6strata7kernels11native_mmvqEiPKvS2_PfiiiPv", "grouped-moe.musa-native-mmvq-u3", herd::raw(&musa_native_mmvq), reinterpret_cast<void**>(&original_native_mmvq), Pad::compiler},
+        {"_ZN6strata4poly5Qwen412on_read_doneEli", "grouped-moe.musa-q4-on-read-done", herd::raw(&musa_q4_on_read_done), reinterpret_cast<void**>(&original_q4_on_read_done), Pad::compiler},
+        {"_ZN6strata4poly5Qwen411guess_blockEi", "grouped-moe.musa-q4-guess-block", herd::raw(&musa_q4_guess_block), reinterpret_cast<void**>(&original_q4_guess_block), Pad::compiler},
+        {"_ZN6strata4poly5Qwen48on_resetEv", "grouped-moe.musa-q4-on-reset", herd::raw(&musa_q4_on_reset), reinterpret_cast<void**>(&original_q4_on_reset), Pad::compiler},
 #endif
     };
     // Qualify the CUDA prompt products without changing resident decode math.
@@ -12077,13 +12226,14 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session,
     }();
     const int N = int(active_b.size());
     const int burst = sym_tiktok_burst();
-    if (!packed_on || !musa_batch_mtp_enabled() || N < 4 || N > 8 ||
-        sym_ep2_is_ready() || burst <= 0 || !sym_pp_can_take_pair(&e0, N)) {
+    const int n_groups = (N <= 8) ? 2 : ((N + 3) / 4); // N=4..8 -> 2, N=9..12 -> 3, N=13..16 -> 4
+    const int max_g = (N + n_groups - 1) / n_groups;   // strictly <= 4 slots/group
+    const int max_rows = 2 * max_g;                    // strictly <= 8 rows/group
+    if (!packed_on || !musa_batch_mtp_enabled() || N < 4 || N > 16 || n_groups < 2 || n_groups > 4 ||
+        sym_ep2_is_ready() || burst <= 0 || !sym_pp_can_take_pair(&e0, max_rows)) {
         return false;
     }
     strata::poly::Engine* e1 = e0.next_.get();
-    const int max_g = (N + 1) / 2; // B=4 -> 2, B=8 -> 4
-    const int max_rows = 2 * max_g; // B=4 -> 4, B=8 -> 8
     if (max_g > 4 || !e1 || e0.draft_ || !e1->draft_ || !e1->hn_ || !e1->d_picks_ || !e1->h_picks_ ||
         !e0.batch_heads() || !e1->batch_heads() || !e0.rows_snaps() || !e1->rows_snaps() ||
         e0.opt_.window < 2 || e1->opt_.window < 2 ||
@@ -12157,10 +12307,16 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session,
     // The root hook walks the complete PP chain.
     if (herd_q4_hot_tail_prepare_batch) herd_q4_hot_tail_prepare_batch(&e0, all_seqs.data(), N);
 
-    const int mid = N / 2;
-    std::vector<int> grp[2];
-    for (int i = 0; i < mid; ++i) grp[0].push_back(i);
-    for (int i = mid; i < N; ++i) grp[1].push_back(i);
+    std::vector<int> grp[4];
+    {
+        const int base_sz = N / n_groups;
+        const int rem_sz = N % n_groups;
+        int off = 0;
+        for (int g = 0; g < n_groups; ++g) {
+            const int sz = base_sz + (g < rem_sz ? 1 : 0);
+            for (int k = 0; k < sz; ++k) grp[g].push_back(off++);
+        }
+    }
 
     const bool prev_rec0 = std::exchange(e0.recorded_, false);
     const bool prev_rec1 = std::exchange(e1->recorded_, false);
@@ -12997,12 +13153,15 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session,
     };
 
     try {
-        // Prime: draft initial guesses for all N slots with isolated DRBT slots 0/1!
+        // Prime: draft initial guesses for all n_groups (2..4) groups covering all N slots!
         cudaSetDevice(1);
         e1->end_read();
         auto noop_hook = []() {};
-        draft_group_and_maybe_launch_nxt(0, 1, 1, /*drbt_slot=*/0, /*do_draft=*/true, /*do_nxt=*/false, nullptr, nullptr, noop_hook);
-        draft_group_and_maybe_launch_nxt(1, 0, 0, /*drbt_slot=*/1, /*do_draft=*/true, /*do_nxt=*/false, nullptr, nullptr, noop_hook);
+        for (int g = 0; g < n_groups; ++g) {
+            const int g_dummy_nxt = (g + 1) % n_groups;
+            draft_group_and_maybe_launch_nxt(g, g_dummy_nxt, g_dummy_nxt & 1, /*drbt_slot=*/g & 1,
+                                             /*do_draft=*/true, /*do_nxt=*/false, nullptr, nullptr, noop_hook);
+        }
 
         // Prime Beat 0: GPU0 runs Grp[0](mb=0) -> GPU1 runs Grp[0](mb=0) CONCURRENTLY with GPU0 running Grp[1](mb=1)!
         if (!launch_grp_stage0(0, 0, -1)) return false;
@@ -13014,6 +13173,7 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session,
             std::vector<int> k0;
             (void)emit_group(0, k0);
             keep_group_gpu1(0, k0);
+            flush_all_hn_offs();
             cudaSetDevice(0);
             for (size_t k = 0; k < grp[0].size(); ++k) {
                 const int idx = grp[0][k];
@@ -13032,10 +13192,11 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session,
         int nxt = 1;
         int mb_cur = 0;
         int mb_nxt = 1;
-        const int max_beats = std::max(1, burst * 2 - 1);
+        const int max_beats = std::max(1, burst * n_groups - 1);
 
-        // Steady 2-Group Packed Tik-Tok Beats:
-        // GPU1 runs [keep1(cur) + draft(cur) -> stage1(nxt, mb_nxt)] CONCURRENTLY with GPU0 [keep0(cur) + stage0(cur, mb_cur)]!
+        // Steady Multi-Group (2..4 groups, N=4..16) Packed Tik-Tok Beats:
+        // GPU1 runs [keep1(cur) + draft(cur) -> stage1(nxt, mb_nxt)] CONCURRENTLY with
+        // GPU0 [keep0(cur) + preload(enq) + stage0(enq, mb_cur)], where enq = (nxt + 1) % n_groups!
         for (int beat = 0; beat < max_beats; ++beat) {
             const auto timing = prof.steady_beat();
             cudaSetDevice(1);
@@ -13059,6 +13220,7 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session,
             std::vector<int> kept_cur;
             const bool cur_all_alive = emit_group(cur, kept_cur, &pending_emit);
 
+            const int enq = (nxt + 1) % n_groups;
             bool cur_can_continue = cur_all_alive && (beat + 1 < max_beats);
             DeferredGroupStateRestore defer_st1{};
             PendingDrwbMerge pending_drwb{};
@@ -13075,14 +13237,25 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session,
                     cur_can_continue = false;
                 }
             }
+            if (cur_can_continue && enq != cur) {
+                for (size_t k = 0; k < grp[enq].size(); ++k) {
+                    const int idx = grp[enq][k];
+                    const int s = S[size_t(idx)].seq;
+                    const int64_t pos_k = seq_pos_ref(e1, s);
+                    const SymSlotLayout& sl = slots[S[size_t(idx)].b];
+                    if (!sl.active || sl.stop || pos_k + 1 > e1->opt_.max_context || seq_image_at(e1, s, pos_k)) {
+                        cur_can_continue = false;
+                    }
+                }
+            }
             if (!cur_can_continue) {
                 flush_pending_drwb(cur, &pending_drwb, /*defer_hn_copy=*/false);
                 for (int idx : grp[cur]) flush_slot_hn_off(idx);
             }
 
-            PackedRow0Preload preload_cur{};
-            preload_cur.buf = preload_emb_buf.data();
-            preload_cur.e_row = size_t(e0.n_embd_);
+            PackedRow0Preload preload_enq{};
+            preload_enq.buf = preload_emb_buf.data();
+            preload_enq.e_row = size_t(e0.n_embd_);
             draft_group_and_maybe_launch_nxt(
                 cur, nxt, mb_nxt, mb_cur & 1, cur_can_continue, /*do_nxt=*/true, &defer_st1, &pending_drwb, [&]() {
                     cudaSetDevice(0);
@@ -13091,7 +13264,7 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session,
                     }
                     flush_emitted_group(pending_emit);
                     if (cur_can_continue) {
-                        preload_group_row0(cur, preload_cur);
+                        preload_group_row0(enq, preload_enq);
                     }
                 });
             if (pending_drwb.deferred) {
@@ -13115,11 +13288,12 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session,
                 break;
             }
 
-            if (!launch_grp_stage0(cur, mb_cur, mb_nxt, &preload_cur)) {
+            if (!launch_grp_stage0(enq, mb_cur, mb_nxt, &preload_enq)) {
                 cur = nxt;
                 break;
             }
-            std::swap(cur, nxt);
+            cur = nxt;
+            nxt = enq;
             std::swap(mb_cur, mb_nxt);
         }
 

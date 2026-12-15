@@ -14095,14 +14095,15 @@ bool imma_gr_singlepass_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, 
     return true;
 }
 
-// Wave X10-C1: Fail-closed toggle for 2-launch DO_MOE=false 64-CTA fused prep+down (hc_ffn, 40x/beat).
+// Wave X10-C1 + Wave X15-B1: Fail-closed toggle for 2-launch DO_MOE=false 64-CTA fused prep+down (hc_ffn, 40x/beat).
+// Default = 2 (S80 measured b4_288: 182.33 -> 194.22 tok/s +6.5%, b2/b8 zero regression).
 // 0 = off (3-launch), 1 = R==2 only, 2 = R in {2, 4}; invalid value aborts.
 static inline int imma_musa_gr_fuse_prep_down_mode() noexcept {
     static const int mode = []() noexcept -> int {
         const char* v = std::getenv("HERD_MUSA_GR_FUSE_PREP_DOWN");
-        if (!v || !v[0] || (v[0] == '0' && v[1] == '\0')) return 0;
+        if (!v || !v[0] || (v[0] == '2' && v[1] == '\0')) return 2;
+        if (v[0] == '0' && v[1] == '\0') return 0;
         if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '2' && v[1] == '\0') return 2;
         std::fprintf(stderr, "FATAL: invalid HERD_MUSA_GR_FUSE_PREP_DOWN='%s' (expected '0', '1', or '2')\n", v);
         std::abort();
     }();

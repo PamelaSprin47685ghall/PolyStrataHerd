@@ -91,8 +91,8 @@ RAW_RSQRT_RE = re.compile(r"(?<![A-Za-z0-9_:.])rsqrtf\s*\(")
 # Env test matrix for HERD_MUSA_GR_FUSE_PREP_DOWN:
 # (label, env_value_or_None, expected_mode_or_None_if_abort)
 ENV_MATRIX: Tuple[Tuple[str, Optional[str], Optional[int]], ...] = (
-    ("unset",      None,    0),
-    ("empty",      "",      0),
+    ("unset",      None,    2),
+    ("empty",      "",      2),
     ("zero",       "0",     0),
     ("one_r2",     "1",     1),
     ("two_r2r4",   "2",     2),
@@ -994,9 +994,9 @@ REFERENCE_CLEAN_X10C1_SRC = r"""
 static inline int imma_musa_gr_fuse_prep_down_mode() noexcept {
     static const int mode = []() noexcept -> int {
         const char* v = std::getenv("HERD_MUSA_GR_FUSE_PREP_DOWN");
-        if (!v || !v[0] || (v[0] == '0' && v[1] == '\0')) return 0;
+        if (!v || !v[0] || (v[0] == '2' && v[1] == '\0')) return 2;
+        if (v[0] == '0' && v[1] == '\0') return 0;
         if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '2' && v[1] == '\0') return 2;
         std::fprintf(stderr, "FATAL: invalid HERD_MUSA_GR_FUSE_PREP_DOWN='%s' (expected '0', '1', or '2')\n", v);
         std::abort();
     }();
