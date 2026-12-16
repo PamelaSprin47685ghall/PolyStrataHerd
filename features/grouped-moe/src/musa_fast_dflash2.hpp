@@ -54,6 +54,7 @@ public:
     MusaFastDflash2& operator=(const MusaFastDflash2&) = delete;
 
     bool load(const std::string& dir, int device, std::string& err);
+    bool clone_shared_weights_from(const MusaFastDflash2& master, std::string& err);
     void release() noexcept;
 
     bool bind_host_embed(std::function<void(int32_t, float*)> fn, std::string& err);
@@ -65,6 +66,9 @@ public:
     bool context(const float* taps_dev, int64_t n, int64_t pos0, void* stream, std::string& err);
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int ndraft,
                int32_t* drafts, float* probs, void* stream, std::string& err);
+    bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int ndraft,
+                      void* wait_stream, std::string& err);
+    bool draft_finish(int ndraft, int32_t* drafts, float* probs, std::string& err);
 
     bool loaded() const noexcept;
     const MusaFastDflash2Config& config() const noexcept;
@@ -121,6 +125,10 @@ public:
         err = "MusaFastDflash2: non-MUSA build";
         return false;
     }
+    bool clone_shared_weights_from(const MusaFastDflash2&, std::string& err) {
+        err = "MusaFastDflash2: non-MUSA build";
+        return false;
+    }
     void release() noexcept {}
 
     bool bind_host_embed(std::function<void(int32_t, float*)>, std::string& err) {
@@ -138,6 +146,14 @@ public:
         return false;
     }
     bool draft(const float*, int, int64_t, int32_t, int, int32_t*, float*, void*, std::string& err) {
+        err = "MusaFastDflash2: non-MUSA build";
+        return false;
+    }
+    bool draft_launch(const float*, int, int64_t, int32_t, int, void*, std::string& err) {
+        err = "MusaFastDflash2: non-MUSA build";
+        return false;
+    }
+    bool draft_finish(int, int32_t*, float*, std::string& err) {
         err = "MusaFastDflash2: non-MUSA build";
         return false;
     }

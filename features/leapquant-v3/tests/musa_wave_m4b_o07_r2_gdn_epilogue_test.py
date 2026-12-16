@@ -1813,6 +1813,7 @@ def audit_r4_leapquant_wiring(
             if "musa_gdn_fuse_conv_epilogue_enabled" in cond
         ]
         has_rn_dispatch = "herd_imma_gdn_mixed2_conv_gates_rN" in gdn_block
+        has_r8_dispatch = "herd_imma_gdn_mixed2_conv_gates_r8" in gdn_block
         if not epilogue_gates:
             errs.append("R4-EPILOGUE-GATE-MISSING: missing `musa_gdn_fuse_conv_epilogue_enabled()` gate")
         else:
@@ -1821,7 +1822,12 @@ def audit_r4_leapquant_wiring(
                     errs.append(
                         f"R4-EPILOGUE-GATE-INCOMPLETE: gate must check `raw_fp16` and `conv_epilogue_allowed()`: `{cond_txt}`"
                     )
-                overwide_pat = r"\bn\s*<=\s*[5-9]\b|\bn\s*>=\s*2\b|\bn\s*>\s*1\b" if has_rn_dispatch else r"\bn\s*<=\s*[3-9]\b|\bn\s*>=\s*2\b|\bn\s*>\s*1\b"
+                if has_r8_dispatch:
+                    overwide_pat = r"\bn\s*<=\s*9\b|\bn\s*<=\s*[1-9][0-9]+\b|\bn\s*>=\s*2\b|\bn\s*>\s*1\b"
+                elif has_rn_dispatch:
+                    overwide_pat = r"\bn\s*<=\s*[5-9]\b|\bn\s*>=\s*2\b|\bn\s*>\s*1\b"
+                else:
+                    overwide_pat = r"\bn\s*<=\s*[3-9]\b|\bn\s*>=\s*2\b|\bn\s*>\s*1\b"
                 if re.search(overwide_pat, cond_txt):
                     errs.append(f"R4-GATE-OVERWIDE: epilogue gate must restrict to `n == 1` or `n == 2` (NOT `{cond_txt}`)!")
             joined = " || ".join(epilogue_gates)

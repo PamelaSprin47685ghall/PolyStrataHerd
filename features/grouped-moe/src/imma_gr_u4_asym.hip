@@ -12,6 +12,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 namespace herd::grouped_moe {
 namespace {
@@ -217,11 +219,12 @@ __device__ __forceinline__ void gr_asym_reduce4_u_pair_smem(uint32_t& a, uint32_
 // Grid: (4 streams, rows), Block: 256, raw SMEM = 192 B (<= 2500 B), 0 atomics, 0 __shfl_down_sync.
 // Outputs seg_u32 (unsigned offset q+128 in [1, 255], zero=0x80808080u), seg_sc,
 // 0.25f pre-scaled seg_gsum[4*rows*(2048/G)], and exact seg_xsum[4*rows] = sum(q_x).
-// Keeps r_io strictly read-only here (deferred coalesced update runs inside 128-CTA up kernel).
+// When INPLACE_R is true, writes the updated residual to r_io before RMSNorm overwrites f0/f1
+// (so the downstream up kernel runs UPDATE_R=false); otherwise r_io stays read-only here.
 // ============================================================================
-template <int G, bool DO_MOE, bool WRITE_PREV>
+template <int G, bool DO_MOE, bool WRITE_PREV, bool INPLACE_R = false>
 __global__ void __launch_bounds__(256, 4)
-imma_gr_prep_norm_quant_s8_kernel(const float* __restrict__ r_io,
+imma_gr_prep_norm_quant_s8_kernel(float* __restrict__ r_io,
                                   const float* __restrict__ block_out,
                                   const float* __restrict__ fo,
                                   const float* __restrict__ sg,
@@ -275,10 +278,12 @@ imma_gr_prep_norm_quant_s8_kernel(const float* __restrict__ r_io,
             f1.x = fmaf(wk, d1.x, f1.x); f1.y = fmaf(wk, d1.y, f1.y);
             f1.z = fmaf(wk, d1.z, f1.z); f1.w = fmaf(wk, d1.w, f1.w);
         }
-        if (ks == 0 && comb_out) {
-            float4* co4 = reinterpret_cast<float4*>(comb_out + size_t(r_idx) * 2048u);
-            co4[tid] = f0;
-            co4[256 + tid] = f1;
+        if constexpr (!INPLACE_R) {
+            if (ks == 0 && comb_out) {
+                float4* co4 = reinterpret_cast<float4*>(comb_out + size_t(r_idx) * 2048u);
+                co4[tid] = f0;
+                co4[256 + tid] = f1;
+            }
         }
         const float gw = 2.0f * gr_asym_sigmoidf(prev_inj[size_t(r_idx) * 4u + size_t(ks)] * 0.25f);
         const float4* r4 = reinterpret_cast<const float4*>(r_io + stream_off);
@@ -286,6 +291,11 @@ imma_gr_prep_norm_quant_s8_kernel(const float* __restrict__ r_io,
         const float4 r1 = r4[256 + tid];
         f0 = {fmaf(f0.x, gw, r0.x), fmaf(f0.y, gw, r0.y), fmaf(f0.z, gw, r0.z), fmaf(f0.w, gw, r0.w)};
         f1 = {fmaf(f1.x, gw, r1.x), fmaf(f1.y, gw, r1.y), fmaf(f1.z, gw, r1.z), fmaf(f1.w, gw, r1.w)};
+        if constexpr (INPLACE_R) {
+            float4* r4_w = reinterpret_cast<float4*>(r_io + stream_off);
+            r4_w[tid] = f0;
+            r4_w[256 + tid] = f1;
+        }
     } else if constexpr (WRITE_PREV) {
         const float gw = 2.0f * gr_asym_sigmoidf(prev_inj[size_t(r_idx) * 4u + size_t(ks)] * 0.25f);
         const float4* r4 = reinterpret_cast<const float4*>(r_io + stream_off);
@@ -294,6 +304,11 @@ imma_gr_prep_norm_quant_s8_kernel(const float* __restrict__ r_io,
         const float4 r1 = r4[256 + tid]; const float4 b1 = b4[256 + tid];
         f0 = {fmaf(b0.x, gw, r0.x), fmaf(b0.y, gw, r0.y), fmaf(b0.z, gw, r0.z), fmaf(b0.w, gw, r0.w)};
         f1 = {fmaf(b1.x, gw, r1.x), fmaf(b1.y, gw, r1.y), fmaf(b1.z, gw, r1.z), fmaf(b1.w, gw, r1.w)};
+        if constexpr (INPLACE_R) {
+            float4* r4_w = reinterpret_cast<float4*>(r_io + stream_off);
+            r4_w[tid] = f0;
+            r4_w[256 + tid] = f1;
+        }
     } else {
         const float4* r4 = reinterpret_cast<const float4*>(r_io + stream_off);
         f0 = r4[tid];
@@ -643,12 +658,17 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
             const uint32_t* mp128 = reinterpret_cast<const uint32_t*>(w_meta) + m_off0;
             float facc0 = 0.0f, facc1 = 0.0f, facc2 = 0.0f, facc3 = 0.0f;
 
+            // Wave X19-E: 2-deep weight prefetch (has_next guard prevents tail over-read).
+            uint4 wv = wp[0];
 #pragma unroll 1
             for (int p = 0; p < kPasses; ++p) {
 #pragma unroll 1
                 for (int kt = k_sub; kt < k_p; kt += 4) {
-                    const uint4 wv = wp[0];
-                    wp += 1024u;
+                    const bool has_next = (kt + 4 < k_p) || (p + 1 < kPasses);
+                    uint4 wv_nxt = make_uint4(0u, 0u, 0u, 0u);
+                    if (has_next) {
+                        wv_nxt = wp[1024u];
+                    }
                     const uint32_t* xp0 = sm.sx + kt * 32 + k4;
                     if constexpr (G == 64) {
                         const uint2 m2 = mp64[0];
@@ -689,6 +709,10 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                             accum_2rows_g128(wv, xp0, 2 * kStride, s0, z0,
                                              s_gsum[2 * kPassGroups + g0], s_gsum[3 * kPassGroups + g0], facc2, facc3);
                         }
+                    }
+                    if (has_next) {
+                        wp += 1024u;
+                        wv = wv_nxt;
                     }
                 }
                 if (p + 1 < kPasses) {
@@ -2719,6 +2743,23 @@ void launch_dense_gemm_kernel(const uint4* w_u4, const void* w_meta,
         n_in, n_out, u4_rows, tail_rows, n_bias_segs, cr, eff_scale);
 }
 
+// Wave X19-E: Fail-closed toggle for in-place r_io residual writeback inside GR prep
+// (HERD_MUSA_GR_U4_ASYM_INPLACE_R: unset/""/"1" -> true; "0" -> false; invalid -> abort).
+inline bool imma_gr_u4_asym_inplace_r_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_GR_U4_ASYM_INPLACE_R");
+        if (!v || !*v) return true;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        std::fprintf(stderr,
+                     "FATAL: invalid HERD_MUSA_GR_U4_ASYM_INPLACE_R='%s' "
+                     "(expected unset, \"\", '0', or '1')\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
 template <int G>
 bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_up,
                          float* r_io, const float* block_out, const float* prev_inj,
@@ -2754,6 +2795,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
     const auto* wu_bias = reinterpret_cast<const float*>(wub + w_up.u4_bias_off);
 
     const bool fused2_on = imma_gr_u4_asym_fused2_enabled();
+    const bool inplace_r = imma_gr_u4_asym_inplace_r_enabled();
     const dim3 down_grid(unsigned((n_act + 15) / 16), 4u, 1u);
 
     // Wave CDM-12B Fast Path: strictly 2 launches for rows in {1, 2} (opt-in via HERD_MUSA_GR_U4_ASYM_FUSED2=1)
@@ -2844,14 +2886,16 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
     const size_t lo_gsum_b = imma_align16(size_t(rows) * size_t(kUpGroups) * sizeof(float));
     const size_t stage2_b = lo_u32_b + lo_sc_b + lo_gsum_b;
 
+    const bool use_inplace_r = inplace_r && (do_moe || write_prev);
+    const size_t comb_b_stage = use_inplace_r ? 0u : comb_b;
     const bool use_fused_up_r4 = fused2_on && (rows == 3 || rows == 4);
-    const size_t need_b = part_b + comb_b + (use_fused_up_r4 ? stage1_b : std::max(stage1_b, stage2_b));
+    const size_t need_b = part_b + comb_b_stage + (use_fused_up_r4 ? stage1_b : std::max(stage1_b, stage2_b));
     if (need_b > work_bytes) return false;
 
     auto* sb = static_cast<uint8_t*>(work_scratch);
     auto* partials = reinterpret_cast<float*>(sb);
-    auto* comb_buf = do_moe ? reinterpret_cast<float*>(sb + part_b) : nullptr;
-    uint8_t* stage_ptr = sb + part_b + comb_b;
+    auto* comb_buf = (do_moe && !use_inplace_r) ? reinterpret_cast<float*>(sb + part_b) : nullptr;
+    uint8_t* stage_ptr = sb + part_b + comb_b_stage;
 
     auto* seg_u32 = reinterpret_cast<uint32_t*>(stage_ptr);
     auto* seg_sc = reinterpret_cast<float*>(stage_ptr + seg_u32_b);
@@ -2864,23 +2908,37 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
     const float* upd_inj = nullptr;
     bool update_r = false;
     if (do_moe) {
-        imma_gr_prep_norm_quant_s8_kernel<G, true, false><<<prep_grid, 256, 0, s>>>(
-            r_io, nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
-            moe_combine->inject, w_norm, gr_xn, comb_buf,
-            seg_u32, seg_sc, seg_gsum, seg_xsum, moe_combine->n_used, rows, eps);
-        upd_ao = comb_buf;
-        upd_inj = moe_combine->inject;
-        update_r = true;
+        if (use_inplace_r) {
+            imma_gr_prep_norm_quant_s8_kernel<G, true, false, true><<<prep_grid, 256, 0, s>>>(
+                r_io, nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
+                moe_combine->inject, w_norm, gr_xn, nullptr,
+                seg_u32, seg_sc, seg_gsum, seg_xsum, moe_combine->n_used, rows, eps);
+        } else {
+            imma_gr_prep_norm_quant_s8_kernel<G, true, false, false><<<prep_grid, 256, 0, s>>>(
+                r_io, nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
+                moe_combine->inject, w_norm, gr_xn, comb_buf,
+                seg_u32, seg_sc, seg_gsum, seg_xsum, moe_combine->n_used, rows, eps);
+            upd_ao = comb_buf;
+            upd_inj = moe_combine->inject;
+            update_r = true;
+        }
     } else if (write_prev) {
-        imma_gr_prep_norm_quant_s8_kernel<G, false, true><<<prep_grid, 256, 0, s>>>(
-            r_io, block_out, nullptr, nullptr, nullptr, nullptr,
-            prev_inj, w_norm, gr_xn, nullptr,
-            seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);
-        upd_ao = block_out;
-        upd_inj = prev_inj;
-        update_r = true;
+        if (use_inplace_r) {
+            imma_gr_prep_norm_quant_s8_kernel<G, false, true, true><<<prep_grid, 256, 0, s>>>(
+                r_io, block_out, nullptr, nullptr, nullptr, nullptr,
+                prev_inj, w_norm, gr_xn, nullptr,
+                seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);
+        } else {
+            imma_gr_prep_norm_quant_s8_kernel<G, false, true, false><<<prep_grid, 256, 0, s>>>(
+                r_io, block_out, nullptr, nullptr, nullptr, nullptr,
+                prev_inj, w_norm, gr_xn, nullptr,
+                seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);
+            upd_ao = block_out;
+            upd_inj = prev_inj;
+            update_r = true;
+        }
     } else {
-        imma_gr_prep_norm_quant_s8_kernel<G, false, false><<<prep_grid, 256, 0, s>>>(
+        imma_gr_prep_norm_quant_s8_kernel<G, false, false, false><<<prep_grid, 256, 0, s>>>(
             r_io, nullptr, nullptr, nullptr, nullptr, nullptr,
             nullptr, w_norm, gr_xn, nullptr,
             seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);

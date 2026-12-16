@@ -184,6 +184,8 @@ seam 数随配置和版本变化：当前未启用为 0、基础为 11，BFLA �
 - 死开关（HIP/gfx1030 上永不生效，勿再试）：`STRATA_FATTN` / `STRATA_FDEC`（`fattn.cu` 全文件在 `#if !defined(GGML_USE_HIP)` 内，HIP 侧 `fattn_fits()/fdec_fits()` 恒 `false`）、`STRATA_GDN_MMA`（`#ifdef STRATA_POLY_GDN_MMA`，HIP 未定义 ⇒ `needs a CUDA build`）、`--lock-experts`（`ulimit -l` = 8192 KiB）。
 - `--window 12` 启动即退出（原因未查）；改动不应触碰 window 语义。
 
+> **历史口径注记（2026-12-16 考古补正）**：下方「最终裁决（2026-11-28）」中的 DFlash-2 否定结论仅针对 **2026-11-28 Sage-A1P5（RX6800）旧 `features/dflash2/`**（该目录已删除）。关于 **2026-12 2×MTT S80 Qwen4 自研 `MusaFastDflash2` 及「DFlash-2 把 2 流转化成伪多流」路线的完整考古裁决与最新实测**，见文末 **[§7.16](#716-dflash-2把-2-流转化成伪多流全史考古裁决与-2-流现状2026-12-16)**；Wave X2–X38 全史账本见 **§7.13–§7.15**。
+
 ### 最终裁决（v2 优化战役，2026-11-28）
 
 | 模块 | 二进制 md5（构建树） | 裁决 |
@@ -1146,3 +1148,282 @@ HERD_MODULES=turboquant-kv
 - `b2_2200` 的 2.02× 回归是否被 0-Ballot TopK 清除。
 - `ov_saw_selected_hot<true,true>` VGPR `107→120` 对稀疏路径的实际影响。
 - `wlen=3/4` 下 `prequant_gdn_conv_rN<3,4>` 的真机净收益（静态 ELF 已达标：`v=43/47, sm=2580 B, priv=0, atom=0`）。
+
+---
+
+### 7.13 Wave X2 → X16 全史账本（2026-12-15，git `6a6be9e`..`82d84ef`）
+
+> 由 commit `6a6be9e` / `ccdbea0` / `93e8171` / `82d84ef`、`history://` worker 报告与源码注释回溯整理。
+
+#### 7.13.1 S80 真机吞吐跃迁（有源实测，勿跨 prompt 集混比）
+
+| 版本（MD5/commit） | 口径 | g1 | b2_288 | b2_1280 | b2_2200 | b4_mix | b8_288 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| X1 `789ffac8` | `--batch-mtp --lookup 0` | 66.76 (`g1_doc288a`) | 126.13 | 112.36 | 93.86 | 171.79 | — |
+| X2 `877e59dc` | 同上（0-shfl 首版） | 62.15 | 118.19 | 108.70 | **104.05 (+10.9%)** | 163.65 | — |
+| X7 默认（X8 消融基线） | `QSA_FP16_KV=1` | 75.84 | 135.10 | 128.79 | 114.85 | 178.21 | 243.20 |
+| X8 `4bffd3be` | s22, `QSA_FP16_KV=1` | 79.99 | 127.32 | 133.83 | 117.93 | **197.72** | **254.95** |
+| X9 `33fc8fa9` | s22, `QSA_FP16_KV=1` | 79.07 | 124.91 | 124.53 | 121.82 | 186.08 | 247.05 |
+| X14 前后（`ccdbea0`） | X15 侦察读数；prompt 集不同 | 72.7 | 126.19 | — | — | 183.44* | 263.45 |
+| X15（`93e8171`） | `GR_FPD=2` 默认改 `b4_288` | — | b2/b8 零回归 | — | — | **182.33→194.22 (+6.5%)** | — |
+| X16（`82d84ef`） | FastDflash2 v2（commit） | — | — | — | — | — | count 93.4 tok/s, ctx1024 -20% |
+
+\*口径纠偏：X14 DevOps 的 `b4_mix` 曾用 `[288,288,1280,1280]`（3136 tokens）自定义集；官方 `p4_list` 全 288 prompt，不能直接与 X8 `b4_mix` 对比。X15/X16 的完整 b2/b8/b16 全套 A/B 与二进制 MD5 未在保留的 `history://` 报告中留存，仅列 commit/源码注释单点。
+
+**`split` 平衡（X8 实测）**：`split=22` 是 g1 与 b2 绝对最优（`b2_288 beat 12049` vs s20 12948/s21 12446/s23 12532；两卡 `st0` vs `st1+dr` 差 <242 µs）；`split=23` 对 b4/b8 最优（b4 -131 µs、b8 -668 µs，b8 254.96 tok/s）。X14 另证 `DPARITY_PP=1 vs 0`：`b4_mix 186.61→184.70`、`b8_288 243.18→258.30 (+2.4%, -565 µs)`。
+
+#### 7.13.2 逐 Wave 里程碑与默认开关
+
+- **X2（`877e59dc`）**：6 文件（`saw4`/`attention_overhaul`/`gdn_leap`/`imma_repack`/`imma_u4_experts`/`imma_gr_u4_asym`）0-shfl SMEM 树 + 0-ballot + 原生 SFU（`herd_musa_no_shfl.cuh`、`herd_musa_fast_math.cuh`）。高 CTA 核全胜、低 CTA 0-shfl 反慢（见 §7.13.3）。
+- **X3 / X3.5**：`gr_prep` in-place `r_io` 解耦（默认 ON）；`route_top8_batch` 0-shfl 低 barrier 并行 Top-8；GPU1 常驻 draft `tok_embd` + 1-CTA `sym_dev_embed_from_pick_kernel` + 单图 `DRFT2`/`DRW2S2`；U3 LM-head 并行 DP4A/argmax；2-CTA 核（1 CTA/Cluster 零争用）保留 shuffle。
+- **X4**：PerHead128 尾融合量化（GDN/QSA→256-CTA U4 `wo`，0 分配）；0-shfl +0B SMEM inline f32→u8；`--vram-reserve-mib` 下限 256 MiB。
+- **X5 / X5-B**：GDN `head32_512`/`splitv_scaled` 压 LMEM/VGPR；2-bank GDN/PLE ping-pong；QSA FP16 KV（`HERD_MUSA_QSA_FP16_KV=1` opt-in 默认 OFF，需 `HERD_TQ_KV=saw4k4v`）。
+- **X6 / X7**：`route_top8` 256T Rank-Count + 8T SFU Softmax（≤3 barriers）、`router_shgate_fast_rN` 4–5 barrier 1-pass；U3 LM-head VGPR/SMEM 停放与 0-shfl SFU。
+- **X8（`4bffd3be`）**：`q4_qsa_topk` 0-atomic SWAR（120.5→94.4/95.5 µs，b2_2200 ~-243 µs/beat）；U3 LM-head R=4 无分支 + `s_ptrs`、`quant_h512` 128T float4、down `tile==1` 复用 `sh`；GDN `seqs4` `WRITE_PH128` + QSA VGPR64/PH128；GR 3-launch single-pass + GDN conv 192-CTA 零尾波 LPT。**默认转正 `WO_PERHEAD128=1`、`MOE_DOWN_PREQUANT=2`**（`DRAFT_BLK40_U4=0` 锁 U8）。
+- **X9 / X10 / X11（`33fc8fa9`）**：压 48V 仅 `gu_subr2` 微胜（`down_subr2` 42V 暴退已回退）；单图 `DRW2B` + 8 指针设备表（`DRAFT_ROWS_GRAPH=0` 默认 OFF）；X10 全系当时 S80 全负；X11-A `GDN_DPARITY_PP` 2-bank parity（初版双地址 bug 修复后 X14 默认 ON）；X11-B QSA FP16 Direct1（`DIRECT1_MAX=0` 默认，62V 无净胜）。
+- **X12**：`head32_512` 地址空间革命（`leap_snap_of` 改整数偏移，snap 129 BB/16×`ST_B32`→4×`ST_B128`；`INLINE_L2` 限 `tid<256`；`WRITE_PH128` 单 `+R` 栅栏；`h & (k_heads-1)` 消 30 条 64-bit 除法）；X12-B1 `MOE_PER32_DOWN_R64` / X12-B2 `MOE_COMPACT_DEDUP`（均默认 OFF）；多步回滚唯一胜出=全写快照 + K-Bank parity + `ST_B128`（3 快照 ~0.35 ms）。
+- **X13-A**：`B=2` 0-VRAM 混合多步投机 `wlen=4..8` + MTP K=1..3（`DRFT3`/`DRW2S3` 单图 24B D2H）+ CPU Suffix；`HERD_MUSA_B2_HYBRID_MAX_WLEN=0`（0/4..8）、`HERD_MUSA_B2_MTP_STEPS=1`（1..3）默认 OFF。
+- **X14（`ccdbea0`）**：`GDN_DPARITY_PP` 默认 ON；`perhead128` `R>=4` 去 `asm` 串行化（`R==2` 保留）；双卡 L2 DFlash-2 桥（`HERD_MUSA_DFLASH2_DIR`/`--dflash2`，taps locality guard 要求 `--layer-split<=20`，零拷贝 U3_g256 head，`STRATA_POLY_DF2_GRAPH` 默认 OFF）。
+- **X15（`93e8171`）**：自研 `musa_fast_dflash2.{hpp,hip}`（0-spill IMMA U8/0-shfl，2.25× faster，`HERD_MUSA_FAST_DF2` 默认 true）；`GR_FUSE_PREP_DOWN` **默认 2**（`b4_288 182.33→194.22 +6.5%`）；`packed_tiktok` 扩至 **N=4..16 多组**（`n_groups=(N<=8)?2:((N+3)/4)`，`max_g<=4`，`max_rows<=8`，Prime/Steady 环、2-bank `mb_cur/mb_nxt`、dparity rehome）。
+- **X16（`82d84ef`）**：X16-A FastDflash2 v2（4-Q-head 共享 KV float4 4-key tile，128T，SMEM 2048 B，≤44 VGPR，3 barriers/4 keys vs v1 36；融合 QKV/KV/GU U8 包；topk16 寄存器标量过滤；仅 tap 层禁 `allow_defer`；commit 记 count 93.4 tok/s、ctx1024 -20%）；X16-B U3_g256 lean 2-row helpers + `s_park`，`U3_SPLIT_SH` 默认 1（后 X37-C 改 0）；X16-C `imma_gr_u4_asym` 无分支 FP16 解码 + `s_park` + R==8 2-pass 2-row（`GR_U4_ASYM` 仍默认 0）。
+
+#### 7.13.3 新增铁律（补充 §7.12.8）
+
+1. **0-shfl 不是无条件更优（Chesterton 边界）**：`mp_21` `__shfl_*` 是 `MUTEX_LOCK_CLUSTER` + 隐式 512 B SMEM，仅高并发（68–272 CTA）争用才慢；≤32 CTA（1 CTA/Cluster 零争用）如 `route_top8`/`router_shgate`/`gr_finish_lo`/`fast_quant`/`head32_512` 换多 `__syncthreads()` SMEM 树反慢 +3..9 µs/call；512T `head32_512` 加 7 个全 block barrier 亏 2.5–4.3 µs/层。
+2. **`mcc 4.3.0` 审计**：`llvm-objdump` 对 `EM_MTGPU` 屏蔽；须 `mcc --cuda-device-only -emit-llvm` + `llvm-dis` + `llc -march=mtgpu -mcpu=mp_21` 查 MIR；ELF `.note` 用 `objcopy --dump-section .note=...` + msgpack 解 `mtgpu.kernels`（`.temp_reg_count`/`.shared_memory_size`/`.private_memory_size`/`.global_atomic_count`）。
+3. **禁止 `uint64_t→inttoptr` 停放全局指针**：丢 `addrspace(1)` 退化 `addrspace(0)`（4×`ST_B128`→129 BB/16×`ST_B32`）；核参数走 shared regs 不占 VGPR，直接传原生指针。
+4. **LLVM 反向优化**：`head32_512` 会提前 `>>16` 解包（+16V）、下沉 `__floats2half2_rn`（+32V）、CSE 保活 32 个 `f`；用单操作数 `asm volatile("" : "+R"(v))` 阻挡（`mcc` 多操作数 `+R` 有风险）；`R>=4` perhead128 去 3 条 memory barrier 才不掉速。
+5. **VGPR/SMEM 悬崖与尾波**：256T `≤48V`=4-CTA/MP、`≤64V`=2-CTA/MP、`>64V`=1-CTA/MP；`__shfl*` 隐式 512 B SMEM，3 KiB 悬崖必须按真实 `.note .shared_memory_size` 验；`193 CTA (192+1)` 第 7 波空转，LPT 搭车归 192。
+6. **反广播定律（X8/CDM-10A 4/4 证伪）**：`MOE_DEDUP_INLINE_ROUTE` -7.40%、`WO_256CTA_INLINE`/`MULSIG_256CTA_INLINE` -4.91/-4.95%、`GDN_INLINE_R2` -0.18..-0.32%、`QSA_FUSE_MIXED4_PREP` -6.3..-9.3 tok/s；量化/2-CTA 规约留 SLC 热窗。
+7. **跨 CTA `__threadfence()+atomicAdd` 是毒瘤**（>100× L2 flush stall，`seams.cpp:3483`）；热核 0 全局原子，route_top8 不融进 router。
+8. **Graph 发射墙/多流**：空核 2.15 µs、串行固定税 4.03 µs/核；grid=2 微核 ~7.6 µs（非 prof 45 µs）；同质 Compute∥Compute 1.01×（勿拆），异构 Copy∥Compute 1.23×。
+9. **`--layer-split`**：`split=22` 对 g1/b2 最优、`split=23` 对 b4/b8 最优；必须把 GPU1 串行 draft `dr` 计入 `st1+dr`。
+10. **SFU / 2 的幂**：`powf/logf/rsqrtf/expf` 走 `herd_musa_fast_math.cuh`（`__MUSA_ARCH__` 判 device）；`h % k_heads`（16）改位掩码。
+11. **DFlash-2 约束**：taps locality guard 硬限 `split<=20`（跨卡 tap 收集已由 X17-A 解决）；`MusaFastDflash2` 单上下文槽（双流需双实例/双 KV ring）；`STRATA_POLY_DF2_GRAPH` 默认 OFF；`HERD_MUSA_DFLASH2_SLOTS` 默认 1。
+12. **B=2 多步容量**：`wlogits_rows_ >= w+mtp_steps`、`step_snap_` (`--batch+1`)、`snap_places_` (`--window-1`) 自动 clamp；`--batch 2` 下 wlen=8 需 `--batch 8 --window 8`；`DRFT3/DRW2S3` 3-step 单图 24B D2H，`ahead_pos_/ahead_tok_` 只记 Step 0。
+
+#### 7.13.4 已证伪/回归项（X2–X16）
+
+1. **X2 回退**：`q4_prep_5in1_window` V=219+32B LMEM（+408 µs/beat）；低 CTA 0-shfl 改写过慢（`route_top8` +177、`router_shgate` +170、`gr_finish_lo` +136、`fast_quant` +121、`gr_prep` +60、`head32_512<2>` +43 µs）；`lm_head r1_argmax` +90.7 µs、`rN_argmax<2>` +30.9 µs；`ov_saw_skinny_merge` +32 µs、`ov_saw_skinny` +15 µs。
+2. **X8 `GR_FUSE_FINISH=1`** +213..+2180 µs/beat；**`MOE_DOWN_PREQUANT=0`** b4 +377/b8 +733 µs；**`GR_FAST_MIN_ROWS=1`** g1 -4.93 tok/s。
+3. **X8/X9 `DRAFT_BLK40_U4=1` + `WO_PERHEAD128=1`**：acc -3.3..-18.0pp、wall_tps -0.6..-15.6%；默认 `DRAFT_BLK40_U4=0`（U8 锁）。
+4. **X9-A `down_subr2_inline_q512` 49V→42V**：+25.1 µs/层（b4 +478/+395 µs，b8 +673/+604 µs），已回退；X9-B `DRW2B` 门控错配与 capture throw 已修，`DRAFT_ROWS_GRAPH=0` 保持 OFF。
+5. **X10 早期全负**：`GR_64CTA_FUSE=1` +851..+3121 µs；`GR_FUSE_PREP_DOWN=2`（叠 GR64）+1102..+3128 µs（X15 单开重测才转正）；`MOE_PER32_H=1` +625..+1362 µs；`GDN_INLINE_0SHFL=2` +106..+266 µs；`MIXED_PREQ_MIN_ROWS=5` +239 µs；`QSA_FP16_DIRECT1_MAX` 62V 无净胜。
+6. **X11-A d_parity 初版 bug**：设备双地址不在 `packed_graph_key`，b4/b8 提前分叉；改单固定 4B 设备指针后 X14 默认 ON。
+7. **GR_U4_ASYM_FUSED2**（CDM-12B）：rows=2 68 CTA 17× 冗余 `d_exp/r_io`，beat 17.84 vs 15.47 ms；默认 `FUSED2=0`。
+8. **其它默认 OFF**：`U3_EXPERTS=0`、`QSA_FP16_KV=0`、`QSA_FP16_DIRECT1_MAX=0`、`GR_U4_ASYM=0`、`MOE_PER32_H/PER32_DOWN_R64/COMPACT_DEDUP=0`、`GR_64CTA_FUSE/GR_FUSE_FINISH=0`、`DRAFT_ROWS_GRAPH=0`、`B2_HYBRID_MAX_WLEN=0`、`B2_MTP_STEPS=1`、`STRATA_POLY_DF2_GRAPH=0`。
+
+---
+
+### 7.14 Wave X17 → X28 全史账本（2026-12-15，未提交工作区）
+
+> HEAD 停在 `82d84ef`（Wave X16），X17–X38 为本地未提交工作。以下默认值均按当前 live 源码核验；全程 `2×MTT S80`（`UD-Q4_K_XL`，`split=22`，`--batch 16 --batch-mtp --lookup 0`，0 VRAM 泄漏）。
+
+#### 7.14.1 B=16 true-R16 与 FastDF2 实机演进（主节点）
+
+| 节点 | `b16_288` tok/s | 关键账本 | 说明 |
+|---|---:|---|---|
+| X18（`true-R16=1`） | 228.91 | `beat=53.05 ms`；`true-R16=0` 244.11 | X19 汇总基线 |
+| **X19**（A1/A2/B/C） | **276.41** | +20.75%；`beat 53.05→43.71 ms`；`st0 47.76→41.87`；`st1 49.55→37.97`；`22×Shared 3.32→0.56 ms` | `B=2/4/8` 默认 `121.91 / 181.30–185.78 / 240.54–245.02` 无退化 |
+| **X23-A**（GR R16 2-half 4C） | **316.49**（前 310.68） | `beat 39.25→37.83 ms`；`17×GDN 19.92→18.27`；`5×QSA 6.84→6.32` | up V 64–75→30–35（4C）；down 86→50/53（2C） |
+| **X23-B**（FastDF2 part256） | — | `part 2.187→0.647 ms`（3.38×）；`topk_sel 2.542→1.003 ms`；`draft 10.289→8.793 ms` | V=38、SMEM 2464 B 4C |
+| **X24-A**（eager draft `whole_rec_`） | — | `dr 3.724→3.633 ms`（−91 µs/call） | 恢复 SharedAppend/moe_sum_later/deferred combine |
+| **X26 + X28（开箱零-env）** | **322.65（裸跑 324.81）** | `beat 37.693→37.147 ms`；`st0 37.204→36.739`；`st1 34.145→33.689`；`acc=69.11%` | FastDF2 `head 2.484→1.344 ms`、`topk_sel 1.002→0.488 ms`、`draft 8.603→7.081 ms`；`g1_doc288a 50.03`（`STRATA_DCUT=0`） |
+
+零代码探针（X26–X30 期双卡实测）：`HERD_MUSA_ROUTER_FAST=0`（2676 B inline vs `fast_rN` 8,820 B SMEM 悬崖）→ `st0 −0.193 ms`、`wall_tps 325.55`；`U4_DENSE_R16_M1=1` 关闭后 `17×GDN +0.84 / 5×QSA +0.37 ms`（净赢）；`GR_R16_SPLIT_INJ4=1` +1.10 ms（负）；`split=22` 为 B=16 最优（`st0 42.90` vs `st1 39.48 + dr 3.84 = 43.32`，差 <0.5 ms；21/20/23 单侧加重 1.5–4 ms/beat）。
+
+#### 7.14.2 逐波机制与代码落点
+
+- **X17-A** 跨卡 DFlash-2 taps + Split-K Attention（`kFastDf2AttnSplitK=4`、`use_splitk=eff_ctx>=128`、`sym_pp_scatter_g0_taps_async`）。
+- **X17-B** `GDN_SLC_DIRECT` / `WO_SLC_DIRECT`（默认 **OFF**；S80 ELF `slc<4> V=92 / slc<8> V=124 PRIV=136` vs orig `V=50/58 PRIV=0`）。
+- **X18-A/B** R16 MoE dedup GU/DOWN + U3 lmhead `r8_argmax grid.y=2` + `imma_moe_h_preq_scratch` 128 KiB；`B=16 true-R16` 分组（`PackedStageRows(8,16)`、`HERD_MUSA_B16_TRUE_R16` 默认 ON、8 B parity buffer、8 槽 DRWB/DRBT 乒乓）。
+- **X19-A1/A2/B/C/D/E** `q4_moe_sum_later` n∈[1..16] + router n<=16 + PH128 ABI rows<=16；GDN seqs8 `WRITE_PH128`；GR R16 2-chunk；U3 lmhead split4 2C；FastDF2 U4（默认 OFF）；`GR_U4_ASYM_INPLACE_R`（默认 ON）+ down 2-deep `wv_nxt`。
+- **X20-A/B/C/D/E** `defer_drwb` m<=8/hit_n<=8 + 2-bank DRW2B；`use_dparity_pp max_g<=8` + GDN/PLE `seqs8_dparity`；`gdn_conv_seqs4_rN<4/8>` `do_ba` 前移；PerHead128 256cta 拆 `load_chunk`+`volatile s_ep`、`prequant_256cta_rN<16>` opt-in；FastDF2 topk16 129→1 barrier。
+- **X21-A/B/C** `GDN_SEQS8_INLINE_L2`（实测变慢→默认 OFF）；U3 dedup 加 mid-block `asm` fence + R=16 支持；`DRW2B_SINGLEPASS_R16`（默认 ON，单遍消 2× 198.7 MB lm_head + ~220 MB MoE）。
+- **X22-B/C** FastDF2 topk16 bank-free；GR R16 single-launch 2-half（默认 ON）。
+- **X23-A/B** `GR_R16_2HALF_GRID`（默认 ON，up 30–35 4C / down 50/53 2C）；`FAST_DF2_PART256`（默认 ON）。
+- **X24-A** `DRW2B_EAGER_WHOLE_REC`（默认 ON）：`whole_rec_=true`（原 `=recording_` 笔误）。
+- **X25-A/B** `GR_R16_SPLIT_INJ4`（默认 OFF，+1.10 ms）；`U4_DENSE_R16_M1`（默认 ON，`<1,false,2>` V=63 2C）；`U3_LMHEAD_SLC_SWIZZLE`（默认 ON）。
+- **X26-A1/A2/B** `U3_R4_2C_PREQUANT`（默认 ON，V=62 2C，FastDF2 head 1.85×）；`MOE_GU_R16_PREFETCH`（默认 ON）；`FAST_DF2_TOPK_B16`（默认 ON）。
+- **X27** 纯只读侦察（GDN B=16、QSA 15-launch、FastDF2 layers/ingest、MoE R16 剩余空间）。
+- **X28-A/B** `fast_quant_compact_u8_kernel` 增 `n_in==6144` 1-pass；`GDN_SEQS8_ZERO_SHFL`（默认 OFF，512T 多 barrier 挂死）；保留 conv `float4 w4`+`rsqrtf_fast`（`17×GDN 18.16→18.01 ms`）。
+
+#### 7.14.3 环境变量默认总表（当前 live）
+
+`HERD_MUSA_B16_TRUE_R16=ON`、`GDN_DPARITY_PP=ON`、`GR_R16_SINGLE_LAUNCH=ON`、`GR_R16_2HALF_GRID=ON`、`GR_R16_SPLIT_INJ4=OFF`、`GR_SINGLEPASS_DOWN=OFF`、`GR_INPLACE_R=ON`、`GR_FUSE_PREP_DOWN=2`、`GR_U4_ASYM=0`、`GR_U4_ASYM_INPLACE_R=ON`、`GR_U4_ASYM_FUSED2=OFF`、`U4_DENSE_R16_M1=ON`、`U3_LMHEAD_SLC_SWIZZLE=ON`、`U3_LMHEAD_R8_SPLIT4=ON`、`U3_R4_2C_PREQUANT=ON`、`DENSE_256CTA_R16=OFF`、`U3_DENSE_R8_LOGITS=OFF`、`MOE_GU_R16_PREFETCH=ON`、`U3_DOWN_PREQUANT=ON`（X30-A起）、`U3_SPLIT_SH=0`（X37-C后；X17–X28 时为 1）、`WO_PERHEAD128=ON`、`WO_PERHEAD128_R16=OFF`、`GDN_SEQS8_INLINE_L2=OFF`、`GDN_SEQS8_ZERO_SHFL=OFF`、`GDN_SLC_DIRECT=OFF`、`WO_SLC_DIRECT=OFF`、`DRW2B_SINGLEPASS_R16=ON`、`DRW2B_EAGER_WHOLE_REC=ON`、`DRW2B_R16_GRAPH=OFF`、`QSA_FP16_KV=OFF`、`FAST_DF2_U4=OFF`、`FAST_DF2_PART256=ON`、`FAST_DF2_TOPK_B16=ON`、`FAST_DF2_PROF=OFF`。
+
+#### 7.14.4 已证伪 / 雷区（X17–X28）
+
+1. `DENSE_256CTA_R16=1`：+5.48 ms/beat（268.93 tok/s），保持 OFF。
+2. `U3_EXPERTS=main`（X19–X24 期）：U3 dedup `V=76–79/68–71` 1C + DOWN 无 `PREQUANT_H` → `22×Routed 13.34→21.22 ms`，须先压 V≤64 与预量化。
+3. `GDN_SEQS8_INLINE_L2=1`：`17×GDN 23.13 vs 22.64 ms`、`wall 266.40 vs 279.17`，默认 OFF。
+4. `GDN_SEQS8_ZERO_SHFL=1`：512T barriers 3→8 触发 MTGPU `StructurizeCFG+CONDEND_ALWAYS+BARRIER_LM` 挂死，默认 OFF。
+5. `FAST_DF2_U4=1`：layers 3.723→3.899 ms 且 doc288b acc 25.8→18.0%；`U3_DENSE_R8_LOGITS=1`：head 2.662→4.515 ms（+1.88 ms）；均保持 OFF。
+6. `GR_R16_SPLIT_INJ4=1`：+1.10 ms/beat；`WO_PERHEAD128_R16=1`：GDN n=16 64-barrier +3.01–3.51 ms；保持 OFF。
+7. `DRW2B_R16_GRAPH=1`：`wkey` 含每行随机 `all_seq`/`seq_room_key_for(pos,1)` 致 ~128+ 冷录（~3.64 ms/beat）并挤占主图 LRU；保持 OFF。
+8. **`dr` 比较必须按 calls/beat 归一化**：`QSA_FP16_KV=0` 单次 `dr=1.717 ms`（3.65 calls/beat=6.26 ms/beat）反比默认 1.06×3.69=3.90 ms/beat 慢 +2.36 ms/beat（X30 纠正）。
+9. `ROUTER_FAST` 8.8 KiB SMEM 悬崖：`fast_rN` `SMEM=8,820 B`；`=0` 切 2,676 B inline 核 → `st0 −0.193 ms`、`wall_tps 325.55`。
+10. `B=16` 差距定位：GPU0 22L 字节下限 11.33 ms（~1,170 tok/s）vs 实测 37.28 ms（~350 tok/s），3.3× 主要在非 MoE（GDN/QSA 15 launch/L、GR 44/beat、微核占用率悬崖）；Routed MoE 已达 ~70% 持续带宽。
+11. FastDF2 `--dflash2` 当前仅 B=1 接通（`q4_1->draft_=false, block_guess_=true`），B=2 Tik-Tok 接入需新 `musa_sym_pp_bgen_df2_tiktok`、2 槽 `tap_slots[2]`、清零 `df2_pending_n_` 防 `flush_df2_pending()`；`x15a` 全文件禁止 `__shfl*`。
+
+---
+
+### 7.15 Wave X29 → X38 全史账本与最新实锤（2026-12-16）
+
+> Wave X17–X38 为本地未提交工作区。本章已按本轮主 session 真机裸核微基准与 `decode.cu.o` ELF 审计纠正早期报告中的过时判断。
+
+#### 7.15.1 逐 Wave 核心落点（X29–X38）
+
+- **X29–X31**：QSA 15-launch（FP16）/17-launch（SAW4）账本；GR R16 4-launch/GR；U3 DOWN 预量化 `imma_u3_quant_h512_batch_kernel` + `PREQUANT_H`；GR `prep_r16` 0-shfl（默认 ON）；GDN `conv seqs8` `__launch_bounds__(128,8)` + `PROFILE_GDN_STEP`；Router `imma_u8_router_shgate_preq_r4_kernel` 4C 0-shfl 默认 ON；GDN `block_sum_128` 0-shfl 树序。
+- **X32-A/E（重大）**：给 `tid`/`b32` 加 `#if defined(__MUSA_ARCH__) asm volatile("" : "+R"(tid))`（空 asm、0-ULP）阻断 mcc LICM 把循环不变量提出循环造成的 ~15–20 VGPR 虚占；U3 GU `<16,false>` 58→**41**、`<16,true>` 61→**45**、DOWN `<16,false,true>` 48→**40**、`<16,true,true>` 52→**44**（全 R 4C/PRIV=0/ATOM=0）；U3 `22xRouted` 19.5–20.1→**12.74 ms**，端到端 324.19 tok/s（acc 60.17% vs U4 67.44%，未默认）。`HERD_MUSA_ROUTER_PREQ_4C` 默认 ON。
+- **X32-C / X33-A/C/D/E / X34-A/A2**：QSA step-64 `HERD_MUSA_QSA_SEQS_STEP64` 默认 OFF；DRW2B 12-stage profiler；GDN state Variant D（删多余 WAR barrier + pin/asm 前移）落盘但 `SEQS8_ZERO_SHFL` 默认仍 OFF；U3 `lmhead_r8_64col` 默认 ON；U4/U8 `souter_decode_n8` 4C（U4 `<2,true>` V=46 SM=20）；`GR_R16_PIGGYBACK_INJ` 真机 +0.53 ms 后默认 OFF；`GR_R16_SPLIT_INJ4` 默认 OFF。
+- **X35-A/B/C/D**：`ov_fp16_seqs8_scan/merge` 真机 SH=258/280 反慢 +0.09 ms → opt-in OFF；`DRW2B_COMBO_H2D`/`DRW2B_D2H_STREAM` live 默认 OFF；`U3_SPLIT_SH=0` 无 bug 已翻案；`noApin`（删 `u3_dp12_u4_r2` 的 a0/a1 `+R` pin、保 w0/w1/w2 pin+fence）NOP −9..−11 / INLINEASM −48 / ops −57..−59，V 不变。
+- **X36-A/B/C**：`fast_quant_compact_u8_0shfl_kernel`（rows≥8 默认 ON，SMEM 1088 B，0 shfl）；`HERD_MUSA_MOE_R16_COMPACT_PLAN` live 默认仅 `=1` 开；X36-C 落盘 `noApin`。
+- **X37-A/B/C**：GR R16 `UP_16ROW`/`DOWN_16ROW` ELF V≤48 但真机回归 +0.46..0.97 / +0.52..0.58 ms/beat → 默认 OFF；MoE R16 `subr4` 默认 ON；`HERD_MUSA_U3_SPLIT_SH` 默认 0。X36A+X37B：`b16_288 310.32→321.69`、`b16_16uniq 287.64→300.46`（1280/1280 token 0-ULP）。
+- **X38-1**：`subr4` GU R16 按 `m_sub<=2`/`else` 分支局部化 `ag0..3`、`wg_it` 并守卫 `sm.sp` 写回；真机 `x38v2_base`（仅开 X38-1）**`b16_288=331.73 tok/s`（+10.04 vs X37B）、`b16_16uniq=302.81`**；ELF 实测 `V=52, SMEM=2200, PRIV=0, ATOM=0`（仍超 48-VGPR 4C 悬崖 4 个寄存器，尚有 4C 余地）；独立 QA 3/3 PASS（19/19 变异体、毒化 SMEM 256-fiber 0-ULP）。
+- **X38-2**：U4/U8 `souter_smemb`（128-lane 合并 LDG.128→XOR-swizzle SMEM-B）。
+  - **U8**：0-ULP；`4096×2048 r16` 裸核 **13.94→11.39 µs（−18.3%）**、`2048×2048 r16` 13.22→13.76 µs；端到端 `x38v2_u8` **`b16_288=337.08 tok/s`（+5.35 vs base）**；ELF `V=38/39, SMEM=2080, PRIV=0`。
+  - **U4**：真机双证伪——`12288×2048 r16/r15/r9` 全部 `bad_r0_7=73728, bad_r8_15=0`，且裸核 **93.84 → 131.33 µs（慢 +37.5%）**；ELF `V=36/37, SMEM=2080`；已改回默认 OFF（`imma_u4_experts.hip:19714`）。
+- **X38-3**：GR R16 Native IMMA `imma_gr_down_imma_r16_kernel` / `imma_gr_up_gate_mean_imma_r16_kernel`。
+  - 非饱和 `gate` + `UPDATE_R=false/true` 真机裸核均 **严格 0-ULP（`bad_r0_7=0, bad_r8_15=0, bad_rio=0, maxd=0`）**：`GR_DOWN` `V=45, SMEM=2080, PRIV=0`（裸核 61.31 vs 2half 55.07 µs；端到端 `x38v2_gr_dn` **`b16_288=334.53 tok/s`（+2.80），beat 36.206→35.942 ms**）；`GR_UP` `V=40, SMEM=2208, PRIV=0`（裸核 **56.84→51.90 µs, -8.7%**；端到端单开 `x38v2_gr_up` 的 `beat` 实际也缩短 **36.206→35.978 ms**，此前表面 `324.57 tok/s` 是被同轮 `QSA_FP16_KV=1` 非确定性拖低 `acc_pct` 62.3%→59.87% 冤枉，**代码本身 0-ULP 有效**，待 `QSA_FP16_KV=0` 严格终验后定默认）。独立 QA `musa_wave_x38_gr_r16_imma_test.py` 6/6 PASS（32/32 变异体、`mprotect` OOB、WAR 见证）。
+
+#### 7.15.2 B=16 实测演进与当前关键路径
+
+| 臂（`split=22, --batch 16 --batch-mtp --lookup 0`） | `b16_288` tok/s | `b16_16uniq` tok/s | 备注 |
+|---|---:|---:|---|
+| X32/X34 OOTB U4 | 317.61（clean 317.58） | — | U3 4C 324.19（acc 60.17% vs 67.44%） |
+| X36A+X37B | 321.69 | 300.46 | 1280/1280 0-ULP（无 `QSA_FP16_KV`） |
+| X38-1（`x38v2_base`） | **331.73** | **302.81** | +10.04 vs X37B |
+| X38-2 U8 smemb | **337.08** | — | +5.35 vs base；`beat 36.21→35.67 ms`，`st0 35.37→34.99`，`st1 32.65→32.23`，`dr 3.67→3.56` |
+| X38-3 GR IMMA DOWN | **334.53** | — | +2.80 vs base；`beat 35.94 ms` |
+| X38-3 GR IMMA UP | *(324.57 系 QSA_FP16 漂移)* | — | `beat 35.98 ms`（−0.228 vs base），0-ULP，待确定性定默认 |
+| `--draft-vocab 32768` | — | — | GPU1 `dr 3620→2909 µs/call`（−711 µs），`wait_dr 3005→2250 µs` |
+
+- 关键路径：GPU0 `st0=34.24 ms` vs GPU1 `st1=31.73 + dr=3.58~3.88 = 35.31–35.61 ms` → **GPU1 是关键路径**；`17×GDN=17.55 ms (1.03/L)` 含 2×GR+gdn+router；`5×QSA=6.04 ms (1.21/L)`；`22×Routed=11.83/15.34 ms`。GPU0 理论下限 11.27 ms，当前仅达 ~31%。
+- **X38 全部 6 个臂当时带 `HERD_MUSA_QSA_FP16_KV=1`**（默认 OFF 且已实锤非确定性），所有转默认项必须在 `QSA_FP16_KV=0` 下做严格 0-ULP 终验。
+
+#### 7.15.3 专项侦察定论（X38-A/H/C/E 等）
+
+1. **`QSA_FP16_KV=1` 非确定性根因锁定（X38-H 完整审计）**：
+   - 现象：仅开 `QSA_FP16_KV=1` 跑 `NM16 b16_288`（无 `--batch-mtp`），16 槽（p4×4 同 prompt 副本）同次运行内 slot 3/7/11/15 在 token 8 分叉，跨运行在 slot 5/7/15 复发；异常槽恰为每 4-row chunk 的第 4 槽（`slot==3`）；关 `QSA_FP16_KV=0` 全确定。
+   - 静态逐行审计 `qsa_fp16_musa.hip` 与 `imma_u4_c64_perhead128_256cta_rN_kernel<8>` 无竞争/越界/未初始化读（score_/q8_/awork_/idx 均足量，ELF ≤64 VPR）。
+   - 最高嫌疑：**prefill `attend_batch`（`seams_cuda.cpp:1633-1637`，仅 `n>=32` 且 `!at` 触发）** → `cublasGemmStridedBatchedEx` → `mublasGemmStridedBatchedEx` 或回退 `herd_musa_gemm_strided_f16_fallback`（其 `ScratchPool` 在 capture/多流下有真实缺口，且输入是 `strideA<lda` 交错批布局）；SAW4（`QSA_FP16_KV=0`）同位置走自研确定性 `attend_prefill_turbo3`，完全不经 `attend_batch`。次高嫌疑：NM16 独有的 `n<=8` PerHead128 `wo` + `g_pending_ph128` 脆弱契约（`ov_fp16_merge_core` 在 ph128 分支不写 `att_`，若消费失败会静默读脏 `att_`）。
+   - **最小零代码证伪实验（下一波立测）**：① `--prompt-batch 16`（使 prompt read 分块 `n=16<32` 跳过 `attend_batch`）看是否变确定；② `HERD_MUSA_WO_PERHEAD128=0` 关 perhead128 看是否变确定。
+   - **收益**：修复后 2 流立即回收 `-3.2~+12–19 tok/s` 且 16 流回收 `QSA_FP16` 的 `+1.2–1.45 ms/beat`；同步加固 `merge` 永远写 `att_`、`lin_raw` 仅在成功消费后清 pending。
+2. **`5xQSA` 提速账本**：`q4_can_perhead128_wo` `n<=8 → n<=16`（下游均已支持 rows≤16，省 0.2–0.4 ms/beat）；`q4_prep_fp16_rows_host_musa` 8 行 1 发射（省 10 launch/beat）；`wk/wv/idx_k` 4 路融合（32/8 CTA 欠饱和，省 0.1–0.2 ms/L）；`splits` 按 `room=1024` 强拆 32 splits 致 `n≈300` 仅 10 keys/split 且 84–169 MB/beat partial 读写（`splits` 按波几何封顶或按真实 `n_keys` 桶选）。
+3. **`U3_SPLIT_SH=0` 翻案 + `noApin`**：`SPLIT_SH=0` 与 `=1` IR/ELF 同构，X35 单次分叉系基线自身随机污染；`noApin` 删 `a0/a1` 的 `+R` pin、保 `w0/w1/w2` pin+fence，V 不变、ops −57..−59；不动 `DEFER_LOAD`（解耦 +4V 顶 48 悬崖）。
+4. **`mp_21` 硬件能力定论（X38-E）**：`__MUSA_ARCH__=210`；`__MUSA_QY2_MMA__`/`__MUSA_SUBBYTE_IMMA__`/`__MUSA_AMPERE_MMA__`/`__MUSA_PH1_TCE__` 全部未定义 ⇒ **无隐藏 FP16/BF16/INT4 Tensor Core**；可用最高矩阵原语仅 unsigned `__dp4a` 与 `__musa_imma_m16n8k16_mma`（已在用）。mublas 无原生 U4/U3 反量化 GEMM，decode 不值得。**继续挖指令级新原语预期≈0**。
+5. **B=16 `wlen<=2`/`max_rows=16` 硬墙**：`sym_pp_packed_mtp_stage0/1`（`seams.cpp:12359,12648`）、`PackedSlot.toks[2]`、`max_rows=16`、`static_assert(gm::max_rows==16)`；wlen=3 需 24 行/3-bank/全 R24 核；改 5 slot×3 行→4 组会使权重读×2；保持 B=16 单步 MTP，多步投机主攻 B=2。
+6. **GPU1 `dr=3.58 ms` 拆账（X38-G）**：`lm`（131k）1.04 ms (25.6%)、`moe` 0.54 (13.3%)、`h2d` 0.46、`prepAll` 0.43、`dproj` 0.26–0.38、`attend` 0.33、`3×GR` 0.53、`eh` 0.09、`router` 0.07、`d2h` 0.15–0.24。`DRW2B_R16_GRAPH` 默认 OFF（key 爆炸来自 `all_rows[i].seq` 的 2^8 子集 + `d_dst/h_dst`；改设备端 16 指针表 + `any_sparse=false` 固定形状图可将 key 压到 8–16 个）。`--draft-vocab 32768` 已实测 `dr 3620→2909 µs`。
+7. **16 流 GR `prep` 4× combine 冗余与 `GR_U4_ASYM`**：`do_moe=true` 时 `prep_r16` 4 个 `ks` CTA 每行重复读 `fo+Σw_k d_exp`（4.5 MiB vs 1.125 MiB），但工作集 <2 MiB SLC 吸收大半且拆核有 launch/CsFence 负证据（M10-S1 -0.82..-1.47%；`GR_FAST_MIN_ROWS=1` b2 略降），上限仅 ~0.2–0.5 ms/beat；`GR_U4_ASYM`（−44~−47% GR 字节）R==8 自身 2-pass 重读权重 + 16 流 2×8 chunk 放大成 4×，16 流不可直接用；2 流需先压 ≤48V 去尾波。
+
+#### 7.15.4 当前证伪/默认 OFF/雷区清单（勿再踩）
+
+- `HERD_MUSA_U4_DENSE_SOUTER_SMEMB`：**已改回默认 OFF**（真机 rows 0..7 错数 + 裸核慢 +37.5%）；`U8_DENSE_SOUTER_SMEMB` 默认 ON 且 0-ULP + 4096×2048 快 -18.3%。
+- `HERD_MUSA_DENSE_256CTA_R16=1`：+5.35 ms/beat 回归（272.04 tok/s），OFF。
+- `HERD_MUSA_GR_R16_UP_16ROW` / `DOWN_16ROW`：真机 +0.46..0.97 / +0.52..0.58 ms/beat 回归，OFF。
+- `HERD_MUSA_GR_R16_PIGGYBACK_INJ`：+0.53 ms/beat 回归，OFF；`GR_FUSE_FINISH` −1.3%~−6.1%，OFF；`GR_R16_SPLIT_INJ4` 无实测正收益，OFF。
+- `HERD_MUSA_GDN_SEQS8_INLINE_L2` OFF；`GDN_SEQS8_ZERO_SHFL` 512T 挂死 OFF。
+- `HERD_MUSA_QSA_FP16_SEQS8` +0.09 ms 回归 OFF；`QSA_SEQS_STEP64`/`QSA_SPLIT_STEP` 破 0-ULP 且更慢保持 step-32；`QSA_FP16_DIRECT1_MAX` 默认 0；`QSA_FP16_KV` 默认 OFF（存在非确定性，未修复前禁开）。
+- `HERD_MUSA_WO_PERHEAD128_R16` +3.01 ms 回归 OFF；`MOE_R16_COMPACT_PLAN` 仅 `=1` 开；`ATTN_XN_CACHE` OFF；`U3_EXPERTS` OFF（2 流实测 beat 反而慢 +520..590 µs，见 §7.16）；`DRW2B_R16_GRAPH` OFF；`DRW2B_COMBO_H2D`/`D2H_STREAM` OFF；`U3_LMHEAD_R8_16ROW=1` b8 -7.71% OFF；`DRAFT_BLK40_U4=1` g1 -3.6% OFF；`U3_SPLIT_SH` 默认 0。
+- `HERD_MUSA_GDN_VSPLIT_WO=2|4`：**`=1` 静默 OFF（合法值仅 `2`/`4`！）**；2 流实测 `=4` `beat +52..87 µs` 零净胜（非 0-ULP），见 §7.16。
+
+---
+
+### 7.16 DFlash-2「2 流转伪多流」全史考古裁决与 2 流现状（2026-12-16）
+
+> 回应历史被多次 session 压缩淹没的既定方针：「**DFlash-2 把 2 流转化成伪多流**」以及当下 **2 流（`B=2` Tik-Tok）** 与 **16 流（`B=16`）** 的真机基线与主攻清单。
+
+#### 7.16.1 总裁决：DFlash-2「2 流转伪多流」路线成没成？
+
+- **没有成。准确事实**：
+  1. **已做成的是 `B=1` 单流链路 `MusaFastDflash2`**：X14-B → X15-A → X16-A → X17-A → X19-D → X20-E → X22-B → X23-B → X25 → X26 → X28，把单次 `draft()` 从上游 `dflash2_poly` 的 **24.2 ms** 降到 **6.4–7.1 ms**（`ingest 0.72 / layers 4.0–4.4 / head 1.34 / topk_sel 0.49`）。但 `g1_doc288a` 仅 `45–50 tok/s`（`STRATA_DCUT=0` 最高 50.03），仍低于同机原生 `--batch-mtp` 的 `68–79 tok/s`（仅 `count` 语域 X16-A 曾达 `93.43 tok/s`）。
+  2. **`B=2` 双槽伪多流（每槽 8 行、合计 16 行）从未接线、从未实测**：X17/X19/X20 给出了蓝图，但没有任何后续 devops 落盘；`B=2` Tik-Tok 主循环 `musa_sym_pp_bgen_mtp_tiktok`（`seams.cpp:14455+`）硬门要求 `e1->draft_`，而 `musa_dflash2_split_init` 写死 `q4_1->draft_=false; block_guess_=true`（`seams.cpp:11518-11521`），`musa_dual_batch_mtp_enabled` 显式拒绝 `block_guess_`（`batch-copy-draft/src/seams.cpp:519`）⇒ `steps_guesses()==false`，跑 `--batch 2 --dflash2` 直接退回无草稿 Plan A/B 慢路径。
+  3. **最新真机实锤（本 session，`split=22`, `QSA_FP16_KV=0`）**：`df2_g1_b2_live`（`HERD_MUSA_DFLASH2_DIR=/home/kunweiz/models/Qwen4-35B-A3B-DFlash2-gguf2st`）日志打印 `[herd-df2] loaded 1-slot DFlash-2 on GPU1 (layers=5, block=8, taps=5, g0_taps=1, max_drafts=7, window=8, head=U3_g256, fast_imma=1, fast_vram_mb=532.8)`；`g1_doc288a = 48.05 tok/s (acc=28.3%, 54/191)`；`b2_288 = 97.26 tok/s` 且相对 `b2_det_base` **`0/2 diff`**（白占 GPU1 532.8 MiB 且退化）。
+- **为什么曾被淹没**：2026-11-28 RX6800 旧 `features/dflash2/` 已被彻底删除且 `AGENTS.md §4` 只保留旧结论；X15–X38 全在未提交工作区，`history://` 完整保存了全部 260+ 历史作用域（`steward-recon-x17-b2-tiktok-dual-df2-and-shared`、`steward-recon-x20b-b2-df2-and-gdn-4c`、`steward-recon-x29d-b1-dflash2-verify-and-offer`、`steward-recon-x31d-fastdf2-layers-45ms` 等）才有完整真相。
+- **X38 新底座下重启可行性**：X38-3 已把 16 行 verify 从旧 X17 估算的 53 ms 降到 `st0 34.24 / st1 31.73 + dr 3.88`（8 行 ~18–20 ms）；若按 X31-D 蓝图把 FastDF2 `layers` 从 4.5 ms 压到 ≤2.0 ms、`draft` 降到 ~4 ms，并做双槽异步 `draft_launch/finish` + 自适应 `k`（低接受退 k=1..2、高接受开 k=4..7）：平均接受 ≥3.0 tok/轮即破 150 tok/s，高接受域（重复/代码）可达 200+ tok/s。**需要补的三步**：① `MusaFastDflash2` 双槽共享权重 + 异步接口 + 独立 `tap_slots[2]`；② 新 `musa_sym_pp_bgen_df2_tiktok`（先 ndraft=1 `wlen=2` 最小闭环）；③ 修 `df2_pending_n_` 误触发并压 `layers` 到 ≤2.0 ms。
+
+#### 7.16.2 2 流（`B=2` Tik-Tok）理论 Roofline 与最新确定性实测基线
+
+- **理论物理下界（`--lookup 0`, `wlen=2`, `rows=2`, ctx=288, `split=22`, 407.75 GB/s/卡）**：GPU0 `st0` 1,234.81 MB → 3.03 ms；GPU1 `st1` 1,192.32 MB + `dr` 172.24 MB = 1,364.56 MB → **3.35 ms（瓶颈）**；`acc=0.70`（1.70 tok/beat）→ **理论极限 ≈ 508–522 tok/s**。每拍总流量 ~2,599 MB（`30×GDN 60.29 MB/L + 10×QSA 41.98 MB/L + lm_head 198.66 + dr 172.24`），实测 `13.4 ms` 仅跑 `~194 GB/s`（双卡持续带宽 23.8%，4.0× 鸿沟）。
+- **双卡已 97% 满载平衡**（`st0 ≈ st1+dr` 差 <0.2–0.4 ms）：单边优化收益被另一卡钳住，必须成对降或重扫 `--layer-split`。
+
+**2 流确定性基线 + 4 个被压缩埋没的开关真机实锤（`split=22`, `QSA_FP16_KV=0`, `--batch-mtp --lookup 0`，远端 `md5=22232eeded6b300f246e1d9042889e34`，0 VRAM 泄漏）**：
+
+| 臂 | `b2_288` tok/s | `b2_1280` tok/s | `beat (ms)` | `st0 / st1 / dr (ms)` | `acc_pct` | 0-diff vs base | 裁决 |
+|---|---:|---:|---:|---|---:|---|---|
+| `b2_det_base` | **115.63** | **121.57** | 13.34 / 13.43 | 13.22 / 11.54 / 1.60 | 64.8 / 72.7 | REF | 当前确定性基线 |
+| `GDN_VSPLIT_WO=4` | 121.63* | 121.37 | 13.39 / 13.51 | 13.20 / 11.60 / 1.57 | 68.8 / 68.0 | `0/2, 0/2` | **beat 反慢 +52..87 µs**（`b2_288` 虚高系 acc 漂移），非 0-ULP，零净胜 |
+| `GR_U4_ASYM=g128` | 109.71 | 120.10 | 13.66 / 13.62 | 13.50 / 11.84 / 1.59 | 59.4 / 70.3 | `0/2, 0/2` | **双败**（beat +190..328 µs 且 acc 降） |
+| `B2_WLEN3=2 + MTP_STEPS=2 + HYBRID=4 + --draft-vocab 32768` | 110.84 | 98.14 | 17.18 / 17.48 | 16.15 / 14.10 / 2.45 | 47.2 / 56.7（产出 **1.94 / 2.13 tok/beat**） | `0/2, 0/2` | **有效产出 +18~23%，但 beat 暴涨 +28.8%**（`rows=3` 掉慢核且 `fb_dr=126` 回退） |
+| `U3_EXPERTS=main` | 117.70 | 114.55 | 13.86 / 14.02 | 13.78 / 12.12 / 1.59 | 67.2 / 80.5 | `0/2, 0/2` | **beat 慢 +520..590 µs**（3-bit 解包在 rows=2 抵消 −23% 字节；加载快 11s、省 3.6 GiB） |
+
+（*此前 `GDN_VSPLIT_WO=1` 实测 116.65/122.11 系 `=1` 静默 OFF 的假阴性；合法值为 `2` 或 `4`。）
+另：`--draft-vocab 32768` 单次 `dr 1668→1405 µs`（`acc=73.59%` 不变，历史 §7.12.7）。
+
+#### 7.16.3 2 流与 16 流下一步主攻路子
+
+**2 流（破 130 → 200+ tok/s，核心矛盾：单拍 `wlen=2` + 4.0× 带宽鸿沟）**：
+1. **DFlash-2 2 流伪多流 + 修复 `rows=3/4` 掉档**：① `B2_WLEN3=2 + MTP_STEPS=2` 已证明有效产出可到 **1.94–2.13 tok/beat（+23%）**，只要修掉 `rows=3` 慢核掉档（`wqkv_gate` 12288 走 `direct<4,false,1>` 无 fw_rN 特化、MoE `r2→r4`、GR `<2>→<4>`、QSA rows=3 无特化）与 `fb_dr=126` 回退到单图 `DRFT2/DRW2S2`，即可把 beat 压回 ~14 ms 并破 145–155 tok/s；② 完整 `MusaFastDflash2` 双槽异步 `wlen≤8` + `layers 4.5→≤2.0 ms`（见 §7.16.1）。
+2. **根治 `QSA_FP16_KV=1` 非确定性**：零代码先测 `--prompt-batch 16` 与 `WO_PERHEAD128=0` 二分定位 `attend_batch` vs `perhead128`；修后 2 流可安全吃到 `QSA_FP16` 的 `−3.2~+12–19 tok/s` 与 `q4_can_perhead128_wo n<=16`（省 `wo` 前量化）。
+3. **双卡成对降 GR/GDN/QSA + 清 `__shfl_*`**：`2×GR` 占 ~34%（`imma_gr_u4_asym` 在 2 流反而慢，需先重做 R=2 4C 压 ≤48V 去 68 CTA 尾波）；GDN state 压缩（per-row INT8/FP8 将 90 MiB/beat 砍半，需 KL/top-1 门禁）；QSA `splits` 按真实 `n_keys` 桶选（消 84 MB/beat scratch）+ `prep_fp16_rows` 8 行单发 + `wk/wv/idx_k` 融合；全仓清剿剩余 `__shfl_*` 与 5 处 `__ballot_sync`。
+
+**16 流（339–345 → 400+ tok/s 当前收口后方向）**：
+1. 立即严格 0-ULP 终验 `X38-1 (331.73) + U8 smemb (337.08) + GR IMMA DOWN (+2.80) + GR IMMA UP (beat -0.228)` + `--draft-vocab 32768`（`dr -711 µs`，目标 **345–355+ tok/s**）。
+2. GPU1 关键路径 `dr` 固定图化：设备端 16 指针表 + `any_sparse=false` 固定形状图（压 key 8–16 个，省 0.3–0.5 ms/beat）+ `blk.40` 瘦身。
+3. `subr4` GU `V=52 → ≤48` 恢复 4C（当前仍差 4 个 VGPR）；GR `prep` 4× combine 冗余（同二进制 A/B 上限 ~0.2–0.5 ms/beat）；QSA `5xQSA 6.0 ms` 治本。
+
+---
+
+### 7.17 Wave X39 → X42 交付快照与真机定音（2026-12-16 晚）
+
+> 本节记录 Wave X39 → X42 在生产 `strata-poly` 源码中落盘的能力、真机定音实测与前代证伪项。全部代码零修改 `third_party/upstream/`（`git -C third_party/upstream status --porcelain` 空）。
+
+#### 7.17.1 已落盘新能力（Wave X39 → X42）
+
+| Wave | 模块与文件 | 实质能力与默认值 | 本地 QA 状态 |
+|---|---|---|---|
+| **X39-1a** | `features/grouped-moe/src/imma_repack.hip` | `imma_u8_c64_souter_smemb_n8_1_kernel<FIXED_FULL>`（128T 4-Cluster, 2,080 B SMEM XOR swizzle, 0-shfl, 0-atomic, V=28/29）覆盖 U8 Dense `rows ∈ [3..8]`，`HERD_MUSA_U8_DENSE_R8_SMEMB` 默认 **ON**；真机实测 `b4_mix +0.65`, `b8_288 +0.68 tok/s`，`b4 st1 -128 µs`, `b8 st0 -173 µs`（0-ULP） | `musa_wave_x39_u8_r8_smemb_test.py` **6/6 PASS** |
+| **X39-1b** | `features/grouped-moe/src/imma_repack.{hpp,hip}`, `seams.cpp` | Native IMMA GR `rows ∈ [2..8]`：`imma_gr_down_imma_r8_kernel` (V=33), `imma_gr_up_gate_mean_imma_r8_kernel` (V=33/34), `imma_gr_finish_up_imma_r8_kernel` (V=57 2C)；`HERD_MUSA_GR_R8_IMMA_FUSE_FINISH` 默认 `2`、`GR_R8_IMMA_DOWN` 默认 OFF、`GR_R16_IMMA_UP` 默认 OFF。真机隔离结果：`rows ∈ [2..4]` 回退（`b2 -5.49`, `b4 -7.34`），`rows=8` 大赢（`+3.39 tok/s`, `-688 µs st0`）⇒ **默认门槛须收窄至 `rn >= 5` 且 `FUSE_FINISH` 改 `0`**（见 §7.17.3 待做项） | `musa_wave_x39_gr_r8_imma_test.py` **8/8 PASS** |
+| **X39-2** | `features/grouped-moe/src/musa_fast_dflash2.hip` | FastDF2 4 个融合 Quant 核（V=26/28/30/36, SMEM=1076 B 4C）+ `SharedWeights` 零复制异步双槽 API；修复 `cudaEventSynchronize`/`cudaStreamSynchronize` 错误路径 `cudaGetLastError()` 与 `bind_head` 共享权重防越界 | `musa_wave_x39_fast_df2_fuse_shared_test.py` **5/5 PASS** |
+| **X40-2c** | `features/grouped-moe/src/imma_u4_experts.hip` | U4 Dense `rows ∈ [3..8]` 复用到 `souter_decode_n8_kernel<1, FIXED>`（V=33/34 4C），`HERD_MUSA_U4_DENSE_R8_SOUTER` 模式 `1`（默认 ON，覆盖 `n_pad > 4096`）；真机 `b4_mix +1.54 tok/s`（`beat -117 µs`），`mode=2` 全小矩阵反而负收益 | `musa_wave_x40_u4_r8_souter_test.py` **5/5 PASS** |
+| **X40-2b** | `features/leapquant-v3/src/{gdn_leap.hip,seams_qwen4.cpp}` | GDN 单序列 `FIXED_ROWS ∈ {5..8}`（`HERD_MUSA_GDN_FP16_FIXED_R8` 默认 ON）；单流融合 conv `r8` 弱符号 `herd_imma_gdn_mixed2_conv_gates_r8`（`HERD_MUSA_GDN_FUSE_CONV_R8` 默认 ON）；真机 `b8_288 +2.30 / +2.60 tok/s`（0-ULP） | `musa_wave_x40_gdn_r8_cliff_test.py` **7/7 PASS** |
+| **X40-2a** | `features/grouped-moe/src/{imma_repack.{hpp,hip},seams.cpp}` | 192-CTA 单序列融合 conv `imma_mixed2_u4u8_prequant_gdn_conv_r8_kernel`（支持 `rows ∈ [5..8]`, `ba` 行串行 LPT 搭车） | `musa_wave_x40_gdn_conv_r8_test.py` **4/4 PASS** |
+| **X41-A** | `features/turboquant-kv/src/qsa_fp16_musa.hip`, `cmake/musa/musa_gemm_fallback.cu` | **根治 `QSA_FP16_KV=1` MUSA Graph 非确定性**：① `fp16_reduce16_sum_strided` 无循环 0-ULP 展开；② `ov_fp16_scan_core` 的 `if (tid < 8)` 后补显式 `__syncthreads()`；③ `fp16_decode_split_outer_cta` 线性 CTA 双射重解码使全 5 个扫描核 `split` 居最外波轴（Wave 0 全满长、短尾落末波，消灭 `split_victim == split_short - 16` 同 MP 补位）；④ fail-closed `HERD_MUSA_QSA_FP16_SCAN_2CTA`（默认 OFF）2-CTA 别名核；⑤ `musa_gemm_fallback.cu` `ScratchPool` capture fail-closed | `musa_wave_x41_qsa_fp16_det_test.py` **7/7 PASS**；`x35a`/`x8d` 16/16 PASS |
+| **X41-B** | `features/grouped-moe/src/imma_repack.hip` | `imma_mixed2_u4u8_prequant_gdn_conv_seqs4_slc_rN_kernel<R>` 与 `r8_kernel` 移植 X20-C 行串行 `do_ba` 单累加器 + 32-bit `load_x_bounded` 索引 + X32-A 单操作数 `+R(kt)/+R(tid)` + 中间 memory fence + `w_nxt` 1-deep 预取，消除 136 B Local-Spill（`V=124`） | `musa_wave_x41_gdn_slc_0spill_test.py` **3/3 PASS**（16/16 mutants；`x17b`+`x40` 8/8 PASS） |
+| **X41-C1** | `features/grouped-moe/src/imma_u4_experts.hip` | U4 `subr4` GU 慢路径去 `g_next` 4V 双缓冲 + `+R` 栅栏，压至 `V<=48` 4C；新增平行 1-Pass `imma_u4_moe_decode_down_fw256_dedup_subr4_1p_r16_preq_kernel`（2,704 B SMEM, 2 barriers 零重载，`HERD_MUSA_MOE_R16_SUBR4_DN1P` 默认 OFF）；新增 fail-closed `HERD_MUSA_MOE_R16_SH_IMMA1X`（默认 OFF，1× Shared IMMA 消除 4× 重读）；`imma_u4_shared_gate_up_swiglu_kernel` 对齐 `sigmoidf_fast` | `musa_wave_x41_u4_subr4_4c_test.py` **PASS** |
+| **X41-C2** | `features/grouped-moe/src/imma_u4_experts.hip` | `U3_g256 kSubR=4` Routed-ONLY 4-Cluster 双新核 `imma_u3_moe_decode_{gu_sk2,down_fw256}_dedup_subr4_r16*`（SMEM `<=2,240 B`）+ `u3_dp12_u4_r4`/`u3_stream128_u4_r4_lean`；独立 1× Shared IMMA 通道（32 CTA GU + `u4_quant_h512` + 128 CTA `souter_decode_n8<2>` DOWN），消除 B=16 U3 Shared 8× 重读（246 MB/beat）；`HERD_MUSA_U3_MOE_R16_SUBR4` 默认 **ON** | `musa_wave_x41_u3_subr4_4c_test.py` **7/7 PASS**（21/21 mutants） |
+| **X41-D** | `features/grouped-moe/src/seams.cpp` | ① 按层原量化 `bpw <= 3.5` 自适应 `HERD_MUSA_U3_EXPERTS=auto|AUTO`（保留原 `u3_experts_on`/`main_only` IIFE 与 `blk.40` 锁 U4）；② B=2 `wlen>=2` 合并草稿修复：新增 `sym_pp_draft_rows2_step0_fused_argmax` (`'DRW6' 0x44525736`) 与 `sym_pp_draft_rows2_2step_dev_embed_argmax` (`'DRW5' 0x44525735`)，解除 `wlen==2` 硬锁支持 `kept_cur ∈ {2,3}`、补 `kept_cur < wlen` 截断 `defer_st1` + `on_keep_truncate`、修两处早退 `hn_[0]` 恢复按 `drw2_kept` 索引；③ `lin_raw` `g_pending_ph128` Poka-Yoke fail-closed `abort()` | `musa_wave_x41_u3_auto_and_b2_wlen3_test.py` **8/8 PASS**（19/19 mutants） |
+| **X41-E** | `features/leapquant-v3/src/seams_qwen4.cpp` | `HERD_MUSA_GDN_VSPLIT_WO=2` 改为 `stderr + std::abort()`（防 `mp_21` 512T 27-barrier 硬件死锁），同步 `cdm14`/`m10q3` 测试锁 | `musa_wave_x41_gdn_vsplit_failclosed_test.py` **4/4 PASS**（15/15 mutants） |
+| **X42-A** | `features/grouped-moe/src/musa_sym_pp.{hpp,hip}` | 新增 4 个 `dev`-aware 单/双卡安全接口 `sym_pp_stage_drw2b_hptrs16_dev` / `sym_pp_drw2b_combo_{begin,stage16}_dev` / `sym_pp_draft_picks_buf_dev`（不依赖 `sym_pp_is_ready()`、2×2 设备槽完全隔离、`atexit` 幂等清理、单卡 `cudaSetDevice(1)` 失败仍清 `d=0`）；零改动既有双卡字段与函数 | 既有双卡锁 `x21c`/`x35b`/`cdm11`/`m4e1` **26/26 PASS**；`sym_pp_contract` PASS |
+| **X42-B** | `features/grouped-moe/src/seams.cpp` | 单卡 Whole-Pass Seam（`!split_ && !next_`，`'SGP\0/ ' 0x53475000` 独立 LRU 图命名空间、40 层 `g_allow_defer_moe_combine`、U3 fused argmax）与单卡 U3 装机瘦身（`stage_mib 0→1`, `prompt_batch>256→256`）；`musa_fill_expert_cache` 保留 `default_res=2400` 并新增单卡 U3 自适应地板 `512/640 MiB`；`HERD_MUSA_SINGLE_GPU_FAST` / `HERD_MUSA_SINGLE_GPU_TRIM_PROMPT` 默认 ON | `musa_wave_x42_single_gpu_fastpath_test.py`（r1 PASS；部分 harness 待收口）；`x35a/x8d/x41_qsa_fp16_det` 16/16 PASS |
+
+#### 7.17.2 真机定音实测（远端 `2× MTT S80`，`build/musa-mp21/upstream/strata-poly` MD5 `69b24208b3668b6058e81ea3a213e14c`）
+
+> 远端收尾 `check_p2p` 实测双卡洁净 `free=14196/16335 MiB`、`enablePeer` 正常、无残留进程。
+
+1. **`UD-IQ2_M` B=16 切 `HERD_MUSA_U3_EXPERTS=main`（实测 `split=22`, `QSA_FP16_KV=0`, `B16_TRUE_R16=1`）**：
+   - 加载从 54.56 s 降至 **35.10 s**（快 19.5 s）；
+   - 显存：GPU0 `22 U3` free **`5,139 MiB`**、GPU1 `18 U3 + 1 U4` free **`5,420 MiB`**；
+   - **`b16_288 = 304.75 tok/s`（较 U4 `284.99` 增 `+19.76 tok/s` / `+6.9%`）**，`acc_pct = 72.06%`（反升 `+3.88pp`），`st0/st1/beat = 35.5/33.5/38.6 ms`。
+   - **战略定音**：`UD-IQ2_M` 切 U3 几乎无损且大赢，Wave X41 `U3_EXPERTS=auto` + U3 `kSubR=4` + 1× Shared + `QSA_FP16_KV=1` 修复后的上限极高。
+2. **Wave X39+X40 隔离 A/B（`Q4_K_XL`, `split=22`, 全 0-ULP）**：
+   - `U8_DENSE_R8_SMEMB=1`（保持默认 ON）：`b4_mix +0.65`, `b8_288 +0.68 tok/s`；
+   - `U4_DENSE_R8_SOUTER=1`（默认 `mode=1` 正确）：`b4_mix +1.54`（`beat -117 µs`）；
+   - `GDN_FP16_FIXED_R8=1`（保持默认 ON）：`b8_288 +2.30`；
+   - `GDN_FUSE_CONV_R8=1`（保持默认 ON）：`b8_288 +2.60`；
+   - `GR_R8_IMMA=1` 唯一下行：`b2_288 -5.49`, `b4_mix -7.34`，`b8_288 +3.39`（`st0 -688 µs`）⇒ **需收窄门槛至 `rn >= 5` 且 `FUSE_FINISH` 默认 `0`**。
+3. **B=2 零代码探针 `HERD_MUSA_ROUTER_PREQ_4C`**：
+   - `b2_288`：`0` 胜 `+0.64 tok/s`（`st0 -149 µs`）；`b4_mix`：`1` 胜 `+1.00`；`b8_288`：`1` 胜 `+1.17` ⇒ `rows == 2` 走内联 `fast_rN<2>` 更优，`preq_4c` 下限应从 `rows > 1` 调为 `rows >= 3`。
+4. **单卡 `DP=2` 真机证伪（重大战略纠偏）**：
+   - 16 GiB MTT S80 物理显存 16,335 MiB，MUSA 驱动上下文固定占 **2,139 MiB** ⇒ 单卡初始可用仅 **14,196 MiB**；
+   - 即便 `--no-draft` + `prompt-batch=64/128` + `RESERVE=256` 勉强装机（`38 U3 + 2 native`, free 516 MiB），单卡仅 `28.5 tok/s`、双卡 `DP=2` 合计 `57.29 tok/s`，远低于双卡 PP2 B=2 的 `128.51 tok/s`；开 MTP 则 `33 U3 + 8 native` + Graph 全掉光（269 dropped）退化至 `37.16 tok/s`；`B=4/B=8` 单卡 OOM / SIGSEGV；
+   - **结论：16 GiB 双 MTT S80 上 `DP=2` 是死胡同，双卡 PP2 Tik-Tok（每卡余 5.1–5.4 GiB、0 native 降级、0 Graph drop）是唯一正道。单卡高速通道仅保留在 `<18 GiB` 单卡场景或作为 Phase 1 资产。**
+
+#### 7.17.3 待做项（下次接手立即执行）
+
+1. **Wave X43（0-Barrier 原生 IMMA `PerHead128` WO 核，解锁 B=16 30 GDN + 10 QSA）**：完整蓝图与 verbatim 锚点已在 2026-12-16 晚侦察锁定（`imma_u4_experts.hip` `imma_u4_c64_perhead128_souter_imma_n8_kernel` 单基址 + 7-ADD 无溢出 `w_sum8` + 1× `imma_u8_m16n8k16` 广播 `wsum_kt` + per-kt exact `fmaf`；修 `gdn_leap.hip` `head32_512_musa_kernel` 在 `USE_SEQS && WRITE_PH128` 下的 `out_p` 与 `first, ph128_total_rows` 漏传 Bug；放宽 `seams_qwen4.cpp` / `seams_cuda.cpp` `n <= 16`）。
+2. **真机定音调优（一行红利）**：`seams.cpp:4184` `r8_imma_ok` 改为 `rn >= 5` + `imma_repack.hip:18086` `FUSE_FINISH` 默认 `0`；`imma_repack.hip:15711` `preq_4c` 改为 `rows >= 3`。
+3. **远端 Wave X41/X42 全套增量编链 + ELF 审计 + 真机 A/B**：仅 rsync 已静止的 Wave X41 6 文件（勿覆盖在写文件），`time ninja -C build/musa-mp21 strata-poly`，审计新核 `V/SMEM/PRIV`，实测 `QSA_FP16_KV=1` 连续 3 次 `b16_288` 确定性与 `U3_EXPERTS=auto` + `U3_MOE_R16_SUBR4=1` + `MOE_R16_SUBR4_DN1P` / `MOE_R16_SH_IMMA1X` + B=2 `--window 3` `DRW2_M2` 收益。
+4. **测试收口**：`features/grouped-moe/tests/musa_wave_x42_single_gpu_fastpath_test.py` 的 harness 与 `musa_wave_x41_u3_auto_and_b2_wlen3_test.py` 白名单已补齐并 8/8 PASS；`musa_wave_x42_single_gpu_fastpath_test.py` 4 项 harness（如 `row` 只读）待修；`musa_wave_gr_r8` 默认 `FUSE_FINISH=0` 与 `rn>=5` 需同步更新 `x39_gr_r8_imma_test.py`；`x31c`/`x32b` `preq_4c` 下限需同步。
+5. **Wave X41-C1/C2 真机 A/B 与默认值转正**：`MOE_R16_SUBR4_DN1P` 与 `MOE_R16_SH_IMMA1X` 当前默认 OFF，待真机验证正收益后决定默认；`QSA_FP16_KV=1` 待 2000 轮 Probe 6 同长+异长混批 0 差异定音后考虑解禁默认。

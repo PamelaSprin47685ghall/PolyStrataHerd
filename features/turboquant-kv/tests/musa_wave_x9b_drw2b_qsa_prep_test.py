@@ -2301,12 +2301,12 @@ int main() {
         require(!sp, "f03_hit_n_zero", "must clear *out_any_sparse=false");
         return r;
     });
-    check_reject("f03b_hit_n_gt_4", [&]() {
-        std::vector<Engine::Row> rows(7, Engine::Row{0, 10});
-        std::vector<long long> at(14, 10);
+    check_reject("f03b_hit_n_gt_8", [&]() {
+        std::vector<Engine::Row> rows(11, Engine::Row{0, 10});
+        std::vector<long long> at(22, 10);
         auto e = make_valid_engine(rows, at);
         bool sp = true;
-        return herd_q4_drw2b_prep_all(&e, 2, 5, 2, &sp);
+        return herd_q4_drw2b_prep_all(&e, 2, 9, 2, &sp);
     });
     check_reject("f04_sub_m_lt_2", [&]() {
         std::vector<Engine::Row> rows{{0, 10}, {0, 11}};
@@ -2314,11 +2314,11 @@ int main() {
         auto e = make_valid_engine(rows, at);
         bool sp = true; return herd_q4_drw2b_prep_all(&e, 2, 1, 1, &sp);
     });
-    check_reject("f04b_sub_m_gt_4", [&]() {
-        std::vector<Engine::Row> rows(6, Engine::Row{0, 10});
-        std::vector<long long> at(12, 10);
+    check_reject("f04b_sub_m_gt_8", [&]() {
+        std::vector<Engine::Row> rows(10, Engine::Row{0, 10});
+        std::vector<long long> at(20, 10);
         auto e = make_valid_engine(rows, at);
-        bool sp = true; return herd_q4_drw2b_prep_all(&e, 2, 1, 5, &sp);
+        bool sp = true; return herd_q4_drw2b_prep_all(&e, 2, 1, 9, &sp);
     });
     check_reject("f05_tot_m_exceeds_buf_rows", [&]() {
         std::vector<Engine::Row> rows{{0, 10}, {1, 14}, {0, 11}, {1, 15}};
@@ -2513,9 +2513,9 @@ extern "C" __attribute__((visibility("default"))) bool herd_q4_drw2b_prep_all(
     void* engine_ptr, int il, int hit_n, int sub_m, bool* out_any_sparse) noexcept {
     if (out_any_sparse) *out_any_sparse = false;
     if (!engine_ptr || !out_any_sparse || !original_q4attn || !original_q4store) return false;
-    if (hit_n < 1 || hit_n > 4 || sub_m < 2 || sub_m > 4) return false;
+    if (hit_n < 1 || hit_n > 8 || sub_m < 2 || sub_m > 8) return false;
     const int tot_m = hit_n + sub_m;
-    if (tot_m < 3 || tot_m > herd::qsa_fp16::Fp16RowCaches::kMax) return false;
+    if (tot_m < 3 || tot_m > 16 || tot_m > herd::qsa_fp16::Fp16RowCaches::kMax) return false;
     try {
         auto* e = dynamic_cast<Qwen4*>(static_cast<Engine*>(engine_ptr));
         if (!e || !q4compressed(e) || !saw() || !q4_fp16_kv_active(e)) return false;

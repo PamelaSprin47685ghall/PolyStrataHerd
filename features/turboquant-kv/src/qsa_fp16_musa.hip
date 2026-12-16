@@ -54,6 +54,59 @@ static inline int fp16_split_step_env() {
     return step;
 }
 
+// Wave X32-C/X33-G: Fail-closed toggle enabling step-64 split-K for high-batch multi-seq QSA (seq_count >= 8, e.g. B=16).
+// Physical wave boundary on mp_21 (128 CTA/wave, 2 kv_heads): seq_count<=7 fits in 1 wave at step-32 (2*9*7=126<=128),
+// whereas seq_count>=8 spills into a 2nd tail wave (2*9*8=144>128 -> step-64 gives 80 CTA, 1 full wave).
+// Default OFF (unset/""/"0" -> false; "1" -> true; invalid aborts): dual-S80 A/B (Wave X33-G) showed step-64 changes
+// the split-K reduction tree and breaks strict 0-ULP token parity while step-32 is also faster end-to-end (321.2 vs 305.7 tok/s).
+static inline bool fp16_seqs_step64_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_QSA_SEQS_STEP64");
+        if (!v || !*v) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        std::fprintf(stderr,
+                     "QSA-FP16: invalid HERD_MUSA_QSA_SEQS_STEP64='%s' (expected '0' or '1')\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
+// Wave X35-A: Fail-closed opt-in toggle enabling 8-seq merged QSA scan+merge (count > 4, e.g. B=16 seqs.n=8).
+// Default OFF (unset/""/"0" -> false; "1" -> true; invalid aborts): S80 mp_21 ELF measured SH=258/280
+// (vs seqs4 SH=127/134), halving scalar-register occupancy (+0.09 ms on 5xQSA); retained fail-closed opt-in.
+static inline bool fp16_seqs8_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_QSA_FP16_SEQS8");
+        if (!v || !*v) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        std::fprintf(stderr,
+                     "QSA-FP16: invalid HERD_MUSA_QSA_FP16_SEQS8='%s' (expected '0' or '1')\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
+// Wave X41-A: Fail-closed opt-in toggle to launch 2-CTA/MP (__launch_bounds__(128, 2))
+// ov_fp16_seqs4_scan_2cta_kernel for heterogeneous-batch A/B and residency fallback.
+// Default OFF (unset/""/"0" -> false; "1" -> true; invalid aborts).
+static bool qsa_fp16_scan_2cta_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_QSA_FP16_SCAN_2CTA");
+        if (!v || !*v) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        std::fprintf(stderr,
+                     "QSA-FP16: invalid HERD_MUSA_QSA_FP16_SCAN_2CTA='%s' (expected '0' or '1')\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
 // Wave X11-B: Fail-closed threshold for 1-CTA/Q-head 128T half2 0-Split-K + inline PerHead128 kernel.
 // unset/""/"0" -> 0 (disabled); strict base-10 integer in [64, 2048] -> enabled up to max_room <= max_keys;
 // any invalid value prints to stderr and calls std::abort().
@@ -231,13 +284,27 @@ __device__ __forceinline__ float fp16_reduce16_max_strided(const float* base, in
 #endif
 }
 
+// Wave X41-A: Loop-free 16-tap sequential strided sum (0 loops -> avoids mp_21 divergent
+// loop BR_ANYP0T erratum inside `if (tid < 8)`, strict 0-ULP sequential accumulation order).
 template <int Stride>
 __device__ __forceinline__ float fp16_reduce16_sum_strided(const float* base, int count) {
     float s = 0.0f;
-#pragma unroll 1
-    for (int i = 0; i < count; ++i) {
-        s += base[i * Stride];
-    }
+    if (count > 0) s += base[0 * Stride];
+    if (count > 1) s += base[1 * Stride];
+    if (count > 2) s += base[2 * Stride];
+    if (count > 3) s += base[3 * Stride];
+    if (count > 4) s += base[4 * Stride];
+    if (count > 5) s += base[5 * Stride];
+    if (count > 6) s += base[6 * Stride];
+    if (count > 7) s += base[7 * Stride];
+    if (count > 8) s += base[8 * Stride];
+    if (count > 9) s += base[9 * Stride];
+    if (count > 10) s += base[10 * Stride];
+    if (count > 11) s += base[11 * Stride];
+    if (count > 12) s += base[12 * Stride];
+    if (count > 13) s += base[13 * Stride];
+    if (count > 14) s += base[14 * Stride];
+    if (count > 15) s += base[15 * Stride];
     return s;
 }
 
@@ -1100,6 +1167,8 @@ __device__ __forceinline__ void ov_fp16_scan_core(
                 const float tsum = fp16_reduce16_sum_strided<8>(&sm.weights[0][tid], n_tile);
                 sm.s_ts[tid].y = sm.s_ts[tid].y * sm.shrink[tid] + tsum;
             }
+            // Wave X41-A: Isolate Warp 0 sm.weights read / s_ts.y update from Warps 1..3 V-phase.
+            __syncthreads();
         }
 
         // V phase: 4 keys/step, 128 threads x 1 LDG.128 full coalescing (0.5 barrier/key).
@@ -1395,6 +1464,19 @@ __device__ __forceinline__ void ov_fp16_merge_core(
 // 4. Global Kernel Wrappers (Dense Window, Selected Sparse, Batched Seqs4)
 // ---------------------------------------------------------------------------
 
+// Wave X41-A: Bijective linear CTA remapping placing `split` on the outermost wave axis
+// while keeping external launch dims `dim3(kv_heads, splits, z_dim)` unchanged.
+__device__ __forceinline__ void fp16_decode_split_outer_cta(int& kh, int& split, int& z) {
+    const int gx = int(gridDim.x);
+    const int gy = int(gridDim.y);
+    const int gz = int(gridDim.z);
+    const int cta = int(blockIdx.x) + gx * (int(blockIdx.y) + gy * int(blockIdx.z));
+    z = cta % gz;
+    const int rem = cta / gz;
+    kh = rem % gx;
+    split = rem / gx;
+}
+
 template <bool DirectSplit1>
 __global__ void __launch_bounds__(128, 4)
 ov_fp16_dense_window_kernel(const float* __restrict__ query,
@@ -1416,9 +1498,8 @@ ov_fp16_dense_window_kernel(const float* __restrict__ query,
                             const float* __restrict__ qg_gate,
                             void* __restrict__ ph128_out) {
     __shared__ Fp16ScanSmem sm;
-    const int kh = int(blockIdx.x);
-    const int split = int(blockIdx.y);
-    const int t = int(blockIdx.z);
+    int kh = 0, split = 0, t = 0;
+    fp16_decode_split_outer_cta(kh, split, t);
     const int row_idx = first_tok + t;
     const long long key_last = at
         ? (whole ? at[2 * (tokens - 1)] : at[2 * row_idx])
@@ -1462,9 +1543,8 @@ ov_fp16_selected_kernel(const float* __restrict__ query,
                         const float* __restrict__ qg_gate,
                         void* __restrict__ ph128_out) {
     __shared__ Fp16ScanSmem sm;
-    const int kh = int(blockIdx.x);
-    const int split = int(blockIdx.y);
-    const int r = int(blockIdx.z);
+    int kh = 0, split = 0, r = 0;
+    fp16_decode_split_outer_cta(kh, split, r);
     const int row_idx = first_tok + r;
     int n_keys = counts ? counts[row_idx] : 0;
     if (n_keys > capacity) n_keys = capacity;
@@ -1523,9 +1603,67 @@ ov_fp16_seqs4_scan_kernel(int chunk, int max_tok, int heads, int kv_heads, float
                           const float* __restrict__ qg_gate, void* __restrict__ ph128_out,
                           int ph128_total_rows, int rb0, int rb1, int rb2, int rb3) {
     __shared__ Fp16ScanSmem sm;
-    const int kh = int(blockIdx.x);
-    const int split = int(blockIdx.y);
-    const int z = int(blockIdx.z);
+    int kh = 0, split = 0, z = 0;
+    fp16_decode_split_outer_cta(kh, split, z);
+    const int slot = z / max_tok;
+    const int t = z - slot * max_tok;
+    if (slot >= chunk) return;
+
+    const float* q = q0; float* out = o0; const uint16_t* kc = k0; const uint16_t* vc = v0;
+    const long long* at = at0; float* sc = sc0;
+    int keys = keys0, sr = sr0, rc = rc0, toks = tok0, stride = str0, splits = sp0, rb = rb0;
+    switch (slot) {
+        case 0: break;
+        case 1: q = q1; out = o1; kc = k1; vc = v1; at = at1; sc = sc1; keys = keys1; sr = sr1; rc = rc1; toks = tok1; stride = str1; splits = sp1; rb = rb1; break;
+        case 2: q = q2; out = o2; kc = k2; vc = v2; at = at2; sc = sc2; keys = keys2; sr = sr2; rc = rc2; toks = tok2; stride = str2; splits = sp2; rb = rb2; break;
+        default: q = q3; out = o3; kc = k3; vc = v3; at = at3; sc = sc3; keys = keys3; sr = sr3; rc = rc3; toks = tok3; stride = str3; splits = sp3; rb = rb3; break;
+    }
+    if (t >= toks || split >= splits) return;
+    const int room = (sr > 0 && t >= rc) ? sr : keys;
+    int n_keys = at ? (int(at[2 * t]) + 1) : (keys - toks + t + 1);
+    if (room > 0 && n_keys > room) n_keys = room;
+    if (n_keys < 0) n_keys = 0;
+
+    const size_t q_off = size_t(t) * size_t(heads) * 256u;
+    const size_t rec_off = size_t(t) * size_t(heads) * size_t(stride);
+    if constexpr (DirectSplit1) {
+        ov_fp16_scan_core<false, true>(
+            sm,
+            q + q_off, kc, vc,
+            sc ? (sc + rec_off) : nullptr,
+            out + q_off,
+            heads, kv_heads, kh, split, splits, stride, n_keys, scale,
+            nullptr, qg_gate, ph128_out,
+            ph128_total_rows, rb + t);
+    } else {
+        ov_fp16_scan_core<false, false>(
+            sm,
+            q + q_off, kc, vc,
+            sc ? (sc + rec_off) : nullptr,
+            out + q_off,
+            heads, kv_heads, kh, split, splits, stride, n_keys, scale,
+            nullptr, nullptr, nullptr, 0, 0);
+    }
+}
+
+// Wave X41-A: 2-CTA/MP (__launch_bounds__(128, 2)) opt-in alias of ov_fp16_seqs4_scan_kernel
+// gated by HERD_MUSA_QSA_FP16_SCAN_2CTA=1 for heterogeneous-batch A/B and residency fallback.
+template <bool DirectSplit1>
+__global__ void __launch_bounds__(128, 2)
+ov_fp16_seqs4_scan_2cta_kernel(int chunk, int max_tok, int heads, int kv_heads, float scale,
+                               const float* q0, float* o0, const uint16_t* k0, const uint16_t* v0, const long long* at0,
+                               float* sc0, int keys0, int sr0, int rc0, int tok0, int str0, int sp0,
+                               const float* q1, float* o1, const uint16_t* k1, const uint16_t* v1, const long long* at1,
+                               float* sc1, int keys1, int sr1, int rc1, int tok1, int str1, int sp1,
+                               const float* q2, float* o2, const uint16_t* k2, const uint16_t* v2, const long long* at2,
+                               float* sc2, int keys2, int sr2, int rc2, int tok2, int str2, int sp2,
+                               const float* q3, float* o3, const uint16_t* k3, const uint16_t* v3, const long long* at3,
+                               float* sc3, int keys3, int sr3, int rc3, int tok3, int str3, int sp3,
+                               const float* __restrict__ qg_gate, void* __restrict__ ph128_out,
+                               int ph128_total_rows, int rb0, int rb1, int rb2, int rb3) {
+    __shared__ Fp16ScanSmem sm;
+    int kh = 0, split = 0, z = 0;
+    fp16_decode_split_outer_cta(kh, split, z);
     const int slot = z / max_tok;
     const int t = z - slot * max_tok;
     if (slot >= chunk) return;
@@ -1588,6 +1726,171 @@ ov_fp16_seqs4_merge_kernel(int chunk, int max_tok, int heads,
         case 1: out = o1; sc = sc1; toks = tok1; stride = str1; splits = sp1; rb = rb1; break;
         case 2: out = o2; sc = sc2; toks = tok2; stride = str2; splits = sp2; rb = rb2; break;
         default: out = o3; sc = sc3; toks = tok3; stride = str3; splits = sp3; rb = rb3; break;
+    }
+    if (t >= toks) return;
+    const int row_idx = rb + t;
+    const float* rec_h = sc + (size_t(t) * size_t(heads) + size_t(head_idx)) * size_t(stride);
+    float* out_h = out + (size_t(t) * size_t(heads) + size_t(head_idx)) * 256u;
+    const bool do_ph128 = (qg_gate != nullptr && ph128_out != nullptr && ph128_total_rows > 0);
+    const float* qg_h = do_ph128
+        ? (qg_gate + (size_t(row_idx) * size_t(heads) + size_t(head_idx)) * 512u)
+        : nullptr;
+    ov_fp16_merge_core(sm, rec_h, out_h, splits, qg_h, do_ph128 ? ph128_out : nullptr,
+                       heads, head_idx, do_ph128 ? ph128_total_rows : 0, row_idx);
+}
+
+// Wave X35-A: 8-seq merged QSA scan + merge kernels (strict 0-ULP to seqs4; constant-index switch to avoid
+// dynamic struct indexing / private memory spills; 0 __shfl*).
+struct Fp16Seqs8ScanArgs {
+    const float* q[8];
+    float* out[8];
+    const uint16_t* kc[8];
+    const uint16_t* vc[8];
+    const long long* at[8];
+    float* sc[8];
+    int keys[8], sr[8], rc[8], toks[8], stride[8], splits[8], rb[8];
+};
+
+struct Fp16Seqs8MergeArgs {
+    float* out[8];
+    const float* sc[8];
+    int toks[8], stride[8], splits[8], rb[8];
+};
+
+template <bool DirectSplit1>
+__global__ void __launch_bounds__(128, 4)
+ov_fp16_seqs8_scan_kernel(int chunk, int max_tok, int heads, int kv_heads, float scale,
+                          Fp16Seqs8ScanArgs args,
+                          const float* __restrict__ qg_gate, void* __restrict__ ph128_out,
+                          int ph128_total_rows) {
+    __shared__ Fp16ScanSmem sm;
+    int kh = 0, split = 0, z = 0;
+    fp16_decode_split_outer_cta(kh, split, z);
+    const int slot = z / max_tok;
+    const int t = z - slot * max_tok;
+    if (slot >= chunk) return;
+
+    const float* q = args.q[0];
+    float* out = args.out[0];
+    const uint16_t* kc = args.kc[0];
+    const uint16_t* vc = args.vc[0];
+    const long long* at = args.at[0];
+    float* sc = args.sc[0];
+    int keys = args.keys[0], sr = args.sr[0], rc = args.rc[0];
+    int toks = args.toks[0], stride = args.stride[0], splits = args.splits[0], rb = args.rb[0];
+    switch (slot) {
+        case 0: break;
+        case 1:
+            q = args.q[1]; out = args.out[1]; kc = args.kc[1]; vc = args.vc[1]; at = args.at[1]; sc = args.sc[1];
+            keys = args.keys[1]; sr = args.sr[1]; rc = args.rc[1]; toks = args.toks[1];
+            stride = args.stride[1]; splits = args.splits[1]; rb = args.rb[1];
+            break;
+        case 2:
+            q = args.q[2]; out = args.out[2]; kc = args.kc[2]; vc = args.vc[2]; at = args.at[2]; sc = args.sc[2];
+            keys = args.keys[2]; sr = args.sr[2]; rc = args.rc[2]; toks = args.toks[2];
+            stride = args.stride[2]; splits = args.splits[2]; rb = args.rb[2];
+            break;
+        case 3:
+            q = args.q[3]; out = args.out[3]; kc = args.kc[3]; vc = args.vc[3]; at = args.at[3]; sc = args.sc[3];
+            keys = args.keys[3]; sr = args.sr[3]; rc = args.rc[3]; toks = args.toks[3];
+            stride = args.stride[3]; splits = args.splits[3]; rb = args.rb[3];
+            break;
+        case 4:
+            q = args.q[4]; out = args.out[4]; kc = args.kc[4]; vc = args.vc[4]; at = args.at[4]; sc = args.sc[4];
+            keys = args.keys[4]; sr = args.sr[4]; rc = args.rc[4]; toks = args.toks[4];
+            stride = args.stride[4]; splits = args.splits[4]; rb = args.rb[4];
+            break;
+        case 5:
+            q = args.q[5]; out = args.out[5]; kc = args.kc[5]; vc = args.vc[5]; at = args.at[5]; sc = args.sc[5];
+            keys = args.keys[5]; sr = args.sr[5]; rc = args.rc[5]; toks = args.toks[5];
+            stride = args.stride[5]; splits = args.splits[5]; rb = args.rb[5];
+            break;
+        case 6:
+            q = args.q[6]; out = args.out[6]; kc = args.kc[6]; vc = args.vc[6]; at = args.at[6]; sc = args.sc[6];
+            keys = args.keys[6]; sr = args.sr[6]; rc = args.rc[6]; toks = args.toks[6];
+            stride = args.stride[6]; splits = args.splits[6]; rb = args.rb[6];
+            break;
+        case 7:
+            q = args.q[7]; out = args.out[7]; kc = args.kc[7]; vc = args.vc[7]; at = args.at[7]; sc = args.sc[7];
+            keys = args.keys[7]; sr = args.sr[7]; rc = args.rc[7]; toks = args.toks[7];
+            stride = args.stride[7]; splits = args.splits[7]; rb = args.rb[7];
+            break;
+        default: break;
+    }
+    if (t >= toks || split >= splits) return;
+    const int room = (sr > 0 && t >= rc) ? sr : keys;
+    int n_keys = at ? (int(at[2 * t]) + 1) : (keys - toks + t + 1);
+    if (room > 0 && n_keys > room) n_keys = room;
+    if (n_keys < 0) n_keys = 0;
+
+    const size_t q_off = size_t(t) * size_t(heads) * 256u;
+    const size_t rec_off = size_t(t) * size_t(heads) * size_t(stride);
+    if constexpr (DirectSplit1) {
+        ov_fp16_scan_core<false, true>(
+            sm,
+            q + q_off, kc, vc,
+            sc ? (sc + rec_off) : nullptr,
+            out + q_off,
+            heads, kv_heads, kh, split, splits, stride, n_keys, scale,
+            nullptr, qg_gate, ph128_out,
+            ph128_total_rows, rb + t);
+    } else {
+        ov_fp16_scan_core<false, false>(
+            sm,
+            q + q_off, kc, vc,
+            sc ? (sc + rec_off) : nullptr,
+            out + q_off,
+            heads, kv_heads, kh, split, splits, stride, n_keys, scale,
+            nullptr, nullptr, nullptr, 0, 0);
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+ov_fp16_seqs8_merge_kernel(int chunk, int max_tok, int heads,
+                           Fp16Seqs8MergeArgs args,
+                           const float* __restrict__ qg_gate, void* __restrict__ ph128_out,
+                           int ph128_total_rows) {
+    __shared__ Fp16MergeSmem sm;
+    const int head_idx = int(blockIdx.x);
+    const int y = int(blockIdx.y);
+    const int slot = y / max_tok;
+    const int t = y - slot * max_tok;
+    if (slot >= chunk) return;
+
+    float* out = args.out[0];
+    const float* sc = args.sc[0];
+    int toks = args.toks[0], stride = args.stride[0], splits = args.splits[0], rb = args.rb[0];
+    switch (slot) {
+        case 0: break;
+        case 1:
+            out = args.out[1]; sc = args.sc[1]; toks = args.toks[1];
+            stride = args.stride[1]; splits = args.splits[1]; rb = args.rb[1];
+            break;
+        case 2:
+            out = args.out[2]; sc = args.sc[2]; toks = args.toks[2];
+            stride = args.stride[2]; splits = args.splits[2]; rb = args.rb[2];
+            break;
+        case 3:
+            out = args.out[3]; sc = args.sc[3]; toks = args.toks[3];
+            stride = args.stride[3]; splits = args.splits[3]; rb = args.rb[3];
+            break;
+        case 4:
+            out = args.out[4]; sc = args.sc[4]; toks = args.toks[4];
+            stride = args.stride[4]; splits = args.splits[4]; rb = args.rb[4];
+            break;
+        case 5:
+            out = args.out[5]; sc = args.sc[5]; toks = args.toks[5];
+            stride = args.stride[5]; splits = args.splits[5]; rb = args.rb[5];
+            break;
+        case 6:
+            out = args.out[6]; sc = args.sc[6]; toks = args.toks[6];
+            stride = args.stride[6]; splits = args.splits[6]; rb = args.rb[6];
+            break;
+        case 7:
+            out = args.out[7]; sc = args.sc[7]; toks = args.toks[7];
+            stride = args.stride[7]; splits = args.splits[7]; rb = args.rb[7];
+            break;
+        default: break;
     }
     if (t >= toks) return;
     const int row_idx = rb + t;
@@ -1889,6 +2192,20 @@ inline int calc_fp16_split_count(int bound, int max_splits) noexcept {
     // zero-tail-wave @ 2051/2200 (all 4 batch cases faster: -23..-118 us/beat, b2_288 +9.5, b2_1280 +9.8, b4_mix +7.4).
     if (bound <= 2560) return std::max(1, std::min(cap, (bound - 1) / 32 + 1));
     return std::max(1, std::min(cap, (bound - 1) / 64 + 1));
+}
+
+inline int calc_fp16_seqs_split_count(int bound, int max_splits, int seq_count) noexcept {
+    const int cap = std::min(kFp16MaxSplits, max_splits);
+    if (cap <= 1 || bound <= 0) return 1;
+    const int env_step = fp16_split_step_env();
+    if (env_step > 0) {
+        return std::max(1, std::min(cap, (bound - 1) / env_step + 1));
+    }
+    if (seq_count >= 8 && fp16_seqs_step64_enabled()) {
+        if (bound <= 64) return 1;
+        return std::max(1, std::min(cap, (bound - 1) / 64 + 1));
+    }
+    return calc_fp16_split_count(bound, max_splits);
 }
 
 int calc_fp16_splits(int bound, int max_splits) noexcept {
@@ -2231,28 +2548,84 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
     const hipStream_t st = fp16_stream(stream);
     const bool do_ph128 = (qg_gate != nullptr && ph128_out != nullptr && ph128_total_rows > 0);
     const int direct1_max = fp16_direct1_max_env();
+    const bool scan_2cta = qsa_fp16_scan_2cta_enabled();
     // Partition rows with valid score scratch vs direct-only (score == nullptr) so a multi-split
     // chunk never dereferences a null score pointer on a sibling direct-only slot.
     auto launch_group = [&](const Fp16SeqsRow* const* rows_p, int count, bool allow_split) {
-        for (int off = 0; off < count; off += 4) {
-            const int chunk = std::min(4, count - off);
+        // Keep legacy 4-slot chunking (direct1 / seqs4) verbatim whenever the opt-in direct1 mode is active.
+        const bool use_seqs8 = fp16_seqs8_enabled() && direct1_max == 0 && count > 4;
+        int off = 0;
+        while (off < count) {
+            const int rem = count - off;
+            int chunk = (use_seqs8 && rem > 4) ? std::min(8, rem) : std::min(4, rem);
             int max_tok = 1;
             int max_room_chunk = 1;
             int max_sp = 1;
-            int sp[4] = {1, 1, 1, 1};
-            int str[4] = {kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats};
+            int sp[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+            int str[8] = {kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats,
+                          kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats};
             for (int c = 0; c < chunk; ++c) {
                 const auto& r = *rows_p[off + c];
                 max_tok = std::max(max_tok, r.tokens);
                 max_room_chunk = std::max(max_room_chunk, r.max_room());
                 if (allow_split) {
                     const int cap = std::min(kFp16MaxSplits, r.score_stride / (r.tokens * kFp16RecordFloats));
-                    sp[c] = calc_fp16_splits(std::max(1, r.max_room()), std::max(1, cap));
+                    sp[c] = calc_fp16_seqs_split_count(std::max(1, r.max_room()), std::max(1, cap), count);
                     str[c] = sp[c] * kFp16RecordFloats;
                     max_sp = std::max(max_sp, sp[c]);
                 }
             }
+            if (direct1_max > 0 && max_room_chunk <= direct1_max && chunk > 4) {
+                // ov_fp16_seqs4_direct1_qhead_kernel only supports 4 slots per launch: trim to 4-slot chunk.
+                chunk = 4;
+                max_tok = 1;
+                max_room_chunk = 1;
+                max_sp = 1;
+                for (int c = 0; c < chunk; ++c) {
+                    const auto& r = *rows_p[off + c];
+                    max_tok = std::max(max_tok, r.tokens);
+                    max_room_chunk = std::max(max_room_chunk, r.max_room());
+                    if (allow_split) {
+                        const int cap = std::min(kFp16MaxSplits, r.score_stride / (r.tokens * kFp16RecordFloats));
+                        sp[c] = calc_fp16_seqs_split_count(std::max(1, r.max_room()), std::max(1, cap), count);
+                        str[c] = sp[c] * kFp16RecordFloats;
+                        max_sp = std::max(max_sp, sp[c]);
+                    }
+                }
+            }
             auto R = [&](int i) -> const Fp16SeqsRow& { return *rows_p[off + ((i < chunk) ? i : 0)]; };
+
+            if (chunk > 4) {
+                Fp16Seqs8ScanArgs sa{};
+                Fp16Seqs8MergeArgs ma{};
+                for (int c = 0; c < 8; ++c) {
+                    const int src = (c < chunk) ? c : 0;
+                    const auto& r = R(src);
+                    sa.q[c] = r.q; sa.out[c] = r.out; sa.kc[c] = r.k_fp16; sa.vc[c] = r.v_fp16;
+                    sa.at[c] = r.at; sa.sc[c] = r.score;
+                    sa.keys[c] = r.keys; sa.sr[c] = r.second_room; sa.rc[c] = r.room_change;
+                    sa.toks[c] = r.tokens; sa.stride[c] = str[c]; sa.splits[c] = sp[c]; sa.rb[c] = r.row_base;
+                    ma.out[c] = r.out; ma.sc[c] = r.score; ma.toks[c] = r.tokens;
+                    ma.stride[c] = str[c]; ma.splits[c] = sp[c]; ma.rb[c] = r.row_base;
+                }
+                if (max_sp == 1) {
+                    ov_fp16_seqs8_scan_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
+                        chunk, max_tok, heads, kv_heads, scale, sa,
+                        do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
+                        do_ph128 ? ph128_total_rows : 0);
+                } else {
+                    ov_fp16_seqs8_scan_kernel<false><<<dim3(unsigned(kv_heads), unsigned(max_sp), unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
+                        chunk, max_tok, heads, kv_heads, scale, sa,
+                        nullptr, nullptr, 0);
+                    ov_fp16_seqs8_merge_kernel<<<dim3(unsigned(heads), unsigned(chunk * max_tok)), dim3(256), 0, st>>>(
+                        chunk, max_tok, heads, ma,
+                        do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
+                        do_ph128 ? ph128_total_rows : 0);
+                }
+                off += chunk;
+                continue;
+            }
+
             const int s0 = (0 < chunk) ? sp[0] : 1, s1 = (1 < chunk) ? sp[1] : 1;
             const int s2 = (2 < chunk) ? sp[2] : 1, s3 = (3 < chunk) ? sp[3] : 1;
             const int st0 = (0 < chunk) ? str[0] : kFp16RecordFloats;
@@ -2271,22 +2644,43 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
                     do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
                     do_ph128 ? ph128_total_rows : 0, rb0, rb1, rb2, rb3);
             } else if (max_sp == 1) {
-                ov_fp16_seqs4_scan_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
-                    chunk, max_tok, heads, kv_heads, scale,
-                    R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
-                    R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
-                    R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
-                    R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
-                    do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
-                    do_ph128 ? ph128_total_rows : 0, rb0, rb1, rb2, rb3);
+                if (scan_2cta) {
+                    ov_fp16_seqs4_scan_2cta_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
+                        chunk, max_tok, heads, kv_heads, scale,
+                        R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
+                        R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
+                        R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
+                        R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
+                        do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
+                        do_ph128 ? ph128_total_rows : 0, rb0, rb1, rb2, rb3);
+                } else {
+                    ov_fp16_seqs4_scan_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
+                        chunk, max_tok, heads, kv_heads, scale,
+                        R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
+                        R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
+                        R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
+                        R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
+                        do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
+                        do_ph128 ? ph128_total_rows : 0, rb0, rb1, rb2, rb3);
+                }
             } else {
-                ov_fp16_seqs4_scan_kernel<false><<<dim3(unsigned(kv_heads), unsigned(max_sp), unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
-                    chunk, max_tok, heads, kv_heads, scale,
-                    R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
-                    R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
-                    R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
-                    R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
-                    nullptr, nullptr, 0, 0, 0, 0, 0);
+                if (scan_2cta) {
+                    ov_fp16_seqs4_scan_2cta_kernel<false><<<dim3(unsigned(kv_heads), unsigned(max_sp), unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
+                        chunk, max_tok, heads, kv_heads, scale,
+                        R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
+                        R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
+                        R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
+                        R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
+                        nullptr, nullptr, 0, 0, 0, 0, 0);
+                } else {
+                    ov_fp16_seqs4_scan_kernel<false><<<dim3(unsigned(kv_heads), unsigned(max_sp), unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
+                        chunk, max_tok, heads, kv_heads, scale,
+                        R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
+                        R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
+                        R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
+                        R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
+                        nullptr, nullptr, 0, 0, 0, 0, 0);
+                }
                 ov_fp16_seqs4_merge_kernel<<<dim3(unsigned(heads), unsigned(chunk * max_tok)), dim3(256), 0, st>>>(
                     chunk, max_tok, heads,
                     R(0).out, R(0).score, R(0).tokens, st0, s0,
@@ -2296,6 +2690,7 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
                     do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
                     do_ph128 ? ph128_total_rows : 0, rb0, rb1, rb2, rb3);
             }
+            off += chunk;
         }
     };
 

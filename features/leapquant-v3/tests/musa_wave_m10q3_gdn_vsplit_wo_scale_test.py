@@ -1013,43 +1013,83 @@ def eval_vsplit_wo_env_parser(seams_qwen4_src: str) -> Tuple[List[str], Dict[Opt
             if m_null and ("||" in m_null.group(0)):
                 return int(m_null.group(1))
 
-        # Pattern 1: strcmp(v, "2") == 0 or string/string_view(v) == "2"
+        # Parse explicit `if (...) { ... } / return ...;` branches (supports Wave X41-E fail-closed abort for "2")
+        ABORT_CODE = -2
+        parsed_branches: List[Tuple[str, str]] = []
+        pos_scan = 0
+        while True:
+            m_if = re.search(r"\bif\s*\(", blk[pos_scan:])
+            if m_if is None:
+                break
+            lp = pos_scan + m_if.end() - 1
+            rp = find_matching(blk, lp, "(", ")")
+            if rp < 0:
+                break
+            cond = blk[lp + 1 : rp]
+            bp = rp + 1
+            while bp < len(blk) and blk[bp].isspace():
+                bp += 1
+            if bp < len(blk) and blk[bp] == "{":
+                rb_if = find_matching(blk, bp, "{", "}")
+                if rb_if < 0:
+                    break
+                body_txt = blk[bp + 1 : rb_if]
+                pos_scan = rb_if + 1
+            else:
+                semi = blk.find(";", bp)
+                if semi < 0:
+                    break
+                body_txt = blk[bp : semi + 1]
+                pos_scan = semi + 1
+            parsed_branches.append((cond, body_txt))
+
+        def eval_branch_outcome(body_txt: str) -> Optional[int]:
+            if re.search(r"\b(?:std::)?abort\s*\(\s*\)\s*;", body_txt) and "stderr" in body_txt:
+                return ABORT_CODE
+            m_ret = re.search(r"\breturn\s+(-?\d+)\s*;", body_txt)
+            if m_ret:
+                return int(m_ret.group(1))
+            return None
+
+        # Pattern 1: strcmp(v, "d") == 0 or string/string_view(v) == "d"
         has_strcmp = bool(
             re.search(rf"(?:std::)?strcmp\s*\(\s*{re.escape(var)}\s*,\s*\"[24]\"\s*\)\s*==\s*0", blk)
             or re.search(rf"std::string(?:_view)?\s*\(\s*{re.escape(var)}\s*\)\s*==\s*\"[24]\"", blk)
         )
         if has_strcmp:
-            for d in ("2", "4"):
-                if (
-                    re.search(rf"(?:std::)?strcmp\s*\(\s*{re.escape(var)}\s*,\s*\"{d}\"\s*\)\s*==\s*0", blk)
-                    or re.search(rf"std::string(?:_view)?\s*\(\s*{re.escape(var)}\s*\)\s*==\s*\"{d}\"", blk)
-                ) and val == d:
-                    return int(d)
+            for cond, body_txt in parsed_branches:
+                m_sc = re.search(
+                    rf"(?:(?:std::)?strcmp\s*\(\s*{re.escape(var)}\s*,\s*\"([0-9]+)\"\s*\)\s*==\s*0|"
+                    rf"std::string(?:_view)?\s*\(\s*{re.escape(var)}\s*\)\s*==\s*\"([0-9]+)\")",
+                    cond,
+                )
+                if m_sc:
+                    lit = m_sc.group(1) or m_sc.group(2)
+                    if val == lit:
+                        out = eval_branch_outcome(body_txt)
+                        if out is not None:
+                            return out
             m_tail = list(re.finditer(r"\breturn\s+(-?\d+)\s*;", blk))
             return int(m_tail[-1].group(1)) if m_tail else 0
 
-        # Pattern 2: v[0] == '2' (with or without v[1] == '\0' check)
-        m_ch_matches = list(
-            re.finditer(
-                rf"{re.escape(var)}\s*\[\s*0\s*\]\s*==\s*'([0-9])'(.*?)(?:return\s*(-?\d+)\s*;)",
-                blk,
-                re.S,
-            )
-        )
-        if m_ch_matches:
-            for cm in m_ch_matches:
-                digit = cm.group(1)
-                mid = cm.group(2)
-                ret_val = int(cm.group(3))
+        # Pattern 2: v[0] == 'd' (with or without v[1] == '\0' check)
+        has_char_cmp = bool(re.search(rf"{re.escape(var)}\s*\[\s*0\s*\]\s*==\s*'[0-9]'", blk))
+        if has_char_cmp:
+            for cond, body_txt in parsed_branches:
+                m_ch = re.search(rf"{re.escape(var)}\s*\[\s*0\s*\]\s*==\s*'([0-9])'", cond)
+                if not m_ch:
+                    continue
+                digit = m_ch.group(1)
                 checks_nul = bool(
                     re.search(
                         rf"{re.escape(var)}\s*\[\s*1\s*\]\s*==\s*(?:'\\0'|0)|!\s*{re.escape(var)}\s*\[\s*1\s*\]",
-                        mid,
+                        cond,
                     )
                 )
-                if len(val) >= 1 and val[0] == digit:
-                    if not checks_nul or len(val) == 1:
-                        return ret_val
+                if len(val) >= 1 and val[0] == digit and (not checks_nul or len(val) == 1):
+                    out = eval_branch_outcome(body_txt)
+                    if out is not None:
+                        return out
             m_tail = list(re.finditer(r"\breturn\s+(-?\d+)\s*;", blk))
             return int(m_tail[-1].group(1)) if m_tail else 0
 
@@ -1081,8 +1121,9 @@ def eval_vsplit_wo_env_parser(seams_qwen4_src: str) -> Tuple[List[str], Dict[Opt
 
     if results[None] != 0:
         errs.append(f"R3_ENV_DEFAULT_OFF: unset HERD_MUSA_GDN_VSPLIT_WO must return 0, got {results[None]}")
+    # Wave X41-E: "2" is disabled fail-closed (ABORT_CODE = -2) to prevent mp_21 512T 27-barrier hang.
     expected = {
-        None: 0, "": 0, "0": 0, "1": 0, "2": 2, "4": 4,
+        None: 0, "": 0, "0": 0, "1": 0, "2": -2, "4": 4,
         "20": 0, "42": 0, "2abc": 0, "4xyz": 0, "3": 0, "8": 0, "-2": 0, "bad": 0,
     }
     for k, exp in expected.items():
@@ -2866,7 +2907,12 @@ static int musa_gdn_vsplit_wo_mode() noexcept {
     static const int mode = [] {
         const char* v = std::getenv("HERD_MUSA_GDN_VSPLIT_WO");
         if (!v || !v[0]) return 0;
-        if (v[0] == '2' && v[1] == '\0') return 2;
+        if (v[0] == '2' && v[1] == '\0') {
+            std::fprintf(stderr,
+                         "[herd-musa] FATAL: HERD_MUSA_GDN_VSPLIT_WO=2 is disabled fail-closed "
+                         "(mp_21 512T 27-barrier hardware hang); use unset/0 or 4\n");
+            std::abort();
+        }
         if (v[0] == '4' && v[1] == '\0') return 4;
         return 0;
     }();
@@ -2978,8 +3024,18 @@ def make_golden_b() -> Dict[str, str]:
     g["seams_qwen4"] = (
         g["seams_qwen4"]
         .replace(
-            "if (v[0] == '2' && v[1] == '\\0') return 2;\n        if (v[0] == '4' && v[1] == '\\0') return 4;",
-            'if (std::strcmp(v, "2") == 0) return 2;\n        if (std::strcmp(v, "4") == 0) return 4;',
+            "if (v[0] == '2' && v[1] == '\\0') {\n"
+            "            std::fprintf(stderr,\n"
+            '                         "[herd-musa] FATAL: HERD_MUSA_GDN_VSPLIT_WO=2 is disabled fail-closed "\n'
+            '                         "(mp_21 512T 27-barrier hardware hang); use unset/0 or 4\\n");\n'
+            "            std::abort();\n"
+            "        }\n"
+            "        if (v[0] == '4' && v[1] == '\\0') return 4;",
+            'if (std::strcmp(v, "2") == 0) {\n'
+            '            std::fprintf(stderr, "HERD_MUSA_GDN_VSPLIT_WO=2 disabled fail-closed\\n");\n'
+            "            std::abort();\n"
+            "        }\n"
+            '        if (std::strcmp(v, "4") == 0) return 4;',
         )
         .replace("reinterpret_cast<float*>(e->q8_)", "static_cast<float*>(e->q8_)")
         .replace(
@@ -3258,8 +3314,8 @@ MUTANTS: Tuple[MutantSpec, ...] = (
     ),
     MutantSpec(
         "M24_R3_ENV_PREFIX_BUG", "seams_qwen4",
-        "if (v[0] == '2' && v[1] == '\\0') return 2;",
-        "if (v[0] == '2') return 2;",
+        "if (v[0] == '2' && v[1] == '\\0') {",
+        "if (v[0] == '2') {",
         "R3_ENV_STRICT_PARSE",
     ),
     MutantSpec(

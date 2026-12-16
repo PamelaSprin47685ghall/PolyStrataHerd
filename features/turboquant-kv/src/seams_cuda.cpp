@@ -1976,6 +1976,66 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
             i += m_slot;
         }
     }
+    // Wave X31-B: Lightweight uncaptured HERD_MUSA_PROFILE_QSA=1 breakdown (lin / prep / attend / wo).
+    // RAII destroys every created event on any return path; graph capture creates zero events.
+    struct QsaProf {
+        cudaEvent_t ev[5]{};
+        cudaStream_t st = nullptr;
+        bool created = false;
+        bool active = false;
+        bool reported = false;
+        ~QsaProf() {
+            if (created) {
+                for (int i = 0; i < 5; ++i) {
+                    if (ev[i]) cudaEventDestroy(ev[i]);
+                }
+            }
+        }
+        void init(cudaStream_t stream, int rows) {
+            const char* env = std::getenv("HERD_MUSA_PROFILE_QSA");
+            if (!env || !(env[0] == '1' && env[1] == '\0') || rows < 2) return;
+            static int prof_qsa_cnt = 0;
+            if (prof_qsa_cnt >= 25) return;
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess ||
+                cap != cudaStreamCaptureStatusNone) {
+                return;
+            }
+            for (int i = 0; i < 5; ++i) {
+                if (cudaEventCreate(&ev[i]) != cudaSuccess) {
+                    for (int j = 0; j < i; ++j) {
+                        if (ev[j]) cudaEventDestroy(ev[j]);
+                    }
+                    return;
+                }
+            }
+            st = stream;
+            ++prof_qsa_cnt;
+            created = true;
+            active = true;
+        }
+        void mark(int idx) {
+            if (active) cudaEventRecord(ev[idx], st);
+        }
+        void finish(int il_v, int n_v, bool sparse_v, bool ph128_v) {
+            if (!active || reported) return;
+            reported = true;
+            cudaEventSynchronize(ev[4]);
+            float lin_ms = 0.0f, prep_ms = 0.0f, attend_ms = 0.0f, wo_ms = 0.0f, tot_ms = 0.0f;
+            cudaEventElapsedTime(&lin_ms, ev[0], ev[1]);
+            cudaEventElapsedTime(&prep_ms, ev[1], ev[2]);
+            cudaEventElapsedTime(&attend_ms, ev[2], ev[3]);
+            cudaEventElapsedTime(&wo_ms, ev[3], ev[4]);
+            cudaEventElapsedTime(&tot_ms, ev[0], ev[4]);
+            std::fprintf(stderr,
+                         "[herd-prof-qsa] il=%d n=%d sparse=%d ph128=%d: tot=%.3fms (lin=%.3f prep=%.3f attend=%.3f wo=%.3f)\n",
+                         il_v, n_v, sparse_v ? 1 : 0, ph128_v ? 1 : 0,
+                         tot_ms, lin_ms, prep_ms, attend_ms, wo_ms);
+        }
+    };
+    QsaProf qprof;
+    qprof.init(static_cast<cudaStream_t>(e->st_), n);
+    qprof.mark(0);
     bool rows_idx_done = false;
     bool rows_qkv_done = false;
     if (b.idx_block > 0) {
@@ -2005,6 +2065,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
             e->lin(b.idx_k_proj, e->xn_, e->idx_kraw_, n, nullptr);
         }
     }
+    qprof.mark(1);
     auto emit_idx_q_rows = [&]() {
         if (b.idx_block > 0 && any_sparse) {
             head_norm_rope_rows(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_,
@@ -2113,6 +2174,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                 }
             }
         }
+        qprof.mark(2);
         bool ph128_done = false;
         if (dense_rows > 0 && at && n <= herd::qsa_fp16::Fp16Seqs::kMax && score_need <= score_floats) {
             herd::qsa_fp16::Fp16Seqs fseqs{};
@@ -2197,8 +2259,11 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                 i += m_slot;
             }
         }
+        qprof.mark(3);
         if (ph128_done) e->lin(b.wo, e->att_, e->ao_, n);
         else q4project_out(e, b, n);
+        qprof.mark(4);
+        qprof.finish(il, n, any_sparse, ph128_done);
         if (n > 1) q4trace("fp16-rows-decode", il, n, b.idx_block > 0, true);
         return;
     }
@@ -4092,9 +4157,9 @@ extern "C" __attribute__((visibility("default"))) bool herd_q4_drw2b_prep_all(
     void* engine_ptr, int il, int hit_n, int sub_m, bool* out_any_sparse) noexcept {
     if (out_any_sparse) *out_any_sparse = false;
     if (!engine_ptr || !out_any_sparse || !original_q4attn || !original_q4store) return false;
-    if (hit_n < 1 || hit_n > 4 || sub_m < 2 || sub_m > 4) return false;
+    if (hit_n < 1 || hit_n > 8 || sub_m < 2 || sub_m > 8) return false;
     const int tot_m = hit_n + sub_m;
-    if (tot_m < 3 || tot_m > herd::qsa_fp16::Fp16RowCaches::kMax) return false;
+    if (tot_m < 3 || tot_m > 16 || tot_m > herd::qsa_fp16::Fp16RowCaches::kMax) return false;
     try {
         auto* e = dynamic_cast<Qwen4*>(static_cast<Engine*>(engine_ptr));
         if (!e || !q4compressed(e) || !saw() || !q4_fp16_kv_active(e)) return false;

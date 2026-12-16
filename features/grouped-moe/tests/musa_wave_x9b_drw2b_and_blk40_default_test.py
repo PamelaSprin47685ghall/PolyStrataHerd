@@ -2159,6 +2159,7 @@ struct ImmaU8Meta {{ int dummy = 1; }};
 struct ImmaU4DenseMeta {{ bool is_u3 = true; }};
 struct ImmaCompactX {{ int rows = 0; }};
 struct SymMtpHPtrs8 {{ const float* p[8]; }};
+struct SymMtpHPtrs16 {{ const float* p[16]; }};
 static ImmaU8Meta g_u8_meta;
 static ImmaU4DenseMeta g_u4_meta;
 static inline size_t imma_align16(size_t n) {{ return (n + 15u) & ~size_t(15u); }}
@@ -2194,6 +2195,22 @@ static bool sym_pp_stage_drw2b_hptrs(int slot, const SymMtpHPtrs8& hp, int cnt, 
     *out_d = g_dev_hptrs[slot & 1];
     return true;
 }}
+static bool sym_pp_stage_drw2b_hptrs16(int slot, const SymMtpHPtrs16& hp, int cnt, void*, const float* const** out_d) {{
+    ++g_tr.stage_hptrs_calls;
+    g_tr.stage_hptrs_slot = slot;
+    g_tr.stage_hptrs_cnt = cnt;
+    for (int i = 0; i < cnt && i < 8; ++i) {{
+        g_tr.staged_ptrs[i] = hp.p[i];
+        g_dev_hptrs[slot & 1][i] = hp.p[i];
+    }}
+    *out_d = g_dev_hptrs[slot & 1];
+    return true;
+}}
+static float* sym_pp_drw2b_combo_begin(int) noexcept {{ return nullptr; }}
+static bool sym_pp_drw2b_combo_stage16(int, const SymMtpHPtrs16&, int, const int64_t*, const int64_t*, void*,
+                                       float**, long long**, const float* const**) noexcept {{ return false; }}
+static bool sym_pp_drw2b_d2h_async(int, void*, const void*, size_t, void*) noexcept {{ return false; }}
+static bool sym_pp_drw2b_d2h_wait(int) noexcept {{ return true; }}
 static bool imma_u8_eh_concat_compact_4096_dptrs(const float*, const float* const*, const float*, const float*,
                                                  int, int hc, int rows, float, void*, size_t, void*, ImmaCompactX* cx) {{
     if (!g_env.eh_compact_ret) return false;
@@ -2288,6 +2305,9 @@ static void sym_pp_exec_graph(Qwen4* e, const std::vector<int>& wkey, bool, Fn&&
     e->recording_ = true;
     fn();
 }}
+
+static inline bool musa_drw2b_combo_h2d_enabled() noexcept {{ return false; }}
+static inline bool musa_drw2b_d2h_stream_enabled() noexcept {{ return false; }}
 
 {drw2b_fn.full}
 

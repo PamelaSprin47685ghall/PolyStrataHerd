@@ -1111,6 +1111,7 @@ def _extract_qsa_fp16_common_defs(hip_src: str) -> str:
         "fp16_dot16_ptr",
         "fp16_fma16_ptr",
         "fp16_pack4_u8",
+        "fp16_decode_split_outer_cta",
     ):
         f = extract_function(clean, fn_name, required=False)
         if f is not None:

@@ -92,9 +92,15 @@ void sym_pp_mark_h2d_done(int dev, int slot, void* st) noexcept;
 //           inbox1[slot] -> e1->r_ locally on GPU1 (100% MUSA Graph capturable!).
 bool sym_pp_protect_r0(int prev_slot, void* st0) noexcept;
 bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0,
-                         float* host_pass_dst = nullptr) noexcept;
+                         float* host_pass_dst = nullptr,
+                         const float* extra_src0 = nullptr,
+                         size_t extra_bytes = 0) noexcept;
 void sym_pp_wait_dma_done(int slot) noexcept;
 bool sym_pp_recv_r_async(int slot, float* r1, size_t bytes, void* st1) noexcept;
+// Wave X17-A: Scatter cross-card GPU0 DFlash-2 tap rows from pp_tap_inbox1[slot] into GPU1 landing.
+bool sym_pp_scatter_g0_taps_async(int slot, float* landing, int out_row_off, int rows,
+                                  int n_taps, int g0_n_taps, const int* g0_slot_ids,
+                                  int n_embd, void* st1) noexcept;
 
 // Wave CDM-11: Reverse GPU1 -> GPU0 2-Engine Direct DMA D2D handoff for blk.40 draft hn_ (64 KiB/beat):
 //   - protect_hn1: GPU1 st1 waits on ev_dma_done[1][prev_slot] before overwriting e1->hn_+dh.
@@ -127,6 +133,9 @@ struct SymMtpHPtrs {
 struct SymMtpHPtrs8 {
     const float* p[8];
 };
+struct SymMtpHPtrs16 {
+    const float* p[16];
+};
 bool sym_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs h_ptrs,
                             const float* w_enorm, const float* w_hnorm,
                             float* eh_in, int n_embd, int hc, int m, float eps,
@@ -137,6 +146,26 @@ bool sym_pp_stage_drbt_hptrs(int slot, const SymMtpHPtrs& h_ptrs, void* st1,
 // Wave X9-B: Device-side 8-pointer table staged outside DRW2B merged graph (hit_n + sub_m <= 8, 0 graph-key blowup!).
 bool sym_pp_stage_drw2b_hptrs(int slot, const SymMtpHPtrs8& h_ptrs, int count, void* st1,
                               const float* const** out_d_ptrs) noexcept;
+// Wave X21-C: Device-side 16-pointer table staged outside single-pass DRW2B_R16 (hit_n + sub_m <= 16).
+bool sym_pp_stage_drw2b_hptrs16(int slot, const SymMtpHPtrs16& h_ptrs, int count, void* st1,
+                                const float* const** out_d_ptrs) noexcept;
+// Wave X35-B: Single contiguous 131456 B H2D staging (emb + at + hptrs16) & independent-stream 64B D2H for DRW2B.
+float* sym_pp_drw2b_combo_begin(int slot) noexcept;
+bool sym_pp_drw2b_combo_stage16(int slot, const SymMtpHPtrs16& h_ptrs, int count,
+                                const int64_t* all_pos, const int64_t* all_turn, void* st1,
+                                float** out_cur, long long** out_at,
+                                const float* const** out_hptrs) noexcept;
+bool sym_pp_drw2b_d2h_async(int slot, void* h_dst, const void* d_dst, size_t bytes, void* st1) noexcept;
+bool sym_pp_drw2b_d2h_wait(int slot) noexcept;
+// Wave X42-A: Device-indexed single-GPU/dual-GPU DRW2B & picks staging (decoupled from P2P sym_pp_is_ready() & dev=1).
+bool sym_pp_stage_drw2b_hptrs16_dev(int dev, int slot, const SymMtpHPtrs16& h_ptrs, int count, void* st,
+                                    const float* const** out_d_ptrs) noexcept;
+float* sym_pp_drw2b_combo_begin_dev(int dev, int slot) noexcept;
+bool sym_pp_drw2b_combo_stage16_dev(int dev, int slot, const SymMtpHPtrs16& h_ptrs, int count,
+                                    const int64_t* all_pos, const int64_t* all_turn, void* st,
+                                    float** out_cur, long long** out_at,
+                                    const float* const** out_hptrs) noexcept;
+bool sym_pp_draft_picks_buf_dev(int dev, void** out_d, void** out_h, int* out_cap) noexcept;
 // Wave X11-A: Zero-cold-record 4-byte device-side parity table staged outside packed_tiktok graphs (2 devs x 2 mb_slots).
 bool sym_pp_stage_gdn_parity(int dev, int mb_slot, const uint8_t* h_parity, int count,
                              void* stream, const uint8_t** out_d_parity) noexcept;
@@ -204,6 +233,9 @@ inline bool sym_pp_protect_hn1(int, void*) noexcept { return false; }
 inline bool sym_pp_send_hn_to_gpu0_async(int, const float*, size_t, void*) noexcept { return false; }
 inline void sym_pp_wait_hn_dma_done(int) noexcept {}
 inline bool sym_pp_recv_hn_on_gpu0_async(int, float*, size_t, void*) noexcept { return false; }
+inline bool sym_pp_scatter_g0_taps_async(int, float*, int, int, int, int, const int*, int, void*) noexcept {
+    return false;
+}
 inline const SymEp2Context* sym_ep2_lookup(const void*, int, int*) noexcept { return nullptr; }
 struct SymMtpHPtrs {
     const float* p[4];
@@ -211,10 +243,25 @@ struct SymMtpHPtrs {
 struct SymMtpHPtrs8 {
     const float* p[8];
 };
+struct SymMtpHPtrs16 {
+    const float* p[16];
+};
 inline bool sym_mtp_eh_concat_ptrs(const float*, SymMtpHPtrs, const float*, const float*,
                                    float*, int, int, int, float, void*) noexcept { return false; }
 inline bool sym_pp_stage_drbt_hptrs(int, const SymMtpHPtrs&, void*, const float* const**) noexcept { return false; }
 inline bool sym_pp_stage_drw2b_hptrs(int, const SymMtpHPtrs8&, int, void*, const float* const**) noexcept { return false; }
+inline bool sym_pp_stage_drw2b_hptrs16(int, const SymMtpHPtrs16&, int, void*, const float* const**) noexcept { return false; }
+inline float* sym_pp_drw2b_combo_begin(int) noexcept { return nullptr; }
+inline bool sym_pp_drw2b_combo_stage16(int, const SymMtpHPtrs16&, int, const int64_t*, const int64_t*, void*,
+                                       float**, long long**, const float* const**) noexcept { return false; }
+inline bool sym_pp_drw2b_d2h_async(int, void*, const void*, size_t, void*) noexcept { return false; }
+inline bool sym_pp_drw2b_d2h_wait(int) noexcept { return true; }
+inline bool sym_pp_stage_drw2b_hptrs16_dev(int, int, const SymMtpHPtrs16&, int, void*,
+                                           const float* const**) noexcept { return false; }
+inline float* sym_pp_drw2b_combo_begin_dev(int, int) noexcept { return nullptr; }
+inline bool sym_pp_drw2b_combo_stage16_dev(int, int, const SymMtpHPtrs16&, int, const int64_t*, const int64_t*, void*,
+                                           float**, long long**, const float* const**) noexcept { return false; }
+inline bool sym_pp_draft_picks_buf_dev(int, void**, void**, int*) noexcept { return false; }
 inline bool sym_pp_stage_gdn_parity(int, int, const uint8_t*, int, void*, const uint8_t**) noexcept { return false; }
 inline bool sym_mtp_eh_concat_dptrs(const float*, const float* const*, const float*, const float*,
                                     float*, int, int, int, float, void*) noexcept { return false; }

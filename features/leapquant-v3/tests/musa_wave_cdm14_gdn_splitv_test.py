@@ -1009,13 +1009,12 @@ int main(int argc, char** argv) {{
                 errs.append(f"Q5_GXX_ENV_COMPILE_FAIL: {comp.stderr.strip()[:600]}")
                 return errs
 
-            # CCT Table 1: HERD_MUSA_GDN_VSPLIT_WO (must remain default 0, only exact "2"->2, "4"->4)
+            # CCT Table 1: HERD_MUSA_GDN_VSPLIT_WO (Wave X41-E: default 0, exact "4"->4, exact "2"->fail-closed SIGABRT)
             wo_cases: List[Tuple[Optional[str], int]] = [
                 (None, 0),
                 ("", 0),
                 ("0", 0),
                 ("1", 0),
-                ("2", 2),
                 ("4", 4),
                 ("3", 0),
                 ("20", 0),
@@ -1035,6 +1034,21 @@ int main(int argc, char** argv) {{
                         f"Q5_WO_ENV_MISMATCH: HERD_MUSA_GDN_VSPLIT_WO={val!r} -> "
                         f"rc={r.returncode} out={r.stdout.strip()!r}, expected rc=0 out={expected}"
                     )
+
+            env_v2 = os.environ.copy()
+            env_v2["HERD_MUSA_GDN_VSPLIT_WO"] = "2"
+            r_v2 = subprocess.run([str(exe), "wo"], env=env_v2, capture_output=True, text=True)
+            aborted_v2 = r_v2.returncode != 0 and (
+                r_v2.returncode == -signal.SIGABRT
+                or r_v2.returncode == 128 + signal.SIGABRT
+                or r_v2.returncode < 0
+            )
+            if not aborted_v2 or "HERD_MUSA_GDN_VSPLIT_WO" not in r_v2.stderr:
+                errs.append(
+                    f"Q5_WO_ENV_V2_NOT_FAIL_CLOSED: HERD_MUSA_GDN_VSPLIT_WO='2' -> "
+                    f"rc={r_v2.returncode} out={r_v2.stdout.strip()!r} err={r_v2.stderr.strip()!r} "
+                    f"(expected SIGABRT + stderr naming HERD_MUSA_GDN_VSPLIT_WO)"
+                )
 
             # CCT Table 2: HERD_MUSA_GDN_VSPLIT_GATE_IN_SPLITV (fail-closed: unset/""/"1"->1, "0"->0, else abort)
             gate_valid: List[Tuple[Optional[str], int]] = [
@@ -1914,7 +1928,12 @@ int musa_gdn_vsplit_wo_mode() noexcept {
     static const int mode = []() noexcept -> int {
         const char* v = std::getenv("HERD_MUSA_GDN_VSPLIT_WO");
         if (!v || !*v) return 0;
-        if (v[0] == '2' && v[1] == '\0') return 2;
+        if (v[0] == '2' && v[1] == '\0') {
+            std::fprintf(stderr,
+                         "[herd-musa] FATAL: HERD_MUSA_GDN_VSPLIT_WO=2 is disabled fail-closed "
+                         "(mp_21 512T 27-barrier hardware hang); use unset/0 or 4\n");
+            std::abort();
+        }
         if (v[0] == '4' && v[1] == '\0') return 4;
         return 0;
     }();
@@ -1959,7 +1978,10 @@ GOLDEN_SEAMS_B = r"""
 int musa_gdn_vsplit_wo_mode() noexcept {
     const char* raw = std::getenv("HERD_MUSA_GDN_VSPLIT_WO");
     if (!raw || raw[0] == '\0') return 0;
-    if (std::strcmp(raw, "2") == 0) return 2;
+    if (std::strcmp(raw, "2") == 0) {
+        std::fprintf(stderr, "leapquant-v3: HERD_MUSA_GDN_VSPLIT_WO=2 disabled fail-closed\n");
+        std::abort();
+    }
     if (std::strcmp(raw, "4") == 0) return 4;
     return 0;
 }
@@ -2138,8 +2160,12 @@ class TestWaveCdm14GdnSplitV(unittest.TestCase):
             ),
             (
                 "M15_GATE_IN_SPLITV_NO_ABORT_ON_INVALID",
-                "std::abort();",
-                "return true;",
+                '                     "(expected 0|1); refusing to guess\\n",\n'
+                '                     v);\n'
+                '        std::abort();',
+                '                     "(expected 0|1); refusing to guess\\n",\n'
+                '                     v);\n'
+                '        return true;',
                 "Q5_GATE_ENV_NOT_FAIL_CLOSED",
             ),
             (

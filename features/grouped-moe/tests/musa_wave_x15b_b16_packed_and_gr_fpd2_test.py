@@ -210,18 +210,18 @@ def audit_r2_multigroup_contract(seams_src: str) -> List[Tuple[str, str]]:
     if fn is None:
         return [("R2_FN_MISSING", "musa_sym_pp_bgen_mtp_packed_tiktok missing in seams.cpp")]
 
-    # 1) N upper bound must be 16 (N < 4 || N > 16), not N > 8.
+    # 1) N upper bound must be 16 (N < 4 || N > 16), not stale guard `N < 4 || N > 8`.
     has_gt16 = re.search(r"\bN\s*>\s*16\b", fn) is not None
-    has_gt8_stale = re.search(r"\bN\s*>\s*8\b", fn) is not None
+    has_gt8_stale = re.search(r"\bN\s*<\s*4\s*\|\|\s*N\s*>\s*8\b", fn) is not None
     if not has_gt16 or has_gt8_stale:
         errs.append((
             "R2_N_UPPER_BOUND_NOT_16",
             f"packed Tik-Tok must allow N in [4..16] (has N > 16={has_gt16}, stale N > 8={has_gt8_stale})",
         ))
 
-    # 2) max_g > 4 hard guard must be retained (protects rows <= 8 kernels).
-    if not re.search(r"\bmax_g\s*>\s*4\b", fn):
-        errs.append(("R2_MAX_G_GUARD_MISSING", "packed Tik-Tok must keep `max_g > 4` guard so max_rows <= 8"))
+    # 2) max_g > 4 (or Wave X18-B max_g > max_g_cap) hard guard must be retained.
+    if not re.search(r"\bmax_g\s*>\s*(?:4|max_g_cap)\b", fn):
+        errs.append(("R2_MAX_G_GUARD_MISSING", "packed Tik-Tok must keep `max_g > 4` or `max_g > max_g_cap` guard"))
 
     # 3) n_groups derivation and max_g computed from n_groups (not hardcoded /2).
     has_n_groups = re.search(r"\bn_groups\b", fn) is not None
@@ -309,8 +309,8 @@ def audit_r2_multigroup_contract(seams_src: str) -> List[Tuple[str, str]]:
     # 10) Per-group slot/wlen arrays must not exceed 4 slots per group.
     if re.search(r"\bprev_wlens\s*\[\s*2\s*\]", fn) or re.search(r"\bPackedStageRows\b[^;]*\bmax_slots\s*=\s*2\b", fn):
         errs.append(("R2_GROUP_SLOT_BOUNDS_REGRESSED", "per-group arrays must stay >=4 slots (grp has up to 4 slots)"))
-    if not re.search(r"\bprev_wlens\s*\[\s*4\s*\]", fn):
-        errs.append(("R2_PREV_WLENS_NOT_4", "packed Tik-Tok must keep prev_wlens[4] (or >=4) for 4-slot groups"))
+    if not re.search(r"\bprev_wlens\s*\[\s*(?:4|8)\s*\]", fn):
+        errs.append(("R2_PREV_WLENS_NOT_4", "packed Tik-Tok must keep prev_wlens[4] (or prev_wlens[8]) for >=4-slot groups"))
 
     return errs
 
@@ -569,8 +569,8 @@ def run_11_mutants(repack_src: str, seams_src: str) -> List[str]:
     assert m3 != seams_src, "M03 failed to apply"
     expect_code("M03_N_BOUND_STILL_8", audit_r2_multigroup_contract(m3), "R2_N_UPPER_BOUND_NOT_16")
 
-    # M04: drop max_g > 4 guard (risks rows > 8)
-    m4 = re.sub(r"\bmax_g\s*>\s*4\b", "false", seams_src, count=1)
+    # M04: drop max_g > 4 / max_g > max_g_cap guard
+    m4 = re.sub(r"\bmax_g\s*>\s*(?:4|max_g_cap)\b", "false", seams_src, count=1)
     assert m4 != seams_src, "M04 failed to apply"
     expect_code("M04_MAX_G_GUARD_REMOVED", audit_r2_multigroup_contract(m4), "R2_MAX_G_GUARD_MISSING")
 

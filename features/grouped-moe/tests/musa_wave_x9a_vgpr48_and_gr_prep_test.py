@@ -2886,8 +2886,10 @@ def _mut_ph128_host_plus_r_leak(src: str) -> str:
 def _mut_ph128_load_chunk0_sep_race(src: str) -> str:
     k = extract_definition(src, K_PH128)
     assert k
-    # Remove `(p == 0) ? rows :` guard -> load_chunk(0) reads s_ep[2] before __syncthreads()!
+    # Remove `(p == 0) ? rows :` guard or replace `cur_rows = rows` in load_chunk_0 -> reads s_ep[2] before __syncthreads()!
     k2 = re.sub(r"\(\s*p\s*==\s*0\s*\)\s*\?\s*rows\s*:\s*(?:int\s*\(\s*)?s_ep\s*\[\s*2\s*\](?:\s*\))?", "s_ep[2]", k, count=1)
+    if k2 == k:
+        k2 = re.sub(r"(auto\s+load_chunk_0\s*=\s*\[&\]\s*\(\s*\)\s*\{\s*const\s+int\s+cur_rows\s*=\s*)rows(\s*;)", r"\1s_ep[2]\2", k, count=1)
     assert k2 != k, "M16 mutation did not match"
     return src.replace(k, k2, 1)
 

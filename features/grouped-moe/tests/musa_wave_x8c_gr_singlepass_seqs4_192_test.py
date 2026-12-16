@@ -2009,15 +2009,18 @@ int main() {
 def build_seqs4_sim_cpp(hip_raw: str) -> str:
     hip_host = strip_comments(preprocess_view(hip_raw, MUSA_HOST_MACROS))
     kdef = extract_function(hip_host, "imma_mixed2_u4u8_prequant_gdn_conv_seqs4_rN_kernel", require_global=True)
+    kdef_slc = extract_function(hip_host, "imma_mixed2_u4u8_prequant_gdn_conv_seqs4_slc_rN_kernel", require_global=True)
+    env_slc = extract_function(hip_host, "imma_musa_gdn_slc_direct_enabled")
     hdef = extract_function(hip_host, "imma_mixed2_u4u8_prequant_gdn_conv_seqs4")
     if kdef is None or hdef is None:
         raise AssertionError("Missing seqs4 kernel or launcher")
-    return "\n\n".join([
-        FIBER_RUNTIME_CPP,
-        instrument_kernel_for_byte_arena(kdef),
-        rewrite_cuda_launches(hdef),
-        SEQS4_SIM_MAIN_CPP,
-    ])
+    parts = [FIBER_RUNTIME_CPP, instrument_kernel_for_byte_arena(kdef)]
+    if env_slc is not None:
+        parts.append(env_slc)
+    if kdef_slc is not None:
+        parts.append(instrument_kernel_for_byte_arena(kdef_slc))
+    parts.extend([rewrite_cuda_launches(hdef), SEQS4_SIM_MAIN_CPP])
+    return "\n\n".join(parts)
 
 
 # =============================================================================
@@ -2082,7 +2085,7 @@ def evaluate_r5_seams_routing_state_machine(seams_raw: str) -> List[Tuple[str, s
     m_env = re.search(r"static\s+const\s+bool\s+gr_singlepass_on\s*=", fn)
     if not m_env:
         return [("R5_SEAMS_SINGLEPASS_BLOCK_MISSING", "gr_singlepass_on declaration missing")]
-    m_if = re.search(r"if\s*\(\s*ds\s*&&\s*n\s*>=\s*1\s*&&\s*n\s*<=\s*8", fn[m_env.start() :])
+    m_if = re.search(r"if\s*\(\s*ds\s*&&\s*n\s*>=\s*1\s*&&\s*n\s*<=\s*(?:8|16)", fn[m_env.start() :])
     if not m_if:
         return [("R5_SEAMS_FUSED_DISPATCH_IF_MISSING", "rows 1..8 dispatch block missing")]
     if_start = m_env.start() + m_if.start()
@@ -2093,6 +2096,7 @@ def evaluate_r5_seams_routing_state_machine(seams_raw: str) -> List[Tuple[str, s
     dispatch_blk = fn[if_start : b_close + 1]
 
     cpp = f"""
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2116,6 +2120,7 @@ static int g_sp_calls = 0, g_fused_calls = 0, g_flush_calls = 0, g_quant_calls =
 static void flush_pending_moe_combine() {{ ++g_flush_calls; g_pending_moe_combine.valid = false; }}
 static bool q4_gr_should_skip_out_xq(Qwen4*, const GrW&, float*, void*, int) {{ return false; }}
 static void original_quantize(float*, void*, int, int, void*) {{ ++g_quant_calls; }}
+static bool musa_gr_r16_single_launch_enabled() {{ return true; }}
 
 namespace gm {{
 struct ImmaGrMatDesc {{}};
@@ -2127,6 +2132,10 @@ static bool imma_gr_singlepass_norm_down_and_up_gate_mean(
     float*, float*, float*, float*, int, int, int, int, float, bool, bool,
     const ImmaGrFusedMoeCombine*, void*, size_t, void*) {{ ++g_sp_calls; return g_sp_ret; }}
 static bool imma_gr_64cta_fused_norm_down_and_up_gate_mean(
+    const ImmaGrMatDesc&, const ImmaGrMatDesc&, float*, const float*, const float*, const float*,
+    float*, float*, float*, float*, int, int, int, int, float, bool, bool,
+    const ImmaGrFusedMoeCombine*, void*, size_t, void*) {{ return false; }}
+static bool imma_gr_r16_single_launch_norm_down_and_up_gate_mean(
     const ImmaGrMatDesc&, const ImmaGrMatDesc&, float*, const float*, const float*, const float*,
     float*, float*, float*, float*, int, int, int, int, float, bool, bool,
     const ImmaGrFusedMoeCombine*, void*, size_t, void*) {{ return false; }}

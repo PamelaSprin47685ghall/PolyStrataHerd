@@ -73,6 +73,8 @@ SWITCH_16_ENV = "HERD_MUSA_U3_LMHEAD_R8_16ROW"
 SWITCH_32_ENV = "HERD_MUSA_U3_LMHEAD_R8_32ROW"
 SWITCH_SPLIT4_ENV = "HERD_MUSA_U3_LMHEAD_R8_SPLIT4"
 SWITCH_INLINE_ENV = "HERD_MUSA_U3_LMHEAD_INLINE_QUANT"
+SWITCH_64COL_ENV = "HERD_MUSA_U3_LMHEAD_R8_64COL"
+SWITCH_SLC_ENV = "HERD_MUSA_U3_LMHEAD_SLC_SWIZZLE"
 
 
 # =============================================================================
@@ -445,12 +447,19 @@ static void stub_r1(dim3 g, unsigned b, size_t, cudaStream_t,
                     const uint4*, const uint2*, const uint32_t*, const float*, float*, int32_t*, float*, int, float) {
     record_launch("r1", g, b);
 }
-template <int R, bool Inline = false>
+template <int R, bool Inline = false, bool Swizzle = false>
 static void stub_rN(dim3 g, unsigned b, size_t, cudaStream_t,
                     const uint4*, const uint2*, const float*, const uint32_t*, const float*,
                     float* d_bmax, int32_t*, float*, int, int, int, float) {
     g_mock.last_bmax_addr = reinterpret_cast<uintptr_t>(d_bmax);
     record_launch(std::string("rN_") + std::to_string(R) + (Inline ? "_inline" : ""), g, b);
+}
+template <bool Swizzle = false>
+static void stub_r8_64col(dim3 g, unsigned b, size_t, cudaStream_t,
+                          const uint4*, const uint2*, const uint32_t*, const float*,
+                          float* d_bmax, int32_t*, float*, int, int, int, float) {
+    g_mock.last_bmax_addr = reinterpret_cast<uintptr_t>(d_bmax);
+    record_launch("r8_64col", g, b);
 }
 static void stub_r8_32row(dim3 g, unsigned b, size_t, cudaStream_t,
                           const uint4*, const uint2*, const uint32_t*, const float*,
@@ -504,13 +513,13 @@ int main(int argc, char** argv) {
         imma_register_u4_dense(meta);
 
         require_or_die(u4_dense_registry().inserts == 1, "registry insert count != 1");
-        size_t count_64k = 0, count_2m = 0;
+        size_t count_preheat = 0, count_2m = 0;
         for (size_t sz : g_mock.malloc_sizes) {
-            if (sz == (size_t(64) << 10)) ++count_64k;
+            if (sz == (size_t(64) << 10) || sz == (size_t(128) << 10)) ++count_preheat;
             else if (sz == (size_t(2) << 20)) ++count_2m;
             else require_or_die(false, "unexpected cudaMalloc size");
         }
-        require_or_die(count_64k == 2, "expected 2x 64 KiB preheat allocs");
+        require_or_die(count_preheat == 2, "expected 2x 64/128 KiB preheat allocs");
         require_or_die(count_2m == (expect_2m ? 1u : 0u),
                        expect_2m ? "expected 1x 2 MiB preheat alloc" : "unexpected 2 MiB alloc when opt-in off or non-U3");
         require_or_die((g_u3_r8_16row_buf[target_dev] != nullptr) == expect_2m,
@@ -1376,6 +1385,14 @@ class TestWaveCdm9cLmheadOptIn(unittest.TestCase):
             cls.hip_clean,
             r"static\s+inline\s+bool\s+imma_musa_u3_lmhead_r8_split4_enabled\s*\(\s*\)\s*(?:noexcept\s*)?\{",
         )
+        cls.sw_slc_fn = extract_definition(
+            cls.hip_clean,
+            r"static\s+inline\s+bool\s+imma_musa_u3_lmhead_slc_swizzle_enabled\s*\(\s*\)\s*(?:noexcept\s*)?\{",
+        )
+        cls.sw_64col_fn = extract_definition(
+            cls.hip_clean,
+            r"static\s+inline\s+bool\s+imma_musa_u3_lmhead_r8_64col_enabled\s*\(\s*\)\s*(?:noexcept\s*)?\{",
+        )
         cls.k16_fn = extract_definition(
             cls.hip_clean,
             r"__global__\s+void\s+__launch_bounds__[^{]*\bimma_u3_g256_dense_r8_16row_argmax_kernel\s*\(",
@@ -1496,6 +1513,7 @@ class TestWaveCdm9cLmheadOptIn(unittest.TestCase):
             "imma_u3_g256_dense_r1_inline_f32_argmax_kernel": "stub_r1_inline",
             "imma_u3_g256_dense_r1_argmax_kernel": "stub_r1",
             "imma_u3_g256_dense_rN_argmax_kernel": "stub_rN",
+            "imma_u3_g256_dense_r8_64col_argmax_kernel": "stub_r8_64col",
             "imma_u3_g256_dense_r8_32row_argmax_kernel": "stub_r8_32row",
             "imma_u3_g256_dense_r8_16row_argmax_kernel": "stub_r8_16row",
             "imma_u3_g256_dense_r8_argmax_kernel": "stub_r8_legacy",
@@ -1522,6 +1540,8 @@ class TestWaveCdm9cLmheadOptIn(unittest.TestCase):
             self.sw_32_fn,
             self.sw_16_fn,
             self.sw_split4_fn,
+            self.sw_slc_fn,
+            self.sw_64col_fn,
             fn_reg,
             fn_rel,
             fn_argmax_host,
@@ -1588,15 +1608,25 @@ class TestWaveCdm9cLmheadOptIn(unittest.TestCase):
             dispatch_table = [
                 # (name, env_ov, rows, eff_n_out, scratch_b, cap, preheat,
                 #  exp_primary_prefix, exp_final_blocks, exp_allocs, exp_caller_sb)
-                ("default_off_split4", {}, 8, 248320, 400000, 0, 0,
+                ("default_r8_64col_swizzle", {}, 8, 248320, 400000, 0, 0,
+                 "r8_64col@(1,3880,1)x256;final@(1,8,1)x512", 3880, 0, 1),
+                ("default_r8_64col_noswizzle", {SWITCH_SLC_ENV: "0"}, 8, 248320, 400000, 0, 0,
+                 "r8_64col@(3880,1,1)x256;final@(1,8,1)x512", 3880, 0, 1),
+                ("default_r16_64col_swizzle", {}, 16, 248320, 800000, 0, 0,
+                 "r8_64col@(2,3880,1)x256;final@(1,16,1)x512", 3880, 0, 1),
+                ("r64col_off_split4_swizzle", {SWITCH_64COL_ENV: "0"}, 8, 248320, 400000, 0, 0,
+                 "rN_4@(2,3880,1)x256;final@(1,8,1)x512", 3880, 0, 1),
+                ("r64col_off_split4_noswizzle", {SWITCH_64COL_ENV: "0", SWITCH_SLC_ENV: "0"}, 8, 248320, 400000, 0, 0,
                  "rN_4@(3880,2,1)x256;final@(1,8,1)x512", 3880, 0, 1),
-                ("default_off_legacy_r8", {SWITCH_SPLIT4_ENV: "0"}, 8, 248320, 400000, 0, 0,
+                ("r64col_off_legacy_r8", {SWITCH_64COL_ENV: "0", SWITCH_SPLIT4_ENV: "0"}, 8, 248320, 400000, 0, 0,
                  "r8_legacy@(3880,1,1)x256;final@(1,8,1)x512", 3880, 0, 1),
                 ("r32_uses_caller_scratch", {SWITCH_32_ENV: "1"}, 8, 248320, 1000000, 1, 0,
                  "r8_32row@(7760,1,1)x256;final@(1,8,1)x512", 7760, 0, 1),
                 ("r32_uses_2mib_when_small_caller_sb", {SWITCH_32_ENV: "1"}, 8, 248320, 400000, 0, 0,
                  "r8_32row@(7760,1,1)x256;final@(1,8,1)x512", 7760, 1, 0),
-                ("r32_capture_cold_fallback_split4", {SWITCH_32_ENV: "1"}, 8, 248320, 400000, 1, 0,
+                ("r32_capture_cold_fallback_r8_64col", {SWITCH_32_ENV: "1"}, 8, 248320, 400000, 1, 0,
+                 "r8_64col@(1,3880,1)x256;final@(1,8,1)x512", 3880, 0, 1),
+                ("r32_capture_cold_fallback_split4", {SWITCH_32_ENV: "1", SWITCH_64COL_ENV: "0", SWITCH_SLC_ENV: "0"}, 8, 248320, 400000, 1, 0,
                  "rN_4@(3880,2,1)x256;final@(1,8,1)x512", 3880, 0, 1),
                 ("r32_capture_preheated_hits", {SWITCH_32_ENV: "1"}, 8, 248320, 400000, 1, 1,
                  "r8_32row@(7760,1,1)x256;final@(1,8,1)x512", 7760, 0, 0),
@@ -1606,11 +1636,11 @@ class TestWaveCdm9cLmheadOptIn(unittest.TestCase):
                  "r8_16row@(15520,1,1)x256;final@(1,8,1)x512", 15520, 1, 0),
                 ("r16_ok_rows5", {SWITCH_16_ENV: "1"}, 5, 248320, 400000, 0, 0,
                  "r8_16row@(15520,1,1)x256;final@(1,5,1)x512", 15520, 1, 0),
-                ("r16_capture_cold_fallback_split4", {SWITCH_16_ENV: "1"}, 8, 248320, 400000, 1, 0,
+                ("r16_capture_cold_fallback_split4", {SWITCH_16_ENV: "1", SWITCH_64COL_ENV: "0", SWITCH_SLC_ENV: "0"}, 8, 248320, 400000, 1, 0,
                  "rN_4@(3880,2,1)x256;final@(1,8,1)x512", 3880, 0, 1),
-                ("r16_over_2mib_fallback_split4", {SWITCH_16_ENV: "1"}, 8, 350016, 600000, 0, 1,
+                ("r16_over_2mib_fallback_split4", {SWITCH_16_ENV: "1", SWITCH_64COL_ENV: "0", SWITCH_SLC_ENV: "0"}, 8, 350016, 600000, 0, 1,
                  "rN_4@(5469,2,1)x256;final@(1,8,1)x512", 5469, 0, 1),
-                ("r16_over_2mib_fallback_legacy_r8", {SWITCH_16_ENV: "1", SWITCH_SPLIT4_ENV: "0"},
+                ("r16_over_2mib_fallback_legacy_r8", {SWITCH_16_ENV: "1", SWITCH_64COL_ENV: "0", SWITCH_SPLIT4_ENV: "0"},
                  8, 350016, 600000, 0, 1,
                  "r8_legacy@(5469,1,1)x256;final@(1,8,1)x512", 5469, 0, 1),
                 ("rows4_never_hits_r8_paths", {SWITCH_32_ENV: "1", SWITCH_16_ENV: "1", SWITCH_INLINE_ENV: "0"},
@@ -1621,7 +1651,7 @@ class TestWaveCdm9cLmheadOptIn(unittest.TestCase):
                  exp_seq, exp_fb, exp_allocs, exp_csb) in dispatch_table:
                 with self.subTest(case=name):
                     env = {k: v for k, v in os.environ.items()
-                           if k not in (SWITCH_16_ENV, SWITCH_32_ENV, SWITCH_SPLIT4_ENV, SWITCH_INLINE_ENV)}
+                           if k not in (SWITCH_16_ENV, SWITCH_32_ENV, SWITCH_SPLIT4_ENV, SWITCH_INLINE_ENV, SWITCH_64COL_ENV, SWITCH_SLC_ENV)}
                     env.update(env_ov)
                     r = subprocess.run(
                         [str(exe), "dispatch", str(rows), str(eff_n_out), str(sb), str(cap), str(preheat)],

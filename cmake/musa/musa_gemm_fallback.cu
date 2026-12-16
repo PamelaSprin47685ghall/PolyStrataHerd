@@ -298,6 +298,11 @@ extern "C" mublasStatus_t herd_musa_gemm_strided_f16_fallback(
     (void)musaGetDevice(&dev);
     auto& pool = scratch_pool(dev);
     pool.acquire();
+    // Wave X41-A: Fail-closed under stream capture to prevent cross-stream sync or baking mutable pool.ptr.
+    if (capturing) {
+        pool.release();
+        return MUBLAS_STATUS_NOT_IMPLEMENTED;
+    }
     if (!pool.done_ev && !capturing) {
         (void)musaEventCreateWithFlags(&pool.done_ev, musaEventDisableTiming);
     }

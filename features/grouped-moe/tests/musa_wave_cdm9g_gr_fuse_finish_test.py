@@ -305,6 +305,25 @@ def rewrite_kernels_for_tracked_cta(src_blob: str, union_finish_wmax_wsum: bool 
     )
     s = s.replace("rw.s_wmax", "rw.first").replace("rw.s_wsum", "rw.second")
 
+    # Wave X33-E 0-shfl finish_lo: rw(s_f/s_u[256]), rsw(sw_f/sw_u[8]), s_b[256].
+    s = re.sub(
+        r"__shared__\s+union\s*\{\s*float\s+s_f\[256\];\s*uint32_t\s+s_u\[256\];\s*\}\s*rw;",
+        "static TrackedUnion<float, uint32_t> rw(&cta->a_sred, 256);",
+        s,
+    )
+    s = re.sub(
+        r"__shared__\s+union\s*\{\s*float\s+sw_f\[8\];\s*uint32_t\s+sw_u\[8\];\s*\}\s*rsw;",
+        "static TrackedUnion<float, uint32_t> rsw(&cta->a_rw, 8);",
+        s,
+    )
+    s = re.sub(
+        r"__shared__\s+uint8_t\s+s_b\[256\];",
+        "static TrackedArray<uint32_t> s_b(&cta->a_sb, 0, 256);",
+        s,
+    )
+    s = s.replace("rw.s_f", "rw.first").replace("rw.s_u", "rw.second")
+    s = s.replace("rsw.sw_f", "rsw.first").replace("rsw.sw_u", "rsw.second")
+
     # Wave X2 0-shfl s_red union in prep (512) and finish_lo (256 + byte pack).
     s = re.sub(
         r"__shared__\s+union\s*\{\s*float\s+f\[512\];\s*uint32_t\s+u\[(?:256|512)\];\s*\}\s*s_red;",
@@ -566,7 +585,7 @@ struct CtaRuntime {
     std::exception_ptr error;
     int epoch = 0;
 
-    TrackedArenaBase a_wrms, a_rbuf, a_wm, a_rw, a_buf, a_lo_sc, a_lo_su, a_wmax, a_wsum, a_sred;
+    TrackedArenaBase a_wrms, a_rbuf, a_wm, a_rw, a_buf, a_lo_sc, a_lo_su, a_wmax, a_wsum, a_sred, a_sb;
 
     void reset_smem(int r_cap) {
         a_wrms.reset("s_wrms", 16);
@@ -579,6 +598,7 @@ struct CtaRuntime {
         a_wmax.reset("s_wmax", 8);
         a_wsum.reset("s_wsum", 8);
         a_sred.reset("s_red", 512);
+        a_sb.reset("s_b", 256);
     }
 };
 static CtaRuntime* cta = nullptr;

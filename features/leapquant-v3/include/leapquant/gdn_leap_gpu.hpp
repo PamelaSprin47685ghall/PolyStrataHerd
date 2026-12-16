@@ -507,6 +507,19 @@ void leap_q4_ple_conv_res_seqs4_dparity(
     int dil,
     void* stream);
 
+// Wave X20-B: 8-slot PLE ple_hist 4-byte d_parity 2-bank ping-pong for max_g in (4..8].
+void leap_q4_ple_conv_res_seqs8_dparity(
+    const float* conv_in,
+    const float* gated,
+    const float* w_conv,
+    const SeqBatch& seqs,
+    const std::uint8_t* d_parity,
+    float* hidden,
+    int channels,
+    int conv_k,
+    int dil,
+    void* stream);
+
 // Wave M10-Q3: Zero-atomic, zero-SLC-barrier 1-pass Split-V (V2=64x512T, V4=128x256T) GDN state kernel.
 // Emits pre-scaled `o * o_norm * gate(z)` (1x exact expf, 0 redundant 64x z/expf in wo) plus 4x32-row
 // partial sum-of-squares `ss_out[rows, v_heads, 4]` for scalar `inv_rms` scaling inside wo.
@@ -552,7 +565,9 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
     float norm_eps,
     void* stream,
     bool output_sigmoid,
-    void* out_q8 = nullptr);
+    void* out_q8 = nullptr,
+    bool write_ph128 = false,
+    const std::uint8_t* d_parity = nullptr);
 
 void leap_gdn_raw_fp16_step(
     float* qkv,

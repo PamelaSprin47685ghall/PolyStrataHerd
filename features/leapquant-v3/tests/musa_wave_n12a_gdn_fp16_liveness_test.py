@@ -111,7 +111,8 @@ def dispatch_source():
         replaced += n
     if replaced < 1:
         raise AssertionError("could not inject the loose FIXED flag mutant")
-    definitions = "\n".join([fixed] + [function(src, name) for name in (
+    extra = [function(src, "musa_gdn_fp16_fixed_rows_r8_enabled")] if "musa_gdn_fp16_fixed_rows_r8_enabled" in src else []
+    definitions = "\n".join([fixed] + extra + [function(src, name) for name in (
         STATE_ONLY, "leap_q4_gdn_raw_fp16_state_only_r1",
     )])
     # Record the launch configuration and forward every production argument unchanged.
@@ -574,7 +575,7 @@ static void check_hip(int rc, const char*) {
     require_arg(rc == 0 && dispatch->status_reads == 1 && dispatch->status_checks++ == 0, "incorrect launch status check");
 }
 
-template <bool Seqs, bool InlineL2, bool WriteQ8, int FixedRows = 0>
+template <bool Seqs, bool InlineL2, bool WriteQ8, int FixedRows = 0, bool WritePh128 = false>
 static void record_launch(int grid, int block, int shared, hipStream_t stream,
                           const float* qkv, const float* alpha, const float* beta, float* state,
                           SeqBatch seqs, float* out, const float* z, std::size_t z_stride,
@@ -582,7 +583,7 @@ static void record_launch(int grid, int block, int shared, hipStream_t stream,
                           float eps, bool sigmoid, float* snap, std::size_t snap_stride, unsigned mask) {
     auto& d = *dispatch;
     const int fixed = d.fixed_enabled && !d.write_q8 && d.rows <= 4 ? d.rows : 0;
-    require_arg(!Seqs && InlineL2 && WriteQ8 == d.write_q8 && FixedRows == fixed, "wrong GDN specialization");
+    require_arg(!Seqs && InlineL2 && WriteQ8 == d.write_q8 && FixedRows == fixed && !WritePh128, "wrong GDN specialization");
     require_arg(d.launches++ == 0 && grid == kHeads && block == 512 && shared == 0 && stream == &d,
                 "wrong GDN launch configuration");
     require_arg(rows == d.rows && k_heads == kKeys && v_heads == kHeads && !seqs.n && eps == kEps && sigmoid,
@@ -604,11 +605,11 @@ static void verify_dispatch(bool fixed) {
                 if (wrapper) {
                     leap_q4_gdn_raw_fp16_state_only_r1(d.gate.data(), &d.qkv, &d.alpha, &d.beta,
                         &d.state, &d.norm, &d.out, d.q8_target(), kHeadDim, kHeads, kKeys,
-                        kEps, &d, d.snapshot(), kSnapStride, 3u, true);
+                        kEps, &d, d.snapshot(), kSnapStride, 3u, true, false);
                 } else {
                     leap_q4_gdn_raw_fp16_state_only_rN(d.gate.data(), &d.qkv, &d.alpha, &d.beta,
                         &d.state, &d.norm, &d.out, d.q8_target(), kHeadDim, kHeads, kKeys, rows,
-                        kEps, &d, d.snapshot(), kSnapStride, 3u, true);
+                        kEps, &d, d.snapshot(), kSnapStride, 3u, true, false);
                 }
                 require_arg(d.launches == 1 && d.status_checks == 1, "missing GDN launch or result check");
             }

@@ -248,6 +248,30 @@ bool imma_gr_64cta_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down,
                                                     const ImmaGrFusedMoeCombine* moe_combine,
                                                     void* work_scratch, size_t work_bytes, void* stream);
 
+// Wave X22-C: 4-launch Single-Launch 2-Half GR for rows in [9..16] (prep_r16 -> down_r8_2half ->
+// finish_lo_quant(rows) -> up_128cta_r8_2half). Halves GR kernel launches (8 -> 4/GR) and reuses
+// L1/SLC-hot weight tiles across halves with 0-ULP equivalence to 2-chunk R=8.
+bool imma_gr_r16_single_launch_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
+                                                          float* r_io, const float* block_out, const float* prev_inj,
+                                                          const float* w_norm, float* gr_xn, float* gr_lo,
+                                                          float* out_inj, float* out_mixed,
+                                                          int hc_lr, int n_embd, int hc, int rows, float eps,
+                                                          bool write_prev, bool fused_inj,
+                                                          const ImmaGrFusedMoeCombine* moe_combine,
+                                                          void* work_scratch, size_t work_bytes, void* stream);
+
+// Wave X39-1b: 128T 4-Cluster Native IMMA GR for rows in [2..8] (U8 Contig64 weights, 0-shfl, 0-atomic).
+// Supports optional fused finish_lo_quant + up (HERD_MUSA_GR_R8_IMMA_FUSE_FINISH=0|1|2|3, default 2 -> rows<=4)
+// and opt-in 4-kt-per-pass IMMA down (HERD_MUSA_GR_R8_IMMA_DOWN=0|1, default 0), strict 0-ULP.
+bool imma_gr_r8_imma_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
+                                               float* r_io, const float* block_out, const float* prev_inj,
+                                               const float* w_norm, float* gr_xn, float* gr_lo,
+                                               float* out_inj, float* out_mixed,
+                                               int hc_lr, int n_embd, int hc, int rows, float eps,
+                                               bool write_prev, bool fused_inj,
+                                               const ImmaGrFusedMoeCombine* moe_combine,
+                                               void* work_scratch, size_t work_bytes, void* stream);
+
 // Wave F3/F5: 1-launch heterogeneous U4+U8 mixed decode for rows in {1..4} (count in {2, 3, 5}, n_in == 2048).
 // Inlines 8 KiB/row FP32 quantization into SMEM and uses unrolled scalar kernel args (ZERO LMEM!).
 bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int count,
@@ -287,6 +311,26 @@ bool imma_mixed2_gdn_conv_gates_r2(const ImmaGrMatDesc& wqkv, const ImmaGrMatDes
 // fused GDN projection + multi-step causal conv4 + SiLU + past/arbitrary snap_past + alpha/beta epilogue
 // for single-seq causal windows (rows in {1, 2, 3, 4}; forwards 1/2 to r1/r2 and dispatches <3>/<4>).
 bool imma_mixed2_gdn_conv_gates_rN(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
+                                   const float* x, int rows, float* qkv_gate_out,
+                                   const float* conv_w, float* past, float* qkv_out,
+                                   const float* dt, const float* a,
+                                   float* alpha_out, float* beta_out,
+                                   int k_heads, int v_heads,
+                                   float* snap_past, size_t snap_stride, unsigned snaps,
+                                   void* stream);
+
+// Wave X40-2a: 192-CTA SLC-Direct 0-shfl fused GDN U4 wqkv_gate + U8 beta_alpha + causal conv4 + SiLU
+// + arbitrary snaps bitmask for single-seq causal windows rows in [5..8] (strict 0-ULP, <= 2,048 B SMEM).
+bool imma_mixed2_u4u8_prequant_gdn_conv_r8(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
+                                           const ImmaCompactX& cx, float* qkv_gate_out,
+                                           const float* conv_w, float* past, float* qkv_out,
+                                           const float* dt, const float* a,
+                                           float* alpha_out, float* beta_out,
+                                           int k_heads, int v_heads,
+                                           float* snap_past, size_t snap_stride, unsigned snaps,
+                                           void* stream);
+
+bool imma_mixed2_gdn_conv_gates_r8(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
                                    const float* x, int rows, float* qkv_gate_out,
                                    const float* conv_w, float* past, float* qkv_out,
                                    const float* dt, const float* a,

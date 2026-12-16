@@ -1953,7 +1953,16 @@ int main() {{
         void* q4_1 = row.q1 ? &dummy1 : nullptr;
         bool fast_keep0 = row.fk0;
         bool fast_keep1 = row.fk1;
+        int max_g = 4;
         const bool got = ({gate_expr});
+        if (row.expected) {{
+            max_g = 9;
+            const bool got_gt8 = ({gate_expr});
+            if (got_gt8) {{
+                std::fprintf(stderr, "R4_GATE_MISMATCH [%s_maxg9] got=1 expected=0\\n", row.name);
+                return 1;
+            }}
+        }}
         if (got != row.expected) {{
             std::fprintf(stderr, "R4_GATE_MISMATCH [%s] got=%d expected=%d\\n", row.name, int(got), int(row.expected));
             return 1;
@@ -2047,15 +2056,15 @@ static MockRt& sym_pp_runtime() {{ return g_mock_rt; }}
 {stage_fn}
 
 int main() {{
-    const uint8_t p4[4] = {{1, 0, 1, 1}};
+    const uint8_t p4[8] = {{1, 0, 1, 1, 0, 1, 0, 1}};
     const uint8_t* out_d = nullptr;
     void* fake_st = reinterpret_cast<void*>(0x1234);
 
-    // Negative fail-closed coordinates
+    // Negative fail-closed coordinates (Wave X18-B expanded parity capacity from 4 to 8 slots)
     if (sym_pp_stage_gdn_parity(-1, 0, p4, 4, fake_st, &out_d)) {{ std::fprintf(stderr, "FAIL dev=-1\\n"); return 1; }}
     if (sym_pp_stage_gdn_parity(2,  0, p4, 4, fake_st, &out_d)) {{ std::fprintf(stderr, "FAIL dev=2\\n"); return 1; }}
     if (sym_pp_stage_gdn_parity(0,  0, p4, 0, fake_st, &out_d)) {{ std::fprintf(stderr, "FAIL count=0\\n"); return 1; }}
-    if (sym_pp_stage_gdn_parity(0,  0, p4, 5, fake_st, &out_d)) {{ std::fprintf(stderr, "FAIL count=5\\n"); return 1; }}
+    if (sym_pp_stage_gdn_parity(0,  0, p4, 9, fake_st, &out_d)) {{ std::fprintf(stderr, "FAIL count=9\\n"); return 1; }}
     if (sym_pp_stage_gdn_parity(0,  0, nullptr, 4, fake_st, &out_d)) {{ std::fprintf(stderr, "FAIL h_null\\n"); return 1; }}
     if (sym_pp_stage_gdn_parity(0,  0, p4, 4, nullptr, &out_d)) {{ std::fprintf(stderr, "FAIL st_null\\n"); return 1; }}
     if (sym_pp_stage_gdn_parity(0,  0, p4, 4, fake_st, nullptr)) {{ std::fprintf(stderr, "FAIL out_null\\n"); return 1; }}
@@ -2256,7 +2265,7 @@ def build_mutants() -> List[Tuple[str, str, Callable[[Dict[str, str]], Dict[str,
             srcs, "musa_sym_pp.hip",
             mutate_inside_fn(
                 srcs["musa_sym_pp.hip"], "sym_pp_stage_gdn_parity",
-                r"count\s*>\s*4", "count > 8",
+                r"count\s*>\s*(?:4|8)", "count > 16",
             ),
         )
 

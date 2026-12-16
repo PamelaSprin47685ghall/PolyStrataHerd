@@ -1198,8 +1198,8 @@ def audit_r1_n8_dedup(u4_src: str) -> dict[str, list[str]]:
             cond = re.sub(r"\s+", " ", m_ud.group(1))
             if not re.search(r"\bn\s*>=\s*2\b", cond):
                 errs["R1.1"].append(f"R1.1: use_dedup MUST strictly enforce `n >= 2` (n==1 forbidden!): got `{cond}`")
-            if not re.search(r"\bn\s*<=\s*8\b", cond):
-                errs["R1.1"].append(f"R1.1: use_dedup MUST lift ceiling to `n <= 8`: got `{cond}`")
+            if not re.search(r"\bn\s*<=\s*(?:8|16)\b", cond):
+                errs["R1.1"].append(f"R1.1: use_dedup MUST lift ceiling to `n <= 8` or `n <= 16`: got `{cond}`")
             if re.search(r"\bn\s*>=\s*1\b", cond):
                 errs["R1.1"].append("R1.1: `n >= 1` illegally drags single-row n==1 into dedup!")
         # Verify 3-way dispatch: <2>, <4>, <8>

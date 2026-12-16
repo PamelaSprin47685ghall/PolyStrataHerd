@@ -812,6 +812,14 @@ static void imma_u8_router_shgate_inline_rN_kernel(const uint4*, const float*, c
     g_launches.push_back({g_meta.kname, g_meta.targs, g_meta.grid.x, g_meta.grid.y, g_meta.grid.z, g_meta.blk, rows, n_expert});
 }
 
+template <bool BF16>
+static void imma_u8_router_shgate_preq_r4_kernel(const uint4*, const float*, const uint32_t*,
+                                                 const void*, const float*, const uint32_t*,
+                                                 const float*, const uint32_t*, float*, float*,
+                                                 float, int n_expert, int rows) {
+    g_launches.push_back({g_meta.kname, g_meta.targs, g_meta.grid.x, g_meta.grid.y, g_meta.grid.z, g_meta.blk, rows, n_expert});
+}
+
 template <bool BF16, int R>
 static void imma_u8_router_shgate_fast_rN_kernel(const uint4*, const float*, const uint32_t*,
                                                  const void*, const float*, uint32_t*, float*,
@@ -917,6 +925,8 @@ DISPATCH_CCT_TABLE = [
 def run_dispatch_exe(exe: pathlib.Path, env_over: Dict[str, Optional[str]], args: Sequence[int]) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env.pop(ENV_ROUTER_FAST, None)
+    # Wave X32-B flipped HERD_MUSA_ROUTER_PREQ_4C default ON; pin to "0" when auditing legacy FAST/INLINE paths.
+    env["HERD_MUSA_ROUTER_PREQ_4C"] = "0"
     for k, v in env_over.items():
         if v is not None:
             env[k] = v

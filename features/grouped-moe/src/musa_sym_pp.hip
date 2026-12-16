@@ -45,6 +45,9 @@ struct SymPpRuntime {
     // 2-Slot Double-Buffered PP Activation Mailboxes on GPU1 (written by GPU0 dma_st[0])
     uint8_t* pp_inbox1[kSymPpSlots] = {nullptr, nullptr};
     size_t pp_inbox_bytes = 0;
+    // Wave X17-A: 2-Slot Double-Buffered Cross-Card DFlash-2 GPU0 Tap Mailboxes on GPU1 (piggybacked on dma_st[0])
+    float* pp_tap_inbox1[kSymPpSlots] = {nullptr, nullptr};
+    size_t pp_tap_inbox_bytes = 0;
     uint32_t* pp_seq_tx0 = nullptr; // [kSymPpSlots] on GPU0 (monotonic self-incrementing)
     uint32_t* pp_flag1 = nullptr;   // [kSymPpSlots] on GPU1 (4B DMA target)
     uint32_t* pp_seq_rx1 = nullptr; // [kSymPpSlots] on GPU1 (monotonic expected seq)
@@ -121,6 +124,31 @@ struct SymPpRuntime {
     cudaEvent_t ev_drw2b_hptrs[2] = {nullptr, nullptr};
     bool ev_drw2b_hptrs_armed[2] = {false, false};
     bool drw2b_hptrs_unusable[2] = {false, false};
+    // Wave X35-B: 2-slot ping-pong contiguous combo H2D (emb 131072B + at 256B + hptrs 128B = 131456B)
+    // and independent-stream 64B D2H sync events for DRW2B on GPU1.
+    uint8_t* d_drw2b_combo[2] = {nullptr, nullptr};
+    uint8_t* h_drw2b_combo[2] = {nullptr, nullptr};
+    cudaEvent_t ev_drw2b_combo[2] = {nullptr, nullptr};
+    bool ev_drw2b_combo_armed[2] = {false, false};
+    bool drw2b_combo_unusable[2] = {false, false};
+    cudaEvent_t ev_drw2b_d2h_ready[2] = {nullptr, nullptr};
+    cudaEvent_t ev_drw2b_d2h_done[2] = {nullptr, nullptr};
+    bool ev_drw2b_d2h_armed[2] = {false, false};
+    // Wave X42-A: Per-device [dev][slot] single-GPU/dual-GPU DRW2B & picks staging (no P2P dependency).
+    std::atomic<bool> dev_staging_active{false};
+    const float** d_drw2b_hptrs_dev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    const float** h_drw2b_hptrs_dev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    cudaEvent_t ev_drw2b_hptrs_dev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    bool ev_drw2b_hptrs_dev_armed[2][2] = {{false, false}, {false, false}};
+    bool drw2b_hptrs_dev_unusable[2][2] = {{false, false}, {false, false}};
+    uint8_t* d_drw2b_combo_dev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    uint8_t* h_drw2b_combo_dev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    cudaEvent_t ev_drw2b_combo_dev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    bool ev_drw2b_combo_dev_armed[2][2] = {{false, false}, {false, false}};
+    bool drw2b_combo_dev_unusable[2][2] = {{false, false}, {false, false}};
+    void* dr_picks_d_dev[2] = {nullptr, nullptr};
+    void* dr_picks_h_dev[2] = {nullptr, nullptr};
+    int dr_picks_cap_dev[2] = {0, 0};
     // Wave X11-A: 2-dev x 2-slot fixed device/pinned 4-byte parity table for packed_tiktok zero-copy 2-bank ping-pong.
     uint8_t* d_gdn_parity[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
     uint8_t* h_gdn_parity[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
@@ -831,29 +859,92 @@ void sym_graph_on_destroy_exec(void* exec_primary) noexcept {
 
 void sym_cleanup_all() noexcept {
     auto& rt = sym_rt();
+    // Wave X42-A: Always reclaim device-indexed single-GPU/dual-GPU staging even when P2P rt.ready is false.
+    {
+        (void)rt.dev_staging_active.exchange(false, std::memory_order_acq_rel);
+        int dev_prev = 0;
+        const bool has_dev_prev = (cudaGetDevice(&dev_prev) == cudaSuccess);
+        if (!has_dev_prev) (void)cudaGetLastError();
+        bool switched_any = false;
+        for (int d = 0; d < 2; ++d) {
+            bool dirty = (rt.dr_picks_d_dev[d] != nullptr || rt.dr_picks_h_dev[d] != nullptr ||
+                          rt.dr_picks_cap_dev[d] != 0);
+            for (int s = 0; s < 2 && !dirty; ++s) {
+                if (rt.d_drw2b_hptrs_dev[d][s] || rt.h_drw2b_hptrs_dev[d][s] || rt.ev_drw2b_hptrs_dev[d][s] ||
+                    rt.ev_drw2b_hptrs_dev_armed[d][s] || rt.drw2b_hptrs_dev_unusable[d][s] ||
+                    rt.d_drw2b_combo_dev[d][s] || rt.h_drw2b_combo_dev[d][s] || rt.ev_drw2b_combo_dev[d][s] ||
+                    rt.ev_drw2b_combo_dev_armed[d][s] || rt.drw2b_combo_dev_unusable[d][s]) {
+                    dirty = true;
+                }
+            }
+            if (!dirty) continue;
+            if (cudaSetDevice(d) != cudaSuccess) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            switched_any = true;
+            (void)cudaDeviceSynchronize();
+            (void)cudaGetLastError();
+            if (void* p = rt.dr_picks_d_dev[d]) { rt.dr_picks_d_dev[d] = nullptr; (void)cudaFree(p); }
+            if (void* p = rt.dr_picks_h_dev[d]) { rt.dr_picks_h_dev[d] = nullptr; (void)cudaFreeHost(p); }
+            rt.dr_picks_cap_dev[d] = 0;
+            for (int s = 0; s < 2; ++s) {
+                if (void* p = rt.d_drw2b_hptrs_dev[d][s]) { rt.d_drw2b_hptrs_dev[d][s] = nullptr; (void)cudaFree(p); }
+                if (void* p = rt.h_drw2b_hptrs_dev[d][s]) { rt.h_drw2b_hptrs_dev[d][s] = nullptr; (void)cudaFreeHost(p); }
+                if (cudaEvent_t ev = rt.ev_drw2b_hptrs_dev[d][s]) { rt.ev_drw2b_hptrs_dev[d][s] = nullptr; (void)cudaEventDestroy(ev); }
+                rt.ev_drw2b_hptrs_dev_armed[d][s] = false;
+                rt.drw2b_hptrs_dev_unusable[d][s] = false;
+                if (void* p = rt.d_drw2b_combo_dev[d][s]) { rt.d_drw2b_combo_dev[d][s] = nullptr; (void)cudaFree(p); }
+                if (void* p = rt.h_drw2b_combo_dev[d][s]) { rt.h_drw2b_combo_dev[d][s] = nullptr; (void)cudaFreeHost(p); }
+                if (cudaEvent_t ev = rt.ev_drw2b_combo_dev[d][s]) { rt.ev_drw2b_combo_dev[d][s] = nullptr; (void)cudaEventDestroy(ev); }
+                rt.ev_drw2b_combo_dev_armed[d][s] = false;
+                rt.drw2b_combo_dev_unusable[d][s] = false;
+            }
+            (void)cudaGetLastError();
+        }
+        if (switched_any && has_dev_prev) {
+            (void)cudaSetDevice(dev_prev);
+            (void)cudaGetLastError();
+        }
+    }
     if (!rt.ready.exchange(false, std::memory_order_acq_rel)) return;
     const bool dbg = (std::getenv("HERD_DEBUG") && std::strcmp(std::getenv("HERD_DEBUG"), "1") == 0);
     if (dbg) std::fprintf(stderr, "[herd-sym-pp] ENTER sym_cleanup_all\n");
     rt.ep2_ready.store(false, std::memory_order_release);
 
+    int prev_dev = 0;
+    const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (!has_prev) (void)cudaGetLastError();
+
     for (int d = 0; d < 2; ++d) {
         if (dbg) std::fprintf(stderr, "[herd-sym-pp] cleanup step=sync d=%d\n", d);
-        cudaSetDevice(d);
+        if (cudaSetDevice(d) != cudaSuccess) {
+            (void)cudaGetLastError();
+            continue;
+        }
         (void)cudaDeviceSynchronize();
+        (void)cudaGetLastError();
     }
 
     auto& ereg = sym_ep2_reg();
     const int ne = ereg.count.exchange(0, std::memory_order_acq_rel);
     for (int i = 0; i < ne; ++i) {
         for (int d = 0; d < 2; ++d) {
-            cudaSetDevice(d);
+            if (cudaSetDevice(d) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ereg.entries[i].d_slots[d] = nullptr;
+                continue;
+            }
             if (ereg.entries[i].d_slots[d]) cudaFree(ereg.entries[i].d_slots[d]);
             ereg.entries[i].d_slots[d] = nullptr;
         }
     }
 
     for (int d = 0; d < 2; ++d) {
-        cudaSetDevice(d);
+        if (cudaSetDevice(d) != cudaSuccess) {
+            (void)cudaGetLastError();
+            continue;
+        }
         for (int s = 0; s < kSymPpSlots; ++s) {
             if (d == 0 && rt.h_r0[s]) { cudaFreeHost(rt.h_r0[s]); rt.h_r0[s] = nullptr; }
             rt.ev_ready[d][s] = nullptr;
@@ -890,7 +981,9 @@ void sym_cleanup_all() noexcept {
         } else {
             for (int s = 0; s < kSymPpSlots; ++s) {
                 if (rt.pp_inbox1[s]) { cudaFree(rt.pp_inbox1[s]); rt.pp_inbox1[s] = nullptr; }
+                if (rt.pp_tap_inbox1[s]) { cudaFree(rt.pp_tap_inbox1[s]); rt.pp_tap_inbox1[s] = nullptr; }
             }
+            rt.pp_tap_inbox_bytes = 0;
             if (rt.pp_flag1) { cudaFree(rt.pp_flag1); rt.pp_flag1 = nullptr; }
             if (rt.pp_seq_rx1) { cudaFree(rt.pp_seq_rx1); rt.pp_seq_rx1 = nullptr; }
             if (rt.pp_hn_seq_tx1) { cudaFree(rt.pp_hn_seq_tx1); rt.pp_hn_seq_tx1 = nullptr; }
@@ -912,6 +1005,14 @@ void sym_cleanup_all() noexcept {
                 rt.ev_drw2b_hptrs[s] = nullptr;
                 rt.ev_drw2b_hptrs_armed[s] = false;
                 rt.drw2b_hptrs_unusable[s] = false;
+                if (rt.d_drw2b_combo[s]) { cudaFree(rt.d_drw2b_combo[s]); rt.d_drw2b_combo[s] = nullptr; }
+                if (rt.h_drw2b_combo[s]) { cudaFreeHost(rt.h_drw2b_combo[s]); rt.h_drw2b_combo[s] = nullptr; }
+                if (rt.ev_drw2b_combo[s]) { cudaEventDestroy(rt.ev_drw2b_combo[s]); rt.ev_drw2b_combo[s] = nullptr; }
+                rt.ev_drw2b_combo_armed[s] = false;
+                rt.drw2b_combo_unusable[s] = false;
+                if (rt.ev_drw2b_d2h_ready[s]) { cudaEventDestroy(rt.ev_drw2b_d2h_ready[s]); rt.ev_drw2b_d2h_ready[s] = nullptr; }
+                if (rt.ev_drw2b_d2h_done[s]) { cudaEventDestroy(rt.ev_drw2b_d2h_done[s]); rt.ev_drw2b_d2h_done[s] = nullptr; }
+                rt.ev_drw2b_d2h_armed[s] = false;
             }
         }
         if (rt.dev_tok_embd && rt.dev_tok_dev == d) {
@@ -951,7 +1052,24 @@ void sym_cleanup_all() noexcept {
         rt.dma_st[d] = nullptr;
         (void)cudaGetLastError();
     }
+    if (has_prev) {
+        (void)cudaSetDevice(prev_dev);
+        (void)cudaGetLastError();
+    }
     if (dbg) std::fprintf(stderr, "[herd-sym-pp] EXIT sym_cleanup_all\n");
+}
+
+static void sym_ensure_cleanup_registered() noexcept {
+    static std::atomic<bool> cleanup_installed{false};
+    if (!cleanup_installed.exchange(true, std::memory_order_acq_rel)) {
+        std::atexit([]() noexcept { sym_cleanup_all(); });
+        static std::terminate_handler prev_term = std::set_terminate([]() noexcept {
+            sym_cleanup_all();
+            if (prev_term) prev_term();
+            std::abort();
+        });
+        (void)prev_term;
+    }
 }
 
 bool allocate_ep2_resources(SymPpRuntime& rt) noexcept {
@@ -1128,6 +1246,7 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
     }
 
     rt.pp_inbox_bytes = size_t(kSymPpMaxRows) * 4u * 2048u * sizeof(float); // 1 MiB/slot
+    rt.pp_tap_inbox_bytes = size_t(8) * 8u * 2048u * sizeof(float); // 512 KiB/slot (up to 8 rows x 8 GPU0 taps)
     rt.pp_hn_inbox_bytes = size_t(8) * 4u * 2048u * sizeof(float); // 256 KiB/slot (up to 8 rows)
     for (int d = 0; d < 2; ++d) {
         cudaSetDevice(d);
@@ -1163,7 +1282,8 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
             cudaMemset(rt.pp_hn_seq_rx0, 0, kSymPpSlots * sizeof(uint32_t));
         } else {
             for (int s = 0; s < kSymPpSlots; ++s) {
-                if (cudaMalloc(&rt.pp_inbox1[s], rt.pp_inbox_bytes) != cudaSuccess) {
+                if (cudaMalloc(&rt.pp_inbox1[s], rt.pp_inbox_bytes) != cudaSuccess ||
+                    cudaMalloc(&rt.pp_tap_inbox1[s], rt.pp_tap_inbox_bytes) != cudaSuccess) {
                     (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
                 }
             }
@@ -1197,17 +1317,7 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
 
     cudaSetDevice(prev_dev);
 
-    static bool cleanup_installed = false;
-    if (!cleanup_installed) {
-        cleanup_installed = true;
-        std::atexit([]() noexcept { sym_cleanup_all(); });
-        static std::terminate_handler prev_term = std::set_terminate([]() noexcept {
-            sym_cleanup_all();
-            if (prev_term) prev_term();
-            std::abort();
-        });
-        (void)prev_term;
-    }
+    sym_ensure_cleanup_registered();
 
     rt.ready.store(true, std::memory_order_release);
     if (with_ep2) {
@@ -1311,11 +1421,15 @@ bool sym_pp_protect_r0(int prev_slot, void* st0) noexcept {
 }
 
 bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0,
-                         float* host_pass_dst) noexcept {
+                         float* host_pass_dst,
+                         const float* extra_src0,
+                         size_t extra_bytes) noexcept {
     auto& rt = sym_rt();
     if (!rt.ready.load(std::memory_order_acquire) || !r0 || !st0 || bytes == 0 || bytes > rt.pp_inbox_bytes)
         return false;
     slot &= 1;
+    if (extra_bytes > 0 && (!extra_src0 || extra_bytes > rt.pp_tap_inbox_bytes || !rt.pp_tap_inbox1[slot]))
+        return false;
     int prev = 0;
     cudaGetDevice(&prev);
     if (prev != 0) cudaSetDevice(0);
@@ -1331,11 +1445,14 @@ bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0,
         return false;
     }
 
-    // 2. Dedicated Copy Engine (dma_st[0]): wait same-device event -> Direct DMA D2D payload + 4B flag!
+    // 2. Dedicated Copy Engine (dma_st[0]): wait same-device event -> Direct DMA D2D payload + optional
+    //    cross-card DFlash-2 GPU0 tap staging (STRICTLY BEFORE 4B pp_flag1!) + 4B flag!
     //    If host_pass_dst is provided (unsnapshotted window t >= 5 for Engine::keep() replay),
     //    queue the async D2H AFTER waking GPU1 so it hides 100% behind GPU1 compute (0 us critical path!).
     if (cudaStreamWaitEvent(ds0, rt.ev_ready[0][slot], 0) != cudaSuccess ||
         cudaMemcpyAsync(rt.pp_inbox1[slot], r0, bytes, cudaMemcpyDeviceToDevice, ds0) != cudaSuccess ||
+        (extra_src0 && extra_bytes > 0 &&
+         cudaMemcpyAsync(rt.pp_tap_inbox1[slot], extra_src0, extra_bytes, cudaMemcpyDeviceToDevice, ds0) != cudaSuccess) ||
         cudaMemcpyAsync(rt.pp_flag1 + slot, rt.pp_seq_tx0 + slot, sizeof(uint32_t), cudaMemcpyDeviceToDevice, ds0) != cudaSuccess ||
         (host_pass_dst && cudaMemcpyAsync(host_pass_dst, r0, bytes, cudaMemcpyDeviceToHost, ds0) != cudaSuccess) ||
         cudaEventRecord(rt.ev_dma_done[0][slot], ds0) != cudaSuccess) {
@@ -1385,6 +1502,45 @@ bool sym_pp_recv_r_async(int slot, float* r1, size_t bytes, void* st1) noexcept 
         sym_wait_flag_backoff_kernel<<<1, 32, 0, cs1>>>(rt.pp_flag1, rt.pp_seq_rx1, slot);
         err = cudaMemcpyAsync(r1, rt.pp_inbox1[slot], bytes, cudaMemcpyDeviceToDevice, cs1);
         if (err != cudaSuccess) (void)cudaGetLastError();
+    }
+    if (prev != 1) cudaSetDevice(prev);
+    return err == cudaSuccess;
+}
+
+bool sym_pp_scatter_g0_taps_async(int slot, float* landing, int out_row_off, int rows,
+                                  int n_taps, int g0_n_taps, const int* g0_slot_ids,
+                                  int n_embd, void* st1) noexcept {
+    if (g0_n_taps <= 0 || rows <= 0) return true;
+    auto& rt = sym_rt();
+    slot &= 1;
+    if (!rt.ready.load(std::memory_order_acquire) || !landing || !g0_slot_ids || !st1 ||
+        out_row_off < 0 || n_taps <= 0 || n_embd <= 0 || !rt.pp_tap_inbox1[slot]) {
+        return false;
+    }
+    const size_t total_bytes = size_t(rows) * size_t(g0_n_taps) * size_t(n_embd) * sizeof(float);
+    if (total_bytes > rt.pp_tap_inbox_bytes) return false;
+    for (int k = 0; k < g0_n_taps; ++k) {
+        if (g0_slot_ids[k] < 0 || g0_slot_ids[k] >= n_taps) return false;
+    }
+
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (prev != 1) cudaSetDevice(1);
+
+    cudaStream_t cs1 = static_cast<cudaStream_t>(st1);
+    const size_t row_bytes = size_t(n_embd) * sizeof(float);
+    const size_t spitch = size_t(g0_n_taps) * row_bytes;
+    const size_t dpitch = size_t(n_taps) * row_bytes;
+    cudaError_t err = cudaSuccess;
+    for (int k = 0; k < g0_n_taps; ++k) {
+        const float* src = rt.pp_tap_inbox1[slot] + size_t(k) * size_t(n_embd);
+        float* dst = landing + (size_t(out_row_off) * size_t(n_taps) + size_t(g0_slot_ids[k])) * size_t(n_embd);
+        err = cudaMemcpy2DAsync(dst, dpitch, src, spitch, row_bytes, size_t(rows),
+                                cudaMemcpyDeviceToDevice, cs1);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            break;
+        }
     }
     if (prev != 1) cudaSetDevice(prev);
     return err == cudaSuccess;
@@ -2156,7 +2312,7 @@ bool sym_pp_stage_drbt_hptrs(int slot, const SymMtpHPtrs& h_ptrs, void* st1,
     return true;
 }
 
-// Wave X9-B: 2-slot ping-pong 8-pointer device table staging for DRW2B merged DRWB+DRBT graph.
+// Wave X9-B + Wave X21-C: 2-slot ping-pong 16-pointer device table staging for DRW2B / DRW2B_R16.
 static bool sym_pp_drw2b_hptrs_buf(int sb, const float*** out_d, const float*** out_h) noexcept {
     auto& rt = sym_rt();
     if (!rt.d_drw2b_hptrs[sb] || !rt.h_drw2b_hptrs[sb] || !rt.ev_drw2b_hptrs[sb]) {
@@ -2166,8 +2322,8 @@ static bool sym_pp_drw2b_hptrs_buf(int sb, const float*** out_d, const float*** 
         const float** dp = nullptr;
         const float** hp = nullptr;
         cudaEvent_t ev = nullptr;
-        if (cudaMalloc(&dp, 8u * sizeof(const float*)) != cudaSuccess || !dp ||
-            cudaHostAlloc(&hp, 8u * sizeof(const float*), cudaHostAllocDefault) != cudaSuccess || !hp ||
+        if (cudaMalloc(&dp, 16u * sizeof(const float*)) != cudaSuccess || !dp ||
+            cudaHostAlloc(&hp, 16u * sizeof(const float*), cudaHostAllocDefault) != cudaSuccess || !hp ||
             cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess || !ev) {
             (void)cudaGetLastError();
             if (ev) (void)cudaEventDestroy(ev);
@@ -2187,9 +2343,9 @@ static bool sym_pp_drw2b_hptrs_buf(int sb, const float*** out_d, const float*** 
     return true;
 }
 
-bool sym_pp_stage_drw2b_hptrs(int slot, const SymMtpHPtrs8& h_ptrs, int count, void* st1,
-                              const float* const** out_d_ptrs) noexcept {
-    if (!st1 || !out_d_ptrs || count < 1 || count > 8 || !sym_pp_is_ready()) return false;
+static bool sym_pp_stage_drw2b_hptrs_impl(int slot, const float* const* src_ptrs, int count, int max_cap,
+                                          void* st1, const float* const** out_d_ptrs) noexcept {
+    if (!st1 || !src_ptrs || !out_d_ptrs || count < 1 || count > max_cap || !sym_pp_is_ready()) return false;
     const int sb = slot & 1;
     auto& rt = sym_rt();
     if (rt.drw2b_hptrs_unusable[sb]) return false;
@@ -2206,8 +2362,8 @@ bool sym_pp_stage_drw2b_hptrs(int slot, const SymMtpHPtrs8& h_ptrs, int count, v
         if (cudaEventSynchronize(event) != cudaSuccess) return false;
         rt.ev_drw2b_hptrs_armed[sb] = false;
     }
-    for (int k = 0; k < count; ++k) hp[k] = h_ptrs.p[k];
-    for (int k = count; k < 8; ++k) hp[k] = nullptr;
+    for (int k = 0; k < count; ++k) hp[k] = src_ptrs[k];
+    for (int k = count; k < 16; ++k) hp[k] = nullptr;
     if (cudaMemcpyAsync(dp, hp, size_t(count) * sizeof(const float*), cudaMemcpyHostToDevice, s1) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
@@ -2221,12 +2377,446 @@ bool sym_pp_stage_drw2b_hptrs(int slot, const SymMtpHPtrs8& h_ptrs, int count, v
     return true;
 }
 
+bool sym_pp_stage_drw2b_hptrs(int slot, const SymMtpHPtrs8& h_ptrs, int count, void* st1,
+                              const float* const** out_d_ptrs) noexcept {
+    return sym_pp_stage_drw2b_hptrs_impl(slot, h_ptrs.p, count, 8, st1, out_d_ptrs);
+}
+
+bool sym_pp_stage_drw2b_hptrs16(int slot, const SymMtpHPtrs16& h_ptrs, int count, void* st1,
+                                const float* const** out_d_ptrs) noexcept {
+    return sym_pp_stage_drw2b_hptrs_impl(slot, h_ptrs.p, count, 16, st1, out_d_ptrs);
+}
+
+// Wave X35-B: Single contiguous 131456 B H2D staging (emb 131072B @ 0, at 256B @ 131072, hptrs16 128B @ 131328).
+// Eliminates 2x MUSA DMA launch latency walls (~0.25-0.30 ms/beat) with strict 0-ULP and 16B alignment.
+static constexpr size_t kDrw2bComboEmbOff   = 0u;
+static constexpr size_t kDrw2bComboAtOff    = 16u * 2048u * sizeof(float);       // 131072 B
+static constexpr size_t kDrw2bComboHptrsOff = kDrw2bComboAtOff + 16u * 2u * 8u;  // 131328 B
+static constexpr size_t kDrw2bComboBytes    = kDrw2bComboHptrsOff + 16u * 8u;    // 131456 B
+
+static bool sym_pp_drw2b_combo_ensure(int sb) noexcept {
+    auto& rt = sym_rt();
+    if (!rt.d_drw2b_combo[sb] || !rt.h_drw2b_combo[sb] || !rt.ev_drw2b_combo[sb]) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(1);
+        uint8_t* dp = nullptr;
+        uint8_t* hp = nullptr;
+        cudaEvent_t ev = nullptr;
+        if (cudaMalloc(&dp, kDrw2bComboBytes) != cudaSuccess || !dp ||
+            cudaHostAlloc(&hp, kDrw2bComboBytes, cudaHostAllocDefault) != cudaSuccess || !hp ||
+            cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess || !ev) {
+            (void)cudaGetLastError();
+            if (ev) (void)cudaEventDestroy(ev);
+            if (hp) (void)cudaFreeHost(hp);
+            if (dp) (void)cudaFree(dp);
+            if (prev_dev != 1) cudaSetDevice(prev_dev);
+            return false;
+        }
+        rt.d_drw2b_combo[sb] = dp;
+        rt.h_drw2b_combo[sb] = hp;
+        rt.ev_drw2b_combo[sb] = ev;
+        rt.ev_drw2b_combo_armed[sb] = false;
+        if (prev_dev != 1) cudaSetDevice(prev_dev);
+    }
+    return true;
+}
+
+float* sym_pp_drw2b_combo_begin(int slot) noexcept {
+    if (!sym_pp_is_ready()) return nullptr;
+    const int sb = slot & 1;
+    auto& rt = sym_rt();
+    if (rt.drw2b_combo_unusable[sb]) return nullptr;
+    if (!sym_pp_drw2b_combo_ensure(sb)) return nullptr;
+    if (rt.ev_drw2b_combo_armed[sb]) {
+        if (cudaEventSynchronize(rt.ev_drw2b_combo[sb]) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        rt.ev_drw2b_combo_armed[sb] = false;
+    }
+    return reinterpret_cast<float*>(rt.h_drw2b_combo[sb] + kDrw2bComboEmbOff);
+}
+
+bool sym_pp_drw2b_combo_stage16(int slot, const SymMtpHPtrs16& h_ptrs, int count,
+                                const int64_t* all_pos, const int64_t* all_turn, void* st1,
+                                float** out_cur, long long** out_at,
+                                const float* const** out_hptrs) noexcept {
+    if (!st1 || !all_pos || !all_turn || !out_cur || !out_at || !out_hptrs ||
+        count < 1 || count > 16 || !sym_pp_is_ready()) {
+        return false;
+    }
+    const int sb = slot & 1;
+    auto& rt = sym_rt();
+    if (rt.drw2b_combo_unusable[sb]) return false;
+    cudaStream_t s1 = static_cast<cudaStream_t>(st1);
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s1, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    if (!rt.d_drw2b_combo[sb] || !rt.h_drw2b_combo[sb] || !rt.ev_drw2b_combo[sb]) return false;
+    if (rt.ev_drw2b_combo_armed[sb]) {
+        if (cudaEventSynchronize(rt.ev_drw2b_combo[sb]) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        rt.ev_drw2b_combo_armed[sb] = false;
+    }
+    uint8_t* h_base = rt.h_drw2b_combo[sb];
+    uint8_t* d_base = rt.d_drw2b_combo[sb];
+    auto* h_at = reinterpret_cast<long long*>(h_base + kDrw2bComboAtOff);
+    for (int i = 0; i < count; ++i) {
+        h_at[2 * i] = static_cast<long long>(all_pos[i]);
+        h_at[2 * i + 1] = static_cast<long long>(all_turn[i]);
+    }
+    auto* hp = reinterpret_cast<const float**>(h_base + kDrw2bComboHptrsOff);
+    for (int k = 0; k < count; ++k) hp[k] = h_ptrs.p[k];
+    for (int k = count; k < 16; ++k) hp[k] = nullptr;
+
+    if (cudaMemcpyAsync(d_base, h_base, kDrw2bComboBytes, cudaMemcpyHostToDevice, s1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaEventRecord(rt.ev_drw2b_combo[sb], s1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        rt.drw2b_combo_unusable[sb] = true;
+        return false;
+    }
+    rt.ev_drw2b_combo_armed[sb] = true;
+    *out_cur = reinterpret_cast<float*>(d_base + kDrw2bComboEmbOff);
+    *out_at = reinterpret_cast<long long*>(d_base + kDrw2bComboAtOff);
+    *out_hptrs = reinterpret_cast<const float* const*>(d_base + kDrw2bComboHptrsOff);
+    return true;
+}
+
+bool sym_pp_drw2b_d2h_async(int slot, void* h_dst, const void* d_dst, size_t bytes, void* st1) noexcept {
+    if (!st1 || !h_dst || !d_dst || bytes == 0u || !sym_pp_is_ready()) return false;
+    const int sb = slot & 1;
+    auto& rt = sym_rt();
+    if (!rt.dma_st[1]) return false;
+    cudaStream_t s1 = static_cast<cudaStream_t>(st1);
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s1, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    if (!rt.ev_drw2b_d2h_ready[sb] || !rt.ev_drw2b_d2h_done[sb]) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(1);
+        cudaEvent_t er = rt.ev_drw2b_d2h_ready[sb];
+        cudaEvent_t ed = rt.ev_drw2b_d2h_done[sb];
+        bool ok = true;
+        if (!er && cudaEventCreateWithFlags(&er, cudaEventDisableTiming) != cudaSuccess) ok = false;
+        if (ok && !ed && cudaEventCreateWithFlags(&ed, cudaEventDisableTiming) != cudaSuccess) ok = false;
+        if (!ok || !er || !ed) {
+            (void)cudaGetLastError();
+            if (er && !rt.ev_drw2b_d2h_ready[sb]) (void)cudaEventDestroy(er);
+            if (ed && !rt.ev_drw2b_d2h_done[sb]) (void)cudaEventDestroy(ed);
+            if (prev_dev != 1) cudaSetDevice(prev_dev);
+            return false;
+        }
+        rt.ev_drw2b_d2h_ready[sb] = er;
+        rt.ev_drw2b_d2h_done[sb] = ed;
+        rt.ev_drw2b_d2h_armed[sb] = false;
+        if (prev_dev != 1) cudaSetDevice(prev_dev);
+    }
+    if (rt.ev_drw2b_d2h_armed[sb]) {
+        if (cudaEventSynchronize(rt.ev_drw2b_d2h_done[sb]) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        rt.ev_drw2b_d2h_armed[sb] = false;
+    }
+    if (cudaEventRecord(rt.ev_drw2b_d2h_ready[sb], s1) != cudaSuccess ||
+        cudaStreamWaitEvent(rt.dma_st[1], rt.ev_drw2b_d2h_ready[sb], 0) != cudaSuccess ||
+        cudaMemcpyAsync(h_dst, d_dst, bytes, cudaMemcpyDeviceToHost, rt.dma_st[1]) != cudaSuccess ||
+        cudaEventRecord(rt.ev_drw2b_d2h_done[sb], rt.dma_st[1]) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    rt.ev_drw2b_d2h_armed[sb] = true;
+    return true;
+}
+
+bool sym_pp_drw2b_d2h_wait(int slot) noexcept {
+    const int sb = slot & 1;
+    auto& rt = sym_rt();
+    if (!rt.ev_drw2b_d2h_armed[sb]) return true;
+    if (!rt.ev_drw2b_d2h_done[sb]) {
+        rt.ev_drw2b_d2h_armed[sb] = false;
+        return false;
+    }
+    const cudaError_t err = cudaEventSynchronize(rt.ev_drw2b_d2h_done[sb]);
+    rt.ev_drw2b_d2h_armed[sb] = false;
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// Wave X42-A: Device-indexed single-GPU/dual-GPU DRW2B & picks staging
+// (decoupled from P2P sym_pp_is_ready() and hardcoded GPU1; safe on dev 0 or 1).
+// ============================================================================
+static bool sym_pp_drw2b_hptrs_buf_dev(int dev, int sb, const float*** out_d, const float*** out_h) noexcept {
+    if (dev != 0 && dev != 1) return false;
+    auto& rt = sym_rt();
+    if (!rt.d_drw2b_hptrs_dev[dev][sb] || !rt.h_drw2b_hptrs_dev[dev][sb] || !rt.ev_drw2b_hptrs_dev[dev][sb]) {
+        int prev_dev = 0;
+        const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        if (!has_prev) (void)cudaGetLastError();
+        if (!has_prev || prev_dev != dev) {
+            if (cudaSetDevice(dev) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+        }
+        struct DevRestore {
+            int prev;
+            bool active;
+            ~DevRestore() noexcept {
+                if (active) {
+                    (void)cudaSetDevice(prev);
+                    (void)cudaGetLastError();
+                }
+            }
+        } dev_restore{prev_dev, has_prev && prev_dev != dev};
+        const float** dp = nullptr;
+        const float** hp = nullptr;
+        cudaEvent_t ev = nullptr;
+        if (cudaMalloc(&dp, 16u * sizeof(const float*)) != cudaSuccess || !dp ||
+            cudaHostAlloc(&hp, 16u * sizeof(const float*), cudaHostAllocDefault) != cudaSuccess || !hp ||
+            cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess || !ev) {
+            (void)cudaGetLastError();
+            if (ev) (void)cudaEventDestroy(ev);
+            if (hp) (void)cudaFreeHost(hp);
+            if (dp) (void)cudaFree(dp);
+            return false;
+        }
+        rt.d_drw2b_hptrs_dev[dev][sb] = dp;
+        rt.h_drw2b_hptrs_dev[dev][sb] = hp;
+        rt.ev_drw2b_hptrs_dev[dev][sb] = ev;
+        rt.ev_drw2b_hptrs_dev_armed[dev][sb] = false;
+        rt.dev_staging_active.store(true, std::memory_order_release);
+        sym_ensure_cleanup_registered();
+    }
+    *out_d = rt.d_drw2b_hptrs_dev[dev][sb];
+    *out_h = rt.h_drw2b_hptrs_dev[dev][sb];
+    return true;
+}
+
+bool sym_pp_stage_drw2b_hptrs16_dev(int dev, int slot, const SymMtpHPtrs16& h_ptrs, int count, void* st,
+                                    const float* const** out_d_ptrs) noexcept {
+    if ((dev != 0 && dev != 1) || !st || !out_d_ptrs || count < 1 || count > 16) return false;
+    const int sb = slot & 1;
+    auto& rt = sym_rt();
+    if (rt.drw2b_hptrs_dev_unusable[dev][sb]) return false;
+    cudaStream_t s = static_cast<cudaStream_t>(st);
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    int prev_dev = 0;
+    const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (!has_prev) (void)cudaGetLastError();
+    if (cudaSetDevice(dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    struct DevRestore {
+        int prev;
+        bool active;
+        ~DevRestore() noexcept {
+            if (active) {
+                (void)cudaSetDevice(prev);
+                (void)cudaGetLastError();
+            }
+        }
+    } dev_restore{prev_dev, has_prev && prev_dev != dev};
+    const float** dp = nullptr;
+    const float** hp = nullptr;
+    if (!sym_pp_drw2b_hptrs_buf_dev(dev, sb, &dp, &hp)) return false;
+    const auto event = rt.ev_drw2b_hptrs_dev[dev][sb];
+    if (rt.ev_drw2b_hptrs_dev_armed[dev][sb]) {
+        if (cudaEventSynchronize(event) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        rt.ev_drw2b_hptrs_dev_armed[dev][sb] = false;
+    }
+    for (int k = 0; k < count; ++k) hp[k] = h_ptrs.p[k];
+    for (int k = count; k < 16; ++k) hp[k] = nullptr;
+    if (cudaMemcpyAsync(dp, hp, 16u * sizeof(const float*), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaEventRecord(event, s) != cudaSuccess) {
+        (void)cudaGetLastError();
+        rt.drw2b_hptrs_dev_unusable[dev][sb] = true;
+        return false;
+    }
+    rt.ev_drw2b_hptrs_dev_armed[dev][sb] = true;
+    *out_d_ptrs = dp;
+    return true;
+}
+
+static bool sym_pp_drw2b_combo_ensure_dev(int dev, int sb) noexcept {
+    if (dev != 0 && dev != 1) return false;
+    auto& rt = sym_rt();
+    if (!rt.d_drw2b_combo_dev[dev][sb] || !rt.h_drw2b_combo_dev[dev][sb] || !rt.ev_drw2b_combo_dev[dev][sb]) {
+        int prev_dev = 0;
+        const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        if (!has_prev) (void)cudaGetLastError();
+        if (!has_prev || prev_dev != dev) {
+            if (cudaSetDevice(dev) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+        }
+        struct DevRestore {
+            int prev;
+            bool active;
+            ~DevRestore() noexcept {
+                if (active) {
+                    (void)cudaSetDevice(prev);
+                    (void)cudaGetLastError();
+                }
+            }
+        } dev_restore{prev_dev, has_prev && prev_dev != dev};
+        uint8_t* dp = nullptr;
+        uint8_t* hp = nullptr;
+        cudaEvent_t ev = nullptr;
+        if (cudaMalloc(&dp, kDrw2bComboBytes) != cudaSuccess || !dp ||
+            cudaHostAlloc(&hp, kDrw2bComboBytes, cudaHostAllocDefault) != cudaSuccess || !hp ||
+            cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess || !ev) {
+            (void)cudaGetLastError();
+            if (ev) (void)cudaEventDestroy(ev);
+            if (hp) (void)cudaFreeHost(hp);
+            if (dp) (void)cudaFree(dp);
+            return false;
+        }
+        rt.d_drw2b_combo_dev[dev][sb] = dp;
+        rt.h_drw2b_combo_dev[dev][sb] = hp;
+        rt.ev_drw2b_combo_dev[dev][sb] = ev;
+        rt.ev_drw2b_combo_dev_armed[dev][sb] = false;
+        rt.dev_staging_active.store(true, std::memory_order_release);
+        sym_ensure_cleanup_registered();
+    }
+    return true;
+}
+
+float* sym_pp_drw2b_combo_begin_dev(int dev, int slot) noexcept {
+    if (dev != 0 && dev != 1) return nullptr;
+    const int sb = slot & 1;
+    auto& rt = sym_rt();
+    if (rt.drw2b_combo_dev_unusable[dev][sb]) return nullptr;
+    int prev_dev = 0;
+    const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (!has_prev) (void)cudaGetLastError();
+    if (cudaSetDevice(dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    struct DevRestore {
+        int prev;
+        bool active;
+        ~DevRestore() noexcept {
+            if (active) {
+                (void)cudaSetDevice(prev);
+                (void)cudaGetLastError();
+            }
+        }
+    } dev_restore{prev_dev, has_prev && prev_dev != dev};
+    if (!sym_pp_drw2b_combo_ensure_dev(dev, sb)) return nullptr;
+    if (rt.ev_drw2b_combo_dev_armed[dev][sb]) {
+        if (cudaEventSynchronize(rt.ev_drw2b_combo_dev[dev][sb]) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        rt.ev_drw2b_combo_dev_armed[dev][sb] = false;
+    }
+    return reinterpret_cast<float*>(rt.h_drw2b_combo_dev[dev][sb] + kDrw2bComboEmbOff);
+}
+
+bool sym_pp_drw2b_combo_stage16_dev(int dev, int slot, const SymMtpHPtrs16& h_ptrs, int count,
+                                    const int64_t* all_pos, const int64_t* all_turn, void* st,
+                                    float** out_cur, long long** out_at,
+                                    const float* const** out_hptrs) noexcept {
+    if ((dev != 0 && dev != 1) || !st || !all_pos || !all_turn || !out_cur || !out_at || !out_hptrs ||
+        count < 1 || count > 16) {
+        return false;
+    }
+    const int sb = slot & 1;
+    auto& rt = sym_rt();
+    if (rt.drw2b_combo_dev_unusable[dev][sb]) return false;
+    cudaStream_t s = static_cast<cudaStream_t>(st);
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (!rt.d_drw2b_combo_dev[dev][sb] || !rt.h_drw2b_combo_dev[dev][sb] || !rt.ev_drw2b_combo_dev[dev][sb]) {
+        return false;
+    }
+    int prev_dev = 0;
+    const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (!has_prev) (void)cudaGetLastError();
+    if (cudaSetDevice(dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    struct DevRestore {
+        int prev;
+        bool active;
+        ~DevRestore() noexcept {
+            if (active) {
+                (void)cudaSetDevice(prev);
+                (void)cudaGetLastError();
+            }
+        }
+    } dev_restore{prev_dev, has_prev && prev_dev != dev};
+    if (rt.ev_drw2b_combo_dev_armed[dev][sb]) {
+        if (cudaEventSynchronize(rt.ev_drw2b_combo_dev[dev][sb]) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        rt.ev_drw2b_combo_dev_armed[dev][sb] = false;
+    }
+    uint8_t* h_base = rt.h_drw2b_combo_dev[dev][sb];
+    uint8_t* d_base = rt.d_drw2b_combo_dev[dev][sb];
+    auto* h_at = reinterpret_cast<long long*>(h_base + kDrw2bComboAtOff);
+    for (int i = 0; i < count; ++i) {
+        h_at[2 * i] = static_cast<long long>(all_pos[i]);
+        h_at[2 * i + 1] = static_cast<long long>(all_turn[i]);
+    }
+    auto* hp = reinterpret_cast<const float**>(h_base + kDrw2bComboHptrsOff);
+    for (int k = 0; k < count; ++k) hp[k] = h_ptrs.p[k];
+    for (int k = count; k < 16; ++k) hp[k] = nullptr;
+
+    if (cudaMemcpyAsync(d_base, h_base, kDrw2bComboBytes, cudaMemcpyHostToDevice, s) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaEventRecord(rt.ev_drw2b_combo_dev[dev][sb], s) != cudaSuccess) {
+        (void)cudaGetLastError();
+        rt.drw2b_combo_dev_unusable[dev][sb] = true;
+        return false;
+    }
+    rt.ev_drw2b_combo_dev_armed[dev][sb] = true;
+    *out_cur = reinterpret_cast<float*>(d_base + kDrw2bComboEmbOff);
+    *out_at = reinterpret_cast<long long*>(d_base + kDrw2bComboAtOff);
+    *out_hptrs = reinterpret_cast<const float* const*>(d_base + kDrw2bComboHptrsOff);
+    return true;
+}
+
 static inline SymPpRuntime& sym_pp_rt() noexcept { return sym_rt(); }
 
 static bool sym_pp_gdn_parity_buf(int dev, int sb, uint8_t** out_d, uint8_t** out_h) noexcept {
     auto& rt = sym_pp_rt();
     // Critical Graph invariant: packed_graph_key omits mb_slot for 0 cold records, so BOTH mb_slots
-    // on a given GPU MUST stage H2D into ONE fixed 4-byte device address (rt.d_gdn_parity[dev][0]),
+    // on a given GPU MUST stage H2D into ONE fixed 8-byte device address (rt.d_gdn_parity[dev][0]),
     // while keeping host-pinned staging double-buffered (rt.h_gdn_parity[dev][sb]) behind sym_pp_wait_h2d_done.
     if (!rt.d_gdn_parity[dev][0] || !rt.h_gdn_parity[dev][sb]) {
         if (cudaSetDevice(dev) != cudaSuccess) {
@@ -2236,7 +2826,7 @@ static bool sym_pp_gdn_parity_buf(int dev, int sb, uint8_t** out_d, uint8_t** ou
         uint8_t* dp = rt.d_gdn_parity[dev][0];
         bool alloc_dp = false;
         if (!dp) {
-            if (cudaMalloc(reinterpret_cast<void**>(&dp), 4u) != cudaSuccess || !dp) {
+            if (cudaMalloc(reinterpret_cast<void**>(&dp), 8u) != cudaSuccess || !dp) {
                 (void)cudaGetLastError();
                 return false;
             }
@@ -2244,12 +2834,12 @@ static bool sym_pp_gdn_parity_buf(int dev, int sb, uint8_t** out_d, uint8_t** ou
         }
         uint8_t* hp = rt.h_gdn_parity[dev][sb];
         if (!hp) {
-            if (cudaHostAlloc(reinterpret_cast<void**>(&hp), 4u, cudaHostAllocDefault) != cudaSuccess || !hp) {
+            if (cudaHostAlloc(reinterpret_cast<void**>(&hp), 8u, cudaHostAllocDefault) != cudaSuccess || !hp) {
                 if (alloc_dp) cudaFree(dp);
                 (void)cudaGetLastError();
                 return false;
             }
-            std::memset(hp, 0, 4u);
+            std::memset(hp, 0, 8u);
             rt.h_gdn_parity[dev][sb] = hp;
         }
         if (alloc_dp) rt.d_gdn_parity[dev][0] = dp;
@@ -2261,7 +2851,7 @@ static bool sym_pp_gdn_parity_buf(int dev, int sb, uint8_t** out_d, uint8_t** ou
 
 bool sym_pp_stage_gdn_parity(int dev, int mb_slot, const uint8_t* h_parity, int count,
                              void* stream, const uint8_t** out_d_parity) noexcept {
-    if (dev < 0 || dev > 1 || !h_parity || count < 1 || count > 4 || !stream || !out_d_parity) {
+    if (dev < 0 || dev > 1 || !h_parity || count < 1 || count > 8 || !stream || !out_d_parity) {
         return false;
     }
     const int sb = mb_slot & 1;
@@ -2269,7 +2859,7 @@ bool sym_pp_stage_gdn_parity(int dev, int mb_slot, const uint8_t* h_parity, int 
     uint8_t* hp = nullptr;
     if (!sym_pp_gdn_parity_buf(dev, sb, &dp, &hp)) return false;
     for (int k = 0; k < count; ++k) hp[k] = h_parity[k] ? 1u : 0u;
-    for (int k = count; k < 4; ++k) hp[k] = 0u;
+    for (int k = count; k < 8; ++k) hp[k] = 0u;
     if (cudaMemcpyAsync(dp, hp, size_t(count), cudaMemcpyHostToDevice,
                         static_cast<cudaStream_t>(stream)) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -2283,7 +2873,7 @@ bool sym_mtp_eh_concat_dptrs(const float* e, const float* const* d_h_ptrs,
                              const float* w_enorm, const float* w_hnorm,
                              float* eh_in, int n_embd, int hc, int m, float eps,
                              void* stream) noexcept {
-    if (!e || !d_h_ptrs || !w_enorm || !w_hnorm || !eh_in || n_embd <= 0 || hc <= 0 || m < 1 || m > 8 || m * hc > 32) return false;
+    if (!e || !d_h_ptrs || !w_enorm || !w_hnorm || !eh_in || n_embd <= 0 || hc <= 0 || m < 1 || m > 16 || m * hc > 64) return false;
     sym_mtp_eh_concat_dptrs_kernel<<<unsigned(m * hc), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         e, d_h_ptrs, w_enorm, w_hnorm, eh_in, n_embd, hc, eps);
     return true;
@@ -2326,6 +2916,58 @@ bool sym_pp_draft_picks_buf(void** out_d, void** out_h, int* out_cap) noexcept {
     *out_d = rt.dr_picks_d;
     *out_h = rt.dr_picks_h;
     *out_cap = rt.dr_picks_cap;
+    return true;
+}
+
+bool sym_pp_draft_picks_buf_dev(int dev, void** out_d, void** out_h, int* out_cap) noexcept {
+    if ((dev != 0 && dev != 1) || !out_d || !out_h || !out_cap) return false;
+    auto& rt = sym_rt();
+    if (!rt.dr_picks_d_dev[dev] || !rt.dr_picks_h_dev[dev] || rt.dr_picks_cap_dev[dev] <= 0) {
+        constexpr int kCap = 16;
+        constexpr size_t kBytes = size_t(kCap) * 16u; // >= 16 * sizeof(Likeliest)
+        int prev_dev = 0;
+        const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        if (!has_prev) (void)cudaGetLastError();
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        struct DevRestore {
+            int prev;
+            bool active;
+            ~DevRestore() noexcept {
+                if (active) {
+                    (void)cudaSetDevice(prev);
+                    (void)cudaGetLastError();
+                }
+            }
+        } dev_restore{prev_dev, has_prev && prev_dev != dev};
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(nullptr, &cap_st) == cudaSuccess &&
+            cap_st != cudaStreamCaptureStatusNone) {
+            return false;
+        }
+        (void)cudaGetLastError();
+        void* d_buf = nullptr;
+        void* h_buf = nullptr;
+        if (cudaMalloc(&d_buf, kBytes) != cudaSuccess || !d_buf) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (cudaHostAlloc(&h_buf, kBytes, cudaHostAllocDefault) != cudaSuccess || !h_buf) {
+            (void)cudaGetLastError();
+            (void)cudaFree(d_buf);
+            return false;
+        }
+        rt.dr_picks_d_dev[dev] = d_buf;
+        rt.dr_picks_h_dev[dev] = h_buf;
+        rt.dr_picks_cap_dev[dev] = kCap;
+        rt.dev_staging_active.store(true, std::memory_order_release);
+        sym_ensure_cleanup_registered();
+    }
+    *out_d = rt.dr_picks_d_dev[dev];
+    *out_h = rt.dr_picks_h_dev[dev];
+    *out_cap = rt.dr_picks_cap_dev[dev];
     return true;
 }
 

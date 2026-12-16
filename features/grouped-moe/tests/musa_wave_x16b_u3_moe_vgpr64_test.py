@@ -422,6 +422,7 @@ def _audit_kernel_r2(
     else:
         prelude = (
             "#include <cstdint>\n#include <cstddef>\n#include <cstdio>\n"
+            "constexpr int R = 8;\n"
             "constexpr int kSubR = 2;\n"
             "constexpr int kMaxSlots = 64;\n"
             f"constexpr int kHalfStride = {k_half_stride};\n"
@@ -638,8 +639,8 @@ def audit_r3_split_sh_default_and_cct(src: str) -> List[Tuple[str, str]]:
         return [("R3_SPLIT_SH_COMPILE_ERROR", str(e)[:800])]
 
     matrix = [
-        ("unset", None, 1),
-        ("empty", "", 1),
+        ("unset", None, 0),
+        ("empty", "", 0),
         ("mode0", "0", 0),
         ("mode1", "1", 1),
         ("mode2", "2", 2),
@@ -755,22 +756,22 @@ def run_12_mutants(src: str) -> List[str]:
     assert m07 != src, "M07 failed to apply"
     expect("M07_GU_SHFL", audit_r2_gu_down_lean(m07), "R2_GU_SHFL_FOUND")
 
-    # M08: revert HERD_MUSA_U3_SPLIT_SH default from 1 back to 0
+    # M08: regress HERD_MUSA_U3_SPLIT_SH default from 0 back to 1 (Wave X37-C)
     r3_pos = src.find("HERD_MUSA_U3_SPLIT_SH")
     assert r3_pos >= 0, "HERD_MUSA_U3_SPLIT_SH missing"
     span = _extract_r3_statement_span(src, r3_pos)
     assert span is not None, "M08 split_sh statement span not found"
     sp_s, sp_e = span
     r3_stmt = src[sp_s:sp_e]
-    r3_mut0 = re.sub(r"\breturn\s+1\b", "return 0", r3_stmt, count=1)
-    if r3_mut0 == r3_stmt:
-        r3_mut0 = re.sub(r":\s*1\s*;", ": 0;", r3_stmt, count=1)
-    if r3_mut0 == r3_stmt:
-        r3_mut0 = re.sub(r":\s*1\s*\)", ": 0)", r3_stmt, count=1)
-    assert r3_mut0 != r3_stmt, f"M08 failed to mutate parser statement: {r3_stmt!r}"
-    m08 = src[:sp_s] + r3_mut0 + src[sp_e:]
+    r3_mut1 = re.sub(r"\breturn\s+0\b", "return 1", r3_stmt, count=1)
+    if r3_mut1 == r3_stmt:
+        r3_mut1 = re.sub(r":\s*0\s*;", ": 1;", r3_stmt, count=1)
+    if r3_mut1 == r3_stmt:
+        r3_mut1 = re.sub(r":\s*0\s*\)", ": 1)", r3_stmt, count=1)
+    assert r3_mut1 != r3_stmt, f"M08 failed to mutate parser statement: {r3_stmt!r}"
+    m08 = src[:sp_s] + r3_mut1 + src[sp_e:]
     assert m08 != src, "M08 source replace failed"
-    expect("M08_SPLIT_SH_DEFAULT_ZERO", audit_r3_split_sh_default_and_cct(m08), "R3_SPLIT_SH_DEFAULT_MISMATCH")
+    expect("M08_SPLIT_SH_DEFAULT_ONE", audit_r3_split_sh_default_and_cct(m08), "R3_SPLIT_SH_DEFAULT_MISMATCH")
 
     # M09: accept invalid "4" in HERD_MUSA_U3_SPLIT_SH
     r3_mut4 = re.sub(r"<=\s*'3'", "<= '9'", r3_stmt, count=1)
