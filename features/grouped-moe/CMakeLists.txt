@@ -5,13 +5,14 @@ herd_declare_feature(grouped-moe
     SUMMARY "Grouped experts, fused routing and batched products on HIP and CUDA"
     OBJECTS src/seams.cpp
     HIP_SOURCES src/grouped.hip src/decode.hip src/prefill.hip
+        src/imma_repack.hip src/imma_u4_experts.hip src/imma_gr_u4_asym.hip src/musa_sym_tp2.hip src/musa_sym_pp.hip src/musa_sym_tp3.hip
     CUDA_SOURCES src/grouped.cu src/decode.cu src/inkling_prefill.cu src/inkling_prefill_i8.cu
     PRIVATE_INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
         ${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda
         ${CMAKE_SOURCE_DIR}/features/batch-copy-draft/src
     LINK_PRIVATE strata_kernels $<$<BOOL:${STRATA_ENABLE_HIP}>:strata_hip_runtime>
     HOOK_UPSTREAM_TUS src/poly/../kernels/cuda/native_mmvq.cu src/poly/../kernels/cuda/i8_mma.cu
-        src/poly/engine.cpp src/poly/qwen35.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/kernels.cu)
+        src/poly/engine.cpp src/poly/qwen35.cpp src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/inkling2.cpp src/poly/kernels.cu)
 
 if(HERD_FEATURE_GROUPED_MOE_ENABLED)
     if((NOT STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA) OR
@@ -26,6 +27,7 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
         set_property(SOURCE "${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda/native_mmvq.cu"
                             "${HERD_UPSTREAM_ENGINE_DIR}/src/kernels/cuda/i8_mma.cu"
                             "${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels.cu"
+                            "${HERD_UPSTREAM_ENGINE_DIR}/src/poly/qwen4.cu"
             DIRECTORY "${HERD_UPSTREAM_ENGINE_DIR}" PROPERTY COMPILE_OPTIONS
             ${_host_pad})
         # The quality driver builds its own copy of this translation unit.
@@ -36,6 +38,7 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
     endfunction()
     if(STRATA_ENABLE_HIP)
         set_source_files_properties(src/grouped.hip src/decode.hip src/prefill.hip
+            src/imma_repack.hip src/imma_u4_experts.hip src/imma_gr_u4_asym.hip src/musa_sym_tp2.hip src/musa_sym_pp.hip src/musa_sym_tp3.hip
             tests/parity.hip tests/decode.hip tests/prefill.hip PROPERTIES LANGUAGE HIP)
         cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _herd_grouped_moe_hip_hook_file)
         target_compile_definitions(herd_feature_grouped-moe PRIVATE STRATA_USE_HIP)

@@ -521,9 +521,78 @@ inline bool imma_gr_u4_asym_fused2_enabled() noexcept {
     return enabled;
 }
 
-#if defined(__MUSA_BUILD__)
+struct ImmaGrAsymStage1Ptrs {
+    uint32_t* seg_u32 = nullptr;
+    float* seg_sc = nullptr;
+    float* seg_gsum = nullptr;
+    int32_t* seg_xsum = nullptr;
+    size_t need_bytes = 0u;
+};
 
-// Fused Hyper-Connection GR (2-launch on rows in {1,2}, 3-launch on rows in {3,4}, or 4-launch fallback) for rows in 1..8.
+// Wave R15-A: Single source of truth for Stage-1 scratch offsets shared between
+// dispatch_gr_fused_g (inplace_r=true, comb_b_stage=0) and fused AR+GR-Prep producers.
+inline bool imma_gr_asym_compute_stage1_ptrs(void* work_scratch, size_t work_bytes,
+                                             int hc_lr, int rows, int group_size,
+                                             bool fused_inj,
+                                             ImmaGrAsymStage1Ptrs* out) noexcept {
+    if (!out) return false;
+    *out = {};
+    if (!work_scratch || rows < 1 || rows > 16 || hc_lr < 128 || hc_lr > 256 || (hc_lr & 127) != 0)
+        return false;
+    if (group_size != 64 && group_size != 128) return false;
+    const int kSegGroups = 2048 / group_size;
+    const int n_act = fused_inj ? (hc_lr + 4) : hc_lr;
+    const int part_stride = (n_act + 15) & ~15;
+    const size_t part_b = imma_align16(size_t(rows) * 4u * size_t(part_stride) * sizeof(float));
+    const size_t seg_u32_b = imma_align16(4u * size_t(rows) * 512u * sizeof(uint32_t));
+    const size_t seg_sc_b = imma_align16(4u * size_t(rows) * sizeof(float));
+    const size_t seg_gsum_b = imma_align16(4u * size_t(rows) * size_t(kSegGroups) * sizeof(float));
+    const size_t seg_xsum_b = imma_align16(4u * size_t(rows) * sizeof(int32_t));
+    const size_t need_b = part_b + seg_u32_b + seg_sc_b + seg_gsum_b + seg_xsum_b;
+    if (need_b > work_bytes) return false;
+    auto* stage_ptr = static_cast<uint8_t*>(work_scratch) + part_b;
+    out->seg_u32 = reinterpret_cast<uint32_t*>(stage_ptr);
+    out->seg_sc = reinterpret_cast<float*>(stage_ptr + seg_u32_b);
+    out->seg_gsum = reinterpret_cast<float*>(stage_ptr + seg_u32_b + seg_sc_b);
+    out->seg_xsum = reinterpret_cast<int32_t*>(stage_ptr + seg_u32_b + seg_sc_b + seg_gsum_b);
+    out->need_bytes = need_b;
+    return true;
+}
+
+// Wave R15-A: Poka-yoke pre-flight validator mirroring imma_gr_u4_asym_fused_norm_down_and_up_gate_mean
+// so callers NEVER fire a BAR2 AllReduce+GR-Prep kernel unless the downstream skip_prep=true call is
+// guaranteed to accept the descriptors and scratch layout.
+inline bool imma_gr_asym_validate_skip_prep(
+    const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_up,
+    const float* r_io, const float* w_norm, const float* gr_xn, const float* out_mixed,
+    int hc_lr, int n_embd, int hc, int rows, bool fused_inj,
+    void* work_scratch, size_t work_bytes, const void* stream,
+    ImmaGrAsymStage1Ptrs* out) noexcept {
+    if (!w_down.base || !w_up.base || !r_io || !w_norm || !gr_xn || !out_mixed || !work_scratch || !stream)
+        return false;
+    if (hc != 4 || n_embd != 2048 || rows < 1 || rows > 16) return false;
+    if (w_down.n_in != 8192 || hc_lr < 128 || hc_lr > 256 || (hc_lr & 127) != 0) return false;
+    if (w_up.n_in != hc_lr || w_up.n_out != 8192 || w_up.u4_rows != 8192 || w_up.tail_rows != 0)
+        return false;
+    if (w_down.group_size != w_up.group_size) return false;
+    if (w_down.group_size != 64 && w_down.group_size != 128) return false;
+    if (w_down.u4_rows != hc_lr) return false;
+    if (w_down.u4_bias_off == 0u || w_up.u4_bias_off == 0u) return false;
+    if (fused_inj) {
+        if (w_down.tail_rows != 4 || w_down.n_out < hc_lr + 4 || w_down.tail_bias_off == 0u) return false;
+    } else {
+        if (w_down.n_out < hc_lr || w_down.tail_rows > 4) return false;
+    }
+    if (((reinterpret_cast<uintptr_t>(r_io) | reinterpret_cast<uintptr_t>(w_norm) |
+          reinterpret_cast<uintptr_t>(gr_xn)) & 15u) != 0u)
+        return false;
+    return imma_gr_asym_compute_stage1_ptrs(work_scratch, work_bytes, hc_lr, rows,
+                                            w_down.group_size, fused_inj, out);
+}
+
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+
+// Fused Hyper-Connection GR (2-launch on rows in {1,2}, 3-launch on rows in {3,4}, or 4-launch fallback) for rows in 1..8 (1..16 on HIP).
 bool imma_gr_u4_asym_fused_norm_down_and_up_gate_mean(
     const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_up,
     float* r_io, const float* block_out, const float* prev_inj,
@@ -532,7 +601,8 @@ bool imma_gr_u4_asym_fused_norm_down_and_up_gate_mean(
     int hc_lr, int n_embd, int hc, int rows, float eps,
     bool write_prev, bool fused_inj,
     const ImmaGrFusedMoeCombine* moe_combine,
-    void* work_scratch, size_t work_bytes, void* stream) noexcept;
+    void* work_scratch, size_t work_bytes, void* stream,
+    bool skip_prep = false) noexcept;
 
 // General asymmetric U4 + S8 tail GEMV/GEMM decode (rows >= 1, auto-chunked to work_bytes).
 bool imma_u4_asym_dense_decode(const ImmaGrAsymDesc& w, const float* x, float* y, int rows,
@@ -556,12 +626,13 @@ inline bool imma_gr_u4_asym_fused_norm_down_and_up_gate_mean(
     int hc_lr, int n_embd, int hc, int rows, float eps,
     bool write_prev, bool fused_inj,
     const ImmaGrFusedMoeCombine* moe_combine,
-    void* work_scratch, size_t work_bytes, void* stream) noexcept {
+    void* work_scratch, size_t work_bytes, void* stream,
+    bool skip_prep = false) noexcept {
     (void)w_down; (void)w_up; (void)r_io; (void)block_out; (void)prev_inj;
     (void)w_norm; (void)gr_xn; (void)gr_lo; (void)out_inj; (void)out_mixed;
     (void)hc_lr; (void)n_embd; (void)hc; (void)rows; (void)eps;
     (void)write_prev; (void)fused_inj; (void)moe_combine;
-    (void)work_scratch; (void)work_bytes; (void)stream;
+    (void)work_scratch; (void)work_bytes; (void)stream; (void)skip_prep;
     return false;
 }
 

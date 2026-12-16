@@ -34,7 +34,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)
 namespace herd::grouped_moe {
 bool musa_sym_pp_bgen_step(strata::poly::Engine& e, void* session,
                            const void* slots_vec, int slot_count,
@@ -95,7 +95,19 @@ std::unique_ptr<Engine> open_engine(const strata::poly::Options& o) {
     const bool disabled = nocopy && std::strcmp(nocopy, "1") == 0;
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
     const bool env_mtp = batch_mtp_env && std::strcmp(batch_mtp_env, "1") == 0;
-    if (!disabled && o.batch > 0 && o.window > 1 && o.draft && !o.batch_mtp && !env_mtp &&
+#if defined(STRATA_USE_HIP)
+    const char* rocm_tp2_env = std::getenv("HERD_ROCM_SYM_TP2");
+    const bool rocm_sym_tp2 = rocm_tp2_env && rocm_tp2_env[0] == '1' && rocm_tp2_env[1] == '\0';
+    const char* rocm_pp_env = std::getenv("HERD_ROCM_SYM_PP");
+    const bool rocm_sym_pp = rocm_pp_env && rocm_pp_env[0] == '1' && rocm_pp_env[1] == '\0';
+    const char* rocm_tp3_env = std::getenv("HERD_ROCM_SYM_TP3");
+    const bool rocm_sym_tp3 = rocm_tp3_env && rocm_tp3_env[0] == '1' && rocm_tp3_env[1] == '\0';
+#else
+    constexpr bool rocm_sym_tp2 = false;
+    constexpr bool rocm_sym_pp = false;
+    constexpr bool rocm_sym_tp3 = false;
+#endif
+    if (!disabled && !rocm_sym_tp2 && !rocm_sym_pp && !rocm_sym_tp3 && o.batch > 0 && o.window > 1 && o.draft && !o.batch_mtp && !env_mtp &&
         o.draft_model.empty() && o.layer_split.empty()) {
         const strata::poly::Shards file(o.model);
         const auto* arch = file.get("general.architecture");
@@ -522,11 +534,81 @@ bool musa_dual_batch_mtp_enabled(const Engine* e0) noexcept {
     if (e1->rec_n_ > 0 && !e1->step_snap_ && (!e1->snap_ || e1->snap_places_ <= 0)) return false;
     return true;
 }
+#elif defined(STRATA_USE_HIP)
+bool rocm_sym_tp2_batch_mtp_enabled(const Engine* e0) noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_ROCM_SYM_TP2");
+        const char* pp = std::getenv("HERD_ROCM_SYM_PP");
+        const char* tp3 = std::getenv("HERD_ROCM_SYM_TP3");
+        const bool tp2_on = v && v[0] == '1' && v[1] == '\0';
+        const bool pp_on = pp && pp[0] == '1' && pp[1] == '\0';
+        const bool tp3_on = tp3 && tp3[0] == '1' && tp3[1] == '\0';
+        return tp2_on && !pp_on && !tp3_on;
+    }();
+    if (!on || !e0 || !e0->opt_.batch_mtp || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
+    const Engine* e1 = e0->next_.get();
+    if (!e1 || e1->next_ || e1->device_ != 1 || !e0->draft_ || !e1->draft_ || !e0->hn_ || !e1->hn_) return false;
+    if (e0->block_guess_ || e1->block_guess_ || !e0->batch_heads() || !e1->batch_heads()) return false;
+    if (e0->opt_.window < 2 || e1->opt_.window < 2) return false;
+    if (e0->rec_n_ > 0 && !e0->step_snap_) return false;
+    if (e1->rec_n_ > 0 && !e1->step_snap_) return false;
+    return true;
+}
+
+bool rocm_sym_pp_batch_mtp_enabled(const Engine* e0) noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_ROCM_SYM_PP");
+        const char* tp2 = std::getenv("HERD_ROCM_SYM_TP2");
+        const char* tp3 = std::getenv("HERD_ROCM_SYM_TP3");
+        const bool pp_on = v && v[0] == '1' && v[1] == '\0';
+        const bool tp2_on = tp2 && tp2[0] == '1' && tp2[1] == '\0';
+        const bool tp3_on = tp3 && tp3[0] == '1' && tp3[1] == '\0';
+        return pp_on && !tp2_on && !tp3_on;
+    }();
+    if (!on || !e0 || !e0->opt_.batch_mtp || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
+    const Engine* e1 = e0->next_.get();
+    if (!e1 || e1->next_ || e1->device_ != 1 || e0->draft_ || !e1->draft_ || !e1->hn_) return false;
+    if (e0->block_guess_ || e1->block_guess_ || !e0->batch_heads() || !e1->batch_heads()) return false;
+    if (e0->opt_.window < 2 || e1->opt_.window < 2) return false;
+    if (e0->rec_n_ > 0 && !e0->step_snap_ && (!e0->snap_ || e0->snap_places_ <= 0)) return false;
+    if (e1->rec_n_ > 0 && !e1->step_snap_ && (!e1->snap_ || e1->snap_places_ <= 0)) return false;
+    return true;
+}
+
+bool rocm_sym_tp3_batch_mtp_enabled(const Engine* e0) noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_ROCM_SYM_TP3");
+        const char* tp2 = std::getenv("HERD_ROCM_SYM_TP2");
+        const char* pp = std::getenv("HERD_ROCM_SYM_PP");
+        const bool tp3_on = v && v[0] == '1' && v[1] == '\0';
+        const bool tp2_on = tp2 && tp2[0] == '1' && tp2[1] == '\0';
+        const bool pp_on = pp && pp[0] == '1' && pp[1] == '\0';
+        return tp3_on && !tp2_on && !pp_on;
+    }();
+    if (!on || !e0 || !e0->opt_.batch_mtp || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
+    const Engine* e1 = e0->next_.get();
+    if (!e1 || !e1->next_ || e1->device_ != 1) return false;
+    const Engine* e2 = e1->next_.get();
+    if (!e2 || e2->next_ || e2->device_ != 2) return false;
+    const Engine* trio[3] = {e0, e1, e2};
+    for (int r = 0; r < 3; ++r) {
+        const Engine* er = trio[r];
+        if (!er->draft_ || !er->hn_ || er->block_guess_ || !er->batch_heads() || er->opt_.window < 2) {
+            return false;
+        }
+        if (er->rec_n_ > 0 && !er->step_snap_) return false;
+    }
+    return true;
+}
 #endif
 
 bool steps_guesses(const Engine* e) {
 #if defined(__MUSA_BUILD__)
     if (musa_dual_batch_mtp_enabled(e)) return true;
+#elif defined(STRATA_USE_HIP)
+    if (rocm_sym_tp2_batch_mtp_enabled(e) || rocm_sym_pp_batch_mtp_enabled(e) || rocm_sym_tp3_batch_mtp_enabled(e)) {
+        return true;
+    }
 #endif
     return verifying == e || original_guesses(e);
 }
@@ -682,7 +764,7 @@ bool step(const void* closure) {
         // Prefill over decode fail-safe: suspend all decode steps during prefill.
         return true;
     }
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)
     if (configured.engine && configured.engine->split_ && configured.engine->next_ &&
         herd::grouped_moe::musa_sym_pp_bgen_step) {
         const int slot_count = configured.engine->sequences() - 1;

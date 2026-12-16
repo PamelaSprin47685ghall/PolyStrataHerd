@@ -14,8 +14,8 @@
 # seam sections with only their null anchors, and behaves exactly like the
 # official engine: zero patches, zero behavioural difference.
 cmake_minimum_required(VERSION 3.25)
-if(NOT HERD_CANONICAL_SAGE AND NOT HERD_CUDA_BUILD AND NOT HERD_MUSA_BUILD AND NOT HERD_CPU_REFERENCE)
-    message(FATAL_ERROR "Use cmake --preset wip-sage, cuda-sm86, cuda-sm75-qwen4, or musa-mp21")
+if(NOT HERD_CANONICAL_SAGE AND NOT HERD_ROCM_BUILD AND NOT HERD_CUDA_BUILD AND NOT HERD_MUSA_BUILD AND NOT HERD_CPU_REFERENCE)
+    message(FATAL_ERROR "Use cmake --preset wip-sage, rocm-gfx1030, cuda-sm86, cuda-sm75-qwen4, or musa-mp21")
 endif()
 if(HERD_CANONICAL_SAGE AND NOT CMAKE_BINARY_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/build/wip-sage")
     message(FATAL_ERROR "Use the wip-sage build directory")
@@ -24,7 +24,7 @@ project(polystrata-herd VERSION 0.1.0 LANGUAGES C CXX)
 
 # Standalone host reference graph: no engine, Dobby download, or GPU toolchain.
 if(HERD_CPU_REFERENCE)
-    if(HERD_CANONICAL_SAGE OR HERD_CUDA_BUILD OR HERD_MUSA_BUILD)
+    if(HERD_CANONICAL_SAGE OR HERD_ROCM_BUILD OR HERD_CUDA_BUILD OR HERD_MUSA_BUILD)
         message(FATAL_ERROR "HERD_CPU_REFERENCE cannot be combined with a product build")
     endif()
     include(CTest)

@@ -1146,3 +1146,44 @@ HERD_MODULES=turboquant-kv
 - `b2_2200` 的 2.02× 回归是否被 0-Ballot TopK 清除。
 - `ov_saw_selected_hot<true,true>` VGPR `107→120` 对稀疏路径的实际影响。
 - `wlen=3/4` 下 `prequant_gdn_conv_rN<3,4>` 的真机净收益（静态 ELF 已达标：`v=43/47, sm=2580 B, priv=0, atom=0`）。
+
+---
+
+## 7.13 ROCm / RX 6800（`gfx1030`）分支进度快照（2026-12-16）
+
+本工作树：`/home/kunweiz/PolyStrataHerd-rocm`（git worktree，分支 `rocm`，基线 `6a6be9e`），目标远端测试机 `172.24.26.71`（多张 RX 6800，`gfx1030`）。`third_party/upstream` 保持 `0` 行脏改动。
+
+### 7.13.1 已落盘构建与运行基础（Wave R0–R20）
+
+- **CMake 预设**：新增 `rocm-gfx1030` 配置预设与 `rocm-gfx1030-tests` 构建预设；`CMakeLists.txt` 接受 `HERD_ROCM_BUILD` 并校验与 `HERD_CPU_REFERENCE` 互斥；`CMakePresets.json` 指定 `CMAKE_HIP_ARCHITECTURES=gfx1030`、`STRATA_ENABLE_HIP=ON`、`HERD_SAW_ENABLE_HIP=ON`、`HERD_LEAPQUANT_HIP_REFERENCE=ON`。
+- **HIP 兼容头**：`features/grouped-moe/src/herd_rocm_compat.cuh`（跨 MUSA/HIP 的 `HERD_KEEP_REG_*`、`HERD_DEVICE_FENCE_SLC()`、`HERD_GLOBAL_PTR(T)` 宏）。
+- **ROCm HIP 端口与优化**（均已写入本工作树，相对 `6a6be9e` 的修改）：
+  - `features/grouped-moe/src/{imma_repack,imma_u4_experts,imma_gr_u4_asym,musa_sym_tp2,musa_sym_pp}.{hip,hpp}`、`features/grouped-moe/src/seams.cpp`、`grouped.{hip,hpp}`、`epilogue.cuh`；
+  - `features/leapquant-v3/src/{gdn_leap.hip,seams_qwen4.cpp,seams.cpp}` 与 `include/leapquant/gdn_leap_gpu.hpp`；
+  - `features/turboquant-kv/src/{qsa_fp16_musa.hip,qwen4_hip.cpp,qwen4_hip.hpp,seams.cpp}`；
+  - `features/batch-copy-draft/src/seams.cpp`：`STRATA_USE_HIP` 下新增三路互斥的 `batch_mtp` 判定 `rocm_sym_tp2_batch_mtp_enabled` / `rocm_sym_pp_batch_mtp_enabled` / `rocm_sym_tp3_batch_mtp_enabled`，并在 `open_engine()` 中保护 `HERD_ROCM_SYM_TP2`/`HERD_ROCM_SYM_PP`/`HERD_ROCM_SYM_TP3`。
+- **Wave R19/R20 历史实测（`.71` 双 RX 6800，`HIP_VISIBLE_DEVICES=0,2`）**：
+  - 2 流 `B2_R20_SYMPP2_AUTO`：`328.2 / 330.1 tok/s`（`beat=5.262 ms`，`acc=73.47%`）；
+  - 2 流 `B2_PP2_S22_W4_MTP2`（`--layer-split 22 --window 4 --draft-vocab 32768`，`B2_HYBRID_MAX_WLEN=4, B2_MTP_STEPS=2`）：`332.5 / 334.7 tok/s`（`beat=5.793 ms`，16/16 greedy token 与 `B2_TP2_FP16` 一致，累计较 287.6 tok/s 基线 `+16.4%`）；
+  - 8 流 `B8_R20_TP2_FP16`：`764.8 / 782.9 tok/s`（较 Wave R19 `799.2` 回退 `-16.3 tok/s`）；`B8_R20_TP2_I8G64`：`736.7 / 770.0 tok/s`；
+  - 2 流对照 `B2_R20_TP2_FP16`：`299.8 / 311.1 tok/s`（`beat=11.014 ms`）。
+- **本地 QA 测试（已落盘）**：`rocm_wave_r19_pp2_rocm_mvp_test.py`、`rocm_wave_r20_pp2_b2_mtp_bridge_test.py`、`rocm_wave_r20_wo_r16_and_i8_amax_test.py`、`rocm_wave_r20_mixed_r16_singleload_test.py` 等共 55 个 `rocm_wave_r*.py`。
+
+### 7.13.2 Wave R21 落盘进度（2026-12-16 15:30）
+
+|切片|落盘状态|文件|
+|---|---|---|
+|**R21-A** ROCm `FastDFlash2` 接口|**部分落盘**：头文件已落盘（双平台公开 ABI + 非 MUSA/HIP inline stub）；`.hip` 实现尚未落盘|`features/grouped-moe/src/musa_fast_dflash2.hpp`；测试 `rocm_wave_r21a_fast_df2_gguf_test.py`|
+|**R21-B** TP3 几何内核解锁|**已落盘 5 文件**：QSA `fp16_gqa_valid` 泛化到 `(6,1)/(4,2)` 等非 8 GQA；`q4_prep_fp16_heads_ok` 开放四组头数；Router `parity_rank >= 16` 支持 `(out_id % world) == rem`（`world=3, rem=0/1/2`），`<16` 保持原行为；PerHead128 `n_in ∈ [1024,2048]`（256 对齐）与 `4096`；`seams_qwen4.cpp` HIP 路径扩展|`features/turboquant-kv/src/{qsa_fp16_musa.hip,qwen4_hip.cpp}`、`features/grouped-moe/src/{imma_repack.hip,imma_u4_experts.hip}`、`features/leapquant-v3/src/seams_qwen4.cpp`；测试 `rocm_wave_r21b_tp3_geometry_kernels_test.py`|
+|**R21-C** 3×RX 6800 `Sym-TP3` 运行时|**已落盘**：Coherent-Host Direct All-to-All（`hipHostMalloc(Portable|Mapped|Coherent)` + `hipHostGetDevicePointer`，0 跨卡 `hipMemcpyPeer`）、2 线程持久化 PeerWorker、严格 `(v0+v1)+v2` 0-ULP 归约核、2-Bank Split-Phase Ping-Pong 非阻塞 Push/WaitReduce 核、3 路 LM-Head 归约与 Mod-3 专家过滤；环境变量 `HERD_ROCM_SYM_TP3`（默认 OFF，fail-closed）、`HERD_ROCM_SYM_TP3_AR_FMT`（`fp16` 默认 / `i8g256`）、`HERD_ROCM_SYM_TP3_PINGPONG`（默认 ON）|`features/grouped-moe/src/musa_sym_tp3.hpp`（443 行）、`musa_sym_tp3.hip`（2951 行）；测试 `rocm_wave_r21c_sym_tp3_runtime_test.py`；`features/grouped-moe/CMakeLists.txt` 已加入 `src/musa_sym_tp3.hip`|
+
+- R21-C 说明（据本轮交接记录）：`hipcc -O3 -std=c++20 --offload-arch=gfx1030 -Wall -Wextra -Werror` 编译通过；27 个 `gfx1030` 设备核 `VGPR <= 63`、`vgpr_spill == 0`、`priv == 0`、`flat == 0`；MUSA 预处理视图 0 字节。
+- `features/grouped-moe/src/seams.cpp` 目前**尚未**引用 `musa_sym_tp3` / `HERD_ROCM_SYM_TP3` / `HERD_ROCM_DFLASH2_GGUF`（Wave R22 总装未开始）。
+- R21-A `musa_fast_dflash2.hip` 与 R21 三套测试的最终运行状态尚未由本快照核实，接手时需先核查测试结果与遗漏项。
+
+### 7.13.3 下次接手优先项
+
+1. 补完 **R21-A** 的 `features/grouped-moe/src/musa_fast_dflash2.hip`（ROCm 移植 + 原生 GGUF v3 加载 + 双槽共享权重 + 异步 `draft_launch/draft_finish`），并加入 `features/grouped-moe/CMakeLists.txt` 的 `HIP_SOURCES`。
+2. 运行并收口 Wave R21 三套测试（`rocm_wave_r21a_fast_df2_gguf_test.py`、`rocm_wave_r21b_tp3_geometry_kernels_test.py`、`rocm_wave_r21c_sym_tp3_runtime_test.py`）。
+3. 推进 **Wave R22 总装**：在 `seams.cpp` 接入 `HERD_ROCM_SYM_TP3`（3 卡非均匀几何、词表三切片 `82816/82816/82688`、`eid % 3` 专家过滤、Rank 2 跳过 Shared、2-Bank Ping-Pong 与 DFlash-2 GGUF 双槽），并在 `.71` 3×RX 6800 上做实机编译与验收。
+4. 复核 Wave R20 8 流 `B8_R20_TP2_FP16` 相对 R19 的 `-16.3 tok/s` 回退来源（`wo R=16` 单发 / `MoE GU` 1-pass / 环境热态）。

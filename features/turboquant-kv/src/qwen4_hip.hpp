@@ -17,6 +17,7 @@ struct Config {
     Mode mode = Mode::kUnset;
     bool bfla = false;
     bool hachi = false;
+    bool fp16_kv = false;
 };
 
 int register_seams(Config cfg);

@@ -28,6 +28,31 @@
       }
     },
     {
+      "name": "rocm-gfx1030",
+      "displayName": "PolyStrataHerd ROCm / RX 6800 (gfx1030)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/rocm-gfx1030",
+      "cacheVariables": {
+        "HERD_ROCM_BUILD": "ON",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "/usr/bin/gcc",
+        "CMAKE_CXX_COMPILER": "/usr/bin/g++",
+        "CMAKE_HIP_COMPILER": "/opt/rocm/lib/llvm/bin/clang++",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1030",
+        "CMAKE_PREFIX_PATH": "/opt/rocm",
+        "HERD_FEATURES": "turboquant-kv,yarn-rope,stable-checkpoint,resident-trim,kv-p1-trace,leapquant-v3,batch-copy-draft,grouped-moe,inkling-expert-handoff",
+        "HERD_ATTACH_SEAMS": "ON",
+        "HERD_BUILD_UPSTREAM": "ON",
+        "HERD_BUILD_TESTS": "ON",
+        "BUILD_TESTING": "ON",
+        "STRATA_ENABLE_HIP": "ON",
+        "STRATA_BUILD_POLY": "ON",
+        "STRATA_BUILD_TESTS": "OFF",
+        "HERD_SAW_ENABLE_HIP": "ON",
+        "HERD_LEAPQUANT_HIP_REFERENCE": "ON"
+      }
+    },
+    {
       "name": "cuda-sm86",
       "displayName": "PolyStrataHerd CUDA / sm_86",
       "generator": "Ninja",
@@ -106,6 +131,8 @@
       "configurePreset": "wip-sage",
       "targets": ["all"]
     },
+    { "name": "rocm-gfx1030", "configurePreset": "rocm-gfx1030", "targets": ["strata-poly"] },
+    { "name": "rocm-gfx1030-tests", "configurePreset": "rocm-gfx1030", "targets": ["all"] },
     { "name": "cuda-sm86", "configurePreset": "cuda-sm86", "targets": ["strata-poly"] },
     { "name": "cuda-sm86-tests", "configurePreset": "cuda-sm86", "targets": ["all"] },
     { "name": "cuda-sm75-qwen4", "configurePreset": "cuda-sm75-qwen4", "targets": ["strata"] },

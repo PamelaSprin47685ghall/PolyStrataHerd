@@ -1,11 +1,14 @@
 #include "musa_sym_pp.hpp"
 
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 
 #include "imma_u4_experts.hpp"
-
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+#include <hip/hip_runtime.h>
+#include "herd_rocm_compat.cuh"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -19,10 +22,12 @@ namespace herd::grouped_moe {
 namespace {
 
 // ============================================================================
-// 1. Symmetric Dual-MTT-S80 Runtime State (2-Engine Direct DMA + BAR2 Small)
+// 1. Symmetric Dual-GPU PP Runtime State (MUSA BAR2/DMA; HIP canPeer=0 Coherent-Host)
 // ============================================================================
 
 constexpr int kSymPpSlots = 2;          // Double-buffered Tik/Tok PP activation mailboxes
+constexpr int kSymPpFlagStride = 16;    // 64B cacheline stride per slot (16 x uint32_t) for HIP coherent flags
+constexpr unsigned long long kSymPpHipSpinLimitTicks = 500000000ULL; // ~5s fail-safe @ 100 MHz wall_clock64()
 constexpr int kSymPpMaxRows = 32;       // Max decode rows per beat (32 * 4 * 2048 * 4B = 1 MiB)
 constexpr int kSymEpMaxRows = 1344;     // Max prefill rows per symmetric EP=2 chunk
 constexpr int kSymEpMaxUsedHalf = 16;   // Max local experts/token (half of n_used)
@@ -42,19 +47,28 @@ struct SymPpRuntime {
     bool dma_armed[2][kSymPpSlots] = {{false, false}, {false, false}};
     bool h2d_armed[2][kSymPpHostAtSlots]{};
 
-    // 2-Slot Double-Buffered PP Activation Mailboxes on GPU1 (written by GPU0 dma_st[0])
+    // 2-Slot Double-Buffered PP Activation Mailboxes (MUSA GPU1 VRAM; HIP Coherent-Host device ptr)
     uint8_t* pp_inbox1[kSymPpSlots] = {nullptr, nullptr};
     size_t pp_inbox_bytes = 0;
     uint32_t* pp_seq_tx0 = nullptr; // [kSymPpSlots] on GPU0 (monotonic self-incrementing)
-    uint32_t* pp_flag1 = nullptr;   // [kSymPpSlots] on GPU1 (4B DMA target)
+    uint32_t* pp_flag1 = nullptr;   // [kSymPpSlots * stride] flag buffer
     uint32_t* pp_seq_rx1 = nullptr; // [kSymPpSlots] on GPU1 (monotonic expected seq)
 
-    // Wave CDM-11: 2-Slot Double-Buffered Reverse Draft hn_ Mailboxes on GPU0 (written by GPU1 dma_st[1])
+    // Wave CDM-11: 2-Slot Double-Buffered Reverse Draft hn_ Mailboxes
     uint8_t* pp_hn_inbox0[kSymPpSlots] = {nullptr, nullptr};
     size_t pp_hn_inbox_bytes = 0;
     uint32_t* pp_hn_seq_tx1 = nullptr; // [kSymPpSlots] on GPU1 (monotonic self-incrementing)
-    uint32_t* pp_hn_flag0 = nullptr;   // [kSymPpSlots] on GPU0 (4B DMA target)
+    uint32_t* pp_hn_flag0 = nullptr;   // [kSymPpSlots * stride] flag buffer
     uint32_t* pp_hn_seq_rx0 = nullptr; // [kSymPpSlots] on GPU0 (monotonic expected seq)
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // Original coherent-host pointers for strict hipHostFree teardown on canPeer=0 RX 6800.
+    void* pp_inbox1_h[kSymPpSlots] = {nullptr, nullptr};
+    void* pp_flag1_h = nullptr;
+    void* pp_hn_inbox0_h[kSymPpSlots] = {nullptr, nullptr};
+    void* pp_hn_flag0_h = nullptr;
+    void* pp_direct_stage_h = nullptr;
+    size_t pp_direct_stage_bytes = 0;
+#endif
 
     // Double-buffered pinned host staging for zero-stall async H2D (8 slots for h_at)
     float* h_r0[kSymPpSlots] = {nullptr, nullptr};
@@ -62,6 +76,7 @@ struct SymPpRuntime {
     long long* h_at[2][kSymPpHostAtSlots]{};
     size_t h_at_items[2] = {0, 0};
 
+#if defined(__MUSA_BUILD__)
     // Bidirectional Symmetric EP=2 resources (allocated only when HERD_MUSA_SYM_EP2=1)
     cudaStream_t ep_peer_st[2] = {nullptr, nullptr}; // peer compute stream on dev 0 & dev 1
     cudaEvent_t ep_ev_send[2][kSymEpSlots] = {{nullptr, nullptr}, {nullptr, nullptr}};
@@ -106,6 +121,7 @@ struct SymPpRuntime {
     uint32_t* lm_seq_rx1 = nullptr;        // GPU1: [1] expected seq counter
     uint32_t* lm_seq_tx1 = nullptr;        // GPU1: [1] outgoing seq counter to GPU0
     U3SplitPartial* lm_partial1 = nullptr; // GPU1: [8] peer partial argmax inbox from GPU0
+#endif
     void* dr_picks_d = nullptr;            // GPU1: [8] dedicated Likeliest device picks for batched draft
     void* dr_picks_h = nullptr;            // Pinned host: [8] dedicated Likeliest picks for batched draft
     int dr_picks_cap = 0;
@@ -141,6 +157,7 @@ SymPpRuntime& sym_rt() noexcept {
     return rt;
 }
 
+#if defined(__MUSA_BUILD__)
 struct SymEp2Registry {
     static constexpr int kMax = 4;
     std::atomic<bool> lock{false};
@@ -249,6 +266,73 @@ SymShadowGraphMap& sym_shadow_graphs() noexcept {
 //    and Bidirectional BAR2 Per64-INT8 Small-Message Posted Write
 // ============================================================================
 
+#endif // defined(__MUSA_BUILD__)
+
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_DEVICE_COMPILE__)
+typedef float sym_pp_f32x4 __attribute__((ext_vector_type(4)));
+typedef sym_pp_f32x4 __attribute__((address_space(1))) sym_pp_f32x4_global;
+#endif
+
+__device__ __forceinline__ uint32_t sym_pp_load_flag_rlx(volatile uint32_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __hip_atomic_load(const_cast<uint32_t*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint32_t sym_pp_load_flag_acq(volatile uint32_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __hip_atomic_load(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ void sym_pp_store_flag_rel(volatile uint32_t* p, uint32_t v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __hip_atomic_store(const_cast<uint32_t*>(p), v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    *p = v;
+#endif
+}
+
+__device__ __forceinline__ float4 sym_pp_ld_vol_f4(const float4* raw_ptr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float4 __attribute__((address_space(1)))* ptr =
+        (const float4 __attribute__((address_space(1)))*)(raw_ptr);
+    const sym_pp_f32x4 v = *reinterpret_cast<const volatile sym_pp_f32x4_global*>(ptr);
+    return make_float4(v[0], v[1], v[2], v[3]);
+#else
+    return *raw_ptr;
+#endif
+}
+
+// Wave R20-PP2: Single-CTA 256T Coherent-Host push kernel for canPeer=0 RX 6800 (gfx1030).
+// Writes 128-bit float4 payload to PCIe coherent-host inbox, synchronizes CTA, issues system-scope
+// fence, and releases 64B-strided monotonic flag (__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM).
+__global__ void __launch_bounds__(256)
+sym_pp_push_r_coherent_kernel(const float4* __restrict__ src,
+                              float4* __restrict__ dst,
+                              volatile uint32_t* __restrict__ peer_flag,
+                              uint32_t* __restrict__ local_seq_tx,
+                              int slot,
+                              size_t n_f4) {
+    for (size_t i = size_t(threadIdx.x); i < n_f4; i += 256u) {
+        dst[i] = src[i];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const uint32_t seq = local_seq_tx[slot] + 1u;
+        local_seq_tx[slot] = seq;
+        sym_pp_store_flag_rel(peer_flag + slot * kSymPpFlagStride, seq);
+    }
+}
+#endif // STRATA_USE_HIP || __HIP_PLATFORM_AMD__
+
+#if defined(__MUSA_BUILD__)
 // Increment GPU-resident monotonic sequence counter (100% MUSA Graph replay safe).
 __global__ void __launch_bounds__(32)
 sym_bump_seq_kernel(uint32_t* __restrict__ seq_arr, int slot) {
@@ -257,17 +341,31 @@ sym_bump_seq_kernel(uint32_t* __restrict__ seq_arr, int slot) {
         __threadfence_system();
     }
 }
+#endif
 
-// 1-thread Late-WaitFlag with hardware-calibrated clock64() 8-cycle (~0.64 us) backoff.
-// On MTT S80 (mp_21), clock64() runs at 12.5 MHz (12.5 cycles/us), so 8 cycles = 0.64 us
-// backoff prevents memory bus saturation when data is still in flight while passing in <1 us
-// when Compute-First Tik-Tok has already landed the data.
+// 1-thread Late-WaitFlag: MUSA uses clock64() 8-cycle backoff; HIP uses system-scope atomic load +
+// s_sleep(1) + wall_clock64() bounded timeout at 64B cacheline flag stride (0 clock64() in HIP).
 __global__ void __launch_bounds__(32)
 sym_wait_flag_backoff_kernel(volatile uint32_t* __restrict__ my_flag,
                              uint32_t* __restrict__ local_seq_rx,
                              int slot) {
     if (threadIdx.x == 0) {
         const uint32_t want = local_seq_rx[slot] + 1u;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_DEVICE_COMPILE__)
+        volatile uint32_t* fptr = my_flag + slot * kSymPpFlagStride;
+        const unsigned long long t0 = wall_clock64();
+        uint32_t spin = 0u;
+        while (sym_pp_load_flag_rlx(fptr) < want) {
+            __builtin_amdgcn_s_sleep(1);
+            if ((++spin & 15u) == 0u) {
+                if (wall_clock64() - t0 > kSymPpHipSpinLimitTicks) break;
+            }
+        }
+        (void)sym_pp_load_flag_acq(fptr);
+        __threadfence_system();
+#endif
+#else
         uint32_t polls = 0u;
         while (my_flag[slot] < want) {
             const long long t0 = clock64();
@@ -275,13 +373,14 @@ sym_wait_flag_backoff_kernel(volatile uint32_t* __restrict__ my_flag,
             if (++polls > 20000000u) break; // ~12 s fail-safe prevents permanent hang
         }
         __threadfence_system();
+#endif
         local_seq_rx[slot] = want;
     }
 }
 
-// Wave M5-A1: Single-CTA 256T fused Late-WaitFlag + 64 KiB float4 copy (pp_inbox1[slot] -> r1).
-// Eliminates separate 32T wait kernel + D2D cudaMemcpyAsync command + cross-kernel 12 us CsFence on GPU1!
-// Strictly 0 atomicAdd, 0 B SMEM, 0 B LMEM, clock64() fail-safe timeout, all-CTA __syncthreads() before copy.
+// Wave M5-A1 + R20-PP2: Single-CTA 256T fused Late-WaitFlag + float4 copy (pp_inbox -> local dst).
+// HIP uses 64B-strided system-scope acquire + s_sleep(1) + wall_clock64() + address_space(1) volatile
+// 128-bit coherent loads (global_load_dwordx4 glc, 0 flat, 0 LDS, <= 32 VGPR).
 __global__ void __launch_bounds__(256)
 sym_wait_flag_and_copy_r_kernel(volatile uint32_t* __restrict__ my_flag,
                                 uint32_t* __restrict__ local_seq_rx,
@@ -291,6 +390,21 @@ sym_wait_flag_and_copy_r_kernel(volatile uint32_t* __restrict__ my_flag,
                                 size_t n_f4) {
     if (threadIdx.x == 0) {
         const uint32_t want = local_seq_rx[slot] + 1u;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_DEVICE_COMPILE__)
+        volatile uint32_t* fptr = my_flag + slot * kSymPpFlagStride;
+        const unsigned long long t0 = wall_clock64();
+        uint32_t spin = 0u;
+        while (sym_pp_load_flag_rlx(fptr) < want) {
+            __builtin_amdgcn_s_sleep(1);
+            if ((++spin & 15u) == 0u) {
+                if (wall_clock64() - t0 > kSymPpHipSpinLimitTicks) break;
+            }
+        }
+        (void)sym_pp_load_flag_acq(fptr);
+        __threadfence_system();
+#endif
+#else
         uint32_t polls = 0u;
         while (my_flag[slot] < want) {
             const long long t0 = clock64();
@@ -298,14 +412,20 @@ sym_wait_flag_and_copy_r_kernel(volatile uint32_t* __restrict__ my_flag,
             if (++polls > 20000000u) break; // ~12 s fail-safe prevents permanent hang
         }
         __threadfence_system();
+#endif
         local_seq_rx[slot] = want;
     }
     __syncthreads();
     for (size_t i = size_t(threadIdx.x); i < n_f4; i += 256u) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        dst[i] = sym_pp_ld_vol_f4(src + i);
+#else
         dst[i] = src[i];
+#endif
     }
 }
 
+#if defined(__MUSA_BUILD__)
 // Wave M3 (O-22c): 1-CTA 256T fused FP32[2048] Compact-U8 quantizer + coalesced 16B BAR2 Posted Write -> GPU0!
 // Strictly 0 atomicAdd (.global_atomic_count == 0 for both MULTI_ROW=false & true!), 2,080 B SMEM <= 3 KiB, 0 B LMEM!
 // Eliminates separate imma_quant_compact_u8 + sym_bar2_push_compact_x_kernel launch + cross-kernel CsFence on GPU1.
@@ -828,6 +948,29 @@ void sym_graph_on_destroy_exec(void* exec_primary) noexcept {
         cudaSetDevice(prev_dev);
     }
 }
+#endif // defined(__MUSA_BUILD__)
+
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+static bool sym_pp_alloc_coherent_host(void** host_out, void** dev_out, size_t bytes) noexcept {
+    const unsigned kFlags =
+        hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent;
+    void* h_ptr = nullptr;
+    if (hipHostMalloc(&h_ptr, bytes, kFlags) != hipSuccess || !h_ptr) {
+        (void)hipGetLastError();
+        return false;
+    }
+    std::memset(h_ptr, 0, bytes);
+    void* d_ptr = nullptr;
+    if (hipHostGetDevicePointer(&d_ptr, h_ptr, 0) != hipSuccess || !d_ptr) {
+        (void)hipGetLastError();
+        (void)hipHostFree(h_ptr);
+        return false;
+    }
+    *host_out = h_ptr;
+    *dev_out = d_ptr;
+    return true;
+}
+#endif
 
 void sym_cleanup_all() noexcept {
     auto& rt = sym_rt();
@@ -842,6 +985,7 @@ void sym_cleanup_all() noexcept {
         (void)cudaDeviceSynchronize();
     }
 
+#if defined(__MUSA_BUILD__)
     auto& ereg = sym_ep2_reg();
     const int ne = ereg.count.exchange(0, std::memory_order_acq_rel);
     for (int i = 0; i < ne; ++i) {
@@ -851,17 +995,42 @@ void sym_cleanup_all() noexcept {
             ereg.entries[i].d_slots[d] = nullptr;
         }
     }
+#endif
+
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    for (int s = 0; s < kSymPpSlots; ++s) {
+        if (rt.pp_inbox1_h[s]) { (void)hipHostFree(rt.pp_inbox1_h[s]); rt.pp_inbox1_h[s] = nullptr; }
+        rt.pp_inbox1[s] = nullptr;
+        if (rt.pp_hn_inbox0_h[s]) { (void)hipHostFree(rt.pp_hn_inbox0_h[s]); rt.pp_hn_inbox0_h[s] = nullptr; }
+        rt.pp_hn_inbox0[s] = nullptr;
+    }
+    if (rt.pp_flag1_h) { (void)hipHostFree(rt.pp_flag1_h); rt.pp_flag1_h = nullptr; }
+    rt.pp_flag1 = nullptr;
+    if (rt.pp_hn_flag0_h) { (void)hipHostFree(rt.pp_hn_flag0_h); rt.pp_hn_flag0_h = nullptr; }
+    rt.pp_hn_flag0 = nullptr;
+    if (rt.pp_direct_stage_h) { (void)hipHostFree(rt.pp_direct_stage_h); rt.pp_direct_stage_h = nullptr; }
+    rt.pp_direct_stage_bytes = 0;
+    rt.pp_inbox_bytes = 0;
+    rt.pp_hn_inbox_bytes = 0;
+#endif
 
     for (int d = 0; d < 2; ++d) {
         cudaSetDevice(d);
         for (int s = 0; s < kSymPpSlots; ++s) {
             if (d == 0 && rt.h_r0[s]) { cudaFreeHost(rt.h_r0[s]); rt.h_r0[s] = nullptr; }
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            if (rt.ev_ready[d][s]) (void)cudaEventDestroy(rt.ev_ready[d][s]);
+            if (rt.ev_dma_done[d][s]) (void)cudaEventDestroy(rt.ev_dma_done[d][s]);
+#endif
             rt.ev_ready[d][s] = nullptr;
             rt.ev_dma_done[d][s] = nullptr;
             rt.dma_armed[d][s] = false;
         }
         for (int s = 0; s < kSymPpHostAtSlots; ++s) {
             if (rt.h_at[d][s]) { cudaFreeHost(rt.h_at[d][s]); rt.h_at[d][s] = nullptr; }
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            if (rt.ev_h2d_done[d][s]) (void)cudaEventDestroy(rt.ev_h2d_done[d][s]);
+#endif
             rt.ev_h2d_done[d][s] = nullptr;
             rt.h2d_armed[d][s] = false;
         }
@@ -871,12 +1040,13 @@ void sym_cleanup_all() noexcept {
         }
         if (d == 0) {
             if (rt.pp_seq_tx0) { cudaFree(rt.pp_seq_tx0); rt.pp_seq_tx0 = nullptr; }
+            if (rt.pp_hn_seq_rx0) { cudaFree(rt.pp_hn_seq_rx0); rt.pp_hn_seq_rx0 = nullptr; }
+#if defined(__MUSA_BUILD__)
             for (int s = 0; s < kSymPpSlots; ++s) {
                 if (rt.pp_hn_inbox0[s]) { cudaFree(rt.pp_hn_inbox0[s]); rt.pp_hn_inbox0[s] = nullptr; }
             }
             rt.pp_hn_inbox_bytes = 0;
             if (rt.pp_hn_flag0) { cudaFree(rt.pp_hn_flag0); rt.pp_hn_flag0 = nullptr; }
-            if (rt.pp_hn_seq_rx0) { cudaFree(rt.pp_hn_seq_rx0); rt.pp_hn_seq_rx0 = nullptr; }
             if (rt.lm_w0_buf) { cudaFree(rt.lm_w0_buf); rt.lm_w0_buf = nullptr; }
             if (rt.lm_cx_u32_0) { cudaFree(rt.lm_cx_u32_0); rt.lm_cx_u32_0 = nullptr; }
             if (rt.lm_cx_scales_0) { cudaFree(rt.lm_cx_scales_0); rt.lm_cx_scales_0 = nullptr; }
@@ -887,28 +1057,37 @@ void sym_cleanup_all() noexcept {
             if (rt.lm_scratch0) { cudaFree(rt.lm_scratch0); rt.lm_scratch0 = nullptr; }
             rt.lm_scratch0_bytes = 0;
             rt.lm_w0_meta = {};
+#endif
         } else {
+            if (rt.pp_seq_rx1) { cudaFree(rt.pp_seq_rx1); rt.pp_seq_rx1 = nullptr; }
+            if (rt.pp_hn_seq_tx1) { cudaFree(rt.pp_hn_seq_tx1); rt.pp_hn_seq_tx1 = nullptr; }
+#if defined(__MUSA_BUILD__)
             for (int s = 0; s < kSymPpSlots; ++s) {
                 if (rt.pp_inbox1[s]) { cudaFree(rt.pp_inbox1[s]); rt.pp_inbox1[s] = nullptr; }
             }
             if (rt.pp_flag1) { cudaFree(rt.pp_flag1); rt.pp_flag1 = nullptr; }
-            if (rt.pp_seq_rx1) { cudaFree(rt.pp_seq_rx1); rt.pp_seq_rx1 = nullptr; }
-            if (rt.pp_hn_seq_tx1) { cudaFree(rt.pp_hn_seq_tx1); rt.pp_hn_seq_tx1 = nullptr; }
             if (rt.lm_flag1) { cudaFree(rt.lm_flag1); rt.lm_flag1 = nullptr; }
             if (rt.lm_seq_rx1) { cudaFree(rt.lm_seq_rx1); rt.lm_seq_rx1 = nullptr; }
             if (rt.lm_seq_tx1) { cudaFree(rt.lm_seq_tx1); rt.lm_seq_tx1 = nullptr; }
             if (rt.lm_partial1) { cudaFree(rt.lm_partial1); rt.lm_partial1 = nullptr; }
+#endif
             if (rt.dr_picks_d) { cudaFree(rt.dr_picks_d); rt.dr_picks_d = nullptr; }
             if (rt.dr_picks_h) { cudaFreeHost(rt.dr_picks_h); rt.dr_picks_h = nullptr; }
             rt.dr_picks_cap = 0;
             for (int s = 0; s < 2; ++s) {
                 if (rt.d_drbt_hptrs[s]) { cudaFree(rt.d_drbt_hptrs[s]); rt.d_drbt_hptrs[s] = nullptr; }
                 if (rt.h_drbt_hptrs[s]) { cudaFreeHost(rt.h_drbt_hptrs[s]); rt.h_drbt_hptrs[s] = nullptr; }
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                if (rt.ev_drbt_hptrs[s]) (void)cudaEventDestroy(rt.ev_drbt_hptrs[s]);
+#endif
                 rt.ev_drbt_hptrs[s] = nullptr;
                 rt.ev_drbt_hptrs_armed[s] = false;
                 rt.drbt_hptrs_unusable[s] = false;
                 if (rt.d_drw2b_hptrs[s]) { cudaFree(rt.d_drw2b_hptrs[s]); rt.d_drw2b_hptrs[s] = nullptr; }
                 if (rt.h_drw2b_hptrs[s]) { cudaFreeHost(rt.h_drw2b_hptrs[s]); rt.h_drw2b_hptrs[s] = nullptr; }
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                if (rt.ev_drw2b_hptrs[s]) (void)cudaEventDestroy(rt.ev_drw2b_hptrs[s]);
+#endif
                 rt.ev_drw2b_hptrs[s] = nullptr;
                 rt.ev_drw2b_hptrs_armed[s] = false;
                 rt.drw2b_hptrs_unusable[s] = false;
@@ -925,6 +1104,7 @@ void sym_cleanup_all() noexcept {
             rt.dev_tok_dev = -1;
             rt.dev_tok_failed = false;
         }
+#if defined(__MUSA_BUILD__)
         rt.lm_ready = false;
         rt.lm_w1_key = nullptr;
         rt.lm_half_blocks = 0;
@@ -948,12 +1128,21 @@ void sym_cleanup_all() noexcept {
         if (rt.ep_sc_b[d]) { cudaFree(rt.ep_sc_b[d]); rt.ep_sc_b[d] = nullptr; }
         if (rt.ep_tab[d]) { cudaFree(rt.ep_tab[d]); rt.ep_tab[d] = nullptr; }
         rt.ep_peer_st[d] = nullptr;
+#endif
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        if (rt.dma_st[d]) (void)cudaStreamDestroy(rt.dma_st[d]);
+#endif
         rt.dma_st[d] = nullptr;
         (void)cudaGetLastError();
     }
+    rt.h_r0_floats = 0;
+    rt.h_at_items[0] = 0;
+    rt.h_at_items[1] = 0;
+    rt.init_attempted.store(false, std::memory_order_release);
     if (dbg) std::fprintf(stderr, "[herd-sym-pp] EXIT sym_cleanup_all\n");
 }
 
+#if defined(__MUSA_BUILD__)
 bool allocate_ep2_resources(SymPpRuntime& rt) noexcept {
     if (rt.ep2_ready.load(std::memory_order_acquire)) return true;
     int prev_dev = 0;
@@ -1028,6 +1217,7 @@ static ImmaU4ExpertLayer make_sym_layer_info(const SymEp2Context& ctx, const voi
     info.layer_mask = ctx.layer_mask;
     return info;
 }
+#endif // defined(__MUSA_BUILD__)
 
 } // namespace
 
@@ -1035,6 +1225,29 @@ static ImmaU4ExpertLayer make_sym_layer_info(const SymEp2Context& ctx, const voi
 // 4. Public Host API Implementations
 // ============================================================================
 
+void sym_pp_cleanup_all() noexcept {
+    sym_cleanup_all();
+}
+
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+bool sym_pp_parse_rocm_env_value(const char* v) noexcept {
+    if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    std::fprintf(stderr,
+                 "[herd-sym-pp] FATAL: invalid HERD_ROCM_SYM_PP='%s' (expected unset, \"\", '0', or '1')\n",
+                 v);
+    std::abort();
+}
+
+bool sym_pp_enabled_by_env() noexcept {
+    static const bool on = sym_pp_parse_rocm_env_value(std::getenv("HERD_ROCM_SYM_PP"));
+    return on;
+}
+
+bool sym_ep2_enabled_by_env() noexcept { return false; }
+bool sym_split_lmhead_enabled_by_env() noexcept { return false; }
+bool sym_pp_gpu0_draft_enabled_by_env() noexcept { return false; }
+#else
 bool sym_pp_enabled_by_env() noexcept {
     const char* v = std::getenv("HERD_MUSA_SYM_PP");
     return !(v && v[0] == '0');
@@ -1064,6 +1277,7 @@ bool sym_pp_gpu0_draft_enabled_by_env() noexcept {
     }();
     return enabled;
 }
+#endif
 
 int sym_tiktok_burst() noexcept {
     const char* v = std::getenv("HERD_MUSA_SYM_TIKTOK_BURST");
@@ -1083,13 +1297,21 @@ bool sym_ep2_is_ready() noexcept {
 bool sym_pp_init_runtime(bool with_ep2) noexcept {
     auto& rt = sym_rt();
     if (rt.ready.load(std::memory_order_acquire)) {
+#if defined(__MUSA_BUILD__)
         if (with_ep2 && !rt.ep2_ready.load(std::memory_order_acquire)) {
             return allocate_ep2_resources(rt);
         }
+#else
+        (void)with_ep2;
+#endif
         return true;
     }
     if (rt.init_attempted.exchange(true, std::memory_order_acq_rel)) {
+#if defined(__MUSA_BUILD__)
         if (with_ep2 && rt.ready.load(std::memory_order_acquire)) return allocate_ep2_resources(rt);
+#else
+        (void)with_ep2;
+#endif
         return rt.ready.load(std::memory_order_acquire);
     }
     if (!sym_pp_enabled_by_env()) return false;
@@ -1102,6 +1324,8 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
         (void)cudaGetLastError();
         return false;
     }
+
+#if defined(__MUSA_BUILD__)
     int can01 = 0, can10 = 0;
     cudaDeviceCanAccessPeer(&can01, 0, 1);
     cudaDeviceCanAccessPeer(&can10, 1, 0);
@@ -1126,55 +1350,125 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
             return false;
         }
     }
+#else
+    (void)with_ep2;
+    for (int d = 0; d < 2; ++d) {
+        cudaSetDevice(d);
+        cudaFree(nullptr);
+    }
+#endif
 
     rt.pp_inbox_bytes = size_t(kSymPpMaxRows) * 4u * 2048u * sizeof(float); // 1 MiB/slot
     rt.pp_hn_inbox_bytes = size_t(8) * 4u * 2048u * sizeof(float); // 256 KiB/slot (up to 8 rows)
+
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // canPeer=0 RX 6800: allocate 2-slot forward/reverse payload & 64B-strided flag mailboxes in
+    // Coherent-Host memory (Portable | Mapped | Coherent) visible to both GPUs without P2P BAR2.
+    cudaSetDevice(0);
+    const size_t flag_bytes = size_t(kSymPpSlots) * size_t(kSymPpFlagStride) * sizeof(uint32_t);
+    auto fail_hip_init = [&]() noexcept -> bool {
+        rt.ready.store(true, std::memory_order_release);
+        sym_cleanup_all();
+        cudaSetDevice(prev_dev);
+        return false;
+    };
+    for (int s = 0; s < kSymPpSlots; ++s) {
+        void* d_in1 = nullptr;
+        void* d_hn0 = nullptr;
+        if (!sym_pp_alloc_coherent_host(&rt.pp_inbox1_h[s], &d_in1, rt.pp_inbox_bytes) ||
+            !sym_pp_alloc_coherent_host(&rt.pp_hn_inbox0_h[s], &d_hn0, rt.pp_hn_inbox_bytes)) {
+            return fail_hip_init();
+        }
+        rt.pp_inbox1[s] = static_cast<uint8_t*>(d_in1);
+        rt.pp_hn_inbox0[s] = static_cast<uint8_t*>(d_hn0);
+    }
+    void* d_f1 = nullptr;
+    void* d_f0 = nullptr;
+    if (!sym_pp_alloc_coherent_host(&rt.pp_flag1_h, &d_f1, flag_bytes) ||
+        !sym_pp_alloc_coherent_host(&rt.pp_hn_flag0_h, &d_f0, flag_bytes)) {
+        return fail_hip_init();
+    }
+    rt.pp_flag1 = static_cast<uint32_t*>(d_f1);
+    rt.pp_hn_flag0 = static_cast<uint32_t*>(d_f0);
+#endif
+
     for (int d = 0; d < 2; ++d) {
         cudaSetDevice(d);
         if (cudaStreamCreateWithFlags(&rt.dma_st[d], cudaStreamNonBlocking) != cudaSuccess) {
-            (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
+            (void)cudaGetLastError();
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            return fail_hip_init();
+#else
+            cudaSetDevice(prev_dev); return false;
+#endif
         }
         for (int s = 0; s < kSymPpSlots; ++s) {
             if (cudaEventCreateWithFlags(&rt.ev_ready[d][s], cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&rt.ev_dma_done[d][s], cudaEventDisableTiming) != cudaSuccess) {
-                (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
+                (void)cudaGetLastError();
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                return fail_hip_init();
+#else
+                cudaSetDevice(prev_dev); return false;
+#endif
             }
         }
         for (int s = 0; s < kSymPpHostAtSlots; ++s) {
             if (cudaEventCreateWithFlags(&rt.ev_h2d_done[d][s], cudaEventDisableTiming) != cudaSuccess) {
-                (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
+                (void)cudaGetLastError();
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                return fail_hip_init();
+#else
+                cudaSetDevice(prev_dev); return false;
+#endif
             }
         }
         if (d == 0) {
-            if (cudaMalloc(&rt.pp_seq_tx0, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess) {
-                (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
+            if (cudaMalloc(&rt.pp_seq_tx0, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc(&rt.pp_hn_seq_rx0, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess) {
+                (void)cudaGetLastError();
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                return fail_hip_init();
+#else
+                cudaSetDevice(prev_dev); return false;
+#endif
             }
             cudaMemset(rt.pp_seq_tx0, 0, kSymPpSlots * sizeof(uint32_t));
+            cudaMemset(rt.pp_hn_seq_rx0, 0, kSymPpSlots * sizeof(uint32_t));
+#if defined(__MUSA_BUILD__)
             for (int s = 0; s < kSymPpSlots; ++s) {
                 if (cudaMalloc(&rt.pp_hn_inbox0[s], rt.pp_hn_inbox_bytes) != cudaSuccess) {
                     (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
                 }
             }
-            if (cudaMalloc(&rt.pp_hn_flag0, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess ||
-                cudaMalloc(&rt.pp_hn_seq_rx0, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess) {
+            if (cudaMalloc(&rt.pp_hn_flag0, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess) {
                 (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
             }
             cudaMemset(rt.pp_hn_flag0, 0, kSymPpSlots * sizeof(uint32_t));
-            cudaMemset(rt.pp_hn_seq_rx0, 0, kSymPpSlots * sizeof(uint32_t));
+#endif
         } else {
+            if (cudaMalloc(&rt.pp_seq_rx1, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc(&rt.pp_hn_seq_tx1, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess) {
+                (void)cudaGetLastError();
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                return fail_hip_init();
+#else
+                cudaSetDevice(prev_dev); return false;
+#endif
+            }
+            cudaMemset(rt.pp_seq_rx1, 0, kSymPpSlots * sizeof(uint32_t));
+            cudaMemset(rt.pp_hn_seq_tx1, 0, kSymPpSlots * sizeof(uint32_t));
+#if defined(__MUSA_BUILD__)
             for (int s = 0; s < kSymPpSlots; ++s) {
                 if (cudaMalloc(&rt.pp_inbox1[s], rt.pp_inbox_bytes) != cudaSuccess) {
                     (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
                 }
             }
-            if (cudaMalloc(&rt.pp_flag1, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess ||
-                cudaMalloc(&rt.pp_seq_rx1, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess ||
-                cudaMalloc(&rt.pp_hn_seq_tx1, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess) {
+            if (cudaMalloc(&rt.pp_flag1, kSymPpSlots * sizeof(uint32_t)) != cudaSuccess) {
                 (void)cudaGetLastError(); cudaSetDevice(prev_dev); return false;
             }
             cudaMemset(rt.pp_flag1, 0, kSymPpSlots * sizeof(uint32_t));
-            cudaMemset(rt.pp_seq_rx1, 0, kSymPpSlots * sizeof(uint32_t));
-            cudaMemset(rt.pp_hn_seq_tx1, 0, kSymPpSlots * sizeof(uint32_t));
+#endif
             // Wave M4-E1: Pre-allocate dedicated 8-slot GPU1 draft picks outside stream capture!
             if (!rt.dr_picks_d || !rt.dr_picks_h) {
                 constexpr int kDrCap = 8;
@@ -1210,6 +1504,7 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
     }
 
     rt.ready.store(true, std::memory_order_release);
+#if defined(__MUSA_BUILD__)
     if (with_ep2) {
         if (!allocate_ep2_resources(rt)) {
             std::fprintf(stderr, "[herd-sym-pp] EP=2 resource init failed; continuing with pure PP Tik-Tok\n");
@@ -1219,6 +1514,11 @@ bool sym_pp_init_runtime(bool with_ep2) noexcept {
                  "[herd-sym-pp] ACTIVE on 2x MTT S80: 2-Engine Direct DMA D2D + 2-slot Tik-Tok mailboxes "
                  "(burst=%d, sym_ep2=%s)\n",
                  sym_tiktok_burst(), rt.ep2_ready.load() ? "ON" : "OFF");
+#else
+    std::fprintf(stderr,
+                 "[herd-sym-pp] ACTIVE on ROCm (canPeer=0 Coherent-Host 2-slot Tik-Tok mailboxes, burst=%d)\n",
+                 sym_tiktok_burst());
+#endif
     return true;
 }
 
@@ -1321,6 +1621,51 @@ bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0,
     if (prev != 0) cudaSetDevice(0);
 
     cudaStream_t cs0 = static_cast<cudaStream_t>(st0);
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // canPeer=0 RX 6800: push payload + release 64B-strided coherent-host flag directly on cs0
+    // (0 cross-GPU DeviceToDevice memcpy, 0 event fork stall).
+    if ((bytes & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(r0) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(rt.pp_inbox1[slot]) & 15u) == 0u) {
+        sym_pp_push_r_coherent_kernel<<<1, 256, 0, cs0>>>(
+            reinterpret_cast<const float4*>(r0),
+            reinterpret_cast<float4*>(rt.pp_inbox1[slot]),
+            rt.pp_flag1,
+            rt.pp_seq_tx0,
+            slot,
+            bytes >> 4);
+    } else {
+        if (cudaMemcpyAsync(rt.pp_inbox1_h[slot], r0, bytes, cudaMemcpyDeviceToHost, cs0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (prev != 0) cudaSetDevice(prev);
+            return false;
+        }
+        sym_pp_push_r_coherent_kernel<<<1, 256, 0, cs0>>>(
+            reinterpret_cast<const float4*>(r0),
+            reinterpret_cast<float4*>(rt.pp_inbox1[slot]),
+            rt.pp_flag1,
+            rt.pp_seq_tx0,
+            slot,
+            0u);
+    }
+    if (cudaGetLastError() != cudaSuccess) {
+        if (prev != 0) cudaSetDevice(prev);
+        return false;
+    }
+    if (host_pass_dst &&
+        cudaMemcpyAsync(host_pass_dst, r0, bytes, cudaMemcpyDeviceToHost, cs0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (prev != 0) cudaSetDevice(prev);
+        return false;
+    }
+    if (cudaEventRecord(rt.ev_dma_done[0][slot], cs0) == cudaSuccess) {
+        rt.dma_armed[0][slot] = true;
+    } else {
+        (void)cudaGetLastError();
+    }
+    if (prev != 0) cudaSetDevice(prev);
+    return true;
+#else
     cudaStream_t ds0 = rt.dma_st[0];
 
     // 1. Bump GPU-resident monotonic sequence number on GPU0 compute stream & fork event
@@ -1346,6 +1691,7 @@ bool sym_pp_send_r_async(int slot, const float* r0, size_t bytes, void* st0,
     rt.dma_armed[0][slot] = true;
     if (prev != 0) cudaSetDevice(prev);
     return true;
+#endif
 }
 
 void sym_pp_wait_dma_done(int slot) noexcept {
@@ -1383,7 +1729,11 @@ bool sym_pp_recv_r_async(int slot, float* r1, size_t bytes, void* st1) noexcept 
         err = cudaGetLastError();
     } else {
         sym_wait_flag_backoff_kernel<<<1, 32, 0, cs1>>>(rt.pp_flag1, rt.pp_seq_rx1, slot);
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        err = cudaMemcpyAsync(r1, rt.pp_inbox1_h[slot], bytes, cudaMemcpyHostToDevice, cs1);
+#else
         err = cudaMemcpyAsync(r1, rt.pp_inbox1[slot], bytes, cudaMemcpyDeviceToDevice, cs1);
+#endif
         if (err != cudaSuccess) (void)cudaGetLastError();
     }
     if (prev != 1) cudaSetDevice(prev);
@@ -1415,6 +1765,43 @@ bool sym_pp_send_hn_to_gpu0_async(int slot, const float* hn1, size_t bytes, void
     if (prev != 1) cudaSetDevice(1);
 
     cudaStream_t cs1 = static_cast<cudaStream_t>(st1);
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    if ((bytes & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(hn1) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(rt.pp_hn_inbox0[slot]) & 15u) == 0u) {
+        sym_pp_push_r_coherent_kernel<<<1, 256, 0, cs1>>>(
+            reinterpret_cast<const float4*>(hn1),
+            reinterpret_cast<float4*>(rt.pp_hn_inbox0[slot]),
+            rt.pp_hn_flag0,
+            rt.pp_hn_seq_tx1,
+            slot,
+            bytes >> 4);
+    } else {
+        if (cudaMemcpyAsync(rt.pp_hn_inbox0_h[slot], hn1, bytes, cudaMemcpyDeviceToHost, cs1) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (prev != 1) cudaSetDevice(prev);
+            return false;
+        }
+        sym_pp_push_r_coherent_kernel<<<1, 256, 0, cs1>>>(
+            reinterpret_cast<const float4*>(hn1),
+            reinterpret_cast<float4*>(rt.pp_hn_inbox0[slot]),
+            rt.pp_hn_flag0,
+            rt.pp_hn_seq_tx1,
+            slot,
+            0u);
+    }
+    if (cudaGetLastError() != cudaSuccess) {
+        if (prev != 1) cudaSetDevice(prev);
+        return false;
+    }
+    if (cudaEventRecord(rt.ev_dma_done[1][slot], cs1) == cudaSuccess) {
+        rt.dma_armed[1][slot] = true;
+    } else {
+        (void)cudaGetLastError();
+    }
+    if (prev != 1) cudaSetDevice(prev);
+    return true;
+#else
     cudaStream_t ds1 = rt.dma_st[1];
 
     // 1. Bump GPU1 monotonic sequence number & record same-device fork event
@@ -1437,6 +1824,7 @@ bool sym_pp_send_hn_to_gpu0_async(int slot, const float* hn1, size_t bytes, void
     rt.dma_armed[1][slot] = true;
     if (prev != 1) cudaSetDevice(prev);
     return true;
+#endif
 }
 
 void sym_pp_wait_hn_dma_done(int slot) noexcept {
@@ -1474,7 +1862,11 @@ bool sym_pp_recv_hn_on_gpu0_async(int slot, float* hn0, size_t bytes, void* st0)
         err = cudaGetLastError();
     } else {
         sym_wait_flag_backoff_kernel<<<1, 32, 0, cs0>>>(rt.pp_hn_flag0, rt.pp_hn_seq_rx0, slot);
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        err = cudaMemcpyAsync(hn0, rt.pp_hn_inbox0_h[slot], bytes, cudaMemcpyHostToDevice, cs0);
+#else
         err = cudaMemcpyAsync(hn0, rt.pp_hn_inbox0[slot], bytes, cudaMemcpyDeviceToDevice, cs0);
+#endif
         if (err != cudaSuccess) (void)cudaGetLastError();
     }
     if (prev != 0) cudaSetDevice(prev);
@@ -1486,6 +1878,40 @@ bool sym_pp_copy_r_direct_d2d(const float* r0, void* st0, float* r1, void* st1, 
     if (!rt.ready.load(std::memory_order_acquire) || !r0 || !r1 || !st0 || !st1 || bytes == 0) return false;
     int prev = 0;
     cudaGetDevice(&prev);
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // canPeer=0 RX 6800: bounce through pinned/coherent host staging (zero cross-GPU DeviceToDevice memcpy!).
+    if (!rt.pp_direct_stage_h || rt.pp_direct_stage_bytes < bytes) {
+        if (rt.pp_direct_stage_h) {
+            (void)hipHostFree(rt.pp_direct_stage_h);
+            rt.pp_direct_stage_h = nullptr;
+            rt.pp_direct_stage_bytes = 0;
+        }
+        void* h_buf = nullptr;
+        if (hipHostMalloc(&h_buf, bytes, hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess || !h_buf) {
+            (void)hipGetLastError();
+            cudaSetDevice(prev);
+            return false;
+        }
+        rt.pp_direct_stage_h = h_buf;
+        rt.pp_direct_stage_bytes = bytes;
+    }
+    cudaSetDevice(0);
+    if (cudaMemcpyAsync(rt.pp_direct_stage_h, r0, bytes, cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(st0)) != cudaSuccess ||
+        cudaStreamSynchronize(static_cast<cudaStream_t>(st0)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cudaSetDevice(prev);
+        return false;
+    }
+    cudaSetDevice(1);
+    const auto err1 = cudaMemcpyAsync(r1, rt.pp_direct_stage_h, bytes, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(st1));
+    if (err1 != cudaSuccess) {
+        (void)cudaGetLastError();
+        cudaSetDevice(prev);
+        return false;
+    }
+    cudaSetDevice(prev);
+    return true;
+#else
     cudaSetDevice(0);
     // Single-stream / prefill handoff: Direct DMA D2D from GPU0 r0 -> GPU1 r1 (bypasses host pinned staging!)
     const auto err = cudaMemcpyAsync(r1, r0, bytes, cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(st0));
@@ -1498,8 +1924,10 @@ bool sym_pp_copy_r_direct_d2d(const float* r0, void* st0, float* r1, void* st1, 
     if (serr != cudaSuccess) (void)cudaGetLastError();
     cudaSetDevice(prev);
     return serr == cudaSuccess;
+#endif
 }
 
+#if defined(__MUSA_BUILD__)
 bool sym_ep2_register(const SymEp2Context& ctx_in,
                       const void* const* h_slots0, size_t entries0,
                       const void* const* h_slots1, size_t entries1) noexcept {
@@ -1995,6 +2423,7 @@ void sym_lmhead_abort_gpu0_wait(void* st1) noexcept {
     (void)cudaStreamSynchronize(s1);
     if (prev_dev != 1) cudaSetDevice(prev_dev);
 }
+#endif // defined(__MUSA_BUILD__)
 
 // Wave M4-E1: Zero-atomic, 0-LMEM multi-seq MTP eh_concat reading non-contiguous seq hn_ pointers.
 __device__ __forceinline__ float sym_mtp_block_sum_256(float v, float* part) {
@@ -2017,7 +2446,7 @@ __device__ __forceinline__ float sym_mtp_block_sum_256(float v, float* part) {
 }
 
 __global__ void __launch_bounds__(256)
-sym_mtp_eh_concat_ptrs_kernel(const float* __restrict__ e, SymMtpHPtrs h_ptrs,
+sym_mtp_eh_concat_ptrs_kernel(const float* __restrict__ e, SymMtpHPtrs4 h_ptrs,
                               const float* __restrict__ w_enorm, const float* __restrict__ w_hnorm,
                               float* __restrict__ eh_in, int n_embd, int hc, float eps) {
     __shared__ float part[8];
@@ -2047,7 +2476,7 @@ sym_mtp_eh_concat_ptrs_kernel(const float* __restrict__ e, SymMtpHPtrs h_ptrs,
     }
 }
 
-bool sym_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs h_ptrs,
+bool sym_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs4 h_ptrs,
                             const float* w_enorm, const float* w_hnorm,
                             float* eh_in, int n_embd, int hc, int m, float eps,
                             void* stream) noexcept {
@@ -2122,7 +2551,7 @@ static bool sym_pp_drbt_hptrs_buf(int sb, const float*** out_d, const float*** o
     return true;
 }
 
-bool sym_pp_stage_drbt_hptrs(int slot, const SymMtpHPtrs& h_ptrs, void* st1,
+bool sym_pp_stage_drbt_hptrs(int slot, const SymMtpHPtrs4& h_ptrs, void* st1,
                              const float* const** out_d_ptrs) noexcept {
     if (!st1 || !out_d_ptrs || !sym_pp_is_ready()) return false;
     const int sb = slot & 1;
@@ -2669,4 +3098,4 @@ extern "C" __attribute__((visibility("default"))) void herd_musa_sym_cleanup_all
     herd::grouped_moe::sym_cleanup_all();
 }
 
-#endif // defined(__MUSA_BUILD__)
+#endif // defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)

@@ -49,6 +49,31 @@ inline bool sym_tp2_parse_env_value(const char* v) noexcept {
     std::abort();
 }
 
+// Strict fail-closed parser for HERD_ROCM_SYM_TP2 (host-testable without HIP build).
+// Accepts nullptr / "" / "0" -> false, "1" -> true; any other value aborts immediately.
+inline bool sym_tp2_parse_rocm_env_value(const char* v) noexcept {
+    if (!v || v[0] == '\0') return false;
+    if (v[0] == '0' && v[1] == '\0') return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    std::fprintf(stderr,
+                 "[herd-sym-tp2] FATAL: invalid HERD_ROCM_SYM_TP2='%s' (expected '0' or '1')\n",
+                 v);
+    std::abort();
+}
+
+// Strict fail-closed parser for HERD_ROCM_SYM_TP2_AR_FP16 (host-testable without HIP build).
+// Accepts nullptr / "" / "0" -> false (exact FP32 mailbox), "1" -> true (2x compressed FP16 mailbox);
+// any other value aborts immediately.
+inline bool sym_tp2_parse_rocm_ar_fp16_env_value(const char* v) noexcept {
+    if (!v || v[0] == '\0') return false;
+    if (v[0] == '0' && v[1] == '\0') return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    std::fprintf(stderr,
+                 "[herd-sym-tp2] FATAL: invalid HERD_ROCM_SYM_TP2_AR_FP16='%s' (expected '0' or '1')\n",
+                 v);
+    std::abort();
+}
+
 // Segmented-balanced 50/50 vocabulary split so both [0..draft_vocab) and [draft_vocab..n_vocab)
 // divide evenly across rank 0 and rank 1 (64-row aligned for IMMA U3_g256).
 // Example (n_vocab=248320, draft_vocab=131072):
@@ -142,9 +167,10 @@ struct SymTp2EngineInfo {
     int orig_n_expert = 0;
     int orig_n_used = 0;
     SymTp2VocabLayout vocab{};
+    bool geom_applied = false;
 };
 
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 
 // Environment & runtime lifecycle (strict fail-closed, Mystery 2 zero-leak cleanup).
 bool sym_tp2_enabled_by_env() noexcept;
@@ -199,6 +225,61 @@ bool sym_tp2_lmhead_argmax_segmented(int rank, const SymTp2VocabLayout& vocab,
                                      int rows, int eff_vocab, float out_scale,
                                      void* out_likeliest, void* scratch, size_t scratch_bytes,
                                      void* stream) noexcept;
+
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+// Standalone HIP helpers for Sym-TP2 (avoids pulling in MUSA-only musa_sym_pp.{hpp,hip}).
+// Wave R5-B: 8 slots so Sym-TP2 B=8 --batch-mtp drafts all 8 sequences in a single blk.40 pass.
+struct SymMtpHPtrs {
+    const float* p[8];
+};
+bool sym_tp2_broadcast_hc_rows(const float* cur_in, float* r_out,
+                               int tot_rows, int streams, int n_embd,
+                               void* stream) noexcept;
+bool sym_tp2_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs h_ptrs,
+                                const float* w_enorm, const float* w_hnorm,
+                                float* eh_in, int n_embd, int hc, int m, float eps,
+                                void* stream) noexcept;
+
+// Wave R14-A: 8-slot batched D2D f32 copy descriptors & host launcher (replaces 8x serial
+// __amd_rocclr_copyBuffer blit lock contention in B=8 --batch-mtp commit_all Phase B).
+struct SymTp2CopyDsts8 {
+    float* p[8];
+};
+struct SymTp2CopySrcs8 {
+    const float* p[8];
+};
+bool sym_tp2_batched_copy_f32_ptrs(SymTp2CopyDsts8 dsts, SymTp2CopySrcs8 srcs,
+                                   size_t n_floats, int count, void* stream) noexcept;
+
+// Wave R15-A: Fused Per-Row FP16 AllReduce + GR-Prep (RMSNorm + unsigned-offset grouped quant)
+// eliminating 80x imma_gr_prep_norm_quant_s8_kernel launches and 25 MiB/step HBM traffic.
+// Wave R19-B2c: Optional Wave32 Group-Quantized INT8 AllReduce wire format (default FP16).
+enum class SymTp2ArFmt : int {
+    kFp16 = 0,
+    kI8G64 = 1,
+    kI8G256 = 2,
+};
+SymTp2ArFmt sym_tp2_parse_rocm_ar_fmt_env_value(const char* v) noexcept;
+SymTp2ArFmt sym_tp2_rocm_ar_fmt() noexcept;
+
+bool sym_tp2_rocm_ar_gr_prep_ready(int rows) noexcept;
+
+bool sym_tp2_allreduce_gr_prep_f32(int rank, float* r_io, const float* block_out,
+                                   const float* prev_inj, const float* w_norm,
+                                   float* gr_xn, uint32_t* seg_u32, float* seg_sc,
+                                   float* seg_gsum, int32_t* seg_xsum,
+                                   int n_embd, int hc, int rows, int group_size,
+                                   float eps, void* stream) noexcept;
+
+bool sym_tp2_moe_combine_ar_gr_prep(int rank, float* r_io, const float* fo_partial,
+                                    const float* sg, const float* d_buf,
+                                    const float* wts, const int32_t* ids,
+                                    const float* inject, const float* w_norm,
+                                    float* gr_xn, uint32_t* seg_u32, float* seg_sc,
+                                    float* seg_gsum, int32_t* seg_xsum,
+                                    int n_embd, int n_used, int hc, int rows,
+                                    int group_size, float eps, void* stream) noexcept;
+#endif
 
 #else
 

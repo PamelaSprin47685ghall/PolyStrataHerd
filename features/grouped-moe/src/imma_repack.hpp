@@ -85,7 +85,7 @@ inline size_t imma_u8_bytes(int n_in, int n_out) noexcept {
     return imma_align16(imma_u8_wsums_off(n_in, n_out) + size_t(n_out) * sizeof(uint32_t));
 }
 
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 
 // Offline CPU multi-threaded per-row symmetric UINT8 packing directly into Contig64 IMMA layout.
 void imma_pack_u8_rows(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out,
@@ -135,7 +135,9 @@ bool imma_u8_decode_prequant(const ImmaU8Meta& w, const ImmaCompactX& cx, float*
 bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate, bool shgate_bf16,
                                const float* xn, float* rl_out, float* sg_out,
                                int rows, void* x_scratch, size_t x_scratch_bytes,
-                               void* stream, float router_scale = 1.0f, ImmaCompactX* out_cx = nullptr);
+                               void* stream, float router_scale = 1.0f, ImmaCompactX* out_cx = nullptr,
+                               int32_t* d_ids_out = nullptr, float* d_wts_out = nullptr,
+                               int parity_rank = -1, bool* out_routed = nullptr);
 
 // Wave K + Wave M2 (O-20a): 64-CTA BALANCED (32 SK8 Router [sh_gate on CTA 0] + 32 U4 SK4 Shared_Gate+Up+SwiGLU)
 // 256T inline-quant fused kernel for rows == 1, n_in == 2048, sh_n_ff == 512.
@@ -330,6 +332,30 @@ bool imma_mixed2_u4u8_prequant_gdn_conv_seqs4(const ImmaGrMatDesc& wqkv, const I
                                               const ImmaCompactX& cx, float* qkv_gate_out,
                                               const float* conv_w,
                                               const ImmaGdnSeqConv4& sc,
+                                              float* qkv_out,
+                                              const float* dt, const float* a,
+                                              float* alpha_out, float* beta_out,
+                                              int k_heads, int v_heads,
+                                              void* stream);
+
+// Wave R12-C: Multi-sequence conv4 descriptor for up to 8 sequences / 16 rows (b8_r16).
+struct ImmaGdnSeqConv8 {
+    int n_seq = 0;
+    int first[8] = {};
+    int rows[8] = {};
+    float* past[8] = {};
+    float* snap[8] = {};
+    const uint8_t* d_parity = nullptr;
+};
+
+// Wave R12-C: Prequantized multi-seq (rows in 2..16, n_seq in 1..8) fused GDN U4 wqkv_gate
+// + U8 beta_alpha + 0-ULP non-fmaf causal conv4 + SiLU + past/snap + alpha/beta epilogue.
+// Packs sequences strictly on sequence boundaries into <= 2 groups (<= 4 seqs & <= 8 rows each)
+// and isolates U8 beta_alpha into a dedicated tail CTA (blk == nb_wqkv) so wqkv CTAs stay <= 64 VGPR.
+bool imma_mixed2_u4u8_prequant_gdn_conv_seqs8(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
+                                              const ImmaCompactX& cx, float* qkv_gate_out,
+                                              const float* conv_w,
+                                              const ImmaGdnSeqConv8& sc,
                                               float* qkv_out,
                                               const float* dt, const float* a,
                                               float* alpha_out, float* beta_out,

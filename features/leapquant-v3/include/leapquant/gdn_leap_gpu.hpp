@@ -357,15 +357,9 @@ void leap_gdn_upgrade_from_fp32(
     const Config& cfg,
     void* stream);
 
-#if defined(__MUSA_BUILD__)
-// Wave K (Black Magic 1 + Road 2A): Native Raw-FP16 32-CTA x 512T register-resident 0-LMEM GDN path on MUSA.
-// Stores each [128][128] head matrix directly as IEEE-754 binary16 (8192 floats = 32 KiB/head;
-// 1.096 MiB/layer incl. FP32 past -> 16.44 MiB/seq on 15 GDN layers) to bypass LeapQuant rank-4 +
-// journal + quantize/repack ALU overhead when VRAM headroom is ample (e.g. opt_.batch <= 16).
-// When HERD_MUSA_GDN_MEGA_FUSED is enabled (default ON on MUSA; set =0 to fall back to 2-kernel),
-// leap_q4_gdn_raw_fp16_decode_fused (rows in 1..8) and single-seq leap_q4_gdn_raw_fp16_step_seqs_fused
-// fuse conv4 + SiLU + L2 + alpha/beta gates + Raw-FP16 state + RMSNorm + output_gate + Q8_1 into
-// a single 32-CTA x 512T kernel with spin-free last-arriver past writeback (-15 graph nodes/card).
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+// Wave K (Black Magic 1 + Road 2A) / Wave R1-B (ROCm HIP): Native Raw-FP16 32-CTA x 512T
+// register-resident 0-LMEM GDN path (0-KL IEEE-754 binary16 state, 8192 floats = 32 KiB/head).
 constexpr std::size_t kRawFp16HeadFloats = kHeadDim * kHeadDim / 2;
 
 void leap_gdn_raw_fp16_to_fp32(
@@ -375,7 +369,9 @@ void leap_gdn_raw_fp16_to_fp32(
     int dim,
     void* stream);
 
+#if defined(__MUSA_BUILD__)
 void leap_gdn_raw_fp16_prewarm_barrier(int k_heads, void* stream = nullptr);
+#endif
 
 void leap_gdn_fp32_to_raw_fp16(
     const float* src_fp32,
@@ -410,6 +406,7 @@ void leap_q4_gdn_raw_fp16_decode_fused(
     unsigned snaps,
     bool output_sigmoid);
 
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 bool leap_q4_gdn_raw_fp16_conv_epilogue_allowed() noexcept;
 
 void leap_q4_gdn_raw_fp16_state_only_rN(
@@ -473,6 +470,28 @@ void leap_q4_gdn_raw_fp16_state_only_seqs4(
     bool output_sigmoid,
     bool write_ph128 = false);
 
+// Wave R12-C: Multi-seq (seqs.n <= 8) raw-FP16 GDN state-only step with inline Q/K L2 norm
+// (pairs with grouped-moe imma_mixed2_u4u8_prequant_gdn_conv_seqs8, eliminating 30 conv launches/step on b8_r16!).
+void leap_q4_gdn_raw_fp16_state_only_seqs8(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    const SeqBatch& seqs,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    bool output_sigmoid,
+    bool write_ph128 = false);
+#endif
+
+#if defined(__MUSA_BUILD__)
 // Wave X11-A: Zero-cold-record 4-Byte d_parity 2-Bank state ping-pong for packed_tiktok (0-ULP).
 // Legacy 16-arg leap_q4_gdn_raw_fp16_state_only_seqs4 above remains strictly untouched.
 void leap_q4_gdn_raw_fp16_state_only_seqs4_dparity(
@@ -530,6 +549,7 @@ void leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
     unsigned snaps,
     bool output_sigmoid,
     int v_splits);
+#endif
 
 void leap_q4_gdn_raw_fp16_step_seqs_fused(
     const float* qkv_gate,

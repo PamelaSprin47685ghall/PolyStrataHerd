@@ -10,10 +10,6 @@
 #include <cuda/atomic>
 #endif
 #include "cuda_compat.hpp"
-#if !defined(__MUSA_BUILD__)
-#define STRATA_Q81_FASTMATH_DIV 1
-#endif
-#include <strata/kernels/q8_1_finite.hpp>
 // CUDA and MUSA (32-lane subwarp shuffle semantics on mp_21) both reduce at width 32.
 #define LEAP_WARP_SIZE 32
 #else
@@ -21,6 +17,10 @@
 #include <hip/hip_runtime.h>
 #define LEAP_WARP_SIZE (warpSize)
 #endif
+#if !defined(__MUSA_BUILD__)
+#define STRATA_Q81_FASTMATH_DIV 1
+#endif
+#include <strata/kernels/q8_1_finite.hpp>
 
 #include <pthread.h>
 
@@ -39,6 +39,62 @@ namespace {
 
 inline hipStream_t as_stream(void* stream) noexcept {
     return reinterpret_cast<hipStream_t>(stream);
+}
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+__device__ __forceinline__ uint32_t leap_ds_swizzle_xor32_u32(uint32_t u, int offset) {
+    if (offset == 1)  return static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(u), (1  << 10) | 0x1f));
+    if (offset == 2)  return static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(u), (2  << 10) | 0x1f));
+    if (offset == 4)  return static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(u), (4  << 10) | 0x1f));
+    if (offset == 8)  return static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(u), (8  << 10) | 0x1f));
+    if (offset == 16) return static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(u), (16 << 10) | 0x1f));
+    return __shfl_xor(u, offset, 32);
+}
+#endif
+
+// Unified wave32 shuffle helpers: exact 32-lane subwarp width on HIP (wave32 & wave64 safe)
+// and bit-identical 0xffffffffu warp-sync shuffles on CUDA/MUSA.
+__device__ __forceinline__ float leap_shfl_xor32(float v, int offset) {
+#if defined(__CUDACC__)
+    return __shfl_xor_sync(0xffffffffu, v, offset);
+#else
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    if (__builtin_constant_p(offset) &&
+        (offset == 1 || offset == 2 || offset == 4 || offset == 8 || offset == 16)) {
+        uint32_t u = 0u;
+        __builtin_memcpy(&u, &v, sizeof(u));
+        const uint32_t r = leap_ds_swizzle_xor32_u32(u, offset);
+        float out = 0.0f;
+        __builtin_memcpy(&out, &r, sizeof(out));
+        return out;
+    }
+#endif
+    return __shfl_xor(v, offset, 32);
+#endif
+}
+
+__device__ __forceinline__ unsigned long long leap_shfl_xor32_u64(unsigned long long v, int offset) {
+#if defined(__CUDACC__)
+    return __shfl_xor_sync(0xffffffffu, v, offset);
+#else
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    if (__builtin_constant_p(offset) &&
+        (offset == 1 || offset == 2 || offset == 4 || offset == 8 || offset == 16)) {
+        const uint32_t rlo = leap_ds_swizzle_xor32_u32(static_cast<uint32_t>(v), offset);
+        const uint32_t rhi = leap_ds_swizzle_xor32_u32(static_cast<uint32_t>(v >> 32), offset);
+        return (static_cast<unsigned long long>(rhi) << 32) | static_cast<unsigned long long>(rlo);
+    }
+#endif
+    return __shfl_xor(v, offset, 32);
+#endif
+}
+
+__device__ __forceinline__ float leap_shfl_down32(float v, int offset) {
+#if defined(__CUDACC__)
+    return __shfl_down_sync(0xffffffffu, v, offset);
+#else
+    return __shfl_down(v, offset, 32);
+#endif
 }
 
 // Fail-closed on every HIP error.  Nothing in this file throws: the patched
@@ -96,7 +152,7 @@ __device__ __forceinline__ float dev_output_gate(float x, bool sigmoid_gate) {
     return sigmoid_gate ? dev_sigmoid(x) : x * dev_sigmoid(x);
 }
 
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 __device__ __forceinline__ float musa_fold_sum128_lane(const float* squares, int lane) {
     return ((squares[lane] + squares[lane + 16]) + (squares[lane + 32] + squares[lane + 48])) +
            ((squares[lane + 64] + squares[lane + 80]) + (squares[lane + 96] + squares[lane + 112]));
@@ -129,20 +185,25 @@ __device__ __forceinline__ float block_sum_128(float v, float* part) {
     const int lane = threadIdx.x & (LEAP_WARP_SIZE - 1);
     const int warp = threadIdx.x / LEAP_WARP_SIZE;
     const int nwarps = kHeadDim / LEAP_WARP_SIZE;
-    for (int off = LEAP_WARP_SIZE >> 1; off > 0; off >>= 1) {
-        v += __shfl_xor(v, off, LEAP_WARP_SIZE);
+    if (LEAP_WARP_SIZE == 32) {
+        v += leap_shfl_xor32(v, 16);
+        v += leap_shfl_xor32(v, 8);
+        v += leap_shfl_xor32(v, 4);
+        v += leap_shfl_xor32(v, 2);
+        v += leap_shfl_xor32(v, 1);
+    } else {
+        for (int off = LEAP_WARP_SIZE >> 1; off > 0; off >>= 1) {
+            v += __shfl_xor(v, off, LEAP_WARP_SIZE);
+        }
     }
     if (lane == 0) part[warp] = v;
     __syncthreads();
-    if (warp == 0) {
-        float t = (lane < nwarps) ? part[lane] : 0.0f;
-        for (int off = LEAP_WARP_SIZE >> 1; off > 0; off >>= 1) {
-            t += __shfl_xor(t, off, LEAP_WARP_SIZE);
-        }
-        if (lane == 0) part[0] = t;
+    float ans = 0.0f;
+    if (LEAP_WARP_SIZE == 32) {
+        ans = (part[0] + part[1]) + (part[2] + part[3]);
+    } else {
+        for (int i = 0; i < nwarps; ++i) ans += part[i];
     }
-    __syncthreads();
-    const float ans = part[0];
     __syncthreads();
     return ans;
 #endif
@@ -237,9 +298,9 @@ __device__ __forceinline__ void leap_q8_put(LeapQ8Block* __restrict__ blocks, in
     float sum = xi;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const float other_max = __shfl_xor(amax, off, 32);
+        const float other_max = leap_shfl_xor32(amax, off);
         amax = fmaxf(amax, other_max);
-        sum += __shfl_xor(sum, off, 32);
+        sum += leap_shfl_xor32(sum, off);
     }
 #if defined(__CUDACC__)
     const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
@@ -342,7 +403,9 @@ constexpr int kDecodeThreads = kDecodeRows * kRowLanes;
 
 template <int Lanes = kRowLanes>
 __device__ __forceinline__ float tile_sum(float x) {
-    for (int off = Lanes / 2; off; off /= 2) x += __shfl_xor(x, off, Lanes);
+    static_assert(Lanes <= 32, "tile_sum Lanes must fit wave32");
+#pragma unroll
+    for (int off = Lanes / 2; off; off /= 2) x += leap_shfl_xor32(x, off);
     return x;
 }
 
@@ -403,8 +466,9 @@ __device__ __forceinline__ void commit_start(CommitTile& t) {
             const auto candidate = score(j);
             if (candidate > best) best = candidate;
         }
+#pragma unroll
         for (int off = 16; off; off /= 2) {
-            const auto candidate = __shfl_xor(best, off, 32);
+            const auto candidate = leap_shfl_xor32_u64(best, off);
             if (candidate > best) best = candidate;
         }
         if (row == 0) t.start = (best >> 32) ? kHeadDim - 1 - int(std::uint32_t(best)) : -1;
@@ -453,8 +517,13 @@ __device__ __forceinline__ void commit_window(PackedHead* ph, float (&c)[kTileKe
 #pragma unroll
             for (int i = 0; i < kTileKeys; ++i) {
                 float v = isfinite(c[i]) ? dot * (c[i] * inv) : 0.0f;
-                for (int off = lanes; off < LEAP_WARP_SIZE; off *= 2)
-                    v += __shfl_xor(v, off, LEAP_WARP_SIZE);
+                if (LEAP_WARP_SIZE == 32 && lanes == 8) {
+                    v += leap_shfl_xor32(v, 8);
+                    v += leap_shfl_xor32(v, 16);
+                } else {
+                    for (int off = lanes; off < LEAP_WARP_SIZE; off *= 2)
+                        v += __shfl_xor(v, off, LEAP_WARP_SIZE);
+                }
                 if ((tid & (LEAP_WARP_SIZE - 1)) < lanes)
                     t.partial[tid / (LEAP_WARP_SIZE * 4)][partial_column(i0 + i)][(tid / LEAP_WARP_SIZE) % 4] = v;
             }
@@ -477,7 +546,15 @@ __device__ __forceinline__ void commit_window(PackedHead* ph, float (&c)[kTileKe
         }
         if (tid < kHeadDim) {
             float v = t.vec[tid] * t.vec[tid];
-            for (int off = LEAP_WARP_SIZE / 2; off; off /= 2) v += __shfl_xor(v, off, LEAP_WARP_SIZE);
+            if (LEAP_WARP_SIZE == 32) {
+                v += leap_shfl_xor32(v, 16);
+                v += leap_shfl_xor32(v, 8);
+                v += leap_shfl_xor32(v, 4);
+                v += leap_shfl_xor32(v, 2);
+                v += leap_shfl_xor32(v, 1);
+            } else {
+                for (int off = LEAP_WARP_SIZE / 2; off; off /= 2) v += __shfl_xor(v, off, LEAP_WARP_SIZE);
+            }
             if (tid % LEAP_WARP_SIZE == 0) t.norms[tid / LEAP_WARP_SIZE] = v;
         }
         __syncthreads();
@@ -514,8 +591,8 @@ __device__ __forceinline__ void commit_window(PackedHead* ph, float (&c)[kTileKe
 #pragma unroll
     for (int i = 0; i < kTileKeys; ++i) {
         float a = isfinite(c[i]) ? fabsf(c[i]) : 0.0f;
-        a += __shfl_xor(a, 8, 32);
-        a += __shfl_xor(a, 16, 32);
+        a += leap_shfl_xor32(a, 8);
+        a += leap_shfl_xor32(a, 16);
         if (tid % 32 < kRowLanes) t.partial[tid / 128][i0 + i][(tid / 32) % 4] = a;
     }
     __syncthreads();
@@ -736,8 +813,8 @@ __device__ __forceinline__ void leap_commit_recent(PackedHead* ph, float (&c)[kT
 #pragma unroll
     for (int i = 0; i < kTileKeys; ++i) {
         float a = isfinite(c[i]) ? fabsf(c[i]) : 0.0f;
-        a += __shfl_xor(a, 8, 32);
-        a += __shfl_xor(a, 16, 32);
+        a += leap_shfl_xor32(a, 8);
+        a += leap_shfl_xor32(a, 16);
         if (tid % 32 < kRowLanes) tile.partial[tid / 128][i0 + i][(tid / 32) % 4] = a;
     }
     __syncthreads();
@@ -1046,7 +1123,7 @@ __device__ __forceinline__ void leap_skinny_slice(
         if constexpr (Verify) if (anchor_key && lane == m - 1) x = anchor_decay;
 #pragma unroll
         for (int step = 1; step < kMaxWindow; step *= 2) {
-            const float y = __shfl_down(x, step, 32);
+            const float y = leap_shfl_down32(x, step);
             if (lane + step < 32) x *= y;
         }
         if (lane <= m) decay_suffix[lane] = x;
@@ -1260,8 +1337,8 @@ __device__ __forceinline__ void leap_finish_slice(
         for (int gi = 0; gi < kGroupDim; ++gi) {
             const int i = g_batch * kGroupDim + gi;
             float a = isfinite(c[i]) ? fabsf(c[i]) : 0.0f;
-            a += __shfl_xor(a, 8, 32);
-            a += __shfl_xor(a, 16, 32);
+            a += leap_shfl_xor32(a, 8);
+            a += leap_shfl_xor32(a, 16);
             if (tid % 32 < kRowLanes)
                 smooth_part[gi][lane][tid / 32] = a;
         }
@@ -1610,7 +1687,7 @@ struct SeqConvBatch {
     float* snap[SeqBatch::kMax] = {};
 };
 
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 // Wave M8-B2: Zero-dynamic-index 4-slot scalar carriers for dual-card B=4/8 multi-stream (1..4 seqs/card).
 // Eliminates MTGPU backend lowering of 32-slot by-value SeqBatch/SeqConvBatch arrays into 248/254 VGPRs!
 struct SeqBatch4 {
@@ -2324,7 +2401,10 @@ __global__ void __launch_bounds__(512) leap_q4_gdn_mega_seqs_musa_kernel(
         k_heads, window, rank, eps, output_sigmoid);
 }
 
-// Wave L5 (64-CTA): 1-barrier warp-shuffle conv+L2+gates for rows==1 on MUSA (replaces 3-barrier block_sum_128).
+#endif
+
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+// Wave L5 (64-CTA): 1-barrier warp-shuffle conv+L2+gates for rows==1 on MUSA/HIP (replaces 3-barrier block_sum_128).
 // Launched with exact conv_heads CTAs (64 = 2.0 full waves on 32-MP MTT S80); gates fold into b == 2 * k_heads
 // (first V-head CTA, which skips L2-norm/__syncthreads()) after qkv_out store so conv live ranges are dead.
 template <bool InitHead>
@@ -2367,7 +2447,7 @@ __global__ void __launch_bounds__(kHeadDim, 8) leap_q4_conv_l2_gates_shfl_musa_k
         __shared__ float sw[4];
         float sq = y * y;
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+        for (int off = 16; off > 0; off >>= 1) sq += leap_shfl_xor32(sq, off);
         if ((d & 31) == 0) sw[d >> 5] = sq;
         __syncthreads();
         const float ss = (sw[0] + sw[1]) + (sw[2] + sw[3]);
@@ -2407,6 +2487,9 @@ __global__ void __launch_bounds__(kHeadDim, 8) leap_q4_conv_l2_gates_shfl_musa_k
     }
 }
 
+#endif
+
+#if defined(__MUSA_BUILD__)
 // Wave G5b: 32-MP saturated 32x512T GDN head kernel for rows==1 (B=1 & Tik-Tok B=2!).
 // Each 512T CTA owns 1 value head h = blockIdx.x (ALL 32 MPs active, 16,384 threads outside 8K trough!),
 // runs 2 passes x 2 slices concurrently, eliminates skinny_finish launch + out[4096] DRAM round-trip,
@@ -2749,7 +2832,10 @@ __global__ void __launch_bounds__(512) leap_gdn_skinny_head32_512_musa_kernel(
     }
 }
 
-// Wave L5 (64-CTA): 1-barrier warp-shuffle multi-row conv+L2+gates+InitHead for speculative windows on MUSA (rows in 2..8).
+#endif
+
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+// Wave L5 (64-CTA): 1-barrier warp-shuffle multi-row conv+L2+gates+InitHead for speculative windows on MUSA/HIP (rows in 2..8).
 // Launched with exact conv_heads CTAs; gates fold into b == 2 * k_heads (first V-head CTA) after past store.
 template <bool InitHead = true>
 __global__ void __launch_bounds__(kHeadDim, 8) leap_q4_conv_l2_gates_shfl_window_musa_kernel(
@@ -2795,7 +2881,7 @@ __global__ void __launch_bounds__(kHeadDim, 8) leap_q4_conv_l2_gates_shfl_window
         if (is_qk) {
             float sq = y * y;
 #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+            for (int off = 16; off > 0; off >>= 1) sq += leap_shfl_xor32(sq, off);
             if ((d & 31) == 0) sw[d >> 5] = sq;
             __syncthreads();
             const float ss = (sw[0] + sw[1]) + (sw[2] + sw[3]);
@@ -2844,8 +2930,10 @@ __global__ void __launch_bounds__(kHeadDim, 8) leap_q4_conv_l2_gates_shfl_window
     }
 }
 
-#if defined(__MUSA_BUILD__)
-// Wave K (Black Magic 1): Native Raw-FP16 32-CTA x 512T register-resident 0-LMEM GDN kernels on MUSA.
+#endif
+
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+// Wave K (Black Magic 1) / Wave R1-B (ROCm HIP): Native Raw-FP16 32-CTA x 512T register-resident 0-LMEM GDN kernels.
 // Layout: each head stores [128][128] IEEE-754 FP16 in Row-Major [v_row][k_col] (8192 floats = 32 KiB/head).
 // Thread mapping: 4 threads per row (row = tid >> 2 in 0..127, g = tid & 3 in 0..3).
 // Each thread holds 4 named uint4 registers (s0..s3 = 16 half2 = 32 FP16 elements) with 4-way coalesced
@@ -2854,7 +2942,9 @@ __global__ void __launch_bounds__(kHeadDim, 8) leap_q4_conv_l2_gates_shfl_window
 // 32 live f00..f37 FP32 registers across the pred warp reduction (drops VGPR 120-147 -> <=64-80, 0-ULP exact!).
 __device__ __forceinline__ float raw_fp16_dot8_decay(uint4 w, float dc, const float* __restrict__ k8) {
     // Wave X12-A: Block MTGPU LLVM GVN from CSE-hoisting 32 live f0..f31 = v * dc across
-    // the pred warp reduction into raw_fp16_update8_dotq (-32 VGPR, 0-ULP bit-exact!).
+    // the pred warp reduction into raw_fp16_update8_dotq (-16..32 VGPR, 0-ULP bit-exact!).
+    // Note: on AMDGCN dc stays in SGPR (0 VGPR); the cross-reduction CSE barrier lives on
+    // `w` at raw_fp16_update8_dotq entry so LLVM cannot keep 32 unpacked v_cvt_f32_f16 live.
 #if defined(__MUSA_ARCH__)
     asm volatile("" : "+R"(dc));
 #endif
@@ -2890,6 +2980,9 @@ __device__ __forceinline__ float raw_fp16_dot8_decay(uint4 w, float dc, const fl
         p = fmaf(f6, kb.z, p);
         p = fmaf(f7, kb.w, p);
     }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    asm volatile("" : "+v"(p));
+#endif
     return p;
 }
 
@@ -2897,6 +2990,11 @@ __device__ __forceinline__ uint4 raw_fp16_update8_dotq(uint4 w, float dc, float 
                                                        const float* __restrict__ k8,
                                                        const float* __restrict__ q8,
                                                        float& o_acc) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    // Wave R9-D: Block AMDGPU GVN from keeping 32 unpacked v_cvt_f32_f16(s0..s3) FP32 VGPRs
+    // live across the pred ds_swizzle reduction (keeps compact 16-VGPR uint4 s0..s3 live, 0-ULP exact).
+    asm volatile("" : "+v"(w.x), "+v"(w.y), "+v"(w.z), "+v"(w.w));
+#endif
     const float4* k4 = reinterpret_cast<const float4*>(k8);
     const float4* q4 = reinterpret_cast<const float4*>(q8);
     uint4 out_w;
@@ -2925,6 +3023,12 @@ __device__ __forceinline__ uint4 raw_fp16_update8_dotq(uint4 w, float dc, float 
             const __half2 h = __floats2half2_rn(n2, n3);
             out_w.y = *reinterpret_cast<const unsigned int*>(&h);
         }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+        // Wave R14-B: Retire ka/qa + o_acc for w.x/w.y and hold w.z/w.w packed until kb/qb starts
+        // via pure data-dependency barrier (no memory clobber; eliminates 71..83 VGPR cliff on
+        // ROCm clang 23 -> <=64 VGPR, 2 CTA/CU, 0-ULP exact).
+        asm volatile("" : "+v"(out_w.x), "+v"(out_w.y), "+v"(o_acc), "+v"(w.z), "+v"(w.w));
+#endif
     }
     {
         const float4 kb = k4[1];
@@ -2959,6 +3063,10 @@ __device__ __forceinline__ uint4 raw_fp16_update8_dotq(uint4 w, float dc, float 
     asm volatile("" : "+R"(out_w.y));
     asm volatile("" : "+R"(out_w.z));
     asm volatile("" : "+R"(out_w.w));
+#endif
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    // Wave R14-B: Retire kb/qb + o_acc before next s_i starts (zero cross-chunk VGPR overlap, 0-ULP exact).
+    asm volatile("" : "+v"(out_w.z), "+v"(out_w.w), "+v"(o_acc));
 #endif
     return out_w;
 }
@@ -3037,7 +3145,14 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
     const uint32_t d_inner = uint32_t(v_heads) * uint32_t(kHeadDim);
     const uint32_t row_n = uint32_t(2 * k_heads + v_heads) * uint32_t(kHeadDim);
     const uint32_t z_stride_u = uint32_t(z_row_stride);
-    const int loop_rows = (FIXED_ROWS == 0) ? rows : FIXED_ROWS;
+    int loop_rows = (FIXED_ROWS == 0) ? rows : FIXED_ROWS;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    if constexpr (WRITE_PH128 && FIXED_ROWS >= 2) {
+        // Wave R18-B1: Prevent AMDGCN from hoisting FIXED_ROWS>=2 PH128 loop invariants across
+        // iterations (drops head32<F2/F3/F4,P1> from 66/76 -> <=59 VGPR, 0 spill, 2 CTA/CU).
+        asm volatile("" : "+s"(loop_rows));
+    }
+#endif
 
     __half2* sh_h2 = reinterpret_cast<__half2*>(state_h);
     uint4* sp = reinterpret_cast<uint4*>(sh_h2) + std::size_t(row) * 16u;
@@ -3061,6 +3176,13 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
             asm volatile("" : "+R"(t) :: "memory");
 #endif
         }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+        if constexpr (FIXED_ROWS >= 2) {
+            // Wave R14-B: Prevent AMDGCN from overlapping FIXED_ROWS=3,4 induction state across
+            // iterations (drops F3/F4 from 65 -> <=64 VGPR, 0 spill, unlocking 2 CTA/CU).
+            asm volatile("" : "+s"(t));
+        }
+#endif
         const float* qkv_t = qkv_p + uint32_t(t) * row_n;
         float qk_val = 0.0f;
         if (tid < kHeadDim) {
@@ -3142,7 +3264,7 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
                     const float* squares = (tid < kHeadDim) ? s_q : s_k;
                     float ss = (lane < 16) ? musa_fold_sum128_lane(squares, lane) : 0.0f;
 #pragma unroll
-                    for (int off = 1; off <= 8; off <<= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+                    for (int off = 1; off <= 8; off <<= 1) ss += leap_shfl_xor32(ss, off);
                     if (lane == 0) s_warp[tid >> 5] = sqrtf(ss + eps);
                 }
                 // The barrier below publishes both denominators before any thread overwrites the squares.
@@ -3151,7 +3273,7 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
                 if (tid < 2 * kHeadDim) {
                     float sq = qk_val * qk_val;
 #pragma unroll
-                    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+                    for (int off = 16; off > 0; off >>= 1) sq += leap_shfl_xor32(sq, off);
                     if ((tid & 31) == 0) s_warp[tid >> 5] = sq;
                 }
             }
@@ -3219,8 +3341,8 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
         __syncthreads();
         pred = s_out[row] + s_red1[row];
 #else
-        pred += __shfl_xor_sync(0xffffffffu, pred, 1);
-        pred += __shfl_xor_sync(0xffffffffu, pred, 2);
+        pred += leap_shfl_xor32(pred, 1);
+        pred += leap_shfl_xor32(pred, 2);
 #endif
 
         const float delta = (s_v[row] - pred) * sh;
@@ -3265,8 +3387,8 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
         }
         __syncthreads();
 #else
-        o += __shfl_xor_sync(0xffffffffu, o, 1);
-        o += __shfl_xor_sync(0xffffffffu, o, 2);
+        o += leap_shfl_xor32(o, 1);
+        o += leap_shfl_xor32(o, 2);
 
         if (g == 0) s_out[row] = o;
         __syncthreads();
@@ -3278,7 +3400,7 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
             o_val = s_out[tid];
             float o_sq = o_val * o_val;
 #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) o_sq += __shfl_xor_sync(0xffffffffu, o_sq, off);
+            for (int off = 16; off > 0; off >>= 1) o_sq += leap_shfl_xor32(o_sq, off);
             if ((tid & 31) == 0) s_warp[8 + (tid >> 5)] = o_sq;
         }
         __syncthreads();
@@ -3312,6 +3434,64 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
                 }
                 __syncthreads();
                 if (tid < 32) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                    // Wave R18-B1: HIP Wave32 single-load shuffle reduction for 128-dim head amax & sum
+                    // (eliminates 32x32 O(32) scan, drops VGPR <= 59, 0 spill, 0 rcpf, bit-exact 0-ULP).
+                    const float4* const so4 = reinterpret_cast<const float4*>(s_out);
+                    const float4 qv = so4[tid];
+                    float am = fmaxf(fmaxf(fabsf(qv.x), fabsf(qv.y)),
+                                     fmaxf(fabsf(qv.z), fabsf(qv.w)));
+                    am = fmaxf(am, __shfl_xor(am, 16, 32));
+                    am = fmaxf(am, __shfl_xor(am, 8, 32));
+                    am = fmaxf(am, __shfl_xor(am, 4, 32));
+                    am = fmaxf(am, __shfl_xor(am, 2, 32));
+                    am = fmaxf(am, __shfl_xor(am, 1, 32));
+                    const float amax = am;
+                    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+#if defined(__clang__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                    uint32_t packed = 0x80808080u;
+                    uint32_t lsum = 4u * 128u;
+                    if (amax > 0.0f) {
+                        auto q_byte = [&](float v) -> uint32_t {
+                            int q = int(rintf(v * inv));
+                            q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
+                            return uint32_t(q + 128);
+                        };
+                        uint32_t b = q_byte(qv.x);
+                        packed = b;
+                        lsum = b;
+                        b = q_byte(qv.y);
+                        packed |= (b << 8);
+                        lsum += b;
+                        b = q_byte(qv.z);
+                        packed |= (b << 16);
+                        lsum += b;
+                        b = q_byte(qv.w);
+                        packed |= (b << 24);
+                        lsum += b;
+                    }
+                    lsum += __shfl_xor(lsum, 16, 32);
+                    lsum += __shfl_xor(lsum, 8, 32);
+                    lsum += __shfl_xor(lsum, 4, 32);
+                    lsum += __shfl_xor(lsum, 2, 32);
+                    lsum += __shfl_xor(lsum, 1, 32);
+                    auto* base_u8 = static_cast<uint8_t*>(q8_p);
+                    const uint32_t ph_tot = (ph128_total_rows > 0) ? uint32_t(ph128_total_rows) : uint32_t(loop_rows);
+                    const uint32_t ph_row = uint32_t(ph128_row_base + t);
+                    const uint32_t dst_u32_off = (ph_row * d_inner + uint32_t(h) * uint32_t(kHeadDim)) >> 2;
+                    reinterpret_cast<uint32_t*>(base_u8)[dst_u32_off + uint32_t(tid)] = packed;
+                    if (tid == 0) {
+                        const uint32_t h_sum = lsum;
+                        const float hsc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+                        const uint32_t h_slot = ph_row * uint32_t(v_heads) + uint32_t(h);
+                        const uint32_t sc_off = ph_tot * d_inner;
+                        const uint32_t bi_off = ph_tot * (d_inner + uint32_t(v_heads) * uint32_t(sizeof(float)));
+                        reinterpret_cast<float*>(base_u8 + sc_off)[h_slot] = hsc;
+                        reinterpret_cast<int32_t*>(base_u8 + bi_off)[h_slot] = int32_t(131072u - (h_sum << 3));
+                    }
+#else
                     const float4* const so4 = reinterpret_cast<const float4*>(s_out);
                     float am = 0.0f;
                     for (int k = 0; k < 32; ++k) {
@@ -3362,6 +3542,7 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
                         reinterpret_cast<float*>(base_u8 + sc_off)[h_slot] = hsc;
                         reinterpret_cast<int32_t*>(base_u8 + bi_off)[h_slot] = int32_t(131072u - (h_sum << 3));
                     }
+#endif
                 }
             }
         }
@@ -3415,8 +3596,8 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
                 float qsum = val;
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) {
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-                    qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+                    amax = fmaxf(amax, leap_shfl_xor32(amax, off));
+                    qsum += leap_shfl_xor32(qsum, off);
                 }
                 auto* blocks = static_cast<LeapQ8Block*>(q8_p) + out_base / 32;
                 const float d_q = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
@@ -3509,6 +3690,9 @@ __global__ void __launch_bounds__(512, 2) leap_q4_gdn_raw_fp16_head32_512_musa_k
         USE_SEQS ? std::size_t(0) : snap_stride, snaps);
 }
 
+#endif
+
+#if defined(__MUSA_BUILD__)
 // Wave M10-Q3: Zero-atomic, zero-SLC-barrier 1-pass Split-V GDN Raw-FP16 state kernel.
 // Wave CDM-14: SMEM `s_args` parking + `FIXED_ROWS=2` specialization drops Split-V VGPRs from
 // ~100 -> <=64 (restoring full 2/4 CTA/MP occupancy on mp_21) while preserving 0 LMEM, 0 atomics,
@@ -3928,6 +4112,9 @@ leap_q4_gdn_fp16_splitv_scaled_musa_kernel(
     }
 }
 
+#endif
+
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 // Wave M8-B2 + Wave M10-S4B + Wave X8-B2: 4-slot scalar multi-seq kernel (0 dynamic array indexing ->
 // 0 B LMEM, 0-ULP!). INLINE_L2_QK=true enables O-07 seqs4 state-only path; WRITE_PH128=true fuses
 // per-head 128-element compact U8 quantization for b4/b8 (eliminating 30x/beat fast_quant_compact_u8).
@@ -3976,6 +4163,9 @@ __global__ void __launch_bounds__(512, 2) leap_q4_gdn_fp16_head32_512_seqs4_musa
         first, total_rows);
 }
 
+#endif
+
+#if defined(__MUSA_BUILD__)
 // Wave X11-A: 4-Byte d_parity 2-Bank GDN FP16 state ping-pong kernel (0 cold-record penalty, 0-ULP).
 // When rows == 1 (even with parity == 1 and non-null bank1), reads/writes cur_base in-place and
 // NEVER touches alt_base (eliminates wlen==1 && parity==1 stale-bank0 pitfall).
@@ -4076,9 +4266,12 @@ __global__ void __launch_bounds__(256, 4) leap_q4_ple_conv_res_seqs4_dparity_mus
     for (int r = 0; r < hlen; ++r) cur_hc[r] = h[r];
 }
 
-// Wave M10-A2: 8-slot scalar multi-seq kernel for B=8 No-Draft (5..8 seqs/card, 0 dynamic array indexing ->
-// eliminates 32-slot 248 VGPR cliff, 0 B LMEM, streaming FP16 0-ULP!).
-template <bool WRITE_Q8 = true>
+#endif
+
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+// Wave M10-A2 + Wave R12-C: 8-slot scalar multi-seq kernel for B=8 (1..8 seqs/card, 0 dynamic array indexing ->
+// eliminates 32-slot 248 VGPR cliff, 0 B LMEM, streaming FP16 0-ULP; INLINE_L2_QK pairs with O-07 seqs8!).
+template <bool WRITE_Q8 = true, bool INLINE_L2_QK = false>
 __global__ void __launch_bounds__(512, 2) leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel(
     const float* __restrict__ qkv,
     const float* __restrict__ decay,
@@ -4113,11 +4306,53 @@ __global__ void __launch_bounds__(512, 2) leap_q4_gdn_fp16_head32_512_seqs8_musa
         q8_p = out_q8 ? (static_cast<LeapQ8Block*>(out_q8) + (std::size_t(first) * d_inner) / 32) : nullptr;
     }
 
-    leap_q4_gdn_raw_fp16_head32_512_musa_body<false, WRITE_Q8>(
+    leap_q4_gdn_raw_fp16_head32_512_musa_body<INLINE_L2_QK, WRITE_Q8, false, 0, false>(
         qkv_p, dec_p, shr_p, state_h, out_p, z_p, z_row_stride, o_norm, q8_p,
         h, k_heads, v_heads, rows, eps, output_sigmoid, snap_base, 0u, snaps);
 }
 
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+// Wave R18-B1: HIP-only multi-seq (seqs.n <= 8) PerHead128 fused GDN kernel.
+// Keeps legacy seqs8_musa_kernel 2-param template ABI untouched and passes out=nullptr
+// to eliminate 30-layer e->gated_ FP32 writeback + 30x fast_quant_compact_u8 launches.
+__global__ void __launch_bounds__(512, 2) leap_q4_gdn_fp16_head32_512_seqs8_ph128_hip_kernel(
+    const float* __restrict__ qkv,
+    const float* __restrict__ decay,
+    const float* __restrict__ share,
+    SeqBatch8 seqs8,
+    const float* __restrict__ z_base,
+    std::size_t z_row_stride,
+    const float* __restrict__ o_norm,
+    void* __restrict__ out_q8,
+    int k_heads, int v_heads,
+    float eps, bool output_sigmoid,
+    int total_rows) {
+    const int s = int(blockIdx.y);
+    if (s >= seqs8.n) return;
+    const int h = int(blockIdx.x);
+    const std::size_t row_n = (2 * std::size_t(k_heads) + std::size_t(v_heads)) * kHeadDim;
+
+    const int first = seq8_first(seqs8, s);
+    const int rows = seq8_rows(seqs8, s);
+    float* state_base = seq8_state(seqs8, s);
+    float* snap_base = seq8_snap(seqs8, s);
+    float* state_h = state_base + std::size_t(h) * kRawFp16HeadFloats;
+    const unsigned snaps = snap_base ? 1u : 0u;
+    const float* qkv_p = qkv + std::size_t(first) * row_n;
+    const float* dec_p = decay + std::size_t(first) * std::size_t(v_heads);
+    const float* shr_p = share + std::size_t(first) * std::size_t(v_heads);
+    const float* z_p = z_base + std::size_t(first) * z_row_stride;
+
+    leap_q4_gdn_raw_fp16_head32_512_musa_body<true, false, false, 0, true>(
+        qkv_p, dec_p, shr_p, state_h, nullptr, z_p, z_row_stride, o_norm, out_q8,
+        h, k_heads, v_heads, rows, eps, output_sigmoid, snap_base, 0u, snaps,
+        first, total_rows);
+}
+#endif
+
+#endif
+
+#if defined(__MUSA_BUILD__)
 // Wave K (Road 2A): Single-launch 32-CTA x 512T fully-fused GDN Mega kernel on MUSA.
 // Fuses conv4 + SiLU + L2 norm + alpha/beta gates + Raw-FP16 recurrence + RMSNorm + o_norm +
 // output_gate(z) + optional Q8_1 + past/state snapshots into ONE kernel (0 qkv_tmp/alpha_tmp/beta_tmp
@@ -5691,7 +5926,6 @@ inline void launch_musa_gdn_splitv_mega(
         }
     }
 }
-#endif
 
 // Wave J4: Zero-LMEM 32x512T skinny multi-row GDN window kernel on MUSA (rows in 2..8):
 //   - Replaces 132 B/thread LMEM + 22 KiB SMEM leap_gdn_state_kernel AND leap_q4_out_sigmoid_quant_kernel!
@@ -6188,13 +6422,13 @@ __device__ __forceinline__ void leap_q4_conv_norm_gates_seq_body(
     const std::size_t qg_stride = conv_dim + d_inner;
     const int c = g * kHeadDim + tid;
     float* p = past_seq + std::size_t(3) * c;
-    const float* w = conv_w + std::size_t(4) * c;
+    const float4 w4 = reinterpret_cast<const float4*>(conv_w)[c];
     float s0 = p[0], s1 = p[1], s2 = p[2];
     __shared__ float part[4];
     for (int r = 0; r < cnt; ++r) {
         const std::size_t row = static_cast<std::size_t>(first + r);
         const float x = qkv_gate[row * qg_stride + c];
-        const float y = s0 * w[0] + s1 * w[1] + s2 * w[2] + x * w[3];
+        const float y = s0 * w4.x + s1 * w4.y + s2 * w4.z + x * w4.w;
         const float act = y * dev_sigmoid(y);
         s0 = s1;
         s1 = s2;
@@ -6205,12 +6439,18 @@ __device__ __forceinline__ void leap_q4_conv_norm_gates_seq_body(
             ps[1] = s1;
             ps[2] = s2;
         }
-        if (g < k_heads) {
+        if (g < 2 * k_heads) {
             const float sq = block_sum_128(act * act, part);
-            qkv_tmp[row * conv_dim + c] = act / sqrtf(sq + norm_eps) * (1.0f / sqrtf(float(kHeadDim)));
-        } else if (g < 2 * k_heads) {
-            const float sq = block_sum_128(act * act, part);
-            qkv_tmp[row * conv_dim + c] = act / sqrtf(sq + norm_eps);
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__MUSA_BUILD__)
+            constexpr float kInvSqrtHeadDim = 0.08838834764831845f; // bit-exact 1.0f / sqrtf(128.0f)
+            float out_v = act * rsqrtf(sq + norm_eps);
+            if (g < k_heads) out_v *= kInvSqrtHeadDim;
+            qkv_tmp[row * conv_dim + c] = out_v;
+#else
+            float out_v = act / sqrtf(sq + norm_eps);
+            if (g < k_heads) out_v *= (1.0f / sqrtf(float(kHeadDim)));
+            qkv_tmp[row * conv_dim + c] = out_v;
+#endif
         } else {
             qkv_tmp[row * conv_dim + c] = act;
             if (tid == 0) {
@@ -6260,7 +6500,7 @@ __global__ void __launch_bounds__(kHeadDim) leap_q4_conv_norm_gates_seqs_kernel(
         seqs.first[seq], seqs.rows[seq], qkv_tmp, alpha_tmp, beta_tmp, dt, a, n_head, k_heads, norm_eps, rank);
 }
 
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 // Wave M8-B2: 4-slot scalar conv+norm+gates kernel (0 dynamic array indexing -> drops VGPR 254 -> ~25, 0 B LMEM, 0-ULP!).
 __global__ void __launch_bounds__(kHeadDim) leap_q4_conv_norm_gates_seqs4_kernel(
     const float* __restrict__ qkv_gate,
@@ -6387,9 +6627,17 @@ __device__ __forceinline__ float2 verify_qk_squares(float q, float k) {
     __shared__ float2 partials[kHeadDim / 32];
     const int lane = threadIdx.x % LEAP_WARP_SIZE, wave = threadIdx.x / LEAP_WARP_SIZE;
     q *= q; k *= k;
-    for (int off = LEAP_WARP_SIZE / 2; off; off /= 2) {
-        q += __shfl_xor(q, off, LEAP_WARP_SIZE);
-        k += __shfl_xor(k, off, LEAP_WARP_SIZE);
+    if (LEAP_WARP_SIZE == 32) {
+        q += leap_shfl_xor32(q, 16); k += leap_shfl_xor32(k, 16);
+        q += leap_shfl_xor32(q, 8);  k += leap_shfl_xor32(k, 8);
+        q += leap_shfl_xor32(q, 4);  k += leap_shfl_xor32(k, 4);
+        q += leap_shfl_xor32(q, 2);  k += leap_shfl_xor32(k, 2);
+        q += leap_shfl_xor32(q, 1);  k += leap_shfl_xor32(k, 1);
+    } else {
+        for (int off = LEAP_WARP_SIZE / 2; off; off /= 2) {
+            q += __shfl_xor(q, off, LEAP_WARP_SIZE);
+            k += __shfl_xor(k, off, LEAP_WARP_SIZE);
+        }
     }
     if (lane == 0) partials[wave] = {q, k};
     __syncthreads();
@@ -6483,7 +6731,7 @@ __global__ void __launch_bounds__(kStateThreads) leap_verify_state_kernel(Batch 
 
 __device__ __forceinline__ float verify_wave_square_sum(float x) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1030__)
-    x += __shfl_xor(x, 16, 32);
+    x += leap_shfl_xor32(x, 16);
     x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x128, 15, 15, false)); // row_ror:8
     return skinny_row_sum<true>(x);
 #else
@@ -6911,8 +7159,8 @@ __device__ __forceinline__ void leap_chain_finish(PackedHead* dst, const PackedH
 #pragma unroll
         for (int i = 0; i < width; ++i) {
             float a = isfinite(c[i]) ? fabsf(c[i]) : 0.0f;
-            a += __shfl_xor(a, 8, 32);
-            a += __shfl_xor(a, 16, 32);
+            a += leap_shfl_xor32(a, 8);
+            a += leap_shfl_xor32(a, 16);
             if (tid % 32 < kRowLanes) partial[tid / 128][(lane * width + i) ^ lane][tid / 32 % 4] = a;
         }
         __syncthreads();
@@ -9037,19 +9285,19 @@ void leap_q4_ple_conv_res_verify_device(const PleVerifyPlan* plan, int slots, fl
 
 namespace {
 __device__ __forceinline__ float ple_block_sum_256(float v, float* part) {
-    v += __shfl_xor_sync(0xffffffffu, v, 16);
-    v += __shfl_xor_sync(0xffffffffu, v, 8);
-    v += __shfl_xor_sync(0xffffffffu, v, 4);
-    v += __shfl_xor_sync(0xffffffffu, v, 2);
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += leap_shfl_xor32(v, 16);
+    v += leap_shfl_xor32(v, 8);
+    v += leap_shfl_xor32(v, 4);
+    v += leap_shfl_xor32(v, 2);
+    v += leap_shfl_xor32(v, 1);
     const int tid = int(threadIdx.x);
     if ((tid & 31) == 0) part[tid >> 5] = v;
     __syncthreads();
     float tot = 0.0f;
     if (tid < 8) tot = part[tid];
-    tot += __shfl_xor_sync(0xffffffffu, tot, 4);
-    tot += __shfl_xor_sync(0xffffffffu, tot, 2);
-    tot += __shfl_xor_sync(0xffffffffu, tot, 1);
+    tot += leap_shfl_xor32(tot, 4);
+    tot += leap_shfl_xor32(tot, 2);
+    tot += leap_shfl_xor32(tot, 1);
     if (tid == 0) part[0] = tot;
     __syncthreads();
     return part[0];
@@ -9199,7 +9447,7 @@ void leap_gdn_upgrade_from_fp32(
     check_hip(hipGetLastError(), "leap_gdn_upgrade_from_fp32");
 }
 
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 void leap_gdn_raw_fp16_to_fp32(
     const float* src_fp16,
     float* dst_fp32,
@@ -9210,9 +9458,11 @@ void leap_gdn_raw_fp16_to_fp32(
     require_arg(dim == kHeadDim, "leap_gdn_raw_fp16_to_fp32: requires dim == 128");
     require_arg(src_fp16 != nullptr && dst_fp32 != nullptr && src_fp16 != dst_fp32,
                 "leap_gdn_raw_fp16_to_fp32: requires non-null non-aliasing src_fp16 and dst_fp32");
+#if defined(__MUSA_BUILD__)
     if (musa_gdn_mega_fused_enabled()) {
         (void)musa_gdn_pair_barrier(64, stream);
     }
+#endif
     const hipStream_t st = as_stream(stream);
     leap_gdn_raw_fp16_to_fp32_musa_kernel<<<static_cast<unsigned>(v_heads), 512, 0, st>>>(src_fp16, dst_fp32);
     check_hip(hipGetLastError(), "leap_gdn_raw_fp16_to_fp32");
@@ -9233,10 +9483,12 @@ void leap_gdn_fp32_to_raw_fp16(
     check_hip(hipGetLastError(), "leap_gdn_fp32_to_raw_fp16");
 }
 
+#if defined(__MUSA_BUILD__)
 void leap_gdn_raw_fp16_prewarm_barrier(int k_heads, void* stream) {
     (void)musa_gdn_pair_barrier(k_heads, stream);
     (void)musa_gdn_split_ws(kMaxSplitVHeads, k_heads, stream);
 }
+#endif
 
 void leap_q4_gdn_raw_fp16_decode_fused(
     const float* qkv_gate,
@@ -9274,6 +9526,7 @@ void leap_q4_gdn_raw_fp16_decode_fused(
     const unsigned sn_s = snap_state ? snaps : 0u;
     const hipStream_t st = as_stream(stream);
 
+#if defined(__MUSA_BUILD__)
     if (musa_gdn_mega_fused_enabled() &&
         rows >= 1 && rows <= 8 &&
         v_heads >= 16 && (v_heads % k_heads) == 0 && k_heads <= 64) {
@@ -9308,6 +9561,7 @@ void leap_q4_gdn_raw_fp16_decode_fused(
             return;
         }
     }
+#endif
 
     if (rows == 1) {
         leap_q4_conv_l2_gates_shfl_musa_kernel<false><<<conv_heads, kHeadDim, 0, st>>>(
@@ -9319,6 +9573,7 @@ void leap_q4_gdn_raw_fp16_decode_fused(
             k_heads, v_heads, rows, eps, snap_past, stride, sn_p, nullptr, 0);
     }
     const SeqBatch empty_seqs{};
+#if defined(__MUSA_BUILD__)
     if (split_mode > 0 && v_heads <= kMaxSplitVHeads) {
         const GdnSplitWs* ws = (split_mode >= 2 && rows <= kMaxSplitRows)
             ? musa_gdn_split_ws(v_heads, k_heads, stream) : nullptr;
@@ -9326,7 +9581,9 @@ void leap_q4_gdn_raw_fp16_decode_fused(
             split_mode, qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs,
             out, qkv_gate + conv_dim, qg_stride, o_norm, out_xq,
             k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s, ws, st);
-    } else {
+    } else
+#endif
+    {
         if (out_xq != nullptr) {
             leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, false, true><<<v_heads, 512, 0, st>>>(
                 qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,
@@ -9340,8 +9597,13 @@ void leap_q4_gdn_raw_fp16_decode_fused(
     check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_decode_fused");
 }
 
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 bool leap_q4_gdn_raw_fp16_conv_epilogue_allowed() noexcept {
+#if defined(__MUSA_BUILD__)
     return !musa_gdn_mega_fused_enabled() && musa_gdn_split_v_mode() == 0;
+#else
+    return true;
+#endif
 }
 
 static inline bool musa_gdn_fp16_fixed_rows_enabled() noexcept {
@@ -9444,7 +9706,9 @@ void leap_q4_gdn_raw_fp16_state_only_r1(
         qkv_gate, qkv_tmp, alpha_tmp, beta_tmp, state_fp16, o_norm, out, out_xq,
         s_dim, v_heads, k_heads, 1, eps, stream, snap_state, stride, snaps, output_sigmoid, write_ph128);
 }
+#endif
 
+#if defined(__MUSA_BUILD__)
 void leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
     const float* qkv_gate,
     const float* qkv_tmp,
@@ -9525,6 +9789,7 @@ void leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
     }
     check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN");
 }
+#endif
 
 void leap_q4_gdn_raw_fp16_step_seqs_fused(
     const float* qkv_gate,
@@ -9561,7 +9826,9 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
     const std::size_t qg_stride = conv_dim + d_inner;
     const float* z = qkv_gate + conv_dim;
     const hipStream_t st = as_stream(stream);
+#if defined(__MUSA_BUILD__)
     const int split_mode = musa_gdn_split_v_mode();
+#endif
 
     SeqConvBatch conv_batch{};
     for (int i = 0; i < seqs.n; ++i) {
@@ -9578,6 +9845,7 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
         auto* q8_0 = out_q8 ? static_cast<LeapQ8Block*>(out_q8) + (row0 * d_inner) / 32 : nullptr;
         const unsigned sn_p = conv_batch.snap[0] ? 1u : 0u;
         const unsigned sn_s = seqs.snap[0] ? 1u : 0u;
+#if defined(__MUSA_BUILD__)
         if (musa_gdn_mega_fused_enabled() &&
             v_heads >= 16 && (v_heads % k_heads) == 0 && k_heads <= 64) {
             if (std::uint32_t* pair_bar = musa_gdn_pair_barrier(k_heads, stream)) {
@@ -9601,17 +9869,21 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
                 return;
             }
         }
+#endif
         const SeqBatch empty_seqs{};
         leap_q4_conv_l2_gates_shfl_musa_kernel<false><<<conv_heads, kHeadDim, 0, st>>>(
             qg0, ba0, conv_w, conv_batch.past[0], qkv_tmp, alpha_tmp, beta_tmp, dt, a,
             k_heads, v_heads, norm_eps, conv_batch.snap[0], 0u, sn_p, nullptr, 0);
+#if defined(__MUSA_BUILD__)
         if (split_mode > 0 && v_heads <= kMaxSplitVHeads) {
             const GdnSplitWs* ws = (split_mode >= 2) ? musa_gdn_split_ws(v_heads, k_heads, stream) : nullptr;
             launch_musa_gdn_splitv(
                 split_mode, qkv_tmp, alpha_tmp, beta_tmp, seqs.state[0], empty_seqs,
                 out0, z0, qg_stride, o_norm, q8_0,
                 k_heads, v_heads, 1, norm_eps, output_sigmoid, seqs.snap[0], 0u, sn_s, ws, st);
-        } else {
+        } else
+#endif
+        {
             if (q8_0 != nullptr) {
                 leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, false, true><<<v_heads, 512, 0, st>>>(
                     qkv_tmp, alpha_tmp, beta_tmp, seqs.state[0], empty_seqs, out0, z0, qg_stride,
@@ -9646,6 +9918,7 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
             qkv_gate, beta_alpha, conv_w, conv_batch, seqs, qkv_tmp, alpha_tmp, beta_tmp,
             dt, a, v_heads, k_heads, norm_eps, 0);
     }
+#if defined(__MUSA_BUILD__)
     if (split_mode > 0) {
         bool has_snap = false;
         for (int i = 0; i < seqs.n; ++i) {
@@ -9676,7 +9949,9 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
                     k_heads, v_heads, 0, norm_eps, output_sigmoid, nullptr, 0u, 0u, nullptr, nullptr);
             }
         }
-    } else if (use_seqs4) {
+    } else
+#endif
+    if (use_seqs4) {
         if (out_q8 != nullptr) {
             leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
                 qkv_tmp, alpha_tmp, beta_tmp, seqs4, out, z, qg_stride,
@@ -9710,6 +9985,7 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
     check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_step_seqs_fused");
 }
 
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 void leap_q4_gdn_raw_fp16_state_only_seqs4(
     const float* qkv_gate,
     const float* qkv_tmp,
@@ -9755,6 +10031,59 @@ void leap_q4_gdn_raw_fp16_state_only_seqs4(
     check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_state_only_seqs4");
 }
 
+void leap_q4_gdn_raw_fp16_state_only_seqs8(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    const SeqBatch& seqs,
+    const float* o_norm,
+    float* out,
+    void* out_xq,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    bool output_sigmoid,
+    bool write_ph128) {
+    if (rows <= 0 || seqs.n <= 0) return;
+    require_arg(s_dim == kHeadDim, "leap_q4_gdn_raw_fp16_state_only_seqs8: requires dim == 128");
+    require_arg(v_heads > 0 && k_heads > 0 && seqs.n <= 8,
+                "leap_q4_gdn_raw_fp16_state_only_seqs8: requires 1 <= seqs.n <= 8");
+    const std::size_t conv_dim = (2 * std::size_t(k_heads) + std::size_t(v_heads)) * std::size_t(kHeadDim);
+    const std::size_t d_inner = std::size_t(v_heads) * std::size_t(kHeadDim);
+    const std::size_t qg_stride = conv_dim + d_inner;
+    const float* z = qkv_gate + conv_dim;
+    const hipStream_t st = as_stream(stream);
+    const SeqBatch8 seqs8 = pack_seq_batch8(seqs);
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    if (write_ph128) {
+        require_arg(out_xq != nullptr,
+                    "leap_q4_gdn_raw_fp16_state_only_seqs8: write_ph128 requires non-null out_xq");
+        leap_q4_gdn_fp16_head32_512_seqs8_ph128_hip_kernel<<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, seqs8, z, qg_stride,
+            o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
+    } else
+#else
+    require_arg(!write_ph128,
+                "leap_q4_gdn_raw_fp16_state_only_seqs8: write_ph128 is only supported on HIP");
+#endif
+    if (out_xq != nullptr) {
+        leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel<true, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, seqs8, out, z, qg_stride,
+            o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid);
+    } else {
+        leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel<false, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+            qkv_tmp, alpha_tmp, beta_tmp, seqs8, out, z, qg_stride,
+            o_norm, nullptr, k_heads, v_heads, eps, output_sigmoid);
+    }
+    check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_state_only_seqs8");
+}
+#endif
+
+#if defined(__MUSA_BUILD__)
 void leap_q4_gdn_raw_fp16_state_only_seqs4_dparity(
     const float* qkv_gate,
     const float* qkv_tmp,
@@ -9821,6 +10150,7 @@ void leap_q4_ple_conv_res_seqs4_dparity(
         conv_in, gated, w_conv, seqs4, d_parity, hidden, channels, conv_k, dil);
     check_hip(hipGetLastError(), "leap_q4_ple_conv_res_seqs4_dparity");
 }
+#endif
 
 void leap_gdn_raw_fp16_step(
     float* qkv,
@@ -9851,12 +10181,15 @@ void leap_gdn_raw_fp16_step(
     const unsigned sn = snap_state ? snaps : 0u;
     const hipStream_t st = as_stream(stream);
     const SeqBatch empty_seqs{};
+#if defined(__MUSA_BUILD__)
     if (musa_gdn_mega_fused_enabled()) {
         (void)musa_gdn_pair_barrier(k_heads, stream);
     }
+#endif
 
     leap_gdn_norm_kernel<true><<<static_cast<unsigned>(rows * k_heads), kHeadDim, 0, st>>>(
         qkv, k_heads, row_n, eps, alpha, beta, dt, a, v_heads);
+#if defined(__MUSA_BUILD__)
     const int split_mode = musa_gdn_split_v_mode();
     if (split_mode > 0 && v_heads <= kMaxSplitVHeads) {
         const GdnSplitWs* ws = (split_mode >= 2 && rows <= kMaxSplitRows)
@@ -9865,7 +10198,9 @@ void leap_gdn_raw_fp16_step(
             split_mode, qkv, alpha, beta, state_fp16, empty_seqs,
             out, z, d_inner, o_norm, out_q8,
             k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn, ws, st);
-    } else {
+    } else
+#endif
+    {
         leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false><<<v_heads, 512, 0, st>>>(
             qkv, alpha, beta, state_fp16, empty_seqs, out, z, d_inner, o_norm, out_q8,
             k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn);
