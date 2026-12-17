@@ -1980,7 +1980,7 @@ LiveOut run_ref(const CaseCfg& cfg, const CaseData& d) {
             }
         }
         if (float* dst_snap = leap_snap_of(r.snap.data(), snap_stride, cfg.snaps, t)) {
-            std::memcpy(dst_snap, r.state.data(), snap_stride * sizeof(float));
+            std::memcpy(dst_snap + std::size_t(d.h) * kRawFp16HeadFloats, r.state.data(), snap_stride * sizeof(float));
         }
     }
     return r;
@@ -2339,7 +2339,8 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
             }
             __syncthreads();
         }
-        if (float* dst_snap = leap_snap_of(snap_state_h, snap_stride, snaps, t)) {
+        if (snap_state_h && leap_snap_hit(snaps, t)) {
+            float* dst_snap = snap_state_h + std::size_t(h) * kRawFp16HeadFloats + leap_snap_off(snap_stride, snaps, t);
             uint4* snp = reinterpret_cast<uint4*>(dst_snap) + std::size_t(row) * 16u;
             snp[g] = s0; snp[4 + g] = s1; snp[8 + g] = s2; snp[12 + g] = s3;
         }
