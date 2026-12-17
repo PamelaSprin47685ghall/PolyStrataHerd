@@ -41,8 +41,8 @@ __device__ __forceinline__ void quantize(float v, int i, block_q8_1* q) {
     q[i / lanes].qs[i % lanes] = q8_1_quant(v, d, peak);
     if (i % lanes == 0) q[i / lanes].ds = q8_1_ds(d, sum);
 }
-#if defined(__MUSA_BUILD__)
-// Wave 18: 4-way/8-way folded SMEM reduction helpers for MTT S80 (mp_21, warpSize=128).
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+// Wave 18: 4-way/8-way folded SMEM reduction helpers for MTT S80 (mp_21, warpSize=128) & ROCm Q4 helpers.
 // Cuts CTA-wide __syncthreads() barriers by 50%-67% vs 2-way binary trees while remaining
 // 100% bank-conflict-free (lane 0..7 read strided by 8 across 32 banks) with zero __shfl.
 __device__ __forceinline__ float musa_smem_sum8(const float* p) {

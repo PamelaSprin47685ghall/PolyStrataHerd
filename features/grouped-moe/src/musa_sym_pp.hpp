@@ -61,20 +61,23 @@ struct SymEp2Context {
     void** d_slots[2] = {nullptr, nullptr};
 };
 
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 
-// Environment configuration queries (MUSA-only)
+// Environment configuration queries
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+bool sym_pp_parse_rocm_env_value(const char* v) noexcept;
+#endif
 bool sym_pp_enabled_by_env() noexcept;
 bool sym_ep2_enabled_by_env() noexcept;
 bool sym_split_lmhead_enabled_by_env() noexcept;
 bool sym_pp_gpu0_draft_enabled_by_env() noexcept;
 int sym_tiktok_burst() noexcept;
 
-// Runtime lifecycle (idempotent; enables 0<->1 BAR2 P2P, creates 2-Engine DMA streams,
-// 2-slot double-buffered mailboxes, and registers atexit/set_terminate cleanup hooks).
+// Runtime lifecycle (idempotent; MUSA uses BAR2 P2P + 2-Engine DMA, HIP uses canPeer=0 Coherent-Host mailboxes).
 bool sym_pp_init_runtime(bool with_ep2 = false) noexcept;
 bool sym_pp_is_ready() noexcept;
 bool sym_ep2_is_ready() noexcept;
+void sym_pp_cleanup_all() noexcept;
 
 // Double-buffered pinned host staging for zero-stall async H2D in continuous Tik-Tok.
 float* sym_pp_host_r(int slot, size_t min_floats) noexcept;
@@ -116,6 +119,7 @@ bool sym_pp_recv_hn_on_gpu0_async(int slot, float* hn0, size_t bytes, void* st0)
 // Direct DMA D2D synchronous handoff for large single-stream eval/prefill (bypasses host copy).
 bool sym_pp_copy_r_direct_d2d(const float* r0, void* st0, float* r1, void* st1, size_t bytes) noexcept;
 
+#if defined(__MUSA_BUILD__)
 // Wave M1B (O-22) + Wave M3 (O-22b/22c): Single-stream dual-S80 split U3 lm_head (1940+1940).
 bool sym_lmhead_split_ensure(const ImmaU4DenseMeta& w_gpu1) noexcept;
 bool sym_lmhead_launch_gpu0(int rows, int logical_n_out, float out_scale, void* st0,
@@ -125,23 +129,27 @@ bool sym_lmhead_run_gpu1(const ImmaU4DenseMeta& w_gpu1, const float* x_gpu1, int
                          void* scratch, size_t scratch_bytes, void* st1,
                          int split_blocks_override = 0) noexcept;
 void sym_lmhead_abort_gpu0_wait(void* st1) noexcept;
+#endif
 
 // Wave M4-E1 + Wave N4-A + Wave X9-B: Multi-row Batched blk.40 MTP draft helpers (m in [1..8] non-contiguous seqs).
-struct SymMtpHPtrs {
+struct SymMtpHPtrs4 {
     const float* p[4];
 };
+#if defined(__MUSA_BUILD__)
+using SymMtpHPtrs = SymMtpHPtrs4;
+#endif
 struct SymMtpHPtrs8 {
     const float* p[8];
 };
 struct SymMtpHPtrs16 {
     const float* p[16];
 };
-bool sym_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs h_ptrs,
+bool sym_mtp_eh_concat_ptrs(const float* e, SymMtpHPtrs4 h_ptrs,
                             const float* w_enorm, const float* w_hnorm,
                             float* eh_in, int n_embd, int hc, int m, float eps,
                             void* stream) noexcept;
 // Wave N4-A (X-Ray Mine B): Device-side 4-pointer table staged outside DRBT graph (0 copy2, 0 graph-key blowup!).
-bool sym_pp_stage_drbt_hptrs(int slot, const SymMtpHPtrs& h_ptrs, void* st1,
+bool sym_pp_stage_drbt_hptrs(int slot, const SymMtpHPtrs4& h_ptrs, void* st1,
                              const float* const** out_d_ptrs) noexcept;
 // Wave X9-B: Device-side 8-pointer table staged outside DRW2B merged graph (hit_n + sub_m <= 8, 0 graph-key blowup!).
 bool sym_pp_stage_drw2b_hptrs(int slot, const SymMtpHPtrs8& h_ptrs, int count, void* st1,
@@ -188,6 +196,7 @@ bool sym_pp_dev_embed_from_pick(int dev, const void* src_pick_likeliest, float* 
                                 long long* at_io, int src_at_row, void* stream) noexcept;
 void sym_pp_dev_embed_cleanup() noexcept;
 
+#if defined(__MUSA_BUILD__)
 // Plan B: Symmetric 40-layer 128+128 EP=2 registry & bidirectional execution (owner_dev in {0, 1}).
 bool sym_ep2_register(const SymEp2Context& ctx,
                       const void* const* h_slots0, size_t entries0,
@@ -216,6 +225,10 @@ bool sym_ep2_moe_prefill(const SymEp2Context& ctx, int owner_dev, int layer_idx,
                          int32_t* tab_owner, size_t tab_ints,
                          int rows, int n_used_total, float clamp_limit,
                          void* st_owner) noexcept;
+#else
+inline const SymEp2Context* sym_ep2_lookup(const void*, int, int*) noexcept { return nullptr; }
+inline void sym_ep2_sync_peer(int) noexcept {}
+#endif
 
 // Weak-hooked bridge invoked by batch-copy-draft's serve step closure when split_ && next_.
 bool musa_sym_pp_bgen_step(strata::poly::Engine& e, void* session,
@@ -237,18 +250,19 @@ inline bool sym_pp_scatter_g0_taps_async(int, float*, int, int, int, int, const 
     return false;
 }
 inline const SymEp2Context* sym_ep2_lookup(const void*, int, int*) noexcept { return nullptr; }
-struct SymMtpHPtrs {
+struct SymMtpHPtrs4 {
     const float* p[4];
 };
+using SymMtpHPtrs = SymMtpHPtrs4;
 struct SymMtpHPtrs8 {
     const float* p[8];
 };
 struct SymMtpHPtrs16 {
     const float* p[16];
 };
-inline bool sym_mtp_eh_concat_ptrs(const float*, SymMtpHPtrs, const float*, const float*,
+inline bool sym_mtp_eh_concat_ptrs(const float*, SymMtpHPtrs4, const float*, const float*,
                                    float*, int, int, int, float, void*) noexcept { return false; }
-inline bool sym_pp_stage_drbt_hptrs(int, const SymMtpHPtrs&, void*, const float* const**) noexcept { return false; }
+inline bool sym_pp_stage_drbt_hptrs(int, const SymMtpHPtrs4&, void*, const float* const**) noexcept { return false; }
 inline bool sym_pp_stage_drw2b_hptrs(int, const SymMtpHPtrs8&, int, void*, const float* const**) noexcept { return false; }
 inline bool sym_pp_stage_drw2b_hptrs16(int, const SymMtpHPtrs16&, int, void*, const float* const**) noexcept { return false; }
 inline float* sym_pp_drw2b_combo_begin(int) noexcept { return nullptr; }

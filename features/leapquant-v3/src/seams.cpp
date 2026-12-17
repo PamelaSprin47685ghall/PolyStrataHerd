@@ -33,6 +33,7 @@ namespace herd::batch_copy {
 bool in_cohort(const strata::poly::Engine&) __attribute__((weak));
 }
 namespace herd::leapquant {
+void preflight_qwen4_seams();
 int install_qwen4_seams();
 int install_qwen35_cache_seam();
 }
@@ -62,6 +63,7 @@ bool prefill_compact_forced() {
 void preflight() {
     (void)leap_cfg();
     (void)prefill_compact_forced();
+    herd::leapquant::preflight_qwen4_seams();
 }
 
 bool trace_on() {
@@ -384,6 +386,10 @@ const char* const kNoRequires[] = {nullptr};
 
 int register_seams() {
     if (!leap_cfg().enabled) {
+#if defined(STRATA_USE_HIP)
+        const int q4_count = herd::leapquant::install_qwen4_seams();
+        if (q4_count > 0) return q4_count;
+#endif
         std::fprintf(stderr,
                      "[herd] leapquant-v3: HERD_LEAP unset; 0 seams live (upstream GDN unchanged)\n");
         return 0;

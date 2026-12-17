@@ -496,7 +496,9 @@ def audit_r1_static(gdn_src: str, seams_src: str) -> Dict[str, List[str]]:
             if "leap_q4_gdn_raw_fp16_state_only_r1(" not in fuse_body or "leap_q4_gdn_raw_fp16_state_only_rN(" not in fuse_body:
                 add("R1_SEAMS_STATE_ONLY_CHAIN_BROKEN",
                     "seams_qwen4.cpp fused block missing state_only_r1 / state_only_rN chain")
-            if not re.search(r"\bn\s*>=\s*1\s*&&\s*n\s*<=\s*8\b", fuse_body):
+            if not re.search(r"\bn\s*>=\s*1\s*&&\s*n\s*<=\s*8\b", fuse_body) and not re.search(
+                r"q4_ph128_decide\s*\([\s\S]{0,220}?,\s*8\s*\)", fuse_body
+            ):
                 add("R1_SEAMS_PH128_R8_UNREACHABLE",
                     "seams_qwen4.cpp fused block does not allow use_ph128 for n in 1..8")
         if "e->lin_mixed(" not in single_blk or "leap_q4_gdn_raw_fp16_decode_fused(" not in single_blk:
@@ -1162,6 +1164,11 @@ def build_r4_seams_cpp(seams_src: str) -> str:
     single_blk = extract_single_seq_gdn_if_block(seams_src)
     if not ep_fn or not r8_fn or not single_blk:
         raise AssertionError("R4 could not extract env switches or single-seq GDN block from seams_qwen4.cpp")
+    m_ph_struct = re.search(r"struct\s+Q4Ph128Decision\s*\{.*?\};", seams_src, re.DOTALL)
+    ph_decide_fn = extract_function_def(seams_src, "q4_ph128_decide")
+    if not m_ph_struct or not ph_decide_fn:
+        raise AssertionError("R4 could not extract Q4Ph128Decision/q4_ph128_decide from seams_qwen4.cpp")
+    ph_helpers = m_ph_struct.group(0) + "\n\n" + ph_decide_fn + "\n"
 
     wrapper = (
         "static void run_single_seq(Qwen4* e, Qwen4::Block& b, int n, bool raw_fp16, void* wo_q8,\n"
@@ -1177,6 +1184,7 @@ def build_r4_seams_cpp(seams_src: str) -> str:
         R4_STRONG_STUBS,
         ep_fn,
         r8_fn,
+        ph_helpers,
         wrapper,
         R4_SEAMS_MAIN,
     ])
@@ -1658,7 +1666,7 @@ class TestWaveX40GdnR8Cliff(unittest.TestCase):
                 "seams",
                 "((n >= 1 && n <= 4) || (n >= 5 && n <= 8 && musa_gdn_fuse_conv_r8_enabled()))",
                 "(n >= 1 && n <= 8 && musa_gdn_fuse_conv_r8_enabled())",
-                "R1_M10D_N_1_4_LOCK_BROKEN",
+                "R1_SEAMS_FUSE_R8_GATE_MISSING",
             ),
             (
                 "M_STA_09_drop_weak_r8_decl",
@@ -1893,7 +1901,7 @@ class TestWaveX40GdnR8Cliff(unittest.TestCase):
         # 12. seams_qwen4.cpp drops arm_ph128 after state_only_rN on n=5..8 -> killed by R4
         s12 = replace_once(
             self.seams_src,
-            "                        e->rec_n_, e->snap_bits_, cfg.output_sigmoid, use_ph128);\n                }\n                if (use_ph128) {\n                    arm_ph128(e->gated_, e->q8_, int(b.wo.n_in), n, e->st_);\n                }",
+            "                        e->rec_n_, e->snap_bits_, cfg.output_sigmoid, use_ph128);\n                }\n                if (use_ph128) {\n                    ph128.arm(e->gated_, e->q8_, int(b.wo.n_in), n, e->st_);\n                }",
             "                        e->rec_n_, e->snap_bits_, cfg.output_sigmoid, use_ph128);\n                }",
         )
         rc, exe, _, err = compile_cpp(build_r4_seams_cpp(s12), self.workdir, "m_dyn_12", extra_flags=("-DPROVIDE_STRONG_R8=1",))

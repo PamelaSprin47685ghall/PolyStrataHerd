@@ -56,6 +56,9 @@ bool musa_gemv_pair(int type, const void* w1, const void* w2, const float* x,
                     float* y1, float* y2, int n_in, int n_out1, int n_out2, int rows, void* stream);
 bool musa_gemv_f32(const float* w, const float* x, float* y,
                    int n_in, int n_out, int rows_per_x, int rows, void* stream);
+#endif
+
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 bool q4_gr_norm_musa(float* r, const float* block_out, const float* prev_inject,
                      const float* w_norm, float* xn, void* xq,
                      int n_embd, int hc, int rows, float eps, bool write_prev, void* stream);
@@ -80,7 +83,7 @@ bool q4_moe_combine_gr_write_musa(float* r, const float* fo, const float* sg, co
                                   const float* inject, float* tap_out, int64_t tap_stride,
                                   int n_embd, int n_used, int hc, int rows, void* stream);
 bool musa_route_top8(const float* logits, int n_expert, int rows,
-                     int32_t* ids, float* w, void* stream);
+                     int32_t* ids, float* w, void* stream, int parity_rank = -1);
 // Wave H4: 64-CTA 2-pass-local + 1x64T merge likeliest_rows (162.5 us -> 46.8 us on 248,320 vocab!).
 // Scratch needs rows * 64 * (sizeof(float)*2 + sizeof(int32_t)) = 768 B/row (16B aligned).
 bool likeliest_rows_musa(const float* logits, int n, int rows, void* out_likeliest,

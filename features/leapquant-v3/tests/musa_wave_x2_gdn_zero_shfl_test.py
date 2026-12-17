@@ -193,6 +193,11 @@ def eval_int_expr(expr: str) -> int:
     clean = re.sub(r"\bkThreads\b", "512", clean)
     clean = re.sub(r"\bkWarp\b", "32", clean)
     clean = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", clean)
+
+    def _ternary_max(m: re.Match[str]) -> str:
+        return str(max(eval_int_expr(m.group(1)), eval_int_expr(m.group(2))))
+
+    clean = re.sub(r"[A-Za-z_]\w*\s*\?\s*([^:()]+?)\s*:\s*([^,;\]\)]+)", _ternary_max, clean)
     if not re.fullmatch(r"[\d\s+\-*/()]+", clean):
         raise ValueError(f"cannot statically evaluate integer expression: {expr!r}")
     return int(eval(clean, {"__builtins__": {}}, {}))  # noqa: S307
@@ -1729,6 +1734,16 @@ struct LeapQ8Block {
 
 inline float dev_sigmoid(float x) { return herd::musa_math::sigmoidf_fast(x); }
 inline float dev_output_gate(float x, bool sigmoid_gate) { return sigmoid_gate ? dev_sigmoid(x) : x * dev_sigmoid(x); }
+constexpr std::size_t kRawFp16HeadFloats = std::size_t(kHeadDim) * std::size_t(kHeadDim) / 2u;
+
+inline bool leap_snap_hit(unsigned snaps, int row) {
+    return row < 32 && ((snaps >> row) & 1u);
+}
+
+inline std::size_t leap_snap_off(std::size_t stride, unsigned snaps, int row) {
+    return std::size_t(__builtin_popcount(snaps & ((1u << row) - 1u))) * stride;
+}
+
 inline float* leap_snap_of(float* snap, std::size_t stride, unsigned snaps, int row) {
     if (!snap || ((snaps >> row) & 1u) == 0u) return nullptr;
     unsigned before = snaps & ((1u << row) - 1u);

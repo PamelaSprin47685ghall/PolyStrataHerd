@@ -130,7 +130,7 @@ struct ImmaU4DenseMeta {
     size_t tail_scales_off = 0; // Wave CDM-12: byte offset of FP32 per-row tail scales
 };
 
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 
 // Offline CPU multi-threaded per-row LS-optimal UINT4 packing directly into U4 Contig64 nibble layout.
 void imma_pack_u4_rows(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out,
@@ -280,6 +280,7 @@ struct ImmaU4InlineRoute {
     int n_expert = 0;
     int32_t* d_ids = nullptr;
     float* d_wts = nullptr;
+    int parity_rank = -1;
 };
 
 // Optional Qwen4 residual destination. Only the combined path owns r_io.
@@ -312,6 +313,20 @@ bool imma_u4_moe_prefill(const ImmaU4ExpertLayer& info,
                          void* mq2_buf, size_t mq2_bytes,
                          int32_t* tab_scratch, size_t tab_ints,
                          int n, int n_used, float clamp_limit, void* stream);
+
+// Output record for fused U3_g256 lm_head argmax (matches upstream Likeliest layout).
+struct U3LikeliestOut {
+    int32_t token;
+    float prob;
+};
+
+// Independent-TU launcher for per-block (64-row) U3_g256 lm_head argmax/logsumexp reductions
+// without single-card final reduce (consumed by Sym-TP2 cross-card merge).
+bool imma_u3_lmhead_block_reduce_launch(const ImmaU4DenseMeta& w_local, const float* x_local,
+                                        int rows, int local_eff, float out_scale,
+                                        void* scratch, size_t scratch_bytes, void* stream,
+                                        float** out_bmax, int32_t** out_bidx, float** out_bsum,
+                                        int* out_blocks) noexcept;
 
 // Mystery 2 teardown: release per-device persistent U4/U3 decode scratch buffers cleanly.
 void imma_release_u4_scratch(int dev) noexcept;

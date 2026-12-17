@@ -1,12 +1,18 @@
 #include "imma_gr_u4_asym.hpp"
 
-#if defined(__MUSA_BUILD__)
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "herd_rocm_compat.cuh"
+#if defined(__MUSA_BUILD__)
 #include "herd_musa_fast_math.cuh"
 #include "herd_musa_no_shfl.cuh"
+#else
+#include "../../musa-compat/include/herd_musa_fast_math.cuh"
+#include "../../musa-compat/include/herd_musa_no_shfl.cuh"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -17,6 +23,32 @@
 
 namespace herd::grouped_moe {
 namespace {
+
+// Wave R9-B / R10-B (AMDGCN-only): Accumulator scheduling pins prevent LLVM from hoisting
+// simultaneous ds_read_b32 operands across row-pairs/quads (keeps VGPR <= 64, 0 spill on gfx1030).
+__device__ __forceinline__ void gr_asym_pin_f2(float& a, float& b) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    asm volatile("" : "+v"(a), "+v"(b) :: "memory");
+#else
+    (void)a; (void)b;
+#endif
+}
+
+__device__ __forceinline__ void gr_asym_pin_u4(uint32_t& x0, uint32_t& x1, uint32_t& x2, uint32_t& x3) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    asm volatile("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3) :: "memory");
+#else
+    (void)x0; (void)x1; (void)x2; (void)x3;
+#endif
+}
+
+__device__ __forceinline__ void gr_asym_pin_f4(float& x0, float& x1, float& x2, float& x3) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    asm volatile("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3) :: "memory");
+#else
+    (void)x0; (void)x1; (void)x2; (void)x3;
+#endif
+}
 
 // Wave CDM-12C: Strictly 1-cycle unsigned __dp4a -> __musa_dot8_u32 on mp_21.
 // NEVER call signed __dp4a(int, int, int) on mp_21 (SDK expands it to 8 shifts + 2x int4 + dot8_s32).
@@ -160,6 +192,20 @@ __device__ __forceinline__ int gr_asym_tree32_sum_i(const int* p) {
 
 __device__ __forceinline__ float gr_asym_block_max_256_smem(float v, float* s256, float* s_wmax) {
     const int tid = int(threadIdx.x);
+#if defined(__HIP_DEVICE_COMPILE__)
+    (void)s256;
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    if ((tid & 31) == 0) s_wmax[tid >> 5] = v;
+    __syncthreads();
+    float m = s_wmax[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) m = fmaxf(m, s_wmax[i]);
+    return m;
+#else
     s256[tid] = v;
     __syncthreads();
     if (tid < 8) s_wmax[tid] = gr_asym_tree32_max_f(s256 + tid * 32);
@@ -168,9 +214,15 @@ __device__ __forceinline__ float gr_asym_block_max_256_smem(float v, float* s256
 #pragma unroll
     for (int i = 1; i < 8; ++i) m = fmaxf(m, s_wmax[i]);
     return m;
+#endif
 }
 
 __device__ __forceinline__ void gr_asym_reduce4_f_smem(float& v, float* s256) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    (void)s256;
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+#else
     const int tid = int(threadIdx.x);
     s256[tid] = v;
     __syncthreads();
@@ -178,9 +230,17 @@ __device__ __forceinline__ void gr_asym_reduce4_f_smem(float& v, float* s256) {
         v = (s256[tid] + s256[tid + 1]) + (s256[tid + 2] + s256[tid + 3]);
     }
     __syncthreads();
+#endif
 }
 
 __device__ __forceinline__ void gr_asym_reduce4_f_pair_smem(float& a, float& b, float* s512) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    (void)s512;
+    a += __shfl_xor_sync(0xffffffffu, a, 1);
+    a += __shfl_xor_sync(0xffffffffu, a, 2);
+    b += __shfl_xor_sync(0xffffffffu, b, 1);
+    b += __shfl_xor_sync(0xffffffffu, b, 2);
+#else
     const int tid = int(threadIdx.x);
     s512[tid] = a;
     s512[256 + tid] = b;
@@ -190,9 +250,15 @@ __device__ __forceinline__ void gr_asym_reduce4_f_pair_smem(float& a, float& b, 
         b = (s512[256 + tid] + s512[256 + tid + 1]) + (s512[256 + tid + 2] + s512[256 + tid + 3]);
     }
     __syncthreads();
+#endif
 }
 
 __device__ __forceinline__ void gr_asym_reduce4_u_smem(uint32_t& v, uint32_t* s256) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    (void)s256;
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+#else
     const int tid = int(threadIdx.x);
     s256[tid] = v;
     __syncthreads();
@@ -200,9 +266,17 @@ __device__ __forceinline__ void gr_asym_reduce4_u_smem(uint32_t& v, uint32_t* s2
         v = (s256[tid] + s256[tid + 1]) + (s256[tid + 2] + s256[tid + 3]);
     }
     __syncthreads();
+#endif
 }
 
 __device__ __forceinline__ void gr_asym_reduce4_u_pair_smem(uint32_t& a, uint32_t& b, uint32_t* s512) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    (void)s512;
+    a += __shfl_xor_sync(0xffffffffu, a, 1);
+    a += __shfl_xor_sync(0xffffffffu, a, 2);
+    b += __shfl_xor_sync(0xffffffffu, b, 1);
+    b += __shfl_xor_sync(0xffffffffu, b, 2);
+#else
     const int tid = int(threadIdx.x);
     s512[tid] = a;
     s512[256 + tid] = b;
@@ -212,6 +286,7 @@ __device__ __forceinline__ void gr_asym_reduce4_u_pair_smem(uint32_t& a, uint32_
         b = (s512[256 + tid] + s512[256 + tid + 1]) + (s512[256 + tid + 2] + s512[256 + tid + 3]);
     }
     __syncthreads();
+#endif
 }
 
 // ============================================================================
@@ -416,31 +491,63 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                                int n_in, int u4_rows, int tail_rows,
                                int part_stride, int rows) {
     static_assert(G == 64 || G == 128);
-    static_assert(R == 1 || R == 2 || R == 4 || R == 8);
+    static_assert(R == 1 || R == 2 || R == 4 || R == 8 || R == 16);
 
-    constexpr int kSegGroups = 2048 / G;              // 32 (G=64) or 16 (G=128)
-    constexpr int kPasses = R;                        // 1, 2, 4, 8
-    constexpr int kStride = 512 / R;                  // 512, 256, 128, 64 uint32s/row/pass
-    constexpr int kPassGroups = kSegGroups / kPasses; // 32/16/8/4 (G=64) or 16/8/4/2 (G=128)
-    constexpr int kRedSlots = (R == 8) ? 32 : 64;
+    constexpr int kSegGroups = 2048 / G;                  // 32 (G=64) or 16 (G=128)
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // Wave R9-B + R14-C + R19-B2a1 (HIP-only): 1-pass LDS for R<=4 (2/4/8 KiB -> 0 pass barriers)
+    // and 2-pass LDS for R==8 (8 KiB, 4+ CTA/CU) and R==16 (16 KiB, 3 CTA/CU).
+    constexpr int kPasses = (R == 16) ? 2 : ((R == 8) ? 2 : 1);            // 1, 1, 1, 2, 2
+    constexpr int kStride = (R == 16) ? 256 : ((R == 8) ? 256 : 512);      // 512, 512, 512, 256, 256 uint32s/row/pass
+    constexpr int kSxElems = (R == 16) ? 4096 : ((R == 8) ? 2048 : (R * 512)); // 2/4/8/8/16 KiB
+#else
+    constexpr int kPasses = (R == 16) ? 8 : R;            // 1, 2, 4, 8, 8
+    constexpr int kStride = (R == 16) ? 64 : (512 / R);   // 512, 256, 128, 64, 64 uint32s/row/pass
+    constexpr int kSxElems = (R == 16) ? 1024 : 512;
+#endif
+    constexpr int kPassGroups = kSegGroups / kPasses;     // HIP R<=4: 32/16; R>=8: 16/8
+    constexpr int kRedSlots = (R >= 8) ? 32 : 64;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    constexpr int kGsumElems = R * kPassGroups;
+#else
+    constexpr int kGsumElems = (R == 16) ? (16 * kPassGroups) : kSegGroups;
+#endif
     constexpr int32_t kCenter = (G == 64) ? 16384 : 32768;
 
     const int sub_g = int(blockIdx.x);
     const int ks = int(blockIdx.y);
     const int tid = int(threadIdx.x);
     const int u4_sub_groups = u4_rows >> 4;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // Wave R10-B2 (HIP-only): Optional grid.z row-group tiling for R == 8 (blockIdx.z == 0 -> row_base == 0).
+    const int row_base = (R == 8) ? (int(blockIdx.z) * 8) : 0;
+#else
+    const int row_base = 0;
+#endif
 
     // Wave X16-C: 64 B scalar/pointer parking (blocks LLVM LICM from keeping derived pointers
     // and epilogue-only bases live in VGPRs across the K-loop).
-    // Minimal raw SMEM = 2048 + 128 + 64 = 2240 B (G=64) / 2176 B (G=128) <= 2500 B budget.
+    // MUSA minimal raw SMEM = 2048 + 128 + 64 = 2240 B (G=64) / 2176 B (G=128) <= 2500 B budget.
+    // HIP-only Wave R19-B2a1 1-pass uses 4352/4224 B (R==2) and 8704/8448 B (R==4) (0 pass barriers, 4+ CTAs/CU);
+    // HIP-only R==8 (Wave R14-C 2-pass) uses 8192 + 512 = 8704 B (G=64) / 8192 + 256 = 8448 B (G=128) (4+ CTAs/CU);
+    // HIP-only R==16 (Wave R9-B 2-pass) uses 16384 + 1024 = 17408 B (G=64) / 16384 + 512 = 16896 B (G=128)
+    // (RDNA2 64 KiB LDS/CU -> 3 CTAs/CU, 24 waves32/CU).
     __shared__ union {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        uint32_t sx[kSxElems];
+#else
         uint32_t sx[512];
+#endif
         float sf[512];
         uint32_t su[512];
         float sr_f[R][kRedSlots];
         uint32_t sr_tail[64];
     } sm;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    __shared__ float s_gsum[kGsumElems]; // R * kPassGroups == kGsumElems always!
+#else
     __shared__ float s_gsum[kSegGroups]; // R * kPassGroups == kSegGroups always!
+#endif
     __shared__ struct {
         uint64_t partials_addr;
         uint64_t sc_base_addr;
@@ -474,31 +581,84 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
         const volatile auto& pk_l = s_park;
         const uint32_t* const seg_b = reinterpret_cast<const uint32_t*>(uintptr_t(pk_l.seg_base_addr));
         const float* const gsum_b = reinterpret_cast<const float*>(uintptr_t(pk_l.gsum_base_addr));
+        const uint32_t* const seg_base = seg_b;
+        const float* const gsum_base = gsum_b;
         const int rows_l = int(pk_l.rows);
         if constexpr (R == 1) {
             sm.sx[tid]       = seg_b[size_t(tid)];
             sm.sx[256 + tid] = seg_b[256u + size_t(tid)];
         } else if constexpr (R == 2) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            // Wave R19-B2a1 (HIP-only 1-pass): 256T coalesced 128B loads for 2 rows x 512 u32 (4 KiB LDS).
+            (void)p;
+            sm.sx[tid]             = (0 < rows) ? seg_base[size_t(tid)]             : 0x80808080u;
+            sm.sx[256 + tid]       = (0 < rows) ? seg_base[256u + size_t(tid)]      : 0x80808080u;
+            sm.sx[512 + tid]       = (1 < rows) ? seg_base[512u + size_t(tid)]      : 0x80808080u;
+            sm.sx[512 + 256 + tid] = (1 < rows) ? seg_base[768u + size_t(tid)]      : 0x80808080u;
+#else
             const int off = p * 256 + tid;
             sm.sx[tid]       = seg_b[size_t(off)];
             sm.sx[256 + tid] = (1 < rows_l) ? seg_b[512u + size_t(off)] : 0x80808080u;
+#endif
         } else if constexpr (R == 4) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            // Wave R19-B2a1 (HIP-only 1-pass): 256T coalesced 128B loads for 4 rows x 512 u32 (8 KiB LDS).
+            (void)p;
+#pragma unroll 1
+            for (int ri = 0; ri < 4; ++ri) {
+                const bool inb = (ri < rows);
+                const uint32_t* xrow = inb ? (seg_base + size_t(ri) * 512u) : nullptr;
+                sm.sx[ri * 512 + tid]       = inb ? xrow[tid]       : 0x80808080u;
+                sm.sx[ri * 512 + 256 + tid] = inb ? xrow[256 + tid] : 0x80808080u;
+            }
+#else
             const int ri = tid >> 7;  // 0..1
             const int wi = tid & 127; // 0..127
             const int off = p * 128 + wi;
             sm.sx[ri * 128 + wi]       = (ri < rows_l)     ? seg_b[size_t(ri) * 512u + size_t(off)]       : 0x80808080u;
             sm.sx[(ri + 2) * 128 + wi] = (ri + 2 < rows_l) ? seg_b[size_t(ri + 2) * 512u + size_t(off)]   : 0x80808080u;
-        } else {
+#endif
+        } else if constexpr (R == 8) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            // Wave R14-C (HIP-only 2-pass): 256T coalesced 128B loads for 8 rows x 256 u32/pass.
+            const int off = p * 256 + tid;
+#pragma unroll 1
+            for (int ri = 0; ri < 8; ++ri) {
+                const int g_ri = row_base + ri;
+                sm.sx[ri * 256 + tid] = (g_ri < rows) ? seg_base[size_t(g_ri) * 512u + size_t(off)] : 0x80808080u;
+            }
+#else
             const int ri = tid >> 6; // 0..3
             const int wi = tid & 63; // 0..63
             const int off = p * 64 + wi;
-            sm.sx[ri * 64 + wi]       = (ri < rows_l)     ? seg_b[size_t(ri) * 512u + size_t(off)]     : 0x80808080u;
-            sm.sx[(ri + 4) * 64 + wi] = (ri + 4 < rows_l) ? seg_b[size_t(ri + 4) * 512u + size_t(off)] : 0x80808080u;
+            const int g_ri0 = row_base + ri;
+            const int g_ri1 = row_base + ri + 4;
+            sm.sx[ri * 64 + wi]       = (g_ri0 < rows_l) ? seg_b[size_t(g_ri0) * 512u + size_t(off)] : 0x80808080u;
+            sm.sx[(ri + 4) * 64 + wi] = (g_ri1 < rows_l) ? seg_b[size_t(g_ri1) * 512u + size_t(off)] : 0x80808080u;
+#endif
+        } else {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            // Wave R9-B (HIP-only 2-pass): 256T coalesced 128B loads for 16 rows x 256 u32/pass.
+            const int off = p * 256 + tid;
+#pragma unroll 1
+            for (int ri = 0; ri < 16; ++ri) {
+                sm.sx[ri * 256 + tid] = (ri < rows) ? seg_base[size_t(ri) * 512u + size_t(off)] : 0x80808080u;
+            }
+#else
+            const int ri = tid >> 6; // 0..3
+            const int wi = tid & 63; // 0..63
+            const int off = p * 64 + wi;
+            sm.sx[ri * 64 + wi]        = (ri < rows_l)      ? seg_b[size_t(ri) * 512u + size_t(off)]      : 0x80808080u;
+            sm.sx[(ri + 4) * 64 + wi]  = (ri + 4 < rows_l)  ? seg_b[size_t(ri + 4) * 512u + size_t(off)]  : 0x80808080u;
+            sm.sx[(ri + 8) * 64 + wi]  = (ri + 8 < rows_l)  ? seg_b[size_t(ri + 8) * 512u + size_t(off)]  : 0x80808080u;
+            sm.sx[(ri + 12) * 64 + wi] = (ri + 12 < rows_l) ? seg_b[size_t(ri + 12) * 512u + size_t(off)] : 0x80808080u;
+#endif
         }
-        if (tid < kSegGroups) {
+        if (tid < kGsumElems) {
             const int ri = tid / kPassGroups;
             const int gi = tid & (kPassGroups - 1);
-            s_gsum[tid] = (ri < rows_l) ? gsum_b[size_t(ri) * size_t(kSegGroups) + size_t(p * kPassGroups + gi)]
+            const int g_ri = row_base + ri;
+            s_gsum[tid] = (g_ri < rows) ? gsum_base[size_t(g_ri) * size_t(kSegGroups) + size_t(p * kPassGroups + gi)]
                                         : 0.0f;
         }
     };
@@ -555,6 +715,104 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
         };
 
         if constexpr (R == 8) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            // Wave R14-C (HIP-only): 2-pass 8 KiB LDS + 2-deep weight prefetch (zero OOB on final step)
+            // + 4-lane reduction (cuts 16 pass barriers -> 2, retains 4 CTA/CU).
+            const int r_half = tid >> 7;        // 0 or 1
+            const int kt_loc = (tid >> 6) & 1;  // 0 or 1
+            const int r_off = r_half * 4;
+            const uint4* wp = w_u4 + (size_t(b64) * size_t(k128) * 4u + size_t(sub)) * 64u + size_t(lane64)
+                            + size_t(kt_beg + kt_loc) * 256u;
+            const size_t m_off0 = (size_t(b64) * size_t(k128) * 4u + size_t(sub)) * 16u + size_t(r16)
+                                + size_t(kt_beg + kt_loc) * 64u;
+            const uint2* mp64 = reinterpret_cast<const uint2*>(w_meta) + m_off0;
+            const uint32_t* mp128 = reinterpret_cast<const uint32_t*>(w_meta) + m_off0;
+            float hacc0 = 0.0f, hacc1 = 0.0f, hacc2 = 0.0f, hacc3 = 0.0f;
+            uint4 wv = wp[0];
+            wp += 512u;
+#pragma unroll 1
+            for (int p = 0; p < 2; ++p) {
+#pragma unroll 1
+                for (int step = 0; step < 4; ++step) {
+                    const uint32_t* const xp = sm.sx + r_off * 256 + step * 64 + kt_loc * 32 + k4;
+                    const bool has_next = (p == 0 || step < 3);
+                    uint4 wv_next;
+                    if (has_next) {
+                        wv_next = wp[0];
+                        wp += 512u;
+                    }
+                    if constexpr (G == 64) {
+                        const uint2 m2 = mp64[0];
+                        mp64 += 128u;
+                        float s0, z0;
+                        gr_asym_unpack_h2(m2.x, s0, z0);
+                        const int g0 = step * 4 + kt_loc * 2;
+                        accum_2rows_g64(wv.x, wv.y, xp, 256, s0, z0,
+                                        s_gsum[(r_off + 0) * 16 + g0], s_gsum[(r_off + 1) * 16 + g0], hacc0, hacc1);
+                        gr_asym_pin_f2(hacc0, hacc1);
+                        accum_2rows_g64(wv.x, wv.y, xp, 768, s0, z0,
+                                        s_gsum[(r_off + 2) * 16 + g0], s_gsum[(r_off + 3) * 16 + g0], hacc2, hacc3);
+                        gr_asym_pin_f2(hacc2, hacc3);
+                        gr_asym_unpack_h2(m2.y, s0, z0);
+                        const int g1 = g0 + 1;
+                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 256, s0, z0,
+                                        s_gsum[(r_off + 0) * 16 + g1], s_gsum[(r_off + 1) * 16 + g1], hacc0, hacc1);
+                        gr_asym_pin_f2(hacc0, hacc1);
+                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 768, s0, z0,
+                                        s_gsum[(r_off + 2) * 16 + g1], s_gsum[(r_off + 3) * 16 + g1], hacc2, hacc3);
+                        gr_asym_pin_f2(hacc2, hacc3);
+                    } else {
+                        const uint32_t mb = mp128[0];
+                        mp128 += 128u;
+                        float s0, z0;
+                        gr_asym_unpack_h2(mb, s0, z0);
+                        const int g0 = step * 2 + kt_loc;
+                        accum_2rows_g128(wv, xp, 256, s0, z0,
+                                         s_gsum[(r_off + 0) * 8 + g0], s_gsum[(r_off + 1) * 8 + g0], hacc0, hacc1);
+                        gr_asym_pin_f2(hacc0, hacc1);
+                        accum_2rows_g128(wv, xp, 768, s0, z0,
+                                         s_gsum[(r_off + 2) * 8 + g0], s_gsum[(r_off + 3) * 8 + g0], hacc2, hacc3);
+                        gr_asym_pin_f2(hacc2, hacc3);
+                    }
+                    if (has_next) wv = wv_next;
+                }
+                if (p == 0) {
+                    __syncthreads();
+                    load_chunk(1);
+                    __syncthreads();
+                }
+            }
+
+            auto reduce4_f = [](float& v) {
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                v += __shfl_xor_sync(0xffffffffu, v, 2);
+            };
+            reduce4_f(hacc0); reduce4_f(hacc1);
+            reduce4_f(hacc2); reduce4_f(hacc3);
+            __syncthreads(); // WAR barrier: retire sm.sx before writing union-aliased sm.sr_f
+            if (k4 == 0) {
+                const int rslot = kt_loc * 16 + r16;
+                sm.sr_f[r_off + 0][rslot] = hacc0;
+                sm.sr_f[r_off + 1][rslot] = hacc1;
+                sm.sr_f[r_off + 2][rslot] = hacc2;
+                sm.sr_f[r_off + 3][rslot] = hacc3;
+            }
+            __syncthreads();
+            if (tid < 16) {
+                const float* const sc_base = reinterpret_cast<const float*>(uintptr_t(pk.sc_base_addr));
+                const int col = int(pk.sub_g) * 16 + tid;
+                const float b_u4 = w_u4_bias[size_t(int(pk.ks)) * size_t(pk.u4_rows) + size_t(col)];
+#pragma unroll 1
+                for (int ri = 0; ri < 8; ++ri) {
+                    const int g_ri = row_base + ri;
+                    if (g_ri < int(pk.rows)) {
+                        const float dot_f = sm.sr_f[ri][tid] + sm.sr_f[ri][16 + tid];
+                        partials[(size_t(g_ri) * 4u + size_t(int(pk.ks))) * size_t(pk.part_stride) + size_t(col)] =
+                            (dot_f - b_u4) * sc_base[g_ri];
+                    }
+                }
+            }
+#else
             // Wave X16-C: 2-pass 2-row split (only facc0/facc1 live) cuts V=89/94 -> <=64 VGPR.
             // Pass 0 computes rows r_off+0..1; pass 1 computes rows r_off+2..3.
             float facc0 = 0.0f, facc1 = 0.0f;
@@ -627,25 +885,131 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                     sm.sr_f[r_pair_off + 1][rslot] = facc1;
                 }
             }
+#endif
+        } else if constexpr (R == 16) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            // Wave R6 + Wave R9-B (HIP-only): Single-weight-read 16-row GR Down.
+            // HIP uses 2-pass 16 KiB LDS + 2-deep weight prefetch + warp __shfl_xor_sync 4-lane reduction
+            // (cuts total barriers from 24 -> 5 and drops VGPR from 112/121 -> <=64, 0 spill).
+            const int r_half = tid >> 7;        // 0 or 1
+            const int kt_loc = (tid >> 6) & 1;  // 0 or 1
+            const int r_off = r_half * 8;
+            const uint4* wp = w_u4 + (size_t(b64) * size_t(k128) * 4u + size_t(sub)) * 64u + size_t(lane64)
+                            + size_t(kt_beg + kt_loc) * 256u;
+            const size_t m_off0 = (size_t(b64) * size_t(k128) * 4u + size_t(sub)) * 16u + size_t(r16)
+                                + size_t(kt_beg + kt_loc) * 64u;
+            const uint2* mp64 = reinterpret_cast<const uint2*>(w_meta) + m_off0;
+            const uint32_t* mp128 = reinterpret_cast<const uint32_t*>(w_meta) + m_off0;
+            float facc0 = 0.0f, facc1 = 0.0f, facc2 = 0.0f, facc3 = 0.0f;
+            float facc4 = 0.0f, facc5 = 0.0f, facc6 = 0.0f, facc7 = 0.0f;
+            uint4 wv = wp[0];
+            wp += 512u;
+#pragma unroll 1
+            for (int p = 0; p < 2; ++p) {
+#pragma unroll 1
+                for (int step = 0; step < 4; ++step) {
+                    const uint32_t* const xp = sm.sx + r_off * 256 + step * 64 + kt_loc * 32 + k4;
+                    const bool has_next = (p == 0 || step < 3);
+                    uint4 wv_next;
+                    if (has_next) {
+                        wv_next = wp[0];
+                        wp += 512u;
+                    }
+                    if constexpr (G == 64) {
+                        const uint2 m2 = mp64[0];
+                        mp64 += 128u;
+                        float s0, z0;
+                        gr_asym_unpack_h2(m2.x, s0, z0);
+                        const int g0 = step * 4 + kt_loc * 2;
+                        accum_2rows_g64(wv.x, wv.y, xp, 256, s0, z0,
+                                        s_gsum[(r_off + 0) * 16 + g0], s_gsum[(r_off + 1) * 16 + g0], facc0, facc1);
+                        gr_asym_pin_f2(facc0, facc1);
+                        accum_2rows_g64(wv.x, wv.y, xp, 768, s0, z0,
+                                        s_gsum[(r_off + 2) * 16 + g0], s_gsum[(r_off + 3) * 16 + g0], facc2, facc3);
+                        gr_asym_pin_f2(facc2, facc3);
+                        accum_2rows_g64(wv.x, wv.y, xp, 1280, s0, z0,
+                                        s_gsum[(r_off + 4) * 16 + g0], s_gsum[(r_off + 5) * 16 + g0], facc4, facc5);
+                        gr_asym_pin_f2(facc4, facc5);
+                        accum_2rows_g64(wv.x, wv.y, xp, 1792, s0, z0,
+                                        s_gsum[(r_off + 6) * 16 + g0], s_gsum[(r_off + 7) * 16 + g0], facc6, facc7);
+                        gr_asym_pin_f2(facc6, facc7);
+                        gr_asym_unpack_h2(m2.y, s0, z0);
+                        const int g1 = g0 + 1;
+                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 256, s0, z0,
+                                        s_gsum[(r_off + 0) * 16 + g1], s_gsum[(r_off + 1) * 16 + g1], facc0, facc1);
+                        gr_asym_pin_f2(facc0, facc1);
+                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 768, s0, z0,
+                                        s_gsum[(r_off + 2) * 16 + g1], s_gsum[(r_off + 3) * 16 + g1], facc2, facc3);
+                        gr_asym_pin_f2(facc2, facc3);
+                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 1280, s0, z0,
+                                        s_gsum[(r_off + 4) * 16 + g1], s_gsum[(r_off + 5) * 16 + g1], facc4, facc5);
+                        gr_asym_pin_f2(facc4, facc5);
+                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 1792, s0, z0,
+                                        s_gsum[(r_off + 6) * 16 + g1], s_gsum[(r_off + 7) * 16 + g1], facc6, facc7);
+                        gr_asym_pin_f2(facc6, facc7);
+                    } else {
+                        const uint32_t mb = mp128[0];
+                        mp128 += 128u;
+                        float s0, z0;
+                        gr_asym_unpack_h2(mb, s0, z0);
+                        const int g0 = step * 2 + kt_loc;
+                        accum_2rows_g128(wv, xp, 256, s0, z0,
+                                         s_gsum[(r_off + 0) * 8 + g0], s_gsum[(r_off + 1) * 8 + g0], facc0, facc1);
+                        gr_asym_pin_f2(facc0, facc1);
+                        accum_2rows_g128(wv, xp, 768, s0, z0,
+                                         s_gsum[(r_off + 2) * 8 + g0], s_gsum[(r_off + 3) * 8 + g0], facc2, facc3);
+                        gr_asym_pin_f2(facc2, facc3);
+                        accum_2rows_g128(wv, xp, 1280, s0, z0,
+                                         s_gsum[(r_off + 4) * 8 + g0], s_gsum[(r_off + 5) * 8 + g0], facc4, facc5);
+                        gr_asym_pin_f2(facc4, facc5);
+                        accum_2rows_g128(wv, xp, 1792, s0, z0,
+                                         s_gsum[(r_off + 6) * 8 + g0], s_gsum[(r_off + 7) * 8 + g0], facc6, facc7);
+                        gr_asym_pin_f2(facc6, facc7);
+                    }
+                    if (has_next) wv = wv_next;
+                }
+                if (p == 0) {
+                    __syncthreads();
+                    load_chunk(1);
+                    __syncthreads();
+                }
+            }
+
+            auto reduce4_f = [](float& v) {
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                v += __shfl_xor_sync(0xffffffffu, v, 2);
+            };
+            reduce4_f(facc0); reduce4_f(facc1);
+            reduce4_f(facc2); reduce4_f(facc3);
+            reduce4_f(facc4); reduce4_f(facc5);
+            reduce4_f(facc6); reduce4_f(facc7);
+            __syncthreads(); // WAR barrier: retire sm.sx before writing union-aliased sm.sr_f
+            if (k4 == 0) {
+                const int rslot = kt_loc * 16 + r16;
+                sm.sr_f[r_off + 0][rslot] = facc0;
+                sm.sr_f[r_off + 1][rslot] = facc1;
+                sm.sr_f[r_off + 2][rslot] = facc2;
+                sm.sr_f[r_off + 3][rslot] = facc3;
+                sm.sr_f[r_off + 4][rslot] = facc4;
+                sm.sr_f[r_off + 5][rslot] = facc5;
+                sm.sr_f[r_off + 6][rslot] = facc6;
+                sm.sr_f[r_off + 7][rslot] = facc7;
+            }
             __syncthreads();
             if (tid < 16) {
-                const int ep_sub_g = int(pk.sub_g);
-                const int ep_ks = int(pk.ks);
-                const int ep_u4_rows = pk.u4_rows;
-                const int ep_part_stride = pk.part_stride;
-                const int ep_rows = int(pk.rows);
                 const float* const sc_base = reinterpret_cast<const float*>(uintptr_t(pk.sc_base_addr));
-                const int col = ep_sub_g * 16 + tid;
-                const float b_u4 = w_u4_bias[size_t(ep_ks) * size_t(ep_u4_rows) + size_t(col)];
+                const int col = int(pk.sub_g) * 16 + tid;
+                const float b_u4 = w_u4_bias[size_t(int(pk.ks)) * size_t(pk.u4_rows) + size_t(col)];
 #pragma unroll 1
-                for (int ri = 0; ri < 8; ++ri) {
-                    if (ri < ep_rows) {
+                for (int ri = 0; ri < 16; ++ri) {
+                    if (ri < rows) {
                         const float dot_f = sm.sr_f[ri][tid] + sm.sr_f[ri][16 + tid];
-                        partials[(size_t(ri) * 4u + size_t(ep_ks)) * size_t(ep_part_stride) + size_t(col)] =
+                        partials[(size_t(ri) * 4u + size_t(int(pk.ks))) * size_t(pk.part_stride) + size_t(col)] =
                             (dot_f - b_u4) * sc_base[ri];
                     }
                 }
             }
+#endif
         } else {
             // R in {1, 2, 4}: 2-row split + asm scheduling fence cuts live VGPRs to <=48V (4C)
             const int k_sub = tid >> 6;
@@ -665,9 +1029,9 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
 #pragma unroll 1
                 for (int kt = k_sub; kt < k_p; kt += 4) {
                     const bool has_next = (kt + 4 < k_p) || (p + 1 < kPasses);
-                    uint4 wv_nxt = make_uint4(0u, 0u, 0u, 0u);
+                    uint4 wv_next = make_uint4(0u, 0u, 0u, 0u);
                     if (has_next) {
-                        wv_nxt = wp[1024u];
+                        wv_next = wp[1024u];
                     }
                     const uint32_t* xp0 = sm.sx + kt * 32 + k4;
                     if constexpr (G == 64) {
@@ -679,10 +1043,12 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                         accum_2rows_g64(wv.x, wv.y, xp0, 0, s0, z0,
                                         s_gsum[0 * kPassGroups + g0],
                                         (R >= 2) ? s_gsum[1 * kPassGroups + g0] : 0.0f, facc0, facc1);
+                        gr_asym_pin_f2(facc0, facc1);
                         if constexpr (R == 4) {
                             asm volatile("" ::: "memory");
                             accum_2rows_g64(wv.x, wv.y, xp0, 2 * kStride, s0, z0,
                                             s_gsum[2 * kPassGroups + g0], s_gsum[3 * kPassGroups + g0], facc2, facc3);
+                            gr_asym_pin_f2(facc2, facc3);
                         }
                         asm volatile("" ::: "memory");
                         gr_asym_unpack_h2(m2.y, s0, z0);
@@ -690,10 +1056,12 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                         accum_2rows_g64(wv.z, wv.w, xp0, 16, s0, z0,
                                         s_gsum[0 * kPassGroups + g1],
                                         (R >= 2) ? s_gsum[1 * kPassGroups + g1] : 0.0f, facc0, facc1);
+                        gr_asym_pin_f2(facc0, facc1);
                         if constexpr (R == 4) {
                             asm volatile("" ::: "memory");
                             accum_2rows_g64(wv.z, wv.w, xp0, 16 + 2 * kStride, s0, z0,
                                             s_gsum[2 * kPassGroups + g1], s_gsum[3 * kPassGroups + g1], facc2, facc3);
+                            gr_asym_pin_f2(facc2, facc3);
                         }
                     } else {
                         const uint32_t mb = mp128[0];
@@ -704,15 +1072,17 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                         accum_2rows_g128(wv, xp0, 0, s0, z0,
                                          s_gsum[0 * kPassGroups + g0],
                                          (R >= 2) ? s_gsum[1 * kPassGroups + g0] : 0.0f, facc0, facc1);
+                        gr_asym_pin_f2(facc0, facc1);
                         if constexpr (R == 4) {
                             asm volatile("" ::: "memory");
                             accum_2rows_g128(wv, xp0, 2 * kStride, s0, z0,
                                              s_gsum[2 * kPassGroups + g0], s_gsum[3 * kPassGroups + g0], facc2, facc3);
+                            gr_asym_pin_f2(facc2, facc3);
                         }
                     }
                     if (has_next) {
                         wp += 1024u;
-                        wv = wv_nxt;
+                        wv = wv_next;
                     }
                 }
                 if (p + 1 < kPasses) {
@@ -773,6 +1143,11 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
 
 #pragma unroll 1
         for (int ri = 0; ri < rows; ++ri) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            if constexpr (R == 8) {
+                if (ri < row_base || ri >= row_base + 8) continue;
+            }
+#endif
             const uint32_t* xrow = seg_base + size_t(ri) * 512u;
             sm.sx[tid] = xrow[tid];
             sm.sx[256 + tid] = xrow[256 + tid];
@@ -918,7 +1293,7 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
                                               const float* __restrict__ prev_inj,
                                               int hc_lr, int rows) {
     static_assert(G == 64 || G == 128);
-    static_assert(R == 1 || R == 2 || R == 4 || R == 8);
+    static_assert(R == 1 || R == 2 || R == 4 || R == 8 || R == 16);
     constexpr int kUpGroups = 256 / G; // 4 (G=64) or 2 (G=128)
     constexpr int32_t kCenter = (G == 64) ? 16384 : 32768;
 
@@ -934,7 +1309,7 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
     const int d = b16 * 16 + row16;  // 0..2047
     const int mr = c * 2048 + d;     // 0..8191
 
-    constexpr int kRedF = 256 + (R / 8) * 256; // 256 for R in {1,2,4}, 512 for R==8 (+0 B on R=8!)
+    constexpr int kRedF = (R >= 8) ? 512 : 256; // 256 for R in {1,2,4}, 512 for R in {8,16} (+0 B on R<=8!)
     __shared__ union {
         uint32_t s_lo[R * 64];
         float s_mix[R * 64];
@@ -954,11 +1329,17 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
     } else if constexpr (R == 4) {
         const int r = tid >> 6;
         buf.s_lo[tid] = (r < rows) ? lo_u32[tid] : 0x80808080u;
-    } else {
+    } else if constexpr (R == 8) {
         const int r0 = tid >> 6;
         const int r1 = r0 + 4;
         buf.s_lo[tid]       = (r0 < rows) ? lo_u32[tid]       : 0x80808080u;
         buf.s_lo[256 + tid] = (r1 < rows) ? lo_u32[256 + tid] : 0x80808080u;
+    } else {
+        const int r0 = tid >> 6;
+        buf.s_lo[tid]       = (r0 < rows)      ? lo_u32[tid]       : 0x80808080u;
+        buf.s_lo[256 + tid] = (r0 + 4 < rows)  ? lo_u32[256 + tid] : 0x80808080u;
+        buf.s_lo[512 + tid] = (r0 + 8 < rows)  ? lo_u32[512 + tid] : 0x80808080u;
+        buf.s_lo[768 + tid] = (r0 + 12 < rows) ? lo_u32[768 + tid] : 0x80808080u;
     }
     if (tid < R) {
         s_lo_sc[tid] = (tid < rows) ? lo_sc_in[tid] : 0.0f;
@@ -991,7 +1372,7 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
             const size_t r_off = (size_t(u_r) * 4u + size_t(u_c)) * 2048u + size_t(u_d);
             r_io[r_off] = fmaf(ao, gw, r_io[r_off]);
         }
-        if constexpr (R == 8) {
+        if constexpr (R >= 8) {
             const int r2 = 4 + u_r;
             if (r2 < rows) {
                 const float gw = s_gw[r2 * 4 + u_c];
@@ -1000,13 +1381,30 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
                 r_io[r_off] = fmaf(ao, gw, r_io[r_off]);
             }
         }
+        if constexpr (R == 16) {
+            const int r3 = 8 + u_r;
+            if (r3 < rows) {
+                const float gw = s_gw[r3 * 4 + u_c];
+                const float ao = prev_ao[size_t(r3) * 2048u + size_t(u_d)];
+                const size_t r_off = (size_t(r3) * 4u + size_t(u_c)) * 2048u + size_t(u_d);
+                r_io[r_off] = fmaf(ao, gw, r_io[r_off]);
+            }
+            const int r4 = 12 + u_r;
+            if (r4 < rows) {
+                const float gw = s_gw[r4 * 4 + u_c];
+                const float ao = prev_ao[size_t(r4) * 2048u + size_t(u_d)];
+                const size_t r_off = (size_t(r4) * 4u + size_t(u_c)) * 2048u + size_t(u_d);
+                r_io[r_off] = fmaf(ao, gw, r_io[r_off]);
+            }
+        }
     }
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float a_hi[(R == 16) ? 8 : 1] = {};
 
-    auto accum_word_quad = [](uint32_t ww, const uint32_t* xp_base, int n_active,
-                              uint32_t& d0, uint32_t& d1, uint32_t& d2, uint32_t& d3) {
+    auto accum_word_quad = [&](uint32_t ww, const uint32_t* xp_base, int n_active,
+                               uint32_t& d0, uint32_t& d1, uint32_t& d2, uint32_t& d3) {
         const uint32_t lo = ww & 0x0F0F0F0Fu;
         d0 = gr_asym_dp4a_u8(lo, xp_base[0 * 64], d0);
         if (n_active >= 2) d1 = gr_asym_dp4a_u8(lo, xp_base[1 * 64], d1);
@@ -1014,6 +1412,7 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
             d2 = gr_asym_dp4a_u8(lo, xp_base[2 * 64], d2);
             d3 = gr_asym_dp4a_u8(lo, xp_base[3 * 64], d3);
         }
+        if constexpr (R >= 4) gr_asym_pin_u4(d0, d1, d2, d3);
         const uint32_t hi = (ww >> 4) & 0x0F0F0F0Fu;
         d0 = gr_asym_dp4a_u8(hi, xp_base[0 * 64 + 4], d0);
         if (n_active >= 2) d1 = gr_asym_dp4a_u8(hi, xp_base[1 * 64 + 4], d1);
@@ -1021,6 +1420,7 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
             d2 = gr_asym_dp4a_u8(hi, xp_base[2 * 64 + 4], d2);
             d3 = gr_asym_dp4a_u8(hi, xp_base[3 * 64 + 4], d3);
         }
+        if constexpr (R >= 4) gr_asym_pin_u4(d0, d1, d2, d3);
     };
 
     auto accum_group64 = [&](uint32_t w0, uint32_t w1, uint32_t h2_bits, int off, int g) {
@@ -1036,9 +1436,10 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
             if constexpr (R >= 4) {
                 a2 = fmaf(sg, float(int32_t(d2) - kCenter), fmaf(mg, s_lo_gsum[2 * kUpGroups + g], a2));
                 a3 = fmaf(sg, float(int32_t(d3) - kCenter), fmaf(mg, s_lo_gsum[3 * kUpGroups + g], a3));
+                gr_asym_pin_f4(a0, a1, a2, a3);
             }
         }
-        if constexpr (R == 8) {
+        if constexpr (R >= 8) {
             uint32_t d4 = 0u, d5 = 0u, d6 = 0u, d7 = 0u;
             accum_word_quad(w0, buf.s_lo + 4 * 64 + off,     4, d4, d5, d6, d7);
             accum_word_quad(w1, buf.s_lo + 4 * 64 + off + 8, 4, d4, d5, d6, d7);
@@ -1046,6 +1447,29 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
             a5 = fmaf(sg, float(int32_t(d5) - kCenter), fmaf(mg, s_lo_gsum[5 * kUpGroups + g], a5));
             a6 = fmaf(sg, float(int32_t(d6) - kCenter), fmaf(mg, s_lo_gsum[6 * kUpGroups + g], a6));
             a7 = fmaf(sg, float(int32_t(d7) - kCenter), fmaf(mg, s_lo_gsum[7 * kUpGroups + g], a7));
+            gr_asym_pin_f4(a4, a5, a6, a7);
+        }
+        if constexpr (R == 16) {
+            {
+                uint32_t d8 = 0u, d9 = 0u, d10 = 0u, d11 = 0u;
+                accum_word_quad(w0, buf.s_lo + 8 * 64 + off,     4, d8, d9, d10, d11);
+                accum_word_quad(w1, buf.s_lo + 8 * 64 + off + 8, 4, d8, d9, d10, d11);
+                a_hi[0] = fmaf(sg, float(int32_t(d8)  - kCenter), fmaf(mg, s_lo_gsum[8  * kUpGroups + g], a_hi[0]));
+                a_hi[1] = fmaf(sg, float(int32_t(d9)  - kCenter), fmaf(mg, s_lo_gsum[9  * kUpGroups + g], a_hi[1]));
+                a_hi[2] = fmaf(sg, float(int32_t(d10) - kCenter), fmaf(mg, s_lo_gsum[10 * kUpGroups + g], a_hi[2]));
+                a_hi[3] = fmaf(sg, float(int32_t(d11) - kCenter), fmaf(mg, s_lo_gsum[11 * kUpGroups + g], a_hi[3]));
+                gr_asym_pin_f4(a_hi[0], a_hi[1], a_hi[2], a_hi[3]);
+            }
+            {
+                uint32_t d12 = 0u, d13 = 0u, d14 = 0u, d15 = 0u;
+                accum_word_quad(w0, buf.s_lo + 12 * 64 + off,     4, d12, d13, d14, d15);
+                accum_word_quad(w1, buf.s_lo + 12 * 64 + off + 8, 4, d12, d13, d14, d15);
+                a_hi[4] = fmaf(sg, float(int32_t(d12) - kCenter), fmaf(mg, s_lo_gsum[12 * kUpGroups + g], a_hi[4]));
+                a_hi[5] = fmaf(sg, float(int32_t(d13) - kCenter), fmaf(mg, s_lo_gsum[13 * kUpGroups + g], a_hi[5]));
+                a_hi[6] = fmaf(sg, float(int32_t(d14) - kCenter), fmaf(mg, s_lo_gsum[14 * kUpGroups + g], a_hi[6]));
+                a_hi[7] = fmaf(sg, float(int32_t(d15) - kCenter), fmaf(mg, s_lo_gsum[15 * kUpGroups + g], a_hi[7]));
+                gr_asym_pin_f4(a_hi[4], a_hi[5], a_hi[6], a_hi[7]);
+            }
         }
     };
 
@@ -1064,9 +1488,10 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
             if constexpr (R >= 4) {
                 a2 = fmaf(sg, float(int32_t(d2) - kCenter), fmaf(mg, s_lo_gsum[2 * kUpGroups + g], a2));
                 a3 = fmaf(sg, float(int32_t(d3) - kCenter), fmaf(mg, s_lo_gsum[3 * kUpGroups + g], a3));
+                gr_asym_pin_f4(a0, a1, a2, a3);
             }
         }
-        if constexpr (R == 8) {
+        if constexpr (R >= 8) {
             uint32_t d4 = 0u, d5 = 0u, d6 = 0u, d7 = 0u;
             accum_word_quad(wv.x, buf.s_lo + 4 * 64 + off + 0,  4, d4, d5, d6, d7);
             accum_word_quad(wv.y, buf.s_lo + 4 * 64 + off + 8,  4, d4, d5, d6, d7);
@@ -1076,11 +1501,59 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
             a5 = fmaf(sg, float(int32_t(d5) - kCenter), fmaf(mg, s_lo_gsum[5 * kUpGroups + g], a5));
             a6 = fmaf(sg, float(int32_t(d6) - kCenter), fmaf(mg, s_lo_gsum[6 * kUpGroups + g], a6));
             a7 = fmaf(sg, float(int32_t(d7) - kCenter), fmaf(mg, s_lo_gsum[7 * kUpGroups + g], a7));
+            gr_asym_pin_f4(a4, a5, a6, a7);
+        }
+        if constexpr (R == 16) {
+            {
+                uint32_t d8 = 0u, d9 = 0u, d10 = 0u, d11 = 0u;
+                accum_word_quad(wv.x, buf.s_lo + 8 * 64 + off + 0,  4, d8, d9, d10, d11);
+                accum_word_quad(wv.y, buf.s_lo + 8 * 64 + off + 8,  4, d8, d9, d10, d11);
+                accum_word_quad(wv.z, buf.s_lo + 8 * 64 + off + 16, 4, d8, d9, d10, d11);
+                accum_word_quad(wv.w, buf.s_lo + 8 * 64 + off + 24, 4, d8, d9, d10, d11);
+                a_hi[0] = fmaf(sg, float(int32_t(d8)  - kCenter), fmaf(mg, s_lo_gsum[8  * kUpGroups + g], a_hi[0]));
+                a_hi[1] = fmaf(sg, float(int32_t(d9)  - kCenter), fmaf(mg, s_lo_gsum[9  * kUpGroups + g], a_hi[1]));
+                a_hi[2] = fmaf(sg, float(int32_t(d10) - kCenter), fmaf(mg, s_lo_gsum[10 * kUpGroups + g], a_hi[2]));
+                a_hi[3] = fmaf(sg, float(int32_t(d11) - kCenter), fmaf(mg, s_lo_gsum[11 * kUpGroups + g], a_hi[3]));
+                gr_asym_pin_f4(a_hi[0], a_hi[1], a_hi[2], a_hi[3]);
+            }
+            {
+                uint32_t d12 = 0u, d13 = 0u, d14 = 0u, d15 = 0u;
+                accum_word_quad(wv.x, buf.s_lo + 12 * 64 + off + 0,  4, d12, d13, d14, d15);
+                accum_word_quad(wv.y, buf.s_lo + 12 * 64 + off + 8,  4, d12, d13, d14, d15);
+                accum_word_quad(wv.z, buf.s_lo + 12 * 64 + off + 16, 4, d12, d13, d14, d15);
+                accum_word_quad(wv.w, buf.s_lo + 12 * 64 + off + 24, 4, d12, d13, d14, d15);
+                a_hi[4] = fmaf(sg, float(int32_t(d12) - kCenter), fmaf(mg, s_lo_gsum[12 * kUpGroups + g], a_hi[4]));
+                a_hi[5] = fmaf(sg, float(int32_t(d13) - kCenter), fmaf(mg, s_lo_gsum[13 * kUpGroups + g], a_hi[5]));
+                a_hi[6] = fmaf(sg, float(int32_t(d14) - kCenter), fmaf(mg, s_lo_gsum[14 * kUpGroups + g], a_hi[6]));
+                a_hi[7] = fmaf(sg, float(int32_t(d15) - kCenter), fmaf(mg, s_lo_gsum[15 * kUpGroups + g], a_hi[7]));
+                gr_asym_pin_f4(a_hi[4], a_hi[5], a_hi[6], a_hi[7]);
+            }
         }
     };
 
     const int k128 = hc_lr >> 7; // 2 (standard hc_lr=256) or 1 (hc_lr=128)
     const uint4* wp = w_up + size_t(c * 32 + b64) * size_t(k128) * 256u + size_t(loff);
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // Wave R10-B3 (HIP-only): Unified rolled k128 loop + pin_u4/pin_f4 stops LLVM from hoisting
+    // 64+ simultaneous ds_read_b32 operands (drops <128,16> VGPR from 148/72 -> <= 64, 0 spill!).
+    const size_t m_idx1 = (size_t(c * 32 + b64) * 4u + size_t(sub16)) * 16u + size_t(row16);
+#pragma unroll 1
+    for (int t = 0; t < k128; ++t) {
+        const uint4 wt = wp[size_t(t) * 256u];
+        if constexpr (G == 64) {
+            const uint2 mt = (k128 == 2)
+                ? reinterpret_cast<const uint2*>(w_up_meta)[size_t(mr) * 2u + size_t(t)]
+                : reinterpret_cast<const uint2*>(w_up_meta)[m_idx1];
+            accum_group64(wt.x, wt.y, mt.x, t * 32 + 0 + k4, t * 2 + 0);
+            accum_group64(wt.z, wt.w, mt.y, t * 32 + 16 + k4, t * 2 + 1);
+        } else {
+            const uint32_t mt = (k128 == 2)
+                ? reinterpret_cast<const uint32_t*>(w_up_meta)[size_t(mr) * 2u + size_t(t)]
+                : reinterpret_cast<const uint32_t*>(w_up_meta)[m_idx1];
+            accum_group128(wt, mt, t * 32 + k4, t);
+        }
+    }
+#else
     if (k128 == 2) {
         if constexpr (G == 64) {
             const uint4 m4 = reinterpret_cast<const uint4*>(w_up_meta)[mr];
@@ -1111,13 +1584,20 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
             accum_group128(w0, mb, 0 + k4, 0);
         }
     }
+#endif
 
     __syncthreads(); // WAR barrier: retire buf.s_lo before reusing buf.s_red / buf.s_mix
-    if constexpr (R == 8) {
+    if constexpr (R >= 8) {
         gr_asym_reduce4_f_pair_smem(a0, a1, buf.s_red);
         gr_asym_reduce4_f_pair_smem(a2, a3, buf.s_red);
         gr_asym_reduce4_f_pair_smem(a4, a5, buf.s_red);
         gr_asym_reduce4_f_pair_smem(a6, a7, buf.s_red);
+        if constexpr (R == 16) {
+            gr_asym_reduce4_f_pair_smem(a_hi[0], a_hi[1], buf.s_red);
+            gr_asym_reduce4_f_pair_smem(a_hi[2], a_hi[3], buf.s_red);
+            gr_asym_reduce4_f_pair_smem(a_hi[4], a_hi[5], buf.s_red);
+            gr_asym_reduce4_f_pair_smem(a_hi[6], a_hi[7], buf.s_red);
+        }
     } else {
         gr_asym_reduce4_f_smem(a0, buf.s_red);
         if constexpr (R >= 2) gr_asym_reduce4_f_smem(a1, buf.s_red);
@@ -1136,9 +1616,15 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
         store_sig(0, a0);
         if constexpr (R >= 2) store_sig(1, a1);
         if constexpr (R >= 4) { store_sig(2, a2); store_sig(3, a3); }
-        if constexpr (R == 8) {
+        if constexpr (R >= 8) {
             store_sig(4, a4); store_sig(5, a5);
             store_sig(6, a6); store_sig(7, a7);
+        }
+        if constexpr (R == 16) {
+            store_sig(8,  a_hi[0]); store_sig(9,  a_hi[1]);
+            store_sig(10, a_hi[2]); store_sig(11, a_hi[3]);
+            store_sig(12, a_hi[4]); store_sig(13, a_hi[5]);
+            store_sig(14, a_hi[6]); store_sig(15, a_hi[7]);
         }
     }
     __syncthreads();
@@ -1156,6 +1642,790 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
         }
     }
 }
+
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+// ============================================================================
+// Kernel 4b (Wave R13-C, HIP-only): 128-CTA Single-Pass w_up with Inline Finish + Lo-Quant
+// Eliminates standalone imma_gr_finish_lo_quant_s8_kernel launch (80 launches/step)
+// while reading w_up strictly 1x across rows in [5..16] (grid = 128u, block = 256).
+// Only CTA b16 == 0 writes optional out_inj / gr_lo so CTAs 1..127 never race-write.
+// LDS (G=64, R=16, UPDATE_R=true): 4096 + 64 + 256 + 256 + 32 + 32 + 256 = 4,992 B (<= 6,144 B).
+// ============================================================================
+template <int G, int R, bool UPDATE_R>
+__global__ void __launch_bounds__(256, 4)
+imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
+    const float* __restrict__ partials,
+    float down_out_scale, int part_stride,
+    float* __restrict__ gr_lo,
+    float* __restrict__ out_inj,
+    bool fused_inj,
+    const uint4* __restrict__ w_up,
+    const void* __restrict__ w_up_meta,
+    const float* __restrict__ w_up_bias,
+    const float* __restrict__ gr_xn,
+    float* __restrict__ out_mixed,
+    float* __restrict__ r_io,
+    const float* __restrict__ prev_ao,
+    const float* __restrict__ prev_inj,
+    float up_out_scale, int hc_lr, int rows) {
+    static_assert(G == 64 || G == 128);
+    static_assert(R == 2 || R == 4 || R == 8 || R == 16);
+    constexpr int kUpGroups = 256 / G; // 4 (G=64) or 2 (G=128)
+    constexpr int32_t kCenter = (G == 64) ? 16384 : 32768;
+
+    const int b16 = int(blockIdx.x); // 0..127
+    const int tid = int(threadIdx.x);
+    const int c = tid >> 6;          // 0..3 (HC stream)
+    const int l64 = tid & 63;        // 0..63
+    const int row16 = l64 >> 2;      // 0..15
+    const int k4 = l64 & 3;          // 0..3
+    const int b64 = b16 >> 2;        // 0..31
+    const int sub16 = b16 & 3;       // 0..3
+    const int loff = sub16 * 64 + l64;
+    const int d = b16 * 16 + row16;  // 0..2047
+    const int mr = c * 2048 + d;     // 0..8191
+
+    __shared__ union {
+        uint32_t s_lo[R * 64];
+        float s_mix[R * 64];
+        float s_red[512];
+    } buf;
+    __shared__ float s_lo_sc[R];
+    __shared__ float s_lo_gsum[R * kUpGroups];
+    __shared__ float s_gw[UPDATE_R ? (R * 4) : 1];
+
+    // Phase 1: Wave32 1-wave-per-row 0-barrier inline 4-stream partial reduce + optional
+    // out_inj/gr_lo (b16==0 only) + SiLU + Wave32 unsigned-offset lo-quant directly into SMEM.
+    // Up to 8 waves process rows in parallel (R in {2,4,8}: 1 pass; R=16: 2 passes) with 0 intra-phase
+    // __syncthreads(), 0 extra scratch LDS, and coalesced 128-bit float4 loads.
+    {
+        const int wave = tid >> 5;   // 0..7 (wave-uniform row index r = pass * 8 + wave)
+        const int lane = tid & 31;   // 0..31 (each lane owns 8 contiguous cols [8*lane .. 8*lane+7])
+        const int col0 = lane * 8;
+        const size_t ps = size_t(part_stride);
+        const bool vec4_ok = ((reinterpret_cast<uintptr_t>(partials) & 15u) == 0u) && ((part_stride & 3) == 0);
+        constexpr int kPasses = (R + 7) >> 3;
+#pragma unroll 1
+        for (int pass = 0; pass < kPasses; ++pass) {
+            const int r = pass * 8 + wave;
+            if (r < R && r < rows) {
+                const float* pbase = partials + size_t(r) * 4u * ps;
+                auto finish_dot = [&](int col) -> float {
+                    const float sum4 = pbase[0u * ps + size_t(col)]
+                                     + pbase[1u * ps + size_t(col)]
+                                     + pbase[2u * ps + size_t(col)]
+                                     + pbase[3u * ps + size_t(col)];
+                    return sum4 * down_out_scale;
+                };
+                if (b16 == 0 && fused_inj && out_inj && lane < 4) {
+                    out_inj[size_t(r) * 4u + size_t(lane)] = finish_dot(hc_lr + lane);
+                }
+                float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
+                float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
+                if (col0 + 7 < hc_lr) {
+                    float4 s0, s1;
+                    if (vec4_ok) {
+                        const size_t ps4 = ps >> 2;
+                        const float4* p4 = reinterpret_cast<const float4*>(pbase);
+                        const float4 a0 = p4[0u * ps4 + size_t(lane * 2 + 0)];
+                        const float4 a1 = p4[0u * ps4 + size_t(lane * 2 + 1)];
+                        const float4 b0 = p4[1u * ps4 + size_t(lane * 2 + 0)];
+                        const float4 b1 = p4[1u * ps4 + size_t(lane * 2 + 1)];
+                        const float4 c0 = p4[2u * ps4 + size_t(lane * 2 + 0)];
+                        const float4 c1 = p4[2u * ps4 + size_t(lane * 2 + 1)];
+                        const float4 d0 = p4[3u * ps4 + size_t(lane * 2 + 0)];
+                        const float4 d1 = p4[3u * ps4 + size_t(lane * 2 + 1)];
+                        s0 = make_float4(((a0.x + b0.x) + c0.x) + d0.x,
+                                         ((a0.y + b0.y) + c0.y) + d0.y,
+                                         ((a0.z + b0.z) + c0.z) + d0.z,
+                                         ((a0.w + b0.w) + c0.w) + d0.w);
+                        s1 = make_float4(((a1.x + b1.x) + c1.x) + d1.x,
+                                         ((a1.y + b1.y) + c1.y) + d1.y,
+                                         ((a1.z + b1.z) + c1.z) + d1.z,
+                                         ((a1.w + b1.w) + c1.w) + d1.w);
+                    } else {
+                        auto sum4_at = [&](int c_i) -> float {
+                            return ((pbase[0u * ps + size_t(c_i)] + pbase[1u * ps + size_t(c_i)])
+                                  + pbase[2u * ps + size_t(c_i)]) + pbase[3u * ps + size_t(c_i)];
+                        };
+                        s0 = make_float4(sum4_at(col0 + 0), sum4_at(col0 + 1), sum4_at(col0 + 2), sum4_at(col0 + 3));
+                        s1 = make_float4(sum4_at(col0 + 4), sum4_at(col0 + 5), sum4_at(col0 + 6), sum4_at(col0 + 7));
+                    }
+                    y0 = gr_asym_siluf((s0.x * down_out_scale) * 0.25f);
+                    y1 = gr_asym_siluf((s0.y * down_out_scale) * 0.25f);
+                    y2 = gr_asym_siluf((s0.z * down_out_scale) * 0.25f);
+                    y3 = gr_asym_siluf((s0.w * down_out_scale) * 0.25f);
+                    y4 = gr_asym_siluf((s1.x * down_out_scale) * 0.25f);
+                    y5 = gr_asym_siluf((s1.y * down_out_scale) * 0.25f);
+                    y6 = gr_asym_siluf((s1.z * down_out_scale) * 0.25f);
+                    y7 = gr_asym_siluf((s1.w * down_out_scale) * 0.25f);
+                    if (b16 == 0 && gr_lo) {
+                        const size_t go = size_t(r) * size_t(hc_lr) + size_t(col0);
+                        gr_lo[go + 0u] = y0; gr_lo[go + 1u] = y1;
+                        gr_lo[go + 2u] = y2; gr_lo[go + 3u] = y3;
+                        gr_lo[go + 4u] = y4; gr_lo[go + 5u] = y5;
+                        gr_lo[go + 6u] = y6; gr_lo[go + 7u] = y7;
+                    }
+                } else if (col0 < hc_lr) {
+                    float ys[8] = {};
+                    for (int j = 0; j < 8; ++j) {
+                        if (col0 + j < hc_lr) {
+                            ys[j] = gr_asym_siluf(finish_dot(col0 + j) * 0.25f);
+                            if (b16 == 0 && gr_lo) {
+                                gr_lo[size_t(r) * size_t(hc_lr) + size_t(col0 + j)] = ys[j];
+                            }
+                        }
+                    }
+                    y0 = ys[0]; y1 = ys[1]; y2 = ys[2]; y3 = ys[3];
+                    y4 = ys[4]; y5 = ys[5]; y6 = ys[6]; y7 = ys[7];
+                }
+                float am = fmaxf(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))),
+                                 fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+                const float lo_sc = ((am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f) * up_out_scale;
+                const float lo_inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                int qs = 0;
+                if (col0 < hc_lr && am > 0.0f) {
+                    auto q1 = [&](float yv) -> int { return max(-127, min(127, __float2int_rn(yv * lo_inv))); };
+                    const int q0 = q1(y0), q1v = q1(y1), q2 = q1(y2), q3 = q1(y3);
+                    const int q4 = q1(y4), q5 = q1(y5), q6 = q1(y6), q7 = q1(y7);
+                    const uint32_t w0 = uint32_t(q0 + 128) | (uint32_t(q1v + 128) << 8)
+                                      | (uint32_t(q2 + 128) << 16) | (uint32_t(q3 + 128) << 24);
+                    const uint32_t w1 = uint32_t(q4 + 128) | (uint32_t(q5 + 128) << 8)
+                                      | (uint32_t(q6 + 128) << 16) | (uint32_t(q7 + 128) << 24);
+                    buf.s_lo[r * 64 + lane * 2 + 0] = w0;
+                    buf.s_lo[r * 64 + lane * 2 + 1] = w1;
+                    qs = (q0 + q1v + q2 + q3) + (q4 + q5 + q6 + q7);
+                } else {
+                    buf.s_lo[r * 64 + lane * 2 + 0] = 0x80808080u;
+                    buf.s_lo[r * 64 + lane * 2 + 1] = 0x80808080u;
+                }
+                qs += __shfl_xor_sync(0xffffffffu, qs, 1);
+                qs += __shfl_xor_sync(0xffffffffu, qs, 2);
+                qs += __shfl_xor_sync(0xffffffffu, qs, 4);
+                if constexpr (G == 64) {
+                    if ((lane & 7) == 0) {
+                        s_lo_gsum[r * kUpGroups + (lane >> 3)] = float(qs) * 0.25f;
+                    }
+                } else {
+                    qs += __shfl_xor_sync(0xffffffffu, qs, 8);
+                    if ((lane & 15) == 0) {
+                        s_lo_gsum[r * kUpGroups + (lane >> 4)] = float(qs) * 0.25f;
+                    }
+                }
+                if (lane == 0) s_lo_sc[r] = lo_sc;
+            } else if (r < R) {
+                buf.s_lo[r * 64 + lane * 2 + 0] = 0x80808080u;
+                buf.s_lo[r * 64 + lane * 2 + 1] = 0x80808080u;
+                if (lane < kUpGroups) s_lo_gsum[r * kUpGroups + lane] = 0.0f;
+                if (lane == 0) s_lo_sc[r] = 0.0f;
+            }
+        }
+    }
+
+    if constexpr (UPDATE_R) {
+        if (tid < R * 4) {
+            const int r = tid >> 2;
+            s_gw[tid] = (r < rows) ? (2.0f * gr_asym_sigmoidf(prev_inj[tid] * 0.25f)) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if constexpr (UPDATE_R) {
+        const int u_col = tid & 15;
+        const int u_c = (tid >> 4) & 3;
+        const int u_r = tid >> 6;
+        const int u_d = b16 * 16 + u_col;
+#pragma unroll 1
+        for (int base = 0; base < R; base += 4) {
+            const int rr = base + u_r;
+            if (rr < R && rr < rows) {
+                const float gw = s_gw[rr * 4 + u_c];
+                const float ao = prev_ao[size_t(rr) * 2048u + size_t(u_d)];
+                const size_t r_off = (size_t(rr) * 4u + size_t(u_c)) * 2048u + size_t(u_d);
+                r_io[r_off] = fmaf(ao, gw, r_io[r_off]);
+            }
+        }
+    }
+
+    // Phase 2: 128-CTA Single-Pass Asymmetric Group-U4 Up + Gate + Mean (rolled k128 + pin_u4/f4)
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float a_hi[(R == 16) ? 8 : 1] = {};
+
+    auto accum_word_pair = [&](uint32_t ww, const uint32_t* xp_base,
+                               uint32_t& d0, uint32_t& d1) {
+        const uint32_t lo = ww & 0x0F0F0F0Fu;
+        d0 = gr_asym_dp4a_u8(lo, xp_base[0 * 64], d0);
+        d1 = gr_asym_dp4a_u8(lo, xp_base[1 * 64], d1);
+        const uint32_t hi = (ww >> 4) & 0x0F0F0F0Fu;
+        d0 = gr_asym_dp4a_u8(hi, xp_base[0 * 64 + 4], d0);
+        d1 = gr_asym_dp4a_u8(hi, xp_base[1 * 64 + 4], d1);
+    };
+
+    auto accum_word_quad = [&](uint32_t ww, const uint32_t* xp_base,
+                               uint32_t& d0, uint32_t& d1, uint32_t& d2, uint32_t& d3) {
+        const uint32_t lo = ww & 0x0F0F0F0Fu;
+        d0 = gr_asym_dp4a_u8(lo, xp_base[0 * 64], d0);
+        d1 = gr_asym_dp4a_u8(lo, xp_base[1 * 64], d1);
+        d2 = gr_asym_dp4a_u8(lo, xp_base[2 * 64], d2);
+        d3 = gr_asym_dp4a_u8(lo, xp_base[3 * 64], d3);
+        gr_asym_pin_u4(d0, d1, d2, d3);
+        const uint32_t hi = (ww >> 4) & 0x0F0F0F0Fu;
+        d0 = gr_asym_dp4a_u8(hi, xp_base[0 * 64 + 4], d0);
+        d1 = gr_asym_dp4a_u8(hi, xp_base[1 * 64 + 4], d1);
+        d2 = gr_asym_dp4a_u8(hi, xp_base[2 * 64 + 4], d2);
+        d3 = gr_asym_dp4a_u8(hi, xp_base[3 * 64 + 4], d3);
+        gr_asym_pin_u4(d0, d1, d2, d3);
+    };
+
+    auto accum_group64 = [&](uint32_t w0, uint32_t w1, uint32_t h2_bits, int off, int g) {
+        float sg, mg;
+        gr_asym_unpack_h2(h2_bits, sg, mg);
+        if constexpr (R == 2) {
+            uint32_t d0 = 0u, d1 = 0u;
+            accum_word_pair(w0, buf.s_lo + off,     d0, d1);
+            accum_word_pair(w1, buf.s_lo + off + 8, d0, d1);
+            a0 = fmaf(sg, float(int32_t(d0) - kCenter), fmaf(mg, s_lo_gsum[0 * kUpGroups + g], a0));
+            a1 = fmaf(sg, float(int32_t(d1) - kCenter), fmaf(mg, s_lo_gsum[1 * kUpGroups + g], a1));
+            gr_asym_pin_f2(a0, a1);
+        } else {
+            uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
+            accum_word_quad(w0, buf.s_lo + off,     d0, d1, d2, d3);
+            accum_word_quad(w1, buf.s_lo + off + 8, d0, d1, d2, d3);
+            a0 = fmaf(sg, float(int32_t(d0) - kCenter), fmaf(mg, s_lo_gsum[0 * kUpGroups + g], a0));
+            a1 = fmaf(sg, float(int32_t(d1) - kCenter), fmaf(mg, s_lo_gsum[1 * kUpGroups + g], a1));
+            a2 = fmaf(sg, float(int32_t(d2) - kCenter), fmaf(mg, s_lo_gsum[2 * kUpGroups + g], a2));
+            a3 = fmaf(sg, float(int32_t(d3) - kCenter), fmaf(mg, s_lo_gsum[3 * kUpGroups + g], a3));
+            gr_asym_pin_f4(a0, a1, a2, a3);
+        }
+        if constexpr (R >= 8) {
+            uint32_t d4 = 0u, d5 = 0u, d6 = 0u, d7 = 0u;
+            accum_word_quad(w0, buf.s_lo + 4 * 64 + off,     d4, d5, d6, d7);
+            accum_word_quad(w1, buf.s_lo + 4 * 64 + off + 8, d4, d5, d6, d7);
+            a4 = fmaf(sg, float(int32_t(d4) - kCenter), fmaf(mg, s_lo_gsum[4 * kUpGroups + g], a4));
+            a5 = fmaf(sg, float(int32_t(d5) - kCenter), fmaf(mg, s_lo_gsum[5 * kUpGroups + g], a5));
+            a6 = fmaf(sg, float(int32_t(d6) - kCenter), fmaf(mg, s_lo_gsum[6 * kUpGroups + g], a6));
+            a7 = fmaf(sg, float(int32_t(d7) - kCenter), fmaf(mg, s_lo_gsum[7 * kUpGroups + g], a7));
+            gr_asym_pin_f4(a4, a5, a6, a7);
+        }
+        if constexpr (R == 16) {
+            {
+                uint32_t d8 = 0u, d9 = 0u, d10 = 0u, d11 = 0u;
+                accum_word_quad(w0, buf.s_lo + 8 * 64 + off,     d8, d9, d10, d11);
+                accum_word_quad(w1, buf.s_lo + 8 * 64 + off + 8, d8, d9, d10, d11);
+                a_hi[0] = fmaf(sg, float(int32_t(d8)  - kCenter), fmaf(mg, s_lo_gsum[8  * kUpGroups + g], a_hi[0]));
+                a_hi[1] = fmaf(sg, float(int32_t(d9)  - kCenter), fmaf(mg, s_lo_gsum[9  * kUpGroups + g], a_hi[1]));
+                a_hi[2] = fmaf(sg, float(int32_t(d10) - kCenter), fmaf(mg, s_lo_gsum[10 * kUpGroups + g], a_hi[2]));
+                a_hi[3] = fmaf(sg, float(int32_t(d11) - kCenter), fmaf(mg, s_lo_gsum[11 * kUpGroups + g], a_hi[3]));
+                gr_asym_pin_f4(a_hi[0], a_hi[1], a_hi[2], a_hi[3]);
+            }
+            {
+                uint32_t d12 = 0u, d13 = 0u, d14 = 0u, d15 = 0u;
+                accum_word_quad(w0, buf.s_lo + 12 * 64 + off,     d12, d13, d14, d15);
+                accum_word_quad(w1, buf.s_lo + 12 * 64 + off + 8, d12, d13, d14, d15);
+                a_hi[4] = fmaf(sg, float(int32_t(d12) - kCenter), fmaf(mg, s_lo_gsum[12 * kUpGroups + g], a_hi[4]));
+                a_hi[5] = fmaf(sg, float(int32_t(d13) - kCenter), fmaf(mg, s_lo_gsum[13 * kUpGroups + g], a_hi[5]));
+                a_hi[6] = fmaf(sg, float(int32_t(d14) - kCenter), fmaf(mg, s_lo_gsum[14 * kUpGroups + g], a_hi[6]));
+                a_hi[7] = fmaf(sg, float(int32_t(d15) - kCenter), fmaf(mg, s_lo_gsum[15 * kUpGroups + g], a_hi[7]));
+                gr_asym_pin_f4(a_hi[4], a_hi[5], a_hi[6], a_hi[7]);
+            }
+        }
+    };
+
+    auto accum_group128 = [&](uint4 wv, uint32_t h2_bits, int off, int g) {
+        float sg, mg;
+        gr_asym_unpack_h2(h2_bits, sg, mg);
+        if constexpr (R == 2) {
+            uint32_t d0 = 0u, d1 = 0u;
+            accum_word_pair(wv.x, buf.s_lo + off + 0,  d0, d1);
+            accum_word_pair(wv.y, buf.s_lo + off + 8,  d0, d1);
+            accum_word_pair(wv.z, buf.s_lo + off + 16, d0, d1);
+            accum_word_pair(wv.w, buf.s_lo + off + 24, d0, d1);
+            a0 = fmaf(sg, float(int32_t(d0) - kCenter), fmaf(mg, s_lo_gsum[0 * kUpGroups + g], a0));
+            a1 = fmaf(sg, float(int32_t(d1) - kCenter), fmaf(mg, s_lo_gsum[1 * kUpGroups + g], a1));
+            gr_asym_pin_f2(a0, a1);
+        } else {
+            uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
+            accum_word_quad(wv.x, buf.s_lo + off + 0,  d0, d1, d2, d3);
+            accum_word_quad(wv.y, buf.s_lo + off + 8,  d0, d1, d2, d3);
+            accum_word_quad(wv.z, buf.s_lo + off + 16, d0, d1, d2, d3);
+            accum_word_quad(wv.w, buf.s_lo + off + 24, d0, d1, d2, d3);
+            a0 = fmaf(sg, float(int32_t(d0) - kCenter), fmaf(mg, s_lo_gsum[0 * kUpGroups + g], a0));
+            a1 = fmaf(sg, float(int32_t(d1) - kCenter), fmaf(mg, s_lo_gsum[1 * kUpGroups + g], a1));
+            a2 = fmaf(sg, float(int32_t(d2) - kCenter), fmaf(mg, s_lo_gsum[2 * kUpGroups + g], a2));
+            a3 = fmaf(sg, float(int32_t(d3) - kCenter), fmaf(mg, s_lo_gsum[3 * kUpGroups + g], a3));
+            gr_asym_pin_f4(a0, a1, a2, a3);
+        }
+        if constexpr (R >= 8) {
+            uint32_t d4 = 0u, d5 = 0u, d6 = 0u, d7 = 0u;
+            accum_word_quad(wv.x, buf.s_lo + 4 * 64 + off + 0,  d4, d5, d6, d7);
+            accum_word_quad(wv.y, buf.s_lo + 4 * 64 + off + 8,  d4, d5, d6, d7);
+            accum_word_quad(wv.z, buf.s_lo + 4 * 64 + off + 16, d4, d5, d6, d7);
+            accum_word_quad(wv.w, buf.s_lo + 4 * 64 + off + 24, d4, d5, d6, d7);
+            a4 = fmaf(sg, float(int32_t(d4) - kCenter), fmaf(mg, s_lo_gsum[4 * kUpGroups + g], a4));
+            a5 = fmaf(sg, float(int32_t(d5) - kCenter), fmaf(mg, s_lo_gsum[5 * kUpGroups + g], a5));
+            a6 = fmaf(sg, float(int32_t(d6) - kCenter), fmaf(mg, s_lo_gsum[6 * kUpGroups + g], a6));
+            a7 = fmaf(sg, float(int32_t(d7) - kCenter), fmaf(mg, s_lo_gsum[7 * kUpGroups + g], a7));
+            gr_asym_pin_f4(a4, a5, a6, a7);
+        }
+        if constexpr (R == 16) {
+            {
+                uint32_t d8 = 0u, d9 = 0u, d10 = 0u, d11 = 0u;
+                accum_word_quad(wv.x, buf.s_lo + 8 * 64 + off + 0,  d8, d9, d10, d11);
+                accum_word_quad(wv.y, buf.s_lo + 8 * 64 + off + 8,  d8, d9, d10, d11);
+                accum_word_quad(wv.z, buf.s_lo + 8 * 64 + off + 16, d8, d9, d10, d11);
+                accum_word_quad(wv.w, buf.s_lo + 8 * 64 + off + 24, d8, d9, d10, d11);
+                a_hi[0] = fmaf(sg, float(int32_t(d8)  - kCenter), fmaf(mg, s_lo_gsum[8  * kUpGroups + g], a_hi[0]));
+                a_hi[1] = fmaf(sg, float(int32_t(d9)  - kCenter), fmaf(mg, s_lo_gsum[9  * kUpGroups + g], a_hi[1]));
+                a_hi[2] = fmaf(sg, float(int32_t(d10) - kCenter), fmaf(mg, s_lo_gsum[10 * kUpGroups + g], a_hi[2]));
+                a_hi[3] = fmaf(sg, float(int32_t(d11) - kCenter), fmaf(mg, s_lo_gsum[11 * kUpGroups + g], a_hi[3]));
+                gr_asym_pin_f4(a_hi[0], a_hi[1], a_hi[2], a_hi[3]);
+            }
+            {
+                uint32_t d12 = 0u, d13 = 0u, d14 = 0u, d15 = 0u;
+                accum_word_quad(wv.x, buf.s_lo + 12 * 64 + off + 0,  d12, d13, d14, d15);
+                accum_word_quad(wv.y, buf.s_lo + 12 * 64 + off + 8,  d12, d13, d14, d15);
+                accum_word_quad(wv.z, buf.s_lo + 12 * 64 + off + 16, d12, d13, d14, d15);
+                accum_word_quad(wv.w, buf.s_lo + 12 * 64 + off + 24, d12, d13, d14, d15);
+                a_hi[4] = fmaf(sg, float(int32_t(d12) - kCenter), fmaf(mg, s_lo_gsum[12 * kUpGroups + g], a_hi[4]));
+                a_hi[5] = fmaf(sg, float(int32_t(d13) - kCenter), fmaf(mg, s_lo_gsum[13 * kUpGroups + g], a_hi[5]));
+                a_hi[6] = fmaf(sg, float(int32_t(d14) - kCenter), fmaf(mg, s_lo_gsum[14 * kUpGroups + g], a_hi[6]));
+                a_hi[7] = fmaf(sg, float(int32_t(d15) - kCenter), fmaf(mg, s_lo_gsum[15 * kUpGroups + g], a_hi[7]));
+                gr_asym_pin_f4(a_hi[4], a_hi[5], a_hi[6], a_hi[7]);
+            }
+        }
+    };
+
+    const int k128 = hc_lr >> 7; // 2 (standard hc_lr=256) or 1 (hc_lr=128)
+    const uint4* wp = w_up + size_t(c * 32 + b64) * size_t(k128) * 256u + size_t(loff);
+    const size_t m_idx1 = (size_t(c * 32 + b64) * 4u + size_t(sub16)) * 16u + size_t(row16);
+#pragma unroll 1
+    for (int t = 0; t < k128; ++t) {
+        const uint4 wt = wp[size_t(t) * 256u];
+        if constexpr (G == 64) {
+            const uint2 mt = (k128 == 2)
+                ? reinterpret_cast<const uint2*>(w_up_meta)[size_t(mr) * 2u + size_t(t)]
+                : reinterpret_cast<const uint2*>(w_up_meta)[m_idx1];
+            accum_group64(wt.x, wt.y, mt.x, t * 32 + 0 + k4, t * 2 + 0);
+            accum_group64(wt.z, wt.w, mt.y, t * 32 + 16 + k4, t * 2 + 1);
+        } else {
+            const uint32_t mt = (k128 == 2)
+                ? reinterpret_cast<const uint32_t*>(w_up_meta)[size_t(mr) * 2u + size_t(t)]
+                : reinterpret_cast<const uint32_t*>(w_up_meta)[m_idx1];
+            accum_group128(wt, mt, t * 32 + k4, t);
+        }
+    }
+
+    __syncthreads(); // Convergent WAR barrier: retire buf.s_lo before reusing buf.s_red / buf.s_mix
+    gr_asym_reduce4_f_pair_smem(a0, a1, buf.s_red);
+    if constexpr (R >= 4) gr_asym_reduce4_f_pair_smem(a2, a3, buf.s_red);
+    if constexpr (R >= 8) {
+        gr_asym_reduce4_f_pair_smem(a4, a5, buf.s_red);
+        gr_asym_reduce4_f_pair_smem(a6, a7, buf.s_red);
+    }
+    if constexpr (R == 16) {
+        gr_asym_reduce4_f_pair_smem(a_hi[0], a_hi[1], buf.s_red);
+        gr_asym_reduce4_f_pair_smem(a_hi[2], a_hi[3], buf.s_red);
+        gr_asym_reduce4_f_pair_smem(a_hi[4], a_hi[5], buf.s_red);
+        gr_asym_reduce4_f_pair_smem(a_hi[6], a_hi[7], buf.s_red);
+    }
+    if (k4 == 0) {
+        const float b_u4 = w_up_bias[mr];
+        auto store_sig = [&](int r, float acc) {
+            if (r >= rows) return;
+            const float gate = (acc - b_u4) * s_lo_sc[r];
+            buf.s_mix[(r * 4 + c) * 16 + row16] = gr_asym_sigmoidf(gate);
+        };
+        store_sig(0, a0); store_sig(1, a1);
+        if constexpr (R >= 4) { store_sig(2, a2); store_sig(3, a3); }
+        if constexpr (R >= 8) {
+            store_sig(4, a4); store_sig(5, a5); store_sig(6, a6); store_sig(7, a7);
+        }
+        if constexpr (R == 16) {
+            store_sig(8,  a_hi[0]); store_sig(9,  a_hi[1]);
+            store_sig(10, a_hi[2]); store_sig(11, a_hi[3]);
+            store_sig(12, a_hi[4]); store_sig(13, a_hi[5]);
+            store_sig(14, a_hi[6]); store_sig(15, a_hi[7]);
+        }
+    }
+    __syncthreads();
+    if (tid < R * 16) {
+        const int r = tid >> 4;
+        const int col16 = tid & 15;
+        if (r < rows) {
+            const int dd = b16 * 16 + col16;
+            const float* gx_r = gr_xn + size_t(r) * 8192u + size_t(dd);
+            const float* sm_r = &buf.s_mix[r * 64 + col16];
+            const float mh01 = fmaf(gx_r[2048u], sm_r[16], fmaf(gx_r[0u],    sm_r[0],  0.0f));
+            const float mh23 = fmaf(gx_r[6144u], sm_r[48], fmaf(gx_r[4096u], sm_r[32], 0.0f));
+            out_mixed[size_t(r) * 2048u + size_t(dd)] = (mh01 + mh23) * 0.25f;
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 4c (Wave R17-D, HIP-only): 64-CTA Single-Pass w_up with Inline Finish + Lo-Quant
+// Processes 32 output columns per CTA (2 x 16-col sub-tiles) on grid = 64u, halving
+// Phase 1 redundant partials reads & SiLU/quant work by 50% (1.07 waves on 60 CUs) while
+// remaining bit-for-bit 0-ULP identical to the 128-CTA kernel.
+// Uses dedicated s_lo[R*64] (read-only across both sub-tiles) + 8-row sliding s_mix[512]
+// (2,048 B) -> max LDS = 6,720 B <= 8,192 B (4 CTA/CU on gfx1030).
+// ============================================================================
+template <int G, int R, bool UPDATE_R>
+__global__ void __launch_bounds__(256, 4)
+imma_gr_finish_up_gate_mean_u4_asym_64cta_rN_kernel(
+    const float* __restrict__ partials,
+    float down_out_scale, int part_stride,
+    float* __restrict__ gr_lo,
+    float* __restrict__ out_inj,
+    bool fused_inj,
+    const uint4* __restrict__ w_up,
+    const void* __restrict__ w_up_meta,
+    const float* __restrict__ w_up_bias,
+    const float* __restrict__ gr_xn,
+    float* __restrict__ out_mixed,
+    float* __restrict__ r_io,
+    const float* __restrict__ prev_ao,
+    const float* __restrict__ prev_inj,
+    float up_out_scale, int hc_lr, int rows) {
+    static_assert(G == 64 || G == 128);
+    static_assert(R == 8 || R == 16);
+    constexpr int kUpGroups = 256 / G; // 4 (G=64) or 2 (G=128)
+    constexpr int32_t kCenter = (G == 64) ? 16384 : 32768;
+
+    const int cta = int(blockIdx.x); // 0..63
+    const int tid = int(threadIdx.x);
+
+    __shared__ uint32_t s_lo[R * 64];
+    __shared__ float s_mix[512]; // 8-row sliding gate buffer (2,048 B); also host fallback reduce4 scratch
+    __shared__ float s_lo_sc[R];
+    __shared__ float s_lo_gsum[R * kUpGroups];
+    __shared__ float s_gw[UPDATE_R ? (R * 4) : 1];
+
+    // Phase 1: Executed strictly once per CTA (64 CTAs total instead of 128).
+    // Only CTA 0 writes optional out_inj / gr_lo so CTAs 1..63 never race-write.
+    {
+        const int wave = tid >> 5;   // 0..7
+        const int lane = tid & 31;   // 0..31
+        const int col0 = lane * 8;
+        const size_t ps = size_t(part_stride);
+        const bool vec4_ok = ((reinterpret_cast<uintptr_t>(partials) & 15u) == 0u) && ((part_stride & 3) == 0);
+        constexpr int kPasses = R >> 3;
+#pragma unroll 1
+        for (int pass = 0; pass < kPasses; ++pass) {
+            const int r = pass * 8 + wave;
+            if (r < rows) {
+                const float* pbase = partials + size_t(r) * 4u * ps;
+                auto finish_dot = [&](int col) -> float {
+                    const float sum4 = pbase[0u * ps + size_t(col)]
+                                     + pbase[1u * ps + size_t(col)]
+                                     + pbase[2u * ps + size_t(col)]
+                                     + pbase[3u * ps + size_t(col)];
+                    return sum4 * down_out_scale;
+                };
+                if (cta == 0 && fused_inj && out_inj && lane < 4) {
+                    out_inj[size_t(r) * 4u + size_t(lane)] = finish_dot(hc_lr + lane);
+                }
+                float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
+                float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
+                if (col0 + 7 < hc_lr) {
+                    float4 s0, s1;
+                    if (vec4_ok) {
+                        const size_t ps4 = ps >> 2;
+                        const float4* p4 = reinterpret_cast<const float4*>(pbase);
+                        const float4 a0 = p4[0u * ps4 + size_t(lane * 2 + 0)];
+                        const float4 a1 = p4[0u * ps4 + size_t(lane * 2 + 1)];
+                        const float4 b0 = p4[1u * ps4 + size_t(lane * 2 + 0)];
+                        const float4 b1 = p4[1u * ps4 + size_t(lane * 2 + 1)];
+                        const float4 c0 = p4[2u * ps4 + size_t(lane * 2 + 0)];
+                        const float4 c1 = p4[2u * ps4 + size_t(lane * 2 + 1)];
+                        const float4 d0 = p4[3u * ps4 + size_t(lane * 2 + 0)];
+                        const float4 d1 = p4[3u * ps4 + size_t(lane * 2 + 1)];
+                        s0 = make_float4(((a0.x + b0.x) + c0.x) + d0.x,
+                                         ((a0.y + b0.y) + c0.y) + d0.y,
+                                         ((a0.z + b0.z) + c0.z) + d0.z,
+                                         ((a0.w + b0.w) + c0.w) + d0.w);
+                        s1 = make_float4(((a1.x + b1.x) + c1.x) + d1.x,
+                                         ((a1.y + b1.y) + c1.y) + d1.y,
+                                         ((a1.z + b1.z) + c1.z) + d1.z,
+                                         ((a1.w + b1.w) + c1.w) + d1.w);
+                    } else {
+                        auto sum4_at = [&](int c_i) -> float {
+                            return ((pbase[0u * ps + size_t(c_i)] + pbase[1u * ps + size_t(c_i)])
+                                  + pbase[2u * ps + size_t(c_i)]) + pbase[3u * ps + size_t(c_i)];
+                        };
+                        s0 = make_float4(sum4_at(col0 + 0), sum4_at(col0 + 1), sum4_at(col0 + 2), sum4_at(col0 + 3));
+                        s1 = make_float4(sum4_at(col0 + 4), sum4_at(col0 + 5), sum4_at(col0 + 6), sum4_at(col0 + 7));
+                    }
+                    y0 = gr_asym_siluf((s0.x * down_out_scale) * 0.25f);
+                    y1 = gr_asym_siluf((s0.y * down_out_scale) * 0.25f);
+                    y2 = gr_asym_siluf((s0.z * down_out_scale) * 0.25f);
+                    y3 = gr_asym_siluf((s0.w * down_out_scale) * 0.25f);
+                    y4 = gr_asym_siluf((s1.x * down_out_scale) * 0.25f);
+                    y5 = gr_asym_siluf((s1.y * down_out_scale) * 0.25f);
+                    y6 = gr_asym_siluf((s1.z * down_out_scale) * 0.25f);
+                    y7 = gr_asym_siluf((s1.w * down_out_scale) * 0.25f);
+                    if (cta == 0 && gr_lo) {
+                        const size_t go = size_t(r) * size_t(hc_lr) + size_t(col0);
+                        gr_lo[go + 0u] = y0; gr_lo[go + 1u] = y1;
+                        gr_lo[go + 2u] = y2; gr_lo[go + 3u] = y3;
+                        gr_lo[go + 4u] = y4; gr_lo[go + 5u] = y5;
+                        gr_lo[go + 6u] = y6; gr_lo[go + 7u] = y7;
+                    }
+                } else if (col0 < hc_lr) {
+                    float ys[8] = {};
+                    for (int j = 0; j < 8; ++j) {
+                        if (col0 + j < hc_lr) {
+                            ys[j] = gr_asym_siluf(finish_dot(col0 + j) * 0.25f);
+                            if (cta == 0 && gr_lo) {
+                                gr_lo[size_t(r) * size_t(hc_lr) + size_t(col0 + j)] = ys[j];
+                            }
+                        }
+                    }
+                    y0 = ys[0]; y1 = ys[1]; y2 = ys[2]; y3 = ys[3];
+                    y4 = ys[4]; y5 = ys[5]; y6 = ys[6]; y7 = ys[7];
+                }
+                float am = fmaxf(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))),
+                                 fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+                const float lo_sc = ((am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f) * up_out_scale;
+                const float lo_inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                int qs = 0;
+                if (col0 < hc_lr && am > 0.0f) {
+                    auto q1 = [&](float yv) -> int { return max(-127, min(127, __float2int_rn(yv * lo_inv))); };
+                    const int q0 = q1(y0), q1v = q1(y1), q2 = q1(y2), q3 = q1(y3);
+                    const int q4 = q1(y4), q5 = q1(y5), q6 = q1(y6), q7 = q1(y7);
+                    const uint32_t w0 = uint32_t(q0 + 128) | (uint32_t(q1v + 128) << 8)
+                                      | (uint32_t(q2 + 128) << 16) | (uint32_t(q3 + 128) << 24);
+                    const uint32_t w1 = uint32_t(q4 + 128) | (uint32_t(q5 + 128) << 8)
+                                      | (uint32_t(q6 + 128) << 16) | (uint32_t(q7 + 128) << 24);
+                    s_lo[r * 64 + lane * 2 + 0] = w0;
+                    s_lo[r * 64 + lane * 2 + 1] = w1;
+                    qs = (q0 + q1v + q2 + q3) + (q4 + q5 + q6 + q7);
+                } else {
+                    s_lo[r * 64 + lane * 2 + 0] = 0x80808080u;
+                    s_lo[r * 64 + lane * 2 + 1] = 0x80808080u;
+                }
+                qs += __shfl_xor_sync(0xffffffffu, qs, 1);
+                qs += __shfl_xor_sync(0xffffffffu, qs, 2);
+                qs += __shfl_xor_sync(0xffffffffu, qs, 4);
+                if constexpr (G == 64) {
+                    if ((lane & 7) == 0) {
+                        s_lo_gsum[r * kUpGroups + (lane >> 3)] = float(qs) * 0.25f;
+                    }
+                } else {
+                    qs += __shfl_xor_sync(0xffffffffu, qs, 8);
+                    if ((lane & 15) == 0) {
+                        s_lo_gsum[r * kUpGroups + (lane >> 4)] = float(qs) * 0.25f;
+                    }
+                }
+                if (lane == 0) s_lo_sc[r] = lo_sc;
+            } else {
+                s_lo[r * 64 + lane * 2 + 0] = 0x80808080u;
+                s_lo[r * 64 + lane * 2 + 1] = 0x80808080u;
+                if (lane < kUpGroups) s_lo_gsum[r * kUpGroups + lane] = 0.0f;
+                if (lane == 0) s_lo_sc[r] = 0.0f;
+            }
+        }
+    }
+
+    if constexpr (UPDATE_R) {
+        if (tid < R * 4) {
+            const int r = tid >> 2;
+            s_gw[tid] = (r < rows) ? (2.0f * gr_asym_sigmoidf(prev_inj[tid] * 0.25f)) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if constexpr (UPDATE_R) {
+        const int u_col = tid & 15;
+        const int u_c = (tid >> 4) & 3;
+        const int u_r = tid >> 6;
+#pragma unroll 1
+        for (int sub_u = 0; sub_u < 2; ++sub_u) {
+            const int u_d = (cta * 2 + sub_u) * 16 + u_col;
+#pragma unroll 1
+            for (int base = 0; base < R; base += 4) {
+                const int rr = base + u_r;
+                if (rr < rows) {
+                    const float gw = s_gw[rr * 4 + u_c];
+                    const float ao = prev_ao[size_t(rr) * 2048u + size_t(u_d)];
+                    const size_t r_off = (size_t(rr) * 4u + size_t(u_c)) * 2048u + size_t(u_d);
+                    r_io[r_off] = fmaf(ao, gw, r_io[r_off]);
+                }
+            }
+        }
+    }
+
+    // Phase 2: 2 x 16-col sub-tiles reusing read-only s_lo[R*64] and 8-row sliding s_mix[512].
+    const int k128 = hc_lr >> 7;
+    const int b64 = cta >> 1; // Wave-uniform invariant across both sub-tiles
+    auto sched_fence = []() {
+#if defined(__clang__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+    };
+    auto accum_word_quad = [&](uint32_t ww, const uint32_t* xp_base,
+                               uint32_t& d0, uint32_t& d1, uint32_t& d2, uint32_t& d3) {
+        const uint32_t lo = ww & 0x0F0F0F0Fu;
+        d0 = gr_asym_dp4a_u8(lo, xp_base[0 * 64], d0);
+        d1 = gr_asym_dp4a_u8(lo, xp_base[1 * 64], d1);
+        d2 = gr_asym_dp4a_u8(lo, xp_base[2 * 64], d2);
+        d3 = gr_asym_dp4a_u8(lo, xp_base[3 * 64], d3);
+        gr_asym_pin_u4(d0, d1, d2, d3);
+        const uint32_t hi = (ww >> 4) & 0x0F0F0F0Fu;
+        d0 = gr_asym_dp4a_u8(hi, xp_base[0 * 64 + 4], d0);
+        d1 = gr_asym_dp4a_u8(hi, xp_base[1 * 64 + 4], d1);
+        d2 = gr_asym_dp4a_u8(hi, xp_base[2 * 64 + 4], d2);
+        d3 = gr_asym_dp4a_u8(hi, xp_base[3 * 64 + 4], d3);
+        gr_asym_pin_u4(d0, d1, d2, d3);
+    };
+
+#pragma unroll 1
+    for (int sub_tile = 0; sub_tile < 2; ++sub_tile) {
+        const int b16 = cta * 2 + sub_tile; // 0..127 (wave-uniform)
+        const int sub16 = b16 & 3;          // 0..3 (wave-uniform)
+        const int c = int(threadIdx.x) >> 6;
+        const int l64 = int(threadIdx.x) & 63;
+        const int row16 = l64 >> 2;
+        const int k4 = l64 & 3;
+        const int mr = c * 2048 + b16 * 16 + row16; // 0..8191
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        float a_hi[(R == 16) ? 8 : 1] = {};
+
+        auto accum_group64 = [&](uint32_t w0, uint32_t w1, uint32_t h2_bits, int off, int g) {
+            float sg, mg;
+            gr_asym_unpack_h2(h2_bits, sg, mg);
+            auto quad4 = [&](int r_base, float& o0, float& o1, float& o2, float& o3) {
+                uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
+                accum_word_quad(w0, s_lo + r_base * 64 + off,     d0, d1, d2, d3);
+                accum_word_quad(w1, s_lo + r_base * 64 + off + 8, d0, d1, d2, d3);
+                o0 = fmaf(sg, float(int32_t(d0) - kCenter), fmaf(mg, s_lo_gsum[(r_base + 0) * kUpGroups + g], o0));
+                o1 = fmaf(sg, float(int32_t(d1) - kCenter), fmaf(mg, s_lo_gsum[(r_base + 1) * kUpGroups + g], o1));
+                o2 = fmaf(sg, float(int32_t(d2) - kCenter), fmaf(mg, s_lo_gsum[(r_base + 2) * kUpGroups + g], o2));
+                o3 = fmaf(sg, float(int32_t(d3) - kCenter), fmaf(mg, s_lo_gsum[(r_base + 3) * kUpGroups + g], o3));
+                gr_asym_pin_f4(o0, o1, o2, o3);
+                sched_fence();
+            };
+            quad4(0, a0, a1, a2, a3);
+            quad4(4, a4, a5, a6, a7);
+            if constexpr (R == 16) {
+                quad4(8,  a_hi[0], a_hi[1], a_hi[2], a_hi[3]);
+                quad4(12, a_hi[4], a_hi[5], a_hi[6], a_hi[7]);
+            }
+        };
+
+        auto accum_group128 = [&](uint4 wv, uint32_t h2_bits, int off, int g) {
+            float sg, mg;
+            gr_asym_unpack_h2(h2_bits, sg, mg);
+            auto quad4 = [&](int r_base, float& o0, float& o1, float& o2, float& o3) {
+                if (r_base > 0) gr_asym_pin_u4(wv.x, wv.y, wv.z, wv.w);
+                uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
+                accum_word_quad(wv.x, s_lo + r_base * 64 + off + 0,  d0, d1, d2, d3);
+                accum_word_quad(wv.y, s_lo + r_base * 64 + off + 8,  d0, d1, d2, d3);
+                sched_fence();
+                accum_word_quad(wv.z, s_lo + r_base * 64 + off + 16, d0, d1, d2, d3);
+                accum_word_quad(wv.w, s_lo + r_base * 64 + off + 24, d0, d1, d2, d3);
+                o0 = fmaf(sg, float(int32_t(d0) - kCenter), fmaf(mg, s_lo_gsum[(r_base + 0) * kUpGroups + g], o0));
+                o1 = fmaf(sg, float(int32_t(d1) - kCenter), fmaf(mg, s_lo_gsum[(r_base + 1) * kUpGroups + g], o1));
+                o2 = fmaf(sg, float(int32_t(d2) - kCenter), fmaf(mg, s_lo_gsum[(r_base + 2) * kUpGroups + g], o2));
+                o3 = fmaf(sg, float(int32_t(d3) - kCenter), fmaf(mg, s_lo_gsum[(r_base + 3) * kUpGroups + g], o3));
+                gr_asym_pin_f4(o0, o1, o2, o3);
+                sched_fence();
+            };
+            quad4(0, a0, a1, a2, a3);
+            quad4(4, a4, a5, a6, a7);
+            if constexpr (R == 16) {
+                quad4(8,  a_hi[0], a_hi[1], a_hi[2], a_hi[3]);
+                quad4(12, a_hi[4], a_hi[5], a_hi[6], a_hi[7]);
+            }
+        };
+
+        {
+            const uint4* wp = w_up + size_t(c * 32 + b64) * size_t(k128) * 256u + size_t(sub16 * 64 + l64);
+            // (c * 32 + b64) * 64 + sub16 * 16 + row16 == c * 2048 + b16 * 16 + row16 == mr,
+            // so meta index is uniformly mr * k128 + t for both hc_lr=128 (k128=1) and hc_lr=256 (k128=2).
+            const size_t meta_base = size_t(mr) * size_t(k128);
+#pragma unroll 1
+            for (int t = 0; t < k128; ++t) {
+                const uint4 wt = wp[size_t(t) * 256u];
+                if constexpr (G == 64) {
+                    const uint2 mt = reinterpret_cast<const uint2*>(w_up_meta)[meta_base + size_t(t)];
+                    accum_group64(wt.x, wt.y, mt.x, t * 32 + 0 + k4,  t * 2 + 0);
+                    accum_group64(wt.z, wt.w, mt.y, t * 32 + 16 + k4, t * 2 + 1);
+                } else {
+                    const uint32_t mt = reinterpret_cast<const uint32_t*>(w_up_meta)[meta_base + size_t(t)];
+                    accum_group128(wt, mt, t * 32 + k4, t);
+                }
+            }
+        }
+
+        gr_asym_reduce4_f_pair_smem(a0, a1, s_mix);
+        gr_asym_reduce4_f_pair_smem(a2, a3, s_mix);
+        sched_fence();
+        gr_asym_reduce4_f_pair_smem(a4, a5, s_mix);
+        gr_asym_reduce4_f_pair_smem(a6, a7, s_mix);
+        if constexpr (R == 16) {
+            sched_fence();
+            gr_asym_reduce4_f_pair_smem(a_hi[0], a_hi[1], s_mix);
+            gr_asym_reduce4_f_pair_smem(a_hi[2], a_hi[3], s_mix);
+            sched_fence();
+            gr_asym_reduce4_f_pair_smem(a_hi[4], a_hi[5], s_mix);
+            gr_asym_reduce4_f_pair_smem(a_hi[6], a_hi[7], s_mix);
+        }
+
+        // 8-row sliding writeout reusing compact s_mix[512] (2,048 B)
+        auto writeout_8rows = [&](int r_base,
+                                  float v0, float v1, float v2, float v3,
+                                  float v4, float v5, float v6, float v7) {
+            if (k4 == 0) {
+                const float b_u4 = w_up_bias[mr];
+                auto store_sig = [&](int ri, float acc) {
+                    const int r = r_base + ri;
+                    if (r >= rows) return;
+                    s_mix[(ri * 4 + c) * 16 + row16] = gr_asym_sigmoidf((acc - b_u4) * s_lo_sc[r]);
+                };
+                store_sig(0, v0); store_sig(1, v1); store_sig(2, v2); store_sig(3, v3);
+                store_sig(4, v4); store_sig(5, v5); store_sig(6, v6); store_sig(7, v7);
+            }
+            __syncthreads();
+            if (int(threadIdx.x) < 8 * 16) {
+                const int ri = int(threadIdx.x) >> 4;
+                const int r = r_base + ri;
+                const int col16 = int(threadIdx.x) & 15;
+                if (r < rows) {
+                    const int dd = b16 * 16 + col16;
+                    const float* gx_r = gr_xn + size_t(r) * 8192u + size_t(dd);
+                    const float* sm_r = &s_mix[ri * 64 + col16];
+                    const float mh01 = fmaf(gx_r[2048u], sm_r[16], fmaf(gx_r[0u],    sm_r[0],  0.0f));
+                    const float mh23 = fmaf(gx_r[6144u], sm_r[48], fmaf(gx_r[4096u], sm_r[32], 0.0f));
+                    out_mixed[size_t(r) * 2048u + size_t(dd)] = (mh01 + mh23) * 0.25f;
+                }
+            }
+        };
+        writeout_8rows(0, a0, a1, a2, a3, a4, a5, a6, a7);
+        if constexpr (R == 16) {
+            __syncthreads(); // WAR barrier before reusing s_mix[512] for rows 8..15
+            writeout_8rows(8, a_hi[0], a_hi[1], a_hi[2], a_hi[3],
+                              a_hi[4], a_hi[5], a_hi[6], a_hi[7]);
+        }
+        if (sub_tile == 0) {
+            __syncthreads(); // WAR barrier before sub_tile == 1 reuses s_mix[512]
+        }
+    }
+}
+#endif
 
 // ============================================================================
 // Kernel 5: General Unsigned-Offset Grouped Activation Quantizer (Prefill & Dense Decode)
@@ -1240,6 +2510,14 @@ imma_quant_compact_s8_grouped_kernel(const float* __restrict__ x,
         dst_xsum[row] = tot;
     }
 }
+
+// Wave R9-B: Remove post-__syncthreads() read-only volatile on HIP to eliminate 24x unintended flat_load glc/dlc
+// cache-bypass penalties per dense kernel while preserving exact MUSA anti-LICM __volatile__ semantics.
+#if defined(__HIP_DEVICE_COMPILE__)
+#define GR_ASYM_EP_REF(s) const auto& ep = (s)
+#else
+#define GR_ASYM_EP_REF(s) const __volatile__ auto& ep = (s)
+#endif
 
 // ============================================================================
 // Kernel 6: General Asymmetric Group-U4 + U8 Tail Dense Decode / Prefill GEMM
@@ -1481,7 +2759,7 @@ imma_u4_asym_dense_rN_prequant_kernel(const uint4* __restrict__ w_u4,
         }
         __syncthreads();
         if (tid < 16) {
-            const __volatile__ auto& ep = s_ep;
+            GR_ASYM_EP_REF(s_ep);
             const int ep_sg = ep.sub_g;
             const int ep_nout = ep.n_out;
             const int ep_u4 = ep.u4_rows;
@@ -1515,7 +2793,7 @@ imma_u4_asym_dense_rN_prequant_kernel(const uint4* __restrict__ w_u4,
     } else {
         // CTA-uniform U8 tail branch (handles arbitrary tail_rows in 4-row sub-batches)
         __syncthreads();
-        const __volatile__ auto& ep = s_ep;
+        GR_ASYM_EP_REF(s_ep);
         const uint4* const wt_ptr = reinterpret_cast<const uint4*>(static_cast<size_t>(ep.w_tail));
         const int t_rows = ep.tail_rows;
         const int tail_base = (ep.sub_g - u4_sub_groups) * 16;
@@ -1634,7 +2912,7 @@ __device__ __forceinline__ void imma_gr_down_u4_asym_project_r2(const ProjDesc& 
 
     int ks = int(s_ep[2]);
     int sub_g = int(s_ep[3]);
-    asm volatile("" : "+R"(ks), "+R"(sub_g) :: "memory");
+    HERD_KEEP_REG_2(ks, sub_g);
 
     const int u4_rows = s_proj.u4_rows;
     const int u4_sub_groups = u4_rows >> 4;
@@ -1756,7 +3034,7 @@ __device__ __forceinline__ void imma_gr_down_u4_asym_project_r2(const ProjDesc& 
             const int part_stride = s_proj.part_stride;
             int ep_ks = int(s_ep[2]);
             int ep_sub_g = int(s_ep[3]);
-            asm volatile("" : "+R"(ep_ks), "+R"(ep_sub_g) :: "memory");
+            HERD_KEEP_REG_2(ep_ks, ep_sub_g);
             const float xsc0 = __uint_as_float(s_ep[0]);
             const float xsc1 = __uint_as_float(s_ep[1]);
             const int col = ep_sub_g * 16 + tid;
@@ -1921,7 +3199,7 @@ imma_gr_fused_norm_down_u4_asym_r2_kernel(const uint4* __restrict__ w_u4,
 
 #pragma unroll 1
     for (int ri = 0; ri < 2; ++ri) {
-        asm volatile("" : "+R"(ri) :: "memory");
+        HERD_KEEP_REG_1(ri);
         const size_t stream_off = (size_t(ri) * 4u + size_t(ks)) * 2048u;
         float4 f0, f1;
         if constexpr (DO_MOE) {
@@ -2076,7 +3354,7 @@ __device__ __forceinline__ void imma_gr_down_u4_asym_project_r1(const ProjDesc& 
 
     int ks = int(s_ep[1]);
     int sub_g = int(s_ep[2]);
-    asm volatile("" : "+R"(ks), "+R"(sub_g) :: "memory");
+    HERD_KEEP_REG_2(ks, sub_g);
 
     const int u4_rows = s_proj.u4_rows;
     const int u4_sub_groups = u4_rows >> 4;
@@ -2423,7 +3701,7 @@ imma_gr_finish_up_gate_mean_u4_asym_32x256_rN_kernel(const float* __restrict__ p
                                                      const float* __restrict__ prev_inj,
                                                      float up_out_scale, int hc_lr, int rows) {
     static_assert(G == 64 || G == 128);
-    static_assert(R == 1 || R == 2 || R == 4);
+    static_assert(R == 1 || R == 2 || R == 4 || R == 8);
     (void)r_io; (void)prev_ao; (void)prev_inj;
 
     constexpr int kUpGroups = 256 / G; // 4 (G=64) or 2 (G=128)
@@ -2442,8 +3720,8 @@ imma_gr_finish_up_gate_mean_u4_asym_32x256_rN_kernel(const float* __restrict__ p
     __shared__ float s_gw[4];  // 16 B
     __shared__ float s_ao[32]; // 128 B
     __shared__ union {
-        uint32_t s_lo[R * 64]; // R=1: 256 B, R=2: 512 B, R=4: 1,024 B
-        float s_mix[R * 32];   // R=1: 128 B, R=2: 256 B, R=4: 512 B
+        uint32_t s_lo[R * 64]; // R=1: 256 B, R=2: 512 B, R=4: 1,024 B, R=8: 2,048 B
+        float s_mix[R * 32];   // R=1: 128 B, R=2: 256 B, R=4: 512 B, R=8: 1,024 B
     } buf;
     __shared__ float s_lo_sc[R];
     __shared__ float s_lo_gsum[R * kUpGroups];
@@ -2556,17 +3834,15 @@ imma_gr_finish_up_gate_mean_u4_asym_32x256_rN_kernel(const float* __restrict__ p
     const int cB = cA + 1;
     const int k128 = hc_lr >> 7;    // 2 (standard hc_lr=256) or 1 (hc_lr=128)
 
-    float aA0 = 0.0f, aA1 = 0.0f, aA2 = 0.0f, aA3 = 0.0f;
-    float aB0 = 0.0f, aB1 = 0.0f, aB2 = 0.0f, aB3 = 0.0f;
-
-    auto accum_word_rN = [](uint32_t ww, const uint32_t* xp_base,
-                            uint32_t& d0, uint32_t& d1, uint32_t& d2, uint32_t& d3) {
+    auto accum_word_rN = [&](uint32_t ww, const uint32_t* xp_base,
+                             uint32_t& d0, uint32_t& d1, uint32_t& d2, uint32_t& d3) {
         const uint32_t lo = ww & 0x0F0F0F0Fu;
         d0 = gr_asym_dp4a_u8(lo, xp_base[0 * 64], d0);
         if constexpr (R >= 2) d1 = gr_asym_dp4a_u8(lo, xp_base[1 * 64], d1);
         if constexpr (R >= 4) {
             d2 = gr_asym_dp4a_u8(lo, xp_base[2 * 64], d2);
             d3 = gr_asym_dp4a_u8(lo, xp_base[3 * 64], d3);
+            gr_asym_pin_u4(d0, d1, d2, d3);
         }
         const uint32_t hi = (ww >> 4) & 0x0F0F0F0Fu;
         d0 = gr_asym_dp4a_u8(hi, xp_base[0 * 64 + 4], d0);
@@ -2574,40 +3850,93 @@ imma_gr_finish_up_gate_mean_u4_asym_32x256_rN_kernel(const float* __restrict__ p
         if constexpr (R >= 4) {
             d2 = gr_asym_dp4a_u8(hi, xp_base[2 * 64 + 4], d2);
             d3 = gr_asym_dp4a_u8(hi, xp_base[3 * 64 + 4], d3);
+            gr_asym_pin_u4(d0, d1, d2, d3);
         }
     };
 
-    auto accum_stream = [&](int c, float& acc0, float& acc1, float& acc2, float& acc3) {
+    auto accum_stream = [&](int c,
+                            float& acc0, float& acc1, float& acc2, float& acc3,
+                            float& acc4, float& acc5, float& acc6, float& acc7) {
         const uint4* wp = w_up + size_t(c * 32 + b64) * size_t(k128) * 256u + size_t(loff);
         auto run_g64 = [&](uint32_t w0, uint32_t w1, uint32_t h2_bits, int off, int g) {
             float sg, mg;
             gr_asym_unpack_h2(h2_bits, sg, mg);
-            uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
-            accum_word_rN(w0, buf.s_lo + off,     d0, d1, d2, d3);
-            accum_word_rN(w1, buf.s_lo + off + 8, d0, d1, d2, d3);
-            acc0 = fmaf(sg, float(int32_t(d0) - kCenter), fmaf(mg, s_lo_gsum[0 * kUpGroups + g], acc0));
-            if constexpr (R >= 2) acc1 = fmaf(sg, float(int32_t(d1) - kCenter), fmaf(mg, s_lo_gsum[1 * kUpGroups + g], acc1));
-            if constexpr (R >= 4) {
-                acc2 = fmaf(sg, float(int32_t(d2) - kCenter), fmaf(mg, s_lo_gsum[2 * kUpGroups + g], acc2));
-                acc3 = fmaf(sg, float(int32_t(d3) - kCenter), fmaf(mg, s_lo_gsum[3 * kUpGroups + g], acc3));
+            {
+                uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
+                accum_word_rN(w0, buf.s_lo + off,     d0, d1, d2, d3);
+                accum_word_rN(w1, buf.s_lo + off + 8, d0, d1, d2, d3);
+                acc0 = fmaf(sg, float(int32_t(d0) - kCenter), fmaf(mg, s_lo_gsum[0 * kUpGroups + g], acc0));
+                if constexpr (R >= 2) acc1 = fmaf(sg, float(int32_t(d1) - kCenter), fmaf(mg, s_lo_gsum[1 * kUpGroups + g], acc1));
+                if constexpr (R >= 4) {
+                    acc2 = fmaf(sg, float(int32_t(d2) - kCenter), fmaf(mg, s_lo_gsum[2 * kUpGroups + g], acc2));
+                    acc3 = fmaf(sg, float(int32_t(d3) - kCenter), fmaf(mg, s_lo_gsum[3 * kUpGroups + g], acc3));
+                    gr_asym_pin_f4(acc0, acc1, acc2, acc3);
+                }
+            }
+            if constexpr (R == 8) {
+                uint32_t d4 = 0u, d5 = 0u, d6 = 0u, d7 = 0u;
+                accum_word_rN(w0, buf.s_lo + 4 * 64 + off,     d4, d5, d6, d7);
+                accum_word_rN(w1, buf.s_lo + 4 * 64 + off + 8, d4, d5, d6, d7);
+                acc4 = fmaf(sg, float(int32_t(d4) - kCenter), fmaf(mg, s_lo_gsum[4 * kUpGroups + g], acc4));
+                acc5 = fmaf(sg, float(int32_t(d5) - kCenter), fmaf(mg, s_lo_gsum[5 * kUpGroups + g], acc5));
+                acc6 = fmaf(sg, float(int32_t(d6) - kCenter), fmaf(mg, s_lo_gsum[6 * kUpGroups + g], acc6));
+                acc7 = fmaf(sg, float(int32_t(d7) - kCenter), fmaf(mg, s_lo_gsum[7 * kUpGroups + g], acc7));
+                gr_asym_pin_f4(acc4, acc5, acc6, acc7);
             }
         };
         auto run_g128 = [&](uint4 wv, uint32_t h2_bits, int off, int g) {
             float sg, mg;
             gr_asym_unpack_h2(h2_bits, sg, mg);
-            uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
-            accum_word_rN(wv.x, buf.s_lo + off + 0,  d0, d1, d2, d3);
-            accum_word_rN(wv.y, buf.s_lo + off + 8,  d0, d1, d2, d3);
-            accum_word_rN(wv.z, buf.s_lo + off + 16, d0, d1, d2, d3);
-            accum_word_rN(wv.w, buf.s_lo + off + 24, d0, d1, d2, d3);
-            acc0 = fmaf(sg, float(int32_t(d0) - kCenter), fmaf(mg, s_lo_gsum[0 * kUpGroups + g], acc0));
-            if constexpr (R >= 2) acc1 = fmaf(sg, float(int32_t(d1) - kCenter), fmaf(mg, s_lo_gsum[1 * kUpGroups + g], acc1));
-            if constexpr (R >= 4) {
-                acc2 = fmaf(sg, float(int32_t(d2) - kCenter), fmaf(mg, s_lo_gsum[2 * kUpGroups + g], acc2));
-                acc3 = fmaf(sg, float(int32_t(d3) - kCenter), fmaf(mg, s_lo_gsum[3 * kUpGroups + g], acc3));
+            {
+                uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
+                accum_word_rN(wv.x, buf.s_lo + off + 0,  d0, d1, d2, d3);
+                accum_word_rN(wv.y, buf.s_lo + off + 8,  d0, d1, d2, d3);
+                accum_word_rN(wv.z, buf.s_lo + off + 16, d0, d1, d2, d3);
+                accum_word_rN(wv.w, buf.s_lo + off + 24, d0, d1, d2, d3);
+                acc0 = fmaf(sg, float(int32_t(d0) - kCenter), fmaf(mg, s_lo_gsum[0 * kUpGroups + g], acc0));
+                if constexpr (R >= 2) acc1 = fmaf(sg, float(int32_t(d1) - kCenter), fmaf(mg, s_lo_gsum[1 * kUpGroups + g], acc1));
+                if constexpr (R >= 4) {
+                    acc2 = fmaf(sg, float(int32_t(d2) - kCenter), fmaf(mg, s_lo_gsum[2 * kUpGroups + g], acc2));
+                    acc3 = fmaf(sg, float(int32_t(d3) - kCenter), fmaf(mg, s_lo_gsum[3 * kUpGroups + g], acc3));
+                    gr_asym_pin_f4(acc0, acc1, acc2, acc3);
+                }
+            }
+            if constexpr (R == 8) {
+                uint32_t d4 = 0u, d5 = 0u, d6 = 0u, d7 = 0u;
+                accum_word_rN(wv.x, buf.s_lo + 4 * 64 + off + 0,  d4, d5, d6, d7);
+                accum_word_rN(wv.y, buf.s_lo + 4 * 64 + off + 8,  d4, d5, d6, d7);
+                accum_word_rN(wv.z, buf.s_lo + 4 * 64 + off + 16, d4, d5, d6, d7);
+                accum_word_rN(wv.w, buf.s_lo + 4 * 64 + off + 24, d4, d5, d6, d7);
+                acc4 = fmaf(sg, float(int32_t(d4) - kCenter), fmaf(mg, s_lo_gsum[4 * kUpGroups + g], acc4));
+                acc5 = fmaf(sg, float(int32_t(d5) - kCenter), fmaf(mg, s_lo_gsum[5 * kUpGroups + g], acc5));
+                acc6 = fmaf(sg, float(int32_t(d6) - kCenter), fmaf(mg, s_lo_gsum[6 * kUpGroups + g], acc6));
+                acc7 = fmaf(sg, float(int32_t(d7) - kCenter), fmaf(mg, s_lo_gsum[7 * kUpGroups + g], acc7));
+                gr_asym_pin_f4(acc4, acc5, acc6, acc7);
             }
         };
 
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        const int mr = c * 2048 + d;
+        const int sub16 = sub32 * 2 + (row32 >> 4);
+        const int r16 = row32 & 15;
+        const size_t m_idx1 = (size_t(c * 32 + b64) * 4u + size_t(sub16)) * 16u + size_t(r16);
+#pragma unroll 1
+        for (int t = 0; t < k128; ++t) {
+            const uint4 wt = wp[size_t(t) * 256u];
+            if constexpr (G == 64) {
+                const uint2 mt = (k128 == 2)
+                    ? reinterpret_cast<const uint2*>(w_up_meta)[size_t(mr) * 2u + size_t(t)]
+                    : reinterpret_cast<const uint2*>(w_up_meta)[m_idx1];
+                run_g64(wt.x, wt.y, mt.x, t * 32 + 0 + k4, t * 2 + 0);
+                run_g64(wt.z, wt.w, mt.y, t * 32 + 16 + k4, t * 2 + 1);
+            } else {
+                const uint32_t mt = (k128 == 2)
+                    ? reinterpret_cast<const uint32_t*>(w_up_meta)[size_t(mr) * 2u + size_t(t)]
+                    : reinterpret_cast<const uint32_t*>(w_up_meta)[m_idx1];
+                run_g128(wt, mt, t * 32 + k4, t);
+            }
+        }
+#else
         if (k128 == 2) {
             const uint4 w0 = wp[0];
             const uint4 w1 = wp[256];
@@ -2637,56 +3966,134 @@ imma_gr_finish_up_gate_mean_u4_asym_32x256_rN_kernel(const float* __restrict__ p
                 run_g128(w0, mb, 0 + k4, 0);
             }
         }
+#endif
     };
 
-    accum_stream(cA, aA0, aA1, aA2, aA3);
-    asm volatile("" ::: "memory");
-    accum_stream(cB, aB0, aB1, aB2, aB3);
-
-    gr_asym_reduce4_f_smem(aA0, s_red.f); gr_asym_reduce4_f_smem(aB0, s_red.f);
-    if constexpr (R >= 2) { gr_asym_reduce4_f_smem(aA1, s_red.f); gr_asym_reduce4_f_smem(aB1, s_red.f); }
-    if constexpr (R >= 4) {
-        gr_asym_reduce4_f_smem(aA2, s_red.f); gr_asym_reduce4_f_smem(aB2, s_red.f);
-        gr_asym_reduce4_f_smem(aA3, s_red.f); gr_asym_reduce4_f_smem(aB3, s_red.f);
-    }
-
-    // buf.s_lo reads already retired before gr_asym_reduce4_f_smem's barriers -> safe to write buf.s_mix.
-    float mh0_0 = 0.0f, mh0_1 = 0.0f, mh0_2 = 0.0f, mh0_3 = 0.0f;
-    if (k4 == 0) {
-        const float bA = w_up_bias[cA * 2048 + d];
-        const float bB = w_up_bias[cB * 2048 + d];
-        auto eval_half = [&](int r, float accA, float accB, float& mh0_slot) {
-            if (r >= m_rows) return;
-            const int row = row_base + r;
-            const float sc = s_lo_sc[r];
-            const float sigA = gr_asym_sigmoidf((accA - bA) * sc);
-            const float sigB = gr_asym_sigmoidf((accB - bB) * sc);
-            const float xvA = gr_xn[(size_t(row) * 4u + size_t(cA)) * 2048u + size_t(d)];
-            const float xvB = gr_xn[(size_t(row) * 4u + size_t(cB)) * 2048u + size_t(d)];
-            const float mix_h = fmaf(xvB, sigB, fmaf(xvA, sigA, 0.0f));
-            if (half == 1) {
-                buf.s_mix[r * 32 + row32] = mix_h;
-            } else {
-                mh0_slot = mix_h;
+    if constexpr (R == 8) {
+        // Wave R10-B1: Zero local arrays + single 8-acc sequential cA -> cB flow (<= 64 VGPR, 0 spill!).
+        float mh0 = 0.0f, mh1 = 0.0f, mh2 = 0.0f, mh3 = 0.0f;
+        float mh4 = 0.0f, mh5 = 0.0f, mh6 = 0.0f, mh7 = 0.0f;
+        {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            accum_stream(cA, a0, a1, a2, a3, a4, a5, a6, a7);
+            gr_asym_reduce4_f_smem(a0, s_red.f); gr_asym_reduce4_f_smem(a1, s_red.f);
+            gr_asym_reduce4_f_smem(a2, s_red.f); gr_asym_reduce4_f_smem(a3, s_red.f);
+            gr_asym_reduce4_f_smem(a4, s_red.f); gr_asym_reduce4_f_smem(a5, s_red.f);
+            gr_asym_reduce4_f_smem(a6, s_red.f); gr_asym_reduce4_f_smem(a7, s_red.f);
+            if (k4 == 0) {
+                const float bA = w_up_bias[cA * 2048 + d];
+                auto eval_A = [&](int r, float accA, float& dst_mh) {
+                    if (r >= m_rows) return;
+                    const int row = row_base + r;
+                    const float sigA = gr_asym_sigmoidf((accA - bA) * s_lo_sc[r]);
+                    const float xvA = gr_xn[(size_t(row) * 4u + size_t(cA)) * 2048u + size_t(d)];
+                    dst_mh = fmaf(xvA, sigA, 0.0f);
+                };
+                eval_A(0, a0, mh0); eval_A(1, a1, mh1); eval_A(2, a2, mh2); eval_A(3, a3, mh3);
+                eval_A(4, a4, mh4); eval_A(5, a5, mh5); eval_A(6, a6, mh6); eval_A(7, a7, mh7);
             }
-        };
-        eval_half(0, aA0, aB0, mh0_0);
-        if constexpr (R >= 2) eval_half(1, aA1, aB1, mh0_1);
-        if constexpr (R >= 4) {
-            eval_half(2, aA2, aB2, mh0_2);
-            eval_half(3, aA3, aB3, mh0_3);
         }
-    }
-    __syncthreads();
+        gr_asym_pin_f4(mh0, mh1, mh2, mh3);
+        gr_asym_pin_f4(mh4, mh5, mh6, mh7);
+        {
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+            accum_stream(cB, b0, b1, b2, b3, b4, b5, b6, b7);
+            gr_asym_reduce4_f_smem(b0, s_red.f); gr_asym_reduce4_f_smem(b1, s_red.f);
+            gr_asym_reduce4_f_smem(b2, s_red.f); gr_asym_reduce4_f_smem(b3, s_red.f);
+            gr_asym_reduce4_f_smem(b4, s_red.f); gr_asym_reduce4_f_smem(b5, s_red.f);
+            gr_asym_reduce4_f_smem(b6, s_red.f); gr_asym_reduce4_f_smem(b7, s_red.f);
+            // Mandatory convergent WAR barrier: on HIP gr_asym_reduce4_f_smem uses 0-barrier __shfl_xor_sync,
+            // so all buf.s_lo reads must retire before half==1 writes union-aliased buf.s_mix!
+            __syncthreads();
+            if (k4 == 0) {
+                const float bB = w_up_bias[cB * 2048 + d];
+                auto eval_B = [&](int r, float accB, float& slot_mh) {
+                    if (r >= m_rows) return;
+                    const int row = row_base + r;
+                    const float sigB = gr_asym_sigmoidf((accB - bB) * s_lo_sc[r]);
+                    const float xvB = gr_xn[(size_t(row) * 4u + size_t(cB)) * 2048u + size_t(d)];
+                    const float mix_h = fmaf(xvB, sigB, slot_mh);
+                    if (half == 1) {
+                        buf.s_mix[r * 32 + row32] = mix_h;
+                    } else {
+                        slot_mh = mix_h;
+                    }
+                };
+                eval_B(0, b0, mh0); eval_B(1, b1, mh1); eval_B(2, b2, mh2); eval_B(3, b3, mh3);
+                eval_B(4, b4, mh4); eval_B(5, b5, mh5); eval_B(6, b6, mh6); eval_B(7, b7, mh7);
+            }
+        }
+        __syncthreads();
 
-    if (half == 0 && k4 == 0) {
-        if (0 < m_rows) out_mixed[size_t(row_base + 0) * 2048u + size_t(d)] = (mh0_0 + buf.s_mix[0 * 32 + row32]) * 0.25f;
-        if constexpr (R >= 2) {
-            if (1 < m_rows) out_mixed[size_t(row_base + 1) * 2048u + size_t(d)] = (mh0_1 + buf.s_mix[1 * 32 + row32]) * 0.25f;
+        if (half == 0 && k4 == 0) {
+            if (0 < m_rows) out_mixed[size_t(row_base + 0) * 2048u + size_t(d)] = (mh0 + buf.s_mix[0 * 32 + row32]) * 0.25f;
+            if (1 < m_rows) out_mixed[size_t(row_base + 1) * 2048u + size_t(d)] = (mh1 + buf.s_mix[1 * 32 + row32]) * 0.25f;
+            if (2 < m_rows) out_mixed[size_t(row_base + 2) * 2048u + size_t(d)] = (mh2 + buf.s_mix[2 * 32 + row32]) * 0.25f;
+            if (3 < m_rows) out_mixed[size_t(row_base + 3) * 2048u + size_t(d)] = (mh3 + buf.s_mix[3 * 32 + row32]) * 0.25f;
+            if (4 < m_rows) out_mixed[size_t(row_base + 4) * 2048u + size_t(d)] = (mh4 + buf.s_mix[4 * 32 + row32]) * 0.25f;
+            if (5 < m_rows) out_mixed[size_t(row_base + 5) * 2048u + size_t(d)] = (mh5 + buf.s_mix[5 * 32 + row32]) * 0.25f;
+            if (6 < m_rows) out_mixed[size_t(row_base + 6) * 2048u + size_t(d)] = (mh6 + buf.s_mix[6 * 32 + row32]) * 0.25f;
+            if (7 < m_rows) out_mixed[size_t(row_base + 7) * 2048u + size_t(d)] = (mh7 + buf.s_mix[7 * 32 + row32]) * 0.25f;
         }
+    } else {
+        float aA0 = 0.0f, aA1 = 0.0f, aA2 = 0.0f, aA3 = 0.0f;
+        float aB0 = 0.0f, aB1 = 0.0f, aB2 = 0.0f, aB3 = 0.0f;
+        float dummy4 = 0.0f, dummy5 = 0.0f, dummy6 = 0.0f, dummy7 = 0.0f;
+
+        accum_stream(cA, aA0, aA1, aA2, aA3, dummy4, dummy5, dummy6, dummy7);
+        asm volatile("" ::: "memory");
+        accum_stream(cB, aB0, aB1, aB2, aB3, dummy4, dummy5, dummy6, dummy7);
+
+        gr_asym_reduce4_f_smem(aA0, s_red.f); gr_asym_reduce4_f_smem(aB0, s_red.f);
+        if constexpr (R >= 2) { gr_asym_reduce4_f_smem(aA1, s_red.f); gr_asym_reduce4_f_smem(aB1, s_red.f); }
         if constexpr (R >= 4) {
-            if (2 < m_rows) out_mixed[size_t(row_base + 2) * 2048u + size_t(d)] = (mh0_2 + buf.s_mix[2 * 32 + row32]) * 0.25f;
-            if (3 < m_rows) out_mixed[size_t(row_base + 3) * 2048u + size_t(d)] = (mh0_3 + buf.s_mix[3 * 32 + row32]) * 0.25f;
+            gr_asym_reduce4_f_smem(aA2, s_red.f); gr_asym_reduce4_f_smem(aB2, s_red.f);
+            gr_asym_reduce4_f_smem(aA3, s_red.f); gr_asym_reduce4_f_smem(aB3, s_red.f);
+        }
+
+        // Mandatory convergent WAR barrier: on HIP gr_asym_reduce4_f_smem uses 0-barrier __shfl_xor_sync,
+        // so all buf.s_lo reads must retire before half==1 writes union-aliased buf.s_mix!
+        __syncthreads();
+
+        float mh0_0 = 0.0f, mh0_1 = 0.0f, mh0_2 = 0.0f, mh0_3 = 0.0f;
+        if (k4 == 0) {
+            const float bA = w_up_bias[cA * 2048 + d];
+            const float bB = w_up_bias[cB * 2048 + d];
+            auto eval_half = [&](int r, float accA, float accB, float& mh0_slot) {
+                if (r >= m_rows) return;
+                const int row = row_base + r;
+                const float sc = s_lo_sc[r];
+                const float sigA = gr_asym_sigmoidf((accA - bA) * sc);
+                const float sigB = gr_asym_sigmoidf((accB - bB) * sc);
+                const float xvA = gr_xn[(size_t(row) * 4u + size_t(cA)) * 2048u + size_t(d)];
+                const float xvB = gr_xn[(size_t(row) * 4u + size_t(cB)) * 2048u + size_t(d)];
+                const float mix_h = fmaf(xvB, sigB, fmaf(xvA, sigA, 0.0f));
+                if (half == 1) {
+                    buf.s_mix[r * 32 + row32] = mix_h;
+                } else {
+                    mh0_slot = mix_h;
+                }
+            };
+            eval_half(0, aA0, aB0, mh0_0);
+            if constexpr (R >= 2) eval_half(1, aA1, aB1, mh0_1);
+            if constexpr (R >= 4) {
+                eval_half(2, aA2, aB2, mh0_2);
+                eval_half(3, aA3, aB3, mh0_3);
+            }
+        }
+        __syncthreads();
+
+        if (half == 0 && k4 == 0) {
+            if (0 < m_rows) out_mixed[size_t(row_base + 0) * 2048u + size_t(d)] = (mh0_0 + buf.s_mix[0 * 32 + row32]) * 0.25f;
+            if constexpr (R >= 2) {
+                if (1 < m_rows) out_mixed[size_t(row_base + 1) * 2048u + size_t(d)] = (mh0_1 + buf.s_mix[1 * 32 + row32]) * 0.25f;
+            }
+            if constexpr (R >= 4) {
+                if (2 < m_rows) out_mixed[size_t(row_base + 2) * 2048u + size_t(d)] = (mh0_2 + buf.s_mix[2 * 32 + row32]) * 0.25f;
+                if (3 < m_rows) out_mixed[size_t(row_base + 3) * 2048u + size_t(d)] = (mh0_3 + buf.s_mix[3 * 32 + row32]) * 0.25f;
+            }
         }
     }
 }
@@ -2728,6 +4135,50 @@ void launch_gr_up_kernel(const uint32_t* lo_u32, const float* lo_sc, const float
     }
 }
 
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+template <int G, int R>
+void launch_gr_finish_up_128cta_kernel(const float* partials, float down_out_scale, int part_stride,
+                                       float* gr_lo, float* out_inj, bool fused_inj,
+                                       const uint4* wu_u4, const void* wu_meta, const float* wu_bias,
+                                       const float* gr_xn, float* out_mixed, float* r_io,
+                                       const float* upd_ao, const float* upd_inj,
+                                       float up_out_scale, int hc_lr, int rows,
+                                       bool update_r, cudaStream_t s) noexcept {
+    if (update_r) {
+        imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel<G, R, true><<<128u, 256, 0, s>>>(
+            partials, down_out_scale, part_stride, gr_lo, out_inj, fused_inj,
+            wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
+            up_out_scale, hc_lr, rows);
+    } else {
+        imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel<G, R, false><<<128u, 256, 0, s>>>(
+            partials, down_out_scale, part_stride, gr_lo, out_inj, fused_inj,
+            wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, nullptr, nullptr, nullptr,
+            up_out_scale, hc_lr, rows);
+    }
+}
+
+template <int G, int R>
+void launch_gr_finish_up_64cta_kernel(const float* partials, float down_out_scale, int part_stride,
+                                      float* gr_lo, float* out_inj, bool fused_inj,
+                                      const uint4* wu_u4, const void* wu_meta, const float* wu_bias,
+                                      const float* gr_xn, float* out_mixed, float* r_io,
+                                      const float* upd_ao, const float* upd_inj,
+                                      float up_out_scale, int hc_lr, int rows,
+                                      bool update_r, cudaStream_t s) noexcept {
+    if (update_r) {
+        imma_gr_finish_up_gate_mean_u4_asym_64cta_rN_kernel<G, R, true><<<64u, 256, 0, s>>>(
+            partials, down_out_scale, part_stride, gr_lo, out_inj, fused_inj,
+            wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
+            up_out_scale, hc_lr, rows);
+    } else {
+        imma_gr_finish_up_gate_mean_u4_asym_64cta_rN_kernel<G, R, false><<<64u, 256, 0, s>>>(
+            partials, down_out_scale, part_stride, gr_lo, out_inj, fused_inj,
+            wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, nullptr, nullptr, nullptr,
+            up_out_scale, hc_lr, rows);
+    }
+}
+#endif
+
 template <int G, int R, bool RM>
 void launch_dense_gemm_kernel(const uint4* w_u4, const void* w_meta,
                               const uint4* w_tail, const float* w_tail_sc,
@@ -2760,6 +4211,98 @@ inline bool imma_gr_u4_asym_inplace_r_enabled() noexcept {
     return enabled;
 }
 
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+// Wave R10-B1: Fail-closed HIP selector for 3-launch fused finish+lo_quant+up on rows in [3..16].
+//   - Respects explicit HERD_MUSA_GR_U4_ASYM_FUSED2=0 to force 4-launch fallback (fail-closed on invalid).
+//   - HERD_ROCM_GR_FINISH_UP_R: unset/"" -> 8 (R=8 for rows>=5, R=4 for rows in {3,4});
+//                               "0"      -> 0 (disable 3-launch finish+up, fallback to 4-launch);
+//                               "4"      -> 4 (force 64-CTA R=4 grid.y=(rows+3)/4);
+//                               "8"      -> 8 (force 64-CTA R=8 for rows>=5, R=4 for rows in {3,4});
+//                               invalid  -> abort.
+inline int imma_gr_rocm_finish_up_r() noexcept {
+    static const int mode = []() noexcept -> int {
+        const char* f2 = std::getenv("HERD_MUSA_GR_U4_ASYM_FUSED2");
+        if (f2 && *f2) {
+            if (f2[0] == '0' && f2[1] == '\0') return 0;
+            if (!(f2[0] == '1' && f2[1] == '\0')) {
+                std::fprintf(stderr,
+                             "FATAL: invalid HERD_MUSA_GR_U4_ASYM_FUSED2='%s' "
+                             "(expected unset, \"\", '0', or '1')\n",
+                             f2);
+                std::abort();
+            }
+        }
+        const char* v = std::getenv("HERD_ROCM_GR_FINISH_UP_R");
+        // Verified on 2x RX 6800 (Wave R10): 53-VGPR 4-launch up_128cta<128,16> (1x w_up read)
+        // beats multi-yblock 3-launch finish_up by +21..+30 tok/s on rows>=5, while rows in {3,4}
+        // keep single-yblock 3-launch via fused2_on. Explicit =4|=8 opts into multi-yblock 3-launch.
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return 0;
+        if (v[0] == '4' && v[1] == '\0') return 4;
+        if (v[0] == '8' && v[1] == '\0') return 8;
+        std::fprintf(stderr,
+                     "FATAL: invalid HERD_ROCM_GR_FINISH_UP_R='%s' "
+                     "(expected unset, \"\", '0', '4', or '8')\n",
+                     v);
+        std::abort();
+    }();
+    return mode;
+}
+
+// Wave R10-B2: Fail-closed HIP toggle for GR Down R=16 dispatch (rows in [9..16]):
+//   unset/""/"1" -> 1 (default on RX 6800: 136-CTA grid.z=2 R=8 kernel, 2.1 KiB LDS, +26.8 tok/s!);
+//   "0"          -> 0 (68-CTA 2-pass R=16 kernel);
+//   invalid      -> abort.
+inline int imma_gr_rocm_down_r16_mode() noexcept {
+    static const int mode = []() noexcept -> int {
+        const char* v = std::getenv("HERD_ROCM_GR_DOWN_R16_MODE");
+        if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return 1;
+        if (v[0] == '0' && v[1] == '\0') return 0;
+        std::fprintf(stderr,
+                     "FATAL: invalid HERD_ROCM_GR_DOWN_R16_MODE='%s' "
+                     "(expected unset, \"\", '0', or '1')\n",
+                     v);
+        std::abort();
+    }();
+    return mode;
+}
+
+// Wave R13-C + R19-B2a1: Fail-closed HIP toggle for 128-CTA single-pass w_up with inline finish+lo_quant
+// on rows in [2..16]:
+//   unset/""/"1" -> true  (default: 3-launch 128-CTA fused finish+up, 1x w_up read);
+//   "0"          -> false (fallback to 4-launch standalone finish + 128-CTA up);
+//   invalid      -> abort.
+inline bool imma_gr_rocm_fuse_finish_128cta_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_ROCM_GR_FUSE_FINISH_128CTA");
+        if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        std::fprintf(stderr,
+                     "FATAL: invalid HERD_ROCM_GR_FUSE_FINISH_128CTA='%s' "
+                     "(expected unset, \"\", '0', or '1')\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
+// Wave R17-D: Fail-closed opt-in HIP toggle for 64-CTA 32-col/CTA fused finish+up on rows in [5..16]:
+//   unset/""/"0" -> false (default on RX 6800: 128-CTA avoids 2x Phase-2 serial tail on 60 CUs, +19 tok/s);
+//   "1"          -> true  (opt-in 64-CTA halves Phase 1 partials/SiLU/quant work by 50%);
+//   invalid      -> abort.
+inline bool imma_gr_rocm_finish_64cta_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_ROCM_GR_FINISH_64CTA");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "FATAL: invalid HERD_ROCM_GR_FINISH_64CTA='%s' "
+                     "(expected unset, \"\", '0', or '1')\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+#endif
 template <int G>
 bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_up,
                          float* r_io, const float* block_out, const float* prev_inj,
@@ -2768,7 +4311,8 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
                          int hc_lr, int rows, float eps,
                          bool write_prev, bool fused_inj,
                          const ImmaGrFusedMoeCombine* moe_combine,
-                         void* work_scratch, size_t work_bytes, cudaStream_t s) noexcept {
+                         void* work_scratch, size_t work_bytes, cudaStream_t s,
+                         bool skip_prep = false) noexcept {
     constexpr int kSegGroups = 2048 / G;
     constexpr int kUpGroups = 256 / G;
 
@@ -2799,7 +4343,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
     const dim3 down_grid(unsigned((n_act + 15) / 16), 4u, 1u);
 
     // Wave CDM-12B Fast Path: strictly 2 launches for rows in {1, 2} (opt-in via HERD_MUSA_GR_U4_ASYM_FUSED2=1)
-    if (fused2_on && (rows == 1 || rows == 2) && w_down.n_in == 8192) {
+    if (!skip_prep && fused2_on && (rows == 1 || rows == 2) && w_down.n_in == 8192) {
         const size_t need_b = part_b + comb_b;
         if (need_b > work_bytes) return false;
         auto* sb = static_cast<uint8_t*>(work_scratch);
@@ -2836,6 +4380,14 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
                     w_norm, gr_xn, nullptr, partials, 0,
                     w_down.u4_rows, w_down.tail_rows, part_stride, eps);
             }
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            if (imma_gr_rocm_finish_up_r() == 0 && imma_gr_rocm_fuse_finish_128cta_enabled()) {
+                launch_gr_finish_up_128cta_kernel<G, 2>(
+                    partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
+                    wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
+                    w_up.out_scale, hc_lr, rows, update_r, s);
+            } else
+#endif
             launch_gr_finish_up_32x256_kernel<G, 2>(
                 partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                 wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
@@ -2888,8 +4440,18 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
 
     const bool use_inplace_r = inplace_r && (do_moe || write_prev);
     const size_t comb_b_stage = use_inplace_r ? 0u : comb_b;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    const int rocm_fu_r = imma_gr_rocm_finish_up_r();
+    // Wave R19-B2a1: Extend 128-CTA Wave32 single-pass finish+up to rows in [2..16] by default
+    // (cuts 28-barrier MUSA 32x256 Phase-1 serial loop & 64-CTA tail on B=2 rows=2,4;
+    // falls back cleanly to 32x256 when HERD_ROCM_GR_FUSE_FINISH_128CTA=0 or HERD_ROCM_GR_FINISH_UP_R>0).
+    const bool use_fused_up_128cta = (rocm_fu_r == 0) && imma_gr_rocm_fuse_finish_128cta_enabled() && (rows >= 2);
+    const bool use_fused_up_r4 = (rows >= 3 && rocm_fu_r > 0) || (!use_fused_up_128cta && fused2_on && (rows == 3 || rows == 4));
+#else
     const bool use_fused_up_r4 = fused2_on && (rows == 3 || rows == 4);
-    const size_t need_b = part_b + comb_b_stage + (use_fused_up_r4 ? stage1_b : std::max(stage1_b, stage2_b));
+    const bool use_fused_up_128cta = false;
+#endif
+    const size_t need_b = part_b + comb_b_stage + (use_fused_up_r4 || use_fused_up_128cta ? stage1_b : std::max(stage1_b, stage2_b));
     if (need_b > work_bytes) return false;
 
     auto* sb = static_cast<uint8_t*>(work_scratch);
@@ -2903,48 +4465,69 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
     auto* seg_xsum = reinterpret_cast<int32_t*>(stage_ptr + seg_u32_b + seg_sc_b + seg_gsum_b);
 
     // Launch 1: Prep (MoE combine / prev-inject + RMSNorm + unsigned-offset grouped quant)
+    // Wave R15-A: When skip_prep==true, upstream fused AR+GR-Prep already updated r_io, wrote
+    // gr_xn, and populated stage_ptr (seg_u32/seg_sc/seg_gsum/seg_xsum), so skip Launch 1.
     const dim3 prep_grid(4u, unsigned(rows));
     const float* upd_ao = nullptr;
     const float* upd_inj = nullptr;
     bool update_r = false;
-    if (do_moe) {
-        if (use_inplace_r) {
-            imma_gr_prep_norm_quant_s8_kernel<G, true, false, true><<<prep_grid, 256, 0, s>>>(
-                r_io, nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
-                moe_combine->inject, w_norm, gr_xn, nullptr,
-                seg_u32, seg_sc, seg_gsum, seg_xsum, moe_combine->n_used, rows, eps);
+    if (!skip_prep) {
+        if (do_moe) {
+            if (use_inplace_r) {
+                imma_gr_prep_norm_quant_s8_kernel<G, true, false, true><<<prep_grid, 256, 0, s>>>(
+                    r_io, nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
+                    moe_combine->inject, w_norm, gr_xn, nullptr,
+                    seg_u32, seg_sc, seg_gsum, seg_xsum, moe_combine->n_used, rows, eps);
+            } else {
+                imma_gr_prep_norm_quant_s8_kernel<G, true, false, false><<<prep_grid, 256, 0, s>>>(
+                    r_io, nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
+                    moe_combine->inject, w_norm, gr_xn, comb_buf,
+                    seg_u32, seg_sc, seg_gsum, seg_xsum, moe_combine->n_used, rows, eps);
+                upd_ao = comb_buf;
+                upd_inj = moe_combine->inject;
+                update_r = true;
+            }
+        } else if (write_prev) {
+            if (use_inplace_r) {
+                imma_gr_prep_norm_quant_s8_kernel<G, false, true, true><<<prep_grid, 256, 0, s>>>(
+                    r_io, block_out, nullptr, nullptr, nullptr, nullptr,
+                    prev_inj, w_norm, gr_xn, nullptr,
+                    seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);
+            } else {
+                imma_gr_prep_norm_quant_s8_kernel<G, false, true, false><<<prep_grid, 256, 0, s>>>(
+                    r_io, block_out, nullptr, nullptr, nullptr, nullptr,
+                    prev_inj, w_norm, gr_xn, nullptr,
+                    seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);
+                upd_ao = block_out;
+                upd_inj = prev_inj;
+                update_r = true;
+            }
         } else {
-            imma_gr_prep_norm_quant_s8_kernel<G, true, false, false><<<prep_grid, 256, 0, s>>>(
-                r_io, nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
-                moe_combine->inject, w_norm, gr_xn, comb_buf,
-                seg_u32, seg_sc, seg_gsum, seg_xsum, moe_combine->n_used, rows, eps);
-            upd_ao = comb_buf;
-            upd_inj = moe_combine->inject;
-            update_r = true;
-        }
-    } else if (write_prev) {
-        if (use_inplace_r) {
-            imma_gr_prep_norm_quant_s8_kernel<G, false, true, true><<<prep_grid, 256, 0, s>>>(
-                r_io, block_out, nullptr, nullptr, nullptr, nullptr,
-                prev_inj, w_norm, gr_xn, nullptr,
+            imma_gr_prep_norm_quant_s8_kernel<G, false, false, false><<<prep_grid, 256, 0, s>>>(
+                r_io, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, w_norm, gr_xn, nullptr,
                 seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);
-        } else {
-            imma_gr_prep_norm_quant_s8_kernel<G, false, true, false><<<prep_grid, 256, 0, s>>>(
-                r_io, block_out, nullptr, nullptr, nullptr, nullptr,
-                prev_inj, w_norm, gr_xn, nullptr,
-                seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);
-            upd_ao = block_out;
-            upd_inj = prev_inj;
-            update_r = true;
         }
-    } else {
-        imma_gr_prep_norm_quant_s8_kernel<G, false, false, false><<<prep_grid, 256, 0, s>>>(
-            r_io, nullptr, nullptr, nullptr, nullptr, nullptr,
-            nullptr, w_norm, gr_xn, nullptr,
-            seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);
     }
 
     // Launch 2: Asymmetric Group-U4 Down + U8 Inject Tail (1-cycle unsigned __dp4a)
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    if (rows >= 9 && imma_gr_rocm_down_r16_mode() == 1) {
+        const dim3 down_grid_z2(down_grid.x, down_grid.y, 2u);
+        imma_gr_down_u4_asym_rN_kernel<G, 8><<<down_grid_z2, 256, 0, s>>>(
+            wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias,
+            seg_u32, seg_sc, seg_gsum, seg_xsum,
+            partials, w_down.n_in, w_down.u4_rows, w_down.tail_rows, part_stride, rows);
+    } else
+#endif
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    if (rows >= 9) {
+        imma_gr_down_u4_asym_rN_kernel<G, 16><<<down_grid, 256, 0, s>>>(
+            wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias,
+            seg_u32, seg_sc, seg_gsum, seg_xsum,
+            partials, w_down.n_in, w_down.u4_rows, w_down.tail_rows, part_stride, rows);
+    } else
+#endif
     if (rows >= 5) {
         imma_gr_down_u4_asym_rN_kernel<G, 8><<<down_grid, 256, 0, s>>>(
             wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias,
@@ -2967,14 +4550,83 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
             partials, w_down.n_in, w_down.u4_rows, w_down.tail_rows, part_stride, rows);
     }
 
-    // 3-launch fused finish+up for rows in {3, 4} when fused2_on
+    // Wave R15-A + R19-B2a1: Keep rows in {1, 2} at 2 launches (down -> finish_up) when skip_prep && fused2_on
+    // (HIP routes rows == 2 through Wave32 128-CTA when use_fused_up_128cta is active).
+    if (skip_prep && fused2_on && (rows == 1 || (rows == 2 && !use_fused_up_128cta))) {
+        if (rows == 2) {
+            launch_gr_finish_up_32x256_kernel<G, 2>(
+                partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
+                wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, nullptr, nullptr,
+                w_up.out_scale, hc_lr, rows, false, s);
+        } else {
+            launch_gr_finish_up_32x256_kernel<G, 1>(
+                partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
+                wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, nullptr, nullptr,
+                w_up.out_scale, hc_lr, rows, false, s);
+        }
+        return true;
+    }
+
+    // 3-launch fused finish+up: rows in {3, 4} on MUSA when fused2_on; legacy fallback on HIP
     if (use_fused_up_r4) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        if (rows >= 5 && rocm_fu_r == 8) {
+            launch_gr_finish_up_32x256_kernel<G, 8>(
+                partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
+                wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
+                w_up.out_scale, hc_lr, rows, update_r, s);
+            return true;
+        }
+#endif
         launch_gr_finish_up_32x256_kernel<G, 4>(
             partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
             wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
             w_up.out_scale, hc_lr, rows, update_r, s);
         return true;
     }
+
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // Wave R13-C + R17-D + R19-B2a1: 128-CTA single-pass Wave32 w_up with inline finish+lo_quant
+    // covering rows in [2..16] (opt-in 64-CTA for rows in [5..16] via HERD_ROCM_GR_FINISH_64CTA=1).
+    if (use_fused_up_128cta) {
+        if (rows >= 5 && imma_gr_rocm_finish_64cta_enabled()) {
+            if (rows >= 9) {
+                launch_gr_finish_up_64cta_kernel<G, 16>(
+                    partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
+                    wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
+                    w_up.out_scale, hc_lr, rows, update_r, s);
+            } else {
+                launch_gr_finish_up_64cta_kernel<G, 8>(
+                    partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
+                    wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
+                    w_up.out_scale, hc_lr, rows, update_r, s);
+            }
+            return true;
+        }
+        if (rows >= 9) {
+            launch_gr_finish_up_128cta_kernel<G, 16>(
+                partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
+                wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
+                w_up.out_scale, hc_lr, rows, update_r, s);
+        } else if (rows >= 5) {
+            launch_gr_finish_up_128cta_kernel<G, 8>(
+                partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
+                wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
+                w_up.out_scale, hc_lr, rows, update_r, s);
+        } else if (rows >= 3) {
+            launch_gr_finish_up_128cta_kernel<G, 4>(
+                partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
+                wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
+                w_up.out_scale, hc_lr, rows, update_r, s);
+        } else {
+            launch_gr_finish_up_128cta_kernel<G, 2>(
+                partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
+                wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
+                w_up.out_scale, hc_lr, rows, update_r, s);
+        }
+        return true;
+    }
+#endif
 
     // Launch 3: Finish 4-stream reduction + SiLU + unsigned-offset Lo-Quant (reuses stage_ptr safely)
     auto* lo_u32 = reinterpret_cast<uint32_t*>(stage_ptr);
@@ -2985,6 +4637,12 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
         lo_u32, lo_sc, lo_gsum, w_up.out_scale, hc_lr);
 
     // Launch 4: 128-CTA Asymmetric Group-U4 Up + Gate + Mean + optional deferred r_io update
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    if (rows >= 9) {
+        launch_gr_up_kernel<G, 16>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
+                                   r_io, upd_ao, upd_inj, hc_lr, rows, update_r, s);
+    } else
+#endif
     if (rows >= 5) {
         launch_gr_up_kernel<G, 8>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
                                   r_io, upd_ao, upd_inj, hc_lr, rows, update_r, s);
@@ -3117,10 +4775,16 @@ bool imma_gr_u4_asym_fused_norm_down_and_up_gate_mean(
     int hc_lr, int n_embd, int hc, int rows, float eps,
     bool write_prev, bool fused_inj,
     const ImmaGrFusedMoeCombine* moe_combine,
-    void* work_scratch, size_t work_bytes, void* stream) noexcept {
+    void* work_scratch, size_t work_bytes, void* stream,
+    bool skip_prep) noexcept {
     if (!w_down.base || !w_up.base || !r_io || !w_norm || !gr_xn || !out_mixed || !work_scratch || !stream)
         return false;
-    if (hc != 4 || n_embd != 2048 || rows < 1 || rows > 8) return false;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    constexpr int kMaxGrRows = 16;
+#else
+    constexpr int kMaxGrRows = 8;
+#endif
+    if (hc != 4 || n_embd != 2048 || rows < 1 || rows > kMaxGrRows) return false;
     if (w_down.n_in != 8192 || hc_lr < 128 || hc_lr > 256 || (hc_lr & 127) != 0) return false;
     if (w_up.n_in != hc_lr || w_up.n_out != 8192 || w_up.u4_rows != 8192 || w_up.tail_rows != 0)
         return false;
@@ -3138,6 +4802,7 @@ bool imma_gr_u4_asym_fused_norm_down_and_up_gate_mean(
         return false;
 
     const bool do_moe = (moe_combine != nullptr);
+    if (skip_prep && do_moe) return false;
     if (do_moe) {
         if (write_prev || !moe_combine->fo || !moe_combine->sg || !moe_combine->d ||
             !moe_combine->w || !moe_combine->inject || moe_combine->n_used < 1 || moe_combine->n_used > 16)
@@ -3145,7 +4810,7 @@ bool imma_gr_u4_asym_fused_norm_down_and_up_gate_mean(
         if (((reinterpret_cast<uintptr_t>(moe_combine->fo) | reinterpret_cast<uintptr_t>(moe_combine->d)) & 15u) != 0u)
             return false;
         if (fused_inj && out_inj && moe_combine->inject == out_inj) return false;
-    } else if (write_prev) {
+    } else if (write_prev && !skip_prep) {
         if (!block_out || !prev_inj) return false;
         if ((reinterpret_cast<uintptr_t>(block_out) & 15u) != 0u) return false;
         if (block_out == out_mixed) return false;
@@ -3156,11 +4821,11 @@ bool imma_gr_u4_asym_fused_norm_down_and_up_gate_mean(
     if (w_down.group_size == 64) {
         return dispatch_gr_fused_g<64>(w_down, w_up, r_io, block_out, prev_inj, w_norm, gr_xn, gr_lo,
                                        out_inj, out_mixed, hc_lr, rows, eps, write_prev, fused_inj,
-                                       moe_combine, work_scratch, work_bytes, s);
+                                       moe_combine, work_scratch, work_bytes, s, skip_prep);
     }
     return dispatch_gr_fused_g<128>(w_down, w_up, r_io, block_out, prev_inj, w_norm, gr_xn, gr_lo,
                                     out_inj, out_mixed, hc_lr, rows, eps, write_prev, fused_inj,
-                                    moe_combine, work_scratch, work_bytes, s);
+                                    moe_combine, work_scratch, work_bytes, s, skip_prep);
 }
 
 bool imma_u4_asym_dense_decode(const ImmaGrAsymDesc& w, const float* x, float* y, int rows,

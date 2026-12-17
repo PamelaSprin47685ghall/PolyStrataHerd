@@ -121,6 +121,17 @@ TqKv tq_kv() {
 bool is_turbo4() { return tq_kv() == TqKv::kTurbo4K3V; }
 bool is_saw4() { return tq_kv() == TqKv::kSaw4K4V; }
 
+bool rocm_qsa_fp16_kv() {
+    static const bool on = [] {
+        const char* v = std::getenv("HERD_ROCM_QSA_FP16_KV");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr, "[herd] turboquant-kv: invalid HERD_ROCM_QSA_FP16_KV='%s' (expected 0|1)\n", v);
+        std::abort();
+    }();
+    return on;
+}
+
 // Chesterton fence #4: trivially-initialized atomic spinlock (never namespace std::mutex).
 struct SpinLock {
     std::atomic<bool> locked{false};
@@ -2414,7 +2425,8 @@ int register_seams() {
     const auto q4_mode = is_saw4() ? herd::turbo_kv::qwen4_hip::Mode::kSaw4K4V
                        : is_turbo4() ? herd::turbo_kv::qwen4_hip::Mode::kTurbo4K3V
                                      : herd::turbo_kv::qwen4_hip::Mode::kTurbo3V;
-    count += herd::turbo_kv::qwen4_hip::register_seams({q4_mode, bfla_cfg().enabled, hachi_cfg().enabled});
+    count += herd::turbo_kv::qwen4_hip::register_seams(
+        {q4_mode, bfla_cfg().enabled, hachi_cfg().enabled, rocm_qsa_fp16_kv()});
     return count;
 }
 void preflight() {
@@ -2426,11 +2438,25 @@ void preflight() {
     (void)bfla_cfg();
     // HERD_HACHI and its option variables likewise abort before any seam installs.
     (void)hachi_cfg();
+    // HERD_ROCM_QSA_FP16_KV likewise aborts on an invalid value or incompatible mode
+    // before any seam installs.
+    const bool fp16_kv = rocm_qsa_fp16_kv();
     // SAW-K4V4 and the Q8 value diagnostic are mutually exclusive: the diagnostic
     // rewrites the V plane in a layout SAW does not share.
     if (tq_kv() == TqKv::kSaw4K4V && diag_q8()) {
         std::fprintf(stderr, "[herd] turboquant-kv: HERD_TQ_KV=saw4k4v is incompatible with HERD_TURBOQUANT_DIAG_Q8=1\n");
         std::abort();
+    }
+    if (fp16_kv) {
+        if (tq_kv() != TqKv::kSaw4K4V) {
+            std::fprintf(stderr, "[herd] turboquant-kv: HERD_ROCM_QSA_FP16_KV=1 requires HERD_TQ_KV=saw4k4v\n");
+            std::abort();
+        }
+        if (bfla_cfg().enabled || hachi_cfg().enabled || diag_q8()) {
+            std::fprintf(stderr,
+                         "[herd] turboquant-kv: HERD_ROCM_QSA_FP16_KV=1 is incompatible with HERD_BFLA, HERD_HACHI, or HERD_TURBOQUANT_DIAG_Q8\n");
+            std::abort();
+        }
     }
 }
 }

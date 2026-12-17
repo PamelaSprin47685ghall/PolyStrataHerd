@@ -19,6 +19,9 @@ using hipStream_t = cudaStream_t;
 #include <strata/quant/strata-quant-common.h>
 #include "s26_tsum.cuh"
 #include "epilogue.cuh"
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+#include "herd_rocm_compat.cuh"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -3277,6 +3280,11 @@ bool q4_gr_up_nofence(int w_type, const void* w_up, const void* lo_xq,
                       const float* xn, float* mixed, void* mixed_xq,
                       int n_embd, int hc, int hc_lr, int rows, void* stream,
                       const float* lo_f32) {
+#if !defined(__MUSA_BUILD__)
+    // Inline lo_f32 quantization in q4_gr_up_{q8,q6k}_nofence_kernel is MUSA-only;
+    // fail closed on HIP/CUDA if lo_xq is null to prevent a GPU null-pointer fault.
+    if (!lo_xq) return false;
+#endif
     if (!w_up || (!lo_xq && !lo_f32) || !xn || !mixed ||
         rows < 1 || rows > 8 || hc < 1 || hc > 8 ||
         n_embd <= 0 || (n_embd % 32) != 0 || hc_lr <= 0 || hc_lr > 512) {
@@ -3511,7 +3519,9 @@ bool musa_gemv_f32(const float* w, const float* x, float* y,
     check_launch("musa_gemv_f32");
     return true;
 }
+#endif
 
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 namespace {
 // Wave 13+14: zero-shfl SMEM Qwen4 GR RMSNorm + optional prev-write + 4-way batched Q8_1 quant
 // (eliminates 6,800 slow shuffles/token and cuts quant barriers by 79% from 47 -> 10 per CTA).
@@ -3897,13 +3907,91 @@ __device__ __forceinline__ uint32_t route_float_to_sortable_u32(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
+__device__ __forceinline__ float route_sortable_u32_to_float(uint32_t s) {
+    const uint32_t u = (s & 0x80000000u) ? (s & 0x7fffffffu) : ~s;
+    return __uint_as_float(u);
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(32)
+#else
 __global__ void __launch_bounds__(128)
+#endif
 musa_route_top8_kernel(const float* __restrict__ logits, int n_expert,
-                       int32_t* __restrict__ ids, float* __restrict__ w) {
+                       int32_t* __restrict__ ids, float* __restrict__ w,
+                       int parity_rank) {
     const int row = int(blockIdx.x);
-    const int tid = int(threadIdx.x); // 0..127: single 128-lane native warp!
+    const int tid = int(threadIdx.x);
     const float* lg = logits + size_t(row) * size_t(n_expert);
 
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Wave R3-C (gfx1030): Single Wave32 register-resident Top-8 + ds_swizzle_b32 reduction
+    // (0 SMEM, 0 __syncthreads(), optional inline Sym-TP2 even/odd parity filter after global softmax!).
+    uint64_t keys[8];
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int id = tid + s * 32;
+        if (id < n_expert) {
+            keys[s] = (uint64_t(route_float_to_sortable_u32(lg[id])) << 32) | uint32_t(255 - id);
+        } else {
+            keys[s] = 0ULL;
+        }
+    }
+
+    int32_t my_id = 0;
+    float my_v = -3.4e38f;
+    float top0_v = -3.4e38f;
+    for (int j = 0; j < 8; ++j) {
+        uint64_t bk = keys[0];
+#pragma unroll
+        for (int s = 1; s < 8; ++s) {
+            if (keys[s] > bk) bk = keys[s];
+        }
+        uint32_t b_hi = static_cast<uint32_t>(bk >> 32);
+        uint32_t b_lo = static_cast<uint32_t>(bk & 0xffffffffu);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint32_t p_hi = __shfl_xor_sync(0xffffffffu, b_hi, off);
+            const uint32_t p_lo = __shfl_xor_sync(0xffffffffu, b_lo, off);
+            if (p_hi > b_hi || (p_hi == b_hi && p_lo > b_lo)) {
+                b_hi = p_hi;
+                b_lo = p_lo;
+            }
+        }
+        const int win_id = 255 - int(b_lo & 0xFFu);
+        const float win_v = ((b_hi | b_lo) != 0u) ? route_sortable_u32_to_float(b_hi) : -3.4e38f;
+        if (j == 0) top0_v = win_v;
+        if (tid == j) {
+            my_id = win_id;
+            my_v = win_v;
+        }
+        if ((win_id & 31) == tid) {
+            const int win_s = win_id >> 5;
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                if (s == win_s) keys[s] = 0ULL;
+            }
+        }
+    }
+
+    const float ev = (tid < 8) ? expf(my_v - top0_v) : 0.0f;
+    float sum = ev;
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+    if (tid < 8) {
+        const float denom = fmaxf(sum, 6.103515625e-5f);
+        int32_t out_id = my_id;
+        float out_w = ev / denom;
+        if (parity_rank >= 0 && ((out_id & 1) != parity_rank)) {
+            out_id = -1;
+            out_w = 0.0f;
+        }
+        ids[size_t(row) * 8u + size_t(tid)] = out_id;
+        w[size_t(row) * 8u + size_t(tid)] = out_w;
+    }
+#else
+    // MUSA 128-lane native warp SMEM tree (preserved verbatim, optional post-softmax parity filter).
     __shared__ uint64_t sk[128];
     __shared__ float s_tv[8];
     __shared__ int32_t s_ti[8];
@@ -3941,9 +4029,16 @@ musa_route_top8_kernel(const float* __restrict__ logits, int n_expert,
         const float sum = ((s_e[0] + s_e[1]) + (s_e[2] + s_e[3])) +
                           ((s_e[4] + s_e[5]) + (s_e[6] + s_e[7]));
         const float denom = fmaxf(sum, 6.103515625e-5f);
-        ids[size_t(row) * 8u + size_t(tid)] = s_ti[tid];
-        w[size_t(row) * 8u + size_t(tid)] = s_e[tid] / denom;
+        int32_t out_id = s_ti[tid];
+        float out_w = s_e[tid] / denom;
+        if (parity_rank >= 0 && ((out_id & 1) != parity_rank)) {
+            out_id = -1;
+            out_w = 0.0f;
+        }
+        ids[size_t(row) * 8u + size_t(tid)] = out_id;
+        w[size_t(row) * 8u + size_t(tid)] = out_w;
     }
+#endif
 }
 
 // Wave N1 (O-12): SmoothQuant FP16 per-channel scaling applied strictly AFTER writing gr_xn (CF-03 safe!).
@@ -4472,10 +4567,15 @@ musa_likeliest_64cta_p2_kernel(const float* __restrict__ bmax, const int32_t* __
 }
 
 bool musa_route_top8(const float* logits, int n_expert, int rows,
-                     int32_t* ids, float* w, void* stream) {
+                     int32_t* ids, float* w, void* stream, int parity_rank) {
     if (!logits || !ids || !w || !stream || rows < 1 || n_expert < 8 || n_expert > 256) return false;
-    musa_route_top8_kernel<<<unsigned(rows), 128, 0, static_cast<hipStream_t>(stream)>>>(
-        logits, n_expert, ids, w);
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr unsigned kThreads = 32u;
+#else
+    constexpr unsigned kThreads = 128u;
+#endif
+    musa_route_top8_kernel<<<unsigned(rows), kThreads, 0, static_cast<hipStream_t>(stream)>>>(
+        logits, n_expert, ids, w, parity_rank);
     check_launch("musa_route_top8");
     return true;
 }
