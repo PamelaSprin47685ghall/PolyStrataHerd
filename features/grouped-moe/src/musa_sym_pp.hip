@@ -32,6 +32,7 @@ constexpr int kSymPpMaxRows = 32;       // Max decode rows per beat (32 * 4 * 20
 constexpr int kSymEpMaxRows = 1344;     // Max prefill rows per symmetric EP=2 chunk
 constexpr int kSymEpMaxUsedHalf = 16;   // Max local experts/token (half of n_used)
 constexpr int kSymEpSlots = 2;          // Tik/Tok slots for symmetric EP=2
+constexpr int kSymEpCtaFlagWords = kSymEpSlots * kSymEpMaxRows; // per-slot per-CTA arrival flags (atom-free last-CTA)
 constexpr int kSymPpHostAtSlots = 8;    // [0..1] stage0/1 & draft_step, [2..3] draft_rows/DRW2, [4..5] DRBT, [6..7] reserved
 
 struct SymPpRuntime {
@@ -93,7 +94,7 @@ struct SymPpRuntime {
     uint32_t* ep_flag[2] = {nullptr, nullptr};    // [kSymEpSlots] on each GPU
     uint32_t* ep_seq_tx[2] = {nullptr, nullptr};  // [kSymEpSlots] on each GPU
     uint32_t* ep_seq_rx[2] = {nullptr, nullptr};  // [kSymEpSlots] on each GPU
-    uint32_t* ep_cta_cnt[2] = {nullptr, nullptr}; // [kSymEpSlots] on each GPU
+    uint32_t* ep_cta_cnt[2] = {nullptr, nullptr}; // [kSymEpCtaFlagWords] per-slot per-CTA arrival flags on each GPU
 
     // Per-GPU symmetric workspaces when acting as peer in EP=2
     float* ep_x_fp32[2] = {nullptr, nullptr};
@@ -605,6 +606,10 @@ sym_bar2_push_int8_kernel(const float* __restrict__ src_rows,
     const int r = blockIdx.x;
     if (r >= rows) return;
     const int tid = threadIdx.x;
+    // Entry snapshot of this beat's base seq: every CTA reads it before writing its
+    // arrival slot, and any publish requires all slots, so all lasts store the same
+    // next_seq (duplicate last-CTA publishes are idempotent, no RMW race).
+    const uint32_t base_seq = (tid == 0) ? local_seq_tx[slot] : 0u;
     const int grp32 = tid >> 3;
     const int t8 = tid & 7;
     const int n_groups = n_dim >> 6;
@@ -659,11 +664,21 @@ sym_bar2_push_int8_kernel(const float* __restrict__ src_rows,
 
     __syncthreads();
     if (tid == 0) {
+        // Atom-free last-CTA: this CTA publishes its own arrival slot for this beat
+        // (slot < 2, blockIdx.x < 1344; the launcher guarantees rows == CTA count).
+        volatile uint32_t* cta_flags = reinterpret_cast<volatile uint32_t*>(local_cta_cnt) +
+                                       size_t(slot) * size_t(kSymEpMaxRows);
         __threadfence_system();
-        const uint32_t prev = atomicAdd(&local_cta_cnt[slot], 1u);
-        if (prev + 1u == uint32_t(rows)) {
-            atomicExch(&local_cta_cnt[slot], 0u);
-            const uint32_t next_seq = local_seq_tx[slot] + 1u;
+        cta_flags[r] = 1u;
+        __threadfence_system();
+        bool last = true;
+        for (int c = 0; c < rows; ++c) {
+            if (cta_flags[c] == 0u) { last = false; break; }
+        }
+        HERD_DEVICE_FENCE_SLC();
+        if (last) {
+            for (int c = 0; c < rows; ++c) cta_flags[c] = 0u;
+            const uint32_t next_seq = base_seq + 1u;
             local_seq_tx[slot] = next_seq;
             peer_flag[slot] = next_seq;
             __threadfence_system();
@@ -1003,8 +1018,19 @@ static bool sym_pp_alloc_coherent_host(void** host_out, void** dev_out, size_t b
 void sym_cleanup_all() noexcept {
     auto& rt = sym_rt();
     // Wave X42-A: Always reclaim device-indexed single-GPU/dual-GPU staging even when P2P rt.ready is false.
-    {
-        (void)rt.dev_staging_active.exchange(false, std::memory_order_acq_rel);
+    // Atexit idempotence guard (pid 3160 exit crash): the first cleanup via
+    // herd_musa_pre_engine_destroy consumes both flags below, so the atexit
+    // second call must return before any device query -- by then the MUSA
+    // context may already be torn down and the device lookup faults.
+    const bool had_dev_staging =
+        rt.dev_staging_active.exchange(false, std::memory_order_acq_rel);
+    bool was_ready = false;
+    if (!rt.ready.exchange(false, std::memory_order_acq_rel)) {
+        if (!had_dev_staging) return;
+    } else {
+        was_ready = true;
+    }
+    if (had_dev_staging) {
         int dev_prev = 0;
         const bool has_dev_prev = (cudaGetDevice(&dev_prev) == cudaSuccess);
         if (!has_dev_prev) (void)cudaGetLastError();
@@ -1050,7 +1076,7 @@ void sym_cleanup_all() noexcept {
             (void)cudaGetLastError();
         }
     }
-    if (!rt.ready.exchange(false, std::memory_order_acq_rel)) return;
+    if (!was_ready) return;
     const bool dbg = (std::getenv("HERD_DEBUG") && std::strcmp(std::getenv("HERD_DEBUG"), "1") == 0);
     if (dbg) std::fprintf(stderr, "[herd-sym-pp] ENTER sym_cleanup_all\n");
     rt.ep2_ready.store(false, std::memory_order_release);
@@ -1289,7 +1315,7 @@ bool allocate_ep2_resources(SymPpRuntime& rt) noexcept {
             cudaMalloc(&rt.ep_flag[d], kSymEpSlots * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc(&rt.ep_seq_tx[d], kSymEpSlots * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc(&rt.ep_seq_rx[d], kSymEpSlots * sizeof(uint32_t)) != cudaSuccess ||
-            cudaMalloc(&rt.ep_cta_cnt[d], kSymEpSlots * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&rt.ep_cta_cnt[d], kSymEpCtaFlagWords * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc(&rt.ep_x_fp32[d], size_t(kSymEpMaxRows) * 2048u * sizeof(float)) != cudaSuccess ||
             cudaMalloc(&rt.ep_y_fp32[d], size_t(kSymEpSlots) * size_t(kSymEpMaxRows) * 2048u * sizeof(float)) != cudaSuccess ||
             cudaMalloc(&rt.ep_h_buf[d], size_t(kSymEpMaxRows) * 4u * 512u * sizeof(float)) != cudaSuccess ||
@@ -1302,7 +1328,7 @@ bool allocate_ep2_resources(SymPpRuntime& rt) noexcept {
         cudaMemset(rt.ep_flag[d], 0, kSymEpSlots * sizeof(uint32_t));
         cudaMemset(rt.ep_seq_tx[d], 0, kSymEpSlots * sizeof(uint32_t));
         cudaMemset(rt.ep_seq_rx[d], 0, kSymEpSlots * sizeof(uint32_t));
-        cudaMemset(rt.ep_cta_cnt[d], 0, kSymEpSlots * sizeof(uint32_t));
+        cudaMemset(rt.ep_cta_cnt[d], 0, kSymEpCtaFlagWords * sizeof(uint32_t));
     }
 
     auto& gh = herd_musa_tp2_graph_hooks();

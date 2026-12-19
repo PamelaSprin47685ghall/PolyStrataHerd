@@ -10,7 +10,10 @@ Ordered Requirement Vector (N = 11 source/contract rules + R5 CCT/CE/Meta-QA):
   R1.2  HOST_AT_MASK_AND_LIFECYCLE   sym_pp_host_at / wait_h2d_done / mark_h2d_done mask by 4 slots
                                      (slot & 3 or % 4, NEVER slot & 1); sym_pp_init_runtime creates all 4
                                      ev_h2d_done[d][0..3]; sym_cleanup_all frees all 4 h_at[d][0..3],
-                                     nulls ev_h2d_done[d][0..3], and NEVER calls cudaEventDestroy (Mystery 2).
+                                     nulls ev_h2d_done[d][0..3], and in the MUSA arm NEVER destroys
+                                     ev_h2d_done/ev_ready/ev_dma_done slot events via cudaEventDestroy
+                                     (Mystery 2; HIP-guarded destroys excluded; X42 persistent
+                                     ev_drw2b_*_dev staging events destroyed once at teardown excluded).
   R1.3  DRAFT_ROWS_AT_SLOT_ISOLATION musa_q4_draft_rows uses disjoint slots {2, 3} (e.g., 2 + hr_slot)
                                      consistently across host_at, wait_h2d_done, and mark_h2d_done.
   R2.1  DRAFT_STEP_PER_SLOT_EV_HR    sym_pp_draft_step_fused_argmax isolates host_slot in {0, 1} with
@@ -258,6 +261,77 @@ def is_under_musa_guard(src: str, pos: int) -> bool:
     return any(stack)
 
 
+def _musa_active_view(src: str) -> str:
+    """Preprocessor view with __MUSA_BUILD__=True and HIP macros=False (line-preserving)."""
+    def _cond(expr: str) -> bool:
+        e = expr.strip()
+        e = re.sub(r"defined\s*\(\s*(\w+)\s*\)", lambda m: "True" if m.group(1) == "__MUSA_BUILD__" else "False", e)
+        e = re.sub(r"defined\s+(\w+)", lambda m: "True" if m.group(1) == "__MUSA_BUILD__" else "False", e)
+        e = e.replace("&&", " and ").replace("||", " or ")
+        e = re.sub(r"!(?!=)", " not ", e)
+        try:
+            return bool(eval(e, {"__builtins__": {}}, {}))
+        except Exception:
+            return False
+
+    out: List[str] = []
+    stack: List[List[bool]] = []  # frames: [parent_effective_active, active, branch_taken]
+    for line in src.splitlines(keepends=True):
+        dm = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b([^\n]*)", line)
+        blank = "\n" if line.endswith("\n") else ""
+        if dm:
+            kind, rest = dm.group(1), dm.group(2).strip()
+            if kind in ("if", "ifdef", "ifndef"):
+                parent_eff = stack[-1][1] if stack else True
+                if kind == "if":
+                    cond = _cond(rest)
+                else:
+                    tm = re.match(r"(\w+)", rest)
+                    tok = tm.group(1) if tm else ""
+                    cond = (tok == "__MUSA_BUILD__") if kind == "ifdef" else (tok != "__MUSA_BUILD__")
+                stack.append([parent_eff, parent_eff and cond, cond])
+            elif kind == "elif" and stack:
+                fr = stack[-1]
+                cond = _cond(rest)
+                fr[1] = fr[0] and not fr[2] and cond
+                fr[2] = fr[2] or cond
+            elif kind == "else" and stack:
+                fr = stack[-1]
+                fr[1] = fr[0] and not fr[2]
+                fr[2] = True
+            elif kind == "endif" and stack:
+                stack.pop()
+            out.append(blank)
+            continue
+        active = stack[-1][1] if stack else True
+        out.append(line if active else blank)
+    return "".join(out)
+
+
+_MUSA_BANNED_CLEANUP_EVENTS = ("ev_h2d_done", "ev_ready", "ev_dma_done")
+
+
+def _musa_cleanup_banned_destroys(musa_body: str) -> List[str]:
+    """Fields destroyed via cudaEventDestroy in a MUSA-active cleanup body (direct or alias)."""
+    aliases = {
+        m.group(1)
+        for m in re.finditer(r"\b(?:cudaEvent_t\s+)?(\w+)\s*=\s*rt\.(\w+)\b", musa_body)
+        if m.group(2) in _MUSA_BANNED_CLEANUP_EVENTS
+    }
+    found: List[str] = []
+    for m in re.finditer(r"cudaEventDestroy\s*\(", musa_body):
+        p_close = find_matching_delim(musa_body, m.end() - 1, "(", ")")
+        if p_close < 0:
+            continue
+        arg = musa_body[m.end() : p_close].strip()
+        fm = re.search(r"\brt\.(\w+)\b", arg)
+        if fm and fm.group(1) in _MUSA_BANNED_CLEANUP_EVENTS:
+            found.append(fm.group(1))
+        elif re.fullmatch(r"\w+", arg) and arg in aliases:
+            found.append(arg)
+    return found
+
+
 def resolve_int_consts(clean: str) -> Dict[str, int]:
     """Collect simple integer constexpr / const definitions for symbolic bound evaluation."""
     consts: Dict[str, int] = {}
@@ -425,8 +499,21 @@ def audit_wave_m5a1_sources(sym_pp_src: str, seams_src: str) -> Dict[str, List[s
             errs["R1.2"].append(
                 f"R1.2: `sym_cleanup_all` must null all {want_at_slots} `rt.ev_h2d_done[d][0..{want_at_slots - 1}]` (found bound={evn_bound})"
             )
-        if "cudaEventDestroy" in cbody:
-            errs["R1.2"].append("R1.2: `sym_cleanup_all` MUST NOT call cudaEventDestroy (violates Mystery 2)")
+        # Narrowed predicate (original intent, cf. mutant M07): in the MUSA arm,
+        # sym_cleanup_all must not destroy the init-created per-slot events
+        # ev_h2d_done/ev_ready/ev_dma_done. HIP-guarded destroys compile out of
+        # the MUSA view. X42 dev-staging events ev_drw2b_hptrs_dev /
+        # ev_drw2b_combo_dev (musa_sym_pp.hip:1048/:1053, unguarded) and the
+        # other persistent ev_drw2b_* staging events are created once, reused
+        # via armed flags, and destroyed once at teardown together with their
+        # paired buffers after cudaDeviceSynchronize -- not the per-beat
+        # ev_h2d_done lifecycle -- so they are excluded above by field name.
+        banned_destroys = _musa_cleanup_banned_destroys(_musa_active_view(cbody))
+        if banned_destroys:
+            errs["R1.2"].append(
+                "R1.2: `sym_cleanup_all` MUST NOT cudaEventDestroy MUSA slot events "
+                f"{sorted(set(banned_destroys))} (ev_h2d_done/ev_ready/ev_dma_done) in MUSA arm (Mystery 2)"
+            )
 
     # ------------------------------------------------------------------
     # R1.3: musa_q4_draft_rows uses disjoint at_slot in {2, 3} consistently
@@ -751,28 +838,130 @@ def audit_wave_m5a1_sources(sym_pp_src: str, seams_src: str) -> Dict[str, List[s
                                     f"R4.2: `{pn}` called eagerly (without deferred buffer) BEFORE `if (N == 2)` GPU enqueue!"
                                 )
 
-                # Inside `if (N == 2)`: keep1 + keep0 + draft + stage1(nxt) MUST all enqueue before stdout flush
-                p_k1 = pre_n2.find("keep_gpu1(")
-                p_k1_in_n2 = n2_body.find("keep_gpu1(") if p_k1 < 0 else -1
-                p_k0 = n2_body.find("keep_gpu0(")
-                p_dr = n2_body.find("launch_draft_slot(")
-                p_s1 = n2_body.find("sym_pp_window_stage1(")
-                if p_k1 < 0 and p_k1_in_n2 < 0:
-                    errs["R4.2"].append("R4.2: `keep_gpu1` missing in N == 2 beat")
-                if min(p_k0, p_dr, p_s1) < 0:
-                    errs["R4.2"].append("R4.2: missing keep_gpu0 / launch_draft_slot / sym_pp_window_stage1 in N == 2")
-                else:
-                    last_enqueue = max(p_k0, p_dr, p_s1, p_k1_in_n2)
+                # Beat-segment ordering (harness fix): the steady loop now has TWO
+                # `N == 2` branches (gpu0_draft fast path first, which the extractor
+                # above returns). The contractual default-path ordering lives in
+                # the plain `else if (N == 2)` segment. Locate it by the `else if`
+                # anchor, use ABSOLUTE offsets in steady_body, and require RELATIVE
+                # ORDER (not mere presence): keep_gpu1 precedes launch_draft_slot;
+                # keep_gpu0 precedes sym_pp_window_stage1. Live anchors:
+                # seams.cpp:18868 else-if, :19186 keep_gpu1, :19200 launch_draft_slot,
+                # :19235 keep_gpu0, :19227 sym_pp_window_stage1.
+                n2_anchor_m = re.search(r"else\s+if\s*\(\s*N\s*==\s*2\s*\)\s*\{", steady_body)
+                # Golden shapes have no `else if (N == 2)`: keep1 is a shared
+                # prelude before `if (N == 2)`, so fall back to the whole beat segment.
+                plain_start = n2_anchor_m.end() if n2_anchor_m else 0
+                plain_seg = steady_body[plain_start:]
+
+                def _first_pos(name: str) -> int:
+                    rel = plain_seg.find(name)
+                    return plain_start + rel if rel >= 0 else -1
+
+                p_k1 = _first_pos("keep_gpu1(")
+                p_k0 = _first_pos("keep_gpu0(")
+                p_dr = _first_pos("launch_draft_slot(")
+                p_s1 = _first_pos("sym_pp_window_stage1(")
+                if p_k1 < 0:
+                    errs["R4.2"].append("R4.2: `keep_gpu1` missing in N == 2 beat segment")
+                if p_k0 < 0:
+                    errs["R4.2"].append("R4.2: `keep_gpu0` missing in N == 2 beat segment")
+                if p_dr < 0:
+                    errs["R4.2"].append("R4.2: `launch_draft_slot` missing in N == 2 beat segment")
+                if p_s1 < 0:
+                    errs["R4.2"].append("R4.2: `sym_pp_window_stage1` missing in N == 2 beat segment")
+                if p_k1 >= 0 and p_dr >= 0 and p_k1 > p_dr:
+                    errs["R4.2"].append(
+                        "R4.2: `keep_gpu1` must be invoked before `launch_draft_slot` in beat loop"
+                    )
+                if p_k0 >= 0 and p_s1 >= 0 and p_k0 > p_s1:
+                    errs["R4.2"].append(
+                        "R4.2: `keep_gpu0` must be invoked before `sym_pp_window_stage1` in beat loop"
+                    )
+                if min(p_k1, p_k0, p_dr, p_s1) >= 0:
                     flush_positions = [
-                        m.start() for fn_name in flush_names for m in re.finditer(rf"\b{re.escape(fn_name)}\s*\(", n2_body)
-                    ] + [m.start() for m in re.finditer(r"std::fflush\s*\(\s*stdout\s*\)", n2_body)]
-                    if not flush_positions:
+                        plain_start + m.start()
+                        for fn_name in flush_names
+                        for m in re.finditer(rf"\b{re.escape(fn_name)}\s*\(", plain_seg)
+                    ] + [
+                        plain_start + m.start()
+                        for m in re.finditer(r"std::fflush\s*\(\s*stdout\s*\)", plain_seg)
+                    ]
+                    first_flush = min(flush_positions) if flush_positions else -1
+                    if first_flush < 0:
                         errs["R4.2"].append(
                             "R4.2: `if (N == 2)` never flushes pending stdout tokens after enqueuing GPU work!"
                         )
                     else:
-                        first_flush = min(flush_positions)
-                        if first_flush < last_enqueue:
+                        # Branch-aware flush check: a top-level block that
+                        # performs BOTH launch_draft_slot and stage1 must flush
+                        # after both (kills M20 flush-before-stage1); blocks
+                        # without both anchors fall back to the global
+                        # existential check (some flush after all firsts).
+                        def _flush_after(seg_text: str, base: int, thr: int) -> bool:
+                            return any(
+                                base + m.start() > thr
+                                for fn_name in flush_names
+                                for m in re.finditer(rf"\b{re.escape(fn_name)}\s*\(", seg_text)
+                            ) or any(
+                                base + m.start() > thr
+                                for m in re.finditer(r"std::fflush\s*\(\s*stdout\s*\)", seg_text)
+                            )
+
+                        blocks: List[Tuple[int, str]] = []
+                        _i = 0
+                        _depth = 0
+                        while _i < len(plain_seg):
+                            _ch = plain_seg[_i]
+                            if _ch == "{":
+                                _depth += 1
+                                _i += 1
+                                continue
+                            if _ch == "}":
+                                _depth -= 1
+                                _i += 1
+                                continue
+                            _boundary = _i == 0 or not (plain_seg[_i - 1].isalnum() or plain_seg[_i - 1] == "_")
+                            if _depth == 0 and _boundary and (plain_seg.startswith("else", _i) or plain_seg.startswith("if", _i)):
+                                _j = _i + (4 if plain_seg.startswith("else", _i) else 2)
+                                while _j < len(plain_seg) and plain_seg[_j].isspace():
+                                    _j += 1
+                                if plain_seg.startswith("if", _j):
+                                    _j += 2
+                                    while _j < len(plain_seg) and plain_seg[_j].isspace():
+                                        _j += 1
+                                if _j < len(plain_seg) and plain_seg[_j] == "(":
+                                    _pc = find_matching_delim(plain_seg, _j, "(", ")")
+                                    if _pc < 0:
+                                        break
+                                    _j = _pc + 1
+                                    while _j < len(plain_seg) and plain_seg[_j].isspace():
+                                        _j += 1
+                                if _j < len(plain_seg) and plain_seg[_j] == "{":
+                                    _bc = find_matching_delim(plain_seg, _j, "{", "}")
+                                    if _bc < 0:
+                                        break
+                                    blocks.append((_j + 1, plain_seg[_j + 1 : _bc]))
+                                    _i = _bc + 1
+                                    continue
+                            _i += 1
+                        _qualified = False
+                        _bad_block = False
+                        for _bstart, _bbody in blocks:
+                            if "launch_draft_slot(" in _bbody and "sym_pp_window_stage1(" in _bbody:
+                                _qualified = True
+                                _thr = _bstart + max(
+                                    _bbody.find("launch_draft_slot("),
+                                    _bbody.find("sym_pp_window_stage1("),
+                                )
+                                _k0r = _bbody.find("keep_gpu0(")
+                                if _k0r >= 0:
+                                    _thr = max(_thr, _bstart + _k0r)
+                                if not _flush_after(_bbody, _bstart, _thr):
+                                    _bad_block = True
+                        if (_qualified and _bad_block) or (
+                            not _qualified
+                            and not any(f > max(p_k1, p_k0, p_dr, p_s1) for f in flush_positions)
+                        ):
                             errs["R4.2"].append(
                                 "R4.2: stdout flush occurs BEFORE all of keep_gpu1/keep_gpu0/launch_draft_slot/"
                                 "sym_pp_window_stage1 are enqueued!"
@@ -780,11 +969,11 @@ def audit_wave_m5a1_sources(sym_pp_src: str, seams_src: str) -> Dict[str, List[s
                         p_throw = n2_body.find("throw std::runtime_error")
                         p_wn_brk = n2_body.find("if (!want_next_cur)")
                         if not has_raii_flush:
-                            if p_throw > 0 and first_flush > p_throw:
+                            if p_throw > 0 and first_flush > n2_start + p_throw:
                                 errs["R4.3"].append(
                                     "R4.3: N == 2 flush is AFTER `if (!st1_nxt_ok) throw` without RAII guard!"
                                 )
-                            if p_wn_brk > 0 and first_flush > p_wn_brk:
+                            if p_wn_brk > 0 and first_flush > n2_start + p_wn_brk:
                                 errs["R4.3"].append(
                                     "R4.3: N == 2 flush is AFTER `if (!want_next_cur) break;` without RAII guard!"
                                 )
@@ -1805,6 +1994,40 @@ class TestWaveM5A1B2ZeroBubbles(unittest.TestCase):
                     len(res[exp_rule]) > 0,
                     f"Meta-QA FALSE NEGATIVE: mutant `{mname}` escaped rule `{exp_rule}`! Full res={res}",
                 )
+
+    def test_r1_2_r4_2_live_memory_mutants_killed(self) -> None:
+        """Harness-fix self-check: 3 mutants on LIVE sources (memory only) must be killed."""
+        sym_text = SYM_PP_HIP.read_text(encoding="utf-8")
+        seams_text = SEAMS_CPP.read_text(encoding="utf-8")
+
+        with self.subTest(mutant="live_a_musa_ev_h2d_done_destroy"):
+            c_idx = sym_text.index("void sym_cleanup_all")
+            head, tail = sym_text[:c_idx], sym_text[c_idx:]
+            self.assertIn("rt.ev_h2d_done[d][s] = nullptr;", tail)
+            tail_m = tail.replace(
+                "rt.ev_h2d_done[d][s] = nullptr;",
+                "cudaEventDestroy(rt.ev_h2d_done[d][s]); rt.ev_h2d_done[d][s] = nullptr;",
+                1,
+            )
+            res = audit_wave_m5a1_sources(head + tail_m, seams_text)
+            self.assertTrue(res["R1.2"], f"mutant A escaped R1.2: {res['R1.2']}")
+
+        beat_idx = seams_text.index("for (int beat = 0; beat < max_beats")
+        with self.subTest(mutant="live_b_launch_draft_before_keep_gpu1"):
+            head, tail = seams_text[:beat_idx], seams_text[beat_idx:]
+            anchor = "keep_gpu1(cur, kept_cur, &defer_st1);"
+            self.assertIn(anchor, tail)
+            ins = "launch_draft_slot(cur, dr0_dst, mb_cur, ev_dr, wait_guard.armed ? b2_split_b : 0, &wait_guard.armed);\n"
+            tail_m = tail.replace(anchor, ins + anchor, 1)
+            res = audit_wave_m5a1_sources(sym_text, head + tail_m)
+            self.assertTrue(res["R4.2"], f"mutant B escaped R4.2: {res['R4.2']}")
+
+        with self.subTest(mutant="live_c_delete_keep_gpu0_calls"):
+            head, tail = seams_text[:beat_idx], seams_text[beat_idx:]
+            self.assertIn("keep_gpu0(cur, kept_cur);", tail)
+            tail_m = tail.replace("keep_gpu0(cur, kept_cur);", "// deleted by harness-fix mutant C")
+            res = audit_wave_m5a1_sources(sym_text, head + tail_m)
+            self.assertTrue(res["R4.2"], f"mutant C escaped R4.2: {res['R4.2']}")
 
     def test_live_repo_wave_m5a1_contract_audit(self) -> None:
         """Live Repo Audit against features/grouped-moe/src/{musa_sym_pp.hip, seams.cpp}."""

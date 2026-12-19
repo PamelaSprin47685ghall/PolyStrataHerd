@@ -7,29 +7,35 @@ Target under test (strictly under #if defined(__MUSA_BUILD__)):
 
 Ordered Requirements (N = 10 -> prioritized physically meaningful subsets of 2^N):
   R1  MUSA_GUARD               All new L4D-QSA code strictly under #if defined(__MUSA_BUILD__).
-  R2  EMPTY_SPLIT_EARLY_OUT    Compute n/tiles/begin/end BEFORE qr load & scan; empty split
-                               (begin >= end) writes ONLY 64B header (hdr={-inf, 0.f}), skips
-                               8192B acc write (>100x reduction = 129x), NEVER returns before
-                               d_done_cnt atomicAdd in fused mode.
+  R2  EMPTY_SPLIT_EARLY_OUT    Compute n/tiles/begin/end BEFORE any query touch (s_args.query
+                               park / direct qh load) & scan; empty split (begin >= end)
+                               writes ONLY 64B header (hdr={-inf, 0.f}) then returns, skips
+                               8192B acc write (>100x). Two-stage: scan NEVER arrives on
+                               done_cnt (no atomicAdd(&done_cnt...), no done_cnt[...] index);
+                               the kFusedMulti tail only writes rec and returns.
   R3  MERGE_SKIP_ZERO_FACTOR   ov_saw_skinny_merge_row skips f == 0.f in BOTH Local == 1 AND
                                Local > 1 branches (prevents 0.f * NaN poisoning & saves DRAM).
   R4  SPLITS1_DIRECT_WHT128    splits == 1 reuses existing sk SMEM (0 extra SMEM, 0 score_
                                DRAM writes, 0 atomics) to run inverse H128 directly to output
                                (including n == 0 writing exact zeros without 0/0 NaN).
-  R5  FUSED_LAST_ARRIVER_CORE  2 <= splits <= 16 fused Last-Arriver controlled by env
-                               HERD_MUSA_QSA_FUSE_MERGE (default ON, =0 disables); splits > 16
-                               strictly falls back to 2-launch merge.
-  R6  DONE_CNT_ISOLATION       Dedicated per-device (dev in 0..7) 4 KiB 64B-aligned d_done_cnt
-                               buffer (NEVER placed at score_ tail!); stream capture fail-closed
-                               returns nullptr -> 2-launch fallback when unallocated; slot
-                               capacity bounds check fails closed.
-  R7  SLC_BARRIER_VOLATILE     __musa_barrier_slc() strictly inside if (tid == 0); FORBIDS
-                               __threadfence() & spin-wait loops; cross-CTA score reads use
-                               const volatile float* (mp_21 L1 bypass) & skip r[1] <= 0.f.
-  R8  SELF_RESET_IDEMPOTENT    Last-Arriver resets d_done_cnt[slot * 16] = 0u + SLC barrier
-                               for infinite MUSA Graph replay idempotency.
-  R9  SINGLE_AND_WINDOW_SLOTS  Covers BOTH ov_saw_skinny_hot (slot = kh) AND
-                               ov_saw_skinny_window_hot (slot = t * kv_heads + kh).
+  R5  TWOSTAGE_FUSE_MERGE_CORE 2 <= splits <= 16 fused merge controlled by env
+                               HERD_MUSA_QSA_FUSE_MERGE (default OFF, only "1" enables);
+                               scan uses FuseMode==kFusedMulti (rec only, 0 atomics), then a
+                               separate stream-ordered ov_saw_skinny_fuse_merge_window launch
+                               merges; splits > 16 strictly falls back to 2-launch merge.
+  R6  LEGACY_DONE_CNT_POOL     Legacy per-device (dev in 0..7) 4 KiB 64B-stride pool is KEPT
+                               ONLY as a retained symbol: ov_musa_qsa_done_cnt stays
+                               capture fail-closed (nullptr, never hipMalloc in capture) and
+                               bounds-checked, but NO live path arrives on / indexes / resets
+                               it; herd_musa_prewarm_qsa_done_cnt is a documented no-op.
+  R7  NO_SCAN_ATOMIC_GUARDS    Scan+twostage merge: 0 atomicAdd/0 __musa_barrier_slc/0 volatile
+                               cross-CTA reads (stream order publishes rec); FORBIDS
+                               __threadfence() & spin-wait loops; merge skips f == 0.f.
+  R8  GRAPH_REPLAY_IDEMPOTENT  Two-stage merge is stateless across MUSA Graph replays: no
+                               arrival counter to reset, scan+merge recompute from rec.
+  R9  SINGLE_AND_WINDOW_MERGE  Covers BOTH ov_saw_skinny_hot scan AND ov_saw_skinny_window_hot
+                               scan; the single merge kernel ov_saw_skinny_fuse_merge_window
+                               (grid (kv_heads, tokens)) merges both layouts.
   R10 ZERO_LMEM_AND_P1_UNROLL  0 B/thread LMEM: statement-level check forbids dynamic local
                                stack arrays (blocking same-line __shared__ bypass); if P1
                                qr->SMEM is used, acc[8][2] keeps #pragma unroll.
@@ -194,7 +200,12 @@ class GuardedArray:
 
 
 class DoneCounterBank:
-    """Per-device 4 KiB 64B-aligned d_done_cnt bank with capture fail-closed semantics."""
+    """Legacy per-device 4 KiB 64B-aligned d_done_cnt pool (retained symbol only).
+
+    The two-stage path never arrives on it, so a clean replay must execute ZERO
+    atomics and leave every bank either unallocated or all-zero. The methods stay
+    so injected legacy faults (CE1/CE2) have something concrete to break.
+    """
 
     def __init__(self, num_devices: int = 8) -> None:
         self.banks: dict[int, list[int] | None] = {d: None for d in range(num_devices)}
@@ -221,11 +232,11 @@ class DoneCounterBank:
 
 @dataclass(frozen=True)
 class SimFaults:
-    """Injected adversarial DevOps bug flags (all False = clean Wave L4D-QSA spec)."""
-    empty_return_before_atomic: bool = False  # CE1: deadlock / skipped merge
-    missing_self_reset: bool = False          # CE2: breaks Graph replay #2+
+    """Injected adversarial DevOps bug flags (all False = clean two-stage spec)."""
+    empty_return_before_header: bool = False  # CE1: empty split skips its 64B header -> merge reads poison
+    legacy_arrival_without_reset: bool = False  # CE2: legacy last-arriver reintroduced, no self-reset
     missing_zero_factor_skip: bool = False    # CE3: reads NaN-poisoned empty split acc
-    window_slot_collision: bool = False       # CE4: slot = kh instead of t * kv_heads + kh
+    window_row_collision: bool = False        # CE4: merge writes every token to row t=0
     counter_at_score_tail: bool = False       # CE5: OOB write past score_stride
     fuse_over_cap16: bool = False             # CE6: illegally fuses splits > 16
 
@@ -341,7 +352,7 @@ def build_arrival_order(
 
 @dataclass(frozen=True)
 class ReplayMetrics:
-    mode: str  # "splits1_direct" | "fused_last_arriver" | "two_launch"
+    mode: str  # "splits1_direct" | "fused_twostage" | "two_launch"
     launches: int
     max_abs_err: float
     done_cnt_all_zero: bool
@@ -401,25 +412,18 @@ def run_wave_l4d_sim(
         q, k, v = gen_synthetic_qkv(rng, tokens, kv_heads, n_max)
         ref = reference_two_launch(q, k, v, tokens, kv_heads, pos, room, whole, splits, scale)
 
-        # Decide dispatch mode exactly per Wave L4D-QSA spec (+ injected fault overrides)
+        # Decide dispatch mode exactly per the two-stage spec (+ injected fault overrides).
+        # capture_unalloc no longer gates the fuse (the legacy pool is never consulted on
+        # this path); it is kept in the signature to prove capture cannot change the mode.
         done_buf: list[int] | None = None
+        legacy_merged = False  # CE2 only: legacy arrival must hit exactly `splits` once
         cap_limit = 999999 if faults.fuse_over_cap16 else K_FUSE_MAX_SPLITS
-        slots_needed = tokens * kv_heads
         if env_fuse and splits == 1:
             mode = "splits1_direct"
             launches = 1
-        elif env_fuse and 2 <= splits <= cap_limit and slots_needed <= K_MAX_DONE_SLOTS:
-            if faults.counter_at_score_tail:
-                mode = "fused_last_arriver"
-                launches = 1
-            else:
-                done_buf = bank.get(dev, capturing=capture_unalloc)
-                if done_buf is not None:
-                    mode = "fused_last_arriver"
-                    launches = 1
-                else:
-                    mode = "two_launch"
-                    launches = 2
+        elif env_fuse and 2 <= splits <= cap_limit:
+            mode = "fused_twostage"
+            launches = 2  # scan (kFusedMulti, rec only) + separate fuse_merge_window
         else:
             mode = "two_launch"
             launches = 2
@@ -457,14 +461,14 @@ def run_wave_l4d_sim(
 
             if is_empty:
                 total_empty_splits += 1
+                if faults.empty_return_before_header and mode == "fused_twostage":
+                    continue  # CE1: returns before the 64B header -> merge reads poison!
                 w_before = score.bytes_written
                 for hh in range(8):
                     base = rec_idx(hh, s)
                     score.write(base + 0, -math.inf)
                     score.write(base + 1, 0.0)
                 total_empty_write_bytes += score.bytes_written - w_before
-                if faults.empty_return_before_atomic and mode == "fused_last_arriver":
-                    continue  # CE1: skips atomicAdd -> deadlock / missing output!
             else:
                 tops, sums, accs = scan_split_local(q_kh, k, v, kh, begin, end, scale)
                 for hh in range(8):
@@ -474,28 +478,45 @@ def run_wave_l4d_sim(
                     for d in range(K_HEAD_DIM):
                         score.write(base + 2 + d, accs[hh][d])
 
-            # Case B: fused Last-Arriver epilogue (spin-free atomicAdd inside tid==0)
-            if mode == "fused_last_arriver":
-                slot = kh if faults.window_slot_collision else (t * kv_heads + kh)
-                if faults.counter_at_score_tail:
-                    # CE5: illegal placement at tail of score_ buffer -> GuardedArray catches OOB!
-                    tail_idx = tokens * heads * rec_stride + slot * K_DONE_STRIDE_U32
-                    score.write(tail_idx, 1.0)
-                    continue
+            # Case B (two-stage): the kFusedMulti scan only writes rec above and returns;
+            # a separate stream-ordered merge launch combines the splits (no arrival).
+            if mode == "fused_twostage" and faults.counter_at_score_tail:
+                # CE5: legacy counter rehoused at the tail of score_ -> GuardedArray catches OOB!
+                slot = t * kv_heads + kh
+                tail_idx = tokens * heads * rec_stride + slot * K_DONE_STRIDE_U32
+                score.write(tail_idx, 1.0)
+            if mode == "fused_twostage" and faults.legacy_arrival_without_reset:
+                # CE2: legacy in-scan arrival reintroduced WITHOUT self-reset -> replay #2 breaks.
+                if done_buf is None:
+                    done_buf = bank.get(dev, capturing=False)
                 assert done_buf is not None
+                slot = t * kv_heads + kh
                 prev = bank.atomic_add(done_buf, slot * K_DONE_STRIDE_U32, 1)
-                if prev == splits - 1:
-                    if not faults.missing_self_reset:
-                        done_buf[slot * K_DONE_STRIDE_U32] = 0
-                    # Last-Arriver reads all splits' headers & non-empty acc via volatile load
+                if prev == splits - 1 and done_buf[slot * K_DONE_STRIDE_U32] == splits:
+                    # Exactly-once arrival fired the (legacy) merge; counter stays dirty.
+                    legacy_merged = True
+
+        # Case B2: separate two-stage merge kernel (ov_saw_skinny_fuse_merge_window).
+        # Runs AFTER every scan CTA has written rec (stream order publishes it).
+        if mode == "fused_twostage" and not (
+            faults.legacy_arrival_without_reset and not legacy_merged
+        ):
+            for t in range(tokens):
+                t_out = 0 if faults.window_row_collision else t
+                r_tok_off = t * heads * rec_stride
+                for kh in range(kv_heads):
                     for hh in range(8):
+                        head = kh * 8 + hh
+                        base_head = r_tok_off + head * rec_stride
                         m = -math.inf
                         for sp in range(splits):
-                            m = max(m, score.read(rec_idx(hh, sp) + 0))
+                            r1 = score.read(base_head + sp * K_RECORD + 1)
+                            if r1 > 0.0:
+                                m = max(m, score.read(base_head + sp * K_RECORD + 0))
                         total = 0.0
                         acc = [0.0] * K_HEAD_DIM
                         for sp in range(splits):
-                            b = rec_idx(hh, sp)
+                            b = base_head + sp * K_RECORD
                             r0 = score.read(b + 0)
                             r1 = score.read(b + 1)
                             f = math.exp(r0 - m) if (r1 > 0.0 and m > -math.inf) else 0.0
@@ -504,7 +525,7 @@ def run_wave_l4d_sim(
                                 continue
                             for d in range(K_HEAD_DIM):
                                 acc[d] += f * score.read(b + 2 + d)
-                        out[t * heads + kh * 8 + hh] = inverse_h128_256(acc, total)
+                        out[t_out * heads + head] = inverse_h128_256(acc, total)
 
         # Case C: 2-launch merge kernel (ov_saw_skinny_merge_row, both Local==1 and Local>1)
         if mode == "two_launch":
@@ -568,12 +589,12 @@ def run_wave_l4d_sim(
 # Columns: (name, reqs, tokens, kv_heads, room, pos, whole, splits, order, env_fuse, cap_unalloc, replays, exp_mode)
 CCT_CASES: tuple[tuple, ...] = (
     # --- High-risk empty-split + Last-Arriver + Graph replay combos ---
-    ("graph_on_15_of_16_empty_arriver_last", "R2,R5,R7,R8", 1, 2, 1024, 16, False, 16, "empty_last",    True,  False, 3, "fused_last_arriver"),
-    ("graph_on_15_of_16_empty_reverse",      "R2,R5,R7,R8", 1, 2, 1024, 16, False, 16, "reverse",       True,  False, 3, "fused_last_arriver"),
-    ("all_empty_n0_splits16_fused",          "R2,R5,R7,R8", 1, 2, 1024, -1, False, 16, "random_11",     True,  False, 3, "fused_last_arriver"),
-    ("window4_empty_last_interleaved",       "R2,R5,R8,R9", 4, 2, 1024, 16, False, 16, "empty_last",    True,  False, 3, "fused_last_arriver"),
-    ("window2_whole_true_mixed_empty",       "R2,R5,R8,R9", 2, 2, 512,  32, True,  8,  "interleaved",   True,  False, 3, "fused_last_arriver"),
-    ("window8_max_tokens_64_slots",          "R5,R6,R8,R9", 8, 2, 256,  64, False, 4,  "random_42",     True,  False, 3, "fused_last_arriver"),
+    ("graph_on_15_of_16_empty_arriver_last", "R2,R5,R7,R8", 1, 2, 1024, 16, False, 16, "empty_last",    True,  False, 3, "fused_twostage"),
+    ("graph_on_15_of_16_empty_reverse",      "R2,R5,R7,R8", 1, 2, 1024, 16, False, 16, "reverse",       True,  False, 3, "fused_twostage"),
+    ("all_empty_n0_splits16_fused",          "R2,R5,R7,R8", 1, 2, 1024, -1, False, 16, "random_11",     True,  False, 3, "fused_twostage"),
+    ("window4_empty_last_interleaved",       "R2,R5,R8,R9", 4, 2, 1024, 16, False, 16, "empty_last",    True,  False, 3, "fused_twostage"),
+    ("window2_whole_true_mixed_empty",       "R2,R5,R8,R9", 2, 2, 512,  32, True,  8,  "interleaved",   True,  False, 3, "fused_twostage"),
+    ("window8_max_tokens_64_slots",          "R5,R6,R8,R9", 8, 2, 256,  64, False, 4,  "random_42",     True,  False, 3, "fused_twostage"),
     # --- splits == 1 direct WHT128 (0 score_ write, 0 atomics) ---
     ("splits1_single_tok_n1",                "R4,R9",       1, 2, 64,   0,  False, 1,  "forward",       True,  False, 3, "splits1_direct"),
     ("splits1_single_tok_n0_all_empty",      "R2,R4",       1, 2, 64,   -1, False, 1,  "forward",       True,  False, 3, "splits1_direct"),
@@ -581,20 +602,20 @@ CCT_CASES: tuple[tuple, ...] = (
     ("splits1_window4_direct_zero_score",    "R4,R9",       4, 2, 128,  15, False, 1,  "reverse",       True,  False, 3, "splits1_direct"),
     ("splits1_capture_unalloc_still_direct", "R4,R6",       2, 2, 64,   31, True,  1,  "forward",       True,  True,  2, "splits1_direct"),
     # --- Boundary splits: 2 (min fused), 4, 8, 16 (max fused), 32 (>16 fallback) ---
-    ("splits2_min_fused_n15",                "R2,R5,R8",    1, 2, 128,  14, False, 2,  "empty_last",    True,  False, 3, "fused_last_arriver"),
-    ("splits2_min_fused_n64_full",           "R5,R7,R8",    1, 2, 128,  63, False, 2,  "reverse",       True,  False, 3, "fused_last_arriver"),
-    ("splits4_n65_cold_hot_boundary",        "R5,R7,R8",    1, 2, 256,  64, False, 4,  "empty_first",   True,  False, 3, "fused_last_arriver"),
-    ("splits8_n128_window2_causal",          "R5,R8,R9",    2, 2, 512,  127,False, 8,  "random_7",      True,  False, 3, "fused_last_arriver"),
-    ("splits16_exact_cap_n512_full",         "R5,R7,R8",    1, 2, 1024, 511,False, 16, "random_99",     True,  False, 3, "fused_last_arriver"),
-    ("splits16_exact_cap_n1024_full",        "R5,R7,R8",    1, 1, 1024,1023,False, 16, "reverse",       True,  False, 2, "fused_last_arriver"),
+    ("splits2_min_fused_n15",                "R2,R5,R8",    1, 2, 128,  14, False, 2,  "empty_last",    True,  False, 3, "fused_twostage"),
+    ("splits2_min_fused_n64_full",           "R5,R7,R8",    1, 2, 128,  63, False, 2,  "reverse",       True,  False, 3, "fused_twostage"),
+    ("splits4_n65_cold_hot_boundary",        "R5,R7,R8",    1, 2, 256,  64, False, 4,  "empty_first",   True,  False, 3, "fused_twostage"),
+    ("splits8_n128_window2_causal",          "R5,R8,R9",    2, 2, 512,  127,False, 8,  "random_7",      True,  False, 3, "fused_twostage"),
+    ("splits16_exact_cap_n512_full",         "R5,R7,R8",    1, 2, 1024, 511,False, 16, "random_99",     True,  False, 3, "fused_twostage"),
+    ("splits16_exact_cap_n1024_full",        "R5,R7,R8",    1, 1, 1024,1023,False, 16, "reverse",       True,  False, 2, "fused_twostage"),
     # --- Guardrails & Fallbacks (R3, R5, R6): splits > 16, env=0, capture unalloc ---
     ("splits32_exceeds_16_fallback_2launch", "R2,R3,R5",    1, 2, 2048, 32, False, 32, "empty_last",    True,  False, 2, "two_launch"),
     ("splits32_window2_fallback_local_gt1",  "R2,R3,R5,R9", 2, 2, 2048, 65, False, 32, "interleaved",   True,  False, 2, "two_launch"),
     ("env_fuse_off_splits16_2launch_local2", "R2,R3,R5",    1, 2, 1024, 16, False, 16, "reverse",       False, False, 2, "two_launch"),
     ("env_fuse_off_splits4_2launch_local1",  "R2,R3,R5",    2, 2, 256,  15, False, 4,  "forward",       False, False, 2, "two_launch"),
     ("env_fuse_off_splits1_2launch",         "R3,R5",       1, 2, 64,   15, False, 1,  "forward",       False, False, 2, "two_launch"),
-    ("capture_unalloc_fail_closed_2launch",  "R2,R3,R6",    2, 2, 1024, 16, False, 16, "empty_last",    True,  True,  2, "two_launch"),
-    ("single_kv_head_n256_splits8",          "R5,R8,R9",    3, 1, 512,  255,False, 8,  "random_5",      True,  False, 3, "fused_last_arriver"),
+    ("capture_unalloc_still_twostage",       "R2,R3,R6",    2, 2, 1024, 16, False, 16, "empty_last",    True,  True,  2, "fused_twostage"),
+    ("single_kv_head_n256_splits8",          "R5,R8,R9",    3, 1, 512,  255,False, 8,  "random_5",      True,  False, 3, "fused_twostage"),
 )
 
 
@@ -607,11 +628,12 @@ def run_cct_simulation_suite() -> None:
         m = run_wave_l4d_sim(
             tokens, kv_heads, room, pos, whole, splits, order, env_fuse, cap_unalloc, replays,
         )
-        exp_launches = 2 if exp_mode == "two_launch" else 1
+        exp_launches = 1 if exp_mode == "splits1_direct" else 2
         assert m.mode == exp_mode, f"[CCT {name}] mode={m.mode} != expected {exp_mode}"
         assert m.launches == exp_launches, f"[CCT {name}] launches={m.launches} != {exp_launches}"
         assert m.max_abs_err < 1e-11, f"[CCT {name}] numerical drift max_abs_err={m.max_abs_err}"
-        assert m.done_cnt_all_zero, f"[CCT {name}] d_done_cnt non-zero after {replays} replays!"
+        assert m.done_cnt_all_zero, f"[CCT {name}] legacy d_done_cnt non-zero after {replays} replays!"
+        assert m.atomics_executed == 0, f"[CCT {name}] two-stage path executed {m.atomics_executed} atomics!"
         assert m.poison_reads == 0, f"[CCT {name}] read poisoned uninitialized score_ ({m.poison_reads}x)!"
         if exp_mode == "splits1_direct":
             assert m.score_bytes_written == 0, f"[CCT {name}] splits==1 wrote {m.score_bytes_written}B to score_!"
@@ -626,28 +648,28 @@ def run_cct_simulation_suite() -> None:
 
 def run_adversarial_counterexamples() -> None:
     """Six explicit counterexamples proving lazy shortcuts fail loudly (0 false negatives)."""
-    # CE1: Empty split returns before atomicAdd -> Last-Arriver never runs -> sentinel output / stuck counter
+    # CE1: Empty split returns before its 64B header -> two-stage merge reads poison (no arrival to hide it)
     m1 = run_wave_l4d_sim(
         1, 2, 1024, 16, False, 16, "empty_last", True, False, 1,
-        faults=SimFaults(empty_return_before_atomic=True),
+        faults=SimFaults(empty_return_before_header=True),
     )
-    assert m1.max_abs_err > 100.0 and not m1.done_cnt_all_zero, (
-        f"CE1 failed to trigger deadlock/corruption: {m1}"
+    assert m1.max_abs_err > 100.0 and m1.poison_reads > 0, (
+        f"CE1 failed to trigger poison/corruption: {m1}"
     )
 
-    # CE2: Missing self-reset -> Replay #1 passes, Replay #2 silently breaks!
+    # CE2: Legacy in-scan arrival reintroduced WITHOUT self-reset -> Replay #1 passes, Replay #2 breaks!
     m2_r1 = run_wave_l4d_sim(
         1, 2, 1024, 16, False, 16, "reverse", True, False, 1,
-        faults=SimFaults(missing_self_reset=True),
+        faults=SimFaults(legacy_arrival_without_reset=True),
     )
     m2_r2 = run_wave_l4d_sim(
         1, 2, 1024, 16, False, 16, "reverse", True, False, 2,
-        faults=SimFaults(missing_self_reset=True),
+        faults=SimFaults(legacy_arrival_without_reset=True),
     )
     assert m2_r1.max_abs_err < 1e-11 and not m2_r1.done_cnt_all_zero, "CE2 replay #1 must look clean except dirty counter"
-    assert m2_r2.max_abs_err > 100.0, f"CE2 replay #2 must fail when self-reset is omitted: {m2_r2}"
+    assert m2_r2.max_abs_err > 100.0, f"CE2 replay #2 must fail when the legacy arrival keeps no reset: {m2_r2}"
 
-    # CE3: Missing zero-factor skip in BOTH fused merge AND 2-launch merge_row (splits=32, Local>1)
+    # CE3: Missing zero-factor skip in BOTH two-stage merge AND 2-launch merge_row (splits=32, Local>1)
     for splits_ce3, env_ce3 in ((16, True), (32, True), (8, False)):
         m3 = run_wave_l4d_sim(
             1, 2, 1024, 16, False, splits_ce3, "forward", env_ce3, False, 1,
@@ -657,13 +679,13 @@ def run_adversarial_counterexamples() -> None:
             f"CE3 (splits={splits_ce3}, fuse={env_ce3}) failed to poison output with NaN: {m3}"
         )
 
-    # CE4: Window path reuses slot = kh instead of t * kv_heads + kh -> cross-token counter collision
+    # CE4: Two-stage merge writes every token to row t=0 -> cross-token output collision
     m4 = run_wave_l4d_sim(
         2, 2, 256, 64, False, 4, "interleaved", True, False, 1,
-        faults=SimFaults(window_slot_collision=True),
+        faults=SimFaults(window_row_collision=True),
     )
-    assert m4.max_abs_err > 1e-3 or not m4.done_cnt_all_zero, (
-        f"CE4 window slot collision failed to break output/counter: {m4}"
+    assert m4.max_abs_err > 1e-3, (
+        f"CE4 window row collision failed to break output: {m4}"
     )
 
     # CE5: Placing d_done_cnt at score_ tail with qwen4.cpp max_context=4096, chunk=1 (score_stride=4096)
@@ -1223,10 +1245,11 @@ def audit_attention_overhaul_source(src: str, *, wave_m3_slc: bool = False) -> s
     if not has_direct_wht:
         defects.add("DEFECT_NO_SPLITS1_DIRECT_WHT")
 
-    # --- R5: HERD_MUSA_QSA_FUSE_MERGE opt-in (=1 enables multi-split SLC fusion; splits==1 always direct) & splits <= 16 cap ---
+    # --- R5: HERD_MUSA_QSA_FUSE_MERGE default OFF (only "1" enables multi-split fusion via the
+    # two-stage ov_saw_skinny_fuse_merge(_window) path; splits==1 always direct) & splits <= 16 cap ---
     env_m = re.search(r'"HERD_MUSA_QSA_FUSE_MERGE"', host_code)
     if not env_m:
-        defects.add("DEFECT_NO_ENV_FUSE_DEFAULT_ON")
+        defects.add("DEFECT_NO_ENV_FUSE_GATE")
     else:
         # Inspect window around getenv("HERD_MUSA_QSA_FUSE_MERGE") strictly within the enclosing function body
         fn_end = host_code.find("\n}", env_m.end())
@@ -1234,10 +1257,12 @@ def audit_attention_overhaul_source(src: str, *, wave_m3_slc: bool = False) -> s
         if fn_end != -1:
             win_hi = min(win_hi, fn_end + 2)
         env_win = host_code[max(0, env_m.start() - 120):win_hi]
-        # Wave L5: opt-in (=1) protects mp_21 from 32-CTA __musa_barrier_slc() flush penalty while splits==1 stays always ON
-        opt_in_ok = re.search(r'(?:strcmp\s*\([^)]*"1"\s*\)\s*==\s*0|\[\s*0\s*\]\s*==\s*[\'"]1[\'"]|atoi\s*\([^)]*\)\s*!=\s*0)', env_win)
-        if not opt_in_ok:
-            defects.add("DEFECT_NO_ENV_FUSE_DEFAULT_ON")
+        # Default OFF: only the exact "1" arm may enable fusion (unset/"0"/anything else stays off);
+        # non-"1" enable arms (default-ON or atoi!=0) are rejected.
+        opt_in_ok = re.search(r'(?:strcmp\s*\([^)]*"1"\s*\)\s*==\s*0|\[\s*0\s*\]\s*==\s*[\'"]1[\'"])', env_win)
+        default_off_neg = re.search(r'(?:!\s*v\b|!\s*env\b|\|\|\s*!|\?\s*true\s*:)', env_win)
+        if not opt_in_ok or default_off_neg:
+            defects.add("DEFECT_NO_ENV_FUSE_GATE")
 
     # Check splits <= 16 guardrail in launch (either literal 16, < 17, or named constexpr <= 16)
     cap_const_ok = False
@@ -1718,9 +1743,9 @@ MUTATION_CASES: tuple[tuple[str, str, Callable[[str], str]], ...] = (
     ("M08_splits1_calls_atomic", "DEFECT_NO_SPLITS1_DIRECT_WHT",
      lambda s: s.replace("float* sm = reinterpret_cast<float*>(sk);",
                          "atomicAdd(done_cnt, 1u); float* sm = reinterpret_cast<float*>(sk);", 1)),
-    ("M09_env_fuse_default_on_unsafe", "DEFECT_NO_ENV_FUSE_DEFAULT_ON",
+    ("M09_env_fuse_default_on_unsafe", "DEFECT_NO_ENV_FUSE_GATE",
      lambda s: s.replace("return env && env[0] == '1';", "return !env || env[0] != '0';", 1)),
-    ("M10_env_fuse_missing", "DEFECT_NO_ENV_FUSE_DEFAULT_ON",
+    ("M10_env_fuse_missing", "DEFECT_NO_ENV_FUSE_GATE",
      lambda s: s.replace('"HERD_MUSA_QSA_FUSE_MERGE"', '"HERD_WRONG_ENV"', 1)),
     ("M11_missing_splits_cap16", "DEFECT_NO_SPLITS_CAP_16",
      lambda s: s.replace("skinny_splits <= 16", "skinny_splits <= 64")),

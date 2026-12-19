@@ -19,7 +19,7 @@ Ordered Requirement List (N = 6):
       2048 clamped to [64, 4096]; direct_qg4 strictly requires
       (ov_musa_qsa_direct_qgroups() == 4) && (bound <= ov_musa_qsa_direct_max_keys()).
   R2  Explicit HERD_MUSA_QSA_SPLIT_STEP 100% backward compatibility & 0-sentinel safety:
-      ov_musa_qsa_split_step() returns 0 on unset/empty/invalid/<=0, clamps positives to [64, 4096].
+      ov_musa_qsa_split_step() returns 0 on unset/empty/invalid/<=0, clamps positives to [16, 4096].
       When env_step > 0, returns max(1, min(max_splits, (bound - 1) / env_step + 1));
       env_step == 0 never divides by zero.
   R3  Wave M10-N1 branchless-equivalence adaptive split calculation & caller safety:
@@ -121,7 +121,7 @@ def parse_split_step_oracle(env_val: Optional[str]) -> int:
     parsed = _c_strtol_exact(env_val)
     if parsed is None or parsed <= 0:
         return 0
-    return max(64, min(4096, parsed))
+    return max(16, min(4096, parsed))
 
 
 def _c_strtol_exact(s: str) -> Optional[int]:
@@ -925,6 +925,9 @@ def eval_cpp_scalar_block(
         "__cpp_clamp": _cpp_clamp,
         "__cpp_strcmp": _cpp_strcmp,
         "kMusaQsaFuseMaxSplits": _CInt(K_MUSA_FUSE_MAX_SPLITS),
+        # Wave-cap switch is opt-in default OFF in production; the extracted
+        # calc_splits body calls it, so the evaluator needs an explicit stub.
+        "ov_musa_qsa_split_wavecap_enabled": (lambda: False),
     }
     for k, v in init_env.items():
         env[k] = _CInt(v) if isinstance(v, int) else v
@@ -1234,7 +1237,7 @@ def audit_attention_overhaul_source(src: str) -> List[Violation]:
             sbody = _extract_lambda_or_body(fn_step.body)
             for env_v, expected in [
                 (None, 0), ("", 0), ("0", 0), ("-1", 0), ("-128", 0), ("abc", 0), ("64x", 0),
-                ("1", 64), ("32", 64), ("63", 64), ("64", 64), ("128", 128), ("512", 512),
+                ("1", 16), ("8", 16), ("32", 32), ("63", 63), ("64", 64), ("128", 128), ("512", 512),
                 ("4096", 4096), ("4097", 4096), ("8192", 4096),
             ]:
                 try:
@@ -1563,7 +1566,7 @@ static inline int ov_musa_qsa_split_step() {
         char* end = nullptr;
         const long parsed = std::strtol(v, &end, 10);
         if (end == v || *end != '\0' || parsed <= 0) return 0;
-        if (parsed < 64) return 64;
+        if (parsed < 16) return 16;
         if (parsed > 4096) return 4096;
         return int(parsed);
     }();
@@ -1657,7 +1660,7 @@ static inline int ov_musa_qsa_split_step() {
         char* tail = nullptr;
         long val = std::strtol(raw, &tail, 10);
         if (tail == raw || *tail != '\0' || val <= 0) return 0;
-        return int(std::clamp<long>(val, 64L, 4096L));
+        return int(std::clamp<long>(val, 16L, 4096L));
     }();
     return cached;
 }
@@ -1841,10 +1844,10 @@ MUTANT_SPECS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     (
         "M08",
         "R2.1",
-        "split_step drops lower clamp 64",
+        "split_step drops lower clamp 16",
         lambda s: _replace_once(
             s,
-            "if (parsed < 64) return 64;\n        if (parsed > 4096) return 4096;\n        return int(parsed);\n    }();\n    return step;",
+            "if (parsed < 16) return 16;\n        if (parsed > 4096) return 4096;\n        return int(parsed);\n    }();\n    return step;",
             "if (parsed > 4096) return 4096;\n        return int(parsed);\n    }();\n    return step;",
         ),
     ),
@@ -1854,8 +1857,8 @@ MUTANT_SPECS: List[Tuple[str, str, str, Callable[[str], str]]] = [
         "split_step drops upper clamp 4096",
         lambda s: _replace_once(
             s,
-            "if (parsed < 64) return 64;\n        if (parsed > 4096) return 4096;\n        return int(parsed);\n    }();\n    return step;",
-            "if (parsed < 64) return 64;\n        return int(parsed);\n    }();\n    return step;",
+            "if (parsed < 16) return 16;\n        if (parsed > 4096) return 4096;\n        return int(parsed);\n    }();\n    return step;",
+            "if (parsed < 16) return 16;\n        return int(parsed);\n    }();\n    return step;",
         ),
     ),
     (
@@ -2150,7 +2153,7 @@ CCT_TABLE: Tuple[CctRow, ...] = (
     CctRow("step_512_b2_288_compat", ("R2", "R5"), 288, 2, 2, 64 * K_RECORD, None, None, "512", False, "window_direct1", 1, 4, 1, False),
     CctRow("step_512_b2_1280_compat", ("R2", "R5"), 1280, 2, 2, 64 * K_RECORD, None, None, "512", False, "window_split", 3, 12, 1, True),
     CctRow("step_64_b8_no_target_trunc", ("R2", "R5"), 1024, 8, 2, 128 * K_RECORD, None, None, "64", False, "window_split", 16, 256, 1, True),
-    CctRow("step_32_clamps_to_64", ("R2", "R5"), 288, 1, 2, 64 * K_RECORD, None, None, "32", False, "single_split", 5, 10, 1, True),
+    CctRow("step_32_kept_as_32", ("R2", "R5"), 288, 1, 2, 64 * K_RECORD, None, None, "32", False, "single_split", 9, 18, 1, True),
     CctRow("step_8192_clamps_to_4096", ("R2", "R5"), 4096, 2, 2, 64 * K_RECORD, None, None, "8192", False, "window_direct1", 1, 4, 1, False),
     CctRow("step_zero_adaptive", ("R2", "R3", "R5"), 768, 2, 2, 64 * K_RECORD, None, None, "0", False, "window_split", 12, 48, 1, True),
     CctRow("step_neg_adaptive", ("R2", "R3", "R5"), 1280, 2, 2, 64 * K_RECORD, None, None, "-1", False, "window_split", 20, 80, 1, True),
@@ -2350,12 +2353,12 @@ class TestWaveM10M1BehavioralOracleAndCCT(unittest.TestCase):
         self.assertEqual(w9.path, "window_qg4")
         self.assertEqual(simulate_dispatch_oracle(bound=2049, tokens=2, env_qg="4").path, "window_split")
 
-        # W10: Unclamped env_step="32" over-splits bound=288 to 9 (clamped 64 gives 5); explicit step ignores target
+        # W10: Unclamped env_step="8" over-splits bound=288 to 36 (clamped 16 gives 18); explicit step ignores target
         w10 = simulate_dispatch_oracle(
-            bound=288, tokens=1, env_step="32", step_fn=lambda v: int(v) if v else 0
+            bound=288, tokens=1, env_step="8", step_fn=lambda v: int(v) if v else 0
         )
-        self.assertEqual(w10.splits, 9)
-        self.assertEqual(simulate_dispatch_oracle(bound=288, tokens=1, env_step="32").splits, 5)
+        self.assertEqual(w10.splits, 36)
+        self.assertEqual(simulate_dispatch_oracle(bound=288, tokens=1, env_step="8").splits, 18)
         self.assertEqual(
             simulate_dispatch_oracle(bound=1024, tokens=8, score_stride=128 * K_RECORD, env_step="64").splits, 16
         )
@@ -2401,6 +2404,31 @@ class TestWaveM10M1MetaQA(unittest.TestCase):
                 )
                 killed += 1
         self.assertEqual(killed, len(MUTANT_SPECS))
+
+
+class TestWavecapEvaluatorStub(unittest.TestCase):
+    """Wave-cap stub must be opt-in: OFF preserves the oracle, ON caps 20 -> 16."""
+
+    def test_wavecap_off_matches_oracle_and_on_caps(self) -> None:
+        with open(LIVE_HIP_PATH, "r", encoding="utf-8") as f:
+            clean = strip_cpp_comments_preserve_lines(f.read())
+        fn_calc = extract_function(clean, "ov_musa_qsa_calc_splits")
+        self.assertIsNotNone(fn_calc)
+        assert fn_calc is not None
+        self.assertEqual(len(fn_calc.param_names), 5)
+        p_bound, p_tok, p_kv, p_step, p_max = fn_calc.param_names
+        env_off = {
+            p_bound: 1280,
+            p_tok: 1,
+            p_kv: 2,
+            p_step: 0,
+            p_max: 256,
+            "ov_musa_qsa_split_wavecap_enabled": (lambda: False),
+        }
+        env_on = dict(env_off)
+        env_on["ov_musa_qsa_split_wavecap_enabled"] = (lambda: True)
+        self.assertEqual(eval_cpp_scalar_block(fn_calc.body, env_off), 20)
+        self.assertEqual(eval_cpp_scalar_block(fn_calc.body, env_on), 16)
 
 
 class TestWaveM10M1LiveRepoAudit(unittest.TestCase):

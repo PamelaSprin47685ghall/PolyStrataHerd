@@ -396,14 +396,13 @@ __device__ __forceinline__ void encode_row_half(const float* input, const RowCac
                 caches.scales[row] + group_slot, threadIdx.x);
 }
 
-template<class Caches>
-__global__ void encode_rows_kernel(const float* input, Caches source, int width,
+__global__ void encode_rows_kernel(const float* input, const RowCaches* source, int width,
                                    int rows, const long long* at) {
     const int groups = width / kSawGroupDim;
     const int64_t item = blockIdx.x;
     const int64_t row = item / groups;
     if (row >= rows) return;
-    encode_row_half(input, row_caches(source), width, groups, row, static_cast<int>(item % groups), at);
+    encode_row_half(input, *source, width, groups, row, static_cast<int>(item % groups), at);
 }
 
 __device__ __forceinline__ float forward_h128(float raw, int lane) {
@@ -617,9 +616,15 @@ void store_rows_impl(const float* input, const RowCaches& caches, int width,
         }
     }
     if (!rows) return;
-    const int blocks = rows * (width / kSawGroupDim);
-    hipLaunchKernelGGL(encode_rows_kernel, dim3(blocks), dim3(kSawGroupDim), 0,
-                       reinterpret_cast<hipStream_t>(stream), input, caches, width, rows, at);
+    // Host RowCaches is a stack object; pass per-row scalar pointers (never its
+    // address) so the by-value 32-slot array never spills to per-thread LMEM.
+    for (int r = 0; r < rows; ++r) {
+        hipLaunchKernelGGL((encode_kernel<false>), dim3(width / kSawGroupDim), dim3(kSawGroupDim), 0,
+                           reinterpret_cast<hipStream_t>(stream),
+                           input + static_cast<int64_t>(r) * width,
+                           static_cast<uint8_t*>(caches.codes[r]), caches.scales[r],
+                           width, at[2 * r], 1, at + 2 * r);
+    }
     check_launch();
 }
 

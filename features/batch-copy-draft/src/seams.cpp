@@ -520,6 +520,23 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
 }
 
 #if defined(__MUSA_BUILD__)
+// Wave DF2-DUAL C2: fail-closed opt-in HERD_MUSA_DF2_DUAL (default OFF; invalid values
+// abort). Parsing is duplicated in grouped-moe seams.cpp (TU boundary, no shared
+// header in scope); the run-time loop is musa_sym_pp_bgen_df2_tiktok there.
+bool musa_df2_dual_enabled() noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_DF2_DUAL");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "[herd-batch-copy] FATAL: invalid HERD_MUSA_DF2_DUAL='%s' "
+                     "(expected unset, '', '0', or '1'); refusing to guess\n",
+                     v);
+        std::abort();
+    }();
+    return on;
+}
+
 bool musa_dual_batch_mtp_enabled(const Engine* e0) noexcept {
     static const bool on = [] {
         const char* v = std::getenv("HERD_MUSA_BATCH_MTP");
@@ -527,8 +544,18 @@ bool musa_dual_batch_mtp_enabled(const Engine* e0) noexcept {
     }();
     if (!on || !e0 || !e0->opt_.batch_mtp || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
     const Engine* e1 = e0->next_.get();
-    if (!e1 || e1->next_ || e1->device_ != 1 || !e1->draft_ || !e1->hn_) return false;
-    if (e0->draft_ || e0->block_guess_ || e1->block_guess_ || !e0->batch_heads() || !e1->batch_heads()) return false;
+    if (!e1 || e1->next_ || e1->device_ != 1 || !e1->hn_) return false;
+    // Wave DF2-DUAL: with HERD_MUSA_DF2_DUAL=1 a DF2 block_guess_ e1 (draft_==false)
+    // passes this gate; default OFF keeps the legacy shape bit-identical.
+    const bool df2_dual = musa_df2_dual_enabled();
+    if (df2_dual && e1->block_guess_ && !e0->block_guess_) {
+        // DF2 dual beat loop is dispatched separately by grouped-moe; MTP
+        // guesses must stay off for the DF2 shape so a declined DF2 gate falls
+        // back to the generic no-draft path instead of the MTP TikTok path.
+        return false;
+    }
+    if (!e1->draft_ || e0->draft_ || e0->block_guess_ || e1->block_guess_ ||
+        !e0->batch_heads() || !e1->batch_heads()) return false;
     if (e0->opt_.window < 2 || e1->opt_.window < 2) return false;
     if (e0->rec_n_ > 0 && !e0->step_snap_ && (!e0->snap_ || e0->snap_places_ <= 0)) return false;
     if (e1->rec_n_ > 0 && !e1->step_snap_ && (!e1->snap_ || e1->snap_places_ <= 0)) return false;

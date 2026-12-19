@@ -663,11 +663,21 @@ def audit_lmhead_zerosync_source(u4_src: str) -> List[Violation]:
     zfn = "imma_u4_moe_decode_down_zerosync_combine_kernel"
     if zfn in dev_bodies:
         zb = dev_bodies[zfn]
-        zb_nomath = re.sub(r"herd::musa_math::\w+", "", zb)
-        if re.search(r"\b(?:__expf|expf)\s*\(", zb_nomath):
+        # Wave X44 修2a: zerosync_combine 改精确尾声 1/(1+expf(-x))，与 n=1
+        # serp 精确尾声逐位对齐以消除 rows==1 vs rows>=2 路径差。仅这两条
+        # 精确式豁免 R2 SFU 强制；残余任意裸 expf/__expf 仍判红，其余核
+        # (SFU_LMHEAD_FNS) 不受影响。
+        _exact_gate = r"1\.0?f\s*/\s*\(\s*1\.0?f\s*\+\s*expf\s*\(\s*-\s*sg\s*\[\s*tid\s*\]\s*\)\s*\)"
+        _exact_inj = r"1\.0?f\s*/\s*\(\s*1\.0?f\s*\+\s*expf\s*\(\s*-\s*\(\s*prev_inj\s*\[\s*tid\s*\]\s*\*\s*0\.25f\s*\)\s*\)\s*\)"
+        zb_resid = re.sub(r"herd::musa_math::\w+", "", zb)
+        zb_resid = re.sub(_exact_gate, " ", zb_resid)
+        zb_resid = re.sub(_exact_inj, " ", zb_resid)
+        if re.search(r"\b(?:__expf|expf)\s*\(", zb_resid):
             errs.append(Violation("R2_SLOW_MATH_IN_MUSA_ARCH", f"`{zfn}` retains raw expf/__expf under __MUSA_ARCH__"))
-        if not re.search(r"herd::musa_math::(?:sigmoidf_fast|expf_fast)\s*\(", zb):
-            errs.append(Violation("R2_SFU_MISSING_ZEROSYNC", f"`{zfn}` must use herd::musa_math::sigmoidf_fast/expf_fast"))
+        _has_exact = bool(re.search(_exact_gate, zb) and re.search(_exact_inj, zb))
+        _has_sfu = bool(re.search(r"herd::musa_math::(?:sigmoidf_fast|expf_fast)\s*\(", zb))
+        if not (_has_exact or _has_sfu):
+            errs.append(Violation("R2_SFU_MISSING_ZEROSYNC", f"`{zfn}` must use exact 1/(1+expf(-x)) tail or herd::musa_math::sigmoidf_fast/expf_fast"))
     if zfn in host_bodies and re.search(r"herd::musa_math::|__musa_", host_bodies[zfn]):
         errs.append(Violation("R2_HOST_SFU_LEAK", f"`{zfn}` leaks herd::musa_math/__musa_* when __MUSA_ARCH__ is undefined"))
 
@@ -1927,8 +1937,8 @@ __global__ void imma_u4_moe_decode_down_zerosync_combine_kernel(const float* sg,
     __shared__ float saved[8][16];
     __shared__ uint32_t s_dot[256];
 #if defined(__MUSA_ARCH__)
-    if (tid < Rows) shared_gate[tid] = herd::musa_math::sigmoidf_fast(sg[tid]);
-    if (tid < Rows * 4) inject[tid] = 2.f * herd::musa_math::sigmoidf_fast(prev_inj[tid] * 0.25f);
+    if (tid < Rows) shared_gate[tid] = 1.0f / (1.0f + expf(-sg[tid]));
+    if (tid < Rows * 4) inject[tid] = 2.0f * (1.0f / (1.0f + expf(-(prev_inj[tid] * 0.25f))));
 #else
     if (tid < Rows) shared_gate[tid] = 1.f / (1.f + expf(-sg[tid]));
     if (tid < Rows * 4) inject[tid] = 2.f * (1.f / (1.f + expf(-prev_inj[tid] * 0.25f)));
@@ -2134,8 +2144,8 @@ __global__ void imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel() {
 
 CLEAN_STYLE_B = (
     CLEAN_STYLE_A
-    .replace("herd::musa_math::sigmoidf_fast(sg[tid])", "1.f / (1.f + herd::musa_math::expf_fast(-sg[tid]))")
-    .replace("herd::musa_math::sigmoidf_fast(prev_inj[tid] * 0.25f)", "1.f / (1.f + herd::musa_math::expf_fast(-prev_inj[tid] * 0.25f))")
+    .replace("shared_gate[tid] = 1.0f / (1.0f + expf(-sg[tid]));", "shared_gate[tid] = 1.f / (1.f + herd::musa_math::expf_fast(-sg[tid]));")
+    .replace("inject[tid] = 2.0f * (1.0f / (1.0f + expf(-(prev_inj[tid] * 0.25f))));", "inject[tid] = 2.f * (1.f / (1.f + herd::musa_math::expf_fast(-prev_inj[tid] * 0.25f)));")
     .replace("__shared__ float sm[128];\n    __shared__ int32_t si[128];\n    __shared__ float ss[128];",
              "__shared__ float sm[64];\n    __shared__ int32_t si[64];\n    __shared__ float ss[64];")
 )
@@ -2173,8 +2183,10 @@ CCT_SCALPEL_TABLE: Tuple[CctMutantRow, ...] = (
                  lambda s: _rep_in(s, "imma_u4_moe_decode_down_zerosync_combine_kernel", "(void)weights;", "atomicAdd(&used, 1u); (void)weights;"), "R1_FORBIDDEN_ATOMIC"),
     CctMutantRow("M09_signed_dp4a_warp_dot",  ("R1", "R5"),           "Signed __dp4a(int,...) in u4_down_warp_dot",
                  lambda s: _rep_in(s, "u4_down_warp_dot", "__dp4a(w.x, x[0].x, 0u)", "__dp4a(static_cast<int>(w.x), x[0].x, 0)"), "R1_SIGNED_DP4A"),
-    CctMutantRow("M10_slow_expf_zerosync",    ("R1", "R2", "R5"),     "Raw expf under MUSA_DEV in zerosync_combine",
-                 lambda s: _rep_in(s, "imma_u4_moe_decode_down_zerosync_combine_kernel", "herd::musa_math::sigmoidf_fast(sg[tid])", "1.f / (1.f + expf(-sg[tid]))"), "R2_SLOW_MATH_IN_MUSA_ARCH"),
+    CctMutantRow("M10_slow_expf_zerosync",    ("R1", "R2", "R5"),     "Bare expf (non-exact tail) under MUSA_DEV in zerosync_combine",
+                 lambda s: _rep_in(s, "imma_u4_moe_decode_down_zerosync_combine_kernel", "1.0f / (1.0f + expf(-sg[tid]))", "expf(-sg[tid])"), "R2_SLOW_MATH_IN_MUSA_ARCH"),
+    CctMutantRow("M25_sfu_missing_zerosync",  ("R1", "R2", "R5"),     "zerosync drops both exact tail and SFU sigmoid",
+                 lambda s: _rep_in(_rep_in(s, "imma_u4_moe_decode_down_zerosync_combine_kernel", "shared_gate[tid] = 1.0f / (1.0f + expf(-sg[tid]));", "shared_gate[tid] = sg[tid];"), "imma_u4_moe_decode_down_zerosync_combine_kernel", "inject[tid] = 2.0f * (1.0f / (1.0f + expf(-(prev_inj[tid] * 0.25f))));", "inject[tid] = prev_inj[tid];"), "R2_SFU_MISSING_ZEROSYNC"),
     CctMutantRow("M11_slow_expf_merge",       ("R1", "R2", "R5"),     "Raw __expf under MUSA_DEV in u3_merge_online_argmax",
                  lambda s: _rep_in(s, "u3_merge_online_argmax", "return herd::musa_math::expf_fast(x);", "return __expf(x);"), "R2_SLOW_MATH_IN_MUSA_ARCH"),
     CctMutantRow("M12_host_sfu_leak",         ("R1", "R2", "R5"),     "MUSA_HOST view leaks herd::musa_math via __MUSA_BUILD__ guard",

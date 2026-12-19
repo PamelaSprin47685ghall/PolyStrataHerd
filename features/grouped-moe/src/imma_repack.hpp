@@ -263,7 +263,7 @@ bool imma_gr_r16_single_launch_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w
                                                           void* work_scratch, size_t work_bytes, void* stream);
 
 // Wave X39-1b: 128T 4-Cluster Native IMMA GR for rows in [2..8] (U8 Contig64 weights, 0-shfl, 0-atomic).
-// Supports optional fused finish_lo_quant + up (HERD_MUSA_GR_R8_IMMA_FUSE_FINISH=0|1|2|3, default 2 -> rows<=4)
+// Supports optional fused finish_lo_quant + up (HERD_MUSA_GR_R8_IMMA_FUSE_FINISH=0|1|2|3, default 0 unset/empty; explicit 1/2/3 opt-in rows<=2/4/8; invalid fail-closed abort)
 // and opt-in 4-kt-per-pass IMMA down (HERD_MUSA_GR_R8_IMMA_DOWN=0|1, default 0), strict 0-ULP.
 bool imma_gr_r8_imma_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
                                                float* r_io, const float* block_out, const float* prev_inj,

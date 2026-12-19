@@ -63,6 +63,13 @@ SHFL_RE = X12.SHFL_RE
 BALLOT_RE = X12.BALLOT_RE
 ATOMIC_RE = X12.ATOMIC_RE
 FIBER_PRELUDE = X36B.FIBER_PRELUDE
+HOST_VIEW_HERD_MACROS = (
+    "#define HERD_KEEP_REG_1(a) ((void)0)\n"
+    "#define HERD_GLOBAL_PTR(T) T*\n"
+    "#define HERD_AS_GLOBAL(T, ptr) (reinterpret_cast<T*>(ptr))\n"
+    "#define HERD_MOE_R16_SEL_REF(s) const volatile auto& sel = (s)\n"
+    "static inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }\n"
+)
 compile_ubsan = X36B.compile_ubsan
 rewrite_for_oracle = X36B._rewrite_for_oracle
 
@@ -366,8 +373,9 @@ def audit_r1_static(u4_src: str) -> List[Tuple[str, str]]:
             errs.append(("R1_SUBR4_DN_SERIAL_TILE", f"{K_SUBR4_DN} must preserve SERIAL_TILE 2-tile loop"))
         if not re.search(r"for\s*\(\s*int\s+tile\s*=\s*0\s*;\s*tile\s*<\s*2\s*;\s*\+\+tile\s*\)", norm):
             errs.append(("R1_SUBR4_DN_TILE_LOOP", f"{K_SUBR4_DN} missing `for (int tile = 0; tile < 2; ++tile)`"))
-        if not re.search(r'"\+R"\s*\(\s*tile\s*\)', norm):
-            errs.append(("R1_SUBR4_DN_TILE_PIN", f"{K_SUBR4_DN} missing asm `\"+R\"(tile)` pin"))
+        if not (re.search(r'"\+R"\s*\(\s*tile\s*\)', norm)
+                or re.search(r"\bHERD_KEEP_REG_1\s*\(\s*tile\s*\)", norm)):
+            errs.append(("R1_SUBR4_DN_TILE_PIN", f"{K_SUBR4_DN} missing tile pin (literal \"+R\"(tile) or HERD_KEEP_REG_1(tile) macro)"))
         if "m_sub" not in norm and not ("min(" in norm and "kSubR" in norm):
             errs.append(("R1_SUBR4_DN_M_SUB", f"{K_SUBR4_DN} missing m_sub tail guard"))
         try:
@@ -979,6 +987,7 @@ def build_e2e_oracle_cpp(u4_src: str) -> Tuple[Optional[str], str]:
         "put": extract_function_def(dev, K_PACK_PUT, required=False),
         "get16": extract_function_def(dev, K_PACK_GET16, required=False),
         "get32": extract_function_def(dev, K_PACK32, required=False),
+        "dp4a": extract_function_def(dev, "dp_u4_exact", required=False),
     }
     missing_h = [k for k, v in needed_helpers.items() if not v]
     if missing_h:
@@ -998,6 +1007,8 @@ def build_e2e_oracle_cpp(u4_src: str) -> Tuple[Optional[str], str]:
         _strip_dev_kw(needed_helpers["put"]),
         _strip_dev_kw(needed_helpers["get16"]),
         _strip_dev_kw(needed_helpers["get32"]),
+        re.sub(r"const\s+uint32_t\s*\*\s*xp\b", "BPtr<uint32_t> xp",
+               _strip_dev_kw(needed_helpers["dp4a"])),
     ])
 
     gu_arg_map = {
@@ -1089,7 +1100,7 @@ def build_e2e_oracle_cpp(u4_src: str) -> Tuple[Optional[str], str]:
     except KeyError as exc:
         return None, f"R3B_SIGNATURE_MISMATCH:{exc}"
 
-    parts: List[str] = [FIBER_PRELUDE, helpers]
+    parts: List[str] = [FIBER_PRELUDE, HOST_VIEW_HERD_MACROS, helpers]
     aid = 0
     for key in ("leg_gu", "leg_dn", "new_gu", "new_dn", "h512"):
         rw, aid = rewrite_for_oracle(kernels_raw[key], aid)
@@ -1365,6 +1376,17 @@ MUTANTS: Tuple[MutantSpec, ...] = (
         "HERD_MUSA_U3_SPLIT_SH env string typo",
         lambda s: _mut_split_sh(s, False),
         "split",
+    ),
+    MutantSpec(
+        "M24_DN_DROP_TILE_PIN",
+        "Remove tile pin (HERD_KEEP_REG_1(tile) or literal \"+R\"(tile)) from subr4 DOWN",
+        lambda s: _replace_in_fn(
+            s, K_SUBR4_DN,
+            lambda f: re.sub(r"HERD_KEEP_REG_1\s*\(\s*tile\s*\)\s*;", "", f, count=1)
+            if re.search(r"HERD_KEEP_REG_1\s*\(\s*tile\s*\)", f)
+            else re.sub(r'asm\s+volatile\s*\(\s*""\s*:\s*"\+R"\s*\(\s*tile\s*\)[^;]*;', "", f, count=1),
+            "M24"),
+        "r1",
     ),
 )
 

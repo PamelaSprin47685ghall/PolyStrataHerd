@@ -8,9 +8,18 @@
 > - **CLOSED-DELIVERED 表** = 已集成默认开启并有回归门禁的条目；改动时严禁回退。
 > - **CLOSED-FALSIFIED 表（零 `sorry` 铁律）** = **仅允许收录具备显式、无 `sorry`、可追溯至第一性原理（代数恒等式、物理带宽/通信下界、鸽巢/Little's Law、调度偏斜死锁构造或硬件 ISA 指令级包含关系）严格数学证明的窄命题**；且关闭范围严格限定于证明前置假设，**绝不允许用“随便试了一个版本不行”封杀绕开该假设的变通法与变种**。
 
-**最新移交快照（2026-12-14 晚，Wave X1 源码落盘 + 三条 `mp_21` 硬件定律 + 单卡 `DP=2` 翻案）**：见文末 **[§7.12 本轮 Wave X1 落盘、`mp_21` 三条硬件定律与单卡 `DP=2` 翻案](#712-本轮2026-12-14-晚wave-x1-落盘mp_21-三条硬件定律与单卡-dp2-翻案)**。此前基线见 **§7.11**（Wave CDM-11 → CDM-15）与 **§7.10**（`HERD_MUSA_SYM_TP2=1` 全精度闭环）。
-> **本条快照一句话**：远端生产二进制仍是 **`a2af15d8`（16:50 编，不含 Wave X1）**，默认口径 `b2_288 ≈ 118–125` / `b2_1280 ≈ 115–123` / `g1 ≈ 65–70 tok/s` 未变；Wave X1（`mp_21` 原生 SFU + 0-Ballot TopK + `FIXED_ROWS=1..4` + `prequant_gdn_conv_rN<3,4>`）**已在本地全绿并同步到远端 4 个 `.o`，但 `strata-poly` 尚未重链**，必须补一次 `cmake --build` 再跑真机 A/B（§7.12.5、§7.12.6）。`third_party/upstream` 仍 0 脏行。
-> **待办（按杠杆从大到小）**：① `a2af15d8` 的 **`b2_2200` 2.02× 回归**已二分锁定在 `q4_qsa_topk` 的 `__ballot_sync`，本地已重写为 0-Ballot SMEM 直方图，待真机确认（§7.12.6）；② **Wave X2**：清剿全仓 **1,193 处 `__shfl_*`**（`mp_21` 上是 `MUTEX_LOCK_CLUSTER`+512 B 隐式 LMEM，实测换 SMEM 树规约 **4.35×**）与残余 5 处 `__ballot_sync`（§7.12.1、§7.12.7）；③ **Wave X3**：破 `wlen=2` 墙（`--draft-vocab 32768` 已实测 `dr 1668→1405 µs` 且输出逐 token 一致）。
+**收工交接（2026-12-17）**：先读 **[§7.27 Wave X44 续接点](#727-wave-x44-收工交接2026-12-17)**。最近完整 512 是 §7.23 的 `f6d37168…`，不是最近构建的 `2fb44a25…`。双流逐槽性能、逐 token 一致性和 ELF 全表审计均未通过；DF2 双槽保持默认关闭。
+
+**最近一次真机记录（2026-12-17，§7.26 账本）**：见文末 **[§7.26 Wave X44 kDirectSplit1 去 priv=64 构建、ELF 复验与短门 smoke 账本（2026-12-17）](#726-wave-x44-kdirectsplit1-去-priv64-构建elf-复验与短门-smoke-账本2026-12-17)**（§7.19–§7.25 账本不变）。远端二进制现写 **`2fb44a2561bb306619a20c118a1f8323`**（仅同步 `attention_overhaul.hip` `6bc85ac6c74879f79d2fbb232bbe6696` + 恰一次 ninja，`BUILD_RC=0`/28s）；五对象 ELF 复验 PASS1 `RC=0` 共 1166 核、PASS2 `RC=1` 红项仍在（`AUDIT_FAIL` 212→206），6 枚 `kDirectSplit1`（`QsaFuseModeE1`）核全部实现 `priv 64→0` 且 VGPR 各降 31（`100..110→69..79`），`attention_overhaul.hip.o` 剩余 2 枚 `PRIV!=0` 核实证为 `gemm_saw4_keys_imma_musa_kernel`（64）与 `ov_score_fast`（256）；另有 6 个 `256t_dual` 实例均 `priv=0`；warmup16 GEN8 短门 smoke 通过（`rc=0`，前缀逐字一致）。完整 512 一致性 FAIL、双流逐槽性能 FAIL 与 ELF PASS2 红项判定仍按 §7.23 不变，本轮未在新二进制重跑完整 512，不得改判通过。DF2 双槽拍环仅本地静态合同绿，真机双流未验，不得预写。顶部同步方式：本条为当前快照，上一条 `02bbbf1f16640747be648c36a23936c1` 自此为历史口径（§7.25 原文与 §7.20.1 lineage 不变）。
+**历史快照（2026-12-17，§7.25 账本）**：见文末 **[§7.25 Wave X44 六臂矩阵与 xn checksum 终判 H-a（2026-12-17）](#725-wave-x44-六臂矩阵与-xn-checksum-终判-h-a2026-12-17)**（§7.19–§7.24 账本不变）。远端二进制现写 **`02bbbf1f16640747be648c36a23936c1`**（仅同步 `seams.cpp` `0816c9511a2a7a31f99b3f14e20b4b39` + 恰一次 ninja，`BUILD_RC=0`/40s）；`e8b575ad` 六臂矩阵已排除 `WO_PERHEAD128=0` / `DRAFT_GRAPH=0` / `--no-graphs` 为唯一翻转源，`02bbbf1f` X1/X2 带 `xn_` checksum 复跑已终判 **H-a 成立**（window 行、MTP-eval 行与 ND-eval 行在进入 tail/单行 `lin` 之前 `xn_` 输入行均已分叉），算子级根因仍未定。完整 512 一致性 FAIL、双流逐槽性能 FAIL 与 ELF PASS2 红项判定仍按 §7.23 不变，本轮未在新二进制重跑完整 512 与 ELF 两遍审计，不得改判通过。DF2 双槽拍环仅本地静态合同绿，真机双流未验，不得预写。顶部同步方式：本条为当前快照，上一条 `e8b575ad920fa156005ca2e6e48e524a` 自此为历史口径（§7.24 原文与 §7.20.1 lineage 不变）。
+**历史快照（2026-12-17，§7.24 账本）**：见文末 **[§7.24 Wave X44 POS295 分支标记鉴别与 row1 物理行终判（2026-12-17）](#724-wave-x44-pos295-分支标记鉴别与-row1-物理行终判2026-12-17)**（§7.19–§7.23 账本不变）。远端二进制现写 **`e8b575ad920fa156005ca2e6e48e524a`**（仅同步 `seams.cpp` `fb96a9c617cb504806847a1e7b0a5f4b` + 恰一次 ninja，`BUILD_RC=0`/40s）；POS295 带标记三臂已终判 row1 为 window 尾行、紧随 eval 行重预测同一 idx7 后被 diag 提交采用，根因仅收窄至 split lm_head fused 路径下 window/eval 的 `xn_` 行不一致，算子级根因未定。完整 512 一致性 FAIL、双流逐槽性能 FAIL 与 ELF PASS2 红项判定仍按 §7.23 不变，本轮未在新二进制重跑完整 512，不得改判通过。DF2 双槽拍环仅本地静态合同绿，真机双流未验，不得预写。顶部同步方式：本条为当前快照，上一条 `f6d3716871423fd9a9131b763a3a1ad2` 自此为历史口径（§7.23 原文与 §7.20.1 lineage 不变）。
+**历史快照（2026-12-17，§7.23 账本）**：见文末 **[§7.23 Wave X44 远端构建、ELF 与 512 完整口径账本（2026-12-17）](#723-wave-x44-远端构建elf-与-512-完整口径账本2026-12-17)**（§7.19–§7.22 账本不变）。远端二进制现写 **`f6d3716871423fd9a9131b763a3a1ad2`**（单 ninja `BUILD_RC=0`/155s）；ELF PASS1 RC=0 共 1166 核、PASS2 RC=1 红项仍在；完整 512 计数完整（`COMPLETE_COUNTS=[512,512,512]`）但 `FULL_MATCH` 三段仍分叉（idx 7/29/4）且双流逐槽 <100 tok/s，一致性与性能门均失败，细节见 §7.23。DF2 双槽拍环仅本地静态合同绿，真机双流未验，不得预写。顶部同步方式：本条为当前快照，上一条 `1d1c4825634fc78dd0b3492264cda591` 自此为历史口径（§7.22 原文与 §7.20.1 lineage 不变）。
+**历史快照（2026-12-17，§7.22 账本；§7.21 部分账本不变）**：见文末 **[§7.22 POS30 鉴别、draftvocab512 失败与 ELF Step0 账本（2026-12-17）](#722-pos30-鉴别draftvocab512-失败与-elf-step0-账本2026-12-17)**（§7.20 首轮与 §7.21 第二轮账本不变）。远端二进制现写 **`1d1c4825634fc78dd0b3492264cda591`**；该二进制**含** sampler 修复 `seams.cpp` `5f68e62e0666f8bc2728e70020dbada2`、**不含** D1 `imma_u4_experts.hip` `c0bef1ddc710bdce0b861e4aa29be399`/DF2 拍环。POS30 鉴别、draftvocab512 失败、ELF Step0 与本地合同收割见 §7.22.1–§7.22.4；DF2 拍环结果待集成后补（§7.22.5），不得预写。顶部同步方式：本条为当前快照时上一条 `663e631122067c70ae2d8db386cf2145` 为历史口径（§7.20.1 lineage 与 §7.21 原文不变）；本历史条目中的 `1d1c4825…` 已被上条 `f6d37168…` 取代，不再代表当前远端二进制。
+**历史快照（2026-12-17，第二集成轮 + 本地落盘结算；§7.21 部分账本）**：见文末 **[§7.21 第二集成轮与本地落盘结算（部分账本）（2026-12-17）](#721-第二集成轮与本地落盘结算部分账本2026-12-17)**（§7.20 首轮账本不变）。远端二进制现写 **`663e631122067c70ae2d8db386cf2145`**（由 `e405c8bdbe106224dd200944942c7761` 经第二集成轮单文件组同步 + 恰一次 ninja，`BUILD_RC=0`）；该二进制**不含**本地采样修复 `seams.cpp` `5f68e62e0666f8bc2728e70020dbada2` 与 D1 `imma_u4_experts.hip` `c0bef1ddc710bdce0b861e4aa29be399`（二者仅本地，未同步远端、未重链、未验真机）。top2 采样复测与 DF2 beatloop 仍未结算（§7.21.5），不得预写其结果。本历史条目中的 `663e6311…` 已被上条 `1d1c4825…` 取代，不再代表当前远端二进制。
+**历史快照（2026-12-17，eh Pad 修复 + 512 首跑 + ELF 审计）**：见文末 **[§7.19 eh Pad 修复、512 首跑与 ELF 审计账本（2026-12-17）](#719-eh-pad-修复512-首跑与-elf-审计账本2026-12-17)**。远端二进制已更新为 **`097d6435bb5b3b27bf80dc05fc761bf6`**（取代下方历史快照中「`a2af15d8` 尚未重链」口径，§7.12 正文保留不改）；512 首跑计数完整性完成但性能门与逐 token 一致性均失败，ELF 全表两层债务仍在（§7.19）。本历史条目中的 `097d6435…` 已被上条 `e405c8bd…` 取代，不再代表当前远端二进制。
+**历史快照（2026-12-14 晚，Wave X1 源码落盘 + 三条 `mp_21` 硬件定律 + 单卡 `DP=2` 翻案）**：见文末 **[§7.12 本轮 Wave X1 落盘、`mp_21` 三条硬件定律与单卡 `DP=2` 翻案](#712-本轮2026-12-14-晚wave-x1-落盘mp_21-三条硬件定律与单卡-dp2-翻案)**。此前基线见 **§7.11**（Wave CDM-11 → CDM-15）与 **§7.10**（`HERD_MUSA_SYM_TP2=1` 全精度闭环）。（本历史条目下一句「远端生产二进制仍是 `a2af15d8`…尚未重链」为 2026-12-14 时点口径，已被上条 `097d6435…` 取代，不再代表当前远端二进制。）
+> （历史快照原文，2026-12-14 时点）**本条快照一句话**：远端生产二进制仍是 **`a2af15d8`（16:50 编，不含 Wave X1）**，默认口径 `b2_288 ≈ 118–125` / `b2_1280 ≈ 115–123` / `g1 ≈ 65–70 tok/s` 未变；Wave X1（`mp_21` 原生 SFU + 0-Ballot TopK + `FIXED_ROWS=1..4` + `prequant_gdn_conv_rN<3,4>`）**已在本地全绿并同步到远端 4 个 `.o`，但 `strata-poly` 尚未重链**，必须补一次 `cmake --build` 再跑真机 A/B（§7.12.5、§7.12.6）。`third_party/upstream` 仍 0 脏行。
+> **待办（按杠杆从大到小）**：① `a2af15d8` 的 **`b2_2200` 2.02× 回归**已二分锁定在 `q4_qsa_topk` 的 `__ballot_sync`，本地已重写为 0-Ballot SMEM 直方图，待真机确认（§7.12.6）——**诊断范围以 §7.21.2 ELF 第二轮对账为当前口径**：该回归的 ballot 归因数字不变，本条只加范围限定，不改原数字；② **Wave X2**：清剿全仓 **1,193 处 `__shfl_*`**（`mp_21` 上是 `MUTEX_LOCK_CLUSTER`+512 B 隐式 LMEM，实测换 SMEM 树规约 **4.35×**）与残余 5 处 `__ballot_sync`（§7.12.1、§7.12.7）——**清剿范围限定**：§7.21.2 第二轮 ELF 已对账各对象 PRIV/SMEM/ATOM/cliff/UNKNOWN 与 VGPR>64/>48 新总数，Wave X2 靶点以该新账为准（Tier-1 EH 五核硬过不变），①②原数字不改；③ **Wave X3**：破 `wlen=2` 墙（`--draft-vocab 32768` 已实测 `dr 1668→1405 µs` 且输出逐 token 一致）。
 > **已作废的历史结论**：§7.11.8 第 2 条「`__low2float/__half2float` 是软件循环」**已证伪**，见 §7.11.8 更正框与 §7.12.3。
 
 当前构建与接手入口见 [HANDOFF.md](HANDOFF.md)。只使用根目录
@@ -1465,3 +1474,525 @@ HERD_MODULES=turboquant-kv
 2. 运行并收口 Wave R21 三套测试（`rocm_wave_r21a_fast_df2_gguf_test.py`、`rocm_wave_r21b_tp3_geometry_kernels_test.py`、`rocm_wave_r21c_sym_tp3_runtime_test.py`）。
 3. 推进 **Wave R22 总装**：在 `seams.cpp` 接入 `HERD_ROCM_SYM_TP3`（3 卡非均匀几何、词表三切片 `82816/82816/82688`、`eid % 3` 专家过滤、Rank 2 跳过 Shared、2-Bank Ping-Pong 与 DFlash-2 GGUF 双槽），并在 `.71` 3×RX 6800 上做实机编译与验收。
 4. 复核 Wave R20 8 流 `B8_R20_TP2_FP16` 相对 R19 的 `-16.3 tok/s` 回退来源（`wo R=16` 单发 / `MoE GU` 1-pass / 环境热态）。
+
+## 7.19 eh Pad 修复、512 首跑与 ELF 审计账本（2026-12-17）
+
+> 本节为 2026-12-17 结算账本：记录二进制谱系、eh Pad 根因与修复落点、短门/warmup 证据、512 首跑计数与失败判定、ELF 两层结论、本地门禁与未决项。**不得把本节读成 512 通过或 ELF 全表通过**：512 性能门与逐 token 一致性均失败，ELF 工具官方重跑已结算（PASS1 RC=0 对账 1162 一致；PASS2 RC=1 系真实红项非提取失败），全表两层债务仍在。`third_party/upstream` 保持 0 脏行。
+
+### 7.19.1 二进制谱系与 eh 根因/修复落点
+
+二进制谱系（按时间顺序）：
+
+- `a3ed7ee4cbb5f8a7baf8a7386e8524ce`
+- → `2ea9cb680ea5256a0bd69be638e2185f`（sym_cleanup 幂等）
+- → `d5c18a743b09d8e578cf101350319bc9`（draft-rows device guard，仍崩）
+- → `097d6435bb5b3b27bf80dc05fc761bf6`（eh_concat MUSA 注册补 `Pad::compiler`）
+
+远端当前二进制：`build/musa-mp21/upstream/strata-poly` md5 `097d6435bb5b3b27bf80dc05fc761bf6`；`seams.cpp` md5 `19138b8e951ba37224b9aad0d27be066`。eh 注册在 `seams.cpp:15358`（HIP）与 `seams.cpp:15362`（非 HIP）两处均为 `Pad::compiler`。修复落点要点：eh_concat 在 MUSA 侧的 seam 注册补齐 `Pad::compiler`；`hook_pad.hpp` 做归一；未知/不匹配的 hook pad 走 fail-closed（具名拒绝/`abort`，不静默 no-op）。本节只记落点，具体实现以源码为准。
+
+### 7.19.2 短门 / warmup 证据
+
+- `--batch-mtp` prompt8 短门 PASS：输出 `[332,1892,32961,56539,318,87,4830,2764]`，`rc=0`。
+- warmup16 PASS：输出 `[539,1510,35126,74794,2318,63,681,1542]`，`rc=0`。
+- 两门日志均无 `incompatible hook pad`。
+
+### 7.19.3 512 首跑：计数完整但性能门与一致性失败
+
+口径：`split=22`、`--lookup 0`、模型 `Q4_K_XL`、二进制 `097d6435bb5b3b27bf80dc05fc761bf6`，两臂（MTP / NoDraft）`rc=0`。
+
+**计数完整性（完成）**：`COMPLETE_COUNTS=[512,512,512]`，`CLIENT_INTERVALS` 的 `n=[511,511,511]`（单流与双流每槽均齐）。
+
+**速率（失败判定）**：
+
+|臂|单流|双流每槽|双流合计 tps2|
+|---|---|---|---|
+|MTP|`68.78 tok/s`|`60.30 / 71.26 tok/s`|`120.59132466734835`|
+|NoDraft|`53.39 tok/s`|`45.48 / 48.49 tok/s`|`90.86764490885368`|
+
+双流每流均 < 100 tok/s，**性能门失败**。不得写成 512 性能通过。
+
+**逐 token 一致性（失败）**：`FULL_MATCH=[(512,512,7),(512,512,29),(512,512,4)]`，三段均分叉。首差记录（`idx` 为首差位置）：
+
+- solo：`idx 7`，MTP `271` vs ND `8242`，上下文 `[550,30784,1622|271/8242,4841/271,264/12]`。
+- b2slot0：`idx 29`，MTP `16705` vs ND `43077`，上下文 `[56,6457,4337|16705/43077,63,321/34282]`。
+- b2slot1：`idx 4`，MTP `2081` vs ND `1510`，上下文 `[2081,25,264|2081/1510,421/2852,7748/63]`（窗口起点按 `max(0,d-3)` 截取）。
+
+**P2P 与 dmesg**：P2P 跑后双卡 `14196/16335`、`enablePeer 0`、无残留进程。但 dmesg 在 **Thu Dec 17 11:13:18-19 2026** 新增 WARNING `find_vma`/rwsem 簇（`strata-poly/92762`）与 mtgpu 调用栈——记为**运行窗口内新增 WARNING**；机器未挂、未硬复位。**不得写 dmesg 全洁净。**
+
+**512 证据文件（远端）**：
+
+|文件|sha256|
+|---|---|
+|`/tmp/herd512_r4/run.log`|`73c5ef587175cdf44bfa0d597bb9c341d30b3190cc3600e3e7a0db78bf9eeab3`|
+|`/tmp/herd512_r4/operandsmtp.json`|`a7da9d727bd3f9318fe99d4ad2a66f8ff88f879f15b1fa689971c48e1b2b6a6a`|
+|`/tmp/herd512_r4/operandsnd.json`|`87c539402d509db709e77823513af6dfc067d7470eafe35f7281d3f7c30fb03b`|
+
+脚本 md5：`full512.py` `35f0932d975a0324853921cbf78f8281`、`operandscheck.py` `c7a055f8176b2c2a4fe1b19a9289e13d`、`arms.py` `0ac162bc8288620cc69a12266a69dd7a`。
+
+判定汇总：512 首跑仅证明计数/完整口径跑通且进程干净退出；**性能门失败（双流每流 <100）且 `FULL_MATCH` 三段分叉，一致性失败**。本节不声称 512 通过。
+
+### 7.19.4 ELF 两层结论
+
+**官方工具（官方重跑已结算）**：单文件 rsync 同步 `tools/elf_note_audit.py` 后，远端工具 md5 由 pre `d90369abdc9950b071c0d86d3a74ee33` 变为 post `faa6e700c8b080748845254da9b48fc1`（与本地一致），远端二进制 md5 `097d6435bb5b3b27bf80dc05fc761bf6`（同 §7.19.1）；`find` 恰 5 对象（`decode.cu.o`、`gdn_leap.cu.o`、`attention_overhaul.hip.o`、`qsa_fp16_musa.hip.o`、`saw4.hip.o`，短名全异）。PASS1（无 `--audit`，写 `/tmp/elf_audit_ehpad_official.json`）：RC=0，顶层键 `attention_overhaul/decode/gdn_leap/qsa_fp16_musa/saw4`，分对象计数 `decode` 828、`saw4` 30、`attention_overhaul` 94、`qsa_fp16_musa` 23、`gdn_leap` 187，总计 1162，与只读复核基数逐项一致。PASS2（带 `--audit`）：RC=1 由 `AUDIT_FAIL` 227 行触发（PRIV22/SMEM141/ATOM64）；`AUDIT_VGPR_CLIFF` 42 行、`VGPR_UNKNOWN` 890 行（不判失败）为并列债务行，不计入 227；RC=1 系全表红项真实存在，不是提取失败，不得写成提取通过/全绿。历史口径保留：修复前两遍退出码均为 2，报错 `decoded payload contains no kernel records; structure: int(0)`，JSON 为 `{}`；根因 `MTGPU\x00` 后有 2 字节 `0x00` 对齐填充（`00 00 82 ad "mtgpu.kernels"...`），`find_payload` 未跳填充，解码器把 `0x00` 当 fixint 0。
+
+**只读复核（跳 2 字节，复用工具 decode/normalize/audit，未改工具源码）**：JSON `/tmp/elf_audit_ehpad.json` 共 1162 核，顶层键 `attention_overhaul/decode/gdn_leap/qsa_fp16_musa/saw4`。消费者 `cdm15d --elf-json` 退出码 0，输出 `[PASS] Wave CDM-15D ELF audit passed (all U3 target kernels <=64 VGPR, 0 priv, 0 atom, <=3072 B SMEM)`——该 PASS **仅覆盖 U3 target kernels 窄范围**，不外推全表。
+
+**Tier-1（目标族硬门）**：
+
+- EH 五核硬过且 `VGPR<=40`（VGPR/SMEM/priv/atom）：
+  - `eh_concat_compact_4096`：39/596/0/0
+  - `dptrs`：40/596/0/0
+  - `ptrs`：39/596/0/0
+  - `eh_concat_ptrs`：20/564/0/0
+  - `eh_concat_dptrs`：21/564/0/0
+- GDN conv 共 36 核，硬违规 0；`VGPR>64` 共 22 核。
+- GR prequant 正则族共 73 核，硬违规 0；`VGPR>64` 共 9 核。另注 `imma_gr_fused_prep_down_64cta_rN` 8 核 VGPR 75–82，其中 4 核 `SMEM=4724>3072` 为硬违规——该族不属于 GR prequant 正则族计数，单列。
+
+**Tier-2 全表债务（只读复核 JSON）**：合计 1162 核；`PRIV!=0` 共 22、`SMEM>3072` 共 141、`ATOM!=0` 共 64、VGPR 超已知线程块 cliff 共 42、`VGPR_UNKNOWN` 共 890、笼统 `VGPR>64` 共 377。分对象：
+
+|对象|核数|priv/smem/atom/cliff_over/unknown|vgprGT64|VGPR 范围或 max|
+|---|---|---|---|---|
+|decode|828|2/67/5/38/628|202|0–155|
+|saw4|30|1/0/0/0/30|7|max 125|
+|attention_overhaul|94|8/21/9/0/81|54|max 180|
+|qsa_fp16_musa|23|硬全过；unknown 22|0|max 60|
+|gdn_leap|187|11/53/50/4/129|114|max 254|
+
+历史对账一句：`head32_512` 多实例破 124 档（`189/248 SMEM8012`、137 atom1）、decode `dedup_subr2_r16` 相关 VGPR 71–124/SMEM 4256、FastDF2 legacy `topk16_part` SMEM 4148 仍在表。
+
+**结论**：Tier-1 目标族（EH/GDN conv/GR prequant 正则族）硬门通过（`fused_prep_down_64cta` 单列族除外）；**Tier-2 全表仍有大量 priv/smem/atom/cliff/unknown 债务，不得声称全表 `<=64` 或零原子。**
+
+### 7.19.5 本地门禁与 upstream 0
+
+外层复跑结果（本节落盘时点）：`tools/verify_modules.py` 21/21 PASS；`musa_wave_ehconcat_crash_falsify_test.py` 20 OK；`tools/test_elf_note_audit.py` 30 tests OK（预填充修复前曾记 19，为其子集计数）；`draft_rows_device_guard` 8 OK；`sym_cleanup` 11 OK（`skipped=1`）；`upstream_dirty=0`；HEAD `9c84c1f`。工作树 `changed_total=39`（含本轮多域改动；本节只列相关文件，不列全量）。
+
+### 7.19.6 未决项
+
+1. **512 一致性定性与最小确定性阶梯**：`FULL_MATCH` 三段分叉（solo `idx7`、b2slot0 `idx29`、b2slot1 `idx4`）原文不变。最小确定性阶梯已结算（二进制 `097d6435bb5b3b27bf80dc05fc761bf6`，`--layer-split 22 --kv q8_0 --max-context 4096 --batch 8 --lookup 0`，warmup16 的 16-token prompt，GEN 64，每次独立进程含载模）：L1（MTP 两次）与 L2（ND 两次）各自同配置两次 64-token 逐 token identical，四次均 `ENGINE_RC=0`、`READY_OK`、DONE 64、P2P 前后 `{0:[14196,16335],1:[14196,16335]}`；L3 交叉 MTP vs ND 首差 `idx14`（MTP 321 vs ND 2842，前缀前14 token一致），结论为确定性路径差（deterministic path difference），不是任一臂非确定、也不是双非确定；本 `idx14` 是 warmup16-prompt 上的新交叉首差，不得混写成 512 首差已变化。近并列翻转 vs 路径算错 logits 仍未定性，须 top2 采样分开取证；不得由本阶梯推出根因已明或 512 一致性通过。双流每流 <100 的性能门亦未过，目标仍未完成。后续推进见 §7.20.2 top2 诊断集成首轮：成对 margin 未取得，MTP 采样行根因未定，采样器缺陷待修。
+2. **ELF 工具官方重跑已结算、全表债务仍在**：单文件 rsync 同步 `tools/elf_note_audit.py`（远端 post md5 `faa6e700c8b080748845254da9b48fc1`，与本地一致）后官方重跑已结算——PASS1（无 `--audit`，`/tmp/elf_audit_ehpad_official.json`）RC=0、总计 1162 与只读复核逐项一致；PASS2（带 `--audit`）RC=1 系 `AUDIT_FAIL` 227 行等真实红项，非提取失败；消费者窄范围 PASS 仍仅覆盖 U3 target kernels，不得外推全表。修复前退出码 2 / `int(0)` 仅作历史口径保留；Tier-2 全表债务（PRIV22/SMEM141/ATOM64 等）仍未清零。后续推进见 §7.20.4 本地落盘改动：ELF `raw_keys` 观测项待重同步至远端后与新二进制对账。
+3. **DF2 beat loop**：DFlash-2 相关 beat 回路问题未决，须按独立证据链处理，不得与本节 512 计数完整性混报。
+4. **目标仍未完成**：512 性能门、512 一致性、ELF 全表债务三项均未达标；本节为如实账本，不是交付通过声明。任何 opt-in 开关的默认开启建议，必须等待对应真机证据与门禁，不得由本节推出。
+
+## 7.20 top2 诊断集成首轮与本地落盘结算账本（2026-12-17）
+
+> 本节为 2026-12-17 结算账本：登记远端 top2 集成首轮已结算证据、其余本地落盘改动与测试侧状态。**结算边界**：本节所有数字以任务给定已结算证据为准，不得改数；未验证项不写成完成；旧基线 `097d6435bb5b3b27bf80dc05fc761bf6` 不变，512 判定与 ELF 两层口径仍以 §7.19.3 / §7.19.4 原文为准，本节只引用、不改写。新二进制 `e405c8bdbe106224dd200944942c7761` 仅含 top2 诊断版 `seams.cpp`（单文件同步 + 单 ninja 重链），不代表其余四源文件已同步或已重链。**下列结论一律不得写入本节或由本节推出**：B=2 每流达标、ELF 全表清零、`priv=0` 已达成、`atom` 已降、top2 根因已定、DF2 双流可用、`m10v` 已对齐、Wave 全绿。`m10v` 只能记「待核」。
+
+### 7.20.1 二进制谱系补记
+
+在 §7.19.1 谱系末尾补记一行（§7.19.1 原文保留，不改）：
+
+- → `e405c8bdbe106224dd200944942c7761`（仅 `seams.cpp` 单文件同步 + 单 ninja 重链，含 top2 诊断；旧基线 `097d6435bb5b3b27bf80dc05fc761bf6` 不变）
+- → `663e631122067c70ae2d8db386cf2145`（第二集成轮：单文件组同步 + 恰一次 ninja，`BUILD_RC=0`；同步前 `seams.cpp` 仍为 `95be1f2df4d94d95c515efc7cf5ef46b` 未动——第二轮 ELF 新总数对账见 §7.21.2）
+- → `1d1c4825634fc78dd0b3492264cda591`（含 sampler 修复 `seams.cpp` `5f68e62e0666f8bc2728e70020dbada2`；不含 D1 `imma_u4_experts.hip` `c0bef1ddc710bdce0b861e4aa29be399`/DF2 拍环；POS30 鉴别、draftvocab512 与 ELF Step0 见 §7.22）
+
+远端当前二进制：`build/musa-mp21/upstream/strata-poly` md5 现写 `e405c8bdbe106224dd200944942c7761`；top2 诊断版 `seams.cpp` md5 `95be1f2df4d94d95c515efc7cf5ef46b`。其余四源文件（GR R4 融合退役 `imma_repack.hip`、QSA 两段式 + `s_args` 停放 `attention_overhaul.hip`、GDN `leap_chain_readout` forceinline `gdn_leap.hip`、ELF `tools/elf_note_audit.py` raw_keys 观测）未同步、未重链。
+
+### 7.20.2 top2 集成首轮（远端已结算）
+
+**准入 / 本地落盘**：top2 诊断在本地落盘于 `seams.cpp`（md5 `95be1f2df4d94d95c515efc7cf5ef46b`），环境开关 `HERD_MUSA_B2_TOP2_DIAG` / `HERD_MUSA_B2_TOP2_DIAG_POS` 默认 OFF，五处 `whole_ok` 图门，专用 diag 缓冲。本地契约 `musa_wave_b2_top2_diag_test.py` 结果为 `Ran 15 OK`。
+
+**构建**：远端单文件同步后 md5 对齐；单 ninja 构建 `BUILD_RC=0`，新二进制 md5 `e405c8bdbe106224dd200944942c7761`。
+
+**OFF 对照**：OFF MTP GEN8 `rc=0`，前缀 `[539,1510,35126,74794,2318,63,681,1542]` 逐字一致（与 §7.19.2 warmup16 输出前缀一致）。
+
+**采样原文要点（POS 臂）**：POS30 双臂 GEN64 `rc=0`、P2P 洁净。结果纠偏：本轮 `idx14` 为 MTP `2842` / ND `321`，与 §7.19.6 旧阶梯标签（MTP `321` vs ND `2842`）相反。MTP POS29/30/38 采样行出现 ~3.4e38 巨值且 `top1≠picked`（不可信），POS31 `picked≠top1`；ND POS30 首测 `top1≠picked`、复测自洽，`margin=0.708681107`（`top1=321:16.3211727`，`top2=2842:15.6124916`）；ND POS31 `margin=0.0442419052`（下一位）。
+
+**判定等级（只能写到此）**：成对 margin 未取得，MTP 采样行根因未定，ND 侧首差位非近并列（`0.708681107` 非噪声量级）。不得由此写成 top2 根因已定。采样行修复属单独处理域（采样器缺陷待修），本节不触碰 `seams.cpp`。
+
+**未验证项**：POS295 未测；MTP 采样行巨值根因未定；其余四源文件同步、重链与真机验证均未做。
+
+**watchdog 与 upstream 口径（如实记方法差异）**：watchdog 两轮三项为真；upstream 以抽样 md5 代证 0 脏行——远端无 `.git`，该代证方法与本地 `git status` 口径不同，不得等同表述。
+
+**采样修复本地落盘（远端复测待结算）**：本地 `seams.cpp` md5 `5f68e62e0666f8bc2728e70020dbada2`（top2 采样修复：路线感知门约 `seams.cpp:6017`、lin 后同步约 `seams.cpp:6092-6093`；现场复核锚点函数 `sym_pp_b2_top2_diag_sample`）**仅本地落盘，未同步远端、未重链、未验真机**；远端二进制 `663e631122067c70ae2d8db386cf2145` **不含**该修复，POS30 复测须待其同步后按 §7.21.5 解除条件结算（本节不写复测结果）。
+
+### 7.20.3 基线不变与引用口径（§7.19 原文为准）
+
+- 远端旧基线二进制：`097d6435bb5b3b27bf80dc05fc761bf6`（§7.19.1 谱系不变）。
+- 512 首跑（§7.19.3 原文，不变）：MTP 双流 `60.30 / 71.26`，合计 `120.59132466734835`；NoDraft 双流 `45.48 / 48.49`，合计 `90.86764490885368`。性能门与一致性失败判定不变，本节不改写。
+- `FULL_MATCH=[(512,512,7),(512,512,29),(512,512,4)]`（§7.19.3 原文不变）。
+- ELF Tier-1 目标族与 Tier-2 债务口径以 §7.19.4 原文为准；本节不重述为通过，不写全表清零。
+
+### 7.20.4 其余本地落盘改动（远端未验证项逐条注明）
+
+- **GR R4 融合退役**：文件 `imma_repack.hip`，缺省 `mode=1`。本地对齐状态：`x10c1` / `x15b` / `x10a` 已对齐；`m10v` 尚未核，只能记待核，不得写已对齐。远端未同步、未重链、未验证。
+- **QSA 两段式 + `s_args` 停放**：文件 `attention_overhaul.hip`，默认 OFF 不变，SMEM `static_assert<=3072`。本地 MUSA 未编译。远端未同步、未验证。
+- **GDN `leap_chain_readout` forceinline 一行**：文件 `gdn_leap.hip`。待远端 ELF 验证（本次本地落盘未附远端 ELF 证据）。
+- **ELF raw_keys 观测**：文件 `tools/elf_note_audit.py`，本地 `30 tests OK`。远端 post md5 仍为旧值 `faa6e700c8b080748845254da9b48fc1`（见 §7.19.4），须注明待重同步至远端后与新二进制对账；本次未重同步、未对账。
+
+**§7.21 增补指针（本小节原文保留）**：ELF 第二轮对账表、FUSE_MERGE 短门不一致记录与本地六合同结算见 §7.21.2–§7.21.4；本小节「远端未同步、未重链、未验证」为首轮时点口径，第二集成轮的同步与构建结果只在 §7.21 登记，不回改本小节逐条状态。CF-06 双义消歧：文中 GQA 冷读命题指 §6.4 `CF-06`（推导式 CF-06），硬件三税条目指 §7.12.1 `CF-06/07/08`（观测式 CF-06，双计税 `__shfl_*`），二者不得混引。
+
+### 7.20.5 测试侧状态
+
+本轮本地复跑尾行（单列，不冒充全量 Wave 全绿）：
+
+- `x15b`：`4/4 OK`。
+- `l4d`：保留 8 预存红（不洗绿、不改判）。
+- `x10a`：`5/5 OK`。
+- `n12a`：`Ran 6 OK skipped=1`。
+- `m10q3`：`9/9 OK`。
+- `m10o`：故意红 3 项保留——`1712>1232`、`1744>1232`、`1872>1360`；不得洗绿。
+- `CDM9E` / `X37B` / `X8B2` 本地复跑 OK：仅记为本地复跑结果，与上述本轮尾行分开，不得冒充全量 Wave 全绿。
+- `m10v`：待核（尚未核）；本节不写对齐结论。
+
+## 7.21 第二集成轮与本地落盘结算（部分账本）（2026-12-17）
+
+> 本节为**部分账本**：登记第二集成轮已结算证据与本地落盘结算，**未结算项只列缺口与解除条件，不写结论**（§7.21.5）。§7.19 / §7.20 已有数字逐字不变，本节只新增对账与指针。本地落盘项未同步远端、未重链者，一律不得写成已验真机。PASS2 红项仍在的口径贯穿本节：第二轮 ELF 仍有红项（§7.21.2），不得外推为全表红项消除。
+
+### 7.21.1 第二集成轮（远端已结算）
+
+- **二进制谱系**：`e405c8bdbe106224dd200944942c7761` → **`663e631122067c70ae2d8db386cf2145`**（经单文件组同步 + 恰一次 ninja，`BUILD_RC=0`）。
+- **同步清单**（5 文件）：`imma_repack.hip`、`imma_repack.hpp`、`attention_overhaul.hip`、`gdn_leap.hip`、`elf_note_audit.py`（`tools/elf_note_audit.py`）。`seams.cpp` 同步前仍为 `95be1f2df4d94d95c515efc7cf5ef46b`，本轮未动（top2 诊断版不变；采样修复 `5f68e62e…` 仅本地，见 §7.21.4）。
+- **远端当前二进制**：`build/musa-mp21/upstream/strata-poly` md5 `663e631122067c70ae2d8db386cf2145`。
+
+### 7.21.2 ELF 第二轮对账（逐对象）
+
+- **两遍口径**：PASS1（无 `--audit`）`RC=0`，共 **1157 核**；PASS2（带 `--audit`）`RC=1`（`AUDIT_FAIL` 222，红项在、非提取失败）。
+- **逐对象红项计数**（PRIV / SMEM / ATOM）：
+
+| 对象 | 核数 | PRIV | SMEM | ATOM |
+|---|---:|---:|---:|---:|
+| decode | 822 | 2 | 63 | 5 |
+| saw4 | 30 | 1 | 0 | 0 |
+| attention_overhaul | 95 | 16 | 21 | 0 |
+| qsa_fp16_musa | 23 | 0 | 0 | 0 |
+| gdn_leap | 187 | 11 | 53 | 50 |
+| **合计** | **1157** | **30** | **137** | **55** |
+
+- **新总数**：`AUDIT_FAIL` 222；合计 PRIV 30 / SMEM 137 / ATOM 55；`cliff 42`；`UNKNOWN 887`；`VGPR>64=375`；`VGPR>48=665`。
+- **点名核**：GR `fused_prep_down` 仅剩 4 核 R2（VGPR 75/79、SMEM 2532），4724 B 四核消失；QSA `fuse_merge_window` 43/2080/0/0；Tier-1 EH 五核硬过不变（口径同 §7.19.4）。PASS2 红项仍在（上表逐对象计数非零），不得外推为全表红项消除；`qsa_fp16_musa` 23 核单对象全 0 不代表其余四对象。
+
+### 7.21.3 OFF 短门与 FUSE_MERGE 对照（远端已结算）
+
+- **OFF 短门**：二进制 `663e631122067c70ae2d8db386cf2145` 上 MTP 与 ND 两臂 GEN8 前缀均为 `[539,1510,35126,74794,2318,63,681,1542]`、`rc=0`（与 §7.19.2 / §7.20.2 OFF 前缀一致）。
+- **FUSE_MERGE 对照（仅记录）**：可选 `HERD_MUSA_QSA_FUSE_MERGE=1` 短门 tokens 为 `[539,53810,6971,63,20312,57,5042,11]`，与 OFF 自第 2 token 起不一致。仅登记该不一致事实，不写根因；该开关**默认仍 OFF**，不变。
+
+### 7.21.4 本地落盘六合同与 sargs 红项定性（仅本地，未同步远端、未重链、未验真机）
+
+- **采样修复**：`seams.cpp` md5 `5f68e62e0666f8bc2728e70020dbada2`（top2 采样修复：路线感知门约 `seams.cpp:6017`、lin 后同步约 `seams.cpp:6092-6093`；本地现场复核锚点 `sym_pp_b2_top2_diag_sample`）。
+- **D1 批 1a**：`imma_u4_experts.hip` md5 `c0bef1ddc710bdce0b861e4aa29be399`（`HerdQRow2v` 约 `:1970/:1971/:2000/:2031-2032`：结构体、static_assert、lambda 返回类型与调用点）。
+- **六份新合同测试全绿**（本轮结算口径）：keyunion `Ran 26`；GR fused SMEM `Ran 8`；D1 byval `Ran 12`；sargs park `Ran 8`；QSA twostage PASS（8/8 变异）；GDN chain `Ran 6`。
+- **sargs 红项定性**：`GATE_SELECTED_COLD16_NOT_ON` 陈旧红项已定性为**旧测试字节漂移**；现场字节 `evaluate()==[]` 且 sargs 合同 `Ran 8 OK`，源码默认仍 ON（`attention_overhaul.hip:1380`，`ov_musa_qsa_selected_cold16_enabled` 未设/空/`"1"` 均返回 true）。本条只记录定性，不改该开关默认。
+
+### 7.21.5 未结算清单（只列缺口与解除条件，不得写结论）
+
+1. **top2 POS30 复测**（远端在跑，未结算）：须 POS30 六元重复且每行 `picked==top1` 才可信；在此之前 MTP 采样行巨值根因与 §7.20.2 判定等级均不变。解除条件：采样修复 `5f68e62e…` 同步远端并重链后，六元重复采样行全部 `picked==top1` 且 margin 可成对取得，方可由对应域结算改写本条。
+2. **DF2 beatloop**（未结算）：`seams.cpp` 中 `musa_sym_pp_bgen_df2_tiktok` 的 `TODO(DF2-DUAL C3)` 仍在（dual-slot draft loop pending，门后 decline）；beatloop 合同现场为 `Ran 10 failures=3`（`musa_wave_df2_beatloop_contract_test.py`）。解除条件：该 TODO 落地为完整双槽 beat 回路且合同全绿、真机双流证据齐备后，由对应域结算；在此之前该入口保持 decline，不得写成双流已接线。
+3. **x10c1 测试对齐**（待各自域结算）：解除条件为对齐域给出可复跑的测试结果与字节证据后回填本条。
+4. **CDM10A 定性**（待各自域结算）：解除条件为定性域给出判定证据后回填本条；在此之前不写定性结论。
+5. **QSA 旧测试分类**（待各自域结算）：解除条件为分类域逐项给出归类与证据后回填本条；sargs 陈旧红项已按 §7.21.4 定性除外，不在此列。
+
+## 7.22 POS30 鉴别、draftvocab512 失败与 ELF Step0 账本（2026-12-17）
+
+> 本节只记已结算证据，禁止外推。§7.19 / §7.20 / §7.21 已有数字逐字不变，本节只新增鉴别结论、失败裁决、Step0 清单与本地合同收割。远端二进制 `1d1c4825634fc78dd0b3492264cda591` 含 sampler 修复 `seams.cpp` `5f68e62e0666f8bc2728e70020dbada2`，不含 D1 `imma_u4_experts.hip` `c0bef1ddc710bdce0b861e4aa29be399`/DF2 拍环。
+
+### 7.22.1 POS30 单变量鉴别（已结算）
+
+逐臂只改单个环境变量，其余口径不变；判定只记「排除为唯一源」或「未定」，不外推根因。
+
+- **`HERD_MUSA_BATCH_MTP=0`**：POS30 仍在，两轮六元组与基线一致；排除为唯一源。
+- **`HERD_MUSA_DRAFT_GRAPH=0`**：POS30 仍在，两轮六元组与基线一致；排除为唯一源。
+- **ND 对照**：与基线一致（干净），POS30 只在 MTP 臂下复现。
+- **`HERD_MUSA_WO_PERHEAD128=0`**：POS30 本身未翻、后缀分叉、ND 干净；未定。**不得写候选、不得写排除**，待后续单变量取证。
+
+### 7.22.2 draftvocab512 失败裁决（已结算）
+
+同一二进制 `1d1c4825634fc78dd0b3492264cda591`，BASE 与 DV32768 双流各 512 计数/511 间隔完整：
+
+|臂|slot0|slot1|slot2|合计|
+|---|---:|---:|---:|---:|
+|BASE|56.40|66.30|—|112.81|
+|DV32768 `--draft-vocab 32768`|56.44|66.59|—|112.88|
+
+- **FULL_MATCH**：slot0 `idx7` BASE `271` vs DV `8242`；slot1、slot2 一致。
+- **裁决**：失败。一致性失败覆盖速率微升（合计 112.88 vs 112.81，噪声内），不得写成通过或提速。产物：`/tmp/dv512/`。
+
+### 7.22.3 ELF Step0 清单（仅既有 JSON 提取，非新二进制通过声明）
+
+仅对**五对象既有 JSON** 做 Step0 提取，不重跑审计、不外推到新二进制：
+
+- 总核数 **1157**；红项口径：PRIV **30** / SMEM **137** / ATOM **55** / cliff **42** / UNKNOWN **887**。
+- PASS **2** / FAIL **222** 行，为真红（与 §7.21.2 PASS2 `AUDIT_FAIL` 222 同口径）。
+- 产物：`/tmp/elf2_lists_step0.json`、`/tmp/elf2_lists_step0.txt`。
+- **边界**：本清单**不含 `seams.cpp.o`**（无该对象 JSON 既有提取），**不得称新二进制 ELF 通过**；`1d1c4825…` 的 ELF 对账待其五对象重新提取后另记。
+
+### 7.22.4 本地合同收割（仅本地）
+
+本地复跑尾行（单列，不冒充远端真机或全量 Wave 全绿）：
+
+- `top2` `Ran 17`；`sargs` `Ran 9`；elf `keyunion` `Ran 26`；GR fused SMEM `Ran 8`；`cdm13d` `Ran 6`；`cdm15b` `Ran 8`；`n12a` `Ran 6 skip1`（`skipped=1`）；`m10q3` `Ran 9`；`x10a` `Ran 5`；`x39` `Ran 8`；`cdm9e` `Ran 5`；`x37b` `Ran 4`；`x8b2` `Ran 5`；`sym_cleanup` `Ran 11 skip1`（`skipped=1`）；b2 `rows3` `Ran 10`；`cdm14` `Ran 5`；`tools/verify_modules.py` **21/21**。
+- **故意红保留**：`m10o` 仅 3 项 Down SMEM 红——1712>1232、1744>1232、1872>1360；差额最大 `+508` 仍超 4B，**不得拟合上调预算洗绿**。
+- `l4d` 保留 8 项预存红，不洗绿、不改判（口径同 §7.20.5）。
+
+### 7.22.5 未决清单（只列缺口，不得写结论）
+
+1. **DF2 拍环**（并行域 `seams.cpp`，本节不记其结果）：若 DF2 拍环域已同时改 `seams.cpp`，本域不记其结果，只在此列「**待集成后补**」；待集成域给出双槽 beat 回路落盘、合同全绿与真机双流证据齐备后，由集成结算补记。在此之前 `musa_sym_pp_bgen_df2_tiktok` 的 `TODO(DF2-DUAL C3)` 双槽 pending 与 §7.21.5 第 2 条门保持不变，不得写成已接线。
+2. **POS30 剩余鉴别**：`WO_PERHEAD128` 未定，待后续单变量取证后由对应域结算改写 §7.22.1。
+3. **D1 批 1a 远端对账**：`imma_u4_experts.hip` `c0bef1dd…` 本节不含，待与对应域同步与真机证据齐备后另记。
+
+## 7.23 Wave X44 远端构建、ELF 与 512 完整口径账本（2026-12-17）
+
+> 本节只记已结算证据，不改写 §7.19–§7.22 任何数字，不把仅本地落盘或合同绿写成真机通过。远端二进制 **`f6d3716871423fd9a9131b763a3a1ad2`** 含本轮六源文件同步；DF2 双槽拍环仅本地静态合同绿，`--dflash2` 双流真机未验，不得写成已接线交付。ELF PASS2 红项仍在，不得写全表清零。POS30 对照关系未定，diag `picked==top1` 不得写成根因已定。
+
+### 7.23.1 二进制谱系、构建与六文件对账
+
+在本条之前最后列示的远端二进制为 **`1d1c4825634fc78dd0b3492264cda591`**（含 sampler 修复 `seams.cpp` `5f68e62e0666f8bc2728e70020dbada2`；旧谱系原文不变）。本轮由该二进制经六文件同步 + 恰一次 ninja 更新为 **`f6d3716871423fd9a9131b763a3a1ad2`**：`BUILD_RC=0`，155s，6/6 链接；远端 `build/musa-mp21/upstream/strata-poly` 175106040 B，mtime `2026-12-17 17:31:47.572248827 +0800`。
+
+|文件|远端 md5（同步后）|
+|---|---|
+|`attention_overhaul.hip`|`1c63007b3688a00c1032b08c7b99dfab`|
+|`seams_cuda.cpp`|`635c98b7d5dff5fbbe25da246b47c6bd`|
+|`imma_repack.hip`|`24801ca33285b1b72c18da5468e4a97a`|
+|`seams.cpp`|`362311eca2827851340f3c0e4ae580c3`|
+|`imma_u4_experts.hip`|`b8d63ad91b70b2f84419628e77e96e22`|
+|`gdn_leap.hip`|`2b29b2be3c6afacf4c99e4babffd9b12`|
+
+watchdog 作业前三项须人工逐字核验并记录在案：`systemctl is-active frp-ssh-watchdog`、`/sys/class/watchdog/watchdog0/state`、`/run/frp-ssh-watchdog.status` 的 `last_probe_ok`；本账本只要求该三项核验口径，不写未见过的回填值。upstream 远端无 `.git`，用 rsync checksum 双向干跑代证 0 脏行，与本地 `git status` 口径不同，不得等同表述。
+
+### 7.23.2 ELF 两遍审计与逐对象对账
+
+PASS1 RC=0 共 1166 核；PASS2 RC=1（真实红项）。逐对象（priv/SMEM/ATOM/cliff/UNKNOWN/>64/>48）：
+
+|对象|核数|priv|SMEM|ATOM|cliff|UNKNOWN|>64|>48|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|decode|833|2|63|5|38|625|190|429|
+|gdn_leap|185|9|53|50|4|129|112|138|
+|attention_overhaul|95|8|21|0|0|82|56|67|
+|qsa_fp16_musa|23|0|0|0|0|22|0|14|
+|saw4|30|1|0|0|0|30|7|13|
+|**合计**|**1166**|**20**|**137**|**55**|**42**|**888**|**365**|**661**|
+
+与 §7.21.2 第二轮对照：总核 1157→1166，PRIV 30→20，SMEM 137 不变，ATOM 55 不变，cliff 42 不变，UNKNOWN 887→888，>64 375→365，>48 665→661。`qsa_fp16_musa` 单对象 audit failed=false（23 核），不代表其余四对象清零。
+
+点名核：`ov_saw_skinny_fuse_merge_window` vgpr=43 smem=2084 priv=0 atom=0；`imma_u4_c64_perhead128_souter_imma_n8_kernel<2/4/8/16>` vgpr=42/42/42/57 smem=20 priv=0 atom=0，perhead128 全族 n=12 vgpr=42..62 priv=0 atom=0；attention 精确 `ov_saw_skinny_hot` n=9 vgpr=69..110（FuseMode 数值 1 三核 priv=64），精确 `ov_saw_skinny_window_hot` n=9 vgpr=69..105（FuseMode 数值 1 三核 priv=64）；GDN seqs 生产族 n=30 vgpr=107..118 priv=0 atom=0，raw_fp16 n=21 vgpr=77..121 priv=0 atom=0。冷核 skinny 189、window 248、raw mega 89 atom=1、137 atom=1 仍在表。PASS2 红项仍在，不得称 ELF 全绿；Tier-2 债务未清零。
+
+### 7.23.3 512 完整口径：计数完整，一致性与逐槽性能均失败
+
+口径：`split=22`、`--lookup 0`、模型 Swift UD-Q4_K_XL、新二进制。两臂 rc=0，`COMPLETE_COUNTS=[512,512,512]`，间隔 `n=[511,511,511]`。逐槽速率由 timing.json gaps 以 `511000/sum(gaps_ms)` 复算：
+
+|臂|solo|b2slot0|b2slot1|tps2（仅合计）|p95_ms|gap_sums|
+|---|---:|---:|---:|---:|---|---|
+|MTP|66.445|62.069|73.442|124.13714173704479|[35.938,29.083,26.267]|[7690.5,8232.8,6957.8]|
+|ND|54.564|46.249|49.378|92.41439128729142|[18.738,20.416,20.348]|[9365.2,11048.8,10348.8]|
+
+`FULL_MATCH=[(512,512,7),(512,512,29),(512,512,4)]`。solo idx7：MTP 271 vs ND 8242，窗口（`max(0,d-3)` 起）MTP `[550,30784,1622,271,4841,264]`，ND `[550,30784,1622,8242,271,12]`；b2slot0 idx29：MTP 16705 vs ND 43077，窗口 MTP `[56,6457,4337,16705,63,321]`，ND `[56,6457,4337,43077,63,34282]`；b2slot1 idx4：MTP 2081 vs ND 1510，窗口 MTP `[2081,25,264,2081,421,7748]`，ND `[2081,25,264,1510,2852,63]`。
+
+判定分开：一是一致性 **FAIL**（三段均有首差，不得由计数完整或 tps2 合计改判通过）；二是逐槽性能 **FAIL**（双臂双流逐槽全部 <100 tok/s，tps2 仅合计，不得替代逐槽门）。`pos295 smoke` 通过（rc=0、warmup 前缀逐字一致）只证明冒烟跑通。512 收尾双卡 free=14196/16335 MiB，P2P `can01=1 can10=1 enablePeer 0->1=0 1->0=0`，无残留 `strata-poly`/`ninja`；dmesg 基线 WARNING=48、mtgpu 子串=1131、total=3273 → 收尾 WARNING=47、mtgpu=1120、total=3295，`Oops:`/`MMU FAULT`/`MTGPU Card ID`/`reboot fw` 均为 0。计数下降系环形缓冲窗口，只报 delta，不得写 dmesg 全洁净；历史 11:13 find_vma/rwsem 簇不算本轮新增。
+
+### 7.23.4 POS295 diag 三行原文与对照局限
+
+POS295 diag（pos=295=288+7）：MTP row1 `top1=271:21.8563519 top2=321:16.5174332 margin=5.33891869 logit271=21.8563519 logit8242=8.4949789 picked=271`；MTP row0 `top1=8242:19.1185837 top2=271:18.935585 margin=0.182998657 logit271=18.935585 logit8242=19.1185837 picked=8242`；ND row0 `top1=8242:19.3360119 top2=271:19.1332283 margin=0.202783585 logit271=19.1332283 logit8242=19.3360119 picked=8242`。三行均 `picked==top1`，无 ~3.4e38 巨值。
+
+局限（不得外推）：diag 两臂 measured 序列在 idx7 均选 8242，与 512 solo MTP 选 271 不同；行/路径映射未定（MTP window t=2/r2+verify vs ND eval n=1/r1 的确定性路径差仍未定性，近并列与单算子根因均未定）。diag 三行 `picked==top1` 只证明这三行采样行自洽，不得冒充根因已定、不得改判 512 一致性通过。
+
+### 7.23.5 证据文件与保留口径
+
+证据已转存远端 `~/.cache/herd_tmp_bak/x44_512_f6d37168/`，含 operands 两臂 json/timing/err、`run_x44.log`、smoke/diag json 与 err、构建日志与 ELF 两遍 JSON。关键 sha256：operandsmtp.json `30a053e2d20e77cdf1937fed16e789a7f8c08100e3c92f3d88515da66c3431a5`，operandsmtp.timing.json `bda38031070882ff524a54f36cd592aba8c78a7b6bf7dc659904331422c678ab`，operandsnd.json `5510b199009f0459d3454c7b85e3475641766d976bb119436b22015460a349b2`，operandsnd.timing.json `5759ad2abaa47a9dfceccd0c10f0a878104b8c5c7fcbe547a0c8320b76ee31fd`，run_x44.log `3ff2937061dcbd97a39a83da0c68f8d9ccbc35d4a75266cd1d09a5119486d4c5`，pos295_smoke.json `1816cd2c64abe47d3b76575c24d9a7f4f20275dcd7492f6a750ea534aacc966f`，pos295_mtp_x44.json `6aa7d6ef3ccec866097d44fc1e49af9840066ecca63b6b3a5e8a48b18685b265`，pos295_nd_x44.json `a3cfecd47ffcad66b4fe3e5ce39ae10daff6db979684c1be06e3d4c51b0d712c`，x44_build.log `9f89695b4ab59de67336a2d9d8c7081c837905acd339ef0c2f3215a899381b24`，x44_elf_pass1.json `ce608255658f3a6816d3d9a3ae9857fd0d4b1a503389133698cb70b01c4cb29c`，x44_elf_pass2.json `161e4eab3271a2c45809fd33adb59f075ded8334eae87173cca7a6e736dfae6e`；旧证据归档目录 `/tmp/herd512_r4/archive_pre_x44_20261217_173550/`，diag 副本 `/tmp/herd512_r4/operandsmtp_pre_x44.json`。两处目录一律保留，不得删除远端验收证据、旧 operands 归档与该转存目录。
+
+### 7.23.6 未决项（只列缺口，不得写结论）
+
+1. **确定性路径差根因**：MTP 与 ND 在 idx7/29/4 的首差仍未定性；diag 与 512 solo 表象差异（diag 两臂均 8242 vs solo MTP 271）的行/路径映射未定。待单变量逐臂翻二分（如 graphs、GDN conv epilogue、prequant 最小行门、GDN raw FP16/snap、SAW hot tail、`HERD_MUSA_WO_PERHEAD128`），以 solo idx7 是否由 271 翻回 8242 且 ND 保持干净为判据；禁止多变量同改后归因。在此之前不得预写近并列或单算子根因。
+2. **DF2 双槽拍环真机**：仅本地静态合同绿，`--dflash2` 双槽真机双流（acc、逐 token 一致、逐槽速率）未验；待证据齐备后另记。在此之前不得写成双流已接线交付，§7.22.5 第 1 条门不变。
+3. **双流逐槽性能**：本轮双臂双流逐槽全部 <100 tok/s，距性能门与屋顶线仍远；须基于新二进制 profile 继续难切片优化，不得由 tps2 合计冒充逐槽通过。
+4. **ELF 全表债务**：PASS2 红项仍在，attention FuseMode 数值 1 三核 priv=64、SMEM/ATOM/UNKNOWN/cliff 债务未清；不得称 ELF 全绿。
+
+## 7.24 Wave X44 POS295 分支标记鉴别与 row1 物理行终判（2026-12-17）
+
+> 本节只记已结算证据，不改写 §7.19–§7.23 任何数字。远端二进制 **`e8b575ad920fa156005ca2e6e48e524a`** 仅含 tail 分支标记诊断（单文件 `seams.cpp` 同步 + 恰一次 ninja），不作验收交付：完整 512 一致性 FAIL、双流逐槽性能 FAIL 与 ELF PASS2 红项判定仍按 §7.23 不变，本轮未在新二进制重跑完整 512，不得改判通过。row1 物理行已终判，但算子级根因未定，不得写已修或根因已定；`HERD_MUSA_WO_PERHEAD128` 仍未定性。
+
+### 7.24.1 二进制谱系与标记构建
+
+在本条之前最后列示的远端二进制为 **`f6d3716871423fd9a9131b763a3a1ad2`**（§7.23 六文件同步版，旧谱系原文不变）。本轮仅同步 `features/grouped-moe/src/seams.cpp` 一个文件，双边 md5 均为 **`fb96a9c617cb504806847a1e7b0a5f4b`**；`ninja -n` 干跑仅 `[1/2] seams.cpp.o` 与 `[2/2] Linking` 两步、无 `iq_kernels.cu.o`；恰一次 ninja `BUILD_RC=0`，40s，2 步完成。远端 `build/musa-mp21/upstream/strata-poly` md5 **`e8b575ad920fa156005ca2e6e48e524a`**，175105592 B。构建日志 `/tmp/x44_branch_build.log`（两行：编译 `seams.cpp.o` + 链接）。watchdog 作业前三项核验口径同 §7.23.1；upstream 远端无 `.git`，用 rsync checksum 双向干跑代证 0 脏行，与本地 `git status` 口径不同，不得等同表述。本地双合同复跑：旧 `musa_wave_b2_top2_diag_test.py` Ran 17 OK，新 `musa_wave_b2_top2_diag_branch_test.py` Ran 9 OK（含三变异体杀伤）。
+
+### 7.24.2 旧矩阵五臂逐臂表（二进制 f6d37168，diag 无标记）
+
+口径：doc288 prompt、`split=22`、`--kv q8_0`、`--max-context 4096`、`--batch 8`、`--lookup 0`、measured GEN16；`pos=288+7=295`。五臂 rc=0、warmup_match=true、md5_ok=true。a4（`HERD_MUSA_WO_PERHEAD128=0`）、a5（`HERD_MUSA_DRAFT_GRAPH=0`）缺失未收集（仅 `a4.err` 载模残片，无 json），不得补写。
+
+|臂|单变量|tokens[7]|与 a0mtp 逐字相同|diag 行数|
+|---|---|---:|---|---:|
+|a0nd|diag OFF，`--no-draft`|8242|否|0|
+|a0mtp|diag OFF，`--batch-mtp`|271|基线|0|
+|a1|DIAG=1 POS=295|8242|否|2|
+|a2|a1 + `HERD_MUSA_LMHEAD_FUSED_ARGMAX=0`|271|是|2|
+|a3|a1 + `HERD_MUSA_BATCH_MTP=0`|8242|否|2|
+
+a1/a3 的 diag 两行逐字相同：row1 `top1=271:21.8563519 top2=321:16.5174332 margin=5.33891869 logit271=21.8563519 logit8242=8.4949789 picked=271`；row0 `top1=8242:19.1185837 top2=271:18.935585 margin=0.182998657 logit271=18.935585 logit8242=19.1185837 picked=8242`。a2 两行：row1 `top1=271:22.1649857 top2=321:16.6284485 margin=5.53653717 logit271=22.1649857 logit8242=7.64420033 picked=0`；row0 `top1=271:19.2649097 top2=8242:19.135664 margin=0.129245758 logit271=19.2649097 logit8242=19.135664 picked=0`（`picked=0` 系 nopicks 路径 host_picks 未填，以 top1 与 tokens 为准）。a2 tokens 与 a0mtp 逐字相同：`[35541,424,13,271,550,30784,1622,271,4841,264,8313,494,264,8602,6725,1510]`。五臂收尾 P2P 双卡 free=14196/16335 MiB、`admit_after=true`；dmesg 只报 delta：WARNING 47→47→47→47→48→47（arm 间环形缓冲口径），`Oops:`/`MMU FAULT`/`MTGPU Card ID`/`reboot fw` 均为 0，不得写 dmesg 全洁净。
+
+### 7.24.3 带标记三臂 diag 行原文表（二进制 e8b575ad，smoke 通过）
+
+smoke（diag OFF）：rc=0、warmup 前缀 `[539,1510,35126,74794,2318,63,681,1542]` 逐字一致（warm_match=true）、diag 0 行，只证明冒烟跑通。
+
+ma1（DIAG=1 POS=295）：tokens[7]=8242，最终 tokens `[35541,424,13,271,550,30784,1622,8242,271,12,2972,3833,8313,11,799,3377]`。diag 两行原文：
+
+- `[herd-top2diag] arm=mtp pos=295 row=1 top1=271:21.8563519 top2=321:16.5174332 margin=5.33891869 logit271=21.8563519 logit8242=8.4949789 picked=271 branch=split_fused mode=2 base=293 n=3 picks=1 evaldst=0 off=0 split=1 dev=1 draft=1`
+- `[herd-top2diag] arm=mtp pos=295 row=0 top1=8242:19.1185837 top2=271:18.935585 margin=0.182998657 logit271=18.935585 logit8242=19.1185837 picked=8242 branch=split_fused mode=1 base=-1 n=1 picks=1 evaldst=1 off=0 split=1 dev=1 draft=1`
+
+ma2（ma1 + `HERD_MUSA_LMHEAD_FUSED_ARGMAX=0`）：tokens[7]=271，最终 tokens 与 a0mtp 逐字相同。diag 两行原文：
+
+- `[herd-top2diag] arm=mtp pos=295 row=1 top1=271:22.1649857 top2=321:16.6284485 margin=5.53653717 logit271=22.1649857 logit8242=7.64420033 picked=0 branch=nopicks_lin mode=2 base=293 n=2 picks=0 evaldst=0 off=0 split=0 dev=1 draft=1`
+- `[herd-top2diag] arm=mtp pos=295 row=0 top1=271:19.2649097 top2=8242:19.135664 margin=0.129245758 logit271=19.2649097 logit8242=19.135664 picked=0 branch=nopicks_lin mode=1 base=-1 n=1 picks=0 evaldst=1 off=0 split=0 dev=1 draft=1`
+
+ma3（ma1 + `HERD_MUSA_BATCH_MTP=0`）：tokens[7]=8242，diag 两行与 ma1 逐行相同（含 `branch=split_fused mode=2 base=293 n=3` 与 `mode=1 base=-1 n=1 evaldst=1`）。
+
+### 7.24.4 row1 物理行终判（只写到证据支持的结论）
+
+row1 是 window 尾调用的 i=1 物理行（`branch=split_fused, mode=2, base_pos=293, n=3, evaldst=0`，`row_pos=293+1+1=295`）预测 idx7 得 271；紧随其后的 row0 是单行 eval 尾调用的 i=0 物理行（`branch=split_fused, mode=1, base=-1, n=1, evaldst=1`）重预测同一 idx7 得 8242。diag 开启时最终提交采用 row0/eval 行（ma1/ma3 tokens[7]=8242）；diag 关闭的生产提交为 271，与 window 行预测一致。两行 logits 实质不同（271: 21.856 vs 18.936；8242: 8.495 vs 19.119），非舍入或近并列翻转。ma2 关 `HERD_MUSA_LMHEAD_FUSED_ARGMAX=0` 后两行改走 `nopicks_lin` 同选 271 且 tokens[7]=271，证明 window 与 eval 的分叉仅在 split_fused 路径出现；ma3 关 `HERD_MUSA_BATCH_MTP=0` 与 ma1 逐行相同，`BATCH_MTP` 不是该分叉的翻转开关。根因由此收窄至 split lm_head fused 路径下 window 的 `xn_` 行与 eval 的 `xn_` 行不一致（输入行/状态来源），算子级根因未定，不得写已修或根因已定；`HERD_MUSA_WO_PERHEAD128`（旧 a4 缺臂）仍未定性。512 一致性 FAIL、双流逐槽性能 FAIL 与 ELF PASS2 红项判定仍按 §7.23 不变，本轮未在新二进制重跑完整 512，不得改判通过。
+
+### 7.24.5 证据文件与保留口径
+
+旧矩阵证据：远端 `/tmp/x44_diagmatrix/`（a0nd/a0mtp/a1/a2/a3 的 json+err、`matrix_run.log`、`run_diagmatrix.py`）。带标记证据：远端 `/tmp/x44_branchmark/`（smoke/ma1/ma2/ma3 的 json+err、`branchmark_run.log`、`run_branchmark.py`）与构建日志 `/tmp/x44_branch_build.log`。两处目录及既有 `/tmp/herd512_r4/`、转存目录 `~/.cache/herd_tmp_bak/x44_512_f6d37168/` 一律保留，不得删除远端验收证据。收尾：两次收尾复核均无残留 `strata-poly`/`ninja` 进程，P2P 双卡 free=14196/16335 MiB、`admit_after=true`，watchdog `active`/`active`/`last_probe_ok=true`；dmesg 只报计数 delta（带标记四臂 WARNING 48→48→47→48→48，`Oops:`/`MMU FAULT`/`MTGPU Card ID`/`reboot fw` 均为 0），不得写 dmesg 全洁净。
+
+### 7.24.6 未决项（只列缺口，不得写结论）
+
+1. **算子级根因待定位**：已收窄至 split lm_head fused 路径下 window/eval 两条 `xn_` 行的输入行或状态来源不一致；须按最小单变量继续定位（window 行 `xn_` 与 eval 行 `xn_` 的来源/步长/scratch 复用），禁止多变量同改后归因。在此之前不得预写单算子根因或已修复。
+2. **WO_PERHEAD128 未定性**：旧矩阵 a4 缺臂，本节不补跑；`HERD_MUSA_WO_PERHEAD128=0` 与本分叉的关系仍未定，须后续单变量取证后由对应域结算。
+3. **新二进制完整 512 未重跑**：`e8b575ad…` 仅完成 diag 标记三臂与 smoke；完整 512 一致性、逐槽性能与 ELF 两遍审计均未在新二进制重跑，§7.23 判定不变，不得外推改判。
+4. **DF2 双槽拍环真机**：仍仅本地静态合同绿，`--dflash2` 双槽真机双流未验；在此之前不得写成双流已接线交付，§7.22.5 第 1 条门不变。
+
+## 7.25 Wave X44 六臂矩阵与 xn checksum 终判 H-a（2026-12-17）
+
+> 本节只记已结算证据，不改写 §7.19–§7.24 任何数字。远端二进制 **`02bbbf1f16640747be648c36a23936c1`** 仅含 diag-only `xn_` checksum 诊断（单文件 `seams.cpp` 同步 + 恰一次 ninja），不作验收交付：完整 512 一致性 FAIL、双流逐槽性能 FAIL 与 ELF PASS2 红项判定仍按 §7.23 不变，本轮未在新二进制重跑完整 512 与 ELF 两遍审计，不得改判通过。**H-a 已终判成立**，但算子级根因仍未定，不得写已修或单算子根因已定。
+
+### 7.25.1 二进制谱系与 checksum 构建对账
+
+在本条之前最后列示的远端二进制为 **`e8b575ad920fa156005ca2e6e48e524a`**（§7.24 分支标记版，旧谱系原文不变）。本轮本地在 `features/grouped-moe/src/seams.cpp` 的 `sym_pp_b2_top2_diag_sample` 增补 diag-only `xn_` checksum（false 分支首次流同步后、单行 `lin` 前同步拷回 `xn_row` 并在日志行尾追加 `xn_sum/xn_absmax/xn_first/xn_ok`，true 分支保持 `xn_ok=0`），新增合同 `features/grouped-moe/tests/musa_wave_x44_diag_xn_checksum_test.py`；本地三合同复跑全绿：旧 `musa_wave_b2_top2_diag_test.py` Ran 17 OK、`musa_wave_b2_top2_diag_branch_test.py` Ran 9 OK、新 `musa_wave_x44_diag_xn_checksum_test.py` Ran 9 OK（含三变异体杀伤）。
+
+远端集成仅同步 `features/grouped-moe/src/seams.cpp` 单文件，双边 md5 均为 **`0816c9511a2a7a31f99b3f14e20b4b39`**；`ninja -n` 干跑仅 `[1/2] seams.cpp.o` 与 `[2/2] Linking` 两步、无 `iq_kernels.cu.o`；恰一次 ninja `BUILD_RC=0`，40s，2 步完成。远端 `build/musa-mp21/upstream/strata-poly` md5 **`02bbbf1f16640747be648c36a23936c1`**，175106296 B，mtime `2026-12-17 18:10:48.428827508 +0800`，构建日志 `/tmp/x44_xn_build.log`。watchdog 作业前三项核验口径同 §7.23.1（收尾核验 `active`/`active`/`last_probe_ok=true`，`2026-12-17 18:16:39`）；upstream 本地 `git status` 为 0 脏行，远端无 `.git` 以 rsync checksum 双向干跑代证，方法口径不同，不得等同表述。
+
+### 7.25.2 `e8b575ad` 六臂矩阵逐臂表（`/tmp/x44_splitdiag/`）
+
+口径：doc288 prompt、`split=22`、`--kv q8_0`、`--max-context 4096`、`--batch 8`、`--lookup 0`、measured GEN16；`pos=288+7=295`；脚本 `/tmp/x44_splitdiag/run_splitdiag.py`（md5 `7cb6a53854d2d95261b647551709f126`）。六臂全部 `rc=0`、`md5_ok=true`、`warmup_match=true`、`admit_after=true`、`p2p={0:[14196,16335],1:[14196,16335]}`。
+
+|臂|单变量|tokens[7]|diag 行（row / branch / mode / n）|关键 logits / margin|eq_ma1|rc|
+|---|---|---:|---|---|---|---:|
+|s0mtpoff|diag OFF，`--batch-mtp`|271|0 行|—|否|0|
+|s1ndon|`--no-draft`，DIAG=1 POS=295|8242|row0 / `split_fused` / mode=1 / n=1|`8242:19.3360119` vs `271:19.1332283`，margin `0.202783585`|是|0|
+|s2ndon_nofused|s1 + `HERD_MUSA_LMHEAD_FUSED_ARGMAX=0`|8242|row0 / `picks_lin` / mode=1 / n=1|`8242:19.3360119` vs `271:19.1332283`，margin `0.202783585`（与 s1 逐字一致）|是|0|
+|s3mtpon_wo0|`--batch-mtp` DIAG=1 + `HERD_MUSA_WO_PERHEAD128=0`|8242|row1 `split_fused` m=2 n=3；row0 `split_fused` m=1 n=1|row1 `271:21.8658676` (`8242:8.0779686`, m `5.31526947`)；row0 `8242:19.3106556` vs `271:18.8173485` (m `0.493307114`)|是|0|
+|s4mtpon_dg0|`--batch-mtp` DIAG=1 + `HERD_MUSA_DRAFT_GRAPH=0`|8242|row1 `split_fused` m=2 n=3；row0 `split_fused` m=1 n=1|与 ma1 逐行一致（row1 `271:21.8563519` m `5.33891869`；row0 `8242:19.1185837` vs `271:18.935585` m `0.182998657`）|是|0|
+|s5mtpon_nograph|`--batch-mtp` DIAG=1 + `--no-graphs`|8242|row1 `split_fused` m=2 n=3；row0 `split_fused` m=1 n=1|row1 `271:21.8289394` (`8242:7.78574657`, m `5.36140633`)；row0 `8242:19.0707951` vs `271:18.9111214` (m `0.159673691`)|是|0|
+
+鉴别结论：`HERD_MUSA_WO_PERHEAD128=0`（s3，同时在 DIAG=1 POS=295 口径补齐 §7.24.6 第 2 条缺臂，不改写 §7.24 原文）、`HERD_MUSA_DRAFT_GRAPH=0`（s4）与 `--no-graphs`（s5）均不翻转 `tokens[7]`（仍 8242）且两行 `branch/mode/n` 保持不变，排除为唯一翻转源。ND 侧 s1 与 s2 数值逐字相同，说明 ND 单行在 `split_fused` 重算与 `picks_lin` 直读间一致；而 s1 ND eval 行（`19.3360119`/`19.1332283`）与 ma1 MTP eval 行（`19.1185837`/`18.935585`）差约 0.2 logit，指向进入 tail 前的 `xn_` 状态已不同。
+
+### 7.25.3 `02bbbf1f` smoke、X1/X2 原文与 `xn_` checksum 逐值比对（`/tmp/x44_xnmark/`）
+
+脚本 `/tmp/x44_xnmark/run_xnmark.py`（md5 `50dd3106e676506342738fa6fc496177`）。三臂全部 `rc=0`、`md5_ok=true`、`warmup_match=true`、`admit_after=true`、`p2p={0:[14196,16335],1:[14196,16335]}`：
+
+- **smoke（diag OFF）**：`rc=0`，warmup 前缀 `[539,1510,35126,74794,2318,63,681,1542]` 逐字一致，diag 0 行（只证明冒烟跑通）。
+- **X1（`--batch-mtp` DIAG=1 POS=295）**：`tokens[7]=8242`（与 ma1 逐字相同），diag 两行原文：
+  - `[herd-top2diag] arm=mtp pos=295 row=1 top1=271:21.8563519 top2=321:16.5174332 margin=5.33891869 logit271=21.8563519 logit8242=8.4949789 picked=271 branch=split_fused mode=2 base=293 n=3 picks=1 evaldst=0 off=0 split=1 dev=1 draft=1 xn_sum=268.662009 xn_absmax=25.5842896 xn_first=2.20311236 xn_ok=1`
+  - `[herd-top2diag] arm=mtp pos=295 row=0 top1=8242:19.1185837 top2=271:18.935585 margin=0.182998657 logit271=18.935585 logit8242=19.1185837 picked=8242 branch=split_fused mode=1 base=-1 n=1 picks=1 evaldst=1 off=0 split=1 dev=1 draft=1 xn_sum=176.158546 xn_absmax=38.1871376 xn_first=-1.02806902 xn_ok=1`
+- **X2（`--no-draft` DIAG=1 POS=295）**：`tokens[7]=8242`（与 ma1 逐字相同），diag 一行原文：
+  - `[herd-top2diag] arm=nd pos=295 row=0 top1=8242:19.3360119 top2=271:19.1332283 margin=0.202783585 logit271=19.1332283 logit8242=19.3360119 picked=8242 branch=split_fused mode=1 base=-1 n=1 picks=1 evaldst=1 off=0 split=1 dev=1 draft=0 xn_sum=169.256321 xn_absmax=38.2991791 xn_first=-1.12102413 xn_ok=1`
+
+`xn_` checksum 四字段逐值比对表：
+
+|采样行|branch / mode / n|top1 / margin|`xn_sum`|`xn_absmax`|`xn_first`|`xn_ok`|
+|---|---|---|---:|---:|---:|---:|
+|X1 window (row1)|`split_fused` / mode=2 / n=3|271 / 5.33891869|`268.662009`|`25.5842896`|`2.20311236`|1|
+|X1 eval (row0)|`split_fused` / mode=1 / n=1|8242 / 0.182998657|`176.158546`|`38.1871376`|`-1.02806902`|1|
+|X2 ND (row0)|`split_fused` / mode=1 / n=1|8242 / 0.202783585|`169.256321`|`38.2991791`|`-1.12102413`|1|
+
+### 7.25.4 H-a 终判与结论边界
+
+- **H-a 成立（已终判）**：X1 中 window 行与 eval 行的 `xn_sum`/`xn_absmax`/`xn_first` 三字段逐值显著不同（`268.662009`/`25.5842896`/`2.20311236` vs `176.158546`/`38.1871376`/`-1.02806902`，`xn_ok` 均为 1），证明进入 tail 与 diag 单行 `lin` 之前，`xn_` 输入行本身已分叉。
+- **MTP-eval 与 ND-eval 亦分叉**：X1 eval 行与 X2 ND 行的三字段同样不同（`176.158546`/`38.1871376`/`-1.02806902` vs `169.256321`/`38.2991791`/`-1.12102413`），证明 MTP `window → keep` 回滚后的 eval 状态与纯 ND 状态并不一致。
+- **边界（不得外推）**：算子级根因（具体由 GDN/conv4/snap/hot_tail/window 多行输入或 keep 回滚哪一环引入）仍未定，不得写已修或单算子根因已定；完整 512 一致性 FAIL、双流逐槽性能 FAIL 与 ELF PASS2 红项判定均按 §7.23 不变，不得改判通过。
+
+### 7.25.5 证据保留口径与收尾状态
+
+- **保留目录**：远端 `/tmp/x44_splitdiag/`（`s0mtpoff`/`s1ndon`/`s2ndon_nofused`/`s3mtpon_wo0`/`s4mtpon_dg0`/`s5mtpon_nograph` 的 json+err、`splitdiag_run.log`、`run_splitdiag.py`）、`/tmp/x44_xnmark/`（`smoke`/`x1`/`x2` 的 json+err、`xnmark_run.log`、`run_xnmark.py`）与构建日志 `/tmp/x44_xn_build.log`，连同既有 `/tmp/x44_diagmatrix/`、`/tmp/x44_branchmark/`、`/tmp/herd512_r4/`、转存目录 `~/.cache/herd_tmp_bak/x44_512_f6d37168/` 一律保留，不得删除远端验收证据。
+- **收尾核验**：无残留 `strata-poly`/`ninja` 进程；双卡 P2P `free=14196/16335 MiB`、`admit_after=true`；watchdog `active`/`active`/`last_probe_ok=true`。
+- **dmesg delta（只报计数差，不得写全洁净）**：两轮全部九臂 `Oops:`/`MMU FAULT`/`MTGPU Card ID`/`reboot fw` 均为 0；六臂矩阵 `WARNING` 环形计数 `48→47→47→47→48→48→49`（`mtgpu` `1125→1131→1138→1151→1128→1129→1140`），checksum 三臂 `WARNING` `49→48→48→47`（`mtgpu` `1140→1119→1138→1125`）。
+
+### 7.25.6 未决项（只列缺口，不得写结论）
+
+1. **window→keep→eval 算子级状态分叉根因待定**：H-a 已证实 `xn_` 在进入 tail/lin 之前已分叉，须继续按源码与单变量定位 `window(n=2/3) → keep → eval(n=1)` 中 GDN/conv4/snap/QSA hot_tail 哪一环造成状态偏移；在此之前不得预写单算子根因或已修复。
+2. **新二进制完整 512 与 ELF 两遍审计未重跑**：`02bbbf1f…` 仅完成 smoke 与 X1/X2 diag 复跑；完整 512 一致性、逐槽性能与 ELF 两遍审计均未重跑，§7.23 判定不变，不得外推改判。
+3. **双流逐槽性能门未过**：§7.23 完整 512 双流逐槽全部 <100 tok/s，ELF PASS2 红项仍在，距屋顶线与性能门仍远。
+4. **DF2 双槽拍环真机未验**：仍仅本地静态合同绿，`--dflash2` 双槽真机双流未验；在此之前不得写成双流已接线交付，§7.22.5 第 1 条门不变。
+
+## 7.26 Wave X44 kDirectSplit1 去 priv=64 构建、ELF 复验与短门 smoke 账本（2026-12-17）
+
+> 本节只记已结算证据，不改写 §7.19–§7.25 任何数字。远端二进制 **`2fb44a2561bb306619a20c118a1f8323`** 仅含 `attention_overhaul.hip` 中 `kDirectSplit1` MUSA 尾声 Option A 去 `priv=64` 修复与短门 smoke 验证，不作完整 512 验收交付：完整 512 一致性 FAIL、双流逐槽性能 FAIL 与 ELF PASS2 红项判定仍按 §7.23 不变，本轮未在新二进制重跑完整 512，不得改判通过。ELF PASS2 仍为 `RC=1`（`AUDIT_FAIL=206`），不得称 ELF 全绿。
+
+### 7.26.1 二进制谱系、单文件同步与构建对账
+
+在本条之前最后列示的远端二进制为 **`02bbbf1f16640747be648c36a23936c1`**（§7.25 `xn_` checksum 诊断版，旧谱系原文不变）。本轮本地仅修改 `features/turboquant-kv/src/attention_overhaul.hip:3166-3185`（`ov_saw_regq_hottail_scan` 内 `kDirectSplit1` MUSA 尾声块 Option A：保留外层 `#pragma unroll 1` 与 `for (int hh = 0; hh < 8; ++hh)`，以 8 路常量下标 `switch (hh)` 标量化读取 `acc[0..7][0..1]` 消除 64 B 栈溢出；双核函数体无改动 `NO_DUAL_BODY_DIFF`，128T 裸参 `query/scale` 与独立 `s_shrink` 均未触碰）。
+
+本地门禁（最后一次编辑后实跑，分列通过与既有历史红，未改旧测试洗绿）：
+- **通过（8 项）**：新合同 `musa_wave_x44_qsa_directsplit1_priv0_test.py` `Ran 8 OK`（M1–M4 变异体全杀与负控）、`musa_wave_x44_qsa_sargs_unpark_test.py` `Ran 3 OK`、`musa_wave_qsa_sargs_park_query_test.py` `Ran 8 OK`、`musa_wave_x44_qsa_fuse_shrink_isolation_test.py` `Ran 3 OK`、`musa_wave_qsa_fuse_merge_twostage_test.py` `PASS live green, mutants killed 8/8`、`musa_wave_x2_qsa_zero_shfl_ballot_test.py` `Ran 4 OK`、`musa_wave_cdm13d_sparse_cold16_test.py` `Ran 6 OK`、`tools/verify_modules.py --build-dir build/cuda-sm86` `21/21 checks passed`。
+- **既有历史红（4 项，非本切片引入、未洗绿）**：`musa_wave_cdm9f_qsa128_vgpr64_test.py`（`Ran 5 FAILED failures=6`）、`musa_wave_m4a_qsa_split1_zero_atomic_test.py`（`RED 1/4 passing`）、`musa_wave_m8b1_qsa_smem3k_cliff_test.py`（`Ran 8 FAILED failures=2`）、`musa_wave_m10q2_saw4_16splits_vec_lds_test.py`（`Ran 11 FAILED failures=3, errors=1`）。
+
+远端集成仅同步 `features/turboquant-kv/src/attention_overhaul.hip` 单文件（远端旧 md5 `1c63007b3688a00c1032b08c7b99dfab` → 双边一致 **`6bc85ac6c74879f79d2fbb232bbe6696`**）；`ninja -C build/musa-mp21 -n strata-poly` 干跑仅 `[1/2] attention_overhaul.hip.o` 与 `[2/2] Linking` 两步、`0` `iq_kernels`；恰一次 ninja `BUILD_RC=0`，28s，2 步完成。新二进制 `build/musa-mp21/upstream/strata-poly` md5 **`2fb44a2561bb306619a20c118a1f8323`**，175094008 B，mtime `2026-12-17 18:28:08.737834260 +0800`，构建日志 `/tmp/x44_split1priv_build.log`。watchdog 作业前三项核验口径同 §7.23.1（复核时点 `active`/`active`/`last_probe_ok=true`，`2026-12-17 18:33:50`）；upstream 本地 `git status` 为 0 脏行，远端无 `.git` 以 rsync checksum 双向干跑代证，方法口径不同，不得等同表述。
+
+### 7.26.2 五对象 ELF 两遍审计与 vs §7.23.2 delta 表
+
+PASS1 `RC=0`（`/tmp/x44_split1priv_elf_pass1.json`），PASS2 `RC=1`（`/tmp/x44_split1priv_elf_pass2.json`，日志 `/tmp/x44_split1priv_elf_pass2.log`；`AUDIT_FAIL` 由 212 降至 **206**，分类：`SMEM_OVER_3072=137`、`ATOM_NONZERO=55`、`PRIV_NONZERO=14`）。
+
+|对象|核数|PRIV|SMEM|ATOM|cliff|UNKNOWN|>64|>48|audit_failed|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+|`decode`|833|2|63|5|38|625|190|429|`True`|
+|`gdn_leap`|185|9|53|50|4|129|112|138|`True`|
+|`attention_overhaul`|95|**2**|21|0|0|82|56|67|`True`|
+|`qsa_fp16_musa`|23|0|0|0|0|22|0|14|`False`|
+|`saw4`|30|1|0|0|0|30|7|13|`True`|
+|**合计**|**1166**|**14**|**137**|**55**|**42**|**888**|**365**|**661**|`PASS2 RC=1`|
+|**delta vs §7.23.2**|0|**-6**|0|0|0|0|0|0|`AUDIT_FAIL -6 (212→206)`|
+
+口径边界：`qsa_fp16_musa` 单对象 23 核 `failed=False` 不外推全表；PASS2 仍有 206 项红项（PRIV 14 / SMEM 137 / ATOM 55）与 cliff 42 / UNKNOWN 888，不得称 ELF 全绿或全表清零。
+
+### 7.26.3 6 枚 `kDirectSplit1` 核对比与 `attention_overhaul.hip.o` 剩余 `PRIV!=0` 核
+
+6 枚 `kDirectSplit1`（`QsaFuseModeE1`）核实测全部实现 `priv 64→0` 且 VGPR 各降 31（SMEM/ATOM 不变）：
+
+|核精确全名|旧 (VGPR/SMEM/PRIV/ATOM)|新 (VGPR/SMEM/PRIV/ATOM)|
+|---|---|---|
+|`_ZN4herd6turbo312_GLOBAL__N_124ov_saw_skinny_window_hotILNS1_11QsaFuseModeE1ELb1ELb0EEEvPKfPKhPKtS7_S9_S9_S9_PfiilPKxiiibfiiSA_Pj`|100 / 11136 / 64 / 0|**69** / 11136 / **0** / 0|
+|`_ZN4herd6turbo312_GLOBAL__N_124ov_saw_skinny_window_hotILNS1_11QsaFuseModeE1ELb0ELb1EEEvPKfPKhPKtS7_S9_S9_S9_PfiilPKxiiibfiiSA_Pj`|101 / 2944 / 64 / 0|**70** / 2944 / **0** / 0|
+|`_ZN4herd6turbo312_GLOBAL__N_124ov_saw_skinny_window_hotILNS1_11QsaFuseModeE1ELb0ELb0EEEvPKfPKhPKtS7_S9_S9_S9_PfiilPKxiiibfiiSA_Pj`|105 / 2944 / 64 / 0|**74** / 2944 / **0** / 0|
+|`_ZN4herd6turbo312_GLOBAL__N_117ov_saw_skinny_hotILNS1_11QsaFuseModeE1ELb1ELb0EEEvPKfPKhPKtS7_S9_S9_S9_PfilPKxiifiiSA_Pj`|100 / 11136 / 64 / 0|**69** / 11136 / **0** / 0|
+|`_ZN4herd6turbo312_GLOBAL__N_117ov_saw_skinny_hotILNS1_11QsaFuseModeE1ELb0ELb1EEEvPKfPKhPKtS7_S9_S9_S9_PfilPKxiifiiSA_Pj`|101 / 2944 / 64 / 0|**70** / 2944 / **0** / 0|
+|`_ZN4herd6turbo312_GLOBAL__N_117ov_saw_skinny_hotILNS1_11QsaFuseModeE1ELb0ELb0EEEvPKfPKhPKtS7_S9_S9_S9_PfilPKxiifiiSA_Pj`|110 / 2944 / 64 / 0|**79** / 2944 / **0** / 0|
+
+`attention_overhaul.hip.o` 剩余 2 枚 `PRIV!=0` 核精确全名（实证非双核；全部 6 枚 `256t_dual` 实例均为 `priv=0, atom=0, vgpr=61..62, smem=2784..2864`）：
+
+|核精确全名|VGPR|SMEM|PRIV|ATOM|
+|---|---:|---:|---:|---:|
+|`_ZN4herd6turbo319saw4_prefill_detail31gemm_saw4_keys_imma_musa_kernelENS1_8ArgsSaw4E`|124|11284|64|0|
+|`_ZN4herd6turbo312_GLOBAL__N_113ov_score_fastEPKfPKaPKtPfiilPKxiiibfii`|73|532|256|0|
+
+### 7.26.4 短门 smoke 与判定边界
+
+- **smoke（`/tmp/x44_split1priv_smoke/smoke.json`，diag OFF）**：参数 `--layer-split 22 --kv q8_0 --max-context 4096 --batch 8 --batch-mtp --lookup 0`，warmup16 GEN8（`bound<=64` 直接覆盖默认可达的 `kDirectSplit1` 路径）。实测：`md5=2fb44a2561bb306619a20c118a1f8323`、`md5_ok=true`、`rc=0`、`warmup_tokens=[539,1510,35126,74794,2318,63,681,1542]`、`warmup_match=true`、`wall_s=44.7`、`DONE 8 16 622.3 116.7 length 3 3 0 7360 7360 0 0 0.0 16 0`。
+- **判定边界**：本短门仅证明 warmup16 GEN8 冒烟通过，未在新二进制重跑完整 512；§7.23 完整 512 一致性 FAIL 与双流逐槽性能 FAIL 判定均不变，不得改判通过。
+
+### 7.26.5 证据目录保留口径与收尾状态
+
+- **保留目录与产物**：远端 `/tmp/x44_split1priv_build.log`、`/tmp/x44_split1priv_elf_pass1.json`、`/tmp/x44_split1priv_elf_pass2.json`、`/tmp/x44_split1priv_elf_pass2.log`、`/tmp/x44_split1priv_smoke/`（`smoke.json`/`smoke.err`/`smoke_run.log`/`run_smoke.py`），连同既有 `/tmp/x44_splitdiag/`、`/tmp/x44_xnmark/`、`/tmp/x44_xn_build.log`、`/tmp/x44_diagmatrix/`、`/tmp/x44_branchmark/`、`/tmp/herd512_r4/`、转存目录 `~/.cache/herd_tmp_bak/x44_512_f6d37168/` 一律保留，不得删除远端验收证据。
+- **收尾核验**：无残留 `strata-poly`/`ninja` 进程；双卡 P2P `free=14196/16335 MiB`、`admit_after=true`；watchdog `active`/`active`/`last_probe_ok=true`。
+- **dmesg delta（只报计数差，不得写全洁净）**：smoke 前后 `WARNING` `47→48`、`mtgpu` `1125→1133`，`Oops:`/`MMU FAULT`/`MTGPU Card ID`/`reboot fw` 均为 `0`。
+
+### 7.26.6 未决项（只列缺口，不得写结论）
+
+1. **window→keep→eval 算子级状态分叉根因待定**：§7.25 已终判 H-a 成立，仍须从源码与单变量定位 `window(n=2/3) → keep → eval(n=1)` 中 GDN/conv4/snap/QSA hot_tail 造成 `xn_` 偏移的算子级根因；在此之前不得预写单算子根因或已修复。
+2. **新二进制完整 512 未重跑**：`2fb44a25…` 仅完成 ELF 两遍复验与 warmup16 短门 smoke；完整 512 一致性与逐槽性能均未重跑，§7.23 判定不变，不得外推改判。
+3. **双流逐槽性能门未过**：§7.23 完整 512 双流逐槽全部 <100 tok/s，距屋顶线与性能门仍远。
+4. **ELF PASS2 剩余 206 项债务未清**：全表仍余 PRIV 14 / SMEM 137 / ATOM 55、cliff 42 / UNKNOWN 888，不得称 ELF 全绿。
+5. **DF2 双槽拍环真机未验**：仍仅本地静态合同绿，`--dflash2` 双槽真机双流未验；在此之前不得写成双流已接线交付，§7.22.5 第 1 条门不变。
+
+## 7.27 Wave X44 收工交接（2026-12-17）
+
+本次只核对本地源码与已有账本，未重新构建、连接测试机或跑 GPU。六份本地源码的 MD5 与各自最后一次同步记录相符：§7.23.1 的六文件中，`features/grouped-moe/src/seams.cpp` 以 §7.25.1 为准，`attention_overhaul.hip` 以 §7.26.1 为准，其余四份沿用 §7.23.1。不是对远端现状的重新核验。
+
+|要回答的问题|应引用的证据|不能推出的结论|
+|---|---|---|
+|双流每槽达到 100 tok/s 了吗？|§7.23.3 `f6d37168…`：MTP 两槽 62.07 / 73.44 tok/s，合计 124.14；单流和两槽各 512 token、511 间隔。MTP 与 NoDraft 的零基首差依次为 7 / 29 / 4。|合计不能代替逐槽；计数完整不能代替一致性。|
+|首差从哪里开始？|§7.24–§7.25：doc288 的 **单流** idx7（POS295），生产 MTP 提交 271，开启诊断后提交 8242。`02bbbf1f…` 上 window、回滚后 eval、NoDraft eval 的 `xn_` 校验值在诊断单行 `lin` 前已不同。|尚未定位第一个出错的算子，也未证明双流 idx29 / idx4 与单流同因。|
+|新镜像验证了什么？|§7.26 `2fb44a25…`：6 个 `kDirectSplit1` 实例 PRIV 从 64 B 降到 0，GEN8 通过；ELF PASS2 仍有 206 项（PRIV 14、SMEM 137、ATOM 55）。|未重跑完整 512，不能宣称提速、分叉消失或全表通过。|
+
+**下次先查提交路径。** 固定 doc288、已提交前缀和逻辑位置，同时记录 window 的输入 token、实际接受行数、`keep` 后的位置和最终提交来源。先确认观测本身不改变生产选择，再对齐相同输入行，沿 `window → keep → eval` 找第一处状态差异。不要把被拒草稿行与已提交行直接比较。保留 §7.23.5、§7.25.5、§7.26.5 的原始证据。
+
+**DF2 双槽仍为实验路径。** §7.22.5 的“门后直接返回”是历史状态。当前 `features/grouped-moe/src/seams.cpp:20546–20869` 中，`musa_sym_pp_bgen_step` 会先尝试 `musa_sym_pp_bgen_df2_tiktok`；通过门控后，首拍单行，随后最多 `wlen=2`、`ndraft=1`。每槽 `draft_launch` 后立即 `draft_finish`，再处理下一槽。此前仅有本地静态合同（beatloop 10 项、dual 6 项）通过，未证明异步重叠或双流净收益。
+
+- **待验证的槽位风险**：同文件 `musa_q4_on_read_done`（约 14555 行）按首次绑定的序列 `prompt_seq0` 选择主实例；拍环按活跃列表下标 `idx == 0` 选择主实例，其他下标共用克隆。两者不是同一标识。先检查不同提示词换序、单槽提前结束再补位时，预填充与生成是否始终命中同一实例；函数允许 2–8 个活跃项不等于已支持 8 份独立上下文。
+- **验收边界**：保持 `HERD_MUSA_DF2_DUAL` 默认关闭。先在正常 BGEN 入口确认双实例实际命中，检查拒绝回滚、EOS、取消与跨槽 tap/KV 隔离，再与关闭路径逐槽对比。正式测速仍按 §1 的完整 512 口径，作业前重新核验 watchdog 三项。

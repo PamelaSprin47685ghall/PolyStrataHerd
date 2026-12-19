@@ -479,21 +479,33 @@ def audit_r1_wiring(hpp_raw: str, hip_raw: str, seams_raw: str) -> List[Violatio
                 f"{SEQS4_LAUNCHER_NAME} must guard `out_xq != nullptr` via require_arg when write_ph128 is true",
             ))
 
-    # 1.5 seams_qwen4.cpp seqs4 block wiring
+    # 1.5 seams_qwen4.cpp seqs4 block wiring.
+    # Current structure (supersedes the pre-refactor inline form): the seqs4 block calls the
+    # shared helper `q4_ph128_decide(...)` and arms via `ph128.arm(...)`; the resolve_can/arm
+    # lookups and the opt_.dump / q8_ / geometry guards live inside that helper definition.
     s_blk = extract_seams_seqs4_block(seams_musa)
     if s_blk is None:
         errs.append(Violation("R1_SEAMS_SEQS4_BLOCK_MISSING", "Could not locate seqs4 dispatch block in seams_qwen4.cpp"))
     else:
+        ph_def = extract_function_def(seams_musa, "q4_ph128_decide", require_template=False)
+        ph_body = ph_def[0] if ph_def else ""
         for req_tok, code in (
             ("musa_wo_perhead128_enabled", "R1_SEAMS_MISSING_ENV_CHECK"),
-            ("resolve_can_perhead128_wo", "R1_SEAMS_MISSING_CAN_RESOLVE"),
-            ("resolve_arm_pending_perhead128", "R1_SEAMS_MISSING_ARM_RESOLVE"),
-            ("opt_.dump", "R1_SEAMS_MISSING_DUMP_GUARD"),
             ("q8_", "R1_SEAMS_MISSING_Q8_GUARD"),
-            ("arm_ph128", "R1_SEAMS_MISSING_ARM_CALL"),
         ):
             if req_tok not in s_blk:
                 errs.append(Violation(code, f"seams_qwen4.cpp seqs4 block missing `{req_tok}`"))
+        if "q4_ph128_decide(" not in s_blk:
+            errs.append(Violation("R1_SEAMS_MISSING_DECIDE_CALL", "seams_qwen4.cpp seqs4 block missing `q4_ph128_decide(` call"))
+        if "ph128.arm(" not in s_blk:
+            errs.append(Violation("R1_SEAMS_MISSING_ARM_CALL", "seams_qwen4.cpp seqs4 block missing `ph128.arm(` call"))
+        for req_tok, code in (
+            ("resolve_can_perhead128_wo", "R1_SEAMS_MISSING_CAN_RESOLVE"),
+            ("resolve_arm_pending_perhead128", "R1_SEAMS_MISSING_ARM_RESOLVE"),
+            ("opt_.dump", "R1_SEAMS_MISSING_DUMP_GUARD"),
+        ):
+            if req_tok not in ph_body:
+                errs.append(Violation(code, f"seams_qwen4.cpp q4_ph128_decide missing `{req_tok}`"))
         # Verify call to leap_q4_gdn_raw_fp16_state_only_seqs4 passes 16 arguments (including write_ph128)
         cm = re.search(rf"{SEQS4_LAUNCHER_NAME}\s*\(", s_blk)
         if cm:
@@ -1384,6 +1396,7 @@ struct MockOpt {
 };
 
 struct MockEngine {
+    using Block = MockBlock;
     MockOpt opt_{};
     float qkv_gate_buf[8] = {};
     float qkv_buf[8] = {};
@@ -1530,6 +1543,13 @@ static ArmPendingPerHead128Fn resolve_arm_pending_perhead128() noexcept {
     return g_arm_present ? &mock_arm_ph128 : nullptr;
 }
 
+// Real seams_qwen4.cpp helper extracted verbatim by run_r4_seams_dispatch (Q4Ph128Decision
+// struct + q4_ph128_decide). The alias lets the verbatim `const Qwen4*` / `Qwen4::Block`
+// signature bind to the mocks above.
+using Qwen4 = MockEngine;
+__SEAMS_PH128_TYPES__
+__SEAMS_PH128_HELPER__
+
 static void run_extracted_seqs4_branch(MockEngine* e, MockBlock& b, int n, void* wo_q8,
                                        const strata::poly::SeqStates& conv,
                                        const strata::poly::SeqStates& delta,
@@ -1575,7 +1595,8 @@ int main() {
         {"d08_can_null",              true,  false, true,  true,  4, 32, 4096, false, true,  true,  false, false, false, false, false, false},
         {"d09_arm_null",              true,  false, true,  true,  4, 32, 4096, true,  true,  false, false, false, false, false, false, false},
         {"d10_geom_mismatch",         true,  false, true,  true,  4, 32, 2048, true,  true,  true,  false, false, false, false, false, false},
-        {"d11_n_gt_8",                true,  false, true,  true,  9, 32, 4096, true,  true,  true,  false, false, false, false, false, false},
+        {"d11_n_eq_9_le16",           true,  false, true,  true,  9, 32, 4096, true,  true,  true,  true,  true,  true,  false, true,  true},
+        {"d17_n_gt_16",               true,  false, true,  true,  17, 32, 4096, true,  true,  true,  false, false, false, false, false, false},
         // Multi-gate & degenerate boundary witnesses
         {"d13_dump_and_raw_q8_both",  true,  true,  false, true,  4, 32, 4096, true,  true,  true,  false, false, false, true,  false, false},
         {"d14_n_eq_0_degenerate",     true,  false, true,  true,  0, 32, 4096, true,  true,  true,  false, false, false, false, false, false},
@@ -1668,7 +1689,19 @@ def run_r4_seams_dispatch(seams_raw: str) -> Tuple[bool, str]:
     s_blk = extract_seams_seqs4_block(seams_musa)
     if s_blk is None:
         return False, "Could not locate seqs4 block in seams_qwen4.cpp"
-    cpp = SEAMS_HARNESS_TEMPLATE.replace("__SEAMS_SEQS4_BODY__", s_blk)
+    # Real helper assembly: the seqs4 block now delegates the ph128 decision to
+    # q4_ph128_decide(...); extract its Q4Ph128Decision struct + definition verbatim
+    # so the harness compiles the production decision logic, not a re-implementation.
+    m_struct = re.search(r"struct\s+Q4Ph128Decision\s*\{.*?\};", seams_musa, flags=re.S)
+    ph_def = extract_function_def(seams_musa, "q4_ph128_decide", require_template=False)
+    if m_struct is None or ph_def is None:
+        return False, "Could not locate Q4Ph128Decision/q4_ph128_decide in seams_qwen4.cpp"
+    cpp = (
+        SEAMS_HARNESS_TEMPLATE
+        .replace("__SEAMS_PH128_TYPES__", m_struct.group(0))
+        .replace("__SEAMS_PH128_HELPER__", ph_def[0])
+        .replace("__SEAMS_SEQS4_BODY__", s_blk)
+    )
     rc, out = _compile_and_run_cpp(cpp, "r4_seams")
     if rc != 0 or "PASS_R4_SEAMS_DISPATCH" not in out:
         return False, f"seams_qwen4 dispatch matrix failed (rc={rc}): {out}"
@@ -1686,6 +1719,20 @@ def _replace_once(src: str, pattern: str, repl: str, label: str) -> str:
     return new_src
 
 
+def _replace_twice(src: str, pattern: str, repl: str, label: str) -> str:
+    """Replace both device-branch copies of a PH128 offset expression.
+
+    The body carries identical ph_tot/ph_row expressions in the HIP branch and
+    the MUSA #else branch. The host fiber harness compiles only the MUSA branch,
+    so a single first-match replacement leaves the compiled code unchanged and
+    the mutant survives. Require exactly the two branch copies.
+    """
+    new_src, cnt = re.subn(pattern, repl, src, flags=re.S)
+    if cnt != 2 or new_src == src:
+        raise AssertionError(f"Mutant {label} failed to apply (cnt={cnt}, expected 2)")
+    return new_src
+
+
 def _run_mutant_kill_suite(hpp_raw: str, hip_raw: str, seams_raw: str) -> List[str]:
     """Run 18 surgical single-fault mutants (M01..M18); return list of surviving mutant descriptions."""
     survivors: List[str] = []
@@ -1695,7 +1742,7 @@ def _run_mutant_kill_suite(hpp_raw: str, hip_raw: str, seams_raw: str) -> List[s
             survivors.append(f"{name} SURVIVED ({info})")
 
     # M01: body uses loop_rows instead of ph128_total_rows for sc_off/bi_off (corrupts row 2 u32!)
-    m_hip = _replace_once(
+    m_hip = _replace_twice(
         hip_raw,
         r"\(ph128_total_rows\s*>\s*0\)\s*\?\s*uint32_t\(ph128_total_rows\)\s*:\s*uint32_t\(loop_rows\)",
         "uint32_t(loop_rows)",
@@ -1705,7 +1752,7 @@ def _run_mutant_kill_suite(hpp_raw: str, hip_raw: str, seams_raw: str) -> List[s
     check_killed("M01_SC_OFF_USES_LOOP_ROWS", not ok, msg)
 
     # M02: body drops ph128_row_base (seq 1 overwrites seq 0!)
-    m_hip = _replace_once(
+    m_hip = _replace_twice(
         hip_raw,
         r"uint32_t\(ph128_row_base\s*\+\s*t\)",
         "uint32_t(t)",
@@ -1730,24 +1777,31 @@ def _run_mutant_kill_suite(hpp_raw: str, hip_raw: str, seams_raw: str) -> List[s
     ok, msg = run_r3_fiber_verification(m_hip)
     check_killed("M03_SEQS4_Q8_BLOCK_OFFSET", not ok, msg)
 
-    # M04: seams_qwen4.cpp drops arm_ph128 call in seqs4 branch
+    # M04: seams_qwen4.cpp drops ph128.arm(...) call in seqs4 branch
+    # (current form: `if (use_ph128) { ph128.arm(e->gated_, e->q8_, ...); }`)
     s_blk = extract_seams_seqs4_block(seams_raw)
     assert s_blk is not None
-    s_mut = re.sub(r"if\s*\(\s*use_ph128\s*\)\s*\{[^}]*arm_ph128[^}]*\}", "", s_blk, count=1)
+    s_mut = re.sub(r"if\s*\(\s*use_ph128\s*\)\s*\{[^}]*ph128\.arm\([^}]*\}", "", s_blk, count=1)
     if s_mut == s_blk:
-        s_mut = re.sub(r"if\s*\(\s*use_ph128\s*\)\s*arm_ph128\s*\([^;]*\)\s*;", "", s_blk, count=1)
+        s_mut = re.sub(r"if\s*\(\s*use_ph128\s*\)\s*ph128\.arm\s*\([^;]*\)\s*;", "", s_blk, count=1)
     if s_mut == s_blk:
         raise AssertionError("Mutant M04_SEAMS_DROP_ARM_PH128 failed to apply")
     ok, msg = run_r4_seams_dispatch(seams_raw.replace(s_blk, s_mut, 1))
     check_killed("M04_SEAMS_DROP_ARM_PH128", not ok, msg)
 
-    # M05: seams_qwen4.cpp drops !e->opt_.dump guard in seqs4 branch
-    s_mut = _replace_once(s_blk, r"!\s*e->opt_\.dump", "true", "M05_SEAMS_DROP_DUMP_GUARD")
-    ok, msg = run_r4_seams_dispatch(seams_raw.replace(s_blk, s_mut, 1))
+    # M05: seams_qwen4.cpp drops e->opt_.dump guard inside q4_ph128_decide
+    # (the guard moved into the shared helper during the q4_ph128_decide refactor;
+    #  the seqs4 block itself no longer mentions opt_.dump. Helper form:
+    #  `if (!extra_ok || !raw_wo_q8_null || e->opt_.dump || !e->q8_ || ...)`.)
+    ph_def = extract_function_def(seams_raw, "q4_ph128_decide", require_template=False)
+    assert ph_def is not None
+    ph_orig = ph_def[0]
+    ph_mut = _replace_once(ph_orig, r"e->opt_\.dump", "false", "M05_SEAMS_DROP_DUMP_GUARD")
+    ok, msg = run_r4_seams_dispatch(seams_raw.replace(ph_orig, ph_mut, 1))
     check_killed("M05_SEAMS_DROP_DUMP_GUARD", not ok, msg)
 
     # M06: seams_qwen4.cpp arms pending perhead128 AFTER e->lin(b.wo, ...) (wrong ordering!)
-    arm_m = re.search(r"(if\s*\(\s*use_ph128\s*\)\s*(?:\{[^}]*arm_ph128[^}]*\}|arm_ph128\s*\([^;]*\)\s*;))", s_blk)
+    arm_m = re.search(r"(if\s*\(\s*use_ph128\s*\)\s*(?:\{[^}]*ph128\.arm\([^}]*\}|ph128\.arm\s*\([^;]*\)\s*;))", s_blk)
     lin_m = re.search(r"(e->lin\s*\([^;]*\)\s*;)", s_blk)
     assert arm_m is not None and lin_m is not None
     s_mut = s_blk.replace(arm_m.group(1), "", 1).replace(lin_m.group(1), lin_m.group(1) + "\n" + arm_m.group(1), 1)
@@ -1779,7 +1833,7 @@ def _run_mutant_kill_suite(hpp_raw: str, hip_raw: str, seams_raw: str) -> List[s
     )
 
     # M09: unconditional ph128_total_rows breaks legacy single-seq total_rows==0 (sc_off becomes 0!)
-    m_hip = _replace_once(
+    m_hip = _replace_twice(
         hip_raw,
         r"\(ph128_total_rows\s*>\s*0\)\s*\?\s*uint32_t\(ph128_total_rows\)\s*:\s*uint32_t\(loop_rows\)",
         "uint32_t(ph128_total_rows)",
@@ -1820,14 +1874,18 @@ def _run_mutant_kill_suite(hpp_raw: str, hip_raw: str, seams_raw: str) -> List[s
     v_r1 = audit_r1_wiring(hpp_raw, hip_raw.replace(l_orig, l_mut, 1), seams_raw)
     check_killed("M12_LAUNCHER_WRONG_TOTAL_ROWS", any(v.code == "R1_LAUNCHER_PH128_ARGS_BAD" for v in v_r1), str(v_r1))
 
-    # M13: seams_qwen4.cpp passes conv.n (seq count) instead of n (total rows) to can_ph128
-    s_mut = _replace_once(
-        s_blk,
+    # M13: helper forwards conv.n (seq count) instead of n (total rows) to can_ph128.
+    # The rows argument now lives inside q4_ph128_decide; inject the fault there by
+    # binding the helper's local `n` name to conv.n-sized garbage via max_rows abuse:
+    # replace the helper's `n > max_rows` guard bound usage is not the can arg, so
+    # instead corrupt the forwarded rows argument directly.
+    ph_mut = _replace_once(
+        ph_orig,
         r"(can_ph128\s*\([^;]*,\s*int\s*\(\s*b\.wo\.n_out\s*\)\s*,\s*)n(\s*\))",
-        r"\g<1>conv.n\g<2>",
+        r"\g<1>0\g<2>",
         "M13_SEAMS_CAN_USES_CONV_N",
     )
-    ok, msg = run_r4_seams_dispatch(seams_raw.replace(s_blk, s_mut, 1))
+    ok, msg = run_r4_seams_dispatch(seams_raw.replace(ph_orig, ph_mut, 1))
     check_killed("M13_SEAMS_CAN_USES_CONV_N", not ok, msg)
 
     # M14: seams_qwen4.cpp passes gdn_out_fp32 (nullptr under ph128!) to e->lin instead of e->gated_
@@ -1840,14 +1898,15 @@ def _run_mutant_kill_suite(hpp_raw: str, hip_raw: str, seams_raw: str) -> List[s
     ok, msg = run_r4_seams_dispatch(seams_raw.replace(s_blk, s_mut, 1))
     check_killed("M14_SEAMS_LIN_USES_NULL_X", not ok, msg)
 
-    # M15: seams_qwen4.cpp drops v_heads * s_dim == b.wo.n_in geometry guard
-    s_mut = _replace_once(
-        s_blk,
-        r"\(\s*e->v_heads_\s*\*\s*e->s_dim_\s*==\s*int\s*\(\s*b\.wo\.n_in\s*\)\s*\)",
-        "(true)",
+    # M15: helper drops v_heads * s_dim == b.wo.n_in geometry guard
+    # (guard moved into q4_ph128_decide during the refactor)
+    ph_mut = _replace_once(
+        ph_orig,
+        r"e->v_heads_\s*\*\s*e->s_dim_\s*!=\s*int\s*\(\s*b\.wo\.n_in\s*\)",
+        "false",
         "M15_SEAMS_DROP_GEOM_GUARD",
     )
-    ok, msg = run_r4_seams_dispatch(seams_raw.replace(s_blk, s_mut, 1))
+    ok, msg = run_r4_seams_dispatch(seams_raw.replace(ph_orig, ph_mut, 1))
     check_killed("M15_SEAMS_DROP_GEOM_GUARD", not ok, msg)
 
     # M16: seqs4 kernel fails to suppress `out_p` under WRITE_PH128=true (redundant FP32 DRAM write)

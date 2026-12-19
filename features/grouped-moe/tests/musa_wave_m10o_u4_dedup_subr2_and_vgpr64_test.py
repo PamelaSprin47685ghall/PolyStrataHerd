@@ -23,8 +23,8 @@ Ordered Requirements (R1..R6):
        `half`/`lt`/`k4` recompute, static SMEM <= 2,112 B, 0 LMEM arrays, 0 global atomics).
   R3 (O2 Standalone SubR=2 GU Kernel):
      - `imma_u4_moe_decode_gu_sk2_dedup_subr2_rN_256_kernel<R, HAS_SHARED>` inside
-       `#if defined(__MUSA_BUILD__)`, `__launch_bounds__(256, 4)`, `static_assert(R == 4 || R == 8)`,
-       fixed `kSubR == 2`, static SMEM <= 2,176 B (R=4) / <= 2,304 B (R=8) (<= 3,072 B cliff),
+       `#if defined(__MUSA_BUILD__)`, `__launch_bounds__(256, 4)`, `static_assert(R == 3 || R == 4 || R == 8)`,
+       fixed `kSubR == 2`, static SMEM <= 2,176 B (R=3,4) / <= 2,304 B (R=8) (<= 3,072 B cliff),
        0 LMEM arrays, 0 global atomics.
      - Each chunk restarts its weight reads. The production CTA witness in
        `musa_wave_n14d_subr2_tiles_test.py` checks the address sequence in both layouts.
@@ -33,8 +33,11 @@ Ordered Requirements (R1..R6):
        `sm.sp` RAW, `if (off + kSubR < cnt) __syncthreads();`), and WAR-safe `s_ti` residency.
   R4 (O2 Standalone SubR=2 Down Kernel):
      - `imma_u4_moe_decode_down_fw256_dedup_subr2_rN_inline_q512_kernel<R, HAS_SHARED>` inside
-       `#if defined(__MUSA_BUILD__)`, `__launch_bounds__(256, 4)`, `static_assert(R == 4 || R == 8)`,
-       fixed `kSubR == 2`, static SMEM <= 1,232 B (R=4) / <= 1,360 B (R=8) (<= 3,072 B cliff),
+       `#if defined(__MUSA_BUILD__)`, `__launch_bounds__(256, 4)`, `static_assert(R == 3 || R == 4 || R == 8)`,
+       fixed `kSubR == 2`, static SMEM <= 1,232 B (R=3,4) / <= 1,360 B (R=8) (<= 3,072 B cliff)
+       [Historical 4 B-accounting limits, superseded by true 512 B accounting; see the
+       DOWN_SMEM accounting-deviation note at `audit_r4_subr2_down` — limits intentionally
+       unchanged, deviation stays RED],
        separate non-aliased `s_wmax`/`s_wsum` (prevents C99 NoAlias UB + WAR), 0 LMEM, 0 atomics.
      - Outer `off` loop quantizes <= 2 rows per chunk via `u4_quant_h512_256t`, single-ptr `dp_u4_r2`
        with +128 stride, non-mutated `wp0`/`wp1`, `k4 == 0` epilogue emitting 1..2 rows, and
@@ -43,11 +46,11 @@ Ordered Requirements (R1..R6):
      - `imma_musa_moe_dedup_subr2_enabled()` reads `HERD_MUSA_MOE_DEDUP_SUBR2` and defaults OFF
        (true only when `v && v[0] == '1'`).
      - Standalone helper `imma_launch_moe_dedup_subr2_compute<R>` whose name NEVER contains
-       `route` (preserves `musa_wave_l5` preroute scanner), with `static_assert(R == 4 || R == 8)`
+       `route` (preserves `musa_wave_l5` preroute scanner), with `static_assert(R == 3 || R == 4 || R == 8)`
        launching both `subr2` GU & Down kernels (`HAS_SHARED = true/false`).
      - `imma_launch_moe_dedup_rN<R>` adds ZERO new `<<<>>>` launches to its own body, preserves
        legacy `kSubR=4` launches, and invokes `imma_launch_moe_dedup_subr2_compute<R>(...)` +
-       `return;` strictly AFTER `if (do_inline_route)` pre-route under `if constexpr (R >= 4)`
+       `return;` strictly AFTER `if (do_inline_route)` pre-route under `if constexpr (R >= 3)`
        and `imma_musa_moe_dedup_subr2_enabled()`.
   R6 (Algorithm G Constrained Combinatorial Testing Oracle + Quantitative Witnesses + Meta-QA):
      - Table-driven 0-ULP bit-exact Python behavioral oracle across `R in {4, 8}` x `cnt in 1..R`
@@ -55,7 +58,7 @@ Ordered Requirements (R1..R6):
      - 5 quantitative counterexample witnesses proving silent failure modes (including wgp drift
        passing `cnt <= 2` and blowing up `cnt >= 3`, wrong pass0 delta, odd tail drop, 32-bit
        pack truncation for `R=8, cnt >= 5`, and `s_ti` WAR corruption).
-     - Closed-loop Meta-QA: 2 heterogeneous legal C++ style Goldens (0% FP) + 30 targeted
+     - Closed-loop Meta-QA: 2 heterogeneous legal C++ style Goldens (0% FP) + 36 targeted
        single-point adversarial mutants (100% kill rate, 0% FN) + Live Repo audit.
 """
 
@@ -323,26 +326,129 @@ _TYPE_SIZES: Dict[str, int] = {
     "float2": 8,
     "uint4": 16,
     "float4": 16,
+    # Wave X2 zero-shuffle SMEM reduction union: three 512 B arms
+    # (float f[128] / uint32_t u[128] / uint16_t u16[256]); anchored by
+    # static_assert(sizeof(U4Red128Smem) == 512u) at
+    # features/grouped-moe/src/imma_u4_experts.hip:149-154.
+    "U4Red128Smem": 512,
 }
+
+
+def _eval_bool_expr(expr: str, env: Dict[str, int]) -> bool:
+    """Evaluate a pure integer boolean C++ condition against the target env.
+
+    Supports comparisons (==, !=, <, <=, >, >=, chained), &&/||/! and integer
+    arithmetic operands. Unknown symbols raise ValueError so unsupported
+    forms fail loudly instead of being silently mis-evaluated.
+    """
+    e = re.sub(r"\b(0x[0-9a-fA-F]+|\d+)(?:[uU][lL]{0,2}|[lL]{1,2}[uU]?)\b", r"\1", expr.strip())
+    e = e.replace("&&", " and ").replace("||", " or ")
+    e = re.sub(r"!(?!=)", " not ", e)
+    node = ast.parse(e, mode="eval").body
+
+    def _ev(nd: ast.AST):
+        if isinstance(nd, ast.Constant) and isinstance(nd.value, (int, bool)):
+            return nd.value
+        if isinstance(nd, ast.Name):
+            if nd.id in env:
+                return int(env[nd.id])
+            raise ValueError(f"Unknown symbol `{nd.id}` in condition `{expr}`")
+        if isinstance(nd, ast.BoolOp):
+            vals = [_ev(v) for v in nd.values]
+            return all(vals) if isinstance(nd.op, ast.And) else any(vals)
+        if isinstance(nd, ast.UnaryOp):
+            v = _ev(nd.operand)
+            if isinstance(nd.op, ast.Not):
+                return not v
+            if isinstance(nd.op, ast.USub):
+                return -v
+            if isinstance(nd.op, ast.UAdd):
+                return +v
+        if isinstance(nd, ast.Compare):
+            left = _ev(nd.left)
+            for op, comp in zip(nd.ops, nd.comparators):
+                right = _ev(comp)
+                if isinstance(op, ast.Eq):
+                    ok = left == right
+                elif isinstance(op, ast.NotEq):
+                    ok = left != right
+                elif isinstance(op, ast.Lt):
+                    ok = left < right
+                elif isinstance(op, ast.LtE):
+                    ok = left <= right
+                elif isinstance(op, ast.Gt):
+                    ok = left > right
+                elif isinstance(op, ast.GtE):
+                    ok = left >= right
+                else:
+                    raise ValueError(f"Unsupported comparison in `{expr}`")
+                if not ok:
+                    return False
+                left = right
+            return True
+        if isinstance(nd, ast.BinOp):
+            l, r = _ev(nd.left), _ev(nd.right)
+            if isinstance(nd.op, ast.Add):
+                return l + r
+            if isinstance(nd.op, ast.Sub):
+                return l - r
+            if isinstance(nd.op, ast.Mult):
+                return l * r
+            if isinstance(nd.op, (ast.FloorDiv, ast.Div)):
+                return l // r
+            if isinstance(nd.op, ast.Mod):
+                return l % r
+            if isinstance(nd.op, ast.LShift):
+                return l << r
+            if isinstance(nd.op, ast.RShift):
+                return l >> r
+        raise ValueError(f"Unsupported AST in condition `{expr}`")
+
+    return bool(_ev(node))
+
+
+def _split_top_level_ternary(expr: str) -> Optional[Tuple[str, str, str]]:
+    """Split `cond ? then : else` at the outermost ternary operator."""
+    depth = 0
+    tdepth = 0
+    qpos = -1
+    for i, ch in enumerate(expr):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and ch == "?":
+            if qpos < 0:
+                qpos = i
+            tdepth += 1
+        elif depth == 0 and ch == ":" and tdepth > 0:
+            tdepth -= 1
+            if tdepth == 0 and qpos >= 0:
+                return expr[:qpos], expr[qpos + 1:i], expr[i + 1:]
+    return None
+
+
+def _eval_constexpr_expr(expr: str, env: Dict[str, int]) -> int:
+    """Evaluate an integer constexpr expression, resolving nested ternaries."""
+    parts = _split_top_level_ternary(expr.strip())
+    if parts is not None:
+        cond, then_expr, else_expr = parts
+        branch = then_expr if _eval_bool_expr(cond, env) else else_expr
+        return _eval_constexpr_expr(branch, env)
+    return eval_int_expr(expr, env)
 
 
 def _collect_constexpr_ints(body: str, base_env: Dict[str, int]) -> Dict[str, int]:
     env = dict(base_env)
     for m in re.finditer(r"\bconstexpr\s+(?:int|unsigned(?:\s+int)?|size_t)\s+(\w+)\s*=\s*([^;]+);", body):
         name, raw_expr = m.group(1), m.group(2).strip()
-        # Handle simple ternary `(R == 2) ? 2 : 4`
-        tm = re.match(r"\(?\s*(\w+)\s*==\s*(\d+)\s*\)?\s*\?\s*([^:]+):\s*(.+)$", raw_expr)
-        if tm and tm.group(1) in env:
-            branch = tm.group(3) if env[tm.group(1)] == int(tm.group(2)) else tm.group(4)
-            try:
-                env[name] = eval_int_expr(branch, env)
-            except Exception:
-                pass
-        else:
-            try:
-                env[name] = eval_int_expr(raw_expr, env)
-            except Exception:
-                pass
+        # Handle ternaries with equality or comparison conditions, e.g.
+        # `(R == 2) ? 2 : 4` and `(R <= 3) ? 2 : 4`, evaluated at the
+        # target R in base_env (never a hardcoded stub).
+        try:
+            env[name] = _eval_constexpr_expr(raw_expr, env)
+        except Exception:
+            pass
     return env
 
 
@@ -782,6 +888,14 @@ def audit_r1_r2_o1_dedup_gu(clean: str) -> List[str]:
         if smem <= 0 or smem > 2112:
             errs.append(f"R2_M8A1_SMEM_OVER_2112: INLINE_TOP8={inline_t8} static SMEM={smem} B > 2,112 B")
 
+    # Legacy kSubR mapping must be evaluated at the target R (never stubbed):
+    # R=3 -> 2 (rows=3 extension), R=4 -> 4. The legacy `(R == 2) ? 2 : 4`
+    # form and wrong bounds such as `(R <= 2)` / `(R <= 4)` are killed here.
+    for r_val, exp_ksubr in ((3, 2), (4, 4)):
+        kenv = _collect_constexpr_ints(fn.body, {"R": r_val, "HAS_SHARED": 1, "INLINE_TOP8": 0})
+        if kenv.get("kSubR") != exp_ksubr:
+            errs.append(f"R2_KSUBR_LEGACY_MAPPING: R={r_val} kSubR={kenv.get('kSubR')}, expected {exp_ksubr}")
+
     # ---- R1: INLINE_TOP8 both R==2 and R==4 `for (int j = 0; j < 8; ++j)` need `#pragma unroll 1` ----
     it8 = extract_if_constexpr_branch(fn.body, r"\bINLINE_TOP8\b")
     if it8 is None:
@@ -1023,18 +1137,19 @@ def audit_r3_subr2_gu(clean: str) -> List[str]:
     if lb != (256, 4):
         errs.append(f"R3_SUBR2_GU_LAUNCH_BOUNDS: expected `__launch_bounds__(256, 4)`, got {lb}")
 
-    # `static_assert(R == 4 || R == 8)` (strictly forbid allowing R == 2)
+    # `static_assert(R == 3 || R == 4 || R == 8)` (rows=3 extension; forbid R == 2)
     sa_m = re.search(r"\bstatic_assert\s*\(([^;]+)\)\s*;", fn.body)
     if sa_m is None:
-        errs.append("R3_SUBR2_GU_STATIC_ASSERT: missing `static_assert(R == 4 || R == 8)`")
+        errs.append("R3_SUBR2_GU_STATIC_ASSERT: missing `static_assert(R == 3 || R == 4 || R == 8)`")
     else:
         sa_cond = split_top_level_commas(sa_m.group(1))[0]
         if not (
-            re.search(r"\bR\s*==\s*4\b", sa_cond)
+            re.search(r"\bR\s*==\s*3\b", sa_cond)
+            and re.search(r"\bR\s*==\s*4\b", sa_cond)
             and re.search(r"\bR\s*==\s*8\b", sa_cond)
             and not re.search(r"\bR\s*==\s*2\b", sa_cond)
         ):
-            errs.append(f"R3_SUBR2_GU_STATIC_ASSERT: expected `R == 4 || R == 8`, got `{sa_cond}`")
+            errs.append(f"R3_SUBR2_GU_STATIC_ASSERT: expected `R == 3 || R == 4 || R == 8`, got `{sa_cond}`")
 
     # kSubR == 2 (if declared)
     ksub_m = re.search(r"\bconstexpr\s+int\s+kSubR\s*=\s*([^;]+);", fn.body)
@@ -1052,7 +1167,7 @@ def audit_r3_subr2_gu(clean: str) -> List[str]:
         errs.append(f"R3_SUBR2_GU_LMEM: `{kname}` declares local stack array(s) {lmem}")
 
     # Static SMEM bounds: R=4 <= 2,176 B, R=8 <= 2,304 B (<= 3,072 B cliff)
-    for r_val, limit in ((4, 2176), (8, 2304)):
+    for r_val, limit in ((3, 2176), (4, 2176), (8, 2304)):
         smem = compute_static_smem_bytes(fn.body, {"R": r_val, "HAS_SHARED": 1})
         if smem <= 0 or smem > limit or smem > 3072:
             errs.append(f"R3_SUBR2_GU_SMEM_R{r_val}: static SMEM={smem} B exceeds {limit} B (3 KiB cliff)")
@@ -1192,15 +1307,16 @@ def audit_r4_subr2_down(clean: str) -> List[str]:
 
     sa_m = re.search(r"\bstatic_assert\s*\(([^;]+)\)\s*;", fn.body)
     if sa_m is None:
-        errs.append("R4_SUBR2_DOWN_STATIC_ASSERT: missing `static_assert(R == 4 || R == 8)`")
+        errs.append("R4_SUBR2_DOWN_STATIC_ASSERT: missing `static_assert(R == 3 || R == 4 || R == 8)`")
     else:
         sa_cond = split_top_level_commas(sa_m.group(1))[0]
         if not (
-            re.search(r"\bR\s*==\s*4\b", sa_cond)
+            re.search(r"\bR\s*==\s*3\b", sa_cond)
+            and re.search(r"\bR\s*==\s*4\b", sa_cond)
             and re.search(r"\bR\s*==\s*8\b", sa_cond)
             and not re.search(r"\bR\s*==\s*2\b", sa_cond)
         ):
-            errs.append(f"R4_SUBR2_DOWN_STATIC_ASSERT: expected `R == 4 || R == 8`, got `{sa_cond}`")
+            errs.append(f"R4_SUBR2_DOWN_STATIC_ASSERT: expected `R == 3 || R == 4 || R == 8`, got `{sa_cond}`")
 
     ksub_m = re.search(r"\bconstexpr\s+int\s+kSubR\s*=\s*([^;]+);", fn.body)
     if ksub_m is not None:
@@ -1222,7 +1338,22 @@ def audit_r4_subr2_down(clean: str) -> List[str]:
             "(union aliasing triggers C99 NoAlias UB + WAR race in `u4_quant_h512_256t`)"
         )
 
-    for r_val, limit in ((4, 1232), (8, 1360)):
+    # DOWN_SMEM accounting deviation (2026-12-17 disposition, option (b) — limits KEPT, RED preserved):
+    # The limits below (R=3,4: 1232 B; R=8: 1360 B) were authored for the legacy 4 B accounting
+    # of `s_red` (unknown-type default 4). True accounting counts `U4Red128Smem` as 512 B
+    # (`_TYPE_SIZES` above; anchored by `static_assert(sizeof(U4Red128Smem) == 512u)` at
+    # `imma_u4_experts.hip:149-154`, declaration `__shared__ U4Red128Smem s_red` at
+    # `imma_u4_experts.hip:7501`), so every R value gains a constant +508 B:
+    #   legacy counts        R3=1204, R4=1236, R8=1364  (R3 passes, R4/R8 already +4 B over)
+    #   true counts          R3=1712, R4=1744, R8=1872  (all <= 3072 B cliff, AGENTS.md:385)
+    #   +508-corrected line  R3=1740, R4=1740, R8=1868  (R4/R8 still +4 B over -> NOT an
+    #                        equivalent regression line; derivation: 1232+508=1740, 1360+508=1868)
+    # Because the corrected line does not reproduce the historical pass/fail shape, the limits
+    # are deliberately NOT shifted (no magnitude-fitted loosening, no threshold > 3072 change).
+    # The three R4_SUBR2_DOWN_SMEM_* errors below are a known accounting-deviation RED, kept
+    # verbatim until the kernel/limits are reconciled on source evidence. The hard 3072 B
+    # cliff check in the same condition is unchanged.
+    for r_val, limit in ((3, 1232), (4, 1232), (8, 1360)):
         smem = compute_static_smem_bytes(fn.body, {"R": r_val, "HAS_SHARED": 1})
         if smem <= 0 or smem > limit or smem > 3072:
             errs.append(f"R4_SUBR2_DOWN_SMEM_R{r_val}: static SMEM={smem} B exceeds {limit} B")
@@ -1230,40 +1361,70 @@ def audit_r4_subr2_down(clean: str) -> List[str]:
     if not re.search(r"\buint64_t\s+dst_pack\b", fn.body):
         errs.append("R4_SUBR2_DOWN_PACK_NOT_U64: `dst_pack` must be `uint64_t` for R=8")
 
-    # Outer `off` loop
-    off_loop = extract_for_loop(fn.body, r"\boff\s*<\s*cnt\b")
+    # Outer `off` loop: either `off < cnt` in the header (Golden form) or an
+    # empty header condition with an explicit `off >= cnt_cur` break guard
+    # (live SERIAL_TILE form). The step must remain kSubR/2 either way.
+    off_loop = extract_for_loop(fn.body, r"\boff\s*\+=")
     if off_loop is None:
         return errs + ["R4_SUBR2_DOWN_NO_OFF_LOOP: missing outer `for (int off = 0; off < cnt; off += kSubR/2)`"]
     off_start, _, off_hdr, off_body, off_u1 = off_loop
+    _off_parts = [p.strip() for p in off_hdr.split(";")]
+    _off_cond = _off_parts[1] if len(_off_parts) > 1 else ""
+    if _off_cond:
+        if not re.search(r"\boff\s*<\s*cnt(?:_cur)?\b", _off_cond):
+            return errs + ["R4_SUBR2_DOWN_NO_OFF_LOOP: missing outer `for (int off = 0; off < cnt; off += kSubR/2)`"]
+    elif not re.search(r"\bif\s*\(\s*off\s*>=\s*cnt(?:_cur)?\s*\)\s*break\s*;", off_body):
+        return errs + ["R4_SUBR2_DOWN_NO_OFF_LOOP: missing outer break guard `if (off >= cnt_cur) break;`"]
     if not off_u1:
         errs.append("R4_SUBR2_DOWN_OFF_NO_UNROLL1: outer `off < cnt` loop missing `#pragma unroll 1`")
     if not re.search(r"\boff\s*\+=\s*(?:2|kSubR)\b", off_hdr):
         errs.append(f"R4_SUBR2_DOWN_OFF_STEP: outer loop must step by 2/kSubR, got `{off_hdr}`")
 
-    # Quantize <= 2 rows per chunk via `u4_quant_h512_256t`
+    # Quantize <= 2 rows per chunk. Three equivalent live/Golden forms:
+    # (a) Golden: two `u4_quant_h512_256t` calls (row 0 + guarded row 1);
+    # (b) live PREQUANT_H: direct sh loads for idx0 (row 0) and idx1 (row 1)
+    #     plus s_hsc/s_hsu writes for both rows;
+    # (c) live inline: `u4_quant_*_256t_smem128` calls targeting sh+0*128
+    #     (row 0) and sh+1*128 (row 1).
+    if re.search(r"\b(?:s_hsc|s_hsu)\s*\[\s*[23]\s*\]", off_body):
+        errs.append("R4_SUBR2_DOWN_OVER_2_ROWS: `s_hsc`/`s_hsu` indexes >= 2 inside SubR=2 kernel")
     q_calls = iter_calls(off_body, "u4_quant_h512_256t")
-    if len(q_calls) < 1 or len(q_calls) > 2:
+    _preq_direct = bool(
+        re.search(r"PREQUANT_H", off_body)
+        and re.search(r"sh\[tid\]\s*=\s*hu_p\[size_t\(idx0\)", off_body)
+        and re.search(r"sh\[tid\]\s*=\s*hu_p\[size_t\(idx1\)", off_body)
+        and re.search(r"s_hsc\[0\]\s*=", off_body)
+        and re.search(r"s_hsu\[1\]\s*=", off_body)
+    )
+    _smem_q = iter_calls(off_body, "u4_quant_h512_256t_smem128") + iter_calls(off_body, "u4_quant_h256_256t_smem128")
+    _smem_args = [c[2] for c in _smem_q]
+    _smem128_ok = bool(_smem_q) and any("0 * 128" in a for a in _smem_args) and any("1 * 128" in a for a in _smem_args)
+    if not (1 <= len(q_calls) <= 2 or _preq_direct or _smem128_ok):
         errs.append(f"R4_SUBR2_DOWN_QUANT_ROW_COUNT: expected 2 `u4_quant_h512_256t` calls (row 0 + guarded row 1), got {len(q_calls)}")
-    elif len(q_calls) == 2:
-        # Must NOT index sh + 2*128 or s_hsc[2]
-        if re.search(r"\b(?:s_hsc|s_hsu)\s*\[\s*[23]\s*\]", off_body):
-            errs.append("R4_SUBR2_DOWN_OVER_2_ROWS: `s_hsc`/`s_hsu` indexes >= 2 inside SubR=2 kernel")
 
-    # K-loop `kt < 4`
-    kt_loop = extract_for_loop(off_body, r"\bkt\s*<\s*4\b")
+    # K-loop: Golden fixes the bound at 4 (`kt < 4`); live SERIAL_TILE form
+    # bounds it by the per-tile k128 count (`kt < k128_cur`, where
+    # k128_cur = k128_init = 4 for routed rows / sh_n_ff>>7 for shared).
+    kt_loop = extract_for_loop(off_body, r"\bkt\s*<\s*(?:4|k128_cur)\b")
     if kt_loop is None:
         return errs + ["R4_SUBR2_DOWN_NO_KT_LOOP: missing `for (int kt = 0; kt < 4; ++kt)`"]
     kt_start, kt_end, _, kt_body, kt_u1 = kt_loop
     if not kt_u1:
         errs.append("R4_SUBR2_DOWN_KT_NO_UNROLL1: `kt < 4` loop missing `#pragma unroll 1`")
 
-    # Convergent barrier between quantize and kt loop
-    if not find_top_level_syncthreads(off_body[:kt_start]):
+    # Convergent barrier between quantize and kt loop (top-level sync in the
+    # off body before the kt loop / project lambda, or immediately after the
+    # quant block when the kt loop lives inside the project lambda).
+    if not find_top_level_syncthreads(off_body[:kt_start]) and not re.search(
+        r"u4_quant_.*_256t_smem128\(p[01],.*?\)\s*;[^}]*__syncthreads\s*\(\s*\)\s*;", off_body, re.S
+    ):
         errs.append("R4_SUBR2_DOWN_MISSING_QUANT_SYNC: missing convergent `__syncthreads()` after `u4_quant_h512_256t`")
 
     # Outer weight pointers `wp0`/`wp1` must NOT be mutated inside `off` loop
     outer_wptrs = re.findall(
         r"\bconst\s+uint4\s*\*\s*(?:const\s+)?(\w+)\s*=", fn.body[:off_start]
+    ) + re.findall(
+        r"\bHERD_GLOBAL_PTR\(const\s+uint4\)\s+const\s+(\w+)\s*=", fn.body[:off_start]
     )
     for ptr in outer_wptrs:
         if re.search(rf"\b{re.escape(ptr)}\s*(?:\+=|-=|=(?!=))|\+\+\s*{re.escape(ptr)}\b|\b{re.escape(ptr)}\s*\+\+", off_body):
@@ -1358,12 +1519,15 @@ def audit_r5_dispatch_isolation(clean: str) -> List[str]:
             "R5_SUBR2_BEFORE_PREROUTE: subr2 dispatch precedes `if (do_inline_route)` Top-8 pre-route kernel!"
         )
 
-    # Verify `if constexpr (R >= 4)` (or `R == 4 || R == 8`) + `imma_musa_moe_dedup_subr2_enabled()` + immediate `return;`
+    # Verify `if constexpr (R >= 3)` (or `R == 3 || R == 4 || R == 8`) + `imma_musa_moe_dedup_subr2_enabled()` + immediate `return;`
     # Locate enclosing `if constexpr (...)` block containing `call_pos`
     guarded_constexpr = False
     for m_ce in re.finditer(r"\bif\s+constexpr\s*\(([^)]+)\)\s*\{", dedup_fn.body):
         cond = m_ce.group(1)
-        if not (re.search(r"\bR\s*>=\s*4\b|\bR\s*>\s*2\b", cond) or (re.search(r"\bR\s*==\s*4\b", cond) and re.search(r"\bR\s*==\s*8\b", cond))):
+        if not (
+            re.search(r"\bR\s*>=\s*3\b|\bR\s*>\s*2\b", cond)
+            or (re.search(r"\bR\s*==\s*3\b", cond) and re.search(r"\bR\s*==\s*4\b", cond) and re.search(r"\bR\s*==\s*8\b", cond))
+        ):
             continue
         lb = m_ce.end() - 1
         rb = find_matching(dedup_fn.body, lb, "{", "}")
@@ -1381,7 +1545,7 @@ def audit_r5_dispatch_isolation(clean: str) -> List[str]:
             break
     if not guarded_constexpr:
         errs.append(
-            "R5_SUBR2_GUARD_OR_RETURN: subr2 call must be inside `if constexpr (R >= 4)` + "
+            "R5_SUBR2_GUARD_OR_RETURN: subr2 call must be inside `if constexpr (R >= 3)` + "
             "`if (imma_musa_moe_dedup_subr2_enabled())` and immediately followed by `return;`"
         )
 
@@ -1390,8 +1554,8 @@ def audit_r5_dispatch_isolation(clean: str) -> List[str]:
     if hfn is None:
         errs.append(f"R5_HELPER_DEF_MISSING: definition of `{helper_name}` not found")
     else:
-        if not re.search(r"\bstatic_assert\s*\(\s*R\s*==\s*4\s*\|\|\s*R\s*==\s*8\s*\)", hfn.body):
-            errs.append(f"R5_HELPER_STATIC_ASSERT: `{helper_name}` missing `static_assert(R == 4 || R == 8)`")
+        if not re.search(r"\bstatic_assert\s*\(\s*R\s*==\s*3\s*\|\|\s*R\s*==\s*4\s*\|\|\s*R\s*==\s*8\s*\)", hfn.body):
+            errs.append(f"R5_HELPER_STATIC_ASSERT: `{helper_name}` missing `static_assert(R == 3 || R == 4 || R == 8)`")
         hl = extract_kernel_launches(hfn.body)
         gu_l = [L for L in hl if L["name"] == "imma_u4_moe_decode_gu_sk2_dedup_subr2_rN_256_kernel"]
         dn_l = [L for L in hl if L["name"] == "imma_u4_moe_decode_down_fw256_dedup_subr2_rN_inline_q512_kernel"]
@@ -1865,8 +2029,8 @@ imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel(
     const uint8_t* __restrict__ sh_gate_base, size_t sh_g_sc_off, size_t sh_g_su_off,
     const uint8_t* __restrict__ sh_up_base, size_t sh_u_sc_off, size_t sh_u_su_off,
     float* __restrict__ sh_h_buf, float sh_clamp, float sh_g_scale, float sh_u_scale) {
-    static_assert(R == 2 || R == 4 || R == 8);
-    constexpr int kSubR = (R == 2) ? 2 : 4;
+    static_assert(R == 2 || R == 3 || R == 4 || R == 8);
+    constexpr int kSubR = (R <= 3) ? 2 : 4;
     constexpr int kSxWords = 512;
     constexpr int kMaxSlots = R * 8;
     const int b32 = int(blockIdx.x);
@@ -2025,7 +2189,7 @@ imma_u4_moe_decode_gu_sk2_dedup_subr2_rN_256_kernel(
     const uint8_t* __restrict__ sh_gate_base, size_t sh_g_sc_off, size_t sh_g_su_off,
     const uint8_t* __restrict__ sh_up_base, size_t sh_u_sc_off, size_t sh_u_su_off,
     float* __restrict__ sh_h_buf, float sh_clamp, float sh_g_scale, float sh_u_scale) {
-    static_assert(R == 4 || R == 8);
+    static_assert(R == 3 || R == 4 || R == 8);
     constexpr int kSubR = 2;
     constexpr int kSxWords = 512;
     constexpr int kMaxSlots = R * 8;
@@ -2153,7 +2317,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr2_rN_inline_q512_kernel(
     size_t down_off, size_t d_scales_off, size_t d_wsums_off, int n_embd, int n, int rr,
     const uint8_t* __restrict__ sh_down_base, size_t sh_d_sc_off, size_t sh_d_su_off,
     const float* __restrict__ sh_h_buf, float* __restrict__ sh_out, float sh_d_scale) {
-    static_assert(R == 4 || R == 8);
+    static_assert(R == 3 || R == 4 || R == 8);
     constexpr int kSubR = 2;
     constexpr int kMaxSlots = R * 8;
     const int bx = int(blockIdx.x);
@@ -2246,7 +2410,7 @@ template <int R>
 static inline void imma_launch_moe_dedup_subr2_compute(
     const void* const* d_slots_layer, int n, int rr, int y_gu, int y_dn,
     bool run_sh_gu, bool append_sh, cudaStream_t st) {
-    static_assert(R == 4 || R == 8);
+    static_assert(R == 3 || R == 4 || R == 8);
     if (run_sh_gu) {
         imma_u4_moe_decode_gu_sk2_dedup_subr2_rN_256_kernel<R, true><<<dim3(16, y_gu), 256, 0, st>>>(d_slots_layer);
     } else {
@@ -2266,7 +2430,7 @@ static inline void imma_launch_moe_dedup_rN(
     if (do_inline_route) {
         imma_u4_route_top8_batch_kernel<<<unsigned(n), 256, 0, st>>>(d_slots_layer);
     }
-    if constexpr (R >= 4) {
+    if constexpr (R >= 3) {
         if (imma_musa_moe_dedup_subr2_enabled()) {
             imma_launch_moe_dedup_subr2_compute<R>(d_slots_layer, n, rr, y_gu, y_dn, run_sh_gu, append_sh, st);
             return;
@@ -2288,15 +2452,15 @@ static inline void imma_launch_moe_dedup_rN(
 """
 
 # Heterogeneous legal C++ style Golden B: different variable names, literal `off += 2`,
-# `if constexpr (R == 4 || R == 8)`, `k < 3` guard, and safe WAR-synced `s_ti[0]` reuse in subr2_gu.
+# `if constexpr (R >= 3)`, `k < 3` guard, and safe WAR-synced `s_ti[0]` reuse in subr2_gu.
 GOLDEN_STYLE_B = r"""
 #ifdef __MUSA_BUILD__
 
 template <int R, bool HAS_SHARED, bool INLINE_TOP8>
 __global__ void __launch_bounds__(256, R == 2 ? 4 : 3)
 imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* d_slots_layer, int n, int rr) {
-    static_assert(R == 2 || R == 4 || R == 8);
-    constexpr int kSubR = (R == 2) ? 2 : 4;
+    static_assert(R == 2 || R == 3 || R == 4 || R == 8);
+    constexpr int kSubR = (R <= 3) ? 2 : 4;
     constexpr int kMaxSlots = R * 8;
     const int tid = int(threadIdx.x);
     const int a = int(blockIdx.y);
@@ -2377,7 +2541,7 @@ imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* d_slots_layer, 
 template <int R, bool HAS_SHARED>
 __global__ void __launch_bounds__(256, 4)
 imma_u4_moe_decode_gu_sk2_dedup_subr2_rN_256_kernel(const void* const* d_slots_layer, const int32_t* d_ids, int n, int rr) {
-    static_assert(R == 4 || R == 8);
+    static_assert(R == 3 || R == 4 || R == 8);
     constexpr int kMaxSlots = R * 8;
     const int tid = int(threadIdx.x);
     const int a = int(blockIdx.y);
@@ -2433,7 +2597,7 @@ imma_u4_moe_decode_gu_sk2_dedup_subr2_rN_256_kernel(const void* const* d_slots_l
 template <int R, bool HAS_SHARED>
 __global__ void __launch_bounds__(256, 4)
 imma_u4_moe_decode_down_fw256_dedup_subr2_rN_inline_q512_kernel(const void* const* d_slots_layer, const int32_t* d_ids, int n, int rr) {
-    static_assert(R == 4 || R == 8);
+    static_assert(R == 3 || R == 4 || R == 8);
     constexpr int kMaxSlots = R * 8;
     const int tid = int(threadIdx.x);
     const int k4 = tid & 3;
@@ -2479,7 +2643,7 @@ static inline bool imma_musa_moe_dedup_subr2_enabled() noexcept {
 
 template <int R>
 static inline void imma_launch_moe_dedup_subr2_dispatch(const void* const* d_slots_layer, bool run_sh_gu, bool append_sh, cudaStream_t st) {
-    static_assert(R == 4 || R == 8);
+    static_assert(R == 3 || R == 4 || R == 8);
     if (run_sh_gu) imma_u4_moe_decode_gu_sk2_dedup_subr2_rN_256_kernel<R, true><<<dim3(16, 1), 256, 0, st>>>(d_slots_layer);
     else imma_u4_moe_decode_gu_sk2_dedup_subr2_rN_256_kernel<R, false><<<dim3(16, 1), 256, 0, st>>>(d_slots_layer);
     if (append_sh) imma_u4_moe_decode_down_fw256_dedup_subr2_rN_inline_q512_kernel<R, true><<<dim3(16, 1), 256, 0, st>>>(d_slots_layer);
@@ -2489,7 +2653,7 @@ static inline void imma_launch_moe_dedup_subr2_dispatch(const void* const* d_slo
 template <int R>
 static inline void imma_launch_moe_dedup_rN(const void* const* d_slots_layer, bool do_inline_route, bool run_sh_gu, bool append_sh, cudaStream_t st) {
     if (do_inline_route) { imma_u4_route_top8_batch_kernel<<<1, 256, 0, st>>>(d_slots_layer); }
-    if constexpr (R == 4 || R == 8) {
+    if constexpr (R >= 3) {
         if (imma_musa_moe_dedup_subr2_enabled()) {
             imma_launch_moe_dedup_subr2_dispatch<R>(d_slots_layer, run_sh_gu, append_sh, st);
             return;
@@ -2629,7 +2793,7 @@ MUTANTS: Tuple[MutantSpec, ...] = (
     MutantSpec(
         "M15_R3_SUBR2_GU_WRONG_STATIC_ASSERT",
         "R3_SUBR2_GU_STATIC_ASSERT",
-        lambda s: _replace_nth(s, "static_assert(R == 4 || R == 8);", "static_assert(R == 2 || R == 4 || R == 8);", 1),
+        lambda s: _replace_nth(s, "static_assert(R == 3 || R == 4 || R == 8);", "static_assert(R == 2 || R == 3 || R == 4 || R == 8);", 1),
     ),
     MutantSpec(
         "M16_R3_SUBR2_GU_SMEM_OVER_3KB",
@@ -2709,8 +2873,8 @@ MUTANTS: Tuple[MutantSpec, ...] = (
         "R5_SUBR2_BEFORE_PREROUTE",
         lambda s: _replace_once(
             s,
-            "if (do_inline_route) {\n        imma_u4_route_top8_batch_kernel<<<unsigned(n), 256, 0, st>>>(d_slots_layer);\n    }\n    if constexpr (R >= 4) {\n        if (imma_musa_moe_dedup_subr2_enabled()) {\n            imma_launch_moe_dedup_subr2_compute<R>(d_slots_layer, n, rr, y_gu, y_dn, run_sh_gu, append_sh, st);\n            return;\n        }\n    }",
-            "if constexpr (R >= 4) {\n        if (imma_musa_moe_dedup_subr2_enabled()) {\n            imma_launch_moe_dedup_subr2_compute<R>(d_slots_layer, n, rr, y_gu, y_dn, run_sh_gu, append_sh, st);\n            return;\n        }\n    }\n    if (do_inline_route) {\n        imma_u4_route_top8_batch_kernel<<<unsigned(n), 256, 0, st>>>(d_slots_layer);\n    }",
+            "if (do_inline_route) {\n        imma_u4_route_top8_batch_kernel<<<unsigned(n), 256, 0, st>>>(d_slots_layer);\n    }\n    if constexpr (R >= 3) {\n        if (imma_musa_moe_dedup_subr2_enabled()) {\n            imma_launch_moe_dedup_subr2_compute<R>(d_slots_layer, n, rr, y_gu, y_dn, run_sh_gu, append_sh, st);\n            return;\n        }\n    }",
+            "if constexpr (R >= 3) {\n        if (imma_musa_moe_dedup_subr2_enabled()) {\n            imma_launch_moe_dedup_subr2_compute<R>(d_slots_layer, n, rr, y_gu, y_dn, run_sh_gu, append_sh, st);\n            return;\n        }\n    }\n    if (do_inline_route) {\n        imma_u4_route_top8_batch_kernel<<<unsigned(n), 256, 0, st>>>(d_slots_layer);\n    }",
         ),
     ),
     MutantSpec(
@@ -2725,7 +2889,7 @@ MUTANTS: Tuple[MutantSpec, ...] = (
     MutantSpec(
         "M28_R5_NO_CONSTEXPR_R_GE_4",
         "R5_SUBR2_GUARD_OR_RETURN",
-        lambda s: _replace_once(s, "if constexpr (R >= 4) {", "if (R >= 4) {"),
+        lambda s: _replace_once(s, "if constexpr (R >= 3) {", "if (R >= 4) {"),
     ),
     MutantSpec(
         "M29_R2_KLOOP_LEAK_IS_SH",
@@ -2740,6 +2904,41 @@ MUTANTS: Tuple[MutantSpec, ...] = (
         "M30_R3_SUBR2_GU_32BIT_PACK",
         "R3_SUBR2_GU_PACK_NOT_U64",
         lambda s: _replace_nth(s, "uint64_t dst_pack = 0ULL;", "uint32_t dst_pack = 0u;", 2),
+    ),
+    # ---- R=3 extension: legacy kSubR mapping + subr2 R==3 admission ----
+    MutantSpec(
+        "M31_LEGACY_KSUBR_EQ2_FORM",
+        "R2_KSUBR_LEGACY_MAPPING",
+        lambda s: _replace_once(s, "constexpr int kSubR = (R <= 3) ? 2 : 4;", "constexpr int kSubR = (R == 2) ? 2 : 4;"),
+    ),
+    MutantSpec(
+        "M32_LEGACY_KSUBR_LE2_FORM",
+        "R2_KSUBR_LEGACY_MAPPING",
+        lambda s: _replace_once(s, "constexpr int kSubR = (R <= 3) ? 2 : 4;", "constexpr int kSubR = (R <= 2) ? 2 : 4;"),
+    ),
+    MutantSpec(
+        "M33_LEGACY_KSUBR_LE4_FORM",
+        "R2_KSUBR_LEGACY_MAPPING",
+        lambda s: _replace_once(s, "constexpr int kSubR = (R <= 3) ? 2 : 4;", "constexpr int kSubR = (R <= 4) ? 2 : 4;"),
+    ),
+    MutantSpec(
+        "M34_R3_SUBR2_GU_DELETE_R3",
+        "R3_SUBR2_GU_STATIC_ASSERT",
+        lambda s: _replace_nth(s, "static_assert(R == 3 || R == 4 || R == 8);", "static_assert(R == 4 || R == 8);", 1),
+    ),
+    MutantSpec(
+        "M35_R5_GUARD_CONSTEXPR_R_GE_4",
+        "R5_SUBR2_GUARD_OR_RETURN",
+        lambda s: _replace_once(
+            s,
+            "if constexpr (R >= 3) {\n        if (imma_musa_moe_dedup_subr2_enabled()) {\n            imma_launch_moe_dedup_subr2_compute<R>",
+            "if constexpr (R >= 4) {\n        if (imma_musa_moe_dedup_subr2_enabled()) {\n            imma_launch_moe_dedup_subr2_compute<R>",
+        ),
+    ),
+    MutantSpec(
+        "M36_R5_HELPER_DELETE_R3",
+        "R5_HELPER_STATIC_ASSERT",
+        lambda s: _replace_nth(s, "static_assert(R == 3 || R == 4 || R == 8);", "static_assert(R == 4 || R == 8);", 3),
     ),
 )
 
@@ -3014,7 +3213,7 @@ class TestWaveM10OCCTOracleAndWitnesses(unittest.TestCase):
 
 
 class TestWaveM10OMetaQA(unittest.TestCase):
-    """R6.2: Closed-Loop Meta-QA (2 Heterogeneous Legal Goldens 0% FP + 30 Mutants 100% Kill)."""
+    """R6.2: Closed-Loop Meta-QA (2 Heterogeneous Legal Goldens 0% FP + 36 Mutants 100% Kill)."""
 
     def test_golden_style_a_zero_false_positives(self) -> None:
         errs = audit_wave_m10o(GOLDEN_STYLE_A)
@@ -3024,8 +3223,8 @@ class TestWaveM10OMetaQA(unittest.TestCase):
         errs = audit_wave_m10o(GOLDEN_STYLE_B)
         self.assertEqual(errs, [], f"GOLDEN_STYLE_B false positive(s): {errs}")
 
-    def test_all_30_targeted_mutants_killed_with_exact_diagnostics(self) -> None:
-        self.assertEqual(len(MUTANTS), 30)
+    def test_all_36_targeted_mutants_killed_with_exact_diagnostics(self) -> None:
+        self.assertEqual(len(MUTANTS), 36)
         for m in MUTANTS:
             with self.subTest(mutant=m.name):
                 mutated = m.mutate(GOLDEN_STYLE_A)

@@ -435,9 +435,13 @@ gemm_saw4_keys_imma_musa_kernel(ArgsSaw4 a) {
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
         // 1. Load 16 floats of Q for this 128-dim half into registers (1-pass!):
-        //    rq[0..7]  = Q[half*128 +  0 + l8*8 .. +7] (sub64 == 0)
-        //    rq[8..15] = Q[half*128 + 64 + l8*8 .. +7] (sub64 == 1)
-        float rq[16];
+        //    rq0[0..7] = Q[half*128 +  0 + l8*8 .. +7] (sub64 == 0)
+        //    rq1[0..7] = Q[half*128 + 64 + l8*8 .. +7] (sub64 == 1)
+        // Split per sub64 segment: each 8-wide half no longer stays live
+        // across the other segment's IMMA/sync sequence (was a single
+        // rq[16] whose upper half spanned the sub64 == 0 segment).
+        float rq0[8];
+        float rq1[8];
         float q_amax = 0.0f;
         if (n_ok) {
             const float* qp0 = q_row_ptr + half * 128 + l8 * 8;
@@ -446,10 +450,10 @@ gemm_saw4_keys_imma_musa_kernel(ArgsSaw4 a) {
             const float4 f1 = *reinterpret_cast<const float4*>(qp0 + 4);
             const float4 f2 = *reinterpret_cast<const float4*>(qp1 + 0);
             const float4 f3 = *reinterpret_cast<const float4*>(qp1 + 4);
-            rq[0] = f0.x; rq[1] = f0.y; rq[2] = f0.z; rq[3] = f0.w;
-            rq[4] = f1.x; rq[5] = f1.y; rq[6] = f1.z; rq[7] = f1.w;
-            rq[8] = f2.x; rq[9] = f2.y; rq[10] = f2.z; rq[11] = f2.w;
-            rq[12] = f3.x; rq[13] = f3.y; rq[14] = f3.z; rq[15] = f3.w;
+            rq0[0] = f0.x; rq0[1] = f0.y; rq0[2] = f0.z; rq0[3] = f0.w;
+            rq0[4] = f1.x; rq0[5] = f1.y; rq0[6] = f1.z; rq0[7] = f1.w;
+            rq1[0] = f2.x; rq1[1] = f2.y; rq1[2] = f2.z; rq1[3] = f2.w;
+            rq1[4] = f3.x; rq1[5] = f3.y; rq1[6] = f3.z; rq1[7] = f3.w;
             q_amax = fmaxf(fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w))),
                            fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
             const float q_amax2 = fmaxf(fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f2.z), fabsf(f2.w))),
@@ -457,7 +461,7 @@ gemm_saw4_keys_imma_musa_kernel(ArgsSaw4 a) {
             q_amax = fmaxf(q_amax, q_amax2);
         } else {
 #pragma unroll
-            for (int i = 0; i < 16; ++i) rq[i] = 0.0f;
+            for (int i = 0; i < 8; ++i) { rq0[i] = 0.0f; rq1[i] = 0.0f; }
         }
         sRed[row_l][l8] = q_amax;
         if (l8 == 0) {
@@ -499,7 +503,7 @@ gemm_saw4_keys_imma_musa_kernel(ArgsSaw4 a) {
             if (q_sc > 0.0f) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    int q = __float2int_rn(rq[sub64 * 8 + i] * q_inv);
+                    int q = __float2int_rn((sub64 == 0 ? rq0[i] : rq1[i]) * q_inv);
                     q = max(-127, min(127, q));
                     const uint8_t u8 = static_cast<uint8_t>(q + 128);
                     sB[row_l][l8 * 8 + i] = u8;

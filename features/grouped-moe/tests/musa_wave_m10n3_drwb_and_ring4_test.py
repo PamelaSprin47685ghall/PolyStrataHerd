@@ -601,7 +601,17 @@ def audit_r4_packed_tiktok(seams_moe_src: str) -> List[AuditFinding]:
     # post_drwb = fallback per-slot draft_rows & all-slot commit tail AFTER the call
     drwb_pos = body.find("sym_pp_draft_rows_batch")
     pre_drwb = body[max(0, drwb_pos - 1600) : drwb_pos + 120]
-    post_drwb = body[drwb_pos : min(len(body), drwb_pos + 2200)]
+    # Bound post_drwb structurally: to the end of the lambda enclosing the DRWB
+    # call (its commit tail: `stats_.tokens += kept;` / `win_ = 0;` ends that
+    # lambda). Live offsets from `sym_pp_draft_rows_batch`: stats @+2190,
+    # win_ @+2229, lambda close `\n    };` ends @+2255 — the old fixed +2200
+    # window sliced `stats_.tok…` mid-token and dropped `win_ = 0` entirely.
+    # Fall back to a bounded +8192 window only if no such lambda close exists
+    # after DRWB (non-lambda bodies), so the tail stays anchored after DRWB
+    # and is never widened to "anywhere in the function".
+    lam_close = re.search(r"\n    \};", body[drwb_pos:])
+    post_end = drwb_pos + lam_close.end() if lam_close else min(len(body), drwb_pos + 8192)
+    post_drwb = body[drwb_pos:post_end]
 
     missing_r41: List[str] = []
     if not re.search(r"kept\w*\s*(?:\[[^\]]*\])?\s*==\s*2", pre_drwb):

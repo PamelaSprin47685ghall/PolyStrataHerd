@@ -56,6 +56,7 @@ public:
     static constexpr int kMaxDrafts = 7;
     static constexpr int kRing = 2064;
     static constexpr int kTopK = 16;
+    static constexpr int kSlots = 2;
 
     MusaFastDflash2();
     ~MusaFastDflash2();
@@ -71,6 +72,7 @@ public:
                    std::string& err);
 
     void reset();
+    void reset_slot(int slot);
 
     bool context(const float* taps_dev, int64_t n, int64_t pos0, void* stream, std::string& err);
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int ndraft,
@@ -78,6 +80,19 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int ndraft,
                       void* wait_stream, std::string& err);
     bool draft_finish(int ndraft, int32_t* drafts, float* probs, std::string& err);
+
+    // Dual-slot surface (slot 0 = legacy B=1 behaviour; slot 1 gets its own
+    // KV ring / scratch / stream / pending state while sharing read-only
+    // weights). Calls on one object must not run concurrently.
+    bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, void* stream,
+                      std::string& err);
+    bool draft_slot(int slot, const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int ndraft,
+                    int32_t* drafts, float* probs, void* stream, std::string& err);
+    bool draft_launch_slot(int slot, const float* taps_dev, int n_new, int64_t pos0, int32_t anchor,
+                           int ndraft, void* wait_stream, std::string& err);
+    bool draft_finish_slot(int slot, int ndraft, int32_t* drafts, float* probs, std::string& err);
+    void* stream_slot(int slot) const noexcept;
+    size_t vram_bytes_slot(int slot) const noexcept;
 
     static void tap_hc_mean(const float* r, float* out, int64_t out_stride,
                             int n_embd, int hc, int rows, void* stream) {
@@ -92,6 +107,10 @@ public:
 private:
     struct Impl;
     Impl* impl_;
+    Impl* slot1_impl_ = nullptr;
+    bool ensure_slot1(std::string& err);
+    bool sync_slot1_from_shared_(std::string& err);
+    void release_impl_resources_(Impl& im) noexcept;
 };
 
 #else
@@ -139,6 +158,7 @@ public:
     static constexpr int kMaxDrafts = 7;
     static constexpr int kRing = 2064;
     static constexpr int kTopK = 16;
+    static constexpr int kSlots = 2;
 
     MusaFastDflash2() = default;
     ~MusaFastDflash2() = default;
@@ -164,6 +184,7 @@ public:
         return false;
     }
     void reset() {}
+    void reset_slot(int) {}
 
     bool context(const float*, int64_t, int64_t, void*, std::string& err) {
         err = "MusaFastDflash2: unsupported build";
@@ -181,6 +202,25 @@ public:
         err = "MusaFastDflash2: unsupported build";
         return false;
     }
+    bool context_slot(int, const float*, int64_t, int64_t, void*, std::string& err) {
+        err = "MusaFastDflash2: unsupported build";
+        return false;
+    }
+    bool draft_slot(int, const float*, int, int64_t, int32_t, int, int32_t*, float*, void*,
+                    std::string& err) {
+        err = "MusaFastDflash2: unsupported build";
+        return false;
+    }
+    bool draft_launch_slot(int, const float*, int, int64_t, int32_t, int, void*, std::string& err) {
+        err = "MusaFastDflash2: unsupported build";
+        return false;
+    }
+    bool draft_finish_slot(int, int, int32_t*, float*, std::string& err) {
+        err = "MusaFastDflash2: unsupported build";
+        return false;
+    }
+    void* stream_slot(int) const noexcept { return nullptr; }
+    size_t vram_bytes_slot(int) const noexcept { return 0; }
 
     static void tap_hc_mean(const float*, float*, int64_t, int, int, int, void*) {}
 

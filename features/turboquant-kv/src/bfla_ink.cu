@@ -304,8 +304,17 @@ __global__ void values(Attention a, const float* weights) {
             const float weight = pair_lane < pairs && query < a.rows && base+k <= a.first_position+query ?
                 weights[h * stride + base + k] : 0.f;
             sw[k][pair_lane] = weight;
-            const unsigned mask = __ballot_sync(0xffffffffu,weight != 0.f);
-            if (!pair_lane) needed[k] = (mask >> lane) & 0xffffu;
+        }
+        __syncthreads();
+        // needed[] rebuilt from sw[] (replaces warp ballot: on mp_21 a
+        // ballot expands to a 16-256BB serial branch tree, CF-07).
+        // Bit p set iff sw[j][p] != 0 -- identical to the old ballot mask.
+        // Static SMEM unchanged: needed stays 64 B. Prefill path.
+        if (d < key_rows) {
+            unsigned m = 0;
+            #pragma unroll
+            for (int p = 0; p < mask_width; ++p) m |= (sw[d][p] != 0.f) ? (1u << p) : 0u;
+            needed[d] = m;
         }
         __syncthreads();
         for (int j = 0; j < key_rows; ++j) if (needed[j]) {

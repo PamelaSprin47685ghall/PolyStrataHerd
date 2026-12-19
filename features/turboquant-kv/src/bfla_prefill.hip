@@ -362,24 +362,27 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
     }
     if constexpr (Grouped)
         for (int b = t; b < prefix; b += blockDim.x) support[b] = scan[b];
-    // Warp ballots compact kept blocks in order. Only the legacy row-map
-    // backend needs to expand each block to individual key IDs.
+    // SMEM prefix compaction of kept blocks in order. Only the legacy
+    // row-map backend needs to expand each block to individual key IDs.
+    // (Replaces warp ballots: on mp_21 a ballot expands to a 16-256BB
+    // serial branch tree, CF-07. Static SMEM unchanged: 1056 B.)
     __shared__ int wave_counts[8], starts[256];
     const int lane = t & 31, wave = t >> 5;
     for (int first = 0; first < blocks; first += 256) {
         const int b = first + t;
         const bool kept = b < blocks && scan[b];
-#if defined(__CUDACC__) && !defined(__HIPCC__)
-#if defined(__MUSA_BUILD__)
-        const uint32_t mask = __ballot_sync(0xffffffffu, kept);
-#else
-        const uint32_t mask = __ballot_sync(__activemask(), kept);
-#endif
-#else
-        const uint32_t mask = uint32_t(__ballot(kept) >> ((t & (warpSize - 1)) & ~31));
-#endif
-        const int rank = __popc(mask & ((1u << lane) - 1));
-        if (lane == 0) wave_counts[wave] = __popc(mask);
+        // Exclusive warp-local prefix and warp total from scan[]; identical
+        // values to the old ballot popcounts (short-circuit keeps the
+        // scan[] read in bounds for bb beyond the last block).
+        int rank = 0, tot = 0;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const int bb = first + wave * 32 + i;
+            const int k = (bb < blocks && scan[bb]) ? 1 : 0;
+            tot += k;
+            rank += (i < lane) ? k : 0;
+        }
+        if (lane == 0) wave_counts[wave] = tot;
         __syncthreads();
         int index = offset + rank;
         for (int w = 0; w < wave; ++w) index += wave_counts[w];

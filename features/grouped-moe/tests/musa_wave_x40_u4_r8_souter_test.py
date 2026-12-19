@@ -1084,6 +1084,11 @@ int main(int argc, char** argv) {
 
 
 HOST_DISPATCH_PRELUDE = r"""
+// 被测 TU（imma_u4_experts.hip）在 MUSA 构建中定义 __MUSA_BUILD__=1；无此宏时
+// host_fn 中的 `#else launch_u4_c64_fw_rocm(...)` ROCm 兜底分支被选中（该函数未
+// 提取进 harness → undeclared）。harness 须与被测 TU 同口径定义本宏，r8/souter
+// 活路径与全部动态变异体（DM1 等）所在分支保持不变。
+#define __MUSA_BUILD__ 1
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1837,7 +1842,7 @@ class MusaWaveX40U4R8SouterTest(unittest.TestCase):
             (
                 "SM03_drop_mode2",
                 "R1_ENV_TWO",
-                base.replace("if (v[0] == '2' && v[1] == '\\0') return 2;", "", 1),
+                self._mutate_fn(base, "imma_musa_u4_dense_r8_souter_mode", "if (v[0] == '2' && v[1] == '\\0') return 2;", ""),
             ),
             (
                 "SM04_drop_abort",

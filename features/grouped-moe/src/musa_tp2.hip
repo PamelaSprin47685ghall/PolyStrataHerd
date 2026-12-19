@@ -7,6 +7,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "herd_rocm_compat.cuh" // HERD_DEVICE_FENCE_SLC() for PLAN A atom-free tail
 
 #include <algorithm>
 #include <atomic>
@@ -52,8 +53,10 @@ struct Tp2Runtime {
     uint32_t* seq_rx0 = nullptr;        // [kTp2Slots] on GPU0
     uint32_t* seq_tx1 = nullptr;        // [kTp2Slots] on GPU1
     uint32_t* seq_rx1 = nullptr;        // [kTp2Slots] on GPU1
-    uint32_t* cta_cnt0 = nullptr;       // [kTp2Slots] on GPU0 (multi-CTA completion counter)
-    uint32_t* cta_cnt1 = nullptr;       // [kTp2Slots] on GPU1
+    // PLAN A atom-free arrival flags: [kTp2Slots * kTp2MaxRows] (per slot, per CTA index),
+    // mirrors musa_sym_pp.hip ep_cta_cnt / sym_bar2_push_int8_kernel tail.
+    uint32_t* cta_cnt0 = nullptr;       // on GPU0
+    uint32_t* cta_cnt1 = nullptr;       // on GPU1
 
     // GPU0 local routing buffers for balanced even half
     int32_t* d_even_ids0 = nullptr;
@@ -295,6 +298,10 @@ tp2_push_compressed_kernel(const float* __restrict__ src_rows,
     const int r = blockIdx.x;
     if (r >= rows) return;
     const int tid = threadIdx.x;
+    // Entry snapshot of this beat's base seq: every CTA reads it before writing its
+    // arrival slot, and any publish requires all slots, so all lasts store the same
+    // next_seq (duplicate last-CTA publishes are idempotent, no RMW race).
+    const uint32_t base_seq = (tid == 0) ? local_seq_tx[slot] : 0u;
     const int grp32 = tid >> 3; // 0..31
     const int t8 = tid & 7;     // 0..7 (8 threads per 64-dim group)
     const int n_groups = n_dim >> 6; // n_dim / 64
@@ -423,11 +430,26 @@ tp2_push_compressed_kernel(const float* __restrict__ src_rows,
 
     __syncthreads();
     if (tid == 0) {
+        // Atom-free last-CTA (PLAN A, mirrors musa_sym_pp.hip:sym_bar2_push_int8_kernel):
+        // this CTA publishes its own arrival slot for this beat; the launcher guarantees
+        // rows == CTA count and rows <= kTp2MaxRows, so r < kTp2MaxRows is in bounds.
+        // Invariant: multiple CTAs may simultaneously observe all-1 and repeat the
+        // publish, but each CTA's base_seq was snapshotted before any arrival flag was
+        // set (nobody can publish before all flags are set), so every publisher writes
+        // the same base_seq+1 -- plain stores are idempotent, no RMW, no unique winner.
+        volatile uint32_t* cta_flags = reinterpret_cast<volatile uint32_t*>(local_cta_cnt) +
+                                       size_t(slot) * size_t(kTp2MaxRows);
         __threadfence_system();
-        const uint32_t prev = atomicAdd(&local_cta_cnt[slot], 1u);
-        if (prev + 1u == uint32_t(rows)) {
-            atomicExch(&local_cta_cnt[slot], 0u);
-            const uint32_t next_seq = local_seq_tx[slot] + 1u;
+        cta_flags[r] = 1u;
+        __threadfence_system();
+        bool last = true;
+        for (int c = 0; c < rows; ++c) {
+            if (cta_flags[c] == 0u) { last = false; break; }
+        }
+        HERD_DEVICE_FENCE_SLC();
+        if (last) {
+            for (int c = 0; c < rows; ++c) cta_flags[c] = 0u;
+            const uint32_t next_seq = base_seq + 1u;
             local_seq_tx[slot] = next_seq;
             peer_flag[slot] = next_seq;
             __threadfence_system();
@@ -782,13 +804,13 @@ bool tp2_init_runtime() noexcept {
     if (cudaMalloc(&rt.flag0, kTp2Slots * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
     if (cudaMalloc(&rt.seq_tx0, kTp2Slots * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
     if (cudaMalloc(&rt.seq_rx0, kTp2Slots * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
-    if (cudaMalloc(&rt.cta_cnt0, kTp2Slots * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
+    if (cudaMalloc(&rt.cta_cnt0, size_t(kTp2Slots) * size_t(kTp2MaxRows) * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
     if (cudaMalloc(&rt.d_even_ids0, ids_bytes) != cudaSuccess) return fail_cleanup();
     if (cudaMalloc(&rt.d_even_wts0, wts_bytes) != cudaSuccess) return fail_cleanup();
     cudaMemset(rt.flag0, 0, kTp2Slots * sizeof(uint32_t));
     cudaMemset(rt.seq_tx0, 0, kTp2Slots * sizeof(uint32_t));
     cudaMemset(rt.seq_rx0, 0, kTp2Slots * sizeof(uint32_t));
-    cudaMemset(rt.cta_cnt0, 0, kTp2Slots * sizeof(uint32_t));
+    cudaMemset(rt.cta_cnt0, 0, size_t(kTp2Slots) * size_t(kTp2MaxRows) * sizeof(uint32_t));
 
     // GPU1 allocations
     cudaSetDevice(1);
@@ -801,11 +823,11 @@ bool tp2_init_runtime() noexcept {
     if (cudaMalloc(&rt.flag1, kTp2Slots * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
     if (cudaMalloc(&rt.seq_tx1, kTp2Slots * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
     if (cudaMalloc(&rt.seq_rx1, kTp2Slots * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
-    if (cudaMalloc(&rt.cta_cnt1, kTp2Slots * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
+    if (cudaMalloc(&rt.cta_cnt1, size_t(kTp2Slots) * size_t(kTp2MaxRows) * sizeof(uint32_t)) != cudaSuccess) return fail_cleanup();
     cudaMemset(rt.flag1, 0, kTp2Slots * sizeof(uint32_t));
     cudaMemset(rt.seq_tx1, 0, kTp2Slots * sizeof(uint32_t));
     cudaMemset(rt.seq_rx1, 0, kTp2Slots * sizeof(uint32_t));
-    cudaMemset(rt.cta_cnt1, 0, kTp2Slots * sizeof(uint32_t));
+    cudaMemset(rt.cta_cnt1, 0, size_t(kTp2Slots) * size_t(kTp2MaxRows) * sizeof(uint32_t));
 
     if (cudaMalloc(&rt.x1_fp32, size_t(kTp2MaxRows) * 4096u * sizeof(float)) != cudaSuccess) return fail_cleanup();
     if (cudaMalloc(&rt.y1_fp32, size_t(kTp2MaxRows) * 8192u * sizeof(float)) != cudaSuccess) return fail_cleanup();

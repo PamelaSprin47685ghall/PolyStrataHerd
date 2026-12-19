@@ -473,6 +473,9 @@ imma_gr_prep_norm_quant_s8_kernel(float* __restrict__ r_io,
 // 100% 1-cycle unsigned __dp4a + centered constant (-16384 / -32768) + offline u4_bias / tail_bias.
 // Shared per-word nibble unpack + sequential G=64 metadata reuse -> <= 48 VGPR (4-Cluster)!
 // Grid: ((n_act + 15) / 16, 4 streams, 1), Block: 256, __launch_bounds__(256, 4).
+// R==2 host grid is capped at (hc_lr/16, 4, 1) = 64 CTAs (single wave at the
+// <=48 VGPR / 4-Cluster budget) and CTAs sub_g 0..3 piggyback the U8 inject
+// tail in Branch A below, so no 68-CTA second wave is launched.
 // Raw SMEM: sx[512] (2048 B) + s_gsum[2048/G] (128 B for G=64, 64 B for G=128) = 2176 B / 2112 B.
 // ============================================================================
 template <int G, int R>
@@ -1120,6 +1123,67 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                                           + sm.sr_f[ri][32 + tid] + sm.sr_f[ri][48 + tid];
                         partials[(size_t(ri) * 4u + size_t(ks)) * size_t(part_stride) + size_t(col)] =
                             (dot_f - b_u4) * sc_base[ri];
+                    }
+                }
+            }
+            if constexpr (R == 2) {
+                // rows==2 capped grid (64 CTAs): CTAs sub_g 0..3 also carry the
+                // U8 inject tail in the else arm below, in the identical
+                // 1-accumulator sequential-row form as Branch B (same SMEM
+                // reuse and barrier pattern, same per-row accumulation order).
+                // This removes the 68-CTA second wave at n_act=260.
+                if (sub_g >= 4 || tail_rows == 0) {
+                    // CTAs outside sub_g 0..3 (or no tail rows): the U4
+                    // epilogue above is the whole job for this CTA.
+                } else {
+                    __syncthreads(); // WAR: retire epilogue sm.sr_f reads before sm.sx reuse
+                    const uint32_t* const tail_seg_base =
+                        reinterpret_cast<const uint32_t*>(uintptr_t(pk.seg_base_addr));
+                    const float* const tail_sc_base =
+                        reinterpret_cast<const float*>(uintptr_t(pk.sc_base_addr));
+                    const int32_t* const tail_xsum_base =
+                        seg_xsum + size_t(pk.ks) * size_t(rows);
+                    const int tail_ks = int(pk.ks);
+                    const int tail_k64_seg = (n_in >> 6) >> 2; // 32 for n_in=8192
+                    const int tail_kt64_beg = tail_ks * tail_k64_seg;
+                    const int tail_k_sub16 = tid >> 4;    // 0..15
+                    const int tail_tr = (tid >> 2) & 3;   // 0..3
+#pragma unroll 1
+                    for (int tail_ri = 0; tail_ri < rows; ++tail_ri) {
+                        const uint32_t* const tail_xrow =
+                            tail_seg_base + size_t(tail_ri) * 512u;
+                        sm.sx[tid] = tail_xrow[tid];
+                        sm.sx[256 + tid] = tail_xrow[256 + tid];
+                        __syncthreads();
+                        uint32_t tail_acc = 0u;
+                        if (tail_tr < tail_rows) {
+#pragma unroll 1
+                            for (int kt = tail_k_sub16; kt < tail_k64_seg; kt += 16) {
+                                const uint4 wv = w_tail[(size_t(tail_kt64_beg + kt) * size_t(tail_rows)
+                                                         + size_t(tail_tr)) * 4u + size_t(k4)];
+                                const uint32_t* xp0 = sm.sx + kt * 16 + k4;
+                                gr_asym_dp_u8_u4(wv, xp0, tail_acc);
+                            }
+                        }
+                        __syncthreads(); // WAR barrier: retire sm.sx before reusing sm.su
+                        gr_asym_reduce4_u_smem(tail_acc, sm.su);
+                        if (k4 == 0) sm.sr_tail[tail_tr * 16 + tail_k_sub16] = tail_acc;
+                        __syncthreads();
+                        if (tid < tail_rows) {
+                            uint32_t udot = 0u;
+#pragma unroll 1
+                            for (int s = 0; s < 16; ++s) {
+                                udot += sm.sr_tail[tid * 16 + s];
+                            }
+                            const uint32_t t_sum =
+                                w_tail_bias[size_t(tail_ks) * size_t(tail_rows) + size_t(tid)];
+                            const int32_t sdot = int32_t(udot - (t_sum << 7)
+                                                         - (uint32_t(tail_xsum_base[tail_ri]) << 7));
+                            partials[(size_t(tail_ri) * 4u + size_t(tail_ks))
+                                         * size_t(part_stride) + size_t(u4_rows + tid)] =
+                                float(sdot) * (w_tail_scales[tid] * tail_sc_base[tail_ri]);
+                        }
+                        __syncthreads();
                     }
                 }
             }
@@ -3111,6 +3175,10 @@ __device__ __forceinline__ void imma_gr_down_u4_asym_project_r2(const ProjDesc& 
     }
 }
 
+// Fused rows==2 norm+down: 256T, 2-deep weight prefetch, single pair of float
+// accumulators plus s_park/s_proj/s_ep parking -- source-level budget is
+// <= 48 VGPR (4-Cluster) with raw SMEM 2,344 B (see s_proj note below); the
+// exact VGPR count is settled by post-link ELF audit, not by this comment.
 template <int G, bool DO_MOE, bool WRITE_PREV>
 __global__ void __launch_bounds__(256, 4)
 imma_gr_fused_norm_down_u4_asym_r2_kernel(const uint4* __restrict__ w_u4,
@@ -4341,9 +4409,15 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
     const bool fused2_on = imma_gr_u4_asym_fused2_enabled();
     const bool inplace_r = imma_gr_u4_asym_inplace_r_enabled();
     const dim3 down_grid(unsigned((n_act + 15) / 16), 4u, 1u);
+    // rows==2 dedicated grid: main U4 sub-groups only (((n_act/64)*4) x 4 = 64
+    // CTAs at n_act=260, single wave at the <=48 VGPR budget); the 4 U8 tail
+    // CTAs piggyback inside the R==2 kernel (sub_g 0..3), removing the wave.
+    const dim3 down_grid_r2(unsigned((n_act / 64) * 4), 4u, 1u);
 
     // Wave CDM-12B Fast Path: strictly 2 launches for rows in {1, 2} (opt-in via HERD_MUSA_GR_U4_ASYM_FUSED2=1)
-    if (!skip_prep && fused2_on && (rows == 1 || rows == 2) && w_down.n_in == 8192) {
+    // rows==2 with an inject tail stays on the Launch-2 route below (its R==2
+    // kernel piggybacks the tail); the fused r2 kernel has no tail piggyback.
+    if (!skip_prep && fused2_on && (rows == 1 || (rows == 2 && w_down.tail_rows == 0)) && w_down.n_in == 8192) {
         const size_t need_b = part_b + comb_b;
         if (need_b > work_bytes) return false;
         auto* sb = static_cast<uint8_t*>(work_scratch);
@@ -4356,7 +4430,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
 
         if (rows == 2) {
             if (do_moe) {
-                imma_gr_fused_norm_down_u4_asym_r2_kernel<G, true, false><<<down_grid, 256, 0, s>>>(
+                imma_gr_fused_norm_down_u4_asym_r2_kernel<G, true, false><<<down_grid_r2, 256, 0, s>>>(
                     wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias, r_io, nullptr,
                     moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w, moe_combine->inject,
                     w_norm, gr_xn, comb_buf, partials, moe_combine->n_used,
@@ -4365,7 +4439,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
                 upd_inj = moe_combine->inject;
                 update_r = true;
             } else if (write_prev) {
-                imma_gr_fused_norm_down_u4_asym_r2_kernel<G, false, true><<<down_grid, 256, 0, s>>>(
+                imma_gr_fused_norm_down_u4_asym_r2_kernel<G, false, true><<<down_grid_r2, 256, 0, s>>>(
                     wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias, r_io, block_out,
                     nullptr, nullptr, nullptr, nullptr, prev_inj,
                     w_norm, gr_xn, nullptr, partials, 0,
@@ -4374,7 +4448,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
                 upd_inj = prev_inj;
                 update_r = true;
             } else {
-                imma_gr_fused_norm_down_u4_asym_r2_kernel<G, false, false><<<down_grid, 256, 0, s>>>(
+                imma_gr_fused_norm_down_u4_asym_r2_kernel<G, false, false><<<down_grid_r2, 256, 0, s>>>(
                     wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias, r_io, nullptr,
                     nullptr, nullptr, nullptr, nullptr, nullptr,
                     w_norm, gr_xn, nullptr, partials, 0,
@@ -4539,7 +4613,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
             seg_u32, seg_sc, seg_gsum, seg_xsum,
             partials, w_down.n_in, w_down.u4_rows, w_down.tail_rows, part_stride, rows);
     } else if (rows == 2) {
-        imma_gr_down_u4_asym_rN_kernel<G, 2><<<down_grid, 256, 0, s>>>(
+        imma_gr_down_u4_asym_rN_kernel<G, 2><<<down_grid_r2, 256, 0, s>>>(
             wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias,
             seg_u32, seg_sc, seg_gsum, seg_xsum,
             partials, w_down.n_in, w_down.u4_rows, w_down.tail_rows, part_stride, rows);

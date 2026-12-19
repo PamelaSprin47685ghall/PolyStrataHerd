@@ -384,10 +384,15 @@ def rewrite_host_launches(fn_src: str) -> str:
     return "".join(out)
 
 
-def instrument_shared_arrays_in_kernel(kernel_src: str, arena_prefix: str) -> tuple[str, list[str]]:
+def instrument_shared_arrays_in_kernel(
+    kernel_src: str, arena_prefix: str, named_types: str = ""
+) -> tuple[str, list[str]]:
     """Instrument every `__shared__` block inside `kernel_src` into byte-tracked TrackedArena proxies.
 
-    Supports arbitrary names for `union { ... } var;`, `struct { ... } var;`, and 1D/2D `T var[N];`
+    Supports arbitrary names for `union { ... } var;`, `struct { ... } var;`,
+    named aggregates `TYPE var;` / `TYPE var[N];` / `TYPE var[N][M];` (TYPE must have a
+    verbatim union/struct definition in `named_types`; unknown named types stay
+    fail-closed red, never silently skipped), and 1D/2D `T var[N];`
     so we never overfit DevOps's private identifier choices.
     Returns (rewritten_src, list_of_arena_names_created).
     """
@@ -434,6 +439,25 @@ def instrument_shared_arrays_in_kernel(kernel_src: str, arena_prefix: str) -> tu
             out.append(proxy_code)
             continue
 
+        # Case A2: named aggregate `TYPE var;` / `TYPE var[N];` / `TYPE var[N][M];`
+        # (e.g. `__shared__ U4Red256Smem s_red;` with `union U4Red256Smem {...}` in named_types).
+        # Only taken when TYPE has a verbatim union/struct definition in named_types; otherwise
+        # falls through to the plain-array cases / fail-closed raise below.
+        nm_named = re.match(r"^([A-Za-z_]\w*)\s+(\w+)\s*(\[[^\]]*\](?:\s*\[[^\]]*\])?)?$", decl_body)
+        if (
+            nm_named
+            and nm_named.group(1) not in ("union", "struct")
+            and named_types
+            and re.search(rf"(?m)^\s*(?:union|struct)\s+{re.escape(nm_named.group(1))}\s*\{{", named_types)
+        ):
+            _dims = (nm_named.group(3) or "").strip()
+            if _dims and not re.fullmatch(r"\[\s*\w+\s*\](?:\s*\[\s*\w+\s*\])?", _dims):
+                raise AssertionError(
+                    f"Unsupported dimension shape for named __shared__ {decl_body!r} in {arena_prefix}"
+                )
+            out.append(_build_tracked_named_aggregate(named_types, nm_named.group(1), nm_named.group(2), aname, _dims))
+            continue
+
         # Case B: simple 2D array `T name[A][B]`
         m2d = re.match(r"^((?:unsigned\s+|const\s+)?[A-Za-z_]\w*)\s+(\w+)\s*\[([^\]]+)\]\s*\[([^\]]+)\]$", decl_body)
         if m2d:
@@ -457,6 +481,14 @@ def instrument_shared_arrays_in_kernel(kernel_src: str, arena_prefix: str) -> tu
     rewritten = re.sub(r"const\s+uint32_t\s*\*\s*const\s+(xp\w*)\s*=", r"auto \1 =", rewritten)
     rewritten = re.sub(r"const\s+uint32_t\s*\*\s+(xp\w*)\s*=", r"auto \1 =", rewritten)
     rewritten = re.sub(r"const\s+uint32_t\s*\*\s*xp\b", "auto xp", rewritten)
+    # Named-aggregate reduction helpers read via `const float* p = red.f + ...` where `red.f`
+    # is a TrackedArray1D whose `operator+` yields TrackedPtr<T>; relax these locals to `auto`
+    # (member-access source only, never a plain global pointer).
+    rewritten = re.sub(
+        r"const\s+(?:float|uint32_t|unsigned\s+int|uint16_t)\s*\*\s*(p\w*)\s*=\s*(\w+)\.",
+        r"auto \1 = \2.",
+        rewritten,
+    )
     # In MOE GU, `s_ti_u.selected` is read via `const volatile auto& sel = s_ti_u.selected;`
     rewritten = rewritten.replace("const volatile auto& sel = s_ti_u.selected;", "auto& sel = s_ti_u.selected;")
     return rewritten, arena_names
@@ -480,7 +512,9 @@ def _split_top_level_decls(inner: str) -> list[str]:
     return decls
 
 
-def _build_tracked_struct_members(struct_inner: str, arena_expr: str) -> tuple[str, str]:
+def _build_tracked_struct_members(
+    struct_inner: str, arena_expr: str, base_off_expr: str = "size_t(0)"
+) -> tuple[str, str]:
     """Build C++ fields + constructor init for a tracked struct overlaying `arena_expr` at sequential offsets."""
     decls = _split_top_level_decls(struct_inner)
     fields = []

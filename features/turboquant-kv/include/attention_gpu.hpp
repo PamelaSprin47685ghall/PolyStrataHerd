@@ -210,6 +210,7 @@ void attend_selected_turbo3(const float* query, const int8_t* k_codes, const uin
                             const uint8_t* v_blocks, const uint16_t* v_scales, KvCodec codec,
                             const int32_t* ids, const int32_t* counts, int capacity,
                             float* output, int heads, int kv_heads, int tokens, float scale,
-                            float* score, size_t score_floats, void* stream);
+                            float* score, size_t score_floats, void* stream,
+                            int split_room_hint = -1);
 
 }  // namespace herd::turbo3

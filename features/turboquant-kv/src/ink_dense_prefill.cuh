@@ -181,10 +181,12 @@ __global__ void __launch_bounds__(Group*32,2) dense_prefill(Compressed<Layout> c
             const float scale=__expf(peak[j]-m);
             peak[j]=m;
             mass[j]*=scale;
-            if (__any_sync(0xffffffffu,scale!=1.f)) {
-                #pragma unroll
-                for (int n=0;n<16;++n) { acc[n][2*j]*=scale; acc[n][2*j+1]*=scale; }
-            }
+            // Unconditional rescale replaces the warp any-guard (a serial
+            // branch tree on mp_21, CF-07): when scale==1 the multiply is
+            // an exact identity for every bit pattern (incl. inf/nan/-0),
+            // so results stay bit-identical. Prefill path, 0 B SMEM delta.
+            #pragma unroll
+            for (int n=0;n<16;++n) { acc[n][2*j]*=scale; acc[n][2*j+1]*=scale; }
             #pragma unroll
             for (int n=0;n<8;++n) {
                 #pragma unroll

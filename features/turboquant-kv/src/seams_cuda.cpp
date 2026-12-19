@@ -1563,7 +1563,7 @@ bool q4_wo_perhead128_enabled() noexcept {
 
 bool q4_can_perhead128_wo(const Qwen4* e, const Qwen4::Block& b, int n) noexcept {
     if (!e || !q4_wo_perhead128_enabled() || e->opt_.dump || !e->q8_ || !e->qg_ || !b.wo.p) return false;
-    if (n < 1 || n > 8 || e->head_dim_ != 256 || e->n_head_ * e->head_dim_ != int(b.wo.n_in)) return false;
+    if (n < 1 || n > 16 || e->head_dim_ != 256 || e->n_head_ * e->head_dim_ != int(b.wo.n_in)) return false;
     if (&herd_imma_can_perhead128_wo == nullptr || &herd_imma_arm_pending_perhead128 == nullptr) return false;
     return herd_imma_can_perhead128_wo(b.wo.p, int(b.wo.n_in), int(b.wo.n_out), n);
 }
@@ -1701,6 +1701,26 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
         for (int off = 0; off < n; off += chunk) {
             const int m = std::min(chunk, n - off);
             const auto* ai = at ? at + 2 * off : nullptr;
+            // Selected-bucket hint (HERD_MUSA_QSA_SELECTED_BUCKET, default OFF in the
+            // hip launcher): host-resolved upper bound on visible selected keys in
+            // this chunk. sel_count(token) = n_kv when n_kv/idx_block <= top_blocks,
+            // else top_blocks*idx_block + (n_kv % idx_block), with n_kv = pos+off+j+1
+            // (topk kernel writes exactly this; counts stay device-side, no D2H).
+            // at!=nullptr keeps hint=-1 (device positions are not host-visible).
+            int split_room_hint = -1;
+            if (!ai) {
+                const int top_blocks = e->qsa_top_blocks(b.idx_block);
+                int64_t hint = 0;
+                for (int j = 0; j < m; ++j) {
+                    const int64_t n_kv = int64_t(pos) + off + j + 1;
+                    const int64_t cnt = (n_kv / b.idx_block <= top_blocks)
+                        ? n_kv
+                        : int64_t(top_blocks) * b.idx_block + (n_kv % b.idx_block);
+                    if (cnt > hint) hint = cnt;
+                }
+                if (hint > e->qsa_sel_cap_) hint = e->qsa_sel_cap_;
+                split_room_hint = int(hint);
+            }
 #if defined(__MUSA_BUILD__)
             if (qsa_fast_topk_on) {
                 herd::saw4::q4_qsa_score_musa(e->idx_q_ + (row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
@@ -1726,7 +1746,7 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
                     pos + off, m, ai, out + off * hq,
                     heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_,
                     try_ph128_sel ? e->qg_ : nullptr, try_ph128_sel ? e->q8_ : nullptr,
-                    try_ph128_sel ? &ph_done : nullptr);
+                    try_ph128_sel ? &ph_done : nullptr, split_room_hint);
                 if (ph_done) {
                     herd_imma_arm_pending_perhead128(e->att_, e->q8_, int(b.wo.n_in), n, e->st_);
                     *out_ph128_done = true;
@@ -1736,7 +1756,7 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
 #endif
             herd::turbo3::attend_selected_turbo3(q + off * hq, c.k, c.ks, v, c.vs, codec,
                 e->qsa_sel_ids_, e->qsa_sel_count_, e->qsa_sel_cap_, out + off * hq,
-                heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_);
+                heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_, split_room_hint);
         }
         q4trace("qsa", il, n, true, batch);
     } else if (!at && n >= kStageRows && e->score_floats_ >=
@@ -2229,9 +2249,9 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                     if (row_sparse[i]) {
                         auto* pool = b.idx_block > 0 ? static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)) : nullptr;
                         const auto c = q4cache(e, b, r.seq);
-                        for (int j = 0; j < m_slot; j += 2) {
+                        for (int j = 0; j < m_slot; j += 3) {
                             const int row_i = i + j;
-                            const int m = std::min(2, m_slot - j);
+                            const int m = std::min(3, m_slot - j);
                             const auto* ai = at + 2 * row_i;
                             const int room = row_room(r.pos + j, m);
                             q4apply(e, b, c, r.seq, il, row_i, r.pos + j, m, ai, room, pool,
@@ -2248,9 +2268,9 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                 while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
                 auto* pool = b.idx_block > 0 ? static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)) : nullptr;
                 const auto c = q4cache(e, b, r.seq);
-                for (int j = 0; j < m_slot; j += 2) {
+                for (int j = 0; j < m_slot; j += 3) {
                     const int row_i = i + j;
-                    const int m = std::min(2, m_slot - j);
+                    const int m = std::min(3, m_slot - j);
                     const auto* ai = at ? (at + 2 * row_i) : nullptr;
                     const int room = row_room(r.pos + j, m);
                     q4apply(e, b, c, r.seq, il, row_i, r.pos + j, m, ai, room, pool,
@@ -2559,9 +2579,9 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                 if (row_sparse[i]) {
                     auto* pool = b.idx_block > 0 ? static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)) : nullptr;
                     const auto c = q4cache(e, b, r.seq);
-                    for (int j = 0; j < m_slot; j += 2) {
+                    for (int j = 0; j < m_slot; j += 3) {
                         const int row_i = i + j;
-                        const int m = std::min(2, m_slot - j);
+                        const int m = std::min(3, m_slot - j);
                         const auto* ai = at + 2 * row_i;
                         const int room = row_room(r.pos + j, m);
                         store(c, e->k_ + size_t(row_i) * width, e->v_ + size_t(row_i) * width,
@@ -2583,9 +2603,9 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
         int m_slot = 1;
         while (i + m_slot < n && e->rows_of_[i + m_slot].seq == r.seq) ++m_slot;
         auto* pool = b.idx_block > 0 ? static_cast<float*>(e->seq_buf(r.seq, b.idx_pool)) : nullptr;
-        for (int j = 0; j < m_slot; j += 2) {
+        for (int j = 0; j < m_slot; j += 3) {
             const int row_i = i + j;
-            const int m = std::min(2, m_slot - j);
+            const int m = std::min(3, m_slot - j);
             const auto* ai = at + 2 * row_i;
             const int room = row_room(r.pos + j, m);
             const auto c = q4cache(e, b, r.seq);
@@ -2627,7 +2647,7 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
     // Eliminates 10+1 q4_prep_5in1 launches, 10+1 CDM CsFences, and all qg_[Q]/kraw_/v_/idx_kraw_ DRAM round-trips.
     // Skipped under HERD_MUSA_QSA_FP16_KV=1 (herd_imma_qsa_mixed_prep_rN is SAW4-only).
     if (!q4_fp16_kv_active(e))
-    if (qsa_5in1_single_on && saw() && !axes && allow_sparse_fused && (n == 1 || n == 2) &&
+    if (qsa_5in1_single_on && saw() && !axes && allow_sparse_fused && (n >= 1 && n <= 3) &&
         e->head_dim_ == 256 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_) && e->xn_ &&
         (b.idx_block <= 0 || (e->idx_dim_ == 128 && b.idx_block <= 31))) {
         bool hachi_may_run = false;

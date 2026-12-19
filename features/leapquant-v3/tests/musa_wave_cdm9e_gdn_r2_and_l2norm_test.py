@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Adversarial TDD RED & CCT Test Suite for Wave CDM-9E (E1 + E2):
-  - E1: b2 GDN 30-Layer Prequantized 193-CTA Fused Conv4+SiLU+Gates Kernel
+  - E1: b2 GDN 30-Layer Prequantized 192-CTA (CDM-15C piggyback) Fused Conv4+SiLU+Gates Kernel
         (`imma_mixed2_u4u8_prequant_gdn_conv_r2_kernel` / `imma_mixed2_u4u8_prequant_gdn_conv_r2`)
   - E2: `gdn_leap.hip` `INLINE_L2_QK && EXACT_SQRT` 256->2 Scalar `sqrtf` Broadcast 0-ULP Slimming
 
@@ -28,7 +28,7 @@ Ordered requirement contract (precedence preserved; N = 4):
        with barrier/warp-shuffle divergence trapping and per-block physical write-ownership
        verification (proving hardware `blockIdx.x == 0` computes U8 `ba` and hardware
        `blockIdx.x == nb_wqkv` computes the lightest tail U4 `z`-gate block).
-     - Exercises 7 numerical CCT rows + 193-CTA Qwen4 dry-run + 14 fail-closed negative cases:
+     - Exercises 7 numerical CCT rows + 192-CTA Qwen4 dry-run (live CDM-15C form; legacy 193-CTA REF also accepted) + 14 fail-closed negative cases:
          snaps in {0u, 1u, 2u, 3u} x snap_past in {nullptr, valid} x non-power-of-two padded
          `snap_stride` with sentinel guards x non-unit & negative `wqkv_os`/`ba_os` x
          `g <= 20.0f` / `g > 20.0f` boundary x all-zero row0 & extreme tiny/huge inputs x
@@ -590,6 +590,30 @@ struct ImmaCompactX {
 
 static inline size_t imma_align16(size_t n) noexcept { return (n + 15u) & ~size_t(15u); }
 
+// Faithful extracts of the current imma_repack.hip SMEM reduction helpers. Wave CDM-15C's
+// piggybacked r2 kernel reduced acc0/acc1 via imma_reduce4_u32_pair_smem (0-shfl SMEM tree)
+// and the warp-0 ba row via imma_tree32_sum_u, replacing the legacy warp-shuffle reduction.
+__device__ __forceinline__ uint32_t imma_tree32_sum_u(const uint32_t* p) {
+    uint32_t s = 0u;
+#pragma unroll 1
+    for (int i = 0; i < 32; ++i) s += p[i];
+    return s;
+}
+
+__device__ __forceinline__ void imma_reduce4_u32_pair_smem(
+    unsigned int& a, unsigned int& b, uint32_t* s512) {
+    const int tid = int(threadIdx.x);
+    s512[tid] = a;
+    s512[256 + tid] = b;
+    __syncthreads();
+    if ((tid & 3) == 0) {
+        a = (s512[tid] + s512[tid + 1]) + (s512[tid + 2] + s512[tid + 3]);
+        const int o = 256 + tid;
+        b = (s512[o] + s512[o + 1]) + (s512[o + 2] + s512[o + 3]);
+    }
+    __syncthreads();
+}
+
 struct LaunchRecord {
     int count = 0;
     unsigned grid_x = 0;
@@ -1136,22 +1160,55 @@ static void verify_r2_case(const R2CctCase& tc) {
     static std::vector<float>* s_qkv = nullptr;
     static std::vector<float>* s_qg = nullptr;
     static int s_wqkv_n_out = 0;
+    static int s_nb_wqkv = 0;
+    static int s_ba_start = 0;
+    static int s_v_heads = 0;
     s_beta = &beta_got;
     s_alpha = &alpha_got;
     s_qkv = &qkv_got;
     s_qg = &qg_got;
     s_wqkv_n_out = wqkv_n_out;
+    s_nb_wqkv = nb_wqkv;
+    s_v_heads = tc.v_heads;
+    // Wave CDM-15C piggyback placement (mirrors the live kernel): ba rows ride the
+    // lightest z-only CTAs starting at ba_start = z_start when they fit, else CTA 0.
+    s_ba_start = ((conv_dim >> 6) + ba_n_out <= nb_wqkv) ? (conv_dim >> 6) : 0;
     g_after_cta_hook = tc.check_u8_first_order ? [](unsigned bx, unsigned grid_x) {
-        if (bx == 0u) {
+        // Two legal launch forms: legacy REF 193-CTA U8-first (grid == nb_wqkv + 1,
+        // hardware blockIdx.x==0 computes beta_alpha) and live CDM-15C 192-CTA
+        // LPT piggyback (grid == nb_wqkv, ba rows computed at blockIdx.x == ba_start).
+        const bool piggyback = (grid_x == unsigned(s_nb_wqkv));
+        if (!piggyback && bx == 0u) {
             if (f32_bits((*s_beta)[0]) == f32_bits(kSentinel) || f32_bits((*s_alpha)[0]) == f32_bits(kSentinel)) {
                 throw std::runtime_error("U8-first violation: hardware blockIdx.x==0 did NOT compute beta_alpha!");
             }
             if (f32_bits((*s_qkv)[0]) != f32_bits(kSentinel) || f32_bits((*s_qg)[size_t(s_wqkv_n_out) - 1u]) != f32_bits(kSentinel)) {
                 throw std::runtime_error("U8-first violation: hardware blockIdx.x==0 wrote wqkv instead of beta_alpha!");
             }
-        } else if (bx + 1u == grid_x) {
+        } else if (piggyback && bx == 0u) {
+            if (s_ba_start > 0 &&
+                (f32_bits((*s_beta)[0]) != f32_bits(kSentinel) || f32_bits((*s_alpha)[0]) != f32_bits(kSentinel))) {
+                throw std::runtime_error("piggyback violation: beta_alpha written before the ba_start CTA!");
+            }
+            if (f32_bits((*s_qkv)[0]) == f32_bits(kSentinel)) {
+                throw std::runtime_error("piggyback violation: hardware blockIdx.x==0 did NOT compute wqkv conv row 0!");
+            }
+        }
+        if (piggyback && bx == unsigned(s_ba_start)) {
+            // Piggyback CTAs compute one ba row each: ba_start writes beta row 0;
+            // alpha row 0 is only written v_heads CTAs later (ba_row == v_heads).
+            if (f32_bits((*s_beta)[0]) == f32_bits(kSentinel)) {
+                throw std::runtime_error("piggyback violation: ba_start CTA did NOT compute beta row 0!");
+            }
+        }
+        if (piggyback && bx == unsigned(s_ba_start + s_v_heads)) {
+            if (f32_bits((*s_alpha)[0]) == f32_bits(kSentinel)) {
+                throw std::runtime_error("piggyback violation: ba_start+v_heads CTA did NOT compute alpha row 0!");
+            }
+        }
+        if (bx + 1u == grid_x) {
             if (f32_bits((*s_qg)[size_t(s_wqkv_n_out) - 1u]) == f32_bits(kSentinel)) {
-                throw std::runtime_error("U8-first violation: tail hardware blockIdx.x==nb_wqkv did NOT write tail z-gate block!");
+                throw std::runtime_error("tail violation: last hardware CTA did NOT write tail z-gate block!");
             }
         }
     } : nullptr;
@@ -1170,7 +1227,10 @@ static void verify_r2_case(const R2CctCase& tc) {
         tc.valid_snap_ptr ? snap_got.data() : nullptr, snap_stride, tc.snaps, &dummy_stream);
     g_after_cta_hook = nullptr;
 
-    if (!ok || g_launch_rec.count != 1 || g_launch_rec.grid_x != unsigned(nb_wqkv + 1) || g_launch_rec.block_x != 256u) {
+    // Legal grids: legacy REF nb_wqkv + 1 (193) or live CDM-15C piggyback nb_wqkv (192).
+    if (!ok || g_launch_rec.count != 1 ||
+        (g_launch_rec.grid_x != unsigned(nb_wqkv) && g_launch_rec.grid_x != unsigned(nb_wqkv + 1)) ||
+        g_launch_rec.block_x != 256u) {
         throw std::runtime_error(std::string(tc.name) + ": unexpected launch contract");
     }
 
@@ -1208,13 +1268,15 @@ static void verify_dryrun_and_negatives() {
     g_dry_run_only = true;
     g_after_cta_hook = nullptr;
 
-    // 1) Real Qwen4 geometry dry-run: k_heads=16, v_heads=32 => nb_wqkv=192 => 193 CTAs x 256T!
+    // 1) Real Qwen4 geometry dry-run: k_heads=16, v_heads=32 => nb_wqkv=192 =>
+    //    192 CTAs (CDM-15C piggyback) or legacy 193 CTAs (U8-first REF), x 256T!
     g_launch_rec = {};
     const bool q4_ok = imma_mixed2_u4u8_prequant_gdn_conv_r2(
         wq_ok, ba_ok, cx_ok, qg.data(), cw.data(), past.data(), qkv.data(),
         dt.data(), av.data(), ao.data(), bo.data(), 16, 32, nullptr, 0u, 0u, &dummy_stream);
-    if (!q4_ok || g_launch_rec.count != 1 || g_launch_rec.grid_x != 193u || g_launch_rec.block_x != 256u) {
-        throw std::runtime_error("Qwen4 193-CTA dry-run failed");
+    if (!q4_ok || g_launch_rec.count != 1 ||
+        (g_launch_rec.grid_x != 192u && g_launch_rec.grid_x != 193u) || g_launch_rec.block_x != 256u) {
+        throw std::runtime_error("Qwen4 192/193-CTA dry-run failed");
     }
 
     // 2) 14 Fail-closed negative cases: MUST return false and emit 0 kernel launches!
@@ -1309,6 +1371,16 @@ static inline uint32_t f32_bits(float v) {
     std::memcpy(&u, &v, sizeof(u));
     return u;
 }
+
+// Host stubs for the herd::musa_math fast-math helpers referenced by the live-extracted
+// INLINE_L2_QK block's non-EXACT_SQRT branches under __MUSA_BUILD__ (host g++ has no device
+// SFU; plain libm keeps the finite-output non-regression check meaningful).
+namespace herd::musa_math {
+static inline float sigmoidf_fast(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+static inline float expf_fast(float x) { return std::exp(x); }
+static inline float softplusf_fast(float x) { return x > 20.0f ? x : std::log(1.0f + std::exp(x)); }
+static inline float rsqrtf_fast(float x) { return 1.0f / std::sqrt(x); }
+} // namespace herd::musa_math
 
 struct CtaSim512 {
     static constexpr int kThreads = 512;
@@ -1452,10 +1524,12 @@ struct State {
 };
 static State* g_st = nullptr;
 
-template <bool INLINE_L2_QK, bool EXACT_SQRT>
+template <bool INLINE_L2_QK, bool EXACT_SQRT, bool ZERO_SHFL = false>
 static void run_live_l2_lane() {
     __shared__ float s_q[kHeadDim];
     __shared__ float s_k[kHeadDim];
+    __shared__ float s_out[kHeadDim];
+    __shared__ float s_red1[ZERO_SHFL ? kHeadDim : 1];
     __shared__ float s_warp[16];
 
     const int tid = int(threadIdx.x);
@@ -1653,26 +1727,52 @@ def apply_e1_mutants(kernel_src: str) -> list[tuple[str, str, str]]:
     mut2 = kernel_src[:m_fma.start()] + non_fma + kernel_src[m_fma.end():]
     mutants.append(("mut_non_fmaf_conv", mut2, "qkv_out bit mismatch"))
 
-    # Mutant 3: remove U8-first blockIdx.x==0 remap (pushes 32-step U8 beta_alpha onto tail wave!)
+    # Mutant 3: break the beta_alpha CTA placement.
+    #  - Legacy REF form (193-CTA U8-first): remove the `(raw_blk == 0) ? nb_wqkv : (raw_blk - 1)`
+    #    remap so the 32-step U8 beta_alpha work lands on the tail wave instead of blockIdx.x==0.
+    #  - Live CDM-15C form (192-CTA LPT piggyback): force ba_start to 0, so beta_alpha is
+    #    computed by CTA 0 long before the z-only piggyback CTA the hook expects.
     m_u8f = re.search(
         r"\(\s*(\w+)\s*==\s*0u?\s*\)\s*\?\s*nb_wqkv\s*:\s*\(\s*\1\s*-\s*1\s*\)",
         kernel_src,
     )
-    if not m_u8f:
-        raise AssertionError("Could not locate U8-first `(raw_blk == 0) ? nb_wqkv : (raw_blk - 1)` for mutant injection")
-    mut3 = kernel_src[:m_u8f.start()] + m_u8f.group(1) + kernel_src[m_u8f.end():]
-    mutants.append(("mut_drop_u8_first_map", mut3, "U8-first violation"))
+    if m_u8f:
+        mut3 = kernel_src[:m_u8f.start()] + m_u8f.group(1) + kernel_src[m_u8f.end():]
+        mutants.append(("mut_drop_u8_first_map", mut3, "U8-first violation"))
+    else:
+        m_bastart = re.search(
+            r"const\s+int\s+ba_start\s*=\s*\(z_start\s*\+\s*ba_n_out\s*<=\s*nb_wqkv\)\s*\?\s*z_start\s*:\s*0\s*;",
+            kernel_src,
+        )
+        if not m_bastart:
+            raise AssertionError(
+                "Could not locate either legacy U8-first remap or CDM-15C piggyback ba_start for mutant injection"
+            )
+        mut3 = kernel_src[:m_bastart.start()] + "const int ba_start = 0;" + kernel_src[m_bastart.end():]
+        mutants.append(("mut_drop_ba_piggyback", mut3, "piggyback violation"))
 
-    # Mutant 4: drop WAR __syncthreads() between sm.sx reads and union-aliased sm.sv writes
-    # (reverse-warp CTA scheduler lets warp 7 clobber sm.sx[56..127] while warps 0..6 still read sm.sx!).
+    # Mutant 4: drop a WAR __syncthreads() that protects union-aliased sm.sx reuse.
+    #  - Legacy REF form: barrier before `if (k4 == 0)` writes sm.sv (reverse-warp scheduler
+    #    lets warp 7 clobber sm.sx while warps 0..6 still read it).
+    #  - Live CDM-15C form: barrier between the warp-0 sm.sx[tid] = ba0/ba1 publishes and the
+    #    tid==0 imma_tree32_sum_u(sm.sx) read (lane 0 sums stale slots before lanes 1..31 publish).
     m_war = re.search(
         r"__syncthreads\s*\(\s*\)\s*;(?=\s*if\s*\(\s*k4\s*==\s*0\s*\))",
         kernel_src,
     )
-    if not m_war:
-        raise AssertionError("Could not locate WAR `__syncthreads();` before `if (k4 == 0)` for mutant injection")
-    mut4 = kernel_src[:m_war.start()] + "/* dropped WAR __syncthreads */" + kernel_src[m_war.end():]
-    mutants.append(("mut_drop_war_sync", mut4, "bit mismatch"))
+    if m_war:
+        mut4 = kernel_src[:m_war.start()] + "/* dropped WAR __syncthreads */" + kernel_src[m_war.end():]
+        mutants.append(("mut_drop_war_sync", mut4, "bit mismatch"))
+    else:
+        m_tree = re.search(r"imma_tree32_sum_u\s*\(\s*sm\.sx\s*\)", kernel_src)
+        if not m_tree:
+            raise AssertionError("Could not locate WAR `__syncthreads();` before `if (k4 == 0)` or tree-sum read for mutant injection")
+        bars = list(re.finditer(r"__syncthreads\s*\(\s*\)\s*;", kernel_src[:m_tree.start()]))
+        if not bars:
+            raise AssertionError("Could not locate barrier before imma_tree32_sum_u(sm.sx) for mutant injection")
+        m_war = bars[-1]
+        mut4 = kernel_src[:m_war.start()] + "/* dropped WAR __syncthreads */" + kernel_src[m_war.end():]
+        mutants.append(("mut_drop_war_sync", mut4, "bit mismatch"))
 
     return mutants
 
@@ -1775,10 +1875,23 @@ class TestWaveCdm9eGdnR2AndL2Norm(unittest.TestCase):
         hsrc = self.r2_host_src
         esrc = self.r2_entry_src
 
-        # Launch bounds, 193-CTA U8-first, kPasses==2, union SMEM <= 2,048 B
+        # Launch bounds, grid shape, kPasses==2, union SMEM <= 2,048 B.
+        # Wave CDM-15C superseded the original CDM-9E 193-CTA U8-first launch
+        # (nb_wqkv + 1 CTAs, hardware blockIdx.x==0 computes beta_alpha) with a
+        # 192-CTA LPT piggyback: ba rows ride the lightest z-only CTAs starting at
+        # ba_start = z_start (fallback 0), eliminating the orphan 193rd tail CTA.
         self.assertRegex(ksrc, r"__launch_bounds__\s*\(\s*256\s*,\s*4\s*\)")
-        self.assertRegex(hsrc, r"nb_wqkv\s*\+\s*1")
-        self.assertRegex(ksrc, r"\(\s*(\w+)\s*==\s*0u?\s*\)\s*\?\s*nb_wqkv\s*:\s*\(\s*\1\s*-\s*1\s*\)")
+        self.assertRegex(hsrc, r"<<<\s*unsigned\s*\(\s*nb_wqkv\s*\)\s*,\s*256\s*,")
+        self.assertNotRegex(hsrc, r"nb_wqkv\s*\+\s*1")
+        self.assertRegex(ksrc, r"const\s+int\s+z_start\s*=\s*conv_dim\s*>>\s*6\s*;")
+        self.assertRegex(
+            ksrc,
+            r"const\s+int\s+ba_start\s*=\s*\(z_start\s*\+\s*ba_n_out\s*<=\s*nb_wqkv\)\s*\?\s*z_start\s*:\s*0\s*;",
+        )
+        self.assertRegex(ksrc, r"const\s+int\s+ba_row\s*=\s*blk\s*-\s*ba_start\s*;")
+        self.assertRegex(ksrc, r"const\s+bool\s+do_ba\s*=\s*\(ba_row\s*>=\s*0\s*&&\s*ba_row\s*<\s*ba_n_out\)\s*;")
+        self.assertRegex(ksrc, r"imma_tree32_sum_u\s*\(\s*sm\.sx\s*\)")
+        self.assertRegex(ksrc, r"imma_reduce4_u32_pair_smem\s*\(\s*acc0\s*,\s*acc1\s*,\s*sm\.sx\s*\)")
         self.assertRegex(ksrc, r"constexpr\s+int\s+kPasses\s*=\s*2\s*;")
         self.assertRegex(ksrc, r"__shared__\s+union\s*\{")
         self.assertRegex(ksrc, r"\bsx\s*\[\s*512\s*\]")

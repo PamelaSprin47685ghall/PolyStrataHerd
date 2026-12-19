@@ -202,6 +202,351 @@ def is_pos_in_musa_guard(clean_src: str, pos: int, flags: list[bool]) -> bool:
     return flags[line_idx]
 
 
+# --- MUSA-model active-line evaluation (Scheme 1, R3_DOBBY only) -----------
+# Model: __MUSA_BUILD__=1, STRATA_USE_HIP undefined, HERD_IMMA_REPACK_ENGINE=1
+# (the last mirrors seams.cpp:5-6 `#if defined(__MUSA_BUILD__) ||
+# defined(STRATA_USE_HIP)` -> `#define HERD_IMMA_REPACK_ENGINE 1`).
+# build_musa_guard_line_flags above is intentionally left untouched so every
+# other caller keeps its exact historical semantics; only the R3 Dobby hook
+# check uses this model, because the registration block is nested under
+# HERD_IMMA_REPACK_ENGINE and then split by STRATA_USE_HIP (#if/#else).
+_MUSA_PP_BASE_MACROS: dict[str, str] = {
+    "__MUSA_BUILD__": "1",
+    "HERD_IMMA_REPACK_ENGINE": "1",
+}
+
+
+def _parse_pp_int(text: str) -> int | None:
+    t = text.strip().replace("_", "")
+    if not t:
+        return None
+    sign = 1
+    if t[0] in "+-":
+        if t[0] == "-":
+            sign = -1
+        t = t[1:]
+    if not t:
+        return None
+    try:
+        if t.lower().startswith("0x"):
+            digits = ""
+            for ch in t[2:]:
+                if ch in "0123456789abcdefABCDEF":
+                    digits += ch
+                else:
+                    break
+            return sign * int(digits or "0", 16)
+        if len(t) > 1 and t[0] == "0" and t[1].isdigit():
+            digits = ""
+            for ch in t:
+                if ch in "01234567":
+                    digits += ch
+                else:
+                    break
+            return sign * int(digits or "0", 8)
+        digits = ""
+        for ch in t:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            return None
+        return sign * int(digits, 10)
+    except ValueError:
+        return None
+
+
+def _pp_tokenize(expr: str) -> list[str]:
+    tokens: list[str] = []
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if ch.isspace():
+            i += 1
+            continue
+        two = expr[i : i + 2]
+        if two in ("||", "&&", "==", "!=", "<=", ">=", "<<", ">>"):
+            tokens.append(two)
+            i += 2
+            continue
+        if ch in "()!<>+-*/%~?:,":
+            tokens.append(ch)
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < len(expr) and (expr[j].isalnum() or expr[j] == "_"):
+                j += 1
+            tokens.append(expr[i:j])
+            i = j
+            continue
+        if ch.isdigit():
+            j = i + 1
+            while j < len(expr) and (expr[j].isalnum() or expr[j] == "_"):
+                j += 1
+            tokens.append(expr[i:j])
+            i = j
+            continue
+        tokens.append(ch)
+        i += 1
+    return tokens
+
+
+def _pp_macro_value(name: str, macros: dict[str, str], seen: frozenset) -> int:
+    if name == "defined" or name not in macros or name in seen:
+        return 0
+    raw = macros[name].strip()
+    parsed = _parse_pp_int(raw)
+    if parsed is not None:
+        return parsed
+    try:
+        return _eval_pp_tokens(_pp_tokenize(raw), macros, seen | {name})
+    except Exception:
+        return 0
+
+
+def _eval_pp_tokens(tokens: list[str], macros: dict[str, str], seen: frozenset = frozenset()) -> int:
+    pos = [0]
+    prec = {
+        "||": 1, "&&": 2, "|": 3, "^": 4, "&": 5,
+        "==": 6, "!=": 6, "<": 7, ">": 7, "<=": 7, ">=": 7,
+        "<<": 8, ">>": 8, "+": 9, "-": 9, "*": 10, "/": 10, "%": 10,
+    }
+
+    def peek() -> str:
+        return tokens[pos[0]] if pos[0] < len(tokens) else ""
+
+    def take(expected: str | None = None) -> str:
+        tok = peek()
+        if expected is not None and tok != expected:
+            raise ValueError(f"expected {expected!r} got {tok!r}")
+        pos[0] += 1
+        return tok
+
+    def trunc_div(a: int, b: int) -> int:
+        q = abs(a) // abs(b)
+        return q if (a < 0) == (b < 0) else -q
+
+    def apply_op(op: str, a: int, b: int) -> int:
+        if op == "||":
+            return 1 if (a or b) else 0
+        if op == "&&":
+            return 1 if (a and b) else 0
+        if op == "|":
+            return a | b
+        if op == "^":
+            return a ^ b
+        if op == "&":
+            return a & b
+        if op == "==":
+            return 1 if a == b else 0
+        if op == "!=":
+            return 1 if a != b else 0
+        if op == "<":
+            return 1 if a < b else 0
+        if op == ">":
+            return 1 if a > b else 0
+        if op == "<=":
+            return 1 if a <= b else 0
+        if op == ">=":
+            return 1 if a >= b else 0
+        if op == "<<":
+            return 0 if b < 0 else a << b
+        if op == ">>":
+            return 0 if b < 0 else a >> b
+        if op == "+":
+            return a + b
+        if op == "-":
+            return a - b
+        if op == "*":
+            return a * b
+        if op == "/":
+            return 0 if b == 0 else trunc_div(a, b)
+        if op == "%":
+            return 0 if b == 0 else a - trunc_div(a, b) * b
+        raise ValueError(f"bad op {op!r}")
+
+    def parse_primary(depth: int) -> int:
+        if depth > 100:
+            raise ValueError("too deep")
+        tok = take()
+        if tok == "":
+            raise ValueError("unexpected end")
+        if tok == "(":
+            val = parse_expr(depth + 1)
+            take(")")
+            return val
+        if tok == "defined":
+            if peek() == "(":
+                take("(")
+                name = take()
+                take(")")
+            else:
+                name = take()
+            return 1 if name in macros else 0
+        if tok[0].isdigit():
+            val = _parse_pp_int(tok)
+            if val is None:
+                raise ValueError(f"bad int {tok!r}")
+            return val
+        if tok[0].isalpha() or tok[0] == "_":
+            if peek() == "(":
+                # function-like macro invocation: skip args, value 0
+                take("(")
+                nest = 1
+                while nest:
+                    t = take()
+                    if t == "":
+                        raise ValueError("unbalanced paren")
+                    if t == "(":
+                        nest += 1
+                    elif t == ")":
+                        nest -= 1
+                return 0
+            return _pp_macro_value(tok, macros, seen)
+        raise ValueError(f"bad token {tok!r}")
+
+    def parse_unary(depth: int) -> int:
+        if depth > 100:
+            raise ValueError("too deep")
+        tok = peek()
+        if tok in ("!", "~", "-", "+"):
+            take()
+            val = parse_unary(depth + 1)
+            if tok == "!":
+                return 0 if val else 1
+            if tok == "~":
+                return ~val
+            if tok == "-":
+                return -val
+            return val
+        return parse_primary(depth)
+
+    def parse_binary(min_prec: int, depth: int) -> int:
+        lhs = parse_unary(depth)
+        while True:
+            op = peek()
+            if op not in prec or prec[op] < min_prec:
+                return lhs
+            take()
+            rhs = parse_binary(prec[op] + 1, depth + 1)
+            lhs = apply_op(op, lhs, rhs)
+
+    def parse_expr(depth: int) -> int:
+        val = parse_binary(1, depth)
+        if peek() == "?":
+            take()
+            yes = parse_expr(depth + 1)
+            take(":")
+            no = parse_expr(depth + 1)
+            return yes if val else no
+        return val
+
+    result = parse_expr(0)
+    if pos[0] != len(tokens):
+        raise ValueError("trailing tokens")
+    return result
+
+
+def _eval_pp_cond(expr: str, macros: dict[str, str]) -> bool:
+    expr = expr.strip()
+    if not expr:
+        return False
+    try:
+        return _eval_pp_tokens(_pp_tokenize(expr), macros) != 0
+    except Exception:
+        return False
+
+
+def build_musa_active_line_flags(clean_src: str) -> list[bool]:
+    """Per-line flags under the MUSA macro model (see _MUSA_PP_BASE_MACROS).
+
+    Evaluates the full preprocessor conditional stack (#if/#ifdef/#ifndef/
+    #elif/#else/#endif) with a small expression evaluator, tracking #define /
+    #undef along the way (defines only take effect on lines active under the
+    model). A line is flagged iff every enclosing branch is active.
+    """
+    lines = clean_src.splitlines()
+    flags: list[bool] = []
+    macros: dict[str, str] = dict(_MUSA_PP_BASE_MACROS)
+    # stack entries: dict(parent_active, branch_active, any_taken)
+    stack: list[dict[str, bool]] = []
+    re_if = re.compile(r"^\s*#\s*(if|ifdef|ifndef)\b(.*)$")
+    re_elif = re.compile(r"^\s*#\s*elif\b(.*)$")
+    re_else = re.compile(r"^\s*#\s*else\b")
+    re_endif = re.compile(r"^\s*#\s*endif\b")
+    re_define = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(\([^)]*\))?\s*(.*)$")
+    re_undef = re.compile(r"^\s*#\s*undef\s+([A-Za-z_]\w*)")
+
+    def current_active() -> bool:
+        return all(e["branch_active"] for e in stack)
+
+    for line in lines:
+        m_define = re_define.match(line)
+        if m_define and current_active():
+            # function-like definitions are not expanded by the evaluator
+            # beyond defined(); record object-like ones only.
+            if not m_define.group(2):
+                macros[m_define.group(1)] = m_define.group(3).strip()
+            flags.append(current_active())
+            continue
+        m_undef = re_undef.match(line)
+        if m_undef and current_active():
+            macros.pop(m_undef.group(1), None)
+            flags.append(current_active())
+            continue
+
+        m_if = re_if.match(line)
+        if m_if:
+            parent = current_active()
+            kind, cond = m_if.group(1), m_if.group(2).strip()
+            if kind == "ifdef":
+                taken = cond.split()[0] in macros if cond else False
+            elif kind == "ifndef":
+                taken = (cond.split()[0] not in macros) if cond else True
+            else:
+                taken = _eval_pp_cond(cond, macros)
+            branch = bool(parent and taken)
+            stack.append({"parent_active": parent, "branch_active": branch, "any_taken": branch})
+            flags.append(current_active())
+            continue
+
+        m_elif = re_elif.match(line)
+        if m_elif and stack:
+            top = stack[-1]
+            branch = bool(top["parent_active"] and not top["any_taken"] and _eval_pp_cond(m_elif.group(1), macros))
+            top["branch_active"] = branch
+            top["any_taken"] = top["any_taken"] or branch
+            flags.append(current_active())
+            continue
+
+        if re_else.match(line) and stack:
+            top = stack[-1]
+            branch = bool(top["parent_active"] and not top["any_taken"])
+            top["branch_active"] = branch
+            top["any_taken"] = True
+            flags.append(current_active())
+            continue
+
+        if re_endif.match(line) and stack:
+            stack.pop()
+            flags.append(current_active())
+            continue
+
+        flags.append(current_active())
+    return flags
+
+
+def is_pos_in_musa_active(clean_src: str, pos: int, flags: list[bool]) -> bool:
+    if pos < 0:
+        return False
+    line_idx = clean_src.count("\n", 0, pos)
+    if line_idx >= len(flags):
+        return False
+    return flags[line_idx]
+
+
 def _find_matching_delim(src: str, open_idx: int, open_ch: str, close_ch: str) -> int:
     depth = 0
     i = open_idx
@@ -223,6 +568,87 @@ def _find_matching_delim(src: str, open_idx: int, open_ch: str, close_ch: str) -
         if c == open_ch:
             depth += 1
         elif c == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _find_matching_pp_delim(src: str, open_idx: int) -> int:
+    """Preprocessor-aware fallback for `_find_matching_delim` on `{`/`}`.
+
+    Real seams code contains function bodies whose braces are opened/closed
+    across `#if`/`#else` arms, e.g.::
+
+        #if defined(__MUSA_BUILD__)
+            if (!kquant && !q8_fast) {
+        #else
+            if (!kquant && (...)) {
+        #endif
+                original_lin(...);
+                return;
+            }
+
+    Each arm textually opens one `{` while both arms share a single closing
+    `}` after `#endif`, so naive depth counting ends one brace short and
+    `extract_function` returns None (observed on seams.cpp `lin_raw`, whose
+    `#if defined(__MUSA_BUILD__)`/`#else` kquant guard leaves a residual
+    depth of 1 at the next top-level definition).
+
+    Model: track a stack of `[entry_depth, max_arm_depth]` frames. On
+    `#elif`/`#else`, folding the finished arm's maximum depth into the frame
+    and resetting depth to the entry depth emulates "only one arm compiles".
+    On `#endif`, depth becomes the maximum over all arms (the arms share the
+    post-`#endif` code, so the deepest arm's continuation is the sound
+    textual successor). Returns the index of the `}` that brings every arm's
+    depth to zero, or -1 if never balanced (fail-closed, same as primary).
+    """
+    depth = 0
+    stack: list[list[int]] = []
+    i = open_idx
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == '"' or c == "'":
+            q = c
+            i += 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if src[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == "\n":
+            j = i + 1
+            while j < n and src[j] in " \t":
+                j += 1
+            if j < n and src[j] == "#":
+                eol = src.find("\n", j)
+                eol = n if eol < 0 else eol
+                toks = src[j + 1 : eol].strip().split()
+                kw = toks[0] if toks else ""
+                if kw in ("if", "ifdef", "ifndef"):
+                    stack.append([depth, depth])
+                elif kw in ("elif", "else"):
+                    if stack:
+                        frame = stack[-1]
+                        frame[1] = max(frame[1], depth)
+                        depth = frame[0]
+                elif kw == "endif":
+                    if stack:
+                        frame = stack.pop()
+                        depth = max(frame[1], depth)
+                i = j
+                continue
+            i += 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
             depth -= 1
             if depth == 0:
                 return i
@@ -266,6 +692,11 @@ def extract_function(clean_src: str, name: str) -> FuncSpan | None:
             if "->" not in between and "noexcept" not in between:
                 continue
         brace_close = _find_matching_delim(clean_src, brace_open, "{", "}")
+        if brace_close < 0:
+            # Braces may be split across #if/#else arms sharing one `}` after
+            # #endif (seams.cpp lin_raw kquant guard); replay with the PP-aware
+            # depth model so such definitions extract instead of returning None.
+            brace_close = _find_matching_pp_delim(clean_src, brace_open)
         if brace_close < 0:
             continue
         # Backtrack up to 6 lines for `template<...>`, `__global__`, `__launch_bounds__`
@@ -682,6 +1113,7 @@ def audit_m10s2_repo(hpp_src: str, hip_src: str, seams_src: str) -> list[Finding
     hpp_musa = build_musa_guard_line_flags(hpp)
     hip_musa = build_musa_guard_line_flags(hip)
     seams_musa = build_musa_guard_line_flags(seams)
+    seams_musa_active = build_musa_active_line_flags(seams)
 
     def add(rule_id: str, detail: str) -> None:
         findings.append(Finding(rule_id, detail))
@@ -1069,10 +1501,25 @@ def audit_m10s2_repo(hpp_src: str, hip_src: str, seams_src: str) -> list[Finding
             add("R3_KERNEL_EXACT_PACK_AND_ZERO_ROW", f"missing: {', '.join(bad_p)}")
 
     # R3_DOBBY_HOOK_EXACT_SYMBOL
-    m_hook = re.search(rf'"{re.escape(EXACT_EH_CONCAT_MANGLED)}"', seams)
+    # The registration sits inside `#if defined(HERD_IMMA_REPACK_ENGINE)`
+    # (defined when __MUSA_BUILD__ || STRATA_USE_HIP) and is then split by
+    # `#if defined(STRATA_USE_HIP)` ... `#else` ..., so under a MUSA build
+    # the compiled line is the non-HIP (#else) arm. Checking only the first
+    # textual match (the HIP arm) false-negatives. Evaluate every match
+    # under the MUSA macro model and require at least one active line that
+    # also carries the seam name on the same line.
+    _hook_lines = seams.splitlines()
+    _hook_ok = False
+    for m_hook in re.finditer(rf'"{re.escape(EXACT_EH_CONCAT_MANGLED)}"', seams):
+        if not is_pos_in_musa_active(seams, m_hook.start(), seams_musa_active):
+            continue
+        _line_idx = seams.count("\n", 0, m_hook.start())
+        _line_text = _hook_lines[_line_idx] if _line_idx < len(_hook_lines) else ""
+        if "q4_mtp_eh_concat_seam" in _line_text:
+            _hook_ok = True
+            break
     if (
-        not m_hook
-        or not is_pos_in_musa_guard(seams, m_hook.start(), seams_musa)
+        not _hook_ok
         or "q4_mtp_eh_concat_seam" not in seams
         or "original_q4_mtp_eh_concat" not in seams
     ):

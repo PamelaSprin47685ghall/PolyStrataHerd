@@ -1967,6 +1967,9 @@ imma_u4_c64_fw512_sk2_inline_q81_4096_r1_kernel(const uint4* __restrict__ w_u4,
     }
 }
 
+struct HerdQRow2v { float sc; uint32_t su; };
+static_assert(sizeof(HerdQRow2v) == 8, "HerdQRow2v must be 8B by-value return (no hidden ptr)");
+
 __global__ void __launch_bounds__(512, 2)
 imma_u4_c64_fw512_sk2_inline_q81_4096_r2_kernel(const uint4* __restrict__ w_u4,
                                                 const float* __restrict__ w_scales,
@@ -1994,7 +1997,7 @@ imma_u4_c64_fw512_sk2_inline_q81_4096_r2_kernel(const uint4* __restrict__ w_u4,
 
     float xsc0 = 0.0f, xsc1 = 0.0f;
     uint32_t xsu0 = 0u, xsu1 = 0u;
-    auto quant_row = [&](int r_slot, float& out_sc, uint32_t& out_su) {
+    auto quant_row = [&](int r_slot) -> HerdQRow2v {
         const int r_src = (r_slot < rows) ? r_slot : 0;
         const block_q8_1& blk = xb[size_t(r_src) * 128u + size_t(tid >> 2)];
         const float d = __half2float(__low2half(blk.ds));
@@ -2002,7 +2005,7 @@ imma_u4_c64_fw512_sk2_inline_q81_4096_r2_kernel(const uint4* __restrict__ w_u4,
         const uint32_t q0 = *reinterpret_cast<const uint32_t*>(qp + 0);
         const uint32_t q1 = *reinterpret_cast<const uint32_t*>(qp + 4);
         const float row_amax = u4_block_max_512_shfl(float(max(word_max_abs(q0), word_max_abs(q1))) * fabsf(d), s_wmax);
-        out_sc = (row_amax > 0.0f) ? (row_amax * (1.0f / 127.0f)) : 0.0f;
+        const float os_c = (row_amax > 0.0f) ? (row_amax * (1.0f / 127.0f)) : 0.0f;
         const float ratio = (row_amax > 0.0f) ? (d * (127.0f / row_amax)) : 0.0f;
         uint32_t* dst = sx + r_slot * 1024;
         uint32_t lsum = 0u;
@@ -2022,10 +2025,11 @@ imma_u4_c64_fw512_sk2_inline_q81_4096_r2_kernel(const uint4* __restrict__ w_u4,
             dst[tid * 2 + 1] = 0x80808080u;
             lsum = 8u * 128u;
         }
-        out_su = u4_block_sum_512_shfl(lsum, s_wsum);
+        const uint32_t os_u = u4_block_sum_512_shfl(lsum, s_wsum);
+        return {os_c, os_u};
     };
-    quant_row(0, xsc0, xsu0);
-    quant_row(1, xsc1, xsu1);
+    const auto qr0 = quant_row(0); xsc0 = qr0.sc; xsu0 = qr0.su;
+    const auto qr1 = quant_row(1); xsc1 = qr1.sc; xsu1 = qr1.su;
 
     const uint4* wp = w_u4 + size_t(b64) * 32u * 256u + size_t(half * 16) * 256u + size_t(l256);
     unsigned int acc0 = 0u, acc1 = 0u;
@@ -4796,6 +4800,24 @@ inline bool imma_musa_wo_slc_direct_enabled() noexcept {
     return enabled;
 }
 
+// Wave X43: Fail-closed opt-in toggle for the native-IMMA PerHead128 WO kernel
+// (imma_u4_c64_perhead128_souter_imma_n8_kernel). Default OFF (unset/""/"0" -> false,
+// "1" -> true, any other value aborts) because its whole-segment fmaf accumulation can
+// differ from the dp4a kernels by a few ULP; turn on only after S80 A/B.
+inline bool imma_musa_wo_perhead128_imma_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_WO_PERHEAD128_IMMA");
+        if (!v || !v[0] || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "[herd-imma] invalid HERD_MUSA_WO_PERHEAD128_IMMA='%s' "
+                     "(expected 1|0); refusing to guess\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
 __device__ __forceinline__ void u4_quant_h512_256t(const float* __restrict__ h_row_ptr,
                                                    uint32_t* __restrict__ sh,
                                                    float* __restrict__ s_wmax,
@@ -5264,13 +5286,8 @@ imma_u4_moe_decode_down_zerosync_combine_kernel(
         const auto* p = id < 0 ? nullptr : static_cast<const uint8_t*>(d_slots_layer[id]);
         weights[tid] = p ? p + down_off : nullptr;
     }
-#if defined(__MUSA_ARCH__)
-    if (tid < Rows) shared_gate[tid] = herd::musa_math::sigmoidf_fast(sg[tid]);
-    if (tid < Rows * 4) inject[tid] = 2.f * herd::musa_math::sigmoidf_fast(prev_inj[tid] * 0.25f);
-#else
-    if (tid < Rows) shared_gate[tid] = 1.f / (1.f + expf(-sg[tid]));
-    if (tid < Rows * 4) inject[tid] = 2.f * (1.f / (1.f + expf(-prev_inj[tid] * 0.25f)));
-#endif
+    if (tid < Rows) shared_gate[tid] = 1.0f / (1.0f + expf(-sg[tid]));
+    if (tid < Rows * 4) inject[tid] = 2.0f * (1.0f / (1.0f + expf(-(prev_inj[tid] * 0.25f))));
     if constexpr (Rows == 2) {
         // Match slots, not probabilities: overlapping routes can have different
         // activations and must be accumulated in the second row's own order.
@@ -5775,9 +5792,9 @@ imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
                                               const uint8_t* __restrict__ sh_up_base, size_t sh_u_sc_off, size_t sh_u_su_off,
                                               float* __restrict__ sh_h_buf, float sh_clamp, float sh_g_scale, float sh_u_scale,
                                               int sh_n_ff = 512) {
-    static_assert(R == 2 || R == 4 || R == 8);
+    static_assert(R == 2 || R == 3 || R == 4 || R == 8);
     static_assert(!SPLIT_PROJ || R == 2);
-    constexpr int kSubR = (R == 2) ? 2 : 4;
+    constexpr int kSubR = (R <= 3) ? 2 : 4;
     constexpr int kSxWords = 512;
     constexpr int kMaxSlots = R * 8;
     const int b32 = int(blockIdx.x); // 0..15 (32 rows/CTA)
@@ -6615,9 +6632,9 @@ imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
     // Wave L5 + Wave M4-E2 + Wave M7-A: Ping-pong 2-deep (strictly 2x uint4 = 8 VGPR: w0/w1 across b64_0 & b64_1) +
     //   SMEM s_hsc/s_hsu + uint64_t dst_pack + 4-row chunking + epilogue pointer/scalar sinking +
     //   per-uint32 in-place nibble unpack + R==2 single-iteration path + __launch_bounds__(256, R==2 ? 4 : 3)!
-    static_assert(R == 2 || R == 4 || R == 8);
+    static_assert(R == 2 || R == 3 || R == 4 || R == 8);
     static_assert(!SERIAL_TILE || R == 2);
-    constexpr int kSubR = (R == 2) ? 2 : 4;
+    constexpr int kSubR = (R <= 3) ? 2 : 4;
     constexpr int kMaxSlots = R * 8;
     const int bx = int(blockIdx.x);
     // Wave M10-R1a (Shared-First LPT): map Shared to blockIdx.y == 0, routed to by - 1 in [0..rr-1].
@@ -6764,6 +6781,11 @@ imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
             } else if (m_sub >= 2) {
                 sh[tid] = h_u32_preq[size_t(idx1) * 128u + size_t(tid - 128)];
             }
+            // Retire s_ti reads before tid0 publishes s_hsc/s_hsu below: route.ep
+            // (hsc/hsu right after selected) overlaps ids[] in the route union, so
+            // publishing scales before this barrier would clobber ids yet to be read
+            // by the cnt scan (token0 CTAs still scanning token1 slots 2..5).
+            __syncthreads();
             if (tid == 0) {
                 s_hsc[0] = h_sc_preq[idx0];
                 s_hsu[0] = h_su_preq[idx0];
@@ -6772,6 +6794,8 @@ imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
                     s_hsu[1] = h_su_preq[idx1];
                 }
             }
+            // The barrier above already retired s_ti; this barrier publishes
+            // s_hsc/s_hsu before the s_ti_u.selected write below reuses ids[].
             __syncthreads(); // Retire s_ti reads before s_ti_u.selected write below!
         } else {
             const float* h_base = is_sh ? sh_h_buf : h_buf;
@@ -6991,7 +7015,7 @@ imma_u4_moe_decode_gu_sk2_dedup_subr2_rN_256_kernel(const void* const* __restric
                                                     const uint8_t* __restrict__ sh_up_base, size_t sh_u_sc_off, size_t sh_u_su_off,
                                                     float* __restrict__ sh_h_buf, float sh_clamp, float sh_g_scale, float sh_u_scale,
                                                     int sh_n_ff = 512) {
-    static_assert(R == 4 || R == 8);
+    static_assert(R == 3 || R == 4 || R == 8);
     constexpr int kSubR = 2;
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
     // Wave R19-B2b: 1-pass 4 KiB LDS (512 u32/row x 2 rows) eliminates 2x swap barriers per chunk on gfx1030.
@@ -7021,8 +7045,10 @@ imma_u4_moe_decode_gu_sk2_dedup_subr2_rN_256_kernel(const void* const* __restric
             unsigned int sp_u[kSubR * 32];
         } sp;
     } sm;
+    // R==3: selected is 120 B > ids[24] (96 B); pad ids to 30 words so union size stays exact.
+    constexpr int kTiWords = (kMaxSlots > 30) ? kMaxSlots : 30;
     alignas(8) __shared__ union {
-        int32_t ids[kMaxSlots];
+        int32_t ids[kTiWords];
         struct {
             const float* wg_sc;
             const uint32_t* wg_sum;
@@ -7044,7 +7070,7 @@ imma_u4_moe_decode_gu_sk2_dedup_subr2_rN_256_kernel(const void* const* __restric
             int b32_eff;
         } selected;
     } s_ti_u;
-    static_assert(sizeof(s_ti_u) == sizeof(int32_t) * kMaxSlots, "GU routing scratch must not grow");
+    static_assert(sizeof(s_ti_u) == sizeof(int32_t) * kTiWords, "GU routing scratch must not grow");
     auto& s_ti = s_ti_u.ids;
 
     if (!is_sh) {
@@ -7435,7 +7461,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr2_rN_inline_q512_kernel(const void* cons
                                                                 const float* __restrict__ h_sc_preq = nullptr,
                                                                 const uint32_t* __restrict__ h_su_preq = nullptr,
                                                                 int sh_n_ff = 512) {
-    static_assert(R == 4 || R == 8);
+    static_assert(R == 3 || R == 4 || R == 8);
     constexpr int kSubR = 2;
     constexpr int kMaxSlots = R * 8;
     const int bx = int(blockIdx.x);
@@ -13615,7 +13641,7 @@ static inline void imma_launch_moe_dedup_subr2_compute(
     const uint8_t* sh_u, size_t sh_u_sc, size_t sh_u_su,
     float* sh_h, float sh_cl, float sh_gs, float sh_us,
     cudaStream_t st) {
-    static_assert(R == 4 || R == 8);
+    static_assert(R == 3 || R == 4 || R == 8);
     (void)y_gu;
     (void)y_dn;
     // Wave M10-R1a: Split Shared into (n+1)>>1 2-row slots placed first (blockIdx.y in [0, sh_slots)):
@@ -13647,11 +13673,14 @@ static inline void imma_launch_moe_dedup_subr2_compute(
     };
     if (layout & 1u) launch_gu(std::true_type{});
     else launch_gu(std::false_type{});
-    if ((!append_sh || sh_n_ff == 512) && imma_musa_moe_dedup_down_r64_enabled() &&
-        imma_launch_moe_dedup_down_r64<R>(
-            d_slots_layer, info, ids_use, shared_append, append_sh,
-            h_buf, d_buf, n, rr, st)) {
-        return;
+    // R==3: down_r64 kernel supports only R in {2,4,8}; skip via compile-time guard.
+    if constexpr (R != 3) {
+        if ((!append_sh || sh_n_ff == 512) && imma_musa_moe_dedup_down_r64_enabled() &&
+            imma_launch_moe_dedup_down_r64<R>(
+                d_slots_layer, info, ids_use, shared_append, append_sh,
+                h_buf, d_buf, n, rr, st)) {
+            return;
+        }
     }
     int dev_preq = 0;
     uint8_t* h_preq_sb = (imma_musa_moe_down_prequant_enabled() && cudaGetDevice(&dev_preq) == cudaSuccess)
@@ -14732,14 +14761,17 @@ static inline void imma_launch_moe_dedup_rN(const void* const* d_slots_layer,
             imma_u4_route_top8_batch_kernel<<<unsigned(n), 256, 0, st>>>(
                 inline_route->rl, inline_route->n_expert, inline_route->d_ids, inline_route->d_wts);
         }
-        if (imma_try_launch_moe_dedup_per32<R>(
-                d_slots_layer, info, cx, ids_use, shared_append, append_sh, run_sh_gu,
-                d_buf, n, rr, clamp_limit,
-                sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
-                sh_cl, sh_gs, sh_us, r2_layout, gu_only, st)) {
-            return;
+        // R==3: per32 kernels support only R in {2,4,8}; skip via compile-time guard.
+        if constexpr (R != 3) {
+            if (imma_try_launch_moe_dedup_per32<R>(
+                    d_slots_layer, info, cx, ids_use, shared_append, append_sh, run_sh_gu,
+                    d_buf, n, rr, clamp_limit,
+                    sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
+                    sh_cl, sh_gs, sh_us, r2_layout, gu_only, st)) {
+                return;
+            }
         }
-        if constexpr (R >= 4) {
+        if constexpr (R >= 3) {
             if (imma_musa_moe_dedup_subr2_enabled()) {
                 imma_launch_moe_dedup_subr2_compute<R>(
                     d_slots_layer, info, cx, ids_use, shared_append, append_sh, run_sh_gu,
@@ -14778,11 +14810,14 @@ static inline void imma_launch_moe_dedup_rN(const void* const* d_slots_layer,
     if constexpr (R == 2) {
         if (gu_only) return;
     }
-    if (imma_musa_moe_dedup_down_r64_enabled() &&
-        imma_launch_moe_dedup_down_r64<R>(
-            d_slots_layer, info, ids_use, shared_append, append_sh,
-            h_buf, d_buf, n, rr, st)) {
-        return;
+    // R==3: down_r64 kernel supports only R in {2,4,8}; skip via compile-time guard.
+    if constexpr (R != 3) {
+        if (imma_musa_moe_dedup_down_r64_enabled() &&
+            imma_launch_moe_dedup_down_r64<R>(
+                d_slots_layer, info, ids_use, shared_append, append_sh,
+                h_buf, d_buf, n, rr, st)) {
+            return;
+        }
     }
     uint32_t* h_u32_preq_r2 = nullptr;
     float* h_sc_preq_r2 = nullptr;
@@ -16440,12 +16475,12 @@ u3_quant_f32_r4_step0(const float* __restrict__ x_f32, int row_base, int rem,
     }
     // Deferred step-0 write after all 0-shfl reductions retire sx[0..255].
     // Inactive rows hold 0x80808080u in p1..p3 and sxs=0u so R==4 K-loop is 100% branchless!
-    if (tid < 32 && (tid >> 3) >= rem) sxs[tid] = 0u;
+    if (tid < 32 && (tid >> 3) >= rem && (tid >> 3) < 4) sxs[tid] = 0u;
     if (my_c == 0) {
         sx[0 * 132 + dst_off] = p0_0;
         sx[1 * 132 + dst_off] = p1_0;
         sx[2 * 132 + dst_off] = p2_0;
-        sx[3 * 132 + dst_off] = p3_0;
+        if (3 < rem) sx[3 * 132 + dst_off] = p3_0;
     }
     // Park CTA-uniform row scales in retired s_wmax[0..3] (0 extra SMEM, kills cross-loop xsc0..3 VGPRs!).
     if (tid == 0) {
@@ -16470,7 +16505,7 @@ u3_swap_f32_r4_step(int next_step, int rem, uint32_t* sx,
         sx[0 * 132 + dst_off] = use_hi ? p0_1 : p0_0;
         sx[1 * 132 + dst_off] = use_hi ? p1_1 : p1_0;
         sx[2 * 132 + dst_off] = use_hi ? p2_1 : p2_0;
-        sx[3 * 132 + dst_off] = use_hi ? p3_1 : p3_0;
+        if (3 < rem) sx[3 * 132 + dst_off] = use_hi ? p3_1 : p3_0;
     }
     __syncthreads(); // Convergent RAW barrier: next step sx ready!
 }
@@ -16596,7 +16631,7 @@ u3_load_prequant_r4_tile(const uint32_t* __restrict__ x_u32, int row_base, int r
         const uint32_t* row = x_u32 + size_t(row_base + ri) * 512u;
         sx[dst] = row[src];
         sx[dst + 1] = row[src + 1];
-    } else {
+    } else if (ri < 4) {
         sx[dst] = 0x80808080u;
         sx[dst + 1] = 0x80808080u;
     }
@@ -16636,7 +16671,7 @@ imma_u3_g256_dense_rN_argmax_kernel(const uint4* __restrict__ w_u4,
                                     float* __restrict__ bsum,
                                     int num_blocks, int logical_n_out,
                                     int total_rows, float out_scale) {
-    static_assert(R == 2 || R == 4);
+    static_assert(R == 2 || R == 3 || R == 4);
     const int tid = int(threadIdx.x);
     const int b64 = SWIZZLE_XY ? int(blockIdx.y) : int(blockIdx.x);
     const int row_base = (SWIZZLE_XY ? int(blockIdx.x) : int(blockIdx.y)) * R;
@@ -16645,10 +16680,10 @@ imma_u3_g256_dense_rN_argmax_kernel(const uint4* __restrict__ w_u4,
 
     const int k4 = tid & 3;
     constexpr int kRowStride = (R == 2) ? 260 : 132;
-    constexpr bool kCheckRem = (R != 4);
+    constexpr bool kCheckRem = (R == 2);
 
     __shared__ union {
-        uint32_t sx[R * kRowStride];
+        uint32_t sx[(R == 2 ? R : 4) * kRowStride];
         struct {
             float sr[256];
             float sm[64];
@@ -16659,7 +16694,7 @@ imma_u3_g256_dense_rN_argmax_kernel(const uint4* __restrict__ w_u4,
             int32_t i_all;
         } ep;
     } u;
-    __shared__ uint32_t sxs[R * 8];
+    __shared__ uint32_t sxs[(R == 2 ? R : 4) * 8];
     __shared__ union {
         float s_wmax[8];
         uint32_t s_wsum[8];
@@ -16758,7 +16793,7 @@ imma_u3_g256_dense_rN_argmax_kernel(const uint4* __restrict__ w_u4,
                 }
             }
         }
-        if constexpr (R == 4) {
+        if constexpr (R >= 3) {
             if (step + 1 < 4) {
                 if constexpr (INLINE_F32) {
                     u3_swap_f32_r4_step(step + 1, R, u.sx,
@@ -16861,11 +16896,10 @@ imma_u3_g256_dense_rN_argmax_kernel(const uint4* __restrict__ w_u4,
     };
 #pragma unroll 1
     for (int ri = 0; ri < e_rem; ++ri) {
-        float acc_v = (ri == 0) ? acc0 : acc1;
-        if constexpr (R == 4) {
-            if (ri == 2) acc_v = acc2;
-            else if (ri == 3) acc_v = acc3;
-        }
+        float acc_v = acc0;
+        if constexpr (R >= 2) { if (ri == 1) acc_v = acc1; }
+        if constexpr (R >= 3) { if (ri == 2) acc_v = acc2; }
+        if constexpr (R >= 4) { if (ri == 3) acc_v = acc3; }
         const float row_xsc = INLINE_F32 ? rw.s_wmax[ri] : x_scales[e_rbase + ri];
         emit_row(ri, acc_v, row_xsc, ri + 1 < e_rem);
     }
@@ -18595,7 +18629,7 @@ imma_u3_g256_dense_rN_argmax_range_kernel(const uint4* __restrict__ w_u4,
                                           float* __restrict__ bsum,
                                           int block_start, int num_blocks,
                                           int logical_n_out, int total_rows, float out_scale) {
-    static_assert(R == 2 || R == 4);
+    static_assert(R == 2 || R == 3 || R == 4);
     const int tid = int(threadIdx.x);
     const int local_b = int(blockIdx.x);
     const int glob_b64 = block_start + local_b;
@@ -18606,10 +18640,10 @@ imma_u3_g256_dense_rN_argmax_range_kernel(const uint4* __restrict__ w_u4,
     const int k4 = tid & 3;
     // Wave M10-A4 + Wave X2: 0-shfl + SFU + 0 B SMEM growth (reclaims 512 B implicit shfl SMEM!).
     constexpr int kRowStride = (R == 2) ? 260 : 132;
-    constexpr bool kCheckRem = (R != 4);
+    constexpr bool kCheckRem = (R == 2);
 
     __shared__ union {
-        uint32_t sx[R * kRowStride];
+        uint32_t sx[(R == 2 ? R : 4) * kRowStride];
         struct {
             float sr[256];
             float sm[64];
@@ -18620,7 +18654,7 @@ imma_u3_g256_dense_rN_argmax_range_kernel(const uint4* __restrict__ w_u4,
             int32_t i_all;
         } ep;
     } u;
-    __shared__ uint32_t sxs[R * 8];
+    __shared__ uint32_t sxs[(R == 2 ? R : 4) * 8];
     __shared__ int32_t s_ep[6]; // Wave X7-C: +24 B SMEM
     __shared__ uint64_t s_ptrs[2]; // Wave X8-B1: +16 B SMEM (R=2: 2184<=2208 B, R=4: 2280<=2304 B), parks x_u32/w_meta!
     uint32_t q_hi0 = 0x80808080u, q_hi1 = 0x80808080u;
@@ -18686,7 +18720,7 @@ imma_u3_g256_dense_rN_argmax_range_kernel(const uint4* __restrict__ w_u4,
                 }
             }
         }
-        if constexpr (R == 4) {
+        if constexpr (R >= 3) {
             if (step + 1 < 4) {
                 __syncthreads();
                 u3_load_prequant_r4_tile(reinterpret_cast<decltype(x_u32)>(s_ptrs[0]),
@@ -23516,6 +23550,100 @@ imma_u4_c64_perhead128_256cta_slc_rN_kernel(const uint4* __restrict__ w_u4,
     }
 }
 
+#if defined(__MUSA_BUILD__)
+// Wave X43: 0-barrier native-IMMA PerHead128 WO kernel (R in {2,4,8,16}, 128T, grid=n_pad>>4).
+// Fragment machinery mirrors the proven souter IMMA decode (act_a/act_b supply pattern and the
+// w0e/w0o nibble-plane split) over per-128 segments: acc is segment-local int32, the segment
+// integer correction applies a redundant in-kernel W(mr,seg) nibble sum (4 uint4 per row per
+// segment tile) plus the producer h_bias term, and h_scale is applied per segment via fmaf;
+// the IMMA fragment already places (mr, r) on the owning lane, so there is no cross-lane
+// reduction and no SMEM. No block barriers in the K-loop (none at all), no warp
+// shuffles, no atomics. NOTE: float accumulation is whole-segment (one fmaf per segment)
+// whereas the dp4a kernels accumulate per-lane partials, so results can differ by a few ULP
+// from imma_u4_c64_perhead128_256cta_{slc_,}rN_kernel; this path therefore stays opt-in
+// (HERD_MUSA_WO_PERHEAD128_IMMA, default OFF) pending S80 A/B.
+template <int R>
+__global__ void __launch_bounds__(128, 4)
+imma_u4_c64_perhead128_souter_imma_n8_kernel(const uint4* __restrict__ w_u4,
+                                             const float* __restrict__ w_scales,
+                                             const uint32_t* __restrict__ x_u32,
+                                             const float* __restrict__ h_scale,
+                                             const int32_t* __restrict__ h_bias,
+                                             float* __restrict__ y,
+                                             int n_in, int logical_n_out, int rows, float out_scale) {
+    static_assert(R == 2 || R == 4 || R == 8 || R == 16);
+    constexpr int NB = (R >= 8) ? (R >> 3) : 1;
+    const int tid = int(threadIdx.x);
+    const int sub_base = int(blockIdx.x);
+    const int k128_n = n_in >> 7;
+    const int ku32 = n_in >> 2;
+    const int b64 = sub_base >> 2;
+    const int sub0 = sub_base & 3;
+    const uint4* wp = w_u4 + (size_t(b64) * size_t(k128_n) * 4u + size_t(sub0)) * 64u + size_t(tid & 63);
+    const bool act_a = (tid < 64);
+    const bool act_b = (tid < 32);
+    const int b_c8 = tid >> 2;
+    const int b_k4 = tid & 3;
+    const int mr = sub_base * 16 + (tid >> 3);
+    const int r_local = tid & 7;
+    float facc[NB];
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb) facc[nb] = 0.0f;
+    uint4 wc = (k128_n > 0 && act_a) ? wp[0] : make_uint4(0u, 0u, 0u, 0u);
+    for (int kt = 0; kt < k128_n; ++kt) {
+        uint4 wn = (kt + 1 < k128_n && act_a) ? wp[size_t(kt + 1) * 256u] : make_uint4(0u, 0u, 0u, 0u);
+        const uint32_t w0e = wc.x & 0x0F0F0F0Fu, w0o = (wc.x >> 4) & 0x0F0F0F0Fu;
+        const uint32_t w1e = wc.y & 0x0F0F0F0Fu, w1o = (wc.y >> 4) & 0x0F0F0F0Fu;
+        const uint32_t w2e = wc.z & 0x0F0F0F0Fu, w2o = (wc.z >> 4) & 0x0F0F0F0Fu;
+        const uint32_t w3e = wc.w & 0x0F0F0F0Fu, w3o = (wc.w >> 4) & 0x0F0F0F0Fu;
+        // Wave X43 zero-reread: bytewise-add the eight register plane words (packed
+        // 4-byte lanes; each lane <= 8*15=120 < 255 so no cross-byte carry), then one
+        // IMMA broadcast against all-ones reduces across the MMA fragment (mp_21
+        // cluster width 128 = full CTA) to this row's segment nibble sum.
+        const uint32_t w_sum8 = w0e + w0o + w1e + w1o + w2e + w2o + w3e + w3o;
+        int32_t wsum_kt = 0;
+        imma_u8_m16n8k16(w_sum8, 0x01010101u, wsum_kt);
+        const uint32_t wsu7 = uint32_t(wsum_kt) << 7;
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+            uint4 b0 = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+            uint4 b1 = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+            if (act_b) {
+                const int xr = nb * 8 + b_c8;
+                if (xr < rows) {
+                    const uint32_t* xp = x_u32 + size_t(xr) * size_t(ku32) + size_t(kt) * 32u + size_t(b_k4);
+                    b0 = make_uint4(xp[0], xp[4], xp[8], xp[12]);
+                    b1 = make_uint4(xp[16], xp[20], xp[24], xp[28]);
+                }
+            }
+            int32_t acc = 0;
+            imma_u8_m16n8k16(w0e, b0.x, acc); imma_u8_m16n8k16(w0o, b0.y, acc);
+            imma_u8_m16n8k16(w1e, b0.z, acc); imma_u8_m16n8k16(w1o, b0.w, acc);
+            imma_u8_m16n8k16(w2e, b1.x, acc); imma_u8_m16n8k16(w2o, b1.y, acc);
+            imma_u8_m16n8k16(w3e, b1.z, acc); imma_u8_m16n8k16(w3o, b1.w, acc);
+            const int r = nb * 8 + r_local;
+            if (r < rows) {
+                const int32_t hb = h_bias[size_t(r) * size_t(k128_n) + size_t(kt)];
+                const float hs = h_scale[size_t(r) * size_t(k128_n) + size_t(kt)];
+                const int32_t c = acc - int32_t(wsu7) + hb;
+                facc[nb] = fmaf(float(c), hs, facc[nb]);
+            }
+        }
+        wc = wn;
+    }
+    // Epilogue: this lane owns fragment (mr, nb*8 + r_local); no cross-lane reduction needed.
+    if (mr < logical_n_out) {
+        const float ws = w_scales[mr] * out_scale;
+        const size_t ldo = size_t(logical_n_out);
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+            const int r = nb * 8 + r_local;
+            if (r < rows) y[size_t(r) * ldo + size_t(mr)] = facc[nb] * ws;
+        }
+    }
+}
+#endif
+
 // Wave CDM-10A-1/3B: 256-CTA 2-pass streaming inline FP32/MulSig(4096) -> Compact-U8 U4 GEMV (R=2).
 // Eliminates 30x fast_quant_compact_u8(4096) + 10x imma_quant_compact_mulsig_4096 (grid=2) drains.
 // Strictly 0-ULP bit-identical to prequant 256-CTA; raw SMEM = 2,112 B (ELF ~2,644 B <= 3,072 B),
@@ -23883,14 +24011,27 @@ bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead
         }
         return true;
     }
-    if (px.rows > 8) return false;
 #endif
     const unsigned blocks8 = unsigned(n_pad >> 3);
-    if (imma_musa_wo_slc_direct_enabled()) {
-        if (px.rows <= 2) {
-            imma_u4_c64_perhead128_256cta_slc_rN_kernel<2><<<blocks8, 256, 0, st>>>(
+#if defined(__MUSA_BUILD__)
+    // Wave X43: native-IMMA PerHead128 (opt-in HERD_MUSA_WO_PERHEAD128_IMMA=1, default OFF).
+    if (imma_musa_wo_perhead128_imma_enabled()) {
+        const unsigned blocks16 = unsigned(n_pad >> 4);
+        if (px.rows <= 4) {
+            imma_u4_c64_perhead128_souter_imma_n8_kernel<4><<<blocks16, 128, 0, st>>>(
                 w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
-        } else if (px.rows <= 4) {
+        } else if (px.rows <= 8) {
+            imma_u4_c64_perhead128_souter_imma_n8_kernel<8><<<blocks16, 128, 0, st>>>(
+                w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
+        } else {
+            imma_u4_c64_perhead128_souter_imma_n8_kernel<16><<<blocks16, 128, 0, st>>>(
+                w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
+        }
+        return true;
+    }
+#endif
+    if (imma_musa_wo_slc_direct_enabled()) {
+        if (px.rows <= 4) {
             imma_u4_c64_perhead128_256cta_slc_rN_kernel<4><<<blocks8, 256, 0, st>>>(
                 w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
         } else if (px.rows <= 8) {
@@ -23900,9 +24041,6 @@ bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead
             imma_u4_c64_perhead128_256cta_slc_rN_kernel<16><<<blocks8, 256, 0, st>>>(
                 w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
         }
-    } else if (px.rows <= 2) {
-        imma_u4_c64_perhead128_256cta_rN_kernel<2><<<blocks8, 256, 0, st>>>(
-            w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
     } else if (px.rows <= 4) {
         imma_u4_c64_perhead128_256cta_rN_kernel<4><<<blocks8, 256, 0, st>>>(
             w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
@@ -24502,6 +24640,10 @@ bool imma_u3_lmhead_argmax(const ImmaU4DenseMeta& w, const float* x, int rows, v
             imma_u3_g256_dense_rN_argmax_kernel<2, true><<<dim3(unsigned(blocks), 1u), 256, 0, st>>>(
                 w_u4, w_meta, x, nullptr, nullptr,
                 d_bmax, d_bidx, d_bsum, blocks, eff_n_out, rows, out_scale);
+        } else if (rows == 3) {
+            imma_u3_g256_dense_rN_argmax_kernel<3, true><<<dim3(unsigned(blocks), unsigned((rows + 2) / 3)), 256, 0, st>>>(
+                w_u4, w_meta, x, nullptr, nullptr,
+                d_bmax, d_bidx, d_bsum, blocks, eff_n_out, rows, out_scale);
         } else {
             imma_u3_g256_dense_rN_argmax_kernel<4, true><<<dim3(unsigned(blocks), unsigned((rows + 3) / 4)), 256, 0, st>>>(
                 w_u4, w_meta, x, nullptr, nullptr,
@@ -24591,7 +24733,11 @@ bool imma_u3_lmhead_argmax(const ImmaU4DenseMeta& w, const float* x, int rows, v
                 launched_r8_fast = true;
             }
             if (!launched_r8_fast) {
-                if (rows <= 4 || (rows <= 8 && imma_musa_u3_lmhead_r8_split4_enabled())) {
+                if (rows == 3) {
+                    imma_u3_g256_dense_rN_argmax_kernel<3><<<dim3(unsigned(blocks), unsigned((rows + 2) / 3)), 256, 0, st>>>(
+                        w_u4, w_meta, nullptr, cx.x_u32, cx.x_scales,
+                        d_bmax, d_bidx, d_bsum, blocks, eff_n_out, rows, out_scale);
+                } else if (rows <= 4 || (rows <= 8 && imma_musa_u3_lmhead_r8_split4_enabled())) {
                     if (rows > 4 && imma_musa_u3_lmhead_slc_swizzle_enabled()) {
                         imma_u3_g256_dense_rN_argmax_kernel<4, false, true><<<dim3(unsigned((rows + 3) / 4), unsigned(blocks)), 256, 0, st>>>(
                             w_u4, w_meta, nullptr, cx.x_u32, cx.x_scales,
@@ -24652,6 +24798,10 @@ bool imma_u3_lmhead_argmax_half_prequant(const ImmaU4DenseMeta& w_half, const Im
         imma_u3_g256_dense_rN_argmax_range_kernel<2><<<dim3(unsigned(num_blocks), 1u), 256, 0, st>>>(
             w_u4, w_meta, cx.x_u32, cx.x_scales, d_bmax, d_bidx, d_bsum,
             block_start, num_blocks, logical_n_out, rows, out_scale);
+    } else if (rows == 3) {
+        imma_u3_g256_dense_rN_argmax_range_kernel<3><<<dim3(unsigned(num_blocks), unsigned((rows + 2) / 3)), 256, 0, st>>>(
+            w_u4, w_meta, cx.x_u32, cx.x_scales, d_bmax, d_bidx, d_bsum,
+            block_start, num_blocks, logical_n_out, rows, out_scale);
     } else {
         imma_u3_g256_dense_rN_argmax_range_kernel<4><<<dim3(unsigned(num_blocks), unsigned((rows + 3) / 4)), 256, 0, st>>>(
             w_u4, w_meta, cx.x_u32, cx.x_scales, d_bmax, d_bidx, d_bsum,
@@ -24700,6 +24850,10 @@ bool imma_u3_lmhead_argmax_half_merge_peer(const ImmaU4DenseMeta& w_full, const 
             block_start, logical_n_out, out_scale);
     } else if (rows == 2) {
         imma_u3_g256_dense_rN_argmax_range_kernel<2><<<dim3(unsigned(num_blocks), 1u), 256, 0, st>>>(
+            w_u4, w_meta, cx.x_u32, cx.x_scales, d_bmax, d_bidx, d_bsum,
+            block_start, num_blocks, logical_n_out, rows, out_scale);
+    } else if (rows == 3) {
+        imma_u3_g256_dense_rN_argmax_range_kernel<3><<<dim3(unsigned(num_blocks), unsigned((rows + 2) / 3)), 256, 0, st>>>(
             w_u4, w_meta, cx.x_u32, cx.x_scales, d_bmax, d_bidx, d_bsum,
             block_start, num_blocks, logical_n_out, rows, out_scale);
     } else {
@@ -24758,6 +24912,10 @@ bool imma_u3_lmhead_block_reduce_launch(const ImmaU4DenseMeta& w_local, const fl
                 w_u4, w_meta, x_local, d_bmax, d_bidx, d_bsum, local_eff, out_scale);
         } else if (rows == 2) {
             imma_u3_g256_dense_rN_argmax_kernel<2, true><<<dim3(unsigned(blocks), 1u), 256u, 0, st>>>(
+                w_u4, w_meta, x_local, nullptr, nullptr,
+                d_bmax, d_bidx, d_bsum, blocks, local_eff, rows, out_scale);
+        } else if (rows == 3) {
+            imma_u3_g256_dense_rN_argmax_kernel<3, true><<<dim3(unsigned(blocks), unsigned((rows + 2) / 3)), 256u, 0, st>>>(
                 w_u4, w_meta, x_local, nullptr, nullptr,
                 d_bmax, d_bidx, d_bsum, blocks, local_eff, rows, out_scale);
         } else {
@@ -24826,6 +24984,10 @@ bool imma_u3_lmhead_block_reduce_launch(const ImmaU4DenseMeta& w_local, const fl
                     w_u4, w_meta, cx.x_u32, cx.x_scales, d_bmax, d_bidx, d_bsum, local_eff, out_scale);
             } else if (rows == 2) {
                 imma_u3_g256_dense_rN_argmax_kernel<2, false><<<dim3(unsigned(blocks), 1u), 256u, 0, st>>>(
+                    w_u4, w_meta, nullptr, cx.x_u32, cx.x_scales,
+                    d_bmax, d_bidx, d_bsum, blocks, local_eff, rows, out_scale);
+            } else if (rows == 3) {
+                imma_u3_g256_dense_rN_argmax_kernel<3, false><<<dim3(unsigned(blocks), unsigned((rows + 2) / 3)), 256u, 0, st>>>(
                     w_u4, w_meta, nullptr, cx.x_u32, cx.x_scales,
                     d_bmax, d_bidx, d_bsum, blocks, local_eff, rows, out_scale);
             } else if (rows <= 8) {
@@ -25893,6 +26055,12 @@ bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
                                             sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
                                             sh_h, sh_cl, sh_gs, sh_us, st, combine);
                 if (combine) launch_combined(std::integral_constant<int, 2>{});
+            } else if (n == 3) {
+                // True <3> path: avoid <4> bucket idle (4-row register budget on 3 rows).
+                imma_launch_moe_dedup_rN<3>(d_slots_layer, info, cx, ids_use, inline_route, do_inline_route,
+                                            shared_append, append_sh, run_sh_gu, h_buf, d_buf, n, rr, clamp_limit,
+                                            sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
+                                            sh_h, sh_cl, sh_gs, sh_us, st);
             } else if (n <= 4) {
                 if (!imma_try_launch_moe_compact_dedup<4>(
                         d_slots_layer, info, cx, inline_route, do_inline_route,

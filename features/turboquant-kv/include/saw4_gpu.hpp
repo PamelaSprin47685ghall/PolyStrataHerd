@@ -212,7 +212,7 @@ void attend_saw4_selected_hot_tail_musa(const float* query, const int8_t* k_code
                                         float* output, int heads, int kv_heads, int tokens, float scale,
                                         float* score, size_t score_floats, void* stream,
                                         const float* qg_gate = nullptr, void* ph128_out = nullptr,
-                                        bool* out_ph128_done = nullptr);
+                                        bool* out_ph128_done = nullptr, int split_room_hint = -1);
 
 // Wave CDM-15B: 0-SMEM 2-row-shared QSA indexer score + 0-atomic 4-bit radix topk (2,120 B SMEM).
 void q4_qsa_score_musa(const float* idx_q, const float* idx_pool,

@@ -2,7 +2,7 @@
 """Wave X15-B Independent Adversarial QA Suite.
 
 Ordered Requirement List (N = 4):
-  R1_GR_FUSE_PREP_DOWN_DEFAULT2_FAILCLOSED
+  R1_GR_FUSE_PREP_DOWN_DEFAULT1_R2ONLY_FAILCLOSED
   R2_PACKED_TIKTOK_N4_TO_16_MULTIGROUP_CONTRACT
   R3_MULTIGROUP_TIKTOK_BEHAVIORAL_ORACLE
   R4_ADVERSARIAL_SINGLE_FAULT_MUTANTS
@@ -147,13 +147,13 @@ def compile_cached_cpp(code: str, tag: str) -> pathlib.Path:
 
 
 # =============================================================================
-# R1: HERD_MUSA_GR_FUSE_PREP_DOWN Default=2 Fail-Closed CCT
+# R1: HERD_MUSA_GR_FUSE_PREP_DOWN Default=1 (R==2 only; "2" = compat alias) Fail-Closed CCT
 # =============================================================================
 
 R1_FPD_COORDS: Tuple[Tuple[str, Optional[str], Optional[int]], ...] = (
-    ("unset_default2", None, 2),
-    ("empty_default2", "", 2),
-    ("explicit_2", "2", 2),
+    ("unset_default1_r2only", None, 1),
+    ("empty_default1_r2only", "", 1),
+    ("explicit_2_alias1", "2", 1),
     ("explicit_1", "1", 1),
     ("explicit_0", "0", 0),
     ("bad_3", "3", None),
@@ -196,6 +196,20 @@ def audit_r1_gr_fuse_prep_down(repack_src: str) -> List[Tuple[str, str]]:
                     "R1_DEFAULT_MISMATCH",
                     f"{label} ({val!r}) expected VAL={exp}, got rc={r.returncode} out={r.stdout!r}",
                 ))
+    # R==2-only dispatch (anchors: `use_2launch_fpd ... rows == 2` and
+    # `static_assert(R == 2, ...)` in imma_gr_64cta_fused_norm_down_and_up_gate_mean):
+    # mode 1 (incl. the "2" compat alias) must never re-open the retired R==4 fused instance.
+    dispatch = extract_function(clean, "imma_gr_64cta_fused_norm_down_and_up_gate_mean")
+    if dispatch is None or "rows == 2" not in dispatch or "static_assert(R == 2" not in dispatch:
+        errs.append((
+            "R1_R2ONLY_DISPATCH_MISSING",
+            "fused prep+down dispatch must stay rows==2 with static_assert(R == 2)",
+        ))
+    elif "imma_gr_fused_prep_down_64cta_rN_kernel<4" in dispatch:
+        errs.append((
+            "R1_R4_DISPATCH_RETIRED_BUT_PRESENT",
+            "retired R==4 fused prep+down instance must not be dispatched (SMEM 4724B > 3072B)",
+        ))
     return errs
 
 
@@ -534,16 +548,16 @@ def run_11_mutants(repack_src: str, seams_src: str) -> List[str]:
         if not any(c.startswith(prefix) for c in codes):
             fails.append(f"MUTANT SURVIVED {name}: expected {prefix}*, got {codes}")
 
-    # M01: revert GR_FUSE_PREP_DOWN unset default from 2 back to 0
+    # M01: revert GR_FUSE_PREP_DOWN unset default from 1 back to 0
     m1 = re.sub(
-        r"(if\s*\(\s*[^;\n]*!v\s*\|\|\s*!v\[0\][^;\n]*?\breturn\s+)2(\s*;)",
+        r"(if\s*\(\s*[^;\n]*!v\s*\|\|\s*!v\[0\][^;\n]*?\breturn\s+)1(\s*;)",
         r"\g<1>0\g<2>",
         repack_src, count=1,
     )
     if m1 == repack_src:
         # fallback for multi-line default guard
         m1 = re.sub(
-            r"(if\s*\([^)]*!v\s*\|\|\s*!v\[0\][^;]*?return\s+)2(\s*;)",
+            r"(if\s*\([^)]*!v\s*\|\|\s*!v\[0\][^;]*?return\s+)1(\s*;)",
             r"\g<1>0\g<2>",
             repack_src, count=1,
         )
@@ -555,8 +569,8 @@ def run_11_mutants(repack_src: str, seams_src: str) -> List[str]:
     fn_r = extract_function(clean_r, "imma_musa_gr_fuse_prep_down_mode")
     assert fn_r is not None, "M02 target fn missing"
     fn_r_mut = re.sub(
-        r"(v\[0\]\s*==\s*'2')(\s*&&\s*v\[1\]\s*==\s*'\\0')",
-        r"(\1 || v[0] == '3')\2",
+        r"(v\[0\]\s*==\s*'1'\s*\|\|\s*v\[0\]\s*==\s*'2')",
+        r"\1 || v[0] == '3'",
         fn_r, count=1,
     )
     assert fn_r_mut != fn_r, "M02 failed to mutate target fn"
@@ -639,7 +653,7 @@ class TestWaveX15bB16PackedAndGrFpd2(unittest.TestCase):
         cls.repack = REPACK_HIP.read_text(encoding="utf-8")
         cls.seams = SEAMS_CPP.read_text(encoding="utf-8")
 
-    def test_r1_gr_fuse_prep_down_default2_failclosed(self) -> None:
+    def test_r1_gr_fuse_prep_down_default1_r2only_failclosed(self) -> None:
         errs = audit_r1_gr_fuse_prep_down(self.repack)
         self.assertEqual(errs, [], f"R1 failures: {errs}")
 

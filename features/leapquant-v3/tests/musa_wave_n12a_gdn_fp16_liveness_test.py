@@ -61,7 +61,8 @@ def scheduler_source():
 
 def production_source():
     src = re.sub(r"//[^\n]*|/\*.*?\*/", "", GDN.read_text(encoding="utf-8"), flags=re.S)
-    names = ("dev_sigmoid", "dev_output_gate", "musa_fold_sum128_lane",
+    names = ("leap_ds_swizzle_xor32_u32", "leap_shfl_xor32", "leap_shfl_xor32_u64",
+             "dev_sigmoid", "dev_output_gate", "musa_fold_sum128_lane",
              "leap_snap_hit", "leap_snap_off", "leap_snap_of",
              "raw_fp16_dot8_decay", "raw_fp16_update8_dotq", BODY, KERNEL)
     update = "raw_fp16_update8_dotq"
@@ -238,6 +239,36 @@ static __half2 qk_pack(float a, float b) {
 }
 @EXCHANGE@
 static void __syncthreads() { pause(Wait::block); }
+// Host shims for the live helpers extracted ahead of the production block: 32-lane xor
+// shuffle (only width the extracted bodies request) and the ds_swizzle
+// builtin they reference. Semantics must match the live warp exchange; the
+// mask half is decoded either way below.
+static unsigned long long __shfl_xor(unsigned long long v, int off, int width) {
+    if (width != 32) throw std::runtime_error("invalid warp exchange");
+    uint32_t bits[2] = {static_cast<uint32_t>(v), static_cast<uint32_t>(v >> 32)};
+    float fbits[2];
+    std::memcpy(fbits, bits, sizeof(fbits));
+    const float lo = __shfl_xor_sync(0xffffffffu, fbits[0], off);
+    const float hi = __shfl_xor_sync(0xffffffffu, fbits[1], off);
+    uint32_t obits[2];
+    std::memcpy(obits, &lo, sizeof(obits[0]));
+    std::memcpy(obits + 1, &hi, sizeof(obits[0]));
+    return (static_cast<unsigned long long>(obits[1]) << 32) | obits[0];
+}
+static float __shfl_xor(float v, int off, int width) {
+    if (width != 32) throw std::runtime_error("invalid warp exchange");
+    return __shfl_xor_sync(0xffffffffu, v, off);
+}
+static uint32_t __shfl_xor(uint32_t v, int off, int width) {
+    if (width != 32) throw std::runtime_error("invalid warp exchange");
+    float fb;
+    std::memcpy(&fb, &v, sizeof(fb));
+    const float r = __shfl_xor_sync(0xffffffffu, fb, off);
+    uint32_t out;
+    std::memcpy(&out, &r, sizeof(out));
+    return out;
+}
+#define __builtin_amdgcn_ds_swizzle(u, enc) __shfl_xor((uint32_t)(u), (int)((enc) >> 10), 32)
 @PRODUCTION@
 
 static void enter_lane() {
@@ -486,7 +517,7 @@ static void check_case(const Case& c, const Data& x, Result& got, QkOrder order 
                     x.qkv.data(), x.decay.data(), x.share.data(), got.state.data() + kHead * kFloats,
                     got.out.data(), x.z.data(), kZStride, x.norm.data(), q8,
                     kHead, kKeys, kHeads, c.rows, kEps, c.sigmoid,
-                    snap ? snap + kHead * kFloats : nullptr, kSnapStride, c.snaps);
+                    snap, kSnapStride, c.snaps);
             };
             if (c.norm == Norm::exact) invoke(std::true_type{});
             else invoke(std::false_type{});

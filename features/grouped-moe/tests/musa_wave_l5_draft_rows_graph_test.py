@@ -85,6 +85,96 @@ def strip_comments(code: str) -> str:
     return code
 
 
+def _find_matching_brace_pp_aware(src: str, open_idx: int) -> int:
+    """Preprocessor-aware brace matching, ported from the m10s2 extractor.
+
+    Real seams code contains bodies whose braces are opened/closed across
+    `#if`/`#else` arms sharing one closing `}` after `#endif`, e.g.::
+
+        #if defined(__MUSA_BUILD__)
+            if (!kquant && !q8_fast) {
+        #else
+            if (!kquant && (...)) {
+        #endif
+                original_lin(...);
+                return;
+            }
+
+    Each arm textually opens one `{` while both arms share the single `}`
+    after `#endif`, so naive depth counting ends one brace short. Model: a
+    stack of `[entry_depth, max_arm_depth]` frames; `#elif`/`#else` folds the
+    finished arm's max depth and resets to entry depth (only one arm compiles),
+    `#endif` takes the max over all arms. Returns the index of the `}` that
+    zeroes the depth, or -1 if never balanced. Comment/string/char aware,
+    mirroring the naive scanner below.
+    """
+    depth = 0
+    stack: list[list[int]] = []
+    in_line = in_block = in_str = in_chr = False
+    i, n = open_idx, len(src)
+    while i < n:
+        c = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if in_line:
+            if c == "\n":
+                in_line = False
+        elif in_block:
+            if c == "*" and nxt == "/":
+                in_block = False
+                i += 1
+        elif in_str:
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                in_str = False
+        elif in_chr:
+            if c == "\\":
+                i += 1
+            elif c == "'":
+                in_chr = False
+        else:
+            if c == "/" and nxt == "/":
+                in_line = True
+                i += 1
+            elif c == "/" and nxt == "*":
+                in_block = True
+                i += 1
+            elif c == '"':
+                in_str = True
+            elif c == "'":
+                in_chr = True
+            elif c == "\n":
+                j = i + 1
+                while j < n and src[j] in " \t":
+                    j += 1
+                if j < n and src[j] == "#":
+                    eol = src.find("\n", j)
+                    eol = n if eol < 0 else eol
+                    toks = src[j + 1 : eol].strip().split()
+                    kw = toks[0] if toks else ""
+                    if kw in ("if", "ifdef", "ifndef"):
+                        stack.append([depth, depth])
+                    elif kw in ("elif", "else"):
+                        if stack:
+                            frame = stack[-1]
+                            frame[1] = max(frame[1], depth)
+                            depth = frame[0]
+                    elif kw == "endif":
+                        if stack:
+                            frame = stack.pop()
+                            depth = max(frame[1], depth)
+                    i = j
+                    continue
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
 def extract_brace_block(src: str, anchor: str, start_from: int = 0) -> str:
     idx = src.find(anchor, start_from)
     assert idx != -1, f"Missing anchor: {anchor!r}"
@@ -131,6 +221,12 @@ def extract_brace_block(src: str, anchor: str, start_from: int = 0) -> str:
                 if depth == 0:
                     return src[idx : i + 1]
         i += 1
+    # Naive depth counting cannot close bodies whose braces are split across
+    # `#if`/`#else` arms sharing one `}` after `#endif` (live seams.cpp
+    # `lin_raw` kquant guard); replay with the PP-aware depth model above.
+    close_idx = _find_matching_brace_pp_aware(src, open_idx)
+    if close_idx >= 0:
+        return src[idx : close_idx + 1]
     raise AssertionError(f"Unbalanced braces for anchor: {anchor!r}")
 
 
@@ -165,39 +261,218 @@ def strip_guarded_ep2_blocks(code: str, ep2_var: str | None) -> str:
     return out
 
 
-def is_offset_under_musa_guard(src: str, target_offset: int) -> bool:
-    """Preprocessor stack tracker verifying target_offset sits strictly inside `#if defined(__MUSA_BUILD__)`."""
-    stack: list[tuple[bool, bool]] = []
+# ---------------------------------------------------------------------------
+# MUSA-model preprocessor evaluator (R9 guard predicate)
+# ---------------------------------------------------------------------------
+# Model: __MUSA_BUILD__ is defined (value 1); STRATA_USE_HIP is undefined.
+# Every other identifier is undefined (0) unless an active-line object-like
+# #define in the file binds it (e.g. line 6 of seams.cpp:
+# `#define HERD_IMMA_REPACK_ENGINE 1` under the dual-platform guard
+# `#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)`, which is true in
+# this model). Conditions are evaluated with this model along the whole
+# preprocessor stack, so `#else` arms flip correctly under nesting and a
+# HIP-only guard (`defined(STRATA_USE_HIP)` alone) stays inactive.
+
+_MUSA_MODEL_DEFINED = {"__MUSA_BUILD__"}
+_NOMUSA_MODEL_DEFINED: set = set()  # __MUSA_BUILD__ and STRATA_USE_HIP both undefined
+
+
+def _pp_tokens(expr: str) -> list:
+    toks: list = []
+    i = 0
+    while i < len(expr):
+        c = expr[i]
+        if c.isspace():
+            i += 1
+        elif expr.startswith(("&&", "||", "==", "!=", ">=", "<="), i):
+            toks.append(expr[i : i + 2])
+            i += 2
+        elif c in "!()<>":
+            toks.append(c)
+            i += 1
+        elif c.isdigit():
+            j = i
+            while j < len(expr) and (expr[j].isalnum() or expr[j] == "_"):
+                j += 1
+            raw = expr[i:j].rstrip("lLuU")
+            try:
+                toks.append(int(raw, 0))
+            except ValueError:
+                toks.append(0)
+            i = j
+        elif c.isalpha() or c == "_":
+            j = i
+            while j < len(expr) and (expr[j].isalnum() or expr[j] == "_"):
+                j += 1
+            toks.append(expr[i:j])
+            i = j
+        else:  # unsupported character: degrade to 0, never crash the audit
+            i += 1
+    return toks
+
+
+def _pp_value(name: str, defines: dict) -> int:
+    """Object-macro value under the MUSA model; unknown identifiers are 0."""
+    if name in defines:
+        toks = _pp_tokens(defines[name])
+        if len(toks) == 1 and isinstance(toks[0], int):
+            return toks[0]
+        return 1  # defined with a non-literal body still counts as defined
+    return 0
+
+
+def _pp_eval(expr: str, defines: dict, model_defined: set) -> int:
+    """Evaluate a #if/#elif expression under the MUSA model (recursive descent)."""
+    toks = _pp_tokens(expr)
+    pos = [0]
+
+    def peek():
+        return toks[pos[0]] if pos[0] < len(toks) else None
+
+    def take(tok=None):
+        if tok is None or peek() == tok:
+            pos[0] += 1
+            return True
+        return False
+
+    def parse_or() -> int:
+        v = parse_and()
+        while peek() == "||":
+            pos[0] += 1
+            v = 1 if (v or parse_and()) else 0
+        return v
+
+    def parse_and() -> int:
+        v = parse_eq()
+        while peek() == "&&":
+            pos[0] += 1
+            v = 1 if (v and parse_eq()) else 0
+        return v
+
+    def parse_eq() -> int:
+        v = parse_rel()
+        while peek() in ("==", "!="):
+            op = toks[pos[0]]
+            pos[0] += 1
+            r = parse_rel()
+            v = 1 if ((v == r) if op == "==" else (v != r)) else 0
+        return v
+
+    def parse_rel() -> int:
+        v = parse_unary()
+        while peek() in (">=", "<=", ">", "<"):
+            op = toks[pos[0]]
+            pos[0] += 1
+            r = parse_unary()
+            v = 1 if {">=": v >= r, "<=": v <= r, ">": v > r, "<": v < r}[op] else 0
+        return v
+
+    def parse_unary() -> int:
+        if peek() == "!":
+            pos[0] += 1
+            return 0 if parse_unary() else 1
+        return parse_primary()
+
+    def parse_primary() -> int:
+        t = peek()
+        if t == "(":
+            pos[0] += 1
+            v = parse_or()
+            take(")")
+            return v
+        if isinstance(t, int):
+            pos[0] += 1
+            return t
+        if isinstance(t, str):
+            pos[0] += 1
+            if t == "defined":
+                name = ""
+                if peek() == "(":
+                    pos[0] += 1
+                    name = peek() or ""
+                    pos[0] += 1
+                    take(")")
+                else:
+                    name = peek() or ""
+                    pos[0] += 1
+                return 1 if (name in model_defined or name in defines) else 0
+            return _pp_value(t, defines)
+        return 0
+
+    return parse_or()
+
+
+def _pp_cond_value(kind: str, arg: str, defines: dict, model_defined: set) -> int:
+    if kind == "ifdef":
+        return 1 if (arg in model_defined or arg in defines) else 0
+    if kind == "ifndef":
+        return 0 if (arg in model_defined or arg in defines) else 1
+    return _pp_eval(arg, defines, model_defined)
+
+
+def _pp_active_at(src: str, target_offset: int, model_defined: set) -> bool:
+    """Active-code status of target_offset under one macro model."""
+    # stack frames: [parent_active, any_arm_taken, current_arm_active]
+    stack: list[list[bool]] = []
+    defines: dict[str, str] = {}
     pos = 0
+
+    def active_now() -> bool:
+        return all(f[2] for f in stack)
+
     for line in src.splitlines(keepends=True):
         if pos <= target_offset < pos + len(line):
-            return any(active for _, active in stack)
+            return active_now()
         s = line.strip()
         if s.startswith("#"):
-            if re.match(r"#\s*if\b", s) or re.match(r"#\s*ifdef\b", s) or re.match(r"#\s*ifndef\b", s):
-                is_pos_musa = bool(
-                    re.search(r"defined\s*\(\s*__MUSA_BUILD__\s*\)", s)
-                    and not re.search(r"!\s*defined\s*\(\s*__MUSA_BUILD__\s*\)", s)
-                    and "||" not in s
-                ) or bool(re.match(r"#\s*ifdef\s+__MUSA_BUILD__\b", s))
-                stack.append((is_pos_musa, is_pos_musa))
-            elif re.match(r"#\s*elif\b", s):
+            m_if = re.match(r"#\s*(if|ifdef|ifndef)\b\s*(.*)$", s)
+            m_elif = re.match(r"#\s*elif\b\s*(.*)$", s)
+            m_else = re.match(r"#\s*else\b", s)
+            m_endif = re.match(r"#\s*endif\b", s)
+            m_define = re.match(r"#\s*define\s+([A-Za-z_]\w*)(?:\s+(.*?))?\s*(?://.*)?$", s)
+            if m_if:
+                parent = active_now()
+                taken = bool(parent and _pp_cond_value(m_if.group(1), m_if.group(2), defines, model_defined))
+                stack.append([parent, taken, taken])
+            elif m_elif:
                 if stack:
-                    is_pos_musa = bool(
-                        re.search(r"defined\s*\(\s*__MUSA_BUILD__\s*\)", s)
-                        and not re.search(r"!\s*defined\s*\(\s*__MUSA_BUILD__\s*\)", s)
-                        and "||" not in s
-                    )
-                    stack[-1] = (is_pos_musa, is_pos_musa)
-            elif re.match(r"#\s*else\b", s):
+                    fr = stack[-1]
+                    if fr[1] or not fr[0]:
+                        fr[2] = False
+                    else:
+                        taken = bool(_pp_eval(m_elif.group(1), defines, model_defined))
+                        fr[1] = taken
+                        fr[2] = taken
+            elif m_else:
                 if stack:
-                    was_musa, _ = stack[-1]
-                    stack[-1] = (was_musa, False)
-            elif re.match(r"#\s*endif\b", s):
+                    fr = stack[-1]
+                    fr[2] = bool(fr[0] and not fr[1])
+                    fr[1] = True
+            elif m_endif:
                 if stack:
                     stack.pop()
+            elif m_define and active_now():
+                body = (m_define.group(2) or "1").strip()
+                if not body.startswith("("):  # object-like macro only
+                    defines[m_define.group(1)] = body
         pos += len(line)
     return False
+
+
+def is_offset_under_musa_guard(src: str, target_offset: int) -> bool:
+    """True iff target_offset is compiled by the MUSA build and only by it.
+
+    Two-model check: the offset must be active code in the MUSA model
+    (`__MUSA_BUILD__` defined, `STRATA_USE_HIP` undefined) and inactive in
+    the no-platform model (both undefined). This accepts strict
+    `#if defined(__MUSA_BUILD__)` guards, dual-platform
+    `#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)` guards, and
+    macro-defined guards (`HERD_IMMA_REPACK_ENGINE`), while rejecting
+    unguarded (`#if 1`) code, `#else` arms, and HIP-only guards.
+    """
+    return _pp_active_at(src, target_offset, _MUSA_MODEL_DEFINED) and not _pp_active_at(
+        src, target_offset, _NOMUSA_MODEL_DEFINED
+    )
 
 
 def extract_graph_lambda_body(fn_body: str) -> str:
@@ -1452,11 +1727,28 @@ def test_r10_adversarial_mutation_self_checks() -> None:
         ("22_break_musa_build_guard",
          "#if defined(__MUSA_BUILD__)",
          "#if 1"),
+        ("23_dual_platform_guard_is_active_in_musa_model",
+         "#if defined(__MUSA_BUILD__)\nnamespace {",
+         "#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)\nnamespace {"),
+        ("24_else_arm_registration_is_inactive_in_musa_model",
+         "#endif\n\nint register_seams() {",
+         "#else\n\nint register_seams() {"),
+        ("25_hip_only_registration_is_inactive_in_musa_model",
+         "#if defined(__MUSA_BUILD__)\n",
+         "#if defined(STRATA_USE_HIP)\n"),
+        ("26_else_arm_definitions_are_inactive_in_musa_model",
+         "#if defined(__MUSA_BUILD__)\nnamespace {",
+         "#else\nnamespace {"),
     ]
 
     for mut_name, old, new in mutations:
         assert old in MINIMAL_COMPLIANT_SYNTHETIC, f"Broken mutation spec {mut_name!r}"
         mutated = MINIMAL_COMPLIANT_SYNTHETIC.replace(old, new, 1)
+        if mut_name == "23_dual_platform_guard_is_active_in_musa_model":
+            # The dual-platform guard is active in the MUSA model and
+            # inactive without a platform macro, so R9 must accept it.
+            check_source_contracts(mutated)
+            continue
         caught = False
         try:
             check_source_contracts(mutated)

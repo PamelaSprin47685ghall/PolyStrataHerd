@@ -1660,7 +1660,17 @@ def audit_r2_wo_gdn_scale(u4_hpp_src: str, u4_hip_src: str) -> List[str]:
 
     hip_clean = strip_comments(u4_hip_src)
     hip_musa = eval_preprocessor(hip_clean, {"__MUSA_BUILD__": 1, "__MUSACC__": 1})
-    hip_cuda = eval_preprocessor(hip_clean, {"__MUSA_BUILD__": 0, "__MUSACC__": 0})
+    # The file-level guard is composite:
+    #   #if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    # A kernel is only a real leak if it also survives with MUSA *and* HIP both
+    # disabled, so the HIP macros must be known-false in this view; leaving
+    # them unknown keeps the composite branch and over-reports (the bug this
+    # fixes). Scoped to R2 only: _eval_pp_cond's unknown-macro semantics stay
+    # unchanged for every other file.
+    hip_non_musa_or_hip = eval_preprocessor(
+        hip_clean,
+        {"__MUSA_BUILD__": 0, "__MUSACC__": 0, "STRATA_USE_HIP": 0, "__HIP_PLATFORM_AMD__": 0},
+    )
     hip_musa_nostr = strip_comments_and_strings(hip_musa)
 
     # Preserve existing inline_f32_4096_r{1,2,4} kernels
@@ -1671,7 +1681,7 @@ def audit_r2_wo_gdn_scale(u4_hpp_src: str, u4_hip_src: str) -> List[str]:
     # Audit the 3 pure-addition gdn_scale kernels
     for r in (1, 2, 4):
         kname = f"imma_u4_c64_fw512_sk2_inline_gdn_scale_4096_r{r}_kernel"
-        if extract_function_def(hip_cuda, kname) is not None:
+        if extract_function_def(hip_non_musa_or_hip, kname) is not None:
             errs.append(f"R2_MUSA_GUARD: `{kname}` leaked outside `#if defined(__MUSA_BUILD__)`")
         kdef = extract_function_def(hip_musa, kname)
         if kdef is None:

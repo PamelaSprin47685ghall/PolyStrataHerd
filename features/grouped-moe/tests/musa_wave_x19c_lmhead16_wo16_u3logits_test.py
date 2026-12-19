@@ -538,7 +538,8 @@ def audit_r2(clean: str, errs: List[Tuple[str, str]]) -> None:
             if launch not in comp:
                 errs.append((f"PH128_DISPATCH_R16_MISSING_{'SLC' if 'slc' in launch else 'SMEM'}",
                              f"missing dispatch launch {launch}"))
-        for legacy in ("<2>", "<4>", "<8>"):
+        # Wave X44 修4: PerHead128 默认回退统一 <4> 模板 (取消 rows<=2 -> <2>)。
+        for legacy in ("<4>", "<8>"):
             if ("_slc_rN_kernel" + legacy) not in comp or ("_256cta_rN_kernel" + legacy) not in comp:
                 errs.append(("PH128_DISPATCH_LEGACY_MISSING", f"missing legacy dispatch {legacy} on slc or smem path"))
 

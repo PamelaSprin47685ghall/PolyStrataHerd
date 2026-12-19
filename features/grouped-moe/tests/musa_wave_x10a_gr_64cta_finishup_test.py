@@ -1939,6 +1939,26 @@ def build_x10a_sim_cpp(
 ) -> str:
     hip_host = strip_comments(preprocess_view(hip_raw, MUSA_HOST_MACROS))
     parts: List[str] = [FIBER_RUNTIME_CPP]
+    if "imma_gr_finish_lo_quant_kernel" in needed_kernels:
+        # harness 遗漏补齐: live finish_lo_quant (imma_repack.hip 约 :6633/:6648)
+        # 调用 0-shfl SMEM 版 helper, 而 FIBER_RUNTIME_CPP 只带 shfl 版垫片,
+        # 生成的模拟 cpp 在 R3/R4 于 g++ 期报 "was not declared"。
+        # 此处抽取 live 定义文本 (imma_repack.hip 约 :198 imma_block_max_256_smem,
+        # 约 :208 imma_block_sum_u_256_smem, 及树依赖 imma_tree32_max_f/imma_tree32_sum_u),
+        # 函数体逐字不变, 仅把裸指针形参模板化, 使 TrackedSmem1D/BPtr  arena 类型可绑定
+        # (shfl 垫片上方已用同一模板手法; 规约顺序/浮点语义不变)。签名漂移即断言失败。
+        for hname, sig_pat, sig_repl, tpl in (
+            ("imma_tree32_max_f", r"const float\* p", "P p", "template <typename P>\n"),
+            ("imma_tree32_sum_u", r"const uint32_t\* p", "P p", "template <typename P>\n"),
+            ("imma_block_max_256_smem", r"float\* s256, float\* sw8", "P s256, Q sw8", "template <typename P, typename Q>\n"),
+            ("imma_block_sum_u_256_smem", r"uint32_t\* s256, uint32_t\* sw8", "P s256, Q sw8", "template <typename P, typename Q>\n"),
+        ):
+            hdef = extract_function(hip_host, hname)
+            assert hdef is not None, f"Missing live smem helper `{hname}`"
+            hdef, nsub = re.subn(sig_pat, sig_repl, hdef, count=1)
+            assert nsub == 1, f"live signature drift for smem helper `{hname}` (pattern {sig_pat!r})"
+            hdef = re.sub(r"(?m)^\s*#pragma\s+unroll[^\n]*\n", "", hdef)
+            parts.append(tpl + hdef)
     for kn in needed_kernels:
         kdef = extract_function(hip_host, kn, require_global=True)
         if kdef is None:

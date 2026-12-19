@@ -711,6 +711,31 @@ def check_launch_bounds_256_4(header: str) -> bool:
     return a == 256 and b == 4
 
 
+def check_launch_bounds(header: str, expected_threads: int, expected_min_blocks: int = 4) -> bool:
+    m = re.search(r"__launch_bounds__\s*\(\s*([^,()]+)\s*,\s*([^)]+)\)", header)
+    if not m:
+        return False
+    a = eval_int_expr(m.group(1), {})
+    b = eval_int_expr(m.group(2), {})
+    return a == expected_threads and b == expected_min_blocks
+
+
+def expected_score_launch_threads(kname: str) -> int:
+    # Wave X17-C: the opt-in 2-barrier scorer is a 64-thread kernel
+    # (__launch_bounds__(64, 4), launched dim3(64)); every other live/Golden
+    # qsa_score kernel is the 256-thread form.
+    return 64 if kname == "q4_qsa_score_r2_64t_2bar_musa_kernel" else 256
+
+
+def score_launch_thread_numbers(wbody: str, kname: str) -> list[int]:
+    nums: list[int] = []
+    for m in re.finditer(rf"hipLaunchKernelGGL\(\s*{re.escape(kname)}\b.*?dim3\(\s*(\d+)\s*\)", wbody, re.S):
+        nums.append(int(m.group(1)))
+    for m in re.finditer(rf"\b{re.escape(kname)}\s*<<<.*?,\s*(\d+)\s*,\s*0\s*,", wbody, re.S):
+        nums.append(int(m.group(1)))
+    return nums
+
+
 # =============================================================================
 # 2. Live C++17 Extraction Subprocess Verifiers (R1 sel_cold_end & R3 Env Gate)
 # =============================================================================
@@ -1853,12 +1878,28 @@ def audit_r2_fast_score(saw4_hpp: str, saw4_hip: str) -> List[str]:
         errs.append("R2_SCORE_KERNEL_MISSING: no `__global__` `q4_qsa_score*` kernel found in saw4.hip")
         return errs
 
+    # Every qsa_score kernel the wrapper launches must have a __global__ definition
+    # in this TU. Without this cross-check, deleting the `__global__` line silently
+    # drops the kernel from score_kernels and the loop below never audits it.
+    _launched_score = set(re.findall(r"hipLaunchKernelGGL\(\s*(q4_qsa_score\w*)", wdef[2]))
+    _launched_score |= set(re.findall(r"\b(q4_qsa_score\w*)\s*<<<", wdef[2]))
+    for _lk in sorted(_launched_score):
+        if _lk not in score_kernels:
+            errs.append(f"R2_SCORE_LAUNCH_BOUNDS: launched kernel `{_lk}` has no `__global__` definition in saw4.hip")
+
     found_2row_shared = False
     found_distinct_nv0_nv1 = False
     for kname, (khdr, _, kbody) in score_kernels.items():
         expanded = collect_called_helpers(hip_musa, kbody)
-        if not check_launch_bounds_256_4(khdr):
-            errs.append(f"R2_SCORE_LAUNCH_BOUNDS: `{kname}` must declare `__launch_bounds__(256, 4)`")
+        expected_threads = expected_score_launch_threads(kname)
+        if not check_launch_bounds(khdr, expected_threads, 4):
+            errs.append(f"R2_SCORE_LAUNCH_BOUNDS: `{kname}` must declare `__launch_bounds__({expected_threads}, 4)`")
+        _launch_nums = score_launch_thread_numbers(wdef[2], kname)
+        if _launch_nums:
+            if expected_threads not in _launch_nums:
+                errs.append(f"R2_SCORE_LAUNCH_THREADS: `{kname}` must launch with {expected_threads} threads, got {_launch_nums}")
+        elif kname in ("q4_qsa_score_r1_musa_kernel", "q4_qsa_score_r2_musa_kernel", "q4_qsa_score_r2_64t_2bar_musa_kernel"):
+            errs.append(f"R2_SCORE_LAUNCH_THREADS: `{kname}` launch site not found in q4_qsa_score_musa wrapper")
         smem_b, smem_n = estimate_static_smem_bytes(expanded)
         is_x2_zero_shfl = (
             not re.search(r"\b__shfl_", expanded)
@@ -3727,6 +3768,41 @@ class WaveCDM15BQsaTopkCold16Test(unittest.TestCase):
         """[R2] Live saw4_gpu.hpp + saw4.hip 0-SMEM 2-row shared score with independent nv0/nv1."""
         errs = audit_r2_fast_score(self.saw4_hpp, self.saw4_hip)
         self.assertEqual(errs, [], "R2 violations:\n  " + "\n  ".join(errs))
+
+    def test_r2_launch_bounds_live_mutants(self) -> None:
+        """[R2] Live launch-bounds/launch-threads mutants must be killed.
+
+        Wave X17-C replaced the 256-thread 2-row scorer's default path with the
+        opt-in 64-thread 2-barrier kernel (`__launch_bounds__(64, 4)`, launched
+        `dim3(64)`; `HERD_MUSA_QSA_SCORE_2BAR` unset/"1" -> true in saw4.hip).
+        The old blanket `(256, 4)` expectation is therefore a stale contract:
+        these mutants pin the per-kernel threads value and declaration presence.
+        """
+        anchor64 = "__global__ void __launch_bounds__(64, 4)\nq4_qsa_score_r2_64t_2bar_musa_kernel"
+        # Old-expectation form: 64t kernel declared as (256, 4).
+        mut_old = _replace_once(
+            self.saw4_hip, anchor64,
+            "__global__ void __launch_bounds__(256, 4)\nq4_qsa_score_r2_64t_2bar_musa_kernel",
+        )
+        errs = audit_r2_fast_score(self.saw4_hpp, mut_old)
+        self.assertTrue(
+            any(e.startswith("R2_SCORE_LAUNCH_BOUNDS") for e in errs),
+            f"old-form (256,4) mutant on 64t kernel escaped: {errs}",
+        )
+        # Deleted declaration form.
+        mut_del = _replace_once(self.saw4_hip, "__global__ void __launch_bounds__(64, 4)\n", "")
+        errs = audit_r2_fast_score(self.saw4_hpp, mut_del)
+        self.assertTrue(
+            any(e.startswith("R2_SCORE_LAUNCH_BOUNDS") for e in errs),
+            f"deleted-declaration mutant escaped: {errs}",
+        )
+        # Launch-threads mismatch: bounds stay (64, 4) but launch becomes dim3(256).
+        mut_launch = _replace_once(self.saw4_hip, "dim3(gx2, gy), dim3(64)", "dim3(gx2, gy), dim3(256)")
+        errs = audit_r2_fast_score(self.saw4_hpp, mut_launch)
+        self.assertTrue(
+            any(e.startswith("R2_SCORE_LAUNCH_THREADS") for e in errs),
+            f"launch-threads mutant escaped: {errs}",
+        )
 
     def test_r3_live_zero_atomic_radix_topk_and_env(self) -> None:
         """[R3] Live 0-atomic 4-bit radix top-k, <=2500B SMEM, fail-closed HERD_MUSA_QSA_FAST_TOPK."""

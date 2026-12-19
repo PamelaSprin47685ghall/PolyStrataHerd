@@ -1083,7 +1083,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
 #endif
 #if defined(__MUSA_BUILD__)
                 const Q4Ph128Decision ph128 =
-                    q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, musa_wo_perhead128_enabled(), 8);
+                    q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, musa_wo_perhead128_enabled(), 16);
 #elif defined(STRATA_USE_HIP)
                 const Q4Ph128Decision ph128 =
                     q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, true, 16);
@@ -1313,7 +1313,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                     std::copy(delta.snap, delta.snap + delta.n, batch.snap);
                     void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
                     const Q4Ph128Decision ph128 =
-                        q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, musa_wo_perhead128_enabled(), 8);
+                        q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, musa_wo_perhead128_enabled(), 16);
                     const bool use_ph128 = ph128.use;
                     void* const gdn_out_q = use_ph128 ? e->q8_ : raw_wo_q8;
                     float* const gdn_out_fp32 = use_ph128 ? nullptr : e->gated_;
@@ -1349,7 +1349,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                 void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
 #if defined(__MUSA_BUILD__)
                 const Q4Ph128Decision ph128 =
-                    q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, musa_wo_perhead128_enabled(), 8);
+                    q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, musa_wo_perhead128_enabled(), 16);
 #else
                 const Q4Ph128Decision ph128{};
 #endif

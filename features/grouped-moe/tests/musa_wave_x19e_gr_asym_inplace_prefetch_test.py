@@ -13,9 +13,11 @@ features/grouped-moe/src/imma_gr_u4_asym.{hip,hpp}:
       - dispatch_gr_fused_g: reads env helper, true-template calls for DO_MOE &
         WRITE_PREV, nullptr comb_out on inplace path, comb_b preserved for legacy
         (!inplace), update_r true only on legacy path and false on inplace path;
-      - imma_gr_down_u4_asym_rN_kernel: __launch_bounds__(256, 4), raw SMEM <= 2,240 B,
-        zero __shfl, R==8 branch intact, R in {1,2,4} branch has guarded 2-deep
-        prefetch (no OOB read past final iteration).
+      - imma_gr_down_u4_asym_rN_kernel (MUSA view via fold_to_musa_view; HIP-only
+        branches, which legitimately use __shfl_xor_sync reductions, are folded
+        out): __launch_bounds__(256, 4), raw SMEM <= 2,240 B, zero __shfl on the
+        MUSA path, R==8 branch intact, R in {1,2,4} final-else branch has guarded
+        2-deep prefetch (no OOB read past final iteration).
   R3  C++20 behavioral oracles (-fsanitize=undefined, canary sentinels):
       - INPLACE_R=true + up(UPDATE_R=false) vs INPLACE_R=false + up(UPDATE_R=true)
         for G in {64,128} x rows in {1,2,4,8} x mode in {DO_MOE,WRITE_PREV,READ_ONLY}:
@@ -373,6 +375,267 @@ def find_do_moe_branch(body: str) -> Optional[Tuple[int, int, int, int]]:
     return m.start(), close_b, open_b, close_b
 
 
+def _pp_tokens(expr: str) -> Optional[List[str]]:
+    toks: List[str] = []
+    i, n = 0, len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch.isspace():
+            i += 1
+            continue
+        two = expr[i : i + 2]
+        if two in ("||", "&&", "==", "!=", "<=", ">="):
+            toks.append(two)
+            i += 2
+            continue
+        if ch in "()!<>":
+            toks.append(ch)
+            i += 1
+            continue
+        m = re.match(r"[A-Za-z_]\w*", expr[i:])
+        if m:
+            toks.append(m.group(0))
+            i += m.end()
+            continue
+        m = re.match(r"\d+", expr[i:])
+        if m:
+            toks.append(m.group(0))
+            i += m.end()
+            continue
+        return None
+    return toks
+
+
+def _pp_eval(expr: str) -> Optional[bool]:
+    """Evaluate a preprocessor condition over {STRATA_USE_HIP, __HIP_PLATFORM_AMD__}.
+
+    Returns True/False, or None when the expression mentions other macros.
+    """
+    toks = _pp_tokens(expr)
+    if toks is None:
+        return None
+    known = {"STRATA_USE_HIP": False, "__HIP_PLATFORM_AMD__": False}
+
+    class _P:
+        def __init__(self) -> None:
+            self.i = 0
+            self.unknown = False
+
+        def peek(self) -> Optional[str]:
+            return toks[self.i] if self.i < len(toks) else None
+
+        def take(self, t: Optional[str] = None) -> Optional[str]:
+            cur = self.peek()
+            if cur is not None and (t is None or cur == t):
+                self.i += 1
+                return cur
+            return None
+
+        def parse_or(self) -> None:
+            self.parse_and()
+            while self.peek() == "||":
+                self.i += 1
+                self.parse_and()
+
+        def parse_and(self) -> None:
+            self.parse_cmp()
+            while self.peek() == "&&":
+                self.i += 1
+                self.parse_cmp()
+
+        def parse_cmp(self) -> None:
+            self.parse_unary()
+            while self.peek() in ("==", "!=", "<", ">", "<=", ">="):
+                self.i += 1
+                self.parse_unary()
+
+        def parse_unary(self) -> None:
+            if self.peek() == "!":
+                self.i += 1
+                self.parse_unary()
+            else:
+                self.parse_primary()
+
+        def parse_primary(self) -> None:
+            t = self.peek()
+            if t is None:
+                self.unknown = True
+                return
+            if t == "(":
+                self.i += 1
+                self.parse_or()
+                if not self.take(")"):
+                    self.unknown = True
+                return
+            if t == "defined":
+                self.i += 1
+                name = None
+                if self.peek() == "(":
+                    self.i += 1
+                    name = self.take()
+                    if not self.take(")"):
+                        self.unknown = True
+                else:
+                    name = self.take()
+                if name not in known:
+                    self.unknown = True
+                return
+            if re.fullmatch(r"[A-Za-z_]\w*", t):
+                self.i += 1
+                if t not in known:
+                    self.unknown = True
+                if self.peek() == "(":
+                    # Function-like macro (e.g. __has_include(...)): unknown.
+                    self.unknown = True
+                    depth = 0
+                    while self.i < len(toks):
+                        tk = toks[self.i]
+                        self.i += 1
+                        if tk == "(":
+                            depth += 1
+                        elif tk == ")":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                return
+            if re.fullmatch(r"\d+", t):
+                self.i += 1
+                return
+            self.unknown = True
+            self.i += 1
+
+    p = _P()
+    p.parse_or()
+    if p.i != len(toks):
+        return None
+    if p.unknown:
+        return None
+    env = {"STRATA_USE_HIP": 0, "__HIP_PLATFORM_AMD__": 0}
+    py = re.sub(r"\bdefined\s*\(\s*([A-Za-z_]\w*)\s*\)", lambda m: "1" if env.get(m.group(1), 0) else "0", expr)
+    py = re.sub(r"[A-Za-z_]\w*", lambda m: str(env.get(m.group(0), 0)), py)
+    py = py.replace("&&", " and ").replace("||", " or ")
+    py = re.sub(r"(?<![<>=!])!(?!=)", " not ", py)
+    try:
+        return bool(eval(py, {"__builtins__": {}}, {}))
+    except Exception:
+        return None
+
+
+def fold_to_musa_view(src: str) -> str:
+    """Fold preprocessor conditionals to the MUSA view (HIP macros undefined).
+
+    Unknown conditions keep all branches. Inactive lines become blank lines so
+    line numbers and brace balance are preserved.
+    """
+    out_lines: List[str] = []
+    stack: List[Dict[str, object]] = []
+
+    def actively_emitting() -> bool:
+        return all(bool(f["active"]) for f in stack)
+
+    for line in src.split("\n"):
+        m = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line)
+        if not m:
+            out_lines.append(line if actively_emitting() else "")
+            continue
+        kind, rest = m.group(1), m.group(2).strip()
+        parent_active = all(bool(f["active"]) for f in stack[:-1]) if stack else True
+        if kind in ("if", "ifdef", "ifndef"):
+            if kind == "if":
+                val = _pp_eval(rest)
+            else:
+                macro = rest.split()[0] if rest else ""
+                defined = macro in ("STRATA_USE_HIP", "__HIP_PLATFORM_AMD__")
+                base = defined if kind == "ifdef" else (not defined)
+                val = base if macro in ("STRATA_USE_HIP", "__HIP_PLATFORM_AMD__") else None
+            if not parent_active:
+                stack.append({"parent": False, "active": False, "taken": True, "unknown": True})
+            elif val is None:
+                stack.append({"parent": True, "active": True, "taken": False, "unknown": True})
+            else:
+                stack.append({"parent": True, "active": bool(val), "taken": bool(val), "unknown": False})
+            out_lines.append("")
+            continue
+        if not stack:
+            out_lines.append(line if actively_emitting() else "")
+            continue
+        frame = stack[-1]
+        if kind == "elif":
+            if not frame["parent"] or frame["unknown"]:
+                frame["active"] = True
+            elif frame["taken"]:
+                frame["active"] = False
+            else:
+                val = _pp_eval(rest)
+                if val is None:
+                    frame["active"] = True
+                    frame["unknown"] = True
+                else:
+                    frame["active"] = bool(val)
+                    frame["taken"] = bool(val)
+            out_lines.append("")
+        elif kind == "else":
+            if not frame["parent"] or frame["unknown"]:
+                frame["active"] = True
+            elif frame["taken"]:
+                frame["active"] = False
+            else:
+                frame["active"] = True
+                frame["taken"] = True
+            out_lines.append("")
+        elif kind == "endif":
+            stack.pop()
+            out_lines.append("")
+    return "\n".join(out_lines)
+
+
+def find_r8_chain_sections(down_body: str) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    """Locate the `if constexpr (R == 8)` arm and the final bare `else` arm.
+
+    Live shape is `if (R==8) {...} else if constexpr (R==16) {...} else {...}`
+    (R in {1,2,4}); the synthetic fixture uses `if (R==8) {...} else {...}`.
+    Returns ((stmt_start, body_end), (brace_open, body_end)) or None parts.
+    """
+    # Several `if constexpr (R == 8)` sites exist (e.g. inside the load_chunk
+    # lambda); the compute site is the one whose arm carries the r_chunk loop.
+    candidates = list(re.finditer(r"\bif\s+constexpr\s*\(\s*R\s*==\s*8\s*\)\s*\{", down_body))
+    if not candidates:
+        return None, None
+    m_r8 = candidates[0]
+    for cand in candidates:
+        cand_open = cand.end() - 1
+        cand_close = find_matching_brace(down_body, cand_open)
+        if cand_close > cand_open and "r_chunk" in down_body[cand_open : cand_close + 1]:
+            m_r8 = cand
+            break
+    r8_open = m_r8.end() - 1
+    r8_close = find_matching_brace(down_body, r8_open)
+    if r8_close < 0:
+        return None, None
+    pos = r8_close + 1
+    while True:
+        m_else = re.match(r"\s*else\b", down_body[pos:])
+        if not m_else:
+            return (m_r8.start(), r8_close), None
+        after = pos + m_else.end()
+        m_elif = re.match(r"\s*if\s+constexpr\s*\([^)]*\)\s*\{", down_body[after:])
+        if m_elif:
+            elif_open = after + m_elif.end() - 1
+            elif_close = find_matching_brace(down_body, elif_open)
+            if elif_close < 0:
+                return (m_r8.start(), r8_close), None
+            pos = elif_close + 1
+            continue
+        m_brace = re.match(r"\s*\{", down_body[after:])
+        if not m_brace:
+            return (m_r8.start(), r8_close), None
+        brace_open = after + m_brace.end() - 1
+        body_end = find_matching_brace(down_body, brace_open)
+        if body_end < 0:
+            return (m_r8.start(), r8_close), None
+        return (m_r8.start(), r8_close), (brace_open, body_end)
+
+
 # ---------------------------------------------------------------------------
 # Shared-memory sizeof harness (compiled via g++, cached by declaration set)
 # ---------------------------------------------------------------------------
@@ -433,6 +696,10 @@ def compute_smem_prep(body: str) -> Tuple[Optional[int], str]:
 
 
 def compute_smem_down(body: str) -> Tuple[Optional[List[int]], str]:
+    # MUSA-view fold: keep exactly one branch of each HIP/CUDA preprocessor
+    # conditional so the sizeof harness cannot see duplicate constexpr
+    # declarations (HIP arm + CUDA arm) or the HIP union member.
+    body = fold_to_musa_view(body)
     decls = extract_shared_stmts(body)
     if not decls:
         return None, "no __shared__ declarations found"
@@ -910,8 +1177,11 @@ def audit_r2(hip_src: str, hpp_src: str) -> List[Tuple[str, str]]:
     else:
         if not re.search(r"__launch_bounds__\s*\(\s*256\s*,\s*4\s*\)", down.sig):
             errs.append(("R2_DOWN_LAUNCH_BOUNDS_MISSING", "down kernel must keep __launch_bounds__(256, 4)"))
-        if "__shfl" in down.body:
-            errs.append(("R2_DOWN_USES_SHFL", "down kernel must remain 0-__shfl"))
+        # MUSA-view audit: HIP-only arms of this kernel legitimately reduce via
+        # __shfl_xor_sync (imma_gr_u4_asym.hip:790-791, 982-983); the contract is
+        # that the MUSA path stays 0-__shfl (SMEM-tree reductions only).
+        if "__shfl" in fold_to_musa_view(down.body):
+            errs.append(("R2_DOWN_USES_SHFL", "down kernel MUSA view must remain 0-__shfl"))
 
         smem_d, cerr = compute_smem_down(down.body)
         if smem_d is None:
@@ -919,30 +1189,22 @@ def audit_r2(hip_src: str, hpp_src: str) -> List[Tuple[str, str]]:
         elif max(smem_d) > 2240:
             errs.append(("R2_DOWN_SMEM_OVER_2240", f"down raw SMEM {max(smem_d)} B > 2240 B ({smem_d})"))
 
-        # R == 8 branch intact
-        m_r8 = re.search(r"\bif\s+constexpr\s*\(\s*R\s*==\s*8\s*\)\s*\{", down.body)
-        r8_end = -1
-        if not m_r8:
-            errs.append(("R2_DOWN_R8_BRANCH_DAMAGED", "R==8 branch `if constexpr (R == 8)` missing"))
-        else:
-            r8_open = m_r8.end() - 1
-            r8_close = find_matching_brace(down.body, r8_open)
-            r8_end = r8_close
-            if r8_close < 0 or "r_chunk" not in down.body[r8_open:r8_close + 1]:
-                errs.append(("R2_DOWN_R8_BRANCH_DAMAGED", "R==8 branch no longer contains its 2-pass r_chunk loop"))
-
-        # Locate the `else { ... }` branch after R==8 (R in {1,2,4}).
+        # R == 8 branch intact (MUSA view: the live arm is the `#else` of the
+        # HIP guard inside `if constexpr (R == 8)`, imma_gr_u4_asym.hip:720/819).
+        musa_down_body = fold_to_musa_view(down.body)
+        r8_span, r14_span = find_r8_chain_sections(musa_down_body)
         r14_section = ""
-        if r8_end > 0:
-            tail = down.body[r8_end + 1 :]
-            m_else = re.search(r"\belse\s*\{", tail)
-            if m_else:
-                op = m_else.end() - 1
-                cl = find_matching_brace(tail, op)
-                if cl > op:
-                    r14_section = tail[op : cl + 1]
+        if r8_span is None:
+            errs.append(("R2_DOWN_R8_BRANCH_DAMAGED", "R==8 branch `if constexpr (R == 8)` missing"))
+        elif "r_chunk" not in musa_down_body[r8_span[0] : r8_span[1] + 1]:
+            errs.append(("R2_DOWN_R8_BRANCH_DAMAGED", "R==8 branch no longer contains its 2-pass r_chunk loop"))
+
+        # Locate the final bare `else { ... }` arm after the R==8/R==16 chain
+        # (R in {1,2,4}; raw-source needle: imma_gr_u4_asym.hip:1016 `} else {`).
+        if r14_span is not None:
+            r14_section = musa_down_body[r14_span[0] : r14_span[1] + 1]
         if not r14_section:
-            errs.append(("R2_DOWN_R14_SECTION_MISSING", "could not locate R in {1,2,4} `else { ... }` branch"))
+            errs.append(("R2_DOWN_R14_SECTION_MISSING", "could not locate R in {1,2,4} final `else { ... }` branch"))
         else:
             m_ploop = re.search(
                 r"for\s*\(\s*int\s+p\s*=\s*0\s*;\s*p\s*<\s*kPasses\s*;\s*(?:\+\+p|p\+\+)\s*\)",
@@ -1748,20 +2010,12 @@ def mut_m07_dispatch_legacy_update_r_false(hip: str, hpp: str) -> Optional[Tuple
 
 
 def _find_r14_section(down_body: str) -> Optional[Tuple[int, str]]:
-    m_r8 = re.search(r"\bif\s+constexpr\s*\(\s*R\s*==\s*8\s*\)\s*\{", down_body)
-    if not m_r8:
+    # Raw-body (unfolded) offsets so mutant splices stay valid on the live
+    # source; the chain walk skips the R==16 arm to the final bare `else`.
+    _r8_span, r14_span = find_r8_chain_sections(down_body)
+    if r14_span is None:
         return None
-    r8_close = find_matching_brace(down_body, m_r8.end() - 1)
-    if r8_close < 0:
-        return None
-    tail_start = r8_close + 1
-    m_else = re.search(r"\belse\s*\{", down_body[tail_start:])
-    if not m_else:
-        return None
-    op = tail_start + m_else.end() - 1
-    cl = find_matching_brace(down_body, op)
-    if cl < 0:
-        return None
+    op, cl = r14_span
     return op, down_body[op : cl + 1]
 
 
@@ -2118,6 +2372,24 @@ class TestWaveX19eGrAsymInplacePrefetch(unittest.TestCase):
                 "R4_BASELINE_NOT_GREEN: live source must satisfy R1/R2 before mutation testing "
                 f"(R1={len(base_r1)}, R2={len(base_r2)})"
             )
+
+        # Anti-vacuity guard: the mutant loop below must really execute and kill
+        # M01..M10; an empty/shrunk MUTANTS table must never pass silently.
+        self.assertTrue(
+            [m[0] for m in MUTANTS] == [
+                "M01_DEFAULT_FALSE",
+                "M02_INVALID_NO_ABORT",
+                "M03_INPLACE_AFTER_RMSNORM",
+                "M04_UNCONDITIONAL_R_IO_WRITE",
+                "M05_WRITE_PREV_MISSING",
+                "M06_DISPATCH_INPLACE_UPDATE_R_TRUE",
+                "M07_DISPATCH_LEGACY_UPDATE_R_FALSE",
+                "M08_PREFETCH_UNGUARDED",
+                "M09_PREFETCH_REMOVED",
+                "M10_COMB_B_DROPPED",
+            ],
+            "R4_MUTANT_TABLE_DRIFT: MUTANTS must stay M01..M10 in order",
+        )
 
         # Self-calibrate mutator machinery against the clean synthetic fixture so a no-op
         # mutator cannot silently fail on live source without being noticed.

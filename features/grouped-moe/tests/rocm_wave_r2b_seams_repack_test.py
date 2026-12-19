@@ -13,7 +13,11 @@ Ordered Requirements (N=12):
   R5  No duplicate musa-fp32 / musa-fp32-pair registration under STRATA_USE_HIP (already owns grouped-moe.fp32/fp32-pair)
   R6  Exact 13 core Qwen4 repack/fusion hooks registered under STRATA_USE_HIP
   R7  qwen4.cu symbols (q4_mul_sigmoid_q8_1, q4_mtp_eh_concat, q4_moe_combine_gr_write) MUST use Pad::compiler under HIP
-  R8  Zero MUSA-only 2xS80 leakage (headers, tp2_*, sym_tp2_*, sym_ep2_*, sym_pp_*, musa_generate_*, musa_engine_open/load)
+  R8  Zero MUSA-only 2xS80 leakage in HIP modes, narrowed to *undeclared* symbols:
+      hard seams (musa_engine_open/load, ...) anywhere, plus gm::<forbidden-family>
+      calls absent from HIP-expanded headers. Dual-platform headers ported in
+      Wave R20-PP2 (musa_sym_pp.hpp, musa_bgen_profile.hpp) are legitimate;
+      TU-local definitions and local variable names are not cross-TU leakage
   R9  ROCm Engine::~Engine() teardown cleans g_draft_slots, all 4 registries + 2 scratches, chains original, NEVER nulls e->st_
   R10 MUSA_CXX_HOST 0-regression (2xS80 hooks/headers intact) & CUDA_CXX_HOST 0-pollution & 4-mode #if balance
   R11 Cross-TU gm::* symbol closure in HIP_CXX_HOST (every gm::fn(...) called in seams.cpp declared in module headers)
@@ -75,9 +79,41 @@ DUPLICATE_FP32_SYMBOLS: Tuple[str, ...] = (
 )
 
 FORBIDDEN_HIP_HEADERS: Tuple[str, ...] = (
+    "musa_tp2.hpp",
+)
+
+# Dual-platform headers ported to ROCm in Wave R20-PP2: musa_sym_pp.hpp is
+# guarded by `#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) ||
+# defined(__HIP_PLATFORM_AMD__)` with inline stubs in the #else branch, and
+# musa_bgen_profile.hpp (platform-neutral, herd::grouped_moe::bgen_prof) is
+# included under the same dual-platform guard in seams.cpp. HIP TUs
+# legitimately include both, so R8's include ban exempts them, and
+# musa_sym_pp.hpp's active-branch declarations join the HIP declaration set.
+# MUSA mode is unchanged. (Mirrors rocm_wave_r3a_sym_tp2_test.py.)
+DUAL_PLATFORM_HEADERS: Tuple[str, ...] = (
     "musa_sym_pp.hpp",
+    "musa_bgen_profile.hpp",
+)
+
+# Headers whose declarations never contribute gm::-qualified symbols to the
+# R11 closure set: musa_tp2.hpp (MUSA-only) and musa_bgen_profile.hpp
+# (bgen_prof namespace, never called as gm::). Excluded from declaration
+# collection in every mode, exactly as before this fix.
+DECL_EXCLUDED_HEADERS: Tuple[str, ...] = (
     "musa_tp2.hpp",
     "musa_bgen_profile.hpp",
+)
+
+# MUSA-only seams with no dual-platform declaration/stub: any occurrence in
+# HIP-expanded seams.cpp is leakage regardless of gm:: qualification.
+HARD_MUSA_ONLY_TOKEN_RE = re.compile(
+    r"\b("
+    r"musa_engine_open|"
+    r"musa_engine_load|"
+    r"musa_gemv_f32_seam|"
+    r"musa_gemv_pair_seam|"
+    r"herd_musa_pre_engine_destroy"
+    r")\b"
 )
 
 FORBIDDEN_HIP_TOKEN_RE = re.compile(
@@ -709,22 +745,56 @@ def audit_seams_table_hooks_and_pads(hip_src: str) -> List[Tuple[str, str]]:
     return violations
 
 
-def audit_hip_musa_isolation(hip_src: str, mode_name: str) -> List[Tuple[str, str]]:
-    """R8: Zero MUSA-only 2xS80 headers or symbols in HIP modes."""
+def audit_hip_musa_isolation(
+    hip_src: str,
+    mode_name: str,
+    declared_gm: Optional[Set[str]] = None,
+) -> List[Tuple[str, str]]:
+    """R8: Zero MUSA-only 2xS80 leakage in HIP modes, narrowed to undeclared symbols.
+
+    A forbidden-family token is leakage only when it is not declared in the
+    same preprocessor-expanded headers (declared sym_pp_*/sym_mtp_eh_concat_*
+    via the dual-platform musa_sym_pp.hpp are legitimate on HIP). Two classes:
+      (a) hard MUSA-only seams (musa_engine_open/load, musa_gemv_*_seam,
+          herd_musa_pre_engine_destroy): any occurrence, gm::-qualified or not;
+      (b) gm::<forbidden-family>(...) calls whose name is absent from the
+          HIP-expanded declaration set (e.g. gm::sym_pp_bogus_only_musa).
+    TU-local definitions/calls (no gm::) and local variable names are not
+    cross-TU leakage and are not flagged here.
+    """
     violations: List[Tuple[str, str]] = []
-    # Check #include directives first (before stripping string literals)
+    # Check #include directives first (before stripping string literals).
+    # DUAL_PLATFORM_HEADERS (musa_sym_pp.hpp) are exempt: see their definition.
     for hdr in FORBIDDEN_HIP_HEADERS:
         if re.search(r'#\s*include\s*["<][^">]*' + re.escape(hdr) + r'[">]', hip_src):
             violations.append(("R8_HIP_MUSA_ONLY_ISOLATION", f"[{mode_name}] forbidden MUSA-only header included: {hdr}"))
 
+    declared: Set[str] = declared_gm if declared_gm is not None else set()
     no_str = strip_comments_and_strings_preserve_len(hip_src, keep_strings=False)
-    seen: Set[str] = set()
-    for m in FORBIDDEN_HIP_TOKEN_RE.finditer(no_str):
+    seen_hard: Set[str] = set()
+    for m in HARD_MUSA_ONLY_TOKEN_RE.finditer(no_str):
         tok = m.group(1)
-        if tok not in seen:
-            seen.add(tok)
+        if tok not in seen_hard:
+            seen_hard.add(tok)
             line_no = no_str.count("\n", 0, m.start()) + 1
-            violations.append(("R8_HIP_MUSA_ONLY_ISOLATION", f"[{mode_name}] L{line_no}: forbidden MUSA-only symbol '{tok}'"))
+            violations.append(
+                ("R8_HIP_MUSA_ONLY_ISOLATION", f"[{mode_name}] L{line_no}: forbidden MUSA-only symbol '{tok}'")
+            )
+    seen_gm: Set[str] = set()
+    for m in re.finditer(r"\bgm::([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(", no_str):
+        tok = m.group(1)
+        if tok in declared or tok in seen_gm:
+            continue
+        if FORBIDDEN_HIP_TOKEN_RE.search(tok):
+            seen_gm.add(tok)
+            line_no = no_str.count("\n", 0, m.start()) + 1
+            violations.append(
+                (
+                    "R8_HIP_MUSA_ONLY_ISOLATION",
+                    f"[{mode_name}] L{line_no}: undeclared MUSA-only gm::{tok}(...) "
+                    f"leaked into HIP mode (not declared in dual-platform headers)",
+                )
+            )
     return violations
 
 
@@ -780,14 +850,25 @@ def audit_musa_and_cuda_regression(raw_src: str) -> List[Tuple[str, str]]:
 
 
 def collect_declared_gm_symbols(header_dir: Path, macros: Dict[str, int]) -> Set[str]:
-    """Collect all identifier names declared inside namespace herd::grouped_moe across module headers."""
+    """Collect all identifier names declared inside namespace herd::grouped_moe across module headers.
+
+    HIP modes (macros contain STRATA_USE_HIP/__HIP_PLATFORM_AMD__) include the
+    dual-platform musa_sym_pp.hpp through the same preprocessor expansion, so
+    its active-branch declarations (sym_pp_*, sym_mtp_eh_concat_*, ...) count
+    as declared. MUSA mode is unchanged. DECL_EXCLUDED_HEADERS (musa_tp2.hpp,
+    musa_bgen_profile.hpp) never contribute gm:: declarations in any mode.
+    """
     declared: Set[str] = set()
+    is_hip = ("STRATA_USE_HIP" in macros) or ("__HIP_PLATFORM_AMD__" in macros)
+    skip_headers = set(DECL_EXCLUDED_HEADERS)
+    if not is_hip:
+        skip_headers |= set(DUAL_PLATFORM_HEADERS)
     hdr_files = sorted(list(header_dir.glob("*.hpp")) + list(header_dir.glob("*.h")))
     fn_pat = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^;{}]*>)?\s*\(")
     struct_pat = re.compile(r"\b(?:struct|class|enum(?:\s+class)?|using)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
     const_pat = re.compile(r"\b(?:constexpr|const)\s+[A-Za-z0-9_:<>\s\*&]+\b([A-Za-z_][A-Za-z0-9_]*)\s*=")
     for p in hdr_files:
-        if p.name in FORBIDDEN_HIP_HEADERS:
+        if p.name in skip_headers:
             continue
         exp, _ = preprocess_cpp(p.read_text(encoding="utf-8"), macros)
         clean = strip_comments_and_strings_preserve_len(exp, keep_strings=False)
@@ -838,8 +919,8 @@ def run_full_audit(
     violations.extend(audit_rocm_env_precedence(hip_host))
     violations.extend(audit_default_off_gate(hip_host))
     violations.extend(audit_seams_table_hooks_and_pads(hip_host))
-    violations.extend(audit_hip_musa_isolation(hip_host, "HIP_CXX_HOST"))
-    violations.extend(audit_hip_musa_isolation(hip_min, "HIP_MINIMAL"))
+    violations.extend(audit_hip_musa_isolation(hip_host, "HIP_CXX_HOST", declared_gm=declared_gm))
+    violations.extend(audit_hip_musa_isolation(hip_min, "HIP_MINIMAL", declared_gm=declared_gm))
     violations.extend(audit_rocm_engine_destroy(hip_host))
     violations.extend(audit_musa_and_cuda_regression(raw_src))
     if declared_gm is not None:
@@ -1106,10 +1187,10 @@ class WaveR2BSeamsRepackTest(unittest.TestCase):
     def test_r8_r9_musa_isolation_and_rocm_engine_destroy(self) -> None:
         """Subset {R8, R9}: 0 MUSA-only leakage in HIP_CXX_HOST/HIP_MINIMAL + full ROCm teardown."""
         with self.subTest("R8_HIP_CXX_HOST_isolation"):
-            v = audit_hip_musa_isolation(self.hip_host, "HIP_CXX_HOST")
+            v = audit_hip_musa_isolation(self.hip_host, "HIP_CXX_HOST", declared_gm=self.declared_gm_hip)
             self.assertEqual(v, [], f"R8(HIP_CXX_HOST) violations:\n" + "\n".join(f"  [{r}] {m}" for r, m in v))
         with self.subTest("R8_HIP_MINIMAL_isolation"):
-            v = audit_hip_musa_isolation(self.hip_min, "HIP_MINIMAL")
+            v = audit_hip_musa_isolation(self.hip_min, "HIP_MINIMAL", declared_gm=self.declared_gm_hip)
             self.assertEqual(v, [], f"R8(HIP_MINIMAL) violations:\n" + "\n".join(f"  [{r}] {m}" for r, m in v))
         with self.subTest("R9_rocm_engine_destroy"):
             v = audit_rocm_engine_destroy(self.hip_host)

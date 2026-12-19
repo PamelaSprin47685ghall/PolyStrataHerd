@@ -5,7 +5,7 @@ Ordered requirement list (N=6) & Constrained Combinatorial Testing (CCT) with Al
   R1_ENV_FAIL_CLOSED
       Fail-closed env switches in imma_repack.hip:
         - musa_gr_r8_imma_enabled()             -> HERD_MUSA_GR_R8_IMMA             (unset/""/"1"->true, "0"->false, invalid->stderr+abort)
-        - musa_gr_r8_imma_fuse_finish_mode()    -> HERD_MUSA_GR_R8_IMMA_FUSE_FINISH (unset/""->2, "0"|"1"|"2"|"3"->0..3, invalid->stderr+abort)
+        - musa_gr_r8_imma_fuse_finish_mode()    -> HERD_MUSA_GR_R8_IMMA_FUSE_FINISH (unset/""->0, "0"|"1"|"2"|"3"->0..3, invalid->stderr+abort)
         - musa_gr_r8_imma_down_enabled()        -> HERD_MUSA_GR_R8_IMMA_DOWN        (unset/""/"0"->false, "1"->true, invalid->stderr+abort)
       Tested via live-extracted C++20 UBSan subprocess matrix including cross-variable isolation.
 
@@ -18,7 +18,7 @@ Ordered requirement list (N=6) & Constrained Combinatorial Testing (CCT) with Al
           XOR swizzle formulas, safe clamps, bias, Phase 1 s_lo neutral init & b16==0 guard.
         - imma_repack.hpp declaration inside #if defined(__MUSA_BUILD__) matching .hip signature.
         - seams.cpp parallel hook in q4_gr_try_seg_fused strictly after sp_ok/f64_ok and before
-          imma_gr_fused_norm_down_and_up_gate_mean, guarded by rn in [2..8] && !is_u4.
+          imma_gr_fused_norm_down_and_up_gate_mean, guarded by rn in [5..8] && !is_u4.
         - Zero-intrusion invariant: imma_gr_fused_norm_down_and_up_gate_mean NEVER references
           any _imma_r8_ kernel or musa_gr_r8_imma_* helper; legacy kernels remain intact.
         - Exact 32-bank 1-way 0-bank-conflict mathematical bijection proof for all 3 kernels
@@ -403,7 +403,7 @@ def audit_static(hip_clean: str, hpp_clean: str, seams_clean: str) -> List[Tuple
     # 2. Three fail-closed env switches
     env_specs = [
         (FN_ENV_ENABLE, ENV_ENABLE, r"return\s+true\s*;", r"return\s+false\s*;"),
-        (FN_ENV_FUSE, ENV_FUSE, r"return\s+2\s*;", r"v\[0\]\s*>=\s*'0'\s*&&\s*v\[0\]\s*<=\s*'3'"),
+        (FN_ENV_FUSE, ENV_FUSE, r"return\s+0\s*;", r"v\[0\]\s*>=\s*'0'\s*&&\s*v\[0\]\s*<=\s*'3'"),
         (FN_ENV_DOWN, ENV_DOWN, r"return\s+false\s*;", r"return\s+true\s*;"),
     ]
     for fn_name, env_var, pat_a, pat_b in env_specs:
@@ -558,21 +558,30 @@ def audit_static(hip_clean: str, hpp_clean: str, seams_clean: str) -> List[Tuple
     if q4_fn is None:
         add("R2_SEAMS_MISSING", "missing q4_gr_try_seg_fused in seams.cpp")
     else:
-        p_sp = q4_fn.find("imma_gr_singlepass_norm_down_and_up_gate_mean")
-        p_64 = q4_fn.find("imma_gr_64cta_fused_norm_down_and_up_gate_mean")
-        p_r8 = q4_fn.find(HOST_NEW)
-        p_fb = q4_fn.find(HOST_LEGACY)
-        if not (0 <= p_sp < p_64 < p_r8 < p_fb):
+        # Chunk-dispatch segment only (seams.cpp:4713 `for (int r0 = 0; r0 < n; r0 += 8)`):
+        # sp_ok :4734 < f64_ok :4739 < r8_imma_ok :4745-4746 < legacy in chunk_ok :4751.
+        # The same function earlier dispatches HOST_LEGACY on the n>=9 two-block path
+        # (~:4627/:4632), so a whole-function first-occurrence search falsely reports
+        # legacy < r8_imma. Anchor on the LAST such loop header in q4_fn (an earlier
+        # identical header at :4517 belongs to a different path) and require the strict
+        # four-way relative order inside that segment.
+        chunk_anchor = q4_fn.rfind("for (int r0 = 0; r0 < n; r0 += 8)")
+        chunk_seg = q4_fn[chunk_anchor:] if chunk_anchor != -1 else ""
+        p_sp = chunk_seg.find("imma_gr_singlepass_norm_down_and_up_gate_mean")
+        p_64 = chunk_seg.find("imma_gr_64cta_fused_norm_down_and_up_gate_mean")
+        p_r8 = chunk_seg.find(HOST_NEW)
+        p_fb = chunk_seg.find(HOST_LEGACY)
+        if chunk_anchor == -1 or not (0 <= p_sp < p_64 < p_r8 < p_fb):
             add(
                 "R2_SEAMS_ORDER",
-                f"seams.cpp precedence must be singlepass < 64cta < r8_imma < legacy fused "
-                f"(got {p_sp}, {p_64}, {p_r8}, {p_fb})",
+                f"seams.cpp chunk-segment precedence must be singlepass < 64cta < r8_imma < legacy fused "
+                f"(chunk-anchor={chunk_anchor}, segment offsets got {p_sp}, {p_64}, {p_r8}, {p_fb})",
             )
         if not re.search(
-            r"r8_imma_ok\s*=\s*!\s*sp_ok\s*&&\s*!\s*f64_ok\s*&&\s*rn\s*>=\s*2\s*&&\s*rn\s*<=\s*8\s*&&\s*!\s*wd\.is_u4\s*&&\s*!\s*wu\.is_u4",
+            r"r8_imma_ok\s*=\s*!\s*sp_ok\s*&&\s*!\s*f64_ok\s*&&\s*rn\s*>=\s*5\s*&&\s*rn\s*<=\s*8\s*&&\s*!\s*wd\.is_u4\s*&&\s*!\s*wu\.is_u4",
             q4_fn,
         ):
-            add("R2_SEAMS_GUARD", "seams.cpp r8_imma_ok missing exact !sp_ok && !f64_ok && rn in [2..8] && !is_u4 guard")
+            add("R2_SEAMS_GUARD", "seams.cpp r8_imma_ok missing exact !sp_ok && !f64_ok && rn in [5..8] && !is_u4 guard")
         if not re.search(r"chunk_ok\s*=\s*sp_ok\s*\|\|\s*f64_ok\s*\|\|\s*r8_imma_ok\s*\|\|", q4_fn):
             add("R2_SEAMS_CHAIN", "seams.cpp chunk_ok must chain sp_ok || f64_ok || r8_imma_ok || legacy")
 
@@ -2525,9 +2534,9 @@ class TestWaveX39GrR8Imma(unittest.TestCase):
             ("enable", ENV_ENABLE, "01",   True,  None, {}),
             ("enable", ENV_ENABLE, "1 ",   True,  None, {}),
             ("enable", ENV_ENABLE, " 0",   True,  None, {}),
-            # HERD_MUSA_GR_R8_IMMA_FUSE_FINISH (default 2, accepts 0|1|2|3)
-            ("fuse",   ENV_FUSE,   None,   False, "2", {ENV_ENABLE: "0", ENV_DOWN: "1"}),
-            ("fuse",   ENV_FUSE,   "",     False, "2", {}),
+            # HERD_MUSA_GR_R8_IMMA_FUSE_FINISH (default 0, accepts 0|1|2|3)
+            ("fuse",   ENV_FUSE,   None,   False, "0", {ENV_ENABLE: "0", ENV_DOWN: "1"}),
+            ("fuse",   ENV_FUSE,   "",     False, "0", {}),
             ("fuse",   ENV_FUSE,   "0",    False, "0", {}),
             ("fuse",   ENV_FUSE,   "1",    False, "1", {}),
             ("fuse",   ENV_FUSE,   "2",    False, "2", {}),
@@ -2700,10 +2709,10 @@ class TestWaveX39GrR8Imma(unittest.TestCase):
         # Part A: FUSE_FINISH x rows x DOWN phase-transition CCT table
         # Tuple: (env_dict, rows, hc_lr, fused_inj, exp_launches_count, exp_down_kname, exp_down_targs, exp_down_blk, exp_fused)
         phase_table = [
-            # Default env (GR_R8_IMMA=unset->1, FUSE=unset->2 (rows<=4), DOWN=unset->0)
-            ({}, 2, 256, True,  3, K_DOWN_REF, "2,false", 256, True),
-            ({}, 3, 256, True,  3, K_DOWN_REF, "4,false", 256, True),
-            ({}, 4, 256, True,  3, K_DOWN_REF, "4,false", 256, True),
+            # Default env (GR_R8_IMMA=unset->1, FUSE=unset->0 (never fused), DOWN=unset->0)
+            ({}, 2, 256, True,  4, K_DOWN_REF, "2,false", 256, False),
+            ({}, 3, 256, True,  4, K_DOWN_REF, "3,false", 256, False),
+            ({}, 4, 256, True,  4, K_DOWN_REF, "4,false", 256, False),
             ({}, 5, 256, True,  4, K_DOWN_REF, "8,false", 256, False),
             ({}, 8, 256, True,  4, K_DOWN_REF, "8,false", 256, False),
             # FUSE_FINISH=0 -> always 4 launches
@@ -2712,7 +2721,7 @@ class TestWaveX39GrR8Imma(unittest.TestCase):
             ({ENV_FUSE: "0"}, 8, 128, True,  4, K_DOWN_REF, "8,false", 256, False),
             # FUSE_FINISH=1 -> rows<=2 fused (3), rows>=3 split (4)
             ({ENV_FUSE: "1"}, 2, 128, False, 3, K_DOWN_REF, "2,false", 256, True),
-            ({ENV_FUSE: "1"}, 3, 128, False, 4, K_DOWN_REF, "4,false", 256, False),
+            ({ENV_FUSE: "1"}, 3, 128, False, 4, K_DOWN_REF, "3,false", 256, False),
             ({ENV_FUSE: "1"}, 4, 256, True,  4, K_DOWN_REF, "4,false", 256, False),
             ({ENV_FUSE: "1"}, 8, 256, True,  4, K_DOWN_REF, "8,false", 256, False),
             # FUSE_FINISH=2 -> rows<=4 fused (3), rows>=5 split (4)

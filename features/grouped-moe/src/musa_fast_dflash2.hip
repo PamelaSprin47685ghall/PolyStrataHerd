@@ -2527,11 +2527,155 @@ MusaFastDflash2::MusaFastDflash2() : impl_(new Impl()) {}
 
 MusaFastDflash2::~MusaFastDflash2() {
     release();
+    delete slot1_impl_;
+    slot1_impl_ = nullptr;
     delete impl_;
     impl_ = nullptr;
 }
 
+void MusaFastDflash2::release_impl_resources_(Impl& im) noexcept {
+    int prev_dev = 0;
+    bool have_prev = false;
+    if (im.device >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess) {
+        have_prev = true;
+        (void)cudaSetDevice(im.device);
+    }
+    if (im.draft_inflight && im.ev_done) {
+        if (cudaEventSynchronize(im.ev_done) != cudaSuccess) (void)cudaGetLastError();
+        im.draft_inflight = false;
+        im.inflight_ndraft = 0;
+    }
+    if (im.cs && cudaStreamSynchronize(im.cs) != cudaSuccess) (void)cudaGetLastError();
+    for (size_t i = 0; i < im.owned_dev.size(); ++i) {
+        if (im.owned_dev[i]) (void)cudaFree(im.owned_dev[i]);
+    }
+    im.owned_dev.clear();
+    for (size_t i = 0; i < im.owned_host.size(); ++i) {
+        if (im.owned_host[i]) (void)cudaFreeHost(im.owned_host[i]);
+    }
+    im.owned_host.clear();
+    if (im.ev_wait) {
+        (void)cudaEventDestroy(im.ev_wait);
+        im.ev_wait = nullptr;
+    }
+    if (im.ev_done) {
+        (void)cudaEventDestroy(im.ev_done);
+        im.ev_done = nullptr;
+    }
+    if (im.cs) {
+        (void)cudaStreamDestroy(im.cs);
+        im.cs = nullptr;
+    }
+    im.shared.reset();
+    im.logits = nullptr;
+    im.logits_bytes = 0;
+    (void)cudaGetLastError();
+    if (have_prev) (void)cudaSetDevice(prev_dev);
+}
+
+bool MusaFastDflash2::sync_slot1_from_shared_(std::string& err) {
+    if (!impl_ || !impl_->loaded || !impl_->shared) {
+        err = "MusaFastDflash2: not loaded";
+        return false;
+    }
+    if (!slot1_impl_) return true;
+    Impl& base = *impl_;
+    Impl& s1 = *slot1_impl_;
+    if (s1.draft_inflight) {
+        err = "MusaFastDflash2: cannot sync slot 1 while a draft is inflight";
+        return false;
+    }
+    s1.cfg = base.cfg;
+    s1.device = base.device;
+    s1.shared = base.shared;
+    s1.owns_shared_vram = false;
+    s1.loaded = true;
+    s1.bound_embed = base.shared->bound_embed;
+    s1.bound_head = base.shared->bound_head;
+    if (!base.shared->bound_head || base.shared->head_rows <= 0) return true;
+    const size_t need_bytes = static_cast<size_t>(kMaxDrafts) *
+                              static_cast<size_t>(base.shared->head_rows) * sizeof(float);
+    if (s1.logits && s1.logits_bytes >= need_bytes) return true;
+    int prev_dev = 0;
+    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (cudaSetDevice(base.device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        err = "MusaFastDflash2: cudaSetDevice failed";
+        return false;
+    }
+    struct FastDf2DevRestore {
+        bool ok;
+        int dev;
+        ~FastDf2DevRestore() {
+            if (ok) (void)cudaSetDevice(dev);
+        }
+    } restore{have_prev, prev_dev};
+    if (s1.logits) {
+        for (size_t i = 0; i < s1.owned_dev.size(); ++i) {
+            if (s1.owned_dev[i] == s1.logits) {
+                (void)cudaFree(s1.logits);
+                s1.owned_dev[i] = nullptr;
+                break;
+            }
+        }
+        if (s1.slot_vram >= s1.logits_bytes) s1.slot_vram -= s1.logits_bytes;
+        s1.logits = nullptr;
+        s1.logits_bytes = 0;
+    }
+    void* lp = nullptr;
+    if (!s1.alloc_dev(lp, need_bytes, err, "logits")) return false;
+    s1.logits = static_cast<float*>(lp);
+    s1.logits_bytes = need_bytes;
+    return true;
+}
+
+bool MusaFastDflash2::ensure_slot1(std::string& err) {
+    if (!impl_ || !impl_->loaded || !impl_->shared || impl_->device < 0) {
+        err = "MusaFastDflash2: not loaded";
+        return false;
+    }
+    if (slot1_impl_) return sync_slot1_from_shared_(err);
+    Impl* created = new Impl();
+    Impl& base = *impl_;
+    created->cfg = base.cfg;
+    created->device = base.device;
+    created->shared = base.shared;
+    created->owns_shared_vram = false;
+    const int64_t head_rows = base.shared->bound_head ? base.shared->head_rows : int64_t{0};
+    int prev_dev = 0;
+    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (cudaSetDevice(base.device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        err = "MusaFastDflash2: cudaSetDevice failed";
+        delete created;
+        return false;
+    }
+    struct FastDf2DevRestore {
+        bool ok;
+        int dev;
+        ~FastDf2DevRestore() {
+            if (ok) (void)cudaSetDevice(dev);
+        }
+    } restore{have_prev, prev_dev};
+    if (!created->alloc_slot_buffers(head_rows, err)) {
+        release_impl_resources_(*created);
+        delete created;
+        return false;
+    }
+    created->epoch = 0;
+    created->loaded = true;
+    created->bound_embed = base.shared->bound_embed;
+    created->bound_head = base.shared->bound_head;
+    slot1_impl_ = created;
+    return true;
+}
+
 void MusaFastDflash2::release() noexcept {
+    if (slot1_impl_) {
+        release_impl_resources_(*slot1_impl_);
+        delete slot1_impl_;
+        slot1_impl_ = nullptr;
+    }
     if (!impl_) return;
     Impl& im = *impl_;
     int prev_dev = 0;
@@ -3287,12 +3431,26 @@ bool MusaFastDflash2::bind_head(const void* head_w_dev, uint32_t head_type, int6
     Impl::SharedWeights& sw = *im.shared;
     const ImmaU4DenseMeta* u4 = imma_lookup_u4_dense(head_w_dev);
     if (u4 && u4->is_u3) {
-        if (u4->n_in != im.cfg.hidden_size || u4->n_out != head_rows) {
+        const int full_padded_rows = u4->n_out_padded > 0 ? u4->n_out_padded : u4->n_out;
+        const bool full_head = head_rows == u4->n_out &&
+                               u4->scales_off == imma_u3_meta_off(2048, full_padded_rows);
+        const bool prefix_head = head_rows > 0 && (head_rows % 64) == 0 &&
+                                 head_rows < u4->n_out && full_padded_rows == u4->n_out &&
+                                 u4->scales_off == imma_u3_meta_off(2048, u4->n_out);
+        if (u4->n_in != im.cfg.hidden_size || u4->asym_group != 0 || (!full_head && !prefix_head)) {
             err = "MusaFastDflash2: U3 head shape mismatch";
             return false;
         }
         sw.head_is_u3 = true;
         sw.head_u4 = *u4;
+        if (prefix_head) {
+            sw.head_u4.n_out = static_cast<int>(head_rows);
+            if (sw.head_u4.n_out != static_cast<int>(head_rows)) {
+                err = "MusaFastDflash2: U3 prefix head_rows out of range";
+                return false;
+            }
+            sw.head_u4.n_out_padded = sw.head_u4.n_out;
+        }
     } else {
         if (head_type != 0u && head_type != 30u && !strata::kernels::native_mmvq_supported(static_cast<int>(head_type))) {
             err = "MusaFastDflash2: unsupported head GGUF type " + std::to_string(head_type);
@@ -3960,7 +4118,98 @@ void* MusaFastDflash2::stream() const noexcept {
 
 size_t MusaFastDflash2::vram_bytes() const noexcept {
     if (!impl_) return 0;
-    return impl_->slot_vram + ((impl_->owns_shared_vram && impl_->shared) ? impl_->shared->vram : 0u);
+    size_t total = impl_->slot_vram + ((impl_->owns_shared_vram && impl_->shared) ? impl_->shared->vram : 0u);
+    if (slot1_impl_) total += slot1_impl_->slot_vram;
+    return total;
+}
+
+void* MusaFastDflash2::stream_slot(int slot) const noexcept {
+    if (slot == 0) return stream();
+    if (slot != 1 || !slot1_impl_ || !slot1_impl_->cs) return nullptr;
+    return static_cast<void*>(slot1_impl_->cs);
+}
+
+size_t MusaFastDflash2::vram_bytes_slot(int slot) const noexcept {
+    if (!impl_) return 0;
+    if (slot == 0) {
+        return impl_->slot_vram + ((impl_->owns_shared_vram && impl_->shared) ? impl_->shared->vram : 0u);
+    }
+    if (slot == 1 && slot1_impl_) return slot1_impl_->slot_vram;
+    return 0;
+}
+
+bool MusaFastDflash2::context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0,
+                                   void* stream, std::string& err) {
+    if (slot == 0) return context(taps_dev, n, pos0, stream, err);
+    if (slot != 1) {
+        err = "MusaFastDflash2: invalid slot";
+        return false;
+    }
+    if (!ensure_slot1(err)) return false;
+    Impl* saved = impl_;
+    impl_ = slot1_impl_;
+    const bool ok = context(taps_dev, n, pos0, stream, err);
+    impl_ = saved;
+    return ok;
+}
+
+bool MusaFastDflash2::draft_slot(int slot, const float* taps_dev, int n_new, int64_t pos0, int32_t anchor,
+                                 int ndraft, int32_t* drafts, float* probs, void* stream,
+                                 std::string& err) {
+    if (slot == 0) return draft(taps_dev, n_new, pos0, anchor, ndraft, drafts, probs, stream, err);
+    if (slot != 1) {
+        err = "MusaFastDflash2: invalid slot";
+        return false;
+    }
+    if (!ensure_slot1(err)) return false;
+    Impl* saved = impl_;
+    impl_ = slot1_impl_;
+    const bool ok = draft(taps_dev, n_new, pos0, anchor, ndraft, drafts, probs, stream, err);
+    impl_ = saved;
+    return ok;
+}
+
+bool MusaFastDflash2::draft_launch_slot(int slot, const float* taps_dev, int n_new, int64_t pos0,
+                                        int32_t anchor, int ndraft, void* wait_stream,
+                                        std::string& err) {
+    if (slot == 0) return draft_launch(taps_dev, n_new, pos0, anchor, ndraft, wait_stream, err);
+    if (slot != 1) {
+        err = "MusaFastDflash2: invalid slot";
+        return false;
+    }
+    if (!ensure_slot1(err)) return false;
+    Impl* saved = impl_;
+    impl_ = slot1_impl_;
+    const bool ok = draft_launch(taps_dev, n_new, pos0, anchor, ndraft, wait_stream, err);
+    impl_ = saved;
+    return ok;
+}
+
+bool MusaFastDflash2::draft_finish_slot(int slot, int ndraft, int32_t* drafts, float* probs,
+                                        std::string& err) {
+    if (slot == 0) return draft_finish(ndraft, drafts, probs, err);
+    if (slot != 1) {
+        err = "MusaFastDflash2: invalid slot";
+        return false;
+    }
+    if (!slot1_impl_ && !ensure_slot1(err)) return false;
+    Impl* saved = impl_;
+    impl_ = slot1_impl_;
+    const bool ok = draft_finish(ndraft, drafts, probs, err);
+    impl_ = saved;
+    return ok;
+}
+
+void MusaFastDflash2::reset_slot(int slot) {
+    if (slot == 0) {
+        reset();
+        return;
+    }
+    if (slot != 1 || !slot1_impl_) return;
+    Impl* saved = impl_;
+    impl_ = slot1_impl_;
+    reset();
+    impl_ = saved;
 }
 
 } // namespace herd::grouped_moe

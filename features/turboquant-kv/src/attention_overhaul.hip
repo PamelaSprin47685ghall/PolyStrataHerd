@@ -470,6 +470,7 @@ __global__ void __launch_bounds__(256, 2)
     {
         const float4* q4 = reinterpret_cast<const float4*>(
             query + (int64_t(first + tok) * heads + head0 + h) * 256 + d0);
+#pragma unroll
         for (int i = 0; i < 16; ++i) q[i] = q4[i];
     }
     for (int64_t k0 = int64_t(blockIdx.x) * 8; k0 < span; k0 += int64_t(gridDim.x) * 8) {
@@ -486,6 +487,7 @@ __global__ void __launch_bounds__(256, 2)
                 (row * kv_heads + kh) * 128 + t * 32);
             const float ks = __half2float(*reinterpret_cast<const __half*>(
                 k_scales + (row * kv_heads + kh) * 2 + (t >> 1)));
+#pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const uint32_t w = wp[j];
                 const float4 qa = q[j * 2];
@@ -510,6 +512,7 @@ __global__ void __launch_bounds__(256, 2)
             const unsigned char* blk = krow + (gd >> 7) * 66;
             const float alpha = __half2float(*reinterpret_cast<const __half*>(blk));
             const unsigned char* q4 = blk + 2 + ((gd & 127) >> 1);
+#pragma unroll
             for (int i = 0; i < 16; ++i) {
                 const float4 qq = q[i];
                 const unsigned b0 = q4[i * 2], b1 = q4[i * 2 + 1];
@@ -525,12 +528,14 @@ __global__ void __launch_bounds__(256, 2)
         const uint16_t* scales = k_scales + row * (long long) (width / 32) + int64_t(kh) * 8 + t * 2;
         // Sixty-four codes are four int4 loads, one 32-bit word per float4 of query.
         int4 cw[4];
+#pragma unroll
         for (int i = 0; i < 4; ++i) cw[i] = *reinterpret_cast<const int4*>(codes + i * 16);
         const int32_t packed[16] = {cw[0].x, cw[0].y, cw[0].z, cw[0].w, cw[1].x, cw[1].y,
                                     cw[1].z, cw[1].w, cw[2].x, cw[2].y, cw[2].z, cw[2].w,
                                     cw[3].x, cw[3].y, cw[3].z, cw[3].w};
         const float s0 = __half2float(*reinterpret_cast<const __half*>(scales));
         const float s1 = __half2float(*reinterpret_cast<const __half*>(scales + 1));
+#pragma unroll
         for (int i = 0; i < 16; ++i) {
             const float s = i < 8 ? s0 : s1;
             const int32_t c = packed[i];
@@ -1123,6 +1128,14 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
         reinterpret_cast<float2*>(record(h) + 2)[tid] = make_float2(acc[h][0], acc[h][1]);
 }
 
+// Former captured `q4_scaled` lambdas (ov_saw_regq_scan / ov_saw_regq_hottail_scan)
+// as a file-scope __forceinline__ helper: captured values were read-only (qh base,
+// scale), passed explicitly here so no closure state is kept alive in the scans.
+__device__ __forceinline__ float4 ov_saw_q4_scaled(const float4* qh, float scale, int idx) {
+    const float4 qv = qh[idx];
+    return make_float4(qv.x * scale, qv.y * scale, qv.z * scale, qv.w * scale);
+}
+
 #if defined(__MUSA_BUILD__)
 // Wave M10-Q2: Shared 0-ULP SAW4 dot & float4-vectorized 8-head V-accum helpers for MUSA QSA scans.
 __device__ __forceinline__ float ov_saw_dot_s4_f4_half(
@@ -1368,8 +1381,12 @@ static inline bool ov_musa_qsa_256t_dual_enabled() noexcept {
     return enabled;
 }
 
-// Wave CDM-13D: Contiguous cold 16-key Tile=16 (+ optional ColdDp4a) fast path inside
+// Wave CDM-13D + CDM-15B: cold 16-key Tile=16 (+ optional ColdDp4a) fast path inside
 // ov_saw_selected_hot (default ON: unset/""/"1" -> true; "0" -> false; other -> abort).
+// The later CDM-15B probe accepts ANY 16 valid ids below sel_cold_end, including windows
+// assembled from multiple non-contiguous 4-key idx_block=4 atoms. That arbitrary-gather
+// superset subsumes the planned atomic-block collection: every selected id is loaded
+// individually via sel_p[base + sub_off + ...], so no separate atom-assembly path is needed.
 static inline bool ov_musa_qsa_selected_cold16_enabled() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("HERD_MUSA_QSA_SELECTED_COLD16");
@@ -1452,10 +1469,6 @@ __device__ __forceinline__ void ov_saw_regq_scan(
     const volatile auto& sa = s_args;
 
     const float4* qh = reinterpret_cast<const float4*>(query) + (kh * 8 + (tid >> 4)) * 64 + (tid & 15) * 4;
-    const auto q4_scaled = [&](int idx) -> float4 {
-        const float4 qv = qh[idx];
-        return make_float4(qv.x * scale, qv.y * scale, qv.z * scale, qv.w * scale);
-    };
     OvSawQ16 q16{};
     if constexpr (ColdDp4a) {
 #if defined(__MUSA_BUILD__)
@@ -1556,9 +1569,9 @@ __device__ __forceinline__ void ov_saw_regq_scan(
                         }
                         const uint2 w01 = sk_u64[i * 16 + l16];
                         const float sk_s = sks[i][half_id];
-                        float d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
+                        float d = ov_saw_dot_s4_f4_half(w01.x, ov_saw_q4_scaled(qh, scale, 0), ov_saw_q4_scaled(qh, scale, 1), 0.f);
                         asm volatile("" ::: "memory");
-                        d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d) * sk_s;
+                        d = ov_saw_dot_s4_f4_half(w01.y, ov_saw_q4_scaled(qh, scale, 2), ov_saw_q4_scaled(qh, scale, 3), d) * sk_s;
 #if defined(__MUSA_BUILD__)
                         s_args.red[tid] = d;
                         __syncthreads();
@@ -2071,7 +2084,8 @@ __device__ __forceinline__ float ov_saw_dot_f16x8(
 //   where cold_end = n & ~63 (a multiple of Tile in {16, 32}) -> 0 branches inside inner loops!
 // - Selected: HotTile in {4, 8} loop reading hot FP16 for p >= sel_cold_end and SAW4 for p < sel_cold_end.
 // Wave M4-A: 3-state compile-time FuseMode separates splits==1 direct epilogue (kDirectSplit1,
-// strictly 0 atomicAdd / 0 __musa_barrier_slc) from multi-split Last-Arriver (kFusedMulti, atom=1)
+// strictly 0 atomicAdd / 0 __musa_barrier_slc) from the multi-split two-stage merge
+// (kFusedMulti: scan writes rec like kSplit, a separate merge kernel combines them)
 // so short-context default QSA never triggers mp_21's Static Global-Atomic ~3.65x Degrade Law!
 enum class QsaFuseMode : int {
     kSplit = 0,
@@ -2202,6 +2216,16 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
         alignas(16) float red[128]; // 512 B (0-shfl 16-lane K-dot scratch; offset by -512 B implicit shfl SMEM)
 #endif
     } s_args;
+    // s_args park 硬门: QrSmem=false 时本扫描体静态 SMEM 合计必须 <= 3072B
+    // (mp_21 4-Cluster cliff)。QrSmem=true 时 OvSmemSqStorage 的 sq=8192B 已知超限,
+    // 属既有 opt-in 路径而非本改动引入, 故断言仅在 !QrSmem 下生效; 不改 sq 存储、
+    // 不关默认 QrSmem。query/scale 不再停放进 s_args(见 qh 构造处): 停放使
+    // 指针退化 addrspace(0) 并破坏 uniform shared-reg, 触发 LICM 膨胀至
+    // 124 VGPR 溢栈; 直接取 kernel 参数后 SMEM 反降 16B, 合计仍 <= 3072B。
+    if constexpr (!QrSmem) {
+        static_assert(sizeof(smem_u) + sizeof(shrink) + sizeof(s_ts) + sizeof(sq) + sizeof(s_is_last) + sizeof(s_args) <= 3072u,
+                      "ov_saw_regq_hottail_scan static SMEM exceeds 3072B 4-Cluster cliff (!QrSmem)");
+    }
 
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int n = Selected ? (room > 0 ? room : 0) : int(ov_visible(pos, delta, room));
@@ -2210,10 +2234,10 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
     ov_saw_split_range<Selected ? HotTile : Tile>(n, split, splits, begin, end);
 
     // Wave L4D-QSA: empty-split 64B fast path (skips query load and 8,192 B acc write).
-    // When FuseMode == kFusedMulti && splits >= 2, empty splits MUST still participate in done_cnt arrival
-    // (an empty split can legitimately be the last-arriver CTA that performs the fused merge).
+    // kSplit and kFusedMulti both publish the (-INF, 0) header here; the latter is merged
+    // by the separate ov_saw_skinny_fuse_merge kernel(s), never by an in-scan last-arriver.
     // For split cold/hot (Phase 1 / Phase 2): Phase 1 skips empty splits cleanly and Phase 2 publishes
-    // the (-INF, 0) headers (and done_cnt arrival if kFusedMulti), matching unsplit Phase 0 bit-for-bit.
+    // the (-INF, 0) headers, matching unsplit Phase 0 bit-for-bit.
     if constexpr (!Selected && Phase == 1) {
         if (begin >= end) return;
     }
@@ -2232,11 +2256,8 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                 hdr[0] = -INFINITY;
                 hdr[1] = 0.0f;
             }
-            if constexpr (FuseMode != QsaFuseMode::kFusedMulti) {
-                return;
-            } else {
-                if (!done_cnt) return;
-            }
+            (void)done_cnt;  // Two-stage merge is stream-ordered; no scan-side arrival.
+            return;
         }
     }
 
@@ -2271,16 +2292,15 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
 #else
         constexpr bool kUseColdDp4a = false;
 #endif
+        // query/scale 直接取 kernel 参数(不经 s_args 停放): 停放为 uint64_t
+        // 并 inttoptr 还原会丢失 addrspace(1) 与 uniform shared-reg 属性, 触发
+        // LICM 膨胀至 124 VGPR 溢栈; 参数指针可保持 uniform, kh 用参数值。
         const float4* qh = reinterpret_cast<const float4*>(query) + (kh * 8 + (tid >> 4)) * 64 + (tid & 15) * 4;
-        const auto q4_scaled = [&](int idx) -> float4 {
-            const float4 qv = qh[idx];
-            return make_float4(qv.x * scale, qv.y * scale, qv.z * scale, qv.w * scale);
-        };
         if constexpr (!kUseColdDp4a && QrSmem) {
             float4* sq_dst = reinterpret_cast<float4*>(sq.row(tid >> 4)) + (tid & 15) * 4;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                sq_dst[j] = q4_scaled(j);
+                sq_dst[j] = ov_saw_q4_scaled(qh, scale, j);
             }
         }
 
@@ -2391,8 +2411,8 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                             const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
                                             d = ov_saw_dot_s4_f4(w01.x, w01.y, sq_h[0], sq_h[1], sq_h[2], sq_h[3]);
                                         } else {
-                                            d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
-                                            d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d);
+                                            d = ov_saw_dot_s4_f4_half(w01.x, ov_saw_q4_scaled(qh, scale, 0), ov_saw_q4_scaled(qh, scale, 1), 0.f);
+                                            d = ov_saw_dot_s4_f4_half(w01.y, ov_saw_q4_scaled(qh, scale, 2), ov_saw_q4_scaled(qh, scale, 3), d);
                                         }
                                         s_args.red[tid] = d * sk_s;
                                     }
@@ -2404,8 +2424,8 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                             const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
                                             d = ov_saw_dot_s4_f4(w01.x, w01.y, sq_h[0], sq_h[1], sq_h[2], sq_h[3]);
                                         } else {
-                                            d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
-                                            d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d);
+                                            d = ov_saw_dot_s4_f4_half(w01.x, ov_saw_q4_scaled(qh, scale, 0), ov_saw_q4_scaled(qh, scale, 1), 0.f);
+                                            d = ov_saw_dot_s4_f4_half(w01.y, ov_saw_q4_scaled(qh, scale, 2), ov_saw_q4_scaled(qh, scale, 3), d);
                                         }
                                         smem_u.cold.red2[tid] = d * sk_s;
                                     }
@@ -2430,8 +2450,8 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                         const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
                                         d = ov_saw_dot_s4_f4(w01.x, w01.y, sq_h[0], sq_h[1], sq_h[2], sq_h[3]);
                                     } else {
-                                        d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
-                                        d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d);
+                                        d = ov_saw_dot_s4_f4_half(w01.x, ov_saw_q4_scaled(qh, scale, 0), ov_saw_q4_scaled(qh, scale, 1), 0.f);
+                                        d = ov_saw_dot_s4_f4_half(w01.y, ov_saw_q4_scaled(qh, scale, 2), ov_saw_q4_scaled(qh, scale, 3), d);
                                     }
                                     d *= sk_s;
 #pragma unroll
@@ -2604,11 +2624,11 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                             } else {
                                 {
                                     const uint4 k0 = smem_u.hot.sh[i * 32 + l16 * 2];
-                                    d = ov_saw_dot_f16x8(k0, q4_scaled(0), q4_scaled(1), d);
+                                    d = ov_saw_dot_f16x8(k0, ov_saw_q4_scaled(qh, scale, 0), ov_saw_q4_scaled(qh, scale, 1), d);
                                 }
                                 {
                                     const uint4 k1 = smem_u.hot.sh[i * 32 + l16 * 2 + 1];
-                                    d = ov_saw_dot_f16x8(k1, q4_scaled(2), q4_scaled(3), d);
+                                    d = ov_saw_dot_f16x8(k1, ov_saw_q4_scaled(qh, scale, 2), ov_saw_q4_scaled(qh, scale, 3), d);
                                 }
                             }
 #if defined(__MUSA_BUILD__)
@@ -2717,8 +2737,9 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
 #pragma unroll 1
             for (int base = begin; base < sa.end; ) {
                 if constexpr (Cold16Fast) {
-                    static_assert(FuseMode != QsaFuseMode::kFusedMulti,
-                                  "Selected Cold16Fast requires non-kFusedMulti FuseMode (reuses s_is_last)");
+                    // Cold16Fast reuses s_is_last as per-tile all-cold scratch; the two-stage
+                    // kFusedMulti scan writes rec identically to kSplit, so it stays legal here.
+                    (void)sizeof(FuseMode);
                     if (base + Tile <= sa.end) {
 #if defined(__MUSA_BUILD__)
                         // Wave X2 (CF-07): 0-ballot full 16-lane cold-range check (eliminates __all_sync
@@ -2823,8 +2844,8 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                                     const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
                                                     d = ov_saw_dot_s4_f4(w01.x, w01.y, sq_h[0], sq_h[1], sq_h[2], sq_h[3]);
                                                 } else {
-                                                    d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
-                                                    d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d);
+                                                    d = ov_saw_dot_s4_f4_half(w01.x, ov_saw_q4_scaled(qh, scale, 0), ov_saw_q4_scaled(qh, scale, 1), 0.f);
+                                                    d = ov_saw_dot_s4_f4_half(w01.y, ov_saw_q4_scaled(qh, scale, 2), ov_saw_q4_scaled(qh, scale, 3), d);
                                                 }
                                                 s_args.red[tid] = d * sk_s;
                                             }
@@ -2836,8 +2857,8 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                                     const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
                                                     d = ov_saw_dot_s4_f4(w01.x, w01.y, sq_h[0], sq_h[1], sq_h[2], sq_h[3]);
                                                 } else {
-                                                    d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
-                                                    d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d);
+                                                    d = ov_saw_dot_s4_f4_half(w01.x, ov_saw_q4_scaled(qh, scale, 0), ov_saw_q4_scaled(qh, scale, 1), 0.f);
+                                                    d = ov_saw_dot_s4_f4_half(w01.y, ov_saw_q4_scaled(qh, scale, 2), ov_saw_q4_scaled(qh, scale, 3), d);
                                                 }
                                                 smem_u.cold.red2[tid] = d * sk_s;
                                             }
@@ -2860,8 +2881,8 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                                                 const float4* sq_h = reinterpret_cast<const float4*>(sq.row(h)) + l16 * 4;
                                                 d = ov_saw_dot_s4_f4(w01.x, w01.y, sq_h[0], sq_h[1], sq_h[2], sq_h[3]);
                                             } else {
-                                                d = ov_saw_dot_s4_f4_half(w01.x, q4_scaled(0), q4_scaled(1), 0.f);
-                                                d = ov_saw_dot_s4_f4_half(w01.y, q4_scaled(2), q4_scaled(3), d);
+                                                d = ov_saw_dot_s4_f4_half(w01.x, ov_saw_q4_scaled(qh, scale, 0), ov_saw_q4_scaled(qh, scale, 1), 0.f);
+                                                d = ov_saw_dot_s4_f4_half(w01.y, ov_saw_q4_scaled(qh, scale, 2), ov_saw_q4_scaled(qh, scale, 3), d);
                                             }
                                             d *= sk_s;
 #pragma unroll
@@ -3022,11 +3043,11 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
                         } else {
                             {
                                 const uint4 k0 = smem_u.hot.sh[i * 32 + l16 * 2];
-                                d = ov_saw_dot_f16x8(k0, q4_scaled(0), q4_scaled(1), d);
+                                d = ov_saw_dot_f16x8(k0, ov_saw_q4_scaled(qh, scale, 0), ov_saw_q4_scaled(qh, scale, 1), d);
                             }
                             {
                                 const uint4 k1 = smem_u.hot.sh[i * 32 + l16 * 2 + 1];
-                                d = ov_saw_dot_f16x8(k1, q4_scaled(2), q4_scaled(3), d);
+                                d = ov_saw_dot_f16x8(k1, ov_saw_q4_scaled(qh, scale, 2), ov_saw_q4_scaled(qh, scale, 3), d);
                             }
                         }
 #if defined(__MUSA_BUILD__)
@@ -3147,12 +3168,25 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
             float* out_e = reinterpret_cast<float*>(static_cast<size_t>(sa.out));
             const int kh_e = sa.kh;
 #if defined(__MUSA_BUILD__)
-            // Wave X2 (CF-06): 0-shfl ping-pong SMEM WHT128 (reuses smem_v[2][256], 0 extra SMEM, 0-ULP).
+            // Wave X2 (CF-06) + Wave X44: 0-shfl ping-pong SMEM WHT128 (reuses smem_v[2][256], 0 extra SMEM, 0-ULP);
+            // constant-index switch keeps acc[8][2] scalarized in VGPRs (0 B private spill) inside the unroll-1 loop.
 #pragma unroll 1
             for (int hh = 0; hh < 8; ++hh) {
                 const int d0 = tid * 2;
-                smem_v[0][d0]     = ov_signed(acc[hh][0], ov_sign2, d0 & 127);
-                smem_v[0][d0 + 1] = ov_signed(acc[hh][1], ov_sign2, (d0 + 1) & 127);
+                float a0 = 0.0f, a1 = 0.0f;
+                switch (hh) {
+                    case 0: a0 = acc[0][0]; a1 = acc[0][1]; break;
+                    case 1: a0 = acc[1][0]; a1 = acc[1][1]; break;
+                    case 2: a0 = acc[2][0]; a1 = acc[2][1]; break;
+                    case 3: a0 = acc[3][0]; a1 = acc[3][1]; break;
+                    case 4: a0 = acc[4][0]; a1 = acc[4][1]; break;
+                    case 5: a0 = acc[5][0]; a1 = acc[5][1]; break;
+                    case 6: a0 = acc[6][0]; a1 = acc[6][1]; break;
+                    case 7: a0 = acc[7][0]; a1 = acc[7][1]; break;
+                    default: break;
+                }
+                smem_v[0][d0]     = ov_signed(a0, ov_sign2, d0 & 127);
+                smem_v[0][d0 + 1] = ov_signed(a1, ov_sign2, (d0 + 1) & 127);
                 __syncthreads();
                 const float total = shrink[hh];
                 const float denom = total > 0.f ? kUnit / total : 0.f;
@@ -3201,115 +3235,15 @@ __device__ __forceinline__ void ov_saw_regq_hottail_scan(
     }
 
     if constexpr (FuseMode == QsaFuseMode::kFusedMulti) {
-        // Wave M3 (O-04): Spin-Free Last-Arriver fused merge (2 <= splits <= 16).
-        // 1. All 128T execute SLC release barrier BEFORE tid==0 atomicAdd so every thread's rec
-        //    stores (including empty-split headers from tid 0..7) reach SLC before arrival.
-        // 2. Last-arriver immediately resets done_cnt[slot * stride] = 0u, then all 128T execute
-        //    SLC acquire barrier + __syncthreads() to flush reset & invalidate stale L1 lines.
-        // 3. Plain const float* loads avoid mp_21 volatile per-load SLC flushinv tax.
-#if defined(__MUSACC__)
-        __musa_barrier_slc();
-#else
-        __threadfence();
-#endif
-        __syncthreads();
-        if (tid == 0) {
-            const uint32_t prev = atomicAdd(&done_cnt[slot * kMusaQsaDoneStride], 1u);
-            s_is_last = (prev + 1u == static_cast<uint32_t>(splits)) ? 1 : 0;
-        }
-        __syncthreads();
-        if (!s_is_last) return;
-
-        // Immediate self-reset for idempotent MUSA Graph replay + all-128T acquire fence.
-        if (tid == 0) {
-            done_cnt[slot * kMusaQsaDoneStride] = 0u;
-        }
-#if defined(__MUSACC__)
-        __musa_barrier_slc();
-#else
-        __threadfence();
-#endif
-        __syncthreads();
-
-        // Last-arriver CTA merges all 8 query heads, reusing smem_u without growing SMEM.
-#if defined(__MUSA_BUILD__)
-        // Wave X2 (CF-06): 0-shfl split reduction + ping-pong SMEM WHT128 (0 extra SMEM, 0-ULP).
-        float (*smem_v)[256] = reinterpret_cast<float (*)[256]>(smem_u.sk);
-#pragma unroll 1
-        for (int hh = 0; hh < 8; ++hh) {
-            const int head = kh * 8 + hh;
-            const float* vrec = rec + size_t(head) * size_t(stride);
-            if (tid == 0) {
-                float m = -INFINITY;
-                for (int s = 0; s < splits; ++s) {
-                    const float sum_s = vrec[size_t(s) * size_t(kRecord) + 1u];
-                    if (sum_s > 0.f) m = fmaxf(m, vrec[size_t(s) * size_t(kRecord)]);
-                }
-                float total = 0.f;
-                for (int s = 0; s < splits; ++s) {
-                    const float top_s = vrec[size_t(s) * size_t(kRecord)];
-                    const float sum_s = vrec[size_t(s) * size_t(kRecord) + 1u];
-                    const float f = sum_s > 0.f ? ov_saw_expf(top_s - m) : 0.f;
-                    smem_u.fuse.fac[0][s] = f;
-                    total += f * sum_s;
-                }
-                shrink[0] = total > 0.f ? kUnit / total : 0.f;
-            }
-            __syncthreads();
-
-            float v0 = 0.f, v1 = 0.f;
-            for (int s = 0; s < splits; ++s) {
-                const float f = smem_u.fuse.fac[0][s];
-                if (f == 0.f) continue;
-                const float* src = vrec + size_t(s) * size_t(kRecord) + 2u;
-                v0 = fmaf(f, src[tid], v0);
-                v1 = fmaf(f, src[128 + tid], v1);
-            }
-            __syncthreads();
-            smem_v[0][tid]       = ov_signed(v0, ov_sign2, tid);
-            smem_v[0][128 + tid] = ov_signed(v1, ov_sign2, tid);
-            __syncthreads();
-            ov_saw_wht128_store_smem_128t(smem_v, shrink[0], out, head, tid);
-            if (hh < 7) __syncthreads();
-        }
-#else
-        const int hid = tid >> 6;
-        const int group = (tid >> 5) & 1;
-        for (int hb = 0; hb < 8; hb += 2) {
-            const int head = kh * 8 + hb + hid;
-            const float* vrec = rec + size_t(head) * size_t(stride);
-            if (group == 0) {
-                float top_s = -INFINITY, sum_s = 0.f;
-                if (lane < splits) {
-                    top_s = vrec[size_t(lane) * size_t(kRecord)];
-                    sum_s = vrec[size_t(lane) * size_t(kRecord) + 1u];
-                }
-                float m = sum_s > 0.f ? top_s : -INFINITY;
-#pragma unroll
-                for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 32));
-                const float f = (lane < splits && sum_s > 0.f) ? ov_saw_expf(top_s - m) : 0.f;
-                if (lane < splits) smem_u.fuse.fac[hid][lane] = f;
-                float total = f * sum_s;
-#pragma unroll
-                for (int off = 16; off; off >>= 1) total += __shfl_xor(total, off, 32);
-                if (lane == 0) smem_u.fuse.denom[hid] = total > 0.f ? kUnit / total : 0.f;
-            }
-            __syncthreads();
-
-            float x[4]{0.f, 0.f, 0.f, 0.f};
-            for (int s = 0; s < splits; ++s) {
-                const float f = smem_u.fuse.fac[hid][s];
-                if (f == 0.f) continue;
-                const float* src =
-                    vrec + size_t(s) * size_t(kRecord) + 2u + size_t(group) * 128u + size_t(lane);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) x[j] = fmaf(f, src[j * 32], x[j]);
-            }
-            ov_saw_wht128_store(x, smem_u.fuse.denom[hid], out, head, group, lane);
-            if (hb < 6) __syncthreads();
-        }
-#endif
+        // Two-stage merge: the scan only writes rec here (exact kSplit semantics,
+        // header + 256 values per split, ascending tid order). The stream-ordered
+        // ov_saw_skinny_fuse_merge(_window) kernels below perform the merge that the
+        // former in-scan last-arriver did, with no arrival counter or SLC fence.
+        (void)done_cnt;
+        (void)slot;
+        return;
     }
+
 }
 
 template<QsaFuseMode FuseMode = QsaFuseMode::kSplit, bool QrSmem = false, bool ColdDp4a = false>
@@ -5293,6 +5227,86 @@ __global__ void ov_saw_skinny_merge_window(const float* rec, float* out, int hea
 }
 #endif
 
+#if defined(__MUSA_BUILD__)
+// Two-stage fuse merge (HERD_MUSA_QSA_FUSE_MERGE=1): the scan kernels above run with
+// FuseMode == kFusedMulti but only write rec (exact kSplit header+values layout); this
+// stream-ordered kernel then merges each (token, kv-head) group of 2..16 split records.
+// Math is line-for-line the former in-scan last-arriver epilogue: tid0 serially computes
+// m = max(top_s over sum_s>0), fac[s] = sum_s>0 ? exp(top_s-m) : 0, total = sum(fac*sum),
+// shrink = total>0 ? kUnit/total : 0; every thread accumulates v0/v1 over splits in
+// ascending s order and the 128T ping-pong WHT128 store applies ov_signed(..., ov_sign2).
+// No warp shuffle/ballot/global atomic: stream order makes rec visible, no arrival needed.
+// Static SMEM: union{ float smem_v[2][256] (2048 B); fuse{fac[16]} (64 B) }
+//   => sizeof(smem_u) == 2048 B <= 3072 B (4-Cluster cliff). done_shrink is an
+//   independent __shared__ float (4 B) outside the union: aliasing it at
+//   smem_v[0][16] let the smem_v[0][tid] store clobber it before the WHT use.
+__device__ __forceinline__ void ov_saw_skinny_fuse_merge_kh(
+    const float* __restrict__ rec, float* __restrict__ out, int stride, int splits, int kh) {
+    alignas(16) __shared__ union {
+        float smem_v[2][256];  // 2048 B
+        struct {
+            float fac[kMusaQsaFuseMaxSplits];  // 64 B
+        } fuse;
+    } smem_u;
+    __shared__ float s_shrink;
+    static_assert(sizeof(smem_u) + sizeof(s_shrink) <= 3072u,
+                  "ov_saw_skinny_fuse_merge_kh SMEM must stay <= 3072 B (4-Cluster cliff)");
+    static_assert(sizeof(smem_u) == sizeof(smem_u.smem_v),
+                  "fuse scratch must alias inside smem_v without growing SMEM");
+    if (splits < 1 || splits > kMusaQsaFuseMaxSplits) return;  // Launch gate guarantees 2..16.
+    const int tid = int(threadIdx.x);
+    float (*smem_v)[256] = smem_u.smem_v;
+#pragma unroll 1
+    for (int hh = 0; hh < 8; ++hh) {
+        const int head = kh * 8 + hh;
+        const float* vrec = rec + size_t(head) * size_t(stride);
+        if (tid == 0) {
+            float m = -INFINITY;
+            for (int s = 0; s < splits; ++s) {
+                const float sum_s = vrec[size_t(s) * size_t(kRecord) + 1u];
+                if (sum_s > 0.f) m = fmaxf(m, vrec[size_t(s) * size_t(kRecord)]);
+            }
+            float total = 0.f;
+            for (int s = 0; s < splits; ++s) {
+                const float top_s = vrec[size_t(s) * size_t(kRecord)];
+                const float sum_s = vrec[size_t(s) * size_t(kRecord) + 1u];
+                const float f = sum_s > 0.f ? ov_saw_expf(top_s - m) : 0.f;
+                smem_u.fuse.fac[s] = f;
+                total += f * sum_s;
+            }
+            s_shrink = total > 0.f ? kUnit / total : 0.f;
+        }
+        __syncthreads();
+
+        float v0 = 0.f, v1 = 0.f;
+        for (int s = 0; s < splits; ++s) {
+            const float f = smem_u.fuse.fac[s];
+            if (f == 0.f) continue;
+            const float* src = vrec + size_t(s) * size_t(kRecord) + 2u;
+            v0 = fmaf(f, src[tid], v0);
+            v1 = fmaf(f, src[128 + tid], v1);
+        }
+        __syncthreads();
+        smem_v[0][tid]       = ov_signed(v0, ov_sign2, tid);
+        smem_v[0][128 + tid] = ov_signed(v1, ov_sign2, tid);
+        __syncthreads();
+        ov_saw_wht128_store_smem_128t(smem_v, s_shrink, out, head, tid);
+        if (hh < 7) __syncthreads();
+    }
+}
+
+// grid: (kv_heads, tokens); rec token t lives at rec + t*heads*stride, out row first+t.
+__global__ void __launch_bounds__(128, 8) ov_saw_skinny_fuse_merge_window(
+    const float* rec, float* out, int heads, int first, int stride, int splits, int tokens) {
+    const int t = int(blockIdx.y);
+    if (t >= tokens) return;
+    const int kh = int(blockIdx.x);
+    ov_saw_skinny_fuse_merge_kh(rec + size_t(t) * size_t(heads) * size_t(stride),
+                                out + size_t(first + t) * size_t(heads) * 256u,
+                                stride, splits, kh);
+}
+#endif
+
 template<int Parts, int Workers = Parts>
 __global__ void ov_saw_selected_merge(const float* rec, float* out, int heads, int stride,
                                       int first_tok, int splits,
@@ -6157,13 +6171,28 @@ void attend_selected_turbo3(const float* query, const int8_t* k_codes, const uin
                             const uint8_t* v_blocks, const uint16_t* v_scales, KvCodec codec,
                             const int32_t* ids, const int32_t* counts, int capacity,
                             float* output, int heads, int kv_heads, int tokens, float scale,
-                            float* score, size_t score_floats, void* stream) {
+                            float* score, size_t score_floats, void* stream,
+                            int split_room_hint) {
     if (heads <= 0 || kv_heads <= 0 || heads % kv_heads || heads / kv_heads > kHeadsPerKvMax ||
         capacity <= 0 || tokens <= 0 || score_floats < size_t(heads) * kRecord)
         throw std::invalid_argument("TurboQuant selected attention: invalid shape or insufficient scratch");
     const auto st = reinterpret_cast<hipStream_t>(stream);
     if (codec == KvCodec::kSaw4K4V && v_scales && heads == kv_heads * 8) {
-        const int splits = int(std::min<size_t>(saw_splits(capacity, kSkinnySplits), score_floats / heads / kRecord));
+        static const bool sel_bucket_on = []() noexcept -> bool {
+            const char* v = std::getenv("HERD_MUSA_QSA_SELECTED_BUCKET");
+            if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+            if (v[0] == '1' && v[1] == '\0') return true;
+            std::fprintf(stderr,
+                         "[herd-musa] invalid HERD_MUSA_QSA_SELECTED_BUCKET='%s' "
+                         "(expected unset, 0, or 1); refusing to guess\n",
+                         v);
+            std::abort();
+        }();
+        int eff_room = capacity;
+        if (sel_bucket_on && split_room_hint >= 0 && split_room_hint <= capacity) {
+            eff_room = std::max(1, split_room_hint);
+        }
+        const int splits = int(std::min<size_t>(saw_splits(eff_room, kSkinnySplits), score_floats / heads / kRecord));
         const int stride = splits * kRecord;
         const int chunk = int(std::min<size_t>(tokens, score_floats / heads / stride));
         for (int first = 0; first < tokens; first += chunk) {
@@ -6317,6 +6346,9 @@ static inline bool ov_musa_qsa_fuse_merge_enabled() {
     return enabled;
 }
 
+// Legacy done_cnt pool (kept only for symbol compatibility): the former in-scan
+// last-arriver consumed it; the two-stage kFusedMulti path launches
+// ov_saw_skinny_fuse_merge_window on the same stream and never arrives on done_cnt.
 // Split cold/hot phases (HERD_MUSA_QSA_SPLIT_COLDHOT): default OFF (=0 or unset
 // uses the single-launch unsplit scan); =1 opts into split cold+hot; unknown values
 // are rejected by name (repo convention).
@@ -6379,8 +6411,7 @@ static uint32_t* ov_musa_qsa_done_cnt(int slots, void* stream, bool do_free = fa
 }
 
 extern "C" __attribute__((visibility("default"))) void herd_musa_prewarm_qsa_done_cnt(void* stream) noexcept {
-    if (!ov_musa_qsa_fuse_merge_enabled() || !stream) return;
-    (void)ov_musa_qsa_done_cnt(kMusaQsaDoneMaxSlots, stream);
+    (void)stream;  // No-op now: two-stage merge allocates no arrival pool; symbol kept for callers.
 }
 
 extern "C" __attribute__((visibility("default"))) void herd_musa_free_qsa_done_cnt(int dev) noexcept {
@@ -6413,6 +6444,37 @@ static inline int ov_musa_qsa_split_step() {
     return step;
 }
 
+// Wave-cap opt-in (default OFF, pending S80 A/B): fail-closed switch for the wave-geometry
+// split cap in ov_musa_qsa_calc_splits below. Unset/""/"0" -> OFF, "1" -> ON, anything else
+// prints the variable name to stderr and aborts (never guess). The incumbent step-64 formula
+// earned -0.60 ms/beat on b2_1280, so capping direction must be settled by real-machine A/B
+// before this is ever flipped default-ON.
+static inline bool ov_musa_qsa_split_wavecap_enabled() {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_QSA_SPLIT_WAVECAP");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "[herd-musa] invalid HERD_MUSA_QSA_SPLIT_WAVECAP='%s' "
+                     "(expected unset, 0, or 1); refusing to guess\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
+// Selected-bucket opt-in (default OFF, pending S80 A/B): HERD_MUSA_QSA_SELECTED_BUCKET
+// sizes sparse splits by the host-resolved max visible keys (split_room_hint) instead
+// of the full selection capacity. Unset/""/"0" -> OFF, "1" -> ON, anything else prints
+// the variable name to stderr and aborts (never guess), mirroring the wavecap switch
+// below. The hint only ever lowers the split room (never above capacity); a negative
+// or oversize hint means "unknown" and falls back to capacity. When ON, selected
+// partitions may vary with the chunk's visible length by design (no 0-ULP invariance
+// is claimed for the ON path); when OFF the hint is ignored and splits follow capacity
+// exactly as before. The switch+room computation is inlined at both selected call
+// sites (attend_selected_turbo3 / ov_launch_saw4_selected_hot_tail_musa) so each
+// launcher stays self-contained for the CDM-13D host-extraction CCT.
+
 // Wave M10-N1 + Wave M10-Q2 + Wave CDM-13C (CF-04 32-MP saturation + MTP==NoDraft bit-exactness):
 // Adaptive split count when env_step == 0:
 //   - bound <= 64: 1-split 0-merge direct path;
@@ -6423,16 +6485,26 @@ static inline int ov_musa_qsa_split_step() {
 //     * bound > 2048: monotone continuous step-64 up to max_splits.
 // Independent of tokens/kv_heads so MTP (tokens>=2) and NoDraft (tokens=1) select identical
 // split partitions (strict 0-ULP merge parity).
+// HERD_MUSA_QSA_SPLIT_WAVECAP=1 (opt-in, default OFF) only REDUCES the step-64 desired count
+// to a whole number of 32-MP waves at the tokens=1 worst case (per_wave = ceil(32/kv_heads),
+// never below 1, never amplifying a sub-wave desired count): total key coverage is unchanged
+// (merge still walks splits in order), partitions change only when the switch is ON, and the
+// tokens argument stays ignored so the MTP==NoDraft partition invariance above is preserved.
 static inline int ov_musa_qsa_calc_splits(int bound, int tokens, int kv_heads,
                                           int env_step, int max_splits) {
     (void)tokens;
-    (void)kv_heads;
     if (max_splits <= 1) return 1;
     if (env_step > 0) {
         return std::max(1, std::min(max_splits, (bound - 1) / env_step + 1));
     }
     if (bound <= 64) return 1;
-    return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));
+    int desired = std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));
+    if (ov_musa_qsa_split_wavecap_enabled()) {
+        const int kv = std::max(1, kv_heads);
+        const int per_wave = (32 + kv - 1) / kv;
+        if (desired >= per_wave) desired = std::max(1, (desired / per_wave) * per_wave);
+    }
+    return desired;
 }
 
 // Wave M10-L + Wave M10-M1: QGroups=4 (2 Q-Heads/CTA) 0-atomic 0-merge direct WHT128 attention control.
@@ -6578,10 +6650,7 @@ static void ov_launch_saw4_hot_tail_musa(
                         heads, kv_heads, pos, at, room, 0, tokens, whole, scale, 1, rec_stride,
                         output, nullptr);
             } else {
-                uint32_t* done_cnt = (fuse_on && skinny_splits <= kMusaQsaFuseMaxSplits)
-                                         ? ov_musa_qsa_done_cnt(kv_heads * tokens, s)
-                                         : nullptr;
-                if (fuse_on && skinny_splits <= kMusaQsaFuseMaxSplits && done_cnt != nullptr) {
+                if (fuse_on && skinny_splits >= 2 && skinny_splits <= kMusaQsaFuseMaxSplits) {
                     if (qr_smem)
                         if (split_ch) {
                         ov_saw_skinny_window_hot_cold<QsaFuseMode::kFusedMulti, true><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
@@ -6590,12 +6659,12 @@ static void ov_launch_saw4_hot_tail_musa(
                         ov_saw_skinny_window_hot_hot<QsaFuseMode::kFusedMulti, true><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
                             query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
                             heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride,
-                            output, done_cnt);
+                            output, nullptr);
                         } else
                         ov_saw_skinny_window_hot<QsaFuseMode::kFusedMulti, true><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
                             query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
                             heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride,
-                            output, done_cnt);
+                            output, nullptr);
                     else if (cold_dp4a)
                         if (split_ch) {
                         ov_saw_skinny_window_hot_cold<QsaFuseMode::kFusedMulti, false, true><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
@@ -6604,12 +6673,12 @@ static void ov_launch_saw4_hot_tail_musa(
                         ov_saw_skinny_window_hot_hot<QsaFuseMode::kFusedMulti, false, true><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
                             query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
                             heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride,
-                            output, done_cnt);
+                            output, nullptr);
                         } else
                         ov_saw_skinny_window_hot<QsaFuseMode::kFusedMulti, false, true><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
                             query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
                             heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride,
-                            output, done_cnt);
+                            output, nullptr);
                     else
                         if (split_ch) {
                         ov_saw_skinny_window_hot_cold<QsaFuseMode::kFusedMulti, false><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
@@ -6618,12 +6687,14 @@ static void ov_launch_saw4_hot_tail_musa(
                         ov_saw_skinny_window_hot_hot<QsaFuseMode::kFusedMulti, false><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
                             query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
                             heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride,
-                            output, done_cnt);
+                            output, nullptr);
                         } else
                         ov_saw_skinny_window_hot<QsaFuseMode::kFusedMulti, false><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
                             query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
                             heads, kv_heads, pos, at, room, 0, tokens, whole, scale, skinny_splits, rec_stride,
-                            output, done_cnt);
+                            output, nullptr);
+                    ov_saw_skinny_fuse_merge_window<<<dim3(kv_heads, tokens), 128, 0, s>>>(
+                        score, output, heads, 0, rec_stride, skinny_splits, tokens);
                 } else {
                     if (!ov_try_launch_saw4_window2_hot(
                             query, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
@@ -6720,25 +6791,25 @@ static void ov_launch_saw4_hot_tail_musa(
                     kv_heads, pos, at, room, delta, scale, 1, rec_stride,
                     output + offset, nullptr);
         } else {
-            uint32_t* done_cnt = (fuse_on && skinny_splits <= kMusaQsaFuseMaxSplits)
-                                     ? ov_musa_qsa_done_cnt(kv_heads, s)
-                                     : nullptr;
-            if (fuse_on && skinny_splits <= kMusaQsaFuseMaxSplits && done_cnt != nullptr) {
+            if (fuse_on && skinny_splits >= 2 && skinny_splits <= kMusaQsaFuseMaxSplits &&
+                !(tokens == 1 && qg_gate != nullptr && ph128_out != nullptr)) {
                 if (qr_smem)
                     ov_saw_skinny_hot<QsaFuseMode::kFusedMulti, true><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
                         query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
                         kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride,
-                        output + offset, done_cnt);
+                        output + offset, nullptr);
                 else if (cold_dp4a)
                     ov_saw_skinny_hot<QsaFuseMode::kFusedMulti, false, true><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
                         query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
                         kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride,
-                        output + offset, done_cnt);
+                        output + offset, nullptr);
                 else
                     ov_saw_skinny_hot<QsaFuseMode::kFusedMulti, false><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
                         query + offset, kc_u8, k_scales, v_blocks, v_scales, hot_k, hot_v, score,
                         kv_heads, pos, at, room, delta, scale, skinny_splits, rec_stride,
-                        output + offset, done_cnt);
+                        output + offset, nullptr);
+                ov_saw_skinny_fuse_merge_window<<<dim3(kv_heads, 1), 128, 0, s>>>(
+                    score, output + offset, heads, 0, rec_stride, skinny_splits, 1);
             } else {
                 if (qr_smem)
                     ov_saw_skinny_hot<QsaFuseMode::kSplit, true><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
@@ -6783,19 +6854,33 @@ static void ov_launch_saw4_selected_hot_tail_musa(
     float* output, int heads, int kv_heads, int tokens, float scale,
     float* score, size_t score_floats, void* stream,
     const float* qg_gate = nullptr, void* ph128_out = nullptr,
-    bool* out_ph128_done = nullptr) {
+    bool* out_ph128_done = nullptr, int split_room_hint = -1) {
     if (out_ph128_done) *out_ph128_done = false;
     if (!hot_k || !hot_v) {
         attend_selected_turbo3(query, k_codes, k_scales, v_blocks, v_scales, KvCodec::kSaw4K4V,
                                ids, counts, capacity, output, heads, kv_heads, tokens, scale,
-                               score, score_floats, stream);
+                               score, score_floats, stream, split_room_hint);
         return;
     }
     if (heads <= 0 || kv_heads <= 0 || heads != kv_heads * 8 ||
         capacity <= 0 || tokens <= 0 || score_floats < size_t(heads) * kRecord)
         throw std::invalid_argument("SAW4 hot-tail selected attention: invalid shape or insufficient scratch");
     const auto st = reinterpret_cast<hipStream_t>(stream);
-    const int splits = std::max(1, int(std::min<size_t>(saw_splits(capacity, kSkinnySplits),
+    static const bool sel_bucket_on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_QSA_SELECTED_BUCKET");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "[herd-musa] invalid HERD_MUSA_QSA_SELECTED_BUCKET='%s' "
+                     "(expected unset, 0, or 1); refusing to guess\n",
+                     v);
+        std::abort();
+    }();
+    int eff_room = capacity;
+    if (sel_bucket_on && split_room_hint >= 0 && split_room_hint <= capacity) {
+        eff_room = std::max(1, split_room_hint);
+    }
+    const int splits = std::max(1, int(std::min<size_t>(saw_splits(eff_room, kSkinnySplits),
                                                         score_floats / heads / kRecord)));
     const int stride = splits * kRecord;
     const int chunk = std::max(1, int(std::min<size_t>(tokens, score_floats / heads / stride)));
@@ -6865,12 +6950,12 @@ void attend_saw4_selected_hot_tail_musa(const float* query, const int8_t* k_code
                                         float* output, int heads, int kv_heads, int tokens, float scale,
                                         float* score, size_t score_floats, void* stream,
                                         const float* qg_gate, void* ph128_out,
-                                        bool* out_ph128_done) {
+                                        bool* out_ph128_done, int split_room_hint) {
     herd::turbo3::ov_launch_saw4_selected_hot_tail_musa(
         query, k_codes, k_scales, v_blocks, v_scales, hot_k, hot_v,
         ids, counts, capacity, total_pos, total_rows, at,
         output, heads, kv_heads, tokens, scale, score, score_floats, stream,
-        qg_gate, ph128_out, out_ph128_done);
+        qg_gate, ph128_out, out_ph128_done, split_room_hint);
 }
 
 }  // namespace herd::saw4
