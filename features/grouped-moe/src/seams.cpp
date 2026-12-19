@@ -175,10 +175,15 @@ struct MusaDf2G0TapDesc {
 bool musa_df2_g0_is_tap_layer(const Engine* e0, int il) noexcept;
 bool musa_df2_g0_tap_desc(const Engine* e0, MusaDf2G0TapDesc& out) noexcept;
 bool musa_df2_g1_tap_desc(const Engine* e1, MusaDf2G0TapDesc& out) noexcept;
+extern std::atomic<int> g_df2_attn_tap_count;
+void musa_df2_maybe_capture_attn_tap(Qwen4* e, const Qwen4::GrWeights& w, const float* out_mixed, int n) noexcept;
+void musa_df2_note_g1_scattered(const Engine* e1) noexcept;
 #else
 inline bool musa_df2_g0_is_tap_layer(const Engine*, int) noexcept { return false; }
 inline bool musa_df2_g0_tap_desc(const Engine*, MusaDf2G0TapDesc&) noexcept { return false; }
 inline bool musa_df2_g1_tap_desc(const Engine*, MusaDf2G0TapDesc&) noexcept { return false; }
+inline void musa_df2_maybe_capture_attn_tap(Qwen4*, const Qwen4::GrWeights&, const float*, int) noexcept {}
+inline void musa_df2_note_g1_scattered(const Engine*) noexcept {}
 #endif
 bool (*original_q4_lin_mixed)(Qwen4*, const Dev* const*, float* const*, int, int);
 bool (*original_q4_moe_sum_later)(const Qwen4*, int);
@@ -4831,6 +4836,21 @@ bool q4_gr_try_seg_fused(Qwen4* e, const Qwen4::GrWeights& w, float* r_io,
 
 void q4_gr_read_musa(Qwen4* e, const Qwen4::GrWeights& w, const float* r_in,
                      float* out_mixed, void* out_xq, float* out_inj, int n) {
+#if defined(__MUSA_BUILD__)
+    struct Df2AttnTapGuard {
+        Qwen4* e;
+        const Qwen4::GrWeights* w;
+        const float* out_mixed;
+        int n;
+        int uncaught0;
+        ~Df2AttnTapGuard() {
+            if (g_df2_attn_tap_count.load(std::memory_order_relaxed) != 0 &&
+                std::uncaught_exceptions() == uncaught0) {
+                musa_df2_maybe_capture_attn_tap(e, *w, out_mixed, n);
+            }
+        }
+    } df2_attn_tap_guard{e, &w, out_mixed, n, std::uncaught_exceptions()};
+#endif
 #if defined(STRATA_USE_HIP) || defined(__MUSA_BUILD__)
     if (!imma_repack_active()) {
         original_q4_gr_read(e, w, r_in, out_mixed, out_xq, out_inj, n);
@@ -4869,6 +4889,21 @@ void q4_gr_read_musa(Qwen4* e, const Qwen4::GrWeights& w, const float* r_in,
 void q4_gr_read_after_write_musa(Qwen4* e, const Qwen4::GrWeights& w, float* r_io,
                                  const float* block_out, const float* prev_inj,
                                  float* out_mixed, void* out_xq, float* out_inj, int n) {
+#if defined(__MUSA_BUILD__)
+    struct Df2AttnTapGuard {
+        Qwen4* e;
+        const Qwen4::GrWeights* w;
+        const float* out_mixed;
+        int n;
+        int uncaught0;
+        ~Df2AttnTapGuard() {
+            if (g_df2_attn_tap_count.load(std::memory_order_relaxed) != 0 &&
+                std::uncaught_exceptions() == uncaught0) {
+                musa_df2_maybe_capture_attn_tap(e, *w, out_mixed, n);
+            }
+        }
+    } df2_attn_tap_guard{e, &w, out_mixed, n, std::uncaught_exceptions()};
+#endif
 #if defined(STRATA_USE_HIP) || defined(__MUSA_BUILD__)
     if (!imma_repack_active()) {
         original_q4_gr_read_after_write(e, w, r_io, block_out, prev_inj, out_mixed, out_xq, out_inj, n);
@@ -7185,6 +7220,7 @@ bool sym_pp_launch_stage1(Engine* e1, const int* seqs, const int32_t* tokens, in
                                                   g0_tap.g0_slot_ids, e1->n_embd_, e1->st_)) {
                 return false;
             }
+            musa_df2_note_g1_scattered(e1);
         }
     }
 
@@ -14172,6 +14208,9 @@ struct MusaDflash2SplitState {
     int64_t df2_stage_lo = -1;
     int64_t df2_stage_hi = -1;
     int df2_stage_from = -1;
+    int64_t df2_ring_seq0_valid_hi = 0;
+    bool seq0_solo_active = false;
+    int64_t seq0_last_pos = -1;
     bool df2_owner_poison[2] = {false, false};
     bool df2_stage_error = false;
     // Wave X17-A: Cross-card GPU0 tap capture state (unlocks --layer-split 22 with taps [19,23,27,31,35]).
@@ -14180,10 +14219,39 @@ struct MusaDflash2SplitState {
     std::vector<int> g0_slot_ids;   // [g0_n_taps]: global tap slot for each GPU0 local tap
     float* d_g0_tap_cur = nullptr;  // GPU0 staging buffer [kMaxRows, g0_n_taps, n_embd]
     bool g0_ring_dirty = false;
+    bool g0_eval_scattered = false;
     int g0_n_taps = 0;
+    bool tap_attn_mix = false;
     bool active = false;
     ~MusaDflash2SplitState() = default;
 };
+
+struct MusaDf2AttnTapEntry {
+    const Qwen4::GrWeights* hc_attn = nullptr;
+    int global_slot = -1;
+    int local_k = -1;
+};
+
+struct MusaDf2AttnTapTable {
+    Qwen4* owner_e1 = nullptr;
+    MusaDflash2SplitState* split_st = nullptr;
+    bool is_gpu0 = false;
+    int n_taps = 0;
+    int g0_n_taps = 0;
+    int count = 0;
+    MusaDf2AttnTapEntry entries[8]{};
+};
+
+bool musa_df2_tap_attn_mix_enabled() noexcept {
+    const char* v = std::getenv("HERD_MUSA_DF2_TAP_MODE");
+    if (!v || v[0] == '\0') return true;
+    if (std::strcmp(v, "attn_mix") == 0 || (v[0] == '1' && v[1] == '\0')) return true;
+    if (std::strcmp(v, "hc_mean") == 0 || (v[0] == '0' && v[1] == '\0')) return false;
+    std::fprintf(stderr,
+                 "[herd-df2] FATAL: unknown HERD_MUSA_DF2_TAP_MODE='%s' (expected attn_mix|hc_mean|1|0)\n",
+                 v);
+    std::abort();
+}
 
 int musa_df2_slot_for_seq(MusaDflash2SplitState* st, int seq, bool allocate) noexcept {
     if (!st || seq < 0) return -1;
@@ -14215,6 +14283,11 @@ static void musa_df2_record_stage_range(MusaDflash2SplitState* st, int64_t pos0,
     const int64_t end = pos0 + n;
     if (st->df2_stage_lo < 0 || pos0 < st->df2_stage_lo) st->df2_stage_lo = pos0;
     if (end > st->df2_stage_hi) st->df2_stage_hi = end;
+    if (pos0 == 0) {
+        st->df2_ring_seq0_valid_hi = end;
+    } else if (pos0 <= st->df2_ring_seq0_valid_hi && end > st->df2_ring_seq0_valid_hi) {
+        st->df2_ring_seq0_valid_hi = end;
+    }
 }
 
 // Copy the rows of `landing` into the host ring. When `skip_g0` is non-null, its
@@ -14261,6 +14334,10 @@ static bool musa_df2_stage_landing_to_ring(Qwen4* self, int64_t pos0, int n,
                 return false;
             }
         }
+    }
+    if (st && cudaStreamSynchronize(st) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
     }
     return true;
 }
@@ -14341,6 +14418,7 @@ static bool musa_df2_replay_ring_range(Qwen4* self, gm::MusaFastDflash2* route,
 }
 
 std::atomic<int> g_df2_crosstap_count{0};
+std::atomic<int> g_df2_attn_tap_count{0};
 
 std::mutex& musa_dflash2_split_mu() {
     static std::mutex mu;
@@ -14350,6 +14428,117 @@ std::mutex& musa_dflash2_split_mu() {
 std::unordered_map<const Engine*, std::unique_ptr<MusaDflash2SplitState>>& musa_dflash2_split_map() {
     static std::unordered_map<const Engine*, std::unique_ptr<MusaDflash2SplitState>> m;
     return m;
+}
+
+std::unordered_map<const Engine*, MusaDf2AttnTapTable>& musa_df2_attn_tap_map() {
+    static std::unordered_map<const Engine*, MusaDf2AttnTapTable> m;
+    return m;
+}
+
+void musa_df2_attn_tap_register(const Engine* key, const MusaDf2AttnTapTable& tab) noexcept {
+    if (!key || tab.count <= 0) return;
+    std::lock_guard<std::mutex> lk(musa_dflash2_split_mu());
+    auto& m = musa_df2_attn_tap_map();
+    const bool inserted = (m.find(key) == m.end());
+    m[key] = tab;
+    if (inserted) {
+        g_df2_attn_tap_count.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void musa_df2_attn_tap_unregister(const Engine* key) noexcept {
+    if (!key) return;
+    std::lock_guard<std::mutex> lk(musa_dflash2_split_mu());
+    auto& m = musa_df2_attn_tap_map();
+    auto it = m.find(key);
+    if (it != m.end()) {
+        m.erase(it);
+        g_df2_attn_tap_count.fetch_sub(1, std::memory_order_acq_rel);
+    }
+}
+
+void musa_df2_maybe_capture_attn_tap(Qwen4* e, const Qwen4::GrWeights& w, const float* out_mixed, int n) noexcept {
+    if (g_df2_attn_tap_count.load(std::memory_order_relaxed) == 0 || !e || !out_mixed || n <= 0) return;
+    if (e->rows_of_ || e->in_step_ || out_mixed != e->xn_) return;
+    MusaDf2AttnTapTable tab{};
+    {
+        std::lock_guard<std::mutex> lk(musa_dflash2_split_mu());
+        auto& m = musa_df2_attn_tap_map();
+        auto it = m.find(e);
+        if (it == m.end()) return;
+        tab = it->second;
+    }
+    int global_slot = -1;
+    int local_k = -1;
+    for (int i = 0; i < tab.count; ++i) {
+        if (tab.entries[i].hc_attn == &w) {
+            global_slot = tab.entries[i].global_slot;
+            local_k = tab.entries[i].local_k;
+            break;
+        }
+    }
+    if (global_slot < 0) return;
+
+    const int N = e->n_embd_;
+    const int nt = tab.n_taps;
+    if (!tab.is_gpu0) {
+        if (!e->df2_) return;
+        if (!e->in_read_ && e->df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
+            float* dst = e->df2_->landing() +
+                         (size_t(e->df2_row_off_) * size_t(nt) + size_t(global_slot)) * size_t(N);
+            DFlash2Drafter::tap_copy_rows(out_mixed, int64_t(N), dst, int64_t(nt) * int64_t(N), N, n, e->st_);
+        } else if (!e->recording_ && e->h_df2_ring_) {
+            const size_t dpitch = size_t(nt) * size_t(N) * sizeof(float);
+            const size_t spitch = size_t(N) * sizeof(float);
+            const int64_t p0 = e->pos_;
+            int off = 0;
+            while (off < n) {
+                const int rslot = int((p0 + off) % Qwen4::kDf2Ring);
+                const int m = std::min(n - off, Qwen4::kDf2Ring - rslot);
+                float* dst = e->h_df2_ring_ +
+                             (size_t(rslot) * size_t(nt) + size_t(global_slot)) * size_t(N);
+                const float* src = out_mixed + size_t(off) * size_t(N);
+                if (cudaMemcpy2DAsync(dst, dpitch, src, spitch, spitch, size_t(m),
+                                      cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(e->st_)) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr, "[herd-df2] FATAL: MusaDflash2 GPU1 attn_mix tap d2h failed\n");
+                    std::abort();
+                }
+                off += m;
+            }
+            e->df2_ring_dirty_ = true;
+        }
+    } else {
+        MusaDflash2SplitState* st = tab.split_st;
+        if (!st || !st->active || st->g0_n_taps <= 0 || !st->e1 || !st->e1->df2_ || local_k < 0) return;
+        if (!e->in_read_ && e->df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
+            if (!st->d_g0_tap_cur) return;
+            float* dst = st->d_g0_tap_cur +
+                         (size_t(e->df2_row_off_) * size_t(tab.g0_n_taps) + size_t(local_k)) * size_t(N);
+            DFlash2Drafter::tap_copy_rows(out_mixed, int64_t(N), dst,
+                                          int64_t(tab.g0_n_taps) * int64_t(N), N, n, e->st_);
+        } else if (!e->recording_ && st->e1->h_df2_ring_) {
+            const size_t dpitch = size_t(nt) * size_t(N) * sizeof(float);
+            const size_t spitch = size_t(N) * sizeof(float);
+            const int64_t p0 = e->pos_;
+            int off = 0;
+            while (off < n) {
+                const int rslot = int((p0 + off) % Qwen4::kDf2Ring);
+                const int m = std::min(n - off, Qwen4::kDf2Ring - rslot);
+                float* dst = st->e1->h_df2_ring_ +
+                             (size_t(rslot) * size_t(nt) + size_t(global_slot)) * size_t(N);
+                const float* src = out_mixed + size_t(off) * size_t(N);
+                if (cudaMemcpy2DAsync(dst, dpitch, src, spitch, spitch, size_t(m),
+                                      cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(e->st_)) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr, "[herd-df2] FATAL: MusaDflash2 GPU0 attn_mix tap d2h failed\n");
+                    std::abort();
+                }
+                off += m;
+            }
+            st->g0_ring_dirty = true;
+        }
+    }
 }
 
 MusaDflash2SplitState* musa_dflash2_split_lookup(const Engine* e0) noexcept {
@@ -14386,6 +14575,64 @@ bool musa_df2_g0_tap_desc(const Engine* e0, MusaDf2G0TapDesc& out) noexcept {
     return true;
 }
 
+void musa_df2_note_g1_scattered(const Engine* e1) noexcept {
+    if (g_df2_crosstap_count.load(std::memory_order_relaxed) == 0 || !e1) return;
+    const auto* q1 = dynamic_cast<const Qwen4*>(e1);
+    MusaDflash2SplitState* st = musa_dflash2_split_lookup_by_e1(q1);
+    if (st && st->active) st->g0_eval_scattered = true;
+}
+
+static bool musa_df2_scatter_fallback_g0_eval_to_landing(Qwen4* self, MusaDflash2SplitState* st, int n) noexcept {
+    if (!self || !self->df2_ || !st || !st->e0 || st->g0_n_taps <= 0 || !st->d_g0_tap_cur || n <= 0) return true;
+    const int nt = self->df2_->n_taps();
+    const int g0 = st->g0_n_taps;
+    const int row_base = st->e0->df2_row_off_;
+    if (nt <= 0 || g0 > int(st->g0_slot_ids.size()) || row_base < 0 || row_base + n > DFlash2Drafter::kMaxRows) {
+        return false;
+}
+    float* landing = self->df2_->landing();
+    if (!landing) return false;
+    const size_t n_embd = size_t(self->n_embd_);
+    std::vector<float> h_tmp(size_t(n) * size_t(g0) * n_embd);
+    int prev_dev = 0;
+    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (cudaSetDevice(0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+}
+    cudaStream_t st0 = static_cast<cudaStream_t>(st->e0->st_);
+    bool ok = (cudaMemcpyAsync(h_tmp.data(),
+                               st->d_g0_tap_cur + size_t(row_base) * size_t(g0) * n_embd,
+                               h_tmp.size() * sizeof(float),
+                               cudaMemcpyDeviceToHost, st0) == cudaSuccess) &&
+              (cudaStreamSynchronize(st0) == cudaSuccess);
+    if (!ok) (void)cudaGetLastError();
+    if (ok) {
+        if (cudaSetDevice(1) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ok = false;
+        } else {
+            cudaStream_t st1 = static_cast<cudaStream_t>(self->st_);
+            for (int r = 0; ok && r < n; ++r) {
+                for (int lk = 0; lk < g0; ++lk) {
+                    const int gslot = st->g0_slot_ids[size_t(lk)];
+                    if (gslot < 0 || gslot >= nt) { ok = false; break; }
+                    const float* src = h_tmp.data() + (size_t(r) * size_t(g0) + size_t(lk)) * n_embd;
+                    float* dst = landing + (size_t(r) * size_t(nt) + size_t(gslot)) * n_embd;
+                    if (cudaMemcpyAsync(dst, src, n_embd * sizeof(float),
+                                        cudaMemcpyHostToDevice, st1) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        ok = false;
+                        break;
+}
+}
+}
+}
+}
+    if (have_prev) (void)cudaSetDevice(prev_dev);
+    return ok;
+}
+
 bool musa_df2_g1_tap_desc(const Engine* e1, MusaDf2G0TapDesc& out) noexcept {
     if (g_df2_crosstap_count.load(std::memory_order_relaxed) == 0 || !e1) return false;
     const auto* q1 = dynamic_cast<const Qwen4*>(e1);
@@ -14399,6 +14646,7 @@ bool musa_df2_g1_tap_desc(const Engine* e1, MusaDf2G0TapDesc& out) noexcept {
 
 void musa_dflash2_split_destroy(const Engine* e0) noexcept {
     if (!e0) return;
+    musa_df2_attn_tap_unregister(e0);
     std::unique_ptr<MusaDflash2SplitState> st;
     {
         std::lock_guard<std::mutex> lk(musa_dflash2_split_mu());
@@ -14409,6 +14657,8 @@ void musa_dflash2_split_destroy(const Engine* e0) noexcept {
         m.erase(it);
     }
     if (!st) return;
+    if (st->e1) musa_df2_attn_tap_unregister(st->e1);
+    if (st->e0) musa_df2_attn_tap_unregister(st->e0);
     if (st->g0_n_taps > 0) {
         g_df2_crosstap_count.fetch_sub(1, std::memory_order_acq_rel);
     }
@@ -14545,6 +14795,8 @@ bool musa_dflash2_split_init(Engine* eng, const Options& o) noexcept {
     st->owner = eng;
     st->e0 = q4_0;
     st->e1 = q4_1;
+    const bool tap_attn_mix = musa_df2_tap_attn_mix_enabled();
+    st->tap_attn_mix = tap_attn_mix;
     st->df2_head_bytes = head_bytes;
 
     const void* bind_head_ptr = nullptr;
@@ -14620,13 +14872,16 @@ bool musa_dflash2_split_init(Engine* eng, const Options& o) noexcept {
             return false;
         }
         for (int il : taps) {
-            const bool on_g0 = (il >= q4_0->lo_ && il < q4_0->hi_);
-            const bool on_g1 = (il >= q4_1->lo_ && il < q4_1->hi_);
+            const int tap_il = tap_attn_mix ? (il + 1) : il;
+            const bool in_model = (tap_il >= 0 && tap_il < q4_0->n_layer_ && tap_il < q4_1->n_layer_);
+            const bool on_g0 = in_model && (tap_il >= q4_0->lo_ && tap_il < q4_0->hi_);
+            const bool on_g1 = in_model && (tap_il >= q4_1->lo_ && tap_il < q4_1->hi_);
             if (!on_g0 && !on_g1) {
                 std::fprintf(stderr,
-                             "[herd-df2] FATAL: tap layer %d is outside dual-card ranges "
+                             "[herd-df2] FATAL: tap layer %d (tap_il=%d, mode=%s) is outside dual-card ranges "
                              "GPU0 [%d..%d) / GPU1 [%d..%d)\n",
-                             il, q4_0->lo_, q4_0->hi_ - 1, q4_1->lo_, q4_1->hi_ - 1);
+                             il, tap_il, tap_attn_mix ? "attn_mix" : "hc_mean",
+                             q4_0->lo_, q4_0->hi_ - 1, q4_1->lo_, q4_1->hi_ - 1);
                 if (st->df2_head_dev) (void)cudaFree(st->df2_head_dev);
                 st->df2_head_dev = nullptr;
                 return false;
@@ -14674,18 +14929,48 @@ bool musa_dflash2_split_init(Engine* eng, const Options& o) noexcept {
     st->g0_tap_local.assign(size_t(q4_0->n_layer_), -1);
     st->g0_slot_ids.clear();
     const auto& taps = q4_1->df2_->tap_layers();
+    MusaDf2AttnTapTable g0_attn_tab{};
+    MusaDf2AttnTapTable g1_attn_tab{};
+    if (tap_attn_mix) {
+        if (int(taps.size()) > 8) {
+            std::fprintf(stderr, "[herd-df2] FATAL: attn_mix supports at most 8 tap layers, got %zu\n",
+                         taps.size());
+            q4_1->df2_.reset();
+            if (st->df2_head_dev) (void)cudaFree(st->df2_head_dev);
+            st->df2_head_dev = nullptr;
+            return false;
+        }
+        g0_attn_tab.owner_e1 = q4_1;
+        g0_attn_tab.split_st = st.get();
+        g0_attn_tab.is_gpu0 = true;
+        g0_attn_tab.n_taps = int(taps.size());
+        g1_attn_tab.owner_e1 = q4_1;
+        g1_attn_tab.split_st = st.get();
+        g1_attn_tab.is_gpu0 = false;
+        g1_attn_tab.n_taps = int(taps.size());
+    }
     for (int s = 0; s < int(taps.size()); ++s) {
         const int il = taps[size_t(s)];
-        if (il >= q4_1->lo_ && il < q4_1->hi_ && il >= 0 && il < q4_1->n_layer_) {
-            q4_1->df2_tap_slot_[size_t(il)] = s;
-        } else if (il >= q4_0->lo_ && il < q4_0->hi_ && il >= 0 && il < q4_0->n_layer_) {
+        const int tap_il = tap_attn_mix ? (il + 1) : il;
+        if (tap_il >= q4_1->lo_ && tap_il < q4_1->hi_ && tap_il >= 0 && tap_il < q4_1->n_layer_) {
+            if (tap_attn_mix) {
+                // Leave q4_1->df2_tap_slot_ all -1 so upstream Qwen4::layer_tail never overwrites with hc_mean.
+                g1_attn_tab.entries[g1_attn_tab.count++] = {&q4_1->blocks_[size_t(tap_il)].hc_attn, s, -1};
+            } else {
+                q4_1->df2_tap_slot_[size_t(tap_il)] = s;
+            }
+        } else if (tap_il >= q4_0->lo_ && tap_il < q4_0->hi_ && tap_il >= 0 && tap_il < q4_0->n_layer_) {
             const int lk = int(st->g0_slot_ids.size());
-            st->g0_tap_slot[size_t(il)] = s;
-            st->g0_tap_local[size_t(il)] = lk;
+            st->g0_tap_slot[size_t(tap_il)] = s;
+            st->g0_tap_local[size_t(tap_il)] = lk;
             st->g0_slot_ids.push_back(s);
+            if (tap_attn_mix) {
+                g0_attn_tab.entries[g0_attn_tab.count++] = {&q4_0->blocks_[size_t(tap_il)].hc_attn, s, lk};
+            }
         }
     }
     st->g0_n_taps = int(st->g0_slot_ids.size());
+    g0_attn_tab.g0_n_taps = st->g0_n_taps;
     if (st->g0_n_taps > 0) {
         if (!gm::sym_pp_enabled_by_env() || !gm::sym_pp_init_runtime(/*with_ep2=*/false)) {
             std::fprintf(stderr,
@@ -14827,8 +15112,10 @@ bool musa_dflash2_split_init(Engine* eng, const Options& o) noexcept {
 
     std::fprintf(stderr,
                  "[herd-df2] loaded %d-slot DFlash-2 on GPU1 (dir=%s, layers=%d, block=%d, taps=%d, g0_taps=%d, "
+                 "tap_mode=%s, max_drafts=%d, window=%d, head=%s, head_rows=%lld/%lld, head_bytes=%zu, full_snaps=%d, fast_imma=%d, fast_vram_mb=%.1f)\n",
                  n_slots, dir.c_str(), q4_1->df2_->config().num_layers, q4_1->df2_->block_size(),
-                 q4_1->df2_->n_taps(), st->g0_n_taps, q4_1->df2_->max_drafts(), eng->opt_.window,
+                 q4_1->df2_->n_taps(), st->g0_n_taps, tap_attn_mix ? "attn_mix" : "hc_mean",
+                 q4_1->df2_->max_drafts(), eng->opt_.window,
                  use_u3_head_final ? "U3_g256" : "raw_gguf", (long long)head_rows, (long long)q4_1->n_vocab_, head_bytes, need_snaps,
                  st->fast_df2 ? 1 : 0, st->fast_df2 ? double(st->fast_df2->vram_bytes()) / (1024.0 * 1024.0) : 0.0);
     st->active = true;
@@ -14837,10 +15124,45 @@ bool musa_dflash2_split_init(Engine* eng, const Options& o) noexcept {
         std::lock_guard<std::mutex> lk(musa_dflash2_split_mu());
         musa_dflash2_split_map()[eng] = std::move(st);
     }
+    if (tap_attn_mix) {
+        if (g1_attn_tab.count > 0) musa_df2_attn_tap_register(q4_1, g1_attn_tab);
+        if (g0_attn_tab.count > 0) musa_df2_attn_tap_register(q4_0, g0_attn_tab);
+    }
     if (has_g0_taps) {
         g_df2_crosstap_count.fetch_add(1, std::memory_order_release);
     }
     return true;
+}
+
+void musa_dflash2_single_gpu_setup_attn_tap(Engine* eng) noexcept {
+    if (!eng || eng->next_) return;
+    auto* q4 = dynamic_cast<Qwen4*>(eng);
+    if (!q4 || !q4->df2_) return;
+    if (!musa_df2_tap_attn_mix_enabled()) return;
+    const auto& taps = q4->df2_->tap_layers();
+    if (taps.empty() || int(taps.size()) > 8) {
+        std::fprintf(stderr, "[herd-df2] FATAL: single-GPU attn_mix unsupported tap count %zu\n", taps.size());
+        std::abort();
+    }
+    MusaDf2AttnTapTable tab{};
+    tab.owner_e1 = q4;
+    tab.split_st = nullptr;
+    tab.is_gpu0 = false;
+    tab.n_taps = int(taps.size());
+    for (int s = 0; s < int(taps.size()); ++s) {
+        const int tap_il = taps[size_t(s)] + 1;
+        if (tap_il < 0 || tap_il >= q4->n_layer_ || tap_il >= int(q4->blocks_.size())) {
+            std::fprintf(stderr,
+                         "[herd-df2] FATAL: single-GPU attn_mix tap_il=%d (from il=%d) out of range [0, %d)\n",
+                         tap_il, taps[size_t(s)], q4->n_layer_);
+            std::abort();
+        }
+        tab.entries[tab.count++] = {&q4->blocks_[size_t(tap_il)].hc_attn, s, -1};
+    }
+    // Clear upstream df2_tap_slot_ so Qwen4::layer_tail never overwrites with hc_mean.
+    q4->df2_tap_slot_.assign(size_t(q4->n_layer_), -1);
+    musa_df2_attn_tap_register(q4, tab);
+    std::fprintf(stderr, "[herd-df2] single-GPU tap_mode=attn_mix (%d taps shifted +1)\n", tab.count);
 }
 
 void musa_q4_layer_tail(Qwen4* self, Layer& L, int il, int n) {
@@ -14849,6 +15171,7 @@ void musa_q4_layer_tail(Qwen4* self, Layer& L, int il, int n) {
     if (self->rows_of_ || self->in_step_ || n <= 0) return;
     MusaDflash2SplitState* st = musa_dflash2_split_lookup(self);
     if (!st || st->g0_n_taps <= 0 || !st->e1 || !st->e1->df2_) return;
+    if (st->tap_attn_mix) return;
     if (il < 0 || il >= int(st->g0_tap_local.size())) return;
     const int local_k = st->g0_tap_local[size_t(il)];
     if (local_k < 0) return;
@@ -14892,6 +15215,8 @@ static gm::MusaFastDflash2* musa_df2_route_for(Qwen4* self, MusaDflash2SplitStat
     const char* dual = std::getenv("HERD_MUSA_DF2_DUAL");
     const bool dual_on = dual && dual[0] == '1' && dual[1] == '\0';
     if (dual_on && st->fast_df2_1) {
+        // Never register staging seq 0 in df2_seq_owner[0..1], or a subsequent BGEN(seq1, seq2) loses a slot.
+        if (self->bound_ == 0) return st->seq0_solo_active ? st->fast_df2.get() : nullptr;
         const int df2_slot = musa_df2_slot_for_seq(st, self->bound_, true);
         if (df2_slot < 0) return nullptr;
         if (st->df2_owner_poison[df2_slot]) return nullptr;
@@ -14971,6 +15296,10 @@ void musa_q4_on_read_done(Qwen4* self, int64_t pos0, int n) {
         return;
     }
     if (musa_df2_dual_stage_active(self, st)) {
+        if (self->df2_ring_dirty_) {
+            (void)cudaStreamSynchronize(static_cast<cudaStream_t>(self->st_));
+            self->df2_ring_dirty_ = false;
+        }
         if (self->df2_pending_n_ > 0) self->df2_pending_n_ = 0;
         musa_df2_record_stage_range(st, pos0, int64_t(n));
         return;
@@ -15050,6 +15379,7 @@ void musa_q4_on_read_done(Qwen4* self, int64_t pos0, int n) {
 
 void musa_q4_on_eval_done(Qwen4* self, int64_t pos0, int n) {
     MusaDflash2SplitState* st = musa_dflash2_split_lookup_by_e1(self);
+    const bool was_g0_scattered = (st != nullptr) ? std::exchange(st->g0_eval_scattered, false) : false;
     // Capture before adopt clears st->g0_ring_dirty: true means this eval's
     // GPU0 taps (read path, n <= kMaxRows) were already D2H'd into
     // h_df2_ring_ by musa_q4_layer_tail, so landing's GPU0 columns and
@@ -15073,11 +15403,24 @@ void musa_q4_on_eval_done(Qwen4* self, int64_t pos0, int n) {
                     if (!musa_df2_stage_landing_to_ring(self, pos0, n)) st->df2_stage_error = true;
                     if (!musa_df2_stage_gpu0_eval_taps(st, pos0, n)) st->df2_stage_error = true;
                 }
+                musa_df2_record_stage_range(st, pos0, int64_t(n));
+            } else {
+                // n > kMaxRows bypassed landing ring write: do not advance valid_hi!
+                st->df2_stage_error = true;
             }
+        } else {
+            musa_df2_record_stage_range(st, pos0, int64_t(n));
         }
         self->df2_pending_n_ = 0;
         (void)cudaSetDevice(stage_dev);
         return;
+    }
+    if (!was_g0_scattered && !g0_ring_before && !self->in_read_ &&
+        n <= DFlash2Drafter::kMaxRows && st->g0_n_taps > 0 && st->d_g0_tap_cur) {
+        if (!musa_df2_scatter_fallback_g0_eval_to_landing(self, st, n)) {
+            std::fprintf(stderr, "[herd-df2] FATAL: fallback eval GPU0 tap scatter to landing failed\n");
+            std::abort();
+        }
     }
     int prev_dev = 0;
     (void)cudaGetDevice(&prev_dev);
@@ -15130,9 +15473,52 @@ void musa_q4_guess_block(Qwen4* self, int32_t token) {
         return;
     }
     if (musa_df2_dual_stage_active(self, st)) {
+        // main.cpp rewrites BGEN as GEN 1 (never calls guess_block), so reaching
+        // guess_block with bound_==0 proves we are in solo GEN (max_new >= 2).
+        if (self->pos_ <= 0 || st->df2_stage_error) {
+            self->block_n_ = 0;
+            return;
+        }
+        int sdev = 0;
+        (void)cudaGetDevice(&sdev);
+        (void)cudaSetDevice(1);
+        if (!st->seq0_solo_active || self->pos_ < st->seq0_last_pos) {
+            st->fast_df2->reset();
+            st->df2_seq_owner[0] = -1;
+            st->df2_owner_poison[0] = false;
+            const auto& cfg = st->fast_df2->config();
+            const int64_t keep_win = cfg.use_sliding_window ? int64_t(cfg.sliding_window) : int64_t(Qwen4::kDf2Ring);
+            const int64_t end = self->pos_;
+            const int64_t rstart = std::max<int64_t>(0, end - keep_win);
+            if (st->df2_ring_seq0_valid_hi < end || (end - rstart) > Qwen4::kDf2Ring ||
+                !musa_df2_replay_ring_range(self, st->fast_df2.get(), rstart, end)) {
+                (void)cudaSetDevice(sdev);
+                self->block_n_ = 0;
+                return;
+            }
+            st->seq0_solo_active = true;
+            st->seq0_last_pos = end;
+            self->df2_pending_n_ = 0;
+        } else if (self->df2_pending_n_ <= 0 && self->pos_ > st->seq0_last_pos) {
+            const int64_t end = self->pos_;
+            const int64_t rstart = st->seq0_last_pos;
+            if (st->df2_ring_seq0_valid_hi < end || (end - rstart) > Qwen4::kDf2Ring ||
+                !musa_df2_replay_ring_range(self, st->fast_df2.get(), rstart, end)) {
+                (void)cudaSetDevice(sdev);
+                self->block_n_ = 0;
+                return;
+            }
+            st->seq0_last_pos = end;
+            self->df2_pending_n_ = 0;
+        }
+        (void)cudaSetDevice(sdev);
     }
     self->block_n_ = 0;
     const int room = int(std::min<int64_t>(int64_t(self->opt_.window - 1), self->opt_.max_context - self->pos_ - 1));
+    gm::MusaFastDflash2* route =
+        (musa_df2_dual_stage_active(self, st) && st->seq0_solo_active)
+            ? st->fast_df2.get()
+            : musa_df2_route_for(self, st);
     if (!route) {
         self->block_n_ = 0;
         return;
@@ -15181,6 +15567,9 @@ void musa_q4_guess_block(Qwen4* self, int32_t token) {
     if (!route->draft(taps, n_new, pos0, token, nd, toks, probs, route->stream(), err)) {
         throw std::runtime_error("MusaFastDflash2 draft failed: " + err);
     }
+    if (musa_df2_dual_stage_active(self, st) && st->seq0_solo_active) {
+        st->seq0_last_pos = self->pos_;
+    }
     for (int i = 0; i < nd; ++i) {
         self->h_block_[i].token = toks[i];
         self->h_block_[i].prob = probs[i];
@@ -15201,6 +15590,14 @@ void musa_q4_on_reset(Qwen4* self) {
                 const int slot = musa_df2_slot_for_seq(st, self->bound_, false);
                 if (slot == 0 && st->fast_df2) st->fast_df2->reset();
                 else if (slot == 1 && st->fast_df2_1) st->fast_df2_1->reset();
+                if (slot >= 0 && slot < 2) {
+                    st->df2_owner_poison[slot] = false;
+                    st->df2_seq_owner[slot] = -1;
+                }
+            } else {
+                st->seq0_solo_active = false;
+                st->seq0_last_pos = -1;
+                st->df2_ring_seq0_valid_hi = 0;
             }
         } else {
             st->g0_ring_dirty = false;
@@ -15211,6 +15608,9 @@ void musa_q4_on_reset(Qwen4* self) {
             st->df2_stage_hi = -1;
             st->df2_stage_from = -1;
             st->df2_stage_error = false;
+            st->seq0_solo_active = false;
+            st->seq0_last_pos = -1;
+            st->df2_ring_seq0_valid_hi = 0;
             st->df2_owner_poison[0] = false;
             st->df2_owner_poison[1] = false;
             if (st->fast_df2) st->fast_df2->reset();
@@ -15231,6 +15631,10 @@ void musa_q4_on_copy_seq(Qwen4* self, int from, int to) {
                 st->df2_stage_lo = -1;
                 st->df2_stage_hi = -1;
                 st->df2_stage_error = false;
+                st->seq0_solo_active = false;
+                st->seq0_last_pos = -1;
+                // h_df2_ring_ is shared without owner tags: conservative clear on slot->0 resume.
+                st->df2_ring_seq0_valid_hi = 0;
             } else if (from == 0 && to >= 1) {
                 const int target_slot = musa_df2_slot_for_seq(st, to, true);
                 if (target_slot < 0) {
@@ -15250,9 +15654,30 @@ void musa_q4_on_copy_seq(Qwen4* self, int from, int to) {
                     bool ok = !st->df2_stage_error && route != nullptr;
                     if (ok && !same_slot_continue) {
                         route->reset();
+                        if (have_stage && stage_lo > 0) {
+                            const auto& cfg = route->config();
+                            const int64_t keep_win = cfg.use_sliding_window
+                                                         ? int64_t(cfg.sliding_window)
+                                                         : int64_t(Qwen4::kDf2Ring);
+                            const int64_t replay_start = std::max<int64_t>(0, end - keep_win);
+                            if (st->df2_ring_seq0_valid_hi >= end && (end - replay_start) <= Qwen4::kDf2Ring &&
+                                musa_df2_replay_ring_range(self, route, replay_start, end)) {
+                                ok = true;
+                            } else {
+                                ok = false;
+                            }
+                        } else if (have_stage && !musa_df2_replay_ring_range(self, route, stage_lo, end)) {
+                            ok = false;
+                        }
                         if (ok) st->df2_owner_poison[target_slot] = false;
                     } else if (ok && same_slot_continue) {
+                        if (have_stage &&
+                            !musa_df2_replay_ring_range(self, route, stage_lo, end)) {
+                            ok = false;
+                        }
                     }
+                    st->seq0_solo_active = false;
+                    st->seq0_last_pos = -1;
                     if (ok) {
                         self->df2_pending_n_ = 0;
                         self->df2_ring_dirty_ = false;
@@ -15606,7 +16031,9 @@ std::unique_ptr<Engine> musa_engine_open(const Options& o) {
     g_sym_tp2_open_draft_req = o.draft ? 1 : 0;
     auto eng = original_engine_open(o);
     if (eng) {
-        (void)musa_dflash2_split_init(eng.get(), o);
+        if (!musa_dflash2_split_init(eng.get(), o)) {
+            musa_dflash2_single_gpu_setup_attn_tap(eng.get());
+        }
     }
     if (eng && eng->next_ && eng->next_->draft_ &&
         !gm::sym_tp2_enabled_by_env() && gm::sym_pp_gpu0_draft_enabled_by_env()) {
@@ -21470,6 +21897,8 @@ bool musa_sym_pp_bgen_df2_tiktok(strata::poly::Engine& e0, void* session,
                     (void)cudaGetLastError();
                     abort_beat("DF2 landing backup failed");
                 }
+            } else if (cur.pending_n > 0) {
+                abort_beat("DF2 landing backup exceeds tap_slice");
             }
             q4_1->df2_pending_n_ = 0;
             // GPU0: keep0(cur).
@@ -21512,10 +21941,30 @@ bool musa_sym_pp_bgen_df2_tiktok(strata::poly::Engine& e0, void* session,
                 continue;
             }
             if (drain_slot >= 0) {
+                const int drain_rows = std::min(cur.pending_n, kept);
+                if (slots[cur.b].active && drain_rows > 0 && cur.pending_pos0 + kept == e1->pos_) {
+                    cudaSetDevice(1);
+                    if (e1->st_ && cudaStreamSynchronize(static_cast<cudaStream_t>(e1->st_)) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        abort_beat("DF2 drain tap flush sync failed");
+                    }
+                    std::string err;
+                    gm::MusaFastDflash2* slot_df2 =
+                        (cur.df2_slot == 0) ? df2_st->fast_df2.get() : df2_st->fast_df2_1.get();
+                    if (!slot_df2 || !slot_df2->context(backup, drain_rows, cur.pending_pos0,
+                                                        slot_df2->stream(), err)) {
+                        abort_beat("DF2 drain tap context flush failed");
+                    }
+                }
                 stop_pipeline = true;
                 break;
             }
+            const bool more_beats = (beat + 1 < max_beats);
+            const int use_tap_rows = std::min(cur.pending_n, kept);
+            const bool have_cur_taps = (use_tap_rows > 0 && cur.pending_pos0 + kept == e1->pos_);
+            const bool can_next = slots[cur.b].active && more_beats;
             bool launched = false;
+            if (can_next) {
                 int cur_nd = 0;
                 for (int nd = eff_ndraft; nd >= 1; --nd) {
                     if (sl.produced + nd < sl.max_new &&
@@ -21534,7 +21983,9 @@ bool musa_sym_pp_bgen_df2_tiktok(strata::poly::Engine& e0, void* session,
                     const float* taps_ptr = nullptr;
                     int n_new = 0;
                     int64_t pos0 = e1->pos_;
+                    if (have_cur_taps) {
                         taps_ptr = backup;
+                        n_new = use_tap_rows;
                         pos0 = cur.pending_pos0;
                     }
                     cudaSetDevice(1);
@@ -21552,6 +22003,20 @@ bool musa_sym_pp_bgen_df2_tiktok(strata::poly::Engine& e0, void* session,
                     cur.inflight = true;
                     cur.inflight_ndraft = cur_nd;
                     launched = true;
+                }
+            }
+            if (slots[cur.b].active && !launched && have_cur_taps) {
+                    cudaSetDevice(1);
+                if (e1->st_ && cudaStreamSynchronize(static_cast<cudaStream_t>(e1->st_)) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    abort_beat("DF2 boundary tap flush sync failed");
+                }
+                    std::string err;
+                gm::MusaFastDflash2* slot_df2 =
+                    (cur.df2_slot == 0) ? df2_st->fast_df2.get() : df2_st->fast_df2_1.get();
+                if (!slot_df2 || !slot_df2->context(backup, use_tap_rows, cur.pending_pos0,
+                                                    slot_df2->stream(), err)) {
+                    abort_beat("DF2 boundary tap context flush failed");
                 }
             }
             if (slots[nxt.b].active && pending_stage0[turn ^ 1]) {

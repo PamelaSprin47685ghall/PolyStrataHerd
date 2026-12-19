@@ -118,6 +118,7 @@ ENV_CCT_ROWS: Tuple[Tuple[str, Optional[str], Optional[int]], ...] = (
 ISOLATED_DF2_ENV_KEYS: Tuple[str, ...] = (
     "HERD_MUSA_FAST_DF2",
     "HERD_MUSA_FAST_DF2_U4",
+    "HERD_MUSA_FAST_DF2_G32",
     "HERD_MUSA_FAST_DF2_PROF",
     "HERD_MUSA_FAST_DF2_PART256",
     "HERD_MUSA_FAST_DF2_TOPK_B16",
@@ -3029,11 +3030,11 @@ def _ensure_mock_fixture_dirs() -> Tuple[pathlib.Path, pathlib.Path, pathlib.Pat
 
 # Table-driven R4 runtime execution scenarios: (mode, env_overrides)
 R4_SCENARIO_TABLE: Tuple[Tuple[str, Dict[str, str]], ...] = (
-    ("full_suite", {ENV_NAME: "1", "HERD_MUSA_FAST_DF2_U4": "0", "HERD_MUSA_FAST_DF2_PROF": "0"}),
-    ("u4_fused_suite", {ENV_NAME: "1", "HERD_MUSA_FAST_DF2_U4": "1", "HERD_MUSA_FAST_DF2_PROF": "0"}),
-    ("prof_async_suite", {ENV_NAME: "1", "HERD_MUSA_FAST_DF2_U4": "0", "HERD_MUSA_FAST_DF2_PROF": "1"}),
-    ("fuse_off_fallback", {ENV_NAME: "0", "HERD_MUSA_FAST_DF2_U4": "0", "HERD_MUSA_FAST_DF2_PROF": "0"}),
-    ("error_rollback_suite", {ENV_NAME: "1", "HERD_MUSA_FAST_DF2_U4": "0", "HERD_MUSA_FAST_DF2_PROF": "0"}),
+    ("full_suite", {ENV_NAME: "1", "HERD_MUSA_FAST_DF2_U4": "0", "HERD_MUSA_FAST_DF2_G32": "0", "HERD_MUSA_FAST_DF2_PROF": "0"}),
+    ("u4_fused_suite", {ENV_NAME: "1", "HERD_MUSA_FAST_DF2_U4": "1", "HERD_MUSA_FAST_DF2_G32": "0", "HERD_MUSA_FAST_DF2_PROF": "0"}),
+    ("prof_async_suite", {ENV_NAME: "1", "HERD_MUSA_FAST_DF2_U4": "0", "HERD_MUSA_FAST_DF2_G32": "0", "HERD_MUSA_FAST_DF2_PROF": "1"}),
+    ("fuse_off_fallback", {ENV_NAME: "0", "HERD_MUSA_FAST_DF2_U4": "0", "HERD_MUSA_FAST_DF2_G32": "0", "HERD_MUSA_FAST_DF2_PROF": "0"}),
+    ("error_rollback_suite", {ENV_NAME: "1", "HERD_MUSA_FAST_DF2_U4": "0", "HERD_MUSA_FAST_DF2_G32": "0", "HERD_MUSA_FAST_DF2_PROF": "0"}),
 )
 
 
@@ -3052,6 +3053,9 @@ def run_r4_mock_runtime(
     mocked_hip = _preprocess_hip_for_mock_host(hip_src)
     wrapper_cpp = (
         "#define __MUSA_BUILD__ 1\n"
+        "#define __device__\n"
+        "#define __host__\n"
+        "#define __forceinline__ inline\n"
         "#include <cuda_runtime.h>\n"
         "#include <cuda_fp16.h>\n"
         '#include "imma_repack.hpp"\n'
@@ -3269,7 +3273,7 @@ class TestWaveX39FastDf2FuseShared(unittest.TestCase):
         self.assertEqual(base_r1, [], f"R5 requires R1 baseline clean first: {base_r1[:3]}")
         base_r4_full = run_r4_mock_runtime(
             self.hpp, self.hip, tag="x39_r5_base_r4_full",
-            scenarios=(("full_suite", {ENV_NAME: "1", "HERD_MUSA_FAST_DF2_U4": "0", "HERD_MUSA_FAST_DF2_PROF": "0"}),),
+            scenarios=(("full_suite", {ENV_NAME: "1", "HERD_MUSA_FAST_DF2_U4": "0", "HERD_MUSA_FAST_DF2_G32": "0", "HERD_MUSA_FAST_DF2_PROF": "0"}),),
         )
         self.assertEqual(base_r4_full, [], f"R5 requires R4 full_suite baseline clean before mutant audit: {base_r4_full}")
 

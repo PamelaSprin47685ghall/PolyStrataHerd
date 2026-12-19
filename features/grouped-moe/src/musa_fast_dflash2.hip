@@ -836,6 +836,595 @@ fast_df2_swiglu_quant_u8_kernel(const float* __restrict__ gu, uint32_t* __restri
     }
 }
 
+// Wave X50 (Bug #3 fix): Per-32-element blockwise U8_G32 IMMA quantization + 4-Cluster 0-shfl GEMM.
+// Compressed lossless 4 B metadata (IEEE-754 fp16 scale + uint16_t raw u8 sum in [32, 8160]):
+// halves metadata DRAM traffic (+25% -> +12.5%), cuts SMEM from 1,824 B -> 1,408 B (4-Cluster),
+// and keeps 16-row meta loads aligned to a single 64 B coalesced cache line.
+struct FastDf2G32Meta {
+    uint16_t scale_f16;
+    uint16_t sum_u16;
+};
+static_assert(sizeof(FastDf2G32Meta) == 4u, "FastDf2G32Meta must stay 4 B");
+
+__device__ __host__ __forceinline__ uint16_t fast_df2_f32_to_f16_bits(float v) noexcept {
+    if (!(v > 0.0f)) return 0u;
+#if defined(__MUSA_ARCH__)
+    _Float16 h = static_cast<_Float16>(v);
+    uint16_t bits = 0u;
+    __builtin_memcpy(&bits, &h, 2);
+    if (bits == 0u) return 0x0001u;
+    if (bits >= 0x7c00u) return 0x7bffu;
+    return bits;
+#else
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, 4);
+    const uint32_t exp = (u >> 23) & 0xffu;
+    const uint32_t mant = u & 0x007fffffu;
+    if (exp >= 143u) return 0x7bffu;
+    if (exp <= 112u) {
+        // fp16 min non-zero subnormal is 2^-24 (exp=103); below 2^-25 (exp<=101) clamp safely without UB shift.
+        if (exp <= 101u) return 0x0001u;
+        const uint32_t shift = 113u - exp; // guaranteed in [1..11], so shift+13 in [14..24]
+        const uint32_t sig = mant | 0x00800000u;
+        const uint32_t rem_mask = (1u << (shift + 13u)) - 1u;
+        const uint32_t half = 1u << (shift + 12u);
+        uint32_t out = sig >> (shift + 13u);
+        const uint32_t rem = sig & rem_mask;
+        if (rem > half || (rem == half && (out & 1u))) ++out;
+        if (out == 0u) return 0x0001u;
+        return static_cast<uint16_t>(out);
+    }
+    uint32_t hexp = exp - 112u;
+    uint32_t hmant = mant >> 13;
+    const uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hmant & 1u))) {
+        ++hmant;
+        if (hmant == 0x400u) {
+            hmant = 0u;
+            ++hexp;
+            if (hexp >= 31u) return 0x7bffu;
+        }
+    }
+    return static_cast<uint16_t>((hexp << 10) | hmant);
+#endif
+}
+
+__device__ __host__ __forceinline__ float fast_df2_f16_bits_to_f32(uint16_t h) noexcept {
+#if defined(__MUSA_ARCH__)
+    _Float16 f16;
+    __builtin_memcpy(&f16, &h, 2);
+    return static_cast<float>(f16);
+#else
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x03ffu;
+    uint32_t u = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) return 0.0f;
+        uint32_t m = mant;
+        uint32_t e = 113u;
+        while ((m & 0x0400u) == 0u) {
+            m <<= 1;
+            --e;
+        }
+        u = (e << 23) | ((m & 0x03ffu) << 13);
+    } else if (exp == 31u) {
+        u = 0x7f800000u | (mant << 13);
+    } else {
+        u = ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &u, 4);
+    return out;
+#endif
+}
+
+__device__ __host__ __forceinline__ uint32_t fast_df2_pack_g32_meta_u32(float scale, uint32_t sum32) noexcept {
+    const uint32_t sf = static_cast<uint32_t>(fast_df2_f32_to_f16_bits(scale));
+    const uint32_t su = sum32 & 0xffffu;
+    return sf | (su << 16);
+}
+
+static constexpr uint32_t kFastDf2U8G32Tag = 0x473332u;
+
+static inline size_t fast_df2_u8g32_meta_off(int n_in, int n_out) noexcept {
+    if (!imma_u8_eligible_shape_pad(n_in, n_out)) return 0;
+    const int n_out_pad = imma_pad64(n_out);
+    return imma_align16(static_cast<size_t>(n_out_pad) * static_cast<size_t>(n_in));
+}
+
+static inline size_t fast_df2_u8g32_bytes(int n_in, int n_out) noexcept {
+    const size_t moff = fast_df2_u8g32_meta_off(n_in, n_out);
+    if (moff == 0) return 0;
+    const int n_out_pad = imma_pad64(n_out);
+    const size_t n_groups = static_cast<size_t>(n_in >> 5);
+    return moff + imma_align16(static_cast<size_t>(n_out_pad) * n_groups * sizeof(FastDf2G32Meta));
+}
+
+static inline size_t fast_df2_u8g32_x_bytes(int n_in, int rows) noexcept {
+    if (n_in <= 0 || (n_in & 31) != 0 || rows <= 0) return 0;
+    const size_t codes_b = imma_align16(static_cast<size_t>(rows) * static_cast<size_t>(n_in));
+    const size_t meta_b =
+        imma_align16(static_cast<size_t>(rows) * static_cast<size_t>(n_in >> 5) * sizeof(FastDf2G32Meta));
+    return codes_b + meta_b;
+}
+
+static void fast_df2_pack_u8g32_rows(const float* src_f32, uint8_t* dst_buf, int n_in, int n_out) {
+    const size_t moff = fast_df2_u8g32_meta_off(n_in, n_out);
+    if (moff == 0) return;
+    const int n_out_pad = imma_pad64(n_out);
+    const int k64 = n_in >> 6;
+    std::memset(dst_buf, 0x80, moff);
+    auto* codes_u32 = reinterpret_cast<uint32_t*>(dst_buf);
+    auto* w_meta = reinterpret_cast<FastDf2G32Meta*>(dst_buf + moff);
+    const size_t meta_cnt = static_cast<size_t>(n_out_pad) * static_cast<size_t>(k64 * 2);
+    for (size_t i = 0; i < meta_cnt; ++i) {
+        w_meta[i] = FastDf2G32Meta{0u, 4096u};
+    }
+    for (int r = 0; r < n_out; ++r) {
+        const float* row_f = src_f32 + static_cast<size_t>(r) * static_cast<size_t>(n_in);
+        const int b64 = r >> 6;
+        const int sub = (r >> 4) & 3;
+        const int r16 = r & 15;
+        const int sub_base = r >> 4;
+        for (int kt = 0; kt < k64; ++kt) {
+            const float* src64 = row_f + static_cast<size_t>(kt) * 64u;
+            float amax0 = 0.0f;
+            float amax1 = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                const float a0 = std::fabs(src64[j]);
+                const float a1 = std::fabs(src64[j + 32]);
+                if (a0 > amax0) amax0 = a0;
+                if (a1 > amax1) amax1 = a1;
+            }
+            const float scale0 = (amax0 > 0.0f) ? (amax0 / 127.0f) : 0.0f;
+            const float inv0 = (amax0 > 0.0f) ? (127.0f / amax0) : 0.0f;
+            const float scale1 = (amax1 > 0.0f) ? (amax1 / 127.0f) : 0.0f;
+            const float inv1 = (amax1 > 0.0f) ? (127.0f / amax1) : 0.0f;
+            uint32_t wsum0 = 0u;
+            uint32_t wsum1 = 0u;
+            const size_t tile_u4_base =
+                ((static_cast<size_t>(b64) * static_cast<size_t>(k64) + static_cast<size_t>(kt)) * 4u +
+                 static_cast<size_t>(sub)) *
+                64u;
+            for (int k4 = 0; k4 < 4; ++k4) {
+                const int lane = (r16 << 2) | k4;
+                const size_t u32_base = (tile_u4_base + static_cast<size_t>(lane)) * 4u;
+                for (int ks = 0; ks < 4; ++ks) {
+                    const bool second = (ks >= 2);
+                    const float inv = second ? inv1 : inv0;
+                    uint32_t word = 0u;
+                    for (int b = 0; b < 4; ++b) {
+                        const float v = src64[ks * 16 + k4 * 4 + b];
+                        int qi = (inv > 0.0f) ? static_cast<int>(std::lrintf(v * inv)) : 0;
+                        qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
+                        const uint32_t u = static_cast<uint32_t>(qi + 128);
+                        if (second) {
+                            wsum1 += u;
+                        } else {
+                            wsum0 += u;
+                        }
+                        word |= (u << (b * 8));
+                    }
+                    codes_u32[u32_base + static_cast<size_t>(ks)] = word;
+                }
+            }
+            const size_t mbase =
+                ((static_cast<size_t>(sub_base) * static_cast<size_t>(k64) + static_cast<size_t>(kt)) * 2u) * 16u +
+                static_cast<size_t>(r16);
+            w_meta[mbase + 0u] = FastDf2G32Meta{fast_df2_f32_to_f16_bits(scale0), static_cast<uint16_t>(wsum0)};
+            w_meta[mbase + 16u] = FastDf2G32Meta{fast_df2_f32_to_f16_bits(scale1), static_cast<uint16_t>(wsum1)};
+        }
+    }
+}
+
+__device__ __forceinline__ void fast_df2_quant_chunk2048_g32(float4 y0, float4 y1, bool valid0, bool valid1,
+                                                             uint32_t* __restrict__ dst_u32_chunk,
+                                                             uint32_t* __restrict__ dst_meta_u32_chunk,
+                                                             int n_groups_valid, float* __restrict__ s_f,
+                                                             uint32_t* __restrict__ s_u, int tid) {
+    auto f4_amax = [](float4 v) -> float {
+        return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    };
+    float amax = valid0 ? f4_amax(y0) : 0.0f;
+    if (valid1) amax = fmaxf(amax, f4_amax(y1));
+    s_f[tid] = amax;
+    __syncthreads();
+    const int b4 = tid & ~3;
+    const float g_amax = fmaxf(fmaxf(s_f[b4 + 0], s_f[b4 + 1]), fmaxf(s_f[b4 + 2], s_f[b4 + 3]));
+    const bool nz = (g_amax > 0.0f);
+    const float qscale = nz ? (g_amax * (1.0f / 127.0f)) : 0.0f;
+#if defined(__MUSA_ARCH__)
+    const float qinv = nz ? (127.0f * herd::musa_math::rcpf_fast(g_amax)) : 0.0f;
+#else
+    const float qinv = nz ? (127.0f / g_amax) : 0.0f;
+#endif
+    uint32_t lsum = 0u;
+    const uint32_t p0 = valid0 ? fast_df2_pack4_u8(y0, qinv, nz, lsum) : (lsum += 512u, 0x80808080u);
+    const uint32_t p1 = valid1 ? fast_df2_pack4_u8(y1, qinv, nz, lsum) : (lsum += 512u, 0x80808080u);
+    if (valid0) dst_u32_chunk[2 * tid + 0] = p0;
+    if (valid1) dst_u32_chunk[2 * tid + 1] = p1;
+    s_u[tid] = lsum;
+    __syncthreads();
+    const int g32 = tid >> 2;
+    if ((tid & 3) == 0 && g32 < n_groups_valid) {
+        const uint32_t g_sum = s_u[tid + 0] + s_u[tid + 1] + s_u[tid + 2] + s_u[tid + 3];
+        dst_meta_u32_chunk[g32] = fast_df2_pack_g32_meta_u32(qscale, g_sum);
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+fast_df2_quant_rows_u8g32_kernel(const float* __restrict__ x, uint32_t* __restrict__ x_u32,
+                                 FastDf2G32Meta* __restrict__ x_meta, int n_in, int rows) {
+    const int chunk = int(blockIdx.x);
+    const int r = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    if (r >= rows) return;
+    __shared__ float s_f[256];
+    __shared__ uint32_t s_u[256];
+    const int n_f4 = n_in >> 2;
+    const int base_f4 = chunk * 512;
+    const int idx0 = base_f4 + 2 * tid;
+    const int idx1 = idx0 + 1;
+    const bool v0_ok = (idx0 < n_f4);
+    const bool v1_ok = (idx1 < n_f4);
+    const float4* xr4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * static_cast<size_t>(n_in));
+    const float4 y0 = v0_ok ? xr4[idx0] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 y1 = v1_ok ? xr4[idx1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int k32 = n_in >> 5;
+    const int g_base = chunk * 64;
+    const int g_valid = (k32 - g_base > 64) ? 64 : ((k32 > g_base) ? (k32 - g_base) : 0);
+    FastDf2G32Meta* mc = x_meta + static_cast<size_t>(r) * static_cast<size_t>(k32) + static_cast<size_t>(g_base);
+    fast_df2_quant_chunk2048_g32(
+        y0, y1, v0_ok, v1_ok,
+        x_u32 + static_cast<size_t>(r) * static_cast<size_t>(n_f4) + static_cast<size_t>(base_f4),
+        reinterpret_cast<uint32_t*>(mc),
+        g_valid, s_f, s_u, tid);
+}
+
+__global__ void __launch_bounds__(256, 4)
+fast_df2_rms_norm_quant_u8g32_kernel(const float* __restrict__ h, const float* __restrict__ gamma,
+                                     float* __restrict__ xn, uint32_t* __restrict__ x_u32,
+                                     FastDf2G32Meta* __restrict__ x_meta, int n, float eps) {
+    if (n != 2048) return;
+    const int r = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    __shared__ float s_f[256];
+    __shared__ uint32_t s_u[256];
+    __shared__ float s_w[8];
+    const int idx0 = 2 * tid;
+    const int idx1 = idx0 + 1;
+    const float4* h4 = reinterpret_cast<const float4*>(h + static_cast<size_t>(r) * 2048u);
+    const float4* g4 = reinterpret_cast<const float4*>(gamma);
+    float4* xn4 = reinterpret_cast<float4*>(xn + static_cast<size_t>(r) * 2048u);
+    const float4 x0 = h4[idx0];
+    const float4 x1 = h4[idx1];
+    float ss = fmaf(x0.x, x0.x, fmaf(x0.y, x0.y, fmaf(x0.z, x0.z, x0.w * x0.w)));
+    ss = fmaf(x1.x, x1.x, fmaf(x1.y, x1.y, fmaf(x1.z, x1.z, fmaf(x1.w, x1.w, ss))));
+    const float tot_ss = fast_df2_block_sum_f_256(ss, s_f, s_w, tid);
+    const float rms_scale = fast_df2_rsqrtf(tot_ss * (1.0f / 2048.0f) + eps);
+    const float4 gm0 = g4[idx0];
+    const float4 gm1 = g4[idx1];
+    const float4 y0 = make_float4(x0.x * rms_scale * gm0.x, x0.y * rms_scale * gm0.y,
+                                  x0.z * rms_scale * gm0.z, x0.w * rms_scale * gm0.w);
+    const float4 y1 = make_float4(x1.x * rms_scale * gm1.x, x1.y * rms_scale * gm1.y,
+                                  x1.z * rms_scale * gm1.z, x1.w * rms_scale * gm1.w);
+    xn4[idx0] = y0;
+    xn4[idx1] = y1;
+    FastDf2G32Meta* mc = x_meta + static_cast<size_t>(r) * 64u;
+    fast_df2_quant_chunk2048_g32(y0, y1, true, true, x_u32 + static_cast<size_t>(r) * 512u,
+                                 reinterpret_cast<uint32_t*>(mc),
+                                 64, s_f, s_u, tid);
+}
+
+__global__ void __launch_bounds__(256, 4)
+fast_df2_conv_prepare_quant_u8g32_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride,
+                                         const float* __restrict__ base, uint32_t* __restrict__ x_u32,
+                                         FastDf2G32Meta* __restrict__ x_meta, int h_dim, int group) {
+    if (h_dim != 2048 || group != 16) return;
+    const int b = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    __shared__ float s_f[256];
+    __shared__ uint32_t s_u[256];
+    const int idx0 = 2 * tid;
+    const int idx1 = idx0 + 1;
+    const int g = tid >> 1;
+    const float* dyn_row = dyn + static_cast<size_t>(b) * static_cast<size_t>(dyn_stride);
+    const float4* base4 = reinterpret_cast<const float4*>(base);
+    const float4* x4_b = reinterpret_cast<const float4*>(x + static_cast<size_t>(b) * 2048u);
+    const float d0 = dyn_row[g];
+    const float4 b0_0 = base4[idx0];
+    const float4 b0_1 = base4[idx1];
+    const float4 x0_0 = x4_b[idx0];
+    const float4 x0_1 = x4_b[idx1];
+    float4 v0 = make_float4(fmaf(b0_0.x + d0, x0_0.x, 0.0f), fmaf(b0_0.y + d0, x0_0.y, 0.0f),
+                            fmaf(b0_0.z + d0, x0_0.z, 0.0f), fmaf(b0_0.w + d0, x0_0.w, 0.0f));
+    float4 v1 = make_float4(fmaf(b0_1.x + d0, x0_1.x, 0.0f), fmaf(b0_1.y + d0, x0_1.y, 0.0f),
+                            fmaf(b0_1.z + d0, x0_1.z, 0.0f), fmaf(b0_1.w + d0, x0_1.w, 0.0f));
+    if (b > 0) {
+        const float d1 = dyn_row[128 + g];
+        const float4 b1_0 = base4[512 + idx0];
+        const float4 b1_1 = base4[512 + idx1];
+        const float4* x4_bm1 = reinterpret_cast<const float4*>(x + static_cast<size_t>(b - 1) * 2048u);
+        const float4 x1_0 = x4_bm1[idx0];
+        const float4 x1_1 = x4_bm1[idx1];
+        v0 = make_float4(fmaf(b1_0.x + d1, x1_0.x, v0.x), fmaf(b1_0.y + d1, x1_0.y, v0.y),
+                         fmaf(b1_0.z + d1, x1_0.z, v0.z), fmaf(b1_0.w + d1, x1_0.w, v0.w));
+        v1 = make_float4(fmaf(b1_1.x + d1, x1_1.x, v1.x), fmaf(b1_1.y + d1, x1_1.y, v1.y),
+                         fmaf(b1_1.z + d1, x1_1.z, v1.z), fmaf(b1_1.w + d1, x1_1.w, v1.w));
+    }
+    FastDf2G32Meta* mc = x_meta + static_cast<size_t>(b) * 64u;
+    fast_df2_quant_chunk2048_g32(v0, v1, true, true, x_u32 + static_cast<size_t>(b) * 512u,
+                                 reinterpret_cast<uint32_t*>(mc),
+                                 64, s_f, s_u, tid);
+}
+
+__global__ void __launch_bounds__(256, 4)
+fast_df2_conv_res_rms_quant_u8g32_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride,
+                                         const float* __restrict__ base, float* __restrict__ h,
+                                         const float* __restrict__ gamma, float* __restrict__ out,
+                                         uint32_t* __restrict__ x_u32, FastDf2G32Meta* __restrict__ x_meta,
+                                         int h_dim, int group, float eps) {
+    if (h_dim != 2048 || group != 16) return;
+    const int b = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    __shared__ float s_f[256];
+    __shared__ uint32_t s_u[256];
+    __shared__ float s_w[8];
+    const int idx0 = 2 * tid;
+    const int idx1 = idx0 + 1;
+    const int g = tid >> 1;
+    const int dyn_half = dyn_stride >> 1;
+    const float* dyn_row =
+        dyn + static_cast<size_t>(b) * static_cast<size_t>(dyn_stride) + static_cast<size_t>(dyn_half);
+    const float4* base4 = reinterpret_cast<const float4*>(base);
+    const float4* x4_b = reinterpret_cast<const float4*>(x + static_cast<size_t>(b) * 2048u);
+    float4* h4_b = reinterpret_cast<float4*>(h + static_cast<size_t>(b) * 2048u);
+    const float4* g4 = reinterpret_cast<const float4*>(gamma);
+    float4* out4_b = reinterpret_cast<float4*>(out + static_cast<size_t>(b) * 2048u);
+    const float d0 = dyn_row[g];
+    const float4 b0_0 = base4[idx0];
+    const float4 b0_1 = base4[idx1];
+    const float4 x0_0 = x4_b[idx0];
+    const float4 x0_1 = x4_b[idx1];
+    float4 acc0 = make_float4(fmaf(b0_0.x + d0, x0_0.x, 0.0f), fmaf(b0_0.y + d0, x0_0.y, 0.0f),
+                              fmaf(b0_0.z + d0, x0_0.z, 0.0f), fmaf(b0_0.w + d0, x0_0.w, 0.0f));
+    float4 acc1 = make_float4(fmaf(b0_1.x + d0, x0_1.x, 0.0f), fmaf(b0_1.y + d0, x0_1.y, 0.0f),
+                              fmaf(b0_1.z + d0, x0_1.z, 0.0f), fmaf(b0_1.w + d0, x0_1.w, 0.0f));
+    if (b > 0) {
+        const float d1 = dyn_row[128 + g];
+        const float4 b1_0 = base4[512 + idx0];
+        const float4 b1_1 = base4[512 + idx1];
+        const float4* x4_bm1 = reinterpret_cast<const float4*>(x + static_cast<size_t>(b - 1) * 2048u);
+        const float4 x1_0 = x4_bm1[idx0];
+        const float4 x1_1 = x4_bm1[idx1];
+        acc0 = make_float4(fmaf(b1_0.x + d1, x1_0.x, acc0.x), fmaf(b1_0.y + d1, x1_0.y, acc0.y),
+                           fmaf(b1_0.z + d1, x1_0.z, acc0.z), fmaf(b1_0.w + d1, x1_0.w, acc0.w));
+        acc1 = make_float4(fmaf(b1_1.x + d1, x1_1.x, acc1.x), fmaf(b1_1.y + d1, x1_1.y, acc1.y),
+                           fmaf(b1_1.z + d1, x1_1.z, acc1.z), fmaf(b1_1.w + d1, x1_1.w, acc1.w));
+    }
+    const float4 hp0 = h4_b[idx0];
+    const float4 hp1 = h4_b[idx1];
+    const float4 hv0 = make_float4(hp0.x + acc0.x, hp0.y + acc0.y, hp0.z + acc0.z, hp0.w + acc0.w);
+    const float4 hv1 = make_float4(hp1.x + acc1.x, hp1.y + acc1.y, hp1.z + acc1.z, hp1.w + acc1.w);
+    h4_b[idx0] = hv0;
+    h4_b[idx1] = hv1;
+    float ss = fmaf(hv0.x, hv0.x, fmaf(hv0.y, hv0.y, fmaf(hv0.z, hv0.z, hv0.w * hv0.w)));
+    ss = fmaf(hv1.x, hv1.x, fmaf(hv1.y, hv1.y, fmaf(hv1.z, hv1.z, fmaf(hv1.w, hv1.w, ss))));
+    const float tot_ss = fast_df2_block_sum_f_256(ss, s_f, s_w, tid);
+    const float rms_scale = fast_df2_rsqrtf(tot_ss * (1.0f / 2048.0f) + eps);
+    const float4 gm0 = g4[idx0];
+    const float4 gm1 = g4[idx1];
+    const float4 y0 = make_float4(hv0.x * rms_scale * gm0.x, hv0.y * rms_scale * gm0.y,
+                                  hv0.z * rms_scale * gm0.z, hv0.w * rms_scale * gm0.w);
+    const float4 y1 = make_float4(hv1.x * rms_scale * gm1.x, hv1.y * rms_scale * gm1.y,
+                                  hv1.z * rms_scale * gm1.z, hv1.w * rms_scale * gm1.w);
+    out4_b[idx0] = y0;
+    out4_b[idx1] = y1;
+    FastDf2G32Meta* mc = x_meta + static_cast<size_t>(b) * 64u;
+    fast_df2_quant_chunk2048_g32(y0, y1, true, true, x_u32 + static_cast<size_t>(b) * 512u,
+                                 reinterpret_cast<uint32_t*>(mc),
+                                 64, s_f, s_u, tid);
+}
+
+__global__ void __launch_bounds__(256, 4)
+fast_df2_swiglu_quant_u8g32_kernel(const float* __restrict__ gu, uint32_t* __restrict__ x_u32,
+                                   FastDf2G32Meta* __restrict__ x_meta, int inter, int rows) {
+    if (inter != 6144) return;
+    const int b = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    if (b >= rows) return;
+    __shared__ float s_f[256];
+    __shared__ uint32_t s_u[256];
+    const float4* g4 = reinterpret_cast<const float4*>(gu + static_cast<size_t>(b) * 12288u);
+    const float4* u4 = g4 + 1536u;
+    auto silu_mul4 = [](float4 g, float4 u) -> float4 {
+        return make_float4((g.x * fast_df2_sigmoidf(g.x)) * u.x, (g.y * fast_df2_sigmoidf(g.y)) * u.y,
+                           (g.z * fast_df2_sigmoidf(g.z)) * u.z, (g.w * fast_df2_sigmoidf(g.w)) * u.w);
+    };
+    for (int c = 0; c < 3; ++c) {
+        if (c > 0) __syncthreads();
+        const int idx0 = c * 512 + 2 * tid;
+        const int idx1 = idx0 + 1;
+        const float4 y0 = silu_mul4(g4[idx0], u4[idx0]);
+        const float4 y1 = silu_mul4(g4[idx1], u4[idx1]);
+        FastDf2G32Meta* mc = x_meta + static_cast<size_t>(b) * 192u + static_cast<size_t>(c) * 64u;
+        fast_df2_quant_chunk2048_g32(y0, y1, true, true,
+                                     x_u32 + static_cast<size_t>(b) * 1536u + static_cast<size_t>(c) * 512u,
+                                     reinterpret_cast<uint32_t*>(mc),
+                                     64, s_f, s_u, tid);
+    }
+}
+
+template <bool FIXED_FULL>
+__global__ void __launch_bounds__(128, 4)
+fast_df2_u8g32_c64_souter_smemb_n8_1_kernel(const uint4* __restrict__ w64,
+                                            const FastDf2G32Meta* __restrict__ w_meta,
+                                            const uint32_t* __restrict__ x_u32,
+                                            const FastDf2G32Meta* __restrict__ x_meta,
+                                            float* __restrict__ y, float out_scale,
+                                            int logical_n_out, int k, int rows) {
+    const int lane = int(threadIdx.x);
+    const int k64 = k >> 6;
+    const int k32 = k >> 5;
+    const int k_u4 = k >> 4;
+    const int sub_base = int(blockIdx.x);
+    const int b64 = sub_base >> 2;
+    const int sub0 = sub_base & 3;
+    const uint4* wp =
+        w64 + (static_cast<size_t>(b64) * static_cast<size_t>(k64) * 4u + static_cast<size_t>(sub0)) * 64u +
+        static_cast<size_t>(lane & 63);
+    const uint32_t* w_meta_u32 = reinterpret_cast<const uint32_t*>(w_meta);
+    const uint32_t* x_meta_u32 = reinterpret_cast<const uint32_t*>(x_meta);
+
+    const bool act_a = (lane < 64);
+    const bool act_b = (lane < 32);
+    const int b_c8 = lane >> 2;
+    const int b_k4 = lane & 3;
+    const int rb = b_c8 << 3;
+    const int r16 = lane >> 3;
+    const int c8 = lane & 7;
+    const bool act_col = FIXED_FULL || (c8 < rows);
+
+    __shared__ uint4 s_x[64];
+    __shared__ uint32_t s_wm[4][16];
+    __shared__ uint32_t s_xm[4][8];
+    static_assert(sizeof(s_x) + sizeof(s_wm) + sizeof(s_xm) == 1408u, "u8g32 4B SMEM must stay 1,408 B (4-Cluster)");
+    const uint32_t* const sx_u32 = reinterpret_cast<const uint32_t*>(s_x);
+
+    uint4 wc = {0u, 0u, 0u, 0u};
+    if (k64 > 0 && act_a) wc = wp[0];
+
+    float facc = 0.0f;
+
+#pragma unroll 1
+    for (int kt0 = 0; kt0 < k64; kt0 += 2) {
+        if (kt0 > 0) __syncthreads();
+        if (lane < 64) {
+            const int bx_r = lane >> 3;
+            const int bx_q = lane & 7;
+            const bool act_row = FIXED_FULL || (bx_r < rows);
+            uint4 xv = {0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u};
+            const int q_abs = (kt0 << 2) + bx_q;
+            if (act_row && q_abs < k_u4) {
+                const uint4* xp_row =
+                    reinterpret_cast<const uint4*>(x_u32) + static_cast<size_t>(bx_r) * static_cast<size_t>(k_u4);
+                xv = xp_row[static_cast<size_t>(q_abs)];
+            }
+            s_x[(bx_r << 3) | (bx_q ^ bx_r)] = xv;
+        } else {
+            const int t64 = lane - 64;
+            const int gh = t64 >> 4;
+            const int rr = t64 & 15;
+            uint32_t mv = (4096u << 16);
+            if ((kt0 + (gh >> 1)) < k64) {
+                const size_t midx =
+                    ((static_cast<size_t>(sub_base) * static_cast<size_t>(k64) + static_cast<size_t>(kt0)) * 2u +
+                     static_cast<size_t>(gh)) *
+                        16u +
+                    static_cast<size_t>(rr);
+                mv = w_meta_u32[midx];
+            }
+            s_wm[gh][rr] = mv;
+        }
+        if (lane < 32) {
+            const int xc_g = lane >> 3;
+            const int xc_r = lane & 7;
+            const int g_abs = (kt0 << 1) + xc_g;
+            uint32_t xm = (4096u << 16);
+            if ((FIXED_FULL || xc_r < rows) && g_abs < k32) {
+                xm = x_meta_u32[static_cast<size_t>(xc_r) * static_cast<size_t>(k32) + static_cast<size_t>(g_abs)];
+            }
+            s_xm[xc_g][xc_r] = xm;
+        }
+        __syncthreads();
+
+        const int kt_rem = k64 - kt0;
+        const int kt_cnt = (kt_rem < 2) ? kt_rem : 2;
+#pragma unroll 1
+        for (int ks = 0; ks < kt_cnt; ++ks) {
+            const int kt = kt0 + ks;
+            uint4 wn = {0u, 0u, 0u, 0u};
+            if (kt + 1 < k64 && act_a) wn = wp[static_cast<size_t>(kt + 1) * 256u];
+
+            int ax = int(wc.x), ay = int(wc.y), az = int(wc.z), aw = int(wc.w);
+            int bx = int(0x80808080u), by = int(0x80808080u), bz = int(0x80808080u), bw = int(0x80808080u);
+            if (act_b) {
+                const int q0 = ks << 2;
+                bx = int(sx_u32[((rb | ((q0 | 0) ^ b_c8)) << 2) | b_k4]);
+                by = int(sx_u32[((rb | ((q0 | 1) ^ b_c8)) << 2) | b_k4]);
+                bz = int(sx_u32[((rb | ((q0 | 2) ^ b_c8)) << 2) | b_k4]);
+                bw = int(sx_u32[((rb | ((q0 | 3) ^ b_c8)) << 2) | b_k4]);
+            }
+            int32_t acc0 = 0;
+            int32_t acc1 = 0;
+#if defined(__MUSA_ARCH__)
+            __musa_imma_m16n8k16_mma(&acc0, &ax, &bx, &acc0, 0, 0, 0, false, 0, 1);
+            __musa_imma_m16n8k16_mma(&acc0, &ay, &by, &acc0, 0, 0, 0, false, 0, 1);
+            __musa_imma_m16n8k16_mma(&acc1, &az, &bz, &acc1, 0, 0, 0, false, 0, 1);
+            __musa_imma_m16n8k16_mma(&acc1, &aw, &bw, &acc1, 0, 0, 0, false, 0, 1);
+#else
+            (void)ax; (void)ay; (void)az; (void)aw;
+            (void)bx; (void)by; (void)bz; (void)bw;
+#endif
+            wc = wn;
+            if (act_col) {
+                const uint32_t wm0 = s_wm[ks * 2 + 0][r16];
+                const uint32_t xm0 = s_xm[ks * 2 + 0][c8];
+                const int32_t d0 = acc0 - static_cast<int32_t>(((wm0 >> 16) + (xm0 >> 16)) << 7) + 524288;
+                facc = fmaf(static_cast<float>(d0),
+                            fast_df2_f16_bits_to_f32(static_cast<uint16_t>(wm0)) *
+                                fast_df2_f16_bits_to_f32(static_cast<uint16_t>(xm0)),
+                            facc);
+                const uint32_t wm1 = s_wm[ks * 2 + 1][r16];
+                const uint32_t xm1 = s_xm[ks * 2 + 1][c8];
+                const int32_t d1 = acc1 - static_cast<int32_t>(((wm1 >> 16) + (xm1 >> 16)) << 7) + 524288;
+                facc = fmaf(static_cast<float>(d1),
+                            fast_df2_f16_bits_to_f32(static_cast<uint16_t>(wm1)) *
+                                fast_df2_f16_bits_to_f32(static_cast<uint16_t>(xm1)),
+                            facc);
+            }
+        }
+    }
+
+    const int mr = sub_base * 16 + r16;
+    if (mr < logical_n_out && act_col) {
+        y[static_cast<size_t>(c8) * static_cast<size_t>(logical_n_out) + static_cast<size_t>(mr)] = facc * out_scale;
+    }
+}
+
+static bool fast_df2_quant_u8g32(const float* x, int n_in, int rows, void* scratch, size_t scratch_bytes,
+                                 cudaStream_t st, uint32_t*& x_u32_out, FastDf2G32Meta*& x_meta_out) {
+    const size_t need = fast_df2_u8g32_x_bytes(n_in, rows);
+    if (!x || !scratch || need == 0 || need > scratch_bytes || rows < 1 || rows > 8) return false;
+    const size_t codes_b = imma_align16(static_cast<size_t>(rows) * static_cast<size_t>(n_in));
+    auto* base = static_cast<uint8_t*>(scratch);
+    x_u32_out = reinterpret_cast<uint32_t*>(base);
+    x_meta_out = reinterpret_cast<FastDf2G32Meta*>(base + codes_b);
+    const unsigned chunks = static_cast<unsigned>((n_in + 2047) / 2048);
+    fast_df2_quant_rows_u8g32_kernel<<<dim3(chunks, static_cast<unsigned>(rows)), 256, 0, st>>>(
+        x, x_u32_out, x_meta_out, n_in, rows);
+    return true;
+}
+
+static bool fast_df2_u8g32_decode_prequant(const ImmaU8Meta& w, const uint32_t* x_u32,
+                                           const FastDf2G32Meta* x_meta, int x_n_in, int rows,
+                                           float* y, cudaStream_t st, float out_scale) {
+    if (!w.base || w.orig_type != kFastDf2U8G32Tag || !x_u32 || !x_meta || !y) return false;
+    if (x_n_in != w.n_in || rows < 1 || rows > 8 || (w.n_in & 63) != 0) return false;
+    const int n_out_pad = (w.n_out_padded > 0) ? w.n_out_padded : imma_pad64(w.n_out);
+    const unsigned blocks = static_cast<unsigned>(n_out_pad >> 4);
+    const auto* w64 = static_cast<const uint4*>(w.base);
+    const auto* wm = reinterpret_cast<const FastDf2G32Meta*>(static_cast<const uint8_t*>(w.base) + w.scales_off);
+    if (rows == 8) {
+        fast_df2_u8g32_c64_souter_smemb_n8_1_kernel<true><<<blocks, 128, 0, st>>>(
+            w64, wm, x_u32, x_meta, y, out_scale, w.n_out, w.n_in, 8);
+    } else {
+        fast_df2_u8g32_c64_souter_smemb_n8_1_kernel<false><<<blocks, 128, 0, st>>>(
+            w64, wm, x_u32, x_meta, y, out_scale, w.n_out, w.n_in, rows);
+    }
+    return true;
+}
+
 __global__ void __launch_bounds__(256, 4)
 fast_df2_fill_embed_kernel(const float* __restrict__ anchor_emb, const float* __restrict__ mask_emb,
                            float* __restrict__ out, int n, int rows) {
@@ -846,8 +1435,15 @@ fast_df2_fill_embed_kernel(const float* __restrict__ anchor_emb, const float* __
     for (int r = 1; r < rows; ++r) out[(size_t)r * (size_t)n + (size_t)i] = mv;
 }
 
-__global__ void fast_df2_rope_table_kernel(int64_t pos_base, int rows, const double* __restrict__ inv_tab,
-                                           float* __restrict__ table) {
+struct FastDf2DraftArgs {
+    int64_t anchor_pos;
+    int32_t epoch;
+    int32_t anchor_tok;
+};
+
+__device__ __forceinline__ void fast_df2_rope_table_body(int64_t pos_base, int rows,
+                                                         const double* __restrict__ inv_tab,
+                                                         float* __restrict__ table) {
     const int r = int(blockIdx.x);
     const int i = int(threadIdx.x);
     if (r >= rows || i >= 64) return;
@@ -860,6 +1456,16 @@ __global__ void fast_df2_rope_table_kernel(int64_t pos_base, int rows, const dou
     sincosf((float)ang, &s, &c);
     table[(r * 2 + 0) * 64 + i] = c;
     table[(r * 2 + 1) * 64 + i] = s;
+}
+
+__global__ void fast_df2_rope_table_kernel(int64_t pos_base, int rows, const double* __restrict__ inv_tab,
+                                           float* __restrict__ table) {
+    fast_df2_rope_table_body(pos_base, rows, inv_tab, table);
+}
+
+__global__ void fast_df2_rope_table_d_kernel(const FastDf2DraftArgs* __restrict__ d_args, int rows,
+                                             const double* __restrict__ inv_tab, float* __restrict__ table) {
+    fast_df2_rope_table_body(d_args->anchor_pos, rows, inv_tab, table);
 }
 
 __global__ void __launch_bounds__(128, 4)
@@ -890,11 +1496,16 @@ fast_df2_norm_rope_qkv_split_kernel(const float* __restrict__ qkv,
     const float x = row_in[static_cast<size_t>(hh) * 128u + static_cast<size_t>(d)];
     s_red[d] = x * x;
     __syncthreads();
-    for (int st = 64; st > 0; st >>= 1) {
-        if (d < st) s_red[d] += s_red[d + st];
-        __syncthreads();
+    if (d < 16) {
+        s_red[d] = ((s_red[d] + s_red[d + 16]) + (s_red[d + 32] + s_red[d + 48])) +
+                   ((s_red[d + 64] + s_red[d + 80]) + (s_red[d + 96] + s_red[d + 112]));
     }
-    const float v = x * fast_df2_rsqrtf(s_red[0] / 128.0f + eps) * gamma[d];
+    __syncthreads();
+    const float tot = ((s_red[0] + s_red[1]) + (s_red[2] + s_red[3])) +
+                      ((s_red[4] + s_red[5]) + (s_red[6] + s_red[7])) +
+                      ((s_red[8] + s_red[9]) + (s_red[10] + s_red[11])) +
+                      ((s_red[12] + s_red[13]) + (s_red[14] + s_red[15]));
+    const float v = x * fast_df2_rsqrtf(tot * (1.0f / 128.0f) + eps) * gamma[d];
     s_y[d] = v;
     __syncthreads();
     const int i = d & 63;
@@ -920,11 +1531,16 @@ fast_df2_kv_ring_write_fused_kernel(const float* __restrict__ kv_fused,
     const float x = row[static_cast<size_t>(h) * 128u + static_cast<size_t>(d)];
     s_red[d] = x * x;
     __syncthreads();
-    for (int st = 64; st > 0; st >>= 1) {
-        if (d < st) s_red[d] += s_red[d + st];
-        __syncthreads();
+    if (d < 16) {
+        s_red[d] = ((s_red[d] + s_red[d + 16]) + (s_red[d + 32] + s_red[d + 48])) +
+                   ((s_red[d + 64] + s_red[d + 80]) + (s_red[d + 96] + s_red[d + 112]));
     }
-    const float v = x * fast_df2_rsqrtf(s_red[0] / 128.0f + eps) * gk[d];
+    __syncthreads();
+    const float tot = ((s_red[0] + s_red[1]) + (s_red[2] + s_red[3])) +
+                      ((s_red[4] + s_red[5]) + (s_red[6] + s_red[7])) +
+                      ((s_red[8] + s_red[9]) + (s_red[10] + s_red[11])) +
+                      ((s_red[12] + s_red[13]) + (s_red[14] + s_red[15]));
+    const float v = x * fast_df2_rsqrtf(tot * (1.0f / 128.0f) + eps) * gk[d];
     s_y[d] = v;
     __syncthreads();
     const int i = d & 63;
@@ -948,8 +1564,8 @@ fast_df2_kv_ring_write_fused_kernel(const float* __restrict__ kv_fused,
 //   - Zero 64-bit modulo in key loop (incremental slot wrap) + 2-stage 32->8->1 reduction
 //     (3 barriers per 4 keys vs 36 barriers/4 keys in v1 -> 12x fewer barriers).
 //   - Static SMEM = 2,048 B (s_red[4][4][32]), strictly 0-shfl, <=44 VGPR, 0 B LMEM spill.
-__global__ void __launch_bounds__(128, 4)
-fast_df2_gqa_attn_0spill_kernel(const float* __restrict__ q,
+__device__ __forceinline__ void
+fast_df2_gqa_attn_0spill_body(const float* __restrict__ q,
                                 const float* __restrict__ kring, const float* __restrict__ vring,
                                 const float* __restrict__ kblk, const float* __restrict__ vblk,
                                 const int64_t* __restrict__ tag,
@@ -1138,18 +1754,153 @@ fast_df2_gqa_attn_0spill_kernel(const float* __restrict__ q,
         if (vmask != 0u) step_tile4(vmask, kblk4, vblk4, o0, o1, o2, o3);
     }
 
+#if defined(__MUSA_ARCH__)
+    const float inv_l = (l_sum > 0.0f) ? herd::musa_math::rcpf_fast(l_sum) : 0.0f;
+#else
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+#endif
     float4* ao4 = reinterpret_cast<float4*>(
         ao + ((size_t)b * (size_t)n_heads + (size_t)qh) * 128u);
     ao4[lane] = make_float4(acc_o.x * inv_l, acc_o.y * inv_l, acc_o.z * inv_l, acc_o.w * inv_l);
+}
+
+__global__ void __launch_bounds__(128, 4)
+fast_df2_gqa_attn_0spill_kernel(const float* __restrict__ q,
+                                const float* __restrict__ kring, const float* __restrict__ vring,
+                                const float* __restrict__ kblk, const float* __restrict__ vblk,
+                                const int64_t* __restrict__ tag,
+                                float* __restrict__ ao,
+                                int64_t anchor_pos, int32_t epoch,
+                                int ring_slots, int window, int n_heads, int n_kv,
+                                int n_blk, int is_causal) {
+    const int b = int(blockIdx.x);
+    const int kvh = int(blockIdx.y);
+    const int qgrp = int(blockIdx.z);
+    const int tid = int(threadIdx.x);
+    const int sub = tid >> 5;
+    const int lane = tid & 31;
+    const int gqa = n_heads / n_kv;
+    const int qh = kvh * gqa + qgrp * 4 + sub;
+    const float scale = fast_df2_rsqrtf(128.0f);
+    const float4* q4 = reinterpret_cast<const float4*>(
+        q + ((size_t)b * (size_t)n_heads + (size_t)qh) * 128u);
+    const float4 qr = q4[lane];
+    const float4 qv = make_float4(qr.x * scale, qr.y * scale, qr.z * scale, qr.w * scale);
+    const int64_t s = anchor_pos;
+    const int64_t q_pos = s + (int64_t)b;
+    const int64_t win_lo =
+        (window > 0 && (q_pos - (int64_t)(window - 1)) > 0) ? (q_pos - (int64_t)(window - 1)) : 0;
+    const int64_t ctx_hi = s;
+    const int64_t ep = static_cast<int64_t>(static_cast<uint32_t>(epoch)) << 32;
+    const float4* kring_h = reinterpret_cast<const float4*>(
+        kring + (size_t)kvh * (size_t)ring_slots * 128u);
+    const float4* vring_h = reinterpret_cast<const float4*>(
+        vring + (size_t)kvh * (size_t)ring_slots * 128u);
+    const float4* kblk4 = reinterpret_cast<const float4*>(kblk);
+    const float4* vblk4 = reinterpret_cast<const float4*>(vblk);
+    __shared__ float s_red[4][4][32];
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    float4 acc_o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    auto step_tile4 = [&](unsigned vmask, const float4* k_base, const float4* v_base,
+                          size_t o0, size_t o1, size_t o2, size_t o3) {
+        float dp0 = 0.0f, dp1 = 0.0f, dp2 = 0.0f, dp3 = 0.0f;
+        if (vmask & 1u) { const float4 kv = k_base[o0 + (size_t)lane]; dp0 = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w))); }
+        if (vmask & 2u) { const float4 kv = k_base[o1 + (size_t)lane]; dp1 = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w))); }
+        if (vmask & 4u) { const float4 kv = k_base[o2 + (size_t)lane]; dp2 = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w))); }
+        if (vmask & 8u) { const float4 kv = k_base[o3 + (size_t)lane]; dp3 = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w))); }
+        s_red[sub][0][lane] = dp0; s_red[sub][1][lane] = dp1; s_red[sub][2][lane] = dp2; s_red[sub][3][lane] = dp3;
+        __syncthreads();
+        if (lane < 8) {
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk)
+                s_red[sub][kk][lane] = (s_red[sub][kk][lane] + s_red[sub][kk][lane + 8]) + (s_red[sub][kk][lane + 16] + s_red[sub][kk][lane + 24]);
+        }
+        __syncthreads();
+        float sc0 = -INFINITY, sc1 = -INFINITY, sc2 = -INFINITY, sc3 = -INFINITY;
+        if (vmask & 1u) sc0 = ((s_red[sub][0][0] + s_red[sub][0][1]) + (s_red[sub][0][2] + s_red[sub][0][3])) + ((s_red[sub][0][4] + s_red[sub][0][5]) + (s_red[sub][0][6] + s_red[sub][0][7]));
+        if (vmask & 2u) sc1 = ((s_red[sub][1][0] + s_red[sub][1][1]) + (s_red[sub][1][2] + s_red[sub][1][3])) + ((s_red[sub][1][4] + s_red[sub][1][5]) + (s_red[sub][1][6] + s_red[sub][1][7]));
+        if (vmask & 4u) sc2 = ((s_red[sub][2][0] + s_red[sub][2][1]) + (s_red[sub][2][2] + s_red[sub][2][3])) + ((s_red[sub][2][4] + s_red[sub][2][5]) + (s_red[sub][2][6] + s_red[sub][2][7]));
+        if (vmask & 8u) sc3 = ((s_red[sub][3][0] + s_red[sub][3][1]) + (s_red[sub][3][2] + s_red[sub][3][3])) + ((s_red[sub][3][4] + s_red[sub][3][5]) + (s_red[sub][3][6] + s_red[sub][3][7]));
+        __syncthreads();
+        float tmax = m_max;
+        if (vmask & 1u) tmax = fmaxf(tmax, sc0);
+        if (vmask & 2u) tmax = fmaxf(tmax, sc1);
+        if (vmask & 4u) tmax = fmaxf(tmax, sc2);
+        if (vmask & 8u) tmax = fmaxf(tmax, sc3);
+        const float alpha = (m_max == -INFINITY) ? 0.0f : fast_df2_expf(m_max - tmax);
+        l_sum *= alpha; acc_o.x *= alpha; acc_o.y *= alpha; acc_o.z *= alpha; acc_o.w *= alpha;
+        if (vmask & 1u) { const float pw = fast_df2_expf(sc0 - tmax); l_sum += pw; const float4 vv = v_base[o0 + (size_t)lane]; acc_o.x = fmaf(pw, vv.x, acc_o.x); acc_o.y = fmaf(pw, vv.y, acc_o.y); acc_o.z = fmaf(pw, vv.z, acc_o.z); acc_o.w = fmaf(pw, vv.w, acc_o.w); }
+        if (vmask & 2u) { const float pw = fast_df2_expf(sc1 - tmax); l_sum += pw; const float4 vv = v_base[o1 + (size_t)lane]; acc_o.x = fmaf(pw, vv.x, acc_o.x); acc_o.y = fmaf(pw, vv.y, acc_o.y); acc_o.z = fmaf(pw, vv.z, acc_o.z); acc_o.w = fmaf(pw, vv.w, acc_o.w); }
+        if (vmask & 4u) { const float pw = fast_df2_expf(sc2 - tmax); l_sum += pw; const float4 vv = v_base[o2 + (size_t)lane]; acc_o.x = fmaf(pw, vv.x, acc_o.x); acc_o.y = fmaf(pw, vv.y, acc_o.y); acc_o.z = fmaf(pw, vv.z, acc_o.z); acc_o.w = fmaf(pw, vv.w, acc_o.w); }
+        if (vmask & 8u) { const float pw = fast_df2_expf(sc3 - tmax); l_sum += pw; const float4 vv = v_base[o3 + (size_t)lane]; acc_o.x = fmaf(pw, vv.x, acc_o.x); acc_o.y = fmaf(pw, vv.y, acc_o.y); acc_o.z = fmaf(pw, vv.z, acc_o.z); acc_o.w = fmaf(pw, vv.w, acc_o.w); }
+        m_max = tmax;
+    };
+    int slot = 0;
+    if (win_lo < ctx_hi) {
+        const int64_t q_quo = win_lo / (int64_t)ring_slots;
+        slot = int(win_lo - q_quo * (int64_t)ring_slots);
+    }
+    for (int64_t p0 = win_lo; p0 < ctx_hi; p0 += 4) {
+        unsigned vmask = 0u; size_t o0 = 0u, o1 = 0u, o2 = 0u, o3 = 0u;
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const int64_t p = p0 + (int64_t)kk;
+            if (p < ctx_hi) {
+                const int sl = slot;
+                if (++slot == ring_slots) slot = 0;
+                if (tag[sl] == (ep | p)) {
+                    vmask |= (1u << kk);
+                    const size_t off = (size_t)sl * 32u;
+                    if (kk == 0) o0 = off; else if (kk == 1) o1 = off; else if (kk == 2) o2 = off; else o3 = off;
+                }
+            }
+        }
+        if (vmask != 0u) step_tile4(vmask, kring_h, vring_h, o0, o1, o2, o3);
+    }
+    const int j_hi = (is_causal != 0) ? (b + 1) : n_blk;
+    for (int j0 = 0; j0 < j_hi; j0 += 4) {
+        unsigned vmask = 0u; size_t o0 = 0u, o1 = 0u, o2 = 0u, o3 = 0u;
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const int j = j0 + kk;
+            if (j < j_hi) {
+                vmask |= (1u << kk);
+                const size_t off = ((size_t)j * (size_t)n_kv + (size_t)kvh) * 32u;
+                if (kk == 0) o0 = off; else if (kk == 1) o1 = off; else if (kk == 2) o2 = off; else o3 = off;
+            }
+        }
+        if (vmask != 0u) step_tile4(vmask, kblk4, vblk4, o0, o1, o2, o3);
+    }
+#if defined(__MUSA_ARCH__)
+    const float inv_l = (l_sum > 0.0f) ? herd::musa_math::rcpf_fast(l_sum) : 0.0f;
+#else
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+#endif
+    float4* ao4 = reinterpret_cast<float4*>(ao + ((size_t)b * (size_t)n_heads + (size_t)qh) * 128u);
+    ao4[lane] = make_float4(acc_o.x * inv_l, acc_o.y * inv_l, acc_o.z * inv_l, acc_o.w * inv_l);
+}
+
+__global__ void __launch_bounds__(128, 4)
+fast_df2_gqa_attn_0spill_d_kernel(const float* __restrict__ q,
+                                  const float* __restrict__ kring, const float* __restrict__ vring,
+                                  const float* __restrict__ kblk, const float* __restrict__ vblk,
+                                  const int64_t* __restrict__ tag,
+                                  float* __restrict__ ao,
+                                  const FastDf2DraftArgs* __restrict__ d_args,
+                                  int ring_slots, int window, int n_heads, int n_kv,
+                                  int n_blk, int is_causal) {
+    fast_df2_gqa_attn_0spill_body(q, kring, vring, kblk, vblk, tag, ao,
+                                  d_args->anchor_pos, d_args->epoch,
+                                  ring_slots, window, n_heads, n_kv, n_blk, is_causal);
 }
 
 constexpr int kFastDf2AttnSplitK = 4;
 
 // Wave X17-A: 4-way Split-K GQA Attention (128 CTAs = 4-CTA/MP on 32-MP MTT S80 for ctx >= 128).
 // Identical 4-Q-head shared-KV float4 4-key-tile online-softmax engine (2,048 B SMEM, 0-shfl, 0-spill).
-__global__ void __launch_bounds__(128, 4)
-fast_df2_gqa_attn_splitk_part_kernel(const float* __restrict__ q,
+__device__ __forceinline__ void
+fast_df2_gqa_attn_splitk_part_body(const float* __restrict__ q,
                                      const float* __restrict__ kring, const float* __restrict__ vring,
                                      const float* __restrict__ kblk, const float* __restrict__ vblk,
                                      const int64_t* __restrict__ tag,
@@ -1158,6 +1909,7 @@ fast_df2_gqa_attn_splitk_part_kernel(const float* __restrict__ q,
                                      int64_t anchor_pos, int32_t epoch,
                                      int ring_slots, int window, int n_heads, int n_kv,
                                      int n_blk, int is_causal) {
+    constexpr int kFastDf2AttnSplitK = 4;
     const int b = int(blockIdx.x);
     const int kvh = int(blockIdx.y);
     const int z = int(blockIdx.z);
@@ -1358,6 +2110,36 @@ fast_df2_gqa_attn_splitk_part_kernel(const float* __restrict__ q,
 }
 
 __global__ void __launch_bounds__(128, 4)
+fast_df2_gqa_attn_splitk_part_kernel(const float* __restrict__ q,
+                                     const float* __restrict__ kring, const float* __restrict__ vring,
+                                     const float* __restrict__ kblk, const float* __restrict__ vblk,
+                                     const int64_t* __restrict__ tag,
+                                     float* __restrict__ part_m, float* __restrict__ part_l,
+                                     float* __restrict__ part_o,
+                                     int64_t anchor_pos, int32_t epoch,
+                                     int ring_slots, int window, int n_heads, int n_kv,
+                                     int n_blk, int is_causal) {
+    fast_df2_gqa_attn_splitk_part_body(q, kring, vring, kblk, vblk, tag, part_m, part_l, part_o,
+                                       anchor_pos, epoch, ring_slots, window, n_heads, n_kv,
+                                       n_blk, is_causal);
+}
+
+__global__ void __launch_bounds__(128, 4)
+fast_df2_gqa_attn_splitk_part_d_kernel(const float* __restrict__ q,
+                                       const float* __restrict__ kring, const float* __restrict__ vring,
+                                       const float* __restrict__ kblk, const float* __restrict__ vblk,
+                                       const int64_t* __restrict__ tag,
+                                       float* __restrict__ part_m, float* __restrict__ part_l,
+                                       float* __restrict__ part_o,
+                                       const FastDf2DraftArgs* __restrict__ d_args,
+                                       int ring_slots, int window, int n_heads, int n_kv,
+                                       int n_blk, int is_causal) {
+    fast_df2_gqa_attn_splitk_part_body(q, kring, vring, kblk, vblk, tag, part_m, part_l, part_o,
+                                       d_args->anchor_pos, d_args->epoch, ring_slots, window, n_heads, n_kv,
+                                       n_blk, is_causal);
+}
+
+__global__ void __launch_bounds__(128, 4)
 fast_df2_gqa_attn_splitk_merge_kernel(const float* __restrict__ part_m,
                                       const float* __restrict__ part_l,
                                       const float* __restrict__ part_o,
@@ -1400,8 +2182,11 @@ fast_df2_gqa_attn_splitk_merge_kernel(const float* __restrict__ part_m,
             }
         }
     }
-
+#if defined(__MUSA_ARCH__)
+    const float inv_l = (l_tot > 0.0f) ? herd::musa_math::rcpf_fast(l_tot) : 0.0f;
+#else
     const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+#endif
     float4* ao4 = reinterpret_cast<float4*>(
         ao + ((size_t)b * (size_t)n_heads + (size_t)qh) * 128u);
     ao4[lane] = make_float4(acc.x * inv_l, acc.y * inv_l, acc.z * inv_l, acc.w * inv_l);
@@ -1960,8 +2745,8 @@ fast_df2_topk16_merge_b16_kernel(const float* __restrict__ cval, const int32_t* 
     }
 }
 
-__global__ void __launch_bounds__(256, 4)
-fast_df2_select_kernel(const float* __restrict__ hp, const float* __restrict__ unary,
+__device__ __forceinline__ void
+fast_df2_select_body(const float* __restrict__ hp, const float* __restrict__ unary,
                        const int32_t* __restrict__ tok,
                        const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb,
                        int rank, int rows, int64_t vocab_size,
@@ -1991,22 +2776,42 @@ fast_df2_select_kernel(const float* __restrict__ hp, const float* __restrict__ u
         const bool valid = (tj >= 0) && ((int64_t)tj < vocab_size);
         float sum = 0.0f;
         if (valid) {
-            const uint16_t* row_cb = succ_cb + (size_t)tj * 256u;
-            for (int d = lane; d < 256; d += 16) {
-                const uint16_t sb = row_cb[d];
-                const float sv = __uint_as_float(static_cast<uint32_t>(sb) << 16);
-                sum = fmaf(sv, s_vp[d], sum);
-            }
+            const uint4* row_cb4 = reinterpret_cast<const uint4*>(succ_cb + (size_t)tj * 256u);
+            const int d0 = lane * 16;
+            const uint4 c0 = row_cb4[lane * 2 + 0];
+            const uint4 c1 = row_cb4[lane * 2 + 1];
+            auto acc_bf16_pair = [&](uint32_t p, int d) {
+                sum = fmaf(__uint_as_float((p & 0xffffu) << 16), s_vp[d + 0], sum);
+                sum = fmaf(__uint_as_float(p & 0xffff0000u), s_vp[d + 1], sum);
+            };
+            acc_bf16_pair(c0.x, d0 + 0);
+            acc_bf16_pair(c0.y, d0 + 2);
+            acc_bf16_pair(c0.z, d0 + 4);
+            acc_bf16_pair(c0.w, d0 + 6);
+            acc_bf16_pair(c1.x, d0 + 8);
+            acc_bf16_pair(c1.y, d0 + 10);
+            acc_bf16_pair(c1.z, d0 + 12);
+            acc_bf16_pair(c1.w, d0 + 14);
         }
         s_red[tid] = sum;
         __syncthreads();
-        for (int st = 8; st > 0; st >>= 1) {
-            if (lane < st) s_red[j * 16 + lane] += s_red[j * 16 + lane + st];
-            __syncthreads();
-        }
         if (lane == 0) {
-            float sc = valid ? (unary[(size_t)i * 16u + (size_t)j] * out_mult + s_red[j * 16]) : -INFINITY;
-            if (valid && softcap > 0.0f) sc = softcap * tanhf(sc / softcap);
+            const float* rj = s_red + j * 16;
+            const float dot = ((rj[0] + rj[1]) + (rj[2] + rj[3])) +
+                              ((rj[4] + rj[5]) + (rj[6] + rj[7])) +
+                              ((rj[8] + rj[9]) + (rj[10] + rj[11])) +
+                              ((rj[12] + rj[13]) + (rj[14] + rj[15]));
+            float sc = valid ? (unary[(size_t)i * 16u + (size_t)j] * out_mult + dot) : -INFINITY;
+            if (valid && softcap > 0.0f) {
+#if defined(__MUSA_ARCH__)
+                float tx = sc * herd::musa_math::rcpf_fast(softcap);
+                tx = fminf(fmaxf(tx, -10.0f), 10.0f);
+                const float e2 = herd::musa_math::expf_fast(-2.0f * tx);
+                sc = softcap * (2.0f * herd::musa_math::rcpf_fast(1.0f + e2) - 1.0f);
+#else
+                sc = softcap * tanhf(sc / softcap);
+#endif
+            }
             s_sc[j] = sc;
         }
         __syncthreads();
@@ -2023,15 +2828,41 @@ fast_df2_select_kernel(const float* __restrict__ hp, const float* __restrict__ u
             }
             float z = 0.0f;
             for (int k = 0; k < 16; ++k) {
-                if (s_sc[k] != -INFINITY) z += __expf(s_sc[k] - bv);
+                if (s_sc[k] != -INFINITY) z += fast_df2_expf(s_sc[k] - bv);
             }
             const int32_t ot = tok[(size_t)i * 16u + (size_t)bj];
             out_tok[i] = ot;
+#if defined(__MUSA_ARCH__)
+            out_prob[i] = (z > 0.0f) ? herd::musa_math::rcpf_fast(z) : 0.0f;
+#else
             out_prob[i] = (z > 0.0f) ? (1.0f / z) : 0.0f;
+#endif
             s_prev = (ot >= 0 && (int64_t)ot < vocab_size) ? ot : 0;
         }
         __syncthreads();
     }
+}
+
+__global__ void __launch_bounds__(256, 4)
+fast_df2_select_kernel(const float* __restrict__ hp, const float* __restrict__ unary,
+                       const int32_t* __restrict__ tok,
+                       const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb,
+                       int rank, int rows, int64_t vocab_size,
+                       float out_mult, float softcap, int32_t anchor_tok,
+                       int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
+    fast_df2_select_body(hp, unary, tok, pred_cb, succ_cb, rank, rows, vocab_size,
+                         out_mult, softcap, anchor_tok, out_tok, out_prob);
+}
+
+__global__ void __launch_bounds__(256, 4)
+fast_df2_select_d_kernel(const float* __restrict__ hp, const float* __restrict__ unary,
+                         const int32_t* __restrict__ tok,
+                         const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb,
+                         int rank, int rows, int64_t vocab_size,
+                         float out_mult, float softcap, const FastDf2DraftArgs* __restrict__ d_args,
+                         int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
+    fast_df2_select_body(hp, unary, tok, pred_cb, succ_cb, rank, rows, vocab_size,
+                         out_mult, softcap, d_args->anchor_tok, out_tok, out_prob);
 }
 
 __global__ void __launch_bounds__(256, 4)
@@ -2140,6 +2971,30 @@ static inline bool musa_fast_df2_fuse_quant_enabled() noexcept {
     std::abort();
 }
 
+// Wave X50 (Bug #3 fix): Fail-closed toggle for per-32-element blockwise U8_G32 IMMA (default true).
+static inline bool musa_fast_df2_g32_enabled() noexcept {
+    const char* v = std::getenv("HERD_MUSA_FAST_DF2_G32");
+    if (!v || v[0] == '\0') return true;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    if (v[0] == '0' && v[1] == '\0') return false;
+    std::fprintf(stderr,
+                 "[herd-fast-df2] FATAL: invalid HERD_MUSA_FAST_DF2_G32='%s' (expected unset, 0, or 1)\n", v);
+    std::abort();
+}
+
+// Wave X51: Fail-closed toggle for MUSA Graph capture of FastDF2 draft body.
+// Default OFF: on mp_21, cudaGraphLaunch on df2_cs serializes against stage1 on e1->st_
+// and regresses DF2_DUAL B=2 throughput from 127.21 -> 91.70 tok/s (-28%).
+static inline bool musa_fast_df2_graph_enabled() noexcept {
+    const char* v = std::getenv("HERD_MUSA_FAST_DF2_GRAPH");
+    if (!v || v[0] == '\0') return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    if (v[0] == '0' && v[1] == '\0') return false;
+    std::fprintf(stderr,
+                 "[herd-fast-df2] FATAL: invalid HERD_MUSA_FAST_DF2_GRAPH='%s' (expected unset, 0, or 1)\n", v);
+    std::abort();
+}
+
 struct MusaFastDflash2::Impl {
     struct LayerW {
         ImmaU8Meta attn_conv_proj{};
@@ -2166,6 +3021,7 @@ struct MusaFastDflash2::Impl {
     struct SharedWeights {
         int device = -1;
         bool use_u4 = false;
+        bool use_u8_g32 = false;
         ImmaU8Meta fc_w{};
         ImmaU4DenseMeta fc_w_u4{};
         ImmaU8Meta sel_proj_w{};
@@ -2243,6 +3099,12 @@ struct MusaFastDflash2::Impl {
     float* d_anchor_emb = nullptr;
     int32_t* h_out_tok = nullptr;
     float* h_out_prob = nullptr;
+#if defined(CUDART_VERSION)
+    FastDf2DraftArgs* h_draft_args = nullptr;
+    FastDf2DraftArgs* d_draft_args = nullptr;
+    cudaGraphExec_t draft_exec[2][7] = {};
+    bool draft_graph_disabled = false;
+#endif
 
     uint8_t* xq_head = nullptr;
     size_t xq_head_bytes = 0;
@@ -2367,11 +3229,20 @@ struct MusaFastDflash2::Impl {
         if (!im.alloc_host_typed<int32_t>(im.h_out_tok, 16u, err, "h_out_tok")) return false;
         if (!im.alloc_host_typed<float>(im.h_out_prob, 16u, err, "h_out_prob")) return false;
         if (!im.alloc_typed<float>(im.d_anchor_emb, static_cast<size_t>(N), err, "d_anchor_emb")) return false;
+#if defined(CUDART_VERSION)
+        if (!im.alloc_host_typed<FastDf2DraftArgs>(im.h_draft_args, 1u, err, "h_draft_args")) return false;
+        if (!im.alloc_typed<FastDf2DraftArgs>(im.d_draft_args, 1u, err, "d_draft_args")) return false;
+#endif
 
-        const size_t scratch_need = std::max(
+        const size_t scratch_per_row = std::max(
             imma_compact_x_bytes(TAP_N, MusaFastDflash2::kMaxRows),
             std::max(imma_compact_x_bytes(I, MusaFastDflash2::kMaxRows),
                      imma_compact_x_bytes(N, MusaFastDflash2::kMaxRows)));
+        const size_t scratch_g32 = std::max(
+            fast_df2_u8g32_x_bytes(TAP_N, MusaFastDflash2::kMaxRows),
+            std::max(fast_df2_u8g32_x_bytes(I, MusaFastDflash2::kMaxRows),
+                     fast_df2_u8g32_x_bytes(N, MusaFastDflash2::kMaxRows)));
+        const size_t scratch_need = std::max(scratch_per_row, scratch_g32);
         if (scratch_need == 0) {
             err = "MusaFastDflash2: invalid scratch size";
             return false;
@@ -2482,35 +3353,73 @@ struct MusaFastDflash2::Impl {
         while (off < n) {
             const int m = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(MusaFastDflash2::kMaxRows), n - off));
             const float* src = taps_dev + off * static_cast<int64_t>(tap_n);
-            ImmaCompactX cx{};
-            if (!imma_quant_compact_u8(src, nullptr, tap_n, m, scratch, scratch_bytes, st, &cx)) {
-                err = "MusaFastDflash2: context quant failed";
-                return false;
-            }
-            if (sw.use_u4) {
-                if (!imma_u4_dense_decode_prequant(sw.fc_w_u4, cx, fcy, st, 1.0f)) {
+            if (sw.use_u8_g32) {
+                uint32_t* x_u32 = nullptr;
+                FastDf2G32Meta* x_meta = nullptr;
+                if (!fast_df2_quant_u8g32(src, tap_n, m, scratch, scratch_bytes, st, x_u32, x_meta)) {
+                    err = "MusaFastDflash2: context g32 quant failed";
+                    return false;
+                }
+                if (!fast_df2_u8g32_decode_prequant(sw.fc_w, x_u32, x_meta, tap_n, m, fcy, st, 1.0f)) {
+                    err = "MusaFastDflash2: context g32 fc failed";
+                    return false;
+                }
+                if (N == 2048) {
+                    const size_t codes_b = imma_align16(static_cast<size_t>(m) * static_cast<size_t>(N));
+                    auto* base = static_cast<uint8_t*>(scratch);
+                    x_u32 = reinterpret_cast<uint32_t*>(base);
+                    x_meta = reinterpret_cast<FastDf2G32Meta*>(base + codes_b);
+                    fast_df2_rms_norm_quant_u8g32_kernel<<<m, 256, 0, st>>>(
+                        fcy, sw.hidden_norm, hctx, x_u32, x_meta, N, eps);
+                } else {
+                    fast_df2_rms_norm_kernel<<<m, 256, 0, st>>>(fcy, sw.hidden_norm, hctx, N, eps);
+                    if (!fast_df2_quant_u8g32(hctx, N, m, scratch, scratch_bytes, st, x_u32, x_meta)) {
+                        err = "MusaFastDflash2: context hctx g32 quant failed";
+                        return false;
+                    }
+                }
+                fast_df2_rope_table_kernel<<<m, 64, 0, st>>>(pos0 + off, m, sw.d_rope_inv, rt_ctx);
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    const auto& L = sw.layers[static_cast<size_t>(l)];
+                    if (!fast_df2_u8g32_decode_prequant(L.kv_proj, x_u32, x_meta, N, m, kv_ctx, st, 1.0f)) {
+                        err = "MusaFastDflash2: context kv g32 proj failed";
+                        return false;
+                    }
+                    fast_df2_kv_ring_write_fused_kernel<<<dim3(m, kv_heads), 128, 0, st>>>(
+                        kv_ctx, L.k_norm, rt_ctx, kring[l], vring[l], (l == 0) ? tag : nullptr, pos0 + off,
+                        static_cast<int32_t>(epoch), MusaFastDflash2::kRing, kv_heads, eps);
+                }
+            } else {
+                ImmaCompactX cx{};
+                if (!imma_quant_compact_u8(src, nullptr, tap_n, m, scratch, scratch_bytes, st, &cx)) {
+                    err = "MusaFastDflash2: context quant failed";
+                    return false;
+                }
+                if (sw.use_u4) {
+                    if (!imma_u4_dense_decode_prequant(sw.fc_w_u4, cx, fcy, st, 1.0f)) {
+                        err = "MusaFastDflash2: context fc failed";
+                        return false;
+                    }
+                } else if (!imma_u8_decode_prequant(sw.fc_w, cx, fcy, st, 1.0f)) {
                     err = "MusaFastDflash2: context fc failed";
                     return false;
                 }
-            } else if (!imma_u8_decode_prequant(sw.fc_w, cx, fcy, st, 1.0f)) {
-                err = "MusaFastDflash2: context fc failed";
-                return false;
-            }
-            fast_df2_rms_norm_kernel<<<m, 256, 0, st>>>(fcy, sw.hidden_norm, hctx, N, eps);
-            if (!imma_quant_compact_u8(hctx, nullptr, N, m, scratch, scratch_bytes, st, &cx)) {
-                err = "MusaFastDflash2: context hctx quant failed";
-                return false;
-            }
-            fast_df2_rope_table_kernel<<<m, 64, 0, st>>>(pos0 + off, m, sw.d_rope_inv, rt_ctx);
-            for (int l = 0; l < cfg.num_layers; ++l) {
-                const auto& L = sw.layers[static_cast<size_t>(l)];
-                if (!imma_u8_decode_prequant(L.kv_proj, cx, kv_ctx, st, 1.0f)) {
-                    err = "MusaFastDflash2: context kv proj failed";
+                fast_df2_rms_norm_kernel<<<m, 256, 0, st>>>(fcy, sw.hidden_norm, hctx, N, eps);
+                if (!imma_quant_compact_u8(hctx, nullptr, N, m, scratch, scratch_bytes, st, &cx)) {
+                    err = "MusaFastDflash2: context hctx quant failed";
                     return false;
                 }
-                fast_df2_kv_ring_write_fused_kernel<<<dim3(m, kv_heads), 128, 0, st>>>(
-                    kv_ctx, L.k_norm, rt_ctx, kring[l], vring[l], (l == 0) ? tag : nullptr, pos0 + off,
-                    static_cast<int32_t>(epoch), MusaFastDflash2::kRing, kv_heads, eps);
+                fast_df2_rope_table_kernel<<<m, 64, 0, st>>>(pos0 + off, m, sw.d_rope_inv, rt_ctx);
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    const auto& L = sw.layers[static_cast<size_t>(l)];
+                    if (!imma_u8_decode_prequant(L.kv_proj, cx, kv_ctx, st, 1.0f)) {
+                        err = "MusaFastDflash2: context kv proj failed";
+                        return false;
+                    }
+                    fast_df2_kv_ring_write_fused_kernel<<<dim3(m, kv_heads), 128, 0, st>>>(
+                        kv_ctx, L.k_norm, rt_ctx, kring[l], vring[l], (l == 0) ? tag : nullptr, pos0 + off,
+                        static_cast<int32_t>(epoch), MusaFastDflash2::kRing, kv_heads, eps);
+                }
             }
             const cudaError_t le = cudaGetLastError();
             if (le != cudaSuccess) {
@@ -2546,6 +3455,16 @@ void MusaFastDflash2::release_impl_resources_(Impl& im) noexcept {
         im.inflight_ndraft = 0;
     }
     if (im.cs && cudaStreamSynchronize(im.cs) != cudaSuccess) (void)cudaGetLastError();
+#if defined(CUDART_VERSION)
+    for (int sk = 0; sk < 2; ++sk) {
+        for (int k = 0; k < 7; ++k) {
+            if (im.draft_exec[sk][k]) {
+                (void)cudaGraphExecDestroy(im.draft_exec[sk][k]);
+                im.draft_exec[sk][k] = nullptr;
+            }
+        }
+    }
+#endif
     for (size_t i = 0; i < im.owned_dev.size(); ++i) {
         if (im.owned_dev[i]) (void)cudaFree(im.owned_dev[i]);
     }
@@ -2690,6 +3609,16 @@ void MusaFastDflash2::release() noexcept {
         im.inflight_ndraft = 0;
     }
     if (im.cs && cudaStreamSynchronize(im.cs) != cudaSuccess) (void)cudaGetLastError();
+#if defined(CUDART_VERSION)
+    for (int sk = 0; sk < 2; ++sk) {
+        for (int k = 0; k < 7; ++k) {
+            if (im.draft_exec[sk][k]) {
+                (void)cudaGraphExecDestroy(im.draft_exec[sk][k]);
+                im.draft_exec[sk][k] = nullptr;
+            }
+        }
+    }
+#endif
     for (size_t i = 0; i < im.owned_dev.size(); ++i) {
         if (im.owned_dev[i]) (void)cudaFree(im.owned_dev[i]);
     }
@@ -2884,6 +3813,7 @@ bool MusaFastDflash2::load(const std::string& dir_path, int device, std::string&
         return fail("MusaFastDflash2: linear shape is not IMMA-U8 eligible");
     }
     sw->use_u4 = musa_fast_df2_u4_enabled();
+    sw->use_u8_g32 = !sw->use_u4 && musa_fast_df2_g32_enabled();
     if (sw->use_u4) {
         auto u4_ok = [](int n_in, int n_out) -> bool { return imma_u4_bytes(n_in, n_out) > 0; };
         if (!u4_ok(TAP_N, N) || !u4_ok(N, DYN_R) || !u4_ok(N, HQ + 2 * KV) ||
@@ -2915,13 +3845,17 @@ bool MusaFastDflash2::load(const std::string& dir_path, int device, std::string&
         if (!fast_df2_bytes_to_f32(raw, e->dtype, e->elements(), f32, err)) return false;
         raw.clear();
         raw.shrink_to_fit();
-        const size_t bytes = imma_u8_bytes(n_in, n_out);
+        const size_t bytes = sw->use_u8_g32 ? fast_df2_u8g32_bytes(n_in, n_out) : imma_u8_bytes(n_in, n_out);
         if (bytes == 0) {
             err = "MusaFastDflash2: ineligible U8 shape for " + name;
             return false;
         }
         std::vector<uint8_t> packed(bytes, 0);
-        imma_pack_u8_rows(f32.data(), packed.data(), n_in, n_out, 0, n_out);
+        if (sw->use_u8_g32) {
+            fast_df2_pack_u8g32_rows(f32.data(), packed.data(), n_in, n_out);
+        } else {
+            imma_pack_u8_rows(f32.data(), packed.data(), n_in, n_out, 0, n_out);
+        }
         void* dev_ptr = nullptr;
         if (!sw->alloc_dev(dev_ptr, bytes, err, name.c_str())) return false;
         if (cudaMemcpy(dev_ptr, packed.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -2933,11 +3867,11 @@ bool MusaFastDflash2::load(const std::string& dir_path, int device, std::string&
         meta.base = dev_ptr;
         meta.n_in = n_in;
         meta.n_out = n_out;
-        meta.n_out_padded = n_out;
-        meta.scales_off = imma_u8_scales_off(n_in, n_out);
-        meta.wsums_off = imma_u8_wsums_off(n_in, n_out);
+        meta.n_out_padded = sw->use_u8_g32 ? imma_pad64(n_out) : n_out;
+        meta.scales_off = sw->use_u8_g32 ? fast_df2_u8g32_meta_off(n_in, n_out) : imma_u8_scales_off(n_in, n_out);
+        meta.wsums_off = sw->use_u8_g32 ? 0u : imma_u8_wsums_off(n_in, n_out);
         meta.total_bytes = bytes;
-        meta.orig_type = 0;
+        meta.orig_type = sw->use_u8_g32 ? kFastDf2U8G32Tag : 0u;
         return true;
     };
 
@@ -2967,13 +3901,18 @@ bool MusaFastDflash2::load(const std::string& dir_path, int device, std::string&
             if (!fast_df2_bytes_to_f32(raw, e->dtype, e->elements(), part_f32, err)) return false;
             f32.insert(f32.end(), part_f32.begin(), part_f32.end());
         }
-        const size_t bytes = imma_u8_bytes(n_in, n_out_tot);
+        const size_t bytes =
+            sw->use_u8_g32 ? fast_df2_u8g32_bytes(n_in, n_out_tot) : imma_u8_bytes(n_in, n_out_tot);
         if (bytes == 0) {
             err = std::string("MusaFastDflash2: ineligible fused U8 shape for ") + label;
             return false;
         }
         std::vector<uint8_t> packed(bytes, 0);
-        imma_pack_u8_rows(f32.data(), packed.data(), n_in, n_out_tot, 0, n_out_tot);
+        if (sw->use_u8_g32) {
+            fast_df2_pack_u8g32_rows(f32.data(), packed.data(), n_in, n_out_tot);
+        } else {
+            imma_pack_u8_rows(f32.data(), packed.data(), n_in, n_out_tot, 0, n_out_tot);
+        }
         void* dev_ptr = nullptr;
         if (!sw->alloc_dev(dev_ptr, bytes, err, label)) return false;
         if (cudaMemcpy(dev_ptr, packed.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -2985,11 +3924,12 @@ bool MusaFastDflash2::load(const std::string& dir_path, int device, std::string&
         meta.base = dev_ptr;
         meta.n_in = n_in;
         meta.n_out = n_out_tot;
-        meta.n_out_padded = n_out_tot;
-        meta.scales_off = imma_u8_scales_off(n_in, n_out_tot);
-        meta.wsums_off = imma_u8_wsums_off(n_in, n_out_tot);
+        meta.n_out_padded = sw->use_u8_g32 ? imma_pad64(n_out_tot) : n_out_tot;
+        meta.scales_off =
+            sw->use_u8_g32 ? fast_df2_u8g32_meta_off(n_in, n_out_tot) : imma_u8_scales_off(n_in, n_out_tot);
+        meta.wsums_off = sw->use_u8_g32 ? 0u : imma_u8_wsums_off(n_in, n_out_tot);
         meta.total_bytes = bytes;
-        meta.orig_type = 0;
+        meta.orig_type = sw->use_u8_g32 ? kFastDf2U8G32Tag : 0u;
         return true;
     };
 
@@ -3683,14 +4623,17 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
         return false;
     }
     fast_df2_fill_embed_kernel<<<(N + 255) / 256, 256, 0, st>>>(im.d_anchor_emb, sw.d_mask_emb, im.h, N, B);
-    fast_df2_rope_table_kernel<<<B, 64, 0, st>>>(s_pos, B, sw.d_rope_inv, im.rt_blk);
 
     ImmaCompactX cx{};
+    uint32_t* g32_u32 = nullptr;
+    FastDf2G32Meta* g32_meta = nullptr;
+    int g32_n_in = 0;
+    int g32_rows = 0;
     auto carve_cx = [&](int n_in, int rows, uint32_t*& x_u32_out, float*& x_scales_out,
                         uint32_t*& x_sums_out) -> bool {
         const size_t need = imma_compact_x_bytes(n_in, rows);
-        if (need == 0 || need > im.scratch_bytes || !im.scratch) {
-            err = "MusaFastDflash2: scratch too small for fused compact quant";
+        if (!im.scratch || need == 0 || need > im.scratch_bytes) {
+            err = "MusaFastDflash2: scratch buffer too small for fused ImmaCompactX";
             return false;
         }
         const size_t codes_b = imma_align16(static_cast<size_t>(rows) * static_cast<size_t>(n_in));
@@ -3706,7 +4649,30 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
         cx.rows = rows;
         return true;
     };
+    auto carve_g32 = [&](int n_in, int rows) -> bool {
+        const size_t need = fast_df2_u8g32_x_bytes(n_in, rows);
+        if (!im.scratch || need == 0 || need > im.scratch_bytes) {
+            err = "MusaFastDflash2: scratch buffer too small for U8_G32";
+            return false;
+        }
+        const size_t codes_b = imma_align16(static_cast<size_t>(rows) * static_cast<size_t>(n_in));
+        auto* base = static_cast<uint8_t*>(im.scratch);
+        g32_u32 = reinterpret_cast<uint32_t*>(base);
+        g32_meta = reinterpret_cast<FastDf2G32Meta*>(base + codes_b);
+        g32_n_in = n_in;
+        g32_rows = rows;
+        return true;
+    };
     auto quant = [&](const float* x, int n_in, int rows) -> bool {
+        if (sw.use_u8_g32) {
+            if (!fast_df2_quant_u8g32(x, n_in, rows, im.scratch, im.scratch_bytes, st, g32_u32, g32_meta)) {
+                err = "MusaFastDflash2: fast_df2_quant_u8g32 failed";
+                return false;
+            }
+            g32_n_in = n_in;
+            g32_rows = rows;
+        return true;
+        }
         if (!imma_quant_compact_u8(x, nullptr, n_in, rows, im.scratch, im.scratch_bytes, st, &cx)) {
             err = "MusaFastDflash2: imma_quant_compact_u8 failed";
             return false;
@@ -3719,6 +4685,11 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
                 err = "MusaFastDflash2: imma_u4_dense_decode_prequant failed";
                 return false;
             }
+        } else if (sw.use_u8_g32) {
+            if (!fast_df2_u8g32_decode_prequant(w8, g32_u32, g32_meta, g32_n_in, g32_rows, y, st, 1.0f)) {
+                err = "MusaFastDflash2: fast_df2_u8g32_decode_prequant failed";
+                return false;
+            }
         } else if (!imma_u8_decode_prequant(w8, cx, y, st, 1.0f)) {
             err = "MusaFastDflash2: imma_u8_decode_prequant failed";
             return false;
@@ -3726,6 +4697,13 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
         return true;
     };
     auto linear_u8 = [&](const ImmaU8Meta& w, float* y) -> bool {
+        if (sw.use_u8_g32) {
+            if (!fast_df2_u8g32_decode_prequant(w, g32_u32, g32_meta, g32_n_in, g32_rows, y, st, 1.0f)) {
+                err = "MusaFastDflash2: fast_df2_u8g32_decode_prequant failed";
+                return false;
+            }
+        return true;
+        }
         if (!imma_u8_decode_prequant(w, cx, y, st, 1.0f)) {
             err = "MusaFastDflash2: imma_u8_decode_prequant failed";
             return false;
@@ -3746,29 +4724,51 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
     float* cx_sc = nullptr;
     uint32_t* cx_su = nullptr;
 
-    if (fuse_q) {
-        if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
-        fast_df2_rms_norm_quant_u8_kernel<<<B, 256, 0, st>>>(im.h, sw.layers[0].input_norm, im.xn,
-                                                             cx_u32, cx_sc, cx_su, N, eps);
-    } else {
-        fast_df2_rms_norm_kernel<<<B, 256, 0, st>>>(im.h, sw.layers[0].input_norm, im.xn, N, eps);
-    }
-    if (!chk_launch("rms_norm l0")) return false;
-
     const int q_groups = (im.cfg.num_heads / im.cfg.num_kv_heads) / 4;
     const int64_t eff_ctx = (win > 0 && s_pos > (int64_t)win) ? (int64_t)win : s_pos;
     const bool use_splitk = (eff_ctx >= 128);
+    const int nd = ndraft;
     profg.mark(1, st);
-    for (int l = 0; l < L; ++l) {
+    auto run_draft_body = [&](bool use_dev_args) -> bool {
+        if (use_dev_args) {
+#if defined(CUDART_VERSION)
+            fast_df2_rope_table_d_kernel<<<B, 64, 0, st>>>(im.d_draft_args, B, sw.d_rope_inv, im.rt_blk);
+#else
+            return false;
+#endif
+        } else {
+            fast_df2_rope_table_kernel<<<B, 64, 0, st>>>(s_pos, B, sw.d_rope_inv, im.rt_blk);
+        }
+        if (fuse_q) {
+            if (sw.use_u8_g32) {
+                if (!carve_g32(N, B)) return false;
+                fast_df2_rms_norm_quant_u8g32_kernel<<<B, 256, 0, st>>>(im.h, sw.layers[0].input_norm, im.xn,
+                                                                        g32_u32, g32_meta, N, eps);
+            } else {
+                if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_rms_norm_quant_u8_kernel<<<B, 256, 0, st>>>(im.h, sw.layers[0].input_norm, im.xn,
+                                                                     cx_u32, cx_sc, cx_su, N, eps);
+            }
+        } else {
+            fast_df2_rms_norm_kernel<<<B, 256, 0, st>>>(im.h, sw.layers[0].input_norm, im.xn, N, eps);
+        }
+        if (!use_dev_args && !chk_launch("rms_norm l0")) return false;
+        for (int l = 0; l < L; ++l) {
         const auto& W = sw.layers[static_cast<size_t>(l)];
         if (!fuse_q) {
             if (!quant(im.xn, N, B)) return false;
         }
         if (!linear(W.attn_conv_proj, W.attn_conv_proj_u4, im.dyn)) return false;
         if (fuse_q) {
-            if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
-            fast_df2_conv_prepare_quant_u8_kernel<<<B, 256, 0, st>>>(
-                im.xn, im.dyn, dyn_stride, W.attn_conv_base, cx_u32, cx_sc, cx_su, N, G);
+            if (sw.use_u8_g32) {
+                if (!carve_g32(N, B)) return false;
+                fast_df2_conv_prepare_quant_u8g32_kernel<<<B, 256, 0, st>>>(
+                    im.xn, im.dyn, dyn_stride, W.attn_conv_base, g32_u32, g32_meta, N, G);
+            } else {
+                if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_conv_prepare_quant_u8_kernel<<<B, 256, 0, st>>>(
+                    im.xn, im.dyn, dyn_stride, W.attn_conv_base, cx_u32, cx_sc, cx_su, N, G);
+            }
         } else {
             fast_df2_conv_prepare_kernel<<<dim3(N / 256, B), 256, 0, st>>>(im.xn, im.dyn, dyn_stride, W.attn_conv_base,
                                                                            im.xc, N, G);
@@ -3779,26 +4779,54 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
             im.qkv, W.q_norm, W.k_norm, im.rt_blk, im.qn, im.kblk, im.v,
             im.cfg.num_heads, im.cfg.num_kv_heads, eps);
         if (use_splitk) {
-            fast_df2_gqa_attn_splitk_part_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups * kFastDf2AttnSplitK), 128, 0, st>>>(
-                im.qn, im.kring[l], im.vring[l], im.kblk, im.v, im.tag,
-                im.attn_part_m, im.attn_part_l, im.attn_part_o, s_pos, epoch_i, kRing, win,
-                im.cfg.num_heads, im.cfg.num_kv_heads, B, causal);
+            if (use_dev_args) {
+#if defined(CUDART_VERSION)
+                fast_df2_gqa_attn_splitk_part_d_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups * kFastDf2AttnSplitK), 128, 0, st>>>(
+                    im.qn, im.kring[l], im.vring[l], im.kblk, im.v, im.tag,
+                    im.attn_part_m, im.attn_part_l, im.attn_part_o, im.d_draft_args, kRing, win,
+                    im.cfg.num_heads, im.cfg.num_kv_heads, B, causal);
+#else
+                return false;
+#endif
+            } else {
+                fast_df2_gqa_attn_splitk_part_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups * kFastDf2AttnSplitK), 128, 0, st>>>(
+                    im.qn, im.kring[l], im.vring[l], im.kblk, im.v, im.tag,
+                    im.attn_part_m, im.attn_part_l, im.attn_part_o, s_pos, epoch_i, kRing, win,
+                    im.cfg.num_heads, im.cfg.num_kv_heads, B, causal);
+            }
             fast_df2_gqa_attn_splitk_merge_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups), 128, 0, st>>>(
                 im.attn_part_m, im.attn_part_l, im.attn_part_o, im.ao,
                 im.cfg.num_heads, im.cfg.num_kv_heads);
         } else {
-            fast_df2_gqa_attn_0spill_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups), 128, 0, st>>>(
-                im.qn, im.kring[l], im.vring[l], im.kblk, im.v, im.tag, im.ao, s_pos, epoch_i, kRing, win,
-                im.cfg.num_heads, im.cfg.num_kv_heads, B, causal);
+            if (use_dev_args) {
+#if defined(CUDART_VERSION)
+                fast_df2_gqa_attn_0spill_d_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups), 128, 0, st>>>(
+                    im.qn, im.kring[l], im.vring[l], im.kblk, im.v, im.tag, im.ao, im.d_draft_args, kRing, win,
+                    im.cfg.num_heads, im.cfg.num_kv_heads, B, causal);
+#else
+                return false;
+#endif
+            } else {
+                fast_df2_gqa_attn_0spill_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups), 128, 0, st>>>(
+                    im.qn, im.kring[l], im.vring[l], im.kblk, im.v, im.tag, im.ao, s_pos, epoch_i, kRing, win,
+                    im.cfg.num_heads, im.cfg.num_kv_heads, B, causal);
+            }
         }
-        if (!chk_launch("attn")) return false;
+        if (!use_dev_args && !chk_launch("attn")) return false;
         if (!quant(im.ao, HQ, B)) return false;
         if (!linear(W.o_proj, W.o_proj_u4, im.o)) return false;
         if (fuse_q) {
-            if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
-            fast_df2_conv_res_rms_quant_u8_kernel<<<B, 256, 0, st>>>(
-                im.o, im.dyn, dyn_stride, W.attn_conv_base + 2 * N, im.h, W.post_attn_norm, im.xn,
-                cx_u32, cx_sc, cx_su, N, G, eps);
+            if (sw.use_u8_g32) {
+                if (!carve_g32(N, B)) return false;
+                fast_df2_conv_res_rms_quant_u8g32_kernel<<<B, 256, 0, st>>>(
+                    im.o, im.dyn, dyn_stride, W.attn_conv_base + 2 * N, im.h, W.post_attn_norm, im.xn,
+                    g32_u32, g32_meta, N, G, eps);
+            } else {
+                if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_conv_res_rms_quant_u8_kernel<<<B, 256, 0, st>>>(
+                    im.o, im.dyn, dyn_stride, W.attn_conv_base + 2 * N, im.h, W.post_attn_norm, im.xn,
+                    cx_u32, cx_sc, cx_su, N, G, eps);
+            }
         } else {
             fast_df2_conv_res_rms_kernel<<<B, 256, 0, st>>>(im.o, im.dyn, dyn_stride, W.attn_conv_base + 2 * N, im.h,
                                                             W.post_attn_norm, im.xn, N, G, eps);
@@ -3806,9 +4834,15 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
         }
         if (!linear(W.mlp_conv_proj, W.mlp_conv_proj_u4, im.dyn)) return false;
         if (fuse_q) {
-            if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
-            fast_df2_conv_prepare_quant_u8_kernel<<<B, 256, 0, st>>>(
-                im.xn, im.dyn, dyn_stride, W.mlp_conv_base, cx_u32, cx_sc, cx_su, N, G);
+            if (sw.use_u8_g32) {
+                if (!carve_g32(N, B)) return false;
+                fast_df2_conv_prepare_quant_u8g32_kernel<<<B, 256, 0, st>>>(
+                    im.xn, im.dyn, dyn_stride, W.mlp_conv_base, g32_u32, g32_meta, N, G);
+            } else {
+                if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_conv_prepare_quant_u8_kernel<<<B, 256, 0, st>>>(
+                    im.xn, im.dyn, dyn_stride, W.mlp_conv_base, cx_u32, cx_sc, cx_su, N, G);
+            }
         } else {
             fast_df2_conv_prepare_kernel<<<dim3(N / 256, B), 256, 0, st>>>(im.xn, im.dyn, dyn_stride, W.mlp_conv_base,
                                                                            im.xc, N, G);
@@ -3816,8 +4850,13 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
         }
         if (!linear(W.gu_proj, W.gu_proj_u4, im.gu)) return false;
         if (fuse_q) {
-            if (!carve_cx(I, B, cx_u32, cx_sc, cx_su)) return false;
-            fast_df2_swiglu_quant_u8_kernel<<<B, 256, 0, st>>>(im.gu, cx_u32, cx_sc, cx_su, I, B);
+            if (sw.use_u8_g32) {
+                if (!carve_g32(I, B)) return false;
+                fast_df2_swiglu_quant_u8g32_kernel<<<B, 256, 0, st>>>(im.gu, g32_u32, g32_meta, I, B);
+            } else {
+                if (!carve_cx(I, B, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_swiglu_quant_u8_kernel<<<B, 256, 0, st>>>(im.gu, cx_u32, cx_sc, cx_su, I, B);
+            }
         } else {
             fast_df2_swiglu_fused_kernel<<<dim3((I + 255) / 256, B), 256, 0, st>>>(im.gu, im.swi, I, B);
             if (!quant(im.swi, I, B)) return false;
@@ -3826,20 +4865,26 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
         const float* next_gamma = (l + 1 < L) ? sw.layers[static_cast<size_t>(l + 1)].input_norm : sw.final_norm;
         float* next_out = (l + 1 < L) ? im.xn : im.fn;
         if (fuse_q && (l + 1 < L)) {
-            if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
-            fast_df2_conv_res_rms_quant_u8_kernel<<<B, 256, 0, st>>>(
-                im.mlp, im.dyn, dyn_stride, W.mlp_conv_base + 2 * N, im.h, next_gamma, next_out,
-                cx_u32, cx_sc, cx_su, N, G, eps);
+            if (sw.use_u8_g32) {
+                if (!carve_g32(N, B)) return false;
+                fast_df2_conv_res_rms_quant_u8g32_kernel<<<B, 256, 0, st>>>(
+                    im.mlp, im.dyn, dyn_stride, W.mlp_conv_base + 2 * N, im.h, next_gamma, next_out,
+                    g32_u32, g32_meta, N, G, eps);
+            } else {
+                if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_conv_res_rms_quant_u8_kernel<<<B, 256, 0, st>>>(
+                    im.mlp, im.dyn, dyn_stride, W.mlp_conv_base + 2 * N, im.h, next_gamma, next_out,
+                    cx_u32, cx_sc, cx_su, N, G, eps);
+            }
         } else {
             fast_df2_conv_res_rms_kernel<<<B, 256, 0, st>>>(im.mlp, im.dyn, dyn_stride, W.mlp_conv_base + 2 * N, im.h,
                                                             next_gamma, next_out, N, G, eps);
         }
-        if (!chk_launch("layer conv_res_rms")) return false;
-    }
+        if (!use_dev_args && !chk_launch("layer conv_res_rms")) return false;
+        }
 
     profg.mark(2, st);
     const float* mask_rows = im.fn + N;
-    const int nd = ndraft;
     if (sw.head_is_u3) {
         if (!imma_u4_dense_decode(sw.head_u4, mask_rows, im.logits, nd, st, im.scratch, im.scratch_bytes, nullptr,
                                   sw.head_scale)) {
@@ -3851,12 +4896,12 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
         fast_df2_head_f32_bf16_kernel<<<dim3(static_cast<unsigned>(sw.head_rows), static_cast<unsigned>(nd)), 256, 0, st>>>(
             static_cast<const uint8_t*>(sw.head_w), is_bf16, mask_rows, im.logits, N, static_cast<int>(sw.head_rows),
             nd, sw.head_scale);
-        if (!chk_launch("head f32/bf16")) return false;
+        if (!use_dev_args && !chk_launch("head f32/bf16")) return false;
     } else {
         strata::kernels::native_quantize_q8_1(mask_rows, im.xq_head, N, nd, st);
         strata::kernels::native_mmvq(static_cast<int>(sw.head_type), sw.head_w, im.xq_head, im.logits, N,
                                      static_cast<int>(sw.head_rows), nd, st);
-        if (!chk_launch("native_mmvq head")) return false;
+        if (!use_dev_args && !chk_launch("native_mmvq head")) return false;
         if (sw.head_scale != 1.0f) {
             const size_t cnt = static_cast<size_t>(nd) * static_cast<size_t>(sw.head_rows);
             const unsigned blocks = static_cast<unsigned>((cnt + 255u) / 256u);
@@ -3889,10 +4934,78 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
         fast_df2_topk16_merge_kernel<<<nd, 256, 0, st>>>(cval, cidx, im.topval, im.toptok);
     }
     profg.mark(6, st);
-    fast_df2_select_kernel<<<1, 256, 0, st>>>(im.hsel, im.topval, im.toptok, sw.pred_cb, sw.succ_cb, 256, nd,
-                                              im.cfg.vocab_size, im.cfg.output_multiplier, im.cfg.logit_softcap,
-                                              anchor, im.out_tok, im.out_prob);
-    if (!chk_launch("select")) return false;
+    if (use_dev_args) {
+#if defined(CUDART_VERSION)
+        fast_df2_select_d_kernel<<<1, 256, 0, st>>>(im.hsel, im.topval, im.toptok, sw.pred_cb, sw.succ_cb, 256, nd,
+                                                    im.cfg.vocab_size, im.cfg.output_multiplier, im.cfg.logit_softcap,
+                                                    im.d_draft_args, im.out_tok, im.out_prob);
+#else
+        return false;
+#endif
+    } else {
+        fast_df2_select_kernel<<<1, 256, 0, st>>>(im.hsel, im.topval, im.toptok, sw.pred_cb, sw.succ_cb, 256, nd,
+                                                  im.cfg.vocab_size, im.cfg.output_multiplier, im.cfg.logit_softcap,
+                                                  anchor, im.out_tok, im.out_prob);
+    }
+    if (!use_dev_args && !chk_launch("select")) return false;
+    return true;
+    };
+
+#if defined(CUDART_VERSION)
+    bool did_graph = false;
+    const bool want_graph = musa_fast_df2_graph_enabled() && !im.draft_graph_disabled && !profg.on &&
+                            im.h_draft_args && im.d_draft_args && fuse_q && sw.head_is_u3 &&
+                            (B == 8) && (nd >= 1 && nd <= 7);
+    if (want_graph) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+            const int sk = use_splitk ? 1 : 0;
+            const int slot_k = nd - 1;
+            im.h_draft_args->anchor_pos = s_pos;
+            im.h_draft_args->epoch = epoch_i;
+            im.h_draft_args->anchor_tok = anchor;
+            if (cudaMemcpyAsync(im.d_draft_args, im.h_draft_args, sizeof(FastDf2DraftArgs),
+                                cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                (void)cudaGetLastError();
+                err = "MusaFastDflash2: draft_args upload failed";
+                return false;
+            }
+            if (!im.draft_exec[sk][slot_k]) {
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t gx = nullptr;
+                if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    const bool body_ok = run_draft_body(true);
+                    const cudaError_t end_e = cudaStreamEndCapture(st, &gr);
+                    if (body_ok && end_e == cudaSuccess && gr != nullptr &&
+                        cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0) == cudaSuccess && gx != nullptr) {
+                        im.draft_exec[sk][slot_k] = gx;
+                    } else {
+                        (void)cudaGetLastError();
+                        im.draft_graph_disabled = true;
+                        if (gx) (void)cudaGraphExecDestroy(gx);
+                    }
+                    if (gr) (void)cudaGraphDestroy(gr);
+                } else {
+                    (void)cudaGetLastError();
+                    im.draft_graph_disabled = true;
+                }
+            }
+            if (im.draft_exec[sk][slot_k]) {
+                if (cudaGraphLaunch(im.draft_exec[sk][slot_k], st) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    err = "MusaFastDflash2: cudaGraphLaunch failed";
+                    return false;
+                }
+                did_graph = true;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    if (!did_graph && !run_draft_body(false)) return false;
+#else
+    if (!run_draft_body(false)) return false;
+#endif
     profg.mark(4, st);
 
     if (im.async_enqueue_only) {
