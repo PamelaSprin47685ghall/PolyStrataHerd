@@ -2971,10 +2971,12 @@ static inline bool musa_fast_df2_fuse_quant_enabled() noexcept {
     std::abort();
 }
 
-// Wave X50 (Bug #3 fix): Fail-closed toggle for per-32-element blockwise U8_G32 IMMA (default true).
+// Wave X50: Fail-closed toggle for per-32-element blockwise U8_G32 IMMA.
+// Default OFF (opt-in =1): x55 S80 A/B showed per-row U8 is 1.34 ms/call faster (6.311 vs 7.651 ms)
+// and higher acceptance on code (75.0% vs 71.2%) and doc288 (64.7% vs 62.9%); G32 only led on math.
 static inline bool musa_fast_df2_g32_enabled() noexcept {
     const char* v = std::getenv("HERD_MUSA_FAST_DF2_G32");
-    if (!v || v[0] == '\0') return true;
+    if (!v || v[0] == '\0') return false;
     if (v[0] == '1' && v[1] == '\0') return true;
     if (v[0] == '0' && v[1] == '\0') return false;
     std::fprintf(stderr,

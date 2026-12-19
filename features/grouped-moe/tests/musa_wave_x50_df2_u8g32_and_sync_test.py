@@ -114,8 +114,8 @@ def compile_cached_cpp(code: str, tag: str) -> pathlib.Path:
 # =============================================================================
 
 ENV_CCT_ROWS: Tuple[Tuple[str, Optional[str], Optional[int]], ...] = (
-    ("unset_default_on", None, 1),
-    ("empty_default_on", "", 1),
+    ("unset_default_off", None, 0),
+    ("empty_default_off", "", 0),
     ("explicit_1", "1", 1),
     ("explicit_0", "0", 0),
     ("bad_2", "2", None),
@@ -733,8 +733,16 @@ def audit_r3_seams(seams_clean: str) -> List[str]:
         errs.append("E_BACKUP_OVERFLOW_SILENT")
 
     # 6. Bug #4C: on_eval_done must NOT advance valid_hi when !in_read_ && n > kMaxRows.
-    if evd is not None and not re.search(r"else\s*\{\s*st->df2_stage_error\s*=\s*true;\s*\}", evd):
-        errs.append("E_EVAL_LARGE_N_VALID_HI_LEAK")
+    if evd is not None:
+        if "const bool g1_ring_before = (self && self->df2_ring_dirty_);" not in evd:
+            errs.append("E_EVAL_G1_RING_BEFORE_MISSING")
+        if not re.search(
+            r"else\s+if\s*\(\s*\(\s*st->g0_n_taps\s*<\s*self->df2_->n_taps\(\)\s*\?\s*g1_ring_before\s*:\s*true\s*\)\s*&&\s*\(\s*st->g0_n_taps\s*==\s*0\s*\|\|\s*g0_ring_before\s*\)\s*\)",
+            evd,
+        ):
+            errs.append("E_EVAL_LARGE_N_RING_CHECK_MISSING")
+        if not re.search(r"else\s*\{\s*st->df2_stage_error\s*=\s*true;\s*\}", evd):
+            errs.append("E_EVAL_LARGE_N_VALID_HI_LEAK")
 
     # 7. Bug #4 safe clear on from>=1 -> to==0.
     csq = extract_function(seams_clean, "musa_q4_on_copy_seq")
@@ -777,8 +785,8 @@ class TestWaveX50Df2U8G32AndSync(unittest.TestCase):
             return src.replace(fn, fn.replace(old, new, 1), 1)
 
         hip_mutants: Sequence[Tuple[str, str, Callable[[str], str]]] = (
-            ("M01_ENV_DEFAULT_OFF", "R1",
-             lambda s: rep_fn(s, "musa_fast_df2_g32_enabled", "return true;", "return false;")),
+            ("M01_ENV_DEFAULT_ON", "R1",
+             lambda s: rep_fn(s, "musa_fast_df2_g32_enabled", "return false;", "return true;")),
             ("M02_ENV_NO_ABORT", "R1",
              lambda s: rep_fn(s, "musa_fast_df2_g32_enabled", "std::abort();", "return false;")),
             ("M03_WRONG_524288_BIAS", "R2",
@@ -825,8 +833,8 @@ class TestWaveX50Df2U8G32AndSync(unittest.TestCase):
                               "slot_df2->context(nullptr, 0, cur.pending_pos0,")),
             ("M15_EVAL_LARGE_N_ADVANCES_VALID_HI",
              lambda s: rep_fn(s, "musa_q4_on_eval_done",
-                              "st->df2_stage_error = true;\n            }",
-                              "musa_df2_record_stage_range(st, pos0, int64_t(n));\n            }")),
+                              "else if ((st->g0_n_taps < self->df2_->n_taps() ? g1_ring_before : true) &&",
+                              "else if (true &&")),
             ("M16_BEAT_DROP_DRAIN_FLUSH",
              lambda s: rep_fn(s, "musa_sym_pp_bgen_df2_tiktok",
                               "slot_df2->context(backup, drain_rows, cur.pending_pos0,",

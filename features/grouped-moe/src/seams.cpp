@@ -15385,6 +15385,7 @@ void musa_q4_on_eval_done(Qwen4* self, int64_t pos0, int n) {
     // h_df2_ring_ by musa_q4_layer_tail, so landing's GPU0 columns and
     // d_g0_tap_cur are stale and must not overwrite the ring.
     const bool g0_ring_before = (st && st->g0_ring_dirty);
+    const bool g1_ring_before = (self && self->df2_ring_dirty_);
     if (st && st->g0_ring_dirty) musa_df2_adopt_gpu0_ring(self, st);
     if (!st || !st->fast_df2 || !self || !self->df2_ || n <= 0) {
         original_q4_on_eval_done(self, pos0, n);
@@ -15404,8 +15405,16 @@ void musa_q4_on_eval_done(Qwen4* self, int64_t pos0, int n) {
                     if (!musa_df2_stage_gpu0_eval_taps(st, pos0, n)) st->df2_stage_error = true;
                 }
                 musa_df2_record_stage_range(st, pos0, int64_t(n));
+            } else if ((st->g0_n_taps < self->df2_->n_taps() ? g1_ring_before : true) &&
+                       (st->g0_n_taps == 0 || g0_ring_before)) {
+                // eval_all_logits / large eval (n > kMaxRows) bypasses landing() and D2H-writes h_df2_ring_ directly.
+                if (g1_ring_before) {
+                    (void)cudaStreamSynchronize(static_cast<cudaStream_t>(self->st_));
+                    self->df2_ring_dirty_ = false;
+                }
+                musa_df2_record_stage_range(st, pos0, int64_t(n));
             } else {
-                // n > kMaxRows bypassed landing ring write: do not advance valid_hi!
+                // n > kMaxRows bypassed both landing and host ring D2H: do not advance valid_hi!
                 st->df2_stage_error = true;
             }
         } else {
