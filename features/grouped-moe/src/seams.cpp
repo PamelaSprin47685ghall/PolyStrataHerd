@@ -1747,6 +1747,26 @@ void musa_fill_expert_cache(Engine* e) {
         const char* v = std::getenv("HERD_MUSA_IMMA_EXPERTS");
         return !(v && v[0] == '0');
     }();
+    // For blk.40-only GPU0 draft mini-engines (lo_ == n_layer_, n_moe_ == 1), upstream
+    // Engine::alloc() skips d_ids_/d_wts_/d_slots_ because mmq_ is null. Pre-allocate them
+    // before the entry check so dr0->load() runs IMMA U4 packing, musa_upload_draft_slots(),
+    // and gm::imma_register_u4_experts() (tracked & freed by Engine::~Engine()).
+    if (experts_u4_on && e && e->opt_.gpu_experts && !e->opt_.dump &&
+        e->draft_ && e->lo_ == e->n_layer_ && e->n_moe_ == 1 &&
+        (!e->d_slots_ || !e->d_ids_ || !e->d_wts_)) {
+        const size_t rr = size_t(std::max(1, e->card_rows()));
+        if (!e->d_ids_) {
+            e->d_ids_ = static_cast<int32_t*>(e->dmalloc(rr * sizeof(int32_t), "gpu0 draft d_ids"));
+        }
+        if (!e->d_wts_) {
+            e->d_wts_ = static_cast<float*>(e->dmalloc(rr * sizeof(float), "gpu0 draft d_wts"));
+        }
+        if (!e->d_slots_) {
+            const size_t nslots = size_t(std::max(1, e->n_layer_)) * size_t(std::max(1, e->n_expert_));
+            e->d_slots_ = static_cast<void**>(e->dmalloc(nslots * sizeof(void*), "gpu0 draft d_slots"));
+            (void)cudaMemset(e->d_slots_, 0, nslots * sizeof(void*));
+        }
+    }
     if (!experts_u4_on || !e || !e->opt_.gpu_experts || e->opt_.dump ||
         !e->d_slots_ || !e->d_ids_ || !e->d_wts_ ||
         e->n_moe_ <= 0 || e->expert_cap_ >= 0 ||
@@ -3370,8 +3390,30 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
                 g_moe_xn_cache.rows == rows &&
                 g_moe_xn_cache.routed_done_layer == index &&
                 g_moe_xn_cache.routed_parity_rank == parity_rank_mc;
+            static const bool moe_prune_active = []() {
+                const char* tk = std::getenv("HERD_MUSA_MOE_TOPK");
+                const char* th = std::getenv("HERD_MUSA_MOE_PROB_THRESH");
+                int max_k = 8;
+                if (tk && tk[0]) {
+                    char* end = nullptr;
+                    const long k = std::strtol(tk, &end, 10);
+                    if (end != tk && *end == '\0') {
+                        max_k = int(k < 1 ? 1 : (k > 8 ? 8 : k));
+                    }
+                }
+                float prob_thresh = 0.0f;
+                if (th && th[0]) {
+                    char* end = nullptr;
+                    const float t = std::strtof(th, &end);
+                    if (end != th && *end == '\0' && std::isfinite(t) && t > 0.0f) {
+                        prob_thresh = t;
+                    }
+                }
+                return max_k < 8 || prob_thresh > 0.0f;
+            }();
             const bool can_inline_route =
                 !already_routed &&
+                !moe_prune_active &&
                 (!split_parity_active || (rows == 1 && !u4e->is_u3)) &&
                 ds && ds_bytes >= (size_t(1) << 20) && is_qwen4 &&
                 e->n_used_ == 8 && e->n_expert_ >= 8 && e->n_expert_ <= 256 &&
@@ -3418,7 +3460,7 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
                     !split_parity_active && musa_down_combine_enabled(g_allow_defer_moe_combine) && q4_dc &&
                     (rows == 1 || rows == 2) && sh_app != nullptr &&
                     q4_dc->n_embd_ == 2048 && q4_dc->hc_ == 4 && e->n_used_ == 8 &&
-                    e->moe_sum_later(rows) && !e->opt_.dump && !has_df2_tap &&
+                    e->moe_sum_later(rows) && !e->opt_.dump && []() noexcept { static const bool on = []() noexcept { const char* p = std::getenv("HERD_MUSA_LAYER_DUMP_POS"); return p && p[0] != 0; }(); return !on; }() && !has_df2_tap &&
                     q4_dc->r_ && q4_dc->sg_ && e->d_wts_ && q4_dc->gr_inj_ffn_;
                 const gm::ImmaU4DownCombine dc_desc =
                     can_down_combine
@@ -9756,6 +9798,86 @@ bool sym_pp_window_stage0(Engine* e0, const int32_t* tokens, int t, float* host_
         for (int il = e0->lo_; il < e0->hi_; ++il) wkey.push_back(e0->head_key(il, t));
     }
 
+    static const bool prof_w0 = [] {
+        const char* v = std::getenv("HERD_MUSA_PROFILE_STAGE");
+        return v && v[0] == '3';
+    }();
+    static std::atomic<int> prof_w0_cnt[5]{};
+    const bool do_prof_w0 = prof_w0 && t >= 2 && t <= 4 &&
+                            (prof_w0_cnt[t].fetch_add(1, std::memory_order_relaxed) + 1) == 5;
+    if (do_prof_w0) {
+        cudaEvent_t ev[6];
+        for (int k = 0; k < 6; ++k) cudaEventCreate(&ev[k]);
+        double t_gdn = 0.0, t_qsa = 0.0, t_moe = 0.0, t_tail = 0.0;
+        struct WholeRecGuard {
+            bool& on;
+            bool prev;
+            ~WholeRecGuard() { on = prev; }
+        } wrg{e0->whole_rec_, e0->whole_rec_};
+        DeferMoeCombineGuard dmcg{};
+        auto* q4_0 = dynamic_cast<Qwen4*>(e0);
+        e0->whole_rec_ = true;
+        e0->moe_left_ = false;
+        e0->moe_left_scale_ = nullptr;
+        cudaEventRecord(ev[4], st0);
+        for (int il = e0->lo_; il < e0->hi_; il = e0->next_layer(il)) {
+            Layer& L = e0->layers_[size_t(il)];
+            cudaEventRecord(ev[0], st0);
+            e0->layer_head(L, il, t);
+            cudaEventRecord(ev[1], st0);
+            herd_layer_dump_rows(e0, il, "ffn_in", e0->xn_, e0->n_embd_, nullptr, e0->pos_, t);
+            if (!L.moe) {
+                cudaEventSynchronize(ev[1]);
+                float dt = 0.0f;
+                cudaEventElapsedTime(&dt, ev[0], ev[1]);
+                if ((il & 3) == 3) t_qsa += dt; else t_gdn += dt;
+                continue;
+            }
+            const int nxt = e0->next_layer(il);
+            const bool is_g0_tap = g0_has_df2_tap && musa_df2_g0_is_tap_layer(e0, il);
+            const bool allow_defer =
+                (q4_0 != nullptr && nxt < e0->hi_ && nxt < int(q4_0->blocks_.size()) &&
+                 !q4_0->blocks_[size_t(nxt)].has_ple && !q4_0->df2_ && !is_g0_tap && !q4_0->opt_.dump);
+            if (t * e0->n_used_ <= e0->card_rows()) {
+                e0->moe_shared(L, il, t);
+                g_allow_defer_moe_combine = allow_defer;
+                e0->moe_card(L, il, t, false, -1, 0, false);
+                cudaEventRecord(ev[2], st0);
+                e0->layer_tail(L, il, t);
+                g_allow_defer_moe_combine = false;
+                cudaEventRecord(ev[3], st0);
+                cudaEventSynchronize(ev[3]);
+                float d_head = 0.0f, d_moe = 0.0f, d_tail = 0.0f;
+                cudaEventElapsedTime(&d_head, ev[0], ev[1]);
+                cudaEventElapsedTime(&d_moe, ev[1], ev[2]);
+                cudaEventElapsedTime(&d_tail, ev[2], ev[3]);
+                if ((il & 3) == 3) t_qsa += d_head; else t_gdn += d_head;
+                t_moe += d_moe;
+                t_tail += d_tail;
+            } else {
+                sym_pp_window_moe_layer(e0, L, il, t, allow_defer);
+                cudaEventRecord(ev[3], st0);
+                cudaEventSynchronize(ev[3]);
+                float d_head = 0.0f, d_moe = 0.0f;
+                cudaEventElapsedTime(&d_head, ev[0], ev[1]);
+                cudaEventElapsedTime(&d_moe, ev[1], ev[3]);
+                if ((il & 3) == 3) t_qsa += d_head; else t_gdn += d_head;
+                t_moe += d_moe;
+            }
+            const int r_stride0 = q4_0 ? (e0->n_embd_ * q4_0->hc_) : e0->n_embd_;
+            herd_layer_dump_rows(e0, il, "resid_post", e0->r_, r_stride0, nullptr, e0->pos_, t);
+            herd_layer_dump_rows(e0, il, "moe_out", e0->fo_, e0->n_embd_, nullptr, e0->pos_, t);
+        }
+        flush_pending_moe_combine();
+        cudaEventRecord(ev[5], st0);
+        cudaEventSynchronize(ev[5]);
+        float t_all = 0.0f;
+        cudaEventElapsedTime(&t_all, ev[4], ev[5]);
+        std::fprintf(stderr,
+                     "[herd-prof-w0] t=%d lo=%d hi=%d total=%.3f gdn=%.3f qsa=%.3f moe=%.3f ltail=%.3f\n",
+                     t, e0->lo_, e0->hi_, t_all, t_gdn, t_qsa, t_moe, t_tail);
+        for (int k = 0; k < 6; ++k) cudaEventDestroy(ev[k]);
+    } else
     sym_pp_exec_graph(e0, wkey, whole_ok, [&] {
         struct WholeRecGuard {
             bool& on;
@@ -9880,6 +10002,98 @@ bool sym_pp_window_stage1(Engine* e1, const int32_t* tokens, int t, bool picks,
         for (int il = e1->lo_; il < e1->hi_; ++il) wkey.push_back(e1->head_key(il, t));
     }
 
+    static const bool prof_w1 = [] {
+        const char* v = std::getenv("HERD_MUSA_PROFILE_STAGE");
+        return v && v[0] == '3';
+    }();
+    static std::atomic<int> prof_w1_cnt[5]{};
+    const bool do_prof_w1 = prof_w1 && t >= 2 && t <= 4 &&
+                            (prof_w1_cnt[t].fetch_add(1, std::memory_order_relaxed) + 1) == 5;
+    if (do_prof_w1) {
+        cudaEvent_t ev[7];
+        for (int k = 0; k < 7; ++k) cudaEventCreate(&ev[k]);
+        double t_gdn = 0.0, t_qsa = 0.0, t_moe = 0.0, t_tail = 0.0;
+        struct WholeRecGuard {
+            bool& on;
+            bool prev;
+            ~WholeRecGuard() { on = prev; }
+        } wrg{e1->whole_rec_, e1->whole_rec_};
+        DeferMoeCombineGuard dmcg{};
+        auto* q4_1 = dynamic_cast<Qwen4*>(e1);
+        e1->whole_rec_ = true;
+        e1->moe_left_ = false;
+        e1->moe_left_scale_ = nullptr;
+        cudaEventRecord(ev[4], st1);
+        for (int il = e1->lo_; il < e1->hi_; il = e1->next_layer(il)) {
+            Layer& L = e1->layers_[size_t(il)];
+            cudaEventRecord(ev[0], st1);
+            e1->layer_head(L, il, t);
+            cudaEventRecord(ev[1], st1);
+            herd_layer_dump_rows(e1, il, "ffn_in", e1->xn_, e1->n_embd_, nullptr, e1->pos_, t);
+            if (!L.moe) {
+                cudaEventSynchronize(ev[1]);
+                float dt = 0.0f;
+                cudaEventElapsedTime(&dt, ev[0], ev[1]);
+                if ((il & 3) == 3) t_qsa += dt; else t_gdn += dt;
+                continue;
+            }
+            const int nxt = e1->next_layer(il);
+            const bool is_df2_tap =
+                (q4_1 != nullptr && q4_1->df2_ != nullptr &&
+                 il < int(q4_1->df2_tap_slot_.size()) && q4_1->df2_tap_slot_[size_t(il)] >= 0);
+            const bool allow_defer =
+                (q4_1 != nullptr && !is_df2_tap && !q4_1->opt_.dump &&
+                 (nxt < e1->hi_ ? (nxt < int(q4_1->blocks_.size()) && !q4_1->blocks_[size_t(nxt)].has_ple) : true));
+            if (t * e1->n_used_ <= e1->card_rows()) {
+                e1->moe_shared(L, il, t);
+                g_allow_defer_moe_combine = allow_defer;
+                e1->moe_card(L, il, t, false, -1, 0, false);
+                cudaEventRecord(ev[2], st1);
+                e1->layer_tail(L, il, t);
+                g_allow_defer_moe_combine = false;
+                cudaEventRecord(ev[3], st1);
+                cudaEventSynchronize(ev[3]);
+                float d_head = 0.0f, d_moe = 0.0f, d_tail = 0.0f;
+                cudaEventElapsedTime(&d_head, ev[0], ev[1]);
+                cudaEventElapsedTime(&d_moe, ev[1], ev[2]);
+                cudaEventElapsedTime(&d_tail, ev[2], ev[3]);
+                if ((il & 3) == 3) t_qsa += d_head; else t_gdn += d_head;
+                t_moe += d_moe;
+                t_tail += d_tail;
+            } else {
+                sym_pp_window_moe_layer(e1, L, il, t, allow_defer);
+                cudaEventRecord(ev[3], st1);
+                cudaEventSynchronize(ev[3]);
+                float d_head = 0.0f, d_moe = 0.0f;
+                cudaEventElapsedTime(&d_head, ev[0], ev[1]);
+                cudaEventElapsedTime(&d_moe, ev[1], ev[3]);
+                if ((il & 3) == 3) t_qsa += d_head; else t_gdn += d_head;
+                t_moe += d_moe;
+            }
+            const int r_stride1 = q4_1 ? (e1->n_embd_ * q4_1->hc_) : e1->n_embd_;
+            herd_layer_dump_rows(e1, il, "resid_post", e1->r_, r_stride1, nullptr, e1->pos_, t);
+            herd_layer_dump_rows(e1, il, "moe_out", e1->fo_, e1->n_embd_, nullptr, e1->pos_, t);
+        }
+        cudaEventRecord(ev[5], st1);
+        e1->output_rows(0, t, e1->xn_);
+        flush_pending_moe_combine();
+        if (e1->draft_ && e1->draft_h_from_residual() && e1->hn_) {
+            const size_t dh = size_t(e1->draft_h_floats());
+            (void)cudaMemcpyAsync(e1->hn_ + dh, e1->r_, size_t(t) * dh * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, st1);
+        }
+        sym_pp_gpu1_tail_logits(e1, t, picks, /*eval_logits_dst=*/false, st1, out_row_off, split_lmhead,
+                                nullptr, e1->pos_, nullptr);
+        cudaEventRecord(ev[6], st1);
+        cudaEventSynchronize(ev[6]);
+        float t_lmhead = 0.0f, t_all = 0.0f;
+        cudaEventElapsedTime(&t_lmhead, ev[5], ev[6]);
+        cudaEventElapsedTime(&t_all, ev[4], ev[6]);
+        std::fprintf(stderr,
+                     "[herd-prof-w1] t=%d lo=%d hi=%d total=%.3f gdn=%.3f qsa=%.3f moe=%.3f ltail=%.3f lmhead=%.3f\n",
+                     t, e1->lo_, e1->hi_, t_all, t_gdn, t_qsa, t_moe, t_tail, t_lmhead);
+        for (int k = 0; k < 7; ++k) cudaEventDestroy(ev[k]);
+    } else
     sym_pp_exec_graph(e1, wkey, whole_ok, [&] {
         struct WholeRecGuard {
             bool& on;
@@ -15807,21 +16021,43 @@ bool musa_gpu0_draft_init(Engine* e0, const Options& o) noexcept {
         }
 
         const int il = dr0->n_layer_;
+        const bool p_draft = dr0->draft_;
+        const bool p_cached = dr0->all_cached();
+        const bool p_dev = (dr0->device_ == 0);
+        const bool p_il = (il == q4_1->n_layer_);
+        const bool p_bounds = (il >= 0 && il < int(dr0->layers_.size()) && il < int(dr0->blocks_.size()));
+        const bool p_moe = p_bounds && dr0->layers_[size_t(il)].moe;
+        const bool p_hn = (dr0->hn_ != nullptr);
+        const bool p_dpicks = (dr0->d_picks_ != nullptr);
+        const bool p_hpicks = (dr0->h_picks_ != nullptr);
+        const bool p_dids = (dr0->d_ids_ != nullptr);
+        const bool p_dwts = (dr0->d_wts_ != nullptr);
+        const bool p_dslots = (dr0->d_slots_ != nullptr);
+        const bool p_hc = (dr0->hc_dim_ == q4_1->hc_dim_);
+        const bool p_seq = (dr0->sequences() == q4_1->sequences());
+        const bool p_kvrs = (dr0->kv_rs_ == 0);
+        const auto* u4_exp = p_bounds ? gm::imma_lookup_u4_experts(dr0.get(), il) : nullptr;
+        const bool p_u4_exp = (u4_exp != nullptr);
+        const bool p_slots = p_bounds && (musa_layer_slots(dr0.get(), il) != nullptr);
+        const bool p_u4_out = (gm::imma_lookup_u4_dense(dr0->output_.p) != nullptr);
         const bool ok =
-            dr0->draft_ && dr0->all_cached() &&
-            dr0->device_ == 0 && il == q4_1->n_layer_ &&
-            il >= 0 && il < int(dr0->layers_.size()) && il < int(dr0->blocks_.size()) &&
-            dr0->layers_[size_t(il)].moe &&
-            dr0->hn_ && dr0->d_picks_ && dr0->h_picks_ &&
-            dr0->d_ids_ && dr0->d_wts_ && dr0->d_slots_ &&
-            dr0->hc_dim_ == q4_1->hc_dim_ &&
-            dr0->sequences() == q4_1->sequences() &&
-            dr0->kv_rs_ == 0 &&
-            gm::imma_lookup_u4_experts(dr0.get(), il) != nullptr &&
-            musa_layer_slots(dr0.get(), il) != nullptr &&
-            gm::imma_lookup_u4_dense(dr0->output_.p) != nullptr;
+            p_draft && p_cached && p_dev && p_il && p_bounds && p_moe &&
+            p_hn && p_dpicks && p_hpicks && p_dids && p_dwts && p_dslots &&
+            p_hc && p_seq && p_kvrs && p_u4_exp && p_slots && p_u4_out;
         if (!ok) {
-            std::fprintf(stderr, "[herd-sym-pp] GPU0 blk.40 mini-engine validation failed; falling back to GPU1 draft\n");
+            const int exp_total = std::max(0, dr0->n_moe_) * std::max(0, dr0->n_expert_);
+            const int exp_is_u3 = u4_exp ? (u4_exp->is_u3 ? 1 : 0) : -1;
+            std::fprintf(
+                stderr,
+                "[herd-sym-pp] GPU0 blk.40 mini-engine validation failed "
+                "(draft=%d all_cached=%d cached=%d/%d dev=%d il_eq=%d bounds=%d moe=%d "
+                "hn=%d d_picks=%d h_picks=%d d_ids=%d d_wts=%d d_slots=%d "
+                "hc_eq=%d seq_eq=%d kv_rs0=%d u4_exp=%d u4_exp_is_u3=%d layer_slots=%d u4_out=%d); "
+                "falling back to GPU1 draft\n",
+                int(p_draft), int(p_cached), dr0->cached_, exp_total, int(p_dev), int(p_il),
+                int(p_bounds), int(p_moe), int(p_hn), int(p_dpicks), int(p_hpicks),
+                int(p_dids), int(p_dwts), int(p_dslots), int(p_hc), int(p_seq),
+                int(p_kvrs), int(p_u4_exp), exp_is_u3, int(p_slots), int(p_u4_out));
             dr0.reset();
             return false;
         }
@@ -17066,7 +17302,7 @@ bool sym_pp_packed_mtp_stage0(Engine* e0, const int* seqs, const int32_t* const*
         return v && v[0] == '3';
     }();
     static std::atomic<int> prof_p0_cnt[17]{};
-    const bool do_prof_p0 = prof_packed0 && (tot_rows == 4 || tot_rows == 8 || tot_rows == 16) &&
+    const bool do_prof_p0 = prof_packed0 && (tot_rows == 2 || tot_rows == 4 || tot_rows == 8 || tot_rows == 16) &&
                             prof_p0_cnt[tot_rows].fetch_add(1, std::memory_order_relaxed) == 4;
     if (do_prof_p0) {
         cudaEvent_t ev[8];
@@ -19180,7 +19416,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
     const int b2_hybrid_req_wlen = musa_b2_hybrid_max_wlen();
     const int b2_hybrid_mtp_steps = musa_b2_mtp_steps();
     int b2_hybrid_max_wlen = 0;
-    if (b2_hybrid_req_wlen >= 4 && (N == 2) && !b2_split_draft_env && !gm::sym_pp_gpu0_draft_enabled_by_env()) {
+    if (b2_hybrid_req_wlen >= 4 && (N == 2) && !b2_split_draft_env) {
         for (int w = b2_hybrid_req_wlen; w >= 3; --w) {
             if (b2_window_capacity_ok(w) && e1->wlogits_rows_ >= w + b2_hybrid_mtp_steps) {
                 b2_hybrid_max_wlen = w;
@@ -19194,7 +19430,9 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                             : (b2_hybrid_ready
                                    ? b2_hybrid_max_wlen
                                    : (b2_suffix_mtp_ready ? (2 + b2_suffix_max_extra) : 2));
-    constexpr int kDr1Dst = 4;
+    const int kDr1Dst = dr0_dst + 1;
+    const int kDr2Dst = dr0_dst + 2;
+    const bool b2_wlen4_ready = b2_hybrid_ready && b2_hybrid_mtp_steps >= 3 && b2_hybrid_max_wlen >= 4;
     const bool use_multi_snap = b2_wlen3_ready || b2_suffix_mtp_ready || b2_hybrid_ready;
 
     std::vector<TikMtpSlot> S(static_cast<size_t>(N));
@@ -19342,14 +19580,16 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
     const int dr = std::max(1, std::min(e1->draft_rows(), e1->n_vocab_));
 
     // Wave CDM-11: Optional GPU0 blk.40 mini-engine (HERD_MUSA_B2_GPU0_DRAFT=1) overlapping wait_dr=1.64ms.
-    // Strictly gated to N==2, non-wlen3, non-suffix_mtp, non-split_draft so GPU1 launches stage1(nxt) with 0 ms draft bubble
-    // while GPU0 serializes keep_gpu0(cur) -> recv_hn -> e_dr0 DRW2/DRFT -> stage0(cur) via same-card events.
-    Qwen4* q4_dr0 = (N == 2 && !b2_wlen3_ready && !b2_split_draft_env && !b2_suffix_mtp_ready && q4_1)
+    // Strictly gated to N==2, non-suffix_mtp, non-split_draft so GPU1 launches stage1(nxt) with 0 ms draft bubble
+    // while GPU0 serializes keep_gpu0(cur) -> recv_hn -> e_dr0 DRW2/DRFT (1- or 2-step) -> stage0(cur) via same-card events.
+    Qwen4* q4_dr0 = (N == 2 && !b2_split_draft_env && !b2_suffix_mtp_ready && q4_1)
                         ? musa_gpu0_draft_lookup(&e0)
                         : nullptr;
     bool use_gpu0_draft = (q4_dr0 != nullptr && q4_dr0->st_ != nullptr &&
                            q4_dr0->d_picks_ != nullptr && q4_dr0->h_picks_ != nullptr &&
-                           q4_dr0->wlogits_rows_ > dr0_dst);
+                           q4_dr0->wlogits_rows_ > dr0_dst &&
+                           (!b2_wlen3_ready || (dr0_dst + 1 == kDr1Dst && q4_dr0->wlogits_rows_ > kDr1Dst)) &&
+                           (!b2_wlen4_ready || (dr0_dst + 2 == kDr2Dst && q4_dr0->wlogits_rows_ > kDr2Dst)));
     cudaStream_t st_dr0 = use_gpu0_draft ? static_cast<cudaStream_t>(q4_dr0->st_) : nullptr;
     cudaEvent_t ev_st0_done = nullptr;
     cudaEvent_t ev_dr0 = nullptr;
@@ -20120,35 +20360,157 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 dr0_drw2_dirty[cur] = false;
 
                 bool drw2_ok = false;
+                bool dr0_fused_2step_ok = false;
+                bool dr0_fused_3step_ok = false;
                 bool has_dr = false;
                 int32_t g_next = -1;
-                const bool try_drw2 = want_next_cur && kept_cur == 2 && S[size_t(cur)].wlen == 2 &&
-                                      (q4_dr0->ahead_pos_ == pos_old) &&
-                                      (S[size_t(cur)].toks[0] == q4_dr0->ahead_tok_) &&
-                                      can_guess_next(sl_cur, pos_old + 2);
-                if (try_drw2) {
-                    drw2_ok = sym_pp_draft_rows1_step0_fused_argmax(
-                        q4_dr0, S[size_t(cur)].toks[1], sl_cur.next,
-                        q4_dr0->d_picks_ + dr0_dst, q4_dr0->h_picks_ + dr0_dst, dr0_dst, mb_cur,
-                        /*split_blocks=*/0, /*need_own=*/false);
-                    if (drw2_ok) {
-                        prof.record_draft(bp::Draft::drw2);
-                        q4_dr0->pos_ = pos_old + 2;
-                        q4_dr0->ahead_pos_ = pos_old + 2;
-                        q4_dr0->ahead_tok_ = sl_cur.next;
-                        q4_dr0->win_ = 0;
-                        dr0_drw2_dirty[cur] = true;
-                        bgen_check_cuda(cudaEventRecord(ev_dr0, st_dr0), "record GPU0 DRW2 completion");
-                        has_dr = true;
+                int32_t g_next2 = -1;
+                int32_t g_next3 = -1;
+                const bool want_wlen4_cur = b2_wlen4_ready && want_next_cur &&
+                                            can_guess_k(sl_cur, S[size_t(cur)].seq, pos_after, 3);
+                const bool want_wlen3_cur = b2_wlen3_ready && want_next_cur &&
+                                            S[size_t(cur)].use_wlen3 && can_guess_step2(sl_cur, pos_after);
+                if (want_wlen4_cur) {
+                    const bool try_drw2s3 =
+                        (dr0_dst + 2 == kDr2Dst) &&
+                        (kept_cur == 2 && (S[size_t(cur)].wlen == 2 || (!use_pingpong && S[size_t(cur)].wlen > 2))) &&
+                        q4_dr0->draft_ && (q4_dr0->ahead_pos_ == pos_old) &&
+                        (S[size_t(cur)].toks[0] == q4_dr0->ahead_tok_);
+                    if (try_drw2s3) {
+                        if (kept_cur == 2) {
+                            drw2_ok = sym_pp_draft_rows1_3step_dev_embed_argmax(
+                                q4_dr0, S[size_t(cur)].toks[1], sl_cur.next,
+                                q4_dr0->d_picks_ + dr0_dst, q4_dr0->h_picks_ + dr0_dst, dr0_dst, mb_cur);
+                        }
+                        if (drw2_ok) {
+                            prof.record_draft(bp::Draft::drw2);
+                            q4_dr0->pos_ = pos_old + kept_cur;
+                            // Critical invariant: ONLY step0 commits exact hn_ at pos_old+2; NEVER step1/2!
+                            q4_dr0->ahead_pos_ = pos_old + 2;
+                            q4_dr0->ahead_tok_ = sl_cur.next;
+                            q4_dr0->win_ = 0;
+                            dr0_drw2_dirty[cur] = true;
+                            bgen_check_cuda(cudaEventRecord(ev_dr0, st_dr0), "record GPU0 DRW2S3 completion");
+                            dr0_fused_3step_ok = true;
+                            has_dr = true;
+                        }
                     }
-                }
-                if (!drw2_ok) {
-                    keep_dr0(cur, kept_cur);
-                    if (want_next_cur) {
-                        has_dr = launch_dr0_slot_step0(cur, dr0_dst, mb_cur, ev_dr0);
+                    if (!dr0_fused_3step_ok) {
+                        keep_dr0(cur, kept_cur);
+                        if (dr0_dst + 2 == kDr2Dst) {
+                            dr0_fused_3step_ok = sym_pp_draft_3step_dev_embed_argmax(
+                                q4_dr0, sl_cur.next, q4_dr0->d_picks_ + dr0_dst, q4_dr0->h_picks_ + dr0_dst,
+                                dr0_dst, mb_cur);
+                            if (dr0_fused_3step_ok) {
+                                prof.record_draft(bp::Draft::fallback);
+                                q4_dr0->ahead_pos_ = q4_dr0->pos_;
+                                q4_dr0->ahead_tok_ = sl_cur.next;
+                                bgen_check_cuda(cudaEventRecord(ev_dr0, st_dr0), "record GPU0 DRFT3 completion");
+                                has_dr = true;
+                            }
+                        }
+                        if (!dr0_fused_3step_ok && (dr0_dst + 1 == kDr1Dst)) {
+                            dr0_fused_2step_ok = sym_pp_draft_2step_dev_embed_argmax(
+                                q4_dr0, sl_cur.next, q4_dr0->d_picks_ + dr0_dst, q4_dr0->h_picks_ + dr0_dst,
+                                dr0_dst, mb_cur);
+                            if (dr0_fused_2step_ok) {
+                                prof.record_draft(bp::Draft::fallback);
+                                q4_dr0->ahead_pos_ = q4_dr0->pos_;
+                                q4_dr0->ahead_tok_ = sl_cur.next;
+                                bgen_check_cuda(cudaEventRecord(ev_dr0, st_dr0), "record GPU0 DRFT2 completion");
+                                has_dr = true;
+                            }
+                        }
+                        if (!dr0_fused_3step_ok && !dr0_fused_2step_ok) {
+                            has_dr = launch_dr0_slot_step0(cur, dr0_dst, mb_cur, ev_dr0);
+                            if (!has_dr) {
+                                bgen_check_cuda(cudaEventRecord(ev_dr0, st_dr0), "record GPU0 keep_dr0 completion");
+                            }
+                        }
                     }
-                    if (!has_dr) {
-                        bgen_check_cuda(cudaEventRecord(ev_dr0, st_dr0), "record GPU0 keep_dr0 completion");
+                } else if (want_wlen3_cur) {
+                    const bool try_drw2s2 =
+                        (dr0_dst + 1 == kDr1Dst) &&
+                        ((kept_cur == 2 && (S[size_t(cur)].wlen == 2 || (!use_pingpong && S[size_t(cur)].wlen > 2))) ||
+                         (kept_cur == 3 && (S[size_t(cur)].wlen == 3 || (!use_pingpong && S[size_t(cur)].wlen > 3)))) &&
+                        q4_dr0->draft_ && (q4_dr0->ahead_pos_ == pos_old) &&
+                        (S[size_t(cur)].toks[0] == q4_dr0->ahead_tok_);
+                    if (try_drw2s2) {
+                        if (kept_cur == 2) {
+                            drw2_ok = sym_pp_draft_rows1_2step_dev_embed_argmax(
+                                q4_dr0, S[size_t(cur)].toks[1], sl_cur.next,
+                                q4_dr0->d_picks_ + dr0_dst, q4_dr0->h_picks_ + dr0_dst, dr0_dst, mb_cur);
+                        } else if (kept_cur == 3) {
+                            drw2_ok = sym_pp_draft_rows2_2step_dev_embed_argmax(
+                                q4_dr0, S[size_t(cur)].toks[1], S[size_t(cur)].toks[2], sl_cur.next,
+                                q4_dr0->d_picks_ + dr0_dst, q4_dr0->h_picks_ + dr0_dst, dr0_dst, mb_cur);
+                        }
+                        if (drw2_ok) {
+                            prof.record_draft(bp::Draft::drw2);
+                            q4_dr0->pos_ = pos_old + kept_cur;
+                            if (kept_cur == 2) {
+                                q4_dr0->ahead_pos_ = pos_old + 2;
+                            } else {
+                                q4_dr0->ahead_pos_ = q4_dr0->pos_;
+                            }
+                            q4_dr0->ahead_tok_ = sl_cur.next;
+                            q4_dr0->win_ = 0;
+                            dr0_drw2_dirty[cur] = true;
+                            bgen_check_cuda(cudaEventRecord(ev_dr0, st_dr0), "record GPU0 DRW2S2 completion");
+                            dr0_fused_2step_ok = true;
+                            has_dr = true;
+                        }
+                    }
+                    if (!dr0_fused_2step_ok) {
+                        keep_dr0(cur, kept_cur);
+                        if (dr0_dst + 1 == kDr1Dst) {
+                            dr0_fused_2step_ok = sym_pp_draft_2step_dev_embed_argmax(
+                                q4_dr0, sl_cur.next, q4_dr0->d_picks_ + dr0_dst, q4_dr0->h_picks_ + dr0_dst,
+                                dr0_dst, mb_cur);
+                            if (dr0_fused_2step_ok) {
+                                prof.record_draft(bp::Draft::fallback);
+                                q4_dr0->ahead_pos_ = q4_dr0->pos_;
+                                q4_dr0->ahead_tok_ = sl_cur.next;
+                                bgen_check_cuda(cudaEventRecord(ev_dr0, st_dr0), "record GPU0 DRFT2 completion");
+                                has_dr = true;
+                            }
+                        }
+                        if (!dr0_fused_2step_ok) {
+                            has_dr = launch_dr0_slot_step0(cur, dr0_dst, mb_cur, ev_dr0);
+                            if (!has_dr) {
+                                bgen_check_cuda(cudaEventRecord(ev_dr0, st_dr0), "record GPU0 keep_dr0 completion");
+                            }
+                        }
+                    }
+                } else {
+                    const bool try_drw2 = want_next_cur && kept_cur == 2 && S[size_t(cur)].wlen == 2 &&
+                                          (q4_dr0->ahead_pos_ == pos_old) &&
+                                          (S[size_t(cur)].toks[0] == q4_dr0->ahead_tok_) &&
+                                          can_guess_next(sl_cur, pos_old + 2);
+                    if (try_drw2) {
+                        drw2_ok = sym_pp_draft_rows1_step0_fused_argmax(
+                            q4_dr0, S[size_t(cur)].toks[1], sl_cur.next,
+                            q4_dr0->d_picks_ + dr0_dst, q4_dr0->h_picks_ + dr0_dst, dr0_dst, mb_cur,
+                            /*split_blocks=*/0, /*need_own=*/false);
+                        if (drw2_ok) {
+                            prof.record_draft(bp::Draft::drw2);
+                            q4_dr0->pos_ = pos_old + 2;
+                            q4_dr0->ahead_pos_ = pos_old + 2;
+                            q4_dr0->ahead_tok_ = sl_cur.next;
+                            q4_dr0->win_ = 0;
+                            dr0_drw2_dirty[cur] = true;
+                            bgen_check_cuda(cudaEventRecord(ev_dr0, st_dr0), "record GPU0 DRW2 completion");
+                            has_dr = true;
+                        }
+                    }
+                    if (!drw2_ok) {
+                        keep_dr0(cur, kept_cur);
+                        if (want_next_cur) {
+                            has_dr = launch_dr0_slot_step0(cur, dr0_dst, mb_cur, ev_dr0);
+                        }
+                        if (!has_dr) {
+                            bgen_check_cuda(cudaEventRecord(ev_dr0, st_dr0), "record GPU0 keep_dr0 completion");
+                        }
                     }
                 }
 
@@ -20158,6 +20520,13 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                     bgen_check_cuda(rc, "wait for GPU0 draft pick");
                     if (has_dr) {
                         g_next = q4_dr0->h_picks_[dr0_dst].token;
+                        if ((want_wlen3_cur || want_wlen4_cur) && (dr0_fused_2step_ok || dr0_fused_3step_ok) &&
+                            (dr0_dst + 1 == kDr1Dst)) {
+                            g_next2 = q4_dr0->h_picks_[kDr1Dst].token;
+                        }
+                        if (want_wlen4_cur && dr0_fused_3step_ok && (dr0_dst + 2 == kDr2Dst)) {
+                            g_next3 = q4_dr0->h_picks_[kDr2Dst].token;
+                        }
                     }
                 }
 
@@ -20173,7 +20542,9 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
 
                 S[size_t(cur)].toks[0] = sl_cur.next;
                 S[size_t(cur)].toks[1] = (g_next >= 0) ? g_next : 0;
-                S[size_t(cur)].wlen = (g_next >= 0) ? 2 : 1;
+                S[size_t(cur)].toks[2] = (g_next >= 0 && g_next2 >= 0) ? g_next2 : 0;
+                S[size_t(cur)].toks[3] = (g_next >= 0 && g_next2 >= 0 && g_next3 >= 0) ? g_next3 : 0;
+                S[size_t(cur)].wlen = (g_next >= 0) ? ((g_next2 >= 0) ? ((g_next3 >= 0) ? 4 : 3) : 2) : 1;
 
                 cudaSetDevice(0);
                 e0.hold(S[size_t(cur)].seq);
@@ -20425,7 +20796,8 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                                 if (ok1) fused_steps_ok = 1;
                             }
                             if (fused_steps_ok > 0) {
-                                prof.record_draft(bp::Draft::fallback);
+                                // Wave X56: Multi-step fused hybrid graphs (k=1..3) are not un-fused fallback.
+                                prof.record_draft(bp::Draft::drbt);
                                 // Critical invariant: ONLY step0 commits exact hn_[0] at pos_after; NEVER set pos_after+1/2!
                                 e1->ahead_pos_ = e1->pos_;
                                 e1->ahead_tok_ = sl_cur.next;
@@ -22037,10 +22409,12 @@ bool musa_sym_pp_bgen_df2_tiktok(strata::poly::Engine& e0, void* session,
                 }
                 pending_stage0[turn ^ 1] = false;
             }
-            if (launched) {
-                df2_finish_guess(cur, true);
-            }
             if (more_beats) {
+                // Only consume the inflight draft when launching the next stage0(cur);
+                // final-beat inflight drafts are cleaned up after the loop exits.
+                if (cur.inflight) {
+                    df2_finish_guess(cur, true);
+                }
                 cudaSetDevice(0);
                 e0.hold(cur.seq);
                 if (!sym_pp_window_stage0(&e0, cur.toks, cur.wlen, nullptr, mb_cur, mb_nxt,

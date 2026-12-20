@@ -3921,8 +3921,8 @@ leap_q4_gdn_fp16_splitv_scaled_musa_kernel(
     float* __restrict__ snap_state, std::size_t snap_stride, unsigned snaps) {
     static_assert((V_SPLITS == 2 && BLOCK_T == 512) || (V_SPLITS == 4 && BLOCK_T == 256),
                   "leap_q4_gdn_fp16_splitv_scaled_musa_kernel requires (2, 512) or (4, 256)");
-    static_assert(FIXED_ROWS == 0 || FIXED_ROWS == 2,
-                  "leap_q4_gdn_fp16_splitv_scaled_musa_kernel requires FIXED_ROWS in {0, 2}");
+    static_assert(FIXED_ROWS == 0 || FIXED_ROWS == 2 || FIXED_ROWS == 3 || FIXED_ROWS == 4,
+                  "leap_q4_gdn_fp16_splitv_scaled_musa_kernel requires FIXED_ROWS in {0, 2, 3, 4}");
     constexpr int kRowsPerCta = kHeadDim / V_SPLITS;
     const int tid = int(threadIdx.x);
     const int local_r = tid >> 3;
@@ -4337,8 +4337,8 @@ __global__ void __launch_bounds__(512, 2) leap_q4_gdn_fp16_head32_512_seqs4_musa
     float eps, bool output_sigmoid,
     int total_rows = 0) {
     static_assert(!(WRITE_Q8 && WRITE_PH128), "WRITE_Q8 and WRITE_PH128 are mutually exclusive");
-    static_assert(FIXED_ROWS == 0 || FIXED_ROWS == 2,
-                  "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel requires FIXED_ROWS in {0, 2}");
+    static_assert(FIXED_ROWS == 0 || FIXED_ROWS == 2 || FIXED_ROWS == 3 || FIXED_ROWS == 4,
+                  "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel requires FIXED_ROWS in {0, 2, 3, 4}");
     const int s = int(blockIdx.y);
     if (s >= seqs4.n) return;
     const int h = int(blockIdx.x);
@@ -4392,8 +4392,8 @@ __global__ void __launch_bounds__(512, 2) leap_q4_gdn_fp16_head32_512_seqs4_dpar
     float eps, bool output_sigmoid,
     int total_rows = 0) {
     static_assert(!(WRITE_Q8 && WRITE_PH128), "WRITE_Q8 and WRITE_PH128 are mutually exclusive");
-    static_assert(FIXED_ROWS == 0 || FIXED_ROWS == 2,
-                  "leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel requires FIXED_ROWS in {0, 2}");
+    static_assert(FIXED_ROWS == 0 || FIXED_ROWS == 2 || FIXED_ROWS == 3 || FIXED_ROWS == 4,
+                  "leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel requires FIXED_ROWS in {0, 2, 3, 4}");
     const int s = int(blockIdx.y);
     if (s >= seqs4.n) return;
     const int h = int(blockIdx.x);
@@ -10221,6 +10221,14 @@ void leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
                 leap_q4_gdn_fp16_splitv_scaled_musa_kernel<4, 256, true, 2><<<dim3(unsigned(v_heads), 4u), 256, 0, st>>>(
                     qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, z_ptr, qg_stride,
                     o_norm, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+            } else if (rows == 3) {
+                leap_q4_gdn_fp16_splitv_scaled_musa_kernel<4, 256, true, 3><<<dim3(unsigned(v_heads), 4u), 256, 0, st>>>(
+                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, z_ptr, qg_stride,
+                    o_norm, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+            } else if (rows == 4) {
+                leap_q4_gdn_fp16_splitv_scaled_musa_kernel<4, 256, true, 4><<<dim3(unsigned(v_heads), 4u), 256, 0, st>>>(
+                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, z_ptr, qg_stride,
+                    o_norm, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
             } else {
                 leap_q4_gdn_fp16_splitv_scaled_musa_kernel<4, 256, true, 0><<<dim3(unsigned(v_heads), 4u), 256, 0, st>>>(
                     qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, z_ptr, qg_stride,
@@ -10229,6 +10237,14 @@ void leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
         } else {
             if (rows == 2) {
                 leap_q4_gdn_fp16_splitv_scaled_musa_kernel<4, 256, false, 2><<<dim3(unsigned(v_heads), 4u), 256, 0, st>>>(
+                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, nullptr, 0,
+                    nullptr, k_heads, v_heads, rows, eps, false, snap_state, stride, sn_s);
+            } else if (rows == 3) {
+                leap_q4_gdn_fp16_splitv_scaled_musa_kernel<4, 256, false, 3><<<dim3(unsigned(v_heads), 4u), 256, 0, st>>>(
+                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, nullptr, 0,
+                    nullptr, k_heads, v_heads, rows, eps, false, snap_state, stride, sn_s);
+            } else if (rows == 4) {
+                leap_q4_gdn_fp16_splitv_scaled_musa_kernel<4, 256, false, 4><<<dim3(unsigned(v_heads), 4u), 256, 0, st>>>(
                     qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, nullptr, 0,
                     nullptr, k_heads, v_heads, rows, eps, false, snap_state, stride, sn_s);
             } else {
@@ -10243,6 +10259,14 @@ void leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
                 leap_q4_gdn_fp16_splitv_scaled_musa_kernel<2, 512, true, 2><<<dim3(unsigned(v_heads), 2u), 512, 0, st>>>(
                     qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, z_ptr, qg_stride,
                     o_norm, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+            } else if (rows == 3) {
+                leap_q4_gdn_fp16_splitv_scaled_musa_kernel<2, 512, true, 3><<<dim3(unsigned(v_heads), 2u), 512, 0, st>>>(
+                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, z_ptr, qg_stride,
+                    o_norm, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
+            } else if (rows == 4) {
+                leap_q4_gdn_fp16_splitv_scaled_musa_kernel<2, 512, true, 4><<<dim3(unsigned(v_heads), 2u), 512, 0, st>>>(
+                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, z_ptr, qg_stride,
+                    o_norm, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);
             } else {
                 leap_q4_gdn_fp16_splitv_scaled_musa_kernel<2, 512, true, 0><<<dim3(unsigned(v_heads), 2u), 512, 0, st>>>(
                     qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, z_ptr, qg_stride,
@@ -10251,6 +10275,14 @@ void leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
         } else {
             if (rows == 2) {
                 leap_q4_gdn_fp16_splitv_scaled_musa_kernel<2, 512, false, 2><<<dim3(unsigned(v_heads), 2u), 512, 0, st>>>(
+                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, nullptr, 0,
+                    nullptr, k_heads, v_heads, rows, eps, false, snap_state, stride, sn_s);
+            } else if (rows == 3) {
+                leap_q4_gdn_fp16_splitv_scaled_musa_kernel<2, 512, false, 3><<<dim3(unsigned(v_heads), 2u), 512, 0, st>>>(
+                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, nullptr, 0,
+                    nullptr, k_heads, v_heads, rows, eps, false, snap_state, stride, sn_s);
+            } else if (rows == 4) {
+                leap_q4_gdn_fp16_splitv_scaled_musa_kernel<2, 512, false, 4><<<dim3(unsigned(v_heads), 2u), 512, 0, st>>>(
                     qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, ss_out, nullptr, 0,
                     nullptr, k_heads, v_heads, rows, eps, false, snap_state, stride, sn_s);
             } else {
@@ -10683,6 +10715,16 @@ static inline bool musa_gdn_seqs4_all_rows2(const SeqBatch& seqs) noexcept {
     return true;
 }
 
+static inline int musa_gdn_seqs4_all_same_rows_234(const SeqBatch& seqs) noexcept {
+    if (seqs.n <= 0) return 0;
+    const int r = seqs.rows[0];
+    if (r != 2 && r != 3 && r != 4) return 0;
+    for (int s = 1; s < seqs.n; ++s) {
+        if (seqs.rows[s] != r) return 0;
+    }
+    return r;
+}
+
 void leap_q4_gdn_raw_fp16_state_only_seqs4(
     const float* qkv_gate,
     const float* qkv_tmp,
@@ -10710,12 +10752,20 @@ void leap_q4_gdn_raw_fp16_state_only_seqs4(
     const float* z = qkv_gate + conv_dim;
     const hipStream_t st = as_stream(stream);
     const SeqBatch4 seqs4 = pack_seq_batch4(seqs);
-    const bool seqs4_fixed2 = musa_gdn_seqs4_fixed2_enabled() && musa_gdn_seqs4_all_rows2(seqs);
+    const int seqs4_fixed_r = musa_gdn_seqs4_fixed2_enabled() ? musa_gdn_seqs4_all_same_rows_234(seqs) : 0;
     if (write_ph128) {
         require_arg(out_xq != nullptr,
                     "leap_q4_gdn_raw_fp16_state_only_seqs4: write_ph128 requires non-null out_xq");
-        if (seqs4_fixed2) {
+        if (seqs4_fixed_r == 2) {
             leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<false, true, true, 2, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, nullptr, z, qg_stride,
+                o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
+        } else if (seqs4_fixed_r == 3) {
+            leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<false, true, true, 3, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, nullptr, z, qg_stride,
+                o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
+        } else if (seqs4_fixed_r == 4) {
+            leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<false, true, true, 4, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
                 qkv_tmp, alpha_tmp, beta_tmp, seqs4, nullptr, z, qg_stride,
                 o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
         } else {
@@ -10724,8 +10774,16 @@ void leap_q4_gdn_raw_fp16_state_only_seqs4(
                 o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
         }
     } else if (out_xq != nullptr) {
-        if (seqs4_fixed2) {
+        if (seqs4_fixed_r == 2) {
             leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<true, true, false, 2, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, out, z, qg_stride,
+                o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid);
+        } else if (seqs4_fixed_r == 3) {
+            leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<true, true, false, 3, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, out, z, qg_stride,
+                o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid);
+        } else if (seqs4_fixed_r == 4) {
+            leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<true, true, false, 4, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
                 qkv_tmp, alpha_tmp, beta_tmp, seqs4, out, z, qg_stride,
                 o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid);
         } else {
@@ -10734,8 +10792,16 @@ void leap_q4_gdn_raw_fp16_state_only_seqs4(
                 o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid);
         }
     } else {
-        if (seqs4_fixed2) {
+        if (seqs4_fixed_r == 2) {
             leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<false, true, false, 2, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, out, z, qg_stride,
+                o_norm, nullptr, k_heads, v_heads, eps, output_sigmoid);
+        } else if (seqs4_fixed_r == 3) {
+            leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<false, true, false, 3, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, out, z, qg_stride,
+                o_norm, nullptr, k_heads, v_heads, eps, output_sigmoid);
+        } else if (seqs4_fixed_r == 4) {
+            leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel<false, true, false, 4, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
                 qkv_tmp, alpha_tmp, beta_tmp, seqs4, out, z, qg_stride,
                 o_norm, nullptr, k_heads, v_heads, eps, output_sigmoid);
         } else {
@@ -10822,12 +10888,20 @@ void leap_q4_gdn_raw_fp16_state_only_seqs4_dparity(
     const float* z = qkv_gate + conv_dim;
     const hipStream_t st = as_stream(stream);
     const SeqBatch4 seqs4 = pack_seq_batch4(seqs);
-    const bool seqs4_fixed2 = musa_gdn_seqs4_fixed2_enabled() && musa_gdn_seqs4_all_rows2(seqs);
+    const int seqs4_fixed_r = musa_gdn_seqs4_fixed2_enabled() ? musa_gdn_seqs4_all_same_rows_234(seqs) : 0;
     if (write_ph128) {
         require_arg(out_xq != nullptr,
                     "leap_q4_gdn_raw_fp16_state_only_seqs4_dparity: write_ph128 requires non-null out_xq");
-        if (seqs4_fixed2) {
+        if (seqs4_fixed_r == 2) {
             leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel<false, true, true, 2, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, d_parity, nullptr, z, qg_stride,
+                o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
+        } else if (seqs4_fixed_r == 3) {
+            leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel<false, true, true, 3, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, d_parity, nullptr, z, qg_stride,
+                o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
+        } else if (seqs4_fixed_r == 4) {
+            leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel<false, true, true, 4, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
                 qkv_tmp, alpha_tmp, beta_tmp, seqs4, d_parity, nullptr, z, qg_stride,
                 o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
         } else {
@@ -10836,8 +10910,16 @@ void leap_q4_gdn_raw_fp16_state_only_seqs4_dparity(
                 o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
         }
     } else if (out_xq != nullptr) {
-        if (seqs4_fixed2) {
+        if (seqs4_fixed_r == 2) {
             leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel<true, true, false, 2, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, d_parity, out, z, qg_stride,
+                o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
+        } else if (seqs4_fixed_r == 3) {
+            leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel<true, true, false, 3, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, d_parity, out, z, qg_stride,
+                o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
+        } else if (seqs4_fixed_r == 4) {
+            leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel<true, true, false, 4, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
                 qkv_tmp, alpha_tmp, beta_tmp, seqs4, d_parity, out, z, qg_stride,
                 o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
         } else {
@@ -10846,8 +10928,16 @@ void leap_q4_gdn_raw_fp16_state_only_seqs4_dparity(
                 o_norm, out_xq, k_heads, v_heads, eps, output_sigmoid, rows);
         }
     } else {
-        if (seqs4_fixed2) {
+        if (seqs4_fixed_r == 2) {
             leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel<false, true, false, 2, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, d_parity, out, z, qg_stride,
+                o_norm, nullptr, k_heads, v_heads, eps, output_sigmoid, rows);
+        } else if (seqs4_fixed_r == 3) {
+            leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel<false, true, false, 3, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
+                qkv_tmp, alpha_tmp, beta_tmp, seqs4, d_parity, out, z, qg_stride,
+                o_norm, nullptr, k_heads, v_heads, eps, output_sigmoid, rows);
+        } else if (seqs4_fixed_r == 4) {
+            leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel<false, true, false, 4, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(
                 qkv_tmp, alpha_tmp, beta_tmp, seqs4, d_parity, out, z, qg_stride,
                 o_norm, nullptr, k_heads, v_heads, eps, output_sigmoid, rows);
         } else {

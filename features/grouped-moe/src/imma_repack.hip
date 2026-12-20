@@ -9448,6 +9448,27 @@ imma_mixed2_gdn_conv_gates_serp_r2_kernel(
     const int r64 = tid >> 2;
     const int ba_row = int(blockIdx.x);
     const int b64_base = ba_row * G;
+#if defined(__MUSA_BUILD__)
+    uint32_t* s_red = sx;  // Reuse sx[0..63] to keep raw SMEM == 2,112 B (0 extra SMEM)
+    auto reduce4_smem = [&](unsigned int& a, bool active) {
+        unsigned int v1 = 0u, v2 = 0u, v3 = 0u;
+        if (active && k4 == 1) s_red[r64] = a;
+        __syncthreads();
+        if (active && k4 == 0) v1 = s_red[r64];
+        __syncthreads();
+        if (active && k4 == 2) s_red[r64] = a;
+        __syncthreads();
+        if (active && k4 == 0) v2 = s_red[r64];
+        __syncthreads();
+        if (active && k4 == 3) s_red[r64] = a;
+        __syncthreads();
+        if (active && k4 == 0) {
+            v3 = s_red[r64];
+            a = (a + v1) + (v2 + v3);
+        }
+        __syncthreads();
+    };
+#endif
 
     constexpr int k128 = 16;
     const auto* wb = static_cast<const uint8_t*>(wqkv_base);
@@ -9534,8 +9555,40 @@ imma_mixed2_gdn_conv_gates_serp_r2_kernel(
                 dp_u4_r2_word(w_cur.w, xp0, xp1, 24, 28, acc0, acc1);
                 w_cur = w_nxt;
             }
+        }
+        if (g == 0 && ba_row < ba_n_out && tid < 32) {
+            const int kt_grp = tid >> 2;
+            const int k4_w = tid & 3;
+            const uint4* ba_wp = reinterpret_cast<const uint4*>(ba_base) + size_t(ba_row * 4 + k4_w);
+            const uint4 bw0 = ba_wp[size_t(16 + kt_grp) * 256u];
+            const uint4 bw1 = ba_wp[size_t(16 + kt_grp + 8) * 256u];
+            const int ko0 = kt_grp * 16 + k4_w;
+            const int ko1 = (kt_grp + 8) * 16 + k4_w;
+            const uint32_t* p00 = sx + ko0;       const uint32_t* p10 = sx + 256 + ko0;
+            const uint32_t* p01 = sx + ko1;       const uint32_t* p11 = sx + 256 + ko1;
+            ba_acc0 = __dp4a(bw0.x, p00[0], ba_acc0); ba_acc0 = __dp4a(bw0.y, p00[4], ba_acc0);
+            ba_acc0 = __dp4a(bw0.z, p00[8], ba_acc0); ba_acc0 = __dp4a(bw0.w, p00[12], ba_acc0);
+            ba_acc1 = __dp4a(bw0.x, p10[0], ba_acc1); ba_acc1 = __dp4a(bw0.y, p10[4], ba_acc1);
+            ba_acc1 = __dp4a(bw0.z, p10[8], ba_acc1); ba_acc1 = __dp4a(bw0.w, p10[12], ba_acc1);
+            ba_acc0 = __dp4a(bw1.x, p01[0], ba_acc0); ba_acc0 = __dp4a(bw1.y, p01[4], ba_acc0);
+            ba_acc0 = __dp4a(bw1.z, p01[8], ba_acc0); ba_acc0 = __dp4a(bw1.w, p01[12], ba_acc0);
+            ba_acc1 = __dp4a(bw1.x, p11[0], ba_acc1); ba_acc1 = __dp4a(bw1.y, p11[4], ba_acc1);
+            ba_acc1 = __dp4a(bw1.z, p11[8], ba_acc1); ba_acc1 = __dp4a(bw1.w, p11[12], ba_acc1);
+        }
+#if defined(__MUSA_BUILD__)
+        __syncthreads();
+        reduce4_smem(acc0, valid_b64);
+        reduce4_smem(acc1, valid_b64);
+        if (g + 1 < G) {
+            if (tid < 64) sx[tid] = rev ? q0_lo : q0_hi;
+            __syncthreads();
+        }
+#endif
+        if (valid_b64) {
+#if !defined(__MUSA_BUILD__)
             acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1); acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
             acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1); acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
+#endif
             if (k4 == 0) {
                 const int mr = b64 * 64 + r64;
                 if (mr < wqkv_n_out) {
@@ -9574,27 +9627,29 @@ imma_mixed2_gdn_conv_gates_serp_r2_kernel(
                 }
             }
         }
-        if (g == 0 && ba_row < ba_n_out && tid < 32) {
-            const int kt_grp = tid >> 2;
-            const int k4_w = tid & 3;
-            const uint4* ba_wp = reinterpret_cast<const uint4*>(ba_base) + size_t(ba_row * 4 + k4_w);
-            const uint4 bw0 = ba_wp[size_t(16 + kt_grp) * 256u];
-            const uint4 bw1 = ba_wp[size_t(16 + kt_grp + 8) * 256u];
-            const int ko0 = kt_grp * 16 + k4_w;
-            const int ko1 = (kt_grp + 8) * 16 + k4_w;
-            const uint32_t* p00 = sx + ko0;       const uint32_t* p10 = sx + 256 + ko0;
-            const uint32_t* p01 = sx + ko1;       const uint32_t* p11 = sx + 256 + ko1;
-            ba_acc0 = __dp4a(bw0.x, p00[0], ba_acc0); ba_acc0 = __dp4a(bw0.y, p00[4], ba_acc0);
-            ba_acc0 = __dp4a(bw0.z, p00[8], ba_acc0); ba_acc0 = __dp4a(bw0.w, p00[12], ba_acc0);
-            ba_acc1 = __dp4a(bw0.x, p10[0], ba_acc1); ba_acc1 = __dp4a(bw0.y, p10[4], ba_acc1);
-            ba_acc1 = __dp4a(bw0.z, p10[8], ba_acc1); ba_acc1 = __dp4a(bw0.w, p10[12], ba_acc1);
-            ba_acc0 = __dp4a(bw1.x, p01[0], ba_acc0); ba_acc0 = __dp4a(bw1.y, p01[4], ba_acc0);
-            ba_acc0 = __dp4a(bw1.z, p01[8], ba_acc0); ba_acc0 = __dp4a(bw1.w, p01[12], ba_acc0);
-            ba_acc1 = __dp4a(bw1.x, p11[0], ba_acc1); ba_acc1 = __dp4a(bw1.y, p11[4], ba_acc1);
-            ba_acc1 = __dp4a(bw1.z, p11[8], ba_acc1); ba_acc1 = __dp4a(bw1.w, p11[12], ba_acc1);
-        }
     }
 
+#if defined(__MUSA_BUILD__)
+    if (ba_row < ba_n_out) {
+        if (tid < 32) {
+            s_red[tid] = ba_acc0;
+            s_red[32 + tid] = ba_acc1;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int stride = 16; stride >= 1; stride >>= 1) {
+            if (tid < stride) {
+                s_red[tid] += s_red[tid + stride];
+                s_red[32 + tid] += s_red[32 + tid + stride];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            ba_acc0 = s_red[0];
+            ba_acc1 = s_red[32];
+        }
+    }
+#else
     if (ba_row < ba_n_out && tid < 32) {
         ba_acc0 += __shfl_xor_sync(0xffffffffu, ba_acc0, 16);
         ba_acc0 += __shfl_xor_sync(0xffffffffu, ba_acc0, 8);
@@ -9606,6 +9661,9 @@ imma_mixed2_gdn_conv_gates_serp_r2_kernel(
         ba_acc1 += __shfl_xor_sync(0xffffffffu, ba_acc1, 4);
         ba_acc1 += __shfl_xor_sync(0xffffffffu, ba_acc1, 2);
         ba_acc1 += __shfl_xor_sync(0xffffffffu, ba_acc1, 1);
+    }
+#endif
+    if (ba_row < ba_n_out) {
         if (tid == 0) {
             const auto* ba_wb = static_cast<const uint8_t*>(ba_base);
             const float ws = reinterpret_cast<const float*>(ba_wb + ba_sc_off)[ba_row] * ba_os;
@@ -9904,7 +9962,6 @@ imma_mixed2_gdn_conv_gates_seqs4_rN_kernel(
     __shared__ uint32_t sx[512];
     __shared__ float s_wmax[8];
     __shared__ uint32_t s_wsum[8];
-
     float xsc0 = 0.0f, xsc1 = 0.0f, xsc2 = 0.0f, xsc3 = 0.0f;
     uint32_t xsu0 = 0u, xsu1 = 0u, xsu2 = 0u, xsu3 = 0u;
     uint32_t q_a0 = 0u, q_b0 = 0u, q_a1 = 0u, q_b1 = 0u, q_a2 = 0u, q_b2 = 0u, q_a3 = 0u, q_b3 = 0u;
@@ -9928,6 +9985,27 @@ imma_mixed2_gdn_conv_gates_seqs4_rN_kernel(
     const int r64 = tid >> 2;
     const int ba_row = int(blockIdx.x);
     const int b64_base = ba_row * G;
+#if defined(__MUSA_BUILD__)
+    uint32_t* s_red = sx;  // Reuse sx[0..63] to keep raw SMEM == 2,112 B (0 extra SMEM)
+    auto reduce4_smem = [&](unsigned int& a, bool active) {
+        unsigned int v1 = 0u, v2 = 0u, v3 = 0u;
+        if (active && k4 == 1) s_red[r64] = a;
+        __syncthreads();
+        if (active && k4 == 0) v1 = s_red[r64];
+        __syncthreads();
+        if (active && k4 == 2) s_red[r64] = a;
+        __syncthreads();
+        if (active && k4 == 0) v2 = s_red[r64];
+        __syncthreads();
+        if (active && k4 == 3) s_red[r64] = a;
+        __syncthreads();
+        if (active && k4 == 0) {
+            v3 = s_red[r64];
+            a = (a + v1) + (v2 + v3);
+        }
+        __syncthreads();
+    };
+#endif
 
     constexpr int k128 = 16;
     const auto* wb = static_cast<const uint8_t*>(wqkv_base);
@@ -10056,18 +10134,6 @@ imma_mixed2_gdn_conv_gates_seqs4_rN_kernel(
                     dp_u4_r2_word(w_cur.w, xp0, xp1, 24, 28, acc0, acc1);
                     w_cur = w_nxt;
                 }
-                acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1); acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
-                acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1); acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
-                if (k4 == 0) {
-                    const int mr = b64 * 64 + r64;
-                    if (mr < wqkv_n_out) {
-                        const float ws = reinterpret_cast<const float*>(wb + wqkv_sc_off)[mr] * wqkv_os;
-                        const uint32_t wsu = reinterpret_cast<const uint32_t*>(wb + wqkv_ws_off)[mr];
-                        const float v0 = float(int32_t(acc0 - (wsu << 7) - (xsu0 << 3) + (2048u << 10))) * (ws * xsc0);
-                        const float v1 = float(int32_t(acc1 - (wsu << 7) - (xsu1 << 3) + (2048u << 10))) * (ws * xsc1);
-                        emit_conv_seqs(mr, v0, v1, 0.0f, 0.0f);
-                    }
-                }
             }
             if (g == 0 && ba_row < ba_n_out && tid < 32) {
                 const int kt_grp = tid >> 2;
@@ -10087,6 +10153,31 @@ imma_mixed2_gdn_conv_gates_seqs4_rN_kernel(
                 ba_acc0 = __dp4a(bw1.z, p01[8], ba_acc0); ba_acc0 = __dp4a(bw1.w, p01[12], ba_acc0);
                 ba_acc1 = __dp4a(bw1.x, p11[0], ba_acc1); ba_acc1 = __dp4a(bw1.y, p11[4], ba_acc1);
                 ba_acc1 = __dp4a(bw1.z, p11[8], ba_acc1); ba_acc1 = __dp4a(bw1.w, p11[12], ba_acc1);
+            }
+#if defined(__MUSA_BUILD__)
+            __syncthreads();
+            reduce4_smem(acc0, valid_b64);
+            reduce4_smem(acc1, valid_b64);
+            if (g + 1 < G) {
+                if (tid < 64) sx[tid] = rev ? q_a0 : q_b0;
+                __syncthreads();
+            }
+#endif
+            if (valid_b64) {
+#if !defined(__MUSA_BUILD__)
+                acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1); acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
+                acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1); acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
+#endif
+                if (k4 == 0) {
+                    const int mr = b64 * 64 + r64;
+                    if (mr < wqkv_n_out) {
+                        const float ws = reinterpret_cast<const float*>(wb + wqkv_sc_off)[mr] * wqkv_os;
+                        const uint32_t wsu = reinterpret_cast<const uint32_t*>(wb + wqkv_ws_off)[mr];
+                        const float v0 = float(int32_t(acc0 - (wsu << 7) - (xsu0 << 3) + (2048u << 10))) * (ws * xsc0);
+                        const float v1 = float(int32_t(acc1 - (wsu << 7) - (xsu1 << 3) + (2048u << 10))) * (ws * xsc1);
+                        emit_conv_seqs(mr, v0, v1, 0.0f, 0.0f);
+                    }
+                }
             }
         }
     } else {
@@ -10191,13 +10282,28 @@ imma_mixed2_gdn_conv_gates_seqs4_rN_kernel(
                     __syncthreads();
                 }
             }
+#if defined(__MUSA_BUILD__)
+            __syncthreads();
+            reduce4_smem(acc0, valid_b64);
+            reduce4_smem(acc1, valid_b64);
+            reduce4_smem(acc2, valid_b64);
+            if constexpr (R == 4) {
+                reduce4_smem(acc3, valid_b64);
+            }
+            if (g + 1 < G) {
+                load_qtr(rev ? 0 : 3);
+                __syncthreads();
+            }
+#endif
             if (valid_b64) {
+#if !defined(__MUSA_BUILD__)
                 acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1); acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
                 acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1); acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
                 acc2 += __shfl_xor_sync(0xffffffffu, acc2, 1); acc2 += __shfl_xor_sync(0xffffffffu, acc2, 2);
                 if constexpr (R == 4) {
                     acc3 += __shfl_xor_sync(0xffffffffu, acc3, 1); acc3 += __shfl_xor_sync(0xffffffffu, acc3, 2);
                 }
+#endif
                 if (k4 == 0) {
                     const int mr = b64 * 64 + r64;
                     if (mr < wqkv_n_out) {
@@ -10217,7 +10323,27 @@ imma_mixed2_gdn_conv_gates_seqs4_rN_kernel(
         }
     }
 
+#if defined(__MUSA_BUILD__)
+    {
+        auto reduce_ba = [&](unsigned int v) -> unsigned int {
+            if (tid < 32) s_red[tid] = v;
+            __syncthreads();
+#pragma unroll
+            for (int stride = 16; stride >= 1; stride >>= 1) {
+                if (tid < stride) s_red[tid] += s_red[tid + stride];
+                __syncthreads();
+            }
+            return (tid == 0) ? s_red[0] : 0u;
+        };
+        const bool ba_active = (ba_row < ba_n_out && tid < 32);
+        ba_acc0 = reduce_ba(ba_active ? ba_acc0 : 0u);
+        ba_acc1 = reduce_ba(ba_active ? ba_acc1 : 0u);
+        if constexpr (R >= 3) ba_acc2 = reduce_ba(ba_active ? ba_acc2 : 0u);
+        if constexpr (R == 4) ba_acc3 = reduce_ba(ba_active ? ba_acc3 : 0u);
+    }
+#endif
     if (ba_row < ba_n_out && tid < 32) {
+#if !defined(__MUSA_BUILD__)
         auto reduce_ba = [](unsigned int v) -> unsigned int {
             v += __shfl_xor_sync(0xffffffffu, v, 16);
             v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -10230,6 +10356,7 @@ imma_mixed2_gdn_conv_gates_seqs4_rN_kernel(
         ba_acc1 = reduce_ba(ba_acc1);
         if constexpr (R >= 3) ba_acc2 = reduce_ba(ba_acc2);
         if constexpr (R == 4) ba_acc3 = reduce_ba(ba_acc3);
+#endif
         if (tid == 0) {
             const auto* ba_wb = static_cast<const uint8_t*>(ba_base);
             const float ws = reinterpret_cast<const float*>(ba_wb + ba_sc_off)[ba_row] * ba_os;
@@ -12593,13 +12720,6 @@ imma_mixed2_u4u8_inline_gdn_conv_r2_kernel(
             const float4 v = x4_0[tid + 256];
             am0 = fmaxf(am0, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
         }
-        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 16));
-        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 8));
-        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 4));
-        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 2));
-        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 1));
-        if ((tid & 31) == 0) s_meta.wmax[tid >> 5] = am0;
-
         float am1;
         {
             const float4 v = x4_1[tid];
@@ -12609,12 +12729,39 @@ imma_mixed2_u4u8_inline_gdn_conv_r2_kernel(
             const float4 v = x4_1[tid + 256];
             am1 = fmaxf(am1, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
         }
+#if defined(__MUSA_BUILD__)
+        float* sf0 = reinterpret_cast<float*>(sm.sx);
+        float* sf1 = sf0 + 256;
+        sf0[tid] = am0;
+        sf1[tid] = am1;
+        __syncthreads();
+        const int lane = tid & 31;
+#pragma unroll
+        for (int stride = 16; stride >= 1; stride >>= 1) {
+            if (lane < stride) {
+                sf0[tid] = fmaxf(sf0[tid], sf0[tid + stride]);
+                sf1[tid] = fmaxf(sf1[tid], sf1[tid + stride]);
+            }
+            __syncthreads();
+        }
+        if (lane == 0) {
+            s_meta.wmax[tid >> 5] = sf0[tid];
+            s_meta.wmax[8 + (tid >> 5)] = sf1[tid];
+        }
+#else
+        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 16));
+        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 8));
+        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 4));
+        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 2));
+        am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 1));
+        if ((tid & 31) == 0) s_meta.wmax[tid >> 5] = am0;
         am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 16));
         am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 8));
         am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 4));
         am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 2));
         am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 1));
         if ((tid & 31) == 0) s_meta.wmax[8 + (tid >> 5)] = am1;
+#endif
     }
     __syncthreads();
 
@@ -12717,6 +12864,36 @@ imma_mixed2_u4u8_inline_gdn_conv_r2_kernel(
         }
     }
 
+#if defined(__MUSA_BUILD__)
+    // 0-shfl SMEM tree reductions reusing sm.sx (zero extra SMEM bytes).
+    __syncthreads();
+    sm.sx[tid] = lsum0;
+    sm.sx[256 + tid] = lsum1;
+    __syncthreads();
+    {
+        const int lane = tid & 31;
+#pragma unroll
+        for (int stride = 16; stride >= 1; stride >>= 1) {
+            if (lane < stride) {
+                sm.sx[tid] += sm.sx[tid + stride];
+                sm.sx[256 + tid] += sm.sx[256 + tid + stride];
+            }
+            __syncthreads();
+        }
+        if (lane == 0) {
+            s_meta.wsum[tid >> 5] = sm.sx[tid];
+            s_meta.wsum[8 + (tid >> 5)] = sm.sx[256 + tid];
+        }
+    }
+    __syncthreads();
+    sm.sx[tid] = acc0;
+    sm.sx[256 + tid] = acc1;
+    __syncthreads();
+    if (k4 == 0) {
+        acc0 = (sm.sx[tid] + sm.sx[tid + 1]) + (sm.sx[tid + 2] + sm.sx[tid + 3]);
+        acc1 = (sm.sx[256 + tid] + sm.sx[256 + tid + 1]) + (sm.sx[256 + tid + 2] + sm.sx[256 + tid + 3]);
+    }
+#else
     acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1);
     acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
     acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1);
@@ -12737,6 +12914,7 @@ imma_mixed2_u4u8_inline_gdn_conv_r2_kernel(
         s_meta.wsum[tid >> 5] = lsum0;
         s_meta.wsum[8 + (tid >> 5)] = lsum1;
     }
+#endif
 
     // Shared WAR barrier: retires sm.sx reads before sm.sv writes AND publishes s_meta.wsum[0..15].
     __syncthreads();

@@ -3776,6 +3776,10 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
             float sks[SubTile][2];         //    64 B (shared across 2 tokens)
             uint32_t sk_ksum[SubTile][2];  //    64 B (ColdDp4a shared 128-dim ksum)
             float weights[2][Tile][8];     // 1,024 B (16B-aligned per token) -> 2,176 B
+            union {
+                uint32_t ksum_tmp[SubTile][4]; // 128 B (0-shfl ColdDp4a 4-lane scratch)
+                float red[32];                 // 128 B (0-shfl Cold dot/softmax scratch)
+            } red_u;                       // -> 2,304 B (matches hot)
         } cold;
         struct {
             uint4 sh[HotTile * 32];        // 2,048 B (shared across 2 tokens)
@@ -3784,7 +3788,11 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
     } smem_u;
     __shared__ float shrink[2][8]; // 64 B
     __shared__ struct {
-        uint64_t kc, ks, vc, vs, hot_k, hot_v, rec;  // 56 B
+        union {
+            struct { uint64_t kc, ks, vc, vs; } c;   // 32 B (Cold-only pointers)
+            float hot_red[8];                        // 32 B (0-shfl Hot dot/softmax scratch)
+        } ptr_or_red;
+        uint64_t hot_k, hot_v, rec;                  // 24 B (56 B total with ptr_or_red)
         int c_beg, c_end, h_beg, h_end;              // 16 B
         int c_lo[2], c_hi[2], h_lo[2], h_hi[2];      // 32 B
         int kv_heads, heads, kh, split, stride, first, t_pair; // 28 B
@@ -3837,10 +3845,10 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
         s_args.h_hi[0] = end0;     s_args.h_hi[1] = end1;
         s_args.empty_mask = (begin0 >= end0 ? 1u : 0u) | (begin1 >= end1 ? 2u : 0u);
 
-        s_args.kc = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kc));
-        s_args.ks = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ks));
-        s_args.vc = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vc));
-        s_args.vs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vs));
+        s_args.ptr_or_red.c.kc = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kc));
+        s_args.ptr_or_red.c.ks = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ks));
+        s_args.ptr_or_red.c.vc = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vc));
+        s_args.ptr_or_red.c.vs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vs));
         s_args.hot_k = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hot_k));
         s_args.hot_v = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hot_v));
         s_args.rec = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rec));
@@ -3907,23 +3915,30 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
                     if (tloc == 0) {
                         if (i0 < scnt) {
                             const size_t row0 = size_t(base + sub_off + i0) * kvh + kh_l;
-                            const auto* key = reinterpret_cast<const uint4*>(static_cast<size_t>(sa.kc));
+                            const auto* key = reinterpret_cast<const uint4*>(static_cast<size_t>(sa.ptr_or_red.c.kc));
                             uint4 kv = key[row0 * 8 + sub];
                             if constexpr (ColdDp4a) {
                                 ksum_part = ov_saw_xor_and_sum_u4(kv);
                             }
                             smem_u.cold.sk[i0][sub] = kv;
                         }
-                        if constexpr (ColdDp4a) {
-                            ksum_part += __shfl_xor_sync(0xffffffffu, ksum_part, 1);
-                            ksum_part += __shfl_xor_sync(0xffffffffu, ksum_part, 2);
-                            if (i0 < scnt && (sub & 3) == 0) {
-                                smem_u.cold.sk_ksum[i0][sub >> 2] = ksum_part;
+                    }
+                    if constexpr (ColdDp4a) {
+#pragma unroll
+                        for (int half_id = 0; half_id < 2; ++half_id) {
+                            if (tloc == 0 && i0 < scnt && (sub >> 2) == half_id) {
+                                smem_u.cold.red_u.ksum_tmp[i0][sub & 3] = ksum_part;
                             }
+                            __syncthreads();
+                            if (tloc == 0 && i0 < scnt && (sub >> 2) == half_id && (sub & 3) == 0) {
+                                const uint32_t* kt = smem_u.cold.red_u.ksum_tmp[i0];
+                                smem_u.cold.sk_ksum[i0][half_id] = (kt[0] + kt[1]) + (kt[2] + kt[3]);
+                            }
+                            __syncthreads();
                         }
                     }
                     if (tid < scnt) {
-                        const auto* ksp = reinterpret_cast<const uint16_t*>(static_cast<size_t>(sa.ks)) +
+                        const auto* ksp = reinterpret_cast<const uint16_t*>(static_cast<size_t>(sa.ptr_or_red.c.ks)) +
                                           (size_t(base + sub_off + tid) * kvh + kh_l) * 2;
                         smem_u.cold.sks[tid][0] = __half2float(__ushort_as_half(ksp[0]));
                         smem_u.cold.sks[tid][1] = __half2float(__ushort_as_half(ksp[1]));
@@ -3931,13 +3946,13 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
                 }
                 __syncthreads();
 
-                if (my_act && sub_off < my_cnt) {
-                    const int my_scnt = min(SubTile, my_cnt - sub_off);
-                    const int h = ltid >> 4;
-                    const int l16 = ltid & 15;
-                    const int half_id = l16 >> 3;
-                    const uint2* sk_u64 = reinterpret_cast<const uint2*>(smem_u.cold.sk);
-                    if constexpr (ColdDp4a) {
+                if constexpr (ColdDp4a) {
+                    if (my_act && sub_off < my_cnt) {
+                        const int my_scnt = min(SubTile, my_cnt - sub_off);
+                        const int h = ltid >> 4;
+                        const int l16 = ltid & 15;
+                        const int half_id = l16 >> 3;
+                        const uint2* sk_u64 = reinterpret_cast<const uint2*>(smem_u.cold.sk);
 #pragma unroll 1
                         for (int i = 0; i < my_scnt; ++i) {
                             const uint2 w01 = sk_u64[i * 16 + l16];
@@ -3945,14 +3960,22 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
                                 w01.x, w01.y, q16, smem_u.cold.sk_ksum[i][half_id], smem_u.cold.sks[i][half_id]);
                             if (l16 == 0) smem_u.cold.weights[tloc][sub_off + i][h] = d;
                         }
-                    } else {
-                        const size_t q_off = size_t(sa.first + sa.t_pair + tloc) * size_t(sa.heads) * 256u;
-                        const float4* qh = reinterpret_cast<const float4*>(query + q_off) + (sa.kh * 8 + h) * 64 + l16 * 4;
+                    }
+                } else {
+                    const int my_scnt = (my_act && sub_off < my_cnt) ? min(SubTile, my_cnt - sub_off) : 0;
+                    const int h = ltid >> 4;
+                    const int l16 = ltid & 15;
+                    const int half_id = l16 >> 3;
+                    const uint2* sk_u64 = reinterpret_cast<const uint2*>(smem_u.cold.sk);
+                    const size_t q_off = size_t(sa.first + sa.t_pair + tloc) * size_t(sa.heads) * 256u;
+                    const float4* qh = reinterpret_cast<const float4*>(query + q_off) + (sa.kh * 8 + h) * 64 + l16 * 4;
 #pragma unroll 1
-                        for (int i = 0; i < my_scnt; ++i) {
+                    for (int i = 0; i < scnt; ++i) {
+                        const bool do_i = (i < my_scnt);
+                        float d = 0.f;
+                        if (do_i) {
                             const uint2 w01 = sk_u64[i * 16 + l16];
                             const float sk_s = smem_u.cold.sks[i][half_id];
-                            float d = 0.f;
                             {
                                 int qz = 0;
                                 asm volatile("" : "+R"(qz) :: "memory");
@@ -3971,9 +3994,26 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
                                 q3.x *= scale; q3.y *= scale; q3.z *= scale; q3.w *= scale;
                                 d = ov_saw_dot_s4_f4_half(w01.y, q2, q3, d) * sk_s;
                             }
+                        }
+                        // 0-shfl SMEM 16-lane tree sum (2 heads x 16 lanes = 32 floats in cold.red_u.red).
 #pragma unroll
-                            for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
-                            if (l16 == 0) smem_u.cold.weights[tloc][sub_off + i][h] = d;
+                        for (int t_sel = 0; t_sel < 2; ++t_sel) {
+#pragma unroll
+                            for (int hg = 0; hg < 4; ++hg) {
+                                if (do_i && tloc == t_sel && (h >> 1) == hg) {
+                                    smem_u.cold.red_u.red[(h & 1) * 16 + l16] = d;
+                                }
+                                __syncthreads();
+                                if (do_i && tloc == t_sel && (h >> 1) == hg && l16 == 0) {
+                                    const float* r = &smem_u.cold.red_u.red[(h & 1) * 16];
+                                    const float s0 = (r[0] + r[8]) + (r[1] + r[9]);
+                                    const float s1 = (r[2] + r[10]) + (r[3] + r[11]);
+                                    const float s2 = (r[4] + r[12]) + (r[5] + r[13]);
+                                    const float s3 = (r[6] + r[14]) + (r[7] + r[15]);
+                                    smem_u.cold.weights[tloc][sub_off + i][h] = (s0 + s1) + (s2 + s3);
+                                }
+                                __syncthreads();
+                            }
                         }
                     }
                 }
@@ -3989,35 +4029,64 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
                 const int kh_l = sa.kh;
                 if (tloc == 0 && i0 < scnt0) {
                     const size_t row0 = size_t(base + i0) * kvh + kh_l;
-                    const auto* value = reinterpret_cast<const uint4*>(static_cast<size_t>(sa.vc));
+                    const auto* value = reinterpret_cast<const uint4*>(static_cast<size_t>(sa.ptr_or_red.c.vc));
                     smem_u.cold.sk[i0][sub] = value[row0 * 8 + sub];
                 }
                 if (tid < scnt0) {
-                    const auto* vsp = reinterpret_cast<const uint16_t*>(static_cast<size_t>(sa.vs)) +
+                    const auto* vsp = reinterpret_cast<const uint16_t*>(static_cast<size_t>(sa.ptr_or_red.c.vs)) +
                                       (size_t(base + tid) * kvh + kh_l) * 2;
                     smem_u.cold.sks[tid][0] = __half2float(__ushort_as_half(vsp[0]));
                     smem_u.cold.sks[tid][1] = __half2float(__ushort_as_half(vsp[1]));
                 }
             }
-            if (my_act) {
+            // 0-shfl SMEM online softmax over Tile=16 active lanes (reuses cold.red_u.red[0..15]).
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const int hh = 2 * wave + j;
-                    const float dot = lane < my_cnt ? smem_u.cold.weights[tloc][lane][hh] : -INFINITY;
-                    float peak = fmaxf(top[j], dot);
+            for (int t_sel = 0; t_sel < 2; ++t_sel) {
 #pragma unroll
-                    for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
-                    const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
-                    float z = peak == -INFINITY ? 0.f : expf(dot - peak);
-                    if (lane < my_cnt) smem_u.cold.weights[tloc][lane][hh] = z;
+                for (int w_sel = 0; w_sel < 4; ++w_sel) {
 #pragma unroll
-                    for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
-                    sum[j] = fmaf(sum[j], factor, z);
-                    top[j] = peak;
-                    if (lane == 0) shrink[tloc][hh] = factor;
+                    for (int j = 0; j < 2; ++j) {
+                        const bool sel = my_act && (tloc == t_sel) && (wave == w_sel);
+                        const int hh = 2 * wave + j;
+                        const float dot = (sel && lane < my_cnt) ? smem_u.cold.weights[tloc][lane][hh] : -INFINITY;
+                        if (sel && lane < Tile) {
+                            smem_u.cold.red_u.red[lane] = fmaxf(top[j], dot);
+                        }
+                        __syncthreads();
+                        float peak = -INFINITY;
+                        float factor = 1.f;
+                        float z_val = 0.f;
+                        if (sel) {
+                            const float* r = smem_u.cold.red_u.red;
+                            const float m0 = fmaxf(fmaxf(r[0], r[8]), fmaxf(r[1], r[9]));
+                            const float m1 = fmaxf(fmaxf(r[2], r[10]), fmaxf(r[3], r[11]));
+                            const float m2 = fmaxf(fmaxf(r[4], r[12]), fmaxf(r[5], r[13]));
+                            const float m3 = fmaxf(fmaxf(r[6], r[14]), fmaxf(r[7], r[15]));
+                            peak = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+                            factor = (peak == -INFINITY) ? 1.f : expf(top[j] - peak);
+                            z_val = (peak == -INFINITY) ? 0.f : expf(dot - peak);
+                            if (lane < my_cnt) smem_u.cold.weights[tloc][lane][hh] = z_val;
+                        }
+                        __syncthreads();
+                        if (sel && lane < Tile) {
+                            smem_u.cold.red_u.red[lane] = z_val;
+                        }
+                        __syncthreads();
+                        if (sel) {
+                            const float* r = smem_u.cold.red_u.red;
+                            const float z0 = (r[0] + r[8]) + (r[1] + r[9]);
+                            const float z1 = (r[2] + r[10]) + (r[3] + r[11]);
+                            const float z2 = (r[4] + r[12]) + (r[5] + r[13]);
+                            const float z3 = (r[6] + r[14]) + (r[7] + r[15]);
+                            const float z = (z0 + z1) + (z2 + z3);
+                            sum[j] = fmaf(sum[j], factor, z);
+                            top[j] = peak;
+                            if (lane == 0) shrink[tloc][hh] = factor;
+                        }
+                        __syncthreads();
+                    }
                 }
             }
-            __syncthreads();
 
             if (my_act) {
                 uint32_t allzero = 0u;
@@ -4041,11 +4110,11 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
                     const int kh_l = sa.kh;
                     if (tloc == 0 && i0 < scnt) {
                         const size_t row0 = size_t(base + sub_off + i0) * kvh + kh_l;
-                        const auto* value = reinterpret_cast<const uint4*>(static_cast<size_t>(sa.vc));
+                        const auto* value = reinterpret_cast<const uint4*>(static_cast<size_t>(sa.ptr_or_red.c.vc));
                         smem_u.cold.sk[i0][sub] = value[row0 * 8 + sub];
                     }
                     if (tid < scnt) {
-                        const auto* vsp = reinterpret_cast<const uint16_t*>(static_cast<size_t>(sa.vs)) +
+                        const auto* vsp = reinterpret_cast<const uint16_t*>(static_cast<size_t>(sa.ptr_or_red.c.vs)) +
                                           (size_t(base + sub_off + tid) * kvh + kh_l) * 2;
                         smem_u.cold.sks[tid][0] = __half2float(__ushort_as_half(vsp[0]));
                         smem_u.cold.sks[tid][1] = __half2float(__ushort_as_half(vsp[1]));
@@ -4079,6 +4148,8 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
 
     // Segment 2: Hot H128-FP16 union [h_beg, h_end) across active tokens (HotTile=4).
     if (sa.h_beg < sa.h_end) {
+        // Cold-phase pointers (kc/ks/vc/vs) are dead after Cold loop trailing __syncthreads().
+        float* const hot_red = s_args.ptr_or_red.hot_red;
 #pragma unroll 1
         for (int base = sa.h_beg; base < sa.h_end; base += HotTile) {
             const int h_load_cnt = min(HotTile, sa.h_end - base);
@@ -4091,37 +4162,61 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
             }
             __syncthreads();
 
-            if (my_cnt > 0) {
+            {
                 const int h = ltid >> 4;
                 const int l16 = ltid & 15;
                 const size_t q_off = size_t(sa.first + sa.t_pair + tloc) * size_t(sa.heads) * 256u;
                 const float4* qh = reinterpret_cast<const float4*>(query + q_off) + (sa.kh * 8 + h) * 64 + l16 * 4;
 #pragma unroll 1
-                for (int i = 0; i < my_cnt; ++i) {
-                    float d;
-                    {
-                        const uint4 k0 = smem_u.hot.sh[i * 32 + l16 * 2];
-                        int qz = 0;
-                        asm volatile("" : "+R"(qz) :: "memory");
-                        float4 q0 = qh[qz + 0];
-                        float4 q1 = qh[qz + 1];
-                        q0.x *= scale; q0.y *= scale; q0.z *= scale; q0.w *= scale;
-                        q1.x *= scale; q1.y *= scale; q1.z *= scale; q1.w *= scale;
-                        d = ov_saw_dot_f16x8(k0, q0, q1, 0.f);
+                for (int i = 0; i < h_load_cnt; ++i) {
+                    const bool do_i = (my_cnt > 0 && i < my_cnt);
+                    float d = 0.f;
+                    if (do_i) {
+                        {
+                            const uint4 k0 = smem_u.hot.sh[i * 32 + l16 * 2];
+                            int qz = 0;
+                            asm volatile("" : "+R"(qz) :: "memory");
+                            float4 q0 = qh[qz + 0];
+                            float4 q1 = qh[qz + 1];
+                            q0.x *= scale; q0.y *= scale; q0.z *= scale; q0.w *= scale;
+                            q1.x *= scale; q1.y *= scale; q1.z *= scale; q1.w *= scale;
+                            d = ov_saw_dot_f16x8(k0, q0, q1, 0.f);
+                        }
+                        {
+                            const uint4 k1 = smem_u.hot.sh[i * 32 + l16 * 2 + 1];
+                            int qz = 0;
+                            asm volatile("" : "+R"(qz) :: "memory");
+                            float4 q2 = qh[qz + 2];
+                            float4 q3 = qh[qz + 3];
+                            q2.x *= scale; q2.y *= scale; q2.z *= scale; q2.w *= scale;
+                            q3.x *= scale; q3.y *= scale; q3.z *= scale; q3.w *= scale;
+                            d = ov_saw_dot_f16x8(k1, q2, q3, d);
+                        }
                     }
-                    {
-                        const uint4 k1 = smem_u.hot.sh[i * 32 + l16 * 2 + 1];
-                        int qz = 0;
-                        asm volatile("" : "+R"(qz) :: "memory");
-                        float4 q2 = qh[qz + 2];
-                        float4 q3 = qh[qz + 3];
-                        q2.x *= scale; q2.y *= scale; q2.z *= scale; q2.w *= scale;
-                        q3.x *= scale; q3.y *= scale; q3.z *= scale; q3.w *= scale;
-                        d = ov_saw_dot_f16x8(k1, q2, q3, d);
-                    }
+                    // 0-shfl SMEM 16-lane tree sum using hot_red[8] in two 8-lane halves.
 #pragma unroll
-                    for (int off = 8; off; off >>= 1) d += __shfl_xor(d, off, 16);
-                    if (l16 == 0) smem_u.hot.weights[tloc][i][h] = d;
+                    for (int t_sel = 0; t_sel < 2; ++t_sel) {
+#pragma unroll
+                        for (int h_sel = 0; h_sel < 8; ++h_sel) {
+                            const bool sel = do_i && (tloc == t_sel) && (h == h_sel);
+                            float acc_d = 0.f;
+#pragma unroll
+                            for (int half_l = 0; half_l < 2; ++half_l) {
+                                if (sel && (l16 >> 3) == half_l) {
+                                    hot_red[l16 & 7] = d;
+                                }
+                                __syncthreads();
+                                if (sel && l16 == 0) {
+                                    acc_d += ((hot_red[0] + hot_red[1]) + (hot_red[2] + hot_red[3])) +
+                                             ((hot_red[4] + hot_red[5]) + (hot_red[6] + hot_red[7]));
+                                }
+                                __syncthreads();
+                            }
+                            if (sel && l16 == 0) {
+                                smem_u.hot.weights[tloc][i][h] = acc_d;
+                            }
+                        }
+                    }
                 }
             }
             __syncthreads();
@@ -4131,25 +4226,45 @@ __global__ void __launch_bounds__(256, 4) ov_saw_skinny_window2_hot(
                 const auto* hot_v_u4 = reinterpret_cast<const uint4*>(static_cast<size_t>(sa.hot_v));
                 smem_u.hot.sh[wave * 32 + lane] = hot_v_u4[row0 * 32 + lane];
             }
-            if (my_cnt > 0) {
+            // 0-shfl SMEM online softmax over HotTile=4 active lanes (reuses hot_red[0..3]).
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const int hh = 2 * wave + j;
-                    const float dot = lane < my_cnt ? smem_u.hot.weights[tloc][lane][hh] : -INFINITY;
-                    float peak = fmaxf(top[j], dot);
+            for (int t_sel = 0; t_sel < 2; ++t_sel) {
 #pragma unroll
-                    for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
-                    const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
-                    float z = peak == -INFINITY ? 0.f : expf(dot - peak);
-                    if (lane < my_cnt) smem_u.hot.weights[tloc][lane][hh] = z;
+                for (int w_sel = 0; w_sel < 4; ++w_sel) {
 #pragma unroll
-                    for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
-                    sum[j] = fmaf(sum[j], factor, z);
-                    top[j] = peak;
-                    if (lane == 0) shrink[tloc][hh] = factor;
+                    for (int j = 0; j < 2; ++j) {
+                        const bool sel = (my_cnt > 0) && (tloc == t_sel) && (wave == w_sel);
+                        const int hh = 2 * wave + j;
+                        const float dot = (sel && lane < my_cnt) ? smem_u.hot.weights[tloc][lane][hh] : -INFINITY;
+                        if (sel && lane < HotTile) {
+                            hot_red[lane] = fmaxf(top[j], dot);
+                        }
+                        __syncthreads();
+                        float peak = -INFINITY;
+                        float factor = 1.f;
+                        float z_val = 0.f;
+                        if (sel) {
+                            peak = fmaxf(fmaxf(hot_red[0], hot_red[1]),
+                                         fmaxf(hot_red[2], hot_red[3]));
+                            factor = (peak == -INFINITY) ? 1.f : expf(top[j] - peak);
+                            z_val = (peak == -INFINITY) ? 0.f : expf(dot - peak);
+                            if (lane < my_cnt) smem_u.hot.weights[tloc][lane][hh] = z_val;
+                        }
+                        __syncthreads();
+                        if (sel && lane < HotTile) {
+                            hot_red[lane] = z_val;
+                        }
+                        __syncthreads();
+                        if (sel) {
+                            const float z = (hot_red[0] + hot_red[1]) + (hot_red[2] + hot_red[3]);
+                            sum[j] = fmaf(sum[j], factor, z);
+                            top[j] = peak;
+                            if (lane == 0) shrink[tloc][hh] = factor;
+                        }
+                        __syncthreads();
+                    }
                 }
             }
-            __syncthreads();
 
             if (my_cnt > 0) {
                 uint32_t allzero = 0u;

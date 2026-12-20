@@ -3919,7 +3919,7 @@ __global__ void __launch_bounds__(128)
 #endif
 musa_route_top8_kernel(const float* __restrict__ logits, int n_expert,
                        int32_t* __restrict__ ids, float* __restrict__ w,
-                       int parity_rank) {
+                       int parity_rank, int max_k = 8, float prob_thresh = 0.0f) {
     const int row = int(blockIdx.x);
     const int tid = int(threadIdx.x);
     const float* lg = logits + size_t(row) * size_t(n_expert);
@@ -4031,12 +4031,34 @@ musa_route_top8_kernel(const float* __restrict__ logits, int n_expert,
         const float denom = fmaxf(sum, 6.103515625e-5f);
         int32_t out_id = s_ti[tid];
         float out_w = s_e[tid] / denom;
-        if (parity_rank >= 0 && ((out_id & 1) != parity_rank)) {
-            out_id = -1;
-            out_w = 0.0f;
+        if (max_k >= 8 && prob_thresh <= 0.0f) {
+            if (parity_rank >= 0 && ((out_id & 1) != parity_rank)) {
+                out_id = -1;
+                out_w = 0.0f;
+            }
+            ids[size_t(row) * 8u + size_t(tid)] = out_id;
+            w[size_t(row) * 8u + size_t(tid)] = out_w;
+        } else {
+            const bool keep = (tid == 0) || (tid < max_k && out_w >= prob_thresh);
+            s_e[tid] = keep ? s_e[tid] : 0.0f;
+            s_ti[tid] = keep ? out_id : -1;
         }
-        ids[size_t(row) * 8u + size_t(tid)] = out_id;
-        w[size_t(row) * 8u + size_t(tid)] = out_w;
+    }
+    if (max_k < 8 || prob_thresh > 0.0f) {
+        __syncthreads();
+        if (tid < 8) {
+            const float kept_sum = ((s_e[0] + s_e[1]) + (s_e[2] + s_e[3])) +
+                                   ((s_e[4] + s_e[5]) + (s_e[6] + s_e[7]));
+            const float kept_denom = fmaxf(kept_sum, 6.103515625e-5f);
+            int32_t out_id = s_ti[tid];
+            float out_w = (out_id >= 0) ? (s_e[tid] / kept_denom) : 0.0f;
+            if (parity_rank >= 0 && out_id >= 0 && ((out_id & 1) != parity_rank)) {
+                out_id = -1;
+                out_w = 0.0f;
+            }
+            ids[size_t(row) * 8u + size_t(tid)] = out_id;
+            w[size_t(row) * 8u + size_t(tid)] = out_w;
+        }
     }
 #endif
 }
@@ -4574,8 +4596,24 @@ bool musa_route_top8(const float* logits, int n_expert, int rows,
 #else
     constexpr unsigned kThreads = 128u;
 #endif
+    static const int max_k = []() {
+        const char* s = std::getenv("HERD_MUSA_MOE_TOPK");
+        if (!s || !s[0]) return 8;
+        char* end = nullptr;
+        const long k = std::strtol(s, &end, 10);
+        if (end == s || *end != '\0') return 8;
+        return int(k < 1 ? 1 : (k > 8 ? 8 : k));
+    }();
+    static const float prob_thresh = []() {
+        const char* s = std::getenv("HERD_MUSA_MOE_PROB_THRESH");
+        if (!s || !s[0]) return 0.0f;
+        char* end = nullptr;
+        const float t = std::strtof(s, &end);
+        if (end == s || *end != '\0' || !std::isfinite(t) || t <= 0.0f) return 0.0f;
+        return (t >= 1.0f) ? std::nextafter(1.0f, 0.0f) : t;
+    }();
     musa_route_top8_kernel<<<unsigned(rows), kThreads, 0, static_cast<hipStream_t>(stream)>>>(
-        logits, n_expert, ids, w, parity_rank);
+        logits, n_expert, ids, w, parity_rank, max_k, prob_thresh);
     check_launch("musa_route_top8");
     return true;
 }

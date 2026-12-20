@@ -1714,6 +1714,7 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
 // while reading w_up strictly 1x across rows in [5..16] (grid = 128u, block = 256).
 // Only CTA b16 == 0 writes optional out_inj / gr_lo so CTAs 1..127 never race-write.
 // LDS (G=64, R=16, UPDATE_R=true): 4096 + 64 + 256 + 256 + 32 + 32 + 256 = 4,992 B (<= 6,144 B).
+// O-12 (0-shfl SMEM finish_up): R=2 G=128 SMEM=2,104 B <= 3,072 B, target <= 48 VGPR (4-Cluster).
 // ============================================================================
 template <int G, int R, bool UPDATE_R>
 __global__ void __launch_bounds__(256, 4)
@@ -1769,10 +1770,24 @@ imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
         const size_t ps = size_t(part_stride);
         const bool vec4_ok = ((reinterpret_cast<uintptr_t>(partials) & 15u) == 0u) && ((part_stride & 3) == 0);
         constexpr int kPasses = (R + 7) >> 3;
+        float* const s_red_f = buf.s_red + wave * 32;
+        int* const s_red_i = reinterpret_cast<int*>(buf.s_red) + wave * 32;
+        // Keep packed s_lo words in registers until all passes finish reusing buf.s_red (0 extra SMEM).
+        uint32_t keep_w0[kPasses];
+        uint32_t keep_w1[kPasses];
+#pragma unroll
+        for (int pass = 0; pass < kPasses; ++pass) {
+            keep_w0[pass] = 0x80808080u;
+            keep_w1[pass] = 0x80808080u;
+        }
 #pragma unroll 1
         for (int pass = 0; pass < kPasses; ++pass) {
             const int r = pass * 8 + wave;
-            if (r < R && r < rows) {
+            const bool active_row = (r < R && r < rows);
+            float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
+            float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
+            float am = 0.0f;
+            if (active_row) {
                 const float* pbase = partials + size_t(r) * 4u * ps;
                 auto finish_dot = [&](int col) -> float {
                     const float sum4 = pbase[0u * ps + size_t(col)]
@@ -1784,8 +1799,6 @@ imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
                 if (b16 == 0 && fused_inj && out_inj && lane < 4) {
                     out_inj[size_t(r) * 4u + size_t(lane)] = finish_dot(hc_lr + lane);
                 }
-                float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
-                float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
                 if (col0 + 7 < hc_lr) {
                     float4 s0, s1;
                     if (vec4_ok) {
@@ -1843,50 +1856,71 @@ imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
                     y0 = ys[0]; y1 = ys[1]; y2 = ys[2]; y3 = ys[3];
                     y4 = ys[4]; y5 = ys[5]; y6 = ys[6]; y7 = ys[7];
                 }
-                float am = fmaxf(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))),
-                                 fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
-                const float lo_sc = ((am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f) * up_out_scale;
-                const float lo_inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
-                int qs = 0;
-                if (col0 < hc_lr && am > 0.0f) {
+                am = fmaxf(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))),
+                           fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
+            }
+            // O-12 0-shfl SMEM tree max reduction per wave (reuses buf.s_red, 0 extra SMEM)
+            s_red_f[lane] = am;
+            __syncthreads();
+            if (lane < 16) s_red_f[lane] = fmaxf(s_red_f[lane], s_red_f[lane + 16]);
+            __syncthreads();
+            if (lane < 8)  s_red_f[lane] = fmaxf(s_red_f[lane], s_red_f[lane + 8]);
+            __syncthreads();
+            if (lane < 4)  s_red_f[lane] = fmaxf(s_red_f[lane], s_red_f[lane + 4]);
+            __syncthreads();
+            if (lane < 2)  s_red_f[lane] = fmaxf(s_red_f[lane], s_red_f[lane + 2]);
+            __syncthreads();
+            const float am_max = fmaxf(s_red_f[0], s_red_f[1]);
+            int qs = 0;
+            if (active_row) {
+                const float lo_sc = ((am_max > 0.0f) ? (am_max * (1.0f / 127.0f)) : 0.0f) * up_out_scale;
+                const float lo_inv = (am_max > 0.0f) ? (127.0f / am_max) : 0.0f;
+                if (col0 < hc_lr && am_max > 0.0f) {
                     auto q1 = [&](float yv) -> int { return max(-127, min(127, __float2int_rn(yv * lo_inv))); };
                     const int q0 = q1(y0), q1v = q1(y1), q2 = q1(y2), q3 = q1(y3);
                     const int q4 = q1(y4), q5 = q1(y5), q6 = q1(y6), q7 = q1(y7);
-                    const uint32_t w0 = uint32_t(q0 + 128) | (uint32_t(q1v + 128) << 8)
-                                      | (uint32_t(q2 + 128) << 16) | (uint32_t(q3 + 128) << 24);
-                    const uint32_t w1 = uint32_t(q4 + 128) | (uint32_t(q5 + 128) << 8)
-                                      | (uint32_t(q6 + 128) << 16) | (uint32_t(q7 + 128) << 24);
-                    buf.s_lo[r * 64 + lane * 2 + 0] = w0;
-                    buf.s_lo[r * 64 + lane * 2 + 1] = w1;
+                    keep_w0[pass] = uint32_t(q0 + 128) | (uint32_t(q1v + 128) << 8)
+                                  | (uint32_t(q2 + 128) << 16) | (uint32_t(q3 + 128) << 24);
+                    keep_w1[pass] = uint32_t(q4 + 128) | (uint32_t(q5 + 128) << 8)
+                                  | (uint32_t(q6 + 128) << 16) | (uint32_t(q7 + 128) << 24);
                     qs = (q0 + q1v + q2 + q3) + (q4 + q5 + q6 + q7);
-                } else {
-                    buf.s_lo[r * 64 + lane * 2 + 0] = 0x80808080u;
-                    buf.s_lo[r * 64 + lane * 2 + 1] = 0x80808080u;
-                }
-                qs += __shfl_xor_sync(0xffffffffu, qs, 1);
-                qs += __shfl_xor_sync(0xffffffffu, qs, 2);
-                qs += __shfl_xor_sync(0xffffffffu, qs, 4);
-                if constexpr (G == 64) {
-                    if ((lane & 7) == 0) {
-                        s_lo_gsum[r * kUpGroups + (lane >> 3)] = float(qs) * 0.25f;
-                    }
-                } else {
-                    qs += __shfl_xor_sync(0xffffffffu, qs, 8);
-                    if ((lane & 15) == 0) {
-                        s_lo_gsum[r * kUpGroups + (lane >> 4)] = float(qs) * 0.25f;
-                    }
                 }
                 if (lane == 0) s_lo_sc[r] = lo_sc;
             } else if (r < R) {
-                buf.s_lo[r * 64 + lane * 2 + 0] = 0x80808080u;
-                buf.s_lo[r * 64 + lane * 2 + 1] = 0x80808080u;
                 if (lane < kUpGroups) s_lo_gsum[r * kUpGroups + lane] = 0.0f;
                 if (lane == 0) s_lo_sc[r] = 0.0f;
+            }
+            // Ensure all lanes finished reading am_max from s_red_f before reusing for qs.
+            __syncthreads();
+            s_red_i[lane] = qs;
+            __syncthreads();
+            if (active_row) {
+                if constexpr (G == 64) {
+                    if ((lane & 7) == 0) {
+                        const int gsum = ((s_red_i[lane + 0] + s_red_i[lane + 1])
+                                        + (s_red_i[lane + 2] + s_red_i[lane + 3]))
+                                       + ((s_red_i[lane + 4] + s_red_i[lane + 5])
+                                        + (s_red_i[lane + 6] + s_red_i[lane + 7]));
+                        s_lo_gsum[r * kUpGroups + (lane >> 3)] = float(gsum) * 0.25f;
+                    }
+                } else {
+                    if ((lane & 15) == 0) {
+                        int gsum = 0;
+#pragma unroll
+                        for (int k = 0; k < 16; ++k) gsum += s_red_i[lane + k];
+                        s_lo_gsum[r * kUpGroups + (lane >> 4)] = float(gsum) * 0.25f;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        // All passes finished reading buf.s_red; materialize packed s_lo words.
+#pragma unroll
+        for (int pass = 0; pass < kPasses; ++pass) {
+            const int r = pass * 8 + wave;
+            if (r < R) {
+                buf.s_lo[r * 64 + lane * 2 + 0] = keep_w0[pass];
+                buf.s_lo[r * 64 + lane * 2 + 1] = keep_w1[pass];
             }
         }
     }
@@ -2139,6 +2173,7 @@ imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
 // remaining bit-for-bit 0-ULP identical to the 128-CTA kernel.
 // Uses dedicated s_lo[R*64] (read-only across both sub-tiles) + 8-row sliding s_mix[512]
 // (2,048 B) -> max LDS = 6,720 B <= 8,192 B (4 CTA/CU on gfx1030).
+// O-12 (0-shfl SMEM finish_up): R=2 G=128 SMEM=2,616 B <= 3,072 B, target <= 48 VGPR (4-Cluster).
 // ============================================================================
 template <int G, int R, bool UPDATE_R>
 __global__ void __launch_bounds__(256, 4)
@@ -2180,10 +2215,16 @@ imma_gr_finish_up_gate_mean_u4_asym_64cta_rN_kernel(
         const size_t ps = size_t(part_stride);
         const bool vec4_ok = ((reinterpret_cast<uintptr_t>(partials) & 15u) == 0u) && ((part_stride & 3) == 0);
         constexpr int kPasses = R >> 3;
+        float* const s_red_f = s_mix + wave * 32;
+        int* const s_red_i = reinterpret_cast<int*>(s_mix) + wave * 32;
 #pragma unroll 1
         for (int pass = 0; pass < kPasses; ++pass) {
             const int r = pass * 8 + wave;
-            if (r < rows) {
+            const bool active_row = (r < rows);
+            float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
+            float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
+            float am = 0.0f;
+            if (active_row) {
                 const float* pbase = partials + size_t(r) * 4u * ps;
                 auto finish_dot = [&](int col) -> float {
                     const float sum4 = pbase[0u * ps + size_t(col)]
@@ -2195,8 +2236,6 @@ imma_gr_finish_up_gate_mean_u4_asym_64cta_rN_kernel(
                 if (cta == 0 && fused_inj && out_inj && lane < 4) {
                     out_inj[size_t(r) * 4u + size_t(lane)] = finish_dot(hc_lr + lane);
                 }
-                float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
-                float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
                 if (col0 + 7 < hc_lr) {
                     float4 s0, s1;
                     if (vec4_ok) {
@@ -2254,17 +2293,26 @@ imma_gr_finish_up_gate_mean_u4_asym_64cta_rN_kernel(
                     y0 = ys[0]; y1 = ys[1]; y2 = ys[2]; y3 = ys[3];
                     y4 = ys[4]; y5 = ys[5]; y6 = ys[6]; y7 = ys[7];
                 }
-                float am = fmaxf(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))),
-                                 fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
-                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
-                const float lo_sc = ((am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f) * up_out_scale;
-                const float lo_inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
-                int qs = 0;
-                if (col0 < hc_lr && am > 0.0f) {
+                am = fmaxf(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))),
+                           fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
+            }
+            // O-12 0-shfl SMEM tree max reduction per wave (reuses idle Phase 1 s_mix, 0 extra SMEM)
+            s_red_f[lane] = am;
+            __syncthreads();
+            if (lane < 16) s_red_f[lane] = fmaxf(s_red_f[lane], s_red_f[lane + 16]);
+            __syncthreads();
+            if (lane < 8)  s_red_f[lane] = fmaxf(s_red_f[lane], s_red_f[lane + 8]);
+            __syncthreads();
+            if (lane < 4)  s_red_f[lane] = fmaxf(s_red_f[lane], s_red_f[lane + 4]);
+            __syncthreads();
+            if (lane < 2)  s_red_f[lane] = fmaxf(s_red_f[lane], s_red_f[lane + 2]);
+            __syncthreads();
+            const float am_max = fmaxf(s_red_f[0], s_red_f[1]);
+            int qs = 0;
+            if (active_row) {
+                const float lo_sc = ((am_max > 0.0f) ? (am_max * (1.0f / 127.0f)) : 0.0f) * up_out_scale;
+                const float lo_inv = (am_max > 0.0f) ? (127.0f / am_max) : 0.0f;
+                if (col0 < hc_lr && am_max > 0.0f) {
                     auto q1 = [&](float yv) -> int { return max(-127, min(127, __float2int_rn(yv * lo_inv))); };
                     const int q0 = q1(y0), q1v = q1(y1), q2 = q1(y2), q3 = q1(y3);
                     const int q4 = q1(y4), q5 = q1(y5), q6 = q1(y6), q7 = q1(y7);
@@ -2279,19 +2327,6 @@ imma_gr_finish_up_gate_mean_u4_asym_64cta_rN_kernel(
                     s_lo[r * 64 + lane * 2 + 0] = 0x80808080u;
                     s_lo[r * 64 + lane * 2 + 1] = 0x80808080u;
                 }
-                qs += __shfl_xor_sync(0xffffffffu, qs, 1);
-                qs += __shfl_xor_sync(0xffffffffu, qs, 2);
-                qs += __shfl_xor_sync(0xffffffffu, qs, 4);
-                if constexpr (G == 64) {
-                    if ((lane & 7) == 0) {
-                        s_lo_gsum[r * kUpGroups + (lane >> 3)] = float(qs) * 0.25f;
-                    }
-                } else {
-                    qs += __shfl_xor_sync(0xffffffffu, qs, 8);
-                    if ((lane & 15) == 0) {
-                        s_lo_gsum[r * kUpGroups + (lane >> 4)] = float(qs) * 0.25f;
-                    }
-                }
                 if (lane == 0) s_lo_sc[r] = lo_sc;
             } else {
                 s_lo[r * 64 + lane * 2 + 0] = 0x80808080u;
@@ -2299,6 +2334,29 @@ imma_gr_finish_up_gate_mean_u4_asym_64cta_rN_kernel(
                 if (lane < kUpGroups) s_lo_gsum[r * kUpGroups + lane] = 0.0f;
                 if (lane == 0) s_lo_sc[r] = 0.0f;
             }
+            // Ensure all lanes finished reading am_max from s_red_f before reusing for qs.
+            __syncthreads();
+            s_red_i[lane] = qs;
+            __syncthreads();
+            if (active_row) {
+                if constexpr (G == 64) {
+                    if ((lane & 7) == 0) {
+                        const int gsum = ((s_red_i[lane + 0] + s_red_i[lane + 1])
+                                        + (s_red_i[lane + 2] + s_red_i[lane + 3]))
+                                       + ((s_red_i[lane + 4] + s_red_i[lane + 5])
+                                        + (s_red_i[lane + 6] + s_red_i[lane + 7]));
+                        s_lo_gsum[r * kUpGroups + (lane >> 3)] = float(gsum) * 0.25f;
+                    }
+                } else {
+                    if ((lane & 15) == 0) {
+                        int gsum = 0;
+#pragma unroll
+                        for (int k = 0; k < 16; ++k) gsum += s_red_i[lane + k];
+                        s_lo_gsum[r * kUpGroups + (lane >> 4)] = float(gsum) * 0.25f;
+                    }
+                }
+            }
+            __syncthreads();
         }
     }
 

@@ -3406,10 +3406,31 @@ struct MusaFastDflash2::Impl {
                     err = "MusaFastDflash2: context fc failed";
                     return false;
                 }
-                fast_df2_rms_norm_kernel<<<m, 256, 0, st>>>(fcy, sw.hidden_norm, hctx, N, eps);
-                if (!imma_quant_compact_u8(hctx, nullptr, N, m, scratch, scratch_bytes, st, &cx)) {
-                    err = "MusaFastDflash2: context hctx quant failed";
-                    return false;
+                if (N == 2048) {
+                    const size_t need = imma_compact_x_bytes(N, m);
+                    if (!scratch || need == 0 || need > scratch_bytes) {
+                        err = "MusaFastDflash2: scratch buffer too small for context fused ImmaCompactX";
+                        return false;
+                    }
+                    const size_t codes_b = imma_align16(static_cast<size_t>(m) * static_cast<size_t>(N));
+                    const size_t scales_b = imma_align16(static_cast<size_t>(m) * sizeof(float));
+                    auto* base = static_cast<uint8_t*>(scratch);
+                    auto* dst_u32 = reinterpret_cast<uint32_t*>(base);
+                    auto* dst_scales = reinterpret_cast<float*>(base + codes_b);
+                    auto* dst_sums = reinterpret_cast<uint32_t*>(base + codes_b + scales_b);
+                    cx.x_u32 = dst_u32;
+                    cx.x_scales = dst_scales;
+                    cx.x_sums = dst_sums;
+                    cx.n_in = N;
+                    cx.rows = m;
+                    fast_df2_rms_norm_quant_u8_kernel<<<m, 256, 0, st>>>(
+                        fcy, sw.hidden_norm, hctx, dst_u32, dst_scales, dst_sums, N, eps);
+                } else {
+                    fast_df2_rms_norm_kernel<<<m, 256, 0, st>>>(fcy, sw.hidden_norm, hctx, N, eps);
+                    if (!imma_quant_compact_u8(hctx, nullptr, N, m, scratch, scratch_bytes, st, &cx)) {
+                        err = "MusaFastDflash2: context hctx quant failed";
+                        return false;
+                    }
                 }
                 fast_df2_rope_table_kernel<<<m, 64, 0, st>>>(pos0 + off, m, sw.d_rope_inv, rt_ctx);
                 for (int l = 0; l < cfg.num_layers; ++l) {
@@ -4730,156 +4751,157 @@ bool MusaFastDflash2::draft(const float* taps_dev, int n_new, int64_t pos0, int3
     const int64_t eff_ctx = (win > 0 && s_pos > (int64_t)win) ? (int64_t)win : s_pos;
     const bool use_splitk = (eff_ctx >= 128);
     const int nd = ndraft;
+    const int eff_rows = std::min(nd + 1, B);
     profg.mark(1, st);
     auto run_draft_body = [&](bool use_dev_args) -> bool {
         if (use_dev_args) {
 #if defined(CUDART_VERSION)
-            fast_df2_rope_table_d_kernel<<<B, 64, 0, st>>>(im.d_draft_args, B, sw.d_rope_inv, im.rt_blk);
+            fast_df2_rope_table_d_kernel<<<eff_rows, 64, 0, st>>>(im.d_draft_args, eff_rows, sw.d_rope_inv, im.rt_blk);
 #else
             return false;
 #endif
         } else {
-            fast_df2_rope_table_kernel<<<B, 64, 0, st>>>(s_pos, B, sw.d_rope_inv, im.rt_blk);
+            fast_df2_rope_table_kernel<<<eff_rows, 64, 0, st>>>(s_pos, eff_rows, sw.d_rope_inv, im.rt_blk);
         }
         if (fuse_q) {
             if (sw.use_u8_g32) {
-                if (!carve_g32(N, B)) return false;
-                fast_df2_rms_norm_quant_u8g32_kernel<<<B, 256, 0, st>>>(im.h, sw.layers[0].input_norm, im.xn,
+                if (!carve_g32(N, eff_rows)) return false;
+                fast_df2_rms_norm_quant_u8g32_kernel<<<eff_rows, 256, 0, st>>>(im.h, sw.layers[0].input_norm, im.xn,
                                                                         g32_u32, g32_meta, N, eps);
             } else {
-                if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
-                fast_df2_rms_norm_quant_u8_kernel<<<B, 256, 0, st>>>(im.h, sw.layers[0].input_norm, im.xn,
+                if (!carve_cx(N, eff_rows, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_rms_norm_quant_u8_kernel<<<eff_rows, 256, 0, st>>>(im.h, sw.layers[0].input_norm, im.xn,
                                                                      cx_u32, cx_sc, cx_su, N, eps);
             }
         } else {
-            fast_df2_rms_norm_kernel<<<B, 256, 0, st>>>(im.h, sw.layers[0].input_norm, im.xn, N, eps);
+            fast_df2_rms_norm_kernel<<<eff_rows, 256, 0, st>>>(im.h, sw.layers[0].input_norm, im.xn, N, eps);
         }
         if (!use_dev_args && !chk_launch("rms_norm l0")) return false;
         for (int l = 0; l < L; ++l) {
         const auto& W = sw.layers[static_cast<size_t>(l)];
         if (!fuse_q) {
-            if (!quant(im.xn, N, B)) return false;
+            if (!quant(im.xn, N, eff_rows)) return false;
         }
         if (!linear(W.attn_conv_proj, W.attn_conv_proj_u4, im.dyn)) return false;
         if (fuse_q) {
             if (sw.use_u8_g32) {
-                if (!carve_g32(N, B)) return false;
-                fast_df2_conv_prepare_quant_u8g32_kernel<<<B, 256, 0, st>>>(
+                if (!carve_g32(N, eff_rows)) return false;
+                fast_df2_conv_prepare_quant_u8g32_kernel<<<eff_rows, 256, 0, st>>>(
                     im.xn, im.dyn, dyn_stride, W.attn_conv_base, g32_u32, g32_meta, N, G);
             } else {
-                if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
-                fast_df2_conv_prepare_quant_u8_kernel<<<B, 256, 0, st>>>(
+                if (!carve_cx(N, eff_rows, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_conv_prepare_quant_u8_kernel<<<eff_rows, 256, 0, st>>>(
                     im.xn, im.dyn, dyn_stride, W.attn_conv_base, cx_u32, cx_sc, cx_su, N, G);
             }
         } else {
-            fast_df2_conv_prepare_kernel<<<dim3(N / 256, B), 256, 0, st>>>(im.xn, im.dyn, dyn_stride, W.attn_conv_base,
+            fast_df2_conv_prepare_kernel<<<dim3(N / 256, eff_rows), 256, 0, st>>>(im.xn, im.dyn, dyn_stride, W.attn_conv_base,
                                                                            im.xc, N, G);
-            if (!quant(im.xc, N, B)) return false;
+            if (!quant(im.xc, N, eff_rows)) return false;
         }
         if (!linear(W.qkv_proj, W.qkv_proj_u4, im.qkv)) return false;
-        fast_df2_norm_rope_qkv_split_kernel<<<dim3(B, im.cfg.num_heads + 2 * im.cfg.num_kv_heads), 128, 0, st>>>(
+        fast_df2_norm_rope_qkv_split_kernel<<<dim3(eff_rows, im.cfg.num_heads + 2 * im.cfg.num_kv_heads), 128, 0, st>>>(
             im.qkv, W.q_norm, W.k_norm, im.rt_blk, im.qn, im.kblk, im.v,
             im.cfg.num_heads, im.cfg.num_kv_heads, eps);
         if (use_splitk) {
             if (use_dev_args) {
 #if defined(CUDART_VERSION)
-                fast_df2_gqa_attn_splitk_part_d_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups * kFastDf2AttnSplitK), 128, 0, st>>>(
+                fast_df2_gqa_attn_splitk_part_d_kernel<<<dim3(eff_rows, im.cfg.num_kv_heads, q_groups * kFastDf2AttnSplitK), 128, 0, st>>>(
                     im.qn, im.kring[l], im.vring[l], im.kblk, im.v, im.tag,
                     im.attn_part_m, im.attn_part_l, im.attn_part_o, im.d_draft_args, kRing, win,
-                    im.cfg.num_heads, im.cfg.num_kv_heads, B, causal);
+                    im.cfg.num_heads, im.cfg.num_kv_heads, eff_rows, causal);
 #else
                 return false;
 #endif
             } else {
-                fast_df2_gqa_attn_splitk_part_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups * kFastDf2AttnSplitK), 128, 0, st>>>(
+                fast_df2_gqa_attn_splitk_part_kernel<<<dim3(eff_rows, im.cfg.num_kv_heads, q_groups * kFastDf2AttnSplitK), 128, 0, st>>>(
                     im.qn, im.kring[l], im.vring[l], im.kblk, im.v, im.tag,
                     im.attn_part_m, im.attn_part_l, im.attn_part_o, s_pos, epoch_i, kRing, win,
-                    im.cfg.num_heads, im.cfg.num_kv_heads, B, causal);
+                    im.cfg.num_heads, im.cfg.num_kv_heads, eff_rows, causal);
             }
-            fast_df2_gqa_attn_splitk_merge_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups), 128, 0, st>>>(
+            fast_df2_gqa_attn_splitk_merge_kernel<<<dim3(eff_rows, im.cfg.num_kv_heads, q_groups), 128, 0, st>>>(
                 im.attn_part_m, im.attn_part_l, im.attn_part_o, im.ao,
                 im.cfg.num_heads, im.cfg.num_kv_heads);
         } else {
             if (use_dev_args) {
 #if defined(CUDART_VERSION)
-                fast_df2_gqa_attn_0spill_d_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups), 128, 0, st>>>(
+                fast_df2_gqa_attn_0spill_d_kernel<<<dim3(eff_rows, im.cfg.num_kv_heads, q_groups), 128, 0, st>>>(
                     im.qn, im.kring[l], im.vring[l], im.kblk, im.v, im.tag, im.ao, im.d_draft_args, kRing, win,
-                    im.cfg.num_heads, im.cfg.num_kv_heads, B, causal);
+                    im.cfg.num_heads, im.cfg.num_kv_heads, eff_rows, causal);
 #else
                 return false;
 #endif
             } else {
-                fast_df2_gqa_attn_0spill_kernel<<<dim3(B, im.cfg.num_kv_heads, q_groups), 128, 0, st>>>(
+                fast_df2_gqa_attn_0spill_kernel<<<dim3(eff_rows, im.cfg.num_kv_heads, q_groups), 128, 0, st>>>(
                     im.qn, im.kring[l], im.vring[l], im.kblk, im.v, im.tag, im.ao, s_pos, epoch_i, kRing, win,
-                    im.cfg.num_heads, im.cfg.num_kv_heads, B, causal);
+                    im.cfg.num_heads, im.cfg.num_kv_heads, eff_rows, causal);
             }
         }
         if (!use_dev_args && !chk_launch("attn")) return false;
-        if (!quant(im.ao, HQ, B)) return false;
+        if (!quant(im.ao, HQ, eff_rows)) return false;
         if (!linear(W.o_proj, W.o_proj_u4, im.o)) return false;
         if (fuse_q) {
             if (sw.use_u8_g32) {
-                if (!carve_g32(N, B)) return false;
-                fast_df2_conv_res_rms_quant_u8g32_kernel<<<B, 256, 0, st>>>(
+                if (!carve_g32(N, eff_rows)) return false;
+                fast_df2_conv_res_rms_quant_u8g32_kernel<<<eff_rows, 256, 0, st>>>(
                     im.o, im.dyn, dyn_stride, W.attn_conv_base + 2 * N, im.h, W.post_attn_norm, im.xn,
                     g32_u32, g32_meta, N, G, eps);
             } else {
-                if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
-                fast_df2_conv_res_rms_quant_u8_kernel<<<B, 256, 0, st>>>(
+                if (!carve_cx(N, eff_rows, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_conv_res_rms_quant_u8_kernel<<<eff_rows, 256, 0, st>>>(
                     im.o, im.dyn, dyn_stride, W.attn_conv_base + 2 * N, im.h, W.post_attn_norm, im.xn,
                     cx_u32, cx_sc, cx_su, N, G, eps);
             }
         } else {
-            fast_df2_conv_res_rms_kernel<<<B, 256, 0, st>>>(im.o, im.dyn, dyn_stride, W.attn_conv_base + 2 * N, im.h,
+            fast_df2_conv_res_rms_kernel<<<eff_rows, 256, 0, st>>>(im.o, im.dyn, dyn_stride, W.attn_conv_base + 2 * N, im.h,
                                                             W.post_attn_norm, im.xn, N, G, eps);
-            if (!quant(im.xn, N, B)) return false;
+            if (!quant(im.xn, N, eff_rows)) return false;
         }
         if (!linear(W.mlp_conv_proj, W.mlp_conv_proj_u4, im.dyn)) return false;
         if (fuse_q) {
             if (sw.use_u8_g32) {
-                if (!carve_g32(N, B)) return false;
-                fast_df2_conv_prepare_quant_u8g32_kernel<<<B, 256, 0, st>>>(
+                if (!carve_g32(N, eff_rows)) return false;
+                fast_df2_conv_prepare_quant_u8g32_kernel<<<eff_rows, 256, 0, st>>>(
                     im.xn, im.dyn, dyn_stride, W.mlp_conv_base, g32_u32, g32_meta, N, G);
             } else {
-                if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
-                fast_df2_conv_prepare_quant_u8_kernel<<<B, 256, 0, st>>>(
+                if (!carve_cx(N, eff_rows, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_conv_prepare_quant_u8_kernel<<<eff_rows, 256, 0, st>>>(
                     im.xn, im.dyn, dyn_stride, W.mlp_conv_base, cx_u32, cx_sc, cx_su, N, G);
             }
         } else {
-            fast_df2_conv_prepare_kernel<<<dim3(N / 256, B), 256, 0, st>>>(im.xn, im.dyn, dyn_stride, W.mlp_conv_base,
+            fast_df2_conv_prepare_kernel<<<dim3(N / 256, eff_rows), 256, 0, st>>>(im.xn, im.dyn, dyn_stride, W.mlp_conv_base,
                                                                            im.xc, N, G);
-            if (!quant(im.xc, N, B)) return false;
+            if (!quant(im.xc, N, eff_rows)) return false;
         }
         if (!linear(W.gu_proj, W.gu_proj_u4, im.gu)) return false;
         if (fuse_q) {
             if (sw.use_u8_g32) {
-                if (!carve_g32(I, B)) return false;
-                fast_df2_swiglu_quant_u8g32_kernel<<<B, 256, 0, st>>>(im.gu, g32_u32, g32_meta, I, B);
+                if (!carve_g32(I, eff_rows)) return false;
+                fast_df2_swiglu_quant_u8g32_kernel<<<eff_rows, 256, 0, st>>>(im.gu, g32_u32, g32_meta, I, eff_rows);
             } else {
-                if (!carve_cx(I, B, cx_u32, cx_sc, cx_su)) return false;
-                fast_df2_swiglu_quant_u8_kernel<<<B, 256, 0, st>>>(im.gu, cx_u32, cx_sc, cx_su, I, B);
+                if (!carve_cx(I, eff_rows, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_swiglu_quant_u8_kernel<<<eff_rows, 256, 0, st>>>(im.gu, cx_u32, cx_sc, cx_su, I, eff_rows);
             }
         } else {
-            fast_df2_swiglu_fused_kernel<<<dim3((I + 255) / 256, B), 256, 0, st>>>(im.gu, im.swi, I, B);
-            if (!quant(im.swi, I, B)) return false;
+            fast_df2_swiglu_fused_kernel<<<dim3((I + 255) / 256, eff_rows), 256, 0, st>>>(im.gu, im.swi, I, eff_rows);
+            if (!quant(im.swi, I, eff_rows)) return false;
         }
         if (!linear(W.down_proj, W.down_proj_u4, im.mlp)) return false;
         const float* next_gamma = (l + 1 < L) ? sw.layers[static_cast<size_t>(l + 1)].input_norm : sw.final_norm;
         float* next_out = (l + 1 < L) ? im.xn : im.fn;
         if (fuse_q && (l + 1 < L)) {
             if (sw.use_u8_g32) {
-                if (!carve_g32(N, B)) return false;
-                fast_df2_conv_res_rms_quant_u8g32_kernel<<<B, 256, 0, st>>>(
+                if (!carve_g32(N, eff_rows)) return false;
+                fast_df2_conv_res_rms_quant_u8g32_kernel<<<eff_rows, 256, 0, st>>>(
                     im.mlp, im.dyn, dyn_stride, W.mlp_conv_base + 2 * N, im.h, next_gamma, next_out,
                     g32_u32, g32_meta, N, G, eps);
             } else {
-                if (!carve_cx(N, B, cx_u32, cx_sc, cx_su)) return false;
-                fast_df2_conv_res_rms_quant_u8_kernel<<<B, 256, 0, st>>>(
+                if (!carve_cx(N, eff_rows, cx_u32, cx_sc, cx_su)) return false;
+                fast_df2_conv_res_rms_quant_u8_kernel<<<eff_rows, 256, 0, st>>>(
                     im.mlp, im.dyn, dyn_stride, W.mlp_conv_base + 2 * N, im.h, next_gamma, next_out,
                     cx_u32, cx_sc, cx_su, N, G, eps);
             }
         } else {
-            fast_df2_conv_res_rms_kernel<<<B, 256, 0, st>>>(im.mlp, im.dyn, dyn_stride, W.mlp_conv_base + 2 * N, im.h,
+            fast_df2_conv_res_rms_kernel<<<eff_rows, 256, 0, st>>>(im.mlp, im.dyn, dyn_stride, W.mlp_conv_base + 2 * N, im.h,
                                                             next_gamma, next_out, N, G, eps);
         }
         if (!use_dev_args && !chk_launch("layer conv_res_rms")) return false;
