@@ -147,7 +147,7 @@ private:
 
 enum class Host { wait_st1, emit_keep, wait_dr, st0_enq };
 enum class Gpu { st1, dr, st0 };
-enum class Draft { drwb, drbt, drw2, fallback };
+enum class Draft { drwb, drbt, drw2, fallback, drft2 };
 
 class BgenBurstProfile {
     using Clock = std::chrono::steady_clock;
@@ -162,7 +162,7 @@ class BgenBurstProfile {
         unsigned long long offered = 0;
         unsigned long long accepted = 0;
         std::array<unsigned long long, 4> wlen{};
-        std::array<unsigned long long, 4> drafts{};
+        std::array<unsigned long long, 5> drafts{};
         std::array<double, 4> lap{};
         std::array<double, 4> host_us{};
         double beat_us = 0.0;
@@ -312,12 +312,16 @@ public:
             std::snprintf(wlen_text, sizeof(wlen_text), "%llu/%llu/%llu",
                           s.wlen[0], s.wlen[1], s.wlen[2]);
         }
+        char drft2_text[48]{};
+        if (s.drafts[4] > 0) {
+            std::snprintf(drft2_text, sizeof(drft2_text), " drft2=%llu", s.drafts[4]);
+        }
         std::fprintf(stderr, "[herd-bgen-prof] mode=%s slots=%d valid=%d beats=%llu timed_beats=%llu "
                              "offered=%llu accepted=%llu acc_pct=%s wlen=%s "
-                             "drwb=%llu drbt=%llu drw2=%llu fb_dr=%llu "
+                             "drwb=%llu drbt=%llu drw2=%llu fb_dr=%llu%s "
                              "host_us(wait_st1=%.3f emit_keep=%.3f wait_dr=%.3f st0_enq=%.3f beat=%.3f)%s\n",
                      mode_, slots_, int(s.valid), s.beats, s.timed_beats, s.offered, s.accepted, acc_pct,
-                     wlen_text, s.drafts[0], s.drafts[1], s.drafts[2], s.drafts[3],
+                     wlen_text, s.drafts[0], s.drafts[1], s.drafts[2], s.drafts[3], drft2_text,
                      s.host_us[0] * inv, s.host_us[1] * inv, s.host_us[2] * inv, s.host_us[3] * inv,
                      s.beat_us * inv, gpu_text);
         std::fflush(stderr);

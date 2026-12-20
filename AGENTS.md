@@ -2204,3 +2204,17 @@ PASS1 `RC=0`（`/tmp/x44_split1priv_elf_pass1.json`），PASS2 `RC=1`（`/tmp/x4
     - `B2_SUFFIX_MTP=1 + B2_HYBRID_MAX_WLEN=6 + MTP_STEPS=2`：`steady_tps=129.18`（`slot0=59.14` / **`slot1=99.92 tok/s`**, `283 beats`, `wait_dr=3.225~3.448 ms/beat`）。
 - **本地回归与远端卫生**：新增/更新单测 `musa_wave_x58_pingpong_multisnap_test.py`、`musa_wave_x58_gdn_int8_state_test.py`、`musa_wave_x59_saw4_bfla_opt_test.py`、`musa_wave_x60_hachi_priv0_test.py`、`musa_wave_x61_gdn_per8_zero_barrier_test.py`、`musa_wave_x5_p1_gdn_pingpong_test.py`（53/53 PASS），`tools/verify_modules.py` 21/21 PASS，`third_party/upstream` 0 脏行；远端收尾均确认 0 残留进程、双卡显存 `[14196, 16335] MiB`、`dmesg` `WARNING` 增量 `0`、watchdog 三项为真。
 - **Wave X62 下一步实测杠杆**：验证 `HERD_MUSA_SYM_TP2=1`（Symmetric TP+EP=2 双卡 50/50 切分 + B=2 合批共享权重带宽）与 `--draft-vocab 65536/32768` 草稿头词表裁剪（压缩 `wait_dr=1.65~3.45 ms/beat`，主模型 0 KL 影响）。
+
+### 7.29.7 Wave X63 方向 2（DRW7 k4 2-step + QSA WAVE_CAP + WO4096 R34 Fast）实测与决策（2026-12-20）
+
+- **代码变更与静态 ELF 审计（远端二进制 `cf72739b2191b01231575360e64376bc`，产物 `/tmp/x63_d2_bench/`）**：
+  - **D2-1（`seams.cpp`, `musa_bgen_profile.hpp`）**：新增 `sym_pp_draft_rows3_2step_dev_embed_argmax`（`'DRW7'`/`0x44525737`），在 GPU0 `try_drw2s2`、GPU1 `try_hyb_drw2` 与 GPU1 `try_drw2s2` 打通 `kept_cur==4` 路径，并补齐向后兼容 `bp::Draft::drft2` 统计字段，修正 DRFT2 误归类为 `fallback` 的问题。
+  - **D2-2（`qsa_fp16_musa.hip`）**：新增 fail-closed 开关 `HERD_MUSA_QSA_FP16_WAVE_CAP`（默认 OFF）。两遍 ELF 审计 `qsa_fp16_musa` **23/23 核 `priv=0, atom=0, smem<=2784 B`**。
+  - **D2-3（`imma_u4_experts.hip`）**：新增 fail-closed 开关 `HERD_MUSA_WO4096_R34_FAST`（默认 OFF），将 `imma_u4_c64_fw256_inline_q81_4096_rN_kernel<4>` 开放给 `rows in {3,4}`。两遍 ELF 审计 `inline_q81_4096_rN_k4`：**`vgpr=97, smem=18452 B <= 28672 B, priv=0, atom=0`**。
+- **真机 512-tok A/B 实测（`split=21, HERD_MUSA_QSA_FP16_KV=1, --lookup 3, 512 tok`，注意环境开关为 `HERD_MUSA_B2_MTP_STEPS=2`）**：
+  - `ArmA_wlen2`（`SUFFIX_MTP=0`）：`steady_tps=132.01 tok/s`（`slot0=60.27 / slot1=69.69, wall=7.742s, beat=13.31ms, drw2=88, fb_dr=40, wait_dr=1.70ms`）；
+  - `ArmB_hyb6_base`（`SUFFIX_MTP=1, HYBRID_MAX_WLEN=6, B2_MTP_STEPS=2`）：`steady_tps=132.13 tok/s`（`slot0=60.28 / slot1=95.23, wall=7.735s, beat=18.25ms, drw2=98, drbt=28, fb_dr=2, drft2=0, wait_dr=3.19ms`），`fb_dr` 由 40 锐减至 **2**；
+  - `ArmC_hyb6_qsa_wcap`（`HERD_MUSA_QSA_FP16_WAVE_CAP=1`）：`steady_tps=121.98 tok/s`（`-10.15 / -7.68%` vs ArmB，分叉 `[26, 44]` 压低接受率）→ **实测证伪，保持默认 OFF**；
+  - **`ArmD_hyb6_wo4096`（`HERD_MUSA_WO4096_R34_FAST=1`）**：**`steady_tps=135.34 tok/s`**（**`+3.21 / +2.43%`** vs ArmB，`slot0=61.69 / slot1=92.55, wall=7.551s`, **`beat 18.25 -> 17.55 ms`**，分叉 `[30, 44]`）→ 有效提速，待 teacher-forced KL/top-1 门控（`mean KL <= 0.01, max KL <= 0.1, top-1 >= 0.95`）验证通过后再决定是否默认 ON；
+  - `ArmE_hyb6_both`：`steady_tps=122.53 tok/s`（`slot0=56.30 / slot1=96.64`）。
+- **收尾卫生与下一步**：`residual_proc=0, p2p_free_mib=[14196, 16335], vram_free_mib=[16384, 16384], dmesg_warning_delta=0`，watchdog 三项绿灯。Wave X64 全面聚焦 PP=2 主线上的方向 1 真正大杠杆（O-12 `hc_*` 分组 U4 + 3-launch `finish_up_128cta`、B=2 4C U3 路由专家复测与边缘层保护、以及 GDN 7.758ms 带宽突破）。

@@ -128,6 +128,7 @@ GATE_FUNCTIONS = [
     "sym_pp_draft_2step_dev_embed_argmax",
     "sym_pp_draft_rows1_2step_dev_embed_argmax",
     "sym_pp_draft_rows2_2step_dev_embed_argmax",
+    "sym_pp_draft_rows3_2step_dev_embed_argmax",
     "sym_pp_draft_3step_dev_embed_argmax",
     "sym_pp_draft_rows1_3step_dev_embed_argmax",
 ]
@@ -272,9 +273,9 @@ class Drft2DevEmbedDefaultTest(unittest.TestCase):
                              f"R4 FAIL: sibling {name} baseline != {want}")
             self.assertNotIn(name, self.slice_text,
                              f"R4 FAIL: slice must not mention sibling {name}")
-        # Leading gate conjunct in exactly the five dev-embed entry points.
-        self.assertEqual(self.src.count(GATE_ANCHOR), 5,
-                         f"R4 FAIL: gate anchor count != 5 (got {self.src.count(GATE_ANCHOR)})")
+        # Leading gate conjunct in exactly the six dev-embed entry points.
+        self.assertEqual(self.src.count(GATE_ANCHOR), 6,
+                         f"R4 FAIL: gate anchor count != 6 (got {self.src.count(GATE_ANCHOR)})")
         for fn in GATE_FUNCTIONS:
             fpos = self.src.find(f"bool {fn}(")
             self.assertGreaterEqual(fpos, 0, f"R4 FAIL: gate function {fn} not found")

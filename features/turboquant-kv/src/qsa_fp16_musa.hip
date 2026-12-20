@@ -149,6 +149,24 @@ static bool qsa_fp16_scan_2cta_enabled() noexcept {
     return enabled;
 }
 
+// Wave X63 D2-2: Fail-closed opt-in toggle to cap split-K count to 1 full mp_21 wave (128 CTAs)
+// for dense rows=2/3/4 decode when step-32 spills <= 0.5 wave past 128 CTAs and per-split keys <= 64.
+// Default OFF (unset/""/"0" -> false; "1" -> true; invalid aborts) to preserve strict 0-ULP parity
+// against rows=1 until dual-S80 A/B confirms net speedup.
+static inline bool fp16_wave_cap_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_QSA_FP16_WAVE_CAP");
+        if (!v || !*v) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        std::fprintf(stderr,
+                     "QSA-FP16: invalid HERD_MUSA_QSA_FP16_WAVE_CAP='%s' (expected '0' or '1')\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
 // Wave X11-B: Fail-closed threshold for 1-CTA/Q-head 128T half2 0-Split-K + inline PerHead128 kernel.
 // unset/""/"0" -> 0 (disabled); strict base-10 integer in [64, 2048] -> enabled up to max_room <= max_keys;
 // any invalid value prints to stderr and calls std::abort().
@@ -3331,6 +3349,27 @@ int calc_fp16_splits(int bound, int max_splits) noexcept {
     return calc_fp16_split_count(bound, max_splits);
 }
 
+// Wave X63 D2-2: Wave-aligned split-K capper for dense multi-row decode (rows=2/3/4) on 32-MP mp_21.
+// Leaves calc_fp16_split_count / calc_fp16_splits untouched so existing token-independent contracts hold.
+// When HERD_MUSA_QSA_FP16_WAVE_CAP=1, trims small tail-wave spills (<= 1.5 waves, i.e. <= 192 CTAs)
+// back down to 1 full wave (128 CTAs = 32 MPs * 4 CTAs/MP) provided per-split keys stay <= 64.
+inline int calc_fp16_wave_capped_splits(int bound, int max_splits, int kv_heads, int total_rows) noexcept {
+    const int base = calc_fp16_split_count(bound, max_splits);
+    if (!fp16_wave_cap_enabled() || base <= 1 || kv_heads <= 0 || total_rows <= 1 || bound > 1024) {
+        return base;
+    }
+    constexpr int kMp21WaveCtas = 128;
+    constexpr int kMaxTailWaveCtas = kMp21WaveCtas + (kMp21WaveCtas / 2);
+    const int ctas_per_split = kv_heads * total_rows;
+    if (ctas_per_split <= 0) return base;
+    const int wave1 = std::max(1, kMp21WaveCtas / ctas_per_split);
+    const int total_ctas = ctas_per_split * base;
+    if (base > wave1 && total_ctas <= kMaxTailWaveCtas && bound <= wave1 * 64) {
+        return std::max(1, std::min(base, wave1));
+    }
+    return base;
+}
+
 void q4_prep_fp16_musa(const float* qg, const float* kraw, const float* vraw,
                        const float* q_norm, const float* k_norm,
                        float* q_out,
@@ -3727,7 +3766,7 @@ void attend_fp16_dense_musa(const float* query,
     const int max_splits_1 = (score && score_stride >= kFp16RecordFloats)
         ? std::min(kFp16MaxSplits, score_stride / kFp16RecordFloats)
         : 1;
-    const int splits = calc_fp16_splits(bound, std::max(1, max_splits_1));
+    const int splits = calc_fp16_wave_capped_splits(bound, std::max(1, max_splits_1), kv_heads, tokens);
     const int rec_stride = splits * kFp16RecordFloats;
     const int chunk = (splits == 1)
         ? tokens

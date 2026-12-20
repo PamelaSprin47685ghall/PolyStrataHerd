@@ -25235,10 +25235,24 @@ bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, float* y, in
         return true;
     }
 
+    // Wave X63 D2-3: Fail-closed opt-in toggle extending inline K=4096 Q8_1 -> SMEM sx[4*1024]
+    // (imma_u4_c64_fw256_inline_q81_4096_rN_kernel<4>, 18,432 B SMEM, 0-shfl, 0-atomic, 64 CTA @ n_pad=4096)
+    // to rows in {3, 4} for S80 A/B without touching the falsified r8_souter mode=2 path (X40-2c).
+    static const bool wo4096_r34_fast = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_WO4096_R34_FAST");
+        if (!v || v[0] == '\0') return false;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "[herd-musa] FATAL: invalid HERD_MUSA_WO4096_R34_FAST='%s' "
+                     "(expected unset, '', '0', or '1'); refusing to guess\n",
+                     v);
+        std::abort();
+    }();
     // Wave F3/F5.1/G3: Inline 4.5 KiB/row K=4096 Q8_1 -> SMEM sx[R*1024] for rows in {1, 2}
     // Wave G3 upgrades n_pad >= 1024 to 32x512T Split-K=2 (16,384 threads: 48.70 -> 36.98 us!).
-    // (rows >= 3 uses 1x fast_quant + Native IMMA Tensor Core for higher ALU throughput!)
-    if (rows >= 1 && rows <= 2 && xq && w.smooth_off == 0u && w.n_in == 4096 && n_pad >= 64 &&
+    // (rows >= 3 uses 1x fast_quant + Native IMMA Tensor Core by default; opt-in HERD_MUSA_WO4096_R34_FAST=1 uses R=4 inline Q8_1.)
+    if (rows >= 1 && rows <= (wo4096_r34_fast ? 4 : 2) && xq && w.smooth_off == 0u && w.n_in == 4096 && n_pad >= 64 &&
         ((reinterpret_cast<uintptr_t>(xq) & 3u) == 0u)) {
         const auto* wb = static_cast<const uint8_t*>(w.base);
         const auto* w_u4 = reinterpret_cast<const uint4*>(wb);
@@ -25246,7 +25260,10 @@ bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, float* y, in
         const auto* w_su = reinterpret_cast<const uint32_t*>(wb + w.wsums_off);
         const auto* xb = static_cast<const block_q8_1*>(xq);
         auto st = static_cast<cudaStream_t>(stream);
-        if (n_pad >= 1024) {
+        if (rows >= 3) {
+            imma_u4_c64_fw256_inline_q81_4096_rN_kernel<4><<<n_pad / 64, 256, 0, st>>>(
+                w_u4, w_sc, w_su, xb, y, w.n_out, rows, out_scale);
+        } else if (n_pad >= 1024) {
             if (rows == 1) {
                 imma_u4_c64_fw512_sk2_inline_q81_4096_r1_kernel<<<n_pad / 64, 512, 0, st>>>(
                     w_u4, w_sc, w_su, xb, y, w.n_out, out_scale);
