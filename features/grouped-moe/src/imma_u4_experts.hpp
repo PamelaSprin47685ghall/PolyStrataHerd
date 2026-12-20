@@ -225,6 +225,12 @@ bool imma_u3_lmhead_argmax(const ImmaU4DenseMeta& w, const float* x, int rows, v
                            int logical_n_out_override = 0,
                            const int32_t* draft_vocab_remap = nullptr);
 
+// Wave X70: Standalone diagnostic Top-4 token ID probe for blk.40 MTP (HERD_MUSA_MTP_TOPK_DIAG=1, default OFF).
+bool imma_u3_lmhead_topk4_diag(const ImmaU4DenseMeta& w, const float* x, int32_t* out_top4_dev,
+                               void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f,
+                               int logical_n_out_override = 0,
+                               const int32_t* draft_vocab_remap = nullptr);
+
 // Wave M1B (O-22): Single-stream dual-S80 split U3 lm_head (1940+1940 blocks, 99.5 MB/GPU + 16B BAR2 merge).
 struct alignas(16) U3SplitPartial {
     float max_val;

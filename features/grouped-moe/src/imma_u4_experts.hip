@@ -16336,6 +16336,128 @@ imma_u3_argmax_final_kernel(const float* __restrict__ bmax,
     }
 }
 
+// Wave X70: Standalone diagnostic Top-4 kernels for HERD_MUSA_MTP_TOPK_DIAG=1 (default OFF, 0-shfl, 0-atomics).
+__global__ void __launch_bounds__(256, 4)
+imma_u3_g256_dense_r1_inline_f32_topk4_diag_kernel(const uint4* __restrict__ w_u4,
+                                                   const uint2* __restrict__ w_meta,
+                                                   const float* __restrict__ x_f32,
+                                                   float* __restrict__ bmax4,
+                                                   int32_t* __restrict__ bidx4,
+                                                   int logical_n_out, float out_scale) {
+    const int tid = int(threadIdx.x);
+    const int b64 = int(blockIdx.x);
+    const int r = tid >> 2;
+    const int k4 = tid & 3;
+
+    __shared__ union {
+        uint32_t sx[512];
+        struct {
+            float sr[256];
+            float sm[64];
+        } ep;
+    } u;
+    __shared__ uint32_t sxs[8];
+    __shared__ union {
+        float wmax[8];
+        int32_t ep[8];
+    } rw;
+
+    const float xsc = u3_inline_quant_f32_2048_256t<false>(x_f32, u.sx, sxs, rw.wmax, tid);
+    if (tid == 0) {
+        rw.wmax[0] = xsc;
+        rw.ep[1] = b64;
+        rw.ep[2] = logical_n_out;
+    }
+    __syncthreads();
+
+    int k_b64 = b64;
+#if defined(__MUSA_ARCH__)
+    HERD_KEEP_REG_1(k_b64);
+#endif
+    const uint4* wp = w_u4 + size_t(k_b64) * 12u * 256u + size_t(tid);
+    float acc_lane = 0.0f;
+#pragma unroll 1
+    for (int g = 0; g < 2; ++g) {
+#if defined(__MUSA_ARCH__)
+        HERD_KEEP_REG_1(g);
+#endif
+        uint32_t a0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
+        const int gidx = g * 4 + k4;
+#pragma unroll 1
+        for (int seg = 0; seg < 2; ++seg) {
+#if defined(__MUSA_ARCH__)
+            HERD_KEEP_REG_1(seg);
+#endif
+            u3_stream128_u4_rN<1, 512>(wp + size_t(g * 6 + seg * 3) * 256u, 256u,
+                                       u.sx, gidx * 64 + seg * 32, 1, a0, d1, d2, d3);
+        }
+        const uint2 wm = w_meta[size_t(k_b64) * 256u + size_t(tid)];
+        const uint32_t m = (g == 0) ? wm.x : wm.y;
+        const uint16_t hh = uint16_t(m & 0xffffu);
+        const float sc = __half2float(*reinterpret_cast<const __half*>(&hh));
+        const uint32_t wsu8 = (m >> 16) << 8;
+        acc_lane = fmaf(float(int32_t((a0 << 1) - wsu8 - sxs[gidx] * 7u + 256u * 896u)), sc, acc_lane);
+    }
+
+    __syncthreads();
+    u.ep.sr[tid] = acc_lane;
+    __syncthreads();
+    const float e_xsc = rw.wmax[0];
+    const int e_b64 = rw.ep[1];
+    const int e_n_out = rw.ep[2];
+    if (k4 == 0) {
+        const float acc = (u.ep.sr[tid] + u.ep.sr[tid + 1]) + (u.ep.sr[tid + 2] + u.ep.sr[tid + 3]);
+        const int row = e_b64 * 64 + r;
+        const float v = acc * (e_xsc * out_scale);
+        u.ep.sm[r] = (row < e_n_out && !isnan(v)) ? v : -INFINITY;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+        int32_t ti[4] = {e_n_out, e_n_out, e_n_out, e_n_out};
+        for (int j = 0; j < 64; ++j) {
+            const float v = u.ep.sm[j];
+            const int32_t id = (v > -INFINITY) ? (e_b64 * 64 + j) : e_n_out;
+            for (int k = 0; k < 4; ++k) {
+                if (v > tv[k] || (v == tv[k] && id < ti[k])) {
+                    for (int s = 3; s > k; --s) { tv[s] = tv[s - 1]; ti[s] = ti[s - 1]; }
+                    tv[k] = v; ti[k] = id;
+                    break;
+                }
+            }
+        }
+        for (int k = 0; k < 4; ++k) {
+            bmax4[e_b64 * 4 + k] = tv[k];
+            bidx4[e_b64 * 4 + k] = ti[k];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(1)
+imma_u3_topk4_final_diag_kernel(const float* __restrict__ bmax4,
+                                const int32_t* __restrict__ bidx4,
+                                int total_cands, int n_vocab,
+                                int32_t* __restrict__ out_top4,
+                                const int32_t* __restrict__ remap) {
+    float tv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    int32_t ti[4] = {n_vocab, n_vocab, n_vocab, n_vocab};
+    for (int i = 0; i < total_cands; ++i) {
+        const float v = bmax4[i];
+        const int32_t id = bidx4[i];
+        for (int k = 0; k < 4; ++k) {
+            if (v > tv[k] || (v == tv[k] && id < ti[k])) {
+                for (int s = 3; s > k; --s) { tv[s] = tv[s - 1]; ti[s] = ti[s - 1]; }
+                tv[k] = v; ti[k] = id;
+                break;
+            }
+        }
+    }
+    for (int k = 0; k < 4; ++k) {
+        const int32_t raw_tok = (ti[k] >= 0 && ti[k] < n_vocab) ? ti[k] : 0;
+        out_top4[k] = (remap != nullptr) ? remap[raw_tok] : raw_tok;
+    }
+}
+
 // Wave M10-G: 8-row scalar 2-word sliding-window 3-bit unpack (0 local arrays -> 0 B LMEM, 0-ULP).
 template <int RowStride = 66>
 __device__ __forceinline__ void u3_dp12_u4_r8(uint32_t w0, uint32_t w1, uint32_t w2,
@@ -25029,6 +25151,36 @@ bool imma_u3_lmhead_argmax(const ImmaU4DenseMeta& w, const float* x, int rows, v
     }
     imma_u3_argmax_final_kernel<<<dim3(1u, unsigned(rows)), 512, 0, st>>>(
         d_bmax, d_bidx, d_bsum, blocks, eff_n_out, lm_out, draft_vocab_remap);
+    return true;
+}
+
+bool imma_u3_lmhead_topk4_diag(const ImmaU4DenseMeta& w, const float* x, int32_t* out_top4_dev,
+                               void* scratch, size_t scratch_bytes, void* stream, float out_scale,
+                               int logical_n_out_override,
+                               const int32_t* draft_vocab_remap) {
+    if (!w.base || !w.is_u3 || !x || !out_top4_dev || !scratch || !stream) return false;
+    if (w.n_in != 2048 || w.n_out < 64) return false;
+    if (logical_n_out_override < 0 || logical_n_out_override > w.n_out) return false;
+    const int eff_n_out = (logical_n_out_override > 0) ? logical_n_out_override : w.n_out;
+    if (eff_n_out < 1) return false;
+    const int n_pad = (w.n_out_padded > 0) ? w.n_out_padded : w.n_out;
+    if (!imma_u3_eligible_shape(w.n_in, n_pad) || n_pad < w.n_out) return false;
+    const int blocks = (eff_n_out + 63) / 64;
+    if (blocks < 1 || blocks * 64 > n_pad) return false;
+    const size_t b_m = imma_u4_align16(size_t(blocks) * 4u * sizeof(float));
+    const size_t b_i = imma_u4_align16(size_t(blocks) * 4u * sizeof(int32_t));
+    if (b_m + b_i > scratch_bytes) return false;
+    const auto* wb = static_cast<const uint8_t*>(w.base);
+    const auto* w_u4 = reinterpret_cast<const uint4*>(wb);
+    const auto* w_meta = reinterpret_cast<const uint2*>(wb + w.scales_off);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    auto* base = static_cast<uint8_t*>(scratch);
+    auto* d_bmax4 = reinterpret_cast<float*>(base);
+    auto* d_bidx4 = reinterpret_cast<int32_t*>(base + b_m);
+    imma_u3_g256_dense_r1_inline_f32_topk4_diag_kernel<<<unsigned(blocks), 256, 0, st>>>(
+        w_u4, w_meta, x, d_bmax4, d_bidx4, eff_n_out, out_scale);
+    imma_u3_topk4_final_diag_kernel<<<1u, 1u, 0, st>>>(
+        d_bmax4, d_bidx4, blocks * 4, eff_n_out, out_top4_dev, draft_vocab_remap);
     return true;
 }
 

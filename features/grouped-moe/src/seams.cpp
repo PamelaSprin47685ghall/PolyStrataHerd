@@ -458,6 +458,44 @@ inline bool ensure_compact_draft_lmhead(Qwen4* e,
     return true;
 }
 
+inline bool musa_mtp_topk_diag_enabled() noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_MTP_TOPK_DIAG");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_MTP_TOPK_DIAG='%s' (expected 0|1)\n", v);
+        std::abort();
+    }();
+    return on;
+}
+
+inline bool musa_mtp_topk_diag_buffers(int dev, int32_t** out_dev, int32_t** out_host) noexcept {
+    if (dev < 0 || dev >= 4) return false;
+    static int32_t* d_buf[4] = {};
+    static int32_t* h_buf[4] = {};
+    if (!d_buf[dev]) {
+        int prev_dev = 0;
+        (void)cudaGetDevice(&prev_dev);
+        (void)cudaSetDevice(dev);
+        if (cudaMalloc(&d_buf[dev], 4 * sizeof(int32_t)) != cudaSuccess) {
+            d_buf[dev] = nullptr;
+            (void)cudaSetDevice(prev_dev);
+            return false;
+        }
+        if (cudaHostAlloc(&h_buf[dev], 4 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            (void)cudaFree(d_buf[dev]);
+            d_buf[dev] = nullptr;
+            h_buf[dev] = nullptr;
+            (void)cudaSetDevice(prev_dev);
+            return false;
+        }
+        (void)cudaSetDevice(prev_dev);
+    }
+    if (out_dev) *out_dev = d_buf[dev];
+    if (out_host) *out_host = h_buf[dev];
+    return true;
+}
+
 inline bool musa_draft_lmhead_argmax_dispatch(Qwen4* e,
                                               const gm::ImmaU4DenseMeta* full_out_u4,
                                               const float* x, int rows, void* d_dst,
@@ -466,14 +504,28 @@ inline bool musa_draft_lmhead_argmax_dispatch(Qwen4* e,
     const gm::ImmaU4DenseMeta* compact_u4 = nullptr;
     const int32_t* compact_remap = nullptr;
     int compact_k = 0;
+    auto run_topk4_diag = [&](const gm::ImmaU4DenseMeta& meta, int k_out, const int32_t* remap) {
+        if (rows != 1 || !musa_mtp_topk_diag_enabled()) return;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return;
+        int32_t *d_top4 = nullptr, *h_top4 = nullptr;
+        if (!musa_mtp_topk_diag_buffers(dev, &d_top4, &h_top4)) return;
+        if (gm::imma_u3_lmhead_topk4_diag(meta, x, d_top4, lds, lds_bytes, stream, out_scale, k_out, remap)) {
+            (void)cudaMemcpyAsync(h_top4, d_top4, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                  static_cast<cudaStream_t>(stream));
+        }
+    };
     if (ensure_compact_draft_lmhead(e, &compact_u4, &compact_remap, &compact_k)) {
         if (gm::imma_u3_lmhead_argmax(*compact_u4, x, rows, d_dst, lds, lds_bytes, stream,
                                       out_scale, compact_k, compact_remap)) {
+            run_topk4_diag(*compact_u4, compact_k, compact_remap);
             return true;
         }
     }
-    return full_out_u4 && gm::imma_u3_lmhead_argmax(*full_out_u4, x, rows, d_dst, lds, lds_bytes,
-                                                     stream, out_scale, dr);
+    const bool ok = full_out_u4 && gm::imma_u3_lmhead_argmax(*full_out_u4, x, rows, d_dst, lds, lds_bytes,
+                                                             stream, out_scale, dr);
+    if (ok) run_topk4_diag(*full_out_u4, dr, nullptr);
+    return ok;
 }
 #endif
 
@@ -20284,6 +20336,10 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         float suffix_ema = 0.50f;
         int suffix_miss_streak = 0;
         int suffix_cooldown = 0;
+        int32_t diag_top4[4] = {-1, -1, -1, -1};
+        bool diag_has_top4 = false;
+        int diag_total = 0;
+        int diag_hit[4] = {0, 0, 0, 0};
     };
     auto seq_has_image = [&](int s, int64_t row) noexcept -> bool {
         if (s == e0.bound_) return e0.image_at(row) != nullptr;
@@ -20734,6 +20790,28 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         bgen_check_cuda(cudaStreamSynchronize(st0), "finish final GPU0 commit");
         prof.trace_event("final_drain_completed");
         prof.emit_summary();
+#if defined(__MUSA_BUILD__)
+        gm::imma_gr_graph_prof_dump(0, st0);
+        gm::imma_gr_graph_prof_dump(1, st1);
+        if (musa_mtp_topk_diag_enabled()) {
+            int tot_all = 0;
+            int hit_all[4] = {0, 0, 0, 0};
+            std::fprintf(stderr, "[x70-topk-diag]");
+            for (int i = 0; i < N; ++i) {
+                const auto& st = S[size_t(i)];
+                tot_all += st.diag_total;
+                for (int k = 0; k < 4; ++k) hit_all[k] += st.diag_hit[k];
+                const double d = st.diag_total > 0 ? (100.0 / double(st.diag_total)) : 0.0;
+                std::fprintf(stderr, " slot%d(n=%d top1=%.2f%% top2=%.2f%% top3=%.2f%% top4=%.2f%%)",
+                             st.b, st.diag_total, st.diag_hit[0] * d, st.diag_hit[1] * d,
+                             st.diag_hit[2] * d, st.diag_hit[3] * d);
+            }
+            const double da = tot_all > 0 ? (100.0 / double(tot_all)) : 0.0;
+            std::fprintf(stderr, " | all(n=%d top1=%.2f%% top2=%.2f%% top3=%.2f%% top4=%.2f%%)\n",
+                         tot_all, hit_all[0] * da, hit_all[1] * da, hit_all[2] * da, hit_all[3] * da);
+            std::fflush(stderr);
+        }
+#endif
     };
 
     auto can_guess_step2 = [&](const SymSlotLayout& sl, int64_t pos) noexcept -> bool {
@@ -21077,6 +21155,18 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         sl.held.push_back(slot_st.toks[0]);
         out_kept = 1;
         int32_t t = e1->h_picks_[0].token;
+#if defined(__MUSA_BUILD__)
+        if (slot_st.diag_has_top4) {
+            ++slot_st.diag_total;
+            for (int k = 0; k < 4; ++k) {
+                if (t == slot_st.diag_top4[k]) {
+                    for (int j = k; j < 4; ++j) ++slot_st.diag_hit[j];
+                    break;
+                }
+            }
+            slot_st.diag_has_top4 = false;
+        }
+#endif
         bool alive = record_one(t);
         for (int wi = 1; wi < slot_st.wlen; ++wi) {
             if (!alive || t != slot_st.toks[wi]) break;
@@ -21522,6 +21612,15 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                     bgen_check_cuda(rc, "wait for GPU0 draft pick");
                     if (has_dr) {
                         g_next = q4_dr0->h_picks_[dr0_dst].token;
+#if defined(__MUSA_BUILD__)
+                        if (musa_mtp_topk_diag_enabled() && g_next >= 0) {
+                            int32_t* h_top4 = nullptr;
+                            if (musa_mtp_topk_diag_buffers(0, nullptr, &h_top4) && h_top4) {
+                                for (int k = 0; k < 4; ++k) S[size_t(cur)].diag_top4[k] = h_top4[k];
+                                S[size_t(cur)].diag_has_top4 = true;
+                            }
+                        }
+#endif
                         if ((want_wlen3_cur || want_wlen4_cur) && (dr0_fused_2step_ok || dr0_fused_3step_ok) &&
                             (dr0_dst + 1 == kDr1Dst)) {
                             g_next2 = q4_dr0->h_picks_[kDr1Dst].token;
@@ -21990,6 +22089,15 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                         cudaSetDevice(1);
                         wait_native_draft();
                         g_next = e1->h_picks_[dr0_dst].token;
+#if defined(__MUSA_BUILD__)
+                        if (musa_mtp_topk_diag_enabled() && g_next >= 0) {
+                            int32_t* h_top4 = nullptr;
+                            if (musa_mtp_topk_diag_buffers(1, nullptr, &h_top4) && h_top4) {
+                                for (int k = 0; k < 4; ++k) S[size_t(cur)].diag_top4[k] = h_top4[k];
+                                S[size_t(cur)].diag_has_top4 = true;
+                            }
+                        }
+#endif
                     }
                 } else {
                     if (wait_guard.armed) {

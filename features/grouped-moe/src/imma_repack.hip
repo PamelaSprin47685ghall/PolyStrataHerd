@@ -17579,6 +17579,115 @@ static inline bool imma_rocm_u8_gr_fuse_finish_enabled() noexcept {
 }
 #endif
 
+// Wave X70: In-graph 1-thread clock64() per-subkernel probe for rows==2 2xGR (HERD_MUSA_PROFILE_GR_GRAPH=1, default OFF, 0-atomics).
+static inline bool imma_gr_graph_prof_enabled() noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_PROFILE_GR_GRAPH");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_PROFILE_GR_GRAPH='%s' (expected 0|1)\n", v);
+        std::abort();
+    }();
+    return on;
+}
+
+__global__ void __launch_bounds__(1)
+imma_gr_ts_mark_kernel(uint64_t* __restrict__ dst) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+        *dst = static_cast<uint64_t>(wall_clock64());
+#else
+        *dst = static_cast<uint64_t>(clock64());
+#endif
+    }
+}
+
+struct ImmaGrGraphProfDev {
+    uint64_t* d_ts = nullptr;
+    int calls = 0;
+    static constexpr int kMaxCalls = 48;
+    static constexpr int kCalMarks = 6;
+    static constexpr int kTotalMarks = kCalMarks + kMaxCalls * 5;
+};
+
+static ImmaGrGraphProfDev& imma_gr_graph_prof_state(int dev) noexcept {
+    static ImmaGrGraphProfDev st[4];
+    return st[(dev >= 0 && dev < 4) ? dev : 0];
+}
+
+static uint64_t* imma_gr_graph_prof_ensure(int dev) noexcept {
+    if (dev < 0 || dev >= 4) return nullptr;
+    auto& st = imma_gr_graph_prof_state(dev);
+    if (!st.d_ts) {
+        int prev_dev = 0;
+        (void)cudaGetDevice(&prev_dev);
+        (void)cudaSetDevice(dev);
+        if (cudaMalloc(&st.d_ts, size_t(ImmaGrGraphProfDev::kTotalMarks) * sizeof(uint64_t)) != cudaSuccess) {
+            st.d_ts = nullptr;
+        } else {
+            (void)cudaMemset(st.d_ts, 0, size_t(ImmaGrGraphProfDev::kTotalMarks) * sizeof(uint64_t));
+        }
+        (void)cudaSetDevice(prev_dev);
+    }
+    return st.d_ts;
+}
+
+void imma_gr_graph_prof_dump(int dev, void* stream) noexcept {
+    if (!imma_gr_graph_prof_enabled() || dev < 0 || dev >= 4) return;
+    auto& st = imma_gr_graph_prof_state(dev);
+    if (!st.d_ts || st.calls <= 0) return;
+    int prev_dev = 0;
+    (void)cudaGetDevice(&prev_dev);
+    (void)cudaSetDevice(dev);
+    uint64_t h[ImmaGrGraphProfDev::kTotalMarks] = {};
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    (void)cudaMemcpyAsync(h, st.d_ts, sizeof(h), cudaMemcpyDeviceToHost, s);
+    (void)cudaStreamSynchronize(s);
+    int clk_khz = 0;
+    (void)cudaDeviceGetAttribute(&clk_khz, cudaDevAttrClockRate, dev);
+#if defined(__HIP_PLATFORM_AMD__)
+    const double ticks_per_us = 100.0;
+#else
+    const double ticks_per_us = (clk_khz > 0) ? (double(clk_khz) * 1e-3) : 1800.0;
+#endif
+    const int n = (st.calls < ImmaGrGraphProfDev::kMaxCalls) ? st.calls : ImmaGrGraphProfDev::kMaxCalls;
+    double cal_ticks = 0.0;
+    int cal_n = 0;
+    for (int i = 1; i < ImmaGrGraphProfDev::kCalMarks; ++i) {
+        if (h[i] > h[i - 1]) { cal_ticks += double(h[i] - h[i - 1]); ++cal_n; }
+    }
+    const double oh_us = (cal_n > 0) ? (cal_ticks / double(cal_n) / ticks_per_us) : 0.0;
+    double raw_us[4] = {0.0, 0.0, 0.0, 0.0};
+    int valid = 0;
+    for (int c = 0; c < n; ++c) {
+        const uint64_t* t = h + ImmaGrGraphProfDev::kCalMarks + c * 5;
+        if (t[4] > t[0] && t[1] >= t[0] && t[2] >= t[1] && t[3] >= t[2] && t[4] >= t[3]) {
+            for (int k = 0; k < 4; ++k) raw_us[k] += double(t[k + 1] - t[k]) / ticks_per_us;
+            ++valid;
+        }
+    }
+    if (valid > 0) {
+        double deb_us[4] = {};
+        double raw_sum = 0.0, deb_sum = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            raw_sum += raw_us[k];
+            deb_us[k] = std::max(0.0, raw_us[k] - oh_us * double(valid));
+            deb_sum += deb_us[k];
+        }
+        std::fprintf(stderr,
+                     "[x70-gr-graph-prof] dev=%d clk_khz=%d calls=%d valid=%d mark_oh=%.2fus "
+                     "raw_ms(prep=%.3f down=%.3f finish=%.3f up=%.3f sum=%.3f) "
+                     "deb_ms(prep=%.3f down=%.3f finish=%.3f up=%.3f sum=%.3f) "
+                     "deb_us_per_gr(prep=%.1f down=%.1f finish=%.1f up=%.1f sum=%.1f)\n",
+                     dev, clk_khz, n, valid, oh_us,
+                     raw_us[0] * 1e-3, raw_us[1] * 1e-3, raw_us[2] * 1e-3, raw_us[3] * 1e-3, raw_sum * 1e-3,
+                     deb_us[0] * 1e-3, deb_us[1] * 1e-3, deb_us[2] * 1e-3, deb_us[3] * 1e-3, deb_sum * 1e-3,
+                     deb_us[0] / valid, deb_us[1] / valid, deb_us[2] / valid, deb_us[3] / valid, deb_sum / valid);
+        std::fflush(stderr);
+    }
+    (void)cudaSetDevice(prev_dev);
+}
+
 bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
                                               float* r_io, const float* block_out, const float* prev_inj,
                                               const float* w_norm, float* gr_xn, float* gr_lo,
@@ -17731,6 +17840,23 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
                              (gr_fuse_finish || (part_b + comb_b + 4096u <= work_bytes));
     const bool inplace_r_in_prep = use_fast_down && (gr_fuse_finish || gr_inplace_r) && (do_moe || write_prev);
 
+    uint64_t* gp_ts = nullptr;
+    if (imma_gr_graph_prof_enabled() && rows == 2 && use_fast_down && use_fast_up && !gr_fuse_finish) {
+        int gp_dev = 0;
+        if (cudaGetDevice(&gp_dev) == cudaSuccess) {
+            if (uint64_t* base_ts = imma_gr_graph_prof_ensure(gp_dev)) {
+                auto& pst = imma_gr_graph_prof_state(gp_dev);
+                const int slot = pst.calls % ImmaGrGraphProfDev::kMaxCalls;
+                ++pst.calls;
+                if (slot == 0) {
+                    for (int k = 0; k < ImmaGrGraphProfDev::kCalMarks; ++k) imma_gr_ts_mark_kernel<<<1, 1, 0, s>>>(base_ts + k);
+                }
+                gp_ts = base_ts + ImmaGrGraphProfDev::kCalMarks + slot * 5;
+                imma_gr_ts_mark_kernel<<<1, 1, 0, s>>>(gp_ts + 0);
+            }
+        }
+    }
+
     if (use_fast_down) {
         auto* fast_seg_u32 = reinterpret_cast<uint32_t*>(sb + part_b + comb_b);
         auto* fast_seg_sc = reinterpret_cast<float*>(sb + part_b + comb_b + seg_u32_b);
@@ -17774,6 +17900,7 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
                 nullptr, w_norm, w_down.is_u4 ? wd_sm : nullptr, gr_xn, nullptr,
                 fast_seg_u32, fast_seg_sc, fast_seg_su, 0, eps);
         }
+        if (gp_ts) imma_gr_ts_mark_kernel<<<1, 1, 0, s>>>(gp_ts + 1);
         const dim3 dgrid(unsigned((n_act + 15) / 16), 4u, 1u);
         if (rows >= 5) {
             if (w_down.is_u4) {
@@ -17808,6 +17935,7 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
                     wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials, w_down.n_in, n_pad, rows);
             }
         }
+        if (gp_ts) imma_gr_ts_mark_kernel<<<1, 1, 0, s>>>(gp_ts + 2);
     } else if (do_moe) {
         if (decouple_moe_combine && share_weights && rows >= 3) {
             imma_gr_moe_combine_only_kernel<256><<<dim3(8u, unsigned(rows)), 256, 0, s>>>(
@@ -18045,6 +18173,7 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
             imma_gr_finish_lo_quant_kernel<<<unsigned(rows), 256, 0, s>>>(
                 partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
                 lo_u32, lo_sc_buf, lo_su_buf, w_up.out_scale, hc_lr);
+            if (gp_ts) imma_gr_ts_mark_kernel<<<1, 1, 0, s>>>(gp_ts + 3);
             if (rows >= 5) {
                 if (w_up.is_u4) {
                     if (update_r) {
@@ -18118,6 +18247,7 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
                     }
                 }
             }
+            if (gp_ts) imma_gr_ts_mark_kernel<<<1, 1, 0, s>>>(gp_ts + 4);
         }
     } else if (share_weights && rows >= 5 && !gr_up_r4_for_r8) {
         const dim3 ugrid(64u, unsigned((rows + 7) / 8));

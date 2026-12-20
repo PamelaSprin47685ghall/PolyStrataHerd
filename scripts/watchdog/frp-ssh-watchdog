@@ -15,7 +15,12 @@ Policy (AGENTS.md Section 1.6):
     (default 5s), and STOPS petting (no magic close 'V') -> guaranteed hardware reset!
   - SIGUSR1 triggers immediate hardware watchdog hard reset (used by watchdog-hard-reboot
     for any damaged-driver reboot; never calls soft reboot / module unload!).
-  - SIGTERM / SIGINT performs clean Magic Close ('V') for normal maintenance stops.
+  - SIGTERM / SIGINT NEVER sends Magic Close ('V') — neither during apt/systemd reexec
+    nor during host shutdown/reboot. Hardware watchdog stays armed (~HW_TIMEOUT_SEC,
+    default 120s) so any stalled shutdown/driver unload guarantees a hardware reset,
+    while normal systemctl restart re-opens and pets the device within ~1s.
+  - SIGUSR2 performs clean Magic Close ('V') for intentional maintenance only
+    (use /usr/local/sbin/frp-ssh-watchdog-disarm before a planned stop).
 """
 import errno
 import fcntl
@@ -136,12 +141,16 @@ def main() -> int:
     local_hostname = socket.gethostname()
 
     stop_graceful = threading.Event()
+    magic_close_on_exit = threading.Event()
     trigger_hard_reset = threading.Event()
     wake_main = threading.Event()
     trigger_reason = {"text": ""}
 
     def on_sigterm(signum, _frame):
-        log(f"received signal {signum}; performing clean Magic Close shutdown")
+        log(
+            f"received signal {signum}; exiting WITHOUT Magic Close "
+            "(watchdog stays armed across shutdown/reboot/reexec)"
+        )
         stop_graceful.set()
         wake_main.set()
 
@@ -150,9 +159,16 @@ def main() -> int:
         trigger_hard_reset.set()
         wake_main.set()
 
+    def on_sigusr2(signum, _frame):
+        log(f"received signal {signum}; intentional Magic Close disarm requested")
+        magic_close_on_exit.set()
+        stop_graceful.set()
+        wake_main.set()
+
     signal.signal(signal.SIGTERM, on_sigterm)
     signal.signal(signal.SIGINT, on_sigterm)
     signal.signal(signal.SIGUSR1, on_sigusr1)
+    signal.signal(signal.SIGUSR2, on_sigusr2)
 
     try:
         fd = os.open(wdt_dev, os.O_RDWR)
@@ -241,6 +257,15 @@ def main() -> int:
                 frp_host, frp_port, ssh_user, ssh_key, local_hostname,
                 probe_timeout_sec, fwmark, proxy_bin,
             )
+            # Do not hard-reset the box when only FRP is down; LAN sessions
+            # still work in that case.
+            if not ok:
+                lan_ok, lan_detail = run_ssh_probe(
+                    "127.0.0.1", 22, ssh_user, ssh_key, local_hostname,
+                    min(probe_timeout_sec, 8), 0, proxy_bin,
+                )
+                if lan_ok:
+                    ok, detail = True, f"ok(lan-fallback; frp_was={detail})"
             now_m = time.monotonic()
             now_w = time.time()
             do_restart_frpc = False
@@ -349,12 +374,17 @@ def main() -> int:
             wake_main.wait(timeout=pet_interval)
             wake_main.clear()
 
-        # Graceful maintenance stop ONLY (SIGTERM/SIGINT): send Magic Close 'V'
-        log(f"Sending Magic Close 'V' to {wdt_dev} and exiting cleanly")
-        try:
-            os.write(fd, b"V")
-        except OSError as e:
-            log(f"WARN: Magic Close write failed: {e}")
+        if magic_close_on_exit.is_set():
+            log(f"Sending Magic Close 'V' to {wdt_dev} (intentional disarm)")
+            try:
+                os.write(fd, b"V")
+            except OSError as e:
+                log(f"WARN: Magic Close write failed: {e}")
+        else:
+            log(
+                f"Closing {wdt_dev} WITHOUT Magic Close — hardware watchdog remains "
+                f"armed (~{hw_timeout}s) until a new daemon pets it"
+            )
         try:
             os.close(fd)
         except OSError:

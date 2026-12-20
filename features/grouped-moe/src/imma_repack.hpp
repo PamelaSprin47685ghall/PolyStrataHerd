@@ -227,6 +227,9 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
                                               const ImmaGrFusedMoeCombine* moe_combine,
                                               void* work_scratch, size_t work_bytes, void* stream);
 
+// Wave X70: In-graph 1-thread clock64() per-subkernel probe for rows==2 2xGR (HERD_MUSA_PROFILE_GR_GRAPH=1, default OFF).
+void imma_gr_graph_prof_dump(int dev, void* stream) noexcept;
+
 // Wave X8-C: 3-launch Single-Pass GR (prep -> 32-CTA single-pass down -> 128-CTA 0-shfl inline-lo up).
 // Eliminates 80x/beat finish_lo_quant launches, partials global traffic, and 68-CTA 4-CTA tail wave (0-ULP).
 bool imma_gr_singlepass_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
