@@ -219,9 +219,11 @@ bool imma_u4_dense_prefill(const ImmaU4DenseMeta& w, const float* x, float* y, i
 // Wave K (Road 1) + Wave L1B: Fused U3_g256 lm_head + per-CTA 64-row online softmax argmax + 1-CTA final Likeliest
 // (eliminates 1 MiB logits DRAM write + 1 MiB likeliest DRAM read + 64-CTA likeliest_p1 node for greedy picks!
 //  Optional logical_n_out_override > 0 truncates vocab scan to Engine::draft_rows() for blk.40 MTP draft steps!).
+//  Optional draft_vocab_remap (K int32 real token IDs on device) maps compact argmax index back to real vocab ID.
 bool imma_u3_lmhead_argmax(const ImmaU4DenseMeta& w, const float* x, int rows, void* out_likeliest,
                            void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f,
-                           int logical_n_out_override = 0);
+                           int logical_n_out_override = 0,
+                           const int32_t* draft_vocab_remap = nullptr);
 
 // Wave M1B (O-22): Single-stream dual-S80 split U3 lm_head (1940+1940 blocks, 99.5 MB/GPU + 16B BAR2 merge).
 struct alignas(16) U3SplitPartial {

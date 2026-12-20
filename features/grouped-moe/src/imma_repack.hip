@@ -7896,6 +7896,262 @@ imma_gr_up_inline_lo_128cta_rN_kernel(const float* __restrict__ gr_lo,
     }
 }
 
+// Wave X65-D2: 64-CTA 0-shfl GR Down for DO_MOE=false (hc_ffn, 40x/beat) rows in {3, 4}.
+// Opt-in via HERD_MUSA_GR_FPD_R34=1 (default OFF, fail-closed); leaves the retired R==4
+// fused single-kernel path and the existing R==2 split path untouched. Uses 4-pass chunking
+// over sm.sx[512] (kStride=128, kPasses=4) so static SMEM stays exactly 2,656 B (<< 3,072 B
+// 4-Cluster hard limit): sm 2048B + sr_w 256B + s_xsc 16B + s_xsu 16B + sr_inj 256B +
+// sr_inj_w 64B = 2656B. Consumes seg_* scratch written by imma_gr_fused_prep_r2_kernel
+// (r_io read-only; deferred r_io update executes race-free in finish_up UPDATE_R=true).
+template <bool IS_U4>
+__global__ void __launch_bounds__(256, 4)
+imma_gr_fpd_r34_down_64cta_kernel(const uint4* __restrict__ w,
+                                   const uint32_t* __restrict__ seg_u32,
+                                   const float* __restrict__ seg_sc,
+                                   const uint32_t* __restrict__ seg_su,
+                                   float* __restrict__ partials,
+                                   int n_in, int n_out_padded, int rows,
+                                   int inj_row_base) {
+    constexpr int R = 4;
+    if (rows < 3 || rows > 4) return;
+    const int sub_g = int(blockIdx.x);
+    const int ks = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int b64 = sub_g >> 2;
+    const int sub = sub_g & 3;
+    const int lane64 = tid & 63;
+    const int k_sub = tid >> 6;
+    const int k4 = tid & 3;
+
+    constexpr int kSxWords = 512;
+    __shared__ union {
+        uint32_t sx[kSxWords];
+        unsigned int sr_a[R][64];
+    } sm;
+    __shared__ unsigned int sr_w[64];
+    __shared__ float s_xsc[R];
+    __shared__ uint32_t s_xsu[R];
+    __shared__ unsigned int sr_inj[R][16];
+    __shared__ unsigned int sr_inj_w[16];
+    // R==4 4-pass static-SMEM ledger: 2048 + 256 + 16 + 16 + 256 + 64 = 2656 B (<= 3072 B).
+    static_assert(sizeof(sm) + sizeof(sr_w) + sizeof(s_xsc) + sizeof(s_xsu) + sizeof(sr_inj) + sizeof(sr_inj_w) <= 2656u,
+                  "gr_fpd_r34_down_64cta raw SMEM exceeded budget");
+
+    const uint32_t* seg_base = seg_u32 + size_t(ks) * 8u * 512u;
+    auto load_chunk = [&](int p) {
+        const int ri = tid >> 7;
+        const int wi = tid & 127;
+        const int off = p * 128 + wi;
+        sm.sx[ri * 128 + wi]       = (ri < rows)     ? seg_base[size_t(ri) * 512u + size_t(off)]     : 0x80808080u;
+        sm.sx[(ri + 2) * 128 + wi] = (ri + 2 < rows) ? seg_base[size_t(ri + 2) * 512u + size_t(off)] : 0x80808080u;
+    };
+
+    load_chunk(0);
+    if (tid < R) {
+        s_xsc[tid] = (tid < rows) ? seg_sc[size_t(ks) * 8u + size_t(tid)] : 0.0f;
+        s_xsu[tid] = (tid < rows) ? seg_su[size_t(ks) * 8u + size_t(tid)] : 2048u * 128u;
+    }
+    if (inj_row_base > 0 && sub_g < 4 && tid < 16) {
+        sr_inj_w[tid] = 0u;
+#pragma unroll
+        for (int ri = 0; ri < R; ++ri) sr_inj[ri][tid] = 0u;
+    }
+    __syncthreads();
+
+    constexpr int kStride = 128;
+    constexpr int kPasses = 4;
+    unsigned int acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+    unsigned int wsum = 0u;
+
+    if constexpr (IS_U4) {
+        const int k128 = n_in >> 7;
+        const int k128_seg = k128 >> 2;
+        const int k_p = k128_seg / kPasses; // 4
+        const int kt_beg = ks * k128_seg;
+        const uint4* wp = w + (size_t(b64) * size_t(k128) * 4u + size_t(sub)) * 64u + size_t(lane64)
+                            + size_t(kt_beg + k_sub) * 256u;
+        auto dp_u4_w = [&](uint32_t ww, const uint32_t* xp0) {
+            const uint32_t lo = ww & 0x0F0F0F0Fu;
+            acc0 = __dp4a(lo, xp0[0 * kStride], acc0);
+            acc1 = __dp4a(lo, xp0[1 * kStride], acc1);
+            acc2 = __dp4a(lo, xp0[2 * kStride], acc2);
+            acc3 = __dp4a(lo, xp0[3 * kStride], acc3);
+            wsum = __dp4a(lo, 0x01010101u, wsum);
+            const uint32_t hi = (ww >> 4) & 0x0F0F0F0Fu;
+            acc0 = __dp4a(hi, xp0[0 * kStride + 4], acc0);
+            acc1 = __dp4a(hi, xp0[1 * kStride + 4], acc1);
+            acc2 = __dp4a(hi, xp0[2 * kStride + 4], acc2);
+            acc3 = __dp4a(hi, xp0[3 * kStride + 4], acc3);
+            wsum = __dp4a(hi, 0x01010101u, wsum);
+        };
+#pragma unroll 1
+        for (int p = 0; p < kPasses; ++p) {
+            const uint4* wp_p = wp + size_t(p * k_p) * 256u;
+#pragma unroll 1
+            for (int kt = k_sub; kt < k_p; kt += 4) {
+                const uint4 wv = wp_p[size_t(kt - k_sub) * 256u];
+                const uint32_t* xp0 = sm.sx + kt * 32 + k4;
+                dp_u4_w(wv.x, xp0 + 0);
+                asm volatile("" ::: "memory");
+                dp_u4_w(wv.y, xp0 + 8);
+                asm volatile("" ::: "memory");
+                dp_u4_w(wv.z, xp0 + 16);
+                asm volatile("" ::: "memory");
+                dp_u4_w(wv.w, xp0 + 24);
+            }
+            if (inj_row_base > 0 && sub_g < 4 && lane64 < 4) {
+                const int slot16 = k_sub * 4 + k4;
+                const uint4* wp_i_base = w + size_t(inj_row_base >> 6) * size_t(k128) * 256u
+                                           + size_t(sub_g * 4 + k4)
+                                           + size_t(kt_beg + p * k_p) * 256u;
+                unsigned int wsum_i = sr_inj_w[slot16];
+                auto dp_inj_u4 = [&](uint32_t ww, const uint32_t* xpi) {
+                    const uint32_t lo = ww & 0x0F0F0F0Fu;
+                    const uint32_t hi = (ww >> 4) & 0x0F0F0F0Fu;
+                    wsum_i = __dp4a(lo, 0x01010101u, wsum_i);
+                    wsum_i = __dp4a(hi, 0x01010101u, wsum_i);
+#pragma unroll
+                    for (int ri = 0; ri < R; ++ri) {
+                        unsigned int ia = sr_inj[ri][slot16];
+                        ia = __dp4a(lo, xpi[ri * kStride], ia);
+                        ia = __dp4a(hi, xpi[ri * kStride + 4], ia);
+                        sr_inj[ri][slot16] = ia;
+                    }
+                };
+#pragma unroll 1
+                for (int kt = k_sub; kt < k_p; kt += 4) {
+                    const uint4 wvi = wp_i_base[size_t(kt) * 256u];
+                    const uint32_t* xp0 = sm.sx + kt * 32 + k4;
+                    dp_inj_u4(wvi.x, xp0 + 0);
+                    dp_inj_u4(wvi.y, xp0 + 8);
+                    dp_inj_u4(wvi.z, xp0 + 16);
+                    dp_inj_u4(wvi.w, xp0 + 24);
+                }
+                sr_inj_w[slot16] = wsum_i;
+            }
+            if (p + 1 < kPasses) {
+                __syncthreads();
+                load_chunk(p + 1);
+                __syncthreads();
+            }
+        }
+    } else {
+        const int k64 = n_in >> 6;
+        const int k64_seg = k64 >> 2;
+        const int k_p = k64_seg / kPasses; // 8
+        const int kt_beg = ks * k64_seg;
+        const uint4* wp = w + (size_t(b64) * size_t(k64) * 4u + size_t(sub)) * 64u + size_t(lane64)
+                            + size_t(kt_beg + k_sub) * 256u;
+        auto dp_u8_w = [&](uint32_t ww, const uint32_t* xp0) {
+            acc0 = __dp4a(ww, xp0[0 * kStride], acc0);
+            acc1 = __dp4a(ww, xp0[1 * kStride], acc1);
+            acc2 = __dp4a(ww, xp0[2 * kStride], acc2);
+            acc3 = __dp4a(ww, xp0[3 * kStride], acc3);
+            wsum = __dp4a(ww, 0x01010101u, wsum);
+        };
+#pragma unroll 1
+        for (int p = 0; p < kPasses; ++p) {
+            const uint4* wp_p = wp + size_t(p * k_p) * 256u;
+#pragma unroll 1
+            for (int kt = k_sub; kt < k_p; kt += 4) {
+                const uint4 wv = wp_p[size_t(kt - k_sub) * 256u];
+                const uint32_t* xp0 = sm.sx + kt * 16 + k4;
+                dp_u8_w(wv.x, xp0 + 0);
+                asm volatile("" ::: "memory");
+                dp_u8_w(wv.y, xp0 + 4);
+                asm volatile("" ::: "memory");
+                dp_u8_w(wv.z, xp0 + 8);
+                asm volatile("" ::: "memory");
+                dp_u8_w(wv.w, xp0 + 12);
+            }
+            if (inj_row_base > 0 && sub_g < 4 && lane64 < 4) {
+                const int slot16 = k_sub * 4 + k4;
+                const uint4* wp_i_base = w + size_t(inj_row_base >> 6) * size_t(k64) * 256u
+                                           + size_t(sub_g * 4 + k4)
+                                           + size_t(kt_beg + p * k_p) * 256u;
+                unsigned int wsum_i = sr_inj_w[slot16];
+                auto dp_inj_u8 = [&](uint32_t ww, const uint32_t* xpi) {
+                    wsum_i = __dp4a(ww, 0x01010101u, wsum_i);
+#pragma unroll
+                    for (int ri = 0; ri < R; ++ri) {
+                        sr_inj[ri][slot16] = __dp4a(ww, xpi[ri * kStride], sr_inj[ri][slot16]);
+                    }
+                };
+#pragma unroll 1
+                for (int kt = k_sub; kt < k_p; kt += 4) {
+                    const uint4 wvi = wp_i_base[size_t(kt) * 256u];
+                    const uint32_t* xp0 = sm.sx + kt * 16 + k4;
+                    dp_inj_u8(wvi.x, xp0 + 0);
+                    dp_inj_u8(wvi.y, xp0 + 4);
+                    dp_inj_u8(wvi.z, xp0 + 8);
+                    dp_inj_u8(wvi.w, xp0 + 12);
+                }
+                sr_inj_w[slot16] = wsum_i;
+            }
+            if (p + 1 < kPasses) {
+                __syncthreads();
+                load_chunk(p + 1);
+                __syncthreads();
+            }
+        }
+    }
+
+    __syncthreads(); // WAR barrier before reusing sm.sx for 0-shuffle 4-lane reductions.
+    imma_reduce4_u32_pair_smem(acc0, acc1, sm.sx);
+    imma_reduce4_u32_pair_smem(acc2, acc3, sm.sx);
+    imma_reduce4_u32_smem(wsum, sm.sx);
+
+    if (k4 == 0) {
+        const int rslot = k_sub * 16 + (lane64 >> 2);
+        sm.sr_a[0][rslot] = acc0;
+        sm.sr_a[1][rslot] = acc1;
+        sm.sr_a[2][rslot] = acc2;
+        sm.sr_a[3][rslot] = acc3;
+        sr_w[rslot] = wsum;
+    }
+    __syncthreads();
+    if (tid < 16) {
+        const uint32_t ws_u = sr_w[tid] + sr_w[16 + tid] + sr_w[32 + tid] + sr_w[48 + tid];
+#pragma unroll
+        for (int ri = 0; ri < R; ++ri) {
+            if (ri < rows) {
+                const uint32_t dot_u = sm.sr_a[ri][tid] + sm.sr_a[ri][16 + tid]
+                                     + sm.sr_a[ri][32 + tid] + sm.sr_a[ri][48 + tid];
+                const uint32_t xsu_r = s_xsu[ri];
+                int32_t sd;
+                if constexpr (IS_U4) {
+                    sd = int32_t(dot_u - (ws_u << 7) - (xsu_r << 3) + (2048u << 10));
+                } else {
+                    sd = int32_t(dot_u - ((ws_u + xsu_r) << 7) + 2048u * 16384u);
+                }
+                partials[(size_t(ri) * 4u + size_t(ks)) * size_t(n_out_padded) + size_t(sub_g * 16 + tid)] =
+                    float(sd) * s_xsc[ri];
+            }
+        }
+    } else if (tid == 16 && inj_row_base > 0 && sub_g < 4) {
+        uint32_t ws_u = 0u;
+#pragma unroll
+        for (int s = 0; s < 16; ++s) ws_u += sr_inj_w[s];
+#pragma unroll
+        for (int ri = 0; ri < R; ++ri) {
+            if (ri < rows) {
+                uint32_t dot_u = 0u;
+#pragma unroll
+                for (int s = 0; s < 16; ++s) dot_u += sr_inj[ri][s];
+                const uint32_t xsu_r = s_xsu[ri];
+                int32_t sd;
+                if constexpr (IS_U4) {
+                    sd = int32_t(dot_u - (ws_u << 7) - (xsu_r << 3) + (2048u << 10));
+                } else {
+                    sd = int32_t(dot_u - ((ws_u + xsu_r) << 7) + 2048u * 16384u);
+                }
+                partials[(size_t(ri) * 4u + size_t(ks)) * size_t(n_out_padded) + size_t(inj_row_base + sub_g)] =
+                    float(sd) * s_xsc[ri];
+            }
+        }
+    }
+}
+
 // Wave X10-A Part B: 128-CTA 0-shfl / 64T-float4 / SFU Fused Finish + Lo-Quant + Up-Gate-Mean.
 // Eliminates ALL 80x/beat imma_gr_finish_lo_quant_kernel micro-launches without legacy CF-06 shfl
 // contention or slow __expf: Phase 1 uses only tid < n4 (64T) float4 reads of SLC-hot partials,
@@ -16645,6 +16901,23 @@ static inline bool musa_router_preq_4c_enabled() noexcept {
     return enabled;
 }
 
+// Wave X68-B: Fail-closed opt-in toggle allowing rows==2 to dispatch 4-Cluster 2 KiB SMEM
+// imma_u8_router_shgate_preq_r4_kernel (instead of 4.2 KiB LDS fast_rN<2>). Default OFF;
+// unset/""/"0" -> false, "1" -> true; any other value aborts.
+static inline bool musa_router_r2_preq_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_ROUTER_R2_PREQ");
+        if (!v || v[0] == '\0') return false;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "FATAL: invalid HERD_MUSA_ROUTER_R2_PREQ='%s' (expected '0' or '1')\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
 // Wave R11-B: Fail-closed HIP toggles for R=8 Router (halves router weight reads) & Last-CTA Fused Top-8+Parity.
 static inline bool imma_rocm_router_r8_enabled() noexcept {
     static const bool on = []() noexcept -> bool {
@@ -16754,7 +17027,7 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
                         router_scale, w_router.n_out);
                 }
 #if defined(__MUSA_BUILD__)
-            } else if (rows >= 3 && musa_router_preq_4c_enabled()) {
+            } else if ((rows >= 3 || (rows == 2 && musa_router_r2_preq_enabled())) && musa_router_preq_4c_enabled()) {
                 ImmaCompactX qcx{};
                 if (!imma_quant_compact_u8(xn, nullptr, 2048, rows, x_scratch, x_scratch_bytes, stream, &qcx))
                     return false;
@@ -17872,6 +18145,21 @@ static inline int imma_musa_gr_fuse_prep_down_mode() noexcept {
     return mode;
 }
 
+// Wave X65-D2: Fail-closed opt-in toggle for DO_MOE=false 64-CTA 2-launch fused_prep_down
+// on rows in {3, 4} (uses 4-pass imma_gr_fpd_r34_down_64cta_kernel, SMEM = 2,656 B <= 3,072 B).
+// Default OFF (0); explicit "1" enables; invalid value aborts (fail-closed).
+static inline bool imma_musa_gr_fpd_r34_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_GR_FPD_R34");
+        if (!v || !v[0]) return false;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_GR_FPD_R34='%s' (expected '0' or '1')\n", v);
+        std::abort();
+    }();
+    return enabled;
+}
+
 bool imma_gr_64cta_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
                                                     float* r_io, const float* block_out, const float* prev_inj,
                                                     const float* w_norm, float* gr_xn, float* gr_lo,
@@ -18001,6 +18289,62 @@ bool imma_gr_64cta_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down,
         // use_2launch_fpd already guarantees rows==2; the retired R==4 fused dispatch is gone,
         // so rows>=3 fall through to the 3-launch fallback below.
         launch_fpd_up(std::integral_constant<int, 2>{});
+        return true;
+    }
+
+    // Wave X65-D2 + X66-D2: opt-in rows in {3, 4} split FPD path (default OFF via HERD_MUSA_GR_FPD_R34=1).
+    // Covers both !do_moe (41/80) and do_moe (39/80 -> 80/80 total); do_moe uses in-place prep so finish_up keeps UPDATE_R=false.
+    // Uses distinct prep_r34_grid to keep R==2 contract anchors untouched.
+    const bool use_fpd_r34 = (fpd_mode > 0) && imma_musa_gr_fpd_r34_enabled() && (rows == 3 || rows == 4);
+    if (use_fpd_r34) {
+        const dim3 prep_r34_grid(4u, unsigned(rows));
+        if (do_moe) {
+            imma_gr_prep_norm_quant_kernel<true, false, true><<<prep_r34_grid, 256, 0, s>>>(
+                r_io, nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
+                moe_combine->inject, w_norm, w_down.is_u4 ? wd_sm : nullptr, gr_xn, nullptr,
+                fast_seg_u32, fast_seg_sc, fast_seg_su, moe_combine->n_used, eps);
+        } else if (write_prev) {
+            imma_gr_fused_prep_r2_kernel<true><<<prep_r34_grid, 256, 0, s>>>(
+                r_io, block_out, prev_inj, w_norm, w_down.is_u4 ? wd_sm : nullptr, gr_xn,
+                fast_seg_u32, fast_seg_sc, fast_seg_su, eps);
+        } else {
+            imma_gr_fused_prep_r2_kernel<false><<<prep_r34_grid, 256, 0, s>>>(
+                r_io, nullptr, nullptr, w_norm, w_down.is_u4 ? wd_sm : nullptr, gr_xn,
+                fast_seg_u32, fast_seg_sc, fast_seg_su, eps);
+        }
+        if (w_down.is_u4) {
+            imma_gr_fpd_r34_down_64cta_kernel<true><<<dgrid, 256, 0, s>>>(
+                wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials,
+                w_down.n_in, n_pad, rows, inj_row_base);
+        } else {
+            imma_gr_fpd_r34_down_64cta_kernel<false><<<dgrid, 256, 0, s>>>(
+                wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials,
+                w_down.n_in, n_pad, rows, inj_row_base);
+        }
+        const bool upd_r_in_finish = (!do_moe) && write_prev;
+        if (w_up.is_u4) {
+            if (upd_r_in_finish) {
+                imma_gr_finish_up_0shfl_128cta_rN_kernel<4, true, true><<<128u, 256, 0, s>>>(
+                    partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
+                    wu_u4, wu_sc, wu_su, gr_xn, out_mixed, w_up.out_scale, hc_lr, rows,
+                    r_io, block_out, prev_inj);
+            } else {
+                imma_gr_finish_up_0shfl_128cta_rN_kernel<4, true, false><<<128u, 256, 0, s>>>(
+                    partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
+                    wu_u4, wu_sc, wu_su, gr_xn, out_mixed, w_up.out_scale, hc_lr, rows);
+            }
+        } else {
+            if (upd_r_in_finish) {
+                imma_gr_finish_up_0shfl_128cta_rN_kernel<4, false, true><<<128u, 256, 0, s>>>(
+                    partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
+                    wu_u4, wu_sc, wu_su, gr_xn, out_mixed, w_up.out_scale, hc_lr, rows,
+                    r_io, block_out, prev_inj);
+            } else {
+                imma_gr_finish_up_0shfl_128cta_rN_kernel<4, false, false><<<128u, 256, 0, s>>>(
+                    partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
+                    wu_u4, wu_sc, wu_su, gr_xn, out_mixed, w_up.out_scale, hc_lr, rows);
+            }
+        }
         return true;
     }
 

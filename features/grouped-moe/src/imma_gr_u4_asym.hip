@@ -1025,15 +1025,23 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
             const uint32_t* mp128 = reinterpret_cast<const uint32_t*>(w_meta) + m_off0;
             float facc0 = 0.0f, facc1 = 0.0f, facc2 = 0.0f, facc3 = 0.0f;
 
+            // Wave X64 D1-A: disable 2-deep wv_next prefetch for <128, 2> on MUSA to cut 4-8 live VGPRs.
+#if defined(__MUSA_BUILD__)
+            constexpr bool kMusaDownNoPrefetch2 = (G == 128 && R == 2);
+#else
+            constexpr bool kMusaDownNoPrefetch2 = false;
+#endif
             // Wave X19-E: 2-deep weight prefetch (has_next guard prevents tail over-read).
-            uint4 wv = wp[0];
+            uint4 wv = kMusaDownNoPrefetch2 ? make_uint4(0u, 0u, 0u, 0u) : wp[0];
 #pragma unroll 1
             for (int p = 0; p < kPasses; ++p) {
 #pragma unroll 1
                 for (int kt = k_sub; kt < k_p; kt += 4) {
                     const bool has_next = (kt + 4 < k_p) || (p + 1 < kPasses);
                     uint4 wv_next = make_uint4(0u, 0u, 0u, 0u);
-                    if (has_next) {
+                    if constexpr (kMusaDownNoPrefetch2) {
+                        wv = wp[0];
+                    } else if (has_next) {
                         wv_next = wp[1024u];
                     }
                     const uint32_t* xp0 = sm.sx + kt * 32 + k4;
@@ -1083,7 +1091,10 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                             gr_asym_pin_f2(facc2, facc3);
                         }
                     }
-                    if (has_next) {
+                    if constexpr (kMusaDownNoPrefetch2) {
+                        asm volatile("" ::: "memory");
+                        if (has_next) wp += 1024u;
+                    } else if (has_next) {
                         wp += 1024u;
                         wv = wv_next;
                     }
@@ -1707,9 +1718,8 @@ imma_gr_up_gate_mean_u4_asym_128cta_rN_kernel(const uint32_t* __restrict__ lo_u3
     }
 }
 
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 // ============================================================================
-// Kernel 4b (Wave R13-C, HIP-only): 128-CTA Single-Pass w_up with Inline Finish + Lo-Quant
+// Kernel 4b (Wave R13-C + X64 D1-A, MUSA 0-shfl & HIP): 128-CTA Single-Pass w_up with Inline Finish + Lo-Quant
 // Eliminates standalone imma_gr_finish_lo_quant_s8_kernel launch (80 launches/step)
 // while reading w_up strictly 1x across rows in [5..16] (grid = 128u, block = 256).
 // Only CTA b16 == 0 writes optional out_inj / gr_lo so CTAs 1..127 never race-write.
@@ -2166,6 +2176,7 @@ imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
     }
 }
 
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 // ============================================================================
 // Kernel 4c (Wave R17-D, HIP-only): 64-CTA Single-Pass w_up with Inline Finish + Lo-Quant
 // Processes 32 output columns per CTA (2 x 16-col sub-tiles) on grid = 64u, halving
@@ -4261,7 +4272,6 @@ void launch_gr_up_kernel(const uint32_t* lo_u32, const float* lo_sc, const float
     }
 }
 
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 template <int G, int R>
 void launch_gr_finish_up_128cta_kernel(const float* partials, float down_out_scale, int part_stride,
                                        float* gr_lo, float* out_inj, bool fused_inj,
@@ -4283,6 +4293,7 @@ void launch_gr_finish_up_128cta_kernel(const float* partials, float down_out_sca
     }
 }
 
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 template <int G, int R>
 void launch_gr_finish_up_64cta_kernel(const float* partials, float down_out_scale, int part_stride,
                                       float* gr_lo, float* out_inj, bool fused_inj,
@@ -4322,6 +4333,24 @@ void launch_dense_gemm_kernel(const uint4* w_u4, const void* w_meta,
 
 // Wave X19-E: Fail-closed toggle for in-place r_io residual writeback inside GR prep
 // (HERD_MUSA_GR_U4_ASYM_INPLACE_R: unset/""/"1" -> true; "0" -> false; invalid -> abort).
+// Wave X64 D1-A: Fail-closed opt-in toggle for MUSA 0-shfl 3-launch GR path
+// (prep -> down -> finish_up_gate_mean_128cta, skipping grid=2 finish_lo_quant_s8).
+// HERD_MUSA_GR_U4_ASYM_3LAUNCH: unset/""/"0" -> false (default OFF); "1" -> true; invalid -> abort.
+inline bool imma_gr_u4_asym_3launch_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_GR_U4_ASYM_3LAUNCH");
+        if (!v || !*v) return false;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "FATAL: invalid HERD_MUSA_GR_U4_ASYM_3LAUNCH='%s' "
+                     "(expected unset, \"\", '0', or '1')\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
 inline bool imma_gr_u4_asym_inplace_r_enabled() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("HERD_MUSA_GR_U4_ASYM_INPLACE_R");
@@ -4429,7 +4458,7 @@ inline bool imma_gr_rocm_finish_64cta_enabled() noexcept {
     return enabled;
 }
 #endif
-template <int G>
+template <int G_DOWN, int G_UP>
 bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_up,
                          float* r_io, const float* block_out, const float* prev_inj,
                          const float* w_norm, float* gr_xn, float* gr_lo,
@@ -4439,8 +4468,8 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
                          const ImmaGrFusedMoeCombine* moe_combine,
                          void* work_scratch, size_t work_bytes, cudaStream_t s,
                          bool skip_prep = false) noexcept {
-    constexpr int kSegGroups = 2048 / G;
-    constexpr int kUpGroups = 256 / G;
+    constexpr int kSegGroups = 2048 / G_DOWN;
+    constexpr int kUpGroups = 256 / G_UP;
 
     const bool do_moe = (moe_combine != nullptr);
     const int n_act = fused_inj ? (hc_lr + 4) : hc_lr;
@@ -4488,7 +4517,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
 
         if (rows == 2) {
             if (do_moe) {
-                imma_gr_fused_norm_down_u4_asym_r2_kernel<G, true, false><<<down_grid_r2, 256, 0, s>>>(
+                imma_gr_fused_norm_down_u4_asym_r2_kernel<G_DOWN, true, false><<<down_grid_r2, 256, 0, s>>>(
                     wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias, r_io, nullptr,
                     moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w, moe_combine->inject,
                     w_norm, gr_xn, comb_buf, partials, moe_combine->n_used,
@@ -4497,7 +4526,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
                 upd_inj = moe_combine->inject;
                 update_r = true;
             } else if (write_prev) {
-                imma_gr_fused_norm_down_u4_asym_r2_kernel<G, false, true><<<down_grid_r2, 256, 0, s>>>(
+                imma_gr_fused_norm_down_u4_asym_r2_kernel<G_DOWN, false, true><<<down_grid_r2, 256, 0, s>>>(
                     wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias, r_io, block_out,
                     nullptr, nullptr, nullptr, nullptr, prev_inj,
                     w_norm, gr_xn, nullptr, partials, 0,
@@ -4506,7 +4535,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
                 upd_inj = prev_inj;
                 update_r = true;
             } else {
-                imma_gr_fused_norm_down_u4_asym_r2_kernel<G, false, false><<<down_grid_r2, 256, 0, s>>>(
+                imma_gr_fused_norm_down_u4_asym_r2_kernel<G_DOWN, false, false><<<down_grid_r2, 256, 0, s>>>(
                     wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias, r_io, nullptr,
                     nullptr, nullptr, nullptr, nullptr, nullptr,
                     w_norm, gr_xn, nullptr, partials, 0,
@@ -4514,19 +4543,19 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
             }
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
             if (imma_gr_rocm_finish_up_r() == 0 && imma_gr_rocm_fuse_finish_128cta_enabled()) {
-                launch_gr_finish_up_128cta_kernel<G, 2>(
+                launch_gr_finish_up_128cta_kernel<G_UP, 2>(
                     partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                     wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
                     w_up.out_scale, hc_lr, rows, update_r, s);
             } else
 #endif
-            launch_gr_finish_up_32x256_kernel<G, 2>(
+            launch_gr_finish_up_32x256_kernel<G_UP, 2>(
                 partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                 wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
                 w_up.out_scale, hc_lr, rows, update_r, s);
         } else {
             if (do_moe) {
-                imma_gr_fused_norm_down_u4_asym_r1_kernel<G, true, false><<<down_grid, 256, 0, s>>>(
+                imma_gr_fused_norm_down_u4_asym_r1_kernel<G_DOWN, true, false><<<down_grid, 256, 0, s>>>(
                     wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias, r_io, nullptr,
                     moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w, moe_combine->inject,
                     w_norm, gr_xn, comb_buf, partials, moe_combine->n_used,
@@ -4535,7 +4564,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
                 upd_inj = moe_combine->inject;
                 update_r = true;
             } else if (write_prev) {
-                imma_gr_fused_norm_down_u4_asym_r1_kernel<G, false, true><<<down_grid, 256, 0, s>>>(
+                imma_gr_fused_norm_down_u4_asym_r1_kernel<G_DOWN, false, true><<<down_grid, 256, 0, s>>>(
                     wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias, r_io, block_out,
                     nullptr, nullptr, nullptr, nullptr, prev_inj,
                     w_norm, gr_xn, nullptr, partials, 0,
@@ -4544,13 +4573,13 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
                 upd_inj = prev_inj;
                 update_r = true;
             } else {
-                imma_gr_fused_norm_down_u4_asym_r1_kernel<G, false, false><<<down_grid, 256, 0, s>>>(
+                imma_gr_fused_norm_down_u4_asym_r1_kernel<G_DOWN, false, false><<<down_grid, 256, 0, s>>>(
                     wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias, r_io, nullptr,
                     nullptr, nullptr, nullptr, nullptr, nullptr,
                     w_norm, gr_xn, nullptr, partials, 0,
                     w_down.u4_rows, w_down.tail_rows, part_stride, eps);
             }
-            launch_gr_finish_up_32x256_kernel<G, 1>(
+            launch_gr_finish_up_32x256_kernel<G_UP, 1>(
                 partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                 wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
                 w_up.out_scale, hc_lr, rows, update_r, s);
@@ -4581,7 +4610,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
     const bool use_fused_up_r4 = (rows >= 3 && rocm_fu_r > 0) || (!use_fused_up_128cta && fused2_on && (rows == 3 || rows == 4));
 #else
     const bool use_fused_up_r4 = fused2_on && (rows == 3 || rows == 4);
-    const bool use_fused_up_128cta = false;
+    const bool use_fused_up_128cta = !fused2_on && imma_gr_u4_asym_3launch_enabled() && (rows >= 2);
 #endif
     const size_t need_b = part_b + comb_b_stage + (use_fused_up_r4 || use_fused_up_128cta ? stage1_b : std::max(stage1_b, stage2_b));
     if (need_b > work_bytes) return false;
@@ -4606,12 +4635,12 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
     if (!skip_prep) {
         if (do_moe) {
             if (use_inplace_r) {
-                imma_gr_prep_norm_quant_s8_kernel<G, true, false, true><<<prep_grid, 256, 0, s>>>(
+                imma_gr_prep_norm_quant_s8_kernel<G_DOWN, true, false, true><<<prep_grid, 256, 0, s>>>(
                     r_io, nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
                     moe_combine->inject, w_norm, gr_xn, nullptr,
                     seg_u32, seg_sc, seg_gsum, seg_xsum, moe_combine->n_used, rows, eps);
             } else {
-                imma_gr_prep_norm_quant_s8_kernel<G, true, false, false><<<prep_grid, 256, 0, s>>>(
+                imma_gr_prep_norm_quant_s8_kernel<G_DOWN, true, false, false><<<prep_grid, 256, 0, s>>>(
                     r_io, nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w,
                     moe_combine->inject, w_norm, gr_xn, comb_buf,
                     seg_u32, seg_sc, seg_gsum, seg_xsum, moe_combine->n_used, rows, eps);
@@ -4621,12 +4650,12 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
             }
         } else if (write_prev) {
             if (use_inplace_r) {
-                imma_gr_prep_norm_quant_s8_kernel<G, false, true, true><<<prep_grid, 256, 0, s>>>(
+                imma_gr_prep_norm_quant_s8_kernel<G_DOWN, false, true, true><<<prep_grid, 256, 0, s>>>(
                     r_io, block_out, nullptr, nullptr, nullptr, nullptr,
                     prev_inj, w_norm, gr_xn, nullptr,
                     seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);
             } else {
-                imma_gr_prep_norm_quant_s8_kernel<G, false, true, false><<<prep_grid, 256, 0, s>>>(
+                imma_gr_prep_norm_quant_s8_kernel<G_DOWN, false, true, false><<<prep_grid, 256, 0, s>>>(
                     r_io, block_out, nullptr, nullptr, nullptr, nullptr,
                     prev_inj, w_norm, gr_xn, nullptr,
                     seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);
@@ -4635,7 +4664,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
                 update_r = true;
             }
         } else {
-            imma_gr_prep_norm_quant_s8_kernel<G, false, false, false><<<prep_grid, 256, 0, s>>>(
+            imma_gr_prep_norm_quant_s8_kernel<G_DOWN, false, false, false><<<prep_grid, 256, 0, s>>>(
                 r_io, nullptr, nullptr, nullptr, nullptr, nullptr,
                 nullptr, w_norm, gr_xn, nullptr,
                 seg_u32, seg_sc, seg_gsum, seg_xsum, 0, rows, eps);
@@ -4646,7 +4675,7 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
     if (rows >= 9 && imma_gr_rocm_down_r16_mode() == 1) {
         const dim3 down_grid_z2(down_grid.x, down_grid.y, 2u);
-        imma_gr_down_u4_asym_rN_kernel<G, 8><<<down_grid_z2, 256, 0, s>>>(
+        imma_gr_down_u4_asym_rN_kernel<G_DOWN, 8><<<down_grid_z2, 256, 0, s>>>(
             wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias,
             seg_u32, seg_sc, seg_gsum, seg_xsum,
             partials, w_down.n_in, w_down.u4_rows, w_down.tail_rows, part_stride, rows);
@@ -4654,29 +4683,29 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
 #endif
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
     if (rows >= 9) {
-        imma_gr_down_u4_asym_rN_kernel<G, 16><<<down_grid, 256, 0, s>>>(
+        imma_gr_down_u4_asym_rN_kernel<G_DOWN, 16><<<down_grid, 256, 0, s>>>(
             wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias,
             seg_u32, seg_sc, seg_gsum, seg_xsum,
             partials, w_down.n_in, w_down.u4_rows, w_down.tail_rows, part_stride, rows);
     } else
 #endif
     if (rows >= 5) {
-        imma_gr_down_u4_asym_rN_kernel<G, 8><<<down_grid, 256, 0, s>>>(
+        imma_gr_down_u4_asym_rN_kernel<G_DOWN, 8><<<down_grid, 256, 0, s>>>(
             wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias,
             seg_u32, seg_sc, seg_gsum, seg_xsum,
             partials, w_down.n_in, w_down.u4_rows, w_down.tail_rows, part_stride, rows);
     } else if (rows >= 3) {
-        imma_gr_down_u4_asym_rN_kernel<G, 4><<<down_grid, 256, 0, s>>>(
+        imma_gr_down_u4_asym_rN_kernel<G_DOWN, 4><<<down_grid, 256, 0, s>>>(
             wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias,
             seg_u32, seg_sc, seg_gsum, seg_xsum,
             partials, w_down.n_in, w_down.u4_rows, w_down.tail_rows, part_stride, rows);
     } else if (rows == 2) {
-        imma_gr_down_u4_asym_rN_kernel<G, 2><<<down_grid_r2, 256, 0, s>>>(
+        imma_gr_down_u4_asym_rN_kernel<G_DOWN, 2><<<down_grid_r2, 256, 0, s>>>(
             wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias,
             seg_u32, seg_sc, seg_gsum, seg_xsum,
             partials, w_down.n_in, w_down.u4_rows, w_down.tail_rows, part_stride, rows);
     } else {
-        imma_gr_down_u4_asym_rN_kernel<G, 1><<<down_grid, 256, 0, s>>>(
+        imma_gr_down_u4_asym_rN_kernel<G_DOWN, 1><<<down_grid, 256, 0, s>>>(
             wd_u4, wd_meta, wd_tail, wd_tail_sc, wd_u4_bias, wd_tail_bias,
             seg_u32, seg_sc, seg_gsum, seg_xsum,
             partials, w_down.n_in, w_down.u4_rows, w_down.tail_rows, part_stride, rows);
@@ -4686,12 +4715,12 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
     // (HIP routes rows == 2 through Wave32 128-CTA when use_fused_up_128cta is active).
     if (skip_prep && fused2_on && (rows == 1 || (rows == 2 && !use_fused_up_128cta))) {
         if (rows == 2) {
-            launch_gr_finish_up_32x256_kernel<G, 2>(
+            launch_gr_finish_up_32x256_kernel<G_UP, 2>(
                 partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                 wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, nullptr, nullptr,
                 w_up.out_scale, hc_lr, rows, false, s);
         } else {
-            launch_gr_finish_up_32x256_kernel<G, 1>(
+            launch_gr_finish_up_32x256_kernel<G_UP, 1>(
                 partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                 wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, nullptr, nullptr,
                 w_up.out_scale, hc_lr, rows, false, s);
@@ -4703,89 +4732,92 @@ bool dispatch_gr_fused_g(const ImmaGrAsymDesc& w_down, const ImmaGrAsymDesc& w_u
     if (use_fused_up_r4) {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
         if (rows >= 5 && rocm_fu_r == 8) {
-            launch_gr_finish_up_32x256_kernel<G, 8>(
+            launch_gr_finish_up_32x256_kernel<G_UP, 8>(
                 partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                 wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
                 w_up.out_scale, hc_lr, rows, update_r, s);
             return true;
         }
 #endif
-        launch_gr_finish_up_32x256_kernel<G, 4>(
+        launch_gr_finish_up_32x256_kernel<G_UP, 4>(
             partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
             wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
             w_up.out_scale, hc_lr, rows, update_r, s);
         return true;
     }
 
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    // Wave R13-C + R17-D + R19-B2a1: 128-CTA single-pass Wave32 w_up with inline finish+lo_quant
-    // covering rows in [2..16] (opt-in 64-CTA for rows in [5..16] via HERD_ROCM_GR_FINISH_64CTA=1).
+    // Wave R13-C + R17-D + R19-B2a1 + X64 D1-A: 128-CTA single-pass w_up with inline finish+lo_quant
+    // (HIP default rows in [2..16], opt-in 64-CTA for rows>=5; MUSA opt-in HERD_MUSA_GR_U4_ASYM_3LAUNCH=1).
     if (use_fused_up_128cta) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
         if (rows >= 5 && imma_gr_rocm_finish_64cta_enabled()) {
             if (rows >= 9) {
-                launch_gr_finish_up_64cta_kernel<G, 16>(
+                launch_gr_finish_up_64cta_kernel<G_UP, 16>(
                     partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                     wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
                     w_up.out_scale, hc_lr, rows, update_r, s);
             } else {
-                launch_gr_finish_up_64cta_kernel<G, 8>(
+                launch_gr_finish_up_64cta_kernel<G_UP, 8>(
                     partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                     wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
                     w_up.out_scale, hc_lr, rows, update_r, s);
             }
             return true;
         }
+#endif
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
         if (rows >= 9) {
-            launch_gr_finish_up_128cta_kernel<G, 16>(
+            launch_gr_finish_up_128cta_kernel<G_UP, 16>(
                 partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                 wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
                 w_up.out_scale, hc_lr, rows, update_r, s);
-        } else if (rows >= 5) {
-            launch_gr_finish_up_128cta_kernel<G, 8>(
+        } else
+#endif
+        if (rows >= 5) {
+            launch_gr_finish_up_128cta_kernel<G_UP, 8>(
                 partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                 wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
                 w_up.out_scale, hc_lr, rows, update_r, s);
         } else if (rows >= 3) {
-            launch_gr_finish_up_128cta_kernel<G, 4>(
+            launch_gr_finish_up_128cta_kernel<G_UP, 4>(
                 partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                 wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
                 w_up.out_scale, hc_lr, rows, update_r, s);
         } else {
-            launch_gr_finish_up_128cta_kernel<G, 2>(
+            launch_gr_finish_up_128cta_kernel<G_UP, 2>(
                 partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
                 wu_u4, wu_meta, wu_bias, gr_xn, out_mixed, r_io, upd_ao, upd_inj,
                 w_up.out_scale, hc_lr, rows, update_r, s);
         }
         return true;
     }
-#endif
 
     // Launch 3: Finish 4-stream reduction + SiLU + unsigned-offset Lo-Quant (reuses stage_ptr safely)
     auto* lo_u32 = reinterpret_cast<uint32_t*>(stage_ptr);
     auto* lo_sc = reinterpret_cast<float*>(stage_ptr + lo_u32_b);
     auto* lo_gsum = reinterpret_cast<float*>(stage_ptr + lo_u32_b + lo_sc_b);
-    imma_gr_finish_lo_quant_s8_kernel<G><<<unsigned(rows), 256, 0, s>>>(
+    imma_gr_finish_lo_quant_s8_kernel<G_UP><<<unsigned(rows), 256, 0, s>>>(
         partials, w_down.out_scale, part_stride, gr_lo, out_inj, fused_inj,
         lo_u32, lo_sc, lo_gsum, w_up.out_scale, hc_lr);
 
     // Launch 4: 128-CTA Asymmetric Group-U4 Up + Gate + Mean + optional deferred r_io update
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
     if (rows >= 9) {
-        launch_gr_up_kernel<G, 16>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
+        launch_gr_up_kernel<G_UP, 16>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
                                    r_io, upd_ao, upd_inj, hc_lr, rows, update_r, s);
     } else
 #endif
     if (rows >= 5) {
-        launch_gr_up_kernel<G, 8>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
+        launch_gr_up_kernel<G_UP, 8>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
                                   r_io, upd_ao, upd_inj, hc_lr, rows, update_r, s);
     } else if (rows >= 3) {
-        launch_gr_up_kernel<G, 4>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
+        launch_gr_up_kernel<G_UP, 4>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
                                   r_io, upd_ao, upd_inj, hc_lr, rows, update_r, s);
     } else if (rows == 2) {
-        launch_gr_up_kernel<G, 2>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
+        launch_gr_up_kernel<G_UP, 2>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
                                   r_io, upd_ao, upd_inj, hc_lr, rows, update_r, s);
     } else {
-        launch_gr_up_kernel<G, 1>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
+        launch_gr_up_kernel<G_UP, 1>(lo_u32, lo_sc, lo_gsum, wu_u4, wu_meta, wu_bias, gr_xn, out_mixed,
                                   r_io, upd_ao, upd_inj, hc_lr, rows, update_r, s);
     }
 
@@ -4920,8 +4952,10 @@ bool imma_gr_u4_asym_fused_norm_down_and_up_gate_mean(
     if (w_down.n_in != 8192 || hc_lr < 128 || hc_lr > 256 || (hc_lr & 127) != 0) return false;
     if (w_up.n_in != hc_lr || w_up.n_out != 8192 || w_up.u4_rows != 8192 || w_up.tail_rows != 0)
         return false;
-    if (w_down.group_size != w_up.group_size) return false;
-    if (w_down.group_size != 64 && w_down.group_size != 128) return false;
+    const bool same_g = (w_down.group_size == w_up.group_size) &&
+                        (w_down.group_size == 64 || w_down.group_size == 128);
+    const bool d128u64 = (w_down.group_size == 128 && w_up.group_size == 64);
+    if (!same_g && !d128u64) return false;
     if (w_down.u4_rows != hc_lr) return false;
     if (w_down.u4_bias_off == 0u || w_up.u4_bias_off == 0u) return false;
     if (fused_inj) {
@@ -4950,14 +4984,19 @@ bool imma_gr_u4_asym_fused_norm_down_and_up_gate_mean(
     }
 
     auto s = static_cast<cudaStream_t>(stream);
-    if (w_down.group_size == 64) {
-        return dispatch_gr_fused_g<64>(w_down, w_up, r_io, block_out, prev_inj, w_norm, gr_xn, gr_lo,
-                                       out_inj, out_mixed, hc_lr, rows, eps, write_prev, fused_inj,
-                                       moe_combine, work_scratch, work_bytes, s, skip_prep);
+    if (w_down.group_size == 64 && w_up.group_size == 64) {
+        return dispatch_gr_fused_g<64, 64>(w_down, w_up, r_io, block_out, prev_inj, w_norm, gr_xn, gr_lo,
+                                           out_inj, out_mixed, hc_lr, rows, eps, write_prev, fused_inj,
+                                           moe_combine, work_scratch, work_bytes, s, skip_prep);
     }
-    return dispatch_gr_fused_g<128>(w_down, w_up, r_io, block_out, prev_inj, w_norm, gr_xn, gr_lo,
-                                    out_inj, out_mixed, hc_lr, rows, eps, write_prev, fused_inj,
-                                    moe_combine, work_scratch, work_bytes, s, skip_prep);
+    if (w_down.group_size == 128 && w_up.group_size == 64) {
+        return dispatch_gr_fused_g<128, 64>(w_down, w_up, r_io, block_out, prev_inj, w_norm, gr_xn, gr_lo,
+                                            out_inj, out_mixed, hc_lr, rows, eps, write_prev, fused_inj,
+                                            moe_combine, work_scratch, work_bytes, s, skip_prep);
+    }
+    return dispatch_gr_fused_g<128, 128>(w_down, w_up, r_io, block_out, prev_inj, w_norm, gr_xn, gr_lo,
+                                         out_inj, out_mixed, hc_lr, rows, eps, write_prev, fused_inj,
+                                         moe_combine, work_scratch, work_bytes, s, skip_prep);
 }
 
 bool imma_u4_asym_dense_decode(const ImmaGrAsymDesc& w, const float* x, float* y, int rows,

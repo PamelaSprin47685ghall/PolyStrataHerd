@@ -3504,6 +3504,8 @@ sym_dev_embed_from_pick_kernel(const uint8_t* __restrict__ tok_embd,
     __shared__ int32_t s_tok;
     const int tid = int(threadIdx.x);
     if (tid == 0) {
+        // Wave X65 Option B: when draft_vocab_remap is enabled, callers must keep full
+        // dev_tok_embd with dev_vocab == n_vocab so remapped real_tok >= K is never clamped to 0.
         int32_t tok = src_pick_token[0];
         if (tok < 0 || tok >= dev_vocab) tok = 0;
         s_tok = tok;

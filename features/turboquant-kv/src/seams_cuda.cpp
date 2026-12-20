@@ -1612,7 +1612,7 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
                     q4_qsa_topk(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
                                 e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, e->st_, ai);
                 }
-                const bool try_ph128_sel = (out_ph128_done != nullptr && row == 0 && !batch && off == 0 && m == n &&
+                const bool try_ph128_sel = (out_ph128_done != nullptr && !e->opt_.dump && row == 0 && !batch && off == 0 && m == n &&
                                             q4_can_perhead128_wo(e, b, n));
                 bool ph_done = false;
                 herd::qsa_fp16::attend_fp16_selected_musa(
@@ -1636,7 +1636,7 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
             q4trace("fp16-prefill", il, n, false, batch);
             return;
         }
-        const bool try_ph128_dec = (out_ph128_done != nullptr && row == 0 && !batch &&
+        const bool try_ph128_dec = (out_ph128_done != nullptr && !e->opt_.dump && row == 0 && !batch &&
                                     q4_can_perhead128_wo(e, b, n));
         bool ph_done = false;
         herd::qsa_fp16::attend_fp16_dense_musa(

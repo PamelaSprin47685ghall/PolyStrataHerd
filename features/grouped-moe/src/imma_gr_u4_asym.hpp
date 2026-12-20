@@ -574,8 +574,10 @@ inline bool imma_gr_asym_validate_skip_prep(
     if (w_down.n_in != 8192 || hc_lr < 128 || hc_lr > 256 || (hc_lr & 127) != 0) return false;
     if (w_up.n_in != hc_lr || w_up.n_out != 8192 || w_up.u4_rows != 8192 || w_up.tail_rows != 0)
         return false;
-    if (w_down.group_size != w_up.group_size) return false;
-    if (w_down.group_size != 64 && w_down.group_size != 128) return false;
+    const bool same_g = (w_down.group_size == w_up.group_size) &&
+                        (w_down.group_size == 64 || w_down.group_size == 128);
+    const bool d128u64 = (w_down.group_size == 128 && w_up.group_size == 64);
+    if (!same_g && !d128u64) return false;
     if (w_down.u4_rows != hc_lr) return false;
     if (w_down.u4_bias_off == 0u || w_up.u4_bias_off == 0u) return false;
     if (fused_inj) {

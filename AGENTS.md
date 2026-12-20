@@ -2218,3 +2218,73 @@ PASS1 `RC=0`（`/tmp/x44_split1priv_elf_pass1.json`），PASS2 `RC=1`（`/tmp/x4
   - **`ArmD_hyb6_wo4096`（`HERD_MUSA_WO4096_R34_FAST=1`）**：**`steady_tps=135.34 tok/s`**（**`+3.21 / +2.43%`** vs ArmB，`slot0=61.69 / slot1=92.55, wall=7.551s`, **`beat 18.25 -> 17.55 ms`**，分叉 `[30, 44]`）→ 有效提速，待 teacher-forced KL/top-1 门控（`mean KL <= 0.01, max KL <= 0.1, top-1 >= 0.95`）验证通过后再决定是否默认 ON；
   - `ArmE_hyb6_both`：`steady_tps=122.53 tok/s`（`slot0=56.30 / slot1=96.64`）。
 - **收尾卫生与下一步**：`residual_proc=0, p2p_free_mib=[14196, 16335], vram_free_mib=[16384, 16384], dmesg_warning_delta=0`，watchdog 三项绿灯。Wave X64 全面聚焦 PP=2 主线上的方向 1 真正大杠杆（O-12 `hc_*` 分组 U4 + 3-launch `finish_up_128cta`、B=2 4C U3 路由专家复测与边缘层保护、以及 GDN 7.758ms 带宽突破）。
+
+### 7.29.8 Wave X64 & Wave X65：方向 1/方向 2 真机验收、2-pass ELF 破 48V 墙与「缺钢铁人 vs 物理极限」定界（2026-12-20）
+
+- **Wave X64 真机实测（远端二进制 `3d3ff1441e885c0d9aee447daba2b000`，产物 `/tmp/x64_d1ah_bench/`，`split=21, QSA_FP16_KV=1, --lookup 3, 512 tok`）**：
+  - `Arm0_base`（`SUFFIX_MTP=0`）：`steady_tps=132.01 tok/s`（`slot0=60.28 / slot1=69.68, wall=7.742s`）；128-tok `PROFILE_STAGE=3` 拆解：`GPU0 total=18.987 ms (gdn=8.033, moe=4.062, qsa=2.975, ltail=0.353)`、`GPU1 total=17.144 ms (gdn=6.435, moe=3.771, qsa=2.730, lmhead=1.180, ltail=0.318)`。
+  - `Arm1_d1a_d128u64_3l`（`GR_U4_ASYM=g128, UP_GROUP=64, 3LAUNCH=1`）：`steady_tps=131.79`（`-0.22`, `PREFIX=[18, 1]`）；2-pass ELF 显示 `imma_gr_down_u4_asym_rN_kernel<128,2>=53V`（仍 >48V 未进 4C），且 `prof` 中 MoE 已省 `-0.662 ms` 但被 `3LAUNCH=1` 额外开销吞掉。
+  - `Arm2_d1h_sv2`（`GDN_SPLIT_V_2K=2`）：`steady_tps=132.01`（严格 0-ULP `PREFIX=[511, 511]`），`prof` 实锤 GPU0 `gdn` 降 `-0.450 ms`（`8.033 -> 7.583 ms`），但因 `splitv_2k_k1<2>=113V`（1-CTA/MP）致 GPU1 `gdn` 升 `+0.251 ms`（`6.435 -> 6.686 ms`）；`Arm3_d1h_sv4`（`k1=112V`）：`131.74`（0-ULP）。
+  - `Arm4_d1b_u3_edges44`（`U3_EXPERTS=main, KEEP_U4_EDGES=4,4, U3_SPLIT_SH=1`）：成功打包 `17+15` 层 U3（专家显存 `15.6 -> 12.8 GiB`，加载 `43.0 -> 33.72s`），但旧二进制 U3 GU 仍为 `51V`，`steady_tps=121.88`（`PREFIX=[0, 1]`）；`Arm5_d2_hyb6_wo4096_d1b`：`127.05 / 127.86`（`slot1=93.34`）；`Arm5_combo_d2_hyb6`（`GDN_SPLIT_V_2K=2 + ArmD_hyb6_wo4096`）：**`146.04 tok/s`**（`slot0=66.10 / slot1=77.21, wall=6.998s`）。
+- **Wave X65 2-pass ELF 破 48V 墙与 6 臂真机实测（远端二进制 `3482b423cbfb23bfac296ecf511673a4`，产物 `/tmp/x65_bench/`）**：
+  - **2-pass ELF 审计（`PASS1_EQ_PASS2: True`）**：
+    - 方向 1 `imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel` 启用 `DEFER_LOAD=true`（`HERD_MUSA_U3_GU_DEFER_LOAD=1`，默认 OFF fail-closed）全线净降 3 VGPR：`<2,true>` 与 `<4/8/16,false>` 全部 **`51V -> 48V`（压入 `<=48V` 4C）**，`<2,false>` `47V -> 44V`（SMEM=2200, PRIV=0, ATOM=0）；
+    - 方向 2 `imma_gr_fpd_r34_down_64cta_kernel`（`HERD_MUSA_GR_FPD_R34=1`，0-shfl 4-pass）：`<U4>` **`V=46, SMEM=2676 B <= 3072 B, PRIV=0, ATOM=0`**（直接 4C），`<U8>` `V=50, SMEM=2676 B`；
+    - 方向 2 `gdn_leap` `seqs4/seqs8_dparity_kernel`（`HERD_MUSA_GDN_R34_SNAPS=1`）：`V=53, SMEM=536 B, PRIV=0, ATOM=0`。
+  - **真机 6 臂（`split=21, QSA_FP16_KV=1, --lookup 3, 512 tok`）**：
+    - `X65_Arm0_base`：**`132.79 tok/s`**（`slot0=60.60 / slot1=70.10, wall=7.696s`，基线零回归）；
+    - `X65_Arm1_u3_defer_sh0`（`U3=main, EDGES=4,4, DEFER_LOAD=1, SPLIT_SH=0`）：**`124.66 tok/s`**（较 X64 `Arm4` 121.88 拉回 **`+2.78 tok/s`**、`st1` 提速 `-450 us/beat`，距 U4 仍差 ~350 us/beat）；
+    - `X65_Arm2_d2_hyb6_base`（`ArmD_hyb6_wo4096`）：**`138.34 tok/s`**（`slot0=62.91 / slot1=80.03, 359 beats, wait_dr=3.16~3.35 ms`）；
+    - `X65_Arm3_d2_fpd_r34`（`+ GR_FPD_R34=1`）：`134.31`（`slot0=61.22 / slot1=88.12, 323 beats`）；
+    - `X65_Arm4_d2_gdn_r34`（`+ GDN_R34_SNAPS=1`）：`131.44`（`slot0=60.04` / **`slot1=99.26 tok/s`**, `285 beats` — `slot1` 仅 5.15s 完结 511 tok，后 2.63s 退化为 `slot0` 单槽尾巴拉低 `steady_tps`）；
+    - `X65_Arm5_d2_combo`（`+ FPD_R34 + GDN_R34 + SV2`）：`129.45`（`slot0=59.22 / slot1=94.54, 299 beats`）。
+- **「缺钢铁人 vs 物理极限」定界**：30 层 Raw-FP16 GDN state（`32 KiB/head`）在 MTT S80 407.75–448 GB/s 下的**纯物理带宽下限仅 `0.281–0.463 ms`**，而 `PROFILE_STAGE=3` 统计的 `gdn=14.47 ms` 实际是整个 `layer_head`（混入 `norm/HC(GR)/qkv_gate/beta_alpha/conv/state/wo`），剩余 ~14 ms 与 `splitv_2k_k1=113V`（缺 MUSA 中途退休栅栏 + `PARK_ARGS`）均属**缺钢铁人**；方向 2 当前 `slot1` 已摸到 `99.26 tok/s`，最大单点工程缺口为全词表 `248320` draft `lm_head`（`wait_dr=3.19~3.35 ms`，频率重排 Compact Draft `lm_head` + `int32` remap 可砍 `~2.0 ms/beat` 且 `main_verify_kl_drift=0`），另有 True-IMMA Teacher-Forced KL（`CMakeLists.txt` + `HERD_ALLOW_IMMA_WITH_DUMP=1`）待远端 `poly_logits_dump` 实测。
+- **收尾卫生**：`residual_proc=0, vram_free_mib=[16384, 16384], p2p_free_mib=[14196, 16335], watchdog=active/active, dmesg WARNING 48->48 (delta=0)`。
+
+### 7.29.9 Wave X66：Compact K-row Draft LMHead 实机落地、GDN K1 压入 64V 与 `layer_head` 5 子阶段 X 光拆解（2026-12-20）
+
+- **代码变更与 2-pass ELF 审计（远端二进制 `63c9059ffa131ee45e0922564da6d8df`，产物 `/tmp/x66_bench/`，`OBJ_PASS1_EQ_PASS2: True`）**：
+  - **Compact K-row U3 Draft LMHead（`seams.cpp`）**：完成 GPU 侧 K-row U3 draft `lm_head` 打包与全部 **13 处** draft dispatch 接入（`ensure_compact_draft_lmhead` + `musa_draft_lmhead_argmax_dispatch`，严格保留 Option B 完整 `dev_tok_embd`、`main_verify` 零改动，默认 OFF fail-closed）；`imma_u3_argmax_final_kernel`：`20V, SMEM=1556 B, PRIV=0, ATOM=0`。
+  - **`GDN_SPLIT_V_2K` K1 压入 `<=64V`（`gdn_leap.hip`）**：在 `raw_fp16_update8_dotq` MUSA 分支补齐 `+R` 中途退休栅栏释放 `ka/qa`，并为 `leap_q4_gdn_fp16_splitv_2k_k1_musa_kernel` 加入 96 B CTA-uniform SMEM `Splitv2kK1ParkArgs`（`static_assert <= 112 B`）。2-pass ELF 实锤 **`<2>: 113V -> 64V (SMEM=2048 B)`、`<4>: 112V -> 62V (SMEM=1664 B)`**，均 `PRIV=0, ATOM=0`，精准进入 2-CTA/MP 档位。
+  - **`GR_FPD_R34` 覆盖率拉满 80/80（`imma_repack.hip`）**：去除 `(!do_moe)` 限制，`do_moe==true` 复用 `imma_gr_prep_norm_quant_kernel<true,false,true>` + `imma_gr_fpd_r34_down_64cta_kernel`（`46V U4 / 50V U8, SMEM=2676 B`）+ `finish_up(UPDATE_R=false)`，覆盖率由 41/80 (51.25%) 提升至 **80/80 (100%)**。
+  - **`PROFILE_STAGE>=3` `layer_head` 5 子阶段计时（`seams.cpp`）**：零热路径开销拆分 `hc_gr / qkv_proj / conv / gdn_state / wo`。
+- **真机 512-tok B=2 实测（`split=21, QSA_FP16_KV=1, --lookup 3, 512 tok`）**：
+  - `X66_Arm0_base`：`131.86 tok/s`（`wall=7.751s, slot0=60.21 / slot1=69.60, beat=13.31-13.67ms, wait_dr=1.76-1.79ms`）；
+  - `X66_Arm1_d1_sv2_64v`（`GDN_SPLIT_V_2K=2` @ 64V）：`132.01 tok/s`（`+0.15`, `PREFIX=[511, 511]` 严格 0-ULP）；
+  - `X66_Arm2_d2_hyb6_base`（`ArmD_hyb6_wo4096`, full 248K）：`125.84 tok/s`（`slot0=57.72 / slot1=96.76, beat=17.89-18.07ms, wait_dr=3.15-3.30ms, acc=69.6/84.7/82.4%`）；
+  - `X66_Arm3_d2_compact32k`（`K=32768`，未传 `--counts-json` 退化为原始 ID `0..32767`）：`124.01 tok/s`，**`wait_dr` 实砍 `-0.91 ms`（`3.15-3.30 -> 2.24-2.39 ms`, `-28%`），整拍 `beat` 降至 `16.62-16.91 ms`（`-1.2 ms`）**，但因漏掉后段高频中文/代码 token 致 `acc_pct` 掉至 `49.6/67.6/63.5%`；
+  - `X66_Arm4_d2_compact64k`（`K=65536`）：**`131.61 tok/s`**（`+5.77` vs Arm2，`wait_dr=2.41-2.56ms, beat=16.90-17.13ms, acc=58.5/71.3/78.6%`）；
+  - `X66_Arm5_d2_compact32k_fpd80`（`+ GR_FPD_R34=1` 80/80）：`122.40 tok/s`（`beat=16.20-17.02ms`）；`X66_Arm6_d2_combo_sv2`：`131.10 tok/s`（`slot0=61.71 / slot1=65.55`）。
+- **`PROFILE_STAGE=3` 5 子阶段拆解（`X66_Prof0_base`, `t=2`, 128 tok）**：
+  - GPU0 (`lo=0..21`)：`hc_gr=4.941, gdn_state=3.428, wo=1.767, qkv_proj=1.589`（合计 `11.725 ms`），`moe=5.410, qsa=2.788, ltail=0.408`；
+  - GPU1 (`lo=21..40`)：`hc_gr=4.322, gdn_state=2.758, wo=2.008, qkv_proj=1.464`（合计 `10.552 ms`），`moe=4.758, qsa=2.794, lmhead=1.242, ltail=0.383`；
+  - **30 层 GDN 双卡子阶段排序**：**`hc_gr` (`9.263 ms`, 41.6%) > `gdn_state` (`6.186 ms`, 27.8%) > `wo` (`3.775 ms`, 16.9%) > `qkv_proj` (`3.053 ms`, 13.7%)**；全模型前两大瓶颈实锤为 **`moe` (`10.168 ms`) 与 `hc_gr` (`9.263 ms`)**。
+- **「缺钢铁人 vs 物理/边际极限」定界与收尾卫生**：
+  - **缺钢铁人**：(1) Compact Draft 32K GPU 引擎已实锤省 `-0.91 ms wait_dr / -1.2 ms beat`，只需将 `0..32767` 替换为通用中英代码词频 Top-32K 即可恢复 `acc_pct` 兑现净提速；(2) `hc_gr` (`9.263 ms`) 与 `moe` (`10.168 ms`) 仍是方向 1 最大杠杆。
+  - **物理/边际极限**：(1) `GDN_SPLIT_V_2K=2` 即使压至 `64V` (2-CTA/MP)，在 `t=2` 下仅 `+0.15 tok/s`，两核切分启动与写回开销基本抵消并发红利；(2) `slot0 (60)` vs `slot1 (99.26)` 非调度 bug（`seams.cpp` 对 `idx in {0,1}` 完全对称），系 `doc_288_b` 周期重复退化导致提前 2.63s 完结留出单槽尾跑。
+  - **卫生**：`residual_proc=0, vram_free_mib=[16384, 16384], p2p_free_mib=[14196, 16335], dmesg WARNING delta=0`。
+
+### 7.29.10 Wave X67–X68：统一《西游记》评书基准、`256CTA_LPT` 模板隔离回退恢复与 True-IMMA Teacher-Forced KL 根因三层分解（2026-12-20）
+
+- **统一《西游记》评书 512-tok B=2 基准实测（`split=21, QSA_FP16_KV=1, --lookup 3, SUFFIX_MTP=0`，产物 `/tmp/x68_bench/`，备份 `/home/kunweiz/.cache/herd_tmp_bak/x67_x68_bak/`）**：
+  - `Xiyou_Arm0_base`（full 248K vocab）：`105.69 tok/s`（`slot0=52.67 / slot1=52.84`, `wait_st1=10.89-11.12 ms`）；
+  - `X67V3_Arm3_r1_bi32k_inline_rt`（`bi32k + INLINE_ROUTE=1`）：**`110.47 tok/s`**（`wall=9.251s`, `PREFIX=[511, 511]`）；
+  - `X68_Arm1_bi16k_inline_r2preq`（`bi16k + INLINE_ROUTE=1 + ROUTER_R2_PREQ=1`）：`110.36 tok/s`（`wall=9.261s`, `PREFIX=[511, 511]`）；
+  - `X68V2`（未模板化 `HERD_MUSA_MOE_256CTA_LPT` 二进制 `aa7afa45`）：`X68V2_Arm0_ctrl` 跌至 `101.79 tok/s`（默认 OFF 回归 **`-8.57 tok/s`**），`X68V2_Arm1_256cta_bi16k` `101.72 tok/s`（`-0.07` vs ctrl，0-ULP 证伪），`X68V2_Arm2_256cta_bi32k` `102.32 tok/s`；
+  - **`X68V3_Arm0_bi32k_best`**（`features/grouped-moe/src/imma_u4_experts.hip` 引入编译期模板参数 `bool LPT_2TILE = false` 物理隔离，远端二进制 `30e774d3bc71dbcc64279ed96e5b4cb8`，`bi32k + INLINE_ROUTE=1 + ROUTER_R2_PREQ=1, 256CTA_LPT=0`）：**`110.17 tok/s`**（`wall=9.277s`, `slot0=53.55 / slot1=55.08`, `wait_st1=10.78-11.01 ms`, `wait_dr=1.32-1.37 ms`, `beat=12.54-12.85 ms`, `PREFIX=[511, 511]` 0-ULP，彻底恢复回退）。
+- **CMakeLists.txt & Dump-Guard 修复**：
+  - `CMakeLists.txt:204-218`：修复 `poly_logits_dump` 在 `HERD_BUILD_TESTS=OFF` 下漏挂 `turboquant-kv yarn-rope leapquant-v3 grouped-moe OPTIONAL` 与 `conversation_file.cpp` 的问题；
+  - `features/grouped-moe/src/seams.cpp:3732, 3780`（`!e->opt_.dump` -> `!dump_blocks_imma(e)`）与 `features/turboquant-kv/src/seams_cuda.cpp:1615, 1640`（`try_ph128_sel / try_ph128_dec` 补齐 `&& !e->opt_.dump`）。
+- **True-IMMA Teacher-Forced KL Gate 实测与根因三层分解（Xiyou slot0，129 位置，`--tokens @prompt_s0.txt` (101 toks) `--decode @decode_s0_128.txt` (128 toks) `--eval-from 100 --layer-split 21 --top-k 128`，远端 `poly_logits_dump` MD5 `0b9857f9cd81a1ade414b2709aa7f872`，汇总 `/tmp/x68_kl/x68v4_iso_summary.json` 及备份 `/home/kunweiz/.cache/herd_tmp_bak/x67_x68_bak/x68v4_iso_summary.json`）**：
+  - **优化开关自门控（`Arm_TrueIMMA_Best` vs `Arm_TrueIMMA_Base`）**：`mean_kl=0.0, p99_kl=0.0, max_kl=0.0, top1=129/129, top5=129/129, max_logp_diff=0.0`（严格 0-ULP PASS）。
+  - **对比非 IMMA 原生 FP16 参考（`/tmp/x68_kl/Arm_Ref.jsonl`, `9999/10240 cached`, `19.45 GiB`）**：
+    - `Arm_V3_OnlyIMMA`（`--kv fp16`, `grouped-moe` 默认开关）：`mean_kl=1.47406157, p99_kl=6.93119421, max_kl=7.32480903, top1=73/129 (0.565891), top5=108/129 (0.837209)`；
+    - `Arm_Iso_NoOutU4`（仅关闭 `HERD_MUSA_IMMA_OUTPUT=0`）：`mean_kl=1.37121851, top1=71/129`（`lm_head` U4 贡献 `+0.103` mean_kl）；
+    - `Arm_Iso_RoutedOnly`（关闭 `OUTPUT/U4_DENSE/ALL_U4/SHEXP/ROUTER/HC`，仅保留 routed experts U4）：`mean_kl=0.38003806, p99_kl=1.92738524, max_kl=2.98615423, top1=98/129 (0.75969), top5=124/129 (0.96124)`（默认 `U4_DENSE/ALL_U4/SHEXP/ROUTER/HC` 将高精度 `Q6_K/Q8_0/Q5_K` 降格 U4 贡献最大项 **`+0.991` mean_kl**，top-1 由 `98/129` 跌至 `71/129`）；
+    - `Arm_Iso_RoutedOnly_NoGraphs`（`--no-graphs`）：`mean_kl=0.38003806, p99_kl=1.92738524, max_kl=2.98615423, top1=98/129, top5=124/129`（与 Graphs=ON 严格 0-ULP 一致，排除 MUSA Graph bug；且 `OnlyIMMA` 在 `pos=101..115` 预测与 `strata-poly` 逐 token 一致，排除 `poly_logits_dump` harness bug）；
+    - `Arm_V3_TrueIMMA_Best`（`--kv q8_0`, `saw4k4v + LEAP=1 + QSA_FP16_KV=1 + INLINE_ROUTE=1 + ROUTER_R2_PREQ=1`）：`mean_kl=1.41509935, p99_kl=6.20906696, max_kl=7.98632214, top1=69/129 (0.534884), top5=109/129 (0.844961)`；
+    - `Arm_V3_OnlyQSA`：`mean_kl=0.08008331, top1=117/129 (0.906977), top5=129/129 (1.0)`；`Arm_Iso_OnlyQSA_No5in1`（`HERD_MUSA_QSA_5IN1=0`）：`mean_kl=0.07361522, p99_kl=0.55036001, max_kl=0.98078344, top1=116/129 (0.899225), top5=129/129 (1.0)`（`pos=100/101` 与 Ref 精确对齐）。
+- **「缺钢铁人（工程未打穿）」 vs 「物理/本质」定界**：
+  - **缺钢铁人（工程未打穿）**：(1) Dense/shexp/router/output 默认 U4 降格带来的 `+1.094` mean_kl（`+0.991` dense/shexp/router/hc + `+0.103` output），可在工程上探索为敏感层/非路由权重提供 U8 IMMA 或原生 `Q6_K/Q8_0` 保真档位，在精度与吞吐间按需重平衡；(2) `QSA_5IN1` 相对 `QSA_5IN1=0` 的微小残差（`0.0801 -> 0.0736`）。
+  - **物理/本质**：(1) Routed experts 由非对称 `Q4_K/IQ4_XS`（`19.45 GiB`）二次重量化到对称 Contig64 U4（`15.24 GiB`）固有的 `0.380` mean_kl 量化噪声；(2) `HERD_MUSA_MOE_256CTA_LPT=1` 在 MTT S80 128-SM 上 2-tile LPT 无增益（`-0.07 tok/s`），且非模板化多态分派会劣化默认路径寄存器/指令缓存（`-8.57 tok/s`），必须通过编译期模板 `bool LPT_2TILE = false` 物理隔离。
+- **收尾卫生**：远端 `NO_RESIDUAL_PROCS`, `vram_free_mib=[16384, 16384]`；本地 `verify_modules.py` 21/21 PASS、`third_party/upstream` 0 脏行、`NO_URL_LEAK`。

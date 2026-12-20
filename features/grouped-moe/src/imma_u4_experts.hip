@@ -5802,7 +5802,7 @@ imma_u4_route_top8_and_compact_dedup_kernel(const float* __restrict__ rl,
 #define HERD_MOE_R16_SEL_REF(s) const volatile auto& sel = (s)
 #endif
 
-template <int R, bool HAS_SHARED, bool INLINE_TOP8, bool SPLIT_PROJ = false>
+template <int R, bool HAS_SHARED, bool INLINE_TOP8, bool SPLIT_PROJ = false, bool LPT_2TILE = false>
 __global__ void __launch_bounds__(256, 4)
 imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_slots_layer,
                                               const float* __restrict__ rl, int n_expert,
@@ -5817,20 +5817,16 @@ imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
                                               const uint8_t* __restrict__ sh_gate_base, size_t sh_g_sc_off, size_t sh_g_su_off,
                                               const uint8_t* __restrict__ sh_up_base, size_t sh_u_sc_off, size_t sh_u_su_off,
                                               float* __restrict__ sh_h_buf, float sh_clamp, float sh_g_scale, float sh_u_scale,
-                                              int sh_n_ff = 512) {
+                                              int sh_n_ff = 512, int y_total = 0) {
     static_assert(R == 2 || R == 3 || R == 4 || R == 8);
     static_assert(!SPLIT_PROJ || R == 2);
     constexpr int kSubR = (R <= 3) ? 2 : 4;
     constexpr int kSxWords = 512;
     constexpr int kMaxSlots = R * 8;
     const int b32 = int(blockIdx.x); // 0..15 (32 rows/CTA)
-    // Wave M10-R1a (Shared-First LPT): map Shared to blockIdx.y == 0 so multi-row Shared dispatches
-    // at wave 0 instead of straggling as the last wave tail! Routed slots shift to by - 1 in [0..rr-1].
-    const int by = int(blockIdx.y);
-    const int a = HAS_SHARED ? ((by == 0) ? rr : (by - 1)) : by; // 0..rr-1 routed, rr single merged shared slot
     const int tid = int(threadIdx.x);
-    const bool is_sh = HAS_SHARED && (a == rr);
-    if (is_sh && b32 >= (sh_n_ff >> 5)) return;
+    const int y_eff = (LPT_2TILE && R == 2 && HAS_SHARED && y_total > 0) ? y_total : (int(blockIdx.y) + 1);
+    const int by_step = LPT_2TILE ? int(gridDim.y) : 1;
 
     __shared__ union {
         uint32_t sx[kSxWords];
@@ -5864,6 +5860,19 @@ imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
     } s_ti_u;
     static_assert(sizeof(s_ti_u) == sizeof(int32_t) * kMaxSlots, "GU routing scratch must not grow");
     auto& s_ti = s_ti_u.ids;
+
+    // Wave X68: When LPT_2TILE && y_eff > gridDim.y (e.g., 17 logical tiles on 16-row grid = 256 CTAs),
+    // blockIdx.y == 0 handles Shared (by_tile == 0) first then Routed slot 15 (by_tile == 16).
+    // When LPT_2TILE == false (default OFF), y_eff == blockIdx.y + 1 and by_step == 1 (compile-time single-trip, zero barrier overhead).
+    for (int by_tile = int(blockIdx.y); by_tile < y_eff; by_tile += by_step) {
+        const bool has_next_tile = LPT_2TILE && (by_tile + int(gridDim.y) < y_eff);
+        const int a = HAS_SHARED ? ((by_tile == 0) ? rr : (by_tile - 1)) : by_tile; // 0..rr-1 routed, rr single merged shared slot
+        const bool is_sh = HAS_SHARED && (by_tile == 0);
+        if (is_sh && b32 >= (sh_n_ff >> 5)) {
+            if constexpr (!LPT_2TILE) return;
+            if (has_next_tile) __syncthreads();
+            continue;
+        }
 
     if (!is_sh) {
         if constexpr (INLINE_TOP8) {
@@ -6021,15 +6030,17 @@ imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
         const int tok = a >> 3;
         const int slot = a & 7;
         eid = s_ti[a];
-        if (eid < 0) return;
+        if (eid < 0) { if constexpr (!LPT_2TILE) return; if (has_next_tile) __syncthreads(); continue; }
         bool first_in_tok = true;
         for (int s = 0; s < slot; ++s) {
             if (s_ti[tok * 8 + s] == eid) first_in_tok = false;
         }
         if (first_in_tok) {
+            bool dup_prev = false;
             for (int idx = 0; idx < tok * 8; ++idx) {
-                if (s_ti[idx] == eid) return;
+                if (s_ti[idx] == eid) { dup_prev = true; break; }
             }
+            if (dup_prev) { if constexpr (!LPT_2TILE) return; if (has_next_tile) __syncthreads(); continue; }
             cnt = 1;
             dst_pack = uint64_t(a);
             tok_pack = uint64_t(tok);
@@ -6055,7 +6066,7 @@ imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
     const uint8_t* u_ptr0 = is_sh ? sh_up_base : nullptr;
     if (!is_sh) {
         const uint8_t* exp_base = static_cast<const uint8_t*>(d_slots_layer[eid]);
-        if (!exp_base) return;
+        if (!exp_base) { if constexpr (!LPT_2TILE) return; if (has_next_tile) __syncthreads(); continue; }
         g_ptr0 = exp_base + gate_off;
         u_ptr0 = exp_base + up_off;
     }
@@ -6213,7 +6224,7 @@ imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
             if (half == 0 && k4 == 0) {
                 const int col = lt >> 2;
                 const int row = b32 * 32 + col;
-                const bool ep_is_sh = HAS_SHARED && (int(blockIdx.y) == 0);
+                const bool ep_is_sh = HAS_SHARED && (by_tile == 0);
                 bool ep_has1;
                 uint32_t ep_dt, wgs7, wus7;
                 float wgs_c, wus_c, cl;
@@ -6426,6 +6437,8 @@ imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
             if (off + kSubR < cnt) __syncthreads();
         }
     }
+        if constexpr (LPT_2TILE) { if (has_next_tile) __syncthreads(); }
+    }
 }
 
 // Wave CDM-8A + Wave X8-B1: 1-CTA-per-row (128T float4, 0-shfl) batch pre-quantizer for MoE h_buf + sh_h_buf.
@@ -6594,6 +6607,21 @@ static inline bool imma_musa_u3_down_prequant_enabled() noexcept {
     return on;
 }
 
+// Wave X65-D1: Fail-closed toggle enabling DEFER_LOAD=true in U3_g256 MoE GU dedup kernel
+// (single live uint4 weight vector at a time, targeting <=48 VGPR for 4-CTA/MP). Default OFF until S80 A/B verified.
+static inline bool imma_musa_u3_gu_defer_load_enabled() noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_U3_GU_DEFER_LOAD");
+        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "grouped-moe: invalid HERD_MUSA_U3_GU_DEFER_LOAD='%s' (expected 0|1); refusing to guess\n",
+                     v);
+        std::abort();
+    }();
+    return on;
+}
+
 // Wave X10-B1: Fail-closed toggle for PerGroup32 MoE gu -> down fusion (eliminates 40x/beat quant_h512_batch,
 // 0 weight repack, 0 extra VRAM via 64 KiB imma_moe_h_preq_scratch). Default OFF until S80 A/B verified.
 static inline bool imma_musa_moe_per32_h_enabled() noexcept {
@@ -6638,7 +6666,39 @@ static inline bool imma_musa_moe_compact_dedup_enabled() noexcept {
     return on;
 }
 
-template <int R, bool HAS_SHARED, bool SERIAL_TILE = false, bool PREQUANT_H = false>
+// Wave X67: Fail-closed toggle to route n == 3 through the R=4 MoE dedup path
+// (unlocks compact_dedup<4>, per32<4>, and down_r64<4> for wlen=3 beats). Default OFF.
+static inline bool imma_musa_moe_r3_use_r4_enabled() noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_MOE_R3_USE_R4");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "grouped-moe: invalid HERD_MUSA_MOE_R3_USE_R4='%s' (expected 0|1)\n",
+                     v);
+        std::abort();
+    }();
+    return on;
+}
+
+// Wave X68: Fail-closed toggle to compact B=2 (y_total == 17) MoE GU/DOWN grids
+// from dim3(16, 17) (272 CTAs, 8.5-wave tail on 32-MP S80) to dim3(16, 16) (256 CTAs,
+// 8 full waves) via a static 2-tile LPT loop on blockIdx.y == 0 covering Shared + slot 15.
+// Default OFF; invalid values abort.
+static inline bool imma_musa_moe_256cta_lpt_enabled() noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_MOE_256CTA_LPT");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "grouped-moe: invalid HERD_MUSA_MOE_256CTA_LPT='%s' (expected 0|1)\n",
+                     v);
+        std::abort();
+    }();
+    return on;
+}
+
+template <int R, bool HAS_SHARED, bool SERIAL_TILE = false, bool PREQUANT_H = false, bool LPT_2TILE = false>
 __global__ void __launch_bounds__(256, R == 2 ? 4 : 3)
 imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __restrict__ d_slots_layer,
                                                           const int32_t* __restrict__ d_ids,
@@ -6653,7 +6713,7 @@ imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
                                                           const uint32_t* __restrict__ h_u32_preq = nullptr,
                                                           const float* __restrict__ h_sc_preq = nullptr,
                                                           const uint32_t* __restrict__ h_su_preq = nullptr,
-                                                          int sh_n_ff = 512) {
+                                                          int sh_n_ff = 512, int y_total = 0) {
     // Grid: (n_embd / 128, HAS_SHARED ? rr + 1 : rr), Block: 256.
     // Wave L5 + Wave M4-E2 + Wave M7-A: Ping-pong 2-deep (strictly 2x uint4 = 8 VGPR: w0/w1 across b64_0 & b64_1) +
     //   SMEM s_hsc/s_hsu + uint64_t dst_pack + 4-row chunking + epilogue pointer/scalar sinking +
@@ -6663,12 +6723,9 @@ imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
     constexpr int kSubR = (R <= 3) ? 2 : 4;
     constexpr int kMaxSlots = R * 8;
     const int bx = int(blockIdx.x);
-    // Wave M10-R1a (Shared-First LPT): map Shared to blockIdx.y == 0, routed to by - 1 in [0..rr-1].
-    const int by = int(blockIdx.y);
-    const int a = HAS_SHARED ? ((by == 0) ? rr : (by - 1)) : by;
     const int tid = int(threadIdx.x);
-    const bool is_sh = HAS_SHARED && (a == rr);
-    const int k128 = is_sh ? (sh_n_ff >> 7) : 4;
+    const int y_eff = (LPT_2TILE && R == 2 && HAS_SHARED && y_total > 0) ? y_total : (int(blockIdx.y) + 1);
+    const int by_step = LPT_2TILE ? int(gridDim.y) : 1;
 
     alignas(8) __shared__ union {
         int32_t ids[kMaxSlots];
@@ -6697,6 +6754,14 @@ imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
     __shared__ uint32_t s_wsum[8];
     __shared__ U4Red128Smem s_red;
 
+    // Wave X68: When LPT_2TILE && y_eff > gridDim.y (e.g., 17 logical tiles on 16-row grid = 256 CTAs),
+    // blockIdx.y == 0 handles Shared (by_tile == 0) first then Routed slot 15 (by_tile == 16).
+    for (int by_tile = int(blockIdx.y); by_tile < y_eff; by_tile += by_step) {
+        const bool has_next_tile = LPT_2TILE && (by_tile + int(gridDim.y) < y_eff);
+        const int a = HAS_SHARED ? ((by_tile == 0) ? rr : (by_tile - 1)) : by_tile;
+        const bool is_sh = HAS_SHARED && (by_tile == 0);
+        const int k128 = is_sh ? (sh_n_ff >> 7) : 4;
+
     if (!is_sh) {
         if (tid < kMaxSlots) s_ti[tid] = (tid < rr) ? d_ids[tid] : -1;
         __syncthreads();
@@ -6712,15 +6777,17 @@ imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
         const int tok = a >> 3;
         const int slot = a & 7;
         eid = s_ti[a];
-        if (eid < 0) return;
+        if (eid < 0) { if constexpr (!LPT_2TILE) return; if (has_next_tile) __syncthreads(); continue; }
         bool first_in_tok = true;
         for (int s = 0; s < slot; ++s) {
             if (s_ti[tok * 8 + s] == eid) first_in_tok = false;
         }
         if (first_in_tok) {
+            bool dup_prev = false;
             for (int idx = 0; idx < tok * 8; ++idx) {
-                if (s_ti[idx] == eid) return;
+                if (s_ti[idx] == eid) { dup_prev = true; break; }
             }
+            if (dup_prev) { if constexpr (!LPT_2TILE) return; if (has_next_tile) __syncthreads(); continue; }
             cnt = 1;
             dst_pack = uint64_t(a);
             for (int tn = tok + 1; tn < n; ++tn) {
@@ -6742,7 +6809,7 @@ imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
     const uint8_t* d_ptr0 = is_sh ? sh_down_base : nullptr;
     if (!is_sh) {
         const uint8_t* exp_base = static_cast<const uint8_t*>(d_slots_layer[eid]);
-        if (!exp_base) return;
+        if (!exp_base) { if constexpr (!LPT_2TILE) return; if (has_next_tile) __syncthreads(); continue; }
         d_ptr0 = exp_base + down_off;
     }
 
@@ -7013,6 +7080,8 @@ imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel(const void* const* __r
             // Convergent inter-chunk WAR barrier: epilogue finishes reading s_hsc/s_hsu & K-loop finishes reading sh!
             if (off + kSubR < cnt) __syncthreads();
         }
+    }
+        if constexpr (LPT_2TILE) { if (has_next_tile) __syncthreads(); }
     }
 }
 
@@ -13791,23 +13860,35 @@ static inline void imma_launch_moe_dedup_gu_inline_r2(
     cudaStream_t st,
     bool split_proj = false,
     int sh_n_ff = 512) {
+    const bool use_256cta_lpt = imma_musa_moe_256cta_lpt_enabled();
+    const int gy_gu = (use_256cta_lpt && run_sh_gu && y_gu == 17) ? 16 : y_gu;
     auto launch_inline = [&](auto tag) {
         constexpr bool sp = decltype(tag)::value;
         if (run_sh_gu) {
-            imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel<2, true, true, sp><<<dim3(16, y_gu), 256, 0, st>>>(
-                d_slots_layer, inline_route->rl, inline_route->n_expert,
-                inline_route->d_ids, inline_route->d_wts,
-                cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
-                info.gate_off, info.up_off, info.gu_scales_off, info.gu_wsums_off,
-                n, rr, clamp_limit, sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
-                sh_h, sh_cl, sh_gs, sh_us, sh_n_ff);
+            if (gy_gu < y_gu) {
+                imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel<2, true, true, sp, true><<<dim3(16, gy_gu), 256, 0, st>>>(
+                    d_slots_layer, inline_route->rl, inline_route->n_expert,
+                    inline_route->d_ids, inline_route->d_wts,
+                    cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                    info.gate_off, info.up_off, info.gu_scales_off, info.gu_wsums_off,
+                    n, rr, clamp_limit, sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
+                    sh_h, sh_cl, sh_gs, sh_us, sh_n_ff, y_gu);
+            } else {
+                imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel<2, true, true, sp, false><<<dim3(16, y_gu), 256, 0, st>>>(
+                    d_slots_layer, inline_route->rl, inline_route->n_expert,
+                    inline_route->d_ids, inline_route->d_wts,
+                    cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                    info.gate_off, info.up_off, info.gu_scales_off, info.gu_wsums_off,
+                    n, rr, clamp_limit, sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
+                    sh_h, sh_cl, sh_gs, sh_us, sh_n_ff, 0);
+            }
         } else {
             imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel<2, false, true, sp><<<dim3(16, y_gu), 256, 0, st>>>(
                 d_slots_layer, inline_route->rl, inline_route->n_expert,
                 inline_route->d_ids, inline_route->d_wts,
                 cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
                 info.gate_off, info.up_off, info.gu_scales_off, info.gu_wsums_off,
-                n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f, 512);
+                n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f, 512, y_gu);
         }
     };
     if (split_proj) launch_inline(std::true_type{});
@@ -14807,23 +14888,35 @@ static inline void imma_launch_moe_dedup_rN(const void* const* d_slots_layer,
                 return;
             }
         }
+        const bool use_256cta_lpt = (R == 2) && imma_musa_moe_256cta_lpt_enabled();
+        const int gy_gu = (use_256cta_lpt && run_sh_gu && y_gu == 17) ? 16 : y_gu;
         auto launch_gu = [&](auto tag) {
             constexpr bool split_proj = decltype(tag)::value;
             if (run_sh_gu) {
-                imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel<R, true, false, split_proj><<<dim3(16, y_gu), 256, 0, st>>>(
-                    d_slots_layer, nullptr, 0,
-                    const_cast<int32_t*>(ids_use), nullptr,
-                    cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
-                    info.gate_off, info.up_off, info.gu_scales_off, info.gu_wsums_off,
-                    n, rr, clamp_limit, sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
-                    sh_h, sh_cl, sh_gs, sh_us, sh_n_ff);
+                if (gy_gu < y_gu) {
+                    imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel<R, true, false, split_proj, true><<<dim3(16, gy_gu), 256, 0, st>>>(
+                        d_slots_layer, nullptr, 0,
+                        const_cast<int32_t*>(ids_use), nullptr,
+                        cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                        info.gate_off, info.up_off, info.gu_scales_off, info.gu_wsums_off,
+                        n, rr, clamp_limit, sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
+                        sh_h, sh_cl, sh_gs, sh_us, sh_n_ff, y_gu);
+                } else {
+                    imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel<R, true, false, split_proj, false><<<dim3(16, y_gu), 256, 0, st>>>(
+                        d_slots_layer, nullptr, 0,
+                        const_cast<int32_t*>(ids_use), nullptr,
+                        cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                        info.gate_off, info.up_off, info.gu_scales_off, info.gu_wsums_off,
+                        n, rr, clamp_limit, sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
+                        sh_h, sh_cl, sh_gs, sh_us, sh_n_ff, 0);
+                }
             } else {
                 imma_u4_moe_decode_gu_sk2_dedup_rN_256_kernel<R, false, false, split_proj><<<dim3(16, y_gu), 256, 0, st>>>(
                     d_slots_layer, nullptr, 0,
                     const_cast<int32_t*>(ids_use), nullptr,
                     cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
                     info.gate_off, info.up_off, info.gu_scales_off, info.gu_wsums_off,
-                    n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f, 512);
+                    n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f, 512, y_gu);
             }
         };
         if constexpr (R == 2) {
@@ -14853,46 +14946,70 @@ static inline void imma_launch_moe_dedup_rN(const void* const* d_slots_layer,
             h_buf, shared_append, append_sh, n, rr, st,
             &h_u32_preq_r2, &h_sc_preq_r2, &h_su_preq_r2);
     }
+    const bool use_256cta_lpt_dn = (R == 2) && imma_musa_moe_256cta_lpt_enabled();
+    const int gy_dn = (use_256cta_lpt_dn && append_sh && y_dn == 17) ? 16 : y_dn;
     auto launch_down = [&](auto tag) {
         constexpr bool serial_tile = decltype(tag)::value;
         if constexpr (R == 2) {
             if (h_u32_preq_r2) {
                 if (append_sh) {
-                    imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel<R, true, serial_tile, true>
-                        <<<dim3(info.n_embd / 128, y_dn), 256, 0, st>>>(
-                            d_slots_layer, ids_use, h_buf, d_buf,
-                            info.down_off, info.d_scales_off, info.d_wsums_off, info.n_embd, n, rr,
-                            static_cast<const uint8_t*>(shared_append->w_down->base),
-                            shared_append->w_down->scales_off, shared_append->w_down->wsums_off,
-                            shared_append->sh_h_buf, shared_append->sh_out, shared_append->down_scale,
-                            h_u32_preq_r2, h_sc_preq_r2, h_su_preq_r2, sh_n_ff);
+                    if (gy_dn < y_dn) {
+                        imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel<R, true, serial_tile, true, true>
+                            <<<dim3(info.n_embd / 128, gy_dn), 256, 0, st>>>(
+                                d_slots_layer, ids_use, h_buf, d_buf,
+                                info.down_off, info.d_scales_off, info.d_wsums_off, info.n_embd, n, rr,
+                                static_cast<const uint8_t*>(shared_append->w_down->base),
+                                shared_append->w_down->scales_off, shared_append->w_down->wsums_off,
+                                shared_append->sh_h_buf, shared_append->sh_out, shared_append->down_scale,
+                                h_u32_preq_r2, h_sc_preq_r2, h_su_preq_r2, sh_n_ff, y_dn);
+                    } else {
+                        imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel<R, true, serial_tile, true, false>
+                            <<<dim3(info.n_embd / 128, y_dn), 256, 0, st>>>(
+                                d_slots_layer, ids_use, h_buf, d_buf,
+                                info.down_off, info.d_scales_off, info.d_wsums_off, info.n_embd, n, rr,
+                                static_cast<const uint8_t*>(shared_append->w_down->base),
+                                shared_append->w_down->scales_off, shared_append->w_down->wsums_off,
+                                shared_append->sh_h_buf, shared_append->sh_out, shared_append->down_scale,
+                                h_u32_preq_r2, h_sc_preq_r2, h_su_preq_r2, sh_n_ff, 0);
+                    }
                 } else {
                     imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel<R, false, serial_tile, true>
                         <<<dim3(info.n_embd / 128, y_dn), 256, 0, st>>>(
                             d_slots_layer, ids_use, h_buf, d_buf,
                             info.down_off, info.d_scales_off, info.d_wsums_off, info.n_embd, n, rr,
                             nullptr, 0, 0, nullptr, nullptr, 1.0f,
-                            h_u32_preq_r2, h_sc_preq_r2, h_su_preq_r2, 512);
+                            h_u32_preq_r2, h_sc_preq_r2, h_su_preq_r2, 512, y_dn);
                 }
                 return;
             }
         }
         if (append_sh) {
-            imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel<R, true, serial_tile, false>
-                <<<dim3(info.n_embd / 128, y_dn), 256, 0, st>>>(
-                    d_slots_layer, ids_use, h_buf, d_buf,
-                    info.down_off, info.d_scales_off, info.d_wsums_off, info.n_embd, n, rr,
-                    static_cast<const uint8_t*>(shared_append->w_down->base),
-                    shared_append->w_down->scales_off, shared_append->w_down->wsums_off,
-                    shared_append->sh_h_buf, shared_append->sh_out, shared_append->down_scale,
-                    nullptr, nullptr, nullptr, sh_n_ff);
+            if (gy_dn < y_dn) {
+                imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel<R, true, serial_tile, false, true>
+                    <<<dim3(info.n_embd / 128, gy_dn), 256, 0, st>>>(
+                        d_slots_layer, ids_use, h_buf, d_buf,
+                        info.down_off, info.d_scales_off, info.d_wsums_off, info.n_embd, n, rr,
+                        static_cast<const uint8_t*>(shared_append->w_down->base),
+                        shared_append->w_down->scales_off, shared_append->w_down->wsums_off,
+                        shared_append->sh_h_buf, shared_append->sh_out, shared_append->down_scale,
+                        nullptr, nullptr, nullptr, sh_n_ff, y_dn);
+            } else {
+                imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel<R, true, serial_tile, false, false>
+                    <<<dim3(info.n_embd / 128, y_dn), 256, 0, st>>>(
+                        d_slots_layer, ids_use, h_buf, d_buf,
+                        info.down_off, info.d_scales_off, info.d_wsums_off, info.n_embd, n, rr,
+                        static_cast<const uint8_t*>(shared_append->w_down->base),
+                        shared_append->w_down->scales_off, shared_append->w_down->wsums_off,
+                        shared_append->sh_h_buf, shared_append->sh_out, shared_append->down_scale,
+                        nullptr, nullptr, nullptr, sh_n_ff, 0);
+            }
         } else {
             imma_u4_moe_decode_down_fw256_dedup_rN_inline_q512_kernel<R, false, serial_tile, false>
                 <<<dim3(info.n_embd / 128, y_dn), 256, 0, st>>>(
                     d_slots_layer, ids_use, h_buf, d_buf,
                     info.down_off, info.d_scales_off, info.d_wsums_off, info.n_embd, n, rr,
                     nullptr, 0, 0, nullptr, nullptr, 1.0f,
-                    nullptr, nullptr, nullptr, 512);
+                    nullptr, nullptr, nullptr, 512, y_dn);
         }
     };
     if constexpr (R == 2) {
@@ -16162,7 +16279,8 @@ imma_u3_argmax_final_kernel(const float* __restrict__ bmax,
                             const int32_t* __restrict__ bidx,
                             const float* __restrict__ bsum,
                             int num_blocks, int n_vocab,
-                            U3LikeliestOut* __restrict__ out) {
+                            U3LikeliestOut* __restrict__ out,
+                            const int32_t* __restrict__ remap = nullptr) {
     const int row = int(blockIdx.y);
     const int tid = int(threadIdx.x);
     const size_t base = size_t(row) * size_t(num_blocks);
@@ -16212,7 +16330,8 @@ imma_u3_argmax_final_kernel(const float* __restrict__ bmax,
     if (tid == 0) {
         const int32_t i0 = si[0];
         const float s0 = ss[0];
-        out[row].token = (i0 < n_vocab) ? i0 : 0;
+        const int32_t raw_tok = (i0 >= 0 && i0 < n_vocab) ? i0 : 0;
+        out[row].token = (remap != nullptr) ? remap[raw_tok] : raw_tok;
         out[row].prob = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
     }
 }
@@ -19655,7 +19774,7 @@ imma_u3_moe_decode_down_fw256_r128_inline_q512_kernel(const void* const* __restr
 // U3 gated projection with cross-token expert deduplication (R=2,4,8).
 // The first slots handle two-row U4 Shared experts. Each routed chunk stages one
 // K half at a time for use by both projections (2,128 B raw shared memory).
-template <int R, bool HAS_SHARED>
+template <int R, bool HAS_SHARED, bool DEFER_LOAD = false>
 __global__ void __launch_bounds__(256, 4)
 imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_slots_layer,
                                               const int32_t* __restrict__ d_ids,
@@ -19969,11 +20088,11 @@ imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel(const void* const* __restrict__ d_
                 HERD_KEEP_REG_1(seg);
                 const uint4* wseg = wp + size_t(seg) * 3u * 128u;
                 if (m_sub >= 2) {
-                    u3_stream128_u4_r2_lean<kHalfStride, true>(wseg, 128u, sm.work.sx,
-                                                               k4 * 65 + seg * 32, a0, a1);
+                    u3_stream128_u4_r2_lean<kHalfStride, true, DEFER_LOAD>(wseg, 128u, sm.work.sx,
+                                                                           k4 * 65 + seg * 32, a0, a1);
                 } else {
-                    u3_stream128_u4_r2_lean<kHalfStride, false>(wseg, 128u, sm.work.sx,
-                                                                k4 * 65 + seg * 32, a0, a1);
+                    u3_stream128_u4_r2_lean<kHalfStride, false, DEFER_LOAD>(wseg, 128u, sm.work.sx,
+                                                                            k4 * 65 + seg * 32, a0, a1);
                 }
             }
             const uintptr_t mbase = uintptr_t(proj_w ? pk.up_base_addr : pk.gate_base_addr) + size_t(pk.gu_meta_off);
@@ -21377,10 +21496,17 @@ static inline void imma_launch_u3_moe_dedup_rN(const void* const* d_slots_layer,
                 shared_append->sh_h_buf, shared_append->sh_out, shared_append->down_scale);
             (void)cudaEventRecord(ev_join, st_sh);
 
-            imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, false><<<dim3(16, rr), 256, 0, st>>>(
-                d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
-                info.gate_off, info.up_off, info.gu_scales_off,
-                n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f);
+            if (imma_musa_u3_gu_defer_load_enabled()) {
+                imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, false, true><<<dim3(16, rr), 256, 0, st>>>(
+                    d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                    info.gate_off, info.up_off, info.gu_scales_off,
+                    n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f);
+            } else {
+                imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, false><<<dim3(16, rr), 256, 0, st>>>(
+                    d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                    info.gate_off, info.up_off, info.gu_scales_off,
+                    n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f);
+            }
             int dev_preq_s2 = 0;
             uint8_t* sb_s2 = (imma_musa_u3_down_prequant_enabled() && size_t(rr) * 528u <= (size_t(128) << 10) &&
                               cudaGetDevice(&dev_preq_s2) == cudaSuccess)
@@ -21412,27 +21538,50 @@ static inline void imma_launch_u3_moe_dedup_rN(const void* const* d_slots_layer,
     }
     const bool split_gu = (split_sh_mode == 1 || split_sh_mode == 2) && run_sh_gu;
     const bool split_dn = (split_sh_mode >= 1) && append_sh;
+    const bool gu_defer = imma_musa_u3_gu_defer_load_enabled();
     if (split_gu) {
-        imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, false><<<dim3(16, rr), 256, 0, st>>>(
-            d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
-            info.gate_off, info.up_off, info.gu_scales_off,
-            n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f);
+        if (gu_defer) {
+            imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, false, true><<<dim3(16, rr), 256, 0, st>>>(
+                d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                info.gate_off, info.up_off, info.gu_scales_off,
+                n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f);
+        } else {
+            imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, false><<<dim3(16, rr), 256, 0, st>>>(
+                d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                info.gate_off, info.up_off, info.gu_scales_off,
+                n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f);
+        }
         imma_u4_shared_gu_only_r2_kernel<<<dim3(16, sh_slots), 256, 0, st>>>(
             cx.x_u32, cx.x_scales, cx.x_sums, n,
             sh_g, uint32_t(sh_g_sc), uint32_t(sh_g_su),
             sh_u, uint32_t(sh_u_sc), uint32_t(sh_u_su),
             sh_h, sh_cl, sh_gs, sh_us);
     } else if (run_sh_gu) {
-        imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, true><<<dim3(16, y_gu), 256, 0, st>>>(
-            d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
-            info.gate_off, info.up_off, info.gu_scales_off,
-            n, rr, clamp_limit, sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
-            sh_h, sh_cl, sh_gs, sh_us);
+        if (gu_defer) {
+            imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, true, true><<<dim3(16, y_gu), 256, 0, st>>>(
+                d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                info.gate_off, info.up_off, info.gu_scales_off,
+                n, rr, clamp_limit, sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
+                sh_h, sh_cl, sh_gs, sh_us);
+        } else {
+            imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, true><<<dim3(16, y_gu), 256, 0, st>>>(
+                d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                info.gate_off, info.up_off, info.gu_scales_off,
+                n, rr, clamp_limit, sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
+                sh_h, sh_cl, sh_gs, sh_us);
+        }
     } else {
-        imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, false><<<dim3(16, y_gu), 256, 0, st>>>(
-            d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
-            info.gate_off, info.up_off, info.gu_scales_off,
-            n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f);
+        if (gu_defer) {
+            imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, false, true><<<dim3(16, y_gu), 256, 0, st>>>(
+                d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                info.gate_off, info.up_off, info.gu_scales_off,
+                n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f);
+        } else {
+            imma_u3_moe_decode_gu_sk2_dedup_rN_256_kernel<R, false><<<dim3(16, y_gu), 256, 0, st>>>(
+                d_slots_layer, ids_use, cx.x_u32, cx.x_scales, cx.x_sums, h_buf,
+                info.gate_off, info.up_off, info.gu_scales_off,
+                n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f);
+        }
     }
     const int tot_h = append_sh ? (rr + n) : rr;
     int dev_preq = 0;
@@ -24713,7 +24862,8 @@ static inline bool imma_musa_u3_lmhead_r8_split4_enabled() noexcept {
 
 bool imma_u3_lmhead_argmax(const ImmaU4DenseMeta& w, const float* x, int rows, void* out_likeliest,
                            void* scratch, size_t scratch_bytes, void* stream, float out_scale,
-                           int logical_n_out_override) {
+                           int logical_n_out_override,
+                           const int32_t* draft_vocab_remap) {
     if (!w.base || !w.is_u3 || !x || !out_likeliest || !scratch || !stream) return false;
     // Wave X18-A + Wave R5-B: rows in [1..16]; rows in [9..16] use 2-pass r8_argmax (grid.y=2, 2x weights instead of 4x).
     if (rows < 1 || rows > 16 || w.n_in != 2048 || w.n_out < 64) return false;
@@ -24874,11 +25024,11 @@ bool imma_u3_lmhead_argmax(const ImmaU4DenseMeta& w, const float* x, int rows, v
             }
         }
         imma_u3_argmax_final_kernel<<<dim3(1u, unsigned(rows)), 512, 0, st>>>(
-            d_bmax, d_bidx, d_bsum, final_blocks, eff_n_out, lm_out);
+            d_bmax, d_bidx, d_bsum, final_blocks, eff_n_out, lm_out, draft_vocab_remap);
         return true;
     }
     imma_u3_argmax_final_kernel<<<dim3(1u, unsigned(rows)), 512, 0, st>>>(
-        d_bmax, d_bidx, d_bsum, blocks, eff_n_out, lm_out);
+        d_bmax, d_bidx, d_bsum, blocks, eff_n_out, lm_out, draft_vocab_remap);
     return true;
 }
 
@@ -26191,8 +26341,8 @@ bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
                                             sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,
                                             sh_h, sh_cl, sh_gs, sh_us, st, combine);
                 if (combine) launch_combined(std::integral_constant<int, 2>{});
-            } else if (n == 3) {
-                // True <3> path: avoid <4> bucket idle (4-row register budget on 3 rows).
+            } else if (n == 3 && !imma_musa_moe_r3_use_r4_enabled()) {
+                // Default true <3> path; HERD_MUSA_MOE_R3_USE_R4=1 routes n==3 to R=4 (compact_dedup/per32/down_r64).
                 imma_launch_moe_dedup_rN<3>(d_slots_layer, info, cx, ids_use, inline_route, do_inline_route,
                                             shared_append, append_sh, run_sh_gu, h_buf, d_buf, n, rr, clamp_limit,
                                             sh_g, sh_g_sc, sh_g_su, sh_u, sh_u_sc, sh_u_su,

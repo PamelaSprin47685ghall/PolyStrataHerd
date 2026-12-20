@@ -201,16 +201,20 @@ if(HERD_ATTACH_SEAMS AND COMMAND herd_attach_features)
         # The reused product objects may already reference Stable Checkpoint's allocator.
         herd_attach_features(herd-cuda-turboquant-diagnostic MODULES turboquant-kv leapquant-v3 stable-checkpoint yarn-rope OPTIONAL)
     endif()
-    if(HERD_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906
-       AND TARGET poly_logits_dump AND TARGET herd_feature_turboquant-kv)
-        # The CUDA teacher-forced full-vocabulary comparison needs the same
-        # hookable engine sources as the service, but no service-only seams.
-        target_sources(poly_logits_dump PRIVATE features/turboquant-kv/tests/cuda/turboquant_diagnostic.cpp)
-        if(TARGET herd_feature_yarn-rope)
-            target_sources(poly_logits_dump PRIVATE features/turboquant-kv/tests/cuda/logits_only.cpp
-                ${HERD_UPSTREAM_ENGINE_DIR}/src/core/conversation_file.cpp)
+    if(TARGET poly_logits_dump)
+        if(HERD_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906
+           AND TARGET herd_feature_turboquant-kv)
+            # The CUDA teacher-forced full-vocabulary comparison needs the same
+            # hookable engine sources as the service, but no service-only seams.
+            target_sources(poly_logits_dump PRIVATE features/turboquant-kv/tests/cuda/turboquant_diagnostic.cpp)
+            if(TARGET herd_feature_yarn-rope)
+                target_sources(poly_logits_dump PRIVATE features/turboquant-kv/tests/cuda/logits_only.cpp)
+            endif()
         endif()
-        herd_attach_features(poly_logits_dump MODULES turboquant-kv yarn-rope leapquant-v3 OPTIONAL)
+        if(TARGET herd_feature_yarn-rope)
+            target_sources(poly_logits_dump PRIVATE ${HERD_UPSTREAM_ENGINE_DIR}/src/core/conversation_file.cpp)
+        endif()
+        herd_attach_features(poly_logits_dump MODULES turboquant-kv yarn-rope leapquant-v3 grouped-moe OPTIONAL)
     endif()
     if(TARGET herd-p1-sage-logits)
         herd_attach_features(herd-p1-sage-logits MODULES kv-p1-trace)
