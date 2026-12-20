@@ -503,8 +503,21 @@ __device__ int eb_causal_limit(int start, int w, int end) {
 }
 
 __device__ __forceinline__ float hc_sum32(float v) {
+#if defined(__MUSA_BUILD__)
+    __shared__ volatile float s[256];
+    const int tid = threadIdx.x;
+    const int base = tid & ~31;
+    s[tid] = v;
+    __syncwarp();
+    float sum = s[base];
+    #pragma unroll
+    for (int i = 1; i < 32; ++i) sum += s[base + i];
+    __syncwarp();
+    return sum;
+#else
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
     return v;
+#endif
 }
 
 // Pass 1: one wave owns a key and reuses the decoded K across its GQA
@@ -2288,6 +2301,9 @@ __global__ __launch_bounds__(256, 2) void hachi_decode_group_kernel(
     };
     __shared__ int visibility[max_q];
     __shared__ int logical[tile];
+#if defined(__MUSA_BUILD__)
+    __shared__ volatile float musa_red[256];
+#endif
 
     if (d < nq) {
         sums[d] = 0.0f;
@@ -2373,7 +2389,17 @@ __global__ __launch_bounds__(256, 2) void hachi_decode_group_kernel(
                 #pragma unroll
                 for (int t = 0; t < query_tile; ++t) {
                     float s = a[t] + b[t];
+#if defined(__MUSA_BUILD__)
+                    const int _mb = d & ~7;
+                    musa_red[d] = s;
+                    __syncwarp();
+                    s = musa_red[_mb];
+                    #pragma unroll
+                    for (int _mi = 1; _mi < 8; ++_mi) s += musa_red[_mb + _mi];
+                    __syncwarp();
+#else
                     for (int x = 4; x; x >>= 1) s += __shfl_xor(s, x, 8);
+#endif
                     if (sub == 0 && j + t < nq) weights[j + t][r] = (s + bias[j + t]) * scale;
                 }
             }
@@ -2393,7 +2419,19 @@ __global__ __launch_bounds__(256, 2) void hachi_decode_group_kernel(
                     m = fmaxf(m, s);
                     scores[i] = s;
                 }
+#if defined(__MUSA_BUILD__)
+                {
+                    const int _mb = d & ~7;
+                    musa_red[d] = m;
+                    __syncwarp();
+                    m = musa_red[_mb];
+                    #pragma unroll
+                    for (int _mi = 1; _mi < 8; ++_mi) m = fmaxf(m, musa_red[_mb + _mi]);
+                    __syncwarp();
+                }
+#else
                 for (int x = 4; x; x >>= 1) m = fmaxf(m, __shfl_xor(m, x, 8));
+#endif
                 const float a = old_sum == 0.0f ? 0.0f : __expf(old_max - m);
                 float l = valid ? 0.0f : NAN;
                 #pragma unroll
@@ -2402,7 +2440,19 @@ __global__ __launch_bounds__(256, 2) void hachi_decode_group_kernel(
                     weights[j][sub + i * 8] = w;
                     l += w;
                 }
+#if defined(__MUSA_BUILD__)
+                {
+                    const int _mb = d & ~7;
+                    musa_red[d] = l;
+                    __syncwarp();
+                    l = musa_red[_mb];
+                    #pragma unroll
+                    for (int _mi = 1; _mi < 8; ++_mi) l += musa_red[_mb + _mi];
+                    __syncwarp();
+                }
+#else
                 for (int x = 4; x; x >>= 1) l += __shfl_xor(l, x, 8);
+#endif
                 if (sub == 0) {
                     rescales[j] = a;
                     sums[j] = fmaf(old_sum, a, l);
@@ -2596,7 +2646,20 @@ __device__ __forceinline__ void hachi_decode_sage_factor(
             const int h = t * Waves + w;
             float peak = mx[t];
             for (int j = lane; j < nr; j += 32) peak = fmaxf(peak, scores[h][j]);
+#if defined(__MUSA_BUILD__)
+            {
+                const int _mb = d & ~31;
+                volatile float* musa_red = reduce;
+                musa_red[d] = peak;
+                __syncwarp();
+                peak = musa_red[_mb];
+                #pragma unroll
+                for (int _mi = 1; _mi < 32; ++_mi) peak = fmaxf(peak, musa_red[_mb + _mi]);
+                __syncwarp();
+            }
+#else
             for (int j = 16; j; j >>= 1) peak = fmaxf(peak, __shfl_xor(peak, j, 32));
+#endif
             const float f = mx[t] == -INFINITY ? 0.0f : __expf(mx[t] - peak);
             float z = 0.f;
             for (int j = lane; j < nr; j += 32) {
@@ -2605,7 +2668,21 @@ __device__ __forceinline__ void hachi_decode_sage_factor(
                 weights[j][h] = v;
                 z += v;
             }
+#if defined(__MUSA_BUILD__)
+            {
+                const int _mb = d & ~31;
+                volatile float* musa_red = reduce;
+                musa_red[d] = z;
+                __syncwarp();
+                float _ms = musa_red[_mb];
+                #pragma unroll
+                for (int _mi = 1; _mi < 32; ++_mi) _ms += musa_red[_mb + _mi];
+                __syncwarp();
+                sum[t] = fmaf(sum[t], f, _ms);
+            }
+#else
             sum[t] = fmaf(sum[t], f, hc_sum32(z));
+#endif
             mx[t] = peak;
             if (lane == 0) shrink[h] = f;
         }
@@ -2665,6 +2742,9 @@ struct SawExactLds {
     };
     uint32_t codes[Tile][33];
     float scales[Tile][2], scores[Q][Tile + 1], weights[Tile][Q], shrink[Q];
+#if defined(__MUSA_BUILD__)
+    volatile float musa_red[Threads];
+#endif
 };
 
 // SAW compact EB scans share the same packed tiles among all GQA heads.
@@ -2758,7 +2838,20 @@ __device__ __forceinline__ void hachi_decode_saw_exact(
                 const int h = t * Waves + w;
                 float peak = mx[t];
                 for (int j = lane; j < nr; j += 32) peak = fmaxf(peak, scores[h][j]);
+#if defined(__MUSA_BUILD__)
+                {
+                    const int _mb = d & ~31;
+                    volatile float* musa_red = lds.musa_red;
+                    musa_red[d] = peak;
+                    __syncwarp();
+                    peak = musa_red[_mb];
+                    #pragma unroll
+                    for (int _mi = 1; _mi < 32; ++_mi) peak = fmaxf(peak, musa_red[_mb + _mi]);
+                    __syncwarp();
+                }
+#else
                 for (int j = 16; j; j >>= 1) peak = fmaxf(peak, __shfl_xor(peak, j, 32));
+#endif
                 const float f = mx[t] == -INFINITY ? 0.0f : __expf(mx[t] - peak);
                 float z = 0.f;
                 for (int j = lane; j < nr; j += 32) {
@@ -2767,7 +2860,21 @@ __device__ __forceinline__ void hachi_decode_saw_exact(
                     weights[j][h] = v;
                     z += v;
                 }
+#if defined(__MUSA_BUILD__)
+                {
+                    const int _mb = d & ~31;
+                    volatile float* musa_red = lds.musa_red;
+                    musa_red[d] = z;
+                    __syncwarp();
+                    float _ms = musa_red[_mb];
+                    #pragma unroll
+                    for (int _mi = 1; _mi < 32; ++_mi) _ms += musa_red[_mb + _mi];
+                    __syncwarp();
+                    sum[t] = fmaf(sum[t], f, _ms);
+                }
+#else
                 sum[t] = fmaf(sum[t], f, hc_sum32(z));
+#endif
                 mx[t] = peak;
                 if (lane == 0) shrink[h] = f;
             }
@@ -2858,6 +2965,9 @@ __device__ __forceinline__ void hachi_decode_skinny_factor(
     constexpr int key_words = RankK / 4, rope_words = kFastRoPE / 4;
     constexpr int cells = 2 * (rope_words + key_words);
     const int d = threadIdx.x, h = (d & 127) / 16, lane = d % 16;
+#if defined(__MUSA_BUILD__)
+    __shared__ volatile float musa_red[128 * Width];
+#endif
     const auto middle = [&](int n) { return max(0, min(sink + mid_len, n) - sink); };
     const int panels = (mid_len + tile - 1) / tile;
     const int first = int(hc_split_offset(panels, split, splits)) * tile;
@@ -2922,7 +3032,19 @@ __device__ __forceinline__ void hachi_decode_skinny_factor(
                 }
             }
             float m = fmaxf(peak, fmaxf(scores[0], scores[1]));
+#if defined(__MUSA_BUILD__)
+            {
+                const int _mb = d & ~15;
+                musa_red[d] = m;
+                __syncwarp();
+                m = musa_red[_mb];
+                #pragma unroll
+                for (int _mi = 1; _mi < 16; ++_mi) m = fmaxf(m, musa_red[_mb + _mi]);
+                __syncwarp();
+            }
+#else
             for (int x = 8; x; x >>= 1) m = fmaxf(m, __shfl_xor(m, x, 16));
+#endif
             const float f = mass == 0.0f ? 0.0f : __expf(peak - m);
             float total = 0.f;
             #pragma unroll
@@ -2932,7 +3054,19 @@ __device__ __forceinline__ void hachi_decode_skinny_factor(
                 lds.weight[weight_head][r] = z != 0.0f ? z * lds.value_scale[r] : 0.0f;
                 total += z;
             }
+#if defined(__MUSA_BUILD__)
+            {
+                const int _mb = d & ~15;
+                musa_red[d] = total;
+                __syncwarp();
+                total = musa_red[_mb];
+                #pragma unroll
+                for (int _mi = 1; _mi < 16; ++_mi) total += musa_red[_mb + _mi];
+                __syncwarp();
+            }
+#else
             for (int x = 8; x; x >>= 1) total += __shfl_xor(total, x, 16);
+#endif
             peak = m;
             mass = fmaf(mass, f, total);
             __syncwarp();
@@ -2984,6 +3118,9 @@ __global__ __launch_bounds__(256, 4) void hachi_decode_skinny_factor_wide(
     __shared__ uint32_t kk[key_words][tile];
     __shared__ uint32_t vv[value_words][tile + 4];
     __shared__ float weight[8][tile], sk[tile], sr[tile], sv[tile];
+#if defined(__MUSA_BUILD__)
+    __shared__ volatile float musa_red[256];
+#endif
     float numerator[3]{}, peak = -INFINITY, mass = 0.0f;
     for (int base = first; base < end; base += tile) {
         const int nr = min(tile, end - base);
@@ -3028,7 +3165,19 @@ __global__ __launch_bounds__(256, 4) void hachi_decode_skinny_factor_wide(
             score = (fmaf(dot, unit * sk[lane], rope_dot * (rope_unit * sr[lane])) + bias) * scale;
         }
         float m = fmaxf(peak, score);
+#if defined(__MUSA_BUILD__)
+        {
+            const int _mb = d & ~31;
+            musa_red[d] = m;
+            __syncwarp();
+            m = musa_red[_mb];
+            #pragma unroll
+            for (int _mi = 1; _mi < 32; ++_mi) m = fmaxf(m, musa_red[_mb + _mi]);
+            __syncwarp();
+        }
+#else
         for (int x = 16; x; x >>= 1) m = fmaxf(m, __shfl_xor(m, x, 32));
+#endif
         const float f = mass == 0.0f ? 0.0f : __expf(peak - m);
         const float z = lane < nr ? __expf(score - m) : 0.0f;
         peak = m;
@@ -3091,6 +3240,9 @@ __device__ __forceinline__ void hc_decode_skinny(
         block = paired ? f : block - factor_splits;
     }
     const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32, sub = tid % 8;
+#if defined(__MUSA_BUILD__)
+    __shared__ volatile float musa_red[128];
+#endif
     const int n0 = scb_head == 0 ? compact_splits : exact_splits;
     const int kh = block >= n0, splits = kh == scb_head ? compact_splits : exact_splits;
     const int split = block - kh * n0;
@@ -3157,7 +3309,19 @@ __device__ __forceinline__ void hc_decode_skinny(
                         hi[j % 2] = hc_dot4(k[j], a.y, hi[j % 2]);
                     }
                     float z = float(lo[0] + lo[1] + 256 * (hi[0] + hi[1])) * norm;
+#if defined(__MUSA_BUILD__)
+                    {
+                        const int _mb = tid & ~7;
+                        musa_red[tid] = z;
+                        __syncwarp();
+                        z = musa_red[_mb];
+                        #pragma unroll
+                        for (int _mi = 1; _mi < 8; ++_mi) z += musa_red[_mb + _mi];
+                        __syncwarp();
+                    }
+#else
                     for (int x = 4; x; x >>= 1) z += __shfl_xor(z, x, 8);
+#endif
                     if (sub == h) weights[0][r][h] = z * unit[h];
                 }
             }
@@ -3173,7 +3337,19 @@ __device__ __forceinline__ void hc_decode_skinny(
                 const int h = 2 * wave + j;
                 const float score = lane < nr ? weights[0][lane][h] : -INFINITY;
                 float m = fmaxf(peak[j], score);
+#if defined(__MUSA_BUILD__)
+                {
+                    const int _mb = tid & ~31;
+                    musa_red[tid] = m;
+                    __syncwarp();
+                    m = musa_red[_mb];
+                    #pragma unroll
+                    for (int _mi = 1; _mi < 32; ++_mi) m = fmaxf(m, musa_red[_mb + _mi]);
+                    __syncwarp();
+                }
+#else
                 for (int x = 16; x; x >>= 1) m = fmaxf(m, __shfl_xor(m, x, 32));
+#endif
                 const float f = mass[j] == 0.f ? 0.f : __expf(peak[j] - m);
                 const float z = lane < nr ? __expf(score - m) : 0.f;
                 peak[j] = m;
@@ -3363,6 +3539,9 @@ __device__ __forceinline__ void hc_decode_group_merge(const float* exact, const 
     }
     if (factor) {
         __shared__ float acc[Skinny ? kFastVRank : kMaxRank], projected[kHeadDim];
+#if defined(__MUSA_BUILD__)
+        __shared__ volatile float musa_red[256];
+#endif
         if (d < rv) acc[d] = a;
         __syncthreads();
         // Four lanes per output across contiguous basis columns, keeping
@@ -3377,8 +3556,16 @@ __device__ __forceinline__ void hc_decode_group_merge(const float* exact, const 
         }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
+#if defined(__MUSA_BUILD__)
+            const int _mb = d & ~3;
+            musa_red[d] = dot[i];
+            __syncwarp();
+            float x = musa_red[_mb] + musa_red[_mb + 1] + musa_red[_mb + 2] + musa_red[_mb + 3];
+            __syncwarp();
+#else
             float x = dot[i] + __shfl_xor(dot[i], 2, 4);
             x += __shfl_xor(x, 1, 4);
+#endif
             if (c0 == 0) projected[r0 + i * 64] = x;
         }
         __syncthreads();

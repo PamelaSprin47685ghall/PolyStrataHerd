@@ -2167,3 +2167,21 @@ PASS1 `RC=0`（`/tmp/x44_split1priv_elf_pass1.json`），PASS2 `RC=1`（`/tmp/x4
     - FULL_MATCH：[(512,512,43), (512,512,31), (512,512,29)]（较基线 7/29/4 首差显著后移，但仍未全匹配）。
   - **遗留模型 UD-IQ2_M**（`/tmp/x56_full512_qsafp16`）：operandsmtp b2_wall_tps=146.11，slot_tps=[66.156, 73.773]，tps1=72.834，tps2=132.313；operandsnd b2_wall_tps=94.66，slot_tps=[44.506, 47.321]，tps1=52.495；FULL_MATCH=[(512,512,24), (512,512,29), (512,512,3)]。
 - **阶段小结与收尾卫生**：`HERD_MUSA_QSA_FP16_KV=1` **确定性 100% 稳定且纯算子加速 +4.5%~+4.8%**（B=2 128-tok 因接受率升至 75.8% 提升 **+7.2%~+7.6%**，512-tok Q4_K_XL MTP 为 `60.334 / 76.203 tok/s`）。远端无残余 `strata-poly` 进程，双卡恢复 `[14196,16335] MiB`，watchdog 三项正常，dmesg 无异常输出（非 root）。
+
+### 7.29.5 Wave X57：BFLA/HachiWare MUSA 0-shfl 适配、4 SOTA 现状与 X13-A/Copy 512 实测（2026-12-20）
+
+- **代码适配与构建（远端二进制 `cd4455490e540cab0109469b3008b77e`）**：
+  - `features/turboquant-kv/src/bfla_prefill.hip`（md5 `0d45fe5cac698b41e5f6b358eb34c374`）：在 `#if defined(__MUSA_BUILD__)` 下替换全部 12 处 `__shfl_*`/`atomicOr` 为 0-shfl SMEM 规约（`#else` 保持原样）。两遍 `tools/elf_note_audit.py`：**10/10 kernel `priv=0, atom=0, max smem=2152 B <= 3072 B`**。
+  - `features/turboquant-kv/src/hachi_attention.hip`（md5 `8194d35e5a81a7bc854d9011bf63643d`）：在 `#if defined(__MUSA_BUILD__)` 下替换全部 13 处裸 `__shfl_xor`，并在 `hachi_decode_sage_factor` / `hachi_decode_saw_exact` 中复用已有 LDS 消除额外 SMEM 分配（`hachi_decode_saw_tiles<1,80>` 静态 SMEM 由 `28192 B` 降至 **`27680 B <= 28672 B`**）。两遍 `tools/elf_note_audit.py`：**75/75 kernel `atom=0`**。
+  - 新增单元测试 `features/turboquant-kv/tests/musa_wave_x57_bfla_hachi_0shfl_test.py`（11/11 PASS），`tools/verify_modules.py` 21/21 PASS，`third_party/upstream` 0 改动。
+- **真机 Before/After 实测（2× MTT S80 `mp_21`，`Swift-Qwen4-35B-A3B-UD-Q4_K_XL`，`/tmp/wave22_x13a_sota` 与 `/tmp/wave23_x57_after`，全部 `rc=0`、VRAM 恢复 `[14196, 16335] MiB`）**：
+  - **BFLA 真命中（`doc_1280_a` B=1, 64 tok, `--lookup 0`, `HERD_BFLA=1 MIN_KEYS=256 SINK=1 RECENT=1 TAIL=0`）**：命中全部 10 个 QSA 层（layers 3..39）；After `steady_tps=53.27`（`wall=1.183s`）vs Before `53.34`（`wall=1.181s`）；同条件 dense 对照 `arm_d0_dense_ctrl` `steady_tps=59.32`（`wall=1.062s`）。
+  - **HachiWare 真命中（`doc_288_a+b` B=2, 128 tok, `--lookup 0`, `HERD_HACHI=1 MIN_KEYS=256 SINK=32 RECENT=32`）**：After `steady_tps=104.74`（`beat=15.314ms`, `acc=74.219%`）vs Before `107.43`（`beat=15.013ms`, `acc=68.75%`）。
+  - **X13-A / Copy+FP16 KV（`doc_288_a+b` B=2, `--lookup 3`, `HERD_MUSA_QSA_FP16_KV=1`）**：
+    - `128 tok`：`B2_SUFFIX_MTP=0` **`134.03 tok/s`**（`beat=12.574ms`）vs `B2_SUFFIX_MTP=1 WLEN=6 STEPS=1` `124.95 tok/s`（`beat=13.547ms`）vs `WLEN=8 STEPS=2` `119.58 tok/s`（`beat=17.908ms`）。
+    - **完整 `512 tok`（`arm_f_copy_fp16_512`, `B2_SUFFIX_MTP=0`）**：`counts={0:511, 1:511}`, `wall=7.780s`, **`steady_tps=131.36 tok/s`**, `slot0=60.12 tok/s` (`8515.6ms`), **`slot1=75.94 tok/s`** (`6742.0ms`), 4 段 128-beat 接受率 `75.78% -> 79.69% -> 83.59% -> 85.94% -> 100%`, `beat=12.53–12.86ms`。
+- **4 项 SOTA 现状与 Wave X58 架构杠杆锁定**：
+  - `SAW4K4V`（已默认开启）与 `LeapQuant V3`（已默认开启，MUSA 默认 `HERD_MUSA_GDN_RAW_FP16=1`，注意 `PackedHead` 结构体 `39504 B/head` 比 raw-FP16 `32768 B/head` 大 `+20.6%`）；`BFLA` 与 `HachiWare` 已完成 MUSA 0-shfl 适配并通过真机全绿验证。
+  - **Wave X58 锁定两大架构大杠杆**：
+    1. **解耦 `use_pingpong` 与 `b2_suffix_mtp_ready / use_multi_snap`**（`features/grouped-moe/src/seams.cpp:19436,19518,19852-19918`）：消除 `SUFFIX_MTP=1` 与 `wlen=3/4` 强制关闭 ping-pong 导致的 30 MiB D2D `cudaMemcpyAsync` state restore 退化（预计 `+0.9–1.0 ms/beat`, 0-ULP 零风险）；
+    2. **GDN 128×128 INT8 + per-row FP16 scale 状态压缩**（`features/leapquant-v3/src/gdn_leap.hip:3159-3828`，`16640 B/head` vs raw-FP16 `32768 B/head`，状态带宽直接 `-49.2%`，0-shfl，opt-in 原型先跑 512-tok KL 门禁）。

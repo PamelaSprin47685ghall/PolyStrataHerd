@@ -72,15 +72,26 @@ void grow_means(LayerIndex& idx, int blocks, hipStream_t stream) {
 // A workgroup owns a full prototype. Partial sums remain FP32 until all 32
 // rows arrive, so splitting an append does not change the stored quantization.
 __device__ __forceinline__ void write_prototype(Prototype& dst, float mean, int d) {
-    __shared__ float peaks[kDim / 32];
     const int lane = d & 31;
     float peak = isfinite(mean) ? fabsf(mean) : INFINITY;
+#if defined(__MUSA_BUILD__)
+    __shared__ float s_peak[kDim];
+    s_peak[d] = peak;
+    __syncthreads();
+    for (int stride = kDim / 2; stride > 0; stride >>= 1) {
+        if (d < stride) s_peak[d] = fmaxf(s_peak[d], s_peak[d + stride]);
+        __syncthreads();
+    }
+    peak = s_peak[0];
+#else
+    __shared__ float peaks[kDim / 32];
     for (int stride = 16; stride; stride >>= 1)
         peak = fmaxf(peak, __shfl_xor(peak, stride, 32));
     if (!lane) peaks[d / 32] = peak;
     __syncthreads();
     peak = peaks[0];
     for (int wave = 1; wave < kDim / 32; ++wave) peak = fmaxf(peak, peaks[wave]);
+#endif
     const float step = peak / 127.0f;
     if (d == 0) dst.step = step;
     reinterpret_cast<int8_t*>(dst.code)[lane * (kDim / 32) + d / 32] =
@@ -134,39 +145,79 @@ __global__ void score_means(const Prototype* means, const float* queries, float*
     constexpr int warp_size = 32;
     constexpr int warps_per_block = 8;
     const int lane = int(threadIdx.x) % warp_size;
-    const size_t i = size_t(blockIdx.x) * warps_per_block + threadIdx.x / warp_size;
+    const int warp = int(threadIdx.x) / warp_size;
+    const size_t i = size_t(blockIdx.x) * warps_per_block + warp;
+#if defined(__MUSA_BUILD__)
+    __shared__ float s_acc[warps_per_block][warp_size];
+    const bool active = i < size_t(num_prefix_blocks) * heads;
+    const int b = active ? int(i % num_prefix_blocks) : 0;
+    const int h = active ? int(i / num_prefix_blocks) : 0;
+#else
     if (i >= size_t(num_prefix_blocks) * heads) return;
     const int b = int(i % num_prefix_blocks);
     const int h = int(i / num_prefix_blocks);
+#endif
     const int kh = h / (heads / kv_heads);
     float vals[4][kSubBlocksPerBlock];
     float max_raw = -INFINITY;
     bool bad = false;
 #pragma unroll
     for (int sub = 0; sub < kSubBlocksPerBlock; ++sub) {
-        const auto& proto = means[(size_t(b) * kSubBlocksPerBlock + sub) * kv_heads + kh];
         float code[kDim / warp_size];
+        float step = 0.f;
+#if defined(__MUSA_BUILD__)
+        if (active) {
+            const auto& proto = means[(size_t(b) * kSubBlocksPerBlock + sub) * kv_heads + kh];
+            load_prototype(proto, lane, code);
+            step = proto.step;
+        }
+#else
+        const auto& proto = means[(size_t(b) * kSubBlocksPerBlock + sub) * kv_heads + kh];
         load_prototype(proto, lane, code);
-        const float step = proto.step;
+        step = proto.step;
+#endif
 #pragma unroll
         for (int qi = 0; qi < 4; ++qi) {
             float value = -INFINITY;
+            float acc = 0.f;
+#if defined(__MUSA_BUILD__)
+            if (active && qi < q_win) {
+#else
             if (qi < q_win) {
+#endif
                 const int t = tile.q_offset + qi;
                 const float* source = t < 0 ? prior : queries;
                 const int row = t < 0 ? 3 + t : t;
                 const float* q = source + (size_t(row) * heads + h) * kDim + lane;
-                float acc = 0.f;
 #pragma unroll
                 for (int d = 0; d < kDim / warp_size; ++d) acc += q[d * warp_size] * code[d];
+            }
+#if defined(__MUSA_BUILD__)
+            s_acc[warp][lane] = (active && qi < q_win) ? acc : 0.f;
+            __syncthreads();
+            for (int off = 16; off > 0; off >>= 1) {
+                if (lane < off) s_acc[warp][lane] += s_acc[warp][lane + off];
+                __syncthreads();
+            }
+            if (active && qi < q_win) {
+                value = (s_acc[warp][0] * 0.0625f) * step;
+                bad |= !isfinite(value);
+                max_raw = fmaxf(max_raw, value);
+            }
+#else
+            if (qi < q_win) {
                 for (int off = 16; off > 0; off /= 2) acc += __shfl_xor(acc, off, warp_size);
                 value = (acc * 0.0625f) * step;
                 bad |= !isfinite(value);
                 max_raw = fmaxf(max_raw, value);
             }
+#endif
             vals[qi][sub] = value;
         }
     }
+#if defined(__MUSA_BUILD__)
+    if (!active) return;
+#endif
     if (lane == 0) {
         if (bad) { scores[i] = NAN; return; }
         float sum_exp = 0.f;
@@ -282,6 +333,9 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
         // In the small stages a comparator stays inside a 32-lane wave.
         // Carry the rank alongside the ID and exchange each comparator's
         // operands with shuffles instead of synchronizing the whole CTA.
+#if defined(__MUSA_BUILD__)
+        const int small = 1;
+#else
         const int small = min(padded, 32);
         for (int base = 0; base < padded; base += blockDim.x) {
             const int i = base + t;
@@ -306,6 +360,7 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
             if (valid) order[i] = x;
         }
         __syncthreads();
+#endif
         for (int size = 2 * small; size <= padded; size <<= 1) {
             for (int step = size / 2; step; step >>= 1) {
                 for (int i = t; i < padded / 2; i += blockDim.x) {
@@ -344,6 +399,32 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
                     for (int i = t; i < tight; i += blockDim.x) scan[order[i]] = 1;
                     __syncthreads();
                     const int lane = t & 31;
+#if defined(__MUSA_BUILD__)
+                    __shared__ double s_mass[256];
+                    __shared__ int s_bad_lane[8];
+                    const int wave = t >> 5;
+                    if (t < 8) s_bad_lane[t] = 0;
+                    __syncthreads();
+                    for (int h_base = 0; h_base < heads; h_base += 8) {
+                        const int h = h_base + wave;
+                        double mass = 0.;
+                        if (h < heads) {
+                            for (int b = lane; b < prefix; b += 32)
+                                if (scan[b]) mass += exp(double(scores[size_t(h) * prefix + b]) - stats[h].lse);
+                        }
+                        s_mass[t] = mass;
+                        __syncthreads();
+                        for (int d = 16; d; d >>= 1) {
+                            if (lane < d) s_mass[t] += s_mass[t + d];
+                            __syncthreads();
+                        }
+                        if (!lane && h < heads && s_mass[t] < kMinMass) s_bad_lane[wave] = 1;
+                    }
+                    __syncthreads();
+                    if (t == 0) {
+                        for (int w = 0; w < 8; ++w) bad |= s_bad_lane[w];
+                    }
+#else
                     for (int h = t / 32; h < heads; h += 8) {
                         double mass = 0.;
                         for (int b = lane; b < prefix; b += 32)
@@ -351,6 +432,7 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
                         for (int d = 16; d; d >>= 1) mass += __shfl_xor(mass, d, 32);
                         if (!lane && mass < kMinMass) atomicOr(&bad, 1);
                     }
+#endif
                     __syncthreads();
                     if (!bad) marked = remaining;
                     else if (t == 0) keep = selected;
@@ -423,6 +505,9 @@ __global__ void __launch_bounds__(256, 3) score_drift_tiles(const Prototype* mea
     const int r0 = int(blockIdx.z) * kDriftRows + 1;
     const int t = threadIdx.x, lane = t & 31, wave = t / 32;
     __shared__ DriftPeaks part[8][kDriftRows];
+#if defined(__MUSA_BUILD__)
+    __shared__ float s_dot[8][32];
+#endif
     // Each wave walks several prototypes, keeping the consuming queries in
     // registers rather than rereading the same LDS slices for every score.
     float q[kDriftRows][kDim / 32];
@@ -438,24 +523,56 @@ __global__ void __launch_bounds__(256, 3) score_drift_tiles(const Prototype* mea
     for (int r = 0; r < kDriftRows; ++r) local[r] = {-INFINITY, -INFINITY};
     for (int p = wave; p < kDriftBlocks * kSubBlocksPerBlock; p += 8) {
         const int b = first + p / kSubBlocksPerBlock;
+#if defined(__MUSA_BUILD__)
+        const bool valid_p = b < tile.prefix;
+        const bool kept = valid_p ? (support[b] != 0) : false;
+        float k[kDim / 32];
+        float proto_step = 0.f;
+        if (valid_p) {
+            const auto& proto = means[(size_t(first) * kSubBlocksPerBlock + p) * kv_heads + kh];
+            load_prototype(proto, lane, k);
+            proto_step = proto.step;
+        }
+#else
         if (b >= tile.prefix) break;
         const bool kept = support[b];
         const auto& proto = means[(size_t(first) * kSubBlocksPerBlock + p) * kv_heads + kh];
         float k[kDim / 32];
         load_prototype(proto, lane, k);
+        const float proto_step = proto.step;
+#endif
 #pragma unroll
         for (int r = 0; r < kDriftRows; ++r) {
             float dot = 0.f;
+#if defined(__MUSA_BUILD__)
+            if (valid_p) {
+#pragma unroll
+                for (int d = 0; d < kDim / 32; ++d) dot = fmaf(q[r][d], k[d], dot);
+            }
+            s_dot[wave][lane] = dot;
+            __syncthreads();
+            for (int off = 16; off; off >>= 1) {
+                if (lane < off) s_dot[wave][lane] += s_dot[wave][lane + off];
+                __syncthreads();
+            }
+            if (valid_p) {
+                const float score = s_dot[wave][0] * (0.0625f * proto_step);
+                const float finite = isfinite(score) ? score : INFINITY;
+                local[r].selected = fmaxf(local[r].selected, kept ? finite : -INFINITY);
+                local[r].omitted = fmaxf(local[r].omitted, kept ? -INFINITY : finite);
+            }
+#else
 #pragma unroll
             for (int d = 0; d < kDim / 32; ++d) dot = fmaf(q[r][d], k[d], dot);
             // Only lane zero consumes the result. Down-shuffles retain its
             // original tree, including the floating-point addition order.
 #pragma unroll
             for (int off = 16; off; off >>= 1) dot += __shfl_down(dot, off, 32);
-            const float score = dot * (0.0625f * proto.step);
+            const float score = dot * (0.0625f * proto_step);
             const float finite = isfinite(score) ? score : INFINITY;
             local[r].selected = fmaxf(local[r].selected, kept ? finite : -INFINITY);
             local[r].omitted = fmaxf(local[r].omitted, kept ? -INFINITY : finite);
+#endif
         }
     }
     if (!lane)
@@ -471,6 +588,39 @@ __global__ void __launch_bounds__(256, 3) score_drift_tiles(const Prototype* mea
     }
 }
 
+#if defined(__MUSA_BUILD__)
+__global__ void detect_query_drift(const DriftPeaks* peaks, int tiles, int heads, int end,
+                                  GroupRoute* route, int consumers) {
+    if (route->keys == end) return;
+    const int word = int(blockIdx.x);
+    const int bit = int(threadIdx.x);
+    const int row = word * 64 + bit;
+    __shared__ unsigned long long s_mask[64];
+    unsigned long long my_bit = 0ull;
+    if (row >= 1 && row <= consumers) {
+        for (int h = 0; h < heads; ++h) {
+            const auto* src = peaks + (size_t(row - 1) * heads + h) * tiles;
+            DriftPeaks best{-INFINITY, -INFINITY};
+            for (int i = 0; i < tiles; ++i) {
+                best.selected = fmaxf(best.selected, src[i].selected);
+                best.omitted = fmaxf(best.omitted, src[i].omitted);
+            }
+            if (best.selected == INFINITY || best.omitted == INFINITY ||
+                best.omitted > best.selected + 4.f) {
+                my_bit = 1ull << bit;
+                break;
+            }
+        }
+    }
+    s_mask[bit] = my_bit;
+    __syncthreads();
+    for (int stride = 32; stride > 0; stride >>= 1) {
+        if (bit < stride) s_mask[bit] |= s_mask[bit + stride];
+        __syncthreads();
+    }
+    if (bit == 0 && s_mask[0]) route->dense_rows[word] |= s_mask[0];
+}
+#else
 __global__ void detect_query_drift(const DriftPeaks* peaks, int tiles, int heads, int end,
                                   GroupRoute* route) {
     if (route->keys == end) return;
@@ -491,6 +641,7 @@ __global__ void detect_query_drift(const DriftPeaks* peaks, int tiles, int heads
                       best.omitted > best.selected + 4.f))
         atomicOr(&route->dense_rows[row / 64], 1ull << (row % 64));
 }
+#endif
 
 bool sparse_tile(const LayerIndex& idx, const Config& cfg, int anchor, TileSpec& tile) {
     constexpr int kMaxRankBlocks = 4096;
@@ -761,7 +912,11 @@ bool plan_prefill_group(const LayerIndex& idx, const Config& cfg, const float* q
         score_drift_tiles<<<dim3(tiles, heads, (consumers + kDriftRows - 1) / kDriftRows), 256, 0, s>>>(
             static_cast<const Prototype*>(idx.d_sub_means), query + size_t(anchor - query_pos) * heads * kDim,
             heads, kv_heads, tile, end - anchor, support, route, peaks);
+#if defined(__MUSA_BUILD__)
+        detect_query_drift<<<(consumers + 64) / 64, 64, 0, s>>>(peaks, tiles, heads, end, route, consumers);
+#else
         detect_query_drift<<<dim3(consumers, heads), 32, 0, s>>>(peaks, tiles, heads, end, route);
+#endif
     }
     check(hipGetLastError());
     return true;
