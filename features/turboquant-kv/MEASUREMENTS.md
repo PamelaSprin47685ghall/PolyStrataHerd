@@ -372,7 +372,7 @@ float64 oracle 的 2e-5 容差仍 PASS）。
 `resident_fused_split`、`score_` 512 MiB、2.495×/1.521× prefill、262k TIMEOUT、
 `dual.py` 双流比值都属旧架构/旧二进制，**不得当作现状引用**。
 
-当前实现（详见 `.agent/skills/turboquant-overhaul/SKILL.md`）：V 只作 3-bit 存储；K 完全交还
+当前实现（详见 `AGENTS.md §5.5`）：V 只作 3-bit 存储；K 完全交还
 上游（`k_codes` 512 B + `k_scales` 32 B 两块，`kv_rs_ = 0`，非 strided）；prefill 走
 `attend_prefill_turbo3`（`ov_group_f32` → `gemm_q8<true>` → `ov_softmax_block_f32` →
 `ov_scale` → `gemm_turbo3_values` → `ov_finish`，只在末尾做一次逆 WHT）；decode 走

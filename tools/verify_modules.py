@@ -76,9 +76,7 @@ def skipped_dir(name: str) -> bool:
     return name in SKIP_DIRS or name.startswith("build-")
 
 
-LEGACY_DOC_ALLOWLIST = {
-    ".agent/skills/feature-modules/SKILL.md",
-}
+LEGACY_DOC_ALLOWLIST: set[str] = set()
 
 UPSTREAM_LOCAL_HEADERS = re.compile(r"^(?:llama|ggml|dobby|hip|roc)")
 SOURCE_SUFFIXES = {".cpp", ".cc", ".cxx", ".c", ".hpp", ".hxx", ".h"}
