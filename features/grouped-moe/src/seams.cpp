@@ -19433,7 +19433,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
     const int kDr1Dst = dr0_dst + 1;
     const int kDr2Dst = dr0_dst + 2;
     const bool b2_wlen4_ready = b2_hybrid_ready && b2_hybrid_mtp_steps >= 3 && b2_hybrid_max_wlen >= 4;
-    const bool use_multi_snap = b2_wlen3_ready || b2_suffix_mtp_ready || b2_hybrid_ready;
+    [[maybe_unused]] const bool use_multi_snap = b2_wlen3_ready || b2_suffix_mtp_ready || b2_hybrid_ready;
 
     std::vector<TikMtpSlot> S(static_cast<size_t>(N));
     for (int idx = 0; idx < N; ++idx) {
@@ -19515,7 +19515,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
     auto* q4_0_pp = dynamic_cast<strata::poly::Qwen4*>(&e0);
     auto* q4_1 = dynamic_cast<strata::poly::Qwen4*>(e1);
     const bool use_pingpong =
-        musa_gdn_pingpong_enabled() && !use_multi_snap &&
+        musa_gdn_pingpong_enabled() &&
         e0.rec_n_ > 0 && e1->rec_n_ > 0 &&
         q4_0_pp != nullptr && q4_1 != nullptr &&
         musa_leapquant_rec_pingpong_ready();
@@ -19674,10 +19674,12 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         const auto& sl_p = S[size_t(idx)];
         return RecStateBanksGuard(e1, sl_p.snap1, e1->state_, use_pingpong && sl_p.parity1 != 0);
     };
-    auto reconcile_pingpong_to_bank0 = [&] {
+    auto reconcile_pingpong_to_bank0 = [&](int only_idx = -1) {
         if (!use_pingpong) return;
+        const int i_begin = (only_idx >= 0) ? only_idx : 0;
+        const int i_end = (only_idx >= 0) ? (only_idx + 1) : N;
         bool any1 = false;
-        for (int idx = 0; idx < N; ++idx) {
+        for (int idx = i_begin; idx < i_end; ++idx) {
             auto& sl_p = S[size_t(idx)];
             if (sl_p.parity1 && e1->rec_n_ > 0 && sl_p.snap1) {
                 if (!any1) {
@@ -19692,7 +19694,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
             }
         }
         bool any0 = false;
-        for (int idx = 0; idx < N; ++idx) {
+        for (int idx = i_begin; idx < i_end; ++idx) {
             auto& sl_p = S[size_t(idx)];
             if (sl_p.parity0 && e0.rec_n_ > 0 && sl_p.snap0) {
                 if (!any0) {
@@ -19849,7 +19851,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         e1->hold(S[size_t(idx)].seq);
         if (kept < S[size_t(idx)].wlen) {
             if (e1->rec_n_ > 0 && S[size_t(idx)].snap1) {
-                if (use_pingpong) {
+                if (use_pingpong && S[size_t(idx)].wlen <= 2) {
                     S[size_t(idx)].parity1 ^= 1u;
                 } else {
                     const float* snap_src = S[size_t(idx)].snap1 + size_t(kept - 1) * size_t(e1->rec_n_);
@@ -19873,7 +19875,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         e0.hold(S[size_t(idx)].seq);
         if (kept < S[size_t(idx)].wlen) {
             if (e0.rec_n_ > 0 && S[size_t(idx)].snap0) {
-                if (use_pingpong) {
+                if (use_pingpong && S[size_t(idx)].wlen <= 2) {
                     S[size_t(idx)].parity0 ^= 1u;
                 } else {
                     const float* snap_src = S[size_t(idx)].snap0 + size_t(kept - 1) * size_t(e0.rec_n_);
@@ -19906,7 +19908,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         if (kept < S[size_t(idx)].wlen) {
             if (e1->rec_n_ > 0 && S[size_t(idx)].snap1) {
                 const float* snap_src = S[size_t(idx)].snap1 + size_t(kept - 1) * size_t(e1->rec_n_);
-                if (use_pingpong) {
+                if (use_pingpong && S[size_t(idx)].wlen <= 2) {
                     S[size_t(idx)].parity1 ^= 1u;
                 } else if (defer_state) {
                     defer_state->dst = e1->state_;
@@ -20373,7 +20375,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 if (want_wlen4_cur) {
                     const bool try_drw2s3 =
                         (dr0_dst + 2 == kDr2Dst) &&
-                        (kept_cur == 2 && (S[size_t(cur)].wlen == 2 || (!use_pingpong && S[size_t(cur)].wlen > 2))) &&
+                        (kept_cur == 2 && (S[size_t(cur)].wlen == 2 || (!S[size_t(cur)].parity1 && S[size_t(cur)].wlen > 2))) &&
                         q4_dr0->draft_ && (q4_dr0->ahead_pos_ == pos_old) &&
                         (S[size_t(cur)].toks[0] == q4_dr0->ahead_tok_);
                     if (try_drw2s3) {
@@ -20431,8 +20433,8 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 } else if (want_wlen3_cur) {
                     const bool try_drw2s2 =
                         (dr0_dst + 1 == kDr1Dst) &&
-                        ((kept_cur == 2 && (S[size_t(cur)].wlen == 2 || (!use_pingpong && S[size_t(cur)].wlen > 2))) ||
-                         (kept_cur == 3 && (S[size_t(cur)].wlen == 3 || (!use_pingpong && S[size_t(cur)].wlen > 3)))) &&
+                        ((kept_cur == 2 && (S[size_t(cur)].wlen == 2 || (!S[size_t(cur)].parity1 && S[size_t(cur)].wlen > 2))) ||
+                         (kept_cur == 3 && (S[size_t(cur)].wlen == 3 || (!S[size_t(cur)].parity1 && S[size_t(cur)].wlen > 3)))) &&
                         q4_dr0->draft_ && (q4_dr0->ahead_pos_ == pos_old) &&
                         (S[size_t(cur)].toks[0] == q4_dr0->ahead_tok_);
                     if (try_drw2s2) {
@@ -20545,6 +20547,10 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 S[size_t(cur)].toks[2] = (g_next >= 0 && g_next2 >= 0) ? g_next2 : 0;
                 S[size_t(cur)].toks[3] = (g_next >= 0 && g_next2 >= 0 && g_next3 >= 0) ? g_next3 : 0;
                 S[size_t(cur)].wlen = (g_next >= 0) ? ((g_next2 >= 0) ? ((g_next3 >= 0) ? 4 : 3) : 2) : 1;
+                if (use_pingpong && S[size_t(cur)].wlen > 2 &&
+                    (S[size_t(cur)].parity0 || S[size_t(cur)].parity1)) {
+                    reconcile_pingpong_to_bank0(cur);
+                }
 
                 cudaSetDevice(0);
                 e0.hold(S[size_t(cur)].seq);
@@ -20682,9 +20688,9 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                     int fused_steps_ok = 0;
                     const bool try_hyb_drw2 =
                         (want_k >= 1) &&
-                        ((kept_cur == 2 && (S[size_t(cur)].wlen == 2 || (!use_pingpong && S[size_t(cur)].wlen > 2))) ||
+                        ((kept_cur == 2 && (S[size_t(cur)].wlen == 2 || (!S[size_t(cur)].parity1 && S[size_t(cur)].wlen > 2))) ||
                          (kept_cur == 3 && want_k <= 2 &&
-                          (S[size_t(cur)].wlen == 3 || (!use_pingpong && S[size_t(cur)].wlen > 3)))) &&
+                          (S[size_t(cur)].wlen == 3 || (!S[size_t(cur)].parity1 && S[size_t(cur)].wlen > 3)))) &&
                         q4_1 && e1->draft_ && (e1->ahead_pos_ == pos_old) &&
                         (S[size_t(cur)].toks[0] == e1->ahead_tok_);
                     if (try_hyb_drw2) {
@@ -20841,12 +20847,12 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 } else if (!want_wlen3_cur) {
                     bool has_dr = false;
                     const bool try_drw2 = want_next_cur && kept_cur == 2 &&
-                                          (S[size_t(cur)].wlen == 2 || (!use_pingpong && S[size_t(cur)].wlen > 2)) &&
+                                          (S[size_t(cur)].wlen == 2 || (!S[size_t(cur)].parity1 && S[size_t(cur)].wlen > 2)) &&
                                           q4_1 && e1->draft_ && (e1->ahead_pos_ == pos_old) &&
                                           (S[size_t(cur)].toks[0] == e1->ahead_tok_) &&
                                           can_guess_next(sl_cur, pos_old + 2);
                     const bool try_drw2_m2 = want_next_cur && kept_cur == 3 &&
-                                             (S[size_t(cur)].wlen == 3 || (!use_pingpong && S[size_t(cur)].wlen > 3)) &&
+                                             (S[size_t(cur)].wlen == 3 || (!S[size_t(cur)].parity1 && S[size_t(cur)].wlen > 3)) &&
                                              q4_1 && e1->draft_ && (e1->ahead_pos_ == pos_old) &&
                                              (S[size_t(cur)].toks[0] == e1->ahead_tok_) &&
                                              can_guess_next(sl_cur, pos_old + 3);
@@ -20985,8 +20991,8 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                     bool fused_2step_ok = false;
                     const bool try_drw2s2 =
                         (dr0_dst + 1 == kDr1Dst) &&
-                        ((kept_cur == 2 && (S[size_t(cur)].wlen == 2 || (!use_pingpong && S[size_t(cur)].wlen > 2))) ||
-                         (kept_cur == 3 && (S[size_t(cur)].wlen == 3 || (!use_pingpong && S[size_t(cur)].wlen > 3)))) &&
+                        ((kept_cur == 2 && (S[size_t(cur)].wlen == 2 || (!S[size_t(cur)].parity1 && S[size_t(cur)].wlen > 2))) ||
+                         (kept_cur == 3 && (S[size_t(cur)].wlen == 3 || (!S[size_t(cur)].parity1 && S[size_t(cur)].wlen > 3)))) &&
                         q4_1 && e1->draft_ && (e1->ahead_pos_ == pos_old) &&
                         (S[size_t(cur)].toks[0] == e1->ahead_tok_);
                     if (try_drw2s2) {
@@ -21166,6 +21172,10 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                     next_wlen += extend_with_suffix(cur, pos_after, g_next);
                 }
                 S[size_t(cur)].wlen = next_wlen;
+                if (use_pingpong && S[size_t(cur)].wlen > 2 &&
+                    (S[size_t(cur)].parity0 || S[size_t(cur)].parity1)) {
+                    reconcile_pingpong_to_bank0(cur);
+                }
 
                 cudaSetDevice(0);
                 e0.hold(S[size_t(cur)].seq);

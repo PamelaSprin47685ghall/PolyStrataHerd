@@ -137,14 +137,14 @@ __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_
     const float raw = src[lane];
     v[lane] = raw * static_cast<float>(kSign1[lane]);
     __syncthreads();
-    if (!isfinite(raw)) atomicOr(&s_bad, 1);
+    if (!isfinite(raw)) s_bad = 1;
     __syncthreads();
 
     float y = 0.0f;
     if (s_bad == 0) {
         hadamard128(v, lane);
         y = v[lane] * (kInvSqrt128 * static_cast<float>(kSign2[lane]));
-        if (!isfinite(y)) atomicOr(&s_bad, 1);
+        if (!isfinite(y)) s_bad = 1;
     }
     __syncthreads();
     // Non-finite input anywhere in the half-head (raw or post-WHT) fails closed:
@@ -978,7 +978,7 @@ __device__ __forceinline__ void saw4_encode_hot_row_256(
     if (tid < 2) s_bad[tid] = 0;
     __syncthreads();
     const float y = __half2float(__ushort_as_half(bits));
-    if (!isfinite(y)) atomicOr(&s_bad[sub], 1);
+    if (!isfinite(y)) s_bad[sub] = 1;
     __syncthreads();
     saw4_encode_y_256(y, s_bad[sub], codes_base, scales_base, kv_heads, kvh, row_p, sub, lane,
                       s_wpk, s_wss, s_werr, cand_bits, s_scale_bits, s_q, s_sv);
@@ -1117,11 +1117,11 @@ __device__ __forceinline__ void q4_prep_5in1_body(
 
         if (tid < 2) sm.s_bad[tid] = 0;
         __syncthreads();
-        if (!isfinite(raw)) atomicOr(&sm.s_bad[sub], 1);
+        if (!isfinite(raw)) sm.s_bad[sub] = 1;
         const float x_in = isfinite(raw) ? (raw * static_cast<float>(kSign1[lane])) : 0.0f;
         const float x = herd::musa_reduce::wht128_smem_inplace(sm.sv[sub], x_in, lane);
         float y = x * (kInvSqrt128 * static_cast<float>(kSign2[lane]));
-        if (!isfinite(y)) atomicOr(&sm.s_bad[sub], 1);
+        if (!isfinite(y)) sm.s_bad[sub] = 1;
         __syncthreads();
 
         uint8_t* dst_codes_base = is_v ? v_codes_base : k_codes_base;
@@ -1160,7 +1160,7 @@ __device__ __forceinline__ void q4_prep_5in1_body(
                 if (lane == 0) sm.s_bad[sub] = cur_bad;
                 __syncthreads();
                 const float y63 = (cur_bad != 0) ? 0.0f : __half2float(__ushort_as_half(hbits));
-                if (!isfinite(y63)) atomicOr(&sm.s_bad[sub], 1);
+                if (!isfinite(y63)) sm.s_bad[sub] = 1;
                 __syncthreads();
                 saw4_encode_y_256(y63, sm.s_bad[sub], dst_codes_base, dst_scales_base,
                                   /*kv_heads=*/N_KV, kvh, target_pos, sub, lane,
@@ -1554,7 +1554,7 @@ saw4_fill_hot_from_kv_musa_kernel(const float* __restrict__ k,
     __syncthreads();
     const float* src = is_v ? v : k;
     const float raw = src[(size_t(row) * size_t(kv_heads) + size_t(kvh)) * 256u + size_t(tid)];
-    if (!isfinite(raw)) atomicOr(&s_bad[sub], 1);
+    if (!isfinite(raw)) s_bad[sub] = 1;
     float x = isfinite(raw) ? (raw * static_cast<float>(kSign1[lane])) : 0.0f;
 #pragma unroll
     for (int h = 1; h <= 16; h <<= 1) {
@@ -1575,7 +1575,7 @@ saw4_fill_hot_from_kv_musa_kernel(const float* __restrict__ k,
         x = (lane & 64) ? (peer - x) : (x + peer);
     }
     const float y = x * (kInvSqrt128 * static_cast<float>(kSign2[lane]));
-    if (!isfinite(y)) atomicOr(&s_bad[sub], 1);
+    if (!isfinite(y)) s_bad[sub] = 1;
     __syncthreads();
 
     uint16_t* hot_plane = is_v ? hot_v : hot_k;

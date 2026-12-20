@@ -2185,3 +2185,22 @@ PASS1 `RC=0`（`/tmp/x44_split1priv_elf_pass1.json`），PASS2 `RC=1`（`/tmp/x4
   - **Wave X58 锁定两大架构大杠杆**：
     1. **解耦 `use_pingpong` 与 `b2_suffix_mtp_ready / use_multi_snap`**（`features/grouped-moe/src/seams.cpp:19436,19518,19852-19918`）：消除 `SUFFIX_MTP=1` 与 `wlen=3/4` 强制关闭 ping-pong 导致的 30 MiB D2D `cudaMemcpyAsync` state restore 退化（预计 `+0.9–1.0 ms/beat`, 0-ULP 零风险）；
     2. **GDN 128×128 INT8 + per-row FP16 scale 状态压缩**（`features/leapquant-v3/src/gdn_leap.hip:3159-3828`，`16640 B/head` vs raw-FP16 `32768 B/head`，状态带宽直接 `-49.2%`，0-shfl，opt-in 原型先跑 512-tok KL 门禁）。
+
+### 7.29.6 Wave X58–X61：4-SOTA MUSA 主动优化、`--layer-split 21`、Ping-Pong 解耦与零屏障 INT8 GDN 真机实测（2026-12-20）
+
+- **Wave X59 + Wave X60（4-SOTA 主动优化 + `--layer-split` 扫参，远端二进制 `124a24cea3546d95f1a19b2968ca8dba`，产物 `/tmp/x60_bench/`）**：
+  - **SAW4K4V（`features/turboquant-kv/src/saw4.hip`）**：消除全部 8 处 `s_bad` `atomicOr` 改为单向写 `= 1`；两遍 ELF 审计 **29/29 kernel `priv=0, atom=0, max smem=2284 B, vgpr 14..125`**。
+  - **BFLA（`features/turboquant-kv/src/bfla_prefill.hip`）**：`BlockRank` 与 `select_rows` 由 `double` 改为 `float` 消除 MUSA FP64 模拟；两遍 ELF 审计 **10/10 kernel `priv=0, atom=0, max smem=2072 B`**，`select_rows` VGPR 由 `115..117` 降至 **`43..45`**，SMEM 减半至 `1092/1124 B`。
+  - **HachiWare（`features/turboquant-kv/src/hachi_attention.hip`）**：补充 MUSA `__launch_bounds__`、折叠 `hachi_decode_saw_exact` 5 路 `scan` 为单循环 `#pragma unroll 1` 并消除 `words[4]`/双活 `k0/k1`；两遍 ELF 审计 **75/75 `atom=0`**，`priv!=0` 由 14 降至 6（`hc_scan_slots_mixed` `92 -> 0`、`hachi_decode_skinny` `12 -> 0`、`hachi_eb_reuse_scores` VGPR `254 -> 124`、`hachi_decode_saw_tiles<1>` `priv 40 -> 8`）。
+  - **`--layer-split` 扫参与 `DIRECT1_MAX` 证伪**（`QSA_FP16_KV=1, B2_SUFFIX_MTP=0, GDN_INT8_STATE=0, --lookup 3, w11 doc_288_a/b, 512 tok`）：
+    - `split 22`：`steady_tps=130.55`（`slot0=59.66 / slot1=75.31`, `wall=7.828s`）；
+    - **`split 21`（胜出）**：**`steady_tps=134.40`**（`slot0=61.26 / slot1=71.02`, `wall=7.604s`, `+3.85 tok/s`），`PROFILE_STAGE=3` 流水线不平衡由 `2.222 ms` 压至 **`0.793 ms`**（`GPU0=19.147 ms` vs `GPU1=18.354 ms`）；
+    - `split 20`：`steady_tps=128.80`（`slot0=61.91 / slot1=64.40`, `wall=7.935s`）；
+    - `HERD_MUSA_QSA_FP16_DIRECT1_MAX=1024` @ `split 21`：**`102.95 tok/s`（`-31.45 tok/s`，实测证伪，保持默认 `0`）**。
+- **Wave X58 + Wave X61（Ping-Pong 解耦 + 零屏障 Per-8 INT8 GDN 状态，远端二进制 `759f2d71fbc53ac0f11110c8f6f915be`，产物 `/tmp/x61_bench/`）**：
+  - **Wave X61 零屏障 Per-8 INT8 GDN（`20480 B/head`，`-37.5%` 状态带宽，`gdn_leap.hip`）**：较 X58 per-row（`10.575 ms`）提速 `-1.587 ms` 至 `GPU0=8.988 ms / GPU1=7.906 ms`，但 5 个 `INT8=true` 实例化在 `vgpr=124` 处产生 `priv=12..92 B` 溢出，仍慢于 Raw-FP16（`7.627 / 6.533 ms`），且自由生成第 4/5 token 分歧，故保持默认 `HERD_MUSA_GDN_INT8_STATE=0`。
+  - **Wave X58 Ping-Pong + multi-snap 解耦 @ `split 21`**（`GDN_INT8_STATE=0, QSA_FP16_KV=1, --draft-vocab 248320, --lookup 3, 512 tok`）：
+    - `B2_SUFFIX_MTP=1`：`steady_tps=123.40`（`slot0=56.66 / slot1=91.61`, `371 beats`）；
+    - `B2_SUFFIX_MTP=1 + B2_HYBRID_MAX_WLEN=6 + MTP_STEPS=2`：`steady_tps=129.18`（`slot0=59.14` / **`slot1=99.92 tok/s`**, `283 beats`, `wait_dr=3.225~3.448 ms/beat`）。
+- **本地回归与远端卫生**：新增/更新单测 `musa_wave_x58_pingpong_multisnap_test.py`、`musa_wave_x58_gdn_int8_state_test.py`、`musa_wave_x59_saw4_bfla_opt_test.py`、`musa_wave_x60_hachi_priv0_test.py`、`musa_wave_x61_gdn_per8_zero_barrier_test.py`、`musa_wave_x5_p1_gdn_pingpong_test.py`（53/53 PASS），`tools/verify_modules.py` 21/21 PASS，`third_party/upstream` 0 脏行；远端收尾均确认 0 残留进程、双卡显存 `[14196, 16335] MiB`、`dmesg` `WARNING` 增量 `0`、watchdog 三项为真。
+- **Wave X62 下一步实测杠杆**：验证 `HERD_MUSA_SYM_TP2=1`（Symmetric TP+EP=2 双卡 50/50 切分 + B=2 合批共享权重带宽）与 `--draft-vocab 65536/32768` 草稿头词表裁剪（压缩 `wait_dr=1.65~3.45 ms/beat`，主模型 0 KL 影响）。

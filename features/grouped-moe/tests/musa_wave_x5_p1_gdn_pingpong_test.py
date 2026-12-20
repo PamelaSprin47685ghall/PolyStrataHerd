@@ -115,6 +115,7 @@ NON_MUSA_DEFS: Dict[str, int] = {
     "__MUSACC__": 0,
     "__MUSA_ARCH__": 0,
     "__HIPCC__": 1,
+    "STRATA_USE_HIP": 0,
 }
 
 # Exact hard anchors from existing regression suites (l3b M12-M15 + m6b R2.3)
@@ -680,7 +681,11 @@ def audit_o1_config_and_handshake(gm_raw: str, lq_raw: str) -> List[Violation]:
 
             checks = [
                 ("env", bool(re.search(r"pingpong_env|musa_gdn_pingpong_enabled", expr))),
-                ("!use_multi_snap", bool(re.search(r"!\s*use_multi_snap\b", expr) or (re.search(r"!\s*b2_wlen3_ready", expr) and re.search(r"!\s*b2_suffix_mtp_ready", expr)))),
+                ("!use_multi_snap_or_wlen_guard", bool(
+                    re.search(r"!\s*use_multi_snap\b", expr)
+                    or (re.search(r"!\s*b2_wlen3_ready", expr) and re.search(r"!\s*b2_suffix_mtp_ready", expr))
+                    or (re.search(r"reconcile_pingpong_to_bank0", tbody) and re.search(r"wlen\s*<=\s*2", tbody))
+                )),
                 ("e0.rec_n_ > 0", bool(re.search(r"\be0\.rec_n_\s*>\s*0\b", expr))),
                 ("e1->rec_n_ > 0", bool(re.search(r"\be1->rec_n_\s*>\s*0\b", expr))),
                 ("Qwen4(e0)", bool(
@@ -994,7 +999,7 @@ def audit_o3_seams_tiktok_invariants(gm_raw: str) -> List[Violation]:
             ))
         if kname == "keep_gpu1":
             # Ensure `if (use_pingpong)` precedes `else if (defer_state)` so defer_state stays empty under ping-pong
-            m_pp = re.search(r"\bif\s*\(\s*use_pingpong\s*\)", kbody)
+            m_pp = re.search(r"\bif\s*\(\s*use_pingpong(?:\s*&&[^)]+)?\s*\)", kbody)
             m_df = re.search(r"\belse\s+if\s*\(\s*defer_state\s*\)", kbody)
             if not (m_pp and m_df and m_pp.start() < m_df.start()):
                 errs.append(Violation(

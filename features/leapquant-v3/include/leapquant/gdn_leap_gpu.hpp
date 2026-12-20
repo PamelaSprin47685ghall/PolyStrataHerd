@@ -361,6 +361,11 @@ void leap_gdn_upgrade_from_fp32(
 // Wave K (Black Magic 1 + Road 2A) / Wave R1-B (ROCm HIP): Native Raw-FP16 32-CTA x 512T
 // register-resident 0-LMEM GDN path (0-KL IEEE-754 binary16 state, 8192 floats = 32 KiB/head).
 constexpr std::size_t kRawFp16HeadFloats = kHeadDim * kHeadDim / 2;
+// Wave X61: 128x128 INT8 + per-8 thread-private FP16 scale layout inside the 32 KiB/head slot
+// ([0, 16384) int8_t matrix + [16384, 20480) 512x4 binary16 scales = 20480 B/head, -37.5% BW, 0-barrier).
+constexpr std::size_t kInt8RowScaleOffset = kHeadDim * kHeadDim;
+constexpr std::size_t kInt8Per8ScaleBytes = 512u * 4u * sizeof(unsigned short);
+constexpr std::size_t kRawInt8HeadBytes = kInt8RowScaleOffset + kInt8Per8ScaleBytes;
 
 void leap_gdn_raw_fp16_to_fp32(
     const float* src_fp16,
@@ -376,6 +381,20 @@ void leap_gdn_raw_fp16_prewarm_barrier(int k_heads, void* stream = nullptr);
 void leap_gdn_fp32_to_raw_fp16(
     const float* src_fp32,
     float* dst_fp16,
+    int v_heads,
+    int dim,
+    void* stream);
+
+void leap_gdn_int8_to_fp32(
+    const float* src_int8,
+    float* dst_fp32,
+    int v_heads,
+    int dim,
+    void* stream);
+
+void leap_gdn_fp32_to_int8(
+    const float* src_fp32,
+    float* dst_int8,
     int v_heads,
     int dim,
     void* stream);

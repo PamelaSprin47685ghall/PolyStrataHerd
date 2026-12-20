@@ -619,7 +619,12 @@ __global__ void hachi_eb_merge_stats(const EbStats* partials, EbStats* stats, in
 // One wave owns a middle row. Decode its key once, then accumulate
 // observations in their original order (after maximizing over GQA heads).
 template <bool Saw>
-__global__ __launch_bounds__(256, 2) void hachi_eb_scores(const float* obs_q, int obs_start,
+#if defined(__MUSA_BUILD__)
+__global__ __launch_bounds__(256, 4)
+#else
+__global__ __launch_bounds__(256, 2)
+#endif
+void hachi_eb_scores(const float* obs_q, int obs_start,
                                          const int8_t* k_codes, const uint16_t* k_scales,
                                          const EbStats* stats, float* scores,
                                          int heads, int kv_heads, int eb_head, int obs_n,
@@ -641,7 +646,11 @@ __global__ __launch_bounds__(256, 2) void hachi_eb_scores(const float* obs_q, in
         if (sink + i >= eb_causal_limit(obs_start, w, seal_end)) continue;
         const float* query = obs_q + (int64_t(w) * heads + eb_head * hpb) * kHeadDim;
         float best = 0.0f;
+#if defined(__MUSA_BUILD__)
+        #pragma unroll 1
+#else
         #pragma unroll 2
+#endif
         for (int h = 0; h < hpb; ++h) {
             float dot = 0.0f;
             #pragma unroll
@@ -662,7 +671,12 @@ __global__ __launch_bounds__(256, 2) void hachi_eb_scores(const float* obs_q, in
 
 // Read scores already evaluated by the tile walk. Each lane scores one
 // row and consumes observations and GQA maxima in the original order.
-__global__ void hachi_eb_reuse_scores(const EbStats* stats, int heads_per_kv, int obs_n,
+#if defined(__MUSA_BUILD__)
+__global__ __launch_bounds__(256, 4)
+#else
+__global__ __launch_bounds__(256, 2)
+#endif
+void hachi_eb_reuse_scores(const EbStats* stats, int heads_per_kv, int obs_n,
                                        int seal_end, EbBatch batch) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= batch.mid) return;
@@ -1322,7 +1336,7 @@ struct PackedBasisBatch {
     size_t stride;
 };
 
-__global__ void hachi_pack_basis(const float* vectors, const float* ev, const float* trace,
+__global__ __launch_bounds__(256, 2) void hachi_pack_basis(const float* vectors, const float* ev, const float* trace,
                                  int rank, int dim, int rows, PackedBasisBatch batch) {
     const size_t offset = blockIdx.z * batch.stride;
     vectors += offset; ev += offset; trace += offset;
@@ -1334,7 +1348,7 @@ __global__ void hachi_pack_basis(const float* vectors, const float* ev, const fl
     const float tr = *trace;
     const bool valid = isfinite(tr);
     if (d == 0) {
-        double kept = 0.0;
+        float kept = 0.0f;
         if (valid && !full) for (int c = 0; c < rank; ++c) {
             const float x = ev[c];
             kept += isfinite(x) ? fmaxf(x, 0.0f) : NAN;
@@ -2901,15 +2915,39 @@ __device__ __forceinline__ void hachi_decode_saw_exact(
     };
     const bool copied = exact.k && exact.v;
     const int mid_end = sink + mid_len;
-    scan(min(sink, visible), 0, copied ? exact : live, 0, false, true);
-    const int middle = max(0, min(mid_end, visible) - sink);
-    if (middle > 0) {
-        if (kh == eb_head && eb_kept > 0) scan(hc_eb_visible(eb_rows, eb_kept, visible), 0, eb, 0, true, false);
-        else if (kh != scb_head) scan(middle, sink, live, sink, false, false);
+    #pragma unroll 1
+    for (int section = 0; section < 4; ++section) {
+        int count = 0, logical_start = 0, src_start = 0;
+        bool compact = false;
+        DecodeSources src = live;
+        if (section == 0) {
+            count = min(sink, visible);
+            if (copied) src = exact;
+        } else if (section == 1) {
+            const int middle = max(0, min(mid_end, visible) - sink);
+            if (middle > 0) {
+                if (kh == eb_head && eb_kept > 0) {
+                    count = hc_eb_visible(eb_rows, eb_kept, visible);
+                    src = eb;
+                    compact = true;
+                } else if (kh != scb_head) {
+                    count = middle;
+                    logical_start = sink;
+                    src_start = sink;
+                }
+            }
+        } else if (section == 2) {
+            count = max(0, min(seal_end, visible) - mid_end);
+            logical_start = mid_end;
+            src_start = copied ? sink : mid_end;
+            if (copied) src = exact;
+        } else {
+            count = max(0, visible - seal_end);
+            logical_start = seal_end;
+            src_start = seal_end;
+        }
+        scan(count, logical_start, src, src_start, compact, section != 1);
     }
-    scan(max(0, min(seal_end, visible) - mid_end), mid_end, copied ? exact : live,
-         copied ? sink : mid_end, false, true);
-    scan(max(0, visible - seal_end), seal_end, live, seal_end, false, true);
     // Empty final spans do not execute the scan's closing barrier; all query
     // reads must retire before the overlapping reduction buffer is written.
     __syncthreads();
@@ -3280,8 +3318,10 @@ __device__ __forceinline__ void hc_decode_skinny(
             // Start both row loads before the dot chains. Short or clipped
             // spans may touch unmapped live pages, so mask before fetching.
             const bool lo_row = tid / 8 < nr, hi_row = tid / 8 + 16 < nr;
+#if !defined(__MUSA_BUILD__)
             const uint4 k0 = lo_row ? keys[0] : uint4{};
             const uint4 k1 = hi_row ? keys[16 * stride * 8] : uint4{};
+#endif
             if (lo_row) values[tid / 8][sub] = vals[0];
             if (hi_row) values[tid / 8 + 16][sub] = vals[16 * stride * 8];
             #pragma unroll
@@ -3289,12 +3329,16 @@ __device__ __forceinline__ void hc_decode_skinny(
                 const int r = tid / 8 + jrow * 16;
                 if (r >= nr) continue;
                 const size_t slot = slot0 + jrow * 16 * stride;
+#if defined(__MUSA_BUILD__)
+                const uint4 x = jrow == 0 ? keys[0] : keys[16 * stride * 8];
+#else
                 const uint4 x = jrow == 0 ? k0 : k1;
-                const uint32_t words[4]{x.x, x.y, x.z, x.w};
+#endif
                 int k[8];
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    const uint32_t word = words[j / 2] >> ((j % 2) * 16);
+                    const uint32_t w32 = (j < 2) ? x.x : (j < 4) ? x.y : (j < 6) ? x.z : x.w;
+                    const uint32_t word = w32 >> ((j % 2) * 16);
                     k[j] = int(hc_extend_saw_nibbles((word & 15u) | ((word & 240u) << 4) |
                                                    ((word & 3840u) << 8) | ((word & 61440u) << 12)));
                 }
@@ -3361,7 +3405,11 @@ __device__ __forceinline__ void hc_decode_skinny(
             __syncthreads();
             #pragma unroll
             for (int h = 0; h < 8; ++h) for (float& a : acc[h]) a *= shrink[h];
+#if defined(__MUSA_BUILD__)
+            #pragma unroll 1
+#else
             #pragma unroll 2
+#endif
             for (int r = 0; r < nr; ++r) {
                 const unsigned word = reinterpret_cast<const uint32_t*>(values[r])[tid / 4];
                 const unsigned byte = word >> (8 * (tid % 4));
@@ -3416,7 +3464,12 @@ __device__ __forceinline__ void hc_decode_skinny(
 }
 
 template <int RankK>
-__global__ __launch_bounds__(128, 6) void hachi_decode_skinny(
+#if defined(__MUSA_BUILD__)
+__global__ __launch_bounds__(128, 4)
+#else
+__global__ __launch_bounds__(128, 6)
+#endif
+void hachi_decode_skinny(
     const float* query, float* out, DecodeSources live, DecodeSources exact, DecodeSources eb,
     int64_t pos, const long long* at, int room, float scale, int sink, int mid_len,
     const int* seal_cutoff, int scb_head, int eb_head, int eb_kept, const int32_t* eb_rows,
@@ -5241,7 +5294,12 @@ __global__ __launch_bounds__(256, 6) void hc_prepare_slots(Rows plan, float scal
 // One CTA owns one causal query and either an exact or a factor stripe. The
 // whole cohort shares the grid, not the tile barriers of its longest chain.
 template<int Rank, class Rows>
-__global__ __launch_bounds__(128, 6) void hc_scan_slots_mixed(Rows plan, float scale) {
+#if defined(__MUSA_BUILD__)
+__global__ __launch_bounds__(128, 4)
+#else
+__global__ __launch_bounds__(128, 6)
+#endif
+void hc_scan_slots_mixed(Rows plan, float scale) {
     const auto& p = skinny_slot(plan, blockIdx.y);
     if (p.rank != Rank || int(blockIdx.x) >= p.exact_splits + p.compact_splits + p.factor_splits) return;
     hc_decode_skinny<Rank>(p.query, p.exact_out, p.live, p.exact, p.eb,

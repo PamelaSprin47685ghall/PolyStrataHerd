@@ -231,7 +231,7 @@ __global__ void score_means(const Prototype* means, const float* queries, float*
 }
 
 struct HeadStats { double lse; int best; };
-struct BlockRank { double max_logp, sum_p, sum_logp; };
+struct BlockRank { float max_logp, sum_p, sum_logp; };
 
 __global__ void normalize_heads(const float* scores, HeadStats* stats, int prefix) {
     __shared__ float peak[128];
@@ -320,11 +320,11 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
         for (int b = t; b < padded; b += blockDim.x) {
             order[b] = scan[b] ? -1 : b;
             if (scan[b]) continue;
-            BlockRank rank{-INFINITY, 0., 0.};
+            BlockRank rank{-INFINITY, 0.f, 0.f};
             for (int h = 0; h < heads; ++h) {
-                const double lp = double(scores[size_t(h) * prefix + b]) - stats[h].lse;
-                rank.max_logp = fmax(rank.max_logp, lp);
-                rank.sum_p += exp(lp);
+                const float lp = scores[size_t(h) * prefix + b] - static_cast<float>(stats[h].lse);
+                rank.max_logp = fmaxf(rank.max_logp, lp);
+                rank.sum_p += expf(lp);
                 rank.sum_logp += lp;
             }
             ranks[b] = rank;
@@ -345,9 +345,9 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
             for (int size = 2; size <= small; size <<= 1) {
                 for (int step = size / 2; step; step >>= 1) {
                     const int y = __shfl_xor(x, step, 32);
-                    const double a = __shfl_xor(u.max_logp, step, 32);
-                    const double b = __shfl_xor(u.sum_p, step, 32);
-                    const double c = __shfl_xor(u.sum_logp, step, 32);
+                    const float a = __shfl_xor(u.max_logp, step, 32);
+                    const float b = __shfl_xor(u.sum_p, step, 32);
+                    const float c = __shfl_xor(u.sum_logp, step, 32);
                     const bool before = x >= 0 && (y < 0 || (u.max_logp != a ? u.max_logp > a :
                         u.sum_p != b ? u.sum_p > b : u.sum_logp != c ? u.sum_logp > c : x < y));
                     const bool want_first = ((i & step) == 0) == ((i & size) == 0);
@@ -383,14 +383,14 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
             // Keep the mandatory and head-interleaved winners even when the
             // nominal plan can be tightened. Flat heads fail the peak bound
             // without sampling the candidate support.
-            constexpr double kMinMass = 0.98;
+            constexpr float kMinMass = 0.98f;
             const int tight = adaptive - (selected - remaining);
             if (tight >= 0 && tight < remaining) {
                 if (t == 0) {
                     keep = adaptive;
                     for (int h = 0; h < heads; ++h) {
-                        const double peak = double(scores[size_t(h) * prefix + stats[h].best]) - stats[h].lse;
-                        if (adaptive * exp(peak) < kMinMass) { keep = selected; break; }
+                        const float peak = scores[size_t(h) * prefix + stats[h].best] - static_cast<float>(stats[h].lse);
+                        if (adaptive * expf(peak) < kMinMass) { keep = selected; break; }
                     }
                 }
                 __syncthreads();
@@ -400,17 +400,17 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
                     __syncthreads();
                     const int lane = t & 31;
 #if defined(__MUSA_BUILD__)
-                    __shared__ double s_mass[256];
+                    __shared__ float s_mass[256];
                     __shared__ int s_bad_lane[8];
                     const int wave = t >> 5;
                     if (t < 8) s_bad_lane[t] = 0;
                     __syncthreads();
                     for (int h_base = 0; h_base < heads; h_base += 8) {
                         const int h = h_base + wave;
-                        double mass = 0.;
+                        float mass = 0.f;
                         if (h < heads) {
                             for (int b = lane; b < prefix; b += 32)
-                                if (scan[b]) mass += exp(double(scores[size_t(h) * prefix + b]) - stats[h].lse);
+                                if (scan[b]) mass += expf(scores[size_t(h) * prefix + b] - static_cast<float>(stats[h].lse));
                         }
                         s_mass[t] = mass;
                         __syncthreads();
@@ -426,9 +426,9 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
                     }
 #else
                     for (int h = t / 32; h < heads; h += 8) {
-                        double mass = 0.;
+                        float mass = 0.f;
                         for (int b = lane; b < prefix; b += 32)
-                            if (scan[b]) mass += exp(double(scores[size_t(h) * prefix + b]) - stats[h].lse);
+                            if (scan[b]) mass += expf(scores[size_t(h) * prefix + b] - static_cast<float>(stats[h].lse));
                         for (int d = 16; d; d >>= 1) mass += __shfl_xor(mass, d, 32);
                         if (!lane && mass < kMinMass) atomicOr(&bad, 1);
                     }
