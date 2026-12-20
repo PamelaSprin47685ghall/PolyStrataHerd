@@ -3762,6 +3762,42 @@ bool sym_pp_dev_embed_from_pick(int dev, const void* src_pick_likeliest, float* 
     return true;
 }
 
+__global__ void __launch_bounds__(32)
+sym_pp_graph_ts_kernel(uint64_t* ts_buf, int idx) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        ts_buf[idx] = static_cast<uint64_t>(clock64());
+    }
+}
+
+uint64_t* sym_pp_graph_ts_buf(int dev, int cap) noexcept {
+    if (dev < 0 || dev > 1 || cap <= 0) return nullptr;
+    static uint64_t* s_buf[2] = {nullptr, nullptr};
+    static int s_cap[2] = {0, 0};
+    if (s_buf[dev] && s_cap[dev] >= cap) return s_buf[dev];
+    int prev = 0;
+    (void)cudaGetDevice(&prev);
+    (void)cudaSetDevice(dev);
+    if (s_buf[dev]) { (void)cudaFree(s_buf[dev]); s_buf[dev] = nullptr; s_cap[dev] = 0; }
+    uint64_t* p = nullptr;
+    if (cudaMalloc(&p, size_t(cap) * sizeof(uint64_t)) == cudaSuccess && p) {
+        s_buf[dev] = p;
+        s_cap[dev] = cap;
+    }
+    (void)cudaSetDevice(prev);
+    return s_buf[dev];
+}
+
+void sym_pp_graph_ts_mark(uint64_t* d_buf, int idx, void* stream) noexcept {
+    if (!d_buf || idx < 0 || !stream) return;
+    sym_pp_graph_ts_kernel<<<1u, 1u, 0, static_cast<cudaStream_t>(stream)>>>(d_buf, idx);
+}
+
+bool sym_pp_graph_ts_read(uint64_t* d_buf, uint64_t* h_buf, int n, void* stream) noexcept {
+    if (!d_buf || !h_buf || n <= 0 || !stream) return false;
+    if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream)) != cudaSuccess) return false;
+    return cudaMemcpy(h_buf, d_buf, size_t(n) * sizeof(uint64_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
 } // namespace herd::grouped_moe
 
 extern "C" __attribute__((visibility("default"))) void herd_musa_sym_cleanup_all() noexcept {

@@ -2288,3 +2288,20 @@ PASS1 `RC=0`（`/tmp/x44_split1priv_elf_pass1.json`），PASS2 `RC=1`（`/tmp/x4
   - **缺钢铁人（工程未打穿）**：(1) Dense/shexp/router/output 默认 U4 降格带来的 `+1.094` mean_kl（`+0.991` dense/shexp/router/hc + `+0.103` output），可在工程上探索为敏感层/非路由权重提供 U8 IMMA 或原生 `Q6_K/Q8_0` 保真档位，在精度与吞吐间按需重平衡；(2) `QSA_5IN1` 相对 `QSA_5IN1=0` 的微小残差（`0.0801 -> 0.0736`）。
   - **物理/本质**：(1) Routed experts 由非对称 `Q4_K/IQ4_XS`（`19.45 GiB`）二次重量化到对称 Contig64 U4（`15.24 GiB`）固有的 `0.380` mean_kl 量化噪声；(2) `HERD_MUSA_MOE_256CTA_LPT=1` 在 MTT S80 128-SM 上 2-tile LPT 无增益（`-0.07 tok/s`），且非模板化多态分派会劣化默认路径寄存器/指令缓存（`-8.57 tok/s`），必须通过编译期模板 `bool LPT_2TILE = false` 物理隔离。
 - **收尾卫生**：远端 `NO_RESIDUAL_PROCS`, `vram_free_mib=[16384, 16384]`；本地 `verify_modules.py` 21/21 PASS、`third_party/upstream` 0 脏行、`NO_URL_LEAK`。
+
+### 7.29.11 Wave X69：图内 `clock64()` X 光审计、DFlash-2 考古退役与 `ROUTER_128CTA=2` 新 SOTA（2026-12-20）
+
+- **图内 `clock64()` X 光拆解（`HERD_MUSA_PROFILE_STAGE=4`，`musa_sym_pp.{hpp,hip}` + `seams.cpp`，`r=2` `split=21` `QSA_FP16_KV=1`，产物 `/tmp/x69_diag/X69_xray_p4_best.err`）**：
+  - 扣除探针排空偏差（~`29.6 µs`/probe）后，GPU0（21L，`~11.41 ms`）三巨头占 **83.8%**：**`2×GR ~3.91 ms (34.1%, 9× Roofline)`**、**`MoE ~3.05 ms (26.6%, 2.3× Roofline)`**、**`GDN ~2.64 ms (23.1%, 5× Roofline)`**；`QSA attn ~1.01 ms (8.8%)`、`rt ~0.80 ms (7.0%)`；GPU1 另有 `lm_head ~0.93 ms` 与 MTP `dr ~1.31 ms`。
+  - ELF 审计（`/tmp/x69_diag/x69_elf.json`, `x69b_elf.json`）：`imma_u8_router_shgate_128cta_r2_kernel<bf16,false>` **`22–23V, SMEM=2068 B, PRIV=0, ATOM=0`**（满 4-Cluster）。
+- **X69-B 7 臂 512-tok《西游记》B=2 实测（`/tmp/x69_diag/x69b_results.json`，全臂严格 0-ULP `PREFIX=[511, 511]`）**：
+  - `X69B_Arm0_ctrl`：`110.65 tok/s`（`wall=9.237s`, `slot0=53.82 / slot1=55.32`, `beat=12.45–12.67 ms`）；
+  - **`X69B_Arm4_rt128_preq`**（`+ HERD_MUSA_ROUTER_128CTA=2`）：**`111.51 tok/s (+0.86)`** — **新 0-ULP SOTA**（`wall=9.165s`, `slot0=54.23 / slot1=55.75`, `st0=11.64 / st1=10.85 / dr=1.31 ms`, `beat=12.39–12.55 ms`）；
+  - 3 项证伪开关已从 `imma_repack.hip` 清理：`GR_DOWN_128CTA=1`（`106.93, -3.72`）、`GR_FUSE_FINISH_0SHFL=1`（`108.79, -1.86`）、`ROUTER_128CTA=1` inline（`108.37, -2.28`）——验证 `mp_21` 128-MP **Anti-Broadcast 铁律**（省掉 2-CTA/8-CTA prequant 微核却向 128 CTA 广播 `>=16 KiB` FP32 穿 SLC 会大幅负收益）。
+- **DFlash-2 接受率考古与 6 臂消融（`/tmp/x69_diag/run_df2_arch.py`，`xiyou0`, `B=1`, 128 tok，`--draft-vocab 248320` 全词表零裁剪）**：
+  - 英文对照 `S0_b1_doc288`：`72/118 (61.0%, 64.1 tok/s)`；`xiyou0` 基线 `S1`：`20/84 (23.8%, 44.2 tok/s)`；关 FastDF2 切上游 BF16 `F1`：`14/99 (14.1%)`；无损 `G32=1` `F2`：`17/87 (19.5%)`；`STRATA_DCUT=0` `F3`：`19/76 (25.0%)`；**最纯净对照组 `F4`**（关 6 项 True-IMMA U4 降级 + `--kv fp16` + `head=raw_gguf` 417 MB + 上游 BF16 DFlash2）：**`25/102 (24.5%, 16.4 tok/s)`**；**同 `xiyou0` 原生单层 MTP `F6`**：**`36/92 (39.1%, 53.4 tok/s)`**。
+  - **「缺钢铁人」vs「物理/本质」定界**：`B=2` 跌至 `11.3%/5.1%` 含 `seams.cpp:23143-23149` 未用 `draft_probs[]` 截断导致分母膨胀（`0.32–0.34 tok/beat`），且 True-IMMA+U3 head 贡献 ~10 pp（`F1 14.1% -> F4 24.5%`）；但清零全部工程误差后天花板仍仅 `24.5%`，远输同模型原生 MTP（`39.1%`），根因系中文评书高熵零重复（`rep3=0.0%`）叠加原版英文主导 DFlash-2 权重与 `Swift-Heretic` 目标分布失配。**用户拍板：DFlash-2 正式报废，全速转冲 MTP 路线**。
+- **MTP 词表覆盖与 `wlen=3` 初探（128 tok《西游记》B=2）**：
+  - `qwen4_bilingual_32k.bin` 覆盖《西游记》输出 `86.89% / 87.48%`（vs raw prefix 32k 仅 `33.86% / 23.48%`）；`MTP_w2_bi32k` **`110.57 tok/s`**（74 accepted, `wait_dr=1328 µs`）领先 `MTP_w2_full248k` `107.97 tok/s`（75 accepted, `wait_dr=1785 µs`）`+2.60 tok/s`；
+  - `MTP_w3_ema_bi32k`（`B2_WLEN3=1, MTP_STEPS=2`）跌至 `100.13 tok/s`（仅 25/128 拍走 `wlen=3`，整拍却涨 `+2.07 ms`：`12.50 -> 14.57 ms`，含图回退/非图开销）。
+- **收尾卫生**：远端 `NO_RESIDUAL_PROCS`, `p2p_free_mib=[14196, 16335]`, `dmesg WARNING delta=0`；本地 `verify_modules.py` 21/21 PASS、`third_party/upstream` 0 脏行、`NO_URL_LEAK`。

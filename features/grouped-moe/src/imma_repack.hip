@@ -15355,6 +15355,180 @@ imma_u8_router_shgate_preq_r4_kernel(const uint4* __restrict__ w64,
     }
 }
 
+// Wave X69-B: 128-CTA Router+ShGate for rows==2 (2 experts/CTA, 100% of 128 MPs, <=2048 B SMEM, 0-shfl, 0-ULP).
+// INLINE_QUANT=true: 1-launch inline quant (eliminates 2-CTA quant_compact_u8 micro-launch).
+// INLINE_QUANT=false: 2-launch prequant (4x less SLC broadcast traffic, tests Anti-Broadcast Law).
+template <bool SHGATE_BF16, bool INLINE_QUANT>
+__global__ void __launch_bounds__(256, 4)
+imma_u8_router_shgate_128cta_r2_kernel(const uint4* __restrict__ w64,
+                                       const float* __restrict__ w_scales,
+                                       const uint32_t* __restrict__ w_sums,
+                                       const void* __restrict__ w_shgate,
+                                       const float* __restrict__ xn_f32,
+                                       uint32_t* __restrict__ x_u32,
+                                       float* __restrict__ x_scales,
+                                       uint32_t* __restrict__ x_sums,
+                                       float* __restrict__ rl_out,
+                                       float* __restrict__ sg_out,
+                                       float router_scale, int n_expert, int rows) {
+    const int blk = int(blockIdx.x); // 0..127 (2 experts per CTA)
+    const int tid = int(threadIdx.x);
+    const int lane8 = tid & 7;       // 2 experts x 4 k4
+    const int k32 = tid >> 3;        // 0..31 (32 x 64B = 2048B)
+    const int k4 = tid & 3;
+
+    __shared__ union {
+        struct { float s256[256]; float sw8[8]; } sg;
+        struct { uint32_t s256[256]; uint32_t sw8[8]; } su;
+        uint32_t sx[512];
+    } sm;
+    static_assert(sizeof(sm) <= 2048, "router_128cta_r2 SMEM must stay <= 2048 B");
+
+    // Phase 0: Prefetch single uint4 router weight tile per thread (100% of 2048 K covered in 1 load!).
+    const int b64 = blk >> 5;
+    const int sub16 = (blk >> 3) & 3;
+    const int sub2 = blk & 7;
+    const uint4 wv = w64[((size_t(b64) * 32u * 4u + size_t(sub16)) * 64u
+                        + size_t(sub2) * 8u + size_t(lane8)) + size_t(k32) * 256u];
+
+    // Distributed sh_gate on blk < rows (0-shfl, exact fast_rN tree).
+    if (blk < rows) {
+        const float4* x4 = reinterpret_cast<const float4*>(xn_f32 + size_t(blk) * 2048u);
+        float acc = 0.0f;
+        if constexpr (SHGATE_BF16) {
+            const uint4 p = reinterpret_cast<const uint4*>(w_shgate)[tid];
+            const float4 xa = x4[tid * 2];
+            const float4 xb = x4[tid * 2 + 1];
+            acc = fmaf(__uint_as_float((p.x & 0xffffu) << 16), xa.x, 0.0f);
+            acc = fmaf(__uint_as_float(p.x & 0xffff0000u),     xa.y, acc);
+            acc = fmaf(__uint_as_float((p.y & 0xffffu) << 16), xa.z, acc);
+            acc = fmaf(__uint_as_float(p.y & 0xffff0000u),     xa.w, acc);
+            acc = fmaf(__uint_as_float((p.z & 0xffffu) << 16), xb.x, acc);
+            acc = fmaf(__uint_as_float(p.z & 0xffff0000u),     xb.y, acc);
+            acc = fmaf(__uint_as_float((p.w & 0xffffu) << 16), xb.z, acc);
+            acc = fmaf(__uint_as_float(p.w & 0xffff0000u),     xb.w, acc);
+        } else {
+            const float4* w4 = reinterpret_cast<const float4*>(w_shgate);
+            const float4 wa = w4[tid], wb = w4[256 + tid];
+            const float4 xa = x4[tid], xb = x4[256 + tid];
+            acc = fmaf(wa.x, xa.x, 0.0f);
+            acc = fmaf(wa.y, xa.y, acc); acc = fmaf(wa.z, xa.z, acc); acc = fmaf(wa.w, xa.w, acc);
+            acc = fmaf(wb.x, xb.x, acc); acc = fmaf(wb.y, xb.y, acc); acc = fmaf(wb.z, xb.z, acc);
+            acc = fmaf(wb.w, xb.w, acc);
+        }
+        const float tot = imma_block_sum_f_256_smem(acc, sm.sg.s256, sm.sg.sw8);
+        if (tid == 0) sg_out[blk] = tot;
+    }
+    __syncthreads();
+
+    uint32_t u0_lo = 0x80808080u, u0_hi = 0x80808080u;
+    uint32_t u1_lo = 0x80808080u, u1_hi = 0x80808080u;
+    float xsc0 = 0.0f, xsc1 = 0.0f;
+    uint32_t xsu0 = 0u, xsu1 = 0u;
+
+    if constexpr (INLINE_QUANT) {
+        auto quant_row = [&](int r, uint32_t& u_lo, uint32_t& u_hi, float& xsc_o, uint32_t& xsu_o) {
+            const float4* x4 = reinterpret_cast<const float4*>(xn_f32 + size_t(r) * 2048u);
+            const float4 f0 = x4[tid];
+            const float4 f1 = x4[256 + tid];
+            float am = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
+            am = fmaxf(am, fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+            const float amax = imma_block_max_256_smem(am, sm.sg.s256, sm.sg.sw8);
+            __syncthreads();
+            xsc_o = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+            const float qinv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            uint32_t lsum = 0u;
+            if (amax > 0.0f) {
+                u_lo = pack4_u8_from_f4(f0, qinv, lsum);
+                u_hi = pack4_u8_from_f4(f1, qinv, lsum);
+            } else {
+                u_lo = 0x80808080u;
+                u_hi = 0x80808080u;
+                lsum = 8u * 128u;
+            }
+            xsu_o = imma_block_sum_u_256_smem(lsum, sm.su.s256, sm.su.sw8);
+            __syncthreads();
+            if (blk == 0 && x_u32) {
+                x_u32[size_t(r) * 512u + size_t(tid)] = u_lo;
+                x_u32[size_t(r) * 512u + 256u + size_t(tid)] = u_hi;
+                if (tid == 0) {
+                    x_scales[r] = xsc_o;
+                    x_sums[r] = xsu_o;
+                }
+            }
+        };
+        quant_row(0, u0_lo, u0_hi, xsc0, xsu0);
+        if (1 < rows) quant_row(1, u1_lo, u1_hi, xsc1, xsu1);
+    } else {
+        u0_lo = x_u32[tid];
+        u0_hi = x_u32[256 + tid];
+        xsc0 = x_scales[0];
+        xsu0 = x_sums[0];
+        if (1 < rows) {
+            u1_lo = x_u32[512 + tid];
+            u1_hi = x_u32[768 + tid];
+            xsc1 = x_scales[1];
+            xsu1 = x_sums[1];
+        }
+    }
+
+    unsigned int acc0 = 0u, acc1 = 0u;
+    // Pass 0: K-bytes [0..1023] (k32 < 16)
+    sm.sx[tid] = u0_lo;
+    sm.sx[256 + tid] = u1_lo;
+    __syncthreads();
+    if (k32 < 16) {
+        const uint32_t* xp0 = sm.sx + k32 * 16 + k4;
+        acc0 = __dp4a(wv.x, xp0[0],   acc0); acc0 = __dp4a(wv.y, xp0[4],   acc0);
+        acc0 = __dp4a(wv.z, xp0[8],   acc0); acc0 = __dp4a(wv.w, xp0[12],  acc0);
+        acc1 = __dp4a(wv.x, xp0[256], acc1); acc1 = __dp4a(wv.y, xp0[260], acc1);
+        acc1 = __dp4a(wv.z, xp0[264], acc1); acc1 = __dp4a(wv.w, xp0[268], acc1);
+    }
+    __syncthreads();
+
+    // Pass 1: K-bytes [1024..2047] (k32 >= 16)
+    sm.sx[tid] = u0_hi;
+    sm.sx[256 + tid] = u1_hi;
+    __syncthreads();
+    if (k32 >= 16) {
+        const uint32_t* xp0 = sm.sx + (k32 - 16) * 16 + k4;
+        acc0 = __dp4a(wv.x, xp0[0],   acc0); acc0 = __dp4a(wv.y, xp0[4],   acc0);
+        acc0 = __dp4a(wv.z, xp0[8],   acc0); acc0 = __dp4a(wv.w, xp0[12],  acc0);
+        acc1 = __dp4a(wv.x, xp0[256], acc1); acc1 = __dp4a(wv.y, xp0[260], acc1);
+        acc1 = __dp4a(wv.z, xp0[264], acc1); acc1 = __dp4a(wv.w, xp0[268], acc1);
+    }
+    __syncthreads();
+
+    // Phase 3: 0-shfl SMEM reduction (128 threads/expert x 2 experts x 2 rows).
+    const int e_local = lane8 >> 2;     // 0 or 1
+    const int e_slot = k32 * 4 + k4;    // 0..127
+    sm.sx[e_local * 128 + e_slot] = acc0;
+    sm.sx[256 + e_local * 128 + e_slot] = acc1;
+    __syncthreads();
+    if (tid < 64) {
+        const int base = tid * 4;
+        sm.sx[base] = (sm.sx[base] + sm.sx[base + 1]) + (sm.sx[base + 2] + sm.sx[base + 3]);
+        sm.sx[256 + base] = (sm.sx[256 + base] + sm.sx[256 + base + 1]) + (sm.sx[256 + base + 2] + sm.sx[256 + base + 3]);
+    }
+    __syncthreads();
+    if (tid < 2) {
+        const int mr = blk * 2 + tid;
+        if (mr < n_expert) {
+            const float ws = w_scales[mr] * router_scale;
+            const uint32_t wsu = w_sums[mr];
+            uint32_t d0 = 0u, d1 = 0u;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                d0 += sm.sx[tid * 128 + i * 4];
+                d1 += sm.sx[256 + tid * 128 + i * 4];
+            }
+            rl_out[mr] = float(static_cast<int32_t>(d0 - ((wsu + xsu0) << 7) + 2048u * 16384u)) * (ws * xsc0);
+            if (1 < rows) {
+                rl_out[size_t(n_expert) + size_t(mr)] = float(static_cast<int32_t>(d1 - ((wsu + xsu1) << 7) + 2048u * 16384u)) * (ws * xsc1);
+            }
+        }
+    }
+}
 
 #if defined(__HIP_DEVICE_COMPILE__)
 // Bit-exact IEEE-754 sortable u32 helpers matching grouped.hip::musa_route_top8_kernel (canonicalizes -0.0f -> +0.0f).
@@ -17026,6 +17200,36 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
                         w64, w_scales, w_sums, w_shgate, xn, xu, xsc, xsu, rl_out, sg_out,
                         router_scale, w_router.n_out);
                 }
+#if defined(__MUSA_BUILD__)
+            } else if (rows == 2 && w_router.n_out == 256 && []() noexcept -> int {
+                static const int m = []() noexcept -> int {
+                    const char* v = std::getenv("HERD_MUSA_ROUTER_128CTA");
+                    if (!v || !v[0] || (v[0] == '0' && v[1] == '\0')) return 0;
+                    if (v[0] == '2' && v[1] == '\0') return 2;
+                    std::fprintf(stderr, "FATAL: invalid HERD_MUSA_ROUTER_128CTA='%s' (expected '0' or '2')\n", v);
+                    std::abort();
+                }();
+                return m;
+            }() > 0) {
+                ImmaCompactX qcx{};
+                if (!imma_quant_compact_u8(xn, nullptr, 2048, rows, x_scratch, x_scratch_bytes, stream, &qcx))
+                    return false;
+                if (shgate_bf16) {
+                    imma_u8_router_shgate_128cta_r2_kernel<true, false><<<128u, 256, 0, s>>>(
+                        w64, w_scales, w_sums, w_shgate, xn,
+                        const_cast<uint32_t*>(qcx.x_u32), const_cast<float*>(qcx.x_scales),
+                        const_cast<uint32_t*>(qcx.x_sums),
+                        rl_out, sg_out, router_scale, w_router.n_out, rows);
+                } else {
+                    imma_u8_router_shgate_128cta_r2_kernel<false, false><<<128u, 256, 0, s>>>(
+                        w64, w_scales, w_sums, w_shgate, xn,
+                        const_cast<uint32_t*>(qcx.x_u32), const_cast<float*>(qcx.x_scales),
+                        const_cast<uint32_t*>(qcx.x_sums),
+                        rl_out, sg_out, router_scale, w_router.n_out, rows);
+                }
+                if (out_cx) *out_cx = qcx;
+                return true;
+#endif
 #if defined(__MUSA_BUILD__)
             } else if ((rows >= 3 || (rows == 2 && musa_router_r2_preq_enabled())) && musa_router_preq_4c_enabled()) {
                 ImmaCompactX qcx{};

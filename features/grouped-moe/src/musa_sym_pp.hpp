@@ -235,6 +235,11 @@ bool musa_sym_pp_bgen_step(strata::poly::Engine& e, void* session,
                            const void* slots_vec, int slot_count,
                            bool (*is_eos_fn)(const void*, int32_t)) noexcept;
 
+// Wave X69: In-Graph 1-thread clock64() timestamp probe (HERD_MUSA_PROFILE_STAGE=4, default OFF).
+uint64_t* sym_pp_graph_ts_buf(int dev, int cap) noexcept;
+void sym_pp_graph_ts_mark(uint64_t* d_buf, int idx, void* stream) noexcept;
+bool sym_pp_graph_ts_read(uint64_t* d_buf, uint64_t* h_buf, int n, void* stream) noexcept;
+
 #else
 
 inline bool sym_pp_enabled_by_env() noexcept { return false; }
@@ -284,6 +289,9 @@ inline bool sym_pp_broadcast_hc_rows(const float*, float*, int, int, int, void*)
 inline bool sym_pp_dev_embed_ensure(int, const void*, uint32_t, size_t, int, int) noexcept { return false; }
 inline bool sym_pp_dev_embed_from_pick(int, const void*, float*, long long*, int, void*) noexcept { return false; }
 inline void sym_pp_dev_embed_cleanup() noexcept {}
+inline uint64_t* sym_pp_graph_ts_buf(int, int) noexcept { return nullptr; }
+inline void sym_pp_graph_ts_mark(uint64_t*, int, void*) noexcept {}
+inline bool sym_pp_graph_ts_read(uint64_t*, uint64_t*, int, void*) noexcept { return false; }
 
 #endif
 

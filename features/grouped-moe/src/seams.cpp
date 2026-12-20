@@ -5155,6 +5155,15 @@ bool q4_gr_try_seg_fused(Qwen4* e, const Qwen4::GrWeights& w, float* r_io,
     // Wave H1b/c/d/J3 + Wave X8-C + Wave X10-A + Wave X19-B + Wave X22-C: Full-fused GR for rows in 1..16
     // (1..8 single pass; 9..16 single-launch 2-half fast path by default, with 2-chunk 8+(n-8) fallback).
     if (ds && n >= 1 && n <= 16 && e->n_embd_ == 2048 && e->hc_ == 4) {
+        static const bool p4_meta = []() { const char* v = std::getenv("HERD_MUSA_PROFILE_STAGE"); return v && v[0] == '4' && v[1] == '\0'; }();
+        if (p4_meta) {
+            static std::atomic<int> gr_meta_once{0};
+            if (gr_meta_once.fetch_add(1, std::memory_order_relaxed) == 0) {
+                std::fprintf(stderr, "[herd-gr-meta] path=u8_fused hc_lr=%d wd(%d->%d pad=%d u4=%d) wu(%d->%d u4=%d) n=%d fused_inj=%d write_prev=%d fuse_comb=%d\n",
+                             e->hc_lr_, wd.n_in, wd.n_out, wd.n_out_padded, int(wd.is_u4),
+                             wu.n_in, wu.n_out, int(wu.is_u4), n, int(fused_inj), int(write_prev), int(fuse_pending_combine));
+            }
+        }
         const int n_embd = e->n_embd_;
         const int hc = e->hc_;
         const int hc_lr = e->hc_lr_;
@@ -10345,7 +10354,87 @@ bool sym_pp_window_stage0(Engine* e0, const int32_t* tokens, int t, float* host_
                      t, e0->lo_, e0->hi_, t_all, t_gdn, t_qsa, t_moe, t_tail, t_hc_gr, t_qkv_proj, t_conv, t_gdn_state, t_wo);
         for (int k = 0; k < 6; ++k) cudaEventDestroy(ev[k]);
     } else
-    sym_pp_exec_graph(e0, wkey, whole_ok, [&] {
+    if (const bool graph_ct0 = [] { const char* v = std::getenv("HERD_MUSA_PROFILE_STAGE"); return v && v[0] == '4'; }(); graph_ct0 && t == 2) {
+        static std::atomic<int> ct0_calls{0};
+        const int call_n = ct0_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        uint64_t* ts_buf = gm::sym_pp_graph_ts_buf(0, 128);
+        const bool do_dump = (call_n == 12 && ts_buf != nullptr);
+        cudaEvent_t ev_s = nullptr, ev_e = nullptr;
+        if (do_dump) { cudaEventCreate(&ev_s); cudaEventCreate(&ev_e); cudaEventRecord(ev_s, st0); }
+        sym_pp_exec_graph(e0, wkey, whole_ok, [&] {
+            struct WholeRecGuard { bool& on; bool prev; ~WholeRecGuard() { on = prev; } } wrg{e0->whole_rec_, e0->whole_rec_};
+            DeferMoeCombineGuard dmcg{};
+            auto* q4_0 = dynamic_cast<Qwen4*>(e0);
+            e0->whole_rec_ = true;
+            e0->moe_left_ = false;
+            e0->moe_left_scale_ = nullptr;
+            for (int k = 0; k <= 10; ++k) gm::sym_pp_graph_ts_mark(ts_buf, k, st0);
+            int ti = 11;
+            for (int il = e0->lo_; il < e0->hi_; il = e0->next_layer(il)) {
+                Layer& L = e0->layers_[size_t(il)];
+                const bool probe_gdn = (il >= 4 && il <= 6 && q4_0 && il < int(q4_0->blocks_.size()) && q4_0->blocks_[size_t(il)].gdn && !q4_0->blocks_[size_t(il)].has_ple && !q4_0->rows_of_);
+                const bool probe_qsa = (il == 7 && q4_0 && il < int(q4_0->blocks_.size()) && !q4_0->blocks_[size_t(il)].gdn && !q4_0->blocks_[size_t(il)].has_ple && !q4_0->rows_of_);
+                if (probe_gdn || probe_qsa) {
+                    auto& B = q4_0->blocks_[size_t(il)];
+                    if (il == q4_0->lo_) q4_0->gr_deferred_write_ = false;
+                    const bool deferred = q4_0->gr_deferred_write_;
+                    q4_0->gr_deferred_write_ = false;
+                    gm::sym_pp_graph_ts_mark(ts_buf, ti++, st0);
+                    if (deferred) q4_0->gr_read_after_write(B.hc_attn, q4_0->r_, q4_0->fo_, q4_0->gr_inj_ffn_, q4_0->xn_, q4_0->xq_, q4_0->gr_inj_attn_, t);
+                    else q4_0->gr_read(B.hc_attn, q4_0->r_, q4_0->xn_, q4_0->xq_, q4_0->gr_inj_attn_, t);
+                    gm::sym_pp_graph_ts_mark(ts_buf, ti++, st0);
+                    if (B.gdn) q4_0->gdn(B, t);
+                    else q4_0->attn(B, il, q4_0->pos_, t);
+                    gm::sym_pp_graph_ts_mark(ts_buf, ti++, st0);
+                    q4_0->gr_read_after_write(B.hc_ffn, q4_0->r_, q4_0->ao_, q4_0->gr_inj_attn_, q4_0->xn_, q4_0->xq_, q4_0->gr_inj_ffn_, t);
+                    gm::sym_pp_graph_ts_mark(ts_buf, ti++, st0);
+                    if (!q4_0->batched(L, t)) q4_0->moe_router(L, t);
+                    gm::sym_pp_graph_ts_mark(ts_buf, ti++, st0);
+                } else {
+                    e0->layer_head(L, il, t);
+                }
+                herd_layer_dump_rows(e0, il, "ffn_in", e0->xn_, e0->n_embd_, nullptr, e0->pos_, t);
+                if (!L.moe) continue;
+                const int nxt = e0->next_layer(il);
+                const bool is_g0_tap = g0_has_df2_tap && musa_df2_g0_is_tap_layer(e0, il);
+                const bool allow_defer =
+                    (q4_0 != nullptr && nxt < e0->hi_ && nxt < int(q4_0->blocks_.size()) &&
+                     !q4_0->blocks_[size_t(nxt)].has_ple && !q4_0->df2_ && !is_g0_tap && !q4_0->opt_.dump);
+                sym_pp_window_moe_layer(e0, L, il, t, allow_defer);
+                if (probe_gdn || probe_qsa) gm::sym_pp_graph_ts_mark(ts_buf, ti++, st0);
+            }
+            flush_pending_moe_combine();
+            gm::sym_pp_graph_ts_mark(ts_buf, ti++, st0);
+        });
+        if (do_dump) {
+            cudaEventRecord(ev_e, st0);
+            uint64_t h[128] = {};
+            if (gm::sym_pp_graph_ts_read(ts_buf, h, 40, st0)) {
+                float total_ms = 0.0f;
+                cudaEventElapsedTime(&total_ms, ev_s, ev_e);
+                const int end_idx = 11 + 4 * 6;
+                const double tot_ticks = double(h[end_idx] - h[0]);
+                const double us_per_tick = (tot_ticks > 0.0) ? (double(total_ms) * 1000.0 / tot_ticks) : 0.0;
+                const double empty_us = double(h[10] - h[0]) * us_per_tick / 10.0;
+                auto seg = [&](int a, int b) { double d = double(h[b] - h[a]) * us_per_tick - empty_us; return d > 0.0 ? d : 0.0; };
+                double s_gr0 = 0, s_gdn = 0, s_gr1 = 0, s_rt = 0, s_moe_g = 0;
+                for (int g = 0; g < 3; ++g) {
+                    int o = 11 + g * 6;
+                    s_gr0 += seg(o, o + 1); s_gdn += seg(o + 1, o + 2); s_gr1 += seg(o + 2, o + 3);
+                    s_rt += seg(o + 3, o + 4); s_moe_g += seg(o + 4, o + 5);
+                }
+                int oq = 11 + 18;
+                double q_gr0 = seg(oq, oq + 1), q_attn = seg(oq + 1, oq + 2), q_gr1 = seg(oq + 2, oq + 3),
+                       q_rt = seg(oq + 3, oq + 4), q_moe = seg(oq + 4, oq + 5);
+                std::fprintf(stderr,
+                    "[herd-graph-ct] dev=0 total_ms=%.3f empty_node_us=%.2f per_gdn_us(gr0=%.1f gdn=%.1f gr1=%.1f rt=%.1f moe=%.1f sum=%.1f) per_qsa_us(gr0=%.1f attn=%.1f gr1=%.1f rt=%.1f moe=%.1f sum=%.1f)\n",
+                    total_ms, empty_us, s_gr0/3.0, s_gdn/3.0, s_gr1/3.0, s_rt/3.0, s_moe_g/3.0,
+                    (s_gr0+s_gdn+s_gr1+s_rt+s_moe_g)/3.0,
+                    q_gr0, q_attn, q_gr1, q_rt, q_moe, q_gr0+q_attn+q_gr1+q_rt+q_moe);
+            }
+            cudaEventDestroy(ev_s); cudaEventDestroy(ev_e);
+        }
+    } else sym_pp_exec_graph(e0, wkey, whole_ok, [&] {
         struct WholeRecGuard {
             bool& on;
             bool prev;
@@ -10626,7 +10715,92 @@ bool sym_pp_window_stage1(Engine* e1, const int32_t* tokens, int t, bool picks,
                      t, e1->lo_, e1->hi_, t_all, t_gdn, t_qsa, t_moe, t_tail, t_lmhead, t_hc_gr, t_qkv_proj, t_conv, t_gdn_state, t_wo);
         for (int k = 0; k < 7; ++k) cudaEventDestroy(ev[k]);
     } else
-    sym_pp_exec_graph(e1, wkey, whole_ok, [&] {
+    if (const bool graph_ct1 = [] { const char* v = std::getenv("HERD_MUSA_PROFILE_STAGE"); return v && v[0] == '4'; }(); graph_ct1 && t == 2) {
+        static std::atomic<int> ct1_calls{0};
+        const int call_n = ct1_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        uint64_t* ts_buf = gm::sym_pp_graph_ts_buf(1, 128);
+        const bool do_dump = (call_n == 12 && ts_buf != nullptr);
+        cudaEvent_t ev_s = nullptr, ev_e = nullptr;
+        if (do_dump) { cudaEventCreate(&ev_s); cudaEventCreate(&ev_e); cudaEventRecord(ev_s, st1); }
+        sym_pp_exec_graph(e1, wkey, whole_ok, [&] {
+            struct WholeRecGuard { bool& on; bool prev; ~WholeRecGuard() { on = prev; } } wrg{e1->whole_rec_, e1->whole_rec_};
+            DeferMoeCombineGuard dmcg{};
+            auto* q4_1 = dynamic_cast<Qwen4*>(e1);
+            e1->whole_rec_ = true;
+            e1->moe_left_ = false;
+            e1->moe_left_scale_ = nullptr;
+            for (int k = 0; k <= 10; ++k) gm::sym_pp_graph_ts_mark(ts_buf, k, st1);
+            int ti = 11;
+            for (int il = e1->lo_; il < e1->hi_; il = e1->next_layer(il)) {
+                Layer& L = e1->layers_[size_t(il)];
+                const bool probe_gdn = (il >= 24 && il <= 26 && q4_1 && il < int(q4_1->blocks_.size()) && q4_1->blocks_[size_t(il)].gdn && !q4_1->blocks_[size_t(il)].has_ple && !q4_1->rows_of_);
+                const bool probe_qsa = (il == 27 && q4_1 && il < int(q4_1->blocks_.size()) && !q4_1->blocks_[size_t(il)].gdn && !q4_1->blocks_[size_t(il)].has_ple && !q4_1->rows_of_);
+                if (probe_gdn || probe_qsa) {
+                    auto& B = q4_1->blocks_[size_t(il)];
+                    if (il == q4_1->lo_) q4_1->gr_deferred_write_ = false;
+                    const bool deferred = q4_1->gr_deferred_write_;
+                    q4_1->gr_deferred_write_ = false;
+                    gm::sym_pp_graph_ts_mark(ts_buf, ti++, st1);
+                    if (deferred) q4_1->gr_read_after_write(B.hc_attn, q4_1->r_, q4_1->fo_, q4_1->gr_inj_ffn_, q4_1->xn_, q4_1->xq_, q4_1->gr_inj_attn_, t);
+                    else q4_1->gr_read(B.hc_attn, q4_1->r_, q4_1->xn_, q4_1->xq_, q4_1->gr_inj_attn_, t);
+                    gm::sym_pp_graph_ts_mark(ts_buf, ti++, st1);
+                    if (B.gdn) q4_1->gdn(B, t);
+                    else q4_1->attn(B, il, q4_1->pos_, t);
+                    gm::sym_pp_graph_ts_mark(ts_buf, ti++, st1);
+                    q4_1->gr_read_after_write(B.hc_ffn, q4_1->r_, q4_1->ao_, q4_1->gr_inj_attn_, q4_1->xn_, q4_1->xq_, q4_1->gr_inj_ffn_, t);
+                    gm::sym_pp_graph_ts_mark(ts_buf, ti++, st1);
+                    if (!q4_1->batched(L, t)) q4_1->moe_router(L, t);
+                    gm::sym_pp_graph_ts_mark(ts_buf, ti++, st1);
+                } else {
+                    e1->layer_head(L, il, t);
+                }
+                herd_layer_dump_rows(e1, il, "ffn_in", e1->xn_, e1->n_embd_, nullptr, e1->pos_, t);
+                if (!L.moe) continue;
+                const int nxt = e1->next_layer(il);
+                const bool is_df2_tap = (q4_1 != nullptr && q4_1->df2_ != nullptr && il < int(q4_1->df2_tap_slot_.size()) && q4_1->df2_tap_slot_[size_t(il)] >= 0);
+                const bool allow_defer = (q4_1 != nullptr && !is_df2_tap && !q4_1->opt_.dump && (nxt < e1->hi_ ? (nxt < int(q4_1->blocks_.size()) && !q4_1->blocks_[size_t(nxt)].has_ple) : true));
+                sym_pp_window_moe_layer(e1, L, il, t, allow_defer);
+                if (probe_gdn || probe_qsa) gm::sym_pp_graph_ts_mark(ts_buf, ti++, st1);
+            }
+            gm::sym_pp_graph_ts_mark(ts_buf, ti++, st1);
+            e1->output_rows(0, t, e1->xn_);
+            flush_pending_moe_combine();
+            if (e1->draft_ && e1->draft_h_from_residual() && e1->hn_) {
+                const size_t dh = size_t(e1->draft_h_floats());
+                (void)cudaMemcpyAsync(e1->hn_ + dh, e1->r_, size_t(t) * dh * sizeof(float), cudaMemcpyDeviceToDevice, st1);
+            }
+            sym_pp_gpu1_tail_logits(e1, t, picks, /*eval_logits_dst=*/false, st1, out_row_off, split_lmhead, nullptr, e1->pos_, nullptr);
+            gm::sym_pp_graph_ts_mark(ts_buf, ti++, st1);
+        });
+        if (do_dump) {
+            cudaEventRecord(ev_e, st1);
+            uint64_t h[128] = {};
+            if (gm::sym_pp_graph_ts_read(ts_buf, h, 42, st1)) {
+                float total_ms = 0.0f;
+                cudaEventElapsedTime(&total_ms, ev_s, ev_e);
+                const int end_idx = 11 + 4 * 6 + 1;
+                const double tot_ticks = double(h[end_idx] - h[0]);
+                const double us_per_tick = (tot_ticks > 0.0) ? (double(total_ms) * 1000.0 / tot_ticks) : 0.0;
+                const double empty_us = double(h[10] - h[0]) * us_per_tick / 10.0;
+                auto seg = [&](int a, int b) { double d = double(h[b] - h[a]) * us_per_tick - empty_us; return d > 0.0 ? d : 0.0; };
+                double s_gr0 = 0, s_gdn = 0, s_gr1 = 0, s_rt = 0, s_moe_g = 0;
+                for (int g = 0; g < 3; ++g) {
+                    int o = 11 + g * 6;
+                    s_gr0 += seg(o, o + 1); s_gdn += seg(o + 1, o + 2); s_gr1 += seg(o + 2, o + 3);
+                    s_rt += seg(o + 3, o + 4); s_moe_g += seg(o + 4, o + 5);
+                }
+                int oq = 11 + 18;
+                double q_gr0 = seg(oq, oq + 1), q_attn = seg(oq + 1, oq + 2), q_gr1 = seg(oq + 2, oq + 3),
+                       q_rt = seg(oq + 3, oq + 4), q_moe = seg(oq + 4, oq + 5), lmh = seg(oq + 6, oq + 7);
+                std::fprintf(stderr,
+                    "[herd-graph-ct] dev=1 total_ms=%.3f empty_node_us=%.2f per_gdn_us(gr0=%.1f gdn=%.1f gr1=%.1f rt=%.1f moe=%.1f sum=%.1f) per_qsa_us(gr0=%.1f attn=%.1f gr1=%.1f rt=%.1f moe=%.1f sum=%.1f) lmhead_us=%.1f\n",
+                    total_ms, empty_us, s_gr0/3.0, s_gdn/3.0, s_gr1/3.0, s_rt/3.0, s_moe_g/3.0,
+                    (s_gr0+s_gdn+s_gr1+s_rt+s_moe_g)/3.0,
+                    q_gr0, q_attn, q_gr1, q_rt, q_moe, q_gr0+q_attn+q_gr1+q_rt+q_moe, lmh);
+            }
+            cudaEventDestroy(ev_s); cudaEventDestroy(ev_e);
+        }
+    } else sym_pp_exec_graph(e1, wkey, whole_ok, [&] {
         struct WholeRecGuard {
             bool& on;
             bool prev;
