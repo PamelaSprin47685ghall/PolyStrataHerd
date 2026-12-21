@@ -6,6 +6,7 @@
 
 - `0001-amdgpu-gmc10-navi21-x99-highbar-dma-limit.patch`（86 行，仅修改 `drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c`）
 - **基线说明（重要）**：`.71` 的 `/usr/src/` 与 `/var/cache/apt/archives/` 中未保留 pristine `linux-source-7.0.14` 源码压缩包，因此本 patch 是从 `.71` 上的 `gmc_v10_0.c.r28b-orig`（`sha256: 2933d2c4...`，`Sep 14 07:25`）到 `gmc_v10_0.c.r28b5-save`（`sha256: 42f052ae...`，`Nov 8 20:03`）的 **Stage-2** 精确字节 diff。
+- **唯一阻塞项（clean → b6 单文件合并补丁）**：当前归档仅为 Stage-1 → Stage-2 diff；`.71` `/usr/src/linux-source-7.0.0/Makefile` 为 `7.0.14`，`.50` 仅含 `linux-headers-7.0.0-44/48`，`apt-cache policy linux-source` 仅提供 `7.0.0-44.44` / `7.0.0-48.48`。要产出相对 pristine `linux-source-7.0.14` 的单文件合并 patch（Stage-1 + Stage-2）并做 `patch --dry-run` 校验，需先提供一份 pristine `7.0.14` 的 `gmc_v10_0.c`。
 - **Stage-1（已存在于 `gmc_v10_0.c.r28b-orig` 第 851–861 行）**：将 `dma_set_mask_and_coherent` 抬高到 48-bit（用于映射 `> 2^44` 的高物理 BAR），同时把 `adev->dev->bus_dma_limit` 钳制在 44-bit，并调用 `drm_need_swiotlb(44)`。
   - 若未来基于 clean 上游 Linux 7.0.x / 7.0.14 重新构建，请先在 `gmc_v10_0_sw_init()` 中按 Stage-1 调整（或直接将对应 DMA mask 块替换为 Stage-2 逻辑），再合入本补丁。
 - **Stage-2（本 patch 归档）**：
