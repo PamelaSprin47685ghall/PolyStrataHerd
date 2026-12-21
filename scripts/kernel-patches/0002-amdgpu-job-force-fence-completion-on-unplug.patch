@@ -1,0 +1,10 @@
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c
+@@ -99,6 +99,7 @@
+ 		dev_info(adev->dev, "%s - device unplugged skipping recovery on scheduler:%s",
+ 			 __func__, s_job->sched->name);
+ 
++		amdgpu_fence_driver_force_completion(ring);
+ 		/* Effectively the job is aborted as the device is gone */
+ 		return DRM_GPU_SCHED_STAT_ENODEV;
+ 	}

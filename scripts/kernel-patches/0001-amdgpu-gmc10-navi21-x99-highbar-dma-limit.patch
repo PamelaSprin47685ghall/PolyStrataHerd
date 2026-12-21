@@ -55,12 +55,11 @@
  
  	adev->gfxhub.funcs->init(adev);
  
-@@ -848,8 +882,17 @@
+@@ -848,13 +882,26 @@
  	 */
  	adev->gmc.mc_mask = 0xffffffffffffULL; /* 48 bit MC */
  
--	/* Keep 48-bit mask for high physical BAR eligibility while constraining device-visible DMA/IOVAs to 44 bits */
--	adev->dev->bus_dma_limit = min_not_zero(adev->dev->bus_dma_limit, (u64)DMA_BIT_MASK(44));
+-	r = dma_set_mask_and_coherent(adev->dev, DMA_BIT_MASK(44));
 +	/*
 +	 * Keep the 48-bit mask for high physical BAR eligibility while
 +	 * constraining device-visible DMA/IOVAs to the configured width.
@@ -72,10 +71,11 @@
 +		    adev->dev->bus_dma_limit > dma_limit_mask)
 +			adev->dev->bus_dma_limit = dma_limit_mask;
 +	}
- 
- 	/* Enable 48-bit DMA mask for Navi21 to map high BAR apertures (>44-bit) on X99 */
- 	r = dma_set_mask_and_coherent(adev->dev, DMA_BIT_MASK(48));
-@@ -858,7 +901,7 @@
++
++	/* Enable 48-bit DMA mask for Navi21 to map high BAR apertures (>44-bit) on X99 */
++	r = dma_set_mask_and_coherent(adev->dev, DMA_BIT_MASK(48));
+ 	if (r) {
+ 		drm_warn(adev_to_drm(adev), "No suitable DMA available.\n");
  		return r;
  	}
  
