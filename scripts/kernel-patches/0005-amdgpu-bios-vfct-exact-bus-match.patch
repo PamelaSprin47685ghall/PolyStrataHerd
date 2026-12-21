@@ -1,0 +1,11 @@
+--- drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c.orig	2026-12-02 20:14:09.000000000 +0800
++++ drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c	2026-12-21 11:40:48.801119749 +0800
+@@ -414,7 +414,7 @@
+ 		   "VFCT bus number mismatch: table %u != runtime %u, matching by device identity (vendor 0x%04x device 0x%04x)\n",
+ 		   vhdr->PCIBus, adev->pdev->bus->number,
+ 		   adev->pdev->vendor, adev->pdev->device);
+-	return 0;
++	return -ENODEV;
+ }
+ 
+ static bool amdgpu_acpi_vfct_bios(struct amdgpu_device *adev)

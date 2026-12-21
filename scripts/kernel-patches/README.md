@@ -81,3 +81,11 @@ patching file drivers/pci/p2pdma.c
 1. `lspci -vvv` 确认 3 张 RX 6800（`05:00.0` / `08:00.0` / `0b:00.0`）的 `Region 0`、`BAR0`/`BAR2` 与 Root Port `ACSCtl`；
 2. 跑 P2P 探测（`hipDeviceCanAccessPeer`）；
 3. 若出现高地址 BAR + IOMMU 域下的 `EINVAL` 或 P2P 不可用，基于本 4-patch 序列重新编译并加载对应内核/模块。
+
+## Ubuntu `7.0.0-48.48` 现役补丁增量（`.71` 已启动内核 `7.0.14-navi21-x99-highbar-dma-limit`）
+
+`.71` 完成 `apt-get dist-upgrade` 升级到 `linux-source-7.0.0=7.0.0-48.48` 后，基于上述 `0001..0004` 序列新增两份适配补丁并已重编启动验证（`P2P_SUMMARY=6/6`）：
+
+- `0002-amdgpu-job-force-fence-completion-on-unplug-48.patch`（386 B）：适配 `48.48` 中 `amdgpu_fence_driver_force_completion(ring, NULL)` 的双参数签名，替代旧 `0002`。
+- `0005-amdgpu-bios-vfct-exact-bus-match.patch`（496 B）：修复 Ubuntu `48.48` `drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c:417` 回归（`amdgpu_acpi_vfct_match()` fallback 导致 `07:00.0`/`0a:00.0` 误加载 `04:00.0` VBIOS 并触发 `ring kiq_0.2.1.0 test failed (-110)`），改为 `return -ENODEV;` 后三张 RX 6800 均正确加载各自 VBIOS。
+- 内核构建参数：`CONFIG_LOCALVERSION="-navi21-x99-highbar-dma-limit"`，启动参数 `iommu=off amdgpu.ppfeaturemask=0xffffffff`，`dma_limit_bits=-1`（auto）。
