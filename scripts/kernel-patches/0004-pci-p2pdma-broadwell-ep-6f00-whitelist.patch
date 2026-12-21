@@ -1,0 +1,12 @@
+--- a/drivers/pci/p2pdma.c
++++ b/drivers/pci/p2pdma.c
+@@ -541,6 +541,9 @@
+ 	/* Intel Xeon E7 v3/Xeon E5 v3/Core i7 */
+ 	{PCI_VENDOR_ID_INTEL,	0x2f00, REQ_SAME_HOST_BRIDGE},
+ 	{PCI_VENDOR_ID_INTEL,	0x2f01, REQ_SAME_HOST_BRIDGE},
++
++	/* Intel Broadwell-EP (Xeon E5 v4) host bridge - this X99 workstation */
++	{PCI_VENDOR_ID_INTEL,	0x6f00, REQ_SAME_HOST_BRIDGE},
+ 	/* Intel Skylake-E */
+ 	{PCI_VENDOR_ID_INTEL,	0x2030, 0},
+ 	{PCI_VENDOR_ID_INTEL,	0x2031, 0},
