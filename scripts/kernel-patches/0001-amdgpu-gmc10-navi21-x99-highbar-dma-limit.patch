@@ -1,0 +1,86 @@
+--- a/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c
+@@ -22,6 +22,8 @@
+  */
+ #include <linux/firmware.h>
+ #include <linux/pci.h>
++#include <linux/iommu.h>
++#include <linux/moduleparam.h>
+ 
+ #include <drm/drm_cache.h>
+ 
+@@ -610,6 +612,36 @@
+ }
+ 
+ 
++/*
++ * r28b: device-visible DMA/IOVA width.
++ *
++ * The Navi21 BARs sit above 2^44 (0x380000000000..0x3823ffffffff), so an
++ * identity IOMMU domain cannot map them while bus_dma_limit is clamped to 44
++ * bits: dma_map_* then fails and userspace sees EINVAL from hipMemcpy2DAsync.
++ * The default stays 44 for translated domains; under an identity domain the
++ * limit follows the 46-bit physical address width of this platform.
++ */
++static int amdgpu_dma_limit_bits = -1;
++module_param_named(dma_limit_bits, amdgpu_dma_limit_bits, int, 0444);
++MODULE_PARM_DESC(dma_limit_bits,
++		 "Device-visible DMA/IOVA width in bits: -1 auto (44, or 46 under an identity IOMMU domain), 0 leave untouched, otherwise 32..64");
++
++static unsigned int gmc_v10_0_dma_limit_bits(struct amdgpu_device *adev)
++{
++	struct iommu_domain *domain;
++
++	if (amdgpu_dma_limit_bits == 0)
++		return 0;
++	if (amdgpu_dma_limit_bits >= 32 && amdgpu_dma_limit_bits <= 64)
++		return amdgpu_dma_limit_bits;
++
++	domain = iommu_get_domain_for_dev(adev->dev);
++	if (domain && (domain->is_iommupt ||
++		       domain->type == IOMMU_DOMAIN_IDENTITY))
++		return 46;
++	return 44;
++}
++
+ static int gmc_v10_0_early_init(struct amdgpu_ip_block *ip_block)
+ {
+ 	struct amdgpu_device *adev = ip_block->adev;
+@@ -753,6 +785,8 @@
+ {
+ 	int r, vram_width = 0, vram_type = 0, vram_vendor = 0;
+ 	struct amdgpu_device *adev = ip_block->adev;
++	unsigned int dma_limit_bits;
++	u64 dma_limit_mask;
+ 
+ 	adev->gfxhub.funcs->init(adev);
+ 
+@@ -848,8 +882,17 @@
+ 	 */
+ 	adev->gmc.mc_mask = 0xffffffffffffULL; /* 48 bit MC */
+ 
+-	/* Keep 48-bit mask for high physical BAR eligibility while constraining device-visible DMA/IOVAs to 44 bits */
+-	adev->dev->bus_dma_limit = min_not_zero(adev->dev->bus_dma_limit, (u64)DMA_BIT_MASK(44));
++	/*
++	 * Keep the 48-bit mask for high physical BAR eligibility while
++	 * constraining device-visible DMA/IOVAs to the configured width.
++	 */
++	dma_limit_bits = gmc_v10_0_dma_limit_bits(adev);
++	if (dma_limit_bits) {
++		dma_limit_mask = DMA_BIT_MASK(dma_limit_bits);
++		if (!adev->dev->bus_dma_limit ||
++		    adev->dev->bus_dma_limit > dma_limit_mask)
++			adev->dev->bus_dma_limit = dma_limit_mask;
++	}
+ 
+ 	/* Enable 48-bit DMA mask for Navi21 to map high BAR apertures (>44-bit) on X99 */
+ 	r = dma_set_mask_and_coherent(adev->dev, DMA_BIT_MASK(48));
+@@ -858,7 +901,7 @@
+ 		return r;
+ 	}
+ 
+-	adev->need_swiotlb = drm_need_swiotlb(44);
++	adev->need_swiotlb = drm_need_swiotlb(dma_limit_bits ? dma_limit_bits : 44);
+ 
+ 	r = gmc_v10_0_mc_init(adev);
+ 	if (r)
