@@ -2,6 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+#include "rocm_tp3_gr_u8.hpp"
+#endif
 
 namespace herd::grouped_moe {
 
@@ -62,6 +65,8 @@ struct ImmaCompactX {
     const uint32_t* x_sums = nullptr;  // [rows]
     int n_in = 0;
     int rows = 0;
+    const uint32_t* x_part_sums = nullptr; // optional [rows][n_part_sums] partial uint32_t sums (Wave X94 2A-PMAX)
+    int n_part_sums = 0;
 };
 
 inline size_t imma_compact_x_bytes(int n_in, int rows) noexcept {
@@ -137,7 +142,11 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
                                int rows, void* x_scratch, size_t x_scratch_bytes,
                                void* stream, float router_scale = 1.0f, ImmaCompactX* out_cx = nullptr,
                                int32_t* d_ids_out = nullptr, float* d_wts_out = nullptr,
-                               int parity_rank = -1, bool* out_routed = nullptr);
+                               int parity_rank = -1, bool* out_routed = nullptr,
+                               bool (*pre_router_fn)(void*, const ImmaCompactX&, void*) = nullptr,
+                               void* pre_router_user = nullptr,
+                               const void* pre_router_kfn = nullptr,
+                               bool* out_pre_router_ok = nullptr);
 
 // Wave K + Wave M2 (O-20a): 64-CTA BALANCED (32 SK8 Router [sh_gate on CTA 0] + 32 U4 SK4 Shared_Gate+Up+SwiGLU)
 // 256T inline-quant fused kernel for rows == 1, n_in == 2048, sh_n_ff == 512.
@@ -216,6 +225,10 @@ struct ImmaGrFusedMoeCombine {
     const float* w = nullptr;
     const float* inject = nullptr;
     int n_used = 0;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // Alternative to a local combine: the collective itself supplies the GR input.
+    const RocmTp3GrU8* tp3 = nullptr;
+#endif
 };
 
 bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
@@ -553,6 +566,47 @@ bool imma_u8_prefill(const ImmaU8Meta& w, const float* x, float* y, int rows,
 bool imma_u8_prefill_multi(const ImmaU8Meta* const* ws, float* const* ys, int count,
                            const float* x, int rows, void* scratch, size_t scratch_bytes,
                            void* stream, const float* out_scales = nullptr);
+
+// Wave X71 (Item 2a): Compile-time template-isolated 128-CTA N_TILE=8 re-tile prototype for GR down_prequant.
+// Default OFF + fail-closed via HERD_MUSA_GR_DOWN_128CTA_TILE (does NOT alter default 68/36-CTA dispatch).
+bool imma_gr_down_128cta_tile_enabled() noexcept;
+
+// Wave X71 (Item 2b): Standalone Graph horizontal overlap schedule prototype for 2xGR.
+// Keeps prep, down, finish, and up as 4 DISTINCT kernel launches (NO register-file merge).
+// Default OFF + fail-closed via HERD_MUSA_GR_GRAPH_OVERLAP.
+bool imma_gr_graph_overlap_enabled() noexcept;
+
+struct ImmaGrOverlapSchedule {
+    void* main_stream = nullptr;
+    void* aux_stream = nullptr;
+    void* fork_event = nullptr;
+    void* join_event = nullptr;
+    bool use_aux_overlap = false;
+    bool serial_fallback = true;
+    // Explicit DAG metadata preserving prep -> down -> finish -> up
+    const char* stages[4] = {
+        "imma_gr_prep_norm_quant_kernel",
+        "imma_gr_down_prequant_rN_kernel",
+        "imma_gr_finish_lo_quant_kernel",
+        "imma_gr_up_gate_mean_128cta_rN_kernel"
+    };
+};
+
+ImmaGrOverlapSchedule imma_gr_build_overlap_schedule(
+    void* main_stream, void* aux_stream, void* fork_event, void* join_event) noexcept;
+
+typedef void (*ImmaGrStageFn)(void* stream, void* ctx);
+
+// Executes prep -> down -> finish -> up as 4 separate launches; when overlap is enabled and
+// aux handles are non-null, forks side_fn onto aux_stream fenced by fork_event/join_event.
+bool imma_gr_dispatch_overlap_schedule(
+    const ImmaGrOverlapSchedule& sched,
+    ImmaGrStageFn prep_fn,
+    ImmaGrStageFn down_fn,
+    ImmaGrStageFn finish_fn,
+    ImmaGrStageFn up_fn,
+    ImmaGrStageFn side_fn,
+    void* ctx) noexcept;
 
 #endif
 

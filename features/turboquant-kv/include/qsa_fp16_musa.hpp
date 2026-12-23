@@ -130,4 +130,59 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
                            const float* qg_gate = nullptr, void* ph128_out = nullptr,
                            int ph128_total_rows = 0, bool* out_ph128_done = nullptr);
 
+// Campaign 3: 1-Step Top-2/Top-3 Sibling-Tree MTP (rows == 3 or rows == 4, default OFF + fail-closed).
+// Standalone O-24 kernels with decoupled RoPE turn_pos (row 0: base_turn, row r>=1: base_turn + 1)
+// vs KV write slot (row r: base_pos + r) and sibling-isolated attention mask.
+void q4_prep_fp16_sibling_tree_musa(const float* qg, const float* kraw, const float* vraw,
+                                    const float* q_norm, const float* k_norm,
+                                    float* q_out,
+                                    uint16_t* k_fp16, uint16_t* v_fp16,
+                                    const float* idx_kraw, const float* idx_k_norm,
+                                    float* idx_raw_ring, float* idx_pool,
+                                    int idx_block, int n_rot, float theta_scale,
+                                    long long base_pos, long long base_turn, int rows, float eps,
+                                    const long long* at, void* stream,
+                                    int n_head = 16, int n_kv = 2,
+                                    const float* idx_qraw = nullptr, const float* idx_q_norm = nullptr,
+                                    float* idx_q_out = nullptr, int idx_heads = 0);
+
+void store_fp16_sibling_tree_musa(const float* k_in, const float* v_in,
+                                  uint16_t* k_fp16, uint16_t* v_fp16,
+                                  int width, int64_t base_pos, int rows,
+                                  const long long* at, const long long* kv_slots, void* stream);
+
+void attend_fp16_dense_sibling_tree_musa(const float* query,
+                                         const uint16_t* k_fp16, const uint16_t* v_fp16,
+                                         float* output, int heads, int kv_heads,
+                                         int64_t base_pos, int tokens, float scale, void* stream,
+                                         float* score, int score_stride,
+                                         const long long* at, int max_keys,
+                                         const float* qg_gate = nullptr, void* ph128_out = nullptr,
+                                         bool* out_ph128_done = nullptr);
+
+void attend_fp16_selected_sibling_tree_musa(const float* query,
+                                            const uint16_t* k_fp16, const uint16_t* v_fp16,
+                                            const int32_t* ids, const int32_t* counts, int capacity,
+                                            int64_t base_pos, int total_rows, const long long* at,
+                                            float* output, int heads, int kv_heads, int tokens, float scale,
+                                            float* score, size_t score_floats, void* stream,
+                                            const float* qg_gate = nullptr, void* ph128_out = nullptr,
+                                            bool* out_ph128_done = nullptr);
+
+struct Fp16SiblingCompactArgs {
+    static constexpr int kMaxLayers = 24;
+    int n_layers = 0;
+    uint16_t* k_fp16[kMaxLayers] = {};
+    uint16_t* v_fp16[kMaxLayers] = {};
+    float* idx_raw_ring[kMaxLayers] = {};
+    float* idx_pool[kMaxLayers] = {};
+    const float* idx_k_norm[kMaxLayers] = {};
+    int idx_block[kMaxLayers] = {};
+};
+
+void compact_kv_fp16_sibling_tree_musa(const Fp16SiblingCompactArgs& args,
+                                       int width, int64_t base_pos, int64_t dst_turn,
+                                       int hit_branch, int n_rot, float theta_scale,
+                                       float eps, void* stream);
+
 }  // namespace herd::qsa_fp16

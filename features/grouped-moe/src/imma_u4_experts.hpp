@@ -204,6 +204,18 @@ bool imma_u4_dense_decode_prequant(const ImmaU4DenseMeta& w, const ImmaCompactX&
                                    void* stream, float out_scale = 1.0f);
 bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead128X& px, float* y,
                                      void* stream, float out_scale = 1.0f);
+// Wave X99 (O-24): opt-in standalone FP32(4096) -> PerHead128 quantize + exact-R2 decode
+// (HERD_MUSA_GDN_WO_PH128_R2, default OFF). Defined only under __MUSA_BUILD__; callers must
+// gate on that macro. Returns false (caller keeps the legacy path) when ineligible.
+bool imma_u4_dense_decode_from_ph128_r2(const ImmaU4DenseMeta& w, const float* x, float* y, int rows,
+                                        void* stream, void* x_scratch, size_t x_scratch_bytes,
+                                        float out_scale = 1.0f);
+// Wave X138 (O-24): opt-in standalone FP32(4096) -> PerHead128 quantize + exact-R3 decode
+// (HERD_MUSA_GDN_WO_PH128_R3, default OFF). Defined only under __MUSA_BUILD__; callers must
+// gate on that macro. Returns false (caller keeps the legacy path) when ineligible.
+bool imma_u4_dense_decode_from_ph128_r3(const ImmaU4DenseMeta& w, const float* x, float* y, int rows,
+                                        void* stream, void* x_scratch, size_t x_scratch_bytes,
+                                        float out_scale = 1.0f);
 bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, float* y, int rows, void* stream,
                           void* x_scratch, size_t x_scratch_bytes, const void* xq = nullptr, float out_scale = 1.0f);
 bool imma_u4_dense_decode_mulsig(const ImmaU4DenseMeta& w, const float* att, const float* qg,
@@ -213,6 +225,8 @@ bool imma_u4_dense_decode_gdn_scale(const ImmaU4DenseMeta& w, const float* x_sca
                                     float* y, int rows, float eps, void* stream, float out_scale = 1.0f,
                                     const float* o_norm = nullptr, const float* z_base = nullptr,
                                     size_t z_row_stride = 0, bool output_sigmoid = false);
+bool imma_u4_dense_decode_from_hamax_r2(const ImmaU4DenseMeta& w, const float* x, const float* head_amax,
+                                        float* y, int rows, void* stream, float out_scale = 1.0f);
 bool imma_u4_dense_prefill(const ImmaU4DenseMeta& w, const float* x, float* y, int rows,
                            void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f);
 
@@ -230,6 +244,13 @@ bool imma_u3_lmhead_topk4_diag(const ImmaU4DenseMeta& w, const float* x, int32_t
                                void* scratch, size_t scratch_bytes, void* stream, float out_scale = 1.0f,
                                int logical_n_out_override = 0,
                                const int32_t* draft_vocab_remap = nullptr);
+
+// Wave X96 Campaign 3: Single-pass U3 lm_head argmax + Top-4 token IDs (0-ULP top4[0]==argmax).
+bool imma_u3_lmhead_argmax_top4(const ImmaU4DenseMeta& w, const float* x,
+                                void* out_likeliest, int32_t* out_top4_dev,
+                                void* scratch, size_t scratch_bytes, void* stream,
+                                float out_scale = 1.0f, int logical_n_out_override = 0,
+                                const int32_t* draft_vocab_remap = nullptr);
 
 // Wave M1B (O-22): Single-stream dual-S80 split U3 lm_head (1940+1940 blocks, 99.5 MB/GPU + 16B BAR2 merge).
 struct alignas(16) U3SplitPartial {
@@ -335,6 +356,20 @@ bool imma_u3_lmhead_block_reduce_launch(const ImmaU4DenseMeta& w_local, const fl
                                         void* scratch, size_t scratch_bytes, void* stream,
                                         float** out_bmax, int32_t** out_bidx, float** out_bsum,
                                         int* out_blocks) noexcept;
+
+// Wave X93/X98 Campaign 1: Fail-closed toggle for MoE 272 -> 256 || 16 overlap (0=OFF, 1=X93, 2=X98 Steelman).
+// 3 = X98d Steelman (256T/2136B sh_gu_only_r2 || router_128cta; sh_quant || routed_gu; routed_quant(16) || sh_down(16); pure 256-CTA routed_down).
+int imma_musa_moe_256_sh16_overlap_mode() noexcept;
+bool imma_musa_moe_256_sh16_overlap_enabled() noexcept;
+
+// Wave X93 Campaign 1: Standalone 16x128T Shared Expert Gate+Up+SwiGLU for rows==2 (0-ULP vs gu_sk2).
+// Exported so seams.cpp can overlap sh_gu_r2 with router_128cta in Batch 1 and set gu_already_done=true.
+bool imma_launch_moe_shared_gu_r2(const ImmaU4SharedAppend& shared_append,
+                                  const ImmaCompactX& cx, int rows, void* stream) noexcept;
+const void* imma_u4_shared_gu_r2_kernel_ptr() noexcept;
+bool imma_launch_moe_shared_gu_only_r2(const ImmaU4SharedAppend& shared_append,
+                                       const ImmaCompactX& cx, int rows, void* stream) noexcept;
+const void* imma_u4_shared_gu_only_r2_kernel_ptr() noexcept;
 
 // Mystery 2 teardown: release per-device persistent U4/U3 decode scratch buffers cleanly.
 void imma_release_u4_scratch(int dev) noexcept;

@@ -224,6 +224,17 @@ void q4_qsa_topk_musa(const float* score, int score_stride,
                       int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                       int top_blocks, int idx_block,
                       int64_t pos, int rows, const long long* at, void* stream);
+
+// Wave X138 (Campaign 3): Standalone O-24 sparse QSA sibling-tree scorer + topk (root-only idx_pool + self_slot).
+void q4_qsa_score_sibling_tree_musa(const float* idx_q, const float* idx_pool,
+                                    float* score, int score_stride, int max_blocks,
+                                    int idx_heads, int idx_dim, int idx_block,
+                                    int64_t base_pos, int rows, const long long* at, void* stream);
+
+void q4_qsa_topk_sibling_tree_musa(const float* score, int score_stride,
+                                   int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                                   int top_blocks, int idx_block,
+                                   int64_t base_pos, int rows, const long long* at, void* stream);
 #endif
 
 #if defined(__HIP_PLATFORM_AMD__)

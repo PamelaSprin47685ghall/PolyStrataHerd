@@ -97,10 +97,18 @@ extern "C" __attribute__((weak)) bool herd_imma_can_perhead128_wo(
     const void* wo_p, int n_in, int n_out, int rows) noexcept;
 extern "C" __attribute__((weak)) void herd_imma_arm_pending_perhead128(
     const void* expected_x, void* q8_buf, int n_in, int rows, void* stream) noexcept;
+extern "C" __attribute__((weak)) bool herd_imma_u4_dense_decode_from_hamax_r2(
+    const void* wo_p, float wo_scale, int n_in, int n_out,
+    const float* x, const float* head_amax, float* y, int rows, void* stream) noexcept;
 #endif
 #if defined(__MUSA_BUILD__)
 extern "C" __attribute__((weak)) bool herd_imma_has_u4_gdn_scale_wo(
     const void* wo_p, int n_in, int n_out, int rows) noexcept;
+extern "C" __attribute__((weak)) bool herd_imma_has_staged_gdn_wo_r2(const void* wo) noexcept;
+extern "C" __attribute__((weak)) bool herd_imma_staged_gdn_wo_r2(
+    const void* wo, float out_scale, const float* raw, const float* ss, const float* norm,
+    const float* z, std::size_t z_stride, bool output_sigmoid, float* y, float eps,
+    void* scratch, void* stream) noexcept;
 extern "C" __attribute__((weak)) bool herd_imma_u4_dense_gdn_scale_decode(
     const void* wo_p, float out_scale, int n_in, int n_out,
     const float* x_scaled, const float* ss, float* y,
@@ -137,6 +145,39 @@ const std::uint8_t* resolve_packed_dparity_ptr(const void* engine) noexcept {
 }
 } // namespace
 #endif
+
+namespace {
+struct Q4RecSiblingTreeState {
+    const void* engine = nullptr;
+    int rows = 0;
+};
+thread_local Q4RecSiblingTreeState g_q4_rec_sibling_tree{};
+
+inline bool q4_rec_sibling_tree_is_armed(const void* engine, int rows) noexcept {
+    return engine != nullptr &&
+           g_q4_rec_sibling_tree.engine == engine &&
+           g_q4_rec_sibling_tree.rows == rows &&
+           (rows == 3 || rows == 4);
+}
+} // namespace
+
+extern "C" __attribute__((visibility("default"))) bool herd_q4_rec_sibling_tree_arm(
+    const void* engine, int rows) noexcept {
+    if (engine == nullptr || (rows != 3 && rows != 4)) {
+        g_q4_rec_sibling_tree = {};
+        return false;
+    }
+    g_q4_rec_sibling_tree.engine = engine;
+    g_q4_rec_sibling_tree.rows = rows;
+    return true;
+}
+
+extern "C" __attribute__((visibility("default"))) void herd_q4_rec_sibling_tree_disarm(
+    const void* engine) noexcept {
+    if (engine == nullptr || g_q4_rec_sibling_tree.engine == engine) {
+        g_q4_rec_sibling_tree = {};
+    }
+}
 
 namespace herd::batch_copy {
 bool in_cohort(const strata::poly::Engine&) __attribute__((weak));
@@ -349,6 +390,22 @@ bool musa_wo_perhead128_enabled() noexcept {
     }();
     return enabled;
 }
+
+// Wave X93: Default-OFF fail-closed switch for barrier-safe (.has_barrier=true) single-seq PLE conv_res
+// kernel (eliminates GPU0 node#18 +29us forceSplitKick(localBarrier) with strict 0-ULP parity).
+[[maybe_unused]] bool musa_ple_conv_bar_fix_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_PLE_CONV_BAR_FIX");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "[herd-musa] invalid HERD_MUSA_PLE_CONV_BAR_FIX='%s' "
+                     "(expected unset, 0, or 1); refusing to guess\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
 #endif
 
 #if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)
@@ -448,6 +505,102 @@ bool musa_gdn_vsplit_wo_gate_decode(const void* wo_p, float out_scale, int n_in,
                                     float* y, int rows, float eps, void* stream) noexcept {
     const U4DenseGdnScaleGateDecodeFn dec_fn = resolve_u4_dense_gdn_scale_gate_decode();
     return dec_fn != nullptr && dec_fn(wo_p, out_scale, n_in, n_out, x_raw, ss, o_norm, z_base, z_row_stride, output_sigmoid, y, rows, eps, stream);
+}
+
+inline bool musa_gdn_head32_staged_r2_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* v = std::getenv("HERD_MUSA_GDN_HEAD32_STAGED_R2");
+        if (!v || !*v || (v[0] == '0' && !v[1])) return false;
+        if (v[0] == '1' && !v[1]) return true;
+        std::fprintf(stderr, "leapquant-v3: invalid HERD_MUSA_GDN_HEAD32_STAGED_R2='%s' (expected 0 or 1)\n", v);
+        std::abort();
+    }();
+    return enabled;
+}
+
+// Only the fused, single-sequence raw FP16 path calls this. The convolution
+// has consumed the projection, so proj_ can hold [2][32][4] square sums.
+// q8_ stays separate: two 4096-element Q8_1 rows fit CompactX, not both.
+bool musa_try_staged_gdn_r2(Qwen4* e, const Qwen4::Block& b, int n, bool int8_state,
+                            void* gdn_out_q, float* cur_s, float* snap_s, bool output_sigmoid) {
+    if (!musa_gdn_head32_staged_r2_enabled() || n != 2 || int8_state || gdn_out_q || e->opt_.dump ||
+        e->v_heads_ != 32 || e->s_dim_ != 128 || e->d_inner_ != 4096 ||
+        e->k_heads_ <= 0 || e->k_heads_ > 32 || (e->k_heads_ & (e->k_heads_ - 1)) ||
+        b.wo.n_in != 4096 || b.wo.n_out != 2048 || e->rows_ < 2 || e->buf_rows_ < 2 || !e->st_) return false;
+    const float* norm = strata::poly::fp(b.o_norm);
+    const auto aligned = [](const void* p) { return p && (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; };
+    if (!aligned(cur_s) || !aligned(e->qkv_) || !aligned(e->alpha_) || !aligned(e->beta_) ||
+        !aligned(e->qkv_gate_) || !aligned(e->gated_) || !aligned(e->proj_) || !aligned(e->q8_) ||
+        !aligned(norm) || !e->ao_ || e->proj_ == e->gated_ || e->proj_ == e->qkv_ ||
+        e->q8_ == e->gated_ || e->q8_ == e->proj_) return false;
+    if (e->snap_bits_ && (!aligned(snap_s) || snap_s == cur_s || e->rec_n_ % 4)) return false;
+    if (!musa_gdn_vsplit_wo_eligible(b.wo.p, 4096, 2048, n)) return false;
+    if (!herd_imma_has_staged_gdn_wo_r2 || !herd_imma_staged_gdn_wo_r2) {
+        std::fprintf(stderr, "leapquant-v3: missing staged GDN wo provider\n");
+        std::abort();
+    }
+    if (!herd_imma_has_staged_gdn_wo_r2(b.wo.p)) return false;
+
+    herd::leapquant::leap_q4_gdn_raw_fp16_state_only_staged_r2(
+        e->qkv_, e->alpha_, e->beta_, cur_s, e->gated_, e->proj_, e->k_heads_, e->rms_eps_,
+        e->st_, snap_s, e->rec_n_, e->snap_bits_);
+    // Once state is advanced, a fallback would apply both tokens twice.
+    const int conv = (2 * e->k_heads_ + 32) * 128;
+    if (!herd_imma_staged_gdn_wo_r2(b.wo.p, b.wo.scale, e->gated_, e->proj_, norm,
+                                     e->qkv_gate_ + conv, conv + 4096, output_sigmoid,
+                                     e->ao_, e->rms_eps_, e->q8_, e->st_)) {
+        std::fprintf(stderr, "leapquant-v3: staged GDN wo rejected after state update\n");
+        std::abort();
+    }
+    static thread_local bool reported = false;
+    if (!reported) {
+        std::fprintf(stderr, "[herd-x102] staged_gdn_r2 n=4096\n");
+        reported = true;
+    }
+    return true;
+}
+
+// Wave X94 (2B-1): Fail-closed switch for GDN head-amax fused 64-CTA quantize + 256-CTA pxsum wo decode.
+// Default OFF (unset/""/"0"); set =1 to enable; invalid values abort fail-closed.
+bool musa_gdn_head_amax_quant_enabled() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_GDN_HEAD_AMAX_QUANT");
+        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "leapquant-v3: invalid HERD_MUSA_GDN_HEAD_AMAX_QUANT='%s' (expected 0 or 1)\n",
+                     v);
+        std::abort();
+    }();
+    return enabled;
+}
+
+using U4DenseDecodeFromHamaxR2Fn = bool (*)(
+    const void*, float, int, int, const float*, const float*, float*, int, void*) noexcept;
+
+U4DenseDecodeFromHamaxR2Fn resolve_u4_dense_decode_from_hamax_r2() noexcept {
+    static const U4DenseDecodeFromHamaxR2Fn fn = []() noexcept -> U4DenseDecodeFromHamaxR2Fn {
+        if (&herd_imma_u4_dense_decode_from_hamax_r2 != nullptr) return &herd_imma_u4_dense_decode_from_hamax_r2;
+        return reinterpret_cast<U4DenseDecodeFromHamaxR2Fn>(
+            dlsym(RTLD_DEFAULT, "herd_imma_u4_dense_decode_from_hamax_r2"));
+    }();
+    return fn;
+}
+
+bool musa_has_u4_dense_ptr(const void* ptr) noexcept {
+    using HasU4DenseFn = bool (*)(const void*) noexcept;
+    static const HasU4DenseFn has_u4_dense = []() noexcept -> HasU4DenseFn {
+        if (&herd_imma_has_u4_dense != nullptr) return &herd_imma_has_u4_dense;
+        return reinterpret_cast<HasU4DenseFn>(dlsym(RTLD_DEFAULT, "herd_imma_has_u4_dense"));
+    }();
+    return has_u4_dense != nullptr && has_u4_dense(ptr);
+}
+
+bool musa_u4_dense_decode_from_hamax_r2(const void* wo_p, float out_scale, int n_in, int n_out,
+                                        const float* x, const float* head_amax, float* y,
+                                        int rows, void* stream) noexcept {
+    const U4DenseDecodeFromHamaxR2Fn fn = resolve_u4_dense_decode_from_hamax_r2();
+    return fn != nullptr && fn(wo_p, out_scale, n_in, n_out, x, head_amax, y, rows, stream);
 }
 #endif
 
@@ -801,7 +954,14 @@ void ple_q4(Qwen4* e, Qwen4::Block& b, int n) {
     if (!chain_rows && !graph_verifier && !cohort) {
 #if defined(__MUSA_BUILD__)
         const Q4RecStateBanks banks = resolve_q4_rec_state_banks(e);
-        if (banks.overridden && !e->rows_of_ && b.ple_hist != nullptr) {
+        const unsigned sibling_req_mask = (n == 3) ? 0x3u : ((n == 4) ? 0x7u : 0u);
+        const bool sibling_ple = !e->rows_of_ && b.ple_hist != nullptr &&
+            q4_rec_sibling_tree_is_armed(e, n) &&
+            e->ple_conv_k_ == 4 && e->ple_dil_ == 3 &&
+            sibling_req_mask != 0u &&
+            (e->snap_bits_ & sibling_req_mask) == sibling_req_mask &&
+            q4_bank_snap_ptr(e, banks, b.ple_hist) != nullptr;
+        if ((banks.overridden || sibling_ple) && !e->rows_of_ && b.ple_hist != nullptr) {
             if (!e->recording_) {
                 if (e->ple_prepared_rows_ >= n) {
                     if (e->ple_wait_needed_) {
@@ -824,9 +984,25 @@ void ple_q4(Qwen4* e, Qwen4::Block& b, int n) {
                 strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
                 strata::poly::fp(b.ple_norm_conv), e->ple_gated_, e->ple_conv_in_,
                 e->n_embd_, e->hc_, n, e->rms_eps_, e->st_);
-            strata::poly::q4_ple_conv_res(e->ple_conv_in_, e->ple_gated_, strata::poly::fp(b.ple_conv1d),
-                q4_bank_cur_ptr(e, banks, b.ple_hist), e->r_, e->hc_dim_, e->ple_conv_k_, e->ple_dil_,
-                n, e->st_, q4_bank_snap_ptr(e, banks, b.ple_hist), e->rec_n_, e->snap_bits_);
+            float* const ple_hist_cur = q4_bank_cur_ptr(e, banks, b.ple_hist);
+            float* const ple_hist_snap = q4_bank_snap_ptr(e, banks, b.ple_hist);
+            if (sibling_ple) {
+                herd::leapquant::leap_q4_ple_conv_res_sibling_bar_safe(
+                    e->ple_conv_in_, e->ple_gated_, strata::poly::fp(b.ple_conv1d),
+                    ple_hist_cur, e->r_, e->hc_dim_, e->ple_conv_k_, e->ple_dil_,
+                    n, e->st_, ple_hist_snap, e->rec_n_, e->snap_bits_);
+            } else if (musa_ple_conv_bar_fix_enabled() &&
+                e->ple_conv_k_ == 4 && e->ple_dil_ == 3 &&
+                (n < 32 || (ple_hist_snap != nullptr && e->snap_bits_ != 0u))) {
+                herd::leapquant::leap_q4_ple_conv_res_bar_safe(
+                    e->ple_conv_in_, e->ple_gated_, strata::poly::fp(b.ple_conv1d),
+                    ple_hist_cur, e->r_, e->hc_dim_, e->ple_conv_k_, e->ple_dil_,
+                    n, e->st_, ple_hist_snap, e->rec_n_, e->snap_bits_);
+            } else {
+                strata::poly::q4_ple_conv_res(e->ple_conv_in_, e->ple_gated_, strata::poly::fp(b.ple_conv1d),
+                    ple_hist_cur, e->r_, e->hc_dim_, e->ple_conv_k_, e->ple_dil_,
+                    n, e->st_, ple_hist_snap, e->rec_n_, e->snap_bits_);
+            }
             return;
         }
         if (e->rows_of_ != nullptr && b.ple_hist != nullptr && n >= 1 && n <= 16) {
@@ -1070,6 +1246,19 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
             if (fused_ok) {
                 void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
 #if defined(__MUSA_BUILD__)
+                const unsigned sibling_req_mask = (n == 3) ? 0x3u : ((n == 4) ? 0x7u : 0u);
+                if (!int8_state && raw_wo_q8 == nullptr &&
+                    q4_rec_sibling_tree_is_armed(e, n) &&
+                    snap_s != nullptr && sibling_req_mask != 0u &&
+                    (e->snap_bits_ & sibling_req_mask) == sibling_req_mask) {
+                    herd::leapquant::leap_q4_gdn_raw_fp16_state_only_sibling_rN(
+                        e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
+                        cur_s, strata::poly::fp(b.o_norm), e->gated_,
+                        e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
+                        snap_s, e->rec_n_, e->snap_bits_, cfg.output_sigmoid);
+                    e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
+                    return;
+                }
                 const int vsplit_wo = musa_gdn_vsplit_wo_mode();
                 if (!int8_state && vsplit_wo > 0 && raw_wo_q8 == nullptr && (e->v_heads_ == 32 || e->v_heads_ == 16) &&
                     e->gated_ != nullptr && e->q8_ != nullptr &&
@@ -1102,6 +1291,27 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                     }
                     return;
                 }
+                if (!int8_state && musa_gdn_head_amax_quant_enabled() &&
+                    raw_wo_q8 == nullptr && n == 2 && e->v_heads_ == 32 && e->s_dim_ == 128 &&
+                    int(b.wo.n_in) == 4096 && e->gated_ != nullptr && e->q8_ != nullptr &&
+                    ((reinterpret_cast<std::uintptr_t>(e->gated_) |
+                      reinterpret_cast<std::uintptr_t>(e->q8_)) & 15u) == 0u &&
+                    resolve_u4_dense_decode_from_hamax_r2() != nullptr &&
+                    musa_has_u4_dense_ptr(b.wo.p)) {
+                    float* const head_amax_buf = reinterpret_cast<float*>(e->q8_);
+                    herd::leapquant::leap_q4_gdn_raw_fp16_state_only_hamax_r2(
+                        e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
+                        cur_s, strata::poly::fp(b.o_norm), e->gated_, head_amax_buf,
+                        e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
+                        snap_s, e->rec_n_, e->snap_bits_, cfg.output_sigmoid);
+                    if (musa_u4_dense_decode_from_hamax_r2(
+                            b.wo.p, b.wo.scale, int(b.wo.n_in), int(b.wo.n_out),
+                            e->gated_, head_amax_buf, e->ao_, n, e->st_)) {
+                        return;
+                    }
+                    e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
+                    return;
+                }
 #endif
 #if defined(__MUSA_BUILD__)
                 const Q4Ph128Decision ph128 =
@@ -1115,6 +1325,38 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                 const bool use_ph128 = ph128.use;
                 void* const gdn_out_q = use_ph128 ? e->q8_ : raw_wo_q8;
                 float* const gdn_out_fp32 = use_ph128 ? nullptr : e->gated_;
+#if defined(__MUSA_BUILD__)
+                // HERD_MUSA_GDN_HEAD32_VSPLIT2_256 / leap_q4_gdn_raw_fp16_head32_vsplit2_256_r2_kernel
+                if (!int8_state && !use_ph128 && raw_wo_q8 == nullptr && gdn_out_q == nullptr && n == 2 && e->v_heads_ == 32 &&
+                    e->s_dim_ == 128 && e->k_heads_ > 0 && ((e->k_heads_ & (e->k_heads_ - 1)) == 0) &&
+                    e->gated_ != nullptr && e->q8_ != nullptr &&
+                    ((reinterpret_cast<std::uintptr_t>(e->gated_) |
+                      reinterpret_cast<std::uintptr_t>(e->q8_)) & 15u) == 0u &&
+                    !musa_gdn_vsplit_gate_in_splitv_enabled() &&
+                    resolve_u4_dense_gdn_scale_gate_decode() != nullptr &&
+                    musa_gdn_vsplit_wo_eligible(b.wo.p, int(b.wo.n_in), int(b.wo.n_out), n)) {
+                    float* const ss_buf = reinterpret_cast<float*>(e->q8_);
+                    const int conv_dim = (2 * e->k_heads_ + e->v_heads_) * e->s_dim_;
+                    const std::size_t qg_stride = std::size_t(conv_dim + e->v_heads_ * e->s_dim_);
+                    if (herd::leapquant::leap_q4_gdn_raw_fp16_state_only_vsplit2_256_r2(
+                            e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
+                            cur_s, strata::poly::fp(b.o_norm), e->gated_, ss_buf,
+                            e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
+                            snap_s, e->rec_n_, e->snap_bits_, cfg.output_sigmoid)) {
+                        const bool ok = musa_gdn_vsplit_wo_gate_decode(
+                            b.wo.p, b.wo.scale, int(b.wo.n_in), int(b.wo.n_out),
+                            e->gated_, ss_buf, strata::poly::fp(b.o_norm),
+                            e->qkv_gate_ + conv_dim, qg_stride, cfg.output_sigmoid,
+                            e->ao_, n, e->rms_eps_, e->st_);
+                        if (!ok) {
+                            std::fprintf(stderr, "leapquant-v3: GDN vsplit2_256 wo decode rejected after eligible probe\n");
+                            std::abort();
+                        }
+                        return;
+                    }
+                }
+                if (musa_try_staged_gdn_r2(e, b, n, int8_state, gdn_out_q, cur_s, snap_s, cfg.output_sigmoid)) return;
+#endif
                 if (n == 1) {
                     herd::leapquant::leap_q4_gdn_raw_fp16_state_only_r1(
                         e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,

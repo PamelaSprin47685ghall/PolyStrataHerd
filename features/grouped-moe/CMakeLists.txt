@@ -5,6 +5,8 @@ herd_declare_feature(grouped-moe
     SUMMARY "Grouped experts, fused routing and batched products on HIP and CUDA"
     OBJECTS src/seams.cpp
     HIP_SOURCES src/grouped.hip src/decode.hip src/prefill.hip
+        src/rocm_qsa_topk.hip src/rocm_qsa_attend.hip src/rocm_tp3_qsa_pair.hip
+        src/rocm_gdn_r4.hip src/rocm_gdn_r4_front.hip src/rocm_gdn_r4_pack.hip
         src/imma_repack.hip src/imma_u4_experts.hip src/imma_gr_u4_asym.hip src/musa_sym_tp2.hip src/musa_sym_pp.hip src/musa_sym_tp3.hip
     CUDA_SOURCES src/grouped.cu src/decode.cu src/inkling_prefill.cu src/inkling_prefill_i8.cu
     PRIVATE_INCLUDE_DIRS ${HERD_UPSTREAM_ENGINE_DIR}/include ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
@@ -38,6 +40,8 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
     endfunction()
     if(STRATA_ENABLE_HIP)
         set_source_files_properties(src/grouped.hip src/decode.hip src/prefill.hip
+            src/rocm_qsa_topk.hip src/rocm_qsa_attend.hip src/rocm_tp3_qsa_pair.hip
+            src/rocm_gdn_r4.hip src/rocm_gdn_r4_front.hip src/rocm_gdn_r4_pack.hip
             src/imma_repack.hip src/imma_u4_experts.hip src/imma_gr_u4_asym.hip src/musa_sym_tp2.hip src/musa_sym_pp.hip src/musa_sym_tp3.hip
             tests/parity.hip tests/decode.hip tests/prefill.hip PROPERTIES LANGUAGE HIP)
         cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _herd_grouped_moe_hip_hook_file)
@@ -60,6 +64,8 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
             "src/poly/qwen35.hpp;fa78b2388c9a475cb0cde2eeed5598e18070f9d1a590ddbf65bca5f136cb15b7"
             "src/poly/qwen4.cpp;0932fa69c6e700c442a021a60bd06d22188d24c7af18798461a651942fd2e323"
             "src/poly/qwen4.hpp;d762d1753e119589b553979cb761e88bb2c3d8ba3ac4ec42e6677768c80850a6"
+            "src/poly/qwen4.cu;ca0837d3f0c479141c02a76e5dd371a62ef98431d6b49697610122ba7433f7d9"
+            "src/poly/qwen4_kernels.hpp;a8afa7c31690370425a8e932e1454d63ee06b75f059511d50fd912be9dd001a4"
             "src/poly/inkling2.cpp;813ca6b65fe372aa81f5c0bb25eeb2d29d1be074d2632720a6db8077c1cbe239"
             "src/poly/inkling2.hpp;b19c53dd3588627f9fdf0f63d836cb558fb1111cee82bfe3ed36f8cea8f080fd"
             "src/poly/mmq.hpp;dc99dcd950ece412c8df9e839803bb7fbf84af8951a0c1d0946b109898590bab"

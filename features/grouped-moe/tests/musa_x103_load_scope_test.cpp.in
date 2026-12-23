@@ -1,0 +1,226 @@
+// Compiled by musa_x103_load_scope_test.py with fragments from the live seam.
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using cudaStream_t = void*;
+using cudaError_t = int;
+constexpr int cudaSuccess = 0, cudaErrorMemoryAllocation = 2, cudaErrorInvalidValue = 3;
+constexpr int cudaMemcpyHostToDevice = 1;
+using Bytes = std::array<uint8_t, 16>;
+struct Options { int stage_mib = 0, prompt_batch = 32, batch = 2; bool draft = false; };
+struct Engine {
+    virtual ~Engine() = default;
+    bool split_ = true;
+    Engine* next_ = nullptr;
+    int device_ = -1, lo_ = 0, end_ = -1, cached_ = 0, n_trade_ = 0;
+    void* st_ = nullptr;
+    size_t exp_at_ = 0, slot_max_ = 0;
+    uint8_t* exp_ = nullptr;
+    uint8_t* slots[4]{};
+    Bytes dense{};
+    std::array<uint8_t, 288> arena;
+    void* dmalloc(size_t size, const char*) {
+        assert(size == arena.size());
+        arena.fill(0xcc);
+        return arena.data();
+    }
+};
+struct Qwen4 : Engine {};
+struct Runtime {
+    Engine* engine;
+    int device;
+    std::string mode;
+    int direct = 0, submitted = 0, barriers = 0, registered = 0, loads = 0;
+    bool pending_zero = false, tp_registered = false;
+    void* pinned = nullptr;
+    void* pending_dst = nullptr;
+} rt{};
+
+int cudaGetDevice(int* d) { *d = rt.device; return 0; }
+int cudaMemGetInfo(size_t*, size_t*) { std::abort(); }
+int cudaGetLastError() { std::abort(); }
+const char* cudaGetErrorString(int code) { assert(code == 16); return "transfer fault"; }
+int cudaMallocHost(void** p, size_t n) {
+    assert(!rt.pinned && n >= sizeof(Bytes));
+    *p = rt.pinned = std::malloc(n);
+    return *p ? 0 : cudaErrorMemoryAllocation;
+}
+int cudaFreeHost(void* p) {
+    assert(p == rt.pinned && !rt.pending_dst);
+    std::free(p);
+    rt.pinned = nullptr;
+    return 0;
+}
+int cudaMemset(void* p, int value, size_t n) {
+    assert(p == rt.engine->arena.data() && !value && n == rt.engine->arena.size());
+    if (rt.mode == "zero") return 16;
+    rt.pending_zero = true;
+    return 0;
+}
+void retire_zero() {
+    if (rt.pending_zero) rt.engine->arena.fill(0);
+    rt.pending_zero = false;
+}
+int cudaMemcpy(void* dst, const void* src, size_t n, int kind) {
+    assert(kind == cudaMemcpyHostToDevice && !rt.pinned);
+    ++rt.direct;
+    retire_zero(); // old synchronous H2D is ordered on the default stream
+    std::memcpy(dst, src, n);
+    return 0;
+}
+int cudaMemcpyAsync(void* dst, const void* src, size_t n, int kind, cudaStream_t stream) {
+    assert(src == rt.pinned && n == sizeof(Bytes) && kind == cudaMemcpyHostToDevice);
+    assert(stream == rt.engine->st_ && stream && !rt.pending_dst && !rt.pending_zero);
+    rt.pending_dst = dst;
+    ++rt.submitted;
+    return 0;
+}
+int cudaStreamSynchronize(cudaStream_t stream) {
+    if (!stream) {
+        assert(rt.pending_zero);
+        ++rt.barriers;
+        if (rt.mode == "zero-fence") return 16;
+        retire_zero();
+        return 0;
+    }
+    assert(stream == rt.engine->st_ && rt.pending_dst);
+    assert(rt.engine->cached_ == (rt.submitted == 3 ? 2 : 0));
+    std::memcpy(rt.pending_dst, rt.pinned, sizeof(Bytes));
+    rt.pending_dst = nullptr;
+    const char* transfers[] = {"dense", "packed", "native"};
+    return rt.mode == transfers[rt.submitted - 1] ? 16 : 0;
+}
+int cudaDeviceSynchronize() { assert(!rt.pending_dst); return 0; }
+
+#include "musa_weight_upload.hpp"
+#define __MUSA_BUILD__ 1
+namespace gm {
+using herd::grouped_moe::MusaWeightUpload;
+struct SymTp2EngineInfo { Engine* engine; void* stream; int rank; };
+bool sym_ep2_enabled_by_env() { return rt.mode == "ep"; }
+bool sym_tp2_enabled_by_env() { return rt.mode == "tp"; }
+bool sym_tp2_init_runtime() { return true; }
+void sym_tp2_register_engine(const SymTp2EngineInfo& info) {
+    assert(info.engine == rt.engine && info.rank == rt.device);
+    rt.tp_registered = true;
+}
+void sym_tp2_unregister_engine(Engine*) { rt.tp_registered = false; }
+void sym_tp2_update_engine_stream(Engine* e, void* stream) { assert(e == rt.engine && stream == e->st_); }
+struct ImmaU8Meta {
+    void* base;
+    int n_in, n_out, n_out_padded, orig_type;
+    size_t scales_off, wsums_off, total_bytes;
+};
+struct ImmaU4DenseMeta : ImmaU8Meta {
+    bool is_u3;
+    int asym_group, u8_tail_rows;
+    size_t smooth_off, tail_off, tail_scales_off;
+};
+size_t imma_u8_scales_off(int, int) { return 8; }
+size_t imma_u8_wsums_off(int, int) { return 12; }
+size_t imma_u3_meta_off(int, int) { std::abort(); }
+size_t imma_u4_scales_off(int, int) { std::abort(); }
+size_t imma_u4_wsums_off(int, int) { std::abort(); }
+size_t imma_u4_smooth_off(int, int) { std::abort(); }
+void imma_register_decode_scratch(Engine*, void*, size_t) { std::abort(); }
+void imma_register_u4_dense(const ImmaU4DenseMeta&) { std::abort(); }
+bool tp2_upload_dense_peer(auto...) { std::abort(); }
+void imma_register_u8(const ImmaU8Meta& m) {
+    assert(m.base == rt.engine->dense.data() && m.total_bytes == sizeof(Bytes) && !rt.pending_dst);
+    for (auto v : rt.engine->dense) assert(v == 10 + rt.device);
+    ++rt.registered;
+}
+}
+int g_sym_tp2_open_draft_req = -1;
+bool musa_single_gpu_fastpath_enabled() { return false; }
+bool musa_single_gpu_trim_prompt_enabled() { std::abort(); }
+bool imma_repack_active() { return rt.mode != "no-repack"; }
+@UPLOAD@
+
+void dense_transfer(Engine* e) {
+    struct Tensor { std::string name; int type; } tensor{"dense", 1};
+    auto* t = &tensor;
+    auto* dst_dev = e->dense.data();
+    const size_t out = sizeof(Bytes);
+    std::vector<uint8_t> packed(out, 10 + rt.device);
+    constexpr int n_in = 4, n_out = 2, n_out_pad = 2, local_rows = 2;
+    constexpr bool use_tp2 = false, use_u4 = false, use_u3 = false, use_gr_u4_asym = false, use_smooth_u4 = false;
+    constexpr int eff_gr_u4_asym_group = 0, gr_u4_asym_group = 0;
+    struct { size_t meta_off, tail_off, tail_scales_off; int tail_rows; } asym_lay{};
+    auto pack_slice = [](auto...) { std::abort(); };
+@DENSE@
+}
+void original_engine_load(Engine* e, const Options&) {
+    assert(e == rt.engine && !e->st_ && e->device_ == -1);
+    ++rt.loads;
+    e->st_ = &e->device_;
+    e->device_ = rt.device;
+    dense_transfer(e);
+    constexpr size_t need_total = 32, own_scratch_bytes = 0, max_slot_bytes = 8;
+    constexpr bool need_own_scratch = false;
+    std::array<size_t, 1> trade_sizes{8};
+@ARENA@
+    struct { uint8_t** slot; } L{e->slots};
+    constexpr int p0 = 0, e0 = 2, cnt = 2, sb = 8;
+    constexpr bool permute_experts = true;
+    int inv_perm[] = {1, 0};
+    Bytes host_batch;
+    for (int j = 0; j < 16; ++j) host_batch[j] = 20 + j + rt.device;
+    {
+@PACKED@
+    }
+    for (int j = 0; j < 16; ++j) host_batch[j] = 36 + j + rt.device;
+    {
+@NATIVE@
+    }
+}
+@LOAD@
+
+void run(int device, std::string mode, bool pinned, int committed) {
+    Qwen4 q;
+    Engine other;
+    Engine* e = mode == "other-model" ? &other : &q;
+    e->split_ = mode != "single";
+    rt = Runtime{e, device, mode};
+    try {
+        musa_engine_load(e, Options{});
+        assert(committed == 3);
+    } catch (const std::runtime_error& err) {
+        assert(committed < 3);
+        assert(std::strstr(err.what(), mode == "zero" ? "cudaMemset" : "transfer fault"));
+    }
+    assert(rt.loads == 1 && !rt.pinned && !rt.pending_dst);
+    assert(rt.tp_registered == (mode == "tp"));
+    assert(rt.registered == (committed > 0));
+    int experts = committed > 1 ? (committed - 1) * 2 : 0;
+    assert(e->cached_ == experts && e->exp_at_ == size_t(experts * 8));
+    for (int i = 0; i < 4; ++i) {
+        int phys = i < 2 ? 1 - i : i;
+        assert(e->slots[i] == (i < experts ? e->arena.data() + phys * 8 : nullptr));
+    }
+    for (int j = 0; j < experts * 8; ++j) assert(e->arena[j] == 20 + j + device);
+    if (committed == 3) for (size_t j = 32; j < e->arena.size(); ++j) assert(!e->arena[j]);
+    assert(rt.direct == (pinned ? 0 : 3));
+    assert(rt.barriers == (pinned && mode != "dense" && mode != "zero"));
+    assert(rt.submitted == (!pinned ? 0 : mode == "packed" ? 2 : committed < 2 ? 1 : 3));
+    // Same owner just after return or unwind must be outside the load scope.
+    int src = 7, dst = 0;
+    assert(!upload_repacked_weight(e, &dst, &src, sizeof(dst)) && dst == 7);
+    assert(rt.direct == (pinned ? 1 : 4));
+}
+int main(int argc, char** argv) {
+    assert(argc == 2);
+    std::string mode = argv[1];
+    if (mode == "split") {
+        for (int dev : {0, 1}) run(dev, mode, gm::MusaWeightUpload::enabled(), 3);
+    } else if (mode == "dense" || mode == "zero" || mode == "zero-fence" || mode == "packed" || mode == "native") {
+        run(0, mode, true, mode == "dense" ? 0 : mode == "native" ? 2 : 1);
+        run(1, "split", true, 3);
+    } else {
+        run(0, mode, false, 3);
+    }
+}

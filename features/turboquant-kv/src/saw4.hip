@@ -2525,6 +2525,432 @@ void q4_qsa_topk_musa(const float* score, int score_stride,
                        top_blocks, idx_block, static_cast<long long>(pos), at);
     check_launch();
 }
+
+// Wave X138 (Campaign 3): Standalone O-24 0-shfl/0-ballot/0-atomic sparse QSA sibling-tree scorer.
+// Every row t in [0, rows) scores strictly against root pooled blocks [0, nv_root), where
+// nv_root = (p_root + 1) / idx_block, never reading unpooled/stale idx_pool[nv_root].
+__global__ void __launch_bounds__(256, 4)
+q4_qsa_score_sibling_tree_musa_kernel(const float* __restrict__ idx_q, const float* __restrict__ idx_pool,
+                                      float* __restrict__ score, int score_stride, int max_blocks,
+                                      int idx_heads, int idx_dim, int idx_block, long long base_pos,
+                                      const long long* __restrict__ at) {
+    alignas(16) __shared__ float s_red[8][32]; // 1,024 B (<= 3,072 B 4-Cluster cliff)
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int b = int(blockIdx.x) * 8 + warp;
+    const int t = int(blockIdx.y);
+    const bool in_bounds = (b < max_blocks);
+
+    const long long p_root = at ? at[0] : base_pos;
+    const long long nv = (p_root >= 0) ? ((p_root + 1) / idx_block) : 0;
+    const bool valid = in_bounds && (b < nv);
+
+    const float* kb = valid ? (idx_pool + size_t(b) * size_t(idx_dim)) : nullptr;
+    const float* qt = idx_q + size_t(t) * size_t(idx_heads) * size_t(idx_dim);
+#if defined(__MUSA_ARCH__)
+    const float inv_sqrt_d = (idx_dim == 128) ? 0.08838834764831845f : __musa_rsqrt_rn_f(float(idx_dim));
+#else
+    const float inv_sqrt_d = (idx_dim == 128) ? 0.08838834764831845f : rsqrtf(float(idx_dim));
+#endif
+
+    float total = 0.0f;
+    if (idx_dim == 128) {
+        const float4 k4 = valid
+            ? *reinterpret_cast<const float4*>(kb + size_t(lane) * 4u)
+            : float4{0.0f, 0.0f, 0.0f, 0.0f};
+        for (int h = 0; h < idx_heads; ++h) {
+            float d = 0.0f;
+            if (valid) {
+                const float4 q4 = *reinterpret_cast<const float4*>(qt + size_t(h) * 128u + size_t(lane) * 4u);
+                d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+            }
+            s_red[warp][lane] = d;
+            __syncthreads();
+            if (lane == 0 && valid) {
+                const float r = herd::musa_reduce::reduce32_sum_aligned_f4(s_red[warp]);
+                total += (r > 0.0f ? r : 0.0f);
+            }
+            if (h + 1 < idx_heads) __syncthreads();
+        }
+    } else {
+        for (int h = 0; h < idx_heads; ++h) {
+            float d = 0.0f;
+            if (valid) {
+                const float* qh = qt + size_t(h) * size_t(idx_dim);
+                for (int i = lane; i < idx_dim; i += 32) d = fmaf(kb[i], qh[i], d);
+            }
+            s_red[warp][lane] = d;
+            __syncthreads();
+            if (lane == 0 && valid) {
+                const float r = herd::musa_reduce::reduce32_sum_aligned_f4(s_red[warp]);
+                total += (r > 0.0f ? r : 0.0f);
+            }
+            if (h + 1 < idx_heads) __syncthreads();
+        }
+    }
+    if (in_bounds && lane == 0) {
+        score[size_t(t) * size_t(score_stride) + size_t(b)] = valid ? (total * inv_sqrt_d) : -INFINITY;
+    }
+}
+
+// Wave X138 (Campaign 3): Standalone O-24 0-atomic/0-shfl/0-ballot SWAR radix top-k for sibling-tree.
+// Row qi == 0 selects top_blocks from [0, nv_root) + root tail [nv_root * idx_block .. p_root].
+// Row qi >= 1 selects top_blocks from [0, nv_root) + root tail + ONLY self_slot = p_root + qi
+// (strictly excluding sibling physical slots p_root + 1 .. p_root + qi - 1 and > p_root + qi).
+__global__ void __launch_bounds__(256, 4)
+q4_qsa_topk_sibling_tree_musa_kernel(const float* __restrict__ score, int score_stride,
+                                     int32_t* __restrict__ sel_ids, int sel_cap, int32_t* __restrict__ sel_count,
+                                     int top_blocks, int idx_block, long long base_pos,
+                                     const long long* __restrict__ at) {
+    __shared__ union {
+        struct {
+            alignas(16) uint32_t lo[256];
+            alignas(16) uint32_t hi[256];
+        } h;
+        struct {
+            alignas(16) int a[256];
+            alignas(16) int b[256];
+        } scan;
+        int32_t sel_b[512];
+    } sm;
+    __shared__ union {
+        alignas(16) uint32_t blk[32];
+        struct {
+            int wsum_a[8];
+            int wsum_b[8];
+        } ps;
+    } aux;
+    __shared__ int s_hist[16];
+    __shared__ int s_digit;
+    __shared__ int s_above;
+    __shared__ int s_done;
+
+    const int qi = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const long long p_root = at ? at[0] : base_pos;
+    const int n_kv_root = (p_root >= 0) ? int(p_root + 1) : 0;
+    const int nv = n_kv_root / idx_block;
+    const int n_tail = n_kv_root - nv * idx_block;
+    const bool has_self = (qi > 0);
+    const int32_t self_slot = int32_t(p_root + static_cast<long long>(qi));
+    int32_t* out = sel_ids + size_t(qi) * size_t(sel_cap);
+
+    if (top_blocks <= 0) {
+        for (int idx = tid; idx < n_tail; idx += 256) {
+            if (idx < sel_cap) out[idx] = nv * idx_block + idx;
+        }
+        if (has_self && tid == 0 && n_tail < sel_cap) {
+            out[n_tail] = self_slot;
+        }
+        if (tid == 0) {
+            const int cnt = n_tail + (has_self ? 1 : 0);
+            sel_count[qi] = (cnt < sel_cap) ? cnt : sel_cap;
+        }
+        return;
+    }
+    if (nv <= top_blocks) {
+        for (int j = tid; j < n_kv_root; j += 256) {
+            if (j < sel_cap) out[j] = j;
+        }
+        if (has_self && tid == 0 && n_kv_root < sel_cap) {
+            out[n_kv_root] = self_slot;
+        }
+        if (tid == 0) {
+            const int cnt = n_kv_root + (has_self ? 1 : 0);
+            sel_count[qi] = (cnt < sel_cap) ? cnt : sel_cap;
+        }
+        return;
+    }
+
+    const float* sc = score + size_t(qi) * size_t(score_stride);
+    const int per = (nv + 255) / 256;
+    const int b0 = tid * per;
+    const int b1 = (b0 + per < nv) ? (b0 + per) : nv;
+    const int cnt_local = (b1 > b0) ? (b1 - b0) : 0;
+
+    const bool cached = (per <= 4);
+    uint32_t k0 = 0u, k1 = 0u, k2 = 0u, k3 = 0u;
+    if (cached) {
+        if (cnt_local > 0) k0 = q4_qsa_order_key_musa(sc[b0 + 0]);
+        if (cnt_local > 1) k1 = q4_qsa_order_key_musa(sc[b0 + 1]);
+        if (cnt_local > 2) k2 = q4_qsa_order_key_musa(sc[b0 + 2]);
+        if (cnt_local > 3) k3 = q4_qsa_order_key_musa(sc[b0 + 3]);
+    }
+    auto get_key = [&](int j) -> uint32_t {
+        if (cached) {
+            if (j == 0) return k0;
+            if (j == 1) return k1;
+            if (j == 2) return k2;
+            return k3;
+        }
+        return q4_qsa_order_key_musa(sc[b0 + j]);
+    };
+
+    uint32_t prefix = 0u;
+    int above = 0;
+#pragma unroll 1
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        const uint32_t hi_mask = (shift == 28) ? 0u : (0xffffffffu << (shift + 4));
+        const uint32_t pref_hi = prefix & hi_mask;
+#pragma unroll 1
+        for (int j0 = 0; j0 < per; j0 += 7) {
+            uint32_t h_lo = 0u;
+            uint32_t h_hi = 0u;
+            const int j_end = (j0 + 7 < per) ? (j0 + 7) : per;
+#pragma unroll 1
+            for (int j = j0; j < j_end; ++j) {
+                if (j < cnt_local) {
+                    const uint32_t k = get_key(j);
+                    if ((k & hi_mask) == pref_hi) {
+                        const uint32_t d = (k >> shift) & 15u;
+                        if (d < 8u) h_lo += 1u << (d << 2);
+                        else        h_hi += 1u << ((d - 8u) << 2);
+                    }
+                }
+            }
+            sm.h.lo[tid] = h_lo;
+            sm.h.hi[tid] = h_hi;
+            __syncthreads();
+
+            if (tid < 32) {
+                const int blk = tid >> 2;
+                const int grp = tid & 3;
+                const uint32_t* src = (grp < 2) ? (sm.h.lo + (blk << 5)) : (sm.h.hi + (blk << 5));
+                uint32_t acc = 0u;
+                if ((grp & 1) == 0) {
+#pragma unroll
+                    for (int u = 0; u < 32; u += 4) {
+                        const uint32_t w0 = src[u + 0];
+                        const uint32_t w1 = src[u + 1];
+                        const uint32_t w2 = src[u + 2];
+                        const uint32_t w3 = src[u + 3];
+                        acc += (w0 & 0x0F0F0F0Fu) + (w1 & 0x0F0F0F0Fu)
+                             + (w2 & 0x0F0F0F0Fu) + (w3 & 0x0F0F0F0Fu);
+                    }
+                } else {
+#pragma unroll
+                    for (int u = 0; u < 32; u += 4) {
+                        const uint32_t w0 = src[u + 0];
+                        const uint32_t w1 = src[u + 1];
+                        const uint32_t w2 = src[u + 2];
+                        const uint32_t w3 = src[u + 3];
+                        acc += ((w0 >> 4) & 0x0F0F0F0Fu) + ((w1 >> 4) & 0x0F0F0F0Fu)
+                             + ((w2 >> 4) & 0x0F0F0F0Fu) + ((w3 >> 4) & 0x0F0F0F0Fu);
+                    }
+                }
+                aux.blk[tid] = acc;
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                const bool first_chunk = (j0 == 0);
+#pragma unroll
+                for (int grp = 0; grp < 4; ++grp) {
+                    uint32_t e16 = 0u;
+                    uint32_t o16 = 0u;
+#pragma unroll
+                    for (int b = 0; b < 8; ++b) {
+                        const uint32_t v = aux.blk[(b << 2) + grp];
+                        e16 += v & 0x00FF00FFu;
+                        o16 += (v >> 8) & 0x00FF00FFu;
+                    }
+                    const int base_bin = ((grp >> 1) << 3) | (grp & 1);
+                    const int c0 = int(e16 & 0xFFFFu);
+                    const int c2 = int(o16 & 0xFFFFu);
+                    const int c4 = int(e16 >> 16);
+                    const int c6 = int(o16 >> 16);
+                    if (first_chunk) {
+                        s_hist[base_bin + 0] = c0;
+                        s_hist[base_bin + 2] = c2;
+                        s_hist[base_bin + 4] = c4;
+                        s_hist[base_bin + 6] = c6;
+                    } else {
+                        s_hist[base_bin + 0] += c0;
+                        s_hist[base_bin + 2] += c2;
+                        s_hist[base_bin + 4] += c4;
+                        s_hist[base_bin + 6] += c6;
+                    }
+                }
+                if (j_end >= per) {
+                    int cum = above;
+                    int d = 15;
+                    for (; d > 0; --d) {
+                        if (cum + s_hist[d] >= top_blocks) break;
+                        cum += s_hist[d];
+                    }
+                    s_digit = d;
+                    const uint32_t next_prefix = prefix | (uint32_t(d) << shift);
+                    if (shift > 0 && (cum + s_hist[d] == top_blocks) && next_prefix > 0u) {
+                        s_done = 1;
+                        s_above = top_blocks;
+                    } else {
+                        s_done = 0;
+                        s_above = cum;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (s_done != 0) {
+            prefix = (prefix | (uint32_t(s_digit) << shift)) - 1u;
+            above = top_blocks;
+            break;
+        }
+        prefix |= uint32_t(s_digit) << shift;
+        above = s_above;
+    }
+
+    const uint32_t thr = prefix;
+    const int eq_budget = top_blocks - above;
+    int gt = 0;
+    int eq = 0;
+#pragma unroll 1
+    for (int j = 0; j < cnt_local; ++j) {
+        const uint32_t k = get_key(j);
+        if (k > thr) ++gt;
+        else if (k == thr) ++eq;
+    }
+
+    sm.scan.a[tid] = gt;
+    sm.scan.b[tid] = eq;
+    __syncthreads();
+    if (lane == 0) {
+        int ag = 0;
+        int ae = 0;
+        const int base_i = wave * 32;
+#pragma unroll 1
+        for (int i = 0; i < 32; ++i) {
+            const int g = sm.scan.a[base_i + i];
+            const int e = sm.scan.b[base_i + i];
+            sm.scan.a[base_i + i] = ag;
+            sm.scan.b[base_i + i] = ae;
+            ag += g;
+            ae += e;
+        }
+        aux.ps.wsum_a[wave] = ag;
+        aux.ps.wsum_b[wave] = ae;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int ag = 0;
+        int ae = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int g = aux.ps.wsum_a[w];
+            const int e = aux.ps.wsum_b[w];
+            aux.ps.wsum_a[w] = ag;
+            aux.ps.wsum_b[w] = ae;
+            ag += g;
+            ae += e;
+        }
+    }
+    __syncthreads();
+
+    const int excl_gt = sm.scan.a[tid] + aux.ps.wsum_a[wave];
+    const int excl_eq = sm.scan.b[tid] + aux.ps.wsum_b[wave];
+    int eq_left = eq_budget - excl_eq;
+    if (eq_left < 0) eq_left = 0;
+    if (eq_left > eq) eq_left = eq;
+    const int prev_eq_used = (excl_eq < eq_budget) ? excl_eq : eq_budget;
+    int blk_pos = excl_gt + prev_eq_used;
+    const int base_sel = top_blocks * idx_block;
+
+    if (top_blocks <= 512) {
+        __syncthreads();
+#pragma unroll 1
+        for (int j = 0; j < cnt_local; ++j) {
+            const uint32_t k = get_key(j);
+            const int b = b0 + j;
+            if (k > thr) {
+                sm.sel_b[blk_pos++] = b;
+            } else if (k == thr && eq_left > 0) {
+                --eq_left;
+                sm.sel_b[blk_pos++] = b;
+            }
+        }
+        __syncthreads();
+        const int write_sel = (base_sel < sel_cap) ? base_sel : sel_cap;
+        if (idx_block == 4) {
+            for (int idx = tid; idx < write_sel; idx += 256) {
+                out[idx] = (sm.sel_b[idx >> 2] << 2) + (idx & 3);
+            }
+        } else {
+            for (int idx = tid; idx < write_sel; idx += 256) {
+                const int sbi = idx / idx_block;
+                out[idx] = sm.sel_b[sbi] * idx_block + (idx - sbi * idx_block);
+            }
+        }
+    } else {
+        int wpos = blk_pos * idx_block;
+#pragma unroll 1
+        for (int j = 0; j < cnt_local; ++j) {
+            const uint32_t k = get_key(j);
+            const int b = b0 + j;
+            if (k > thr) {
+                for (int c = 0; c < idx_block; ++c) {
+                    if (wpos < sel_cap) out[wpos] = b * idx_block + c;
+                    ++wpos;
+                }
+            } else if (k == thr && eq_left > 0) {
+                --eq_left;
+                for (int c = 0; c < idx_block; ++c) {
+                    if (wpos < sel_cap) out[wpos] = b * idx_block + c;
+                    ++wpos;
+                }
+            }
+        }
+    }
+    for (int idx = tid; idx < n_tail; idx += 256) {
+        if (base_sel + idx < sel_cap) {
+            out[base_sel + idx] = nv * idx_block + idx;
+        }
+    }
+    if (has_self && tid == 0 && (base_sel + n_tail) < sel_cap) {
+        out[base_sel + n_tail] = self_slot;
+    }
+    if (tid == 0) {
+        const int cnt = base_sel + n_tail + (has_self ? 1 : 0);
+        sel_count[qi] = (cnt < sel_cap) ? cnt : sel_cap;
+    }
+}
+
+void q4_qsa_score_sibling_tree_musa(const float* idx_q, const float* idx_pool,
+                                    float* score, int score_stride, int max_blocks,
+                                    int idx_heads, int idx_dim, int idx_block,
+                                    int64_t base_pos, int rows, const long long* at, void* stream) {
+    if ((rows != 3 && rows != 4) || max_blocks <= 0 || !idx_q || !idx_pool || !score ||
+        score_stride < max_blocks || idx_heads <= 0 || idx_dim <= 0 || idx_block <= 0 ||
+        (!at && base_pos < 0)) {
+        std::fprintf(stderr, "SAW4: invalid q4_qsa_score_sibling_tree_musa arguments (rows=%d)\n", rows);
+        std::abort();
+    }
+    const unsigned gx = unsigned((max_blocks + 7) / 8);
+    hipLaunchKernelGGL(q4_qsa_score_sibling_tree_musa_kernel,
+                       dim3(gx, unsigned(rows)), dim3(256), 0,
+                       reinterpret_cast<hipStream_t>(stream),
+                       idx_q, idx_pool, score, score_stride, max_blocks,
+                       idx_heads, idx_dim, idx_block, static_cast<long long>(base_pos), at);
+    check_launch();
+}
+
+void q4_qsa_topk_sibling_tree_musa(const float* score, int score_stride,
+                                   int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                                   int top_blocks, int idx_block,
+                                   int64_t base_pos, int rows, const long long* at, void* stream) {
+    if ((rows != 3 && rows != 4) || !score || !sel_ids || !sel_count ||
+        score_stride <= 0 || sel_cap <= 0 || idx_block <= 0 || (!at && base_pos < 0)) {
+        std::fprintf(stderr, "SAW4: invalid q4_qsa_topk_sibling_tree_musa arguments (rows=%d)\n", rows);
+        std::abort();
+    }
+    hipLaunchKernelGGL(q4_qsa_topk_sibling_tree_musa_kernel,
+                       dim3(unsigned(rows)), dim3(256), 0,
+                       reinterpret_cast<hipStream_t>(stream),
+                       score, score_stride, sel_ids, sel_cap, sel_count,
+                       top_blocks, idx_block, static_cast<long long>(base_pos), at);
+    check_launch();
+}
 #endif
 
 #if defined(__HIP_PLATFORM_AMD__)

@@ -32,6 +32,7 @@
 #include <lfm2moe.hpp>
 #include <runtime.hpp>
 #include <qsa_fp16_musa.hpp>
+#include <qsa_sibling_tree.hpp>
 #include <saw4_gpu.hpp>
 #include <turbo3_gpu.hpp>
 #include <turbo4_gpu.hpp>
@@ -950,6 +951,23 @@ bool q4compressed(const Qwen4* e) {
 bool q4_fp16_kv_active(const Qwen4* e) noexcept {
     return e && q4_fp16_kv_env_enabled() && q4compressed(e);
 }
+#if defined(__MUSA_BUILD__)
+struct QsaSiblingTreeArmState {
+    const Qwen4* engine = nullptr;
+    int rows = 0;
+    int64_t base_pos = -1;
+    bool armed = false;
+};
+thread_local QsaSiblingTreeArmState g_q4_sibling_tree_arm{};
+
+inline bool q4_sibling_tree_armed_match(const Qwen4* e, int rows, int64_t* out_base_pos = nullptr) noexcept {
+    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
+    if (!g_q4_sibling_tree_arm.armed || g_q4_sibling_tree_arm.engine != e) return false;
+    if (g_q4_sibling_tree_arm.rows != rows || !herd::qsa_fp16::qsa_sibling_tree_rows_valid(rows)) return false;
+    if (out_base_pos) *out_base_pos = g_q4_sibling_tree_arm.base_pos;
+    return true;
+}
+#endif
 Planes q4_planes(const Qwen4* e) {
     const int width = e->n_kv_ * e->head_dim_;
     if (q4_fp16_kv_active(e)) {
@@ -1494,11 +1512,26 @@ void q4store(Qwen4* e, Qwen4::Block& b, int64_t pos, int n, bool projected) {
         float* y[]{e->kraw_, e->v_};
         if (!e->lin_mixed(w, y, 2, n)) e->lin_pair(b.wk, b.wv, e->xn_, e->kraw_, e->v_, n, e->xq_);
     }
+#if defined(__MUSA_BUILD__)
+    int64_t st_base = pos;
+    const bool sibling_tree_kv = q4_fp16_kv_active(e) && q4_sibling_tree_armed_match(e, n, &st_base);
+    if (sibling_tree_kv && !axes && at) {
+        head_norm_rope_rows(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
+                            e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+    } else
+#endif
     head_norm_rope(e->kraw_, e->head_dim_, fp(b.k_norm), e->k_, e->head_dim_, e->n_kv_, e->n_rot_,
                    e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
 #if defined(__MUSA_BUILD__)
     if (q4_fp16_kv_active(e)) {
         const auto c = q4cache(e, b, e->bound());
+        if (sibling_tree_kv) {
+            herd::qsa_fp16::store_fp16_sibling_tree_musa(
+                e->k_, e->v_,
+                reinterpret_cast<uint16_t*>(c.k), reinterpret_cast<uint16_t*>(c.v),
+                e->n_kv_ * e->head_dim_, st_base >= 0 ? st_base : pos, n, at, nullptr, e->st_);
+            return;
+        }
         herd::qsa_fp16::store_fp16_musa(
             e->k_, e->v_,
             reinterpret_cast<uint16_t*>(c.k), reinterpret_cast<uint16_t*>(c.v),
@@ -1601,27 +1634,49 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
             for (int off = 0; off < n; off += chunk) {
                 const int m = std::min(chunk, n - off);
                 const auto* ai = at ? at + 2 * off : nullptr;
-                if (qsa_fast_topk_on) {
-                    herd::saw4::q4_qsa_score_musa(e->idx_q_ + (row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
-                                                  e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, ai, e->st_);
-                    herd::saw4::q4_qsa_topk_musa(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
-                                                 e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, ai, e->st_);
+                int64_t st_base = pos;
+                const bool sib_sparse = (!batch && row == 0 && off == 0 && m == n &&
+                                         q4_sibling_tree_armed_match(e, n, &st_base));
+                if (sib_sparse) {
+                    herd::saw4::q4_qsa_score_sibling_tree_musa(
+                        e->idx_q_ + (row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
+                        e->idx_heads_, e->idx_dim_, b.idx_block, st_base >= 0 ? st_base : pos, m, ai, e->st_);
+                    herd::saw4::q4_qsa_topk_sibling_tree_musa(
+                        e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
+                        e->qsa_top_blocks(b.idx_block), b.idx_block, st_base >= 0 ? st_base : pos, m, ai, e->st_);
                 } else {
-                    q4_qsa_score(e->idx_q_ + (row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
-                                 e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, e->st_, ai);
-                    q4_qsa_topk(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
-                                e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, e->st_, ai);
+                    if (qsa_fast_topk_on) {
+                        herd::saw4::q4_qsa_score_musa(e->idx_q_ + (row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
+                                                      e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, ai, e->st_);
+                        herd::saw4::q4_qsa_topk_musa(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
+                                                     e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, ai, e->st_);
+                    } else {
+                        q4_qsa_score(e->idx_q_ + (row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
+                                     e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, e->st_, ai);
+                        q4_qsa_topk(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
+                                    e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, e->st_, ai);
+                    }
                 }
                 const bool try_ph128_sel = (out_ph128_done != nullptr && !e->opt_.dump && row == 0 && !batch && off == 0 && m == n &&
                                             q4_can_perhead128_wo(e, b, n));
                 bool ph_done = false;
-                herd::qsa_fp16::attend_fp16_selected_musa(
-                    q + off * hq, k_fp16, v_fp16,
-                    e->qsa_sel_ids_, e->qsa_sel_count_, e->qsa_sel_cap_,
-                    pos + off, m, ai, out + off * hq,
-                    heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_,
-                    try_ph128_sel ? e->qg_ : nullptr, try_ph128_sel ? e->q8_ : nullptr,
-                    try_ph128_sel ? &ph_done : nullptr);
+                if (sib_sparse) {
+                    herd::qsa_fp16::attend_fp16_selected_sibling_tree_musa(
+                        q + off * hq, k_fp16, v_fp16,
+                        e->qsa_sel_ids_, e->qsa_sel_count_, e->qsa_sel_cap_,
+                        st_base >= 0 ? st_base : pos, m, ai, out + off * hq,
+                        heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_,
+                        try_ph128_sel ? e->qg_ : nullptr, try_ph128_sel ? e->q8_ : nullptr,
+                        try_ph128_sel ? &ph_done : nullptr);
+                } else {
+                    herd::qsa_fp16::attend_fp16_selected_musa(
+                        q + off * hq, k_fp16, v_fp16,
+                        e->qsa_sel_ids_, e->qsa_sel_count_, e->qsa_sel_cap_,
+                        pos + off, m, ai, out + off * hq,
+                        heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_,
+                        try_ph128_sel ? e->qg_ : nullptr, try_ph128_sel ? e->q8_ : nullptr,
+                        try_ph128_sel ? &ph_done : nullptr);
+                }
                 if (ph_done) {
                     herd_imma_arm_pending_perhead128(e->att_, e->q8_, int(b.wo.n_in), n, e->st_);
                     *out_ph128_done = true;
@@ -1639,6 +1694,20 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
         const bool try_ph128_dec = (out_ph128_done != nullptr && !e->opt_.dump && row == 0 && !batch &&
                                     q4_can_perhead128_wo(e, b, n));
         bool ph_done = false;
+        int64_t st_base = pos;
+        if (!batch && row == 0 && q4_sibling_tree_armed_match(e, n, &st_base)) {
+            herd::qsa_fp16::attend_fp16_dense_sibling_tree_musa(
+                q, k_fp16, v_fp16, out, heads, kv, st_base >= 0 ? st_base : pos, n,
+                e->attn_scale_, e->st_, e->score_, int(e->score_floats_ / heads), at, room,
+                try_ph128_dec ? e->qg_ : nullptr, try_ph128_dec ? e->q8_ : nullptr,
+                try_ph128_dec ? &ph_done : nullptr);
+            if (ph_done) {
+                herd_imma_arm_pending_perhead128(e->att_, e->q8_, int(b.wo.n_in), n, e->st_);
+                *out_ph128_done = true;
+            }
+            q4trace("fp16-sibling-tree", il, n, false, batch);
+            return;
+        }
         herd::qsa_fp16::attend_fp16_dense_musa(
             q, k_fp16, v_fp16, out, heads, kv, pos, n, false,
             e->attn_scale_, e->st_, e->score_, int(e->score_floats_ / heads), at, room,
@@ -2778,7 +2847,22 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
             const Cache c = q4cache(e, b, e->bound());
             if (q4_fp16_kv_active(e)) {
                 const bool fuse_idx_q = (b.idx_block > 0 && sparse && !axes && e->idx_dim_ == 128 && e->idx_heads_ > 0);
-                if (n == 1) {
+                int64_t st_base = pos;
+                if (!axes && q4_sibling_tree_armed_match(e, n, &st_base)) {
+                    herd::qsa_fp16::q4_prep_fp16_sibling_tree_musa(
+                        e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
+                        reinterpret_cast<uint16_t*>(c.k), reinterpret_cast<uint16_t*>(c.v),
+                        b.idx_block > 0 ? e->idx_kraw_ : nullptr,
+                        b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+                        b.idx_block > 0 ? b.idx_raw_ring : nullptr,
+                        b.idx_block > 0 ? b.idx_pool : nullptr,
+                        b.idx_block, e->n_rot_, e->theta_scale_, st_base >= 0 ? st_base : pos, first,
+                        n, e->rms_eps_, at, e->st_, e->n_head_, e->n_kv_,
+                        fuse_idx_q ? e->idx_qraw_ : nullptr,
+                        fuse_idx_q ? fp(b.idx_q_norm) : nullptr,
+                        fuse_idx_q ? e->idx_q_ : nullptr,
+                        fuse_idx_q ? e->idx_heads_ : 0);
+                } else if (n == 1) {
                     herd::qsa_fp16::q4_prep_fp16_musa(
                         e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
                         reinterpret_cast<uint16_t*>(c.k), reinterpret_cast<uint16_t*>(c.v),
@@ -2808,9 +2892,15 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
                         fuse_idx_q ? e->idx_heads_ : 0, false);
                 }
                 if (sparse && !fuse_idx_q) {
-                    head_norm_rope(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_,
-                                   e->idx_heads_, e->n_rot_, e->theta_scale_, first, n, e->rms_eps_,
-                                   e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
+                    if (at && q4_sibling_tree_armed_match(e, n, &st_base)) {
+                        head_norm_rope_rows(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_,
+                                            e->idx_heads_, e->n_rot_, e->theta_scale_, n, e->rms_eps_,
+                                            e->st_, e->sections_, at + 1);
+                    } else {
+                        head_norm_rope(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_,
+                                       e->idx_heads_, e->n_rot_, e->theta_scale_, first, n, e->rms_eps_,
+                                       e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
+                    }
                 }
                 bool ph128_done = false;
                 q4apply(e, b, c, e->bound(), il, 0, pos, n, at, room, b.idx_pool, sparse, false, false,
@@ -2863,13 +2953,34 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
         }
     }
 #endif
+#if defined(__MUSA_BUILD__)
+    int64_t st_fb_base = pos;
+    const bool sibling_tree_fb = !axes && at && q4_fp16_kv_active(e) && q4_sibling_tree_armed_match(e, n, &st_fb_base);
+#endif
     if (b.idx_block > 0) {
-        e->idx_store_pool(b, pos, n);
+#if defined(__MUSA_BUILD__)
+        if (sibling_tree_fb)
+            e->idx_store_pool(b, st_fb_base >= 0 ? st_fb_base : pos, 1);
+        else
+#endif
+            e->idx_store_pool(b, pos, n);
         if (sparse)
+#if defined(__MUSA_BUILD__)
+            if (sibling_tree_fb)
+                head_norm_rope_rows(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_, e->idx_heads_,
+                                    e->n_rot_, e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+            else
+#endif
             head_norm_rope(e->idx_qraw_, e->idx_dim_, fp(b.idx_q_norm), e->idx_q_, e->idx_dim_, e->idx_heads_,
                            e->n_rot_, e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes,
                            e->sections_, at ? at + 1 : nullptr);
     }
+#if defined(__MUSA_BUILD__)
+    if (sibling_tree_fb)
+        head_norm_rope_rows(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
+                            e->theta_scale_, n, e->rms_eps_, e->st_, e->sections_, at + 1);
+    else
+#endif
     head_norm_rope(e->qg_, 2 * e->head_dim_, fp(b.q_norm), e->q_, e->head_dim_, e->n_head_, e->n_rot_,
                    e->theta_scale_, first, n, e->rms_eps_, e->st_, nullptr, axes, e->sections_, at ? at + 1 : nullptr);
     q4store(e, b, pos, n, projected);
@@ -4431,6 +4542,158 @@ extern "C" __attribute__((visibility("default"))) void herd_q4_drw2b_attend_sub(
     }
     if (ph128_done) e->lin(b.wo, e->att_, e->ao_, sub_m);
     else q4project_out(e, b, sub_m);
+}
+
+// Campaign 3: C ABI exports for 1-Step Top-2/Top-3 Sibling-Tree MTP (rows == 3 or rows == 4).
+// Default OFF + fail-closed via HERD_MUSA_QSA_SIBLING_TREE=1; zero overhead on default path.
+extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_enabled() noexcept {
+    return herd::qsa_fp16::qsa_sibling_tree_env_enabled();
+}
+
+extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_supported(
+    const void* engine_ptr, int rows) noexcept {
+    if (!engine_ptr || !herd::qsa_fp16::qsa_sibling_tree_rows_valid(rows)) return false;
+    const auto* e = dynamic_cast<const strata::poly::Qwen4*>(
+        static_cast<const strata::poly::Engine*>(engine_ptr));
+    if (!e || !q4_fp16_kv_active(e)) return false;
+    return e->head_dim_ == 256 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_);
+}
+
+extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_arm(
+    void* engine_ptr, int rows, int64_t base_pos) noexcept {
+    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
+    if (!herd_q4_fp16_sibling_tree_supported(engine_ptr, rows)) return false;
+    const auto* e = dynamic_cast<const strata::poly::Qwen4*>(
+        static_cast<const strata::poly::Engine*>(engine_ptr));
+    g_q4_sibling_tree_arm.engine = e;
+    g_q4_sibling_tree_arm.rows = rows;
+    g_q4_sibling_tree_arm.base_pos = base_pos;
+    g_q4_sibling_tree_arm.armed = true;
+    return true;
+}
+
+extern "C" __attribute__((visibility("default"))) void herd_q4_fp16_sibling_tree_disarm(
+    void* engine_ptr) noexcept {
+    if (!engine_ptr || g_q4_sibling_tree_arm.engine ==
+        dynamic_cast<const strata::poly::Qwen4*>(static_cast<const strata::poly::Engine*>(engine_ptr))) {
+        g_q4_sibling_tree_arm = QsaSiblingTreeArmState{};
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_prep(
+    void* engine_ptr, int il, int64_t base_pos, int rows) noexcept {
+    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
+    if (!engine_ptr || !herd::qsa_fp16::qsa_sibling_tree_rows_valid(rows)) return false;
+    try {
+        auto* e = dynamic_cast<Qwen4*>(static_cast<Engine*>(engine_ptr));
+        if (!e || !q4_fp16_kv_active(e) || e->rows_of_) return false;
+        if (il < 0 || il >= int(e->blocks_.size())) return false;
+        auto& b = e->blocks_[size_t(il)];
+        if (b.gdn || e->head_dim_ != 256 || !q4_prep5in1_heads_ok(e->n_head_, e->n_kv_)) return false;
+        if (e->buf_rows_ < rows || !e->qg_ || !e->q_ || !e->kraw_ || !e->v_) return false;
+        int64_t first0 = 0;
+        const auto* axes = e->turns(base_pos, rows, &first0);
+        if (axes) return false;
+        const auto* at = e->recording_ ? e->at_ : nullptr;
+        const int seq = e->bound();
+        const Cache c = q4cache(e, b, seq);
+        herd::qsa_fp16::q4_prep_fp16_sibling_tree_musa(
+            e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
+            reinterpret_cast<uint16_t*>(c.k), reinterpret_cast<uint16_t*>(c.v),
+            b.idx_block > 0 ? e->idx_kraw_ : nullptr,
+            b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
+            (b.idx_block > 0 && b.idx_raw_ring) ? static_cast<float*>(e->seq_buf(seq, b.idx_raw_ring)) : nullptr,
+            (b.idx_block > 0 && b.idx_pool) ? static_cast<float*>(e->seq_buf(seq, b.idx_pool)) : nullptr,
+            b.idx_block, e->n_rot_, e->theta_scale_, base_pos, first0, rows, e->rms_eps_,
+            at, e->st_, e->n_head_, e->n_kv_);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_store(
+    const float* k_in, const float* v_in,
+    uint16_t* k_fp16, uint16_t* v_fp16,
+    int width, int64_t base_pos, int rows,
+    const long long* at, const long long* kv_slots, void* stream) noexcept {
+    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
+    if (!k_in || !v_in || !k_fp16 || !v_fp16 || width <= 0 ||
+        !herd::qsa_fp16::qsa_sibling_tree_rows_valid(rows)) return false;
+    try {
+        herd::qsa_fp16::store_fp16_sibling_tree_musa(
+            k_in, v_in, k_fp16, v_fp16, width, base_pos, rows, at, kv_slots, stream);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_attend_dense(
+    const float* query, const uint16_t* k_fp16, const uint16_t* v_fp16,
+    float* output, int heads, int kv_heads,
+    int64_t base_pos, int rows, float scale, void* stream,
+    float* score, int score_stride, const long long* at, int max_keys,
+    const float* qg_gate, void* ph128_out, bool* out_ph128_done) noexcept {
+    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
+    if (!query || !k_fp16 || !v_fp16 || !output ||
+        !herd::qsa_fp16::qsa_sibling_tree_rows_valid(rows)) return false;
+    try {
+        herd::qsa_fp16::attend_fp16_dense_sibling_tree_musa(
+            query, k_fp16, v_fp16, output, heads, kv_heads, base_pos, rows,
+            scale, stream, score, score_stride, at, max_keys,
+            qg_gate, ph128_out, out_ph128_done);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_compact_kv(
+    void* engine_ptr, int64_t base_pos, int hit_branch) noexcept {
+    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
+    if (!engine_ptr || base_pos < 0 || hit_branch < 1 || hit_branch > 3) return false;
+    try {
+        auto* e = dynamic_cast<Qwen4*>(static_cast<Engine*>(engine_ptr));
+        if (!e || !q4_fp16_kv_active(e)) return false;
+        const int width = e->n_kv_ * e->head_dim_;
+        if (width <= 0) return false;
+        const int64_t dst_pos = base_pos + 1;
+        const int64_t dst_turn = e->turn(dst_pos);
+        const int seq = e->bound();
+        herd::qsa_fp16::Fp16SiblingCompactArgs args{};
+        for (int il = 0; il < int(e->blocks_.size()); ++il) {
+            if (!e->runs(il)) continue;
+            auto& b = e->blocks_[size_t(il)];
+            if (b.gdn) continue;
+            const bool need_pool = (b.idx_block > 0 && (dst_pos % b.idx_block == b.idx_block - 1));
+            if (hit_branch == 1 && !need_pool) continue;
+            const Cache c = q4cache(e, b, seq);
+            const int idx = args.n_layers++;
+            args.k_fp16[idx] = reinterpret_cast<uint16_t*>(c.k);
+            args.v_fp16[idx] = reinterpret_cast<uint16_t*>(c.v);
+            args.idx_raw_ring[idx] = (b.idx_block > 0 && b.idx_raw_ring)
+                ? static_cast<float*>(e->seq_buf(seq, b.idx_raw_ring)) : nullptr;
+            args.idx_pool[idx] = (b.idx_block > 0 && b.idx_pool)
+                ? static_cast<float*>(e->seq_buf(seq, b.idx_pool)) : nullptr;
+            args.idx_k_norm[idx] = b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr;
+            args.idx_block[idx] = b.idx_block;
+            if (args.n_layers == herd::qsa_fp16::Fp16SiblingCompactArgs::kMaxLayers) {
+                herd::qsa_fp16::compact_kv_fp16_sibling_tree_musa(
+                    args, width, base_pos, dst_turn, hit_branch,
+                    e->n_rot_, e->theta_scale_, e->rms_eps_, e->st_);
+                args = herd::qsa_fp16::Fp16SiblingCompactArgs{};
+            }
+        }
+        if (args.n_layers > 0) {
+            herd::qsa_fp16::compact_kv_fp16_sibling_tree_musa(
+                args, width, base_pos, dst_turn, hit_branch,
+                e->n_rot_, e->theta_scale_, e->rms_eps_, e->st_);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 #endif
 

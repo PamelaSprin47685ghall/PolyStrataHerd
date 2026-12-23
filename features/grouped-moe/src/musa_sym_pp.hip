@@ -17,6 +17,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#if defined(__MUSA_BUILD__)
+#include <musa_runtime.h>
+#include "musa_weight_upload.hpp"
+#include <dlfcn.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace herd::grouped_moe {
 namespace {
@@ -2123,7 +2136,7 @@ bool sym_ep2_register(const SymEp2Context& ctx_in,
 
     cudaSetDevice(0);
     if (cudaMalloc(&d_s0, entries0 * sizeof(void*)) != cudaSuccess ||
-        cudaMemcpy(d_s0, h_slots0, entries0 * sizeof(void*), cudaMemcpyHostToDevice) != cudaSuccess) {
+        MusaWeightUpload::copy_pinned(d_s0, h_slots0, entries0 * sizeof(void*)) != cudaSuccess) {
         (void)cudaGetLastError();
         if (d_s0) cudaFree(d_s0);
         cudaSetDevice(prev);
@@ -2131,7 +2144,7 @@ bool sym_ep2_register(const SymEp2Context& ctx_in,
     }
     cudaSetDevice(1);
     if (cudaMalloc(&d_s1, entries1 * sizeof(void*)) != cudaSuccess ||
-        cudaMemcpy(d_s1, h_slots1, entries1 * sizeof(void*), cudaMemcpyHostToDevice) != cudaSuccess) {
+        MusaWeightUpload::copy_pinned(d_s1, h_slots1, entries1 * sizeof(void*)) != cudaSuccess) {
         (void)cudaGetLastError();
         if (d_s1) cudaFree(d_s1);
         cudaSetDevice(0);
@@ -3721,7 +3734,14 @@ bool sym_pp_dev_embed_ensure(int dev, const void* host_tok_embd, uint32_t tok_ty
         rt.dev_tok_failed = true;
         return false;
     }
-    if (cudaMemcpy(d_buf, host_tok_embd, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    const auto copy_emb_h2d = [&]() noexcept -> cudaError_t {
+#if defined(__MUSA_BUILD__)
+        return MusaWeightUpload::copy_pinned(d_buf, host_tok_embd, bytes);
+#else
+        return cudaMemcpy(d_buf, host_tok_embd, bytes, cudaMemcpyHostToDevice);
+#endif
+    };
+    if (copy_emb_h2d() != cudaSuccess) {
         (void)cudaGetLastError();
         (void)cudaFree(d_buf);
         rt.dev_tok_key = host_tok_embd;
@@ -3767,6 +3787,10 @@ sym_pp_graph_ts_kernel(uint64_t* ts_buf, int idx) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         ts_buf[idx] = static_cast<uint64_t>(clock64());
     }
+#if defined(__MUSA_ARCH__)
+    // Wave X83: Keep .has_barrier=true so profiling marks do not inject ~29 us 0->1 barrier-mode flushes.
+    if (blockIdx.x == 0x7fffffffu) __syncthreads();
+#endif
 }
 
 uint64_t* sym_pp_graph_ts_buf(int dev, int cap) noexcept {
@@ -3796,6 +3820,446 @@ bool sym_pp_graph_ts_read(uint64_t* d_buf, uint64_t* h_buf, int n, void* stream)
     if (!d_buf || !h_buf || n <= 0 || !stream) return false;
     if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream)) != cudaSuccess) return false;
     return cudaMemcpy(h_buf, d_buf, size_t(n) * sizeof(uint64_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+// ============================================================================
+// Wave X93 Campaign 1: Controlled CDM CsFence-Skip Overlap Runtime & Bar-Safe Copy Kernel
+// ============================================================================
+
+namespace {
+
+bool parse_cdm_overlap_env(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    std::fprintf(stderr, "FATAL: invalid %s='%s' (expected unset, '', '0', or '1')\n", name, v);
+    std::abort();
+}
+
+bool cdm_overlap_env_on() noexcept {
+    static const bool s_on = parse_cdm_overlap_env("HERD_MUSA_CDM_OVERLAP");
+    return s_on;
+}
+
+bool cdm_overlap_log_on() noexcept {
+    static const bool s_on = parse_cdm_overlap_env("HERD_MUSA_CDM_OVERLAP_LOG");
+    return s_on;
+}
+
+#if defined(__MUSA_BUILD__)
+
+using CdmVfn148Fn = int (*)(void* cmdbuf, void* info);
+
+static constexpr uintptr_t kLibMusaVfn148TargetOff = 0x3410e0ULL;
+
+static CdmVfn148Fn g_cdm_orig_vfn148 = nullptr;
+static std::atomic<bool> g_cdm_have_ok_ret{false};
+static std::atomic<int> g_cdm_ok_ret{0};
+static std::atomic<bool> g_cdm_hook_ready{false};
+static std::once_flag g_cdm_hook_once;
+
+struct CdmThreadSkipState {
+    const uint8_t* mask = nullptr;
+    int len = 0;
+    int bar_idx = 0;
+    int emitted = 0;
+    int skipped = 0;
+    bool active = false;
+};
+
+static thread_local CdmThreadSkipState tl_cdm_skip;
+
+struct CdmExecSkipEntry {
+    std::vector<uint8_t> mask;
+    std::string tag;
+    size_t num_nodes = 0;
+    size_t first_non_kernel = 0;
+    int first_non_kernel_type = -1;
+    int planned_skips = 0;
+    bool first_launch_done = false;
+};
+
+static thread_local CdmExecSkipEntry tl_cdm_pending;
+static thread_local bool tl_cdm_has_pending = false;
+static thread_local void* tl_cdm_launching_exec = nullptr;
+
+struct CdmOverlapRegistry {
+    std::mutex mtx;
+    std::vector<std::pair<const void*, const void*>> disjoint_pairs;
+    std::unordered_map<void*, std::vector<size_t>> marked_edges;
+    std::unordered_map<void*, CdmExecSkipEntry> exec_map;
+};
+
+CdmOverlapRegistry& cdm_reg() noexcept {
+    static CdmOverlapRegistry r;
+    return r;
+}
+
+static int cdm_vfn148_hook(void* cmdbuf, void* info) {
+    if (tl_cdm_skip.active) {
+        int idx = tl_cdm_skip.bar_idx++;
+        if (tl_cdm_skip.mask && idx < tl_cdm_skip.len && tl_cdm_skip.mask[idx] &&
+            g_cdm_have_ok_ret.load(std::memory_order_acquire)) {
+            tl_cdm_skip.skipped++;
+            return g_cdm_ok_ret.load(std::memory_order_relaxed);
+        }
+        tl_cdm_skip.emitted++;
+    }
+    int rc = g_cdm_orig_vfn148(cmdbuf, info);
+    if (!g_cdm_have_ok_ret.load(std::memory_order_relaxed)) {
+        g_cdm_ok_ret.store(rc, std::memory_order_relaxed);
+        g_cdm_have_ok_ret.store(true, std::memory_order_release);
+    }
+    return rc;
+}
+
+struct CdmPhdrProbe {
+    bool found_lib = false;
+    bool fingerprint_ok = false;
+    int patched_slots = 0;
+    uintptr_t base = 0;
+};
+
+static int cdm_phdr_cb(struct dl_phdr_info* info, size_t, void* data) {
+    if (!info->dlpi_name || !std::strstr(info->dlpi_name, "libmusa." "so")) return 0;
+    auto* probe = static_cast<CdmPhdrProbe*>(data);
+    probe->found_lib = true;
+    const uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
+    probe->base = base;
+    void* const target = reinterpret_cast<void*>(base + kLibMusaVfn148TargetOff);
+    // Verify target (base + 0x3410e0) appears in a non-executable PT_LOAD vtable slot (matches verified prototype).
+    bool found_target_slot = false;
+    for (int i = 0; i < info->dlpi_phnum && !found_target_slot; ++i) {
+        if (info->dlpi_phdr[i].p_type != PT_LOAD) continue;
+        if ((info->dlpi_phdr[i].p_flags & PF_X) != 0) continue;
+        const uintptr_t seg_s = base + info->dlpi_phdr[i].p_vaddr;
+        const uintptr_t seg_e = seg_s + info->dlpi_phdr[i].p_memsz;
+        for (uintptr_t p = (seg_s + 7ULL) & ~7ULL; p + sizeof(void*) <= seg_e; p += sizeof(void*)) {
+            if (*reinterpret_cast<void* const*>(p) == target) {
+                found_target_slot = true;
+                break;
+            }
+        }
+    }
+    if (!found_target_slot) return 1;
+
+    probe->fingerprint_ok = true;
+    g_cdm_orig_vfn148 = reinterpret_cast<CdmVfn148Fn>(target);
+
+    const long pgsz = sysconf(_SC_PAGESIZE);
+    if (pgsz <= 0) return 1;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type != PT_LOAD) continue;
+        if ((info->dlpi_phdr[i].p_flags & PF_X) != 0) continue;
+        const uintptr_t seg_s = base + info->dlpi_phdr[i].p_vaddr;
+        const uintptr_t seg_e = seg_s + info->dlpi_phdr[i].p_memsz;
+        for (uintptr_t p = (seg_s + 7ULL) & ~7ULL; p + sizeof(void*) <= seg_e; p += sizeof(void*)) {
+            if (*reinterpret_cast<void* const*>(p) == target) {
+                const uintptr_t page = p & ~static_cast<uintptr_t>(pgsz - 1);
+                if (mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(pgsz), PROT_READ | PROT_WRITE) == 0) {
+                    *reinterpret_cast<void**>(p) = reinterpret_cast<void*>(&cdm_vfn148_hook);
+                    probe->patched_slots++;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+bool ensure_cdm_hook_ready() noexcept {
+    if (!cdm_overlap_env_on()) return false;
+    std::call_once(g_cdm_hook_once, []() {
+        void* h = dlopen("libmusa.so.1", RTLD_LAZY | RTLD_NOLOAD);
+        if (!h) h = dlopen("libmusa.so.1", RTLD_LAZY);
+        (void)h;
+        CdmPhdrProbe probe{};
+        dl_iterate_phdr(cdm_phdr_cb, &probe);
+        if (probe.fingerprint_ok && probe.patched_slots > 0) {
+            g_cdm_hook_ready.store(true, std::memory_order_release);
+            if (cdm_overlap_log_on()) {
+                std::fprintf(stderr, "[cdm-overlap] hook ready: base=0x%lx patched=%d slots\n",
+                             static_cast<unsigned long>(probe.base), probe.patched_slots);
+            }
+        } else {
+            g_cdm_hook_ready.store(false, std::memory_order_release);
+            std::fprintf(stderr,
+                         "[cdm-overlap] fingerprint mismatch (found=%d fp_ok=%d patched=%d); fail-closed disabled\n",
+                         probe.found_lib ? 1 : 0, probe.fingerprint_ok ? 1 : 0, probe.patched_slots);
+        }
+    });
+    return g_cdm_hook_ready.load(std::memory_order_acquire);
+}
+
+#endif // defined(__MUSA_BUILD__)
+
+} // namespace
+
+bool musa_cdm_overlap_enabled() noexcept {
+#if defined(__MUSA_BUILD__)
+    return ensure_cdm_hook_ready();
+#else
+    return false;
+#endif
+}
+
+void musa_cdm_overlap_register_disjoint_pair(const void* fn_prev, const void* fn_next) noexcept {
+#if defined(__MUSA_BUILD__)
+    if (!fn_prev || !fn_next) return;
+    auto& r = cdm_reg();
+    std::lock_guard<std::mutex> lk(r.mtx);
+    for (const auto& kv : r.disjoint_pairs) {
+        if (kv.first == fn_prev && kv.second == fn_next) return;
+    }
+    r.disjoint_pairs.emplace_back(fn_prev, fn_next);
+#else
+    (void)fn_prev;
+    (void)fn_next;
+#endif
+}
+
+void musa_cdm_overlap_mark_disjoint_next(void* stream) noexcept {
+#if defined(__MUSA_BUILD__)
+    if (!stream || !ensure_cdm_hook_ready()) return;
+    musaStreamCaptureStatus st_cap = musaStreamCaptureStatusNone;
+    unsigned long long cap_id = 0;
+    musaGraph_t cap_graph = nullptr;
+    const musaGraphNode_t* deps = nullptr;
+    size_t num_deps = 0;
+    if (musaStreamGetCaptureInfo_v2(static_cast<musaStream_t>(stream), &st_cap, &cap_id, &cap_graph,
+                                    &deps, &num_deps) != musaSuccess ||
+        st_cap != musaStreamCaptureStatusActive || !cap_graph) {
+        return;
+    }
+    size_t n_nodes = 0;
+    if (musaGraphGetNodes(cap_graph, nullptr, &n_nodes) != musaSuccess || n_nodes < 1) {
+        return;
+    }
+    auto& r = cdm_reg();
+    std::lock_guard<std::mutex> lk(r.mtx);
+    r.marked_edges[static_cast<void*>(cap_graph)].push_back(n_nodes - 1);
+#else
+    (void)stream;
+#endif
+}
+
+void musa_cdm_overlap_begin_instantiate(void* graph, const char* tag) noexcept {
+#if defined(__MUSA_BUILD__)
+    tl_cdm_skip = CdmThreadSkipState{};
+    tl_cdm_has_pending = false;
+    if (!graph || !ensure_cdm_hook_ready()) return;
+
+    musaGraph_t g = static_cast<musaGraph_t>(graph);
+    size_t num_nodes = 0;
+    if (musaGraphGetNodes(g, nullptr, &num_nodes) != musaSuccess || num_nodes < 2) return;
+
+    std::vector<musaGraphNode_t> nodes(num_nodes, nullptr);
+    if (musaGraphGetNodes(g, &nodes[0], &num_nodes) != musaSuccess || num_nodes < 2) return;
+
+    std::vector<musaGraphNodeType> types(num_nodes, musaGraphNodeTypeEmpty);
+    std::vector<const void*> funcs(num_nodes, nullptr);
+    size_t first_non_kernel = num_nodes;
+    for (size_t i = 0; i < num_nodes; ++i) {
+        if (musaGraphNodeGetType(nodes[i], &types[i]) != musaSuccess) {
+            first_non_kernel = std::min(first_non_kernel, i);
+            continue;
+        }
+        if (types[i] == musaGraphNodeTypeKernel) {
+            musaKernelNodeParams kp{};
+            if (musaGraphKernelNodeGetParams(nodes[i], &kp) == musaSuccess) {
+                funcs[i] = kp.func;
+            }
+        } else {
+            first_non_kernel = std::min(first_non_kernel, i);
+        }
+    }
+
+    std::vector<uint8_t> mask(num_nodes - 1, 0);
+    int planned = 0;
+    {
+        auto& r = cdm_reg();
+        std::lock_guard<std::mutex> lk(r.mtx);
+
+        // 1) Explicit capture-time marked disjoint edges (validated as consecutive kernels before any non-kernel).
+        auto it_m = r.marked_edges.find(graph);
+        if (it_m != r.marked_edges.end()) {
+            for (size_t e : it_m->second) {
+                if (e > 0 && e + 1 < first_non_kernel && types[e] == musaGraphNodeTypeKernel &&
+                    types[e + 1] == musaGraphNodeTypeKernel) {
+                    if (!mask[e]) {
+                        mask[e] = 1;
+                        planned++;
+                    }
+                }
+            }
+            r.marked_edges.erase(it_m);
+        }
+
+        // 2) Registered provably-disjoint adjacent kernel function pointer pairs.
+        if (!r.disjoint_pairs.empty()) {
+            const size_t limit = (first_non_kernel > 1) ? (first_non_kernel - 1) : 0;
+            for (size_t i = 1; i < limit; ++i) {
+                if (!funcs[i] || !funcs[i + 1] || mask[i]) continue;
+                for (const auto& kv : r.disjoint_pairs) {
+                    if (kv.first == funcs[i] && kv.second == funcs[i + 1]) {
+                        mask[i] = 1;
+                        planned++;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (planned <= 0) return;
+
+    tl_cdm_pending.mask = std::move(mask);
+    tl_cdm_pending.tag = tag ? std::string(tag) : std::string("graph");
+    tl_cdm_pending.num_nodes = num_nodes;
+    tl_cdm_pending.first_non_kernel = first_non_kernel;
+    tl_cdm_pending.first_non_kernel_type = (first_non_kernel < num_nodes) ? static_cast<int>(types[first_non_kernel]) : -1;
+    tl_cdm_pending.planned_skips = planned;
+    tl_cdm_pending.first_launch_done = false;
+    tl_cdm_has_pending = true;
+
+    tl_cdm_skip.mask = tl_cdm_pending.mask.data();
+    tl_cdm_skip.len = static_cast<int>(tl_cdm_pending.mask.size());
+    tl_cdm_skip.bar_idx = 0;
+    tl_cdm_skip.emitted = 0;
+    tl_cdm_skip.skipped = 0;
+    tl_cdm_skip.active = true;
+#else
+    (void)graph;
+    (void)tag;
+#endif
+}
+
+void musa_cdm_overlap_end_instantiate(void* graph_exec) noexcept {
+#if defined(__MUSA_BUILD__)
+    const int inst_em = tl_cdm_skip.emitted;
+    const int inst_sk = tl_cdm_skip.skipped;
+    tl_cdm_skip = CdmThreadSkipState{};
+    if (!tl_cdm_has_pending) return;
+    tl_cdm_has_pending = false;
+    if (!graph_exec) return;
+
+    if (cdm_overlap_log_on() && (inst_em > 0 || inst_sk > 0)) {
+        std::fprintf(stderr, "[cdm-overlap] instantiate tag=%s nodes=%zu fnk=%zu(t=%d) planned=%d em=%d sk=%d\n",
+                     tl_cdm_pending.tag.c_str(), tl_cdm_pending.num_nodes,
+                     tl_cdm_pending.first_non_kernel, tl_cdm_pending.first_non_kernel_type,
+                     tl_cdm_pending.planned_skips, inst_em, inst_sk);
+    }
+
+    auto& r = cdm_reg();
+    std::lock_guard<std::mutex> lk(r.mtx);
+    r.exec_map[graph_exec] = std::move(tl_cdm_pending);
+#else
+    (void)graph_exec;
+#endif
+}
+
+void musa_cdm_overlap_before_launch(void* graph_exec) noexcept {
+#if defined(__MUSA_BUILD__)
+    tl_cdm_launching_exec = nullptr;
+    if (!graph_exec || !g_cdm_hook_ready.load(std::memory_order_relaxed)) return;
+    auto& r = cdm_reg();
+    std::lock_guard<std::mutex> lk(r.mtx);
+    auto it = r.exec_map.find(graph_exec);
+    if (it == r.exec_map.end() || it->second.first_launch_done) return;
+    tl_cdm_skip.mask = &it->second.mask[0];
+    tl_cdm_skip.len = static_cast<int>(it->second.mask.size());
+    tl_cdm_skip.bar_idx = 0;
+    tl_cdm_skip.emitted = 0;
+    tl_cdm_skip.skipped = 0;
+    tl_cdm_skip.active = true;
+    tl_cdm_launching_exec = graph_exec;
+#else
+    (void)graph_exec;
+#endif
+}
+
+void musa_cdm_overlap_after_launch(void* graph_exec) noexcept {
+#if defined(__MUSA_BUILD__)
+    if (!tl_cdm_launching_exec || tl_cdm_launching_exec != graph_exec) return;
+    const int em = tl_cdm_skip.emitted;
+    const int sk = tl_cdm_skip.skipped;
+    tl_cdm_skip = CdmThreadSkipState{};
+    tl_cdm_launching_exec = nullptr;
+
+    std::string tag;
+    size_t num_nodes = 0;
+    int planned = 0;
+    {
+        auto& r = cdm_reg();
+        std::lock_guard<std::mutex> lk(r.mtx);
+        auto it = r.exec_map.find(graph_exec);
+        if (it != r.exec_map.end()) {
+            it->second.first_launch_done = true;
+            tag = it->second.tag;
+            num_nodes = it->second.num_nodes;
+            planned = it->second.planned_skips;
+        }
+    }
+    if (cdm_overlap_log_on()) {
+        std::fprintf(stderr, "[cdm-overlap] first-launch tag=%s nodes=%zu planned=%d em=%d sk=%d\n",
+                     tag.c_str(), num_nodes, planned, em, sk);
+    }
+#else
+    (void)graph_exec;
+#endif
+}
+
+void musa_cdm_overlap_destroy_exec(void* graph_exec) noexcept {
+#if defined(__MUSA_BUILD__)
+    if (!graph_exec || !g_cdm_hook_ready.load(std::memory_order_relaxed)) return;
+    auto& r = cdm_reg();
+    std::lock_guard<std::mutex> lk(r.mtx);
+    r.exec_map.erase(graph_exec);
+#else
+    (void)graph_exec;
+#endif
+}
+
+__global__ void __launch_bounds__(256, 4)
+musa_copy_f32_vec4_bar_safe_kernel(float* __restrict__ dst, const float* __restrict__ src, int n_f32) {
+    const int n_vec4 = n_f32 >> 2;
+    const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    const float4* __restrict__ src4 = reinterpret_cast<const float4*>(src);
+    float4* __restrict__ dst4 = reinterpret_cast<float4*>(dst);
+    for (int i = tid; i < n_vec4; i += stride) {
+        dst4[i] = src4[i];
+    }
+    const int tail_base = n_vec4 << 2;
+    const int tail_idx = tail_base + tid;
+    if (tail_idx < n_f32) {
+        dst[tail_idx] = src[tail_idx];
+    }
+#if defined(__MUSA_ARCH__)
+    // Wave X93: Keep .has_barrier=true so replacing D2D MEMCPY does not trigger 0->1 barrier SplitKick.
+    if (blockIdx.x == 0x7fffffffu) __syncthreads();
+#endif
+}
+
+bool musa_gpu1_hn_copy_kernel_enabled() noexcept {
+    static const bool s_on = []() {
+        const char* v = std::getenv("HERD_MUSA_GPU1_HN_COPY_KERNEL");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return s_on;
+}
+
+void musa_launch_copy_f32_vec4_bar_safe(float* dst, const float* src, int n_f32, void* stream) noexcept {
+    if (!dst || !src || n_f32 <= 0 || !stream) return;
+    const int n_vec4 = (n_f32 + 3) >> 2;
+    int blocks = (n_vec4 + 255) >> 8;
+    if (blocks < 1) blocks = 1;
+    if (blocks > 16) blocks = 16;
+    musa_copy_f32_vec4_bar_safe_kernel<<<static_cast<unsigned>(blocks), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        dst, src, n_f32);
+}
+
+const void* musa_copy_f32_vec4_bar_safe_fn_ptr() noexcept {
+    return reinterpret_cast<const void*>(&musa_copy_f32_vec4_bar_safe_kernel);
 }
 
 } // namespace herd::grouped_moe

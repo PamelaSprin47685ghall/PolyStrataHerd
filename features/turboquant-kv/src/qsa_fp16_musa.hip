@@ -1,4 +1,5 @@
 #include "qsa_fp16_musa.hpp"
+#include "qsa_sibling_tree.hpp"
 
 #include <herd_gpu/runtime.hpp>
 #if defined(__MUSA_BUILD__)
@@ -964,6 +965,87 @@ q4_prep_fp16_window_musa_kernel(const float* __restrict__ qg,
 
 template <int N_HEAD = 16, int N_KV = 2>
 __global__ void __launch_bounds__(256, 4)
+q4_prep_fp16_sibling_tree_musa_kernel(const float* __restrict__ qg,
+                                      const float* __restrict__ kraw,
+                                      const float* __restrict__ vraw,
+                                      const float* __restrict__ q_norm,
+                                      const float* __restrict__ k_norm,
+                                      float* __restrict__ q_out,
+                                      uint16_t* __restrict__ k_fp16,
+                                      uint16_t* __restrict__ v_fp16,
+                                      const float* __restrict__ idx_kraw,
+                                      const float* __restrict__ idx_k_norm,
+                                      float* __restrict__ idx_raw_ring,
+                                      float* __restrict__ idx_pool,
+                                      int idx_block,
+                                      int n_rot,
+                                      float theta_scale,
+                                      long long base_pos,
+                                      long long base_turn,
+                                      float eps,
+                                      const long long* __restrict__ at,
+                                      const float* __restrict__ idx_qraw,
+                                      const float* __restrict__ idx_q_norm,
+                                      float* __restrict__ idx_q_out,
+                                      int idx_heads) {
+    constexpr int kKvEnd = N_HEAD + 2 * N_KV;
+    constexpr size_t kQgStride = size_t(N_HEAD) * 512u;
+    constexpr size_t kKvStride = size_t(N_KV) * 256u;
+    constexpr size_t kQOutStride = size_t(N_HEAD) * 256u;
+    __shared__ Q4PrepFp16Smem sm;
+    const int blk = int(blockIdx.x);
+    const int r = int(blockIdx.y);
+    const long long base_slot = at ? at[0] : base_pos;
+    const long long base_trn = at ? at[1] : base_turn;
+    const long long p = base_slot + static_cast<long long>(r);
+    const long long trn = (r == 0) ? base_trn : (base_trn + 1LL);
+    if (blk < N_HEAD) {
+        q4_prep_fp16_body<1, N_HEAD, N_KV>(
+            sm, qg + size_t(r) * kQgStride, nullptr, nullptr, q_norm, nullptr,
+            q_out + size_t(r) * kQOutStride, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+            n_rot, theta_scale, p, p, trn, eps);
+        return;
+    }
+    if (blk < kKvEnd) {
+        q4_prep_fp16_body<2, N_HEAD, N_KV>(
+            sm, nullptr, kraw + size_t(r) * kKvStride, vraw + size_t(r) * kKvStride,
+            nullptr, k_norm, nullptr, k_fp16, v_fp16,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+            n_rot, theta_scale, p, p, trn, eps);
+        return;
+    }
+    const bool has_idx_k = (idx_kraw && idx_block > 0);
+    if (has_idx_k && blk == kKvEnd) {
+        if (r == 0) {
+            q4_prep_fp16_body<3, N_HEAD, N_KV>(
+                sm, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                idx_kraw, idx_kraw, idx_k_norm, idx_raw_ring, idx_pool,
+                idx_block, n_rot, theta_scale, base_slot, base_slot, base_trn, eps);
+        } else if (idx_raw_ring && idx_block <= (kIdxRing - 4)) {
+            const int itid = fp16_fresh_tid();
+            if (itid < kIdxDim) {
+                const long long dst_slot = base_slot + static_cast<long long>(r);
+                idx_raw_ring[size_t(dst_slot & (kIdxRing - 1)) * kIdxDim + size_t(itid)] =
+                    idx_kraw[size_t(r) * kIdxDim + size_t(itid)];
+            }
+        }
+        return;
+    }
+    const int idx_q_base = kKvEnd + (has_idx_k ? 1 : 0);
+    if (idx_qraw && idx_q_out && blk >= idx_q_base && blk < idx_q_base + idx_heads) {
+        const size_t iq_stride = size_t(idx_heads) * kIdxDim;
+        q4_prep_fp16_body<4, N_HEAD, N_KV>(
+            sm, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+            n_rot, theta_scale, p, p, trn, eps,
+            idx_qraw + size_t(r) * iq_stride, idx_q_norm,
+            idx_q_out + size_t(r) * iq_stride, blk - idx_q_base);
+    }
+}
+
+template <int N_HEAD = 16, int N_KV = 2>
+__global__ void __launch_bounds__(256, 4)
 q4_prep_fp16_rows_host4_musa_kernel(const float* __restrict__ qg,
                                     const float* __restrict__ kraw,
                                     const float* __restrict__ vraw,
@@ -1171,14 +1253,130 @@ store_fp16_musa_kernel(const float* __restrict__ k_in,
                        long long pos,
                        const long long* __restrict__ at) {
     const int idx = int(blockIdx.x) * 256 + int(threadIdx.x);
-    if (idx >= width) return;
-    const int r = int(blockIdx.y);
-    const long long dst_pos = at ? at[2 * r] : (pos + r);
-    if (dst_pos < 0) HERD_GPU_TRAP();
-    const size_t src_off = size_t(r) * size_t(width) + size_t(idx);
-    const size_t dst_off = size_t(dst_pos) * size_t(width) + size_t(idx);
-    k_fp16[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(k_in[src_off])));
-    v_fp16[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(v_in[src_off])));
+    if (idx < width) {
+        const int r = int(blockIdx.y);
+        const long long dst_pos = at ? at[2 * r] : (pos + r);
+        if (dst_pos < 0) HERD_GPU_TRAP();
+        const size_t src_off = size_t(r) * size_t(width) + size_t(idx);
+        const size_t dst_off = size_t(dst_pos) * size_t(width) + size_t(idx);
+        k_fp16[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(k_in[src_off])));
+        v_fp16[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(v_in[src_off])));
+    }
+#if defined(__MUSA_ARCH__)
+    // Wave X83: Emit .has_barrier=true in ELF note so mp_21 avoids ~29 us 0->1 barrier-mode flush into next kernel.
+    if (blockIdx.x == 0x7fffffffu) __syncthreads();
+#endif
+}
+
+__global__ void __launch_bounds__(256, 4)
+store_fp16_sibling_tree_musa_kernel(const float* __restrict__ k_in,
+                                    const float* __restrict__ v_in,
+                                    uint16_t* __restrict__ k_fp16,
+                                    uint16_t* __restrict__ v_fp16,
+                                    int width,
+                                    long long base_pos,
+                                    const long long* __restrict__ at,
+                                    const long long* __restrict__ kv_slots) {
+    const int idx = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (idx < width) {
+        const int r = int(blockIdx.y);
+        const long long base_slot = at ? at[0] : base_pos;
+        const long long dst_pos = kv_slots ? kv_slots[r] : (base_slot + static_cast<long long>(r));
+        if (dst_pos < 0) HERD_GPU_TRAP();
+        const size_t src_off = size_t(r) * size_t(width) + size_t(idx);
+        const size_t dst_off = size_t(dst_pos) * size_t(width) + size_t(idx);
+        k_fp16[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(k_in[src_off])));
+        v_fp16[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(v_in[src_off])));
+    }
+#if defined(__MUSA_ARCH__)
+    if (blockIdx.x == 0x7fffffffu) __syncthreads();
+#endif
+}
+
+__global__ void __launch_bounds__(256, 4)
+compact_kv_fp16_sibling_tree_musa_kernel(Fp16SiblingCompactArgs args,
+                                         int width,
+                                         long long base_pos,
+                                         long long dst_turn,
+                                         int hit_branch,
+                                         int n_rot,
+                                         float theta_scale,
+                                         float eps) {
+    __shared__ float sm_sv[kIdxDim];
+    __shared__ float sm_sw[4];
+
+    const int lay = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    if (lay < args.n_layers) {
+        const long long src_pos = base_pos + static_cast<long long>(hit_branch);
+        const long long dst_pos = base_pos + 1LL;
+        if (hit_branch >= 2) {
+            uint16_t* const k_base = args.k_fp16[lay];
+            uint16_t* const v_base = args.v_fp16[lay];
+            if (k_base && v_base) {
+#pragma unroll 1
+                for (int i = tid; i < width; i += 256) {
+                    const size_t src_off = size_t(src_pos) * size_t(width) + size_t(i);
+                    const size_t dst_off = size_t(dst_pos) * size_t(width) + size_t(i);
+                    k_base[dst_off] = k_base[src_off];
+                    v_base[dst_off] = v_base[src_off];
+                }
+            }
+        }
+
+        const int idx_block = args.idx_block[lay];
+        float* const idx_raw_ring = args.idx_raw_ring[lay];
+        float* const idx_pool = args.idx_pool[lay];
+        if (hit_branch >= 2 && idx_block > 0 && idx_raw_ring != nullptr && tid < kIdxDim) {
+            const size_t src_ring = size_t(src_pos & (kIdxRing - 1)) * kIdxDim + size_t(tid);
+            const size_t dst_ring = size_t(dst_pos & (kIdxRing - 1)) * kIdxDim + size_t(tid);
+            idx_raw_ring[dst_ring] = idx_raw_ring[src_ring];
+        }
+        __syncthreads();
+
+        if (idx_block > 0 && idx_raw_ring != nullptr && idx_pool != nullptr &&
+            (dst_pos % idx_block == idx_block - 1)) {
+            float m = 0.0f;
+            if (tid < kIdxDim) {
+                float sum = 0.0f;
+#pragma unroll 1
+                for (int k = 0; k < idx_block; ++k) {
+                    const long long pk = dst_pos - static_cast<long long>(idx_block - 1 - k);
+                    sum += idx_raw_ring[size_t(pk & (kIdxRing - 1)) * kIdxDim + size_t(tid)];
+                }
+                m = sum * (1.0f / float(idx_block));
+                sm_sv[tid] = m * m;
+            }
+            __syncthreads();
+            if ((tid & 31) == 0 && tid < kIdxDim) {
+                sm_sw[tid >> 5] = fp16_reduce32_sum(&sm_sv[tid]);
+            }
+            __syncthreads();
+            const float total_ss = (sm_sw[0] + sm_sw[1]) + (sm_sw[2] + sm_sw[3]);
+            if (tid < kIdxDim) {
+                const float inv = fp16_rsqrtf(total_ss * (1.0f / float(kIdxDim)) + eps);
+                const float* const kn_ptr = args.idx_k_norm[lay];
+                const float kn = kn_ptr ? kn_ptr[tid] : 1.0f;
+                sm_sv[tid] = m * inv * kn;
+            }
+            __syncthreads();
+            const long long blk_id = dst_pos / idx_block;
+            float* const dst_pool = idx_pool + size_t(blk_id) * kIdxDim;
+            const int half = n_rot >> 1;
+            if (tid < half) {
+                const long long turn_first = dst_turn - static_cast<long long>(idx_block - 1);
+                const float theta = float(turn_first) * fp16_pow_pos_int(theta_scale, tid);
+                float s, c;
+                sincosf(theta, &s, &c);
+                const float x0 = sm_sv[tid];
+                const float x1 = sm_sv[tid + half];
+                dst_pool[tid] = x0 * c - x1 * s;
+                dst_pool[tid + half] = x0 * s + x1 * c;
+            } else if (tid >= n_rot && tid < kIdxDim) {
+                dst_pool[tid] = sm_sv[tid];
+            }
+        }
+    }
 }
 
 __global__ void __launch_bounds__(256, 4)
@@ -1191,22 +1389,26 @@ store_fp16_rows4_musa_kernel(const float* __restrict__ k_in,
                              int width,
                              const long long* __restrict__ at) {
     const int idx = int(blockIdx.x) * 256 + int(threadIdx.x);
-    if (idx >= width) return;
-    const int r = int(blockIdx.y);
-    uint16_t* kd = kc0;
-    uint16_t* vd = vc0;
-    switch (r) {
-        case 0: kd = kc0; vd = vc0; break;
-        case 1: kd = kc1; vd = vc1; break;
-        case 2: kd = kc2; vd = vc2; break;
-        default: kd = kc3; vd = vc3; break;
+    if (idx < width) {
+        const int r = int(blockIdx.y);
+        uint16_t* kd = kc0;
+        uint16_t* vd = vc0;
+        switch (r) {
+            case 0: kd = kc0; vd = vc0; break;
+            case 1: kd = kc1; vd = vc1; break;
+            case 2: kd = kc2; vd = vc2; break;
+            default: kd = kc3; vd = vc3; break;
+        }
+        const long long dst_pos = at[2 * r];
+        if (dst_pos < 0) HERD_GPU_TRAP();
+        const size_t src_off = size_t(r) * size_t(width) + size_t(idx);
+        const size_t dst_off = size_t(dst_pos) * size_t(width) + size_t(idx);
+        kd[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(k_in[src_off])));
+        vd[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(v_in[src_off])));
     }
-    const long long dst_pos = at[2 * r];
-    if (dst_pos < 0) HERD_GPU_TRAP();
-    const size_t src_off = size_t(r) * size_t(width) + size_t(idx);
-    const size_t dst_off = size_t(dst_pos) * size_t(width) + size_t(idx);
-    kd[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(k_in[src_off])));
-    vd[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(v_in[src_off])));
+#if defined(__MUSA_ARCH__)
+    if (blockIdx.x == 0x7fffffffu) __syncthreads();
+#endif
 }
 
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
@@ -1440,7 +1642,7 @@ __device__ __forceinline__ uint32_t fp16_pack4_u8(float4 v, float inv, bool nz, 
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
-template <bool Selected, bool DirectSplit1>
+template <bool Selected, bool DirectSplit1, bool SiblingTree = false>
 __device__ __forceinline__ void ov_fp16_scan_core(
     Fp16ScanSmem& sm,
     const float* __restrict__ q_row,
@@ -1460,7 +1662,9 @@ __device__ __forceinline__ void ov_fp16_scan_core(
     const float* __restrict__ qg_gate_base,
     void* __restrict__ ph128_out,
     int ph128_total_rows,
-    int ph128_row_idx) {
+    int ph128_row_idx,
+    int sibling_base_slot = -1,
+    int sibling_self_slot = -1) {
 #if !defined(__HIP_PLATFORM_AMD__)
     {
         const int tid0 = int(threadIdx.x);
@@ -1516,7 +1720,14 @@ __device__ __forceinline__ void ov_fp16_scan_core(
                 if (tid < n_tile) {
                     if constexpr (Selected) {
                         const int32_t kid = sel_ids[t0 + tid];
-                        sm.s_ids[tid] = (kid >= 0) ? kid : -1;
+                        if constexpr (SiblingTree) {
+                            sm.s_ids[tid] = (kid >= 0 && (kid <= sibling_base_slot || kid == sibling_self_slot)) ? kid : -1;
+                        } else {
+                            sm.s_ids[tid] = (kid >= 0) ? kid : -1;
+                        }
+                    } else if constexpr (SiblingTree) {
+                        const int32_t kid = t0 + tid;
+                        sm.s_ids[tid] = (kid <= sibling_base_slot || kid == sibling_self_slot) ? kid : -1;
                     } else {
                         sm.s_ids[tid] = t0 + tid;
                     }
@@ -1843,12 +2054,21 @@ __device__ __forceinline__ void ov_fp16_scan_core(
 #pragma unroll 1
     for (int t0 = beg; t0 < end; t0 += kTileKeys) {
         const int n_tile = min(kTileKeys, end - t0);
-        if constexpr (Selected) {
+        if constexpr (Selected || SiblingTree) {
             const int itid = int(threadIdx.x);
             if (itid < kTileKeys) {
                 if (itid < n_tile) {
-                    const int32_t kid = sel_ids[t0 + itid];
-                    sm.s_ids[itid] = (kid >= 0) ? kid : -1;
+                    if constexpr (Selected) {
+                        const int32_t kid = sel_ids[t0 + itid];
+                        if constexpr (SiblingTree) {
+                            sm.s_ids[itid] = (kid >= 0 && (kid <= sibling_base_slot || kid == sibling_self_slot)) ? kid : -1;
+                        } else {
+                            sm.s_ids[itid] = (kid >= 0) ? kid : -1;
+                        }
+                    } else {
+                        const int32_t kid = t0 + itid;
+                        sm.s_ids[itid] = (kid <= sibling_base_slot || kid == sibling_self_slot) ? kid : -1;
+                    }
                 } else {
                     sm.s_ids[itid] = -1;
                 }
@@ -1869,7 +2089,7 @@ __device__ __forceinline__ void ov_fp16_scan_core(
                     const int k_pos0 = k0 + kslot;
                     const int k_pos1 = k0 + 4 + kslot;
                     int32_t kid0, kid1;
-                    if constexpr (Selected) {
+                    if constexpr (Selected || SiblingTree) {
                         kid0 = (k_pos0 < n_tile) ? sm.s_ids[k_pos0] : -1;
                         kid1 = (k_pos1 < n_tile) ? sm.s_ids[k_pos1] : -1;
                     } else {
@@ -1892,7 +2112,7 @@ __device__ __forceinline__ void ov_fp16_scan_core(
                 auto store_k_weight = [&](int u, float dv) {
                     const int kp = k0 + u;
                     if (kp < n_tile) {
-                        if constexpr (Selected) {
+                        if constexpr (Selected || SiblingTree) {
                             sm.weights[kp][hh] = (sm.s_ids[kp] >= 0) ? (dv * scale) : -INFINITY;
                         } else {
                             sm.weights[kp][hh] = dv * scale;
@@ -1925,7 +2145,7 @@ __device__ __forceinline__ void ov_fp16_scan_core(
         // 128T parallel online softmax (wave32 ds_swizzle, 0 barriers).
         {
             bool valid_k = (l16 < n_tile);
-            if constexpr (Selected) {
+            if constexpr (Selected || SiblingTree) {
                 valid_k = valid_k && (sm.s_ids[l16] >= 0);
             }
             const float sc_val = valid_k ? sm.weights[l16][hh] : -INFINITY;
@@ -1961,7 +2181,7 @@ __device__ __forceinline__ void ov_fp16_scan_core(
                     const int v_pos0 = v0 + vslot;
                     const int v_pos1 = v0 + 4 + vslot;
                     int32_t kid0, kid1;
-                    if constexpr (Selected) {
+                    if constexpr (Selected || SiblingTree) {
                         kid0 = (v_pos0 < n_tile) ? sm.s_ids[v_pos0] : -1;
                         kid1 = (v_pos1 < n_tile) ? sm.s_ids[v_pos1] : -1;
                     } else {
@@ -2417,6 +2637,51 @@ ov_fp16_dense_window_kernel(const float* __restrict__ query,
 
 template <bool DirectSplit1>
 __global__ void __launch_bounds__(128, FP16_SCAN_CTA_PER_MP)
+ov_fp16_dense_sibling_tree_window_kernel(const float* __restrict__ query,
+                                         const uint16_t* __restrict__ k_fp16,
+                                         const uint16_t* __restrict__ v_fp16,
+                                         float* __restrict__ score,
+                                         float* __restrict__ output,
+                                         int heads,
+                                         int kv_heads,
+                                         long long base_pos,
+                                         const long long* __restrict__ at,
+                                         int room,
+                                         int first_tok,
+                                         int tokens,
+                                         float scale,
+                                         int splits,
+                                         int rec_stride,
+                                         const float* __restrict__ qg_gate,
+                                         void* __restrict__ ph128_out) {
+    __shared__ Fp16ScanSmem sm;
+    int kh = 0, split = 0, t = 0;
+    fp16_decode_split_outer_cta(kh, split, t);
+    const int row_idx = first_tok + t;
+    const long long base_slot = at ? at[0] : base_pos;
+    const long long self_slot = base_slot + static_cast<long long>(row_idx);
+    int n_keys = int(self_slot) + 1;
+    if (room > 0 && n_keys > room) n_keys = room;
+    if (n_keys < 0) n_keys = 0;
+
+    const size_t q_off = size_t(row_idx) * size_t(heads) * 256u;
+    const size_t rec_off = size_t(t) * size_t(heads) * size_t(rec_stride);
+    ov_fp16_scan_core<false, DirectSplit1, true>(
+        sm,
+        query + q_off,
+        k_fp16,
+        v_fp16,
+        score ? (score + rec_off) : nullptr,
+        output ? (output + q_off) : nullptr,
+        heads, kv_heads, kh, split, splits, rec_stride, n_keys, scale,
+        nullptr,
+        qg_gate,
+        ph128_out, tokens, row_idx,
+        int(base_slot), int(self_slot));
+}
+
+template <bool DirectSplit1>
+__global__ void __launch_bounds__(128, FP16_SCAN_CTA_PER_MP)
 ov_fp16_selected_kernel(const float* __restrict__ query,
                         const uint16_t* __restrict__ k_fp16,
                         const uint16_t* __restrict__ v_fp16,
@@ -2455,6 +2720,53 @@ ov_fp16_selected_kernel(const float* __restrict__ query,
         ids + size_t(row_idx) * size_t(capacity),
         qg_gate,
         ph128_out, total_rows, row_idx);
+}
+
+template <bool DirectSplit1>
+__global__ void __launch_bounds__(128, FP16_SCAN_CTA_PER_MP)
+ov_fp16_selected_sibling_tree_kernel(const float* __restrict__ query,
+                                     const uint16_t* __restrict__ k_fp16,
+                                     const uint16_t* __restrict__ v_fp16,
+                                     const int32_t* __restrict__ ids,
+                                     const int32_t* __restrict__ counts,
+                                     int capacity,
+                                     long long base_pos,
+                                     const long long* __restrict__ at,
+                                     float* __restrict__ score,
+                                     float* __restrict__ output,
+                                     int heads,
+                                     int kv_heads,
+                                     int first_tok,
+                                     int total_rows,
+                                     float scale,
+                                     int splits,
+                                     int rec_stride,
+                                     const float* __restrict__ qg_gate,
+                                     void* __restrict__ ph128_out) {
+    __shared__ Fp16ScanSmem sm;
+    int kh = 0, split = 0, r = 0;
+    fp16_decode_split_outer_cta(kh, split, r);
+    const int row_idx = first_tok + r;
+    const long long base_slot = at ? at[0] : base_pos;
+    const long long self_slot = base_slot + static_cast<long long>(row_idx);
+    int n_keys = counts ? counts[row_idx] : 0;
+    if (n_keys > capacity) n_keys = capacity;
+    if (n_keys < 0) n_keys = 0;
+
+    const size_t q_off = size_t(row_idx) * size_t(heads) * 256u;
+    const size_t rec_off = size_t(r) * size_t(heads) * size_t(rec_stride);
+    ov_fp16_scan_core<true, DirectSplit1, true>(
+        sm,
+        query + q_off,
+        k_fp16,
+        v_fp16,
+        score ? (score + rec_off) : nullptr,
+        output ? (output + q_off) : nullptr,
+        heads, kv_heads, kh, split, splits, rec_stride, n_keys, scale,
+        ids + size_t(row_idx) * size_t(capacity),
+        qg_gate,
+        ph128_out, total_rows, row_idx,
+        int(base_slot), int(self_slot));
 }
 
 __global__ void __launch_bounds__(256, 4)
@@ -4208,6 +4520,202 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
     if (n_direct > 0) launch_group(direct_rows, n_direct, false);
     if (do_ph128 && out_ph128_done) *out_ph128_done = true;
     fp16_check("attend_fp16_seqs_musa");
+}
+
+void q4_prep_fp16_sibling_tree_musa(const float* qg, const float* kraw, const float* vraw,
+                                    const float* q_norm, const float* k_norm,
+                                    float* q_out,
+                                    uint16_t* k_fp16, uint16_t* v_fp16,
+                                    const float* idx_kraw, const float* idx_k_norm,
+                                    float* idx_raw_ring, float* idx_pool,
+                                    int idx_block, int n_rot, float theta_scale,
+                                    long long base_pos, long long base_turn, int rows, float eps,
+                                    const long long* at, void* stream,
+                                    int n_head, int n_kv,
+                                    const float* idx_qraw, const float* idx_q_norm,
+                                    float* idx_q_out, int idx_heads) {
+    if (!qg || !kraw || !vraw || !q_out || !k_fp16 || !v_fp16 ||
+        !qsa_sibling_tree_rows_valid(rows) || (!at && (base_pos < 0 || base_turn < 0)) ||
+        n_rot < 0 || n_rot > kHeadDim || (n_rot & 1)) {
+        std::fprintf(stderr, "QSA-FP16: invalid q4_prep_fp16_sibling_tree_musa arguments (rows=%d)\n", rows);
+        std::abort();
+    }
+    const bool has_idx_k = (idx_kraw && idx_block > 0);
+    const bool has_idx_q = (idx_qraw && idx_q_out && idx_heads > 0);
+    const unsigned n_ctas = unsigned(n_head + 2 * n_kv + (has_idx_k ? 1 : 0) + (has_idx_q ? idx_heads : 0));
+    const hipStream_t st = fp16_stream(stream);
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    fp16_dispatch_heads(n_head, n_kv, "q4_prep_fp16_sibling_tree_musa", [&](auto h_c, auto kv_c) {
+        constexpr int NH = decltype(h_c)::value;
+        constexpr int NKV = decltype(kv_c)::value;
+        q4_prep_fp16_sibling_tree_musa_kernel<NH, NKV><<<dim3(n_ctas, unsigned(rows)), dim3(256), 0, st>>>(
+            qg, kraw, vraw, q_norm, k_norm, q_out, k_fp16, v_fp16,
+            idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
+            n_rot, theta_scale, base_pos, base_turn, eps, at,
+            has_idx_q ? idx_qraw : nullptr, idx_q_norm, has_idx_q ? idx_q_out : nullptr,
+            has_idx_q ? idx_heads : 0);
+    });
+#else
+    const bool is_half = fp16_heads_is_half(n_head, n_kv, "q4_prep_fp16_sibling_tree_musa");
+    if (is_half) {
+        q4_prep_fp16_sibling_tree_musa_kernel<8, 1><<<dim3(n_ctas, unsigned(rows)), dim3(256), 0, st>>>(
+            qg, kraw, vraw, q_norm, k_norm, q_out, k_fp16, v_fp16,
+            idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
+            n_rot, theta_scale, base_pos, base_turn, eps, at,
+            has_idx_q ? idx_qraw : nullptr, idx_q_norm, has_idx_q ? idx_q_out : nullptr,
+            has_idx_q ? idx_heads : 0);
+    } else {
+        q4_prep_fp16_sibling_tree_musa_kernel<16, 2><<<dim3(n_ctas, unsigned(rows)), dim3(256), 0, st>>>(
+            qg, kraw, vraw, q_norm, k_norm, q_out, k_fp16, v_fp16,
+            idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
+            n_rot, theta_scale, base_pos, base_turn, eps, at,
+            has_idx_q ? idx_qraw : nullptr, idx_q_norm, has_idx_q ? idx_q_out : nullptr,
+            has_idx_q ? idx_heads : 0);
+    }
+#endif
+    fp16_check("q4_prep_fp16_sibling_tree_musa");
+}
+
+void store_fp16_sibling_tree_musa(const float* k_in, const float* v_in,
+                                  uint16_t* k_fp16, uint16_t* v_fp16,
+                                  int width, int64_t base_pos, int rows,
+                                  const long long* at, const long long* kv_slots, void* stream) {
+    if (!k_in || !v_in || !k_fp16 || !v_fp16 || width <= 0 ||
+        !qsa_sibling_tree_rows_valid(rows) || (!at && !kv_slots && base_pos < 0)) {
+        std::fprintf(stderr, "QSA-FP16: invalid store_fp16_sibling_tree_musa arguments (rows=%d)\n", rows);
+        std::abort();
+    }
+    const unsigned bx = unsigned((width + 255) / 256);
+    store_fp16_sibling_tree_musa_kernel<<<dim3(bx, unsigned(rows)), dim3(256), 0, fp16_stream(stream)>>>(
+        k_in, v_in, k_fp16, v_fp16, width, static_cast<long long>(base_pos), at, kv_slots);
+    fp16_check("store_fp16_sibling_tree_musa");
+}
+
+void attend_fp16_dense_sibling_tree_musa(const float* query,
+                                         const uint16_t* k_fp16, const uint16_t* v_fp16,
+                                         float* output, int heads, int kv_heads,
+                                         int64_t base_pos, int tokens, float scale, void* stream,
+                                         float* score, int score_stride,
+                                         const long long* at, int max_keys,
+                                         const float* qg_gate, void* ph128_out,
+                                         bool* out_ph128_done) {
+    if (out_ph128_done) *out_ph128_done = false;
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool gqa_ok = fp16_gqa_valid(heads, kv_heads);
+#else
+    const bool gqa_ok = heads > 0 && kv_heads > 0 && heads == kv_heads * 8;
+#endif
+    if (!query || !k_fp16 || !v_fp16 || !output || !qsa_sibling_tree_rows_valid(tokens) ||
+        !gqa_ok || (!at && base_pos < 0) || (at && max_keys <= 0)) {
+        std::fprintf(stderr, "QSA-FP16: invalid attend_fp16_dense_sibling_tree_musa arguments (tokens=%d)\n", tokens);
+        std::abort();
+    }
+    const hipStream_t st = fp16_stream(stream);
+    const int room = at ? max_keys : (max_keys > 0 ? max_keys : int(base_pos + tokens));
+    const int bound = std::max(1, at ? room : int(base_pos + tokens));
+    const bool do_ph128 = (qg_gate != nullptr && ph128_out != nullptr);
+
+    const int max_splits_1 = (score && score_stride >= kFp16RecordFloats)
+        ? std::min(kFp16MaxSplits, score_stride / kFp16RecordFloats)
+        : 1;
+    const int splits = calc_fp16_wave_capped_splits(bound, std::max(1, max_splits_1), kv_heads, tokens);
+    const int rec_stride = splits * kFp16RecordFloats;
+    const int chunk = (splits == 1)
+        ? tokens
+        : std::max(1, std::min(tokens, score_stride / rec_stride));
+
+    for (int first = 0; first < tokens; first += chunk) {
+        const int n = std::min(chunk, tokens - first);
+        if (splits == 1) {
+            ov_fp16_dense_sibling_tree_window_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(n)), dim3(128), 0, st>>>(
+                query, k_fp16, v_fp16, nullptr, output,
+                heads, kv_heads, static_cast<long long>(base_pos), at, room, first, tokens, scale,
+                1, kFp16RecordFloats,
+                do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr);
+        } else {
+            ov_fp16_dense_sibling_tree_window_kernel<false><<<dim3(unsigned(kv_heads), unsigned(splits), unsigned(n)), dim3(128), 0, st>>>(
+                query, k_fp16, v_fp16, score, output,
+                heads, kv_heads, static_cast<long long>(base_pos), at, room, first, tokens, scale,
+                splits, rec_stride, nullptr, nullptr);
+            ov_fp16_merge_window_kernel<<<dim3(unsigned(heads), unsigned(n)), dim3(256), 0, st>>>(
+                score, output, heads, first, rec_stride, splits,
+                do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr, tokens);
+        }
+    }
+    if (do_ph128 && out_ph128_done) *out_ph128_done = true;
+    fp16_check("attend_fp16_dense_sibling_tree_musa");
+}
+
+void attend_fp16_selected_sibling_tree_musa(const float* query,
+                                            const uint16_t* k_fp16, const uint16_t* v_fp16,
+                                            const int32_t* ids, const int32_t* counts, int capacity,
+                                            int64_t base_pos, int total_rows, const long long* at,
+                                            float* output, int heads, int kv_heads, int tokens, float scale,
+                                            float* score, size_t score_floats, void* stream,
+                                            const float* qg_gate, void* ph128_out,
+                                            bool* out_ph128_done) {
+    (void)total_rows;
+    if (out_ph128_done) *out_ph128_done = false;
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool gqa_ok = fp16_gqa_valid(heads, kv_heads);
+#else
+    const bool gqa_ok = heads > 0 && kv_heads > 0 && heads == kv_heads * 8;
+#endif
+    if (!query || !k_fp16 || !v_fp16 || !ids || !counts || !output || capacity <= 0 ||
+        !qsa_sibling_tree_rows_valid(tokens) || !gqa_ok || (!at && base_pos < 0)) {
+        std::fprintf(stderr, "QSA-FP16: invalid attend_fp16_selected_sibling_tree_musa arguments (tokens=%d)\n", tokens);
+        std::abort();
+    }
+    const hipStream_t st = fp16_stream(stream);
+    const size_t per_tok_max = (score && heads > 0) ? (score_floats / size_t(heads)) : 0u;
+    const int max_splits_1 = (per_tok_max >= size_t(kFp16RecordFloats))
+        ? int(std::min<size_t>(size_t(kFp16MaxSplits), per_tok_max / size_t(kFp16RecordFloats)))
+        : 1;
+    const int splits = calc_fp16_splits(capacity, std::max(1, max_splits_1));
+    const int rec_stride = splits * kFp16RecordFloats;
+    const int chunk = (splits == 1)
+        ? tokens
+        : std::max(1, std::min(tokens, int(score_floats / (size_t(heads) * size_t(rec_stride)))));
+    const bool do_ph128 = (qg_gate != nullptr && ph128_out != nullptr);
+
+    for (int first = 0; first < tokens; first += chunk) {
+        const int n = std::min(chunk, tokens - first);
+        if (splits == 1) {
+            ov_fp16_selected_sibling_tree_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(n)), dim3(128), 0, st>>>(
+                query, k_fp16, v_fp16, ids, counts, capacity,
+                static_cast<long long>(base_pos), at, nullptr, output,
+                heads, kv_heads, first, tokens, scale, 1, kFp16RecordFloats,
+                do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr);
+        } else {
+            ov_fp16_selected_sibling_tree_kernel<false><<<dim3(unsigned(kv_heads), unsigned(splits), unsigned(n)), dim3(128), 0, st>>>(
+                query, k_fp16, v_fp16, ids, counts, capacity,
+                static_cast<long long>(base_pos), at, score, output,
+                heads, kv_heads, first, tokens, scale, splits, rec_stride, nullptr, nullptr);
+            ov_fp16_merge_window_kernel<<<dim3(unsigned(heads), unsigned(n)), dim3(256), 0, st>>>(
+                score, output, heads, first, rec_stride, splits,
+                do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr, tokens);
+        }
+    }
+    if (do_ph128 && out_ph128_done) *out_ph128_done = true;
+    fp16_check("attend_fp16_selected_sibling_tree_musa");
+}
+
+void compact_kv_fp16_sibling_tree_musa(const Fp16SiblingCompactArgs& args,
+                                       int width, int64_t base_pos, int64_t dst_turn,
+                                       int hit_branch, int n_rot, float theta_scale,
+                                       float eps, void* stream) {
+    if (args.n_layers <= 0 || args.n_layers > Fp16SiblingCompactArgs::kMaxLayers ||
+        width <= 0 || base_pos < 0 || dst_turn < 0 || hit_branch < 1 || hit_branch > 3 ||
+        n_rot < 0 || n_rot > kIdxDim || (n_rot & 1)) {
+        std::fprintf(stderr,
+                     "QSA-FP16: invalid compact_kv_fp16_sibling_tree_musa arguments (n_layers=%d hit_branch=%d)\n",
+                     args.n_layers, hit_branch);
+        std::abort();
+    }
+    compact_kv_fp16_sibling_tree_musa_kernel<<<dim3(unsigned(args.n_layers)), dim3(256), 0, fp16_stream(stream)>>>(
+        args, width, static_cast<long long>(base_pos), static_cast<long long>(dst_turn),
+        hit_branch, n_rot, theta_scale, eps);
+    fp16_check("compact_kv_fp16_sibling_tree_musa");
 }
 
 }  // namespace herd::qsa_fp16

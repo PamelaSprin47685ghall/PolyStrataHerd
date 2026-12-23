@@ -12,6 +12,9 @@
 #include "musa_fast_dflash2.hpp"
 #endif
 #include "musa_sym_tp2.hpp"
+#if defined(STRATA_USE_HIP)
+#include "musa_sym_tp3.hpp"
+#endif
 #if defined(STRATA_USE_HIP) && (defined(__GNUC__) || defined(__clang__))
 // Upstream poly/runtime.hpp::ck() calls cudaGetLastError() without (void), which
 // triggers -Werror=unused-result against ROCm's [[nodiscard]] hipGetLastError().
@@ -23,6 +26,9 @@
 #pragma GCC diagnostic pop
 #endif
 #include <cuda_runtime.h>
+#if defined(__MUSA_BUILD__)
+#include "musa_weight_upload.hpp"
+#endif
 #include <strata/artifact/gguf_reader.hpp>
 #include <strata/quant/dequant.hpp>
 #include <algorithm>
@@ -67,6 +73,10 @@
 #include "qwen35.hpp"
 #include "qwen4.hpp"
 #include "qwen4_kernels.hpp"
+#if defined(STRATA_USE_HIP)
+#include "rocm_gdn_r4.hpp"
+#include "rocm_qsa.hpp"
+#endif
 #include "inkling2.hpp"
 #if !defined(STRATA_USE_HIP)
 #include "lfm2moe.hpp"
@@ -252,7 +262,14 @@ inline const int32_t* ensure_draft_vocab_remap_device(CompactDraftVocabMap& map,
     int32_t* d_ptr = nullptr;
     const size_t bytes = map.host_remap.size() * sizeof(int32_t);
     if (cudaMalloc(&d_ptr, bytes) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
-    if (cudaMemcpy(d_ptr, map.host_remap.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    const auto remap_h2d = [&]() noexcept -> cudaError_t {
+#if defined(__MUSA_BUILD__)
+        return herd::grouped_moe::MusaWeightUpload::copy_pinned(d_ptr, map.host_remap.data(), bytes);
+#else
+        return cudaMemcpy(d_ptr, map.host_remap.data(), bytes, cudaMemcpyHostToDevice);
+#endif
+    };
+    if (remap_h2d() != cudaSuccess) {
         (void)cudaGetLastError();
         (void)cudaFree(d_ptr);
         return nullptr;
@@ -422,7 +439,14 @@ inline bool ensure_compact_draft_lmhead(Qwen4* e,
         std::fprintf(stderr, "[herd-draft-vocab] WARN: cudaMalloc(%zu B) failed; fail-closed\n", packed_bytes);
         return false;
     }
-    if (cudaMemcpy(d_buf, packed.data(), packed_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    const auto clm_h2d = [&]() noexcept -> cudaError_t {
+#if defined(__MUSA_BUILD__)
+        return herd::grouped_moe::MusaWeightUpload::copy_pinned(d_buf, packed.data(), packed_bytes);
+#else
+        return cudaMemcpy(d_buf, packed.data(), packed_bytes, cudaMemcpyHostToDevice);
+#endif
+    };
+    if (clm_h2d() != cudaSuccess) {
         (void)cudaGetLastError();
         (void)cudaFree(d_buf);
         std::fprintf(stderr, "[herd-draft-vocab] WARN: cudaMemcpy H2D failed; fail-closed\n");
@@ -469,6 +493,20 @@ inline bool musa_mtp_topk_diag_enabled() noexcept {
     return on;
 }
 
+// Wave X96 Campaign 3: Default OFF + fail-closed mode switch for 1-step sibling-tree MTP.
+// 0 = OFF (default), 1 = Top-2 sibling tree (R=3), 2 = Top-3 sibling tree (R=4).
+inline int musa_mtp_top2_tree_mode() noexcept {
+    static const int mode = []() noexcept -> int {
+        const char* v = std::getenv("HERD_MUSA_MTP_TOP2_TREE");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return 0;
+        if (v[0] == '1' && v[1] == '\0') return 1;
+        if (v[0] == '2' && v[1] == '\0') return 2;
+        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_MTP_TOP2_TREE='%s' (expected 0|1|2)\n", v);
+        std::abort();
+    }();
+    return mode;
+}
+
 inline bool musa_mtp_topk_diag_buffers(int dev, int32_t** out_dev, int32_t** out_host) noexcept {
     if (dev < 0 || dev >= 4) return false;
     static int32_t* d_buf[4] = {};
@@ -504,6 +542,24 @@ inline bool musa_draft_lmhead_argmax_dispatch(Qwen4* e,
     const gm::ImmaU4DenseMeta* compact_u4 = nullptr;
     const int32_t* compact_remap = nullptr;
     int compact_k = 0;
+    const bool need_top4 = (rows == 1) && (musa_mtp_top2_tree_mode() > 0 || musa_mtp_topk_diag_enabled());
+    auto try_single_pass_top4 = [&](const gm::ImmaU4DenseMeta& meta, int k_out, const int32_t* remap) -> bool {
+        if (!need_top4) return false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        int32_t *d_top4 = nullptr, *h_top4 = nullptr;
+        if (!musa_mtp_topk_diag_buffers(dev, &d_top4, &h_top4)) return false;
+        if (!gm::imma_u3_lmhead_argmax_top4(meta, x, d_dst, d_top4, lds, lds_bytes, stream,
+                                            out_scale, k_out, remap)) {
+            (void)cudaMemsetAsync(d_top4, 0xFF, 4 * sizeof(int32_t), static_cast<cudaStream_t>(stream));
+            (void)cudaMemcpyAsync(h_top4, d_top4, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                  static_cast<cudaStream_t>(stream));
+            return false;
+        }
+        (void)cudaMemcpyAsync(h_top4, d_top4, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                              static_cast<cudaStream_t>(stream));
+        return true;
+    };
     auto run_topk4_diag = [&](const gm::ImmaU4DenseMeta& meta, int k_out, const int32_t* remap) {
         if (rows != 1 || !musa_mtp_topk_diag_enabled()) return;
         int dev = 0;
@@ -516,11 +572,17 @@ inline bool musa_draft_lmhead_argmax_dispatch(Qwen4* e,
         }
     };
     if (ensure_compact_draft_lmhead(e, &compact_u4, &compact_remap, &compact_k)) {
+        if (try_single_pass_top4(*compact_u4, compact_k, compact_remap)) {
+            return true;
+        }
         if (gm::imma_u3_lmhead_argmax(*compact_u4, x, rows, d_dst, lds, lds_bytes, stream,
                                       out_scale, compact_k, compact_remap)) {
             run_topk4_diag(*compact_u4, compact_k, compact_remap);
             return true;
         }
+    }
+    if (full_out_u4 && try_single_pass_top4(*full_out_u4, dr, nullptr)) {
+        return true;
     }
     const bool ok = full_out_u4 && gm::imma_u3_lmhead_argmax(*full_out_u4, x, rows, d_dst, lds, lds_bytes,
                                                              stream, out_scale, dr);
@@ -582,11 +644,16 @@ void (*original_moe_router)(Engine*, const Layer&, int);
 void (*original_musa_engine_destroy)(Engine*) = nullptr;
 std::unique_ptr<Engine> (*original_engine_open)(const Options&) = nullptr;
 void (*original_engine_load)(Engine*, const Options&) = nullptr;
+#if defined(__MUSA_BUILD__)
+void (*original_engine_h2d)(Engine*, void*, const void*, size_t) = nullptr;
+#endif
 #if defined(STRATA_USE_HIP)
 void (*original_q4_load_geometry)(Qwen4*) = nullptr;
 #endif
 thread_local int g_sym_tp2_open_draft_req = -1;
 extern "C" void herd_musa_sym_tp2_on_q4_geometry(void* qwen4_ptr) noexcept;
+thread_local int g_sym_tp3_open_draft_req = -1;
+extern "C" void herd_musa_sym_tp3_on_q4_geometry(void* qwen4_ptr) noexcept;
 extern "C" void herd_q4_hot_tail_prepare_single(void* engine_ptr, int seq, int64_t pos) noexcept __attribute__((weak));
 extern "C" void herd_q4_hot_tail_prepare_batch(void* engine_ptr, const int* seqs, int n) noexcept __attribute__((weak));
 extern "C" void herd_q4_hot_tail_mark_hot_ahead(void* engine_ptr, int seq) noexcept __attribute__((weak));
@@ -595,6 +662,15 @@ extern "C" __attribute__((weak)) bool herd_q4_drw2_prep_pair(void* engine_ptr, i
 extern "C" __attribute__((weak)) void herd_q4_drw2_attend_row1(void* engine_ptr, int il, int64_t pos_next);
 extern "C" __attribute__((weak)) bool herd_q4_drw2b_prep_all(void* engine_ptr, int il, int hit_n, int sub_m, bool* out_any_sparse) noexcept;
 extern "C" __attribute__((weak)) void herd_q4_drw2b_attend_sub(void* engine_ptr, int il, int sub_m, bool any_sparse);
+extern "C" __attribute__((weak)) bool herd_q4_fp16_sibling_tree_enabled() noexcept;
+extern "C" __attribute__((weak)) bool herd_q4_fp16_sibling_tree_supported(const void* engine_ptr, int rows) noexcept;
+extern "C" __attribute__((weak)) bool herd_q4_fp16_sibling_tree_arm(void* engine_ptr, int rows, int64_t base_pos) noexcept;
+extern "C" __attribute__((weak)) void herd_q4_fp16_sibling_tree_disarm(void* engine_ptr) noexcept;
+extern "C" __attribute__((weak)) bool herd_q4_fp16_sibling_tree_compact_kv(void* engine_ptr, int64_t base_pos, int hit_branch) noexcept;
+extern "C" __attribute__((weak)) bool herd_imma_gdn_conv_sibling_tree_arm(int rows) noexcept;
+extern "C" __attribute__((weak)) void herd_imma_gdn_conv_sibling_tree_disarm() noexcept;
+extern "C" __attribute__((weak)) bool herd_q4_rec_sibling_tree_arm(const void* engine, int rows) noexcept;
+extern "C" __attribute__((weak)) void herd_q4_rec_sibling_tree_disarm(const void* engine) noexcept;
 #endif
 #if defined(__MUSA_BUILD__)
 void (*original_gemm_f32)(void*, const float*, const float*, float*, int, int, int, int);
@@ -741,10 +817,13 @@ void preflight() {
     const bool repack_on = rocm_imma_repack_env();
     const bool tp2_on = gm::sym_tp2_enabled_by_env();
     const bool pp_on = gm::sym_pp_enabled_by_env();
+    const bool tp3_on = gm::sym_tp3_enabled_by_env();
     (void)gm::sym_tp2_parse_rocm_ar_fp16_env_value(std::getenv("HERD_ROCM_SYM_TP2_AR_FP16"));
-    if (tp2_on && pp_on) {
+    (void)gm::sym_tp3_ar_fmt_mode();
+    (void)gm::sym_tp3_pingpong_enabled_by_env();
+    if ((tp2_on ? 1 : 0) + (pp_on ? 1 : 0) + (tp3_on ? 1 : 0) > 1) {
         std::fprintf(stderr,
-                     "[herd-sym-pp] FATAL: HERD_ROCM_SYM_PP=1 and HERD_ROCM_SYM_TP2=1 are mutually exclusive\n");
+                     "[herd-sym-tp3] FATAL: HERD_ROCM_SYM_TP2=1, HERD_ROCM_SYM_PP=1, and HERD_ROCM_SYM_TP3=1 are mutually exclusive\n");
         std::abort();
     }
     if (tp2_on && !repack_on) {
@@ -755,6 +834,11 @@ void preflight() {
     if (pp_on && !repack_on) {
         std::fprintf(stderr,
                      "[herd-sym-pp] FATAL: HERD_ROCM_SYM_PP=1 requires HERD_ROCM_IMMA_REPACK=1\n");
+        std::abort();
+    }
+    if (tp3_on && !repack_on) {
+        std::fprintf(stderr,
+                     "[herd-sym-tp3] FATAL: HERD_ROCM_SYM_TP3=1 requires HERD_ROCM_IMMA_REPACK=1\n");
         std::abort();
     }
 #endif
@@ -900,7 +984,17 @@ void musa_upload_draft_slots(Engine* e) {
     void** dst = g_draft_slots[idx].dev_slots;
     g_draft_slots_lock.store(false, std::memory_order_release);
 
-    if (const auto err = cudaMemcpy(dst, L.slot.data(), bytes, cudaMemcpyHostToDevice); err != cudaSuccess) {
+    const auto copy_draft_slots = [&]() -> cudaError_t {
+#if defined(__MUSA_BUILD__)
+        if (gm::MusaWeightUpload::active_for(e)) {
+            return gm::MusaWeightUpload::copy(e, static_cast<cudaStream_t>(e->st_), dst, L.slot.data(), bytes);
+        }
+        return gm::MusaWeightUpload::copy_pinned(dst, L.slot.data(), bytes, static_cast<cudaStream_t>(e->st_));
+#else
+        return cudaMemcpy(dst, L.slot.data(), bytes, cudaMemcpyHostToDevice);
+#endif
+    };
+    if (const auto err = copy_draft_slots(); err != cudaSuccess) {
         throw std::runtime_error(std::string("musa_upload_draft_slots: cudaMemcpy failed: ") +
                                  cudaGetErrorString(err));
     }
@@ -937,9 +1031,19 @@ void ensure_musa_d_slots(Engine* e) {
             std::copy(e->layers_[size_t(il)].slot.begin(), e->layers_[size_t(il)].slot.end(),
                       e->h_slots_.begin() + ptrdiff_t(il) * e->n_expert_);
         }
-        if (const auto err = cudaMemcpy(e->d_slots_, e->h_slots_.data(), want * sizeof(void*),
-                                        cudaMemcpyHostToDevice);
-            err != cudaSuccess) {
+        const auto copy_main_slots = [&]() -> cudaError_t {
+#if defined(__MUSA_BUILD__)
+            if (gm::MusaWeightUpload::active_for(e)) {
+                return gm::MusaWeightUpload::copy(e, static_cast<cudaStream_t>(e->st_),
+                                                  e->d_slots_, e->h_slots_.data(), want * sizeof(void*));
+            }
+            return gm::MusaWeightUpload::copy_pinned(e->d_slots_, e->h_slots_.data(), want * sizeof(void*),
+                                                     static_cast<cudaStream_t>(e->st_));
+#else
+            return cudaMemcpy(e->d_slots_, e->h_slots_.data(), want * sizeof(void*), cudaMemcpyHostToDevice);
+#endif
+        };
+        if (const auto err = copy_main_slots(); err != cudaSuccess) {
             e->h_slots_.clear();
             throw std::runtime_error(std::string("ensure_musa_d_slots: cudaMemcpy failed: ") +
                                      cudaGetErrorString(err));
@@ -1261,11 +1365,416 @@ ImmaScratchReserve& imma_scratch_reserve() noexcept {
     return tr;
 }
 
+static cudaError_t upload_repacked_weight(Engine* e, void* dst, const void* src, size_t bytes) {
+#if defined(__MUSA_BUILD__)
+    return gm::MusaWeightUpload::copy(e, static_cast<cudaStream_t>(e->st_), dst, src, bytes);
+#else
+    (void)e;
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice);
+#endif
+}
+
+static cudaError_t upload_pinned_h2d(void* dst, const void* src, size_t bytes) {
+#if defined(__MUSA_BUILD__)
+    return gm::MusaWeightUpload::copy_pinned(dst, src, bytes, nullptr);
+#else
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice);
+#endif
+}
+
 // Offline in-place UINT8 IMMA weight replacement at Engine::upload_as (zero duplicate weights!).
 // Pass 0 (!e->dense_): reserves 1 MiB resident Decode-X scratch once per Engine + advances e->dense_at_
 //   by exact repacked Contig64 IMMA layout size without reserving bytes for the original packed GGUF tensor.
 // Pass 1 (e->dense_ != nullptr): multi-threaded CPU dequantize -> symmetric per-256 UINT8 Contig64 pack ->
-//   single H2D copy directly into e->dense_ + register in lock-free ImmaRegistry.
+//   upload into e->dense_ + register in lock-free ImmaRegistry.
+#if defined(STRATA_USE_HIP)
+static bool musa_upload_as_sym_tp3(Engine* e, const strata::TensorInfo* t, const std::string& name,
+                                   int64_t n_in, int64_t n_out, Engine::Want want, float (*fix)(float),
+                                   bool is_output, bool is_shexp, bool is_beta_alpha,
+                                   bool is_nextn, bool is_draft_block, bool u4_dense_on, bool all_u4_on,
+                                   int draft_dense_u8_mode, bool draft_dense_u8_on,
+                                   Dev* out_dev) {
+    if (!e || !t || fix) return false;
+    const auto* tp3_eng = gm::sym_tp3_lookup_engine(e);
+    if (!tp3_eng || !tp3_eng->geom.valid) return false;
+
+    const int rank = tp3_eng->rank;
+    const auto& g = tp3_eng->geom;
+    const int64_t n_in_full = int64_t(t->shape[0]);
+    const int64_t t_n_out = int64_t(t->elements() / std::max<uint64_t>(t->shape[0], 1));
+    const bool is_dt_or_a =
+        (name.find("ssm_dt") != std::string::npos || name.find("ssm_a") != std::string::npos);
+    const bool is_row_split = (n_in_full == n_in && t_n_out > n_out);
+    const bool is_col_split = (n_in_full > n_in && t_n_out == n_out);
+    const bool is_1d_split = (t->shape.size() == 1 && n_out == 1 && n_in_full > n_in && is_dt_or_a);
+    const bool is_tp3_output = is_output && (want == Engine::kAnyMat || want == Engine::kExactBF16) &&
+                               (n_in_full == n_in && t_n_out == n_out);
+
+    auto dequant_one_row = [&](const uint8_t* row_src, float* row_dst, int64_t width) {
+        if (t->type == ggml_f32) {
+            std::memcpy(row_dst, row_src, size_t(width) * sizeof(float));
+        } else if (t->type == ggml_bf16) {
+            const auto* h = reinterpret_cast<const uint16_t*>(row_src);
+            for (int64_t j = 0; j < width; ++j) {
+                uint32_t bits = uint32_t(h[j]) << 16;
+                float val = 0.0f;
+                std::memcpy(&val, &bits, sizeof(float));
+                row_dst[j] = val;
+            }
+        } else if (!strata::quant::dequant_row(static_caststrata::quant::Type(t->type), row_src, row_dst, width)) {
+            std::memset(row_dst, 0, size_t(width) * sizeof(float));
+        }
+    };
+
+    const int orig_k = tp3_eng->orig_k_heads;
+    const int orig_v = tp3_eng->orig_v_heads;
+    const int s_dim = (orig_v > 0) ? (tp3_eng->orig_d_inner / orig_v) : 128;
+    const int q_full = (tp3_eng->orig_conv_dim - tp3_eng->orig_d_inner) / 2;
+    const int q_local = g.gdn_k_heads * s_dim;
+    const int q_off = g.gdn_k_head_off * s_dim;
+    const int v_local = g.gdn_d_inner;
+
+    // A. Split F32 vectors / conv1d weights.
+    if (want == Engine::kF32 && (is_row_split || is_1d_split)) {
+        const size_t out_bytes = size_t(n_in) * size_t(n_out) * sizeof(float);
+        constexpr size_t kDenseTail = 256u;
+        const size_t slot_advance = ((out_bytes + 255u) & ~size_t(255u)) + kDenseTail;
+        if (!e->dense_) {
+            if (imma_scratch_reserve().claim_p0(e)) e->dense_at_ += gm::kImmaDecodeXScratchBytes;
+            e->dense_at_ += slot_advance;
+            *out_dev = Dev{nullptr, ggml_f32, int(n_in), int(n_out)};
+            return true;
+        }
+        if (imma_scratch_reserve().claim_p1(e, e->dense_)) {
+            uint8_t* x_sc = e->dense_ + e->dense_at_;
+            e->dense_at_ += gm::kImmaDecodeXScratchBytes;
+            if (e->dense_at_ > e->dense_bytes_) throw std::logic_error("dense arena too small for IMMA scratch");
+            gm::imma_register_decode_scratch(e, x_sc, gm::kImmaDecodeXScratchBytes);
+        }
+        uint8_t* dst_dev = e->dense_ + e->dense_at_;
+        e->dense_at_ += slot_advance;
+        if (e->dense_at_ > e->dense_bytes_) throw std::logic_error("dense arena too small for sym_tp3 F32 " + name);
+
+        const uint8_t* src = static_cast<const uint8_t*>(e->home(*t).data(*t));
+        const size_t src_bytes = e->home(*t).payload(*t);
+        std::vector<float> host_f32(size_t(n_in) * size_t(n_out));
+        if (is_1d_split) {
+            std::vector<float> full_v(static_cast<size_t>(n_in_full));
+            dequant_one_row(src, full_v.data(), n_in_full);
+            if (n_in == g.gdn_v_heads && n_in_full == orig_v) {
+                for (int64_t lh = 0; lh < n_in; ++lh) {
+                    const int gv = g.map_gdn_v_head(int(lh), orig_k);
+                    host_f32[size_t(lh)] = full_v[size_t(gv)];
+                }
+            } else {
+                std::memcpy(host_f32.data(), full_v.data(), size_t(n_in) * sizeof(float));
+            }
+        } else {
+            const size_t in_row_b = src_bytes / size_t(t_n_out);
+            const bool is_conv1d = (name.find("ssm_conv1d") != std::string::npos);
+            for (int64_t r = 0; r < n_out; ++r) {
+                int64_t src_r = r;
+                if (is_conv1d && q_full > 0 && (2 * q_local + v_local == n_out)) {
+                    if (r < q_local) src_r = q_off + r;
+                    else if (r < 2 * q_local) src_r = q_full + q_off + (r - q_local);
+                    else {
+                        const int64_t vo = r - 2 * q_local;
+                        const int gv = g.map_gdn_v_head(int(vo / s_dim), orig_k);
+                        src_r = 2 * q_full + int64_t(gv) * s_dim + (vo % s_dim);
+                    }
+                } else if (name.find("q_norm") != std::string::npos || name.find("k_norm") != std::string::npos) {
+                    src_r = r;
+                }
+                dequant_one_row(src + size_t(src_r) * in_row_b, host_f32.data() + size_t(r) * size_t(n_in), n_in);
+            }
+        }
+        if (const auto err = upload_repacked_weight(e, dst_dev, host_f32.data(), out_bytes);
+            err != cudaSuccess) {
+            throw std::runtime_error("musa_upload_as(sym_tp3 F32): cudaMemcpy failed for " + name + ": " +
+                                     cudaGetErrorString(err));
+        }
+        *out_dev = Dev{dst_dev, ggml_f32, int(n_in), int(n_out)};
+        return true;
+    }
+
+    // B. 3-way 64-row-aligned output.weight (lm_head U3_g256).
+    if (is_tp3_output) {
+        const int local_rows = tp3_eng->vocab.local_rows[rank];
+        const int n_out_pad = gm::imma_pad64(local_rows);
+        if (!gm::imma_u3_eligible_shape(int(n_in), n_out_pad)) {
+            throw std::runtime_error("musa_upload_as(sym_tp3 output): ineligible U3 shape");
+        }
+        const size_t out = gm::imma_u3_bytes(int(n_in), n_out_pad);
+        constexpr size_t kDenseTail = 256u;
+        const size_t slot_advance = ((out + 255u) & ~size_t(255u)) + kDenseTail;
+        if (!e->dense_) {
+            if (imma_scratch_reserve().claim_p0(e)) e->dense_at_ += gm::kImmaDecodeXScratchBytes;
+            e->dense_at_ += slot_advance;
+            *out_dev = Dev{nullptr, t->type, int(n_in), int(n_out)};
+            return true;
+        }
+        if (imma_scratch_reserve().claim_p1(e, e->dense_)) {
+            uint8_t* x_sc = e->dense_ + e->dense_at_;
+            e->dense_at_ += gm::kImmaDecodeXScratchBytes;
+            if (e->dense_at_ > e->dense_bytes_) throw std::logic_error("dense arena too small for IMMA scratch");
+            gm::imma_register_decode_scratch(e, x_sc, gm::kImmaDecodeXScratchBytes);
+        }
+        uint8_t* dst_dev = e->dense_ + e->dense_at_;
+        e->dense_at_ += slot_advance;
+        if (e->dense_at_ > e->dense_bytes_) throw std::logic_error("dense arena too small for sym_tp3 output.weight");
+
+        const uint8_t* src = static_cast<const uint8_t*>(e->home(*t).data(*t));
+        const size_t src_bytes = e->home(*t).payload(*t);
+        const size_t in_row_b = src_bytes / size_t(t_n_out);
+        std::vector<uint8_t> packed(out, 0u);
+        const unsigned hw_threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
+        constexpr int kChunk = 2048;
+        std::vector<float> f_chunk(size_t(std::min(n_out_pad, kChunk)) * size_t(n_in));
+        for (int r0 = 0; r0 < n_out_pad; r0 += kChunk) {
+            const int m = std::min(kChunk, n_out_pad - r0);
+            const unsigned n_thr = std::min(hw_threads, unsigned((m + 63) / 64));
+            auto worker = [&](unsigned tid) {
+                const int per = (m + int(n_thr) - 1) / int(n_thr);
+                const int a = int(tid) * per;
+                const int b = std::min(m, a + per);
+                if (a >= b) return;
+                for (int row = a; row < b; ++row) {
+                    const int lr = r0 + row;
+                    float* dst_f = f_chunk.data() + size_t(row) * size_t(n_in);
+                    if (lr >= local_rows) {
+                        std::memset(dst_f, 0, size_t(n_in) * sizeof(float));
+                        continue;
+                    }
+                    const int gr = tp3_eng->vocab.local_to_global(rank, lr);
+                    dequant_one_row(src + size_t(gr) * in_row_b, dst_f, n_in);
+                }
+                gm::imma_pack_u3_dense_rows(f_chunk.data() + size_t(a) * size_t(n_in), packed.data(),
+                                            int(n_in), n_out_pad, r0 + a, r0 + b);
+            };
+            if (n_thr <= 1) worker(0);
+            else {
+                std::vectorstd::thread pool;
+                pool.reserve(n_thr);
+                for (unsigned ti = 0; ti < n_thr; ++ti) pool.emplace_back(worker, ti);
+                for (auto& th : pool) th.join();
+            }
+        }
+        if (const auto err = upload_repacked_weight(e, dst_dev, packed.data(), out);
+            err != cudaSuccess) {
+            throw std::runtime_error("musa_upload_as(sym_tp3 output): cudaMemcpy failed: " +
+                                     std::string(cudaGetErrorString(err)));
+        }
+        gm::ImmaU4DenseMeta meta{};
+        meta.base = dst_dev;
+        meta.n_in = int(n_in);
+        meta.n_out = local_rows;
+        meta.n_out_padded = n_out_pad;
+        meta.scales_off = gm::imma_u3_meta_off(int(n_in), n_out_pad);
+        meta.wsums_off = 0u;
+        meta.total_bytes = out;
+        meta.orig_type = t->type;
+        meta.is_u3 = true;
+        gm::imma_register_u4_dense(meta);
+        *out_dev = Dev{dst_dev, t->type, int(n_in), int(n_out)};
+        return true;
+    }
+
+    // C. Split IMMA matrices (GDN qkv_gate/qkv/gate/beta_alpha/ssm_out, QSA q/k/v/o, Shared Expert).
+    if ((want == Engine::kAnyMat || want == Engine::kExactBF16) && (is_row_split || is_col_split)) {
+        const int n_out_pad = gm::imma_pad64(int(n_out));
+        const bool is_large_u4_cand =
+            (t->type == ggml_q4_K) ||
+            (all_u4_on && (is_shexp ||
+                           name.find("ssm_out") != std::string::npos ||
+                           name.find("attn_output") != std::string::npos ||
+                           name.find("attn_q.weight") != std::string::npos ||
+                           name.find("attn_qkv_gate") != std::string::npos));
+        bool use_u4_s = false;
+        if (u4_dense_on && gm::imma_u4_eligible_shape(int(n_in), n_out_pad)) {
+            if (is_nextn && draft_dense_u8_on) use_u4_s = false;
+            else if (is_draft_block && draft_dense_u8_mode == 1) use_u4_s = false;
+            else if (is_beta_alpha) use_u4_s = false;
+            else use_u4_s = is_large_u4_cand;
+        }
+        if (!gm::imma_u8_eligible_shape_pad(int(n_in), int(n_out))) {
+            throw std::runtime_error("musa_upload_as(sym_tp3 mat): ineligible IMMA shape for " + name);
+        }
+        const size_t out = use_u4_s ? gm::imma_u4_bytes(int(n_in), n_out_pad)
+                                    : gm::imma_u8_bytes(int(n_in), n_out_pad);
+        constexpr size_t kDenseTail = 256u;
+        const size_t slot_advance = ((out + 255u) & ~size_t(255u)) + kDenseTail;
+        if (!e->dense_) {
+            if (imma_scratch_reserve().claim_p0(e)) e->dense_at_ += gm::kImmaDecodeXScratchBytes;
+            e->dense_at_ += slot_advance;
+            *out_dev = Dev{nullptr, t->type, int(n_in), int(n_out)};
+            return true;
+        }
+        if (imma_scratch_reserve().claim_p1(e, e->dense_)) {
+            uint8_t* x_sc = e->dense_ + e->dense_at_;
+            e->dense_at_ += gm::kImmaDecodeXScratchBytes;
+            if (e->dense_at_ > e->dense_bytes_) throw std::logic_error("dense arena too small for IMMA scratch");
+            gm::imma_register_decode_scratch(e, x_sc, gm::kImmaDecodeXScratchBytes);
+        }
+        uint8_t* dst_dev = e->dense_ + e->dense_at_;
+        e->dense_at_ += slot_advance;
+        if (e->dense_at_ > e->dense_bytes_) throw std::logic_error("dense arena too small for sym_tp3 mat " + name);
+
+        const bool skip_zero = (is_shexp && !g.run_shared);
+        const uint8_t* src = static_cast<const uint8_t*>(e->home(*t).data(*t));
+        const size_t src_bytes = e->home(*t).payload(*t);
+        const size_t in_row_b = src_bytes / size_t(t_n_out);
+        const bool is_qkv_gate = (name.find("attn_qkv_gate") != std::string::npos);
+        const bool is_qkv_only = !is_qkv_gate && (name.find("attn_qkv.") != std::string::npos);
+        const bool is_attn_gate = (name.find("attn_gate.") != std::string::npos);
+        const bool is_ssm_ab_single = !is_beta_alpha &&
+            (name.find("ssm_alpha") != std::string::npos || name.find("ssm_beta") != std::string::npos);
+        const bool is_ssm_out = (name.find("ssm_out") != std::string::npos);
+        const bool is_qsa_q = (name.find("attn_q.weight") != std::string::npos);
+        const bool is_qsa_k = (name.find("attn_k.weight") != std::string::npos);
+        const bool is_qsa_v = (name.find("attn_v.weight") != std::string::npos);
+        const bool is_qsa_o = (name.find("attn_output.weight") != std::string::npos);
+        const int qsa_hd = 256;
+
+        auto map_src_row = [&](int64_t lr) -> int64_t {
+            if (is_col_split) return lr;
+            if (is_shexp) return int64_t(g.sh_off) + lr;
+            if (is_qsa_q && n_out == int64_t(2) * g.qsa_n_head * qsa_hd) {
+                const int64_t h_local = lr / (2 * qsa_hd);
+                const int64_t within = lr % (2 * qsa_hd);
+                return (int64_t(g.qsa_q_head_off) + h_local) * (2 * qsa_hd) + within;
+            }
+            if ((is_qsa_k || is_qsa_v) && n_out == int64_t(g.qsa_n_kv) * qsa_hd) {
+                return int64_t(g.qsa_kv_head_off) * qsa_hd + lr;
+            }
+            if (is_qkv_gate && q_full > 0 && (2 * q_local + 2 * v_local == n_out)) {
+                if (lr < q_local) return q_off + lr;
+                if (lr < 2 * q_local) return q_full + q_off + (lr - q_local);
+                if (lr < 2 * q_local + v_local) {
+                    const int64_t vo = lr - 2 * q_local;
+                    const int gv = g.map_gdn_v_head(int(vo / s_dim), orig_k);
+                    return 2 * q_full + int64_t(gv) * s_dim + (vo % s_dim);
+                }
+                const int64_t zo = lr - 2 * q_local - v_local;
+                const int gv = g.map_gdn_v_head(int(zo / s_dim), orig_k);
+                return 2 * q_full + tp3_eng->orig_d_inner + int64_t(gv) * s_dim + (zo % s_dim);
+            }
+            if (is_qkv_only && q_full > 0 && (2 * q_local + v_local == n_out)) {
+                if (lr < q_local) return q_off + lr;
+                if (lr < 2 * q_local) return q_full + q_off + (lr - q_local);
+                const int64_t vo = lr - 2 * q_local;
+                const int gv = g.map_gdn_v_head(int(vo / s_dim), orig_k);
+                return 2 * q_full + int64_t(gv) * s_dim + (vo % s_dim);
+            }
+            if (is_attn_gate && v_local > 0 && n_out == v_local) {
+                const int gv = g.map_gdn_v_head(int(lr / s_dim), orig_k);
+                return int64_t(gv) * s_dim + (lr % s_dim);
+            }
+            if (is_beta_alpha && g.gdn_v_heads > 0 && n_out == 2 * g.gdn_v_heads) {
+                if (lr < g.gdn_v_heads) return g.map_gdn_v_head(int(lr), orig_k);
+                return int64_t(orig_v) + g.map_gdn_v_head(int(lr - g.gdn_v_heads), orig_k);
+            }
+            if (is_ssm_ab_single && g.gdn_v_heads > 0 && n_out == g.gdn_v_heads) {
+                return g.map_gdn_v_head(int(lr), orig_k);
+            }
+            return lr;
+        };
+
+        std::vector<uint8_t> packed(out, 0u);
+        if (!skip_zero) {
+            const unsigned hw_threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
+            constexpr int kChunk = 2048;
+            std::vector<float> f_chunk(size_t(std::min(n_out_pad, kChunk)) * size_t(n_in));
+            for (int r0 = 0; r0 < n_out_pad; r0 += kChunk) {
+                const int m = std::min(kChunk, n_out_pad - r0);
+                const unsigned n_thr = std::min(hw_threads, unsigned((m + 63) / 64));
+                auto worker = [&](unsigned tid) {
+                    const int per = (m + int(n_thr) - 1) / int(n_thr);
+                    const int a = int(tid) * per;
+                    const int b = std::min(m, a + per);
+                    if (a >= b) return;
+                    std::vector<float> col_tmp(is_col_split ? size_t(n_in_full) : 0u);
+                    for (int row = a; row < b; ++row) {
+                        const int64_t lr = int64_t(r0 + row);
+                        float* dst_f = f_chunk.data() + size_t(row) * size_t(n_in);
+                        if (lr >= n_out) {
+                            std::memset(dst_f, 0, size_t(n_in) * sizeof(float));
+                            continue;
+                        }
+                        const int64_t sr = map_src_row(lr);
+                        if (is_col_split) {
+                            dequant_one_row(src + size_t(sr) * in_row_b, col_tmp.data(), n_in_full);
+                            if (is_ssm_out && g.gdn_v_heads > 0 && n_in == int64_t(g.gdn_v_heads) * s_dim) {
+                                for (int lh = 0; lh < g.gdn_v_heads; ++lh) {
+                                    const int gv = g.map_gdn_v_head(lh, orig_k);
+                                    std::memcpy(dst_f + size_t(lh) * size_t(s_dim),
+                                                col_tmp.data() + size_t(gv) * size_t(s_dim),
+                                                size_t(s_dim) * sizeof(float));
+                                }
+                            } else if (is_qsa_o && n_in == int64_t(g.qsa_n_head) * qsa_hd) {
+                                std::memcpy(dst_f, col_tmp.data() + size_t(g.qsa_q_head_off) * qsa_hd,
+                                            size_t(n_in) * sizeof(float));
+                            } else if (is_shexp) {
+                                std::memcpy(dst_f, col_tmp.data() + size_t(g.sh_off),
+                                            size_t(n_in) * sizeof(float));
+                            } else {
+                                std::memcpy(dst_f, col_tmp.data(), size_t(n_in) * sizeof(float));
+                            }
+                        } else {
+                            dequant_one_row(src + size_t(sr) * in_row_b, dst_f, n_in);
+                        }
+                    }
+                    if (use_u4_s) {
+                        gm::imma_pack_u4_rows(f_chunk.data() + size_t(a) * size_t(n_in), packed.data(),
+                                              int(n_in), n_out_pad, r0 + a, r0 + b);
+                    } else {
+                        gm::imma_pack_u8_rows(f_chunk.data() + size_t(a) * size_t(n_in), packed.data(),
+                                              int(n_in), n_out_pad, r0 + a, r0 + b);
+                    }
+                };
+                if (n_thr <= 1) worker(0);
+                else {
+                    std::vectorstd::thread pool;
+                    pool.reserve(n_thr);
+                    for (unsigned ti = 0; ti < n_thr; ++ti) pool.emplace_back(worker, ti);
+                    for (auto& th : pool) th.join();
+                }
+            }
+        }
+        if (const auto err = upload_repacked_weight(e, dst_dev, packed.data(), out);
+            err != cudaSuccess) {
+            throw std::runtime_error("musa_upload_as(sym_tp3 mat): cudaMemcpy failed for " + name + ": " +
+                                     cudaGetErrorString(err));
+        }
+        if (use_u4_s) {
+            gm::ImmaU4DenseMeta meta{};
+            meta.base = dst_dev;
+            meta.n_in = int(n_in);
+            meta.n_out = int(n_out);
+            meta.n_out_padded = n_out_pad;
+            meta.scales_off = gm::imma_u4_scales_off(int(n_in), n_out_pad);
+            meta.wsums_off = gm::imma_u4_wsums_off(int(n_in), n_out_pad);
+            meta.total_bytes = out;
+            meta.orig_type = t->type;
+            gm::imma_register_u4_dense(meta);
+        } else {
+            gm::ImmaU8Meta meta{};
+            meta.base = dst_dev;
+            meta.n_in = int(n_in);
+            meta.n_out = int(n_out);
+            meta.n_out_padded = n_out_pad;
+            meta.scales_off = gm::imma_u8_scales_off(int(n_in), n_out_pad);
+            meta.wsums_off = gm::imma_u8_wsums_off(int(n_in), n_out_pad);
+            meta.total_bytes = out;
+            meta.orig_type = t->type;
+            gm::imma_register_u8(meta);
+        }
+        *out_dev = Dev{dst_dev, t->type, int(n_in), int(n_out)};
+        return true;
+    }
+    return false;
+}
+#endif
+
 static bool musa_upload_as_sym_tp2(Engine* e, const strata::TensorInfo* t, const std::string& name,
                                    int64_t n_in, int64_t n_out, Engine::Want want, float (*fix)(float),
                                    bool is_output, bool is_shexp, bool is_beta_alpha,
@@ -1370,7 +1879,7 @@ static bool musa_upload_as_sym_tp2(Engine* e, const strata::TensorInfo* t, const
                         dequant_one_row(src + size_t(src_r) * in_row_b, host_f32.data() + size_t(r) * size_t(n_in), n_in);
                     }
                 }
-                if (const auto err = cudaMemcpy(dst_dev, host_f32.data(), out_bytes, cudaMemcpyHostToDevice);
+                if (const auto err = upload_repacked_weight(e, dst_dev, host_f32.data(), out_bytes);
                     err != cudaSuccess) {
                     throw std::runtime_error("musa_upload_as(sym_tp2 F32): cudaMemcpy failed for " + name + ": " +
                                              cudaGetErrorString(err));
@@ -1439,7 +1948,7 @@ static bool musa_upload_as_sym_tp2(Engine* e, const strata::TensorInfo* t, const
                         for (auto& th : pool) th.join();
                     }
                 }
-                if (const auto err = cudaMemcpy(dst_dev, packed.data(), out, cudaMemcpyHostToDevice);
+                if (const auto err = upload_repacked_weight(e, dst_dev, packed.data(), out);
                     err != cudaSuccess) {
                     throw std::runtime_error("musa_upload_as(sym_tp2 output): cudaMemcpy failed: " +
                                              std::string(cudaGetErrorString(err)));
@@ -1604,7 +2113,7 @@ static bool musa_upload_as_sym_tp2(Engine* e, const strata::TensorInfo* t, const
                         for (auto& th : pool) th.join();
                     }
                 }
-                if (const auto err = cudaMemcpy(dst_dev, packed.data(), out, cudaMemcpyHostToDevice);
+                if (const auto err = upload_repacked_weight(e, dst_dev, packed.data(), out);
                     err != cudaSuccess) {
                     throw std::runtime_error("musa_upload_as(sym_tp2 mat): cudaMemcpy failed for " + name + ": " +
                                              cudaGetErrorString(err));
@@ -1715,6 +2224,14 @@ Dev musa_upload_as(Engine* e, const strata::TensorInfo* t, const std::string& na
     const bool draft_dense_u8_on = (draft_dense_u8_mode >= 1);
 
     Dev tp2_dev{};
+#if defined(STRATA_USE_HIP)
+    if (musa_upload_as_sym_tp3(e, t, name, n_in, n_out, want, fix,
+                               is_output, is_shexp, is_beta_alpha,
+                               is_nextn, is_draft_block, u4_dense_on, all_u4_on,
+                               draft_dense_u8_mode, draft_dense_u8_on, &tp2_dev)) {
+        return tp2_dev;
+    }
+#endif
     if (musa_upload_as_sym_tp2(e, t, name, n_in, n_out, want, fix,
                                is_output, is_shexp, is_beta_alpha,
                                is_nextn, is_draft_block, u4_dense_on, all_u4_on,
@@ -2006,7 +2523,7 @@ Dev musa_upload_as(Engine* e, const strata::TensorInfo* t, const std::string& na
 
     std::vector<uint8_t> packed;
     pack_slice(0, local_rows, packed);
-    if (const auto err = cudaMemcpy(dst_dev, packed.data(), out, cudaMemcpyHostToDevice); err != cudaSuccess) {
+    if (const auto err = upload_repacked_weight(e, dst_dev, packed.data(), out); err != cudaSuccess) {
         throw std::runtime_error("musa_upload_as: cudaMemcpy failed for " + t->name + ": " + cudaGetErrorString(err));
     }
 
@@ -2228,6 +2745,145 @@ void musa_fill_expert_cache(Engine* e) {
     // GPU1 (rank=1) loads only odd  experts (1,3,...,255) for ALL moe_layers (~7.8-8.0 GiB/card).
     // Reuses native 256-entry L.slot table (local -> real GPU ptr, remote -> e->exp_ sentinel so
     // outside_bytes_ == 0 while q4_route_card marks non-local slots eid=-1, wt=0.0f).
+#if defined(STRATA_USE_HIP)
+    if (const auto* tp3_eng = gm::sym_tp3_lookup_engine(e); tp3_eng && tp3_eng->geom.valid) {
+        const int rem = tp3_eng->geom.expert_rem;
+        int n_local = 0;
+        for (int ei = 0; ei < n_exp; ++ei) {
+            if ((ei % 3) == rem) ++n_local;
+        }
+        const size_t total_per_card = size_t(moe_layers) * size_t(n_local) * u4_slot_bytes;
+        size_t free_cur = 0, tot_cur = 0;
+        const bool ok_mem = (cudaMemGetInfo(&free_cur, &tot_cur) == cudaSuccess);
+        const size_t min_margin = size_t(1536) << 20;
+        if (!ok_mem || free_cur <= total_per_card + min_margin + own_scratch_bytes + 256u) {
+            throw std::runtime_error("musa_fill_expert_cache(sym-tp3): insufficient VRAM on dev=" +
+                                     std::to_string(e->device_) + " (free=" +
+                                     std::to_string(free_cur >> 20) + " MiB, need=" +
+                                     std::to_string((total_per_card + min_margin) >> 20) + " MiB)");
+        }
+        e->reserve_mib_ = 1536;
+        e->exp_ = static_cast<uint8_t*>(e->dmalloc(total_per_card + own_scratch_bytes + 256u, "the sym-TP3 expert cache"));
+        if (cudaMemset(e->exp_, 0, total_per_card + own_scratch_bytes + 256u) != cudaSuccess) {
+            throw std::runtime_error("musa_fill_expert_cache(sym-tp3): cudaMemset failed");
+        }
+        if (need_own_scratch) {
+            gm::imma_register_decode_scratch(e, e->exp_ + total_per_card, own_scratch_bytes);
+        }
+        e->exp_at_ = 0;
+        e->slot_max_ = u4_slot_bytes;
+        e->n_trade_ = 1;
+
+        auto dequant_mat = [](uint32_t tp, const uint8_t* src, size_t row_bytes, float* dst, int ni, int no) {
+            for (int r = 0; r < no; ++r) {
+                const uint8_t* rs = src + size_t(r) * row_bytes;
+                float* rd = dst + size_t(r) * size_t(ni);
+                if (tp == ggml_f32) {
+                    std::memcpy(rd, rs, size_t(ni) * sizeof(float));
+                } else if (tp == ggml_bf16) {
+                    const auto* h = reinterpret_cast<const uint16_t*>(rs);
+                    for (int j = 0; j < ni; ++j) {
+                        uint32_t bits = uint32_t(h[j]) << 16;
+                        float v = 0.0f;
+                        std::memcpy(&v, &bits, sizeof(float));
+                        rd[j] = v;
+                    }
+                } else if (!strata::quant::dequant_row(static_caststrata::quant::Type(tp), rs, rd, ni)) {
+                    std::memset(rd, 0, size_t(ni) * sizeof(float));
+                }
+            }
+        };
+
+        std::vector<int> local_eids;
+        local_eids.reserve(size_t(n_local));
+        for (int ei = 0; ei < n_exp; ++ei) {
+            if ((ei % 3) == rem) local_eids.push_back(ei);
+        }
+        const unsigned hw_threads = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+        constexpr int kBatch = 32;
+        std::vector<uint8_t> host_batch(size_t(kBatch) * u4_slot_bytes);
+        const size_t max_mat_floats = size_t(n_embd) * size_t(n_ff);
+        size_t dev_at = 0;
+
+        for (int il = 0; il < int(e->layers_.size()); ++il) {
+            Layer& L = e->layers_[size_t(il)];
+            if (!L.moe) continue;
+            for (int ei = 0; ei < n_exp; ++ei) L.slot[size_t(ei)] = e->exp_;
+            const size_t g_row_b = L.gu_bytes / size_t(n_ff);
+            const size_t u_row_b = L.u_bytes / size_t(n_ff);
+            const size_t d_row_b = L.d_bytes / size_t(n_embd);
+            for (int off = 0; off < n_local; off += kBatch) {
+                const int cnt = std::min(kBatch, n_local - off);
+                const unsigned n_thr = std::min(hw_threads, unsigned(cnt));
+                auto worker = [&](unsigned tid) {
+                    std::vector<float> tmp(max_mat_floats);
+                    for (int j = int(tid); j < cnt; j += int(n_thr)) {
+                        const size_t ei = size_t(local_eids[size_t(off + j)]);
+                        uint8_t* dst = host_batch.data() + size_t(j) * u4_slot_bytes;
+                        dequant_mat(L.gu_type, L.exp_gate + ei * L.gu_stride, g_row_b, tmp.data(), n_embd, n_ff);
+                        gm::imma_pack_u4_rows(tmp.data(), dst, n_embd, n_ff, 0, n_ff);
+                        dequant_mat(L.u_type, L.exp_up + ei * L.u_stride, u_row_b, tmp.data(), n_embd, n_ff);
+                        gm::imma_pack_u4_rows(tmp.data(), dst + gate_bytes, n_embd, n_ff, 0, n_ff);
+                        dequant_mat(L.d_type, L.exp_down + ei * L.d_bytes, d_row_b, tmp.data(), n_ff, n_embd);
+                        gm::imma_pack_u4_rows(tmp.data(), dst + gate_bytes + up_bytes, n_ff, n_embd, 0, n_embd);
+                    }
+                };
+                if (n_thr <= 1) worker(0);
+                else {
+                    std::vectorstd::thread pool;
+                    pool.reserve(n_thr);
+                    for (unsigned ti = 0; ti < n_thr; ++ti) pool.emplace_back(worker, ti);
+                    for (auto& th : pool) th.join();
+                }
+                const size_t copy_bytes = size_t(cnt) * u4_slot_bytes;
+                uint8_t* dev_dst = e->exp_ + dev_at;
+                if (const auto err = upload_repacked_weight(e, dev_dst, host_batch.data(), copy_bytes);
+                    err != cudaSuccess) {
+                    throw std::runtime_error(std::string("sym_tp3 cudaMemcpy failed: ") + cudaGetErrorString(err));
+                }
+                for (int j = 0; j < cnt; ++j) {
+                    const size_t local_ei = size_t(local_eids[size_t(off + j)]);
+                    L.slot[local_ei] = dev_dst + size_t(j) * u4_slot_bytes;
+                }
+                dev_at += copy_bytes;
+            }
+            L.slot_bytes = u4_slot_bytes;
+            L.trade = 0;
+            L.card = 1;
+        }
+
+        e->exp_at_ = total_per_card;
+        e->cached_ = moe_layers * n_exp;
+        e->full_bytes_ = total_per_card;
+        e->full_cached_ = e->cached_;
+        e->freeze_experts_asked_ = true;
+        e->freeze_experts_ = true;
+        e->stage_trims_ = false;
+        e->stage_wide_ = 0;
+        e->stage_narrow_ = 0;
+        e->stage_bytes_ = 0;
+
+        musa_upload_draft_slots(e);
+        gm::imma_clear_u4_experts(e);
+        gm::ImmaU4ExpertLayer info_u4{};
+        info_u4.engine_key = e;
+        info_u4.n_embd = n_embd;
+        info_u4.n_ff = n_ff;
+        info_u4.n_expert = n_exp;
+        info_u4.gate_off = 0;
+        info_u4.up_off = gate_bytes;
+        info_u4.down_off = gate_bytes + up_bytes;
+        info_u4.gu_scales_off = gm::imma_u4_scales_off(n_embd, n_ff);
+        info_u4.gu_wsums_off = gm::imma_u4_wsums_off(n_embd, n_ff);
+        info_u4.d_scales_off = gm::imma_u4_scales_off(n_ff, n_embd);
+        info_u4.d_wsums_off = gm::imma_u4_wsums_off(n_ff, n_embd);
+        info_u4.slot_bytes = u4_slot_bytes;
+        info_u4.layer_mask = layer_mask;
+        info_u4.is_u3 = false;
+        gm::imma_register_u4_experts(info_u4);
+        return;
+    }
+#endif
     if (const auto* tp2_eng = gm::sym_tp2_lookup_engine(e); tp2_eng && (n_exp % 2 == 0)) {
         const int rank = tp2_eng->rank;
         const int n_half = n_exp / 2;
@@ -2311,7 +2967,7 @@ void musa_fill_expert_cache(Engine* e) {
 
                 const size_t copy_bytes = size_t(cnt) * u4_slot_bytes;
                 uint8_t* dev_dst = e->exp_ + dev_at;
-                if (const auto err = cudaMemcpy(dev_dst, host_batch.data(), copy_bytes, cudaMemcpyHostToDevice);
+                if (const auto err = upload_repacked_weight(e, dev_dst, host_batch.data(), copy_bytes);
                     err != cudaSuccess) {
                     throw std::runtime_error(std::string("sym_tp2 cudaMemcpy failed: ") + cudaGetErrorString(err));
                 }
@@ -2452,7 +3108,7 @@ void musa_fill_expert_cache(Engine* e) {
                     const size_t copy_bytes = size_t(cnt) * u4_slot_bytes;
                     uint8_t* dev_dst = dev_base + dev_at;
                     cudaSetDevice(target_dev);
-                    if (const auto err = cudaMemcpy(dev_dst, host_batch.data(), copy_bytes, cudaMemcpyHostToDevice);
+                    if (const auto err = upload_pinned_h2d(dev_dst, host_batch.data(), copy_bytes);
                         err != cudaSuccess) {
                         cudaSetDevice(prev_dev);
                         throw std::runtime_error(std::string("sym_ep2 cudaMemcpy failed: ") + cudaGetErrorString(err));
@@ -2703,7 +3359,7 @@ void musa_fill_expert_cache(Engine* e) {
                         const size_t copy_bytes = size_t(cnt) * u4_slot_bytes;
                         uint8_t* dev_dst = dev_base + dev_at;
                         cudaSetDevice(target_dev);
-                        if (const auto err = cudaMemcpy(dev_dst, host_batch.data(), copy_bytes, cudaMemcpyHostToDevice);
+                        if (const auto err = upload_pinned_h2d(dev_dst, host_batch.data(), copy_bytes);
                             err != cudaSuccess) {
                             cudaSetDevice(0);
                             throw std::runtime_error(std::string("tp2_fill_experts cudaMemcpy failed: ") +
@@ -3032,6 +3688,15 @@ void musa_fill_expert_cache(Engine* e) {
     if (cudaMemset(e->exp_, 0, need_total + own_scratch_bytes + 256u) != cudaSuccess) {
         throw std::runtime_error("musa_fill_expert_cache: cudaMemset failed");
     }
+#if defined(__MUSA_BUILD__)
+    // The nonblocking upload stream does not wait for this default-stream clear.
+    if (gm::MusaWeightUpload::active_for(e)) {
+        if (const auto err = cudaStreamSynchronize(nullptr); err != cudaSuccess) {
+            throw std::runtime_error(std::string("musa_fill_expert_cache: clearing expert cache: ") +
+                                     cudaGetErrorString(err));
+        }
+    }
+#endif
     if (need_own_scratch) {
         gm::imma_register_decode_scratch(e, e->exp_ + need_total, own_scratch_bytes);
     }
@@ -3121,8 +3786,7 @@ void musa_fill_expert_cache(Engine* e) {
 
                 uint8_t* dev_dst = e->exp_ + e->exp_at_;
                 const size_t copy_bytes = size_t(cnt) * sb;
-                if (const auto err = cudaMemcpy(dev_dst, host_batch.data(), copy_bytes, cudaMemcpyHostToDevice);
-                    err != cudaSuccess) {
+                if (const auto err = upload_repacked_weight(e, dev_dst, host_batch.data(), copy_bytes); err != cudaSuccess) {
                     throw std::runtime_error(std::string("musa_fill_expert_cache: cudaMemcpy failed: ") +
                                              cudaGetErrorString(err));
                 }
@@ -3150,8 +3814,7 @@ void musa_fill_expert_cache(Engine* e) {
                 }
                 uint8_t* dev_dst = e->exp_ + e->exp_at_;
                 const size_t copy_bytes = size_t(cnt) * sb;
-                if (const auto err = cudaMemcpy(dev_dst, host_batch.data(), copy_bytes, cudaMemcpyHostToDevice);
-                    err != cudaSuccess) {
+                if (const auto err = upload_repacked_weight(e, dev_dst, host_batch.data(), copy_bytes); err != cudaSuccess) {
                     throw std::runtime_error(std::string("musa_fill_expert_cache: native cudaMemcpy failed: ") +
                                              cudaGetErrorString(err));
                 }
@@ -3198,8 +3861,8 @@ void musa_fill_expert_cache(Engine* e) {
             std::copy(e->layers_[size_t(il)].slot.begin(), e->layers_[size_t(il)].slot.end(),
                       e->h_slots_.begin() + ptrdiff_t(il) * n_exp);
         }
-        if (const auto err = cudaMemcpy(e->d_slots_, e->h_slots_.data(), e->h_slots_.size() * sizeof(void*),
-                                        cudaMemcpyHostToDevice);
+        if (const auto err = upload_repacked_weight(e, e->d_slots_, e->h_slots_.data(),
+                                                     e->h_slots_.size() * sizeof(void*));
             err != cudaSuccess) {
             throw std::runtime_error(std::string("musa_fill_expert_cache: d_slots_ upload failed: ") +
                                      cudaGetErrorString(err));
@@ -3464,6 +4127,14 @@ struct PendingMoeCombine {
     bool valid = false;
     const int32_t* ids = nullptr;
     int tp2_rank = -1;
+    int tp3_rank = -1;
+    bool tp3_run_shared = true;
+
+    // Local GR cannot reduce rank partials or mask non-owned expert slots.
+    bool can_fuse_local_gr(const float* residual, int count, int dim, int channels, const void* st) const noexcept {
+        return valid && tp2_rank < 0 && tp3_rank < 0 && r == residual && rows == count &&
+               n_embd == dim && hc == channels && stream == st;
+    }
 };
 
 struct MoeCombineAlreadyDone {
@@ -3691,6 +4362,16 @@ inline void flush_pending_moe_combine() {
     if (!g_pending_moe_combine.valid) return;
     const auto p = g_pending_moe_combine;
     g_pending_moe_combine = {};
+#if defined(STRATA_USE_HIP)
+    if (p.tp3_rank >= 0) {
+        if (!gm::sym_tp3_moe_combine_allreduce_gr_write(
+                p.tp3_rank, p.tp3_run_shared, p.r, p.fo, p.sg, p.d, p.w, p.ids, p.inject,
+                nullptr, 0, p.n_embd, p.n_used, p.hc, p.rows, p.stream)) {
+            throw std::runtime_error("flush_pending_moe_combine: sym_tp3_moe_combine_allreduce_gr_write failed");
+        }
+        return;
+    }
+#endif
     if (p.tp2_rank >= 0) {
         if (!gm::sym_tp2_moe_combine_allreduce_gr_write(
                 p.tp2_rank, p.r, p.fo, p.sg, p.d, p.w, p.ids, p.inject,
@@ -3837,8 +4518,15 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
             void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
             const bool is_qwen4 = (dynamic_cast<Qwen4*>(e) != nullptr);
             const auto* tp2_eng_mc = gm::sym_tp2_lookup_engine(e);
+#if defined(STRATA_USE_HIP)
+            const auto* tp3_eng_mc = gm::sym_tp3_lookup_engine(e);
+            const bool split_parity_active = (tp2_eng_mc != nullptr || tp3_eng_mc != nullptr);
+            const int parity_rank_mc = tp3_eng_mc ? tp3_eng_mc->geom.router_parity_code
+                                                  : (tp2_eng_mc ? tp2_eng_mc->rank : -1);
+#else
             const bool split_parity_active = (tp2_eng_mc != nullptr);
             const int parity_rank_mc = tp2_eng_mc ? tp2_eng_mc->rank : -1;
+#endif
             const bool already_routed =
                 g_moe_xn_cache.valid && g_moe_xn_cache.eng == e &&
                 g_moe_xn_cache.rows == rows &&
@@ -3868,6 +4556,9 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
             const bool can_inline_route =
                 !already_routed &&
                 !moe_prune_active &&
+#if defined(STRATA_USE_HIP)
+                (!tp3_eng_mc) &&
+#endif
                 (!split_parity_active || (rows == 1 && !u4e->is_u3)) &&
                 ds && ds_bytes >= (size_t(1) << 20) && is_qwen4 &&
                 e->n_used_ == 8 && e->n_expert_ >= 8 && e->n_expert_ <= 256 &&
@@ -3876,13 +4567,26 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
             if (!routed_ok && ds && ds_bytes >= (size_t(1) << 20)) {
                 if (e->n_used_ == 8 && e->n_expert_ >= 8 && e->n_expert_ <= 256 && is_qwen4) {
                     routed_ok = gm::musa_route_top8(e->rl_, e->n_expert_, rows, e->d_ids_, e->d_wts_, e->st_,
+#if defined(STRATA_USE_HIP)
+                                                    tp3_eng_mc ? -1 : (tp2_eng_mc ? tp2_eng_mc->rank : -1));
+                    if (routed_ok && tp3_eng_mc) {
+                        (void)gm::sym_tp3_filter_experts_mod3(e->d_ids_, e->d_wts_, rows * e->n_used_,
+                                                              tp3_eng_mc->geom.expert_rem, e->st_);
+                    }
+#else
                                                     tp2_eng_mc ? tp2_eng_mc->rank : -1);
+#endif
                 }
                 if (!routed_ok) {
                     routed_ok = e->route_card(index, rows, e->d_ids_, e->d_wts_);
                     if (routed_ok && tp2_eng_mc) {
                         (void)gm::sym_tp2_filter_parity_ids(e->d_ids_, e->d_wts_, rows * e->n_used_,
                                                             tp2_eng_mc->rank, e->st_);
+#if defined(STRATA_USE_HIP)
+                    } else if (routed_ok && tp3_eng_mc) {
+                        (void)gm::sym_tp3_filter_experts_mod3(e->d_ids_, e->d_wts_, rows * e->n_used_,
+                                                              tp3_eng_mc->geom.expert_rem, e->st_);
+#endif
                     }
                 }
             }
@@ -3932,7 +4636,15 @@ bool moe_card(Engine* e, Layer& layer, int index, int rows,
                 if (!ok && layer_slots && can_inline_route) {
                     // Fail-closed fallback: run standalone route before retry or upstream fallback.
                     bool rt_fb = gm::musa_route_top8(e->rl_, e->n_expert_, rows, e->d_ids_, e->d_wts_, e->st_,
+#if defined(STRATA_USE_HIP)
+                                                     tp3_eng_mc ? -1 : parity_rank_mc);
+                    if (rt_fb && tp3_eng_mc) {
+                        (void)gm::sym_tp3_filter_experts_mod3(e->d_ids_, e->d_wts_, rows * e->n_used_,
+                                                              tp3_eng_mc->geom.expert_rem, e->st_);
+                    }
+#else
                                                      parity_rank_mc);
+#endif
                     if (!rt_fb) {
                         rt_fb = e->route_card(index, rows, e->d_ids_, e->d_wts_);
                         if (rt_fb && tp2_eng_mc) {
@@ -4078,6 +4790,14 @@ bool q4_route_card(Qwen4* e, int il, int rows, int32_t* ids, float* weights) {
             imma_repack_active() &&
 #endif
             e && e->n_used_ == 8 && e->n_expert_ >= 8 && e->n_expert_ <= 256) {
+#if defined(STRATA_USE_HIP)
+            if (const auto* tp3_eng = gm::sym_tp3_lookup_engine(e)) {
+                if (gm::musa_route_top8(e->rl_, e->n_expert_, rows, ids, weights, e->st_, -1)) {
+                    (void)gm::sym_tp3_filter_experts_mod3(ids, weights, rows * e->n_used_, tp3_eng->geom.expert_rem, e->st_);
+                    return true;
+                }
+            }
+#endif
             const auto* tp2_eng = gm::sym_tp2_lookup_engine(e);
             if (gm::musa_route_top8(e->rl_, e->n_expert_, rows, ids, weights, e->st_,
                                     tp2_eng ? tp2_eng->rank : -1)) {
@@ -4088,6 +4808,11 @@ bool q4_route_card(Qwen4* e, int il, int rows, int32_t* ids, float* weights) {
         const bool ok = original_q4_route_card(e, il, rows, ids, weights);
 #if defined(HERD_IMMA_REPACK_ENGINE)
         if (ok) {
+#if defined(STRATA_USE_HIP)
+            if (const auto* tp3_eng = gm::sym_tp3_lookup_engine(e)) {
+                (void)gm::sym_tp3_filter_experts_mod3(ids, weights, rows * e->n_used_, tp3_eng->geom.expert_rem, e->st_);
+            } else
+#endif
             if (const auto* tp2_eng = gm::sym_tp2_lookup_engine(e)) {
                 (void)gm::sym_tp2_filter_parity_ids(ids, weights, rows * e->n_used_, tp2_eng->rank, e->st_);
             }
@@ -5021,11 +5746,7 @@ bool q4_gr_try_seg_fused(Qwen4* e, const Qwen4::GrWeights& w, float* r_io,
             }
 #endif
             const bool fuse_pending_combine_asym =
-                !write_prev && g_pending_moe_combine.valid &&
-                g_pending_moe_combine.tp2_rank < 0 &&
-                g_pending_moe_combine.r == r_io && g_pending_moe_combine.rows == n &&
-                g_pending_moe_combine.n_embd == e->n_embd_ && g_pending_moe_combine.hc == e->hc_ &&
-                g_pending_moe_combine.stream == e->st_;
+                !write_prev && g_pending_moe_combine.can_fuse_local_gr(r_io, n, e->n_embd_, e->hc_, e->st_);
             const int n_embd = e->n_embd_;
             const int hc = e->hc_;
             const int hc_lr = e->hc_lr_;
@@ -5183,11 +5904,7 @@ bool q4_gr_try_seg_fused(Qwen4* e, const Qwen4::GrWeights& w, float* r_io,
         return false;
     }
     const bool fuse_pending_combine =
-        !write_prev && g_pending_moe_combine.valid &&
-        g_pending_moe_combine.tp2_rank < 0 &&
-        g_pending_moe_combine.r == r_io && g_pending_moe_combine.rows == n &&
-        g_pending_moe_combine.n_embd == e->n_embd_ && g_pending_moe_combine.hc == e->hc_ &&
-        g_pending_moe_combine.stream == e->st_;
+        !write_prev && g_pending_moe_combine.can_fuse_local_gr(r_io, n, e->n_embd_, e->hc_, e->st_);
 
     static const bool gr_singlepass_on = []() noexcept -> bool {
         const char* v = std::getenv("HERD_MUSA_GR_SINGLEPASS_DOWN");
@@ -5424,6 +6141,14 @@ void q4_gr_read_after_write_musa(Qwen4* e, const Qwen4::GrWeights& w, float* r_i
     // Wave CDM-10B + Wave R15-A: Symmetric TP+EP=2 AllReduce #1 (Attention/GDN row-parallel output ao_).
     // On HIP Sym-TP2 with HERD_ROCM_AR_GR_PREP=1, fuse Attn-AR + residual write + GR-Prep into 1 launch.
     if (e && block_out && n >= 1) {
+#if defined(STRATA_USE_HIP)
+        if (const auto* tp3_eng = gm::sym_tp3_lookup_engine(e)) {
+            if (!gm::sym_tp3_allreduce_inplace(tp3_eng->rank, const_cast<float*>(block_out),
+                                               n, e->n_embd_, e->st_)) {
+                throw std::runtime_error("q4_gr_read_after_write_musa: sym_tp3_allreduce_inplace failed");
+            }
+        } else
+#endif
         if (const auto* tp2_eng = gm::sym_tp2_lookup_engine(e)) {
 #if defined(STRATA_USE_HIP)
             if (rocm_ar_gr_prep_enabled() && !e->opt_.dump && n <= 16 &&
@@ -5515,6 +6240,20 @@ void q4_moe_combine_gr_write_seam(float* r, const float* fo, const float* sg, co
 #endif
     // Wave CDM-10B + Wave R15-A: Symmetric TP+EP=2 AllReduce #2 (single-kernel fused MoE combine
     // skipping ids<0 to prevent 0*NaN + shared gate + zero-host BAR2 AllReduce + GR residual write).
+#if defined(STRATA_USE_HIP)
+    if (const auto* tp3_eng = gm::sym_tp3_lookup_stream(stream)) {
+        g_moe_combine_already_done = {};
+        flush_pending_moe_combine();
+        if (!down_scale &&
+            gm::sym_tp3_moe_combine_allreduce_gr_write(tp3_eng->rank, tp3_eng->geom.run_shared,
+                                                       r, fo, sg, d, w, ids, inject,
+                                                       tap_out, tap_stride, n_embd, n_used, hc,
+                                                       rows, stream)) {
+            return;
+        }
+        throw std::runtime_error("q4_moe_combine_gr_write_seam: sym_tp3_moe_combine_allreduce_gr_write failed");
+    }
+#endif
     if (const auto* tp2_eng = gm::sym_tp2_lookup_stream(stream)) {
         g_moe_combine_already_done = {};
         flush_pending_moe_combine();
@@ -5993,22 +6732,81 @@ void lin_raw(Engine* e, const Dev& w, const float* x, float* y, int rows, const 
                                         }
                                     }
                                     const auto* sym_tp2_eng_rt = gm::sym_tp2_lookup_engine(e);
+#if defined(STRATA_USE_HIP)
+                                    const auto* sym_tp3_eng_rt = gm::sym_tp3_lookup_engine(e);
+                                    const int parity_rank_rt = sym_tp3_eng_rt ? sym_tp3_eng_rt->geom.router_parity_code
+                                                                              : (sym_tp2_eng_rt ? sym_tp2_eng_rt->rank : -1);
+#else
                                     const int parity_rank_rt = sym_tp2_eng_rt ? sym_tp2_eng_rt->rank : -1;
+#endif
                                     const bool want_fused_top8 =
                                         rows >= 2 && rows <= 16 && q4->n_used_ == 8 &&
                                         rows * q4->n_used_ <= q4->card_rows() &&
                                         q4->n_expert_ >= 8 && q4->n_expert_ <= 256 &&
                                         q4->d_ids_ != nullptr && q4->d_wts_ != nullptr && !q4->opt_.dump;
                                     bool routed_in_router = false;
+                                    bool sh_gu_pre_ok = false;
+#if defined(__MUSA_BUILD__)
+                                    // Wave X98c Campaign 1 Steelman (Small-First Pair 1): when OVERLAP=2,
+                                    // launch sh_gu_r2 (16x128T) right after quant_u8 and BEFORE router_128cta
+                                    // via pre_router_fn hook so (sh_gu_r2, router_128cta) runs Zero-Fence.
+                                    gm::ImmaU4SharedAppend sh_ov_pre{};
+                                    bool (*pre_rt_fn)(void*, const gm::ImmaCompactX&, void*) = nullptr;
+                                    const void* pre_rt_kfn = nullptr;
+                                    const int sh_ov_mode = gm::imma_musa_moe_256_sh16_overlap_mode();
+                                    if ((sh_ov_mode == 2 || sh_ov_mode == 3) && rows == 2 &&
+                                        q4->n_embd_ == 2048 && q4->n_ff_shexp_ == 512 &&
+                                        q4->g_ && ((reinterpret_cast<uintptr_t>(q4->g_) & 15u) == 0u) &&
+                                        q4->all_cached() && !q4->bell_ && !q4->card_far_ && !q4->opt_.dump &&
+                                        !gm::tp2_is_ready() && !gm::sym_ep2_is_ready()) {
+                                        const Layer& L_mo = q4->layers_[size_t(il)];
+                                        const auto* g_u4 = gm::imma_lookup_u4_dense(L_mo.sh_gate.p);
+                                        const auto* u_u4 = gm::imma_lookup_u4_dense(L_mo.sh_up.p);
+                                        const auto* d_u4 = gm::imma_lookup_u4_dense(L_mo.sh_down.p);
+                                        if (g_u4 && u_u4 && d_u4 && !g_u4->is_u3 && !u_u4->is_u3 && !d_u4->is_u3 &&
+                                            g_u4->n_in == 2048 && g_u4->n_out == 512 &&
+                                            u_u4->n_in == 2048 && u_u4->n_out == 512 &&
+                                            d_u4->n_in == 512 && d_u4->n_out == 2048) {
+                                            sh_ov_pre = gm::ImmaU4SharedAppend{
+                                                g_u4, u_u4, d_u4, q4->g_, q4->fo_,
+                                                q4->clamp_shexp_[size_t(il)],
+                                                L_mo.sh_gate.scale, L_mo.sh_up.scale,
+                                                L_mo.sh_down.scale, false, nullptr};
+                                            if (sh_ov_mode == 3) {
+                                                pre_rt_fn = [](void* u, const gm::ImmaCompactX& qcx, void* st) -> bool {
+                                                    return gm::imma_launch_moe_shared_gu_only_r2(
+                                                        *static_cast<const gm::ImmaU4SharedAppend*>(u), qcx, 2, st);
+                                                };
+                                                pre_rt_kfn = gm::imma_u4_shared_gu_only_r2_kernel_ptr();
+                                            } else {
+                                                pre_rt_fn = [](void* u, const gm::ImmaCompactX& qcx, void* st) -> bool {
+                                                    return gm::imma_launch_moe_shared_gu_r2(
+                                                        *static_cast<const gm::ImmaU4SharedAppend*>(u), qcx, 2, st);
+                                                };
+                                                pre_rt_kfn = gm::imma_u4_shared_gu_r2_kernel_ptr();
+                                            }
+                                        }
+                                    }
+#endif
                                     if (gm::imma_u8_router_and_shgate(*imma, shg.p, shg.type == ggml_bf16,
                                             x, y, q4->sg_, rows, xn_slot, kMoeXnCacheBytes - kMoeSlotBarBytes,
                                             e->st_, w.scale, &cx,
                                             want_fused_top8 ? q4->d_ids_ : nullptr,
                                             want_fused_top8 ? q4->d_wts_ : nullptr,
-                                            parity_rank_rt, &routed_in_router)) {
+                                            parity_rank_rt, &routed_in_router
+#if defined(__MUSA_BUILD__)
+                                            , pre_rt_fn, pre_rt_fn ? &sh_ov_pre : nullptr, pre_rt_kfn, &sh_gu_pre_ok
+#endif
+                                            )) {
                                         g_moe_xn_cache = {e, e->xn_, rows, cx, true, il, -1, nullptr,
                                                           routed_in_router ? il : -1,
                                                           routed_in_router ? parity_rank_rt : -2};
+#if defined(__MUSA_BUILD__)
+                                        if (sh_gu_pre_ok) {
+                                            g_moe_xn_cache.sh_gu_done_layer = il;
+                                            g_moe_xn_cache.sh_h_buf = q4->g_;
+                                        }
+#endif
                                         invalidate_attn_xn_cache();
                                         return;
                                     }
@@ -7147,10 +7945,12 @@ void sym_pp_exec_graph(Engine* e, const std::vector<int>& wkey, bool allow_graph
     e->recording_ = true;
     e->recorded_ = true;
     invalidate_attn_xn_cache();
+    g_moe_xn_cache = {};
     try {
         work();
     } catch (...) {
         invalidate_attn_xn_cache();
+        g_moe_xn_cache = {};
         e->recording_ = false;
         cudaGraph_t g_abort = nullptr;
         (void)cudaStreamEndCapture(st, &g_abort);
@@ -7159,6 +7959,7 @@ void sym_pp_exec_graph(Engine* e, const std::vector<int>& wkey, bool allow_graph
         throw;
     }
     invalidate_attn_xn_cache();
+    g_moe_xn_cache = {};
     e->recording_ = false;
     cudaGraph_t g = nullptr;
     const auto eerr = cudaStreamEndCapture(st, &g);
@@ -8027,6 +8828,204 @@ static inline bool sym_tp2_launch_graph_pair(cudaGraphExec_t ge0, void* st0,
     (void)cudaGetLastError();
     return false;
 }
+
+#if defined(STRATA_USE_HIP)
+static inline bool sym_tp3_lmhead_argmax_segmented(int rank, const gm::SymTp3VocabLayout& vocab,
+                                                   const gm::ImmaU4DenseMeta& w_local, const float* x_local,
+                                                   int rows, int eff_vocab, float out_scale,
+                                                   void* out_likeliest, void* scratch, size_t scratch_bytes,
+                                                   void* stream) noexcept {
+    if (rank < 0 || rank >= gm::kSymTp3World || !w_local.base || !w_local.is_u3 || !x_local || !scratch || !stream) {
+        return false;
+    }
+    if (rows < 1 || rows > gm::kSymTp3MaxRows || w_local.n_in != 2048) return false;
+    const int local_eff = (eff_vocab >= vocab.total_vocab)
+                              ? vocab.local_rows[rank]
+                              : std::min(vocab.local_draft[rank], vocab.local_rows[rank]);
+    if (local_eff < 1 || local_eff > w_local.n_out) return false;
+    float* d_bmax = nullptr;
+    int32_t* d_bidx = nullptr;
+    float* d_bsum = nullptr;
+    int blocks = 0;
+    if (!gm::imma_u3_lmhead_block_reduce_launch(w_local, x_local, rows, local_eff, out_scale,
+                                                scratch, scratch_bytes, stream,
+                                                &d_bmax, &d_bidx, &d_bsum, &blocks)) {
+        return false;
+    }
+    return gm::sym_tp3_lmhead_reduce_merge(rank, d_bmax, d_bidx, d_bsum, blocks, rows, vocab, out_likeliest, stream);
+}
+
+static inline bool sym_tp3_can_take_trio(const Engine* e0, int n) noexcept {
+    if (!e0 || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
+    const Engine* e1 = e0->next_.get();
+    if (!e1 || !e1->next_ || e1->device_ != 1) return false;
+    const Engine* e2 = e1->next_.get();
+    if (!e2 || e2->next_ || e2->device_ != 2) return false;
+    if (!gm::sym_tp3_is_ready()) return false;
+    const Engine* trio[3] = {e0, e1, e2};
+    for (int r = 0; r < 3; ++r) {
+        const Engine* er = trio[r];
+        if (!gm::sym_tp3_lookup_engine(er)) return false;
+        if (n < 1 || n > gm::kSymTp3MaxRows || n > er->rows_) return false;
+        if (er->opt_.dump || !er->all_cached() || er->carry_rows() != 0 || er->opt_.defer_rank >= 0) return false;
+    }
+    return true;
+}
+
+static inline void sym_tp3_eval_trio(Engine* e0, const int32_t* tokens, int n, bool want_logits) {
+    Engine* e1 = e0 ? e0->next_.get() : nullptr;
+    Engine* e2 = e1 ? e1->next_.get() : nullptr;
+    if (!e0 || !e1 || !e2 || !tokens || n <= 0) {
+        original_sym_eval(e0, tokens, n, want_logits);
+        return;
+    }
+    if (e1->bound_ != e0->bound_) {
+        (void)cudaSetDevice(1);
+        e1->hold(e0->bound_);
+    }
+    if (e2->bound_ != e0->bound_) {
+        (void)cudaSetDevice(2);
+        e2->hold(e0->bound_);
+    }
+    (void)cudaSetDevice(0);
+
+    std::unique_ptr<Engine> saved_n0 = std::move(e0->next_);
+    std::unique_ptr<Engine> saved_n1 = std::move(e1->next_);
+    const float* saved_p0 = std::exchange(e0->pass_, nullptr);
+    const float* saved_p1 = std::exchange(e1->pass_, nullptr);
+    const float* saved_p2 = std::exchange(e2->pass_, nullptr);
+    struct ReattachTrio {
+        Engine* r0;
+        Engine* r1;
+        Engine* r2;
+        std::unique_ptr<Engine>& s0;
+        std::unique_ptr<Engine>& s1;
+        const float* p0;
+        const float* p1;
+        const float* p2;
+        ~ReattachTrio() {
+            r0->pass_ = p0;
+            r1->pass_ = p1;
+            r2->pass_ = p2;
+            r1->next_ = std::move(s1);
+            r0->next_ = std::move(s0);
+        }
+    } reattach{e0, e1, e2, saved_n0, saved_n1, saved_p0, saved_p1, saved_p2};
+
+    e0->eval_picks_ = false;
+    e1->eval_picks_ = false;
+    e2->eval_picks_ = false;
+    gm::sym_tp3_run_parallel_3(
+        [&]() { original_sym_eval(e0, tokens, n, false); },
+        [&]() { original_sym_eval(e1, tokens, n, false); },
+        [&]() { original_sym_eval(e2, tokens, n, want_logits); });
+    (void)cudaSetDevice(0);
+}
+
+static inline bool sym_tp3_read_trio(Engine* e0, const int32_t* tokens, int n,
+                                     const Engine::Mark* marks, int n_marks,
+                                     const std::function<bool(int, int)>* turn,
+                                     const Engine::CoRead* co, int n_co) {
+    sym_fast_picks_clear_window();
+    Engine* e1 = e0 ? e0->next_.get() : nullptr;
+    Engine* e2 = e1 ? e1->next_.get() : nullptr;
+    if (!e0 || !e1 || !e2) {
+        return original_sym_read(e0, tokens, n, marks, n_marks, turn, co, n_co);
+    }
+    if (e1->bound_ != e0->bound_) {
+        (void)cudaSetDevice(1);
+        e1->hold(e0->bound_);
+    }
+    if (e2->bound_ != e0->bound_) {
+        (void)cudaSetDevice(2);
+        e2->hold(e0->bound_);
+    }
+    (void)cudaSetDevice(0);
+
+    std::unique_ptr<Engine> saved_n0 = std::move(e0->next_);
+    std::unique_ptr<Engine> saved_n1 = std::move(e1->next_);
+    const float* saved_p0 = std::exchange(e0->pass_, nullptr);
+    const float* saved_p1 = std::exchange(e1->pass_, nullptr);
+    const float* saved_p2 = std::exchange(e2->pass_, nullptr);
+    struct ReattachTrio {
+        Engine* r0;
+        Engine* r1;
+        Engine* r2;
+        std::unique_ptr<Engine>& s0;
+        std::unique_ptr<Engine>& s1;
+        const float* p0;
+        const float* p1;
+        const float* p2;
+        ~ReattachTrio() {
+            r0->pass_ = p0;
+            r1->pass_ = p1;
+            r2->pass_ = p2;
+            r1->next_ = std::move(s1);
+            r0->next_ = std::move(s0);
+        }
+    } reattach{e0, e1, e2, saved_n0, saved_n1, saved_p0, saved_p1, saved_p2};
+
+    if (n_co == 0 && n > 0 && tokens && e0->all_cached() && e1->all_cached() && e2->all_cached()) {
+        for (int k = 0; k < n_marks; ++k) {
+            if (marks[k].at <= (k ? marks[k - 1].at : 0) || marks[k].at >= n) {
+                throw std::logic_error("read: the marks rise, above 0 and below the tokens read");
+            }
+        }
+        const int max_rows = std::max(1, std::min(e0->rows_, std::min(e1->rows_, e2->rows_)));
+        struct Chunk { int at, m, mark; };
+        std::vector<Chunk> chunks;
+        for (int at = 0, k = 0; at < n;) {
+            const int m = std::min(max_rows, (k < n_marks ? marks[k].at : n) - at);
+            const bool ends = (k < n_marks && at + m == marks[k].at);
+            chunks.push_back({at, m, ends ? k : -1});
+            at += m;
+            k += ends ? 1 : 0;
+        }
+        e0->eval_picks_ = false;
+        e1->eval_picks_ = false;
+        e2->eval_picks_ = false;
+        const int total_calls = int(chunks.size());
+        for (int c = 0; c < total_calls; ++c) {
+            const Chunk& ch = chunks[size_t(c)];
+            gm::sym_tp3_run_parallel_3(
+                [&]() { original_sym_eval(e0, tokens + ch.at, ch.m, false); },
+                [&]() { original_sym_eval(e1, tokens + ch.at, ch.m, false); },
+                [&]() { original_sym_eval(e2, tokens + ch.at, ch.m, false); });
+            if (ch.mark >= 0 && marks && marks[ch.mark].state) {
+                const size_t s0 = e0->card_state_bytes();
+                const size_t s1 = e1->card_state_bytes();
+                (void)cudaSetDevice(0);
+                e0->save_state(marks[ch.mark].state);
+                (void)cudaSetDevice(1);
+                e1->save_state(marks[ch.mark].state + s0);
+                (void)cudaSetDevice(2);
+                e2->save_state(marks[ch.mark].state + s0 + s1);
+                (void)cudaSetDevice(0);
+            }
+            if (turn && c + 1 < total_calls && !(*turn)(c + 1, total_calls)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::vector<Engine::Mark> marks1, marks2;
+    if (n_marks > 0 && marks) {
+        marks1.assign(marks, marks + n_marks);
+        marks2.assign(marks, marks + n_marks);
+        const size_t off1 = e0->card_state_bytes();
+        const size_t off2 = off1 + e1->card_state_bytes();
+        for (auto& m : marks1) { if (m.state) m.state += off1; }
+        for (auto& m : marks2) { if (m.state) m.state += off2; }
+    }
+    bool ok0 = false, ok1 = false, ok2 = false;
+    gm::sym_tp3_run_parallel_3(
+        [&]() { ok0 = original_sym_read(e0, tokens, n, marks, n_marks, turn, co, n_co); },
+        [&]() { ok1 = original_sym_read(e1, tokens, n, marks1.empty() ? nullptr : marks1.data(), n_marks, nullptr, co, n_co); },
+        [&]() { ok2 = original_sym_read(e2, tokens, n, marks2.empty() ? nullptr : marks2.data(), n_marks, nullptr, co, n_co); });
+    return ok0 && ok1 && ok2;
+}
+#endif
 
 bool sym_tp2_can_take_pair(const Engine* e0, int n) noexcept {
     if (!e0 || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
@@ -10182,10 +11181,41 @@ bool sym_pp_preload_stage0_row0(Engine* e0, int32_t tok0, int slot) {
 //     fused argmax / likeliest_rows_musa + 8B*t D2H ALL inside the graph (with per-slot out_row_off!)
 bool sym_pp_window_stage0(Engine* e0, const int32_t* tokens, int t, float* host_pass_dst,
                           int slot = 0, int prev_slot = -1, float* snap_dst = nullptr, int snap_key = 0,
-                          bool row0_preloaded = false) {
+                          bool row0_preloaded = false, bool sibling_tree = false) {
     cudaSetDevice(0);
     e0->end_read();
     e0->cover(e0->pos_ + t);
+
+    struct SiblingTreeStage0Guard {
+        Engine* e = nullptr;
+        bool qsa_armed = false;
+        bool conv_armed = false;
+        bool rec_armed = false;
+        bool arm(Engine* eng, int rows, int64_t base_pos) noexcept {
+            if ((rows != 3 && rows != 4) || !herd_q4_fp16_sibling_tree_arm ||
+                !herd_imma_gdn_conv_sibling_tree_arm || !herd_q4_rec_sibling_tree_arm) {
+                return false;
+            }
+            e = eng;
+            if (!herd_q4_fp16_sibling_tree_arm(e, rows, base_pos)) { disarm(); return false; }
+            qsa_armed = true;
+            if (!herd_imma_gdn_conv_sibling_tree_arm(rows)) { disarm(); return false; }
+            conv_armed = true;
+            if (!herd_q4_rec_sibling_tree_arm(e, rows)) { disarm(); return false; }
+            rec_armed = true;
+            return true;
+        }
+        void disarm() noexcept {
+            if (rec_armed && herd_q4_rec_sibling_tree_disarm) herd_q4_rec_sibling_tree_disarm(e);
+            if (conv_armed && herd_imma_gdn_conv_sibling_tree_disarm) herd_imma_gdn_conv_sibling_tree_disarm();
+            if (qsa_armed && herd_q4_fp16_sibling_tree_disarm) herd_q4_fp16_sibling_tree_disarm(e);
+            rec_armed = false; conv_armed = false; qsa_armed = false; e = nullptr;
+        }
+        ~SiblingTreeStage0Guard() { disarm(); }
+    } sib_guard{};
+    if (sibling_tree && !sib_guard.arm(e0, t, e0->pos_)) {
+        return false;
+    }
 
     if (row0_preloaded && t > 4) row0_preloaded = false;
     const size_t e_row = size_t(e0->n_embd_);
@@ -10206,7 +11236,7 @@ bool sym_pp_window_stage0(Engine* e0, const int32_t* tokens, int t, float* host_
             std::memcpy(r + size_t(h) * e_row, r, e_row * sizeof(float));
         }
         h_at[2 * i] = e0->pos_ + i;
-        h_at[2 * i + 1] = e0->turn(e0->pos_ + i);
+        h_at[2 * i + 1] = e0->turn(e0->pos_ + (sibling_tree ? (i == 0 ? 0 : 1) : i));
     }
 
     const unsigned snap_bits = (t > 1) ? e0->snap_tokens(t) : 0u;
@@ -10253,7 +11283,7 @@ bool sym_pp_window_stage0(Engine* e0, const int32_t* tokens, int t, float* host_
     std::vector<int> wkey;
     if (whole_ok) {
         wkey.reserve(size_t(5 + (e0->hi_ - e0->lo_)));
-        wkey.push_back(0x53594D20 | (g0_has_df2_tap ? 16 : 0)); // 'SYM ' window GPU0 namespace
+        wkey.push_back((sibling_tree ? 0x53595420 : 0x53594D20) | (g0_has_df2_tap ? 16 : 0)); // 'SYM '/'SYT ' window GPU0 namespace
         wkey.push_back(t);
         wkey.push_back(int(snap_bits));
         wkey.push_back(e0->bound_);
@@ -10406,9 +11436,9 @@ bool sym_pp_window_stage0(Engine* e0, const int32_t* tokens, int t, float* host_
                      t, e0->lo_, e0->hi_, t_all, t_gdn, t_qsa, t_moe, t_tail, t_hc_gr, t_qkv_proj, t_conv, t_gdn_state, t_wo);
         for (int k = 0; k < 6; ++k) cudaEventDestroy(ev[k]);
     } else
-    if (const bool graph_ct0 = [] { const char* v = std::getenv("HERD_MUSA_PROFILE_STAGE"); return v && v[0] == '4'; }(); graph_ct0 && t == 2) {
-        static std::atomic<int> ct0_calls{0};
-        const int call_n = ct0_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (const bool graph_ct0 = [] { const char* v = std::getenv("HERD_MUSA_PROFILE_STAGE"); return v && v[0] == '4'; }(); graph_ct0 && t >= 2 && t <= 4) {
+        static std::atomic<int> ct0_calls[5]{};
+        const int call_n = ct0_calls[t].fetch_add(1, std::memory_order_relaxed) + 1;
         uint64_t* ts_buf = gm::sym_pp_graph_ts_buf(0, 128);
         const bool do_dump = (call_n == 12 && ts_buf != nullptr);
         cudaEvent_t ev_s = nullptr, ev_e = nullptr;
@@ -10538,10 +11568,42 @@ bool sym_pp_window_stage0(Engine* e0, const int32_t* tokens, int t, float* host_
 bool sym_pp_window_stage1(Engine* e1, const int32_t* tokens, int t, bool picks,
                           int slot = 0, int out_row_off = 0, float* snap_dst = nullptr, int snap_key = 0,
                           bool split_lmhead = false,
-                          int push_hn_slot = -1, int prev_hn_slot = -1) {
+                          int push_hn_slot = -1, int prev_hn_slot = -1,
+                          bool sibling_tree = false) {
     cudaSetDevice(1);
     e1->end_read();
     e1->cover(e1->pos_ + t);
+
+    struct SiblingTreeStage1Guard {
+        Engine* e = nullptr;
+        bool qsa_armed = false;
+        bool conv_armed = false;
+        bool rec_armed = false;
+        bool arm(Engine* eng, int rows, int64_t base_pos) noexcept {
+            if ((rows != 3 && rows != 4) || !herd_q4_fp16_sibling_tree_arm ||
+                !herd_imma_gdn_conv_sibling_tree_arm || !herd_q4_rec_sibling_tree_arm) {
+                return false;
+            }
+            e = eng;
+            if (!herd_q4_fp16_sibling_tree_arm(e, rows, base_pos)) { disarm(); return false; }
+            qsa_armed = true;
+            if (!herd_imma_gdn_conv_sibling_tree_arm(rows)) { disarm(); return false; }
+            conv_armed = true;
+            if (!herd_q4_rec_sibling_tree_arm(e, rows)) { disarm(); return false; }
+            rec_armed = true;
+            return true;
+        }
+        void disarm() noexcept {
+            if (rec_armed && herd_q4_rec_sibling_tree_disarm) herd_q4_rec_sibling_tree_disarm(e);
+            if (conv_armed && herd_imma_gdn_conv_sibling_tree_disarm) herd_imma_gdn_conv_sibling_tree_disarm();
+            if (qsa_armed && herd_q4_fp16_sibling_tree_disarm) herd_q4_fp16_sibling_tree_disarm(e);
+            rec_armed = false; conv_armed = false; qsa_armed = false; e = nullptr;
+        }
+        ~SiblingTreeStage1Guard() { disarm(); }
+    } sib_guard{};
+    if (sibling_tree && !sib_guard.arm(e1, t, e1->pos_)) {
+        return false;
+    }
 
     const size_t e_row = size_t(e1->n_embd_);
     const size_t r_row = size_t(e1->streams()) * e_row;
@@ -10552,7 +11614,7 @@ bool sym_pp_window_stage1(Engine* e1, const int32_t* tokens, int t, bool picks,
     gm::sym_pp_wait_h2d_done(1, slot);
     for (int i = 0; i < t; ++i) {
         h_at[2 * i] = e1->pos_ + i;
-        h_at[2 * i + 1] = e1->turn(e1->pos_ + i);
+        h_at[2 * i + 1] = e1->turn(e1->pos_ + (sibling_tree ? (i == 0 ? 0 : 1) : i));
     }
 
     const unsigned snap_bits = (t > 1) ? e1->snap_tokens(t) : 0u;
@@ -10600,8 +11662,9 @@ bool sym_pp_window_stage1(Engine* e1, const int32_t* tokens, int t, bool picks,
     std::vector<int> wkey;
     if (whole_ok) {
         wkey.reserve(size_t(6 + (e1->hi_ - e1->lo_)));
-        wkey.push_back(0x53594D30 | (picks ? 1 : 0) | (e1->draft_ ? 4 : 0) | (split_lmhead ? 8 : 0) |
-                       ((dynamic_cast<Qwen4*>(e1) && dynamic_cast<Qwen4*>(e1)->df2_) ? 16 : 0)); // 'SYM0' window GPU1 namespace
+        wkey.push_back((sibling_tree ? 0x53595430 : 0x53594D30) | (picks ? 1 : 0) | (e1->draft_ ? 4 : 0) |
+                       (split_lmhead ? 8 : 0) |
+                       ((dynamic_cast<Qwen4*>(e1) && dynamic_cast<Qwen4*>(e1)->df2_) ? 16 : 0)); // 'SYM0'/'SYT0' window GPU1 namespace
         wkey.push_back(t);
         wkey.push_back(int(snap_bits));
         wkey.push_back(e1->bound_);
@@ -10767,9 +11830,9 @@ bool sym_pp_window_stage1(Engine* e1, const int32_t* tokens, int t, bool picks,
                      t, e1->lo_, e1->hi_, t_all, t_gdn, t_qsa, t_moe, t_tail, t_lmhead, t_hc_gr, t_qkv_proj, t_conv, t_gdn_state, t_wo);
         for (int k = 0; k < 7; ++k) cudaEventDestroy(ev[k]);
     } else
-    if (const bool graph_ct1 = [] { const char* v = std::getenv("HERD_MUSA_PROFILE_STAGE"); return v && v[0] == '4'; }(); graph_ct1 && t == 2) {
-        static std::atomic<int> ct1_calls{0};
-        const int call_n = ct1_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (const bool graph_ct1 = [] { const char* v = std::getenv("HERD_MUSA_PROFILE_STAGE"); return v && v[0] == '4'; }(); graph_ct1 && t >= 2 && t <= 4) {
+        static std::atomic<int> ct1_calls[5]{};
+        const int call_n = ct1_calls[t].fetch_add(1, std::memory_order_relaxed) + 1;
         uint64_t* ts_buf = gm::sym_pp_graph_ts_buf(1, 128);
         const bool do_dump = (call_n == 12 && ts_buf != nullptr);
         cudaEvent_t ev_s = nullptr, ev_e = nullptr;
@@ -11070,7 +12133,8 @@ bool sym_pp_draft_step_fused_argmax(Qwen4* e, int32_t token, int i,
         wkey.push_back(dst_slot);
         wkey.push_back((e->prompt_lent_ || e->work_lent_) ? 1 : 0);
         wkey.push_back(split_blocks); // Wave M3 (O-22b): isolate split vs single-GPU Whole-Draft Graph!
-        wkey.push_back((save_own ? 1 : 0) | (defer_head ? 2 : 0));
+        wkey.push_back((save_own ? 1 : 0) | (defer_head ? 2 : 0) |
+                       ((musa_mtp_top2_tree_mode() > 0 || musa_mtp_topk_diag_enabled()) ? 4 : 0));
     }
 
     sym_pp_exec_graph(e, wkey, allow_graph, [&] {
@@ -12791,7 +13855,8 @@ bool sym_pp_draft_rows1_step0_fused_argmax(Qwen4* e, int32_t tok_keep, int32_t t
     wkey.push_back(dst_slot);
     wkey.push_back((e->prompt_lent_ || e->work_lent_) ? 1 : 0);
     wkey.push_back(split_blocks);
-    wkey.push_back((save_own ? 1 : 0) | (defer_head ? 2 : 0));
+    wkey.push_back((save_own ? 1 : 0) | (defer_head ? 2 : 0) |
+                   ((musa_mtp_top2_tree_mode() > 0 || musa_mtp_topk_diag_enabled()) ? 4 : 0));
 
     sym_pp_exec_graph(e, wkey, /*allow_graph=*/true, [&] {
         struct WholeRecGuard {
@@ -15639,8 +16704,8 @@ static bool musa_df2_replay_ring_range(Qwen4* self, gm::MusaFastDflash2* route,
         const int rslot = int(cur % Qwen4::kDf2Ring);
         const int m = int(std::min<int64_t>({int64_t(Qwen4::kDf2StageRows), end - cur,
                                              int64_t(Qwen4::kDf2Ring - rslot)}));
-        if (cudaMemcpy(self->d_df2_stage_, self->h_df2_ring_ + size_t(rslot) * tap_floats,
-                       size_t(m) * tap_floats * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (upload_pinned_h2d(self->d_df2_stage_, self->h_df2_ring_ + size_t(rslot) * tap_floats,
+                              size_t(m) * tap_floats * sizeof(float)) != cudaSuccess) {
             (void)cudaGetLastError();
             return false;
         }
@@ -16047,7 +17112,7 @@ bool musa_dflash2_split_init(Engine* eng, const Options& o) noexcept {
             std::fprintf(stderr, "[herd-df2] FATAL: cudaMalloc df2_head_dev (%zu B) failed\n", head_bytes);
             return false;
         }
-        if (cudaMemcpy(st->df2_head_dev, head_host, head_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (upload_pinned_h2d(st->df2_head_dev, head_host, head_bytes) != cudaSuccess) {
             (void)cudaGetLastError();
             (void)cudaFree(st->df2_head_dev);
             st->df2_head_dev = nullptr;
@@ -16510,8 +17575,8 @@ static void musa_df2_upload_ring_fast(Qwen4* self, gm::MusaFastDflash2* route,
         const int rslot = int(cur % Qwen4::kDf2Ring);
         const int m = int(std::min<int64_t>({int64_t(Qwen4::kDf2StageRows), end - cur,
                                              int64_t(Qwen4::kDf2Ring - rslot)}));
-        if (cudaMemcpy(self->d_df2_stage_, self->h_df2_ring_ + size_t(rslot) * tap_floats,
-                       size_t(m) * tap_floats * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (upload_pinned_h2d(self->d_df2_stage_, self->h_df2_ring_ + size_t(rslot) * tap_floats,
+                              size_t(m) * tap_floats * sizeof(float)) != cudaSuccess) {
             throw std::runtime_error("MusaFastDflash2 ring stage h2d failed");
         }
         if (!route->context(self->d_df2_stage_, m, cur, route->stream(), err)) {
@@ -16598,8 +17663,8 @@ void musa_q4_on_read_done(Qwen4* self, int64_t pos0, int n) {
             const int rslot = int(cur % Qwen4::kDf2Ring);
             const int m = int(std::min<int64_t>({int64_t(Qwen4::kDf2StageRows), end - cur,
                                                  int64_t(Qwen4::kDf2Ring - rslot)}));
-            if (cudaMemcpy(self->d_df2_stage_, self->h_df2_ring_ + size_t(rslot) * tap_floats,
-                           size_t(m) * tap_floats * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (upload_pinned_h2d(self->d_df2_stage_, self->h_df2_ring_ + size_t(rslot) * tap_floats,
+                                  size_t(m) * tap_floats * sizeof(float)) != cudaSuccess) {
                 throw std::runtime_error("MusaFastDflash2 ring stage h2d failed");
             }
             if (!fast_df2_route->context(self->d_df2_stage_, m, cur, fast_df2_route->stream(), err)) {
@@ -17308,6 +18373,9 @@ std::unique_ptr<Engine> musa_engine_open(const Options& o) {
 }
 
 void musa_engine_load(Engine* e, const Options& o) {
+#if defined(__MUSA_BUILD__)
+    const bool pinned = gm::MusaWeightUpload::enabled();
+#endif
     if (e && e->split_ && gm::sym_tp2_enabled_by_env() && dynamic_cast<Qwen4*>(e) != nullptr) {
         int dev = 0;
         (void)cudaGetDevice(&dev);
@@ -17370,6 +18438,15 @@ void musa_engine_load(Engine* e, const Options& o) {
             }
         }
     }
+#if defined(__MUSA_BUILD__)
+    if (pinned && e && e->split_ && dynamic_cast<Qwen4*>(e) &&
+        imma_repack_active() && !gm::sym_tp2_enabled_by_env() && !gm::sym_ep2_enabled_by_env()) {
+        gm::MusaWeightUpload upload(e, pinned);
+        original_engine_load(e, o);
+        upload.finish(e->device_);
+        return;
+    }
+#endif
     original_engine_load(e, o);
 }
 #endif
@@ -17378,6 +18455,17 @@ void musa_engine_load(Engine* e, const Options& o) {
 // Wave M2 Hardening: Unconditionally hook Engine::~Engine() inside grouped-moe so
 // herd_musa_pre_engine_destroy always runs even when HERD_TQ_KV is unset (native Q8_0 mode),
 // preventing mtgpu 5.2.0 BO leak / SIGABRT teardown crashes. Chains cleanly with turboquant-kv.
+void musa_engine_h2d(Engine* e, void* dst, const void* src, size_t bytes) {
+    if (gm::MusaWeightUpload::active_for(e)) {
+        if (const auto err = gm::MusaWeightUpload::copy(e, static_cast<cudaStream_t>(e->st_), dst, src, bytes);
+            err != cudaSuccess) {
+            throw std::runtime_error(std::string("a copy into VRAM: ") + cudaGetErrorString(err));
+        }
+        return;
+    }
+    original_engine_h2d(e, dst, src, bytes);
+}
+
 void musa_engine_destroy(Engine* e) {
     herd_musa_pre_engine_destroy(e);
     original_musa_engine_destroy(e);
@@ -17388,6 +18476,22 @@ static inline bool sync_blk40_kv_and_hn(Qwen4*, Qwen4*, int, int64_t, int64_t) n
 
 // Wave R3-A + Wave R20-PP2: ROCm dual-GPU forwarding hooks (default OFF -> zero-overhead pass-through).
 std::unique_ptr<Engine> rocm_sym_tp2_engine_open(const Options& o) {
+    if (gm::sym_tp3_enabled_by_env()) {
+        if (o.dump || std::min<int64_t>(o.prompt_batch, o.max_context) < kStageRows) {
+            std::fprintf(stderr,
+                         "[herd-sym-tp3] FATAL: HERD_ROCM_SYM_TP3=1 requires !--dump-layers and "
+                         "min(--prompt-batch, --max-context) >= %d (got dump=%d, prompt_batch=%lld, max_context=%lld)\n",
+                         kStageRows, o.dump ? 1 : 0, static_cast<long long>(o.prompt_batch),
+                         static_cast<long long>(o.max_context));
+            std::abort();
+        }
+        struct DraftReqGuard {
+            int prev;
+            ~DraftReqGuard() { g_sym_tp3_open_draft_req = prev; }
+        } drg{g_sym_tp3_open_draft_req};
+        g_sym_tp3_open_draft_req = o.draft ? 1 : 0;
+        return original_engine_open(o);
+    }
     if (!gm::sym_tp2_enabled_by_env()) return original_engine_open(o);
     if (o.dump || std::min<int64_t>(o.prompt_batch, o.max_context) < kStageRows) {
         std::fprintf(stderr,
@@ -17406,6 +18510,40 @@ std::unique_ptr<Engine> rocm_sym_tp2_engine_open(const Options& o) {
 }
 
 void rocm_sym_tp2_engine_load(Engine* e, const Options& o) {
+    if (gm::sym_tp3_enabled_by_env()) {
+        if (e && e->split_ && dynamic_cast<Qwen4*>(e) != nullptr) {
+            int dev = 0;
+            (void)cudaGetDevice(&dev);
+            if (dev >= 0 && dev < gm::kSymTp3World && gm::sym_tp3_init_runtime()) {
+                e->lo_ = 0;
+                e->end_ = -1;
+                Options so = o;
+                if (g_sym_tp3_open_draft_req >= 0) {
+                    so.draft = (g_sym_tp3_open_draft_req != 0);
+                }
+                gm::SymTp3EngineInfo pre{};
+                pre.engine = e;
+                pre.stream = nullptr;
+                pre.rank = dev;
+                pre.geom = gm::sym_tp3_geometry_for_rank(dev);
+                gm::sym_tp3_register_engine(pre);
+                try {
+                    original_engine_load(e, so);
+                } catch (...) {
+                    gm::sym_tp3_unregister_engine(e);
+                    throw;
+                }
+                if (const auto* cur = gm::sym_tp3_lookup_engine(e)) {
+                    gm::SymTp3EngineInfo upd = *cur;
+                    upd.stream = e->st_;
+                    gm::sym_tp3_register_engine(upd);
+                }
+                return;
+            }
+        }
+        original_engine_load(e, o);
+        return;
+    }
     if (!gm::sym_tp2_enabled_by_env()) {
         original_engine_load(e, o);
         return;
@@ -17429,6 +18567,7 @@ void rocm_sym_tp2_engine_load(Engine* e, const Options& o) {
                 original_engine_load(e, so);
             } catch (...) {
                 gm::sym_tp2_unregister_engine(e);
+                gm::sym_tp3_unregister_engine(e);
                 throw;
             }
             gm::sym_tp2_update_engine_stream(e, e->st_);
@@ -17440,6 +18579,10 @@ void rocm_sym_tp2_engine_load(Engine* e, const Options& o) {
 
 void rocm_sym_tp2_q4_load_geometry(Qwen4* e) {
     original_q4_load_geometry(e);
+    if (gm::sym_tp3_enabled_by_env()) {
+        herd_musa_sym_tp3_on_q4_geometry(e);
+        return;
+    }
     if (!gm::sym_tp2_enabled_by_env()) return;
     herd_musa_sym_tp2_on_q4_geometry(e);
 }
@@ -17447,6 +18590,15 @@ void rocm_sym_tp2_q4_load_geometry(Qwen4* e) {
 void rocm_sym_tp2_eval(Engine* e0, const int32_t* tokens, int n, bool want_logits) {
     if (gm::sym_pp_enabled_by_env()) {
         musa_sym_pp_eval(e0, tokens, n, want_logits);
+        return;
+    }
+    if (gm::sym_tp3_enabled_by_env()) {
+        sym_fast_picks_clear_window();
+        if (e0 && tokens && n >= 1 && sym_tp3_can_take_trio(e0, 1)) {
+            sym_tp3_eval_trio(e0, tokens, n, want_logits);
+            return;
+        }
+        original_sym_eval(e0, tokens, n, want_logits);
         return;
     }
     if (!gm::sym_tp2_enabled_by_env()) {
@@ -17465,6 +18617,12 @@ bool rocm_sym_tp2_read(Engine* e0, const int32_t* tokens, int n, const Engine::M
                        const std::function<bool(int, int)>* turn, const Engine::CoRead* co, int n_co) {
     if (gm::sym_pp_enabled_by_env()) {
         return musa_sym_pp_read(e0, tokens, n, marks, n_marks, turn, co, n_co);
+    }
+    if (gm::sym_tp3_enabled_by_env()) {
+        if (e0 && sym_tp3_can_take_trio(e0, 1)) {
+            return sym_tp3_read_trio(e0, tokens, n, marks, n_marks, turn, co, n_co);
+        }
+        return original_sym_read(e0, tokens, n, marks, n_marks, turn, co, n_co);
     }
     if (!gm::sym_tp2_enabled_by_env() || !e0 || !sym_tp2_can_take_pair(e0, 1)) {
         return original_sym_read(e0, tokens, n, marks, n_marks, turn, co, n_co);
@@ -17829,9 +18987,16 @@ void rocm_sym_tp2_keep_step(Engine* e0, const int* kept) {
 // per-Engine ROCm IMMA registries, blk.40 draft slot table, and persistent scratch arenas before
 // ~Engine() releases device memory and HIP streams. Never nulls e->st_ on ROCm.
 void rocm_engine_destroy(Engine* e) {
-    if (e && (imma_repack_active() || gm::sym_tp2_is_ready() || gm::sym_pp_is_ready())) {
+    if (e && (imma_repack_active() || gm::sym_tp2_is_ready() || gm::sym_pp_is_ready() || gm::sym_tp3_is_ready())) {
         int prev_dev = 0;
         (void)cudaGetDevice(&prev_dev);
+        if (e->next_ && gm::sym_tp3_is_ready()) {
+            for (Engine* cur = e; cur != nullptr; cur = cur->next_.get()) {
+                (void)cudaSetDevice(cur->device_);
+                if (cur->st_) (void)cudaStreamSynchronize(static_cast<cudaStream_t>(cur->st_));
+            }
+            gm::sym_tp3_cleanup_all();
+        }
         if (e->next_ && gm::sym_tp2_is_ready()) {
             (void)cudaSetDevice(e->device_);
             if (e->st_) (void)cudaStreamSynchronize(static_cast<cudaStream_t>(e->st_));
@@ -17913,6 +19078,98 @@ void rocm_engine_destroy(Engine* e) {
 }
 #endif
 
+#if defined(STRATA_USE_HIP)
+bool rocm_opt_in(const char* name) noexcept {
+    const char* value = std::getenv(name);
+    if (!value || std::strcmp(value, "0") == 0) return false;
+    if (std::strcmp(value, "1") == 0) return true;
+    std::fprintf(stderr, "[herd-rocm] FATAL: invalid %s='%s' (expected 0 or 1)\n", name, value);
+    std::abort();
+}
+
+constexpr char rocm_gdn_symbol[] = "_ZN6strata4poly5Qwen43gdnERNS1_5BlockEi";
+
+bool try_q4_gdn_r4(Qwen4* e, Qwen4::Block& b, int n) {
+    if (n != 4 || !e->rows_of_ || e->n_rows_of_ != n || e->opt_.dump || !imma_repack_active() ||
+        !e->state_ || !b.past || !b.s || !b.wqkv_gate.p || !b.beta_alpha.p || !b.wo.p ||
+        e->n_embd_ != 2048 || e->s_dim_ != 128 || e->k_heads_ * 2 != e->v_heads_ ||
+        e->d_inner_ != e->v_heads_ * 128 || e->conv_dim_ != 2 * e->d_inner_) return false;
+    // The recurrent allocator and GDN must agree. LeapQuant registers this
+    // symbol as its seam name only when packed or raw FP16 state is in use.
+    static const bool other_state = herd::find(rocm_gdn_symbol) != nullptr;
+    const auto* tp = gm::sym_tp3_lookup_engine(e);
+    if (other_state || !tp || !tp->geom.valid || tp->geom.gdn_v_heads != e->v_heads_) return false;
+    const auto* rows = e->rows_of_;
+    if (rows[0].seq == rows[2].seq) return false;
+    gm::RocmGdnR4 p{};
+    for (int i = 0; i < 2; ++i) {
+        const auto& first = rows[2 * i];
+        const auto& second = rows[2 * i + 1];
+        if (first.seq != second.seq || second.pos != first.pos + 1 || second.snap ||
+            (first.seq != e->bound_ && (size_t(first.seq) >= e->seqs_.size() || !e->seqs_[first.seq].state))) return false;
+        p.past[i] = e->seq_state(first.seq, b.past);
+        p.state[i] = e->seq_state(first.seq, b.s);
+        if (first.snap) {
+            p.past_snap[i] = first.snap + (b.past - e->state_);
+            p.state_snap[i] = first.snap + (b.s - e->state_);
+        }
+    }
+    p.wqkv = gm::imma_lookup_u4_dense(b.wqkv_gate.p);
+    p.ba = gm::imma_lookup_u8(b.beta_alpha.p);
+    p.wo = gm::imma_lookup_u4_dense(b.wo.p);
+    p.qkv_scale = b.wqkv_gate.scale;
+    p.ba_scale = b.beta_alpha.scale;
+    p.wo_scale = b.wo.scale;
+    p.v_heads = e->v_heads_;
+    p.eps = e->rms_eps_;
+    p.xn = e->xn_;
+    p.conv = static_cast<const float*>(b.conv.p);
+    p.dt = static_cast<const float*>(b.dt.p);
+    p.a = static_cast<const float*>(b.a.p);
+    p.o_norm = static_cast<const float*>(b.o_norm.p);
+    p.qkv = e->qkv_;
+    p.qkv_gate = e->qkv_gate_;
+    p.alpha = e->alpha_;
+    p.beta = e->beta_;
+    p.gated = e->gated_;
+    p.ao = e->ao_;
+    size_t bytes = 0;
+    p.scratch = gm::imma_lookup_decode_scratch(e, &bytes);
+    p.scratch_bytes = imma_work_scratch_bytes(bytes);
+    p.stream = e->st_;
+    if (!gm::try_rocm_gdn_r4(p)) return false;
+    invalidate_attn_xn_cache();
+    return true;
+}
+
+void (*original_rocm_gdn)(Qwen4*, Qwen4::Block&, int) = nullptr;
+
+void rocm_gdn_hook(Qwen4* e, Qwen4::Block& b, int n) {
+    if (!try_q4_gdn_r4(e, b, n)) original_rocm_gdn(e, b, n);
+}
+
+decltype(&q4_qsa_topk) original_rocm_qsa_topk = nullptr;
+decltype(&q4_qsa_attend) original_rocm_qsa_attend = nullptr;
+
+void rocm_qsa_topk_hook(const float* score, int stride, int32_t* ids, int cap, int32_t* count,
+                        int top_blocks, int block, int64_t pos, int rows, void* stream, const long long* at) {
+    if (!gm::try_rocm_qsa_topk(score, stride, ids, cap, count, top_blocks, block, pos, rows, stream, at)) {
+        original_rocm_qsa_topk(score, stride, ids, cap, count, top_blocks, block, pos, rows, stream, at);
+    }
+}
+
+void rocm_qsa_attend_hook(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                          const int32_t* ids, int cap, const int32_t* count, float* out, float* parts,
+                          size_t part_floats, int dim, int heads, int kv_heads, int rows, float scale,
+                          int ring, void* stream) {
+    if (!gm::try_rocm_qsa_attend(q, keys, vals, kq8, vq8, ids, cap, count, out, parts, part_floats,
+                                dim, heads, kv_heads, rows, scale, ring, stream)) {
+        original_rocm_qsa_attend(q, keys, vals, kq8, vq8, ids, cap, count, out, parts, part_floats,
+                                 dim, heads, kv_heads, rows, scale, ring, stream);
+    }
+}
+#endif
+
 int register_seams() {
 #if defined(STRATA_USE_HIP)
     (void)sym_tp2_rocm_batch_commit_enabled();
@@ -17936,6 +19193,7 @@ int register_seams() {
         void** original;
         Pad pad = Pad::none;
         bool grouped_prompt = false;
+        bool enabled = true;
     } seams[] = {
         {"_ZN6strata4poly6Engine8lin_pairERKNS0_3DevES4_PKfPfS7_iPKv", "grouped-moe.wide-q8-pair", herd::raw(&lin_pair), reinterpret_cast<void**>(&original_lin_pair), Pad::compiler},
         {"_ZN6strata7kernels21native_mmvq_ids_groupEPKiiPvS3_", "grouped-moe.assignments", herd::raw(&make_groups), reinterpret_cast<void**>(&original_group), Pad::clang},
@@ -17945,6 +19203,14 @@ int register_seams() {
         {"_ZN6strata4poly6Engine8moe_cardERNS0_5LayerEiibiib", "grouped-moe.wide-route", herd::raw(&moe_card), reinterpret_cast<void**>(&original_moe)},
         {"_ZN6strata4poly6Engine7lin_rawERKNS0_3DevEPKfPfiPKvib", "grouped-moe.wide-q8", herd::raw(&lin_raw), reinterpret_cast<void**>(&original_lin), Pad::compiler},
 #if defined(STRATA_USE_HIP)
+        {rocm_gdn_symbol, "grouped-moe.rocm-gdn-r4", herd::raw(&rocm_gdn_hook),
+         reinterpret_cast<void**>(&original_rocm_gdn), Pad::compiler, false, rocm_opt_in("HERD_ROCM_GDN_R4_COMPACT")},
+        {"_ZN6strata4poly11q4_qsa_topkEPKfiPiiS3_iiliPvPKx", "grouped-moe.rocm-qsa-topk",
+         herd::raw(&rocm_qsa_topk_hook), reinterpret_cast<void**>(&original_rocm_qsa_topk),
+         Pad::compiler, false, rocm_opt_in("HERD_ROCM_QSA_TOPK")},
+        {"_ZN6strata4poly13q4_qsa_attendEPKfPKtS4_NS0_4Kvq8ES5_PKiiS7_PfS8_miiiifiPv", "grouped-moe.rocm-qsa-attend",
+         herd::raw(&rocm_qsa_attend_hook), reinterpret_cast<void**>(&original_rocm_qsa_attend),
+         Pad::compiler, false, rocm_opt_in("HERD_ROCM_QSA_ATTEND")},
         {"_ZN6strata7kernels18gemm_iq_i8_groupedEiPKvmiiS2_lPKiiiS4_PflPvS4_PKl", "grouped-moe.routed-prefill", herd::raw(&routed_prefill), reinterpret_cast<void**>(&original_prefill), Pad::compiler},
         {"_ZN6strata4poly8gemv_f32EPKfS2_PfiiiiPv", "grouped-moe.fp32", herd::raw(&fp32), reinterpret_cast<void**>(&original_fp32), Pad::clang},
         {"_ZN6strata4poly9gemv_pairEiPKvS2_PKfPfS5_iiiiPv", "grouped-moe.fp32-pair", herd::raw(&fp32_pair), reinterpret_cast<void**>(&original_fp32_pair), Pad::clang},
@@ -17987,6 +19253,7 @@ int register_seams() {
         {"_ZN6strata4poly11most_likelyEPKfi", "grouped-moe.musa-most-likely", herd::raw(&musa_most_likely), reinterpret_cast<void**>(&original_most_likely), Pad::compiler},
         {"_ZN6strata4poly6Engine4openERKNS0_7OptionsE", "grouped-moe.musa-engine-open", herd::raw(&musa_engine_open), reinterpret_cast<void**>(&original_engine_open), Pad::compiler},
         {"_ZN6strata4poly6Engine4loadERKNS0_7OptionsE", "grouped-moe.musa-engine-load", herd::raw(&musa_engine_load), reinterpret_cast<void**>(&original_engine_load), Pad::compiler},
+        {"_ZN6strata4poly6Engine3h2dEPvPKvm", "grouped-moe.musa-engine-h2d", herd::raw(&musa_engine_h2d), reinterpret_cast<void**>(&original_engine_h2d), Pad::compiler},
         {"_ZN6strata4poly6EngineD2Ev", "grouped-moe.musa-engine-destroy", herd::raw(&musa_engine_destroy), reinterpret_cast<void**>(&original_musa_engine_destroy), Pad::compiler},
 #elif defined(STRATA_USE_HIP)
         {"_ZN6strata4poly6Engine4stepEPKiS3_i", "grouped-moe.rocm-sym-tp2-step3", herd::raw(&rocm_sym_tp2_step3), reinterpret_cast<void**>(&original_sym_step3), Pad::compiler},
@@ -18038,6 +19305,7 @@ int register_seams() {
     // Qualify the CUDA prompt products without changing resident decode math.
     int registered = 0;
     for (const auto& seam : seams) {
+        if (!seam.enabled) continue;
         if (prompt_only && !seam.grouped_prompt) continue;
         void* target = herd::resolve(seam.symbol);
         if (!target) {
@@ -20340,6 +21608,10 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         bool diag_has_top4 = false;
         int diag_total = 0;
         int diag_hit[4] = {0, 0, 0, 0};
+        bool is_sibling_tree = false;
+        int last_hit_branch = 0;
+        int sib_total = 0;
+        int sib_hit[4] = {0, 0, 0, 0};
     };
     auto seq_has_image = [&](int s, int64_t row) noexcept -> bool {
         if (s == e0.bound_) return e0.image_at(row) != nullptr;
@@ -20476,15 +21748,30 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         }
     }
     const bool b2_hybrid_ready = (b2_hybrid_max_wlen >= 3);
+    const int b2_top2_tree_mode = musa_mtp_top2_tree_mode();
+    const int b2_top2_tree_req_wlen = (b2_top2_tree_mode == 2) ? 4 : ((b2_top2_tree_mode == 1) ? 3 : 0);
+    const bool b2_top2_tree_ready =
+        (b2_top2_tree_req_wlen >= 3) && (N == 2) && !b2_wlen3_ready && !b2_hybrid_ready && !b2_split_draft_env &&
+        herd_q4_fp16_sibling_tree_enabled && herd_q4_fp16_sibling_tree_enabled() &&
+        herd_q4_fp16_sibling_tree_supported && herd_q4_fp16_sibling_tree_supported(&e0, b2_top2_tree_req_wlen) &&
+        herd_q4_fp16_sibling_tree_supported(e1, b2_top2_tree_req_wlen) &&
+        herd_q4_fp16_sibling_tree_arm && herd_q4_fp16_sibling_tree_compact_kv &&
+        herd_imma_gdn_conv_sibling_tree_arm && herd_q4_rec_sibling_tree_arm &&
+        b2_window_capacity_ok(b2_top2_tree_req_wlen) &&
+        (e1->wlogits_rows_ >= b2_top2_tree_req_wlen + 1) &&
+        musa_mtp_topk_diag_buffers(0, nullptr, nullptr) &&
+        musa_mtp_topk_diag_buffers(1, nullptr, nullptr);
     const int dr0_dst = b2_wlen3_ready
                             ? 3
                             : (b2_hybrid_ready
                                    ? b2_hybrid_max_wlen
-                                   : (b2_suffix_mtp_ready ? (2 + b2_suffix_max_extra) : 2));
+                                   : (b2_suffix_mtp_ready
+                                          ? (2 + b2_suffix_max_extra)
+                                          : (b2_top2_tree_ready ? b2_top2_tree_req_wlen : 2)));
     const int kDr1Dst = dr0_dst + 1;
     const int kDr2Dst = dr0_dst + 2;
     const bool b2_wlen4_ready = b2_hybrid_ready && b2_hybrid_mtp_steps >= 3 && b2_hybrid_max_wlen >= 4;
-    [[maybe_unused]] const bool use_multi_snap = b2_wlen3_ready || b2_suffix_mtp_ready || b2_hybrid_ready;
+    [[maybe_unused]] const bool use_multi_snap = b2_wlen3_ready || b2_suffix_mtp_ready || b2_hybrid_ready || b2_top2_tree_ready;
 
     std::vector<TikMtpSlot> S(static_cast<size_t>(N));
     for (int idx = 0; idx < N; ++idx) {
@@ -20499,7 +21786,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         }
         S[size_t(idx)].b = b;
         S[size_t(idx)].seq = s;
-        if (b2_wlen3_ready || b2_suffix_mtp_ready || b2_hybrid_ready) {
+        if (b2_wlen3_ready || b2_suffix_mtp_ready || b2_hybrid_ready || b2_top2_tree_ready) {
             S[size_t(idx)].snap0 = (e0.rec_n_ > 0) ? ((idx == 0) ? e0.snap_ : e0.step_snap_) : nullptr;
             S[size_t(idx)].snap1 = (e1->rec_n_ > 0) ? ((idx == 0) ? e1->snap_ : e1->step_snap_) : nullptr;
             S[size_t(idx)].snap_key = 0x200 + idx;
@@ -20811,6 +22098,22 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                          tot_all, hit_all[0] * da, hit_all[1] * da, hit_all[2] * da, hit_all[3] * da);
             std::fflush(stderr);
         }
+        if (b2_top2_tree_ready) {
+            int stot = 0, shit[4] = {0, 0, 0, 0};
+            std::fprintf(stderr, "[x96-sib-tree] mode=%d", b2_top2_tree_mode);
+            for (int i = 0; i < N; ++i) {
+                const auto& st = S[size_t(i)];
+                stot += st.sib_total;
+                for (int k = 0; k < 4; ++k) shit[k] += st.sib_hit[k];
+                std::fprintf(stderr, " slot%d(n=%d miss=%d h1=%d h2=%d h3=%d)",
+                             st.b, st.sib_total, st.sib_hit[0], st.sib_hit[1], st.sib_hit[2], st.sib_hit[3]);
+            }
+            const double d = stot > 0 ? (100.0 / double(stot)) : 0.0;
+            std::fprintf(stderr, " | all(n=%d miss=%.2f%% h1=%.2f%% h2=%.2f%% h3=%.2f%% acc=%.2f%%)\n",
+                         stot, shit[0] * d, shit[1] * d, shit[2] * d, shit[3] * d,
+                         (shit[1] + shit[2] + shit[3]) * d);
+            std::fflush(stderr);
+        }
 #endif
     };
 
@@ -20846,6 +22149,13 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 if (gpu0_armed && *gpu0_armed) {
                     gm::sym_lmhead_abort_gpu0_wait(st1);
                     *gpu0_armed = false;
+                }
+                if (step_i == 0 && (musa_mtp_top2_tree_mode() > 0 || musa_mtp_topk_diag_enabled())) {
+                    int32_t *d_top4 = nullptr, *h_top4 = nullptr;
+                    if (musa_mtp_topk_diag_buffers(1, &d_top4, &h_top4) && d_top4 && h_top4) {
+                        (void)cudaMemsetAsync(d_top4, 0xFF, 4 * sizeof(int32_t), st1);
+                        (void)cudaMemcpyAsync(h_top4, d_top4, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost, st1);
+                    }
                 }
 #else
                 if (gpu0_armed) *gpu0_armed = false;
@@ -20891,6 +22201,15 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
             q4_dr0, sl.next, /*i=*/0, q4_dr0->d_picks_ + dst_off, q4_dr0->h_picks_ + dst_off,
             dst_off, host_slot, /*split_blocks=*/0, /*need_own=*/false, /*at_slot_base=*/4);
         if (!fused_ok) {
+#if defined(__MUSA_BUILD__)
+            if (musa_mtp_top2_tree_mode() > 0 || musa_mtp_topk_diag_enabled()) {
+                int32_t *d_top4 = nullptr, *h_top4 = nullptr;
+                if (musa_mtp_topk_diag_buffers(0, &d_top4, &h_top4) && d_top4 && h_top4) {
+                    (void)cudaMemsetAsync(d_top4, 0xFF, 4 * sizeof(int32_t), st_dr0);
+                    (void)cudaMemcpyAsync(h_top4, d_top4, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_dr0);
+                }
+            }
+#endif
             q4_dr0->draft_step(sl.next, 0);
             if (!(lds_dr0 && likeliest_rows_musa(q4_dr0->logits_, dr, 1, q4_dr0->d_picks_ + dst_off,
                                                  lds_dr0, imma_work_scratch_bytes(lds_dr0_b), q4_dr0->st_))) {
@@ -20922,7 +22241,22 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         const auto timing = prof.time(bp::Host::emit_keep);
         cudaSetDevice(1);
         e1->hold(S[size_t(idx)].seq);
-        if (kept < S[size_t(idx)].wlen) {
+        if (S[size_t(idx)].is_sibling_tree) {
+            const int snap_slot = S[size_t(idx)].last_hit_branch;
+            if (snap_slot < S[size_t(idx)].wlen - 1 && e1->rec_n_ > 0 && S[size_t(idx)].snap1) {
+                const float* snap_src = S[size_t(idx)].snap1 + size_t(snap_slot) * size_t(e1->rec_n_);
+                bgen_check_cuda(cudaMemcpyAsync(e1->state_, snap_src, size_t(e1->rec_n_) * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, st1), "restore GPU1 sibling snapshot");
+            }
+            if (snap_slot >= 1 && herd_q4_fp16_sibling_tree_compact_kv) {
+                if (!herd_q4_fp16_sibling_tree_compact_kv(e1, e1->pos_, snap_slot)) {
+                    throw std::runtime_error("GPU1 sibling-tree compact_kv failed");
+                }
+            }
+            if (kept < S[size_t(idx)].wlen) {
+                e1->on_keep_truncate(e1->pos_ + kept, kept, S[size_t(idx)].wlen);
+            }
+        } else if (kept < S[size_t(idx)].wlen) {
             if (e1->rec_n_ > 0 && S[size_t(idx)].snap1) {
                 if (use_pingpong && S[size_t(idx)].wlen <= 2) {
                     S[size_t(idx)].parity1 ^= 1u;
@@ -20946,7 +22280,22 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         const auto timing = prof.time(bp::Host::emit_keep);
         cudaSetDevice(0);
         e0.hold(S[size_t(idx)].seq);
-        if (kept < S[size_t(idx)].wlen) {
+        if (S[size_t(idx)].is_sibling_tree) {
+            const int snap_slot = S[size_t(idx)].last_hit_branch;
+            if (snap_slot < S[size_t(idx)].wlen - 1 && e0.rec_n_ > 0 && S[size_t(idx)].snap0) {
+                const float* snap_src = S[size_t(idx)].snap0 + size_t(snap_slot) * size_t(e0.rec_n_);
+                bgen_check_cuda(cudaMemcpyAsync(e0.state_, snap_src, size_t(e0.rec_n_) * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, st0), "restore GPU0 sibling snapshot");
+            }
+            if (snap_slot >= 1 && herd_q4_fp16_sibling_tree_compact_kv) {
+                if (!herd_q4_fp16_sibling_tree_compact_kv(&e0, e0.pos_, snap_slot)) {
+                    throw std::runtime_error("GPU0 sibling-tree compact_kv failed");
+                }
+            }
+            if (kept < S[size_t(idx)].wlen) {
+                e0.on_keep_truncate(e0.pos_ + kept, kept, S[size_t(idx)].wlen);
+            }
+        } else if (kept < S[size_t(idx)].wlen) {
             if (e0.rec_n_ > 0 && S[size_t(idx)].snap0) {
                 if (use_pingpong && S[size_t(idx)].wlen <= 2) {
                     S[size_t(idx)].parity0 ^= 1u;
@@ -20978,7 +22327,28 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         const auto timing = prof.time(bp::Host::emit_keep);
         cudaSetDevice(1);
         e1->hold(S[size_t(idx)].seq);
-        if (kept < S[size_t(idx)].wlen) {
+        if (S[size_t(idx)].is_sibling_tree) {
+            const int snap_slot = S[size_t(idx)].last_hit_branch;
+            if (snap_slot < S[size_t(idx)].wlen - 1 && e1->rec_n_ > 0 && S[size_t(idx)].snap1) {
+                const float* snap_src = S[size_t(idx)].snap1 + size_t(snap_slot) * size_t(e1->rec_n_);
+                if (defer_state) {
+                    defer_state->dst = e1->state_;
+                    defer_state->src = snap_src;
+                    defer_state->bytes = size_t(e1->rec_n_) * sizeof(float);
+                } else {
+                    bgen_check_cuda(cudaMemcpyAsync(e1->state_, snap_src, size_t(e1->rec_n_) * sizeof(float),
+                                                    cudaMemcpyDeviceToDevice, st1), "restore GPU1 sibling snapshot");
+                }
+            }
+            if (snap_slot >= 1 && herd_q4_fp16_sibling_tree_compact_kv) {
+                if (!herd_q4_fp16_sibling_tree_compact_kv(e1, e1->pos_, snap_slot)) {
+                    throw std::runtime_error("GPU1 sibling-tree compact_kv failed");
+                }
+            }
+            if (kept < S[size_t(idx)].wlen) {
+                e1->on_keep_truncate(e1->pos_ + kept, kept, S[size_t(idx)].wlen);
+            }
+        } else if (kept < S[size_t(idx)].wlen) {
             if (e1->rec_n_ > 0 && S[size_t(idx)].snap1) {
                 const float* snap_src = S[size_t(idx)].snap1 + size_t(kept - 1) * size_t(e1->rec_n_);
                 if (use_pingpong && S[size_t(idx)].wlen <= 2) {
@@ -20996,7 +22366,18 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         }
         if (e1->draft_) {
             const int first = (e1->ahead_pos_ == e1->pos_ && S[size_t(idx)].toks[0] == e1->ahead_tok_) ? 1 : 0;
-            e1->draft_rows(S[size_t(idx)].toks, first, kept);
+            if (S[size_t(idx)].is_sibling_tree && kept == 2 && S[size_t(idx)].last_hit_branch >= 2 && q4_1) {
+                const int hb = S[size_t(idx)].last_hit_branch;
+                const size_t dh = size_t(q4_1->hc_dim_);
+                gm::musa_launch_copy_f32_vec4_bar_safe(
+                    e1->hn_ + 2u * dh,
+                    e1->hn_ + size_t(1 + hb) * dh,
+                    int(dh), st1);
+                int32_t sib_toks[2] = {S[size_t(idx)].toks[0], S[size_t(idx)].toks[hb]};
+                e1->draft_rows(sib_toks, first, kept);
+            } else {
+                e1->draft_rows(S[size_t(idx)].toks, first, kept);
+            }
         }
         e1->on_keep(e1->pos_, kept);
         e1->on_after_keep(e1->pos_ + kept);
@@ -21154,6 +22535,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
 
         sl.held.push_back(slot_st.toks[0]);
         out_kept = 1;
+        slot_st.last_hit_branch = 0;
         int32_t t = e1->h_picks_[0].token;
 #if defined(__MUSA_BUILD__)
         if (slot_st.diag_has_top4) {
@@ -21168,12 +22550,30 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
         }
 #endif
         bool alive = record_one(t);
-        for (int wi = 1; wi < slot_st.wlen; ++wi) {
-            if (!alive || t != slot_st.toks[wi]) break;
-            sl.held.push_back(t);
-            out_kept = wi + 1;
-            t = e1->h_picks_[wi].token;
-            alive = record_one(t);
+        if (slot_st.is_sibling_tree) {
+            ++slot_st.sib_total;
+            for (int r = 1; r < slot_st.wlen; ++r) {
+                if (!alive) break;
+                if (t == slot_st.toks[r]) {
+                    slot_st.last_hit_branch = r;
+                    sl.held.push_back(t);
+                    out_kept = 2;
+                    t = e1->h_picks_[r].token;
+                    alive = record_one(t);
+                    break;
+                }
+            }
+            if (slot_st.last_hit_branch >= 0 && slot_st.last_hit_branch < 4) {
+                ++slot_st.sib_hit[slot_st.last_hit_branch];
+            }
+        } else {
+            for (int wi = 1; wi < slot_st.wlen; ++wi) {
+                if (!alive || t != slot_st.toks[wi]) break;
+                sl.held.push_back(t);
+                out_kept = wi + 1;
+                t = e1->h_picks_[wi].token;
+                alive = record_one(t);
+            }
         }
         sl.next = t;
         sync_suffix_hist(idx);
@@ -21423,7 +22823,8 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                     return sym_pp_window_stage1(e1, S[size_t(nxt)].toks, S[size_t(nxt)].wlen,
                                                 /*picks=*/true, mb_nxt, 0, pp1_snap(nxt),
                                                 pp1_key(nxt), /*split_lmhead=*/false,
-                                                /*push_hn_slot=*/mb_nxt, /*prev_hn_slot=*/mb_cur);
+                                                /*push_hn_slot=*/mb_nxt, /*prev_hn_slot=*/mb_cur,
+                                                S[size_t(nxt)].is_sibling_tree);
                 });
 
                 // 2) GPU0 SAME-CARD SERIALIZED PIPELINE (overlapped 100% behind GPU1 stage1(nxt)!):
@@ -21443,6 +22844,14 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 if (!gm::sym_pp_recv_hn_on_gpu0_async(mb_cur, q4_dr0->hn_ + dh,
                                                       size_t(S[size_t(cur)].wlen) * dh * sizeof(float), st_dr0)) {
                     throw std::runtime_error("musa_sym_pp_bgen_mtp_tiktok: recv_hn_on_gpu0 failed");
+                }
+                if (S[size_t(cur)].is_sibling_tree && kept_cur == 2 && S[size_t(cur)].last_hit_branch >= 2) {
+                    const int hb = S[size_t(cur)].last_hit_branch;
+                    gm::musa_launch_copy_f32_vec4_bar_safe(
+                        q4_dr0->hn_ + 2u * dh,
+                        q4_dr0->hn_ + size_t(1 + hb) * dh,
+                        int(dh), st_dr0);
+                    S[size_t(cur)].toks[1] = S[size_t(cur)].toks[hb];
                 }
                 dr0_drw2_dirty[cur] = false;
 
@@ -21575,7 +22984,8 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                         }
                     }
                 } else {
-                    const bool try_drw2 = want_next_cur && kept_cur == 2 && S[size_t(cur)].wlen == 2 &&
+                    const bool try_drw2 = want_next_cur && kept_cur == 2 &&
+                                          (S[size_t(cur)].wlen == 2 || S[size_t(cur)].is_sibling_tree) &&
                                           (q4_dr0->ahead_pos_ == pos_old) &&
                                           (S[size_t(cur)].toks[0] == q4_dr0->ahead_tok_) &&
                                           can_guess_next(sl_cur, pos_old + 2);
@@ -21606,6 +23016,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                     }
                 }
 
+                S[size_t(cur)].diag_has_top4 = false;
                 if (has_dr || want_next_cur) {
                     cudaSetDevice(0);
                     const auto rc = prof.host(bp::Host::wait_dr, [&] { return cudaEventSynchronize(ev_dr0); });
@@ -21613,7 +23024,7 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                     if (has_dr) {
                         g_next = q4_dr0->h_picks_[dr0_dst].token;
 #if defined(__MUSA_BUILD__)
-                        if (musa_mtp_topk_diag_enabled() && g_next >= 0) {
+                        if ((b2_top2_tree_ready || musa_mtp_topk_diag_enabled()) && g_next >= 0) {
                             int32_t* h_top4 = nullptr;
                             if (musa_mtp_topk_diag_buffers(0, nullptr, &h_top4) && h_top4) {
                                 for (int k = 0; k < 4; ++k) S[size_t(cur)].diag_top4[k] = h_top4[k];
@@ -21646,8 +23057,28 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 S[size_t(cur)].toks[2] = (g_next >= 0 && g_next2 >= 0) ? g_next2 : 0;
                 S[size_t(cur)].toks[3] = (g_next >= 0 && g_next2 >= 0 && g_next3 >= 0) ? g_next3 : 0;
                 S[size_t(cur)].wlen = (g_next >= 0) ? ((g_next2 >= 0) ? ((g_next3 >= 0) ? 4 : 3) : 2) : 1;
+                S[size_t(cur)].is_sibling_tree = false;
+                if (b2_top2_tree_ready && has_dr && g_next >= 0 && !want_wlen3_cur && !want_wlen4_cur &&
+                    !seq_has_image(S[size_t(cur)].seq, pos_after) &&
+                    !seq_has_image(S[size_t(cur)].seq, pos_after + 1) &&
+                    S[size_t(cur)].diag_has_top4 && S[size_t(cur)].diag_top4[0] == g_next) {
+                    const int32_t c1 = S[size_t(cur)].diag_top4[1];
+                    const bool c1_ok = (c1 >= 0 && c1 < e0.n_vocab_ && c1 != g_next);
+                    if (c1_ok && pos_after + 3 <= e0.opt_.max_context) {
+                        S[size_t(cur)].toks[2] = c1;
+                        S[size_t(cur)].wlen = 3;
+                        S[size_t(cur)].is_sibling_tree = true;
+                        if (b2_top2_tree_mode == 2 && pos_after + 4 <= e0.opt_.max_context) {
+                            const int32_t c2 = S[size_t(cur)].diag_top4[2];
+                            if (c2 >= 0 && c2 < e0.n_vocab_ && c2 != g_next && c2 != c1) {
+                                S[size_t(cur)].toks[3] = c2;
+                                S[size_t(cur)].wlen = 4;
+                            }
+                        }
+                    }
+                }
                 const bool r34_skip_reconcile =
-                    musa_gdn_r34_snaps_enabled() &&
+                    musa_gdn_r34_snaps_enabled() && !S[size_t(cur)].is_sibling_tree &&
                     (S[size_t(cur)].wlen == 3 || S[size_t(cur)].wlen == 4);
                 if (use_pingpong && !r34_skip_reconcile && S[size_t(cur)].wlen > 2 &&
                     (S[size_t(cur)].parity0 || S[size_t(cur)].parity1)) {
@@ -21659,11 +23090,23 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 bgen_check_cuda(cudaStreamWaitEvent(st0, ev_dr0, 0), "serialize GPU0 stage0 after e_dr0");
                 {
                     auto pp0 = arm_pp0(cur);
-                    if (!stage0_with_profile([&] {
+                    bool st0_ok = stage0_with_profile([&] {
+                        return sym_pp_window_stage0(&e0, S[size_t(cur)].toks, S[size_t(cur)].wlen, nullptr,
+                                                    mb_cur, mb_nxt, pp0_snap(cur), pp0_key(cur),
+                                                    row0_preloaded, S[size_t(cur)].is_sibling_tree);
+                    });
+                    if (!st0_ok && S[size_t(cur)].is_sibling_tree) {
+                        S[size_t(cur)].is_sibling_tree = false;
+                        S[size_t(cur)].wlen = 2;
+                        S[size_t(cur)].toks[2] = 0;
+                        S[size_t(cur)].toks[3] = 0;
+                        st0_ok = stage0_with_profile([&] {
                             return sym_pp_window_stage0(&e0, S[size_t(cur)].toks, S[size_t(cur)].wlen, nullptr,
                                                         mb_cur, mb_nxt, pp0_snap(cur), pp0_key(cur),
-                                                        row0_preloaded);
-                        })) {
+                                                        row0_preloaded, /*sibling_tree=*/false);
+                        });
+                    }
+                    if (!st0_ok) {
                         break; // Drain in-flight nxt cleanly below!
                     }
                 }
@@ -21729,10 +23172,13 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                                                  DeferredStateRestore& defer_st1, bool& overlap_st1) {
                     defer_st1 = {};
                     overlap_st1 = false;
-                    if (kept >= S[size_t(cur_idx)].wlen) return;
+                    const bool is_sib = S[size_t(cur_idx)].is_sibling_tree;
+                    const int snap_slot = is_sib ? S[size_t(cur_idx)].last_hit_branch : (kept - 1);
+                    if (!is_sib && kept >= S[size_t(cur_idx)].wlen) return;
+                    if (is_sib && snap_slot >= S[size_t(cur_idx)].wlen - 1) return;
                     if (e1->rec_n_ > 0 && S[size_t(cur_idx)].snap1) {
                         defer_st1.dst = e1->state_;
-                        defer_st1.src = S[size_t(cur_idx)].snap1 + size_t(kept - 1) * size_t(e1->rec_n_);
+                        defer_st1.src = S[size_t(cur_idx)].snap1 + size_t(snap_slot) * size_t(e1->rec_n_);
                         defer_st1.bytes = size_t(e1->rec_n_) * sizeof(float);
                         overlap_st1 = (st1_copy && ev_pre_copy1 && ev_post_copy1);
                         if (overlap_st1) {
@@ -21743,9 +23189,20 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 };
                 auto launch_drw2_truncate_async = [&](int cur_idx, int kept,
                                                       const DeferredStateRestore& defer_st1, bool overlap_st1) {
-                    if (kept >= S[size_t(cur_idx)].wlen) return;
+                    const bool is_sib = S[size_t(cur_idx)].is_sibling_tree;
+                    if (!is_sib && kept >= S[size_t(cur_idx)].wlen) return;
                     cudaSetDevice(1);
-                    e1->on_keep_truncate(pos_old + kept, kept, S[size_t(cur_idx)].wlen);
+                    if (is_sib) {
+                        const int snap_slot = S[size_t(cur_idx)].last_hit_branch;
+                        if (snap_slot >= 1 && herd_q4_fp16_sibling_tree_compact_kv) {
+                            if (!herd_q4_fp16_sibling_tree_compact_kv(e1, pos_old, snap_slot)) {
+                                throw std::runtime_error("GPU1 DRW2 sibling-tree compact_kv failed");
+                            }
+                        }
+                    }
+                    if (kept < S[size_t(cur_idx)].wlen) {
+                        e1->on_keep_truncate(pos_old + kept, kept, S[size_t(cur_idx)].wlen);
+                    }
                     if (overlap_st1 && defer_st1.bytes > 0) {
                         bgen_check_cuda(cudaStreamWaitEvent(st1_copy, ev_pre_copy1, 0), "wait pre-copy1 (DRW2 truncate)");
                         bgen_check_cuda(cudaMemcpyAsync(defer_st1.dst, defer_st1.src, defer_st1.bytes,
@@ -21971,9 +23428,20 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                         DeferredStateRestore drw2_defer_st1{};
                         bool drw2_overlap_st1 = false;
                         prepare_drw2_truncate(cur, 2, drw2_defer_st1, drw2_overlap_st1);
+                        int32_t drw2_tok1 = S[size_t(cur)].toks[1];
+                        if (S[size_t(cur)].is_sibling_tree && S[size_t(cur)].last_hit_branch >= 2) {
+                            const int hb = S[size_t(cur)].last_hit_branch;
+                            const size_t dh = size_t(q4_1->hc_dim_);
+                            cudaSetDevice(1);
+                            gm::musa_launch_copy_f32_vec4_bar_safe(
+                                e1->hn_ + 2u * dh,
+                                e1->hn_ + size_t(1 + hb) * dh,
+                                int(dh), st1);
+                            drw2_tok1 = S[size_t(cur)].toks[hb];
+                        }
                         drw2_ok = prof.gpu(bp::Gpu::dr, [&] {
                             return sym_pp_draft_rows1_step0_fused_argmax(
-                                q4_1, S[size_t(cur)].toks[1], sl_cur.next,
+                                q4_1, drw2_tok1, sl_cur.next,
                                 e1->d_picks_ + dr0_dst, e1->h_picks_ + dr0_dst, dr0_dst, mb_cur,
                                 wait_guard.armed ? b2_split_b : 0, /*need_own=*/false);
                         });
@@ -22065,7 +23533,9 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                     st1_nxt_ok = stage1_with_profile(nxt, mb_nxt, [&] {
                         return sym_pp_window_stage1(e1, S[size_t(nxt)].toks, S[size_t(nxt)].wlen,
                                                     /*picks=*/true, mb_nxt, 0, pp1_snap(nxt),
-                                                    pp1_key(nxt));
+                                                    pp1_key(nxt), /*split_lmhead=*/false,
+                                                    /*push_hn_slot=*/-1, /*prev_hn_slot=*/-1,
+                                                    /*sibling_tree=*/S[size_t(nxt)].is_sibling_tree);
                     });
 
                     // Default path (b2_split_b == 0): enqueue keep_gpu0(cur) now while GPU1 runs DRW2+stage1(nxt),
@@ -22085,12 +23555,13 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                     }
 
                     // Only wait on ev_dr (~0.6-0.8 ms keep1 + split draft), NEVER on stage1(nxt) (~10 ms)!
+                    S[size_t(cur)].diag_has_top4 = false;
                     if (has_dr) {
                         cudaSetDevice(1);
                         wait_native_draft();
                         g_next = e1->h_picks_[dr0_dst].token;
 #if defined(__MUSA_BUILD__)
-                        if (musa_mtp_topk_diag_enabled() && g_next >= 0) {
+                        if ((b2_top2_tree_ready || musa_mtp_topk_diag_enabled()) && g_next >= 0) {
                             int32_t* h_top4 = nullptr;
                             if (musa_mtp_topk_diag_buffers(1, nullptr, &h_top4) && h_top4) {
                                 for (int k = 0; k < 4; ++k) S[size_t(cur)].diag_top4[k] = h_top4[k];
@@ -22298,23 +23769,42 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 S[size_t(cur)].toks[1] = (g_next >= 0) ? g_next : 0;
                 S[size_t(cur)].toks[2] = (g_next >= 0 && g_next2 >= 0) ? g_next2 : 0;
                 S[size_t(cur)].toks[3] = (g_next >= 0 && g_next2 >= 0 && g_next3 >= 0) ? g_next3 : 0;
+                S[size_t(cur)].is_sibling_tree = false;
+                S[size_t(cur)].last_hit_branch = 0;
                 int next_wlen = 1;
                 if (g_next >= 0) {
                     next_wlen = 2;
                     if (g_next2 >= 0) {
                         next_wlen = 3;
                         if (g_next3 >= 0) next_wlen = 4;
+                    } else if (b2_top2_tree_ready && S[size_t(cur)].diag_has_top4 &&
+                               S[size_t(cur)].diag_top4[0] == g_next) {
+                        const int req_wlen = (b2_top2_tree_mode >= 2) ? 4 : 3;
+                        int w = 2;
+                        for (int k = 1; k < 4 && w < req_wlen; ++k) {
+                            const int32_t cand = S[size_t(cur)].diag_top4[k];
+                            if (cand < 0 || cand >= e0.n_vocab_) continue;
+                            bool dup = false;
+                            for (int j = 1; j < w; ++j) {
+                                if (S[size_t(cur)].toks[j] == cand) { dup = true; break; }
+                            }
+                            if (!dup) S[size_t(cur)].toks[w++] = cand;
+                        }
+                        if (w >= 3) {
+                            next_wlen = w;
+                            S[size_t(cur)].is_sibling_tree = true;
+                        }
                     }
                 }
                 S[size_t(cur)].mtp_wlen = next_wlen;
-                if (b2_hybrid_suffix_on && next_wlen >= 2 && next_wlen < b2_hybrid_max_wlen) {
+                if (!S[size_t(cur)].is_sibling_tree && b2_hybrid_suffix_on && next_wlen >= 2 && next_wlen < b2_hybrid_max_wlen) {
                     next_wlen += extend_with_suffix_hybrid(cur, pos_after, next_wlen, b2_hybrid_max_wlen);
-                } else if (b2_suffix_mtp_ready && g_next >= 0 && g_next2 < 0) {
+                } else if (!S[size_t(cur)].is_sibling_tree && b2_suffix_mtp_ready && g_next >= 0 && g_next2 < 0) {
                     next_wlen += extend_with_suffix(cur, pos_after, g_next);
                 }
                 S[size_t(cur)].wlen = next_wlen;
                 const bool r34_skip_reconcile =
-                    musa_gdn_r34_snaps_enabled() &&
+                    musa_gdn_r34_snaps_enabled() && !S[size_t(cur)].is_sibling_tree &&
                     (S[size_t(cur)].wlen == 3 || S[size_t(cur)].wlen == 4);
                 if (use_pingpong && !r34_skip_reconcile && S[size_t(cur)].wlen > 2 &&
                     (S[size_t(cur)].parity0 || S[size_t(cur)].parity1)) {
@@ -22325,11 +23815,23 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
                 e0.hold(S[size_t(cur)].seq);
                 {
                     auto pp0 = arm_pp0(cur);
-                    if (!stage0_with_profile([&] {
+                    bool st0_cur_ok = stage0_with_profile([&] {
+                        return sym_pp_window_stage0(&e0, S[size_t(cur)].toks, S[size_t(cur)].wlen, nullptr,
+                                                    mb_cur, mb_nxt, pp0_snap(cur), pp0_key(cur),
+                                                    row0_preloaded, /*sibling_tree=*/S[size_t(cur)].is_sibling_tree);
+                    });
+                    if (!st0_cur_ok && S[size_t(cur)].is_sibling_tree) {
+                        // Fail-closed: fall back to linear wlen=2 without aborting.
+                        S[size_t(cur)].is_sibling_tree = false;
+                        S[size_t(cur)].wlen = 2;
+                        S[size_t(cur)].mtp_wlen = 2;
+                        st0_cur_ok = stage0_with_profile([&] {
                             return sym_pp_window_stage0(&e0, S[size_t(cur)].toks, S[size_t(cur)].wlen, nullptr,
                                                         mb_cur, mb_nxt, pp0_snap(cur), pp0_key(cur),
-                                                        row0_preloaded);
-                        })) {
+                                                        row0_preloaded, /*sibling_tree=*/false);
+                        });
+                    }
+                    if (!st0_cur_ok) {
                         pp0.disarm();
                         if (drw2_ok && drw2_kept > 0 && q4_1) {
                             // Restore external hn_[0] invariant if exiting early after DRW2 skipped copy2(hn_+kept*dh -> hn_).
@@ -22424,6 +23926,14 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
             if (!gm::sym_pp_recv_hn_on_gpu0_async(mb_nxt, q4_dr0->hn_ + dh,
                                                   size_t(S[size_t(nxt)].wlen) * dh * sizeof(float), st_dr0)) {
                 throw std::runtime_error("musa_sym_pp_bgen_mtp_tiktok: final recv_hn_on_gpu0 failed");
+            }
+            if (S[size_t(nxt)].is_sibling_tree && kept_nxt == 2 && S[size_t(nxt)].last_hit_branch >= 2) {
+                const int hb = S[size_t(nxt)].last_hit_branch;
+                gm::musa_launch_copy_f32_vec4_bar_safe(
+                    q4_dr0->hn_ + 2u * dh,
+                    q4_dr0->hn_ + size_t(1 + hb) * dh,
+                    int(dh), st_dr0);
+                S[size_t(nxt)].toks[1] = S[size_t(nxt)].toks[hb];
             }
             keep_dr0(nxt, kept_nxt);
             // Restore external hn_[0] invariant for any slot whose last beat ran DRW2 (skipped copy2).
@@ -23887,6 +25397,63 @@ extern "C" __attribute__((visibility("default"))) void herd_musa_sym_tp2_on_q4_g
                  q4->n_head_, q4->n_kv_, q4->n_ff_shexp_,
                  info.vocab.local_rows(info.rank), info.vocab.half_draft);
 }
+#if defined(STRATA_USE_HIP)
+extern "C" __attribute__((visibility("default"))) void herd_musa_sym_tp3_on_q4_geometry(void* qwen4_ptr) noexcept {
+    auto* q4 = static_cast<strata::poly::Qwen4*>(qwen4_ptr);
+    if (!q4) return;
+    const auto* existing = herd::grouped_moe::sym_tp3_lookup_engine(q4);
+    if (!existing) return;
+    if (existing->orig_n_head > 0) return;
+
+    const auto geom = herd::grouped_moe::sym_tp3_geometry_for_rank(existing->rank);
+    const bool ok_geom =
+        geom.valid &&
+        (q4->k_heads_ == 16 && q4->v_heads_ == 32) &&
+        (q4->d_inner_ == 4096 && q4->conv_dim_ == 8192) &&
+        (q4->n_head_ == 16 && q4->n_kv_ == 2) &&
+        (q4->n_ff_shexp_ == 512) &&
+        (q4->n_expert_ > 0 && q4->n_expert_ == 256) &&
+        (q4->n_used_ == 8) &&
+        (q4->n_vocab_ >= 256 && (q4->n_vocab_ & 63) == 0);
+    if (!ok_geom) {
+        std::fprintf(stderr,
+                     "[herd-sym-tp3] incompatible Qwen4 geometry (k=%d v=%d inner=%d conv=%d h=%d kv=%d sh=%d exp=%d used=%d vocab=%d); disabling\n",
+                     q4->k_heads_, q4->v_heads_, q4->d_inner_, q4->conv_dim_,
+                     q4->n_head_, q4->n_kv_, q4->n_ff_shexp_, q4->n_expert_, q4->n_used_, q4->n_vocab_);
+        herd::grouped_moe::sym_tp3_unregister_engine(q4);
+        return;
+    }
+
+    herd::grouped_moe::SymTp3EngineInfo info = *existing;
+    info.geom = geom;
+    info.orig_n_head = q4->n_head_;
+    info.orig_n_kv = q4->n_kv_;
+    info.orig_k_heads = q4->k_heads_;
+    info.orig_v_heads = q4->v_heads_;
+    info.orig_d_inner = q4->d_inner_;
+    info.orig_conv_dim = q4->conv_dim_;
+    info.orig_n_ff_shexp = q4->n_ff_shexp_;
+    const int dv = q4->opt_.draft_vocab > 0 ? q4->opt_.draft_vocab : q4->draft_rows();
+    info.vocab = herd::grouped_moe::sym_tp3_make_vocab_layout(q4->n_vocab_, dv);
+    herd::grouped_moe::sym_tp3_register_engine(info);
+
+    q4->k_heads_ = geom.gdn_k_heads;
+    q4->v_heads_ = geom.gdn_v_heads;
+    q4->d_inner_ = geom.gdn_d_inner;
+    q4->conv_dim_ = geom.gdn_conv_dim;
+    q4->n_head_ = geom.qsa_n_head;
+    q4->n_kv_ = geom.qsa_n_kv;
+    q4->n_ff_shexp_ = geom.sh_ff;
+
+    std::fprintf(stderr,
+                 "[herd-sym-tp3] rank=%d geometry active: GDN(k=%d,v=%d,conv=%d,inner=%d) "
+                 "QSA(h=%d,kv=%d,wo_in=%d) Shared(run=%d,ff=%d,off=%d) ExpertRem=%d Vocab(local=%d,draft=%d)\n",
+                 info.rank, q4->k_heads_, q4->v_heads_, q4->conv_dim_, q4->d_inner_,
+                 q4->n_head_, q4->n_kv_, geom.qsa_wo_n_in,
+                 geom.run_shared ? 1 : 0, geom.sh_ff, geom.sh_off,
+                 geom.expert_rem, info.vocab.local_rows[info.rank], info.vocab.local_draft[info.rank]);
+}
+#endif
 // Wave L2A (#4) + Wave R3-C: Zero-coupling C export queried via dlsym(RTLD_DEFAULT, ...) by leapquant-v3
 // so GDN raw-FP16 kernels skip dead wo_q8 quantization ONLY when b.wo is actually repacked as U4!
 extern "C" __attribute__((visibility("default"))) bool herd_imma_has_u4_dense(const void* ptr) noexcept {

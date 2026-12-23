@@ -1,0 +1,32 @@
+rank=0 name=AMD Radeon RX 6800 clock_khz=100000
+rank=1 name=AMD Radeon RX 6800 clock_khz=100000
+rank=2 name=AMD Radeon RX 6800 clock_khz=100000
+path=vram_read per_rank_read_B=536870912 per_rank_write_B=0 calls=1 samples=7 wall_us=1242.797 wall_us_per_call=1242.7970 aggregate_read_GBs=1295.95802 aggregate_write_GBs=0.00000
+path=vram_read rank=0 event_us=1105.129 read_GBs=485.79931 write_GBs=0.00000 total_GBs=485.79931
+path=vram_read rank=1 event_us=1109.968 read_GBs=483.68146 write_GBs=0.00000 total_GBs=483.68146
+path=vram_read rank=2 event_us=1209.203 read_GBs=443.98741 write_GBs=0.00000 total_GBs=443.98741
+path=vram_read_write per_rank_read_B=536870912 per_rank_write_B=536870912 calls=1 samples=7 wall_us=2789.373 wall_us_per_call=2789.3730 aggregate_read_GBs=577.41031 aggregate_write_GBs=577.41031
+path=vram_read_write rank=0 event_us=2590.140 read_GBs=207.27485 write_GBs=207.27485 total_GBs=414.54971
+path=vram_read_write rank=1 event_us=2589.299 read_GBs=207.34219 write_GBs=207.34219 total_GBs=414.68438
+path=vram_read_write rank=2 event_us=2756.967 read_GBs=194.73244 write_GBs=194.73244 total_GBs=389.46487
+path=coherent_D2H per_rank_read_B=0 per_rank_write_B=16777216 calls=1 samples=7 wall_us=2557.697 wall_us_per_call=2557.6970 aggregate_read_GBs=0.00000 aggregate_write_GBs=19.67850
+path=coherent_D2H rank=0 event_us=2422.498 read_GBs=0.00000 write_GBs=6.92559 total_GBs=6.92559
+path=coherent_D2H rank=1 event_us=2422.498 read_GBs=0.00000 write_GBs=6.92559 total_GBs=6.92559
+path=coherent_D2H rank=2 event_us=1877.764 read_GBs=0.00000 write_GBs=8.93468 total_GBs=8.93468
+path=coherent_H2D per_rank_read_B=33554432 per_rank_write_B=0 calls=1 samples=7 wall_us=5131.675 wall_us_per_call=5131.6750 aggregate_read_GBs=19.61607 aggregate_write_GBs=0.00000
+path=coherent_H2D rank=0 event_us=4914.198 read_GBs=6.82806 write_GBs=0.00000 total_GBs=6.82806
+path=coherent_H2D rank=1 event_us=5008.118 read_GBs=6.70001 write_GBs=0.00000 total_GBs=6.70001
+path=coherent_H2D rank=2 event_us=2573.647 read_GBs=13.03770 write_GBs=0.00000 total_GBs=13.03770
+path=coherent_duplex per_rank_read_B=33554432 per_rank_write_B=16777216 calls=1 samples=7 wall_us=5423.066 wall_us_per_call=5423.0660 aggregate_read_GBs=18.56206 aggregate_write_GBs=9.28103
+path=coherent_duplex rank=0 event_us=5238.640 read_GBs=6.40518 write_GBs=3.20259 total_GBs=9.60777
+path=coherent_duplex rank=1 event_us=5245.879 read_GBs=6.39634 write_GBs=3.19817 total_GBs=9.59451
+path=coherent_duplex rank=2 event_us=3028.247 read_GBs=11.08048 write_GBs=5.54024 total_GBs=16.62072
+path=exchange_64B per_rank_read_B=10240 per_rank_write_B=5120 calls=80 samples=7 wall_us=1328.933 wall_us_per_call=16.6117 aggregate_read_GBs=0.02312 aggregate_write_GBs=0.01156
+path=exchange_64B rank=0 event_us=1202.970 read_GBs=0.00851 write_GBs=0.00426 total_GBs=0.01277
+path=exchange_64B rank=1 event_us=1293.730 read_GBs=0.00792 write_GBs=0.00396 total_GBs=0.01187
+path=exchange_64B rank=2 event_us=1301.044 read_GBs=0.00787 write_GBs=0.00394 total_GBs=0.01181
+path=exchange_R4 per_rank_read_B=2621440 per_rank_write_B=1310720 calls=80 samples=7 wall_us=1471.931 wall_us_per_call=18.3991 aggregate_read_GBs=5.34286 aggregate_write_GBs=2.67143
+path=exchange_R4 rank=0 event_us=1319.610 read_GBs=1.98653 write_GBs=0.99326 total_GBs=2.97979
+path=exchange_R4 rank=1 event_us=1360.171 read_GBs=1.92729 write_GBs=0.96364 total_GBs=2.89093
+path=exchange_R4 rank=2 event_us=1437.883 read_GBs=1.82312 write_GBs=0.91156 total_GBs=2.73469
+PASS

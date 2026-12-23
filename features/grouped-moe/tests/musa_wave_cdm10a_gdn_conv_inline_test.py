@@ -26,13 +26,20 @@ HDR = pathlib.Path(__file__).resolve().parents[1] / "src" / "imma_repack.hpp"
 INLINE_KERNEL = "imma_mixed2_u4u8_inline_gdn_conv_r2_kernel"
 INLINE_WRAPPER = "imma_mixed2_u4u8_inline_gdn_conv_r2"
 PREQUANT_KERNEL = "imma_mixed2_u4u8_prequant_gdn_conv_r2_kernel"
+PXSUM_KERNEL = "imma_mixed2_u4u8_prequant_gdn_conv_pxsum_r2_kernel"
+SMEMRED_KERNEL = "imma_mixed2_u4u8_prequant_gdn_conv_smemred_r2_kernel"
+PMAX_INLINE_KERNEL = "imma_mixed2_u4u8_pmax_inline_gdn_conv_r2_kernel"
 PREQUANT_WRAPPER = "imma_mixed2_u4u8_prequant_gdn_conv_r2"
 DISPATCH_FN = "imma_mixed2_gdn_conv_gates_r2"
 PREQ_SWITCH_FN = "imma_musa_gdn_prequant_r2_enabled"
+PXSUM_SMEMRED_SWITCH_FN = "imma_musa_gdn_pxsum_smem_reduce_r2_enabled"
+PMAX_INLINE_SWITCH_FN = "imma_musa_gdn_inline_pmax_r2_enabled"
 FAST_QUANT_KERNEL = "fast_quant_compact_u8_kernel"
 
 INLINE_ENV = "HERD_MUSA_GDN_INLINE_R2"
 PREQ_ENV = "HERD_MUSA_GDN_PREQUANT_R2"
+PXSUM_SMEMRED_ENV = "HERD_MUSA_GDN_PXSUM_SMEM_REDUCE_R2"
+PMAX_INLINE_ENV = "HERD_MUSA_GDN_INLINE_PMAX_R2"
 
 ORDERED_REQS = (
     "R1_ENV_DISPATCH",
@@ -525,6 +532,8 @@ def build_dispatch_harness_cpp(src_text: str, hdr_text: str, mutant: str | None 
             raise AssertionError("M7 anchor missing: no 16B alignment check on `x` in dispatcher or inline wrapper")
 
     preq_sw = extract_definition(work_src, PREQ_SWITCH_FN)
+    pxsum_smemred_sw = extract_definition(work_src, PXSUM_SMEMRED_SWITCH_FN)
+    pmax_inline_sw = extract_definition(work_src, PMAX_INLINE_SWITCH_FN)
     preq_wrap = rewrite_launches_to_mock(extract_definition(work_src, PREQUANT_WRAPPER))
     disp_fn = rewrite_launches_to_mock(extract_definition(work_src, DISPATCH_FN))
 
@@ -541,7 +550,9 @@ def build_dispatch_harness_cpp(src_text: str, hdr_text: str, mutant: str | None 
     m_gr = re.search(r"struct\s+ImmaGrMatDesc\s*\{[^}]+\};", hdr_text)
     assert m_cx and m_gr, "Failed to extract structs from imma_repack.hpp"
 
-    harness = COMMON_PRELUDE_CPP + "\n" + m_cx.group(0) + "\n" + m_gr.group(0) + r"""
+    # The extracted dispatcher keeps its production __MUSA_BUILD__ claim branch.
+    # Parser stubs below keep that opt-in branch disabled in this legacy matrix.
+    harness = "#define __MUSA_BUILD__ 1\n" + COMMON_PRELUDE_CPP + "\n" + m_cx.group(0) + "\n" + m_gr.group(0) + r"""
 struct LaunchEvent {
     std::string k;
     std::string t;
@@ -565,6 +576,20 @@ static void record_launch_meta(const char* k, const char* t, dim3 g, unsigned bl
 }
 
 static inline int imma_musa_gdn_inline_0shfl_mode() noexcept { return 0; }
+
+static constexpr int cudaSuccess = 0;
+static inline int cudaGetDevice(int* dev) {
+    if (dev) *dev = 0;
+    return cudaSuccess;
+}
+static const float* g_last_pmax_x_ptr[8] = {};
+static int g_last_pmax_rows[8] = {};
+static int g_last_pmax_n[8] = {};
+static void* g_last_pmax_stream[8] = {};
+alignas(64) static float g_dummy_partial_amax[256] = {};
+static float* imma_gr_pmax_buf(int dev, cudaStream_t) {
+    return (dev >= 0 && dev < 8) ? g_dummy_partial_amax : nullptr;
+}
 
 static void mock_imma_mixed2_u4u8_inline_gdn_conv_192_0shfl_r2_kernel(
     const float* x,
@@ -593,6 +618,33 @@ static void mock_imma_mixed2_u4u8_prequant_gdn_conv_r2_kernel(
     g_events.push_back({g_cur_k, g_cur_t, g_cur_g, g_cur_blk, snaps, 0u});
 }
 
+static void mock_imma_mixed2_u4u8_prequant_gdn_conv_pxsum_r2_kernel(
+    const uint32_t*, const float*, const uint32_t*,
+    const void*, size_t, size_t, int, int, float,
+    const void*, size_t, size_t, int, float,
+    float*, const float*, float*, float*, const float*, const float*,
+    float*, float*, int, int, float*, size_t, unsigned snaps) {
+    g_events.push_back({g_cur_k, g_cur_t, g_cur_g, g_cur_blk, snaps, 0u});
+}
+
+static void mock_imma_mixed2_u4u8_prequant_gdn_conv_smemred_r2_kernel(
+    const uint32_t*, const float*, const uint32_t*,
+    const void*, size_t, size_t, int, int, float,
+    const void*, size_t, size_t, int, float,
+    float*, const float*, float*, float*, const float*, const float*,
+    float*, float*, int, int, float*, size_t, unsigned snaps) {
+    g_events.push_back({g_cur_k, g_cur_t, g_cur_g, g_cur_blk, snaps, 0u});
+}
+
+static void mock_imma_mixed2_u4u8_pmax_inline_gdn_conv_r2_kernel(
+    const float* x, const float*,
+    const void*, size_t, size_t, int, int, float,
+    const void*, size_t, size_t, int, float,
+    float*, const float*, float*, float*, const float*, const float*,
+    float*, float*, int, int, float*, size_t, unsigned snaps) {
+    g_events.push_back({g_cur_k, g_cur_t, g_cur_g, g_cur_blk, snaps, reinterpret_cast<uintptr_t>(x)});
+}
+
 static void mock_imma_mixed2_gdn_conv_gates_r2_kernel(
     const float* x,
     const void*, size_t, size_t, int, float,
@@ -618,7 +670,7 @@ static bool imma_launch_gdn_mixed2_conv_gates_serp_r2(
     g_events.push_back({"serp_r2", "", dim3(unsigned(nb_wqkv), 1, 1), 256u, snaps, reinterpret_cast<uintptr_t>(x)});
     return g_mock_serp_ok;
 }
-""" + "\n" + preq_sw + "\n" + extra_defs + "\n" + preq_wrap + "\n" + disp_fn + r"""
+""" + "\n" + preq_sw + "\n" + pxsum_smemred_sw + "\n" + pmax_inline_sw + "\n" + extra_defs + "\n" + preq_wrap + "\n" + disp_fn + r"""
 int main(int argc, char** argv) {
     // args: x_align scratch_ok serp_ok snaps snap_past_nonnull n_in ba_np mode_flag
     // mode_flag: 0=normal(stream!=null), 1=default_stream(stream==null), 2=null_x, 3=wqkv_not_u4
@@ -1060,16 +1112,30 @@ def build_cta_witness_cpp(src_text: str, mutant: str | None = None) -> str:
 
     if mutant is not None:
         if mutant == "M2_drop_pass_a_wmax_sync":
-            # Drop the first __syncthreads() in Pass A (after warp max write).
-            k_inl = mutate_once(k_inl, r"__syncthreads\s*\(\s*\)\s*;", "/* M2 dropped wmax sync */", "M2")
+            # Drop the publication barrier read by every lane before rmax0/rmax1.
+            # Do not take the first textual sync: in this host harness it sits in
+            # the inactive __MUSA_ARCH__ branch, while the live shuffle path reads
+            # s_meta only after the common post-Pass-A barrier selected here.
+            rmax_pos = k_inl.find("const float rmax0")
+            assert rmax_pos >= 0, "M2 anchor missing `const float rmax0`"
+            syncs = list(re.finditer(r"__syncthreads\s*\(\s*\)\s*;", k_inl[:rmax_pos]))
+            assert syncs, "M2 anchor missing Pass A publication __syncthreads()"
+            target = syncs[-1]
+            k_inl = (
+                k_inl[:target.start()]
+                + "/* M2 dropped Pass A publication sync */"
+                + k_inl[target.end():]
+            )
         elif mutant == "M3_drop_wsum_sync":
-            # Drop the WAR/wsum __syncthreads() right after the K-loop shfl reductions and before sm.sv writes.
-            # Find the __syncthreads() that immediately precedes `if (k4 == 0)` (or is inside wsum reduction before k4==0).
-            m_k4 = re.search(r"if\s*\(\s*k4\s*==\s*0\s*\)", k_inl)
-            assert m_k4 is not None, "M3 anchor missing `if (k4 == 0)`"
-            prefix = k_inl[:m_k4.start()]
+            # Drop the common publication barrier between the MUSA SMEM tree / host
+            # shuffle reductions and the epilogue's reads of s_meta.wsum. Anchor on
+            # xsu0 rather than the first `if (k4 == 0)`: the earlier R2 block is in
+            # the inactive __MUSA_BUILD__ branch in this host harness.
+            m_xsu = re.search(r"const\s+uint32_t\s+xsu0\b", k_inl)
+            assert m_xsu is not None, "M3 anchor missing `const uint32_t xsu0`"
+            prefix = k_inl[:m_xsu.start()]
             syncs = list(re.finditer(r"__syncthreads\s*\(\s*\)\s*;", prefix))
-            assert syncs, "M3 anchor missing __syncthreads() before if (k4 == 0)"
+            assert syncs, "M3 anchor missing publication __syncthreads() before xsu0"
             last_sync = syncs[-1]
             k_inl = k_inl[:last_sync.start()] + "/* M3 dropped wsum sync */" + k_inl[last_sync.end():]
         elif mutant == "M4a_zero_row_lsum_double_copy_paste":
@@ -1429,6 +1495,8 @@ class TestWaveCdm10aGdnConvInline(unittest.TestCase):
         env = os.environ.copy()
         env.pop(INLINE_ENV, None)
         env.pop(PREQ_ENV, None)
+        env.pop(PXSUM_SMEMRED_ENV, None)
+        env.pop(PMAX_INLINE_ENV, None)
         for k, v in env_over.items():
             if v is not None:
                 env[k] = v

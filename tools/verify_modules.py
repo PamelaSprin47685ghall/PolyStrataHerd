@@ -1775,7 +1775,8 @@ def check_grouped_moe_abi_pin(root: Path, report: Report, audit_poly_upstream: b
                 "include/strata/kernels/native_mmvq.hpp", "src/poly/mmq.hpp", "src/poly/mmq_own.cu",
                 "include/strata/kernels/iq_kernels.hpp", "src/kernels/cuda/i8_mma.cu",
                 "src/kernels/cuda/i8_mma.cuh", "src/kernels/cuda/i8_expert.cuh"}
-    required.update({"src/poly/qwen4.cpp", "src/poly/qwen4.hpp", "src/poly/inkling2.cpp", "src/poly/inkling2.hpp"})
+    required.update({"src/poly/qwen4.cpp", "src/poly/qwen4.hpp", "src/poly/qwen4.cu",
+                     "src/poly/qwen4_kernels.hpp", "src/poly/inkling2.cpp", "src/poly/inkling2.hpp"})
     r.add(set(pins) == required, "grouped-moe must pin its upstream host and quant reduction contracts")
     for name in sorted(required & pins.keys()) if audit_poly_upstream else ():
         source = root / "third_party/upstream/engine" / name

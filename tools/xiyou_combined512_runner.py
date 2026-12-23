@@ -177,12 +177,14 @@ class _EngineProc:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             bufsize=1,
             env=env,
         )
         self.ticks: list[list[Any]] = []
         self._lines: queue.Queue[tuple[int, str] | None] = queue.Queue()
         self._stderr_parts: list[str] = []
+        self._read_errors: list[Exception] = []
         self._last_ns = 0
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
@@ -204,8 +206,8 @@ class _EngineProc:
                 self._last_ns = now
                 self.ticks.append([now, line])
                 self._lines.put((now, line))
-        except Exception:
-            pass
+        except Exception as exc:
+            self._read_errors.append(exc)
         finally:
             self._lines.put(None)
 
@@ -216,8 +218,8 @@ class _EngineProc:
         try:
             for raw in stream:
                 self._stderr_parts.append(raw)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._read_errors.append(exc)
 
     def send(self, line: str) -> None:
         stdin = self.proc.stdin
@@ -231,8 +233,12 @@ class _EngineProc:
         predicate: Callable[[str], bool],
         deadline: float,
         stage: str,
+        *,
+        guard: Callable[[], None] | None = None,
     ) -> str:
         while True:
+            if guard is not None:
+                guard()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise _Timeout(stage)
@@ -288,6 +294,20 @@ class _EngineProc:
             except subprocess.TimeoutExpired:
                 self.kill()
         self.finish()
+
+    def quit_and_wait(self) -> None:
+        """For MUSA, never send a signal, even if a measurement has timed out."""
+        try:
+            if self.proc.poll() is None:
+                self.send("QUIT")
+        except BrokenPipeError:
+            pass
+        finally:
+            self._close_stdin()
+            self.proc.wait()
+            self.finish()
+        if self._read_errors:
+            raise RuntimeError("could not read complete engine output") from self._read_errors[0]
 
     def finish(self) -> None:
         if self._finished:

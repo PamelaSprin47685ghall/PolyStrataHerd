@@ -3899,6 +3899,61 @@ __global__ void __launch_bounds__(64) q4_moe_combine_gr_write_musa_32cta_kernel(
     }
 }
 
+// Wave X73: 128-CTA (1 float/thread, 32 threads/CTA -> 128 CTAs for n_embd=2048, rows=2).
+// Saturates all 128 MPs on MTT S80 with 0 atomics, 0 shfl, and strict 0-ULP sequential fmaf.
+template<bool HAS_TAP>
+__global__ void __launch_bounds__(32) q4_moe_combine_gr_write_musa_128cta_kernel(
+    float* __restrict__ r, const float* __restrict__ fo, const float* __restrict__ sg,
+    const float* __restrict__ d, const float* __restrict__ w,
+    const float* __restrict__ down_scale, const int32_t* __restrict__ ids,
+    const float* __restrict__ inject, float* __restrict__ tap_out,
+    int64_t tap_stride, int n_embd, int n_used, int hc) {
+    __shared__ float s_w[16];
+    __shared__ float s_gw[8];
+    __shared__ float s_sg;
+    const int tid = int(threadIdx.x);
+    const int t = int(blockIdx.y);
+    const size_t first = size_t(t) * size_t(n_used);
+    if (tid == 0) s_sg = q4_gr_sigmoid(sg[t]);
+    if (tid < n_used) {
+        float wk = w[first + tid];
+        if (down_scale) wk *= down_scale[ids[first + tid]];
+        s_w[tid] = wk;
+    }
+    if (tid < hc) {
+        s_gw[tid] = 2.0f * q4_gr_sigmoid(inject[size_t(t) * size_t(hc) + size_t(tid)] / float(hc));
+    }
+    __syncthreads();
+
+    const int i = int(blockIdx.x) * 32 + tid;
+    if (i >= n_embd) return;
+    float f = fo[size_t(t) * size_t(n_embd) + size_t(i)] * s_sg;
+    for (int k = 0; k < n_used; ++k) {
+        f = fmaf(s_w[k], d[(first + size_t(k)) * size_t(n_embd) + size_t(i)], f);
+    }
+    float tx = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        float* rp = r + (size_t(t) * size_t(hc) + size_t(c)) * size_t(n_embd) + size_t(i);
+        const float rv = fmaf(f, s_gw[c], *rp);
+        *rp = rv;
+        if constexpr (HAS_TAP) tx += rv;
+    }
+    if constexpr (HAS_TAP) {
+        tap_out[size_t(t) * size_t(tap_stride) + size_t(i)] = tx * (1.0f / float(hc));
+    }
+}
+
+static inline bool q4_moe_combine_128cta_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("HERD_MUSA_MOE_COMBINE_128CTA");
+        if (!s || s[0] == '\0' || (s[0] == '0' && s[1] == '\0')) return false;
+        if (s[0] == '1' && s[1] == '\0') return true;
+        std::fprintf(stderr, "grouped-moe: invalid HERD_MUSA_MOE_COMBINE_128CTA='%s' (expected unset, empty, 0, or 1)\n", s);
+        std::abort();
+    }();
+    return enabled;
+}
+
 // Wave F4: Single-Native-Warp (128T) Branchless 4-Way uint64 Tree Top-8 Router (16.2 us vs 79.2 us = 4.88x!).
 // Exact smaller-index tie-breaking via ((sortable_u32(logit) << 32) | (255 - idx)) and exact top-8 softmax:
 // since sum(top8_prob) >= 8/256 = 0.03125 >> 2^-14, the full-256 denominator cancels identically!
@@ -4419,6 +4474,18 @@ bool q4_moe_combine_gr_write_musa(float* r, const float* fo, const float* sg, co
     if (down_scale && !ids) return false;
     auto s = static_cast<hipStream_t>(stream);
     if (rows <= 4 && n_embd >= 1024 && (n_embd & 63) == 0) {
+        if (q4_moe_combine_128cta_enabled()) {
+            const dim3 grid(unsigned(n_embd >> 5), unsigned(rows));
+            if (tap_out) {
+                q4_moe_combine_gr_write_musa_128cta_kernel<true><<<grid, 32, 0, s>>>(
+                    r, fo, sg, d, w, down_scale, ids, inject, tap_out, tap_stride, n_embd, n_used, hc);
+            } else {
+                q4_moe_combine_gr_write_musa_128cta_kernel<false><<<grid, 32, 0, s>>>(
+                    r, fo, sg, d, w, down_scale, ids, inject, nullptr, 0, n_embd, n_used, hc);
+            }
+            check_launch("q4_moe_combine_gr_write_musa_128cta");
+            return true;
+        }
         const dim3 grid(unsigned(n_embd >> 6), unsigned(rows));
         if (tap_out) {
             q4_moe_combine_gr_write_musa_32cta_kernel<true><<<grid, 64, 0, s>>>(

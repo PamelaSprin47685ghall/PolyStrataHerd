@@ -1,0 +1,30 @@
+{
+  "history_utc": "2026-12-20",
+  "source_entries": {
+    "prefill_1024": "0638cc2e",
+    "verify_four_rows": "2be73c86",
+    "gguf_summary": "ed4698cc",
+    "hardware": "af9383c6",
+    "host_write": "5d5fd6bd",
+    "host_read": "b4fc7a2e"
+  },
+  "group_summary_bytes": {
+    "blk.0-39:GDN": 1077680640,
+    "blk.0-39:GR_hc": 361922560,
+    "blk.0-39:QSA": 315914240,
+    "blk.0-39:Routed_MoE": 21390950400,
+    "blk.0-39:Router": 84213760,
+    "blk.0-39:Shared_MoE": 133693440,
+    "global:output.weight": 417177600
+  },
+  "triad_GBs": [440.89, 440.22, 441.32],
+  "gemm_fp16_512x2048x2048_TFs": [16.48, 16.31, 16.45],
+  "host_write_4MiB_grid120_ms": 0.745,
+  "host_read_8MiB_grid15_ms": 1.322,
+  "host_combined_grid120_ms": 3.186,
+  "ar1_fp16_us": [20.449, 20.449, 20.452],
+  "ar2_fp16_us": [38.372, 38.372, 38.371],
+  "assumed_extra_row_us": 6.0,
+  "assumed_dense_bytes_per_parameter": 1.06,
+  "later_u8_dot4_TOPs": [51.90726, 51.55838, 52.16646]
+}

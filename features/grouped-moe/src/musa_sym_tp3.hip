@@ -2948,4 +2948,15 @@ bool sym_tp3_filter_experts_mod3(int32_t* ids, float* wts, int total, int target
 
 } // namespace herd::grouped_moe
 
+#include "rocm_tp3_gr_u8_rows.cuh"
+
+namespace herd::grouped_moe {
+bool try_rocm_tp3_gr_u8(const RocmTp3GrU8& p, void* stream) {
+    if (!stream || p.rank < 0 || p.rank >= kSymTp3World || !sym_tp3_is_ready() ||
+        sym_tp3_ar_fmt_mode() != 0 || !gr_row_buffers_valid(p)) return false;
+    launch_gr_u8_rows(p, static_cast<hipStream_t>(stream));
+    return true;
+}
+} // namespace herd::grouped_moe
+
 #endif // defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)

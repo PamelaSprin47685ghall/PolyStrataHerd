@@ -469,6 +469,28 @@ void leap_q4_gdn_raw_fp16_state_only_r1(
     bool output_sigmoid,
     bool write_ph128 = false);
 
+// Wave X94 (2B-1): Standalone FIXED_ROWS=2 raw-FP16 GDN state-only step emitting
+// per-head amax[t * v_heads + h] alongside FP32 output (0-ULP, +0 B SMEM, 0 atomics).
+void leap_q4_gdn_raw_fp16_state_only_hamax_r2(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    float* state_fp16,
+    const float* o_norm,
+    float* out,
+    float* head_amax_out,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid);
+
 // Wave M10-S4B: Multi-seq (seqs.n <= 4) raw-FP16 GDN state-only step with inline Q/K L2 norm
 // (pairs with grouped-moe imma_mixed2_gdn_conv_gates_seqs4_rN_kernel, eliminating 30 conv launches/beat!).
 void leap_q4_gdn_raw_fp16_state_only_seqs4(
@@ -558,6 +580,60 @@ void leap_q4_ple_conv_res_seqs8_dparity(
     int dil,
     void* stream);
 
+// Wave X93: Barrier-safe (.has_barrier=true) 0-ULP single-seq PLE conv_res (eliminates GPU0 node#18 SplitKick).
+void leap_q4_ple_conv_res_bar_safe(
+    const float* conv_in,
+    const float* gated,
+    const float* w_conv,
+    float* hist,
+    float* hidden,
+    int channels,
+    int conv_k,
+    int dil,
+    int rows,
+    void* stream,
+    float* snap,
+    std::size_t stride,
+    unsigned snaps);
+
+// Wave X96 (Campaign 3 Stage 2, O-24): Standalone sibling-tree (.has_barrier=true, 0-ULP)
+// single-seq PLE conv_res kernel (conv_k=4, dil=3, rows in {3, 4}, parent = {-1, 0, 0[, 0]}).
+void leap_q4_ple_conv_res_sibling_bar_safe(
+    const float* conv_in,
+    const float* gated,
+    const float* w_conv,
+    float* hist,
+    float* hidden,
+    int channels,
+    int conv_k,
+    int dil,
+    int rows,
+    void* stream,
+    float* snap,
+    std::size_t stride,
+    unsigned snaps);
+
+// Wave X96 (Campaign 3 Stage 2, O-24): Standalone sibling-tree raw-FP16 GDN state-only step
+// for FIXED_ROWS in {3, 4} (parent = {-1, 0, 0[, 0]}, SLC reload from snap_slot[0], +0 VGPR, +0 VRAM).
+void leap_q4_gdn_raw_fp16_state_only_sibling_rN(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    float* state_fp16,
+    const float* o_norm,
+    float* out,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid);
+
 // Wave M10-Q3: Zero-atomic, zero-SLC-barrier 1-pass Split-V (V2=64x512T, V4=128x256T) GDN state kernel.
 // Emits pre-scaled `o * o_norm * gate(z)` (1x exact expf, 0 redundant 64x z/expf in wo) plus 4x32-row
 // partial sum-of-squares `ss_out[rows, v_heads, 4]` for scalar `inv_rms` scaling inside wo.
@@ -581,6 +657,37 @@ void leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
     unsigned snaps,
     bool output_sigmoid,
     int v_splits);
+#if defined(__MUSA_BUILD__)
+// X102: two tokens, 32 heads of 128 values. Caller checks the scratch
+// layout and the availability of the matching gated WO path before launch.
+void leap_q4_gdn_raw_fp16_state_only_staged_r2(
+    const float* qkv, const float* decay, const float* share, float* state,
+    float* raw, float* squares, int k_heads, float eps, void* stream,
+    float* snap_state, std::size_t snap_stride, unsigned snaps);
+
+// Wave X100: Strict-equivalent 64x256T raw-FP16 head32 v-split producer for rows==2.
+// Returns false without launching when disabled or ineligible. Emits unnormalized output plus
+// ss_out[rows, v_heads, 4] for the exact gdn-scale wo consumer.
+bool leap_q4_gdn_raw_fp16_state_only_vsplit2_256_r2(
+    const float* qkv_gate,
+    const float* qkv_tmp,
+    const float* alpha_tmp,
+    const float* beta_tmp,
+    float* state_fp16,
+    const float* o_norm,
+    float* out,
+    float* ss_out,
+    int s_dim,
+    int v_heads,
+    int k_heads,
+    int rows,
+    float eps,
+    void* stream,
+    float* snap_state,
+    std::size_t stride,
+    unsigned snaps,
+    bool output_sigmoid);
+#endif
 #endif
 
 void leap_q4_gdn_raw_fp16_step_seqs_fused(

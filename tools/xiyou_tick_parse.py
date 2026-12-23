@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 
 def _parse_int(token: str, what: str) -> int:
     try:
@@ -24,11 +26,28 @@ def slot_tps(times_ns) -> float:
 def parse_full512_ticks(ticks, warmup_generated=8, expected_n=512):
     if warmup_generated < 0 or expected_n < 1:
         raise ValueError("invalid expected token counts")
+    return _parse_ticks(ticks, warmup_generated, expected_n)
+
+
+def parse_bgen_ticks(ticks, expected_n=512):
+    """Two overlapping BGEN slots, without the combined runner's warmup/solo GEN."""
+    if expected_n < 2:
+        raise ValueError("BGEN needs at least two tokens")
+    return _parse_ticks(ticks, None, expected_n)
+
+
+def _parse_ticks(ticks, warmup_generated, expected_n):
+    bgen_only = warmup_generated is None
+    last_time = -1
+    pending_done = False
+    admitted = None
+    ended = None
+    concurrent_bt = 0
 
     done_counts = []
     solo_ids = []
     solo_times = []
-    phase = "pre_warmup"  # pre_warmup -> solo -> bgen -> done
+    phase = "bgen" if bgen_only else "pre_warmup"
     pending = None
     slots_ids = [[], []]
     slots_times = [[], []]
@@ -36,6 +55,10 @@ def parse_full512_ticks(ticks, warmup_generated=8, expected_n=512):
     slot_closed = [False, False]
 
     for t, line in ticks:
+        if bgen_only:
+            if type(t) is not int or t <= last_time:
+                raise ValueError("timestamps must be strictly increasing")
+            last_time = t
         s = line.split()
         if not s:
             continue
@@ -61,6 +84,9 @@ def parse_full512_ticks(ticks, warmup_generated=8, expected_n=512):
             elif phase == "bgen":
                 if generated != 1:
                     raise ValueError("BGEN DONE generated must be 1")
+                if bgen_only and (pending is None or pending_done):
+                    raise ValueError("DONE 1 must bind a single pending T")
+                pending_done = True
             continue
 
         if kind == "T":
@@ -88,13 +114,17 @@ def parse_full512_ticks(ticks, warmup_generated=8, expected_n=512):
             slot = _parse_int(s[1], "BADM slot")
             if slot not in (0, 1):
                 raise ValueError(f"BADM slot out of range: {slot}")
-            _parse_int(s[2], "BADM goes_on")
+            goes_on = _parse_int(s[2], "BADM goes_on")
+            if bgen_only and (goes_on != 1 or not pending_done or slot != sum(slot_started)):
+                raise ValueError("expected T, DONE 1, BADM <next slot> 1")
             if slot_started[slot] or slot_closed[slot]:
                 raise ValueError(f"duplicate BADM for slot {slot}")
             if pending is None:
                 raise ValueError("BADM without pending T")
             pt, pid = pending
             pending = None
+            pending_done = False
+            admitted = t
             slots_ids[slot].append(pid)
             slots_times[slot].append(pt)
             slot_started[slot] = True
@@ -111,6 +141,9 @@ def parse_full512_ticks(ticks, warmup_generated=8, expected_n=512):
             tid = _parse_int(s[2], "BT token")
             if not slot_started[slot] or slot_closed[slot]:
                 raise ValueError(f"BT for slot {slot} not open")
+            if bgen_only:
+                if all(slot_started) and not any(slot_closed):
+                    concurrent_bt += 1
             slots_ids[slot].append(tid)
             slots_times[slot].append(t)
             continue
@@ -128,6 +161,13 @@ def parse_full512_ticks(ticks, warmup_generated=8, expected_n=512):
                 raise ValueError(f"BDONE for slot {slot} not open")
             if produced != len(slots_ids[slot]):
                 raise ValueError("BDONE produced count mismatch")
+            if bgen_only:
+                if not all(slot_started) or len(s) != 5 or s[3] != "length":
+                    raise ValueError("BDONE requires overlapping slots and a length finish")
+                elapsed = float(s[4])
+                if not math.isfinite(elapsed) or elapsed < 0:
+                    raise ValueError("invalid BDONE elapsed milliseconds")
+            ended = t
             slot_closed[slot] = True
             continue
 
@@ -137,7 +177,8 @@ def parse_full512_ticks(ticks, warmup_generated=8, expected_n=512):
         raise ValueError("missing warmup DONE")
     if phase == "solo":
         raise ValueError("missing solo DONE")
-    if len(done_counts) != 4 or done_counts != [warmup_generated, expected_n, 1, 1]:
+    expected_done = [1, 1] if bgen_only else [warmup_generated, expected_n, 1, 1]
+    if done_counts != expected_done:
         raise ValueError("DONE generated sequence mismatch")
     if pending is not None:
         raise ValueError("unconsumed pending T at end of stream")
@@ -146,11 +187,13 @@ def parse_full512_ticks(ticks, warmup_generated=8, expected_n=512):
     if len(slots_ids[0]) != expected_n or len(slots_ids[1]) != expected_n:
         raise ValueError("slot token count mismatch")
 
+    slots = [{"ids": ids, "times_ns": times} for ids, times in zip(slots_ids, slots_times)]
+    if bgen_only:
+        if any(times[-1] <= admitted for times in slots_times):
+            raise ValueError("slots had no concurrent decoding")
+        return {"slots": slots, "wall_ns": ended - admitted, "concurrent_bt": concurrent_bt}
     return {
         "solo": {"ids": solo_ids, "times_ns": solo_times},
-        "slots": [
-            {"ids": slots_ids[0], "times_ns": slots_times[0]},
-            {"ids": slots_ids[1], "times_ns": slots_times[1]},
-        ],
+        "slots": slots,
         "complete_counts": [expected_n, expected_n, expected_n],
     }

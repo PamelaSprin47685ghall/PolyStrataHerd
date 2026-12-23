@@ -6,13 +6,15 @@ Exercises the live contract on `features/grouped-moe/src/imma_repack.hip`:
      separated s_wmax/s_wsum shared buffers + <=1200 B SMEM, full width branches,
      smooth + FROM_Q81 paths, retained legacy shfl kernel, host dispatch wiring),
   R2 10-point fail-closed env CCT subprocess (4 valid + 6 invalid incl. spaces/signs),
-  R3 C++20 UBSan 256-fiber non-lockstep 0-ULP oracle under BOTH Reverse and Forward
+  R3 C++20 UBSan non-lockstep 0-ULP oracle under BOTH Reverse and Forward
      (Normal) warp scheduling: live shfl kernel vs live 0-shfl kernel vs scalar
      reference across widths, FROM_Q81, w_smooth, and adversarial distributions,
      output canary checks, input guard-page OOB check (fork-isolated),
      dynamic negative witnesses (wrong inv scale + s_wmax/s_red WAR alias race),
-     plus host dispatch threshold matrix rows in {1,4,7,8,16} x env {default,0,1}
-     and launcher rejection / xq precedence / smooth forwarding contract,
+     plus host dispatch threshold matrix rows in {1,2,4,7,8,16} x env {default,0,1}
+     and launcher rejection / xq precedence / smooth forwarding contract.
+     Also runs the live 64-thread PMAX pack and the 512-thread FP32 R2 path,
+     and verifies reuse of the output view.
   R4 20 single-fault mutants killed with exact expected rule IDs.
 """
 
@@ -20,6 +22,7 @@ import importlib
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -32,6 +35,9 @@ ENV_VAR = "HERD_MUSA_QUANT_COMPACT_U8_0SHFL"
 ENV_FN = "musa_quant_compact_u8_0shfl_enabled"
 KERNEL = "fast_quant_compact_u8_0shfl_kernel"
 ORIG_KERNEL = "fast_quant_compact_u8_kernel"
+PMAX_KERNEL = "fast_quant_pack_from_pmax_32cta_r2_kernel"
+R2_KERNEL = "fast_quant_r2_u32_kernel"
+R2_ENV = "HERD_MUSA_QUANT_R2_U32"
 LAUNCHER = "imma_quant_compact_u8"
 HELPERS = (
     "imma_tree32_max_f",
@@ -277,7 +283,7 @@ def audit_static(src: str):
 
 
 # ---------------------------------------------------------------------------
-# C++20 UBSan 256-fiber scheduler (Reverse + Forward warp scheduling)
+# C++20 UBSan scheduler (Reverse + Forward warp scheduling)
 # ---------------------------------------------------------------------------
 def build_scheduler() -> str:
     sched, sep, _ = CTA.HOST.partition("static void record_u4(const uint4* src) {")
@@ -319,12 +325,20 @@ def build_scheduler() -> str:
     sched = sched.replace(old_half, new_half)
     exec_marker = "static void execute(void (*step)()) {"
     assert exec_marker in sched
-    sched = sched.replace(exec_marker, "static bool g_forward_sched = false;\n" + exec_marker, 1)
+    # Keep direct legacy calls at 256 lanes. PMAX and R2 launch 64 and 512.
+    sched = sched.replace("constexpr int threads = 256,", "constexpr int threads = 512,")
+    sched = sched.replace(exec_marker, """static bool g_forward_sched = false;
+static void execute(void (*step)(), int block_threads = 256) {
+    require(block_threads > 0 && block_threads <= threads && block_threads % warp_size == 0,
+            "invalid block size");
+    auto active = std::span(cta->lanes).first(block_threads);""", 1)
+    sched = sched.replace("for (auto& l : cta->lanes)", "for (auto& l : active)")
+    sched = sched.replace("auto& lanes = cta->lanes;", "auto& lanes = active;")
     old_loop = "        for (int base = threads - warp_size; base >= 0 && !work; base -= warp_size) {"
     assert old_loop in sched
     new_loop = (
-        "        for (int wstep = 0; wstep < (threads / warp_size) && !work; ++wstep) {\n"
-        "            const int base = g_forward_sched ? (wstep * warp_size) : (threads - warp_size - wstep * warp_size);"
+        "        for (int wstep = 0; wstep < (block_threads / warp_size) && !work; ++wstep) {\n"
+        "            const int base = g_forward_sched ? (wstep * warp_size) : (block_threads - warp_size - wstep * warp_size);"
     )
     sched = sched.replace(old_loop, new_loop, 1)
     return sched
@@ -332,6 +346,8 @@ def build_scheduler() -> str:
 
 HOST = r'''
 #include "imma_repack.hpp"
+#include "herd_musa_fast_math.cuh"
+#include <bit>
 #include <functional>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -339,7 +355,24 @@ HOST = r'''
 #include <csignal>
 using namespace herd::grouped_moe;
 using cudaStream_t = void*;
+struct dim3 { int x, y; };
+constexpr int cudaSuccess = 0, device = 1;
+static int cudaGetDevice(int* d) { *d = device; return cudaSuccess; }
+static const float* g_last_pmax_x_ptr[8]{};
+static int g_last_pmax_rows[8]{}, g_last_pmax_n[8]{};
+static void* g_last_pmax_stream[8]{};
+static float maxima[2 * 128];
+static uint32_t part_sums[2 * 16];
+static bool have_maxima, have_parts;
+static float* imma_gr_pmax_buf(int d, cudaStream_t) {
+    return d == device && have_maxima ? maxima : nullptr;
+}
+static uint32_t* imma_gr_part_xsum_buf(int d, cudaStream_t) {
+    return d == device && have_parts ? part_sums : nullptr;
+}
 static void record_u4(const uint4*) {}
+static uint32_t __float_as_uint(float v) { return std::bit_cast<uint32_t>(v); }
+static float __uint_as_float(uint32_t v) { return std::bit_cast<float>(v); }
 struct alignas(16) float4 { float x, y, z, w; };
 struct alignas(8) uint2 { uint32_t x, y; };
 static float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
@@ -356,13 +389,24 @@ static std::function<void()> step;
 template <class Kernel, class... Args>
 static void submit(Kernel fn, int grid, int block, int, cudaStream_t stream, Args... args) {
     (void)stream;
-    require(block == threads, "bad launch block size");
+    require(block == 256 || block == 512, "bad launch block size");
     ++launches;
     last_grid = grid;
     last_block = block;
     g_last_fn = reinterpret_cast<void (*)()>(fn);
     step = [&] { fn(args...); };
-    for (blockIdx.x = 0; blockIdx.x < grid; ++blockIdx.x) execute(+[] { step(); });
+    for (blockIdx.x = 0; blockIdx.x < grid; ++blockIdx.x) execute(+[] { step(); }, block);
+    step = {};
+}
+template <class Kernel, class... Args>
+static void submit(Kernel fn, dim3 grid, int block, int, cudaStream_t stream, Args... args) {
+    require(grid.x == 16 && grid.y == 2 && block == 64, "bad PMAX geometry");
+    require(stream == g_last_pmax_stream[device], "wrong PMAX stream");
+    ++launches;
+    step = [&] { fn(args...); };
+    for (blockIdx.y = 0; blockIdx.y < grid.y; ++blockIdx.y)
+        for (blockIdx.x = 0; blockIdx.x < grid.x; ++blockIdx.x) execute(+[] { step(); }, block);
+    blockIdx.y = 0;
     step = {};
 }
 '''
@@ -787,12 +831,218 @@ static int run_neg_witness() {
     return 0;
 }
 
+static int run_pmax() {
+    setenv("HERD_MUSA_GR_PMAX_QUANT", "1", 1);
+    constexpr int n = 2048;
+    constexpr size_t qstride = n / QK8_1 * sizeof(block_q8_1);
+    std::vector<float> x(3 * n);
+    std::vector<uint8_t> xq(2 * qstride);
+    std::vector<uint16_t> sm;
+    fill_smooth(n, sm);
+    for (int r = 0; r < 2; ++r) fill_q81_row(n, r + 1, xq.data() + r * qstride);
+    std::vector<uint8_t> scratch(imma_compact_x_bytes(n, 3));
+    void* stream = scratch.data();
+    ImmaCompactX view{};
+    auto publish = [&] {
+        g_last_pmax_x_ptr[device] = x.data();
+        g_last_pmax_rows[device] = 2;
+        g_last_pmax_n[device] = n;
+        g_last_pmax_stream[device] = stream;
+    };
+    auto check = [&](int rows, bool q8, bool smooth, bool expect_parts) {
+        launches = 0;
+        last_block = -1;
+        const auto* smooth_ptr = smooth ? sm.data() : nullptr;
+        require(live::imma_quant_compact_u8(x.data(), q8 ? xq.data() : nullptr, n, rows,
+                scratch.data(), scratch.size(), stream, &view, smooth_ptr), "launcher rejected input");
+        Outputs ref;
+        build_reference(n, rows, q8, x.data(), xq.data(), qstride, smooth_ptr, smooth, ref);
+        require(launches == 1 && view.n_in == n && view.rows == rows, "bad launch count or dimensions");
+        require(!std::memcmp(view.x_u32, ref.u32.data(), rows * n) &&
+                !std::memcmp(view.x_scales, ref.scales.data(), rows * sizeof(float)), "code/scale mismatch");
+        if (expect_parts) {
+            require(view.x_part_sums == part_sums && view.n_part_sums == 16, "PMAX branch missed");
+            for (int p = 0; p < rows * 16; ++p) {
+                uint32_t sum = 0;
+                for (int u = 0; u < 32; ++u) sum = __dp4a(ref.u32[p * 32 + u], 0x01010101u, sum);
+                require(view.x_part_sums[p] == sum, "wrong PMAX partition sum");
+            }
+            require(!g_last_pmax_x_ptr[device] && !g_last_pmax_stream[device] &&
+                    !g_last_pmax_rows[device] && !g_last_pmax_n[device], "producer claim not consumed");
+        } else {
+            require(!view.x_part_sums && !view.n_part_sums, "stale partition metadata");
+            const char* mode = std::getenv("HERD_MUSA_QUANT_R2_U32");
+            const bool use_r2 = rows == 2 && !q8 && !smooth && (!mode || !mode[0] || !std::strcmp(mode, "1"));
+            require(last_block == (use_r2 ? 512 : 256), "PMAX fallback chose wrong kernel");
+            require(!std::memcmp(view.x_sums, ref.sums.data(), rows * sizeof(uint32_t)), "row sum mismatch");
+        }
+    };
+    for (int order : {0, 1}) {
+        g_forward_sched = order != 0;
+        fill_fp32_row(n, order ? 6 : 0, x.data());
+        fill_fp32_row(n, order ? 0 : 2, x.data() + n);
+        for (int p = 0; p < 256; ++p) {
+            maxima[p] = 0;
+            for (int j = 0; j < 16; ++j) maxima[p] = std::fmax(maxima[p], std::fabs(x[p * 16 + j]));
+        }
+        struct Case { int rows; bool q8, smooth, max_buf, sum_buf, republish; };
+        const Case fallback[] = {{2,true,false,true,true,true}, {2,false,true,true,true,true},
+                                 {3,false,false,true,true,true}, {2,false,false,false,true,true},
+                                 {2,false,false,true,false,true}, {2,false,false,true,true,false}};
+        for (auto c : fallback) {
+            have_maxima = have_parts = true;
+            publish();
+            std::fill_n(part_sums, 32, 0xdeadbeefu);
+            check(2, false, false, true);
+            // Reuse the same view. Without republication the old claim is spent.
+            if (c.republish) publish();
+            have_maxima = c.max_buf;
+            have_parts = c.sum_buf;
+            check(c.rows, c.q8, c.smooth, false);
+        }
+    }
+    return 0;
+}
+
+// Reconstruct the four head32 reductions independently, then quantize the
+// gated row with the original 256-lane kernel. Only the SFU helpers are shared.
+static int run_staged_gdn() {
+    constexpr int n = 4096, rows = 2, dim = 128;
+    constexpr float eps = 1e-5f;
+    for (bool sigmoid : {false, true}) for (int zero_row : {-1, 0, 1}) {
+        const size_t stride = zero_row < 0 ? 12288 : n + 28;
+        std::vector<float> raw(rows * n), squares(rows * 32 * 4), norm(dim),
+                           gate(rows * stride, -73.f), gated(rows * n);
+        for (int d = 0; d < dim; ++d) norm[d] = float(1 + d % 13) / 8.f;
+        for (int r = 0; r < rows; ++r) {
+            for (int j = 0; j < n; ++j) {
+                raw[r*n+j] = r == zero_row ? 0.f : float((j*97 + 31*r) % 823 - 411) / (r ? 1024.f : 7.f);
+                gate[r*stride+j] = float((j*17 + r*7) % 141 - 70) / 23.f;
+            }
+        }
+        if (zero_row == 1) {
+            // This legal four-segment sum changes the scale if left-folded.
+            std::fill_n(raw.begin(), n, 0.f);
+            std::fill(norm.begin(), norm.end(), 1.f);
+            std::fill_n(gate.begin(), n, 0.f);
+            raw[0] = 1.f; raw[32] = 4*0x1p-13f; raw[64] = 2*0x1p-13f; raw[96] = 3*0x1p-13f;
+        }
+        for (int h = 0; h < rows * 32; ++h) {
+            float* s = squares.data() + h * 4;
+            for (int seg = 0; seg < 4; ++seg) {
+                float a[32];
+                for (int lane = 0; lane < 32; ++lane) {
+                    float x = raw[h*dim + seg*32 + lane];
+                    a[lane] = x * x;
+                }
+                for (int step = 16; step; step /= 2)
+                    for (int i = 0; i < step; ++i) a[i] += a[i + step];
+                s[seg] = a[0];
+            }
+            const float ss = (s[0] + s[1]) + (s[2] + s[3]);
+            const float inv = herd::musa_math::rsqrtf_fast(ss / dim + eps);
+            for (int d = 0; d < dim; ++d) {
+                const int i = h * dim + d;
+                const float z = gate[(i/n)*stride + i%n];
+                const float sg = herd::musa_math::sigmoidf_fast(z);
+                gated[i] = ((raw[i] * inv) * norm[d]) * (sigmoid ? sg : z * sg);
+            }
+        }
+        for (bool fwd : {false, true}) {
+            Outputs ref, got;
+            ref.u32.assign(rows * n / 4 + 8, 0xdeadbeefu);
+            ref.scales.assign(rows + 8, -42.f);
+            ref.sums.assign(rows + 8, 0xbadc0deu);
+            got = ref;
+            run_k<0>(n, rows, false, gated.data(), nullptr, 0, ref.u32.data() + 4,
+                     ref.scales.data() + 4, ref.sums.data() + 4, nullptr, fwd);
+            g_forward_sched = fwd;
+            submit(live::staged_gdn_quant_r2_kernel, rows, 512, 0, nullptr,
+                   raw.data(), squares.data(), norm.data(), gate.data(), stride, sigmoid, eps,
+                   got.u32.data() + 4, got.scales.data() + 4, got.sums.data() + 4);
+            if (!same_outputs(ref, got)) {
+                std::cerr << "staged GDN mismatch sigmoid=" << sigmoid << " zero_row=" << zero_row
+                          << " fwd=" << fwd << '\n';
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int run_r2(bool enabled) {
+    struct Case { int n, rows; bool q8, smooth; };
+    const Case cases[] = {{2048,2}, {4096,2}, {2048,1}, {4096,3}, {2048,4}, {2048,8},
+                          {1024,2}, {6144,2}, {2048,2,true}, {4096,2,true},
+                          {2048,2,false,true}, {4096,2,false,true}, {4096,2,true,true}};
+    ImmaCompactX view{};
+    for (auto [n, rows, q8, smooth] : cases) {
+        const bool fast = enabled && rows == 2 && (n == 2048 || n == 4096) && !q8 && !smooth;
+        const size_t need = imma_compact_x_bytes(n, rows);
+        const size_t qstride = n / QK8_1 * sizeof(block_q8_1);
+        std::vector<uint8_t> scratch(need + 32, 0xa5), q(rows * qstride);
+        auto* base = scratch.data() + 16;
+        std::vector<float> x(n * rows);
+        std::vector<uint16_t> sm;
+        if (smooth) fill_smooth(n, sm);
+        for (int r = 0; r < rows; ++r) fill_q81_row(n, r + 1, q.data() + r * qstride);
+        auto run = [&](size_t bytes) {
+            launches = 0;
+            return live::imma_quant_compact_u8(x.data(), q8 ? q.data() : nullptr, n, rows,
+                base, bytes, scratch.data(), &view, smooth ? sm.data() : nullptr);
+        };
+        require(!run(need - 1) && launches == 0, "short R2 workspace admitted");
+        require(std::all_of(scratch.begin(), scratch.end(), [](auto c){return c==0xa5;}),
+                "short workspace touched");
+        for (int profile = 0; profile < (fast ? kProfCount : 1); ++profile) {
+            for (int r = 0; r < rows; ++r) {
+                float* row = x.data() + r * n;
+                const int kind = (profile + r + 6) % kProfCount;
+                fill_fp32_row(n, kind, row);
+                if (kind == 4) row[4 * 31 + 3] = -128.0f;
+                if (kind == 7) row[4 * 32] = 9.0e6f;
+            }
+            Outputs ref;
+            build_reference(n, rows, q8, x.data(), q.data(), qstride,
+                            smooth ? sm.data() : nullptr, smooth, ref);
+            std::vector<uint8_t> expected(need + 32, 0xa5);
+            auto* codes = expected.data() + 16;
+            auto* scales = codes + n * rows;
+            auto* sums = scales + imma_align16(rows * sizeof(float));
+            std::memcpy(codes, ref.u32.data(), n * rows);
+            std::memcpy(scales, ref.scales.data(), rows * sizeof(float));
+            std::memcpy(sums, ref.sums.data(), rows * sizeof(uint32_t));
+            for (bool forward : {false,true}) {
+                g_forward_sched = forward;
+                std::fill(scratch.begin(),scratch.end(),0xa5);
+                view.x_part_sums = part_sums;
+                view.n_part_sums = 16;
+                require(run(need), "R2 launcher rejected valid input");
+                require(launches == 1 && last_grid == rows && last_block == (fast ? 512 : 256),
+                        "unexpected R2 dispatch");
+                require(view.rows == rows && view.n_in == n && !view.x_part_sums && !view.n_part_sums &&
+                        view.x_u32 == reinterpret_cast<uint32_t*>(base) &&
+                        view.x_scales == reinterpret_cast<float*>(base + n * rows) &&
+                        view.x_sums == reinterpret_cast<uint32_t*>(base + n * rows + imma_align16(4 * rows)),
+                        "incorrect compact view");
+                if (scratch != expected) {
+                    std::cerr << "R2 mismatch n=" << n << " rows=" << rows << " profile=" << profile
+                              << " forward=" << forward << " q8=" << q8 << " smooth=" << smooth << '\n';
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static int dispatch_child(const char* env_val) {
     if (env_val) setenv("HERD_MUSA_QUANT_COMPACT_U8_0SHFL", env_val, 1);
     else unsetenv("HERD_MUSA_QUANT_COMPACT_U8_0SHFL");
+    setenv("HERD_MUSA_QUANT_R2_U32", "0", 1);
     const int n_in = 2048;
     const size_t xq_row_bytes = size_t(n_in / 32) * sizeof(block_q8_1);
-    const int rows_list[] = {1, 4, 7, 8, 16};
+    const int rows_list[] = {1, 2, 4, 7, 8, 16};
     const bool env_on = (env_val != nullptr) && (std::strcmp(env_val, "1") == 0);
     for (int rows : rows_list) {
         for (int q8 = 0; q8 <= 1; ++q8) {
@@ -1081,7 +1331,12 @@ int main(int argc, char** argv) {
     try {
         auto state = std::make_unique<Cta>();
         cta = state.get();
+        unsetenv("HERD_MUSA_GR_PMAX_QUANT");
+        unsetenv("HERD_MUSA_QUANT_COMPACT_U8_0SHFL");
         const std::string mode = (argc > 1) ? argv[1] : "oracle";
+        if (mode == "r2") return run_r2(argc == 3 && std::string(argv[2]) == "on");
+        if (mode == "staged") return run_staged_gdn();
+        if (mode == "pmax") return run_pmax();
         if (mode == "oracle") return run_oracle();
         if (mode == "neg") return run_neg_witness();
         if (mode == "dispatch") return run_dispatch();
@@ -1112,7 +1367,9 @@ def build_witness_source(live_src: str) -> str:
     orig_k = extract_fn(live_src, ORIG_KERNEL)
     zero_k = extract_fn(live_src, KERNEL)
     launcher = extract_fn(live_src, LAUNCHER)
-    ln = launcher
+    ln = launch_as_call(launcher, PMAX_KERNEL)
+    for width in (2048, 4096):
+        ln = launch_as_call(ln, f"{R2_KERNEL}<{width}>")
     for kname in (KERNEL, ORIG_KERNEL):
         for tag in ("true", "false"):
             ln = launch_as_call(ln, f"{kname}<{tag}>")
@@ -1123,6 +1380,12 @@ def build_witness_source(live_src: str) -> str:
     namespaces = (
         "namespace live {\n"
         + env_fn + "\n"
+        + extract_fn(live_src, "imma_gr_pmax_quant_enabled") + "\n"
+        + extract_fn(live_src, PMAX_KERNEL) + "\n"
+        + extract_fn(live_src, "musa_quant_r2_u32_enabled") + "\n"
+        + extract_fn(live_src, "quant_r2_u32_body") + "\n"
+        + extract_fn(live_src, R2_KERNEL) + "\n"
+        + extract_fn(live_src, "staged_gdn_quant_r2_kernel") + "\n"
         + orig_k + "\n"
         + zero_k + "\n"
         + ln + "\n"
@@ -1131,7 +1394,7 @@ def build_witness_source(live_src: str) -> str:
         + "namespace mut_alias {\n" + mut_alias + "\n}\n"
     )
     return "\n".join([
-        "#include <limits>\n",
+        "#include <limits>\n#include <span>\n",
         sched,
         HOST,
         "\n".join(helpers),
@@ -1163,6 +1426,19 @@ def build_env_test_exe(live_src: str, workdir: pathlib.Path):
 ENV_TABLE = (
     ("unset", None, 0),
     ("empty", "", 0),
+    ("one", "1", 1),
+    ("zero", "0", 0),
+    ("bad_2", "2", None),
+    ("bad_true", "true", None),
+    ("bad_space", " 1", None),
+    ("bad_10", "10", None),
+    ("bad_neg1", "-1", None),
+    ("bad_yes", "yes", None),
+)
+
+R2_ENV_TABLE = (
+    ("unset", None, 1),
+    ("empty", "", 1),
     ("one", "1", 1),
     ("zero", "0", 0),
     ("bad_2", "2", None),
@@ -1290,15 +1566,21 @@ class TestWaveX36AQuantCompactU8ZeroShfl(unittest.TestCase):
             cxx, "-std=c++20", "-O2", "-D__MUSA_BUILD__",
             "-fsanitize=undefined", "-fno-sanitize-recover=all",
             "-ffp-contract=off", "-fno-strict-aliasing", "-I", str(SRC),
+            "-I", str(SRC.parents[1] / "musa-compat" / "include"),
             str(cls.cpp_path), "-o", str(cls.exe),
         ]
         comp = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if comp.returncode != 0:
-            raise AssertionError(f"C++20 UBSan 256-fiber witness compile failed:\n{comp.stderr[:12000]}")
+            raise AssertionError(f"C++20 UBSan witness compile failed:\n{comp.stderr[:12000]}")
         cls.env_exe = build_env_test_exe(cls.live_src, cls.tmpdir)
 
-    def _run_mode(self, mode: str, timeout: int = 180):
-        res = subprocess.run([str(self.exe), mode], capture_output=True, text=True, timeout=timeout)
+    def _run_mode(self, mode: str, timeout: int = 180, r2=None):
+        env = os.environ.copy()
+        env.pop(R2_ENV, None)
+        if r2 is not None:
+            env[R2_ENV] = r2
+        res = subprocess.run([str(self.exe), mode, "off" if r2 == "0" else "on"], env=env,
+                             capture_output=True, text=True, timeout=timeout, cwd=self.tmpdir)
         self.assertEqual(res.returncode, 0,
                          f"mode={mode} failed rc={res.returncode}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}")
         return res
@@ -1342,6 +1624,25 @@ class TestWaveX36AQuantCompactU8ZeroShfl(unittest.TestCase):
         self.assertIn("GUARD_OK", res_guard.stdout)
 
     # R3c: launcher dispatch boundaries + contract
+    def test_r3_pmax_priority_and_reused_view(self):
+        for value in (None, "0", "1"):
+            with self.subTest(env=value):
+                self._run_mode("pmax", r2=value)
+
+    def test_r3_compact_r2_dual_width_and_fallbacks(self):
+        for name, value, expected in R2_ENV_TABLE:
+            with self.subTest(env=name):
+                if expected is not None:
+                    self._run_mode("r2", r2=value)
+                else:
+                    res = subprocess.run([str(self.exe), "r2"], env={**os.environ, R2_ENV: value},
+                                         cwd=self.tmpdir, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(res.returncode, -signal.SIGABRT, res.stderr)
+                    self.assertIn(R2_ENV, res.stderr)
+
+    def test_r3_staged_gdn_gate_and_full_row_quantization(self):
+        self._run_mode("staged")
+
     def test_r3_dispatch_matrix_and_contract(self):
         res_d = self._run_mode("dispatch", timeout=180)
         self.assertIn("DISPATCH_ALL_OK", res_d.stdout)

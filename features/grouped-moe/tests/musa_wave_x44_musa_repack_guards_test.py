@@ -259,6 +259,8 @@ class MusaRepackGuardsContractTest(unittest.TestCase):
         # 本断言仅覆盖默认 256cta 分发路径（imma_u4_c64_perhead128_256cta_rN_kernel）；
         # SLC 直连与 IMMA opt-in 变体（souter_imma_n8 / 256cta_slc_rN）不在此范围，
         # 它们仍可能含 rows<=2 分支，须由各自合同覆盖。
+        # Wave X99 改判：rows<=2 -> <2> 仅允许出现在 HERD_MUSA_GDN_WO_PH128_R2
+        # （默认 OFF）门控块内；默认/开关关路径仍不得含裸 <2> 启动。
         start = find_one(self.experts,
                          "bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead128X& px, float* y,",
                          "perhead128 dispatch 函数")
@@ -268,10 +270,27 @@ class MusaRepackGuardsContractTest(unittest.TestCase):
             end = self.experts.find("\nstatic inline bool imma_musa_u4_dense_r16_m1_enabled", start)
         self.assertGreater(end, start, "perhead128 dispatch 函数边界未找到")
         dispatch = self.experts[start:end]
-        self.assertIn("imma_u4_c64_perhead128_256cta_rN_kernel<4>", dispatch,
+        gate = re.search(
+            r"if\s*\(\s*(?:\w*ph128_r2\w*\s*\(\s*\)|[^)]*HERD_MUSA_GDN_WO_PH128_R2[^)]*)"
+            r"\s*&&\s*px\.rows\s*<=\s*2\s*\)\s*\{", dispatch, re.IGNORECASE)
+        if gate is None:
+            # 未施工树：退回原始断言（无门控块 => 全函数不得含 <2>）。
+            self.assertIn("imma_u4_c64_perhead128_256cta_rN_kernel<4>", dispatch,
+                          "默认路径须含 <4> 启动")
+            self.assertNotIn("imma_u4_c64_perhead128_256cta_rN_kernel<2>", dispatch,
+                             "默认路径不得含 <2> 启动（rows<=2 走 <2> 分支）")
+            return
+        gated = dispatch[gate.start():]
+        close = gated.find("\n    } else if (px.rows <= 4)")
+        self.assertGreater(close, 0, "PH128_R2 门控块后须接默认 px.rows<=4 支路")
+        block = gated[:close]
+        outside = dispatch[:gate.start()] + gated[close:]
+        self.assertIn("imma_u4_c64_perhead128_256cta_rN_kernel<2>", block,
+                      "PH128_R2 门控块内须含 <2> 启动")
+        self.assertIn("imma_u4_c64_perhead128_256cta_rN_kernel<4>", outside,
                       "默认路径须含 <4> 启动")
-        self.assertNotIn("imma_u4_c64_perhead128_256cta_rN_kernel<2>", dispatch,
-                         "默认路径不得含 <2> 启动（rows<=2 走 <2> 分支）")
+        self.assertNotIn("imma_u4_c64_perhead128_256cta_rN_kernel<2>", outside,
+                         "默认/开关关路径不得含裸 <2> 启动")
         self.assertNotIn(
             "} else if (px.rows <= 2) {\n        imma_u4_c64_perhead128_256cta_rN_kernel<2>",
             dispatch,

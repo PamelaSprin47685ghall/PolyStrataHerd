@@ -240,6 +240,21 @@ uint64_t* sym_pp_graph_ts_buf(int dev, int cap) noexcept;
 void sym_pp_graph_ts_mark(uint64_t* d_buf, int idx, void* stream) noexcept;
 bool sym_pp_graph_ts_read(uint64_t* d_buf, uint64_t* h_buf, int n, void* stream) noexcept;
 
+// Wave X93 Campaign 1: Controlled CDM CsFence-skip overlap runtime (HERD_MUSA_CDM_OVERLAP=1, default OFF).
+bool musa_cdm_overlap_enabled() noexcept;
+void musa_cdm_overlap_register_disjoint_pair(const void* fn_prev, const void* fn_next) noexcept;
+void musa_cdm_overlap_mark_disjoint_next(void* stream) noexcept;
+void musa_cdm_overlap_begin_instantiate(void* graph, const char* tag) noexcept;
+void musa_cdm_overlap_end_instantiate(void* graph_exec) noexcept;
+void musa_cdm_overlap_before_launch(void* graph_exec) noexcept;
+void musa_cdm_overlap_after_launch(void* graph_exec) noexcept;
+void musa_cdm_overlap_destroy_exec(void* graph_exec) noexcept;
+
+// Wave X93 Campaign 1: GPU1 node#301 bar-safe float4 copy kernel (HERD_MUSA_GPU1_HN_COPY_KERNEL=1, default OFF).
+bool musa_gpu1_hn_copy_kernel_enabled() noexcept;
+void musa_launch_copy_f32_vec4_bar_safe(float* dst, const float* src, int n_f32, void* stream) noexcept;
+const void* musa_copy_f32_vec4_bar_safe_fn_ptr() noexcept;
+
 #else
 
 inline bool sym_pp_enabled_by_env() noexcept { return false; }
@@ -292,6 +307,17 @@ inline void sym_pp_dev_embed_cleanup() noexcept {}
 inline uint64_t* sym_pp_graph_ts_buf(int, int) noexcept { return nullptr; }
 inline void sym_pp_graph_ts_mark(uint64_t*, int, void*) noexcept {}
 inline bool sym_pp_graph_ts_read(uint64_t*, uint64_t*, int, void*) noexcept { return false; }
+inline bool musa_cdm_overlap_enabled() noexcept { return false; }
+inline void musa_cdm_overlap_register_disjoint_pair(const void*, const void*) noexcept {}
+inline void musa_cdm_overlap_mark_disjoint_next(void*) noexcept {}
+inline void musa_cdm_overlap_begin_instantiate(void*, const char*) noexcept {}
+inline void musa_cdm_overlap_end_instantiate(void*) noexcept {}
+inline void musa_cdm_overlap_before_launch(void*) noexcept {}
+inline void musa_cdm_overlap_after_launch(void*) noexcept {}
+inline void musa_cdm_overlap_destroy_exec(void*) noexcept {}
+inline bool musa_gpu1_hn_copy_kernel_enabled() noexcept { return false; }
+inline void musa_launch_copy_f32_vec4_bar_safe(float*, const float*, int, void*) noexcept {}
+inline const void* musa_copy_f32_vec4_bar_safe_fn_ptr() noexcept { return nullptr; }
 
 #endif
 

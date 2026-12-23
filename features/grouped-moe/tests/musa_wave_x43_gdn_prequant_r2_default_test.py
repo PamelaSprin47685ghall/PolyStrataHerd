@@ -2,7 +2,7 @@
 """Wave X43 静态合同：HERD_MUSA_GDN_PREQUANT_R2 解析缺省语义（默认 true + fail-closed）。
 
 被测对象：`features/grouped-moe/src/imma_repack.hip` 中
-`imma_musa_gdn_prequant_r2_enabled()`（现场定义行 11725，getenv 行 11727）。
+`imma_musa_gdn_prequant_r2_enabled()`（以唯一签名锚定位，不再依赖绝对行号）。
 
 现场逐字语义表（以 2026-12-17 本地源码为准）：
   - 未设（v == nullptr）      -> true（精确行：if (!v || (v[0]=='1' && v[1]=='\\0')) return true;）
@@ -18,8 +18,9 @@
   - 解析函数存在、缺省 true 原文锚、"1"/"0" 末尾校验原文锚、具名 fprintf + abort 及先后序；
   - 精确 env 字符串在 imma_repack.hip 全文的 `std::getenv(...)` 计数基线（恰 1 处，解析函数内，
     不存在绕过解析的裸 getenv 直读）；
-  - 消费点门控：全文 `if (imma_musa_gdn_prequant_r2_enabled())` 恰 2 处
-    （现场行 20305 的 r2 分发、行 20390 的 rN 分发），块内走 prequant、块后回退 serp 既有路径；
+  - 消费点门控：全文 `if (imma_musa_gdn_prequant_r2_enabled())` 恰 2 处且定义必须先于
+    两处消费点；两处消费点按源序依次对应 gates_r2 与 gates_rN，且每处块内 prequant、
+    块后 serp 回退的顺序必须满足 fallback（prequant 在前、serp 在后且 serp 在块后）；
   - 变异体：翻转缺省、删 abort 分支、"0" 改 true、剥离整个解析函数、注入第二处裸 getenv，
     逐个断言评估器判红且命中期望规则 ID。
 不声称已验真机：本文件不编译、不连远端、不跑 GPU。
@@ -36,9 +37,10 @@
   - 本文件补：解析函数静态语义表原文锚、getenv 计数基线、翻转缺省/删 abort/"0"改true
     三变异体与剥离负例。派发行为仍由上述两文件负责。
 
-计数基线（現場，写死于此，漂移即红）：
-  - std::getenv("HERD_MUSA_GDN_PREQUANT_R2")：全文恰 1 次，行 11727，位于解析函数切片内。
-  - imma_musa_gdn_prequant_r2_enabled 定义行 11725；调用 if(...) 行 20305、20390。
+计数与顺序基线（不依赖绝对行号）：
+  - std::getenv("HERD_MUSA_GDN_PREQUANT_R2")：全文恰 1 次，位于解析函数切片内。
+  - imma_musa_gdn_prequant_r2_enabled 定义签名：全文恰 1 次；getenv 必须位于该定义之后、
+    且定义必须先于 gates_r2 与 gates_rN 两处 if(...) 消费点。
 """
 
 from __future__ import annotations
@@ -60,15 +62,12 @@ ANCHOR_INVALID_MSG = "invalid HERD_MUSA_GDN_PREQUANT_R2='%s'"
 ANCHOR_ABORT = "std::abort();"
 ANCHOR_CONSUME = "if (imma_musa_gdn_prequant_r2_enabled())"
 
-# ---- 现场基线行号（2026-12-17 grep 实测） ----
-BASELINE_DEF_LINE = 11725
-BASELINE_GETENV_LINE = 11727
-BASELINE_CONSUME_LINES = (20305, 20390)
+# ---- 唯一性与相对顺序锚（上游代码增删会漂移绝对行号，不锁行号） ----
 BASELINE_GETENV_COUNT = 1
 EXPECTED_CONSUME = (
-    # (调用行, 块内 prequant 分发符号, 块后 serp 回退符号)
-    (20305, "imma_mixed2_u4u8_prequant_gdn_conv_r2(", "imma_launch_gdn_mixed2_conv_gates_serp_r2("),
-    (20390, "imma_mixed2_u4u8_prequant_gdn_conv_rN(", "imma_launch_gdn_mixed2_conv_gates_serp_rN("),
+    # (消费点标签, 块内 prequant 分发符号, 块后 serp 回退符号)
+    ("gates_r2", "imma_mixed2_u4u8_prequant_gdn_conv_r2(", "imma_launch_gdn_mixed2_conv_gates_serp_r2("),
+    ("gates_rN", "imma_mixed2_u4u8_prequant_gdn_conv_rN(", "imma_launch_gdn_mixed2_conv_gates_serp_rN("),
 )
 
 # 规则 ID（评估器输出）
@@ -168,7 +167,7 @@ def evaluate(full_text: str, slice_text: str | None) -> list[str]:
         errs.append(R5_CONSUME_DISPATCH)
         errs.append(R6_CONSUME_FALLBACK)
     else:
-        for pos, (_ln, preq_sym, serp_sym) in zip(consume_positions, EXPECTED_CONSUME):
+        for pos, (_label, preq_sym, serp_sym) in zip(consume_positions, EXPECTED_CONSUME):
             window = full_text[pos : pos + 6000]
             p_preq = window.find(preq_sym)
             p_serp = window.find(serp_sym)
@@ -198,14 +197,16 @@ class TestGdnPrequantR2DefaultContract(unittest.TestCase):
             cls.slice_text, cls.slice_start = extracted
 
     # -- R1/R2/R3/R4 + 基线行号：解析静态合同 --
-    def test_r1r2r3_parse_contract_and_baseline_lines(self) -> None:
+    def test_r1r2r3_parse_contract_and_relative_anchors(self) -> None:
         self.assertIsNotNone(self.slice_text, f"未找到解析函数切片：{ANCHOR_DEF}")
         assert self.slice_text is not None
         # 函数存在且签名锚为现场形态
         self.assertIn(ANCHOR_DEF, self.slice_text)
+        # 定义签名必须全文唯一；getenv 必须在同一解析函数切片内且晚于函数签名。
+        self.assertEqual(self.full_text.count(ANCHOR_DEF), 1)
         # 缺省/显式 1 -> true（原文锚）
         self.assertIn(ANCHOR_DEFAULT_TRUE, self.slice_text)
-        # 精确 0 -> false（原文锚，含末尾校验 v[1]=='\\0'）
+        # 精确 0 -> false（原文锚，含末尾校验 v[1]=='\\0')
         self.assertIn(ANCHOR_ZERO_FALSE, self.slice_text)
         # 非法值分支：具名 fprintf 在 abort 之前（顺序锁 fail-closed）
         self.assertLess(self.slice_text.find(ANCHOR_FPRINTF), self.slice_text.find(ANCHOR_INVALID_MSG))
@@ -213,10 +214,11 @@ class TestGdnPrequantR2DefaultContract(unittest.TestCase):
         # getenv 唯一性：全文恰 1 次且在切片内
         self.assertEqual(self.full_text.count(ANCHOR_GETENV), BASELINE_GETENV_COUNT)
         self.assertEqual(self.slice_text.count(ANCHOR_GETENV), 1)
-        # 基线行号（現場写死，漂移即红，须同步更新本文件基线）
-        self.assertEqual(line_of(self.full_text, self.slice_start), BASELINE_DEF_LINE)
+        # 相对顺序：函数定义早于 getenv，且 getenv 的绝对位置与切片起点严格对齐。
         getenv_off = self.full_text.find(ANCHOR_GETENV)
-        self.assertEqual(line_of(self.full_text, getenv_off), BASELINE_GETENV_LINE)
+        self.assertEqual(getenv_off, self.slice_start + self.slice_text.find(ANCHOR_GETENV))
+        self.assertLess(self.slice_start, getenv_off)
+        self.assertLess(getenv_off, self.slice_start + len(self.slice_text))
         # 评估器对现场源码全绿（非空转：后续变异体证明它会判红）
         self.assertEqual(evaluate(self.full_text, self.slice_text), [])
 
@@ -229,14 +231,15 @@ class TestGdnPrequantR2DefaultContract(unittest.TestCase):
             idx = self.full_text.find(ANCHOR_CONSUME, idx + 1)
         self.assertEqual(len(positions), len(EXPECTED_CONSUME),
                          f"消费点 if({FUNC_NAME}()) 命中 {len(positions)} 处，基线 {len(EXPECTED_CONSUME)} 处")
-        for pos, (exp_line, preq_sym, serp_sym) in zip(positions, EXPECTED_CONSUME):
-            self.assertEqual(line_of(self.full_text, pos), exp_line,
-                             f"消费点行号漂移：期望 {exp_line}")
+        # 解析函数定义必须先于所有消费点，消费点本身保持源序 gates_r2 -> gates_rN。
+        self.assertLess(self.slice_start, positions[0])
+        self.assertLess(positions[0], positions[1])
+        for pos, (label, preq_sym, serp_sym) in zip(positions, EXPECTED_CONSUME):
             window = self.full_text[pos : pos + 6000]
-            self.assertIn(preq_sym, window, f"行 {exp_line} 块内未见 prequant 分发 {preq_sym}")
-            self.assertIn(serp_sym, window, f"行 {exp_line} 块后未见 serp 回退 {serp_sym}")
+            self.assertIn(preq_sym, window, f"{label} 块内未见 prequant 分发 {preq_sym}")
+            self.assertIn(serp_sym, window, f"{label} 块后未见 serp 回退 {serp_sym}")
             self.assertLess(window.find(preq_sym), window.find(serp_sym),
-                            f"行 {exp_line} 须块内 prequant 在前、块后 serp 回退在后（false 时回退既有路径）")
+                            f"{label} 须块内 prequant 在前、块后 serp 回退在后（false 时回退既有路径）")
 
     # -- 变异体：逐个断言被杀（只替换内存副本中的切片，全文其余部分不动） --
     def _mutated_full_and_slice(self, mutate) -> tuple[str, str]:
