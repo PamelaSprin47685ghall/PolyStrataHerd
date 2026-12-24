@@ -56,6 +56,8 @@ obsolete LFM2 excluded) are in scope across `.184` (RTX 3070 Ti `cuda-sm86`),
 
 See [HANDOFF.md](HANDOFF.md) for detailed evidence and configuration boundaries.
 
+See [Wiki memory reference](features/wiki-memory/README.md) for the opt-in Chat Completions gateway with a persistent Wiki.
+
 ## Layers
 
 ```
