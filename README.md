@@ -56,6 +56,53 @@ obsolete LFM2 excluded) are in scope across `.184` (RTX 3070 Ti `cuda-sm86`),
 
 See [HANDOFF.md](HANDOFF.md) for detailed evidence and configuration boundaries.
 
+### Native 1M (`--max-context 1048576`) 4-SOTA Calibration (`drafter=mtp`, 西游记评书口径, 2026-12-25)
+
+```sh
+HERD_TQ_KV=saw4k4v HERD_BFLA=1 HERD_BFLA_MIN_KEYS=256 HERD_BFLA_RATIO=0.20 \
+HERD_HACHI=1 HERD_HACHI_MIN_KEYS=4096 HERD_HACHI_EB_KEEP=0.20 \
+HERD_LEAP=1 HERD_LEAP_WINDOW=4 HERD_LEAP_RANK=4
+```
+
+#### Prefill
+
+| Prompt (tok) | S80 x2 (`172.24.14.181`, MUSA PP2) | RX 6800 x3 (`172.24.26.71`, ROCm TP3) |
+|---|---|---|
+| `103` / `128` (cold) | `1069 ms` (`96.4 tok/s`) | `529 ms` (`241.9 tok/s`) |
+| `101–128` (warm) | `486–496 ms` (`203.7–211.6 tok/s`) | `108–147 ms` (`872.4–1184.4 tok/s`) |
+| `512` | `1056 ms` (`485.0 tok/s`) | `267 ms` (`1918.2 tok/s`) |
+| `1024` | `1714 ms` (`597.4 tok/s`) | `462 ms` (`2214.9 tok/s`) |
+| `2016` | `2623 ms` (`768.6 tok/s`) | `870 ms` (`2317.6 tok/s`) |
+| `4352` | `6587–6614 ms` (`658.0–660.7 tok/s`) | `2137–2184 ms` (`1992.7–2036.5 tok/s`) |
+| `16384` | `37.25 s` (`439.8 tok/s`) | `8.54–9.94 s` (`1648.8–1919.3 tok/s`) |
+| `32768` | `63.20 s` (`518.5 tok/s`) | `17.54 s` (`1868.1 tok/s`) |
+| `65536` | `116.36 s` (`563.2 tok/s`) | `35.94 s` (`1823.3 tok/s`) |
+| `65536 + 512` (reuse) | `2.00 s` (`65535` reused) | `480 ms` (`65536` reused) |
+| `131072` | `234.36 s` (`559.3 tok/s`) | `74.92 s` (`1749.5 tok/s`) |
+| `262144` | `476.54 s` (`550.1 tok/s`) | `185.61 s` (`1412.3 tok/s`) |
+| `524288` | `1001.17 s` (`523.7 tok/s`) | `401.37 s` (`1306.3 tok/s`) |
+| `1048544` (true 1M) | `2279.55 s` (`460.0 tok/s`) | `1038.67 s` (`1009.5 tok/s`) |
+
+#### Decode (`--batch-mtp --lookup 3`)
+
+| `B` | S80 x2 per-slot (`tok/s`) | S80 x2 combined (`tok/s`) | RX 6800 x3 per-slot (`tok/s`) | RX 6800 x3 combined (`tok/s`) |
+|---|---|---|---|---|
+| `1` | `57.37` | `57.37` | `146.71` | `140.06` |
+| `2` | `66.48` | `132.96` | `118.07` | `217.57` |
+| `2` (`@4352` sealed) | `63.76` | `127.52` | `121.26` | `216.06` |
+| `4` | `45.80` | `183.18` | `71.79` | `280.53` |
+| `8` | `29.45` | `235.63` | `44.28` | `333.79` |
+| `16` | `17.26` | `276.16` | `29.87` | `477.10` |
+| `1` (`@16K`) | `67.26` | `67.26` | `168.68–177.48` | `168.68–177.48` |
+| `1` (`@32K`) | `60.94` | `60.94` | `171.02` | `171.02` |
+| `1` (`@64K`) | `50.79` | `50.79` | `165.10` | `165.10` |
+| `1` (`@131K`) | `38.31` | `38.31` | `142.71` | `142.71` |
+| `1` (`@262K`) | `25.59` | `25.59` | `120.24` | `120.24` |
+| `1` (`@524K`) | `14.43` | `14.43` | `92.61` | `92.61` |
+| `1` (`@1M`, `1048544`) | `12.74` (`13.0` engine) | `12.74` | `69.93` | `69.93` |
+
+- **True-1M headroom & recall (`16K`–`1048544`)**: S80 x2 (`--layer-split 20`, `HERD_MUSA_U3_EXPERTS=main`, `HERD_MUSA_U3_KEEP_U4_EDGES=6,6`) keeps `2337 / 1042 MiB` free VRAM at `1048544 + 32` (`16/16` drafts accepted, clean exit to `0 MiB` used) and matches dense on 32K unique-needle retrieval (`5/5` continuation). RX 6800 x3 (`HERD_B1_VMM_MOVE=1`, `HERD_ROCM_TP3_DRAFT_PARALLEL_PROLOGUE=1`) keeps `4347 / 1441 / 4225 MiB` free at `1048544 + 32`, resets disjoint `64K→16K` turns in `22.3 ms`, and matches dense `16/16` on 32K recall.
+
 ## Layers
 
 ```

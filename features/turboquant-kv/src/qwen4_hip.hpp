@@ -23,6 +23,7 @@ struct Config {
 int register_seams(Config cfg);
 void on_reset(strata::poly::Engine* e);
 void on_copy_seq(strata::poly::Engine* e, int from, int to);
+void on_vmm_swap(strata::poly::Engine* e);
 void on_trim_kv(strata::poly::Engine* e, int64_t end);
 bool multi_draft_active(const strata::poly::Engine& e);
 void prepare_hachi_batch_step(strata::poly::Engine& e, const int* slots, int count, std::uint32_t offers_packed);

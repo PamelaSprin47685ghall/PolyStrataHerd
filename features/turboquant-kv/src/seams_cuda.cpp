@@ -15,6 +15,7 @@
 #include <herd_kv/qwen35_cache_binding.hpp>
 #include <herd_kv/qwen4_cache_binding.hpp>
 #include <attention_gpu.hpp>
+#include <b1_vmm_lease.hpp>
 #include <bfla_prefill.hpp>
 #include <hachi_gpu.hpp>
 #include <hachi_ink_gpu.hpp>
@@ -645,6 +646,7 @@ void preflight() {
         std::fprintf(stderr, "turboquant-kv: invalid HERD_TQ_KV='%s' (expected none|turbo3v|turbo4k3v|saw4k4v|turbo4v|q4kv)\n", layout_name);
         std::abort();
     }
+    (void)herd::turbo_kv::b1_vmm::enabled_by_env();
     if (const char* value=std::getenv("HERD_SAGE_HACHI_VMM"); value && *value && std::strcmp(value,"0")) {
         if (std::strcmp(value,"1") || !herd_cuda_turboquant_diagnostic || layout==KvLayout::native)
             fail("HERD_SAGE_HACHI_VMM=1 requires a diagnostic executable and compressed HERD_TQ_KV");
@@ -1338,6 +1340,31 @@ void q4alloc(Qwen4* e) {
     if (!q4compressed(e)) return;
     const auto p = q4_planes(e);
     const size_t idx_bytes = size_t(e->idx_dim_) * sizeof(float);
+    if (!e->axes_ && !q4_vmm && e->vmm_ && !e->opt_.kv_grow) {
+        const int64_t cap_rows = e->opt_.kv_resident > 0
+            ? std::min<int64_t>(e->opt_.max_context, e->opt_.kv_resident)
+            : int64_t(e->opt_.max_context);
+        size_t slot_kv_bytes = 0;
+        for (int il = 0; il < int(e->blocks_.size()); ++il) {
+            const auto& b = e->blocks_[il];
+            if (!e->runs(il) || b.gdn) continue;
+            slot_kv_bytes += size_t(cap_rows) * (p.key_codes + p.key_scales + p.value_codes + p.value_scales);
+            if (b.idx_block > 0)
+                slot_kv_bytes += size_t((cap_rows + b.idx_block - 1) / b.idx_block) * idx_bytes;
+        }
+        const size_t eager_kv_bytes = slot_kv_bytes * size_t(std::max(1, e->opt_.batch + 1));
+        size_t free_b = 0, total_b = 0;
+        (void)cudaMemGetInfo(&free_b, &total_b);
+        constexpr size_t kExpertAndRuntimeHeadroom = size_t(8) << 30;
+        if (free_b == 0 || eager_kv_bytes + kExpertAndRuntimeHeadroom > free_b) {
+            e->opt_.kv_grow = true;
+            std::fprintf(stderr,
+                         "[herd] turboquant-kv: auto-enabling VMM on-demand kv_grow on dev=%d "
+                         "(max_context=%d batch=%d eager --kv-whole needs %zu MiB, free=%zu MiB)\n",
+                         e->device_, e->opt_.max_context, e->opt_.batch,
+                         eager_kv_bytes >> 20, free_b >> 20);
+        }
+    }
     size_t grain=0;
     int min_seal=0;
     if (q4_vmm) {
@@ -1391,7 +1418,9 @@ void q4alloc(Qwen4* e) {
     e->chunk_ = int(std::clamp<size_t>(budget / dense_per_row, 1, e->rows_));
     const size_t dense = e->chunk_ * dense_per_row;
     const size_t split = size_t(e->n_head_) * herd::turbo3::split_record_floats(e->opt_.max_context);
-    const size_t index = min_ratio ? size_t(std::max(e->opt_.window, 2)) * (e->opt_.max_context / min_ratio) : 0;
+    const size_t index = min_ratio
+        ? std::max<size_t>(size_t(std::max(e->opt_.window, 2)), 64u) * (e->opt_.max_context / min_ratio)
+        : 0;
     const size_t prefill_min = herd::turbo3::prefill_reserve_floats(e->n_head_, e->head_dim_) +
         std::max<size_t>(size_t(4) * e->n_head_, size_t(std::clamp(e->rows_, 1, 256)) * size_t(e->n_head_) * 512);
     e->score_floats_ = std::max({dense, split, index, prefill_min});
@@ -3023,7 +3052,7 @@ int q4_head_key(const Qwen4* ce, int il, int n) {
     const bool has_images = !bh::images(*e, e->bound()).empty();
     const bool sparse = b.idx_block > 0 && pos + n > e->qsa_dense_limit(b.idx_block);
     const bool pending = !sealed && !sparse && !has_images &&
-        n < kStageRows && e->kv_ring() == 0 && e->n_kv_ == 2 && pos + n >= bh::q4_hachi_cfg().min_seal_keys;
+        n < kStageRows && e->kv_ring() == 0 && (e->n_kv_ == 1 || e->n_kv_ == 2) && pos + n >= bh::q4_hachi_cfg().min_seal_keys;
     if (orig < 0 || orig > (INT_MAX - 2) / 3) fail("Qwen4 head_key graph key overflow");
     if (pending && e->opt_.graphs) e->rec_off_ = std::max(e->rec_off_, 1);
     return orig * 3 + (sealed ? 1 : pending ? 2 : 0);
@@ -3065,12 +3094,13 @@ void q4save(Qwen4* e, int64_t first, int64_t n, uint8_t* dst) {
     if (!herd::turbo_kv::row_slice(e->opt_.max_context, first, n, first, n, sizeof(uint32_t), range))
         fail("Qwen4 save rows outside context");
     if (!n) return;
+    const int src_seq = herd::turbo_kv::b1_vmm::save_source_seq(e, first, n);
     const auto state=bh::states().find(e);
     const uint32_t tag = q4_archive_tag(e);
     for (int64_t i = 0; i < n; ++i) std::memcpy(dst + i * sizeof(tag), &tag, sizeof(tag));
     dst += range.copy_bytes;
 #if defined(__MUSA_BUILD__)
-    if (q4_hot_tail_has(e) && q4_hot_tail_get_state(e, e->bound()) != kHotTailColdAhead) {
+    if (src_seq == e->bound_ && q4_hot_tail_has(e) && q4_hot_tail_get_state(e, e->bound()) != kHotTailColdAhead) {
         const int64_t end = first + n;
         const int64_t tail_start = std::max(first, end & ~int64_t(herd::saw4::kHotTailBlock - 1));
         if (tail_start < end) {
@@ -3091,11 +3121,12 @@ void q4save(Qwen4* e, int64_t first, int64_t n, uint8_t* dst) {
 #endif
     ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 compressed save rows");
     q4planes(e, [&](const void* ptr, size_t width, int per) {
-        const auto* src = static_cast<const uint8_t*>(ptr);
+        const void* live_ptr = (src_seq == e->bound_) ? ptr : e->seq_buf(src_seq, const_cast<void*>(ptr));
+        const auto* src = static_cast<const uint8_t*>(live_ptr);
         if (per == 1) {
             const bh::ColdPlane* cold=nullptr;
             if (state!=bh::states().end())
-                if (auto i=state->second.planes.find(ptr);i!=state->second.planes.end()) cold=&i->second;
+                if (auto i=state->second.planes.find(live_ptr);i!=state->second.planes.end()) cold=&i->second;
             if (cold) cold->download(first,n,dst);
             else ck(cudaMemcpy(dst,src+first*width,n*width,cudaMemcpyDeviceToHost),"Qwen4 save KV plane");
         } else {
@@ -3720,6 +3751,20 @@ size_t trim_kv_cuda(Engine* e, int64_t end) {
 using Cover=void (*)(Engine*,int64_t);
 Cover original_cover;
 void cover(Engine* e,int64_t end) {
+    herd::turbo_kv::b1_vmm::reclaim_on_cover(e, [](Engine* cur) {
+#if defined(__MUSA_BUILD__)
+        if (auto* q4 = dynamic_cast<Qwen4*>(cur); q4 && q4_hot_tail_has(q4)) {
+            if (q4->pos_ > 0 && q4->kv_rows_ >= q4->pos_) {
+                q4_hot_tail_set_state(q4, 0, kHotTailColdAhead);
+                q4_hot_tail_sync_all_layers(q4, 0, q4->pos_);
+            } else {
+                q4_hot_tail_set_state(q4, 0, kHotTailSync);
+            }
+        }
+#else
+        (void)cur;
+#endif
+    });
     original_cover(e,end);
     auto i=bh::states().find(e);
     if (i==bh::states().end() || i->second.planes.empty()) return;
@@ -3781,6 +3826,7 @@ using Keep=void (*)(Engine*,int);
 using Reset=void (*)(Engine*);
 Reset original_destroy;
 void destroy(Engine* e) {
+    herd::turbo_kv::b1_vmm::release_engine(e);
     auto& table=bh::states();
     if (auto i=table.find(e);i!=table.end()) {
         int device;
@@ -3838,6 +3884,23 @@ void reset(Engine* e) {
     thread_local int reset_depth = 0;
     const bool is_top = (reset_depth == 0);
     (void)is_top;
+    if (is_top) {
+        herd::turbo_kv::b1_vmm::release_on_reset(e, [](Engine* cur) {
+#if defined(__MUSA_BUILD__)
+            if (auto* q4 = dynamic_cast<Qwen4*>(cur); q4 && q4_hot_tail_has(q4) && cur->bound_ == 1) {
+                const int64_t p0 = cur->seqs_[0].pos;
+                if (p0 > 0 && cur->seqs_[0].kv_rows >= p0) {
+                    q4_hot_tail_set_state(q4, 0, kHotTailColdAhead);
+                    q4_hot_tail_sync_all_layers(q4, 0, p0);
+                } else {
+                    q4_hot_tail_set_state(q4, 0, kHotTailSync);
+                }
+            }
+#else
+            (void)cur;
+#endif
+        });
+    }
 #if defined(__MUSA_BUILD__)
     if (is_top) {
         for (Engine* cur = e; cur != nullptr; cur = cur->next_.get()) {
@@ -3920,6 +3983,17 @@ void load_state(Engine* e, const uint8_t* src, int64_t pos) {
     thread_local int load_state_depth = 0;
     const bool is_top = (load_state_depth == 0);
     (void)is_top;
+    if (is_top) {
+        herd::turbo_kv::b1_vmm::reclaim_on_load_state(e, pos, [pos](Engine* cur) {
+#if defined(__MUSA_BUILD__)
+            if (auto* q4 = dynamic_cast<Qwen4*>(cur); q4 && q4_hot_tail_has(q4)) {
+                q4_hot_tail_set_state(q4, 0, (pos > 0 && q4->kv_rows_ >= pos) ? kHotTailColdAhead : kHotTailSync);
+            }
+#else
+            (void)cur;
+#endif
+        });
+    }
 #if defined(__MUSA_BUILD__)
     struct LoadStateCardSnap {
         Qwen4* q4 = nullptr;
@@ -4023,7 +4097,30 @@ void copy_seq(Engine* e, int from, int to) {
     // Guard with thread_local RAII depth so non-TCO builds never double-copy `e1`.
     thread_local int copy_seq_depth = 0;
     const bool is_top = (copy_seq_depth == 0);
-    {
+    bool moved = false;
+    if (is_top && e && from != to && from >= 0 && to >= 0 &&
+        from < e->sequences() && to < e->sequences()) {
+        moved = herd::turbo_kv::b1_vmm::try_copy_seq_move(
+            e, from, to,
+            [](Engine* cur, int from_seq, int64_t pos_val) {
+#if defined(__MUSA_BUILD__)
+                if (auto* q4 = dynamic_cast<Qwen4*>(cur); q4 && q4_hot_tail_has(q4) &&
+                    q4_hot_tail_get_state(q4, from_seq) != kHotTailColdAhead && pos_val > 0) {
+                    for (int il = 0; il < int(q4->blocks_.size()); ++il) {
+                        const auto& b = q4->blocks_[size_t(il)];
+                        if (!q4->runs(il) || b.gdn) continue;
+                        q4_flush_hot_tail_layer(q4, b, il, from_seq, pos_val);
+                    }
+                }
+#else
+                (void)cur;
+                (void)from_seq;
+                (void)pos_val;
+#endif
+            },
+            [](Engine*) {});
+    }
+    if (!moved) {
         struct CopySeqDepthGuard {
             int& depth;
             ~CopySeqDepthGuard() { --depth; }
@@ -4707,6 +4804,7 @@ namespace {
 using BatchStep = void (*)(Engine*, const int*, const int32_t*, int, const int32_t*);
 BatchStep original_batch_step = nullptr;
 void batch_step_cuda(Engine* e, const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
+    herd::turbo_kv::b1_vmm::validate_batch_step(e, seqs, n);
 #if defined(__MUSA_BUILD__)
     // Wave M10-R4B (Bug #1): When grouped-moe's musa_sym_pp_step4 hook is active, defer hot_tail
     // prepare_single vs prepare_batch routing to musa_sym_pp_step4/step3 so single-slot BGEN tail-off
@@ -4912,7 +5010,7 @@ bool multi_draft_active_v2(const strata::poly::Engine& base) {
 
 void prepare_batch_step_v2(strata::poly::Engine& engine, const int* slots, int count, uint32_t offers_packed) {
     auto* e = dynamic_cast<strata::poly::Qwen4*>(&engine);
-    if (!e || !providers[1] || !q4compressed(e) || e->n_kv_ != 2 || e->recording_ || count <= 0) return;
+    if (!e || !providers[1] || !q4compressed(e) || (e->n_kv_ != 1 && e->n_kv_ != 2) || e->recording_ || count <= 0) return;
     auto cfg = bh::q4_hachi_cfg();
     if (!cfg.enabled) return;
     if (count > std::min({8, e->rows_, e->sequences()}) || !e->step_seqs_.empty()) return;

@@ -2130,8 +2130,9 @@ constexpr int kExactQueryCells = 2 * 8 * (128 + 1);
 template <int RankK, bool Skinny>
 __device__ __forceinline__ void hc_prepare_queries(const float* query, float* prepared, const float* vk,
                                       const float* mu, int heads, int scb_head,
-                                      int rk, int n_rot, int codec, float* exact_query, float scale, int j) {
-    const int d = threadIdx.x, hpb = heads / 2;
+                                      int rk, int n_rot, int codec, float* exact_query, float scale, int j,
+                                      int kv_heads = 2) {
+    const int d = threadIdx.x, hpb = heads / kv_heads;
     if constexpr (Skinny) {
         if (d < 64) {
             const int h = d / 32 * hpb + j;
@@ -2225,9 +2226,10 @@ __device__ __forceinline__ void hc_prepare_queries(const float* query, float* pr
 template <int RankK, bool Skinny = false>
 __global__ void hachi_prepare_queries(const float* query, float* prepared, const float* vk,
                                       const float* mu, int heads, int scb_head,
-                                      int rk, int n_rot, int codec, float* exact_query, float scale) {
+                                      int rk, int n_rot, int codec, float* exact_query, float scale,
+                                      int kv_heads = 2) {
     hc_prepare_queries<RankK, Skinny>(query, prepared, vk, mu, heads, scb_head, rk, n_rot,
-                                     codec, exact_query, scale, blockIdx.x);
+                                     codec, exact_query, scale, blockIdx.x, kv_heads);
 }
 
 // Separate exact and SCB numerators: the latter is rank-sized until the final
@@ -2276,9 +2278,9 @@ __device__ void hc_load_factors(const int8_t* codes, const uint16_t* scales,
 // [token][GQA head][split], then prepared queries.
 // Records are assigned by the launch shape, not the mutable graph frontier.
 template <int MaxTokens, bool Factor>
-__global__ __launch_bounds__(256, 2) void hachi_decode_group_kernel(
+__device__ __forceinline__ void hachi_decode_group_body(
     const float* query, const float* prepared, float* partials, DecodeSources live, DecodeSources exact,
-    DecodeSources eb, int heads, int tokens, int64_t pos, const long long* at,
+    DecodeSources eb, int heads, int kv_heads, int tokens, int64_t pos, const long long* at,
     int offset, int whole_rows, int room, float scale, int codec, int sink, int mid_len, const int* seal_cutoff,
     int scb_head, int eb_head, int eb_kept, const int32_t* eb_rows,
     const int8_t* ak, const uint16_t* ks, const uint8_t* rope, const uint16_t* rs,
@@ -2288,7 +2290,7 @@ __global__ __launch_bounds__(256, 2) void hachi_decode_group_kernel(
     constexpr int key_stride = kHeadDim + 1, value_stride = kHeadDim + 1;
     const int rk = rank_k, rv = rank_v, n_rot = rope_dims;
     constexpr int max_q = MaxTokens * kGqaHeads;
-    const int hpb = heads / 2;
+    const int hpb = heads / kv_heads;
     const int kh = Factor ? scb_head : int(blockIdx.x);
     const int d = threadIdx.x;
     const int split = blockIdx.y;
@@ -2508,17 +2510,17 @@ __global__ __launch_bounds__(256, 2) void hachi_decode_group_kernel(
         scan(middle, sink, {}, 0, false, 0);
     } else {
         const bool packed = exact.k && exact.v;
-        scan(min(sink, max_vis), 0, packed ? exact : live, 0, false, 2);
+        scan(min(sink, max_vis), 0, packed ? exact : live, 0, false, kv_heads);
         if (middle > 0) {
             if (kh == eb_head && eb_kept > 0)
                 scan(hc_eb_visible(eb_rows, eb_kept, max_vis), 0, eb, 0, true, 1);
             else if (kh != scb_head)
-                scan(middle, sink, live, sink, false, 2);
+                scan(middle, sink, live, sink, false, kv_heads);
         }
         const int seal_end = *seal_cutoff;
         scan(max(0, min(seal_end, max_vis) - mid_end), mid_end, packed ? exact : live,
-             packed ? sink : mid_end, false, 2);
-        scan(max(0, max_vis - seal_end), seal_end, live, seal_end, false, 2);
+             packed ? sink : mid_end, false, kv_heads);
+        scan(max(0, max_vis - seal_end), seal_end, live, seal_end, false, kv_heads);
     }
     #pragma unroll
     for (int q = 0; q < queries_per_lane; ++q) {
@@ -3127,6 +3129,44 @@ __device__ __forceinline__ void hachi_decode_skinny_factor(
     if (!lane) { rec[kFastVRank] = peak; rec[kFastVRank + 1] = mass; }
 }
 
+template <int MaxTokens, bool Factor>
+__global__ __launch_bounds__(256, 2) void hachi_decode_group_kernel(
+    const float* query, const float* prepared, float* partials, DecodeSources live, DecodeSources exact,
+    DecodeSources eb, int heads, int kv_heads, int tokens, int64_t pos, const long long* at,
+    int offset, int whole_rows, int room, float scale, int codec, int sink, int mid_len, const int* seal_cutoff,
+    int scb_head, int eb_head, int eb_kept, const int32_t* eb_rows,
+    const int8_t* ak, const uint16_t* ks, const uint8_t* rope, const uint16_t* rs,
+    const int8_t* av, const uint16_t* vs, int rank_k, int rank_v, int rope_dims,
+    int exact_splits, int compact_splits) {
+    hachi_decode_group_body<MaxTokens, Factor>(
+        query, prepared, partials, live, exact, eb, heads, kv_heads, tokens, pos, at,
+        offset, whole_rows, room, scale, codec, sink, mid_len, seal_cutoff,
+        scb_head, eb_head, eb_kept, eb_rows, ak, ks, rope, rs, av, vs,
+        rank_k, rank_v, rope_dims, exact_splits, compact_splits);
+}
+
+// Factor=true (<8, true>) fits in 128 VGPR with zero spill (139V -> 128V, priv=0) on gfx1030.
+// Keep Factor=false untouched to avoid spills (<2/4/8, false> would spill 16/144/496 B).
+template <int MaxTokens>
+__global__ __launch_bounds__(256, 2)
+#if defined(__HIP_PLATFORM_AMD__)
+__attribute__((amdgpu_waves_per_eu(4)))
+#endif
+void hachi_decode_group_factor_kernel(
+    const float* query, const float* prepared, float* partials, DecodeSources live, DecodeSources exact,
+    DecodeSources eb, int heads, int kv_heads, int tokens, int64_t pos, const long long* at,
+    int offset, int whole_rows, int room, float scale, int codec, int sink, int mid_len, const int* seal_cutoff,
+    int scb_head, int eb_head, int eb_kept, const int32_t* eb_rows,
+    const int8_t* ak, const uint16_t* ks, const uint8_t* rope, const uint16_t* rs,
+    const int8_t* av, const uint16_t* vs, int rank_k, int rank_v, int rope_dims,
+    int exact_splits, int compact_splits) {
+    hachi_decode_group_body<MaxTokens, true>(
+        query, prepared, partials, live, exact, eb, heads, kv_heads, tokens, pos, at,
+        offset, whole_rows, room, scale, codec, sink, mid_len, seal_cutoff,
+        scb_head, eb_head, eb_kept, eb_rows, ak, ks, rope, rs, av, vs,
+        rank_k, rank_v, rope_dims, exact_splits, compact_splits);
+}
+
 // At long contexts, each factor CTA sweeps several panels. One full wave
 // per head keeps each query operand uniform and scores one row per lane.
 template <int RankK>
@@ -3521,10 +3561,11 @@ template <bool Skinny>
 __device__ __forceinline__ void hc_decode_group_merge(const float* exact, const float* scb,
                                          float* output, const float* vv, const float* mu_v,
                                          int rank, int scb_head, int exact_splits, int compact_splits,
-                                         int factor_splits, int token, int tokens, int heads) {
+                                         int factor_splits, int token, int tokens, int heads,
+                                         int kv_heads = 2) {
     const int head = blockIdx.x;
     const int rv = Skinny ? kFastVRank : rank;
-    const int d = threadIdx.x, hpb = heads / 2, qr = token * heads + head;
+    const int d = threadIdx.x, hpb = heads / kv_heads, qr = token * heads + head;
     const bool factor = scb_head == head / hpb;
     const int fq = token * hpb + head % hpb;
     const int es = factor ? compact_splits : exact_splits;
@@ -3631,9 +3672,9 @@ template <bool Skinny>
 __global__ void hachi_decode_group_merge(const float* exact, const float* scb,
                                          float* output, const float* vv, const float* mu_v,
                                          int rank, int scb_head, int exact_splits, int compact_splits,
-                                         int factor_splits) {
+                                         int factor_splits, int kv_heads = 2) {
     hc_decode_group_merge<Skinny>(exact, scb, output, vv, mu_v, rank, scb_head, exact_splits,
-                                 compact_splits, factor_splits, blockIdx.y, gridDim.y, gridDim.x);
+                                 compact_splits, factor_splits, blockIdx.y, gridDim.y, gridDim.x, kv_heads);
 }
 
 std::shared_ptr<DecodeWorkspace> acquire_decode_workspace(hipStream_t stream) {
@@ -3665,9 +3706,13 @@ std::shared_ptr<DecodeWorkspace> acquire_decode_workspace(hipStream_t stream) {
     // Keep the slot occupied through hipFree, even if a concurrent seal sees
     // the weak pointer expire. A leased pointer never moves across reseals.
     auto ws = std::shared_ptr<DecodeWorkspace>(new DecodeWorkspace{stream},
-        [owner = pool, free_slot](DecodeWorkspace* ptr) {
+        [owner = pool, free_slot, device](DecodeWorkspace* ptr) {
             if (!ptr->data) { delete ptr; return; }
+            int prev_dev = -1;
+            if (hipGetDevice(&prev_dev) != hipSuccess) prev_dev = -1;
+            if (prev_dev != device) (void)hipSetDevice(device);
             (void)hipFree(ptr->data);
+            if (prev_dev >= 0 && prev_dev != device) (void)hipSetDevice(prev_dev);
             delete ptr;
             const std::lock_guard guard(owner->mutex);
             *free_slot = {};
@@ -4341,10 +4386,25 @@ __global__ void hachi_copy_seal(SealCopies copies, int* cutoff, int end) {
     if (i < copy.bytes) copy.dst[i] = copy.src[i + (i >= copy.split ? copy.skip : 0)];
 }
 
+static Config normalize_cfg_for_kv_heads(const Config& raw, int kv_heads) {
+    if (kv_heads != 1) return raw;
+    Config out = raw;
+    out.auto_route = false;
+    if (out.scb_head >= 0) {
+        out.scb_head = 0;
+        out.eb_head = -1;
+    } else if (out.eb_head >= 0) {
+        out.eb_head = 0;
+        out.scb_head = -1;
+    }
+    return out;
+}
+
 bool run_seal(SealInput& input, SealWork& work, SealPlan& plan, SealPhase phase,
               uint8_t*& slab, bool batched, int dim, int kv_heads, int64_t seal_end,
-              turbo3::KvCodec codec, const Config& cfg, int heads, float scale,
+              turbo3::KvCodec codec, const Config& raw_cfg, int heads, float scale,
               int64_t max_end) {
+    const Config cfg = normalize_cfg_for_kv_heads(raw_cfg, kv_heads);
     auto& st = *input.state;
     const auto* k_codes = input.k;
     const auto* k_scales = input.ks;
@@ -4360,7 +4420,7 @@ bool run_seal(SealInput& input, SealWork& work, SealPlan& plan, SealPhase phase,
     };
     const int n_rot = rope_params.active() ? rope_params.n_rot : 0;
     const int nope = kHeadDim - n_rot;
-    if (dim != kHeadDim || kv_heads != 2) return decline("unsupported KV geometry");
+    if (dim != kHeadDim || (kv_heads != 1 && kv_heads != 2)) return decline("unsupported KV geometry");
     if (!k_codes || !v_blocks) return decline("missing K or V codes");
     if ((codec == herd::turbo3::KvCodec::kSaw4K4V && (!k_scales || !v_scales)) ||
         (codec == herd::turbo3::KvCodec::kTurbo3V && !k_scales))
@@ -4682,7 +4742,7 @@ bool run_seal(SealInput& input, SealWork& work, SealPlan& plan, SealPhase phase,
     if (want_scb) {
         const float* const d_csk = factor_scale(eff_scb_head);
         const float* const d_csv = d_csk + kHeadDim;
-        if (codec == herd::turbo3::KvCodec::kSaw4K4V && n_rot == 64 && rank_v == 96 &&
+        if (kv_heads == 2 && codec == herd::turbo3::KvCodec::kSaw4K4V && n_rot == 64 && rank_v == 96 &&
             (rank_k == 48 || rank_k == 64 || rank_k == 80)) {
             const auto project = rank_k == 80 ? hachi_project_saw64<80> :
                 rank_k == 64 ? hachi_project_saw64<64> : hachi_project_saw64<48>;
@@ -4869,9 +4929,10 @@ void enqueue_seal_eb(SealWork& work, SealPlan* const* jobs, int count, int first
 }
 
 void seal_group(const SealSlot* slots, size_t count, bool batched, int dim, int kv_heads,
-                turbo3::KvCodec codec, const Config& cfg, void* stream, int heads, float scale,
+                turbo3::KvCodec codec, const Config& raw_cfg, void* stream, int heads, float scale,
                 SealRetire retire, void* context, float* scratch, size_t scratch_floats,
                 SealProjectionStreams* projection) {
+    const Config cfg = normalize_cfg_for_kv_heads(raw_cfg, kv_heads);
     int64_t max_end = 0;
     size_t max_layers = 0;
     for (size_t j = 0; j < count; ++j) if (slots[j].count) {
@@ -5068,7 +5129,7 @@ bool decode_layer_impl(const LayerState& st, const float* query,
     }
     if (!st.sealed) return false;
     if (st.codec != codec) return false;
-    if (dim != kHeadDim || kv_heads != 2 || heads <= 0 || (heads % kv_heads) != 0 || tokens <= 0) {
+    if (dim != kHeadDim || (kv_heads != 1 && kv_heads != 2) || heads <= 0 || (heads % kv_heads) != 0 || tokens <= 0) {
         return false;
     }
     if (!query || !output || !k_codes || !v_blocks) return false;
@@ -5122,6 +5183,7 @@ bool decode_layer_impl(const LayerState& st, const float* query,
             decode_split_count(sealed_rows, 1, 1, capacity);
         int factor_splits = scb_head >= 0 ? exact_splits : 0;
         int compact_splits = exact_splits;
+        const size_t one_head = exact_cells / size_t(kv_heads);
         if (requested_splits == 0 && factor_splits > 1) {
             // A sealed SCB head reads only its exact sink, recent and live
             // tail here. Reserve fewer full-width records for it.
@@ -5130,18 +5192,27 @@ bool decode_layer_impl(const LayerState& st, const float* query,
                 tokens == 1 ? std::clamp(int(sealed_rows / 128), 1, kMaxDecodeSplits) : target;
             const int64_t compact_rows = sealed_rows - st.mid_len;
             compact_splits = std::min(exact_splits, decode_split_count(compact_rows, 1, 1, target));
-            const size_t one_head = exact_cells / 2;
             const size_t remaining = records - one_head * compact_splits;
-            // Keep both scans parallel when they cannot reach the row-based target.
-            const int exact_target = std::min(target, int(remaining / (one_head + factor_cells)));
-            factor_splits = std::min(factor_target, int((remaining - one_head * exact_target) / factor_cells));
-            const int scanned_middle = st.eb_kept > 0 ? st.eb_kept : st.mid_len;
-            const int exact_limit = skinny ? std::clamp((scanned_middle + 63) / 64, 1, kMaxDecodeSplits) :
-                tokens == 1 ? std::clamp(int(sealed_rows / 96), 1, kMaxDecodeSplits) : target;
-            exact_splits = std::min(exact_limit, int((remaining - factor_cells * factor_splits) / one_head));
+            if (kv_heads == 1) {
+                factor_splits = std::min(factor_target, int(remaining / factor_cells));
+                exact_splits = compact_splits;
+            } else {
+                // Keep both scans parallel when they cannot reach the row-based target.
+                const int exact_target = std::min(target, int(remaining / (one_head + factor_cells)));
+                factor_splits = std::min(factor_target, int((remaining - one_head * exact_target) / factor_cells));
+                const int scanned_middle = st.eb_kept > 0 ? st.eb_kept : st.mid_len;
+                const int exact_limit = skinny ? std::clamp((scanned_middle + 63) / 64, 1, kMaxDecodeSplits) :
+                    tokens == 1 ? std::clamp(int(sealed_rows / 96), 1, kMaxDecodeSplits) : target;
+                exact_splits = std::min(exact_limit, int((remaining - factor_cells * factor_splits) / one_head));
+            }
         }
-        const size_t exact_records = exact_cells / 2 * (exact_splits + compact_splits);
-        if (exact_splits > 1 && exact_splits <= kMaxDecodeSplits &&
+        const size_t exact_records = kv_heads == 1
+            ? one_head * size_t(scb_head == 0 ? compact_splits : exact_splits)
+            : one_head * size_t(exact_splits + compact_splits);
+        const bool grouped_splits_ok =
+            (kv_heads == 1 ? std::max(exact_splits, factor_splits) > 1 && exact_splits >= 1 : exact_splits > 1) &&
+            exact_splits <= kMaxDecodeSplits && factor_splits <= kMaxDecodeSplits;
+        if (grouped_splits_ok &&
             exact_records + factor_cells * factor_splits <= records) {
             auto* exact_out = reinterpret_cast<float*>(partials);
             auto* factor_out = exact_out + exact_records;
@@ -5161,7 +5232,7 @@ bool decode_layer_impl(const LayerState& st, const float* query,
                         packed_rank == 48 ? (skinny ? hachi_prepare_queries<48, true> : hachi_prepare_queries<48>) :
                         hachi_prepare_queries<0>;
                     prepare<<<count * hpb, 256, 0, s>>>(q, prepared, st.d_vk, st.d_mu_k,
-                        heads, scb_head, st.scb_rank_k, rope_n, int(codec), exact_query, scale);
+                        heads, scb_head, st.scb_rank_k, rope_n, int(codec), exact_query, scale, kv_heads);
                 }
                 const auto launch_width = [&](auto width) {
                     constexpr int Width = decltype(width)::value;
@@ -5209,15 +5280,29 @@ bool decode_layer_impl(const LayerState& st, const float* query,
                         constexpr bool scb = decltype(factor)::value;
                         const int cells = ((count * hpb + 3) & ~3) * (scb ? score_dim : kHeadDim);
                         const size_t lds = cells <= kSharedQueryCells ? size_t(cells) * sizeof(float) : 0;
-                        hachi_decode_group_kernel<Width, scb>
-                            <<<dim3(scb ? 1 : kv_heads, scb ? factor_splits : std::max(exact_splits, compact_splits)),
-                               256, lds, s>>>(q, prepared, scb ? factor_out : exact_out, live, exact, eb,
-                                heads, count, pos, at, first, whole ? tokens - first : 0, room, scale,
-                                int(codec), st.sink, st.mid_len,
-                                st.d_seal_end, scb_head, st.eb_head, st.eb_kept, st.d_eb_rows,
-                                st.d_ak_q, st.d_ak_scale, st.d_rope_codes, st.d_rope_scales,
-                                st.d_av_q, st.d_av_scale, st.scb_rank_k, st.scb_rank_v, rope_n,
-                                exact_splits, compact_splits);
+                        if constexpr (scb) {
+                            hachi_decode_group_factor_kernel<Width>
+                                <<<dim3(1, factor_splits), 256, lds, s>>>(q, prepared, factor_out, live, exact, eb,
+                                    heads, kv_heads, count, pos, at, first, whole ? tokens - first : 0, room, scale,
+                                    int(codec), st.sink, st.mid_len,
+                                    st.d_seal_end, scb_head, st.eb_head, st.eb_kept, st.d_eb_rows,
+                                    st.d_ak_q, st.d_ak_scale, st.d_rope_codes, st.d_rope_scales,
+                                    st.d_av_q, st.d_av_scale, st.scb_rank_k, st.scb_rank_v, rope_n,
+                                    exact_splits, compact_splits);
+                        } else {
+                            const int exact_grid_y = kv_heads == 1
+                                ? (scb_head == 0 ? compact_splits : exact_splits)
+                                : std::max(exact_splits, compact_splits);
+                            hachi_decode_group_kernel<Width, false>
+                                <<<dim3(kv_heads, exact_grid_y),
+                                   256, lds, s>>>(q, prepared, exact_out, live, exact, eb,
+                                    heads, kv_heads, count, pos, at, first, whole ? tokens - first : 0, room, scale,
+                                    int(codec), st.sink, st.mid_len,
+                                    st.d_seal_end, scb_head, st.eb_head, st.eb_kept, st.d_eb_rows,
+                                    st.d_ak_q, st.d_ak_scale, st.d_rope_codes, st.d_rope_scales,
+                                    st.d_av_q, st.d_av_scale, st.scb_rank_k, st.scb_rank_v, rope_n,
+                                    exact_splits, compact_splits);
+                        }
                     };
                     if (!tiled) launch_group(std::false_type{});
                     if (scb_head >= 0) launch_group(std::true_type{});
@@ -5233,7 +5318,7 @@ bool decode_layer_impl(const LayerState& st, const float* query,
                 const auto merge = skinny && packed_rank ? hachi_decode_group_merge<true> : hachi_decode_group_merge<false>;
                 merge<<<dim3(heads, count), 256, 0, s>>>(
                     exact_out, factor_out, output + size_t(first) * heads * kHeadDim, st.d_vv,
-                    st.d_mu_v, st.scb_rank_v, scb_head, exact_splits, compact_splits, factor_splits);
+                    st.d_mu_v, st.scb_rank_v, scb_head, exact_splits, compact_splits, factor_splits, kv_heads);
             }
             const hipError_t err = hipGetLastError();
             if (err != hipSuccess)
@@ -5456,7 +5541,7 @@ bool unseal_layer(const LayerState& st, void* k_codes_mut, uint16_t* k_scales_mu
                   size_t map_begin, size_t map_end, void* stream,
                   const RoPEParams& rope_params) {
     (void)rope_params;
-    if (!st.sealed || st.codec != codec || dim != kHeadDim || kv_heads != 2) return false;
+    if (!st.sealed || st.codec != codec || dim != kHeadDim || (kv_heads != 1 && kv_heads != 2)) return false;
     if (!k_codes_mut || !v_blocks_mut) return false;
     if (codec == herd::turbo3::KvCodec::kSaw4K4V && (!k_scales_mut || !v_scales_mut)) return false;
     if (codec == herd::turbo3::KvCodec::kTurbo3V && !k_scales_mut) return false;

@@ -15663,7 +15663,8 @@ int32_t musa_sym_pp_draft(Engine* e, int32_t token, int i, float* prob) {
         if (q4_1 && !e1->next_ && e1->draft_ && !e1->block_guess_ &&
             token >= 0 && token < e1->n_vocab_ && i >= 0 && e1->pos_ + i < e1->opt_.max_context &&
             prob && e1->d_picks_ && e1->h_picks_ &&
-            gm::sym_split_lmhead_enabled_by_env() && gm::sym_pp_is_ready() && !gm::sym_ep2_is_ready()) {
+            gm::sym_split_lmhead_enabled_by_env() && gm::sym_pp_is_ready() && !gm::sym_ep2_is_ready() &&
+            !compact_draft_vocab_env_configured()) {
             const auto* out_u4 = gm::imma_lookup_u4_dense(e1->output_.p);
             const int dr = std::max(1, std::min(e1->draft_rows(), e1->n_vocab_));
             const int total_dr_blocks = (dr + 63) / 64;
@@ -21967,7 +21968,8 @@ bool musa_sym_pp_bgen_mtp_tiktok(strata::poly::Engine& e0, void* session,
     int b2_split_b = 0;
 #if defined(__MUSA_BUILD__)
     if (N == 2 && b2_split_draft_env && q4_1 &&
-        gm::sym_split_lmhead_enabled_by_env() && !gm::sym_ep2_is_ready()) {
+        gm::sym_split_lmhead_enabled_by_env() && !gm::sym_ep2_is_ready() &&
+        !compact_draft_vocab_env_configured()) {
         const auto* out_u4 = gm::imma_lookup_u4_dense(e1->output_.p);
         const int total_dr_blocks = (dr + 63) / 64;
         const int split_b = total_dr_blocks / 2;

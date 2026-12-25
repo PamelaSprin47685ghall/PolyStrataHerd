@@ -889,7 +889,8 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
     const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
     const uint16_t* __restrict__ vs, float* __restrict__ rec, int kv_heads,
     int64_t pos, int room, int delta, float scale, int splits, int stride, int kh, int split,
-    float* tail = nullptr, int main_heads = INT_MAX, const int32_t* __restrict__ sel_ids = nullptr) {
+    float* tail = nullptr, int main_heads = INT_MAX, const int32_t* __restrict__ sel_ids = nullptr,
+    int heads_per_kv = 8) {
     constexpr int Tile = 32;
     __shared__ float weights[Tile][9], shrink[8];
     __shared__ float4 prob[Exact ? 1 : Tile][2];
@@ -919,7 +920,12 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
         for (int i = tid; i < 8 * 64; i += 128)
             q[i >> 6][i & 7][(i >> 3) & 7] = reinterpret_cast<const float4*>(query)[kh * 512 + i];
     } else if constexpr (!Packed) for (int h = wave; h < 8; h += 4) {
-        const auto* src = reinterpret_cast<const float4*>(query) + (kh * 8 + h) * 64 + lane * 2;
+        if (h >= heads_per_kv) {
+            if (!lane) q_step[h] = 0.f;
+            q[h][lane & 3][lane >> 2] = uint4{};
+            continue;
+        }
+        const auto* src = reinterpret_cast<const float4*>(query) + (kh * heads_per_kv + h) * 64 + lane * 2;
         const float4 q0 = src[0], q1 = src[1];
         float amax = fmaxf(fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w))),
                            fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w))));
@@ -1111,21 +1117,25 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
         __syncthreads();
     }
     const auto record = [&](int h) {
-        const int head = kh * 8 + h;
+        const int head = kh * heads_per_kv + h;
         return (head < main_heads ? rec + size_t(head) * stride :
                 tail + size_t(head - main_heads) * stride) + split * kRecord;
     };
     if (lane == 0) {
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            float* hdr = record(wave * 2 + j);
-            hdr[0] = top[j];
-            hdr[1] = sum[j];
+            const int h = wave * 2 + j;
+            if (h < heads_per_kv) {
+                float* hdr = record(h);
+                hdr[0] = top[j];
+                hdr[1] = sum[j];
+            }
         }
     }
 #pragma unroll
     for (int h = 0; h < 8; ++h)
-        reinterpret_cast<float2*>(record(h) + 2)[tid] = make_float2(acc[h][0], acc[h][1]);
+        if (h < heads_per_kv)
+            reinterpret_cast<float2*>(record(h) + 2)[tid] = make_float2(acc[h][0], acc[h][1]);
 }
 
 // Former captured `q4_scaled` lambdas (ov_saw_regq_scan / ov_saw_regq_hottail_scan)
@@ -4672,7 +4682,7 @@ __global__ void __launch_bounds__(128, 8) ov_saw_selected(
         query + size_t(token) * heads * 256, kc, ks, vc, vs,
         rec + size_t(row) * heads * stride, kv_heads,
         0, visible, visible, scale, splits, stride, blockIdx.x, blockIdx.y,
-        nullptr, INT_MAX, tok_ids);
+        nullptr, INT_MAX, tok_ids, heads / kv_heads);
 #endif
 }
 
@@ -6292,7 +6302,11 @@ void attend_selected_turbo3(const float* query, const int8_t* k_codes, const uin
         capacity <= 0 || tokens <= 0 || score_floats < size_t(heads) * kRecord)
         throw std::invalid_argument("TurboQuant selected attention: invalid shape or insufficient scratch");
     const auto st = reinterpret_cast<hipStream_t>(stream);
+#if defined(__MUSA_BUILD__)
     if (codec == KvCodec::kSaw4K4V && v_scales && heads == kv_heads * 8) {
+#else
+    if (codec == KvCodec::kSaw4K4V && v_scales && heads % kv_heads == 0 && heads / kv_heads <= 8) {
+#endif
         static const bool sel_bucket_on = []() noexcept -> bool {
             const char* v = std::getenv("HERD_MUSA_QSA_SELECTED_BUCKET");
             if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;

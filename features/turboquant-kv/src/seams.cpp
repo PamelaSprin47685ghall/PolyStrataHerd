@@ -34,6 +34,7 @@
 #include <bfla_prefill.hpp>
 #include "hachi_gpu.hpp"
 #include "vmm_kv_plane.hpp"
+#include "b1_vmm_lease.hpp"
 #if defined(__HIP_PLATFORM_AMD__)
 namespace herd::yarn {
 // YaRN and TurboQuant remain independently selectable.
@@ -385,6 +386,9 @@ void vmm_map_turbo(Engine* e, Engine::Mapped& map, size_t bytes, size_t piece, c
 }
 
 void cover_turbo(Engine* e, int64_t end) {
+    herd::turbo_kv::b1_vmm::reclaim_on_cover(e, [](Engine* cur) {
+        herd::turbo_kv::qwen4_hip::on_vmm_swap(cur);
+    });
     // Native load() maps every reserved KV byte if it fits after expert fill.
     // On the sparse path that estimate includes only scales: codes are not
     // in Engine::kv_, and grow and reclaim independently. Mapping scales for
@@ -872,6 +876,18 @@ void qwen35_dtor_turbo(Qwen35* e) {
 using Reset = void (*)(Engine*);
 Reset original_reset = nullptr;
 void reset_turbo(Engine* base) {
+    thread_local int reset_depth = 0;
+    const bool is_top = (reset_depth == 0);
+    if (is_top) {
+        herd::turbo_kv::b1_vmm::release_on_reset(base, [](Engine* cur) {
+            herd::turbo_kv::qwen4_hip::on_vmm_swap(cur);
+        });
+    }
+    struct ResetDepthGuard {
+        int& depth;
+        ~ResetDepthGuard() { --depth; }
+    } depth_guard{reset_depth};
+    ++reset_depth;
     auto* e = dynamic_cast<Qwen35*>(base);
     if (e && e->opt_.batch != 0 && is_saw4() && hachi_cfg().enabled) {
         if (auto* set = hachi_find(e); set && std::any_of(set->layers.begin(), set->layers.end(),
@@ -882,7 +898,12 @@ void reset_turbo(Engine* base) {
     }
     original_reset(base);
     if (!e) {
-        herd::turbo_kv::qwen4_hip::on_reset(base);
+        if (is_top) {
+            for (Engine* cur = base; cur != nullptr; cur = cur->next_.get()) {
+                herd::turbo_kv::b1_vmm::DeviceGuard dev(cur->device_);
+                herd::turbo_kv::qwen4_hip::on_reset(cur);
+            }
+        }
         return;
     }
     if (auto* vset = vmm_find(e, e->bound())) vset->parked.clear();
@@ -903,12 +924,35 @@ void reset_turbo(Engine* base) {
 // mirrors mapped chunks from `from` to `to` without ever touching punched holes.
 void* original_copy_seq = nullptr;
 void copy_seq_turbo(Engine* base, int from, int to) {
+    thread_local int copy_seq_depth = 0;
+    const bool is_top = (copy_seq_depth == 0);
+    if (is_top && base && from != to && from >= 0 && to >= 0 &&
+        from < base->sequences() && to < base->sequences()) {
+        const bool moved = herd::turbo_kv::b1_vmm::try_copy_seq_move(
+            base, from, to,
+            [](Engine*, int, int64_t) {},
+            [&](Engine* cur) {
+                herd::turbo_kv::qwen4_hip::on_vmm_swap(cur);
+                herd::turbo_kv::qwen4_hip::on_copy_seq(cur, from, to);
+            });
+        if (moved) return;
+    }
+    struct CopySeqDepthGuard {
+        int& depth;
+        ~CopySeqDepthGuard() { --depth; }
+    } depth_guard{copy_seq_depth};
+    ++copy_seq_depth;
     const auto copy = reinterpret_cast<void (*)(Engine*, int, int)>(original_copy_seq);
     auto* e = dynamic_cast<Qwen35*>(base);
     if (!e || from == to || from < 0 || to < 0 || from >= base->sequences() || to >= base->sequences()) {
         copy(base, from, to);
-        if (from != to && from >= 0 && to >= 0 && from < base->sequences() && to < base->sequences())
-            herd::turbo_kv::qwen4_hip::on_copy_seq(base, from, to);
+        if (is_top && base && from != to && from >= 0 && to >= 0 &&
+            from < base->sequences() && to < base->sequences()) {
+            for (Engine* cur = base; cur != nullptr; cur = cur->next_.get()) {
+                herd::turbo_kv::b1_vmm::DeviceGuard dev(cur->device_);
+                herd::turbo_kv::qwen4_hip::on_copy_seq(cur, from, to);
+            }
+        }
         return;
     }
     const bool batched = e->opt_.batch != 0 && is_saw4() && hachi_cfg().enabled;
@@ -1466,6 +1510,7 @@ void attn_rows(Qwen35* e, Block& b, int il, int n) {
                 row.k_codes = static_cast<const int8_t*>(keys4.blocks[i]);
                 row.k_scales = nullptr;
                 row.k_turbo4 = true;
+                row.codec = herd::turbo3::KvCodec::kTurbo4K3V;
             } else if (is_saw4()) {
                 row.k_codes = static_cast<const int8_t*>(skc.codes[i]);
                 row.k_scales = skc.scales[i];
@@ -1910,7 +1955,9 @@ void prepare_hachi_step(Engine& base, const int* slots, int count, uint32_t offe
 using BatchStep = void (*)(Engine*, const int*, const int32_t*, int, const int32_t*);
 BatchStep original_batch_step = nullptr;
 void batch_step_turbo(Engine* e, const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
-    herd::hachi::prepare_batch_step(*e, seqs, n, guesses);
+    herd::turbo_kv::b1_vmm::validate_batch_step(e, seqs, n);
+    if (is_saw4() && hachi_cfg().enabled)
+        herd::hachi::prepare_batch_step(*e, seqs, n, guesses);
     original_batch_step(e, seqs, tokens, n, guesses);
 }
 
@@ -2348,8 +2395,10 @@ int register_seams() {
                             herd::raw(&trim_kv_turbo), reinterpret_cast<void**>(&original_trim_kv), nullptr);
         ++count;
     }
-    // Both optional features track sequence reset, copy, and engine teardown.
-    if (bfla_cfg().enabled || hachi_cfg().enabled) {
+    // Sequence lifecycle hooks (copy_seq, reset, cover, batch_step) are always
+    // installed when compressed KV is active so --batch 1 single-owner VMM slab
+    // leasing works even when BFLA/Hachi are disabled.
+    {
         void* target = herd::resolve("_ZN6strata4poly6Engine8copy_seqEii");
         if (!target) {
             std::fprintf(stderr, "turboquant-kv: required symbol copy_seq not found (strata-poly required)\n");
@@ -2366,8 +2415,6 @@ int register_seams() {
         (void)herd::add_for("turboquant-kv", "turboquant-kv.reset", reset,
                             herd::raw(&reset_turbo), reinterpret_cast<void**>(&original_reset), nullptr);
         ++count;
-    }
-    if (hachi_cfg().enabled) {
         void* cover = herd::resolve("_ZN6strata4poly6Engine5coverEl");
         if (!cover) {
             std::fprintf(stderr, "turboquant-kv: required symbol Engine::cover not found\n");
@@ -2376,6 +2423,16 @@ int register_seams() {
         (void)herd::add_for("turboquant-kv", "turboquant-kv.cover", cover,
                             herd::raw(&cover_turbo), reinterpret_cast<void**>(&original_cover), nullptr);
         ++count;
+        void* step = herd::resolve("_ZN6strata4poly6Engine4stepEPKiS3_iS3_");
+        if (!step) {
+            std::fprintf(stderr, "turboquant-kv: required four-argument Engine::step not found\n");
+            std::abort();
+        }
+        (void)herd::add_for("turboquant-kv", "turboquant-kv.batch_step", step,
+                            herd::raw(&batch_step_turbo), reinterpret_cast<void**>(&original_batch_step), nullptr);
+        ++count;
+    }
+    if (hachi_cfg().enabled) {
         void* settle = herd::resolve("_ZN6strata4poly6Engine10vmm_settleEv");
         if (!settle) {
             std::fprintf(stderr, "turboquant-kv: required symbol Engine::vmm_settle not found\n");
@@ -2392,16 +2449,6 @@ int register_seams() {
         (void)herd::add_for("turboquant-kv", "turboquant-kv.vmm_map", map,
                             herd::raw(&vmm_map_turbo), reinterpret_cast<void**>(&original_vmm_map), nullptr);
         ++count;
-        if (is_saw4()) {
-            void* step = herd::resolve("_ZN6strata4poly6Engine4stepEPKiS3_iS3_");
-            if (!step) {
-                std::fprintf(stderr, "turboquant-kv: required four-argument Engine::step not found\n");
-                std::abort();
-            }
-            (void)herd::add_for("turboquant-kv", "turboquant-kv.batch_step", step,
-                                herd::raw(&batch_step_turbo), reinterpret_cast<void**>(&original_batch_step), nullptr);
-            ++count;
-        }
         void* head_key = herd::resolve("_ZNK6strata4poly6Qwen358head_keyEii");
         if (!head_key) {
             std::fprintf(stderr, "turboquant-kv: required symbol Qwen35::head_key not found\n");
@@ -2438,6 +2485,8 @@ void preflight() {
     (void)bfla_cfg();
     // HERD_HACHI and its option variables likewise abort before any seam installs.
     (void)hachi_cfg();
+    // HERD_B1_VMM_MOVE / HERD_ROCM_B1_VMM_MOVE abort on invalid values before seams install.
+    (void)herd::turbo_kv::b1_vmm::enabled_by_env();
     // HERD_ROCM_QSA_FP16_KV likewise aborts on an invalid value or incompatible mode
     // before any seam installs.
     const bool fp16_kv = rocm_qsa_fp16_kv();

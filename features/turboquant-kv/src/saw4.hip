@@ -2472,6 +2472,495 @@ q4_qsa_topk_musa_kernel(const float* __restrict__ score, int score_stride,
     if (tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
 }
 
+
+// >4K QSA prefill tiled scorer (BM_q=16, BN=64, BK=4): 256 threads (16x16),
+// sQ[64][4] + sK[64][4] = 2,048 B static SMEM (<= 2,500 B), 16 scalar FP32 accumulators/thread,
+// 0 B LMEM, 0 shfl, 0 ballot, 0 atomic.
+__global__ void __launch_bounds__(256, 4)
+q4_qsa_prefill_tiled_score_musa_kernel(const float* __restrict__ idx_q,
+                                       const float* __restrict__ idx_pool,
+                                       float* __restrict__ score, int score_stride,
+                                       int max_blocks, int idx_block, long long pos,
+                                       int rows) {
+    alignas(16) __shared__ float sQ[64][4]; // 1,024 B
+    alignas(16) __shared__ float sK[64][4]; // 1,024 B (total 2,048 B <= 2,500 B)
+    const int tid = int(threadIdx.x);
+    const int ty = tid >> 4;   // 0..15 query within tile
+    const int tx = tid & 15;   // 0..15 block-stripe within tile
+    const int q_base = int(blockIdx.y) * 16;
+    const int b_base = int(blockIdx.x) * 64;
+    const int last_t = (q_base + 15 < rows) ? (q_base + 15) : (rows - 1);
+    const long long nv_max = (last_t >= q_base) ? ((pos + last_t + 1) / idx_block) : 0;
+
+    const int t = q_base + ty;
+    const int b0 = b_base + tx;
+    const int b1 = b0 + 16;
+    const int b2 = b0 + 32;
+    const int b3 = b0 + 48;
+
+    // CTA-uniform zero-barrier early exit when all 64 blocks are >= nv_max.
+    if (b_base >= nv_max) {
+        if (t < rows) {
+            float* sc_row = score + size_t(t) * size_t(score_stride);
+            if (b0 < max_blocks) sc_row[b0] = -INFINITY;
+            if (b1 < max_blocks) sc_row[b1] = -INFINITY;
+            if (b2 < max_blocks) sc_row[b2] = -INFINITY;
+            if (b3 < max_blocks) sc_row[b3] = -INFINITY;
+        }
+        return;
+    }
+
+    float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
+    float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
+    float a20 = 0.0f, a21 = 0.0f, a22 = 0.0f, a23 = 0.0f;
+    float a30 = 0.0f, a31 = 0.0f, a32 = 0.0f, a33 = 0.0f;
+
+    const int load_r = tid >> 2;  // 0..63
+    const int load_k = tid & 3;   // 0..3
+    const int q_t = q_base + (load_r >> 2);
+    const int q_h = load_r & 3;
+    const bool q_in = (q_t < rows);
+    const int k_b = b_base + load_r;
+    const bool k_in = (k_b < max_blocks && k_b < nv_max);
+    const float* q_ptr = q_in ? (idx_q + (size_t(q_t) * 4u + size_t(q_h)) * 128u) : nullptr;
+    const float* k_ptr = k_in ? (idx_pool + size_t(k_b) * 128u) : nullptr;
+    const int q_row_base = ty * 4;
+
+#pragma unroll 1
+    for (int k0 = 0; k0 < 128; k0 += 4) {
+        sQ[load_r][load_k] = q_in ? q_ptr[k0 + load_k] : 0.0f;
+        sK[load_r][load_k] = k_in ? k_ptr[k0 + load_k] : 0.0f;
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const float q0 = sQ[q_row_base + 0][kk];
+            const float q1 = sQ[q_row_base + 1][kk];
+            const float q2 = sQ[q_row_base + 2][kk];
+            const float q3 = sQ[q_row_base + 3][kk];
+            const float k0v = sK[tx +  0][kk];
+            const float k1v = sK[tx + 16][kk];
+            const float k2v = sK[tx + 32][kk];
+            const float k3v = sK[tx + 48][kk];
+            a00 = fmaf(q0, k0v, a00);
+            a01 = fmaf(q0, k1v, a01);
+            a02 = fmaf(q0, k2v, a02);
+            a03 = fmaf(q0, k3v, a03);
+            a10 = fmaf(q1, k0v, a10);
+            a11 = fmaf(q1, k1v, a11);
+            a12 = fmaf(q1, k2v, a12);
+            a13 = fmaf(q1, k3v, a13);
+            a20 = fmaf(q2, k0v, a20);
+            a21 = fmaf(q2, k1v, a21);
+            a22 = fmaf(q2, k2v, a22);
+            a23 = fmaf(q2, k3v, a23);
+            a30 = fmaf(q3, k0v, a30);
+            a31 = fmaf(q3, k1v, a31);
+            a32 = fmaf(q3, k2v, a32);
+            a33 = fmaf(q3, k3v, a33);
+        }
+        if (k0 + 4 < 128) __syncthreads();
+    }
+
+    if (t < rows) {
+        const long long nv = (pos + t + 1) / idx_block;
+        constexpr float inv_sqrt_d = 0.08838834764831845f; // bit-exact 1.0f / sqrtf(128.0f)
+        float* sc_row = score + size_t(t) * size_t(score_stride);
+        if (b0 < max_blocks) {
+            const float s0 = (a00 > 0.0f ? a00 : 0.0f);
+            const float s1 = (a10 > 0.0f ? a10 : 0.0f);
+            const float s2 = (a20 > 0.0f ? a20 : 0.0f);
+            const float s3 = (a30 > 0.0f ? a30 : 0.0f);
+            sc_row[b0] = (b0 < nv) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+        if (b1 < max_blocks) {
+            const float s0 = (a01 > 0.0f ? a01 : 0.0f);
+            const float s1 = (a11 > 0.0f ? a11 : 0.0f);
+            const float s2 = (a21 > 0.0f ? a21 : 0.0f);
+            const float s3 = (a31 > 0.0f ? a31 : 0.0f);
+            sc_row[b1] = (b1 < nv) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+        if (b2 < max_blocks) {
+            const float s0 = (a02 > 0.0f ? a02 : 0.0f);
+            const float s1 = (a12 > 0.0f ? a12 : 0.0f);
+            const float s2 = (a22 > 0.0f ? a22 : 0.0f);
+            const float s3 = (a32 > 0.0f ? a32 : 0.0f);
+            sc_row[b2] = (b2 < nv) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+        if (b3 < max_blocks) {
+            const float s0 = (a03 > 0.0f ? a03 : 0.0f);
+            const float s1 = (a13 > 0.0f ? a13 : 0.0f);
+            const float s2 = (a23 > 0.0f ? a23 : 0.0f);
+            const float s3 = (a33 > 0.0f ? a33 : 0.0f);
+            sc_row[b3] = (b3 < nv) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+    }
+}
+
+// >4K QSA wide coalesced radix top-k: 256 threads/CTA, 1 CTA/query row qi.
+// 0 shfl, 0 ballot, 0 atomic, 0 B LMEM, static SMEM = 2,304 B (<= 2,500 B).
+// Exact 0-ULP match to upstream qwen4.cu:600-710 (ascending order, tie-break, NaN, -0.0, tail).
+__global__ void __launch_bounds__(256, 4)
+q4_qsa_topk_wide_musa_kernel(const float* __restrict__ score, int score_stride,
+                             int32_t* __restrict__ sel_ids, int sel_cap, int32_t* __restrict__ sel_count,
+                             int top_blocks, int idx_block, long long pos,
+                             const long long* __restrict__ at) {
+    alignas(16) __shared__ uint32_t s_lo[256];  // 1,024 B
+    alignas(16) __shared__ uint32_t s_hi[256];  // 1,024 B
+    alignas(16) __shared__ uint32_t s_ctrl[64]; //   256 B (total = 2,304 B <= 2,500 B)
+
+    const int qi = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const long long p = (at ? at[0] : pos) + qi;
+    const int n_kv = int(p + 1);
+    const int nv = n_kv / idx_block;
+    const int n_tail = n_kv - nv * idx_block;
+    int32_t* out = sel_ids + size_t(qi) * size_t(sel_cap);
+
+    if (top_blocks <= 0) {
+        const int emit_tail = (n_tail < sel_cap) ? n_tail : sel_cap;
+        for (int idx = tid; idx < emit_tail; idx += 256) {
+            out[idx] = nv * idx_block + idx;
+        }
+        if (tid == 0) sel_count[qi] = emit_tail;
+        return;
+    }
+    if (nv <= top_blocks) {
+        const int emit_kv = (n_kv < sel_cap) ? n_kv : sel_cap;
+        if (tid == 0) sel_count[qi] = emit_kv;
+        for (int j = tid; j < emit_kv; j += 256) out[j] = j;
+        return;
+    }
+
+    const float* sc = score + size_t(qi) * size_t(score_stride);
+
+    // Unpack and reduce 2 packed 16-bit counter pairs (4 bins) across all 256 threads into s_ctrl[out_base..+3].
+    auto reduce4_packed = [&](uint32_t pa, uint32_t pb, int out_base) {
+        s_lo[tid] = pa;
+        s_hi[tid] = pb;
+        __syncthreads();
+        if (tid < 32) {
+            const int w = tid >> 2;
+            const int c = tid & 3;
+            const uint32_t* src = (c < 2) ? (s_lo + (w << 5)) : (s_hi + (w << 5));
+            uint32_t sum = 0u;
+            if ((c & 1) == 0) {
+#pragma unroll
+                for (int u = 0; u < 32; ++u) sum += (src[u] & 0xFFFFu);
+            } else {
+#pragma unroll
+                for (int u = 0; u < 32; ++u) sum += (src[u] >> 16);
+            }
+            s_ctrl[32 + tid] = sum;
+        }
+        __syncthreads();
+        if (tid < 4) {
+            uint32_t tot = 0u;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_ctrl[32 + (w << 2) + tid];
+            s_ctrl[out_base + tid] = tot;
+        }
+        __syncthreads();
+    };
+
+    // Pass 0: coalesced striped scan tracking 4-bit top bins h0..h7, speculative 9-bit exponent
+    // window [0x178..0x187] (e0..e7), and hi_cnt (key >= 0xC4000000u).
+    uint32_t h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u, h4 = 0u, h5 = 0u, h6 = 0u, h7 = 0u;
+    uint32_t e0 = 0u, e1 = 0u, e2 = 0u, e3 = 0u, e4 = 0u, e5 = 0u, e6 = 0u, e7 = 0u;
+    uint32_t hi_cnt = 0u;
+#pragma unroll 1
+    for (int b = tid; b < nv; b += 256) {
+        const uint32_t k = q4_qsa_order_key_musa(sc[b]);
+        const uint32_t hb = (k >> 28) & 15u;
+        const uint32_t h_inc = (hb & 1u) ? 0x00010000u : 0x00000001u;
+        const uint32_t hp = hb >> 1;
+        h0 += (hp == 0u) ? h_inc : 0u;
+        h1 += (hp == 1u) ? h_inc : 0u;
+        h2 += (hp == 2u) ? h_inc : 0u;
+        h3 += (hp == 3u) ? h_inc : 0u;
+        h4 += (hp == 4u) ? h_inc : 0u;
+        h5 += (hp == 5u) ? h_inc : 0u;
+        h6 += (hp == 6u) ? h_inc : 0u;
+        h7 += (hp == 7u) ? h_inc : 0u;
+
+        if (k >= 0xC4000000u) {
+            ++hi_cnt;
+        } else if (k >= 0xBC000000u) {
+            const uint32_t eb = (k >> 23) - 0x178u;
+            const uint32_t e_inc = (eb & 1u) ? 0x00010000u : 0x00000001u;
+            const uint32_t ep = eb >> 1;
+            e0 += (ep == 0u) ? e_inc : 0u;
+            e1 += (ep == 1u) ? e_inc : 0u;
+            e2 += (ep == 2u) ? e_inc : 0u;
+            e3 += (ep == 3u) ? e_inc : 0u;
+            e4 += (ep == 4u) ? e_inc : 0u;
+            e5 += (ep == 5u) ? e_inc : 0u;
+            e6 += (ep == 6u) ? e_inc : 0u;
+            e7 += (ep == 7u) ? e_inc : 0u;
+        }
+    }
+
+    reduce4_packed(h0, h1,  0);
+    reduce4_packed(h2, h3,  4);
+    reduce4_packed(h4, h5,  8);
+    reduce4_packed(h6, h7, 12);
+    reduce4_packed(e0, e1, 16);
+    reduce4_packed(e2, e3, 20);
+    reduce4_packed(e4, e5, 24);
+    reduce4_packed(e6, e7, 28);
+
+    // Reduce hi_cnt across all 256 threads via 8 warps.
+    s_lo[tid] = hi_cnt;
+    __syncthreads();
+    if (tid < 8) {
+        const uint32_t* src = s_lo + (tid << 5);
+        uint32_t sum = 0u;
+#pragma unroll
+        for (int u = 0; u < 32; ++u) sum += src[u];
+        s_ctrl[32 + tid] = sum;
+    }
+    __syncthreads();
+
+    int shift = 32;
+    uint32_t prefix = 0u;
+    int above = 0;
+    bool exact_ge_mode = false;
+
+    if (tid == 0) {
+        int hi_tot = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) hi_tot += int(s_ctrl[32 + w]);
+        int sum_e = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) sum_e += int(s_ctrl[16 + i]);
+
+        if (hi_tot < top_blocks && hi_tot + sum_e >= top_blocks) {
+            int cum = hi_tot;
+            int d = 15;
+            for (; d > 0; --d) {
+                if (cum + int(s_ctrl[16 + d]) >= top_blocks) break;
+                cum += int(s_ctrl[16 + d]);
+            }
+            const uint32_t next_prefix = (0x178u + uint32_t(d)) << 23;
+            if (cum + int(s_ctrl[16 + d]) == top_blocks) {
+                s_ctrl[48] = 1u;
+                s_ctrl[49] = uint32_t(top_blocks);
+                s_ctrl[50] = next_prefix;
+                s_ctrl[51] = 0u;
+            } else {
+                s_ctrl[48] = 0u;
+                s_ctrl[49] = uint32_t(cum);
+                s_ctrl[50] = next_prefix;
+                s_ctrl[51] = 23u;
+            }
+        } else {
+            int cum = 0;
+            int d = 15;
+            for (; d > 0; --d) {
+                if (cum + int(s_ctrl[d]) >= top_blocks) break;
+                cum += int(s_ctrl[d]);
+            }
+            const uint32_t next_prefix = uint32_t(d) << 28;
+            if (cum + int(s_ctrl[d]) == top_blocks) {
+                s_ctrl[48] = 1u;
+                s_ctrl[49] = uint32_t(top_blocks);
+                s_ctrl[50] = next_prefix;
+                s_ctrl[51] = 0u;
+            } else {
+                shift -= 4;
+                s_ctrl[48] = 0u;
+                s_ctrl[49] = uint32_t(cum);
+                s_ctrl[50] = next_prefix;
+                s_ctrl[51] = uint32_t(shift);
+            }
+        }
+    }
+    __syncthreads();
+    exact_ge_mode = (s_ctrl[48] != 0u);
+    above = int(s_ctrl[49]);
+    prefix = s_ctrl[50];
+    shift = int(s_ctrl[51]);
+    __syncthreads();
+
+    // Subsequent 5-bit passes (step = min(5, shift)) with scalar 16-bit packed counters r0..r15.
+#pragma unroll 1
+    while (shift > 0 && !exact_ge_mode) {
+        const int step = (shift >= 5) ? 5 : shift;
+        const int next_shift = shift - step;
+        const int nbins = 1 << step;
+        const uint32_t bin_mask = uint32_t(nbins - 1);
+        const uint32_t hi_mask = 0xFFFFFFFFu << shift;
+
+        uint32_t r0 = 0u,  r1 = 0u,  r2 = 0u,  r3 = 0u;
+        uint32_t r4 = 0u,  r5 = 0u,  r6 = 0u,  r7 = 0u;
+        uint32_t r8 = 0u,  r9 = 0u,  r10 = 0u, r11 = 0u;
+        uint32_t r12 = 0u, r13 = 0u, r14 = 0u, r15 = 0u;
+#pragma unroll 1
+        for (int b = tid; b < nv; b += 256) {
+            const uint32_t k = q4_qsa_order_key_musa(sc[b]);
+            if ((k & hi_mask) == prefix) {
+                const uint32_t rb = (k >> next_shift) & bin_mask;
+                const uint32_t r_inc = (rb & 1u) ? 0x00010000u : 0x00000001u;
+                const uint32_t rp = rb >> 1;
+                r0  += (rp ==  0u) ? r_inc : 0u;
+                r1  += (rp ==  1u) ? r_inc : 0u;
+                r2  += (rp ==  2u) ? r_inc : 0u;
+                r3  += (rp ==  3u) ? r_inc : 0u;
+                r4  += (rp ==  4u) ? r_inc : 0u;
+                r5  += (rp ==  5u) ? r_inc : 0u;
+                r6  += (rp ==  6u) ? r_inc : 0u;
+                r7  += (rp ==  7u) ? r_inc : 0u;
+                r8  += (rp ==  8u) ? r_inc : 0u;
+                r9  += (rp ==  9u) ? r_inc : 0u;
+                r10 += (rp == 10u) ? r_inc : 0u;
+                r11 += (rp == 11u) ? r_inc : 0u;
+                r12 += (rp == 12u) ? r_inc : 0u;
+                r13 += (rp == 13u) ? r_inc : 0u;
+                r14 += (rp == 14u) ? r_inc : 0u;
+                r15 += (rp == 15u) ? r_inc : 0u;
+            }
+        }
+
+        reduce4_packed(r0,  r1,   0);
+        reduce4_packed(r2,  r3,   4);
+        if (nbins > 8) {
+            reduce4_packed(r4,  r5,   8);
+            reduce4_packed(r6,  r7,  12);
+            reduce4_packed(r8,  r9,  16);
+            reduce4_packed(r10, r11, 20);
+            reduce4_packed(r12, r13, 24);
+            reduce4_packed(r14, r15, 28);
+        }
+
+        if (tid == 0) {
+            int cum = above;
+            int d = nbins - 1;
+            for (; d > 0; --d) {
+                if (cum + int(s_ctrl[d]) >= top_blocks) break;
+                cum += int(s_ctrl[d]);
+            }
+            const uint32_t next_prefix = prefix | (uint32_t(d) << next_shift);
+            if (cum + int(s_ctrl[d]) == top_blocks) {
+                s_ctrl[48] = 1u;
+                s_ctrl[49] = uint32_t(top_blocks);
+                s_ctrl[50] = next_prefix;
+                s_ctrl[51] = 0u;
+            } else {
+                s_ctrl[48] = 0u;
+                s_ctrl[49] = uint32_t(cum);
+                s_ctrl[50] = next_prefix;
+                s_ctrl[51] = uint32_t(next_shift);
+            }
+        }
+        __syncthreads();
+        exact_ge_mode = (s_ctrl[48] != 0u);
+        above = int(s_ctrl[49]);
+        prefix = s_ctrl[50];
+        shift = int(s_ctrl[51]);
+        __syncthreads();
+    }
+
+    // Coalesced 4096-wide super-tile ascending extraction.
+    const uint32_t thr = prefix;
+    int total_taken = 0;
+    int rem_eq = exact_ge_mode ? 0 : (top_blocks - above);
+
+#pragma unroll 1
+    for (int super_base = 0; super_base < nv && total_taken < top_blocks; super_base += 4096) {
+        if (tid < 16) s_ctrl[tid] = 0u;
+        __syncthreads();
+
+        uint32_t gt_mask = 0u;
+        uint32_t eq_mask = 0u;
+#pragma unroll 1
+        for (int j = 0; j < 16; ++j) {
+            const int b = super_base + (j << 8) + tid;
+            if (b < nv) {
+                const uint32_t k = q4_qsa_order_key_musa(sc[b]);
+                const bool is_gt = exact_ge_mode ? (k >= thr) : (k > thr);
+                const bool is_eq = (!exact_ge_mode) && (k == thr);
+                if (is_gt) {
+                    gt_mask |= (1u << j);
+                    s_ctrl[j] = 1u;
+                } else if (is_eq && rem_eq > 0) {
+                    eq_mask |= (1u << j);
+                    s_ctrl[j] = 1u;
+                }
+            }
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int j = 0; j < 16 && total_taken < top_blocks; ++j) {
+            if (s_ctrl[j] == 0u) continue;
+            const uint32_t g = (gt_mask >> j) & 1u;
+            const uint32_t e = (eq_mask >> j) & 1u;
+            s_lo[tid] = (g << 16) | e;
+            __syncthreads();
+
+            // 8-warp parallel exclusive prefix sum of packed ((is_gt << 16) | is_eq) in s_lo[256].
+            if (lane == 0) {
+                uint32_t acc = 0u;
+                const int base_i = wave << 5;
+#pragma unroll 1
+                for (int i = 0; i < 32; ++i) {
+                    const uint32_t v = s_lo[base_i + i];
+                    s_lo[base_i + i] = acc;
+                    acc += v;
+                }
+                s_ctrl[32 + wave] = acc;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t acc = 0u;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t v = s_ctrl[32 + w];
+                    s_ctrl[32 + w] = acc;
+                    acc += v;
+                }
+                s_ctrl[40] = acc;
+            }
+            __syncthreads();
+
+            const uint32_t pref = s_lo[tid] + s_ctrl[32 + wave];
+            const int gt_off = int(pref >> 16);
+            const int eq_off = int(pref & 0xFFFFu);
+            const bool take = (g != 0u) || (e != 0u && eq_off < rem_eq);
+            if (take) {
+                const int take_off = gt_off + ((eq_off < rem_eq) ? eq_off : rem_eq);
+                const int blk_slot = total_taken + take_off;
+                const int b = super_base + (j << 8) + tid;
+                const int cell_base = b * idx_block;
+                const int out_base = blk_slot * idx_block;
+                for (int c = 0; c < idx_block; ++c) {
+                    if (out_base + c < sel_cap) out[out_base + c] = cell_base + c;
+                }
+            }
+            const uint32_t tile_tot = s_ctrl[40];
+            const int tile_gt = int(tile_tot >> 16);
+            const int tile_eq = int(tile_tot & 0xFFFFu);
+            const int eq_used = (tile_eq < rem_eq) ? tile_eq : rem_eq;
+            total_taken += tile_gt + eq_used;
+            rem_eq -= eq_used;
+            __syncthreads();
+        }
+        __syncthreads();
+    }
+
+    const int base_sel = top_blocks * idx_block;
+    for (int c = tid; c < n_tail; c += 256) {
+        if (base_sel + c < sel_cap) {
+            out[base_sel + c] = nv * idx_block + c;
+        }
+    }
+    if (tid == 0) {
+        const int tot = base_sel + n_tail;
+        sel_count[qi] = (tot < sel_cap) ? tot : sel_cap;
+    }
+}
+
 void q4_qsa_score_musa(const float* idx_q, const float* idx_pool,
                        float* score, int score_stride, int max_blocks,
                        int idx_heads, int idx_dim, int idx_block,
@@ -2483,7 +2972,15 @@ void q4_qsa_score_musa(const float* idx_q, const float* idx_pool,
         std::abort();
     }
     const unsigned gx = unsigned((max_blocks + 7) / 8);
-    if (rows >= 2 && idx_dim == 128 && idx_heads == 4) {
+    if (!at && rows >= 4 && idx_dim == 128 && idx_heads == 4) {
+        const unsigned gx_t = unsigned((max_blocks + 63) / 64);
+        const unsigned gy_t = unsigned((rows + 15) / 16);
+        hipLaunchKernelGGL(q4_qsa_prefill_tiled_score_musa_kernel,
+                           dim3(gx_t, gy_t), dim3(256), 0,
+                           reinterpret_cast<hipStream_t>(stream),
+                           idx_q, idx_pool, score, score_stride, max_blocks,
+                           idx_block, static_cast<long long>(pos), rows);
+    } else if (rows >= 2 && idx_dim == 128 && idx_heads == 4) {
         const unsigned gy = unsigned((rows + 1) / 2);
         if (q4_qsa_score_2bar_enabled()) {
             const unsigned gx2 = unsigned((max_blocks + 1) / 2);
@@ -2518,11 +3015,19 @@ void q4_qsa_topk_musa(const float* score, int score_stride,
         std::fprintf(stderr, "SAW4: invalid q4_qsa_topk_musa arguments\n");
         std::abort();
     }
-    hipLaunchKernelGGL(q4_qsa_topk_musa_kernel,
-                       dim3(unsigned(rows)), dim3(256), 0,
-                       reinterpret_cast<hipStream_t>(stream),
-                       score, score_stride, sel_ids, sel_cap, sel_count,
-                       top_blocks, idx_block, static_cast<long long>(pos), at);
+    if (score_stride > 1024) {
+        hipLaunchKernelGGL(q4_qsa_topk_wide_musa_kernel,
+                           dim3(unsigned(rows)), dim3(256), 0,
+                           reinterpret_cast<hipStream_t>(stream),
+                           score, score_stride, sel_ids, sel_cap, sel_count,
+                           top_blocks, idx_block, static_cast<long long>(pos), at);
+    } else {
+        hipLaunchKernelGGL(q4_qsa_topk_musa_kernel,
+                           dim3(unsigned(rows)), dim3(256), 0,
+                           reinterpret_cast<hipStream_t>(stream),
+                           score, score_stride, sel_ids, sel_cap, sel_count,
+                           top_blocks, idx_block, static_cast<long long>(pos), at);
+    }
     check_launch();
 }
 
@@ -2953,7 +3458,435 @@ void q4_qsa_topk_sibling_tree_musa(const float* score, int score_stride,
 }
 #endif
 
+#if !defined(__MUSA_BUILD__)
 #if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ uint32_t q4_qsa_order_key_rocm(float s) {
+    const float v = s + 0.0f;
+    if (!(v == v)) return 0u;
+    const uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// ROCm >4K QSA prefill tiled scorer (BM_q=32, BN=64, BK=8): 256 threads (16x16),
+// LDS sQ[128][9] (4,608 B) + sK[64][9] (2,304 B) = 6,912 B,
+// 2 queries x 4 heads x 4 blocks = 32 scalar FP32 accumulators/thread.
+__global__ void __launch_bounds__(256, 2)
+q4_qsa_score_prefill_rocm_kernel(const float* __restrict__ idx_q,
+                                 const float* __restrict__ idx_pool,
+                                 float* __restrict__ score, int score_stride,
+                                 int max_blocks, int idx_block, long long pos,
+                                 int rows) {
+    __shared__ float sQ[128][9]; // 4,608 B
+    __shared__ float sK[64][9];  // 2,304 B (total 6,912 B LDS)
+    const int tid = int(threadIdx.x);
+    const int ty = tid >> 4;     // 0..15 -> owns queries ty and ty + 16
+    const int tx = tid & 15;     // 0..15 -> owns blocks tx + {0, 16, 32, 48}
+    const int q_base = int(blockIdx.y) * 32;
+    const int b_base = int(blockIdx.x) * 64;
+    const int last_t = (q_base + 31 < rows) ? (q_base + 31) : (rows - 1);
+    const long long nv_max = (last_t >= q_base) ? ((pos + last_t + 1) / idx_block) : 0;
+
+    const int t0 = q_base + ty;
+    const int t1 = t0 + 16;
+    const int b0 = b_base + tx;
+    const int b1 = b0 + 16;
+    const int b2 = b0 + 32;
+    const int b3 = b0 + 48;
+
+    if (b_base >= nv_max) {
+        if (t0 < rows) {
+            float* sc0 = score + size_t(t0) * size_t(score_stride);
+            if (b0 < max_blocks) sc0[b0] = -INFINITY;
+            if (b1 < max_blocks) sc0[b1] = -INFINITY;
+            if (b2 < max_blocks) sc0[b2] = -INFINITY;
+            if (b3 < max_blocks) sc0[b3] = -INFINITY;
+        }
+        if (t1 < rows) {
+            float* sc1 = score + size_t(t1) * size_t(score_stride);
+            if (b0 < max_blocks) sc1[b0] = -INFINITY;
+            if (b1 < max_blocks) sc1[b1] = -INFINITY;
+            if (b2 < max_blocks) sc1[b2] = -INFINITY;
+            if (b3 < max_blocks) sc1[b3] = -INFINITY;
+        }
+        return;
+    }
+
+    float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
+    float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
+    float a20 = 0.0f, a21 = 0.0f, a22 = 0.0f, a23 = 0.0f;
+    float a30 = 0.0f, a31 = 0.0f, a32 = 0.0f, a33 = 0.0f;
+
+    float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
+    float c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
+    float c20 = 0.0f, c21 = 0.0f, c22 = 0.0f, c23 = 0.0f;
+    float c30 = 0.0f, c31 = 0.0f, c32 = 0.0f, c33 = 0.0f;
+
+    const int lr = tid >> 3; // 0..31
+    const int lk = tid & 7;  // 0..7
+    const int qa_base = ty * 4;
+    const int qb_base = (ty + 16) * 4;
+
+#pragma unroll 1
+    for (int k0 = 0; k0 < 128; k0 += 8) {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int qr = p * 32 + lr;
+            const int qt = q_base + (qr >> 2);
+            const int qh = qr & 3;
+            sQ[qr][lk] = (qt < rows)
+                ? idx_q[(size_t(qt) * 4u + size_t(qh)) * 128u + size_t(k0 + lk)]
+                : 0.0f;
+        }
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int kr = p * 32 + lr;
+            const int kb = b_base + kr;
+            sK[kr][lk] = (kb < max_blocks && kb < nv_max)
+                ? idx_pool[size_t(kb) * 128u + size_t(k0 + lk)]
+                : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const float k0v = sK[tx +  0][kk];
+            const float k1v = sK[tx + 16][kk];
+            const float k2v = sK[tx + 32][kk];
+            const float k3v = sK[tx + 48][kk];
+
+            const float qa0 = sQ[qa_base + 0][kk];
+            const float qa1 = sQ[qa_base + 1][kk];
+            const float qa2 = sQ[qa_base + 2][kk];
+            const float qa3 = sQ[qa_base + 3][kk];
+            a00 = fmaf(qa0, k0v, a00); a01 = fmaf(qa0, k1v, a01); a02 = fmaf(qa0, k2v, a02); a03 = fmaf(qa0, k3v, a03);
+            a10 = fmaf(qa1, k0v, a10); a11 = fmaf(qa1, k1v, a11); a12 = fmaf(qa1, k2v, a12); a13 = fmaf(qa1, k3v, a13);
+            a20 = fmaf(qa2, k0v, a20); a21 = fmaf(qa2, k1v, a21); a22 = fmaf(qa2, k2v, a22); a23 = fmaf(qa2, k3v, a23);
+            a30 = fmaf(qa3, k0v, a30); a31 = fmaf(qa3, k1v, a31); a32 = fmaf(qa3, k2v, a32); a33 = fmaf(qa3, k3v, a33);
+
+            const float qb0 = sQ[qb_base + 0][kk];
+            const float qb1 = sQ[qb_base + 1][kk];
+            const float qb2 = sQ[qb_base + 2][kk];
+            const float qb3 = sQ[qb_base + 3][kk];
+            c00 = fmaf(qb0, k0v, c00); c01 = fmaf(qb0, k1v, c01); c02 = fmaf(qb0, k2v, c02); c03 = fmaf(qb0, k3v, c03);
+            c10 = fmaf(qb1, k0v, c10); c11 = fmaf(qb1, k1v, c11); c12 = fmaf(qb1, k2v, c12); c13 = fmaf(qb1, k3v, c13);
+            c20 = fmaf(qb2, k0v, c20); c21 = fmaf(qb2, k1v, c21); c22 = fmaf(qb2, k2v, c22); c23 = fmaf(qb2, k3v, c23);
+            c30 = fmaf(qb3, k0v, c30); c31 = fmaf(qb3, k1v, c31); c32 = fmaf(qb3, k2v, c32); c33 = fmaf(qb3, k3v, c33);
+        }
+        if (k0 + 8 < 128) __syncthreads();
+    }
+
+    constexpr float inv_sqrt_d = 0.08838834764831845f; // bit-exact 1.0f / sqrtf(128.0f)
+    if (t0 < rows) {
+        const long long nv0 = (pos + t0 + 1) / idx_block;
+        float* sc0 = score + size_t(t0) * size_t(score_stride);
+        if (b0 < max_blocks) {
+            const float s0 = (a00 > 0.0f ? a00 : 0.0f);
+            const float s1 = (a10 > 0.0f ? a10 : 0.0f);
+            const float s2 = (a20 > 0.0f ? a20 : 0.0f);
+            const float s3 = (a30 > 0.0f ? a30 : 0.0f);
+            sc0[b0] = (b0 < nv0) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+        if (b1 < max_blocks) {
+            const float s0 = (a01 > 0.0f ? a01 : 0.0f);
+            const float s1 = (a11 > 0.0f ? a11 : 0.0f);
+            const float s2 = (a21 > 0.0f ? a21 : 0.0f);
+            const float s3 = (a31 > 0.0f ? a31 : 0.0f);
+            sc0[b1] = (b1 < nv0) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+        if (b2 < max_blocks) {
+            const float s0 = (a02 > 0.0f ? a02 : 0.0f);
+            const float s1 = (a12 > 0.0f ? a12 : 0.0f);
+            const float s2 = (a22 > 0.0f ? a22 : 0.0f);
+            const float s3 = (a32 > 0.0f ? a32 : 0.0f);
+            sc0[b2] = (b2 < nv0) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+        if (b3 < max_blocks) {
+            const float s0 = (a03 > 0.0f ? a03 : 0.0f);
+            const float s1 = (a13 > 0.0f ? a13 : 0.0f);
+            const float s2 = (a23 > 0.0f ? a23 : 0.0f);
+            const float s3 = (a33 > 0.0f ? a33 : 0.0f);
+            sc0[b3] = (b3 < nv0) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+    }
+    if (t1 < rows) {
+        const long long nv1 = (pos + t1 + 1) / idx_block;
+        float* sc1 = score + size_t(t1) * size_t(score_stride);
+        if (b0 < max_blocks) {
+            const float s0 = (c00 > 0.0f ? c00 : 0.0f);
+            const float s1 = (c10 > 0.0f ? c10 : 0.0f);
+            const float s2 = (c20 > 0.0f ? c20 : 0.0f);
+            const float s3 = (c30 > 0.0f ? c30 : 0.0f);
+            sc1[b0] = (b0 < nv1) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+        if (b1 < max_blocks) {
+            const float s0 = (c01 > 0.0f ? c01 : 0.0f);
+            const float s1 = (c11 > 0.0f ? c11 : 0.0f);
+            const float s2 = (c21 > 0.0f ? c21 : 0.0f);
+            const float s3 = (c31 > 0.0f ? c31 : 0.0f);
+            sc1[b1] = (b1 < nv1) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+        if (b2 < max_blocks) {
+            const float s0 = (c02 > 0.0f ? c02 : 0.0f);
+            const float s1 = (c12 > 0.0f ? c12 : 0.0f);
+            const float s2 = (c22 > 0.0f ? c22 : 0.0f);
+            const float s3 = (c32 > 0.0f ? c32 : 0.0f);
+            sc1[b2] = (b2 < nv1) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+        if (b3 < max_blocks) {
+            const float s0 = (c03 > 0.0f ? c03 : 0.0f);
+            const float s1 = (c13 > 0.0f ? c13 : 0.0f);
+            const float s2 = (c23 > 0.0f ? c23 : 0.0f);
+            const float s3 = (c33 > 0.0f ? c33 : 0.0f);
+            sc1[b3] = (b3 < nv1) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+        }
+    }
+}
+
+// ROCm >4K QSA wide top-k: 256 threads/CTA, 1 CTA/row qi, 3-pass 11-bit coalesced radix
+// (shift = 21, 10, 0; 2048/2048/1024 bins) with 2-way bank-replicated LDS histograms (16 KB)
+// and 4096-wide super-tile coalesced ascending extraction. 0-ULP match to upstream qwen4.cu:600-710.
+__global__ void __launch_bounds__(256, 2)
+q4_qsa_topk_wide_rocm_kernel(const float* __restrict__ score, int score_stride,
+                             int32_t* __restrict__ sel_ids, int sel_cap, int32_t* __restrict__ sel_count,
+                             int top_blocks, int idx_block, long long pos,
+                             const long long* __restrict__ at) {
+    __shared__ uint32_t s_hist[2][2048]; // 16,384 B (2-way bank-replicated LDS histogram)
+    __shared__ uint32_t s_scan[256];     //  1,024 B (chunk reduction + super-tile prefix scan)
+    __shared__ uint32_t s_ctrl[64];      //    256 B (hit markers, warp sums, broadcast state)
+
+    const int qi = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const long long p = (at ? at[0] : pos) + qi;
+    const int n_kv = int(p + 1);
+    const int nv = n_kv / idx_block;
+    const int n_tail = n_kv - nv * idx_block;
+    int32_t* out = sel_ids + size_t(qi) * size_t(sel_cap);
+
+    if (top_blocks <= 0) {
+        const int emit_tail = (n_tail < sel_cap) ? n_tail : sel_cap;
+        for (int idx = tid; idx < emit_tail; idx += 256) {
+            out[idx] = nv * idx_block + idx;
+        }
+        if (tid == 0) sel_count[qi] = emit_tail;
+        return;
+    }
+    if (nv <= top_blocks) {
+        const int emit_kv = (n_kv < sel_cap) ? n_kv : sel_cap;
+        if (tid == 0) sel_count[qi] = emit_kv;
+        for (int j = tid; j < emit_kv; j += 256) out[j] = j;
+        return;
+    }
+
+    const float* sc = score + size_t(qi) * size_t(score_stride);
+    const int bank = tid & 1;
+
+    uint32_t prefix = 0u;
+    int above = 0;
+    bool exact_ge_mode = false;
+
+    for (int pass = 0; pass < 3 && !exact_ge_mode; ++pass) {
+        const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+        const int nbins = (pass < 2) ? 2048 : 1024;
+        const uint32_t bin_mask = uint32_t(nbins - 1);
+        const uint32_t hi_mask = (pass == 0) ? 0u : ((pass == 1) ? (0xFFFFFFFFu << 21) : (0xFFFFFFFFu << 10));
+
+        for (int i = tid; i < nbins; i += 256) {
+            s_hist[0][i] = 0u;
+            s_hist[1][i] = 0u;
+        }
+        __syncthreads();
+
+        for (int b = tid; b < nv; b += 256) {
+            const uint32_t k = q4_qsa_order_key_rocm(sc[b]);
+            if ((k & hi_mask) == prefix) {
+                const uint32_t bin = (k >> shift) & bin_mask;
+                atomicAdd(&s_hist[bank][bin], 1u);
+            }
+        }
+        __syncthreads();
+
+        for (int i = tid; i < nbins; i += 256) {
+            s_hist[0][i] += s_hist[1][i];
+        }
+        __syncthreads();
+
+        const int chunk = nbins >> 8; // 8 for 2048 bins, 4 for 1024 bins
+        const int cbase = tid * chunk;
+        uint32_t csum = 0u;
+        for (int u = 0; u < chunk; ++u) csum += s_hist[0][cbase + u];
+        s_scan[tid] = csum;
+        __syncthreads();
+
+        if (tid == 0) {
+            int cum = above;
+            int c = 255;
+            for (; c > 0; --c) {
+                const int v = int(s_scan[c]);
+                if (cum + v >= top_blocks) break;
+                cum += v;
+            }
+            int d = c * chunk + chunk - 1;
+            const int d_lo = c * chunk;
+            for (; d > d_lo; --d) {
+                const int v = int(s_hist[0][d]);
+                if (cum + v >= top_blocks) break;
+                cum += v;
+            }
+            const int cnt_d = int(s_hist[0][d]);
+            const uint32_t next_prefix = prefix | (uint32_t(d) << shift);
+            if (cum + cnt_d == top_blocks) {
+                s_ctrl[48] = 1u;
+                s_ctrl[49] = uint32_t(top_blocks);
+                s_ctrl[50] = next_prefix;
+            } else {
+                s_ctrl[48] = 0u;
+                s_ctrl[49] = uint32_t(cum);
+                s_ctrl[50] = next_prefix;
+            }
+        }
+        __syncthreads();
+        exact_ge_mode = (s_ctrl[48] != 0u);
+        above = int(s_ctrl[49]);
+        prefix = s_ctrl[50];
+        __syncthreads();
+    }
+
+    // Coalesced 4096-wide super-tile ascending extraction.
+    const uint32_t thr = prefix;
+    int total_taken = 0;
+    int rem_eq = exact_ge_mode ? 0 : (top_blocks - above);
+
+#pragma unroll 1
+    for (int super_base = 0; super_base < nv && total_taken < top_blocks; super_base += 4096) {
+        if (tid < 16) s_ctrl[tid] = 0u;
+        __syncthreads();
+
+        uint32_t gt_mask = 0u;
+        uint32_t eq_mask = 0u;
+#pragma unroll 1
+        for (int j = 0; j < 16; ++j) {
+            const int b = super_base + (j << 8) + tid;
+            if (b < nv) {
+                const uint32_t k = q4_qsa_order_key_rocm(sc[b]);
+                const bool is_gt = exact_ge_mode ? (k >= thr) : (k > thr);
+                const bool is_eq = (!exact_ge_mode) && (k == thr);
+                if (is_gt) {
+                    gt_mask |= (1u << j);
+                    s_ctrl[j] = 1u;
+                } else if (is_eq && rem_eq > 0) {
+                    eq_mask |= (1u << j);
+                    s_ctrl[j] = 1u;
+                }
+            }
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int j = 0; j < 16 && total_taken < top_blocks; ++j) {
+            if (s_ctrl[j] == 0u) continue;
+            const uint32_t g = (gt_mask >> j) & 1u;
+            const uint32_t e = (eq_mask >> j) & 1u;
+            s_scan[tid] = (g << 16) | e;
+            __syncthreads();
+
+            if (lane == 0) {
+                uint32_t acc = 0u;
+                const int base_i = wave << 5;
+#pragma unroll 1
+                for (int i = 0; i < 32; ++i) {
+                    const uint32_t v = s_scan[base_i + i];
+                    s_scan[base_i + i] = acc;
+                    acc += v;
+                }
+                s_ctrl[32 + wave] = acc;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t acc = 0u;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t v = s_ctrl[32 + w];
+                    s_ctrl[32 + w] = acc;
+                    acc += v;
+                }
+                s_ctrl[40] = acc;
+            }
+            __syncthreads();
+
+            const uint32_t pref = s_scan[tid] + s_ctrl[32 + wave];
+            const int gt_off = int(pref >> 16);
+            const int eq_off = int(pref & 0xFFFFu);
+            const bool take = (g != 0u) || (e != 0u && eq_off < rem_eq);
+            if (take) {
+                const int take_off = gt_off + ((eq_off < rem_eq) ? eq_off : rem_eq);
+                const int blk_slot = total_taken + take_off;
+                const int b = super_base + (j << 8) + tid;
+                const int cell_base = b * idx_block;
+                const int out_base = blk_slot * idx_block;
+                for (int c = 0; c < idx_block; ++c) {
+                    if (out_base + c < sel_cap) out[out_base + c] = cell_base + c;
+                }
+            }
+            const uint32_t tile_tot = s_ctrl[40];
+            const int tile_gt = int(tile_tot >> 16);
+            const int tile_eq = int(tile_tot & 0xFFFFu);
+            const int eq_used = (tile_eq < rem_eq) ? tile_eq : rem_eq;
+            total_taken += tile_gt + eq_used;
+            rem_eq -= eq_used;
+            __syncthreads();
+        }
+        __syncthreads();
+    }
+
+    const int base_sel = top_blocks * idx_block;
+    for (int c = tid; c < n_tail; c += 256) {
+        if (base_sel + c < sel_cap) {
+            out[base_sel + c] = nv * idx_block + c;
+        }
+    }
+    if (tid == 0) {
+        const int tot = base_sel + n_tail;
+        sel_count[qi] = (tot < sel_cap) ? tot : sel_cap;
+    }
+}
+
+bool q4_qsa_score_prefill_rocm(const float* idx_q, const float* idx_pool,
+                               float* score, int score_stride, int max_blocks,
+                               int idx_heads, int idx_dim, int idx_block,
+                               int64_t pos, int rows, const long long* at, void* stream) {
+    if (at || rows < 4 || idx_dim != 128 || idx_heads != 4 || max_blocks <= 0) return false;
+    if (!idx_q || !idx_pool || !score || score_stride < max_blocks || idx_block <= 0) return false;
+    const unsigned gx = unsigned((max_blocks + 63) / 64);
+    const unsigned gy = unsigned((rows + 31) / 32);
+    hipLaunchKernelGGL(q4_qsa_score_prefill_rocm_kernel,
+                       dim3(gx, gy), dim3(256), 0,
+                       reinterpret_cast<hipStream_t>(stream),
+                       idx_q, idx_pool, score, score_stride, max_blocks,
+                       idx_block, static_cast<long long>(pos), rows);
+    check_launch();
+    return true;
+}
+
+bool q4_qsa_topk_wide_rocm(const float* score, int score_stride,
+                           int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                           int top_blocks, int idx_block,
+                           int64_t pos, int rows, const long long* at, void* stream) {
+    if (score_stride <= 1024 || top_blocks < 0 || idx_block <= 0 || rows <= 0) return false;
+    if (!score || !sel_ids || !sel_count || sel_cap <= 0) return false;
+    hipLaunchKernelGGL(q4_qsa_topk_wide_rocm_kernel,
+                       dim3(unsigned(rows)), dim3(256), 0,
+                       reinterpret_cast<hipStream_t>(stream),
+                       score, score_stride, sel_ids, sel_cap, sel_count,
+                       top_blocks, idx_block, static_cast<long long>(pos), at);
+    check_launch();
+    return true;
+}
+#endif
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+
 void rotate_query_yarn_h128(const float* input, const float* norm, float* output,
                             int heads, int n_rot, float theta_scale, float eps, int rows,
                             const long long* at, const strata::poly::RopeYarn& yarn, void* stream) {

@@ -249,6 +249,17 @@ inline const strata::poly::RopeYarn* capture_yarn(const strata::poly::RopeYarn* 
 void rotate_query_yarn_h128(const float* input, const float* norm, float* output,
                             int heads, int n_rot, float theta_scale, float eps, int rows,
                             const long long* at, const strata::poly::RopeYarn& yarn, void* stream);
+
+// >4K QSA prefill tiled scorer (BM_q=32, BN=64, BK=8) and 3-pass 11-bit coalesced wide radix top-k.
+bool q4_qsa_score_prefill_rocm(const float* idx_q, const float* idx_pool,
+                               float* score, int score_stride, int max_blocks,
+                               int idx_heads, int idx_dim, int idx_block,
+                               int64_t pos, int rows, const long long* at, void* stream);
+
+bool q4_qsa_topk_wide_rocm(const float* score, int score_stride,
+                           int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                           int top_blocks, int idx_block,
+                           int64_t pos, int rows, const long long* at, void* stream);
 #endif
 
 // Reference dequantization for K/V planes: decodes rows physical rows starting at first,
