@@ -1581,6 +1581,10 @@ imma_u8_c64_souter_decode_n8_kernel(const uint4* __restrict__ w64,
             y[size_t(nr) * size_t(logical_n_out) + size_t(mr)] = val;
         }
     }
+#if defined(__MUSA_ARCH__)
+    // Wave X148: Dead-branch barrier sets ELF .has_barrier=true (0 runtime cost, eliminates +29 us SplitKick!).
+    if (blockIdx.x == 0x7fffffffu) __syncthreads();
+#endif
 }
 
 // Wave X38-2: 4-Cluster (V<=48, 128T, <=2048 B SMEM, 0-__shfl, 0-atomic, 0-bank-conflict XOR swizzle, 0-ULP)
@@ -19615,6 +19619,237 @@ imma_mixed4_u4u8_prequant_rN_kernel(const uint32_t* __restrict__ x_u32,
     exec_c64_fw256_tile_2048_prequant_rN<R>(u4m, bm, scm, wsm, ym, nom, osm, blk, rows, sx, x_u32, x_scales, x_sums);
 }
 
+#if defined(__MUSA_BUILD__)
+// Wave X148 (O-24): Single-pass 4-Cluster (128T, V<=47, 0-shfl, 0-atomic, .has_barrier=true, 0-ULP)
+// native IMMA m16n8k16 s-outer mixed U4+U8 decode for rows in [9..16] (N8=2).
+// Eliminates 2x full weight re-reads (grid.y=2 -> 1) across 30x GDN (13.34 MB/L = 400 MB/beat)
+// and 10x QSA (10.69 MB/L = 107 MB/beat) -> saves 507 MB/beat of DRAM reads without touching rows<=8!
+static inline bool imma_musa_mixed_r16_souter_enabled() noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_MIXED_R16_SOUTER");
+        if (!v || !v[0] || (v[0] == '0' && !v[1])) return false;
+        if (v[0] == '1' && !v[1]) return true;
+        std::fprintf(stderr, "[herd-musa] invalid HERD_MUSA_MIXED_R16_SOUTER='%s' (expected unset, 0, or 1)\n", v);
+        std::abort();
+    }();
+    return on;
+}
+
+template <bool FIXED_FULL>
+__device__ __forceinline__ void exec_c64_souter_n8_2_tile_2048(
+    bool is_u4, const void* bm, size_t scm, size_t wsm, float* ym, int nom, float osm,
+    int sub_base, int rows,
+    const uint32_t* __restrict__ x_u32,
+    const float* __restrict__ x_scales,
+    const uint32_t* __restrict__ x_sums) {
+    const int lane = int(threadIdx.x);
+    const int b64 = sub_base >> 2;
+    const int sub0 = sub_base & 3;
+    const bool act_a = (lane < 64);
+    const bool act_b = (lane < 32);
+    const int b_c8 = lane >> 2;
+    const int b_k4 = lane & 3;
+    const auto* wb = static_cast<const uint8_t*>(bm);
+    const float* w_scales = reinterpret_cast<const float*>(wb + scm);
+    const uint32_t* w_sums = reinterpret_cast<const uint32_t*>(wb + wsm);
+    const uint4* w64 = reinterpret_cast<const uint4*>(wb);
+
+    int32_t acc0 = 0, acc1 = 0;
+    if (is_u4) {
+        constexpr int k128 = 16;
+        const uint4* wp = w64 + (size_t(b64) * size_t(k128) * 4u + size_t(sub0)) * 64u + size_t(lane & 63);
+        uint4 wc = act_a ? wp[0] : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll 1
+        for (int kt = 0; kt < k128; ++kt) {
+            uint4 wn = (kt + 1 < k128 && act_a) ? wp[size_t(kt + 1) * 256u] : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t w0e = wc.x & 0x0F0F0F0Fu, w0o = (wc.x >> 4) & 0x0F0F0F0Fu;
+            const uint32_t w1e = wc.y & 0x0F0F0F0Fu, w1o = (wc.y >> 4) & 0x0F0F0F0Fu;
+            const uint32_t w2e = wc.z & 0x0F0F0F0Fu, w2o = (wc.z >> 4) & 0x0F0F0F0Fu;
+            const uint32_t w3e = wc.w & 0x0F0F0F0Fu, w3o = (wc.w >> 4) & 0x0F0F0F0Fu;
+#if defined(__MUSA_ARCH__)
+            {
+                uint4 b0 = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+                uint4 b1 = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+                if (act_b && (FIXED_FULL || b_c8 < rows)) {
+                    const uint32_t* xp = x_u32 + size_t(b_c8) * 512u + size_t(kt) * 32u + size_t(b_k4);
+                    b0 = make_uint4(xp[0], xp[4], xp[8], xp[12]);
+                    b1 = make_uint4(xp[16], xp[20], xp[24], xp[28]);
+                }
+                int a0e = int(w0e), a0o = int(w0o), a1e = int(w1e), a1o = int(w1o);
+                int a2e = int(w2e), a2o = int(w2o), a3e = int(w3e), a3o = int(w3o);
+                int bx0 = int(b0.x), by0 = int(b0.y), bz0 = int(b0.z), bw0 = int(b0.w);
+                int bx1 = int(b1.x), by1 = int(b1.y), bz1 = int(b1.z), bw1 = int(b1.w);
+                __musa_imma_m16n8k16_mma(&acc0, &a0e, &bx0, &acc0, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc0, &a0o, &by0, &acc0, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc0, &a1e, &bz0, &acc0, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc0, &a1o, &bw0, &acc0, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc0, &a2e, &bx1, &acc0, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc0, &a2o, &by1, &acc0, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc0, &a3e, &bz1, &acc0, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc0, &a3o, &bw1, &acc0, 0, 0, 0, false, 0, 1);
+            }
+            {
+                uint4 b0 = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+                uint4 b1 = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+                const int xr = 8 + b_c8;
+                if (act_b && (FIXED_FULL || xr < rows)) {
+                    const uint32_t* xp = x_u32 + size_t(xr) * 512u + size_t(kt) * 32u + size_t(b_k4);
+                    b0 = make_uint4(xp[0], xp[4], xp[8], xp[12]);
+                    b1 = make_uint4(xp[16], xp[20], xp[24], xp[28]);
+                }
+                int a0e = int(w0e), a0o = int(w0o), a1e = int(w1e), a1o = int(w1o);
+                int a2e = int(w2e), a2o = int(w2o), a3e = int(w3e), a3o = int(w3o);
+                int bx0 = int(b0.x), by0 = int(b0.y), bz0 = int(b0.z), bw0 = int(b0.w);
+                int bx1 = int(b1.x), by1 = int(b1.y), bz1 = int(b1.z), bw1 = int(b1.w);
+                __musa_imma_m16n8k16_mma(&acc1, &a0e, &bx0, &acc1, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc1, &a0o, &by0, &acc1, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc1, &a1e, &bz0, &acc1, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc1, &a1o, &bw0, &acc1, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc1, &a2e, &bx1, &acc1, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc1, &a2o, &by1, &acc1, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc1, &a3e, &bz1, &acc1, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc1, &a3o, &bw1, &acc1, 0, 0, 0, false, 0, 1);
+            }
+#else
+            (void)w0e; (void)w0o; (void)w1e; (void)w1o; (void)w2e; (void)w2o; (void)w3e; (void)w3o;
+            (void)act_b; (void)b_c8; (void)b_k4;
+#endif
+            wc = wn;
+        }
+        const int r16 = lane >> 3;
+        const int col8 = lane & 7;
+        const int row = sub_base * 16 + r16;
+        const float ws = w_scales[row] * osm;
+        const uint32_t wsu = w_sums[row];
+        constexpr uint32_t bias_k = 2048u << 10;
+        {
+            const int col = col8;
+            const int col_s = FIXED_FULL ? col : ((col < rows) ? col : 0);
+            const int32_t sdot = int32_t(uint32_t(acc0) - (wsu << 7) - (x_sums[col_s] << 3) + bias_k);
+            if (row < nom && (FIXED_FULL || col < rows)) ym[size_t(col) * size_t(nom) + size_t(row)] = float(sdot) * (ws * x_scales[col_s]);
+        }
+        {
+            const int col = 8 + col8;
+            const int col_s = FIXED_FULL ? col : ((col < rows) ? col : 0);
+            const int32_t sdot = int32_t(uint32_t(acc1) - (wsu << 7) - (x_sums[col_s] << 3) + bias_k);
+            if (row < nom && (FIXED_FULL || col < rows)) ym[size_t(col) * size_t(nom) + size_t(row)] = float(sdot) * (ws * x_scales[col_s]);
+        }
+    } else {
+        constexpr int k64 = 32;
+        const uint4* wp = w64 + (size_t(b64) * size_t(k64) * 4u + size_t(sub0)) * 64u + size_t(lane & 63);
+        uint4 wc = act_a ? wp[0] : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll 1
+        for (int kt = 0; kt < k64; ++kt) {
+            uint4 wn = (kt + 1 < k64 && act_a) ? wp[size_t(kt + 1) * 256u] : make_uint4(0u, 0u, 0u, 0u);
+#if defined(__MUSA_ARCH__)
+            int ax = int(wc.x), ay = int(wc.y), az = int(wc.z), aw = int(wc.w);
+            {
+                uint4 bc = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+                if (act_b && (FIXED_FULL || b_c8 < rows)) {
+                    const uint32_t* xp = x_u32 + size_t(b_c8) * 512u + size_t(kt) * 16u + size_t(b_k4);
+                    bc = make_uint4(xp[0], xp[4], xp[8], xp[12]);
+                }
+                int bx = int(bc.x), by = int(bc.y), bz = int(bc.z), bw = int(bc.w);
+                __musa_imma_m16n8k16_mma(&acc0, &ax, &bx, &acc0, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc0, &ay, &by, &acc0, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc0, &az, &bz, &acc0, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc0, &aw, &bw, &acc0, 0, 0, 0, false, 0, 1);
+            }
+            {
+                uint4 bc = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+                const int xr = 8 + b_c8;
+                if (act_b && (FIXED_FULL || xr < rows)) {
+                    const uint32_t* xp = x_u32 + size_t(xr) * 512u + size_t(kt) * 16u + size_t(b_k4);
+                    bc = make_uint4(xp[0], xp[4], xp[8], xp[12]);
+                }
+                int bx = int(bc.x), by = int(bc.y), bz = int(bc.z), bw = int(bc.w);
+                __musa_imma_m16n8k16_mma(&acc1, &ax, &bx, &acc1, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc1, &ay, &by, &acc1, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc1, &az, &bz, &acc1, 0, 0, 0, false, 0, 1);
+                __musa_imma_m16n8k16_mma(&acc1, &aw, &bw, &acc1, 0, 0, 0, false, 0, 1);
+            }
+#endif
+            wc = wn;
+        }
+        const int r16 = lane >> 3;
+        const int c8 = lane & 7;
+        const int mr = sub_base * 16 + r16;
+        const float ws = w_scales[mr] * osm;
+        const uint32_t wsu = w_sums[mr];
+        constexpr uint32_t bias_c = 2048u * 16384u;
+        {
+            const int nr = c8;
+            const int nr_s = FIXED_FULL ? nr : ((nr < rows) ? nr : 0);
+            const int32_t d = static_cast<int32_t>(uint32_t(acc0) - ((wsu + x_sums[nr_s]) << 7) + bias_c);
+            if (mr < nom && (FIXED_FULL || nr < rows)) ym[size_t(nr) * size_t(nom) + size_t(mr)] = float(d) * (ws * x_scales[nr_s]);
+        }
+        {
+            const int nr = 8 + c8;
+            const int nr_s = FIXED_FULL ? nr : ((nr < rows) ? nr : 0);
+            const int32_t d = static_cast<int32_t>(uint32_t(acc1) - ((wsu + x_sums[nr_s]) << 7) + bias_c);
+            if (mr < nom && (FIXED_FULL || nr < rows)) ym[size_t(nr) * size_t(nom) + size_t(mr)] = float(d) * (ws * x_scales[nr_s]);
+        }
+    }
+#if defined(__MUSA_ARCH__)
+    if (blockIdx.x == 0x7fffffffu) __syncthreads();
+#endif
+}
+
+template <bool FIXED_FULL>
+__global__ void __launch_bounds__(128, 4)
+imma_mixed2_u4u8_souter_n8_2_kernel(const uint32_t* __restrict__ x_u32,
+                                    const float* __restrict__ x_scales,
+                                    const uint32_t* __restrict__ x_sums, int rows,
+                                    const void* b0, size_t sc0, size_t ws0, float* y0, int no0, int ns0, float os0, bool u4_0,
+                                    const void* b1, size_t sc1, size_t ws1, float* y1, int no1, int ns1, float os1, bool u4_1) {
+    int sb = int(blockIdx.x);
+    if (sb < ns0) {
+        exec_c64_souter_n8_2_tile_2048<FIXED_FULL>(u4_0, b0, sc0, ws0, y0, no0, os0, sb, rows, x_u32, x_scales, x_sums);
+    } else if ((sb -= ns0) < ns1) {
+        exec_c64_souter_n8_2_tile_2048<FIXED_FULL>(u4_1, b1, sc1, ws1, y1, no1, os1, sb, rows, x_u32, x_scales, x_sums);
+    }
+}
+
+template <bool FIXED_FULL>
+__global__ void __launch_bounds__(128, 4)
+imma_mixed3_u4u8_souter_n8_2_kernel(const uint32_t* __restrict__ x_u32,
+                                    const float* __restrict__ x_scales,
+                                    const uint32_t* __restrict__ x_sums, int rows,
+                                    const void* b0, size_t sc0, size_t ws0, float* y0, int no0, int ns0, float os0, bool u4_0,
+                                    const void* b1, size_t sc1, size_t ws1, float* y1, int no1, int ns1, float os1, bool u4_1,
+                                    const void* b2, size_t sc2, size_t ws2, float* y2, int no2, int ns2, float os2, bool u4_2) {
+    int sb = int(blockIdx.x);
+    if (sb < ns0) {
+        exec_c64_souter_n8_2_tile_2048<FIXED_FULL>(u4_0, b0, sc0, ws0, y0, no0, os0, sb, rows, x_u32, x_scales, x_sums);
+    } else if ((sb -= ns0) < ns1) {
+        exec_c64_souter_n8_2_tile_2048<FIXED_FULL>(u4_1, b1, sc1, ws1, y1, no1, os1, sb, rows, x_u32, x_scales, x_sums);
+    } else if ((sb -= ns1) < ns2) {
+        exec_c64_souter_n8_2_tile_2048<FIXED_FULL>(u4_2, b2, sc2, ws2, y2, no2, os2, sb, rows, x_u32, x_scales, x_sums);
+    }
+}
+
+template <bool FIXED_FULL>
+__global__ void __launch_bounds__(128, 4)
+imma_mixed4_u4u8_souter_n8_2_kernel(const uint32_t* __restrict__ x_u32,
+                                    const float* __restrict__ x_scales,
+                                    const uint32_t* __restrict__ x_sums, int rows,
+                                    const void* b0, size_t sc0, size_t ws0, float* y0, int no0, int ns0, float os0, bool u4_0,
+                                    const void* b1, size_t sc1, size_t ws1, float* y1, int no1, int ns1, float os1, bool u4_1,
+                                    const void* b2, size_t sc2, size_t ws2, float* y2, int no2, int ns2, float os2, bool u4_2,
+                                    const void* b3, size_t sc3, size_t ws3, float* y3, int no3, int ns3, float os3, bool u4_3) {
+    int sb = int(blockIdx.x);
+    if (sb < ns0) {
+        exec_c64_souter_n8_2_tile_2048<FIXED_FULL>(u4_0, b0, sc0, ws0, y0, no0, os0, sb, rows, x_u32, x_scales, x_sums);
+    } else if ((sb -= ns0) < ns1) {
+        exec_c64_souter_n8_2_tile_2048<FIXED_FULL>(u4_1, b1, sc1, ws1, y1, no1, os1, sb, rows, x_u32, x_scales, x_sums);
+    } else if ((sb -= ns1) < ns2) {
+        exec_c64_souter_n8_2_tile_2048<FIXED_FULL>(u4_2, b2, sc2, ws2, y2, no2, os2, sb, rows, x_u32, x_scales, x_sums);
+    } else if ((sb -= ns2) < ns3) {
+        exec_c64_souter_n8_2_tile_2048<FIXED_FULL>(u4_3, b3, sc3, ws3, y3, no3, os3, sb, rows, x_u32, x_scales, x_sums);
+    }
+}
+#endif
+
 // Wave X88: Separate PERSIST128 kernel (keeps default mixed4_rN<2> loop-free!).
 __global__ void __launch_bounds__(256, 4)
 imma_mixed4_u4u8_prequant_r2_persist128_kernel(const uint32_t* __restrict__ x_u32,
@@ -20661,6 +20896,158 @@ imma_u8_router_shgate_preq_r4_kernel(const uint4* __restrict__ w64,
         }
     }
 }
+
+#if defined(__MUSA_BUILD__)
+// Wave X148 (O-24): Single-pass 4-Cluster (16 CTAs x 128T, V<=38, <=1056 B SMEM, 0-shfl, .has_barrier=true, 0-ULP)
+// native IMMA m16n8k16 Router + sh_gate for rows in [9..16] (eliminates 4x router weight re-reads!).
+static inline bool imma_musa_router_r16_imma_enabled() noexcept {
+    static const bool on = []() noexcept -> bool {
+        const char* v = std::getenv("HERD_MUSA_ROUTER_R16_IMMA");
+        if (!v || !v[0] || (v[0] == '0' && !v[1])) return false;
+        if (v[0] == '1' && !v[1]) return true;
+        std::fprintf(stderr, "[herd-musa] invalid HERD_MUSA_ROUTER_R16_IMMA='%s' (expected unset, 0, or 1)\n", v);
+        std::abort();
+    }();
+    return on;
+}
+
+template <bool SHGATE_BF16, bool FIXED_FULL>
+__global__ void __launch_bounds__(128, 4)
+imma_u8_router_shgate_imma_r16_kernel(const uint4* __restrict__ w64,
+                                      const float* __restrict__ w_scales,
+                                      const uint32_t* __restrict__ w_sums,
+                                      const void* __restrict__ w_shgate,
+                                      const float* __restrict__ xn_f32,
+                                      const uint32_t* __restrict__ x_u32,
+                                      const float* __restrict__ x_scales,
+                                      const uint32_t* __restrict__ x_sums,
+                                      float* __restrict__ rl_out,
+                                      float* __restrict__ sg_out,
+                                      float router_scale, int n_expert, int rows) {
+    const int sub_base = int(blockIdx.x); // 0..15 -> 16 experts/CTA = 256 experts!
+    const int lane = int(threadIdx.x);
+    __shared__ float s_sg[128];
+    __shared__ float s_sg8[8];
+
+    if (sub_base < rows) {
+        const float4* x4 = reinterpret_cast<const float4*>(xn_f32 + size_t(sub_base) * 2048u);
+        float acc = 0.0f;
+        if constexpr (SHGATE_BF16) {
+            const uint4* p4 = reinterpret_cast<const uint4*>(w_shgate);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int idx = lane * 2 + j;
+                const uint4 p = p4[idx];
+                const float4 xa = x4[idx * 2];
+                const float4 xb = x4[idx * 2 + 1];
+                acc = fmaf(__uint_as_float((p.x & 0xffffu) << 16), xa.x, acc);
+                acc = fmaf(__uint_as_float(p.x & 0xffff0000u),     xa.y, acc);
+                acc = fmaf(__uint_as_float((p.y & 0xffffu) << 16), xa.z, acc);
+                acc = fmaf(__uint_as_float(p.y & 0xffff0000u),     xa.w, acc);
+                acc = fmaf(__uint_as_float((p.z & 0xffffu) << 16), xb.x, acc);
+                acc = fmaf(__uint_as_float(p.z & 0xffff0000u),     xb.y, acc);
+                acc = fmaf(__uint_as_float((p.w & 0xffffu) << 16), xb.z, acc);
+                acc = fmaf(__uint_as_float(p.w & 0xffff0000u),     xb.w, acc);
+            }
+        } else {
+            const float4* w4 = reinterpret_cast<const float4*>(w_shgate);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float4 wv = w4[j * 128 + lane];
+                const float4 xv = x4[j * 128 + lane];
+                acc = fmaf(wv.x, xv.x, acc);
+                acc = fmaf(wv.y, xv.y, acc);
+                acc = fmaf(wv.z, xv.z, acc);
+                acc = fmaf(wv.w, xv.w, acc);
+            }
+        }
+        s_sg[lane] = acc;
+        __syncthreads();
+        if (lane < 8) {
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) s += s_sg[lane * 16 + j];
+            s_sg8[lane] = s;
+        }
+        __syncthreads();
+        if (lane == 0) {
+            sg_out[sub_base] = ((s_sg8[0] + s_sg8[1]) + (s_sg8[2] + s_sg8[3])) +
+                               ((s_sg8[4] + s_sg8[5]) + (s_sg8[6] + s_sg8[7]));
+        }
+    } else {
+        __syncthreads();
+        __syncthreads();
+    }
+
+    constexpr int k64 = 32;
+    const int b64 = sub_base >> 2;
+    const int sub0 = sub_base & 3;
+    const uint4* wp = w64 + (size_t(b64) * size_t(k64) * 4u + size_t(sub0)) * 64u + size_t(lane & 63);
+    const bool act_a = (lane < 64);
+    const bool act_b = (lane < 32);
+    const int b_c8 = lane >> 2;
+    const int b_k4 = lane & 3;
+
+    int32_t acc0 = 0, acc1 = 0;
+    uint4 wc = act_a ? wp[0] : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll 1
+    for (int kt = 0; kt < k64; ++kt) {
+        uint4 wn = (kt + 1 < k64 && act_a) ? wp[size_t(kt + 1) * 256u] : make_uint4(0u, 0u, 0u, 0u);
+#if defined(__MUSA_ARCH__)
+        int ax = int(wc.x), ay = int(wc.y), az = int(wc.z), aw = int(wc.w);
+        {
+            uint4 bc = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+            if (act_b && (FIXED_FULL || b_c8 < rows)) {
+                const uint32_t* xp = x_u32 + size_t(b_c8) * 512u + size_t(kt) * 16u + size_t(b_k4);
+                bc = make_uint4(xp[0], xp[4], xp[8], xp[12]);
+            }
+            int bx = int(bc.x), by = int(bc.y), bz = int(bc.z), bw = int(bc.w);
+            __musa_imma_m16n8k16_mma(&acc0, &ax, &bx, &acc0, 0, 0, 0, false, 0, 1);
+            __musa_imma_m16n8k16_mma(&acc0, &ay, &by, &acc0, 0, 0, 0, false, 0, 1);
+            __musa_imma_m16n8k16_mma(&acc0, &az, &bz, &acc0, 0, 0, 0, false, 0, 1);
+            __musa_imma_m16n8k16_mma(&acc0, &aw, &bw, &acc0, 0, 0, 0, false, 0, 1);
+        }
+        {
+            uint4 bc = make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+            const int xr = 8 + b_c8;
+            if (act_b && (FIXED_FULL || xr < rows)) {
+                const uint32_t* xp = x_u32 + size_t(xr) * 512u + size_t(kt) * 16u + size_t(b_k4);
+                bc = make_uint4(xp[0], xp[4], xp[8], xp[12]);
+            }
+            int bx = int(bc.x), by = int(bc.y), bz = int(bc.z), bw = int(bc.w);
+            __musa_imma_m16n8k16_mma(&acc1, &ax, &bx, &acc1, 0, 0, 0, false, 0, 1);
+            __musa_imma_m16n8k16_mma(&acc1, &ay, &by, &acc1, 0, 0, 0, false, 0, 1);
+            __musa_imma_m16n8k16_mma(&acc1, &az, &bz, &acc1, 0, 0, 0, false, 0, 1);
+            __musa_imma_m16n8k16_mma(&acc1, &aw, &bw, &acc1, 0, 0, 0, false, 0, 1);
+        }
+#else
+        (void)act_b; (void)b_c8; (void)b_k4;
+#endif
+        wc = wn;
+    }
+    const int r16 = lane >> 3;
+    const int c8 = lane & 7;
+    const int mr = sub_base * 16 + r16;
+    if (mr < n_expert) {
+        const float ws = w_scales[mr] * router_scale;
+        const uint32_t wsu = w_sums[mr];
+        constexpr uint32_t bias_c = 2048u * 16384u;
+        const size_t ldo = size_t(n_expert);
+        {
+            const int nr = c8;
+            const int nr_s = FIXED_FULL ? nr : ((nr < rows) ? nr : 0);
+            const int32_t d = static_cast<int32_t>(uint32_t(acc0) - ((wsu + x_sums[nr_s]) << 7) + bias_c);
+            if (FIXED_FULL || nr < rows) rl_out[size_t(nr) * ldo + size_t(mr)] = float(d) * (ws * x_scales[nr_s]);
+        }
+        {
+            const int nr = 8 + c8;
+            const int nr_s = FIXED_FULL ? nr : ((nr < rows) ? nr : 0);
+            const int32_t d = static_cast<int32_t>(uint32_t(acc1) - ((wsu + x_sums[nr_s]) << 7) + bias_c);
+            if (FIXED_FULL || nr < rows) rl_out[size_t(nr) * ldo + size_t(mr)] = float(d) * (ws * x_scales[nr_s]);
+        }
+    }
+}
+#endif
 
 // Wave X69-B: 128-CTA Router+ShGate for rows==2 (2 experts/CTA, 100% of 128 MPs, <=2048 B SMEM, 0-shfl, 0-ULP).
 // INLINE_QUANT=true: 1-launch inline quant (eliminates 2-CTA quant_compact_u8 micro-launch).
@@ -22661,7 +23048,19 @@ bool imma_quant_compact_u8(const float* x, const void* xq, int n_in, int rows,
         }
     } else {
 #if defined(__MUSA_BUILD__)
-        if (rows >= 2 && rows <= 4 && !w_smooth && (n_in == 2048 || n_in == 4096) &&
+        static const bool quant_r16_u32_on = []() noexcept -> bool {
+            const char* v = std::getenv("HERD_MUSA_QUANT_R16_U32");
+            if (!v || !v[0] || (v[0] == '0' && !v[1])) return false;
+            if (v[0] == '1' && !v[1]) return true;
+            std::fprintf(stderr, "[herd-musa] invalid HERD_MUSA_QUANT_R16_U32='%s' (expected unset, 0, or 1)\n", v);
+            std::abort();
+        }();
+        static const bool trunk_r34_quant_on = []() noexcept -> bool {
+            const char* v = std::getenv("HERD_MUSA_TRUNK_R34_FAST");
+            return v && v[0] == '1' && !v[1];
+        }();
+        if ((rows == 2 || ((rows == 3 || rows == 4) && trunk_r34_quant_on) || (rows >= 5 && rows <= 16 && quant_r16_u32_on)) &&
+            !w_smooth && (n_in == 2048 || n_in == 4096) &&
             ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(scratch)) & 15u) == 0 &&
             musa_quant_r2_u32_enabled()) {
             if (n_in == 2048) {
@@ -23379,6 +23778,42 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
                 ImmaCompactX qcx{};
                 if (!imma_quant_compact_u8(xn, nullptr, 2048, rows, x_scratch, x_scratch_bytes, stream, &qcx))
                     return false;
+                if (rows >= 9 && rows <= 16 && ((w_router.n_out & 15) == 0) && imma_musa_router_r16_imma_enabled()) {
+                    const unsigned grid16 = unsigned(w_router.n_out >> 4);
+                    if (rows == 16) {
+                        if (shgate_bf16) {
+                            imma_u8_router_shgate_imma_r16_kernel<true, true><<<grid16, 128, 0, s>>>(
+                                w64, w_scales, w_sums, w_shgate, xn,
+                                qcx.x_u32, qcx.x_scales, qcx.x_sums, rl_out, sg_out,
+                                router_scale, w_router.n_out, rows);
+                        } else {
+                            imma_u8_router_shgate_imma_r16_kernel<false, true><<<grid16, 128, 0, s>>>(
+                                w64, w_scales, w_sums, w_shgate, xn,
+                                qcx.x_u32, qcx.x_scales, qcx.x_sums, rl_out, sg_out,
+                                router_scale, w_router.n_out, rows);
+                        }
+                    } else {
+                        if (shgate_bf16) {
+                            imma_u8_router_shgate_imma_r16_kernel<true, false><<<grid16, 128, 0, s>>>(
+                                w64, w_scales, w_sums, w_shgate, xn,
+                                qcx.x_u32, qcx.x_scales, qcx.x_sums, rl_out, sg_out,
+                                router_scale, w_router.n_out, rows);
+                        } else {
+                            imma_u8_router_shgate_imma_r16_kernel<false, false><<<grid16, 128, 0, s>>>(
+                                w64, w_scales, w_sums, w_shgate, xn,
+                                qcx.x_u32, qcx.x_scales, qcx.x_sums, rl_out, sg_out,
+                                router_scale, w_router.n_out, rows);
+                        }
+                    }
+                    if (out_cx) {
+                        out_cx->x_u32 = qcx.x_u32;
+                        out_cx->x_scales = qcx.x_scales;
+                        out_cx->x_sums = qcx.x_sums;
+                        out_cx->n_in = 2048;
+                        out_cx->rows = rows;
+                    }
+                    return true;
+                }
                 if (shgate_bf16) {
                     imma_u8_router_shgate_preq_r4_kernel<true><<<dim3(grid_x, unsigned((rows + 3) / 4)), 256, 0, s>>>(
                         w64, w_scales, w_sums, w_shgate, xn,
@@ -27307,6 +27742,60 @@ bool imma_mixed_u4u8_decode_prequant(const ImmaGrMatDesc* mats, float* const* ys
         for (int i = 0; i < count; ++i) { om[i] = mats[i]; oy[i] = ys[i]; onb[i] = nb[i]; }
     }
     auto s = static_cast<cudaStream_t>(stream);
+#if defined(__MUSA_BUILD__)
+    if (cx.rows >= 9 && cx.rows <= 16 && count <= 4 && imma_musa_mixed_r16_souter_enabled()) {
+        const int ns[4] = {onb[0] * 4, onb[1] * 4, onb[2] * 4, onb[3] * 4};
+        const unsigned total_ns = unsigned(total_nb * 4);
+        if (count == 2) {
+            if (cx.rows == 16) {
+                imma_mixed2_u4u8_souter_n8_2_kernel<true><<<total_ns, 128, 0, s>>>(
+                    cx.x_u32, cx.x_scales, cx.x_sums, cx.rows,
+                    om[0].base, om[0].scales_off, om[0].wsums_off, oy[0], om[0].n_out, ns[0], om[0].out_scale, om[0].is_u4,
+                    om[1].base, om[1].scales_off, om[1].wsums_off, oy[1], om[1].n_out, ns[1], om[1].out_scale, om[1].is_u4);
+            } else {
+                imma_mixed2_u4u8_souter_n8_2_kernel<false><<<total_ns, 128, 0, s>>>(
+                    cx.x_u32, cx.x_scales, cx.x_sums, cx.rows,
+                    om[0].base, om[0].scales_off, om[0].wsums_off, oy[0], om[0].n_out, ns[0], om[0].out_scale, om[0].is_u4,
+                    om[1].base, om[1].scales_off, om[1].wsums_off, oy[1], om[1].n_out, ns[1], om[1].out_scale, om[1].is_u4);
+            }
+            return true;
+        }
+        if (count == 3) {
+            if (cx.rows == 16) {
+                imma_mixed3_u4u8_souter_n8_2_kernel<true><<<total_ns, 128, 0, s>>>(
+                    cx.x_u32, cx.x_scales, cx.x_sums, cx.rows,
+                    om[0].base, om[0].scales_off, om[0].wsums_off, oy[0], om[0].n_out, ns[0], om[0].out_scale, om[0].is_u4,
+                    om[1].base, om[1].scales_off, om[1].wsums_off, oy[1], om[1].n_out, ns[1], om[1].out_scale, om[1].is_u4,
+                    om[2].base, om[2].scales_off, om[2].wsums_off, oy[2], om[2].n_out, ns[2], om[2].out_scale, om[2].is_u4);
+            } else {
+                imma_mixed3_u4u8_souter_n8_2_kernel<false><<<total_ns, 128, 0, s>>>(
+                    cx.x_u32, cx.x_scales, cx.x_sums, cx.rows,
+                    om[0].base, om[0].scales_off, om[0].wsums_off, oy[0], om[0].n_out, ns[0], om[0].out_scale, om[0].is_u4,
+                    om[1].base, om[1].scales_off, om[1].wsums_off, oy[1], om[1].n_out, ns[1], om[1].out_scale, om[1].is_u4,
+                    om[2].base, om[2].scales_off, om[2].wsums_off, oy[2], om[2].n_out, ns[2], om[2].out_scale, om[2].is_u4);
+            }
+            return true;
+        }
+        if (count == 4) {
+            if (cx.rows == 16) {
+                imma_mixed4_u4u8_souter_n8_2_kernel<true><<<total_ns, 128, 0, s>>>(
+                    cx.x_u32, cx.x_scales, cx.x_sums, cx.rows,
+                    om[0].base, om[0].scales_off, om[0].wsums_off, oy[0], om[0].n_out, ns[0], om[0].out_scale, om[0].is_u4,
+                    om[1].base, om[1].scales_off, om[1].wsums_off, oy[1], om[1].n_out, ns[1], om[1].out_scale, om[1].is_u4,
+                    om[2].base, om[2].scales_off, om[2].wsums_off, oy[2], om[2].n_out, ns[2], om[2].out_scale, om[2].is_u4,
+                    om[3].base, om[3].scales_off, om[3].wsums_off, oy[3], om[3].n_out, ns[3], om[3].out_scale, om[3].is_u4);
+            } else {
+                imma_mixed4_u4u8_souter_n8_2_kernel<false><<<total_ns, 128, 0, s>>>(
+                    cx.x_u32, cx.x_scales, cx.x_sums, cx.rows,
+                    om[0].base, om[0].scales_off, om[0].wsums_off, oy[0], om[0].n_out, ns[0], om[0].out_scale, om[0].is_u4,
+                    om[1].base, om[1].scales_off, om[1].wsums_off, oy[1], om[1].n_out, ns[1], om[1].out_scale, om[1].is_u4,
+                    om[2].base, om[2].scales_off, om[2].wsums_off, oy[2], om[2].n_out, ns[2], om[2].out_scale, om[2].is_u4,
+                    om[3].base, om[3].scales_off, om[3].wsums_off, oy[3], om[3].n_out, ns[3], om[3].out_scale, om[3].is_u4);
+            }
+            return true;
+        }
+    }
+#endif
     auto launch_preq = [&](auto r_tag) {
         constexpr int R = decltype(r_tag)::value;
         const dim3 grid(unsigned(total_nb), unsigned((cx.rows + R - 1) / R));

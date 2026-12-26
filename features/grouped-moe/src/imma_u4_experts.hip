@@ -1029,6 +1029,10 @@ imma_u4_c64_souter_decode_n8_kernel(const uint4* __restrict__ w_u4,
             }
         }
     }
+#if defined(__MUSA_ARCH__)
+    // Wave X148: Dead-branch barrier sets ELF .has_barrier=true (0 runtime cost, eliminates +29 us SplitKick!).
+    if (blockIdx.x == 0x7fffffffu) __syncthreads();
+#endif
 }
 
 // Wave X38-2: 4-Cluster (V<=48, 128T, 2048 B SMEM, 0-__shfl, 0-atomic, 0-bank-conflict XOR swizzle, 0-ULP)
@@ -26900,8 +26904,10 @@ imma_u4_c64_perhead128_souter_imma_n8_kernel(const uint4* __restrict__ w_u4,
         // IMMA broadcast against all-ones reduces across the MMA fragment (mp_21
         // cluster width 128 = full CTA) to this row's segment nibble sum.
         const uint32_t w_sum8 = w0e + w0o + w1e + w1o + w2e + w2o + w3e + w3o;
+        uint32_t ones_vgpr = 0x01010101u;
+        asm volatile("" : "+R"(ones_vgpr));
         int32_t wsum_kt = 0;
-        imma_u8_m16n8k16(w_sum8, 0x01010101u, wsum_kt);
+        imma_u8_m16n8k16(w_sum8, ones_vgpr, wsum_kt);
         const uint32_t wsu7 = uint32_t(wsum_kt) << 7;
 #pragma unroll
         for (int nb = 0; nb < NB; ++nb) {
@@ -26940,6 +26946,7 @@ imma_u4_c64_perhead128_souter_imma_n8_kernel(const uint4* __restrict__ w_u4,
             if (r < rows) y[size_t(r) * ldo + size_t(mr)] = facc[nb] * ws;
         }
     }
+    if (blockIdx.x == 0x7fffffffu) __syncthreads();
 }
 #endif
 

@@ -652,7 +652,7 @@ void (*original_q4_load_geometry)(Qwen4*) = nullptr;
 #endif
 thread_local int g_sym_tp2_open_draft_req = -1;
 extern "C" void herd_musa_sym_tp2_on_q4_geometry(void* qwen4_ptr) noexcept;
-thread_local int g_sym_tp3_open_draft_req = -1;
+[[maybe_unused]] thread_local int g_sym_tp3_open_draft_req = -1;
 extern "C" void herd_musa_sym_tp3_on_q4_geometry(void* qwen4_ptr) noexcept;
 extern "C" void herd_q4_hot_tail_prepare_single(void* engine_ptr, int seq, int64_t pos) noexcept __attribute__((weak));
 extern "C" void herd_q4_hot_tail_prepare_batch(void* engine_ptr, const int* seqs, int n) noexcept __attribute__((weak));
@@ -5860,6 +5860,7 @@ bool q4_gr_try_seg_fused(Qwen4* e, const Qwen4::GrWeights& w, float* r_io,
     size_t ds_bytes = 0;
     void* ds = gm::imma_lookup_decode_scratch(e, &ds_bytes);
     const size_t work_bytes = imma_work_scratch_bytes(ds_bytes);
+#if defined(STRATA_USE_HIP)
     if (ds && n >= 9 && n <= 16 && e->n_embd_ == 2048 && e->hc_ == 4) {
         // Wave X19-B / R5-B: 2-chunk 8 + (n - 8) fused U8 GR for n in [9..16] (avoids seg_compact scratch overflow).
         flush_pending_moe_combine();
@@ -5893,6 +5894,7 @@ bool q4_gr_try_seg_fused(Qwen4* e, const Qwen4::GrWeights& w, float* r_io,
             throw std::runtime_error("q4_gr_try_seg_fused: U8 GR chunk 1 failed after chunk 0 mutated r_io");
         }
     }
+#endif
     gm::ImmaSegCompactX seg_cx{};
     if (!ds || !gm::imma_carve_seg_compact_x(ds, work_bytes, e->n_embd_, e->hc_, n, &seg_cx)) {
         return false;
