@@ -436,13 +436,13 @@ class TestBflaEnvAnchors(unittest.TestCase):
                                  f"R_BFLAENV_SITES: 头缺省行须恰 1 处 {hdr_line!r}")
         self.assertEqual(self.hdr.count(KMINS_LINE), 1,
                          "R_BFLAENV_SITES: kMinKeys=2048 行须恰 1 处")
-        # 精确计数基线（限 bfla_prefill.hip）：getenv 3 / env_int( 5 / bad_env( 4。
+        # 精确计数基线（限 bfla_prefill.hip）：getenv 3 / env_int( 6 / bad_env( 5。
         self.assertEqual(self.hip.count("std::getenv("), 3,
                          "R_BFLAENV_COUNT: std::getenv( 全文基线须为 3")
-        self.assertEqual(self.hip.count("env_int("), 5,
-                         "R_BFLAENV_COUNT: env_int( 全文基线须为 5（定义 1 + 调用 4）")
-        self.assertEqual(self.hip.count("bad_env("), 4,
-                         "R_BFLAENV_COUNT: bad_env( 全文基线须为 4（定义行 1 + 调用 3）")
+        self.assertEqual(self.hip.count("env_int("), 6,
+                         "R_BFLAENV_COUNT: env_int( 全文基线须为 6（定义 1 + 调用 5）")
+        self.assertEqual(self.hip.count("bad_env("), 5,
+                         "R_BFLAENV_COUNT: bad_env( 全文基线须为 5（定义行 1 + 调用 4）")
         self.assertEqual(self.hip.count('std::getenv("HERD_BFLA")'), 1,
                          "R_BFLAENV_COUNT: 总开关 getenv 基线须为 1")
         self.assertEqual(self.hip.count('std::getenv("HERD_BFLA_RATIO")'), 1,

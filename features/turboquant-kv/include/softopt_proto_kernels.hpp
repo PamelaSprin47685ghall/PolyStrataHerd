@@ -39,6 +39,18 @@ inline bool parse_env_bool_failclosed(const char* name) {
     std::abort();
 }
 
+// Fail-closed boolean env parser matching HERD_BFLA semantics (0/off/none, 1/on).
+inline bool parse_env_bool_onoff_failclosed(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v || std::strcmp(v, "0") == 0 ||
+        std::strcmp(v, "off") == 0 || std::strcmp(v, "none") == 0) return false;
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0) return true;
+    std::fprintf(stderr,
+                 "[softopt_proto] FATAL: invalid value '%s' for %s (expected 0/off/none or 1/on)\n",
+                 v, name);
+    std::abort();
+}
+
 // Fail-closed float parser for HERD_BFLA_RD_TAU in (0.5, 1.0).
 inline float parse_env_tau_failclosed(const char* name, float def_val) {
     const char* v = std::getenv(name);
@@ -65,7 +77,7 @@ inline Config load_config_from_env() {
     Config c{};
     c.gdn_int8_ef_mp = parse_env_bool_failclosed("HERD_GDN_INT8_EF_MP");
     c.saw_k6v2 = parse_env_bool_failclosed("HERD_SAW_K6V2");
-    c.bfla_rd_comp = parse_env_bool_failclosed("HERD_BFLA_RD_COMP");
+    c.bfla_rd_comp = parse_env_bool_onoff_failclosed("HERD_BFLA_RD_COMP");
     c.bfla_rd_tau = parse_env_tau_failclosed("HERD_BFLA_RD_TAU", 0.96f);
     return c;
 }

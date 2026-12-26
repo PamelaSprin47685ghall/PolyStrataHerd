@@ -122,7 +122,7 @@ def load(folder, mode):
             args[5:] == ['--layer-split', '14,27', '--max-context', '4096', '--batch', '2', '--batch-mtp', '--serve'],
             'expected an unprofiled TP3 B=2 MTP serve command')
     require(env['HERD_ROCM_SYM_TP3'] == env['HERD_MUSA_BGEN_PROF'] == '1' and
-            env['HERD_ROCM_TP3_EXP_ROT'] == env['HERD_ROCM_TP3_SHARED_BAL'] == '0' and
+            env['HERD_ROCM_TP3_SHARED_BAL'] == '0' and
             env[PP] == str(int(mode == 'pp')) and (DUMP in env) == (mode == 'dump'), 'wrong measurement mode')
     require(rec['rc'] == 0 and 'the engine ends (exit code 0)' in err and
             not re.search(r'FATAL|fallback-trio|timed out|\btimeout\b', err, re.I) and

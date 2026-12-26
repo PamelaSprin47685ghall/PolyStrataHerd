@@ -135,24 +135,29 @@ elseif(HERD_FEATURE_TURBOQUANT_KV_ENABLED)
         set(_quality_engine_sources)
         foreach(_source IN LISTS _poly_sources)
             if(NOT _source STREQUAL "src/poly/main.cpp")
-                list(APPEND _quality_engine_sources "${HERD_UPSTREAM_ENGINE_DIR}/${_source}")
+                set(_abs_source "${HERD_UPSTREAM_ENGINE_DIR}/${_source}")
+                list(APPEND _quality_engine_sources "${_abs_source}")
+                if(_source MATCHES "\\.cu$")
+                    set_source_files_properties("${_abs_source}" PROPERTIES LANGUAGE HIP)
+                endif()
             endif()
         endforeach()
-        set_source_files_properties(
-            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels.cu
-            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels_dsv4.cu
-            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/inkling2.cu
-            PROPERTIES LANGUAGE HIP)
         add_executable(herd-sage-logits tests/sage_logits.cpp ${_quality_engine_sources})
         # The private C++ engine objects need the same Dobby entry layout as
         # the service. In particular, CET must not precede the lin_pair pad.
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$" AND NOT MSVC)
             target_compile_options(herd-sage-logits PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fcf-protection=none>)
         endif()
+        set(_sage_logits_hook_opts "-fno-inline;-fpatchable-function-entry=16")
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            list(APPEND _sage_logits_hook_opts "-fno-ipa-cp;-fno-ipa-sra;-fno-ipa-icf")
+        endif()
         set_source_files_properties(
             ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/engine.cpp
             ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/qwen35.cpp
-            PROPERTIES COMPILE_OPTIONS "-fno-inline;-fpatchable-function-entry=16")
+            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/qwen4.cpp
+            ${HERD_UPSTREAM_ENGINE_DIR}/src/poly/inkling2.cpp
+            PROPERTIES COMPILE_OPTIONS "${_sage_logits_hook_opts}")
         target_include_directories(herd-sage-logits PRIVATE ${HERD_UPSTREAM_ENGINE_DIR}/src/poly
                                                           ${HERD_UPSTREAM_ENGINE_DIR}/include)
         target_link_libraries(herd-sage-logits PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant

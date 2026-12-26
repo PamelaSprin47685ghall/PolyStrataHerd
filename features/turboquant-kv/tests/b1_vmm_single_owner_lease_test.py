@@ -647,16 +647,15 @@ class B1VmmSingleOwnerLeaseTest(unittest.TestCase):
         )
 
     def test_r6_tp3_draft_parallel_prologue_no_raw_tls_rows_capture(self) -> None:
-        overlay_path = REPO_ROOT / "features/grouped-moe/tests/rocm_tp3_draft_commit_overlay.py"
-        if not overlay_path.is_file():
-            self.skipTest("optional local TP3 draft-commit overlay not present in checkout")
-        txt = overlay_path.read_text(encoding="utf-8")
+        seams_path = REPO_ROOT / "features/grouped-moe/src/seams.cpp"
+        self.assertTrue(seams_path.is_file(), "mainline features/grouped-moe/src/seams.cpp must exist")
+        txt = seams_path.read_text(encoding="utf-8")
         m = re.search(
             r"const bool parallel_prologue = sym_tp3_draft_parallel_prologue_enabled\(\);"
             r"([\s\S]*?)if \(parallel_prologue\)",
             txt,
         )
-        self.assertIsNotNone(m, "Could not locate prepare_draft_rank prologue block in overlay")
+        self.assertIsNotNone(m, "Could not locate prepare_draft_rank prologue block in seams.cpp")
         assert m is not None
         block = m.group(1)
         self.assertRegex(

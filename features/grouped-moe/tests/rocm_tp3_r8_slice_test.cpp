@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
@@ -14,7 +13,7 @@ namespace {
 using namespace tp3_r8;
 using Offsets = std::array<int32_t, 257>;
 constexpr uint32_t poison = 0xffc12345u;
-static_assert(sizeof(Plan) == 600 && capacity == 149);
+static_assert(sizeof(Plan) == 1276 && tp3_capacity == 149 && capacity == 318);
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -35,9 +34,10 @@ struct Guarded {
 
 // Model the 256-thread scan separately from descriptor emission. Deliberately
 // emit out of order: a thread cannot assume its predecessor has run.
-Plan exercise(const Offsets& offsets, int n, int rem, int stride) {
+Plan exercise(const Offsets& offsets, int n, int rem, int owner_stride, int emit_step) {
     Guarded g;
     auto& p = g.plan;
+    const int cap = stride_capacity(owner_stride);
     std::array<uint32_t, 257> prefix{};
     for (int e = 0; e < 256; ++e) {
         const int c = offsets[e + 1] - offsets[e];
@@ -45,12 +45,13 @@ Plan exercise(const Offsets& offsets, int n, int rem, int stride) {
         check(int(prefix[e + 1] & 65535) == offsets[e + 1], "scan changed original offsets");
     }
     for (int t = 0; t < 256; ++t) {
-        const int e = (255 + t * stride) & 255;
-        check(emit(p, e, prefix[e], prefix[e + 1] - prefix[e]), "legal bucket rejected");
+        const int e = (255 + t * emit_step) & 255;
+        check(emit(p, e, prefix[e], prefix[e + 1] - prefix[e], cap), "legal bucket rejected");
     }
     g.guards();
     p.count = prefix.back() >> 16;
-    check(p.count <= capacity && valid(p, offsets.data(), n, rem), "invalid generated plan");
+    check(p.count <= unsigned(max_tasks(n, rem, owner_stride)) &&
+          valid(p, offsets.data(), n, rem, owner_stride), "invalid generated plan");
     for (unsigned i = p.count; i < capacity; ++i) check(p.words[i] == poison, "inactive task written");
 
     // Walk the original R8 groups. Verify the descriptor protocol independently
@@ -63,7 +64,8 @@ Plan exercise(const Offsets& offsets, int n, int rem, int stride) {
             check(next < p.count, "lost bucket tail");
             const uint32_t word = p.words[next++];
             const Task task = decode(word);
-            check(task.expert == e && task.start == pos && e % 3 == rem, "wrong task location");
+            check(task.expert == e && task.start == pos &&
+                  (owner_stride == 1 || e % owner_stride == rem), "wrong task location");
             check(task.end == std::min(pos + 128, end), "not a maximal 128-row slice");
             check(word == (unsigned(e) | (unsigned(pos) << 8) | (unsigned(task.end - pos - 1) << 21)),
                   "bad task layout");
@@ -77,58 +79,73 @@ Plan exercise(const Offsets& offsets, int n, int rem, int stride) {
     return p;
 }
 
-void synthetic(int n, int rem) {
+void synthetic(int n, int rem, int owner_stride) {
     Offsets off{};
-    check(!exercise(off, n, rem, 255).count, "empty rank published work");
-    for (int size : {0, 1, 4, 7, 8, 9, 127, 128, 129, n}) {
+    check(!exercise(off, n, rem, owner_stride, 255).count, "empty rank published work");
+    const int lead = std::min(7, n);
+    for (int raw_size : {0, 1, 4, 7, 8, 9, 127, 128, 129, n}) {
+        const int size = std::min(raw_size, n);
+        if (lead + size > n * 8) continue;
         // Force a non-aligned start even for 128-row chunks.
-        for (int i = 1; i <= 256; ++i) off[i] = (i > rem ? 7 : 0) + (i > rem + 3 ? size : 0);
-        const auto p = exercise(off, n, rem, 255);
-        check(p.count == 1u + unsigned((size + 127) / 128), "wrong task count at boundary");
+        for (int i = 1; i <= 256; ++i)
+            off[i] = (i > rem ? lead : 0) + (i > rem + owner_stride ? size : 0);
+        const auto p = exercise(off, n, rem, owner_stride, 255);
+        check(p.count == unsigned((lead + 127) / 128) + unsigned((size + 127) / 128),
+              "wrong task count at boundary");
     }
     // One slot per owned expert, then complete 128-slot increments. This is
     // attainable: assign consecutive occurrences to cyclic rows. No expert
     // appears twice in a row and every row has exactly eight distinct IDs.
-    const int owned = rem ? 85 : 86;
-    const int extra = 8 * n - owned;
-    for (int e = 0; e < 256; ++e) {
-        int c = 0;
-        if (e % 3 == rem) {
-            c = e / 3 < extra / 128 ? 129 : 1;
-            if (e / 3 == owned - 1) c += extra % 128;
+    const int owned = owned_experts(rem, owner_stride);
+    const int rr = 8 * n;
+    if (rr >= owned && n >= 129) {
+        const int extra = rr - owned;
+        const int full_128 = extra / 128;
+        const int rem_slots = extra % 128;
+        for (int e = 0; e < 256; ++e) {
+            int c = 0;
+            if (owner_stride == 1 || e % owner_stride == rem) {
+                const int ord = (owner_stride == 1) ? e : (e / owner_stride);
+                c = 1 + (ord < full_128 ? 128 : 0);
+                if (ord == owned - 1) c += rem_slots;
+            }
+            off[e + 1] = off[e] + c;
         }
-        off[e + 1] = off[e] + c;
-    }
-    const auto p = exercise(off, n, rem, 73);
-    check(off.back() == n * 8 && p.count == unsigned((n == 1024 ? 148 : 146) + (rem == 0)),
-          "worst-case task count");
-    auto rejects = [&](const Plan& test, const Offsets& tab) {
-        check(!valid(test, tab.data(), n, rem), "corrupt plan accepted");
-    };
-    for (uint32_t count : {0u, p.count - 1, p.count + 1, UINT32_MAX}) {
-        auto bad = p;
-        bad.count = count;
-        rejects(bad, off);
-    }
-    for (unsigned idx : {0u, 1u, p.count - 1})
-        for (unsigned bit = 0; bit < 32; ++bit) {
+        const auto p = exercise(off, n, rem, owner_stride, 73);
+        check(off.back() == rr && p.count == unsigned(max_tasks(n, rem, owner_stride)),
+              "worst-case task count");
+        auto rejects = [&](const Plan& test, const Offsets& tab) {
+            check(!valid(test, tab.data(), n, rem, owner_stride), "corrupt plan accepted");
+        };
+        for (uint32_t count : {0u, p.count - 1, p.count + 1, UINT32_MAX}) {
             auto bad = p;
-            bad.words[idx] ^= 1u << bit;
+            bad.count = count;
             rejects(bad, off);
         }
-    auto swapped = p;
-    std::swap(swapped.words[0], swapped.words[1]);
-    rejects(swapped, off);
-    for (int i : {0, 1, 128, 255, 256}) {
-        auto bad = off;
-        ++bad[i];
-        rejects(p, bad);
-        bad[i] = -1;
-        rejects(p, bad);
+        for (unsigned idx : {0u, 1u, p.count - 1})
+            for (unsigned bit = 0; bit < 32; ++bit) {
+                auto bad = p;
+                bad.words[idx] ^= 1u << bit;
+                rejects(bad, off);
+            }
+        auto swapped = p;
+        std::swap(swapped.words[0], swapped.words[1]);
+        rejects(swapped, off);
+        for (int i : {0, 1, 128, 255, 256}) {
+            auto bad = off;
+            ++bad[i];
+            rejects(p, bad);
+            bad[i] = -1;
+            rejects(p, bad);
+        }
+        if (owner_stride == 3) {
+            check(!valid(p, off.data(), n, (rem + 1) % 3, 3), "wrong rank accepted");
+        }
     }
-    check(!valid(p, off.data(), n, (rem + 1) % 3), "wrong rank accepted");
     Guarded g;
-    check(!emit(g.plan, rem, (capacity - 1u) << 16, contribution(129)), "overflowing slice accepted");
+    const int cap = stride_capacity(owner_stride);
+    check(!emit(g.plan, rem, unsigned(cap - 1) << 16, contribution(129), cap),
+          "overflowing slice accepted");
     g.guards();
 }
 
@@ -137,7 +154,8 @@ void read_words(std::ifstream& in, int32_t* dst, size_t count) {
 }
 
 void recorded(const std::string& dir) {
-    static_assert(std::endian::native == std::endian::little);
+    const uint16_t endian_probe = 1;
+    check(*reinterpret_cast<const uint8_t*>(&endian_probe) == 1, "little-endian required");
     std::array<std::ifstream, 3> input;
     for (int rank = 0; rank < 3; ++rank) {
         input[rank].open(dir + "/pp" + std::to_string(rank) + ".bin", std::ios::binary);
@@ -177,7 +195,7 @@ void recorded(const std::string& dir) {
                     check(x >= 0 && x < n * 8 && ids[x] == e && tok[i] == x / 8 && !visited[x], "bad gather/scatter");
                     visited[x] = true;
                 }
-            total += exercise(off, n, rem, 73).count;
+            total += exercise(off, n, rem, 3, 73).count;
         }
         check(std::all_of(owners.begin(), owners.end(), [](int k) { return k == 1; }), "missing or duplicate owner");
     }
@@ -189,8 +207,10 @@ void recorded(const std::string& dir) {
 int main(int argc, char** argv) {
     try {
         check(argc <= 2, "usage: slice-test [DIR]");
-        for (int n : {991, 1024})
-            for (int rem = 0; rem < 3; ++rem) synthetic(n, rem);
+        for (int n : {1, 7, 8, 9, 127, 128, 129, 513, 991, 1024}) {
+            for (int rem = 0; rem < 3; ++rem) synthetic(n, rem, 3);
+            synthetic(n, 0, 1);
+        }
         if (argc == 2) recorded(argv[1]);
         std::puts("PASS: slice boundaries, R8 groups, rank ownership, capacity and corruption");
     } catch (const std::exception& e) {

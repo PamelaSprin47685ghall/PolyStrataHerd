@@ -92,7 +92,15 @@ def main():
             continue
         assert res.returncode == 2 and res.stdout == "", (name, res.returncode, res.stderr)
         assert "usage:" in res.stderr, (name, res.stderr)
-        assert res.stderr[res.stderr.index("usage:"):] == plain_usage, (name, "usage text diverged")
+        usage_tail = res.stderr[res.stderr.index("usage:"):]
+        if "stable-checkpoint" in (mods or "").split(","):
+            assert usage_tail.startswith(plain_usage), (name, "usage text diverged")
+            rem = usage_tail[len(plain_usage):]
+            assert rem in ("", "[herd] stable-checkpoint: live_blocks=0 parked_bytes=0\n"), (
+                name, "unexpected trailing stderr after usage", rem
+            )
+        else:
+            assert usage_tail == plain_usage, (name, "usage text diverged")
         for needle in needles:
             assert needle in res.stderr, (name, needle, res.stderr)
 

@@ -131,6 +131,10 @@ def _eval_musa_cond(expr: str) -> Optional[bool]:
         return True
     if e in ("!defined(__MUSA_BUILD__)", "!defined__MUSA_BUILD__", "!__MUSA_BUILD__"):
         return False
+    if e in ("defined(__HIP_PLATFORM_AMD__)", "defined__HIP_PLATFORM_AMD__", "__HIP_PLATFORM_AMD__"):
+        return False
+    if e in ("!defined(__HIP_PLATFORM_AMD__)", "!defined__HIP_PLATFORM_AMD__", "!__HIP_PLATFORM_AMD__"):
+        return True
     if "__MUSA_BUILD__" in e:
         # Conservative handling for compound expressions:
         #   A || defined(__MUSA_BUILD__) -> True

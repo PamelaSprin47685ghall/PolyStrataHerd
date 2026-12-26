@@ -359,6 +359,8 @@ bool vmm_engine_enabled(const Engine* e) {
     return (e->opt_.batch == 0 || is_saw4()) && vmm_active();
 }
 
+void on_engine_vmm_swap(Engine* cur);
+
 using Cover = void (*)(Engine*, int64_t);
 Cover original_cover = nullptr;
 using VmmSettle = void (*)(Engine*);
@@ -389,7 +391,7 @@ void vmm_map_turbo(Engine* e, Engine::Mapped& map, size_t bytes, size_t piece, c
 
 void cover_turbo(Engine* e, int64_t end) {
     herd::turbo_kv::b1_vmm::reclaim_on_cover(e, [](Engine* cur) {
-        herd::turbo_kv::qwen4_hip::on_vmm_swap(cur);
+        on_engine_vmm_swap(cur);
     });
     // Native load() maps every reserved KV byte if it fits after expert fill.
     // On the sparse path that estimate includes only scales: codes are not
@@ -521,6 +523,54 @@ VmmSlotSet* vmm_find(const Engine* e, int slot) {
     auto& table = vmm_table();
     auto it = table.find(BflaSlotKey{e, slot});
     return it == table.end() ? nullptr : it->second;
+}
+void reset_qwen35_slot_state(Engine* cur, int seq) {
+    auto* q = dynamic_cast<Qwen35*>(cur);
+    if (!q) return;
+    if (bfla_cfg().enabled) {
+        if (auto* set = bfla_find(q, seq)) {
+            set->prompt.reset();
+            for (auto& idx : set->layers) idx.reset();
+        }
+    }
+    if (hachi_cfg().enabled) {
+        if (auto* set = hachi_find(q, seq)) hachi_reset_slot(*set, q->opt_.batch != 0);
+    }
+}
+void b1_vmm_swap_planes(Engine* cur, int a, int b, bool unmap_target) {
+    auto* q = dynamic_cast<Qwen35*>(cur);
+    if (!q || !vmm_engine_enabled(q) || a < 0 || b < 0) return;
+    auto& sa = vmm_begin(q, a);
+    auto& sb = vmm_begin(q, b);
+    if (unmap_target) {
+        for (auto& lp : sb.layers) lp.release();
+    }
+    sa.parked.clear();
+    sb.parked.clear();
+    std::swap(sa.layers, sb.layers);
+}
+void b1_vmm_unmap_seq_planes(Engine* cur, int seq) {
+    auto* q = dynamic_cast<Qwen35*>(cur);
+    if (!q || !vmm_engine_enabled(q) || seq < 0) return;
+    if (auto* vs = vmm_find(q, seq)) {
+        for (auto& lp : vs->layers) lp.release();
+        vs->parked.clear();
+    }
+}
+void on_engine_vmm_swap(Engine* cur) {
+    herd::turbo_kv::qwen4_hip::on_vmm_swap(cur);
+    if (dynamic_cast<Qwen35*>(cur)) {
+        reset_qwen35_slot_state(cur, 0);
+        reset_qwen35_slot_state(cur, 1);
+    }
+}
+void on_engine_b1_copy_seq(Engine* cur, int from, int to) {
+    herd::turbo_kv::qwen4_hip::on_vmm_swap(cur);
+    herd::turbo_kv::qwen4_hip::on_copy_seq(cur, from, to);
+    if (dynamic_cast<Qwen35*>(cur)) {
+        reset_qwen35_slot_state(cur, from);
+        reset_qwen35_slot_state(cur, to);
+    }
 }
 // Sequence 0 is the server's admission sequence. Its dense codes can be
 // parked while other slots decode, but it remains a valid prefix source.
@@ -853,14 +903,36 @@ void advance_hachi_epoch(Qwen35* e) {
 // down the stream, ensuring zero process-lifetime VRAM leaks.
 void* original_qwen35_dtor = nullptr;
 void qwen35_dtor_turbo(Qwen35* e) {
-    if (e->opt_.batch != 0 && hachi_cfg().enabled && e->st_) {
-        ck(cudaStreamSynchronize(cs(e->st_)), "Hachi batch teardown");
-        // HIP executables can retain allocations mapped by these nodes. Retire
-        // them before releasing their slot banks/VA, not at the end of ~Engine.
-        for (void* graph : e->graphs_)
-            ck(cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(graph)), "Hachi batch graph teardown");
-        e->graphs_.clear();
+    if (!e) {
+        if (original_qwen35_dtor)
+            reinterpret_cast<void (*)(Qwen35*)>(original_qwen35_dtor)(e);
+        return;
     }
+    int prev_dev = -1;
+    if (cudaGetDevice(&prev_dev) != cudaSuccess) prev_dev = -1;
+    for (Engine* cur = e->next_.get(); cur != nullptr; cur = cur->next_.get()) {
+        (void)cudaSetDevice(cur->device_);
+        if (cur->st_) (void)cudaStreamSynchronize(cs(cur->st_));
+    }
+    (void)cudaSetDevice(e->device_);
+    if (e->st_) (void)cudaStreamSynchronize(cs(e->st_));
+    // Retire all captured graphs before releasing VMM/BFLA/Hachi state, regardless of
+    // batch mode or whether Hachi is currently enabled.
+    if (e->st_ && (!e->graphs_.empty() || !e->step_passes_.empty() || !e->rec_made_.empty())) {
+        try {
+            ++e->rec_call_;
+            e->drop_recordings();
+            e->trim_step_graphs(0, true);
+        } catch (...) {
+        }
+        for (void* graph : e->graphs_)
+            if (graph) (void)cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(graph));
+        e->graphs_.clear();
+        e->step_passes_.clear();
+        e->rec_made_.clear();
+        (void)cudaGetLastError();
+    }
+    herd::turbo_kv::b1_vmm::release_engine(e);
     vmm_release_engine(e);
     release_engine_bfla_hachi(e);
     for (auto& b : e->blocks_) {
@@ -871,6 +943,7 @@ void qwen35_dtor_turbo(Qwen35* e) {
             b.v_scales = nullptr;
         }
     }
+    if (prev_dev >= 0 && prev_dev != e->device_) (void)cudaSetDevice(prev_dev);
     if (original_qwen35_dtor)
         reinterpret_cast<void (*)(Qwen35*)>(original_qwen35_dtor)(e);
 }
@@ -882,7 +955,7 @@ void reset_turbo(Engine* base) {
     const bool is_top = (reset_depth == 0);
     if (is_top) {
         herd::turbo_kv::b1_vmm::release_on_reset(base, [](Engine* cur) {
-            herd::turbo_kv::qwen4_hip::on_vmm_swap(cur);
+            on_engine_vmm_swap(cur);
         });
     }
     struct ResetDepthGuard {
@@ -934,8 +1007,7 @@ void copy_seq_turbo(Engine* base, int from, int to) {
             base, from, to,
             [](Engine*, int, int64_t) {},
             [&](Engine* cur) {
-                herd::turbo_kv::qwen4_hip::on_vmm_swap(cur);
-                herd::turbo_kv::qwen4_hip::on_copy_seq(cur, from, to);
+                on_engine_b1_copy_seq(cur, from, to);
             });
         if (moved) return;
     }
@@ -2075,13 +2147,12 @@ void run_attn(Qwen35* e, Block& b, int il, int64_t pos, int n, bool whole) {
             host_routes.resize(groups);
             ck(cudaMemsetAsync(routes, 0, route_bytes, cs(e->st_)), "BFLA group routes");
             bool any_sparse = false;
-            static const auto proto_cfg = herd::softopt_proto::load_config_from_env();
-            if (proto_cfg.bfla_rd_comp) {
+            if (cfg.rd_comp) {
                 static std::atomic<bool> rd_traced{false};
                 if (bfla_trace() && !rd_traced.exchange(true, std::memory_order_relaxed)) {
                     std::fprintf(stderr,
                                  "[herd] turboquant-kv: BFLA RD-comp gate active tau=%.4f\n",
-                                 proto_cfg.bfla_rd_tau);
+                                 cfg.rd_tau);
                 }
             }
             for (int i = 0; i < groups; ++i) {
@@ -2245,9 +2316,11 @@ void save_card_rows(Qwen35* e,int64_t first,int64_t n,uint8_t* dst) {
         throw std::logic_error("turboquant-kv save_rows: rows outside context");
     ck(cudaStreamSynchronize(cs(e->st_)), "turboquant-kv save rows");
     if (!n) return;
+    const int src_seq = herd::turbo_kv::b1_vmm::save_source_seq(e, first, n);
     if (vmm_engine_enabled(e)) {
-        auto* vset = vmm_find(e, e->bound());
-        if (vset && vset->parked.rows) restore_parked_codes(e, *vset, vset->parked.rows);
+        auto* vset = vmm_find(e, src_seq);
+        if (vset && vset->parked.rows && src_seq == e->bound())
+            restore_parked_codes(e, *vset, vset->parked.rows);
         for (size_t il = 0; il < e->blocks_.size(); ++il) {
             const auto& b = e->blocks_[il];
             if (b.gdn || !e->runs(int(il)) || !b.k_codes) continue;
@@ -2269,7 +2342,22 @@ void save_card_rows(Qwen35* e,int64_t first,int64_t n,uint8_t* dst) {
     for (size_t il=0;il<e->blocks_.size();++il) {
         const auto& b=e->blocks_[il];
         if (b.gdn || !e->runs(int(il)) || !b.k_codes) continue;
-        copy(b.k_codes,k); copy(b.k_scales,ks); copy(b.v_codes,v); copy(b.v_scales,vs);
+        if (src_seq == e->bound()) {
+            copy(b.k_codes,k); copy(b.k_scales,ks); copy(b.v_codes,v); copy(b.v_scales,vs);
+        } else {
+            const int8_t* kc = b.k_codes;
+            const int8_t* vc = b.v_codes;
+            if (vmm_engine_enabled(e)) {
+                auto* vset = vmm_find(e, src_seq);
+                if (!vset || il >= vset->layers.size()) throw std::logic_error("turboquant-kv save_rows: missing VMM source slot");
+                kc = static_cast<const int8_t*>(vset->layers[il].k_codes.data());
+                vc = static_cast<const int8_t*>(vset->layers[il].v_codes.data());
+            }
+            copy(kc, k);
+            copy(b.k_scales ? e->seq_buf(src_seq, b.k_scales) : nullptr, ks);
+            copy(vc, v);
+            copy(b.v_scales ? e->seq_buf(src_seq, b.v_scales) : nullptr, vs);
+        }
     }
 }
 void load_extra(Qwen35* e, const uint8_t*, int64_t pos) {
@@ -2321,6 +2409,11 @@ void load_card_rows(Qwen35* e,const uint8_t* src,int64_t from,int64_t count,int6
                 throw std::runtime_error("turboquant-kv: SAW archive corruption (scale or reserved code) before restore; 0 bytes copied");
             q += plane_step;
         }
+    }
+    if (n > 0) {
+        herd::turbo_kv::b1_vmm::reclaim_on_load_state(e, first + n, [](Engine* cur) {
+            on_engine_vmm_swap(cur);
+        });
     }
     if (vmm_engine_enabled(e) && n > 0) {
         auto* set = vmm_find(e, e->bound());
@@ -2374,6 +2467,7 @@ int register_seams() {
         std::fputc('\n', stderr);
         return 0;
     }
+    herd::turbo_kv::b1_vmm::set_vmm_plane_hooks(&b1_vmm_swap_planes, &b1_vmm_unmap_seq_planes);
     const int cache_seam = herd::qwen35_cache::register_allocator(
         "turboquant-kv", "turboquant-kv.alloc_caches", &alloc_caches_kv, true);
     struct Entry { const char* name; const char* symbol; void* replacement; };
@@ -2515,18 +2609,21 @@ void preflight() {
         }
     }
     // Isolated 3-gate prototype switches (default OFF, fail-closed on invalid values).
-    const auto proto_cfg = herd::softopt_proto::load_config_from_env();
-    if (proto_cfg.saw_k6v2 && tq_kv() != TqKv::kSaw4K4V) {
+    // Parse only the switches owned by this preflight; bfla_cfg() is the single
+    // source for HERD_BFLA_RD_COMP/HERD_BFLA_RD_TAU above.
+    const bool proto_k6v2 = herd::softopt_proto::parse_env_bool_failclosed("HERD_SAW_K6V2");
+    (void)herd::softopt_proto::parse_env_bool_failclosed("HERD_GDN_INT8_EF_MP");
+    if (proto_k6v2 && tq_kv() != TqKv::kSaw4K4V) {
         std::fprintf(stderr,
                      "[herd] turboquant-kv: HERD_SAW_K6V2=1 requires HERD_TQ_KV=saw4k4v\n");
         std::abort();
     }
-    if (proto_cfg.saw_k6v2 && fp16_kv) {
+    if (proto_k6v2 && fp16_kv) {
         std::fprintf(stderr,
                      "[herd] turboquant-kv: HERD_SAW_K6V2=1 is incompatible with HERD_ROCM_QSA_FP16_KV=1\n");
         std::abort();
     }
-    if (proto_cfg.saw_k6v2) {
+    if (proto_k6v2) {
         const auto k6v2_layout = herd::turbo_kv::describe(
             herd::turbo_kv::Format::saw_h128_k6v2_asym_g32_v1, 2, herd::turbo_kv::k6v2::kHeadDim);
         if (!k6v2_layout || k6v2_layout->planes.row_bytes() != herd::turbo_kv::k6v2::row_bytes(2)) {
@@ -2543,7 +2640,7 @@ void preflight() {
                          k6v2_layout->planes.row_bytes());
         }
     }
-    if (proto_cfg.bfla_rd_comp && !bfla_cfg().enabled) {
+    if (bfla_cfg().rd_comp && !bfla_cfg().enabled) {
         std::fprintf(stderr,
                      "[herd] turboquant-kv: HERD_BFLA_RD_COMP=1 requires HERD_BFLA=1\n");
         std::abort();

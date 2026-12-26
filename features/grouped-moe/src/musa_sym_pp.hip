@@ -3785,7 +3785,11 @@ bool sym_pp_dev_embed_from_pick(int dev, const void* src_pick_likeliest, float* 
 __global__ void __launch_bounds__(32)
 sym_pp_graph_ts_kernel(uint64_t* ts_buf, int idx) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        ts_buf[idx] = static_cast<uint64_t>(wall_clock64());
+#else
         ts_buf[idx] = static_cast<uint64_t>(clock64());
+#endif
     }
 #if defined(__MUSA_ARCH__)
     // Wave X83: Keep .has_barrier=true so profiling marks do not inject ~29 us 0->1 barrier-mode flushes.

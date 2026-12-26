@@ -21,7 +21,7 @@ void require(bool ok, const char *what) {
 template<class T> struct Device {
     T *p=nullptr;
     explicit Device(size_t n) { check(hipMalloc(reinterpret_cast<void **>(&p),n*sizeof(T)),"hipMalloc"); }
-    ~Device() { if (p) hipFree(p); }
+    ~Device() { if (p) (void)hipFree(p); }
     Device(const Device&)=delete;
     Device& operator=(const Device&)=delete;
 };

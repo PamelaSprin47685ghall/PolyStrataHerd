@@ -485,8 +485,6 @@ int main(int argc, char** argv) {
     try {
         const bool timing = argc == 2 && std::string(argv[1]) == "--time";
         require(argc == 1 || timing, "usage: gr_u8 [--time]");
-        require(!gm::sym_tp3_ar_fmt_mode() && !std::getenv("HERD_ROCM_SYM_TP3_AR_FMT_ATTN") &&
-                !std::getenv("HERD_ROCM_SYM_TP3_AR_FMT_MOE"), "requires FP16 AR");
         int count;
         HIP(hipGetDeviceCount(&count));
         require(count == cards, "requires exactly three visible GPUs");

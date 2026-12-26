@@ -115,11 +115,13 @@ void rocm_gdn_r4_state(const RocmGdnR4& p) {
 }
 
 bool try_rocm_gdn_r4(const RocmGdnR4& p) {
-    if ((p.v_heads != 10 && p.v_heads != 12) || !p.stream || !p.scratch ||
-        p.scratch_bytes < imma_compact_x_bytes(2048, 4) || !p.xn || !p.conv || !p.dt || !p.a || !p.o_norm ||
+    if ((p.v_heads != 10 && p.v_heads != 12 && p.v_heads != 32) || !p.stream || !p.scratch ||
+        !p.xn || !p.conv || !p.dt || !p.a || !p.o_norm ||
         !p.qkv_gate || !p.qkv || !p.alpha || !p.beta || !p.gated || !p.ao ||
         !independent(p.past, p.past_snap) || !independent(p.state, p.state_snap)) return false;
     const int d = p.v_heads * 128;
+    const int max_in = d > 2048 ? d : 2048;
+    if (p.scratch_bytes < imma_compact_x_bytes(max_in, 4)) return false;
     if (!valid_u4(p.wqkv, 2048, 3 * d) || !valid_u4(p.wo, d, 2048) ||
         !p.ba || !p.ba->base || p.ba->n_in != 2048 || p.ba->n_out != p.v_heads * 2 || p.ba->n_out_padded != 64 ||
         ((reinterpret_cast<uintptr_t>(p.scratch) | reinterpret_cast<uintptr_t>(p.ba->base) |

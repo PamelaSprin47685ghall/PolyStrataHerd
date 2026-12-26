@@ -197,16 +197,16 @@ class TestGdnFuseConvEpilogueParseContract(unittest.TestCase):
     def test_r1_parse_anchor_lines(self) -> None:
         lines = self.src.splitlines()
         env_lines = [i + 1 for i, ln in enumerate(lines) if PARSE_ANCHOR in ln]
-        self.assertEqual(env_lines, [238], f"getenv 行号漂移: {env_lines}")
+        self.assertEqual(env_lines, [364], f"getenv 行号漂移: {env_lines}")
         fn_lines = [i + 1 for i, ln in enumerate(lines)
                     if re.search(r"\bbool\s+musa_gdn_fuse_conv_epilogue_enabled\s*\(", ln)]
-        self.assertEqual(fn_lines, [236], f"函数定义行漂移: {fn_lines}")
+        self.assertEqual(fn_lines, [362], f"函数定义行漂移: {fn_lines}")
         self.assertIn(PARSE_RETURN, self.src)
 
     def test_r4_consume_lines(self) -> None:
         lines = self.src.splitlines()
         got = [i + 1 for i, ln in enumerate(lines) if FN_NAME + "()" in ln]
-        self.assertEqual(got, [236, 984, 1169, 1254],
+        self.assertEqual(got, [362, 1352, 1606, 1691],
                          f"定义+消费行号漂移: {got}")
 
     # ---- R2 语义表动态 CCT（编译截取真解析体逐项实测） ----

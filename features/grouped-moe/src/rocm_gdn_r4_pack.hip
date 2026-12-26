@@ -61,9 +61,10 @@ __global__ void __launch_bounds__(Heads * wave) rocm_gdn_r4_pack_kernel(
     __syncthreads();
 
     // All heads use one scale. Each byte has a unique writer, even in a zero row.
+    constexpr int red_start = Heads > 16 ? 16 : 8;
     float amax = lane < Heads ? maxima[lane] : 0.0f;
 #pragma unroll
-    for (int step = 8; step; step >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, step, wave));
+    for (int step = red_start; step; step >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, step, wave));
     amax = __shfl_sync(0xffffffffu, amax, 0, wave);
     const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
     uint32_t sum = 0;
@@ -81,7 +82,7 @@ __global__ void __launch_bounds__(Heads * wave) rocm_gdn_r4_pack_kernel(
     if (!head) {
         uint32_t total = lane < Heads ? totals[lane] : 0u;
 #pragma unroll
-        for (int step = 8; step; step >>= 1) total += __shfl_xor_sync(0xffffffffu, total, step, wave);
+        for (int step = red_start; step; step >>= 1) total += __shfl_xor_sync(0xffffffffu, total, step, wave);
         if (!lane) {
             scales[row] = amax * (1.0f / 127.0f);
             sums[row] = total;
@@ -101,8 +102,11 @@ void rocm_gdn_r4_pack(const RocmGdnR4& p, ImmaCompactX& output) {
     if (p.v_heads == 10) {
         rocm_gdn_r4_pack_kernel<10><<<rows, 10 * wave, 0, stream>>>(
             p.gated, z, p.o_norm, p.eps, codes, scales, sums);
-    } else {
+    } else if (p.v_heads == 12) {
         rocm_gdn_r4_pack_kernel<12><<<rows, 12 * wave, 0, stream>>>(
+            p.gated, z, p.o_norm, p.eps, codes, scales, sums);
+    } else {
+        rocm_gdn_r4_pack_kernel<32><<<rows, 32 * wave, 0, stream>>>(
             p.gated, z, p.o_norm, p.eps, codes, scales, sums);
     }
     output = {reinterpret_cast<uint32_t*>(codes), scales, sums, width, rows};

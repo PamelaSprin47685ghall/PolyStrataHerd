@@ -23,7 +23,7 @@ if(HERD_FEATURE_KV_P1_TRACE_ENABLED)
     target_include_directories(herd_feature_kv-p1-trace PRIVATE "${saw_root}/include")
     set_target_properties(herd_feature_kv-p1-trace PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED YES)
 
-    if(BUILD_TESTING OR HERD_BUILD_TESTS)
+    if((BUILD_TESTING OR HERD_BUILD_TESTS) AND NOT HERD_CPU_REFERENCE AND STRATA_ENABLE_HIP)
         set_source_files_properties(dense_q8_key_gpu_test.hip PROPERTIES LANGUAGE HIP)
         add_executable(herd-p1-dense-q8-hip-test dense_q8_key_gpu_test.hip dense_q8_key.hip)
         target_include_directories(herd-p1-dense-q8-hip-test PRIVATE "${saw_root}/include")

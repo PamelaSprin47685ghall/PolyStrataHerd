@@ -233,9 +233,9 @@ static int test_env(const char* which, const char* val_or_null) {
         std::printf("OK:%d\n", r ? 1 : 0);
         return 0;
     }
-    if (std::strcmp(which, "fmt") == 0) {
-        const int r = sym_tp3_parse_rocm_ar_fmt_env_value(v);
-        std::printf("OK:%d\n", r);
+    if (std::strcmp(which, "p2p") == 0) {
+        const bool r = sym_tp3_parse_rocm_p2p_env_value(v);
+        std::printf("OK:%d\n", r ? 1 : 0);
         return 0;
     }
     if (std::strcmp(which, "pp") == 0) {
@@ -440,15 +440,13 @@ ENV_CCT_ROWS: Tuple[Tuple[str, str, Optional[int], str], ...] = (
     ("tp3", " 1", None, "HERD_ROCM_SYM_TP3"),
     ("tp3", "yes", None, "HERD_ROCM_SYM_TP3"),
     ("tp3", "-1", None, "HERD_ROCM_SYM_TP3"),
-    ("fmt", "__UNSET__", 0, "HERD_ROCM_SYM_TP3_AR_FMT"),
-    ("fmt", "", 0, "HERD_ROCM_SYM_TP3_AR_FMT"),
-    ("fmt", "fp16", 0, "HERD_ROCM_SYM_TP3_AR_FMT"),
-    ("fmt", "i8g256", 1, "HERD_ROCM_SYM_TP3_AR_FMT"),
-    ("fmt", "i8g64", None, "HERD_ROCM_SYM_TP3_AR_FMT"),
-    ("fmt", "bf16", None, "HERD_ROCM_SYM_TP3_AR_FMT"),
-    ("fmt", "0", None, "HERD_ROCM_SYM_TP3_AR_FMT"),
-    ("fmt", "FP16", None, "HERD_ROCM_SYM_TP3_AR_FMT"),
-    ("fmt", "i8g256 ", None, "HERD_ROCM_SYM_TP3_AR_FMT"),
+    ("p2p", "__UNSET__", 0, "HERD_ROCM_SYM_TP3_P2P"),
+    ("p2p", "", 0, "HERD_ROCM_SYM_TP3_P2P"),
+    ("p2p", "0", 0, "HERD_ROCM_SYM_TP3_P2P"),
+    ("p2p", "1", 1, "HERD_ROCM_SYM_TP3_P2P"),
+    ("p2p", "2", None, "HERD_ROCM_SYM_TP3_P2P"),
+    ("p2p", "true", None, "HERD_ROCM_SYM_TP3_P2P"),
+    ("p2p", " 1", None, "HERD_ROCM_SYM_TP3_P2P"),
     ("pp", "__UNSET__", 1, "HERD_ROCM_SYM_TP3_PINGPONG"),
     ("pp", "", 1, "HERD_ROCM_SYM_TP3_PINGPONG"),
     ("pp", "1", 1, "HERD_ROCM_SYM_TP3_PINGPONG"),
@@ -500,7 +498,7 @@ REQUIRED_HIP_SYMBOLS: Tuple[str, ...] = (
     "kSymTp3Slots",
     "kSymTp3FlagStride",
     "sym_tp3_parse_rocm_env_value",
-    "sym_tp3_parse_rocm_ar_fmt_env_value",
+    "sym_tp3_parse_rocm_p2p_env_value",
     "sym_tp3_parse_rocm_pingpong_env_value",
     "sym_tp3_geometry_for_rank",
     "sym_tp3_make_vocab_layout",
@@ -522,7 +520,6 @@ REQUIRED_HIP_SYMBOLS: Tuple[str, ...] = (
 )
 
 FORBIDDEN_COHERENT_TOKENS: Tuple[Tuple[str, str], ...] = (
-    (r"\bhipDeviceEnablePeerAccess\b|\bcudaDeviceEnablePeerAccess\b", "R2_FORBIDDEN_PEER_ACCESS"),
     (r"\bhipMemcpyPeer\w*\b|\bcudaMemcpyPeer\w*\b", "R2_FORBIDDEN_PEER_MEMCPY"),
     (r"\bcudaMemcpyDeviceToDevice\b|\bhipMemcpyDeviceToDevice\b", "R2_FORBIDDEN_D2D_COPY"),
     (r"\bclock64\s*\(", "R2_FORBIDDEN_CLOCK64"),
@@ -595,6 +592,11 @@ def audit_r2_contract(hpp_src: str, hip_src: str) -> List[Finding]:
     for pat, rid in FORBIDDEN_COHERENT_TOKENS:
         if re.search(pat, c_host) or re.search(pat, c_dev):
             findings.append(Finding(rid, f"forbidden token matching `{pat}` found in HIP views"))
+
+    # 7. Opt-in BAR2 P2P must be gated behind sym_tp3_p2p_enabled_by_env() with borrowed_peer_edge ownership tracking
+    if "hipDeviceEnablePeerAccess" in c_host:
+        if "sym_tp3_p2p_enabled_by_env()" not in c_host or "borrowed_peer_edge" not in c_host:
+            findings.append(Finding("R2_P2P_UNGATED_OR_NO_OWNERSHIP", "hipDeviceEnablePeerAccess must be gated by sym_tp3_p2p_enabled_by_env() and track borrowed_peer_edge"))
 
     return findings
 
@@ -759,6 +761,8 @@ static inline float f16_to_f32(uint16_t h) {
 static inline __half2 __floats2half2_rn(float a, float b) { return {f32_to_f16_rn(a), f32_to_f16_rn(b)}; }
 static inline float2 __half22float2(__half2 h) { return {f16_to_f32(h.lo), f16_to_f32(h.hi)}; }
 static inline int __float2int_rn(float x) { return int(std::nearbyint(x)); }
+static inline float __uint_as_float(uint32_t u) { float f = 0.0f; std::memcpy(&f, &u, 4); return f; }
+static inline uint32_t __float_as_uint(float f) { uint32_t u = 0u; std::memcpy(&u, &f, 4); return u; }
 static inline int max(int a, int b) { return a > b ? a : b; }
 static inline int min(int a, int b) { return a < b ? a : b; }
 
@@ -817,6 +821,11 @@ static inline T __shfl_xor(T val, int lane_mask, int width = 32) {
     T out{};
     std::memcpy(&out, &peer_bits, sizeof(out));
     return out;
+}
+
+template <typename T>
+static inline T __shfl_xor_sync(unsigned, T val, int lane_mask, int width = 32) {
+    return __shfl_xor(val, lane_mask, width);
 }
 
 template <typename T>
@@ -907,7 +916,6 @@ static bool bit_eq_vec_pod(const char* tag, const std::vector<T>& a, const std::
 // ============================================================================
 // T1: Synchronous 3-Rank AllReduce (FP16 & i8g256) with Pathological Non-Associativity
 // ============================================================================
-template <bool USE_I8>
 static bool test_t1_sync_ar(const char* tag, int rows) {
     std::vector<uint32_t> tx[3][2];
     std::vector<uint32_t> flg[3][2];
@@ -921,7 +929,7 @@ static bool test_t1_sync_ar(const char* tag, int rows) {
 
     // 2 rounds to test 2-slot ping-pong wrap & seq advance
     for (int round = 0; round < 2; ++round) {
-        uint32_t seed = 1001u + uint32_t(round) * 77u + (USE_I8 ? 500u : 0u);
+        uint32_t seed = 1001u + uint32_t(round) * 77u;
         std::vector<float> buf[3];
         std::vector<float> orig[3];
         for (int rk = 0; rk < 3; ++rk) {
@@ -961,27 +969,15 @@ static bool test_t1_sync_ar(const char* tag, int rows) {
                 const int pa = (rk + 1) % 3;
                 const int pb = (rk + 2) % 3;
                 launch_cta_256(unsigned(row), unsigned(rows), [&]() {
-                    if constexpr (USE_I8) {
-                        tp3_sim::sym_tp3_allreduce_perrow_i8g256_kernel(
-                            rk, buf[rk].data(),
-                            tx[rk][0].data(), tx[rk][1].data(),
-                            tx[pa][0].data(), tx[pa][1].data(),
-                            tx[pb][0].data(), tx[pb][1].data(),
-                            flg[rk][0].data(), flg[rk][1].data(),
-                            flg[pa][0].data(), flg[pa][1].data(),
-                            flg[pb][0].data(), flg[pb][1].data(),
-                            &seq[rk], &done[rk], rows);
-                    } else {
-                        tp3_sim::sym_tp3_allreduce_perrow_fp16_kernel(
-                            rk, buf[rk].data(),
-                            tx[rk][0].data(), tx[rk][1].data(),
-                            tx[pa][0].data(), tx[pa][1].data(),
-                            tx[pb][0].data(), tx[pb][1].data(),
-                            flg[rk][0].data(), flg[rk][1].data(),
-                            flg[pa][0].data(), flg[pa][1].data(),
-                            flg[pb][0].data(), flg[pb][1].data(),
-                            &seq[rk], &done[rk], rows);
-                    }
+                    tp3_sim::sym_tp3_allreduce_perrow_fp16_kernel(
+                        rk, buf[rk].data(),
+                        tx[rk][0].data(), tx[rk][1].data(),
+                        tx[pa][0].data(), tx[pa][1].data(),
+                        tx[pb][0].data(), tx[pb][1].data(),
+                        flg[rk][0].data(), flg[rk][1].data(),
+                        flg[pa][0].data(), flg[pa][1].data(),
+                        flg[pb][0].data(), flg[pb][1].data(),
+                        &seq[rk], &done[rk], rows);
                 });
             };
             std::thread t0(run_rk, 0), t1(run_rk, 1), t2(run_rk, 2);
@@ -1030,7 +1026,7 @@ static bool test_t1_sync_ar(const char* tag, int rows) {
                 se += d * d; sref += ref * ref;
             }
             const double rmse = std::sqrt(se / std::max(sref, 1e-12));
-            const double lim = USE_I8 ? 0.008 : 0.001;
+            const double lim = 0.001;
             if (!(rmse <= lim)) {
                 std::printf("FAIL[%s] RMSE=%g > %g\n", tag, rmse, lim);
                 return false;
@@ -1043,7 +1039,6 @@ static bool test_t1_sync_ar(const char* tag, int rows) {
 // ============================================================================
 // T2: MoE Combine Sync Kernel: Rank 2 run_shared=0 (NaN AND nullptr!), ids<0 NaN, tap_out guard
 // ============================================================================
-template <bool USE_I8>
 static bool test_t2_moe_combine_poison(const char* tag, int rows, bool rank2_null_fo) {
     constexpr int n_used = 6;
     constexpr int hc = 4;
@@ -1059,7 +1054,7 @@ static bool test_t2_moe_combine_poison(const char* tag, int rows, bool rank2_nul
         }
     uint32_t seq[3] = {0, 0, 0}, done[3] = {0, 0, 0};
 
-    uint32_t seed = 2026u + (USE_I8 ? 99u : 0u);
+    uint32_t seed = 2026u;
     std::vector<float> fo[3], sg[3], d_buf[3], wts[3];
     std::vector<int32_t> ids[3];
     std::vector<float> exact_sum(size_t(rows) * 2048u, 0.0f);
@@ -1120,29 +1115,16 @@ static bool test_t2_moe_combine_poison(const char* tag, int rows, bool rank2_nul
             const float* fo_p = (rk == 2 && rank2_null_fo) ? nullptr : fo[rk].data();
             const float* sg_p = (rk == 2 && rank2_null_fo) ? nullptr : sg[rk].data();
             launch_cta_256(unsigned(row), unsigned(rows), [&]() {
-                if constexpr (USE_I8) {
-                    tp3_sim::sym_tp3_moe_combine_ar_gr_write_perrow_i8g256_kernel(
-                        rk, run_sh, r_io[rk].data(), fo_p, sg_p, d_buf[rk].data(),
-                        wts[rk].data(), ids[rk].data(), inject.data(), tap[rk].data(), kTapStride,
-                        tx[rk][0].data(), tx[rk][1].data(),
-                        tx[pa][0].data(), tx[pa][1].data(),
-                        tx[pb][0].data(), tx[pb][1].data(),
-                        flg[rk][0].data(), flg[rk][1].data(),
-                        flg[pa][0].data(), flg[pa][1].data(),
-                        flg[pb][0].data(), flg[pb][1].data(),
-                        &seq[rk], &done[rk], n_used, hc, rows);
-                } else {
-                    tp3_sim::sym_tp3_moe_combine_ar_gr_write_perrow_fp16_kernel(
-                        rk, run_sh, r_io[rk].data(), fo_p, sg_p, d_buf[rk].data(),
-                        wts[rk].data(), ids[rk].data(), inject.data(), tap[rk].data(), kTapStride,
-                        tx[rk][0].data(), tx[rk][1].data(),
-                        tx[pa][0].data(), tx[pa][1].data(),
-                        tx[pb][0].data(), tx[pb][1].data(),
-                        flg[rk][0].data(), flg[rk][1].data(),
-                        flg[pa][0].data(), flg[pa][1].data(),
-                        flg[pb][0].data(), flg[pb][1].data(),
-                        &seq[rk], &done[rk], n_used, hc, rows);
-                }
+                tp3_sim::sym_tp3_moe_combine_ar_gr_write_perrow_fp16_kernel(
+                    rk, run_sh, r_io[rk].data(), fo_p, sg_p, d_buf[rk].data(),
+                    wts[rk].data(), ids[rk].data(), inject.data(), tap[rk].data(), kTapStride,
+                    tx[rk][0].data(), tx[rk][1].data(),
+                    tx[pa][0].data(), tx[pa][1].data(),
+                    tx[pb][0].data(), tx[pb][1].data(),
+                    flg[rk][0].data(), flg[rk][1].data(),
+                    flg[pa][0].data(), flg[pa][1].data(),
+                    flg[pb][0].data(), flg[pb][1].data(),
+                    &seq[rk], &done[rk], n_used, hc, rows);
             });
         };
         std::thread t0(run_rk, 0), t1(run_rk, 1), t2(run_rk, 2);
@@ -1174,7 +1156,7 @@ static bool test_t2_moe_combine_poison(const char* tag, int rows, bool rank2_nul
         }
     }
     const double rmse = std::sqrt(se / std::max(sref, 1e-12));
-    if (!(rmse <= (USE_I8 ? 0.008 : 0.0015))) {
+    if (!(rmse <= 0.0015)) {
         std::printf("FAIL[%s] MoE RMSE=%g\n", tag, rmse);
         return false;
     }
@@ -1186,7 +1168,6 @@ static bool test_t2_moe_combine_poison(const char* tag, int rows, bool rank2_nul
 //     Push(A) -> Push(B) -> WaitReduce(A) -> WaitReduce(B)
 //     Verifies 0 deadlock, 0 cross-bank clobber, exact seq/done, and 0-ULP 3-rank GR-Prep!
 // ============================================================================
-template <bool USE_I8>
 static bool test_t3_2bank_pingpong(const char* tag) {
     constexpr int rows_b[2] = {8, 4};
     constexpr int kSegG = 16; // G=128
@@ -1203,7 +1184,7 @@ static bool test_t3_2bank_pingpong(const char* tag) {
     uint32_t pseq[3][2]{}, pdone[3][2]{}, wseq[3][2]{}, wdone[3][2]{};
 
     std::vector<float> w_norm(4u * 2048u, 1.0f);
-    uint32_t seed = 4040u + (USE_I8 ? 313u : 0u);
+    uint32_t seed = 4040u;
     for (auto& v : w_norm) v = 0.8f + 0.4f * std::fabs(rand_sym(seed, 1.0f));
 
     for (int round = 0; round < 4; ++round) {
@@ -1250,21 +1231,12 @@ static bool test_t3_2bank_pingpong(const char* tag) {
             auto run_rk = [&](int rk) {
                 for (int row = 0; row < rows; ++row) {
                     launch_cta_256(unsigned(row), unsigned(rows), [&]() {
-                        if constexpr (USE_I8) {
-                            tp3_sim::sym_tp3_push_attn_ar_i8g256_kernel(
-                                bo[b][rk].data(),
-                                tx[rk][b][0].data(), tx[rk][b][1].data(),
-                                loc[rk][b][0].data(), loc[rk][b][1].data(),
-                                flg[rk][b][0].data(), flg[rk][b][1].data(),
-                                &pseq[rk][b], &pdone[rk][b], rows);
-                        } else {
-                            tp3_sim::sym_tp3_push_attn_ar_fp16_kernel(
-                                bo[b][rk].data(),
-                                tx[rk][b][0].data(), tx[rk][b][1].data(),
-                                loc[rk][b][0].data(), loc[rk][b][1].data(),
-                                flg[rk][b][0].data(), flg[rk][b][1].data(),
-                                &pseq[rk][b], &pdone[rk][b], rows);
-                        }
+                        tp3_sim::sym_tp3_push_attn_ar_fp16_kernel(
+                            bo[b][rk].data(),
+                            tx[rk][b][0].data(), tx[rk][b][1].data(),
+                            loc[rk][b][0].data(), loc[rk][b][1].data(),
+                            flg[rk][b][0].data(), flg[rk][b][1].data(),
+                            &pseq[rk][b], &pdone[rk][b], rows);
                     });
                 }
             };
@@ -1286,25 +1258,14 @@ static bool test_t3_2bank_pingpong(const char* tag) {
                 const uint32_t* s2_1 = (rk == 2) ? loc[2][b][1].data() : tx[2][b][1].data();
                 for (int row = 0; row < rows; ++row) {
                     launch_cta_256(unsigned(row), unsigned(rows), [&]() {
-                        if constexpr (USE_I8) {
-                            tp3_sim::sym_tp3_wait_reduce_gr_prep_i8g256_kernel<128>(
-                                r_io[b][rk].data(), inj[b].data(), w_norm.data(),
-                                gr_xn[b][rk].data(), seg_u32[b][rk].data(), seg_sc[b][rk].data(),
-                                seg_gsum[b][rk].data(), seg_xsum[b][rk].data(),
-                                s0_0, s0_1, s1_0, s1_1, s2_0, s2_1,
-                                flg[pa][b][0].data(), flg[pa][b][1].data(),
-                                flg[pb][b][0].data(), flg[pb][b][1].data(),
-                                &wseq[rk][b], &wdone[rk][b], rows, eps);
-                        } else {
-                            tp3_sim::sym_tp3_wait_reduce_gr_prep_fp16_kernel<128>(
-                                r_io[b][rk].data(), inj[b].data(), w_norm.data(),
-                                gr_xn[b][rk].data(), seg_u32[b][rk].data(), seg_sc[b][rk].data(),
-                                seg_gsum[b][rk].data(), seg_xsum[b][rk].data(),
-                                s0_0, s0_1, s1_0, s1_1, s2_0, s2_1,
-                                flg[pa][b][0].data(), flg[pa][b][1].data(),
-                                flg[pb][b][0].data(), flg[pb][b][1].data(),
-                                &wseq[rk][b], &wdone[rk][b], rows, eps);
-                        }
+                        tp3_sim::sym_tp3_wait_reduce_gr_prep_fp16_kernel<128>(
+                            r_io[b][rk].data(), inj[b].data(), w_norm.data(),
+                            gr_xn[b][rk].data(), seg_u32[b][rk].data(), seg_sc[b][rk].data(),
+                            seg_gsum[b][rk].data(), seg_xsum[b][rk].data(),
+                            s0_0, s0_1, s1_0, s1_1, s2_0, s2_1,
+                            flg[pa][b][0].data(), flg[pa][b][1].data(),
+                            flg[pb][b][0].data(), flg[pb][b][1].data(),
+                            &wseq[rk][b], &wdone[rk][b], rows, eps);
                     });
                 }
             };
@@ -1481,13 +1442,10 @@ static bool test_t5_filter_mod3() {
 }
 
 int main() {
-    if (!test_t1_sync_ar<false>("T1_FP16_R4", 4)) return 1;
-    if (!test_t1_sync_ar<true> ("T1_I8G256_R4", 4)) return 2;
-    if (!test_t2_moe_combine_poison<false>("T2_MOE_FP16_NAN", 3, false)) return 3;
-    if (!test_t2_moe_combine_poison<false>("T2_MOE_FP16_NULL", 2, true)) return 4;
-    if (!test_t2_moe_combine_poison<true> ("T2_MOE_I8_NAN", 3, false)) return 5;
-    if (!test_t3_2bank_pingpong<false>("T3_PP_FP16")) return 6;
-    if (!test_t3_2bank_pingpong<true> ("T3_PP_I8G256")) return 7;
+    if (!test_t1_sync_ar("T1_FP16_R4", 4)) return 1;
+    if (!test_t2_moe_combine_poison("T2_MOE_FP16_NAN", 3, false)) return 3;
+    if (!test_t2_moe_combine_poison("T2_MOE_FP16_NULL", 2, true)) return 4;
+    if (!test_t3_2bank_pingpong("T3_PP_FP16")) return 6;
     if (!test_t4_lmhead_tie_break()) return 8;
     if (!test_t5_filter_mod3()) return 9;
     std::printf("LIVE_R21C_TP3_256T_ALL_OK\n");
@@ -1593,30 +1551,18 @@ def parse_gfx1030_isa(asm_text: str) -> Dict[str, IsaStats]:
 # (kernel_substring, needs_wait, need_glc_kind: ""|"x4"|"x2"|"x1")
 EXPECTED_ISA_KERNELS: Tuple[Tuple[str, bool, str], ...] = (
     ("sym_tp3_allreduce_perrow_fp16_kernel", True, "x4"),
-    ("sym_tp3_allreduce_perrow_i8g256_kernel", True, "x2"),
     ("sym_tp3_allreduce_bulk_fp16_kernel", True, "x4"),
     ("sym_tp3_allreduce_perrow_fp16_gr_prep_kernelILi64", True, "x4"),
     ("sym_tp3_allreduce_perrow_fp16_gr_prep_kernelILi128", True, "x4"),
-    ("sym_tp3_allreduce_perrow_i8g256_gr_prep_kernelILi64", True, "x2"),
-    ("sym_tp3_allreduce_perrow_i8g256_gr_prep_kernelILi128", True, "x2"),
     ("sym_tp3_moe_combine_ar_gr_write_perrow_fp16_kernel", True, "x4"),
-    ("sym_tp3_moe_combine_ar_gr_write_perrow_i8g256_kernel", True, "x2"),
     ("sym_tp3_moe_combine_ar_gr_write_perrow_fp16_gr_prep_kernelILi64", True, "x4"),
     ("sym_tp3_moe_combine_ar_gr_write_perrow_fp16_gr_prep_kernelILi128", True, "x4"),
-    ("sym_tp3_moe_combine_ar_gr_write_perrow_i8g256_gr_prep_kernelILi64", True, "x2"),
-    ("sym_tp3_moe_combine_ar_gr_write_perrow_i8g256_gr_prep_kernelILi128", True, "x2"),
     ("sym_tp3_push_attn_ar_fp16_kernel", False, ""),
-    ("sym_tp3_push_attn_ar_i8g256_kernel", False, ""),
     ("sym_tp3_push_moe_combine_ar_fp16_kernel", False, ""),
-    ("sym_tp3_push_moe_combine_ar_i8g256_kernel", False, ""),
     ("sym_tp3_wait_reduce_inplace_fp16_kernel", True, "x4"),
-    ("sym_tp3_wait_reduce_inplace_i8g256_kernel", True, "x2"),
     ("sym_tp3_wait_reduce_gr_write_fp16_kernel", True, "x4"),
-    ("sym_tp3_wait_reduce_gr_write_i8g256_kernel", True, "x2"),
     ("sym_tp3_wait_reduce_gr_prep_fp16_kernelILi64", True, "x4"),
     ("sym_tp3_wait_reduce_gr_prep_fp16_kernelILi128", True, "x4"),
-    ("sym_tp3_wait_reduce_gr_prep_i8g256_kernelILi64", True, "x2"),
-    ("sym_tp3_wait_reduce_gr_prep_i8g256_kernelILi128", True, "x2"),
     ("sym_tp3_lmhead_reduce_merge_perrow_kernel", True, "x1"),
     ("sym_tp3_filter_experts_mod3_kernel", False, ""),
 )
@@ -1745,10 +1691,10 @@ class TestWaveR21cSymTp3Runtime(unittest.TestCase):
                 "R1_ENV_INVALID_NO_ABORT",
             ),
             (
-                "M02_AR_FMT_ALLOW_I8G64",
+                "M02_P2P_ENV_INVALID_NO_ABORT",
                 "R1",
-                lambda h, c: (_sub_once(h, 'if (v[0] == \'i\' && v[1] == \'8\' && v[2] == \'g\' && v[3] == \'2\' && v[4] == \'5\' && v[5] == \'6\' && v[6] == \'\\0\') {',
-                                        'if (v[0] == \'i\' && v[1] == \'8\') {'), c),
+                lambda h, c: (_sub_once(h, '    std::fprintf(stderr,\n                 "[herd-sym-tp3] FATAL: invalid HERD_ROCM_SYM_TP3_P2P=',
+                                        '    return false;\n    std::fprintf(stderr,\n                 "[herd-sym-tp3] FATAL: invalid HERD_ROCM_SYM_TP3_P2P='), c),
                 "R1_ENV_INVALID_NO_ABORT",
             ),
             (
@@ -1771,11 +1717,11 @@ class TestWaveR21cSymTp3Runtime(unittest.TestCase):
                 "R2_MUSA_POLLUTION",
             ),
             (
-                "M06_USE_PEER_P2P_ACCESS",
+                "M06_USE_PEER_MEMCPY",
                 "R2",
                 lambda h, c: (h, _sub_once(c, "hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent",
-                                           "hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent; (void)hipDeviceEnablePeerAccess(1, 0)")),
-                "R2_FORBIDDEN_PEER_ACCESS",
+                                           "hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent; (void)hipMemcpyPeer(nullptr, 0, nullptr, 1, 0)")),
+                "R2_FORBIDDEN_PEER_MEMCPY",
             ),
             (
                 "M07_USE_CLOCK64_TIMEOUT",

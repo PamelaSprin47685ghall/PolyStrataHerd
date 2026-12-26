@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "rocm_tp3_route_plan.hpp"
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 #include "rocm_tp3_gr_u8.hpp"
 #endif
@@ -128,7 +129,8 @@ struct ImmaGrMatDesc {
 // Optional w_smooth (FP16 per-input-channel SmoothQuant table) scales values strictly before quantization.
 bool imma_quant_compact_u8(const float* x, const void* xq, int n_in, int rows,
                            void* scratch, size_t scratch_bytes, void* stream, ImmaCompactX* out,
-                           const uint16_t* w_smooth = nullptr);
+                           const uint16_t* w_smooth = nullptr,
+                           const int32_t* d_ids_skip = nullptr);
 
 // Decode (rows 1..32) consuming an already-quantized ImmaCompactX (zero redundant quant!).
 bool imma_u8_decode_prequant(const ImmaU8Meta& w, const ImmaCompactX& cx, float* y,
@@ -146,7 +148,9 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
                                bool (*pre_router_fn)(void*, const ImmaCompactX&, void*) = nullptr,
                                void* pre_router_user = nullptr,
                                const void* pre_router_kfn = nullptr,
-                               bool* out_pre_router_ok = nullptr);
+                               bool* out_pre_router_ok = nullptr,
+                               bool fast_top8 = false, RocmRouteSlot* plan = nullptr,
+                               bool* wrote_plan = nullptr);
 
 // Wave K + Wave M2 (O-20a): 64-CTA BALANCED (32 SK8 Router [sh_gate on CTA 0] + 32 U4 SK4 Shared_Gate+Up+SwiGLU)
 // 256T inline-quant fused kernel for rows == 1, n_in == 2048, sh_n_ff == 512.
@@ -502,6 +506,18 @@ bool imma_gr_down_silu_split_compact(const ImmaGrMatDesc& w_down, const float* g
 bool imma_gr_up_gate_mean(const ImmaGrMatDesc& w_up, const ImmaCompactX& lo_cx,
                           const float* gr_xn, float* out_mixed,
                           int n_embd, int hc, int rows, void* stream);
+
+// ROCm Prefill GR epilogue fusion toggle (default OFF, fail-closed).
+bool imma_rocm_gr_pf_fuse_epilogue_enabled() noexcept;
+
+// ROCm Prefill GR fused path: SK=4 v2 down -> fused reduce+split+SiLU+lo_quant -> v2 tiled w.up.
+// Keeps exact expf(-v) and preserves 64x64 tiled reuse for w.up.
+uint8_t* imma_rocm_gr_pf_u8_scratch_ensure(size_t need_bytes) noexcept;
+bool imma_gr_pf_down_silu_up_tiled(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
+                                   const float* gr_xn, float* gr_lo, float* out_inj,
+                                   float* gr_gate, int hc_lr, int hc, bool fused_inj,
+                                   int rows, void* stream,
+                                   const ImmaCompactX* pre_cx_xn = nullptr);
 
 // Decode (rows 1..32): compact linear per-row X quant + Direct-Reg Contig64 IMMA (__musa_imma_m16n8k16_mma).
 bool imma_u8_decode(const ImmaU8Meta& w, const float* x, float* y, int rows, void* stream,

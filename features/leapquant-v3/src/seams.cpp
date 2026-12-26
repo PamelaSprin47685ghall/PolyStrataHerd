@@ -456,7 +456,16 @@ void get_batch_verifier_state(const VerifyBatch*& device, int& slots, int& rows)
 #endif
 } // namespace detail
 
-bool batch_verifier_live() { return verifier_live && leap_cfg().window == kMaxWindow; }
+#if defined(STRATA_USE_HIP)
+bool rocm_gdn_quantized_state_active();
+#endif
+
+bool batch_verifier_live() {
+#if defined(STRATA_USE_HIP)
+    if (rocm_gdn_quantized_state_active()) return false;
+#endif
+    return verifier_live && leap_cfg().window == kMaxWindow;
+}
 
 #if !defined(STRATA_GPU_METAL)
 void prepare_batch_verifier(Qwen35& e, VerifyBatch* host, VerifyBatch* device,

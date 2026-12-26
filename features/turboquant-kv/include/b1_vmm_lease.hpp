@@ -13,6 +13,7 @@
 
 #include <engine.hpp>
 #include <qwen4.hpp>
+#include <qwen35.hpp>
 #include <runtime.hpp>
 
 namespace herd::turbo_kv::b1_vmm {
@@ -105,9 +106,19 @@ inline void release_engine(const strata::poly::Engine* e) {
     lease_table().erase(e);
 }
 
+using VmmSwapPlanesFn = void (*)(strata::poly::Engine*, int, int, bool);
+using VmmUnmapSeqPlanesFn = void (*)(strata::poly::Engine*, int);
+inline VmmSwapPlanesFn g_vmm_swap_planes = nullptr;
+inline VmmUnmapSeqPlanesFn g_vmm_unmap_seq_planes = nullptr;
+inline void set_vmm_plane_hooks(VmmSwapPlanesFn sw, VmmUnmapSeqPlanesFn un) noexcept {
+    g_vmm_swap_planes = sw;
+    g_vmm_unmap_seq_planes = un;
+}
+
 inline bool eligible(const strata::poly::Engine* cur) noexcept {
     if (!enabled_by_env() || !cur) return false;
-    if (!dynamic_cast<const strata::poly::Qwen4*>(cur)) return false;
+    if (!dynamic_cast<const strata::poly::Qwen4*>(cur) &&
+        !dynamic_cast<const strata::poly::Qwen35*>(cur)) return false;
     if (cur->opt_.batch != 1 || !cur->vmm_ || !cur->opt_.kv_grow || cur->pool_on_) return false;
     if (cur->seqs_.size() != 2 || cur->bound_ < 0 || cur->bound_ > 1) return false;
     const int other = 1 - cur->bound_;
@@ -169,6 +180,7 @@ inline void unmap_seq_kv(strata::poly::Engine* cur, int seq) {
         s.kv_rows = 0;
         s.kv_reach = 0;
     }
+    if (g_vmm_unmap_seq_planes) g_vmm_unmap_seq_planes(cur, seq);
 }
 
 inline void swap_kv_slabs(strata::poly::Engine* cur, int a, int b, bool unmap_target_first) {
@@ -188,6 +200,7 @@ inline void swap_kv_slabs(strata::poly::Engine* cur, int a, int b, bool unmap_ta
         sb.kv_rows = 0;
         sb.kv_reach = 0;
     }
+    if (g_vmm_swap_planes) g_vmm_swap_planes(cur, a, b, unmap_target_first);
     std::swap(cur->kv_, sb.kv);
     std::swap(cur->kv_rows_, sb.kv_rows);
     std::swap(cur->kv_reach_, sb.kv_reach);

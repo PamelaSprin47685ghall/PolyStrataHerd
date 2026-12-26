@@ -337,7 +337,8 @@ struct Weights {
         bool expected = (mode & 1) && rows == 4 && bf16 && parity >= 48 && parity <= 50;
         require(gm::imma_u8_router_and_shgate(m, gate.p + i * dim, bf16, x.p + i * 4 * dim, y->logits.v, y->sg.v, rows,
                                               y->scratch.v, cache - 1024, stream, 1.f, &cx, y->ids.v, y->w.v, parity,
-                                              &routed, mode & 2, (mode & 1) ? y->plan() : nullptr, &wrote),
+                                              &routed, nullptr, nullptr, nullptr, nullptr, bool(mode & 2),
+                                              (mode & 1) ? y->plan() : nullptr, &wrote),
                 "router declined");
         require(routed && wrote == expected && cx.rows == rows && cx.n_in == dim && cx.x_u32 == y->scratch.v &&
                     cx.x_scales == reinterpret_cast<float *>(y->scratch.v + rows * dim / 4) &&

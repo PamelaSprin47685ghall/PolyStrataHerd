@@ -17,11 +17,10 @@ inline constexpr const char* kEnvCommitGraph = "HERD_ROCM_TP3_COMMIT_GRAPH";
 inline constexpr const char* kEnvDraftQsaPair = "HERD_ROCM_TP3_DRAFT_QSA_PAIR";
 inline constexpr const char* kEnvDraftSkipDeadShared = "HERD_ROCM_TP3_DRAFT_SKIP_DEAD_SHARED";
 inline constexpr const char* kEnvDraftParallelPrologue = "HERD_ROCM_TP3_DRAFT_PARALLEL_PROLOGUE";
-inline constexpr const char* kEnvMissRollbackAuxStream = "HERD_ROCM_TP3_MISS_ROLLBACK_AUX_STREAM";
 
-inline FlagParseStatus parse_strict_bool_flag(const char* raw) noexcept {
+inline FlagParseStatus parse_strict_bool_flag(const char* raw, bool default_on = true) noexcept {
     if (!raw || raw[0] == '\0') {
-        return FlagParseStatus::kOff;
+        return default_on ? FlagParseStatus::kOn : FlagParseStatus::kOff;
     }
     if (raw[0] == '0' && raw[1] == '\0') {
         return FlagParseStatus::kOff;
@@ -35,8 +34,9 @@ inline FlagParseStatus parse_strict_bool_flag(const char* raw) noexcept {
 using FailClosedFn = void (*)(const char* env_name, const char* raw_val);
 
 inline bool resolve_strict_bool_flag(const char* env_name, const char* raw,
-                                     FailClosedFn on_invalid = nullptr) {
-    const FlagParseStatus st = parse_strict_bool_flag(raw);
+                                     FailClosedFn on_invalid = nullptr,
+                                     bool default_on = true) {
+    const FlagParseStatus st = parse_strict_bool_flag(raw, default_on);
     if (st == FlagParseStatus::kOff) {
         return false;
     }
@@ -79,7 +79,6 @@ struct CommitPlan {
     int hit_r_row_idx[2] = {-1, -1};
     int hn_dst_r_row_idx[2] = {-1, -1};
     int64_t hit_pos[2] = {-1, -1};
-    bool use_aux_stream_for_miss_state = false;
     const char* reject_reason = nullptr;
 };
 
@@ -87,8 +86,7 @@ inline CommitPlan plan_tp3_commit(const CommitSlotInput* slots, int m,
                                   bool cur_preserved_after_verify,
                                   bool block_layer_present,
                                   bool basinkv_on,
-                                  bool df2_on,
-                                  bool aux_stream_miss_rollback) noexcept {
+                                  bool df2_on) noexcept {
     CommitPlan plan{};
     if (!slots || (m != 1 && m != 2)) {
         plan.reject_reason = "invalid_slot_count";
@@ -144,7 +142,6 @@ inline CommitPlan plan_tp3_commit(const CommitSlotInput* slots, int m,
     }
 
     plan.use_batched_hit_m2 = (m == 2 && plan.hit_count == 2);
-    plan.use_aux_stream_for_miss_state = aux_stream_miss_rollback && (plan.miss_count > 0);
     plan.eligible = true;
     plan.reject_reason = nullptr;
     return plan;
@@ -152,10 +149,10 @@ inline CommitPlan plan_tp3_commit(const CommitSlotInput* slots, int m,
 
 inline void build_commit_graph_key(int rank, int m, uint8_t pattern_mask,
                                    const int* seqs, const int* head_keys,
-                                   bool aux_miss_split, std::vector<int>& out_key) {
+                                   std::vector<int>& out_key) {
     out_key.clear();
     const int clamped_m = (m > 0) ? m : 0;
-    const size_t need = static_cast<size_t>(5 + 2 * clamped_m);
+    const size_t need = static_cast<size_t>(4 + 2 * clamped_m);
     if (out_key.capacity() < need) {
         out_key.reserve(need);
     }
@@ -163,7 +160,6 @@ inline void build_commit_graph_key(int rank, int m, uint8_t pattern_mask,
     out_key.push_back(rank);
     out_key.push_back(m);
     out_key.push_back(static_cast<int>(pattern_mask));
-    out_key.push_back(aux_miss_split ? 1 : 0);
     for (int i = 0; i < clamped_m; ++i) {
         out_key.push_back(seqs ? seqs[i] : -1);
         out_key.push_back(head_keys ? head_keys[i] : -1);
@@ -279,136 +275,5 @@ inline DraftSharedDecision decide_draft_shared(int rank, bool flag_enabled,
     // sym_tp3_moe_sum_local_skip_neg and AllReduce.
     return {true, true};
 }
-
-// ============================================================================
-// DC-4c: Aux-Stream Miss GDN state_ Rollback Poka-Yoke Fence Tracker
-// ============================================================================
-
-enum class RollbackHazard : uint8_t {
-    kNone = 0,
-    kMissingWaitBeforeVerify = 1,
-    kSnapOverwriteWhilePending = 2,
-    kDoubleIssueWithoutDrain = 3,
-    kInvalidRank = 4,
-};
-
-class AuxRollbackFenceTracker {
-public:
-    static constexpr int kWorld = 3;
-
-    RollbackHazard issue_miss_state_copy(int rank, uint64_t beat_id,
-                                         uint64_t event_token) noexcept {
-        if (rank < 0 || rank >= kWorld) {
-            return RollbackHazard::kInvalidRank;
-        }
-        if (pending_[rank]) {
-            return RollbackHazard::kDoubleIssueWithoutDrain;
-        }
-        pending_[rank] = true;
-        beat_id_[rank] = beat_id;
-        event_token_[rank] = event_token;
-        return RollbackHazard::kNone;
-    }
-
-    bool has_pending(int rank) const noexcept {
-        if (rank < 0 || rank >= kWorld) {
-            return false;
-        }
-        return pending_[rank];
-    }
-
-    uint64_t pending_event_token(int rank) const noexcept {
-        if (rank < 0 || rank >= kWorld || !pending_[rank]) {
-            return 0;
-        }
-        return event_token_[rank];
-    }
-
-    RollbackHazard consume_wait_before_verify(int rank,
-                                              uint64_t* out_event_token = nullptr) noexcept {
-        if (rank < 0 || rank >= kWorld) {
-            if (out_event_token) *out_event_token = 0;
-            return RollbackHazard::kInvalidRank;
-        }
-        if (pending_[rank]) {
-            if (out_event_token) *out_event_token = event_token_[rank];
-            pending_[rank] = false;
-            beat_id_[rank] = 0;
-            event_token_[rank] = 0;
-        } else {
-            if (out_event_token) *out_event_token = 0;
-        }
-        return RollbackHazard::kNone;
-    }
-
-    RollbackHazard assert_safe_to_touch_state_or_snap(int rank) const noexcept {
-        if (rank < 0 || rank >= kWorld) {
-            return RollbackHazard::kInvalidRank;
-        }
-        if (pending_[rank]) {
-            return RollbackHazard::kMissingWaitBeforeVerify;
-        }
-        return RollbackHazard::kNone;
-    }
-
-    RollbackHazard assert_safe_to_overwrite_snap(int rank) const noexcept {
-        if (rank < 0 || rank >= kWorld) {
-            return RollbackHazard::kInvalidRank;
-        }
-        if (pending_[rank]) {
-            return RollbackHazard::kSnapOverwriteWhilePending;
-        }
-        return RollbackHazard::kNone;
-    }
-
-    void reset() noexcept {
-        for (int r = 0; r < kWorld; ++r) {
-            pending_[r] = false;
-            beat_id_[r] = 0;
-            event_token_[r] = 0;
-        }
-    }
-
-private:
-    bool pending_[kWorld] = {false, false, false};
-    uint64_t beat_id_[kWorld] = {0, 0, 0};
-    uint64_t event_token_[kWorld] = {0, 0, 0};
-};
-
-class ScopedVerifyRollbackDrain {
-public:
-    using WaitCallback = void (*)(int rank, uint64_t token, void* ctx);
-
-    explicit ScopedVerifyRollbackDrain(AuxRollbackFenceTracker& tracker,
-                                       WaitCallback on_wait = nullptr,
-                                       void* ctx = nullptr) noexcept
-        : tracker_(tracker), on_wait_(on_wait), ctx_(ctx) {
-        drain_all();
-    }
-
-    ~ScopedVerifyRollbackDrain() noexcept {
-        drain_all();
-    }
-
-    ScopedVerifyRollbackDrain(const ScopedVerifyRollbackDrain&) = delete;
-    ScopedVerifyRollbackDrain& operator=(const ScopedVerifyRollbackDrain&) = delete;
-
-private:
-    void drain_all() noexcept {
-        for (int r = 0; r < AuxRollbackFenceTracker::kWorld; ++r) {
-            if (tracker_.has_pending(r)) {
-                uint64_t token = 0;
-                (void)tracker_.consume_wait_before_verify(r, &token);
-                if (on_wait_) {
-                    on_wait_(r, token, ctx_);
-                }
-            }
-        }
-    }
-
-    AuxRollbackFenceTracker& tracker_;
-    WaitCallback on_wait_;
-    void* ctx_;
-};
 
 }  // namespace herd::grouped_moe::tp3_dc

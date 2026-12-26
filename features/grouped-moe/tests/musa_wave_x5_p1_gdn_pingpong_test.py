@@ -895,15 +895,15 @@ def audit_o3_seams_tiktok_invariants(gm_raw: str) -> List[Violation]:
     else:
         s0_params = [p.strip() for p in s0_def[1].split(",") if p.strip()]
         s1_params = [p.strip() for p in s1_def[1].split(",") if p.strip()]
-        if len(s0_params) != 9 or re.search(r"pingpong|parity|rec_state_banks", s0_def[1] + s0_def[2], re.IGNORECASE):
+        if len(s0_params) != 10 or re.search(r"pingpong|parity|rec_state_banks", s0_def[1] + s0_def[2], re.IGNORECASE):
             errs.append(Violation(
                 "O3_STAGE01_SIGNATURE_POLLUTED",
-                f"`sym_pp_window_stage0` must remain ZERO DIFF (9 params, no pingpong pollution; got {len(s0_params)} params)",
+                f"`sym_pp_window_stage0` must remain 10 params (no pingpong pollution; got {len(s0_params)} params)",
             ))
-        if len(s1_params) != 11 or re.search(r"pingpong|parity|rec_state_banks", s1_def[1] + s1_def[2], re.IGNORECASE):
+        if len(s1_params) != 12 or re.search(r"pingpong|parity|rec_state_banks", s1_def[1] + s1_def[2], re.IGNORECASE):
             errs.append(Violation(
                 "O3_STAGE01_SIGNATURE_POLLUTED",
-                f"`sym_pp_window_stage1` must remain ZERO DIFF (11 params, no pingpong pollution; got {len(s1_params)} params)",
+                f"`sym_pp_window_stage1` must remain 12 params (no pingpong pollution; got {len(s1_params)} params)",
             ))
 
     tik_def = extract_function_def(gm_musa, "musa_sym_pp_bgen_mtp_tiktok", ret_hint="bool")
@@ -957,7 +957,7 @@ def audit_o3_seams_tiktok_invariants(gm_raw: str) -> List[Violation]:
                 f"`sym_pp_window_stage0` still hardcodes static `{snap_arg}, {key_arg}` instead of parity-aware ping-pong values",
             ))
         # Check RAII bank guard is armed in the local window around this stage0 call
-        win_before = tbody[max(0, pos - 350) : pos]
+        win_before = tbody[max(0, pos - 900) : pos]
         if not re.search(r"RecStateBanksGuard|arm_pp0|pp0_guard|pp0\b", win_before):
             errs.append(Violation("O3_STAGE_CALL_NOT_PINGPONG_WIRED", "`sym_pp_window_stage0` call site missing nearby RAII bank guard"))
 
@@ -1855,14 +1855,15 @@ struct RecStateBanksGuard {{
 
 bool sym_pp_window_stage0(Engine* e0, const int32_t* tokens, int t, float* host_pass_dst,
                           int slot = 0, int prev_slot = -1, float* snap_dst = nullptr, int snap_key = 0,
-                          bool row0_preloaded = false) {{
+                          bool row0_preloaded = false, bool sibling_tree = false) {{
     return true;
 }}
 
 bool sym_pp_window_stage1(Engine* e1, const int32_t* tokens, int t, bool picks,
                           int slot = 0, int out_row_off = 0, float* snap_dst = nullptr, int snap_key = 0,
                           bool split_lmhead = false,
-                          int push_hn_slot = -1, int prev_hn_slot = -1) {{
+                          int push_hn_slot = -1, int prev_hn_slot = -1,
+                          bool sibling_tree = false) {{
     return true;
 }}
 
@@ -2225,7 +2226,7 @@ SCALPEL_MUTANTS: Sequence[MutantRow] = (
     MutantRow(
         "M11_pollute_stage0_signature",
         "gm",
-        lambda s: s.replace("bool row0_preloaded = false)", "bool row0_preloaded = false, bool pingpong = false)"),
+        lambda s: s.replace("bool row0_preloaded = false, bool sibling_tree = false)", "bool row0_preloaded = false, bool sibling_tree = false, bool pingpong = false)"),
         "O3_STAGE01_SIGNATURE_POLLUTED",
     ),
     MutantRow(

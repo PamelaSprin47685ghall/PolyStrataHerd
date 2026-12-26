@@ -1868,3 +1868,59 @@ python3 -B "$t/rocm_tp3_r8_build.py" --paired --src "$SRC" --compile "$d/paired"
 普通编译的 `exchange.o` 只有四个交接核（发/收各含计时和诊断实例）。两种发核均为 22 VGPR、4 B LDS，两种收核均为 87 VGPR、9304 B LDS，均 wave32、无 private 和溢出。ISA 含系统域读旗、缓存失效、写排空、块屏障和计时指令。对照原对象 kernarg 元数据，边界与内部层的序号参数索引分别为 15 和 23。用 §5.77 三卡实录在 CPU 复算诊断轮各表末行：480 行中 8 行合法全零，其余 472 行均能区分只重复前 32 列的错误接收。
 
 设备入口 `replay --pair DIR` 仅接受八项 `HERD_` 配置：前缀 `HERD_ROCM_MOE_PF_` 的 `R8/LOCAL_Q/VEC_SX/COMPACT_GRID/GU_FAST128` 均为 `1`；前缀 `HERD_ROCM_SYM_TP3_` 的 `PF_MAXROWS=1024`、`PF_MOE_AR_GR_NORM=1`、`GR_NORM_QUANT_XN=1`。不另设 CTA 或传输选项。**设备未运行**：系统盘链路故障门仍关闭。离线检查不证明跨卡可见性、隐藏比例或性能；本实验不含共享专家投影、注意力及跨层状态依赖，不能替代整机同步 PP、全长生成和 KL 验收。
+
+### 5.80 ROCm 最终封版核验（2026-12-26）：源码统一、开关裁决与 `.71` / `.50` 实测
+
+#### 构建、二进制哈希与源码一致性
+
+- **上游子模块**：本地 `third_party/upstream` 保持纯净、未修改，锁定在 `df2c3ff3002cd8af4c914c7fe4ee21379a5210d3`（`v0.2.20-poly.10`）。（`.71`、`.50` 为非 git 同步副本。）
+- **根构建文件校验（SHA-256，三机一致）**：`CMakeLists.txt` `92abf0414bc102caeb13304e3d108b48a9083de428c084e4f27c359556011803`、`cmake/HerdFeatureModule.cmake` `dcfaacd92e846809133fd282320859fcfab274020be32cece29af6011a60b787`、`CMakePresets.json` `8380661b1d330c3ecab2d316dc4c0356ef088d4018529d80858fccd1bd7dc450`。`rsync -azni --delete --exclude='__pycache__/'` 对 `features/` 与 `cmake/` 均返回空输出（零漂移）。
+- **清理范围**：原 `scripts/tp3-p2p-patches/` 已合入 `features/grouped-moe/src/musa_sym_tp3.{hpp,hip}` 与 `rocm_tp3_draft_commit_host.hpp` 并删除（3 文件）；删除 25 个已废弃 `rocm_tp3_{toss,pp,r8}_*` / `direct_vram` / `draft_commit_overlay` 文件（9 `toss` + 6 `pp` + 5 `r8` + 5 `direct_vram`/`draft_commit_overlay`）及 `rocm_wave_r19_b2c_int8_ar_test.py`，并将 `rocm_tp3_r8_slice.hpp` 从 `tests/` 迁至 `src/`（`tp3_capacity=149, capacity=318`，保留 `features/grouped-moe/tests/rocm_tp3_r8_slice_test.cpp`）。§5.78/§5.79 中对 `rocm_tp3_toss_*` 的命令仅作历史记录保留。
+- **静态与回归测试**：`tools/verify_modules.py` 本地/`.71`/`.50` 均 `21/21 PASS`；`bash tools/delivery_smoke.sh` `REFERENCE_SMOKE_PASS scope=isolated-cpu-baseline-only`（`6/6` CTest）；9 项 Python 契约测试全通过（含修复 `g11` 锚点后的 `musa_wave_x40_gdn_r8_cliff_test.py` `7/7`）。
+- **`.71`（3× RX 6800 TP3，`build/rocm-gfx1030/upstream/strata-poly`）**：`md5=d3269ae3ad5b291e6b780d3a483bc2c7`，全量编译警告 `123`（`/tmp/hw71_p24/build_p24_fix.log`），末次增量警告 `1`（`/tmp/hw71_p24/build_p24_final.log`，上游 `runtime.hpp:85`），`16/16` herd 单元 CTest PASS。完整 CMake 构建仅卡在未改动的 `third_party/upstream/engine/src/poly/inkling2_test.cu:2178`（HIP 下 `cudaStreamCaptureModeRelaxed`）。
+- **`.50`（1× RX 6800，`build/wip-sage/upstream/strata-poly`）**：`md5=b8892574ff6f480149a320be00e7de74`，编译警告 `117` total / `9` unique（`/tmp/build_50_p24_final.log`），`13/13` 已编 CPU herd CTest PASS。`.50` 实卡 GPU 推理被未触碰的旧进程 PID `526513`（`/tmp/r8_stride1_gpu_parity 0`，持 `/dev/kfd` 与 `/dev/dri/renderD128`，GPU use `0%`，VRAM `2%`）阻塞，本轮仅做只读检查。
+
+#### Phase 2.3/2.4 开关裁决与真 `QKV1` 实测
+
+- **HIP-only 默认 ON（`=0` 精确回滚）**：`HERD_ROCM_MOE_PF_R8_SLICE128=1` 与 `HERD_ROCM_U4_C64_R8_2048=1`（`n_pad_min`: `6144 -> 2048`）。
+- **`HERD_GDN_INT8_EF_MP`（默认 OFF，fail-closed）**：已修补 FP32 fallthrough 并复验页错误 `71 -> 71`，非 MTP `BGEN` 可服务；但存在质量与速度代价（`KL=0.027472`, `kl_max=0.078169`, `tvd_mean=0.066755`, `top1=1.0`, `exact_tok=True`，单次 prefill `1799.4` vs `1880.9 tok/s`，仅省 `8.6–10.6 MiB/GPU`），且 Conflict #1 在 TP3 `--batch-mtp` + GDN 快照下 fail-closed 中止（`RC=-6`，`leapquant-v3: HERD_GDN_INT8_EF_MP=1 is incompatible with GDN snapshots`）。
+- **`HERD_ROCM_GDN_PF_CHUNK` / `HERD_ROCM_GDN_PF_STRIDED_FUSE`（默认 OFF，fail-closed）**：`leapquant-v3` 单独开启为 `KL=0.0`（`1870.8 / 60.45 tok/s`）；`PF_CHUNK=1` 漂移 `kl_mean=0.127104`（`kl_max=0.897322`, `top1=0.9688`, `1829.6 / 57.85`）；`STRIDED_FUSE=1` 漂移 `kl_mean=0.142779`（`kl_max=0.869452`, `top1=0.9688`, `1679.6 / 58.23`）。
+- **BFLA RD（默认 OFF）**：8K 活跃跑测（`bfla_hits=20`, `MIN_KEYS=512`, `TAIL=64`）显示 `RD_COMP=1`（`tau=0.96/0.98`）相对 `RD_COMP=0` 为 `KL=0.0`/吞吐中性，`B_std` prefill 略慢（`2092.25` vs `2104.95 tok/s`）。
+- **`HERD_SAW_K6V2`（保持 preflight-only，默认 OFF）**：真 Qwen4 `QKV1` 实测（层 `3, 19, 39`，`pos=0 rows=1024 n_head=16 n_kv=2 dim=256`，`/tmp/eval_k6v2_vs_saw4`）：
+
+| 编解码 | K RMSE / SNR / cos / relL2 / max | V RMSE / SNR / cos / relL2 / max | logit RMSE / max | attn_out RMSE / SNR / cos / relL2 / max |
+|---|---|---|---|---|
+| `saw4_k4v4` | `0.15942 / 19.31dB / 0.994124 / 0.10825 / 0.8968` | `0.07644 / 19.34dB / 0.994157 / 0.10795 / 0.6823` | `0.19857 / 1.1339` | `0.04037 / 22.82dB / 0.997410 / 0.07226 / 0.5619` |
+| `k6v2_raw` | `0.04106 / 31.09dB / 0.999611 / 0.02788 / 1.9374` | `0.28266 / 7.98dB / 0.931086 / 0.39918 / 2.9988` | `0.04984 / 1.4400` | `0.12210 / 13.21dB / 0.978339 / 0.21858 / 2.3202` |
+| `k6v2_wht` | `0.04034 / 31.25dB / 0.999625 / 0.02739 / 1.2036` | `0.27911 / 8.09dB / 0.932157 / 0.39417 / 2.5136` | `0.04905 / 1.7466` | `0.12811 / 12.79dB / 0.975711 / 0.22934 / 1.8444` |
+
+`k6v2` 虽提升 K SNR，但 V SNR 塌缩（`19.34 -> 7.98/8.09 dB`）、`attn_out` RMSE 放大约 `3×` 且占用更高（`584` vs `528 B/row`），故不接运行时。
+
+#### `.71` 终版二进制（`d3269ae3`）Phase 3.2/4.1 验收
+
+1. **`B=1..16` 与短中 prefill**（`HERD_MODULES=grouped-moe,batch-copy-draft`, `ENV_18` + `SYM_TP3_P2P=0` + `AR_FMT=fp16` + 5 项 DC 开关, `--layer-split 14,27 --max-context 4096 --batch-mtp --kv-whole --serve`, `128`-tok 提示/`128` new）：
+
+| 配置 | `rc` | `ready_s` | `wall_ms` | `combined_tps` | `decode_combined_tps` | `slot_tps_mean` | Prefill 实测 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `b1` | 0 | 77.97 | 1270.56 | 99.956 | 161.181 | 172.498 | 128 tok: `479 ms` (`267.5 tok/s`) |
+| `b2` | 0 | 77.28 | 1497.57 | 169.609 | 281.343 | 156.313 | cold `465 ms`, warm `122 ms` (`1052.3 tok/s`) |
+| `b4` | 0 | 77.31 | 2322.73 | 218.708 | 344.698 | 92.203 | cold `471 ms`, warm `120–121 ms` |
+| `b8` | 0 | 77.53 | 3774.99 | 269.140 | 417.529 | 54.728 | cold `467 ms`, warm `119–121 ms` |
+| `b16` | 0 | 77.76 | 5957.92 | 341.059 | 563.858 | 36.040 | cold `465 ms`, warm `119–123 ms` |
+| `pf_512` | 0 | 77.18 | 723.24 | — | — | — | 512 tok: `627 ms` (`816.5 tok/s`) |
+| `pf_1024` | 0 | 77.24 | 872.19 | — | — | — | 1024 tok: `770 ms` (`1330.5 tok/s`) |
+| `pf_2016` | 0 | 77.25 | 1203.07 | — | — | — | 2016 tok: `1107 ms` (`1821.2 tok/s`) |
+
+2. **R8 默认 ON vs `=0` 回滚（`B=2`, `b2_long_2016`, `max_new=64`）**：`exact_tok=true`；`r8off`（`SLICE128=0`, `R8_2048=0`）cold `1161 ms (1737.1 tok/s)` / warm `806 ms (2501.3 tok/s)` / wall `2481.6 ms` / decode combined `249.519`；`r8def`（默认 ON）cold `1084 ms (1859.8 tok/s, +7.06%)` / warm `731 ms (2758.9 tok/s, +10.30%)` / wall `2345.14 ms (-5.50%)` / decode combined `242.248`。
+
+3. **`32K` 4-SOTA 针刺召回**（`HERD_MODULES=grouped-moe,leapquant-v3,turboquant-kv,batch-copy-draft`, `saw4k4v`, `HERD_LEAP=1 W=4 R=4`, `--kv q8_0 --max-context 65536 --batch 1 --batch-mtp --lookup 3 --serve`；此组 `max-context=65536`，勿与 `1M` 校准表直接混比）：
+
+| 配置 | `rc` | `ttft_ms` | Prefill 实测 | `dec_tps` | `needle_target[1:32]` | 与 `dense` 一致 |
+|---|---:|---:|---|---:|---|---|
+| `dense` (`BFLA=0 HACHI=0`) | 0 | 34406.8（冷首跑） | `13125 ms` (`2496.7 tok/s`) | `192.70` | `31/31 exact=True` | `16/16 (31/31)` |
+| `cfgC_020_020` (`0.20 / 0.20`) | 0 | 14259.6 | `13488 ms` (`2429.4 tok/s`) | `192.07` | `31/31 exact=True` | `16/16 (31/31)` |
+| `bal_033_050` (`0.33 / 0.50`) | 0 | 14149.4 | `13514 ms` (`2424.7 tok/s`) | `192.47` | `31/31 exact=True` | `16/16 (31/31)` |
+
+说明：预填段直接产出首 token（`96454`），`BT 0` 自第 2 token 起流式输出其余 31 个 token，故 `gen_len=31` 且逐位等于 `needle_target[1:32]`。stderr 确认 `leapquant-v3`（`39504 B/head`）与 `turboquant-kv`（`saw4k4v`, `528 B/row`）均激活。
+
+- **健康状态与 AER 说明**：首套 `B=1..16` + `R8_CHECK` 脚本在过渡至 `recall` 时触及 900s 超时，遗留进程经 `SIGTERM`（非 `kill -9`）优雅退出并释放 KFD/VRAM 至 `0%`；独立 `32K` recall 结束后三卡均为 `0%` use / `0%` VRAM / `No KFD PIDs`。`dmesg` 中 `MEMORY_FAULT|GPUVM|amdgpu.*fault` 维持 `56`（最新仍在历史时间戳 `211943.935986`，**0 新增 GPU 缺页**）；综合计数因两条新增 PCIe Data Link Layer **Correctable** AER 从 `70` 增至 `72`（`215851.516194` `0000:05:00.0` `[1002:1478]` `Timeout` 与 `215949.117131` `0000:00:02.2` `[8086:6f06]` `BadDLLP`），无 uncorrectable 错误或复位。

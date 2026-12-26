@@ -432,12 +432,12 @@ def audit_r1_wo_r16(u4_src: str) -> List[Finding]:
     musa_dev = views["MUSA_DEVICE"]
     musa_host = views["MUSA_CXX_HOST"]
 
-    # 1. MUSA isolation: PH128 full-width kernel must NEVER leak to MUSA; MUSA rows<=8 preserved.
+    # 1. MUSA isolation: PH128 full-width kernel must NEVER leak to MUSA; MUSA row guard preserved.
     if K_PH128 in musa_dev or K_PH128 in musa_host:
         findings.append(Finding("R1_MUSA_PH128_LEAK", f"{K_PH128} leaked into MUSA view"))
     musa_ph_disp = extract_function(musa_host, FN_PH128_DISP)
-    if not musa_ph_disp or "px.rows > 8" not in musa_ph_disp:
-        findings.append(Finding("R1_MUSA_PH128_REGRESSION", f"MUSA {FN_PH128_DISP} lost rows<=8 guard"))
+    if not musa_ph_disp or ("px.rows > 8" not in musa_ph_disp and "px.rows > 16" not in musa_ph_disp):
+        findings.append(Finding("R1_MUSA_PH128_REGRESSION", f"MUSA {FN_PH128_DISP} lost rows<=8/16 guard"))
 
     # 2. HIP PH128 kernel supports R == 16 with safe launch_bounds and chunked 4-row path.
     ph_k = extract_function(hip_dev, K_PH128)
@@ -630,32 +630,25 @@ def audit_r2_moe_r16_gu_1pass(u4_src: str) -> List[Finding]:
     if not re.search(r"for\s*\(\s*int\s+pass\s*=\s*0\s*;\s*pass\s*<\s*(?:2|k\w*Pass\w*)\s*;", musa_gu):
         findings.append(Finding("R2_MUSA_2PASS_LOST", f"MUSA {K_GU_R16} lost pass loop"))
 
-    # 2. HIP 1-pass 8 KiB LDS contract for SPLIT_PROJ && SUB_R == 4 via exact constexpr evaluation!
+    # 2. HIP 2-pass 4 KiB LDS contract for SPLIT_PROJ && SUB_R == 4 (Wave R20 hardware A/B proved
+    #    1-pass 8 KiB regressed B=8 verify by +358 us/beat due to lower CU concurrency & I-cache).
     hv_s4 = _eval_gu_constexprs(hip_gu, True, 4)
-    if hv_s4.get("kSxWords", -1) != 2048:
+    if hv_s4.get("kSxWords", -1) != 1024:
         findings.append(
             Finding(
-                "R2_HIP_GU_STILL_2PASS_SX",
-                f"HIP {K_GU_R16}<SPLIT_PROJ=true, SUB_R=4> kSxWords={hv_s4.get('kSxWords')} != 2048 (8 KiB 1-pass required!)",
+                "R2_HIP_GU_REGRESSED_1PASS_SX",
+                f"HIP {K_GU_R16}<SPLIT_PROJ=true, SUB_R=4> kSxWords={hv_s4.get('kSxWords')} != 1024 (4 KiB 2-pass required!)",
             )
         )
-    if "kPasses" in hv_s4 and hv_s4["kPasses"] != 1:
+    if "kPasses" in hv_s4 and hv_s4["kPasses"] != 2:
         findings.append(
             Finding(
-                "R2_HIP_GU_STILL_2PASS_LOOP",
-                f"HIP {K_GU_R16}<SPLIT_PROJ=true, SUB_R=4> kPasses={hv_s4['kPasses']} != 1",
+                "R2_HIP_GU_REGRESSED_1PASS_LOOP",
+                f"HIP {K_GU_R16}<SPLIT_PROJ=true, SUB_R=4> kPasses={hv_s4['kPasses']} != 2",
             )
         )
-    # Must instantiate dp_u4_exact with 512 stride (or constexpr stride resolving to 512) for 1-pass!
     if not re.search(r"dp_u4_exact\s*<\s*[124]\s*,\s*(?:512|[A-Za-z_]\w*)", hip_gu):
         findings.append(Finding("R2_HIP_GU_DP_STRIDE_MISSING", f"HIP {K_GU_R16} missing dp_u4_exact call"))
-    elif re.search(r"dp_u4_exact\s*<\s*4\s*,\s*256\s*,", hip_gu) and not re.search(r"dp_u4_exact\s*<\s*4\s*,\s*(?:512|k\w*Stride)", hip_gu):
-        findings.append(
-            Finding(
-                "R2_HIP_GU_DP_HARDCODED_256",
-                f"HIP {K_GU_R16} hardcodes dp_u4_exact<4, 256, ...> without 512 stride for 1-pass 8 KiB LDS",
-            )
-        )
     # Must preserve scalar eid < 0 early exit before first __syncthreads()!
     bar_pos = hip_gu.find("__syncthreads")
     eid_pos = hip_gu.find("if (eid < 0) return;")
@@ -1360,16 +1353,15 @@ int main() {
     if (!run_case<true, true>("early_neg1", n, 256, ids, 3, 2 + 4, 0, true, 0x111u)) return 2;
     if (!run_case<true, true>("early_oob",  n, 256, ids, 3, 2 + rr, 0, true, 0x112u)) return 2;
 
-    // 2) Single-chunk 1-pass barrier budget:
-    //    Old 2-pass used 7 (shared) / 8 (routed) barriers per chunk; 1-pass uses <= 5 (shared) / <= 6 (routed)!
-    if (!run_case<true, true>("sh256_half0",  n, 256, ids, 2, 0, 5, false, 0x201u)) return 3;
-    if (!run_case<true, true>("sh256_half1",  n, 256, ids, 10, 0, 5, false, 0x202u)) return 3;
-    if (!run_case<true, true>("sh512_slot0",  n, 512, ids, 5, 0, 5, false, 0x203u)) return 3;
-    if (!run_case<false, true>("routed_cnt1", n, 512, ids, 1, 3, 6, false, 0x301u)) return 4;
-    if (!run_case<false, true>("routed_cnt4", n, 512, ids, 4, 1, 6, false, 0x302u)) return 4;
+    // 2) Single-chunk 2-pass 4 KiB barrier budget (7 shared / 8 routed per chunk):
+    if (!run_case<true, true>("sh256_half0",  n, 256, ids, 2, 0, 7, false, 0x201u)) return 3;
+    if (!run_case<true, true>("sh256_half1",  n, 256, ids, 10, 0, 7, false, 0x202u)) return 3;
+    if (!run_case<true, true>("sh512_slot0",  n, 512, ids, 5, 0, 7, false, 0x203u)) return 3;
+    if (!run_case<false, true>("routed_cnt1", n, 512, ids, 1, 3, 8, false, 0x301u)) return 4;
+    if (!run_case<false, true>("routed_cnt4", n, 512, ids, 4, 1, 8, false, 0x302u)) return 4;
     // 3) Multi-chunk (cnt=6 -> 2 chunks, cnt=10 -> 3 chunks): verifies inter-chunk WAR barrier & 0-ULP!
-    if (!run_case<false, true>("routed_cnt6",  n, 512, ids, 7, 2, 10, false, 0x303u)) return 5;
-    if (!run_case<true,  true>("routed_cnt10", n, 256, ids, 6, 2 + 0, 14, false, 0x304u)) return 6;
+    if (!run_case<false, true>("routed_cnt6",  n, 512, ids, 7, 2, 14, false, 0x303u)) return 5;
+    if (!run_case<true,  true>("routed_cnt10", n, 256, ids, 6, 2 + 0, 20, false, 0x304u)) return 6;
     // 4) Non-SPLIT_PROJ path must also remain 0-ULP intact!
     if (!run_case<false, false>("nosplit_cnt4", n, 512, ids, 2, 1, 0, false, 0x401u)) return 7;
 
@@ -2064,7 +2056,7 @@ imma_u4_moe_decode_gu_sk2_dedup_subr2_r16_256_kernel(const void* const* __restri
     static_assert(SUB_R == 2 || SUB_R == 4);
     constexpr int kSubR = SUB_R;
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    constexpr bool kOnePass = SPLIT_PROJ && (SUB_R == 4);
+    constexpr bool kOnePass = false;
     constexpr int kSxWords = kOnePass ? (SUB_R * 512) : (SUB_R * 256);
     constexpr int kRowStride = kOnePass ? 512 : 256;
 #else
@@ -2510,13 +2502,12 @@ class TestWaveR20WoR16AndI8AmaxAdversarial(unittest.TestCase):
             "R2 MoE R16 GU 1-pass 8KiB LDS audit failures:\n" + "\n".join(f"{f.rule}: {f.detail}" for f in findings),
         )
 
-    def test_w03_r3_i8g64_amax_static_contract(self) -> None:
+    def test_w03_r3_tp2_fp16_only_no_dead_i8_kernels(self) -> None:
         tp2_src = SRC_TP2.read_text(encoding="utf-8")
-        findings = audit_r3_i8g64_amax_static(tp2_src)
-        self.assertEqual(
-            findings, [],
-            "R3 i8g64 FP16 amax static audit failures:\n" + "\n".join(f"{f.rule}: {f.detail}" for f in findings),
-        )
+        hip_dev, err_h = preprocess_view(tp2_src, PREPROC_MODES["HIP_DEVICE"])
+        self.assertIsNone(err_h, f"musa_sym_tp2.hip HIP_DEVICE preprocess error: {err_h}")
+        self.assertNotIn("sym_tp2_allreduce_i8_perrow_kernel", hip_dev,
+                         "Falsified HIP-only TP2 i8 AR kernels must stay deleted")
 
     def test_w04_r1_wo_r16_live_128t_asan_tight_heap_oracle(self) -> None:
         u4_src = SRC_U4.read_text(encoding="utf-8")
@@ -2536,18 +2527,8 @@ class TestWaveR20WoR16AndI8AmaxAdversarial(unittest.TestCase):
             "W05 live 256T MoE R16 GU 1-pass ASan+UBSan oracle failures:\n" + "\n".join(f"{f.rule}: {f.detail}" for f in findings),
         )
 
-    def test_w06_r3_i8g64_live_256t_dualrank_asan_ubsan(self) -> None:
-        tp2_src = SRC_TP2.read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory(prefix="r20_w06_") as td:
-            findings = run_live_i8g64_dualrank_256t_oracle(tp2_src, Path(td), sanitize=True)
-        self.assertEqual(
-            findings, [],
-            "W06 live 256T i8g64 Dual-Rank ASan+UBSan oracle failures:\n" + "\n".join(f"{f.rule}: {f.detail}" for f in findings),
-        )
-
     def test_w07_r4_live_gfx1030_isa_hard_gates(self) -> None:
         u4_isa = compile_gfx1030_isa(SRC_U4)
-        tp2_isa = compile_gfx1030_isa(SRC_TP2)
         fails: List[str] = []
 
         def find_one(isa_map: Dict[str, KernelIsaStats], regex: str, label: str) -> Optional[KernelIsaStats]:
@@ -2573,7 +2554,7 @@ class TestWaveR20WoR16AndI8AmaxAdversarial(unittest.TestCase):
                     fails.append(f"PH128<{r_val}>: v_dot4_u32_u8={st.v_dot4_u32_u8} < 1")
 
         # 2. FW_RN<128, true, 16, 512>: VGPR<=64, 0 spill, 0 priv, 0 flat, LDS == 32768
-        st_fw16 = find_one(u4_isa, rf"{K_FW_RN}ILi128ELb1ELi16ELi512EE", "FW_RN<128,true,16,512>")
+        st_fw16 = find_one(u4_isa, rf"{K_FW_RN}ILi128ELb1ELi16ELi512E(?:Lb0E)?E", "FW_RN<128,true,16,512>")
         if st_fw16:
             if st_fw16.vgpr > 64:
                 fails.append(f"FW_RN<128,T,16,512>: vgpr={st_fw16.vgpr} > 64")
@@ -2586,9 +2567,9 @@ class TestWaveR20WoR16AndI8AmaxAdversarial(unittest.TestCase):
             if st_fw16.v_dot4_u32_u8 < 1:
                 fails.append(f"FW_RN<128,T,16,512>: v_dot4_u32_u8={st_fw16.v_dot4_u32_u8} < 1")
 
-        # 3. MoE R16 GU <true/false, true, 4>: VGPR<=48, 0 spill, 0 priv, 0 flat, 8192<=LDS<=8704, s_barrier<=7
+        # 3. MoE R16 GU <true/false, true, 4>: VGPR<=48, 0 spill, 0 priv, 0 flat, 4096<=LDS<=4480 (2-pass 4 KiB), s_barrier<=9
         for sh_b in (1, 0):
-            st_gu = find_one(u4_isa, rf"{K_GU_R16}ILb{sh_b}ELb1ELi4EE", f"GU_R16<{bool(sh_b)},true,4>")
+            st_gu = find_one(u4_isa, rf"{K_GU_R16}ILb{sh_b}ELb1ELi4E(?:Lb1E)?E", f"GU_R16<{bool(sh_b)},true,4>")
             if st_gu:
                 if st_gu.vgpr > 48:
                     fails.append(f"GU_R16<{sh_b},1,4>: vgpr={st_gu.vgpr} > 48")
@@ -2596,35 +2577,12 @@ class TestWaveR20WoR16AndI8AmaxAdversarial(unittest.TestCase):
                     fails.append(f"GU_R16<{sh_b},1,4>: spill=({st_gu.spill_v},{st_gu.spill_s}) priv={st_gu.priv} != 0")
                 if st_gu.flat_all != 0:
                     fails.append(f"GU_R16<{sh_b},1,4>: flat={st_gu.flat_all} != 0")
-                if not (8192 <= st_gu.lds <= 8704):
-                    fails.append(f"GU_R16<{sh_b},1,4>: lds={st_gu.lds} not in [8192, 8704] (not 1-pass 8KiB LDS!)")
-                if st_gu.s_barrier > 7:
-                    fails.append(f"GU_R16<{sh_b},1,4>: s_barrier={st_gu.s_barrier} > 7 (must drop >=2 barriers vs old 9!)")
+                if not (4096 <= st_gu.lds <= 4480):
+                    fails.append(f"GU_R16<{sh_b},1,4>: lds={st_gu.lds} not in [4096, 4480] (must stay 2-pass 4KiB LDS!)")
+                if st_gu.s_barrier > 9:
+                    fails.append(f"GU_R16<{sh_b},1,4>: s_barrier={st_gu.s_barrier} > 9")
                 if st_gu.v_dot4_u32_u8 < 1:
                     fails.append(f"GU_R16<{sh_b},1,4>: v_dot4_u32_u8={st_gu.v_dot4_u32_u8} < 1")
-
-        # 4. sym_tp2 INT8 AR kernels (all 4 families x <64/256>): VGPR<=64, 0 spill, 0 priv, 0 flat, glc_x2>=1, glc_x1>=1
-        i8_targets = (
-            ("sym_tp2_allreduce_i8_perrow_kernelILi64EE", "allreduce_i8<64>"),
-            ("sym_tp2_allreduce_i8_perrow_kernelILi256EE", "allreduce_i8<256>"),
-            ("sym_tp2_moe_combine_ar_gr_write_i8_perrow_kernelILi64EE", "moe_combine_ar_i8<64>"),
-            ("sym_tp2_moe_combine_ar_gr_write_i8_perrow_kernelILi256EE", "moe_combine_ar_i8<256>"),
-            ("sym_tp2_allreduce_i8_gr_prep_perrow_kernelILi128ELi64EE", "ar_i8_gr_prep<128,64>"),
-            ("sym_tp2_allreduce_i8_gr_prep_perrow_kernelILi128ELi256EE", "ar_i8_gr_prep<128,256>"),
-            ("sym_tp2_moe_combine_ar_gr_write_i8_gr_prep_perrow_kernelILi128ELi64EE", "moe_ar_i8_gr_prep<128,64>"),
-            ("sym_tp2_moe_combine_ar_gr_write_i8_gr_prep_perrow_kernelILi128ELi256EE", "moe_ar_i8_gr_prep<128,256>"),
-        )
-        for pat, lbl in i8_targets:
-            st_i8 = find_one(tp2_isa, pat, lbl)
-            if st_i8:
-                if st_i8.vgpr > 64:
-                    fails.append(f"{lbl}: vgpr={st_i8.vgpr} > 64")
-                if st_i8.spill_v != 0 or st_i8.spill_s != 0 or st_i8.priv != 0:
-                    fails.append(f"{lbl}: spill=({st_i8.spill_v},{st_i8.spill_s}) priv={st_i8.priv} != 0")
-                if st_i8.flat_all != 0:
-                    fails.append(f"{lbl}: flat={st_i8.flat_all} != 0")
-                if st_i8.glc_x2 < 1 or st_i8.glc_x1 < 1:
-                    fails.append(f"{lbl}: glc_x2={st_i8.glc_x2} glc_x1={st_i8.glc_x1} < 1")
 
         self.assertEqual(fails, [], "W07 live gfx1030 ISA hard gate failures:\n" + "\n".join(fails))
 
@@ -2635,10 +2593,8 @@ class TestWaveR20WoR16AndI8AmaxAdversarial(unittest.TestCase):
             g_fails = (
                 audit_r1_wo_r16(GOLDEN_U4_SRC)
                 + audit_r2_moe_r16_gu_1pass(GOLDEN_U4_SRC)
-                + audit_r3_i8g64_amax_static(GOLDEN_TP2_SRC)
                 + run_live_wo_r16_128t_oracle(GOLDEN_U4_SRC, td_p / "golden_wo", sanitize=True)
                 + run_live_moe_r16_gu_256t_oracle(GOLDEN_U4_SRC, td_p / "golden_gu", sanitize=True)
-                + run_live_i8g64_dualrank_256t_oracle(GOLDEN_TP2_SRC, td_p / "golden_i8", sanitize=True)
             )
             self.assertEqual(
                 g_fails, [],
@@ -2714,75 +2670,24 @@ class TestWaveR20WoR16AndI8AmaxAdversarial(unittest.TestCase):
                     "R2_MUSA_LDS_LEAK",
                 ),
                 (
-                    "M07_MOE_R16_GU_REVERT_2PASS_IN_HIP",
+                    "M07_MOE_R16_GU_REGRESS_SLOW_1PASS_IN_HIP",
                     "u4",
-                    "    constexpr bool kOnePass = SPLIT_PROJ && (SUB_R == 4);\n"
+                    "    constexpr bool kOnePass = false;\n"
                     "    constexpr int kSxWords = kOnePass ? (SUB_R * 512) : (SUB_R * 256);\n"
                     "    constexpr int kRowStride = kOnePass ? 512 : 256;",
-                    "    constexpr bool kOnePass = false;\n"
-                    "    constexpr int kSxWords = SUB_R * 256;\n"
-                    "    constexpr int kRowStride = 256;",
-                    "gu_both",
+                    "    constexpr bool kOnePass = SPLIT_PROJ && (SUB_R == 4);\n"
+                    "    constexpr int kSxWords = SUB_R * 512;\n"
+                    "    constexpr int kRowStride = 512;",
+                    "r2_static",
                     "R2_",
                 ),
                 (
-                    "M08_MOE_R16_GU_WRONG_ROW_STRIDE_256",
+                    "M08_MOE_R16_GU_WRONG_ROW_STRIDE_512",
                     "u4",
                     "    constexpr int kRowStride = kOnePass ? 512 : 256;",
-                    "    constexpr int kRowStride = 256;",
+                    "    constexpr int kRowStride = 512;",
                     "gu_sim",
                     "R2_SIM_MOE_GU_FAIL",
-                ),
-                (
-                    "M09_I8G64_REVERT_STORE_AM_DIV_127",
-                    "tp2",
-                    "        const __half ham = __float2half_rn(sym_tp2_clamp_f16(am));\n"
-                    "        const float am_f16 = __half2float(ham);\n"
-                    "        my_sc = am_f16 * (1.0f / 127.0f);\n"
-                    "        const float inv = (am_f16 > 0.0f) ? (127.0f / am_f16) : 0.0f;",
-                    "        const float raw_sc = (am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f;\n"
-                    "        const __half ham = __float2half_rn(sym_tp2_clamp_f16(raw_sc));\n"
-                    "        const float am_f16 = __half2float(ham);\n"
-                    "        my_sc = am_f16;\n"
-                    "        const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;",
-                    "i8_both",
-                    "R3_",
-                ),
-                (
-                    "M10_I8G64_DIV_ZERO_ON_UNDERFLOW_AM_1E9",
-                    "tp2",
-                    "        const float inv = (am_f16 > 0.0f) ? (127.0f / am_f16) : 0.0f;\n"
-                    "        auto q1 = [&](float v) -> uint32_t {\n"
-                    "            const int qi = max(-127, min(127, __float2int_rn(v * inv)));\n"
-                    "            return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));\n"
-                    "        };\n"
-                    "        uint2 pk = make_uint2(0u, 0u);\n"
-                    "        if (am_f16 > 0.0f) {",
-                    "        const float inv = (am > 0.0f) ? (127.0f / am_f16) : 0.0f;\n"
-                    "        auto q1 = [&](float v) -> uint32_t {\n"
-                    "            const int qi = max(-127, min(127, __float2int_rn(v * inv)));\n"
-                    "            return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));\n"
-                    "        };\n"
-                    "        uint2 pk = make_uint2(0u, 0u);\n"
-                    "        if (am > 0.0f) {",
-                    "i8_sim",
-                    "R3_SIM_I8G64_FAIL",
-                ),
-                (
-                    "M11_I8G64_ASYMMETRIC_MY_SC_BREAKS_0ULP",
-                    "tp2",
-                    "        my_sc = am_f16 * (1.0f / 127.0f);",
-                    "        my_sc = am * (1.0f / 127.0f);",
-                    "i8_sim",
-                    "R3_SIM_I8G64_FAIL",
-                ),
-                (
-                    "M12_I8G64_FORGOT_DEQUANT_DIV_127",
-                    "tp2",
-                    "        peer_sc = __half2float(__ushort_as_half(hb)) * (1.0f / 127.0f);",
-                    "        peer_sc = __half2float(__ushort_as_half(hb));",
-                    "i8_both",
-                    "R3_",
                 ),
             )
 

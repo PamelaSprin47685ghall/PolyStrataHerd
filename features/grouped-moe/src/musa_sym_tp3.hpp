@@ -18,10 +18,9 @@ constexpr int kSymTp3World = 3;
 constexpr int kSymTp3Banks = 2;              // Bank A (0) / Bank B (1) independent Ping-Pong mailboxes
 constexpr int kSymTp3Slots = 2;              // Double-buffered slots per bank (eliminates overwrite races)
 constexpr int kSymTp3MaxRows = 16;           // Max decode/verify rows per bank (covers DFlash-2 n=8 & B=8 MTP 16)
-constexpr int kSymTp3PrefillMaxRows = 512;   // Bulk prefill chunk max rows
+constexpr int kSymTp3PrefillMaxRows = 1024;  // Bulk prefill chunk max rows
 constexpr int kSymTp3MaxDim = 2048;          // Qwen4 n_embd = 2048
 constexpr int kSymTp3FlagStride = 16;        // 16 uint32 = 64B cacheline stride per row (zero false sharing)
-constexpr size_t kSymTp3I8RowStrideU32 = 528u; // 512 u32 int8 body + 16 u32 (64B) FP32 scale slot
 
 // Fail-closed ROCm Sym-TP3 environment parsers:
 //   HERD_ROCM_SYM_TP3: unset / "" / "0" -> false (default OFF); "1" -> true; else stderr + std::abort().
@@ -35,17 +34,14 @@ inline bool sym_tp3_parse_rocm_env_value(const char* v) noexcept {
     std::abort();
 }
 
-// Fail-closed wire format parser:
-//   HERD_ROCM_SYM_TP3_AR_FMT: unset / "" / "fp16" -> 0; "i8g256" -> 1; else stderr + std::abort().
-inline int sym_tp3_parse_rocm_ar_fmt_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0') return 0;
-    if (v[0] == 'f' && v[1] == 'p' && v[2] == '1' && v[3] == '6' && v[4] == '\0') return 0;
-    if (v[0] == 'i' && v[1] == '8' && v[2] == 'g' && v[3] == '2' && v[4] == '5' && v[5] == '6' && v[6] == '\0') {
-        return 1;
-    }
+// Fail-closed BAR2 P2P direct-VRAM mutual-push toggle:
+//   HERD_ROCM_SYM_TP3_P2P: unset / "" / "0" -> false (default OFF); "1" -> true; else stderr + std::abort().
+inline bool sym_tp3_parse_rocm_p2p_env_value(const char* v) noexcept {
+    if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
     std::fprintf(stderr,
-                 "[herd-sym-tp3] FATAL: invalid HERD_ROCM_SYM_TP3_AR_FMT='%s' "
-                 "(expected unset, \"\", \"fp16\", or \"i8g256\")\n",
+                 "[herd-sym-tp3] FATAL: invalid HERD_ROCM_SYM_TP3_P2P='%s' "
+                 "(expected unset, \"\", \"0\", or \"1\")\n",
                  v);
     std::abort();
 }
@@ -60,6 +56,25 @@ inline bool sym_tp3_parse_rocm_pingpong_env_value(const char* v) noexcept {
                  "(expected unset, \"\", \"1\", or \"0\")\n",
                  v);
     std::abort();
+}
+
+// Fail-closed prefill chunk max rows parser:
+//   HERD_ROCM_SYM_TP3_PF_MAXROWS: unset / "" / "1024" -> 1024 (default); "512" -> 512; else stderr + std::abort().
+inline int sym_tp3_parse_rocm_pf_max_rows_env_value(const char* v) noexcept {
+    if (!v || v[0] == '\0') return kSymTp3PrefillMaxRows;
+    if (v[0] == '5' && v[1] == '1' && v[2] == '2' && v[3] == '\0') return 512;
+    if (v[0] == '1' && v[1] == '0' && v[2] == '2' && v[3] == '4' && v[4] == '\0') return 1024;
+    std::fprintf(stderr,
+                 "[herd-sym-tp3] FATAL: invalid HERD_ROCM_SYM_TP3_PF_MAXROWS='%s' "
+                 "(expected unset, \"\", \"512\", or \"1024\")\n",
+                 v);
+    std::abort();
+}
+
+inline int sym_tp3_prefill_max_rows() noexcept {
+    static const int kMaxRows = sym_tp3_parse_rocm_pf_max_rows_env_value(
+        std::getenv("HERD_ROCM_SYM_TP3_PF_MAXROWS"));
+    return kMaxRows;
 }
 
 // Exact non-divisible-by-3 Qwen4-35B-A3B geometry for each rank in {0, 1, 2}.
@@ -111,7 +126,47 @@ struct SymTp3Geometry {
     }
 };
 
+inline bool sym_tp3_qsa_swap_12_enabled() noexcept {
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    const char* v = std::getenv("HERD_ROCM_TP3_QSA_SWAP_12");
+    if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
+        cached = 0;
+    } else if (v[0] == '1' && v[1] == '\0') {
+        cached = 1;
+    } else {
+        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_TP3_QSA_SWAP_12=\"%s\" (expected 0/1)\n", v);
+        std::abort();
+    }
+    return cached != 0;
+}
+
+inline int sym_tp3_shared_bal_mode() noexcept {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    const char* v = std::getenv("HERD_ROCM_TP3_SHARED_BAL");
+    if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
+        cached = 0;
+    } else if (v[0] == '1' && v[1] == '\0') {
+        cached = 1;
+    } else if (v[0] == '2' && v[1] == '\0') {
+        cached = 2;
+    } else if (v[0] == 51 && v[1] == 0) {
+        cached = 3;
+    } else {
+        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_TP3_SHARED_BAL=\"%s\" (expected 0/1/2/3)\n", v);
+        std::abort();
+    }
+    return cached;
+}
+
+inline bool sym_tp3_shared_bal_enabled() noexcept {
+    return sym_tp3_shared_bal_mode() != 0;
+}
+
 inline SymTp3Geometry sym_tp3_geometry_for_rank(int rank) noexcept {
+    const int sh_bal_mode = sym_tp3_shared_bal_mode();
+    const bool qsa_swap_12 = sym_tp3_qsa_swap_12_enabled();
     SymTp3Geometry g{};
     if (rank == 0) {
         g.rank = 0;
@@ -128,7 +183,7 @@ inline SymTp3Geometry sym_tp3_geometry_for_rank(int rank) noexcept {
         g.qsa_wo_n_in = 1536;
         g.sh_ff = 256;
         g.sh_off = 0;
-        g.run_shared = true;
+        g.run_shared = (sh_bal_mode != 1);
         g.expert_rem = 1;
         g.router_parity_code = (kSymTp3World << 4) | g.expert_rem;
     } else if (rank == 1) {
@@ -139,14 +194,22 @@ inline SymTp3Geometry sym_tp3_geometry_for_rank(int rank) noexcept {
         g.gdn_k_head_off = 5;
         g.gdn_d_inner = 1280;
         g.gdn_conv_dim = 2560;
-        g.qsa_n_head = 4;
-        g.qsa_n_kv = 2;
-        g.qsa_q_head_off = 6;
-        g.qsa_kv_head_off = 0;
-        g.qsa_wo_n_in = 1024;
+        if (qsa_swap_12) {
+            g.qsa_n_head = 6;
+            g.qsa_n_kv = 1;
+            g.qsa_q_head_off = 10;
+            g.qsa_kv_head_off = 1;
+            g.qsa_wo_n_in = 1536;
+        } else {
+            g.qsa_n_head = 4;
+            g.qsa_n_kv = 2;
+            g.qsa_q_head_off = 6;
+            g.qsa_kv_head_off = 0;
+            g.qsa_wo_n_in = 1024;
+        }
         g.sh_ff = 256;
-        g.sh_off = 256;
-        g.run_shared = true;
+        g.sh_off = (sh_bal_mode == 0 || sh_bal_mode == 3) ? 256 : 0;
+        g.run_shared = (sh_bal_mode == 0 || sh_bal_mode == 3);
         g.expert_rem = 2;
         g.router_parity_code = (kSymTp3World << 4) | g.expert_rem;
     } else if (rank == 2) {
@@ -157,14 +220,22 @@ inline SymTp3Geometry sym_tp3_geometry_for_rank(int rank) noexcept {
         g.gdn_k_head_off = 10;
         g.gdn_d_inner = 1536;
         g.gdn_conv_dim = 3072;
-        g.qsa_n_head = 6;
-        g.qsa_n_kv = 1;
-        g.qsa_q_head_off = 10;
-        g.qsa_kv_head_off = 1;
-        g.qsa_wo_n_in = 1536;
-        g.sh_ff = 256;
-        g.sh_off = 0;
-        g.run_shared = false;
+        if (qsa_swap_12) {
+            g.qsa_n_head = 4;
+            g.qsa_n_kv = 2;
+            g.qsa_q_head_off = 6;
+            g.qsa_kv_head_off = 0;
+            g.qsa_wo_n_in = 1024;
+        } else {
+            g.qsa_n_head = 6;
+            g.qsa_n_kv = 1;
+            g.qsa_q_head_off = 10;
+            g.qsa_kv_head_off = 1;
+            g.qsa_wo_n_in = 1536;
+        }
+        g.sh_ff = (sh_bal_mode == 1) ? 512 : 256;
+        g.sh_off = (sh_bal_mode == 2) ? 256 : 0;
+        g.run_shared = (sh_bal_mode == 1 || sh_bal_mode == 2);
         g.expert_rem = 0;
         g.router_parity_code = (kSymTp3World << 4) | g.expert_rem;
     }
@@ -284,7 +355,8 @@ struct SymTp3EngineInfo {
 
 // Environment & lifecycle queries
 bool sym_tp3_enabled_by_env() noexcept;
-int sym_tp3_ar_fmt_mode() noexcept;
+bool sym_tp3_p2p_enabled_by_env() noexcept;
+bool sym_tp3_p2p_active() noexcept;
 bool sym_tp3_pingpong_enabled_by_env() noexcept;
 bool sym_tp3_init_runtime() noexcept;
 bool sym_tp3_is_ready() noexcept;
@@ -308,6 +380,53 @@ void sym_tp3_run_parallel_3(std::function<void()> fn0,
 
 // Bulk/per-row in-place AllReduce on buf[rows, dim] (rows in 1..512, dim == 2048).
 bool sym_tp3_allreduce_inplace(int rank, float* buf, int rows, int dim, void* stream) noexcept;
+
+// Prefill Attn/GDN fused bulk FP16 AllReduce + GR residual + RMSNorm -> r_io, gr_xn (default OFF, fail-closed).
+bool sym_tp3_pf_ar_gr_norm_enabled() noexcept;
+bool sym_tp3_gr_norm_quant_xn_enabled() noexcept;
+bool sym_tp3_allreduce_bulk_fp16_gr_norm(int rank,
+                                         float* r_io,
+                                         const float* block_out,
+                                         const float* prev_inject,
+                                         const float* w_norm,
+                                         float* gr_xn,
+                                         int rows, int dim, int hc,
+                                         float eps, void* stream,
+                                         uint32_t* x_u32_out = nullptr,
+                                         float* x_scales = nullptr,
+                                         uint32_t* x_sums = nullptr) noexcept;
+
+// Split-phase bulk FP16 AllReduce for Prefill Tik-Tok (double-slot prefill_buf_d / prefill_flag_d).
+bool sym_tp3_push_bulk_fp16(int rank, const float* buf, int rows, int dim, uint32_t seq_off, void* stream,
+                            const float* d_buf = nullptr, const int32_t* ids = nullptr,
+                            const float* wts = nullptr, int n_used = 0) noexcept;
+bool sym_tp3_wait_reduce_bulk_fp16(int rank, float* buf, int rows, int dim,
+                                   uint32_t seq_off, uint32_t advance_n, void* stream) noexcept;
+
+// Prefill / Host-MoE / Decode local sum (skipping ids < 0 -> 0*NaN immune) + chunked in-place AllReduce.
+bool sym_tp3_moe_sum_allreduce_f32(int rank,
+                                   const float* d_buf, const int32_t* ids, const float* wts,
+                                   float* fo_inout, int n_embd, int n_used, int rows,
+                                   void* stream, int layer = -1) noexcept;
+
+// Toggle for fused Prefill MoE-Sum + 3-Rank FP16 Bulk AllReduce + GR Write/RMSNorm (+ optional QUANT_XN).
+bool sym_tp3_pf_moe_ar_gr_norm_enabled() noexcept;
+
+bool sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm(int rank,
+                                                 float* r_io,
+                                                 const float* fo_inout,
+                                                 const float* d_buf,
+                                                 const int32_t* ids,
+                                                 const float* wts,
+                                                 int n_used,
+                                                 const float* prev_inject,
+                                                 const float* w_norm,
+                                                 float* gr_xn,
+                                                 int rows, int dim, int hc,
+                                                 float eps, void* stream,
+                                                 uint32_t* x_u32_out = nullptr,
+                                                 float* x_scales = nullptr,
+                                                 uint32_t* x_sums = nullptr, int layer = -1) noexcept;
 
 // Per-row Attn AllReduce + Inplace GR Residual Update + 4-Stream GR-Prep (rows in 1..16, n_embd=2048, hc=4).
 bool sym_tp3_allreduce_gr_prep(int rank,
@@ -437,6 +556,22 @@ bool sym_tp3_lmhead_reduce_merge(int rank,
                                  void* stream) noexcept;
 
 bool sym_tp3_filter_experts_mod3(int32_t* ids, float* wts, int total, int target_rem, void* stream) noexcept;
+
+// Wave A: 0-ULP split-column GDN state update for prefill (HERD_ROCM_GDN_PF_COLS={4,8,16}, default OFF)
+bool rocm_gdn_step_sigmoid_split(float* qkv, float* alpha, float* beta,
+                                 const float* dt, const float* a, float* s,
+                                 const float* z, const float* o_norm, float* out,
+                                 int dim, int n_head, int k_heads, int rows,
+                                 float norm_eps, void* stream,
+                                 float* snap, size_t stride, unsigned snaps) noexcept;
+
+bool rocm_gdn_step_seqs_sigmoid_split(float* qkv, float* alpha, float* beta,
+                                      const float* dt, const float* a,
+                                      int n_seqs, const int* first, const int* seq_rows,
+                                      float* const* states, float* const* snaps,
+                                      const float* z, const float* o_norm, float* out,
+                                      int dim, int n_head, int k_heads, int rows,
+                                      float norm_eps, void* stream) noexcept;
 
 } // namespace herd::grouped_moe
 

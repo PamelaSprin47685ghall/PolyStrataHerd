@@ -421,10 +421,10 @@ def audit_r1_static(gdn_src: str, seams_src: str) -> Dict[str, List[str]]:
             if not re.search(rf"integral_constant\s*<\s*int\s*,\s*{rv}\s*>", rN_fn):
                 add("R1_STATE_ONLY_R8_DISPATCH_INCOMPLETE",
                     f"state_only_rN missing integral_constant<int, {rv}> dispatch")
-        if not re.search(r"leap_q4_gdn_raw_fp16_head32_512_musa_kernel\s*<\s*false\s*,\s*true\s*,\s*false\s*,\s*0\s*,\s*true\s*>", rN_fn):
+        if not re.search(r"leap_q4_gdn_raw_fp16_head32_512_musa_kernel\s*<\s*false\s*,\s*true\s*,\s*false\s*,\s*0\s*,\s*true\s*(?:,\s*(?:true|false)\s*)?>", rN_fn):
             add("R1_STATE_ONLY_DYNAMIC_PH128_MISSING",
                 "state_only_rN missing dynamic FIXED_ROWS=0, WRITE_PH128=true fallback")
-        if not re.search(r"leap_q4_gdn_raw_fp16_head32_512_musa_kernel\s*<\s*false\s*,\s*true\s*,\s*false\s*>", rN_fn):
+        if not re.search(r"leap_q4_gdn_raw_fp16_head32_512_musa_kernel\s*<\s*false\s*,\s*true\s*,\s*false\s*(?:,\s*0\s*,\s*false\s*,\s*(?:true|false)\s*)?>", rN_fn):
             add("R1_STATE_ONLY_DYNAMIC_FALLBACK_MISSING",
                 "state_only_rN missing dynamic FIXED_ROWS=0, WRITE_PH128=false fallback")
 
@@ -497,7 +497,7 @@ def audit_r1_static(gdn_src: str, seams_src: str) -> Dict[str, List[str]]:
                 add("R1_SEAMS_STATE_ONLY_CHAIN_BROKEN",
                     "seams_qwen4.cpp fused block missing state_only_r1 / state_only_rN chain")
             if not re.search(r"\bn\s*>=\s*1\s*&&\s*n\s*<=\s*8\b", fuse_body) and not re.search(
-                r"q4_ph128_decide\s*\([\s\S]{0,220}?,\s*8\s*\)", fuse_body
+                r"q4_ph128_decide\s*\([\s\S]{0,220}?,\s*(?:8|16)\s*\)", fuse_body
             ):
                 add("R1_SEAMS_PH128_R8_UNREACHABLE",
                     "seams_qwen4.cpp fused block does not allow use_ph128 for n in 1..8")
@@ -595,8 +595,11 @@ struct LaunchRec {
 
 static LaunchRec g_rec{};
 
+static inline bool musa_gdn_int8_state_env() { return false; }
+
 template <bool USE_SEQS = false, bool INLINE_L2_QK = false, bool WRITE_Q8 = true,
-          int FIXED_ROWS = 0, bool WRITE_PH128 = false>
+          int FIXED_ROWS = 0, bool WRITE_PH128 = false,
+          bool INT8_STATE = false, bool PARK_ARGS = false, bool TID_FENCE = false>
 static void stub_launch_head32(
     int grid_x, int block_x, int shmem, void* stream,
     const float* /*qkv*/, const float* /*decay*/, const float* /*share*/,
@@ -917,6 +920,15 @@ static bool leap_q4_gdn_raw_fp16_conv_epilogue_allowed() noexcept {
     return g_cfg.conv_allowed != 0;
 }
 
+template <typename... Args>
+static void leap_q4_gdn_raw_fp16_state_only_hamax_r2(Args&&...) {}
+
+template <typename... Args>
+static bool leap_q4_gdn_raw_fp16_state_only_vsplit2_256_r2(Args&&...) { return false; }
+
+template <typename... Args>
+static bool leap_q4_gdn_raw_fp16_state_only_sibling_rN(Args&&...) { return false; }
+
 static void leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
     const float*, const float*, const float*, const float*,
     float*, const float*, float*, float*,
@@ -985,6 +997,14 @@ static bool musa_gdn_vsplit_wo_gate_decode(
     const float*, std::size_t, bool, float*, int, float, void*) noexcept { return false; }
 static bool musa_gdn_vsplit_wo_decode(
     const void*, float, int, int, const float*, const float*, float*, int, float, void*) noexcept { return false; }
+static void* resolve_u4_dense_decode_from_hamax_r2() noexcept { return nullptr; }
+static bool musa_has_u4_dense_ptr(const void*) noexcept { return false; }
+template <typename... Args>
+static bool musa_u4_dense_decode_from_hamax_r2(Args&&...) noexcept { return false; }
+template <typename... Args>
+static bool musa_try_staged_gdn_r2(Args&&...) noexcept { return false; }
+static bool q4_rec_sibling_tree_is_armed(const Qwen4*, int) noexcept { return false; }
+static bool musa_gdn_head_amax_quant_enabled() noexcept { return false; }
 static bool musa_wo_perhead128_enabled() noexcept { return g_cfg.wo_ph128_env != 0; }
 
 using CanPerHead128WoFn = bool (*)(const void*, int, int, int) noexcept;
@@ -1174,6 +1194,7 @@ def build_r4_seams_cpp(seams_src: str) -> str:
         "static void run_single_seq(Qwen4* e, Qwen4::Block& b, int n, bool raw_fp16, void* wo_q8,\n"
         "                           float* cur_past, float* snap_past, float* cur_s, float* snap_s,\n"
         "                           Config cfg, bool need_repair) {\n"
+        "    const bool int8_state = false;\n"
         f"{single_blk}\n"
         "    g_tr.fell_past_single_seq = 1;\n"
         "}\n"
@@ -1636,8 +1657,8 @@ class TestWaveX40GdnR8Cliff(unittest.TestCase):
             (
                 "M_STA_04_drop_q8_ph128_mutex",
                 "gdn",
-                'static_assert(!(WRITE_Q8 && WRITE_PH128), "WRITE_Q8 and WRITE_PH128 are mutually exclusive");\n    static_assert(FIXED_ROWS == 0 ||',
-                "static_assert(FIXED_ROWS == 0 ||",
+                'static_assert(!(WRITE_Q8 && WRITE_PH128), "WRITE_Q8 and WRITE_PH128 are mutually exclusive");\n    static_assert(FIXED_ROWS == 0 ||\n                  (((FIXED_ROWS >= 1 && FIXED_ROWS <= 4) || (FIXED_ROWS >= 5 && FIXED_ROWS <= 8)) &&\n                   !USE_SEQS && INLINE_L2_QK && !WRITE_Q8),\n                  "FIXED_ROWS requires single-sequence inline-L2 no-Q8 rows 1..8");\n    const int h = int(blockIdx.x);',
+                'static_assert(FIXED_ROWS == 0 ||\n                  (((FIXED_ROWS >= 1 && FIXED_ROWS <= 4) || (FIXED_ROWS >= 5 && FIXED_ROWS <= 8)) &&\n                   !USE_SEQS && INLINE_L2_QK && !WRITE_Q8),\n                  "FIXED_ROWS requires single-sequence inline-L2 no-Q8 rows 1..8");\n    const int h = int(blockIdx.x);',
                 "R1_KERNEL_Q8_PH128_MUTEX_MISSING",
             ),
             (
@@ -1650,15 +1671,15 @@ class TestWaveX40GdnR8Cliff(unittest.TestCase):
             (
                 "M_STA_06_drop_state_only_r7",
                 "gdn",
-                "else if (rows == 7) launch_fixed_r8(std::integral_constant<int, 7>{});",
+                "else if (rows == 7) launch_with_ph(std::integral_constant<int, 7>{});",
                 "",
                 "R1_STATE_ONLY_R8_DISPATCH_INCOMPLETE",
             ),
             (
                 "M_STA_07_drop_body_unroll1",
                 "gdn",
-                "#pragma unroll 1\n    for (int t = 0; t < loop_rows; ++t)",
-                "for (int t = 0; t < loop_rows; ++t)",
+                "const int k_off0 = g << 3;\n\n#pragma unroll 1\n    for (int t = 0; t < loop_rows; ++t)",
+                "const int k_off0 = g << 3;\n\n    for (int t = 0; t < loop_rows; ++t)",
                 "R1_BODY_LOOP_UNROLL1_MISSING",
             ),
             (
@@ -1741,7 +1762,7 @@ class TestWaveX40GdnR8Cliff(unittest.TestCase):
         # 1. R8 bypasses master HERD_MUSA_GDN_FP16_FIXED=0 -> killed by R3 dispatch oracle
         g1 = replace_once(
             self.gdn_src,
-            "rows >= 5 && rows <= 8 && musa_gdn_fp16_fixed_rows_enabled() &&\n               musa_gdn_fp16_fixed_rows_r8_enabled()",
+            "rows >= 5 && rows <= 8 && musa_gdn_fp16_fixed_rows_enabled() &&\n                   musa_gdn_fp16_fixed_rows_r8_enabled()",
             "rows >= 5 && rows <= 8 && musa_gdn_fp16_fixed_rows_r8_enabled()",
         )
         rc, exe, _, err = compile_cpp(build_r3_dispatch_cpp(g1), self.workdir, "m_dyn_01")
@@ -1762,8 +1783,8 @@ class TestWaveX40GdnR8Cliff(unittest.TestCase):
         # 2. rows == 8 mis-dispatched to integral_constant<int, 4> -> killed by R3
         g2 = replace_once(
             self.gdn_src,
-            "else launch_fixed_r8(std::integral_constant<int, 8>{});",
-            "else launch_fixed_r8(std::integral_constant<int, 4>{});",
+            "else launch_with_ph(std::integral_constant<int, 8>{});",
+            "else launch_with_ph(std::integral_constant<int, 4>{});",
         )
         rc, exe, _, err = compile_cpp(build_r3_dispatch_cpp(g2), self.workdir, "m_dyn_02")
         self.assertEqual(rc, 0, err)
@@ -1777,8 +1798,8 @@ class TestWaveX40GdnR8Cliff(unittest.TestCase):
         # 3. WRITE_Q8 / WRITE_PH128 mixup (drop !do_ph128 on WRITE_Q8 branch) -> killed by R3
         g3 = replace_once(
             self.gdn_src,
-            "if (!do_ph128 && out_xq != nullptr) {",
-            "if (out_xq != nullptr) {",
+            "if (!do_ph128 && out_xq != nullptr) {\n        leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, true, true>",
+            "if (out_xq != nullptr) {\n        leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, true, true>",
         )
         rc, exe, _, err = compile_cpp(build_r3_dispatch_cpp(g3), self.workdir, "m_dyn_03")
         self.assertEqual(rc, 0, err)
@@ -1882,8 +1903,8 @@ class TestWaveX40GdnR8Cliff(unittest.TestCase):
         #     caught by live head32_512_musa_kernel static_assert compile check AND R3 oracle
         g11 = replace_once(
             self.gdn_src,
-            "leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, true, false, fixed_rows, true><<<v_heads, 512, 0, st>>>(\n                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,\n                    o_norm, out_xq, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);\n            } else {\n                leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, true, false, fixed_rows><<<v_heads, 512, 0, st>>>(\n                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,\n                    o_norm, nullptr, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);\n            }\n        };\n        if (rows == 5)",
-            "leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, true, true, fixed_rows, true><<<v_heads, 512, 0, st>>>(\n                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,\n                    o_norm, out_xq, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);\n            } else {\n                leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, true, false, fixed_rows><<<v_heads, 512, 0, st>>>(\n                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,\n                    o_norm, nullptr, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);\n            }\n        };\n        if (rows == 5)",
+            "leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, true, false, fixed_rows, ph128, false, false, false><<<v_heads, 512, 0, st>>>(\n                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,\n                    o_norm, xq, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);\n            } else if (park_args && !tid_fence) {",
+            "leap_q4_gdn_raw_fp16_head32_512_musa_kernel<false, true, ph128, fixed_rows, ph128, false, false, false><<<v_heads, 512, 0, st>>>(\n                    qkv_tmp, alpha_tmp, beta_tmp, state_fp16, empty_seqs, out, qkv_gate + conv_dim, qg_stride,\n                    o_norm, xq, k_heads, v_heads, rows, eps, output_sigmoid, snap_state, stride, sn_s);\n            } else if (park_args && !tid_fence) {",
         )
         rc, exe, _, err = compile_cpp(build_r3_dispatch_cpp(g11), self.workdir, "m_dyn_11")
         self.assertEqual(rc, 0, err)

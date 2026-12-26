@@ -39,11 +39,14 @@ if(HERD_CPU_REFERENCE)
     add_executable(herd-reference-product EXCLUDE_FROM_ALL features/bfla-v2/tests/reference_test.cpp)
     set(HERD_UPSTREAM_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/upstream/engine")
     add_subdirectory(features/kv-runtime/p1-trace)
+    add_subdirectory(features/grouped-moe)
     herd_attach_features(herd-reference-product)
+    if(TARGET herd_feature_kv-p1-trace)
+        set_target_properties(herd_feature_kv-p1-trace PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    endif()
     set_source_files_properties(
         features/saw-int4/src/gpu.hip features/saw-int4/src/fine_key_gpu.hip
         features/kv-runtime/p1-trace/dense_q8_key.hip
-        features/kv-runtime/p1-trace/dense_q8_key_gpu_test.hip
         DIRECTORY features/kv-runtime/p1-trace PROPERTIES LANGUAGE CXX)
     return()
 endif()

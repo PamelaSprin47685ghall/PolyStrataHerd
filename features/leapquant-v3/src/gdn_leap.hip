@@ -8949,7 +8949,6 @@ __device__ __forceinline__ void leap_q4_conv_norm_gates_seq_body(
 #pragma unroll 1
     for (int r = 0; r < cnt; ++r) {
         const std::size_t row = static_cast<std::size_t>(first + r);
-        const float4 w4 = reinterpret_cast<const float4*>(conv_w)[c];
         const float x = qkv_gate[row * qg_stride + c];
         const float y = s0 * w4.x + s1 * w4.y + s2 * w4.z + x * w4.w;
         const float act = y * dev_sigmoid(y);
@@ -10615,10 +10614,11 @@ static_assert(sizeof(WyTile) + kWyValues * kHeadDim * sizeof(float) +
 
 // The same wave owns its four value rows in both half-chunks, so the
 // inter-half dependency is also a wave shuffle, not an LDS round-trip.
-template <bool Full>
+template <bool Full, bool LoadHalf = false, bool StoreHalf = false>
 __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
     const float* __restrict__ qkv, const float* __restrict__ beta, const WyChunk* __restrict__ coeff,
-    float* __restrict__ fp32, float* __restrict__ out, int rows, int heads, int keys) {
+    float* __restrict__ fp32, float* __restrict__ out, int rows, int heads, int keys,
+    float* __restrict__ raw_fp16 = nullptr) {
     constexpr int C = kWyRows, H = kWyHalf, D = kHeadDim, V = kWyValues, P = kWyPanel;
     constexpr int Waves = kWyThreads / H;
     constexpr int VperW = V / Waves;
@@ -10635,7 +10635,12 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
     const int h = blockIdx.x, first_j = blockIdx.y * V, hk = h % keys;
     const int width = (2 * keys + heads) * D, inner = heads * D;
     float* dst = fp32 + (std::size_t(h) * D + first_j) * D;
-    for (int i = tid; i < V * D; i += kWyThreads) state[i / D][(i % D) ^ (i / D)] = dst[i];
+    if constexpr (LoadHalf) {
+        const __half* hsrc = reinterpret_cast<const __half*>(raw_fp16) + (std::size_t(h) * D + first_j) * D;
+        for (int i = tid; i < V * D; i += kWyThreads) state[i / D][(i % D) ^ (i / D)] = __half2float(hsrc[i]);
+    } else {
+        for (int i = tid; i < V * D; i += kWyThreads) state[i / D][(i % D) ^ (i / D)] = dst[i];
+    }
     __syncthreads();
     for (int first = 0; first < rows; first += C) {
         const int count = Full ? C : min(rows - first, C);
@@ -11080,7 +11085,12 @@ __global__ void __launch_bounds__(kWyThreads) leap_wy_state(
         }
 #endif
     }
-    for (int i = tid; i < V * D; i += kWyThreads) dst[i] = state[i / D][(i % D) ^ (i / D)];
+    if constexpr (StoreHalf) {
+        __half* hdst = reinterpret_cast<__half*>(raw_fp16) + (std::size_t(h) * D + first_j) * D;
+        for (int i = tid; i < V * D; i += kWyThreads) hdst[i] = __float2half_rn(state[i / D][(i % D) ^ (i / D)]);
+    } else {
+        for (int i = tid; i < V * D; i += kWyThreads) dst[i] = state[i / D][(i % D) ^ (i / D)];
+    }
 }
 
 // Persistent one-layer FP32 state and fixed-size WY coefficient scratch, guarded by a
@@ -12183,6 +12193,17 @@ __device__ __forceinline__ float leap_subwarp8_max(float v) {
     return v;
 }
 
+// Zero-neutral signed 4-bit two's-complement error-feedback nibble in [-7, +7].
+// Encoding 0 as 0x0 guarantees zero-initialized err_fb storage decodes to 0 (no -7 bias).
+__device__ __forceinline__ uint32_t leap_i4ef_pack_err_nib(float residual) {
+    const int ei = max(-7, min(7, __float2int_rn(residual * 14.0f)));
+    return static_cast<uint32_t>(ei) & 0xFu;
+}
+
+__device__ __forceinline__ int leap_i4ef_unpack_err_nib(uint32_t nib) {
+    return static_cast<int>((nib & 0xFu) ^ 8u) - 8;
+}
+
 __global__ void leap_gdn_i4ef_wide16_r128_kernel(
     uint4* __restrict__ state_q_i8_w16,
     uint2* __restrict__ err_fb_i4_w8,
@@ -12216,7 +12237,7 @@ __global__ void leap_gdn_i4ef_wide16_r128_kernel(
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         const int8_t qb = static_cast<int8_t>((qw[i >> 2] >> ((i & 3) * 8)) & 0xFFu);
-        const int ec = int((ew[i >> 3] >> ((i & 7) * 4)) & 0xFu) - 7;
+        const int ec = leap_i4ef_unpack_err_nib(ew[i >> 3] >> ((i & 7) * 4));
         const float val = fmaf(float(qb) * old_sc, decay, uv[i] + float(ec) * old_es);
         pre[i] = val;
         amax = fmaxf(amax, fabsf(val));
@@ -12230,7 +12251,7 @@ __global__ void leap_gdn_i4ef_wide16_r128_kernel(
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         const int qi = max(-127, min(127, __float2int_rn(pre[i] * inv_sc)));
-        const uint32_t ci = uint32_t(max(0, min(14, __float2int_rn(fmaf(pre[i], inv_sc, -float(qi)) * 14.0f) + 7)));
+        const uint32_t ci = leap_i4ef_pack_err_nib(fmaf(pre[i], inv_sc, -float(qi)));
         out_qw[i >> 2] |= ((uint32_t(int8_t(qi)) & 0xFFu) << ((i & 3) * 8));
         out_ew[i >> 3] |= (ci << ((i & 7) * 4));
     }
@@ -12263,94 +12284,89 @@ void leap_gdn_i4ef_r128_step(
     check_hip(hipGetLastError(), "leap_gdn_i4ef_r128_step");
 }
 
-namespace {
-struct GdnI4EfShadowSlot {
-    std::size_t layer_key = 0;
-    int n_rows = 0;
-    std::size_t bytes = 0;
-    void* state_q = nullptr;
-    void* err_fb = nullptr;
-    float* row_scales = nullptr;
-    GdnI4EfShadowSlot* next = nullptr;
-};
+__global__ void leap_gdn_i4ef_to_fp32_kernel(
+    const uint8_t* __restrict__ src_i4ef,
+    float* __restrict__ dst_fp32,
+    int n_rows) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= n_rows) return;
+    const int i = static_cast<int>(threadIdx.x);
+    const uint8_t* rp = src_i4ef + std::size_t(row) * GdnI4EfRowLayout::kRowBytes;
+    const float scale = *reinterpret_cast<const float*>(rp + GdnI4EfRowLayout::kStateQBytes +
+                                                        GdnI4EfRowLayout::kErrFbBytes);
+    const int8_t q = static_cast<int8_t>(rp[i]);
+    const uint8_t eb = rp[GdnI4EfRowLayout::kStateQBytes + (i >> 1)];
+    const int ec = leap_i4ef_unpack_err_nib(static_cast<uint32_t>(eb >> ((i & 1) * 4)));
+    dst_fp32[std::size_t(row) * kHeadDim + i] =
+        fmaf(static_cast<float>(ec), scale * (1.0f / 14.0f), static_cast<float>(q) * scale);
+}
 
-pthread_mutex_t g_i4ef_shadow_mu = PTHREAD_MUTEX_INITIALIZER;
-GdnI4EfShadowSlot* g_i4ef_shadow_head = nullptr;
-std::size_t g_i4ef_shadow_bytes = 0;
-bool g_i4ef_atexit_registered = false;
-}  // namespace
-
-void leap_gdn_i4ef_shadow_release_all() {
-    pthread_mutex_lock(&g_i4ef_shadow_mu);
-    GdnI4EfShadowSlot* cur = g_i4ef_shadow_head;
-    g_i4ef_shadow_head = nullptr;
-    g_i4ef_shadow_bytes = 0;
-    pthread_mutex_unlock(&g_i4ef_shadow_mu);
-    while (cur) {
-        GdnI4EfShadowSlot* next = cur->next;
-        if (cur->state_q) (void)hipFree(cur->state_q);
-        delete cur;
-        cur = next;
+__global__ void leap_gdn_fp32_to_i4ef_kernel(
+    const float* __restrict__ src_fp32,
+    uint8_t* __restrict__ dst_i4ef,
+    int n_rows) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= n_rows) return;
+    const int i = static_cast<int>(threadIdx.x);
+    __shared__ float s_abs[kHeadDim];
+    __shared__ uint8_t s_nib[kHeadDim];
+    const float v = src_fp32[std::size_t(row) * kHeadDim + i];
+    s_abs[i] = fabsf(v);
+    __syncthreads();
+    for (int s = kHeadDim / 2; s > 0; s >>= 1) {
+        if (i < s) s_abs[i] = fmaxf(s_abs[i], s_abs[i + s]);
+        __syncthreads();
+    }
+    const float denom = fmaxf(s_abs[0], 1.0e-12f);
+    const float scale = denom * (1.0f / 127.0f);
+    const float inv = 127.0f / denom;
+    int q = __float2int_rn(v * inv);
+    q = max(-127, min(127, q));
+    uint8_t* rp = dst_i4ef + std::size_t(row) * GdnI4EfRowLayout::kRowBytes;
+    rp[i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+    const float residual = fmaf(v, inv, -static_cast<float>(q));
+    s_nib[i] = static_cast<uint8_t>(leap_i4ef_pack_err_nib(residual));
+    __syncthreads();
+    if (i < kHeadDim / 2) {
+        rp[GdnI4EfRowLayout::kStateQBytes + i] =
+            static_cast<uint8_t>((s_nib[2 * i] & 0x0Fu) | ((s_nib[2 * i + 1] & 0x0Fu) << 4));
+    }
+    if (i == 0) {
+        float* sp = reinterpret_cast<float*>(rp + GdnI4EfRowLayout::kStateQBytes + GdnI4EfRowLayout::kErrFbBytes);
+        *sp = scale;
     }
 }
 
-std::size_t leap_gdn_i4ef_shadow_bytes_active() {
-    pthread_mutex_lock(&g_i4ef_shadow_mu);
-    const std::size_t b = g_i4ef_shadow_bytes;
-    pthread_mutex_unlock(&g_i4ef_shadow_mu);
-    return b;
-}
-
-void* leap_gdn_i4ef_shadow_acquire(int v_heads, int dim, std::size_t layer_key, void* stream) {
-    require_arg(v_heads > 0 && dim == GdnI4EfRowLayout::kRowDim,
-                "leap_gdn_i4ef_shadow_acquire: requires v_heads > 0 and dim == 128");
+void leap_gdn_i4ef_to_fp32(
+    const void* src_i4ef,
+    float* dst_fp32,
+    int v_heads,
+    int dim,
+    void* stream) {
+    if (v_heads <= 0) return;
+    require_arg(dim == kHeadDim && src_i4ef != nullptr && dst_fp32 != nullptr,
+                "leap_gdn_i4ef_to_fp32: requires dim == 128 and non-null buffers");
     const int n_rows = v_heads * dim;
-    const std::size_t state_q_bytes = std::size_t(n_rows) * GdnI4EfRowLayout::kStateQBytes;
-    const std::size_t err_fb_bytes = std::size_t(n_rows) * GdnI4EfRowLayout::kErrFbBytes;
-    const std::size_t scale_bytes = std::size_t(n_rows) * GdnI4EfRowLayout::kScaleBytes;
-    const std::size_t total_bytes = GdnI4EfRowLayout::bytes_for_rows(std::size_t(n_rows));
-    require_arg(total_bytes == state_q_bytes + err_fb_bytes + scale_bytes,
-                "leap_gdn_i4ef_shadow_acquire: row layout byte mismatch");
-
-    pthread_mutex_lock(&g_i4ef_shadow_mu);
-    if (!g_i4ef_atexit_registered) {
-        std::atexit(&leap_gdn_i4ef_shadow_release_all);
-        g_i4ef_atexit_registered = true;
-    }
-    for (GdnI4EfShadowSlot* s = g_i4ef_shadow_head; s; s = s->next) {
-        if (s->layer_key == layer_key) {
-            if (s->n_rows == n_rows && s->bytes == total_bytes && s->state_q) {
-                pthread_mutex_unlock(&g_i4ef_shadow_mu);
-                return s;
-            }
-            pthread_mutex_unlock(&g_i4ef_shadow_mu);
-            require_arg(false, "leap_gdn_i4ef_shadow_acquire: layer_key geometry mismatch");
-        }
-    }
-    void* base = nullptr;
-    check_hip(hipMalloc(&base, total_bytes), "leap_gdn_i4ef_shadow_acquire hipMalloc");
-    check_hip(hipMemsetAsync(base, 0, total_bytes, as_stream(stream)),
-              "leap_gdn_i4ef_shadow_acquire hipMemsetAsync");
-    auto* slot = new GdnI4EfShadowSlot();
-    slot->layer_key = layer_key;
-    slot->n_rows = n_rows;
-    slot->bytes = total_bytes;
-    slot->state_q = base;
-    slot->err_fb = static_cast<std::uint8_t*>(base) + state_q_bytes;
-    slot->row_scales = reinterpret_cast<float*>(static_cast<std::uint8_t*>(base) + state_q_bytes + err_fb_bytes);
-    slot->next = g_i4ef_shadow_head;
-    g_i4ef_shadow_head = slot;
-    g_i4ef_shadow_bytes += total_bytes;
-    pthread_mutex_unlock(&g_i4ef_shadow_mu);
-    return slot;
+    const hipStream_t st = as_stream(stream);
+    leap_gdn_i4ef_to_fp32_kernel<<<static_cast<unsigned>(n_rows), kHeadDim, 0, st>>>(
+        static_cast<const uint8_t*>(src_i4ef), dst_fp32, n_rows);
+    check_hip(hipGetLastError(), "leap_gdn_i4ef_to_fp32");
 }
 
-void leap_gdn_i4ef_shadow_step(void* shadow_handle, const float* upd_fp32, float decay, void* stream) {
-    require_arg(shadow_handle != nullptr && upd_fp32 != nullptr,
-                "leap_gdn_i4ef_shadow_step: null handle or update");
-    auto* slot = static_cast<GdnI4EfShadowSlot*>(shadow_handle);
-    leap_gdn_i4ef_r128_step(slot->state_q, slot->err_fb, slot->row_scales,
-                             upd_fp32, decay, slot->n_rows, stream);
+void leap_gdn_fp32_to_i4ef(
+    const float* src_fp32,
+    void* dst_i4ef,
+    int v_heads,
+    int dim,
+    void* stream) {
+    if (v_heads <= 0) return;
+    require_arg(dim == kHeadDim && src_fp32 != nullptr && dst_i4ef != nullptr,
+                "leap_gdn_fp32_to_i4ef: requires dim == 128 and non-null buffers");
+    const int n_rows = v_heads * dim;
+    const hipStream_t st = as_stream(stream);
+    leap_gdn_fp32_to_i4ef_kernel<<<static_cast<unsigned>(n_rows), kHeadDim, 0, st>>>(
+        src_fp32, static_cast<uint8_t*>(dst_i4ef), n_rows);
+    check_hip(hipGetLastError(), "leap_gdn_fp32_to_i4ef");
 }
 #endif
 
@@ -13111,10 +13127,10 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
             cap_st == cudaStreamCaptureStatusNone &&
             prof_step_cnt++ < 34) {
             do_pstep = true;
-            cudaEventCreate(&pev0);
-            cudaEventCreate(&pev1);
-            cudaEventCreate(&pev2);
-            cudaEventRecord(pev0, st);
+            (void)cudaEventCreate(&pev0);
+            (void)cudaEventCreate(&pev1);
+            (void)cudaEventCreate(&pev2);
+            (void)cudaEventRecord(pev0, st);
         }
     }
     if (use_seqs4) {
@@ -13395,18 +13411,18 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
         cudaEventRecord(pev2, st);
         cudaEventSynchronize(pev2);
         float t_tot = 0.0f, t_conv = 0.0f, t_state = 0.0f;
-        cudaEventElapsedTime(&t_tot, pev0, pev2);
-        cudaEventElapsedTime(&t_conv, pev0, pev1);
-        cudaEventElapsedTime(&t_state, pev1, pev2);
+        (void)cudaEventElapsedTime(&t_tot, pev0, pev2);
+        (void)cudaEventElapsedTime(&t_conv, pev0, pev1);
+        (void)cudaEventElapsedTime(&t_state, pev1, pev2);
         std::fprintf(stderr,
                      "[herd-prof-gdn-step] seqs=%d rows=%d dparity=%d inline_l2=%d zero_shfl=%d: "
                      "tot=%.3fms (conv=%.3fms state=%.3fms)\n",
                      seqs.n, rows, d_parity != nullptr ? 1 : 0,
                      seqs8_inline_l2 ? 1 : 0, seqs8_zero_shfl ? 1 : 0,
                      t_tot, t_conv, t_state);
-        cudaEventDestroy(pev0);
-        cudaEventDestroy(pev1);
-        cudaEventDestroy(pev2);
+        (void)cudaEventDestroy(pev0);
+        (void)cudaEventDestroy(pev1);
+        (void)cudaEventDestroy(pev2);
     }
     check_hip(hipGetLastError(), "leap_q4_gdn_raw_fp16_step_seqs_fused");
 }
@@ -14105,6 +14121,59 @@ void leap_gdn_prefill_fp32(float* qkv, float* alpha, float* beta, const float* d
     check_hip(hipGetLastError(), "leap_gdn_prefill_fp32");
 }
 
+void leap_gdn_prefill_raw_fp16(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                               float* raw_fp16_state, float* fp32_state_scratch,
+                               const float* z, const float* o_norm, float* out,
+                               int heads, int keys, int rows, float eps, void* stream, void* workspace,
+                               bool output_sigmoid) {
+    if (rows <= 0) return;
+    static_assert(kRawFp16HeadFloats * sizeof(float) == std::size_t(kHeadDim) * kHeadDim * sizeof(__half),
+                  "raw_fp16 state layout must match [D][D] half per head");
+    const auto st = as_stream(stream);
+    const std::size_t row_n = (2 * std::size_t(keys) + heads) * kHeadDim;
+    const int gates = rows * heads;
+    leap_gdn_norm_kernel<><<<rows * keys, kHeadDim, 0, st>>>(qkv, keys, row_n, eps);
+    leap_gdn_gates_kernel<<<grid_div(gates, 256), 256, 0, st>>>(alpha, beta, dt, a, heads, gates);
+    auto* coeff = static_cast<WyChunk*>(workspace);
+    for (int first = 0; first < rows;) {
+        const int count = std::min(rows - first, kWyRows * kWyChunks);
+        const float* x = qkv + first * row_n;
+        const float* dc = alpha + std::size_t(first) * heads;
+        const float* sh = beta + std::size_t(first) * heads;
+        float* o = out + std::size_t(first) * heads * kHeadDim;
+        leap_wy_coefficients<<<dim3(keys, grid_div(count, kWyRows), 3), kWyGramThreads, 0, st>>>(
+            x, dc, sh, coeff, count, heads, keys);
+        const dim3 grid(heads, kHeadDim / kWyValues);
+        const bool is_full = (count % kWyRows == 0);
+        const bool is_first = (first == 0);
+        const bool is_last = (first + count >= rows);
+        if (is_first && is_last) {
+            if (is_full)
+                leap_wy_state<true, true, true><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, fp32_state_scratch, o, count, heads, keys, raw_fp16_state);
+            else
+                leap_wy_state<false, true, true><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, fp32_state_scratch, o, count, heads, keys, raw_fp16_state);
+        } else if (is_first) {
+            if (is_full)
+                leap_wy_state<true, true, false><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, fp32_state_scratch, o, count, heads, keys, raw_fp16_state);
+            else
+                leap_wy_state<false, true, false><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, fp32_state_scratch, o, count, heads, keys, raw_fp16_state);
+        } else if (is_last) {
+            if (is_full)
+                leap_wy_state<true, false, true><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, fp32_state_scratch, o, count, heads, keys, raw_fp16_state);
+            else
+                leap_wy_state<false, false, true><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, fp32_state_scratch, o, count, heads, keys, raw_fp16_state);
+        } else {
+            if (is_full)
+                leap_wy_state<true, false, false><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, fp32_state_scratch, o, count, heads, keys, raw_fp16_state);
+            else
+                leap_wy_state<false, false, false><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, fp32_state_scratch, o, count, heads, keys, raw_fp16_state);
+        }
+        first += count;
+    }
+    leap_gdn_out_kernel<<<rows * heads, kHeadDim, 0, st>>>(out, z, o_norm, eps, output_sigmoid);
+    check_hip(hipGetLastError(), "leap_gdn_prefill_raw_fp16");
+}
+
 std::size_t leap_gdn_prefill_workspace_bytes(int heads) {
     return std::size_t(heads) * kWyChunks * sizeof(WyChunk);
 }
@@ -14166,6 +14235,168 @@ void leap_gdn_stream_sync(void* stream) {
         std::abort();
     }
     check_hip(hipStreamSynchronize(st), "leap_gdn_stream_sync");
+}
+
+
+__global__ void leap_gdn_conv4_silu_strided_rows_kernel(const float* __restrict__ x, int x_stride,
+                                                        const float* __restrict__ state,
+                                                        const float* __restrict__ w,
+                                                        float* __restrict__ out,
+                                                        int channels, int row0) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const int row = row0 + blockIdx.y;
+    const float* wc = w + 4 * std::size_t(c);
+    const float* st = state + std::size_t(c) * 3;
+    auto in = [&](int r) { return r >= 0 ? x[std::size_t(r) * x_stride + c] : st[3 + r]; };
+    const float s0 = in(row - 3), s1 = in(row - 2), s2 = in(row - 1), v = x[std::size_t(row) * x_stride + c];
+    const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
+    out[std::size_t(row) * channels + c] = y * dev_sigmoid(y);
+}
+
+__global__ void leap_gdn_conv4_silu_strided_state_kernel(const float* __restrict__ x, int x_stride,
+                                                         float* __restrict__ state,
+                                                         int channels, int rows) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    float* st = state + std::size_t(c) * 3;
+    float old0 = st[0], old1 = st[1], old2 = st[2];
+    auto in = [&](int r) {
+        if (r >= 0) return x[std::size_t(r) * x_stride + c];
+        if (r == -3) return old0;
+        if (r == -2) return old1;
+        return old2;
+    };
+    st[0] = in(rows - 3);
+    st[1] = in(rows - 2);
+    st[2] = in(rows - 1);
+}
+
+__global__ void leap_gdn_gates_strided_kernel(float* __restrict__ alpha_out, float* __restrict__ beta_out,
+                                              const float* __restrict__ beta_alpha_in, int gate_stride,
+                                              const float* __restrict__ dt, const float* __restrict__ a,
+                                              int heads, int total) {
+    const int at = blockIdx.x * blockDim.x + threadIdx.x;
+    if (at >= total) return;
+    const int row = at / heads;
+    const int h = at - row * heads;
+    const std::size_t src_at = std::size_t(row) * gate_stride + h;
+    leap_gdn_gate_from(alpha_out, beta_out, beta_alpha_in + heads, beta_alpha_in, dt, a, h, at, src_at);
+}
+
+__global__ void leap_gdn_out_strided_kernel(float* __restrict__ out, const float* __restrict__ z,
+                                            int z_stride, int heads,
+                                            const float* __restrict__ o_norm, float norm_eps, bool output_sigmoid) {
+    __shared__ float part[4];
+    const int idx = blockIdx.x;
+    const int row = idx / heads;
+    const int h = idx - row * heads;
+    const std::size_t at = std::size_t(idx) * kHeadDim + threadIdx.x;
+    const std::size_t zat = std::size_t(row) * z_stride + std::size_t(h) * kHeadDim + threadIdx.x;
+    const float o = out[at];
+    const float os = block_sum_128(o * o, part);
+    const float gate = z[zat];
+    out[at] = o / sqrtf(os / float(kHeadDim) + norm_eps) * o_norm[threadIdx.x] * dev_output_gate(gate, output_sigmoid);
+}
+
+__global__ void leap_gdn_step_fp32_state_kernel(const float* __restrict__ qkv,
+                                                const float* __restrict__ alpha,
+                                                const float* __restrict__ beta,
+                                                float* __restrict__ state,
+                                                float* __restrict__ out,
+                                                int heads, int keys, int rows) {
+    const int h = blockIdx.x;
+    const int j = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int hk = h % keys;
+    const std::size_t row_n = (2 * std::size_t(keys) + heads) * kHeadDim;
+    const std::size_t inner = std::size_t(heads) * kHeadDim;
+    float* s_row = state + (std::size_t(h) * kHeadDim + j) * kHeadDim;
+    float sv = s_row[tid];
+    __shared__ float part[4];
+    for (int r = 0; r < rows; ++r) {
+        const float* x = qkv + std::size_t(r) * row_n;
+        const float q = x[std::size_t(hk) * kHeadDim + tid];
+        const float k = x[std::size_t(keys + hk) * kHeadDim + tid];
+        const float v = x[2 * std::size_t(keys) * kHeadDim + std::size_t(h) * kHeadDim + j];
+        const float dc = alpha[std::size_t(r) * heads + h];
+        const float bt = beta[std::size_t(r) * heads + h];
+        sv *= dc;
+        const float kv = block_sum_128(sv * k, part);
+        const float delta = (v - kv) * bt;
+        sv += delta * k;
+        const float ov = block_sum_128(sv * q, part);
+        if (tid == 0) out[std::size_t(r) * inner + std::size_t(h) * kHeadDim + j] = ov;
+    }
+    s_row[tid] = sv;
+}
+
+void leap_gdn_conv4_silu_strided(const float* x, int x_stride, float* state, const float* w,
+                                 float* out, int channels, int rows, void* stream) {
+    if (rows <= 0) return;
+    const auto st = as_stream(stream);
+    const int gx = grid_div(channels, 256);
+    for (int r0 = 0; r0 < rows; r0 += 65535) {
+        const int chunk = std::min(rows - r0, 65535);
+        leap_gdn_conv4_silu_strided_rows_kernel<<<dim3(gx, chunk), 256, 0, st>>>(
+            x, x_stride, state, w, out, channels, r0);
+    }
+    leap_gdn_conv4_silu_strided_state_kernel<<<gx, 256, 0, st>>>(x, x_stride, state, channels, rows);
+    check_hip(hipGetLastError(), "leap_gdn_conv4_silu_strided");
+}
+
+void leap_gdn_prefill_fp32_strided(float* qkv, const float* beta_alpha, int gate_stride,
+                                   float* alpha_out, float* beta_out,
+                                   const float* dt, const float* a, float* state,
+                                   const float* z, int z_stride, const float* o_norm, float* out,
+                                   int heads, int keys, int rows, float eps, void* stream,
+                                   void* workspace, bool output_sigmoid) {
+    if (rows <= 0) return;
+    const auto st = as_stream(stream);
+    const std::size_t row_n = (2 * std::size_t(keys) + heads) * kHeadDim;
+    const int gates = rows * heads;
+    leap_gdn_norm_kernel<><<<rows * keys, kHeadDim, 0, st>>>(qkv, keys, row_n, eps);
+    leap_gdn_gates_strided_kernel<<<grid_div(gates, 256), 256, 0, st>>>(
+        alpha_out, beta_out, beta_alpha, gate_stride, dt, a, heads, gates);
+    auto* coeff = static_cast<WyChunk*>(workspace);
+    for (int first = 0; first < rows;) {
+        const int count = std::min(rows - first, kWyRows * kWyChunks);
+        const float* x = qkv + first * row_n;
+        const float* dc = alpha_out + std::size_t(first) * heads;
+        const float* sh = beta_out + std::size_t(first) * heads;
+        float* o = out + std::size_t(first) * heads * kHeadDim;
+        leap_wy_coefficients<<<dim3(keys, grid_div(count, kWyRows), 3), kWyGramThreads, 0, st>>>(
+            x, dc, sh, coeff, count, heads, keys);
+        const dim3 grid(heads, kHeadDim / kWyValues);
+        if (count % kWyRows == 0)
+            leap_wy_state<true><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, state, o, count, heads, keys);
+        else
+            leap_wy_state<false><<<grid, kWyThreads, 0, st>>>(x, sh, coeff, state, o, count, heads, keys);
+        first += count;
+    }
+    leap_gdn_out_strided_kernel<<<rows * heads, kHeadDim, 0, st>>>(
+        out, z, z_stride, heads, o_norm, eps, output_sigmoid);
+    check_hip(hipGetLastError(), "leap_gdn_prefill_fp32_strided");
+}
+
+void leap_gdn_step_fp32_strided(float* qkv, const float* beta_alpha, int gate_stride,
+                                float* alpha_out, float* beta_out,
+                                const float* dt, const float* a, float* state,
+                                const float* z, int z_stride, const float* o_norm, float* out,
+                                int heads, int keys, int rows, float eps, void* stream,
+                                bool output_sigmoid) {
+    if (rows <= 0) return;
+    const auto st = as_stream(stream);
+    const std::size_t row_n = (2 * std::size_t(keys) + heads) * kHeadDim;
+    const int gates = rows * heads;
+    leap_gdn_norm_kernel<><<<rows * keys, kHeadDim, 0, st>>>(qkv, keys, row_n, eps);
+    leap_gdn_gates_strided_kernel<<<grid_div(gates, 256), 256, 0, st>>>(
+        alpha_out, beta_out, beta_alpha, gate_stride, dt, a, heads, gates);
+    leap_gdn_step_fp32_state_kernel<<<dim3(heads, kHeadDim), kHeadDim, 0, st>>>(
+        qkv, alpha_out, beta_out, state, out, heads, keys, rows);
+    leap_gdn_out_strided_kernel<<<rows * heads, kHeadDim, 0, st>>>(
+        out, z, z_stride, heads, o_norm, eps, output_sigmoid);
+    check_hip(hipGetLastError(), "leap_gdn_step_fp32_strided");
 }
 
 }  // namespace herd::leapquant

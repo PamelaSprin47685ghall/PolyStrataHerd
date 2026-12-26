@@ -35,6 +35,7 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
         # The quality driver builds its own copy of this translation unit.
         if(TARGET herd-sage-logits)
             set_property(SOURCE "${HERD_UPSTREAM_ENGINE_DIR}/src/poly/kernels.cu"
+                                "${HERD_UPSTREAM_ENGINE_DIR}/src/poly/qwen4.cu"
                 TARGET_DIRECTORY herd-sage-logits APPEND PROPERTY COMPILE_OPTIONS ${_host_pad})
         endif()
     endfunction()
@@ -149,4 +150,18 @@ if(HERD_FEATURE_GROUPED_MOE_ENABLED)
             endif()
         endif()
     endif()
+endif()
+
+if(HERD_BUILD_TESTS)
+    add_executable(herd-rocm-tp3-draft-commit-test tests/rocm_tp3_draft_commit_test.cpp)
+    target_include_directories(herd-rocm-tp3-draft-commit-test PRIVATE src)
+    target_compile_features(herd-rocm-tp3-draft-commit-test PRIVATE cxx_std_17)
+    target_compile_options(herd-rocm-tp3-draft-commit-test PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME herd.rocm_tp3_draft_commit COMMAND herd-rocm-tp3-draft-commit-test)
+
+    add_executable(herd-rocm-tp3-r8-slice-test tests/rocm_tp3_r8_slice_test.cpp)
+    target_include_directories(herd-rocm-tp3-r8-slice-test PRIVATE src)
+    target_compile_features(herd-rocm-tp3-r8-slice-test PRIVATE cxx_std_17)
+    target_compile_options(herd-rocm-tp3-r8-slice-test PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME herd.rocm_tp3_r8_slice COMMAND herd-rocm-tp3-r8-slice-test)
 endif()

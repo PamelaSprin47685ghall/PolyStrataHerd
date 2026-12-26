@@ -196,7 +196,7 @@ int main(int argc, char** argv) {
         const bool candidate = std::string(argv[1]) == "compare";
         require(candidate || std::string(argv[1]) == "reference", "bad mode");
         const char* enabled = std::getenv("HERD_ROCM_U4_PF_TILE64");
-        require(candidate ? enabled && !std::strcmp(enabled, "1") : !enabled || !std::strcmp(enabled, "0"),
+        require(candidate ? (!enabled || !std::strcmp(enabled, "1")) : (enabled && !std::strcmp(enabled, "0")),
                 "wrong HERD_ROCM_U4_PF_TILE64 for run");
         require(!std::getenv("HERD_ROCM_U4_C64_FW_VEC_LOAD"), "use the production R4 baseline");
         std::fstream file;

@@ -253,15 +253,6 @@ bool sym_tp2_batched_copy_f32_ptrs(SymTp2CopyDsts8 dsts, SymTp2CopySrcs8 srcs,
 
 // Wave R15-A: Fused Per-Row FP16 AllReduce + GR-Prep (RMSNorm + unsigned-offset grouped quant)
 // eliminating 80x imma_gr_prep_norm_quant_s8_kernel launches and 25 MiB/step HBM traffic.
-// Wave R19-B2c: Optional Wave32 Group-Quantized INT8 AllReduce wire format (default FP16).
-enum class SymTp2ArFmt : int {
-    kFp16 = 0,
-    kI8G64 = 1,
-    kI8G256 = 2,
-};
-SymTp2ArFmt sym_tp2_parse_rocm_ar_fmt_env_value(const char* v) noexcept;
-SymTp2ArFmt sym_tp2_rocm_ar_fmt() noexcept;
-
 bool sym_tp2_rocm_ar_gr_prep_ready(int rows) noexcept;
 
 bool sym_tp2_allreduce_gr_prep_f32(int rank, float* r_io, const float* block_out,

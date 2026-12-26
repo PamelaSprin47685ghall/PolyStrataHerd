@@ -39,6 +39,7 @@ namespace herd::grouped_moe {
 bool musa_sym_pp_bgen_step(strata::poly::Engine& e, void* session,
                            const void* slots_vec, int slot_count,
                            bool (*is_eos_fn)(const void*, int32_t)) noexcept __attribute__((weak));
+bool musa_sym_pp_bgen_failed() noexcept __attribute__((weak));
 }
 #endif
 
@@ -800,6 +801,12 @@ bool step(const void* closure) {
                                                      get<const void*>(closure, slots_capture),
                                                      slot_count, is_eos)) {
             return true;
+        }
+        if (slot_count > 0 && herd::grouped_moe::musa_sym_pp_bgen_failed &&
+            herd::grouped_moe::musa_sym_pp_bgen_failed()) {
+            std::printf("ERR TP3 batch step failed\n");
+            std::fflush(stdout);
+            return false;
         }
     }
 #endif

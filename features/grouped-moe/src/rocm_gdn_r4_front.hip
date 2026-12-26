@@ -89,8 +89,6 @@ __device__ __forceinline__ float conv_silu(float x0, float x1, float x2, float x
     return y * sigmoid(y);
 }
 
-constexpr int gate_tiles = 3;  // 20 or 24 logical columns, 64 physical columns.
-
 __global__ void __launch_bounds__(256, 4) rocm_gdn_r4_front_kernel(
     Projection qkvz, Projection ba, ImmaCompactX input, int heads,
     const float* conv, const float* dt, const float* a, RowPair first, RowPair second,
@@ -99,6 +97,7 @@ __global__ void __launch_bounds__(256, 4) rocm_gdn_r4_front_kernel(
     __shared__ uint32_t partial[4][32];
     const int tid = threadIdx.x;
     const int block = blockIdx.x;
+    const int gate_tiles = (2 * heads + 7) / 8;  // 3 for 10/12 heads (TP3), 8 for 32 heads (single-card).
     auto* dst = reinterpret_cast<uint4*>(sx);
     const auto* src = reinterpret_cast<const uint4*>(input.x_u32);
     dst[tid] = src[tid];
@@ -170,6 +169,7 @@ __global__ void __launch_bounds__(256, 4) rocm_gdn_r4_front_kernel(
 }  // namespace
 
 void rocm_gdn_r4_front(const RocmGdnR4& p, const ImmaCompactX& input) {
+    const int gate_tiles = (2 * p.v_heads + 7) / 8;
     const int blocks = gate_tiles + p.v_heads * 384 / 8;
     rocm_gdn_r4_front_kernel<<<blocks, 256, 0, static_cast<hipStream_t>(p.stream)>>>(
         projection(*p.wqkv, p.qkv_scale), projection(*p.ba, p.ba_scale), input, p.v_heads,

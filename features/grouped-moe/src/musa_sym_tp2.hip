@@ -254,6 +254,7 @@ __device__ __forceinline__ uint32_t sym_tp2_load_flag_acq(volatile uint32_t* fla
 #endif
 }
 
+#if defined(__HIP_DEVICE_COMPILE__) || !defined(STRATA_USE_HIP)
 __device__ __forceinline__ uint32_t sym_tp2_load_flag_rlx(volatile uint32_t* flag_ptr) {
 #if defined(__HIP_DEVICE_COMPILE__)
     return __hip_atomic_load(const_cast<uint32_t*>(flag_ptr),
@@ -263,6 +264,7 @@ __device__ __forceinline__ uint32_t sym_tp2_load_flag_rlx(volatile uint32_t* fla
     return *flag_ptr;
 #endif
 }
+#endif
 
 __device__ __forceinline__ void sym_tp2_store_flag_rel(volatile uint32_t* flag_ptr,
                                                        uint32_t val) {
@@ -512,180 +514,6 @@ __device__ __forceinline__ void sym_tp2_unpack_h8_to_f4x2(uint4 u, float4& a, fl
     const float2 f3 = __half22float2(h3);
     a = make_float4(f0.x, f0.y, f1.x, f1.y);
     b = make_float4(f2.x, f2.y, f3.x, f3.y);
-}
-
-// Wave R19-B2c: RDNA2 coherent 64-bit / 32-bit global loads (address_space(1) + volatile ->
-// global_load_dwordx2/dword glc dlc, 0 flat_load) & Wave32 0-barrier symmetric INT8 wire helpers.
-// Per-row 64B-aligned wire stride: 512 u32 (2048 B int8 body) + 16 u32 (64 B scale slot) = 2112 B.
-constexpr size_t kSymTp2I8RowStrideU32 = 528u;
-
-#if defined(__HIP_DEVICE_COMPILE__)
-typedef uint32_t sym_tp2_u32x2 __attribute__((ext_vector_type(2)));
-typedef sym_tp2_u32x2 __attribute__((address_space(1))) sym_tp2_u32x2_global;
-typedef uint32_t __attribute__((address_space(1))) sym_tp2_u32_global;
-#endif
-
-__device__ __forceinline__ uint2 sym_tp2_ld_vol_u2(const void* raw_ptr) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    const uint2 __attribute__((address_space(1)))* ptr =
-        (const uint2 __attribute__((address_space(1)))*)(raw_ptr);
-    const sym_tp2_u32x2 v = *reinterpret_cast<const volatile sym_tp2_u32x2_global*>(ptr);
-    return make_uint2(v[0], v[1]);
-#else
-    const volatile uint32_t* vp = reinterpret_cast<const volatile uint32_t*>(raw_ptr);
-    return make_uint2(vp[0], vp[1]);
-#endif
-}
-
-__device__ __forceinline__ uint32_t sym_tp2_ld_vol_u32(const void* raw_ptr) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    const uint32_t __attribute__((address_space(1)))* ptr =
-        (const uint32_t __attribute__((address_space(1)))*)(raw_ptr);
-    return *reinterpret_cast<const volatile sym_tp2_u32_global*>(ptr);
-#else
-    return *reinterpret_cast<const volatile uint32_t*>(raw_ptr);
-#endif
-}
-
-template <int GROUP_SZ>
-__device__ __forceinline__ void sym_tp2_i8_pack_write(
-    float4 a0, float4 a1, uint32_t* __restrict__ row_dst_u32, int tid,
-    uint2& my_packed, float& my_sc) {
-    static_assert(GROUP_SZ == 64 || GROUP_SZ == 256);
-    float am = fmaxf(fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a0.z), fabsf(a0.w))),
-                     fmaxf(fmaxf(fabsf(a1.x), fabsf(a1.y)), fmaxf(fabsf(a1.z), fabsf(a1.w))));
-    am = fmaxf(am, __shfl_xor(am, 1, 32));
-    am = fmaxf(am, __shfl_xor(am, 2, 32));
-    am = fmaxf(am, __shfl_xor(am, 4, 32));
-    if constexpr (GROUP_SZ == 256) {
-        am = fmaxf(am, __shfl_xor(am, 8, 32));
-        am = fmaxf(am, __shfl_xor(am, 16, 32));
-    }
-    float eff_am = am;
-    uint16_t hbits = 0u;
-    if constexpr (GROUP_SZ == 64) {
-        // Wave R20-2A: Store FP16 amax (not amax/127) on wire to preserve 10-bit normal mantissa
-        // down to amax >= 6.1e-5 (128x wider dynamic range, 0 extra wire bytes, 0-ULP symmetric).
-        const __half ham = (am > 0.0f) ? __float2half_rn(sym_tp2_clamp_f16(am)) : __float2half_rn(0.0f);
-        eff_am = __half2float(ham);
-        hbits = (eff_am > 0.0f) ? __half_as_ushort(ham) : uint16_t(0u);
-    }
-    const bool pos = (eff_am > 0.0f);
-    const float sc = pos ? (eff_am * (1.0f / 127.0f)) : 0.0f;
-    const float inv = pos ? (127.0f / eff_am) : 0.0f;
-    auto q1 = [&](float v) -> uint32_t {
-        const float sv = fminf(fmaxf(v * inv, -127.0f), 127.0f);
-        const int qi = max(-127, min(127, __float2int_rn(sv)));
-        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
-    };
-    uint2 pk = make_uint2(0u, 0u);
-    if (pos) {
-        pk.x = q1(a0.x) | (q1(a0.y) << 8) | (q1(a0.z) << 16) | (q1(a0.w) << 24);
-        pk.y = q1(a1.x) | (q1(a1.y) << 8) | (q1(a1.z) << 16) | (q1(a1.w) << 24);
-    }
-    reinterpret_cast<uint2*>(row_dst_u32)[tid] = pk;
-    my_packed = pk;
-    my_sc = sc;
-    if constexpr (GROUP_SZ == 256) {
-        if ((tid & 31) == 0) {
-            uint32_t bits = 0u;
-            __builtin_memcpy(&bits, &sc, sizeof(bits));
-            row_dst_u32[512u + size_t(tid >> 5)] = bits;
-        }
-    } else {
-        const uint16_t partner = static_cast<uint16_t>(__shfl_xor(static_cast<uint32_t>(hbits), 8, 32));
-        if ((tid & 15) == 0) {
-            const uint32_t pair_u32 = uint32_t(hbits) | (uint32_t(partner) << 16);
-            row_dst_u32[512u + size_t(tid >> 4)] = pair_u32;
-        }
-    }
-}
-
-template <int GROUP_SZ>
-__device__ __forceinline__ void sym_tp2_i8_read_and_sum(
-    uint2 my_pk, float my_sc, const uint32_t* __restrict__ row_src_u32, int tid,
-    float4& tot0, float4& tot1) {
-    static_assert(GROUP_SZ == 64 || GROUP_SZ == 256);
-    const uint2 peer_pk = sym_tp2_ld_vol_u2(row_src_u32 + size_t(tid) * 2u);
-    float peer_sc = 0.0f;
-    if constexpr (GROUP_SZ == 256) {
-        uint32_t bits = 0u;
-        if ((tid & 31) == 0) {
-            bits = sym_tp2_ld_vol_u32(row_src_u32 + 512u + size_t(tid >> 5));
-        }
-        bits = __shfl(bits, 0, 32);
-        __builtin_memcpy(&peer_sc, &bits, sizeof(peer_sc));
-    } else {
-        uint32_t pair_u32 = 0u;
-        if ((tid & 15) == 0) {
-            pair_u32 = sym_tp2_ld_vol_u32(row_src_u32 + 512u + size_t(tid >> 4));
-        }
-        pair_u32 = __shfl(pair_u32, tid & 16, 32);
-        const uint16_t hb = ((tid & 8) == 0) ? uint16_t(pair_u32 & 0xFFFFu) : uint16_t(pair_u32 >> 16);
-        peer_sc = __half2float(__ushort_as_half(hb)) * (1.0f / 127.0f);
-    }
-    // Symmetric dequantize + add: both ranks compute rn(fa*my_sc) + rn(fb*peer_sc) with zero
-    // FMA contraction (empty SSA barrier blocks v_fma_mix_f32/v_fma_f32 at 0 instruction cost),
-    // guaranteeing exact 0-ULP Rank 0 == Rank 1 bit equality on real gfx1030 hardware.
-    auto sym_add = [my_sc, peer_sc](uint32_t wa, uint32_t wb, int shift) -> float {
-        const float fa = float(static_cast<int8_t>((wa >> shift) & 0xFFu));
-        const float fb = float(static_cast<int8_t>((wb >> shift) & 0xFFu));
-        float pa = fa * my_sc;
-        float pb = fb * peer_sc;
-#if defined(__clang__) && defined(__HIP_DEVICE_COMPILE__)
-        asm("" : "+v"(pa));
-        asm("" : "+v"(pb));
-#endif
-        return pa + pb;
-    };
-    tot0 = make_float4(
-        sym_add(my_pk.x, peer_pk.x, 0),
-        sym_add(my_pk.x, peer_pk.x, 8),
-        sym_add(my_pk.x, peer_pk.x, 16),
-        sym_add(my_pk.x, peer_pk.x, 24));
-    tot1 = make_float4(
-        sym_add(my_pk.y, peer_pk.y, 0),
-        sym_add(my_pk.y, peer_pk.y, 8),
-        sym_add(my_pk.y, peer_pk.y, 16),
-        sym_add(my_pk.y, peer_pk.y, 24));
-}
-
-__device__ __forceinline__ void sym_tp2_moe_combine_local_row_2048(
-    const float* __restrict__ fo_partial,
-    const float* __restrict__ sg,
-    const float* __restrict__ d_buf,
-    const float* __restrict__ wts,
-    const int32_t* __restrict__ ids,
-    int row, int tid, int n_used,
-    float4& out0, float4& out1) {
-    const float4* __restrict__ fo4 = reinterpret_cast<const float4*>(fo_partial);
-    const float4* __restrict__ d4 = reinterpret_cast<const float4*>(d_buf);
-    const float gate = 1.0f / (1.0f + __expf(-sg[row]));
-    const size_t row_off4 = size_t(row) * 512u;
-    const size_t j4_0 = size_t(tid) * 2u;
-    const size_t j4_1 = j4_0 + 1u;
-    const float4 fp0 = fo4[row_off4 + j4_0];
-    const float4 fp1 = fo4[row_off4 + j4_1];
-    float a0x = fp0.x * gate, a0y = fp0.y * gate, a0z = fp0.z * gate, a0w = fp0.w * gate;
-    float a1x = fp1.x * gate, a1y = fp1.y * gate, a1z = fp1.z * gate, a1w = fp1.w * gate;
-
-    const int32_t* __restrict__ row_ids = ids + size_t(row) * size_t(n_used);
-    const float* __restrict__ row_wts = wts + size_t(row) * size_t(n_used);
-    for (int k = 0; k < n_used; ++k) {
-        const int eid = row_ids[k];
-        if (eid >= 0) {
-            const float w = row_wts[k];
-            const size_t base4 = size_t(row * n_used + k) * 512u;
-            const float4 dv0 = d4[base4 + j4_0];
-            const float4 dv1 = d4[base4 + j4_1];
-            a0x = fmaf(w, dv0.x, a0x); a0y = fmaf(w, dv0.y, a0y);
-            a0z = fmaf(w, dv0.z, a0z); a0w = fmaf(w, dv0.w, a0w);
-            a1x = fmaf(w, dv1.x, a1x); a1y = fmaf(w, dv1.y, a1y);
-            a1z = fmaf(w, dv1.z, a1z); a1w = fmaf(w, dv1.w, a1w);
-        }
-    }
-    out0 = make_float4(a0x, a0y, a0z, a0w);
-    out1 = make_float4(a1x, a1y, a1z, a1w);
 }
 
 template <typename T>
@@ -1930,170 +1758,6 @@ sym_tp2_moe_combine_ar_gr_write_rowgroup_perrow_fp16_kernel(float* __restrict__ 
     }
 }
 
-// Wave R19-B2c (1D-I8): Per-Row Multi-CTA 1-Launch Symmetric Wave32 Group-Quantized INT8 AllReduce.
-//   - Cuts coherent PCIe payload ~2x vs FP16 (2,112 B/row = 33 cachelines) with 0 extra CTA barriers.
-//   - Both ranks compute deq(q(a)) + deq(q(b)) -> exact 0-ULP Rank 0 == Rank 1 bit equality.
-template <int GROUP_SZ>
-__global__ void __launch_bounds__(256, 4)
-sym_tp2_allreduce_i8_perrow_kernel(float* __restrict__ buf,
-                                   float* __restrict__ peer_inbox0,
-                                   float* __restrict__ peer_inbox1,
-                                   const float* __restrict__ local_inbox0,
-                                   const float* __restrict__ local_inbox1,
-                                   volatile uint32_t* peer_flag0,
-                                   volatile uint32_t* peer_flag1,
-                                   volatile uint32_t* local_flag0,
-                                   volatile uint32_t* local_flag1,
-                                   uint32_t* __restrict__ local_seq,
-                                   uint32_t* __restrict__ local_done_cnt,
-                                   int n_vec8, int rows) {
-    static_assert(GROUP_SZ == 64 || GROUP_SZ == 256);
-    const int row = int(blockIdx.x);
-    if (row >= rows || n_vec8 != 256) return;
-    const int tid = int(threadIdx.x);
-    const uint32_t seq = (*local_seq) + 1u;
-    const uint32_t slot = (seq - 1u) & 1u;
-    uint32_t* __restrict__ dst_row =
-        reinterpret_cast<uint32_t*>(slot ? peer_inbox1 : peer_inbox0) +
-        size_t(row) * kSymTp2I8RowStrideU32;
-    const uint32_t* __restrict__ src_row =
-        reinterpret_cast<const uint32_t*>(slot ? local_inbox1 : local_inbox0) +
-        size_t(row) * kSymTp2I8RowStrideU32;
-    float4* __restrict__ io = reinterpret_cast<float4*>(buf) + size_t(row) * 512u;
-
-    const float4 a0 = io[tid * 2];
-    const float4 a1 = io[tid * 2 + 1];
-    uint2 my_pk;
-    float my_sc;
-    sym_tp2_i8_pack_write<GROUP_SZ>(a0, a1, dst_row, tid, my_pk, my_sc);
-    __threadfence_system();
-    __syncthreads();
-
-    if (tid == 0) {
-        const size_t f_off = size_t(row) * size_t(kSymTp2PerRowFlagStride);
-        volatile uint32_t* pf = (slot ? peer_flag1 : peer_flag0) + f_off;
-        volatile uint32_t* lf = (slot ? local_flag1 : local_flag0) + f_off;
-        sym_tp2_store_flag_rel(pf, seq);
-        sym_tp2_wait_flag_backoff(lf, seq);
-    }
-    __syncthreads();
-
-    float4 tot0, tot1;
-    sym_tp2_i8_read_and_sum<GROUP_SZ>(my_pk, my_sc, src_row, tid, tot0, tot1);
-    io[tid * 2] = tot0;
-    io[tid * 2 + 1] = tot1;
-    __syncthreads();
-
-    if (tid == 0) {
-        if (rows == 1) {
-            *local_seq = seq;
-        } else if (atomicAdd(local_done_cnt, 1u) == uint32_t(rows - 1)) {
-            *local_done_cnt = 0u;
-            *local_seq = seq;
-        }
-    }
-}
-
-// Wave R19-B2c (2C-I8): Per-Row Multi-CTA 1-Launch MoE Combine (skips eid<0) + Symmetric INT8 AR + GR Write.
-template <int GROUP_SZ>
-__global__ void __launch_bounds__(256, 4)
-sym_tp2_moe_combine_ar_gr_write_i8_perrow_kernel(float* __restrict__ r_io,
-                                                 const float* __restrict__ fo_partial,
-                                                 const float* __restrict__ sg,
-                                                 const float* __restrict__ d_buf,
-                                                 const float* __restrict__ wts,
-                                                 const int32_t* __restrict__ ids,
-                                                 const float* __restrict__ inject,
-                                                 float* __restrict__ tap_out,
-                                                 int64_t tap_stride,
-                                                 float* __restrict__ peer_inbox0,
-                                                 float* __restrict__ peer_inbox1,
-                                                 const float* __restrict__ local_inbox0,
-                                                 const float* __restrict__ local_inbox1,
-                                                 volatile uint32_t* peer_flag0,
-                                                 volatile uint32_t* peer_flag1,
-                                                 volatile uint32_t* local_flag0,
-                                                 volatile uint32_t* local_flag1,
-                                                 uint32_t* __restrict__ local_seq,
-                                                 uint32_t* __restrict__ local_done_cnt,
-                                                 int n_embd, int n_used, int hc, int rows) {
-    static_assert(GROUP_SZ == 64 || GROUP_SZ == 256);
-    const int row = int(blockIdx.x);
-    if (row >= rows || n_embd != 2048) return;
-    const int tid = int(threadIdx.x);
-    const uint32_t seq = (*local_seq) + 1u;
-    const uint32_t slot = (seq - 1u) & 1u;
-    uint32_t* __restrict__ dst_row =
-        reinterpret_cast<uint32_t*>(slot ? peer_inbox1 : peer_inbox0) +
-        size_t(row) * kSymTp2I8RowStrideU32;
-    const uint32_t* __restrict__ src_row =
-        reinterpret_cast<const uint32_t*>(slot ? local_inbox1 : local_inbox0) +
-        size_t(row) * kSymTp2I8RowStrideU32;
-
-    float4 out0, out1;
-    sym_tp2_moe_combine_local_row_2048(fo_partial, sg, d_buf, wts, ids, row, tid, n_used, out0, out1);
-    uint2 my_pk;
-    float my_sc;
-    sym_tp2_i8_pack_write<GROUP_SZ>(out0, out1, dst_row, tid, my_pk, my_sc);
-    __threadfence_system();
-    __syncthreads();
-
-    if (tid == 0) {
-        const size_t f_off = size_t(row) * size_t(kSymTp2PerRowFlagStride);
-        volatile uint32_t* pf = (slot ? peer_flag1 : peer_flag0) + f_off;
-        volatile uint32_t* lf = (slot ? local_flag1 : local_flag0) + f_off;
-        sym_tp2_store_flag_rel(pf, seq);
-        sym_tp2_wait_flag_backoff(lf, seq);
-    }
-    __syncthreads();
-
-    float4 tot0, tot1;
-    sym_tp2_i8_read_and_sum<GROUP_SZ>(my_pk, my_sc, src_row, tid, tot0, tot1);
-
-    const float* __restrict__ inj = inject + size_t(row) * size_t(hc);
-    const float inv_hc = 1.0f / float(hc);
-    const size_t j4_0 = size_t(tid) * 2u;
-    const size_t j4_1 = j4_0 + 1u;
-    float4* __restrict__ r_row4 =
-        reinterpret_cast<float4*>(r_io + size_t(row) * size_t(hc) * 2048u);
-    float m0x = 0.0f, m0y = 0.0f, m0z = 0.0f, m0w = 0.0f;
-    float m1x = 0.0f, m1y = 0.0f, m1z = 0.0f, m1w = 0.0f;
-    for (int h = 0; h < hc; ++h) {
-        const float g = 2.0f / (1.0f + __expf(-inj[h] * inv_hc));
-        float4* rp0 = r_row4 + size_t(h) * 512u + j4_0;
-        float4* rp1 = r_row4 + size_t(h) * 512u + j4_1;
-        const float4 c0 = *rp0;
-        const float4 c1 = *rp1;
-        const float4 nv0 = make_float4(fmaf(tot0.x, g, c0.x), fmaf(tot0.y, g, c0.y),
-                                       fmaf(tot0.z, g, c0.z), fmaf(tot0.w, g, c0.w));
-        const float4 nv1 = make_float4(fmaf(tot1.x, g, c1.x), fmaf(tot1.y, g, c1.y),
-                                       fmaf(tot1.z, g, c1.z), fmaf(tot1.w, g, c1.w));
-        *rp0 = nv0;
-        *rp1 = nv1;
-        m0x += nv0.x; m0y += nv0.y; m0z += nv0.z; m0w += nv0.w;
-        m1x += nv1.x; m1y += nv1.y; m1z += nv1.z; m1w += nv1.w;
-    }
-    if (tap_out) {
-        float* dst0 = tap_out + size_t(row) * size_t(tap_stride) + size_t(tid) * 8u;
-        if ((reinterpret_cast<uintptr_t>(dst0) & 15u) == 0u) {
-            reinterpret_cast<float4*>(dst0)[0] = make_float4(m0x * inv_hc, m0y * inv_hc, m0z * inv_hc, m0w * inv_hc);
-            reinterpret_cast<float4*>(dst0)[1] = make_float4(m1x * inv_hc, m1y * inv_hc, m1z * inv_hc, m1w * inv_hc);
-        } else {
-            dst0[0] = m0x * inv_hc; dst0[1] = m0y * inv_hc; dst0[2] = m0z * inv_hc; dst0[3] = m0w * inv_hc;
-            dst0[4] = m1x * inv_hc; dst0[5] = m1y * inv_hc; dst0[6] = m1z * inv_hc; dst0[7] = m1w * inv_hc;
-        }
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        if (rows == 1) {
-            *local_seq = seq;
-        } else if (atomicAdd(local_done_cnt, 1u) == uint32_t(rows - 1)) {
-            *local_done_cnt = 0u;
-            *local_seq = seq;
-        }
-    }
-}
 #endif
 
 // 3. Prefill / Host-MoE local sum (explicitly skipping ids < 0 -> 0*NaN immune!).
@@ -2794,34 +2458,6 @@ bool sym_tp2_allreduce_f32_inplace(int rank, float* buf, int rows, int dim, void
     const bool fast_ld = sym_tp2_ar_fast_ld();
 
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    const SymTp2ArFmt ar_fmt = sym_tp2_rocm_ar_fmt();
-    if (ar_fmt != SymTp2ArFmt::kFp16 && dim == 2048) {
-        const int perrow_max = sym_tp2_rocm_ar_perrow_max_rows();
-        const int row_vec8 = dim >> 3;
-        if (perrow_max > 0 && rows <= perrow_max && rt.ar_done_cnt[rank] != nullptr &&
-            size_t(rows) * size_t(dim) <= kSymTp2ArElems) {
-            if (ar_fmt == SymTp2ArFmt::kI8G64) {
-                sym_tp2_allreduce_i8_perrow_kernel<64><<<unsigned(rows), 256u, 0, st>>>(
-                    buf,
-                    rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                    rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                    rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                    rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                    rt.ar_seq[rank], rt.ar_done_cnt[rank], row_vec8, rows);
-                return true;
-            }
-            if (ar_fmt == SymTp2ArFmt::kI8G256) {
-                sym_tp2_allreduce_i8_perrow_kernel<256><<<unsigned(rows), 256u, 0, st>>>(
-                    buf,
-                    rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                    rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                    rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                    rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                    rt.ar_seq[rank], rt.ar_done_cnt[rank], row_vec8, rows);
-                return true;
-            }
-        }
-    }
     if (sym_tp2_rocm_ar_fp16_enabled() && (dim & 7) == 0) {
         const int perrow_max = sym_tp2_rocm_ar_perrow_max_rows();
         const int row_vec8 = dim >> 3;
@@ -2938,32 +2574,6 @@ bool sym_tp2_moe_combine_allreduce_gr_write(int rank,
            reinterpret_cast<uintptr_t>(d_buf)) & 15u) == 0u);
 
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    const SymTp2ArFmt ar_fmt = sym_tp2_rocm_ar_fmt();
-    if (ar_fmt != SymTp2ArFmt::kFp16 && aligned16 && n_embd == 2048) {
-        const int perrow_max = sym_tp2_rocm_ar_perrow_max_rows();
-        if (perrow_max > 0 && rows <= perrow_max && rt.ar_done_cnt[rank] != nullptr) {
-            if (ar_fmt == SymTp2ArFmt::kI8G64) {
-                sym_tp2_moe_combine_ar_gr_write_i8_perrow_kernel<64><<<unsigned(rows), 256u, 0, st>>>(
-                    r_io, fo_partial, sg, d_buf, wts, ids, inject, tap_out, tap_stride,
-                    rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                    rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                    rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                    rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                    rt.ar_seq[rank], rt.ar_done_cnt[rank], n_embd, n_used, hc, rows);
-                return true;
-            }
-            if (ar_fmt == SymTp2ArFmt::kI8G256) {
-                sym_tp2_moe_combine_ar_gr_write_i8_perrow_kernel<256><<<unsigned(rows), 256u, 0, st>>>(
-                    r_io, fo_partial, sg, d_buf, wts, ids, inject, tap_out, tap_stride,
-                    rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                    rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                    rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                    rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                    rt.ar_seq[rank], rt.ar_done_cnt[rank], n_embd, n_used, hc, rows);
-                return true;
-            }
-        }
-    }
     if (sym_tp2_rocm_ar_fp16_enabled() && aligned16 && (n_embd & 7) == 0) {
         const int perrow_max = sym_tp2_rocm_ar_perrow_max_rows();
         if (perrow_max > 0 && rows <= perrow_max && (n_embd >> 3) <= 256 &&
@@ -3478,8 +3088,9 @@ sym_tp2_allreduce_perrow_fp16_gr_prep_kernel(float* __restrict__ r_io,
 
 // Wave R15-A Kernel B: Per-Row MoE Combine (skips eid<0) + FP16 AR + GR Write + Next-Layer 4-Stream GR-Prep.
 // Grid: (rows, 1), Block: 256 (n_embd == 2048, hc == 4). Eliminates 40x gr_prep + 20 MiB r_io re-read.
+// HIP __launch_bounds__(256, 12) requests >=12 waves/EU on gfx1030 wave32, capping VGPR at 62 (0 spills).
 template <int G>
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, 12)
 sym_tp2_moe_combine_ar_gr_write_perrow_fp16_gr_prep_kernel(
     float* __restrict__ r_io,
     const float* __restrict__ fo_partial,
@@ -3605,232 +3216,7 @@ sym_tp2_moe_combine_ar_gr_write_perrow_fp16_gr_prep_kernel(
     }
 }
 
-// Wave R19-B2c Kernel A: Per-Row Symmetric INT8 Attn AllReduce + Residual Update + 4-Stream GR-Prep.
-// Grid: (rows, 1), Block: 256 (n_embd == 2048, hc == 4). 0 extra barrier, 2,176 B LDS, 0-ULP rank symmetry.
-template <int G, int GROUP_SZ>
-__global__ void __launch_bounds__(256, 2)
-sym_tp2_allreduce_i8_gr_prep_perrow_kernel(float* __restrict__ r_io,
-                                           const float* __restrict__ block_out,
-                                           const float* __restrict__ prev_inj,
-                                           const float* __restrict__ w_norm,
-                                           float* __restrict__ gr_xn,
-                                           uint32_t* __restrict__ seg_u32,
-                                           float* __restrict__ seg_sc,
-                                           float* __restrict__ seg_gsum,
-                                           int32_t* __restrict__ seg_xsum,
-                                           float* __restrict__ peer_inbox0,
-                                           float* __restrict__ peer_inbox1,
-                                           const float* __restrict__ local_inbox0,
-                                           const float* __restrict__ local_inbox1,
-                                           volatile uint32_t* peer_flag0,
-                                           volatile uint32_t* peer_flag1,
-                                           volatile uint32_t* local_flag0,
-                                           volatile uint32_t* local_flag1,
-                                           uint32_t* __restrict__ local_seq,
-                                           uint32_t* __restrict__ local_done_cnt,
-                                           int rows, float eps) {
-    static_assert(G == 64 || G == 128);
-    static_assert(GROUP_SZ == 64 || GROUP_SZ == 256);
-    constexpr int kSegGroups = 2048 / G;
-    const int row = int(blockIdx.x);
-    if (row >= rows) return;
-    const int tid = int(threadIdx.x);
-
-    __shared__ float s_red_f[512];
-    __shared__ float s_wrms[16];
-    __shared__ float s_wmax[8];
-    __shared__ int s_wsum[8];
-
-    const uint32_t seq = (*local_seq) + 1u;
-    const uint32_t slot = (seq - 1u) & 1u;
-    uint32_t* __restrict__ dst_row =
-        reinterpret_cast<uint32_t*>(slot ? peer_inbox1 : peer_inbox0) +
-        size_t(row) * kSymTp2I8RowStrideU32;
-    const uint32_t* __restrict__ src_row =
-        reinterpret_cast<const uint32_t*>(slot ? local_inbox1 : local_inbox0) +
-        size_t(row) * kSymTp2I8RowStrideU32;
-    const float4* __restrict__ bo4 = reinterpret_cast<const float4*>(block_out) + size_t(row) * 512u;
-
-    uint2 my_pk;
-    float my_sc;
-    sym_tp2_i8_pack_write<GROUP_SZ>(bo4[tid * 2], bo4[tid * 2 + 1], dst_row, tid, my_pk, my_sc);
-    __threadfence_system();
-    __syncthreads();
-
-    if (tid == 0) {
-        const size_t f_off = size_t(row) * size_t(kSymTp2PerRowFlagStride);
-        volatile uint32_t* pf = (slot ? peer_flag1 : peer_flag0) + f_off;
-        volatile uint32_t* lf = (slot ? local_flag1 : local_flag0) + f_off;
-        sym_tp2_store_flag_rel(pf, seq);
-        sym_tp2_wait_flag_backoff(lf, seq);
-    }
-    __syncthreads();
-
-    float4 tot0, tot1;
-    sym_tp2_i8_read_and_sum<GROUP_SZ>(my_pk, my_sc, src_row, tid, tot0, tot1);
-
-    const float* __restrict__ inj_row = prev_inj + size_t(row) * 4u;
-#pragma unroll 1
-    for (int ks = 0; ks < 4; ++ks) {
-        const float gw = 2.0f / (1.0f + __expf(-inj_row[ks] * 0.25f));
-        const size_t stream_off = (size_t(row) * 4u + size_t(ks)) * 2048u;
-        float4* __restrict__ r4 = reinterpret_cast<float4*>(r_io + stream_off);
-        const float4 r0 = r4[tid * 2];
-        const float4 r1 = r4[tid * 2 + 1];
-        const float4 f0 = make_float4(fmaf(tot0.x, gw, r0.x), fmaf(tot0.y, gw, r0.y),
-                                      fmaf(tot0.z, gw, r0.z), fmaf(tot0.w, gw, r0.w));
-        const float4 f1 = make_float4(fmaf(tot1.x, gw, r1.x), fmaf(tot1.y, gw, r1.y),
-                                      fmaf(tot1.z, gw, r1.z), fmaf(tot1.w, gw, r1.w));
-        r4[tid * 2] = f0;
-        r4[tid * 2 + 1] = f1;
-
-        const size_t seg_idx = size_t(ks) * size_t(rows) + size_t(row);
-        sym_tp2_gr_prep_stream_s8<G>(
-            f0, f1,
-            w_norm + size_t(ks) * 2048u,
-            gr_xn + stream_off,
-            seg_u32 + seg_idx * 512u,
-            seg_sc + seg_idx,
-            seg_gsum + seg_idx * size_t(kSegGroups),
-            seg_xsum + seg_idx,
-            s_red_f, s_wrms, s_wmax, s_wsum, tid, eps);
-    }
-
-    if (tid == 0) {
-        if (rows == 1) {
-            *local_seq = seq;
-        } else if (atomicAdd(local_done_cnt, 1u) == uint32_t(rows - 1)) {
-            *local_done_cnt = 0u;
-            *local_seq = seq;
-        }
-    }
-}
-
-// Wave R19-B2c Kernel B: Per-Row MoE Combine (skips eid<0) + Symmetric INT8 AR + GR Write + 4-Stream GR-Prep.
-// Grid: (rows, 1), Block: 256 (n_embd == 2048, hc == 4). 0 extra barrier, 2,176 B LDS, 0-ULP rank symmetry.
-template <int G, int GROUP_SZ>
-__global__ void __launch_bounds__(256, 2)
-sym_tp2_moe_combine_ar_gr_write_i8_gr_prep_perrow_kernel(
-    float* __restrict__ r_io,
-    const float* __restrict__ fo_partial,
-    const float* __restrict__ sg,
-    const float* __restrict__ d_buf,
-    const float* __restrict__ wts,
-    const int32_t* __restrict__ ids,
-    const float* __restrict__ inject,
-    const float* __restrict__ w_norm,
-    float* __restrict__ gr_xn,
-    uint32_t* __restrict__ seg_u32,
-    float* __restrict__ seg_sc,
-    float* __restrict__ seg_gsum,
-    int32_t* __restrict__ seg_xsum,
-    float* __restrict__ peer_inbox0,
-    float* __restrict__ peer_inbox1,
-    const float* __restrict__ local_inbox0,
-    const float* __restrict__ local_inbox1,
-    volatile uint32_t* peer_flag0,
-    volatile uint32_t* peer_flag1,
-    volatile uint32_t* local_flag0,
-    volatile uint32_t* local_flag1,
-    uint32_t* __restrict__ local_seq,
-    uint32_t* __restrict__ local_done_cnt,
-    int n_used, int rows, float eps) {
-    static_assert(G == 64 || G == 128);
-    static_assert(GROUP_SZ == 64 || GROUP_SZ == 256);
-    constexpr int kSegGroups = 2048 / G;
-    const int row = int(blockIdx.x);
-    if (row >= rows) return;
-    const int tid = int(threadIdx.x);
-
-    __shared__ float s_red_f[512];
-    __shared__ float s_wrms[16];
-    __shared__ float s_wmax[8];
-    __shared__ int s_wsum[8];
-
-    const uint32_t seq = (*local_seq) + 1u;
-    const uint32_t slot = (seq - 1u) & 1u;
-    uint32_t* __restrict__ dst_row =
-        reinterpret_cast<uint32_t*>(slot ? peer_inbox1 : peer_inbox0) +
-        size_t(row) * kSymTp2I8RowStrideU32;
-    const uint32_t* __restrict__ src_row =
-        reinterpret_cast<const uint32_t*>(slot ? local_inbox1 : local_inbox0) +
-        size_t(row) * kSymTp2I8RowStrideU32;
-
-    float4 out0, out1;
-    sym_tp2_moe_combine_local_row_2048(fo_partial, sg, d_buf, wts, ids, row, tid, n_used, out0, out1);
-    uint2 my_pk;
-    float my_sc;
-    sym_tp2_i8_pack_write<GROUP_SZ>(out0, out1, dst_row, tid, my_pk, my_sc);
-    __threadfence_system();
-    __syncthreads();
-
-    if (tid == 0) {
-        const size_t f_off = size_t(row) * size_t(kSymTp2PerRowFlagStride);
-        volatile uint32_t* pf = (slot ? peer_flag1 : peer_flag0) + f_off;
-        volatile uint32_t* lf = (slot ? local_flag1 : local_flag0) + f_off;
-        sym_tp2_store_flag_rel(pf, seq);
-        sym_tp2_wait_flag_backoff(lf, seq);
-    }
-    __syncthreads();
-
-    float4 tot0, tot1;
-    sym_tp2_i8_read_and_sum<GROUP_SZ>(my_pk, my_sc, src_row, tid, tot0, tot1);
-
-    const float* __restrict__ inj_row = inject + size_t(row) * 4u;
-#pragma unroll 1
-    for (int ks = 0; ks < 4; ++ks) {
-        const float g = 2.0f / (1.0f + __expf(-inj_row[ks] * 0.25f));
-        const size_t stream_off = (size_t(row) * 4u + size_t(ks)) * 2048u;
-        float4* __restrict__ r4 = reinterpret_cast<float4*>(r_io + stream_off);
-        const float4 c0 = r4[tid * 2];
-        const float4 c1 = r4[tid * 2 + 1];
-        const float4 nv0 = make_float4(fmaf(tot0.x, g, c0.x), fmaf(tot0.y, g, c0.y),
-                                       fmaf(tot0.z, g, c0.z), fmaf(tot0.w, g, c0.w));
-        const float4 nv1 = make_float4(fmaf(tot1.x, g, c1.x), fmaf(tot1.y, g, c1.y),
-                                       fmaf(tot1.z, g, c1.z), fmaf(tot1.w, g, c1.w));
-        r4[tid * 2] = nv0;
-        r4[tid * 2 + 1] = nv1;
-
-        const size_t seg_idx = size_t(ks) * size_t(rows) + size_t(row);
-        sym_tp2_gr_prep_stream_s8<G>(
-            nv0, nv1,
-            w_norm + size_t(ks) * 2048u,
-            gr_xn + stream_off,
-            seg_u32 + seg_idx * 512u,
-            seg_sc + seg_idx,
-            seg_gsum + seg_idx * size_t(kSegGroups),
-            seg_xsum + seg_idx,
-            s_red_f, s_wrms, s_wmax, s_wsum, tid, eps);
-    }
-
-    if (tid == 0) {
-        if (rows == 1) {
-            *local_seq = seq;
-        } else if (atomicAdd(local_done_cnt, 1u) == uint32_t(rows - 1)) {
-            *local_done_cnt = 0u;
-            *local_seq = seq;
-        }
-    }
-}
-
 } // namespace
-
-SymTp2ArFmt sym_tp2_parse_rocm_ar_fmt_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0' || std::strcmp(v, "fp16") == 0) return SymTp2ArFmt::kFp16;
-    if (std::strcmp(v, "i8g64") == 0) return SymTp2ArFmt::kI8G64;
-    if (std::strcmp(v, "i8g256") == 0) return SymTp2ArFmt::kI8G256;
-    std::fprintf(stderr,
-                 "[herd-sym-tp2] FATAL: invalid HERD_ROCM_SYM_TP2_AR_FMT='%s' "
-                 "(expected unset, \"\", \"fp16\", \"i8g64\", or \"i8g256\")\n",
-                 v);
-    std::abort();
-}
-
-SymTp2ArFmt sym_tp2_rocm_ar_fmt() noexcept {
-    static const SymTp2ArFmt fmt =
-        sym_tp2_parse_rocm_ar_fmt_env_value(std::getenv("HERD_ROCM_SYM_TP2_AR_FMT"));
-    return fmt;
-}
 
 bool sym_tp2_broadcast_hc_rows(const float* cur_in, float* r_out,
                                int tot_rows, int streams, int n_embd,
@@ -3882,7 +3268,7 @@ bool sym_tp2_batched_copy_f32_ptrs(SymTp2CopyDsts8 dsts, SymTp2CopySrcs8 srcs,
 }
 
 bool sym_tp2_rocm_ar_gr_prep_ready(int rows) noexcept {
-    if (!sym_tp2_rocm_ar_fp16_enabled() && sym_tp2_rocm_ar_fmt() == SymTp2ArFmt::kFp16) return false;
+    if (!sym_tp2_rocm_ar_fp16_enabled()) return false;
     const int perrow_max = sym_tp2_rocm_ar_perrow_max_rows();
     return perrow_max > 0 && rows >= 1 && rows <= perrow_max &&
            rows <= kSymTp2CombMaxRows && size_t(rows) * 2048u <= kSymTp2ArElems;
@@ -3895,9 +3281,8 @@ bool sym_tp2_allreduce_gr_prep_f32(int rank, float* r_io, const float* block_out
                                    int n_embd, int hc, int rows, int group_size,
                                    float eps, void* stream) noexcept {
     auto& rt = sym_tp2_rt();
-    const SymTp2ArFmt ar_fmt = sym_tp2_rocm_ar_fmt();
     if (!rt.ready.load(std::memory_order_acquire) || (rank != 0 && rank != 1) ||
-        (!sym_tp2_rocm_ar_fp16_enabled() && ar_fmt == SymTp2ArFmt::kFp16) ||
+        !sym_tp2_rocm_ar_fp16_enabled() ||
         !r_io || !block_out || !prev_inj || !w_norm || !gr_xn ||
         !seg_u32 || !seg_sc || !seg_gsum || !seg_xsum || !stream ||
         n_embd != 2048 || hc != 4 || (group_size != 64 && group_size != 128)) {
@@ -3916,57 +3301,21 @@ bool sym_tp2_allreduce_gr_prep_f32(int rank, float* r_io, const float* block_out
     const int peer = 1 - rank;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (group_size == 64) {
-        if (ar_fmt == SymTp2ArFmt::kI8G64) {
-            sym_tp2_allreduce_i8_gr_prep_perrow_kernel<64, 64><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, block_out, prev_inj, w_norm, gr_xn, seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], rows, eps);
-        } else if (ar_fmt == SymTp2ArFmt::kI8G256) {
-            sym_tp2_allreduce_i8_gr_prep_perrow_kernel<64, 256><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, block_out, prev_inj, w_norm, gr_xn, seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], rows, eps);
-        } else {
-            sym_tp2_allreduce_perrow_fp16_gr_prep_kernel<64><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, block_out, prev_inj, w_norm, gr_xn, seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], rows, eps);
-        }
+        sym_tp2_allreduce_perrow_fp16_gr_prep_kernel<64><<<unsigned(rows), 256u, 0, st>>>(
+            r_io, block_out, prev_inj, w_norm, gr_xn, seg_u32, seg_sc, seg_gsum, seg_xsum,
+            rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
+            rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
+            rt.ar_flag[peer][0], rt.ar_flag[peer][1],
+            rt.ar_flag[rank][0], rt.ar_flag[rank][1],
+            rt.ar_seq[rank], rt.ar_done_cnt[rank], rows, eps);
     } else {
-        if (ar_fmt == SymTp2ArFmt::kI8G64) {
-            sym_tp2_allreduce_i8_gr_prep_perrow_kernel<128, 64><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, block_out, prev_inj, w_norm, gr_xn, seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], rows, eps);
-        } else if (ar_fmt == SymTp2ArFmt::kI8G256) {
-            sym_tp2_allreduce_i8_gr_prep_perrow_kernel<128, 256><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, block_out, prev_inj, w_norm, gr_xn, seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], rows, eps);
-        } else {
-            sym_tp2_allreduce_perrow_fp16_gr_prep_kernel<128><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, block_out, prev_inj, w_norm, gr_xn, seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], rows, eps);
-        }
+        sym_tp2_allreduce_perrow_fp16_gr_prep_kernel<128><<<unsigned(rows), 256u, 0, st>>>(
+            r_io, block_out, prev_inj, w_norm, gr_xn, seg_u32, seg_sc, seg_gsum, seg_xsum,
+            rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
+            rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
+            rt.ar_flag[peer][0], rt.ar_flag[peer][1],
+            rt.ar_flag[rank][0], rt.ar_flag[rank][1],
+            rt.ar_seq[rank], rt.ar_done_cnt[rank], rows, eps);
     }
     return true;
 }
@@ -3980,9 +3329,8 @@ bool sym_tp2_moe_combine_ar_gr_prep(int rank, float* r_io, const float* fo_parti
                                     int n_embd, int n_used, int hc, int rows,
                                     int group_size, float eps, void* stream) noexcept {
     auto& rt = sym_tp2_rt();
-    const SymTp2ArFmt ar_fmt = sym_tp2_rocm_ar_fmt();
     if (!rt.ready.load(std::memory_order_acquire) || (rank != 0 && rank != 1) ||
-        (!sym_tp2_rocm_ar_fp16_enabled() && ar_fmt == SymTp2ArFmt::kFp16) ||
+        !sym_tp2_rocm_ar_fp16_enabled() ||
         !r_io || !fo_partial || !sg || !d_buf || !wts || !ids || !inject ||
         !w_norm || !gr_xn || !seg_u32 || !seg_sc || !seg_gsum || !seg_xsum || !stream ||
         n_embd != 2048 || n_used < 1 || hc != 4 || (group_size != 64 && group_size != 128)) {
@@ -4001,63 +3349,23 @@ bool sym_tp2_moe_combine_ar_gr_prep(int rank, float* r_io, const float* fo_parti
     const int peer = 1 - rank;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (group_size == 64) {
-        if (ar_fmt == SymTp2ArFmt::kI8G64) {
-            sym_tp2_moe_combine_ar_gr_write_i8_gr_prep_perrow_kernel<64, 64><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, fo_partial, sg, d_buf, wts, ids, inject, w_norm, gr_xn,
-                seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], n_used, rows, eps);
-        } else if (ar_fmt == SymTp2ArFmt::kI8G256) {
-            sym_tp2_moe_combine_ar_gr_write_i8_gr_prep_perrow_kernel<64, 256><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, fo_partial, sg, d_buf, wts, ids, inject, w_norm, gr_xn,
-                seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], n_used, rows, eps);
-        } else {
-            sym_tp2_moe_combine_ar_gr_write_perrow_fp16_gr_prep_kernel<64><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, fo_partial, sg, d_buf, wts, ids, inject, w_norm, gr_xn,
-                seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], n_used, rows, eps);
-        }
+        sym_tp2_moe_combine_ar_gr_write_perrow_fp16_gr_prep_kernel<64><<<unsigned(rows), 256u, 0, st>>>(
+            r_io, fo_partial, sg, d_buf, wts, ids, inject, w_norm, gr_xn,
+            seg_u32, seg_sc, seg_gsum, seg_xsum,
+            rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
+            rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
+            rt.ar_flag[peer][0], rt.ar_flag[peer][1],
+            rt.ar_flag[rank][0], rt.ar_flag[rank][1],
+            rt.ar_seq[rank], rt.ar_done_cnt[rank], n_used, rows, eps);
     } else {
-        if (ar_fmt == SymTp2ArFmt::kI8G64) {
-            sym_tp2_moe_combine_ar_gr_write_i8_gr_prep_perrow_kernel<128, 64><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, fo_partial, sg, d_buf, wts, ids, inject, w_norm, gr_xn,
-                seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], n_used, rows, eps);
-        } else if (ar_fmt == SymTp2ArFmt::kI8G256) {
-            sym_tp2_moe_combine_ar_gr_write_i8_gr_prep_perrow_kernel<128, 256><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, fo_partial, sg, d_buf, wts, ids, inject, w_norm, gr_xn,
-                seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], n_used, rows, eps);
-        } else {
-            sym_tp2_moe_combine_ar_gr_write_perrow_fp16_gr_prep_kernel<128><<<unsigned(rows), 256u, 0, st>>>(
-                r_io, fo_partial, sg, d_buf, wts, ids, inject, w_norm, gr_xn,
-                seg_u32, seg_sc, seg_gsum, seg_xsum,
-                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                rt.ar_seq[rank], rt.ar_done_cnt[rank], n_used, rows, eps);
-        }
+        sym_tp2_moe_combine_ar_gr_write_perrow_fp16_gr_prep_kernel<128><<<unsigned(rows), 256u, 0, st>>>(
+            r_io, fo_partial, sg, d_buf, wts, ids, inject, w_norm, gr_xn,
+            seg_u32, seg_sc, seg_gsum, seg_xsum,
+            rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
+            rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
+            rt.ar_flag[peer][0], rt.ar_flag[peer][1],
+            rt.ar_flag[rank][0], rt.ar_flag[rank][1],
+            rt.ar_seq[rank], rt.ar_done_cnt[rank], n_used, rows, eps);
     }
     return true;
 }

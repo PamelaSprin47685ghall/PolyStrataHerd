@@ -329,6 +329,11 @@ void leap_gdn_prefill_fp32(float* qkv, float* alpha, float* beta, const float* d
                            float* state, const float* z, const float* o_norm, float* out,
                           int heads, int keys, int rows, float eps, void* stream, void* workspace,
                           bool output_sigmoid);
+void leap_gdn_prefill_raw_fp16(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                               float* raw_fp16_state, float* fp32_state_scratch,
+                               const float* z, const float* o_norm, float* out,
+                               int heads, int keys, int rows, float eps, void* stream, void* workspace,
+                               bool output_sigmoid);
 void leap_gdn_prefill_with_workspace(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                                      float* compact, const float* z, const float* o_norm, float* out,
                                      int heads, int keys, int rows, float eps, void* stream, const Config& cfg,
@@ -761,11 +766,22 @@ void leap_gdn_i4ef_r128_step(
     int n_rows,
     void* stream = nullptr);
 
-// Lazy per-layer 196 B/row device shadow-state lifecycle (OFF => 0 allocations, 0 bytes).
-void* leap_gdn_i4ef_shadow_acquire(int v_heads, int dim, std::size_t layer_key, void* stream = nullptr);
-void leap_gdn_i4ef_shadow_step(void* shadow_handle, const float* upd_fp32, float decay, void* stream = nullptr);
-void leap_gdn_i4ef_shadow_release_all();
-std::size_t leap_gdn_i4ef_shadow_bytes_active();
+// Conversion helpers between [heads][128][128] FP32 state and the packed
+// per-row I4-EF state layout (196 B/row).  Used for prefill and batched rows,
+// where the WY recurrence runs on the FP32 scratch state.
+void leap_gdn_i4ef_to_fp32(
+    const void* src_i4ef,
+    float* dst_fp32,
+    int v_heads,
+    int dim,
+    void* stream = nullptr);
+
+void leap_gdn_fp32_to_i4ef(
+    const float* src_fp32,
+    void* dst_i4ef,
+    int v_heads,
+    int dim,
+    void* stream = nullptr);
 #endif
 
 // Spinlock-guarded one-layer FP32 device buffer with a fixed WY coefficient tail.

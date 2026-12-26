@@ -1,4 +1,5 @@
 #include "bfla_prefill.hpp"
+#include "softopt_proto_kernels.hpp"
 #include <herd_gpu/runtime.hpp>
 #include <cstdint>
 #include <algorithm>
@@ -133,6 +134,7 @@ __global__ void update_edge(Prototype* means, float* active, const float* keys, 
 struct TileSpec {
     int end, prefix, sink, recent, selected, padded, q_offset, q_win;
     int adaptive = 0;
+    float min_mass = 0.98f;
 };
 
 // Eq.8 score: S_{h,b} = logsumexp_{q in [0,q_win), s in {0,1}}(attn_scale * dot(q_h, proto_{b,s}))
@@ -298,7 +300,7 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
     if constexpr (Grouped) {
         if (threadIdx.x < kQueryGroup / 64) route->dense_rows[threadIdx.x] = 0;
     }
-    const auto [end, prefix, sink, recent, selected, padded, query_offset, q_win, adaptive] = tile;
+    const auto [end, prefix, sink, recent, selected, padded, query_offset, q_win, adaptive, min_mass] = tile;
     extern __shared__ int scratch[];
     int* order = scratch;
     int* scan = order + padded;
@@ -401,14 +403,13 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
             // Keep the mandatory and head-interleaved winners even when the
             // nominal plan can be tightened. Flat heads fail the peak bound
             // without sampling the candidate support.
-            constexpr float kMinMass = 0.98f;
             const int tight = adaptive - (selected - remaining);
             if (tight >= 0 && tight < remaining) {
                 if (t == 0) {
                     keep = adaptive;
                     for (int h = 0; h < heads; ++h) {
                         const float peak = scores[size_t(h) * prefix + stats[h].best] - static_cast<float>(stats[h].lse);
-                        if (adaptive * expf(peak) < kMinMass) { keep = selected; break; }
+                        if (adaptive * expf(peak) < min_mass) { keep = selected; break; }
                     }
                 }
                 __syncthreads();
@@ -436,7 +437,7 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
                             if (lane < d) s_mass[t] += s_mass[t + d];
                             __syncthreads();
                         }
-                        if (!lane && h < heads && s_mass[t] < kMinMass) s_bad_lane[wave] = 1;
+                        if (!lane && h < heads && s_mass[t] < min_mass) s_bad_lane[wave] = 1;
                     }
                     __syncthreads();
                     if (t == 0) {
@@ -448,7 +449,7 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
                         for (int b = lane; b < prefix; b += 32)
                             if (scan[b]) mass += expf(scores[size_t(h) * prefix + b] - static_cast<float>(stats[h].lse));
                         for (int d = 16; d; d >>= 1) mass += __shfl_xor(mass, d, 32);
-                        if (!lane && mass < kMinMass) atomicOr(&bad, 1);
+                        if (!lane && mass < min_mass) atomicOr(&bad, 1);
                     }
 #endif
                     __syncthreads();
@@ -686,6 +687,7 @@ bool sparse_tile(const LayerIndex& idx, const Config& cfg, int anchor, TileSpec&
     tile.prefix = prefix;
     tile.padded = 1;
     while (tile.padded < blocks) tile.padded *= 2;
+    tile.min_mass = cfg.rd_comp ? cfg.rd_tau : 0.98f;
     return true;
 }
 
@@ -716,18 +718,8 @@ Config parse_config_from_env() {
     c.protected_tail = env_int("HERD_BFLA_TAIL", c.protected_tail, 0);
     c.dense_pct = env_int("HERD_BFLA_DENSE_PCT", c.dense_pct, 50);
     if (c.dense_pct > 95) bad_env("HERD_BFLA_DENSE_PCT");
-    s = std::getenv("HERD_BFLA_RD_COMP");
-    if (s && *s && std::strcmp(s, "0") && std::strcmp(s, "off") && std::strcmp(s, "none")) {
-        if (std::strcmp(s, "1") && std::strcmp(s, "on")) bad_env("HERD_BFLA_RD_COMP");
-        c.rd_comp = true;
-    }
-    s = std::getenv("HERD_BFLA_RD_TAU");
-    if (s && *s) {
-        errno = 0; char* end = nullptr; float value = std::strtof(s, &end);
-        if (errno || end == s || *end || !std::isfinite(value) || value <= 0.5f || value >= 1.0f)
-            bad_env("HERD_BFLA_RD_TAU");
-        c.rd_tau = value;
-    }
+    c.rd_comp = herd::softopt_proto::parse_env_bool_onoff_failclosed("HERD_BFLA_RD_COMP");
+    c.rd_tau = herd::softopt_proto::parse_env_tau_failclosed("HERD_BFLA_RD_TAU", c.rd_tau);
     return c;
 }
 LayerIndex::~LayerIndex() {
@@ -932,7 +924,7 @@ bool plan_prefill_group(const LayerIndex& idx, const Config& cfg, const float* q
     if (!sparse_tile(idx, cfg, anchor, tile)) return false;
     // A nominal 64K prompt can be a partial final block once protocol
     // framing is removed (e.g. 65,527 usable tokens).
-    if (prompt_end > 65536 - kBlockSize) {
+    if (prompt_end > 65536 - kBlockSize || cfg.rd_comp) {
         const int minimum = std::min<int64_t>(tile.selected, (cfg.min_keys + int64_t(kBlockSize) - 1) / kBlockSize);
         tile.adaptive = std::max(minimum, tile.selected * 3 / 4);
     }

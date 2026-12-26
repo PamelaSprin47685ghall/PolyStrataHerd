@@ -11,6 +11,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(STRATA_USE_HIP)
+extern "C" bool herd_rocm_qsa_topk_try(const float*, int, int32_t*, int, int32_t*, int, int, int64_t, int, void*, const long long*) __attribute__((weak));
+extern "C" bool herd_rocm_qsa_attend_fp16_try(const float*, const uint16_t*, const uint16_t*, const int32_t*, int, const int32_t*, float*, float*, size_t, int, int, int, int, float, void*) __attribute__((weak));
+extern "C" bool herd_q4_attn_pair_try(void*, void*, int, int64_t, int) __attribute__((weak));
+#endif
 #include <dlfcn.h>
 #include <memory>
 #include <stdexcept>
@@ -928,17 +933,34 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
                 q4_qsa_score(e->idx_q_ + size_t(row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
                              e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, e->st_, ai);
 #if defined(__HIP_PLATFORM_AMD__)
-                if (!herd::saw4::q4_qsa_topk_wide_rocm(
+                bool topk_done = false;
+#if defined(STRATA_USE_HIP)
+                if (herd_rocm_qsa_topk_try)
+                    topk_done = herd_rocm_qsa_topk_try(
+                        e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
+                        e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, e->st_, ai);
+#endif
+                if (!topk_done && !herd::saw4::q4_qsa_topk_wide_rocm(
                         e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
                         e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, ai, e->st_))
 #endif
                 q4_qsa_topk(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
                             e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, e->st_, ai);
-                herd::qsa_fp16::attend_fp16_selected_musa(
-                    q + size_t(off) * hq, k_fp16, v_fp16,
-                    e->qsa_sel_ids_, e->qsa_sel_count_, e->qsa_sel_cap_,
-                    pos + off, m, ai, out + size_t(off) * hq,
-                    heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_);
+                bool attend_done = false;
+#if defined(STRATA_USE_HIP)
+                if (herd_rocm_qsa_attend_fp16_try)
+                    attend_done = herd_rocm_qsa_attend_fp16_try(
+                        q + size_t(off) * hq, k_fp16, v_fp16,
+                        e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
+                        out + size_t(off) * hq, e->score_, e->score_floats_,
+                        dim, heads, kv, m, e->attn_scale_, e->st_);
+#endif
+                if (!attend_done)
+                    herd::qsa_fp16::attend_fp16_selected_musa(
+                        q + size_t(off) * hq, k_fp16, v_fp16,
+                        e->qsa_sel_ids_, e->qsa_sel_count_, e->qsa_sel_cap_,
+                        pos + off, m, ai, out + size_t(off) * hq,
+                        heads, kv, m, e->attn_scale_, e->score_, e->score_floats_, e->st_);
             }
             q4trace("fp16-qsa", il, n, true, batch);
             return;
@@ -975,7 +997,14 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
             q4_qsa_score(e->idx_q_ + size_t(row + off) * iq, idx_pool, e->score_, max_blocks, max_blocks,
                          e->idx_heads_, e->idx_dim_, b.idx_block, pos + off, m, e->st_, ai);
 #if defined(__HIP_PLATFORM_AMD__)
-            if (!herd::saw4::q4_qsa_topk_wide_rocm(
+            bool topk_done = false;
+#if defined(STRATA_USE_HIP)
+            if (herd_rocm_qsa_topk_try)
+                topk_done = herd_rocm_qsa_topk_try(
+                    e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
+                    e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, e->st_, ai);
+#endif
+            if (!topk_done && !herd::saw4::q4_qsa_topk_wide_rocm(
                     e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
                     e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, ai, e->st_))
 #endif
@@ -1550,7 +1579,12 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
 
 void (*original_q4attn)(Qwen4*, Qwen4::Block&, int, int64_t, int) = nullptr;
 void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
-    if (!q4compressed(e)) return original_q4attn(e, b, il, pos, n);
+    if (!q4compressed(e)) {
+#if defined(STRATA_USE_HIP)
+        if (herd_q4_attn_pair_try && herd_q4_attn_pair_try(e, &b, il, pos, n)) return;
+#endif
+        return original_q4attn(e, b, il, pos, n);
+    }
     if (e->rows_of_) return q4rows(e, b, il, n);
     int64_t first;
     const auto* axes = e->turns(pos, n, &first);
@@ -1887,7 +1921,7 @@ void q4dtor(Qwen4* e) {
         }
         (void)cudaSetDevice(e->device_);
         if (e->st_) (void)cudaStreamSynchronize(cs(e->st_));
-        if (e->opt_.batch != 0 && g_cfg.hachi && hachi_cfg().enabled && e->st_) {
+        if (e->st_ && (!e->graphs_.empty() || !e->step_passes_.empty() || !e->rec_made_.empty())) {
             try {
                 ++e->rec_call_;
                 e->drop_recordings();

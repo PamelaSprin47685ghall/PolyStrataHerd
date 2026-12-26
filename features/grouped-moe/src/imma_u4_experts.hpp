@@ -1,6 +1,7 @@
 #pragma once
 
 #include "imma_repack.hpp"
+#include "rocm_tp3_route_plan.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -322,6 +323,7 @@ struct ImmaU4DownCombine {
 };
 
 // out_combined signals that the caller must not consume d_buf or sh_out.
+// Optional plan: 32 original d_ids slots, valid on this stream through both R4 LV64 projections.
 bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
                         const void* const* d_slots_layer, const int32_t* d_ids,
                         const float* xn, float* h_buf, float* d_buf,
@@ -332,7 +334,8 @@ bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
                         const ImmaU4SharedAppend* shared_append = nullptr,
                         const ImmaU4InlineRoute* inline_route = nullptr,
                         const ImmaU4DownCombine* down_combine = nullptr,
-                        bool* out_combined = nullptr);
+                        bool* out_combined = nullptr,
+                        const RocmRouteSlot* plan = nullptr);
 
 // Wave C MoE Prefill (n >= 1, 100% GPU counting sort -> zero host route_wait!, zero cudaMalloc):
 bool imma_u4_moe_prefill(const ImmaU4ExpertLayer& info,
@@ -341,7 +344,8 @@ bool imma_u4_moe_prefill(const ImmaU4ExpertLayer& info,
                          void* mq_buf, size_t mq_bytes,
                          void* mq2_buf, size_t mq2_bytes,
                          int32_t* tab_scratch, size_t tab_ints,
-                         int n, int n_used, float clamp_limit, void* stream);
+                         int n, int n_used, float clamp_limit, void* stream,
+                         int eid_rem = 0, int eid_stride = 1);
 
 // Output record for fused U3_g256 lm_head argmax (matches upstream Likeliest layout).
 struct U3LikeliestOut {

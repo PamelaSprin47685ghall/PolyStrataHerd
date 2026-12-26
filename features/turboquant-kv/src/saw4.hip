@@ -734,7 +734,7 @@ void store_rows_impl(const float* input, const RowCaches& caches, int width,
                            reinterpret_cast<hipStream_t>(stream),
                            input + static_cast<int64_t>(r) * width,
                            static_cast<uint8_t*>(caches.codes[r]), caches.scales[r],
-                           width, at[2 * r], 1, at + 2 * r);
+                           width, int64_t{0}, 1, at + 2 * r);
     }
     check_launch();
 }

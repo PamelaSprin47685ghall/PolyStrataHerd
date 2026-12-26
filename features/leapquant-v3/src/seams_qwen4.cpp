@@ -188,6 +188,25 @@ void set_batch_verifier_state(const VerifyBatch* device, int slots, int rows);
 void get_batch_verifier_state(const VerifyBatch*& device, int& slots, int& rows);
 } // namespace herd::leapquant::detail
 
+#if defined(STRATA_USE_HIP)
+namespace herd::leapquant {
+extern void leap_gdn_conv4_silu_strided(const float* x, int x_stride, float* state, const float* w,
+                                        float* out, int channels, int rows, void* stream);
+extern void leap_gdn_prefill_fp32_strided(float* qkv, const float* beta_alpha, int gate_stride,
+                                          float* alpha_out, float* beta_out,
+                                          const float* dt, const float* a, float* state,
+                                          const float* z, int z_stride, const float* o_norm, float* out,
+                                          int heads, int keys, int rows, float eps, void* stream,
+                                          void* workspace, bool output_sigmoid);
+extern void leap_gdn_step_fp32_strided(float* qkv, const float* beta_alpha, int gate_stride,
+                                       float* alpha_out, float* beta_out,
+                                       const float* dt, const float* a, float* state,
+                                       const float* z, int z_stride, const float* o_norm, float* out,
+                                       int heads, int keys, int rows, float eps, void* stream,
+                                       bool output_sigmoid);
+}  // namespace herd::leapquant
+#endif
+
 namespace {
 using strata::poly::Qwen4;
 using herd::leapquant::Config;
@@ -209,6 +228,14 @@ void check_geometry(const Qwen4* e) {
 }
 
 #if defined(STRATA_USE_HIP)
+static bool parse_rocm_gdn_bool_env(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+    if (v[0] == '1' && v[1] == '\0') return true;
+    std::fprintf(stderr, "[herd-rocm] FATAL: invalid %s=%s (expected unset, \"\", 0, or 1)\n", name, v);
+    std::abort();
+}
+
 bool rocm_gdn_raw_fp16_env() {
     static const bool env_on = [] {
         const char* v = std::getenv("HERD_ROCM_GDN_RAW_FP16");
@@ -235,6 +262,21 @@ bool rocm_gdn_int8_ef_mp_env() {
     }();
     return env_on;
 }
+
+bool rocm_gdn_i4ef_active(const Qwen4* e) {
+    return rocm_gdn_int8_ef_mp_env() && e &&
+           e->s_dim_ == herd::leapquant::kHeadDim && e->v_heads_ > 0;
+}
+
+bool rocm_gdn_pf_chunk_env() {
+    static const bool env_on = parse_rocm_gdn_bool_env("HERD_ROCM_GDN_PF_CHUNK");
+    return env_on;
+}
+
+bool rocm_gdn_pf_strided_fuse_env() {
+    static const bool env_on = parse_rocm_gdn_bool_env("HERD_ROCM_GDN_PF_STRIDED_FUSE");
+    return env_on;
+}
 #endif
 
 bool musa_gdn_raw_fp16_enabled(const Qwen4* e) {
@@ -254,11 +296,19 @@ bool musa_gdn_raw_fp16_enabled(const Qwen4* e) {
     return e->s_dim_ == herd::leapquant::kHeadDim &&
            e->v_heads_ >= 16 && e->k_heads_ > 0 &&
            (e->v_heads_ % e->k_heads_ == 0) &&
-           e->opt_.batch <= 16 &&
-           (e->opt_.batch <= 1 || e->split_);
+           e->opt_.batch <= 16;
 #else
     (void)e;
     return false;
+#endif
+}
+
+// True when a Qwen4 quantized/custom GDN state mode precludes batch-verifier kernels.
+bool qwen4_quantized_gdn_blocks_verifier(const Qwen4* e) {
+#if defined(STRATA_USE_HIP)
+    return rocm_gdn_raw_fp16_env() || rocm_gdn_int8_ef_mp_env() || musa_gdn_raw_fp16_enabled(e);
+#else
+    return musa_gdn_raw_fp16_enabled(e);
 #endif
 }
 
@@ -321,6 +371,7 @@ bool musa_gdn_fuse_conv_epilogue_enabled() noexcept {
 // Wave X40-2b: Fail-closed switch for single-seq rows in [5..8] GDN conv4+gates fusion
 // into grouped-moe imma_mixed2 epilogue via weak C ABI herd_imma_gdn_mixed2_conv_gates_r8.
 // Default ON (unset/""/"1"); set =0 to disable; invalid values abort fail-closed.
+[[maybe_unused]]
 bool musa_gdn_fuse_conv_r8_enabled() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("HERD_MUSA_GDN_FUSE_CONV_R8");
@@ -624,6 +675,14 @@ std::size_t q4_layer_gdn_floats(const Qwen4* e) {
         return std::size_t(3) * e->conv_dim_ + std::size_t(e->v_heads_) * herd::leapquant::kRawFp16HeadFloats;
     }
 #endif
+#if defined(STRATA_USE_HIP)
+    if (rocm_gdn_i4ef_active(e)) {
+        const std::size_t rows = std::size_t(e->s_dim_);
+        const std::size_t per_head_bytes = herd::leapquant::GdnI4EfRowLayout::bytes_for_rows(rows);
+        return std::size_t(3) * e->conv_dim_ +
+               std::size_t(e->v_heads_) * (per_head_bytes / sizeof(float));
+    }
+#endif
     return std::size_t(3) * e->conv_dim_ + std::size_t(e->v_heads_) * kPackedHeadFloats;
 }
 
@@ -697,7 +756,9 @@ void (*save_orig)(Qwen4*, int, std::int64_t, std::uint8_t*) = nullptr;
 
 bool q4_bypass_to_upstream(const Qwen4* e) {
 #if defined(STRATA_USE_HIP)
-    return !qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e);
+    return !qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e) &&
+           !rocm_gdn_int8_ef_mp_env() &&
+           !rocm_gdn_pf_chunk_env() && !rocm_gdn_pf_strided_fuse_env();
 #else
     (void)e;
     return false;
@@ -706,6 +767,10 @@ bool q4_bypass_to_upstream(const Qwen4* e) {
 
 std::size_t recurrent(const Qwen4* e) {
     if (q4_bypass_to_upstream(e)) return rec_orig(e);
+#if defined(STRATA_USE_HIP)
+    if (!qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e) && !rocm_gdn_int8_ef_mp_env())
+        return rec_orig(e);
+#endif
     if (e->n_gdn_) check_geometry(e);
 #if defined(__MUSA_BUILD__)
     if (e->n_gdn_ && musa_gdn_raw_fp16_enabled(e)) {
@@ -816,9 +881,13 @@ PrefillSlot acquire_q4_prefill_slot(const Qwen4* e) {
 }
 
 void q4_dtor(Qwen4* e) {
+    if (!e) {
+        if (dtor_orig) dtor_orig(e);
+        return;
+    }
     // Run upstream destructor first so Engine::~Engine() synchronizes and destroys e->st_
     // before we free any prefill workspace that may still be in flight on that stream.
-    dtor_orig(e);
+    if (dtor_orig) dtor_orig(e);
     if (g_q4_pf_tls.engine == e) g_q4_pf_tls = {};
     void* to_free = nullptr;
     int to_free_dev = -1;
@@ -843,6 +912,16 @@ void q4_dtor(Qwen4* e) {
 }
 
 void prepare_ple_q4(Qwen4* e, const std::int32_t* tokens, int n, bool async_stream, bool direct_metal) {
+    if (q4_bypass_to_upstream(e)) {
+        prepare_ple_orig(e, tokens, n, async_stream, direct_metal);
+        return;
+    }
+#if defined(STRATA_USE_HIP)
+    if (!qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e)) {
+        prepare_ple_orig(e, tokens, n, async_stream, direct_metal);
+        return;
+    }
+#endif
     const bool cohort = herd::batch_copy::in_cohort && herd::batch_copy::in_cohort(*e);
     if (!cohort || !e->rows_of_ || !e->has_ple_ || !e->runs(e->ple_layer_) || n <= 0) {
         prepare_ple_orig(e, tokens, n, async_stream, direct_metal);
@@ -960,6 +1039,16 @@ inline float* q4_bank_snap_ptr(const Qwen4* e, const Q4RecStateBanks& banks, flo
 }
 
 void ple_q4(Qwen4* e, Qwen4::Block& b, int n) {
+    if (q4_bypass_to_upstream(e)) {
+        ple_orig(e, b, n);
+        return;
+    }
+#if defined(STRATA_USE_HIP)
+    if (!qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e)) {
+        ple_orig(e, b, n);
+        return;
+    }
+#endif
     const VerifyBatch* graph_verifier = nullptr;
     int graph_slots = 0;
     int chain_rows = 0;
@@ -1156,6 +1245,60 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         gdn_orig(e, b, n);
         return;
     }
+#if defined(STRATA_USE_HIP)
+    if (!qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e) && !rocm_gdn_int8_ef_mp_env()) {
+        const bool pf_chunk = rocm_gdn_pf_chunk_env();
+        const bool pf_fuse = rocm_gdn_pf_strided_fuse_env();
+        if ((pf_chunk || pf_fuse) && !e->rows_of_ && n >= 16 &&
+            e->s_dim_ == herd::leapquant::kHeadDim && e->snap_bits_ == 0 && !e->recording_ &&
+            b.wqkv_gate.p && b.beta_alpha.p &&
+            e->k_heads_ > 0 && e->v_heads_ > 0 && (e->v_heads_ % e->k_heads_ == 0)) {
+            e->lin(b.wqkv_gate, e->xn_, e->qkv_gate_, n, e->xq_);
+            e->lin(b.beta_alpha, e->xn_, e->beta_alpha_, n, e->xq_);
+            if (!pf_fuse) {
+                strata::poly::q4_split_2d(e->qkv_gate_, e->proj_, e->z_, e->conv_dim_, e->d_inner_, n, e->st_);
+                strata::poly::q4_split_2d(e->beta_alpha_, e->beta_, e->alpha_, e->v_heads_, e->v_heads_, n, e->st_);
+                strata::poly::conv4_silu(e->proj_, b.past, strata::poly::fp(b.conv), e->qkv_, e->conv_dim_, n, e->st_,
+                                         nullptr, e->rec_n_, 0u);
+                const auto slot = acquire_q4_prefill_slot(e);
+                void* wy_ws = static_cast<float*>(slot.ptr) +
+                              std::size_t(e->v_heads_) * (std::size_t(herd::leapquant::kHeadDim) * herd::leapquant::kHeadDim);
+                herd::leapquant::leap_gdn_prefill_fp32(
+                    e->qkv_, e->alpha_, e->beta_, strata::poly::fp(b.dt), strata::poly::fp(b.a),
+                    b.s, e->z_, strata::poly::fp(b.o_norm), e->gated_,
+                    e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, true);
+            } else {
+                const int qkv_gate_stride = e->conv_dim_ + e->d_inner_;
+                const int gate_stride = 2 * e->v_heads_;
+                herd::leapquant::leap_gdn_conv4_silu_strided(
+                    e->qkv_gate_, qkv_gate_stride, b.past, strata::poly::fp(b.conv),
+                    e->qkv_, e->conv_dim_, n, e->st_);
+                if (pf_chunk) {
+                    const auto slot = acquire_q4_prefill_slot(e);
+                    void* wy_ws = static_cast<float*>(slot.ptr) +
+                                  std::size_t(e->v_heads_) * (std::size_t(herd::leapquant::kHeadDim) * herd::leapquant::kHeadDim);
+                    herd::leapquant::leap_gdn_prefill_fp32_strided(
+                        e->qkv_, e->beta_alpha_, gate_stride, e->alpha_, e->beta_,
+                        strata::poly::fp(b.dt), strata::poly::fp(b.a), b.s,
+                        e->qkv_gate_ + e->conv_dim_, qkv_gate_stride,
+                        strata::poly::fp(b.o_norm), e->gated_,
+                        e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, true);
+                } else {
+                    herd::leapquant::leap_gdn_step_fp32_strided(
+                        e->qkv_, e->beta_alpha_, gate_stride, e->alpha_, e->beta_,
+                        strata::poly::fp(b.dt), strata::poly::fp(b.a), b.s,
+                        e->qkv_gate_ + e->conv_dim_, qkv_gate_stride,
+                        strata::poly::fp(b.o_norm), e->gated_,
+                        e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, true);
+                }
+            }
+            e->lin(b.wo, e->gated_, e->ao_, n);
+            return;
+        }
+        gdn_orig(e, b, n);
+        return;
+    }
+#endif
     if (std::getenv("HERD_SEAM_TRACE")) {
         static thread_local bool traced = false;
         if (!traced) {
@@ -1186,23 +1329,6 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                          herd::leapquant::kHeadDim, e->s_dim_);
             std::abort();
         }
-        // Lazy per-layer 196 B/row (128B i8 + 64B i4 EF + 4B fp32 scale) shadow buffer
-        // allocated only when HERD_GDN_INT8_EF_MP=1 (OFF => 0 allocations, 0 bytes).
-        const size_t layer_key = reinterpret_cast<uintptr_t>(&b);
-        [[maybe_unused]] void* const i4ef_shadow = herd::leapquant::leap_gdn_i4ef_shadow_acquire(
-            e->v_heads_, e->s_dim_, layer_key, e->st_);
-        using I4EfShadowStepFn = void (*)(void*, const float*, float, void*);
-        [[maybe_unused]] const I4EfShadowStepFn i4ef_step_fn = &herd::leapquant::leap_gdn_i4ef_shadow_step;
-        if (std::getenv("HERD_SEAM_TRACE")) {
-            static thread_local bool ef_traced = false;
-            if (!ef_traced) {
-                std::fprintf(stderr,
-                             "[herd-leapquant] HERD_GDN_INT8_EF_MP=1 shadow=%p bytes_active=%zu rows=%d v_heads=%d s_dim=%d fn=%p\n",
-                             i4ef_shadow, herd::leapquant::leap_gdn_i4ef_shadow_bytes_active(),
-                             n, e->v_heads_, e->s_dim_, reinterpret_cast<const void*>(i4ef_step_fn));
-                ef_traced = true;
-            }
-        }
     }
 #endif
     const Q4RecStateBanks rec_banks = resolve_q4_rec_state_banks(e);
@@ -1212,6 +1338,9 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     float* const snap_s = q4_bank_snap_ptr(e, rec_banks, b.s);
 
     if (!e->rows_of_ && b.wqkv_gate.p && b.beta_alpha.p &&
+#if defined(STRATA_USE_HIP)
+        !rocm_gdn_i4ef_active(e) &&
+#endif
         e->s_dim_ == herd::leapquant::kHeadDim && n < 16) {
 #if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)
         if (raw_fp16 &&
@@ -1357,9 +1486,6 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
 #if defined(__MUSA_BUILD__)
                 const Q4Ph128Decision ph128 =
                     q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, musa_wo_perhead128_enabled(), 16);
-#elif defined(STRATA_USE_HIP)
-                const Q4Ph128Decision ph128 =
-                    q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, true, 16);
 #else
                 const Q4Ph128Decision ph128{};
 #endif
@@ -1440,6 +1566,12 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                 e->rec_n_, e->snap_bits_, cfg.output_sigmoid);
             e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
             return;
+        }
+#endif
+#if defined(STRATA_USE_HIP)
+        if (rocm_gdn_i4ef_active(e)) {
+            std::fprintf(stderr, "leapquant-v3: refusing FP32 leap_q4_gdn_decode_fused with HERD_GDN_INT8_EF_MP=1\n");
+            std::abort();
         }
 #endif
         herd::leapquant::leap_q4_gdn_decode_fused(
@@ -1699,8 +1831,8 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     }
     cudaEvent_t pgev[6]{};
     if (do_pg) {
-        for (int k = 0; k < 6; ++k) cudaEventCreate(&pgev[k]);
-        cudaEventRecord(pgev[0], static_cast<cudaStream_t>(e->st_));
+        for (int k = 0; k < 6; ++k) (void)cudaEventCreate(&pgev[k]);
+        (void)cudaEventRecord(pgev[0], static_cast<cudaStream_t>(e->st_));
     }
     if (packed_proj) {
         const strata::poly::Dev* ws[2] = {&b.wqkv_gate, &b.beta_alpha};
@@ -1709,7 +1841,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
             e->lin(b.wqkv_gate, e->xn_, e->qkv_gate_, n, e->xq_);
             e->lin(b.beta_alpha, e->xn_, e->beta_alpha_, n, e->xq_);
         }
-        if (do_pg) cudaEventRecord(pgev[1], static_cast<cudaStream_t>(e->st_));
+        if (do_pg) (void)cudaEventRecord(pgev[1], static_cast<cudaStream_t>(e->st_));
         proj = e->qkv_gate_;
         z = e->qkv_gate_ + e->conv_dim_;
         proj_stride = e->conv_dim_ + e->d_inner_;
@@ -1741,10 +1873,115 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         }
     }
 
+#if defined(STRATA_USE_HIP)
+    if (rocm_gdn_i4ef_active(e)) {
+        if (e->snap_bits_ != 0) {
+            std::fprintf(stderr,
+                         "leapquant-v3: HERD_GDN_INT8_EF_MP=1 is incompatible with GDN snapshots\n");
+            std::abort();
+        }
+        const auto i4ef_slot = acquire_q4_prefill_slot(e);
+        auto* state_fp32 = static_cast<float*>(i4ef_slot.ptr);
+        void* wy_ws = state_fp32 + std::size_t(e->v_heads_) *
+                                      (std::size_t(herd::leapquant::kHeadDim) * herd::leapquant::kHeadDim);
+        const int heads = e->v_heads_;
+        const int keys = e->k_heads_;
+        auto finish_i4ef = [&](int rows) {
+            e->lin(b.wo, e->gated_, e->ao_, rows, wo_q8);
+        };
+        if (!e->rows_of_) {
+            if (snap_s || snap_past) {
+                std::fprintf(stderr,
+                             "leapquant-v3: HERD_GDN_INT8_EF_MP=1 is incompatible with GDN snapshots\n");
+                std::abort();
+            }
+            if (packed_proj) {
+                const int qkv_gate_stride = e->conv_dim_ + e->d_inner_;
+                herd::leapquant::leap_gdn_conv4_silu_strided(
+                    e->qkv_gate_, qkv_gate_stride, cur_past, strata::poly::fp(b.conv),
+                    e->qkv_, e->conv_dim_, n, e->st_);
+                herd::leapquant::leap_gdn_i4ef_to_fp32(
+                    cur_s, state_fp32, heads, e->s_dim_, e->st_);
+                herd::leapquant::leap_gdn_prefill_fp32_strided(
+                    e->qkv_, e->beta_alpha_, gate_stride, e->alpha_, e->beta_,
+                    strata::poly::fp(b.dt), strata::poly::fp(b.a), state_fp32,
+                    z, proj_stride, strata::poly::fp(b.o_norm), e->gated_,
+                    heads, keys, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
+            } else {
+                strata::poly::conv4_silu(proj, cur_past, strata::poly::fp(b.conv), e->qkv_,
+                                         e->conv_dim_, n, e->st_, nullptr, e->rec_n_, 0u);
+                herd::leapquant::leap_gdn_i4ef_to_fp32(
+                    cur_s, state_fp32, heads, e->s_dim_, e->st_);
+                herd::leapquant::leap_gdn_prefill_fp32(
+                    e->qkv_, alpha, beta, strata::poly::fp(b.dt), strata::poly::fp(b.a),
+                    state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
+                    heads, keys, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
+            }
+            herd::leapquant::leap_gdn_fp32_to_i4ef(
+                state_fp32, cur_s, heads, e->s_dim_, e->st_);
+            finish_i4ef(n);
+            return;
+        }
+        for (int i = 0, m; i < n; i += m) {
+            const int seq = e->rows_of_[i].seq;
+            m = i + 1 < n && e->rows_of_[i + 1].seq == seq ? 2 : 1;
+            if (e->rows_of_[i].snap != nullptr) {
+                std::fprintf(stderr,
+                             "leapquant-v3: HERD_GDN_INT8_EF_MP=1 is incompatible with GDN snapshots\n");
+                std::abort();
+            }
+            float* seq_past = e->seq_state(seq, b.past);
+            float* seq_s = e->seq_state(seq, b.s);
+            if (packed_proj) {
+                const int qkv_gate_stride = e->conv_dim_ + e->d_inner_;
+                const int gate_stride = 2 * e->v_heads_;
+                herd::leapquant::leap_gdn_conv4_silu_strided(
+                    e->qkv_gate_ + std::size_t(i) * std::size_t(qkv_gate_stride), qkv_gate_stride,
+                    seq_past, strata::poly::fp(b.conv),
+                    e->qkv_ + std::size_t(i) * std::size_t(e->conv_dim_),
+                    e->conv_dim_, m, e->st_);
+                herd::leapquant::leap_gdn_i4ef_to_fp32(
+                    seq_s, state_fp32, heads, e->s_dim_, e->st_);
+                herd::leapquant::leap_gdn_prefill_fp32_strided(
+                    e->qkv_ + std::size_t(i) * std::size_t(e->conv_dim_),
+                    e->beta_alpha_ + std::size_t(i) * std::size_t(gate_stride), gate_stride,
+                    e->alpha_ + std::size_t(i) * std::size_t(heads),
+                    e->beta_ + std::size_t(i) * std::size_t(heads),
+                    strata::poly::fp(b.dt), strata::poly::fp(b.a), state_fp32,
+                    e->qkv_gate_ + std::size_t(i) * std::size_t(qkv_gate_stride) + e->conv_dim_,
+                    qkv_gate_stride, strata::poly::fp(b.o_norm),
+                    e->gated_ + std::size_t(i) * std::size_t(e->d_inner_),
+                    heads, keys, m, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
+            } else {
+                strata::poly::conv4_silu(
+                    proj + std::size_t(i) * std::size_t(e->conv_dim_), seq_past,
+                    strata::poly::fp(b.conv),
+                    e->qkv_ + std::size_t(i) * std::size_t(e->conv_dim_),
+                    e->conv_dim_, m, e->st_, nullptr, e->rec_n_, 0u);
+                herd::leapquant::leap_gdn_i4ef_to_fp32(
+                    seq_s, state_fp32, heads, e->s_dim_, e->st_);
+                herd::leapquant::leap_gdn_prefill_fp32(
+                    e->qkv_ + std::size_t(i) * std::size_t(e->conv_dim_),
+                    alpha + std::size_t(i) * std::size_t(heads),
+                    beta + std::size_t(i) * std::size_t(heads),
+                    strata::poly::fp(b.dt), strata::poly::fp(b.a), state_fp32,
+                    z + std::size_t(i) * std::size_t(e->d_inner_),
+                    strata::poly::fp(b.o_norm),
+                    e->gated_ + std::size_t(i) * std::size_t(e->d_inner_),
+                    heads, keys, m, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
+            }
+            herd::leapquant::leap_gdn_fp32_to_i4ef(
+                state_fp32, seq_s, heads, e->s_dim_, e->st_);
+        }
+        finish_i4ef(n);
+        return;
+    }
+#endif
+
 #if !defined(STRATA_GPU_METAL)
     if (chain_rows) {
-        if (raw_fp16) {
-            std::fprintf(stderr, "leapquant-v3: Qwen4 v2 chain verifier is incompatible with raw_fp16 GDN state\n");
+        if (qwen4_quantized_gdn_blocks_verifier(e)) {
+            std::fprintf(stderr, "leapquant-v3: Qwen4 v2 chain verifier is incompatible with quantized GDN state\n");
             std::abort();
         }
         if (n != chain_rows) {
@@ -1775,8 +2012,8 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     }
 
     if (herd::batch_copy::in_cohort && herd::batch_copy::in_cohort(*e)) {
-        if (raw_fp16) {
-            std::fprintf(stderr, "leapquant-v3: Qwen4 cohort verifier is incompatible with raw_fp16 GDN state\n");
+        if (qwen4_quantized_gdn_blocks_verifier(e)) {
+            std::fprintf(stderr, "leapquant-v3: Qwen4 cohort verifier is incompatible with quantized GDN state\n");
             std::abort();
         }
         if (graph_verifier) {
@@ -1900,16 +2137,16 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                 }
                 e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
                 if (do_pg) {
-                    cudaEventRecord(pgev[4], static_cast<cudaStream_t>(e->st_));
-                    cudaEventSynchronize(pgev[4]);
+                    (void)cudaEventRecord(pgev[4], static_cast<cudaStream_t>(e->st_));
+                    (void)cudaEventSynchronize(pgev[4]);
                     float t_proj=0, t_step=0, t_wo=0, t_tot=0;
-                    cudaEventElapsedTime(&t_proj, pgev[0], pgev[1]);
-                    cudaEventElapsedTime(&t_step, pgev[2], pgev[3]);
-                    cudaEventElapsedTime(&t_wo, pgev[3], pgev[4]);
-                    cudaEventElapsedTime(&t_tot, pgev[0], pgev[4]);
+                    (void)cudaEventElapsedTime(&t_proj, pgev[0], pgev[1]);
+                    (void)cudaEventElapsedTime(&t_step, pgev[2], pgev[3]);
+                    (void)cudaEventElapsedTime(&t_wo, pgev[3], pgev[4]);
+                    (void)cudaEventElapsedTime(&t_tot, pgev[0], pgev[4]);
                     std::fprintf(stderr, "[herd-prof-gdn] n=%d seqs=%d raw_wo_q8=%d: tot=%.3fms (proj=%.3fms step_conv+rec=%.3fms wo=%.3fms)\n",
                                  n, batch.n, raw_wo_q8 != nullptr ? 1 : 0, t_tot, t_proj, t_step, t_wo);
-                    for (int k = 0; k < 6; ++k) cudaEventDestroy(pgev[k]);
+                    for (int k = 0; k < 6; ++k) (void)cudaEventDestroy(pgev[k]);
                 }
                 return;
             }
@@ -2017,20 +2254,31 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         const auto slot = acquire_q4_prefill_slot(e);
 #if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)
         if (raw_fp16) {
+            static const bool gdn_pf_fuse_fp16 = []() {
+                const char* v = std::getenv("HERD_ROCM_GDN_PF_FUSE_FP16");
+                if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
+                if (v[0] == '1' && v[1] == '\0') return true;
+                std::fprintf(stderr, "FATAL: invalid HERD_ROCM_GDN_PF_FUSE_FP16=%s (expected 0 or 1)\n", v);
+                std::abort();
+            }();
             auto* state_fp32 = static_cast<float*>(slot.ptr);
             void* wy_ws = state_fp32 + std::size_t(e->v_heads_) *
                           (std::size_t(herd::leapquant::kHeadDim) * herd::leapquant::kHeadDim);
             if (int8_state) {
                 herd::leapquant::leap_gdn_int8_to_fp32(cur_s, state_fp32, e->v_heads_, e->s_dim_, e->st_);
+                herd::leapquant::leap_gdn_prefill_fp32(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
+                    strata::poly::fp(b.a), state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
+                    e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
+                herd::leapquant::leap_gdn_fp32_to_int8(state_fp32, cur_s, e->v_heads_, e->s_dim_, e->st_);
+            } else if (gdn_pf_fuse_fp16) {
+                herd::leapquant::leap_gdn_prefill_raw_fp16(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
+                    strata::poly::fp(b.a), cur_s, state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
+                    e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
             } else {
                 herd::leapquant::leap_gdn_raw_fp16_to_fp32(cur_s, state_fp32, e->v_heads_, e->s_dim_, e->st_);
-            }
-            herd::leapquant::leap_gdn_prefill_fp32(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
-                strata::poly::fp(b.a), state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
-                e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
-            if (int8_state) {
-                herd::leapquant::leap_gdn_fp32_to_int8(state_fp32, cur_s, e->v_heads_, e->s_dim_, e->st_);
-            } else {
+                herd::leapquant::leap_gdn_prefill_fp32(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
+                    strata::poly::fp(b.a), state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
+                    e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
                 herd::leapquant::leap_gdn_fp32_to_raw_fp16(state_fp32, cur_s, e->v_heads_, e->s_dim_, e->st_);
             }
             e->lin(b.wo, e->gated_, e->ao_, n);
@@ -2081,6 +2329,12 @@ void save(Qwen4* e, int il, std::int64_t pos, std::uint8_t* dst) {
         save_orig(e, il, pos, dst);
         return;
     }
+#if defined(STRATA_USE_HIP)
+    if (!qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e) && !rocm_gdn_int8_ef_mp_env()) {
+        save_orig(e, il, pos, dst);
+        return;
+    }
+#endif
     const auto& b = e->blocks_[il];
     if (b.has_ple && b.ple_hist) {
         const std::size_t ple_n = std::size_t(e->ple_hist_len_) * e->hc_dim_;
@@ -2173,11 +2427,23 @@ void settle_q4_common(Qwen4& e, const int* slots, int count, std::uint32_t offer
 } // namespace
 
 namespace herd::leapquant {
+#if defined(STRATA_USE_HIP)
+bool rocm_gdn_quantized_state_active() {
+    return rocm_gdn_raw_fp16_env() || rocm_gdn_int8_ef_mp_env();
+}
+#endif
+extern "C" __attribute__((visibility("default"))) bool herd_leapquant_qwen4_uses_custom_gdn_state() noexcept {
+#if defined(STRATA_USE_HIP)
+    return qwen4_cfg().enabled || rocm_gdn_quantized_state_active();
+#else
+    return qwen4_cfg().enabled;
+#endif
+}
 #if !defined(STRATA_GPU_METAL)
 void prepare_batch_verifier(Qwen4& e, VerifyBatch* host, VerifyBatch* device,
                             const int* seqs, int slots, unsigned offers) {
-    if (musa_gdn_raw_fp16_enabled(&e)) {
-        std::fprintf(stderr, "leapquant-v3: Qwen4 prepare_batch_verifier is incompatible with raw_fp16 GDN state\n");
+    if (qwen4_quantized_gdn_blocks_verifier(&e)) {
+        std::fprintf(stderr, "leapquant-v3: Qwen4 prepare_batch_verifier is incompatible with quantized GDN state\n");
         std::abort();
     }
     int gdn_idx = 0;
@@ -2208,8 +2474,8 @@ void prepare_batch_verifier(Qwen4& e, VerifyBatch* host, VerifyBatch* device,
 
 void prepare_batch_verifier_v2(Qwen4& e, VerifyBatch* host, VerifyBatch* device,
     const int* slots, int count, std::uint32_t offers_packed) {
-    if (musa_gdn_raw_fp16_enabled(&e)) {
-        std::fprintf(stderr, "leapquant-v3: Qwen4 prepare_batch_verifier_v2 is incompatible with raw_fp16 GDN state\n");
+    if (qwen4_quantized_gdn_blocks_verifier(&e)) {
+        std::fprintf(stderr, "leapquant-v3: Qwen4 prepare_batch_verifier_v2 is incompatible with quantized GDN state\n");
         std::abort();
     }
     if (count < 1 || count > VerifyBatch::kMax || (offers_packed >> (2 * count)) ||
@@ -2229,8 +2495,8 @@ void prepare_batch_verifier_v2(Qwen4& e, VerifyBatch* host, VerifyBatch* device,
 #endif
 
 void settle_batch_verifier(Qwen4& e, const int* slots, int count, unsigned offers, unsigned kept) {
-    if (musa_gdn_raw_fp16_enabled(&e)) {
-        std::fprintf(stderr, "leapquant-v3: Qwen4 settle_batch_verifier is incompatible with raw_fp16 GDN state\n");
+    if (qwen4_quantized_gdn_blocks_verifier(&e)) {
+        std::fprintf(stderr, "leapquant-v3: Qwen4 settle_batch_verifier is incompatible with quantized GDN state\n");
         std::abort();
     }
     const std::size_t stride = leap_gdn_verify_bytes(e.opt_.batch, e.v_heads_, e.conv_dim_) / sizeof(float);
@@ -2244,8 +2510,8 @@ void settle_batch_verifier(Qwen4& e, const int* slots, int count, unsigned offer
 
 void settle_batch_verifier_v2(Qwen4& e, const int* slots, int count,
     std::uint32_t offers_packed, std::uint32_t kept_packed) {
-    if (musa_gdn_raw_fp16_enabled(&e)) {
-        std::fprintf(stderr, "leapquant-v3: Qwen4 settle_batch_verifier_v2 is incompatible with raw_fp16 GDN state\n");
+    if (qwen4_quantized_gdn_blocks_verifier(&e)) {
+        std::fprintf(stderr, "leapquant-v3: Qwen4 settle_batch_verifier_v2 is incompatible with quantized GDN state\n");
         std::abort();
     }
     if (!kept_packed) return;
@@ -2266,6 +2532,18 @@ void preflight_qwen4_seams() {
 #if defined(STRATA_USE_HIP)
     (void)rocm_gdn_raw_fp16_env();
     (void)rocm_gdn_int8_ef_mp_env();
+    (void)rocm_gdn_pf_chunk_env();
+    (void)rocm_gdn_pf_strided_fuse_env();
+    if (rocm_gdn_int8_ef_mp_env() && rocm_gdn_raw_fp16_env()) {
+        std::fprintf(stderr,
+                     "leapquant-v3: HERD_GDN_INT8_EF_MP=1 is incompatible with HERD_ROCM_GDN_RAW_FP16=1\n");
+        std::abort();
+    }
+    if (rocm_gdn_int8_ef_mp_env() && musa_gdn_int8_state_enabled()) {
+        std::fprintf(stderr,
+                     "leapquant-v3: HERD_GDN_INT8_EF_MP=1 is incompatible with HERD_MUSA_GDN_INT8_STATE=1\n");
+        std::abort();
+    }
 #endif
 }
 
@@ -2274,7 +2552,9 @@ int install_qwen4_seams() {
 #if defined(STRATA_USE_HIP)
     const bool rocm_raw_fp16 = rocm_gdn_raw_fp16_env();
     const bool rocm_ef_mp = rocm_gdn_int8_ef_mp_env();
-    if (!leap_enabled && !rocm_raw_fp16 && !rocm_ef_mp) return 0;
+    const bool rocm_pf_chunk = rocm_gdn_pf_chunk_env();
+    const bool rocm_pf_fuse = rocm_gdn_pf_strided_fuse_env();
+    if (!leap_enabled && !rocm_raw_fp16 && !rocm_ef_mp && !rocm_pf_chunk && !rocm_pf_fuse) return 0;
 #else
     if (!leap_enabled) return 0;
 #endif
@@ -2305,6 +2585,14 @@ int install_qwen4_seams() {
     if (rocm_raw_fp16) {
         std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 sigmoid GDN Raw-FP16 0-KL state active (%zu B/head)\n",
                      herd::leapquant::kRawFp16HeadFloats * sizeof(float));
+    } else if (rocm_ef_mp) {
+        std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 GDN I4-EF state active (%zu B/row, %zu B/head)\n",
+                     herd::leapquant::GdnI4EfRowLayout::kRowBytes,
+                     herd::leapquant::GdnI4EfRowLayout::bytes_for_rows(
+                         herd::leapquant::GdnI4EfRowLayout::kRowDim));
+    } else if (!leap_enabled && (rocm_pf_chunk || rocm_pf_fuse)) {
+        std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 ROCm GDN prefill active (chunk=%d strided_fuse=%d)\n",
+                     rocm_pf_chunk ? 1 : 0, rocm_pf_fuse ? 1 : 0);
     } else
 #endif
     std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 sigmoid GDN compact state active (+ batch verify, %zu B/head)\n",

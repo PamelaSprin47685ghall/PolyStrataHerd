@@ -691,6 +691,16 @@ def _hostify_dispatch_fn(fn_src: str) -> str:
         _repl_launch,
         fn_src,
     )
+    out = re.sub(
+        r"imma_mixed([234])_u4u8_souter_n8_2_kernel\s*<\s*([^>]+?)\s*>\s*<<<[^>]+>>>\s*\(",
+        lambda m: f"mock_launch_extra({m.group(1)}, ",
+        out,
+    )
+    out = re.sub(
+        r"imma_mixed4_u4u8_prequant_(?:pxsum_r2_persist128|pxsum_r2|r2_persist128|r2_1pass4k)_kernel\s*<<<[^>]+>>>\s*\(",
+        "mock_launch_extra(4, ",
+        out,
+    )
     return out
 
 
@@ -715,6 +725,7 @@ def run_live_r2_dispatch_matrix(raw_src: str, tmpdir: Path) -> List[Finding]:
             findings.append(Finding("R2_DISPATCH_UNREWRITTEN_LAUNCH", mode_name, "unhandled <<< launch syntax in dispatch"))
             continue
 
+        has_musa_r3 = ("if (cx.rows == 3)" in host_fn)
         cpp_code = f"""
 #include <cstdint>
 #include <cstdio>
@@ -746,9 +757,18 @@ struct ImmaCompactX {{
     const uint32_t* x_u32 = nullptr;
     const float* x_scales = nullptr;
     const uint32_t* x_sums = nullptr;
+    const float* x_part_sums = nullptr;
+    int n_part_sums = 0;
     int n_in = 0;
     int rows = 0;
 }};
+
+static inline bool imma_musa_mixed_r16_souter_enabled() noexcept {{ return false; }}
+static inline bool imma_mixed_persist128_enabled() noexcept {{ return false; }}
+static inline bool imma_mixed4_1pass_4k_r2_enabled() noexcept {{ return false; }}
+
+template <typename... Args>
+static void mock_launch_extra(int, Args&&...) {{}}
 
 struct LaunchRec {{
     int count = 0;
@@ -793,6 +813,7 @@ static void mock_launch_mixed(dim3 grid, unsigned block,
 
 int main() {{
     constexpr bool kHipR16 = {"true" if expect_r16_on_9_16 else "false"};
+    constexpr bool kMusaR3 = {"true" if has_musa_r3 else "false"};
     uint32_t dummy_u32[4] = {{}};
     float dummy_f32[4] = {{}};
     uint8_t dummy_w[5][16] = {{}};
@@ -815,7 +836,7 @@ int main() {{
         for (int i = 0; i < count; ++i) exp_nb += (n_pads[i] >> 6);
         for (int rows = 1; rows <= 16; ++rows) {{
             g_launches.clear();
-            ImmaCompactX cx{{dummy_u32, dummy_f32, dummy_u32, 2048, rows}};
+            ImmaCompactX cx{{dummy_u32, dummy_f32, dummy_u32, nullptr, 0, 2048, rows}};
             const bool ok = imma_mixed_u4u8_decode_prequant(mats, ys, count, cx, dummy_st);
             if (!ok || g_launches.size() != 1u) {{
                 std::fprintf(stderr, "R2_DISPATCH_CALL_FAIL[%s] count=%d rows=%d ok=%d n=%zu\\n",
@@ -826,6 +847,7 @@ int main() {{
             int exp_R = 2;
             if (rows >= 9) exp_R = kHipR16 ? 16 : 8;
             else if (rows >= 5) exp_R = 8;
+            else if (!kHipR16 && kMusaR3 && rows == 3) exp_R = 3;
             else if (rows >= 3) exp_R = 4;
             const unsigned exp_gy = unsigned((rows + exp_R - 1) / exp_R);
             if (r.count != count || r.R != exp_R || r.gx != unsigned(exp_nb) ||
@@ -864,7 +886,7 @@ int main() {{
         for (int i = 0; i < 5; ++i) bm[i] = mats[i];
         bm[0].is_u3 = bc.is_u3;
         bm[0].n_out_padded = bc.n_pad0;
-        ImmaCompactX cx{{dummy_u32, dummy_f32, dummy_u32, bc.n_in, bc.rows}};
+        ImmaCompactX cx{{dummy_u32, dummy_f32, dummy_u32, nullptr, 0, bc.n_in, bc.rows}};
         const bool ok = imma_mixed_u4u8_decode_prequant(bm, ys, bc.count, cx, dummy_st);
         if (ok || !g_launches.empty()) {{
             std::fprintf(stderr, "R2_DISPATCH_BAD_CASE_ACCEPTED[%s:%s] ok=%d launches=%zu\\n",

@@ -605,12 +605,16 @@ struct dim3 {
     unsigned x, y, z;
     dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}
 };
+struct uint2 { unsigned x, y; };
 struct uint4 { unsigned x, y, z, w; };
 struct float4 { float x, y, z, w; };
 struct float2 { float x, y; };
+static inline uint2 make_uint2(unsigned x, unsigned y) { return {x, y}; }
 static inline uint4 make_uint4(unsigned x, unsigned y, unsigned z, unsigned w) { return {x, y, z, w}; }
 static inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
 static inline float2 make_float2(float x, float y) { return {x, y}; }
+static constexpr std::size_t kInt8RowScaleOffset = 16384u;
+using std::isfinite;
 
 // Exact IEEE-754 half <-> float conversion for FP16 GDN state exactness
 struct __half { uint16_t raw; };
@@ -948,6 +952,13 @@ def _extract_gdn_and_ple_dparity_code(gdn_hip_raw: str) -> Tuple[str, Optional[s
         ("seq4_state", False),
         ("seq4_snap", False),
         ("leap_snap_of", False),
+        ("leap_dparity_r34_snaps", False),
+        ("raw_int8_byte_to_float", False),
+        ("raw_int8_quant_byte", False),
+        ("raw_int8_dot8_decay", False),
+        ("raw_int8_pack_4sc", False),
+        ("raw_int8_unpack_4sc", False),
+        ("raw_int8_update8_dotq_requant", False),
         ("leap_q4_gdn_raw_fp16_head32_512_musa_body", False),
         ("leap_q4_gdn_fp16_head32_512_seqs4_dparity_musa_kernel", True),
     ]
