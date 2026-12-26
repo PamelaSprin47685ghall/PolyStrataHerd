@@ -24,7 +24,8 @@ enum class Format : unsigned {
     turbo4k_turbo3v_v1,
     q8k_q8v_diagnostic,
     turbo4k_q8v_diagnostic,
-    saw_h128_g128_k4v4_f16_v2
+    saw_h128_g128_k4v4_f16_v2,
+    saw_h128_k6v2_asym_g32_v1
 };
 struct Planes {
     std::size_t key_codes;   // includes scales when the key codec interleaves
@@ -55,6 +56,11 @@ constexpr std::optional<Layout> describe(Format f,int kv_heads,int dim) noexcept
         // K and V each have two 128-dim half-head FP16 scales (4 B/head) and
         // 128 B of packed 4-bit codes per physical head -> 528 B/layer/token.
         return Layout{f,{128*h,4*h,128*h,4*h},true};
+    case Format::saw_h128_k6v2_asym_g32_v1:
+        // Independent K6V2 plane: per 128-dim half-head = 98 B (96B K6 + 2B fp16 scale)
+        // + 48 B (32B V2 + 16B for 4x g32 lo/scale fp16 pairs) = 146 B/half-head,
+        // 292 B/physical head (584 B/layer/token at kv_heads=2).
+        return Layout{f,{192*h,4*h,64*h,32*h},false};
     }
     return std::nullopt;
 }

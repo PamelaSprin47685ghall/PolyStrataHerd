@@ -221,6 +221,20 @@ bool rocm_gdn_raw_fp16_env() {
     }();
     return env_on;
 }
+
+// Default OFF + fail-closed switch for the 3-gate Error-Feedback + 4xFP16 outlier GDN INT8 prototype.
+bool rocm_gdn_int8_ef_mp_env() {
+    static const bool env_on = [] {
+        const char* v = std::getenv("HERD_GDN_INT8_EF_MP");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        std::fprintf(stderr,
+                     "leapquant-v3: invalid HERD_GDN_INT8_EF_MP='%s' (expected 0 or 1)\n",
+                     v);
+        std::abort();
+    }();
+    return env_on;
+}
 #endif
 
 bool musa_gdn_raw_fp16_enabled(const Qwen4* e) {
@@ -1164,6 +1178,33 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
 
     const bool raw_fp16 = musa_gdn_raw_fp16_enabled(e);
     const bool int8_state = musa_gdn_int8_state_enabled(e);
+#if defined(STRATA_USE_HIP)
+    if (rocm_gdn_int8_ef_mp_env()) {
+        if (e->s_dim_ != herd::leapquant::kHeadDim) {
+            std::fprintf(stderr,
+                         "leapquant-v3: HERD_GDN_INT8_EF_MP=1 requires s_dim==%d (got %d)\n",
+                         herd::leapquant::kHeadDim, e->s_dim_);
+            std::abort();
+        }
+        // Lazy per-layer 196 B/row (128B i8 + 64B i4 EF + 4B fp32 scale) shadow buffer
+        // allocated only when HERD_GDN_INT8_EF_MP=1 (OFF => 0 allocations, 0 bytes).
+        const size_t layer_key = reinterpret_cast<uintptr_t>(&b);
+        [[maybe_unused]] void* const i4ef_shadow = herd::leapquant::leap_gdn_i4ef_shadow_acquire(
+            e->v_heads_, e->s_dim_, layer_key, e->st_);
+        using I4EfShadowStepFn = void (*)(void*, const float*, float, void*);
+        [[maybe_unused]] const I4EfShadowStepFn i4ef_step_fn = &herd::leapquant::leap_gdn_i4ef_shadow_step;
+        if (std::getenv("HERD_SEAM_TRACE")) {
+            static thread_local bool ef_traced = false;
+            if (!ef_traced) {
+                std::fprintf(stderr,
+                             "[herd-leapquant] HERD_GDN_INT8_EF_MP=1 shadow=%p bytes_active=%zu rows=%d v_heads=%d s_dim=%d fn=%p\n",
+                             i4ef_shadow, herd::leapquant::leap_gdn_i4ef_shadow_bytes_active(),
+                             n, e->v_heads_, e->s_dim_, reinterpret_cast<const void*>(i4ef_step_fn));
+                ef_traced = true;
+            }
+        }
+    }
+#endif
     const Q4RecStateBanks rec_banks = resolve_q4_rec_state_banks(e);
     float* const cur_past = q4_bank_cur_ptr(e, rec_banks, b.past);
     float* const snap_past = q4_bank_snap_ptr(e, rec_banks, b.past);
@@ -2224,6 +2265,7 @@ void settle_batch_verifier_v2(Qwen4& e, const int* slots, int count,
 void preflight_qwen4_seams() {
 #if defined(STRATA_USE_HIP)
     (void)rocm_gdn_raw_fp16_env();
+    (void)rocm_gdn_int8_ef_mp_env();
 #endif
 }
 
@@ -2231,7 +2273,8 @@ int install_qwen4_seams() {
     const bool leap_enabled = herd::leapquant::parse_config_from_env().enabled;
 #if defined(STRATA_USE_HIP)
     const bool rocm_raw_fp16 = rocm_gdn_raw_fp16_env();
-    if (!leap_enabled && !rocm_raw_fp16) return 0;
+    const bool rocm_ef_mp = rocm_gdn_int8_ef_mp_env();
+    if (!leap_enabled && !rocm_raw_fp16 && !rocm_ef_mp) return 0;
 #else
     if (!leap_enabled) return 0;
 #endif

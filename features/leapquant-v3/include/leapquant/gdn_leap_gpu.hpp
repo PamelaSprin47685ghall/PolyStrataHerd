@@ -738,6 +738,36 @@ void leap_gdn_raw_fp16_step(
     void* out_q8 = nullptr);
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+struct GdnI4EfRowLayout {
+    static constexpr int kRowDim = 128;
+    static constexpr std::size_t kStateQBytes = 128;  // 8 x uint4 (int8)
+    static constexpr std::size_t kErrFbBytes = 64;    // 8 x uint2 (int4 EF)
+    static constexpr std::size_t kScaleBytes = 4;     // float
+    static constexpr std::size_t kRowBytes = kStateQBytes + kErrFbBytes + kScaleBytes;  // 196
+    static constexpr std::size_t bytes_for_rows(std::size_t n_rows) noexcept {
+        return n_rows * kRowBytes;
+    }
+};
+
+// Wide16 per-row-128 I4_EF GDN state update (196 B/row: 128B i8 + 64B i4 EF + 4B fp32 scale).
+// Default OFF + fail-closed under HERD_GDN_INT8_EF_MP=1. priv=0, lds=0 on gfx1030.
+void leap_gdn_i4ef_r128_step(
+    void* state_q_i8_w16,
+    void* err_fb_i4_w8,
+    float* row_scales,
+    const float* upd_fp32,
+    float decay,
+    int n_rows,
+    void* stream = nullptr);
+
+// Lazy per-layer 196 B/row device shadow-state lifecycle (OFF => 0 allocations, 0 bytes).
+void* leap_gdn_i4ef_shadow_acquire(int v_heads, int dim, std::size_t layer_key, void* stream = nullptr);
+void leap_gdn_i4ef_shadow_step(void* shadow_handle, const float* upd_fp32, float decay, void* stream = nullptr);
+void leap_gdn_i4ef_shadow_release_all();
+std::size_t leap_gdn_i4ef_shadow_bytes_active();
+#endif
+
 // Spinlock-guarded one-layer FP32 device buffer with a fixed WY coefficient tail.
 // A graph using the FP32 matrix can pin the base address for replay.
 bool leap_gdn_stream_is_capturing(void* stream);

@@ -51,6 +51,9 @@ struct Config {
     int sink_blocks = 4;
     int recent_blocks = 8;
     int protected_tail = 128;
+    int dense_pct = 90;  // HERD_BFLA_DENSE_PCT in [50, 95], default 90
+    bool rd_comp = false;   // HERD_BFLA_RD_COMP (default OFF)
+    float rd_tau = 0.96f;   // HERD_BFLA_RD_TAU in (0.5, 1.0), default 0.96
 };
 Config parse_config_from_env();
 

@@ -60,6 +60,26 @@ __device__ __forceinline__ void hadamard128(float* v, int lane) {
     const float x = herd::musa_reduce::wht128_smem_inplace(v, v[lane], lane);
     v[lane] = x;
     __syncthreads();
+#elif defined(__HIP_PLATFORM_AMD__)
+    // ROCm wave32 fast path: 5 shfl + 2 LDS butterflies (matching hachi_attention.hip),
+    // reducing 7 LDS barriers to 3 syncs while preserving bit-order and avoiding WAR races.
+    float x = v[lane];
+    #pragma unroll
+    for (int step = 1; step < 32; step <<= 1) {
+        const float y = __shfl_xor(x, step, 32);
+        x = (lane & step) ? (y - x) : (x + y);
+    }
+    v[lane] = x;
+    __syncthreads();
+    const float lo = v[lane & ~32], hi = v[lane | 32];
+    const float a = (lane & 32) ? (lo - hi) : (lo + hi);
+    const int peer = lane ^ 64;
+    const float plo = v[peer & ~32], phi = v[peer | 32];
+    const float b = (lane & 32) ? (plo - phi) : (plo + phi);
+    const float out = (lane & 64) ? (b - a) : (a + b);
+    __syncthreads();
+    v[lane] = out;
+    __syncthreads();
 #else
     for (int h = 1; h < 128; h *= 2) {
         const int base = (lane / h) * (2 * h) + (lane % h);
@@ -233,6 +253,97 @@ __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_
             for (int off = 16; off >= 1; off >>= 1) {
                 num += __shfl_xor_sync(0xffffffffu, num, off);
                 den += __shfl_xor_sync(0xffffffffu, den, off);
+            }
+            if ((lane & 31) == 0) {
+                s_wpk[lane >> 5] = num;
+                s_wss[lane >> 5] = den;
+            }
+            __syncthreads();
+            if (!lane) {
+                const float tnum = (s_wpk[0] + s_wpk[1]) + (s_wpk[2] + s_wpk[3]);
+                const float tden = (s_wss[0] + s_wss[1]) + (s_wss[2] + s_wss[3]);
+                if (tnum > 0.0f && tden > 0.0f) {
+                    uint16_t bits = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(fminf(tnum / tden, 65504.0f))));
+                    if (bits == 0u) bits = 0x0001u;
+                    else if (bits >= 0x7c00u) bits = 0x7bffu;
+                    step = __half2float(__ushort_as_half(bits));
+                }
+            }
+            __syncthreads();
+        }
+        if (!lane) best_bits = __half_as_ushort(__float2half(step));
+    }
+#elif defined(__HIP_PLATFORM_AMD__)
+    // ROCm FP32 + 32-lane warp-shuffle candidate MSE scoring (mirrors MUSA Wave G4),
+    // eliminating FP64 double reduction trees and round_even_f64/frexp/ldexp on gfx1030.
+    __shared__ float s_wpk[4];
+    __shared__ float s_wss[4];
+    __shared__ float s_werr[kNumCandidates][4];
+
+    float pk = fabsf(y);
+    float ss = y * y;
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        pk = fmaxf(pk, __shfl_xor(pk, off, 32));
+        ss += __shfl_xor(ss, off, 32);
+    }
+    if ((lane & 31) == 0) {
+        s_wpk[lane >> 5] = pk;
+        s_wss[lane >> 5] = ss;
+    }
+    __syncthreads();
+    const float peak = fmaxf(fmaxf(s_wpk[0], s_wpk[1]), fmaxf(s_wpk[2], s_wpk[3]));
+
+    uint16_t best_bits = 0x3c00u;
+    if (peak != 0.0f) {
+        const float rms = sqrtf(((s_wss[0] + s_wss[1]) + (s_wss[2] + s_wss[3])) * (1.0f / float(kSawGroupDim)));
+        if (lane < kNumCandidates) {
+            const float cand = (lane == 0) ? (peak * (1.0f / 7.0f))
+                             : (lane == 1) ? (peak * (0.85f / 7.0f))
+                             : (lane == 2) ? (peak * (0.72f / 7.0f))
+                                           : (static_cast<float>(kRmsStepMult) * rms);
+            uint16_t bits = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(fminf(cand, 65504.0f))));
+            if (!isfinite(cand) || bits >= 0x7c00u) bits = 0x7bffu;
+            else if (bits == 0u) bits = 0x0001u;
+            cand_bits[lane] = bits;
+        }
+        __syncthreads();
+        const int warp = lane >> 5;
+#pragma unroll
+        for (int c = 0; c < kNumCandidates; ++c) {
+            const float stored = __half2float(__ushort_as_half(cand_bits[c]));
+            const int qi = quantize_s4(y, stored);
+            const float d = y - static_cast<float>(qi) * stored;
+            float e = d * d;
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) e += __shfl_xor(e, off, 32);
+            if ((lane & 31) == 0) s_werr[c][warp] = e;
+        }
+        __syncthreads();
+        if (lane == 0) {
+            best_bits = cand_bits[0];
+            float best_err = (s_werr[0][0] + s_werr[0][1]) + (s_werr[0][2] + s_werr[0][3]);
+            for (int c = 1; c < kNumCandidates; ++c) {
+                const float tot = (s_werr[c][0] + s_werr[c][1]) + (s_werr[c][2] + s_werr[c][3]);
+                if (tot < best_err) {
+                    best_err = tot;
+                    best_bits = cand_bits[c];
+                }
+            }
+        }
+    }
+    if constexpr (Refine) {
+        __shared__ float step;
+        if (!lane) step = __half2float(__ushort_as_half(best_bits));
+        __syncthreads();
+        for (int iter = 0; iter < 3; ++iter) {
+            const int qi = quantize_s4(y, step);
+            float num = y * float(qi);
+            float den = float(qi * qi);
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                num += __shfl_xor(num, off, 32);
+                den += __shfl_xor(den, off, 32);
             }
             if ((lane & 31) == 0) {
                 s_wpk[lane >> 5] = num;

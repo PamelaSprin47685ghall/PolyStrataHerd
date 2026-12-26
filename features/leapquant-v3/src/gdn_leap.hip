@@ -1788,21 +1788,37 @@ __device__ __forceinline__ float* seq4_snap(const SeqBatch4& b, int s) {
 }
 
 __device__ __forceinline__ float* conv4_past(const SeqConvBatch4& b, int s) {
+#if defined(__HIP_PLATFORM_AMD__)
+    std::uintptr_t p = (s == 0) ? std::uintptr_t(b.past0) : std::uintptr_t(0);
+    p |= (s == 1) ? std::uintptr_t(b.past1) : std::uintptr_t(0);
+    p |= (s == 2) ? std::uintptr_t(b.past2) : std::uintptr_t(0);
+    p |= (s >= 3) ? std::uintptr_t(b.past3) : std::uintptr_t(0);
+    return reinterpret_cast<float*>(p);
+#else
     switch (s) {
         case 0: return b.past0;
         case 1: return b.past1;
         case 2: return b.past2;
         default: return b.past3;
     }
+#endif
 }
 
 __device__ __forceinline__ float* conv4_snap(const SeqConvBatch4& b, int s) {
+#if defined(__HIP_PLATFORM_AMD__)
+    std::uintptr_t p = (s == 0) ? std::uintptr_t(b.snap0) : std::uintptr_t(0);
+    p |= (s == 1) ? std::uintptr_t(b.snap1) : std::uintptr_t(0);
+    p |= (s == 2) ? std::uintptr_t(b.snap2) : std::uintptr_t(0);
+    p |= (s >= 3) ? std::uintptr_t(b.snap3) : std::uintptr_t(0);
+    return reinterpret_cast<float*>(p);
+#else
     switch (s) {
         case 0: return b.snap0;
         case 1: return b.snap1;
         case 2: return b.snap2;
         default: return b.snap3;
     }
+#endif
 }
 
 inline SeqBatch4 pack_seq_batch4(const SeqBatch& s) noexcept {
@@ -1874,17 +1890,41 @@ __device__ __forceinline__ float* seq8_snap(const SeqBatch8& b, int s) {
 }
 
 __device__ __forceinline__ float* conv8_past(const SeqConvBatch8& b, int s) {
+#if defined(__HIP_PLATFORM_AMD__)
+    std::uintptr_t p = (s == 0) ? std::uintptr_t(b.past0) : std::uintptr_t(0);
+    p |= (s == 1) ? std::uintptr_t(b.past1) : std::uintptr_t(0);
+    p |= (s == 2) ? std::uintptr_t(b.past2) : std::uintptr_t(0);
+    p |= (s == 3) ? std::uintptr_t(b.past3) : std::uintptr_t(0);
+    p |= (s == 4) ? std::uintptr_t(b.past4) : std::uintptr_t(0);
+    p |= (s == 5) ? std::uintptr_t(b.past5) : std::uintptr_t(0);
+    p |= (s == 6) ? std::uintptr_t(b.past6) : std::uintptr_t(0);
+    p |= (s >= 7) ? std::uintptr_t(b.past7) : std::uintptr_t(0);
+    return reinterpret_cast<float*>(p);
+#else
     switch (s) {
         case 0: return b.past0; case 1: return b.past1; case 2: return b.past2; case 3: return b.past3;
         case 4: return b.past4; case 5: return b.past5; case 6: return b.past6; default: return b.past7;
     }
+#endif
 }
 
 __device__ __forceinline__ float* conv8_snap(const SeqConvBatch8& b, int s) {
+#if defined(__HIP_PLATFORM_AMD__)
+    std::uintptr_t p = (s == 0) ? std::uintptr_t(b.snap0) : std::uintptr_t(0);
+    p |= (s == 1) ? std::uintptr_t(b.snap1) : std::uintptr_t(0);
+    p |= (s == 2) ? std::uintptr_t(b.snap2) : std::uintptr_t(0);
+    p |= (s == 3) ? std::uintptr_t(b.snap3) : std::uintptr_t(0);
+    p |= (s == 4) ? std::uintptr_t(b.snap4) : std::uintptr_t(0);
+    p |= (s == 5) ? std::uintptr_t(b.snap5) : std::uintptr_t(0);
+    p |= (s == 6) ? std::uintptr_t(b.snap6) : std::uintptr_t(0);
+    p |= (s >= 7) ? std::uintptr_t(b.snap7) : std::uintptr_t(0);
+    return reinterpret_cast<float*>(p);
+#else
     switch (s) {
         case 0: return b.snap0; case 1: return b.snap1; case 2: return b.snap2; case 3: return b.snap3;
         case 4: return b.snap4; case 5: return b.snap5; case 6: return b.snap6; default: return b.snap7;
     }
+#endif
 }
 
 inline SeqBatch8 pack_seq_batch8(const SeqBatch& s) noexcept {
@@ -9820,7 +9860,11 @@ __device__ __forceinline__ void leap_chain_readout(const ChainReadout* row, floa
 // boundary. Only the final head-wide normalization and live metadata need a
 // last-arrival election; no CTA waits for a peer to get scheduled.
 template<class Batch>
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(kDecodeThreads) __attribute__((amdgpu_waves_per_eu(6))) leap_verify_chain_kernel(Batch source,
+#else
 __global__ void __launch_bounds__(kDecodeThreads) __attribute__((amdgpu_waves_per_eu(10))) leap_verify_chain_kernel(Batch source,
+#endif
     float* workspace, PackedHead* virtual_heads, const float* qkv, const float* alpha,
     const float* beta, const float* z, const float* norm, float* out,
     int heads, int keys, int channels, int rank, float eps, bool output_sigmoid,
@@ -12130,6 +12174,186 @@ void leap_gdn_fp32_to_int8(
     check_hip(hipGetLastError(), "leap_gdn_fp32_to_int8");
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+namespace {
+__device__ __forceinline__ float leap_subwarp8_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 1, 8));
+    v = fmaxf(v, __shfl_xor(v, 2, 8));
+    v = fmaxf(v, __shfl_xor(v, 4, 8));
+    return v;
+}
+
+__global__ void leap_gdn_i4ef_wide16_r128_kernel(
+    uint4* __restrict__ state_q_i8_w16,
+    uint2* __restrict__ err_fb_i4_w8,
+    float* __restrict__ row_scales,
+    const float4* __restrict__ upd_f4,
+    float decay,
+    int n_rows) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int sub_row = lane >> 3;
+    const int slane = lane & 7;
+    const int rows_per_block = (static_cast<int>(blockDim.x) >> 5) * 4;
+    const int row = static_cast<int>(blockIdx.x) * rows_per_block + wave * 4 + sub_row;
+    if (row >= n_rows) return;
+    const std::size_t widx = std::size_t(row) * 8 + slane;
+    const float old_sc = row_scales[row];
+    const float old_es = old_sc * (0.5f * decay / 7.0f);
+    const uint4 qpack = state_q_i8_w16[widx];
+    const uint2 epack = err_fb_i4_w8[widx];
+    const float4 u0 = upd_f4[widx * 4 + 0];
+    const float4 u1 = upd_f4[widx * 4 + 1];
+    const float4 u2 = upd_f4[widx * 4 + 2];
+    const float4 u3 = upd_f4[widx * 4 + 3];
+    const uint32_t qw[4] = {qpack.x, qpack.y, qpack.z, qpack.w};
+    const uint32_t ew[2] = {epack.x, epack.y};
+    const float uv[16] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w,
+                          u2.x, u2.y, u2.z, u2.w, u3.x, u3.y, u3.z, u3.w};
+    float pre[16];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int8_t qb = static_cast<int8_t>((qw[i >> 2] >> ((i & 3) * 8)) & 0xFFu);
+        const int ec = int((ew[i >> 3] >> ((i & 7) * 4)) & 0xFu) - 7;
+        const float val = fmaf(float(qb) * old_sc, decay, uv[i] + float(ec) * old_es);
+        pre[i] = val;
+        amax = fmaxf(amax, fabsf(val));
+    }
+    amax = leap_subwarp8_max(amax);
+    const float denom = fmaxf(amax, 1.0e-12f);
+    const float new_sc = denom * (1.0f / 127.0f);
+    const float inv_sc = 127.0f / denom;
+    uint32_t out_qw[4] = {0u, 0u, 0u, 0u};
+    uint32_t out_ew[2] = {0u, 0u};
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int qi = max(-127, min(127, __float2int_rn(pre[i] * inv_sc)));
+        const uint32_t ci = uint32_t(max(0, min(14, __float2int_rn(fmaf(pre[i], inv_sc, -float(qi)) * 14.0f) + 7)));
+        out_qw[i >> 2] |= ((uint32_t(int8_t(qi)) & 0xFFu) << ((i & 3) * 8));
+        out_ew[i >> 3] |= (ci << ((i & 7) * 4));
+    }
+    state_q_i8_w16[widx] = make_uint4(out_qw[0], out_qw[1], out_qw[2], out_qw[3]);
+    err_fb_i4_w8[widx] = make_uint2(out_ew[0], out_ew[1]);
+    if (slane == 0) row_scales[row] = new_sc;
+}
+}  // namespace
+
+void leap_gdn_i4ef_r128_step(
+    void* state_q_i8_w16,
+    void* err_fb_i4_w8,
+    float* row_scales,
+    const float* upd_fp32,
+    float decay,
+    int n_rows,
+    void* stream) {
+    if (n_rows <= 0) return;
+    require_arg(state_q_i8_w16 && err_fb_i4_w8 && row_scales && upd_fp32,
+                "leap_gdn_i4ef_r128_step: null buffer");
+    const int blocks = (n_rows + 31) / 32;
+    const hipStream_t st = as_stream(stream);
+    leap_gdn_i4ef_wide16_r128_kernel<<<static_cast<unsigned>(blocks), 256, 0, st>>>(
+        static_cast<uint4*>(state_q_i8_w16),
+        static_cast<uint2*>(err_fb_i4_w8),
+        row_scales,
+        reinterpret_cast<const float4*>(upd_fp32),
+        decay,
+        n_rows);
+    check_hip(hipGetLastError(), "leap_gdn_i4ef_r128_step");
+}
+
+namespace {
+struct GdnI4EfShadowSlot {
+    std::size_t layer_key = 0;
+    int n_rows = 0;
+    std::size_t bytes = 0;
+    void* state_q = nullptr;
+    void* err_fb = nullptr;
+    float* row_scales = nullptr;
+    GdnI4EfShadowSlot* next = nullptr;
+};
+
+pthread_mutex_t g_i4ef_shadow_mu = PTHREAD_MUTEX_INITIALIZER;
+GdnI4EfShadowSlot* g_i4ef_shadow_head = nullptr;
+std::size_t g_i4ef_shadow_bytes = 0;
+bool g_i4ef_atexit_registered = false;
+}  // namespace
+
+void leap_gdn_i4ef_shadow_release_all() {
+    pthread_mutex_lock(&g_i4ef_shadow_mu);
+    GdnI4EfShadowSlot* cur = g_i4ef_shadow_head;
+    g_i4ef_shadow_head = nullptr;
+    g_i4ef_shadow_bytes = 0;
+    pthread_mutex_unlock(&g_i4ef_shadow_mu);
+    while (cur) {
+        GdnI4EfShadowSlot* next = cur->next;
+        if (cur->state_q) (void)hipFree(cur->state_q);
+        delete cur;
+        cur = next;
+    }
+}
+
+std::size_t leap_gdn_i4ef_shadow_bytes_active() {
+    pthread_mutex_lock(&g_i4ef_shadow_mu);
+    const std::size_t b = g_i4ef_shadow_bytes;
+    pthread_mutex_unlock(&g_i4ef_shadow_mu);
+    return b;
+}
+
+void* leap_gdn_i4ef_shadow_acquire(int v_heads, int dim, std::size_t layer_key, void* stream) {
+    require_arg(v_heads > 0 && dim == GdnI4EfRowLayout::kRowDim,
+                "leap_gdn_i4ef_shadow_acquire: requires v_heads > 0 and dim == 128");
+    const int n_rows = v_heads * dim;
+    const std::size_t state_q_bytes = std::size_t(n_rows) * GdnI4EfRowLayout::kStateQBytes;
+    const std::size_t err_fb_bytes = std::size_t(n_rows) * GdnI4EfRowLayout::kErrFbBytes;
+    const std::size_t scale_bytes = std::size_t(n_rows) * GdnI4EfRowLayout::kScaleBytes;
+    const std::size_t total_bytes = GdnI4EfRowLayout::bytes_for_rows(std::size_t(n_rows));
+    require_arg(total_bytes == state_q_bytes + err_fb_bytes + scale_bytes,
+                "leap_gdn_i4ef_shadow_acquire: row layout byte mismatch");
+
+    pthread_mutex_lock(&g_i4ef_shadow_mu);
+    if (!g_i4ef_atexit_registered) {
+        std::atexit(&leap_gdn_i4ef_shadow_release_all);
+        g_i4ef_atexit_registered = true;
+    }
+    for (GdnI4EfShadowSlot* s = g_i4ef_shadow_head; s; s = s->next) {
+        if (s->layer_key == layer_key) {
+            if (s->n_rows == n_rows && s->bytes == total_bytes && s->state_q) {
+                pthread_mutex_unlock(&g_i4ef_shadow_mu);
+                return s;
+            }
+            pthread_mutex_unlock(&g_i4ef_shadow_mu);
+            require_arg(false, "leap_gdn_i4ef_shadow_acquire: layer_key geometry mismatch");
+        }
+    }
+    void* base = nullptr;
+    check_hip(hipMalloc(&base, total_bytes), "leap_gdn_i4ef_shadow_acquire hipMalloc");
+    check_hip(hipMemsetAsync(base, 0, total_bytes, as_stream(stream)),
+              "leap_gdn_i4ef_shadow_acquire hipMemsetAsync");
+    auto* slot = new GdnI4EfShadowSlot();
+    slot->layer_key = layer_key;
+    slot->n_rows = n_rows;
+    slot->bytes = total_bytes;
+    slot->state_q = base;
+    slot->err_fb = static_cast<std::uint8_t*>(base) + state_q_bytes;
+    slot->row_scales = reinterpret_cast<float*>(static_cast<std::uint8_t*>(base) + state_q_bytes + err_fb_bytes);
+    slot->next = g_i4ef_shadow_head;
+    g_i4ef_shadow_head = slot;
+    g_i4ef_shadow_bytes += total_bytes;
+    pthread_mutex_unlock(&g_i4ef_shadow_mu);
+    return slot;
+}
+
+void leap_gdn_i4ef_shadow_step(void* shadow_handle, const float* upd_fp32, float decay, void* stream) {
+    require_arg(shadow_handle != nullptr && upd_fp32 != nullptr,
+                "leap_gdn_i4ef_shadow_step: null handle or update");
+    auto* slot = static_cast<GdnI4EfShadowSlot*>(shadow_handle);
+    leap_gdn_i4ef_r128_step(slot->state_q, slot->err_fb, slot->row_scales,
+                             upd_fp32, decay, slot->n_rows, stream);
+}
+#endif
+
 #if defined(__MUSA_BUILD__)
 void leap_gdn_raw_fp16_prewarm_barrier(int k_heads, void* stream) {
     (void)musa_gdn_pair_barrier(k_heads, stream);
@@ -12391,8 +12615,13 @@ void leap_q4_gdn_raw_fp16_state_only_rN(
             }
         }
 #endif
+#if defined(__MUSA_BUILD__)
         const bool park_args = musa_gdn_head32_park_args_enabled();
         const bool tid_fence = musa_gdn_head32_tid_fence_enabled();
+#else
+        const bool park_args = false;
+        const bool tid_fence = false;
+#endif
         auto launch_head32 = [&](auto count, auto ph128_tag) {
             constexpr int fixed_rows = decltype(count)::value;
             constexpr bool ph128 = decltype(ph128_tag)::value;
@@ -12487,8 +12716,13 @@ void leap_q4_gdn_raw_fp16_state_only_hamax_r2(
     const int conv_dim = (2 * k_heads + v_heads) * kHeadDim;
     const std::size_t qg_stride = std::size_t(conv_dim + v_heads * kHeadDim);
     const unsigned sn_s = snap_state ? snaps : 0u;
+#if defined(__MUSA_BUILD__)
     const bool park_args = musa_gdn_head32_park_args_enabled();
     const bool tid_fence = musa_gdn_head32_tid_fence_enabled();
+#else
+    const bool park_args = false;
+    const bool tid_fence = false;
+#endif
     if (!park_args && !tid_fence) {
         leap_q4_gdn_raw_fp16_head32_512_hamax_r2_musa_kernel<false, false><<<v_heads, 512, 0, st>>>(
             qkv_tmp, alpha_tmp, beta_tmp, state_fp16, out, qkv_gate + conv_dim, qg_stride,

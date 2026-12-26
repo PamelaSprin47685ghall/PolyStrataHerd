@@ -337,8 +337,8 @@ void q4geometry(Qwen4* e) {
     if (fp16_kv_active(e)) {
         if (e->head_dim_ != 256 || !q4_prep_fp16_heads_ok(e->n_head_, e->n_kv_))
             fail("HERD_ROCM_QSA_FP16_KV=1 requires Qwen4 head_dim=256 and (n_head,n_kv) in {(16,2),(8,1),(6,1),(4,2)}");
-        if (!is_saw4() || g_cfg.bfla || g_cfg.hachi)
-            fail("HERD_ROCM_QSA_FP16_KV=1 requires HERD_TQ_KV=saw4k4v without BFLA/Hachi");
+        if (g_cfg.bfla || g_cfg.hachi)
+            fail("HERD_ROCM_QSA_FP16_KV=1 cannot run BFLA/Hachi compressed-KV kernels on raw FP16 KV buffers");
     }
     if (e->head_dim_ != 256 || e->n_head_ / e->n_kv_ > 8)
         fail("Qwen4 (qwen4exp) compressed KV requires 256-wide heads and at most eight query heads per KV head");

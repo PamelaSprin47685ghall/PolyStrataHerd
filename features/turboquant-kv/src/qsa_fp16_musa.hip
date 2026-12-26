@@ -1348,9 +1348,16 @@ compact_kv_fp16_sibling_tree_musa_kernel(Fp16SiblingCompactArgs args,
                 sm_sv[tid] = m * m;
             }
             __syncthreads();
+#if defined(__HIP_PLATFORM_AMD__)
+            const float wsum = fp16_hip_wave32_sum(m * m);
+            if ((tid & 31) == 0 && tid < kIdxDim) {
+                sm_sw[tid >> 5] = wsum;
+            }
+#else
             if ((tid & 31) == 0 && tid < kIdxDim) {
                 sm_sw[tid >> 5] = fp16_reduce32_sum(&sm_sv[tid]);
             }
+#endif
             __syncthreads();
             const float total_ss = (sm_sw[0] + sm_sw[1]) + (sm_sw[2] + sm_sw[3]);
             if (tid < kIdxDim) {

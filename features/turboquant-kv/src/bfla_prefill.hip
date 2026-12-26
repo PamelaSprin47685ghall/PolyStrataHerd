@@ -236,7 +236,11 @@ struct BlockRank { float max_logp, sum_p, sum_logp; };
 __global__ void normalize_heads(const float* scores, HeadStats* stats, int prefix) {
     __shared__ float peak[128];
     __shared__ int arg[128];
+#if defined(__HIP_PLATFORM_AMD__)
+    __shared__ float wsums[4];
+#else
     __shared__ double sums[128];
+#endif
     const int t = threadIdx.x;
     const float* s = scores + size_t(blockIdx.x) * prefix;
     float best = -INFINITY;
@@ -262,6 +266,19 @@ __global__ void normalize_heads(const float* scores, HeadStats* stats, int prefi
         if (t == 0) stats[blockIdx.x] = {0.0, -1};
         return;
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    const float p0 = peak[0];
+    float sum = 0.0f;
+    for (int b = t; b < prefix; b += 128) sum += expf(s[b] - p0);
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if ((t & 31) == 0) wsums[t >> 5] = sum;
+    __syncthreads();
+    if (t == 0) {
+        const float tot = (wsums[0] + wsums[1]) + (wsums[2] + wsums[3]);
+        stats[blockIdx.x] = {double(p0 + logf(tot)), arg[0]};
+    }
+#else
     double sum = 0;
     for (int b = t; b < prefix; b += 128) sum += exp(double(s[b]) - peak[0]);
     sums[t] = sum;
@@ -271,6 +288,7 @@ __global__ void normalize_heads(const float* scores, HeadStats* stats, int prefi
         __syncthreads();
     }
     if (t == 0) stats[blockIdx.x] = {double(peak[0]) + log(sums[0]), arg[0]};
+#endif
 }
 
 template<bool Grouped>
@@ -453,6 +471,7 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
     for (int first = 0; first < blocks; first += 256) {
         const int b = first + t;
         const bool kept = b < blocks && scan[b];
+#if !defined(__HIP_PLATFORM_AMD__)
         // Exclusive warp-local prefix and warp total from scan[]; identical
         // values to the old ballot popcounts (short-circuit keeps the
         // scan[] read in bounds for bb beyond the last block).
@@ -464,6 +483,12 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
             tot += k;
             rank += (i < lane) ? k : 0;
         }
+#else
+        const unsigned long long raw_mask = __ballot(kept);
+        const uint32_t mask32 = static_cast<uint32_t>(raw_mask >> ((warpSize == 64) ? (t & 32) : 0));
+        const int rank = __popc(mask32 & ((1u << lane) - 1u));
+        const int tot = __popc(mask32);
+#endif
         if (lane == 0) wave_counts[wave] = tot;
         __syncthreads();
         int index = offset + rank;
@@ -649,12 +674,15 @@ bool sparse_tile(const LayerIndex& idx, const Config& cfg, int anchor, TileSpec&
     const int prefix = anchor / kBlockSize;
     if (anchor < cfg.min_keys || anchor > idx.indexed_rows || !prefix || prefix > idx.cap_blocks ||
         int64_t(prefix) * kBlockSize > idx.indexed_rows || blocks > kMaxRankBlocks) return false;
+    const double eff_ratio = cfg.rd_comp
+        ? double(cfg.ratio) * (0.5 + 0.5 * double(cfg.rd_tau))
+        : double(cfg.ratio);
     const int budget = std::min(anchor, std::max(cfg.min_keys,
-        std::min(kMaxKeys, int(std::ceil(double(cfg.ratio) * anchor)))));
+        std::min(kMaxKeys, int(std::ceil(eff_ratio * anchor)))));
     tile.sink = std::min(cfg.sink_blocks, blocks);
     tile.recent = std::max(tile.sink, prefix - cfg.recent_blocks);
     tile.selected = std::max(tile.sink + blocks - tile.recent, (budget + kBlockSize - 1) / kBlockSize);
-    if (tile.selected * 10 >= blocks * 9) return false;
+    if (tile.selected * 100 >= blocks * cfg.dense_pct) return false;
     tile.prefix = prefix;
     tile.padded = 1;
     while (tile.padded < blocks) tile.padded *= 2;
@@ -686,6 +714,20 @@ Config parse_config_from_env() {
     c.sink_blocks = env_int("HERD_BFLA_SINK", c.sink_blocks, 0);
     c.recent_blocks = env_int("HERD_BFLA_RECENT", c.recent_blocks, 0);
     c.protected_tail = env_int("HERD_BFLA_TAIL", c.protected_tail, 0);
+    c.dense_pct = env_int("HERD_BFLA_DENSE_PCT", c.dense_pct, 50);
+    if (c.dense_pct > 95) bad_env("HERD_BFLA_DENSE_PCT");
+    s = std::getenv("HERD_BFLA_RD_COMP");
+    if (s && *s && std::strcmp(s, "0") && std::strcmp(s, "off") && std::strcmp(s, "none")) {
+        if (std::strcmp(s, "1") && std::strcmp(s, "on")) bad_env("HERD_BFLA_RD_COMP");
+        c.rd_comp = true;
+    }
+    s = std::getenv("HERD_BFLA_RD_TAU");
+    if (s && *s) {
+        errno = 0; char* end = nullptr; float value = std::strtof(s, &end);
+        if (errno || end == s || *end || !std::isfinite(value) || value <= 0.5f || value >= 1.0f)
+            bad_env("HERD_BFLA_RD_TAU");
+        c.rd_tau = value;
+    }
     return c;
 }
 LayerIndex::~LayerIndex() {

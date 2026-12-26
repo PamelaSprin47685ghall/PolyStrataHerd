@@ -1315,6 +1315,25 @@ __global__ void hachi_prepare_gram(float* gram, float* trace, float* shift,
 __global__ void hachi_full_basis_scales(const float* g, float* eig, size_t stride = 0) {
     g += blockIdx.z * stride; eig += blockIdx.z * stride;
     const int d = threadIdx.x;
+#if defined(__HIP_PLATFORM_AMD__)
+    float x = 0.0f;
+    for (int i = 0; i < kHeadDim; ++i) x += g[i * kHeadDim + (i ^ d)];
+    __shared__ float s[kHeadDim];
+#pragma unroll
+    for (int step = 1; step < 32; step <<= 1) {
+        const float y = __shfl_xor(x, step, 32);
+        x = (d & step) ? (y - x) : (x + y);
+    }
+    s[d] = x;
+    __syncthreads();
+    const float lo = s[d & ~32], hi = s[d | 32];
+    const float a = (d & 32) ? (lo - hi) : (lo + hi);
+    const int peer = d ^ 64;
+    const float plo = s[peer & ~32], phi = s[peer | 32];
+    const float b = (d & 32) ? (plo - phi) : (plo + phi);
+    const float out = (d & 64) ? (b - a) : (a + b);
+    eig[d] = out * (1.0f / float(kHeadDim));
+#else
     double x = 0.0;
     for (int i = 0; i < kHeadDim; ++i) x += double(g[i * kHeadDim + (i ^ d)]);
     __shared__ double s[kHeadDim];
@@ -1327,6 +1346,7 @@ __global__ void hachi_full_basis_scales(const float* g, float* eig, size_t strid
         __syncthreads();
     }
     eig[d] = float(s[d] / kHeadDim);
+#endif
 }
 
 struct PackedBasisBatch {
@@ -2392,7 +2412,7 @@ __device__ __forceinline__ void hachi_decode_group_body(
                     }
                     for (int c = sub; c < rk; c += 8) {
                         const float k = kfactor[r][c];
-                        dot4(k, load(n_rot + c), b);
+                        dot4(k, load(n_rot + c), a);
                     }
                 } else {
                     #pragma unroll 4
