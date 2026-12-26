@@ -56,6 +56,57 @@ obsolete LFM2 excluded) are in scope across `.184` (RTX 3070 Ti `cuda-sm86`),
 
 See [HANDOFF.md](HANDOFF.md) for detailed evidence and configuration boundaries.
 
+## Final Best Production Parameters (2026-12-24)
+
+In-scope models: **Qwen4**, **Sage / Qwen35**, **Inkling2** (obsolete **LFM2** excluded). Historical logs remain preserved.
+
+| Platform / Workload | Model / Binary | Verified Best Metric | Notes |
+|---|---|---|---|
+| **MUSA MTT S80 x2** (`mp_21`, `.181`) `B=2` 512-tok | Qwen4 / `strata-poly-x103v2` (`a16c8ac5c89fe5a5f4a767c8dd3177ac`) | **`134.806 tok/s`** (`beat_us=10124.291`, `slot=[63.273, 77.425]`, `+5.56%` vs `off=127.700`, `acc_pct=50.3912%`) | 0-ULP `X101+X103` (`pfx=[512,512]`, `bt_pfx=[511,511]`, `rep3=[7.6772%, 8.6614%]`); supersedes `X97` `130.29 tok/s` |
+| **ROCm RX 6800 x3 TP3** (`gfx1030`, `.71`) `B=2` `b2_long_2016` | Qwen4 + `mtp-Qwen4-35B-A3B-Q8_0.gguf` (`186def836841b00d529ab1c4d2d92de2`) | Prefill **`760.268 ms/req`** (`83.6047%`), R4 Verify **`8.962 ms/beat`** (`83.5528%`), **`120.0035 / 143.8602 tok/s`** (`234.51` combined) | `#tp3-final` 5-axis `11111`, 0-ULP FP32 bitwise vs §5.68; full R4 beat `10.086 ms` |
+| **ROCm RX 6800 x1** (`gfx1030`, `.50`) | Qwen4 / Sage-A1.5 launchers | Checked-in long-ctx launchers | Qwen4: `saw4k4v`+BFLA+Hachi+Leap `--max-context 1048576 --batch 4`; Sage: `turbo4k3v`+YaRN `2.0` `--max-context 524288 --batch 2` |
+| **CUDA `sm_86`** (`.184`) / **`sm_75`** (`.71`) | Inkling2-Mini / Sage / Qwen4 | `sm_86` Sage `140.80` (`1.0530x`), Qwen4 `143.90` (`1.0148x`); `sm_75` Qwen4 `68.00 tok/s` 1-card, `27.14` dual-slot | `sm_75`: `21/21` `verify_modules.py --expected-cuda-arch 75`, `113/113` CPU CTest PASS |
+
+### MUSA MTT S80 x2 (`mp_21`) — `B=2` 0-ULP SOTA (`X101 + X103`)
+
+```sh
+# CLI: --layer-split 22 --lookup 3
+HERD_MODULES=grouped-moe HERD_MUSA_B2_SUFFIX_MTP=0 HERD_MUSA_QSA_FP16_WAVE_CAP=0 HERD_MUSA_DEFER_MAX_NXT=1 \
+HERD_MUSA_DRAFT_VOCAB_MAP=/tmp/x67_bench/qwen4_bilingual_32k.bin HERD_MUSA_DRAFT_VOCAB_K=32768 \
+HERD_MUSA_GR_DOWN_128CTA_TILE=1 HERD_MUSA_GR_PREP_T512=1 HERD_MUSA_MOE_COMBINE_128CTA=1 \
+HERD_MUSA_MOE_DEDUP_INLINE_ROUTE=1 HERD_MUSA_ROUTER_128CTA=2 HERD_MUSA_GR_NOQ_SMEM4K=1 \
+HERD_MUSA_WO_PERHEAD128=0 HERD_MUSA_GR_UP_F32M_V2=1 HERD_MUSA_MOE_DOWN_BATCH_RED=1 \
+HERD_MUSA_U3_LMHEAD_PERSIST128=1 HERD_MUSA_GR_NOQ_VEC4=1 HERD_MUSA_QUANT_R2_U32=1 \
+HERD_MUSA_LOAD_PINNED=1 HERD_MUSA_PLE_CONV_BAR_FIX=1 HERD_MUSA_GPU1_HN_COPY_KERNEL=1 \
+MUSA_INFLIGHT_SUBMISSION_LIMIT=64 MUSA_DISABLE_TEMP_REGION_LIMIT=1 MUSA_CDM_PREFETCH=1
+```
+
+- **Post-X101 0-ULP opt-in**: `HERD_MUSA_MULSIG_4096_X101_4BAR=1` (`T112 -13.3 us/beat` on 128-tok; default OFF, fail-closed `0|1`, `imma_u4_experts.hip:30283`).
+- **`B=16`**: historical `339-345 tok/s` (`06069a6` / §7.16); `/tmp/b16_opt` logs absent locally; `/tmp/run_x148b_part2.py` candidates (`HERD_MUSA_QUANT_R16_U32=1`, `HERD_MUSA_MOE_R16_SUBR4_DN1P=1`, `HERD_MUSA_MOE_R16_SH_IMMA1X=1`) are experimental, NOT promoted defaults.
+- **Do NOT enable**: `HERD_MUSA_GR_DOWN_PRESCALE_R2=1` (`pfx=[11,2]`), `HERD_MUSA_GDN_PREQUANT_1PASS_4K_R2=1` (`+120.4 us`), `HERD_MUSA_MIXED4_1PASS_4K_R2=1` (`+55.9 us`).
+- **Forbidden**: `HERD_MUSA_GDN_VSPLIT_WO=2` (fail-closed `abort()`; GPU1 VRAM leak/hang), `MUSA_MEMCPY_PATH`, `MUSA_GRAPH_USERQ=1`, `MUSA_BLOCK_DISTRIBUTION_MODE=0`, `MUSA_LOG=64` + `kill -TERM`.
+- **Local source defaults vs overrides & fail-closed parsers**: `HERD_MODULES` unset->`nullptr` (`herd_patch.cpp:636`); `HERD_MUSA_WO_PERHEAD128` **default ON** (`0|1`, `abort()`, `seams_qwen4.cpp:397`, **must pass `=0`**); `HERD_MUSA_GDN_VSPLIT_GATE_IN_SPLITV` default ON (`0|1`, `abort()`, `seams_qwen4.cpp:381`); `HERD_MUSA_QUANT_R2_U32` default ON locally (`imma_repack.hip`, `=0` opt-out + `abort()`); `HERD_MUSA_LOAD_PINNED` default OFF, fail-closed `0|1` (`musa_weight_upload.hpp:23`); `HERD_MUSA_MOE_COMBINE_128CTA` (`grouped.hip:3948`), `HERD_MUSA_PLE_CONV_BAR_FIX` / `WO_PERHEAD128_R16` / `GDN_HEAD32_STAGED_R2` (`seams_qwen4.cpp:412,365,526`) default OFF fail-closed `0|1`; `HERD_MUSA_ROUTER_128CTA` (`imma_repack.hip:7515`) fail-closed `0|2`; `HERD_MUSA_GDN_VSPLIT_WO` (`seams_qwen4.cpp:344`) default `0`, `"4"` opt-in, `"2"` aborts, others return `0`; `HERD_MUSA_GPU1_HN_COPY_KERNEL` (`musa_sym_pp.hip:4245`) default OFF `strcmp=="1"` no abort; `HERD_MUSA_DEFER_MAX_NXT` **absent in local `features/`**; `MUSA_*` vars are external `libmusa.so.5.2.0` driver vars (0 `getenv` hits in `features/`).
+
+### ROCm RX 6800 x3 TP3 (`gfx1030`, `.71`) — `#tp3-final` 5-axis `11111`
+
+Kernel `7.0.14-navi21-x99-highbar-dma-limit`, `--layer-split 14,27`, MD5 `186def836841b00d529ab1c4d2d92de2` (SHA256 `8833261d8c25110efda30de2acd951a4be473134e96a7ea722ec1bd1d7a09553`), Coherent-Host Direct All-to-All (`fmt_attn=fp16, fmt_moe=fp16, pingpong=1, pf_tiktok=0, p2p=0`). Dual-req wall `5479.82 ms`, `2650.38 body rows/s` (§5.74; §5.77 sensitivity crosses 80%).
+
+```sh
+HERD_ROCM_TP3_SHARED_BAL=0 HERD_ROCM_TP3_EXP_ROT=0 HERD_ROCM_U4_PF_TILE64=1 HERD_ROCM_GDN_R4_COMPACT=1 \
+HERD_ROCM_QSA_TOPK=1 HERD_ROCM_QSA_ATTEND=1 HERD_ROCM_SYM_TP3_PF_MAXROWS=1024 HERD_ROCM_MOE_PF_COMPACT_GRID=1 \
+HERD_ROCM_SYM_TP3_PREFILL_CTAS=16 HERD_ROCM_TP3_GR_U8=1 HERD_ROCM_TP3_PAIR_ROOM=1 \
+HERD_ROCM_TP3_ROUTE_TOP8=1 HERD_ROCM_TP3_ROUTE_PLAN=1 HERD_ROCM_TP3_QSA_PAIR=1
+```
+
+`scripts/tp3-p2p-patches/` defaults `HERD_ROCM_SYM_TP3_P2P=0` (OFF, fail-closed); do not apply blindly locally (`musa_sym_tp3.{hpp,hip}` lacks `.71`'s 13 TP3 prefill switches).
+
+### ROCm RX 6800 x1 (`gfx1030`, `.50`) & CUDA (`sm_86`, `sm_75`)
+
+- **Qwen4 RX 6800** (`scripts/serve-qwen4-rx6800.sh`, `configs/strata-qwen4-rx6800.json`): `HIP_VISIBLE_DEVICES=0 QWEN4_HOST=0.0.0.0`, `HERD_MODULES=turboquant-kv,leapquant-v3,grouped-moe,batch-copy-draft,resident-trim,stable-checkpoint`, `HERD_TQ_KV=saw4k4v`, `HERD_BFLA=1`, `HERD_HACHI=1`, `HERD_LEAP=1`, `HERD_PREFILL_OVER_DECODE=1`, `HERD_YARN_FACTOR=none`; `--max-context 1048576 --batch 4 --kv q8_0 --vram-reserve-mib 256 --expert-gpu-reserve-mib 0 --ram-experts-mib 0 --lookup 3 --conversation-cache-mib 1024 --conversation-cache-min-tokens 1024`. *Drift*: script comment notes `--no-graphs` (JSON omits it); `a62e162` notes `--ram-experts-mib -1` (JSON has `0`).
+- **Sage-A1.5 RX 6800** (`scripts/serve-sage-a1p5.sh`, `configs/strata-sage-a1p5.json`): `HIP_VISIBLE_DEVICES=0 SAGE_HOST=127.0.0.1`, `HERD_TQ_KV=turbo4k3v HERD_YARN_FACTOR=2.0 HERD_YARN_ORIG_CTX=262144`; `--max-context 524288 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`. *Drift*: README direct CLI example below uses `--vram-reserve-mib 1024` vs JSON `512`.
+- **Inkling2-Mini CUDA** (`scripts/serve-inkling2-mini.sh`, `configs/strata-inkling2-mini-cuda.json`): `HERD_MODULES=none` (`INKLING_DSPARK=1` -> `dspark-q4km`, `INKLING_VISION=cpu|gpu|off`, `INKLING_HOST=127.0.0.1`), `--max-context 4096 --kv q8_0 --vram-reserve-mib 768 --expert-gpu-reserve-mib 0`.
+- **CUDA `grouped-moe` / `sm_75`**: `HERD_PREFILL_OVER_DECODE=1` (default ON); `cuda_direct` 512x2: Sage `1.0530x` (`133.91->140.80`), Qwen4 `1.0148x` (`141.82->143.90`); Sage CUDA Hachi `eb_keep_ratio=0.75f` (`21/21 PASS`); `.71` `sm_75` Qwen4 `pack-q4lite` 1-card `68.00 tok/s`, dual-slot `27.14 tok/s` (`128/128`). On reboot of `.71`, unbind dead card `0000:03:00.0` if installed.
+
 ### Native 1M (`--max-context 1048576`) 4-SOTA Calibration (`drafter=mtp`, 西游记评书口径, 2026-12-25)
 
 ```sh
