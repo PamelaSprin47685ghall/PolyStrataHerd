@@ -568,9 +568,9 @@ def audit_r3_draft_pinned_and_orch(hip_pp: str) -> List[Finding]:
     findings: List[Finding] = []
     hip_code = strip_comments_and_strings(hip_pp, keep_strings=False)
 
-    # 1. Dedicated g_sym_tp2_draft_pinned[2] + acquire/release + rocm_engine_destroy cleanup
-    if not re.search(r"\bg_sym_tp2_draft_pinned\s*\[\s*2\s*\]", hip_code):
-        findings.append(Finding("R3_DRAFT_PINNED_GLOBAL_MISSING", "missing dedicated per-device g_sym_tp2_draft_pinned[2]"))
+    # 1. Dedicated g_sym_tp2_draft_pinned[2|3] + acquire/release + rocm_engine_destroy cleanup
+    if not re.search(r"\bg_sym_tp2_draft_pinned\s*\[\s*[23]\s*\]", hip_code):
+        findings.append(Finding("R3_DRAFT_PINNED_GLOBAL_MISSING", "missing dedicated per-device g_sym_tp2_draft_pinned[2|3]"))
 
     rel_fn = extract_function_def(hip_pp, "sym_tp2_release_draft_pinned")
     if not rel_fn:

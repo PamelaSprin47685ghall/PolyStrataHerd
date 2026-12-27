@@ -469,8 +469,9 @@ def audit_r1_seams(seams_src: str) -> List[Finding]:
     if not can_musa:
         findings.append(Finding("R1_CAN_PH128_MISSING_MUSA", "herd_imma_can_perhead128_wo missing in MUSA_CXX_HOST"))
     else:
-        if not re.search(r"rows\s*>\s*8\b", can_musa) or re.search(r"rows\s*>\s*16\b", can_musa):
-            findings.append(Finding("R1_MUSA_ROWS8_CONTRACT_BROKEN", "MUSA herd_imma_can_perhead128_wo must preserve rows > 8 bound"))
+        # Updated for commit 6acbc3e (X43-X48): MUSA kernels & seams support rows <= 16.
+        if not re.search(r"rows\s*>\s*16\b", can_musa) or re.search(r"rows\s*>\s*(?:8|32)\b", can_musa):
+            findings.append(Finding("R1_MUSA_ROWS8_CONTRACT_BROKEN", "MUSA herd_imma_can_perhead128_wo must preserve rows > 16 bound"))
 
     # 4. herd_imma_arm_pending_perhead128 (HIP rows<=16; MUSA rows<=8)
     arm_hip = extract_function_def(hip_v, "herd_imma_arm_pending_perhead128")
@@ -486,8 +487,8 @@ def audit_r1_seams(seams_src: str) -> List[Finding]:
     if not arm_musa:
         findings.append(Finding("R1_ARM_PH128_MISSING_MUSA", "herd_imma_arm_pending_perhead128 missing in MUSA_CXX_HOST"))
     else:
-        if not re.search(r"rows\s*>\s*8\b", arm_musa) or re.search(r"rows\s*>\s*16\b", arm_musa):
-            findings.append(Finding("R1_MUSA_ROWS8_CONTRACT_BROKEN", "MUSA herd_imma_arm_pending_perhead128 must preserve rows > 8 bound"))
+        if not re.search(r"rows\s*>\s*16\b", arm_musa) or re.search(r"rows\s*>\s*(?:8|32)\b", arm_musa):
+            findings.append(Finding("R1_MUSA_ROWS8_CONTRACT_BROKEN", "MUSA herd_imma_arm_pending_perhead128 must preserve rows > 16 bound"))
 
     # 5. lin_raw g_pending_ph128 consumption block (HIP rows<=16; MUSA rows<=8; unconditional clear)
     ph_blk_hip = extract_balanced_block_after(hip_v, r"\bif\s*\(\s*g_pending_ph128\.valid\s*\)")
@@ -509,8 +510,8 @@ def audit_r1_seams(seams_src: str) -> List[Finding]:
     if not ph_blk_musa:
         findings.append(Finding("R1_LIN_RAW_PH128_MISSING_MUSA", "g_pending_ph128 consumption block missing in MUSA_CXX_HOST"))
     else:
-        if not re.search(r"rows\s*<=\s*8\b", ph_blk_musa) or re.search(r"rows\s*<=\s*16\b", ph_blk_musa):
-            findings.append(Finding("R1_MUSA_ROWS8_CONTRACT_BROKEN", "MUSA lin_raw g_pending_ph128 block must preserve rows <= 8"))
+        if not re.search(r"rows\s*<=\s*16\b", ph_blk_musa) or re.search(r"rows\s*<=\s*(?:8|32)\b", ph_blk_musa):
+            findings.append(Finding("R1_MUSA_ROWS8_CONTRACT_BROKEN", "MUSA lin_raw g_pending_ph128 block must preserve rows <= 16"))
 
     return findings
 
@@ -628,8 +629,8 @@ def audit_r2_u4_experts(u4_src: str) -> List[Finding]:
     if not disp_musa:
         findings.append(Finding("R2_DISPATCH_MISSING_MUSA", f"{FN_DISPATCH_PH128} missing in MUSA_CXX_HOST"))
     else:
-        if not re.search(r"px\.rows\s*>\s*8\b", disp_musa) or re.search(r"px\.rows\s*>\s*16\b", disp_musa):
-            findings.append(Finding("R2_MUSA_DISPATCH_ROWS8_BROKEN", f"MUSA {FN_DISPATCH_PH128} must preserve px.rows > 8"))
+        if not re.search(r"px\.rows\s*>\s*16\b", disp_musa) or re.search(r"px\.rows\s*>\s*(?:8|32)\b", disp_musa):
+            findings.append(Finding("R2_MUSA_DISPATCH_ROWS8_BROKEN", f"MUSA {FN_DISPATCH_PH128} must preserve px.rows > 16"))
         if K_FW_PH128 in disp_musa:
             findings.append(Finding("R2_KERNEL_LEAK_MUSA", f"MUSA {FN_DISPATCH_PH128} must NOT reference {K_FW_PH128}"))
         if K_256CTA_PH128 not in disp_musa:
@@ -1247,7 +1248,7 @@ void lin_raw_golden() {
                     u4->asym_group == 0 && !u4->is_u3 && rows >= 1 && rows <= 16) {
 #else
                 if ((u4->n_in == 2048 || u4->n_in == 4096) && u4->smooth_off == 0u &&
-                    u4->asym_group == 0 && !u4->is_u3 && rows >= 1 && rows <= 8) {
+                    u4->asym_group == 0 && !u4->is_u3 && rows >= 1 && rows <= 16) {
 #endif
                     const gm::ImmaPerHead128X px = gm::imma_ph128_view_from_q8(p.q8, u4->n_in, rows);
                     if (gm::imma_u4_dense_decode_perhead128(*u4, px, y, e->st_, w.scale)) {
@@ -1272,7 +1273,7 @@ extern "C" __attribute__((visibility("default"))) bool herd_imma_can_perhead128_
     if (!rocm_wo_perhead128_enabled()) return false;
     if (!wo_p || rows < 1 || rows > 16 || (n_in != 2048 && n_in != 4096)) return false;
 #else
-    if (!wo_p || rows < 1 || rows > 8 || (n_in != 2048 && n_in != 4096)) return false;
+    if (!wo_p || rows < 1 || rows > 16 || (n_in != 2048 && n_in != 4096)) return false;
 #endif
     const gm::ImmaU4DenseMeta* u4 = gm::imma_lookup_u4_dense(wo_p);
     if (!u4 || u4->is_u3 || u4->smooth_off != 0u || u4->asym_group != 0) return false;
@@ -1286,7 +1287,7 @@ extern "C" __attribute__((visibility("default"))) void herd_imma_arm_pending_per
 #if defined(STRATA_USE_HIP)
     if (!expected_x || !q8_buf || (n_in != 2048 && n_in != 4096) || rows < 1 || rows > 16 || !stream) {
 #else
-    if (!expected_x || !q8_buf || (n_in != 2048 && n_in != 4096) || rows < 1 || rows > 8 || !stream) {
+    if (!expected_x || !q8_buf || (n_in != 2048 && n_in != 4096) || rows < 1 || rows > 16 || !stream) {
 #endif
         clear_pending_ph128();
         return;
@@ -1408,7 +1409,7 @@ bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
     if (px.n_in != w.n_in || (w.n_in != 2048 && w.n_in != 4096) || px.rows < 1 || px.rows > 16) return false;
 #else
-    if (px.n_in != w.n_in || (w.n_in != 2048 && w.n_in != 4096) || px.rows < 1 || px.rows > 8) return false;
+    if (px.n_in != w.n_in || (w.n_in != 2048 && w.n_in != 4096) || px.rows < 1 || px.rows > 16) return false;
 #endif
     const int n_pad = (w.n_out_padded > 0) ? w.n_out_padded : w.n_out;
     if (!imma_u4_eligible_shape(w.n_in, n_pad) || n_pad < w.n_out || n_pad < 1024 || n_pad > 4096) return false;
@@ -1564,8 +1565,8 @@ class RocmWaveR18b2WoPerhead128R16Test(unittest.TestCase):
             ("M07_LIN_RAW_STILL_ROWS_LE_8_ON_HIP", "seams",
              _sub_once(r"rows >= 1 && rows <= 16", "rows >= 1 && rows <= 8"),
              "R1_LIN_RAW_HIP_ROWS16_MISSING"),
-            ("M08_MUSA_ROWS_RELAXED_TO_16", "seams",
-             _sub_once(r"(#else\n\s*if \(!wo_p \|\| rows < 1 \|\| rows > )8", r"\g<1>16"),
+            ("M08_MUSA_ROWS_RELAXED_TO_32", "seams",
+             _sub_once(r"(#else\n\s*if \(!wo_p \|\| rows < 1 \|\| rows > )16", r"\g<1>32"),
              "R1_MUSA_ROWS8_CONTRACT_BROKEN"),
             ("M09_KERNEL_LEAK_TO_MUSA", "u4",
              _sub_once(r"#if defined\(STRATA_USE_HIP\) \|\| defined\(__HIP_PLATFORM_AMD__\)", "#if 1"),

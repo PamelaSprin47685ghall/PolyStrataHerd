@@ -1312,8 +1312,149 @@ void check_compact_saw_prefill() {
     dlclose(library);
 }
 
+void check_compact_turbo3_group_prefill(bool turbo4) {
+    constexpr int heads = 16, kv = 2, group_end_full = 4224;
+    constexpr int width = kv * kDim;
+    constexpr float scale = 1.f / 16.f;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    void* library = dlopen("libcublas.so", RTLD_NOW | RTLD_LOCAL);
+    require(library != nullptr, "load CUDA BLAS for turbo3 group prefill");
+    const auto create = reinterpret_cast<decltype(&hipblasCreate)>(dlsym(library, "cublasCreate_v2"));
+    const auto destroy = reinterpret_cast<decltype(&hipblasDestroy)>(dlsym(library, "cublasDestroy_v2"));
+    using CudaGemm = cublasStatus_t (*)(cublasHandle_t, cublasOperation_t, cublasOperation_t,
+        int, int, int, const void*, const void*, cudaDataType, int, long long,
+        const void*, cudaDataType, int, long long, const void*, void*, cudaDataType,
+        int, long long, int, cublasComputeType_t, cublasGemmAlgo_t);
+    const auto gemm = reinterpret_cast<CudaGemm>(dlsym(library, "cublasGemmStridedBatchedEx"));
+#else
+    void* library = dlopen("libhipblas.so", RTLD_NOW | RTLD_LOCAL);
+    require(library != nullptr, "load HIP BLAS for turbo3 group prefill");
+    const auto create = reinterpret_cast<decltype(&hipblasCreate)>(dlsym(library, "hipblasCreate"));
+    const auto destroy = reinterpret_cast<decltype(&hipblasDestroy)>(dlsym(library, "hipblasDestroy"));
+    const auto gemm = reinterpret_cast<decltype(&hipblasGemmStridedBatchedEx)>(
+        dlsym(library, "hipblasGemmStridedBatchedEx"));
+#endif
+    require(create && destroy && gemm, "resolve turbo3 group prefill BLAS entry points");
+    struct Blas { hipblasHandle_t handle; decltype(gemm) run; } blas{nullptr, gemm};
+    require(create(&blas.handle) == HIPBLAS_STATUS_SUCCESS, "create turbo3 group prefill BLAS handle");
+    const auto half_gemm = +[](void* context, bool trans, int m, int n, int k, float alpha,
+        const void* a, int lda, int64_t sa, const void* b, int ldb, int64_t sb,
+        float beta, float* c, int ldc, int64_t sc, int batches) {
+        auto& handle = *static_cast<Blas*>(context);
+        require(handle.run(handle.handle, trans ? HIPBLAS_OP_T : HIPBLAS_OP_N, HIPBLAS_OP_N,
+            m, n, k, &alpha, a, HIP_R_16F, lda, sa, b, HIP_R_16F, ldb, sb, &beta, c,
+            HIP_R_32F, ldc, sc, batches, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS,
+            "turbo3 group prefill BLAS GEMM");
+    };
+
+    SawLayer dec;
+    dec.capacity = group_end_full;
+    dec.heads = heads;
+    dec.kv_heads = kv;
+    Device<int8_t> dkc(turbo4 ? size_t(group_end_full) * (width / 128) * 66
+                              : size_t(group_end_full) * width);
+    Device<uint16_t> dks(turbo4 ? 1 : size_t(group_end_full) * (width / 32));
+    Device<uint8_t> dvc(size_t(group_end_full) * (width / 128) * 50);
+    std::mt19937 rng(turbo4 ? 0x43b1a0u : 0x3b1a0u);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    if (turbo4) {
+        const size_t values = size_t(group_end_full) * width;
+        std::vector<float> input(values), decoded(values);
+        Device<float> src(values), recon(values);
+        for (float& x : input) x = normal(rng);
+        upload(src.p, input.data(), values * sizeof(float));
+        herd::turbo4::store_key(src.p, dkc.p, width, 0, group_end_full, nullptr, nullptr);
+        herd::turbo4::gather(dkc.p, recon.p, width, 0, group_end_full, nullptr);
+        download(decoded.data(), recon.p, values * sizeof(float));
+        dec.k_dec.assign(decoded.begin(), decoded.end());
+        for (float& x : input) x = normal(rng);
+        upload(src.p, input.data(), values * sizeof(float));
+        herd::turbo3::store(src.p, dvc.p, width, 0, group_end_full, nullptr, 0, nullptr);
+        herd::turbo3::gather(dvc.p, recon.p, width, 0, group_end_full, nullptr);
+        download(decoded.data(), recon.p, values * sizeof(float));
+        dec.v_dec.assign(decoded.begin(), decoded.end());
+    } else {
+        Layer L;
+        build_layer(L, group_end_full, heads, kv, 53);
+        upload(dkc.p, L.k_codes.data(), L.k_codes.size());
+        upload(dks.p, L.k_scales.data(), L.k_scales.size() * sizeof(uint16_t));
+        upload(dvc.p, L.v_blocks.data(), L.v_blocks.size());
+        dec.k_dec = std::move(L.k_dec);
+        dec.v_dec = std::move(L.v_dec);
+    }
+
+    constexpr int group_rows = herd::bfla::kQueryGroup;
+    constexpr size_t grouped_elements = size_t(group_rows) * heads * kDim;
+    Device<float> q(grouped_elements), half_out(grouped_elements), score(kScoreFloats);
+    Device<int> map(group_end_full / 64 + 1);
+    std::vector<float> query(grouped_elements);
+    for (float& x : query) x = normal(rng);
+    upload(q.p, query.data(), query.size() * sizeof(float));
+
+    struct Case { int pos, end, stride; size_t scratch; const char* label; };
+    const Case cases[] = {
+        // Multi-chunk sparse group ending inside its self block.
+        {4048, 4109, 3, size_t(960000), "multi-chunk sparse"},
+        // Full kQueryGroup=128 with >=1024 retained keys (exercises HIP 7.17 tiled GEMM).
+        {4096, 4224, 2, kScoreFloats, "full group128 tiled"},
+    };
+    for (const auto& tc : cases) {
+        const int n = tc.end - tc.pos;
+        const int nblocks = (tc.end + 63) / 64;
+        std::vector<int> blocks;
+        for (int b = 0; b < nblocks; ++b) {
+            if (b > nblocks - 5 || b % tc.stride == 0) blocks.push_back(b);
+        }
+        upload(map.p, blocks.data(), blocks.size() * sizeof(int));
+        const int keys = int(blocks.size()) * 64 - (nblocks * 64 - tc.end);
+        const herd::bfla::GroupPlan group{map.p, keys};
+        herd::turbo3::attend_prefill_turbo3(q.p, dkc.p, turbo4 ? nullptr : dks.p,
+            dvc.p, half_out.p, kDim, heads, kv, tc.pos, n, false, scale, 0, 0, false, &blas,
+            score.p, tc.scratch, nullptr, 0, nullptr, turbo4, nullptr,
+            herd::turbo3::KvCodec::kTurbo3V, nullptr, 0, nullptr, half_gemm, &group);
+        std::vector<float> grouped(size_t(n) * heads * kDim);
+        download(grouped.data(), half_out.p, grouped.size() * sizeof(float));
+
+        SawLayer packed;
+        packed.kv_heads = kv;
+        for (int b : blocks) {
+            const int first = b * 64, last = std::min(first + 64, tc.end);
+            packed.k_dec.insert(packed.k_dec.end(),
+                dec.k_dec.begin() + size_t(first) * width,
+                dec.k_dec.begin() + size_t(last) * width);
+            packed.v_dec.insert(packed.v_dec.end(),
+                dec.v_dec.begin() + size_t(first) * width,
+                dec.v_dec.begin() + size_t(last) * width);
+            packed.capacity += last - first;
+        }
+        for (int t = 0; t < n; t += (n > 64 ? 19 : 7)) {
+            const int cutoff = tc.pos + t + 1;
+            int visible = 0;
+            for (int b : blocks) visible += std::clamp(cutoff - b * 64, 0, 64);
+            const size_t start = size_t(t) * heads * kDim;
+            std::vector<double> want;
+            oracle_saw(packed, query.data() + start, heads, kv, visible, 0, scale, want);
+            double norm = 0, error = 0;
+            for (size_t d = 0; d < want.size(); ++d) {
+                const double delta = grouped[start + d] - want[d];
+                norm += want[d] * want[d];
+                error += delta * delta;
+            }
+            const double rel = std::sqrt(error / norm);
+            if (!(rel < 2e-3)) {
+                std::fprintf(stderr, "FAIL: %s %s t=%d rel=%.6g\n",
+                    turbo4 ? "kTurbo4K3V" : "kTurbo3V", tc.label, t, rel);
+                std::exit(1);
+            }
+        }
+    }
+    require(destroy(blas.handle) == HIPBLAS_STATUS_SUCCESS, "destroy turbo3 group prefill BLAS handle");
+    dlclose(library);
+}
+
 // ------------------------------------------------------------- (b) sequences
-void check_seqs(int count, const std::vector<int> &keys, const std::vector<int> &tokens) {
+void check_seqs(int count, const std::vector<int> &keys, const std::vector<int> &tokens,
+                bool saw_stride = false) {
     constexpr int heads = 16, kv_heads = 2;
     const float scale = 1.0f / std::sqrt(float(kDim));
     require(int(keys.size()) == count && int(tokens.size()) == count, "seqs case shape");
@@ -1371,7 +1512,8 @@ void check_seqs(int count, const std::vector<int> &keys, const std::vector<int> 
         const size_t fast = size_t(2) * size_t(tokens[size_t(r)]) * size_t(heads) * size_t(keys_r) +
                             size_t(tokens[size_t(r)]) * size_t(heads) * size_t(fast_splits * 258);
         const size_t records = size_t(tokens[size_t(r)]) * size_t(heads) *
-                               size_t(herd::turbo3::split_record_floats(keys_r));
+                               size_t(saw_stride ? herd::turbo3::saw_record_floats(keys_r)
+                                                 : herd::turbo3::split_record_floats(keys_r));
         const size_t scratch = fast > records ? fast : records;
         auto *dscore = new Device<float>(scratch);
         dscores.push_back(dscore);
@@ -1523,6 +1665,71 @@ void check_split_k(int keys, bool q8_values, bool recorded = false) {
                    kTolerance);
 }
 
+// Turbo4K3V split-K and fused long-context decode (ov_fused_turbo3<true> starts at
+// bound > 4096) checked against the CPU float64 oracle on decoded GPU cache rows.
+void check_split_k_turbo4(int keys, bool recorded = false) {
+    constexpr int heads = 16, kv_heads = 2;
+    const int width = kv_heads * kDim;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    SawLayer L;
+    L.kv_heads = kv_heads;
+    L.capacity = keys;
+    const size_t k_bytes = size_t(keys) * (width / 128) * 66;
+    const size_t v_bytes = size_t(keys) * (width / 128) * 50;
+    Device<uint8_t> dkc(k_bytes), dvc(v_bytes);
+    {
+        std::mt19937 gen(0x4043u + unsigned(keys) + (recorded ? 7000u : 0u));
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        const size_t values = size_t(keys) * width;
+        std::vector<float> input(values), decoded(values);
+        Device<float> src(values), recon(values);
+        for (auto &x : input) x = dist(gen);
+        upload(src.p, input.data(), values * sizeof(float));
+        herd::turbo4::store_key(src.p, dkc.p, width, 0, keys, nullptr, nullptr);
+        herd::turbo4::gather(dkc.p, recon.p, width, 0, keys, nullptr);
+        download(decoded.data(), recon.p, values * sizeof(float));
+        L.k_dec.assign(decoded.begin(), decoded.end());
+        for (auto &x : input) x = dist(gen);
+        upload(src.p, input.data(), values * sizeof(float));
+        herd::turbo3::store(src.p, dvc.p, width, 0, keys, nullptr, 0, nullptr);
+        herd::turbo3::gather(dvc.p, recon.p, width, 0, keys, nullptr);
+        download(decoded.data(), recon.p, values * sizeof(float));
+        L.v_dec.assign(decoded.begin(), decoded.end());
+    }
+
+    const size_t nq = size_t(heads) * kDim;
+    std::mt19937 rng(0x74u + unsigned(keys));
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<float> q(nq);
+    for (float &x : q) x = normal(rng);
+    Device<float> dq(nq), dout(nq + 2 * size_t(kGuard));
+    const int stride = herd::turbo3::split_record_floats(keys);
+    Device<float> dscore(size_t(heads) * size_t(stride));
+    Device<long long> dat(1);
+    const long long host_pos = keys - 1;
+    upload(dat.p, &host_pos, sizeof(host_pos));
+    upload(dq.p, q.data(), nq * sizeof(float));
+    herd::turbo4::rotate_query(dq.p, heads * kDim, 1, nullptr);
+    fill(dout, nq + 2 * size_t(kGuard), kGuardValue);
+
+    herd::turbo3::attend_split_k_decode(
+        dq.p, reinterpret_cast<const int8_t *>(dkc.p), nullptr, dvc.p,
+        dout.p + kGuard, kDim, heads, kv_heads, keys - 1, 1, false, scale, nullptr,
+        false, dscore.p, 0, stride, recorded ? dat.p : nullptr, keys,
+        /*k_turbo4=*/true, nullptr, herd::turbo3::KvCodec::kTurbo4K3V);
+    hip_check(hipDeviceSynchronize(), "turbo4k3v split-k sync");
+
+    std::vector<float> got(nq + 2 * size_t(kGuard));
+    download(got.data(), dout.p, got.size() * sizeof(float));
+    check_guards("turbo4k3v attend_split_k_decode must not write outside its output", got, nq);
+
+    std::vector<double> want;
+    oracle_saw(L, q.data(), heads, kv_heads, keys, 0, scale, want);
+    compare_output("turbo4k3v attend_split_k_decode", want,
+                   std::vector<float>(got.begin() + kGuard, got.begin() + kGuard + nq),
+                   kTolerance);
+}
+
 // SAW-K4V4 batched decode: several sequences in one attend_seqs_turbo3 launch, each row
 // carrying its own FP16 V scale plane and the kSaw4K4V codec. The oracle is oracle_saw,
 // which reads the rows the GPU codec produced, so this pins the batched attention path
@@ -1614,6 +1821,124 @@ void check_seqs_saw(int count, const std::vector<int> &keys, const std::vector<i
                                   kTolerance)) {
                     std::fprintf(stderr,
                                  "saw attend_seqs_turbo3: seq %d token %d index %zu got %.9g want %.9g\n",
+                                 r, t, i, double(got[kGuard + size_t(t) * heads * kDim + i]), want[i]);
+                    std::exit(1);
+                }
+        }
+    }
+    for (auto *p : dqs) delete p;
+    for (auto *p : douts) delete p;
+    for (auto *p : dats) delete p;
+    for (auto *p : dscores) delete p;
+}
+
+// Turbo4K3V batched decode above 4096 keys via attend_seqs_turbo3 (exercises
+// ov_turbo_skinny<true> for tokens==1 and ov_fused_turbo3<true> for tokens>1).
+void check_seqs_turbo4(int count, const std::vector<int> &keys, const std::vector<int> &tokens,
+                       bool saw_stride = false) {
+    constexpr int heads = 16, kv_heads = 2;
+    const int width = kv_heads * kDim;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    require(int(keys.size()) == count && int(tokens.size()) == count, "turbo4 seqs case shape");
+    const int capacity = *std::max_element(keys.begin(), keys.end());
+
+    SawLayer L;
+    L.kv_heads = kv_heads;
+    L.capacity = capacity;
+    const size_t k_bytes = size_t(capacity) * (width / 128) * 66;
+    const size_t v_bytes = size_t(capacity) * (width / 128) * 50;
+    Device<uint8_t> dkc(k_bytes), dvc(v_bytes);
+    {
+        std::mt19937 gen(0x4050u + unsigned(count) + unsigned(capacity));
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        const size_t values = size_t(capacity) * width;
+        std::vector<float> input(values), decoded(values);
+        Device<float> src(values), recon(values);
+        for (auto &x : input) x = dist(gen);
+        upload(src.p, input.data(), values * sizeof(float));
+        herd::turbo4::store_key(src.p, dkc.p, width, 0, capacity, nullptr, nullptr);
+        herd::turbo4::gather(dkc.p, recon.p, width, 0, capacity, nullptr);
+        download(decoded.data(), recon.p, values * sizeof(float));
+        L.k_dec.assign(decoded.begin(), decoded.end());
+        for (auto &x : input) x = dist(gen);
+        upload(src.p, input.data(), values * sizeof(float));
+        herd::turbo3::store(src.p, dvc.p, width, 0, capacity, nullptr, 0, nullptr);
+        herd::turbo3::gather(dvc.p, recon.p, width, 0, capacity, nullptr);
+        download(decoded.data(), recon.p, values * sizeof(float));
+        L.v_dec.assign(decoded.begin(), decoded.end());
+    }
+
+    std::mt19937 rng(0x74b0u + unsigned(count));
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    herd::turbo3::Turbo3Seqs seqs{};
+    seqs.n = count;
+    std::vector<Device<float> *> douts, dqs, dscores;
+    std::vector<Device<long long> *> dats;
+    std::vector<size_t> sizes(size_t(count), 0);
+    std::vector<std::vector<float>> origq(static_cast<size_t>(count));
+    for (int r = 0; r < count; ++r) {
+        const int tok_r = tokens[size_t(r)];
+        const int keys_r = keys[size_t(r)];
+        const size_t nq = size_t(tok_r) * heads * kDim;
+        sizes[size_t(r)] = nq;
+        auto &hostq = origq[size_t(r)];
+        hostq.resize(nq);
+        for (float &x : hostq) x = normal(rng);
+        auto *dq = new Device<float>(nq);
+        upload(dq->p, hostq.data(), nq * sizeof(float));
+        herd::turbo4::rotate_query(dq->p, heads * kDim, tok_r, nullptr);
+        dqs.push_back(dq);
+        auto *dout = new Device<float>(nq + 2 * size_t(kGuard));
+        fill(*dout, nq + 2 * size_t(kGuard), kGuardValue);
+        douts.push_back(dout);
+        auto *dat = new Device<long long>(1);
+        const long long first = static_cast<long long>(keys_r - tok_r);
+        upload(dat->p, &first, sizeof first);
+        dats.push_back(dat);
+        seqs.row[r].q = dq->p;
+        seqs.row[r].out = dout->p + kGuard;
+        seqs.row[r].k_codes = reinterpret_cast<const int8_t *>(dkc.p);
+        seqs.row[r].k_scales = nullptr;
+        seqs.row[r].k_turbo4 = true;
+        seqs.row[r].codec = herd::turbo3::KvCodec::kTurbo4K3V;
+        seqs.row[r].v_blocks = dvc.p;
+        seqs.row[r].at = dat->p;
+        seqs.row[r].keys = keys_r;
+        seqs.row[r].tokens = tok_r;
+        int fast_splits = (keys_r + 127) / 128;
+        if (fast_splits < 1) fast_splits = 1;
+        if (fast_splits > 8) fast_splits = 8;
+        const size_t fast = size_t(2) * size_t(tok_r) * size_t(heads) * size_t(keys_r) +
+                            size_t(tok_r) * size_t(heads) * size_t(fast_splits * 258);
+        const size_t records = size_t(tok_r) * size_t(heads) *
+                               size_t(saw_stride ? herd::turbo3::saw_record_floats(keys_r)
+                                                 : herd::turbo3::split_record_floats(keys_r));
+        const size_t scratch = fast > records ? fast : records;
+        auto *dscore = new Device<float>(scratch);
+        dscores.push_back(dscore);
+        seqs.row[r].score = dscore->p;
+        seqs.row[r].wt = nullptr;
+        seqs.row[r].score_stride = int(scratch / size_t(heads));
+    }
+    herd::turbo3::attend_seqs_turbo3(seqs, kDim, heads, kv_heads, scale, nullptr);
+    hip_check(hipDeviceSynchronize(), "turbo4 seqs sync");
+
+    for (int r = 0; r < count; ++r) {
+        const size_t nq = sizes[size_t(r)];
+        std::vector<float> got(nq + 2 * size_t(kGuard));
+        download(got.data(), douts[size_t(r)]->p, got.size() * sizeof(float));
+        check_guards("turbo4 attend_seqs_turbo3 must not write outside its output", got, nq);
+        const auto &hostq = origq[size_t(r)];
+        std::vector<double> want;
+        for (int t = 0; t < tokens[size_t(r)]; ++t) {
+            const int visible = keys[size_t(r)] - tokens[size_t(r)] + t + 1;
+            oracle_saw(L, hostq.data() + size_t(t) * heads * kDim, heads, kv_heads, visible, 0,
+                       scale, want);
+            for (size_t i = 0; i < want.size(); ++i)
+                if (!close_enough(double(got[kGuard + size_t(t) * heads * kDim + i]), want[i],
+                                  kTolerance)) {
+                    std::fprintf(stderr,
+                                 "turbo4 attend_seqs_turbo3: seq %d token %d index %zu got %.9g want %.9g\n",
                                  r, t, i, double(got[kGuard + size_t(t) * heads * kDim + i]), want[i]);
                     std::exit(1);
                 }
@@ -1795,6 +2120,8 @@ int main() {
     check_prefill_disjoint(19, 301, true);
     check_prefill_disjoint(13, 301, false, true);
     check_compact_saw_prefill();
+    check_compact_turbo3_group_prefill(false);
+    check_compact_turbo3_group_prefill(true);
     check_seqs_saw(2, {17, 613}, {1, 1});
     check_seqs_saw(4, {17, 33, 129, 613}, {2, 1, 1, 2});
     check_qwen4_saw_seqs_cct();
@@ -1814,6 +2141,8 @@ int main() {
     // different bugs, and the single-sequence cases say which one a failure is.
     check_store_rows(1);
     check_store_rows(4);
+    check_split_k(21, false);
+    check_split_k(86, false);
     check_split_k(23, false);
     check_split_k(513, false);
     check_split_k(4200, false);
@@ -1830,26 +2159,20 @@ int main() {
     check_seqs(2, {613, 17}, {1, 1});
     check_seqs(4, {17, 33, 129, 613}, {2, 1, 1, 2});
 
-    // (c) one batched V store for every sequence of a step.
-    check_store_rows(1);
-    check_store_rows(4);
+    // Exercise fused ov_fused_turbo3<true> for kTurbo4K3V above 4096 keys (host and recorded).
+    check_split_k_turbo4(513);
+    check_split_k_turbo4(4097);
+    check_split_k_turbo4(4097, true);
+    check_split_k_turbo4(6000);
+    check_split_k_turbo4(8193, true);
 
-    // (d) single-sequence decode at short, medium and long key counts, starting with
-    // the two shapes a real 22-token prompt takes: 21 tokens of a call and an 86-key
-    // span.  That is the shape whose record block once overran the scratch and faulted
-    // the card, so it is now a contract rather than a smoke test.
-    check_split_k(21, false);
-    check_split_k(86, false);
-    check_split_k(23, false);
-    check_split_k(513, false);
-    check_split_k(4200, false);
-    // The fused long-context path starts at 4097 keys; 4097, 6000 and 8193 cross its
-    // first window boundary, several windows, and the split split at kMaxSplits.
-    check_split_k(4097, false);
-    check_split_k(4097, false, true);
-    check_split_k(6000, false);
-    check_split_k(8193, false, true);
-    check_split_k(513, true);
+    // Batched attend_seqs_turbo3 fast path above 4096 keys for kTurbo3V and kTurbo4K3V.
+    check_seqs(2, {4097, 8193}, {1, 1}, false);
+    check_seqs(2, {4097, 8193}, {1, 1}, true);
+    check_seqs(2, {6000, 4097}, {2, 1}, true);
+    check_seqs_turbo4(2, {4097, 8193}, {1, 1}, false);
+    check_seqs_turbo4(2, {4097, 8193}, {1, 1}, true);
+    check_seqs_turbo4(2, {6000, 4097}, {2, 1}, true);
 
     std::printf("turbo3 overhaul contract: PASS\n");
     return 0;

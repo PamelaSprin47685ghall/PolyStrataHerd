@@ -880,6 +880,7 @@ def _rewrite_for_cpp20_sim(code: str) -> str:
     s = re.sub(r"__attribute__\s*\(\s*\(\s*address_space\s*\(\s*1\s*\)\s*\)\s*\)", "", s)
     s = re.sub(r"\b__launch_bounds__\s*\([^)]*\)", "", s)
     s = re.sub(r"\b__global__\b", "", s)
+    s = re.sub(r"\b__host__\b", "", s)
     s = re.sub(r"\b__device__\b", "", s)
     s = re.sub(r"\b__forceinline__\b", "inline", s)
     s = re.sub(r"\b__restrict__\b", "", s)
@@ -1999,6 +2000,9 @@ def run_live_cpp20_256t_sim(src: str, extra_tag: str = "live") -> List[Finding]:
 
     fn_names = [FN_MIXED2_SEQS8, FN_EXEC_PREQUANT, *FN_MIXED_PREQUANT_ALL, FN_ROUTER_FAST]
     extracted: List[str] = []
+    own_def = extract_function_def(hdev, "imma_expert_owned_by_rank")
+    if own_def:
+        extracted.append(own_def)
     for nm in fn_names:
         fdef = extract_function_def(hdev, nm)
         if not fdef:
@@ -2008,6 +2012,7 @@ def run_live_cpp20_256t_sim(src: str, extra_tag: str = "live") -> List[Finding]:
 
     joined = "\n\n".join(extracted)
     known = set(fn_names) | {
+        "imma_expert_owned_by_rank",
         "imma_block_sum_f_256_shfl",
         "imma_reduce4_u32_pair_smem",
         "pack4_u8_from_f4",
@@ -2116,8 +2121,8 @@ def compile_gfx1030_isa(src_path: Path) -> Tuple[Dict[str, KernelIsaStats], str]
         "imma_mixed3_u4u8_prequant_rN_kernelILi8EE",
         "imma_mixed4_u4u8_prequant_rN_kernelILi8EE",
         "imma_mixed5_u4u8_prequant_rN_kernelILi8EE",
-        "imma_u8_router_shgate_fast_rN_kernelILb1ELi8EE",
-        "imma_u8_router_shgate_fast_rN_kernelILb0ELi8EE",
+        "imma_u8_router_shgate_fast_rN_kernelILb1ELi8ELb0ELb0EE",
+        "imma_u8_router_shgate_fast_rN_kernelILb0ELi8ELb0ELb0EE",
     )
     stats: Dict[str, KernelIsaStats] = {}
     for kname, md in meta.items():
@@ -3156,7 +3161,7 @@ class TestWaveR17CFMixedAndRouterLds16k(unittest.TestCase):
                 errs.append(f"R4_MIXED{k}_PREQ_1PASS_BAR: bar={mk.barriers} > 2")
 
         # 3. BOTH router_shgate_fast<{true,false}, 8>
-        for bf16_tok, label in (("ILb1ELi8EE", "BF16"), ("ILb0ELi8EE", "F32")):
+        for bf16_tok, label in (("ILb1ELi8ELb0ELb0EE", "BF16"), ("ILb0ELi8ELb0ELb0EE", "F32")):
             rt = _find_one(f"imma_u8_router_shgate_fast_rN_kernel{bf16_tok}")
             if rt.lds > 16384:
                 errs.append(f"R4_ROUTER_{label}_LDS_CLIFF: lds={rt.lds} > 16384")

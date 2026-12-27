@@ -315,7 +315,7 @@ def extract_function(src: str, name: str, include_header: bool = True) -> Option
             return src[ob : cb + 1]
         line_start = src.rfind("\n", 0, m.start()) + 1
         hdr = line_start
-        for _ in range(5):
+        for _ in range(16):
             prev_end = hdr - 1
             if prev_end <= 0:
                 break
@@ -698,6 +698,7 @@ def run_live_cpp20_256t_parity(
 struct float4 {{ float x, y, z, w; }};
 struct uint2 {{ uint32_t x, y; }};
 struct uint4 {{ uint32_t x, y, z, w; }};
+static inline uint4 make_uint4(uint32_t x, uint32_t y, uint32_t z, uint32_t w) {{ return uint4{{x, y, z, w}}; }}
 struct __half2 {{ uint16_t lo, hi; }};
 
 static inline float half_bits_to_float(uint16_t h) {{

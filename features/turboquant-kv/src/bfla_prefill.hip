@@ -302,8 +302,8 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
     }
     const auto [end, prefix, sink, recent, selected, padded, query_offset, q_win, adaptive, min_mass] = tile;
     extern __shared__ int scratch[];
-    int* order = scratch;
-    int* scan = order + padded;
+    int16_t* order = reinterpret_cast<int16_t*>(scratch);
+    uint8_t* scan = reinterpret_cast<uint8_t*>(order + padded);
     __shared__ int remaining, bad, offset, keep;
     const int t = threadIdx.x;
     const int blocks = (end - 1) / kBlockSize + 1;
@@ -338,7 +338,7 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
     __syncthreads();
     if (remaining) {
         for (int b = t; b < padded; b += blockDim.x) {
-            order[b] = scan[b] ? -1 : b;
+            order[b] = int16_t(scan[b] ? -1 : b);
             if (scan[b]) continue;
             BlockRank rank{-INFINITY, 0.f, 0.f};
             for (int h = 0; h < heads; ++h) {
@@ -360,7 +360,7 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
         for (int base = 0; base < padded; base += blockDim.x) {
             const int i = base + t;
             const bool valid = i < padded;
-            int x = valid ? order[i] : -1;
+            int x = valid ? int(order[i]) : -1;
             BlockRank u = x >= 0 ? ranks[x] : BlockRank{};
             for (int size = 2; size <= small; size <<= 1) {
                 for (int step = size / 2; step; step >>= 1) {
@@ -377,7 +377,7 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
                     }
                 }
             }
-            if (valid) order[i] = x;
+            if (valid) order[i] = int16_t(x);
         }
         __syncthreads();
 #endif
@@ -393,7 +393,7 @@ __global__ void select_rows(const float* scores, const HeadStats* stats, BlockRa
                                  u.sum_p != v.sum_p ? u.sum_p > v.sum_p :
                                  u.sum_logp != v.sum_logp ? u.sum_logp > v.sum_logp : x < y;
                     }
-                    if (before == ((a & size) != 0)) { order[a] = y; order[b] = x; }
+                    if (before == ((a & size) != 0)) { order[a] = int16_t(y); order[b] = int16_t(x); }
                 }
                 __syncthreads();
             }
@@ -670,7 +670,8 @@ __global__ void detect_query_drift(const DriftPeaks* peaks, int tiles, int heads
 #endif
 
 bool sparse_tile(const LayerIndex& idx, const Config& cfg, int anchor, TileSpec& tile) {
-    constexpr int kMaxRankBlocks = 4096;
+    constexpr int kMaxRankBlocks = 16384;
+    static_assert(kMaxRankBlocks <= 32767, "select_rows order[] uses int16_t");
     const int blocks = (tile.end - 1) / kBlockSize + 1;
     const int prefix = anchor / kBlockSize;
     if (anchor < cfg.min_keys || anchor > idx.indexed_rows || !prefix || prefix > idx.cap_blocks ||
@@ -697,6 +698,23 @@ void launch_plan(const LayerIndex& idx, const float* queries, float* scores, Hea
     score_means<<<(count + 7) / 8, 256, 0, stream>>>(
         static_cast<const Prototype*>(idx.d_sub_means), queries, scores, heads, kv_heads, tile, prior);
     normalize_heads<<<heads, 128, 0, stream>>>(scores, stats, tile.prefix);
+}
+
+template<bool Grouped>
+void launch_select_rows(const float* scores, const HeadStats* stats, BlockRank* ranks,
+                        int* row_count, int* rows, int heads, int per, TileSpec tile,
+                        hipStream_t stream, GroupRoute* route = nullptr, int* support = nullptr) {
+    const size_t smem = size_t(tile.padded) * (sizeof(int16_t) + sizeof(uint8_t));
+#if defined(__HIP_PLATFORM_AMD__)
+    static int max_dyn_smem = 0;
+    if (smem > 32768u && int(smem) > max_dyn_smem) {
+        check(hipFuncSetAttribute(reinterpret_cast<const void*>(select_rows<Grouped>),
+                                  hipFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
+        max_dyn_smem = int(smem);
+    }
+#endif
+    select_rows<Grouped><<<1, 256, smem, stream>>>(scores, stats, ranks,
+        row_count, rows, heads, per, tile, route, support);
 }
 }
 Config parse_config_from_env() {
@@ -890,8 +908,7 @@ bool plan_prefill_rows_f32(const LayerIndex& idx, const Config& cfg, const float
     plan = {workspace, workspace + 1, q_chunk_end, sparse_rows};
     const auto s = reinterpret_cast<hipStream_t>(stream);
     launch_plan(idx, queries, scores, stats, heads, kv_heads, tile, s, prior);
-    select_rows<false><<<1, 256, 2 * tile.padded * sizeof(int), s>>>(scores, stats, ranks,
-        plan.count, plan.rows, heads, heads / kv_heads, tile);
+    launch_select_rows<false>(scores, stats, ranks, plan.count, plan.rows, heads, heads / kv_heads, tile, s);
     check(hipGetLastError());
     return true;
 }
@@ -937,8 +954,7 @@ bool plan_prefill_group(const LayerIndex& idx, const Config& cfg, const float* q
     auto* ranks = reinterpret_cast<BlockRank*>(stats + heads);
     const auto s = reinterpret_cast<hipStream_t>(stream);
     launch_plan(idx, query, scores, stats, heads, kv_heads, tile, s, prior);
-    select_rows<true><<<1, 256, 2 * tile.padded * sizeof(int), s>>>(scores, stats, ranks,
-        &route->keys, plan, heads, heads / kv_heads, tile, route, support);
+    launch_select_rows<true>(scores, stats, ranks, &route->keys, plan, heads, heads / kv_heads, tile, s, route, support);
     const int consumers = end - anchor - 1;
     if (consumers) {
         const int tiles = (tile.prefix + kDriftBlocks - 1) / kDriftBlocks;

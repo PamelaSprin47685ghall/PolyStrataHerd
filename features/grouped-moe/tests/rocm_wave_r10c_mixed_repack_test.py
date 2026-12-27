@@ -1443,8 +1443,8 @@ class WaveR10CMixedRepackAdversarialTest(unittest.TestCase):
         targets = (
             r"imma_mixed2_u4u8_prequant_rN_kernelILi[48]E",
             r"imma_mixed5_u4u8_prequant_rN_kernelILi[48]E",
-            r"imma_u8_c64_fw_rN_kernelILi128ELb1ELi8ELi512EE",
-            r"imma_u8_c64_fw_rN_kernelILi256ELb1ELi16ELi512EE",
+            r"imma_u8_c64_fw_rN_kernelILi128ELb1ELi8ELi512E(?:Lb0)?E",
+            r"imma_u8_c64_fw_rN_kernelILi256ELb1ELi16ELi512E(?:Lb0)?E",
         )
         stats, err = compile_gfx1030_isa(SRC_REPACK, targets)
         self.assertIsNone(err, f"Live hipcc compile failed for imma_repack.hip:\n{err}")
@@ -1457,8 +1457,8 @@ class WaveR10CMixedRepackAdversarialTest(unittest.TestCase):
             (r"imma_mixed2_u4u8_prequant_rN_kernelILi8E", "mixed2_preq<8>", 64, 16384, True),
             (r"imma_mixed5_u4u8_prequant_rN_kernelILi4E", "mixed5_preq<4>", 64, 8192, True),
             (r"imma_mixed5_u4u8_prequant_rN_kernelILi8E", "mixed5_preq<8>", 64, 16384, True),
-            (r"imma_u8_c64_fw_rN_kernelILi128ELb1ELi8ELi512EE", "u8_c64_fw<128,true,8,512>", 80, 16384, False),
-            (r"imma_u8_c64_fw_rN_kernelILi256ELb1ELi16ELi512EE", "u8_c64_fw<256,true,16,512>", 80, 32768, False),
+            (r"imma_u8_c64_fw_rN_kernelILi128ELb1ELi8ELi512E(?:Lb0)?E", "u8_c64_fw<128,true,8,512>", 80, 16384, False),
+            (r"imma_u8_c64_fw_rN_kernelILi256ELb1ELi16ELi512E(?:Lb0)?E", "u8_c64_fw<256,true,16,512>", 80, 32768, False),
         )
         failures: List[str] = []
         for rx, label, max_vgpr, max_lds, req_swizzle in isa_table:

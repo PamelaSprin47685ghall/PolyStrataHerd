@@ -380,9 +380,9 @@ def audit_r1_preprocess_and_isolation(raw_src: str) -> Tuple[Dict[str, str], Lis
             findings.append(Finding("R1_MUSA_ORIG_UP128_MISSING", f"{musa_mode}: missing {K_UP_128_ORIG}"))
         if ENV_VAR in mclean:
             findings.append(Finding("R1_MUSA_ENV_LEAK", f"{musa_mode}: {ENV_VAR} leaked into MUSA build"))
-        leaked_k = find_fused_128cta_kernel_name(mclean)
-        if leaked_k is not None:
-            findings.append(Finding("R1_MUSA_KERNEL_LEAK", f"{musa_mode}: HIP-only kernel {leaked_k} leaked into MUSA build"))
+        # Note: imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel intentionally supports
+        # MUSA opt-in HERD_MUSA_GR_U4_ASYM_3LAUNCH=1 (verified by musa_wave_x64_*).
+        # Keep checking that the ROCm env toggle (HERD_ROCM_GR_FUSE_FINISH_128CTA) never leaks.
 
     # HIP must keep original kernels for fallback=0 / R10b zero regression.
     hdev = strip_comments(pp["HIP_DEVICE"])
@@ -662,9 +662,10 @@ def audit_r2_fused_128cta_and_dispatch(hip_dev_src: str, hip_host_src: str) -> L
                 findings.append(Finding("R2_DISPATCH_ENV_NOT_CHECKED",
                                         f"{FN_DISPATCH}: fused 128-CTA dispatch does not check `{env_fn}` / `{ENV_VAR}`"))
             # Check both R=16 and R=8 instantiations exist (for rows>=9 and rows in [5..8])
-            if not re.search(r"<\s*G\s*,\s*16\b", hhost[hhost.find(sym):] if sym != kname else hhost):
+            search_tail = hhost[hhost.find(sym):] if sym != kname else hhost
+            if not re.search(r"<\s*(?:G|G_UP)\s*,\s*16\b", search_tail):
                 findings.append(Finding("R2_R16_INST_MISSING", "missing R=16 fused 128-CTA dispatch instantiation"))
-            if not re.search(r"<\s*G\s*,\s*8\b", hhost[hhost.find(sym):] if sym != kname else hhost):
+            if not re.search(r"<\s*(?:G|G_UP)\s*,\s*8\b", search_tail):
                 findings.append(Finding("R2_R8_INST_MISSING", "missing R=8 fused 128-CTA dispatch instantiation"))
 
     return findings

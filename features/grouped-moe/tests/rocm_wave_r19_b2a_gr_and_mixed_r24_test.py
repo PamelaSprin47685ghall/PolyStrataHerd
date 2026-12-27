@@ -345,6 +345,9 @@ def extract_function(src: str, func_name: str) -> Optional[Tuple[str, str]]:
             cur_off -= len(ln)
             s = ln.strip()
             if not s:
+                idx -= 1
+                continue
+            if s.startswith(("#", "namespace")) or s.endswith("{"):
                 break
             if s.endswith((";", "}")) and not s.startswith(("template", "__global__", "__device__", "static", "inline")):
                 break
@@ -417,6 +420,8 @@ def eval_constexpr_ints(body: str, names: Tuple[str, ...], env: Dict[str, int]) 
             return None
         raw = m.group(1).strip()
         py_expr = _c_ternary_to_py(raw)
+        py_expr = py_expr.replace("&&", " and ").replace("||", " or ")
+        py_expr = re.sub(r"!(?!=)", " not ", py_expr)
         py_expr = py_expr.replace("/", "//")
         py_expr = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", py_expr)
         try:
@@ -524,11 +529,13 @@ def audit_r1_gr_source(raw_gr: str) -> List[Finding]:
     if not re.search(r"const\s+bool\s+has_next\s*=\s*\(\s*kt\s*\+\s*4\s*<\s*k_p\s*\)\s*\|\|\s*\(\s*p\s*\+\s*1\s*<\s*kPasses\s*\)\s*;", hk):
         findings.append(Finding("R1_GR_DOWN_PREFETCH_GUARD", "HIP gr_down R<=4 missing final-step `has_next` prefetch OOB guard"))
 
-    # 3. 128-CTA finish+up HIP-only isolation & invariants
-    if K_GR_FU128 in md or K_GR_FU128 in mh:
-        findings.append(Finding("R1_GR_FU128_MUSA_LEAK", f"{K_GR_FU128} leaked into MUSA build"))
-    if "launch_gr_finish_up_128cta_kernel" in mh:
-        findings.append(Finding("R1_GR_FU128_MUSA_LEAK", "launch_gr_finish_up_128cta_kernel leaked into MUSA_CXX_HOST"))
+    # 3. 128-CTA finish+up HIP default + MUSA opt-in isolation (Wave X64 D1-A) & invariants
+    if K_GR_FU128 not in md or K_GR_FU128 not in mh:
+        findings.append(Finding("R1_GR_FU128_MISSING_MUSA", f"{K_GR_FU128} missing in MUSA opt-in build"))
+    if "launch_gr_finish_up_128cta_kernel" not in mh:
+        findings.append(Finding("R1_GR_FU128_MISSING_MUSA", "launch_gr_finish_up_128cta_kernel missing in MUSA_CXX_HOST"))
+    if "imma_gr_u4_asym_3launch_enabled" not in mh:
+        findings.append(Finding("R1_GR_FU128_MUSA_LEAK", "MUSA 128-CTA must stay gated by imma_gr_u4_asym_3launch_enabled()"))
     fu_res = extract_function(hd, K_GR_FU128)
     if not fu_res:
         findings.append(Finding("R1_GR_FU128_MISSING_HIP", f"{K_GR_FU128} missing in HIP_DEVICE"))
@@ -553,22 +560,22 @@ def audit_r1_gr_source(raw_gr: str) -> List[Finding]:
     else:
         dh, dm = dh_res[1], dm_res[1]
         # HIP down dispatch: rows>=5 -> <G,8>, rows>=3 -> <G,4>, rows==2 -> <G,2>, else -> <G,1>
-        if not re.search(r"else\s+if\s*\(\s*rows\s*>=\s*3\s*\)\s*\{\s*imma_gr_down_u4_asym_rN_kernel<G,\s*4><<<down_grid,\s*256", dh, re.S):
-            findings.append(Finding("R1_GR_DISPATCH_DOWN_R4", "HIP dispatch missing rows>=3 -> gr_down<G,4><<<down_grid,256>>>"))
-        if not re.search(r"else\s+if\s*\(\s*rows\s*==\s*2\s*\)\s*\{\s*imma_gr_down_u4_asym_rN_kernel<G,\s*2><<<down_grid,\s*256", dh, re.S):
-            findings.append(Finding("R1_GR_DISPATCH_DOWN_R2", "HIP dispatch missing rows==2 -> gr_down<G,2><<<down_grid,256>>>"))
-        if not re.search(r"else\s*\{\s*imma_gr_down_u4_asym_rN_kernel<G,\s*1><<<down_grid,\s*256", dh, re.S):
-            findings.append(Finding("R1_GR_DISPATCH_DOWN_R1", "HIP dispatch missing rows==1 -> gr_down<G,1><<<down_grid,256>>>"))
-        # HIP 128cta extended to rows >= 2 with explicit <G,4> (rows>=3) & <G,2> (rows==2)
+        if not re.search(r"else\s+if\s*\(\s*rows\s*>=\s*3\s*\)\s*\{\s*imma_gr_down_u4_asym_rN_kernel<G_DOWN,\s*4><<<down_grid,\s*256", dh, re.S):
+            findings.append(Finding("R1_GR_DISPATCH_DOWN_R4", "HIP dispatch missing rows>=3 -> gr_down<G_DOWN,4><<<down_grid,256>>>"))
+        if not re.search(r"else\s+if\s*\(\s*rows\s*==\s*2\s*\)\s*\{\s*imma_gr_down_u4_asym_rN_kernel<G_DOWN,\s*2><<<down_grid_r2,\s*256", dh, re.S):
+            findings.append(Finding("R1_GR_DISPATCH_DOWN_R2", "HIP dispatch missing rows==2 -> gr_down<G_DOWN,2><<<down_grid_r2,256>>>"))
+        if not re.search(r"else\s*\{\s*imma_gr_down_u4_asym_rN_kernel<G_DOWN,\s*1><<<down_grid,\s*256", dh, re.S):
+            findings.append(Finding("R1_GR_DISPATCH_DOWN_R1", "HIP dispatch missing rows==1 -> gr_down<G_DOWN,1><<<down_grid,256>>>"))
+        # HIP 128cta extended to rows >= 2 with explicit <G_UP,4> (rows>=3) & <G_UP,2> (rows==2)
         if not re.search(r"use_fused_up_128cta\s*=\s*\(\s*rocm_fu_r\s*==\s*0\s*\)\s*&&\s*imma_gr_rocm_fuse_finish_128cta_enabled\(\)\s*&&\s*\(\s*rows\s*>=\s*2\s*\)", dh):
             findings.append(Finding("R1_GR_DISPATCH_128CTA_R2", "HIP dispatch use_fused_up_128cta must cover rows >= 2"))
-        if not re.search(r"else\s+if\s*\(\s*rows\s*>=\s*3\s*\)\s*\{\s*launch_gr_finish_up_128cta_kernel<G,\s*4>", dh, re.S):
-            findings.append(Finding("R1_GR_DISPATCH_128CTA_R4", "HIP dispatch 128cta missing rows>=3 -> <G,4>"))
-        if not re.search(r"else\s*\{\s*launch_gr_finish_up_128cta_kernel<G,\s*2>", dh, re.S):
-            findings.append(Finding("R1_GR_DISPATCH_128CTA_R2_CALL", "HIP dispatch 128cta missing rows==2 -> <G,2>"))
-        # MUSA host must keep use_fused_up_128cta = false
-        if not re.search(r"use_fused_up_128cta\s*=\s*false\s*;", dm):
-            findings.append(Finding("R1_GR_DISPATCH_MUSA_LEAK", "MUSA dispatch_gr_fused_g must keep use_fused_up_128cta = false"))
+        if not re.search(r"else\s+if\s*\(\s*rows\s*>=\s*3\s*\)\s*\{\s*launch_gr_finish_up_128cta_kernel<G_UP,\s*4>", dh, re.S):
+            findings.append(Finding("R1_GR_DISPATCH_128CTA_R4", "HIP dispatch 128cta missing rows>=3 -> <G_UP,4>"))
+        if not re.search(r"else\s*\{\s*launch_gr_finish_up_128cta_kernel<G_UP,\s*2>", dh, re.S):
+            findings.append(Finding("R1_GR_DISPATCH_128CTA_R2_CALL", "HIP dispatch 128cta missing rows==2 -> <G_UP,2>"))
+        # MUSA host must keep use_fused_up_128cta gated behind !fused2_on && imma_gr_u4_asym_3launch_enabled()
+        if not re.search(r"use_fused_up_128cta\s*=\s*!fused2_on\s*&&\s*imma_gr_u4_asym_3launch_enabled\(\)\s*&&\s*\(\s*rows\s*>=\s*2\s*\)\s*;", dm):
+            findings.append(Finding("R1_GR_DISPATCH_MUSA_LEAK", "MUSA dispatch_gr_fused_g must gate use_fused_up_128cta behind !fused2_on && imma_gr_u4_asym_3launch_enabled()"))
 
     return findings
 
@@ -603,7 +610,7 @@ def audit_r1_repack_source(raw_rep: str) -> List[Finding]:
         ("MUSA", me, 8, (8,  64), "R1_MIXED_MUSA_SMEM_LEAK"),
     ]
     for mtag, body, r_val, expected, rule in exec_table:
-        vals = eval_constexpr_ints(body, ("kStride", "kPasses"), {"R": r_val})
+        vals = eval_constexpr_ints(body, ("kStride", "kPasses"), {"R": r_val, "FULL_SMEM": 0, "IS_U4": 0})
         if vals is None:
             findings.append(Finding(rule, f"{mtag} exec R={r_val}: failed to parse kStride/kPasses"))
             continue
@@ -678,10 +685,10 @@ class IsaGate:
 
 
 GR_ISA_GATES: Tuple[IsaGate, ...] = (
-    # Wave R19-B2a1 primary targets: 1-pass R=2 (4 KiB) & R=4 (8 KiB), 0 swap-barriers (Branch A=3 + Branch B=4 -> <=7)
-    IsaGate("gr_down<64,2>",   r"imma_gr_down_u4_asym_rN_kernelILi64ELi2EE",   64, 4096, 4608, 7, 20,  4),
+    # Wave R19-B2a1 primary targets: 1-pass R=2 (4 KiB, +5 inline U8 tail barriers on capped 64-CTA grid -> <=12) & R=4 (8 KiB -> <=7)
+    IsaGate("gr_down<64,2>",   r"imma_gr_down_u4_asym_rN_kernelILi64ELi2EE",   64, 4096, 4608, 12, 20,  4),
     IsaGate("gr_down<64,4>",   r"imma_gr_down_u4_asym_rN_kernelILi64ELi4EE",   64, 8192, 8704, 7, 36,  8),
-    IsaGate("gr_down<128,2>",  r"imma_gr_down_u4_asym_rN_kernelILi128ELi2EE",  64, 4096, 4608, 7, 20,  4),
+    IsaGate("gr_down<128,2>",  r"imma_gr_down_u4_asym_rN_kernelILi128ELi2EE",  64, 4096, 4608, 12, 20,  4),
     IsaGate("gr_down<128,4>",  r"imma_gr_down_u4_asym_rN_kernelILi128ELi4EE",  64, 8192, 8704, 7, 36,  8),
     # Sibling R=1 & R=8 non-regression
     IsaGate("gr_down<128,1>",  r"imma_gr_down_u4_asym_rN_kernelILi128ELi1EE",  64, 2048, 2304, 7, 12,  4),
@@ -1197,6 +1204,31 @@ static bool run_gr_down_case(const char* tag, int rows, int u4_rows, int tail_ro
                 const float b_u4 = w_u4_bias[size_t(ks) * size_t(u4_rows) + size_t(col)];
                 ref[(size_t(ri) * 4u + size_t(ks)) * size_t(part_stride) + size_t(col)] =
                     (dot_f - b_u4) * seg_sc[seg_row_base + size_t(ri)];
+            }
+        }
+        if constexpr (IS_HIP && R == 2) {
+            if (sub_g < 4 && tail_rows > 0) {
+                const int kt64_beg = ks * k64_seg;
+                for (int ri = 0; ri < rows; ++ri) {
+                    const uint32_t* xrow = seg_u32.data() + (seg_row_base + size_t(ri)) * 512u;
+                    for (int tr = 0; tr < tail_rows; ++tr) {
+                        uint32_t udot = 0u;
+                        for (int kt = 0; kt < k64_seg; ++kt) {
+                            for (int k4 = 0; k4 < 4; ++k4) {
+                                const uint4 wv = w_tail[(size_t(kt64_beg + kt) * size_t(tail_rows) + size_t(tr)) * 4u + size_t(k4)];
+                                const uint32_t* xp = xrow + kt * 16 + k4;
+                                udot = __dp4a(wv.x, xp[0], udot);
+                                udot = __dp4a(wv.y, xp[4], udot);
+                                udot = __dp4a(wv.z, xp[8], udot);
+                                udot = __dp4a(wv.w, xp[12], udot);
+                            }
+                        }
+                        const uint32_t t_sum = w_tail_bias[size_t(ks) * size_t(tail_rows) + size_t(tr)];
+                        const int32_t sdot = int32_t(udot - (t_sum << 7) - (uint32_t(seg_xsum[seg_row_base + size_t(ri)]) << 7));
+                        ref[(size_t(ri) * 4u + size_t(ks)) * size_t(part_stride) + size_t(u4_rows + tr)] =
+                            float(sdot) * (w_tail_sc[tr] * seg_sc[seg_row_base + size_t(ri)]);
+                    }
+                }
             }
         }
     } else {
@@ -1957,6 +1989,7 @@ def build_and_run_sim(
         "gr_asym_pin_f4",
         "gr_asym_dp4a_u8",
         "gr_asym_dp_u8_u4",
+        "gr_asym_fp16_to_f32",
         "gr_asym_unpack_h2",
         "gr_asym_sigmoidf",
         "gr_asym_siluf",
@@ -2030,9 +2063,10 @@ FULL_R3_MAIN = r"""
     // ---- A. GR Down HIP 1-pass (R in {2, 4}) + sibling R=1 + MUSA multi-pass regression ----
     // Covers: G in {64,128} x R in {2,4} x rows in {1,2,3,4} (non-divisible pad rows=1,3!)
     //         x Branch A (last sub_g + ks=3 tight weight tail!) & Branch B (tail_rows=1,4)
-    //         x zero_row0/-0.0f & extreme outliers + exact dyn_bar==3 (0 swap-barriers!).
+    //         x zero_row0/-0.0f & extreme outliers + exact dyn_bar==3 on HIP (load + WAR + sr_f; s_park is MUSA-only, 0 swap-barriers!).
     if (!run_gr_down_case<64,  2, true>("GRD_HIP_64_R2_rows1_pad",     1, 128, 4, 144, 7, 3, false, false, 3)) return 1; ++ok_cnt;
-    if (!run_gr_down_case<64,  2, true>("GRD_HIP_64_R2_rows2_zero",    2, 128, 4, 144, 0, 0, true,  false, 3)) return 1; ++ok_cnt;
+    // sub_g=0 < 4 with tail_rows=4 runs fused R=2 U8 tail: 3 base + 1 entry + 4 * rows(2) = 12 barriers.
+    if (!run_gr_down_case<64,  2, true>("GRD_HIP_64_R2_rows2_zero",    2, 128, 4, 144, 0, 0, true,  false, 12)) return 1; ++ok_cnt;
     if (!run_gr_down_case<128, 2, true>("GRD_HIP_128_R2_rows2_ext",    2, 128, 4, 144, 7, 3, false, true,  3)) return 1; ++ok_cnt;
     if (!run_gr_down_case<128, 2, true>("GRD_HIP_128_R2_tail_rows2",   2, 128, 4, 144, 8, 2, false, false, 0)) return 1; ++ok_cnt;
     if (!run_gr_down_case<64,  4, true>("GRD_HIP_64_R4_rows3_pad_oob", 3, 128, 4, 144, 7, 3, false, false, 3)) return 1; ++ok_cnt;
@@ -2041,9 +2075,9 @@ FULL_R3_MAIN = r"""
     if (!run_gr_down_case<128, 4, true>("GRD_HIP_128_R4_rows4_last",   4, 128, 4, 144, 7, 3, false, true,  3)) return 1; ++ok_cnt;
     if (!run_gr_down_case<128, 4, true>("GRD_HIP_128_R4_tail_rows3",   3, 128, 4, 144, 8, 3, false, false, 0)) return 1; ++ok_cnt;
     if (!run_gr_down_case<128, 1, true>("GRD_HIP_128_R1_sibling",      1, 128, 4, 144, 7, 3, false, false, 3)) return 1; ++ok_cnt;
-    // MUSA multi-pass regression (real SMEM tree reducer, R=2: 2-pass bar=7, R=4: 4-pass bar=13)
-    if (!run_gr_down_case<64,  2, false>("GRD_MUSA_64_R2_2pass",       2, 128, 4, 144, 7, 3, false, false, 7))  return 1; ++ok_cnt;
-    if (!run_gr_down_case<128, 4, false>("GRD_MUSA_128_R4_4pass_pad",  3, 128, 4, 144, 7, 3, true,  false, 13)) return 1; ++ok_cnt;
+    // MUSA multi-pass regression (s_park + load0 + (kPasses-1)*2 + WAR + (R/2)*2 reduce4_pair + final: R=2->8, R=4->14)
+    if (!run_gr_down_case<64,  2, false>("GRD_MUSA_64_R2_2pass",       2, 128, 4, 144, 7, 3, false, false, 8))  return 1; ++ok_cnt;
+    if (!run_gr_down_case<128, 4, false>("GRD_MUSA_128_R4_4pass_pad",  3, 128, 4, 144, 7, 3, true,  false, 14)) return 1; ++ok_cnt;
 
     // ---- B. GR 128-CTA Finish+Up (G in {64,128} x R in {2,4} x UPDATE_R in {false,true}) ----
     // Covers: rows in {1,2,3,4} (pad rows=1,3!), b16 in {0,1,127} (b16>0 canary race guard!),
@@ -2187,8 +2221,8 @@ class WaveR19B2aGrAndMixedR24AdversarialTest(unittest.TestCase):
                 "M02_GR_DOWN_REVERT_MULTIPASS_R24",
                 "gr",
                 _replace_once(
-                    "constexpr int kPasses = (R >= 8) ? 2 : 1;",
-                    "constexpr int kPasses = (R >= 8) ? 2 : R;",
+                    "constexpr int kPasses = (R == 16) ? 2 : ((R == 8) ? 2 : 1);",
+                    "constexpr int kPasses = (R == 16) ? 2 : ((R == 8) ? 2 : R);",
                 ),
                 "R1_GR_DOWN_HIP_R24_CONSTEXPR",
             ),
@@ -2204,11 +2238,11 @@ class WaveR19B2aGrAndMixedR24AdversarialTest(unittest.TestCase):
             (
                 "M04_GR_FU128_LEAK_TO_MUSA",
                 "gr",
-                _sub_once(
-                    r"#if\s+defined\(STRATA_USE_HIP\)\s*\|\|\s*defined\(__HIP_PLATFORM_AMD__\)\s*\n(?=//\s*=+\s*\n//\s*Kernel\s+4b)",
-                    "#if 1\n",
+                _replace_once(
+                    "const bool use_fused_up_128cta = !fused2_on && imma_gr_u4_asym_3launch_enabled() && (rows >= 2);",
+                    "const bool use_fused_up_128cta = (rows >= 2);",
                 ),
-                "R1_GR_FU128_MUSA_LEAK",
+                "R1_GR_DISPATCH_MUSA_LEAK",
             ),
             (
                 "M05_GR_DISPATCH_DROP_R2_128CTA",
@@ -2276,7 +2310,7 @@ class WaveR19B2aGrAndMixedR24AdversarialTest(unittest.TestCase):
                 "M10_LIVE_GR_DOWN_WRONG_GSUM_OFFSET",
                 "gr",
                 _sub_once(
-                    r"(accum_2rows_g128\(wv,\s*xp0\s*\+\s*2\s*\*\s*kStride,\s*xp0\s*\+\s*3\s*\*\s*kStride,\s*s0,\s*z0,\s*)s_gsum\[2\s*\*\s*kPassGroups\s*\+\s*g0\],\s*s_gsum\[3\s*\*\s*kPassGroups\s*\+\s*g0\]",
+                    r"(accum_2rows_g128\(wv,\s*xp0,\s*2\s*\*\s*kStride,\s*s0,\s*z0,\s*)s_gsum\[2\s*\*\s*kPassGroups\s*\+\s*g0\],\s*s_gsum\[3\s*\*\s*kPassGroups\s*\+\s*g0\]",
                     r"\1s_gsum[1 * kPassGroups + g0], s_gsum[2 * kPassGroups + g0]",
                 ),
                 'if (!run_gr_down_case<128, 4, true>("M10", 4, 128, 4, 144, 3, 1, false, false, 3)) return 1;',
@@ -2287,8 +2321,8 @@ class WaveR19B2aGrAndMixedR24AdversarialTest(unittest.TestCase):
                 "M11_LIVE_GR_DOWN_REVERT_R4_4PASS_BARRIER",
                 "gr",
                 _replace_once(
-                    "    constexpr int kPasses = (R >= 8) ? 2 : 1;                               // 1, 1, 1, 2, 2\n"
-                    "    constexpr int kStride = (R >= 8) ? 256 : 512;                           // 512, 512, 512, 256, 256 uint32s/row/pass",
+                    "    constexpr int kPasses = (R == 16) ? 2 : ((R == 8) ? 2 : 1);            // 1, 1, 1, 2, 2\n"
+                    "    constexpr int kStride = (R == 16) ? 256 : ((R == 8) ? 256 : 512);      // 512, 512, 512, 256, 256 uint32s/row/pass",
                     "    constexpr int kPasses = (R >= 8) ? 2 : R;                               // reverted multi-pass\n"
                     "    constexpr int kStride = (R >= 8) ? 256 : (512 / R);                     // reverted stride",
                 ),

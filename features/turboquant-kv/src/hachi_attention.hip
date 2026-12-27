@@ -1316,6 +1316,7 @@ __global__ void hachi_full_basis_scales(const float* g, float* eig, size_t strid
     g += blockIdx.z * stride; eig += blockIdx.z * stride;
     const int d = threadIdx.x;
 #if defined(__HIP_PLATFORM_AMD__)
+    static_assert(kHeadDim == 256, "hachi_full_basis_scales HIP butterfly assumes kHeadDim == 256");
     float x = 0.0f;
     for (int i = 0; i < kHeadDim; ++i) x += g[i * kHeadDim + (i ^ d)];
     __shared__ float s[kHeadDim];
@@ -1332,7 +1333,11 @@ __global__ void hachi_full_basis_scales(const float* g, float* eig, size_t strid
     const float plo = s[peer & ~32], phi = s[peer | 32];
     const float b = (d & 32) ? (plo - phi) : (plo + phi);
     const float out = (d & 64) ? (b - a) : (a + b);
-    eig[d] = out * (1.0f / float(kHeadDim));
+    __syncthreads();
+    s[d] = out;
+    __syncthreads();
+    const float lo128 = s[d & ~128], hi128 = s[d | 128];
+    eig[d] = ((d & 128) ? (lo128 - hi128) : (lo128 + hi128)) * (1.0f / float(kHeadDim));
 #else
     double x = 0.0;
     for (int i = 0; i < kHeadDim; ++i) x += double(g[i * kHeadDim + (i ^ d)]);

@@ -1864,26 +1864,28 @@ class RocmWaveR17egLmheadAndWoVgprTest(unittest.TestCase):
         self.assertLessEqual(k_u3.lds, 16384, f"U3 R16 lds={k_u3.lds} > 16384 ({k_u3})")
         self.assertGreaterEqual(k_u3.v_dot4_u32_u8, 32, f"U3 R16 dot4={k_u3.v_dot4_u32_u8} < 32 ({k_u3})")
 
-        k_fw128_8 = find_one("imma_u4_c64_fw_rN_kernelILi128ELb1ELi8ELi512EE")
-        self.assertLessEqual(k_fw128_8.vgpr, 64, f"WO fw128_r8 vgpr={k_fw128_8.vgpr} > 64 ({k_fw128_8})")
+        # WO_R16_MODE=1 rollback launches <128, true, 16, 512> (32 KiB LDS, 1 barrier);
+        # promoted default WO_R16_MODE=2 launches <256, true, 4, 512> checked below.
+        k_fw128_16 = find_one("imma_u4_c64_fw_rN_kernelILi128ELb1ELi16ELi512ELb0EE")
+        self.assertLessEqual(k_fw128_16.vgpr, 64, f"WO fw128_r16 vgpr={k_fw128_16.vgpr} > 64 ({k_fw128_16})")
         self.assertEqual(
-            (k_fw128_8.spill_v, k_fw128_8.spill_s, k_fw128_8.priv, k_fw128_8.flat_all),
+            (k_fw128_16.spill_v, k_fw128_16.spill_s, k_fw128_16.priv, k_fw128_16.flat_all),
             (0, 0, 0, 0),
-            f"WO fw128_r8 spill/priv/flat violation: {k_fw128_8}",
+            f"WO fw128_r16 spill/priv/flat violation: {k_fw128_16}",
         )
-        self.assertEqual(k_fw128_8.lds, 16384, f"WO fw128_r8 lds={k_fw128_8.lds} != 16384")
-        self.assertEqual(k_fw128_8.s_barrier, 1, f"WO fw128_r8 bar={k_fw128_8.s_barrier} != 1")
+        self.assertEqual(k_fw128_16.lds, 32768, f"WO fw128_r16 lds={k_fw128_16.lds} != 32768")
+        self.assertEqual(k_fw128_16.s_barrier, 1, f"WO fw128_r16 bar={k_fw128_16.s_barrier} != 1")
 
         # Companion regression guards on sibling fw_rN instantiations
-        k_fw256_4 = find_one("imma_u4_c64_fw_rN_kernelILi256ELb1ELi4ELi512EE")
+        k_fw256_4 = find_one("imma_u4_c64_fw_rN_kernelILi256ELb1ELi4ELi512ELb0EE")
         self.assertLessEqual(k_fw256_4.vgpr, 56, f"fw256_r4 vgpr={k_fw256_4.vgpr} > 56")
         self.assertEqual((k_fw256_4.spill_v, k_fw256_4.spill_s, k_fw256_4.priv, k_fw256_4.flat_all, k_fw256_4.s_barrier), (0, 0, 0, 0, 1))
 
-        k_fw256_8 = find_one("imma_u4_c64_fw_rN_kernelILi256ELb1ELi8ELi512EE")
+        k_fw256_8 = find_one("imma_u4_c64_fw_rN_kernelILi256ELb1ELi8ELi512ELb0EE")
         self.assertLessEqual(k_fw256_8.vgpr, 64, f"fw256_r8 vgpr={k_fw256_8.vgpr} > 64")
         self.assertEqual((k_fw256_8.spill_v, k_fw256_8.spill_s, k_fw256_8.priv, k_fw256_8.flat_all, k_fw256_8.s_barrier), (0, 0, 0, 0, 1))
 
-        k_fw256_16 = find_one("imma_u4_c64_fw_rN_kernelILi256ELb1ELi16ELi512EE")
+        k_fw256_16 = find_one("imma_u4_c64_fw_rN_kernelILi256ELb1ELi16ELi512ELb0EE")
         self.assertEqual((k_fw256_16.spill_v, k_fw256_16.spill_s, k_fw256_16.priv, k_fw256_16.flat_all, k_fw256_16.lds, k_fw256_16.s_barrier), (0, 0, 0, 0, 32768, 1))
 
     def test_05_r5_adversarial_14_mutant_kill_matrix(self) -> None:

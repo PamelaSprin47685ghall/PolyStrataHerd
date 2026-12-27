@@ -1588,10 +1588,10 @@ class RocmWaveR13bMoeR16BranchlessTest(unittest.TestCase):
 
         # Table-driven ISA gate rows: (pattern, max_vgpr, max_lds, max_flat, min_hot_loops, max_cbranch, max_lgkm0)
         gate_table: List[Tuple[str, str, int, int, int, int, int, int]] = [
-            # Wave R20-2A: HIP SUB_R=4 GU R16 uses 1-pass 8 KiB sx LDS (<=8704 B, <=48 VGPR); LLVM fully unrolls the 1-pass K-loop (0 loop backedges).
-            ("GU_R16_SH1_SP1_SUBR4",   "gu_sk2_dedup_subr2_r16_256_kernelILb1ELb1ELi4EE",              52, 8704, 4, 0, 2, 4),
-            ("GU_R16_SH0_SP1_SUBR4",   "gu_sk2_dedup_subr2_r16_256_kernelILb0ELb1ELi4EE",              52, 8704, 4, 0, 2, 4),
-            ("GU_R16_SH1_SP1_SUBR2",   "gu_sk2_dedup_subr2_r16_256_kernelILb1ELb1ELi2EE",              52, 2240, 4, 2, 2, 4),
+            # Wave R20-2A: HIP GU R16 uses 1-pass sx LDS (SUB_R=4 <=8704 B, SUB_R=2 <=2240 B, <=48 VGPR); LLVM fully unrolls the 1-pass K-loop (0 loop backedges).
+            ("GU_R16_SH1_SP1_SUBR4",   "gu_sk2_dedup_subr2_r16_256_kernelILb1ELb1ELi4ELb1EE",          52, 8704, 4, 0, 2, 4),
+            ("GU_R16_SH0_SP1_SUBR4",   "gu_sk2_dedup_subr2_r16_256_kernelILb0ELb1ELi4ELb1EE",          52, 8704, 4, 0, 2, 4),
+            ("GU_R16_SH1_SP1_SUBR2",   "gu_sk2_dedup_subr2_r16_256_kernelILb1ELb1ELi2ELb1EE",          52, 2240, 4, 0, 2, 4),
             ("DN_R16_SH1_ST1_PQ1_SR4", "down_fw256_dedup_subr2_r16_inline_q512_kernelILb1ELb1ELb1ELi4EE", 52, 2880, 4, 2, 2, 4),
             ("DN_R16_SH0_ST1_PQ1_SR4", "down_fw256_dedup_subr2_r16_inline_q512_kernelILb0ELb1ELb1ELi4EE", 52, 2880, 4, 2, 2, 4),
             ("DN_R16_SH1_ST1_PQ1_SR2", "down_fw256_dedup_subr2_r16_inline_q512_kernelILb1ELb1ELb1ELi2EE", 52, 1824, 4, 2, 2, 4),

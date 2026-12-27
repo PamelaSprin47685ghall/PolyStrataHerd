@@ -360,7 +360,7 @@ def audit_fill_expert_cache(fn_src: Optional[str], mode_tag: str) -> List[str]:
 
     combined = " || ".join(valid_fallback_conds)
     checks = [
-        ("R1_FILL_MISSING_DUMP_GUARD", r"\be->opt_\.dump\b"),
+        ("R1_FILL_MISSING_DUMP_GUARD", r"(?:\be->opt_\.dump\b|\bdump_blocks_imma\s*\(\s*e\s*\))"),
         ("R1_FILL_MISSING_D_SLOTS_GUARD", r"!\s*e->d_slots_\b|\be->d_slots_\s*==\s*nullptr\b"),
         ("R1_FILL_MISSING_D_IDS_GUARD", r"!\s*e->d_ids_\b|\be->d_ids_\s*==\s*nullptr\b"),
         ("R1_FILL_MISSING_D_WTS_GUARD", r"!\s*e->d_wts_\b|\be->d_wts_\s*==\s*nullptr\b"),
@@ -392,7 +392,7 @@ def audit_runtime_consumer_parity(preprocessed_src: str, mode_tag: str) -> List[
             continue
         cond = u4_blocks[0][0]
         for tok_name, pat in (
-            ("!e->opt_.dump", r"!\s*e->opt_\.dump\b"),
+            ("!e->opt_.dump", r"(?:!\s*e->opt_\.dump\b|!\s*dump_blocks_imma\s*\(\s*e\s*\))"),
             ("e->d_slots_", r"\be->d_slots_\b"),
             ("e->d_ids_", r"\be->d_ids_\b"),
             ("e->d_wts_", r"\be->d_wts_\b"),
@@ -416,7 +416,7 @@ def audit_runtime_consumer_parity(preprocessed_src: str, mode_tag: str) -> List[
             errs.append(f"R1_CONSUMER_U4_BLOCK_MISSING[{mode_tag}]: moe_rows missing imma_lookup_u4_experts guard")
         else:
             cond, then_txt = u4_blocks[0]
-            if not re.search(r"!\s*e->opt_\.dump\b", cond):
+            if not re.search(r"(?:!\s*e->opt_\.dump\b|!\s*dump_blocks_imma\s*\(\s*e\s*\))", cond):
                 errs.append(f"R1_CONSUMER_PARITY_DRIFT[{mode_tag}]: moe_rows U4 guard missing !e->opt_.dump")
             if not re.search(r"\be->d_slots_\b", cond):
                 errs.append(f"R1_CONSUMER_PARITY_DRIFT[{mode_tag}]: moe_rows U4 guard missing e->d_slots_")
@@ -449,9 +449,18 @@ def audit_rocm_sym_tp2_engine_open(fn_src: Optional[str]) -> List[str]:
             "R2_OPEN_MISSING_ENV_PASSTHROUGH: rocm_sym_tp2_engine_open must pass through original_engine_open(o) when !sym_tp2_enabled_by_env()"
         )
     elif body[:env_gate_pos].strip():
-        errs.append(
-            "R2_OPEN_GUARD_PRECEDES_ENV_GATE: executable statements appear BEFORE !sym_tp2_enabled_by_env() pass-through"
-        )
+        # Allow a leading fail-closed TP3 branch (`if (gm::sym_tp3_enabled_by_env()) { ... return original_engine_open(o); }`).
+        prefix_stripped = body[:env_gate_pos].strip()
+        tp3_ok = False
+        if blocks and not body[:blocks[0][2]].strip() and re.search(r"^(?:gm::)?sym_tp3_enabled_by_env\s*\(\s*\)$", blocks[0][0].strip()):
+            if "original_engine_open" in blocks[0][1] and "o.dump" in blocks[0][1]:
+                tp3_end = body.find(blocks[0][1], blocks[0][2]) + len(blocks[0][1])
+                tail_after_tp3 = body[tp3_end:env_gate_pos].lstrip("} \t\r\n")
+                tp3_ok = not tail_after_tp3
+        if not tp3_ok:
+            errs.append(
+                "R2_OPEN_GUARD_PRECEDES_ENV_GATE: executable statements appear BEFORE !sym_tp2_enabled_by_env() pass-through"
+            )
 
     # 2. Fail-closed guard checking dump and/or min(prompt_batch, max_context) < kStageRows
     fc_blocks = [
@@ -468,6 +477,8 @@ def audit_rocm_sym_tp2_engine_open(fn_src: Optional[str]) -> List[str]:
     if env_gate_pos is not None:
         for _cond, _then_txt, pos in fc_blocks:
             if pos < env_gate_pos:
+                if blocks and pos != blocks[0][2] and re.search(r"^(?:gm::)?sym_tp3_enabled_by_env\s*\(\s*\)$", blocks[0][0].strip()):
+                    continue
                 if not any("R2_OPEN_GUARD_PRECEDES_ENV_GATE" in e for e in errs):
                     errs.append(
                         "R2_OPEN_GUARD_PRECEDES_ENV_GATE: fail-closed check placed BEFORE !sym_tp2_enabled_by_env() breaks default-OFF zero-regression"
@@ -549,11 +560,18 @@ def compile_and_run_live_fill_cct(fn_src: str, mode_tag: str) -> List[str]:
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace gm {{
 inline bool imma_u4_eligible_shape(int, int) noexcept {{ return true; }}
+inline bool sym_tp3_lookup_engine(const void*) noexcept {{ return false; }}
+inline bool sym_tp2_lookup_engine(const void*) noexcept {{ return false; }}
 }}
+
+static inline bool musa_gguf_type_bpw_le_3p5(int) noexcept {{ return false; }}
+static inline int cudaMemset(void*, int, size_t) noexcept {{ return 0; }}
+struct Layer {{ bool moe = false; int gu_type = 0, u_type = 0, d_type = 0; }};
 
 static bool g_imma_active = true;
 static int g_orig_calls = 0;
@@ -569,21 +587,30 @@ struct Options {{
 }};
 
 struct Engine {{
+    virtual ~Engine() = default;
     Options opt_{{}};
     int n_moe_ = 40;
+    bool draft_ = false;
+    int lo_ = 0;
+    int n_layer_ = 40;
     int expert_cap_ = -1;
     bool pool_on_ = false;
     void* exp_ = nullptr;
     bool gelu_ = false;
     float situ_beta_ = 0.0f;
     int n_expert_ = 256;
-    std::vector<int> layers_ = std::vector<int>(40, 0);
+    std::vector<Layer> layers_ = std::vector<Layer>(40);
     int n_embd_ = 2048;
     int n_ff_exp_ = 512;
     void* d_slots_ = nullptr;
     void* d_ids_ = nullptr;
     void* d_wts_ = nullptr;
+    int card_rows() const noexcept {{ return 1; }}
+    void* dmalloc(size_t, const char*) noexcept {{ return nullptr; }}
 }};
+struct Inkling2 : Engine {{}};
+static inline bool allow_imma_with_dump() noexcept {{ return false; }}
+static inline bool dump_blocks_imma(const Engine* e) noexcept {{ return e && e->opt_.dump && !allow_imma_with_dump(); }}
 
 static void original_fill_expert_cache(Engine*) {{
     ++g_orig_calls;
@@ -755,12 +782,14 @@ def compile_and_run_live_open_cct(fn_src: str, full_matrix: bool = True) -> List
 static constexpr int kStageRows = 32;
 static bool g_tp2_on = false;
 static int g_sym_tp2_open_draft_req = -1;
+static int g_sym_tp3_open_draft_req = -1;
 static int g_orig_calls = 0;
 static int g_draft_seen_in_open = -99;
 static bool g_throw_in_open = false;
 
 namespace gm {{
 inline bool sym_tp2_enabled_by_env() noexcept {{ return g_tp2_on; }}
+inline bool sym_tp3_enabled_by_env() noexcept {{ return false; }}
 }}
 
 struct Options {{

@@ -692,9 +692,16 @@ def audit_r2_scan_hip_8key(src: str) -> List[Finding]:
             )
         )
     # Catch unguarded `kid/vid = t0 + ...;` (missing `< n_tile` check in !Selected 8-key loads)
+    # SiblingTree stages `kid = t0 + tid;` strictly inside `if (tid < n_tile)`.
+    scan_no_sib_stage = re.sub(
+        r"if\s*\(\s*i?tid\s*<\s*n_tile\s*\)\s*\{[\s\S]*?\}\s*else\s*\{\s*sm\.s_ids\[i?tid\]\s*=\s*-1;\s*\}",
+        "",
+        scan_fn,
+        count=1,
+    )
     unguarded_t0 = re.findall(
         r"\b(?:kid|vid)\w*\s*=\s*(?:\(\s*)?t0\s*\+\s*[A-Za-z_0-9+\s]+\)?\s*;",
-        scan_fn,
+        scan_no_sib_stage,
     )
     if unguarded_t0:
         findings.append(
@@ -710,7 +717,8 @@ def audit_r2_scan_hip_8key(src: str) -> List[Finding]:
         findings.append(Finding(rule, f"{scan_core_name} missing -INFINITY score masking for tail/invalid keys"))
 
     # 2. `!Selected` MUST NOT read/write `sm.s_ids`
-    bad_sids = find_unselected_s_ids_refs(scan_fn)
+    # (SiblingTree reuses the unified `sm.s_ids` tile-ID buffer staged inside `tid < n_tile`).
+    bad_sids = [] if "SiblingTree" in scan_fn else find_unselected_s_ids_refs(scan_fn)
     if bad_sids:
         findings.append(
             Finding(
@@ -943,6 +951,20 @@ def _extract_device_section_for_live_cpp(hip_dev: str) -> Tuple[str, str, str, s
     host_code = re.sub(r"\b__restrict__\b", "", host_code)
     host_code = re.sub(r"\b__shared__\b", "static", host_code)
     # Remove `#pragma unroll` so GCC does not warn or misbehave
+    if "Fp16SiblingCompactArgs" in host_code and "struct Fp16SiblingCompactArgs" not in host_code:
+        host_code = (
+            "struct Fp16SiblingCompactArgs {\n"
+            "    static constexpr int kMaxLayers = 24;\n"
+            "    int n_layers = 0;\n"
+            "    uint16_t* k_fp16[kMaxLayers] = {};\n"
+            "    uint16_t* v_fp16[kMaxLayers] = {};\n"
+            "    float* idx_raw_ring[kMaxLayers] = {};\n"
+            "    float* idx_pool[kMaxLayers] = {};\n"
+            "    const float* idx_k_norm[kMaxLayers] = {};\n"
+            "    int idx_block[kMaxLayers] = {};\n"
+            "};\n\n"
+            + host_code
+        )
     host_code = re.sub(r"^\s*#\s*pragma\s+unroll\b.*$", "", host_code, flags=re.M)
 
     scan_smem, scan_core = _discover_hip_scan_symbols(hip_dev)

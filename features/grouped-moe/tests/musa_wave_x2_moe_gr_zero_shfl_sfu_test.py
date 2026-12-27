@@ -370,6 +370,8 @@ def _eval_int_expr(expr: str, env: Dict[str, int]) -> int:
         return _eval_int_expr(s[q + 1 : c], env) if cond_v else _eval_int_expr(s[c + 1 :], env)
     for k, v in sorted(env.items(), key=lambda kv: -len(kv[0])):
         s = re.sub(rf"\b{re.escape(k)}\b", str(v), s)
+    s = s.replace("&&", " and ").replace("||", " or ")
+    s = re.sub(r"!(?!=)", " not ", s)
     s = s.replace("/", "//")
     return int(eval(s, {"__builtins__": {}}, {}))
 
@@ -905,6 +907,16 @@ def audit_wave_x2_moe_gr(
                         "kSxWords": 512,
                         "kStride": 256 if r_val == 2 else (128 if r_val == 4 else 64),
                         "k_p": 8 if r_val == 2 else (4 if r_val == 4 else 2),
+                        "SPLIT_SP": 0,
+                        "FULL_SMEM": 0,
+                        "IS_U4": 0,
+                        "SPLIT_SM": 0,
+                        "U2": 0,
+                        "PF_META": 0,
+                        "EPI64": 0,
+                        "SPLIT_PROJ": 0,
+                        "LPT_2TILE": 0,
+                        "LOW_VGPR": 0,
                     }
                     est = estimate_kernel_smem_bytes(body, env)
                     if est > kc.smem_limit:

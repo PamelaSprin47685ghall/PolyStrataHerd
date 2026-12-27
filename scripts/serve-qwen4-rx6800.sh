@@ -16,7 +16,7 @@ export HERD_SEAM_TRACE="${HERD_SEAM_TRACE:-1}"
 # aligned 1:1:1:1 to SAW4K4V's KL loss (~0.044-0.060 nats marginal each on Journey to the West pingshu):
 #   1. SAW4K4V (turboquant-kv: HERD_TQ_KV=saw4k4v, fixed anchor ~0.057 nats)
 #   2. BFLA prefill (RATIO=0.20, MIN_KEYS=256, SINK=2, RECENT=2, TAIL=32 -> ~+0.051 nats)
-#   3. HachiWare decode (MIN_KEYS=512, EB_KEEP=0.18, RANK=32/48, SINK=32, RECENT=64 -> ~+0.060 nats; --no-graphs)
+#   3. HachiWare decode (MIN_KEYS=512, EB_KEEP=0.18, RANK=32/48, SINK=32, RECENT=64 -> ~+0.060 nats)
 #   4. LeapQuant V3 GDN compact state (RANK=4, WINDOW=4 -> ~0.044 nats)
 # Plus grouped-moe (measured +10.6% on Qwen4 batch=4 at 165.9 vs 150.0 tok/s),
 # batch-copy-draft (HERD_PREFILL_OVER_DECODE=1), resident-trim, stable-checkpoint.

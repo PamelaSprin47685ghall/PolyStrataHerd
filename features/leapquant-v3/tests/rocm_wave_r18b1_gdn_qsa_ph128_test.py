@@ -185,19 +185,19 @@ class IsaTarget:
 
 
 ISA_TARGETS: Tuple[IsaTarget, ...] = (
-    # Unified 4-param seqs8 instantiations (WRITE_Q8, WRITE_PH128, INLINE_L2_QK, ZERO_SHFL)
-    IsaTarget("seqs8<Q0,P0,L0,Z0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb0ELb0ELb0ELb0EE"),
-    IsaTarget("seqs8<Q1,P0,L0,Z0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb1ELb0ELb0ELb0EE"),
-    IsaTarget("seqs8<Q0,P0,L1,Z0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb0ELb0ELb1ELb0EE"),
-    IsaTarget("seqs8<Q1,P0,L1,Z0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb1ELb0ELb1ELb0EE"),
-    IsaTarget("seqs8<Q0,P1,L1,Z0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb0ELb1ELb1ELb0EE"),
+    # Unified 5-param seqs8 instantiations (WRITE_Q8, WRITE_PH128, INLINE_L2_QK, ZERO_SHFL, INT8_STATE=false)
+    IsaTarget("seqs8<Q0,P0,L0,Z0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb0ELb0ELb0ELb0ELb0EE"),
+    IsaTarget("seqs8<Q1,P0,L0,Z0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb1ELb0ELb0ELb0ELb0EE"),
+    IsaTarget("seqs8<Q0,P0,L1,Z0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb0ELb0ELb1ELb0ELb0EE"),
+    IsaTarget("seqs8<Q1,P0,L1,Z0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb1ELb0ELb1ELb0ELb0EE"),
+    IsaTarget("seqs8<Q0,P1,L1,Z0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb0ELb1ELb1ELb0ELb0EE"),
     # All 6 WRITE_PH128=true seqs4 & head32 instantiations (must drop from 66/76 -> <=64 VGPR!)
-    IsaTarget("seqs4<Q0,L1,P1>", "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb0ELb1ELb1EE"),
-    IsaTarget("head32<S0,L1,Q0,F0,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi0ELb1EE"),
-    IsaTarget("head32<S0,L1,Q0,F1,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi1ELb1EE"),
-    IsaTarget("head32<S0,L1,Q0,F2,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi2ELb1EE"),
-    IsaTarget("head32<S0,L1,Q0,F3,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi3ELb1EE"),
-    IsaTarget("head32<S0,L1,Q0,F4,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi4ELb1EE"),
+    IsaTarget("seqs4<Q0,L1,P1>", "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb0ELb1ELb1ELi0ELb0ELb0EE"),
+    IsaTarget("head32<S0,L1,Q0,F0,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi0ELb1ELb0ELb0ELb0EE"),
+    IsaTarget("head32<S0,L1,Q0,F1,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi1ELb1ELb0ELb0ELb0EE"),
+    IsaTarget("head32<S0,L1,Q0,F2,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi2ELb1ELb0ELb0ELb0EE"),
+    IsaTarget("head32<S0,L1,Q0,F3,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi3ELb1ELb0ELb0ELb0EE"),
+    IsaTarget("head32<S0,L1,Q0,F4,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi4ELb1ELb0ELb0ELb0EE"),
 )
 
 
@@ -576,12 +576,13 @@ def audit_r2_seqs8_ph128_kernel_and_api(gdn_hpp_src: str, gdn_hip_src: str) -> L
             findings.append(Finding("R2_HIP_PP_UNBALANCED", "gdn_leap.hip", f"{mode}: {'; '.join(cerrs[:4])}"))
         hip_views[mode] = cv
 
-    # 1. Unified seqs8 kernel template (WRITE_Q8, WRITE_PH128, INLINE_L2_QK, ZERO_SHFL) in BOTH HIP & MUSA
+    # 1. Unified seqs8 kernel template (WRITE_Q8, WRITE_PH128, INLINE_L2_QK, ZERO_SHFL, INT8_STATE) in BOTH HIP & MUSA
     expected_seqs8_params = [
         "bool WRITE_Q8 = true",
         "bool WRITE_PH128 = false",
         "bool INLINE_L2_QK = false",
         "bool ZERO_SHFL = false",
+        "bool INT8_STATE = false",
     ]
     for mode in ("HIP_DEVICE", "MUSA_DEVICE"):
         k_old = extract_function_def(hip_views[mode], "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", include_template=True)
@@ -598,7 +599,7 @@ def audit_r2_seqs8_ph128_kernel_and_api(gdn_hpp_src: str, gdn_hip_src: str) -> L
                         Finding(
                             "R2_LEGACY_SEQS8_ABI_BROKEN",
                             "gdn_leap.hip",
-                            f"{mode}: unified seqs8_musa_kernel MUST keep exactly the 4-param template {expected_seqs8_params}, got {params}",
+                            f"{mode}: unified seqs8_musa_kernel MUST keep exactly the 5-param template {expected_seqs8_params}, got {params}",
                         )
                     )
 
@@ -665,9 +666,10 @@ def audit_r2_seqs8_ph128_kernel_and_api(gdn_hpp_src: str, gdn_hip_src: str) -> L
                 Finding("R2_HOST_PH128_LAUNCH_MISSING", "gdn_leap.hip", "HIP state_only_seqs8 does not launch unified seqs8_musa_kernel<false,true,true> for PH128")
             )
         # Must validate out_xq != nullptr when write_ph128 is true (fail-closed)
-        if not re.search(
-            r"if\s*\(\s*write_ph128\s*\)\s*\{[\s\S]{0,400}(?:require_arg\s*\(\s*out_xq\s*!=\s*nullptr|out_xq\s*==\s*nullptr)",
-            hh_clean,
+        ph_blocks = re.findall(r"if\s*\(\s*write_ph128\s*\)\s*\{([\s\S]{0,400}?)\n\s*\}", hh_clean)
+        if not ph_blocks or any(
+            not re.search(r"(?:require_arg\s*\(\s*out_xq\s*!=\s*nullptr|out_xq\s*==\s*nullptr)", blk)
+            for blk in ph_blocks
         ):
             findings.append(
                 Finding(
@@ -1465,7 +1467,7 @@ def build_golden_sources(
         1,
     )
     m_tid32 = re.search(
-        r"(if\s*\(\s*q8_p\s*\)\s*\{[\s\S]*?if\s*\(\s*tid\s*<\s*32\s*\)\s*\{\n)([\s\S]*?)(\n\s*\}\n\s*\}\n\s*\}\n\s*if\s+constexpr\s*\(\s*WRITE_Q8\s*\))",
+        r"(if\s*\(\s*q8_p\s*\)\s*\{[\s\S]*?(?:#if\s+defined\(__HIP_DEVICE_COMPILE__\)\s*\n\s*)?if\s*\(\s*tid\s*<\s*32\s*\)\s*\{\n)([\s\S]*?)(\n\s*\}\n(?:\s*#else[\s\S]*?#endif\n)?\s*\}\n\s*\}\n\s*if\s+constexpr\s*\(\s*WRITE_Q8\s*\))",
         ghip,
     )
     assert m_tid32, "Golden anchor for WRITE_PH128 tid<32 not found"
@@ -1726,7 +1728,7 @@ class RocmWaveR18b1GdnQsaPh128Test(unittest.TestCase):
                 "M03_R1_LEAK_SHFL_INTO_MUSA_PH128",
                 "hip",
                 _sub_once(
-                    r"(#else\s*\n\s*const\s+float4\*\s+const\s+so4)",
+                    r"(#else\s*\n\s*\{[\s\S]{0,1200}?const\s+float4\*\s+const\s+so4)",
                     r"\1; float _leak = __shfl_xor(0.0f, 1, 32); (void)_leak",
                 ),
                 "R1_MUSA_PH128_SHFL_REGRESSION",
@@ -1735,7 +1737,7 @@ class RocmWaveR18b1GdnQsaPh128Test(unittest.TestCase):
                 "M04_R2_DROP_ZERO_SHFL_TPL_PARAM_FROM_UNIFIED_SEQS8",
                 "hip",
                 _sub_once(
-                    r"(template\s*<\s*bool\s+WRITE_Q8\s*=\s*true\s*,\s*bool\s+WRITE_PH128\s*=\s*false\s*,\s*bool\s+INLINE_L2_QK\s*=\s*false)\s*,\s*bool\s+ZERO_SHFL\s*=\s*false(\s*>\s*\n\s*__global__\s+void[\s\S]{0,80}leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel)",
+                    r"(template\s*<\s*bool\s+WRITE_Q8\s*=\s*true\s*,\s*bool\s+WRITE_PH128\s*=\s*false\s*,\s*bool\s+INLINE_L2_QK\s*=\s*false)\s*,\s*bool\s+ZERO_SHFL\s*=\s*false(\s*,\s*bool\s+INT8_STATE\s*=\s*false\s*>\s*\n\s*__global__\s+void[\s\S]{0,80}leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel)",
                     r"\1\2",
                 ),
                 "R2_LEGACY_SEQS8_ABI_BROKEN",
@@ -1762,7 +1764,7 @@ class RocmWaveR18b1GdnQsaPh128Test(unittest.TestCase):
                 "M07_R2_HOST_PH128_LAUNCH_WRONG_INSTANTIATION",
                 "hip",
                 _sub_once(
-                    r"(void\s+leap_q4_gdn_raw_fp16_state_only_seqs8[\s\S]{0,1200}?leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel\s*<\s*)false(\s*,\s*true\s*,\s*true\s*>)",
+                    r"(void\s+leap_q4_gdn_raw_fp16_state_only_seqs8[\s\S]{0,2400}?leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel\s*<\s*)false(\s*,\s*true\s*,\s*true\s*>)",
                     r"\1true\2",
                 ),
                 "R2_HOST_PH128_LAUNCH_MISSING",

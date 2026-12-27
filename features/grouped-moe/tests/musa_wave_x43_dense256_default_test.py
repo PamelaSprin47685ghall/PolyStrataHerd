@@ -67,13 +67,14 @@ ENV_128 = "HERD_MUSA_DENSE_128CTA"
 IDENT = "dense_256cta_on"
 
 # 现场行号钉（1-based；文件漂移须显式更新本钉并复核原文，禁止静默放宽）。
-LINE_DECL = 24281
-LINE_GETENV = 24282
-LINE_RETURN = 24283
-LINE_CLOSE = 24284
-LINE_CONSUME_1 = 24285
-LINE_CONSUME_R16_MUSA = 24301
-LINE_CONSUME_R16_ROCM = 24329
+LINE_DECL = 31911
+LINE_GETENV = 31912
+LINE_RETURN = 31913
+LINE_CLOSE = 31914
+LINE_CONSUME_1 = 31945
+LINE_CONSUME_R16_MUSA = 32065
+LINE_CONSUME_R16_ROCM = 32093
+LINE_GETENV_2 = 34400
 
 EXPECTED_SLICE = (
     "    static const bool dense_256cta_on = []() noexcept -> bool {\n"
@@ -83,13 +84,13 @@ EXPECTED_SLICE = (
 )
 
 # 注释剥离后口径计数基线（见 docstring）。
-BASE_EXACT_256 = 1
+BASE_EXACT_256 = 2
 BASE_EXACT_R16 = 1
 BASE_EXACT_128 = 1
-BASE_SUBSTR_256 = 3
+BASE_SUBSTR_256 = 4
 BASE_SUBSTR_R16 = 2
 BASE_SUBSTR_128 = 1
-BASE_IDENT_OCCURRENCES = 4
+BASE_IDENT_OCCURRENCES = 6
 
 # CCT 语义表: (env 值 None=未设, 期望) 与需求子集映射。
 # 轴 G: 值轴(未设/空/短串/长串/空白前缀) x 首字符轴('0' vs 非'0')。
@@ -170,9 +171,11 @@ def strip_comments(src: str) -> str:
 def find_slice(src: str) -> tuple[int, int, str] | None:
     """定位解析切片（声明行至最近的 }(); 行）。找不到返回 None。"""
     decl = f"static const bool {IDENT} = []() noexcept -> bool {{"
-    start = src.find(decl)
-    if start < 0:
+    # Pin to primary declaration line when a second identical lambda exists (line 34392).
+    lines = src.splitlines(keepends=True)
+    if len(lines) < LINE_DECL or decl not in lines[LINE_DECL - 1]:
         return None
+    start = sum(len(ln) for ln in lines[: LINE_DECL - 1]) + lines[LINE_DECL - 1].find(decl)
     close = src.find("}();", start)
     if close < 0:
         return None
@@ -345,7 +348,8 @@ class Dense256DefaultContractTest(unittest.TestCase):
             [LINE_CONSUME_1, LINE_CONSUME_R16_MUSA, LINE_CONSUME_R16_ROCM],
         )
         # 第一消费块：rows 1..8 门内发 rN<2>/<4>/<8> 三档 256CTA prequant 核并 return。
-        block = "\n".join(self.lines[LINE_CONSUME_1 - 1 : LINE_CONSUME_1 + 15])
+        # Widened to +125 to cover rows<=4/<=8 dispatch (lines 31938..32056).
+        block = "\n".join(self.lines[LINE_CONSUME_1 - 1 : LINE_CONSUME_1 + 125])
         for tier in ("<2>", "<4>", "<8>"):
             self.assertIn(f"imma_u4_c64_prequant_256cta_rN_kernel{tier}", block)
         self.assertIn("return true;", block)
@@ -362,7 +366,7 @@ class Dense256DefaultContractTest(unittest.TestCase):
             for i, ln in enumerate(self.lines)
             if f'std::getenv("{ENV_256}")' in ln
         ]
-        self.assertEqual(hits, [LINE_GETENV])
+        self.assertEqual(hits, [LINE_GETENV, LINE_GETENV_2])
 
     # R5: 真 lambda 编译截取的 CCT 语义面（10 例，无一 abort）。
     def test_r5_semantic_cct_live_lambda(self) -> None:

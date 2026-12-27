@@ -460,7 +460,7 @@ def audit_r1_finish_up_dispatch_and_env(src: str) -> List[Finding]:
             continue
 
         # 1. Must route rows in [3..16] to launch_gr_finish_up_32x256_kernel on HIP (not stuck on rows==3||rows==4)
-        calls_fu = re.findall(r"launch_gr_finish_up_32x256_kernel\s*<\s*G\s*,\s*(\d+)\s*>", disp)
+        calls_fu = re.findall(r"launch_gr_finish_up_32x256_kernel\s*<\s*G(?:_UP)?\s*,\s*(\d+)\s*>", disp)
         has_r4_or_r8_fu = any(int(r) in (4, 8) for r in calls_fu)
         has_rows_ge3_fused = bool(
             re.search(
@@ -525,7 +525,7 @@ def audit_r1_finish_up_dispatch_and_env(src: str) -> List[Finding]:
         two_launch_m = re.search(r"imma_gr_fused_norm_down_u4_asym_r2_kernel", disp)
         if two_launch_m:
             pre_2l = disp[max(0, two_launch_m.start() - 600) : two_launch_m.start()]
-            if not re.search(r"if\s*\([^)]*fused2_on[^)]*\(\s*rows\s*==\s*1\s*\|\|\s*rows\s*==\s*2\s*\)", pre_2l):
+            if not re.search(r"if\s*\([^)]*fused2_on[^)]*\(\s*rows\s*==\s*1\s*\|\|\s*\(?\s*rows\s*==\s*2\b", pre_2l):
                 findings.append(
                     Finding(
                         "R1_ROWS12_2LAUNCH_GUARD",
@@ -737,7 +737,7 @@ def audit_r4_gr_down_prefetch_and_r16_mode(src: str) -> List[Finding]:
 
     # 1. Inspect `else if constexpr (R == 8)` inside Branch A for 2-deep prefetch & strict last-tile guard
     #    (accepts both R10-B 8-pass `p < 8` and R14-C 2-pass `p < 2` x `step < 4` with `has_next` guard).
-    r8_blk = extract_block_after(br_a_body, r"\belse\s+if\s+constexpr\s*\(\s*R\s*==\s*8\s*\)\s*\{")
+    r8_blk = extract_block_after(br_a_body, r"\b(?:else\s+)?if\s+constexpr\s*\(\s*R\s*==\s*8\s*\)\s*\{")
     if not r8_blk:
         findings.append(Finding("R4_DOWN_R8_PREFETCH", f"HIP_DEVICE {K_DOWN}: missing Branch A `R == 8` branch"))
     else:
@@ -778,7 +778,9 @@ def audit_r4_gr_down_prefetch_and_r16_mode(src: str) -> List[Finding]:
     # 2. Inspect `R in {1, 2, 4}` (`else` branch after `R == 8` inside Branch A) for 2-deep prefetch & last-tile OOB guard
     if r8_blk:
         after_r8 = br_a_body[r8_blk[1] :]
-        r124_blk = extract_block_after(after_r8, r"^\s*else\s*\{")
+        r16_blk = extract_block_after(after_r8, r"^\s*else\s+if\s+constexpr\s*\(\s*R\s*==\s*16\s*\)\s*\{")
+        after_r16 = after_r8[r16_blk[1] :] if r16_blk else after_r8
+        r124_blk = extract_block_after(after_r16, r"^\s*else\s*\{")
         if not r124_blk:
             findings.append(Finding("R4_DOWN_R124_PREFETCH", f"HIP_DEVICE {K_DOWN}: missing `R in {{1,2,4}}` branch"))
         else:
@@ -790,7 +792,9 @@ def audit_r4_gr_down_prefetch_and_r16_mode(src: str) -> List[Finding]:
                 pre_outer = r124_body[: outer_m.start()]
                 outer_end = _find_matching_brace(r124_body, outer_m.end() - 1)
                 outer_body = r124_body[outer_m.end() : outer_end]
-                has_pre_load = bool(re.search(r"\buint4\s+\w+\s*=\s*wp\s*\[\s*0\s*\]", pre_outer))
+                has_pre_load = bool(
+                    re.search(r"\buint4\s+\w+\s*=\s*(?:kMusaDownNoPrefetch2\s*\?\s*make_uint4\([^)]*\)\s*:\s*)?wp\s*\[\s*0\s*\]", pre_outer)
+                )
                 inner_m = re.search(r"for\s*\(\s*int\s+kt\s*=\s*k_sub\s*;\s*kt\s*<\s*k_p\s*;\s*kt\s*\+=\s*4\s*\)\s*\{", outer_body)
                 inner_body = ""
                 if inner_m:

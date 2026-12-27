@@ -1300,13 +1300,21 @@ def audit_r4_seams_orchestration_and_cross_module(
         g_code = strip_comments_and_strings_preserve_len(bcd_guesses, keep_strings=False)
         if "original_guesses" not in g_code:
             errs.append("R4_BCD_STEPS_GUESSES_NO_FALLBACK: steps_guesses lost original_guesses passthrough")
-        # Reject unconditional `return true;`
-        if re.search(r"^\s*return\s+true\s*;", g_code, re.MULTILINE):
-            errs.append("R4_BCD_STEPS_GUESSES_UNCONDITIONAL_TRUE: steps_guesses unconditionally unlocks batch-mtp (breaks default-OFF!)")
-        # Locate the Sym-TP2 helper called by steps_guesses before `verifying == e` (allows `|| rocm_sym_pp_batch_mtp_enabled(e)` from Wave R20-PP2)
-        hm = re.search(
-            r"if\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*e\s*\)(?:\s*\|\|\s*[A-Za-z_][A-Za-z0-9_]*\s*\(\s*e\s*\))?\s*\)\s*return\s+true\s*;",
+        # Reject unconditional `return true;` (allow guarded `if (...) { return true; }`)
+        _g_no_if_true = re.sub(
+            r"if\s*\([^{;]+\)\s*\{[^}]*\breturn\s+true\s*;[^}]*\}",
+            "",
             g_code,
+            flags=re.DOTALL,
+        )
+        _g_no_if_true = re.sub(r"if\s*\([^;]+\)\s*return\s+true\s*;", "", _g_no_if_true)
+        if re.search(r"\breturn\s+true\s*;", _g_no_if_true):
+            errs.append("R4_BCD_STEPS_GUESSES_UNCONDITIONAL_TRUE: steps_guesses unconditionally unlocks batch-mtp (breaks default-OFF!)")
+        # Locate the Sym-TP2 helper called by steps_guesses before `verifying == e` (allows PP2 and TP3 helpers)
+        hm = re.search(
+            r"if\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*e\s*\)(?:\s*\|\|\s*[A-Za-z_][A-Za-z0-9_]*\s*\(\s*e\s*\)){0,2}\s*\)\s*(?:\{\s*return\s+true\s*;\s*\}|return\s+true\s*;)",
+            g_code,
+            re.DOTALL,
         )
         if not hm:
             errs.append("R4_BCD_STEPS_GUESSES_NO_GATE_HELPER: steps_guesses missing guarded Sym-TP2 batch-mtp helper call under HIP_CXX_HOST")
@@ -2036,6 +2044,14 @@ bool sym_pp_enabled_by_env() noexcept {{
     const char* v = std::getenv("HERD_ROCM_SYM_PP");
     return v && v[0] == '1' && v[1] == '\\0';
 }}
+bool sym_tp3_enabled_by_env() noexcept {{
+    const char* v = std::getenv("HERD_ROCM_SYM_TP3");
+    return v && v[0] == '1' && v[1] == '\\0';
+}}
+bool sym_tp3_pingpong_enabled_by_env() noexcept {{
+    const char* v = std::getenv("HERD_ROCM_SYM_TP3_PINGPONG");
+    return v && v[0] == '1' && v[1] == '\\0';
+}}
 }}
 
 namespace gm = herd::grouped_moe;
@@ -2313,8 +2329,9 @@ int main() {{
         bcd_guesses = extract_function_def(bcd_hip, "steps_guesses")
         self.assertIsNotNone(bcd_guesses)
         hm = re.search(
-            r"if\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*e\s*\)(?:\s*\|\|\s*[A-Za-z_][A-Za-z0-9_]*\s*\(\s*e\s*\))?\s*\)\s*return\s+true\s*;",
+            r"if\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*e\s*\)(?:\s*\|\|\s*[A-Za-z_][A-Za-z0-9_]*\s*\(\s*e\s*\)){0,2}\s*\)\s*(?:\{\s*return\s+true\s*;\s*\}|return\s+true\s*;)",
             bcd_guesses or "",
+            re.DOTALL,
         )
         self.assertIsNotNone(hm)
         helper_src = extract_function_def(bcd_hip, hm.group(1))

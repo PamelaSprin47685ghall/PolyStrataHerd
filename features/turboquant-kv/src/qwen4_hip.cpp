@@ -576,7 +576,8 @@ void decode(float* q, Cache c, int64_t pos, int n, bool whole, const long long* 
 
 size_t row_floats(const Qwen4* e, int m, int keys) {
     const size_t heads = size_t(e->n_head_);
-    if (is_saw4() && e->n_head_ == e->n_kv_ * 8)
+    if ((is_saw4() || g_cfg.mode == Mode::kTurbo3V || g_cfg.mode == Mode::kTurbo4K3V) &&
+        e->n_head_ == e->n_kv_ * 8 && (is_saw4() || keys > 4096))
         return size_t(m) * heads * herd::turbo3::saw_record_floats(keys);
     const size_t records = size_t(m) * heads * size_t(herd::turbo3::split_record_floats(keys));
     if (keys > 4096) return records;

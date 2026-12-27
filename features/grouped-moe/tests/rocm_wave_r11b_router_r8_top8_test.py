@@ -120,6 +120,13 @@ EXPECTED_NEW_PARAMS: Tuple[Tuple[str, str, str], ...] = (
     ("d_wts_out", r"float\s*\*", "nullptr"),
     ("parity_rank", r"\bint\b", "-1"),
     ("out_routed", r"bool\s*\*", "nullptr"),
+    ("pre_router_fn", r"bool\s*\(\s*\*\s*pre_router_fn\s*\)", "nullptr"),
+    ("pre_router_user", r"void\s*\*", "nullptr"),
+    ("pre_router_kfn", r"const\s+void\s*\*", "nullptr"),
+    ("out_pre_router_ok", r"bool\s*\*", "nullptr"),
+    ("fast_top8", r"\bbool\b", "false"),
+    ("plan", r"RocmRouteSlot\s*\*", "nullptr"),
+    ("wrote_plan", r"bool\s*\*", "nullptr"),
 )
 
 
@@ -526,7 +533,8 @@ def audit_r1_api_and_env(hpp_src: str, hip_src: str) -> List[Finding]:
     _, def_params, def_body = fn_def
     dlist = split_top_level_csv(def_params)
     if len(dlist) != EXPECTED_ORIG_PARAM_COUNT + len(EXPECTED_NEW_PARAMS):
-        findings.append(Finding("R1_HIP_PARAM_COUNT", "imma_repack.hip", f"expected 16 params, got {len(dlist)}"))
+        expected_total = EXPECTED_ORIG_PARAM_COUNT + len(EXPECTED_NEW_PARAMS)
+        findings.append(Finding("R1_HIP_PARAM_COUNT", "imma_repack.hip", f"expected {expected_total} params, got {len(dlist)}"))
     else:
         for idx, (pname, type_rx, _) in enumerate(EXPECTED_NEW_PARAMS, start=EXPECTED_ORIG_PARAM_COUNT):
             if not re.search(type_rx, dlist[idx]) or pname not in dlist[idx]:
@@ -665,7 +673,17 @@ def audit_r2_kernel_and_dispatch(hip_src: str) -> List[Finding]:
 
     m_exp = re.search(r"\bexpf\s*\(", phase4)
     m_den = re.search(r"6\.103515625e-5f", phase4)
-    m_par = re.search(r"parity_rank\s*>=\s*0", phase4)
+    m_par_inline = re.search(r"parity_rank\s*>=\s*0", phase4)
+    m_par_helper = re.search(r"!\s*imma_expert_owned_by_rank\s*\(\s*\w+\s*,\s*parity_rank\s*\)", phase4)
+    par_helper_def = extract_function_def(hip_dev, "imma_expert_owned_by_rank") if m_par_helper else None
+    par_helper_ok = bool(
+        par_helper_def
+        and re.search(r"if\s*\(\s*parity_rank\s*<\s*0\s*\)\s*return\s+true\s*;", par_helper_def[2])
+        and re.search(r"\(\s*eid\s*&\s*1\s*\)\s*==\s*parity_rank", par_helper_def[2])
+        and re.search(r"parity_rank\s*>=\s*16", par_helper_def[2])
+    )
+    m_par_cands = [m for m in (m_par_inline, m_par_helper if par_helper_ok else None) if m is not None]
+    m_par = min(m_par_cands, key=lambda m: m.start()) if m_par_cands else None
     if not m_par:
         findings.append(Finding("R2_TOP8_PARITY_FILTER_MISSING", "imma_repack.hip", "Phase 4 missing `parity_rank >= 0` post-softmax filter"))
     else:
@@ -848,6 +866,7 @@ using std::max;
 
 #define __global__
 #define __device__
+#define __host__
 #define __forceinline__ inline
 #define __launch_bounds__(...)
 #define __restrict__
@@ -1399,6 +1418,7 @@ def build_and_run_live_256t_kernel_probe(hip_src: str) -> Tuple[bool, str]:
         "pack4_u8_from_f4",
         "imma_route_float_to_sortable_u32",
         "imma_route_sortable_u32_to_float",
+        "imma_expert_owned_by_rank",
         ROUTER_FAST_KERNEL,
     )
     chunks: List[str] = [LIVE_256T_HARNESS_PRELUDE]
@@ -1563,7 +1583,10 @@ void check_all_arities(const herd::grouped_moe::ImmaU8Meta& m, const void* wsg, 
     using ExpectedFn = bool(*)(const herd::grouped_moe::ImmaU8Meta&, const void*, bool,
                                const float*, float*, float*, int, void*, size_t, void*,
                                float, herd::grouped_moe::ImmaCompactX*,
-                               int32_t*, float*, int, bool*);
+                               int32_t*, float*, int, bool*,
+                               bool (*)(void*, const herd::grouped_moe::ImmaCompactX&, void*),
+                               void*, const void*, bool*, bool,
+                               herd::grouped_moe::RocmRouteSlot*, bool*);
     static_assert(std::is_same_v<decltype(&imma_u8_router_and_shgate), ExpectedFn>);
 }
 """

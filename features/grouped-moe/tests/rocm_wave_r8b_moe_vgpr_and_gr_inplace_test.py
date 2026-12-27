@@ -908,8 +908,8 @@ def audit_r3_gr_inplace_r(gr_src: str) -> List[Finding]:
             )
         else:
             for bname, bbody, tmpl_prefix in (
-                ("do_moe", domoe_disp[2], r"G\s*,\s*true\s*,\s*false"),
-                ("write_prev", wprev_disp[2], r"G\s*,\s*false\s*,\s*true"),
+                ("do_moe", domoe_disp[2], r"G(?:_DOWN)?\s*,\s*true\s*,\s*false"),
+                ("write_prev", wprev_disp[2], r"G(?:_DOWN)?\s*,\s*false\s*,\s*true"),
             ):
                 true_br = _extract_if_else_branch(bbody, r"\bif\s*\(\s*use_inplace_r\s*\)\s*\{")
                 if true_br is None:
@@ -977,7 +977,7 @@ def audit_r3_gr_inplace_r(gr_src: str) -> List[Finding]:
         # Verify downstream `launch_gr_up_kernel` still forwards runtime `update_r` (keeps up<G,16,true/false> alive)
         post_down = dbody[down_m.start() :]
         if mname in ("HIP_DEVICE", "HIP_CXX_HOST"):
-            if not re.search(r"launch_gr_up_kernel\s*<\s*G\s*,\s*16\s*>\s*\([^;]*\bupdate_r\b", post_down, re.S):
+            if not re.search(r"launch_gr_up_kernel\s*<\s*G(?:_UP)?\s*,\s*16\s*>\s*\([^;]*\bupdate_r\b", post_down, re.S):
                 findings.append(
                     Finding(
                         "R3_DISPATCH_UP_R16_UPDATE_R",
@@ -1475,7 +1475,7 @@ class RocmWaveR8BMoeVgprAndGrInplaceTest(unittest.TestCase):
 
         gu_split = [
             st for nm, st in stats.items()
-            if re.search(r"gu_sk2_dedup_subr2_r16_256_kernelILb[01]ELb1E(?:Li\d+E)?E", nm)
+            if re.search(r"gu_sk2_dedup_subr2_r16_256_kernelILb[01]ELb1E(?:Li\d+E)?(?:Lb[01]E)?E", nm)
         ]
         gu_all = [st for nm, st in stats.items() if "gu_sk2_dedup_subr2_r16_256_kernel" in nm]
         dn_serial = [

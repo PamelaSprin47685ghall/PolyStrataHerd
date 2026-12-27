@@ -632,8 +632,15 @@ def _extract_attend_guard_cond(fn_body: str) -> Optional[str]:
             k += 1
         if k < len(fn_body) and fn_body[k] == "{":
             cb = find_balanced(fn_body, k, "{", "}")
-            if cb > k and "abort()" in fn_body[k:cb + 1] and "heads" in cond and "kv_heads" in cond:
-                return cond
+            if cb > k and "abort()" in fn_body[k:cb + 1]:
+                if "heads" in cond and "kv_heads" in cond:
+                    return cond
+                if re.search(r"\bgqa_ok\b", cond):
+                    mg = re.search(r"\bconst\s+bool\s+gqa_ok\s*=\s*([^;]+);", fn_body[:lp])
+                    if mg:
+                        expanded = re.sub(r"\bgqa_ok\b", f"({mg.group(1).strip()})", cond)
+                        if "heads" in expanded and "kv_heads" in expanded:
+                            return expanded
         pos = rp + 1
 
 
@@ -722,7 +729,9 @@ def audit_r1_qsa_static_and_host(qwen4_src: str, qsa_src: str) -> List[Finding]:
         )
         if uses_generic:
             continue
-        for nh, nkv in ((16, 2), (8, 1), (6, 1), (4, 2)):
+        # MUSA TP2 intentionally keeps fp16_heads_is_half (<16,2>, <8,1>); TP3 (<6,1>, <4,2>) is HIP.
+        req_geoms = ((16, 2), (8, 1)) if mname == "MUSA_CXX_HOST" else ((16, 2), (8, 1), (6, 1), (4, 2))
+        for nh, nkv in req_geoms:
             if not re.search(rf"\b{re.escape(kern_name)}\s*<\s*{nh}\s*,\s*{nkv}\s*>", fdef):
                 findings.append(
                     Finding(
@@ -1444,6 +1453,7 @@ ROUTER_SIM_TMPL = r"""
 #include <vector>
 
 #define __device__
+#define __host__
 #define __forceinline__ inline
 
 __OWNED_HELPER_FN__
@@ -1715,6 +1725,11 @@ static inline bool imma_u4_eligible_shape(int n_in, int n_out) noexcept {
     return n_in >= 256 && n_in <= 32768 && (n_in % 256) == 0 && n_out >= 64 && (n_out % 64) == 0;
 }
 
+static inline bool imma_musa_gdn_wo_ph128_r2_enabled() noexcept { return false; }
+static inline bool imma_musa_gdn_wo_ph128_r3_enabled() noexcept { return false; }
+static inline bool imma_musa_wo_perhead128_imma_enabled() noexcept { return false; }
+static inline bool imma_musa_wo_slc_direct_enabled() noexcept { return false; }
+
 struct LaunchRec {
     std::string kind;
     int r_tmpl;
@@ -1731,6 +1746,16 @@ static void record_fw_ph128(dim3 g, dim3 b, int n_in) {
 template <int R>
 static void record_256cta_ph128(unsigned gx, unsigned bx, int n_in) {
     g_launches.push_back({"256cta", R, gx, 1u, bx, n_in});
+}
+
+template <int R>
+static void record_256cta_slc_ph128(unsigned gx, unsigned bx, int n_in) {
+    g_launches.push_back({"256cta_slc", R, gx, 1u, bx, n_in});
+}
+
+template <int R>
+static void record_souter_imma_ph128(unsigned gx, unsigned bx, int n_in) {
+    g_launches.push_back({"souter_imma", R, gx, 1u, bx, n_in});
 }
 
 __DISPATCH_FN__
@@ -1813,6 +1838,20 @@ def _rewrite_ph128_launches_for_host_test(fn_src: str) -> str:
     out = re.sub(
         r"imma_u4_c64_perhead128_256cta_rN_kernel\s*<\s*(\d+)\s*>\s*<<<\s*([^,]+)\s*,\s*([^,>]+)(?:,[^>]*)?>>>\s*\([^;]*\)\s*;",
         r"record_256cta_ph128<\1>(\2, \3, w.n_in);",
+        out,
+        flags=re.S,
+    )
+    # Replace 256cta_slc_rN_kernel<R><<<blocks8, 256, 0, st>>>(...);
+    out = re.sub(
+        r"imma_u4_c64_perhead128_256cta_slc_rN_kernel\s*<\s*(\d+)\s*>\s*<<<\s*([^,]+)\s*,\s*([^,>]+)(?:,[^>]*)?>>>\s*\([^;]*\)\s*;",
+        r"record_256cta_slc_ph128<\1>(\2, \3, w.n_in);",
+        out,
+        flags=re.S,
+    )
+    # Replace souter_imma_n8_kernel<R><<<blocks16, 128, 0, st>>>(...);
+    out = re.sub(
+        r"imma_u4_c64_perhead128_souter_imma_n8_kernel\s*<\s*(\d+)\s*>\s*<<<\s*([^,]+)\s*,\s*([^,>]+)(?:,[^>]*)?>>>\s*\([^;]*\)\s*;",
+        r"record_souter_imma_ph128<\1>(\2, \3, w.n_in);",
         out,
         flags=re.S,
     )
@@ -2095,7 +2134,8 @@ def audit_r3_perhead128_and_seams_qwen4(u4_src: str, seams_q4_src: str) -> List[
         musa_cases = "\n".join([
             '{"MUSA_2048_R4", 2048, 2048, 2048, 4, true,  "256cta", 4},',
             '{"MUSA_4096_R8", 4096, 4096, 2048, 8, true,  "256cta", 8},',
-            '{"MUSA_BAD_R9",  2048, 2048, 2048, 9, false, "", 0},',
+            '{"MUSA_2048_R9", 2048, 2048, 2048, 9, true,  "256cta", 16},',
+            '{"MUSA_BAD_R17", 2048, 2048, 2048,17, false, "", 0},',
             '{"MUSA_BAD_1280",1280, 1280, 2048, 2, false, "", 0},',
         ])
         code_m = (
@@ -2148,19 +2188,37 @@ def audit_r3_perhead128_and_seams_qwen4(u4_src: str, seams_q4_src: str) -> List[
                 "seams_qwen4.cpp [HIP] single-seq GDN still hardcodes `const bool use_ph128 = false;`",
             )
         )
-    if not re.search(r"resolve_can_perhead128_wo\s*\(\s*\)", single_blk):
-        findings.append(Finding("R3_SEAMS_Q4_HIP_MISSING_CAN_PH128", "seams_qwen4.cpp [HIP] single-seq GDN missing resolve_can_perhead128_wo()"))
-    if not re.search(r"can_ph128\s*\(\s*b\.wo\.p\s*,", single_blk):
-        findings.append(Finding("R3_SEAMS_Q4_HIP_MISSING_CAN_CALL", "seams_qwen4.cpp [HIP] single-seq GDN missing can_ph128(b.wo.p, ...) gate"))
-    if not re.search(r"arm_ph128\s*\(\s*e->gated_\s*,\s*e->q8_\s*,", single_blk):
-        findings.append(
-            Finding(
-                "R3_SEAMS_Q4_HIP_MISSING_ARM_PH128",
-                "seams_qwen4.cpp [HIP] single-seq GDN unlocked use_ph128 without arm_ph128(e->gated_, e->q8_, ...) -> garbage wo input!",
+    if re.search(r"\bq4_ph128_decide\s*\(", single_blk):
+        decide_fn = extract_function_def(sq4_hip, "q4_ph128_decide") or ""
+        if not re.search(r"resolve_can_perhead128_wo\s*\(\s*\)", decide_fn):
+            findings.append(Finding("R3_SEAMS_Q4_HIP_MISSING_CAN_PH128", "seams_qwen4.cpp [HIP] q4_ph128_decide missing resolve_can_perhead128_wo()"))
+        if not re.search(r"can_ph128\s*\(\s*b\.wo\.p\s*,", decide_fn):
+            findings.append(Finding("R3_SEAMS_Q4_HIP_MISSING_CAN_CALL", "seams_qwen4.cpp [HIP] q4_ph128_decide missing can_ph128(b.wo.p, ...) gate"))
+        if not re.search(r"q4_ph128_decide\s*\([\s\S]{0,220}?raw_wo_q8\s*==\s*nullptr", single_blk) or not re.search(r"q4_ph128_decide\s*\([\s\S]{0,220}?,\s*16\s*\)", single_blk):
+            findings.append(Finding("R3_SEAMS_Q4_HIP_MISSING_CAN_CALL", "seams_qwen4.cpp [HIP] single-seq q4_ph128_decide missing raw_wo_q8==nullptr or max_rows=16"))
+        if not re.search(r"\bph128\.arm\s*\(\s*e->gated_\s*,\s*e->q8_\s*,", single_blk) or not re.search(r"resolve_arm_pending_perhead128\s*\(\s*\)", decide_fn):
+            findings.append(
+                Finding(
+                    "R3_SEAMS_Q4_HIP_MISSING_ARM_PH128",
+                    "seams_qwen4.cpp [HIP] single-seq GDN unlocked use_ph128 without ph128.arm(e->gated_, e->q8_, ...) -> garbage wo input!",
+                )
             )
-        )
-    if not re.search(r"e->v_heads_\s*\*\s*e->s_dim_\s*==\s*int\s*\(\s*b\.wo\.n_in\s*\)", single_blk):
-        findings.append(Finding("R3_SEAMS_Q4_HIP_MISSING_DIM_GUARD", "seams_qwen4.cpp [HIP] single-seq GDN missing v_heads*s_dim == b.wo.n_in guard"))
+        if not re.search(r"e->v_heads_\s*\*\s*e->s_dim_\s*!=\s*int\s*\(\s*b\.wo\.n_in\s*\)", decide_fn):
+            findings.append(Finding("R3_SEAMS_Q4_HIP_MISSING_DIM_GUARD", "seams_qwen4.cpp [HIP] q4_ph128_decide missing v_heads*s_dim == b.wo.n_in guard"))
+    else:
+        if not re.search(r"resolve_can_perhead128_wo\s*\(\s*\)", single_blk):
+            findings.append(Finding("R3_SEAMS_Q4_HIP_MISSING_CAN_PH128", "seams_qwen4.cpp [HIP] single-seq GDN missing resolve_can_perhead128_wo()"))
+        if not re.search(r"can_ph128\s*\(\s*b\.wo\.p\s*,", single_blk):
+            findings.append(Finding("R3_SEAMS_Q4_HIP_MISSING_CAN_CALL", "seams_qwen4.cpp [HIP] single-seq GDN missing can_ph128(b.wo.p, ...) gate"))
+        if not re.search(r"arm_ph128\s*\(\s*e->gated_\s*,\s*e->q8_\s*,", single_blk):
+            findings.append(
+                Finding(
+                    "R3_SEAMS_Q4_HIP_MISSING_ARM_PH128",
+                    "seams_qwen4.cpp [HIP] single-seq GDN unlocked use_ph128 without arm_ph128(e->gated_, e->q8_, ...) -> garbage wo input!",
+                )
+            )
+        if not re.search(r"e->v_heads_\s*\*\s*e->s_dim_\s*==\s*int\s*\(\s*b\.wo\.n_in\s*\)", single_blk):
+            findings.append(Finding("R3_SEAMS_Q4_HIP_MISSING_DIM_GUARD", "seams_qwen4.cpp [HIP] single-seq GDN missing v_heads*s_dim == b.wo.n_in guard"))
 
     # Zero MUSA-only symbol leaks in HIP_CXX_HOST single-seq block & whole file
     forbidden_musa_syms = (
@@ -2194,7 +2252,9 @@ def audit_r3_perhead128_and_seams_qwen4(u4_src: str, seams_q4_src: str) -> List[
         ob_m = sq4_musa.find("{", bs_m)
         cb_m = find_balanced(sq4_musa, ob_m, "{", "}")
         m_blk = sq4_musa[ob_m:cb_m + 1] if cb_m > ob_m else ""
-        if "arm_ph128(" not in m_blk or "can_ph128(" not in m_blk:
+        has_legacy = "arm_ph128(" in m_blk and "can_ph128(" in m_blk
+        has_decide = "q4_ph128_decide(" in m_blk and "ph128.arm(" in m_blk
+        if not (has_legacy or has_decide):
             findings.append(Finding("R3_SEAMS_Q4_MUSA_REGRESSION", "MUSA_CXX_HOST lost can_ph128/arm_ph128"))
 
     return findings
@@ -2776,7 +2836,7 @@ bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead
     const bool hip_nin_ok = ((w.n_in >= 1024 && w.n_in <= 2048 && (w.n_in & 255) == 0) || w.n_in == 4096);
     if (px.n_in != w.n_in || !hip_nin_ok || px.rows < 1 || px.rows > 16) return false;
 #else
-    if (px.n_in != w.n_in || (w.n_in != 2048 && w.n_in != 4096) || px.rows < 1 || px.rows > 8) return false;
+    if (px.n_in != w.n_in || (w.n_in != 2048 && w.n_in != 4096) || px.rows < 1 || px.rows > 16) return false;
 #endif
     const int n_pad = (w.n_out_padded > 0) ? w.n_out_padded : w.n_out;
     if (!imma_u4_eligible_shape(w.n_in, n_pad) || n_pad < w.n_out || n_pad < 1024 || n_pad > 4096) return false;
@@ -2804,14 +2864,14 @@ bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead
     if (px.rows > 8) return false;
 #endif
     const unsigned blocks8 = unsigned(n_pad >> 3);
-    if (px.rows <= 2) {
-        imma_u4_c64_perhead128_256cta_rN_kernel<2><<<blocks8, 256, 0, st>>>(
-            w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
-    } else if (px.rows <= 4) {
+    if (px.rows <= 4) {
         imma_u4_c64_perhead128_256cta_rN_kernel<4><<<blocks8, 256, 0, st>>>(
             w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
-    } else {
+    } else if (px.rows <= 8) {
         imma_u4_c64_perhead128_256cta_rN_kernel<8><<<blocks8, 256, 0, st>>>(
+            w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
+    } else {
+        imma_u4_c64_perhead128_256cta_rN_kernel<16><<<blocks8, 256, 0, st>>>(
             w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
     }
     return true;

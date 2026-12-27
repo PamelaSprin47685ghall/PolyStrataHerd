@@ -35,6 +35,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 GM_SRC = REPO_ROOT / "features" / "grouped-moe" / "src"
+HERD_CORE_INC = REPO_ROOT / "features" / "core" / "include"
 UPSTREAM_INC = REPO_ROOT / "third_party" / "upstream" / "engine" / "include"
 HIP_COMPAT_INC = UPSTREAM_INC / "strata" / "hip_compat"
 
@@ -223,6 +224,7 @@ R1_CPP_TEMPLATE = r"""
 #define STRATA_USE_HIP 1
 #define __HIP_PLATFORM_AMD__ 1
 #include "musa_sym_tp3.hpp"
+#include <herd/env.hpp>
 
 using namespace herd::grouped_moe;
 
@@ -464,7 +466,7 @@ def run_r1_live_cct(hpp_src: str) -> List[Finding]:
         bin_p = td_p / "r1_cct"
         cpp_p.write_text(R1_CPP_TEMPLATE)
         cp = subprocess.run(
-            ["g++", "-std=c++20", "-O2", "-fsanitize=address,undefined", f"-I{td_p}", str(cpp_p), "-o", str(bin_p)],
+            ["g++", "-std=c++20", "-O2", "-fsanitize=address,undefined", f"-I{td_p}", f"-I{HERD_CORE_INC}", str(cpp_p), "-o", str(bin_p)],
             capture_output=True, text=True, timeout=45,
         )
         if cp.returncode != 0:
@@ -693,6 +695,7 @@ R3_CPP_HARNESS = r"""
 #define STRATA_USE_HIP 1
 #define __HIP_PLATFORM_AMD__ 1
 #include "musa_sym_tp3.hpp"
+#include <herd/env.hpp>
 
 using namespace herd::grouped_moe;
 
@@ -1478,7 +1481,7 @@ def run_r3_live_3rank_256t_sim(hpp_src: str, hip_src: str, sanitize: bool = True
         src_p = td_p / "sim_tp3.cpp"
         bin_p = td_p / "sim_tp3"
         src_p.write_text(cpp)
-        cmd = ["g++", "-std=c++20", "-O2", "-ffp-contract=off", "-pthread", f"-I{td_p}", str(src_p), "-o", str(bin_p)]
+        cmd = ["g++", "-std=c++20", "-O2", "-ffp-contract=off", "-pthread", f"-I{td_p}", f"-I{HERD_CORE_INC}", str(src_p), "-o", str(bin_p)]
         if sanitize:
             cmd.insert(5, "-fsanitize=address,undefined")
         cp = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
@@ -1577,7 +1580,7 @@ def run_r4_live_gfx1030_isa(hip_path: Path) -> Tuple[List[Finding], Dict[str, Is
         cmd = [
             str(hipcc), "-O3", "-std=c++20", "--offload-arch=gfx1030", "-S", "--cuda-device-only",
             "-DSTRATA_USE_HIP", "-D__HIP_PLATFORM_AMD__",
-            f"-I{HIP_COMPAT_INC}", f"-I{UPSTREAM_INC}", f"-I{GM_SRC}",
+            f"-I{HIP_COMPAT_INC}", f"-I{UPSTREAM_INC}", f"-I{GM_SRC}", f"-I{HERD_CORE_INC}",
             str(hip_path), "-o", str(out_s),
         ]
         cp = subprocess.run(cmd, capture_output=True, text=True, timeout=180)

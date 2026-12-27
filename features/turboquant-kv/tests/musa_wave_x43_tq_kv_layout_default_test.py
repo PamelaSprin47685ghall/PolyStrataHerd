@@ -232,9 +232,9 @@ class TqKvLayoutDefaultStaticTest(unittest.TestCase):
         cls.src = read_src()
 
     def test_r1_parse_site_and_default(self) -> None:
-        # preflight 签名 :634 之后、首行 getenv :635（2026-12-17 grep 锁定）。
-        self.assertEqual(line_of(self.src, "void preflight() {"), 634)
-        self.assertEqual(line_of(self.src, GETENV_ANCHOR), 635)
+        # preflight 签名 :636 之后、首行 getenv :637（2026-12-27 grep 复核）。
+        self.assertEqual(line_of(self.src, "void preflight() {"), 636)
+        self.assertEqual(line_of(self.src, GETENV_ANCHOR), 637)
         self.assertIn(DEFAULT_ANCHOR, self.src)
         self.assertLess(line_of(self.src, GETENV_ANCHOR),
                         line_of(self.src, 'if (!std::strcmp(layout_name, "none"))'))

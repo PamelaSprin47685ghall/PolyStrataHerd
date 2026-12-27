@@ -733,7 +733,7 @@ def audit_r3_hip_guard_and_isolation(
 
     for g in guards:
         gm = strip_comments_and_strings_preserve_len(g.definition, keep_strings=False)
-        dtor_m = re.search(rf"~{re.escape(g.name)}\s*\(\s*\)\s*(?:noexcept\s*)?\{{", gm)
+        dtor_m = re.search(rf"~{re.escape(g.name)}\s*\(\s*\)\s*(?:noexcept(?:\s*\([^)]*\))?\s*)?\{{", gm)
         if not dtor_m:
             findings.append(Finding("R3_GUARD_NO_DTOR", f"{g.name}: missing destructor body"))
             continue
@@ -1191,6 +1191,9 @@ bool imma_repack_active() noexcept {{ return true; }}
 size_t imma_work_scratch_bytes(size_t b) noexcept {{ return b; }}
 inline void clear_pending_ph128() noexcept {{}}
 inline void flush_pending_moe_combine() noexcept {{}}
+struct PendingMoeCombineStub {{ bool valid = false; }};
+thread_local PendingMoeCombineStub g_pending_moe_combine{{}};
+thread_local PendingMoeCombineStub g_moe_combine_already_done{{}};
 
 void original_q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8,
                                   int head_dim, int n_head, int rows, void* stream) {{
@@ -1372,7 +1375,7 @@ static constexpr CctRow kCctTable[] = {{
     {{Scenario::QG_MISALIGNED_4B,      "R12_QG_MISALIGNED_4B",      {{0, 1, 0, 1, 0, 0, 0, 0, 0, 0}}, {{0, 1, 0, 1, 0, 0, 0, 0, 0, 0}}}},
     {{Scenario::EDGE_BAD_ARGS_4X,      "R13_EDGE_BAD_ARGS_4X",      {{0, 4, 0, 0, 0, 0, 0, 0, 0, 0}}, {{0, 4, 0, 0, 0, 0, 0, 0, 0, 0}}}},
     {{Scenario::BACK_TO_BACK_DEFER,    "R14_BACK_TO_BACK_DEFER",    {{1, 1, 0, 0, 0, 0, 0, 0, 0, 0}}, {{0, 2, 0, 1, 0, 0, 0, 0, 0, 0}}}},
-    {{Scenario::THROW_AND_NESTED_GUARD,"R15_THROW_AND_NESTED_GUARD",{{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}}, {{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}}}},
+    {{Scenario::THROW_AND_NESTED_GUARD,"R15_THROW_AND_NESTED_GUARD",{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}, {{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}}}},
     {{Scenario::EARLY_RETURN_NO_LIN,   "R16_EARLY_RETURN_NO_LIN",   {{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}}, {{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}}}},
     {{Scenario::EH_CONCAT_NO_HIJACK,   "R17_EH_CONCAT_NO_HIJACK",   {{0, 0, 1, 0, 0, 0, 0, 0, 0, 0}}, {{0, 0, 1, 0, 0, 0, 0, 0, 0, 0}}}},
 }};

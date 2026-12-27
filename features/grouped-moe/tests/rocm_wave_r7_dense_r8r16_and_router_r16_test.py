@@ -597,12 +597,22 @@ def _audit_dense_kernel_and_dispatch(
             near = L.context_before[-600:]
             has_r9 = bool(re.search(r"\b(?:rows|cx\.rows)\s*(?:>=\s*9|>\s*8)\b", near))
             has_k2048 = bool(re.search(r"\b(?:n_in|w\.n_in|k)\s*<=\s*2048\b", near))
+            # Wave R20-2A single-launch wo_r16_mode==1 uses grid(n_pad/32, 1u) with <128,true,16,512>.
+            is_single_launch_wo = (
+                L.threads == 128
+                and L.r == 16
+                and L.sx_stride == 512
+                and bool(re.search(r"\bwo_r16_mode\s*==\s*1\b", near))
+                and bool(re.search(r",\s*1u\s*\)", L.grid_expr + near))
+            )
             has_npad = bool(
                 re.search(r"\bn_pad\s*>=\s*(?:2048|16384)\b", near)
                 or re.search(r"\(\s*n_pad\s*/\s*64\s*\)\s*>=\s*(?:32|256)\b", near)
+                or (is_single_launch_wo and re.search(r"\bn_pad\s*>=\s*1024\b", near))
             )
             has_y16 = bool(
                 re.search(r"\(\s*(?:rows|cx\.rows)\s*\+\s*15\s*\)\s*(?:/\s*16|>>\s*4)", near + L.grid_expr)
+                or is_single_launch_wo
             )
             if not (has_r9 and has_k2048 and has_npad):
                 findings.append(
@@ -1724,11 +1734,11 @@ class RocmWaveR7DenseR8R16AndRouterR16Test(unittest.TestCase):
         u4_isa_errs = compile_and_audit_gfx1030_isa(
             SRC_U4_EXP,
             [
-                ("U4_fw<256,true,16,512>",  r"imma_u4_c64_fw_rN_kernelILi256ELb1ELi16ELi512EE"),
-                ("U4_fw<256,true,8,512>",   r"imma_u4_c64_fw_rN_kernelILi256ELb1ELi8ELi512EE"),
-                ("U4_fw<256,true,8,1024>",  r"imma_u4_c64_fw_rN_kernelILi256ELb1ELi8ELi1024EE"),
-                ("U4_fw<256,true,4,512>",   r"imma_u4_c64_fw_rN_kernelILi256ELb1ELi4ELi512EE"),
-                ("U4_fw<128,true,4,512>",   r"imma_u4_c64_fw_rN_kernelILi128ELb1ELi4ELi512EE"),
+                ("U4_fw<256,true,16,512>",  r"imma_u4_c64_fw_rN_kernelILi256ELb1ELi16ELi512ELb[01]EE"),
+                ("U4_fw<256,true,8,512>",   r"imma_u4_c64_fw_rN_kernelILi256ELb1ELi8ELi512ELb[01]EE"),
+                ("U4_fw<256,true,8,1024>",  r"imma_u4_c64_fw_rN_kernelILi256ELb1ELi8ELi1024ELb[01]EE"),
+                ("U4_fw<256,true,4,512>",   r"imma_u4_c64_fw_rN_kernelILi256ELb1ELi4ELi512ELb[01]EE"),
+                ("U4_fw<128,true,4,512>",   r"imma_u4_c64_fw_rN_kernelILi128ELb1ELi4ELi512ELb[01]EE"),
                 ("SharedGU<true,8>",        r"imma_u4_shared_gu_swiglu_fw128_r4_kernelILb1ELi8EE"),
                 ("SharedGU<false,8>",       r"imma_u4_shared_gu_swiglu_fw128_r4_kernelILb0ELi8EE"),
                 ("SharedGU<true,4>",        r"imma_u4_shared_gu_swiglu_fw128_r4_kernelILb1ELi4EE"),
@@ -1739,13 +1749,13 @@ class RocmWaveR7DenseR8R16AndRouterR16Test(unittest.TestCase):
         repack_isa_errs = compile_and_audit_gfx1030_isa(
             SRC_REPACK,
             [
-                ("U8_fw<256,true,16,512>",  r"imma_u8_c64_fw_rN_kernelILi256ELb1ELi16ELi512EE"),
-                ("U8_fw<256,true,8,512>",   r"imma_u8_c64_fw_rN_kernelILi256ELb1ELi8ELi512EE"),
-                ("U8_fw<256,true,8,1024>",  r"imma_u8_c64_fw_rN_kernelILi256ELb1ELi8ELi1024EE"),
-                ("U8_fw<128,true,8,512>",   r"imma_u8_c64_fw_rN_kernelILi128ELb1ELi8ELi512EE"),
-                ("U8_fw<128,true,8,1024>",  r"imma_u8_c64_fw_rN_kernelILi128ELb1ELi8ELi1024EE"),
-                ("RouterFast<true,4>",      r"imma_u8_router_shgate_fast_rN_kernelILb1ELi4EE"),
-                ("RouterFast<false,4>",     r"imma_u8_router_shgate_fast_rN_kernelILb0ELi4EE"),
+                ("U8_fw<256,true,16,512>",  r"imma_u8_c64_fw_rN_kernelILi256ELb1ELi16ELi512ELb[01]EE"),
+                ("U8_fw<256,true,8,512>",   r"imma_u8_c64_fw_rN_kernelILi256ELb1ELi8ELi512ELb[01]EE"),
+                ("U8_fw<256,true,8,1024>",  r"imma_u8_c64_fw_rN_kernelILi256ELb1ELi8ELi1024ELb[01]EE"),
+                ("U8_fw<128,true,8,512>",   r"imma_u8_c64_fw_rN_kernelILi128ELb1ELi8ELi512ELb[01]EE"),
+                ("U8_fw<128,true,8,1024>",  r"imma_u8_c64_fw_rN_kernelILi128ELb1ELi8ELi1024ELb[01]EE"),
+                ("RouterFast<true,4>",      r"imma_u8_router_shgate_fast_rN_kernelILb1ELi4ELb[01]ELb[01]EE"),
+                ("RouterFast<false,4>",     r"imma_u8_router_shgate_fast_rN_kernelILb0ELi4ELb[01]ELb[01]EE"),
             ],
         )
         self.assertEqual(

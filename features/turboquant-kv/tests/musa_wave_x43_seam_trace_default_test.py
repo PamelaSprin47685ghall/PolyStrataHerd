@@ -51,12 +51,12 @@ GETENV_EXPR = 'std::getenv("HERD_SEAM_TRACE")'
 
 # 现场基线（编写时实测；行号以 grep 为准，此处以站点原文清单写死，
 # 行号断言用集合相等，增删站点即红，须人工复核后更新基线）。
-BASELINE_LINES = [230, 385, 421, 501, 523, 669, 871, 926, 973, 1540,
-                  2319, 2448, 2571, 3119, 3351, 3580, 3661]
+BASELINE_LINES = [232, 387, 423, 503, 525, 672, 874, 929, 993, 1602,
+                  2417, 2546, 2669, 3261, 3493, 3722, 3817]
 BASELINE_COUNT = 17
 # 形态分类基线：直接真值 12 / static !=nullptr 4 / 否定守卫 1。
-BASELINE_STATIC = [871, 926, 1540, 3119]
-BASELINE_NEGATED = [230]
+BASELINE_STATIC = [874, 929, 1602, 3261]
+BASELINE_NEGATED = [232]
 
 # CCT 语义表：(env值None=unset, 期望开/关)
 # 存在性判据：仅 unset 关；"" 与任意非空串（含 "0"）皆开。
@@ -124,19 +124,19 @@ class TestSeamTraceAnchors(unittest.TestCase):
         # 逐字锁定代表性消费门控比较式（ON->trace fprintf/return 跳过；
         # OFF->静默无痕，两路一句话锁定，不验执行）
         verbatim = {
-            230: 'if (!std::getenv("HERD_SEAM_TRACE")) return;' in by_line[230],
+            232: 'if (!std::getenv("HERD_SEAM_TRACE")) return;' in by_line[232],
             671: False,  # 占位禁用（见下精确行）
         }
-        self.assertTrue(verbatim[230], by_line[230])
-        self.assertEqual(by_line[871],
+        self.assertTrue(verbatim[232], by_line[232])
+        self.assertEqual(by_line[874],
                          'static const bool trace = std::getenv("HERD_SEAM_TRACE") != nullptr;')
-        self.assertEqual(by_line[926],
+        self.assertEqual(by_line[929],
                          'static const bool trace = std::getenv("HERD_SEAM_TRACE") != nullptr;')
-        self.assertIn("if (std::getenv(\"HERD_SEAM_TRACE\"))", by_line[669])
+        self.assertIn("if (std::getenv(\"HERD_SEAM_TRACE\"))", by_line[672])
         self.assertIn("if (std::getenv(\"HERD_SEAM_TRACE\") && hits[prefill]++ < 4)",
-                      by_line[3351])
+                      by_line[3493])
         self.assertIn("herd_cuda_turboquant_diagnostic && std::getenv(\"HERD_SEAM_TRACE\")",
-                      by_line[385])
+                      by_line[387])
         # 消费点计数：static 4 站结果名为 trace 且后续以 if(trace)/if(!trace) 门控
         text = SRC.read_text()
         self.assertGreaterEqual(text.count("static const bool trace ="), 4)

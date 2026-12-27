@@ -543,8 +543,17 @@ def audit_r2_contract(hip_dev_src: str, hip_host_src: str) -> List[Finding]:
         findings.append(Finding("R2_MISSING_QUARTER_SCALE", f"{kname}: expected >=2 `* 0.25f` scalings"))
     if "0x80808080u" not in body_k:
         findings.append(Finding("R2_NO_OOB_NEUTRAL_FILL", f"{kname}: missing `0x80808080u` OOB neutral fill"))
-    if not ("__shfl_xor_sync" in body_k or "__shfl_xor" in body_k):
-        findings.append(Finding("R2_NO_WAVE32_SHFL", f"{kname}: missing Wave32 shuffle reduction"))
+    has_wave32_shfl = ("__shfl_xor_sync" in body_k or "__shfl_xor" in body_k)
+    # Wave X56 O-12 (8b66bb7) intentionally replaced Wave32 __shfl_xor_sync with a 0-shfl
+    # SMEM tree reduction (verified by musa_wave_x56_o12_asym_r2_test.py on both 128cta/64cta).
+    has_o12_smem_tree = (
+        "s_red_f" in body_k
+        and "s_red_i" in body_k
+        and all(f"s_red_f[lane + {off}]" in body_k for off in (16, 8, 4, 2))
+        and "__syncthreads()" in body_k
+    )
+    if not (has_wave32_shfl or has_o12_smem_tree):
+        findings.append(Finding("R2_NO_WAVE32_SHFL", f"{kname}: missing Wave32 shuffle or O-12 SMEM tree reduction"))
 
     # 3) Strictly CTA-0 guarded writes to out_inj and gr_lo (prevent 64-CTA race!)
     if not _check_cta0_guarded_write(body_k, "out_inj"):
@@ -707,6 +716,7 @@ LIVE_CPP_HEADER = r"""
 #define __host__
 #define __forceinline__ inline
 #define __launch_bounds__(a, b)
+#define HERD_GR_64CTA_VGPR64
 #define __restrict__
 #define __HIP_DEVICE_COMPILE__ 1
 #define STRATA_USE_HIP 1

@@ -827,17 +827,17 @@ def audit_r3_gr_r16_source(src: str, fname: str = "imma_gr_u4_asym.hip") -> List
             )
         is_2pass = bool(
             re.search(
-                r"constexpr\s+int\s+kPasses\s*=\s*(?:\(\s*R\s*>=\s*8\s*\)\s*\?\s*2\s*:\s*1|\(\s*R\s*==\s*16\s*\)\s*\?\s*2\s*:\s*(?:\(\s*\(\s*R\s*==\s*8\s*\)\s*\?\s*2\s*:\s*R\s*\)|R))\s*;",
+                r"constexpr\s+int\s+kPasses\s*=\s*(?:\(\s*R\s*>=\s*8\s*\)\s*\?\s*2\s*:\s*1|\(\s*R\s*==\s*16\s*\)\s*\?\s*2\s*:\s*(?:\(\s*\(\s*R\s*==\s*8\s*\)\s*\?\s*2\s*:\s*(?:R|1)\s*\)|R))\s*;",
                 down_body,
             )
         )
         if not re.search(
-            r"constexpr\s+int\s+kPasses\s*=\s*(?:\(\s*R\s*>=\s*8\s*\)\s*\?\s*2\s*:\s*1|\(\s*R\s*==\s*16\s*\)\s*\?\s*(?:8|2)\s*:\s*(?:\(\s*\(\s*R\s*==\s*8\s*\)\s*\?\s*2\s*:\s*R\s*\)|R))\s*;",
+            r"constexpr\s+int\s+kPasses\s*=\s*(?:\(\s*R\s*>=\s*8\s*\)\s*\?\s*2\s*:\s*1|\(\s*R\s*==\s*16\s*\)\s*\?\s*(?:8|2)\s*:\s*(?:\(\s*\(\s*R\s*==\s*8\s*\)\s*\?\s*2\s*:\s*(?:R|1)\s*\)|R))\s*;",
             down_body,
         ):
             findings.append(Finding("R3_DOWN_R16_KPASSES", fname, "down kernel kPasses must preserve R>=8 2-pass and R<=4 1-pass/R formulas"))
         if not re.search(
-            r"constexpr\s+int\s+kStride\s*=\s*(?:\(\s*R\s*>=\s*8\s*\)\s*\?\s*256\s*:\s*512|\(\s*R\s*==\s*16\s*\)\s*\?\s*(?:64|256)\s*:\s*(?:\(\s*\(\s*R\s*==\s*8\s*\)\s*\?\s*256\s*:\s*\(\s*512\s*/\s*R\s*\)\s*\)|\(\s*512\s*/\s*R\s*\)))\s*;",
+            r"constexpr\s+int\s+kStride\s*=\s*(?:\(\s*R\s*>=\s*8\s*\)\s*\?\s*256\s*:\s*512|\(\s*R\s*==\s*16\s*\)\s*\?\s*(?:64|256)\s*:\s*(?:\(\s*\(\s*R\s*==\s*8\s*\)\s*\?\s*256\s*:\s*(?:\(\s*512\s*/\s*R\s*\)|512)\s*\)|\(\s*512\s*/\s*R\s*\)))\s*;",
             down_body,
         ):
             findings.append(Finding("R3_DOWN_R16_KSTRIDE", fname, "down kernel kStride must preserve R>=8 256 and R<=4 512/(512/R) formulas"))
@@ -976,7 +976,8 @@ def audit_r3_gr_r16_source(src: str, fname: str = "imma_gr_u4_asym.hip") -> List
         # Guard must specifically protect the main 4-launch (stage1_b/stage2_b -> R=16) path,
         # NOT be masked by the earlier `fused2_on` (rows in {1, 2}) check!
         p_stage2 = disp_hip.find("stage2_b")
-        p_down16 = disp_hip.find("imma_gr_down_u4_asym_rN_kernel<G, 16>")
+        m_down16 = re.search(r"imma_gr_down_u4_asym_rN_kernel\s*<\s*G(?:_DOWN)?\s*,\s*16\s*>", disp_hip)
+        p_down16 = m_down16.start() if m_down16 else -1
         main_guard_slice = disp_hip[p_stage2:p_down16] if (p_stage2 >= 0 and p_down16 > p_stage2) else ""
         if not re.search(r"if\s*\(\s*need_b\s*>\s*work_bytes\s*\)\s*return\s+false\s*;", main_guard_slice):
             findings.append(
@@ -986,11 +987,11 @@ def audit_r3_gr_r16_source(src: str, fname: str = "imma_gr_u4_asym.hip") -> List
                     "dispatch_gr_fused_g main R=16 path (between stage2_b and down<G,16>) missing `if (need_b > work_bytes) return false;`",
                 )
             )
-        if not re.search(r"if\s*\(\s*rows\s*>=\s*9\s*\)\s*\{[^}]*imma_gr_down_u4_asym_rN_kernel\s*<\s*G\s*,\s*16\s*>", disp_hip, flags=re.S):
+        if not re.search(r"if\s*\(\s*rows\s*>=\s*9\s*\)\s*\{[^}]*imma_gr_down_u4_asym_rN_kernel\s*<\s*G(?:_DOWN)?\s*,\s*16\s*>", disp_hip, flags=re.S):
             findings.append(
                 Finding("R3_HOST_DISPATCH_DOWN_R16", fname, "dispatch_gr_fused_g missing HIP `rows >= 9` -> down `<G, 16>` dispatch")
             )
-        if not re.search(r"if\s*\(\s*rows\s*>=\s*9\s*\)\s*\{[^}]*launch_gr_up_kernel\s*<\s*G\s*,\s*16\s*>", disp_hip, flags=re.S):
+        if not re.search(r"if\s*\(\s*rows\s*>=\s*9\s*\)\s*\{[^}]*launch_gr_up_kernel\s*<\s*G(?:_UP)?\s*,\s*16\s*>", disp_hip, flags=re.S):
             findings.append(
                 Finding("R3_HOST_DISPATCH_UP_R16", fname, "dispatch_gr_fused_g missing HIP `rows >= 9` -> up `<G, 16>` dispatch")
             )
@@ -998,7 +999,7 @@ def audit_r3_gr_r16_source(src: str, fname: str = "imma_gr_u4_asym.hip") -> List
     if disp_musa is None:
         findings.append(Finding("R3_MUSA_NO_R16_DISPATCH_MISSING", fname, "dispatch_gr_fused_g missing in MUSA_DEVICE"))
     else:
-        if re.search(r"<\s*G\s*,\s*16\s*>", disp_musa):
+        if re.search(r"<\s*G(?:_DOWN)?\s*,\s*16\s*>", disp_musa):
             findings.append(
                 Finding("R3_MUSA_NO_R16_LEAK", fname, "R=16 kernel instantiation `<G, 16>` leaked into MUSA_DEVICE dispatch_gr_fused_g")
             )
@@ -2607,7 +2608,7 @@ int main() {{
                 live_gr,
                 audit_r3_gr_r16_source,
                 sub_once(
-                    r"#if\s+defined\(STRATA_USE_HIP\)\s*\|\|\s*defined\(__HIP_PLATFORM_AMD__\)\s*\n(\s*if\s*\(\s*rows\s*>=\s*9\s*\)\s*\{\s*\n\s*imma_gr_down_u4_asym_rN_kernel<G,\s*16>)",
+                    r"#if\s+defined\(STRATA_USE_HIP\)\s*\|\|\s*defined\(__HIP_PLATFORM_AMD__\)\s*\n(\s*if\s*\(\s*rows\s*>=\s*9\s*\)\s*\{\s*\n\s*imma_gr_down_u4_asym_rN_kernel<G(?:_DOWN)?,\s*16>)",
                     r"#if 1\n\1",
                 ),
                 "R3_MUSA_NO_R16",

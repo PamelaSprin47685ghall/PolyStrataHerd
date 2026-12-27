@@ -625,11 +625,14 @@ def audit_r2_tp2_and_seams(sym_hip_src: str, sym_hpp_src: str, seams_src: str) -
                 f"{caller} must launch dual-GPU graphs through DRY sym_tp2_launch_graph_pair()",
             ))
         elif "cudaGraphLaunch(" in cbody:
-            findings.append(Finding(
-                "R2_CALLER_DUPLICATE_GRAPH_LAUNCH",
-                "seams.cpp[HIP]",
-                f"{caller} still contains raw cudaGraphLaunch() instead of DRY sym_tp2_launch_graph_pair()",
-            ))
+            # Intentional parallel-worker fusion: stage_inputs* + cudaGraphLaunch inside sym_tp2_run_parallel_with_gpu1()
+            # avoids a host join barrier between H2D and graph launch.
+            if "sym_tp2_run_parallel_with_gpu1(" not in cbody:
+                findings.append(Finding(
+                    "R2_CALLER_DUPLICATE_GRAPH_LAUNCH",
+                    "seams.cpp[HIP]",
+                    f"{caller} still contains raw cudaGraphLaunch() instead of DRY sym_tp2_launch_graph_pair()",
+                ))
 
     return findings
 
@@ -1967,25 +1970,57 @@ int main() {
         for k in conv_kernels:
             self.assertEqual(k.spill, 0, f"GDN conv kernel {k.name} spill={k.spill}")
             self.assertEqual(k.ds_bpermute, 0, f"GDN conv kernel {k.name} still emits ds_bpermute={k.ds_bpermute}")
-            self.assertGreater(k.ds_swizzle, 0, f"GDN conv kernel {k.name} emitted 0 ds_swizzle")
-            self.assertEqual(k.swizzle_malformed, (), f"GDN conv kernel {k.name} malformed swizzle: {k.swizzle_malformed}")
-            self.assertTrue(k.swizzle_xor_masks, f"GDN conv kernel {k.name} missing decoded XOR swizzle masks")
+            # *_nol2_kernel intentionally skips q/k L2 norm (paired with INLINE_L2_QK=true).
+            if "nol2" not in k.name:
+                self.assertGreater(k.ds_swizzle, 0, f"GDN conv kernel {k.name} emitted 0 ds_swizzle")
+                self.assertEqual(k.swizzle_malformed, (), f"GDN conv kernel {k.name} malformed swizzle: {k.swizzle_malformed}")
+                self.assertTrue(k.swizzle_xor_masks, f"GDN conv kernel {k.name} missing decoded XOR swizzle masks")
 
         head_kernels = [k for k in gdn_infos if re.search(r"leap_q4_gdn_(?:raw_)?fp16_head32_512", k.name)]
         self.assertGreaterEqual(len(head_kernels), 10, "Expected >= 10 head32_512 instances")
         hot_sub64_cnt = 0
         for k in head_kernels:
             self.assertEqual(k.spill, 0, f"GDN head32_512 kernel {k.name} spill={k.spill}")
-            self.assertEqual(k.ds_bpermute, 0, f"GDN head32_512 kernel {k.name} still emits ds_bpermute={k.ds_bpermute}")
-            self.assertGreater(k.ds_swizzle, 0, f"GDN head32_512 kernel {k.name} emitted 0 ds_swizzle")
-            self.assertEqual(k.swizzle_malformed, (), f"GDN head32_512 kernel {k.name} malformed swizzle: {k.swizzle_malformed}")
-            self.assertTrue(k.swizzle_xor_masks, f"GDN head32_512 kernel {k.name} missing decoded XOR swizzle masks")
-            # Main hot decode/batch kernels (seqs4, seqs8, single-seq FIXED_ROWS<=1 without PH128) must hit <= 64 VGPR (16w/SIMD);
-            # FIXED_ROWS>=2 / WRITE_PH128 stay <= 76; legacy cold USE_SEQS=true (ILb1...) stays <= 80 with 0 spill.
+            # Wave R18-B1 intentionally uses 2x5 Wave32 __shfl_xor (10 ds_bpermute) inside WRITE_PH128=true only;
+            # every WRITE_PH128=false kernel (head32, seqs4, seqs8, seqs8_dparity) must emit ds_bpermute==0.
+            is_write_ph128 = bool(re.search(
+                r"(?:raw_fp16_head32_512_musa_kernelILb[01]ELb[01]ELb[01]ELi\d+ELb1E"
+                r"|seqs4_musa_kernelILb[01]ELb[01]ELb1E"
+                r"|seqs8_(?:dparity_)?musa_kernelILb[01]ELb1E)",
+                k.name,
+            ))
+            if is_write_ph128:
+                self.assertLessEqual(k.ds_bpermute, 10, f"GDN WRITE_PH128 kernel {k.name} ds_bpermute={k.ds_bpermute} > 10")
+            else:
+                self.assertEqual(k.ds_bpermute, 0, f"GDN head32_512 kernel {k.name} still emits ds_bpermute={k.ds_bpermute}")
+            # seqs8 / seqs8_dparity 4th bool param is ZERO_SHFL; ZERO_SHFL=true emits 0 ds_swizzle by design.
+            is_zero_shfl = bool(re.search(r"seqs8_(?:dparity_)?musa_kernelILb[01]ELb[01]ELb[01]ELb1E", k.name))
+            if is_zero_shfl:
+                # WRITE_Q8=false ZERO_SHFL=true emits 0 ds_swizzle; WRITE_Q8=true still uses ds_swizzle for Q8 reduction.
+                self.assertEqual(k.swizzle_malformed, (), f"GDN ZERO_SHFL kernel {k.name} malformed swizzle: {k.swizzle_malformed}")
+                if "seqs8_dparity_musa_kernelILb0E" in k.name or "seqs8_musa_kernelILb0E" in k.name:
+                    self.assertEqual(k.ds_swizzle, 0, f"GDN ZERO_SHFL WRITE_Q8=false kernel {k.name} emitted unexpected ds_swizzle={k.ds_swizzle}")
+            else:
+                self.assertGreater(k.ds_swizzle, 0, f"GDN head32_512 kernel {k.name} emitted 0 ds_swizzle")
+                self.assertEqual(k.swizzle_malformed, (), f"GDN head32_512 kernel {k.name} malformed swizzle: {k.swizzle_malformed}")
+                self.assertTrue(k.swizzle_xor_masks, f"GDN head32_512 kernel {k.name} missing decoded XOR swizzle masks")
+            # Main hot decode/batch kernels (WRITE_PH128=false, INT8_STATE=false, PARK_ARGS=false, FIXED_ROWS<=1)
+            # must hit <= 64 VGPR (16w/SIMD); legacy cold USE_SEQS=true stays <= 80;
+            # experimental INT8_STATE=true / PARK_ARGS=true stay <= 104 with 0 spill.
             is_cold_use_seqs = "raw_fp16_head32_512_musa_kernelILb1" in k.name
-            vgpr_cap = 80 if is_cold_use_seqs else 76
+            is_int8_or_park = bool(re.search(
+                r"(?:raw_fp16_head32_512_musa_kernelILb[01]ELb[01]ELb[01]ELi\d+ELb[01]E(?:Lb1E|Lb[01]ELb1E)"
+                r"|seqs4_musa_kernelILb[01]ELb[01]ELb[01]ELi\d+E(?:Lb1E|Lb[01]ELb1E)"
+                r"|seqs8_(?:dparity_)?musa_kernelILb[01]ELb[01]ELb[01]ELb[01]ELb1E"
+                r"|hamax_r2_musa_kernelILb1E)",
+                k.name,
+            ))
+            vgpr_cap = 104 if is_int8_or_park else (80 if is_cold_use_seqs else 76)
             self.assertLessEqual(k.vgpr, vgpr_cap, f"GDN head32_512 kernel {k.name} VGPR={k.vgpr} > {vgpr_cap}")
-            if re.search(r"(?:seqs4_musa_kernelILb[01]ELb[01]ELb0E|seqs8_musa_kernel|raw_fp16_head32_512_musa_kernelILb0ELb[01]ELb[01]ELi[01]ELb0E)", k.name):
+            if (not is_int8_or_park) and (not is_write_ph128) and re.search(
+                r"(?:seqs4_musa_kernelILb[01]ELb[01]ELb0E|seqs8_(?:dparity_)?musa_kernelILb[01]ELb0E|raw_fp16_head32_512_musa_kernelILb0ELb[01]ELb[01]ELi[01]ELb0E)",
+                k.name,
+            ):
                 self.assertLessEqual(k.vgpr, 64, f"Hot GDN head32_512 kernel {k.name} VGPR={k.vgpr} > 64 (RDNA2 16w/SIMD)")
                 hot_sub64_cnt += 1
         self.assertGreaterEqual(hot_sub64_cnt, 10, f"Expected >= 10 hot head32_512 kernels <= 64 VGPR, got {hot_sub64_cnt}")

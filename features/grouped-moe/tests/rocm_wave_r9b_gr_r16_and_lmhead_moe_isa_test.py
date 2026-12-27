@@ -1898,19 +1898,19 @@ class WaveR9BGrR16AndLmheadMoeIsaTest(unittest.TestCase):
             (
                 "M05_GR_R16_DROP_PREFETCH",
                 "GR",
-                _mutate_in_fn(GR_DOWN_NAME, r"uint4\s+(\w+)\s*=\s*wp\s*\[\s*0\s*\]\s*;", r"uint4 \1 = make_uint4(0u, 0u, 0u, 0u);"),
+                _mutate_in_fn(GR_DOWN_NAME, r"uint4\s+(\w+)\s*=\s*wp\s*\[\s*0\s*\]\s*;", r"uint4 \1 = make_uint4(0u, 0u, 0u, 0u);", count=0),
                 "R1_GR_R16_PREFETCH",
             ),
             (
                 "M06_GR_R16_USE_SMEM_REDUCE",
                 "GR",
-                _mutate_in_fn(GR_DOWN_NAME, r"(__shfl_xor_sync\s*\([^;]+;\s*)", r"gr_asym_reduce4_f_pair_smem(facc0, facc1, sm.sf);\n\1"),
+                _mutate_in_fn(GR_DOWN_NAME, r"(__shfl_xor_sync\s*\([^;]+;\s*)", r"gr_asym_reduce4_f_pair_smem(facc0, facc1, sm.sf);\n\1", count=0),
                 "R1_GR_R16_SHFL_REDUCE",
             ),
             (
                 "M07_GR_R16_DROP_SHFL_MASK2",
                 "GR",
-                _mutate_in_fn(GR_DOWN_NAME, r"__shfl_xor_sync\s*\(([^,]+),([^,]+),\s*2\s*\)", r"__shfl_xor_sync(\1,\2, 1)"),
+                _mutate_in_fn(GR_DOWN_NAME, r"__shfl_xor_sync\s*\(([^,]+),([^,]+),\s*2\s*\)", r"__shfl_xor_sync(\1,\2, 1)", count=0),
                 "R1_GR_R16_SHFL_REDUCE",
             ),
             (
@@ -1928,7 +1928,7 @@ class WaveR9BGrR16AndLmheadMoeIsaTest(unittest.TestCase):
             (
                 "M10_GR_BRANCH_B_CORRUPTED",
                 "GR",
-                _mutate_in_fn(GR_DOWN_NAME, r"\bgr_asym_dp_u8_u4\b", "gr_broken_tail_dp"),
+                _mutate_in_fn(GR_DOWN_NAME, r"\bgr_asym_dp_u8_u4\b", "gr_broken_tail_dp", count=0),
                 "R1_GR_BRANCH_B",
             ),
             (

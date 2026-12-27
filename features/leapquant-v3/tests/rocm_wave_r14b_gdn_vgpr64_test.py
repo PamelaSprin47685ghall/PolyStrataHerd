@@ -230,34 +230,34 @@ class IsaGateSpec:
 # Full 18 HIP-reachable + 6 companion WRITE_PH128=true Raw-FP16 512T kernel matrix.
 ISA_KERNEL_TABLE: Tuple[IsaGateSpec, ...] = (
     # ---- head32_512 single-seq (USE_SEQS=0), WRITE_PH128=false ----
-    IsaGateSpec("head32<S0,L0,Q0,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb0ELb0ELi0ELb0EE", False, False, False, False, True, 64),
-    IsaGateSpec("head32<S0,L0,Q1,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb0ELb1ELi0ELb0EE", False, False, True,  False, True, 64),
-    IsaGateSpec("head32<S0,L1,Q0,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi0ELb0EE", True,  False, False, False, True, 64),
-    IsaGateSpec("head32<S0,L1,Q1,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb1ELi0ELb0EE", True,  False, True,  False, True, 64),
-    IsaGateSpec("head32<S0,L1,Q0,F1,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi1ELb0EE", True,  False, False, False, True, 64),
-    IsaGateSpec("head32<S0,L1,Q0,F2,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi2ELb0EE", True,  False, False, False, True, 64),
-    IsaGateSpec("head32<S0,L1,Q0,F3,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi3ELb0EE", True,  False, False, False, True, 64),
-    IsaGateSpec("head32<S0,L1,Q0,F4,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi4ELb0EE", True,  False, False, False, True, 64),
+    IsaGateSpec("head32<S0,L0,Q0,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb0ELb0ELi0ELb0ELb0ELb0ELb0EE", False, False, False, False, True, 64),
+    IsaGateSpec("head32<S0,L0,Q1,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb0ELb1ELi0ELb0ELb0ELb0ELb0EE", False, False, True,  False, True, 64),
+    IsaGateSpec("head32<S0,L1,Q0,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi0ELb0ELb0ELb0ELb0EE", True,  False, False, False, True, 64),
+    IsaGateSpec("head32<S0,L1,Q1,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb1ELi0ELb0ELb0ELb0ELb0EE", True,  False, True,  False, True, 64),
+    IsaGateSpec("head32<S0,L1,Q0,F1,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi1ELb0ELb0ELb0ELb0EE", True,  False, False, False, True, 64),
+    IsaGateSpec("head32<S0,L1,Q0,F2,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi2ELb0ELb0ELb0ELb0EE", True,  False, False, False, True, 64),
+    IsaGateSpec("head32<S0,L1,Q0,F3,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi3ELb0ELb0ELb0ELb0EE", True,  False, False, False, True, 64),
+    IsaGateSpec("head32<S0,L1,Q0,F4,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi4ELb0ELb0ELb0ELb0EE", True,  False, False, False, True, 64),
     # ---- head32_512 multi-seq fallback (USE_SEQS=1, seqs>8), WRITE_PH128=false ----
-    IsaGateSpec("head32<S1,L0,Q0,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb1ELb0ELb0ELi0ELb0EE", False, False, False, False, True, 64),
-    IsaGateSpec("head32<S1,L0,Q1,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb1ELb0ELb1ELi0ELb0EE", False, False, True,  False, True, 64),
+    IsaGateSpec("head32<S1,L0,Q0,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb1ELb0ELb0ELi0ELb0ELb0ELb0ELb0EE", False, False, False, False, True, 64),
+    IsaGateSpec("head32<S1,L0,Q1,F0,P0>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb1ELb0ELb1ELi0ELb0ELb0ELb0ELb0EE", False, False, True,  False, True, 64),
     # ---- seqs4 (1..4 seqs), WRITE_PH128=false ----
-    IsaGateSpec("seqs4<Q0,L0,P0>", "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb0ELb0ELb0EE", False, False, False, False, True, 64),
-    IsaGateSpec("seqs4<Q1,L0,P0>", "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb1ELb0ELb0EE", False, False, True,  False, True, 64),
-    IsaGateSpec("seqs4<Q0,L1,P0>", "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb0ELb1ELb0EE", True,  True,  False, False, True, 64),
-    IsaGateSpec("seqs4<Q1,L1,P0>", "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb1ELb1ELb0EE", True,  True,  True,  False, True, 60),
+    IsaGateSpec("seqs4<Q0,L0,P0>", "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb0ELb0ELb0ELi0ELb0ELb0EE", False, False, False, False, True, 64),
+    IsaGateSpec("seqs4<Q1,L0,P0>", "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb1ELb0ELb0ELi0ELb0ELb0EE", False, False, True,  False, True, 64),
+    IsaGateSpec("seqs4<Q0,L1,P0>", "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb0ELb1ELb0ELi0ELb0ELb0EE", True,  True,  False, False, True, 64),
+    IsaGateSpec("seqs4<Q1,L1,P0>", "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb1ELb1ELb0ELi0ELb0ELb0EE", True,  True,  True,  False, True, 60),
     # ---- seqs8 (5..8 seqs / O-07 B=8), WRITE_PH128=false ----
-    IsaGateSpec("seqs8<Q0,L0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb0ELb0ELb0ELb0EE", False, False, False, False, True, 64),
-    IsaGateSpec("seqs8<Q1,L0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb1ELb0ELb0ELb0EE", False, False, True,  False, True, 64),
-    IsaGateSpec("seqs8<Q0,L1>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb0ELb0ELb1ELb0EE", True,  False, False, False, True, 64),
-    IsaGateSpec("seqs8<Q1,L1>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb1ELb0ELb1ELb0EE", True,  False, True,  False, True, 60),
+    IsaGateSpec("seqs8<Q0,L0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb0ELb0ELb0ELb0ELb0EE", False, False, False, False, True, 64),
+    IsaGateSpec("seqs8<Q1,L0>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb1ELb0ELb0ELb0ELb0EE", False, False, True,  False, True, 64),
+    IsaGateSpec("seqs8<Q0,L1>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb0ELb0ELb1ELb0ELb0EE", True,  False, False, False, True, 64),
+    IsaGateSpec("seqs8<Q1,L1>", "leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel", "ILb1ELb0ELb1ELb0ELb0EE", True,  False, True,  False, True, 60),
     # ---- Companion WRITE_PH128=true instantiations (seams_qwen4 sets use_ph128=false on HIP) ----
-    IsaGateSpec("head32<S0,L1,Q0,F0,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi0ELb1EE", True, False, False, True, False, None),
-    IsaGateSpec("head32<S0,L1,Q0,F1,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi1ELb1EE", True, False, False, True, False, None),
-    IsaGateSpec("head32<S0,L1,Q0,F2,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi2ELb1EE", True, False, False, True, False, None),
-    IsaGateSpec("head32<S0,L1,Q0,F3,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi3ELb1EE", True, False, False, True, False, None),
-    IsaGateSpec("head32<S0,L1,Q0,F4,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi4ELb1EE", True, False, False, True, False, None),
-    IsaGateSpec("seqs4<Q0,L1,P1>",        "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb0ELb1ELb1EE",       True, True,  False, True, False, None),
+    IsaGateSpec("head32<S0,L1,Q0,F0,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi0ELb1ELb0ELb0ELb0EE", True, False, False, True, False, None),
+    IsaGateSpec("head32<S0,L1,Q0,F1,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi1ELb1ELb0ELb0ELb0EE", True, False, False, True, False, None),
+    IsaGateSpec("head32<S0,L1,Q0,F2,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi2ELb1ELb0ELb0ELb0EE", True, False, False, True, False, None),
+    IsaGateSpec("head32<S0,L1,Q0,F3,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi3ELb1ELb0ELb0ELb0EE", True, False, False, True, False, None),
+    IsaGateSpec("head32<S0,L1,Q0,F4,P1>", "leap_q4_gdn_raw_fp16_head32_512_musa_kernel", "ILb0ELb1ELb0ELi4ELb1ELb0ELb0ELb0EE", True, False, False, True, False, None),
+    IsaGateSpec("seqs4<Q0,L1,P1>",        "leap_q4_gdn_fp16_head32_512_seqs4_musa_kernel", "ILb0ELb1ELb1ELi0ELb0ELb0EE",       True, True,  False, True, False, None),
 )
 
 
@@ -720,7 +720,9 @@ def audit_r2_arithmetic_and_launch_bounds(gdn_hip_src: str) -> List[Finding]:
         if re.search(r"__builtin_amdgcn_rcpf|rcpf_fast|__frcp_rn|__fdividef", fn_code):
             findings.append(Finding("R2_BARE_RCPF_FORBIDDEN", f"{fn_name} uses forbidden fast reciprocal/div"))
 
-    body_no_smem = re.sub(r"__shared__\s+[^;]+;", "", body)
+    body_no_smem = re.sub(r"__shared__\s+union\s*\{[^}]*\}\s*\w*\s*;", "", body, flags=re.S)
+    body_no_smem = re.sub(r"__shared__\s+[^;]+;", "", body_no_smem)
+    body_no_smem = re.sub(r"\bstruct\s+\w+\s*\{[^}]*\}\s*;", "", body_no_smem, flags=re.S)
     if local_arr_re.search(body_no_smem):
         findings.append(Finding("R2_LOCAL_ARRAY_LMEM", "musa_body declares a non-shared local array (LMEM risk)"))
 
@@ -753,9 +755,12 @@ def audit_r2_arithmetic_and_launch_bounds(gdn_hip_src: str) -> List[Finding]:
         findings.append(Finding("R2_BODY_DOT8_CALLS", "musa_body must invoke raw_fp16_dot8_decay 4 times"))
     if len(re.findall(r"\braw_fp16_update8_dotq\s*\(", body)) != 4:
         findings.append(Finding("R2_BODY_UPD8_CALLS", "musa_body must invoke raw_fp16_update8_dotq 4 times"))
-    for s_reg in ("uint4 s0", "uint4 s1", "uint4 s2", "uint4 s3"):
-        if s_reg not in body:
-            findings.append(Finding("R2_BODY_REG_STATE", f"musa_body missing register-resident `{s_reg}`"))
+    u4_decls = set()
+    for decl in re.findall(r"\buint4\s+([^;]+);", body):
+        u4_decls.update(re.findall(r"\b([A-Za-z_]\w*)\b(?:\s*\{[^}]*\})?", decl))
+    for s_name in ("s0", "s1", "s2", "s3"):
+        if s_name not in u4_decls:
+            findings.append(Finding("R2_BODY_REG_STATE", f"musa_body missing register-resident `uint4 {s_name}`"))
 
     if sig is None or re.search(r"__builtin_amdgcn_rcpf|rcpf_fast", sig):
         findings.append(Finding("R2_DEV_SIGMOID_RCPF", "HIP dev_sigmoid missing or uses forbidden rcpf"))
@@ -822,7 +827,7 @@ def _translate_hip_asm_for_host_check(fn_code: str) -> str:
 
 
 def _rewrite_shared_decls_to_cta_pool(body_code: str) -> str:
-    """Bind `__shared__ float <name>[<len>];` to the external poisonable CTA SMEM pool."""
+    """Bind `__shared__` buffers to the external poisonable CTA SMEM pool."""
 
     def _repl(m: re.Match[str]) -> str:
         name, size = m.group(1), m.group(2)
@@ -831,11 +836,29 @@ def _rewrite_shared_decls_to_cta_pool(body_code: str) -> str:
             return "float (&s_red1)[kHeadDim] = g_cta_smem.s_red1;"
         return f"float (&{name})[{size}] = g_cta_smem.{name};"
 
-    return re.sub(
+    out = re.sub(
         r"__shared__\s+float\s+([A-Za-z_]\w*)\s*\[\s*([^\]]+)\s*\]\s*;",
         _repl,
         body_code,
     )
+    out = re.sub(
+        r"alignas\(8\)\s+__shared__\s+union\s*\{[^}]*\}\s*s_red1_u\s*;",
+        "auto& s_red1_u = g_cta_smem.s_red1_u;",
+        out,
+        flags=re.DOTALL,
+    )
+    out = re.sub(
+        r"__shared__\s+typename\s+std::conditional<[^>]+>::type\s+s_po_u\s*;",
+        "auto& s_po_u = g_cta_smem.s_po_u;",
+        out,
+    )
+    out = re.sub(
+        r"__shared__\s+union\s*\{[^}]*\}\s*s_ph_u\s*;",
+        "auto& s_ph_u = g_cta_smem.s_ph_u;",
+        out,
+        flags=re.DOTALL,
+    )
+    return out
 
 
 CPP20_HARNESS_TEMPLATE = r'''
@@ -856,9 +879,12 @@ CPP20_HARNESS_TEMPLATE = r'''
 #define __restrict__
 #define __launch_bounds__(...)
 
+struct uint2 { unsigned int x, y; };
 struct uint4 { unsigned int x, y, z, w; };
 struct float2 { float x, y; };
 struct float4 { float x, y, z, w; };
+using std::isfinite;
+static inline uint2 make_uint2(unsigned int x, unsigned int y) { return uint2{x, y}; }
 struct alignas(2) __half { std::uint16_t bits; };
 struct alignas(4) __half2 { std::uint16_t lo, hi; };
 using half = __half;
@@ -961,6 +987,10 @@ inline std::int8_t q8_1_quant(const float xi, const float d, const float amax) {
 
 constexpr int kHeadDim = 128;
 constexpr std::size_t kRawFp16HeadFloats = kHeadDim * kHeadDim / 2;
+constexpr unsigned kInt8RowScaleOffset = 16384u;
+constexpr unsigned kRawInt8HeadBytes = 20480u;
+struct GdnPredOBufEmpty { float a[1]; };
+struct GdnPredOBufFull { float a[kHeadDim]; };
 
 struct alignas(4) LeapQ8Block {
     std::uint16_t d;
@@ -979,6 +1009,15 @@ struct CtaSmemPool {
     float s_v[kHeadDim];
     float s_out[kHeadDim];
     float s_red1[kHeadDim];
+    alignas(8) union {
+        float s_red1[kHeadDim];
+        unsigned char park_raw[112];
+    } s_red1_u;
+    GdnPredOBufFull s_po_u;
+    union {
+        float s_ph_amax[32];
+        std::uint32_t s_ph_lsum[32];
+    } s_ph_u;
     float s_warp[16];
 };
 static CtaSmemPool g_cta_smem{};
@@ -1574,6 +1613,12 @@ def run_live_cpp20_512t_oracle(gdn_hip_src: str) -> Tuple[bool, str]:
         "leap_snap_off",
         "raw_fp16_dot8_decay",
         "raw_fp16_update8_dotq",
+        "raw_int8_byte_to_float",
+        "raw_int8_quant_byte",
+        "raw_int8_dot8_decay",
+        "raw_int8_pack_4sc",
+        "raw_int8_unpack_4sc",
+        "raw_int8_update8_dotq_requant",
         "leap_q4_gdn_raw_fp16_head32_512_musa_body",
     )
     chunks: List[str] = []
@@ -1891,7 +1936,7 @@ STATIC_MUTANTS: Tuple[Tuple[str, Callable[[str], str], str], ...] = (
     ),
     (
         "M07_DROP_MUSA_R_BARRIER",
-        lambda s: _replace_once(s, 'asm volatile("" : "+R"(out_w.x));', ""),
+        lambda s: _replace_once(s, 'asm volatile("" : "+R"(out_w.z));', ""),
         "R1_MUSA_UPD_R_REGRESSION",
     ),
     (
@@ -2053,7 +2098,11 @@ class TestWaveR14BGdnVgpr64(unittest.TestCase):
             (
                 "M16_ISA_REMOVE_R14B_BARRIERS",
                 _strip_r14b_barriers,
-                tuple(sp for sp in ISA_KERNEL_TABLE if sp.label in ("head32<S0,L1,Q0,F0,P0>", "seqs8<Q0,L1>")),
+                tuple(
+                    sp
+                    for sp in ISA_KERNEL_TABLE
+                    if sp.label in ("head32<S0,L0,Q1,F0,P0>", "head32<S0,L1,Q1,F0,P0>", "seqs4<Q1,L1,P0>", "seqs8<Q1,L1>")
+                ),
                 "R4_ISA_VGPR_CLIFF",
             ),
             (

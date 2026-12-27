@@ -1486,6 +1486,9 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
 #if defined(__MUSA_BUILD__)
                 const Q4Ph128Decision ph128 =
                     q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, musa_wo_perhead128_enabled(), 16);
+#elif defined(STRATA_USE_HIP)
+                const Q4Ph128Decision ph128 =
+                    q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, true, 16);
 #else
                 const Q4Ph128Decision ph128{};
 #endif

@@ -837,6 +837,9 @@ def audit_r2_inline_top8_parity(hpp_text: str, hip_text: str, seams_text: str) -
             e = expr.strip()
             if e in mc_rank_vars:
                 return True
+            m_tp3 = re.fullmatch(r"tp3_eng_mc\s*\?\s*-1\s*:\s*([A-Za-z_][A-Za-z0-9_]*)", e)
+            if m_tp3 and m_tp3.group(1) in mc_rank_vars:
+                return True
             return ("tp2_eng_mc" in e and "rank" in e and "-1" in e)
 
         m_can = re.search(r"const\s+bool\s+can_inline_route\s*=([^;]+);", fn_mc, re.DOTALL)

@@ -1295,7 +1295,7 @@ def run_live_extracted_seams_pinned_probe(seams_src: str) -> Tuple[bool, str]:
     semi = hip_host.find(";", cb)
     struct_def = hip_host[m_st.start() : (semi + 1 if semi >= 0 else cb + 1)]
     # Grab the static array right after the struct (up to next `;`)
-    arr_m = re.search(r"static\s+SymTp2RunRowsPinned\s+\w+\s*\[\s*2\s*\]\s*[^;]*;", hip_host[semi + 1 : semi + 260])
+    arr_m = re.search(r"static\s+SymTp2RunRowsPinned\s+\w+\s*\[\s*[23]\s*\]\s*[^;]*;", hip_host[semi + 1 : semi + 260])
     rel_def = extract_function_def(hip_host, "sym_tp2_release_run_rows_pinned")
     acq_def = extract_function_def(hip_host, "sym_tp2_acquire_run_rows_pinned")
     if not (arr_m and rel_def and acq_def):
@@ -1368,7 +1368,7 @@ static cudaError_t cudaEventDestroy(cudaEvent_t ev) {{
 int main() {{
     // 1. Negative / OOB / degenerate guards (must return nullptr, 0 allocs, 0 div-by-zero UB)
     if (sym_tp2_acquire_run_rows_pinned(-1, 2048, 1) != nullptr) return 1;
-    if (sym_tp2_acquire_run_rows_pinned(2, 2048, 1) != nullptr) return 2;
+    if (sym_tp2_acquire_run_rows_pinned(3, 2048, 1) != nullptr) return 2;
     if (sym_tp2_acquire_run_rows_pinned(0, 2048, 0) != nullptr) return 3;
     if (sym_tp2_acquire_run_rows_pinned(0, 2048, -5) != nullptr) return 4;
     if (sym_tp2_acquire_run_rows_pinned(0, 2048, 33) != nullptr) return 5;
@@ -1404,7 +1404,7 @@ int main() {{
     sym_tp2_release_run_rows_pinned(1);
     sym_tp2_release_run_rows_pinned(1);
     sym_tp2_release_run_rows_pinned(-1);
-    sym_tp2_release_run_rows_pinned(2);
+    sym_tp2_release_run_rows_pinned(3);
     if (g_live_host != 0 || g_live_ev != 0) return 22;
 
     auto* p0_re = sym_tp2_acquire_run_rows_pinned(0, 16 * 2048, 16);

@@ -889,10 +889,10 @@ def audit_r4_seams(seams_text: str) -> List[str]:
                     "R4_DRAFT_BATCH_MISSING_SAVE_OWN: must copy2(q4->r_, q4->hn_ + dh, ...) when save_own "
                     "strictly after layer_tail and before gr_read(d_hc_head_)"
                 )
-        # Graph key make_dkey MUST include step_i and save_own
-        m_dk = re.search(r"make_dkey\s*=\s*\[[^\]]*\]\s*\([^)]*\)\s*\{(.*?)\};", body, re.DOTALL)
+        # Graph key make_dkey / fill_draft_key MUST include step_i and save_own
+        m_dk = re.search(r"(?:make_dkey|fill_draft_key)\s*=\s*\[[^\]]*\]\s*\([^)]*\)\s*\{(.*?)\};", body, re.DOTALL)
         if not m_dk:
-            errs.append("R4_DRAFT_BATCH_NO_MAKE_DKEY: make_dkey lambda missing")
+            errs.append("R4_DRAFT_BATCH_NO_MAKE_DKEY: make_dkey/fill_draft_key lambda missing")
         else:
             dk = m_dk.group(1)
             if "step_i" not in dk:

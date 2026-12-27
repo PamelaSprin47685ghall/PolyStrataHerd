@@ -1405,7 +1405,8 @@ static bool validate_saw_rows(const void* codes, size_t codes_bytes,
 // for them.  One function so the pre-scan and the assignment cannot disagree.
 static size_t row_floats(const Qwen35* e, int m, int keys) {
     const size_t heads = size_t(e->n_head_);
-    if (is_saw4() && e->n_head_ == e->n_kv_ * 8)
+    if ((is_saw4() || tq_kv() == TqKv::kTurbo3V || tq_kv() == TqKv::kTurbo4K3V) &&
+        e->n_head_ == e->n_kv_ * 8 && (is_saw4() || keys > 4096))
         return size_t(m) * heads * herd::turbo3::saw_record_floats(keys);
     const size_t records = size_t(m) * heads * size_t(herd::turbo3::split_record_floats(keys));
     if (keys > 4096) return records;
@@ -2127,7 +2128,7 @@ void run_attn(Qwen35* e, Block& b, int il, int64_t pos, int n, bool whole) {
             herd::bfla::update_index_f32(*idx, e->k_, int(pos), n, e->n_kv_, e->head_dim_, e->st_);
         }
         const bool grouped = [&] {
-            if (!idx || !is_saw4() || first >= sparse_end) return false;
+            if (!idx || first >= sparse_end) return false;
             constexpr int group_rows = herd::bfla::kQueryGroup;
             const int groups = (sparse_end - first + group_rows - 1) / group_rows;
             const size_t plan_words = herd::bfla::group_plan_words(sparse_end);
@@ -2602,11 +2603,17 @@ void preflight() {
         std::abort();
     }
     if (fp16_kv) {
+        if (tq_kv() != TqKv::kSaw4K4V) {
+            std::fprintf(stderr,
+                         "[herd] turboquant-kv: HERD_ROCM_QSA_FP16_KV=1 requires HERD_TQ_KV=saw4k4v\n");
+            std::abort();
+        }
         if (bfla_cfg().enabled || hachi_cfg().enabled || diag_q8()) {
             std::fprintf(stderr,
                          "[herd] turboquant-kv: HERD_ROCM_QSA_FP16_KV=1 is incompatible with HERD_BFLA, HERD_HACHI, or HERD_TURBOQUANT_DIAG_Q8\n");
             std::abort();
         }
+        std::fprintf(stderr, "[herd] turboquant-kv: HERD_ROCM_QSA_FP16_KV=1 enabled (FP16 KV cache)\n");
     }
     // Isolated 3-gate prototype switches (default OFF, fail-closed on invalid values).
     // Parse only the switches owned by this preflight; bfla_cfg() is the single

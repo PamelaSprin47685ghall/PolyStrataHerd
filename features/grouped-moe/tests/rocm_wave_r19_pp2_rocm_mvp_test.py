@@ -723,6 +723,22 @@ static inline bool sym_tp2_parse_rocm_ar_fp16_env_value(const char* v) noexcept 
     std::fprintf(stderr, "FATAL: invalid HERD_ROCM_SYM_TP2_AR_FP16='%s'\\n", v);
     std::abort();
 }}
+static inline bool sym_tp3_parse_rocm_env_value(const char* v) noexcept {{
+    if (!v || !*v || (v[0] == '0' && v[1] == '\\0')) return false;
+    if (v[0] == '1' && v[1] == '\\0') return true;
+    std::fprintf(stderr, "FATAL: invalid HERD_ROCM_SYM_TP3='%s'\\n", v);
+    std::abort();
+}}
+static inline bool sym_tp3_enabled_by_env() noexcept {{
+    return sym_tp3_parse_rocm_env_value(std::getenv("HERD_ROCM_SYM_TP3"));
+}}
+static inline bool sym_tp3_pingpong_enabled_by_env() noexcept {{
+    const char* v = std::getenv("HERD_ROCM_SYM_TP3_PINGPONG");
+    if (!v || !*v || (v[0] == '0' && v[1] == '\\0')) return false;
+    if (v[0] == '1' && v[1] == '\\0') return true;
+    std::fprintf(stderr, "FATAL: invalid HERD_ROCM_SYM_TP3_PINGPONG='%s'\\n", v);
+    std::abort();
+}}
 {"\n".join(helper_fns)}
 {en_fn}
 }} // namespace herd::grouped_moe

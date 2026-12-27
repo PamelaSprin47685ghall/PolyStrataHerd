@@ -1645,8 +1645,8 @@ int main() {{
 }}
 """
         env_table: Sequence[Tuple[Optional[str], str, Optional[int]]] = [
-            (None, "OK", 1),
-            ("", "OK", 1),
+            (None, "OK", 2),
+            ("", "OK", 2),
             ("1", "OK", 1),
             ("0", "OK", 0),
             ("2", "OK", 2),

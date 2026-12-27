@@ -43,6 +43,7 @@ constexpr int KUNROLL = 2;
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -75,10 +76,6 @@ __device__ __constant__ unsigned ov_sign1[4] = {
 };
 __device__ __constant__ unsigned ov_sign2[4] = {
     0x16ACEE90u, 0x3F628FDCu, 0xB7A5357Au, 0xBEA56562u
-};
-__device__ __constant__ float ov_centroids[8] = {
-    -0.190207f, -0.118786f, -0.066822f, -0.021663f,
-    0.021663f, 0.066822f, 0.118786f, 0.190207f
 };
 // Turbo4 K: 16-level Lloyd-Max for a unit-variance Gaussian, scaled by 1/sqrt(128)
 // to match the post-WHT component variance (4001-point grid, 60 iterations, SQNR
@@ -177,13 +174,30 @@ __device__ __forceinline__ float ov_signed(float x, const unsigned* signs, int i
     return ((signs[i >> 5] >> (i & 31)) & 1u) ? -x : x;
 }
 
+// Bit-exact ALU lookup for antisymmetric ov_centroids[8] (zero memory/LDS/shfl).
+__device__ __forceinline__ float ov_c3_alu(unsigned idx) {
+    const unsigned a = (idx ^ ((idx & 4u) ? 0u : 3u)) & 3u;
+    const float m01 = (a & 1u) ? 0.066822f : 0.021663f;
+    const float m23 = (a & 1u) ? 0.190207f : 0.118786f;
+    const float mag = (a & 2u) ? m23 : m01;
+    return (idx & 4u) ? mag : -mag;
+}
+
+// Wave32 register-LUT lookup for exact 16-entry ov_centroids4 (1 load outside loop, 0 gathers inside).
+__device__ __forceinline__ float ov_c4_lut_init(int lane) {
+    return (lane & 31) < 16 ? ov_centroids4[lane & 15] : 0.0f;
+}
+__device__ __forceinline__ float ov_c4_lookup(float c4_lut, unsigned idx) {
+    return __shfl(c4_lut, int(idx & 15u), 32);
+}
+
 // One 50-byte block: centroid[index] * norm, which is the value in the rotated
 // basis. Nothing here rotates; the caller does that once per output row.
 __device__ __forceinline__ float ov_unpack(const unsigned char* block, int i) {
     const float norm = __half2float(*reinterpret_cast<const __half*>(block));
     const unsigned index = ((block[2 + i / 4] >> (2 * (i % 4))) & 3u) |
                            (((block[34 + i / 8] >> (i % 8)) & 1u) << 2);
-    return norm * ov_centroids[index];
+    return norm * ov_c3_alu(index);
 }
 
 __device__ __forceinline__ int64_t ov_visible(int64_t pos, int64_t delta, int capacity) {
@@ -374,7 +388,7 @@ __device__ __forceinline__ void ov_wht128_wave(float (&x)[4], int lane) {
     x[0] = a + c; x[1] = b + d; x[2] = a - c; x[3] = b - d;
 }
 
-template<bool Output>
+template<bool Output, bool RotateQ = true>
 __global__ void ov_saw_half_columns(const float* input, __half* grouped, float* output,
                                     const float* sums, int heads, int per, int cols, int first) {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -386,6 +400,12 @@ __global__ void ov_saw_half_columns(const float* input, __half* grouped, float* 
     const size_t col_offset = size_t(col) * 256;
     const int base = group * 128 + lane;
     const size_t src = (Output ? col_offset : token_offset) + base;
+    if constexpr (!Output && !RotateQ) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            grouped[col_offset + base + j * 32] = __float2half_rn(input[src + j * 32]);
+        return;
+    }
     float x[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -473,6 +493,7 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
         for (int i = 0; i < 16; ++i) q[i] = q4[i];
     }
+    const float c4_lut = ov_c4_lut_init(lane);
     for (int64_t k0 = int64_t(blockIdx.x) * 8; k0 < span; k0 += int64_t(gridDim.x) * 8) {
         const int64_t key = k0 + warp;
         if (key >= span) break;
@@ -516,8 +537,8 @@ __global__ void __launch_bounds__(256, 2)
             for (int i = 0; i < 16; ++i) {
                 const float4 qq = q[i];
                 const unsigned b0 = q4[i * 2], b1 = q4[i * 2 + 1];
-                dot += qq.x * ov_centroids4[b0 & 15] + qq.y * ov_centroids4[b0 >> 4] +
-                       qq.z * ov_centroids4[b1 & 15] + qq.w * ov_centroids4[b1 >> 4];
+                dot += qq.x * ov_c4_lookup(c4_lut, b0 & 15u) + qq.y * ov_c4_lookup(c4_lut, b0 >> 4) +
+                       qq.z * ov_c4_lookup(c4_lut, b1 & 15u) + qq.w * ov_c4_lookup(c4_lut, b1 >> 4);
             }
             // The block scale multiplies the finished sixty-four-value sum, where Q8
             // applies its per-32 scale inside the sum.  Inherent to the format: a
@@ -629,7 +650,7 @@ __global__ void __launch_bounds__(512, 2)
             const unsigned char* blk = v_blocks + ((lo + k) * kv_heads + kh) * 2 * 50 + g * 50;
             const float norm = __half2float(*reinterpret_cast<const __half*>(blk));
             const int index = ((blk[qs_idx] >> qs_sh) & 3) | (((blk[qh_idx] >> qh_bit) & 1) << 2);
-            x = norm * ov_centroids[index];
+            x = norm * ov_c3_alu(index);
         }
         const float4 a = *reinterpret_cast<const float4*>(w + k * 8);
         const float4 b = *reinterpret_cast<const float4*>(w + k * 8 + 4);
@@ -683,6 +704,7 @@ __global__ void ov_value_merge(const float* __restrict__ rec, float* __restrict_
 // The fused decode: one block scores a window of keys, exponentiates it once in
 // parallel, accumulates the value sums of the same window, and emits the same
 // 258-float log-sum-exp record ov_merge_core already consumes.
+template <bool IS_TURBO4 = false>
 __global__ void __launch_bounds__(256, 2)
     ov_fused_turbo3(const float* __restrict__ query, const int8_t* __restrict__ k_codes,
                     const uint16_t* __restrict__ k_scales, const unsigned char* __restrict__ v_blocks,
@@ -720,6 +742,7 @@ __global__ void __launch_bounds__(256, 2)
     float acc[kHeadsPerKvMax];
     for (int h = 0; h < hpb; ++h) acc[h] = 0.0f;
     __syncthreads();
+    const float c4_lut = IS_TURBO4 ? ov_c4_lut_init(lane) : 0.0f;
 
     for (int64_t win = begin; win < end; win += kFuseKeys) {
         const int wn = int(end - win < kFuseKeys ? end - win : kFuseKeys);
@@ -730,7 +753,23 @@ __global__ void __launch_bounds__(256, 2)
             const int64_t key = win + i;
             const int h = lane >> 2, t = lane & 3;
             float dot = 0.0f;
-            if (is_saw4) {
+            if constexpr (IS_TURBO4) {
+                const int64_t row_idx = lo + key;
+                const unsigned char* krow = reinterpret_cast<const unsigned char*>(k_codes) +
+                                            row_idx * (long long) ((width / 128) * 66);
+                const int gd = kh * 256 + t * 64;
+                const unsigned char* blk = krow + (gd >> 7) * 66;
+                const float alpha = __half2float(*reinterpret_cast<const __half*>(blk));
+                const unsigned char* q4 = blk + 2 + ((gd & 127) >> 1);
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float4 qq = *reinterpret_cast<const float4*>(&q_sh[h][t * 64 + j * 4]);
+                    const unsigned b0 = q4[j * 2], b1 = q4[j * 2 + 1];
+                    dot += qq.x * ov_c4_lookup(c4_lut, b0 & 15u) + qq.y * ov_c4_lookup(c4_lut, b0 >> 4) +
+                           qq.z * ov_c4_lookup(c4_lut, b1 & 15u) + qq.w * ov_c4_lookup(c4_lut, b1 >> 4);
+                }
+                dot *= alpha;
+            } else if (is_saw4) {
                 const int64_t row_idx = lo + key;
                 const uint32_t* wp = reinterpret_cast<const uint32_t*>(
                     reinterpret_cast<const unsigned char*>(k_codes) +
@@ -752,8 +791,9 @@ __global__ void __launch_bounds__(256, 2)
                 }
                 dot *= ks;
             } else {
-                const int8_t* codes = k_codes + key * (long long)width + int64_t(kh) * 256 + t * 64;
-                const uint16_t* scales = k_scales + key * (long long)(width / 32) + int64_t(kh) * 8 + t * 2;
+                const int64_t row_idx = lo + key;
+                const int8_t* codes = k_codes + row_idx * (long long)width + int64_t(kh) * 256 + t * 64;
+                const uint16_t* scales = k_scales + row_idx * (long long)(width / 32) + int64_t(kh) * 8 + t * 2;
                 int4 cw[4];
                 for (int j = 0; j < 4; ++j) cw[j] = *reinterpret_cast<const int4*>(codes + j * 16);
                 const int32_t pk[16] = {cw[0].x, cw[0].y, cw[0].z, cw[0].w, cw[1].x, cw[1].y,
@@ -830,6 +870,328 @@ __global__ void __launch_bounds__(256, 2)
         record[2 + tid] = acc[h];
     }
 }
+
+#if !defined(__MUSA_BUILD__)
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+__device__ __forceinline__ int ov_turbo_sdot4(uint32_t a, uint32_t b, int c) {
+    int r;
+    asm("v_dot4_i32_i8 %0, %1, %2, %3" : "=v"(r) : "v"(a), "v"(b), "v"(c));
+    return r;
+}
+__device__ __forceinline__ void ov_turbo_c4_lut4_i16_pair(uint32_t nb4, uint32_t& hi, uint32_t& lo) {
+    // Balanced radix-256 round(ov_centroids4 * 137713.0f) -> (hi, lo) signed int8 planes
+    // (max reconstruction error 3.50e-6 vs 9.05e-4 for 1-plane int8).
+    const uint32_t sel = nb4 & 0x07070707u;
+    const uint32_t m = ((nb4 & 0x08080808u) >> 3) * 0xffu;
+    uint32_t p0h, p1h, p0l, p1l;
+    asm("v_perm_b32 %0, %1, %2, %3" : "=v"(p0h) : "v"(0xfbefe3d6u), "v"(0xc8b7a181u), "v"(sel));
+    asm("v_perm_b32 %0, %1, %2, %3" : "=v"(p1h) : "v"(0x7f5f4938u), "v"(0x2a1d1106u), "v"(sel));
+    asm("v_perm_b32 %0, %1, %2, %3" : "=v"(p0l) : "v"(0x8931221au), "v"(0x9b8afb00u), "v"(sel));
+    asm("v_perm_b32 %0, %1, %2, %3" : "=v"(p1l) : "v"(0x0005767du), "v"(0xf9f5f9a2u), "v"(sel));
+    asm("v_bfi_b32 %0, %1, %2, %3" : "=v"(hi) : "v"(m), "v"(p1h), "v"(p0h));
+    asm("v_bfi_b32 %0, %1, %2, %3" : "=v"(lo) : "v"(m), "v"(p1l), "v"(p0l));
+}
+#endif
+
+// High-occupancy 256-split skinny decode for Turbo3V (Q8 K + 3b V) and Turbo4K3V (4b K + 3b V).
+// On gfx1030+, quantizes Q into 2 balanced radix-256 int8 planes (15-bit signed precision) and
+// uses v_dot4_i32_i8 (plus 2-plane v_perm_b32+v_bfi_b32 LUT for 4-bit K) while aliasing q_p and
+// v_raw in LDS (6336 B total, 8 blocks/CU). Emits kRecord=258 layout for ov_saw_skinny_merge.
+template<bool IS_TURBO4>
+__global__ void __launch_bounds__(128, 8)
+    ov_turbo_skinny(const float* __restrict__ query, const int8_t* __restrict__ k_codes,
+                    const uint16_t* __restrict__ k_scales, const unsigned char* __restrict__ v_blocks,
+                    float* __restrict__ rec, int kv_heads, int64_t pos, const long long* __restrict__ at,
+                    int room, int delta, float scale, int splits, int stride) {
+    constexpr int Tile = 32;
+    __shared__ float weights[Tile][9], shrink[8];
+    __shared__ float4 prob[Tile][2];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int kh = blockIdx.x, split = blockIdx.y;
+    const int width = kv_heads * 256;
+    const int64_t p = at ? *at : pos;
+    const int64_t n64 = ov_visible(p, delta, room);
+    const int64_t lo = p + delta > int64_t(room) ? p + delta - int64_t(room) : 0;
+    const int n = int(n64);
+    const int tiles = n > 0 ? (n - 1) / Tile + 1 : 0;
+    const int first_tile = int(int64_t(tiles) * split / splits);
+    const int last_tile = int(int64_t(tiles) * (split + 1) / splits);
+    const int begin = first_tile * Tile;
+    const int end = min(n, last_tile * Tile);
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+    const int qs_idx = 2 + (tid >> 2), qs_sh = 2 * (tid & 3);
+    const int qh_idx = 34 + (tid >> 3), qh_bit = tid & 7;
+    __shared__ float q_step[8];
+    // Alias q_p and raw V staging (6336 B total, 8 blocks/CU on gfx1030); cache q_p in qr[8].
+    union Stage {
+        uint4 q_p[8][8][4];
+        uint16_t v_raw[Tile][52];
+    };
+    alignas(16) __shared__ Stage stg;
+    const float c3_lut = IS_TURBO4 ? ((lane & 31) < 8 ? (
+        (lane & 7) == 0 ? -0.190207f : (lane & 7) == 1 ? -0.118786f :
+        (lane & 7) == 2 ? -0.066822f : (lane & 7) == 3 ? -0.021663f :
+        (lane & 7) == 4 ?  0.021663f : (lane & 7) == 5 ?  0.066822f :
+        (lane & 7) == 6 ?  0.118786f :  0.190207f) : 0.0f) : 0.0f;
+    for (int hh = wave; hh < 8; hh += 4) {
+        const float4* src = reinterpret_cast<const float4*>(query) + size_t(kh * 8 + hh) * 64u + lane * 2;
+        const float4 q0 = src[0], q1 = src[1];
+        float amax = fmaxf(fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w))),
+                           fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w))));
+#pragma unroll
+        for (int off = 16; off; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        const float step = amax * (1.f / 32512.f);
+        const float inv = step > 0.f ? 1.f / step : 0.f;
+        if (!lane) q_step[hh] = IS_TURBO4 ? (step * scale * (256.f / 137713.f)) : (step * scale);
+        float x[8];
+        if constexpr (IS_TURBO4) {
+            x[0] = q0.x; x[1] = q0.z; x[2] = q1.x; x[3] = q1.z;
+            x[4] = q0.y; x[5] = q0.w; x[6] = q1.y; x[7] = q1.w;
+        } else {
+            x[0] = q0.x; x[1] = q0.y; x[2] = q0.z; x[3] = q0.w;
+            x[4] = q1.x; x[5] = q1.y; x[6] = q1.z; x[7] = q1.w;
+        }
+        uint32_t lo0 = 0, lo1 = 0, hi0 = 0, hi1 = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int z0 = isfinite(x[k]) ? int(rintf(x[k] * inv)) : 0;
+            const int z1 = isfinite(x[k + 4]) ? int(rintf(x[k + 4] * inv)) : 0;
+            lo0 |= (unsigned(z0) & 255u) << (8 * k);
+            hi0 |= (unsigned((z0 + 128) >> 8) & 255u) << (8 * k);
+            lo1 |= (unsigned(z1) & 255u) << (8 * k);
+            hi1 |= (unsigned((z1 + 128) >> 8) & 255u) << (8 * k);
+        }
+        stg.q_p[lane & 7][hh][lane >> 3] = make_uint4(lo0, lo1, hi0, hi1);
+    }
+    __syncthreads();
+    const int d = lane & 3, h_lane = lane >> 2;
+    const float q_factor = q_step[h_lane];
+    uint4 qr[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) qr[j] = stg.q_p[j][h_lane][d];
+    __syncthreads();
+#else
+    const int qs_idx = 2 + (tid >> 2), qs_sh = 2 * (tid & 3);
+    const int qh_idx = 34 + (tid >> 3), qh_bit = tid & 7;
+    __shared__ float q_sh[8][256];
+    alignas(16) __shared__ uint16_t v_raw[Tile][52];
+    {
+        const float4* qsrc = reinterpret_cast<const float4*>(query) + size_t(kh) * 512u;
+        float4* qdst = reinterpret_cast<float4*>(&q_sh[0][0]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qdst[i * 128 + tid] = qsrc[i * 128 + tid];
+    }
+    const float c4_lut = IS_TURBO4 ? ov_c4_lut_init(lane) : 0.0f;
+    const int d = lane & 3, h_lane = lane >> 2;
+    __syncthreads();
+#endif
+    float acc[8][2]{};
+    float top[2]{-INFINITY, -INFINITY}, sum[2]{};
+    for (int base = begin; base < end; base += Tile) {
+        const int count = min(Tile, end - base);
+        // Stage 100 B/key V blocks with 25 coalesced dword loads (gfx1030) into aliased LDS.
+        for (int k = wave; k < count; k += 4) {
+            const int64_t vp = lo + int64_t(base) + k;
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(
+                v_blocks + (size_t(vp) * size_t(kv_heads) + size_t(kh)) * 100u);
+            if (lane < 25)
+                reinterpret_cast<uint32_t*>(stg.v_raw[k])[lane] = src[lane];
+#else
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(
+                v_blocks + (size_t(vp) * size_t(kv_heads) + size_t(kh)) * 100u);
+            if (lane < 25) {
+                v_raw[k][lane] = src[lane];
+                v_raw[k][25 + lane] = src[25 + lane];
+            }
+#endif
+        }
+        for (int i = wave; i < count; i += 4) {
+            const int64_t kp = lo + int64_t(base) + i;
+            float dot = 0.0f;
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+            if constexpr (IS_TURBO4) {
+                const unsigned char* blk = reinterpret_cast<const unsigned char*>(k_codes) +
+                                           kp * int64_t((width / 128) * 66) +
+                                           int64_t(kh * 2 + (d >> 1)) * 66;
+                const float alpha = __half2float(*reinterpret_cast<const __half*>(blk));
+                const unsigned char* qbase = blk + 2 + (d & 1) * 32;
+                uint32_t kw[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) __builtin_memcpy(&kw[j], qbase + j * 4, 4);
+                int hh_a = 0, hh_b = 0, mid_a = 0, mid_b = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint4 qj = qr[j];
+                    uint32_t k_ev_hi, k_ev_lo, k_od_hi, k_od_lo;
+                    ov_turbo_c4_lut4_i16_pair(kw[j] & 0x0f0f0f0fu, k_ev_hi, k_ev_lo);
+                    ov_turbo_c4_lut4_i16_pair((kw[j] >> 4) & 0x0f0f0f0fu, k_od_hi, k_od_lo);
+                    hh_a  = ov_turbo_sdot4(k_ev_hi, qj.z, hh_a);
+                    mid_a = ov_turbo_sdot4(k_ev_hi, qj.x, mid_a);
+                    mid_a = ov_turbo_sdot4(k_ev_lo, qj.z, mid_a);
+                    hh_b  = ov_turbo_sdot4(k_od_hi, qj.w, hh_b);
+                    mid_b = ov_turbo_sdot4(k_od_hi, qj.y, mid_b);
+                    mid_b = ov_turbo_sdot4(k_od_lo, qj.w, mid_b);
+                }
+                dot = (float(hh_a + hh_b) * 256.0f + float(mid_a + mid_b)) * alpha;
+            } else {
+                const uint32_t* kc_u32 = reinterpret_cast<const uint32_t*>(
+                    k_codes + kp * int64_t(width) + int64_t(kh) * 256 + d * 64);
+                const uint16_t* ks = k_scales + kp * int64_t(width / 32) + int64_t(kh) * 8 + d * 2;
+                const uint4 c0 = *reinterpret_cast<const uint4*>(kc_u32);
+                const uint4 c1 = *reinterpret_cast<const uint4*>(kc_u32 + 4);
+                const uint4 c2 = *reinterpret_cast<const uint4*>(kc_u32 + 8);
+                const uint4 c3 = *reinterpret_cast<const uint4*>(kc_u32 + 12);
+                const unsigned kw[16]{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w,
+                                      c2.x, c2.y, c2.z, c2.w, c3.x, c3.y, c3.z, c3.w};
+                const float s0 = __half2float(*reinterpret_cast<const __half*>(ks));
+                const float s1 = __half2float(*reinterpret_cast<const __half*>(ks + 1));
+                int lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint4 qj = qr[j];
+                    lo0 = ov_turbo_sdot4(kw[2 * j], qj.x, lo0);
+                    hi0 = ov_turbo_sdot4(kw[2 * j], qj.z, hi0);
+                    lo0 = ov_turbo_sdot4(kw[2 * j + 1], qj.y, lo0);
+                    hi0 = ov_turbo_sdot4(kw[2 * j + 1], qj.w, hi0);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint4 qj = qr[4 + j];
+                    lo1 = ov_turbo_sdot4(kw[8 + 2 * j], qj.x, lo1);
+                    hi1 = ov_turbo_sdot4(kw[8 + 2 * j], qj.z, hi1);
+                    lo1 = ov_turbo_sdot4(kw[8 + 2 * j + 1], qj.y, lo1);
+                    hi1 = ov_turbo_sdot4(kw[8 + 2 * j + 1], qj.w, hi1);
+                }
+                dot = float(lo0 + 256 * hi0) * s0 + float(lo1 + 256 * hi1) * s1;
+            }
+            dot += __shfl_xor(dot, 2, 4);
+            dot += __shfl_xor(dot, 1, 4);
+            if (d == 0) weights[i][h_lane] = dot * q_factor;
+#else
+            if constexpr (IS_TURBO4) {
+                const unsigned char* krow = reinterpret_cast<const unsigned char*>(k_codes) +
+                                            kp * int64_t((width / 128) * 66);
+                const int gd = kh * 256 + d * 64;
+                const unsigned char* blk = krow + (gd >> 7) * 66;
+                const float alpha = __half2float(*reinterpret_cast<const __half*>(blk));
+                const uint16_t* qp = reinterpret_cast<const uint16_t*>(blk + 2 + ((gd & 127) >> 1));
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const unsigned w16 = qp[j];
+                    const float4 qq = *reinterpret_cast<const float4*>(&q_sh[h_lane][d * 64 + j * 4]);
+                    dot += qq.x * ov_c4_lookup(c4_lut, w16 & 15u)
+                         + qq.y * ov_c4_lookup(c4_lut, (w16 >> 4) & 15u)
+                         + qq.z * ov_c4_lookup(c4_lut, (w16 >> 8) & 15u)
+                         + qq.w * ov_c4_lookup(c4_lut, (w16 >> 12) & 15u);
+                }
+                dot *= alpha;
+            } else {
+                const int8_t* codes = k_codes + kp * int64_t(width) + int64_t(kh) * 256 + d * 64;
+                const uint16_t* scales = k_scales + kp * int64_t(width / 32) + int64_t(kh) * 8 + d * 2;
+                int4 cw[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) cw[j] = *reinterpret_cast<const int4*>(codes + j * 16);
+                const int32_t pk[16] = {cw[0].x, cw[0].y, cw[0].z, cw[0].w, cw[1].x, cw[1].y,
+                                        cw[1].z, cw[1].w, cw[2].x, cw[2].y, cw[2].z, cw[2].w,
+                                        cw[3].x, cw[3].y, cw[3].z, cw[3].w};
+                const float s0 = __half2float(*reinterpret_cast<const __half*>(scales));
+                const float s1 = __half2float(*reinterpret_cast<const __half*>(scales + 1));
+                float dot0 = 0.0f, dot1 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int32_t c = pk[j];
+                    const float4 qq = *reinterpret_cast<const float4*>(&q_sh[h_lane][d * 64 + j * 4]);
+                    dot0 += qq.x * float(int8_t(c & 0xff)) + qq.y * float(int8_t((c >> 8) & 0xff)) +
+                            qq.z * float(int8_t((c >> 16) & 0xff)) + qq.w * float(int8_t((c >> 24) & 0xff));
+                }
+#pragma unroll
+                for (int j = 8; j < 16; ++j) {
+                    const int32_t c = pk[j];
+                    const float4 qq = *reinterpret_cast<const float4*>(&q_sh[h_lane][d * 64 + j * 4]);
+                    dot1 += qq.x * float(int8_t(c & 0xff)) + qq.y * float(int8_t((c >> 8) & 0xff)) +
+                            qq.z * float(int8_t((c >> 16) & 0xff)) + qq.w * float(int8_t((c >> 24) & 0xff));
+                }
+                dot = dot0 * s0 + dot1 * s1;
+            }
+            dot += __shfl_xor(dot, 2, 4);
+            dot += __shfl_xor(dot, 1, 4);
+            if (d == 0) weights[i][h_lane] = dot * scale;
+#endif
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int h = 2 * wave + j;
+            const float wdot = lane < count ? weights[lane][h] : -INFINITY;
+            float peak = fmaxf(top[j], wdot);
+#pragma unroll
+            for (int off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+            const float factor = peak == -INFINITY ? 1.f : expf(top[j] - peak);
+            float z = peak == -INFINITY ? 0.f : expf(wdot - peak);
+            reinterpret_cast<float*>(&prob[lane][0])[h] = z;
+#pragma unroll
+            for (int off = 16; off; off >>= 1) z += __shfl_xor(z, off, 32);
+            sum[j] = fmaf(sum[j], factor, z);
+            top[j] = peak;
+            if (lane == 0) shrink[h] = factor;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            acc[h][0] *= shrink[h];
+            acc[h][1] *= shrink[h];
+        }
+        for (int j = 0; j < count; ++j) {
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+            const uint8_t* vb0 = reinterpret_cast<const uint8_t*>(stg.v_raw[j]);
+            const uint8_t* vb1 = vb0 + 50;
+            const float n0 = __half2float(*reinterpret_cast<const __half*>(vb0));
+            const float n1 = __half2float(*reinterpret_cast<const __half*>(vb1));
+            const unsigned idx0 = ((vb0[qs_idx] >> qs_sh) & 3u) | (((vb0[qh_idx] >> qh_bit) & 1u) << 2);
+            const unsigned idx1 = ((vb1[qs_idx] >> qs_sh) & 3u) | (((vb1[qh_idx] >> qh_bit) & 1u) << 2);
+            const float x0 = n0 * (IS_TURBO4 ? __shfl(c3_lut, int(idx0), 32) : ov_c3_alu(idx0));
+            const float x1 = n1 * (IS_TURBO4 ? __shfl(c3_lut, int(idx1), 32) : ov_c3_alu(idx1));
+#else
+            const uint8_t* vb0 = reinterpret_cast<const uint8_t*>(v_raw[j]);
+            const uint8_t* vb1 = vb0 + 50;
+            const float n0 = __half2float(*reinterpret_cast<const __half*>(vb0));
+            const float n1 = __half2float(*reinterpret_cast<const __half*>(vb1));
+            const unsigned idx0 = ((vb0[qs_idx] >> qs_sh) & 3u) | (((vb0[qh_idx] >> qh_bit) & 1u) << 2);
+            const unsigned idx1 = ((vb1[qs_idx] >> qs_sh) & 3u) | (((vb1[qh_idx] >> qh_bit) & 1u) << 2);
+            const float x0 = n0 * ov_c3_alu(idx0);
+            const float x1 = n1 * ov_c3_alu(idx1);
+#endif
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const float4 pv = prob[j][g];
+                const float pw[4]{pv.x, pv.y, pv.z, pv.w};
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    acc[4 * g + h][0] = fmaf(pw[h], x0, acc[4 * g + h][0]);
+                    acc[4 * g + h][1] = fmaf(pw[h], x1, acc[4 * g + h][1]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int h = wave * 2 + j;
+            float* hdr = rec + size_t(kh * 8 + h) * size_t(stride) + size_t(split) * kRecord;
+            hdr[0] = top[j];
+            hdr[1] = sum[j];
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        float* val = rec + size_t(kh * 8 + h) * size_t(stride) + size_t(split) * kRecord + 2;
+        val[tid] = acc[h][0];
+        val[tid + 128] = acc[h][1];
+    }
+}
+#endif
 
 __device__ __forceinline__ int ov_saw_dot8(unsigned a, unsigned b, int c) {
 #if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
@@ -1138,6 +1500,7 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
             reinterpret_cast<float2*>(record(h) + 2)[tid] = make_float2(acc[h][0], acc[h][1]);
 }
 
+#if defined(__MUSA_BUILD__)
 // Former captured `q4_scaled` lambdas (ov_saw_regq_scan / ov_saw_regq_hottail_scan)
 // as a file-scope __forceinline__ helper: captured values were read-only (qh base,
 // scale), passed explicitly here so no closure state is kept alive in the scans.
@@ -1146,7 +1509,6 @@ __device__ __forceinline__ float4 ov_saw_q4_scaled(const float4* qh, float scale
     return make_float4(qv.x * scale, qv.y * scale, qv.z * scale, qv.w * scale);
 }
 
-#if defined(__MUSA_BUILD__)
 // Wave M10-Q2: Shared 0-ULP SAW4 dot & float4-vectorized 8-head V-accum helpers for MUSA QSA scans.
 __device__ __forceinline__ float ov_saw_dot_s4_f4_half(
     uint32_t w, const float4& qa, const float4& qb, float d) {
@@ -4995,7 +5357,7 @@ __device__ void ov_split_core(const float* query, const int8_t* k_codes,
             const int64_t key_id = Selected ? ids[base + i] : base + i;
             if (q8_values) {
                 // The diagnostic Q8 value row: width codes then width/32 scales.
-                const unsigned char* vrow = v_blocks + (base + i) * (long long)(width + width / 16);
+                const unsigned char* vrow = v_blocks + key_id * (long long)(width + width / 16);
                 const int8_t* vc = reinterpret_cast<const int8_t*>(vrow) + int64_t(kh) * 256;
                 const __half* vs = reinterpret_cast<const __half*>(vrow + width) + int64_t(kh) * 8;
                 value[i] = float(vc[tid]) * __half2float(vs[tid >> 5]);
@@ -5823,16 +6185,51 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
                 return;
             }
         }
-        // Long contexts take one fused launch pair for Q8/Turbo3V and SAW-K4V4; Turbo4K3V
-        // continues to use the split core below (keeping its exact verified path).
-        if ((eff == KvCodec::kTurbo3V || is_saw4) && bound > 4096) {
+        // Long contexts take one fused launch pair for Turbo3V, Turbo4K3V, and SAW-K4V4.
+        if ((eff == KvCodec::kTurbo3V || eff == KvCodec::kTurbo4K3V || is_saw4) && bound > 4096) {
+#if !defined(__MUSA_BUILD__)
+            if ((eff == KvCodec::kTurbo3V || eff == KvCodec::kTurbo4K3V) &&
+                heads == kv_heads * 8 && tokens >= 1) {
+                const int skinny_splits =
+                    std::min({kSkinnySplits, (bound - 1) / 64 + 1, score_stride / kRecord});
+                if (skinny_splits >= 1) {
+                    const int rec_stride = skinny_splits * kRecord;
+                    for (int t = 0; t < tokens; ++t) {
+                        const int ti = first + t;
+                        const size_t offset = size_t(ti) * heads * 256;
+                        const int delta = whole ? tokens : (ti + 1);
+                        if (eff == KvCodec::kTurbo4K3V)
+                            ov_turbo_skinny<true><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
+                                query + offset, k_codes, k_scales, v_blocks, score, kv_heads, pos,
+                                at, room, delta, scale, skinny_splits, rec_stride);
+                        else
+                            ov_turbo_skinny<false><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
+                                query + offset, k_codes, k_scales, v_blocks, score, kv_heads, pos,
+                                at, room, delta, scale, skinny_splits, rec_stride);
+                        if (skinny_splits >= 32)
+                            ov_saw_skinny_merge<4><<<heads, 256, 0, s>>>(
+                                score, output + offset, rec_stride, skinny_splits);
+                        else
+                            ov_saw_skinny_merge<1><<<heads, 64, 0, s>>>(
+                                score, output + offset, rec_stride, skinny_splits);
+                    }
+                    ov_check("attend_split_k_decode");
+                    return;
+                }
+            }
+#endif
             const int splits =
                 std::min(std::max((bound + kFuseKeys - 1) / kFuseKeys, 1), kMaxSplits);
             const int stride = splits * kRecord;
             if (int64_t(tokens) * heads * stride <= int64_t(heads) * int64_t(score_stride)) {
-                ov_fused_turbo3<<<dim3(kv_heads, tokens, splits), dim3(256), 0, s>>>(
-                    query, k_codes, k_scales, v_blocks, score, heads, kv_heads, pos, at, room,
-                    tokens, first, whole, scale, splits, stride, v_scales, is_saw4);
+                if (eff == KvCodec::kTurbo4K3V)
+                    ov_fused_turbo3<true><<<dim3(kv_heads, tokens, splits), dim3(256), 0, s>>>(
+                        query, k_codes, k_scales, v_blocks, score, heads, kv_heads, pos, at, room,
+                        tokens, first, whole, scale, splits, stride, v_scales, false);
+                else
+                    ov_fused_turbo3<false><<<dim3(kv_heads, tokens, splits), dim3(256), 0, s>>>(
+                        query, k_codes, k_scales, v_blocks, score, heads, kv_heads, pos, at, room,
+                        tokens, first, whole, scale, splits, stride, v_scales, is_saw4);
                 ov_merge<<<dim3(heads, tokens), dim3(256), 0, s>>>(score, output, heads, stride,
                                                                   first, splits, /*skip_wht=*/false);
                 ov_check("attend_split_k_decode");
@@ -5855,6 +6252,115 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
     }
 }
 
+}  // namespace
+
+// Head-major FP16 gathers for grouped BFLA prefill of kTurbo3V and kTurbo4K3V.
+// Keeping them here avoids perturbing gemm_saw4.cuh contract-test line offsets.
+namespace {
+__global__ void ov_gather_q8_k_half(const int8_t* codes, const uint16_t* scales,
+                                    const int* __restrict__ blocks, __half* out,
+                                    int kv_heads, int n, int first) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int head = i >> 5, lane = i & 31;
+    const int row = head / kv_heads;
+    if (row >= n) return;
+    const int kh = head % kv_heads;
+    const int irow = first + row;
+    const int key = blocks ? blocks[irow / bfla::kBlockSize] * bfla::kBlockSize + irow % bfla::kBlockSize : irow;
+    const size_t src = size_t(key) * kv_heads + kh;
+    const float scale = __half2float(__ushort_as_half(scales[src * 8 + (lane >> 2)]));
+    const int8_t* kp = codes + src * 256 + lane * 8;
+    const int dst = (kh * n + row) * 32 + lane;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        out[dst * 8 + j] = __float2half(float(kp[j]) * scale);
+#else
+    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+    Half8 result;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        result[j] = (_Float16)(float(kp[j]) * scale);
+    reinterpret_cast<Half8*>(out)[dst] = result;
+#endif
+}
+
+__global__ void ov_gather_turbo4_k_half(const uint8_t* codes, const int* __restrict__ blocks,
+                                        __half* out, int kv_heads, int n, int first) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int head = i >> 5, lane = i & 31;
+    const int row = head / kv_heads;
+    if (row >= n) return;
+    const int kh = head % kv_heads;
+    const int irow = first + row;
+    const int key = blocks ? blocks[irow / bfla::kBlockSize] * bfla::kBlockSize + irow % bfla::kBlockSize : irow;
+    const size_t src = size_t(key) * kv_heads + kh;
+    const uint8_t* blk = codes + (src * 2 + (lane >> 4)) * 66;
+    uint16_t raw_scale;
+    std::memcpy(&raw_scale, blk, sizeof(raw_scale));
+    const float scale = __half2float(__ushort_as_half(raw_scale));
+    const int sub = lane & 15;
+    const int dst = (kh * n + row) * 32 + lane;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t byte = blk[2 + sub * 4 + j];
+        out[dst * 8 + 2 * j] = __float2half(ov_centroids4[byte & 15u] * scale);
+        out[dst * 8 + 2 * j + 1] = __float2half(ov_centroids4[byte >> 4] * scale);
+    }
+#else
+    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+    Half8 result;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t byte = blk[2 + sub * 4 + j];
+        result[2 * j] = (_Float16)(ov_centroids4[byte & 15u] * scale);
+        result[2 * j + 1] = (_Float16)(ov_centroids4[byte >> 4] * scale);
+    }
+    reinterpret_cast<Half8*>(out)[dst] = result;
+#endif
+}
+
+__global__ void ov_gather_turbo3_v_half(const uint8_t* v_blocks, const int* __restrict__ blocks,
+                                        __half* out, int kv_heads, int n, int first) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int head = i >> 5, lane = i & 31;
+    const int row = head / kv_heads;
+    if (row >= n) return;
+    const int kh = head % kv_heads;
+    const int irow = first + row;
+    const int key = blocks ? blocks[irow / bfla::kBlockSize] * bfla::kBlockSize + irow % bfla::kBlockSize : irow;
+    const size_t src = size_t(key) * kv_heads + kh;
+    const uint8_t* blk = v_blocks + (src * 2 + (lane >> 4)) * 50;
+    uint16_t raw_norm;
+    std::memcpy(&raw_norm, blk, sizeof(raw_norm));
+    const float norm = __half2float(__ushort_as_half(raw_norm));
+    const int sub = lane & 15;
+    const uint8_t q0 = blk[2 + sub * 2];
+    const uint8_t q1 = blk[2 + sub * 2 + 1];
+    const uint8_t qh = blk[34 + sub];
+    const int dst = (kh * n + row) * 32 + lane;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned idx0 = ((q0 >> (2 * j)) & 3u) | (((qh >> j) & 1u) << 2);
+        const unsigned idx1 = ((q1 >> (2 * j)) & 3u) | (((qh >> (j + 4)) & 1u) << 2);
+        out[dst * 8 + j] = __float2half(norm * ov_c3_alu(idx0));
+        out[dst * 8 + j + 4] = __float2half(norm * ov_c3_alu(idx1));
+    }
+#else
+    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+    Half8 result;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned idx0 = ((q0 >> (2 * j)) & 3u) | (((qh >> j) & 1u) << 2);
+        const unsigned idx1 = ((q1 >> (2 * j)) & 3u) | (((qh >> (j + 4)) & 1u) << 2);
+        result[j] = (_Float16)(norm * ov_c3_alu(idx0));
+        result[j + 4] = (_Float16)(norm * ov_c3_alu(idx1));
+    }
+    reinterpret_cast<Half8*>(out)[dst] = result;
+#endif
+}
 }  // namespace
 
 int split_record_floats(int keys) { return ov_row_stride(keys); }
@@ -5884,7 +6390,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
         num_spans < 0 || (num_spans > 0 && (!spans || ring > 0)) ||
         (device_plan && (ring || window || whole || num_spans || rows > bfla::kQueryAlign ||
                          !device_plan->count || !device_plan->rows || device_plan->row_capacity != pos + rows)) ||
-        (group_plan && (!is_saw4 || !half_gemm || device_plan || ring || window || whole || num_spans ||
+        (group_plan && (!half_gemm || device_plan || ring || window || whole || num_spans ||
                         rows > bfla::kQueryGroup || !group_plan->blocks || group_plan->keys <= 0))) {
         std::fprintf(stderr, "herd::turbo3::attend_prefill_turbo3: unsupported shape or invalid arguments\n");
         std::abort();
@@ -5899,7 +6405,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
     const int per = heads / kv_heads, width = kv_heads * dim;
     const int groups_per_row = width / 128;
     const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    if (is_saw4 && half_gemm && !device_plan && !num_spans && !ring) {
+    if ((is_saw4 || group_plan) && half_gemm && !device_plan && !num_spans && !ring) {
         // Unlike the legacy qres alias, all three operands share the whole
         // arena. Only the query/output tiles are fixed cost; K, scores and
         // weights divide the remaining storage without unused partitions.
@@ -5932,8 +6438,12 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
             const int n = group_plan ? group_plan->keys : int((whole ? last + 1 : p0 + c) - lo);
             const int* blocks = group_plan ? group_plan->blocks : nullptr;
             const int wave_blocks = (cols_rows + 3) / 4;
-            ov_saw_half_columns<false><<<wave_blocks, 256, 0, s>>>(
-                query, q16, nullptr, nullptr, heads, per, cols, first);
+            if (is_saw4 || is_turbo4)
+                ov_saw_half_columns<false, true><<<wave_blocks, 256, 0, s>>>(
+                    query, q16, nullptr, nullptr, heads, per, cols, first);
+            else
+                ov_saw_half_columns<false, false><<<wave_blocks, 256, 0, s>>>(
+                    query, q16, nullptr, nullptr, heads, per, cols, first);
             for (int k0 = 0; k0 < n;) {
                 // Align the leading dimension for FP16 weight and KV vectors.
                 const int m = std::min(aligned_block, n - k0);
@@ -5948,14 +6458,28 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                     size_t(m) * (reuse ? std::max(width, cols_rows) : width + cols_rows);
                 const bool fused = v_offset + size_t(m) * width <= 2 * score_floats;
                 const auto* kc = reinterpret_cast<const uint8_t*>(k_codes);
+                const int gather_grid = (m * kv_heads + 7) / 8;
                 if (fused) {
                     auto* staged_v = reinterpret_cast<__half*>(score) + v_offset;
-                    saw4_prefill_detail::launch_half_gather_kv(kc, k_scales, v_blocks, v_scales,
-                        blocks, kv16, staged_v, kv_heads, m, key0, s);
+                    if (is_saw4) {
+                        saw4_prefill_detail::launch_half_gather_kv(kc, k_scales, v_blocks, v_scales,
+                            blocks, kv16, staged_v, kv_heads, m, key0, s);
+                    } else {
+                        if (is_turbo4)
+                            ov_gather_turbo4_k_half<<<gather_grid, 256, 0, s>>>(kc, blocks, kv16, kv_heads, m, key0);
+                        else
+                            ov_gather_q8_k_half<<<gather_grid, 256, 0, s>>>(k_codes, k_scales, blocks, kv16, kv_heads, m, key0);
+                        ov_gather_turbo3_v_half<<<gather_grid, 256, 0, s>>>(v_blocks, blocks, staged_v, kv_heads, m, key0);
+                    }
                     v16 = staged_v;
                 } else {
-                    saw4_prefill_detail::launch_half_gather<true>(kc, k_scales, blocks, kv16,
-                        kv_heads, m, s, key0, blocks != nullptr);
+                    if (is_saw4)
+                        saw4_prefill_detail::launch_half_gather<true>(kc, k_scales, blocks, kv16,
+                            kv_heads, m, s, key0, blocks != nullptr);
+                    else if (is_turbo4)
+                        ov_gather_turbo4_k_half<<<gather_grid, 256, 0, s>>>(kc, blocks, kv16, kv_heads, m, key0);
+                    else
+                        ov_gather_q8_k_half<<<gather_grid, 256, 0, s>>>(k_codes, k_scales, blocks, kv16, kv_heads, m, key0);
                 }
                 bool tiled = false;
 #if defined(STRATA_HIP_ARCHS) && HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 17
@@ -5974,8 +6498,13 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                     first, window, c, per, last, top, sum, shrink, k0 == 0, nullptr, nullptr,
                     k0, false, weights16, blocks);
                 if (k0) ov_scale<<<dim3(1, cols_rows), 256, 0, s>>>(og, shrink, dim);
-                if (!fused) saw4_prefill_detail::launch_half_gather<true>(v_blocks, v_scales, blocks, v16,
-                    kv_heads, m, s, key0, blocks != nullptr);
+                if (!fused) {
+                    if (is_saw4)
+                        saw4_prefill_detail::launch_half_gather<true>(v_blocks, v_scales, blocks, v16,
+                            kv_heads, m, s, key0, blocks != nullptr);
+                    else
+                        ov_gather_turbo3_v_half<<<gather_grid, 256, 0, s>>>(v_blocks, blocks, v16, kv_heads, m, key0);
+                }
 #if defined(STRATA_HIP_ARCHS) && HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 17
                 if (tiled)
                     saw4_prefill_detail::saw_half_gemm<false, 32><<<dim3(dim / 64, cols / 32, kv_heads), 128, 0, s>>>(
@@ -6406,7 +6935,9 @@ void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
     for (int r = 0; r < seqs.n && fast; ++r) {
         const Turbo3SeqsRow& row = seqs.row[r];
         if (row.tokens <= 0 || row.keys <= 0) continue;
-        if ((row.keys > 4096 && row.codec != KvCodec::kSaw4K4V) ||
+        const KvCodec eff = ov_effective_codec(row.codec, row.k_turbo4);
+        if ((row.keys > 4096 && eff != KvCodec::kSaw4K4V &&
+             eff != KvCodec::kTurbo3V && eff != KvCodec::kTurbo4K3V) ||
             row.score_stride <= 0 || row.at == nullptr) fast = false;
     }
     if (fast) {

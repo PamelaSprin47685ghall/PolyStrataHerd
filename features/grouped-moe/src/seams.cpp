@@ -5081,6 +5081,7 @@ inline bool musa_gdn_dparity_pp_enabled() noexcept {
     return on;
 }
 
+#if defined(__MUSA_BUILD__)
 struct PackedDParityState {
     const void* engine = nullptr;
     const uint8_t* d_parity = nullptr;
@@ -5107,6 +5108,7 @@ struct PackedDParityGuard {
     PackedDParityGuard(const PackedDParityGuard&) = delete;
     PackedDParityGuard& operator=(const PackedDParityGuard&) = delete;
 };
+#endif
 #endif
 
 // Wave M10-S2C: Defer MTP q4_mtp_eh_concat into the immediately following U8 d_proj lin_raw
@@ -5180,7 +5182,13 @@ struct DeferMoeCombineGuard {
     explicit DeferMoeCombineGuard() noexcept
         : prev_allow(g_allow_defer_moe_combine), prev_mulsig(g_allow_defer_mulsig) {
         g_allow_defer_moe_combine = false;
+#if defined(STRATA_USE_HIP)
+        if (rocm_defer_mulsig_enabled()) {
+            g_allow_defer_mulsig = true;
+        }
+#else
         g_allow_defer_mulsig = true;
+#endif
     }
     ~DeferMoeCombineGuard() {
         clear_pending_ph128();
@@ -21214,7 +21222,9 @@ bool sym_pp_packed_mtp_stage0(Engine* e0, const int* seqs, const int32_t* const*
         struct WholeRecGuard { bool& on; bool prev; ~WholeRecGuard() { on = prev; } } wrg{e0->whole_rec_, e0->whole_rec_};
         struct RowsOfResetGuard { Engine* ep; ~RowsOfResetGuard() { ep->rows_of_ = nullptr; ep->n_rows_of_ = 0; } } rorg{e0};
         DeferMoeCombineGuard dmcg{};
+#if defined(__MUSA_BUILD__)
         PackedDParityGuard dpg{e0, d_parity};
+#endif
         e0->whole_rec_ = true;
         e0->moe_left_ = false;
         e0->moe_left_scale_ = nullptr;
@@ -21283,7 +21293,9 @@ bool sym_pp_packed_mtp_stage0(Engine* e0, const int* seqs, const int32_t* const*
             }
         } rorg{e0};
         DeferMoeCombineGuard dmcg{};
+#if defined(__MUSA_BUILD__)
         PackedDParityGuard dpg{e0, d_parity};
+#endif
         e0->whole_rec_ = true;
         e0->moe_left_ = false;
         e0->moe_left_scale_ = nullptr;
@@ -21451,7 +21463,9 @@ bool sym_pp_packed_mtp_stage1(Engine* e1, const int* seqs, const int32_t* const*
             }
         } rorg{e1};
         DeferMoeCombineGuard dmcg{};
+#if defined(__MUSA_BUILD__)
         PackedDParityGuard dpg{e1, d_parity};
+#endif
         e1->whole_rec_ = true;
         e1->moe_left_ = false;
         e1->moe_left_scale_ = nullptr;
@@ -29097,6 +29111,7 @@ extern "C" __attribute__((visibility("default"))) bool herd_imma_rec_state_banks
     return true;
 }
 
+#if defined(__MUSA_BUILD__)
 extern "C" __attribute__((visibility("default"))) bool herd_imma_packed_dparity_ptr(
     const void* engine, const uint8_t** out_d_parity) noexcept {
     if (!g_packed_dparity.active || engine == nullptr || engine != g_packed_dparity.engine ||
@@ -29106,6 +29121,7 @@ extern "C" __attribute__((visibility("default"))) bool herd_imma_packed_dparity_
     if (out_d_parity) *out_d_parity = g_packed_dparity.d_parity;
     return true;
 }
+#endif
 
 // Wave M10-R4B (Bug #1): Report whether grouped-moe's musa_sym_pp_step4 hook is actively installed
 // so outer turboquant-kv::batch_step_cuda yields hot_tail prepare_single/batch routing to step4/step3

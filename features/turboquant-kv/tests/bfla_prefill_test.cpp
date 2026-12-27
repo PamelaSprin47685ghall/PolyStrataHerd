@@ -712,11 +712,11 @@ void check_rows_planner_cct() {
         bool expect_dense_fallback;
     };
     const Case cases[] = {
-        {"odd_ws_cont_tail_short7_clean", Align::odd_int, 2048, 7, Tail::cont_clean, Fault::clean, true, false},
-        {"odd_ws_rewind_remember_clean", Align::odd_int, 2048, 16, Tail::cont_rebuilt_after_rewind, Fault::clean, true, false},
-        {"aligned_cont_prior_nan_fallback", Align::aligned, 2048, 16, Tail::cont_clean, Fault::prior_nan, true, true},
-        {"aligned_future_nan_ignored", Align::aligned, 2048, 12, Tail::off, Fault::after_chunk_nan, true, false},
-        {"aligned_anchor_nan_fallback", Align::aligned, 2048, 16, Tail::off, Fault::anchor_nan, true, true},
+        {"odd_ws_cont_tail_short7_clean", Align::odd_int, 4096, 7, Tail::cont_clean, Fault::clean, true, false},
+        {"odd_ws_rewind_remember_clean", Align::odd_int, 4096, 16, Tail::cont_rebuilt_after_rewind, Fault::clean, true, false},
+        {"aligned_cont_prior_nan_fallback", Align::aligned, 4096, 16, Tail::cont_clean, Fault::prior_nan, true, true},
+        {"aligned_future_nan_ignored", Align::aligned, 4096, 12, Tail::off, Fault::after_chunk_nan, true, false},
+        {"aligned_anchor_nan_fallback", Align::aligned, 4096, 16, Tail::off, Fault::anchor_nan, true, true},
         {"odd_ws_unaligned_anchor_reject", Align::odd_int, 2052, 12, Tail::off, Fault::clean, false, false},
         {"aligned_below_min_keys_reject", Align::aligned, 1920, 16, Tail::off, Fault::clean, false, false},
     };

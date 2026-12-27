@@ -951,7 +951,10 @@ def audit_r3_r4_r5_gm_static(gm_src: str) -> List[Finding]:
                 "grouped-moe/seams.cpp",
                 f"[{mode_tag}] sym_pp_draft_rows_and_batch_fused_argmax still has `e->whole_rec_ = e->recording_;` typo",
             ))
-        if not re.search(r"\be->whole_rec_\s*=\s*true\s*;", drw2b_fn):
+        if not re.search(
+            r"\be->whole_rec_\s*=\s*(?:true|musa_drw2b_eager_whole_rec_enabled\(\)\s*\?\s*true\s*:\s*e->recording_)\s*;",
+            drw2b_fn,
+        ):
             findings.append(Finding(
                 "R4_WHOLE_REC_TRUE_MISSING",
                 "grouped-moe/seams.cpp",
@@ -1015,6 +1018,7 @@ struct MockQwen4 {{
     bool recording_ = false;
     bool whole_rec_ = false;
 }};
+static inline bool musa_drw2b_eager_whole_rec_enabled() noexcept {{ return true; }}
 
 int main() {{
     int fails = 0;
@@ -1116,6 +1120,7 @@ def run_live_r5_gm_open_load_cct(gm_src: str, tmpdir: Path) -> List[Finding]:
 
 constexpr int64_t kStageRows = 16;
 static int g_sym_tp2_open_draft_req = -1;
+static int g_sym_tp3_open_draft_req = -1;
 static int g_mock_dev = 0;
 static int g_tp2_reg_calls = 0;
 
@@ -1156,6 +1161,20 @@ static bool sym_tp2_init_runtime() noexcept {{ return true; }}
 static bool sym_tp2_register_engine(const SymTp2EngineInfo&) noexcept {{ ++g_tp2_reg_calls; return true; }}
 static void sym_tp2_unregister_engine(const Engine*) noexcept {{}}
 static void sym_tp2_update_engine_stream(const Engine*, void*) noexcept {{}}
+static constexpr int kSymTp3World = 3;
+struct SymTp3Geometry {{}};
+static bool sym_tp3_enabled_by_env() noexcept {{ return parse_strict("HERD_ROCM_SYM_TP3"); }}
+static bool sym_tp3_init_runtime() noexcept {{ return true; }}
+static SymTp3Geometry sym_tp3_geometry_for_rank(int) noexcept {{ return {{}}; }}
+struct SymTp3EngineInfo {{
+    Engine* engine = nullptr;
+    void* stream = nullptr;
+    int rank = 0;
+    SymTp3Geometry geom{{}};
+}};
+static const SymTp3EngineInfo* sym_tp3_lookup_engine(const Engine*) noexcept {{ return nullptr; }}
+static bool sym_tp3_register_engine(const SymTp3EngineInfo&) noexcept {{ return true; }}
+static void sym_tp3_unregister_engine(const Engine*) noexcept {{}}
 }} // namespace gm
 
 static std::unique_ptr<Engine> original_engine_open_impl(const Options&) {{

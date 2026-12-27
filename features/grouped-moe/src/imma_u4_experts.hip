@@ -4975,6 +4975,7 @@ inline bool imma_musa_moe_dedup_enabled() noexcept {
 // Wave X17-B: Fail-closed opt-in toggle for 0-barrier SLC-direct perhead128 GDN wo kernel (R=2/4/8).
 // S80 ELF/bench verdict: slc<2/4/8> V=62 (drops R=2 4-Cluster V=48 -> 2-Cluster, -4% b2 / -6.4% b8) vs orig V=48/53/54.
 // Default OFF (opt-in via "1"): unset/""/"0" -> false, "1" -> true, any other value aborts (refuse to guess).
+#if defined(__MUSA_BUILD__)
 inline bool imma_musa_wo_slc_direct_enabled() noexcept {
     static const bool enabled = []() noexcept -> bool {
         const char* v = std::getenv("HERD_MUSA_WO_SLC_DIRECT");
@@ -4988,6 +4989,7 @@ inline bool imma_musa_wo_slc_direct_enabled() noexcept {
     }();
     return enabled;
 }
+#endif
 
 // Wave X43: Fail-closed opt-in toggle for the native-IMMA PerHead128 WO kernel
 // (imma_u4_c64_perhead128_souter_imma_n8_kernel). Default OFF (unset/""/"0" -> false,
@@ -11629,7 +11631,7 @@ imma_u4_moe_decode_gu_sk2_dedup_subr4_r16_256_kernel(const void* const* __restri
     for (int off = 0; ; off += kSubR) {
         int cnt_cur;
         {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             cnt_cur = sel.cnt;
         }
         if (off >= cnt_cur) break;
@@ -11641,14 +11643,14 @@ imma_u4_moe_decode_gu_sk2_dedup_subr4_r16_256_kernel(const void* const* __restri
             unsigned int ag0 = 0u, ag1 = 0u;
             const uint4* wg_it;
             {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 const int bx_it = int(blockIdx.x);
                 const int lane_it = (bx_it & 1) * 128 + (tid & 127);
                 const size_t wb_it = size_t(bx_it >> 1) * 16u * 256u + size_t(lane_it);
                 wg_it = reinterpret_cast<const uint4*>(((tid >> 7) == 1) ? sel.u_ptr0 : sel.g_ptr0) + wb_it;
             }
             auto load_sx_fast2 = [&](int pass_idx) {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 const uint32_t t_sub = u4_r16_pack_get32(sel.tok_lo, sel.tok_hi, off);
                 const uint32_t* x_cur = sel.x_u32;
                 const uint32_t t0 = t_sub & 0xFFu;
@@ -11722,14 +11724,14 @@ imma_u4_moe_decode_gu_sk2_dedup_subr4_r16_256_kernel(const void* const* __restri
             unsigned int ag0 = 0u, ag1 = 0u, ag2 = 0u, ag3 = 0u;
             const uint4* wg_it;
             {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 const int bx_it = int(blockIdx.x);
                 const int lane_it = (bx_it & 1) * 128 + (tid & 127);
                 const size_t wb_it = size_t(bx_it >> 1) * 16u * 256u + size_t(lane_it);
                 wg_it = reinterpret_cast<const uint4*>(((tid >> 7) == 1) ? sel.u_ptr0 : sel.g_ptr0) + wb_it;
             }
             auto load_sx_pass = [&](int pass_idx) {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 const uint32_t t_sub = u4_r16_pack_get32(sel.tok_lo, sel.tok_hi, off);
                 const uint32_t* x_cur = sel.x_u32;
                 const int ld_c = tid & 127;
@@ -11807,7 +11809,7 @@ imma_u4_moe_decode_gu_sk2_dedup_subr4_r16_256_kernel(const void* const* __restri
                 const uint32_t* x_sums_ep;
                 const float* x_scales_ep;
                 {
-                    const volatile auto& sel = s_sel;
+                    HERD_MOE_R16_SEL_REF(s_sel);
                     wgs7 = sel.wg_sum[row] << 7;
                     wgs_c = sel.wg_sc[row] * sel.g_oscale;
                     wus7 = sel.wu_sum[row] << 7;
@@ -11842,7 +11844,7 @@ imma_u4_moe_decode_gu_sk2_dedup_subr4_r16_256_kernel(const void* const* __restri
             }
         }
         {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             cnt_cur = sel.cnt;
         }
         // Convergent inter-chunk WAR barrier: half==0 finishes reading sm.sp before next chunk writes sm.sx!
@@ -12021,14 +12023,14 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_r16_preq_kernel(const void* const* __r
     for (int off = 0; ; off += kSubR) {
         int cnt_cur;
         {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             cnt_cur = sel.cnt;
         }
         if (off >= cnt_cur) break;
         const int m_sub = min(kSubR, cnt_cur - off);
 
         if (tid < m_sub) {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             const uint32_t d_sub = u4_r16_pack_get32(sel.dst_lo, sel.dst_hi, off);
             const int idx = sel.base_off + int((d_sub >> (tid * 8)) & 0xFFu);
             s_hsc[tid] = sel.h_sc_preq[idx];
@@ -12036,7 +12038,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_r16_preq_kernel(const void* const* __r
         }
         if (m_sub <= 2) {
             // CTA-uniform fast path (m_sub in {1, 2}): load full 512 int8 ONCE outside tile loop (0 HBM reloads!).
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             const uint32_t d_sub = u4_r16_pack_get32(sel.dst_lo, sel.dst_hi, off);
             const int r_ld = tid >> 7;
             const int c_ld = tid & 127;
@@ -12052,7 +12054,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_r16_preq_kernel(const void* const* __r
             HERD_KEEP_REG_1(tile);
             const uint4* wp;
             {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 wp = reinterpret_cast<const uint4*>(sel.d_ptr0)
                    + size_t(int(blockIdx.x) * 2 + tile) * 4u * 256u + size_t(tid);
             }
@@ -12076,7 +12078,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_r16_preq_kernel(const void* const* __r
                 // Write directly from registers without clobbering sh_u.sh -> tile 1 reuses sh_u.sh with 0 barriers!
                 if (k4_l == 0) {
                     const int col64 = tid >> 2;
-                    const volatile auto& sel = s_sel;
+                    HERD_MOE_R16_SEL_REF(s_sel);
                     const uint32_t ep_d = u4_r16_pack_get32(sel.dst_lo, sel.dst_hi, off);
                     float* out_base = sel.out_base;
                     const float d_oscale = sel.d_oscale;
@@ -12101,7 +12103,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_r16_preq_kernel(const void* const* __r
 #pragma unroll 1
                 for (int kp = 0; kp < 2; ++kp) {
                     {
-                        const volatile auto& sel = s_sel;
+                        HERD_MOE_R16_SEL_REF(s_sel);
                         const uint32_t d_sub = u4_r16_pack_get32(sel.dst_lo, sel.dst_hi, off);
                         const int r_ld = tid >> 6;
                         const int c_ld = tid & 63;
@@ -12135,7 +12137,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_r16_preq_kernel(const void* const* __r
                     sh_u.ep_a[2 * 64 + col64] = a2;
                     if (m_sub > 3) sh_u.ep_a[3 * 64 + col64] = a3;
 
-                    const volatile auto& sel = s_sel;
+                    HERD_MOE_R16_SEL_REF(s_sel);
                     const uint32_t ep_d = u4_r16_pack_get32(sel.dst_lo, sel.dst_hi, off);
                     float* out_base = sel.out_base;
                     const float d_oscale = sel.d_oscale;
@@ -12160,7 +12162,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_r16_preq_kernel(const void* const* __r
             }
         }
         {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             cnt_cur = sel.cnt;
         }
         // Convergent inter-chunk WAR barrier: epilogue finishes reading s_hsc/s_hsu/ep_a before next chunk!
@@ -12344,14 +12346,14 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_1p_r16_preq_kernel(const void* const* 
     for (int off = 0; ; off += kSubR) {
         int cnt_cur;
         {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             cnt_cur = sel.cnt;
         }
         if (off >= cnt_cur) break;
         const int m_sub = min(kSubR, cnt_cur - off);
 
         if (tid < m_sub) {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             const uint32_t d_sub = u4_r16_pack_get32(sel.dst_lo, sel.dst_hi, off);
             const int idx = sel.base_off + int((d_sub >> (tid * 8)) & 0xFFu);
             s_hsc[tid] = sel.h_sc_preq[idx];
@@ -12359,7 +12361,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_1p_r16_preq_kernel(const void* const* 
         }
         // 1-Pass full 512 int8 load ONCE outside tile loop for ALL m_sub in [1..4] (0 HBM reloads!).
         {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             const uint32_t d_sub = u4_r16_pack_get32(sel.dst_lo, sel.dst_hi, off);
             const int r_ld = tid >> 7;
             const int c_ld = tid & 127;
@@ -12383,7 +12385,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_1p_r16_preq_kernel(const void* const* 
 #endif
             const uint4* wp;
             {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 wp = reinterpret_cast<const uint4*>(sel.d_ptr0)
                    + size_t(int(blockIdx.x) * 2 + tile) * 4u * 256u + size_t(tid);
             }
@@ -12406,7 +12408,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_1p_r16_preq_kernel(const void* const* 
 
                 if (k4_l == 0) {
                     const int col64 = tid >> 2;
-                    const volatile auto& sel = s_sel;
+                    HERD_MOE_R16_SEL_REF(s_sel);
                     const uint32_t ep_d = u4_r16_pack_get32(sel.dst_lo, sel.dst_hi, off);
                     float* out_base = sel.out_base;
                     const float d_oscale = sel.d_oscale;
@@ -12446,7 +12448,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_1p_r16_preq_kernel(const void* const* 
                 // Direct register epilogue without touching sh_u.sh -> tile 1 reuses sh_u.sh with 0 reloads!
                 if (k4_l == 0) {
                     const int col64 = tid >> 2;
-                    const volatile auto& sel = s_sel;
+                    HERD_MOE_R16_SEL_REF(s_sel);
                     const uint32_t ep_d = u4_r16_pack_get32(sel.dst_lo, sel.dst_hi, off);
                     float* out_base = sel.out_base;
                     const float d_oscale = sel.d_oscale;
@@ -12478,7 +12480,7 @@ imma_u4_moe_decode_down_fw256_dedup_subr4_1p_r16_preq_kernel(const void* const* 
             }
         }
         {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             cnt_cur = sel.cnt;
         }
         // Convergent inter-chunk WAR barrier: finish reading sh_u.sh/s_hsc/s_hsu before next chunk loads!
@@ -12638,12 +12640,12 @@ imma_u4_moe_decode_gu_sk2_plan_subr2_r16_256_kernel(const void* const* __restric
     for (int off = 0; off < cnt; off += kSubR) {
         int cnt_cur = cnt;
         if constexpr (SPLIT_PROJ) {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             cnt_cur = sel.cnt;
         }
         const bool has1 = (off + 1 < cnt_cur);
         auto token_pair = [&]() -> uint32_t {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             return u4_r16_pack_get16(sel.tok_lo, sel.tok_hi, off);
         };
         uint32_t q0_hi = 0u, q1_hi = 0u;
@@ -12651,7 +12653,7 @@ imma_u4_moe_decode_gu_sk2_plan_subr2_r16_256_kernel(const void* const* __restric
             const uint32_t t_sub = token_pair();
             const uint32_t* x_cur = x_u32;
             if constexpr (SPLIT_PROJ) {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 x_cur = sel.x_u32;
             }
             const uint32_t* x0 = x_cur + size_t(t_sub & 0xFFu) * 512u;
@@ -12678,7 +12680,7 @@ imma_u4_moe_decode_gu_sk2_plan_subr2_r16_256_kernel(const void* const* __restric
         const uint4* wg_it = wgp;
         const uint4* wu_it = wup;
         if constexpr (SPLIT_PROJ) {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             const int bx_it = int(blockIdx.x);
             const int lane_it = (bx_it & 1) * 128 + (tid & 127);
             const size_t wb_it = size_t(bx_it >> 1) * 16u * 256u + size_t(lane_it);
@@ -12714,7 +12716,7 @@ imma_u4_moe_decode_gu_sk2_plan_subr2_r16_256_kernel(const void* const* __restric
                 __syncthreads();
                 if constexpr (SPLIT_PROJ) {
                     const uint32_t t_sub = token_pair();
-                    const volatile auto& sel = s_sel;
+                    HERD_MOE_R16_SEL_REF(s_sel);
                     const uint32_t* x_cur = sel.x_u32;
                     const uint32_t* x0 = x_cur + size_t(t_sub & 0xFFu) * 512u;
                     sm.sx[tid] = x0[256 + tid];
@@ -12770,7 +12772,7 @@ imma_u4_moe_decode_gu_sk2_plan_subr2_r16_256_kernel(const void* const* __restric
                 const uint32_t* x_sums_ep = x_sums;
                 const float* x_scales_ep = x_scales;
                 {
-                    const volatile auto& sel = s_sel;
+                    HERD_MOE_R16_SEL_REF(s_sel);
                     wgs7 = sel.wg_sum[row] << 7;
                     wgs_c = sel.wg_sc[row] * sel.g_oscale;
                     wus7 = sel.wu_sum[row] << 7;
@@ -12813,7 +12815,7 @@ imma_u4_moe_decode_gu_sk2_plan_subr2_r16_256_kernel(const void* const* __restric
             }
         }
         if constexpr (SPLIT_PROJ) {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             cnt = sel.cnt;
         }
         if (off + kSubR < cnt) __syncthreads();
@@ -12939,7 +12941,7 @@ imma_u4_moe_decode_down_fw256_plan_subr2_r16_inline_q512_kernel(const void* cons
     for (int off = 0; ; off += kSubR) {
         int cnt_cur = cnt;
         {
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             cnt_cur = sel.cnt;
         }
         if (off >= cnt_cur) break;
@@ -12948,11 +12950,11 @@ imma_u4_moe_decode_down_fw256_plan_subr2_r16_inline_q512_kernel(const void* cons
         {
             uint32_t d_sub;
             {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 d_sub = u4_r16_pack_get16(sel.dst_lo, sel.dst_hi, off);
             }
             if constexpr (PREQUANT_H) {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 const int base_off = sel.base_off;
                 const uint32_t* hu_p = sel.h_u32_preq;
                 const float* hs_p = sel.h_sc_preq;
@@ -12973,7 +12975,7 @@ imma_u4_moe_decode_down_fw256_plan_subr2_r16_inline_q512_kernel(const void* cons
                     }
                 }
             } else {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 const float* h_base = sel.h_base;
                 float hsc = 0.0f;
                 uint32_t hsu = 0u;
@@ -13000,7 +13002,7 @@ imma_u4_moe_decode_down_fw256_plan_subr2_r16_inline_q512_kernel(const void* cons
             }();
             const uint4* wp_cur = wp0;
             if constexpr (SERIAL_TILE) {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 wp_cur = reinterpret_cast<const uint4*>(sel.d_ptr0) +
                          size_t(int(blockIdx.x) * 2) * 4u * 256u + size_t(tid);
             }
@@ -13047,7 +13049,7 @@ imma_u4_moe_decode_down_fw256_plan_subr2_r16_inline_q512_kernel(const void* cons
             }
 
             if (k4_l == 0) {
-                const volatile auto& sel = s_sel;
+                HERD_MOE_R16_SEL_REF(s_sel);
                 const uint32_t ep_d = u4_r16_pack_get16(sel.dst_lo, sel.dst_hi, off);
                 float* out_base = sel.out_base;
                 const float d_oscale = sel.d_oscale;
@@ -13089,7 +13091,7 @@ imma_u4_moe_decode_down_fw256_plan_subr2_r16_inline_q512_kernel(const void* cons
                 HERD_KEEP_REG_1(tile);
                 project(tile);
             }
-            const volatile auto& sel = s_sel;
+            HERD_MOE_R16_SEL_REF(s_sel);
             cnt = sel.cnt;
         } else {
             project(0);
@@ -13132,7 +13134,7 @@ imma_u4_moe_decode_gu_sk2_dedup_per32_r16_256_kernel(
     const int b32 = int(blockIdx.x);
     const int by = int(blockIdx.y);
     const int sh_rows_per_slot = (sh_n_ff == 256) ? (2 * kSubR) : kSubR;
-    const int sh_slots = HAS_SHARED ? ((n + sh_rows_per_slot - 1) / sh_rows_per_slot) : 0;
+    const int sh_slots = HAS_SHARED ? ((n + sh_rows_per_slot - 1) >> ((sh_n_ff == 256) ? (kSubR == 4 ? 3 : 2) : (kSubR == 4 ? 2 : 1))) : 0;
     const bool is_sh = HAS_SHARED && (by < sh_slots);
     const int b32_eff = is_sh ? (sh_n_ff == 256 ? (b32 & 7) : b32) : b32;
     const int a = is_sh ? rr : (by - sh_slots);
@@ -22948,16 +22950,14 @@ imma_u3_g256_dense_r16_32row_argmax_kernel(const uint4* __restrict__ w_u4,
             const uint32_t w0 = from1(w_cur.z);
             const uint32_t w1 = from1(w_cur.w);
             const uint32_t w2 = from0(w_cur.x);
-            // Prefetch next step's wb into r_grp==1 while all 64 dp4a instructions execute!
-            if (r_grp == 1 && step + 1 < 4) w_cur = w_base[w_off + 256u];
             run_triplet(w0, w1, w2, 0);
         }
         {
             const uint32_t w0 = from0(w_cur.y);
             const uint32_t w1 = from0(w_cur.z);
             const uint32_t w2 = from0(w_cur.w);
-            // Prefetch next step's wa into r_grp==0 while all 64 dp4a instructions execute!
-            if (r_grp == 0 && step + 1 < 4) w_cur = w_base[w_off];
+            // Single uniform prefetch for next step's wa (r_grp==0) / wb (r_grp==1); saves 2 divergent execz branches.
+            if (step + 1 < 4) w_cur = w_base[w_off + uint32_t(r_grp * 256)];
             run_triplet(w0, w1, w2, 8);
         }
 
@@ -30501,14 +30501,14 @@ static inline bool imma_rocm_dense_256cta_r16_enabled() noexcept {
 }
 
 // Wave R12-A3: Fail-closed HIP mode selector for R in [9..16] wo/dense decode (n_in <= 2048):
-//   unset / "" / "1" -> 1 (1-barrier 128T R=8 imma_u4_c64_fw_rN_kernel<128, true, 8, 512>, grid=(n_pad/32, 2))
-//   "2"              -> 2 (1-barrier 256T R=4 imma_u4_c64_fw_rN_kernel<256, true, 4, 512>, grid=(n_pad/64, 4))
+//   unset / "" / "2" -> 2 (promoted default: 1-barrier 256T R=4 imma_u4_c64_fw_rN_kernel<256, true, 4, 512>, grid=(n_pad/64, 4))
+//   "1"              -> 1 (rollback: 1-barrier 128T R=16 imma_u4_c64_fw_rN_kernel<128, true, 16, 512>, grid=(n_pad/32, 1))
 //   "0"              -> 0 (pass-through to prior 256cta_r16 / launch_u4_c64_fw_rocm fallback)
 //   anything else    -> stderr + std::abort()
 static inline int imma_parse_rocm_wo_r16_mode_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) return 1;
+    if (!v || v[0] == '\0' || (v[0] == '2' && v[1] == '\0')) return 2;
     if (v[0] == '0' && v[1] == '\0') return 0;
-    if (v[0] == '2' && v[1] == '\0') return 2;
+    if (v[0] == '1' && v[1] == '\0') return 1;
     std::fprintf(stderr,
                  "[herd-imma-u4] FATAL: invalid HERD_ROCM_WO_R16_MODE='%s' "
                  "(expected unset, \"\", \"0\", \"1\", or \"2\")\n",
@@ -30903,6 +30903,7 @@ imma_u4_c64_perhead128_256cta_rN_kernel(const uint4* __restrict__ w_u4,
 // Eliminates load_chunk/s_hsc/s_hbi and all pass-boundary __syncthreads() by reading SLC-hot
 // x_u32/h_scale/h_bias directly; identical p-order uint32 __dp4a + float fmaf -> strictly 0-ULP.
 // Raw SMEM = 2,064 B (union 2,048 B + s_ep 16 B), 0-shfl, 0-atomic, 0-LMEM.
+#if defined(__MUSA_BUILD__)
 template <int R>
 __global__ void __launch_bounds__(256, 4)
 imma_u4_c64_perhead128_256cta_slc_rN_kernel(const uint4* __restrict__ w_u4,
@@ -31037,6 +31038,7 @@ imma_u4_c64_perhead128_256cta_slc_rN_kernel(const uint4* __restrict__ w_u4,
         }
     }
 }
+#endif
 
 #if defined(__MUSA_BUILD__)
 // Wave X99 (O-24): Standalone FP32(4096) -> PerHead128 quantize kernel, grid=(32, rows) x 128T.
@@ -31555,7 +31557,10 @@ bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead
     if (!w.base || w.asym_group != 0 || w.smooth_off != 0u || w.is_u3) return false;
     if (!px.x_u32 || !px.h_scale || !px.h_bias || !y || !stream) return false;
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    if (px.n_in != w.n_in || (w.n_in != 2048 && w.n_in != 4096) || px.rows < 1 || px.rows > 16) return false;
+    const bool hip_nin_ok =
+        (w.n_in == 1024 || w.n_in == 1280 || w.n_in == 1536 || w.n_in == 1792 || w.n_in == 2048) ||
+        (w.n_in == 4096 && px.rows <= 8);
+    if (px.n_in != w.n_in || !hip_nin_ok || px.rows < 1 || px.rows > 16) return false;
 #else
     if (px.n_in != w.n_in || (w.n_in != 2048 && w.n_in != 4096) || px.rows < 1 || px.rows > 16) return false;
 #endif
@@ -31620,6 +31625,7 @@ bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead
         return true;
     }
 #endif
+#if defined(__MUSA_BUILD__)
     if (imma_musa_wo_slc_direct_enabled()) {
         if (px.rows <= 4) {
             imma_u4_c64_perhead128_256cta_slc_rN_kernel<4><<<blocks8, 256, 0, st>>>(
@@ -31631,7 +31637,9 @@ bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead
             imma_u4_c64_perhead128_256cta_slc_rN_kernel<16><<<blocks8, 256, 0, st>>>(
                 w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
         }
-    } else if (px.rows <= 4) {
+    } else
+#endif
+    if (px.rows <= 4) {
         imma_u4_c64_perhead128_256cta_rN_kernel<4><<<blocks8, 256, 0, st>>>(
             w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
     } else if (px.rows <= 8) {

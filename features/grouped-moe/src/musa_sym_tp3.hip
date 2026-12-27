@@ -7,6 +7,7 @@
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 
 #include "imma_u4_experts.hpp"
+#include <herd/env.hpp>
 #include <cuda_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -35,13 +36,7 @@ constexpr int kSymTp3LmMaxRows = 32;
 // Each decode bank/slot buffer covers FP16 (4096 B/row = 1024 u32/row).
 constexpr size_t kSymTp3DecodeSlotU32 = size_t(kSymTp3MaxRows) * 1024u; // 16 rows * 4096 B = 64 KiB
 static bool sym_tp3_ar_fp32_causal_enabled() noexcept {
-    static const bool kOn = []() {
-        const char* v = std::getenv("HERD_ROCM_TP3_AR_FP32_CAUSAL");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_TP3_AR_FP32_CAUSAL=\"%s\" (expected 0 or 1)\n", v);
-        std::abort();
-    }();
+    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_TP3_AR_FP32_CAUSAL", false);
     return kOn;
 }
 static inline size_t sym_tp3_prefill_slot_u32() noexcept {
@@ -69,12 +64,7 @@ static int sym_tp3_prefill_ctas() noexcept {
 }
 
 static bool sym_tp3_parse_toggle_01_env(const char* name, const char* v, bool default_on = false) noexcept {
-    if (!v || v[0] == '\0') return default_on;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    std::fprintf(stderr, "[herd-rocm] FATAL: invalid %s=%s (expected unset, \"\", '0', or '1')\n", name, v);
-    std::fflush(stderr);
-    std::abort();
+    return ::herd::parse_strict_01_env("herd-rocm", name, v, default_on);
 }
 
 static bool sym_tp3_ar_gr_norm_batch4_rms_enabled() noexcept {
@@ -956,13 +946,7 @@ sym_tp3_allreduce_perrow_fp16_kernel(int rank,
 
 // 4B-FP16: Bulk Prefill FP16 AllReduce (rows in 1..512, dim == 2048, grid=16 CTAs).
 static bool sym_tp3_ar_nofence_enabled() noexcept {
-    static const bool kOn = []() {
-        const char* v = std::getenv("HERD_ROCM_SYM_TP3_AR_NOFENCE");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_SYM_TP3_AR_NOFENCE='%s' (expected 0 or 1)\n", v);
-        std::abort();
-    }();
+    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_SYM_TP3_AR_NOFENCE", false);
     return kOn;
 }
 
@@ -1174,14 +1158,7 @@ sym_tp3_allreduce_bulk_fp16_kernel(int rank,
 // Empty-range CTAs (row_beg >= row_end) MUST still execute flag handshake and advance seq.
 // Prefill gr_norm NO_LOCAL toggle (default ON, fail-closed): skip loc_my write/read and re-pack bo4 in loop2.
 static bool sym_tp3_gr_norm_no_local_enabled() noexcept {
-    static const bool kOn = []() {
-        const char* v = std::getenv("HERD_ROCM_SYM_TP3_GR_NORM_NO_LOCAL");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_SYM_TP3_GR_NORM_NO_LOCAL='%s' (expected unset, empty, '0', or '1')\n", v);
-        std::abort();
-    }();
+    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_SYM_TP3_GR_NORM_NO_LOCAL", true);
     return kOn;
 }
 
@@ -2407,13 +2384,7 @@ sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm_p2p_kernel(int rank,
 
 // Prefill Bulk Tik-Tok toggle (default OFF, fail-closed).
 static bool sym_tp3_pf_tiktok_enabled() noexcept {
-    static const bool kOn = []() {
-        const char* v = std::getenv("HERD_ROCM_TP3_PF_TIKTOK");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_TP3_PF_TIKTOK='%s' (expected unset, empty, '0', or '1')\n", v);
-        std::abort();
-    }();
+    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_TP3_PF_TIKTOK", false);
     return kOn;
 }
 
@@ -4010,14 +3981,7 @@ bool sym_tp3_allreduce_inplace(int rank, float* buf, int rows, int dim, void* st
 }
 
 bool sym_tp3_gr_norm_quant_xn_enabled() noexcept {
-    static const bool kOn = []() {
-        const char* v = std::getenv("HERD_ROCM_SYM_TP3_GR_NORM_QUANT_XN");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_SYM_TP3_GR_NORM_QUANT_XN='%s' (expected unset, empty, '0', or '1')\n", v);
-        std::abort();
-    }();
+    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_SYM_TP3_GR_NORM_QUANT_XN", true);
     return kOn;
 }
 

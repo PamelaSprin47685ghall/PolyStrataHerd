@@ -782,21 +782,27 @@ def audit_r3_gdn_leap_and_seams_qwen4(gdn_hip: str, seams_q4: str) -> List[Findi
         findings.append(Finding("R3_GDN_K_SEQS8_MISSING", f"gdn_leap.hip [HIP_DEVICE] missing {GDN_KERNEL_SEQS8}"))
     else:
         k_gdn8_c = strip_c_comments_and_strings(k_gdn8, keep_strings=False)
-        if not re.search(r"template\s*<\s*bool\s+WRITE_Q8\s*=\s*true\s*,\s*bool\s+INLINE_L2_QK\s*=\s*false\s*>", k_gdn8_c):
+        # Unified 5-param seqs8 template (R12-C + R18-B1 PH128 + ZERO_SHFL + INT8_STATE).
+        if not re.search(
+            r"template\s*<\s*bool\s+WRITE_Q8\s*=\s*true\s*,\s*bool\s+WRITE_PH128\s*=\s*false\s*,\s*"
+            r"bool\s+INLINE_L2_QK\s*=\s*false\s*,\s*bool\s+ZERO_SHFL\s*=\s*false\s*,\s*bool\s+INT8_STATE\s*=\s*false\s*>",
+            k_gdn8_c,
+        ):
             findings.append(
                 Finding(
                     "R3_GDN_K_SEQS8_TEMPLATE",
-                    f"{GDN_KERNEL_SEQS8} must have `template <bool WRITE_Q8 = true, bool INLINE_L2_QK = false>`",
+                    f"{GDN_KERNEL_SEQS8} must have unified 5-param template <WRITE_Q8, WRITE_PH128, INLINE_L2_QK, ZERO_SHFL, INT8_STATE>",
                 )
             )
-        m_body = re.search(
+        # Inspect the INLINE_L2_QK/ZERO_SHFL branch (all body calls must keep EXACT_SQRT=false).
+        body_matches = re.findall(
             r"leap_q4_gdn_raw_fp16_head32_512_musa_body\s*<\s*([^>]+)>",
             k_gdn8_c,
         )
-        if not m_body:
+        if not body_matches:
             findings.append(Finding("R3_GDN_K_SEQS8_BODY_CALL", f"{GDN_KERNEL_SEQS8} missing musa_body call"))
         else:
-            targs = [a.strip() for a in m_body.group(1).split(",")]
+            targs = [a.strip() for a in body_matches[-1].split(",")]
             if len(targs) < 2 or targs[0] != "INLINE_L2_QK" or targs[1] != "WRITE_Q8":
                 findings.append(
                     Finding(
@@ -804,13 +810,15 @@ def audit_r3_gdn_leap_and_seams_qwen4(gdn_hip: str, seams_q4: str) -> List[Findi
                         f"{GDN_KERNEL_SEQS8} musa_body template args `{targs}` must start with <INLINE_L2_QK, WRITE_Q8>",
                     )
                 )
-            if len(targs) >= 3 and targs[2] not in ("false", "0"):
-                findings.append(
-                    Finding(
-                        "R3_GDN_K_SEQS8_EXACT_SQRT",
-                        f"{GDN_KERNEL_SEQS8} [HIP] passes EXACT_SQRT=`{targs[2]}`, must be `false` (rsqrtf path)",
+            for bm in body_matches:
+                bt = [a.strip() for a in bm.split(",")]
+                if len(bt) >= 3 and bt[2] not in ("false", "0"):
+                    findings.append(
+                        Finding(
+                            "R3_GDN_K_SEQS8_EXACT_SQRT",
+                            f"{GDN_KERNEL_SEQS8} [HIP] passes EXACT_SQRT=`{bt[2]}`, must be `false` (rsqrtf path)",
+                        )
                     )
-                )
 
     # 3. gdn_leap.hip: leap_q4_gdn_raw_fp16_state_only_seqs8 host wrapper
     h_gdn8 = extract_function_block(gdn_hip_host, GDN_HOST_STATE_SEQS8)
@@ -824,10 +832,10 @@ def audit_r3_gdn_leap_and_seams_qwen4(gdn_hip: str, seams_q4: str) -> List[Findi
             findings.append(Finding("R3_GDN_HOST_STATE_SEQS8_STALE_4", f"{GDN_HOST_STATE_SEQS8} erroneously caps `seqs.n <= 4`"))
         if "pack_seq_batch8(" not in h_gdn8_c:
             findings.append(Finding("R3_GDN_HOST_STATE_SEQS8_PACK8", f"{GDN_HOST_STATE_SEQS8} must call pack_seq_batch8(seqs)"))
-        if not re.search(rf"{GDN_KERNEL_SEQS8}\s*<\s*false\s*,\s*true\s*>", h_gdn8_c):
-            findings.append(Finding("R3_GDN_HOST_STATE_SEQS8_LAUNCH_FALSE", f"{GDN_HOST_STATE_SEQS8} missing <false, true> launch"))
-        if not re.search(rf"{GDN_KERNEL_SEQS8}\s*<\s*true\s*,\s*true\s*>", h_gdn8_c):
-            findings.append(Finding("R3_GDN_HOST_STATE_SEQS8_LAUNCH_TRUE", f"{GDN_HOST_STATE_SEQS8} missing <true, true> launch"))
+        if not re.search(rf"{GDN_KERNEL_SEQS8}\s*<\s*false\s*,\s*false\s*,\s*true(?:\s*,\s*false\s*,\s*(?:false|true))?\s*>", h_gdn8_c):
+            findings.append(Finding("R3_GDN_HOST_STATE_SEQS8_LAUNCH_FALSE", f"{GDN_HOST_STATE_SEQS8} missing <false, false, true> launch"))
+        if not re.search(rf"{GDN_KERNEL_SEQS8}\s*<\s*true\s*,\s*false\s*,\s*true(?:\s*,\s*false\s*,\s*(?:false|true))?\s*>", h_gdn8_c):
+            findings.append(Finding("R3_GDN_HOST_STATE_SEQS8_LAUNCH_TRUE", f"{GDN_HOST_STATE_SEQS8} missing <true, false, true> launch"))
 
     # 4. seams_qwen4.cpp: weak symbol + HIP O-07 n<=16 / conv.n<=8 wiring + R1B/R5B regression guards
     q4_hip_c = strip_c_comments_and_strings(q4_hip, keep_strings=True)
@@ -2104,7 +2112,7 @@ def _build_clean_contract_fixtures() -> Dict[str, str]:
         }
 
         #if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-        template <bool WRITE_Q8 = true, bool INLINE_L2_QK = false>
+        template <bool WRITE_Q8 = true, bool WRITE_PH128 = false, bool INLINE_L2_QK = false, bool ZERO_SHFL = false, bool INT8_STATE = false>
         __global__ void __launch_bounds__(512, 2) leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel(int x) {
             leap_q4_gdn_raw_fp16_head32_512_musa_body<INLINE_L2_QK, WRITE_Q8, false>(x);
         }
@@ -2113,9 +2121,9 @@ def _build_clean_contract_fixtures() -> Dict[str, str]:
             require_arg(v_heads > 0 && seqs.n <= 8, "seqs8");
             const SeqBatch8 seqs8 = pack_seq_batch8(seqs);
             if (out_xq != nullptr) {
-                leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel<true, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(0);
+                leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel<true, false, true, false, false><<<dim3(v_heads, seqs.n), 512, 0, st>>>(0);
             } else {
-                leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel<false, true><<<dim3(v_heads, seqs.n), 512, 0, st>>>(0);
+                leap_q4_gdn_fp16_head32_512_seqs8_musa_kernel<false, false, true, false, false><<<dim3(v_heads, seqs.n), 512, 0, st>>>(0);
             }
             (void)seqs8;
         }
@@ -2296,7 +2304,7 @@ class TestWaveR12cGdnO07Seqs8Adversarial(unittest.TestCase):
         st_gdn = parse_gfx1030_isa(asm_gdn or "")
 
         gdn_fails: List[str] = []
-        for wq8, tag in ((0, "ILb0ELb1EE"), (1, "ILb1ELb1EE")):
+        for wq8, tag in ((0, "ILb0ELb0ELb1ELb0ELb0EE"), (1, "ILb1ELb0ELb1ELb0ELb0EE")):
             matches = [
                 st for nm, st in st_gdn.items()
                 if GDN_KERNEL_SEQS8 in nm and tag in nm

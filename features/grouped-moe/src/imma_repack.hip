@@ -22789,6 +22789,15 @@ __device__ __forceinline__ float imma_route_sortable_u32_to_float(uint32_t s) {
 }
 #endif
 
+// Parity / TP-world expert ownership filter: parity_rank < 0 -> all experts;
+// 0..15 -> 2-way (eid & 1) == parity_rank; >= 16 -> world = (parity_rank >> 4),
+// rem = (parity_rank & 15), (eid % world) == rem (e.g. TP3 uses 48, 49, 50).
+__device__ __host__ __forceinline__ bool imma_expert_owned_by_rank(int eid, int parity_rank) {
+    if (parity_rank < 0) return true;
+    if (parity_rank >= 16) return (eid % (parity_rank >> 4)) == (parity_rank & 15);
+    return (eid & 1) == parity_rank;
+}
+
 // Wave X7-A + Wave R11-B: 1-Pass zero-swap 32-CTA Router (R in {2, 4, 8}) + Distributed sh_gate & xn_u32_out +
 // optional HIP Last-CTA 8-Wave32 Top-8 Softmax & Post-Softmax Parity Filter!
 //   - R==2 (4.2 KiB LDS): 2x128T register-resident quant (2 barriers).
@@ -22957,23 +22966,12 @@ imma_u8_router_shgate_fast_rN_kernel(const uint4* __restrict__ w64,
         const int q_row = tid >> 6; // 0..3 (64 threads / 2 warps per row)
         const int q_lt  = tid & 63; // 0..63
         float am = 0.0f;
-        float4 vv[R4_FAST_OPT ? 8 : 1]{};
         if (q_row < rows) {
             const float4* x4 = reinterpret_cast<const float4*>(xn_f32 + size_t(q_row) * 2048u);
-            if constexpr (R4_FAST_OPT) {
-#pragma unroll
-                for (int c = 0; c < 8; ++c) vv[c] = x4[c * 64 + q_lt];
-#pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    const float4 v = vv[c];
-                    am = fmaxf(am, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-                }
-            } else {
 #pragma unroll 1
-                for (int c = 0; c < 8; ++c) {
-                    const float4 v = x4[c * 64 + q_lt];
-                    am = fmaxf(am, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-                }
+            for (int c = 0; c < 8; ++c) {
+                const float4 v = x4[c * 64 + q_lt];
+                am = fmaxf(am, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
             }
         }
         am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
@@ -22989,17 +22987,10 @@ imma_u8_router_shgate_fast_rN_kernel(const uint4* __restrict__ w64,
         const int sx_base = q_row * 512 + q_lt;
         if (q_row < rows && row_amax > 0.0f) {
             const float inv = 127.0f / row_amax;
-            if constexpr (R4_FAST_OPT) {
-#pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    sm.sx[sx_base + c * 64] = pack4_u8_from_f4(vv[c], inv, lsum);
-                }
-            } else {
-                const float4* x4 = reinterpret_cast<const float4*>(xn_f32 + size_t(q_row) * 2048u);
+            const float4* x4 = reinterpret_cast<const float4*>(xn_f32 + size_t(q_row) * 2048u);
 #pragma unroll 1
-                for (int c = 0; c < 8; ++c) {
-                    sm.sx[sx_base + c * 64] = pack4_u8_from_f4(x4[c * 64 + q_lt], inv, lsum);
-                }
+            for (int c = 0; c < 8; ++c) {
+                sm.sx[sx_base + c * 64] = pack4_u8_from_f4(x4[c * 64 + q_lt], inv, lsum);
             }
         } else {
 #pragma unroll 1
@@ -23159,23 +23150,25 @@ imma_u8_router_shgate_fast_rN_kernel(const uint4* __restrict__ w64,
         acc3 = __dp4a(wv1.x, sm.sx[1536 + ko1 +  0], acc3); acc3 = __dp4a(wv1.y, sm.sx[1536 + ko1 +  4], acc3);
         acc3 = __dp4a(wv1.z, sm.sx[1536 + ko1 +  8], acc3); acc3 = __dp4a(wv1.w, sm.sx[1536 + ko1 + 12], acc3);
     } else if constexpr (R == 4 && R4_FAST_OPT) {
-        const uint4 wv0 = wp[size_t(k_sub +  0) * 256u];
-        const uint4 wv1 = wp[size_t(k_sub +  8) * 256u];
-        const uint4 wv2 = wp[size_t(k_sub + 16) * 256u];
-        const uint4 wv3 = wp[size_t(k_sub + 24) * 256u];
-        const uint4 wvs[4] = {wv0, wv1, wv2, wv3};
+#pragma unroll 1
+        for (int pair = 0; pair < 2; ++pair) {
+            const int it0 = pair * 2;
+            const uint4 wv0 = wp[size_t(k_sub + (it0 + 0) * 8) * 256u];
+            const uint4 wv1 = wp[size_t(k_sub + (it0 + 1) * 8) * 256u];
+            const uint4 wvs[2] = {wv0, wv1};
 #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const uint4 wv = wvs[it];
-            const int ko = (k_sub + it * 8) * 16 + k4;
-            acc0 = __dp4a(wv.x, sm.sx[ko +  0], acc0); acc0 = __dp4a(wv.y, sm.sx[ko +  4], acc0);
-            acc0 = __dp4a(wv.z, sm.sx[ko +  8], acc0); acc0 = __dp4a(wv.w, sm.sx[ko + 12], acc0);
-            acc1 = __dp4a(wv.x, sm.sx[512 + ko +  0], acc1); acc1 = __dp4a(wv.y, sm.sx[512 + ko +  4], acc1);
-            acc1 = __dp4a(wv.z, sm.sx[512 + ko +  8], acc1); acc1 = __dp4a(wv.w, sm.sx[512 + ko + 12], acc1);
-            acc2 = __dp4a(wv.x, sm.sx[1024 + ko +  0], acc2); acc2 = __dp4a(wv.y, sm.sx[1024 + ko +  4], acc2);
-            acc2 = __dp4a(wv.z, sm.sx[1024 + ko +  8], acc2); acc2 = __dp4a(wv.w, sm.sx[1024 + ko + 12], acc2);
-            acc3 = __dp4a(wv.x, sm.sx[1536 + ko +  0], acc3); acc3 = __dp4a(wv.y, sm.sx[1536 + ko +  4], acc3);
-            acc3 = __dp4a(wv.z, sm.sx[1536 + ko +  8], acc3); acc3 = __dp4a(wv.w, sm.sx[1536 + ko + 12], acc3);
+            for (int j = 0; j < 2; ++j) {
+                const uint4 wv = wvs[j];
+                const int ko = (k_sub + (it0 + j) * 8) * 16 + k4;
+                acc0 = __dp4a(wv.x, sm.sx[ko +  0], acc0); acc0 = __dp4a(wv.y, sm.sx[ko +  4], acc0);
+                acc0 = __dp4a(wv.z, sm.sx[ko +  8], acc0); acc0 = __dp4a(wv.w, sm.sx[ko + 12], acc0);
+                acc1 = __dp4a(wv.x, sm.sx[512 + ko +  0], acc1); acc1 = __dp4a(wv.y, sm.sx[512 + ko +  4], acc1);
+                acc1 = __dp4a(wv.z, sm.sx[512 + ko +  8], acc1); acc1 = __dp4a(wv.w, sm.sx[512 + ko + 12], acc1);
+                acc2 = __dp4a(wv.x, sm.sx[1024 + ko +  0], acc2); acc2 = __dp4a(wv.y, sm.sx[1024 + ko +  4], acc2);
+                acc2 = __dp4a(wv.z, sm.sx[1024 + ko +  8], acc2); acc2 = __dp4a(wv.w, sm.sx[1024 + ko + 12], acc2);
+                acc3 = __dp4a(wv.x, sm.sx[1536 + ko +  0], acc3); acc3 = __dp4a(wv.y, sm.sx[1536 + ko +  4], acc3);
+                acc3 = __dp4a(wv.z, sm.sx[1536 + ko +  8], acc3); acc3 = __dp4a(wv.w, sm.sx[1536 + ko + 12], acc3);
+            }
         }
     } else {
     uint4 wv = wp[size_t(k_sub) * 256u];
@@ -23389,7 +23382,7 @@ imma_u8_router_shgate_fast_rN_kernel(const uint4* __restrict__ w64,
                     const float denom = fmaxf(sum, 6.103515625e-5f);
                     int32_t out_id = my_id;
                     float out_w = ev / denom;
-                    const bool drop_parity = (parity_rank >= 16) ? ((out_id % (parity_rank >> 4)) != (parity_rank & 15)) : (parity_rank >= 0 && ((out_id & 1) != parity_rank));
+                    const bool drop_parity = !imma_expert_owned_by_rank(out_id, parity_rank);
                     if (drop_parity) {
                         out_id = -1;
                         out_w = 0.0f;

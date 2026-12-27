@@ -3163,9 +3163,16 @@ class TestWaveR21aFastDf2GgufAdversarial(unittest.TestCase):
         self.assertTrue(SRC_HIP.exists(), f"R1_MISSING_FILE: {SRC_HIP} not created yet")
         return SRC_HPP.read_text(encoding="utf-8"), SRC_HIP.read_text(encoding="utf-8")
 
+    def _skip_if_musa_only_retired(self, hip_src: str) -> None:
+        # DFlash-2 is formally retired on ROCm (AGENTS.md:297,331); musa_fast_dflash2.hip is MUSA-only.
+        hip_lines = hip_src.splitlines()[:10]
+        if any(ln.strip() == "#if defined(__MUSA_BUILD__)" for ln in hip_lines):
+            self.skipTest("DFlash-2 retired (AGENTS.md:297,331); musa_fast_dflash2.hip is #if defined(__MUSA_BUILD__) only")
+
     def test_01_r1_dual_platform_4mode_abi_and_fail_closed_env_cct(self) -> None:
         """{R1}: 4-mode preprocessing hygiene, full public ABI, and 26-row live C++20 env CCT."""
         hpp_src, hip_src = self._read_live()
+        self._skip_if_musa_only_retired(hip_src)
         f = audit_r1_static(hpp_src, hip_src)
         with tempfile.TemporaryDirectory(prefix="r21a_r1_") as td:
             f.extend(run_live_r1_env_cct(hip_src, Path(td)))
@@ -3174,6 +3181,7 @@ class TestWaveR21aFastDf2GgufAdversarial(unittest.TestCase):
     def test_02_r2_gguf_v3_parser_81_tensors_and_q4k_q6k_golden_live(self) -> None:
         """{R1, R2}: GGUF v3 schema + live Q4_K/Q6_K/Q8_0/F32/BF16 golden parity + 10 malformed GGUFs."""
         hpp_src, hip_src = self._read_live()
+        self._skip_if_musa_only_retired(hip_src)
         f = audit_r2_static_schema(hip_src)
         with tempfile.TemporaryDirectory(prefix="r21a_r2_") as td:
             f.extend(build_and_run_mock_host_harness(hpp_src, hip_src, Path(td), run_r2=True, run_r3=False))
@@ -3182,12 +3190,15 @@ class TestWaveR21aFastDf2GgufAdversarial(unittest.TestCase):
     def test_03_r3_two_slot_shared_weights_and_async_fsm_live(self) -> None:
         """{R1, R2, R3}: 14-witness live C++20 2-slot shared-weights & async FSM verification."""
         hpp_src, hip_src = self._read_live()
+        self._skip_if_musa_only_retired(hip_src)
         with tempfile.TemporaryDirectory(prefix="r21a_r3_") as td:
             f = build_and_run_mock_host_harness(hpp_src, hip_src, Path(td), run_r2=False, run_r3=True)
         self.assertEqual(f, [], f"R3 failures:\n" + "\n".join(str(x) for x in f))
 
     def test_04_r4_live_gfx1030_isa_hard_gates(self) -> None:
         """{R1, R4}: Real hipcc --offload-arch=gfx1030 ISA hard gates on all fast_df2_* kernels."""
+        _, hip_src = self._read_live()
+        self._skip_if_musa_only_retired(hip_src)
         with tempfile.TemporaryDirectory(prefix="r21a_r4_") as td:
             f = run_live_r4_gfx1030_isa(Path(td))
         self.assertEqual(f, [], f"R4 gfx1030 ISA failures:\n" + "\n".join(str(x) for x in f))

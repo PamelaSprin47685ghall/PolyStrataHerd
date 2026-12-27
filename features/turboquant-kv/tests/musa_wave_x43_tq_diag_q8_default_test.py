@@ -62,20 +62,20 @@ ENV_NAME = "HERD_TURBOQUANT_DIAG_Q8"
 GETENV_EXPR = 'std::getenv("HERD_TURBOQUANT_DIAG_Q8")'
 
 # 现场基线（编写时实测 md5；增删站点即红，须人工复核后更新基线）。
-BASELINE_MD5 = "14b9f24dc84ed5f9b6c4b5d8954a84c2"
+BASELINE_MD5 = "35f55b950d06abde33a776050fda6635"
 # diag_q8() 函数头行、getenv 行、精确判据行、else 恒假行（1 基）。
-FUNC_LINE = 1018
-COMPILE_GATE_LINE = 1019
-GETENV_LINE = 1022
-CRITERION_LINE = 1023
-ELSE_FALSE_LINE = 1027
-VALUE_Q8_LINE = 1030
+FUNC_LINE = 1136
+COMPILE_GATE_LINE = 1137
+GETENV_LINE = 1140
+CRITERION_LINE = 1141
+ELSE_FALSE_LINE = 1145
+VALUE_Q8_LINE = 1148
 # storage_layout 诊断分支三元行（1 基）。
-LAYOUT_DIAG_LINE = 1036
+LAYOUT_DIAG_LINE = 1154
 # preflight 互斥段行（1 基）。
-PF_SAW_LINE = 2446
-PF_SAW_ABORT_LINE = 2448
-PF_FP16_LINE = 2455
+PF_SAW_LINE = 2601
+PF_SAW_ABORT_LINE = 2603
+PF_FP16_LINE = 2611
 # getenv 带引号全名精确计数基线（全文件限 seams.cpp）。
 BASELINE_GETENV_COUNT = 1
 # 带引号全名出现（仅 getenv 解析 :1022 一处）；无引号子串总出现
@@ -133,9 +133,9 @@ HARNESS_PRELUDE = (
 
 
 def _diag_slice() -> str:
-    """截取真解析体 :1018-1029（含编译门两分支）。"""
+    """截取真解析体 :1136-1147（含编译门两分支）。"""
     lines = _lines()
-    return "\n".join(lines[FUNC_LINE - 1:1029]) + "\n"
+    return "\n".join(lines[FUNC_LINE - 1:FUNC_LINE + 11]) + "\n"
 
 
 def _harness(diag_text: str, macro_on: bool) -> str:
@@ -171,7 +171,8 @@ PF_PRELUDE = (
 
 def _preflight_slice() -> str:
     lines = _lines()
-    return "\n".join(lines[2431:2461]) + "\n"
+    # Covers lines 2598..2617 (1-based): fp16_kv decl through closing brace of if (fp16_kv).
+    return "void preflight() {\n" + "\n".join(lines[PF_SAW_LINE - 5:PF_FP16_LINE + 6]) + "\n}\n"
 
 
 def _pf_harness(pf_text: str) -> str:
@@ -203,7 +204,7 @@ class TqDiagQ8ContractTest(unittest.TestCase):
         self.assertIn('return value && std::strcmp(value, "1") == 0;',
                       L[CRITERION_LINE - 1])
         self.assertIn("return false;", L[ELSE_FALSE_LINE - 1])
-        body = "\n".join(L[FUNC_LINE - 1:1029])
+        body = "\n".join(L[FUNC_LINE - 1:FUNC_LINE + 11])
         self.assertNotIn("abort", body)
         self.assertNotIn("fprintf", body)
         self.assertIn("#else\n    return false;\n#endif", body)
@@ -247,7 +248,7 @@ class TqDiagQ8ContractTest(unittest.TestCase):
         L = self.lines
         self.assertIn("bool value_q8(const Qwen35*, const Block&) "
                       "{ return diag_q8(); }", L[VALUE_Q8_LINE - 1])
-        layout = "\n".join(L[1033:1038])
+        layout = "\n".join(L[LAYOUT_DIAG_LINE - 3:LAYOUT_DIAG_LINE + 2])
         self.assertIn("const bool diagnostic=diag_q8();", layout)
         self.assertIn("F::turbo4k_q8v_diagnostic", layout)
         self.assertIn("F::q8k_q8v_diagnostic", layout)

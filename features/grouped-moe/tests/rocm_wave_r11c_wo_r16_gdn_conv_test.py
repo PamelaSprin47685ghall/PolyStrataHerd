@@ -797,8 +797,8 @@ def audit_r2_gdn_conv_vec4_rsqrt(src_gdn: str) -> List[Finding]:
         findings.append(Finding("R2_GATE_PATH_MISSING", "V-head `leap_gdn_gate_from(...)` call missing"))
     if "if constexpr (InitSkinny)" not in post_loop:
         findings.append(Finding("R2_INIT_SKINNY_MISSING", "`if constexpr (InitSkinny)` path missing"))
-    if re.search(r"\bZERO_SHFL\b|\bSKIP_L2_NORM\b", body):
-        findings.append(Finding("R2_MUSA_ONLY_REGRESSION", "MUSA-only ZERO_SHFL/SKIP_L2_NORM must not enter ROCm body"))
+    if re.search(r"\bZERO_SHFL\b", body) or re.search(r"SKIP_L2_NORM\s*=\s*true\b", body):
+        findings.append(Finding("R2_MUSA_ONLY_REGRESSION", "MUSA-only ZERO_SHFL or default-true SKIP_L2_NORM must not enter ROCm body"))
 
     # Verify CUDA_CXX_HOST fallback keeps exact sqrtf path (non-HIP/MUSA untouched)
     cuda_body = extract_function_def(cuda_host, FN_CONV_BODY)

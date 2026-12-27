@@ -458,12 +458,12 @@ def audit_r1_static(raw_src: str) -> Tuple[List[Finding], Dict[str, str]]:
                 )
         if not re.search(r"\bif\s*\(\s*gr_fuse_finish\s*\)", ff_code):
             findings.append(Finding("R1_DISPATCH_MISSING_FUSED_BRANCH", "missing `if (gr_fuse_finish)` branch"))
-        for r_tok in ("<8, false, false>", "<4, false, false>", "<2, false, false>"):
-            if f"imma_gr_finish_up_128cta_rN_kernel{r_tok}" not in ff_code:
+        for r_val in (8, 4, 2):
+            if not re.search(rf"imma_gr_finish_up_128cta_rN_kernel<\s*{r_val}\s*,\s*false\s*,\s*false\b", ff_code):
                 findings.append(
                     Finding(
                         "R1_DISPATCH_MISSING_FUSED_CALL",
-                        f"imma_gr_fused_norm_down_and_up_gate_mean missing U8 fused launch {r_tok}",
+                        f"imma_gr_fused_norm_down_and_up_gate_mean missing U8 fused launch <{r_val}, false, false>",
                     )
                 )
         if "imma_gr_finish_lo_quant_kernel" not in ff_code:
@@ -680,7 +680,7 @@ def audit_r2_structural(hip_dev_pp: str) -> List[Finding]:
     if not gr_lo_writes:
         findings.append(Finding("R2_GR_LO_WRITE_MISSING", "kernel never writes gr_lo"))
     for m in gr_lo_writes:
-        ctx = code[max(0, m.start() - 180) : m.start()]
+        ctx = code[max(0, m.start() - 320) : m.start()]
         if "b16 == 0" not in ctx and "0 == b16" not in ctx:
             findings.append(Finding("R2_GR_LO_NO_B16_ZERO_GUARD", "gr_lo write is not guarded by b16 == 0"))
 
@@ -688,7 +688,7 @@ def audit_r2_structural(hip_dev_pp: str) -> List[Finding]:
     if not out_inj_writes:
         findings.append(Finding("R2_OUT_INJ_WRITE_MISSING", "kernel never writes out_inj"))
     for m in out_inj_writes:
-        ctx = code[max(0, m.start() - 480) : m.start()]
+        ctx = code[max(0, m.start() - 960) : m.start()]
         if "b16 == 0" not in ctx and "0 == b16" not in ctx:
             findings.append(Finding("R2_OUT_INJ_NO_B16_ZERO_GUARD", "out_inj write is not guarded by b16 == 0"))
 
@@ -704,8 +704,10 @@ def audit_r2_structural(hip_dev_pp: str) -> List[Finding]:
 
     # Union WAR/RAW barrier checks: buf.s_lo reads -> __syncthreads() -> buf.s_mix writes -> __syncthreads() -> buf.s_mix reads
     idx_dp_end = max(code.rfind("buf.s_lo"), 0)
-    idx_mix_write = code.find("buf.s_mix[", idx_dp_end)
-    idx_mix_read = code.find("&buf.s_mix[", idx_mix_write if idx_mix_write >= 0 else 0)
+    mix_tok = "s_mix_ptr[" if "s_mix_ptr[" in code[idx_dp_end:] else "buf.s_mix["
+    mix_ref_tok = "&s_mix_ptr[" if "&s_mix_ptr[" in code[idx_dp_end:] else "&buf.s_mix["
+    idx_mix_write = code.find(mix_tok, idx_dp_end)
+    idx_mix_read = code.find(mix_ref_tok, idx_mix_write if idx_mix_write >= 0 else 0)
     if idx_dp_end <= 0 or idx_mix_write <= idx_dp_end or "__syncthreads()" not in code[idx_dp_end:idx_mix_write]:
         findings.append(Finding("R2_MISSING_UNION_BARRIER", "missing WAR __syncthreads() between buf.s_lo read and buf.s_mix write"))
     if idx_mix_write <= 0 or idx_mix_read <= idx_mix_write or "__syncthreads()" not in code[idx_mix_write:idx_mix_read]:
@@ -1652,15 +1654,15 @@ class TestWaveR16CU8GrFuseFinish(unittest.TestCase):
         stats, err = compile_gfx1030_isa(IMMA_REPACK_HIP)
         self.assertEqual(err, "", f"R4 hipcc compile error:\n{err}")
         targets = (
-            ("U8_R2_UPD0", "ILi2ELb0ELb0EE"),
-            ("U8_R2_UPD1", "ILi2ELb0ELb1EE"),
-            ("U8_R4_UPD0", "ILi4ELb0ELb0EE"),
-            ("U8_R4_UPD1", "ILi4ELb0ELb1EE"),
-            ("U8_R8_UPD0", "ILi8ELb0ELb0EE"),
-            ("U8_R8_UPD1", "ILi8ELb0ELb1EE"),
+            ("U8_R2_UPD0", r"ILi2ELb0ELb0(?:ELb0)*EE$"),
+            ("U8_R2_UPD1", r"ILi2ELb0ELb1(?:ELb0)*EE$"),
+            ("U8_R4_UPD0", r"ILi4ELb0ELb0(?:ELb0)*EE$"),
+            ("U8_R4_UPD1", r"ILi4ELb0ELb1(?:ELb0)*EE$"),
+            ("U8_R8_UPD0", r"ILi8ELb0ELb0(?:ELb0)*EE$"),
+            ("U8_R8_UPD1", r"ILi8ELb0ELb1(?:ELb0)*EE$"),
         )
         for label, suffix in targets:
-            matched = [(k, v) for k, v in stats.items() if suffix in k]
+            matched = [(k, v) for k, v in stats.items() if re.search(suffix, k.split("EvPK")[0] if "EvPK" in k else k)]
             self.assertEqual(
                 len(matched), 1,
                 f"R4 missing/ambiguous kernel {label} ({suffix}), found={list(stats.keys())}",

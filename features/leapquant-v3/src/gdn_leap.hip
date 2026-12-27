@@ -933,7 +933,7 @@ __device__ __forceinline__ void leap_gdn_finish_output(float value, float* row,
     }
     __syncthreads();
     if (tid < kHeadDim) {
-        const float sq = (lds[kHeadDim] + lds[kHeadDim + 2]) + (lds[kHeadDim + 1] + lds[kHeadDim + 3]);
+        const float sq = (lds[kHeadDim] + lds[kHeadDim + 1]) + (lds[kHeadDim + 2] + lds[kHeadDim + 3]);
         const float gate = z[tid];
         const float val = o / sqrtf(sq / float(kHeadDim) + eps) * norm[tid] * dev_output_gate(gate, output_sigmoid);
         row[tid] = val;
@@ -1789,11 +1789,10 @@ __device__ __forceinline__ float* seq4_snap(const SeqBatch4& b, int s) {
 
 __device__ __forceinline__ float* conv4_past(const SeqConvBatch4& b, int s) {
 #if defined(__HIP_PLATFORM_AMD__)
-    std::uintptr_t p = (s == 0) ? std::uintptr_t(b.past0) : std::uintptr_t(0);
-    p |= (s == 1) ? std::uintptr_t(b.past1) : std::uintptr_t(0);
-    p |= (s == 2) ? std::uintptr_t(b.past2) : std::uintptr_t(0);
-    p |= (s >= 3) ? std::uintptr_t(b.past3) : std::uintptr_t(0);
-    return reinterpret_cast<float*>(p);
+    float* p = (s == 0) ? b.past0 : b.past3;
+    p = (s == 1) ? b.past1 : p;
+    p = (s == 2) ? b.past2 : p;
+    return p;
 #else
     switch (s) {
         case 0: return b.past0;
@@ -1806,11 +1805,10 @@ __device__ __forceinline__ float* conv4_past(const SeqConvBatch4& b, int s) {
 
 __device__ __forceinline__ float* conv4_snap(const SeqConvBatch4& b, int s) {
 #if defined(__HIP_PLATFORM_AMD__)
-    std::uintptr_t p = (s == 0) ? std::uintptr_t(b.snap0) : std::uintptr_t(0);
-    p |= (s == 1) ? std::uintptr_t(b.snap1) : std::uintptr_t(0);
-    p |= (s == 2) ? std::uintptr_t(b.snap2) : std::uintptr_t(0);
-    p |= (s >= 3) ? std::uintptr_t(b.snap3) : std::uintptr_t(0);
-    return reinterpret_cast<float*>(p);
+    float* p = (s == 0) ? b.snap0 : b.snap3;
+    p = (s == 1) ? b.snap1 : p;
+    p = (s == 2) ? b.snap2 : p;
+    return p;
 #else
     switch (s) {
         case 0: return b.snap0;
@@ -1891,15 +1889,14 @@ __device__ __forceinline__ float* seq8_snap(const SeqBatch8& b, int s) {
 
 __device__ __forceinline__ float* conv8_past(const SeqConvBatch8& b, int s) {
 #if defined(__HIP_PLATFORM_AMD__)
-    std::uintptr_t p = (s == 0) ? std::uintptr_t(b.past0) : std::uintptr_t(0);
-    p |= (s == 1) ? std::uintptr_t(b.past1) : std::uintptr_t(0);
-    p |= (s == 2) ? std::uintptr_t(b.past2) : std::uintptr_t(0);
-    p |= (s == 3) ? std::uintptr_t(b.past3) : std::uintptr_t(0);
-    p |= (s == 4) ? std::uintptr_t(b.past4) : std::uintptr_t(0);
-    p |= (s == 5) ? std::uintptr_t(b.past5) : std::uintptr_t(0);
-    p |= (s == 6) ? std::uintptr_t(b.past6) : std::uintptr_t(0);
-    p |= (s >= 7) ? std::uintptr_t(b.past7) : std::uintptr_t(0);
-    return reinterpret_cast<float*>(p);
+    float* p = (s == 0) ? b.past0 : b.past7;
+    p = (s == 1) ? b.past1 : p;
+    p = (s == 2) ? b.past2 : p;
+    p = (s == 3) ? b.past3 : p;
+    p = (s == 4) ? b.past4 : p;
+    p = (s == 5) ? b.past5 : p;
+    p = (s == 6) ? b.past6 : p;
+    return p;
 #else
     switch (s) {
         case 0: return b.past0; case 1: return b.past1; case 2: return b.past2; case 3: return b.past3;
@@ -1910,15 +1907,14 @@ __device__ __forceinline__ float* conv8_past(const SeqConvBatch8& b, int s) {
 
 __device__ __forceinline__ float* conv8_snap(const SeqConvBatch8& b, int s) {
 #if defined(__HIP_PLATFORM_AMD__)
-    std::uintptr_t p = (s == 0) ? std::uintptr_t(b.snap0) : std::uintptr_t(0);
-    p |= (s == 1) ? std::uintptr_t(b.snap1) : std::uintptr_t(0);
-    p |= (s == 2) ? std::uintptr_t(b.snap2) : std::uintptr_t(0);
-    p |= (s == 3) ? std::uintptr_t(b.snap3) : std::uintptr_t(0);
-    p |= (s == 4) ? std::uintptr_t(b.snap4) : std::uintptr_t(0);
-    p |= (s == 5) ? std::uintptr_t(b.snap5) : std::uintptr_t(0);
-    p |= (s == 6) ? std::uintptr_t(b.snap6) : std::uintptr_t(0);
-    p |= (s >= 7) ? std::uintptr_t(b.snap7) : std::uintptr_t(0);
-    return reinterpret_cast<float*>(p);
+    float* p = (s == 0) ? b.snap0 : b.snap7;
+    p = (s == 1) ? b.snap1 : p;
+    p = (s == 2) ? b.snap2 : p;
+    p = (s == 3) ? b.snap3 : p;
+    p = (s == 4) ? b.snap4 : p;
+    p = (s == 5) ? b.snap5 : p;
+    p = (s == 6) ? b.snap6 : p;
+    return p;
 #else
     switch (s) {
         case 0: return b.snap0; case 1: return b.snap1; case 2: return b.snap2; case 3: return b.snap3;
@@ -3429,7 +3425,16 @@ __device__ __forceinline__ void leap_q4_gdn_raw_fp16_head32_512_musa_body(
     struct GdnPredOBufFull { float a[kHeadDim]; };
     const int tid = int(threadIdx.x);
     // Wave X12-A: Power-of-two bitmask fast path eliminates 30-inst 64-bit Newton-Raphson div in bb.3.
-    const int hk = ((k_heads & (k_heads - 1)) == 0) ? (h & (k_heads - 1)) : (h % k_heads);
+    // Non-pow2 fallback uses repeated subtraction so LLVM never lowers `%` to bare v_rcp_f32.
+    int hk;
+    if ((k_heads & (k_heads - 1)) == 0) {
+        hk = h & (k_heads - 1);
+    } else {
+        hk = h;
+        if (k_heads > 0) {
+            while (hk >= k_heads) hk -= k_heads;
+        }
+    }
     const int row = tid >> 2;
     const int g = tid & 3;
     const uint32_t d_inner = uint32_t(v_heads) * uint32_t(kHeadDim);

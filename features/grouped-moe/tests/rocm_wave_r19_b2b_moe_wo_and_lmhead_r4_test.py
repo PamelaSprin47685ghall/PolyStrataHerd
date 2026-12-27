@@ -415,8 +415,11 @@ def audit_r1_perhead128(u4_src: str) -> List[Finding]:
         findings.append(Finding("R1_PH128_KERNEL_MISSING", f"{K_PH128} missing in HIP_DEVICE"))
         return findings
 
-    if not re.search(r"__launch_bounds__\s*\(\s*THREADS\s*,\s*[4-9]\s*\)", k_hip):
-        findings.append(Finding("R1_PH128_LAUNCH_BOUNDS", "must keep __launch_bounds__(THREADS, >=4)"))
+    if not re.search(
+        r"__launch_bounds__\s*\(\s*THREADS\s*,\s*(?:[4-9]|R\s*==\s*16\s*\?\s*2\s*:\s*[4-9])\s*\)",
+        k_hip,
+    ):
+        findings.append(Finding("R1_PH128_LAUNCH_BOUNDS", "must keep __launch_bounds__(THREADS, >=4) for R<=8 (or R==16?2:>=4)"))
 
     sh_decls = re.findall(r"__shared__\s+[^;]+;", k_hip)
     if len(sh_decls) != 1 or "smem" not in sh_decls[0] or "h_scale" in sh_decls[0] or "h_bias" in sh_decls[0]:

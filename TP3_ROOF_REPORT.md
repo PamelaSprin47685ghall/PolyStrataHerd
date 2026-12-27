@@ -1924,3 +1924,102 @@ python3 -B "$t/rocm_tp3_r8_build.py" --paired --src "$SRC" --compile "$d/paired"
 说明：预填段直接产出首 token（`96454`），`BT 0` 自第 2 token 起流式输出其余 31 个 token，故 `gen_len=31` 且逐位等于 `needle_target[1:32]`。stderr 确认 `leapquant-v3`（`39504 B/head`）与 `turboquant-kv`（`saw4k4v`, `528 B/row`）均激活。
 
 - **健康状态与 AER 说明**：首套 `B=1..16` + `R8_CHECK` 脚本在过渡至 `recall` 时触及 900s 超时，遗留进程经 `SIGTERM`（非 `kill -9`）优雅退出并释放 KFD/VRAM 至 `0%`；独立 `32K` recall 结束后三卡均为 `0%` use / `0%` VRAM / `No KFD PIDs`。`dmesg` 中 `MEMORY_FAULT|GPUVM|amdgpu.*fault` 维持 `56`（最新仍在历史时间戳 `211943.935986`，**0 新增 GPU 缺页**）；综合计数因两条新增 PCIe Data Link Layer **Correctable** AER 从 `70` 增至 `72`（`215851.516194` `0000:05:00.0` `[1002:1478]` `Timeout` 与 `215949.117131` `0000:00:02.2` `[8086:6f06]` `BadDLLP`），无 uncorrectable 错误或复位。
+
+### 5.81 ROCm 终验封版（2026-12-27）：DRY `env.hpp`、三机字节一致、`.71` W1–W3 与 `.50` W1–W3 全量落账
+
+#### 源码一致性、静态卫生与开关默认值核验
+
+- **基准提交与上游**：封版前基线 `9b6947fada3336229462138cd10b0c6ef5921211`；`third_party/upstream` 保持纯净、未修改，锁定在 `df2c3ff3002cd8af4c914c7fe4ee21379a5210d3`（`v0.2.20-poly.10`）。`.71`、`.50` 为非 git 同步副本。
+- **三机校验和一致**：根构建文件 SHA-256 三机完全一致（`CMakeLists.txt` `92abf0414bc102caeb13304e3d108b48a9083de428c084e4f27c359556011803`、`cmake/HerdFeatureModule.cmake` `dcfaacd92e846809133fd282320859fcfab274020be32cece29af6011a60b787`、`CMakePresets.json` `8380661b1d330c3ecab2d316dc4c0356ef088d4018529d80858fccd1bd7dc450`）；`rsync -rcni --delete --exclude='__pycache__/'` 对 `features/` 与 `cmake/`（含同步后的 `features/batch-copy-draft/tests/qwen4_pod_vision_test.py`，SHA-256 `4d56f48fe5dfe00557b67668f8fbcedc8a00e6df6275bd8ce15b26a890394d17`）在 `.71` 与 `.50` 均返回空输出。
+- **DRY 抽离与运行期修复**：
+  - 新增 `features/core/include/herd/env.hpp`（`::herd::parse_strict_01_env` / `::herd::parse_strict_01_getenv`，fail-closed 仅接受未设/空/`"0"`/`"1"`），由 `features/grouped-moe/src/musa_sym_tp3.hip` 及 `rocm_wave_r21c_sym_tp3_runtime_test.py` 复用。
+  - `features/grouped-moe/src/seams.cpp` 将 `PackedDParityState`/`Guard` 与 `herd_imma_packed_dparity_ptr` 收敛到 `__MUSA_BUILD__`，HIP 下 `g_allow_defer_mulsig` 由 `rocm_defer_mulsig_enabled()` 门控。
+  - `features/leapquant-v3/src/seams_qwen4.cpp` 在 `STRATA_USE_HIP` 下启用 `q4_ph128_decide(..., true, 16)`。
+  - `features/turboquant-kv/src/{qwen4_hip,seams}.cpp` 将 `saw_record_floats` 行宽扩展到 `kTurbo3V`/`kTurbo4K3V`（`keys > 4096`），放开非 SAW4 模式的 `grouped` BFLA 计划，并在 `preflight()` 增加 fail-closed 护栏 `HERD_ROCM_QSA_FP16_KV=1 requires HERD_TQ_KV=saw4k4v`。
+  - `scripts/serve-qwen4-rx6800.sh` 移除过期的 `; --no-graphs` 注释。
+- **已测二进制**：
+  - `.71`（3× RX 6800 TP3，`build/rocm-gfx1030/upstream/strata-poly`）：`50109848` B，MD5 `b4222978ab6d866ce5b20d03a6d1a8a3`。
+  - `.50`（1× RX 6800，`build/wip-sage/upstream/strata-poly`）：`50246136` B，MD5 `6f8c62ed9eca7c9a60f3a4d48bdd2e32`；`build/wip-sage/features/turboquant-kv/herd-sage-logits`：`49483944` B，MD5 `352ca53b1aac31de532335da4c4a7dea`。
+- **静态卫生与接线核验**：`python3 tools/verify_modules.py` **`21/21 checks passed`**；`bash tools/delivery_smoke.sh` **`REFERENCE_SMOKE_PASS scope=isolated-cpu-baseline-only`**（`6/6` CTest + `23/23` Python）；`rg -n "google\.com" .`（排除只读 `third_party/upstream/` 与 `.agents/`）仅命中 `AGENTS.md:9` 规范与测试负向断言；`6/6` `features/grouped-moe/src/rocm_*.hip` 均已接入 CMake（`refs=1`），另有 `8` 个 `features/grouped-moe/tests/rocm_*.hip` 为独立 parity/calibration 基准源文件（未注册为 CMake target；其中 4 个见于 `TP3_ROOF_REPORT.md` / `tools/rocm_tp3_roof.py`）。
+- **代码实测开关默认极性**：
+  - 默认 **ON**（HIP）：`HERD_ROCM_WO_R16_MODE=2`、`HERD_ROCM_MOE_PF_R8_SLICE128=1`、`HERD_ROCM_U4_C64_R8_2048=1`、`HERD_ROCM_GR_PF_FUSE_EPILOGUE=1`、`HERD_ROCM_U8_GR_FUSE_FINISH=1`、`HERD_ROCM_GR_DOWN_EPI64=1`、`HERD_ROCM_GR_FINISH_P1_PAR4=1`、`HERD_ROCM_U8_C64_FW_VEC_LOAD=1`、`HERD_ROCM_U8_FW256_SN8=1`、`HERD_ROCM_MOE_R16_SUBR=4`、`HERD_ROCM_AR_GR_PREP=1`、`HERD_ROCM_WO_PERHEAD128=1`、`HERD_ROCM_GDN_FUSE_CONV_SEQS8=1`、`HERD_ROCM_QSA_TOPK_PAR=1`、`HERD_ROCM_SYM_TP3_GR_NORM_NO_LOCAL=1`、`HERD_ROCM_SYM_TP3_GR_NORM_QUANT_XN=1`，以及 `rocm_tp3_draft_commit_host.hpp:16-19` 的 4 项 Draft+Commit 开关（`HERD_ROCM_TP3_COMMIT_GRAPH`、`HERD_ROCM_TP3_DRAFT_QSA_PAIR`、`HERD_ROCM_TP3_DRAFT_SKIP_DEAD_SHARED`、`HERD_ROCM_TP3_DRAFT_PARALLEL_PROLOGUE`，均经 `resolve_strict_bool_flag` 默认 `true`）。
+  - 默认 **OFF**（fail-closed）：`HERD_ROCM_SYM_TP3_P2P`、`HERD_ROCM_TP3_AR_FP32_CAUSAL`、`HERD_ROCM_SYM_TP3_AR_NOFENCE`、`HERD_ROCM_TP3_PF_TIKTOK`、`HERD_ROCM_SYM_TP3_AR_RING_STAGGER`、`HERD_ROCM_SYM_TP3_MOE_PRESUM_FULLCU`、`HERD_ROCM_SYM_TP3_AR_GR_NORM_BATCH4_RMS`、`HERD_ROCM_GDN_PF_NORM_OUT_SYNC_OPT`、`HERD_ROCM_GR_FINISH_64CTA`、`HERD_ROCM_MOE_R16_PER32_H`、`HERD_ROCM_U4_PQ256_PF_META`、`HERD_GDN_INT8_EF_MP`、`HERD_SAW_K6V2`、`HERD_ROCM_GDN_PF_CHUNK`、`HERD_ROCM_GDN_PF_STRIDED_FUSE`、`HERD_BFLA_RD_COMP`（及 `§5.80` 中已证伪/退役的其余实验开关）。
+
+#### `.71` 3× RX 6800 TP3（`b4222978`）Waves 1–3 实测
+
+1. **Wave 1 CTest 与 prompt 实测（`/tmp/accept_71_b422/`）**：
+   - `ctest_herd.log`：**`100% tests passed, 0 tests failed out of 154`**（`gpu = 77.32 sec*proc (41 tests)`，总耗时 `94.61 sec`；4 项因 `.71` 无 `.50` `IQ2_M` Qwen4 模型而 Skip：`#169 herd.batch_copy_draft_bgen`、`#170 herd.batch_copy_draft_prefill_over_decode`、`#171 herd.batch_copy_draft_qwen4_pod_vision`、`#172 herd.batch_copy_draft_qwen4_bgen`）。含 `herd.rocm_tp3_draft_commit`（`0.31s`）、`herd.rocm_tp3_r8_slice`（`0.01s`）、`herd.batch_copy_draft_qwen4_pod_vision_self`（`0.05s`）全 PASS。
+   - 保留 `.err` 中 `strata serve:` 原始预填行（该目录未保留 Wave 1 JSON 汇总）：`pf_512` `615 ms (832.5 tok/s)`、`pf_1024` `813 ms (1260.1 tok/s)`、`pf_2016` `1097 ms (1838.2 tok/s)`、`b1_128` `519 ms (246.8 tok/s)`、`b2_128` cold `548 ms (233.7)` / warm `119 ms (1074.9)`、`b4_128` cold `495 ms (258.5)` / warm `120–121 ms`、`b8_128` cold `521 ms (245.6)` / warm `120–124 ms`、`b16_128` cold `505 ms (253.3)` / warm `119–123 ms`、`b16_lk3_128` cold `563 ms (227.4)` / warm `119–123 ms`、`b16_lk3_512` cold `504 ms (254.2)` / warm `119–124 ms`、`abba_wo1_a` cold `499 ms (256.5)` / warm `119–122 ms`、`abba_wo2def_a` cold `495 ms (258.8)` / warm `120–122 ms`、`abba_wo2def_b` cold `502 ms (254.8)` / warm `118–125 ms`。
+
+2. **Wave 2 ABBA 与开关裁决（`/tmp/accept_71_w2/summary.json`，16 行全 `rc=0`、`dmesg_d=[0, 0]`、`kfd_post=[]`）**：
+
+| # | 配置 (`arm`) | `batch` / `max_new` | Override (`ov`) | `wall_ms` | `comb_e2e` | `dec_comb` | `steady_dec_comb` | `slot_mean` | `eq` | 备注 |
+|---:|---|---:|---|---:|---:|---:|---:|---:|---|---|
+| 0 | `b2_b1env_a` | `2 / 512` | `{}` | `5341.3` | `191.714` | `241.039` | `191.739` | `134.538` | `true` | `ver=8.939 draft=0.809 com=0.223 ms`, `341/670 (50.9%)`, `pf=[[1098,1835.8],[722,2791.7]]` |
+| 1 | `b2_draft_qsa1` | `2 / 512` | `HERD_ROCM_TP3_DRAFT_QSA_PAIR=1` | `5369.62` | `190.703` | `240.184` | `190.726` | `133.993` | `true` | 该项本就默认 ON（冗余显式 `=1`）；`ver=8.954 draft=0.821 com=0.223 ms` |
+| 2 | `b2_wo1` | `2 / 512` | `HERD_ROCM_WO_R16_MODE=1` | `5364.32` | `190.891` | `241.154` | `190.901` | `134.581` | `true` | `ver=8.935 draft=0.806 com=0.216 ms`, `pf=[[1124,1794.3],[721,2796.4]]` |
+| 3 | `b2_b1env_b` | `2 / 512` | `{}` | `5333.39` | `191.998` | `240.836` | `192.021` | `134.434` | `true` | `ver=8.95 draft=0.812 com=0.215 ms`, `pf=[[1087,1855.1],[723,2789.2]]` |
+| 4 | `b16_wo2def_b` | `16 / 256` | `{}` | `9397.25` | `435.872` | `459.111` | `435.928` | `32.27` | `true` | 默认 `WO_R16_MODE=2` 基准 |
+| 5 | `b16_wo1_b` | `16 / 256` | `HERD_ROCM_WO_R16_MODE=1` | `9648.92` | `424.504` | `445.608` | `424.531` | `31.222` | `true` | 低于默认 `=2` |
+| 6 | `b16_q9_pfmeta` | `16 / 256` | `HERD_ROCM_U4_PQ256_PF_META=1` | `9433.35` | `434.204` | `457.486` | `434.223` | `32.193` | `true` | 保持默认 OFF |
+| 7 | `b16_ar_ring` | `16 / 256` | `HERD_ROCM_SYM_TP3_AR_RING_STAGGER=1` | `9485.85` | `431.801` | `457.196` | `431.811` | `32.137` | `true` | 保持默认 OFF |
+| 8 | `b16_moe_presum` | `16 / 256` | `HERD_ROCM_SYM_TP3_MOE_PRESUM_FULLCU=1` | `9420.03` | `434.818` | `458.221` | `434.83` | `32.205` | `true` | 保持默认 OFF |
+| 9 | `b16_b4rms` | `16 / 256` | `HERD_ROCM_SYM_TP3_AR_GR_NORM_BATCH4_RMS=1` | `9416.29` | `434.991` | `458.076` | `435.022` | `32.187` | `true` | 保持默认 OFF |
+| 10 | `b16_n9_fin64` | `16 / 256` | `HERD_ROCM_GR_FINISH_64CTA=1` | `9447.66` | `433.546` | `457.097` | `433.558` | `32.148` | `true` | 保持默认 OFF |
+| 11 | `b16_p5_per32h` | `16 / 256` | `HERD_ROCM_MOE_R16_PER32_H=1` | `9471.85` | `432.439` | `455.532` | `432.457` | `31.971` | `false` | 慢且输出不等，保持默认 OFF |
+| 12 | `b16_gdn_sync` | `16 / 256` | `HERD_ROCM_GDN_PF_NORM_OUT_SYNC_OPT=1` | `9435.38` | `434.111` | `456.405` | `434.138` | `32.081` | `true` | 保持默认 OFF |
+| 13 | `b16_wo2def_c` | `16 / 256` | `{}` | `9460.44` | `432.961` | `455.471` | `432.972` | `32.021` | `true` | 默认 `WO_R16_MODE=2` 尾锚 |
+| 14 | `kl_b16_mode1` | `16 / 8` | `HERD_ROCM_WO_R16_MODE=1` | `2891.4` | `44.269` | `46.801` | `44.278` | `6.098` | `true` | KL 对照参考 |
+| 15 | `kl_b16_mode2` | `16 / 8` | `{}` | `2824.91` | `45.311` | `47.855` | `45.315` | `6.463` | `true` | KL 对照候选 |
+
+   - **全词表 KL（`/tmp/accept_71_w2/kl_b16_wo2_vs_wo1.json`）**：`{"rows": 128, "vocab": 248320, "mean_kl": 0, "max_kl": 0, "top1": 1.000000, "top1_eq": 128, "max_abs": 0, "nonfinite": 0}`。`HERD_ROCM_WO_R16_MODE=2` 确认保持默认 ON；其余被测 Wave 2 开关全部保持默认 OFF。
+
+3. **Wave 3 兼容性、真 1M 与 16 位置 32K 召回（`/tmp/accept_71_w3/`）**：
+   - **正交兼容与互斥矩阵（`compat_w3.py.out`，`DONE_COMPAT 10 / 10`，全 `dmesg_d=[0, 0]`、`kfd_post=[]`）**：
+     - 7 项正向组合全部 `rc=0` 且 `bdone == batch`：`b2_sota4_mtp_dc`（`82.21s`）、`b4_sota4_mtp_dc`（`82.5s`）、`b2_tq4k3v_sota_mtp`（`81.86s`）、`b2_fp16kv_q8_mtp`（`82.48s`）、`b2_sota4_p2p1_tt1`（`81.52s`，确认 `BAR2-P2P Direct All-to-All ready (fmt=fp16, pingpong=1, pf_tiktok=1, p2p=1`）、`b1_vmm_sota4_lookup3`（`81.92s`）、`b2_raw_fp16_gdn`（`81.51s`，确认 `Raw-FP16 0-KL state active`）。
+     - 3 项 fail-closed 互斥护栏全部按预期拦截：`mutex_tq_fp16_fail`（`rc=1`, `turboquant-kv requires --kv q8_0`）、`mutex_fp16kv_bfla_fail`（`rc=-6`, `HERD_ROCM_QSA_FP16_KV=1 is incompatible with HERD_BFLA, HERD_HACHI, or HERD_TURBOQUANT_DIAG_Q8`）、`mutex_fp16kv_unset_fail`（`rc=-6`, `HERD_ROCM_QSA_FP16_KV=1 requires HERD_TQ_KV=saw4k4v`）。
+   - **真 1M 探测（`probe_tp3_true_1m_par.json`，`rc=0`，`dmesg_d=[0, 8]` 仅 correctable AER，`kfd_post=[]`，`vram_leak_mib={"card1": 0.0, "card2": 0.0, "card3": 0.0}`）**：
+     - `16384`: `ttft_ms=7664.5`, `pf_tps=2137.6`, `dec_tps=201.49`, `wall_s=7.81`
+     - `65536`: `ttft_ms=26688.3`, `pf_tps=2455.6`, `dec_tps=183.2`, `wall_s=26.85`
+     - `1048544`: `ttft_ms=810196.5`, `pf_tps=1294.2`, `dec_tps=111.56`, `wall_s=810.47`（峰值 VRAM：`card1 12022.59 / free 4345.41 MiB`，`card2 14926.29 / free 1441.71 MiB`，`card3 12144.65 / free 4223.35 MiB`）
+     - post-1M `16384`: `ttft_ms=6506.9`, `pf_tps=2517.9`, `dec_tps=202.89`, `wall_s=6.65`
+   - **16 位置 32K 针刺召回（`recall_16pos.json`，`mode=unique_english_needle_in_32k_haystack`，`rc=0`，`dmesg_d=[0, 2]`，`kfd_post=[]`）**：`dense` **`14/16`**（失手 `idx=0 ns=256 code=08642086`、`idx=15 ns=30976 code=06284062`）；`cfgC_020_020` **`15/16`**（仅失手 `idx=0`，优于 `dense`）。
+
+#### `.50` 1× RX 6800（`6f8c62ed` / `352ca53b`）Waves 1–3 实测
+
+1. **Qwen4 `B=4`（1M）、32K 召回、Sage-A1.5 32K/63K 与 Inkling2 smoke（全 `rc=0`、`dmesg_d=[0, 0]`、`vram_delta=0.0`、`kfd_post=[]`）**：
+
+| 配置 (`tag`) | `ready_s` | `pf_ms` (`pf_tps`) | `dec_ms` (`dec_tps`) |  drafts / 其他 |
+|---|---:|---|---|---|
+| `q4_b4_sota4_w` | `49.5` | — | — | `comb=122.58`, `wall=16674.5ms`, `toks=2044` |
+| `q4_b4_none_w` | `27.1` | — | — | `comb=36.88`, `wall=55427.3ms`, `toks=2044` |
+| `q4_rec_sota4` | `23.34` | `16997.0` (`1926.9`) | `3905.4` (`131.1`) | `386/398`, `ok=true` (`7 3 9 4 1 8 2 6 .`) |
+| `q4_rec_gm` | `16.7` | `80502.7` (`406.8`) | `18479.2` (`27.71`) | `432/436`, `ok=true` |
+| `q4_rec_none` | `25.14` | `27108.4` (`1208.2`) | `14046.6` (`36.45`) | `438/440`, `ok=true` |
+| `sage_rec_none` | `227.64` | `31070.1` (`1054.1`) | `7963.2` (`64.3`) | `164/252`, `ok=true` |
+| `sage_rec_saw4` | `18.11` | `28832.6` (`1135.9`) | `6178.0` (`82.87`) | `141/243`, `ok=true` |
+| `sage_rec_tq3v` | `12.53` | `27269.4` (`1201.1`) | `6199.3` (`82.59`) | `150/243`, `ok=true` |
+| `sage_rec_tq43` | `12.6` | `28029.5` (`1168.5`) | `6031.3` (`84.89`) | `176/274`, `ok=true` |
+| `sage63k_none` | `12.66` | `93078.7` (`676.8`) | `620.5` (`103.14`) | `56/56`, `385 MiB` free |
+| `sage63k_saw4_off` | `12.76` | `86008.4` (`732.5`) | `479.3` (`133.53`) | `56/56`, `730 MiB` free |
+| `sage63k_saw4_on` | `12.87` | `41657.0` (`1512.4`) | `438.1` (`146.09`) | `56/56`, `730 MiB` free |
+| `sage63k_tq3v_on` | `12.9` | `53289.7` (`1182.2`) | `436.3` (`146.69`) | `56/56`, `602 MiB` free |
+| `inkling2_smoke` | `110.53` | `688.4` (`11.6`) | `495.0` (`32.32`) | `16` gen / `8` prompt, `6493 MiB` free |
+
+2. **Sage-A1.5 全词表 KL（`herd-sage-logits`, `--vocab 248320`, `samples=17`；输入 MD5 `p512.txt=d6e4eee9933da5dc7f4626366587137d`, `p6144.txt=97f3725f52508b69cc0075d58eb6e168`；参考输出 MD5 `p512_none.bin=41ffeb9056f1b7167f56e3954ce4f917`, `p6144_none.bin=cf6768bd6e63297eb925256baa723c82`）**：
+   - `p512 tq3v`: `rc=1, dt=16.0, mean_kl=0.0756368827 max_kl=0.507384969 top1_match=1 (17/17)`
+   - `p512 tq43`: `rc=1, dt=16.0, mean_kl=0.15293645 max_kl=1.91449844 top1_match=1 (17/17)`
+   - `p512 saw4`: `rc=1, dt=16.0, mean_kl=0.121685864 max_kl=1.7871353 top1_match=1 (17/17)`
+   - `p6144 tq3v`: `rc=0, dt=18.4, mean_kl=0.00723743781 max_kl=0.0425474215 top1_match=1 (17/17) | PASS`
+   - `p6144 tq43`: `rc=1, dt=18.8, mean_kl=0.0243898597 max_kl=0.179037796 top1_match=1 (17/17)`
+   - `p6144 saw4`: `rc=1, dt=18.7, mean_kl=0.0145714218 max_kl=0.0733580388 top1_match=1 (17/17)`
+
+3. **`.50` CTest 与未通过/跳过项定性（`total=262, prev_passed=218, to_run=41 -> passed=38, failed=3`, `ple_parity` 因缺外部 `Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf` Skip）**：
+   - `poly_qwen4_test`（`#104`）：**纯上游单测**（`third_party/upstream/engine/cmake/strata_poly.cmake:466-470` 仅编 `src/poly/{qwen4_test,qwen4,kernels}.cu`，不链接任何 `herd` 库）；复跑（`rc=8`, `2.67s`）确认 `FAIL q4_moe_combine_gr_write r mismatch (rows=1 sc=0 tap=0): diff=1.19e-07`，其余 6 项子测试全 PASS（`gr_kernels`, `ple_kernels`, `qsa_kernels`, `gdn_step_sigmoid`, `gdn_decode_fused`, `gr_fused_gemv_and_swiglu`），系 `third_party/upstream/engine/src/poly/qwen4_test.cu:866` 要求逐位相等 `if (rr != rf)` 所致。
+   - `conversation_copy_streams_test`（`#85`）：**纯上游单测**（`features/` 与 `cmake/` 0 命中）；`third_party/upstream/engine/src/core/conversation_copy_streams_test.cpp:99` 断言 CUDA 口径 `used <= (16ll << 20)`（`16 MiB`），ROCm/HIP 7.17 首次 copy stream+event 实占 `204944 KiB`。
+   - `herd.batch_copy_draft_qwen4_pod_vision`（`#171`）：**已修复并实卡通过**。原失败根因为测试脚本竞态——`pod1_b4_multislot_bco` 初始 `BGEN max_new=24` 在进入第 206 行 `done: set[int] = set()` 前即完成，且前置循环丢弃了 `BDONE` 事件（引擎本身经 `ssh-kunweiz-87` 复验 4 槽正常 `EXIT_RC: 0, KFD_AFTER: []`）。已在 `features/batch-copy-draft/tests/qwen4_pod_vision_test.py` 修复（提前初始化 `done`、`max_new 24 -> 64`、全前置循环记录 `BDONE`、优雅 `SIGTERM` 清理与失败 stderr 输出），本地 `--self-test` PASS 并同步至 `.50`/`.71`（`rsync -rcni` 均为空）；`.50` 实卡复跑 **`PASS`**（`1/1 Test #171: herd.batch_copy_draft_qwen4_pod_vision ... Passed 201.57 sec`，`PASS: qwen4 combinatorial prefill-over-decode + BCO + error-recovery + orthogonal stack verified`，`KFD_BEFORE: []`、`KFD_AFTER: []`）。
+
+4. **`sage270k`（512K 上下文 / 16 GiB RX 6800 边界结项）**：
+   - W2 `sage270k_saw4_bfla`：`loaded in 12.4 s` / `ready for requests (context 524288)` 后在 VMM 分配阶段触发 `rc=-6` `[herd-vmm] hipMemCreate failed: status=2 (out of memory) device=0 chunk=27 bytes=2097152`。
+   - W3 `sage270k_saw4_bfla_leap_r1024` 与 `sage270k_saw4_bfla_noleap_r512` 均因 `.50` HDD 冷加载超时（`rc=-15 ready_timeout`）；其中 `noleap_r512` 已输出 `loaded in 114.0 s` 与 `ready for requests (context 524288)` 后触达探针超时。按收敛原则不再加开调优轮次，如实标记为 16 GiB VMM / HDD 冷加载受限。
+   - **收尾清理**：`.50` 已删除 51 项临时文件/目录（`/tmp/sage_*`, `/tmp/fast_kl_diag*`, `/tmp/ws_*`, `/tmp/rerun_r14b.log`, `/tmp/kl_rows{,.cpp}`, `/tmp/kl2{,.cpp}`, `/tmp/kl_scan{,.cpp}`, `/tmp/p512_dq8_400.bin`, `/tmp/det_{n1,n2,kvreg1,kvreg0}.bin`），复核 `REMAINING: []`、`KFD_AFTER: []`（保留 `/tmp/accept_50_w*` 审计日志）；`.71` `KFD` 为 `EMPTY`。

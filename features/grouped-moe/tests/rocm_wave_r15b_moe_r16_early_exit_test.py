@@ -1931,8 +1931,8 @@ class TestWaveR15BMoeR16EarlyExit(unittest.TestCase):
             self.assertEqual(len(hits), 1, f"R3 expected exactly 1 symbol for `{desc}`, got {[h.name for h in hits]}")
             return hits[0]
 
-        gu_sh1_sp1_sr4 = find_sym(lambda n: GU_R16_KERNEL in n and "ILb1ELb1ELi4" in n, "GU_R16_SH1_SP1_SUBR4")
-        gu_sh0_sp1_sr4 = find_sym(lambda n: GU_R16_KERNEL in n and "ILb0ELb1ELi4" in n, "GU_R16_SH0_SP1_SUBR4")
+        gu_sh1_sp1_sr4 = find_sym(lambda n: GU_R16_KERNEL in n and "ILb1ELb1ELi4ELb1EE" in n, "GU_R16_SH1_SP1_SUBR4")
+        gu_sh0_sp1_sr4 = find_sym(lambda n: GU_R16_KERNEL in n and "ILb0ELb1ELi4ELb1EE" in n, "GU_R16_SH0_SP1_SUBR4")
         dn_sh1_st1_pq1_sr4 = find_sym(lambda n: DOWN_R16_KERNEL in n and "ILb1ELb1ELb1ELi4" in n, "DN_R16_SH1_ST1_PQ1_SR4")
         dn_sh0_st1_pq1_sr4 = find_sym(lambda n: DOWN_R16_KERNEL in n and "ILb0ELb1ELb1ELi4" in n, "DN_R16_SH0_ST1_PQ1_SR4")
         # 9-arg quant_h512 mangled suffix contains `iiPjPfS2_iPKi` (or `PKi` trailing const int32_t*)

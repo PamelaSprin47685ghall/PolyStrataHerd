@@ -479,7 +479,11 @@ imma_gr_prep_norm_quant_s8_kernel(float* __restrict__ r_io,
 // Raw SMEM: sx[512] (2048 B) + s_gsum[2048/G] (128 B for G=64, 64 B for G=128) = 2176 B / 2112 B.
 // ============================================================================
 template <int G, int R>
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN__)
+__global__ void __launch_bounds__(256, 4) __attribute__((amdgpu_num_vgpr(64)))
+#else
 __global__ void __launch_bounds__(256, 4)
+#endif
 imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                                const void* __restrict__ w_meta,
                                const uint4* __restrict__ w_tail,
@@ -551,6 +555,14 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
 #else
     __shared__ float s_gsum[kSegGroups]; // R * kPassGroups == kSegGroups always!
 #endif
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // HIP RDNA2: keep typed global pointers in SGPRs instead of round-tripping through
+    // uint64_t volatile LDS (which erases addrspace(1) -> flat_load and adds +64B LDS & +1 barrier).
+    const size_t seg_row_base0_hip = size_t(ks) * size_t(rows);
+    const uint32_t* const hip_seg_base = seg_u32 + seg_row_base0_hip * 512u;
+    const float* const hip_gsum_base = seg_gsum + seg_row_base0_hip * size_t(kSegGroups);
+    const float* const hip_sc_base = seg_sc + seg_row_base0_hip;
+#else
     __shared__ struct {
         uint64_t partials_addr;
         uint64_t sc_base_addr;
@@ -579,14 +591,21 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
         s_park.sub_g = uint32_t(sub_g);
     }
     __syncthreads();
+#endif
 
     auto load_chunk = [&](int p) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        const uint32_t* const seg_b = hip_seg_base;
+        const float* const gsum_b = hip_gsum_base;
+        const int rows_l = rows;
+#else
         const volatile auto& pk_l = s_park;
         const uint32_t* const seg_b = reinterpret_cast<const uint32_t*>(uintptr_t(pk_l.seg_base_addr));
         const float* const gsum_b = reinterpret_cast<const float*>(uintptr_t(pk_l.gsum_base_addr));
+        const int rows_l = int(pk_l.rows);
+#endif
         const uint32_t* const seg_base = seg_b;
         const float* const gsum_base = gsum_b;
-        const int rows_l = int(pk_l.rows);
         if constexpr (R == 1) {
             sm.sx[tid]       = seg_b[size_t(tid)];
             sm.sx[256 + tid] = seg_b[256u + size_t(tid)];
@@ -671,7 +690,14 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
         load_chunk(0);
         __syncthreads();
 
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        const struct {
+            int32_t u4_rows, part_stride;
+            uint32_t rows, ks, sub_g;
+        } pk{u4_rows, part_stride, uint32_t(rows), uint32_t(ks), uint32_t(sub_g)};
+#else
         const volatile auto& pk = s_park;
+#endif
         const int b64 = int(pk.sub_g) >> 2;
         const int sub = int(pk.sub_g) & 3;
         const int lane64 = tid & 63;
@@ -683,7 +709,11 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
 
         auto accum_2rows_g64 = [](uint32_t w0, uint32_t w1, const uint32_t* xp, int xoff,
                                   float s0, float z0, float gsA, float gsB, float& fa, float& fb) {
-            constexpr int kRow = 512 / R;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            constexpr int kRow = (R >= 8) ? 256 : 512;
+#else
+            constexpr int kRow = (R == 16) ? 64 : (512 / R);
+#endif
             uint32_t da = 0u, db = 0u;
             uint32_t lo = w0 & 0x0F0F0F0Fu;
             da = gr_asym_dp4a_u8(lo, xp[xoff + 0], da);
@@ -703,7 +733,11 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
 
         auto accum_2rows_g128 = [](uint4 wv, const uint32_t* xp, int xoff,
                                    float s0, float z0, float gsA, float gsB, float& fa, float& fb) {
-            constexpr int kRow = 512 / R;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            constexpr int kRow = (R >= 8) ? 256 : 512;
+#else
+            constexpr int kRow = (R == 16) ? 64 : (512 / R);
+#endif
             uint32_t da = 0u, db = 0u;
             uint32_t lo = wv.x & 0x0F0F0F0Fu;      da = gr_asym_dp4a_u8(lo, xp[xoff + 0],  da); if constexpr (R >= 2) db = gr_asym_dp4a_u8(lo, xp[xoff + kRow + 0],  db);
             uint32_t hi = (wv.x >> 4) & 0x0F0F0F0Fu; da = gr_asym_dp4a_u8(hi, xp[xoff + 4],  da); if constexpr (R >= 2) db = gr_asym_dp4a_u8(hi, xp[xoff + kRow + 4],  db);
@@ -750,18 +784,18 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                         float s0, z0;
                         gr_asym_unpack_h2(m2.x, s0, z0);
                         const int g0 = step * 4 + kt_loc * 2;
-                        accum_2rows_g64(wv.x, wv.y, xp, 256, s0, z0,
+                        accum_2rows_g64(wv.x, wv.y, xp, 0, s0, z0,
                                         s_gsum[(r_off + 0) * 16 + g0], s_gsum[(r_off + 1) * 16 + g0], hacc0, hacc1);
                         gr_asym_pin_f2(hacc0, hacc1);
-                        accum_2rows_g64(wv.x, wv.y, xp, 768, s0, z0,
+                        accum_2rows_g64(wv.x, wv.y, xp, 512, s0, z0,
                                         s_gsum[(r_off + 2) * 16 + g0], s_gsum[(r_off + 3) * 16 + g0], hacc2, hacc3);
                         gr_asym_pin_f2(hacc2, hacc3);
                         gr_asym_unpack_h2(m2.y, s0, z0);
                         const int g1 = g0 + 1;
-                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 256, s0, z0,
+                        accum_2rows_g64(wv.z, wv.w, xp, 16, s0, z0,
                                         s_gsum[(r_off + 0) * 16 + g1], s_gsum[(r_off + 1) * 16 + g1], hacc0, hacc1);
                         gr_asym_pin_f2(hacc0, hacc1);
-                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 768, s0, z0,
+                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 512, s0, z0,
                                         s_gsum[(r_off + 2) * 16 + g1], s_gsum[(r_off + 3) * 16 + g1], hacc2, hacc3);
                         gr_asym_pin_f2(hacc2, hacc3);
                     } else {
@@ -770,10 +804,10 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                         float s0, z0;
                         gr_asym_unpack_h2(mb, s0, z0);
                         const int g0 = step * 2 + kt_loc;
-                        accum_2rows_g128(wv, xp, 256, s0, z0,
+                        accum_2rows_g128(wv, xp, 0, s0, z0,
                                          s_gsum[(r_off + 0) * 8 + g0], s_gsum[(r_off + 1) * 8 + g0], hacc0, hacc1);
                         gr_asym_pin_f2(hacc0, hacc1);
-                        accum_2rows_g128(wv, xp, 768, s0, z0,
+                        accum_2rows_g128(wv, xp, 512, s0, z0,
                                          s_gsum[(r_off + 2) * 8 + g0], s_gsum[(r_off + 3) * 8 + g0], hacc2, hacc3);
                         gr_asym_pin_f2(hacc2, hacc3);
                     }
@@ -802,7 +836,11 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
             }
             __syncthreads();
             if (tid < 16) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                const float* const sc_base = hip_sc_base;
+#else
                 const float* const sc_base = reinterpret_cast<const float*>(uintptr_t(pk.sc_base_addr));
+#endif
                 const int col = int(pk.sub_g) * 16 + tid;
                 const float b_u4 = w_u4_bias[size_t(int(pk.ks)) * size_t(pk.u4_rows) + size_t(col)];
 #pragma unroll 1
@@ -888,6 +926,25 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                     sm.sr_f[r_pair_off + 1][rslot] = facc1;
                 }
             }
+            __syncthreads();
+            if (tid < 16) {
+                const int ep_sub_g = int(pk.sub_g);
+                const int ep_ks = int(pk.ks);
+                const int ep_u4_rows = pk.u4_rows;
+                const int ep_part_stride = pk.part_stride;
+                const int ep_rows = int(pk.rows);
+                const float* const sc_base = reinterpret_cast<const float*>(uintptr_t(pk.sc_base_addr));
+                const int col = ep_sub_g * 16 + tid;
+                const float b_u4 = w_u4_bias[size_t(ep_ks) * size_t(ep_u4_rows) + size_t(col)];
+#pragma unroll 1
+                for (int ri = 0; ri < 8; ++ri) {
+                    if (ri < ep_rows) {
+                        const float dot_f = sm.sr_f[ri][tid] + sm.sr_f[ri][16 + tid];
+                        partials[(size_t(ri) * 4u + size_t(ep_ks)) * size_t(ep_part_stride) + size_t(col)] =
+                            (dot_f - b_u4) * sc_base[ri];
+                    }
+                }
+            }
 #endif
         } else if constexpr (R == 16) {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
@@ -924,30 +981,30 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                         float s0, z0;
                         gr_asym_unpack_h2(m2.x, s0, z0);
                         const int g0 = step * 4 + kt_loc * 2;
-                        accum_2rows_g64(wv.x, wv.y, xp, 256, s0, z0,
+                        accum_2rows_g64(wv.x, wv.y, xp, 0, s0, z0,
                                         s_gsum[(r_off + 0) * 16 + g0], s_gsum[(r_off + 1) * 16 + g0], facc0, facc1);
                         gr_asym_pin_f2(facc0, facc1);
-                        accum_2rows_g64(wv.x, wv.y, xp, 768, s0, z0,
+                        accum_2rows_g64(wv.x, wv.y, xp, 512, s0, z0,
                                         s_gsum[(r_off + 2) * 16 + g0], s_gsum[(r_off + 3) * 16 + g0], facc2, facc3);
                         gr_asym_pin_f2(facc2, facc3);
-                        accum_2rows_g64(wv.x, wv.y, xp, 1280, s0, z0,
+                        accum_2rows_g64(wv.x, wv.y, xp, 1024, s0, z0,
                                         s_gsum[(r_off + 4) * 16 + g0], s_gsum[(r_off + 5) * 16 + g0], facc4, facc5);
                         gr_asym_pin_f2(facc4, facc5);
-                        accum_2rows_g64(wv.x, wv.y, xp, 1792, s0, z0,
+                        accum_2rows_g64(wv.x, wv.y, xp, 1536, s0, z0,
                                         s_gsum[(r_off + 6) * 16 + g0], s_gsum[(r_off + 7) * 16 + g0], facc6, facc7);
                         gr_asym_pin_f2(facc6, facc7);
                         gr_asym_unpack_h2(m2.y, s0, z0);
                         const int g1 = g0 + 1;
-                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 256, s0, z0,
+                        accum_2rows_g64(wv.z, wv.w, xp, 16, s0, z0,
                                         s_gsum[(r_off + 0) * 16 + g1], s_gsum[(r_off + 1) * 16 + g1], facc0, facc1);
                         gr_asym_pin_f2(facc0, facc1);
-                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 768, s0, z0,
+                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 512, s0, z0,
                                         s_gsum[(r_off + 2) * 16 + g1], s_gsum[(r_off + 3) * 16 + g1], facc2, facc3);
                         gr_asym_pin_f2(facc2, facc3);
-                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 1280, s0, z0,
+                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 1024, s0, z0,
                                         s_gsum[(r_off + 4) * 16 + g1], s_gsum[(r_off + 5) * 16 + g1], facc4, facc5);
                         gr_asym_pin_f2(facc4, facc5);
-                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 1792, s0, z0,
+                        accum_2rows_g64(wv.z, wv.w, xp, 16 + 1536, s0, z0,
                                         s_gsum[(r_off + 6) * 16 + g1], s_gsum[(r_off + 7) * 16 + g1], facc6, facc7);
                         gr_asym_pin_f2(facc6, facc7);
                     } else {
@@ -956,16 +1013,16 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                         float s0, z0;
                         gr_asym_unpack_h2(mb, s0, z0);
                         const int g0 = step * 2 + kt_loc;
-                        accum_2rows_g128(wv, xp, 256, s0, z0,
+                        accum_2rows_g128(wv, xp, 0, s0, z0,
                                          s_gsum[(r_off + 0) * 8 + g0], s_gsum[(r_off + 1) * 8 + g0], facc0, facc1);
                         gr_asym_pin_f2(facc0, facc1);
-                        accum_2rows_g128(wv, xp, 768, s0, z0,
+                        accum_2rows_g128(wv, xp, 512, s0, z0,
                                          s_gsum[(r_off + 2) * 8 + g0], s_gsum[(r_off + 3) * 8 + g0], facc2, facc3);
                         gr_asym_pin_f2(facc2, facc3);
-                        accum_2rows_g128(wv, xp, 1280, s0, z0,
+                        accum_2rows_g128(wv, xp, 1024, s0, z0,
                                          s_gsum[(r_off + 4) * 8 + g0], s_gsum[(r_off + 5) * 8 + g0], facc4, facc5);
                         gr_asym_pin_f2(facc4, facc5);
-                        accum_2rows_g128(wv, xp, 1792, s0, z0,
+                        accum_2rows_g128(wv, xp, 1536, s0, z0,
                                          s_gsum[(r_off + 6) * 8 + g0], s_gsum[(r_off + 7) * 8 + g0], facc6, facc7);
                         gr_asym_pin_f2(facc6, facc7);
                     }
@@ -1000,7 +1057,11 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
             }
             __syncthreads();
             if (tid < 16) {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                const float* const sc_base = hip_sc_base;
+#else
                 const float* const sc_base = reinterpret_cast<const float*>(uintptr_t(pk.sc_base_addr));
+#endif
                 const int col = int(pk.sub_g) * 16 + tid;
                 const float b_u4 = w_u4_bias[size_t(int(pk.ks)) * size_t(pk.u4_rows) + size_t(col)];
 #pragma unroll 1
@@ -1125,7 +1186,11 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
             __syncthreads();
             if (tid < 16) {
                 const int col = sub_g * 16 + tid;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                const float* const sc_base = hip_sc_base;
+#else
                 const float* const sc_base = reinterpret_cast<const float*>(uintptr_t(pk.sc_base_addr));
+#endif
                 const float b_u4 = w_u4_bias[size_t(ks) * size_t(u4_rows) + size_t(col)];
 #pragma unroll 1
                 for (int ri = 0; ri < R; ++ri) {
@@ -1148,10 +1213,15 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
                     // epilogue above is the whole job for this CTA.
                 } else {
                     __syncthreads(); // WAR: retire epilogue sm.sr_f reads before sm.sx reuse
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                    const uint32_t* const tail_seg_base = hip_seg_base;
+                    const float* const tail_sc_base = hip_sc_base;
+#else
                     const uint32_t* const tail_seg_base =
                         reinterpret_cast<const uint32_t*>(uintptr_t(pk.seg_base_addr));
                     const float* const tail_sc_base =
                         reinterpret_cast<const float*>(uintptr_t(pk.sc_base_addr));
+#endif
                     const int32_t* const tail_xsum_base =
                         seg_xsum + size_t(pk.ks) * size_t(rows);
                     const int tail_ks = int(pk.ks);
@@ -1202,9 +1272,18 @@ imma_gr_down_u4_asym_rN_kernel(const uint4* __restrict__ w_u4,
     } else {
         // ---- CTA-uniform Branch B: Ultra-lean 1-accumulator sequential-row U8 Inject Tail (0-shfl, 4 CTAs only) ----
         // Keeping only 1 accumulator + #pragma unroll 1 16-term SMEM reduce prevents inflating Branch A VGPRs!
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        const uint32_t* const seg_base = hip_seg_base;
+        const float* const sc_base = hip_sc_base;
+        const struct {
+            int32_t u4_rows, part_stride;
+            uint32_t ks;
+        } pkb{u4_rows, part_stride, uint32_t(ks)};
+#else
         const volatile auto& pkb = s_park;
         const uint32_t* const seg_base = reinterpret_cast<const uint32_t*>(uintptr_t(pkb.seg_base_addr));
         const float* const sc_base = reinterpret_cast<const float*>(uintptr_t(pkb.sc_base_addr));
+#endif
         const int32_t* const xsum_base = seg_xsum + size_t(pkb.ks) * size_t(rows);
         const int ks_b = int(pkb.ks);
         const int u4_rows_b = pkb.u4_rows;
@@ -1780,6 +1859,7 @@ imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
         const size_t ps = size_t(part_stride);
         const bool vec4_ok = ((reinterpret_cast<uintptr_t>(partials) & 15u) == 0u) && ((part_stride & 3) == 0);
         constexpr int kPasses = (R + 7) >> 3;
+#if !(defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__))
         float* const s_red_f = buf.s_red + wave * 32;
         int* const s_red_i = reinterpret_cast<int*>(buf.s_red) + wave * 32;
         // Keep packed s_lo words in registers until all passes finish reusing buf.s_red (0 extra SMEM).
@@ -1790,14 +1870,21 @@ imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
             keep_w0[pass] = 0x80808080u;
             keep_w1[pass] = 0x80808080u;
         }
+#endif
 #pragma unroll 1
         for (int pass = 0; pass < kPasses; ++pass) {
             const int r = pass * 8 + wave;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+            if (r < R && r < rows) {
+                float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
+                float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
+#else
             const bool active_row = (r < R && r < rows);
             float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
             float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
             float am = 0.0f;
             if (active_row) {
+#endif
                 const float* pbase = partials + size_t(r) * 4u * ps;
                 auto finish_dot = [&](int col) -> float {
                     const float sum4 = pbase[0u * ps + size_t(col)]
@@ -1866,6 +1953,52 @@ imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
                     y0 = ys[0]; y1 = ys[1]; y2 = ys[2]; y3 = ys[3];
                     y4 = ys[4]; y5 = ys[5]; y6 = ys[6]; y7 = ys[7];
                 }
+#if !defined(__MUSA_BUILD__) && (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__))
+                // Restore warp-shuffle Phase-1 reduction on HIP (drops 8 CTA barriers injected by MUSA O-12).
+                float am = fmaxf(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))),
+                                 fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+                const float lo_sc = ((am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f) * up_out_scale;
+                const float lo_inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                int qs = 0;
+                if (col0 < hc_lr && am > 0.0f) {
+                    auto q1 = [&](float yv) -> int { return max(-127, min(127, __float2int_rn(yv * lo_inv))); };
+                    const int q0 = q1(y0), q1v = q1(y1), q2 = q1(y2), q3 = q1(y3);
+                    const int q4 = q1(y4), q5 = q1(y5), q6 = q1(y6), q7 = q1(y7);
+                    buf.s_lo[r * 64 + lane * 2 + 0] = uint32_t(q0 + 128) | (uint32_t(q1v + 128) << 8)
+                                                    | (uint32_t(q2 + 128) << 16) | (uint32_t(q3 + 128) << 24);
+                    buf.s_lo[r * 64 + lane * 2 + 1] = uint32_t(q4 + 128) | (uint32_t(q5 + 128) << 8)
+                                                    | (uint32_t(q6 + 128) << 16) | (uint32_t(q7 + 128) << 24);
+                    qs = (q0 + q1v + q2 + q3) + (q4 + q5 + q6 + q7);
+                } else {
+                    buf.s_lo[r * 64 + lane * 2 + 0] = 0x80808080u;
+                    buf.s_lo[r * 64 + lane * 2 + 1] = 0x80808080u;
+                }
+                qs += __shfl_xor_sync(0xffffffffu, qs, 1);
+                qs += __shfl_xor_sync(0xffffffffu, qs, 2);
+                qs += __shfl_xor_sync(0xffffffffu, qs, 4);
+                if constexpr (G == 64) {
+                    if ((lane & 7) == 0) {
+                        s_lo_gsum[r * kUpGroups + (lane >> 3)] = float(qs) * 0.25f;
+                    }
+                } else {
+                    qs += __shfl_xor_sync(0xffffffffu, qs, 8);
+                    if ((lane & 15) == 0) {
+                        s_lo_gsum[r * kUpGroups + (lane >> 4)] = float(qs) * 0.25f;
+                    }
+                }
+                if (lane == 0) s_lo_sc[r] = lo_sc;
+            } else if (r < R) {
+                buf.s_lo[r * 64 + lane * 2 + 0] = 0x80808080u;
+                buf.s_lo[r * 64 + lane * 2 + 1] = 0x80808080u;
+                if (lane < kUpGroups) s_lo_gsum[r * kUpGroups + lane] = 0.0f;
+                if (lane == 0) s_lo_sc[r] = 0.0f;
+            }
+#else
                 am = fmaxf(fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))),
                            fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
             }
@@ -1923,7 +2056,9 @@ imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
                 }
             }
             __syncthreads();
+#endif
         }
+#if !(defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__))
         // All passes finished reading buf.s_red; materialize packed s_lo words.
 #pragma unroll
         for (int pass = 0; pass < kPasses; ++pass) {
@@ -1933,6 +2068,7 @@ imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
                 buf.s_lo[r * 64 + lane * 2 + 1] = keep_w1[pass];
             }
         }
+#endif
     }
 
     if constexpr (UPDATE_R) {
@@ -2186,8 +2322,13 @@ imma_gr_finish_up_gate_mean_u4_asym_128cta_rN_kernel(
 // (2,048 B) -> max LDS = 6,720 B <= 8,192 B (4 CTA/CU on gfx1030).
 // O-12 (0-shfl SMEM finish_up): R=2 G=128 SMEM=2,616 B <= 3,072 B, target <= 48 VGPR (4-Cluster).
 // ============================================================================
+#if defined(__HIP_PLATFORM_AMD__)
+#define HERD_GR_64CTA_VGPR64 __attribute__((amdgpu_num_vgpr(64)))
+#else
+#define HERD_GR_64CTA_VGPR64
+#endif
 template <int G, int R, bool UPDATE_R>
-__global__ void __launch_bounds__(256, 4)
+__global__ void __launch_bounds__(256, 4) HERD_GR_64CTA_VGPR64
 imma_gr_finish_up_gate_mean_u4_asym_64cta_rN_kernel(
     const float* __restrict__ partials,
     float down_out_scale, int part_stride,
@@ -2415,6 +2556,7 @@ imma_gr_finish_up_gate_mean_u4_asym_64cta_rN_kernel(
         d2 = gr_asym_dp4a_u8(lo, xp_base[2 * 64], d2);
         d3 = gr_asym_dp4a_u8(lo, xp_base[3 * 64], d3);
         gr_asym_pin_u4(d0, d1, d2, d3);
+        sched_fence();
         const uint32_t hi = (ww >> 4) & 0x0F0F0F0Fu;
         d0 = gr_asym_dp4a_u8(hi, xp_base[0 * 64 + 4], d0);
         d1 = gr_asym_dp4a_u8(hi, xp_base[1 * 64 + 4], d1);
@@ -2466,9 +2608,11 @@ imma_gr_finish_up_gate_mean_u4_asym_64cta_rN_kernel(
                 if (r_base > 0) gr_asym_pin_u4(wv.x, wv.y, wv.z, wv.w);
                 uint32_t d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
                 accum_word_quad(wv.x, s_lo + r_base * 64 + off + 0,  d0, d1, d2, d3);
+                sched_fence();
                 accum_word_quad(wv.y, s_lo + r_base * 64 + off + 8,  d0, d1, d2, d3);
                 sched_fence();
                 accum_word_quad(wv.z, s_lo + r_base * 64 + off + 16, d0, d1, d2, d3);
+                sched_fence();
                 accum_word_quad(wv.w, s_lo + r_base * 64 + off + 24, d0, d1, d2, d3);
                 o0 = fmaf(sg, float(int32_t(d0) - kCenter), fmaf(mg, s_lo_gsum[(r_base + 0) * kUpGroups + g], o0));
                 o1 = fmaf(sg, float(int32_t(d1) - kCenter), fmaf(mg, s_lo_gsum[(r_base + 1) * kUpGroups + g], o1));

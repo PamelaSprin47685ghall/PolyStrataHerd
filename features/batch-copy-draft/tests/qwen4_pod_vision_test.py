@@ -119,14 +119,17 @@ def run_pod_case(exe: str, model: str, case: dict) -> dict[int, list[int]]:
                 assert not line.startswith("ERR "), (case["name"], f"engine error: {line}")
             return line.strip()
 
+        failed = False
         try:
-            while not next_line(timeout=300).startswith("READY "):
+            ready_timeout = int(os.environ.get("HERD_QWEN4_READY_TIMEOUT", "600"))
+            while not next_line(timeout=ready_timeout).startswith("READY "):
                 pass
 
             active_init = case["active_decode"]
             pending_t: int | None = None
+            done: set[int] = set()
             for s in range(active_init):
-                proc.stdin.write(f"BGEN {s} 24 temperature=0 {prompts[s]}\n")
+                proc.stdin.write(f"BGEN {s} 64 temperature=0 {prompts[s]}\n")
             proc.stdin.flush()
 
             admitted_init: set[int] = set()
@@ -142,12 +145,16 @@ def run_pod_case(exe: str, model: str, case: dict) -> dict[int, list[int]]:
                     admitted_init.add(slot)
                 elif parts[0] == "BT":
                     tokens[int(parts[1])].append(int(parts[2]))
+                elif parts[0] == "BDONE":
+                    done.add(int(parts[1]))
 
             while not q.empty():
                 item = q.get_nowait()
                 if item and item.startswith("BT "):
                     parts = item.split()
                     tokens[int(parts[1])].append(int(parts[2]))
+                elif item and item.startswith("BDONE "):
+                    done.add(int(item.split()[1]))
 
             if case["mid_geni_error"]:
                 # Inject failing GENI while slot(s) are mid-decode; PrefillGuard MUST reset on failure.
@@ -160,6 +167,8 @@ def run_pod_case(exe: str, model: str, case: dict) -> dict[int, list[int]]:
                     if line.startswith("BT "):
                         parts = line.split()
                         tokens[int(parts[1])].append(int(parts[2]))
+                    elif line.startswith("BDONE "):
+                        done.add(int(line.split()[1]))
 
             # Inject remaining prefill slot(s) while active_init decode slots are live.
             if case["use_bco"]:
@@ -187,12 +196,13 @@ def run_pod_case(exe: str, model: str, case: dict) -> dict[int, list[int]]:
                     tokens[slot].append(int(parts[2]))
                     if prefill_started and slot < active_init:
                         leaks += 1
+                elif parts[0] == "BDONE":
+                    done.add(int(parts[1]))
 
             for s in range(inject_slot + 1, case["batch"]):
                 proc.stdin.write(f"BGEN {s} 16 temperature=0 {prompts[s]}\n")
             proc.stdin.flush()
 
-            done: set[int] = set()
             while len(done) < case["batch"]:
                 parts = next_line().split()
                 if parts[0] == "T":
@@ -224,10 +234,21 @@ def run_pod_case(exe: str, model: str, case: dict) -> dict[int, list[int]]:
                 assert "SVE1 image prompts are incompatible with batch copy" not in err, err
             else:
                 assert "[herd] prefill over decode: prefill active" not in err, (case["name"], err)
+        except BaseException:
+            failed = True
+            raise
         finally:
             if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    print(f"[{case['name']}] WARNING: SIGTERM did not exit in 30s (skipping SIGKILL)",
+                          file=sys.stderr, flush=True)
+            if failed:
+                stderr.seek(0)
+                print(f"[{case['name']}] stderr on failure:\n{stderr.read()[-8000:]}",
+                      file=sys.stderr, flush=True)
     return tokens
 
 
