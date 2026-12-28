@@ -107,13 +107,9 @@ bool launch_prefill_adaptive(const PrefillCardInfo& card, const uint8_t* weights
 #else
     constexpr bool kCanRaw = i8m_raw_type(T);
 #endif
-    static const bool raw_on = [] {
-        const char* v = std::getenv("STRATA_I8M_RAW");
-        return v == nullptr || v[0] != '0';
-    }();
     const size_t b_plain = fits_static(nj, false);
     const size_t b_raw = kCanRaw ? fits_static(nj, true) : size_t(-1);
-    const bool use_raw = kCanRaw && raw_on && card.arch >= 800 && (k % 256 == 0) &&
+    const bool use_raw = kCanRaw && card.arch >= 800 && (k % 256 == 0) &&
                          (reinterpret_cast<uintptr_t>(weights) % 16 == 0) &&
                          (i8m_raw_bytes(T) % 16 != 0 || (rb % 16 == 0 && stride % 16 == 0)) &&
                          b_raw <= 48 * 1024 && per_sm(b_raw) >= per_sm(b_plain);

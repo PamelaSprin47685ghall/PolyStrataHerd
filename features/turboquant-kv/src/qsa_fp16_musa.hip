@@ -1,5 +1,4 @@
 #include "qsa_fp16_musa.hpp"
-#include "qsa_sibling_tree.hpp"
 
 #include <herd_gpu/runtime.hpp>
 #if defined(__MUSA_BUILD__)
@@ -41,10 +40,12 @@ inline hipStream_t fp16_stream(void* stream) noexcept {
     return reinterpret_cast<hipStream_t>(stream);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
 inline bool fp16_gqa_valid(int heads, int kv_heads) noexcept {
     return heads > 0 && kv_heads > 0 && (heads % kv_heads) == 0 &&
            (heads / kv_heads) >= 1 && (heads / kv_heads) <= 8;
 }
+#endif
 
 template <typename Fn>
 inline void fp16_dispatch_heads(int n_head, int n_kv, const char* op, Fn&& fn) {
@@ -79,13 +80,7 @@ inline bool fp16_heads_is_half(int n_head, int n_kv, const char* op) {
 
 static inline int fp16_split_step_env() {
     static const int step = []() -> int {
-        const char* v = nullptr;
-#if defined(__HIP_PLATFORM_AMD__)
-        v = std::getenv("HERD_ROCM_QSA_SPLIT_STEP");
-        if (!v || !*v) v = std::getenv("HERD_MUSA_QSA_SPLIT_STEP");
-#else
-        v = std::getenv("HERD_MUSA_QSA_SPLIT_STEP");
-#endif
+        const char* v = std::getenv("HERD_MUSA_QSA_SPLIT_STEP");
         if (!v || !*v) return 0;
         char* end = nullptr;
         const long parsed = std::strtol(v, &end, 10);
@@ -95,122 +90,6 @@ static inline int fp16_split_step_env() {
         return int(parsed);
     }();
     return step;
-}
-
-// Wave X32-C/X33-G: Fail-closed toggle enabling step-64 split-K for high-batch multi-seq QSA (seq_count >= 8, e.g. B=16).
-// Physical wave boundary on mp_21 (128 CTA/wave, 2 kv_heads): seq_count<=7 fits in 1 wave at step-32 (2*9*7=126<=128),
-// whereas seq_count>=8 spills into a 2nd tail wave (2*9*8=144>128 -> step-64 gives 80 CTA, 1 full wave).
-// Default OFF (unset/""/"0" -> false; "1" -> true; invalid aborts): dual-S80 A/B (Wave X33-G) showed step-64 changes
-// the split-K reduction tree and breaks strict 0-ULP token parity while step-32 is also faster end-to-end (321.2 vs 305.7 tok/s).
-static inline bool fp16_seqs_step64_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_SEQS_STEP64");
-        if (!v || !*v) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "QSA-FP16: invalid HERD_MUSA_QSA_SEQS_STEP64='%s' (expected '0' or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-// Wave X35-A: Fail-closed opt-in toggle enabling 8-seq merged QSA scan+merge (count > 4, e.g. B=16 seqs.n=8).
-// Default OFF (unset/""/"0" -> false; "1" -> true; invalid aborts): S80 mp_21 ELF measured SH=258/280
-// (vs seqs4 SH=127/134), halving scalar-register occupancy (+0.09 ms on 5xQSA); retained fail-closed opt-in.
-static inline bool fp16_seqs8_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_FP16_SEQS8");
-        if (!v || !*v) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "QSA-FP16: invalid HERD_MUSA_QSA_FP16_SEQS8='%s' (expected '0' or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-// Wave X41-A: Fail-closed opt-in toggle to launch 2-CTA/MP (__launch_bounds__(128, 2))
-// ov_fp16_seqs4_scan_2cta_kernel for heterogeneous-batch A/B and residency fallback.
-// Default OFF (unset/""/"0" -> false; "1" -> true; invalid aborts).
-static bool qsa_fp16_scan_2cta_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_FP16_SCAN_2CTA");
-        if (!v || !*v) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "QSA-FP16: invalid HERD_MUSA_QSA_FP16_SCAN_2CTA='%s' (expected '0' or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-// Wave X63 D2-2: Fail-closed opt-in toggle to cap split-K count to 1 full mp_21 wave (128 CTAs)
-// for dense rows=2/3/4 decode when step-32 spills <= 0.5 wave past 128 CTAs and per-split keys <= 64.
-// Default OFF (unset/""/"0" -> false; "1" -> true; invalid aborts) to preserve strict 0-ULP parity
-// against rows=1 until dual-S80 A/B confirms net speedup.
-static inline bool fp16_wave_cap_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_FP16_WAVE_CAP");
-        if (!v || !*v) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "QSA-FP16: invalid HERD_MUSA_QSA_FP16_WAVE_CAP='%s' (expected '0' or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-// Wave X11-B: Fail-closed threshold for 1-CTA/Q-head 128T half2 0-Split-K + inline PerHead128 kernel.
-// unset/""/"0" -> 0 (disabled); strict base-10 integer in [64, 2048] -> enabled up to max_room <= max_keys;
-// any invalid value prints to stderr and calls std::abort().
-static inline int fp16_direct1_max_env() {
-    static const int max_keys = []() -> int {
-        const char* env_name = "HERD_MUSA_QSA_FP16_DIRECT1_MAX";
-        const char* v = nullptr;
-#if defined(__HIP_PLATFORM_AMD__)
-        v = std::getenv("HERD_ROCM_QSA_FP16_DIRECT1_MAX");
-        if (v && *v) {
-            env_name = "HERD_ROCM_QSA_FP16_DIRECT1_MAX";
-        } else {
-            v = std::getenv("HERD_MUSA_QSA_FP16_DIRECT1_MAX");
-        }
-#else
-        v = std::getenv("HERD_MUSA_QSA_FP16_DIRECT1_MAX");
-#endif
-        if (!v || !*v) return 0;
-        if (v[0] == '0' && v[1] == '\0') return 0;
-        bool ok = (v[0] >= '1' && v[0] <= '9');
-        long parsed = 0;
-        if (ok) {
-            for (const char* p = v; *p; ++p) {
-                if (*p < '0' || *p > '9') {
-                    ok = false;
-                    break;
-                }
-                parsed = parsed * 10L + long(*p - '0');
-                if (parsed > 2048L) {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if (ok && parsed >= 64 && parsed <= 2048) {
-            return int(parsed);
-        }
-        std::fprintf(stderr,
-                     "QSA-FP16: invalid %s='%s' (expected 0 or [64..2048])\n",
-                     env_name, v);
-        std::abort();
-    }();
-    return max_keys;
 }
 
 // ---------------------------------------------------------------------------
@@ -333,20 +212,6 @@ __device__ __forceinline__ float fp16_hip_sub16_max(float v) {
     v = fmaxf(v, fp16_hip_shfl_xor_f32(v, 4));
     v = fmaxf(v, fp16_hip_shfl_xor_f32(v, 2));
     v = fmaxf(v, fp16_hip_shfl_xor_f32(v, 1));
-    return v;
-}
-
-__device__ __forceinline__ float fp16_hip_sub8_max(float v) {
-    v = fmaxf(v, fp16_hip_shfl_xor_f32(v, 4));
-    v = fmaxf(v, fp16_hip_shfl_xor_f32(v, 2));
-    v = fmaxf(v, fp16_hip_shfl_xor_f32(v, 1));
-    return v;
-}
-
-__device__ __forceinline__ uint32_t fp16_hip_sub8_sum_u32(uint32_t v) {
-    v += fp16_hip_shfl_xor_u32(v, 4);
-    v += fp16_hip_shfl_xor_u32(v, 2);
-    v += fp16_hip_shfl_xor_u32(v, 1);
     return v;
 }
 
@@ -963,86 +828,6 @@ q4_prep_fp16_window_musa_kernel(const float* __restrict__ qg,
     }
 }
 
-template <int N_HEAD = 16, int N_KV = 2>
-__global__ void __launch_bounds__(256, 4)
-q4_prep_fp16_sibling_tree_musa_kernel(const float* __restrict__ qg,
-                                      const float* __restrict__ kraw,
-                                      const float* __restrict__ vraw,
-                                      const float* __restrict__ q_norm,
-                                      const float* __restrict__ k_norm,
-                                      float* __restrict__ q_out,
-                                      uint16_t* __restrict__ k_fp16,
-                                      uint16_t* __restrict__ v_fp16,
-                                      const float* __restrict__ idx_kraw,
-                                      const float* __restrict__ idx_k_norm,
-                                      float* __restrict__ idx_raw_ring,
-                                      float* __restrict__ idx_pool,
-                                      int idx_block,
-                                      int n_rot,
-                                      float theta_scale,
-                                      long long base_pos,
-                                      long long base_turn,
-                                      float eps,
-                                      const long long* __restrict__ at,
-                                      const float* __restrict__ idx_qraw,
-                                      const float* __restrict__ idx_q_norm,
-                                      float* __restrict__ idx_q_out,
-                                      int idx_heads) {
-    constexpr int kKvEnd = N_HEAD + 2 * N_KV;
-    constexpr size_t kQgStride = size_t(N_HEAD) * 512u;
-    constexpr size_t kKvStride = size_t(N_KV) * 256u;
-    constexpr size_t kQOutStride = size_t(N_HEAD) * 256u;
-    __shared__ Q4PrepFp16Smem sm;
-    const int blk = int(blockIdx.x);
-    const int r = int(blockIdx.y);
-    const long long base_slot = at ? at[0] : base_pos;
-    const long long base_trn = at ? at[1] : base_turn;
-    const long long p = base_slot + static_cast<long long>(r);
-    const long long trn = (r == 0) ? base_trn : (base_trn + 1LL);
-    if (blk < N_HEAD) {
-        q4_prep_fp16_body<1, N_HEAD, N_KV>(
-            sm, qg + size_t(r) * kQgStride, nullptr, nullptr, q_norm, nullptr,
-            q_out + size_t(r) * kQOutStride, nullptr, nullptr,
-            nullptr, nullptr, nullptr, nullptr, nullptr, 0,
-            n_rot, theta_scale, p, p, trn, eps);
-        return;
-    }
-    if (blk < kKvEnd) {
-        q4_prep_fp16_body<2, N_HEAD, N_KV>(
-            sm, nullptr, kraw + size_t(r) * kKvStride, vraw + size_t(r) * kKvStride,
-            nullptr, k_norm, nullptr, k_fp16, v_fp16,
-            nullptr, nullptr, nullptr, nullptr, nullptr, 0,
-            n_rot, theta_scale, p, p, trn, eps);
-        return;
-    }
-    const bool has_idx_k = (idx_kraw && idx_block > 0);
-    if (has_idx_k && blk == kKvEnd) {
-        if (r == 0) {
-            q4_prep_fp16_body<3, N_HEAD, N_KV>(
-                sm, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                idx_kraw, idx_kraw, idx_k_norm, idx_raw_ring, idx_pool,
-                idx_block, n_rot, theta_scale, base_slot, base_slot, base_trn, eps);
-        } else if (idx_raw_ring && idx_block <= (kIdxRing - 4)) {
-            const int itid = fp16_fresh_tid();
-            if (itid < kIdxDim) {
-                const long long dst_slot = base_slot + static_cast<long long>(r);
-                idx_raw_ring[size_t(dst_slot & (kIdxRing - 1)) * kIdxDim + size_t(itid)] =
-                    idx_kraw[size_t(r) * kIdxDim + size_t(itid)];
-            }
-        }
-        return;
-    }
-    const int idx_q_base = kKvEnd + (has_idx_k ? 1 : 0);
-    if (idx_qraw && idx_q_out && blk >= idx_q_base && blk < idx_q_base + idx_heads) {
-        const size_t iq_stride = size_t(idx_heads) * kIdxDim;
-        q4_prep_fp16_body<4, N_HEAD, N_KV>(
-            sm, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            nullptr, nullptr, nullptr, nullptr, nullptr, 0,
-            n_rot, theta_scale, p, p, trn, eps,
-            idx_qraw + size_t(r) * iq_stride, idx_q_norm,
-            idx_q_out + size_t(r) * iq_stride, blk - idx_q_base);
-    }
-}
 
 template <int N_HEAD = 16, int N_KV = 2>
 __global__ void __launch_bounds__(256, 4)
@@ -1268,123 +1053,6 @@ store_fp16_musa_kernel(const float* __restrict__ k_in,
 #endif
 }
 
-__global__ void __launch_bounds__(256, 4)
-store_fp16_sibling_tree_musa_kernel(const float* __restrict__ k_in,
-                                    const float* __restrict__ v_in,
-                                    uint16_t* __restrict__ k_fp16,
-                                    uint16_t* __restrict__ v_fp16,
-                                    int width,
-                                    long long base_pos,
-                                    const long long* __restrict__ at,
-                                    const long long* __restrict__ kv_slots) {
-    const int idx = int(blockIdx.x) * 256 + int(threadIdx.x);
-    if (idx < width) {
-        const int r = int(blockIdx.y);
-        const long long base_slot = at ? at[0] : base_pos;
-        const long long dst_pos = kv_slots ? kv_slots[r] : (base_slot + static_cast<long long>(r));
-        if (dst_pos < 0) HERD_GPU_TRAP();
-        const size_t src_off = size_t(r) * size_t(width) + size_t(idx);
-        const size_t dst_off = size_t(dst_pos) * size_t(width) + size_t(idx);
-        k_fp16[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(k_in[src_off])));
-        v_fp16[dst_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(v_in[src_off])));
-    }
-#if defined(__MUSA_ARCH__)
-    if (blockIdx.x == 0x7fffffffu) __syncthreads();
-#endif
-}
-
-__global__ void __launch_bounds__(256, 4)
-compact_kv_fp16_sibling_tree_musa_kernel(Fp16SiblingCompactArgs args,
-                                         int width,
-                                         long long base_pos,
-                                         long long dst_turn,
-                                         int hit_branch,
-                                         int n_rot,
-                                         float theta_scale,
-                                         float eps) {
-    __shared__ float sm_sv[kIdxDim];
-    __shared__ float sm_sw[4];
-
-    const int lay = int(blockIdx.x);
-    const int tid = int(threadIdx.x);
-    if (lay < args.n_layers) {
-        const long long src_pos = base_pos + static_cast<long long>(hit_branch);
-        const long long dst_pos = base_pos + 1LL;
-        if (hit_branch >= 2) {
-            uint16_t* const k_base = args.k_fp16[lay];
-            uint16_t* const v_base = args.v_fp16[lay];
-            if (k_base && v_base) {
-#pragma unroll 1
-                for (int i = tid; i < width; i += 256) {
-                    const size_t src_off = size_t(src_pos) * size_t(width) + size_t(i);
-                    const size_t dst_off = size_t(dst_pos) * size_t(width) + size_t(i);
-                    k_base[dst_off] = k_base[src_off];
-                    v_base[dst_off] = v_base[src_off];
-                }
-            }
-        }
-
-        const int idx_block = args.idx_block[lay];
-        float* const idx_raw_ring = args.idx_raw_ring[lay];
-        float* const idx_pool = args.idx_pool[lay];
-        if (hit_branch >= 2 && idx_block > 0 && idx_raw_ring != nullptr && tid < kIdxDim) {
-            const size_t src_ring = size_t(src_pos & (kIdxRing - 1)) * kIdxDim + size_t(tid);
-            const size_t dst_ring = size_t(dst_pos & (kIdxRing - 1)) * kIdxDim + size_t(tid);
-            idx_raw_ring[dst_ring] = idx_raw_ring[src_ring];
-        }
-        __syncthreads();
-
-        if (idx_block > 0 && idx_raw_ring != nullptr && idx_pool != nullptr &&
-            (dst_pos % idx_block == idx_block - 1)) {
-            float m = 0.0f;
-            if (tid < kIdxDim) {
-                float sum = 0.0f;
-#pragma unroll 1
-                for (int k = 0; k < idx_block; ++k) {
-                    const long long pk = dst_pos - static_cast<long long>(idx_block - 1 - k);
-                    sum += idx_raw_ring[size_t(pk & (kIdxRing - 1)) * kIdxDim + size_t(tid)];
-                }
-                m = sum * (1.0f / float(idx_block));
-                sm_sv[tid] = m * m;
-            }
-            __syncthreads();
-#if defined(__HIP_PLATFORM_AMD__)
-            const float wsum = fp16_hip_wave32_sum(m * m);
-            if ((tid & 31) == 0 && tid < kIdxDim) {
-                sm_sw[tid >> 5] = wsum;
-            }
-#else
-            if ((tid & 31) == 0 && tid < kIdxDim) {
-                sm_sw[tid >> 5] = fp16_reduce32_sum(&sm_sv[tid]);
-            }
-#endif
-            __syncthreads();
-            const float total_ss = (sm_sw[0] + sm_sw[1]) + (sm_sw[2] + sm_sw[3]);
-            if (tid < kIdxDim) {
-                const float inv = fp16_rsqrtf(total_ss * (1.0f / float(kIdxDim)) + eps);
-                const float* const kn_ptr = args.idx_k_norm[lay];
-                const float kn = kn_ptr ? kn_ptr[tid] : 1.0f;
-                sm_sv[tid] = m * inv * kn;
-            }
-            __syncthreads();
-            const long long blk_id = dst_pos / idx_block;
-            float* const dst_pool = idx_pool + size_t(blk_id) * kIdxDim;
-            const int half = n_rot >> 1;
-            if (tid < half) {
-                const long long turn_first = dst_turn - static_cast<long long>(idx_block - 1);
-                const float theta = float(turn_first) * fp16_pow_pos_int(theta_scale, tid);
-                float s, c;
-                sincosf(theta, &s, &c);
-                const float x0 = sm_sv[tid];
-                const float x1 = sm_sv[tid + half];
-                dst_pool[tid] = x0 * c - x1 * s;
-                dst_pool[tid + half] = x0 * s + x1 * c;
-            } else if (tid >= n_rot && tid < kIdxDim) {
-                dst_pool[tid] = sm_sv[tid];
-            }
-        }
-    }
-}
 
 __global__ void __launch_bounds__(256, 4)
 store_fp16_rows4_musa_kernel(const float* __restrict__ k_in,
@@ -2642,50 +2310,6 @@ ov_fp16_dense_window_kernel(const float* __restrict__ query,
         ph128_out, tokens, row_idx);
 }
 
-template <bool DirectSplit1>
-__global__ void __launch_bounds__(128, FP16_SCAN_CTA_PER_MP)
-ov_fp16_dense_sibling_tree_window_kernel(const float* __restrict__ query,
-                                         const uint16_t* __restrict__ k_fp16,
-                                         const uint16_t* __restrict__ v_fp16,
-                                         float* __restrict__ score,
-                                         float* __restrict__ output,
-                                         int heads,
-                                         int kv_heads,
-                                         long long base_pos,
-                                         const long long* __restrict__ at,
-                                         int room,
-                                         int first_tok,
-                                         int tokens,
-                                         float scale,
-                                         int splits,
-                                         int rec_stride,
-                                         const float* __restrict__ qg_gate,
-                                         void* __restrict__ ph128_out) {
-    __shared__ Fp16ScanSmem sm;
-    int kh = 0, split = 0, t = 0;
-    fp16_decode_split_outer_cta(kh, split, t);
-    const int row_idx = first_tok + t;
-    const long long base_slot = at ? at[0] : base_pos;
-    const long long self_slot = base_slot + static_cast<long long>(row_idx);
-    int n_keys = int(self_slot) + 1;
-    if (room > 0 && n_keys > room) n_keys = room;
-    if (n_keys < 0) n_keys = 0;
-
-    const size_t q_off = size_t(row_idx) * size_t(heads) * 256u;
-    const size_t rec_off = size_t(t) * size_t(heads) * size_t(rec_stride);
-    ov_fp16_scan_core<false, DirectSplit1, true>(
-        sm,
-        query + q_off,
-        k_fp16,
-        v_fp16,
-        score ? (score + rec_off) : nullptr,
-        output ? (output + q_off) : nullptr,
-        heads, kv_heads, kh, split, splits, rec_stride, n_keys, scale,
-        nullptr,
-        qg_gate,
-        ph128_out, tokens, row_idx,
-        int(base_slot), int(self_slot));
-}
 
 template <bool DirectSplit1>
 __global__ void __launch_bounds__(128, FP16_SCAN_CTA_PER_MP)
@@ -2729,52 +2353,6 @@ ov_fp16_selected_kernel(const float* __restrict__ query,
         ph128_out, total_rows, row_idx);
 }
 
-template <bool DirectSplit1>
-__global__ void __launch_bounds__(128, FP16_SCAN_CTA_PER_MP)
-ov_fp16_selected_sibling_tree_kernel(const float* __restrict__ query,
-                                     const uint16_t* __restrict__ k_fp16,
-                                     const uint16_t* __restrict__ v_fp16,
-                                     const int32_t* __restrict__ ids,
-                                     const int32_t* __restrict__ counts,
-                                     int capacity,
-                                     long long base_pos,
-                                     const long long* __restrict__ at,
-                                     float* __restrict__ score,
-                                     float* __restrict__ output,
-                                     int heads,
-                                     int kv_heads,
-                                     int first_tok,
-                                     int total_rows,
-                                     float scale,
-                                     int splits,
-                                     int rec_stride,
-                                     const float* __restrict__ qg_gate,
-                                     void* __restrict__ ph128_out) {
-    __shared__ Fp16ScanSmem sm;
-    int kh = 0, split = 0, r = 0;
-    fp16_decode_split_outer_cta(kh, split, r);
-    const int row_idx = first_tok + r;
-    const long long base_slot = at ? at[0] : base_pos;
-    const long long self_slot = base_slot + static_cast<long long>(row_idx);
-    int n_keys = counts ? counts[row_idx] : 0;
-    if (n_keys > capacity) n_keys = capacity;
-    if (n_keys < 0) n_keys = 0;
-
-    const size_t q_off = size_t(row_idx) * size_t(heads) * 256u;
-    const size_t rec_off = size_t(r) * size_t(heads) * size_t(rec_stride);
-    ov_fp16_scan_core<true, DirectSplit1, true>(
-        sm,
-        query + q_off,
-        k_fp16,
-        v_fp16,
-        score ? (score + rec_off) : nullptr,
-        output ? (output + q_off) : nullptr,
-        heads, kv_heads, kh, split, splits, rec_stride, n_keys, scale,
-        ids + size_t(row_idx) * size_t(capacity),
-        qg_gate,
-        ph128_out, total_rows, row_idx,
-        int(base_slot), int(self_slot));
-}
 
 __global__ void __launch_bounds__(256, 4)
 ov_fp16_merge_window_kernel(const float* __restrict__ rec,
@@ -2857,64 +2435,6 @@ ov_fp16_seqs4_scan_kernel(int chunk, int max_tok, int heads, int kv_heads, float
     }
 }
 
-// Wave X41-A: 2-CTA/MP (__launch_bounds__(128, 2)) opt-in alias of ov_fp16_seqs4_scan_kernel
-// gated by HERD_MUSA_QSA_FP16_SCAN_2CTA=1 for heterogeneous-batch A/B and residency fallback.
-template <bool DirectSplit1>
-__global__ void __launch_bounds__(128, 2)
-ov_fp16_seqs4_scan_2cta_kernel(int chunk, int max_tok, int heads, int kv_heads, float scale,
-                               const float* q0, float* o0, const uint16_t* k0, const uint16_t* v0, const long long* at0,
-                               float* sc0, int keys0, int sr0, int rc0, int tok0, int str0, int sp0,
-                               const float* q1, float* o1, const uint16_t* k1, const uint16_t* v1, const long long* at1,
-                               float* sc1, int keys1, int sr1, int rc1, int tok1, int str1, int sp1,
-                               const float* q2, float* o2, const uint16_t* k2, const uint16_t* v2, const long long* at2,
-                               float* sc2, int keys2, int sr2, int rc2, int tok2, int str2, int sp2,
-                               const float* q3, float* o3, const uint16_t* k3, const uint16_t* v3, const long long* at3,
-                               float* sc3, int keys3, int sr3, int rc3, int tok3, int str3, int sp3,
-                               const float* __restrict__ qg_gate, void* __restrict__ ph128_out,
-                               int ph128_total_rows, int rb0, int rb1, int rb2, int rb3) {
-    __shared__ Fp16ScanSmem sm;
-    int kh = 0, split = 0, z = 0;
-    fp16_decode_split_outer_cta(kh, split, z);
-    const int slot = z / max_tok;
-    const int t = z - slot * max_tok;
-    if (slot >= chunk) return;
-
-    const float* q = q0; float* out = o0; const uint16_t* kc = k0; const uint16_t* vc = v0;
-    const long long* at = at0; float* sc = sc0;
-    int keys = keys0, sr = sr0, rc = rc0, toks = tok0, stride = str0, splits = sp0, rb = rb0;
-    switch (slot) {
-        case 0: break;
-        case 1: q = q1; out = o1; kc = k1; vc = v1; at = at1; sc = sc1; keys = keys1; sr = sr1; rc = rc1; toks = tok1; stride = str1; splits = sp1; rb = rb1; break;
-        case 2: q = q2; out = o2; kc = k2; vc = v2; at = at2; sc = sc2; keys = keys2; sr = sr2; rc = rc2; toks = tok2; stride = str2; splits = sp2; rb = rb2; break;
-        default: q = q3; out = o3; kc = k3; vc = v3; at = at3; sc = sc3; keys = keys3; sr = sr3; rc = rc3; toks = tok3; stride = str3; splits = sp3; rb = rb3; break;
-    }
-    if (t >= toks || split >= splits) return;
-    const int room = (sr > 0 && t >= rc) ? sr : keys;
-    int n_keys = at ? (int(at[2 * t]) + 1) : (keys - toks + t + 1);
-    if (room > 0 && n_keys > room) n_keys = room;
-    if (n_keys < 0) n_keys = 0;
-
-    const size_t q_off = size_t(t) * size_t(heads) * 256u;
-    const size_t rec_off = size_t(t) * size_t(heads) * size_t(stride);
-    if constexpr (DirectSplit1) {
-        ov_fp16_scan_core<false, true>(
-            sm,
-            q + q_off, kc, vc,
-            sc ? (sc + rec_off) : nullptr,
-            out + q_off,
-            heads, kv_heads, kh, split, splits, stride, n_keys, scale,
-            nullptr, qg_gate, ph128_out,
-            ph128_total_rows, rb + t);
-    } else {
-        ov_fp16_scan_core<false, false>(
-            sm,
-            q + q_off, kc, vc,
-            sc ? (sc + rec_off) : nullptr,
-            out + q_off,
-            heads, kv_heads, kh, split, splits, stride, n_keys, scale,
-            nullptr, nullptr, nullptr, 0, 0);
-    }
-}
 
 __global__ void __launch_bounds__(256, 4)
 ov_fp16_seqs4_merge_kernel(int chunk, int max_tok, int heads,
@@ -2952,537 +2472,10 @@ ov_fp16_seqs4_merge_kernel(int chunk, int max_tok, int heads,
 
 // Wave X35-A: 8-seq merged QSA scan + merge kernels (strict 0-ULP to seqs4; constant-index switch to avoid
 // dynamic struct indexing / private memory spills; 0 __shfl*).
-struct Fp16Seqs8ScanArgs {
-    const float* q[8];
-    float* out[8];
-    const uint16_t* kc[8];
-    const uint16_t* vc[8];
-    const long long* at[8];
-    float* sc[8];
-    int keys[8], sr[8], rc[8], toks[8], stride[8], splits[8], rb[8];
-};
-
-struct Fp16Seqs8MergeArgs {
-    float* out[8];
-    const float* sc[8];
-    int toks[8], stride[8], splits[8], rb[8];
-};
-
-template <bool DirectSplit1>
-__global__ void __launch_bounds__(128, 4)
-ov_fp16_seqs8_scan_kernel(int chunk, int max_tok, int heads, int kv_heads, float scale,
-                          Fp16Seqs8ScanArgs args,
-                          const float* __restrict__ qg_gate, void* __restrict__ ph128_out,
-                          int ph128_total_rows) {
-    __shared__ Fp16ScanSmem sm;
-    int kh = 0, split = 0, z = 0;
-    fp16_decode_split_outer_cta(kh, split, z);
-    const int slot = z / max_tok;
-    const int t = z - slot * max_tok;
-    if (slot >= chunk) return;
-
-    const float* q = args.q[0];
-    float* out = args.out[0];
-    const uint16_t* kc = args.kc[0];
-    const uint16_t* vc = args.vc[0];
-    const long long* at = args.at[0];
-    float* sc = args.sc[0];
-    int keys = args.keys[0], sr = args.sr[0], rc = args.rc[0];
-    int toks = args.toks[0], stride = args.stride[0], splits = args.splits[0], rb = args.rb[0];
-    switch (slot) {
-        case 0: break;
-        case 1:
-            q = args.q[1]; out = args.out[1]; kc = args.kc[1]; vc = args.vc[1]; at = args.at[1]; sc = args.sc[1];
-            keys = args.keys[1]; sr = args.sr[1]; rc = args.rc[1]; toks = args.toks[1];
-            stride = args.stride[1]; splits = args.splits[1]; rb = args.rb[1];
-            break;
-        case 2:
-            q = args.q[2]; out = args.out[2]; kc = args.kc[2]; vc = args.vc[2]; at = args.at[2]; sc = args.sc[2];
-            keys = args.keys[2]; sr = args.sr[2]; rc = args.rc[2]; toks = args.toks[2];
-            stride = args.stride[2]; splits = args.splits[2]; rb = args.rb[2];
-            break;
-        case 3:
-            q = args.q[3]; out = args.out[3]; kc = args.kc[3]; vc = args.vc[3]; at = args.at[3]; sc = args.sc[3];
-            keys = args.keys[3]; sr = args.sr[3]; rc = args.rc[3]; toks = args.toks[3];
-            stride = args.stride[3]; splits = args.splits[3]; rb = args.rb[3];
-            break;
-        case 4:
-            q = args.q[4]; out = args.out[4]; kc = args.kc[4]; vc = args.vc[4]; at = args.at[4]; sc = args.sc[4];
-            keys = args.keys[4]; sr = args.sr[4]; rc = args.rc[4]; toks = args.toks[4];
-            stride = args.stride[4]; splits = args.splits[4]; rb = args.rb[4];
-            break;
-        case 5:
-            q = args.q[5]; out = args.out[5]; kc = args.kc[5]; vc = args.vc[5]; at = args.at[5]; sc = args.sc[5];
-            keys = args.keys[5]; sr = args.sr[5]; rc = args.rc[5]; toks = args.toks[5];
-            stride = args.stride[5]; splits = args.splits[5]; rb = args.rb[5];
-            break;
-        case 6:
-            q = args.q[6]; out = args.out[6]; kc = args.kc[6]; vc = args.vc[6]; at = args.at[6]; sc = args.sc[6];
-            keys = args.keys[6]; sr = args.sr[6]; rc = args.rc[6]; toks = args.toks[6];
-            stride = args.stride[6]; splits = args.splits[6]; rb = args.rb[6];
-            break;
-        case 7:
-            q = args.q[7]; out = args.out[7]; kc = args.kc[7]; vc = args.vc[7]; at = args.at[7]; sc = args.sc[7];
-            keys = args.keys[7]; sr = args.sr[7]; rc = args.rc[7]; toks = args.toks[7];
-            stride = args.stride[7]; splits = args.splits[7]; rb = args.rb[7];
-            break;
-        default: break;
-    }
-    if (t >= toks || split >= splits) return;
-    const int room = (sr > 0 && t >= rc) ? sr : keys;
-    int n_keys = at ? (int(at[2 * t]) + 1) : (keys - toks + t + 1);
-    if (room > 0 && n_keys > room) n_keys = room;
-    if (n_keys < 0) n_keys = 0;
-
-    const size_t q_off = size_t(t) * size_t(heads) * 256u;
-    const size_t rec_off = size_t(t) * size_t(heads) * size_t(stride);
-    if constexpr (DirectSplit1) {
-        ov_fp16_scan_core<false, true>(
-            sm,
-            q + q_off, kc, vc,
-            sc ? (sc + rec_off) : nullptr,
-            out + q_off,
-            heads, kv_heads, kh, split, splits, stride, n_keys, scale,
-            nullptr, qg_gate, ph128_out,
-            ph128_total_rows, rb + t);
-    } else {
-        ov_fp16_scan_core<false, false>(
-            sm,
-            q + q_off, kc, vc,
-            sc ? (sc + rec_off) : nullptr,
-            out + q_off,
-            heads, kv_heads, kh, split, splits, stride, n_keys, scale,
-            nullptr, nullptr, nullptr, 0, 0);
-    }
-}
-
-__global__ void __launch_bounds__(256, 4)
-ov_fp16_seqs8_merge_kernel(int chunk, int max_tok, int heads,
-                           Fp16Seqs8MergeArgs args,
-                           const float* __restrict__ qg_gate, void* __restrict__ ph128_out,
-                           int ph128_total_rows) {
-    __shared__ Fp16MergeSmem sm;
-    const int head_idx = int(blockIdx.x);
-    const int y = int(blockIdx.y);
-    const int slot = y / max_tok;
-    const int t = y - slot * max_tok;
-    if (slot >= chunk) return;
-
-    float* out = args.out[0];
-    const float* sc = args.sc[0];
-    int toks = args.toks[0], stride = args.stride[0], splits = args.splits[0], rb = args.rb[0];
-    switch (slot) {
-        case 0: break;
-        case 1:
-            out = args.out[1]; sc = args.sc[1]; toks = args.toks[1];
-            stride = args.stride[1]; splits = args.splits[1]; rb = args.rb[1];
-            break;
-        case 2:
-            out = args.out[2]; sc = args.sc[2]; toks = args.toks[2];
-            stride = args.stride[2]; splits = args.splits[2]; rb = args.rb[2];
-            break;
-        case 3:
-            out = args.out[3]; sc = args.sc[3]; toks = args.toks[3];
-            stride = args.stride[3]; splits = args.splits[3]; rb = args.rb[3];
-            break;
-        case 4:
-            out = args.out[4]; sc = args.sc[4]; toks = args.toks[4];
-            stride = args.stride[4]; splits = args.splits[4]; rb = args.rb[4];
-            break;
-        case 5:
-            out = args.out[5]; sc = args.sc[5]; toks = args.toks[5];
-            stride = args.stride[5]; splits = args.splits[5]; rb = args.rb[5];
-            break;
-        case 6:
-            out = args.out[6]; sc = args.sc[6]; toks = args.toks[6];
-            stride = args.stride[6]; splits = args.splits[6]; rb = args.rb[6];
-            break;
-        case 7:
-            out = args.out[7]; sc = args.sc[7]; toks = args.toks[7];
-            stride = args.stride[7]; splits = args.splits[7]; rb = args.rb[7];
-            break;
-        default: break;
-    }
-    if (t >= toks) return;
-    const int row_idx = rb + t;
-    const float* rec_h = sc + (size_t(t) * size_t(heads) + size_t(head_idx)) * size_t(stride);
-    float* out_h = out + (size_t(t) * size_t(heads) + size_t(head_idx)) * 256u;
-    const bool do_ph128 = (qg_gate != nullptr && ph128_out != nullptr && ph128_total_rows > 0);
-    const float* qg_h = do_ph128
-        ? (qg_gate + (size_t(row_idx) * size_t(heads) + size_t(head_idx)) * 512u)
-        : nullptr;
-    ov_fp16_merge_core(sm, rec_h, out_h, splits, qg_h, do_ph128 ? ph128_out : nullptr,
-                       heads, head_idx, do_ph128 ? ph128_total_rows : 0, row_idx);
-}
 
 // Wave X11-B: 1-CTA/Q-head 128T half2 0-Split-K + inline PerHead128 direct core.
 // Reuses existing Fp16ScanSmem (0 new SMEM struct), eliminates SMEM kbuf/vbuf staging, drops
 // barriers from 27 -> 10 per 16-key tile, keeps <= 36 VGPR (4-Wave), 0-shfl/0-ballot/0-atomic/0-LMEM.
-__device__ __forceinline__ void ov_fp16_qhead_direct1_core(
-    Fp16ScanSmem& sm,
-    const float* __restrict__ q_head,
-    const uint16_t* __restrict__ kc,
-    const uint16_t* __restrict__ vc,
-    float* __restrict__ out_head,
-    int heads,
-    int kv_heads,
-    int head_idx,
-    int n_keys,
-    float scale,
-    const float* __restrict__ qg_gate_base,
-    void* __restrict__ ph128_out,
-    int ph128_total_rows,
-    int ph128_row_idx) {
-    const int tid = int(threadIdx.x);
-    const int gqa = heads / kv_heads;
-    const int kh = (gqa == 8) ? (head_idx >> 3) : (head_idx / gqa);
-    const float2 q_raw = reinterpret_cast<const float2*>(q_head)[tid];
-    const float2 q_val = make_float2(q_raw.x * scale, q_raw.y * scale);
-    float2 acc = make_float2(0.0f, 0.0f);
-
-    if (tid == 0) {
-        sm.s_ts[0] = make_float2(-INFINITY, 0.0f);
-        sm.shrink[0] = 0.0f;
-    }
-
-    const size_t kv_step = size_t(kv_heads) * 128u;
-    const uint32_t* k_u32 = reinterpret_cast<const uint32_t*>(kc);
-    const uint32_t* v_u32 = reinterpret_cast<const uint32_t*>(vc);
-
-#pragma unroll 1
-    for (int t0 = 0; t0 < n_keys; t0 += kTileKeys) {
-        const int n_tile = min(kTileKeys, n_keys - t0);
-        const int n_quads = (n_tile + 3) >> 2;
-
-        // K phase: 4-key ILP coalesced LDG.32 (half2), wave32 __shfl_xor on HIP.
-#pragma unroll 1
-        for (int q = 0; q < n_quads; ++q) {
-            const int k0 = t0 + (q << 2);
-            const int u_max = min(4, n_keys - k0);
-            const size_t k_off = (size_t(k0) * size_t(kv_heads) + size_t(kh)) * 128u + size_t(tid);
-#if !defined(__HIP_PLATFORM_AMD__)
-            {
-                const float2 kv0 = fp16_unpack_h2(k_u32[k_off]);
-                sm.stage.k_phase.red[0][tid] = fmaf(q_val.x, kv0.x, q_val.y * kv0.y);
-            }
-            if (u_max > 1) {
-                const float2 kv1 = fp16_unpack_h2(k_u32[k_off + kv_step]);
-                sm.stage.k_phase.red[1][tid] = fmaf(q_val.x, kv1.x, q_val.y * kv1.y);
-            }
-            if (u_max > 2) {
-                const float2 kv2 = fp16_unpack_h2(k_u32[k_off + 2u * kv_step]);
-                sm.stage.k_phase.red[2][tid] = fmaf(q_val.x, kv2.x, q_val.y * kv2.y);
-            }
-            if (u_max > 3) {
-                const float2 kv3 = fp16_unpack_h2(k_u32[k_off + 3u * kv_step]);
-                sm.stage.k_phase.red[3][tid] = fmaf(q_val.x, kv3.x, q_val.y * kv3.y);
-            }
-            __syncthreads();
-            if (tid < u_max) {
-                const float* rrow = sm.stage.k_phase.red[tid];
-                const float s0 = fp16_reduce32_sum(rrow + 0);
-                const float s1 = fp16_reduce32_sum(rrow + 32);
-                const float s2 = fp16_reduce32_sum(rrow + 64);
-                const float s3 = fp16_reduce32_sum(rrow + 96);
-                sm.weights[(q << 2) + tid][0] = (s0 + s1) + (s2 + s3);
-            }
-            if (q + 1 < n_quads) {
-                __syncthreads();
-            }
-#else
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-            {
-                const float2 kv0 = fp16_unpack_h2(k_u32[k_off]);
-                d0 = fmaf(q_val.x, kv0.x, q_val.y * kv0.y);
-            }
-            if (u_max > 1) {
-                const float2 kv1 = fp16_unpack_h2(k_u32[k_off + kv_step]);
-                d1 = fmaf(q_val.x, kv1.x, q_val.y * kv1.y);
-            }
-            if (u_max > 2) {
-                const float2 kv2 = fp16_unpack_h2(k_u32[k_off + 2u * kv_step]);
-                d2 = fmaf(q_val.x, kv2.x, q_val.y * kv2.y);
-            }
-            if (u_max > 3) {
-                const float2 kv3 = fp16_unpack_h2(k_u32[k_off + 3u * kv_step]);
-                d3 = fmaf(q_val.x, kv3.x, q_val.y * kv3.y);
-            }
-            d0 = fp16_hip_wave32_sum(d0);
-            if (u_max > 1) d1 = fp16_hip_wave32_sum(d1);
-            if (u_max > 2) d2 = fp16_hip_wave32_sum(d2);
-            if (u_max > 3) d3 = fp16_hip_wave32_sum(d3);
-            if ((tid & 31) == 0) {
-                const int w = tid >> 5;
-                sm.stage.k_phase.red[0][w] = d0;
-                if (u_max > 1) sm.stage.k_phase.red[1][w] = d1;
-                if (u_max > 2) sm.stage.k_phase.red[2][w] = d2;
-                if (u_max > 3) sm.stage.k_phase.red[3][w] = d3;
-            }
-            __syncthreads();
-            if (tid < u_max) {
-                const float* rrow = sm.stage.k_phase.red[tid];
-                sm.weights[(q << 2) + tid][0] = (rrow[0] + rrow[1]) + (rrow[2] + rrow[3]);
-            }
-            if (q + 1 < n_quads) {
-                __syncthreads();
-            }
-#endif
-        }
-
-        // Online Softmax: wave32 __shfl_xor on HIP, 0-shfl on MUSA.
-#if !defined(__HIP_PLATFORM_AMD__)
-        __syncthreads();
-        if (tid == 0) {
-            float tmax = -INFINITY;
-#pragma unroll 1
-            for (int k = 0; k < n_tile; ++k) {
-                tmax = fmaxf(tmax, sm.weights[k][0]);
-            }
-            const float old_top = sm.s_ts[0].x;
-            const float old_sum = sm.s_ts[0].y;
-            const float new_top = fmaxf(old_top, tmax);
-            const float sh = (old_sum > 0.0f && isfinite(new_top)) ? fp16_expf(old_top - new_top) : 0.0f;
-            sm.shrink[0] = sh;
-            sm.s_ts[0].x = new_top;
-        }
-        __syncthreads();
-        {
-            const float top = sm.s_ts[0].x;
-            const float sh = sm.shrink[0];
-            acc.x *= sh;
-            acc.y *= sh;
-            if (tid < n_tile) {
-                const float sc_val = sm.weights[tid][0];
-                sm.weights[tid][1] = (isfinite(top) && isfinite(sc_val)) ? fp16_expf(sc_val - top) : 0.0f;
-            }
-        }
-        __syncthreads();
-        if (tid == 0) {
-            float tsum = 0.0f;
-#pragma unroll 1
-            for (int k = 0; k < n_tile; ++k) {
-                tsum += sm.weights[k][1];
-            }
-            sm.s_ts[0].y = sm.s_ts[0].y * sm.shrink[0] + tsum;
-        }
-#else
-        __syncthreads();
-        if (tid < 32) {
-            const float sc_val = (tid < n_tile) ? sm.weights[tid][0] : -INFINITY;
-            const float tmax = fp16_hip_sub16_max(sc_val);
-            const float old_top = sm.s_ts[0].x;
-            const float old_sum = sm.s_ts[0].y;
-            const float new_top = fmaxf(old_top, tmax);
-            const float sh = (old_sum > 0.0f && isfinite(new_top)) ? fp16_expf(old_top - new_top) : 0.0f;
-            const float w = (tid < n_tile && isfinite(new_top) && isfinite(sc_val))
-                ? fp16_expf(sc_val - new_top) : 0.0f;
-            if (tid < n_tile) sm.weights[tid][1] = w;
-            const float tsum = fp16_hip_sub16_sum(w);
-            if (tid == 0) {
-                sm.shrink[0] = sh;
-                sm.s_ts[0].x = new_top;
-                sm.s_ts[0].y = old_sum * sh + tsum;
-            }
-        }
-        __syncthreads();
-        {
-            const float sh = sm.shrink[0];
-            acc.x *= sh;
-            acc.y *= sh;
-        }
-#endif
-
-        // V phase: 0 SMEM vbuf, 0 barriers, coalesced LDG.32 (half2).
-        size_t v_off = (size_t(t0) * size_t(kv_heads) + size_t(kh)) * 128u + size_t(tid);
-#pragma unroll 1
-        for (int k = 0; k < n_tile; ++k) {
-            const float w = sm.weights[k][1];
-            const float2 vv = fp16_unpack_h2(v_u32[v_off]);
-            acc.x = fmaf(w, vv.x, acc.x);
-            acc.y = fmaf(w, vv.y, acc.y);
-            v_off += kv_step;
-        }
-    }
-
-    __syncthreads();
-    const float sum_val = (n_keys > 0) ? sm.s_ts[0].y : 0.0f;
-    const float inv_sum = (sum_val > 0.0f) ? fp16_rcpf(sum_val) : 0.0f;
-    acc.x *= inv_sum;
-    acc.y *= inv_sum;
-
-    const bool do_ph128 = (qg_gate_base != nullptr && ph128_out != nullptr && ph128_total_rows > 0);
-    if (do_ph128) {
-        const float* qg_h = qg_gate_base +
-            (size_t(ph128_row_idx) * size_t(heads) + size_t(head_idx)) * 512u + 256u;
-        const float2 gv = reinterpret_cast<const float2*>(qg_h)[tid];
-        acc.x *= fp16_sigmoidf(gv.x);
-        acc.y *= fp16_sigmoidf(gv.y);
-
-        const int grp = tid >> 6;
-#if !defined(__HIP_PLATFORM_AMD__)
-        float* s_red = &sm.stage.k_phase.red[0][0];
-        s_red[tid] = fmaxf(fabsf(acc.x), fabsf(acc.y));
-        __syncthreads();
-        if (tid < 2) {
-            const float m0 = fp16_reduce32_max(s_red + (tid << 6));
-            const float m1 = fp16_reduce32_max(s_red + (tid << 6) + 32);
-            sm.shrink[tid] = fmaxf(m0, m1);
-        }
-        __syncthreads();
-        const float am = sm.shrink[grp];
-#else
-        {
-            const float wmax = fp16_hip_wave32_max(fmaxf(fabsf(acc.x), fabsf(acc.y)));
-            if ((tid & 31) == 0) sm.shrink[tid >> 5] = wmax;
-        }
-        __syncthreads();
-        const int g2 = grp << 1;
-        const float am = fmaxf(sm.shrink[g2], sm.shrink[g2 + 1]);
-#endif
-        const bool nz = (am > 0.0f);
-        const float q_inv = nz ? (127.0f / am) : 0.0f;
-        auto quant1 = [&](float v) -> uint32_t {
-            int qi = fp16_float2int_rn(v * q_inv);
-            qi = max(-127, min(127, qi));
-            return uint32_t(qi + 128);
-        };
-        const uint32_t b0 = quant1(acc.x);
-        const uint32_t b1 = quant1(acc.y);
-        const uint16_t packed16 = static_cast<uint16_t>(b0 | (b1 << 8));
-
-        const size_t n_in_ph = size_t(heads) * 256u;
-        uint8_t* base_u8 = static_cast<uint8_t*>(ph128_out);
-        uint16_t* dst16 = reinterpret_cast<uint16_t*>(
-            base_u8 + size_t(ph128_row_idx) * n_in_ph + size_t(head_idx) * 256u);
-        dst16[tid] = packed16;
-
-#if !defined(__HIP_PLATFORM_AMD__)
-        uint32_t* s_u = reinterpret_cast<uint32_t*>(s_red);
-        s_u[tid] = b0 + b1;
-        __syncthreads();
-        if (tid < 2) {
-            const uint32_t tot_u =
-                fp16_reduce32_sum_u32(s_u + (tid << 6)) +
-                fp16_reduce32_sum_u32(s_u + (tid << 6) + 32);
-            const size_t n_heads_ph = size_t(heads) * 2u;
-            float* h_scale = reinterpret_cast<float*>(
-                base_u8 + size_t(ph128_total_rows) * n_in_ph);
-            int32_t* h_bias = reinterpret_cast<int32_t*>(
-                base_u8 + size_t(ph128_total_rows) * (n_in_ph + n_heads_ph * sizeof(float)));
-            const size_t slot = size_t(ph128_row_idx) * n_heads_ph + size_t(head_idx) * 2u + size_t(tid);
-            const float hsc = (sm.shrink[tid] > 0.0f) ? (sm.shrink[tid] * (1.0f / 127.0f)) : 0.0f;
-            h_scale[slot] = hsc;
-            h_bias[slot] = int32_t(131072u - (tot_u << 3));
-        }
-#else
-        uint32_t* s_u = reinterpret_cast<uint32_t*>(&sm.stage.k_phase.red[0][0]);
-        {
-            const uint32_t wsum = fp16_hip_wave32_sum_u32(b0 + b1);
-            if ((tid & 31) == 0) s_u[tid >> 5] = wsum;
-        }
-        __syncthreads();
-        if (tid < 2) {
-            const uint32_t tot_u = s_u[tid * 2] + s_u[tid * 2 + 1];
-            const float am_grp = fmaxf(sm.shrink[tid * 2], sm.shrink[tid * 2 + 1]);
-            const size_t n_heads_ph = size_t(heads) * 2u;
-            float* h_scale = reinterpret_cast<float*>(
-                base_u8 + size_t(ph128_total_rows) * n_in_ph);
-            int32_t* h_bias = reinterpret_cast<int32_t*>(
-                base_u8 + size_t(ph128_total_rows) * (n_in_ph + n_heads_ph * sizeof(float)));
-            const size_t slot = size_t(ph128_row_idx) * n_heads_ph + size_t(head_idx) * 2u + size_t(tid);
-            const float hsc = (am_grp > 0.0f) ? (am_grp * (1.0f / 127.0f)) : 0.0f;
-            h_scale[slot] = hsc;
-            h_bias[slot] = int32_t(131072u - (tot_u << 3));
-        }
-#endif
-        return;
-    }
-
-    reinterpret_cast<float2*>(out_head)[tid] = acc;
-}
-
-__global__ void __launch_bounds__(128, 4)
-ov_fp16_dense_direct1_qhead_kernel(const float* __restrict__ query,
-                                   const uint16_t* __restrict__ k_fp16,
-                                   const uint16_t* __restrict__ v_fp16,
-                                   float* __restrict__ output,
-                                   int heads,
-                                   int kv_heads,
-                                   long long pos,
-                                   const long long* __restrict__ at,
-                                   int room,
-                                   int first_tok,
-                                   int tokens,
-                                   bool whole,
-                                   float scale,
-                                   const float* __restrict__ qg_gate,
-                                   void* __restrict__ ph128_out) {
-    __shared__ Fp16ScanSmem sm;
-    const int head_idx = int(blockIdx.x);
-    const int t = int(blockIdx.y);
-    const int row_idx = first_tok + t;
-    const long long key_last = at
-        ? (whole ? at[2 * (tokens - 1)] : at[2 * row_idx])
-        : (pos + (whole ? (tokens - 1) : row_idx));
-    int n_keys = int(key_last) + 1;
-    if (room > 0 && n_keys > room) n_keys = room;
-    if (n_keys < 0) n_keys = 0;
-
-    const size_t h_off = (size_t(row_idx) * size_t(heads) + size_t(head_idx)) * 256u;
-    ov_fp16_qhead_direct1_core(
-        sm,
-        query + h_off,
-        k_fp16,
-        v_fp16,
-        output + h_off,
-        heads, kv_heads, head_idx, n_keys, scale,
-        qg_gate, ph128_out, tokens, row_idx);
-}
-
-__global__ void __launch_bounds__(128, 4)
-ov_fp16_seqs4_direct1_qhead_kernel(int chunk, int max_tok, int heads, int kv_heads, float scale,
-                                   const float* q0, float* o0, const uint16_t* k0, const uint16_t* v0, const long long* at0,
-                                   int keys0, int sr0, int rc0, int tok0,
-                                   const float* q1, float* o1, const uint16_t* k1, const uint16_t* v1, const long long* at1,
-                                   int keys1, int sr1, int rc1, int tok1,
-                                   const float* q2, float* o2, const uint16_t* k2, const uint16_t* v2, const long long* at2,
-                                   int keys2, int sr2, int rc2, int tok2,
-                                   const float* q3, float* o3, const uint16_t* k3, const uint16_t* v3, const long long* at3,
-                                   int keys3, int sr3, int rc3, int tok3,
-                                   const float* __restrict__ qg_gate, void* __restrict__ ph128_out,
-                                   int ph128_total_rows, int rb0, int rb1, int rb2, int rb3) {
-    __shared__ Fp16ScanSmem sm;
-    const int head_idx = int(blockIdx.x);
-    const int y = int(blockIdx.y);
-    const int slot = y / max_tok;
-    const int t = y - slot * max_tok;
-    if (slot >= chunk) return;
-
-    const float* q = q0; float* out = o0; const uint16_t* kc = k0; const uint16_t* vc = v0;
-    const long long* at = at0;
-    int keys = keys0, sr = sr0, rc = rc0, toks = tok0, rb = rb0;
-    switch (slot) {
-        case 0: break;
-        case 1: q = q1; out = o1; kc = k1; vc = v1; at = at1; keys = keys1; sr = sr1; rc = rc1; toks = tok1; rb = rb1; break;
-        case 2: q = q2; out = o2; kc = k2; vc = v2; at = at2; keys = keys2; sr = sr2; rc = rc2; toks = tok2; rb = rb2; break;
-        default: q = q3; out = o3; kc = k3; vc = v3; at = at3; keys = keys3; sr = sr3; rc = rc3; toks = tok3; rb = rb3; break;
-    }
-    if (t >= toks) return;
-    const int room = (sr > 0 && t >= rc) ? sr : keys;
-    int n_keys = at ? (int(at[2 * t]) + 1) : (keys - toks + t + 1);
-    if (room > 0 && n_keys > room) n_keys = room;
-    if (n_keys < 0) n_keys = 0;
-
-    const size_t h_off = (size_t(t) * size_t(heads) + size_t(head_idx)) * 256u;
-    ov_fp16_qhead_direct1_core(
-        sm,
-        q + h_off,
-        kc,
-        vc,
-        out + h_off,
-        heads, kv_heads, head_idx, n_keys, scale,
-        qg_gate, ph128_out, ph128_total_rows, rb + t);
-}
 
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 struct OvFp16Seqs8Args {
@@ -3591,43 +2584,6 @@ ov_fp16_seqs8_merge_hip_kernel(OvFp16Seqs8Args args) {
                        args.heads, head_idx, do_ph128 ? args.ph128_total_rows : 0, row_idx);
 }
 
-__global__ void __launch_bounds__(128, 4)
-ov_fp16_seqs8_direct1_qhead_hip_kernel(OvFp16Seqs8Args args) {
-    __shared__ Fp16ScanSmem sm;
-    const int head_idx = int(blockIdx.x);
-    const int y = int(blockIdx.y);
-    const int slot = y / args.max_tok;
-    const int t = y - slot * args.max_tok;
-    if (slot >= args.chunk) return;
-
-    const int toks = args.tok[slot];
-    if (t >= toks) return;
-
-    const float* q = args.q[slot];
-    float* out = args.o[slot];
-    const uint16_t* kc = args.k[slot];
-    const uint16_t* vc = args.v[slot];
-    const long long* at = args.at[slot];
-    const int keys = args.keys[slot];
-    const int sr = args.sr[slot];
-    const int rc = args.rc[slot];
-    const int rb = args.rb[slot];
-
-    const int room = (sr > 0 && t >= rc) ? sr : keys;
-    int n_keys = at ? (int(at[2 * t]) + 1) : (keys - toks + t + 1);
-    if (room > 0 && n_keys > room) n_keys = room;
-    if (n_keys < 0) n_keys = 0;
-
-    const size_t h_off = (size_t(t) * size_t(args.heads) + size_t(head_idx)) * 256u;
-    ov_fp16_qhead_direct1_core(
-        sm,
-        q + h_off,
-        kc,
-        vc,
-        out + h_off,
-        args.heads, args.kv_heads, head_idx, n_keys, args.scale,
-        args.qg_gate, args.ph128_out, args.ph128_total_rows, rb + t);
-}
 #endif
 
 }  // namespace
@@ -3650,17 +2606,7 @@ inline int calc_fp16_split_count(int bound, int max_splits) noexcept {
     return std::max(1, std::min(cap, (bound - 1) / 64 + 1));
 }
 
-inline int calc_fp16_seqs_split_count(int bound, int max_splits, int seq_count) noexcept {
-    const int cap = std::min(kFp16MaxSplits, max_splits);
-    if (cap <= 1 || bound <= 0) return 1;
-    const int env_step = fp16_split_step_env();
-    if (env_step > 0) {
-        return std::max(1, std::min(cap, (bound - 1) / env_step + 1));
-    }
-    if (seq_count >= 8 && fp16_seqs_step64_enabled()) {
-        if (bound <= 64) return 1;
-        return std::max(1, std::min(cap, (bound - 1) / 64 + 1));
-    }
+inline int calc_fp16_seqs_split_count(int bound, int max_splits, int /*seq_count*/) noexcept {
     return calc_fp16_split_count(bound, max_splits);
 }
 
@@ -3668,26 +2614,6 @@ int calc_fp16_splits(int bound, int max_splits) noexcept {
     return calc_fp16_split_count(bound, max_splits);
 }
 
-// Wave X63 D2-2: Wave-aligned split-K capper for dense multi-row decode (rows=2/3/4) on 32-MP mp_21.
-// Leaves calc_fp16_split_count / calc_fp16_splits untouched so existing token-independent contracts hold.
-// When HERD_MUSA_QSA_FP16_WAVE_CAP=1, trims small tail-wave spills (<= 1.5 waves, i.e. <= 192 CTAs)
-// back down to 1 full wave (128 CTAs = 32 MPs * 4 CTAs/MP) provided per-split keys stay <= 64.
-inline int calc_fp16_wave_capped_splits(int bound, int max_splits, int kv_heads, int total_rows) noexcept {
-    const int base = calc_fp16_split_count(bound, max_splits);
-    if (!fp16_wave_cap_enabled() || base <= 1 || kv_heads <= 0 || total_rows <= 1 || bound > 1024) {
-        return base;
-    }
-    constexpr int kMp21WaveCtas = 128;
-    constexpr int kMaxTailWaveCtas = kMp21WaveCtas + (kMp21WaveCtas / 2);
-    const int ctas_per_split = kv_heads * total_rows;
-    if (ctas_per_split <= 0) return base;
-    const int wave1 = std::max(1, kMp21WaveCtas / ctas_per_split);
-    const int total_ctas = ctas_per_split * base;
-    if (base > wave1 && total_ctas <= kMaxTailWaveCtas && bound <= wave1 * 64) {
-        return std::max(1, std::min(base, wave1));
-    }
-    return base;
-}
 
 void q4_prep_fp16_musa(const float* qg, const float* kraw, const float* vraw,
                        const float* q_norm, const float* k_norm,
@@ -4071,21 +2997,10 @@ void attend_fp16_dense_musa(const float* query,
     const int room = at ? max_keys : (max_keys > 0 ? max_keys : int(pos + tokens));
     const int bound = std::max(1, at ? room : int(pos + tokens));
     const bool do_ph128 = (qg_gate != nullptr && ph128_out != nullptr);
-    const int direct1_max = fp16_direct1_max_env();
-    if (direct1_max > 0 && bound <= direct1_max) {
-        ov_fp16_dense_direct1_qhead_kernel<<<dim3(unsigned(heads), unsigned(tokens)), dim3(128), 0, st>>>(
-            query, k_fp16, v_fp16, output,
-            heads, kv_heads, static_cast<long long>(pos), at, room, 0, tokens, whole, scale,
-            do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr);
-        if (do_ph128 && out_ph128_done) *out_ph128_done = true;
-        fp16_check("attend_fp16_dense_musa");
-        return;
-    }
-
     const int max_splits_1 = (score && score_stride >= kFp16RecordFloats)
         ? std::min(kFp16MaxSplits, score_stride / kFp16RecordFloats)
         : 1;
-    const int splits = calc_fp16_wave_capped_splits(bound, std::max(1, max_splits_1), kv_heads, tokens);
+    const int splits = calc_fp16_split_count(bound, std::max(1, max_splits_1));
     const int rec_stride = splits * kFp16RecordFloats;
     const int chunk = (splits == 1)
         ? tokens
@@ -4184,29 +3099,21 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
     }
     const hipStream_t st = fp16_stream(stream);
     const bool do_ph128 = (qg_gate != nullptr && ph128_out != nullptr && ph128_total_rows > 0);
-    const int direct1_max = fp16_direct1_max_env();
-    const bool scan_2cta = qsa_fp16_scan_2cta_enabled();
     // Partition rows with valid score scratch vs direct-only (score == nullptr) so a multi-split
     // chunk never dereferences a null score pointer on a sibling direct-only slot.
     auto launch_group = [&](const Fp16SeqsRow* const* rows_p, int count, bool allow_split) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
-        // MUSA Wave X35-A: opt-in 8-seq merged QSA scan/merge; default 4-slot path.
-        const bool use_seqs8 = fp16_seqs8_enabled() && direct1_max == 0 && count > 4;
         int off = 0;
         while (off < count) {
             const int rem = count - off;
-            int chunk = std::min(4, rem);
-            if (use_seqs8 && rem > 4) chunk = std::min(8, rem);
+            const int chunk = std::min(4, rem);
             int max_tok = 1;
-            int max_room_chunk = 1;
             int max_sp = 1;
-            int sp_m[8] = {1, 1, 1, 1, 1, 1, 1, 1};
-            int str_m[8] = {kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats,
-                          kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats};
+            int sp_m[4] = {1, 1, 1, 1};
+            int str_m[4] = {kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats};
             for (int c = 0; c < chunk; ++c) {
                 const auto& r = *rows_p[off + c];
                 max_tok = std::max(max_tok, r.tokens);
-                max_room_chunk = std::max(max_room_chunk, r.max_room());
                 if (allow_split) {
                     const int cap = std::min(kFp16MaxSplits, r.score_stride / (r.tokens * kFp16RecordFloats));
                     sp_m[c] = calc_fp16_seqs_split_count(std::max(1, r.max_room()), std::max(1, cap), count);
@@ -4214,57 +3121,7 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
                     max_sp = std::max(max_sp, sp_m[c]);
                 }
             }
-            if (direct1_max > 0 && max_room_chunk <= direct1_max && chunk > 4) {
-                // ov_fp16_seqs4_direct1_qhead_kernel only supports 4 slots per launch: trim to 4-slot chunk.
-                chunk = 4;
-                max_tok = 1;
-                max_room_chunk = 1;
-                max_sp = 1;
-                for (int c = 0; c < chunk; ++c) {
-                    const auto& r = *rows_p[off + c];
-                    max_tok = std::max(max_tok, r.tokens);
-                    max_room_chunk = std::max(max_room_chunk, r.max_room());
-                    if (allow_split) {
-                        const int cap = std::min(kFp16MaxSplits, r.score_stride / (r.tokens * kFp16RecordFloats));
-                        sp_m[c] = calc_fp16_seqs_split_count(std::max(1, r.max_room()), std::max(1, cap), count);
-                        str_m[c] = sp_m[c] * kFp16RecordFloats;
-                        max_sp = std::max(max_sp, sp_m[c]);
-                    }
-                }
-            }
             auto R = [&](int i) -> const Fp16SeqsRow& { return *rows_p[off + ((i < chunk) ? i : 0)]; };
-
-            if (chunk > 4) {
-                Fp16Seqs8ScanArgs sa{};
-                Fp16Seqs8MergeArgs ma{};
-                for (int c = 0; c < 8; ++c) {
-                    const int src = (c < chunk) ? c : 0;
-                    const auto& r = R(src);
-                    sa.q[c] = r.q; sa.out[c] = r.out; sa.kc[c] = r.k_fp16; sa.vc[c] = r.v_fp16;
-                    sa.at[c] = r.at; sa.sc[c] = r.score;
-                    sa.keys[c] = r.keys; sa.sr[c] = r.second_room; sa.rc[c] = r.room_change;
-                    sa.toks[c] = r.tokens; sa.stride[c] = str_m[c]; sa.splits[c] = sp_m[c]; sa.rb[c] = r.row_base;
-                    ma.out[c] = r.out; ma.sc[c] = r.score; ma.toks[c] = r.tokens;
-                    ma.stride[c] = str_m[c]; ma.splits[c] = sp_m[c]; ma.rb[c] = r.row_base;
-                }
-                if (max_sp == 1) {
-                    ov_fp16_seqs8_scan_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
-                        chunk, max_tok, heads, kv_heads, scale, sa,
-                        do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
-                        do_ph128 ? ph128_total_rows : 0);
-                } else {
-                    ov_fp16_seqs8_scan_kernel<false><<<dim3(unsigned(kv_heads), unsigned(max_sp), unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
-                        chunk, max_tok, heads, kv_heads, scale, sa,
-                        nullptr, nullptr, 0);
-                    ov_fp16_seqs8_merge_kernel<<<dim3(unsigned(heads), unsigned(chunk * max_tok)), dim3(256), 0, st>>>(
-                        chunk, max_tok, heads, ma,
-                        do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
-                        do_ph128 ? ph128_total_rows : 0);
-                }
-                off += chunk;
-                continue;
-            }
-
             const int s0 = (0 < chunk) ? sp_m[0] : 1, s1 = (1 < chunk) ? sp_m[1] : 1;
             const int s2 = (2 < chunk) ? sp_m[2] : 1, s3 = (3 < chunk) ? sp_m[3] : 1;
             const int st0 = (0 < chunk) ? str_m[0] : kFp16RecordFloats;
@@ -4273,53 +3130,23 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
             const int st3 = (3 < chunk) ? str_m[3] : kFp16RecordFloats;
             const int rb0 = R(0).row_base, rb1 = R(1).row_base, rb2 = R(2).row_base, rb3 = R(3).row_base;
 
-            if (direct1_max > 0 && max_room_chunk <= direct1_max) {
-                ov_fp16_seqs4_direct1_qhead_kernel<<<dim3(unsigned(heads), unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
+            if (max_sp == 1) {
+                ov_fp16_seqs4_scan_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
                     chunk, max_tok, heads, kv_heads, scale,
-                    R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens,
-                    R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens,
-                    R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens,
-                    R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens,
+                    R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
+                    R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
+                    R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
+                    R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
                     do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
                     do_ph128 ? ph128_total_rows : 0, rb0, rb1, rb2, rb3);
-            } else if (max_sp == 1) {
-                if (scan_2cta) {
-                    ov_fp16_seqs4_scan_2cta_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
-                        chunk, max_tok, heads, kv_heads, scale,
-                        R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
-                        R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
-                        R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
-                        R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
-                        do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
-                        do_ph128 ? ph128_total_rows : 0, rb0, rb1, rb2, rb3);
-                } else {
-                    ov_fp16_seqs4_scan_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
-                        chunk, max_tok, heads, kv_heads, scale,
-                        R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
-                        R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
-                        R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
-                        R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
-                        do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
-                        do_ph128 ? ph128_total_rows : 0, rb0, rb1, rb2, rb3);
-                }
             } else {
-                if (scan_2cta) {
-                    ov_fp16_seqs4_scan_2cta_kernel<false><<<dim3(unsigned(kv_heads), unsigned(max_sp), unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
-                        chunk, max_tok, heads, kv_heads, scale,
-                        R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
-                        R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
-                        R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
-                        R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
-                        nullptr, nullptr, 0, 0, 0, 0, 0);
-                } else {
-                    ov_fp16_seqs4_scan_kernel<false><<<dim3(unsigned(kv_heads), unsigned(max_sp), unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
-                        chunk, max_tok, heads, kv_heads, scale,
-                        R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
-                        R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
-                        R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
-                        R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
-                        nullptr, nullptr, 0, 0, 0, 0, 0);
-                }
+                ov_fp16_seqs4_scan_kernel<false><<<dim3(unsigned(kv_heads), unsigned(max_sp), unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
+                    chunk, max_tok, heads, kv_heads, scale,
+                    R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
+                    R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).score, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens, st1, s1,
+                    R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).score, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens, st2, s2,
+                    R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).score, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens, st3, s3,
+                    nullptr, nullptr, 0, 0, 0, 0, 0);
                 ov_fp16_seqs4_merge_kernel<<<dim3(unsigned(heads), unsigned(chunk * max_tok)), dim3(256), 0, st>>>(
                     chunk, max_tok, heads,
                     R(0).out, R(0).score, R(0).tokens, st0, s0,
@@ -4341,14 +3168,12 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
                 force_seqs4 = false;
                 const int chunk = std::min(4, count - off);
                 int max_tok = 1;
-                int max_room_chunk = 1;
                 int max_sp = 1;
                 int sp[4] = {1, 1, 1, 1};
                 int str[4] = {kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats, kFp16RecordFloats};
                 for (int c = 0; c < chunk; ++c) {
                     const auto& r = *rows_p[off + c];
                     max_tok = std::max(max_tok, r.tokens);
-                    max_room_chunk = std::max(max_room_chunk, r.max_room());
                     if (allow_split) {
                         const int cap = std::min(kFp16MaxSplits, r.score_stride / (r.tokens * kFp16RecordFloats));
                         const int room_bound = std::max(1, r.max_room());
@@ -4367,16 +3192,7 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
                 const int st3 = (3 < chunk) ? str[3] : kFp16RecordFloats;
                 const int rb0 = R(0).row_base, rb1 = R(1).row_base, rb2 = R(2).row_base, rb3 = R(3).row_base;
 
-                if (direct1_max > 0 && max_room_chunk <= direct1_max) {
-                    ov_fp16_seqs4_direct1_qhead_kernel<<<dim3(unsigned(heads), unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
-                        chunk, max_tok, heads, kv_heads, scale,
-                        R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens,
-                        R(1).q, R(1).out, R(1).k_fp16, R(1).v_fp16, R(1).at, R(1).keys, R(1).second_room, R(1).room_change, R(1).tokens,
-                        R(2).q, R(2).out, R(2).k_fp16, R(2).v_fp16, R(2).at, R(2).keys, R(2).second_room, R(2).room_change, R(2).tokens,
-                        R(3).q, R(3).out, R(3).k_fp16, R(3).v_fp16, R(3).at, R(3).keys, R(3).second_room, R(3).room_change, R(3).tokens,
-                        do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr,
-                        do_ph128 ? ph128_total_rows : 0, rb0, rb1, rb2, rb3);
-                } else if (max_sp == 1) {
+                if (max_sp == 1) {
                     ov_fp16_seqs4_scan_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(chunk * max_tok)), dim3(128), 0, st>>>(
                         chunk, max_tok, heads, kv_heads, scale,
                         R(0).q, R(0).out, R(0).k_fp16, R(0).v_fp16, R(0).at, R(0).score, R(0).keys, R(0).second_room, R(0).room_change, R(0).tokens, st0, s0,
@@ -4407,7 +3223,6 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
             }
             const int chunk8 = std::min(8, count - off);
             int max_tok8 = 1;
-            int max_room_chunk8 = 1;
             int max_sp8 = 1;
             int sp8[8] = {1, 1, 1, 1, 1, 1, 1, 1};
             int str8[8] = {
@@ -4419,7 +3234,6 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
             for (int c = 0; c < chunk8; ++c) {
                 const auto& r = *rows_p[off + c];
                 max_tok8 = std::max(max_tok8, r.tokens);
-                max_room_chunk8 = std::max(max_room_chunk8, r.max_room());
                 if (allow_split) {
                     const int cap = std::min(kFp16MaxSplits, r.score_stride / (r.tokens * kFp16RecordFloats));
                     const int room_bound = std::max(1, r.max_room());
@@ -4483,12 +3297,7 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
                 args.sp[c] = (c < chunk8) ? sp8[c] : 1;
                 args.rb[c] = r.row_base;
             }
-            if (direct1_max > 0 && max_room_chunk8 <= direct1_max) {
-                args.qg_gate = do_ph128 ? qg_gate : nullptr;
-                args.ph128_out = do_ph128 ? ph128_out : nullptr;
-                args.ph128_total_rows = do_ph128 ? ph128_total_rows : 0;
-                ov_fp16_seqs8_direct1_qhead_hip_kernel<<<dim3(unsigned(heads), unsigned(chunk8 * max_tok8)), dim3(128), 0, st>>>(args);
-            } else if (max_sp8 == 1) {
+            if (max_sp8 == 1) {
                 args.qg_gate = do_ph128 ? qg_gate : nullptr;
                 args.ph128_out = do_ph128 ? ph128_out : nullptr;
                 args.ph128_total_rows = do_ph128 ? ph128_total_rows : 0;
@@ -4529,200 +3338,61 @@ void attend_fp16_seqs_musa(const Fp16Seqs& seqs, int heads, int kv_heads,
     fp16_check("attend_fp16_seqs_musa");
 }
 
-void q4_prep_fp16_sibling_tree_musa(const float* qg, const float* kraw, const float* vraw,
-                                    const float* q_norm, const float* k_norm,
-                                    float* q_out,
-                                    uint16_t* k_fp16, uint16_t* v_fp16,
-                                    const float* idx_kraw, const float* idx_k_norm,
-                                    float* idx_raw_ring, float* idx_pool,
-                                    int idx_block, int n_rot, float theta_scale,
-                                    long long base_pos, long long base_turn, int rows, float eps,
-                                    const long long* at, void* stream,
-                                    int n_head, int n_kv,
-                                    const float* idx_qraw, const float* idx_q_norm,
-                                    float* idx_q_out, int idx_heads) {
-    if (!qg || !kraw || !vraw || !q_out || !k_fp16 || !v_fp16 ||
-        !qsa_sibling_tree_rows_valid(rows) || (!at && (base_pos < 0 || base_turn < 0)) ||
-        n_rot < 0 || n_rot > kHeadDim || (n_rot & 1)) {
-        std::fprintf(stderr, "QSA-FP16: invalid q4_prep_fp16_sibling_tree_musa arguments (rows=%d)\n", rows);
-        std::abort();
-    }
-    const bool has_idx_k = (idx_kraw && idx_block > 0);
-    const bool has_idx_q = (idx_qraw && idx_q_out && idx_heads > 0);
-    const unsigned n_ctas = unsigned(n_head + 2 * n_kv + (has_idx_k ? 1 : 0) + (has_idx_q ? idx_heads : 0));
-    const hipStream_t st = fp16_stream(stream);
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    fp16_dispatch_heads(n_head, n_kv, "q4_prep_fp16_sibling_tree_musa", [&](auto h_c, auto kv_c) {
-        constexpr int NH = decltype(h_c)::value;
-        constexpr int NKV = decltype(kv_c)::value;
-        q4_prep_fp16_sibling_tree_musa_kernel<NH, NKV><<<dim3(n_ctas, unsigned(rows)), dim3(256), 0, st>>>(
-            qg, kraw, vraw, q_norm, k_norm, q_out, k_fp16, v_fp16,
-            idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
-            n_rot, theta_scale, base_pos, base_turn, eps, at,
-            has_idx_q ? idx_qraw : nullptr, idx_q_norm, has_idx_q ? idx_q_out : nullptr,
-            has_idx_q ? idx_heads : 0);
-    });
-#else
-    const bool is_half = fp16_heads_is_half(n_head, n_kv, "q4_prep_fp16_sibling_tree_musa");
-    if (is_half) {
-        q4_prep_fp16_sibling_tree_musa_kernel<8, 1><<<dim3(n_ctas, unsigned(rows)), dim3(256), 0, st>>>(
-            qg, kraw, vraw, q_norm, k_norm, q_out, k_fp16, v_fp16,
-            idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
-            n_rot, theta_scale, base_pos, base_turn, eps, at,
-            has_idx_q ? idx_qraw : nullptr, idx_q_norm, has_idx_q ? idx_q_out : nullptr,
-            has_idx_q ? idx_heads : 0);
-    } else {
-        q4_prep_fp16_sibling_tree_musa_kernel<16, 2><<<dim3(n_ctas, unsigned(rows)), dim3(256), 0, st>>>(
-            qg, kraw, vraw, q_norm, k_norm, q_out, k_fp16, v_fp16,
-            idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
-            n_rot, theta_scale, base_pos, base_turn, eps, at,
-            has_idx_q ? idx_qraw : nullptr, idx_q_norm, has_idx_q ? idx_q_out : nullptr,
-            has_idx_q ? idx_heads : 0);
-    }
-#endif
-    fp16_check("q4_prep_fp16_sibling_tree_musa");
+void q4_prep_fp16_sibling_tree_musa(const float*, const float*, const float*,
+                                    const float*, const float*,
+                                    float*, uint16_t*, uint16_t*,
+                                    const float*, const float*,
+                                    float*, float*,
+                                    int, int, float,
+                                    long long, long long, int, float,
+                                    const long long*, void*,
+                                    int, int,
+                                    const float*, const float*,
+                                    float*, int) {
+    std::fprintf(stderr, "QSA-FP16: sibling tree path retired\n");
+    std::abort();
 }
 
-void store_fp16_sibling_tree_musa(const float* k_in, const float* v_in,
-                                  uint16_t* k_fp16, uint16_t* v_fp16,
-                                  int width, int64_t base_pos, int rows,
-                                  const long long* at, const long long* kv_slots, void* stream) {
-    if (!k_in || !v_in || !k_fp16 || !v_fp16 || width <= 0 ||
-        !qsa_sibling_tree_rows_valid(rows) || (!at && !kv_slots && base_pos < 0)) {
-        std::fprintf(stderr, "QSA-FP16: invalid store_fp16_sibling_tree_musa arguments (rows=%d)\n", rows);
-        std::abort();
-    }
-    const unsigned bx = unsigned((width + 255) / 256);
-    store_fp16_sibling_tree_musa_kernel<<<dim3(bx, unsigned(rows)), dim3(256), 0, fp16_stream(stream)>>>(
-        k_in, v_in, k_fp16, v_fp16, width, static_cast<long long>(base_pos), at, kv_slots);
-    fp16_check("store_fp16_sibling_tree_musa");
+void store_fp16_sibling_tree_musa(const float*, const float*,
+                                  uint16_t*, uint16_t*,
+                                  int, int64_t, int,
+                                  const long long*, const long long*, void*) {
+    std::fprintf(stderr, "QSA-FP16: sibling tree path retired\n");
+    std::abort();
 }
 
-void attend_fp16_dense_sibling_tree_musa(const float* query,
-                                         const uint16_t* k_fp16, const uint16_t* v_fp16,
-                                         float* output, int heads, int kv_heads,
-                                         int64_t base_pos, int tokens, float scale, void* stream,
-                                         float* score, int score_stride,
-                                         const long long* at, int max_keys,
-                                         const float* qg_gate, void* ph128_out,
+void attend_fp16_dense_sibling_tree_musa(const float*,
+                                         const uint16_t*, const uint16_t*,
+                                         float*, int, int,
+                                         int64_t, int, float, void*,
+                                         float*, int,
+                                         const long long*, int,
+                                         const float*, void*,
                                          bool* out_ph128_done) {
     if (out_ph128_done) *out_ph128_done = false;
-#if defined(__HIP_PLATFORM_AMD__)
-    const bool gqa_ok = fp16_gqa_valid(heads, kv_heads);
-#else
-    const bool gqa_ok = heads > 0 && kv_heads > 0 && heads == kv_heads * 8;
-#endif
-    if (!query || !k_fp16 || !v_fp16 || !output || !qsa_sibling_tree_rows_valid(tokens) ||
-        !gqa_ok || (!at && base_pos < 0) || (at && max_keys <= 0)) {
-        std::fprintf(stderr, "QSA-FP16: invalid attend_fp16_dense_sibling_tree_musa arguments (tokens=%d)\n", tokens);
-        std::abort();
-    }
-    const hipStream_t st = fp16_stream(stream);
-    const int room = at ? max_keys : (max_keys > 0 ? max_keys : int(base_pos + tokens));
-    const int bound = std::max(1, at ? room : int(base_pos + tokens));
-    const bool do_ph128 = (qg_gate != nullptr && ph128_out != nullptr);
-
-    const int max_splits_1 = (score && score_stride >= kFp16RecordFloats)
-        ? std::min(kFp16MaxSplits, score_stride / kFp16RecordFloats)
-        : 1;
-    const int splits = calc_fp16_wave_capped_splits(bound, std::max(1, max_splits_1), kv_heads, tokens);
-    const int rec_stride = splits * kFp16RecordFloats;
-    const int chunk = (splits == 1)
-        ? tokens
-        : std::max(1, std::min(tokens, score_stride / rec_stride));
-
-    for (int first = 0; first < tokens; first += chunk) {
-        const int n = std::min(chunk, tokens - first);
-        if (splits == 1) {
-            ov_fp16_dense_sibling_tree_window_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(n)), dim3(128), 0, st>>>(
-                query, k_fp16, v_fp16, nullptr, output,
-                heads, kv_heads, static_cast<long long>(base_pos), at, room, first, tokens, scale,
-                1, kFp16RecordFloats,
-                do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr);
-        } else {
-            ov_fp16_dense_sibling_tree_window_kernel<false><<<dim3(unsigned(kv_heads), unsigned(splits), unsigned(n)), dim3(128), 0, st>>>(
-                query, k_fp16, v_fp16, score, output,
-                heads, kv_heads, static_cast<long long>(base_pos), at, room, first, tokens, scale,
-                splits, rec_stride, nullptr, nullptr);
-            ov_fp16_merge_window_kernel<<<dim3(unsigned(heads), unsigned(n)), dim3(256), 0, st>>>(
-                score, output, heads, first, rec_stride, splits,
-                do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr, tokens);
-        }
-    }
-    if (do_ph128 && out_ph128_done) *out_ph128_done = true;
-    fp16_check("attend_fp16_dense_sibling_tree_musa");
+    std::fprintf(stderr, "QSA-FP16: sibling tree path retired\n");
+    std::abort();
 }
 
-void attend_fp16_selected_sibling_tree_musa(const float* query,
-                                            const uint16_t* k_fp16, const uint16_t* v_fp16,
-                                            const int32_t* ids, const int32_t* counts, int capacity,
-                                            int64_t base_pos, int total_rows, const long long* at,
-                                            float* output, int heads, int kv_heads, int tokens, float scale,
-                                            float* score, size_t score_floats, void* stream,
-                                            const float* qg_gate, void* ph128_out,
+void attend_fp16_selected_sibling_tree_musa(const float*,
+                                            const uint16_t*, const uint16_t*,
+                                            const int32_t*, const int32_t*, int,
+                                            int64_t, int, const long long*,
+                                            float*, int, int, int, float,
+                                            float*, size_t, void*,
+                                            const float*, void*,
                                             bool* out_ph128_done) {
-    (void)total_rows;
     if (out_ph128_done) *out_ph128_done = false;
-#if defined(__HIP_PLATFORM_AMD__)
-    const bool gqa_ok = fp16_gqa_valid(heads, kv_heads);
-#else
-    const bool gqa_ok = heads > 0 && kv_heads > 0 && heads == kv_heads * 8;
-#endif
-    if (!query || !k_fp16 || !v_fp16 || !ids || !counts || !output || capacity <= 0 ||
-        !qsa_sibling_tree_rows_valid(tokens) || !gqa_ok || (!at && base_pos < 0)) {
-        std::fprintf(stderr, "QSA-FP16: invalid attend_fp16_selected_sibling_tree_musa arguments (tokens=%d)\n", tokens);
-        std::abort();
-    }
-    const hipStream_t st = fp16_stream(stream);
-    const size_t per_tok_max = (score && heads > 0) ? (score_floats / size_t(heads)) : 0u;
-    const int max_splits_1 = (per_tok_max >= size_t(kFp16RecordFloats))
-        ? int(std::min<size_t>(size_t(kFp16MaxSplits), per_tok_max / size_t(kFp16RecordFloats)))
-        : 1;
-    const int splits = calc_fp16_splits(capacity, std::max(1, max_splits_1));
-    const int rec_stride = splits * kFp16RecordFloats;
-    const int chunk = (splits == 1)
-        ? tokens
-        : std::max(1, std::min(tokens, int(score_floats / (size_t(heads) * size_t(rec_stride)))));
-    const bool do_ph128 = (qg_gate != nullptr && ph128_out != nullptr);
-
-    for (int first = 0; first < tokens; first += chunk) {
-        const int n = std::min(chunk, tokens - first);
-        if (splits == 1) {
-            ov_fp16_selected_sibling_tree_kernel<true><<<dim3(unsigned(kv_heads), 1u, unsigned(n)), dim3(128), 0, st>>>(
-                query, k_fp16, v_fp16, ids, counts, capacity,
-                static_cast<long long>(base_pos), at, nullptr, output,
-                heads, kv_heads, first, tokens, scale, 1, kFp16RecordFloats,
-                do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr);
-        } else {
-            ov_fp16_selected_sibling_tree_kernel<false><<<dim3(unsigned(kv_heads), unsigned(splits), unsigned(n)), dim3(128), 0, st>>>(
-                query, k_fp16, v_fp16, ids, counts, capacity,
-                static_cast<long long>(base_pos), at, score, output,
-                heads, kv_heads, first, tokens, scale, splits, rec_stride, nullptr, nullptr);
-            ov_fp16_merge_window_kernel<<<dim3(unsigned(heads), unsigned(n)), dim3(256), 0, st>>>(
-                score, output, heads, first, rec_stride, splits,
-                do_ph128 ? qg_gate : nullptr, do_ph128 ? ph128_out : nullptr, tokens);
-        }
-    }
-    if (do_ph128 && out_ph128_done) *out_ph128_done = true;
-    fp16_check("attend_fp16_selected_sibling_tree_musa");
+    std::fprintf(stderr, "QSA-FP16: sibling tree path retired\n");
+    std::abort();
 }
 
-void compact_kv_fp16_sibling_tree_musa(const Fp16SiblingCompactArgs& args,
-                                       int width, int64_t base_pos, int64_t dst_turn,
-                                       int hit_branch, int n_rot, float theta_scale,
-                                       float eps, void* stream) {
-    if (args.n_layers <= 0 || args.n_layers > Fp16SiblingCompactArgs::kMaxLayers ||
-        width <= 0 || base_pos < 0 || dst_turn < 0 || hit_branch < 1 || hit_branch > 3 ||
-        n_rot < 0 || n_rot > kIdxDim || (n_rot & 1)) {
-        std::fprintf(stderr,
-                     "QSA-FP16: invalid compact_kv_fp16_sibling_tree_musa arguments (n_layers=%d hit_branch=%d)\n",
-                     args.n_layers, hit_branch);
-        std::abort();
-    }
-    compact_kv_fp16_sibling_tree_musa_kernel<<<dim3(unsigned(args.n_layers)), dim3(256), 0, fp16_stream(stream)>>>(
-        args, width, static_cast<long long>(base_pos), static_cast<long long>(dst_turn),
-        hit_branch, n_rot, theta_scale, eps);
-    fp16_check("compact_kv_fp16_sibling_tree_musa");
+void compact_kv_fp16_sibling_tree_musa(const Fp16SiblingCompactArgs&,
+                                       int, int64_t, int64_t,
+                                       int, int, float,
+                                       float, void*) {
+    std::fprintf(stderr, "QSA-FP16: sibling tree path retired\n");
+    std::abort();
 }
 
 }  // namespace herd::qsa_fp16

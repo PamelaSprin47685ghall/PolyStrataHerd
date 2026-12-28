@@ -158,18 +158,65 @@ def test_gdn_imma_multichunk_accuracy() -> None:
     print(f"PASS: 8-chunk (512-tok) GDN U8 IMMA recurrence accuracy (proj cos={c_proj:.6f}, state cos={c_state:.6f})")
 
 
+def extract_func_body(code: str, name: str) -> str:
+    m = re.search(rf"\b{re.escape(name)}\s*\([^;{{}}]*\)\s*\{{", code)
+    require(m is not None, f"missing function definition for {name}")
+    start = m.end() - 1
+    depth = 0
+    for idx in range(start, len(code)):
+        ch = code[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return code[start : idx + 1]
+    raise AssertionError(f"unterminated function body for {name}")
+
+
 def check_gdn_leap_imma_contracts(hip_text: str) -> None:
+    shfl_helpers = ("leap_shfl_xor32", "leap_shfl_xor32_u64", "leap_shfl_down32")
+
     musa = preprocess_conditional(hip_text, {"__CUDACC__", "__MUSA_BUILD__"})
     musa_code = re.sub(r"//.*", "", musa)
     require("__musa_imma_m16n8k16_mma(" in musa_code,
             "Wave D MUSA gdn_leap.hip must invoke __musa_imma_m16n8k16_mma in leap_wy_state")
     require("__activemask(" not in musa_code, "MUSA gdn_leap.hip must NEVER call __activemask()")
+    for fn in shfl_helpers:
+        body = extract_func_body(musa_code, fn)
+        require("0xffffffffu" in body and "_sync(" in body,
+                f"MUSA {fn} must retain 0xffffffffu warp-sync mask")
 
-    # Pure CUDA and HIP strict isolation
-    for label, defs in (("CUDA", {"__CUDACC__"}), ("HIP", {"__HIPCC__", "STRATA_USE_HIP", "__HIP_PLATFORM_AMD__"})):
+    # Pure CUDA and HIP strict isolation + warp-sync contracts
+    backend_cases = (
+        ("CUDA", {"__CUDACC__"}),
+        ("HIP", {"__HIPCC__", "STRATA_USE_HIP", "__HIP_PLATFORM_AMD__"}),
+    )
+    for label, defs in backend_cases:
         other = preprocess_conditional(hip_text, defs)
         other_code = re.sub(r"//.*", "", other)
         require("__musa_imma_" not in other_code, f"{label} build leaked __musa_imma_* into gdn_leap.hip!")
+        if label == "CUDA":
+            for fn in shfl_helpers:
+                body = extract_func_body(other_code, fn)
+                require("0xffffffffu" not in body,
+                        f"Pure CUDA {fn} must not hardcode 0xffffffffu (sm_86 ITS divergent warp deadlock)")
+                require("__activemask()" in body,
+                        f"Pure CUDA {fn} must use __activemask()")
+            tile_body = extract_func_body(other_code, "tile_sum")
+            require("Lanes < 32" in tile_body or "Lanes == 32" in tile_body,
+                    "Pure CUDA tile_sum must distinguish partial-warp Lanes < 32 from full-warp")
+            require("threadIdx.x" in tile_body,
+                    "Pure CUDA tile_sum must compute aligned subwarp mask from threadIdx.x")
+            require(
+                re.search(r"__shfl_xor_sync\s*\(\s*(?!0xffffffffu\b)[A-Za-z_][A-Za-z0-9_]*\s*,", tile_body) is not None,
+                "Pure CUDA tile_sum must call __shfl_xor_sync with a computed subwarp mask",
+            )
+        else:
+            for fn in (*shfl_helpers, "tile_sum"):
+                body = extract_func_body(other_code, fn)
+                require("_sync(" not in body and "__activemask(" not in body,
+                        f"HIP {fn} must not emit CUDA _sync( or __activemask(")
 
 
 def check_saw4_imma_contracts(cuh_text: str) -> None:

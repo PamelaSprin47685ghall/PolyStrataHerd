@@ -1,3 +1,4 @@
+#include <herd/env.hpp>
 #include <herd/patch.hpp>
 #if !defined(STRATA_USE_HIP)
 #include "inkling2.hpp"
@@ -129,7 +130,7 @@ void report_hits() {
 }
 
 void on_loaded() {
-    if (std::getenv("HERD_SEAM_TRACE")) std::atexit(report_hits);
+    if (herd::seam_trace_enabled()) std::atexit(report_hits);
 }
 
 int register_seams() {

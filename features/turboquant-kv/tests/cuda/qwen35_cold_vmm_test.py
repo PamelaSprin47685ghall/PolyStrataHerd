@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import resource
 import struct
 import subprocess
 import sys
@@ -344,7 +345,7 @@ def run_vmm_lifecycle(state_exe: str, model_2kv: Path) -> None:
         "HERD_HACHI_SINK": "16",
         "HERD_HACHI_RECENT": "32",
         "HERD_HACHI_RANK": "8",
-        "HERD_HACHI_EB_RATIO": "0.125",
+        "HERD_HACHI_EB_KEEP": "0.125",
         "HERD_HACHI_AUTO_ROUTE": "0",
     }
 
@@ -422,6 +423,8 @@ def run_vmm_lifecycle(state_exe: str, model_2kv: Path) -> None:
 
 
 def main(argv: list[str]) -> None:
+    if hasattr(resource, "RLIMIT_CORE"):
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if len(argv) != 3:
         raise SystemExit(f"usage: {argv[0]} <strata-poly-exe> <herd-cuda-qwen35-state-test-exe>")
     product_exe, state_exe = argv[1], argv[2]

@@ -9,18 +9,19 @@
 #include <optional>
 #include <utility>
 
+#include <herd/env.hpp>
+
 namespace herd::grouped_moe::bgen_prof {
 
 inline int level() noexcept {
-    const char* value = std::getenv("HERD_MUSA_BGEN_PROF");
+    const char* value = ::herd::env_str("HERD_MUSA_BGEN_PROF");
     if (!value) return 0;
     if (std::strcmp(value, "1") == 0) return 1;
     return std::strcmp(value, "2") == 0 ? 2 : 0;
 }
 
 inline bool trace_enabled() noexcept {
-    const char* value = std::getenv("HERD_MUSA_BGEN_TRACE");
-    return value && std::strcmp(value, "1") == 0;
+    return ::herd::env_flag_01("HERD_MUSA_BGEN_TRACE", false);
 }
 
 class GpuSpanRing {

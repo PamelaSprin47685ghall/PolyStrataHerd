@@ -76,11 +76,7 @@ void project(Engine* e, const Dev& w, const float* x, float* y, int rows, const 
 
 bool control(Inkling2* e, const float* const* cur, float* const* msg, const Inkling2::Ctrl* c,
              float* const* out, int rows) {
-    static const bool stock_fast = [] {
-        const char* setting = std::getenv("STRATA_INK_FAST_CTRL");
-        return setting && std::strcmp(setting, "1") == 0;
-    }();
-    if (rows != 1 || e->n_embd_ != 2304 || e->rank_ >= 128 || stock_fast || !dynamic_scalar(*e))
+    if (rows != 1 || e->n_embd_ != 2304 || e->rank_ >= 128 || !dynamic_scalar(*e))
         return original_ctrl(e, cur, msg, c, out, rows);
     for (int j = 0; j < 3; ++j)
         for (const Dev* d : {&c[j].down, &c[j].gain, &c[j].forget})

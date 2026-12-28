@@ -45,7 +45,7 @@ __device__ __constant__ int8_t kSign2[128] = {
 // (stored step = peak * mult / 7); the fourth is rms-anchored (Max-1960 Gaussian optimum,
 // stored step = kRmsStepMult * rms) and wins on mild-excess-kurtosis heads where peak/7
 // over-clips the bulk. Selection is MSE-min over all candidates, so it can never regress.
-#if !defined(__MUSA_BUILD__)
+#if !defined(__MUSA_BUILD__) && !defined(__HIP_PLATFORM_AMD__)
 __device__ __constant__ double kCandMult[3] = {1.0, 0.85, 0.72};
 #endif
 constexpr double kRmsStepMult = 0.3356;   // Max-1960 optimal uniform step ~ 0.3356 * rms
@@ -94,7 +94,7 @@ __device__ __forceinline__ void hadamard128(float* v, int lane) {
 #endif
 }
 
-#if !defined(__MUSA_BUILD__)
+#if !defined(__MUSA_BUILD__) && !defined(__HIP_PLATFORM_AMD__)
 __device__ __forceinline__ double round_even_f64(double x) {
     const double i = floor(x);
     const double frac = x - i;
@@ -492,9 +492,6 @@ __global__ void encode_kernel(const float* input, uint8_t* codes, uint16_t* scal
                 scales + group_slot,
                 lane);
 }
-
-__device__ const RowCaches& row_caches(const RowCaches& caches) { return caches; }
-__device__ const RowCaches& row_caches(const RowCaches* caches) { return *caches; }
 
 __device__ __forceinline__ void encode_row_half(const float* input, const RowCaches& caches,
                                                 int width, int groups, int64_t row, int group,
@@ -2010,103 +2007,9 @@ void saw4_restore_hot_from_saw_musa(const void* k_codes, const uint16_t* k_scale
 // Wave CDM-15B + Wave X2: 0-Shfl SMEM 2-Row-Shared QSA Indexer Score + 0-Ballot Top-K
 // ============================================================================
 
-// 0-shfl 2-row shared idx_pool scorer for idx_dim == 128, idx_heads == 4 (halves idx_pool DRAM reads).
-// Strictly convergent across all 256 threads (zero warp/block early return before __syncthreads).
-__global__ void __launch_bounds__(256, 4)
-q4_qsa_score_r2_musa_kernel(const float* __restrict__ idx_q, const float* __restrict__ idx_pool,
-                            float* __restrict__ score, int score_stride, int max_blocks,
-                            int idx_block, long long pos, int rows,
-                            const long long* __restrict__ at) {
-    alignas(16) __shared__ float s_red[2][8][32]; // 2,048 B (+20 B base = 2,068 B <= 3,072 B cliff)
-    const int warp = int(threadIdx.x) >> 5;
-    const int lane = int(threadIdx.x) & 31;
-    const int b = int(blockIdx.x) * 8 + warp;
-    const bool in_bounds = (b < max_blocks);
-
-    const int t0 = int(blockIdx.y) * 2;
-    const int t1 = t0 + 1;
-    const bool has_t1 = (t1 < rows);
-    const long long p_base = at ? at[0] : pos;
-    const long long nv0 = (p_base + t0 + 1) / idx_block;
-    const long long nv1 = has_t1 ? ((p_base + t1 + 1) / idx_block) : 0;
-    const bool v0 = in_bounds && (b < nv0);
-    const bool v1 = in_bounds && has_t1 && (b < nv1);
-    const bool need = (v0 || v1);
-
-    const float4 k4 = need
-        ? *reinterpret_cast<const float4*>(idx_pool + size_t(b) * 128u + size_t(lane) * 4u)
-        : float4{0.0f, 0.0f, 0.0f, 0.0f};
-    const float* qt0 = idx_q + size_t(t0) * 512u;
-    const float* qt1 = idx_q + size_t(t1) * 512u;
-
-    // Wave X8-A: Preload all 4 heads per row before reduction barriers to overlap DRAM latency
-    // and run lane 0 (row 0) / lane 1 (row 1) reductions in parallel (0 extra SMEM/barriers, 0-ULP).
-    float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
-    float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
-    if (v0) {
-        const float4 q00 = *reinterpret_cast<const float4*>(qt0 + 0u   + size_t(lane) * 4u);
-        const float4 q01 = *reinterpret_cast<const float4*>(qt0 + 128u + size_t(lane) * 4u);
-        const float4 q02 = *reinterpret_cast<const float4*>(qt0 + 256u + size_t(lane) * 4u);
-        const float4 q03 = *reinterpret_cast<const float4*>(qt0 + 384u + size_t(lane) * 4u);
-        d0_0 = k4.x * q00.x + k4.y * q00.y + k4.z * q00.z + k4.w * q00.w;
-        d0_1 = k4.x * q01.x + k4.y * q01.y + k4.z * q01.z + k4.w * q01.w;
-        d0_2 = k4.x * q02.x + k4.y * q02.y + k4.z * q02.z + k4.w * q02.w;
-        d0_3 = k4.x * q03.x + k4.y * q03.y + k4.z * q03.z + k4.w * q03.w;
-    }
-    if (v1) {
-        const float4 q10 = *reinterpret_cast<const float4*>(qt1 + 0u   + size_t(lane) * 4u);
-        const float4 q11 = *reinterpret_cast<const float4*>(qt1 + 128u + size_t(lane) * 4u);
-        const float4 q12 = *reinterpret_cast<const float4*>(qt1 + 256u + size_t(lane) * 4u);
-        const float4 q13 = *reinterpret_cast<const float4*>(qt1 + 384u + size_t(lane) * 4u);
-        d1_0 = k4.x * q10.x + k4.y * q10.y + k4.z * q10.z + k4.w * q10.w;
-        d1_1 = k4.x * q11.x + k4.y * q11.y + k4.z * q11.z + k4.w * q11.w;
-        d1_2 = k4.x * q12.x + k4.y * q12.y + k4.z * q12.z + k4.w * q12.w;
-        d1_3 = k4.x * q13.x + k4.y * q13.y + k4.z * q13.z + k4.w * q13.w;
-    }
-
-    float tot0 = 0.0f;
-    float tot1 = 0.0f;
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        s_red[0][warp][lane] = (h == 0) ? d0_0 : ((h == 1) ? d0_1 : ((h == 2) ? d0_2 : d0_3));
-        s_red[1][warp][lane] = (h == 0) ? d1_0 : ((h == 1) ? d1_1 : ((h == 2) ? d1_2 : d1_3));
-        __syncthreads();
-        if (lane == 0 && v0) {
-            const float r0 = herd::musa_reduce::reduce32_sum_aligned_f4(s_red[0][warp]);
-            tot0 += (r0 > 0.0f ? r0 : 0.0f);
-        }
-        if (lane == 1 && v1) {
-            const float r1 = herd::musa_reduce::reduce32_sum_aligned_f4(s_red[1][warp]);
-            tot1 += (r1 > 0.0f ? r1 : 0.0f);
-        }
-        if (h + 1 < 4) __syncthreads();
-    }
-
-    if (in_bounds) {
-        constexpr float inv_sqrt_d = 0.08838834764831845f; // bit-exact 1.0f / sqrtf(128.0f)
-        if (lane == 0) {
-            score[size_t(t0) * size_t(score_stride) + size_t(b)] = v0 ? (tot0 * inv_sqrt_d) : -INFINITY;
-        }
-        if (lane == 1 && has_t1) {
-            score[size_t(t1) * size_t(score_stride) + size_t(b)] = v1 ? (tot1 * inv_sqrt_d) : -INFINITY;
-        }
-    }
-}
-
 // Wave X17-C: 64-thread (2 warps, 2 blocks/CTA) 2-barrier 2-row QSA indexer scorer.
 // s_red[2][2][4][32] = 2,048 B raw SMEM, 0-shfl / 0-ballot / 0-atomic.
 // CTA-uniform Graph-safe zero-barrier early exit when both blocks are >= nv_max.
-inline bool q4_qsa_score_2bar_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_QSA_SCORE_2BAR");
-    if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-musa] invalid HERD_MUSA_QSA_SCORE_2BAR='%s' "
-                 "(expected 0|1); refusing to guess\n",
-                 v);
-    std::abort();
-}
-
 __global__ void __launch_bounds__(64, 4)
 q4_qsa_score_r2_64t_2bar_musa_kernel(const float* __restrict__ idx_q,
                                      const float* __restrict__ idx_pool,
@@ -3093,20 +2996,12 @@ void q4_qsa_score_musa(const float* idx_q, const float* idx_pool,
                            idx_block, static_cast<long long>(pos), rows);
     } else if (rows >= 2 && idx_dim == 128 && idx_heads == 4) {
         const unsigned gy = unsigned((rows + 1) / 2);
-        if (q4_qsa_score_2bar_enabled()) {
-            const unsigned gx2 = unsigned((max_blocks + 1) / 2);
-            hipLaunchKernelGGL(q4_qsa_score_r2_64t_2bar_musa_kernel,
-                               dim3(gx2, gy), dim3(64), 0,
-                               reinterpret_cast<hipStream_t>(stream),
-                               idx_q, idx_pool, score, score_stride, max_blocks,
-                               idx_block, static_cast<long long>(pos), rows, at);
-        } else {
-            hipLaunchKernelGGL(q4_qsa_score_r2_musa_kernel,
-                               dim3(gx, gy), dim3(256), 0,
-                               reinterpret_cast<hipStream_t>(stream),
-                               idx_q, idx_pool, score, score_stride, max_blocks,
-                               idx_block, static_cast<long long>(pos), rows, at);
-        }
+        const unsigned gx2 = unsigned((max_blocks + 1) / 2);
+        hipLaunchKernelGGL(q4_qsa_score_r2_64t_2bar_musa_kernel,
+                           dim3(gx2, gy), dim3(64), 0,
+                           reinterpret_cast<hipStream_t>(stream),
+                           idx_q, idx_pool, score, score_stride, max_blocks,
+                           idx_block, static_cast<long long>(pos), rows, at);
     } else {
         hipLaunchKernelGGL(q4_qsa_score_r1_musa_kernel,
                            dim3(gx, unsigned(rows)), dim3(256), 0,
@@ -4010,18 +3905,6 @@ struct TopkWsSlot {
 static unsigned char g_ws_lock = 0;
 static TopkWsSlot g_ws_slots[kMaxSlots] = {};
 
-static bool topk_par_enabled() {
-    static const bool on = []() -> bool {
-        const char* v = std::getenv("HERD_ROCM_QSA_TOPK_PAR");
-        if (!v || !*v || std::strcmp(v, "1") == 0) return true;
-        if (std::strcmp(v, "0") == 0) return false;
-        std::fprintf(stderr,
-                     "[herd] turboquant-kv: invalid HERD_ROCM_QSA_TOPK_PAR='%s' (expected 0|1)\n", v);
-        std::abort();
-    }();
-    return on;
-}
-
 static TopkWsSlot* get_ws(hipStream_t stream) {
     int dev = -1;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0) return nullptr;
@@ -4459,8 +4342,7 @@ bool q4_qsa_topk_wide_rocm(const float* score, int score_stride,
     if (!score || !sel_ids || !sel_count || sel_cap <= 0) return false;
     hipStream_t hs = reinterpret_cast<hipStream_t>(stream);
     const int64_t nv_est = at ? int64_t(score_stride) : ((pos + int64_t(rows)) / int64_t(idx_block));
-    const bool want_par = topk_par_detail::topk_par_enabled() &&
-                          ((rows <= 16 && nv_est >= 8192) || (rows > 16 && nv_est >= 32768));
+    const bool want_par = (rows <= 16 && nv_est >= 8192) || (rows > 16 && nv_est >= 32768);
     if (want_par) {
         if (topk_par_detail::TopkWsSlot* ws = topk_par_detail::get_ws(hs)) {
             const long long p0 = static_cast<long long>(pos);

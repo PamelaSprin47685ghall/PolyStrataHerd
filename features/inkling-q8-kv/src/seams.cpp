@@ -1,3 +1,4 @@
+#include <herd/env.hpp>
 #include <herd/patch.hpp>
 #include <herd_kv/session_binding.hpp>
 #include "inkling2.hpp"
@@ -239,7 +240,7 @@ void geometry(Inkling2* e) {
     e->opt_.kv_format = KvFmt::kQ8_0;
     e->kvq8_ = true;
     std::atomic_ref(layout_hits).fetch_add(1, std::memory_order_relaxed);
-    if (std::getenv("HERD_SEAM_TRACE"))
+    if (herd::seam_trace_enabled())
         std::fprintf(stderr, "[herd] %s: %d sequences, %zu visits, %zu Q8 bytes/plane row, FP16 mask=%llx\n", owner,
                      e->opt_.batch + 1, e->slots_.size(), e->kv_row(), static_cast<unsigned long long>(mask));
 }
@@ -269,7 +270,7 @@ void add(const char* name, const char* symbol, Function replacement, Function& o
 int register_seams() {
     // The loader has resolved the selected set, but has not installed any
     // hooks yet. CUDA TurboQuant's native mode claims neither rows entry.
-    if (const char* layout = std::getenv("HERD_TQ_KV"); layout && *layout && std::strcmp(layout, "none") != 0) {
+    if (const char* layout = herd::env_str("HERD_TQ_KV", "none"); std::strcmp(layout, "none") != 0) {
         for (const auto& module : herd::module_states()) {
             if (module.status != herd::ModuleStatus::Disabled && std::strcmp(module.name, "turboquant-kv") == 0) {
                 std::fprintf(stderr, "[herd] %s conflicts with turboquant-kv (HERD_TQ_KV=%s): both own Inkling CUDA KV row hooks\n",

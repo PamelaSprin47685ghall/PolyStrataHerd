@@ -205,15 +205,13 @@ bool imma_u4_dense_decode_prequant(const ImmaU4DenseMeta& w, const ImmaCompactX&
                                    void* stream, float out_scale = 1.0f);
 bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead128X& px, float* y,
                                      void* stream, float out_scale = 1.0f);
-// Wave X99 (O-24): opt-in standalone FP32(4096) -> PerHead128 quantize + exact-R2 decode
-// (HERD_MUSA_GDN_WO_PH128_R2, default OFF). Defined only under __MUSA_BUILD__; callers must
-// gate on that macro. Returns false (caller keeps the legacy path) when ineligible.
+// Wave X99 (O-24): standalone FP32(4096) -> PerHead128 quantize + exact-R2 decode (retired opt-in).
+// Defined only under __MUSA_BUILD__; callers must gate on that macro. Returns false when ineligible.
 bool imma_u4_dense_decode_from_ph128_r2(const ImmaU4DenseMeta& w, const float* x, float* y, int rows,
                                         void* stream, void* x_scratch, size_t x_scratch_bytes,
                                         float out_scale = 1.0f);
-// Wave X138 (O-24): opt-in standalone FP32(4096) -> PerHead128 quantize + exact-R3 decode
-// (HERD_MUSA_GDN_WO_PH128_R3, default OFF). Defined only under __MUSA_BUILD__; callers must
-// gate on that macro. Returns false (caller keeps the legacy path) when ineligible.
+// Wave X138 (O-24): standalone FP32(4096) -> PerHead128 quantize + exact-R3 decode (retired opt-in).
+// Defined only under __MUSA_BUILD__; callers must gate on that macro. Returns false when ineligible.
 bool imma_u4_dense_decode_from_ph128_r3(const ImmaU4DenseMeta& w, const float* x, float* y, int rows,
                                         void* stream, void* x_scratch, size_t x_scratch_bytes,
                                         float out_scale = 1.0f);

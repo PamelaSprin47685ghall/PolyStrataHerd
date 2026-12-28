@@ -20,11 +20,11 @@ namespace herd::grouped_moe {
 class MusaWeightUpload {
 public:
     static bool enabled() noexcept {
-        const char* v = std::getenv("HERD_MUSA_LOAD_PINNED");
-        if (!v || !*v || (v[0] == '0' && !v[1])) return false;
-        if (v[0] == '1' && !v[1]) return true;
-        std::fprintf(stderr, "[herd-x103] invalid HERD_MUSA_LOAD_PINNED='%s' (expected unset, '', 0, or 1)\n", v);
-        std::abort();
+#if defined(__MUSA_BUILD__)
+        return true;
+#else
+        return false;
+#endif
     }
 
     explicit MusaWeightUpload(const void* owner, bool use_pinned = enabled()) noexcept

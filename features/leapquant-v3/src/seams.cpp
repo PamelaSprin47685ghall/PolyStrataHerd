@@ -24,6 +24,7 @@ bool gdn_mma_step(float*, float*, float*, const float*, const float*, float*,
 #endif
 #include "runtime.hpp" // fp(const Dev&)
 #include <herd/module.hpp>
+#include <herd/env.hpp>
 #include <herd/patch.hpp>
 #include <herd_kv/qwen35_cache_binding.hpp>
 
@@ -50,13 +51,8 @@ const herd::leapquant::Config& leap_cfg() {
 }
 
 bool prefill_compact_forced() {
-    static const bool forced = [] {
-        const char* value = std::getenv("HERD_LEAP_PREFILL_COMPACT");
-        if (!value || !*value || std::strcmp(value, "0") == 0) return false;
-        if (std::strcmp(value, "1") == 0) return true;
-        std::fprintf(stderr, "leapquant-v3: invalid HERD_LEAP_PREFILL_COMPACT='%s' (expected 0 or 1)\n", value);
-        std::abort();
-    }();
+    static const bool forced = herd::parse_strict_01_getenv(
+        "leapquant-v3", "HERD_LEAP_PREFILL_COMPACT", false);
     return forced;
 }
 
@@ -67,10 +63,7 @@ void preflight() {
 }
 
 bool trace_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("HERD_SEAM_TRACE");
-        return e && std::strcmp(e, "1") == 0;
-    }();
+    static const bool on = herd::seam_trace_enabled();
     return on;
 }
 

@@ -283,8 +283,7 @@ bool imma_gr_r16_single_launch_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w
                                                           void* work_scratch, size_t work_bytes, void* stream);
 
 // Wave X39-1b: 128T 4-Cluster Native IMMA GR for rows in [2..8] (U8 Contig64 weights, 0-shfl, 0-atomic).
-// Supports optional fused finish_lo_quant + up (HERD_MUSA_GR_R8_IMMA_FUSE_FINISH=0|1|2|3, default 0 unset/empty; explicit 1/2/3 opt-in rows<=2/4/8; invalid fail-closed abort)
-// and opt-in 4-kt-per-pass IMMA down (HERD_MUSA_GR_R8_IMMA_DOWN=0|1, default 0), strict 0-ULP.
+// Single-branch 0-ULP dispatch (retired experimental fuse-finish and 4-kt-per-pass down variants archived).
 bool imma_gr_r8_imma_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
                                                float* r_io, const float* block_out, const float* prev_inj,
                                                const float* w_norm, float* gr_xn, float* gr_lo,
@@ -427,7 +426,7 @@ bool imma_mixed2_u4u8_prequant_gdn_conv_seqs8(const ImmaGrMatDesc& wqkv, const I
                                               void* stream);
 
 // Wave X10-B2: 192-CTA 0-shfl SFU inline-quant GDN wqkv_gate + LPT beta_alpha + seqs4 conv4 (rows in 1..4).
-// Controlled by fail-closed HERD_MUSA_GDN_INLINE_0SHFL=2; eliminates 30x/beat fast_quant(2048) drains (0-ULP).
+// Retired experimental inline-quant 0-shfl variant (0-ULP).
 bool imma_mixed2_u4u8_inline_gdn_conv_seqs4(const ImmaGrMatDesc& wqkv, const ImmaGrMatDesc& ba,
                                             const float* x, int rows, float* qkv_gate_out,
                                             const float* conv_w,
@@ -584,12 +583,12 @@ bool imma_u8_prefill_multi(const ImmaU8Meta* const* ws, float* const* ys, int co
                            void* stream, const float* out_scales = nullptr);
 
 // Wave X71 (Item 2a): Compile-time template-isolated 128-CTA N_TILE=8 re-tile prototype for GR down_prequant.
-// Default OFF + fail-closed via HERD_MUSA_GR_DOWN_128CTA_TILE (does NOT alter default 68/36-CTA dispatch).
+// Enabled unconditionally under __MUSA_BUILD__, OFF under HIP.
 bool imma_gr_down_128cta_tile_enabled() noexcept;
 
 // Wave X71 (Item 2b): Standalone Graph horizontal overlap schedule prototype for 2xGR.
 // Keeps prep, down, finish, and up as 4 DISTINCT kernel launches (NO register-file merge).
-// Default OFF + fail-closed via HERD_MUSA_GR_GRAPH_OVERLAP.
+// Retired experimental schedule (always returns false).
 bool imma_gr_graph_overlap_enabled() noexcept;
 
 struct ImmaGrOverlapSchedule {

@@ -561,18 +561,15 @@ ENV_SAW4_ALL = (
     ("HERD_HACHI", "1"),
     ("HERD_HACHI_MIN_KEYS", "128"),
     ("HERD_LEAP", "1"),
-    ("HERD_PREFILL_OVER_DECODE", "1"),
     ("HERD_RESIDENT_TRIM_TRACE", "1"),
     ("HERD_BATCH_COPY_TRACE", "1"),
 )
 ENV_NONLOSSY = (
     ("HERD_LEAP", "1"),
-    ("HERD_PREFILL_OVER_DECODE", "1"),
     ("HERD_RESIDENT_TRIM_TRACE", "1"),
     ("HERD_BATCH_COPY_TRACE", "1"),
 )
 ENV_STRICT_NONLOSSY = (
-    ("HERD_PREFILL_OVER_DECODE", "1"),
     ("HERD_RESIDENT_TRIM_TRACE", "1"),
     ("HERD_BATCH_COPY_TRACE", "1"),
 )
@@ -615,7 +612,7 @@ QWEN4_NV_CASES: tuple[Qwen4OrthoCase, ...] = (
     ),
     Qwen4OrthoCase(
         "iso_all_bgen4_no_hachi_saw4k4v", ALL_QWEN4_MAIN_MODULES, "bgen4", True,
-        (("HERD_TQ_KV", "saw4k4v"), ("HERD_LEAP", "1"), ("HERD_PREFILL_OVER_DECODE", "1"),
+        (("HERD_TQ_KV", "saw4k4v"), ("HERD_LEAP", "1"),
          ("HERD_RESIDENT_TRIM_TRACE", "1"), ("HERD_BATCH_COPY_TRACE", "1")),
         "bounded",
         ("tq_saw4", "leap", "leap_hit", "bcd", "grouped_resident", "grouped_prefill", "trim", "ckpt", "handoff_decode", "handoff_batch"),
@@ -999,10 +996,10 @@ def run_ortho_matrix(exe: Path, model: Model, cases: tuple[Qwen4OrthoCase, ...],
                     p_ms, b_ms = parse_bgen_metrics(res.stdout, batch=batch_n)
                     p_rate = (batch_n * len(prompt_a)) * 1000.0 / max(p_ms, 0.1)
                     wall_ms = getattr(res, "wall_s", b_ms / 1000.0) * 1000.0
-                    # When HERD_PREFILL_OVER_DECODE preempts decode while sequential slots prefill,
+                    # When batch-copy-draft prefill-over-decode preempts decode while sequential slots prefill,
                     # max(BDONE) double-counts later slots' prefill inside slot 0's BDONE timer;
                     # use total non-overlapped wall throughput when total prompt exceeds co-read budget.
-                    if env.get("HERD_PREFILL_OVER_DECODE") == "1" and batch_n * len(prompt_a) > 2048:
+                    if "batch-copy-draft" in case.modules.split(",") and batch_n * len(prompt_a) > 2048:
                         d_rate = (batch_n * (len(prompt_a) + new_n)) * 1000.0 / max(wall_ms, 0.1)
                     else:
                         d_rate = (batch_n * new_n) * 1000.0 / max(b_ms, 0.1)
@@ -1064,7 +1061,7 @@ def run_ortho_matrix(exe: Path, model: Model, cases: tuple[Qwen4OrthoCase, ...],
                 require(tokens != outputs[case.differs_from],
                         f"{case.name} YaRN output unexpectedly identical to non-YaRN")
 
-            use_e2e = (env.get("HERD_PREFILL_OVER_DECODE") == "1" and case.mode == "bgen" and
+            use_e2e = ("batch-copy-draft" in case.modules.split(",") and case.mode == "bgen" and
                        2 * len(prompt_a) > 2048 and (bkey + ":e2e") in base_perf)
             perf_key = (bkey + ":e2e") if use_e2e else bkey
             if perf_key in base_perf and p_tps > 0.0:

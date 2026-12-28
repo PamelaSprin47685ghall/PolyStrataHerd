@@ -1,3 +1,4 @@
+#include <herd/env.hpp>
 #include <herd/patch.hpp>
 #include "inkling2.hpp"
 #include "runtime.hpp"
@@ -29,10 +30,7 @@ struct Journal {
 thread_local Journal journal;
 
 bool trace() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("HERD_DSPARK_TRACE");
-        return value && std::strcmp(value, "1") == 0;
-    }();
+    static const bool enabled = herd::dspark_trace_enabled();
     return enabled;
 }
 bool (*moe_original)(Engine*, Layer&, int, int, const std::function<void()>*);

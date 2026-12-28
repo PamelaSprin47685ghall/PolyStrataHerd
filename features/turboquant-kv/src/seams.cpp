@@ -32,9 +32,8 @@
 #include <kv_storage_layout.hpp>
 #include <herd_kv/qwen35_cache_binding.hpp>
 #include <bfla_prefill.hpp>
+#include <herd/env.hpp>
 #include "hachi_gpu.hpp"
-#include "softopt_proto_kernels.hpp"
-#include "saw_k6v2_plane.hpp"
 #include "vmm_kv_plane.hpp"
 #include "b1_vmm_lease.hpp"
 #if defined(__HIP_PLATFORM_AMD__)
@@ -111,7 +110,7 @@ enum class TqKv { kUnset, kTurbo3V, kTurbo4K3V, kSaw4K4V };
 
 TqKv tq_kv() {
     static const TqKv mode = [] {
-        const char* v = std::getenv("HERD_TQ_KV");
+        const char* v = herd::env_str("HERD_TQ_KV");
         if (!v || !*v || std::strcmp(v, "none") == 0) return TqKv::kUnset;
         if (std::strcmp(v, "turbo3v") == 0) return TqKv::kTurbo3V;
         if (std::strcmp(v, "turbo4k3v") == 0) return TqKv::kTurbo4K3V;
@@ -126,11 +125,7 @@ bool is_saw4() { return tq_kv() == TqKv::kSaw4K4V; }
 
 bool rocm_qsa_fp16_kv() {
     static const bool on = [] {
-        const char* v = std::getenv("HERD_ROCM_QSA_FP16_KV");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "[herd] turboquant-kv: invalid HERD_ROCM_QSA_FP16_KV='%s' (expected 0|1)\n", v);
-        std::abort();
+        return herd::parse_strict_01_getenv("herd", "HERD_ROCM_QSA_FP16_KV", false);
     }();
     return on;
 }
@@ -1114,10 +1109,7 @@ void copy_seq_turbo(Engine* base, int from, int to) {
 // Device-selected support is never read back for telemetry.
 std::atomic<std::uint64_t> g_bfla_plans{0};
 bool bfla_trace() {
-    static const bool on = [] {
-        const char* v = std::getenv("HERD_SEAM_TRACE");
-        return v && std::strcmp(v, "1") == 0;
-    }();
+    static const bool on = herd::seam_trace_enabled();
     return on;
 }
 
@@ -2148,14 +2140,6 @@ void run_attn(Qwen35* e, Block& b, int il, int64_t pos, int n, bool whole) {
             host_routes.resize(groups);
             ck(cudaMemsetAsync(routes, 0, route_bytes, cs(e->st_)), "BFLA group routes");
             bool any_sparse = false;
-            if (cfg.rd_comp) {
-                static std::atomic<bool> rd_traced{false};
-                if (bfla_trace() && !rd_traced.exchange(true, std::memory_order_relaxed)) {
-                    std::fprintf(stderr,
-                                 "[herd] turboquant-kv: BFLA RD-comp gate active tau=%.4f\n",
-                                 cfg.rd_tau);
-                }
-            }
             for (int i = 0; i < groups; ++i) {
                 const int cur = first + i * group_rows;
                 if (herd::bfla::plan_prefill_group(*idx, cfg, e->q_, int(pos), cur,
@@ -2591,7 +2575,7 @@ void preflight() {
     (void)bfla_cfg();
     // HERD_HACHI and its option variables likewise abort before any seam installs.
     (void)hachi_cfg();
-    // HERD_B1_VMM_MOVE / HERD_ROCM_B1_VMM_MOVE abort on invalid values before seams install.
+    // B=1 VMM lease is unconditionally active.
     (void)herd::turbo_kv::b1_vmm::enabled_by_env();
     // HERD_ROCM_QSA_FP16_KV likewise aborts on an invalid value or incompatible mode
     // before any seam installs.
@@ -2614,43 +2598,6 @@ void preflight() {
             std::abort();
         }
         std::fprintf(stderr, "[herd] turboquant-kv: HERD_ROCM_QSA_FP16_KV=1 enabled (FP16 KV cache)\n");
-    }
-    // Isolated 3-gate prototype switches (default OFF, fail-closed on invalid values).
-    // Parse only the switches owned by this preflight; bfla_cfg() is the single
-    // source for HERD_BFLA_RD_COMP/HERD_BFLA_RD_TAU above.
-    const bool proto_k6v2 = herd::softopt_proto::parse_env_bool_failclosed("HERD_SAW_K6V2");
-    (void)herd::softopt_proto::parse_env_bool_failclosed("HERD_GDN_INT8_EF_MP");
-    if (proto_k6v2 && tq_kv() != TqKv::kSaw4K4V) {
-        std::fprintf(stderr,
-                     "[herd] turboquant-kv: HERD_SAW_K6V2=1 requires HERD_TQ_KV=saw4k4v\n");
-        std::abort();
-    }
-    if (proto_k6v2 && fp16_kv) {
-        std::fprintf(stderr,
-                     "[herd] turboquant-kv: HERD_SAW_K6V2=1 is incompatible with HERD_ROCM_QSA_FP16_KV=1\n");
-        std::abort();
-    }
-    if (proto_k6v2) {
-        const auto k6v2_layout = herd::turbo_kv::describe(
-            herd::turbo_kv::Format::saw_h128_k6v2_asym_g32_v1, 2, herd::turbo_kv::k6v2::kHeadDim);
-        if (!k6v2_layout || k6v2_layout->planes.row_bytes() != herd::turbo_kv::k6v2::row_bytes(2)) {
-            std::fprintf(stderr,
-                         "[herd] turboquant-kv: K6V2 layout geometry mismatch (expected %zu B/row)\n",
-                         herd::turbo_kv::k6v2::row_bytes(2));
-            std::abort();
-        }
-        if (bfla_trace()) {
-            std::fprintf(stderr,
-                         "[herd] turboquant-kv: HERD_SAW_K6V2=1 independent plane %zu B/half %zu B/head %zu B/row\n",
-                         herd::turbo_kv::k6v2::kHalfHeadBytes,
-                         herd::turbo_kv::k6v2::kHeadBytes,
-                         k6v2_layout->planes.row_bytes());
-        }
-    }
-    if (bfla_cfg().rd_comp && !bfla_cfg().enabled) {
-        std::fprintf(stderr,
-                     "[herd] turboquant-kv: HERD_BFLA_RD_COMP=1 requires HERD_BFLA=1\n");
-        std::abort();
     }
 }
 }

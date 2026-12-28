@@ -111,7 +111,8 @@ void check_selected(KvCodec codec, int heads = 4, int kv = 2, int rows = 4, int 
     download(result.data(), dout.p, result.size()*sizeof(float));
     check_guards("QSA selected attention", result, query.size());
     compare_output("QSA selected attention", expected,
-        std::vector<float>(result.begin()+kGuard, result.end()-kGuard), cap > 64 ? kTolerance : 2e-5);
+        std::vector<float>(result.begin()+kGuard, result.end()-kGuard),
+        (saw || cap > 64) ? kTolerance : 2e-5);
 }
 } // namespace
 

@@ -259,7 +259,7 @@ void test_parse_config_from_env() {
     };
     const char* keys[] = {
         "HERD_HACHI", "HERD_HACHI_MIN_KEYS", "HERD_HACHI_RANK", "HERD_HACHI_RANK_K",
-        "HERD_HACHI_RANK_V", "HERD_HACHI_SINK", "HERD_HACHI_RECENT", "HERD_HACHI_EB_RATIO",
+        "HERD_HACHI_RANK_V", "HERD_HACHI_SINK", "HERD_HACHI_RECENT", "HERD_HACHI_EB_KEEP",
         "HERD_HACHI_EB_KEEP",
         "HERD_HACHI_SCB_HEAD", "HERD_HACHI_EB_HEAD", "HERD_HACHI_AUTO_ROUTE"
     };
@@ -287,7 +287,7 @@ void test_parse_config_from_env() {
     setenv("HERD_HACHI_MIN_KEYS", "256", 1);
     setenv("HERD_HACHI_SINK", "32", 1);
     setenv("HERD_HACHI_RECENT", "64", 1);
-    setenv("HERD_HACHI_EB_RATIO", "0.5", 1);
+    setenv("HERD_HACHI_EB_KEEP", "0.5", 1);
     cfg = herd::hachi::parse_config_from_env();
     require(cfg.enabled && cfg.min_seal_keys == 256 && cfg.sink == 32 && cfg.recent == 64 &&
             std::abs(cfg.eb_keep_ratio - 0.5f) < 1e-6f &&

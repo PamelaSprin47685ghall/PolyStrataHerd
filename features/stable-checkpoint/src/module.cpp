@@ -2,6 +2,7 @@
 // allocations at build time by tools/herd-redirect-spill-alloc.sh, so there is no
 // Dobby seam to install: register_seams() only flips the adapter from pass-through
 // to pooled, and returns 0 so the seam count stays honest.
+#include <herd/env.hpp>
 #include <herd/module.hpp>
 
 #include <cstdio>
@@ -22,7 +23,7 @@ int register_seams() {
         }
     }
     set_active(true);
-    if (const char* trace = std::getenv("HERD_SEAM_TRACE"); trace && trace[0] == '1') {
+    if (herd::seam_trace_enabled()) {
         std::atexit([] {
             std::fprintf(stderr, "[herd] stable-checkpoint: live_blocks=%zu parked_bytes=%zu\n",
                          live_blocks(), parked_bytes());

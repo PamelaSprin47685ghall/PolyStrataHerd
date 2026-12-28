@@ -3,6 +3,7 @@
 import math
 import os
 from pathlib import Path
+import resource
 import struct
 import subprocess
 import sys
@@ -406,6 +407,8 @@ def main(exe, diagnostic):
 
 
 if __name__ == "__main__":
+    if hasattr(resource, "RLIMIT_CORE"):
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if len(sys.argv) > 3 and sys.argv[3] == "--qwen4-providers":
         qwen4_providers(sys.argv[1], sys.argv[2])
     else:

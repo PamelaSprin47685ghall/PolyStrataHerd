@@ -33,7 +33,7 @@
 #include <lfm2moe.hpp>
 #include <runtime.hpp>
 #include <qsa_fp16_musa.hpp>
-#include <qsa_sibling_tree.hpp>
+#include <herd/env.hpp>
 #include <saw4_gpu.hpp>
 #include <turbo3_gpu.hpp>
 #include <turbo4_gpu.hpp>
@@ -229,7 +229,7 @@ Status status(bi::Result r) {
     }
 }
 void trace(const char* name,const VisitV2& v) {
-    if (!std::getenv("HERD_SEAM_TRACE")) return;
+    if (!herd::seam_trace_enabled()) return;
     static thread_local std::set<std::tuple<unsigned, bool, unsigned>> hits;
     if (hits.emplace(unsigned(v.model), name[0]=='H', v.visit_slot).second)
         std::fprintf(stderr,"[herd] %s CUDA V2 %s attention visit=%u layer=%u\n",name,
@@ -323,7 +323,7 @@ static void prefill_half_gemm(void* blas, bool transpose_a, int m, int n, int k,
 const qh::Config& q4_hachi_cfg() {
     static const qh::Config c = [] {
         auto cfg = qh::parse_config_from_env();
-        const char* p = std::getenv("HERD_HACHI_MIN_KEYS");
+        const char* p = herd::env_str("HERD_HACHI_MIN_KEYS");
         if (!q4_vmm && (!p || !*p)) cfg.min_seal_keys = std::max(16384, cfg.min_seal_keys);
         return cfg;
     }();
@@ -384,7 +384,7 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
                 e->drop_recordings();
                 e->trim_step_graphs(0, true);
             }
-            if (herd_cuda_turboquant_diagnostic && std::getenv("HERD_SEAM_TRACE"))
+            if (herd_cuda_turboquant_diagnostic && herd::seam_trace_enabled())
                 std::fprintf(stderr,"[herd-hachi] CUDA %s seal layer=%u prefix=%lld sink=%d middle=%d recent=%d "
                              "scb_head=%d ranks=%d/%d eb_head=%d kept=%d obs=%d pre_rope=%d\n",name,v.physical_layer,
                              static_cast<long long>(bank.seal_end),bank.sink,bank.mid_len,bank.exact_recent,
@@ -420,7 +420,7 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
                     freed+=i->second.punch(sealed,v.stream);
                 if (freed) {
                     herd::vmm::settle_mappings(e->device_);
-                    if (std::getenv("HERD_SEAM_TRACE"))
+                    if (herd::seam_trace_enabled())
                         std::fprintf(stderr,"[herd] %s VMM cold KV released %zu bytes (layer %u, bank %zu bytes)\n",
                                      name,freed,v.physical_layer,bank.allocated_bytes());
                 }
@@ -500,7 +500,7 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
             }
             if (hit) {
                 if (dense<end) run(dense,end,nullptr,nullptr);
-                if (herd_cuda_turboquant_diagnostic && std::getenv("HERD_SEAM_TRACE")) {
+                if (herd_cuda_turboquant_diagnostic && herd::seam_trace_enabled()) {
                     static thread_local unsigned gplans=0;
                     if (gplans++<4)
                         std::fprintf(stderr,"[herd-bfla] CUDA %s grouped plan layer=%u rows=%d\n",
@@ -522,7 +522,7 @@ Status qwen_attention(const AttentionV2& a,bool hachi) {
                 a.heads,a.kv_heads,a.head_dim,prompt_end,work,words,plan,v.stream)) continue;
         if (cursor<cur) run(cursor,cur,nullptr,nullptr);
         run(cur,to,&plan,nullptr);
-        if (herd_cuda_turboquant_diagnostic && std::getenv("HERD_SEAM_TRACE")) {
+        if (herd_cuda_turboquant_diagnostic && herd::seam_trace_enabled()) {
             static thread_local unsigned plans = 0;
             if (plans++ < 4) {
                 int kept;
@@ -618,15 +618,7 @@ void add(ExtensionRegistryV2& registry) {
 
 bool q4_fp16_kv_env_enabled() noexcept {
 #if defined(__MUSA_BUILD__)
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_FP16_KV");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "turboquant-kv: invalid HERD_MUSA_QSA_FP16_KV='%s' (expected 0|1)\n",
-                     v);
-        std::abort();
-    }();
+    static const bool enabled = herd::parse_strict_01_getenv("turboquant-kv", "HERD_MUSA_QSA_FP16_KV", false);
     return enabled;
 #else
     return false;
@@ -634,7 +626,7 @@ bool q4_fp16_kv_env_enabled() noexcept {
 }
 
 void preflight() {
-    layout_name = std::getenv("HERD_TQ_KV");
+    layout_name = herd::env_str("HERD_TQ_KV");
     if (!layout_name || !*layout_name) layout_name = "none";
     if (!std::strcmp(layout_name, "none")) layout = KvLayout::native;
     else if (!std::strcmp(layout_name, "turbo3v")) layout = KvLayout::turbo3v;
@@ -669,7 +661,7 @@ void preflight() {
                          extension_names[i], value);
             std::abort();
         }
-        if (std::getenv("HERD_SEAM_TRACE"))
+        if (herd::seam_trace_enabled())
             std::fprintf(stderr,"[herd] registered CUDA V2 provider %s for %s\n",
                          extension_names[i],layout_name);
     }
@@ -871,7 +863,7 @@ void qattend(Qwen35* e, Cache c, int il, int seq, float* q, float* out, int64_t 
             decode(q, c, pos, n, whole, at, room, out, e->head_dim_, e->n_head_, e->n_kv_, scale, e->st_,
                    e->score_, std::max(258, e->opt_.max_context));
         }
-        static const bool trace = std::getenv("HERD_SEAM_TRACE") != nullptr;
+        static const bool trace = herd::seam_trace_enabled();
         if (trace) {
             static thread_local unsigned hits[3]{};
             if (hits[gemm ? 0 : n > 1 ? 1 : 2]++ < 4)
@@ -926,7 +918,7 @@ void qrows(Qwen35* e, Qwen35::Block& b, int il, int n) {
     }
     mul_sigmoid(e->att_, e->qg_+e->head_dim_, e->head_dim_, n*e->n_head_, 2*e->head_dim_, false,e->st_);
     e->lin(b.wo,e->att_,e->ao_,n);
-    static const bool trace = std::getenv("HERD_SEAM_TRACE") != nullptr;
+    static const bool trace = herd::seam_trace_enabled();
     static thread_local unsigned hits{};
     if (trace && n > 1 && hits++ < 4)
         std::fprintf(stderr, "[herd] Qwen35 %s compressed write+rows-decode rows=%d\n", layout_name, n);
@@ -954,20 +946,8 @@ bool q4_fp16_kv_active(const Qwen4* e) noexcept {
     return e && q4_fp16_kv_env_enabled() && q4compressed(e);
 }
 #if defined(__MUSA_BUILD__)
-struct QsaSiblingTreeArmState {
-    const Qwen4* engine = nullptr;
-    int rows = 0;
-    int64_t base_pos = -1;
-    bool armed = false;
-};
-thread_local QsaSiblingTreeArmState g_q4_sibling_tree_arm{};
-
-inline bool q4_sibling_tree_armed_match(const Qwen4* e, int rows, int64_t* out_base_pos = nullptr) noexcept {
-    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
-    if (!g_q4_sibling_tree_arm.armed || g_q4_sibling_tree_arm.engine != e) return false;
-    if (g_q4_sibling_tree_arm.rows != rows || !herd::qsa_fp16::qsa_sibling_tree_rows_valid(rows)) return false;
-    if (out_base_pos) *out_base_pos = g_q4_sibling_tree_arm.base_pos;
-    return true;
+inline constexpr bool q4_sibling_tree_armed_match(const Qwen4*, int, int64_t* = nullptr) noexcept {
+    return false;
 }
 #endif
 Planes q4_planes(const Qwen4* e) {
@@ -990,7 +970,7 @@ void q4geometry(Qwen4* e) {
     if (!q4compressed(e)) {
         if (q4_fp16_kv_env_enabled())
             fail("HERD_MUSA_QSA_FP16_KV=1 requires resident compressed Qwen4 KV (--kv q8_0 without BasinKV/ring)");
-        if (std::getenv("HERD_SEAM_TRACE"))
+        if (herd::seam_trace_enabled())
             std::fprintf(stderr, "[herd] Qwen4 native KV (--kv is not q8_0, BasinKV, or streamed KV)\n");
 #if defined(__MUSA_BUILD__)
         if (herd_musa_sym_tp2_on_q4_geometry) herd_musa_sym_tp2_on_q4_geometry(e);
@@ -1025,13 +1005,7 @@ Cache q4cache(Qwen4* e, const Qwen4::Block& b, int seq) {
 }
 
 #if defined(__MUSA_BUILD__)
-bool q4_hot_tail_enabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("HERD_MUSA_QSA_HOT_TAIL");
-        return !(v && v[0] == '0' && v[1] == '\0');
-    }();
-    return enabled;
-}
+constexpr bool q4_hot_tail_enabled() noexcept { return true; }
 
 enum HotTailSeqState : uint8_t {
     kHotTailSync = 0,
@@ -1599,7 +1573,7 @@ void q4project_out(Qwen4* e, const Qwen4::Block& b, int n) {
 }
 
 void q4trace(const char* path, int layer, int rows, bool indexed, bool batch = false) {
-    static const bool trace = std::getenv("HERD_SEAM_TRACE") != nullptr;
+    static const bool trace = herd::seam_trace_enabled();
     if (!trace) return;
     static thread_local unsigned hits[2][2][2]{};
     if (hits[indexed][batch][rows > 1]++ < 8)
@@ -1608,20 +1582,7 @@ void q4trace(const char* path, int layer, int rows, bool indexed, bool batch = f
 }
 
 #if defined(__MUSA_BUILD__)
-// Wave X8-D: Default ON (unset/""/"1" -> true, "0" -> false, fail-closed abort on invalid).
-bool q4_wo_perhead128_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_WO_PERHEAD128");
-        if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_WO_PERHEAD128='%s' "
-                     "(expected 0|1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
+constexpr bool q4_wo_perhead128_enabled() noexcept { return false; }
 
 bool q4_can_perhead128_wo(const Qwen4* e, const Qwen4::Block& b, int n) noexcept {
     if (!e || !q4_wo_perhead128_enabled() || e->opt_.dump || !e->q8_ || !e->qg_ || !b.wo.p) return false;
@@ -1650,16 +1611,7 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
             const int max_blocks = std::max(1, int((at ? room : pos + n) / b.idx_block));
             const int chunk = at ? n : std::max(1, int(std::min<size_t>(size_t(n), e->score_floats_ / size_t(max_blocks))));
             const size_t iq = size_t(e->idx_heads_) * e->idx_dim_;
-            static const bool qsa_fast_topk_on = []() noexcept -> bool {
-                const char* v = std::getenv("HERD_MUSA_QSA_FAST_TOPK");
-                if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
-                if (v[0] == '0' && v[1] == '\0') return false;
-                std::fprintf(stderr,
-                             "[herd-musa] invalid HERD_MUSA_QSA_FAST_TOPK='%s' "
-                             "(expected 0|1); refusing to guess\n",
-                             v);
-                std::abort();
-            }();
+            constexpr bool qsa_fast_topk_on = true;
             for (int off = 0; off < n; off += chunk) {
                 const int m = std::min(chunk, n - off);
                 const auto* ai = at ? at + 2 * off : nullptr;
@@ -1785,21 +1737,12 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
             q4_hot_tail_ptrs(e, il, seq, sh_k, sh_v);
 #endif
 #if defined(__MUSA_BUILD__)
-        static const bool qsa_fast_topk_on = []() noexcept -> bool {
-            const char* v = std::getenv("HERD_MUSA_QSA_FAST_TOPK");
-            if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
-            if (v[0] == '0' && v[1] == '\0') return false;
-            std::fprintf(stderr,
-                         "[herd-musa] invalid HERD_MUSA_QSA_FAST_TOPK='%s' "
-                         "(expected 0|1); refusing to guess\n",
-                         v);
-            std::abort();
-        }();
+        constexpr bool qsa_fast_topk_on = true;
 #endif
         for (int off = 0; off < n; off += chunk) {
             const int m = std::min(chunk, n - off);
             const auto* ai = at ? at + 2 * off : nullptr;
-            // Selected-bucket hint (HERD_MUSA_QSA_SELECTED_BUCKET, default OFF in the
+            // Selected-bucket hint: host-resolved upper bound on visible selected keys in
             // hip launcher): host-resolved upper bound on visible selected keys in
             // this chunk. sel_count(token) = n_kv when n_kv/idx_block <= top_blocks,
             // else top_blocks*idx_block + (n_kv % idx_block), with n_kv = pos+off+j+1
@@ -2195,10 +2138,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
     emit_idx_q_rows();
 #endif
 #if defined(__MUSA_BUILD__)
-    static const bool qsa_5in1_on = [] {
-        const char* v = std::getenv("HERD_MUSA_QSA_5IN1");
-        return !(v && v[0] == '0' && v[1] == '\0');
-    }();
+    constexpr bool qsa_5in1_on = true;
     if (q4_fp16_kv_active(e)) {
         const size_t score_floats = e->score_floats_;
         size_t score_need = 0;
@@ -2414,7 +2354,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                                              shape.dense_splits, e->n_kv_, scale, e->st_);
         if (shape.compact.splits[0] || shape.compact.splits[1] || shape.compact.splits[2]) {
             herd::hachi::decode_slots_device(&plan->compact, shape.compact_queries, shape.compact, scale, e->st_);
-            if (std::getenv("HERD_SEAM_TRACE"))
+            if (herd::seam_trace_enabled())
                 bh::trace("HachiWare", visit(e, Model::qwen4, e->rows_of_[0].seq, il, 0, il));
         }
         q4project_out(e, b, n);
@@ -2543,7 +2483,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                                              shape.dense_splits, e->n_kv_, scale, e->st_);
         if (shape.compact.splits[0] || shape.compact.splits[1] || shape.compact.splits[2]) {
             herd::hachi::decode_slots_device(&plan->compact, shape.compact_queries, shape.compact, scale, e->st_);
-            if (std::getenv("HERD_SEAM_TRACE"))
+            if (herd::seam_trace_enabled())
                 bh::trace("HachiWare", visit(e, Model::qwen4, e->rows_of_[0].seq, il, 0, il));
         }
         q4project_out(e, b, n);
@@ -2666,7 +2606,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
                     }
                 }
             }
-            if (std::getenv("HERD_SEAM_TRACE"))
+            if (herd::seam_trace_enabled())
                 bh::trace("HachiWare", visit(e, Model::qwen4, e->rows_of_[0].seq, il, 0, il));
         }
         if (any_sparse) {
@@ -2727,16 +2667,8 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
     const int room = at ? e->room(n) : 0;
     const bool sparse = b.idx_block > 0 && (at ? room : pos + n) > e->qsa_dense_limit(b.idx_block);
 #if defined(__MUSA_BUILD__)
-    static const bool qsa_5in1_single_on = [] {
-        const char* v = std::getenv("HERD_MUSA_QSA_5IN1");
-        return !(v && v[0] == '0' && v[1] == '\0');
-    }();
-    // Wave CDM-13C: Allow sparse QSA (ctx > qsa_dense_limit) to reuse fused Q/K/V/idx_k prep
-    // while computing idx_q_proj + head_norm_rope(idx_q) and preserving exact sparse topk attention!
-    static const bool qsa_sparse_fused_prep_on = [] {
-        const char* v = std::getenv("HERD_MUSA_QSA_SPARSE_FUSED_PREP");
-        return !(v && v[0] == '0' && v[1] == '\0');
-    }();
+    constexpr bool qsa_5in1_single_on = true;
+    constexpr bool qsa_sparse_fused_prep_on = true;
     const bool allow_sparse_fused =
         !sparse || (qsa_sparse_fused_prep_on && b.idx_block > 0 && b.idx_q_proj.p != nullptr &&
                     b.idx_q_norm.p != nullptr);
@@ -3258,7 +3190,7 @@ void lfalloc(Lfm2Moe* e) {
 
 enum class LfmPath { prefill, decode, rows_decode };
 void lftrace(LfmPath path, int rows) {
-    static const bool trace = std::getenv("HERD_SEAM_TRACE") != nullptr;
+    static const bool trace = herd::seam_trace_enabled();
     if (!trace) return;
     static thread_local unsigned hits[3][2]{};
     constexpr const char* names[]{"prefill", "decode", "rows-decode"};
@@ -3490,7 +3422,7 @@ void iattend(const InkAttn& a,void* st,int seq,bool prefill) {
     if (a.q8) strata::kernels::native_quantize_q8_1(a.out,a.q8,a.n_head*a.dim*a.rows,1,st);
     if (!a.at && !e->windowed_ && !e->win_) dispatch<&ExtensionV2::on_commit>(info,rows);
     static thread_local unsigned hits[2]{};
-    if (std::getenv("HERD_SEAM_TRACE") && hits[prefill]++ < 4)
+    if (herd::seam_trace_enabled() && hits[prefill]++ < 4)
         std::fprintf(stderr,"[herd] Inkling2 %s compressed write+%s visit=%u layer=%u rows=%d\n",
                      layout_name,prefill ? "prefill" : "decode",info.visit_slot,info.physical_layer,a.rows);
 }
@@ -3719,7 +3651,7 @@ void run(Engine* e,const int32_t* tokens,int n) {
                     freed+=keys.punch(end,e->st_)+values.punch(end,e->st_);
                 });
                 if (freed) herd::vmm::settle_mappings(e->device_);
-                if (freed && std::getenv("HERD_SEAM_TRACE"))
+                if (freed && herd::seam_trace_enabled())
                     std::fprintf(stderr,"[herd] Inkling2 VMM cold KV released %zu bytes\n",freed);
             }
         }
@@ -3814,7 +3746,7 @@ void cover(Engine* e,int64_t end) {
     if (!missing.empty()) {
         size_t free=0,total=0;
         ck(cudaMemGetInfo(&free,&total),"Inkling2 KV budget");
-        if (std::getenv("HERD_SEAM_TRACE"))
+        if (herd::seam_trace_enabled())
             std::fprintf(stderr,"[herd] Inkling2 KV ledger end=%lld planes=%zu mapped=%zu reserved=%zu missing=%zu free=%zu total=%zu\n",
                          (long long)end,state.planes.size(),mapped,reserved,bytes,free,total);
         if (!e->ensure_vram_for_kv(bytes,true) ||
@@ -4241,14 +4173,8 @@ extern "C" __attribute__((visibility("default"))) bool herd_q4_drw2_prep_pair(
         const int64_t pos_next = pos_keep + 1;
         const bool sparse = b.idx_block > 0 && (at ? room : pos_next + 1) > e->qsa_dense_limit(b.idx_block);
 
-        static const bool qsa_5in1_single_on = [] {
-            const char* v = std::getenv("HERD_MUSA_QSA_5IN1");
-            return !(v && v[0] == '0' && v[1] == '\0');
-        }();
-        static const bool qsa_sparse_fused_prep_on = [] {
-            const char* v = std::getenv("HERD_MUSA_QSA_SPARSE_FUSED_PREP");
-            return !(v && v[0] == '0' && v[1] == '\0');
-        }();
+        constexpr bool qsa_5in1_single_on = true;
+        constexpr bool qsa_sparse_fused_prep_on = true;
         if (!qsa_5in1_single_on) return false;
         if (sparse && !qsa_sparse_fused_prep_on) return false;
 
@@ -4398,14 +4324,8 @@ extern "C" __attribute__((visibility("default"))) bool herd_q4_drw2b_prep_all(
         if (tot_m > e->buf_rows_ || !e->at_ || !e->xn_ || !e->qg_ || !e->q_ || !e->kraw_ || !e->v_) return false;
         if (!b.wq.p || !b.wk.p || !b.wv.p || !b.q_norm.p || !b.k_norm.p) return false;
 
-        static const bool qsa_5in1_on = [] {
-            const char* v = std::getenv("HERD_MUSA_QSA_5IN1");
-            return !(v && v[0] == '0' && v[1] == '\0');
-        }();
-        static const bool qsa_sparse_fused_prep_on = [] {
-            const char* v = std::getenv("HERD_MUSA_QSA_SPARSE_FUSED_PREP");
-            return !(v && v[0] == '0' && v[1] == '\0');
-        }();
+        constexpr bool qsa_5in1_on = true;
+        constexpr bool qsa_sparse_fused_prep_on = true;
         if (!qsa_5in1_on) return false;
 
         // Draft block must never have a hot-tail arena or multimodal 3D M-RoPE axes on any row.
@@ -4641,156 +4561,51 @@ extern "C" __attribute__((visibility("default"))) void herd_q4_drw2b_attend_sub(
     else q4project_out(e, b, sub_m);
 }
 
-// Campaign 3: C ABI exports for 1-Step Top-2/Top-3 Sibling-Tree MTP (rows == 3 or rows == 4).
-// Default OFF + fail-closed via HERD_MUSA_QSA_SIBLING_TREE=1; zero overhead on default path.
+// Retired sibling-tree C ABI exports (preserved as no-op/false stubs for ABI linkage).
 extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_enabled() noexcept {
-    return herd::qsa_fp16::qsa_sibling_tree_env_enabled();
+    return false;
 }
 
 extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_supported(
-    const void* engine_ptr, int rows) noexcept {
-    if (!engine_ptr || !herd::qsa_fp16::qsa_sibling_tree_rows_valid(rows)) return false;
-    const auto* e = dynamic_cast<const strata::poly::Qwen4*>(
-        static_cast<const strata::poly::Engine*>(engine_ptr));
-    if (!e || !q4_fp16_kv_active(e)) return false;
-    return e->head_dim_ == 256 && q4_prep5in1_heads_ok(e->n_head_, e->n_kv_);
+    const void*, int) noexcept {
+    return false;
 }
 
 extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_arm(
-    void* engine_ptr, int rows, int64_t base_pos) noexcept {
-    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
-    if (!herd_q4_fp16_sibling_tree_supported(engine_ptr, rows)) return false;
-    const auto* e = dynamic_cast<const strata::poly::Qwen4*>(
-        static_cast<const strata::poly::Engine*>(engine_ptr));
-    g_q4_sibling_tree_arm.engine = e;
-    g_q4_sibling_tree_arm.rows = rows;
-    g_q4_sibling_tree_arm.base_pos = base_pos;
-    g_q4_sibling_tree_arm.armed = true;
-    return true;
+    void*, int, int64_t) noexcept {
+    return false;
 }
 
 extern "C" __attribute__((visibility("default"))) void herd_q4_fp16_sibling_tree_disarm(
-    void* engine_ptr) noexcept {
-    if (!engine_ptr || g_q4_sibling_tree_arm.engine ==
-        dynamic_cast<const strata::poly::Qwen4*>(static_cast<const strata::poly::Engine*>(engine_ptr))) {
-        g_q4_sibling_tree_arm = QsaSiblingTreeArmState{};
-    }
+    void*) noexcept {
 }
 
 extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_prep(
-    void* engine_ptr, int il, int64_t base_pos, int rows) noexcept {
-    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
-    if (!engine_ptr || !herd::qsa_fp16::qsa_sibling_tree_rows_valid(rows)) return false;
-    try {
-        auto* e = dynamic_cast<Qwen4*>(static_cast<Engine*>(engine_ptr));
-        if (!e || !q4_fp16_kv_active(e) || e->rows_of_) return false;
-        if (il < 0 || il >= int(e->blocks_.size())) return false;
-        auto& b = e->blocks_[size_t(il)];
-        if (b.gdn || e->head_dim_ != 256 || !q4_prep5in1_heads_ok(e->n_head_, e->n_kv_)) return false;
-        if (e->buf_rows_ < rows || !e->qg_ || !e->q_ || !e->kraw_ || !e->v_) return false;
-        int64_t first0 = 0;
-        const auto* axes = e->turns(base_pos, rows, &first0);
-        if (axes) return false;
-        const auto* at = e->recording_ ? e->at_ : nullptr;
-        const int seq = e->bound();
-        const Cache c = q4cache(e, b, seq);
-        herd::qsa_fp16::q4_prep_fp16_sibling_tree_musa(
-            e->qg_, e->kraw_, e->v_, fp(b.q_norm), fp(b.k_norm), e->q_,
-            reinterpret_cast<uint16_t*>(c.k), reinterpret_cast<uint16_t*>(c.v),
-            b.idx_block > 0 ? e->idx_kraw_ : nullptr,
-            b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr,
-            (b.idx_block > 0 && b.idx_raw_ring) ? static_cast<float*>(e->seq_buf(seq, b.idx_raw_ring)) : nullptr,
-            (b.idx_block > 0 && b.idx_pool) ? static_cast<float*>(e->seq_buf(seq, b.idx_pool)) : nullptr,
-            b.idx_block, e->n_rot_, e->theta_scale_, base_pos, first0, rows, e->rms_eps_,
-            at, e->st_, e->n_head_, e->n_kv_);
-        return true;
-    } catch (...) {
-        return false;
-    }
+    void*, int, int64_t, int) noexcept {
+    return false;
 }
 
 extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_store(
-    const float* k_in, const float* v_in,
-    uint16_t* k_fp16, uint16_t* v_fp16,
-    int width, int64_t base_pos, int rows,
-    const long long* at, const long long* kv_slots, void* stream) noexcept {
-    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
-    if (!k_in || !v_in || !k_fp16 || !v_fp16 || width <= 0 ||
-        !herd::qsa_fp16::qsa_sibling_tree_rows_valid(rows)) return false;
-    try {
-        herd::qsa_fp16::store_fp16_sibling_tree_musa(
-            k_in, v_in, k_fp16, v_fp16, width, base_pos, rows, at, kv_slots, stream);
-        return true;
-    } catch (...) {
-        return false;
-    }
+    const float*, const float*,
+    uint16_t*, uint16_t*,
+    int, int64_t, int,
+    const long long*, const long long*, void*) noexcept {
+    return false;
 }
 
 extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_attend_dense(
-    const float* query, const uint16_t* k_fp16, const uint16_t* v_fp16,
-    float* output, int heads, int kv_heads,
-    int64_t base_pos, int rows, float scale, void* stream,
-    float* score, int score_stride, const long long* at, int max_keys,
-    const float* qg_gate, void* ph128_out, bool* out_ph128_done) noexcept {
-    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
-    if (!query || !k_fp16 || !v_fp16 || !output ||
-        !herd::qsa_fp16::qsa_sibling_tree_rows_valid(rows)) return false;
-    try {
-        herd::qsa_fp16::attend_fp16_dense_sibling_tree_musa(
-            query, k_fp16, v_fp16, output, heads, kv_heads, base_pos, rows,
-            scale, stream, score, score_stride, at, max_keys,
-            qg_gate, ph128_out, out_ph128_done);
-        return true;
-    } catch (...) {
-        return false;
-    }
+    const float*, const uint16_t*, const uint16_t*,
+    float*, int, int,
+    int64_t, int, float, void*,
+    float*, int, const long long*, int,
+    const float*, void*, bool* out_ph128_done) noexcept {
+    if (out_ph128_done) *out_ph128_done = false;
+    return false;
 }
 
 extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree_compact_kv(
-    void* engine_ptr, int64_t base_pos, int hit_branch) noexcept {
-    if (!herd::qsa_fp16::qsa_sibling_tree_env_enabled()) return false;
-    if (!engine_ptr || base_pos < 0 || hit_branch < 1 || hit_branch > 3) return false;
-    try {
-        auto* e = dynamic_cast<Qwen4*>(static_cast<Engine*>(engine_ptr));
-        if (!e || !q4_fp16_kv_active(e)) return false;
-        const int width = e->n_kv_ * e->head_dim_;
-        if (width <= 0) return false;
-        const int64_t dst_pos = base_pos + 1;
-        const int64_t dst_turn = e->turn(dst_pos);
-        const int seq = e->bound();
-        herd::qsa_fp16::Fp16SiblingCompactArgs args{};
-        for (int il = 0; il < int(e->blocks_.size()); ++il) {
-            if (!e->runs(il)) continue;
-            auto& b = e->blocks_[size_t(il)];
-            if (b.gdn) continue;
-            const bool need_pool = (b.idx_block > 0 && (dst_pos % b.idx_block == b.idx_block - 1));
-            if (hit_branch == 1 && !need_pool) continue;
-            const Cache c = q4cache(e, b, seq);
-            const int idx = args.n_layers++;
-            args.k_fp16[idx] = reinterpret_cast<uint16_t*>(c.k);
-            args.v_fp16[idx] = reinterpret_cast<uint16_t*>(c.v);
-            args.idx_raw_ring[idx] = (b.idx_block > 0 && b.idx_raw_ring)
-                ? static_cast<float*>(e->seq_buf(seq, b.idx_raw_ring)) : nullptr;
-            args.idx_pool[idx] = (b.idx_block > 0 && b.idx_pool)
-                ? static_cast<float*>(e->seq_buf(seq, b.idx_pool)) : nullptr;
-            args.idx_k_norm[idx] = b.idx_block > 0 ? fp(b.idx_k_norm) : nullptr;
-            args.idx_block[idx] = b.idx_block;
-            if (args.n_layers == herd::qsa_fp16::Fp16SiblingCompactArgs::kMaxLayers) {
-                herd::qsa_fp16::compact_kv_fp16_sibling_tree_musa(
-                    args, width, base_pos, dst_turn, hit_branch,
-                    e->n_rot_, e->theta_scale_, e->rms_eps_, e->st_);
-                args = herd::qsa_fp16::Fp16SiblingCompactArgs{};
-            }
-        }
-        if (args.n_layers > 0) {
-            herd::qsa_fp16::compact_kv_fp16_sibling_tree_musa(
-                args, width, base_pos, dst_turn, hit_branch,
-                e->n_rot_, e->theta_scale_, e->rms_eps_, e->st_);
-        }
-        return true;
-    } catch (...) {
-        return false;
-    }
+    void*, int64_t, int) noexcept {
+    return false;
 }
 #endif
 

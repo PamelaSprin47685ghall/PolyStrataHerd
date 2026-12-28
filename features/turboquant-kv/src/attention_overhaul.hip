@@ -21,6 +21,13 @@
 #endif
 
 // After the HIP headers: the header-only GEMM spells __half and the launch macros.
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+// nvcc defers #pragma unroll's argument until after preprocessing; declare
+// constexpr KUNROLL before the .cuh headers so it is visible at template
+// definition time and suppress hip_prefill_gemm.cuh's macro fallback.
+constexpr int KUNROLL = 2;
+#define KUNROLL KUNROLL
+#endif
 #include "gemm_saw4.cuh"
 #if defined(STRATA_HIP_ARCHS) && HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 17
 #include "saw4_prefill_gemm.cuh"
@@ -31,9 +38,7 @@
 #include "turbo4_gpu.hpp"
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
-// nvcc defers #pragma unroll's argument until after preprocessing.
 #undef KUNROLL
-constexpr int KUNROLL = 2;
 #endif
 
 #include <algorithm>
@@ -1728,50 +1733,9 @@ __device__ __forceinline__ float ov_saw_dot_u4_dp4a_half_smem(
 }
 #endif
 
-static inline bool ov_musa_qsa_cold_dp4a_enabled() {
-    static const bool enabled = []() -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_COLD_DP4A");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled;
-}
-
-// Wave CDM-9D: 256T dual-group (vg=tid>>7) <=64 VGPR QSA scan (opt-in default OFF; =1 enables).
-// S80 A/B (both IQ2_M and UD-Q4_K_XL) proved 0-ULP exact at 61-62 VGPR / 0 LMEM / 0 atomics,
-// but still slower than 128T reg-Q due to identical 16-warp/Core occupancy + SubTile Q reload.
-static inline bool ov_musa_qsa_256t_dual_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_256T_DUAL");
-        if (!v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_QSA_256T_DUAL='%s' "
-                     "(expected 0|1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-// Wave CDM-13D + CDM-15B: cold 16-key Tile=16 (+ optional ColdDp4a) fast path inside
-// ov_saw_selected_hot (default ON: unset/""/"1" -> true; "0" -> false; other -> abort).
-// The later CDM-15B probe accepts ANY 16 valid ids below sel_cold_end, including windows
-// assembled from multiple non-contiguous 4-key idx_block=4 atoms. That arbitrary-gather
-// superset subsumes the planned atomic-block collection: every selected id is loaded
-// individually via sel_p[base + sub_off + ...], so no separate atom-assembly path is needed.
-static inline bool ov_musa_qsa_selected_cold16_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_SELECTED_COLD16");
-        if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_QSA_SELECTED_COLD16='%s' "
-                     "(expected 0|1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
+static inline constexpr bool ov_musa_qsa_cold_dp4a_enabled() noexcept { return false; }
+static inline constexpr bool ov_musa_qsa_256t_dual_enabled() noexcept { return false; }
+static inline constexpr bool ov_musa_qsa_selected_cold16_enabled() noexcept { return true; }
 #endif
 
 // MTT S80 (mp_21) has no v_dot8_i32_i4 instruction (making scalar ov_saw_dot8 ~10x slower
@@ -5715,7 +5679,7 @@ __global__ void ov_saw_skinny_merge_window(const float* rec, float* out, int hea
 #endif
 
 #if defined(__MUSA_BUILD__)
-// Two-stage fuse merge (HERD_MUSA_QSA_FUSE_MERGE=1): the scan kernels above run with
+// Two-stage fuse merge: the scan kernels above run with
 // FuseMode == kFusedMulti but only write rec (exact kSplit header+values layout); this
 // stream-ordered kernel then merges each (token, kv-head) group of 2..16 split records.
 // Math is line-for-line the former in-scan last-arriver epilogue: tid0 serially computes
@@ -6836,20 +6800,8 @@ void attend_selected_turbo3(const float* query, const int8_t* k_codes, const uin
 #else
     if (codec == KvCodec::kSaw4K4V && v_scales && heads % kv_heads == 0 && heads / kv_heads <= 8) {
 #endif
-        static const bool sel_bucket_on = []() noexcept -> bool {
-            const char* v = std::getenv("HERD_MUSA_QSA_SELECTED_BUCKET");
-            if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-            if (v[0] == '1' && v[1] == '\0') return true;
-            std::fprintf(stderr,
-                         "[herd-musa] invalid HERD_MUSA_QSA_SELECTED_BUCKET='%s' "
-                         "(expected unset, 0, or 1); refusing to guess\n",
-                         v);
-            std::abort();
-        }();
-        int eff_room = capacity;
-        if (sel_bucket_on && split_room_hint >= 0 && split_room_hint <= capacity) {
-            eff_room = std::max(1, split_room_hint);
-        }
+        (void)split_room_hint;
+        const int eff_room = capacity;
         const int splits = int(std::min<size_t>(saw_splits(eff_room, kSkinnySplits), score_floats / heads / kRecord));
         const int stride = splits * kRecord;
         const int chunk = int(std::min<size_t>(tokens, score_floats / heads / stride));
@@ -6998,32 +6950,8 @@ void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
 }
 
 #if defined(__MUSA_BUILD__)
-static inline bool ov_musa_qsa_fuse_merge_enabled() {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_FUSE_MERGE");
-        return v && v[0] == '1';
-    }();
-    return enabled;
-}
-
-// Legacy done_cnt pool (kept only for symbol compatibility): the former in-scan
-// last-arriver consumed it; the two-stage kFusedMulti path launches
-// ov_saw_skinny_fuse_merge_window on the same stream and never arrives on done_cnt.
-// Split cold/hot phases (HERD_MUSA_QSA_SPLIT_COLDHOT): default OFF (=0 or unset
-// uses the single-launch unsplit scan); =1 opts into split cold+hot; unknown values
-// are rejected by name (repo convention).
-static inline bool ov_musa_qsa_split_coldhot_enabled() {
-    static const bool enabled = []() -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_SPLIT_COLDHOT");
-        if (!v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_QSA_SPLIT_COLDHOT='%s' "
-                     "(expected 1|0); refusing to guess\n", v);
-        std::abort();
-    }();
-    return enabled;
-}
+static inline constexpr bool ov_musa_qsa_fuse_merge_enabled() noexcept { return false; }
+static inline constexpr bool ov_musa_qsa_split_coldhot_enabled() noexcept { return false; }
 
 static uint32_t* ov_musa_qsa_done_cnt(int slots, void* stream, bool do_free = false, int free_dev = -1) {
     static std::atomic<uint32_t*> g_buf[8]{};
@@ -7078,13 +7006,7 @@ extern "C" __attribute__((visibility("default"))) void herd_musa_free_qsa_done_c
     (void)ov_musa_qsa_done_cnt(0, nullptr, /*do_free=*/true, dev);
 }
 
-static inline bool ov_musa_qsa_qr_smem_enabled() {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_QR_SMEM");
-        return v && v[0] == '1';
-    }();
-    return enabled;
-}
+static inline constexpr bool ov_musa_qsa_qr_smem_enabled() noexcept { return false; }
 
 // Wave M5-A3b + Wave M10-M1 + Wave X3 (B1): Configurable split step for QSA skinny window/single-token attention.
 // When HERD_MUSA_QSA_SPLIT_STEP is explicitly set, returns clamped value in [16, 4096] (strict fixed step,
@@ -7104,83 +7026,19 @@ static inline int ov_musa_qsa_split_step() {
     return step;
 }
 
-// Wave-cap opt-in (default OFF, pending S80 A/B): fail-closed switch for the wave-geometry
-// split cap in ov_musa_qsa_calc_splits below. Unset/""/"0" -> OFF, "1" -> ON, anything else
-// prints the variable name to stderr and aborts (never guess). The incumbent step-64 formula
-// earned -0.60 ms/beat on b2_1280, so capping direction must be settled by real-machine A/B
-// before this is ever flipped default-ON.
-static inline bool ov_musa_qsa_split_wavecap_enabled() {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_SPLIT_WAVECAP");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_QSA_SPLIT_WAVECAP='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-// Selected-bucket opt-in (default OFF, pending S80 A/B): HERD_MUSA_QSA_SELECTED_BUCKET
-// sizes sparse splits by the host-resolved max visible keys (split_room_hint) instead
-// of the full selection capacity. Unset/""/"0" -> OFF, "1" -> ON, anything else prints
-// the variable name to stderr and aborts (never guess), mirroring the wavecap switch
-// below. The hint only ever lowers the split room (never above capacity); a negative
-// or oversize hint means "unknown" and falls back to capacity. When ON, selected
-// partitions may vary with the chunk's visible length by design (no 0-ULP invariance
-// is claimed for the ON path); when OFF the hint is ignored and splits follow capacity
-// exactly as before. The switch+room computation is inlined at both selected call
-// sites (attend_selected_turbo3 / ov_launch_saw4_selected_hot_tail_musa) so each
-// launcher stays self-contained for the CDM-13D host-extraction CCT.
-
-// Wave M10-N1 + Wave M10-Q2 + Wave CDM-13C (CF-04 32-MP saturation + MTP==NoDraft bit-exactness):
-// Adaptive split count when env_step == 0:
-//   - bound <= 64: 1-split 0-merge direct path;
-//   - bound > 64: uniform step-64 partitioning up to max_splits:
-//     * bound <= 1024 (2..16 splits): fits kMusaQsaFuseMaxSplits (0 extra merge, b2_288 unchanged);
-//     * bound in (1024, 2048] (17..32 splits): lifts the 16-split ceiling so b2_1280 runs
-//       20..22 splits (64 keys/CTA) via kSplit + ov_saw_skinny_merge_window<4,2> (-0.60 ms/beat on S80);
-//     * bound > 2048: monotone continuous step-64 up to max_splits.
-// Independent of tokens/kv_heads so MTP (tokens>=2) and NoDraft (tokens=1) select identical
-// split partitions (strict 0-ULP merge parity).
-// HERD_MUSA_QSA_SPLIT_WAVECAP=1 (opt-in, default OFF) only REDUCES the step-64 desired count
-// to a whole number of 32-MP waves at the tokens=1 worst case (per_wave = ceil(32/kv_heads),
-// never below 1, never amplifying a sub-wave desired count): total key coverage is unchanged
-// (merge still walks splits in order), partitions change only when the switch is ON, and the
-// tokens argument stays ignored so the MTP==NoDraft partition invariance above is preserved.
 static inline int ov_musa_qsa_calc_splits(int bound, int tokens, int kv_heads,
                                           int env_step, int max_splits) {
     (void)tokens;
+    (void)kv_heads;
     if (max_splits <= 1) return 1;
     if (env_step > 0) {
         return std::max(1, std::min(max_splits, (bound - 1) / env_step + 1));
     }
     if (bound <= 64) return 1;
-    int desired = std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));
-    if (ov_musa_qsa_split_wavecap_enabled()) {
-        const int kv = std::max(1, kv_heads);
-        const int per_wave = (32 + kv - 1) / kv;
-        if (desired >= per_wave) desired = std::max(1, (desired / per_wave) * per_wave);
-    }
-    return desired;
+    return std::max(1, std::min(max_splits, (bound - 1) / 64 + 1));
 }
 
-// Wave M10-L + Wave M10-M1: QGroups=4 (2 Q-Heads/CTA) 0-atomic 0-merge direct WHT128 attention control.
-// Hardware verdict on MTT S80 (L2=0): splitting 8 Q-heads across 4 CTAs amplifies cold KV DRAM reads 4x
-// (-20% to -46% on bound 288..1280 vs 1x-KV skinny_splits). Default OFF (1); opt-in via =4 for A/B only.
-static inline int ov_musa_qsa_direct_qgroups() {
-    static const int qg = []() -> int {
-        const char* v = std::getenv("HERD_MUSA_QSA_DIRECT_QGROUPS");
-        if (!v || !*v) return 1;
-        if (v[0] == '0' && v[1] == '\0') return 0;
-        if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '4' && v[1] == '\0') return 4;
-        return 1;
-    }();
-    return qg;
-}
+static inline constexpr int ov_musa_qsa_direct_qgroups() noexcept { return 1; }
 
 static inline int ov_musa_qsa_direct_max_keys() {
     static const int max_k = []() -> int {
@@ -7196,22 +7054,7 @@ static inline int ov_musa_qsa_direct_max_keys() {
     return max_k;
 }
 
-// Wave M10-T2 / M10-V3: 2-Token Shared-KV 256T merged scan (opt-in; 111 VGPR 1-Cluster slightly trails 128T on b2_288/b2_1280).
-// HERD_MUSA_QSA_SHARED_KV2:
-//   unset / "" / "0" (default): disabled (128T per-token window scan, faster on S80 b2_288/b2_1280)
-//   "1": auto opt-in — enable iff kv_heads * skinny_splits * (tokens >> 1) >= 32 (CF-04 full wave)
-//   "2": force opt-in for any even tokens >= 2 and skinny_splits >= 2 (A/B probe on short ctx)
-static inline int ov_musa_qsa_shared_kv2_mode() {
-    static const int mode = []() -> int {
-        const char* v = std::getenv("HERD_MUSA_QSA_SHARED_KV2");
-        if (!v || !*v) return 0;
-        if (v[0] == '0' && v[1] == '\0') return 0;
-        if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '2' && v[1] == '\0') return 2;
-        return 0;
-    }();
-    return mode;
-}
+static inline constexpr int ov_musa_qsa_shared_kv2_mode() noexcept { return 0; }
 
 static inline bool ov_try_launch_saw4_window2_hot(
     const float* query, const uint8_t* kc_u8, const uint16_t* k_scales,
@@ -7526,20 +7369,8 @@ static void ov_launch_saw4_selected_hot_tail_musa(
         capacity <= 0 || tokens <= 0 || score_floats < size_t(heads) * kRecord)
         throw std::invalid_argument("SAW4 hot-tail selected attention: invalid shape or insufficient scratch");
     const auto st = reinterpret_cast<hipStream_t>(stream);
-    static const bool sel_bucket_on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QSA_SELECTED_BUCKET");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_QSA_SELECTED_BUCKET='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    int eff_room = capacity;
-    if (sel_bucket_on && split_room_hint >= 0 && split_room_hint <= capacity) {
-        eff_room = std::max(1, split_room_hint);
-    }
+    (void)split_room_hint;
+    const int eff_room = capacity;
     const int splits = std::max(1, int(std::min<size_t>(saw_splits(eff_room, kSkinnySplits),
                                                         score_floats / heads / kRecord)));
     const int stride = splits * kRecord;

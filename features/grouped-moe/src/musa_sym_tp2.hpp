@@ -61,19 +61,6 @@ inline bool sym_tp2_parse_rocm_env_value(const char* v) noexcept {
     std::abort();
 }
 
-// Strict fail-closed parser for HERD_ROCM_SYM_TP2_AR_FP16 (host-testable without HIP build).
-// Accepts nullptr / "" / "0" -> false (exact FP32 mailbox), "1" -> true (2x compressed FP16 mailbox);
-// any other value aborts immediately.
-inline bool sym_tp2_parse_rocm_ar_fp16_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0') return false;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    std::fprintf(stderr,
-                 "[herd-sym-tp2] FATAL: invalid HERD_ROCM_SYM_TP2_AR_FP16='%s' (expected '0' or '1')\n",
-                 v);
-    std::abort();
-}
-
 // Segmented-balanced 50/50 vocabulary split so both [0..draft_vocab) and [draft_vocab..n_vocab)
 // divide evenly across rank 0 and rank 1 (64-row aligned for IMMA U3_g256).
 // Example (n_vocab=248320, draft_vocab=131072):

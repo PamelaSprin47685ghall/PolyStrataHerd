@@ -3,6 +3,9 @@
 
 #include <herd_gpu/runtime.hpp>
 #if defined(__CUDACC__) && !defined(__HIPCC__)
+#ifndef hipSetDevice
+#define hipSetDevice cudaSetDevice
+#endif
 #define hipStreamPerThread cudaStreamPerThread
 #define hipHostFree cudaFreeHost
 #define hipHostMalloc(ptr, bytes, ...) cudaMallocHost(ptr, bytes)
@@ -3896,9 +3899,7 @@ Config parse_config_from_env() {
     cfg.scb_rank_v = parse_int_env("HERD_HACHI_RANK_V", cfg.scb_rank_v, 1, kMaxRank);
     cfg.sink = parse_int_env("HERD_HACHI_SINK", cfg.sink, 0, 1 << 20);
     cfg.recent = parse_int_env("HERD_HACHI_RECENT", cfg.recent, 16, 1 << 20);
-    const char* keep = std::getenv("HERD_HACHI_EB_KEEP");
-    cfg.eb_keep_ratio = parse_float_env(keep && *keep ? "HERD_HACHI_EB_KEEP" : "HERD_HACHI_EB_RATIO",
-                                        cfg.eb_keep_ratio, 0.0f, 1.0f);
+    cfg.eb_keep_ratio = parse_float_env("HERD_HACHI_EB_KEEP", cfg.eb_keep_ratio, 0.0f, 1.0f);
     cfg.scb_head = parse_int_env("HERD_HACHI_SCB_HEAD", cfg.scb_head, -1, 1);
     cfg.eb_head = parse_int_env("HERD_HACHI_EB_HEAD", cfg.eb_head, -1, 1);
     // Runtime routing-control heuristic, not the paper's offline semantic calibration

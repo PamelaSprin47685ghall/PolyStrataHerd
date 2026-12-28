@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <herd/env.hpp>
 
 namespace herd::grouped_moe {
 
@@ -25,56 +26,17 @@ constexpr int kSymTp3FlagStride = 16;        // 16 uint32 = 64B cacheline stride
 // Fail-closed ROCm Sym-TP3 environment parsers:
 //   HERD_ROCM_SYM_TP3: unset / "" / "0" -> false (default OFF); "1" -> true; else stderr + std::abort().
 inline bool sym_tp3_parse_rocm_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    std::fprintf(stderr,
-                 "[herd-sym-tp3] FATAL: invalid HERD_ROCM_SYM_TP3='%s' "
-                 "(expected unset, \"\", \"0\", or \"1\")\n",
-                 v);
-    std::abort();
+    return ::herd::parse_strict_01_env("herd-sym-tp3", "HERD_ROCM_SYM_TP3", v, false);
 }
 
 // Fail-closed BAR2 P2P direct-VRAM mutual-push toggle:
 //   HERD_ROCM_SYM_TP3_P2P: unset / "" / "0" -> false (default OFF); "1" -> true; else stderr + std::abort().
 inline bool sym_tp3_parse_rocm_p2p_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    std::fprintf(stderr,
-                 "[herd-sym-tp3] FATAL: invalid HERD_ROCM_SYM_TP3_P2P='%s' "
-                 "(expected unset, \"\", \"0\", or \"1\")\n",
-                 v);
-    std::abort();
-}
-
-// Fail-closed 2-Bank Split-Phase Ping-Pong toggle:
-//   HERD_ROCM_SYM_TP3_PINGPONG: unset / "" / "1" -> true (default ON when TP3 is active); "0" -> false; else abort.
-inline bool sym_tp3_parse_rocm_pingpong_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-sym-tp3] FATAL: invalid HERD_ROCM_SYM_TP3_PINGPONG='%s' "
-                 "(expected unset, \"\", \"1\", or \"0\")\n",
-                 v);
-    std::abort();
-}
-
-// Fail-closed prefill chunk max rows parser:
-//   HERD_ROCM_SYM_TP3_PF_MAXROWS: unset / "" / "1024" -> 1024 (default); "512" -> 512; else stderr + std::abort().
-inline int sym_tp3_parse_rocm_pf_max_rows_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0') return kSymTp3PrefillMaxRows;
-    if (v[0] == '5' && v[1] == '1' && v[2] == '2' && v[3] == '\0') return 512;
-    if (v[0] == '1' && v[1] == '0' && v[2] == '2' && v[3] == '4' && v[4] == '\0') return 1024;
-    std::fprintf(stderr,
-                 "[herd-sym-tp3] FATAL: invalid HERD_ROCM_SYM_TP3_PF_MAXROWS='%s' "
-                 "(expected unset, \"\", \"512\", or \"1024\")\n",
-                 v);
-    std::abort();
+    return ::herd::parse_strict_01_env("herd-sym-tp3", "HERD_ROCM_SYM_TP3_P2P", v, false);
 }
 
 inline int sym_tp3_prefill_max_rows() noexcept {
-    static const int kMaxRows = sym_tp3_parse_rocm_pf_max_rows_env_value(
-        std::getenv("HERD_ROCM_SYM_TP3_PF_MAXROWS"));
-    return kMaxRows;
+    return kSymTp3PrefillMaxRows;
 }
 
 // Exact non-divisible-by-3 Qwen4-35B-A3B geometry for each rank in {0, 1, 2}.
@@ -126,47 +88,11 @@ struct SymTp3Geometry {
     }
 };
 
-inline bool sym_tp3_qsa_swap_12_enabled() noexcept {
-    static int cached = -1;
-    if (cached >= 0) return cached != 0;
-    const char* v = std::getenv("HERD_ROCM_TP3_QSA_SWAP_12");
-    if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
-        cached = 0;
-    } else if (v[0] == '1' && v[1] == '\0') {
-        cached = 1;
-    } else {
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_TP3_QSA_SWAP_12=\"%s\" (expected 0/1)\n", v);
-        std::abort();
-    }
-    return cached != 0;
-}
-
-inline int sym_tp3_shared_bal_mode() noexcept {
-    static int cached = -1;
-    if (cached >= 0) return cached;
-    const char* v = std::getenv("HERD_ROCM_TP3_SHARED_BAL");
-    if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
-        cached = 0;
-    } else if (v[0] == '1' && v[1] == '\0') {
-        cached = 1;
-    } else if (v[0] == '2' && v[1] == '\0') {
-        cached = 2;
-    } else if (v[0] == 51 && v[1] == 0) {
-        cached = 3;
-    } else {
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_TP3_SHARED_BAL=\"%s\" (expected 0/1/2/3)\n", v);
-        std::abort();
-    }
-    return cached;
-}
-
-inline bool sym_tp3_shared_bal_enabled() noexcept {
-    return sym_tp3_shared_bal_mode() != 0;
-}
+inline bool sym_tp3_qsa_swap_12_enabled() noexcept { return false; }
+inline int sym_tp3_shared_bal_mode() noexcept { return 0; }
+inline bool sym_tp3_shared_bal_enabled() noexcept { return false; }
 
 inline SymTp3Geometry sym_tp3_geometry_for_rank(int rank) noexcept {
-    const int sh_bal_mode = sym_tp3_shared_bal_mode();
-    const bool qsa_swap_12 = sym_tp3_qsa_swap_12_enabled();
     SymTp3Geometry g{};
     if (rank == 0) {
         g.rank = 0;
@@ -183,7 +109,7 @@ inline SymTp3Geometry sym_tp3_geometry_for_rank(int rank) noexcept {
         g.qsa_wo_n_in = 1536;
         g.sh_ff = 256;
         g.sh_off = 0;
-        g.run_shared = (sh_bal_mode != 1);
+        g.run_shared = true;
         g.expert_rem = 1;
         g.router_parity_code = (kSymTp3World << 4) | g.expert_rem;
     } else if (rank == 1) {
@@ -194,22 +120,14 @@ inline SymTp3Geometry sym_tp3_geometry_for_rank(int rank) noexcept {
         g.gdn_k_head_off = 5;
         g.gdn_d_inner = 1280;
         g.gdn_conv_dim = 2560;
-        if (qsa_swap_12) {
-            g.qsa_n_head = 6;
-            g.qsa_n_kv = 1;
-            g.qsa_q_head_off = 10;
-            g.qsa_kv_head_off = 1;
-            g.qsa_wo_n_in = 1536;
-        } else {
-            g.qsa_n_head = 4;
-            g.qsa_n_kv = 2;
-            g.qsa_q_head_off = 6;
-            g.qsa_kv_head_off = 0;
-            g.qsa_wo_n_in = 1024;
-        }
+        g.qsa_n_head = 4;
+        g.qsa_n_kv = 2;
+        g.qsa_q_head_off = 6;
+        g.qsa_kv_head_off = 0;
+        g.qsa_wo_n_in = 1024;
         g.sh_ff = 256;
-        g.sh_off = (sh_bal_mode == 0 || sh_bal_mode == 3) ? 256 : 0;
-        g.run_shared = (sh_bal_mode == 0 || sh_bal_mode == 3);
+        g.sh_off = 256;
+        g.run_shared = true;
         g.expert_rem = 2;
         g.router_parity_code = (kSymTp3World << 4) | g.expert_rem;
     } else if (rank == 2) {
@@ -220,22 +138,14 @@ inline SymTp3Geometry sym_tp3_geometry_for_rank(int rank) noexcept {
         g.gdn_k_head_off = 10;
         g.gdn_d_inner = 1536;
         g.gdn_conv_dim = 3072;
-        if (qsa_swap_12) {
-            g.qsa_n_head = 4;
-            g.qsa_n_kv = 2;
-            g.qsa_q_head_off = 6;
-            g.qsa_kv_head_off = 0;
-            g.qsa_wo_n_in = 1024;
-        } else {
-            g.qsa_n_head = 6;
-            g.qsa_n_kv = 1;
-            g.qsa_q_head_off = 10;
-            g.qsa_kv_head_off = 1;
-            g.qsa_wo_n_in = 1536;
-        }
-        g.sh_ff = (sh_bal_mode == 1) ? 512 : 256;
-        g.sh_off = (sh_bal_mode == 2) ? 256 : 0;
-        g.run_shared = (sh_bal_mode == 1 || sh_bal_mode == 2);
+        g.qsa_n_head = 6;
+        g.qsa_n_kv = 1;
+        g.qsa_q_head_off = 10;
+        g.qsa_kv_head_off = 1;
+        g.qsa_wo_n_in = 1536;
+        g.sh_ff = 256;
+        g.sh_off = 0;
+        g.run_shared = false;
         g.expert_rem = 0;
         g.router_parity_code = (kSymTp3World << 4) | g.expert_rem;
     }
@@ -557,7 +467,7 @@ bool sym_tp3_lmhead_reduce_merge(int rank,
 
 bool sym_tp3_filter_experts_mod3(int32_t* ids, float* wts, int total, int target_rem, void* stream) noexcept;
 
-// Wave A: 0-ULP split-column GDN state update for prefill (HERD_ROCM_GDN_PF_COLS={4,8,16}, default OFF)
+// Wave A: 0-ULP split-column GDN state update for prefill (COLS=8)
 bool rocm_gdn_step_sigmoid_split(float* qkv, float* alpha, float* beta,
                                  const float* dt, const float* a, float* s,
                                  const float* z, const float* o_norm, float* out,

@@ -2,6 +2,7 @@
 
 import os
 import re
+import resource
 import subprocess
 import sys
 
@@ -43,6 +44,8 @@ def available_modules():
 
 
 def main():
+    if hasattr(resource, "RLIMIT_CORE"):
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     exe = sys.argv[1]
     assert exe
     plain = help_with("none")
@@ -57,12 +60,10 @@ def main():
         # Error-prone fail-closed cases first: unknown single or mixed module names.
         ("reject_unknown_single", "batch-copy-draft-missing", {}, False, ("batch-copy-draft-missing",)),
         ("reject_unknown_in_combo", "batch-copy-draft,nonexistent-ortho", {}, False, ("nonexistent-ortho",)),
-        # Baseline single-module & switch matrix (POD=1/0/off, NOCOPY=1, TRACE=1).
+        # Baseline single-module & trace matrix (prefill-over-decode is unconditionally ON).
         ("copy_default", "batch-copy-draft", {}, True, REQUIRED_COPY_SEAMS),
-        ("copy_pod_0", "batch-copy-draft", {"HERD_PREFILL_OVER_DECODE": "0"}, True, REQUIRED_COPY_SEAMS),
-        ("copy_pod_off", "batch-copy-draft", {"HERD_PREFILL_OVER_DECODE": "off"}, True, REQUIRED_COPY_SEAMS),
-        ("copy_pod_1_nocopy_trace", "batch-copy-draft",
-         {"HERD_PREFILL_OVER_DECODE": "1", "HERD_BATCH_COPY_NOCOPY": "1", "HERD_BATCH_COPY_TRACE": "1"},
+        ("copy_trace", "batch-copy-draft",
+         {"HERD_BATCH_COPY_TRACE": "1"},
          True, REQUIRED_COPY_SEAMS),
     ]
 
@@ -76,7 +77,7 @@ def main():
         ("ortho_qwen4_full_stack",
          ["turboquant-kv", "leapquant-v3", "grouped-moe", "batch-copy-draft", "resident-trim", "stable-checkpoint"],
          {"HERD_TQ_KV": "saw4k4v", "HERD_BFLA": "1", "HERD_HACHI": "1", "HERD_LEAP": "1",
-          "HERD_PREFILL_OVER_DECODE": "1", "HERD_YARN_FACTOR": "none"},
+          "HERD_YARN_FACTOR": "none"},
          ("resident-trim.trim",)),
     ]
     for name, mods, env_patch, extra_req in ortho_candidates:

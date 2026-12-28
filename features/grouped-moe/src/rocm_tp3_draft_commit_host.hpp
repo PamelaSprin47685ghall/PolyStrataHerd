@@ -13,11 +13,6 @@ enum class FlagParseStatus : uint8_t {
     kInvalid = 2,
 };
 
-inline constexpr const char* kEnvCommitGraph = "HERD_ROCM_TP3_COMMIT_GRAPH";
-inline constexpr const char* kEnvDraftQsaPair = "HERD_ROCM_TP3_DRAFT_QSA_PAIR";
-inline constexpr const char* kEnvDraftSkipDeadShared = "HERD_ROCM_TP3_DRAFT_SKIP_DEAD_SHARED";
-inline constexpr const char* kEnvDraftParallelPrologue = "HERD_ROCM_TP3_DRAFT_PARALLEL_PROLOGUE";
-
 inline FlagParseStatus parse_strict_bool_flag(const char* raw, bool default_on = true) noexcept {
     if (!raw || raw[0] == '\0') {
         return default_on ? FlagParseStatus::kOn : FlagParseStatus::kOff;

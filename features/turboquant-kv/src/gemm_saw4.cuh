@@ -623,11 +623,7 @@ static inline void launch_gemm_saw4_keys(
     a.count = count;
     a.packed_base = packed_base;
 #if defined(__MUSA_BUILD__)
-    static const bool imma_attn_on = [] {
-        const char* v = std::getenv("HERD_MUSA_IMMA_ATTN");
-        return !(v && v[0] == '0');
-    }();
-    if (imma_attn_on && dim == 256 && !fallback_only && !count && (ldb % 4 == 0) &&
+    if (dim == 256 && !fallback_only && !count && (ldb % 4 == 0) &&
         ((reinterpret_cast<std::uintptr_t>(qg32) & 15u) == 0)) {
         const dim3 igrid((cols + 63) / 64, (m + 63) / 64, kv_heads);
         saw4_prefill_detail::gemm_saw4_keys_imma_musa_kernel<<<igrid, 512, 0, stream>>>(a);

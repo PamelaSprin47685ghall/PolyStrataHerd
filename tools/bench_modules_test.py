@@ -123,7 +123,7 @@ class ArmEnvironment(unittest.TestCase):
                       [cmd[i + 1] for i in range(env_at, len(cmd) - 1) if cmd[i] == "-u"])
         # The four-feature flags and their tuning knobs are scrubbed too.
         for key in ("HERD_HACHI", "HERD_LEAP", "HERD_HACHI_RANK", "HERD_LEAP_WINDOW",
-                    "HERD_BFLA_RATIO", "HERD_HACHI_EB_RATIO", "HERD_HACHI_AUTO_ROUTE",
+                    "HERD_BFLA_RATIO", "HERD_HACHI_EB_KEEP", "HERD_HACHI_AUTO_ROUTE",
                     "HERD_HACHI_SCB_HEAD", "HERD_HACHI_EB_HEAD", "HERD_HACHI_RANK_K", "HERD_HACHI_RANK_V",
                     "HERD_LEAP_PREFILL_COMPACT"):
             self.assertIn(key, [cmd[i + 1] for i in range(env_at, len(cmd) - 1) if cmd[i] == "-u"])

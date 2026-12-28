@@ -69,7 +69,9 @@ CMAKE_VALUE_KEYWORDS = {"OPTION", "DEFAULT", "SUMMARY"}
 # directories (build-cap, build-graph, build-ring, ...), and their generated
 # CMakeFiles/*.cmake reference files that only exist inside that tree. Those are
 # build artifacts, not repository sources, so every walk skips them.
-SKIP_DIRS = {".git", "third_party", "build"}
+# Also skip `materials`, which holds standalone archived reference variants
+# extracted from production sources with zero build/include coupling.
+SKIP_DIRS = {".git", "third_party", "build", "materials"}
 
 
 def skipped_dir(name: str) -> bool:

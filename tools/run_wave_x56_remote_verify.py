@@ -26,7 +26,6 @@ BASELINE_BIN_MD5 = "38bdb73d4b5724c0606aed06d25cfbed"
 EXPECTED_VRAM_MIB = "14196/16335"
 
 SYNC_FILES = [
-    "features/grouped-moe/src/musa_fast_dflash2.hip",
     "features/grouped-moe/src/seams.cpp",
     "features/grouped-moe/src/imma_gr_u4_asym.hip",
     "features/grouped-moe/src/imma_u4_experts.hip",

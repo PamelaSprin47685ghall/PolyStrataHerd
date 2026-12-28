@@ -19,7 +19,7 @@ export HERD_SEAM_TRACE="${HERD_SEAM_TRACE:-1}"
 #   3. HachiWare decode (MIN_KEYS=512, EB_KEEP=0.18, RANK=32/48, SINK=32, RECENT=64 -> ~+0.060 nats)
 #   4. LeapQuant V3 GDN compact state (RANK=4, WINDOW=4 -> ~0.044 nats)
 # Plus grouped-moe (measured +10.6% on Qwen4 batch=4 at 165.9 vs 150.0 tok/s),
-# batch-copy-draft (HERD_PREFILL_OVER_DECODE=1), resident-trim, stable-checkpoint.
+# batch-copy-draft (prefill-over-decode unconditional), resident-trim, stable-checkpoint.
 # Vision runs on CPU (0 MiB VRAM) with --vram-reserve-mib 256 so all 10,496/10,496 routed experts fit in VRAM.
 # Context is native 1M (1048576), so YaRN scaling is disabled.
 export HERD_MODULES="${HERD_MODULES:-turboquant-kv,leapquant-v3,grouped-moe,batch-copy-draft,resident-trim,stable-checkpoint}"
@@ -40,7 +40,6 @@ export HERD_HACHI_RECENT="${HERD_HACHI_RECENT:-64}"
 export HERD_LEAP="${HERD_LEAP:-1}"
 export HERD_LEAP_RANK="${HERD_LEAP_RANK:-4}"
 export HERD_LEAP_WINDOW="${HERD_LEAP_WINDOW:-4}"
-export HERD_PREFILL_OVER_DECODE="${HERD_PREFILL_OVER_DECODE:-1}"
 export HERD_YARN_FACTOR="${HERD_YARN_FACTOR:-none}"
 
 export PYTHONPATH="$ROOT/third_party/upstream/terminal${PYTHONPATH:+:$PYTHONPATH}"

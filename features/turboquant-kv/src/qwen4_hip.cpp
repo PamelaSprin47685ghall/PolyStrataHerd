@@ -1,4 +1,5 @@
 #include "qwen4_hip.hpp"
+#include <herd/env.hpp>
 
 #if defined(STRATA_USE_HIP)
 
@@ -266,15 +267,14 @@ const herd::hachi::Config& hachi_cfg() {
         // Match Sage VMM batch sealing floor (>= 16384) unless the user/test explicitly sets
         // HERD_HACHI_MIN_KEYS. Below 4K keys, dense SAW4 fits in L2 (~0.67 MB @ 1280 keys) and
         // Hachi SVD + 3-stage decode is net negative while Qwen4 QSA takes over past 2048.
-        const char* env_min = std::getenv("HERD_HACHI_MIN_KEYS");
-        if (!env_min || !*env_min) cfg.min_seal_keys = std::max(16384, cfg.min_seal_keys);
+        if (!herd::env_str("HERD_HACHI_MIN_KEYS")) cfg.min_seal_keys = std::max(16384, cfg.min_seal_keys);
         return cfg;
     }();
     return c;
 }
 
 bool trace_on() {
-    static const bool on = std::getenv("HERD_SEAM_TRACE") != nullptr;
+    static const bool on = herd::seam_trace_enabled();
     return on;
 }
 

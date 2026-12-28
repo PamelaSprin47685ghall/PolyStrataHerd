@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <functional>
 
+#include <herd/env.hpp>
 #include <herd/patch.hpp>
 #include "engine.hpp"
 #include "qwen35.hpp"
@@ -92,23 +93,17 @@ void (*original_session)(void*, Engine*, Tokens*, const void*, int) = nullptr;
 std::unique_ptr<Engine> (*original_open)(const strata::poly::Options&) = nullptr;
 
 std::unique_ptr<Engine> open_engine(const strata::poly::Options& o) {
-    const char* nocopy = std::getenv("HERD_BATCH_COPY_NOCOPY");
-    const bool disabled = nocopy && std::strcmp(nocopy, "1") == 0;
-    const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
-    const bool env_mtp = batch_mtp_env && std::strcmp(batch_mtp_env, "1") == 0;
+    const bool env_mtp = herd::env_flag_01("STRATA_BATCH_MTP", false);
 #if defined(STRATA_USE_HIP)
-    const char* rocm_tp2_env = std::getenv("HERD_ROCM_SYM_TP2");
-    const bool rocm_sym_tp2 = rocm_tp2_env && rocm_tp2_env[0] == '1' && rocm_tp2_env[1] == '\0';
-    const char* rocm_pp_env = std::getenv("HERD_ROCM_SYM_PP");
-    const bool rocm_sym_pp = rocm_pp_env && rocm_pp_env[0] == '1' && rocm_pp_env[1] == '\0';
-    const char* rocm_tp3_env = std::getenv("HERD_ROCM_SYM_TP3");
-    const bool rocm_sym_tp3 = rocm_tp3_env && rocm_tp3_env[0] == '1' && rocm_tp3_env[1] == '\0';
+    const bool rocm_sym_tp2 = herd::rocm_sym_tp2_enabled_env();
+    const bool rocm_sym_pp = herd::rocm_sym_pp_enabled_env();
+    const bool rocm_sym_tp3 = herd::rocm_sym_tp3_enabled_env();
 #else
     constexpr bool rocm_sym_tp2 = false;
     constexpr bool rocm_sym_pp = false;
     constexpr bool rocm_sym_tp3 = false;
 #endif
-    if (!disabled && !rocm_sym_tp2 && !rocm_sym_pp && !rocm_sym_tp3 && o.batch > 0 && o.window > 1 && o.draft && !o.batch_mtp && !env_mtp &&
+    if (!rocm_sym_tp2 && !rocm_sym_pp && !rocm_sym_tp3 && o.batch > 0 && o.window > 1 && o.draft && !o.batch_mtp && !env_mtp &&
         o.draft_model.empty() && o.layer_split.empty()) {
         const strata::poly::Shards file(o.model);
         const auto* arch = file.get("general.architecture");
@@ -149,18 +144,7 @@ bool (*original_parse_gen)(const std::string&, long long&, SamplingLayout&, int3
 constexpr size_t co_read_offset = 0x48e8, co_done_offset = 0x4900, pieces_offset = 0x48a0;
 
 bool trace_enabled() {
-    const char* v = std::getenv("HERD_BATCH_COPY_TRACE");
-    return v && std::strcmp(v, "1") == 0;
-}
-
-bool prefill_over_decode_enabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("HERD_PREFILL_OVER_DECODE");
-        if (!v || !*v) return true; // default ON
-        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 &&
-               std::strcmp(v, "false") != 0 && std::strcmp(v, "none") != 0;
-    }();
-    return enabled;
+    return herd::env_flag_01("HERD_BATCH_COPY_TRACE", false);
 }
 
 thread_local bool in_prefill_over_decode = false;
@@ -241,10 +225,8 @@ std::span<std::byte> contiguous_slots(const void* vec, int n);
 // Prefill and Decode are strictly non-overlapping in time under prefill-over-decode.
 // This allows memory union sharing across prefill working scratch and decode buffers.
 struct PrefillGuard {
-    const bool active;
     int paused_slots = 0;
-    PrefillGuard() : active(prefill_over_decode_enabled()) {
-        if (!active) return;
+    PrefillGuard() {
         in_prefill_over_decode = true;
         const void* slot_vec = serving && serving->slot_vector ? serving->slot_vector : prefill_slot_vector;
         const Engine* eng = serving && serving->engine ? serving->engine : configured.engine;
@@ -256,15 +238,14 @@ struct PrefillGuard {
                 if (sl.active()) ++paused_slots;
             }
         }
-        if (std::getenv("HERD_SEAM_TRACE")) {
+        if (herd::seam_trace_enabled()) {
             std::fprintf(stderr, "[herd] prefill over decode: prefill active (paused %d decode slot(s))\n",
                          paused_slots);
         }
     }
     ~PrefillGuard() {
-        if (!active) return;
         in_prefill_over_decode = false;
-        if (std::getenv("HERD_SEAM_TRACE")) {
+        if (herd::seam_trace_enabled()) {
             std::fprintf(stderr, "[herd] prefill over decode: prefill complete, resuming decode\n");
         }
     }
@@ -374,17 +355,14 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
     if (!co_engine || configured.session != self || !herd::batch_copy::text_only(ids.data(), ids.size())) {
         // Image prompts bypass batch-copy co-read while still honoring
         // prefill-over-decode preemption.
-        return run(prefill_over_decode_enabled() ? nullptr : between);
+        return run(nullptr);
     }
     auto* session_bytes = static_cast<std::byte*>(self);
     const auto& co = *reinterpret_cast<const std::vector<Engine::CoRead>*>(session_bytes + co_read_offset);
     if (co.empty()) {
-        if (prefill_over_decode_enabled()) {
-            // Prefill over decode: do not pass between to original_generate,
-            // so prefill runs at full engine capacity without interleaved decode steps.
-            return run(nullptr);
-        }
-        return run(between);
+        // Prefill over decode: do not pass between to original_generate,
+        // so prefill runs at full engine capacity without interleaved decode steps.
+        return run(nullptr);
     }
     auto& e = *co_engine;
     if (herd::batch_copy::co_read_on_device(e)) {
@@ -399,7 +377,7 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
         struct Restore { Engine& e; int slot; ~Restore() { e.hold(slot); } } restore{e, home};
         const int64_t calls = (int64_t(ids.size()) + e.max_rows() - 1) / e.max_rows();
         put(session_bytes, pieces_offset, int(calls));
-        auto result = run(prefill_over_decode_enabled() ? nullptr : between);
+        auto result = run(nullptr);
         if (std::strcmp(result.finish, "cancel") == 0) return result;
         const std::function<bool(int, int)> keep_reading = [&](int, int) { return !stop.load(); };
         std::vector<const int32_t*> toks(requested.size());
@@ -499,13 +477,10 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
     // The audited first callback runs only after a successful piece. Keep the
     // native cancellation/BYIELD handling but never let a later empty BCO
     // piece discard an earlier success.
-    Between tracked = [&](int64_t at) {
+    Between tracked = [&](int64_t) {
         complete |= get<bool>(self, co_done_offset);
-        if (prefill_over_decode_enabled()) {
-            // Prefill over decode: do not invoke (*between)(at), preventing decode step interleaving
-            return true;
-        }
-        return (*between)(at);
+        // Prefill over decode: do not invoke (*between)(at), preventing decode step interleaving
+        return true;
     };
     // A qualified cohort fits the native max_read guard. Do not fragment the
     // lead into a second pass or decode existing requests before this cohort's
@@ -521,40 +496,10 @@ Result generate(void* self, const Tokens& ids, const void* pictures, int32_t pad
 }
 
 #if defined(__MUSA_BUILD__)
-// Wave DF2-DUAL C2: fail-closed opt-in HERD_MUSA_DF2_DUAL (default OFF; invalid values
-// abort). Parsing is duplicated in grouped-moe seams.cpp (TU boundary, no shared
-// header in scope); the run-time loop is musa_sym_pp_bgen_df2_tiktok there.
-bool musa_df2_dual_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_DF2_DUAL");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-batch-copy] FATAL: invalid HERD_MUSA_DF2_DUAL='%s' "
-                     "(expected unset, '', '0', or '1'); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
-
 bool musa_dual_batch_mtp_enabled(const Engine* e0) noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("HERD_MUSA_BATCH_MTP");
-        return !(v && v[0] == '0');
-    }();
-    if (!on || !e0 || !e0->opt_.batch_mtp || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
+    if (!e0 || !e0->opt_.batch_mtp || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
     const Engine* e1 = e0->next_.get();
     if (!e1 || e1->next_ || e1->device_ != 1 || !e1->hn_) return false;
-    // Wave DF2-DUAL: with HERD_MUSA_DF2_DUAL=1 a DF2 block_guess_ e1 (draft_==false)
-    // passes this gate; default OFF keeps the legacy shape bit-identical.
-    const bool df2_dual = musa_df2_dual_enabled();
-    if (df2_dual && e1->block_guess_ && !e0->block_guess_) {
-        // DF2 dual beat loop is dispatched separately by grouped-moe; MTP
-        // guesses must stay off for the DF2 shape so a declined DF2 gate falls
-        // back to the generic no-draft path instead of the MTP TikTok path.
-        return false;
-    }
     if (!e1->draft_ || e0->draft_ || e0->block_guess_ || e1->block_guess_ ||
         !e0->batch_heads() || !e1->batch_heads()) return false;
     if (e0->opt_.window < 2 || e1->opt_.window < 2) return false;
@@ -565,13 +510,9 @@ bool musa_dual_batch_mtp_enabled(const Engine* e0) noexcept {
 #elif defined(STRATA_USE_HIP)
 bool rocm_sym_tp2_batch_mtp_enabled(const Engine* e0) noexcept {
     static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_ROCM_SYM_TP2");
-        const char* pp = std::getenv("HERD_ROCM_SYM_PP");
-        const char* tp3 = std::getenv("HERD_ROCM_SYM_TP3");
-        const bool tp2_on = v && v[0] == '1' && v[1] == '\0';
-        const bool pp_on = pp && pp[0] == '1' && pp[1] == '\0';
-        const bool tp3_on = tp3 && tp3[0] == '1' && tp3[1] == '\0';
-        return tp2_on && !pp_on && !tp3_on;
+        return herd::rocm_sym_tp2_enabled_env() &&
+               !herd::rocm_sym_pp_enabled_env() &&
+               !herd::rocm_sym_tp3_enabled_env();
     }();
     if (!on || !e0 || !e0->opt_.batch_mtp || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
     const Engine* e1 = e0->next_.get();
@@ -585,13 +526,9 @@ bool rocm_sym_tp2_batch_mtp_enabled(const Engine* e0) noexcept {
 
 bool rocm_sym_pp_batch_mtp_enabled(const Engine* e0) noexcept {
     static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_ROCM_SYM_PP");
-        const char* tp2 = std::getenv("HERD_ROCM_SYM_TP2");
-        const char* tp3 = std::getenv("HERD_ROCM_SYM_TP3");
-        const bool pp_on = v && v[0] == '1' && v[1] == '\0';
-        const bool tp2_on = tp2 && tp2[0] == '1' && tp2[1] == '\0';
-        const bool tp3_on = tp3 && tp3[0] == '1' && tp3[1] == '\0';
-        return pp_on && !tp2_on && !tp3_on;
+        return herd::rocm_sym_pp_enabled_env() &&
+               !herd::rocm_sym_tp2_enabled_env() &&
+               !herd::rocm_sym_tp3_enabled_env();
     }();
     if (!on || !e0 || !e0->opt_.batch_mtp || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
     const Engine* e1 = e0->next_.get();
@@ -605,13 +542,9 @@ bool rocm_sym_pp_batch_mtp_enabled(const Engine* e0) noexcept {
 
 bool rocm_sym_tp3_batch_mtp_enabled(const Engine* e0) noexcept {
     static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_ROCM_SYM_TP3");
-        const char* tp2 = std::getenv("HERD_ROCM_SYM_TP2");
-        const char* pp = std::getenv("HERD_ROCM_SYM_PP");
-        const bool tp3_on = v && v[0] == '1' && v[1] == '\0';
-        const bool tp2_on = tp2 && tp2[0] == '1' && tp2[1] == '\0';
-        const bool pp_on = pp && pp[0] == '1' && pp[1] == '\0';
-        return tp3_on && !tp2_on && !pp_on;
+        return herd::rocm_sym_tp3_enabled_env() &&
+               !herd::rocm_sym_tp2_enabled_env() &&
+               !herd::rocm_sym_pp_enabled_env();
     }();
     if (!on || !e0 || !e0->opt_.batch_mtp || !e0->split_ || !e0->next_ || e0->device_ != 0) return false;
     const Engine* e1 = e0->next_.get();
@@ -662,9 +595,7 @@ int serve(void* self) {
     } prefill_scope;
     prefill_session = self;
     Engine* e = configured.engine;
-    const char* nocopy = std::getenv("HERD_BATCH_COPY_NOCOPY");
-    const int width = nocopy && std::strcmp(nocopy, "1") == 0 ? 0 :
-        herd::batch_copy::width(configured.lookup, e->max_window());
+    const int width = herd::batch_copy::width(configured.lookup, e->max_window());
     const bool lean = herd::batch_copy::lean_decode(*e);
     const bool generic = herd::batch_copy::generic_decode(*e);
     if (!eligible(*e)) {

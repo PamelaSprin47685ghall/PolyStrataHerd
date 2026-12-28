@@ -52,16 +52,16 @@ def regression_matrix(exe, model, has_yarn):
         ("hachi_cohort_unset_eb", "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe",
          "saw4k4v", "hachi-cohort-eb", {**hachi_common, "HERD_LEAP": "1"}, False, False),
         ("rewind_bfla_hachi", "turboquant-kv", "saw4k4v", "rewind-ext",
-         {**hachi_common, **bfla_common, "HERD_BFLA_RECENT": "0", "HERD_HACHI_EB_RATIO": "0.25"},
+         {**hachi_common, **bfla_common, "HERD_BFLA_RECENT": "0", "HERD_HACHI_EB_KEEP": "0.25"},
          False, False),
         ("hachi_batch_graph_unset_eb", "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe",
          "saw4k4v", "hachi-batch-graph", {**hachi_common, "HERD_LEAP": "1"}, True, True),
         ("hachi_batch_graph_no_bcd", "turboquant-kv,leapquant-v3",
-         "saw4k4v", "hachi-batch-graph", {**hachi_common, "HERD_LEAP": "1", "HERD_HACHI_EB_RATIO": "0.75"},
+         "saw4k4v", "hachi-batch-graph", {**hachi_common, "HERD_LEAP": "1", "HERD_HACHI_EB_KEEP": "0.75"},
          True, True),
         ("hachi_bfla_batch_turbo4k3v_graph", "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe",
          "turbo4k3v", "hachi-batch-graph", {**hachi_common, **bfla_common, "HERD_LEAP": "1",
-                                            "HERD_HACHI_EB_RATIO": "0.25"}, True, True),
+                                            "HERD_HACHI_EB_KEEP": "0.25"}, True, True),
     ]
     base_hachi_off = parse_rows(
         run_raw(exe, model, "turboquant-kv", "saw4k4v", "hachi-batch-eager").stdout, "logits ")
@@ -88,14 +88,14 @@ def regression_matrix(exe, model, has_yarn):
 
     if has_yarn:
         y = {"HERD_YARN_FACTOR": "4", "HERD_YARN_EXT_FACTOR": "0"}
-        yarn_hachi = {**hachi_common, "HERD_HACHI_EB_RATIO": "0.25", **y}
+        yarn_hachi = {**hachi_common, "HERD_HACHI_EB_KEEP": "0.25", **y}
         try:
             ref = parse_rows(run_raw(exe, model, "yarn-rope,turboquant-kv", "saw4k4v",
                                      "yarn-hachi-eager", **y).stdout, "logits ")
             cand = parse_rows(run_raw(exe, model, "yarn-rope,turboquant-kv", "saw4k4v",
                                       "yarn-hachi-graph", **yarn_hachi).stdout, "logits ")
             no_yarn = parse_rows(run_raw(exe, model, "turboquant-kv", "saw4k4v", "yarn-hachi-eager",
-                                         **{**hachi_common, "HERD_HACHI_EB_RATIO": "0.25"}).stdout, "logits ")
+                                         **{**hachi_common, "HERD_HACHI_EB_KEEP": "0.25"}).stdout, "logits ")
             eager = parse_rows(run_raw(exe, model, "yarn-rope,turboquant-kv", "saw4k4v",
                                        "yarn-hachi-eager", **yarn_hachi).stdout, "logits ")
             err_vs_yarn = rel_l2(ref, cand)
@@ -152,37 +152,37 @@ def hachi_saw4_invariants_matrix(exe, tmp, has_yarn=False):
     cases = [
         # Error-prone adversarial orthogonal combinations first:
         ("saw4_batch_inplace_restore_graph", "saw4k4v", m16, "batch_inplace_restore", 2, True, 512,
-         full_mods, {**full_sw, "HERD_HACHI_EB_RATIO": "0.25"},
+         full_mods, {**full_sw, "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0,), cmp_eager=True, cmp_nohachi_delta=1e-5)),
         ("turbo4k3v_batch_inplace_restore_graph", "turbo4k3v", m16, "batch_inplace_restore", 2, True, 512,
-         full_mods, {**full_sw, "HERD_HACHI_EB_RATIO": "0.25"},
+         full_mods, {**full_sw, "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0,), cmp_eager=True)),
         ("saw4_batch_asym_seal_full_stack", "saw4k4v", m16, "batch_asym_seal", 2, True, 512,
-         full_mods, {**full_sw, "HERD_HACHI_EB_RATIO": "0.25"},
+         full_mods, {**full_sw, "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0,), cmp_eager=True, cmp_eval_slot0=True, cmp_nohachi_delta=1e-5)),
         ("turbo3v_batch_asym_qsa_graph", "turbo3v", m160, "batch_asym_qsa", 2, True, 1024,
          "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe",
-         {**hachi_base, **bfla_base, "HERD_LEAP": "1", "HERD_HACHI_EB_RATIO": "0.25"},
+         {**hachi_base, **bfla_base, "HERD_LEAP": "1", "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0,), cmp_eager=True)),
         ("saw4_batch_asym_img_hachi_graph", "saw4k4v", m16, "batch_asym_img_hachi", 2, True, 512,
          "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe",
-         {**hachi_base, "HERD_LEAP": "1", "HERD_HACHI_EB_RATIO": "0.25"},
+         {**hachi_base, "HERD_LEAP": "1", "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0,), cmp_eager=True, cmp_eval_slot1=True)),
         ("saw4_window_keep1_cross_full_stack", "saw4k4v", m16, "window_keep1_cross", 0, True, 512,
-         full_mods, {**full_sw, "HERD_HACHI_EB_RATIO": "0.25"},
+         full_mods, {**full_sw, "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0,), cmp_eager=True)),
         ("turbo4k3v_qsa_cross_full_stack", "turbo4k3v", m160, "qsa_cross", 0, True, 1024,
-         full_mods, {**full_sw, "HERD_HACHI_EB_RATIO": "0.25"},
+         full_mods, {**full_sw, "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0, 2), cmp_eager=True)),
         # Baseline covered invariants:
         ("split_obs_adaptive", "saw4k4v", m16, "split_obs", 0, False, 512, "turboquant-kv",
          hachi_base, dict(need_obs=True, max_eb_ratio=0.55, need_visits=(0,))),
         ("qsa_cross_graph", "saw4k4v", m160, "qsa_cross", 0, True, 1024, "turboquant-kv",
-         {**hachi_base, "HERD_HACHI_EB_RATIO": "0.25"},
+         {**hachi_base, "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0, 2), cmp_eager=True, cmp_nohachi=0.05)),
         ("batch_cross_seal_graph_no_bcd", "saw4k4v", m16, "batch_cross", 2, True, 512,
          "turboquant-kv,leapquant-v3",
-         {**hachi_base, "HERD_LEAP": "1", "HERD_HACHI_EB_RATIO": "0.25"},
+         {**hachi_base, "HERD_LEAP": "1", "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0,), cmp_eager=True, cmp_nohachi_delta=1e-5)),
         ("batch_cross_seal_graph_with_bcd", "saw4k4v", m16, "batch_cross", 2, True, 512,
          "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe",
@@ -190,13 +190,13 @@ def hachi_saw4_invariants_matrix(exe, tmp, has_yarn=False):
          dict(need_visits=(0,), cmp_eager=True, cmp_nohachi_delta=1e-5)),
         ("batch_stagger_asym_graph", "saw4k4v", m16, "batch_stagger", 2, True, 512,
          "turboquant-kv,leapquant-v3,batch-copy-draft,grouped-moe",
-         {**hachi_base, "HERD_LEAP": "1", "HERD_HACHI_EB_RATIO": "0.25"},
+         {**hachi_base, "HERD_LEAP": "1", "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0,), cmp_eager=True, cmp_eval_slot0=True, cmp_nohachi_delta=1e-5)),
         ("graph_window_loadstate", "saw4k4v", m16, "window_loadstate", 0, True, 512, "turboquant-kv",
-         {**hachi_base, "HERD_HACHI_EB_RATIO": "0.25"},
+         {**hachi_base, "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0,), cmp_eager=True)),
         ("sealed_partial_restore_copy", "saw4k4v", m16, "partial_copy", 2, True, 512, "turboquant-kv",
-         {**hachi_base, "HERD_HACHI_EB_RATIO": "0.25"},
+         {**hachi_base, "HERD_HACHI_EB_KEEP": "0.25"},
          dict(need_visits=(0,), cmp_eager=True)),
     ]
 
@@ -261,7 +261,7 @@ def cold_vmm(exe):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("HERD_", "STRATA_"))}
         env.update(HERD_MODULES="turboquant-kv", HERD_TQ_KV="saw4k4v", HERD_SEAM_TRACE="1",
                    HERD_HACHI="1", HERD_HACHI_MIN_KEYS="8192", HERD_HACHI_SINK="16",
-                   HERD_HACHI_RECENT="32", HERD_HACHI_RANK="8", HERD_HACHI_EB_RATIO="0.125",
+                   HERD_HACHI_RECENT="32", HERD_HACHI_RANK="8", HERD_HACHI_EB_KEEP="0.125",
                    HERD_HACHI_AUTO_ROUTE="0")
         outputs = []
         for setting in ("0", "1"):
@@ -290,7 +290,7 @@ def cold_vmm(exe):
             for setting in ("0", "1"):
                 res = run_hachi_saw4(exe, mpath, spec, 0, False, max_ctx, "turboquant-kv",
                                      HERD_HACHI="1", HERD_HACHI_MIN_KEYS="8192", HERD_HACHI_SINK="16",
-                                     HERD_HACHI_RECENT="32", HERD_HACHI_RANK="8", HERD_HACHI_EB_RATIO="0.25",
+                                     HERD_HACHI_RECENT="32", HERD_HACHI_RANK="8", HERD_HACHI_EB_KEEP="0.25",
                                      HERD_HACHI_AUTO_ROUTE="0", HERD_QWEN4_HACHI_VMM=setting)
                 rel = [l for l in res.stderr.splitlines() if "Qwen4 VMM cold KV released" in l]
                 assert bool(rel) == (setting == "1"), (name, setting, rel, res.stderr)

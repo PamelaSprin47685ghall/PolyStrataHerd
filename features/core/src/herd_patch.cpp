@@ -3,6 +3,7 @@
 // Compiled twice: once into herd_core (libraries only), once into herd-probe with
 // HERD_PROBE_MAIN (adds the smoke test). The probe therefore exercises the
 // runtime that ships.
+#include <herd/env.hpp>
 #include <herd/patch.hpp>
 
 #include <atomic>
@@ -147,7 +148,7 @@ void fail_module(const char * name, const char * why) {
 }
 
 bool trace_enabled() {
-    static const bool enabled = std::getenv("HERD_SEAM_TRACE") != nullptr;
+    static const bool enabled = herd::seam_trace_enabled();
     return enabled;
 }
 

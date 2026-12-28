@@ -7,20 +7,12 @@
 namespace herd::grouped_moe {
 namespace {
 
-inline bool rocm_u4_pf_tile64_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* v = std::getenv("HERD_ROCM_U4_PF_TILE64");
+inline constexpr bool rocm_u4_pf_tile64_enabled() noexcept {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-        if (!v || !*v) return true;
+    return true;
 #else
-        if (!v || !*v) return false;
+    return false;
 #endif
-        if (v[0] == '0' && !v[1]) return false;
-        if (v[0] == '1' && !v[1]) return true;
-        std::fprintf(stderr, "[herd-rocm] FATAL: invalid HERD_ROCM_U4_PF_TILE64='%s' (expected 0 or 1)\n", v);
-        std::abort();
-    }();
-    return enabled;
 }
 
 #if defined(__HIPCC__) && defined(__HIP_PLATFORM_AMD__)

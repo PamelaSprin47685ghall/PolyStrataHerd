@@ -69,34 +69,23 @@ In-scope models: **Qwen4**, **Sage / Qwen35**, **Inkling2** (obsolete **LFM2** e
 
 ### MUSA MTT S80 x2 (`mp_21`) — `B=2` 0-ULP SOTA (`X101 + X103`)
 
+All verified `X101 + X103` winning paths (including `MULSIG_4096_X101_4BAR`, `ROUTER_128CTA=2`, `LOAD_PINNED`, `PLE_CONV_BAR_FIX`, `GPU1_HN_COPY_KERNEL`, `MOE_DEDUP_SUBR2`, `GDN_SEQS4_{R2,FIXED2}`, and `GR_*`/`MOE_*` winners) are compiled in as the single-branch `__MUSA_BUILD__` production defaults, and regressed/retired branches (including `WO_PERHEAD128`, `B2_SUFFIX_MTP`, `DFlash-2`, and the `GDN_VSPLIT_WO` hardware hazard) have been stripped and archived in `materials/stripped-perf-variants/`. Only regime/functional config and driver knobs remain:
+
 ```sh
 # CLI: --layer-split 22 --lookup 3
-HERD_MODULES=grouped-moe HERD_MUSA_B2_SUFFIX_MTP=0 HERD_MUSA_QSA_FP16_WAVE_CAP=0 HERD_MUSA_DEFER_MAX_NXT=1 \
+HERD_MODULES=grouped-moe HERD_MUSA_DEFER_MAX_NXT=1 \
 HERD_MUSA_DRAFT_VOCAB_MAP=/tmp/x67_bench/qwen4_bilingual_32k.bin HERD_MUSA_DRAFT_VOCAB_K=32768 \
-HERD_MUSA_GR_DOWN_128CTA_TILE=1 HERD_MUSA_GR_PREP_T512=1 HERD_MUSA_MOE_COMBINE_128CTA=1 \
-HERD_MUSA_MOE_DEDUP_INLINE_ROUTE=1 HERD_MUSA_ROUTER_128CTA=2 HERD_MUSA_GR_NOQ_SMEM4K=1 \
-HERD_MUSA_WO_PERHEAD128=0 HERD_MUSA_GR_UP_F32M_V2=1 HERD_MUSA_MOE_DOWN_BATCH_RED=1 \
-HERD_MUSA_U3_LMHEAD_PERSIST128=1 HERD_MUSA_GR_NOQ_VEC4=1 HERD_MUSA_QUANT_R2_U32=1 \
-HERD_MUSA_LOAD_PINNED=1 HERD_MUSA_PLE_CONV_BAR_FIX=1 HERD_MUSA_GPU1_HN_COPY_KERNEL=1 \
 MUSA_INFLIGHT_SUBMISSION_LIMIT=64 MUSA_DISABLE_TEMP_REGION_LIMIT=1 MUSA_CDM_PREFETCH=1
 ```
 
-- **Post-X101 0-ULP opt-in**: `HERD_MUSA_MULSIG_4096_X101_4BAR=1` (`T112 -13.3 us/beat` on 128-tok; default OFF, fail-closed `0|1`, `imma_u4_experts.hip:30283`).
-- **`B=16`**: historical `339-345 tok/s` (`06069a6` / §7.16); `/tmp/b16_opt` logs absent locally; `/tmp/run_x148b_part2.py` candidates (`HERD_MUSA_QUANT_R16_U32=1`, `HERD_MUSA_MOE_R16_SUBR4_DN1P=1`, `HERD_MUSA_MOE_R16_SH_IMMA1X=1`) are experimental, NOT promoted defaults.
-- **Do NOT enable**: `HERD_MUSA_GR_DOWN_PRESCALE_R2=1` (`pfx=[11,2]`), `HERD_MUSA_GDN_PREQUANT_1PASS_4K_R2=1` (`+120.4 us`), `HERD_MUSA_MIXED4_1PASS_4K_R2=1` (`+55.9 us`).
-- **Forbidden**: `HERD_MUSA_GDN_VSPLIT_WO=2` (fail-closed `abort()`; GPU1 VRAM leak/hang), `MUSA_MEMCPY_PATH`, `MUSA_GRAPH_USERQ=1`, `MUSA_BLOCK_DISTRIBUTION_MODE=0`, `MUSA_LOG=64` + `kill -TERM`.
-- **Local source defaults vs overrides & fail-closed parsers**: `HERD_MODULES` unset->`nullptr` (`herd_patch.cpp:636`); `HERD_MUSA_WO_PERHEAD128` **default ON** (`0|1`, `abort()`, `seams_qwen4.cpp:397`, **must pass `=0`**); `HERD_MUSA_GDN_VSPLIT_GATE_IN_SPLITV` default ON (`0|1`, `abort()`, `seams_qwen4.cpp:381`); `HERD_MUSA_QUANT_R2_U32` default ON locally (`imma_repack.hip`, `=0` opt-out + `abort()`); `HERD_MUSA_LOAD_PINNED` default OFF, fail-closed `0|1` (`musa_weight_upload.hpp:23`); `HERD_MUSA_MOE_COMBINE_128CTA` (`grouped.hip:3948`), `HERD_MUSA_PLE_CONV_BAR_FIX` / `WO_PERHEAD128_R16` / `GDN_HEAD32_STAGED_R2` (`seams_qwen4.cpp:412,365,526`) default OFF fail-closed `0|1`; `HERD_MUSA_ROUTER_128CTA` (`imma_repack.hip:7515`) fail-closed `0|2`; `HERD_MUSA_GDN_VSPLIT_WO` (`seams_qwen4.cpp:344`) default `0`, `"4"` opt-in, `"2"` aborts, others return `0`; `HERD_MUSA_GPU1_HN_COPY_KERNEL` (`musa_sym_pp.hip:4245`) default OFF `strcmp=="1"` no abort; `HERD_MUSA_DEFER_MAX_NXT` **absent in local `features/`**; `MUSA_*` vars are external `libmusa.so.5.2.0` driver vars (0 `getenv` hits in `features/`).
+- **Forbidden driver env vars**: `MUSA_MEMCPY_PATH`, `MUSA_GRAPH_USERQ=1`, `MUSA_BLOCK_DISTRIBUTION_MODE=0`, `MUSA_LOG=64` + `kill -TERM`.
+- **Stripped & archived variants**: Historical A/B toggles, retired DFlash-2 / legacy Wave E TP2 implementations, falsified kernels, and the `GDN_VSPLIT_WO` hazard branch are preserved verbatim with provenance metadata under `materials/stripped-perf-variants/` (decoupled from production builds).
 
 ### ROCm RX 6800 x3 TP3 (`gfx1030`, `.71`) — `#tp3-final` 5-axis `11111`
 
 Kernel `7.0.14-navi21-x99-highbar-dma-limit`, `--layer-split 14,27`, MD5 `186def836841b00d529ab1c4d2d92de2` (SHA256 `8833261d8c25110efda30de2acd951a4be473134e96a7ea722ec1bd1d7a09553`), Coherent-Host Direct All-to-All (`fmt_attn=fp16, fmt_moe=fp16, pingpong=1, pf_tiktok=0, p2p=0`). Dual-req wall `5479.82 ms`, `2650.38 body rows/s` (§5.74; §5.77 sensitivity crosses 80%).
 
-```sh
-HERD_ROCM_TP3_SHARED_BAL=0 HERD_ROCM_TP3_EXP_ROT=0 HERD_ROCM_U4_PF_TILE64=1 HERD_ROCM_GDN_R4_COMPACT=1 \
-HERD_ROCM_QSA_TOPK=1 HERD_ROCM_QSA_ATTEND=1 HERD_ROCM_SYM_TP3_PF_MAXROWS=1024 HERD_ROCM_MOE_PF_COMPACT_GRID=1 \
-HERD_ROCM_SYM_TP3_PREFILL_CTAS=16 HERD_ROCM_TP3_GR_U8=1 HERD_ROCM_TP3_PAIR_ROOM=1 \
-HERD_ROCM_TP3_ROUTE_TOP8=1 HERD_ROCM_TP3_ROUTE_PLAN=1 HERD_ROCM_TP3_QSA_PAIR=1
-```
+All `#tp3-final` winning HIP paths (`U4_PF_TILE64`, `GDN_R4_COMPACT`, `QSA_TOPK`, `QSA_ATTEND`, `SYM_TP3_PF_MAXROWS=1024`, `MOE_PF_COMPACT_GRID`, `SYM_TP3_PREFILL_CTAS=16`, `TP3_GR_U8`, `TP3_PAIR_ROOM`, `TP3_ROUTE_{TOP8,PLAN}`, `TP3_QSA_PAIR`, Draft+Commit flags, `WO_R16_MODE=2`, `MOE_R16_SUBR=4`, `U4_C64_R8_2048=2048`) are compiled in as the single-branch HIP production defaults, and rejected Wave 2 / SoftOpt / R4 opt-ins have been stripped to `materials/stripped-perf-variants/`. Enable TP3 with `HERD_ROCM_SYM_TP3=1` (while `HERD_ROCM_SYM_TP3_P2P` stays default `0`, fail-closed).
 
 The former `scripts/tp3-p2p-patches/` overlays have been merged into `features/grouped-moe/src/musa_sym_tp3.{hpp,hip}` and `features/grouped-moe/src/rocm_tp3_draft_commit_host.hpp` (with obsolete `rocm_tp3_{toss,pp,r8}_*` / `direct_vram` / `draft_commit_overlay` files deleted; `features/grouped-moe/src/rocm_tp3_r8_slice.hpp` and its test retained). `HERD_ROCM_SYM_TP3_P2P` stays default `0` (OFF, fail-closed).
 
@@ -104,18 +93,18 @@ The former `scripts/tp3-p2p-patches/` overlays have been merged into `features/g
 
 - **Source parity & upstream**: `third_party/upstream` clean at `df2c3ff3002cd8af4c914c7fe4ee21379a5210d3` (`v0.2.20-poly.10`). Shared strict `0/1` env helper consolidated in `features/core/include/herd/env.hpp`. `features/`, `cmake/`, `CMakeLists.txt`, `cmake/HerdFeatureModule.cmake`, and `CMakePresets.json` match byte-for-byte across local, `.71`, and `.50` (`rsync -rcni --delete` empty; local `verify_modules.py` `21/21`, `delivery_smoke.sh` PASS `6/6` CTest + `23/23` Python; `6/6` `src/rocm_*.hip` wired into CMake, `8` `tests/rocm_*.hip` are standalone parity/calibration harnesses).
 - **`.71` TP3 (`build/rocm-gfx1030/upstream/strata-poly`, `50109848` B)**: `md5=b4222978ab6d866ce5b20d03a6d1a8a3`. Wave 1 CTest `154/154` passed (`4` skipped: `#169–172` require `.50` Qwen4 model).
-  - Wave 2 ABBA (`b16`, `256` new, `4096` tokens, `dmesg_d=[0, 0]`): default `HERD_ROCM_WO_R16_MODE=2` `435.872 / 432.961 tok/s` e2e (`eq=true`) vs `=1` `424.504 tok/s`, with full-vocab KL (`128` rows, `vocab=248320`) `mean_kl=0, max_kl=0, max_abs=0, top1_eq=128/128`. Every tested Wave 2 opt-in lever stayed slower than default (and `HERD_ROCM_MOE_R16_PER32_H=1` was `eq=false`) and remains OFF.
+  - Wave 2 ABBA (`b16`, `256` new, `4096` tokens, `dmesg_d=[0, 0]`): locked default `wo_r16_mode=2` `435.872 / 432.961 tok/s` e2e (`eq=true`) vs `=1` `424.504 tok/s`, with full-vocab KL (`128` rows, `vocab=248320`) `mean_kl=0, max_kl=0, max_abs=0, top1_eq=128/128`. Every tested Wave 2 opt-in lever stayed slower than default (and `MOE_R16_PER32_H` was `eq=false`) and was stripped to `materials/stripped-perf-variants/`.
   - Wave 3: `10/10` cross-feature compat + fail-closed mutex checks PASS (`BAR2-P2P`, `PF_TIKTOK`, `Raw-FP16`, `VMM+lookup3`, `turbo4k3v`, `fp16kv` + 3 expected rejects). True `1M` (`1048544`): `ttft_ms=810196.5` (`1294.2 tok/s`), `dec_tps=111.56`, post-1M `16384` `2517.9 / 202.89 tok/s`, `0.0 MiB` VRAM leak on all 3 GPUs (`dmesg_d=[0, 8]` correctable AERs only). `16`-pos `32K` recall: `cfgC_020_020` `15/16` vs `dense` `14/16`.
 - **`.50` single-card (`build/wip-sage/upstream/strata-poly`, `50246136` B; `herd-sage-logits`, `49483944` B)**: `md5=6f8c62ed9eca7c9a60f3a4d48bdd2e32` / `352ca53b1aac31de532335da4c4a7dea`. Wave 2/3 (`rc=0`, `dmesg_d=[0, 0]`, `vram_delta=0.0`): `q4_rec_sota4` `1926.9 pf / 131.1 dec` (`ok=true`), `q4_b4_sota4_w` `comb=122.58` vs `none` `36.88`, `sage63k_saw4_on` `1512.4 pf / 146.09 dec` vs `none` `676.8 / 103.14`, `inkling2_smoke` `11.6 pf / 32.32 dec`. Sage KL (`--vocab 248320`, `17/17` top-1 all 6 arms): `p6144 tq3v` PASS (`mean_kl=0.00723743781, max_kl=0.0425474215`), `p6144 saw4` `0.0145714218`, `p6144 tq43` `0.0243898597`; `p512` `tq3v/saw4/tq43` `0.0756/0.1217/0.1529`.
   - **CTest & residual classification** (`262` total; `ple_parity` skipped for missing external `Q2_0` shard): `herd.batch_copy_draft_qwen4_pod_vision` (`#171`) **PASS** (`201.57 sec`, `KFD_AFTER: []`) after fixing a test-harness `BDONE`/early-`max_new` race in `features/batch-copy-draft/tests/qwen4_pod_vision_test.py`. Pure-upstream failures (submodule untouched): `poly_qwen4_test` (`#104`, `6/7` PASS, `q4_moe_combine_gr_write` `diff=1.19e-07` vs bitwise `!=`) and `conversation_copy_streams_test` (`#85`, HIP 7.17 `204944 KiB` vs CUDA `<16 MiB`). `sage270k` (512K on 16 GiB RX 6800 / HDD) closed as VMM OOM (`rc=-6` chunk 27) / cold-load `ready_timeout`. `51` `/tmp` temp paths deleted on `.50`; KFD empty on both hosts.
-- **Defaults**: ON (HIP) includes `HERD_ROCM_WO_R16_MODE=2`, `HERD_ROCM_MOE_PF_R8_SLICE128=1`, `HERD_ROCM_U4_C64_R8_2048=1`, `HERD_ROCM_MOE_R16_SUBR=4`, and all 4 Draft+Commit flags in `rocm_tp3_draft_commit_host.hpp:16-19` (incl. `HERD_ROCM_TP3_DRAFT_QSA_PAIR`). OFF (fail-closed): `HERD_ROCM_SYM_TP3_P2P`, `HERD_ROCM_TP3_PF_TIKTOK`, Wave 2 opt-ins (`AR_RING_STAGGER`, `MOE_PRESUM_FULLCU`, `AR_GR_NORM_BATCH4_RMS`, `GDN_PF_NORM_OUT_SYNC_OPT`, `GR_FINISH_64CTA`, `MOE_R16_PER32_H`, `U4_PQ256_PF_META`), `HERD_GDN_INT8_EF_MP`, `HERD_SAW_K6V2`, `HERD_ROCM_GDN_PF_CHUNK`, `HERD_ROCM_GDN_PF_STRIDED_FUSE`, `HERD_BFLA_RD_COMP`. See `TP3_ROOF_REPORT.md §5.81`.
+- **Single-branch defaults**: All winning HIP/MUSA/CUDA optimizations are unconditional compile-time defaults (with verified per-backend splits preserved via `#if defined(STRATA_USE_HIP)` / `#elif defined(__MUSA_BUILD__)`). Disadvantageous/rejected opt-ins and retired files are extracted verbatim into `materials/stripped-perf-variants/` with `manifest.json` provenance metadata. See `TP3_ROOF_REPORT.md §5.81` and `materials/stripped-perf-variants/README.md`.
 
 ### ROCm RX 6800 x1 (`gfx1030`, `.50`) & CUDA (`sm_86`, `sm_75`)
 
-- **Qwen4 RX 6800** (`scripts/serve-qwen4-rx6800.sh`, `configs/strata-qwen4-rx6800.json`): `HIP_VISIBLE_DEVICES=0 QWEN4_HOST=0.0.0.0`, `HERD_MODULES=turboquant-kv,leapquant-v3,grouped-moe,batch-copy-draft,resident-trim,stable-checkpoint`, `HERD_TQ_KV=saw4k4v`, `HERD_BFLA=1`, `HERD_HACHI=1`, `HERD_LEAP=1`, `HERD_PREFILL_OVER_DECODE=1`, `HERD_YARN_FACTOR=none`; `--max-context 1048576 --batch 4 --kv q8_0 --vram-reserve-mib 256 --expert-gpu-reserve-mib 0 --ram-experts-mib 0 --lookup 3 --conversation-cache-mib 1024 --conversation-cache-min-tokens 1024`. *Drift*: `a62e162` notes `--ram-experts-mib -1` (JSON has `0`).
+- **Qwen4 RX 6800** (`scripts/serve-qwen4-rx6800.sh`, `configs/strata-qwen4-rx6800.json`): `HIP_VISIBLE_DEVICES=0 QWEN4_HOST=0.0.0.0`, `HERD_MODULES=turboquant-kv,leapquant-v3,grouped-moe,batch-copy-draft,resident-trim,stable-checkpoint`, `HERD_TQ_KV=saw4k4v`, `HERD_BFLA=1`, `HERD_HACHI=1`, `HERD_LEAP=1`, `HERD_YARN_FACTOR=none` (prefill-over-decode unconditional in `batch-copy-draft`); `--max-context 1048576 --batch 4 --kv q8_0 --vram-reserve-mib 256 --expert-gpu-reserve-mib 0 --ram-experts-mib 0 --lookup 3 --conversation-cache-mib 1024 --conversation-cache-min-tokens 1024`. *Drift*: `a62e162` notes `--ram-experts-mib -1` (JSON has `0`).
 - **Sage-A1.5 RX 6800** (`scripts/serve-sage-a1p5.sh`, `configs/strata-sage-a1p5.json`): `HIP_VISIBLE_DEVICES=0 SAGE_HOST=127.0.0.1`, `HERD_TQ_KV=turbo4k3v HERD_YARN_FACTOR=2.0 HERD_YARN_ORIG_CTX=262144`; `--max-context 524288 --batch 2 --kv q8_0 --vram-reserve-mib 512 --expert-gpu-reserve-mib 0`. *Drift*: README direct CLI example below uses `--vram-reserve-mib 1024` vs JSON `512`.
 - **Inkling2-Mini CUDA** (`scripts/serve-inkling2-mini.sh`, `configs/strata-inkling2-mini-cuda.json`): `HERD_MODULES=none` (`INKLING_DSPARK=1` -> `dspark-q4km`, `INKLING_VISION=cpu|gpu|off`, `INKLING_HOST=127.0.0.1`), `--max-context 4096 --kv q8_0 --vram-reserve-mib 768 --expert-gpu-reserve-mib 0`.
-- **CUDA `grouped-moe` / `sm_75`**: `HERD_PREFILL_OVER_DECODE=1` (default ON); `cuda_direct` 512x2: Sage `1.0530x` (`133.91->140.80`), Qwen4 `1.0148x` (`141.82->143.90`); Sage CUDA Hachi `eb_keep_ratio=0.75f` (`21/21 PASS`); `.71` `sm_75` Qwen4 `pack-q4lite` 1-card `68.00 tok/s`, dual-slot `27.14 tok/s` (`128/128`). On reboot of `.71`, unbind dead card `0000:03:00.0` if installed.
+- **CUDA `grouped-moe` / `sm_75`**: prefill-over-decode unconditional in `batch-copy-draft`; `cuda_direct` 512x2: Sage `1.0530x` (`133.91->140.80`), Qwen4 `1.0148x` (`141.82->143.90`); Sage CUDA Hachi `eb_keep_ratio=0.75f` (`21/21 PASS`); `.71` `sm_75` Qwen4 `pack-q4lite` 1-card `68.00 tok/s`, dual-slot `27.14 tok/s` (`128/128`). On reboot of `.71`, unbind dead card `0000:03:00.0` if installed.
 
 ### Native 1M (`--max-context 1048576`) 4-SOTA Calibration (`drafter=mtp`, 西游记评书口径, 2026-12-25)
 
@@ -162,7 +151,7 @@ HERD_LEAP=1 HERD_LEAP_WINDOW=4 HERD_LEAP_RANK=4
 | `1` (`@524K`) | `14.43` | `14.43` | `92.61` | `92.61` |
 | `1` (`@1M`, `1048544`) | `12.74` (`13.0` engine) | `12.74` | `69.93` | `69.93` |
 
-- **True-1M headroom & recall (`16K`–`1048544`)**: S80 x2 (`--layer-split 20`, `HERD_MUSA_U3_EXPERTS=main`, `HERD_MUSA_U3_KEEP_U4_EDGES=6,6`) keeps `2337 / 1042 MiB` free VRAM at `1048544 + 32` (`16/16` drafts accepted, clean exit to `0 MiB` used) and matches dense on 32K unique-needle retrieval (`5/5` continuation). RX 6800 x3 (`HERD_B1_VMM_MOVE=1`, `HERD_ROCM_TP3_DRAFT_PARALLEL_PROLOGUE=1`) keeps `4347 / 1441 / 4225 MiB` free at `1048544 + 32`, resets disjoint `64K→16K` turns in `22.3 ms`, and matches dense `16/16` on 32K recall.
+- **True-1M headroom & recall (`16K`–`1048544`)**: S80 x2 (`--layer-split 20`, `HERD_MUSA_U3_EXPERTS=main`) keeps `2337 / 1042 MiB` free VRAM at `1048544 + 32` (`16/16` drafts accepted, clean exit to `0 MiB` used) and matches dense on 32K unique-needle retrieval (`5/5` continuation). RX 6800 x3 (B1 VMM move and TP3 draft parallel prologue unconditional ON) keeps `4347 / 1441 / 4225 MiB` free at `1048544 + 32`, resets disjoint `64K→16K` turns in `22.3 ms`, and matches dense `16/16` on 32K recall.
 
 ## Layers
 
@@ -319,6 +308,10 @@ Expected v1 invariants:
 | `HERD_MODULES` | load spec (`default`, `all`, `none`, `a,b`, `all,-x`) |
 | `HERD_NO_AUTOLOAD` | keep the registry open at `main()` (tests only) |
 | `HERD_SEAM_TRACE` | print seam activity |
+
+## Stripped Performance Variants Archive
+
+Disadvantageous, regressed, superseded, retired, and hardware-hazard optimization variants stripped from production sources are archived verbatim with SHA256 provenance metadata under `materials/stripped-perf-variants/` (`manifest.json`, `README.md`, `whole-files/`, `inline-variants/`, `retired-tests/`). This directory is completely decoupled from `CMakeLists.txt`, `features/`, and `tools/verify_modules.py`.
 
 ## Fences (each has a measured failure behind it)
 

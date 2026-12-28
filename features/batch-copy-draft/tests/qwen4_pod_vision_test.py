@@ -58,7 +58,6 @@ def check_rx6800_config_invariants() -> None:
         'HERD_BFLA="${HERD_BFLA:-1}"',
         'HERD_HACHI="${HERD_HACHI:-1}"',
         'HERD_LEAP="${HERD_LEAP:-1}"',
-        'HERD_PREFILL_OVER_DECODE="${HERD_PREFILL_OVER_DECODE:-1}"',
         'HERD_YARN_FACTOR="${HERD_YARN_FACTOR:-none}"',
     ):
         assert needle in srv_text, f"missing {needle} in serve script"
@@ -85,7 +84,6 @@ def run_pod_case(exe: str, model: str, case: dict) -> dict[int, list[int]]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERD_", "STRATA_"))}
     env.update(
         HERD_MODULES=case["modules"],
-        HERD_PREFILL_OVER_DECODE=case["pod"],
         HERD_SEAM_TRACE="1",
         HERD_BATCH_COPY_TRACE="1",
     )
@@ -259,9 +257,9 @@ def run_qwen4_pod_and_image_guard(exe: str, model: str) -> int:
         # 1. Error-prone first: mid-decode failing GENI MUST NOT wedge PrefillGuard.
         {"name": "pod1_b2_mid_geni_error_recovery", "pod": "1", "batch": 2, "active_decode": 1,
          "use_bco": False, "mid_geni_error": True, "modules": "batch-copy-draft"},
-        # 2. POD=0 control on identical batch=2 geometry -> exact token parity.
+        # 2. No-module control on identical batch=2 geometry -> exact token parity.
         {"name": "pod0_b2_control", "pod": "0", "batch": 2, "active_decode": 1,
-         "use_bco": False, "mid_geni_error": False, "modules": "batch-copy-draft"},
+         "use_bco": False, "mid_geni_error": False, "modules": "none"},
         # 3. batch=4 multi-slot active decode (2 slots) + BCO co-prefix prefill preemption.
         {"name": "pod1_b4_multislot_bco", "pod": "1", "batch": 4, "active_decode": 2,
          "use_bco": True, "mid_geni_error": False, "modules": "batch-copy-draft"},

@@ -19,6 +19,7 @@
 #define GGML_COMMON_DECL_CUDA
 #endif
 #include <strata/quant/strata-quant-common.h>
+#include <herd/env.hpp>
 
 #include <atomic>
 #include <cmath>
@@ -2111,133 +2112,24 @@ imma_u8_c64_fw_r4_sk4_n8_kernel(const uint4* __restrict__ w64,
     }
 }
 
-__global__ void __launch_bounds__(64, 6)
-imma_u8_c64_fw_r4_sk4_n4_kernel(const uint4* __restrict__ w64,
-                                const float* __restrict__ w_scales,
-                                const uint32_t* __restrict__ w_sums,
-                                const uint32_t* __restrict__ x_u32,
-                                const float* __restrict__ x_scales,
-                                const uint32_t* __restrict__ x_sums,
-                                float* __restrict__ y,
-                                float out_scale,
-                                int logical_n_out, int k, int rows) {
-    const int tid = int(threadIdx.x); // 0..63
-    const int row_base = int(blockIdx.y) * 4;
-    if (row_base >= rows) return;
-    const int k64 = k >> 6; // 32 for k=2048
-    const int k4 = tid & 3;
-    const int local_out = (tid >> 2) & 3; // 0..3
-    const int ks = tid >> 4;              // 0..3
-    const int b4 = int(blockIdx.x);
-    const int b64 = b4 >> 4;
-    const int lane_off = (b4 & 15) * 16 + (tid & 15);
-    const uint4* wp = w64 + (size_t(b64) * size_t(k64) + size_t(ks)) * 256u + size_t(lane_off);
-
-    __shared__ unsigned int smem[4 * 512];
-    __shared__ unsigned int s_acc[4][4][4]; // [ks][r][local_out]
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int ri = (row_base + r < rows) ? (row_base + r) : row_base;
-        const uint4* xr4 = reinterpret_cast<const uint4*>(x_u32 + size_t(ri) * 512u);
-        uint4* sr4 = reinterpret_cast<uint4*>(smem + r * 512);
-        sr4[tid] = xr4[tid];
-        sr4[tid + 64] = xr4[tid + 64];
-    }
-    __syncthreads();
-
-    unsigned int acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
-    uint4 w_cur = wp[0];
-#pragma unroll 1
-    for (int kt = ks; kt < k64; kt += 4) {
-        uint4 w_nxt = make_uint4(0u, 0u, 0u, 0u);
-        if (kt + 4 < k64) {
-            wp += 1024u;
-            w_nxt = wp[0];
-        }
-        const int ko = kt * 16 + k4;
-        const uint32_t* xp0 = smem + 0 * 512 + ko;
-        const uint32_t* xp1 = smem + 1 * 512 + ko;
-        const uint32_t* xp2 = smem + 2 * 512 + ko;
-        const uint32_t* xp3 = smem + 3 * 512 + ko;
-        acc0 = __dp4a(w_cur.x, xp0[0], acc0); acc0 = __dp4a(w_cur.y, xp0[4], acc0);
-        acc0 = __dp4a(w_cur.z, xp0[8], acc0); acc0 = __dp4a(w_cur.w, xp0[12], acc0);
-        acc1 = __dp4a(w_cur.x, xp1[0], acc1); acc1 = __dp4a(w_cur.y, xp1[4], acc1);
-        acc1 = __dp4a(w_cur.z, xp1[8], acc1); acc1 = __dp4a(w_cur.w, xp1[12], acc1);
-        acc2 = __dp4a(w_cur.x, xp2[0], acc2); acc2 = __dp4a(w_cur.y, xp2[4], acc2);
-        acc2 = __dp4a(w_cur.z, xp2[8], acc2); acc2 = __dp4a(w_cur.w, xp2[12], acc2);
-        acc3 = __dp4a(w_cur.x, xp3[0], acc3); acc3 = __dp4a(w_cur.y, xp3[4], acc3);
-        acc3 = __dp4a(w_cur.z, xp3[8], acc3); acc3 = __dp4a(w_cur.w, xp3[12], acc3);
-        w_cur = w_nxt;
-    }
-    acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1); acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
-    acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1); acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
-    acc2 += __shfl_xor_sync(0xffffffffu, acc2, 1); acc2 += __shfl_xor_sync(0xffffffffu, acc2, 2);
-    acc3 += __shfl_xor_sync(0xffffffffu, acc3, 1); acc3 += __shfl_xor_sync(0xffffffffu, acc3, 2);
-    if (k4 == 0) {
-        s_acc[ks][0][local_out] = acc0;
-        s_acc[ks][1][local_out] = acc1;
-        s_acc[ks][2][local_out] = acc2;
-        s_acc[ks][3][local_out] = acc3;
-    }
-    __syncthreads();
-    if (ks == 0 && k4 == 0) {
-        const int mr = b4 * 4 + local_out;
-        if (mr < logical_n_out) {
-            const unsigned int t0 = s_acc[0][0][local_out] + s_acc[1][0][local_out] + s_acc[2][0][local_out] + s_acc[3][0][local_out];
-            const unsigned int t1 = s_acc[0][1][local_out] + s_acc[1][1][local_out] + s_acc[2][1][local_out] + s_acc[3][1][local_out];
-            const unsigned int t2 = s_acc[0][2][local_out] + s_acc[1][2][local_out] + s_acc[2][2][local_out] + s_acc[3][2][local_out];
-            const unsigned int t3 = s_acc[0][3][local_out] + s_acc[1][3][local_out] + s_acc[2][3][local_out] + s_acc[3][3][local_out];
-            const float ws = w_scales[mr] * out_scale;
-            const uint32_t wsu = w_sums[mr];
-            const uint32_t bias_c = uint32_t(k) * 16384u;
-            const size_t ldo = size_t(logical_n_out);
-            float* y_base = y + size_t(row_base) * ldo;
-            y_base[0u * ldo + size_t(mr)] = float(static_cast<int32_t>(t0 - ((wsu + x_sums[row_base + 0]) << 7) + bias_c)) * (ws * x_scales[row_base + 0]);
-            if (row_base + 1 < rows) y_base[1u * ldo + size_t(mr)] = float(static_cast<int32_t>(t1 - ((wsu + x_sums[row_base + 1]) << 7) + bias_c)) * (ws * x_scales[row_base + 1]);
-            if (row_base + 2 < rows) y_base[2u * ldo + size_t(mr)] = float(static_cast<int32_t>(t2 - ((wsu + x_sums[row_base + 2]) << 7) + bias_c)) * (ws * x_scales[row_base + 2]);
-            if (row_base + 3 < rows) y_base[3u * ldo + size_t(mr)] = float(static_cast<int32_t>(t3 - ((wsu + x_sums[row_base + 3]) << 7) + bias_c)) * (ws * x_scales[row_base + 3]);
-        }
-    }
-}
 
 #if !defined(__MUSA_BUILD__)
-static inline bool imma_rocm_parse_gr_pf_tiled_env(const char* v) noexcept {
-    if (!v || !*v) return false;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    std::fprintf(stderr,
-                 "[herd-rocm] FATAL: invalid HERD_ROCM_GR_PF_TILED=%s "
-                 "(expected unset, \"\", 0, or 1)\n",
-                 v);
-    std::abort();
-}
 
 static inline bool imma_rocm_gr_pf_tiled_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_gr_pf_tiled_env(std::getenv("HERD_ROCM_GR_PF_TILED"));
-    return enabled;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
-static inline bool imma_rocm_parse_gr_pf_tiled_v2_env(const char* v) noexcept {
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    if (!v || !*v) return true;
-#else
-    if (!v || !*v) return false;
-#endif
-    if (v[0] == '0' && v[1] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    std::fprintf(stderr,
-                 "[herd-rocm] FATAL: invalid HERD_ROCM_GR_PF_TILED_V2=%s "
-                 "(expected unset, \"\", 0, or 1)\n",
-                 v);
-    std::fflush(stderr);
-    std::abort();
-}
 
 static inline bool imma_rocm_gr_pf_tiled_v2_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_gr_pf_tiled_v2_env(std::getenv("HERD_ROCM_GR_PF_TILED_V2"));
-    return enabled;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 
@@ -2284,14 +2176,7 @@ static inline uint32_t* imma_rocm_gr_sk_partials(size_t need_elems) noexcept {
 // + uint4 vectorized activation load + software-pipelined prefetch of next K-tile.
 // Exact integer dot4 accumulation (0-ULP vs v1/baseline).
 static bool imma_rocm_gr_pf_unroll2_enabled() noexcept {
-    static const bool kOn = []() {
-        const char* v = std::getenv("HERD_ROCM_GR_PF_UNROLL2");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_PF_UNROLL2='%s' (expected 0 or 1)\n", v);
-        std::abort();
-    }();
-    return kOn;
+    return false;
 }
 
 template <bool SPLIT_K, int SK = 1, bool UNROLL2 = false>
@@ -2714,43 +2599,14 @@ static inline void launch_u8_c64_fw_rocm(const uint4* w64, const float* w_scales
     } else {
         const dim3 grid(unsigned(n_pad / 32), y_blocks);
         if (n_in <= 2048) {
-            static const bool u8_fw_vecload = []() noexcept -> bool {
-                const char* v = std::getenv("HERD_ROCM_U8_C64_FW_VEC_LOAD");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                if (!v || v[0] == 0) return true;
+            constexpr bool u8_fw_vecload = true;
+            constexpr bool u8_fw_n8_sk4 = true;
 #else
-                if (!v || v[0] == 0) return false;
+            constexpr bool u8_fw_vecload = false;
+            constexpr bool u8_fw_n8_sk4 = false;
 #endif
-                if (v[0] == 48 && v[1] == 0) return false;
-                if (v[0] == 49 && v[1] == 0) return true;
-                fprintf(stderr, "FATAL: invalid HERD_ROCM_U8_C64_FW_VEC_LOAD=%s (expected 0 or 1)\n", v);
-                std::abort();
-            }();
-            static const bool u8_fw_n8_sk4 = []() noexcept -> bool {
-                const char* v = std::getenv("HERD_ROCM_U8_FW_N8_SK4");
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                if (!v || v[0] == 0) return true;
-#else
-                if (!v || v[0] == 0) return false;
-#endif
-                if (v[0] == 48 && v[1] == 0) return false;
-                if (v[0] == 49 && v[1] == 0) return true;
-                fprintf(stderr, "FATAL: invalid HERD_ROCM_U8_FW_N8_SK4=%s (expected 0 or 1)\n", v);
-                std::abort();
-            }();
-            static const bool u8_fw_n4_sk4 = []() noexcept -> bool {
-                const char* v = std::getenv("HERD_ROCM_U8_FW_N4_SK4");
-                if (!v || v[0] == 0) return false;
-                if (v[0] == 48 && v[1] == 0) return false;
-                if (v[0] == 49 && v[1] == 0) return true;
-                fprintf(stderr, "FATAL: invalid HERD_ROCM_U8_FW_N4_SK4=%s (expected 0 or 1)\n", v);
-                std::abort();
-            }();
-            if (u8_fw_n4_sk4 && n_in == 2048 && n_pad <= 256 && (n_pad & 3) == 0 && ((reinterpret_cast<uintptr_t>(x_u32) & 15u) == 0u)) {
-                const dim3 grid_n4(unsigned(n_pad / 4), y_blocks);
-                imma_u8_c64_fw_r4_sk4_n4_kernel<<<grid_n4, 64, 0, s>>>(
-                    w64, w_scales, w_sums, x_u32, x_scales, x_sums, y, out_scale, logical_n_out, n_in, rows);
-            } else if (u8_fw_n8_sk4 && n_in == 2048 && (n_pad & 7) == 0 && ((reinterpret_cast<uintptr_t>(x_u32) & 15u) == 0u)) {
+            if (u8_fw_n8_sk4 && n_in == 2048 && (n_pad & 7) == 0 && ((reinterpret_cast<uintptr_t>(x_u32) & 15u) == 0u)) {
                 const dim3 grid_n8(unsigned(n_pad / 8), y_blocks);
                 imma_u8_c64_fw_r4_sk4_n8_kernel<<<grid_n8, 128, 0, s>>>(
                     w64, w_scales, w_sums, x_u32, x_scales, x_sums, y, out_scale, logical_n_out, n_in, rows);
@@ -2956,14 +2812,7 @@ imma_gr_down_k4_partial_kernel(const uint4* __restrict__ w,
 }
 
 static inline bool imma_rocm_gr_pf_skip_dead_gr_lo_enabled() noexcept {
-    static const int on = []() {
-        const char* v = std::getenv("HERD_ROCM_GR_PF_SKIP_DEAD_GR_LO");
-        if (!v || v[0] == 0 || (v[0] == 48 && v[1] == 0)) return 0;
-        if (v[0] == 49 && v[1] == 0) return 1;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_PF_SKIP_DEAD_GR_LO=%s\n", v);
-        std::abort();
-    }();
-    return on != 0;
+    return false;
 }
 
 template <bool IS_U4, bool SK_MAJOR = false, int SK = 4>
@@ -5448,117 +5297,53 @@ imma_gr_finish_up_gate_mean_32x256_rN_kernel(const float* __restrict__ partials,
 //     full uint4 ping-pong, <=56 VGPR, 0-ULP identical ((c0+c1)+(c2+c3))*0.25f!).
 // ============================================================================
 static bool imma_gr_prep_0shfl_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_PREP_0SHFL");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_PREP_0SHFL='%s' (expected unset, '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X90: Default-OFF fail-closed toggle for float4 LD_B128 vectorized GR NOQ down (136 CTA, 25V)
 // & GR up f32magic v3 (128 CTA, float4 s_lo4[128]). Strictly 0-ULP vs NOQ_SMEM4K + GR_UP_F32M_V2.
 static bool imma_gr_noq_vec4_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_NOQ_VEC4");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_NOQ_VEC4='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+#if defined(__MUSA_BUILD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 // Wave X100: Default-OFF fail-closed toggle for the standalone __ldg clone of the
 // NOQ GR down vec4 kernel. Only the read-only activation/weight cache hints differ.
 static bool imma_gr_down_ld128_cache_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_DOWN_LD128_CACHE");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_DOWN_LD128_CACHE='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X94 (Campaign 2A-PMAX): Default-OFF fail-closed toggle for GR_up partial_amax
 // + 32-CTA 0-shfl fast_quant_pack_from_pmax + consumer 16-way x_part_sums epilogue (n_in=2048, rows=2).
 static bool imma_gr_pmax_quant_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_PMAX_QUANT");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_PMAX_QUANT='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X100: Default-OFF fail-closed toggle for the vectorized-tail PMAX producer clone.
 static bool imma_gr_pmax_tail_vec_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_PMAX_TAIL_VEC");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_PMAX_TAIL_VEC='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X107: Default-OFF fail-closed toggle for single-warp coalesced epilogue in 2xGR NOQ up (rows<=2, 0-ULP).
 static bool imma_gr_up_opt_warp_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_UP_OPT_WARP");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_UP_OPT_WARP='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X112: Default-OFF fail-closed toggle for T97 U7 (gr_down_136_prescale + gr_up_128 U1+U2).
 static bool imma_gr_down_prescale_r2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_DOWN_PRESCALE_R2");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_DOWN_PRESCALE_R2='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X72: Default OFF + fail-closed 512-thread GR prep_norm_quant (1 float4/thread, <=128 B static SMEM, 0-atomic).
 static bool imma_gr_prep_t512_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_PREP_T512");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_PREP_T512='%s' (expected unset, '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+#if defined(__MUSA_BUILD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 union ImmaGrPrepRed256 {
@@ -8196,49 +7981,21 @@ imma_gr_up_gate_mean_128cta_rN_kernel(const uint32_t* __restrict__ lo_u32,
     }
 }
 
-// Wave X73: Parameterized 256/512-CTA GR up_gate_mean (default OFF via HERD_MUSA_GR_UP_CTAS).
+// Wave X73: Parameterized 256/512-CTA GR up_gate_mean (default OFF via musa_gr_up_ctas).
 // Preserves exact w_up layout (loff 0..255), 0-atomic, and 0-ULP reduction ordering.
 static int imma_gr_up_ctas_mode() {
-    static const int mode = []() {
-        const char* v = std::getenv("HERD_MUSA_GR_UP_CTAS");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return 128;
-        if (std::strcmp(v, "256") == 0) return 256;
-        if (std::strcmp(v, "512") == 0) return 512;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_UP_CTAS='%s' (expected unset, '0', '256', or '512')\n",
-                     v);
-        std::abort();
-    }();
-    return mode;
+    return 128;
 }
 
 // Wave X76: Default-OFF fail-closed toggle for Zero-Finish GR Up via IEEE-754 FP32 Magic Unpack.
 // Keeps down_136_t8 (4 KiB/CTA) untouched, skips imma_gr_finish_lo_quant_kernel completely,
 // and reads 4-ks partials (8 KiB/CTA) directly inside up_128 with exact (nib - 8) FP32 unpack.
 static bool imma_gr_up_f32magic_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_UP_F32MAGIC");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_UP_F32MAGIC='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 static bool imma_gr_up_f32magic_qsim_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_UP_F32MAGIC_QSIM");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_UP_F32MAGIC_QSIM='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X78b: Revived Anti-Broadcast NOQ 3-Launch GR (default OFF + fail-closed).
@@ -8246,16 +8003,11 @@ static bool imma_gr_up_f32magic_qsim_enabled() noexcept {
 // reads gr_xn into 4 KiB SMEM (defeating GlobalL1CacheSupported=0 SLC repeat blowup!),
 // and computes down+up via exact IEEE-754 FP32 magic unpack (0 quantization loss in GR!).
 static bool imma_gr_noq_smem4k_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_NOQ_SMEM4K");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_NOQ_SMEM4K='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+#if defined(__MUSA_BUILD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 // Wave X81: Default-OFF fail-closed toggle for NOQ SMEM4K down kernel variants:
@@ -8264,136 +8016,67 @@ static bool imma_gr_noq_smem4k_enabled() noexcept {
 //   2 = 2-pass FP16 sx (2,048 FP16 = 4,096 B, halves passes 4->2 & barriers 8->4, + 2-deep wv prefetch; non-0-ULP vs mode 0)
 //   3 = 68-CTA 0-SMEM-K-loop register-reuse f32magic down (2 cols/thread, 2,048 B reduction SMEM, 0 pass barriers)
 static int imma_gr_noq_down_v2_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_GR_NOQ_DOWN_V2");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return 0;
-        if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '2' && v[1] == '\0') return 2;
-        if (v[0] == '3' && v[1] == '\0') return 3;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_NOQ_DOWN_V2='%s' (expected unset, '', '0', '1', '2', or '3')\n",
-                     v);
-        std::abort();
-    }();
-    return mode;
+    return 0;
 }
 
 // Wave X82: Default-OFF fail-closed toggle for Router 128CTA v2:
 //   0 = legacy imma_u8_router_shgate_128cta_r2_kernel (sh_gate blocks 126 CTAs at barrier!)
 //   1 = strict 0-ULP deferred sh_gate (126 CTAs skip sh_gate wait; sh_gate runs ONLY after rl_out write on blk<rows!)
 static int imma_router_128cta_v2_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_ROUTER_128CTA_V2");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return 0;
-        if (v[0] == '1' && v[1] == '\0') return 1;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_ROUTER_128CTA_V2='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return mode;
+    return 0;
 }
 
 // Wave X83: Default-OFF fail-closed toggle for B=2 GDN seqs4_rN<2> specialization (cuts passes 4->2,
 // drops wasted rows 2..3 and 1 redundant imma_reduce4_u32_pair_smem; 0-ULP).
 static bool imma_gdn_seqs4_r2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_SEQS4_R2");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GDN_SEQS4_R2='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+#if defined(__MUSA_BUILD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 // Wave X88: Default-OFF fail-closed toggle for 128-CTA persistent 1-wave loops in:
 //   - GDN qkv_ba_conv (imma_mixed2_u4u8_prequant_gdn_conv_seqs4_rN_kernel<2, true>, 192 -> 128 CTAs)
 //   - QSA lin_mixed   (imma_mixed4_u4u8_prequant_rN_kernel<2, true>, 146 -> 128 CTAs)
 static bool imma_mixed_persist128_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MIXED_PERSIST128");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_MIXED_PERSIST128='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X113 (T104 / T99 M1): Default-OFF fail-closed toggle for QSA lin_mixed R=2 1-pass 4KB SMEM kernel
 // (70V / 4116B, all_u4 -1.517 us/L, mix_16u8 -1.076 us/L, 0-ULP).
 static bool imma_mixed4_1pass_4k_r2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MIXED4_1PASS_4K_R2");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_MIXED4_1PASS_4K_R2='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Campaign 3: Default-OFF fail-closed toggle for Trunk R=3/4 fast-kernel paths
 // (GR noq_4k down/up, Router 128-CTA, lm_head persist128). Zero impact on rows<=2.
 static bool imma_musa_trunk_r34_fast_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_TRUNK_R34_FAST");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_TRUNK_R34_FAST='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 static int imma_router_128cta_mode() noexcept {
-    static const int m = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_ROUTER_128CTA");
-        if (!v || !v[0] || (v[0] == '0' && v[1] == '\0')) return 0;
-        if (v[0] == '2' && v[1] == '\0') return 2;
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_ROUTER_128CTA='%s' (expected '0' or '2')\n", v);
-        std::abort();
-    }();
-    return m;
+#if defined(__MUSA_BUILD__)
+    return 2;
+#else
+    return 0;
+#endif
 }
 
 // Wave X84: Default-OFF fail-closed toggle for GR up f32magic zero-alias 2-barrier + 0-s_qa variant.
 //   0 = legacy imma_gr_up_gate_mean_128cta_f32magic_r2_kernel (4 epilogue barriers, s_qa[16] 64B dead SMEM)
 //   1 = exact 0-ULP optimized epilogue (drops s_qa[16], separates s_lo[512] + s_mix[128] = 2,580 B <= 3,072 B, 1 fewer barrier!)
 static bool imma_gr_up_f32m_v2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_UP_F32M_V2");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_UP_F32M_V2='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+#if defined(__MUSA_BUILD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 // Wave X86: Default-OFF fail-closed toggle for 0-shfl SMEM reduction in imma_gr_prep_norm_noq_t512_kernel.
 static bool imma_gr_prep_noq_0shfl_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_PREP_NOQ_0SHFL");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_PREP_NOQ_0SHFL='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X86: Default-OFF fail-closed toggle for 32-CTA x 128T BAR32 GR prep_noq:
@@ -8401,17 +8084,7 @@ static bool imma_gr_prep_noq_0shfl_enabled() noexcept {
 //   1 = 32-CTA BAR32 for DO_MOE (gr0: eliminates 4x redundant d_exp/fo reads, 576->144 KiB/call)
 //   2 = 32-CTA BAR32 for both DO_MOE and WRITE_PREV (gr0 + gr1: fills all 32 MPs)
 static int imma_gr_prep_noq_bar32_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_GR_PREP_NOQ_BAR32");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return 0;
-        if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '2' && v[1] == '\0') return 2;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_PREP_NOQ_BAR32='%s' (expected unset, '', '0', '1', or '2')\n",
-                     v);
-        std::abort();
-    }();
-    return mode;
+    return 0;
 }
 
 __device__ __forceinline__ float imma_u4_to_f32_magic(uint32_t nib) {
@@ -12291,7 +11964,7 @@ imma_gr_up_inline_lo_128cta_rN_kernel(const float* __restrict__ gr_lo,
 }
 
 // Wave X65-D2: 64-CTA 0-shfl GR Down for DO_MOE=false (hc_ffn, 40x/beat) rows in {3, 4}.
-// Opt-in via HERD_MUSA_GR_FPD_R34=1 (default OFF, fail-closed); leaves the retired R==4
+// Opt-in via musa_gr_fpd_r34=1 (default OFF, fail-closed); leaves the retired R==4
 // fused single-kernel path and the existing R==2 split path untouched. Uses 4-pass chunking
 // over sm.sx[512] (kStride=128, kPasses=4) so static SMEM stays exactly 2,656 B (<< 3,072 B
 // 4-Cluster hard limit): sm 2048B + sr_w 256B + s_xsc 16B + s_xsu 16B + sr_inj 256B +
@@ -17209,100 +16882,36 @@ exec_c64_fw256_tile_2048_prequant_pxsum_r2(bool is_u4, const void* base, size_t 
 // Wave CDM-9C2: 193-CTA (nb_wqkv + 1) prequantized GDN wqkv_gate(U4) + beta_alpha(U8) + 0-ULP non-fmaf
 // Wave CDM-9E (E1): Strict config switch for 193-CTA prequantized 2-row GDN O-07 fusion (<= 48 VGPR).
 static inline bool imma_musa_gdn_prequant_r2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_PREQUANT_R2");
-        if (!v || (v[0] == '1' && v[1] == '\0')) return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-imma] invalid HERD_MUSA_GDN_PREQUANT_R2='%s' "
-                     "(expected 1|0); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return true;
 }
 
 // Wave CDM-10A-2: Strict config switch for 193-CTA inline 2-pass streaming 2048 FP32->U8 GDN conv_r2.
 // Opt-in default-OFF ("0"): S80 A/B showed 193x redundant quant broadcast (-0.32% b2_288 / -0.18% b2_1280 vs 2-CTA prequant).
 static inline bool imma_musa_gdn_inline_r2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_INLINE_R2");
-        if (!v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-imma] invalid HERD_MUSA_GDN_INLINE_R2='%s' "
-                     "(expected 1|0); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X10-B2: Fail-closed toggle for 192-CTA 0-shfl SFU inline-quant GDN conv kernels.
 // 0 = off (prequant), 1 = R==2 only, 2 = R==2 and seqs4 R<=4 (seqs4 R>4 stays prequant); invalid aborts.
 static inline int imma_musa_gdn_inline_0shfl_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_GDN_INLINE_0SHFL");
-        if (!v || !v[0] || (v[0] == '0' && v[1] == '\0')) return 0;
-        if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '2' && v[1] == '\0') return 2;
-        std::fprintf(stderr,
-                     "[herd-imma] invalid HERD_MUSA_GDN_INLINE_0SHFL='%s' "
-                     "(expected 0|1|2); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return mode;
+    return 0;
 }
 
 // Wave X99: Fail-closed opt-in toggle for the partial-amax consumer-self-quant GDN conv R2 path.
 // Default OFF: unset/""/"0" -> false, "1" -> true, any other value aborts (refuse to guess).
 inline bool imma_musa_gdn_inline_pmax_r2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_INLINE_PMAX_R2");
-        if (!v || !v[0]) return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-imma] invalid HERD_MUSA_GDN_INLINE_PMAX_R2='%s' "
-                     "(expected unset, '', 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X99: Fail-closed opt-in toggle for SMEM pre-reduction of 16-way x_part_sums in GDN R2.
 // Default OFF: unset/""/"0" -> false, "1" -> true, any other value aborts (refuse to guess).
 inline bool imma_musa_gdn_pxsum_smem_reduce_r2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_PXSUM_SMEM_REDUCE_R2");
-        if (!v || !v[0]) return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-imma] invalid HERD_MUSA_GDN_PXSUM_SMEM_REDUCE_R2='%s' "
-                     "(expected unset, '', 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X112: Fail-closed opt-in toggle for T94 B3 GDN prequant_conv 1-pass 4KB union SMEM R2 path (0-ULP).
 inline bool imma_musa_gdn_prequant_1pass_4k_r2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_PREQUANT_1PASS_4K_R2");
-        if (!v || !v[0]) return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-imma] invalid HERD_MUSA_GDN_PREQUANT_1PASS_4K_R2='%s' "
-                     "(expected unset, '', 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X112: T94 B3 ba0 1-pass 4KB union SMEM R2 kernel (4 barriers, 25V, 0-ULP).
@@ -17481,17 +17090,7 @@ imma_mixed2_u4u8_prequant_gdn_conv_1pass_4k_r2_kernel(
 // S80 ELF/bench verdict: slc<4> V=92 / slc<8> V=124 PRIV=136 (-27% b8, -50% b16) vs orig V=50/58 PRIV=0.
 // Default OFF (opt-in via "1"): unset/""/"0" -> false, "1" -> true, any other value aborts (refuse to guess).
 static inline bool imma_musa_gdn_slc_direct_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_SLC_DIRECT");
-        if (!v || !v[0] || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-imma] invalid HERD_MUSA_GDN_SLC_DIRECT='%s' "
-                     "(expected 1|0); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave X10-B2: 192-CTA zero-tail 0-shfl SFU streaming inline-quant GDN conv kernel for R==2.
@@ -20767,14 +20366,7 @@ imma_mixed4_u4u8_prequant_rN_kernel(const uint32_t* __restrict__ x_u32,
 // Eliminates 2x full weight re-reads (grid.y=2 -> 1) across 30x GDN (13.34 MB/L = 400 MB/beat)
 // and 10x QSA (10.69 MB/L = 107 MB/beat) -> saves 507 MB/beat of DRAM reads without touching rows<=8!
 static inline bool imma_musa_mixed_r16_souter_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MIXED_R16_SOUTER");
-        if (!v || !v[0] || (v[0] == '0' && !v[1])) return false;
-        if (v[0] == '1' && !v[1]) return true;
-        std::fprintf(stderr, "[herd-musa] invalid HERD_MUSA_MIXED_R16_SOUTER='%s' (expected unset, 0, or 1)\n", v);
-        std::abort();
-    }();
-    return on;
+    return false;
 }
 
 template <bool FIXED_FULL>
@@ -22043,14 +21635,7 @@ imma_u8_router_shgate_preq_r4_kernel(const uint4* __restrict__ w64,
 // Wave X148 (O-24): Single-pass 4-Cluster (16 CTAs x 128T, V<=38, <=1056 B SMEM, 0-shfl, .has_barrier=true, 0-ULP)
 // native IMMA m16n8k16 Router + sh_gate for rows in [9..16] (eliminates 4x router weight re-reads!).
 static inline bool imma_musa_router_r16_imma_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_ROUTER_R16_IMMA");
-        if (!v || !v[0] || (v[0] == '0' && !v[1])) return false;
-        if (v[0] == '1' && !v[1]) return true;
-        std::fprintf(stderr, "[herd-musa] invalid HERD_MUSA_ROUTER_R16_IMMA='%s' (expected unset, 0, or 1)\n", v);
-        std::abort();
-    }();
-    return on;
+    return false;
 }
 
 template <bool SHGATE_BF16, bool FIXED_FULL>
@@ -23535,106 +23120,6 @@ imma_u8_router_shgate_fast_rN_kernel(const uint4* __restrict__ w64,
 #include "rocm_tp3_route_top8.cuh"
 #endif
 
-__global__ void __launch_bounds__(256, 4)
-imma_u8_c64_fw256_inline_q2048_r4_fullsmem_kernel(const void* base, size_t scales_off, size_t wsums_off,
-                                                  const float* __restrict__ x, float* __restrict__ y,
-                                                  int logical_n_out, int rows, float out_scale) {
-    __shared__ uint32_t sx[2048];
-    __shared__ float s_wmax[8];
-    __shared__ uint32_t s_wsum[16];
-    const int tid = int(threadIdx.x);
-    const int k4 = tid & 3;
-    const int b64 = int(blockIdx.x);
-    float xsc0 = 0.0f, xsc1 = 0.0f, xsc2 = 0.0f, xsc3 = 0.0f;
-    uint32_t xsu0 = 0u, xsu1 = 0u, xsu2 = 0u, xsu3 = 0u;
-#pragma unroll 1
-    for (int ri = 0; ri < 4; ++ri) {
-        float r_sc = 0.0f;
-        uint32_t r_su = 0u;
-        if (ri < rows) {
-            const float4* x4 = reinterpret_cast<const float4*>(x + size_t(ri) * 2048u);
-            const float4 v0 = x4[tid];
-            const float4 v1 = x4[256 + tid];
-            float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
-            am = fmaxf(am, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
-            const float row_amax = imma_block_max_256_shfl(am, s_wmax);
-            r_sc = (row_amax > 0.0f) ? (row_amax * (1.0f / 127.0f)) : 0.0f;
-            const float inv = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
-            uint32_t lsum = 0u;
-            uint32_t v_lo = 0x80808080u;
-            uint32_t v_hi = 0x80808080u;
-            if (row_amax > 0.0f) {
-                v_lo = pack4_u8_from_f4(v0, inv, lsum);
-                v_hi = pack4_u8_from_f4(v1, inv, lsum);
-            } else {
-                lsum = 8u * 128u;
-            }
-            sx[ri * 512 + tid] = v_lo;
-            sx[ri * 512 + 256 + tid] = v_hi;
-            r_su = imma_block_sum_u_256_shfl(lsum, s_wsum + ((ri & 1) << 3));
-        } else {
-            sx[ri * 512 + tid] = 0x80808080u;
-            sx[ri * 512 + 256 + tid] = 0x80808080u;
-        }
-        if (ri == 0)      { xsc0 = r_sc; xsu0 = r_su; }
-        else if (ri == 1) { xsc1 = r_sc; xsu1 = r_su; }
-        else if (ri == 2) { xsc2 = r_sc; xsu2 = r_su; }
-        else              { xsc3 = r_sc; xsu3 = r_su; }
-    }
-    __syncthreads();
-
-    const auto* wb = static_cast<const uint8_t*>(base);
-    const auto* w_u4 = reinterpret_cast<const uint4*>(wb);
-    constexpr int k64 = 32;
-    const uint4* wp = w_u4 + size_t(b64) * size_t(k64) * 256u + size_t(tid);
-    uint4 w_cur = wp[0];
-    unsigned int acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
-#pragma unroll 1
-    for (int kt = 0; kt < k64; ++kt) {
-        uint4 w_nxt;
-        if (kt + 1 < k64) w_nxt = wp[size_t(kt + 1) * 256u];
-        const int ko = kt * 16 + k4;
-        acc0 = __dp4a(w_cur.x, sx[0 * 512 + ko + 0],  acc0);
-        acc1 = __dp4a(w_cur.x, sx[1 * 512 + ko + 0],  acc1);
-        acc2 = __dp4a(w_cur.x, sx[2 * 512 + ko + 0],  acc2);
-        acc3 = __dp4a(w_cur.x, sx[3 * 512 + ko + 0],  acc3);
-        acc0 = __dp4a(w_cur.y, sx[0 * 512 + ko + 4],  acc0);
-        acc1 = __dp4a(w_cur.y, sx[1 * 512 + ko + 4],  acc1);
-        acc2 = __dp4a(w_cur.y, sx[2 * 512 + ko + 4],  acc2);
-        acc3 = __dp4a(w_cur.y, sx[3 * 512 + ko + 4],  acc3);
-        acc0 = __dp4a(w_cur.z, sx[0 * 512 + ko + 8],  acc0);
-        acc1 = __dp4a(w_cur.z, sx[1 * 512 + ko + 8],  acc1);
-        acc2 = __dp4a(w_cur.z, sx[2 * 512 + ko + 8],  acc2);
-        acc3 = __dp4a(w_cur.z, sx[3 * 512 + ko + 8],  acc3);
-        acc0 = __dp4a(w_cur.w, sx[0 * 512 + ko + 12], acc0);
-        acc1 = __dp4a(w_cur.w, sx[1 * 512 + ko + 12], acc1);
-        acc2 = __dp4a(w_cur.w, sx[2 * 512 + ko + 12], acc2);
-        acc3 = __dp4a(w_cur.w, sx[3 * 512 + ko + 12], acc3);
-        w_cur = w_nxt;
-    }
-    acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1); acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
-    acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1); acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
-    acc2 += __shfl_xor_sync(0xffffffffu, acc2, 1); acc2 += __shfl_xor_sync(0xffffffffu, acc2, 2);
-    acc3 += __shfl_xor_sync(0xffffffffu, acc3, 1); acc3 += __shfl_xor_sync(0xffffffffu, acc3, 2);
-    if (k4 == 0) {
-        const int mr = b64 * 64 + (tid >> 2);
-        if (mr < logical_n_out) {
-            const auto* w_sc = reinterpret_cast<const float*>(wb + scales_off);
-            const auto* w_su = reinterpret_cast<const uint32_t*>(wb + wsums_off);
-            const float ws = w_sc[mr] * out_scale;
-            const uint32_t wsu = w_su[mr];
-            const size_t ldo = size_t(logical_n_out);
-            auto emit = [&](uint32_t dot_u, uint32_t xsu, float xsc, int r) {
-                const int32_t sd = int32_t(dot_u - ((wsu + xsu) << 7) + 2048u * 16384u);
-                y[size_t(r) * ldo + size_t(mr)] = float(sd) * (ws * xsc);
-            };
-            emit(acc0, xsu0, xsc0, 0);
-            if (1 < rows) emit(acc1, xsu1, xsc1, 1);
-            if (2 < rows) emit(acc2, xsu2, xsc2, 2);
-            if (3 < rows) emit(acc3, xsu3, xsc3, 3);
-        }
-    }
-}
 
 // 0-ULP split-N (8 out/CTA) x split-K=8 kernel for small-N (e.g. n_pad==64 -> 8 CTAs on 60 CU).
 __global__ void __launch_bounds__(256, 4)
@@ -24326,16 +23811,7 @@ static uint32_t* imma_router_bar32_flags(int dev, cudaStream_t st) noexcept {
 }
 
 static inline bool musa_router_fuse_top8_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_ROUTER_FUSE_TOP8");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_ROUTER_FUSE_TOP8='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 void imma_register_u8(const ImmaU8Meta& meta) {
@@ -24401,14 +23877,7 @@ size_t imma_u8_x_scratch_bytes(int n_in, int rows) noexcept {
 
 #if defined(__MUSA_BUILD__)
 static inline bool musa_quant_r2_u32_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QUANT_R2_U32");
-        if (!v || !v[0] || (v[0] == '1' && !v[1])) return true;
-        if (v[0] == '0' && !v[1]) return false;
-        std::fprintf(stderr, "[herd-musa] invalid HERD_MUSA_QUANT_R2_U32='%s' (expected unset, 0, or 1)\n", v);
-        std::abort();
-    }();
-    return on;
+    return true;
 }
 #endif
 
@@ -24416,17 +23885,7 @@ static inline bool musa_quant_r2_u32_enabled() noexcept {
 // Default OFF after S80 b16_288/b16_16uniq A/B showed +0.11..+0.40 ms/beat regression (16 CTAs across 32 MPs
 // is <=1 CTA/MP with zero cross-CTA cluster mutex contention, so shfl beats 2-barrier SMEM tree); retained opt-in.
 static inline bool musa_quant_compact_u8_0shfl_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_QUANT_COMPACT_U8_0SHFL");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_QUANT_COMPACT_U8_0SHFL='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
+    return false;
 }
 
 bool imma_quant_compact_u8(const float* x, const void* xq, int n_in, int rows,
@@ -24494,17 +23953,8 @@ bool imma_quant_compact_u8(const float* x, const void* xq, int n_in, int rows,
         }
     } else {
 #if defined(__MUSA_BUILD__)
-        static const bool quant_r16_u32_on = []() noexcept -> bool {
-            const char* v = std::getenv("HERD_MUSA_QUANT_R16_U32");
-            if (!v || !v[0] || (v[0] == '0' && !v[1])) return false;
-            if (v[0] == '1' && !v[1]) return true;
-            std::fprintf(stderr, "[herd-musa] invalid HERD_MUSA_QUANT_R16_U32='%s' (expected unset, 0, or 1)\n", v);
-            std::abort();
-        }();
-        static const bool trunk_r34_quant_on = []() noexcept -> bool {
-            const char* v = std::getenv("HERD_MUSA_TRUNK_R34_FAST");
-            return v && v[0] == '1' && !v[1];
-        }();
+        constexpr bool quant_r16_u32_on = false;
+        constexpr bool trunk_r34_quant_on = false;
         if ((rows == 2 || ((rows == 3 || rows == 4) && trunk_r34_quant_on) || (rows >= 5 && rows <= 16 && quant_r16_u32_on)) &&
             !w_smooth && (n_in == 2048 || n_in == 4096) &&
             ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(scratch)) & 15u) == 0 &&
@@ -24684,46 +24134,19 @@ imma_u8_c64_prequant_128cta_rN_kernel(const uint4* __restrict__ w64,
 // Wave X34-A2: Fail-closed toggle dispatching U8 dense rows 9..32 to 4-Cluster s-outer N8 kernels
 // (V=33..45, 1-deep W prefetch, 0-ULP exact). Default ON (unset/""/"1" -> true; "0" -> false; invalid aborts).
 static inline bool musa_u8_dense_souter_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U8_DENSE_SOUTER");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-imma] FATAL: invalid HERD_MUSA_U8_DENSE_SOUTER='%s' (expected unset, 0, or 1)\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return true;
 }
 
 // Wave X38-2: Fail-closed toggle dispatching U8 dense rows 9..32 to 4-Cluster coalesced LDG.128 SMEM-B
 // s-outer N8 kernels (0-bank-conflict XOR swizzle, 1-deep W&X prefetch, 0-ULP exact). Default ON.
 static inline bool musa_u8_dense_souter_smemb_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U8_DENSE_SOUTER_SMEMB");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-imma] FATAL: invalid HERD_MUSA_U8_DENSE_SOUTER_SMEMB='%s' (expected unset, 0, or 1)\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return true;
 }
 
 // Wave X39-1a: Fail-closed toggle dispatching U8 dense rows 3..8 to 4-Cluster 128T 4-kt-per-pass
 // coalesced LDG.128 SMEM-B native IMMA kernel (0-bank-conflict XOR swizzle, 0-ULP exact). Default ON.
 static inline bool musa_u8_dense_r8_smemb_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_U8_DENSE_R8_SMEMB");
-    if (!v || v[0] == '\0') return true;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_U8_DENSE_R8_SMEMB='%s' (expected unset, 0, or 1)\n",
-                 v);
-    std::abort();
+    return true;
 }
 
 bool imma_u8_decode_prequant(const ImmaU8Meta& w, const ImmaCompactX& cx, float* y,
@@ -24773,10 +24196,7 @@ bool imma_u8_decode_prequant(const ImmaU8Meta& w, const ImmaCompactX& cx, float*
         return true;
     }
 
-    static const bool dense_128cta_on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_DENSE_128CTA");
-        return !(v && v[0] == '0');
-    }();
+    constexpr bool dense_128cta_on = true;
     if (dense_128cta_on && cx.rows >= 1 && cx.rows <= 8 && n_pad >= 1024 && n_pad <= 4096 &&
         ((w.n_in & 1023) == 0)) {
         const unsigned blocks16 = unsigned(n_pad >> 4);
@@ -24885,26 +24305,8 @@ bool imma_u8_decode_prequant(const ImmaU8Meta& w, const ImmaCompactX& cx, float*
         return true;
     }
 
-    static const int u8_m4_min = []() -> int {
-        const char* v = std::getenv("HERD_MUSA_U4_DIRECT_M4_MIN");
-        if (!v || !*v) return 4096;
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        if (end == v || *end != '\0' || parsed <= 0) return 4096;
-        if (parsed < 64) return 64;
-        if (parsed > 131072) return 131072;
-        return int(parsed);
-    }();
-    static const int u8_m2_min = []() -> int {
-        const char* v = std::getenv("HERD_MUSA_DENSE_M2_MIN_N");
-        if (!v || !*v) return 2048;
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        if (end == v || *end != '\0' || parsed <= 0) return 2048;
-        if (parsed < 32) return 32;
-        if (parsed > 131072) return 131072;
-        return int(parsed);
-    }();
+    static const int u8_m4_min = herd::env_int("HERD_MUSA_U4_DIRECT_M4_MIN", 4096, 64, 131072);
+    static const int u8_m2_min = herd::env_int("HERD_MUSA_DENSE_M2_MIN_N", 2048, 32, 131072);
     const bool use_m4 = (n_pad >= u8_m4_min) && ((n_pad & 63) == 0);
     const bool use_m2 = !use_m4 && (n_pad >= u8_m2_min) && ((n_pad & 31) == 0);
     const int n8 = (cx.rows + 7) / 8;
@@ -24972,59 +24374,23 @@ bool imma_u8_decode_prequant(const ImmaU8Meta& w, const ImmaCompactX& cx, float*
 // (raw SMEM 2048 B, 0 shfl, ELF V=28 pre-sync overlap load). Default ON (unset/""/"1" -> true);
 // "0" -> false; any other value aborts.
 static inline bool musa_router_preq_4c_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_ROUTER_PREQ_4C");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_ROUTER_PREQ_4C='%s' (expected '0' or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return true;
 }
 
 // Wave X68-B: Fail-closed opt-in toggle allowing rows==2 to dispatch 4-Cluster 2 KiB SMEM
 // imma_u8_router_shgate_preq_r4_kernel (instead of 4.2 KiB LDS fast_rN<2>). Default OFF;
 // unset/""/"0" -> false, "1" -> true; any other value aborts.
 static inline bool musa_router_r2_preq_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_ROUTER_R2_PREQ");
-        if (!v || v[0] == '\0') return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_ROUTER_R2_PREQ='%s' (expected '0' or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 // Wave R11-B: Fail-closed HIP toggles for R=8 Router (halves router weight reads) & Last-CTA Fused Top-8+Parity.
 static inline bool imma_rocm_router_r8_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_ROCM_ROUTER_R8");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_ROUTER_R8='%s' (expected '0' or '1')\n", v);
-        std::abort();
-    }();
-    return on;
+    return true;
 }
 
 static inline bool imma_rocm_router_fuse_top8_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_ROCM_ROUTER_FUSE_TOP8");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_ROUTER_FUSE_TOP8='%s' (expected '0' or '1')\n", v);
-        std::abort();
-    }();
-    return on;
+    return true;
 }
 
 bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate, bool shgate_bf16,
@@ -25053,14 +24419,7 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
 
     // Wave X7-A: Fail-closed toggle for 4..5-barrier 1-Pass zero-swap fast Router (`rows in 2..8`).
     // Default ON (unset / "" / "1"); "0" falls back to Layer-1 optimized `imma_u8_router_shgate_inline_rN_kernel`.
-    static const bool router_fast = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_ROUTER_FAST");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_ROUTER_FAST='%s' (expected '0' or '1')\n", v);
-        std::abort();
-    }();
+    constexpr bool router_fast = true;
 
     // Wave F4/F5.1/J1a/J3/L1A/X7-A/R7/R11-B + Wave X19-A1: Inline 8 KiB/row FP32 quantization directly into
     // the router+shgate kernel (grid.y=(rows+3)/4) AND write CompactX(xn) into x_scratch.
@@ -25107,15 +24466,6 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
 #elif defined(__MUSA_BUILD__)
                 if (!musa_fuse_top8_on || !d_ids_out || !d_wts_out) return nullptr;
                 if (rows != 2 || grid_y != 1u || w_router.n_out != 256 || parity_rank >= 0) return nullptr;
-                // Pruning env safety: disable fuse if HERD_MUSA_MOE_TOPK < 8 or PROB_THRESH > 0.
-                static const bool prune_active = []() noexcept -> bool {
-                    const char* tk = std::getenv("HERD_MUSA_MOE_TOPK");
-                    if (tk && tk[0] && std::atoi(tk) < 8) return true;
-                    const char* pt = std::getenv("HERD_MUSA_MOE_PROB_THRESH");
-                    if (pt && pt[0] && std::atof(pt) > 0.0) return true;
-                    return false;
-                }();
-                if (prune_active) return nullptr;
                 int dev = 0;
                 if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
                 return imma_router_bar32_flags(dev, s);
@@ -25334,33 +24684,13 @@ bool imma_u8_router_and_shgate(const ImmaU8Meta& w_router, const void* w_shgate,
                     const bool fuse_top8 = (done_cnt != nullptr);
                     int32_t* ids_arg = fuse_top8 ? d_ids_out : nullptr;
                     float* wts_arg = fuse_top8 ? d_wts_out : nullptr;
-                    static const bool router_r4_opt = []() noexcept -> bool {
-                        const char* v = std::getenv("HERD_ROCM_ROUTER_R4_OPT");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                        if (!v || v[0] == 0) return true;
+                    constexpr bool router_r4_opt = true;
 #else
-                        if (!v || v[0] == 0) return false;
+                    constexpr bool router_r4_opt = false;
 #endif
-                        if (v[0] == 48 && v[1] == 0) return false;
-                        if (v[0] == 49 && v[1] == 0) return true;
-                        fprintf(stderr, "FATAL: invalid HERD_ROCM_ROUTER_R4_OPT=%s (expected 0 or 1)\n", v);
-                        std::abort();
-                    }();
                     if (shgate_bf16) {
-                        static const bool router_r4_sn = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_ROUTER_R4_SN");
-                            if (!v || v[0] == 0) return false;
-                            if (v[0] == 48 && v[1] == 0) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            fprintf(stderr, "FATAL: invalid HERD_ROCM_ROUTER_R4_SN=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
-                        if (router_r4_sn && (w_router.n_out & 3) == 0 && w_router.n_out <= 256) {
-                            const dim3 rgrid64(unsigned(w_router.n_out / 4), rgrid.y);
-                            imma_u8_router_shgate_fast_rN_kernel<true, 4, true, true><<<rgrid64, 256, 0, s>>>(
-                                w64, w_scales, w_sums, w_shgate, xn, xu, xsc, xsu, rl_out, sg_out,
-                                router_scale, w_router.n_out, rows, ids_arg, wts_arg, parity_rank, done_cnt);
-                        } else if (router_r4_opt) {
+                        if (router_r4_opt) {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
                             if (rows == 4 && w_router.n_out == 256 && fuse_top8 &&
                                 parity_rank >= 48 && parity_rank <= 50 && (fast_top8 || plan) &&
@@ -25586,26 +24916,13 @@ bool imma_gr_up_gate_mean(const ImmaGrMatDesc& w_up, const ImmaCompactX& lo_cx,
     return true;
 }
 
-static inline bool imma_rocm_parse_gr_pf_fuse_epilogue_env(const char* v) noexcept {
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    if (!v || !*v) return true;
-#else
-    if (!v || !*v) return false;
-#endif
-    if (v[0] == '0' && v[1] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    std::fprintf(stderr,
-                 "[herd-rocm] FATAL: invalid HERD_ROCM_GR_PF_FUSE_EPILOGUE=%s "
-                 "(expected unset, \"\", 0, or 1)\n",
-                 v);
-    std::fflush(stderr);
-    std::abort();
-}
 
 bool imma_rocm_gr_pf_fuse_epilogue_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_gr_pf_fuse_epilogue_env(std::getenv("HERD_ROCM_GR_PF_FUSE_EPILOGUE"));
-    return enabled;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 uint8_t* imma_rocm_gr_pf_u8_scratch_ensure(size_t need_bytes) noexcept {
@@ -25680,81 +24997,19 @@ bool imma_gr_pf_down_silu_up_tiled(const ImmaGrMatDesc& w_down, const ImmaGrMatD
 
     auto s = static_cast<cudaStream_t>(stream);
 
-    static const int gr_sk_mode = []() {
-        auto parse01 = [](const char* name) -> bool {
-            const char* v = std::getenv(name);
-            if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-            if (v[0] == '1' && v[1] == '\0') return true;
-            std::fprintf(stderr, "FATAL: invalid %s='%s' (expected 0 or 1)\n", name, v);
-            std::abort();
-        };
-        const bool no_sk = parse01("HERD_ROCM_GR_PF_NO_SK");
-        const bool sk2 = parse01("HERD_ROCM_GR_PF_SK2");
-        if (no_sk && sk2) {
-            std::fprintf(stderr, "FATAL: HERD_ROCM_GR_PF_NO_SK=1 and HERD_ROCM_GR_PF_SK2=1 are mutually exclusive\n");
-            std::abort();
-        }
-        if (no_sk) return 1;
-        if (sk2) return 2;
-        return 4;
-    }();
-    if (gr_sk_mode == 1) {
-        const dim3 grid_sk(unsigned(d_n_pad / 64), unsigned((rows + 63) / 64), 1u);
-        if (imma_rocm_gr_pf_unroll2_enabled()) {
-            imma_u8_c64_pf_tiled_64x64_v2_kernel<true, 1, true><<<grid_sk, 256, 0, s>>>(
-                dw64, dw_sc, dw_su, cx_xn.x_u32, cx_xn.x_scales, cx_xn.x_sums, nullptr, partials,
-                w_down.out_scale, w_down.n_out, d_n_pad, w_down.n_in, rows);
-        } else {
-            imma_u8_c64_pf_tiled_64x64_v2_kernel<true, 1, false><<<grid_sk, 256, 0, s>>>(
-                dw64, dw_sc, dw_su, cx_xn.x_u32, cx_xn.x_scales, cx_xn.x_sums, nullptr, partials,
-                w_down.out_scale, w_down.n_out, d_n_pad, w_down.n_in, rows);
-        }
-        imma_gr_down_k4_finish_silu_quant_kernel<false, true, 1><<<unsigned(rows), 256, 0, s>>>(
-            partials, dw_sc, dw_su, cx_xn.x_scales, cx_xn.x_sums,
-            imma_rocm_gr_pf_skip_dead_gr_lo_enabled() ? nullptr : gr_lo, out_inj, lo_u32, lo_scales, lo_sums,
-            w_down.out_scale, w_down.n_in, d_n_pad, hc_lr, hc, fused_inj, rows);
-    } else if (gr_sk_mode == 2) {
-        const dim3 grid_sk(unsigned(d_n_pad / 64), unsigned((rows + 63) / 64), 2u);
-        if (imma_rocm_gr_pf_unroll2_enabled()) {
-            imma_u8_c64_pf_tiled_64x64_v2_kernel<true, 2, true><<<grid_sk, 256, 0, s>>>(
-                dw64, dw_sc, dw_su, cx_xn.x_u32, cx_xn.x_scales, cx_xn.x_sums, nullptr, partials,
-                w_down.out_scale, w_down.n_out, d_n_pad, w_down.n_in, rows);
-        } else {
-            imma_u8_c64_pf_tiled_64x64_v2_kernel<true, 2, false><<<grid_sk, 256, 0, s>>>(
-                dw64, dw_sc, dw_su, cx_xn.x_u32, cx_xn.x_scales, cx_xn.x_sums, nullptr, partials,
-                w_down.out_scale, w_down.n_out, d_n_pad, w_down.n_in, rows);
-        }
-        imma_gr_down_k4_finish_silu_quant_kernel<false, true, 2><<<unsigned(rows), 256, 0, s>>>(
-            partials, dw_sc, dw_su, cx_xn.x_scales, cx_xn.x_sums,
-            imma_rocm_gr_pf_skip_dead_gr_lo_enabled() ? nullptr : gr_lo, out_inj, lo_u32, lo_scales, lo_sums,
-            w_down.out_scale, w_down.n_in, d_n_pad, hc_lr, hc, fused_inj, rows);
-    } else {
-        const dim3 grid_sk(unsigned(d_n_pad / 64), unsigned((rows + 63) / 64), unsigned(kSk));
-        if (imma_rocm_gr_pf_unroll2_enabled()) {
-            imma_u8_c64_pf_tiled_64x64_v2_kernel<true, kSk, true><<<grid_sk, 256, 0, s>>>(
-                dw64, dw_sc, dw_su, cx_xn.x_u32, cx_xn.x_scales, cx_xn.x_sums, nullptr, partials,
-                w_down.out_scale, w_down.n_out, d_n_pad, w_down.n_in, rows);
-        } else {
-            imma_u8_c64_pf_tiled_64x64_v2_kernel<true, kSk, false><<<grid_sk, 256, 0, s>>>(
-                dw64, dw_sc, dw_su, cx_xn.x_u32, cx_xn.x_scales, cx_xn.x_sums, nullptr, partials,
-                w_down.out_scale, w_down.n_out, d_n_pad, w_down.n_in, rows);
-        }
-        imma_gr_down_k4_finish_silu_quant_kernel<false, true, 4><<<unsigned(rows), 256, 0, s>>>(
-            partials, dw_sc, dw_su, cx_xn.x_scales, cx_xn.x_sums,
-            imma_rocm_gr_pf_skip_dead_gr_lo_enabled() ? nullptr : gr_lo, out_inj, lo_u32, lo_scales, lo_sums,
-            w_down.out_scale, w_down.n_in, d_n_pad, hc_lr, hc, fused_inj, rows);
-    }
+    const dim3 grid_sk(unsigned(d_n_pad / 64), unsigned((rows + 63) / 64), unsigned(kSk));
+    imma_u8_c64_pf_tiled_64x64_v2_kernel<true, kSk, false><<<grid_sk, 256, 0, s>>>(
+        dw64, dw_sc, dw_su, cx_xn.x_u32, cx_xn.x_scales, cx_xn.x_sums, nullptr, partials,
+        w_down.out_scale, w_down.n_out, d_n_pad, w_down.n_in, rows);
+    imma_gr_down_k4_finish_silu_quant_kernel<false, true, 4><<<unsigned(rows), 256, 0, s>>>(
+        partials, dw_sc, dw_su, cx_xn.x_scales, cx_xn.x_sums,
+        gr_lo, out_inj, lo_u32, lo_scales, lo_sums,
+        w_down.out_scale, w_down.n_in, d_n_pad, hc_lr, hc, fused_inj, rows);
 
     const dim3 grid_up(unsigned(u_n_pad / 64), unsigned((rows + 63) / 64));
-    if (imma_rocm_gr_pf_unroll2_enabled()) {
-        imma_u8_c64_pf_tiled_64x64_v2_kernel<false, 1, true><<<grid_up, 256, 0, s>>>(
-            uw64, uw_sc, uw_su, lo_u32, lo_scales, lo_sums, gr_gate, nullptr,
-            w_up.out_scale, w_up.n_out, u_n_pad, w_up.n_in, rows);
-    } else {
-        imma_u8_c64_pf_tiled_64x64_v2_kernel<false, 1, false><<<grid_up, 256, 0, s>>>(
-            uw64, uw_sc, uw_su, lo_u32, lo_scales, lo_sums, gr_gate, nullptr,
-            w_up.out_scale, w_up.n_out, u_n_pad, w_up.n_in, rows);
-    }
+    imma_u8_c64_pf_tiled_64x64_v2_kernel<false, 1, false><<<grid_up, 256, 0, s>>>(
+        uw64, uw_sc, uw_su, lo_u32, lo_scales, lo_sums, gr_gate, nullptr,
+        w_up.out_scale, w_up.n_out, u_n_pad, w_up.n_in, rows);
 
     return true;
 #endif
@@ -25816,33 +25071,15 @@ bool imma_gr_down_k4_seg_and_up_gate_mean(const ImmaGrMatDesc& w_down, const Imm
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 // Wave R16-C: Fail-closed HIP toggle enabling fused 128-CTA finish+up for U8 GR
 // (eliminates 6x imma_gr_finish_lo_quant_kernel launches per step on gfx1030, 0-ULP exact).
-static inline bool imma_rocm_parse_u8_gr_fuse_finish_env(const char* v) noexcept {
-    if (!v || !*v) return true;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-rocm] FATAL: invalid HERD_ROCM_U8_GR_FUSE_FINISH='%s' "
-                 "(expected unset, \"\", '0', or '1')\n",
-                 v);
-    std::abort();
-}
 
 static inline bool imma_rocm_u8_gr_fuse_finish_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_u8_gr_fuse_finish_env(std::getenv("HERD_ROCM_U8_GR_FUSE_FINISH"));
-    return enabled;
+    return true;
 }
 #endif
 
 // Wave X70: In-graph 1-thread clock64() per-subkernel probe for rows==2 2xGR (HERD_MUSA_PROFILE_GR_GRAPH=1, default OFF, 0-atomics).
 static inline bool imma_gr_graph_prof_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_PROFILE_GR_GRAPH");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_PROFILE_GR_GRAPH='%s' (expected 0|1)\n", v);
-        std::abort();
-    }();
+    static const bool on = herd::parse_strict_01_getenv("herd", "HERD_MUSA_PROFILE_GR_GRAPH", false);
     return on;
 }
 
@@ -26018,10 +25255,7 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
     const auto* wu_su = reinterpret_cast<const uint32_t*>(wub + w_up.wsums_off);
     auto s = static_cast<cudaStream_t>(stream);
 
-    static const bool prof_gr = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_PROFILE_GR");
-        return v && v[0] == '1';
-    }();
+    static const bool prof_gr = herd::env_flag_01("HERD_MUSA_PROFILE_GR", false);
     static int prof_gr_cnt[16] = {};
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     const bool uncaptured = prof_gr && (rows == 4 || rows == 8) &&
@@ -26044,70 +25278,16 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
     // Wave M6-A: Skip zero-padded tail CTAs beyond n_act (260 vs 320 -> -15% down traffic even at B=1!),
     // while keeping `partials` stride strictly `n_pad`. Share GR weights across rows>=2 by default!
     const int n_act = fused_inj ? (hc_lr + 4) : hc_lr;
-    static const bool share_weights = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_SHARE_WEIGHTS");
-        return !v || v[0] != '0';
-    }();
-    // Wave M10-S1: 2x MTT S80 verified A/B (wm10s1_verified_ab.json) proved decoupling loses -0.82%..-1.47%
-    // (136-544 KB d_exp+fo stays in SLC 499 GB/s; split adds 38x CsFence+InvCache). Keep opt-in (=1), default OFF.
-    static const bool decouple_moe_combine = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_DECOUPLE_MOE_COMBINE");
-        return v && v[0] == '1';
-    }();
-
-    static const int gr_fast_mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_GR_FAST");
-        if (v && v[0] == '0') return 0;
-        if (v && v[0] == '2') return 2;
-        if (v && v[0] == '3') return 3;
-        return 1; // Wave CDM-6A/6B: DEFAULT-ON (+21.53 tok/s, 12/12 0-ULP exact)
-    }();
-    static const int gr_fast_min_rows = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_GR_FAST_MIN_ROWS");
-        if (v && v[0] >= '1' && v[0] <= '8') return v[0] - '0';
-        return 1;
-    }();
-    // Wave CDM-9G-1: Opt-in vertical GR fusion (prep in-place r_io + fused 128-CTA finish_up).
-    // Default OFF ("0"): S80 same-binary A/B proved "1" regressed -1.3%..-6.1% across all 8 cases
-    // due to 128-CTA redundant full-row reduction and 31->45 VGPR tier drop vs 22V lo_quant + 20-31V up_128cta.
-    // Strictly fail-closed on invalid values (only unset, "0", or "1" allowed).
-    static const bool gr_fuse_finish = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_FUSE_FINISH");
-        if (!v) {
+    constexpr bool share_weights = true;
+    constexpr bool decouple_moe_combine = false;
+    constexpr int gr_fast_mode = 1;
+    static const int gr_fast_min_rows = herd::env_int("HERD_MUSA_GR_FAST_MIN_ROWS", 1, 1, 8);
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-            return imma_rocm_u8_gr_fuse_finish_enabled();
+    constexpr bool gr_fuse_finish = true;
 #else
-            return false;
+    constexpr bool gr_fuse_finish = false;
 #endif
-        }
-        if (v[0] == '0' && v[1] == '\0') {
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-            (void)imma_rocm_u8_gr_fuse_finish_enabled();
-#endif
-            return false;
-        }
-        if (v[0] == '1' && v[1] == '\0') {
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-            return imma_rocm_u8_gr_fuse_finish_enabled();
-#else
-            return true;
-#endif
-        }
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_GR_FUSE_FINISH='%s' (expected '0' or '1')\n", v);
-        std::abort();
-    }();
-    // Wave X3-A: Decouple in-place r_io update inside 8-CTA gr_prep from gr_fuse_finish.
-    // Default ON ("1" or unset): gr_prep already holds updated r_io in registers, so writing r_io
-    // in place skips comb_buf write (DO_MOE) and switches downstream 128-CTA up / 32x256 finish_up
-    // to UPDATE_R=false (-6.05 MB/beat r_io traffic & -42x prev_inj sigmoid on GPU0). Fail-closed.
-    static const bool gr_inplace_r = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_INPLACE_R");
-        if (!v) return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_GR_INPLACE_R='%s' (expected '0' or '1')\n", v);
-        std::abort();
-    }();
+    constexpr bool gr_inplace_r = true;
     const size_t seg_u32_b = imma_align16(4u * 8u * 512u * sizeof(uint32_t)); // 64 KiB
     const size_t seg_meta_b = imma_align16(4u * 8u * (sizeof(float) + sizeof(uint32_t)));
     const bool use_fast_down = (gr_fast_mode == 1 || gr_fast_mode == 3) && share_weights && rows >= gr_fast_min_rows && rows <= 8 &&
@@ -26383,38 +25563,10 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
         } else
 #endif
         if (do_moe) {
-            static const bool gr_prep_dedup_moe = []() noexcept -> bool {
-                const char* v = std::getenv("HERD_ROCM_GR_PREP_DEDUP_MOE");
-                if (!v || v[0] == 0) return false;
-                if (v[0] == 48 && v[1] == 0) return false;
-                if (v[0] == 49 && v[1] == 0) return true;
-                fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_PREP_DEDUP_MOE=%s (expected 0 or 1)\n", v);
-                std::abort();
-            }();
-            static const bool gr_prep_dedup_256 = []() noexcept -> bool {
-                const char* v = std::getenv("HERD_ROCM_GR_PREP_DEDUP_256");
-                if (!v || v[0] == 0) return false;
-                if (v[0] == 48 && v[1] == 0) return false;
-                if (v[0] == 49 && v[1] == 0) return true;
-                fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_PREP_DEDUP_256=%s (expected 0 or 1)\n", v);
-                std::abort();
-            }();
             if (inplace_r_in_prep) {
-                if (gr_prep_dedup_moe && comb_buf) {
-                    if (gr_prep_dedup_256) {
-                        imma_gr_moe_combine_only_kernel<256><<<dim3(8u, unsigned(rows)), 256, 0, s>>>(
-                            moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w, comb_buf, moe_combine->n_used);
-                    } else {
-                        imma_gr_moe_combine_only_kernel<<<dim3(4u, unsigned(rows)), 64, 0, s>>>(
-                            moe_combine->fo, moe_combine->sg, moe_combine->d, moe_combine->w, comb_buf, moe_combine->n_used);
-                    }
-                    launch_prep(std::false_type{}, std::true_type{}, std::true_type{},
-                                comb_buf, nullptr, nullptr, nullptr, nullptr, moe_combine->inject, nullptr, 0);
-                } else {
-                    launch_prep(std::true_type{}, std::false_type{}, std::true_type{},
-                                nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d,
-                                moe_combine->w, moe_combine->inject, nullptr, moe_combine->n_used);
-                }
+                launch_prep(std::true_type{}, std::false_type{}, std::true_type{},
+                            nullptr, moe_combine->fo, moe_combine->sg, moe_combine->d,
+                            moe_combine->w, moe_combine->inject, nullptr, moe_combine->n_used);
                 update_r = false;
             } else {
                 launch_prep(std::true_type{}, std::false_type{}, std::false_type{},
@@ -26460,68 +25612,21 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
                 imma_gr_down_prequant_rN_kernel<4, true><<<dgrid, 256, 0, s>>>(
                     wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials, w_down.n_in, n_pad, rows);
             } else {
-                static const bool gr_down_fullsmem = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_ROCM_GR_DOWN_FULLSMEM");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                    if (!v || v[0] == 0) return true;
+                constexpr bool gr_down_fullsmem = true;
+                constexpr bool gr_down_splitsm = true;
 #else
-                    if (!v || v[0] == 0) return false;
+                constexpr bool gr_down_fullsmem = false;
+                constexpr bool gr_down_splitsm = false;
 #endif
-                    if (v[0] == 48 && v[1] == 0) return false;
-                    if (v[0] == 49 && v[1] == 0) return true;
-                    fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_DOWN_FULLSMEM=%s (expected 0 or 1)\n", v);
-                    std::abort();
-                }();
-                static const bool gr_down_splitsm = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_ROCM_GR_DOWN_SPLITSM");
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                    if (!v || v[0] == 0) return true;
-#else
-                    if (!v || v[0] == 0) return false;
-#endif
-                    if (v[0] == 48 && v[1] == 0) return false;
-                    if (v[0] == 49 && v[1] == 0) return true;
-                    fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_DOWN_SPLITSM=%s (expected 0 or 1)\n", v);
-                    std::abort();
-                }();
                 if (gr_down_fullsmem && rows == 4 && w_down.n_in == 8192) {
                     if (gr_down_splitsm) {
-                        static const bool gr_down_u2 = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_GR_DOWN_U2");
-                            if (!v || v[0] == 0) return false;
-                            if (v[0] == 48 && v[1] == 0) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_DOWN_U2=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
-                        static const bool gr_down_pf_meta = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_GR_DOWN_PF_META");
-                            if (!v || v[0] == 0) return false;
-                            if (v[0] == 48 && v[1] == 0) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_DOWN_PF_META=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
-                        static const bool gr_down_epi64 = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_GR_DOWN_EPI64");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                            if (!v || v[0] == 0) return true;
+                        constexpr bool gr_down_epi64 = true;
 #else
-                            if (!v || v[0] == 0) return false;
+                        constexpr bool gr_down_epi64 = false;
 #endif
-                            if (v[0] == 48 && v[1] == 0) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_DOWN_EPI64=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
-                        if (gr_down_u2) {
-                            imma_gr_down_prequant_rN_kernel<4, false, true, true, true, false><<<dgrid, 256, 0, s>>>(
-                                wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials, w_down.n_in, n_pad, rows);
-                        } else if (gr_down_pf_meta) {
-                            imma_gr_down_prequant_rN_kernel<4, false, true, true, false, true><<<dgrid, 256, 0, s>>>(
-                                wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials, w_down.n_in, n_pad, rows);
-                        } else
-                        if (gr_down_epi64) { // Only after U2/PF_META are off (PF prefetch is tid<16-only).
+                        if (gr_down_epi64) {
                             imma_gr_down_prequant_rN_kernel<4, false, true, true, false, false, true><<<dgrid, 256, 0, s>>>(
                                 wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials, w_down.n_in, n_pad, rows);
                         } else {
@@ -26550,38 +25655,8 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
                 imma_gr_down_prequant_rN_kernel<2, true><<<dgrid, 256, 0, s>>>(
                     wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials, w_down.n_in, n_pad, rows);
             } else {
-                static const bool gr_down_r2_fullsmem = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_ROCM_GR_DOWN_R2_FULLSMEM");
-                    if (!v || v[0] == 0) return false;
-                    if (v[0] == 48 && v[1] == 0) return false;
-                    if (v[0] == 49 && v[1] == 0) return true;
-                    fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_DOWN_R2_FULLSMEM=%s (expected 0 or 1)\n", v);
-                    std::abort();
-                }();
-                static const bool gr_down_r2_splitsm = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_ROCM_GR_DOWN_SPLITSM");
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                    if (!v || v[0] == 0) return true;
-#else
-                    if (!v || v[0] == 0) return false;
-#endif
-                    if (v[0] == 48 && v[1] == 0) return false;
-                    if (v[0] == 49 && v[1] == 0) return true;
-                    fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_DOWN_SPLITSM=%s (expected 0 or 1)\n", v);
-                    std::abort();
-                }();
-                if (gr_down_r2_fullsmem && rows == 2 && w_down.n_in == 8192) {
-                    if (gr_down_r2_splitsm) {
-                        imma_gr_down_prequant_rN_kernel<2, false, true, true><<<dgrid, 256, 0, s>>>(
-                            wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials, w_down.n_in, n_pad, rows);
-                    } else {
-                        imma_gr_down_prequant_rN_kernel<2, false, true, false><<<dgrid, 256, 0, s>>>(
-                            wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials, w_down.n_in, n_pad, rows);
-                    }
-                } else {
-                    imma_gr_down_prequant_rN_kernel<2, false, false><<<dgrid, 256, 0, s>>>(
-                        wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials, w_down.n_in, n_pad, rows);
-                }
+                imma_gr_down_prequant_rN_kernel<2, false, false><<<dgrid, 256, 0, s>>>(
+                    wd_u4, fast_seg_u32, fast_seg_sc, fast_seg_su, partials, w_down.n_in, n_pad, rows);
             }
         }
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
@@ -26723,10 +25798,7 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
     }
 
     if (do_pgr) cudaEventRecord(pev1, s);
-    static const bool gr_up_r4_for_r8 = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_UP_R4_FOR_R8");
-        return v && v[0] == '1';
-    }();
+    constexpr bool gr_up_r4_for_r8 = false;
     if (use_fast_up) {
         if (gr_fuse_finish) {
             if (rows >= 5) {
@@ -26790,96 +25862,30 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
                             partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
                             wu_u4, wu_sc, wu_su, gr_xn, out_mixed, r_io, upd_ao, upd_inj, w_up.out_scale, hc_lr, rows);
                     } else {
-                        static const bool gr_finish_p1_par4 = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_GR_FINISH_P1_PAR4");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                            if (!v || v[0] == 0) return true;
+                        constexpr bool gr_finish_p1_par4 = true;
+                        constexpr bool gr_finish_up_splitbuf = true;
 #else
-                            if (!v || v[0] == 0) return false;
+                        constexpr bool gr_finish_p1_par4 = false;
+                        constexpr bool gr_finish_up_splitbuf = false;
 #endif
-                            if (v[0] == 48 && v[1] == 0) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_FINISH_P1_PAR4=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
-                        static const bool gr_finish_p2_pf4 = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_GR_FINISH_P2_PF4");
-                            if (!v || v[0] == 0) return false;
-                            if (v[0] == 48 && v[1] == 0) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_FINISH_P2_PF4=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
-                        static const bool gr_finish_up_pf = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_GR_FINISH_UP_PF");
-                            if (!v || v[0] == 0) return false;
-                            if (v[0] == 48 && v[1] == 0) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_FINISH_UP_PF=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
-                        static const bool gr_finish_up_splitbuf = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_GR_FINISH_UP_SPLITBUF");
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                            if (!v || v[0] == 0) return true;
-#else
-                            if (!v || v[0] == 0) return false;
-#endif
-                            if (v[0] == 48 && v[1] == 0) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_FINISH_UP_SPLITBUF=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
                         if (gr_finish_p1_par4 && rows == 4 && hc_lr == 256) {
-                            if (gr_finish_p2_pf4) {
-                                imma_gr_finish_up_128cta_rN_kernel<4, false, false, true, true><<<128u, 256, 0, s>>>(
-                                    partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
-                                    wu_u4, wu_sc, wu_su, gr_xn, out_mixed, r_io, nullptr, nullptr, w_up.out_scale, hc_lr, rows);
-                            } else if (gr_finish_up_pf) {
-                                imma_gr_finish_up_128cta_rN_kernel<4, false, false, true, false, true><<<128u, 256, 0, s>>>(
-                                    partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
-                                    wu_u4, wu_sc, wu_su, gr_xn, out_mixed, r_io, nullptr, nullptr, w_up.out_scale, hc_lr, rows);
-                            } else if (gr_finish_up_splitbuf) {
-                                static const bool gr_finish_drop_b2 = []() noexcept -> bool {
-                                    const char* v = std::getenv("HERD_ROCM_GR_FINISH_DROP_B2");
-                                    if (!v || v[0] == 0) return false;
-                                    if (v[0] == 48 && v[1] == 0) return false;
-                                    if (v[0] == 49 && v[1] == 0) return true;
-                                    fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_FINISH_DROP_B2=%s (expected 0 or 1)\n", v);
-                                    std::abort();
-                                }();
-                                static const int gr_finish_p1_pf_split = []() noexcept -> int {
-                                    const char* v = std::getenv("HERD_ROCM_GR_FINISH_P1_PF_SPLIT");
+                            if (gr_finish_up_splitbuf) {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                                    if (!v || v[0] == 0) return 2;
+                                constexpr int gr_finish_p1_pf_split = 2;
 #else
-                                    if (!v || v[0] == 0) return 0;
+                                constexpr int gr_finish_p1_pf_split = 0;
 #endif
-                                    if (v[1] == 0 && (v[0] == 48 || v[0] == 49 || v[0] == 50)) return int(v[0] - 48);
-                                    fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_FINISH_P1_PF_SPLIT=%s (expected 0, 1 or 2)\n", v);
-                                    std::abort();
-                                }();
-                                if (gr_finish_drop_b2) {
-                                    imma_gr_finish_up_128cta_rN_kernel<4, false, false, true, false, false, true, true><<<128u, 256, 0, s>>>(
-                                        partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
-                                        wu_u4, wu_sc, wu_su, gr_xn, out_mixed, r_io, nullptr, nullptr, w_up.out_scale, hc_lr, rows);
-                                } else if (gr_finish_p1_pf_split == 1) {
+                                if (gr_finish_p1_pf_split == 1) {
                                     imma_gr_finish_up_128cta_rN_kernel<4, false, false, true, false, true, true, false, false><<<128u, 256, 0, s>>>(
                                         partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
                                         wu_u4, wu_sc, wu_su, gr_xn, out_mixed, r_io, nullptr, nullptr, w_up.out_scale, hc_lr, rows);
                                 } else if (gr_finish_p1_pf_split == 2) {
-                                    static const bool gr_finish_p2_pf_meta = []() noexcept -> bool {
-                                        const char* v = std::getenv("HERD_ROCM_GR_FINISH_P2_PF_META");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                                        if (!v || v[0] == 0) return true;
+                                    constexpr bool gr_finish_p2_pf_meta = true;
 #else
-                                        if (!v || v[0] == 0) return false;
+                                    constexpr bool gr_finish_p2_pf_meta = false;
 #endif
-                                        if (v[0] == 48 && v[1] == 0) return false;
-                                        if (v[0] == 49 && v[1] == 0) return true;
-                                        fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_FINISH_P2_PF_META=%s (expected 0 or 1)\n", v);
-                                        std::abort();
-                                    }();
                                     if (gr_finish_p2_pf_meta) {
                                         imma_gr_finish_up_128cta_rN_kernel<4, false, false, true, false, true, true, false, true, true><<<128u, 256, 0, s>>>(
                                             partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
@@ -26922,41 +25928,9 @@ bool imma_gr_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const
                             partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
                             wu_u4, wu_sc, wu_su, gr_xn, out_mixed, r_io, upd_ao, upd_inj, w_up.out_scale, hc_lr, rows);
                     } else {
-                        static const bool gr_finish_p1_par2 = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_GR_FINISH_P1_PAR2");
-                            if (!v || v[0] == 0) return false;
-                            if (v[0] == 48 && v[1] == 0) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_FINISH_P1_PAR2=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
-                        static const bool gr_finish_r2_splitbuf = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_GR_FINISH_UP_SPLITBUF");
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                            if (!v || v[0] == 0) return true;
-#else
-                            if (!v || v[0] == 0) return false;
-#endif
-                            if (v[0] == 48 && v[1] == 0) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            fprintf(stderr, "FATAL: invalid HERD_ROCM_GR_FINISH_UP_SPLITBUF=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
-                        if (gr_finish_p1_par2 && rows == 2 && hc_lr == 256) {
-                            if (gr_finish_r2_splitbuf) {
-                                imma_gr_finish_up_128cta_rN_kernel<2, false, false, true, false, false, true><<<128u, 256, 0, s>>>(
-                                    partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
-                                    wu_u4, wu_sc, wu_su, gr_xn, out_mixed, r_io, nullptr, nullptr, w_up.out_scale, hc_lr, rows);
-                            } else {
-                                imma_gr_finish_up_128cta_rN_kernel<2, false, false, true, false, false, false><<<128u, 256, 0, s>>>(
-                                    partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
-                                    wu_u4, wu_sc, wu_su, gr_xn, out_mixed, r_io, nullptr, nullptr, w_up.out_scale, hc_lr, rows);
-                            }
-                        } else {
-                            imma_gr_finish_up_128cta_rN_kernel<2, false, false><<<128u, 256, 0, s>>>(
-                                partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
-                                wu_u4, wu_sc, wu_su, gr_xn, out_mixed, r_io, nullptr, nullptr, w_up.out_scale, hc_lr, rows);
-                        }
+                        imma_gr_finish_up_128cta_rN_kernel<2, false, false><<<128u, 256, 0, s>>>(
+                            partials, wd_sc, w_down.out_scale, n_pad, gr_lo, out_inj, fused_inj,
+                            wu_u4, wu_sc, wu_su, gr_xn, out_mixed, r_io, nullptr, nullptr, w_up.out_scale, hc_lr, rows);
                     }
                 }
             }
@@ -27323,30 +26297,14 @@ bool imma_gr_singlepass_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, 
 // as a compatibility alias and now maps to the same R==2-only behavior as "1" (it no longer opens R==4).
 // 0 = off (3-launch fallback for all rows), 1 = R==2 only, 2 = compat alias of 1; invalid value aborts.
 static inline int imma_musa_gr_fuse_prep_down_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_GR_FUSE_PREP_DOWN");
-        if (!v || !v[0]) return 1;
-        if (v[0] == '0' && v[1] == '\0') return 0;
-        if ((v[0] == '1' || v[0] == '2') && v[1] == '\0') return 1;
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_GR_FUSE_PREP_DOWN='%s' (expected '0', '1', or '2')\n", v);
-        std::abort();
-    }();
-    return mode;
+    return 1;
 }
 
 // Wave X65-D2: Fail-closed opt-in toggle for DO_MOE=false 64-CTA 2-launch fused_prep_down
 // on rows in {3, 4} (uses 4-pass imma_gr_fpd_r34_down_64cta_kernel, SMEM = 2,656 B <= 3,072 B).
 // Default OFF (0); explicit "1" enables; invalid value aborts (fail-closed).
 static inline bool imma_musa_gr_fpd_r34_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_FPD_R34");
-        if (!v || !v[0]) return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_GR_FPD_R34='%s' (expected '0' or '1')\n", v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 bool imma_gr_64cta_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, const ImmaGrMatDesc& w_up,
@@ -27481,7 +26439,7 @@ bool imma_gr_64cta_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down,
         return true;
     }
 
-    // Wave X65-D2 + X66-D2: opt-in rows in {3, 4} split FPD path (default OFF via HERD_MUSA_GR_FPD_R34=1).
+    // Wave X65-D2 + X66-D2: opt-in rows in {3, 4} split FPD path (default OFF via musa_gr_fpd_r34=1).
     // Covers both !do_moe (41/80) and do_moe (39/80 -> 80/80 total); do_moe uses in-place prep so finish_up keeps UPDATE_R=false.
     // Uses distinct prep_r34_grid to keep R==2 contract anchors untouched.
     const bool use_fpd_r34 = (fpd_mode > 0) && imma_musa_gr_fpd_r34_enabled() && (rows == 3 || rows == 4);
@@ -27588,106 +26546,50 @@ bool imma_gr_64cta_fused_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down,
 #if defined(__MUSA_BUILD__)
 // Wave X23-A: Fail-closed toggle selecting 0-loop 4-Cluster grid 2-half GR R=16 kernels (default ON).
 static inline bool musa_gr_r16_2half_grid_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_GR_R16_2HALF_GRID");
-    if (!v || v[0] == '\0') return true;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_GR_R16_2HALF_GRID='%s' (expected unset, 0, or 1)\n",
-                 v);
-    std::abort();
+    return true;
 }
 
 // Wave X25-A: Fail-closed toggle splitting fused 4 out_inj columns into 8-CTA 16-way kernel
 // so down_grid runs an exact 128-CTA single 4-Cluster wave (default OFF; opt-in =1 after dual-S80 A/B).
 static inline bool musa_gr_r16_split_inj4_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_GR_R16_SPLIT_INJ4");
-    if (!v || v[0] == '\0') return false;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_GR_R16_SPLIT_INJ4='%s' (expected unset, 0, or 1)\n",
-                 v);
-    std::abort();
+    return false;
 }
 
 // Wave X30-B: Fail-closed toggle selecting 0-shfl SMEM-tree prep_r16 kernel (default ON, 4-Cluster safe).
 static inline bool musa_gr_prep_r16_0shfl_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_GR_PREP_R16_0SHFL");
-    if (!v || v[0] == '\0') return true;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_GR_PREP_R16_0SHFL='%s' (expected unset, 0, or 1)\n",
-                 v);
-    std::abort();
+    return true;
 }
 
 // Wave X33-E: Fail-closed toggle enabling CTA-uniform piggyback of the 4 fused out_inj columns inside
 // down_grid (128 CTAs, V=45/48, +0 B SMEM, strict 0-ULP; default OFF after S80 A/B showed +0.53 ms/beat
 // regression from 32-CTA serial 2x K-loop stragglers vs 8-CTA tail wave; retained opt-in).
 static inline bool musa_gr_r16_piggyback_inj_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_GR_R16_PIGGYBACK_INJ");
-    if (!v || v[0] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_GR_R16_PIGGYBACK_INJ='%s' (expected unset, 0, or 1)\n",
-                 v);
-    std::abort();
+    return false;
 }
 
 // Wave X37-A: Fail-closed opt-in toggle selecting 16-row single-pass 4-Cluster GR up_gate_mean (default OFF:
 // S80 A/B showed +0.46..+0.97 ms/beat regression from 2-wave 256-CTA -> 1-wave 128-CTA + SH=114 occupancy drop).
 static inline bool musa_gr_r16_up_16row_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_GR_R16_UP_16ROW");
-    if (!v || v[0] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_GR_R16_UP_16ROW='%s' (expected unset, 0, or 1)\n",
-                 v);
-    std::abort();
+    return false;
 }
 
 // Wave X37-A: Fail-closed opt-in toggle selecting 16-row single-pass 4-Cluster GR down_prequant (default OFF:
 // S80 A/B showed +0.52..+0.58 ms/beat regression on b16_16uniq from 68-CTA under-occupancy vs 128-CTA wave).
 static inline bool musa_gr_r16_down_16row_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_GR_R16_DOWN_16ROW");
-    if (!v || v[0] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_GR_R16_DOWN_16ROW='%s' (expected unset, 0, or 1)\n",
-                 v);
-    std::abort();
+    return false;
 }
 
 // Wave X38-3: Fail-closed toggle enabling 128T 4-Cluster native IMMA GR R16 down_prequant (U8 Contig64,
 // 2x1024 B DBUF SMEM + 0-bank-conflict XOR swizzle, 1x weight read, 1 barrier/kt, strict 0-ULP). Default ON.
 static inline bool musa_gr_r16_imma_down_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_GR_R16_IMMA_DOWN");
-    if (!v || v[0] == '\0') return true;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_GR_R16_IMMA_DOWN='%s' (expected unset, 0, or 1)\n",
-                 v);
-    std::abort();
+    return true;
 }
 
 // Wave X38-3 / X39-1: Fail-closed toggle enabling 128T 4-Cluster native IMMA GR R16 up_gate_mean (U8 Contig64,
 // 128 CTAs 1.0 full wave, 1x weight read, 3 total barriers, 0 s_mix, 128T parallel epilogue, strict 0-ULP).
 // Default OFF after X38 isolated S80 A/B showed -0.98 tok/s vs 256T 2-half path; opt-in via =1.
 static inline bool musa_gr_r16_imma_up_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_GR_R16_IMMA_UP");
-    if (!v || v[0] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_GR_R16_IMMA_UP='%s' (expected unset, 0, or 1)\n",
-                 v);
-    std::abort();
+    return false;
 }
 
 // Wave X37-A: 16-row Single-Pass 4-Cluster GR Down Prequant.
@@ -28456,34 +27358,7 @@ bool imma_gr_r16_single_launch_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w
         if (fused_inj && out_inj && prev_inj == out_inj) return false;
     }
 
-    static const bool share_weights = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_SHARE_WEIGHTS");
-        return !v || v[0] != '0';
-    }();
-    static const int gr_fast_mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_GR_FAST");
-        if (v && v[0] == '0') return 0;
-        if (v && v[0] == '2') return 2;
-        if (v && v[0] == '3') return 3;
-        return 1;
-    }();
-    static const bool gr_fuse_finish = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_FUSE_FINISH");
-        if (!v) return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_GR_FUSE_FINISH='%s' (expected '0' or '1')\n", v);
-        std::abort();
-    }();
-    static const bool gr_inplace_r = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_INPLACE_R");
-        if (!v) return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_GR_INPLACE_R='%s' (expected '0' or '1')\n", v);
-        std::abort();
-    }();
-    if (!share_weights || gr_fast_mode != 1 || gr_fuse_finish) return false;
+    constexpr bool gr_inplace_r = true;
 
     const size_t part_b = imma_align16(size_t(rows) * 4u * size_t(n_pad) * sizeof(float));
     const size_t comb_b = do_moe ? imma_align16(size_t(rows) * 2048u * sizeof(float)) : 0u;
@@ -28519,10 +27394,7 @@ bool imma_gr_r16_single_launch_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w
     const bool inplace_r_in_prep = gr_inplace_r && (do_moe || write_prev);
 
     // Wave X30-B: optional uncaptured 4-stage profiling + 0-shfl prep selection.
-    static const bool prof_gr = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_PROFILE_GR");
-        return v && v[0] == '1';
-    }();
+    static const bool prof_gr = herd::env_flag_01("HERD_MUSA_PROFILE_GR", false);
     static int prof_r16_cnt = 0;
     cudaEvent_t pev[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
@@ -28775,42 +27647,22 @@ bool imma_gr_r16_single_launch_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w
 
 // ============================================================================
 // Wave X39-1b: 128T 4-Cluster Native IMMA GR for rows in [2..8] (U8 Contig64)
-//   - musa_gr_r8_imma_enabled():             HERD_MUSA_GR_R8_IMMA (default ON)
-//   - musa_gr_r8_imma_fuse_finish_mode():    HERD_MUSA_GR_R8_IMMA_FUSE_FINISH (0|1|2|3, default 0; explicit 1/2/3 opt-in rows<=2/4/8)
-//   - musa_gr_r8_imma_down_enabled():        HERD_MUSA_GR_R8_IMMA_DOWN (default OFF)
+//   - musa_gr_r8_imma_enabled():             musa_gr_r8_imma (default ON)
+//   - musa_gr_r8_imma_fuse_finish_mode():    musa_gr_r8_imma_fuse_finish (0|1|2|3, default 0; explicit 1/2/3 opt-in rows<=2/4/8)
+//   - musa_gr_r8_imma_down_enabled():        musa_gr_r8_imma_down (default OFF)
 //   - Standalone host entry imma_gr_r8_imma_norm_down_and_up_gate_mean() leaves
 //     imma_gr_fused_norm_down_and_up_gate_mean() 100% untouched.
 // ============================================================================
 static inline bool musa_gr_r8_imma_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_GR_R8_IMMA");
-    if (!v || v[0] == '\0') return true;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_GR_R8_IMMA='%s' (expected unset, 0, or 1)\n",
-                 v);
-    std::abort();
+    return true;
 }
 
 static inline int musa_gr_r8_imma_fuse_finish_mode() noexcept {
-    const char* v = std::getenv("HERD_MUSA_GR_R8_IMMA_FUSE_FINISH");
-    if (!v || v[0] == '\0') return 0;
-    if (v[0] >= '0' && v[0] <= '3' && v[1] == '\0') return int(v[0] - '0');
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_GR_R8_IMMA_FUSE_FINISH='%s' (expected unset, 0, 1, 2, or 3)\n",
-                 v);
-    std::abort();
+    return 0;
 }
 
 static inline bool musa_gr_r8_imma_down_enabled() noexcept {
-    const char* v = std::getenv("HERD_MUSA_GR_R8_IMMA_DOWN");
-    if (!v || v[0] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-imma] FATAL: invalid HERD_MUSA_GR_R8_IMMA_DOWN='%s' (expected unset, 0, or 1)\n",
-                 v);
-    std::abort();
+    return false;
 }
 
 // Wave X39-1b: 128T 4-Cluster 4-kt-per-pass Native IMMA GR R8 Down Prequant (U8 Contig64, opt-in).
@@ -29310,20 +28162,7 @@ bool imma_gr_r8_imma_norm_down_and_up_gate_mean(const ImmaGrMatDesc& w_down, con
         if (fused_inj && out_inj && prev_inj == out_inj) return false;
     }
 
-    const char* share_v = std::getenv("HERD_MUSA_GR_SHARE_WEIGHTS");
-    if (share_v && share_v[0] == '0') return false;
-    const char* fast_v = std::getenv("HERD_MUSA_GR_FAST");
-    if (fast_v && (fast_v[0] == '0' || fast_v[0] == '2' || fast_v[0] == '3')) return false;
-
-    bool gr_inplace_r = true;
-    if (const char* ir_v = std::getenv("HERD_MUSA_GR_INPLACE_R")) {
-        if (ir_v[0] == '1' && ir_v[1] == '\0') gr_inplace_r = true;
-        else if (ir_v[0] == '0' && ir_v[1] == '\0') gr_inplace_r = false;
-        else {
-            std::fprintf(stderr, "FATAL: invalid HERD_MUSA_GR_INPLACE_R='%s' (expected '0' or '1')\n", ir_v);
-            std::abort();
-        }
-    }
+    constexpr bool gr_inplace_r = true;
 
     const size_t part_b = imma_align16(size_t(rows) * 4u * size_t(n_pad) * sizeof(float));
     const size_t comb_b = do_moe ? imma_align16(size_t(rows) * 2048u * sizeof(float)) : 0u;
@@ -29511,14 +28350,10 @@ bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int cou
     // Wave L5 (P0-3): Stable host-side U8-first partition for non-U3 mixed projections.
     // Places 32-step U8 small matrices (GDN ba, QSA wk/wv) at blk 0.. so the final partial wave
     // on 32 MPs executes 2x shorter 16-step U4 blocks (wqkv_gate/wq) instead of a lone slow U8 CTA!
-    static const bool u8_first = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MIXED_U8_FIRST");
-        return !v || v[0] != '0';
-    }();
     ImmaGrMatDesc om[5]{};
     float* oy[5]{};
     int onb[5]{};
-    if (u8_first) {
+    {
         int k = 0;
         for (int i = 0; i < count; ++i) {
             if (!mats[i].is_u4) { om[k] = mats[i]; oy[k] = ys[i]; onb[k] = nb[i]; ++k; }
@@ -29526,8 +28361,6 @@ bool imma_mixed_u4u8_decode(const ImmaGrMatDesc* mats, float* const* ys, int cou
         for (int i = 0; i < count; ++i) {
             if (mats[i].is_u4) { om[k] = mats[i]; oy[k] = ys[i]; onb[k] = nb[i]; ++k; }
         }
-    } else {
-        for (int i = 0; i < count; ++i) { om[i] = mats[i]; oy[i] = ys[i]; onb[i] = nb[i]; }
     }
     if (rows == 1) {
         if (count == 2) {
@@ -29667,14 +28500,10 @@ bool imma_mixed_u4u8_decode_prequant(const ImmaGrMatDesc* mats, float* const* ys
         total_nb += nb[i];
     }
     if (total_nb <= 0) return false;
-    static const bool u8_first = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MIXED_U8_FIRST");
-        return !v || v[0] != '0';
-    }();
     ImmaGrMatDesc om[5]{};
     float* oy[5]{};
     int onb[5]{};
-    if (u8_first) {
+    {
         int k = 0;
         for (int i = 0; i < count; ++i) {
             if (!mats[i].is_u4) { om[k] = mats[i]; oy[k] = ys[i]; onb[k] = nb[i]; ++k; }
@@ -29682,8 +28511,6 @@ bool imma_mixed_u4u8_decode_prequant(const ImmaGrMatDesc* mats, float* const* ys
         for (int i = 0; i < count; ++i) {
             if (mats[i].is_u4) { om[k] = mats[i]; oy[k] = ys[i]; onb[k] = nb[i]; ++k; }
         }
-    } else {
-        for (int i = 0; i < count; ++i) { om[i] = mats[i]; oy[i] = ys[i]; onb[i] = nb[i]; }
     }
     auto s = static_cast<cudaStream_t>(stream);
 #if defined(__MUSA_BUILD__)
@@ -29827,22 +28654,13 @@ bool imma_mixed_u4u8_decode_prequant(const ImmaGrMatDesc* mats, float* const* ys
     return launch_preq(std::integral_constant<int, 2>{});
 }
 
-// Wave M10-S4A: GDN O-07 serpentine grouping toggle (HERD_MUSA_GDN_MIXED2_GROUP):
+// Wave M10-S4A: GDN O-07 serpentine grouping toggle (musa_gdn_mixed2_group):
 //   0 = legacy 192-CTA 4-lane ba fallback
 //   1 = 192-CTA + Warp-0 32T 8x-parallel ba (default: 30/58 VGPR on r1/r2, 2x S80 verified winner)
 //   2 =  96-CTA (G=2) serpentine + Warp-0 32T ba (opt-in)
 //   3 =  64-CTA (G=3) serpentine + 1:1 symmetric Warp-0 32T ba (opt-in)
 static inline int imma_musa_gdn_mixed2_group() noexcept {
-    static const int grp = [] {
-        const char* v = std::getenv("HERD_MUSA_GDN_MIXED2_GROUP");
-        if (!v || !v[0]) return 1;
-        if (v[0] == '0' && v[1] == '\0') return 0;
-        if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '2' && v[1] == '\0') return 2;
-        if (v[0] == '3' && v[1] == '\0') return 3;
-        return 1;
-    }();
-    return grp;
+    return 1;
 }
 
 static inline bool imma_launch_gdn_mixed2_conv_gates_serp_r1(
@@ -30856,30 +29674,13 @@ bool imma_u8_decode(const ImmaU8Meta& w, const float* x, float* y, int rows, voi
                 imma_u8_c64_fw256_inline_q2048_rN_kernel<2><<<unsigned(n_pad >> 6), 256, 0, st>>>(
                     w.base, w.scales_off, w.wsums_off, x, y, w.n_out, rows, scale1);
             } else {
-                static const bool u8_fw256_fs_on = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_ROCM_U8_FW256_Q2048_FULLSMEM");
-                    if (!v || (v[0] == 48 && v[1] == 0)) return false;
-                    if (v[0] == 49 && v[1] == 0) return true;
-                    std::fprintf(stderr, "FATAL: invalid HERD_ROCM_U8_FW256_Q2048_FULLSMEM=%s (expected 0 or 1)\n", v);
-                    std::abort();
-                }();
-                static const bool u8_fw256_sn8_on = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_ROCM_U8_FW256_SN8");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                    if (!v || v[0] == 0) return true;
+                constexpr bool u8_fw256_sn8_on = true;
 #else
-                    if (!v || v[0] == 0) return false;
+                constexpr bool u8_fw256_sn8_on = false;
 #endif
-                    if (v[0] == 48 && v[1] == 0) return false;
-                    if (v[0] == 49 && v[1] == 0) return true;
-                    std::fprintf(stderr, "FATAL: invalid HERD_ROCM_U8_FW256_SN8=%s (expected 0 or 1)\n", v);
-                    std::abort();
-                }();
                 if (u8_fw256_sn8_on && n_pad == 64) {
                     imma_u8_c64_fw256_inline_q2048_r4_sn8_sk8_kernel<<<unsigned(n_pad >> 3), 256, 0, st>>>(
-                        w.base, w.scales_off, w.wsums_off, x, y, w.n_out, rows, scale1);
-                } else if (u8_fw256_fs_on) {
-                    imma_u8_c64_fw256_inline_q2048_r4_fullsmem_kernel<<<unsigned(n_pad >> 6), 256, 0, st>>>(
                         w.base, w.scales_off, w.wsums_off, x, y, w.n_out, rows, scale1);
                 } else {
                     imma_u8_c64_fw256_inline_q2048_rN_kernel<4><<<unsigned(n_pad >> 6), 256, 0, st>>>(
@@ -32342,11 +31143,7 @@ imma_u8_c64_fw512_sk4_inline_mulsig_4096_r4_kernel(const uint4* __restrict__ w64
 }
 
 static inline bool imma_musa_u8_mulsig_sk4_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("HERD_MUSA_U8_MULSIG_SK4");
-        return !(v && v[0] == '0');
-    }();
-    return on;
+    return true;
 }
 
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
@@ -32848,11 +31645,7 @@ imma_u8_shared_down_c64_fw256_inline_q512_rN_kernel(const uint4* __restrict__ w6
 }
 
 static inline bool imma_musa_u8_shexp_fused_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("HERD_MUSA_U8_SHEXP_FUSED");
-        return !(v && v[0] == '0');
-    }();
-    return on;
+    return true;
 }
 
 bool imma_u8_shared_gate_up_swiglu(const ImmaU8Meta& w_gate, const ImmaU8Meta& w_up,
@@ -33079,11 +31872,7 @@ imma_u8_eh_concat_compact_4096_ptrs_kernel(const float* __restrict__ e,
 }
 
 static inline bool imma_musa_u8_eh_compact_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("HERD_MUSA_U8_EH_COMPACT");
-        return !(v && v[0] == '0');
-    }();
-    return on;
+    return true;
 }
 
 bool imma_u8_eh_concat_compact_4096(const float* e, const float* h,
@@ -33193,32 +31982,18 @@ bool imma_u8_eh_concat_compact_4096_ptrs(const float* e, ImmaEhHPtrs4 h_ptrs,
 // - Splits N_TILE=16 into two N_TILE=8 CTAs (34x4=136 CTA for n_act=260, 18x4=72 CTA for n_act=132).
 // - Keeps EXACT partials[(ri*4+ks)*n_out_padded + col] layout (0 changes to finish_lo_quant).
 // - 0-atomic, 0-shfl, static SMEM <= 2,304 B (<= 2,560 B budget), tail OOB guard on n_out_padded.
-// - Default OFF + fail-closed via HERD_MUSA_GR_DOWN_128CTA_TILE (does NOT alter default dispatch).
+// - Default OFF + fail-closed via musa_gr_down_128cta_tile (does NOT alter default dispatch).
 // ============================================================================
 bool imma_gr_down_128cta_tile_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_DOWN_128CTA_TILE");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_DOWN_128CTA_TILE='%s' (expected unset, '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+#if defined(__MUSA_BUILD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 static bool imma_gr_down_t8_prefetch_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_DOWN_T8_PREFETCH");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_DOWN_T8_PREFETCH='%s' (expected unset, '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 template <int R, bool IS_U4, bool PREFETCH = false>
@@ -33585,23 +32360,14 @@ static void imma_gr_launch_down_128cta_tile(
 
 // ============================================================================
 // Wave X71 (Item 2b): Standalone Graph horizontal overlap schedule prototype for 2xGR
-// - Default OFF + fail-closed via HERD_MUSA_GR_GRAPH_OVERLAP.
+// - Default OFF + fail-closed via musa_gr_graph_overlap.
 // - Preserves prep -> down -> finish -> up as 4 DISTINCT kernel launches (NO register-file merge).
 // - Uses cudaEventRecord + cudaStreamWaitEvent only (0-atomic) to fence an independent side
 //   branch on aux_stream overlapping low-CTA micro-kernels (prep 8 CTA, finish 2 CTA).
 // - Null aux_stream / fork_event / join_event safely fall back to serial main_stream execution.
 // ============================================================================
 bool imma_gr_graph_overlap_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_GRAPH_OVERLAP");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_GR_GRAPH_OVERLAP='%s' (expected unset, '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
+    return false;
 }
 
 ImmaGrOverlapSchedule imma_gr_build_overlap_schedule(

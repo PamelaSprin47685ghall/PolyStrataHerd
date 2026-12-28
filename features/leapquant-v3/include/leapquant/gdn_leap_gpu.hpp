@@ -362,10 +362,12 @@ void leap_gdn_upgrade_from_fp32(
     const Config& cfg,
     void* stream);
 
-#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 // Wave K (Black Magic 1 + Road 2A) / Wave R1-B (ROCm HIP): Native Raw-FP16 32-CTA x 512T
 // register-resident 0-LMEM GDN path (0-KL IEEE-754 binary16 state, 8192 floats = 32 KiB/head).
+// Exposed unconditionally alongside leap_gdn_prefill_raw_fp16 so CUDA builds share the layout check.
 constexpr std::size_t kRawFp16HeadFloats = kHeadDim * kHeadDim / 2;
+
+#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 // Wave X61: 128x128 INT8 + per-8 thread-private FP16 scale layout inside the 32 KiB/head slot
 // ([0, 16384) int8_t matrix + [16384, 20480) 512x4 binary16 scales = 20480 B/head, -37.5% BW, 0-barrier).
 constexpr std::size_t kInt8RowScaleOffset = kHeadDim * kHeadDim;
@@ -756,7 +758,7 @@ struct GdnI4EfRowLayout {
 };
 
 // Wide16 per-row-128 I4_EF GDN state update (196 B/row: 128B i8 + 64B i4 EF + 4B fp32 scale).
-// Default OFF + fail-closed under HERD_GDN_INT8_EF_MP=1. priv=0, lds=0 on gfx1030.
+// Retired experimental opt-in (priv=0, lds=0 on gfx1030).
 void leap_gdn_i4ef_r128_step(
     void* state_q_i8_w16,
     void* err_fb_i4_w8,

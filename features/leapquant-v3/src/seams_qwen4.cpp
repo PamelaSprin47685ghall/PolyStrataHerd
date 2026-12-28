@@ -15,6 +15,7 @@ bool gdn_mma_step_sigmoid(float*, float*, float*, const float*, const float*, fl
 #include "mmq.hpp"
 #include "runtime.hpp"
 #include <herd/module.hpp>
+#include <herd/env.hpp>
 #include <herd/patch.hpp>
 #include <herd_kv/qwen4_cache_binding.hpp>
 #include <leapquant/gdn_leap_gpu.hpp>
@@ -92,32 +93,13 @@ extern "C" __attribute__((weak)) bool herd_imma_gdn_mixed2_conv_gates_seqs8(
     int k_heads, int v_heads,
     void* stream) noexcept;
 #endif
-#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP)
 extern "C" __attribute__((weak)) bool herd_imma_can_perhead128_wo(
     const void* wo_p, int n_in, int n_out, int rows) noexcept;
 extern "C" __attribute__((weak)) void herd_imma_arm_pending_perhead128(
     const void* expected_x, void* q8_buf, int n_in, int rows, void* stream) noexcept;
-extern "C" __attribute__((weak)) bool herd_imma_u4_dense_decode_from_hamax_r2(
-    const void* wo_p, float wo_scale, int n_in, int n_out,
-    const float* x, const float* head_amax, float* y, int rows, void* stream) noexcept;
 #endif
 #if defined(__MUSA_BUILD__)
-extern "C" __attribute__((weak)) bool herd_imma_has_u4_gdn_scale_wo(
-    const void* wo_p, int n_in, int n_out, int rows) noexcept;
-extern "C" __attribute__((weak)) bool herd_imma_has_staged_gdn_wo_r2(const void* wo) noexcept;
-extern "C" __attribute__((weak)) bool herd_imma_staged_gdn_wo_r2(
-    const void* wo, float out_scale, const float* raw, const float* ss, const float* norm,
-    const float* z, std::size_t z_stride, bool output_sigmoid, float* y, float eps,
-    void* scratch, void* stream) noexcept;
-extern "C" __attribute__((weak)) bool herd_imma_u4_dense_gdn_scale_decode(
-    const void* wo_p, float out_scale, int n_in, int n_out,
-    const float* x_scaled, const float* ss, float* y,
-    int rows, float eps, void* stream) noexcept;
-extern "C" __attribute__((weak)) bool herd_imma_u4_dense_gdn_scale_gate_decode(
-    const void* wo_p, float out_scale, int n_in, int n_out,
-    const float* x_raw, const float* ss, const float* o_norm,
-    const float* z_base, std::size_t z_row_stride, bool output_sigmoid,
-    float* y, int rows, float eps, void* stream) noexcept;
 extern "C" __attribute__((weak)) bool herd_imma_rec_state_banks(
     const void* engine, float** out_cur_base, float** out_alt_base) noexcept;
 extern "C" __attribute__((weak)) bool herd_imma_packed_dparity_ptr(
@@ -228,64 +210,16 @@ void check_geometry(const Qwen4* e) {
 }
 
 #if defined(STRATA_USE_HIP)
-static bool parse_rocm_gdn_bool_env(const char* name) {
-    const char* v = std::getenv(name);
-    if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    std::fprintf(stderr, "[herd-rocm] FATAL: invalid %s=%s (expected unset, \"\", 0, or 1)\n", name, v);
-    std::abort();
-}
-
 bool rocm_gdn_raw_fp16_env() {
-    static const bool env_on = [] {
-        const char* v = std::getenv("HERD_ROCM_GDN_RAW_FP16");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "leapquant-v3: invalid HERD_ROCM_GDN_RAW_FP16='%s' (expected 0 or 1)\n",
-                     v);
-        std::abort();
-    }();
-    return env_on;
-}
-
-// Default OFF + fail-closed switch for the 3-gate Error-Feedback + 4xFP16 outlier GDN INT8 prototype.
-bool rocm_gdn_int8_ef_mp_env() {
-    static const bool env_on = [] {
-        const char* v = std::getenv("HERD_GDN_INT8_EF_MP");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "leapquant-v3: invalid HERD_GDN_INT8_EF_MP='%s' (expected 0 or 1)\n",
-                     v);
-        std::abort();
-    }();
-    return env_on;
-}
-
-bool rocm_gdn_i4ef_active(const Qwen4* e) {
-    return rocm_gdn_int8_ef_mp_env() && e &&
-           e->s_dim_ == herd::leapquant::kHeadDim && e->v_heads_ > 0;
-}
-
-bool rocm_gdn_pf_chunk_env() {
-    static const bool env_on = parse_rocm_gdn_bool_env("HERD_ROCM_GDN_PF_CHUNK");
-    return env_on;
-}
-
-bool rocm_gdn_pf_strided_fuse_env() {
-    static const bool env_on = parse_rocm_gdn_bool_env("HERD_ROCM_GDN_PF_STRIDED_FUSE");
+    static const bool env_on = herd::parse_strict_01_getenv(
+        "leapquant-v3", "HERD_ROCM_GDN_RAW_FP16", false);
     return env_on;
 }
 #endif
 
 bool musa_gdn_raw_fp16_enabled(const Qwen4* e) {
 #if defined(__MUSA_BUILD__)
-    static const bool env_on = [] {
-        const char* v = std::getenv("HERD_MUSA_GDN_RAW_FP16");
-        return !(v && v[0] == '0');
-    }();
-    if (!env_on || !e) return false;
+    if (!e) return false;
     return e->s_dim_ == herd::leapquant::kHeadDim &&
            e->v_heads_ >= 16 && e->k_heads_ > 0 &&
            (e->v_heads_ % e->k_heads_ == 0) &&
@@ -306,30 +240,9 @@ bool musa_gdn_raw_fp16_enabled(const Qwen4* e) {
 // True when a Qwen4 quantized/custom GDN state mode precludes batch-verifier kernels.
 bool qwen4_quantized_gdn_blocks_verifier(const Qwen4* e) {
 #if defined(STRATA_USE_HIP)
-    return rocm_gdn_raw_fp16_env() || rocm_gdn_int8_ef_mp_env() || musa_gdn_raw_fp16_enabled(e);
+    return rocm_gdn_raw_fp16_env() || musa_gdn_raw_fp16_enabled(e);
 #else
     return musa_gdn_raw_fp16_enabled(e);
-#endif
-}
-
-// Wave X58 Lever B: Opt-in 128x128 INT8 + per-row FP16 scale GDN state compression.
-// Strictly default OFF; enables only on "1" and fails closed on invalid values.
-bool musa_gdn_int8_state_enabled(const Qwen4* e = nullptr) {
-#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)
-    static const bool env_on = [] {
-        const char* v = std::getenv("HERD_MUSA_GDN_INT8_STATE");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "leapquant-v3: invalid HERD_MUSA_GDN_INT8_STATE='%s' (expected 0 or 1)\n",
-                     v);
-        std::abort();
-    }();
-    if (!env_on) return false;
-    return e ? musa_gdn_raw_fp16_enabled(e) : true;
-#else
-    (void)e;
-    return false;
 #endif
 }
 
@@ -338,15 +251,11 @@ bool musa_gdn_int8_state_enabled(const Qwen4* e = nullptr) {
 // (with dlsym(RTLD_DEFAULT, "herd_imma_has_u4_dense") fallback for dynamic loading,
 // avoiding -rdynamic requirements on static-linked binaries) so GDN raw-FP16 kernels
 // skip dead Q8_1 quantization of e->gated_ ONLY when b.wo is repacked as U4 dense.
-// Fails closed (false) when grouped-moe is not linked/loaded, b.wo is non-U4, or HERD_MUSA_GDN_SKIP_WO_Q8=0.
+// Fails closed (false) when grouped-moe is not linked/loaded or b.wo is non-U4.
 bool musa_gdn_skip_wo_q8(const Qwen4* e, const Qwen4::Block& b, int n) noexcept {
-    static const bool env_on = [] {
-        const char* v = std::getenv("HERD_MUSA_GDN_SKIP_WO_Q8");
-        return !(v && v[0] == '0');
-    }();
     // Wave M10-A2: Align with grouped-moe/src/seams.cpp (`is_gdn_gated` drops e->q8_ for all n < 32),
     // eliminating 30-layer dead Q8_1 writes (1.11 MB/beat) and lowering GDN VGPR on B=8 (n=5..8)!
-    if (!env_on || !e || n < 1 || n > 31) return false;
+    if (!e || n < 1 || n > 31) return false;
     if (!b.wo.p || (b.wo.n_in != 4096 && b.wo.n_in != 2048) || b.wo.n_out < 1024) return false;
     if (!e->gated_ || (reinterpret_cast<std::uintptr_t>(e->gated_) & 15u) != 0u) return false;
     using HasU4DenseFn = bool (*)(const void*) noexcept;
@@ -356,124 +265,9 @@ bool musa_gdn_skip_wo_q8(const Qwen4* e, const Qwen4::Block& b, int n) noexcept 
     }();
     return has_u4_dense != nullptr && has_u4_dense(b.wo.p);
 }
-
-// Wave M1 (O-07 / P0-1) + Wave R4: Zero-barrier fusion of 30-layer GDN conv4+SiLU+past+alpha/beta into
-// grouped-moe imma_mixed2 epilogue via zero-coupling weak C ABI. Default ON; set =0 to disable.
-bool musa_gdn_fuse_conv_epilogue_enabled() noexcept {
-    static const bool env_on = [] {
-        const char* v = std::getenv("HERD_MUSA_GDN_FUSE_CONV_EPILOGUE");
-        return !v || v[0] != '0';
-    }();
-    return env_on;
-}
 #endif
 
-// Wave X40-2b: Fail-closed switch for single-seq rows in [5..8] GDN conv4+gates fusion
-// into grouped-moe imma_mixed2 epilogue via weak C ABI herd_imma_gdn_mixed2_conv_gates_r8.
-// Default ON (unset/""/"1"); set =0 to disable; invalid values abort fail-closed.
-[[maybe_unused]]
-bool musa_gdn_fuse_conv_r8_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_FUSE_CONV_R8");
-        if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_GDN_FUSE_CONV_R8='%s' "
-                     "(expected 0|1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-#if defined(__MUSA_BUILD__)
-// Wave M10-Q3 + Wave X41-E: Opt-in zero-atomic, zero-SLC-barrier Split-V GDN (V4=128x256T) paired with
-// wo scalar inv_rms fusion via zero-coupling weak C ABI. Default 0 (OFF); set =4 (V4) to enable;
-// =2 (V2=64x512T) is disabled fail-closed to prevent mp_21 512T 27-barrier hardware hang.
-int musa_gdn_vsplit_wo_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_GDN_VSPLIT_WO");
-        if (!v || !*v) return 0;
-        if (v[0] == '2' && v[1] == '\0') {
-            std::fprintf(stderr,
-                         "[herd-musa] FATAL: HERD_MUSA_GDN_VSPLIT_WO=2 is disabled fail-closed "
-                         "(mp_21 512T 27-barrier hardware hang); use unset/0 or 4\n");
-            std::abort();
-        }
-        if (v[0] == '4' && v[1] == '\0') return 4;
-        return 0;
-    }();
-    return mode;
-}
-
-// Wave X19-A2: Fail-closed opt-in switch for PerHead128 dp4a wo on rows in [9..16].
-// S80 empirical result at B=16 (n=16): 64-barrier dp4a perhead128<16> regresses GPU0 st0 +3.01 ms
-// (17xGDN 23.21 -> 25.62 ms) vs hardware IMMA direct_decode<2,false,2>. Default OFF for n>8;
-// set =1 to opt in; invalid values abort fail-closed.
-bool musa_wo_perhead128_r16_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_WO_PERHEAD128_R16");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_WO_PERHEAD128_R16='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-// Wave CDM-14: Fail-closed gate-in-SplitV switch (default ON = 1/unset/""; =0 falls back to
-// legacy wo-side use_exact_gate path for same-binary A/B). Invalid values abort fail-closed.
-bool musa_gdn_vsplit_gate_in_splitv_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_VSPLIT_GATE_IN_SPLITV");
-        if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_GDN_VSPLIT_GATE_IN_SPLITV='%s' "
-                     "(expected 0|1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-// Wave X4-A + Wave X8-D: Fail-closed PerHead128 wo fusion switch (default ON = 1/unset/"";
-// S80 11-arm ablation: beat -117..-259 us across all workloads, b4_mix +6.87 tok/s, 0-ULP; =0 disables).
-bool musa_wo_perhead128_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_WO_PERHEAD128");
-        if (!v || !*v || (v[0] == '1' && v[1] == '\0')) return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_WO_PERHEAD128='%s' "
-                     "(expected 0|1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-// Wave X93: Default-OFF fail-closed switch for barrier-safe (.has_barrier=true) single-seq PLE conv_res
-// kernel (eliminates GPU0 node#18 +29us forceSplitKick(localBarrier) with strict 0-ULP parity).
-[[maybe_unused]] bool musa_ple_conv_bar_fix_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_PLE_CONV_BAR_FIX");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_PLE_CONV_BAR_FIX='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-#endif
-
-#if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP)
 using CanPerHead128WoFn = bool (*)(const void*, int, int, int) noexcept;
 using ArmPendingPerHead128Fn = void (*)(const void*, void*, int, int, void*) noexcept;
 
@@ -517,170 +311,10 @@ Q4Ph128Decision q4_ph128_decide(const Qwen4* e, const Qwen4::Block& b, int n,
 }
 #endif
 
-#if defined(__MUSA_BUILD__)
-
-using HasU4GdnScaleWoFn = bool (*)(const void*, int, int, int) noexcept;
-using U4DenseGdnScaleDecodeFn = bool (*)(
-    const void*, float, int, int, const float*, const float*, float*, int, float, void*) noexcept;
-
-HasU4GdnScaleWoFn resolve_has_u4_gdn_scale_wo() noexcept {
-    static const HasU4GdnScaleWoFn fn = []() noexcept -> HasU4GdnScaleWoFn {
-        if (&herd_imma_has_u4_gdn_scale_wo != nullptr) return &herd_imma_has_u4_gdn_scale_wo;
-        return reinterpret_cast<HasU4GdnScaleWoFn>(dlsym(RTLD_DEFAULT, "herd_imma_has_u4_gdn_scale_wo"));
-    }();
-    return fn;
-}
-
-U4DenseGdnScaleDecodeFn resolve_u4_dense_gdn_scale_decode() noexcept {
-    static const U4DenseGdnScaleDecodeFn fn = []() noexcept -> U4DenseGdnScaleDecodeFn {
-        if (&herd_imma_u4_dense_gdn_scale_decode != nullptr) return &herd_imma_u4_dense_gdn_scale_decode;
-        return reinterpret_cast<U4DenseGdnScaleDecodeFn>(dlsym(RTLD_DEFAULT, "herd_imma_u4_dense_gdn_scale_decode"));
-    }();
-    return fn;
-}
-
-bool musa_gdn_vsplit_wo_eligible(const void* wo_p, int n_in, int n_out, int rows) noexcept {
-    const HasU4GdnScaleWoFn has_fn = resolve_has_u4_gdn_scale_wo();
-    const U4DenseGdnScaleDecodeFn dec_fn = resolve_u4_dense_gdn_scale_decode();
-    return has_fn != nullptr && dec_fn != nullptr && has_fn(wo_p, n_in, n_out, rows);
-}
-
-bool musa_gdn_vsplit_wo_decode(const void* wo_p, float out_scale, int n_in, int n_out,
-                               const float* x_scaled, const float* ss, float* y,
-                               int rows, float eps, void* stream) noexcept {
-    const U4DenseGdnScaleDecodeFn dec_fn = resolve_u4_dense_gdn_scale_decode();
-    return dec_fn != nullptr && dec_fn(wo_p, out_scale, n_in, n_out, x_scaled, ss, y, rows, eps, stream);
-}
-
-using U4DenseGdnScaleGateDecodeFn = bool (*)(
-    const void*, float, int, int, const float*, const float*, const float*,
-    const float*, std::size_t, bool, float*, int, float, void*) noexcept;
-
-U4DenseGdnScaleGateDecodeFn resolve_u4_dense_gdn_scale_gate_decode() noexcept {
-    static const U4DenseGdnScaleGateDecodeFn fn = []() noexcept -> U4DenseGdnScaleGateDecodeFn {
-        if (&herd_imma_u4_dense_gdn_scale_gate_decode != nullptr) return &herd_imma_u4_dense_gdn_scale_gate_decode;
-        return reinterpret_cast<U4DenseGdnScaleGateDecodeFn>(dlsym(RTLD_DEFAULT, "herd_imma_u4_dense_gdn_scale_gate_decode"));
-    }();
-    return fn;
-}
-
-bool musa_gdn_vsplit_wo_gate_decode(const void* wo_p, float out_scale, int n_in, int n_out,
-                                    const float* x_raw, const float* ss, const float* o_norm,
-                                    const float* z_base, std::size_t z_row_stride, bool output_sigmoid,
-                                    float* y, int rows, float eps, void* stream) noexcept {
-    const U4DenseGdnScaleGateDecodeFn dec_fn = resolve_u4_dense_gdn_scale_gate_decode();
-    return dec_fn != nullptr && dec_fn(wo_p, out_scale, n_in, n_out, x_raw, ss, o_norm, z_base, z_row_stride, output_sigmoid, y, rows, eps, stream);
-}
-
-inline bool musa_gdn_head32_staged_r2_enabled() noexcept {
-    static const bool enabled = []() noexcept {
-        const char* v = std::getenv("HERD_MUSA_GDN_HEAD32_STAGED_R2");
-        if (!v || !*v || (v[0] == '0' && !v[1])) return false;
-        if (v[0] == '1' && !v[1]) return true;
-        std::fprintf(stderr, "leapquant-v3: invalid HERD_MUSA_GDN_HEAD32_STAGED_R2='%s' (expected 0 or 1)\n", v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-// Only the fused, single-sequence raw FP16 path calls this. The convolution
-// has consumed the projection, so proj_ can hold [2][32][4] square sums.
-// q8_ stays separate: two 4096-element Q8_1 rows fit CompactX, not both.
-bool musa_try_staged_gdn_r2(Qwen4* e, const Qwen4::Block& b, int n, bool int8_state,
-                            void* gdn_out_q, float* cur_s, float* snap_s, bool output_sigmoid) {
-    if (!musa_gdn_head32_staged_r2_enabled() || n != 2 || int8_state || gdn_out_q || e->opt_.dump ||
-        e->v_heads_ != 32 || e->s_dim_ != 128 || e->d_inner_ != 4096 ||
-        e->k_heads_ <= 0 || e->k_heads_ > 32 || (e->k_heads_ & (e->k_heads_ - 1)) ||
-        b.wo.n_in != 4096 || b.wo.n_out != 2048 || e->rows_ < 2 || e->buf_rows_ < 2 || !e->st_) return false;
-    const float* norm = strata::poly::fp(b.o_norm);
-    const auto aligned = [](const void* p) { return p && (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; };
-    if (!aligned(cur_s) || !aligned(e->qkv_) || !aligned(e->alpha_) || !aligned(e->beta_) ||
-        !aligned(e->qkv_gate_) || !aligned(e->gated_) || !aligned(e->proj_) || !aligned(e->q8_) ||
-        !aligned(norm) || !e->ao_ || e->proj_ == e->gated_ || e->proj_ == e->qkv_ ||
-        e->q8_ == e->gated_ || e->q8_ == e->proj_) return false;
-    if (e->snap_bits_ && (!aligned(snap_s) || snap_s == cur_s || e->rec_n_ % 4)) return false;
-    if (!musa_gdn_vsplit_wo_eligible(b.wo.p, 4096, 2048, n)) return false;
-    if (!herd_imma_has_staged_gdn_wo_r2 || !herd_imma_staged_gdn_wo_r2) {
-        std::fprintf(stderr, "leapquant-v3: missing staged GDN wo provider\n");
-        std::abort();
-    }
-    if (!herd_imma_has_staged_gdn_wo_r2(b.wo.p)) return false;
-
-    herd::leapquant::leap_q4_gdn_raw_fp16_state_only_staged_r2(
-        e->qkv_, e->alpha_, e->beta_, cur_s, e->gated_, e->proj_, e->k_heads_, e->rms_eps_,
-        e->st_, snap_s, e->rec_n_, e->snap_bits_);
-    // Once state is advanced, a fallback would apply both tokens twice.
-    const int conv = (2 * e->k_heads_ + 32) * 128;
-    if (!herd_imma_staged_gdn_wo_r2(b.wo.p, b.wo.scale, e->gated_, e->proj_, norm,
-                                     e->qkv_gate_ + conv, conv + 4096, output_sigmoid,
-                                     e->ao_, e->rms_eps_, e->q8_, e->st_)) {
-        std::fprintf(stderr, "leapquant-v3: staged GDN wo rejected after state update\n");
-        std::abort();
-    }
-    static thread_local bool reported = false;
-    if (!reported) {
-        std::fprintf(stderr, "[herd-x102] staged_gdn_r2 n=4096\n");
-        reported = true;
-    }
-    return true;
-}
-
-// Wave X94 (2B-1): Fail-closed switch for GDN head-amax fused 64-CTA quantize + 256-CTA pxsum wo decode.
-// Default OFF (unset/""/"0"); set =1 to enable; invalid values abort fail-closed.
-bool musa_gdn_head_amax_quant_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_HEAD_AMAX_QUANT");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "leapquant-v3: invalid HERD_MUSA_GDN_HEAD_AMAX_QUANT='%s' (expected 0 or 1)\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
-
-using U4DenseDecodeFromHamaxR2Fn = bool (*)(
-    const void*, float, int, int, const float*, const float*, float*, int, void*) noexcept;
-
-U4DenseDecodeFromHamaxR2Fn resolve_u4_dense_decode_from_hamax_r2() noexcept {
-    static const U4DenseDecodeFromHamaxR2Fn fn = []() noexcept -> U4DenseDecodeFromHamaxR2Fn {
-        if (&herd_imma_u4_dense_decode_from_hamax_r2 != nullptr) return &herd_imma_u4_dense_decode_from_hamax_r2;
-        return reinterpret_cast<U4DenseDecodeFromHamaxR2Fn>(
-            dlsym(RTLD_DEFAULT, "herd_imma_u4_dense_decode_from_hamax_r2"));
-    }();
-    return fn;
-}
-
-bool musa_has_u4_dense_ptr(const void* ptr) noexcept {
-    using HasU4DenseFn = bool (*)(const void*) noexcept;
-    static const HasU4DenseFn has_u4_dense = []() noexcept -> HasU4DenseFn {
-        if (&herd_imma_has_u4_dense != nullptr) return &herd_imma_has_u4_dense;
-        return reinterpret_cast<HasU4DenseFn>(dlsym(RTLD_DEFAULT, "herd_imma_has_u4_dense"));
-    }();
-    return has_u4_dense != nullptr && has_u4_dense(ptr);
-}
-
-bool musa_u4_dense_decode_from_hamax_r2(const void* wo_p, float out_scale, int n_in, int n_out,
-                                        const float* x, const float* head_amax, float* y,
-                                        int rows, void* stream) noexcept {
-    const U4DenseDecodeFromHamaxR2Fn fn = resolve_u4_dense_decode_from_hamax_r2();
-    return fn != nullptr && fn(wo_p, out_scale, n_in, n_out, x, head_amax, y, rows, stream);
-}
-#endif
-
 std::size_t q4_layer_gdn_floats(const Qwen4* e) {
 #if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)
     if (musa_gdn_raw_fp16_enabled(e)) {
         return std::size_t(3) * e->conv_dim_ + std::size_t(e->v_heads_) * herd::leapquant::kRawFp16HeadFloats;
-    }
-#endif
-#if defined(STRATA_USE_HIP)
-    if (rocm_gdn_i4ef_active(e)) {
-        const std::size_t rows = std::size_t(e->s_dim_);
-        const std::size_t per_head_bytes = herd::leapquant::GdnI4EfRowLayout::bytes_for_rows(rows);
-        return std::size_t(3) * e->conv_dim_ +
-               std::size_t(e->v_heads_) * (per_head_bytes / sizeof(float));
     }
 #endif
     return std::size_t(3) * e->conv_dim_ + std::size_t(e->v_heads_) * kPackedHeadFloats;
@@ -756,9 +390,7 @@ void (*save_orig)(Qwen4*, int, std::int64_t, std::uint8_t*) = nullptr;
 
 bool q4_bypass_to_upstream(const Qwen4* e) {
 #if defined(STRATA_USE_HIP)
-    return !qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e) &&
-           !rocm_gdn_int8_ef_mp_env() &&
-           !rocm_gdn_pf_chunk_env() && !rocm_gdn_pf_strided_fuse_env();
+    return !qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e);
 #else
     (void)e;
     return false;
@@ -768,7 +400,7 @@ bool q4_bypass_to_upstream(const Qwen4* e) {
 std::size_t recurrent(const Qwen4* e) {
     if (q4_bypass_to_upstream(e)) return rec_orig(e);
 #if defined(STRATA_USE_HIP)
-    if (!qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e) && !rocm_gdn_int8_ef_mp_env())
+    if (!qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e))
         return rec_orig(e);
 #endif
     if (e->n_gdn_) check_geometry(e);
@@ -1094,8 +726,7 @@ void ple_q4(Qwen4* e, Qwen4::Block& b, int n) {
                     e->ple_conv_in_, e->ple_gated_, strata::poly::fp(b.ple_conv1d),
                     ple_hist_cur, e->r_, e->hc_dim_, e->ple_conv_k_, e->ple_dil_,
                     n, e->st_, ple_hist_snap, e->rec_n_, e->snap_bits_);
-            } else if (musa_ple_conv_bar_fix_enabled() &&
-                e->ple_conv_k_ == 4 && e->ple_dil_ == 3 &&
+            } else if (e->ple_conv_k_ == 4 && e->ple_dil_ == 3 &&
                 (n < 32 || (ple_hist_snap != nullptr && e->snap_bits_ != 0u))) {
                 herd::leapquant::leap_q4_ple_conv_res_bar_safe(
                     e->ple_conv_in_, e->ple_gated_, strata::poly::fp(b.ple_conv1d),
@@ -1183,23 +814,12 @@ void ple_q4(Qwen4* e, Qwen4::Block& b, int n) {
         }
     }
 
-    static const bool ple_fused_on = [] {
-        const char* v = std::getenv("HERD_MUSA_PLE_FUSED_GATE_CONV");
-        return v && v[0] == '1';
-    }();
     e->lin_pair(b.ple_key, b.ple_value, e->ple_emb_, e->ple_k_, e->ple_v_, n, nullptr);
 
     if (chain_rows || graph_verifier) {
         const bool v2 = chain_rows != 0;
         float* ple_ws = e->step_snap_ + q4_ple_ws_offset(*e, v2);
         const auto* dev_plan = reinterpret_cast<const PleVerifyPlan*>(graph_verifier + e->n_gdn_);
-        if (ple_fused_on && !v2 && graph_slots >= 2) {
-            herd::leapquant::leap_q4_ple_gate_norm_conv_verify_device(dev_plan, graph_slots, ple_ws,
-                e->ple_k_, e->ple_v_, strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
-                strata::poly::fp(b.ple_norm_conv), strata::poly::fp(b.ple_conv1d), e->r_,
-                e->n_embd_, e->hc_, e->ple_conv_k_, e->ple_dil_, e->rms_eps_, e->st_);
-            return;
-        }
         strata::poly::q4_ple_gate_norm(e->ple_k_, e->ple_v_, e->r_,
             strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
             strata::poly::fp(b.ple_norm_conv), e->ple_gated_, e->ple_conv_in_,
@@ -1224,13 +844,6 @@ void ple_q4(Qwen4* e, Qwen4::Block& b, int n) {
         i += 1 + paired;
     }
     float* ple_ws = e->step_snap_ + q4_ple_ws_offset(*e, false);
-    if (ple_fused_on && plan.n >= 2) {
-        herd::leapquant::leap_q4_ple_gate_norm_conv_verify(plan, ple_ws,
-            e->ple_k_, e->ple_v_, strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
-            strata::poly::fp(b.ple_norm_conv), strata::poly::fp(b.ple_conv1d), e->r_,
-            e->n_embd_, e->hc_, e->ple_conv_k_, e->ple_dil_, e->rms_eps_, e->st_);
-        return;
-    }
     strata::poly::q4_ple_gate_norm(e->ple_k_, e->ple_v_, e->r_,
         strata::poly::fp(b.ple_norm_key), strata::poly::fp(b.ple_norm_query),
         strata::poly::fp(b.ple_norm_conv), e->ple_gated_, e->ple_conv_in_,
@@ -1245,61 +858,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         gdn_orig(e, b, n);
         return;
     }
-#if defined(STRATA_USE_HIP)
-    if (!qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e) && !rocm_gdn_int8_ef_mp_env()) {
-        const bool pf_chunk = rocm_gdn_pf_chunk_env();
-        const bool pf_fuse = rocm_gdn_pf_strided_fuse_env();
-        if ((pf_chunk || pf_fuse) && !e->rows_of_ && n >= 16 &&
-            e->s_dim_ == herd::leapquant::kHeadDim && e->snap_bits_ == 0 && !e->recording_ &&
-            b.wqkv_gate.p && b.beta_alpha.p &&
-            e->k_heads_ > 0 && e->v_heads_ > 0 && (e->v_heads_ % e->k_heads_ == 0)) {
-            e->lin(b.wqkv_gate, e->xn_, e->qkv_gate_, n, e->xq_);
-            e->lin(b.beta_alpha, e->xn_, e->beta_alpha_, n, e->xq_);
-            if (!pf_fuse) {
-                strata::poly::q4_split_2d(e->qkv_gate_, e->proj_, e->z_, e->conv_dim_, e->d_inner_, n, e->st_);
-                strata::poly::q4_split_2d(e->beta_alpha_, e->beta_, e->alpha_, e->v_heads_, e->v_heads_, n, e->st_);
-                strata::poly::conv4_silu(e->proj_, b.past, strata::poly::fp(b.conv), e->qkv_, e->conv_dim_, n, e->st_,
-                                         nullptr, e->rec_n_, 0u);
-                const auto slot = acquire_q4_prefill_slot(e);
-                void* wy_ws = static_cast<float*>(slot.ptr) +
-                              std::size_t(e->v_heads_) * (std::size_t(herd::leapquant::kHeadDim) * herd::leapquant::kHeadDim);
-                herd::leapquant::leap_gdn_prefill_fp32(
-                    e->qkv_, e->alpha_, e->beta_, strata::poly::fp(b.dt), strata::poly::fp(b.a),
-                    b.s, e->z_, strata::poly::fp(b.o_norm), e->gated_,
-                    e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, true);
-            } else {
-                const int qkv_gate_stride = e->conv_dim_ + e->d_inner_;
-                const int gate_stride = 2 * e->v_heads_;
-                herd::leapquant::leap_gdn_conv4_silu_strided(
-                    e->qkv_gate_, qkv_gate_stride, b.past, strata::poly::fp(b.conv),
-                    e->qkv_, e->conv_dim_, n, e->st_);
-                if (pf_chunk) {
-                    const auto slot = acquire_q4_prefill_slot(e);
-                    void* wy_ws = static_cast<float*>(slot.ptr) +
-                                  std::size_t(e->v_heads_) * (std::size_t(herd::leapquant::kHeadDim) * herd::leapquant::kHeadDim);
-                    herd::leapquant::leap_gdn_prefill_fp32_strided(
-                        e->qkv_, e->beta_alpha_, gate_stride, e->alpha_, e->beta_,
-                        strata::poly::fp(b.dt), strata::poly::fp(b.a), b.s,
-                        e->qkv_gate_ + e->conv_dim_, qkv_gate_stride,
-                        strata::poly::fp(b.o_norm), e->gated_,
-                        e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, true);
-                } else {
-                    herd::leapquant::leap_gdn_step_fp32_strided(
-                        e->qkv_, e->beta_alpha_, gate_stride, e->alpha_, e->beta_,
-                        strata::poly::fp(b.dt), strata::poly::fp(b.a), b.s,
-                        e->qkv_gate_ + e->conv_dim_, qkv_gate_stride,
-                        strata::poly::fp(b.o_norm), e->gated_,
-                        e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, true);
-                }
-            }
-            e->lin(b.wo, e->gated_, e->ao_, n);
-            return;
-        }
-        gdn_orig(e, b, n);
-        return;
-    }
-#endif
-    if (std::getenv("HERD_SEAM_TRACE")) {
+    if (herd::seam_trace_enabled()) {
         static thread_local bool traced = false;
         if (!traced) {
             std::fprintf(stderr, "[herd-leapquant] Qwen4 GDN hit rows=%d\n", n);
@@ -1320,17 +879,6 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     void* const wo_q8 = q_wo ? e->q8_ : nullptr;
 
     const bool raw_fp16 = musa_gdn_raw_fp16_enabled(e);
-    const bool int8_state = musa_gdn_int8_state_enabled(e);
-#if defined(STRATA_USE_HIP)
-    if (rocm_gdn_int8_ef_mp_env()) {
-        if (e->s_dim_ != herd::leapquant::kHeadDim) {
-            std::fprintf(stderr,
-                         "leapquant-v3: HERD_GDN_INT8_EF_MP=1 requires s_dim==%d (got %d)\n",
-                         herd::leapquant::kHeadDim, e->s_dim_);
-            std::abort();
-        }
-    }
-#endif
     const Q4RecStateBanks rec_banks = resolve_q4_rec_state_banks(e);
     float* const cur_past = q4_bank_cur_ptr(e, rec_banks, b.past);
     float* const snap_past = q4_bank_snap_ptr(e, rec_banks, b.past);
@@ -1338,18 +886,14 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     float* const snap_s = q4_bank_snap_ptr(e, rec_banks, b.s);
 
     if (!e->rows_of_ && b.wqkv_gate.p && b.beta_alpha.p &&
-#if defined(STRATA_USE_HIP)
-        !rocm_gdn_i4ef_active(e) &&
-#endif
         e->s_dim_ == herd::leapquant::kHeadDim && n < 16) {
 #if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)
         if (raw_fp16 &&
 #if defined(__MUSA_BUILD__)
-            ((n >= 1 && n <= 4) || (n >= 5 && n <= 8 && musa_gdn_fuse_conv_r8_enabled())) &&
+            (n >= 1 && n <= 8) &&
 #else
             (n >= 1 && n <= 4) &&
 #endif
-            musa_gdn_fuse_conv_epilogue_enabled() &&
             herd::leapquant::leap_q4_gdn_raw_fp16_conv_epilogue_allowed()) {
             using GdnMixedConvFn = bool (*)(
                 const void*, float, int, int,
@@ -1417,7 +961,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                 void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
 #if defined(__MUSA_BUILD__)
                 const unsigned sibling_req_mask = (n == 3) ? 0x3u : ((n == 4) ? 0x7u : 0u);
-                if (!int8_state && raw_wo_q8 == nullptr &&
+                if (raw_wo_q8 == nullptr &&
                     q4_rec_sibling_tree_is_armed(e, n) &&
                     snap_s != nullptr && sibling_req_mask != 0u &&
                     (e->snap_bits_ & sibling_req_mask) == sibling_req_mask) {
@@ -1429,104 +973,16 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                     e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
                     return;
                 }
-                const int vsplit_wo = musa_gdn_vsplit_wo_mode();
-                if (!int8_state && vsplit_wo > 0 && raw_wo_q8 == nullptr && (e->v_heads_ == 32 || e->v_heads_ == 16) &&
-                    e->gated_ != nullptr && e->q8_ != nullptr &&
-                    ((reinterpret_cast<std::uintptr_t>(e->gated_) |
-                      reinterpret_cast<std::uintptr_t>(e->q8_)) & 15u) == 0u &&
-                    musa_gdn_vsplit_wo_eligible(b.wo.p, int(b.wo.n_in), int(b.wo.n_out), n)) {
-                    float* const ss_buf = reinterpret_cast<float*>(e->q8_);
-                    const bool gate_in_splitv = musa_gdn_vsplit_gate_in_splitv_enabled();
-                    const bool use_exact_gate = !gate_in_splitv && (resolve_u4_dense_gdn_scale_gate_decode() != nullptr);
-                    const int conv_dim = (2 * e->k_heads_ + e->v_heads_) * e->s_dim_;
-                    const std::size_t qg_stride = std::size_t(conv_dim + e->v_heads_ * e->s_dim_);
-                    herd::leapquant::leap_q4_gdn_raw_fp16_state_only_splitv_scaled_rN(
-                        use_exact_gate ? nullptr : e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
-                        cur_s, use_exact_gate ? nullptr : strata::poly::fp(b.o_norm), e->gated_, ss_buf,
-                        e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                        snap_s,
-                        e->rec_n_, e->snap_bits_, cfg.output_sigmoid, vsplit_wo);
-                    const bool ok = use_exact_gate
-                        ? musa_gdn_vsplit_wo_gate_decode(
-                            b.wo.p, b.wo.scale, int(b.wo.n_in), int(b.wo.n_out),
-                            e->gated_, ss_buf, strata::poly::fp(b.o_norm),
-                            e->qkv_gate_ + conv_dim, qg_stride, cfg.output_sigmoid,
-                            e->ao_, n, e->rms_eps_, e->st_)
-                        : musa_gdn_vsplit_wo_decode(
-                            b.wo.p, b.wo.scale, int(b.wo.n_in), int(b.wo.n_out),
-                            e->gated_, ss_buf, e->ao_, n, e->rms_eps_, e->st_);
-                    if (!ok) {
-                        std::fprintf(stderr, "leapquant-v3: GDN splitv_wo decode rejected after eligible probe\n");
-                        std::abort();
-                    }
-                    return;
-                }
-                if (!int8_state && musa_gdn_head_amax_quant_enabled() &&
-                    raw_wo_q8 == nullptr && n == 2 && e->v_heads_ == 32 && e->s_dim_ == 128 &&
-                    int(b.wo.n_in) == 4096 && e->gated_ != nullptr && e->q8_ != nullptr &&
-                    ((reinterpret_cast<std::uintptr_t>(e->gated_) |
-                      reinterpret_cast<std::uintptr_t>(e->q8_)) & 15u) == 0u &&
-                    resolve_u4_dense_decode_from_hamax_r2() != nullptr &&
-                    musa_has_u4_dense_ptr(b.wo.p)) {
-                    float* const head_amax_buf = reinterpret_cast<float*>(e->q8_);
-                    herd::leapquant::leap_q4_gdn_raw_fp16_state_only_hamax_r2(
-                        e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
-                        cur_s, strata::poly::fp(b.o_norm), e->gated_, head_amax_buf,
-                        e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                        snap_s, e->rec_n_, e->snap_bits_, cfg.output_sigmoid);
-                    if (musa_u4_dense_decode_from_hamax_r2(
-                            b.wo.p, b.wo.scale, int(b.wo.n_in), int(b.wo.n_out),
-                            e->gated_, head_amax_buf, e->ao_, n, e->st_)) {
-                        return;
-                    }
-                    e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
-                    return;
-                }
 #endif
-#if defined(__MUSA_BUILD__)
-                const Q4Ph128Decision ph128 =
-                    q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, musa_wo_perhead128_enabled(), 16);
-#elif defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP)
                 const Q4Ph128Decision ph128 =
                     q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, true, 16);
-#else
-                const Q4Ph128Decision ph128{};
-#endif
                 const bool use_ph128 = ph128.use;
+#else
+                const bool use_ph128 = false;
+#endif
                 void* const gdn_out_q = use_ph128 ? e->q8_ : raw_wo_q8;
                 float* const gdn_out_fp32 = use_ph128 ? nullptr : e->gated_;
-#if defined(__MUSA_BUILD__)
-                // HERD_MUSA_GDN_HEAD32_VSPLIT2_256 / leap_q4_gdn_raw_fp16_head32_vsplit2_256_r2_kernel
-                if (!int8_state && !use_ph128 && raw_wo_q8 == nullptr && gdn_out_q == nullptr && n == 2 && e->v_heads_ == 32 &&
-                    e->s_dim_ == 128 && e->k_heads_ > 0 && ((e->k_heads_ & (e->k_heads_ - 1)) == 0) &&
-                    e->gated_ != nullptr && e->q8_ != nullptr &&
-                    ((reinterpret_cast<std::uintptr_t>(e->gated_) |
-                      reinterpret_cast<std::uintptr_t>(e->q8_)) & 15u) == 0u &&
-                    !musa_gdn_vsplit_gate_in_splitv_enabled() &&
-                    resolve_u4_dense_gdn_scale_gate_decode() != nullptr &&
-                    musa_gdn_vsplit_wo_eligible(b.wo.p, int(b.wo.n_in), int(b.wo.n_out), n)) {
-                    float* const ss_buf = reinterpret_cast<float*>(e->q8_);
-                    const int conv_dim = (2 * e->k_heads_ + e->v_heads_) * e->s_dim_;
-                    const std::size_t qg_stride = std::size_t(conv_dim + e->v_heads_ * e->s_dim_);
-                    if (herd::leapquant::leap_q4_gdn_raw_fp16_state_only_vsplit2_256_r2(
-                            e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
-                            cur_s, strata::poly::fp(b.o_norm), e->gated_, ss_buf,
-                            e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                            snap_s, e->rec_n_, e->snap_bits_, cfg.output_sigmoid)) {
-                        const bool ok = musa_gdn_vsplit_wo_gate_decode(
-                            b.wo.p, b.wo.scale, int(b.wo.n_in), int(b.wo.n_out),
-                            e->gated_, ss_buf, strata::poly::fp(b.o_norm),
-                            e->qkv_gate_ + conv_dim, qg_stride, cfg.output_sigmoid,
-                            e->ao_, n, e->rms_eps_, e->st_);
-                        if (!ok) {
-                            std::fprintf(stderr, "leapquant-v3: GDN vsplit2_256 wo decode rejected after eligible probe\n");
-                            std::abort();
-                        }
-                        return;
-                    }
-                }
-                if (musa_try_staged_gdn_r2(e, b, n, int8_state, gdn_out_q, cur_s, snap_s, cfg.output_sigmoid)) return;
-#endif
                 if (n == 1) {
                     herd::leapquant::leap_q4_gdn_raw_fp16_state_only_r1(
                         e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
@@ -1542,9 +998,11 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                         snap_s,
                         e->rec_n_, e->snap_bits_, cfg.output_sigmoid, use_ph128);
                 }
+#if defined(STRATA_USE_HIP)
                 if (use_ph128) {
                     ph128.arm(e->gated_, e->q8_, int(b.wo.n_in), n, e->st_);
                 }
+#endif
                 e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
                 return;
             }
@@ -1569,12 +1027,6 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                 e->rec_n_, e->snap_bits_, cfg.output_sigmoid);
             e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
             return;
-        }
-#endif
-#if defined(STRATA_USE_HIP)
-        if (rocm_gdn_i4ef_active(e)) {
-            std::fprintf(stderr, "leapquant-v3: refusing FP32 leap_q4_gdn_decode_fused with HERD_GDN_INT8_EF_MP=1\n");
-            std::abort();
         }
 #endif
         herd::leapquant::leap_q4_gdn_decode_fused(
@@ -1606,7 +1058,6 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     // paired with leap_q4_gdn_raw_fp16_state_only_seqs8 (INLINE_L2_QK=true, rsqrtf), eliminating 30 conv launches/step!
     // Falls back cleanly to seqs4 (for n <= 8, conv.n <= 4) or standard lin_mixed + step_seqs_fused when disabled/rejected.
     if (n >= 2 && n <= 16 && packed_proj && fused_seqs && raw_fp16 &&
-        musa_gdn_fuse_conv_epilogue_enabled() &&
         herd::leapquant::leap_q4_gdn_raw_fp16_conv_epilogue_allowed()) {
         strata::poly::SeqStates conv, delta;
         bool valid_seq_rows = true;
@@ -1691,7 +1142,6 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     // Fuses wqkv_gate(U4) + beta_alpha(U8) + per-seq conv4+SiLU+past/snap into 1 launch, paired with
     // leap_q4_gdn_raw_fp16_state_only_seqs4 (INLINE_L2_QK=true), eliminating 30 conv launches/beat!
     if (raw_fp16 && fused_seqs && packed_proj && n >= 2 && n <= 8 &&
-        musa_gdn_fuse_conv_epilogue_enabled() &&
         herd::leapquant::leap_q4_gdn_raw_fp16_conv_epilogue_allowed()) {
         strata::poly::SeqStates conv, delta;
         bool valid_seq_rows = true;
@@ -1752,19 +1202,11 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                     std::copy(delta.state, delta.state + delta.n, batch.state);
                     std::copy(delta.snap, delta.snap + delta.n, batch.snap);
                     void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
-                    const Q4Ph128Decision ph128 =
-                        q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, musa_wo_perhead128_enabled(), 16);
-                    const bool use_ph128 = ph128.use;
-                    void* const gdn_out_q = use_ph128 ? e->q8_ : raw_wo_q8;
-                    float* const gdn_out_fp32 = use_ph128 ? nullptr : e->gated_;
                     herd::leapquant::leap_q4_gdn_raw_fp16_state_only_seqs4_dparity(
                         e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
-                        batch, d_parity, strata::poly::fp(b.o_norm), gdn_out_fp32, gdn_out_q,
+                        batch, d_parity, strata::poly::fp(b.o_norm), e->gated_, raw_wo_q8,
                         e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                        cfg.output_sigmoid, use_ph128);
-                    if (use_ph128) {
-                        ph128.arm(e->gated_, e->q8_, int(b.wo.n_in), n, e->st_);
-                    }
+                        cfg.output_sigmoid, false);
                     e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
                     return;
                 }
@@ -1787,23 +1229,11 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
                 std::copy(delta.state, delta.state + delta.n, batch.state);
                 std::copy(delta.snap, delta.snap + delta.n, batch.snap);
                 void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
-#if defined(__MUSA_BUILD__)
-                const Q4Ph128Decision ph128 =
-                    q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr, musa_wo_perhead128_enabled(), 16);
-#else
-                const Q4Ph128Decision ph128{};
-#endif
-                const bool use_ph128 = ph128.use;
-                void* const gdn_out_q = use_ph128 ? e->q8_ : raw_wo_q8;
-                float* const gdn_out_fp32 = use_ph128 ? nullptr : e->gated_;
                 herd::leapquant::leap_q4_gdn_raw_fp16_state_only_seqs4(
                     e->qkv_gate_, e->qkv_, e->alpha_, e->beta_,
-                    batch, strata::poly::fp(b.o_norm), gdn_out_fp32, gdn_out_q,
+                    batch, strata::poly::fp(b.o_norm), e->gated_, raw_wo_q8,
                     e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                    cfg.output_sigmoid, use_ph128);
-                if (use_ph128) {
-                    ph128.arm(e->gated_, e->q8_, int(b.wo.n_in), n, e->st_);
-                }
+                    cfg.output_sigmoid, false);
                 e->lin(b.wo, e->gated_, e->ao_, n, raw_wo_q8);
                 return;
             }
@@ -1819,10 +1249,7 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
     const float* alpha_in = nullptr;
     const float* beta_in = nullptr;
     int gate_stride = 0;
-    static const bool prof_gdn = [] {
-        const char* v = std::getenv("HERD_MUSA_PROFILE_GDN");
-        return v && v[0] == '1';
-    }();
+    static const bool prof_gdn = herd::env_flag_01("HERD_MUSA_PROFILE_GDN", false);
     static std::atomic<int> prof_gdn_cnt[17]{};
     bool do_pg = false;
     if (prof_gdn && (n == 4 || n == 8 || n == 16)) {
@@ -1876,110 +1303,6 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         }
     }
 
-#if defined(STRATA_USE_HIP)
-    if (rocm_gdn_i4ef_active(e)) {
-        if (e->snap_bits_ != 0) {
-            std::fprintf(stderr,
-                         "leapquant-v3: HERD_GDN_INT8_EF_MP=1 is incompatible with GDN snapshots\n");
-            std::abort();
-        }
-        const auto i4ef_slot = acquire_q4_prefill_slot(e);
-        auto* state_fp32 = static_cast<float*>(i4ef_slot.ptr);
-        void* wy_ws = state_fp32 + std::size_t(e->v_heads_) *
-                                      (std::size_t(herd::leapquant::kHeadDim) * herd::leapquant::kHeadDim);
-        const int heads = e->v_heads_;
-        const int keys = e->k_heads_;
-        auto finish_i4ef = [&](int rows) {
-            e->lin(b.wo, e->gated_, e->ao_, rows, wo_q8);
-        };
-        if (!e->rows_of_) {
-            if (snap_s || snap_past) {
-                std::fprintf(stderr,
-                             "leapquant-v3: HERD_GDN_INT8_EF_MP=1 is incompatible with GDN snapshots\n");
-                std::abort();
-            }
-            if (packed_proj) {
-                const int qkv_gate_stride = e->conv_dim_ + e->d_inner_;
-                herd::leapquant::leap_gdn_conv4_silu_strided(
-                    e->qkv_gate_, qkv_gate_stride, cur_past, strata::poly::fp(b.conv),
-                    e->qkv_, e->conv_dim_, n, e->st_);
-                herd::leapquant::leap_gdn_i4ef_to_fp32(
-                    cur_s, state_fp32, heads, e->s_dim_, e->st_);
-                herd::leapquant::leap_gdn_prefill_fp32_strided(
-                    e->qkv_, e->beta_alpha_, gate_stride, e->alpha_, e->beta_,
-                    strata::poly::fp(b.dt), strata::poly::fp(b.a), state_fp32,
-                    z, proj_stride, strata::poly::fp(b.o_norm), e->gated_,
-                    heads, keys, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
-            } else {
-                strata::poly::conv4_silu(proj, cur_past, strata::poly::fp(b.conv), e->qkv_,
-                                         e->conv_dim_, n, e->st_, nullptr, e->rec_n_, 0u);
-                herd::leapquant::leap_gdn_i4ef_to_fp32(
-                    cur_s, state_fp32, heads, e->s_dim_, e->st_);
-                herd::leapquant::leap_gdn_prefill_fp32(
-                    e->qkv_, alpha, beta, strata::poly::fp(b.dt), strata::poly::fp(b.a),
-                    state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
-                    heads, keys, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
-            }
-            herd::leapquant::leap_gdn_fp32_to_i4ef(
-                state_fp32, cur_s, heads, e->s_dim_, e->st_);
-            finish_i4ef(n);
-            return;
-        }
-        for (int i = 0, m; i < n; i += m) {
-            const int seq = e->rows_of_[i].seq;
-            m = i + 1 < n && e->rows_of_[i + 1].seq == seq ? 2 : 1;
-            if (e->rows_of_[i].snap != nullptr) {
-                std::fprintf(stderr,
-                             "leapquant-v3: HERD_GDN_INT8_EF_MP=1 is incompatible with GDN snapshots\n");
-                std::abort();
-            }
-            float* seq_past = e->seq_state(seq, b.past);
-            float* seq_s = e->seq_state(seq, b.s);
-            if (packed_proj) {
-                const int qkv_gate_stride = e->conv_dim_ + e->d_inner_;
-                const int gate_stride = 2 * e->v_heads_;
-                herd::leapquant::leap_gdn_conv4_silu_strided(
-                    e->qkv_gate_ + std::size_t(i) * std::size_t(qkv_gate_stride), qkv_gate_stride,
-                    seq_past, strata::poly::fp(b.conv),
-                    e->qkv_ + std::size_t(i) * std::size_t(e->conv_dim_),
-                    e->conv_dim_, m, e->st_);
-                herd::leapquant::leap_gdn_i4ef_to_fp32(
-                    seq_s, state_fp32, heads, e->s_dim_, e->st_);
-                herd::leapquant::leap_gdn_prefill_fp32_strided(
-                    e->qkv_ + std::size_t(i) * std::size_t(e->conv_dim_),
-                    e->beta_alpha_ + std::size_t(i) * std::size_t(gate_stride), gate_stride,
-                    e->alpha_ + std::size_t(i) * std::size_t(heads),
-                    e->beta_ + std::size_t(i) * std::size_t(heads),
-                    strata::poly::fp(b.dt), strata::poly::fp(b.a), state_fp32,
-                    e->qkv_gate_ + std::size_t(i) * std::size_t(qkv_gate_stride) + e->conv_dim_,
-                    qkv_gate_stride, strata::poly::fp(b.o_norm),
-                    e->gated_ + std::size_t(i) * std::size_t(e->d_inner_),
-                    heads, keys, m, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
-            } else {
-                strata::poly::conv4_silu(
-                    proj + std::size_t(i) * std::size_t(e->conv_dim_), seq_past,
-                    strata::poly::fp(b.conv),
-                    e->qkv_ + std::size_t(i) * std::size_t(e->conv_dim_),
-                    e->conv_dim_, m, e->st_, nullptr, e->rec_n_, 0u);
-                herd::leapquant::leap_gdn_i4ef_to_fp32(
-                    seq_s, state_fp32, heads, e->s_dim_, e->st_);
-                herd::leapquant::leap_gdn_prefill_fp32(
-                    e->qkv_ + std::size_t(i) * std::size_t(e->conv_dim_),
-                    alpha + std::size_t(i) * std::size_t(heads),
-                    beta + std::size_t(i) * std::size_t(heads),
-                    strata::poly::fp(b.dt), strata::poly::fp(b.a), state_fp32,
-                    z + std::size_t(i) * std::size_t(e->d_inner_),
-                    strata::poly::fp(b.o_norm),
-                    e->gated_ + std::size_t(i) * std::size_t(e->d_inner_),
-                    heads, keys, m, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
-            }
-            herd::leapquant::leap_gdn_fp32_to_i4ef(
-                state_fp32, seq_s, heads, e->s_dim_, e->st_);
-        }
-        finish_i4ef(n);
-        return;
-    }
-#endif
 
 #if !defined(STRATA_GPU_METAL)
     if (chain_rows) {
@@ -2085,42 +1408,23 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
             if (raw_fp16) {
                 void* const raw_wo_q8 = musa_gdn_skip_wo_q8(e, b, n) ? nullptr : wo_q8;
 #if defined(__MUSA_BUILD__)
-                static const bool gdn_split_v_off = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_MUSA_GDN_SPLIT_V");
-                    return !(v && v[0] >= '1' && v[0] <= '4' && v[1] == '\0');
-                }();
-                const Q4Ph128Decision ph128 =
-                    q4_ph128_decide(e, b, n, raw_wo_q8 == nullptr,
-                                    (packed_proj && gdn_split_v_off && musa_wo_perhead128_enabled() &&
-                                     conv.n >= 1 && conv.n <= 8 &&
-                                     (n <= 8 || musa_wo_perhead128_r16_enabled())),
-                                    16);
                 const std::uint8_t* const d_parity =
-                    (gdn_split_v_off && conv.n >= 1 && conv.n <= 8 &&
+                    (conv.n >= 1 && conv.n <= 8 &&
                      !(conv.n == 1 && conv.rows[0] == 1))
                         ? resolve_packed_dparity_ptr(e)
                         : nullptr;
 #else
-                const Q4Ph128Decision ph128{};
                 const std::uint8_t* const d_parity = nullptr;
 #endif
-                const bool use_ph128 = ph128.use;
                 if (packed_proj) {
-                    void* const gdn_out_q = use_ph128 ? e->q8_ : raw_wo_q8;
-                    float* const gdn_out_fp32 = use_ph128 ? nullptr : e->gated_;
-                    if (do_pg) cudaEventRecord(pgev[2], static_cast<cudaStream_t>(e->st_));
+                    if (do_pg) (void)cudaEventRecord(pgev[2], static_cast<cudaStream_t>(e->st_));
                     herd::leapquant::leap_q4_gdn_raw_fp16_step_seqs_fused(
                         e->qkv_gate_, e->beta_alpha_, strata::poly::fp(b.conv), conv.state, conv.snap,
                         e->qkv_, e->alpha_, e->beta_, strata::poly::fp(b.dt), strata::poly::fp(b.a),
-                        batch, strata::poly::fp(b.o_norm), gdn_out_fp32,
+                        batch, strata::poly::fp(b.o_norm), e->gated_,
                         e->s_dim_, e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_,
-                        cfg.output_sigmoid, gdn_out_q, use_ph128, d_parity);
-                    if (do_pg) cudaEventRecord(pgev[3], static_cast<cudaStream_t>(e->st_));
-#if defined(__MUSA_BUILD__)
-                    if (use_ph128) {
-                        ph128.arm(e->gated_, e->q8_, int(b.wo.n_in), n, e->st_);
-                    }
-#endif
+                        cfg.output_sigmoid, raw_wo_q8, false, d_parity);
+                    if (do_pg) (void)cudaEventRecord(pgev[3], static_cast<cudaStream_t>(e->st_));
                 } else {
                     strata::poly::conv4_silu_seqs(proj, conv, strata::poly::fp(b.conv), e->qkv_, e->conv_dim_, e->st_);
                     for (int s_idx = 0; s_idx < batch.n; ++s_idx) {
@@ -2257,33 +1561,14 @@ void gdn(Qwen4* e, Qwen4::Block& b, int n) {
         const auto slot = acquire_q4_prefill_slot(e);
 #if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP)
         if (raw_fp16) {
-            static const bool gdn_pf_fuse_fp16 = []() {
-                const char* v = std::getenv("HERD_ROCM_GDN_PF_FUSE_FP16");
-                if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-                if (v[0] == '1' && v[1] == '\0') return true;
-                std::fprintf(stderr, "FATAL: invalid HERD_ROCM_GDN_PF_FUSE_FP16=%s (expected 0 or 1)\n", v);
-                std::abort();
-            }();
             auto* state_fp32 = static_cast<float*>(slot.ptr);
             void* wy_ws = state_fp32 + std::size_t(e->v_heads_) *
                           (std::size_t(herd::leapquant::kHeadDim) * herd::leapquant::kHeadDim);
-            if (int8_state) {
-                herd::leapquant::leap_gdn_int8_to_fp32(cur_s, state_fp32, e->v_heads_, e->s_dim_, e->st_);
-                herd::leapquant::leap_gdn_prefill_fp32(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
-                    strata::poly::fp(b.a), state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
-                    e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
-                herd::leapquant::leap_gdn_fp32_to_int8(state_fp32, cur_s, e->v_heads_, e->s_dim_, e->st_);
-            } else if (gdn_pf_fuse_fp16) {
-                herd::leapquant::leap_gdn_prefill_raw_fp16(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
-                    strata::poly::fp(b.a), cur_s, state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
-                    e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
-            } else {
-                herd::leapquant::leap_gdn_raw_fp16_to_fp32(cur_s, state_fp32, e->v_heads_, e->s_dim_, e->st_);
-                herd::leapquant::leap_gdn_prefill_fp32(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
-                    strata::poly::fp(b.a), state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
-                    e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
-                herd::leapquant::leap_gdn_fp32_to_raw_fp16(state_fp32, cur_s, e->v_heads_, e->s_dim_, e->st_);
-            }
+            herd::leapquant::leap_gdn_raw_fp16_to_fp32(cur_s, state_fp32, e->v_heads_, e->s_dim_, e->st_);
+            herd::leapquant::leap_gdn_prefill_fp32(e->qkv_, alpha, beta, strata::poly::fp(b.dt),
+                strata::poly::fp(b.a), state_fp32, z, strata::poly::fp(b.o_norm), e->gated_,
+                e->v_heads_, e->k_heads_, n, e->rms_eps_, e->st_, wy_ws, cfg.output_sigmoid);
+            herd::leapquant::leap_gdn_fp32_to_raw_fp16(state_fp32, cur_s, e->v_heads_, e->s_dim_, e->st_);
             e->lin(b.wo, e->gated_, e->ao_, n);
             return;
         }
@@ -2333,7 +1618,7 @@ void save(Qwen4* e, int il, std::int64_t pos, std::uint8_t* dst) {
         return;
     }
 #if defined(STRATA_USE_HIP)
-    if (!qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e) && !rocm_gdn_int8_ef_mp_env()) {
+    if (!qwen4_cfg().enabled && !musa_gdn_raw_fp16_enabled(e)) {
         save_orig(e, il, pos, dst);
         return;
     }
@@ -2432,7 +1717,7 @@ void settle_q4_common(Qwen4& e, const int* slots, int count, std::uint32_t offer
 namespace herd::leapquant {
 #if defined(STRATA_USE_HIP)
 bool rocm_gdn_quantized_state_active() {
-    return rocm_gdn_raw_fp16_env() || rocm_gdn_int8_ef_mp_env();
+    return rocm_gdn_raw_fp16_env();
 }
 #endif
 extern "C" __attribute__((visibility("default"))) bool herd_leapquant_qwen4_uses_custom_gdn_state() noexcept {
@@ -2534,19 +1819,6 @@ void settle_batch_verifier_v2(Qwen4& e, const int* slots, int count,
 void preflight_qwen4_seams() {
 #if defined(STRATA_USE_HIP)
     (void)rocm_gdn_raw_fp16_env();
-    (void)rocm_gdn_int8_ef_mp_env();
-    (void)rocm_gdn_pf_chunk_env();
-    (void)rocm_gdn_pf_strided_fuse_env();
-    if (rocm_gdn_int8_ef_mp_env() && rocm_gdn_raw_fp16_env()) {
-        std::fprintf(stderr,
-                     "leapquant-v3: HERD_GDN_INT8_EF_MP=1 is incompatible with HERD_ROCM_GDN_RAW_FP16=1\n");
-        std::abort();
-    }
-    if (rocm_gdn_int8_ef_mp_env() && musa_gdn_int8_state_enabled()) {
-        std::fprintf(stderr,
-                     "leapquant-v3: HERD_GDN_INT8_EF_MP=1 is incompatible with HERD_MUSA_GDN_INT8_STATE=1\n");
-        std::abort();
-    }
 #endif
 }
 
@@ -2554,10 +1826,7 @@ int install_qwen4_seams() {
     const bool leap_enabled = herd::leapquant::parse_config_from_env().enabled;
 #if defined(STRATA_USE_HIP)
     const bool rocm_raw_fp16 = rocm_gdn_raw_fp16_env();
-    const bool rocm_ef_mp = rocm_gdn_int8_ef_mp_env();
-    const bool rocm_pf_chunk = rocm_gdn_pf_chunk_env();
-    const bool rocm_pf_fuse = rocm_gdn_pf_strided_fuse_env();
-    if (!leap_enabled && !rocm_raw_fp16 && !rocm_ef_mp && !rocm_pf_chunk && !rocm_pf_fuse) return 0;
+    if (!leap_enabled && !rocm_raw_fp16) return 0;
 #else
     if (!leap_enabled) return 0;
 #endif
@@ -2588,14 +1857,6 @@ int install_qwen4_seams() {
     if (rocm_raw_fp16) {
         std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 sigmoid GDN Raw-FP16 0-KL state active (%zu B/head)\n",
                      herd::leapquant::kRawFp16HeadFloats * sizeof(float));
-    } else if (rocm_ef_mp) {
-        std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 GDN I4-EF state active (%zu B/row, %zu B/head)\n",
-                     herd::leapquant::GdnI4EfRowLayout::kRowBytes,
-                     herd::leapquant::GdnI4EfRowLayout::bytes_for_rows(
-                         herd::leapquant::GdnI4EfRowLayout::kRowDim));
-    } else if (!leap_enabled && (rocm_pf_chunk || rocm_pf_fuse)) {
-        std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 ROCm GDN prefill active (chunk=%d strided_fuse=%d)\n",
-                     rocm_pf_chunk ? 1 : 0, rocm_pf_fuse ? 1 : 0);
     } else
 #endif
     std::fprintf(stderr, "[herd] leapquant-v3: Qwen4 sigmoid GDN compact state active (+ batch verify, %zu B/head)\n",

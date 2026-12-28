@@ -20,11 +20,11 @@
 //        EventRecord + StreamWaitEvent, immediately compute the other micro-batch on st_comp,
 //        and late-wait with a 1-thread clock64() 8-cycle (~0.64 us) backoff flag kernel.
 //   4. Strict dual-card symmetry:
-//      - Plan A (HERD_MUSA_SYM_PP=1, default ON for 2-card split_):
+//      - Plan A (unconditional default for 2-card split_ on MUSA):
 //        Dense/KV/GDN split 20+20 (zero mirror, saves ~2 GiB/card) + 40/40 ALL-U4 experts,
 //        GPU0 Whole-Pass MUSA Graph, step_picks_ propagation to GPU1 (8B picks vs 1 MiB/row),
 //        2-Engine Direct DMA D2D handoff, and B2+ continuous interleaved Tik-Tok (~97% util).
-//      - Plan B (HERD_MUSA_SYM_PP=1 + HERD_MUSA_SYM_EP2=1):
+//      - Plan B (retired EP=2 prototype; sym_ep2_enabled_by_env() returns false):
 //        Same 20+20 PP-Dense/KV/GDN skeleton + 40-layer symmetric 128+128 EP=2 routed experts
 //        so single-stream G1 also uses both GPUs on every MoE layer (zero single-stream idle).
 
@@ -240,7 +240,7 @@ uint64_t* sym_pp_graph_ts_buf(int dev, int cap) noexcept;
 void sym_pp_graph_ts_mark(uint64_t* d_buf, int idx, void* stream) noexcept;
 bool sym_pp_graph_ts_read(uint64_t* d_buf, uint64_t* h_buf, int n, void* stream) noexcept;
 
-// Wave X93 Campaign 1: Controlled CDM CsFence-skip overlap runtime (HERD_MUSA_CDM_OVERLAP=1, default OFF).
+// Wave X93 Campaign 1: Controlled CDM CsFence-skip overlap runtime (retired no-op stubs).
 bool musa_cdm_overlap_enabled() noexcept;
 void musa_cdm_overlap_register_disjoint_pair(const void* fn_prev, const void* fn_next) noexcept;
 void musa_cdm_overlap_mark_disjoint_next(void* stream) noexcept;
@@ -250,7 +250,7 @@ void musa_cdm_overlap_before_launch(void* graph_exec) noexcept;
 void musa_cdm_overlap_after_launch(void* graph_exec) noexcept;
 void musa_cdm_overlap_destroy_exec(void* graph_exec) noexcept;
 
-// Wave X93 Campaign 1: GPU1 node#301 bar-safe float4 copy kernel (HERD_MUSA_GPU1_HN_COPY_KERNEL=1, default OFF).
+// Wave X93 Campaign 1: GPU1 node#301 bar-safe float4 copy kernel (unconditional on MUSA, OFF on HIP).
 bool musa_gpu1_hn_copy_kernel_enabled() noexcept;
 void musa_launch_copy_f32_vec4_bar_safe(float* dst, const float* src, int n_f32, void* stream) noexcept;
 const void* musa_copy_f32_vec4_bar_safe_fn_ptr() noexcept;

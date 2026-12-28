@@ -1,3 +1,4 @@
+#include <herd/env.hpp>
 #include "yarn_config.hpp"
 #include "yarn_rows.hpp"
 
@@ -49,13 +50,13 @@ double number(const char* name, const char* raw) {
 }
 
 double env_num(const char* name, double fallback) {
-    const char* raw = std::getenv(name);
-    return raw && *raw ? number(name, raw) : fallback;
+    const char* raw = herd::env_str(name);
+    return raw ? number(name, raw) : fallback;
 }
 
 void preflight() {
-    const char* raw = std::getenv("HERD_YARN_FACTOR");
-    if (!raw || !*raw || !std::strcmp(raw, "off") || !std::strcmp(raw, "none") || !std::strcmp(raw, "0")) return;
+    const char* raw = herd::env_str("HERD_YARN_FACTOR");
+    if (!raw || !std::strcmp(raw, "off") || !std::strcmp(raw, "none") || !std::strcmp(raw, "0")) return;
     requested.factor = number("HERD_YARN_FACTOR", raw);
     if (!(requested.factor > 1.0) || float(1.0 / requested.factor) == 0.f)
         bad_config("HERD_YARN_FACTOR", "must be > 1 with a representable reciprocal");
@@ -68,8 +69,13 @@ void preflight() {
     if (n_rot && (n_rot < 2.0 || n_rot > std::numeric_limits<int>::max() || std::fmod(n_rot, 2.) != 0.))
         bad_config("HERD_YARN_N_ROT", "must be an even integer >= 2");
     requested.n_rot = static_cast<int>(n_rot);
-    requested.mscale = env_num("HERD_YARN_MSCALE", 0);
-    requested.mscale_set = std::getenv("HERD_YARN_MSCALE") != nullptr;
+    if (const char* mscale_raw = herd::env_str("HERD_YARN_MSCALE")) {
+        requested.mscale = number("HERD_YARN_MSCALE", mscale_raw);
+        requested.mscale_set = true;
+    } else {
+        requested.mscale = 0;
+        requested.mscale_set = false;
+    }
     if (requested.orig_ctx < 0 || (requested.freq_base && requested.freq_base <= 1) ||
         requested.ext_factor < 0 || requested.ext_factor > 1 || requested.beta_slow <= 0 ||
         requested.beta_fast < requested.beta_slow ||

@@ -16,6 +16,11 @@
 #else
 #include "../../musa-compat/include/herd_musa_fast_math.cuh"
 #include "rocm_u4_pf_tile64.hpp"
+#if __has_include(<herd/env.hpp>)
+#include <herd/env.hpp>
+#else
+#include "../../core/include/herd/env.hpp"
+#endif
 #endif
 
 #ifndef GGML_COMMON_DECL_CUDA
@@ -1653,17 +1658,11 @@ static inline void launch_u4_c64_fw_rocm(const uint4* w_u4, const float* w_scale
             w_u4, w_scales, w_sums, x_u32, x_scales, x_sums, y, n_in, n_out, rows, out_scale);
         return;
     }
-    static const int r8_npad_min = []() noexcept -> int {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-        const char* v = std::getenv("HERD_ROCM_U4_C64_R8_2048");
-        if (!v || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) return 2048;
-        if (v[0] == '0' && v[1] == '\0') return 6144;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_U4_C64_R8_2048='%s' (expected 0 or 1)\n", v);
-        std::abort();
+    constexpr int r8_npad_min = 2048;
 #else
-        return 6144;
+    constexpr int r8_npad_min = 6144;
 #endif
-    }();
     if (rows >= 16 && n_pad >= r8_npad_min) {
         const unsigned y_blocks = unsigned((rows + 7) / 8);
         const dim3 grid(unsigned(n_pad / 64), y_blocks);
@@ -1683,14 +1682,7 @@ static inline void launch_u4_c64_fw_rocm(const uint4* w_u4, const float* w_scale
     if (n_pad >= 2048) {
         const dim3 grid(unsigned(n_pad / 64), y_blocks);
         if (n_in <= 2048) {
-            static const bool u4_fw_vecload = []() noexcept -> bool {
-                const char* v = std::getenv("HERD_ROCM_U4_C64_FW_VEC_LOAD");
-                if (!v || v[0] == 0) return false;
-                if (v[0] == 48 && v[1] == 0) return false;
-                if (v[0] == 49 && v[1] == 0) return true;
-                fprintf(stderr, "FATAL: invalid HERD_ROCM_U4_C64_FW_VEC_LOAD=%s (expected 0 or 1)\n", v);
-                std::abort();
-            }();
+            constexpr bool u4_fw_vecload = false;
             if (u4_fw_vecload && n_in == 2048 && ((reinterpret_cast<uintptr_t>(x_u32) & 15u) == 0u)) {
                 imma_u4_c64_fw_rN_kernel<256, true, 4, 512, true><<<grid, 256, 0, st>>>(
                     w_u4, w_scales, w_sums, x_u32, x_scales, x_sums, y, n_in, n_out, rows, out_scale);
@@ -2625,13 +2617,7 @@ imma_u4_c64_fw512_sk4_inline_f32_4096_r4_kernel(const uint4* __restrict__ w_u4,
 // Wave M10-S4C verdict: 2x MTT S80 A/B showed S4C=0 slightly faster than S4C=1
 // (b4_mix 131.09 vs 130.94, b8_mix 172.69 vs 172.15) due to 2x L2=0 FP32 input read.
 // Default OFF; explicit =1 opt-in for A/B testing.
-static inline bool imma_musa_wo_r4_sk4_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("HERD_MUSA_WO_R4_SK4");
-        return v && v[0] == '1';
-    }();
-    return on;
-}
+static inline bool imma_musa_wo_r4_sk4_enabled() noexcept { return false; }
 
 static inline bool imma_launch_u4_f32_4096_r4_sk4(const uint4* w_u4, const float* w_sc,
                                                   const uint32_t* w_su, const float* x,
@@ -4953,61 +4939,22 @@ imma_u4_moe_decode_down_fw512_r256_inline_q512_kernel(const void* const* __restr
 //   targets <= 48 VGPR / 3-4 CTAs/MP, 256T full float2 h_buf quant, 0 B LMEM!)
 //   + optional 288-CTA x 256T (64 rows/CTA) A/B variant.
 // ============================================================================
-inline int imma_musa_moe_down_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_MOE_DOWN_MODE");
-        if (!v || !v[0]) return 1; // default: 144-CTA fw256_r128 ping-pong 2-deep
-        if (v[0] == '0') return 0; // legacy 72-CTA fw512_r256
-        if (v[0] == '2') return 2; // 288-CTA fw256_r64 A/B
-        return 1;
-    }();
-    return mode;
-}
+inline int imma_musa_moe_down_mode() noexcept { return 1; }
 
-inline bool imma_musa_moe_dedup_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_DEDUP");
-        return !v || v[0] != '0';
-    }();
-    return enabled;
-}
+inline bool imma_musa_moe_dedup_enabled() noexcept { return true; }
 
 // Wave X17-B: Fail-closed opt-in toggle for 0-barrier SLC-direct perhead128 GDN wo kernel (R=2/4/8).
 // S80 ELF/bench verdict: slc<2/4/8> V=62 (drops R=2 4-Cluster V=48 -> 2-Cluster, -4% b2 / -6.4% b8) vs orig V=48/53/54.
 // Default OFF (opt-in via "1"): unset/""/"0" -> false, "1" -> true, any other value aborts (refuse to guess).
 #if defined(__MUSA_BUILD__)
-inline bool imma_musa_wo_slc_direct_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_WO_SLC_DIRECT");
-        if (!v || !v[0] || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-imma] invalid HERD_MUSA_WO_SLC_DIRECT='%s' "
-                     "(expected 1|0); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
+inline bool imma_musa_wo_slc_direct_enabled() noexcept { return false; }
 #endif
 
 // Wave X43: Fail-closed opt-in toggle for the native-IMMA PerHead128 WO kernel
 // (imma_u4_c64_perhead128_souter_imma_n8_kernel). Default OFF (unset/""/"0" -> false,
 // "1" -> true, any other value aborts) because its whole-segment fmaf accumulation can
 // differ from the dp4a kernels by a few ULP; turn on only after S80 A/B.
-inline bool imma_musa_wo_perhead128_imma_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_WO_PERHEAD128_IMMA");
-        if (!v || !v[0] || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-imma] invalid HERD_MUSA_WO_PERHEAD128_IMMA='%s' "
-                     "(expected 1|0); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
+inline bool imma_musa_wo_perhead128_imma_enabled() noexcept { return false; }
 
 // Wave X99 (O-24): Fail-closed opt-in mode for the decoupled GDN-wo PerHead128 exact-R2 chain.
 // 0 (default, unset/""/"0"): legacy paths unchanged. 1: (a) perhead128 rows<=2 dispatch uses
@@ -5015,37 +4962,11 @@ inline bool imma_musa_wo_perhead128_imma_enabled() noexcept {
 // 4096 prequant site first tries a standalone per-head quantize kernel feeding that consumer.
 // Any other value aborts (refuse to guess). Numeric semantics differ from the row-quantized
 // legacy chain (per-head scales + R2 reduction tree), so this stays opt-in pending KL gating.
-inline bool imma_musa_gdn_wo_ph128_r2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_WO_PH128_R2");
-        if (!v || !v[0]) return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-imma] invalid HERD_MUSA_GDN_WO_PH128_R2='%s' "
-                     "(expected unset, '', '0', or '1'); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
+inline bool imma_musa_gdn_wo_ph128_r2_enabled() noexcept { return false; }
 
-// Wave X138 (O-24): opt-in standalone GDN-wo PerHead128 exact-R3 chain (HERD_MUSA_GDN_WO_PH128_R3,
+// Wave X138 (O-24): opt-in standalone GDN-wo PerHead128 exact-R3 chain ([collapsed-switch],
 // default OFF, fail-closed on invalid values).
-inline bool imma_musa_gdn_wo_ph128_r3_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_WO_PH128_R3");
-        if (!v || !v[0]) return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-imma] invalid HERD_MUSA_GDN_WO_PH128_R3='%s' "
-                     "(expected unset, '', '0', or '1'); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
+inline bool imma_musa_gdn_wo_ph128_r3_enabled() noexcept { return false; }
 
 __device__ __forceinline__ void u4_quant_h512_256t(const float* __restrict__ h_row_ptr,
                                                    uint32_t* __restrict__ sh,
@@ -7007,7 +6928,7 @@ imma_u4_moe_decode_gu_sk2_dedup_r4_fs_lv64_kernel(const void* const* __restrict_
     }
 }
 
-// HERD_ROCM_MOE_GU_R4_MT2: two adjacent 32-row output blocks share one
+// [collapsed-switch]: two adjacent 32-row output blocks share one
 // route/dedup pass and one sx activation load. Each tile recalculates its
 // weight pointers and PF_META registers, clears accumulators, and executes
 // the original main loop, shuffle reduction, split-K exchange, tail
@@ -7306,7 +7227,7 @@ imma_u4_moe_decode_gu_sk2_dedup_r4_fs_lv64_mt2_kernel(const void* const* __restr
     }
 }
 
-// HERD_ROCM_MOE_GU_R4_EPI2: dual-lane epilogue for the LV64 GU kernel.
+// [collapsed-switch]: dual-lane epilogue for the LV64 GU kernel.
 // On HIP, k4=0 and k4=1 both hold the complete shuffled half partials,
 // so they emit even/odd routed rows in parallel. Non-HIP falls back to
 // the single k4==0 lane. All arithmetic and output indices are verbatim.
@@ -7607,7 +7528,7 @@ imma_u4_moe_decode_gu_sk2_dedup_r4_fs_lv64_epi2_kernel(const void* const* __rest
     }
 }
 
-// HERD_ROCM_MOE_GU_R4_SERIAL: row-repartitioned LV64 GU kernel. Each 128-thread
+// [collapsed-switch]: row-repartitioned LV64 GU kernel. Each 128-thread
 // half owns 16 disjoint output rows over the full K (8 lanes/row), eliminating
 // the split-K sp_g_sep/sp_u_sep SMEM exchange and the tail __syncthreads.
 // Strictly 0-ULP: identical __dp4a product set per output element, uint32
@@ -8090,158 +8011,52 @@ static uint8_t* imma_u3_r8_16row_scratch(int dev, cudaStream_t st) noexcept {
     return nullptr;
 }
 
-static inline bool imma_musa_moe_down_prequant_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_DOWN_PREQUANT");
-        return !(v && v[0] == '0');
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_down_prequant_enabled() noexcept { return true; }
 
-static inline bool imma_musa_moe_down_prequant_r2_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_DOWN_PREQUANT");
-        // Wave X8: Default ON (=2/unset); X8 11-arm S80 ablation: b2_288 -135 us, b2_2200 -133 us, g1 +3.88 tok/s!
-        return !(v && (v[0] == '0' || v[0] == '1'));
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_down_prequant_r2_enabled() noexcept { return true; }
 
 // Wave X30-A: Fail-closed toggle enabling external 128T batch h512 pre-quantization for U3_g256 MoE DOWN
 // (+ Shared U4 DOWN), eliminating 16x redundant 10-barrier u3_quant_h512_256t calls per expert (0-ULP, default ON).
-static inline bool imma_musa_u3_down_prequant_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U3_DOWN_PREQUANT");
-        if (!v || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_U3_DOWN_PREQUANT='%s' (expected 1|0); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u3_down_prequant_enabled() noexcept { return true; }
 
 // Wave X65-D1: Fail-closed toggle enabling DEFER_LOAD=true in U3_g256 MoE GU dedup kernel
 // (single live uint4 weight vector at a time, targeting <=48 VGPR for 4-CTA/MP). Default OFF until S80 A/B verified.
-static inline bool imma_musa_u3_gu_defer_load_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U3_GU_DEFER_LOAD");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_U3_GU_DEFER_LOAD='%s' (expected 0|1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u3_gu_defer_load_enabled() noexcept { return false; }
 
 // Wave X10-B1: Fail-closed toggle for PerGroup32 MoE gu -> down fusion (eliminates 40x/beat quant_h512_batch,
 // 0 weight repack, 0 extra VRAM via 64 KiB imma_moe_h_preq_scratch). Default OFF until S80 A/B verified.
-static inline bool imma_musa_moe_per32_h_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_PER32_H");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_MOE_PER32_H='%s' (expected 0|1)\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_per32_h_enabled() noexcept { return false; }
 
 // Wave X12-B1: Fail-closed toggle for 32-CTA/expert single-64-row-tile PerGroup32 MoE down kernel
 // (eliminates SERIAL_TILE 2-tile loop, halves epilogue barriers, drops VGPR <= 44-48V, eliminates b2 272-CTA half-wave).
-static inline bool imma_musa_moe_per32_down_r64_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_PER32_DOWN_R64");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_MOE_PER32_DOWN_R64='%s' (expected 0|1)\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_per32_down_r64_enabled() noexcept { return false; }
 
 // Wave X12-B2: Fail-closed toggle for compact LPT deduplication plan (subr2 backend, R in {4, 8}).
-static inline bool imma_musa_moe_compact_dedup_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_COMPACT_DEDUP");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_MOE_COMPACT_DEDUP='%s' (expected 0|1)\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_compact_dedup_enabled() noexcept { return false; }
 
 // Wave X67: Fail-closed toggle to route n == 3 through the R=4 MoE dedup path
 // (unlocks compact_dedup<4>, per32<4>, and down_r64<4> for wlen=3 beats). Default OFF.
-static inline bool imma_musa_moe_r3_use_r4_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_R3_USE_R4");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_MOE_R3_USE_R4='%s' (expected 0|1)\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_r3_use_r4_enabled() noexcept { return false; }
 
 // Wave X68: Fail-closed toggle to compact B=2 (y_total == 17) MoE GU/DOWN grids
 // from dim3(16, 17) (272 CTAs, 8.5-wave tail on 32-MP S80) to dim3(16, 16) (256 CTAs,
 // 8 full waves) via a static 2-tile LPT loop on blockIdx.y == 0 covering Shared + slot 15.
 // Default OFF; invalid values abort.
-static inline bool imma_musa_moe_256cta_lpt_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_256CTA_LPT");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_MOE_256CTA_LPT='%s' (expected 0|1)\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_256cta_lpt_enabled() noexcept { return false; }
 
 // Wave X138 (O-24): Fail-closed default-OFF toggle for R=3 256-CTA full-wave compact MoE
 // (V2_union_cnt_v4 standalone GU/DOWN kernels when u <= 15 / total_slots <= 16, 0-ULP).
-static inline bool imma_musa_moe_r3_compact_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_R3_COMPACT");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_MOE_R3_COMPACT='%s' (expected 0|1)\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_r3_compact_enabled() noexcept { return false; }
 
 // Wave X84: Default-OFF fail-closed toggle for paired 4-lane epilogue reduction in MoE down
 // (R==2, !SERIAL_TILE, PREQUANT_H, HAS_SHARED): adds 1,024 B SMEM (~2,136 B << 3,072 B cliff)
 // to cut MUSA epilogue barriers from 8->4 (has1=true) / 4->2 (has1=false), strictly 0-ULP.
 static inline bool imma_musa_moe_down_batch_red_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_DOWN_BATCH_RED");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_MOE_DOWN_BATCH_RED='%s' (expected 0|1)\n",
-                     v);
-        std::abort();
-    }();
-    return on;
+#if defined(__MUSA_BUILD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 template <bool ENABLED>
@@ -9133,7 +8948,7 @@ imma_u4_moe_decode_down_fw256_dedup_r4_lv64_kernel(const void* const* __restrict
     }
 }
 
-// HERD_ROCM_MOE_DOWN_R4_SC: single-column LV64 down kernel. Each CTA owns one
+// [collapsed-switch]: single-column LV64 down kernel. Each CTA owns one
 // of the two independent 64-row blocks in the dual-column kernel; quantization,
 // the dp4a product sequence, the integer reduction, and the float epilogue are
 // verbatim, so every output remains strictly 0-ULP.
@@ -9407,7 +9222,7 @@ imma_u4_moe_decode_down_fw256_dedup_r4_lv64_sc_kernel(const void* const* __restr
 //   - Keeping kSubR=2 strictly halves live accumulators & staging to <= 62 VGPR (2-Cluster!)
 //     with <= 2,304 B static SMEM (<= 3 KiB 4-Cluster cliff), 0 LMEM, 0 atomics, and
 //     0-ULP exact multi-chunk support for arbitrary cnt in 1..R via local wg_it/wu_it pointers!
-//   - Zero changes to existing kSubR=4 kernels; opt-in via HERD_MUSA_MOE_DEDUP_SUBR2=1 for S80 A/B.
+//   - Zero changes to existing kSubR=4 kernels; opt-in via [collapsed-switch]=1 for S80 A/B.
 // ============================================================================
 template <int R, bool HAS_SHARED, bool SPLIT_PROJ = false>
 __global__ void __launch_bounds__(256, 4)
@@ -15940,13 +15755,7 @@ imma_u4_moe_decode_down_r64_dedup_rN_inline_q512_kernel(const void* const* __res
 // Wave M10-S3: Full-wave 64-row MoE dedup Down toggle.
 // 2x MTT S80 verified A/B (wm10s3_verified_ab.json): splitting 16->32 CTAs/expert doubles L2=0 h_buf cold reads
 // & inline q512 quant (-0.79%..-2.08% across all 8 cases despite -17..-18 VGPR). Default OFF (opt-in via =1).
-static inline bool imma_musa_moe_dedup_down_r64_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("HERD_MUSA_MOE_DEDUP_DOWN_R64");
-        return v && v[0] == '1';
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_dedup_down_r64_enabled() noexcept { return false; }
 
 // Wave M10-S3: Standalone 64-row MoE dedup Down dispatcher (kept outside imma_launch_moe_dedup_rN
 // so legacy launch-set audits stay 100% undisturbed).
@@ -15986,54 +15795,17 @@ static inline bool imma_launch_moe_dedup_down_r64(
 }
 
 // Wave M10-O2 + M10-P2: SubR=2 U4 MoE dedup default ON for B=4/8 (proven +6.0%/+6.1% & 12/12 0-ULP EXACT on 2x S80!).
-// Set HERD_MUSA_MOE_DEDUP_SUBR2=0 to fall back to legacy kSubR=4 path.
+// Set [collapsed-switch]=0 to fall back to legacy kSubR=4 path.
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
-static inline bool imma_musa_moe_dedup_subr2_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("HERD_MUSA_MOE_DEDUP_SUBR2");
-        return !(v && v[0] == '0');
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_dedup_subr2_enabled() noexcept { return true; }
 #else
-static inline bool imma_musa_moe_dedup_subr2_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("HERD_MUSA_MOE_DEDUP_SUBR2");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_dedup_subr2_enabled() noexcept { return false; }
 #endif
 
-static inline unsigned imma_musa_moe_layout_value(const char* v) noexcept {
-    if (!v || !*v) return 0;
-    if (std::strcmp(v, "gu") == 0) return 1;
-    if (std::strcmp(v, "down") == 0) return 2;
-    if (std::strcmp(v, "both") == 0) return 3;
-    if (std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0 || std::strcmp(v, "1") == 0) return 0;
-    std::fprintf(stderr,
-                 "[herd-musa] invalid MoE layout value '%s' "
-                 "(expected gu|down|both|off|0); refusing to guess\n",
-                 v);
-    std::abort();
-}
 
-static inline unsigned imma_musa_moe_subr2_layout() noexcept {
-    static const unsigned layout = [] {
-        const char* v = std::getenv("HERD_MUSA_MOE_SUBR2_LAYOUT");
-        return v ? imma_musa_moe_layout_value(v) : 3u; // Wave CDM-6C: GU split_proj (52 VGPR) + DOWN serial_tile (55-64 VGPR, 4-CTA/MP!)
-    }();
-    return layout;
-}
+static inline unsigned imma_musa_moe_subr2_layout() noexcept { return 3u; }
 
-static inline unsigned imma_musa_moe_r2_layout() noexcept {
-    // Split gate/up across half CTAs. Keep DOWN interleaved unless explicitly requested.
-    static const unsigned layout = [] {
-        const char* v = std::getenv("HERD_MUSA_MOE_R2_LAYOUT");
-        return v ? imma_musa_moe_layout_value(v) : 1u;
-    }();
-    return layout;
-}
+static inline unsigned imma_musa_moe_r2_layout() noexcept { return 1u; }
 
 // Wave M10-O2: Standalone SubR=2 compute dispatcher (intentionally kept outside imma_launch_moe_dedup_rN
 // so legacy launch-set audits on imma_launch_moe_dedup_rN stay 100% undisturbed).
@@ -16159,22 +15931,11 @@ static inline void imma_launch_moe_dedup_subr2_compute(
 
 // Wave M5-B2: Opt-in inline Top-8 inside dedup_gu<R=2> (0 B SMEM increase via sm.rt union + double-buffered wb[2][8]).
 // Default OFF to preserve Wave L5 pre-router baseline until A/B proven faster on 2x MTT S80!
-static inline int imma_musa_moe_topk() noexcept { static const int v = [](){ const char* s = std::getenv("HERD_MUSA_MOE_TOPK"); if (!s || !s[0]) return 8; char* e = nullptr; const long k = std::strtol(s, &e, 10); if (e == s || *e != '\0') return 8; return int(k < 1 ? 1 : (k > 8 ? 8 : k)); }(); return v; }
-static inline float imma_musa_moe_prob_thresh() noexcept { static const float v = [](){ const char* s = std::getenv("HERD_MUSA_MOE_PROB_THRESH"); if (!s || !s[0]) return 0.0f; char* e = nullptr; const float t = std::strtof(s, &e); if (e == s || *e != '\0' || !std::isfinite(t) || t <= 0.0f) return 0.0f; return (t >= 1.0f) ? std::nextafter(1.0f, 0.0f) : t; }(); return v; }
+static inline int imma_musa_moe_topk() noexcept { return 8; }
+static inline float imma_musa_moe_prob_thresh() noexcept { return 0.0f; }
 // Wave X88: Default-OFF fail-closed toggle for true 128-CTA persistent single-wave MoE gu_sk2 + down_fw256
 // (272 -> 128 CTAs = 4 CTA/MP x 32 MP, eliminates 16-CTA tail wave [-175.8 us/beat] & cuts INLINE_TOP8 272->128!).
-static inline bool imma_musa_moe_persist128_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_PERSIST128");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_MOE_PERSIST128='%s' (expected 0|1)\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_persist128_enabled() noexcept { return false; }
 
 // Wave X90: Default-OFF fail-closed toggle for 136-CTA (dim3(8, 17), 2x adjacent bx tiles/CTA) MoE R==2.
 // Eliminates 16x17=272 CTA 16-CTA tail wave (-23.6 us/L = -0.52 ms/beat microbench) while keeping <=48-56V
@@ -16183,20 +15944,7 @@ static inline bool imma_musa_moe_persist128_enabled() noexcept {
 //   1 = gu_sk2 2x-bx 136 CTA (supports both SPLIT_PROJ=true and false!)
 //   2 = down_fw256 2x-bx 136 CTA
 //   3 = both gu_sk2 + down_fw256 136 CTA
-static inline int imma_musa_moe_2bx_136_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_MOE_2BX_136");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return 0;
-        if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '2' && v[1] == '\0') return 2;
-        if (v[0] == '3' && v[1] == '\0') return 3;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_MOE_2BX_136='%s' (expected 0|1|2|3)\n",
-                     v);
-        std::abort();
-    }();
-    return mode;
-}
+static inline int imma_musa_moe_2bx_136_mode() noexcept { return 0; }
 
 // Wave X90: Standalone dim3(8, 17) = 136-CTA gu_sk2 (R==2, HAS_SHARED=true, INLINE_TOP8=true, SPLIT_PROJ=true|false).
 // Same expert (by_tile) runs 2 adjacent b32 tiles (b32_base = blockIdx.x*2, +1), sharing b64=blockIdx.x,
@@ -17276,9 +17024,11 @@ imma_u4_moe_decode_down_fw256_dedup_r2_sh_preq_persist128_kernel(
 
 
 static inline bool imma_musa_moe_dedup_inline_route_enabled() noexcept {
-    if (imma_musa_moe_topk() < 8 || imma_musa_moe_prob_thresh() > 0.0f) return false;
-    static const bool on = [] { const char* v = std::getenv("HERD_MUSA_MOE_DEDUP_INLINE_ROUTE"); return v && v[0] == '1'; }();
-    return on;
+#if defined(__MUSA_BUILD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 static inline void imma_launch_moe_dedup_gu_inline_r2(
@@ -17360,18 +17110,7 @@ static inline void imma_launch_moe_dedup_gu_inline_r2(
     else launch_inline(std::false_type{});
 }
 
-static inline bool imma_musa_moe_down_fast_inline_r2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_DOWN_FAST_INLINE_R2");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_MOE_DOWN_FAST_INLINE_R2='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return enabled;
-}
+static inline bool imma_musa_moe_down_fast_inline_r2_enabled() noexcept { return false; }
 
 // Wave X107 (O-24): Standalone dual-half parallel 128T float4 self-quantizing MoE down kernel (R==2, HAS_SHARED=true).
 // Eliminates the separate quant_h512_batch launch while matching its reduction tree bit-for-bit (0-ULP).
@@ -17637,16 +17376,7 @@ static inline bool imma_try_launch_moe_dedup_down_fast_inline_r2(
     return true;
 }
 
-static inline bool imma_rocm_moe_r4_prequant_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_ROCM_MOE_R4_PREQUANT");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_R4_PREQUANT=\"%s\" (expected 0 or 1)\n", v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_rocm_moe_r4_prequant_enabled() noexcept { return false; }
 
 static inline bool imma_maybe_prequant_h512_r2(const float* h_buf, const ImmaU4SharedAppend* shared_append,
                                                bool append_sh, int n, int rr, cudaStream_t st,
@@ -18711,37 +18441,12 @@ static inline bool imma_try_launch_moe_dedup_per32(
 }
 
 // Wave X26-B: Fail-closed toggle enabling 2-deep weight prefetch in GU R16 subr2 kernel (0-ULP, default ON).
-static inline bool imma_musa_moe_gu_r16_prefetch_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_GU_R16_PREFETCH");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_MOE_GU_R16_PREFETCH='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_gu_r16_prefetch_enabled() noexcept { return true; }
 
 // Wave X36-B: Fail-closed opt-in toggle enabling 128-slot Compact LPT Dedup Plan for R=16 U4 MoE (0-ULP).
 // Default OFF after S80 b16_288/b16_16uniq A/B showed +2.8..+4.2 ms/beat regression from 1-CTA serial 16-token
 // routing (~190 us/layer vs 16-CTA parallel route_top8_batch); retained opt-in.
-static inline bool imma_musa_moe_r16_compact_plan_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_R16_COMPACT_PLAN");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_MOE_R16_COMPACT_PLAN='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_r16_compact_plan_enabled() noexcept { return false; }
 
 static inline bool imma_try_launch_moe_dedup_plan_r16(
     const void* const* d_slots_layer,
@@ -18888,49 +18593,13 @@ static inline bool imma_try_launch_moe_dedup_plan_r16(
 }
 
 // Wave X37-B: Fail-closed toggle enabling 4-Cluster kSubR=4 U4 MoE R=16 path (0-ULP, default ON).
-static inline bool imma_musa_moe_r16_subr4_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_R16_SUBR4");
-        if (!v || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_MOE_R16_SUBR4='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_r16_subr4_enabled() noexcept { return true; }
 
 // Wave X41-C1: Fail-closed opt-in toggle for 1-pass SubR=4 U4 DOWN kernel (0 reloads, 2 barriers, default OFF).
-static inline bool imma_musa_moe_r16_subr4_dn1p_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_R16_SUBR4_DN1P");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_MOE_R16_SUBR4_DN1P='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_r16_subr4_dn1p_enabled() noexcept { return false; }
 
 // Wave X41-C1: Fail-closed opt-in toggle for 1x-weight-read native IMMA Shared Expert on R=16 (default OFF).
-static inline bool imma_musa_moe_r16_sh_imma1x_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MOE_R16_SH_IMMA1X");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_MOE_R16_SH_IMMA1X='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_moe_r16_sh_imma1x_enabled() noexcept { return false; }
 
 #if defined(__MUSA_BUILD__)
 static inline bool imma_try_launch_moe_dedup_subr4_r16(
@@ -19110,41 +18779,19 @@ static inline bool imma_try_launch_moe_dedup_subr4_r16(
 
 // Wave R10-A2: Fail-closed SUB_R selector for HIP R16 MoE dedup (2 or 4; default 4 on HIP, 2 on non-HIP).
 static inline int imma_rocm_moe_r16_subr() noexcept {
-    static const int subr = []() noexcept -> int {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-        const char* v = std::getenv("HERD_ROCM_MOE_R16_SUBR");
-        if (!v || !*v) return 4;
-        if (v[0] == '4' && v[1] == '\0') return 4;
-        if (v[0] == '2' && v[1] == '\0') return 2;
-        std::fprintf(stderr, "grouped-moe: invalid HERD_ROCM_MOE_R16_SUBR='%s' (expected 2|4)\n", v);
-        std::abort();
+    return 4;
 #else
-        return 2;
+    return 2;
 #endif
-    }();
-    return subr;
 }
 
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 // Wave R16-B: Fail-closed opt-in toggle for HIP R16 MoE PerGroup32 H fusion.
 // Defaults to OFF on RX 6800 (128 MiB Infinity Cache absorbs h_buf; 512-dim pure dp4a wins by +1.7 ms/step);
-// set HERD_ROCM_MOE_R16_PER32_H=1 to opt into higher-precision per-32 H quantization.
-static inline bool imma_rocm_moe_r16_per32_h_parse_env(const char* v) noexcept {
-    if (!v || !*v) return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "grouped-moe: invalid HERD_ROCM_MOE_R16_PER32_H='%s' "
-                 "(expected unset, \"\", '0', or '1')\n",
-                 v);
-    std::abort();
-}
+// set [collapsed-switch]=1 to opt into higher-precision per-32 H quantization.
 
-static inline bool imma_rocm_moe_r16_per32_h_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_moe_r16_per32_h_parse_env(std::getenv("HERD_ROCM_MOE_R16_PER32_H"));
-    return enabled;
-}
+static inline bool imma_rocm_moe_r16_per32_h_enabled() noexcept { return false; }
 #endif
 
 // Wave X18-A + Wave R5-B + Wave R10-A: Dedicated R=16 U4 MoE dedup launcher (n in [9..16], rr = n*8 <= 128).
@@ -19407,7 +19054,7 @@ static inline void imma_launch_moe_dedup_rN(const void* const* d_slots_layer,
     const int y_dn = append_sh ? (rr + 1) : rr;
     // Wave L5: Pre-route Top-8 in lightweight n-CTA kernel, then run dedup_gu with INLINE_TOP8 = false
     // so duplicate CTAs early-exit immediately on 64B d_ids without 16x __syncthreads() or Top-8 VGPR bloat!
-    // Wave M5-B2: Opt-in HERD_MUSA_MOE_DEDUP_INLINE_ROUTE=1 tests 0-extra-SMEM double-buffered inline Top-8 for R==2.
+    // Wave M5-B2: Opt-in [collapsed-switch]=1 tests 0-extra-SMEM double-buffered inline Top-8 for R==2.
     const unsigned r2_layout = R == 2 && n == 2 && rr == 16 && info.n_embd == 2048 && info.n_ff == 512
         ? imma_musa_moe_r2_layout() : 0u;
     if (R == 2 && do_inline_route && imma_musa_moe_dedup_inline_route_enabled()) {
@@ -19445,75 +19092,28 @@ static inline void imma_launch_moe_dedup_rN(const void* const* d_slots_layer,
         }
         const bool use_256cta_lpt = (R == 2) && imma_musa_moe_256cta_lpt_enabled();
         const int gy_gu = (use_256cta_lpt && run_sh_gu && y_gu == 17) ? 16 : y_gu;
-        static const bool gu_r4_lowvgpr_on = []() noexcept -> bool {
-            const char* v = std::getenv("HERD_ROCM_MOE_GU_R4_LOWVGPR");
-            if (!v || (v[0] == '0' && v[1] == '\0')) return false;
-            if (v[0] == '1' && v[1] == '\0') return true;
-            std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_GU_R4_LOWVGPR=%s (expected 0 or 1)\n", v);
-            std::abort();
-        }();
+        constexpr bool gu_r4_lowvgpr_on = false;
         auto launch_gu = [&](auto tag) {
             constexpr bool split_proj = decltype(tag)::value;
             if constexpr (R == 4 && !split_proj) {
-                static const bool gu_r4_fullsmem_on = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_ROCM_MOE_GU_R4_FULLSMEM");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                    if (!v || v[0] == 0) return true;
+                constexpr bool gu_r4_fullsmem_on = true;
 #else
-                    if (!v || v[0] == 0) return false;
+                constexpr bool gu_r4_fullsmem_on = false;
 #endif
-                    if (v[0] == 48 && v[1] == 0) return false;
-                    if (v[0] == 49 && v[1] == 0) return true;
-                    std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_GU_R4_FULLSMEM=%s (expected 0 or 1)\n", v);
-                    std::abort();
-                }();
-                static const bool gu_r4_splitsp_on = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_ROCM_MOE_GU_R4_SPLITSP");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                    if (!v || v[0] == 0) return true;
+                constexpr bool gu_r4_splitsp_on = true;
 #else
-                    if (!v || v[0] == 0) return false;
+                constexpr bool gu_r4_splitsp_on = false;
 #endif
-                    if (v[0] == 48 && v[1] == 0) return false;
-                    if (v[0] == 49 && v[1] == 0) return true;
-                    fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_GU_R4_SPLITSP=%s (expected 0 or 1)\n", v);
-                    std::abort();
-                }();
-                static const int gu_r4_fs_lv64 = []() noexcept -> int {
-                    const char* v = std::getenv("HERD_ROCM_MOE_GU_R4_FS_LV64");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                    if (!v || v[0] == 0) return 2;
+                constexpr int gu_r4_fs_lv64 = 2;
 #else
-                    if (!v || v[0] == 0) return 0;
+                constexpr int gu_r4_fs_lv64 = 0;
 #endif
-                    if (v[1] == 0 && (v[0] == 48 || v[0] == 49 || v[0] == 50)) return v[0] - 48;
-                    std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_GU_R4_FS_LV64=%s (expected 0, 1, or 2)\n", v);
-                    std::abort();
-                }();
-                static const bool gu_r4_serial_on = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_ROCM_MOE_GU_R4_SERIAL");
-                    if (!v || v[0] == 0) return false;
-                    if (v[0] == 48 && v[1] == 0) return false;
-                    if (v[0] == 49 && v[1] == 0) return true;
-                    std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_GU_R4_SERIAL=%s (expected 0 or 1)\n", v);
-                    std::abort();
-                }();
-                static const bool gu_r4_epi2_on = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_ROCM_MOE_GU_R4_EPI2");
-                    if (!v || v[0] == 0) return false;
-                    if (v[0] == 48 && v[1] == 0) return false;
-                    if (v[0] == 49 && v[1] == 0) return true;
-                    std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_GU_R4_EPI2=%s (expected 0 or 1)\n", v);
-                    std::abort();
-                }();
-                static const bool gu_r4_mt2_on = []() noexcept -> bool {
-                    const char* v = std::getenv("HERD_ROCM_MOE_GU_R4_MT2");
-                    if (!v || v[0] == 0) return false;
-                    if (v[0] == 48 && v[1] == 0) return false;
-                    if (v[0] == 49 && v[1] == 0) return true;
-                    std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_GU_R4_MT2=%s (expected 0 or 1)\n", v);
-                    std::abort();
-                }();
+                constexpr bool gu_r4_serial_on = false;
+                constexpr bool gu_r4_epi2_on = false;
+                constexpr bool gu_r4_mt2_on = false;
                 if (gu_r4_fullsmem_on) {
                     if (gu_r4_splitsp_on) {
                         if (gu_r4_fs_lv64 == 1) {
@@ -19541,14 +19141,7 @@ static inline void imma_launch_moe_dedup_rN(const void* const* d_slots_layer,
                                     n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f, 512); }
                             }
                         } else if (gu_r4_fs_lv64 == 2) {
-                            static const bool gu_r4_fs_pf_gu = []() noexcept -> bool {
-                                const char* v = std::getenv("HERD_ROCM_MOE_GU_R4_FS_PF_GU");
-                                if (!v || v[0] == 0) return false;
-                                if (v[0] == 48 && v[1] == 0) return false;
-                                if (v[0] == 49 && v[1] == 0) return true;
-                                std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_GU_R4_FS_PF_GU=%s (expected 0 or 1)\n", v);
-                                std::abort();
-                            }();
+                            constexpr bool gu_r4_fs_pf_gu = false;
                             if (gu_r4_fs_pf_gu) {
                                 if (run_sh_gu) {
                                     if (gu_r4_serial_on) { imma_u4_moe_decode_gu_sk2_dedup_r4_fs_lv64_ser_kernel<true, false, true><<<dim3(16, y_gu), 256, 0, st>>>(
@@ -19574,18 +19167,11 @@ static inline void imma_launch_moe_dedup_rN(const void* const* d_slots_layer,
                                         n, rr, clamp_limit, nullptr, 0, 0, nullptr, 0, 0, nullptr, 0.0f, 1.0f, 1.0f, 512); }
                                 }
                             } else {
-                                static const bool gu_r4_pf_meta = []() noexcept -> bool {
-                                    const char* v = std::getenv("HERD_ROCM_MOE_GU_R4_PF_META");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                                    if (!v || v[0] == 0) return true;
+                                constexpr bool gu_r4_pf_meta = true;
 #else
-                                    if (!v || v[0] == 0) return false;
+                                constexpr bool gu_r4_pf_meta = false;
 #endif
-                                    if (v[0] == 48 && v[1] == 0) return false;
-                                    if (v[0] == 49 && v[1] == 0) return true;
-                                    std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_GU_R4_PF_META=%s (expected 0 or 1)\n", v);
-                                    std::abort();
-                                }();
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
                                 const bool gu_r4_mt2_ok = gu_r4_mt2_on && info.n_ff == 512 && (!run_sh_gu || sh_n_ff == 512);
 #else
@@ -19853,54 +19439,21 @@ static inline void imma_launch_moe_dedup_rN(const void* const* d_slots_layer,
             }
         }
         if constexpr (R == 4 && !serial_tile) {
-            static const bool down_r4_parq_on = []() noexcept -> bool {
-                const char* v = std::getenv("HERD_ROCM_MOE_DOWN_R4_PARQ");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                if (!v || v[0] == 0) return true;
+            constexpr bool down_r4_parq_on = true;
 #else
-                if (!v || v[0] == 0) return false;
+            constexpr bool down_r4_parq_on = false;
 #endif
-                if (v[0] == 48 && v[1] == 0) return false;
-                if (v[0] == 49 && v[1] == 0) return true;
-                std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_DOWN_R4_PARQ=%s (expected 0 or 1)\n", v);
-                std::abort();
-            }();
-            static const bool down_r4_pf4_on = []() noexcept -> bool {
-                const char* v = std::getenv("HERD_ROCM_MOE_DOWN_R4_PF4");
-                if (!v || (v[0] == 48 && v[1] == 0)) return false;
-                if (v[0] == 49 && v[1] == 0) return true;
-                std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_DOWN_R4_PF4=%s (expected 0 or 1)\n", v);
-                std::abort();
-            }();
-            static const int down_r4_lv64 = []() noexcept -> int {
-                const char* v = std::getenv("HERD_ROCM_MOE_DOWN_R4_LV64");
+            constexpr bool down_r4_pf4_on = false;
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                if (!v || v[0] == 0) return 1;
+            constexpr int down_r4_lv64 = 1;
 #else
-                if (!v || v[0] == 0) return 0;
+            constexpr int down_r4_lv64 = 0;
 #endif
-                if (v[1] == 0 && (v[0] == 48 || v[0] == 49 || v[0] == 50)) return v[0] - 48;
-                std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_DOWN_R4_LV64=%s (expected 0, 1, or 2)\n", v);
-                std::abort();
-            }();
             if (down_r4_parq_on) {
                 if (down_r4_lv64 == 1) {
-                    static const bool down_r4_pf_meta = []() noexcept -> bool {
-                        const char* v = std::getenv("HERD_ROCM_MOE_DOWN_R4_PF_META");
-                        if (!v || v[0] == 0) return false;
-                        if (v[0] == 48 && v[1] == 0) return false;
-                        if (v[0] == 49 && v[1] == 0) return true;
-                        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_DOWN_R4_PF_META=%s (expected 0 or 1)\n", v);
-                        std::abort();
-                    }();
-                    static const bool down_r4_sc_on = []() noexcept -> bool {
-                        const char* v = std::getenv("HERD_ROCM_MOE_DOWN_R4_SC");
-                        if (!v || v[0] == 0) return false;
-                        if (v[0] == 48 && v[1] == 0) return false;
-                        if (v[0] == 49 && v[1] == 0) return true;
-                        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_DOWN_R4_SC=%s (expected 0 or 1)\n", v);
-                        std::abort();
-                    }();
+                    constexpr bool down_r4_pf_meta = false;
+                    constexpr bool down_r4_sc_on = false;
                     // DOWN_R4_SC is intentionally limited to LV64==1 and 64-row-aligned shapes.
                     if (down_r4_sc_on && (info.n_embd % 64) == 0) {
                         if (down_r4_pf_meta) {
@@ -23049,20 +22602,8 @@ imma_u3_g256_dense_r16_32row_argmax_kernel(const uint4* __restrict__ w_u4,
 
 // Wave R19-B2b: Fail-closed toggle for HIP rows in [2..4] 1-pass 3-barrier branchless SWAR U3 LM-Head
 // (replaces 28-barrier legacy imma_u3_g256_dense_rN_argmax_kernel<2|4, false> on B=2 Verify/Draft).
-static inline bool imma_rocm_lmhead_r4_1pass_parse_env(const char* v) noexcept {
-    if (!v || !*v) return true;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-imma-u4] FATAL: invalid HERD_ROCM_LMHEAD_R4_1PASS='%s' (expected '0' or '1')\n",
-                 v);
-    std::abort();
-}
 
-static inline bool imma_rocm_lmhead_r4_1pass_enabled() noexcept {
-    static const bool enabled = imma_rocm_lmhead_r4_1pass_parse_env(std::getenv("HERD_ROCM_LMHEAD_R4_1PASS"));
-    return enabled;
-}
+static inline bool imma_rocm_lmhead_r4_1pass_enabled() noexcept { return true; }
 
 // Wave R19-B2b: 1-pass 8,576 B LDS, 3-barrier, 0-branch SWAR U3_g256 32-col/CTA LM-Head argmax for rows in [2..4].
 // Loads full 2048-dim (512 u32/row) once into bank-conflict-free LDS (kRowStride=536 = 2*(4*66)+8),
@@ -23470,13 +23011,7 @@ static inline bool imma_u3_try_launch_r4_32row_argmax(
     d_bsum = reinterpret_cast<float*>(b32_base + bm32 + bi32);
     imma_u3_precompute_x_gsums_kernel<<<unsigned(rows), 256u, 0, st>>>(
         cx.x_u32, d_xgsums, rows);
-    static const bool kLmheadR4Opt = []() {
-        const char* v = std::getenv("HERD_ROCM_LMHEAD_R4_OPT");
-        if (!v || v[0] == 0 || (v[0] == 48 && v[1] == 0)) return false;
-        if (v[0] == 49 && v[1] == 0) return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_LMHEAD_R4_OPT=%s (expected 0 or 1)\n", v);
-        std::abort();
-    }();
+    constexpr bool kLmheadR4Opt = false;
     if (kLmheadR4Opt) {
         imma_u3_g256_dense_r4_32row_argmax_opt_kernel<<<dim3(unsigned(blocks32), 1u), 256u, 0, st>>>(
             w_u4, w_meta, cx.x_u32, cx.x_scales, d_xgsums,
@@ -26839,13 +26374,7 @@ static inline void imma_launch_u3_moe_dedup_rN(const void* const* d_slots_layer,
     }
     // Wave X37-C: Default 0 (fused shared in 4-Cluster U3 <R,true> V=46/44) after dual-S80 A/B proved
     // deterministic 128/128 0-ULP parity, 22xRouted -0.91 ms, and +10.6..+11.5 tok/s over mode=1.
-    static const int split_sh_mode = []() {
-        const char* v = std::getenv("HERD_MUSA_U3_SPLIT_SH");
-        if (!v || !v[0]) return 0;
-        if (v[1] == '\0' && v[0] >= '0' && v[0] <= '3') return int(v[0] - '0');
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_U3_SPLIT_SH='%s' (expected '0', '1', '2', or '3')\n", v);
-        std::abort();
-    }();
+    constexpr int split_sh_mode = 0;
     if (split_sh_mode == 2 && run_sh_gu && append_sh) {
         cudaStream_t st_sh = nullptr;
         cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
@@ -27035,19 +26564,7 @@ static inline void imma_launch_u3_moe_dedup_rN(const void* const* d_slots_layer,
 }
 
 // Wave X41-C2: Fail-closed toggle for 4-Cluster kSubR=4 Routed-ONLY U3_g256 MoE R=16 + 1x IMMA Shared (default ON).
-static inline bool imma_musa_u3_moe_r16_subr4_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U3_MOE_R16_SUBR4");
-        if (!v || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U3_MOE_R16_SUBR4='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u3_moe_r16_subr4_enabled() noexcept { return true; }
 
 // Wave X41-C2: Dedicated R=16 U3_g256 SubR=4 Routed-ONLY + 1x-Weight-Read Native IMMA Shared launcher.
 // Eliminates 2x hot-expert reread (kSubR=2 -> kSubR=4) AND 8x Shared Expert weight reread (246 MB/beat at B=16).
@@ -27745,76 +27262,27 @@ imma_u4_moe_prefill_down_scatter_kernel(const void* const* __restrict__ d_slots_
     }
 }
 #else
-static inline bool imma_rocm_parse_toggle_01_env(const char* name, const char* v, bool default_on = false) noexcept {
-    if (!v || !*v) return default_on;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    if (v[0] == '1' && v[1] == '\0') return true;
-    std::fprintf(stderr,
-                 "[herd-rocm] FATAL: invalid %s=%s (expected unset, \"\", '0', or '1')\n",
-                 name, v);
-    std::abort();
-}
 
-static inline bool imma_rocm_moe_pf_r8_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_toggle_01_env("HERD_ROCM_MOE_PF_R8", std::getenv("HERD_ROCM_MOE_PF_R8"), true);
-    return enabled;
-}
+static inline bool imma_rocm_moe_pf_r8_enabled() noexcept { return true; }
 
-static inline bool imma_rocm_moe_pf_local_q_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_toggle_01_env("HERD_ROCM_MOE_PF_LOCAL_Q", std::getenv("HERD_ROCM_MOE_PF_LOCAL_Q"), true);
-    return enabled;
-}
+static inline bool imma_rocm_moe_pf_local_q_enabled() noexcept { return true; }
 
-static inline bool imma_rocm_moe_pf_fast_exp_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_toggle_01_env("HERD_ROCM_MOE_PF_FAST_EXP", std::getenv("HERD_ROCM_MOE_PF_FAST_EXP"));
-    return enabled;
-}
+static inline bool imma_rocm_moe_pf_fast_exp_enabled() noexcept { return false; }
 
-static inline bool imma_rocm_moe_pf_vec_sx_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_toggle_01_env("HERD_ROCM_MOE_PF_VEC_SX", std::getenv("HERD_ROCM_MOE_PF_VEC_SX"), true);
-    return enabled;
-}
+static inline bool imma_rocm_moe_pf_vec_sx_enabled() noexcept { return true; }
 
-static inline bool imma_rocm_moe_pf_compact_grid_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_toggle_01_env("HERD_ROCM_MOE_PF_COMPACT_GRID", std::getenv("HERD_ROCM_MOE_PF_COMPACT_GRID"), true);
-    return enabled;
-}
+static inline bool imma_rocm_moe_pf_compact_grid_enabled() noexcept { return true; }
 
-static inline bool imma_rocm_moe_pf_gu_fast128_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_toggle_01_env("HERD_ROCM_MOE_PF_GU_FAST128", std::getenv("HERD_ROCM_MOE_PF_GU_FAST128"), true);
-    return enabled;
-}
+static inline bool imma_rocm_moe_pf_gu_fast128_enabled() noexcept { return true; }
 
-static inline bool imma_rocm_moe_pf_down_fast128_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_toggle_01_env("HERD_ROCM_MOE_PF_DOWN_FAST128", std::getenv("HERD_ROCM_MOE_PF_DOWN_FAST128"));
-    return enabled;
-}
+static inline bool imma_rocm_moe_pf_down_fast128_enabled() noexcept { return false; }
 
-static inline bool imma_rocm_moe_pf_down_prefetch_wcur_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_toggle_01_env("HERD_ROCM_MOE_PF_DOWN_PREFETCH_WCUR", std::getenv("HERD_ROCM_MOE_PF_DOWN_PREFETCH_WCUR"));
-    return enabled;
-}
+static inline bool imma_rocm_moe_pf_down_prefetch_wcur_enabled() noexcept { return false; }
 
-static inline bool imma_rocm_moe_pf_local_q_db_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_toggle_01_env("HERD_ROCM_MOE_PF_LOCAL_Q_DB", std::getenv("HERD_ROCM_MOE_PF_LOCAL_Q_DB"));
-    return enabled;
-}
+static inline bool imma_rocm_moe_pf_local_q_db_enabled() noexcept { return false; }
 
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-static inline bool imma_rocm_moe_pf_r8_slice128_enabled() noexcept {
-    static const bool enabled =
-        imma_rocm_parse_toggle_01_env("HERD_ROCM_MOE_PF_R8_SLICE128", std::getenv("HERD_ROCM_MOE_PF_R8_SLICE128"), true);
-    return enabled;
-}
+static inline bool imma_rocm_moe_pf_r8_slice128_enabled() noexcept { return true; }
 
 static inline tp3_r8::Plan* imma_rocm_get_r8_slice_plan(cudaStream_t st) noexcept {
     static std::mutex mu;
@@ -29149,30 +28617,12 @@ size_t imma_u4_x_per256_bytes(int n_in, int rows) noexcept {
 }
 
 static inline int imma_musa_u4_direct_m4_min() noexcept {
-    static const int min_n = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_U4_DIRECT_M4_MIN");
-        if (!v || !*v) return 4096;
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        if (end == v || *end != '\0' || parsed <= 0) return 4096;
-        if (parsed < 64) return 64;
-        if (parsed > 131072) return 131072;
-        return int(parsed);
-    }();
+    static const int min_n = herd::env_int("HERD_MUSA_U4_DIRECT_M4_MIN", 4096, 64, 131072);
     return min_n;
 }
 
 static inline int imma_musa_u4_direct_m2_min() noexcept {
-    static const int min_n = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_DENSE_M2_MIN_N");
-        if (!v || !*v) return 2048;
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        if (end == v || *end != '\0' || parsed <= 0) return 2048;
-        if (parsed < 32) return 32;
-        if (parsed > 131072) return 131072;
-        return int(parsed);
-    }();
+    static const int min_n = herd::env_int("HERD_MUSA_DENSE_M2_MIN_N", 2048, 32, 131072);
     return min_n;
 }
 
@@ -29728,7 +29178,7 @@ imma_u4_c64_prequant_256cta_r4_fullsmem_opt_kernel(const uint4* __restrict__ w_u
     }
 }
 
-// HERD_ROCM_U4_PQ256_MT: two adjacent 8-column output blocks share one
+// [collapsed-switch]: two adjacent 8-column output blocks share one
 // sx activation load. Each output retains the original dp4a order,
 // shuffle reduction, integer formula, and write index (strictly 0-ULP).
 __global__ void __launch_bounds__(256, 4)
@@ -30485,42 +29935,15 @@ imma_u4_c64_prequant_256cta_rN_kernel(const uint4* __restrict__ w_u4,
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 // Wave R11-C: Fail-closed HIP toggle for 1-Pass 256-CTA R=16 prequant U4 dense decode
 // (eliminates 4x weight rereads on 40L wo 2048x2048 at rows in [9..16]).
-static inline bool imma_rocm_dense_256cta_r16_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_ROCM_DENSE_256CTA_R16");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-rocm] FATAL: invalid HERD_ROCM_DENSE_256CTA_R16='%s' "
-                     "(expected unset, \"\", '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_rocm_dense_256cta_r16_enabled() noexcept { return true; }
 
 // Wave R12-A3: Fail-closed HIP mode selector for R in [9..16] wo/dense decode (n_in <= 2048):
 //   unset / "" / "2" -> 2 (promoted default: 1-barrier 256T R=4 imma_u4_c64_fw_rN_kernel<256, true, 4, 512>, grid=(n_pad/64, 4))
 //   "1"              -> 1 (rollback: 1-barrier 128T R=16 imma_u4_c64_fw_rN_kernel<128, true, 16, 512>, grid=(n_pad/32, 1))
 //   "0"              -> 0 (pass-through to prior 256cta_r16 / launch_u4_c64_fw_rocm fallback)
 //   anything else    -> stderr + std::abort()
-static inline int imma_parse_rocm_wo_r16_mode_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0' || (v[0] == '2' && v[1] == '\0')) return 2;
-    if (v[0] == '0' && v[1] == '\0') return 0;
-    if (v[0] == '1' && v[1] == '\0') return 1;
-    std::fprintf(stderr,
-                 "[herd-imma-u4] FATAL: invalid HERD_ROCM_WO_R16_MODE='%s' "
-                 "(expected unset, \"\", \"0\", \"1\", or \"2\")\n",
-                 v);
-    std::abort();
-}
 
-static inline int imma_rocm_wo_r16_mode() noexcept {
-    static const int mode =
-        imma_parse_rocm_wo_r16_mode_env_value(std::getenv("HERD_ROCM_WO_R16_MODE"));
-    return mode;
-}
+static inline int imma_rocm_wo_r16_mode() noexcept { return 2; }
 
 // Wave R11-C: 256-CTA (8 rows/CTA, 8 Wave32 x 2 rows/warp) 1-Pass R=16 U4 dense decode for HIP.
 // LDS = 8,192 B (sx[16*128]), n_passes = k_u32/128 (4 passes for n_in=2048), 2 accumulators/thread,
@@ -31136,7 +30559,7 @@ imma_pack_fp32_4096_to_ph128_64cta_kernel(const float* __restrict__ x,
 // shuffles, no atomics. NOTE: float accumulation is whole-segment (one fmaf per segment)
 // whereas the dp4a kernels accumulate per-lane partials, so results can differ by a few ULP
 // from imma_u4_c64_perhead128_256cta_{slc_,}rN_kernel; this path therefore stays opt-in
-// (HERD_MUSA_WO_PERHEAD128_IMMA, default OFF) pending S80 A/B.
+// ([collapsed-switch], default OFF) pending S80 A/B.
 template <int R>
 __global__ void __launch_bounds__(128, 4)
 imma_u4_c64_perhead128_souter_imma_n8_kernel(const uint4* __restrict__ w_u4,
@@ -31591,7 +31014,7 @@ bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead
 #endif
     const unsigned blocks8 = unsigned(n_pad >> 3);
 #if defined(__MUSA_BUILD__)
-    // Wave X99 (O-24): opt-in exact-R2 consumer for rows<=2 (HERD_MUSA_GDN_WO_PH128_R2=1).
+    // Wave X99 (O-24): opt-in exact-R2 consumer for rows<=2 ([collapsed-switch]=1).
     // Precedes the IMMA/SLC/default branches below so the A/B isolates exactly the consumer
     // kernel; with the switch off every branch below is reached verbatim as before.
     if (imma_musa_gdn_wo_ph128_r2_enabled() && px.rows <= 2) {
@@ -31601,7 +31024,7 @@ bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead
     }
 #endif
 #if defined(__MUSA_BUILD__)
-    // Wave X138 (O-24): opt-in exact-R3 consumer for rows==3 (HERD_MUSA_GDN_WO_PH128_R3=1).
+    // Wave X138 (O-24): opt-in exact-R3 consumer for rows==3 ([collapsed-switch]=1).
     if (imma_musa_gdn_wo_ph128_r3_enabled() && px.rows == 3) {
         imma_u4_c64_perhead128_256cta_rN_kernel<3><<<blocks8, 256, 0, st>>>(
             w_u4, w_scales, px.x_u32, px.h_scale, px.h_bias, y, w.n_in, w.n_out, px.rows, out_scale);
@@ -31609,7 +31032,7 @@ bool imma_u4_dense_decode_perhead128(const ImmaU4DenseMeta& w, const ImmaPerHead
     }
 #endif
 #if defined(__MUSA_BUILD__)
-    // Wave X43: native-IMMA PerHead128 (opt-in HERD_MUSA_WO_PERHEAD128_IMMA=1, default OFF).
+    // Wave X43: native-IMMA PerHead128 (opt-in [collapsed-switch]=1, default OFF).
     if (imma_musa_wo_perhead128_imma_enabled()) {
         const unsigned blocks16 = unsigned(n_pad >> 4);
         if (px.rows <= 4) {
@@ -31706,128 +31129,36 @@ bool imma_u4_dense_decode_from_ph128_r3(const ImmaU4DenseMeta& w, const float* x
 
 // Wave X25-B1: Fail-closed toggle dispatching U4 dense decode rows in [9..16] to M=1 (<1, false, 2>, V=63 <= 64
 // 8-CTA/Core, 0 weight amplification vs V=109 M=4 / V=79 M=2). Default ON (unset / "" / "1"); "0" disables.
-static inline bool imma_musa_u4_dense_r16_m1_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U4_DENSE_R16_M1");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U4_DENSE_R16_M1='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u4_dense_r16_m1_enabled() noexcept { return true; }
 
 // Wave X25-B2: Fail-closed toggle enabling SLC-coalesced dim3(n_rb, blocks) CTA grid swizzle on
 // U3_g256 rN<4> argmax & prequant for rows > 4 (co-schedules all n_rb row-blocks of each 50 KiB b64 weight
 // tile inside 2 MiB SLC, collapsing 4x/2x HBM weight re-reads to ~1x with 0 VGPR/SMEM change). Default ON.
-static inline bool imma_musa_u3_lmhead_slc_swizzle_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U3_LMHEAD_SLC_SWIZZLE");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U3_LMHEAD_SLC_SWIZZLE='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u3_lmhead_slc_swizzle_enabled() noexcept { return true; }
 
 // Wave X26-A1: Fail-closed toggle dispatching U3_g256 rows>=3 prequant dense logits to 2-Cluster
 // imma_u3_g256_dense_r4_2c_prequant_kernel (V<=62 vs legacy rN_prequant<4> V=114 1-Cluster, 0-ULP). Default ON.
-static inline bool imma_musa_u3_r4_2c_prequant_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U3_R4_2C_PREQUANT");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U3_R4_2C_PREQUANT='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u3_r4_2c_prequant_enabled() noexcept { return true; }
 
 // Wave X33-D: Fail-closed toggle dispatching rows in {8, 16} U3_g256 lm_head argmax to the single-pass
 // 8-row 64-col 2-Cluster kernel (V=56, 0-__shfl, 0-PRIV, 0-ULP; halves weight reads & waves vs split4). Default ON.
-static inline bool imma_musa_u3_lmhead_r8_64col_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U3_LMHEAD_R8_64COL");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U3_LMHEAD_R8_64COL='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u3_lmhead_r8_64col_enabled() noexcept { return true; }
 
 // Wave X34-A1: Fail-closed toggle dispatching rows in [9..16] U4 dense decode to the 4-Cluster
 // s-outer kernel (V=46/48 <= 48 vs direct<1,false,2> V=63, -39% MIR, -57% MOV, 0-ULP). Default ON.
-static inline bool imma_musa_u4_dense_souter_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U4_DENSE_SOUTER");
-        if (!v || v[0] == '\0') return true;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U4_DENSE_SOUTER='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u4_dense_souter_enabled() noexcept { return true; }
 
 // Wave X38-2: Fail-closed opt-in toggle for 128-lane SMEM-B s-outer U4 dense decode (rows in [9..16]).
 // Default OFF: live S80 mp_21 microbench falsified both accuracy (rows 0..7 bad=73728, rows 8..15 bad=0)
 // and speed (12288x2048 r16 orig souter 93.84 us vs smemb 131.33 us, +37.5% slower).
-static inline bool imma_musa_u4_dense_souter_smemb_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U4_DENSE_SOUTER_SMEMB");
-        if (!v || v[0] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U4_DENSE_SOUTER_SMEMB='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u4_dense_souter_smemb_enabled() noexcept { return false; }
 
 // Wave X40-2c: Fail-closed mode toggle dispatching U4 dense rows in [3..8] to the proven 4-Cluster
 // s-outer kernel (<1, true/false>, V<=48, 0-shfl, 0-barrier, 0-PRIV, 0-ULP).
 //   - unset / "" / "1" -> 1: cover n_pad > 4096 (fixes wqkv_gate 12288 & wq 8192 rows=3..8 cliff)
 //   - "0"              -> 0: disabled (fallback to legacy 256CTA / direct_decode)
 //   - "2"              -> 2: cover all n_pad >= 64 (for S80 A/B across all dense matrices)
-static inline int imma_musa_u4_dense_r8_souter_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_U4_DENSE_R8_SOUTER");
-        if (!v || v[0] == '\0') return 1;
-        if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '0' && v[1] == '\0') return 0;
-        if (v[0] == '2' && v[1] == '\0') return 2;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U4_DENSE_R8_SOUTER='%s' "
-                     "(expected unset, 0, 1, or 2); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return mode;
-}
+static inline int imma_musa_u4_dense_r8_souter_mode() noexcept { return 1; }
 
 #if defined(__MUSA_BUILD__)
 static inline bool imma_u4_try_r8_souter_dispatch(const uint4* w_u4,
@@ -31909,34 +31240,17 @@ bool imma_u4_dense_decode_prequant(const ImmaU4DenseMeta& w, const ImmaCompactX&
         return true;
     }
 #endif
-    static const bool dense_256cta_on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_DENSE_256CTA");
-        return !(v && v[0] == '0');
-    }();
-    static const bool dense_256cta_r4_n512 = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_ROCM_DENSE_256CTA_R4_N512");
+    constexpr bool dense_256cta_on = true;
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-        if (!v || v[0] == '\0') return true;
+    constexpr bool dense_256cta_r4_n512 = true;
 #else
-        if (!v || v[0] == '\0') return false;
+    constexpr bool dense_256cta_r4_n512 = false;
 #endif
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_DENSE_256CTA_R4_N512=%s (expected 0 or 1)\n", v);
-        std::abort();
-    }();
-    static const int dense_pq256_npad_max = []() noexcept -> int {
-        const char* v = std::getenv("HERD_ROCM_DENSE_PQ256_NPAD4608");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-        if (!v || v[0] == '\0') return 4608;
+    constexpr int dense_pq256_npad_max = 4608;
 #else
-        if (!v || v[0] == '\0') return 4096;
+    constexpr int dense_pq256_npad_max = 4096;
 #endif
-        if (v[0] == '0' && v[1] == '\0') return 4096;
-        if (v[0] == '1' && v[1] == '\0') return 4608;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_DENSE_PQ256_NPAD4608=%s (expected 0 or 1)\n", v);
-        std::abort();
-    }();
     const bool n_in_ok = ((w.n_in & 1023) == 0) || (dense_256cta_r4_n512 && cx.rows >= 3 && cx.rows <= 4 && w.n_in >= 512 && ((w.n_in & 511) == 0));
 #if defined(__MUSA_BUILD__)
     const bool n_pad_ok = (n_pad <= 4096 || (cx.rows >= 3 && n_pad <= 16384));
@@ -31949,46 +31263,18 @@ bool imma_u4_dense_decode_prequant(const ImmaU4DenseMeta& w, const ImmaCompactX&
             imma_u4_c64_prequant_256cta_rN_kernel<2><<<blocks8, 256, 0, st>>>(
                 w_u4, w_scales, w_sums, cx.x_u32, cx.x_scales, cx.x_sums, y, w.n_in, w.n_out, cx.rows, out_scale);
         } else if (cx.rows <= 4) {
-            static const bool u4_pq256_fs_on = []() noexcept -> bool {
-                const char* v = std::getenv("HERD_ROCM_U4_PQ256_R4_FULLSMEM");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                if (!v || v[0] == 0) return true;
+            constexpr bool u4_pq256_fs_on = true;
 #else
-                if (!v || v[0] == 0) return false;
+            constexpr bool u4_pq256_fs_on = false;
 #endif
-                if (v[0] == 48 && v[1] == 0) return false;
-                if (v[0] == 49 && v[1] == 0) return true;
-                std::fprintf(stderr, "FATAL: invalid HERD_ROCM_U4_PQ256_R4_FULLSMEM=%s (expected 0 or 1)\n", v);
-                std::abort();
-            }();
-            static const bool u4_pq256_fs_opt = []() noexcept -> bool {
-                const char* v = std::getenv("HERD_ROCM_U4_PQ256_FS_OPT");
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-                if (!v || v[0] == 0) return true;
+            constexpr bool u4_pq256_fs_opt = true;
 #else
-                if (!v || v[0] == 0) return false;
+            constexpr bool u4_pq256_fs_opt = false;
 #endif
-                if (v[0] == 48 && v[1] == 0) return false;
-                if (v[0] == 49 && v[1] == 0) return true;
-                std::fprintf(stderr, "FATAL: invalid HERD_ROCM_U4_PQ256_FS_OPT=%s (expected 0 or 1)\n", v);
-                std::abort();
-            }();
-            static const int u4_pq256_fs_unroll = []() noexcept -> int {
-                const char* v = std::getenv("HERD_ROCM_U4_PQ256_FS_UNROLL");
-                if (!v || (v[0] == 48 && v[1] == 0)) return 0;
-                if (v[0] == 49 && v[1] == 0) return 1;
-                if (v[0] == 50 && v[1] == 0) return 2;
-                std::fprintf(stderr, "FATAL: invalid HERD_ROCM_U4_PQ256_FS_UNROLL=%s (expected 0, 1, or 2)\n", v);
-                std::abort();
-            }();
-            static const int u4_pq256_fs_r4t = []() noexcept -> int {
-                const char* v = std::getenv("HERD_ROCM_U4_PQ256_FS_R4T");
-                if (!v || (v[0] == 48 && v[1] == 0)) return 0;
-                if (v[0] == 49 && v[1] == 0) return 1;
-                if (v[0] == 50 && v[1] == 0) return 2;
-                std::fprintf(stderr, "FATAL: invalid HERD_ROCM_U4_PQ256_FS_R4T=%s (expected 0, 1, or 2)\n", v);
-                std::abort();
-            }();
+            constexpr int u4_pq256_fs_unroll = 0;
+            constexpr int u4_pq256_fs_r4t = 0;
             if (u4_pq256_fs_opt && u4_pq256_fs_on && w.n_in <= 2048 && ((w.n_in & 511) == 0) && ((reinterpret_cast<uintptr_t>(cx.x_u32) & 15u) == 0u)) {
                 if (u4_pq256_fs_r4t == 2 && w.n_in >= 1024 && ((w.n_in & 1023) == 0)) {
                     imma_u4_c64_prequant_256t_r4_fs_r4t_kp8_kernel<<<blocks8, 256, 0, st>>>(
@@ -32003,38 +31289,14 @@ bool imma_u4_dense_decode_prequant(const ImmaU4DenseMeta& w, const ImmaCompactX&
                     imma_u4_c64_prequant_256cta_r4_fullsmem_opt_u2048_kernel<2><<<blocks8, 256, 0, st>>>(
                         w_u4, w_scales, w_sums, cx.x_u32, cx.x_scales, cx.x_sums, y, w.n_in, w.n_out, cx.rows, out_scale);
                 } else {
-                    static const bool u4_pq256_v1536 = []() noexcept -> bool {
-                        const char* v = std::getenv("HERD_ROCM_U4_PQ256_V1536");
-                        if (!v || (v[0] == 48 && v[1] == 0)) return false;
-                        if (v[0] == 49 && v[1] == 0) return true;
-                        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_U4_PQ256_V1536=%s (expected 0 or 1)\n", v);
-                        std::abort();
-                    }();
+                    constexpr bool u4_pq256_v1536 = false;
                     if (u4_pq256_v1536 && w.n_in == 1536) {
                         imma_u4_c64_prequant_256cta_r4_fullsmem_opt_v1536_kernel<<<blocks8, 256, 0, st>>>(
                             w_u4, w_scales, w_sums, cx.x_u32, cx.x_scales, cx.x_sums, y, w.n_in, w.n_out, cx.rows, out_scale);
                     } else {
-                        static const bool u4_pq256_pf_meta = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_U4_PQ256_PF_META");
-                            if (!v || (v[0] == 48 && v[1] == 0)) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            std::fprintf(stderr, "FATAL: invalid HERD_ROCM_U4_PQ256_PF_META=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
-                        static const bool u4_pq256_epi32 = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_U4_PQ256_EPI32");
-                            if (!v || (v[0] == 48 && v[1] == 0)) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            std::fprintf(stderr, "FATAL: invalid HERD_ROCM_U4_PQ256_EPI32=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
-                        static const bool u4_pq256_mt = []() noexcept -> bool {
-                            const char* v = std::getenv("HERD_ROCM_U4_PQ256_MT");
-                            if (!v || v[0] == 0 || (v[0] == 48 && v[1] == 0)) return false;
-                            if (v[0] == 49 && v[1] == 0) return true;
-                            std::fprintf(stderr, "FATAL: invalid HERD_ROCM_U4_PQ256_MT=%s (expected 0 or 1)\n", v);
-                            std::abort();
-                        }();
+                        constexpr bool u4_pq256_pf_meta = false;
+                        constexpr bool u4_pq256_epi32 = false;
+                        constexpr bool u4_pq256_mt = false;
                         if (u4_pq256_pf_meta) {
                             imma_u4_c64_prequant_256cta_r4_fullsmem_opt_pfmeta_kernel<<<blocks8, 256, 0, st>>>(
                                 w_u4, w_scales, w_sums, cx.x_u32, cx.x_scales, cx.x_sums, y, w.n_in, w.n_out, cx.rows, out_scale);
@@ -32101,10 +31363,7 @@ bool imma_u4_dense_decode_prequant(const ImmaU4DenseMeta& w, const ImmaCompactX&
         return true;
     }
 #endif
-    static const bool dense_128cta_on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_DENSE_128CTA");
-        return !(v && v[0] == '0');
-    }();
+    constexpr bool dense_128cta_on = true;
     if (dense_128cta_on && cx.rows >= 1 && cx.rows <= 8 && n_pad >= 1024 && n_pad <= 4096 &&
         ((w.n_in & 1023) == 0)) {
         const unsigned blocks16 = unsigned(n_pad >> 4);
@@ -32291,142 +31550,49 @@ bool imma_u4_dense_decode_prequant(const ImmaU4DenseMeta& w, const ImmaCompactX&
 // Wave L5 S80 hardware A/B (14196 MiB): 3880-CTA repeated inline FP32 quant in lm_head
 // added +0.23 ms/tok vs 1-CTA imma_quant_compact_u8 + SLC broadcast (52.87/53.22 vs 53.50/53.76 tok/s).
 // Keep opt-in (=1) for A/B reproduction while defaulting OFF for peak S80 throughput.
-inline bool imma_musa_u3_lmhead_inline_quant_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U3_LMHEAD_INLINE_QUANT");
-        return v && v[0] == '1';
-    }();
-    return enabled;
-}
+inline bool imma_musa_u3_lmhead_inline_quant_enabled() noexcept { return false; }
 
-// Wave N3 (X-Ray Mine A): Default ON (HERD_MUSA_U3_LMHEAD_R8_SPLIT4=0 to compare legacy 1-Cluster r8).
+// Wave N3 (X-Ray Mine A): Default ON ([collapsed-switch]=0 to compare legacy 1-Cluster r8).
 // Real S80 X-Ray proved 129-VGPR 1-Cluster r8 takes 4,744 us on B=8 (9.7x slower than BW!),
 // whereas 2-Cluster r4 with grid.y=(rows+3)/4 runs ~1.1 ms (strictly 0-ULP bit-identical!).
 // Wave CDM-9C1-v2: Single-pass 32-row/CTA Warp-Shuffle r8 U3 lm_head argmax (opt-in =1;
 // S80 verified 0-ULP exact, 88 VGPR 1-Cluster -> slower than 64-VGPR 2-Cluster split4 by ~1.3ms).
-static inline bool imma_musa_u3_lmhead_r8_32row_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U3_LMHEAD_R8_32ROW");
-        if (!v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U3_LMHEAD_R8_32ROW='%s' "
-                     "(expected 1|0); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u3_lmhead_r8_32row_enabled() noexcept { return false; }
 
 // Wave CDM-9C1: Single-pass 16-row/CTA r8 U3 lm_head argmax (opt-in =1; S80 verified slower than 32-row/split4).
-static inline bool imma_musa_u3_lmhead_r8_16row_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U3_LMHEAD_R8_16ROW");
-        if (!v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U3_LMHEAD_R8_16ROW='%s' "
-                     "(expected 1|0); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u3_lmhead_r8_16row_enabled() noexcept { return false; }
 
 // Wave X20-D: Fail-closed opt-in toggle for 256-CTA prequantized R=16 kernel (n=16 wqkv_gate / dense).
 // Default OFF (unset / "" / "0"); "1" enables; invalid values abort fail-closed.
-static inline bool imma_musa_dense_256cta_r16_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_DENSE_256CTA_R16");
-        if (!v || v[0] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_DENSE_256CTA_R16='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_dense_256cta_r16_enabled() noexcept { return false; }
 
 // Wave X19-C: Fail-closed opt-in toggle for single-pass 16-row/CTA U3_g256 dense logits kernel (FastDF2 head).
 // S80 empirical result: 15,520 CTA x 64 barriers regressed FastDF2 head 2.662 -> 4.515 ms (+1.85 ms) vs
 // rN_prequant<4> (64-col/CTA). Default OFF (unset / "" / "0"); "1" enables; invalid values abort.
-static inline bool imma_musa_u3_dense_r8_logits_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U3_DENSE_R8_LOGITS");
-        if (!v || v[0] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U3_DENSE_R8_LOGITS='%s' "
-                     "(expected unset, 0, or 1); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_musa_u3_dense_r8_logits_enabled() noexcept { return false; }
 
-static inline bool imma_musa_u3_lmhead_r8_split4_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("HERD_MUSA_U3_LMHEAD_R8_SPLIT4");
-        return !(v && v[0] == '0');
-    }();
-    return on;
-}
+static inline bool imma_musa_u3_lmhead_r8_split4_enabled() noexcept { return true; }
 
 // Wave X87: Default-OFF fail-closed toggle for 128-CTA persistent 1-wave U3_g256 lm_head argmax
 // (4 CTA/MP x 32 MP = 128 sweet spot on mp_21, x_u32 loaded ONCE into SMEM, no wa_pf).
 // Microbench proved rows==2: 903.81 -> 541.88 us (366.6 GB/s, 96.4% of 522.62 us bare DRAM ceiling!).
 static inline bool imma_musa_u3_lmhead_persist128_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_U3_LMHEAD_PERSIST128");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U3_LMHEAD_PERSIST128='%s' "
-                     "(expected unset, '', '0', or '1'); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
+#if defined(__MUSA_BUILD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 // Campaign 3: Default-OFF fail-closed toggle for Trunk R=3/4 fast-kernel paths
 // (lm_head persist128 R=3/4). Zero impact on rows=1/2.
-static inline bool imma_u4_musa_trunk_r34_fast_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_TRUNK_R34_FAST");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_TRUNK_R34_FAST='%s' "
-                     "(expected unset, '', '0', or '1'); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return on;
-}
+static inline bool imma_u4_musa_trunk_r34_fast_enabled() noexcept { return false; }
 
 // Wave X88: Default-OFF fail-closed toggle for persistent 128-CTA lm_head r2 V2 (double sr0/sr1 -> 2 barriers/tile instead of 4!):
 //   0 = off (use legacy or PERSIST128 v1)
 //   1 = single sr[256] (S=5204 B, avoids 6228 B occupancy cliff) + MAX_ONLY, grid=96
 //   2 = single sr[256] (S=5204 B, avoids 6228 B occupancy cliff) + MAX_ONLY, grid=128 (matches 541.88 us microbench!)
-static inline int imma_musa_u3_lmhead_persist128_v2_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_U3_LMHEAD_PERSIST128_V2");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return 0;
-        if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '2' && v[1] == '\0') return 2;
-        std::fprintf(stderr,
-                     "[herd-musa] invalid HERD_MUSA_U3_LMHEAD_PERSIST128_V2='%s' "
-                     "(expected unset, '', '0', '1', or '2'); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
-    return mode;
-}
+static inline int imma_musa_u3_lmhead_persist128_v2_mode() noexcept { return 0; }
 
 // Wave X88b: Keep raw SMEM strictly 5,184 B (ELF 5,204 B, matching microbench 541.88 us; 6,228 B fell off occupancy cliff -> 945 us!).
 template <bool MAX_ONLY>
@@ -34048,15 +33214,8 @@ bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, float* y, in
 
     // Wave CDM-10A-1: 256-CTA 2-pass streaming inline FP32(K=4096) U4 decode for rows==2 (b.wo).
     // Opt-in default-OFF ("0"): S80 A/B showed 256x redundant quant broadcast (-4.91% b2_288 / -4.95% b2_1280 vs 2-CTA prequant).
-    // Strictly fail-closed on invalid HERD_MUSA_WO_256CTA_INLINE values (only unset, "0", or "1" allowed).
-    static const bool wo_256cta_inline = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_WO_256CTA_INLINE");
-        if (!v) return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_WO_256CTA_INLINE='%s' (expected '0' or '1')\n", v);
-        std::abort();
-    }();
+    // Strictly fail-closed on invalid [collapsed-switch] values (only unset, "0", or "1" allowed).
+    constexpr bool wo_256cta_inline = false;
     if (wo_256cta_inline && rows == 2 && !xq && x && w.smooth_off == 0u && w.n_in == 4096 &&
         n_pad >= 1024 && n_pad <= 4096 && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u)) {
         const auto* wb = static_cast<const uint8_t*>(w.base);
@@ -34068,12 +33227,7 @@ bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, float* y, in
         return true;
     }
 
-    static const int wo_preq_min_rows = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_WO_PREQ_MIN_ROWS");
-        if (!v || !*v) return 2;
-        int m = std::atoi(v);
-        return (m >= 1 && m <= 5) ? m : 2;
-    }();
+    static const int wo_preq_min_rows = herd::env_int("HERD_MUSA_WO_PREQ_MIN_ROWS", 2, 1, 5);
     // Wave H5/J1b: Inline FP32 (K=4096) 32x512T Split-K=2 U4 Decode for GDN ssm_out (rows in 1..4, 0 LMEM!).
     if (rows >= 1 && rows < wo_preq_min_rows && !xq && x && w.smooth_off == 0u && w.n_in == 4096 && n_pad >= 1024 &&
         ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u)) {
@@ -34100,20 +33254,10 @@ bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, float* y, in
     // Wave X63 D2-3: Fail-closed opt-in toggle extending inline K=4096 Q8_1 -> SMEM sx[4*1024]
     // (imma_u4_c64_fw256_inline_q81_4096_rN_kernel<4>, 18,432 B SMEM, 0-shfl, 0-atomic, 64 CTA @ n_pad=4096)
     // to rows in {3, 4} for S80 A/B without touching the falsified r8_souter mode=2 path (X40-2c).
-    static const bool wo4096_r34_fast = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_WO4096_R34_FAST");
-        if (!v || v[0] == '\0') return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-musa] FATAL: invalid HERD_MUSA_WO4096_R34_FAST='%s' "
-                     "(expected unset, '', '0', or '1'); refusing to guess\n",
-                     v);
-        std::abort();
-    }();
+    constexpr bool wo4096_r34_fast = false;
     // Wave F3/F5.1/G3: Inline 4.5 KiB/row K=4096 Q8_1 -> SMEM sx[R*1024] for rows in {1, 2}
     // Wave G3 upgrades n_pad >= 1024 to 32x512T Split-K=2 (16,384 threads: 48.70 -> 36.98 us!).
-    // (rows >= 3 uses 1x fast_quant + Native IMMA Tensor Core by default; opt-in HERD_MUSA_WO4096_R34_FAST=1 uses R=4 inline Q8_1.)
+    // (rows >= 3 uses 1x fast_quant + Native IMMA Tensor Core by default; opt-in [collapsed-switch]=1 uses R=4 inline Q8_1.)
     if (rows >= 1 && rows <= (wo4096_r34_fast ? 4 : 2) && xq && w.smooth_off == 0u && w.n_in == 4096 && n_pad >= 64 &&
         ((reinterpret_cast<uintptr_t>(xq) & 3u) == 0u)) {
         const auto* wb = static_cast<const uint8_t*>(w.base);
@@ -34144,7 +33288,7 @@ bool imma_u4_dense_decode(const ImmaU4DenseMeta& w, const float* x, float* y, in
     }
 
 #if defined(__MUSA_BUILD__)
-    // Wave X99 (O-24): opt-in GDN-wo PerHead128 exact-R2 chain (HERD_MUSA_GDN_WO_PH128_R2=1)
+    // Wave X99 (O-24): opt-in GDN-wo PerHead128 exact-R2 chain ([collapsed-switch]=1)
     // at this 4096 prequant site.
     // The is_u3/asym/inline branches above have already returned, so only FP32 rows>=preq-min
     // shapes arrive here; on any ineligibility the legacy imma_quant_compact_u8 path runs verbatim.
@@ -34341,10 +33485,7 @@ bool imma_u4_dense_decode_gdn_scale(const ImmaU4DenseMeta& w, const float* x_sca
     if ((w.n_in != 4096 && w.n_in != 2048) || n_pad < 1024 || !imma_u4_eligible_shape(w.n_in, n_pad)) return false;
     if (((reinterpret_cast<uintptr_t>(x_scaled) | reinterpret_cast<uintptr_t>(ss)) & 15u) != 0u) return false;
     auto st = static_cast<cudaStream_t>(stream);
-    static const bool preq_128cta_on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GDN_SCALE_128CTA");
-        return !(v && v[0] == '0');
-    }();
+    constexpr bool preq_128cta_on = true;
     int dev = 0;
     if ((preq_128cta_on || w.n_in == 2048) && cudaGetDevice(&dev) == cudaSuccess) {
         if (uint8_t* sb = imma_gdn_scale_cx_scratch(dev, st)) {
@@ -34397,10 +33538,7 @@ bool imma_u4_dense_decode_from_hamax_r2(const ImmaU4DenseMeta& w, const float* x
     const int n_pad = (w.n_out_padded > 0) ? w.n_out_padded : w.n_out;
     if (n_pad < 1024 || n_pad > 4096 || (n_pad & 7) != 0 || !imma_u4_eligible_shape(w.n_in, n_pad)) return false;
     if (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(head_amax)) & 15u) != 0u) return false;
-    static const bool dense_256cta_on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_DENSE_256CTA");
-        return !(v && v[0] == '0');
-    }();
+    constexpr bool dense_256cta_on = true;
     if (!dense_256cta_on) return false;
     auto st = static_cast<cudaStream_t>(stream);
     int dev = 0;
@@ -34632,24 +33770,11 @@ bool imma_u4_dense_decode_mulsig(const ImmaU4DenseMeta& w, const float* att, con
         ImmaCompactX cx{xu, xsc, xsu, 2048, rows};
         return imma_u4_dense_decode_prequant(w, cx, y, stream, out_scale);
     }
-    static const int mulsig_128cta = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_MULSIG_128CTA");
-        if (v && v[0] == '0') return 0;
-        if (v && v[0] == '2') return 2;
-        if (v && v[0] == '4') return 4;
-        return 4; // Wave X7-C: default-ON for rows<=4 (X7-0 S80 A/B: b4_mix +7.79 tok/s, beat -315.8 us, 0-ULP!).
-    }();
+    constexpr int mulsig_128cta = 4;
     // Wave CDM-10A-3B: 256-CTA 2-pass streaming inline MulSig(4096) U4 decode for rows==2 (QSA b.wo).
     // Opt-in default-OFF ("0"): S80 A/B showed 256x redundant MulSig quant broadcast (-4.91% b2_288 / -4.95% b2_1280 vs 2-CTA prequant).
-    // Strictly fail-closed on invalid HERD_MUSA_MULSIG_256CTA_INLINE values (only unset, "0", or "1" allowed).
-    static const bool mulsig_256cta_inline = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MULSIG_256CTA_INLINE");
-        if (!v) return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_MUSA_MULSIG_256CTA_INLINE='%s' (expected '0' or '1')\n", v);
-        std::abort();
-    }();
+    // Strictly fail-closed on invalid [collapsed-switch] values (only unset, "0", or "1" allowed).
+    constexpr bool mulsig_256cta_inline = false;
     if (mulsig_256cta_inline && rows == 2 && mulsig_128cta > 0 && n_pad <= 4096) {
         const auto* wb = static_cast<const uint8_t*>(w.base);
         imma_u4_c64_inline_quant_256cta_r2_kernel<true><<<unsigned(n_pad >> 3), 256, 0, st>>>(
@@ -34687,15 +33812,11 @@ bool imma_u4_dense_decode_mulsig(const ImmaU4DenseMeta& w, const float* att, con
     auto* xu = reinterpret_cast<uint32_t*>(sb);
     auto* xsc = reinterpret_cast<float*>(sb + codes_b);
     auto* xsu = reinterpret_cast<uint32_t*>(sb + codes_b + sc_b);
-    static const bool mulsig_4096_x101_4bar = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_MULSIG_4096_X101_4BAR");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "FATAL: invalid HERD_MUSA_MULSIG_4096_X101_4BAR='%s' (expected unset, '', '0', or '1')\n",
-                     v);
-        std::abort();
-    }();
+#if defined(__MUSA_BUILD__)
+    constexpr bool mulsig_4096_x101_4bar = true;
+#else
+    constexpr bool mulsig_4096_x101_4bar = false;
+#endif
     if (mulsig_4096_x101_4bar) {
         imma_quant_compact_mulsig_4096_x101_4bar_kernel<<<unsigned(rows), 512, 0, st>>>(att, qg, xu, xsc, xsu);
     } else {
@@ -34802,20 +33923,7 @@ bool imma_u4_shared_gate_up_swiglu(const ImmaU4DenseMeta& w_gate, const ImmaU4De
     return true;
 }
 
-int imma_musa_moe_256_sh16_overlap_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_MUSA_MOE_256_SH16_OVERLAP");
-        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return 0;
-        if (v[0] == '1' && v[1] == '\0') return 1;
-        if (v[0] == '2' && v[1] == '\0') return 2;
-        if (v[0] == '3' && v[1] == '\0') return 3;
-        std::fprintf(stderr,
-                     "grouped-moe: invalid HERD_MUSA_MOE_256_SH16_OVERLAP='%s' (expected 0|1|2|3)\n",
-                     v);
-        std::abort();
-    }();
-    return mode;
-}
+int imma_musa_moe_256_sh16_overlap_mode() noexcept { return 0; }
 
 bool imma_musa_moe_256_sh16_overlap_enabled() noexcept {
     return imma_musa_moe_256_sh16_overlap_mode() > 0;
@@ -35115,7 +34223,7 @@ bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
             }
         }
         // Wave M10-B2B: Upgrade non-dedup (e.g. n==1) U3 Down from 72-CTA fw512 to 144-CTA fw256_r128
-        // unless HERD_MUSA_MOE_DOWN_MODE=0 explicitly requests legacy fw512.
+        // unless [collapsed-switch]=0 explicitly requests legacy fw512.
         const bool use_u3_fw256 =
             (imma_musa_moe_down_mode() != 0) && ((info.n_embd & 127) == 0) && sh_out_aligned16;
         if (use_u3_fw256) {
@@ -35152,13 +34260,10 @@ bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
 
     // Wave K (Roads 2B + 3 + 4B): 32-CTA x 512T Single-Launch Micro-Mega U4 MoE for rows == 1
     // (fuses inline Top-8 + Gate+Up+SwiGLU + 4-CTA slot barrier + Routed Down + Shared_DOWN into 1 launch!).
-    // Default OFF based on 2x MTT S80 A/B (1 CTA/MP starves GDDR6 vs 4-CTA SK2); opt-in via HERD_MUSA_MOE_MICRO_MEGA=1.
+    // Default OFF based on 2x MTT S80 A/B (1 CTA/MP starves GDDR6 vs 4-CTA SK2); opt-in via [collapsed-switch]=1.
     // Strictly requires mp_cnt >= 32 (guaranteed resident 32 CTAs -> zero deadlock without cooperative launch)
     // and gu_already_done (preceding 32-CTA Router CTA 0 already cleared slot_bar[0..7]).
-    static const bool micro_mega_on = [] {
-        const char* v = std::getenv("HERD_MUSA_MOE_MICRO_MEGA");
-        return v && v[0] == '1';
-    }();
+    constexpr bool micro_mega_on = false;
     auto device_has_32_mps = []() noexcept -> bool {
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 8) return false;
@@ -35195,11 +34300,8 @@ bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
     // Wave K (Road 2B Full): Zero-Barrier 1-CTA-per-(tok,slot) Fused U4 MoE for n in 2..4
     // (18..36 CTAs, SMEM s_h[512] relay, ZERO inter-CTA barrier, ZERO h_buf DRAM traffic, 0 B LMEM!).
     // Default OFF based on 2x MTT S80 A/B (18-36 CTAs starves GDDR6 vs multi-CTA SK2/FW512 by 7-12%);
-    // opt-in via HERD_MUSA_MOE_ZERO_BAR_FUSED=1.
-    static const bool zero_bar_fused_on = [] {
-        const char* v = std::getenv("HERD_MUSA_MOE_ZERO_BAR_FUSED");
-        return v && v[0] == '1';
-    }();
+    // opt-in via [collapsed-switch]=1.
+    constexpr bool zero_bar_fused_on = false;
     if (zero_bar_fused_on && !inline_has_parity && !sh_is_tp2_256 && n >= 2 && n <= 4 && n_used == 8 && !info.is_u3 &&
         info.n_embd == 2048 && info.n_ff == 512 &&
         (!append_sh || run_sh_gu) &&
@@ -35329,7 +34431,7 @@ bool imma_u4_moe_decode(const ImmaU4ExpertLayer& info,
                                             sh_h, sh_cl, sh_gs, sh_us, st, combine);
                 if (combine) launch_combined(std::integral_constant<int, 2>{});
             } else if (n == 3 && !imma_musa_moe_r3_use_r4_enabled()) {
-                // Default true <3> path; HERD_MUSA_MOE_R3_USE_R4=1 routes n==3 to R=4 (compact_dedup/per32/down_r64).
+                // Default true <3> path; [collapsed-switch]=1 routes n==3 to R=4 (compact_dedup/per32/down_r64).
                 if (combine || !imma_try_launch_moe_r3_compact(
                         d_slots_layer, info, cx, ids_use, inline_route, do_inline_route,
                         shared_append, append_sh, run_sh_gu, h_buf, d_buf, n, rr, clamp_limit,
@@ -35657,13 +34759,7 @@ bool imma_u4_moe_prefill(const ImmaU4ExpertLayer& info,
 #endif
 
 #if defined(STRATA_USE_HIP)
-    static const bool moe_sort_fast = []() {
-        const char* v = std::getenv("HERD_ROCM_MOE_SORT_FAST");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_MOE_SORT_FAST='%s' (expected 0 or 1)\n", v);
-        std::abort();
-    }();
+    constexpr bool moe_sort_fast = false;
     if (moe_sort_fast) {
         moe_u4_gpu_counting_sort_fast_kernel<<<1, 256, 0, st>>>(
             d_ids, offsets, sorted_tok, sorted_place, rr, n_used, info.n_expert);

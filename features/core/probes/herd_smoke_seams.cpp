@@ -5,6 +5,7 @@
 // own out-of-line functions, so the probe exercises the runtime that ships (the
 // descriptor walk, the symbol resolver, the trampoline, and the idempotent
 // installer) without linking a product or knowing what upstream it sits on.
+#include <herd/env.hpp>
 #include <herd/patch.hpp>
 
 #include <cstddef>
@@ -16,7 +17,7 @@ namespace {
 constexpr const char* kLog = "[herd]";
 
 bool trace_enabled() {
-    static const bool enabled = std::getenv("HERD_SEAM_TRACE") != nullptr;
+    static const bool enabled = herd::seam_trace_enabled();
     return enabled;
 }
 

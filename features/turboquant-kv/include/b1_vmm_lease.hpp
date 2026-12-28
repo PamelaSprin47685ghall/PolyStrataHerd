@@ -15,6 +15,7 @@
 #include <qwen4.hpp>
 #include <qwen35.hpp>
 #include <runtime.hpp>
+#include <herd/env.hpp>
 
 namespace herd::turbo_kv::b1_vmm {
 
@@ -53,33 +54,12 @@ inline std::unordered_map<const strata::poly::Engine*, B1VmmLease>& lease_table(
     return *t;
 }
 
-inline int parse_bool_env_strict(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    if (!v || !*v) return -1;
-    if (v[0] == '1' && v[1] == '\0') return 1;
-    if (v[0] == '0' && v[1] == '\0') return 0;
-    std::fprintf(stderr,
-                 "[herd] turboquant-kv: invalid %s='%s' (expected 0|1); refusing to guess\n",
-                 name, v);
-    std::abort();
-}
-
 inline bool enabled_by_env() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const int b1 = parse_bool_env_strict("HERD_B1_VMM_MOVE");
-        const int rocm = parse_bool_env_strict("HERD_ROCM_B1_VMM_MOVE");
-        if (b1 >= 0) return b1 == 1;
-        if (rocm >= 0) return rocm == 1;
-        return true;
-    }();
-    return on;
+    return true;
 }
 
 inline bool trace_enabled() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_SEAM_TRACE");
-        return v && *v && !(v[0] == '0' && v[1] == '\0');
-    }();
+    static const bool on = herd::seam_trace_enabled();
     return on;
 }
 

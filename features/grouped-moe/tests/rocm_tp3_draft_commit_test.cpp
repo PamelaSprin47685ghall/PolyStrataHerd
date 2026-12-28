@@ -76,17 +76,14 @@ bool verify_abort_on_invalid_flag(const char* env_name, const char* raw_val) {
 }
 
 void test_axis1_flags_default_on_and_fail_closed() {
+    // The 4 TP3 draft/commit paths are unconditionally ON in production; keep
+    // full strict-bool fail-closed parser coverage via generic test flag names.
     const char* kFlags[4] = {
-        tp3_dc::kEnvCommitGraph,
-        tp3_dc::kEnvDraftQsaPair,
-        tp3_dc::kEnvDraftSkipDeadShared,
-        tp3_dc::kEnvDraftParallelPrologue,
+        "TEST_TP3_DC_COMMIT_GRAPH",
+        "TEST_TP3_DC_DRAFT_QSA_PAIR",
+        "TEST_TP3_DC_DRAFT_SKIP_DEAD_SHARED",
+        "TEST_TP3_DC_DRAFT_PARALLEL_PROLOGUE",
     };
-
-    CHECK(std::strcmp(kFlags[0], "HERD_ROCM_TP3_COMMIT_GRAPH") == 0);
-    CHECK(std::strcmp(kFlags[1], "HERD_ROCM_TP3_DRAFT_QSA_PAIR") == 0);
-    CHECK(std::strcmp(kFlags[2], "HERD_ROCM_TP3_DRAFT_SKIP_DEAD_SHARED") == 0);
-    CHECK(std::strcmp(kFlags[3], "HERD_ROCM_TP3_DRAFT_PARALLEL_PROLOGUE") == 0);
 
     struct FlagCase {
         const char* raw;
@@ -134,12 +131,12 @@ void test_axis1_flags_default_on_and_fail_closed() {
     // Explicit default_on=false still resolves unset/empty to OFF.
     CHECK(tp3_dc::parse_strict_bool_flag(nullptr, false) == tp3_dc::FlagParseStatus::kOff);
     CHECK(tp3_dc::parse_strict_bool_flag("", false) == tp3_dc::FlagParseStatus::kOff);
-    CHECK(!tp3_dc::resolve_strict_bool_flag(tp3_dc::kEnvCommitGraph, nullptr, &record_invalid_flag, false));
-    CHECK(tp3_dc::resolve_strict_bool_flag(tp3_dc::kEnvCommitGraph, "1", &record_invalid_flag, false));
+    CHECK(!tp3_dc::resolve_strict_bool_flag(kFlags[0], nullptr, &record_invalid_flag, false));
+    CHECK(tp3_dc::resolve_strict_bool_flag(kFlags[0], "1", &record_invalid_flag, false));
 
     // Verify default fail-closed (on_invalid == nullptr) aborts on invalid value.
-    CHECK(verify_abort_on_invalid_flag(tp3_dc::kEnvCommitGraph, "2"));
-    CHECK(verify_abort_on_invalid_flag(tp3_dc::kEnvDraftQsaPair, "true"));
+    CHECK(verify_abort_on_invalid_flag(kFlags[0], "2"));
+    CHECK(verify_abort_on_invalid_flag(kFlags[1], "true"));
 }
 
 // ============================================================================

@@ -35,61 +35,13 @@ constexpr unsigned long long kSymTp3HipSpinLimitTicks = 500000000ULL;
 constexpr int kSymTp3LmMaxRows = 32;
 // Each decode bank/slot buffer covers FP16 (4096 B/row = 1024 u32/row).
 constexpr size_t kSymTp3DecodeSlotU32 = size_t(kSymTp3MaxRows) * 1024u; // 16 rows * 4096 B = 64 KiB
-static bool sym_tp3_ar_fp32_causal_enabled() noexcept {
-    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_TP3_AR_FP32_CAUSAL", false);
-    return kOn;
-}
 static inline size_t sym_tp3_prefill_slot_u32() noexcept {
-    const size_t per_row = sym_tp3_ar_fp32_causal_enabled() ? 2048u : 1024u;
-    return size_t(sym_tp3_prefill_max_rows()) * per_row; // 8192 B/row for FP32 causal, 4096 B/row for FP16
+    return size_t(sym_tp3_prefill_max_rows()) * 1024u; // 4096 B/row for FP16
 }
 constexpr int kSymTp3PrefillMaxCtas = 64;
+constexpr unsigned kSymTp3PrefillCtas = 16u;
 constexpr size_t kSymTp3FlagElemsPerSlot = size_t(kSymTp3MaxRows) * size_t(kSymTp3FlagStride);
 constexpr size_t kSymTp3PrefillFlagElemsPerSlot = size_t(kSymTp3PrefillMaxCtas) * size_t(kSymTp3FlagStride);
-
-static int sym_tp3_prefill_ctas() noexcept {
-    static const int kCtas = []() {
-        const char* v = std::getenv("HERD_ROCM_SYM_TP3_PREFILL_CTAS");
-        if (!v || v[0] == '\0') return 16;
-        char* end = nullptr;
-        long n = std::strtol(v, &end, 10);
-        if (end && *end == '\0' && (n == 4 || n == 8 || n == 16 || n == 32 || n == 48 || n == 60 || n == 64)) {
-            return static_cast<int>(n);
-        }
-        std::fprintf(stderr, "[herd-rocm] FATAL: invalid HERD_ROCM_SYM_TP3_PREFILL_CTAS=%s (expected 4, 8, 16, 32, 48, 60, or 64)\n", v);
-        std::fflush(stderr);
-        std::abort();
-    }();
-    return kCtas;
-}
-
-static bool sym_tp3_parse_toggle_01_env(const char* name, const char* v, bool default_on = false) noexcept {
-    return ::herd::parse_strict_01_env("herd-rocm", name, v, default_on);
-}
-
-static bool sym_tp3_ar_gr_norm_batch4_rms_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_SYM_TP3_AR_GR_NORM_BATCH4_RMS", std::getenv("HERD_ROCM_SYM_TP3_AR_GR_NORM_BATCH4_RMS"));
-    return kOn;
-}
-
-static bool gdn_pf_norm_out_sync_opt_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_GDN_PF_NORM_OUT_SYNC_OPT", std::getenv("HERD_ROCM_GDN_PF_NORM_OUT_SYNC_OPT"));
-    return kOn;
-}
-
-static bool sym_tp3_moe_presum_fullcu_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_SYM_TP3_MOE_PRESUM_FULLCU", std::getenv("HERD_ROCM_SYM_TP3_MOE_PRESUM_FULLCU"));
-    return kOn;
-}
-
-static bool sym_tp3_ar_ring_stagger_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_SYM_TP3_AR_RING_STAGGER", std::getenv("HERD_ROCM_SYM_TP3_AR_RING_STAGGER"));
-    return kOn;
-}
 
 constexpr size_t kSymTp3LmFlagElemsPerSlot = size_t(kSymTp3LmMaxRows) * size_t(kSymTp3FlagStride);
 
@@ -945,24 +897,6 @@ sym_tp3_allreduce_perrow_fp16_kernel(int rank,
 }
 
 // 4B-FP16: Bulk Prefill FP16 AllReduce (rows in 1..512, dim == 2048, grid=16 CTAs).
-static bool sym_tp3_ar_nofence_enabled() noexcept {
-    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_SYM_TP3_AR_NOFENCE", false);
-    return kOn;
-}
-
-static int sym_tp3_ar_reg_local_cap() noexcept {
-    static const int kCap = []() {
-        const char* v = std::getenv("HERD_ROCM_SYM_TP3_AR_REG_LOCAL");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return 0;
-        if (v[0] == '1' && v[1] == '\0') return 8;
-        if (v[0] == '4' && v[1] == '\0') return 4;
-        if (v[0] == '8' && v[1] == '\0') return 8;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_SYM_TP3_AR_REG_LOCAL='%s' (expected 0, 1, 4, or 8)\n", v);
-        std::abort();
-    }();
-    return kCap;
-}
-
 template <bool FUSE_MOE, bool NOFENCE = false, int REG_CAP = 0, bool RING_STAGGER = false>
 __global__ void __launch_bounds__(256, 4)
 sym_tp3_allreduce_bulk_fp16_kernel(int rank,
@@ -1156,12 +1090,6 @@ sym_tp3_allreduce_bulk_fp16_kernel(int rank,
 // Fixed dim=2048, hc=4. Uses 8 KiB SMEM s_tot[2048] to transpose from idx8 to stride=256 float4
 // so RMSNorm reduction order matches q4_gr_norm_musa_kernel bit-for-bit (0-ULP).
 // Empty-range CTAs (row_beg >= row_end) MUST still execute flag handshake and advance seq.
-// Prefill gr_norm NO_LOCAL toggle (default ON, fail-closed): skip loc_my write/read and re-pack bo4 in loop2.
-static bool sym_tp3_gr_norm_no_local_enabled() noexcept {
-    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_SYM_TP3_GR_NORM_NO_LOCAL", true);
-    return kOn;
-}
-
 __device__ __forceinline__ float sym_tp3_block_max_256_shfl(float v, float* sw) {
     const int tid = int(threadIdx.x);
     v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16));
@@ -2382,12 +2310,6 @@ sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm_p2p_kernel(int rank,
     }
 }
 
-// Prefill Bulk Tik-Tok toggle (default OFF, fail-closed).
-static bool sym_tp3_pf_tiktok_enabled() noexcept {
-    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_TP3_PF_TIKTOK", false);
-    return kOn;
-}
-
 template <bool FUSE_MOE>
 __global__ void __launch_bounds__(256, 4)
 sym_tp3_push_bulk_fp16_kernel(int rank,
@@ -3366,13 +3288,12 @@ sym_tp3_filter_experts_mod3_kernel(int32_t* __restrict__ ids,
 // ============================================================================
 
 bool sym_tp3_enabled_by_env() noexcept {
-    static const bool on = sym_tp3_parse_rocm_env_value(std::getenv("HERD_ROCM_SYM_TP3"));
+    static const bool on = sym_tp3_parse_rocm_env_value(::herd::env_str("HERD_ROCM_SYM_TP3"));
     return on;
 }
 
 bool sym_tp3_pingpong_enabled_by_env() noexcept {
-    static const bool on = sym_tp3_parse_rocm_pingpong_env_value(std::getenv("HERD_ROCM_SYM_TP3_PINGPONG"));
-    return on;
+    return true;
 }
 
 bool sym_tp3_is_ready() noexcept {
@@ -3380,7 +3301,7 @@ bool sym_tp3_is_ready() noexcept {
 }
 
 bool sym_tp3_p2p_enabled_by_env() noexcept {
-    static const bool kOn = sym_tp3_parse_rocm_p2p_env_value(std::getenv("HERD_ROCM_SYM_TP3_P2P"));
+    static const bool kOn = sym_tp3_parse_rocm_p2p_env_value(::herd::env_str("HERD_ROCM_SYM_TP3_P2P"));
     return kOn;
 }
 
@@ -3686,22 +3607,18 @@ bool sym_tp3_init_runtime() noexcept {
     rt.pool.ensure_started();
     rt.ready.store(true, std::memory_order_release);
     if (have_prev) (void)hipSetDevice(prev_dev);
-    const bool _pf_tiktok_on = sym_tp3_pf_tiktok_enabled();
     std::fprintf(stderr,
                  "[herd-sym-tp3] ROCm 3-GPU %s Direct All-to-All ready "
-                 "(fmt=fp16, pingpong=%d, pf_tiktok=%d, p2p=%d, 0-ULP (v0+v1)+v2)\n",
+                 "(fmt=fp16, pingpong=1, pf_tiktok=0, p2p=%d, 0-ULP (v0+v1)+v2)\n",
                  rt.p2p_active ? "BAR2-P2P" : "Coherent-Host",
-                 sym_tp3_pingpong_enabled_by_env() ? 1 : 0,
-                 _pf_tiktok_on ? 1 : 0,
                  rt.p2p_active ? 1 : 0);
     return true;
 }
 
-static bool avs_enabled() noexcept;
 static float* avs_get_partial(int dev, hipStream_t st);
 
 void sym_tp3_register_engine(const SymTp3EngineInfo& info) noexcept {
-    if (avs_enabled()) {
+    {
         int d = 0;
         if (hipGetDevice(&d) == hipSuccess) (void)avs_get_partial(d, nullptr);
     }
@@ -3764,27 +3681,9 @@ void sym_tp3_run_parallel_3(std::function<void()> fn0,
 static int sym_tp3_vprof_begin(int rank, int rows, int k, hipStream_t st) noexcept;
 static void sym_tp3_vprof_end(int idx, hipStream_t st) noexcept;
 
-template <bool FUSE_MOE, bool NOFENCE, typename... Args>
-static inline void launch_sym_tp3_bulk_fp16(int pf_ctas, hipStream_t st, Args... args) {
-    const int cap = sym_tp3_ar_reg_local_cap();
-    const bool rs = sym_tp3_ar_ring_stagger_enabled();
-    if (rs) {
-        if (cap == 4) {
-            sym_tp3_allreduce_bulk_fp16_kernel<FUSE_MOE, NOFENCE, 4, true><<<pf_ctas, 256u, 0, st>>>(args...);
-        } else if (cap == 8) {
-            sym_tp3_allreduce_bulk_fp16_kernel<FUSE_MOE, NOFENCE, 8, true><<<pf_ctas, 256u, 0, st>>>(args...);
-        } else {
-            sym_tp3_allreduce_bulk_fp16_kernel<FUSE_MOE, NOFENCE, 0, true><<<pf_ctas, 256u, 0, st>>>(args...);
-        }
-    } else {
-        if (cap == 4) {
-            sym_tp3_allreduce_bulk_fp16_kernel<FUSE_MOE, NOFENCE, 4, false><<<pf_ctas, 256u, 0, st>>>(args...);
-        } else if (cap == 8) {
-            sym_tp3_allreduce_bulk_fp16_kernel<FUSE_MOE, NOFENCE, 8, false><<<pf_ctas, 256u, 0, st>>>(args...);
-        } else {
-            sym_tp3_allreduce_bulk_fp16_kernel<FUSE_MOE, NOFENCE, 0, false><<<pf_ctas, 256u, 0, st>>>(args...);
-        }
-    }
+template <bool FUSE_MOE, typename... Args>
+static inline void launch_sym_tp3_bulk_fp16(unsigned pf_ctas, hipStream_t st, Args... args) {
+    sym_tp3_allreduce_bulk_fp16_kernel<FUSE_MOE, false, 0, false><<<pf_ctas, 256u, 0, st>>>(args...);
 }
 
 static bool sym_tp3_allreduce_inplace_impl(int rank, float* buf, int rows, int dim, void* stream, int vprof_kind = 1) noexcept {
@@ -3811,8 +3710,8 @@ static bool sym_tp3_allreduce_inplace_impl(int rank, float* buf, int rows, int d
         return hipGetLastError() == hipSuccess;
     }
 
-    const unsigned pf_ctas = static_cast<unsigned>(sym_tp3_prefill_ctas());
-    if ((sym_tp3_pf_tiktok_enabled() || rt.p2p_active) && rows >= 256) {
+    constexpr unsigned pf_ctas = kSymTp3PrefillCtas;
+    if (rt.p2p_active && rows >= 256) {
         const int m0 = rows / 2;
         const int m1 = rows - m0;
         float* buf1 = buf + size_t(m0) * size_t(dim);
@@ -3823,29 +3722,16 @@ static bool sym_tp3_allreduce_inplace_impl(int rank, float* buf, int rows, int d
         return true;
     }
     const int n_vec8 = rows * (dim >> 3);
-    if (sym_tp3_ar_nofence_enabled()) {
-        launch_sym_tp3_bulk_fp16<false, true>(pf_ctas, st,
-            rank, buf, rt.prefill_local_d[rank],
-            rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-            rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-            rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-            rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-            rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-            rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-            rt.prefill_seq_d[rank], rt.prefill_done_d[rank], n_vec8,
-            nullptr, nullptr, nullptr, 0);
-    } else {
-        launch_sym_tp3_bulk_fp16<false, false>(pf_ctas, st,
-            rank, buf, rt.prefill_local_d[rank],
-            rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-            rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-            rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-            rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-            rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-            rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-            rt.prefill_seq_d[rank], rt.prefill_done_d[rank], n_vec8,
-            nullptr, nullptr, nullptr, 0);
-    }
+    launch_sym_tp3_bulk_fp16<false>(pf_ctas, st,
+        rank, buf, rt.prefill_local_d[rank],
+        rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
+        rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
+        rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
+        rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
+        rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
+        rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
+        rt.prefill_seq_d[rank], rt.prefill_done_d[rank], n_vec8,
+        nullptr, nullptr, nullptr, 0);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -3858,7 +3744,7 @@ bool sym_tp3_push_bulk_fp16(int rank, const float* buf, int rows, int dim, uint3
     if (!buf || !stream || rows < 1 || rows > pf_max_rows || dim != kSymTp3MaxDim) return false;
     const int pa = (rank + 1) % kSymTp3World;
     const int pb = (rank + 2) % kSymTp3World;
-    const unsigned pf_ctas = static_cast<unsigned>(sym_tp3_prefill_ctas());
+    constexpr unsigned pf_ctas = kSymTp3PrefillCtas;
     const int n_vec8 = rows * (dim >> 3);
     const size_t local_slot_u4 = sym_tp3_prefill_slot_u32() / 4u;
     hipStream_t st = static_cast<hipStream_t>(stream);
@@ -3922,57 +3808,32 @@ bool sym_tp3_wait_reduce_bulk_fp16(int rank, float* buf, int rows, int dim,
     if (!buf || !stream || rows < 1 || rows > pf_max_rows || dim != kSymTp3MaxDim) return false;
     const int pa = (rank + 1) % kSymTp3World;
     const int pb = (rank + 2) % kSymTp3World;
-    const unsigned pf_ctas = static_cast<unsigned>(sym_tp3_prefill_ctas());
+    constexpr unsigned pf_ctas = kSymTp3PrefillCtas;
     const int n_vec8 = rows * (dim >> 3);
     const size_t local_slot_u4 = sym_tp3_prefill_slot_u32() / 4u;
     hipStream_t st = static_cast<hipStream_t>(stream);
     if (rt.p2p_active) {
-        if (sym_tp3_ar_nofence_enabled()) {
-            sym_tp3_wait_reduce_bulk_fp16_p2p_kernel<true><<<pf_ctas, 256u, 0, st>>>(
-                rank, buf, rt.prefill_local_d[rank], local_slot_u4,
-                rt.p2p_prefill_buf_d[rank][pa][0], rt.p2p_prefill_buf_d[rank][pa][1],
-                rt.p2p_prefill_buf_d[rank][pb][0], rt.p2p_prefill_buf_d[rank][pb][1],
-                rt.p2p_prefill_flag_d[rank][pa][0], rt.p2p_prefill_flag_d[rank][pa][1],
-                rt.p2p_prefill_flag_d[rank][pb][0], rt.p2p_prefill_flag_d[rank][pb][1],
-                rt.p2p_prefill_ack_d[pa][rank][0], rt.p2p_prefill_ack_d[pa][rank][1],
-                rt.p2p_prefill_ack_d[pb][rank][0], rt.p2p_prefill_ack_d[pb][rank][1],
-                rt.prefill_tt_epoch_d[rank], rt.prefill_tt_done_d[rank],
-                rt.prefill_seq_d[rank], rt.prefill_done_d[rank], seq_off, advance_n, n_vec8);
-        } else {
-            sym_tp3_wait_reduce_bulk_fp16_p2p_kernel<false><<<pf_ctas, 256u, 0, st>>>(
-                rank, buf, rt.prefill_local_d[rank], local_slot_u4,
-                rt.p2p_prefill_buf_d[rank][pa][0], rt.p2p_prefill_buf_d[rank][pa][1],
-                rt.p2p_prefill_buf_d[rank][pb][0], rt.p2p_prefill_buf_d[rank][pb][1],
-                rt.p2p_prefill_flag_d[rank][pa][0], rt.p2p_prefill_flag_d[rank][pa][1],
-                rt.p2p_prefill_flag_d[rank][pb][0], rt.p2p_prefill_flag_d[rank][pb][1],
-                rt.p2p_prefill_ack_d[pa][rank][0], rt.p2p_prefill_ack_d[pa][rank][1],
-                rt.p2p_prefill_ack_d[pb][rank][0], rt.p2p_prefill_ack_d[pb][rank][1],
-                rt.prefill_tt_epoch_d[rank], rt.prefill_tt_done_d[rank],
-                rt.prefill_seq_d[rank], rt.prefill_done_d[rank], seq_off, advance_n, n_vec8);
-        }
+        sym_tp3_wait_reduce_bulk_fp16_p2p_kernel<false><<<pf_ctas, 256u, 0, st>>>(
+            rank, buf, rt.prefill_local_d[rank], local_slot_u4,
+            rt.p2p_prefill_buf_d[rank][pa][0], rt.p2p_prefill_buf_d[rank][pa][1],
+            rt.p2p_prefill_buf_d[rank][pb][0], rt.p2p_prefill_buf_d[rank][pb][1],
+            rt.p2p_prefill_flag_d[rank][pa][0], rt.p2p_prefill_flag_d[rank][pa][1],
+            rt.p2p_prefill_flag_d[rank][pb][0], rt.p2p_prefill_flag_d[rank][pb][1],
+            rt.p2p_prefill_ack_d[pa][rank][0], rt.p2p_prefill_ack_d[pa][rank][1],
+            rt.p2p_prefill_ack_d[pb][rank][0], rt.p2p_prefill_ack_d[pb][rank][1],
+            rt.prefill_tt_epoch_d[rank], rt.prefill_tt_done_d[rank],
+            rt.prefill_seq_d[rank], rt.prefill_done_d[rank], seq_off, advance_n, n_vec8);
         return hipGetLastError() == hipSuccess;
     }
-    if (sym_tp3_ar_nofence_enabled()) {
-        sym_tp3_wait_reduce_bulk_fp16_kernel<true><<<pf_ctas, 256u, 0, st>>>(
-            rank, buf, rt.prefill_local_d[rank], local_slot_u4,
-            rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-            rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-            rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-            rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-            rt.prefill_ack_d[rank][rank][0], rt.prefill_ack_d[rank][rank][1],
-            rt.prefill_tt_epoch_d[rank], rt.prefill_tt_done_d[rank],
-            rt.prefill_seq_d[rank], rt.prefill_done_d[rank], seq_off, advance_n, n_vec8);
-    } else {
-        sym_tp3_wait_reduce_bulk_fp16_kernel<false><<<pf_ctas, 256u, 0, st>>>(
-            rank, buf, rt.prefill_local_d[rank], local_slot_u4,
-            rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-            rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-            rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-            rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-            rt.prefill_ack_d[rank][rank][0], rt.prefill_ack_d[rank][rank][1],
-            rt.prefill_tt_epoch_d[rank], rt.prefill_tt_done_d[rank],
-            rt.prefill_seq_d[rank], rt.prefill_done_d[rank], seq_off, advance_n, n_vec8);
-    }
+    sym_tp3_wait_reduce_bulk_fp16_kernel<false><<<pf_ctas, 256u, 0, st>>>(
+        rank, buf, rt.prefill_local_d[rank], local_slot_u4,
+        rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
+        rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
+        rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
+        rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
+        rt.prefill_ack_d[rank][rank][0], rt.prefill_ack_d[rank][rank][1],
+        rt.prefill_tt_epoch_d[rank], rt.prefill_tt_done_d[rank],
+        rt.prefill_seq_d[rank], rt.prefill_done_d[rank], seq_off, advance_n, n_vec8);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -3980,16 +3841,9 @@ bool sym_tp3_allreduce_inplace(int rank, float* buf, int rows, int dim, void* st
     return sym_tp3_allreduce_inplace_impl(rank, buf, rows, dim, stream, 1);
 }
 
-bool sym_tp3_gr_norm_quant_xn_enabled() noexcept {
-    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_SYM_TP3_GR_NORM_QUANT_XN", true);
-    return kOn;
-}
+bool sym_tp3_gr_norm_quant_xn_enabled() noexcept { return true; }
 
-bool sym_tp3_pf_ar_gr_norm_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_SYM_TP3_PF_AR_GR_NORM", std::getenv("HERD_ROCM_SYM_TP3_PF_AR_GR_NORM"), true);
-    return kOn;
-}
+bool sym_tp3_pf_ar_gr_norm_enabled() noexcept { return true; }
 
 bool sym_tp3_allreduce_bulk_fp16_gr_norm(int rank,
                                          float* r_io,
@@ -4004,7 +3858,6 @@ bool sym_tp3_allreduce_bulk_fp16_gr_norm(int rank,
                                          uint32_t* x_sums) noexcept {
     SymTp3Runtime& rt = tp3_rt();
     if (!rt.ready.load(std::memory_order_acquire) || rank < 0 || rank >= kSymTp3World) return false;
-    if (sym_tp3_pf_tiktok_enabled()) return false;
     const int pf_max_rows = sym_tp3_prefill_max_rows();
     if (!r_io || !block_out || !prev_inject || !w_norm || !gr_xn || !stream) return false;
     if (rows < 1 || rows > pf_max_rows || dim != kSymTp3MaxDim || hc != 4) return false;
@@ -4013,17 +3866,12 @@ bool sym_tp3_allreduce_bulk_fp16_gr_norm(int rank,
     const bool want_qxn = (x_u32_out != nullptr && x_scales != nullptr && x_sums != nullptr);
     const int pa = (rank + 1) % kSymTp3World;
     const int pb = (rank + 2) % kSymTp3World;
-    const unsigned pf_ctas = static_cast<unsigned>(sym_tp3_prefill_ctas());
+    constexpr unsigned pf_ctas = kSymTp3PrefillCtas;
     hipStream_t st = static_cast<hipStream_t>(stream);
-    const bool no_local = sym_tp3_gr_norm_no_local_enabled();
-    const bool nofence = sym_tp3_ar_nofence_enabled();
-    const bool ring_stagger = sym_tp3_ar_ring_stagger_enabled();
     if (rt.p2p_active) {
-        auto call_p2p = [&](auto nf_tag, auto nl_tag, auto qx_tag) {
-            constexpr bool NF = decltype(nf_tag)::value;
-            constexpr bool NL = decltype(nl_tag)::value;
+        auto call_p2p = [&](auto qx_tag) {
             constexpr bool QX = decltype(qx_tag)::value;
-            sym_tp3_allreduce_bulk_fp16_gr_norm_p2p_kernel<NF, NL, QX><<<pf_ctas, 256u, 0, st>>>(
+            sym_tp3_allreduce_bulk_fp16_gr_norm_p2p_kernel<false, true, QX><<<pf_ctas, 256u, 0, st>>>(
                 rank, r_io, block_out, prev_inject, w_norm, gr_xn,
                 rt.prefill_local_d[rank],
                 rt.p2p_prefill_buf_d[pa][rank][0], rt.p2p_prefill_buf_d[pa][rank][1],
@@ -4041,103 +3889,33 @@ bool sym_tp3_allreduce_bulk_fp16_gr_norm(int rank,
                 rt.prefill_seq_d[rank], rt.prefill_done_d[rank], rows, eps,
                 x_u32_out, x_scales, x_sums);
         };
-        auto disp_qx = [&](auto nf_tag, auto nl_tag) {
-            if (want_qxn) call_p2p(nf_tag, nl_tag, std::true_type{});
-            else          call_p2p(nf_tag, nl_tag, std::false_type{});
-        };
-        if (nofence) {
-            if (no_local) disp_qx(std::true_type{}, std::true_type{});
-            else          disp_qx(std::true_type{}, std::false_type{});
-        } else {
-            if (no_local) disp_qx(std::false_type{}, std::true_type{});
-            else          disp_qx(std::false_type{}, std::false_type{});
-        }
+        if (want_qxn) call_p2p(std::true_type{});
+        else          call_p2p(std::false_type{});
         return hipGetLastError() == hipSuccess;
     }
-    auto call_k = [&](auto nf_tag, auto nl_tag, auto qx_tag, auto rs_tag) {
-        constexpr bool NF = decltype(nf_tag)::value;
-        constexpr bool NL = decltype(nl_tag)::value;
+    auto call_k = [&](auto qx_tag) {
         constexpr bool QX = decltype(qx_tag)::value;
-        constexpr bool RS = decltype(rs_tag)::value;
-        if (sym_tp3_ar_fp32_causal_enabled() && !RS) {
-            sym_tp3_allreduce_bulk_fp16_gr_norm_kernel<NF, NL, QX, false, false, true><<<pf_ctas, 256u, 0, st>>>(
-                rank, r_io, block_out, prev_inject, w_norm, gr_xn,
-                rt.prefill_local_d[rank],
-                rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-                rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-                rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-                rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-                rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-                rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-                rt.prefill_seq_d[rank], rt.prefill_done_d[rank], rows, eps,
-                x_u32_out, x_scales, x_sums);
-        } else if (sym_tp3_ar_gr_norm_batch4_rms_enabled()) {
-            sym_tp3_allreduce_bulk_fp16_gr_norm_kernel<NF, NL, QX, RS, true><<<pf_ctas, 256u, 0, st>>>(
-                rank, r_io, block_out, prev_inject, w_norm, gr_xn,
-                rt.prefill_local_d[rank],
-                rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-                rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-                rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-                rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-                rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-                rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-                rt.prefill_seq_d[rank], rt.prefill_done_d[rank], rows, eps,
-                x_u32_out, x_scales, x_sums);
-        } else {
-            sym_tp3_allreduce_bulk_fp16_gr_norm_kernel<NF, NL, QX, RS, false><<<pf_ctas, 256u, 0, st>>>(
-                rank, r_io, block_out, prev_inject, w_norm, gr_xn,
-                rt.prefill_local_d[rank],
-                rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-                rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-                rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-                rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-                rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-                rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-                rt.prefill_seq_d[rank], rt.prefill_done_d[rank], rows, eps,
-                x_u32_out, x_scales, x_sums);
-        }
+        sym_tp3_allreduce_bulk_fp16_gr_norm_kernel<false, true, QX, false, false><<<pf_ctas, 256u, 0, st>>>(
+            rank, r_io, block_out, prev_inject, w_norm, gr_xn,
+            rt.prefill_local_d[rank],
+            rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
+            rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
+            rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
+            rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
+            rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
+            rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
+            rt.prefill_seq_d[rank], rt.prefill_done_d[rank], rows, eps,
+            x_u32_out, x_scales, x_sums);
     };
-    auto dispatch_qx = [&](auto nf_tag, auto nl_tag) {
-        if (ring_stagger) {
-            if (want_qxn) call_k(nf_tag, nl_tag, std::true_type{}, std::true_type{});
-            else          call_k(nf_tag, nl_tag, std::false_type{}, std::true_type{});
-        } else {
-            if (want_qxn) call_k(nf_tag, nl_tag, std::true_type{}, std::false_type{});
-            else          call_k(nf_tag, nl_tag, std::false_type{}, std::false_type{});
-        }
-    };
-    if (nofence) {
-        if (no_local) dispatch_qx(std::true_type{}, std::true_type{});
-        else          dispatch_qx(std::true_type{}, std::false_type{});
-    } else {
-        if (no_local) dispatch_qx(std::false_type{}, std::true_type{});
-        else          dispatch_qx(std::false_type{}, std::false_type{});
-    }
+    if (want_qxn) call_k(std::true_type{});
+    else          call_k(std::false_type{});
     return hipGetLastError() == hipSuccess;
 }
 
-bool sym_tp3_pf_moe_ar_gr_norm_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_SYM_TP3_PF_MOE_AR_GR_NORM", std::getenv("HERD_ROCM_SYM_TP3_PF_MOE_AR_GR_NORM"), true);
-    return kOn;
-}
-
-static bool sym_tp3_moe_gr_norm_no_local_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_SYM_TP3_MOE_GR_NORM_NO_LOCAL", std::getenv("HERD_ROCM_SYM_TP3_MOE_GR_NORM_NO_LOCAL"));
-    return kOn;
-}
-
-static bool sym_tp3_moe_gr_norm_shfl_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_SYM_TP3_MOE_GR_NORM_SHFL", std::getenv("HERD_ROCM_SYM_TP3_MOE_GR_NORM_SHFL"));
-    return kOn;
-}
-
+bool sym_tp3_pf_moe_ar_gr_norm_enabled() noexcept { return true; }
 
 static bool sym_tp3_kl_causal_probe_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_TP3_KL_CAUSAL_PROBE", std::getenv("HERD_ROCM_TP3_KL_CAUSAL_PROBE"));
+    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_TP3_KL_CAUSAL_PROBE", false);
     return kOn;
 }
 
@@ -4302,8 +4080,7 @@ static void sym_tp3_kl_ar_post_probe(int rank, int layer, const char* path,
 }
 
 static bool sym_tp3_log_layer_hash_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_TP3_LOG_LAYER_HASH", std::getenv("HERD_ROCM_TP3_LOG_LAYER_HASH"));
+    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_TP3_LOG_LAYER_HASH", false);
     return kOn;
 }
 static void sym_tp3_log_layer_vec(int rank, const float* buf, int rows, int dim, hipStream_t st) noexcept {
@@ -4320,8 +4097,7 @@ static void sym_tp3_log_layer_vec(int rank, const float* buf, int rows, int dim,
 }
 
 static bool sym_tp3_debug_ar_fp32_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_TP3_DEBUG_AR_FP32", std::getenv("HERD_ROCM_TP3_DEBUG_AR_FP32"));
+    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_TP3_DEBUG_AR_FP32", false);
     return kOn;
 }
 
@@ -4391,8 +4167,7 @@ static void sym_tp3_debug_ar_fp32_probe(int rank,
 }
 
 static bool sym_tp3_verify_prof_enabled() noexcept {
-    static const bool kOn = sym_tp3_parse_toggle_01_env(
-        "HERD_ROCM_TP3_VERIFY_PROF", std::getenv("HERD_ROCM_TP3_VERIFY_PROF"));
+    static const bool kOn = ::herd::parse_strict_01_getenv("herd-rocm", "HERD_ROCM_TP3_VERIFY_PROF", false);
     return kOn;
 }
 
@@ -4527,7 +4302,6 @@ bool sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm(int rank,
                                                  uint32_t* x_sums, int layer) noexcept {
     SymTp3Runtime& rt = tp3_rt();
     if (!rt.ready.load(std::memory_order_acquire) || rank < 0 || rank >= kSymTp3World) return false;
-    if (sym_tp3_pf_tiktok_enabled()) return false;
     const int pf_max_rows = sym_tp3_prefill_max_rows();
     if (!r_io || !fo_inout || !d_buf || !ids || !wts || !prev_inject || !w_norm || !gr_xn || !stream) return false;
     if (rows < 1 || rows > pf_max_rows || dim != kSymTp3MaxDim || hc != 4 || n_used < 1) return false;
@@ -4537,11 +4311,8 @@ bool sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm(int rank,
     const bool want_qxn = (x_u32_out != nullptr && x_scales != nullptr && x_sums != nullptr);
     const int pa = (rank + 1) % kSymTp3World;
     const int pb = (rank + 2) % kSymTp3World;
-    const unsigned pf_ctas = static_cast<unsigned>(sym_tp3_prefill_ctas());
+    constexpr unsigned pf_ctas = kSymTp3PrefillCtas;
     hipStream_t st = static_cast<hipStream_t>(stream);
-    const bool nofence = sym_tp3_ar_nofence_enabled();
-    const bool no_local = sym_tp3_moe_gr_norm_no_local_enabled();
-    const bool shfl_rms = sym_tp3_moe_gr_norm_shfl_enabled();
     if (sym_tp3_kl_causal_probe_enabled()) {
         sym_tp3_kl_ar_local_probe(rank, layer, rt.p2p_active ? "bulk_gr_norm_p2p" : "bulk_gr_norm", fo_inout, d_buf, ids, wts, n_used, rows, dim, st);
     }
@@ -4549,11 +4320,9 @@ bool sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm(int rank,
         sym_tp3_debug_ar_fp32_probe(rank, fo_inout, d_buf, ids, wts, n_used, rows, dim, st);
     }
     if (rt.p2p_active) {
-        auto call_p2p = [&](auto nf_tag, auto qx_tag, auto sr_tag) {
-            constexpr bool NF = decltype(nf_tag)::value;
+        auto call_p2p = [&](auto qx_tag) {
             constexpr bool QX = decltype(qx_tag)::value;
-            constexpr bool SR = decltype(sr_tag)::value;
-            sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm_p2p_kernel<NF, QX, SR><<<pf_ctas, 256u, 0, st>>>(
+            sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm_p2p_kernel<false, QX, false><<<pf_ctas, 256u, 0, st>>>(
                 rank, r_io, fo_inout, d_buf, ids, wts, n_used, prev_inject, w_norm, gr_xn,
                 rt.prefill_local_d[rank],
                 rt.p2p_prefill_buf_d[pa][rank][0], rt.p2p_prefill_buf_d[pa][rank][1],
@@ -4571,80 +4340,28 @@ bool sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm(int rank,
                 rt.prefill_seq_d[rank], rt.prefill_done_d[rank], rows, eps,
                 x_u32_out, x_scales, x_sums);
         };
-        auto disp_sr = [&](auto nf_tag, auto qx_tag) {
-            if (shfl_rms) call_p2p(nf_tag, qx_tag, std::true_type{});
-            else          call_p2p(nf_tag, qx_tag, std::false_type{});
-        };
-        if (nofence) {
-            if (want_qxn) disp_sr(std::true_type{}, std::true_type{});
-            else          disp_sr(std::true_type{}, std::false_type{});
-        } else {
-            if (want_qxn) disp_sr(std::false_type{}, std::true_type{});
-            else          disp_sr(std::false_type{}, std::false_type{});
-        }
+        if (want_qxn) call_p2p(std::true_type{});
+        else          call_p2p(std::false_type{});
         const hipError_t _kl_p2p_err = hipGetLastError();
         if (_kl_p2p_err == hipSuccess) sym_tp3_kl_ar_post_probe(rank, layer, "bulk_gr_norm_p2p", r_io, gr_xn, rows, dim, st);
         return _kl_p2p_err == hipSuccess;
     }
-    auto call_k = [&](auto nf_tag, auto qx_tag, auto nl_tag, auto sr_tag) {
-        constexpr bool NF = decltype(nf_tag)::value;
+    auto call_k = [&](auto qx_tag) {
         constexpr bool QX = decltype(qx_tag)::value;
-        constexpr bool NL = decltype(nl_tag)::value;
-        constexpr bool SR = decltype(sr_tag)::value;
-        if (sym_tp3_ar_fp32_causal_enabled()) {
-            sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm_kernel<NF, QX, NL, SR, false, true><<<pf_ctas, 256u, 0, st>>>(
-                rank, r_io, fo_inout, d_buf, ids, wts, n_used, prev_inject, w_norm, gr_xn,
-                rt.prefill_local_d[rank],
-                rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-                rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-                rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-                rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-                rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-                rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-                rt.prefill_seq_d[rank], rt.prefill_done_d[rank], rows, eps,
-                x_u32_out, x_scales, x_sums);
-        } else if (sym_tp3_ar_gr_norm_batch4_rms_enabled()) {
-            sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm_kernel<NF, QX, NL, SR, true><<<pf_ctas, 256u, 0, st>>>(
-                rank, r_io, fo_inout, d_buf, ids, wts, n_used, prev_inject, w_norm, gr_xn,
-                rt.prefill_local_d[rank],
-                rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-                rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-                rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-                rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-                rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-                rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-                rt.prefill_seq_d[rank], rt.prefill_done_d[rank], rows, eps,
-                x_u32_out, x_scales, x_sums);
-        } else {
-            sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm_kernel<NF, QX, NL, SR, false><<<pf_ctas, 256u, 0, st>>>(
-                rank, r_io, fo_inout, d_buf, ids, wts, n_used, prev_inject, w_norm, gr_xn,
-                rt.prefill_local_d[rank],
-                rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-                rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-                rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-                rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-                rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-                rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-                rt.prefill_seq_d[rank], rt.prefill_done_d[rank], rows, eps,
-                x_u32_out, x_scales, x_sums);
-        }
+        sym_tp3_moe_sum_allreduce_bulk_fp16_gr_norm_kernel<false, QX, false, false, false><<<pf_ctas, 256u, 0, st>>>(
+            rank, r_io, fo_inout, d_buf, ids, wts, n_used, prev_inject, w_norm, gr_xn,
+            rt.prefill_local_d[rank],
+            rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
+            rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
+            rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
+            rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
+            rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
+            rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
+            rt.prefill_seq_d[rank], rt.prefill_done_d[rank], rows, eps,
+            x_u32_out, x_scales, x_sums);
     };
-    auto dispatch_nl_sr = [&](auto nf_tag, auto qx_tag) {
-        if (no_local) {
-            if (shfl_rms) call_k(nf_tag, qx_tag, std::true_type{}, std::true_type{});
-            else          call_k(nf_tag, qx_tag, std::true_type{}, std::false_type{});
-        } else {
-            if (shfl_rms) call_k(nf_tag, qx_tag, std::false_type{}, std::true_type{});
-            else          call_k(nf_tag, qx_tag, std::false_type{}, std::false_type{});
-        }
-    };
-    if (nofence) {
-        if (want_qxn) dispatch_nl_sr(std::true_type{}, std::true_type{});
-        else          dispatch_nl_sr(std::true_type{}, std::false_type{});
-    } else {
-        if (want_qxn) dispatch_nl_sr(std::false_type{}, std::true_type{});
-        else          dispatch_nl_sr(std::false_type{}, std::false_type{});
-    }
+    if (want_qxn) call_k(std::true_type{});
+    else          call_k(std::false_type{});
     const hipError_t _kl_err = hipGetLastError();
     if (_kl_err == hipSuccess && sym_tp3_log_layer_hash_enabled()) sym_tp3_log_layer_vec(rank, gr_xn, rows, dim, st);
     if (_kl_err == hipSuccess) sym_tp3_kl_ar_post_probe(rank, layer, "bulk_gr_norm", r_io, gr_xn, rows, dim, st);
@@ -5038,43 +4755,6 @@ sym_tp3_moe_sum_local_skip_neg_kernel(const float* __restrict__ d_buf,
 
 // Full-CU pre-reduction kernel for n_embd == kSymTp3MaxDim (2048 = 512 float4/row).
 // 1 block per row, 256 threads, 2 float4/thread; uses size_t indexing and skips eid < 0.
-__global__ void __launch_bounds__(256)
-sym_tp3_moe_sum_local_skip_neg_f4_kernel(const float* __restrict__ d_buf,
-                                         const int32_t* __restrict__ ids,
-                                         const float* __restrict__ wts,
-                                         float* __restrict__ fo_inout,
-                                         int n_used, int rows) {
-    const int row = int(blockIdx.x);
-    if (row >= rows) return;
-    const int tid = int(threadIdx.x);
-    const int j4_0 = tid * 2;
-    const int j4_1 = j4_0 + 1;
-    const int32_t* row_ids = ids + size_t(row) * size_t(n_used);
-    const float* row_wts = wts + size_t(row) * size_t(n_used);
-    const float4* d4 = reinterpret_cast<const float4*>(d_buf);
-    float4* fo4 = reinterpret_cast<float4*>(fo_inout);
-    const size_t fo_row_off = size_t(row) * 512u;
-    float4 acc0 = fo4[fo_row_off + size_t(j4_0)];
-    float4 acc1 = fo4[fo_row_off + size_t(j4_1)];
-    for (int k = 0; k < n_used; ++k) {
-        if (row_ids[k] >= 0) {
-            const float w = row_wts[k];
-            const size_t d_base = (size_t(row) * size_t(n_used) + size_t(k)) * 512u;
-            const float4 v0 = d4[d_base + size_t(j4_0)];
-            const float4 v1 = d4[d_base + size_t(j4_1)];
-            acc0.x += w * v0.x;
-            acc0.y += w * v0.y;
-            acc0.z += w * v0.z;
-            acc0.w += w * v0.w;
-            acc1.x += w * v1.x;
-            acc1.y += w * v1.y;
-            acc1.z += w * v1.z;
-            acc1.w += w * v1.w;
-        }
-    }
-    fo4[fo_row_off + size_t(j4_0)] = acc0;
-    fo4[fo_row_off + size_t(j4_1)] = acc1;
-}
 
 bool sym_tp3_moe_sum_allreduce_f32(int rank,
                                    const float* d_buf, const int32_t* ids, const float* wts,
@@ -5091,7 +4771,7 @@ bool sym_tp3_moe_sum_allreduce_f32(int rank,
     const int pb = (rank + 2) % kSymTp3World;
     hipStream_t st = static_cast<hipStream_t>(stream);
     const int pf_max_rows = sym_tp3_prefill_max_rows();
-    const bool use_pf_tiktok = (sym_tp3_pf_tiktok_enabled() || rt.p2p_active);
+    const bool use_pf_tiktok = rt.p2p_active;
     for (int at = 0; at < rows; at += pf_max_rows) {
         if (use_pf_tiktok && (rows - at > pf_max_rows)) {
             const int m0 = pf_max_rows;
@@ -5134,59 +4814,18 @@ bool sym_tp3_moe_sum_allreduce_f32(int rank,
                 if (!sym_tp3_wait_reduce_bulk_fp16(rank, fo1, m1, n_embd, 1u, 2u, stream)) return false;
                 continue;
             }
-            const unsigned pf_ctas = static_cast<unsigned>(sym_tp3_prefill_ctas());
-                const int n_vec8 = m * (n_embd >> 3);
-                const bool use_presum = sym_tp3_moe_presum_fullcu_enabled() && (n_embd == kSymTp3MaxDim);
-                if (use_presum) {
-                    sym_tp3_moe_sum_local_skip_neg_f4_kernel<<<unsigned(m), 256u, 0, st>>>(
-                        d_chunk, ids_chunk, wts_chunk, fo_chunk, n_used, m);
-                    if (hipGetLastError() != hipSuccess) return false;
-                    if (sym_tp3_ar_nofence_enabled()) {
-                        launch_sym_tp3_bulk_fp16<false, true>(pf_ctas, st, 
-                            rank, fo_chunk, rt.prefill_local_d[rank],
-                            rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-                            rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-                            rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-                            rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-                            rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-                            rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-                            rt.prefill_seq_d[rank], rt.prefill_done_d[rank], n_vec8,
-                            nullptr, nullptr, nullptr, 0);
-                    } else {
-                        launch_sym_tp3_bulk_fp16<false, false>(pf_ctas, st, 
-                            rank, fo_chunk, rt.prefill_local_d[rank],
-                            rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-                            rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-                            rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-                            rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-                            rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-                            rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-                            rt.prefill_seq_d[rank], rt.prefill_done_d[rank], n_vec8,
-                            nullptr, nullptr, nullptr, 0);
-                    }
-                } else if (sym_tp3_ar_nofence_enabled()) {
-                    launch_sym_tp3_bulk_fp16<true, true>(pf_ctas, st, 
-                        rank, fo_chunk, rt.prefill_local_d[rank],
-                        rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-                        rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-                        rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-                        rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-                        rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-                        rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-                        rt.prefill_seq_d[rank], rt.prefill_done_d[rank], n_vec8,
-                        d_chunk, ids_chunk, wts_chunk, n_used);
-                } else {
-                    launch_sym_tp3_bulk_fp16<true, false>(pf_ctas, st, 
-                        rank, fo_chunk, rt.prefill_local_d[rank],
-                        rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
-                        rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
-                        rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
-                        rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
-                        rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
-                        rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
-                        rt.prefill_seq_d[rank], rt.prefill_done_d[rank], n_vec8,
-                        d_chunk, ids_chunk, wts_chunk, n_used);
-                }
+            constexpr unsigned pf_ctas = kSymTp3PrefillCtas;
+            const int n_vec8 = m * (n_embd >> 3);
+            launch_sym_tp3_bulk_fp16<true>(pf_ctas, st,
+                rank, fo_chunk, rt.prefill_local_d[rank],
+                rt.prefill_buf_d[rank][rank][0], rt.prefill_buf_d[rank][rank][1],
+                rt.prefill_buf_d[rank][pa][0], rt.prefill_buf_d[rank][pa][1],
+                rt.prefill_buf_d[rank][pb][0], rt.prefill_buf_d[rank][pb][1],
+                rt.prefill_flag_d[rank][rank][0], rt.prefill_flag_d[rank][rank][1],
+                rt.prefill_flag_d[rank][pa][0], rt.prefill_flag_d[rank][pa][1],
+                rt.prefill_flag_d[rank][pb][0], rt.prefill_flag_d[rank][pb][1],
+                rt.prefill_seq_d[rank], rt.prefill_done_d[rank], n_vec8,
+                d_chunk, ids_chunk, wts_chunk, n_used);
             if (hipGetLastError() != hipSuccess) return false;
         } else {
             const dim3 g(unsigned((n_embd + 255) / 256), unsigned(m));
@@ -5209,7 +4848,7 @@ bool sym_tp3_filter_experts_mod3(int32_t* ids, float* wts, int total, int target
 
 
 // ============================================================================
-// Wave A: 0-ULP Split-Column GDN Step Sigmoid for Prefill (HERD_ROCM_GDN_PF_COLS={4,8,16})
+// Wave A: 0-ULP Split-Column GDN Step Sigmoid for Prefill (COLS=8)
 // Replicated verbatim from third_party/upstream/engine/src/poly/kernels.cu:
 //   :33, :48-64, :83, :2940-2942, :3105-3127, :3195-3261, :3284-3294, :5517-5555
 // Only changes the number of warp-columns per CTA (COLS in {4, 8, 16}) so every
@@ -5220,19 +4859,6 @@ namespace {
 
 constexpr int kGdnWarp = 32;
 
-int gdn_pf_cols_env() noexcept {
-    static const int cols = []() -> int {
-        const char* v = std::getenv("HERD_ROCM_GDN_PF_COLS");
-        if (!v || v[0] == '\0') return 8;
-        if (std::strcmp(v, "0") == 0) return 0;
-        if (std::strcmp(v, "4") == 0) return 4;
-        if (std::strcmp(v, "8") == 0) return 8;
-        if (std::strcmp(v, "16") == 0) return 16;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_GDN_PF_COLS='%s' (expected unset, empty, 0, 4, 8, or 16)\n", v);
-        std::abort();
-    }();
-    return cols;
-}
 
 __device__ __forceinline__ float gdn_warp_sum(float x) {
 #pragma unroll
@@ -5271,31 +4897,6 @@ __global__ void gdn_norm_split_kernel(float* __restrict__ qkv, int dim, int k_he
     *kp = k / sqrtf(ks + norm_eps);
 }
 
-__global__ void gdn_norm_split_opt_kernel(float* __restrict__ qkv, int dim, int k_heads, size_t row_n, float norm_eps) {
-    __shared__ float part_q[8];
-    __shared__ float part_k[8];
-    const int hk = blockIdx.x % k_heads, j = threadIdx.x;
-    float* x = qkv + size_t(blockIdx.x / k_heads) * row_n;
-    float* qp = x + size_t(hk) * dim + j;
-    float* kp = x + size_t(dim) * k_heads + size_t(hk) * dim + j;
-    const float q = *qp, k = *kp;
-    const float wq = gdn_warp_sum(q * q);
-    const float wk = gdn_warp_sum(k * k);
-    if ((j & 31) == 0) {
-        const int wid = j >> 5;
-        part_q[wid] = wq;
-        part_k[wid] = wk;
-    }
-    __syncthreads();
-    float qs = 0.0f, ks = 0.0f;
-    const int nw = int(blockDim.x) / kGdnWarp;
-    for (int idx = 0; idx < nw; ++idx) {
-        qs += part_q[idx];
-        ks += part_k[idx];
-    }
-    *qp = q / sqrtf(qs + norm_eps) * (1.0f / sqrtf(float(dim)));
-    *kp = k / sqrtf(ks + norm_eps);
-}
 
 __global__ void gdn_gates_split_kernel(float* __restrict__ alpha, float* __restrict__ beta,
                                        const float* __restrict__ dt, const float* __restrict__ a,
@@ -5391,22 +4992,6 @@ __global__ void gdn_out_split_kernel(float* __restrict__ out, const float* __res
     out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * g;
 }
 
-template <bool SIGMOID = true>
-__global__ void gdn_out_split_opt_kernel(float* __restrict__ out, const float* __restrict__ z,
-                                         const float* __restrict__ o_norm, int dim, float norm_eps) {
-    __shared__ float part[8];
-    const size_t at = size_t(blockIdx.x) * dim + threadIdx.x;
-    const float o = out[at];
-    const float wo = gdn_warp_sum(o * o);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = wo;
-    __syncthreads();
-    float os = 0.0f;
-    const int nw = int(blockDim.x) / kGdnWarp;
-    for (int idx = 0; idx < nw; ++idx) os += part[idx];
-    const float gate = z[at];
-    const float g = SIGMOID ? gdn_sigmoid(gate) : (gate * gdn_sigmoid(gate));
-    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * g;
-}
 
 template <int COLS>
 static void launch_gdn_state_split_cols(int blocks, hipStream_t st,
@@ -5437,73 +5022,9 @@ static void launch_gdn_state_split_cols(int blocks, hipStream_t st,
     }
 }
 
-struct GdnSeqStates32 {
-    int n = 0;
-    int first[32] = {};
-    int rows[32] = {};
-    float* state[32] = {};
-    float* snap[32] = {};
-};
 
-template <int PER, int COLS>
-__global__ void __launch_bounds__(COLS * 32)
-gdn_state_seqs_split_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
-                            const float* __restrict__ share, const GdnSeqStates32 seqs,
-                            float* __restrict__ out, int dim, int n_head, int k_heads) {
-    const int k = blockIdx.y;
-    if (k >= seqs.n) return;
-    const size_t row0 = size_t(seqs.first[k]);
-    const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
-    const size_t d_inner = size_t(dim) * n_head;
-    const float* q = qkv + row0 * row_n;
-    const float* dc = decay + row0 * n_head;
-    const float* sh = share + row0 * n_head;
-    float* o = out + row0 * d_inner;
-    const unsigned sn = seqs.snap[k] ? 1u : 0u;
-    gdn_state_reg_split_body<PER>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn);
-}
 
-static int gdn_seqs_split_cols_env() noexcept {
-    static const int v = []() noexcept -> int {
-        const char* s = std::getenv("HERD_ROCM_GDN_SEQS_SPLIT_COLS");
-        if (!s || s[0] == 0) return 0;
-        if (std::strcmp(s, "0") == 0) return 0;
-        if (std::strcmp(s, "4") == 0) return 4;
-        if (std::strcmp(s, "8") == 0) return 8;
-        if (std::strcmp(s, "16") == 0) return 16;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_GDN_SEQS_SPLIT_COLS=%s (expected 0, 4, 8, or 16)\n", s);
-        std::abort();
-    }();
-    return v;
-}
 
-template <int COLS>
-static void launch_gdn_state_seqs_split_cols(dim3 blocks, hipStream_t st,
-                                             const float* qkv, const float* alpha, const float* beta,
-                                             const GdnSeqStates32& seqs, float* out,
-                                             int dim, int n_head, int k_heads) {
-    constexpr int threads = COLS * kGdnWarp;
-    switch (dim / kGdnWarp) {
-    case 1:
-        gdn_state_seqs_split_kernel<1, COLS><<<blocks, threads, 0, st>>>(
-            qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
-        break;
-    case 2:
-        gdn_state_seqs_split_kernel<2, COLS><<<blocks, threads, 0, st>>>(
-            qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
-        break;
-    case 4:
-        gdn_state_seqs_split_kernel<4, COLS><<<blocks, threads, 0, st>>>(
-            qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
-        break;
-    case 8:
-        gdn_state_seqs_split_kernel<8, COLS><<<blocks, threads, 0, st>>>(
-            qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
-        break;
-    default:
-        break;
-    }
-}
 
 } // namespace
 
@@ -5513,8 +5034,8 @@ bool rocm_gdn_step_sigmoid_split(float* qkv, float* alpha, float* beta,
                                  int dim, int n_head, int k_heads, int rows,
                                  float norm_eps, void* stream,
                                  float* snap, size_t stride, unsigned snaps) noexcept {
-    const int cols = gdn_pf_cols_env();
-    if (cols <= 0 || rows <= kSymTp3MaxRows || dim <= 0 || (dim % kGdnWarp) != 0 || dim > 256 ||
+    constexpr int cols = 8;
+    if (rows <= kSymTp3MaxRows || dim <= 0 || (dim % kGdnWarp) != 0 || dim > 256 ||
         (dim % cols) != 0 || n_head <= 0 || k_heads <= 0) {
         return false;
     }
@@ -5525,64 +5046,21 @@ bool rocm_gdn_step_sigmoid_split(float* qkv, float* alpha, float* beta,
     const int gates = rows * n_head;
     const int blocks = n_head * (dim / cols);
     const unsigned sn = snap ? snaps : 0u;
-    if (gdn_pf_norm_out_sync_opt_enabled()) gdn_norm_split_opt_kernel<<<rows * k_heads, dim, 0, st>>>(qkv, dim, k_heads, row_n, norm_eps);
-    else gdn_norm_split_kernel<<<rows * k_heads, dim, 0, st>>>(qkv, dim, k_heads, row_n, norm_eps);
+    gdn_norm_split_kernel<<<rows * k_heads, dim, 0, st>>>(qkv, dim, k_heads, row_n, norm_eps);
     gdn_gates_split_kernel<<<(gates + 255) / 256, 256, 0, st>>>(alpha, beta, dt, a, n_head, gates);
-    if (cols == 4) {
-        launch_gdn_state_split_cols<4>(blocks, st, qkv, alpha, beta, s, out, dim, n_head, k_heads, rows, snap, stride, sn);
-    } else if (cols == 8) {
-        launch_gdn_state_split_cols<8>(blocks, st, qkv, alpha, beta, s, out, dim, n_head, k_heads, rows, snap, stride, sn);
-    } else if (cols == 16) {
-        launch_gdn_state_split_cols<16>(blocks, st, qkv, alpha, beta, s, out, dim, n_head, k_heads, rows, snap, stride, sn);
-    } else {
-        return false;
-    }
-    if (gdn_pf_norm_out_sync_opt_enabled()) gdn_out_split_opt_kernel<true><<<rows * n_head, dim, 0, st>>>(out, z, o_norm, dim, norm_eps);
-    else gdn_out_split_kernel<true><<<rows * n_head, dim, 0, st>>>(out, z, o_norm, dim, norm_eps);
+    launch_gdn_state_split_cols<cols>(blocks, st, qkv, alpha, beta, s, out, dim, n_head, k_heads, rows, snap, stride, sn);
+    gdn_out_split_kernel<true><<<rows * n_head, dim, 0, st>>>(out, z, o_norm, dim, norm_eps);
     return hipGetLastError() == hipSuccess;
 }
 
-bool rocm_gdn_step_seqs_sigmoid_split(float* qkv, float* alpha, float* beta,
-                                      const float* dt, const float* a,
-                                      int n_seqs, const int* first, const int* seq_rows,
-                                      float* const* states, float* const* snaps,
-                                      const float* z, const float* o_norm, float* out,
-                                      int dim, int n_head, int k_heads, int rows,
-                                      float norm_eps, void* stream) noexcept {
-    const int cols = gdn_seqs_split_cols_env();
-    if (cols <= 0 || n_seqs < 1 || n_seqs > 32 || dim <= 0 || (dim % kGdnWarp) != 0 || dim > 256 ||
-        (dim % cols) != 0 || n_head <= 0 || k_heads <= 0) {
-        return false;
-    }
-    const int per_w = dim / kGdnWarp;
-    if (per_w != 1 && per_w != 2 && per_w != 4 && per_w != 8) return false;
-    GdnSeqStates32 ss;
-    ss.n = n_seqs;
-    for (int i = 0; i < n_seqs; ++i) {
-        ss.first[i] = first[i];
-        ss.rows[i] = seq_rows[i];
-        ss.state[i] = states[i];
-        ss.snap[i] = snaps[i];
-    }
-    hipStream_t st = static_cast<hipStream_t>(stream);
-    const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
-    const int gates = rows * n_head;
-    const dim3 blocks(unsigned(n_head * (dim / cols)), unsigned(n_seqs));
-    if (gdn_pf_norm_out_sync_opt_enabled()) gdn_norm_split_opt_kernel<<<rows * k_heads, dim, 0, st>>>(qkv, dim, k_heads, row_n, norm_eps);
-    else gdn_norm_split_kernel<<<rows * k_heads, dim, 0, st>>>(qkv, dim, k_heads, row_n, norm_eps);
-    gdn_gates_split_kernel<<<(gates + 255) / 256, 256, 0, st>>>(alpha, beta, dt, a, n_head, gates);
-    if (cols == 4) {
-        launch_gdn_state_seqs_split_cols<4>(blocks, st, qkv, alpha, beta, ss, out, dim, n_head, k_heads);
-    } else if (cols == 8) {
-        launch_gdn_state_seqs_split_cols<8>(blocks, st, qkv, alpha, beta, ss, out, dim, n_head, k_heads);
-    } else if (cols == 16) {
-        launch_gdn_state_seqs_split_cols<16>(blocks, st, qkv, alpha, beta, ss, out, dim, n_head, k_heads);
-    } else {
-        return false;
-    }
-    if (gdn_pf_norm_out_sync_opt_enabled()) gdn_out_split_opt_kernel<true><<<rows * n_head, dim, 0, st>>>(out, z, o_norm, dim, norm_eps);
-    else gdn_out_split_kernel<true><<<rows * n_head, dim, 0, st>>>(out, z, o_norm, dim, norm_eps);
-    return hipGetLastError() == hipSuccess;
+bool rocm_gdn_step_seqs_sigmoid_split(float*, float*, float*,
+                                      const float*, const float*,
+                                      int, const int*, const int*,
+                                      float* const*, float* const*,
+                                      const float*, const float*, float*,
+                                      int, int, int, int,
+                                      float, void*) noexcept {
+    return false;
 }
 
 } // namespace herd::grouped_moe
@@ -5591,56 +5069,10 @@ bool rocm_gdn_step_seqs_sigmoid_split(float* qkv, float* alpha, float* beta,
 namespace herd::grouped_moe {
 
 static constexpr int kAvsDim = 256;
-static constexpr int kAvsShares = 8;
 static constexpr int kAvsMaxParts = 32;
 static constexpr int kAvsMaxRows = 4;
 static constexpr int kAvsMaxHeads = 16;
 static constexpr int kAvsMaxDevs = 8;
-
-static int avs_mode() noexcept {
-    static const int mode = []() noexcept -> int {
-        const char* v = std::getenv("HERD_ROCM_ATTN_VALUE_SPLIT");
-        if (!v || v[0] == 0) return 4;
-        if (v[0] == 48 && v[1] == 0) return 0;
-        if (v[0] == 49 && v[1] == 0) return 1;
-        if (v[0] == 50 && v[1] == 0) return 2;
-        if (v[0] == 51 && v[1] == 0) return 3;
-        if (v[0] == 52 && v[1] == 0) return 4;
-        if (v[0] == 53 && v[1] == 0) return 5;
-        if (v[0] == 54 && v[1] == 0) return 6;
-        if (v[0] == 55 && v[1] == 0) return 7;
-        if (v[0] == 56 && v[1] == 0) return 8;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_ATTN_VALUE_SPLIT=%s (expected 0/1/2/3/4/5/6/7/8)\n", v);
-        std::abort();
-    }();
-    return mode;
-}
-static bool avs_enabled() noexcept { return avs_mode() != 0; }
-static int avs_score_split() noexcept {
-    static const int v = []() noexcept -> int {
-        const char* s = std::getenv("HERD_ROCM_ATTN_SCORE_SPLIT");
-        if (!s || s[0] == 0) return 0;
-        if (std::strcmp(s, "0") == 0) return 0;
-        if (std::strcmp(s, "1") == 0) return 1;
-        if (std::strcmp(s, "2") == 0) return 2;
-        if (std::strcmp(s, "3") == 0) return 3;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_ATTN_SCORE_SPLIT=%s (expected 0..3)\n", s);
-        std::abort();
-    }();
-    return v;
-}
-
-static bool avs_score_sm_opt() noexcept {
-    static const bool en = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_ROCM_ATTN_SCORE_SM_OPT");
-        if (!v || v[0] == 0) return true;
-        if (v[0] == 48 && v[1] == 0) return false;
-        if (v[0] == 49 && v[1] == 0) return true;
-        std::fprintf(stderr, "FATAL: invalid HERD_ROCM_ATTN_SCORE_SM_OPT=%s (expected 0/1)\n", v);
-        std::abort();
-    }();
-    return en;
-}
 
 
 static float* avs_get_partial(int dev, hipStream_t st) {
@@ -5662,213 +5094,9 @@ static float* avs_get_partial(int dev, hipStream_t st) {
     return p;
 }
 
-__global__ void __launch_bounds__(256)
-herd_attn_score_d256_kernel(const float* __restrict__ q,
-                            const half* __restrict__ kcache,
-                            float* __restrict__ score,
-                            int n_keys, int n_head, int kv_heads, int per,
-                            long long pos, int tokens, float scale,
-                            const long long* __restrict__ at) {
-    const int warp_in_blk = int(threadIdx.x) >> 5;
-    const int lane = int(threadIdx.x) & 31;
-    const int unit = int(blockIdx.x) * (int(blockDim.x) >> 5) + warp_in_blk;
-    const int key = unit / kv_heads;
-    const int g = unit % kv_heads;
-    const long long p = at ? *at : pos;
-    const int span = int(p + tokens);
-    if (key >= span) return;
-    const half* k_row = kcache + (size_t(key) * kv_heads + g) * kAvsDim;
-    const half2* k2 = reinterpret_cast<const half2*>(k_row) + lane * 4;
-    float kv[8];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 f = __half22float2(k2[i]);
-        kv[i * 2 + 0] = f.x;
-        kv[i * 2 + 1] = f.y;
-    }
-    const float* q_base = q + size_t(g * per) * kAvsDim + lane * 8;
-    float* s_base = score + size_t(g * per) * n_keys + key;
-    for (int t = 0; t < tokens; ++t, q_base += size_t(n_head) * kAvsDim, s_base += size_t(n_head) * n_keys) {
-        for (int h = 0; h < per; ++h) {
-            const float4 q0 = *reinterpret_cast<const float4*>(q_base + size_t(h) * kAvsDim);
-            const float4 q1 = *reinterpret_cast<const float4*>(q_base + size_t(h) * kAvsDim + 4);
-            float acc = q0.x * kv[0] + q0.y * kv[1] + q0.z * kv[2] + q0.w * kv[3]
-                      + q1.x * kv[4] + q1.y * kv[5] + q1.z * kv[6] + q1.w * kv[7];
-            acc += __shfl_xor_sync(0xffffffffu, acc, 16);
-            acc += __shfl_xor_sync(0xffffffffu, acc, 8);
-            acc += __shfl_xor_sync(0xffffffffu, acc, 4);
-            acc += __shfl_xor_sync(0xffffffffu, acc, 2);
-            acc += __shfl_xor_sync(0xffffffffu, acc, 1);
-            if (lane == 0) s_base[size_t(h) * n_keys] = acc * scale;
-        }
-    }
-}
 
-__global__ void __launch_bounds__(256)
-herd_attn_softmax_d256_kernel(float* __restrict__ score,
-                              int n_keys, int n_head,
-                              long long pos, int tokens,
-                              const long long* __restrict__ at) {
-    __shared__ float s_part[8];
-    const int h = int(blockIdx.x);
-    const int t = int(blockIdx.y);
-    const int tid = int(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const long long p = at ? *at : pos;
-    const int n = int(p + t + 1);
-    const int span = int(p + tokens);
-    float* row = score + (size_t(t) * n_head + h) * n_keys;
-    float mx = -INFINITY;
-    for (int j = tid; j < n; j += 256) mx = fmaxf(mx, row[j]);
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-    if (lane == 0) s_part[warp] = mx;
-    __syncthreads();
-    if (warp == 0) {
-        float v = (lane < 8) ? s_part[lane] : -INFINITY;
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-        if (lane == 0) s_part[0] = v;
-    }
-    __syncthreads();
-    mx = s_part[0];
-    float sum = 0.0f;
-    for (int j = tid; j < n; j += 256) {
-        const float e = (mx == -INFINITY) ? 0.0f : expf(row[j] - mx);
-        row[j] = e;
-        sum += e;
-    }
-    sum += __shfl_xor_sync(0xffffffffu, sum, 16);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 8);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 4);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    if (lane == 0) s_part[warp] = sum;
-    __syncthreads();
-    if (warp == 0) {
-        float v = (lane < 8) ? s_part[lane] : 0.0f;
-        v += __shfl_xor_sync(0xffffffffu, v, 4);
-        v += __shfl_xor_sync(0xffffffffu, v, 2);
-        v += __shfl_xor_sync(0xffffffffu, v, 1);
-        if (lane == 0) s_part[0] = v;
-    }
-    __syncthreads();
-    const float inv = (s_part[0] > 0.0f) ? (1.0f / s_part[0]) : 0.0f;
-    for (int j = tid; j < n; j += 256) row[j] *= inv;
-    for (int j = n + tid; j < span; j += 256) row[j] = 0.0f;
-}
 
-template <int PER>
-__global__ void __launch_bounds__(256)
-herd_attn_value_split_d256_kernel(const float* __restrict__ score,
-                                  const half* __restrict__ vcache,
-                                  float* __restrict__ partial,
-                                  int n_keys, int n_head, int kv_heads,
-                                  long long pos, int rows, int parts, int chunk_k,
-                                  const long long* __restrict__ at) {
-    (void)rows;
-    (void)rows;
-    __shared__ float sums[PER][kAvsShares][32];
-    const int lane = int(threadIdx.x) & 31;
-    const int share = int(threadIdx.x) >> 5;
-    const int group = int(blockIdx.x) >> 3;
-    const int dim = (int(blockIdx.x) & 7) * 32 + lane;
-    const int part = int(blockIdx.y);
-    const int tok = int(blockIdx.z);
-    const long long end = (at ? *at : pos) + tok + 1;
-    const long long r0 = (long long)part * chunk_k;
-    const long long r1 = r0 + chunk_k;
-    const long long last = (end < r1) ? end : r1;
-    float acc[PER];
-#pragma unroll
-    for (int h = 0; h < PER; ++h) acc[h] = 0.0f;
-    const float* s_base = score + (size_t(tok) * n_head + group * PER) * n_keys;
-    for (long long r = r0 + share; r < last; r += kAvsShares) {
-        const float v = __half2float(vcache[(size_t(r) * kv_heads + group) * kAvsDim + dim]);
-#pragma unroll
-        for (int h = 0; h < PER; ++h) {
-            acc[h] = fmaf(s_base[size_t(h) * n_keys + size_t(r)], v, acc[h]);
-        }
-    }
-#pragma unroll
-    for (int h = 0; h < PER; ++h) sums[h][share][lane] = acc[h];
-    __syncthreads();
-    if (share == 0) {
-#pragma unroll
-        for (int h = 0; h < PER; ++h) {
-            float total = sums[h][0][lane];
-#pragma unroll
-            for (int s = 1; s < kAvsShares; ++s) total += sums[h][s][lane];
-            partial[((size_t(tok) * n_head + group * PER + h) * parts + part) * kAvsDim + dim] = total;
-        }
-    }
-}
 
-template <int PER, int BLOCK_T>
-__global__ void __launch_bounds__(BLOCK_T)
-herd_attn_score_d256_k2_0ulp_kernel(const float* __restrict__ q,
-                                    const half* __restrict__ kcache,
-                                    float* __restrict__ score,
-                                    int n_keys, int n_head, int kv_heads,
-                                    long long pos, int tokens, float scale,
-                                    const long long* __restrict__ at) {
-    const int warp_in_blk = int(threadIdx.x) >> 5;
-    const int lane = int(threadIdx.x) & 31;
-    const int unit = int(blockIdx.x) * (BLOCK_T >> 5) + warp_in_blk;
-    const int k_groups = (n_keys + 1) >> 1;
-    const int k_grp = unit % k_groups;
-    const int g = unit / k_groups;
-    if (g >= kv_heads) return;
-    const int key0 = k_grp << 1;
-    const long long p = at ? *at : pos;
-    const int span = int(p + tokens);
-    if (key0 >= span) return;
-    const size_t k_stride = size_t(kv_heads) * kAvsDim;
-    const half* k_base = kcache + (size_t(key0) * kv_heads + g) * kAvsDim + 4 * lane;
-    const bool v1 = (key0 + 1) < span;
-    const unsigned long long b0_0 = *reinterpret_cast<const unsigned long long*>(k_base);
-    const unsigned long long b1_0 = *reinterpret_cast<const unsigned long long*>(k_base + 128);
-    const unsigned long long b0_1 = v1 ? *reinterpret_cast<const unsigned long long*>(k_base + k_stride) : 0ull;
-    const unsigned long long b1_1 = v1 ? *reinterpret_cast<const unsigned long long*>(k_base + k_stride + 128) : 0ull;
-    float x0[2][4], x1[2][4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        x0[0][j] = __half2float(__ushort_as_half((unsigned short)(b0_0 >> (16 * j))));
-        x1[0][j] = __half2float(__ushort_as_half((unsigned short)(b1_0 >> (16 * j))));
-        x0[1][j] = __half2float(__ushort_as_half((unsigned short)(b0_1 >> (16 * j))));
-        x1[1][j] = __half2float(__ushort_as_half((unsigned short)(b1_1 >> (16 * j))));
-    }
-    const float* q_base = q + size_t(g * PER) * kAvsDim + 4 * lane;
-    float* s_base = score + size_t(g * PER) * n_keys + key0;
-    for (int t = 0; t < tokens; ++t, q_base += size_t(n_head) * kAvsDim, s_base += size_t(n_head) * n_keys) {
-#pragma unroll
-        for (int h = 0; h < PER; ++h) {
-            const float* qh = q_base + size_t(h) * kAvsDim;
-            const float4 y0 = *reinterpret_cast<const float4*>(qh);
-            const float4 y1 = *reinterpret_cast<const float4*>(qh + 128);
-            float a0 = 0.0f, a1 = 0.0f;
-            a0 += y0.x * x0[0][0]; a0 += y0.y * x0[0][1]; a0 += y0.z * x0[0][2]; a0 += y0.w * x0[0][3];
-            a0 += y1.x * x1[0][0]; a0 += y1.y * x1[0][1]; a0 += y1.z * x1[0][2]; a0 += y1.w * x1[0][3];
-            a1 += y0.x * x0[1][0]; a1 += y0.y * x0[1][1]; a1 += y0.z * x0[1][2]; a1 += y0.w * x0[1][3];
-            a1 += y1.x * x1[1][0]; a1 += y1.y * x1[1][1]; a1 += y1.z * x1[1][2]; a1 += y1.w * x1[1][3];
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                a0 += __shfl_down_sync(0xffffffffu, a0, off);
-                a1 += __shfl_down_sync(0xffffffffu, a1, off);
-            }
-            if (lane == 0) {
-                float* sh = s_base + size_t(h) * n_keys;
-                sh[0] = a0 * scale;
-                if (v1) sh[1] = a1 * scale;
-            }
-        }
-    }
-}
 
 template <int PER>
 __global__ void __launch_bounds__(256)
@@ -6038,128 +5266,8 @@ herd_attn_softmax_d256_reg8_0ulp_kernel(float* __restrict__ score,
     for (int j = n + tid; j < span; j += 256) row[j] = 0.0f;
 }
 
-__global__ void __launch_bounds__(256)
-herd_attn_score_d256_0ulp_kernel(const float* __restrict__ q,
-                                 const half* __restrict__ kcache,
-                                 float* __restrict__ score,
-                                 int n_keys, int n_head, int kv_heads, int per,
-                                 long long pos, int tokens, float scale,
-                                 const long long* __restrict__ at) {
-    const int warp_in_blk = int(threadIdx.x) >> 5;
-    const int lane = int(threadIdx.x) & 31;
-    const int unit = int(blockIdx.x) * (int(blockDim.x) >> 5) + warp_in_blk;
-    const int key = unit / kv_heads;
-    const int g = unit % kv_heads;
-    const long long p = at ? *at : pos;
-    const int span = int(p + tokens);
-    if (key >= span) return;
-    const half* k_row = kcache + (size_t(key) * kv_heads + g) * kAvsDim;
-    const unsigned long long b0 = *reinterpret_cast<const unsigned long long*>(k_row + 4 * lane);
-    const unsigned long long b1 = *reinterpret_cast<const unsigned long long*>(k_row + 128 + 4 * lane);
-    float x0[4], x1[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        x0[j] = __half2float(__ushort_as_half((unsigned short)(b0 >> (16 * j))));
-        x1[j] = __half2float(__ushort_as_half((unsigned short)(b1 >> (16 * j))));
-    }
-    const float* q_base = q + size_t(g * per) * kAvsDim + 4 * lane;
-    float* s_base = score + size_t(g * per) * n_keys + key;
-    for (int t = 0; t < tokens; ++t, q_base += size_t(n_head) * kAvsDim, s_base += size_t(n_head) * n_keys) {
-        for (int h = 0; h < per; ++h) {
-            const float* qh = q_base + size_t(h) * kAvsDim;
-            const float4 y0 = *reinterpret_cast<const float4*>(qh);
-            const float4 y1 = *reinterpret_cast<const float4*>(qh + 128);
-            float acc = 0.0f;
-            acc += y0.x * x0[0];
-            acc += y0.y * x0[1];
-            acc += y0.z * x0[2];
-            acc += y0.w * x0[3];
-            acc += y1.x * x1[0];
-            acc += y1.y * x1[1];
-            acc += y1.z * x1[2];
-            acc += y1.w * x1[3];
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
-            if (lane == 0) s_base[size_t(h) * n_keys] = acc * scale;
-        }
-    }
-}
 
-__global__ void __launch_bounds__(256)
-herd_attn_softmax_d256_0ulp_kernel(float* __restrict__ score,
-                                   int n_keys, int n_head,
-                                   long long pos, int tokens,
-                                   const long long* __restrict__ at) {
-    __shared__ float part[8];
-    const int h = int(blockIdx.x);
-    const int t = int(blockIdx.y);
-    const int tid = int(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const long long p = at ? *at : pos;
-    const int n = int(p + t + 1);
-    const int span = int(p + tokens);
-    float* row = score + (size_t(t) * n_head + h) * n_keys;
-    float mx = -INFINITY;
-    for (int j = tid; j < n; j += 256) mx = fmaxf(mx, row[j]);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    if (lane == 0) part[warp] = mx;
-    __syncthreads();
-    mx = part[0];
-    for (int k = 1; k < 8; ++k) mx = fmaxf(mx, part[k]);
-    __syncthreads();
-    float sum = 0.0f;
-    for (int j = tid; j < n; j += 256) {
-        const float e = (mx == -INFINITY) ? 0.0f : expf(row[j] - mx);
-        row[j] = e;
-        sum += e;
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    if (lane == 0) part[warp] = sum;
-    __syncthreads();
-    sum = 0.0f;
-    for (int k = 0; k < 8; ++k) sum += part[k];
-    __syncthreads();
-    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-    for (int j = tid; j < n; j += 256) row[j] *= inv;
-    for (int j = n + tid; j < span; j += 256) row[j] = 0.0f;
-}
 
-template <int PER>
-__global__ void __launch_bounds__(128)
-herd_attn_value_s32_split_0ulp_kernel(const float* __restrict__ score,
-                                      const half* __restrict__ vcache,
-                                      float* __restrict__ partial,
-                                      int n_keys, int n_head, int kv_heads,
-                                      long long pos,
-                                      const long long* __restrict__ at) {
-    // 128 threads = 4 shares x 32 dims; grid=(kv_heads*8, 8, rows) -> all 32 shares covered!
-    // ZERO SMEM, ZERO __syncthreads(), EXACT j = s, s+32, s+64... order!
-    const int lane = int(threadIdx.x) & 31;
-    const int s = (int(blockIdx.y) << 2) + (int(threadIdx.x) >> 5);
-    const int g = int(blockIdx.x) >> 3;
-    const int d = (int(blockIdx.x) & 7) * 32 + lane;
-    const int tok = int(blockIdx.z);
-    const long long p = at ? *at : pos;
-    const int span = int(p + tok + 1);
-    const size_t v_stride = size_t(kv_heads) * kAvsDim;
-    const half* vp = vcache + size_t(g) * kAvsDim + d;
-    const float* s_base = score + (size_t(tok) * n_head + g * PER) * n_keys;
-    float acc[PER];
-#pragma unroll
-    for (int h = 0; h < PER; ++h) acc[h] = 0.0f;
-    for (int j = s; j < span; j += 32) {
-        const float v = __half2float(vp[size_t(j) * v_stride]);
-#pragma unroll
-        for (int h = 0; h < PER; ++h) acc[h] += s_base[size_t(h) * n_keys + size_t(j)] * v;
-    }
-#pragma unroll
-    for (int h = 0; h < PER; ++h) {
-        partial[((size_t(tok) * n_head + g * PER + h) * 32u + size_t(s)) * kAvsDim + d] = acc[h];
-    }
-}
 
 template <int HP>
 __global__ void __launch_bounds__(128)
@@ -6220,131 +5328,7 @@ herd_attn_value_s32_hsplit_u4_0ulp_kernel(const float* __restrict__ score,
     }
 }
 
-__global__ void __launch_bounds__(128)
-herd_attn_value_s32_h1_u8_0ulp_kernel(const float* __restrict__ score,
-                                      const half* __restrict__ vcache,
-                                      float* __restrict__ partial,
-                                      int n_keys, int n_head, int kv_heads, int per,
-                                      long long pos,
-                                      const long long* __restrict__ at) {
-    // 128 threads = 4 shares x 32 dims, HP=1, 8-deep unroll MLP, strict 0-ULP!
-    const int lane = int(threadIdx.x) & 31;
-    const int s = (int(blockIdx.y) << 2) + (int(threadIdx.x) >> 5);
-    const int bx = int(blockIdx.x);
-    const int d_tile = bx & 7;
-    const int gh = bx >> 3;
-    const int g = gh / per;
-    const int h0 = gh % per;
-    const int d = d_tile * 32 + lane;
-    const int tok = int(blockIdx.z);
-    const long long p = at ? *at : pos;
-    const int span = int(p + tok + 1);
-    const size_t v_stride = size_t(kv_heads) * kAvsDim;
-    const half* vp = vcache + size_t(g) * kAvsDim + d;
-    const float* s_base = score + (size_t(tok) * n_head + g * per + h0) * n_keys;
-    float acc = 0.0f;
-    int j = s;
-    for (; j + 224 < span; j += 256) {
-        const float v0 = __half2float(vp[size_t(j + 0) * v_stride]);
-        const float v1 = __half2float(vp[size_t(j + 32) * v_stride]);
-        const float v2 = __half2float(vp[size_t(j + 64) * v_stride]);
-        const float v3 = __half2float(vp[size_t(j + 96) * v_stride]);
-        const float v4 = __half2float(vp[size_t(j + 128) * v_stride]);
-        const float v5 = __half2float(vp[size_t(j + 160) * v_stride]);
-        const float v6 = __half2float(vp[size_t(j + 192) * v_stride]);
-        const float v7 = __half2float(vp[size_t(j + 224) * v_stride]);
-        const float* sh = s_base + size_t(j);
-        const float s0 = sh[0];
-        const float s1 = sh[32];
-        const float s2 = sh[64];
-        const float s3 = sh[96];
-        const float s4 = sh[128];
-        const float s5 = sh[160];
-        const float s6 = sh[192];
-        const float s7 = sh[224];
-        acc += s0 * v0;
-        acc += s1 * v1;
-        acc += s2 * v2;
-        acc += s3 * v3;
-        acc += s4 * v4;
-        acc += s5 * v5;
-        acc += s6 * v6;
-        acc += s7 * v7;
-    }
-    for (; j + 96 < span; j += 128) {
-        const float v0 = __half2float(vp[size_t(j + 0) * v_stride]);
-        const float v1 = __half2float(vp[size_t(j + 32) * v_stride]);
-        const float v2 = __half2float(vp[size_t(j + 64) * v_stride]);
-        const float v3 = __half2float(vp[size_t(j + 96) * v_stride]);
-        const float* sh = s_base + size_t(j);
-        const float s0 = sh[0];
-        const float s1 = sh[32];
-        const float s2 = sh[64];
-        const float s3 = sh[96];
-        acc += s0 * v0;
-        acc += s1 * v1;
-        acc += s2 * v2;
-        acc += s3 * v3;
-    }
-    for (; j < span; j += 32) {
-        acc += s_base[size_t(j)] * __half2float(vp[size_t(j) * v_stride]);
-    }
-    partial[((size_t(tok) * n_head + g * per + h0) * 32u + size_t(s)) * kAvsDim + d] = acc;
-}
 
-template <int PER, int SHARES_PER_CTA>
-__global__ void __launch_bounds__(SHARES_PER_CTA * 32)
-herd_attn_value_s32_splitx_u4_0ulp_kernel(const float* __restrict__ score,
-                                          const half* __restrict__ vcache,
-                                          float* __restrict__ partial,
-                                          int n_keys, int n_head, int kv_heads,
-                                          long long pos,
-                                          const long long* __restrict__ at) {
-    // Full PER-head vcache reuse + split 32 shares across 32/SHARES_PER_CTA CTAs.
-    // Strict j = s, s+32, s+64, s+96 order with 4-deep unroll MLP -> 0-ULP!
-    const int lane = int(threadIdx.x) & 31;
-    const int s = int(blockIdx.y) * SHARES_PER_CTA + (int(threadIdx.x) >> 5);
-    const int d_tile = int(blockIdx.x) & 7;
-    const int g = int(blockIdx.x) >> 3;
-    const int d = d_tile * 32 + lane;
-    const int tok = int(blockIdx.z);
-    const long long p = at ? *at : pos;
-    const int span = int(p + tok + 1);
-    const size_t v_stride = size_t(kv_heads) * kAvsDim;
-    const half* vp = vcache + size_t(g) * kAvsDim + d;
-    const float* s_base = score + (size_t(tok) * n_head + g * PER) * n_keys;
-    float acc[PER];
-#pragma unroll
-    for (int h = 0; h < PER; ++h) acc[h] = 0.0f;
-    int j = s;
-    for (; j + 96 < span; j += 128) {
-        const float v0 = __half2float(vp[size_t(j + 0) * v_stride]);
-        const float v1 = __half2float(vp[size_t(j + 32) * v_stride]);
-        const float v2 = __half2float(vp[size_t(j + 64) * v_stride]);
-        const float v3 = __half2float(vp[size_t(j + 96) * v_stride]);
-#pragma unroll
-        for (int h = 0; h < PER; ++h) {
-            const float* sh = s_base + size_t(h) * n_keys + size_t(j);
-            const float s0 = sh[0];
-            const float s1 = sh[32];
-            const float s2 = sh[64];
-            const float s3 = sh[96];
-            acc[h] += s0 * v0;
-            acc[h] += s1 * v1;
-            acc[h] += s2 * v2;
-            acc[h] += s3 * v3;
-        }
-    }
-    for (; j < span; j += 32) {
-        const float v = __half2float(vp[size_t(j) * v_stride]);
-#pragma unroll
-        for (int h = 0; h < PER; ++h) acc[h] += s_base[size_t(h) * n_keys + size_t(j)] * v;
-    }
-#pragma unroll
-    for (int h = 0; h < PER; ++h) {
-        partial[((size_t(tok) * n_head + g * PER + h) * 32u + size_t(s)) * kAvsDim + d] = acc[h];
-    }
-}
 
 __global__ void __launch_bounds__(256)
 herd_attn_value_join32_0ulp_kernel(const float* __restrict__ partial,
@@ -6359,25 +5343,12 @@ herd_attn_value_join32_0ulp_kernel(const float* __restrict__ partial,
     out[(size_t(t) * n_head + h) * kAvsDim + d] = sum;
 }
 
-__global__ void __launch_bounds__(256)
-herd_attn_value_join_d256_kernel(const float* __restrict__ partial,
-                                 float* __restrict__ out,
-                                 int n_head, int parts) {
-    const int h = int(blockIdx.x);
-    const int t = int(blockIdx.y);
-    const int d = int(threadIdx.x);
-    const float* base = partial + (size_t(t) * n_head + h) * parts * kAvsDim + d;
-    float sum = 0.0f;
-    for (int p = 0; p < parts; ++p) sum += base[size_t(p) * kAvsDim];
-    out[(size_t(t) * n_head + h) * kAvsDim + d] = sum;
-}
 
 bool herd_rocm_try_attn_value_split(const float* q, const uint16_t* kcache, const uint16_t* vcache,
                                     int64_t pos, int rows, float* score, int chunk, float* out,
                                     int dim, int n_head, int kv_heads, float scale, void* stream,
                                     int window, int ring, bool whole, const long long* at, int room,
                                     size_t score_floats, const float* sinks, float* ml_out) {
-    if (!avs_enabled()) return false;
     if (!score || chunk < 1 || rows > chunk) return false;
     if (dim != kAvsDim || window != 0 || ring != 0 || whole || sinks || ml_out) return false;
     if (rows < 1 || rows > kAvsMaxRows || kv_heads < 1 || n_head < 1 || n_head > kAvsMaxHeads) return false;
@@ -6392,139 +5363,32 @@ bool herd_rocm_try_attn_value_split(const float* q, const uint16_t* kcache, cons
     hipStream_t st = static_cast<hipStream_t>(stream);
     float* partial = avs_get_partial(dev, st);
     if (!partial) return false;
-    const int parts = (keys >= 1024) ? 8 : ((keys >= 512) ? 4 : 2);
     static bool logged[kAvsMaxDevs]{};
     if (dev >= 0 && dev < kAvsMaxDevs && !logged[dev]) {
         logged[dev] = true;
-        std::fprintf(stderr, "[avs] ACTIVE dev=%d keys=%d parts=%d kv_heads=%d per=%d rows=%d\n",
-                     dev, keys, parts, kv_heads, per, rows);
+        std::fprintf(stderr, "[avs] ACTIVE dev=%d keys=%d kv_heads=%d per=%d rows=%d\n",
+                     dev, keys, kv_heads, per, rows);
     }
-    const int chunk_k = (keys + parts - 1) / parts;
-    const int sc_units = keys * kv_heads;
-    const int sc_blocks = (sc_units + 7) / 8;
-    if (avs_mode() == 7 || avs_mode() == 8) {
-        herd_attn_score_d256_0ulp_kernel<<<sc_blocks, 256, 0, st>>>(
-            q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, per, (long long)pos, rows, scale, at);
-        herd_attn_softmax_d256_0ulp_kernel<<<dim3(n_head, rows), 256, 0, st>>>(
-            score, keys, n_head, (long long)pos, rows, at);
-        if (avs_mode() == 7) {
-            const dim3 vg7(kv_heads * 8, 16, rows);
-            if (per == 2) herd_attn_value_s32_splitx_u4_0ulp_kernel<2, 2><<<vg7, 64, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-            else if (per == 4) herd_attn_value_s32_splitx_u4_0ulp_kernel<4, 2><<<vg7, 64, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-            else if (per == 6) herd_attn_value_s32_splitx_u4_0ulp_kernel<6, 2><<<vg7, 64, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-            else herd_attn_value_s32_splitx_u4_0ulp_kernel<8, 2><<<vg7, 64, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-        } else {
-            const dim3 vg8(kv_heads * 8, 32, rows);
-            if (per == 2) herd_attn_value_s32_splitx_u4_0ulp_kernel<2, 1><<<vg8, 32, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-            else if (per == 4) herd_attn_value_s32_splitx_u4_0ulp_kernel<4, 1><<<vg8, 32, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-            else if (per == 6) herd_attn_value_s32_splitx_u4_0ulp_kernel<6, 1><<<vg8, 32, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-            else herd_attn_value_s32_splitx_u4_0ulp_kernel<8, 1><<<vg8, 32, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-        }
-        herd_attn_value_join32_0ulp_kernel<<<dim3(n_head, rows), 256, 0, st>>>(partial, out, n_head);
-        return true;
-    }
-    if (avs_mode() == 5 || avs_mode() == 6) {
-        herd_attn_score_d256_0ulp_kernel<<<sc_blocks, 256, 0, st>>>(
-            q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, per, (long long)pos, rows, scale, at);
-        herd_attn_softmax_d256_0ulp_kernel<<<dim3(n_head, rows), 256, 0, st>>>(
-            score, keys, n_head, (long long)pos, rows, at);
-        const dim3 vg5(kv_heads * 8 * per, 8, rows);
-        if (avs_mode() == 5) {
-            herd_attn_value_s32_hsplit_u4_0ulp_kernel<1><<<vg5, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, per, (long long)pos, at);
-        } else {
-            herd_attn_value_s32_h1_u8_0ulp_kernel<<<vg5, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, per, (long long)pos, at);
-        }
-        herd_attn_value_join32_0ulp_kernel<<<dim3(n_head, rows), 256, 0, st>>>(partial, out, n_head);
-        return true;
-    }
-    if (avs_mode() == 4) {
-        if (avs_score_sm_opt()) {
-            const int smode = avs_score_split();
-            if (smode == 1) {
-                const int k_groups = (keys + 3) >> 2;
-                const int sc4_blocks = (k_groups * kv_heads + 3) / 4;
-                if (per == 2) herd_attn_score_d256_k4_0ulp_kernel<2><<<sc4_blocks, 128, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else if (per == 4) herd_attn_score_d256_k4_0ulp_kernel<4><<<sc4_blocks, 128, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else if (per == 6) herd_attn_score_d256_k4_0ulp_kernel<6><<<sc4_blocks, 128, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else herd_attn_score_d256_k4_0ulp_kernel<8><<<sc4_blocks, 128, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-            } else if (smode == 2) {
-                const int k_groups = (keys + 1) >> 1;
-                const int sc2_blocks = (k_groups * kv_heads + 3) / 4;
-                if (per == 2) herd_attn_score_d256_k2_0ulp_kernel<2, 128><<<sc2_blocks, 128, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else if (per == 4) herd_attn_score_d256_k2_0ulp_kernel<4, 128><<<sc2_blocks, 128, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else if (per == 6) herd_attn_score_d256_k2_0ulp_kernel<6, 128><<<sc2_blocks, 128, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else herd_attn_score_d256_k2_0ulp_kernel<8, 128><<<sc2_blocks, 128, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-            } else if (smode == 3) {
-                const int k_groups = (keys + 1) >> 1;
-                const int sc2_blocks = (k_groups * kv_heads + 7) / 8;
-                if (per == 2) herd_attn_score_d256_k2_0ulp_kernel<2, 256><<<sc2_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else if (per == 4) herd_attn_score_d256_k2_0ulp_kernel<4, 256><<<sc2_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else if (per == 6) herd_attn_score_d256_k2_0ulp_kernel<6, 256><<<sc2_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else herd_attn_score_d256_k2_0ulp_kernel<8, 256><<<sc2_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-            } else {
-                const int k_groups = (keys + 3) >> 2;
-                const int sc4_blocks = (k_groups * kv_heads + 7) / 8;
-                if (per == 2) herd_attn_score_d256_k4_0ulp_kernel<2><<<sc4_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else if (per == 4) herd_attn_score_d256_k4_0ulp_kernel<4><<<sc4_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else if (per == 6) herd_attn_score_d256_k4_0ulp_kernel<6><<<sc4_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-                else herd_attn_score_d256_k4_0ulp_kernel<8><<<sc4_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
-            }
-            herd_attn_softmax_d256_reg8_0ulp_kernel<<<dim3(n_head, rows), 256, 0, st>>>(
-                score, keys, n_head, (long long)pos, rows, at);
-        } else {
-            herd_attn_score_d256_0ulp_kernel<<<sc_blocks, 256, 0, st>>>(
-                q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, per, (long long)pos, rows, scale, at);
-            herd_attn_softmax_d256_0ulp_kernel<<<dim3(n_head, rows), 256, 0, st>>>(
-                score, keys, n_head, (long long)pos, rows, at);
-        }
-        const int hp = (per % 3 == 0) ? 3 : ((per % 2 == 0) ? 2 : 1);
-        const dim3 vg4(kv_heads * 8 * (per / hp), 8, rows);
-        if (hp == 3) {
-            herd_attn_value_s32_hsplit_u4_0ulp_kernel<3><<<vg4, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, per, (long long)pos, at);
-        } else if (hp == 2) {
-            herd_attn_value_s32_hsplit_u4_0ulp_kernel<2><<<vg4, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, per, (long long)pos, at);
-        } else {
-            herd_attn_value_s32_hsplit_u4_0ulp_kernel<1><<<vg4, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, per, (long long)pos, at);
-        }
-        herd_attn_value_join32_0ulp_kernel<<<dim3(n_head, rows), 256, 0, st>>>(partial, out, n_head);
-        return true;
-    }
-    if (avs_mode() == 3) {
-        herd_attn_score_d256_0ulp_kernel<<<sc_blocks, 256, 0, st>>>(
-            q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, per, (long long)pos, rows, scale, at);
-        herd_attn_softmax_d256_0ulp_kernel<<<dim3(n_head, rows), 256, 0, st>>>(
-            score, keys, n_head, (long long)pos, rows, at);
-        const dim3 vg3(kv_heads * 8, 8, rows);
-        if (per == 2) {
-            herd_attn_value_s32_split_0ulp_kernel<2><<<vg3, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-        } else if (per == 4) {
-            herd_attn_value_s32_split_0ulp_kernel<4><<<vg3, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-        } else if (per == 6) {
-            herd_attn_value_s32_split_0ulp_kernel<6><<<vg3, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-        } else {
-            herd_attn_value_s32_split_0ulp_kernel<8><<<vg3, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, at);
-        }
-        herd_attn_value_join32_0ulp_kernel<<<dim3(n_head, rows), 256, 0, st>>>(partial, out, n_head);
-        return true;
-    }
-    herd_attn_score_d256_kernel<<<sc_blocks, 256, 0, st>>>(
-        q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, per, (long long)pos, rows, scale, at);
-    herd_attn_softmax_d256_kernel<<<dim3(n_head, rows), 256, 0, st>>>(
+    const int k_groups = (keys + 3) >> 2;
+    const int sc4_blocks = (k_groups * kv_heads + 7) / 8;
+    if (per == 2) herd_attn_score_d256_k4_0ulp_kernel<2><<<sc4_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
+    else if (per == 4) herd_attn_score_d256_k4_0ulp_kernel<4><<<sc4_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
+    else if (per == 6) herd_attn_score_d256_k4_0ulp_kernel<6><<<sc4_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
+    else herd_attn_score_d256_k4_0ulp_kernel<8><<<sc4_blocks, 256, 0, st>>>(q, reinterpret_cast<const half*>(kcache), score, keys, n_head, kv_heads, (long long)pos, rows, scale, at);
+    herd_attn_softmax_d256_reg8_0ulp_kernel<<<dim3(n_head, rows), 256, 0, st>>>(
         score, keys, n_head, (long long)pos, rows, at);
-    const dim3 vg(kv_heads * 8, parts, rows);
-    if (per == 2) {
-        herd_attn_value_split_d256_kernel<2><<<vg, 256, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, rows, parts, chunk_k, at);
-    } else if (per == 4) {
-        herd_attn_value_split_d256_kernel<4><<<vg, 256, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, rows, parts, chunk_k, at);
-    } else if (per == 6) {
-        herd_attn_value_split_d256_kernel<6><<<vg, 256, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, rows, parts, chunk_k, at);
+    const int hp = (per % 3 == 0) ? 3 : ((per % 2 == 0) ? 2 : 1);
+    const dim3 vg4(kv_heads * 8 * (per / hp), 8, rows);
+    if (hp == 3) {
+        herd_attn_value_s32_hsplit_u4_0ulp_kernel<3><<<vg4, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, per, (long long)pos, at);
+    } else if (hp == 2) {
+        herd_attn_value_s32_hsplit_u4_0ulp_kernel<2><<<vg4, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, per, (long long)pos, at);
     } else {
-        herd_attn_value_split_d256_kernel<8><<<vg, 256, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, (long long)pos, rows, parts, chunk_k, at);
+        herd_attn_value_s32_hsplit_u4_0ulp_kernel<1><<<vg4, 128, 0, st>>>(score, reinterpret_cast<const half*>(vcache), partial, keys, n_head, kv_heads, per, (long long)pos, at);
     }
-    herd_attn_value_join_d256_kernel<<<dim3(n_head, rows), 256, 0, st>>>(partial, out, n_head, parts);
+    herd_attn_value_join32_0ulp_kernel<<<dim3(n_head, rows), 256, 0, st>>>(partial, out, n_head);
     return true;
 }
-
 } // namespace herd::grouped_moe
 
 #include "rocm_tp3_gr_u8_rows.cuh"

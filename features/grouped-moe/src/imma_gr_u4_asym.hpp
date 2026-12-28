@@ -512,13 +512,8 @@ inline bool imma_gr_asym_pack_host(const float* src_f32_rowmajor, int n_in, int 
 // Wave CDM-12B: Opt-in toggle for 2-launch full fusion on rows in {1, 2} (and 3-launch finish+up on rows in {3, 4}).
 // Real 2x MTT S80 A/B (UD-Q4_K_XL): 0-ULP exact vs 4-launch, but 68-CTA 17x redundant d_exp/r_io reads
 // cost +2.37 ms/beat vs 4-launch (17.84 vs 15.47 ms); keep default OFF (false), opt-in via =1 only.
-inline bool imma_gr_u4_asym_fused2_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_GR_U4_ASYM_FUSED2");
-        if (!v || !*v) return false;
-        return (v[0] == '1' && v[1] == '\0');
-    }();
-    return enabled;
+inline constexpr bool imma_gr_u4_asym_fused2_enabled() noexcept {
+    return false;
 }
 
 struct ImmaGrAsymStage1Ptrs {

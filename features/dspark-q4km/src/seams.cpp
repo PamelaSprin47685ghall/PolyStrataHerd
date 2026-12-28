@@ -1,3 +1,4 @@
+#include <herd/env.hpp>
 #include <herd/patch.hpp>
 #include "inkling2.hpp"
 #include "runtime.hpp"
@@ -202,7 +203,7 @@ void load(Inkling2* e) {
     ck(cudaFree(e->ds_wt_), "the drafter's fold scratch");
     e->dev_allocs_.erase(wt);
     e->ds_wt_ = nullptr;
-    if (const char* trace = std::getenv("HERD_DSPARK_TRACE"); trace && std::strcmp(trace, "1") == 0)
+    if (herd::dspark_trace_enabled())
         std::fprintf(stderr, "[herd-dspark] compact=1\n");
     const bool screen_ok = (e->output_.type == 8u || e->output_.type == 12u || e->output_.type == 13u) &&
                            ds_screens(e->n_embd_, e->ds_rank_) && e->every_expert_fits();

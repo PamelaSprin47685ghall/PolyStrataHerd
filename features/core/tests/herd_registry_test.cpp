@@ -29,6 +29,10 @@
 #include <vector>
 
 #include <csignal>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -194,6 +198,11 @@ bool child_aborts(void (*body)()) {
         return false;
     }
     if (child == 0) {
+        rlimit no_core{0, 0};
+        static_cast<void>(setrlimit(RLIMIT_CORE, &no_core));
+#if defined(__linux__)
+        static_cast<void>(prctl(PR_SET_DUMPABLE, 0));
+#endif
         body();
         _exit(0);
     }

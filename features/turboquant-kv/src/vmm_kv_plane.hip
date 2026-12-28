@@ -102,12 +102,6 @@ struct DeviceGuard {
 // accesses the newly mapped pages.
 void vmm_settle(int device) noexcept {
 #if !defined(_WIN32) && !(defined(__CUDACC__) && !defined(__HIPCC__))
-    static const bool settle_off = []() noexcept {
-        const char* v = std::getenv("STRATA_VMM_SETTLE");
-        return v != nullptr && v[0] == '0';
-    }();
-    if (settle_off) return;
-
     DeviceGuard guard(device);
     void* p = nullptr;
     if (hipMalloc(&p, kSettleBytes) == hipSuccess) {

@@ -1,3 +1,4 @@
+#include <herd/env.hpp>
 #include <herd/patch.hpp>
 #include "cpu_experts.hpp"
 #include <strata/quant/act.hpp>
@@ -468,7 +469,7 @@ void decode(Workers& workers, const CpuExpert* e, int n, int nr, int gt, int ut,
 }
 
 void register_decode() {
-    trace_batch = std::getenv("HERD_SEAM_TRACE") != nullptr;
+    trace_batch = herd::seam_trace_enabled();
     constexpr auto symbol = "_ZN6strata4poly11cpu_expertsERNS0_7WorkersEPKNS0_9CpuExpertEiiiiiiiPKffbPfPKSt8functionIFvvEEPKhPKS9_IFviEEff";
     void* target = herd::resolve(symbol);
     if (!target) { std::fprintf(stderr, "[herd] %s: unresolved %s\n", owner, symbol); std::abort(); }

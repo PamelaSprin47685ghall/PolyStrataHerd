@@ -98,7 +98,6 @@ inline constexpr bool rope_params_active(const RoPEParams& rp) noexcept {
 //   HERD_HACHI_SINK       (>= 0)
 //   HERD_HACHI_RECENT     (>= 16)
 //   HERD_HACHI_EB_KEEP    ((0, 1]; otherwise uses observation-gated retention)
-//   HERD_HACHI_EB_RATIO   (legacy name for HERD_HACHI_EB_KEEP)
 //   HERD_HACHI_SCB_HEAD   (-1..1; -1 disables SCB)
 //   HERD_HACHI_EB_HEAD    (-1..1; -1 disables EB)
 //   HERD_HACHI_AUTO_ROUTE (0/off/none or 1/on; when unset, true iff both HEAD envs unset)

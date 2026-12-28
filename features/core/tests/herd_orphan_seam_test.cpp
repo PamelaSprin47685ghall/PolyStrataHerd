@@ -12,6 +12,10 @@
 #include <cstdio>
 #include <cstring>
 
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -38,6 +42,11 @@ int main() {
         return 1;
     }
     if (child == 0) {
+        rlimit no_core{0, 0};
+        static_cast<void>(setrlimit(RLIMIT_CORE, &no_core));
+#if defined(__linux__)
+        static_cast<void>(prctl(PR_SET_DUMPABLE, 0));
+#endif
         // "none" ignores an inherited HERD_MODULES, so a selection abort cannot
         // be mistaken for the missing-descriptor abort under test.
         herd::load_modules("none");

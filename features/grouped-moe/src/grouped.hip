@@ -3943,15 +3943,12 @@ __global__ void __launch_bounds__(32) q4_moe_combine_gr_write_musa_128cta_kernel
     }
 }
 
-static inline bool q4_moe_combine_128cta_enabled() {
-    static const bool enabled = []() {
-        const char* s = std::getenv("HERD_MUSA_MOE_COMBINE_128CTA");
-        if (!s || s[0] == '\0' || (s[0] == '0' && s[1] == '\0')) return false;
-        if (s[0] == '1' && s[1] == '\0') return true;
-        std::fprintf(stderr, "grouped-moe: invalid HERD_MUSA_MOE_COMBINE_128CTA='%s' (expected unset, empty, 0, or 1)\n", s);
-        std::abort();
-    }();
-    return enabled;
+static inline constexpr bool q4_moe_combine_128cta_enabled() noexcept {
+#if defined(__MUSA_BUILD__)
+    return true;
+#else
+    return false;
+#endif
 }
 
 // Wave F4: Single-Native-Warp (128T) Branchless 4-Way uint64 Tree Top-8 Router (16.2 us vs 79.2 us = 4.88x!).
@@ -4663,22 +4660,8 @@ bool musa_route_top8(const float* logits, int n_expert, int rows,
 #else
     constexpr unsigned kThreads = 128u;
 #endif
-    static const int max_k = []() {
-        const char* s = std::getenv("HERD_MUSA_MOE_TOPK");
-        if (!s || !s[0]) return 8;
-        char* end = nullptr;
-        const long k = std::strtol(s, &end, 10);
-        if (end == s || *end != '\0') return 8;
-        return int(k < 1 ? 1 : (k > 8 ? 8 : k));
-    }();
-    static const float prob_thresh = []() {
-        const char* s = std::getenv("HERD_MUSA_MOE_PROB_THRESH");
-        if (!s || !s[0]) return 0.0f;
-        char* end = nullptr;
-        const float t = std::strtof(s, &end);
-        if (end == s || *end != '\0' || !std::isfinite(t) || t <= 0.0f) return 0.0f;
-        return (t >= 1.0f) ? std::nextafter(1.0f, 0.0f) : t;
-    }();
+    constexpr int max_k = 8;
+    constexpr float prob_thresh = 0.0f;
     musa_route_top8_kernel<<<unsigned(rows), kThreads, 0, static_cast<hipStream_t>(stream)>>>(
         logits, n_expert, ids, w, parity_rank, max_k, prob_thresh);
     check_launch("musa_route_top8");

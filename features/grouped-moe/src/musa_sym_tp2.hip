@@ -8,6 +8,7 @@
 #if defined(__MUSA_BUILD__) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 
 #include "imma_u4_experts.hpp"
+#include <herd/env.hpp>
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 #include <cuda_runtime.h>
 #include <hip/hip_fp16.h>
@@ -337,137 +338,7 @@ __device__ __forceinline__ float sym_tp2_ld_vol_f(const float* ptr) {
     return *reinterpret_cast<const volatile float*>(ptr);
 }
 
-// Tri-state 1-CTA mode: -1 = unset (HIP FP16 default rows<=4), 0 = explicit OFF (rows==1), 1 = explicit ON (rows<=8).
-static inline int sym_tp2_ar_1cta_mode() noexcept {
-    static const int mode = []() noexcept -> int {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-        if (const char* rv = std::getenv("HERD_ROCM_SYM_TP2_AR_1CTA"); rv && rv[0] != '\0') {
-            if (rv[0] == '1') return 1;
-            if (rv[0] == '0') return 0;
-        }
-#endif
-        if (const char* v = std::getenv("HERD_MUSA_SYM_TP2_AR_1CTA"); v && v[0] != '\0') {
-            if (v[0] == '1') return 1;
-            if (v[0] == '0') return 0;
-        }
-        return -1;
-    }();
-    return mode;
-}
-
-static inline bool sym_tp2_ar_force_1cta() noexcept {
-    return sym_tp2_ar_1cta_mode() == 1;
-}
-
-static inline bool sym_tp2_ar_fast_ld() noexcept {
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    // RDNA2 Coherent-Host safety: always force volatile/coherent peer reads to prevent stale L0/L1 cache lines.
-    return false;
-#else
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_SYM_TP2_AR_FAST_LD");
-        return v && v[0] == '1';
-    }();
-    return on;
-#endif
-}
-
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-static inline bool sym_tp2_rocm_ar_fp16_enabled() noexcept {
-    static const bool on =
-        sym_tp2_parse_rocm_ar_fp16_env_value(std::getenv("HERD_ROCM_SYM_TP2_AR_FP16"));
-    return on;
-}
-
-// Wave R6/R9 RX 6800 (gfx1030) hardware A/B calibration (with 128-bit load_dwordx4 glc dlc):
-//   rows <= 3 (<= 12 KiB, g1 / w2 / w3 MTP): 1-CTA saves ~0.50 ms/beat by cutting 160 graph nodes.
-//   rows >= 4 (>= 16 KiB, b2 / b4 / b8): 16-CTA 128-bit parallel PCIe reads beat 1-CTA by 0.20..0.89 ms/beat.
-static inline int sym_tp2_rocm_ar_fp16_1cta_max_rows() noexcept {
-    const int ar_mode = sym_tp2_ar_1cta_mode();
-    return (ar_mode == 1) ? 8 : (ar_mode == 0 ? 1 : 3);
-}
-
-// Wave R11-A: Fail-closed toggle for Per-Row Multi-CTA 1-Launch Fused FP16 AllReduce.
-//   unset / ""  -> 16 (default: rows in [1..16] use 1-launch grid=rows x 256T, 0 local_tmp, 64B/row flags)
-//   "0"         -> 0  (opt-out: falls back to legacy 1cta + 3-launch path)
-//   "1".."16"   -> N  (explicit upper bound; no leading zeros, no trailing junk)
-//   anything else -> stderr + std::abort()
-static inline int sym_tp2_parse_rocm_ar_perrow_max_rows_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0') return kSymTp2PerRowMaxRows;
-    if (v[0] == '0' && v[1] == '\0') return 0;
-    if (v[0] >= '1' && v[0] <= '9') {
-        int val = 0;
-        for (const char* p = v; *p != '\0'; ++p) {
-            if (*p < '0' || *p > '9') {
-                val = -1;
-                break;
-            }
-            val = val * 10 + int(*p - '0');
-            if (val > kSymTp2PerRowMaxRows) {
-                val = -1;
-                break;
-            }
-        }
-        if (val >= 1 && val <= kSymTp2PerRowMaxRows) return val;
-    }
-    std::fprintf(stderr,
-                 "[herd-sym-tp2] FATAL: invalid HERD_ROCM_SYM_TP2_AR_PERROW_MAX_ROWS='%s' "
-                 "(expected unset, \"\", or integer in 0..%d without leading zeros)\n",
-                 v, kSymTp2PerRowMaxRows);
-    std::abort();
-}
-
-static inline int sym_tp2_rocm_ar_perrow_max_rows() noexcept {
-    static const int max_rows =
-        sym_tp2_parse_rocm_ar_perrow_max_rows_env_value(
-            std::getenv("HERD_ROCM_SYM_TP2_AR_PERROW_MAX_ROWS"));
-    return max_rows;
-}
-
-// Wave R12-A1: Fail-closed toggle for Per-Row Multi-CTA 1-Launch LM Head BAR2 Merge (grid=rows x 256T).
-//   unset / "" / "1" -> true  (default: parallel per-row reduction + 64B cacheline per-row flags)
-//   "0"              -> false (opt-out: legacy 1-CTA sequential row-loop merge kernel)
-//   anything else    -> stderr + std::abort()
-static inline bool sym_tp2_parse_rocm_lmhead_perrow_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) return true;
-    if (v[0] == '0' && v[1] == '\0') return false;
-    std::fprintf(stderr,
-                 "[herd-sym-tp2] FATAL: invalid HERD_ROCM_SYM_TP2_LMHEAD_PERROW='%s' "
-                 "(expected unset, \"\", \"1\", or \"0\")\n",
-                 v);
-    std::abort();
-}
-
-static inline bool sym_tp2_rocm_lmhead_perrow_enabled() noexcept {
-    static const bool on =
-        sym_tp2_parse_rocm_lmhead_perrow_env_value(
-            std::getenv("HERD_ROCM_SYM_TP2_LMHEAD_PERROW"));
-    return on;
-}
-
-// Wave R13-A3: Fail-closed toggle for Per-Row AR / MoE-Combine row-group batching (1, 2, or 4 rows/CTA).
-//   unset / "" / "1" -> 1 (1 row/CTA, default per-row kernel)
-//   "2"              -> 2 (2 rows/CTA, halves PCIe flag handshakes & CTAs)
-//   "4"              -> 4 (4 rows/CTA, quarters PCIe flag handshakes & CTAs)
-//   anything else    -> stderr + std::abort()
-static inline int sym_tp2_parse_rocm_ar_rowgroup_env_value(const char* v) noexcept {
-    if (!v || v[0] == '\0' || (v[0] == '1' && v[1] == '\0')) return 1;
-    if (v[0] == '2' && v[1] == '\0') return 2;
-    if (v[0] == '4' && v[1] == '\0') return 4;
-    std::fprintf(stderr,
-                 "[herd-sym-tp2] FATAL: invalid HERD_ROCM_SYM_TP2_AR_ROWGROUP='%s' "
-                 "(expected unset, \"\", \"1\", \"2\", or \"4\")\n",
-                 v);
-    std::abort();
-}
-
-static inline int sym_tp2_rocm_ar_rowgroup() noexcept {
-    static const int rg =
-        sym_tp2_parse_rocm_ar_rowgroup_env_value(
-            std::getenv("HERD_ROCM_SYM_TP2_AR_ROWGROUP"));
-    return rg;
-}
-
 __device__ __forceinline__ float sym_tp2_clamp_f16(float x) {
     return fminf(fmaxf(x, -65504.0f), 65504.0f);
 }
@@ -1410,75 +1281,6 @@ sym_tp2_allreduce_perrow_fp16_kernel(float* __restrict__ buf,
     }
 }
 
-// Wave R13-A3 (1C-FP16 RowGroup): Multi-Row-per-CTA (row_group in {1,2,4}) 1-Launch FP16 AllReduce.
-//   - Cuts PCIe coherent flag handshakes by 2x (rg=2) or 4x (rg=4) with zero local-memory spill.
-//   - Last-CTA compares atomicAdd(local_done_cnt, 1u) == gridDim.x - 1u (100% Graph replayable).
-__global__ void __launch_bounds__(256, 4)
-sym_tp2_allreduce_rowgroup_perrow_fp16_kernel(float* __restrict__ buf,
-                                              float* __restrict__ peer_inbox0,
-                                              float* __restrict__ peer_inbox1,
-                                              const float* __restrict__ local_inbox0,
-                                              const float* __restrict__ local_inbox1,
-                                              volatile uint32_t* peer_flag0,
-                                              volatile uint32_t* peer_flag1,
-                                              volatile uint32_t* local_flag0,
-                                              volatile uint32_t* local_flag1,
-                                              uint32_t* __restrict__ local_seq,
-                                              uint32_t* __restrict__ local_done_cnt,
-                                              int n_vec8, int rows, int row_group) {
-    const int grp = int(blockIdx.x);
-    const int row0 = grp * row_group;
-    if (row0 >= rows) return;
-    const int tid = int(threadIdx.x);
-    const int rc = (row0 + row_group <= rows) ? row_group : (rows - row0);
-    const uint32_t n_ctas = uint32_t(gridDim.x);
-    const uint32_t seq = (*local_seq) + 1u;
-    const uint32_t slot = (seq - 1u) & 1u;
-    uint4* __restrict__ dst_peer = reinterpret_cast<uint4*>(slot ? peer_inbox1 : peer_inbox0);
-    const uint4* __restrict__ src_local = reinterpret_cast<const uint4*>(slot ? local_inbox1 : local_inbox0);
-    float4* __restrict__ io = reinterpret_cast<float4*>(buf);
-
-    if (tid < n_vec8) {
-        for (int dr = 0; dr < rc; ++dr) {
-            const size_t idx8 = size_t(row0 + dr) * size_t(n_vec8) + size_t(tid);
-            const float4 a0 = io[idx8 * 2u];
-            const float4 a1 = io[idx8 * 2u + 1u];
-            dst_peer[idx8] = sym_tp2_pack_f4x2_to_h8(a0, a1);
-        }
-    }
-    __threadfence_system();
-    __syncthreads();
-
-    if (tid == 0) {
-        const size_t f_off = size_t(grp) * size_t(kSymTp2PerRowFlagStride);
-        volatile uint32_t* pf = (slot ? peer_flag1 : peer_flag0) + f_off;
-        volatile uint32_t* lf = (slot ? local_flag1 : local_flag0) + f_off;
-        sym_tp2_store_flag_rel(pf, seq);
-        sym_tp2_wait_flag_backoff(lf, seq);
-    }
-    __syncthreads();
-
-    if (tid < n_vec8) {
-        for (int dr = 0; dr < rc; ++dr) {
-            const size_t idx8 = size_t(row0 + dr) * size_t(n_vec8) + size_t(tid);
-            const float4 a0 = io[idx8 * 2u];
-            const float4 a1 = io[idx8 * 2u + 1u];
-            float4 b0, b1;
-            sym_tp2_unpack_h8_to_f4x2(sym_tp2_ld_vol_u4(src_local + idx8), b0, b1);
-            io[idx8 * 2u]      = make_float4(a0.x + b0.x, a0.y + b0.y, a0.z + b0.z, a0.w + b0.w);
-            io[idx8 * 2u + 1u] = make_float4(a1.x + b1.x, a1.y + b1.y, a1.z + b1.z, a1.w + b1.w);
-        }
-    }
-    __syncthreads();
-    if (tid == 0) {
-        if (n_ctas == 1u) {
-            *local_seq = seq;
-        } else if (atomicAdd(local_done_cnt, 1u) == n_ctas - 1u) {
-            *local_done_cnt = 0u;
-            *local_seq = seq;
-        }
-    }
-}
 
 // Wave R11-A (2B-FP16): Per-Row Multi-CTA (grid=rows, block=256) 1-Launch Fused MoE Combine + FP16 AR + GR Write!
 //   - Eliminates 80 launches/step + 10 MiB/step local_tmp VRAM traffic (out0/out1 stay purely in registers!).
@@ -1612,151 +1414,6 @@ sym_tp2_moe_combine_ar_gr_write_perrow_fp16_kernel(float* __restrict__ r_io,
     }
 }
 
-// Wave R13-A3 (2B-FP16 RowGroup): Multi-Row-per-CTA (row_group in {1,2,4}) MoE Combine + FP16 AR + GR Write.
-//   - Cuts PCIe flag handshakes by 2x/4x while keeping 0 B LDS, 0 spill, and VGPR <= 48.
-__global__ void __launch_bounds__(256, 4)
-sym_tp2_moe_combine_ar_gr_write_rowgroup_perrow_fp16_kernel(float* __restrict__ r_io,
-                                                            const float* __restrict__ fo_partial,
-                                                            const float* __restrict__ sg,
-                                                            const float* __restrict__ d_buf,
-                                                            const float* __restrict__ wts,
-                                                            const int32_t* __restrict__ ids,
-                                                            const float* __restrict__ inject,
-                                                            float* __restrict__ tap_out,
-                                                            int64_t tap_stride,
-                                                            float* __restrict__ peer_inbox0,
-                                                            float* __restrict__ peer_inbox1,
-                                                            const float* __restrict__ local_inbox0,
-                                                            const float* __restrict__ local_inbox1,
-                                                            volatile uint32_t* peer_flag0,
-                                                            volatile uint32_t* peer_flag1,
-                                                            volatile uint32_t* local_flag0,
-                                                            volatile uint32_t* local_flag1,
-                                                            uint32_t* __restrict__ local_seq,
-                                                            uint32_t* __restrict__ local_done_cnt,
-                                                            int n_embd, int n_used, int hc, int rows,
-                                                            int row_group) {
-    const int grp = int(blockIdx.x);
-    const int row0 = grp * row_group;
-    if (row0 >= rows) return;
-    const int tid = int(threadIdx.x);
-    const int rc = (row0 + row_group <= rows) ? row_group : (rows - row0);
-    const int n_vec4 = n_embd >> 2;
-    const int n_vec8 = n_embd >> 3;
-    const uint32_t n_ctas = uint32_t(gridDim.x);
-    const uint32_t seq = (*local_seq) + 1u;
-    const uint32_t slot = (seq - 1u) & 1u;
-    uint4* __restrict__ dst_peer = reinterpret_cast<uint4*>(slot ? peer_inbox1 : peer_inbox0);
-    const uint4* __restrict__ src_local = reinterpret_cast<const uint4*>(slot ? local_inbox1 : local_inbox0);
-    const float4* __restrict__ fo4 = reinterpret_cast<const float4*>(fo_partial);
-    const float4* __restrict__ d4 = reinterpret_cast<const float4*>(d_buf);
-
-    auto combine_row = [&](int row, float4& o0, float4& o1) {
-        const float gate = 1.0f / (1.0f + __expf(-sg[row]));
-        const size_t row_off4 = size_t(row) * size_t(n_vec4);
-        const size_t j4_0 = size_t(tid) * 2u;
-        const size_t j4_1 = j4_0 + 1u;
-        const float4 fp0 = fo4[row_off4 + j4_0];
-        const float4 fp1 = fo4[row_off4 + j4_1];
-        float a0x = fp0.x * gate, a0y = fp0.y * gate, a0z = fp0.z * gate, a0w = fp0.w * gate;
-        float a1x = fp1.x * gate, a1y = fp1.y * gate, a1z = fp1.z * gate, a1w = fp1.w * gate;
-        const int32_t* row_ids = ids + size_t(row) * size_t(n_used);
-        const float* row_wts = wts + size_t(row) * size_t(n_used);
-        for (int k = 0; k < n_used; ++k) {
-            const int eid = row_ids[k];
-            if (eid >= 0) {
-                const float w = row_wts[k];
-                const size_t base4 = size_t(row * n_used + k) * size_t(n_vec4);
-                const float4 dv0 = d4[base4 + j4_0];
-                const float4 dv1 = d4[base4 + j4_1];
-                a0x = fmaf(w, dv0.x, a0x); a0y = fmaf(w, dv0.y, a0y);
-                a0z = fmaf(w, dv0.z, a0z); a0w = fmaf(w, dv0.w, a0w);
-                a1x = fmaf(w, dv1.x, a1x); a1y = fmaf(w, dv1.y, a1y);
-                a1z = fmaf(w, dv1.z, a1z); a1w = fmaf(w, dv1.w, a1w);
-            }
-        }
-        o0 = make_float4(a0x, a0y, a0z, a0w);
-        o1 = make_float4(a1x, a1y, a1z, a1w);
-    };
-
-    // Stream rows without cross-barrier register arrays so VGPR stays <= 48, 0 B LDS, 0 spill.
-    if (tid < n_vec8) {
-        for (int dr = 0; dr < rc; ++dr) {
-            const int row = row0 + dr;
-            float4 cur0, cur1;
-            combine_row(row, cur0, cur1);
-            dst_peer[size_t(row) * size_t(n_vec8) + size_t(tid)] = sym_tp2_pack_f4x2_to_h8(cur0, cur1);
-        }
-    }
-    __threadfence_system();
-    __syncthreads();
-
-    if (tid == 0) {
-        const size_t f_off = size_t(grp) * size_t(kSymTp2PerRowFlagStride);
-        volatile uint32_t* pf = (slot ? peer_flag1 : peer_flag0) + f_off;
-        volatile uint32_t* lf = (slot ? local_flag1 : local_flag0) + f_off;
-        sym_tp2_store_flag_rel(pf, seq);
-        sym_tp2_wait_flag_backoff(lf, seq);
-    }
-    __syncthreads();
-
-    if (tid < n_vec8) {
-        const float inv_hc = 1.0f / float(hc);
-        const size_t j4_0 = size_t(tid) * 2u;
-        const size_t j4_1 = j4_0 + 1u;
-        for (int dr = 0; dr < rc; ++dr) {
-            const int row = row0 + dr;
-            float4 cur0, cur1;
-            combine_row(row, cur0, cur1);
-
-            float4 b0, b1;
-            sym_tp2_unpack_h8_to_f4x2(
-                sym_tp2_ld_vol_u4(src_local + size_t(row) * size_t(n_vec8) + size_t(tid)), b0, b1);
-            const float4 tot0 = make_float4(cur0.x + b0.x, cur0.y + b0.y, cur0.z + b0.z, cur0.w + b0.w);
-            const float4 tot1 = make_float4(cur1.x + b1.x, cur1.y + b1.y, cur1.z + b1.z, cur1.w + b1.w);
-
-            const float* inj = inject + size_t(row) * size_t(hc);
-            float4* __restrict__ r_row4 =
-                reinterpret_cast<float4*>(r_io + size_t(row) * size_t(hc) * size_t(n_embd));
-            float m0x = 0.0f, m0y = 0.0f, m0z = 0.0f, m0w = 0.0f;
-            float m1x = 0.0f, m1y = 0.0f, m1z = 0.0f, m1w = 0.0f;
-            for (int h = 0; h < hc; ++h) {
-                const float g = 2.0f / (1.0f + __expf(-inj[h] * inv_hc));
-                float4* rp0 = r_row4 + size_t(h) * size_t(n_vec4) + j4_0;
-                float4* rp1 = r_row4 + size_t(h) * size_t(n_vec4) + j4_1;
-                const float4 c0 = *rp0;
-                const float4 c1 = *rp1;
-                const float4 nv0 = make_float4(fmaf(tot0.x, g, c0.x), fmaf(tot0.y, g, c0.y),
-                                               fmaf(tot0.z, g, c0.z), fmaf(tot0.w, g, c0.w));
-                const float4 nv1 = make_float4(fmaf(tot1.x, g, c1.x), fmaf(tot1.y, g, c1.y),
-                                               fmaf(tot1.z, g, c1.z), fmaf(tot1.w, g, c1.w));
-                *rp0 = nv0;
-                *rp1 = nv1;
-                m0x += nv0.x; m0y += nv0.y; m0z += nv0.z; m0w += nv0.w;
-                m1x += nv1.x; m1y += nv1.y; m1z += nv1.z; m1w += nv1.w;
-            }
-            if (tap_out) {
-                float* dst0 = tap_out + size_t(row) * size_t(tap_stride) + size_t(tid) * 8u;
-                if ((reinterpret_cast<uintptr_t>(dst0) & 15u) == 0u) {
-                    reinterpret_cast<float4*>(dst0)[0] = make_float4(m0x * inv_hc, m0y * inv_hc, m0z * inv_hc, m0w * inv_hc);
-                    reinterpret_cast<float4*>(dst0)[1] = make_float4(m1x * inv_hc, m1y * inv_hc, m1z * inv_hc, m1w * inv_hc);
-                } else {
-                    dst0[0] = m0x * inv_hc; dst0[1] = m0y * inv_hc; dst0[2] = m0z * inv_hc; dst0[3] = m0w * inv_hc;
-                    dst0[4] = m1x * inv_hc; dst0[5] = m1y * inv_hc; dst0[6] = m1z * inv_hc; dst0[7] = m1w * inv_hc;
-                }
-            }
-        }
-    }
-    __syncthreads();
-    if (tid == 0) {
-        if (n_ctas == 1u) {
-            *local_seq = seq;
-        } else if (atomicAdd(local_done_cnt, 1u) == n_ctas - 1u) {
-            *local_done_cnt = 0u;
-            *local_seq = seq;
-        }
-    }
-}
 
 #endif
 
@@ -2190,19 +1847,11 @@ void sym_tp2_cleanup_impl() noexcept {
 
 bool sym_tp2_enabled_by_env() noexcept {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    static const bool enabled = sym_tp2_parse_rocm_env_value(std::getenv("HERD_ROCM_SYM_TP2"));
+    static const bool enabled = sym_tp2_parse_rocm_env_value(::herd::env_str("HERD_ROCM_SYM_TP2"));
     return enabled;
 #else
-    static const bool enabled = []() -> bool {
-        const char* v = std::getenv("HERD_MUSA_SYM_TP2");
-        if (!v || v[0] == '\0') return false;
-        if (v[0] == '0' && v[1] == '\0') return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd-sym-tp2] FATAL: invalid HERD_MUSA_SYM_TP2='%s' (expected '0' or '1')\n",
-                     v);
-        std::abort();
-    }();
+    static const bool enabled =
+        ::herd::parse_strict_01_getenv("herd-sym-tp2", "HERD_MUSA_SYM_TP2", false);
     return enabled;
 #endif
 }
@@ -2454,38 +2103,21 @@ bool sym_tp2_allreduce_f32_inplace(int rank, float* buf, int rows, int dim, void
     }
     const int peer = 1 - rank;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    const bool force_1cta = sym_tp2_ar_force_1cta();
-    const bool fast_ld = sym_tp2_ar_fast_ld();
-
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    if (sym_tp2_rocm_ar_fp16_enabled() && (dim & 7) == 0) {
-        const int perrow_max = sym_tp2_rocm_ar_perrow_max_rows();
+    if ((dim & 7) == 0) {
         const int row_vec8 = dim >> 3;
-        if (perrow_max > 0 && rows <= perrow_max && row_vec8 <= 256 &&
+        if (rows <= kSymTp2PerRowMaxRows && row_vec8 <= 256 &&
             rt.ar_done_cnt[rank] != nullptr && size_t(rows) * size_t(dim) <= kSymTp2ArElems) {
-            const int rg = sym_tp2_rocm_ar_rowgroup();
-            if (rg > 1 && rows > 1) {
-                const unsigned n_ctas = unsigned((rows + rg - 1) / rg);
-                sym_tp2_allreduce_rowgroup_perrow_fp16_kernel<<<n_ctas, 256u, 0, st>>>(
-                    buf,
-                    rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                    rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                    rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                    rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                    rt.ar_seq[rank], rt.ar_done_cnt[rank], row_vec8, rows, rg);
-            } else {
-                sym_tp2_allreduce_perrow_fp16_kernel<<<unsigned(rows), 256u, 0, st>>>(
-                    buf,
-                    rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                    rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                    rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                    rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                    rt.ar_seq[rank], rt.ar_done_cnt[rank], row_vec8, rows);
-            }
+            sym_tp2_allreduce_perrow_fp16_kernel<<<unsigned(rows), 256u, 0, st>>>(
+                buf,
+                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
+                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
+                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
+                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
+                rt.ar_seq[rank], rt.ar_done_cnt[rank], row_vec8, rows);
             return true;
         }
-        const int ar_1cta_max_rows = sym_tp2_rocm_ar_fp16_1cta_max_rows();
-        if (rows <= ar_1cta_max_rows && size_t(rows) * size_t(dim) <= kSymTp2ArElems) {
+        if (rows <= 3 && size_t(rows) * size_t(dim) <= kSymTp2ArElems) {
             const int n_vec8 = (rows * dim) >> 3;
             sym_tp2_allreduce_1cta_fp16_kernel<<<1u, 256u, 0, st>>>(
                 buf,
@@ -2517,7 +2149,7 @@ bool sym_tp2_allreduce_f32_inplace(int rank, float* buf, int rows, int dim, void
 #endif
 
     // Fast 1-CTA zero-atomic path for single-row Decode (8 KiB) or explicit 1CTA override.
-    if ((rows == 1 || (force_1cta && rows <= 8)) && size_t(rows) * size_t(dim) <= kSymTp2ArElems) {
+    if (rows == 1 && size_t(rows) * size_t(dim) <= kSymTp2ArElems) {
         const int n_vec4 = (rows * dim) >> 2;
         sym_tp2_allreduce_1cta_f32_kernel<<<1u, 256u, 0, st>>>(
             buf,
@@ -2543,13 +2175,8 @@ bool sym_tp2_allreduce_f32_inplace(int rank, float* buf, int rows, int dim, void
             rt.ar_flag[peer][0], rt.ar_flag[peer][1],
             rt.ar_flag[rank][0], rt.ar_flag[rank][1],
             rt.ar_seq[rank]);
-        if (fast_ld) {
-            sym_tp2_ar_add_vec4_kernel<true><<<grid, bdim, 0, st>>>(
-                ptr, rt.ar_inbox[rank][0], rt.ar_inbox[rank][1], rt.ar_seq[rank], n_vec4);
-        } else {
-            sym_tp2_ar_add_vec4_kernel<false><<<grid, bdim, 0, st>>>(
-                ptr, rt.ar_inbox[rank][0], rt.ar_inbox[rank][1], rt.ar_seq[rank], n_vec4);
-        }
+        sym_tp2_ar_add_vec4_kernel<false><<<grid, bdim, 0, st>>>(
+            ptr, rt.ar_inbox[rank][0], rt.ar_inbox[rank][1], rt.ar_seq[rank], n_vec4);
     }
     return true;
 }
@@ -2574,33 +2201,19 @@ bool sym_tp2_moe_combine_allreduce_gr_write(int rank,
            reinterpret_cast<uintptr_t>(d_buf)) & 15u) == 0u);
 
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    if (sym_tp2_rocm_ar_fp16_enabled() && aligned16 && (n_embd & 7) == 0) {
-        const int perrow_max = sym_tp2_rocm_ar_perrow_max_rows();
-        if (perrow_max > 0 && rows <= perrow_max && (n_embd >> 3) <= 256 &&
+    if (aligned16 && (n_embd & 7) == 0) {
+        if (rows <= kSymTp2PerRowMaxRows && (n_embd >> 3) <= 256 &&
             rt.ar_done_cnt[rank] != nullptr) {
-            const int rg = sym_tp2_rocm_ar_rowgroup();
-            if (rg > 1 && rows > 1) {
-                const unsigned n_ctas = unsigned((rows + rg - 1) / rg);
-                sym_tp2_moe_combine_ar_gr_write_rowgroup_perrow_fp16_kernel<<<n_ctas, 256u, 0, st>>>(
-                    r_io, fo_partial, sg, d_buf, wts, ids, inject, tap_out, tap_stride,
-                    rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                    rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                    rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                    rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                    rt.ar_seq[rank], rt.ar_done_cnt[rank], n_embd, n_used, hc, rows, rg);
-            } else {
-                sym_tp2_moe_combine_ar_gr_write_perrow_fp16_kernel<<<unsigned(rows), 256u, 0, st>>>(
-                    r_io, fo_partial, sg, d_buf, wts, ids, inject, tap_out, tap_stride,
-                    rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
-                    rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                    rt.ar_flag[peer][0], rt.ar_flag[peer][1],
-                    rt.ar_flag[rank][0], rt.ar_flag[rank][1],
-                    rt.ar_seq[rank], rt.ar_done_cnt[rank], n_embd, n_used, hc, rows);
-            }
+            sym_tp2_moe_combine_ar_gr_write_perrow_fp16_kernel<<<unsigned(rows), 256u, 0, st>>>(
+                r_io, fo_partial, sg, d_buf, wts, ids, inject, tap_out, tap_stride,
+                rt.ar_inbox[peer][0], rt.ar_inbox[peer][1],
+                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
+                rt.ar_flag[peer][0], rt.ar_flag[peer][1],
+                rt.ar_flag[rank][0], rt.ar_flag[rank][1],
+                rt.ar_seq[rank], rt.ar_done_cnt[rank], n_embd, n_used, hc, rows);
             return true;
         }
-        const int ar_1cta_max_rows = sym_tp2_rocm_ar_fp16_1cta_max_rows();
-        if (rows <= ar_1cta_max_rows) {
+        if (rows <= 3) {
             sym_tp2_moe_combine_ar_gr_write_1cta_fp16_kernel<<<1u, 256u, 0, st>>>(
                 r_io, fo_partial, sg, d_buf, wts, ids, inject, tap_out, tap_stride,
                 rt.ar_local[rank][0], rt.ar_local[rank][1],
@@ -2632,7 +2245,7 @@ bool sym_tp2_moe_combine_allreduce_gr_write(int rank,
 #endif
 
     // Multi-CTA 128T float4 Combine+Push -> 1-CTA Signal/Wait -> Multi-CTA 128T float4 Add+GR-Write!
-    if (!sym_tp2_ar_force_1cta() && aligned16) {
+    if (aligned16) {
         const int n_vec4 = n_embd >> 2;
         const dim3 g(unsigned((n_vec4 + 127) / 128), unsigned(rows));
         sym_tp2_moe_combine_push_vec4_kernel<<<g, 128u, 0, st>>>(
@@ -2644,19 +2257,11 @@ bool sym_tp2_moe_combine_allreduce_gr_write(int rank,
             rt.ar_flag[peer][0], rt.ar_flag[peer][1],
             rt.ar_flag[rank][0], rt.ar_flag[rank][1],
             rt.ar_seq[rank]);
-        if (sym_tp2_ar_fast_ld()) {
-            sym_tp2_ar_gr_write_vec4_kernel<true><<<g, 128u, 0, st>>>(
-                r_io, inject, tap_out, tap_stride,
-                rt.ar_local[rank][0], rt.ar_local[rank][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_seq[rank], n_embd, hc, rows);
-        } else {
-            sym_tp2_ar_gr_write_vec4_kernel<false><<<g, 128u, 0, st>>>(
-                r_io, inject, tap_out, tap_stride,
-                rt.ar_local[rank][0], rt.ar_local[rank][1],
-                rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
-                rt.ar_seq[rank], n_embd, hc, rows);
-        }
+        sym_tp2_ar_gr_write_vec4_kernel<false><<<g, 128u, 0, st>>>(
+            r_io, inject, tap_out, tap_stride,
+            rt.ar_local[rank][0], rt.ar_local[rank][1],
+            rt.ar_inbox[rank][0], rt.ar_inbox[rank][1],
+            rt.ar_seq[rank], n_embd, hc, rows);
         return true;
     }
 
@@ -2736,8 +2341,7 @@ bool sym_tp2_lmhead_argmax_segmented(int rank, const SymTp2VocabLayout& vocab,
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int peer = 1 - rank;
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
-    if (sym_tp2_rocm_lmhead_perrow_enabled() &&
-        rows >= 1 && rows <= kSymTp2PerRowMaxRows && rt.lm_done_cnt[rank] != nullptr) {
+    if (rows >= 1 && rows <= kSymTp2PerRowMaxRows && rt.lm_done_cnt[rank] != nullptr) {
         sym_tp2_lmhead_reduce_bar2_merge_perrow_kernel<<<unsigned(rows), 256u, 0, st>>>(
             d_bmax, d_bidx, d_bsum, blocks, rows, rank,
             vocab.half_draft, vocab.seg_b_start0, vocab.seg_b_start1,
@@ -3268,9 +2872,7 @@ bool sym_tp2_batched_copy_f32_ptrs(SymTp2CopyDsts8 dsts, SymTp2CopySrcs8 srcs,
 }
 
 bool sym_tp2_rocm_ar_gr_prep_ready(int rows) noexcept {
-    if (!sym_tp2_rocm_ar_fp16_enabled()) return false;
-    const int perrow_max = sym_tp2_rocm_ar_perrow_max_rows();
-    return perrow_max > 0 && rows >= 1 && rows <= perrow_max &&
+    return rows >= 1 && rows <= kSymTp2PerRowMaxRows &&
            rows <= kSymTp2CombMaxRows && size_t(rows) * 2048u <= kSymTp2ArElems;
 }
 
@@ -3282,14 +2884,12 @@ bool sym_tp2_allreduce_gr_prep_f32(int rank, float* r_io, const float* block_out
                                    float eps, void* stream) noexcept {
     auto& rt = sym_tp2_rt();
     if (!rt.ready.load(std::memory_order_acquire) || (rank != 0 && rank != 1) ||
-        !sym_tp2_rocm_ar_fp16_enabled() ||
         !r_io || !block_out || !prev_inj || !w_norm || !gr_xn ||
         !seg_u32 || !seg_sc || !seg_gsum || !seg_xsum || !stream ||
         n_embd != 2048 || hc != 4 || (group_size != 64 && group_size != 128)) {
         return false;
     }
-    const int perrow_max = sym_tp2_rocm_ar_perrow_max_rows();
-    if (perrow_max <= 0 || rows < 1 || rows > perrow_max ||
+    if (rows < 1 || rows > kSymTp2PerRowMaxRows ||
         !rt.ar_done_cnt[rank] || size_t(rows) * 2048u > kSymTp2ArElems) {
         return false;
     }
@@ -3330,14 +2930,12 @@ bool sym_tp2_moe_combine_ar_gr_prep(int rank, float* r_io, const float* fo_parti
                                     int group_size, float eps, void* stream) noexcept {
     auto& rt = sym_tp2_rt();
     if (!rt.ready.load(std::memory_order_acquire) || (rank != 0 && rank != 1) ||
-        !sym_tp2_rocm_ar_fp16_enabled() ||
         !r_io || !fo_partial || !sg || !d_buf || !wts || !ids || !inject ||
         !w_norm || !gr_xn || !seg_u32 || !seg_sc || !seg_gsum || !seg_xsum || !stream ||
         n_embd != 2048 || n_used < 1 || hc != 4 || (group_size != 64 && group_size != 128)) {
         return false;
     }
-    const int perrow_max = sym_tp2_rocm_ar_perrow_max_rows();
-    if (perrow_max <= 0 || rows < 1 || rows > perrow_max || rows > kSymTp2CombMaxRows ||
+    if (rows < 1 || rows > kSymTp2PerRowMaxRows || rows > kSymTp2CombMaxRows ||
         !rt.ar_done_cnt[rank] || size_t(rows) * 2048u > kSymTp2ArElems) {
         return false;
     }

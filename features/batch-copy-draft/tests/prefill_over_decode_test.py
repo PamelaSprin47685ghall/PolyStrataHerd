@@ -31,7 +31,6 @@ def test_prefill_over_decode(exe: str, model: str):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERD_", "STRATA_"))}
     env.update(
         HERD_MODULES="batch-copy-draft",
-        HERD_PREFILL_OVER_DECODE="1",
         HERD_SEAM_TRACE="1",
         HERD_BATCH_COPY_TRACE="1",
     )

@@ -1,3 +1,4 @@
+#include <herd/env.hpp>
 #include <herd/patch.hpp>
 #include <strata/kernels/iq_kernels.hpp>
 
@@ -41,7 +42,7 @@ void preflight() {
 }
 
 void on_loaded() {
-    trace = std::getenv("HERD_SEAM_TRACE") != nullptr;
+    trace = herd::seam_trace_enabled();
     if (trace && std::atexit(report) != 0) {
         std::fprintf(stderr, "[herd] %s: cannot register hit report\n", module);
         std::abort();

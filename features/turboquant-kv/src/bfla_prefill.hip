@@ -1,5 +1,4 @@
 #include "bfla_prefill.hpp"
-#include "softopt_proto_kernels.hpp"
 #include <herd_gpu/runtime.hpp>
 #include <cstdint>
 #include <algorithm>
@@ -676,9 +675,7 @@ bool sparse_tile(const LayerIndex& idx, const Config& cfg, int anchor, TileSpec&
     const int prefix = anchor / kBlockSize;
     if (anchor < cfg.min_keys || anchor > idx.indexed_rows || !prefix || prefix > idx.cap_blocks ||
         int64_t(prefix) * kBlockSize > idx.indexed_rows || blocks > kMaxRankBlocks) return false;
-    const double eff_ratio = cfg.rd_comp
-        ? double(cfg.ratio) * (0.5 + 0.5 * double(cfg.rd_tau))
-        : double(cfg.ratio);
+    const double eff_ratio = double(cfg.ratio);
     const int budget = std::min(anchor, std::max(cfg.min_keys,
         std::min(kMaxKeys, int(std::ceil(eff_ratio * anchor)))));
     tile.sink = std::min(cfg.sink_blocks, blocks);
@@ -688,7 +685,7 @@ bool sparse_tile(const LayerIndex& idx, const Config& cfg, int anchor, TileSpec&
     tile.prefix = prefix;
     tile.padded = 1;
     while (tile.padded < blocks) tile.padded *= 2;
-    tile.min_mass = cfg.rd_comp ? cfg.rd_tau : 0.98f;
+    tile.min_mass = 0.98f;
     return true;
 }
 
@@ -736,8 +733,6 @@ Config parse_config_from_env() {
     c.protected_tail = env_int("HERD_BFLA_TAIL", c.protected_tail, 0);
     c.dense_pct = env_int("HERD_BFLA_DENSE_PCT", c.dense_pct, 50);
     if (c.dense_pct > 95) bad_env("HERD_BFLA_DENSE_PCT");
-    c.rd_comp = herd::softopt_proto::parse_env_bool_onoff_failclosed("HERD_BFLA_RD_COMP");
-    c.rd_tau = herd::softopt_proto::parse_env_tau_failclosed("HERD_BFLA_RD_TAU", c.rd_tau);
     return c;
 }
 LayerIndex::~LayerIndex() {
@@ -941,7 +936,7 @@ bool plan_prefill_group(const LayerIndex& idx, const Config& cfg, const float* q
     if (!sparse_tile(idx, cfg, anchor, tile)) return false;
     // A nominal 64K prompt can be a partial final block once protocol
     // framing is removed (e.g. 65,527 usable tokens).
-    if (prompt_end > 65536 - kBlockSize || cfg.rd_comp) {
+    if (prompt_end > 65536 - kBlockSize) {
         const int minimum = std::min<int64_t>(tile.selected, (cfg.min_keys + int64_t(kBlockSize) - 1) / kBlockSize);
         tile.adaptive = std::max(minimum, tile.selected * 3 / 4);
     }
