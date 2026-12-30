@@ -4,24 +4,24 @@
   "baseline_commit": "d0daea4",
   "upstream_pin": "df2c3ff3002cd8af4c914c7fe4ee21379a5210d3",
   "summary": {
-    "total_adjudicated_env_vars": 547,
-    "collapsed_env_vars": 434,
+    "total_adjudicated_env_vars": 559,
+    "collapsed_env_vars": 446,
     "retained_env_vars": 113,
     "action_breakdown": {
       "BACKEND_SPLIT_DEFAULT": 44,
-      "CASCADE_STRIP_OFF": 8,
+      "CASCADE_STRIP_OFF": 15,
       "CONSOLIDATE_ALIAS": 1,
       "KEEP_DIAG_TRACE": 33,
       "KEEP_FUNCTIONAL_CONFIG": 35,
       "KEEP_REGIME_CONFIG": 45,
       "MAKE_UNCONDITIONAL_ON": 128,
       "MAKE_UNCONDITIONAL_VAL": 25,
-      "STRIP_LOSER_OFF": 228
+      "STRIP_LOSER_OFF": 233
     },
-    "whole_files_archived": 10,
+    "whole_files_archived": 12,
     "inline_bundles_archived": 6,
-    "retired_tests_archived": 345,
-    "archive_coverage": "434/434"
+    "retired_tests_archived": 347,
+    "archive_coverage": "446/446"
   },
   "whole_files": [
     {
@@ -104,6 +104,42 @@
       "lines": 148,
       "reason": "Retired 8-thread GDN head32 kernel prototype (regressed vs 32T/64T/staged production paths).",
       "related_vars": []
+    },
+    {
+      "original_path": "features/turboquant-kv/src/qsa_compress.hip",
+      "archive_path": "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip",
+      "sha256": "9d2708abe0d2612a18895ced1e1bebc229d2fc719a20090c494908219de9d4ea",
+      "bytes": 106362,
+      "lines": 2834,
+      "reason": "Retired row-preserving QSA idx_pool (scb/q8/q4/hybrid) and KV (scb_q8/scb_q4) compression kernels (empirically regressed on 2x MTT S80 PP=2 Qwen4-35B-A3B vs native MUSA tiled QSA scorer + SAW4k4v + MUSA graphs).",
+      "related_vars": [
+        "HERD_QSA_COMPRESS_IDX",
+        "HERD_QSA_COMPRESS_KV",
+        "HERD_QSA_COMPRESS_SEGMENT",
+        "HERD_QSA_COMPRESS_TAIL",
+        "HERD_QSA_IDX_RANK",
+        "HERD_QSA_IDX_NOPE_RANK",
+        "HERD_QSA_KV_RANK_K",
+        "HERD_QSA_KV_RANK_V"
+      ]
+    },
+    {
+      "original_path": "features/turboquant-kv/include/qsa_compress_gpu.hpp",
+      "archive_path": "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress_gpu.hpp",
+      "sha256": "5411e2c45703549a6b89bcc4dfd3a032ec1d0e75876f19c19b9e6787c225d962",
+      "bytes": 4597,
+      "lines": 211,
+      "reason": "Retired row-preserving QSA idx_pool/KV compression header (empirically regressed on 2x MTT S80 PP=2 Qwen4-35B-A3B: idx -10.5%..-21.1% prefill / -7.7%..-22.4% decode; kv 4.25x-5.07x slower and +12..+14 MiB peak VRAM).",
+      "related_vars": [
+        "HERD_QSA_COMPRESS_IDX",
+        "HERD_QSA_COMPRESS_KV",
+        "HERD_QSA_COMPRESS_SEGMENT",
+        "HERD_QSA_COMPRESS_TAIL",
+        "HERD_QSA_IDX_RANK",
+        "HERD_QSA_IDX_NOPE_RANK",
+        "HERD_QSA_KV_RANK_K",
+        "HERD_QSA_KV_RANK_V"
+      ]
     },
     {
       "original_path": "features/turboquant-kv/include/qsa_sibling_tree.hpp",
@@ -602,17 +638,20 @@
     {
       "archive_path": "materials/stripped-perf-variants/inline-variants/turboquant-kv/turboquant_stripped_variants.inc",
       "feature": "turboquant-kv",
-      "sha256": "515af9e2a17e20490afe88ae0130a3e7093a3ee6e6b870243828b7c51cb4cc43",
-      "bytes": 103304,
-      "lines": 2122,
-      "marker_count": 46,
-      "covered_vars_count": 34,
+      "sha256": "cac0b02d0e360c5add00c7cfdd99debc26b6c5fbe5556058bfba95652f47a5ea",
+      "bytes": 208584,
+      "lines": 4009,
+      "marker_count": 52,
+      "covered_vars_count": 40,
       "covered_vars": [
         "HERD_B1_VMM_MOVE",
         "HERD_BFLA_RD_COMP",
         "HERD_BFLA_RD_TAU",
         "HERD_GDN_INT8_EF_MP",
+        "HERD_HACHI_AGGRESSIVE",
         "HERD_HACHI_EB_RATIO",
+        "HERD_HACHI_PREFILL_SEGMENT",
+        "HERD_HACHI_PREFILL_TAIL",
         "HERD_MUSA_IMMA_ATTN",
         "HERD_MUSA_QSA_256T_DUAL",
         "HERD_MUSA_QSA_5IN1",
@@ -636,6 +675,9 @@
         "HERD_MUSA_QSA_SPLIT_COLDHOT",
         "HERD_MUSA_QSA_SPLIT_WAVECAP",
         "HERD_MUSA_WO_PERHEAD128",
+        "HERD_QSA_COMPRESS_IDX",
+        "HERD_QSA_COMPRESS_KV",
+        "HERD_QWEN4_VMM_PROD",
         "HERD_ROCM_B1_VMM_MOVE",
         "HERD_ROCM_QSA_FP16_DIRECT1_MAX",
         "HERD_ROCM_QSA_SPLIT_STEP",
@@ -3031,6 +3073,14 @@
       "lines": 696
     },
     {
+      "original_path": "features/turboquant-kv/tests/cuda/b2_segmented_hachi_cuda_test.cu",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/b2_segmented_hachi_cuda_test.cu",
+      "feature": "turboquant-kv",
+      "sha256": "8699a7d9bb7f3c8605a079be611915b102647b95ecbc60be51353f12c33a16a3",
+      "bytes": 34372,
+      "lines": 678
+    },
+    {
       "original_path": "features/turboquant-kv/tests/musa_campaign3_qsa_sibling_tree_test.py",
       "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_campaign3_qsa_sibling_tree_test.py",
       "feature": "turboquant-kv",
@@ -3391,6 +3441,14 @@
       "lines": 989
     },
     {
+      "original_path": "features/turboquant-kv/tests/cuda/qsa_compress_cuda_test.cu",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/qsa_compress_cuda_test.cu",
+      "feature": "turboquant-kv",
+      "sha256": "5d1fb00d9259dba161bf94dacfba64a4f2234449ec082a6d410d6c90212b43a9",
+      "bytes": 43766,
+      "lines": 887
+    },
+    {
       "original_path": "features/turboquant-kv/tests/rocm_wave_r1a_qsa_fp16_test.py",
       "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/rocm_wave_r1a_qsa_fp16_test.py",
       "feature": "turboquant-kv",
@@ -3482,6 +3540,19 @@
       ]
     },
     {
+      "env_var": "HERD_HACHI_AGGRESSIVE",
+      "action": "STRIP_LOSER_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/src/hachi_attention.hip"
+      ],
+      "reason": "S80 GPU 0 16K bench: eb_keep=0.10 dropped cosine 0.74486->0.59663 (-0.148) for only 5.0 us (0.8%) decode gain vs r32/r32/eb20; winning fast_r32 decode kernels stay branchlessly active via retained HERD_HACHI_RANK=32",
+      "archive_paths": [
+        "materials/stripped-perf-variants/inline-variants/turboquant-kv/turboquant_stripped_variants.inc"
+      ]
+    },
+    {
       "env_var": "HERD_HACHI_EB_RATIO",
       "action": "CONSOLIDATE_ALIAS",
       "target_default": "HERD_HACHI_EB_KEEP",
@@ -3490,6 +3561,37 @@
         "features/turboquant-kv/src/hachi_attention.hip"
       ],
       "reason": "Legacy alias of HERD_HACHI_EB_KEEP (remove alias, update 5 test/tool refs)",
+      "archive_paths": [
+        "materials/stripped-perf-variants/inline-variants/turboquant-kv/turboquant_stripped_variants.inc"
+      ]
+    },
+    {
+      "env_var": "HERD_HACHI_PREFILL_SEGMENT",
+      "action": "STRIP_LOSER_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/include/attention_gpu.hpp",
+        "features/turboquant-kv/include/hachi_gpu.hpp",
+        "features/turboquant-kv/src/attention_overhaul.hip",
+        "features/turboquant-kv/src/hachi_attention.hip",
+        "features/turboquant-kv/src/seams_cuda.cpp"
+      ],
+      "reason": "S80 GPU 0 16K bench: seg2x8k decode 34.88-35.91 ms vs 0.62-0.91 ms monolithic (39.7x-56.0x slower), eval_sealed_prefill_partials(nq=512) 1974.68 ms/chunk/layer (~25x slower prefill), and bypassed on all 11 Qwen4-35B-A3B QSA layers",
+      "archive_paths": [
+        "materials/stripped-perf-variants/inline-variants/turboquant-kv/turboquant_stripped_variants.inc"
+      ]
+    },
+    {
+      "env_var": "HERD_HACHI_PREFILL_TAIL",
+      "action": "CASCADE_STRIP_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/include/hachi_gpu.hpp",
+        "features/turboquant-kv/src/hachi_attention.hip"
+      ],
+      "reason": "Child tail-length knob of stripped HERD_HACHI_PREFILL_SEGMENT",
       "archive_paths": [
         "materials/stripped-perf-variants/inline-variants/turboquant-kv/turboquant_stripped_variants.inc"
       ]
@@ -7101,6 +7203,143 @@
       "reason": "README \u00a74 & HANDOFF: verified PASS on Sage/Qwen4/CUDA/ROCm, zero downside",
       "archive_paths": [
         "materials/stripped-perf-variants/inline-variants/aux/aux_stripped_variants.inc"
+      ]
+    },
+    {
+      "env_var": "HERD_QSA_COMPRESS_IDX",
+      "action": "STRIP_LOSER_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/include/qsa_compress_gpu.hpp",
+        "features/turboquant-kv/src/qsa_compress.hip",
+        "features/turboquant-kv/src/seams_cuda.cpp"
+      ],
+      "reason": "2x S80 PP=2 Qwen4-35B-A3B (20K/32K): all 4 IdxBank modes (scb/q8/q4/hybrid) regress prefill -10.5%..-21.1% (461.9 vs 585.8 t/s at 32K) and w=1 decode -7.7%..-22.4% (18.73 vs 21.89 t/s at 32K) by bypassing native tiled MUSA QSA scorer, saving only 3-26 MiB peak VRAM",
+      "archive_paths": [
+        "materials/stripped-perf-variants/inline-variants/turboquant-kv/turboquant_stripped_variants.inc",
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress_gpu.hpp",
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip"
+      ]
+    },
+    {
+      "env_var": "HERD_QSA_COMPRESS_KV",
+      "action": "STRIP_LOSER_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/include/qsa_compress_gpu.hpp",
+        "features/turboquant-kv/src/qsa_compress.hip",
+        "features/turboquant-kv/src/seams_cuda.cpp"
+      ],
+      "reason": "2x S80 PP=2 Qwen4-35B-A3B (20K/32K): both KvBank modes (scb_q8/scb_q4) regress prefill 4.25x-4.94x (host SVD round-trips) and decode 3.06x-5.07x (breaks MUSA graphs and native attend_saw4_selected_hot_tail_musa) while increasing peak GPU0 VRAM +12..+14 MiB",
+      "archive_paths": [
+        "materials/stripped-perf-variants/inline-variants/turboquant-kv/turboquant_stripped_variants.inc",
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress_gpu.hpp",
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip"
+      ]
+    },
+    {
+      "env_var": "HERD_QSA_COMPRESS_SEGMENT",
+      "action": "CASCADE_STRIP_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/include/qsa_compress_gpu.hpp",
+        "features/turboquant-kv/src/qsa_compress.hip"
+      ],
+      "reason": "Child segment-size knob of stripped HERD_QSA_COMPRESS_IDX / HERD_QSA_COMPRESS_KV",
+      "archive_paths": [
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress_gpu.hpp",
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip"
+      ]
+    },
+    {
+      "env_var": "HERD_QSA_COMPRESS_TAIL",
+      "action": "CASCADE_STRIP_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/include/qsa_compress_gpu.hpp",
+        "features/turboquant-kv/src/qsa_compress.hip"
+      ],
+      "reason": "Child live-tail knob of stripped HERD_QSA_COMPRESS_IDX / HERD_QSA_COMPRESS_KV",
+      "archive_paths": [
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress_gpu.hpp",
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip"
+      ]
+    },
+    {
+      "env_var": "HERD_QSA_IDX_NOPE_RANK",
+      "action": "CASCADE_STRIP_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/include/qsa_compress_gpu.hpp",
+        "features/turboquant-kv/src/qsa_compress.hip"
+      ],
+      "reason": "Child NoPE-rank knob of stripped HERD_QSA_COMPRESS_IDX",
+      "archive_paths": [
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress_gpu.hpp",
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip"
+      ]
+    },
+    {
+      "env_var": "HERD_QSA_IDX_RANK",
+      "action": "CASCADE_STRIP_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/include/qsa_compress_gpu.hpp",
+        "features/turboquant-kv/src/qsa_compress.hip"
+      ],
+      "reason": "Child rank knob of stripped HERD_QSA_COMPRESS_IDX",
+      "archive_paths": [
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress_gpu.hpp",
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip"
+      ]
+    },
+    {
+      "env_var": "HERD_QSA_KV_RANK_K",
+      "action": "CASCADE_STRIP_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/include/qsa_compress_gpu.hpp",
+        "features/turboquant-kv/src/qsa_compress.hip"
+      ],
+      "reason": "Child K-rank knob of stripped HERD_QSA_COMPRESS_KV",
+      "archive_paths": [
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress_gpu.hpp",
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip"
+      ]
+    },
+    {
+      "env_var": "HERD_QSA_KV_RANK_V",
+      "action": "CASCADE_STRIP_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/include/qsa_compress_gpu.hpp",
+        "features/turboquant-kv/src/qsa_compress.hip"
+      ],
+      "reason": "Child V-rank knob of stripped HERD_QSA_COMPRESS_KV",
+      "archive_paths": [
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress_gpu.hpp",
+        "materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip"
+      ]
+    },
+    {
+      "env_var": "HERD_QWEN4_VMM_PROD",
+      "action": "STRIP_LOSER_OFF",
+      "target_default": "0",
+      "evidence_source": "musa",
+      "original_files": [
+        "features/turboquant-kv/src/seams_cuda.cpp"
+      ],
+      "reason": "2x S80 PP=2 Qwen4-35B-A3B (20K/32K): adds -0.8%..-2.0% prefill overhead (580.9 vs 585.8 t/s at 32K) and -5.4% w=8 decode (31.65 vs 33.46 t/s) while saving 0 MiB VRAM without losing compression punching",
+      "archive_paths": [
+        "materials/stripped-perf-variants/inline-variants/turboquant-kv/turboquant_stripped_variants.inc"
       ]
     },
     {

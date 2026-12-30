@@ -487,6 +487,7 @@ struct ImmaQsaMixedPrepDesc {
     const long long* at = nullptr;
     uint16_t* hot_k = nullptr;
     uint16_t* hot_v = nullptr;
+    int idx_pool_fmt = 0;
 };
 
 bool imma_qsa_mixed_prep_rN(const ImmaQsaMixedPrepDesc& d, void* stream);

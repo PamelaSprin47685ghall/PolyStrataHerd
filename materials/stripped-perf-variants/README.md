@@ -18,26 +18,26 @@ consolidation of `PolyStrataHerd`.
 
 | Metric | Count |
 | --- | ---: |
-| Total audited production env vars | 547 |
-| Collapsed into single-branch production defaults | 434 |
+| Total audited production env vars | 559 |
+| Collapsed into single-branch production defaults | 446 |
 | Retained runtime / functional / diagnostic switches | 113 |
-| Retired whole source/header files archived (`whole-files/`) | 10 |
+| Retired whole source/header files archived (`whole-files/`) | 12 |
 | Verbatim inline variant bundles archived (`inline-variants/`) | 6 |
-| Switch-coupled unwired tests archived (`retired-tests/`) | 345 |
-| Archive coverage of collapsed env vars | `434/434` |
+| Switch-coupled unwired tests archived (`retired-tests/`) | 347 |
+| Archive coverage of collapsed env vars | `446/446` |
 
 ### Adjudication Action Breakdown
 
 | Action | Count | Meaning |
 | --- | ---: | --- |
-| `STRIP_LOSER_OFF` | 228 | Loser/regressed/falsified/retired opt-in branch stripped and archived; winning OFF path kept. |
+| `STRIP_LOSER_OFF` | 233 | Loser/regressed/falsified/retired opt-in branch stripped and archived; winning OFF path kept. |
 | `MAKE_UNCONDITIONAL_ON` | 128 | Verified dominant ON optimization folded unconditionally; fallback branch archived. |
 | `KEEP_REGIME_CONFIG` | 45 | Retained workload/precision/memory-regime configuration switch (routed through `<herd/env.hpp>` where core-linked). |
 | `BACKEND_SPLIT_DEFAULT` | 44 | Compile-time backend split (`#if defined(__MUSA_BUILD__)` / `#if defined(STRATA_USE_HIP)`) with zero runtime `getenv`. |
 | `KEEP_FUNCTIONAL_CONFIG` | 35 | Retained topology/runtime/feature-enablement configuration switch. |
 | `KEEP_DIAG_TRACE` | 33 | Retained diagnostic, tracing, profiling, or logit-dump switch. |
 | `MAKE_UNCONDITIONAL_VAL` | 25 | Verified optimal numeric constant locked directly in code; env parser archived. |
-| `CASCADE_STRIP_OFF` | 8 | Child knob/diagnostic of a stripped parent subsystem removed alongside its parent. |
+| `CASCADE_STRIP_OFF` | 15 | Child knob/diagnostic of a stripped parent subsystem removed alongside its parent. |
 | `CONSOLIDATE_ALIAS` | 1 | Deprecated alias (`HERD_HACHI_EB_RATIO`) consolidated onto its canonical name (`HERD_HACHI_EB_KEEP`). |
 
 ## Directory Layout
@@ -46,16 +46,16 @@ consolidation of `PolyStrataHerd`.
 materials/stripped-perf-variants/
 ├── README.md                 # This provenance guide
 ├── manifest.json             # Complete SHA256 + per-switch provenance ledger
-├── whole-files/              # 10 retired whole source/header files (verbatim copies)
+├── whole-files/              # 12 retired whole source/header files (verbatim copies)
 │   ├── grouped-moe/          # DFlash-2, legacy Wave E TP2, MTP top2 tree, CDM graph
 │   ├── leapquant-v3/         # Retired 8-thread GDN head32 prototype
-│   └── turboquant-kv/        # Retired softopt, SAW K6V2, QSA sibling tree headers
+│   └── turboquant-kv/        # Retired softopt, SAW K6V2, QSA sibling tree, QSA compress
 ├── inline-variants/          # 6 verbatim .inc bundles of stripped inline branches & dead kernels
 │   ├── aux/
 │   ├── grouped-moe/
 │   ├── leapquant-v3/
 │   └── turboquant-kv/
-└── retired-tests/            # 345 switch-coupled unwired historical wave tests
+└── retired-tests/            # 347 switch-coupled unwired historical wave tests
 ```
 
 ## Archived Whole Files (`whole-files/`)
@@ -69,6 +69,8 @@ materials/stripped-perf-variants/
 | `features/grouped-moe/src/musa_tp2.hip` | `materials/stripped-perf-variants/whole-files/grouped-moe/musa_tp2.hip` | 73,723 | 1,644 | `86b7deb5244b7a6e` | Retired legacy Wave E MUSA TP2 path; superseded by symmetric PP=2 Tik-Tok (musa_sym_pp.hip). |
 | `features/grouped-moe/src/musa_tp2.hpp` | `materials/stripped-perf-variants/whole-files/grouped-moe/musa_tp2.hpp` | 8,483 | 158 | `9c54608acbf7a93f` | Header for retired legacy Wave E MUSA TP2 path. |
 | `features/leapquant-v3/src/gdn_head32_8t.cuh` | `materials/stripped-perf-variants/whole-files/leapquant-v3/gdn_head32_8t.cuh` | 6,022 | 148 | `93b6951c45d57157` | Retired 8-thread GDN head32 kernel prototype (regressed vs 32T/64T/staged production paths). |
+| `features/turboquant-kv/src/qsa_compress.hip` | `materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip` | 106,362 | 2,834 | `9d2708abe0d2612a` | Retired row-preserving QSA idx_pool (scb/q8/q4/hybrid) and KV (scb_q8/scb_q4) compression kernels (empirically regressed on 2x MTT S80 PP=2 Qwen4-35B-A3B vs native MUSA tiled QSA scorer + SAW4k4v + MUSA graphs). |
+| `features/turboquant-kv/include/qsa_compress_gpu.hpp` | `materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress_gpu.hpp` | 4,597 | 211 | `5411e2c45703549a` | Retired row-preserving QSA idx_pool/KV compression header (empirically regressed on 2x MTT S80 PP=2 Qwen4-35B-A3B: idx -10.5%..-21.1% prefill / -7.7%..-22.4% decode; kv 4.25x-5.07x slower and +12..+14 MiB peak VRAM). |
 | `features/turboquant-kv/include/qsa_sibling_tree.hpp` | `materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_sibling_tree.hpp` | 3,210 | 90 | `2035ff943ce42936` | Retired Campaign 3 QSA sibling-tree speculation attention header (default OFF). |
 | `features/turboquant-kv/include/saw_k6v2_plane.hpp` | `materials/stripped-perf-variants/whole-files/turboquant-kv/saw_k6v2_plane.hpp` | 8,016 | 190 | `a6bbdb398b20f56c` | Retired experimental SAW K6V2 KV plane variant (superseded by SAW4 K4V4). |
 | `features/turboquant-kv/include/softopt_proto_kernels.hpp` | `materials/stripped-perf-variants/whole-files/turboquant-kv/softopt_proto_kernels.hpp` | 33,434 | 796 | `3d1c028e5092340e` | Retired soft-optimization prototype KV attention kernels (default OFF). |
@@ -85,7 +87,7 @@ under `// === <VAR_NAME> (<ACTION>, <ORIGINAL_PATH>:<LINE>) ===` markers.
 | `materials/stripped-perf-variants/inline-variants/grouped-moe/imma_u4_and_asym_stripped_variants.inc` | `grouped-moe` | 129 | 116 | 3,466 | 172,716 | `53b9ce1d25c628ae` |
 | `materials/stripped-perf-variants/inline-variants/grouped-moe/seams_and_sym_stripped_variants.inc` | `grouped-moe` | 199 | 143 | 11,460 | 570,182 | `538b8e1deae36b83` |
 | `materials/stripped-perf-variants/inline-variants/leapquant-v3/leapquant_stripped_variants.inc` | `leapquant-v3` | 60 | 35 | 4,523 | 214,353 | `b4dd7c2cdfbc17df` |
-| `materials/stripped-perf-variants/inline-variants/turboquant-kv/turboquant_stripped_variants.inc` | `turboquant-kv` | 46 | 34 | 2,122 | 103,304 | `515af9e2a17e2049` |
+| `materials/stripped-perf-variants/inline-variants/turboquant-kv/turboquant_stripped_variants.inc` | `turboquant-kv` | 52 | 40 | 4,009 | 208,584 | `cac0b02d0e360c5a` |
 
 ## Retired Unwired Wave Tests (`retired-tests/`)
 
@@ -94,8 +96,8 @@ under `// === <VAR_NAME> (<ACTION>, <ORIGINAL_PATH>:<LINE>) ===` markers.
 | `batch-copy-draft` | 2 |
 | `grouped-moe` | 258 |
 | `leapquant-v3` | 37 |
-| `turboquant-kv` | 48 |
-| **Total** | **345** |
+| `turboquant-kv` | 50 |
+| **Total** | **347** |
 
 ## Critical Hardware-Hazard & Regression Warnings
 
@@ -116,6 +118,12 @@ recorded in `manifest.json`:
 4. **Retired Subsystems (`musa_fast_dflash2.*`, `musa_tp2.*`, `imma_mtp_top2_tree.hpp`, `qsa_sibling_tree.hpp`)**:
    DFlash-2 (24.5% vs 39.1% native MTP acceptance in X69), legacy Wave E TP2 (superseded by
    symmetric PP=2 Tik-Tok), and Campaign 3 sibling-tree/top2-tree prototypes are archived whole.
+5. **Retired Option B2 Segmented HACHI, `HERD_QWEN4_VMM_PROD`, & Row-Preserving QSA Compression (`qsa_compress_gpu.hpp`, `qsa_compress.hip`, `HERD_HACHI_{AGGRESSIVE,PREFILL_SEGMENT,PREFILL_TAIL}`, `HERD_QWEN4_VMM_PROD`, `HERD_QSA_COMPRESS_*`)**:
+   Empirical 2× MTT S80 PP=2 `Qwen4-35B-A3B` (20K/32K) and S80 GPU 0 16K HACHI benchmarks showed:
+   - `HERD_QSA_COMPRESS_IDX` (scb/q8/q4/hybrid) regressed prefill `-10.5%` to `-21.1%` and `w=1` decode `-7.7%` to `-22.4%` by bypassing native tiled MUSA QSA scoring.
+   - `HERD_QSA_COMPRESS_KV` (scb_q8/scb_q4) regressed prefill `4.25×`–`4.94×` (host SVD) and decode `3.06×`–`5.07×` (breaking MUSA graphs) while increasing peak GPU0 VRAM `+12..+14 MiB`.
+   - `HERD_QWEN4_VMM_PROD=1` alone added `-0.8%` to `-2.0%` prefill overhead with `0 MiB` VRAM savings.
+   - `HERD_HACHI_PREFILL_SEGMENT` (`seg2x8k`) regressed decode `39.7×`–`56.0×` (`34.9 ms` vs `0.62 ms` monolithic) and prefill partial eval (`1,974.7 ms/chunk/layer`), and `HERD_HACHI_AGGRESSIVE` (`eb=0.10`) dropped cosine `-0.148` for `0.8%` decode gain. The winning branchless rank-32 kernels (`hachi_decode_{skinny,batched}_factor_r32`, `1.44×` faster decode / `2.06×` faster seal at `r32/r32`) remain active automatically via retained `HERD_HACHI_RANK=32`.
 
 ## Recovery & Inspection Guidance
 

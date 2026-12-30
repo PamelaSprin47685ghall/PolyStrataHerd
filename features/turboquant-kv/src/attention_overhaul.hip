@@ -210,6 +210,31 @@ __device__ __forceinline__ int64_t ov_visible(int64_t pos, int64_t delta, int ca
            pos <= -delta ? 0 : pos + delta;
 }
 
+__device__ __forceinline__ void ov_visible_window(
+    int64_t pos, int64_t delta, int capacity, int window, int ring,
+    int64_t* out_lo, int* out_n) {
+    if (window <= 0 && ring <= 0) {
+        *out_lo = 0;
+        *out_n = int(ov_visible(pos, delta, capacity));
+        return;
+    }
+    int64_t hi = pos + delta;
+    if (hi < 0) hi = 0;
+    if (ring <= 0 && capacity > 0 && hi > int64_t(capacity)) hi = int64_t(capacity);
+    int eff_win = window > 0 ? window : ring;
+    if (ring > 0 && eff_win > ring) eff_win = ring;
+    const int64_t lo = (eff_win > 0 && hi > int64_t(eff_win)) ? (hi - int64_t(eff_win)) : 0;
+    *out_lo = lo;
+    *out_n = int(hi - lo);
+}
+
+__device__ __forceinline__ size_t ov_ring_phys(int64_t logical_pos, int ring) {
+    if (ring <= 0) return size_t(logical_pos);
+    return ((ring & (ring - 1)) == 0)
+        ? size_t(logical_pos & int64_t(ring - 1))
+        : size_t(logical_pos % int64_t(ring));
+}
+
 // A token's first visible key and how many it sees, with the window and the
 // whole-block rule of attend(). last < 0 means "as far as the token goes".
 __device__ __forceinline__ void ov_rows(int64_t pos, int64_t tok, int window, int64_t last,
@@ -1257,7 +1282,7 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
     const uint16_t* __restrict__ vs, float* __restrict__ rec, int kv_heads,
     int64_t pos, int room, int delta, float scale, int splits, int stride, int kh, int split,
     float* tail = nullptr, int main_heads = INT_MAX, const int32_t* __restrict__ sel_ids = nullptr,
-    int heads_per_kv = 8) {
+    int heads_per_kv = 8, int window = 0, int ring = 0) {
     constexpr int Tile = 32;
     __shared__ float weights[Tile][9], shrink[8];
     __shared__ float4 prob[Exact ? 1 : Tile][2];
@@ -1267,7 +1292,13 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
     alignas(16) __shared__ uint4 values[Tile][8];
     __shared__ float value_scale[Tile][2];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int n = Selected ? (room > 0 ? room : 0) : int(ov_visible(pos, delta, room));
+    int64_t lo = 0;
+    int n = 0;
+    if constexpr (Selected) {
+        n = room > 0 ? room : 0;
+    } else {
+        ov_visible_window(pos, delta, room, window, ring, &lo, &n);
+    }
     const int tiles = n > 0 ? (n - 1) / Tile + 1 : 0;
     int first, last;
     if constexpr (Packed) {
@@ -1348,9 +1379,9 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
             const auto* key = reinterpret_cast<const uint4*>(kc);
             const auto* value = reinterpret_cast<const uint4*>(vc);
             if (i0 < count) {
-                const int64_t p0 = Selected ? int64_t(sel_ids[base + i0]) : int64_t(base + i0);
+                const int64_t p0 = Selected ? int64_t(sel_ids[base + i0]) : int64_t(ov_ring_phys(lo + base + i0, ring));
                 const bool pair = i0 + 16 < count;
-                const int64_t p1 = pair ? (Selected ? int64_t(sel_ids[base + i0 + 16]) : int64_t(base + i0 + 16)) : 0;
+                const int64_t p1 = pair ? (Selected ? int64_t(sel_ids[base + i0 + 16]) : int64_t(ov_ring_phys(lo + base + i0 + 16, ring))) : 0;
                 const bool v0_ok = !Selected || p0 >= 0;
                 const bool v1_ok = pair && (!Selected || p1 >= 0);
                 const size_t row0 = v0_ok ? size_t(p0) * kv_heads + kh : 0;
@@ -1362,7 +1393,7 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
             }
             const int d = lane & 3, h = lane >> 2;
             for (int i = wave; i < count; i += 4) {
-                const int64_t kp = Selected ? int64_t(sel_ids[base + i]) : int64_t(base + i);
+                const int64_t kp = Selected ? int64_t(sel_ids[base + i]) : int64_t(ov_ring_phys(lo + base + i, ring));
                 if (Selected && kp < 0) {
                     if (d == 0) weights[i][h] = -INFINITY;
                     continue;
@@ -1392,7 +1423,7 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
                 if (d == 0) weights[i][h] = dot * (Resident ? q_factor : q_step[h]);
             }
         } else for (int i = i0; i < count; i += 16) {
-            const size_t row = size_t(base + i) * kv_heads + kh;
+            const size_t row = ov_ring_phys(lo + base + i, ring) * kv_heads + kh;
             const uint4 x = reinterpret_cast<const uint4*>(kc)[row * 8 + sub];
             const float norm = __half2float(__ushort_as_half(ks[row * 2 + (sub >> 2)]));
 #pragma unroll 1
@@ -1417,11 +1448,11 @@ __device__ __forceinline__ void ov_saw_skinny_scan(
             }
         }
         if constexpr (Exact) for (int i = i0; i < count; i += 16) {
-            const size_t row = size_t(base + i) * kv_heads + kh;
+            const size_t row = ov_ring_phys(lo + base + i, ring) * kv_heads + kh;
             values[i][sub] = reinterpret_cast<const uint4*>(vc)[row * 8 + sub];
         }
         if (tid < count) {
-            const int64_t vp = Selected ? int64_t(sel_ids[base + tid]) : int64_t(base + tid);
+            const int64_t vp = Selected ? int64_t(sel_ids[base + tid]) : int64_t(ov_ring_phys(lo + base + tid, ring));
             if (!Selected || vp >= 0) {
                 const auto* v = vs + (size_t(vp) * kv_heads + kh) * 2;
                 value_scale[tid][0] = __half2float(__ushort_as_half(v[0]));
@@ -1747,7 +1778,8 @@ __device__ __forceinline__ void ov_saw_regq_scan(
     const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
     const uint16_t* __restrict__ vs, float* __restrict__ rec, int kv_heads,
     int64_t pos, int room, int delta, float scale, int splits, int stride, int kh, int split,
-    float* tail = nullptr, int main_heads = INT_MAX, const int32_t* __restrict__ sel_ids = nullptr) {
+    float* tail = nullptr, int main_heads = INT_MAX, const int32_t* __restrict__ sel_ids = nullptr,
+    int window = 0, int ring = 0) {
     // Wave M8-B1: Keep logical Tile=32 softmax chunking (strict 0-ULP bit-exact!) while
     // streaming K/V in 4x8-row SubTile=8 slices so static SMEM drops from 5,568 B -> 2,176 B
     // (mp_21 ELF SMEM 6,080 B -> ~2,696 B <= 3,072 B 4-Cluster cliff!).
@@ -1775,14 +1807,22 @@ __device__ __forceinline__ void ov_saw_regq_scan(
         int split;
         int stride;
         int main_heads;
+        int lo;
+        int ring;
 #if defined(__MUSA_BUILD__)
         alignas(16) float red[128];                // 512 B (0-shfl K-dot scratch; offset by -512 B implicit shfl SMEM)
 #endif
-    } s_args;                                      //    84 B -> 2,388 B total (<= 2,400 B cliff)
+    } s_args;                                      //    92 B (fits in 96 B align-16 pad -> 0 extra SMEM)
 
     const int tid = int(threadIdx.x);
     if (tid == 0) {
-        const int n = Selected ? (room > 0 ? room : 0) : int(ov_visible(pos, delta, room));
+        int64_t lo64 = 0;
+        int n = 0;
+        if constexpr (Selected) {
+            n = room > 0 ? room : 0;
+        } else {
+            ov_visible_window(pos, delta, room, window, ring, &lo64, &n);
+        }
         const int tiles = n > 0 ? (n - 1) / Tile + 1 : 0;
         const int first = int(int64_t(tiles) * split / splits);
         const int last = int(int64_t(tiles) * (split + 1) / splits);
@@ -1800,6 +1840,8 @@ __device__ __forceinline__ void ov_saw_regq_scan(
         s_args.split = split;
         s_args.stride = stride;
         s_args.main_heads = main_heads;
+        s_args.lo = int(lo64);
+        s_args.ring = ring;
     }
     __syncthreads();
     const volatile auto& sa = s_args;
@@ -1830,7 +1872,7 @@ __device__ __forceinline__ void ov_saw_regq_scan(
                 const auto* sel_p = reinterpret_cast<const int32_t*>(static_cast<size_t>(sa.sel_ids));
                 uint32_t ksum_part = 0u;
                 if (i0 < scnt) {
-                    const int64_t p0 = Selected ? int64_t(sel_p[base + sub_off + i0]) : int64_t(base + sub_off + i0);
+                    const int64_t p0 = Selected ? int64_t(sel_p[base + sub_off + i0]) : int64_t(ov_ring_phys(int64_t(sa.lo) + base + sub_off + i0, sa.ring));
                     const bool ok0 = !Selected || p0 >= 0;
                     const size_t row0 = ok0 ? size_t(p0) * kvh + kh_l : 0;
                     const auto* key = reinterpret_cast<const uint4*>(static_cast<size_t>(sa.kc));
@@ -1858,7 +1900,7 @@ __device__ __forceinline__ void ov_saw_regq_scan(
 #endif
                 }
                 if (tid < scnt) {
-                    const int64_t kp = Selected ? int64_t(sel_p[base + sub_off + tid]) : int64_t(base + sub_off + tid);
+                    const int64_t kp = Selected ? int64_t(sel_p[base + sub_off + tid]) : int64_t(ov_ring_phys(int64_t(sa.lo) + base + sub_off + tid, sa.ring));
                     const bool ok = !Selected || kp >= 0;
                     valid[sub_off + tid] = ok ? 1u : 0u;
                     if (ok) {
@@ -1984,14 +2026,14 @@ __device__ __forceinline__ void ov_saw_regq_scan(
                 const int kvh = sa.kv_heads, kh_l = sa.kh;
                 const auto* sel_p = reinterpret_cast<const int32_t*>(static_cast<size_t>(sa.sel_ids));
                 if (i0 < scnt) {
-                    const int64_t p0 = Selected ? int64_t(sel_p[base + sub_off + i0]) : int64_t(base + sub_off + i0);
+                    const int64_t p0 = Selected ? int64_t(sel_p[base + sub_off + i0]) : int64_t(ov_ring_phys(int64_t(sa.lo) + base + sub_off + i0, sa.ring));
                     const bool ok0 = !Selected || p0 >= 0;
                     const size_t row0 = ok0 ? size_t(p0) * kvh + kh_l : 0;
                     const auto* value = reinterpret_cast<const uint4*>(static_cast<size_t>(sa.vc));
                     sk[i0][sub] = ok0 ? value[row0 * 8 + sub] : uint4{};
                 }
                 if (tid < scnt) {
-                    const int64_t vp = Selected ? int64_t(sel_p[base + sub_off + tid]) : int64_t(base + sub_off + tid);
+                    const int64_t vp = Selected ? int64_t(sel_p[base + sub_off + tid]) : int64_t(ov_ring_phys(int64_t(sa.lo) + base + sub_off + tid, sa.ring));
                     if (!Selected || vp >= 0) {
                         const auto* vsp = reinterpret_cast<const uint16_t*>(static_cast<size_t>(sa.vs)) +
                                           (size_t(vp) * kvh + kh_l) * 2;
@@ -2069,7 +2111,8 @@ __device__ __forceinline__ void ov_saw_regq_scan_256t_dual(
     const uint16_t* __restrict__ ks, const uint8_t* __restrict__ vc,
     const uint16_t* __restrict__ vs, float* __restrict__ rec, int kv_heads,
     int64_t pos, int room, int delta, float scale, int splits, int stride, int kh, int split,
-    float* tail = nullptr, int main_heads = INT_MAX, const int32_t* __restrict__ sel_ids = nullptr) {
+    float* tail = nullptr, int main_heads = INT_MAX, const int32_t* __restrict__ sel_ids = nullptr,
+    int window = 0, int ring = 0) {
     constexpr int Tile = 32;
     constexpr int SubTile = 8;
     alignas(16) __shared__ uint4 sk[SubTile][8];   // 1,024 B
@@ -2079,16 +2122,22 @@ __device__ __forceinline__ void ov_saw_regq_scan_256t_dual(
     __shared__ uint8_t valid[Tile];                //    32 B
     __shared__ struct {
         uintptr_t query, kc, ks, vc, vs, rec, tail, sel_ids;
-        int begin, end, kv_heads, kh, split, stride, main_heads;
+        int begin, end, kv_heads, kh, split, stride, main_heads, lo, ring;
         float scale;
-    } s_args;                                      //    96 B -> 2,272 B raw SMEM
+    } s_args;                                      //   104 B -> 2,280 B raw SMEM
 
     const int tid = int(threadIdx.x);
     const int vg = tid >> 7;
     const int t128 = tid & 127;
 
     if (tid == 0) {
-        const int n = Selected ? (room > 0 ? room : 0) : int(ov_visible(pos, delta, room));
+        int64_t lo64 = 0;
+        int n = 0;
+        if constexpr (Selected) {
+            n = room > 0 ? room : 0;
+        } else {
+            ov_visible_window(pos, delta, room, window, ring, &lo64, &n);
+        }
         const int tiles = n > 0 ? (n - 1) / Tile + 1 : 0;
         const int first = int(int64_t(tiles) * split / splits);
         const int last = int(int64_t(tiles) * (split + 1) / splits);
@@ -2107,6 +2156,8 @@ __device__ __forceinline__ void ov_saw_regq_scan_256t_dual(
         s_args.split = split;
         s_args.stride = stride;
         s_args.main_heads = main_heads;
+        s_args.lo = int(lo64);
+        s_args.ring = ring;
         s_args.scale = scale;
     }
     __syncthreads();
@@ -2129,14 +2180,14 @@ __device__ __forceinline__ void ov_saw_regq_scan_256t_dual(
                 const int sub = t128 & 7;
                 const int i0 = t128 >> 3;
                 if (vg == 0 && i0 < scnt) {
-                    const int64_t p0 = Selected ? int64_t(sel_p[base + sub_off + i0]) : int64_t(base + sub_off + i0);
+                    const int64_t p0 = Selected ? int64_t(sel_p[base + sub_off + i0]) : int64_t(ov_ring_phys(int64_t(sa.lo) + base + sub_off + i0, sa.ring));
                     const bool ok0 = !Selected || p0 >= 0;
                     const size_t row0 = ok0 ? size_t(p0) * kvh + kh_l : 0;
                     const auto* key = reinterpret_cast<const uint4*>(uintptr_t(sa.kc));
                     sk[i0][sub] = ok0 ? key[row0 * 8 + sub] : uint4{};
                 }
                 if (tid < scnt) {
-                    const int64_t kp = Selected ? int64_t(sel_p[base + sub_off + tid]) : int64_t(base + sub_off + tid);
+                    const int64_t kp = Selected ? int64_t(sel_p[base + sub_off + tid]) : int64_t(ov_ring_phys(int64_t(sa.lo) + base + sub_off + tid, sa.ring));
                     const bool ok = !Selected || kp >= 0;
                     valid[sub_off + tid] = ok ? 1u : 0u;
                     if (ok) {
@@ -2240,14 +2291,14 @@ __device__ __forceinline__ void ov_saw_regq_scan_256t_dual(
                 const int sub = t128 & 7;
                 const int i0 = t128 >> 3;
                 if (vg == 0 && i0 < scnt) {
-                    const int64_t p0 = Selected ? int64_t(sel_p[base + sub_off + i0]) : int64_t(base + sub_off + i0);
+                    const int64_t p0 = Selected ? int64_t(sel_p[base + sub_off + i0]) : int64_t(ov_ring_phys(int64_t(sa.lo) + base + sub_off + i0, sa.ring));
                     const bool ok0 = !Selected || p0 >= 0;
                     const size_t row0 = ok0 ? size_t(p0) * kvh + kh_l : 0;
                     const auto* value = reinterpret_cast<const uint4*>(uintptr_t(sa.vc));
                     sk[i0][sub] = ok0 ? value[row0 * 8 + sub] : uint4{};
                 }
                 if (tid < scnt) {
-                    const int64_t vp = Selected ? int64_t(sel_p[base + sub_off + tid]) : int64_t(base + sub_off + tid);
+                    const int64_t vp = Selected ? int64_t(sel_p[base + sub_off + tid]) : int64_t(ov_ring_phys(int64_t(sa.lo) + base + sub_off + tid, sa.ring));
                     if (!Selected || vp >= 0) {
                         const auto* vsp = reinterpret_cast<const uint16_t*>(uintptr_t(sa.vs)) + (size_t(vp) * kvh + kh_l) * 2;
                         sks[tid][0] = __half2float(__ushort_as_half(vsp[0]));
@@ -4961,14 +5012,16 @@ template<bool ColdDp4a = false>
 __global__ void __launch_bounds__(128, 8) ov_saw_skinny_window(
     const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
     const uint16_t* vs, float* rec, int heads, int kv_heads, int64_t pos, const long long* at,
-    int room, int first, int tokens, bool whole, float scale, int splits, int stride) {
+    int room, int first, int tokens, bool whole, float scale, int splits, int stride,
+    int window = 0, int ring = 0) {
     const int t = int(blockIdx.z);
     if (t >= tokens) return;
     const size_t q_off = size_t(first + t) * size_t(heads) * 256u;
     const size_t r_off = size_t(t) * size_t(heads) * size_t(stride);
     const int delta = whole ? (first + tokens) : (first + t + 1);
     ov_saw_regq_scan<false, ColdDp4a>(query + q_off, kc, ks, vc, vs, rec + r_off, kv_heads,
-        at ? *at : pos, room, delta, scale, splits, stride, blockIdx.x, blockIdx.y);
+        at ? *at : pos, room, delta, scale, splits, stride, blockIdx.x, blockIdx.y,
+        nullptr, INT_MAX, nullptr, window, ring);
 }
 #endif
 
@@ -4976,13 +5029,16 @@ template<bool Exact, bool ColdDp4a = false>
 __global__ void __launch_bounds__(128, 8) ov_saw_skinny(
     const float* query, const uint8_t* kc, const uint16_t* ks, const uint8_t* vc,
     const uint16_t* vs, float* rec, int kv_heads, int64_t pos, const long long* at,
-    int room, int delta, float scale, int splits, int stride) {
+    int room, int delta, float scale, int splits, int stride,
+    int window = 0, int ring = 0) {
 #if defined(__MUSA_BUILD__)
     ov_saw_regq_scan<false, ColdDp4a>(query, kc, ks, vc, vs, rec, kv_heads,
-        at ? *at : pos, room, delta, scale, splits, stride, blockIdx.x, blockIdx.y);
+        at ? *at : pos, room, delta, scale, splits, stride, blockIdx.x, blockIdx.y,
+        nullptr, INT_MAX, nullptr, window, ring);
 #else
     ov_saw_skinny_scan<Exact>(query, kc, ks, vc, vs, rec, kv_heads,
-        at ? *at : pos, room, delta, scale, splits, stride, blockIdx.x, blockIdx.y);
+        at ? *at : pos, room, delta, scale, splits, stride, blockIdx.x, blockIdx.y,
+        nullptr, INT_MAX, nullptr, 8, window, ring);
 #endif
 }
 
@@ -5773,6 +5829,49 @@ __global__ void ov_saw_selected_merge(const float* rec, float* out, int heads, i
         ph128_out, heads, ph128_total_rows, row_idx);
 }
 
+#if defined(__MUSA_BUILD__)
+template<bool ColdDp4a = false, bool Cold16Fast = false>
+__global__ void __launch_bounds__(128, 8) ov_saw_selected_seqs(
+    Saw4SelectedSeqs seqs, int heads, int kv_heads, int width, int splits, float scale) {
+    (void)Cold16Fast;
+    const int q_idx = int(blockIdx.z);
+    const int slot = q_idx / width;
+    const int token = q_idx % width;
+    if (slot >= seqs.n) return;
+    const auto& row = seqs.row[slot];
+    if (token >= row.tokens || row.capacity <= 0) return;
+    const int32_t cnt = row.counts[token];
+    const int visible = cnt < 0 ? 0 : (cnt > row.capacity ? row.capacity : cnt);
+    const int32_t* tok_ids = row.ids + size_t(token) * size_t(row.capacity);
+    ov_saw_regq_scan<true, ColdDp4a>(
+        row.q + size_t(token) * size_t(heads) * 256u,
+        reinterpret_cast<const uint8_t*>(row.k_codes), row.k_scales,
+        row.v_blocks, row.v_scales,
+        row.score + size_t(token) * size_t(heads) * size_t(row.score_stride),
+        kv_heads, 0, visible, visible, scale, splits, row.score_stride,
+        blockIdx.x, blockIdx.y, nullptr, INT_MAX, tok_ids);
+}
+
+template<int Parts, int Workers = Parts>
+__global__ void __launch_bounds__(128, 4) ov_saw_selected_merge_seqs(
+    Saw4SelectedSeqs seqs, int heads, int width, int splits,
+    void* ph128_out = nullptr, int ph128_total_rows = 0) {
+    const int q_idx = int(blockIdx.y);
+    const int slot = q_idx / width;
+    const int token = q_idx % width;
+    if (slot >= seqs.n) return;
+    const auto& row = seqs.row[slot];
+    if (token >= row.tokens || row.capacity <= 0) return;
+    const int row_idx = row.row_base + token;
+    ov_saw_skinny_merge_row<Parts, Workers>(
+        row.score + size_t(token) * size_t(heads) * size_t(row.score_stride),
+        row.out + size_t(token) * size_t(heads) * 256u,
+        row.score_stride, splits, blockIdx.x,
+        row.qg_gate ? (row.qg_gate + size_t(token) * size_t(heads) * 512u) : nullptr,
+        ph128_out, heads, ph128_total_rows, row_idx);
+}
+#endif
+
 __host__ __device__ int saw_splits(int room, int capacity) {
     const int requested = (room - 1) / 64 + 1;
     const int capped = requested < kSkinnySplits ? requested : kSkinnySplits;
@@ -5832,12 +5931,12 @@ __global__ __launch_bounds__(128, 8) void ov_saw_skinny_seqs(Rows seqs, int kv_h
     ov_saw_regq_scan<false, ColdDp4a>(row.q + size_t(r * heads) * 256,
         reinterpret_cast<const uint8_t*>(row.k_codes), row.k_scales,
         row.v_blocks, row.v_scales, records, kv_heads, *row.at, room, r + 1, scale,
-        splits, stride, kh, split, tail, main);
+        splits, stride, kh, split, tail, main, nullptr, row.window, row.ring);
 #else
     ov_saw_skinny_scan<false, true, Packed>((Packed ? row.out : row.q) + size_t(r * heads) * 256,
         reinterpret_cast<const uint8_t*>(row.k_codes), row.k_scales,
         row.v_blocks, row.v_scales, records, kv_heads, *row.at, room, r + 1, scale,
-        splits, stride, kh, split, tail, main);
+        splits, stride, kh, split, tail, main, nullptr, 8, row.window, row.ring);
 #endif
 }
 
@@ -5859,7 +5958,7 @@ __global__ __launch_bounds__(256, 4) void ov_saw_skinny_seqs_256t_dual(Rows seqs
     ov_saw_regq_scan_256t_dual<false>(row.q + size_t(r * heads) * 256,
         reinterpret_cast<const uint8_t*>(row.k_codes), row.k_scales,
         row.v_blocks, row.v_scales, records, kv_heads, *row.at, room, r + 1, scale,
-        splits, stride, kh, split, tail, main);
+        splits, stride, kh, split, tail, main, nullptr, row.window, row.ring);
 }
 #endif
 
@@ -6017,18 +6116,22 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
                      int64_t pos, int tokens, bool whole, float scale, void* stream,
                      bool q8_values, float* score, int score_stride,
                      const long long* at, int max_keys, int chunk, int first,
-                     const uint16_t* v_scales, KvCodec eff, bool exact_saw = false) {
+                     const uint16_t* v_scales, KvCodec eff, bool exact_saw = false,
+                     int window = 0, int ring = 0) {
     const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int cid = int(eff);
     const bool is_saw4 = (eff == KvCodec::kSaw4K4V);
     const bool skip_wht = q8_values;
-    if (is_saw4 && heads == kv_heads * 8 && tokens <= 8) {
+    if (is_saw4 && heads == kv_heads * 8 && (tokens <= 8 || window > 0 || ring > 0)) {
+        const int eff_win = (window > 0 && ring > 0) ? std::min(window, ring) : (window > 0 ? window : ring);
         const int room = at ? max_keys : (max_keys > 0 ? max_keys : int(pos + tokens));
-        const int bound = at ? room : int(pos + tokens);
+        int bound = at ? room : int(pos + tokens);
+        if (eff_win > 0 && bound > eff_win) bound = eff_win;
+        if (bound < 1) bound = 1;
 #if defined(__MUSA_BUILD__)
         // Wave J3 + Wave N2: Single batched launch pair for multi-row speculative windows (tokens in 2..8).
         const bool cold_dp4a = ov_musa_qsa_cold_dp4a_enabled();
-        if (tokens >= 2) {
+        if (tokens >= 2 && tokens <= 8) {
             const int skinny_splits = std::min({kSkinnySplits, (bound - 1) / 64 + 1,
                                                 score_stride / (tokens * kRecord)});
             if (skinny_splits >= 1) {
@@ -6037,12 +6140,12 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
                     ov_saw_skinny_window<true><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
                         query, reinterpret_cast<const uint8_t*>(k_codes), k_scales,
                         v_blocks, v_scales, score, heads, kv_heads, pos, at, room,
-                        first, tokens, whole, scale, skinny_splits, rec_stride);
+                        first, tokens, whole, scale, skinny_splits, rec_stride, window, ring);
                 else
                     ov_saw_skinny_window<false><<<dim3(kv_heads, skinny_splits, tokens), 128, 0, s>>>(
                         query, reinterpret_cast<const uint8_t*>(k_codes), k_scales,
                         v_blocks, v_scales, score, heads, kv_heads, pos, at, room,
-                        first, tokens, whole, scale, skinny_splits, rec_stride);
+                        first, tokens, whole, scale, skinny_splits, rec_stride, window, ring);
                 if (skinny_splits >= 8)
                     ov_saw_skinny_merge_window<4, 2><<<dim3(heads, tokens), 128, 0, s>>>(
                         score, output, heads, first, rec_stride, skinny_splits);
@@ -6055,7 +6158,7 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
         // ov_saw_split<2/4> require 34-46 KiB SMEM (> 28672 B mp_21 cap); run skinny per token.
         const int max_batch = 1;
 #else
-        const int max_batch = std::min({4, tokens, score_stride / kRecord});
+        const int max_batch = (window > 0 || ring > 0) ? 1 : std::min({4, tokens, score_stride / kRecord});
 #endif
         const int splits = std::min({kMaxSplits, (bound - 1) / 128 + 1,
                                      score_stride / (max_batch * kRecord)});
@@ -6080,13 +6183,13 @@ void ov_launch_split(const float* query, const int8_t* k_codes, const uint16_t* 
                         ov_saw_skinny<decltype(exact)::value, true><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
                             query + offset, reinterpret_cast<const uint8_t*>(k_codes), k_scales,
                             v_blocks, v_scales, score, kv_heads, pos, at, room,
-                            whole ? first + tokens : first + t + 1, scale, skinny_splits, rec_stride);
+                            whole ? first + tokens : first + t + 1, scale, skinny_splits, rec_stride, window, ring);
                     else
 #endif
                         ov_saw_skinny<decltype(exact)::value, false><<<dim3(kv_heads, skinny_splits), 128, 0, s>>>(
                             query + offset, reinterpret_cast<const uint8_t*>(k_codes), k_scales,
                             v_blocks, v_scales, score, kv_heads, pos, at, room,
-                            whole ? first + tokens : first + t + 1, scale, skinny_splits, rec_stride);
+                            whole ? first + tokens : first + t + 1, scale, skinny_splits, rec_stride, window, ring);
                 };
                 // Restored sink-only caches run exact scores; the long-context
                 // path amortizes the packed query transform across keys.
@@ -6369,7 +6472,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
     const int per = heads / kv_heads, width = kv_heads * dim;
     const int groups_per_row = width / 128;
     const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    if ((is_saw4 || group_plan) && half_gemm && !device_plan && !num_spans && !ring) {
+    if ((is_saw4 || group_plan) && half_gemm && !device_plan && !num_spans && (!ring || is_saw4)) {
         // Unlike the legacy qres alias, all three operands share the whole
         // arena. Only the query/output tiles are fixed cost; K, scores and
         // weights divide the remaining storage without unused partitions.
@@ -6398,7 +6501,12 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                 block >= 8 ? block & ~7 : block;
             const int64_t last = whole ? pos + rows - 1 : -1;
             const int64_t p0 = pos + first;
-            const int lo = window > 0 && p0 >= window ? int(p0 - window + 1) : 0;
+            int eff_win = window;
+            if (ring > 0) {
+                const int max_causal_win = (rows < ring) ? (ring - rows + 1) : 1;
+                eff_win = (eff_win > 0) ? std::min(eff_win, max_causal_win) : max_causal_win;
+            }
+            const int64_t lo = (eff_win > 0 && p0 >= eff_win) ? (p0 - eff_win + 1) : 0;
             const int n = group_plan ? group_plan->keys : int((whole ? last + 1 : p0 + c) - lo);
             const int* blocks = group_plan ? group_plan->blocks : nullptr;
             const int wave_blocks = (cols_rows + 3) / 4;
@@ -6410,12 +6518,15 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                     query, q16, nullptr, nullptr, heads, per, cols, first);
             for (int k0 = 0; k0 < n;) {
                 // Align the leading dimension for FP16 weight and KV vectors.
-                const int m = std::min(aligned_block, n - k0);
+                // When ring > 0, split chunks at physical wrap boundaries so each gather stays contiguous in [0, ring).
+                const int64_t key0 = lo + k0;
+                const int phys_key0 = ring > 0 ? int(key0 % ring) : int(key0);
+                const int ring_contig = ring > 0 ? (ring - phys_key0) : (n - k0);
+                const int m = std::min({aligned_block, n - k0, ring_contig});
                 const size_t score_cells = (size_t(m) * cols_rows + 3) & ~size_t(3);
                 auto* kv16 = reinterpret_cast<__half*>(scores + score_cells);
                 auto* weights16 = reuse ? kv16 : kv16 + size_t(m) * width;
                 auto* v16 = reuse ? reinterpret_cast<__half*>(scores) : kv16;
-                const int key0 = lo + k0;
                 // Fuse when V can survive both QK and the softmax writes
                 // without splitting the otherwise identical BLAS tile.
                 const auto v_offset = 2 * (fixed + score_cells) + query_elements +
@@ -6427,23 +6538,23 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                     auto* staged_v = reinterpret_cast<__half*>(score) + v_offset;
                     if (is_saw4) {
                         saw4_prefill_detail::launch_half_gather_kv(kc, k_scales, v_blocks, v_scales,
-                            blocks, kv16, staged_v, kv_heads, m, key0, s);
+                            blocks, kv16, staged_v, kv_heads, m, phys_key0, s);
                     } else {
                         if (is_turbo4)
-                            ov_gather_turbo4_k_half<<<gather_grid, 256, 0, s>>>(kc, blocks, kv16, kv_heads, m, key0);
+                            ov_gather_turbo4_k_half<<<gather_grid, 256, 0, s>>>(kc, blocks, kv16, kv_heads, m, phys_key0);
                         else
-                            ov_gather_q8_k_half<<<gather_grid, 256, 0, s>>>(k_codes, k_scales, blocks, kv16, kv_heads, m, key0);
-                        ov_gather_turbo3_v_half<<<gather_grid, 256, 0, s>>>(v_blocks, blocks, staged_v, kv_heads, m, key0);
+                            ov_gather_q8_k_half<<<gather_grid, 256, 0, s>>>(k_codes, k_scales, blocks, kv16, kv_heads, m, phys_key0);
+                        ov_gather_turbo3_v_half<<<gather_grid, 256, 0, s>>>(v_blocks, blocks, staged_v, kv_heads, m, phys_key0);
                     }
                     v16 = staged_v;
                 } else {
                     if (is_saw4)
                         saw4_prefill_detail::launch_half_gather<true>(kc, k_scales, blocks, kv16,
-                            kv_heads, m, s, key0, blocks != nullptr);
+                            kv_heads, m, s, phys_key0, blocks != nullptr);
                     else if (is_turbo4)
-                        ov_gather_turbo4_k_half<<<gather_grid, 256, 0, s>>>(kc, blocks, kv16, kv_heads, m, key0);
+                        ov_gather_turbo4_k_half<<<gather_grid, 256, 0, s>>>(kc, blocks, kv16, kv_heads, m, phys_key0);
                     else
-                        ov_gather_q8_k_half<<<gather_grid, 256, 0, s>>>(k_codes, k_scales, blocks, kv16, kv_heads, m, key0);
+                        ov_gather_q8_k_half<<<gather_grid, 256, 0, s>>>(k_codes, k_scales, blocks, kv16, kv_heads, m, phys_key0);
                 }
                 bool tiled = false;
 #if defined(STRATA_HIP_ARCHS) && HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 17
@@ -6459,15 +6570,15 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                 if (!tiled) half_gemm(blas, true, m, cols, dim, scale, kv16, dim, int64_t(m) * dim,
                     q16, dim, int64_t(cols) * dim, 0.f, scores, m, int64_t(cols) * m, kv_heads);
                 ov_softmax_block_f32<<<cols_rows, 128, 0, s>>>(scores, m, m, key0, pos,
-                    first, window, c, per, last, top, sum, shrink, k0 == 0, nullptr, nullptr,
+                    first, eff_win, c, per, last, top, sum, shrink, k0 == 0, nullptr, nullptr,
                     k0, false, weights16, blocks);
                 if (k0) ov_scale<<<dim3(1, cols_rows), 256, 0, s>>>(og, shrink, dim);
                 if (!fused) {
                     if (is_saw4)
                         saw4_prefill_detail::launch_half_gather<true>(v_blocks, v_scales, blocks, v16,
-                            kv_heads, m, s, key0, blocks != nullptr);
+                            kv_heads, m, s, phys_key0, blocks != nullptr);
                     else
-                        ov_gather_turbo3_v_half<<<gather_grid, 256, 0, s>>>(v_blocks, blocks, v16, kv_heads, m, key0);
+                        ov_gather_turbo3_v_half<<<gather_grid, 256, 0, s>>>(v_blocks, blocks, v16, kv_heads, m, phys_key0);
                 }
 #if defined(STRATA_HIP_ARCHS) && HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 17
                 if (tiled)
@@ -6504,7 +6615,12 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
                           std::max<size_t>(16, (size_t(8) << 20) / (size_t(heads) * dim * sizeof(float))),
                           rows_cap}));
         const long long p0 = pos + first;
-        const long long lo0 = window > 0 && p0 >= window ? p0 - window + 1 : 0;
+        int eff_win_fb = window;
+        if (ring > 0) {
+            const int max_causal_win = (rows < ring) ? (ring - rows + 1) : 1;
+            eff_win_fb = (eff_win_fb > 0) ? std::min(eff_win_fb, max_causal_win) : max_causal_win;
+        }
+        const long long lo0 = eff_win_fb > 0 && p0 >= eff_win_fb ? p0 - eff_win_fb + 1 : 0;
         const int n_keys = int((whole ? last : p0 + c - 1) - lo0) + 1;
         const size_t cols_rows = size_t(c) * heads;
         float* og = qg32 + cols_rows * dim;
@@ -6616,7 +6732,7 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
 #endif
             }
             ov_softmax_block_f32<<<dim3(unsigned(c * heads)), dim3(128), 0, s>>>(
-                score, m, mp, lo0 + k0, pos, first, window, c, per, last,
+                score, m, mp, lo0 + k0, pos, first, eff_win_fb, c, per, last,
                 top, sum, shrink, first_iter, mapping, retained, k0, !is_saw4);
             if (!first_iter)
                 ov_scale<<<dim3((dim + 255) / 256, unsigned(c * heads)), dim3(256), 0, s>>>(og, shrink, dim);
@@ -6744,7 +6860,8 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
                            int chunk, int score_stride,
                            const long long* at, int max_keys, bool k_turbo4,
                            const uint16_t* v_scales, KvCodec codec, bool exact_saw,
-                           const uint16_t* hot_k, const uint16_t* hot_v) {
+                           const uint16_t* hot_k, const uint16_t* hot_v,
+                           int window, int ring) {
 #if !defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
     if (q8_values) { std::fprintf(stderr, "Q8 values require a diagnostic build\n"); std::abort(); }
 #endif
@@ -6756,7 +6873,7 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
         heads <= 0 || kv_heads <= 0 || dim != 256 || heads % kv_heads != 0 ||
         heads / kv_heads < 1 || heads / kv_heads > kHeadsPerKvMax || score_stride < kRecord ||
         (!at && pos < 0) || (at && max_keys <= 0) ||
-        (!at && max_keys > 0 && int64_t(pos) + tokens > int64_t(max_keys))) {
+        (!at && max_keys > 0 && ring <= 0 && int64_t(pos) + tokens > int64_t(max_keys))) {
         std::fprintf(stderr,
                      "herd::turbo3::attend_split_k_decode: unsupported shape or invalid arguments"
                      " (q=%d k=%d ks=%d v=%d vs=%d o=%d s=%d tok=%d heads=%d kv=%d dim=%d per=%d ss=%d"
@@ -6768,7 +6885,7 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
         std::abort();
     }
 #if defined(__MUSA_BUILD__)
-    if (hot_k && hot_v && is_saw4 && heads == kv_heads * 8 && !q8_values) {
+    if (hot_k && hot_v && is_saw4 && heads == kv_heads * 8 && !q8_values && window <= 0 && ring <= 0) {
         ov_launch_saw4_hot_tail_musa(query, k_codes, k_scales, v_blocks, v_scales,
                                      hot_k, hot_v, output, heads, kv_heads, pos, tokens,
                                      whole, scale, stream, score, score_stride, at, max_keys,
@@ -6781,7 +6898,7 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
 #endif
     ov_launch_split(query, k_codes, k_scales, v_blocks, output, heads, kv_heads, pos, tokens,
                     whole, scale, stream, q8_values, score, score_stride, at, max_keys, chunk, 0,
-                    v_scales, eff, exact_saw);
+                    v_scales, eff, exact_saw, window, ring);
     ov_check("attend_split_k_decode");
 }
 
@@ -6911,14 +7028,14 @@ void attend_seqs_turbo3(const Turbo3Seqs& seqs, int dim, int heads,
                                     row.out, heads, kv_heads, int64_t(room) - row.tokens,
                                     1, false, scale, stream, false, row.score,
                                     std::max(kRecord, row.score_stride / row.tokens),
-                                    row.at, room, 0, t, row.v_scales, eff);
+                                    row.at, room, 0, t, row.v_scales, eff, false, row.window, row.ring);
                 }
                 continue;
             }
             ov_launch_split(row.q, row.k_codes, row.k_scales, row.v_blocks, row.out, heads,
                             kv_heads, int64_t(row.keys) - int64_t(row.tokens), row.tokens, false,
                             scale, stream, false, row.score, row.score_stride, row.at, row.keys,
-                            0, 0, row.v_scales, eff);
+                            0, 0, row.v_scales, eff, false, row.window, row.ring);
         }
         return;
     }
@@ -7409,6 +7526,59 @@ static void ov_launch_saw4_selected_hot_tail_musa(
     }
     if (qg_gate != nullptr && ph128_out != nullptr && out_ph128_done) *out_ph128_done = true;
     ov_check("attend_saw4_selected_hot_tail_musa");
+}
+
+void attend_saw4_selected_seqs_musa(const Saw4SelectedSeqs& seqs, int heads, int kv_heads,
+                                    float scale, void* stream,
+                                    void* ph128_out, int ph128_total_rows,
+                                    bool* out_ph128_done) {
+    if (out_ph128_done) *out_ph128_done = false;
+    if (seqs.n <= 0) return;
+    if (seqs.n > Saw4SelectedSeqs::kMax || heads <= 0 || kv_heads <= 0 || heads != kv_heads * 8)
+        throw std::invalid_argument("SAW4 batched selected attention: invalid shape");
+    int max_cap = 0;
+    int max_width = 0;
+    int max_splits_cap = kSkinnySplits;
+    bool all_qg = (ph128_out != nullptr && ph128_total_rows > 0);
+    for (int s = 0; s < seqs.n; ++s) {
+        const auto& r = seqs.row[s];
+        if (r.tokens <= 0 || r.capacity <= 0) continue;
+        if (r.capacity > max_cap) max_cap = r.capacity;
+        if (r.tokens > max_width) max_width = r.tokens;
+        const int row_sp = r.score_stride / kRecord;
+        if (row_sp < max_splits_cap) max_splits_cap = row_sp;
+        if (!r.qg_gate) all_qg = false;
+    }
+    if (max_cap <= 0 || max_width <= 0 || max_splits_cap <= 0) return;
+    const int splits = std::max(1, std::min(saw_splits(max_cap, kSkinnySplits), max_splits_cap));
+    const auto st = reinterpret_cast<hipStream_t>(stream);
+    const unsigned nz = unsigned(seqs.n * max_width);
+    const bool use_dp4a = ov_musa_qsa_cold_dp4a_enabled();
+    const bool use_cold16 = ov_musa_qsa_selected_cold16_enabled();
+    if (use_cold16) {
+        if (use_dp4a) {
+            ov_saw_selected_seqs<true, true><<<dim3(kv_heads, splits, nz), 128, 0, st>>>(
+                seqs, heads, kv_heads, max_width, splits, scale);
+        } else {
+            ov_saw_selected_seqs<false, true><<<dim3(kv_heads, splits, nz), 128, 0, st>>>(
+                seqs, heads, kv_heads, max_width, splits, scale);
+        }
+    } else if (use_dp4a) {
+        ov_saw_selected_seqs<true, false><<<dim3(kv_heads, splits, nz), 128, 0, st>>>(
+            seqs, heads, kv_heads, max_width, splits, scale);
+    } else {
+        ov_saw_selected_seqs<false, false><<<dim3(kv_heads, splits, nz), 128, 0, st>>>(
+            seqs, heads, kv_heads, max_width, splits, scale);
+    }
+    if (splits >= 32) {
+        ov_saw_selected_merge_seqs<4, 2><<<dim3(heads, nz), 128, 0, st>>>(
+            seqs, heads, max_width, splits, all_qg ? ph128_out : nullptr, all_qg ? ph128_total_rows : 0);
+    } else {
+        ov_saw_selected_merge_seqs<1><<<dim3(heads, nz), 128, 0, st>>>(
+            seqs, heads, max_width, splits, all_qg ? ph128_out : nullptr, all_qg ? ph128_total_rows : 0);
+    }
+    if (all_qg && out_ph128_done) *out_ph128_done = true;
+    ov_check("attend_saw4_selected_seqs_musa");
 }
 #endif
 

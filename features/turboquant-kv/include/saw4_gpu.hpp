@@ -64,7 +64,8 @@ bool validate_host_plane_bytes(const uint8_t* codes, const uint8_t* scale_bytes,
 // 4-bit codes in [-7, 7].
 // When at is non-null, it is a device pointer to the first destination row (ignoring pos).
 void store_key(const float* input, void* k_codes, uint16_t* k_scales, int width,
-               int64_t pos, int rows, const long long* at, void* stream);
+               int64_t pos, int rows, const long long* at, void* stream,
+               int64_t ring_mask = 0);
 
 void store_inkling(const float* input, void* codes, uint16_t* scales, int width,
                    int64_t pos, int rows, const long long* at, void* stream);
@@ -72,7 +73,8 @@ void store_inkling(const float* input, void* codes, uint16_t* scales, int width,
 // Encodes rows consecutive V rows ([rows, width], width % 128 == 0) using the exact same
 // 128-pt Rademacher WHT (T_fwd) + G128 MSE-optimal uniform S4 codec as store_key.
 void store_value(const float* input, void* v_codes, uint16_t* v_scales, int width,
-                 int64_t pos, int rows, const long long* at, void* stream);
+                 int64_t pos, int rows, const long long* at, void* stream,
+                 int64_t ring_mask = 0);
 
 // Destination K or V caches of up to kMax sequences, matching Turbo4RowCaches / RowCaches::kMax.
 struct RowCaches {
@@ -86,14 +88,17 @@ using Saw4RowCaches = RowCaches;
 // sequence r's destination row (the engine's pairing), producing bytes identical to
 // store_key() / store_value() called per sequence.
 void store_key_rows(const float* input, const RowCaches& caches, int width,
-                    int rows, const long long* at, void* stream);
+                    int rows, const long long* at, void* stream,
+                    int64_t ring_mask = 0);
 
 void store_value_rows(const float* input, const RowCaches& caches, int width,
-                      int rows, const long long* at, void* stream);
+                      int rows, const long long* at, void* stream,
+                      int64_t ring_mask = 0);
 
 // The graph variant reads destination pointers at replay, not capture.
 void store_rows_device(const float* input, const RowCaches* caches, int width,
-                       int rows, const long long* at, void* stream);
+                       int rows, const long long* at, void* stream,
+                       int64_t ring_mask = 0);
 
 // Applies the forward 128-pt Rademacher WHT (T_fwd = (1/sqrt(128)) * D_s2 * H_128 * D_s1)
 // in place to rows consecutive rows of width floats (width > 0 and width % 128 == 0,
@@ -101,18 +106,48 @@ void store_rows_device(const float* input, const RowCaches* caches, int width,
 // (T_fwd q) . (T_fwd k) == q . k.
 void rotate_query_h128(float* x, int width, int rows, void* stream);
 
+// Native in-place quantized QSA idx_pool store/score (FP32 / Q4G32 / Q8G16).
+struct Q4IdxSeqsPtrs {
+    static constexpr int kMax = RowCaches::kMax;
+    float* raw_ring[kMax] = {};
+    void* pool[kMax] = {};
+};
+
+void q4_idx_store_pool_quant(const float* idx_kraw, const float* w_k_norm,
+                             float* idx_raw_ring, void* idx_pool,
+                             int idx_dim, int idx_block, int n_rot,
+                             float theta_scale, int sections,
+                             int64_t pos, int64_t turn0, int rows, float eps,
+                             int idx_pool_fmt, void* stream,
+                             const long long* at = nullptr,
+                             const int32_t* block_axes = nullptr);
+
+void q4_idx_store_pool_seqs_quant(const float* idx_kraw, const float* w_k_norm,
+                                  const Q4IdxSeqsPtrs& seqs, const long long* at,
+                                  int idx_dim, int idx_block, int n_rot,
+                                  float theta_scale, int sections, int rows,
+                                  float eps, int idx_pool_fmt, void* stream);
+
+void q4_qsa_score_quant(const float* idx_q, const void* idx_pool,
+                        float* score, int score_stride, int max_blocks,
+                        int idx_heads, int idx_dim, int idx_block,
+                        int64_t pos, int rows, int idx_pool_fmt,
+                        void* stream, const long long* at = nullptr);
+
 #if defined(__HIP_PLATFORM_AMD__) || defined(__MUSA_BUILD__)
 // Encodes post-RoPE K and unrotated V into contiguous single-sequence KV planes
 // in a single launch, replacing separate store_key() + store_value() launches.
 void store_kv(const float* k, const float* v, void* k_codes, uint16_t* k_scales,
               void* v_codes, uint16_t* v_scales, int width, int64_t pos, int rows,
-              const long long* at, void* stream);
+              const long long* at, void* stream, int64_t ring_mask = 0);
 // Encodes post-RoPE K and unrotated V with the same device row indices (at[2*r])
 // and independent row caches / device plans, replacing two identical SAW4 store launches.
 void store_kv_rows(const float* k, const float* v, const RowCaches& kc, const RowCaches& vc,
-                   int width, int rows, const long long* at, void* stream);
+                   int width, int rows, const long long* at, void* stream,
+                   int64_t ring_mask = 0);
 void store_kv_rows_device(const float* k, const float* v, const RowCaches* kc, const RowCaches* vc,
-                          int width, int rows, const long long* at, void* stream);
+                          int width, int rows, const long long* at, void* stream,
+                          int64_t ring_mask = 0);
 #endif
 
 #if defined(__MUSA_BUILD__)
@@ -136,7 +171,8 @@ void q4_prep_5in1_musa(const float* qg, const float* kraw, const float* vraw,
                        int n_rot, float theta_scale, int64_t pos, int64_t turn0,
                        float eps, const long long* at, void* stream,
                        uint16_t* hot_k = nullptr, uint16_t* hot_v = nullptr,
-                       int n_head = 16, int n_kv = 2);
+                       int n_head = 16, int n_kv = 2,
+                       int idx_pool_fmt = 0, int64_t ring_mask = 0);
 
 void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* vraw,
                               const float* q_norm, const float* k_norm,
@@ -148,7 +184,8 @@ void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* v
                               int n_rot, float theta_scale, int64_t pos, int64_t turn0,
                               int rows, float eps, const long long* at, void* stream,
                               uint16_t* hot_k = nullptr, uint16_t* hot_v = nullptr,
-                              int n_head = 16, int n_kv = 2);
+                              int n_head = 16, int n_kv = 2,
+                              int idx_pool_fmt = 0, int64_t ring_mask = 0);
 
 void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const float* vraw,
                                    const float* q_norm, const float* k_norm,
@@ -158,7 +195,8 @@ void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const flo
                                    const Q4IdxRowPtrs& idx_rows, int idx_block,
                                    int n_rot, float theta_scale, float eps,
                                    int rows, const long long* at, void* stream,
-                                   int n_head = 16, int n_kv = 2);
+                                   int n_head = 16, int n_kv = 2,
+                                   int idx_pool_fmt = 0, int64_t ring_mask = 0);
 
 void q4_prep_5in1_rows_host_musa(const float* qg, const float* kraw, const float* vraw,
                                  const float* q_norm, const float* k_norm,
@@ -168,7 +206,8 @@ void q4_prep_5in1_rows_host_musa(const float* qg, const float* kraw, const float
                                  const Q4IdxRowPtrs& idx_rows, int idx_block,
                                  int n_rot, float theta_scale, float eps,
                                  int rows, const long long* at, void* stream,
-                                 int n_head = 16, int n_kv = 2);
+                                 int n_head = 16, int n_kv = 2,
+                                 int idx_pool_fmt = 0, int64_t ring_mask = 0);
 
 // Wave K (Black Magic 2): 128-slot H128-FP16 hot-tail maintenance & dual-speed hybrid attention.
 // - saw4_flush_hot_range_musa: batch-quantizes [first, first+rows) from hot_k/hot_v into SAW4 planes
@@ -218,18 +257,63 @@ void attend_saw4_selected_hot_tail_musa(const float* query, const int8_t* k_code
 void q4_qsa_score_musa(const float* idx_q, const float* idx_pool,
                        float* score, int score_stride, int max_blocks,
                        int idx_heads, int idx_dim, int idx_block,
-                       int64_t pos, int rows, const long long* at, void* stream);
+                       int64_t pos, int rows, const long long* at, void* stream,
+                       int idx_pool_fmt = 0);
 
 void q4_qsa_topk_musa(const float* score, int score_stride,
                       int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                       int top_blocks, int idx_block,
                       int64_t pos, int rows, const long long* at, void* stream);
 
+// Prewarm per-device multi-CTA radix top-k workspace (called from q4alloc / init; zero malloc in decode/graph).
+void prewarm_qsa_topk_ws(int dev) noexcept;
+
+// Batched multi-sequence QSA score & top-k on MUSA (up to 8 slots, single launch family).
+struct Q4QsaScoreSeqsRow {
+    const float* idx_q = nullptr;
+    const void* idx_pool = nullptr;
+    float* score = nullptr;
+    const long long* at = nullptr;
+    int64_t pos = 0;
+    int rows = 0;
+    int score_stride = 0;
+    int max_blocks = 0;
+};
+struct Q4QsaScoreSeqs {
+    static constexpr int kMax = 8;
+    int n = 0;
+    Q4QsaScoreSeqsRow row[kMax];
+};
+
+struct Q4QsaTopkSeqsRow {
+    const float* score = nullptr;
+    int32_t* sel_ids = nullptr;
+    int32_t* sel_count = nullptr;
+    const long long* at = nullptr;
+    int64_t pos = 0;
+    int rows = 0;
+    int score_stride = 0;
+    int sel_cap = 0;
+};
+struct Q4QsaTopkSeqs {
+    static constexpr int kMax = 8;
+    int n = 0;
+    Q4QsaTopkSeqsRow row[kMax];
+};
+
+void q4_qsa_score_seqs_musa(const Q4QsaScoreSeqs& seqs,
+                            int idx_heads, int idx_dim, int idx_block,
+                            int idx_pool_fmt, void* stream);
+
+void q4_qsa_topk_seqs_musa(const Q4QsaTopkSeqs& seqs,
+                           int top_blocks, int idx_block, void* stream);
+
 // Wave X138 (Campaign 3): Standalone O-24 sparse QSA sibling-tree scorer + topk (root-only idx_pool + self_slot).
 void q4_qsa_score_sibling_tree_musa(const float* idx_q, const float* idx_pool,
                                     float* score, int score_stride, int max_blocks,
                                     int idx_heads, int idx_dim, int idx_block,
-                                    int64_t base_pos, int rows, const long long* at, void* stream);
+                                    int64_t base_pos, int rows, const long long* at, void* stream,
+                                    int idx_pool_fmt = 0);
 
 void q4_qsa_topk_sibling_tree_musa(const float* score, int score_stride,
                                    int32_t* sel_ids, int sel_cap, int32_t* sel_count,
@@ -272,3 +356,7 @@ void gather_value(const void* codes, const uint16_t* scales, float* output, int 
                   int64_t first, int rows, void* stream, bool inverse_wht = true);
 
 }  // namespace herd::saw4
+
+#if defined(__MUSA_BUILD__)
+extern "C" void herd_musa_prewarm_qsa_topk_ws(int dev) noexcept;
+#endif

@@ -69,6 +69,26 @@ set_target_properties(herd-cuda-vmm-test PROPERTIES CUDA_STANDARD 17)
 add_test(NAME herd.cuda_vmm COMMAND herd-cuda-vmm-test)
 set_tests_properties(herd.cuda_vmm PROPERTIES LABELS gpu RESOURCE_LOCK gpu)
 
+add_executable(herd-cuda-hachi-r32-fastpath-test "${CMAKE_CURRENT_LIST_DIR}/hachi_r32_fastpath_cuda_test.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/../../src/hachi_attention.cu"
+    "${overhaul}" "${attention}" "${vmm}"
+    "${CMAKE_CURRENT_LIST_DIR}/../../src/turbo3.hip"
+    "${CMAKE_CURRENT_LIST_DIR}/../../src/turbo4.hip"
+    "${CMAKE_CURRENT_LIST_DIR}/../../src/saw4.hip")
+target_include_directories(herd-cuda-hachi-r32-fastpath-test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../../include"
+    "${CMAKE_SOURCE_DIR}/features/core/include"
+    "${CMAKE_SOURCE_DIR}/features/kv-runtime/include"
+    "${HERD_UPSTREAM_ENGINE_DIR}/src/poly")
+target_link_libraries(herd-cuda-hachi-r32-fastpath-test PRIVATE CUDA::cuda_driver ${CMAKE_DL_LIBS})
+set_target_properties(herd-cuda-hachi-r32-fastpath-test PROPERTIES CUDA_STANDARD 20)
+add_test(NAME herd.cuda_hachi_r32_fastpath COMMAND herd-cuda-hachi-r32-fastpath-test)
+set_tests_properties(herd.cuda_hachi_r32_fastpath PROPERTIES LABELS gpu RESOURCE_LOCK gpu TIMEOUT 60)
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME herd.musa_wave_b2_qsa_contract COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/../musa_wave_b2_qsa_contract_test.py)
+
 set(bfla_dir "${CMAKE_SOURCE_DIR}/features/bfla-v2/cuda")
 foreach(provider IN ITEMS bfla hachi)
     if(provider STREQUAL "bfla")

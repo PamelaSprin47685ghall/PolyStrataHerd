@@ -3307,6 +3307,232 @@ __global__ __launch_bounds__(256, 4) void hachi_decode_skinny_factor_wide(
     if (!lane) { rec[kFastVRank] = peak; rec[kFastVRank + 1] = mass; }
 }
 
+// Aggressive (RankK=32, RankV=32, RoPE=64) skinny factor scan: 1 register per V channel
+// instead of 3, 6.7 KiB static SMEM (<< 28672 B mp_21 cap), 0 bare __shfl under __MUSA_BUILD__.
+__global__ __launch_bounds__(256, 4) void hachi_decode_skinny_factor_r32(
+    const float* prepared, float* out, const int8_t* ak, const uint16_t* ks,
+    const uint8_t* rope, const uint16_t* rs, const int8_t* av, const uint16_t* vs,
+    int64_t pos, const long long* at, int room, float scale, int sink, int mid_len) {
+    constexpr int kRank32 = 32;
+    constexpr int tile = 32, value_words = kRank32 / 4;
+    constexpr int key_words = kRank32 / 4, rope_words = kFastRoPE / 4;
+    constexpr int cells = 2 * (rope_words + key_words);
+    const int d = threadIdx.x, h = d / 32, lane = d % 32;
+    const int split = blockIdx.x, splits = gridDim.x;
+    const int count = max(0, min(sink + mid_len, int(hc_visible(at ? *at : pos, 1, room))) - sink);
+    const int panels = (mid_len + tile - 1) / tile;
+    const int first = int(hc_split_offset(panels, split, splits)) * tile;
+    const int end = min(count, int(hc_split_offset(panels, split + 1, splits)) * tile);
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_readfirstlane)
+    const int query_head = warpSize == 32 ? __builtin_amdgcn_readfirstlane(h) : h;
+#else
+    const int query_head = h;
+#endif
+    const float* q = prepared + query_head * (cells + 3);
+    const float bias = q[cells], unit = q[cells + 1], rope_unit = q[cells + 2];
+    __shared__ uint32_t rk[rope_words][tile];
+    __shared__ uint32_t kk[key_words][tile];
+    __shared__ uint32_t vv[value_words][tile + 4];
+    __shared__ float weight[8][tile], sk[tile], sr[tile], sv[tile];
+#if defined(__MUSA_BUILD__)
+    __shared__ volatile float musa_red[256];
+#endif
+    float numerator = 0.0f, peak = -INFINITY, mass = 0.0f;
+    for (int base = first; base < end; base += tile) {
+        const int nr = min(tile, end - base);
+        const auto stage = [&](const int8_t* src, auto& dst, int words) {
+            for (int i = d; i < words * tile / 4; i += 256) {
+                const uint4 x = reinterpret_cast<const uint4*>(src)[size_t(base) * words / 4 + i];
+                const int c = i / (tile / 4), r = (i % (tile / 4)) * 4;
+                dst[c][r] = x.x;
+                dst[c][r + 1] = x.y;
+                dst[c][r + 2] = x.z;
+                dst[c][r + 3] = x.w;
+            }
+        };
+        stage(reinterpret_cast<const int8_t*>(rope), rk, rope_words);
+        stage(ak, kk, key_words);
+        stage(av, vv, value_words);
+        if (d < nr) {
+            sk[d] = __half2float(__ushort_as_half(ks[base + d]));
+            sr[d] = __half2float(__ushort_as_half(rs[base + d]));
+            sv[d] = __half2float(__ushort_as_half(vs[base + d]));
+        }
+        __syncthreads();
+        float score = -INFINITY;
+        if (lane < nr) {
+            int a[2]{}, k[2]{};
+            #pragma unroll 4
+            for (int i = 0; i < rope_words; ++i) {
+                const int32_t x = rk[i][lane];
+                #pragma unroll
+                for (int b = 0; b < 2; ++b) a[b] = hc_dot4(x, __float_as_int(q[2 * i + b]), a[b]);
+            }
+            #pragma unroll 4
+            for (int i = 0; i < key_words; ++i) {
+                const int32_t x = kk[i][lane];
+                #pragma unroll
+                for (int b = 0; b < 2; ++b) k[b] = hc_dot4(x, __float_as_int(q[2 * (rope_words + i) + b]), k[b]);
+            }
+            const float dot = float(k[0] + 256 * k[1]);
+            const float rope_dot = float(a[0] + 256 * a[1]);
+            score = (fmaf(dot, unit * sk[lane], rope_dot * (rope_unit * sr[lane])) + bias) * scale;
+        }
+        float m = fmaxf(peak, score);
+#if defined(__MUSA_BUILD__)
+        {
+            const int _mb = d & ~31;
+            musa_red[d] = m;
+            __syncwarp();
+            m = musa_red[_mb];
+            #pragma unroll
+            for (int _mi = 1; _mi < 32; ++_mi) m = fmaxf(m, musa_red[_mb + _mi]);
+            __syncwarp();
+        }
+#else
+        for (int x = 16; x; x >>= 1) m = fmaxf(m, __shfl_xor(m, x, 32));
+#endif
+        const float f = mass == 0.0f ? 0.0f : __expf(peak - m);
+        const float z = lane < nr ? __expf(score - m) : 0.0f;
+        peak = m;
+        mass = fmaf(mass, f, hc_sum32(z));
+        weight[h][lane] = z != 0.0f ? z * sv[lane] : 0.0f;
+        __syncwarp();
+        numerator *= f;
+        #pragma unroll 4
+        for (int r = 0; r < nr; ++r) {
+            const float a = weight[h][r];
+            const auto x = vv[lane / 4][r];
+            numerator = fmaf(a, float(int8_t(x >> (8 * (lane & 3)))), numerator);
+        }
+        __syncthreads();
+    }
+    float* rec = out + (size_t(h) * splits + split) * decode_record_cells(kRank32);
+    rec[lane] = numerator;
+    if (!lane) { rec[kRank32] = peak; rec[kRank32 + 1] = mass; }
+}
+
+// Batched (1..MaxTokens) aggressive (RankK=32, RankV=32, RoPE=64) factor scan.
+template <int MaxTokens>
+__global__ __launch_bounds__(256, 4) void hachi_decode_batched_factor_r32(
+    const float* prepared, float* out, const int8_t* ak, const uint16_t* ks,
+    const uint8_t* rope, const uint16_t* rs, const int8_t* av, const uint16_t* vs,
+    int tokens, int64_t pos, const long long* at, int offset, int whole_rows, int room,
+    float scale, int sink, int mid_len) {
+    constexpr int kRank32 = 32;
+    constexpr int tile = 32, value_words = kRank32 / 4;
+    constexpr int key_words = kRank32 / 4, rope_words = kFastRoPE / 4;
+    constexpr int cells = kFastRoPE + 3 * key_words;
+    const int d = threadIdx.x, h = d / 32, lane = d % 32;
+    const int split = blockIdx.x, splits = gridDim.x;
+    const int64_t p0 = (at ? *at : pos) + offset;
+    const int64_t max_vis = hc_visible(p0, whole_rows ? whole_rows : tokens, room);
+    const int count = max(0, min(sink + mid_len, int(max_vis)) - sink);
+    const int panels = (mid_len + tile - 1) / tile;
+    const int first = int(hc_split_offset(panels, split, splits)) * tile;
+    const int end = min(count, int(hc_split_offset(panels, split + 1, splits)) * tile);
+    __shared__ uint32_t rk[rope_words][tile];
+    __shared__ uint32_t kk[key_words][tile];
+    __shared__ uint32_t vv[value_words][tile + 4];
+    __shared__ float weight[8][tile], sk[tile], sr[tile], sv[tile];
+#if defined(__MUSA_BUILD__)
+    __shared__ volatile float musa_red[256];
+#endif
+    float numerator[MaxTokens];
+    float peak[MaxTokens];
+    float mass[MaxTokens];
+    #pragma unroll
+    for (int t = 0; t < MaxTokens; ++t) {
+        numerator[t] = 0.0f;
+        peak[t] = -INFINITY;
+        mass[t] = 0.0f;
+    }
+    for (int base = first; base < end; base += tile) {
+        const int nr = min(tile, end - base);
+        const auto stage = [&](const int8_t* src, auto& dst, int words) {
+            for (int i = d; i < words * tile / 4; i += 256) {
+                const uint4 x = reinterpret_cast<const uint4*>(src)[size_t(base) * words / 4 + i];
+                const int c = i / (tile / 4), r = (i % (tile / 4)) * 4;
+                dst[c][r] = x.x;
+                dst[c][r + 1] = x.y;
+                dst[c][r + 2] = x.z;
+                dst[c][r + 3] = x.w;
+            }
+        };
+        stage(reinterpret_cast<const int8_t*>(rope), rk, rope_words);
+        stage(ak, kk, key_words);
+        stage(av, vv, value_words);
+        if (d < nr) {
+            sk[d] = __half2float(__ushort_as_half(ks[base + d]));
+            sr[d] = __half2float(__ushort_as_half(rs[base + d]));
+            sv[d] = __half2float(__ushort_as_half(vs[base + d]));
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (int t = 0; t < tokens; ++t) {
+            const int64_t vis_t = hc_visible(p0, whole_rows ? whole_rows : (t + 1), room);
+            const int nr_t = max(0, min(nr, int(vis_t) - sink - base));
+            const float* q = prepared + size_t(t * 8 + h) * (cells + 2);
+            const float bias = q[cells], unit = q[cells + 1];
+            float score = -INFINITY;
+            if (lane < nr_t) {
+                float rope_dot = 0.0f;
+                #pragma unroll 4
+                for (int i = 0; i < rope_words; ++i) {
+                    const uint32_t x = rk[i][lane];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        rope_dot = fmaf(q[4 * i + j], float(int8_t(x >> (8 * j))), rope_dot);
+                }
+                int k[3]{};
+                #pragma unroll 4
+                for (int i = 0; i < key_words; ++i) {
+                    const int32_t x = kk[i][lane];
+                    #pragma unroll
+                    for (int b = 0; b < 3; ++b)
+                        k[b] = hc_dot4(x, __float_as_int(q[kFastRoPE + 3 * i + b]), k[b]);
+                }
+                const float dot = float(k[0] + 128 * k[1] + 16384 * k[2]);
+                score = (fmaf(dot, unit * sk[lane], rope_dot * sr[lane]) + bias) * scale;
+            }
+            float m = fmaxf(peak[t], score);
+#if defined(__MUSA_BUILD__)
+            {
+                const int _mb = d & ~31;
+                musa_red[d] = m;
+                __syncwarp();
+                m = musa_red[_mb];
+                #pragma unroll
+                for (int _mi = 1; _mi < 32; ++_mi) m = fmaxf(m, musa_red[_mb + _mi]);
+                __syncwarp();
+            }
+#else
+            for (int x = 16; x; x >>= 1) m = fmaxf(m, __shfl_xor(m, x, 32));
+#endif
+            const float f = mass[t] == 0.0f ? 0.0f : __expf(peak[t] - m);
+            const float z = lane < nr_t ? __expf(score - m) : 0.0f;
+            peak[t] = m;
+            mass[t] = fmaf(mass[t], f, hc_sum32(z));
+            weight[h][lane] = z != 0.0f ? z * sv[lane] : 0.0f;
+            __syncwarp();
+            numerator[t] *= f;
+            #pragma unroll 4
+            for (int r = 0; r < nr_t; ++r) {
+                const float a = weight[h][r];
+                const auto x = vv[lane / 4][r];
+                numerator[t] = fmaf(a, float(int8_t(x >> (8 * (lane & 3)))), numerator[t]);
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+    for (int t = 0; t < tokens; ++t) {
+        float* rec = out + (size_t(t * 8 + h) * splits + split) * decode_record_cells(kRank32);
+        rec[lane] = numerator[t];
+        if (!lane) { rec[kRank32] = peak[t]; rec[kRank32 + 1] = mass[t]; }
+    }
+}
+
 // Eight score lanes cooperate on each SAW row. A 128-thread CTA shares the
 // packed value tile across the GQA group and owns two output channels per lane.
 template <int RankK>
@@ -5185,21 +5411,23 @@ bool decode_layer_impl(const LayerState& st, const float* query,
             ((reinterpret_cast<uintptr_t>(k_codes) | reinterpret_cast<uintptr_t>(v_blocks)) & 15u) == 0;
         const int packed_rank = tiled && st.scb_rank_v == kFastVRank && rope_n == kFastRoPE &&
             (st.scb_rank_k == 48 || st.scb_rank_k == 64 || st.scb_rank_k == 80) ? st.scb_rank_k : 0;
+        const bool fast_r32 = tiled && kv_heads == 2 && st.scb_rank_k == 32 && st.scb_rank_v == 32 && rope_n == kFastRoPE;
 #if defined(__MUSA_BUILD__)
         // MUSA mp_21 caps static SMEM at 28672 B; keep tiled width=1 and grouped width<=4.
         const int batch = tiled ? 1 : std::min(tokens, 4);
 #else
         const int batch = tiled ? std::min(tokens, 4) : tokens;
 #endif
-        const int score_dim = packed_rank ? kFastRoPE + 3 * packed_rank / 4 : rope_n + st.scb_rank_k;
-        const size_t query_cells = scb_head >= 0 ? size_t(batch) * hpb * (score_dim + (packed_rank ? 2 : 1)) : 0;
+        const int score_dim = packed_rank ? kFastRoPE + 3 * packed_rank / 4 :
+            (fast_r32 ? kFastRoPE + 3 * 32 / 4 : rope_n + st.scb_rank_k);
+        const size_t query_cells = scb_head >= 0 ? size_t(batch) * hpb * (score_dim + ((packed_rank || fast_r32) ? 2 : 1)) : 0;
         const size_t exact_cells = size_t(batch) * heads * decode_record_cells(kHeadDim);
         const size_t factor_cells = scb_head >= 0 ? size_t(batch) * hpb * decode_record_cells(st.scb_rank_v) : 0;
         const size_t usable = ws->capacity * sizeof(DecodePartial) / sizeof(float);
         const bool skinny = tiled && tokens == 1 && sealed_rows >= 4096 &&
                             (reinterpret_cast<uintptr_t>(query) & 15u) == 0;
         const size_t exact_query_offset = (query_cells + 3) & ~size_t(3);
-        const size_t total_query_cells = skinny && packed_rank ? exact_query_offset + kExactQueryCells : query_cells;
+        const size_t total_query_cells = skinny && (packed_rank || fast_r32) ? exact_query_offset + kExactQueryCells : query_cells;
         const size_t records = usable - (std::min)(usable, total_query_cells);
         // Fuse short per-CTA factor scans with SAW. Once the capped grid
         // must sweep several panels per CTA, give SCB its own full waves.
@@ -5243,7 +5471,7 @@ bool decode_layer_impl(const LayerState& st, const float* query,
             auto* exact_out = reinterpret_cast<float*>(partials);
             auto* factor_out = exact_out + exact_records;
             auto* prepared = factor_out + factor_cells * factor_splits;
-            auto* exact_query = skinny && packed_rank ? prepared + exact_query_offset : nullptr;
+            auto* exact_query = skinny && (packed_rank || fast_r32) ? prepared + exact_query_offset : nullptr;
             const DecodeSources live{k_codes, k_scales, v_blocks, v_scales};
             const DecodeSources exact{reinterpret_cast<const int8_t*>(st.d_exact_k_codes),
                                       st.d_exact_k_scales, st.d_exact_v_blocks, st.d_exact_v_scales};
@@ -5256,6 +5484,7 @@ bool decode_layer_impl(const LayerState& st, const float* query,
                     const auto prepare = packed_rank == 80 ? (skinny ? hachi_prepare_queries<80, true> : hachi_prepare_queries<80>) :
                         packed_rank == 64 ? (skinny ? hachi_prepare_queries<64, true> : hachi_prepare_queries<64>) :
                         packed_rank == 48 ? (skinny ? hachi_prepare_queries<48, true> : hachi_prepare_queries<48>) :
+                        fast_r32 ? (skinny ? hachi_prepare_queries<32, true> : hachi_prepare_queries<32>) :
                         hachi_prepare_queries<0>;
                     prepare<<<count * hpb, 256, 0, s>>>(q, prepared, st.d_vk, st.d_mu_k,
                         heads, scb_head, st.scb_rank_k, rope_n, int(codec), exact_query, scale, kv_heads);
@@ -5285,8 +5514,12 @@ bool decode_layer_impl(const LayerState& st, const float* query,
                                     scan_factor<<<factor_splits, 256, 0, s>>>(prepared, factor_out,
                                         st.d_ak_q, st.d_ak_scale, st.d_rope_codes, st.d_rope_scales,
                                         st.d_av_q, st.d_av_scale, pos, at, room, scale, st.sink, st.mid_len);
+                                } else if (fast_r32 && scb_head >= 0 && factor_splits > 0) {
+                                    hachi_decode_skinny_factor_r32<<<factor_splits, 256, 0, s>>>(prepared, factor_out,
+                                        st.d_ak_q, st.d_ak_scale, st.d_rope_codes, st.d_rope_scales,
+                                        st.d_av_q, st.d_av_scale, pos, at, room, scale, st.sink, st.mid_len);
                                 }
-                                if (packed_rank || scb_head < 0) return;
+                                if (packed_rank || fast_r32 || scb_head < 0) return;
                             } else {
                                 const auto scan = packed_rank == 80 ? hachi_decode_saw_tiles<Width, 80> :
                                     packed_rank == 64 ? hachi_decode_saw_tiles<Width, 64> :
@@ -5298,7 +5531,13 @@ bool decode_layer_impl(const LayerState& st, const float* query,
                                     st.d_seal_end, scb_head, st.eb_head, st.eb_kept, st.d_eb_rows,
                                     exact_splits, compact_splits, factor_splits, st.d_ak_q, st.d_ak_scale,
                                     st.d_rope_codes, st.d_rope_scales, st.d_av_q, st.d_av_scale);
-                                if (packed_rank || scb_head < 0) return;
+                                if (fast_r32 && scb_head >= 0 && factor_splits > 0) {
+                                    hachi_decode_batched_factor_r32<Width><<<factor_splits, 256, 0, s>>>(
+                                        prepared, factor_out, st.d_ak_q, st.d_ak_scale, st.d_rope_codes,
+                                        st.d_rope_scales, st.d_av_q, st.d_av_scale, count, pos, at, first,
+                                        whole ? tokens - first : 0, room, scale, st.sink, st.mid_len);
+                                }
+                                if (packed_rank || fast_r32 || scb_head < 0) return;
                             }
                         }
                     }
@@ -5642,6 +5881,5 @@ void wht_inverse_256(float* x, int rows, void* stream) {
     hachi_wht_256_kernel<<<dim3(rows), dim3(kHeadDim), 0, s>>>(x, true);
     hip_require(hipGetLastError(), "wht_inverse_256 launch");
 }
-
 }  // namespace herd::hachi
 

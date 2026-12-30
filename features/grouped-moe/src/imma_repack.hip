@@ -20,6 +20,7 @@
 #endif
 #include <strata/quant/strata-quant-common.h>
 #include <herd/env.hpp>
+#include "../../turboquant-kv/include/idx_pool_quant.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -1163,8 +1164,10 @@ fast_quant_compact_u8_0shfl_kernel(const float* __restrict__ x_f32,
                                    float* __restrict__ x_scales,
                                    uint32_t* __restrict__ x_sums,
                                    int n_in,
-                                   const uint16_t* __restrict__ w_smooth) {
+                                   const uint16_t* __restrict__ w_smooth,
+                                   const int32_t* __restrict__ d_ids_skip = nullptr) {
     const int r = int(blockIdx.x);
+    if (d_ids_skip && d_ids_skip[r] < 0) return;
     const int tid = int(threadIdx.x);
     const int k4 = n_in >> 2;
 
@@ -29862,7 +29865,7 @@ struct QsaKernelArgs {
     long long turn0;
     float theta_scale;
     float eps;
-    uint32_t cfg; // bit 0: has_idx, bits 8..15: idx_block, bits 16..31: n_rot
+    uint32_t cfg; // bit 0: has_idx, bits 1..3: idx_pool_fmt, bits 8..15: idx_block, bits 16..31: n_rot
 };
 
 template <int R>
@@ -30526,16 +30529,34 @@ imma_qsa_mixed_prep_rN_kernel(QsaKernelArgs d) {
                     __syncthreads();
                     const float* sv = sm.saw.sv[0];
                     const long long b = target_pos / idx_block;
-                    float* dst_pool = d.idx_pool + size_t(b) * kIdxDim;
                     const int half = n_rot >> 1;
-                    if (tid < half) {
-                        const float2 sc = qsa_rope_sincos(s_trn[ri] - (idx_block - 1), d.theta_scale, tid);
-                        const float x0 = sv[tid];
-                        const float x1 = sv[tid + half];
-                        dst_pool[tid] = x0 * sc.y - x1 * sc.x;
-                        dst_pool[tid + half] = x0 * sc.x + x1 * sc.y;
-                    } else if (tid >= n_rot && tid < kIdxDim) {
-                        dst_pool[tid] = sv[tid];
+                    const int idx_pool_fmt = int((d.cfg >> 1) & 0x7u);
+                    if (idx_pool_fmt == 0) {
+                        float* dst_pool = d.idx_pool + size_t(b) * kIdxDim;
+                        if (tid < half) {
+                            const float2 sc = qsa_rope_sincos(s_trn[ri] - (idx_block - 1), d.theta_scale, tid);
+                            const float x0 = sv[tid];
+                            const float x1 = sv[tid + half];
+                            dst_pool[tid] = x0 * sc.y - x1 * sc.x;
+                            dst_pool[tid + half] = x0 * sc.x + x1 * sc.y;
+                        } else if (tid >= n_rot && tid < kIdxDim) {
+                            dst_pool[tid] = sv[tid];
+                        }
+                    } else {
+                        if (tid < half) {
+                            const float2 sc = qsa_rope_sincos(s_trn[ri] - (idx_block - 1), d.theta_scale, tid);
+                            const float x0 = sv[tid];
+                            const float x1 = sv[tid + half];
+                            sm.saw.sv[1][tid] = x0 * sc.y - x1 * sc.x;
+                            sm.saw.sv[1][tid + half] = x0 * sc.x + x1 * sc.y;
+                        } else if (tid >= n_rot && tid < kIdxDim) {
+                            sm.saw.sv[1][tid] = sv[tid];
+                        }
+                        __syncthreads();
+                        const auto fmt = static_cast<herd::idx_pool_quant::IdxPoolFmt>(idx_pool_fmt);
+                        uint8_t* dst_blk = reinterpret_cast<uint8_t*>(d.idx_pool) +
+                                           size_t(b) * herd::idx_pool_quant::block_bytes(fmt);
+                        herd::idx_pool_quant::encode_block_128_smem(sm.saw.sv[1], dst_blk, tid, fmt);
                     }
                 }
                 if (tid < kIdxDim) {
@@ -30564,6 +30585,7 @@ bool imma_qsa_mixed_prep_rN(const ImmaQsaMixedPrepDesc& d, void* stream) {
         if (d.n_rot > 128) return false;
     }
     if (d.n_rot < 0 || d.n_rot > 256 || (d.n_rot & 1) != 0) return false;
+    if (d.idx_pool_fmt < 0 || d.idx_pool_fmt > 2) return false;
 
     auto check_u32_offs = [](const ImmaGrMatDesc& m) -> bool {
         return m.scales_off <= 0xFFFFFFFFull && m.wsums_off <= 0xFFFFFFFFull;
@@ -30605,6 +30627,7 @@ bool imma_qsa_mixed_prep_rN(const ImmaQsaMixedPrepDesc& d, void* stream) {
     args.theta_scale = d.theta_scale;
     args.eps = d.eps;
     args.cfg = (d.has_idx ? 1u : 0u) |
+               ((static_cast<uint32_t>(d.idx_pool_fmt) & 0x7u) << 1) |
                ((static_cast<uint32_t>(d.idx_block) & 0xFFu) << 8) |
                ((static_cast<uint32_t>(d.n_rot) & 0xFFFFu) << 16);
 

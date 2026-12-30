@@ -1,4 +1,5 @@
 #include "saw4_gpu.hpp"
+#include "idx_pool_quant.hpp"
 
 #include <herd_gpu/runtime.hpp>
 #if defined(__MUSA_BUILD__)
@@ -477,7 +478,8 @@ __device__ void encode_half(const float* src, uint8_t* dst_codes, uint16_t* dst_
 
 template<bool Refine=false>
 __global__ void encode_kernel(const float* input, uint8_t* codes, uint16_t* scales,
-                              int width, int64_t pos, int rows, const long long* at) {
+                              int width, int64_t pos, int rows, const long long* at,
+                              int64_t ring_mask = 0) {
     const int lane = threadIdx.x;
     const int groups = width / kSawGroupDim;
     const int64_t item = blockIdx.x;
@@ -486,7 +488,8 @@ __global__ void encode_kernel(const float* input, uint8_t* codes, uint16_t* scal
     const int group = static_cast<int>(item % groups);
     const int64_t target = (at ? static_cast<int64_t>(*at) : pos) + row;
     if (target < 0) HERD_GPU_TRAP();
-    const int64_t group_slot = target * groups + group;
+    const int64_t row_slot = ring_mask ? (target & ring_mask) : target;
+    const int64_t group_slot = row_slot * groups + group;
     encode_half<Refine>(input + row * width + group * kSawGroupDim,
                 codes + group_slot * kCodesBytesPerGroup,
                 scales + group_slot,
@@ -495,22 +498,23 @@ __global__ void encode_kernel(const float* input, uint8_t* codes, uint16_t* scal
 
 __device__ __forceinline__ void encode_row_half(const float* input, const RowCaches& caches,
                                                 int width, int groups, int64_t row, int group,
-                                                const long long* at) {
+                                                const long long* at, int64_t ring_mask = 0) {
     const int64_t target = static_cast<int64_t>(at[2 * row]);
     if (target < 0) HERD_GPU_TRAP();
-    const int64_t group_slot = target * groups + group;
+    const int64_t row_slot = ring_mask ? (target & ring_mask) : target;
+    const int64_t group_slot = row_slot * groups + group;
     encode_half(input + row * width + group * kSawGroupDim,
                 static_cast<uint8_t*>(caches.codes[row]) + group_slot * kCodesBytesPerGroup,
                 caches.scales[row] + group_slot, threadIdx.x);
 }
 
 __global__ void encode_rows_kernel(const float* input, const RowCaches* source, int width,
-                                   int rows, const long long* at) {
+                                   int rows, const long long* at, int64_t ring_mask = 0) {
     const int groups = width / kSawGroupDim;
     const int64_t item = blockIdx.x;
     const int64_t row = item / groups;
     if (row >= rows) return;
-    encode_row_half(input, *source, width, groups, row, static_cast<int>(item % groups), at);
+    encode_row_half(input, *source, width, groups, row, static_cast<int>(item % groups), at, ring_mask);
 }
 
 __device__ __forceinline__ float forward_h128(float raw, int lane) {
@@ -559,7 +563,8 @@ __global__ void yarn_q_h128(const float* __restrict__ input, const float* __rest
 __global__ void encode_kv_kernel(const float* k, const float* v,
                                  uint8_t* k_codes, uint16_t* k_scales,
                                  uint8_t* v_codes, uint16_t* v_scales,
-                                 int width, int64_t pos, int rows, const long long* at) {
+                                 int width, int64_t pos, int rows, const long long* at,
+                                 int64_t ring_mask = 0) {
     const int lane = threadIdx.x;
     const int groups = width / kSawGroupDim;
     const int64_t item = blockIdx.x;
@@ -568,7 +573,8 @@ __global__ void encode_kv_kernel(const float* k, const float* v,
     const int group = static_cast<int>(item % groups);
     const int64_t target = (at ? static_cast<int64_t>(*at) : pos) + row;
     if (target < 0) HERD_GPU_TRAP();
-    const int64_t group_slot = target * groups + group;
+    const int64_t row_slot = ring_mask ? (target & ring_mask) : target;
+    const int64_t group_slot = row_slot * groups + group;
     const bool value = blockIdx.y != 0;
     encode_half<false>((value ? v : k) + row * width + group * kSawGroupDim,
                        (value ? v_codes : k_codes) + group_slot * kCodesBytesPerGroup,
@@ -577,18 +583,18 @@ __global__ void encode_kv_kernel(const float* k, const float* v,
 }
 
 __global__ void encode_kv_rows(const float* k, const float* v, const RowCaches* kc, const RowCaches* vc,
-                               int width, const long long* at) {
+                               int width, const long long* at, int64_t ring_mask = 0) {
     const bool value = blockIdx.z != 0;
     encode_row_half(value ? v : k, *(value ? vc : kc), width, width / kSawGroupDim,
-                    blockIdx.y, blockIdx.x, at);
+                    blockIdx.y, blockIdx.x, at, ring_mask);
 }
 
 #if !defined(__MUSA_BUILD__)
 __global__ void encode_kv_rows_host(const float* k, const float* v, RowCaches kc, RowCaches vc,
-                                    int width, const long long* at) {
+                                    int width, const long long* at, int64_t ring_mask = 0) {
     const bool value = blockIdx.z != 0;
     encode_row_half(value ? v : k, value ? vc : kc, width, width / kSawGroupDim,
-                    blockIdx.y, blockIdx.x, at);
+                    blockIdx.y, blockIdx.x, at, ring_mask);
 }
 #endif
 
@@ -599,12 +605,13 @@ __global__ void encode_kv_rows_host(const float* k, const float* v, RowCaches kc
 __global__ void encode_kv_rows_musa1(const float* k, const float* v,
                                      uint8_t* kc0, uint16_t* ks0,
                                      uint8_t* vc0, uint16_t* vs0,
-                                     int width, const long long* at) {
+                                     int width, const long long* at, int64_t ring_mask = 0) {
     const bool value = blockIdx.z != 0;
     const int groups = width / kSawGroupDim;
     const int64_t target = static_cast<int64_t>(at[0]);
     if (target < 0) HERD_GPU_TRAP();
-    const int64_t group_slot = target * groups + blockIdx.x;
+    const int64_t row_slot = ring_mask ? (target & ring_mask) : target;
+    const int64_t group_slot = row_slot * groups + blockIdx.x;
     encode_half((value ? v : k) + blockIdx.x * kSawGroupDim,
                 (value ? vc0 : kc0) + group_slot * kCodesBytesPerGroup,
                 (value ? vs0 : ks0) + group_slot, threadIdx.x);
@@ -615,13 +622,14 @@ __global__ void encode_kv_rows_musa4(const float* k, const float* v,
                                      uint8_t* kc1, uint16_t* ks1, uint8_t* vc1, uint16_t* vs1,
                                      uint8_t* kc2, uint16_t* ks2, uint8_t* vc2, uint16_t* vs2,
                                      uint8_t* kc3, uint16_t* ks3, uint8_t* vc3, uint16_t* vs3,
-                                     int width, const long long* at) {
+                                     int width, const long long* at, int64_t ring_mask = 0) {
     const bool value = blockIdx.z != 0;
     const int row = static_cast<int>(blockIdx.y);
     const int groups = width / kSawGroupDim;
     const int64_t target = static_cast<int64_t>(at[2 * row]);
     if (target < 0) HERD_GPU_TRAP();
-    const int64_t group_slot = target * groups + blockIdx.x;
+    const int64_t row_slot = ring_mask ? (target & ring_mask) : target;
+    const int64_t group_slot = row_slot * groups + blockIdx.x;
     uint8_t* c_ptr = nullptr;
     uint16_t* s_ptr = nullptr;
     switch (row) {
@@ -694,7 +702,8 @@ inline bool valid_f16_scale(uint16_t bits) noexcept {
 }
 
 void store_impl(const float* input, void* codes, uint16_t* scales, int width,
-                int64_t pos, int rows, const long long* at, void* stream) {
+                int64_t pos, int rows, const long long* at, void* stream,
+                int64_t ring_mask = 0) {
     if (width <= 0 || (width % kSawGroupDim) != 0 || rows < 0 || (!at && pos < 0) ||
         (rows && (!input || !codes || !scales)) ||
         static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
@@ -705,12 +714,13 @@ void store_impl(const float* input, void* codes, uint16_t* scales, int width,
     const int blocks = rows * (width / kSawGroupDim);
     hipLaunchKernelGGL((encode_kernel<false>), dim3(blocks), dim3(kSawGroupDim), 0,
                        reinterpret_cast<hipStream_t>(stream), input,
-                       static_cast<uint8_t*>(codes), scales, width, pos, rows, at);
+                       static_cast<uint8_t*>(codes), scales, width, pos, rows, at, ring_mask);
     check_launch();
 }
 
 void store_rows_impl(const float* input, const RowCaches& caches, int width,
-                     int rows, const long long* at, void* stream) {
+                     int rows, const long long* at, void* stream,
+                     int64_t ring_mask = 0) {
     if (width <= 0 || (width % kSawGroupDim) != 0 || rows < 0 || rows > RowCaches::kMax ||
         (rows && (!input || !at)) ||
         static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
@@ -731,7 +741,7 @@ void store_rows_impl(const float* input, const RowCaches& caches, int width,
                            reinterpret_cast<hipStream_t>(stream),
                            input + static_cast<int64_t>(r) * width,
                            static_cast<uint8_t*>(caches.codes[r]), caches.scales[r],
-                           width, int64_t{0}, 1, at + 2 * r);
+                           width, int64_t{0}, 1, at + 2 * r, ring_mask);
     }
     check_launch();
 }
@@ -810,29 +820,34 @@ void store_inkling(const float* input, void* codes, uint16_t* scales, int width,
 }
 
 void store_key(const float* input, void* k_codes, uint16_t* k_scales, int width,
-               int64_t pos, int rows, const long long* at, void* stream) {
-    store_impl(input, k_codes, k_scales, width, pos, rows, at, stream);
+               int64_t pos, int rows, const long long* at, void* stream,
+               int64_t ring_mask) {
+    store_impl(input, k_codes, k_scales, width, pos, rows, at, stream, ring_mask);
 }
 
 void store_value(const float* input, void* v_codes, uint16_t* v_scales, int width,
-                 int64_t pos, int rows, const long long* at, void* stream) {
-    store_impl(input, v_codes, v_scales, width, pos, rows, at, stream);
+                 int64_t pos, int rows, const long long* at, void* stream,
+                 int64_t ring_mask) {
+    store_impl(input, v_codes, v_scales, width, pos, rows, at, stream, ring_mask);
 }
 
 void store_key_rows(const float* input, const RowCaches& caches, int width,
-                    int rows, const long long* at, void* stream) {
-    store_rows_impl(input, caches, width, rows, at, stream);
+                    int rows, const long long* at, void* stream,
+                    int64_t ring_mask) {
+    store_rows_impl(input, caches, width, rows, at, stream, ring_mask);
 }
 
 void store_value_rows(const float* input, const RowCaches& caches, int width,
-                      int rows, const long long* at, void* stream) {
-    store_rows_impl(input, caches, width, rows, at, stream);
+                      int rows, const long long* at, void* stream,
+                      int64_t ring_mask) {
+    store_rows_impl(input, caches, width, rows, at, stream, ring_mask);
 }
 
 void store_rows_device(const float* input, const RowCaches* caches, int width,
-                       int rows, const long long* at, void* stream) {
+                       int rows, const long long* at, void* stream,
+                       int64_t ring_mask) {
     hipLaunchKernelGGL(encode_rows_kernel, dim3(rows * (width / kSawGroupDim)), dim3(kSawGroupDim),
-                       0, reinterpret_cast<hipStream_t>(stream), input, caches, width, rows, at);
+                       0, reinterpret_cast<hipStream_t>(stream), input, caches, width, rows, at, ring_mask);
     check_launch();
 }
 
@@ -855,7 +870,7 @@ void rotate_query_h128(float* x, int width, int rows, void* stream) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__MUSA_BUILD__)
 void store_kv(const float* k, const float* v, void* k_codes, uint16_t* k_scales,
               void* v_codes, uint16_t* v_scales, int width, int64_t pos, int rows,
-              const long long* at, void* stream) {
+              const long long* at, void* stream, int64_t ring_mask) {
     if (width <= 0 || (width % kSawGroupDim) != 0 || rows < 0 || (!at && pos < 0) ||
         (rows && (!k || !v || !k_codes || !k_scales || !v_codes || !v_scales)) ||
         static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
@@ -868,12 +883,13 @@ void store_kv(const float* k, const float* v, void* k_codes, uint16_t* k_scales,
                        reinterpret_cast<hipStream_t>(stream),
                        k, v, static_cast<uint8_t*>(k_codes), k_scales,
                        static_cast<uint8_t*>(v_codes), v_scales,
-                       width, pos, rows, at);
+                       width, pos, rows, at, ring_mask);
     check_launch();
 }
 
 void store_kv_rows(const float* k, const float* v, const RowCaches& kc, const RowCaches& vc,
-                   int width, int rows, const long long* at, void* stream) {
+                   int width, int rows, const long long* at, void* stream,
+                   int64_t ring_mask) {
     if (width <= 0 || (width % kSawGroupDim) != 0 || rows < 0 || rows > RowCaches::kMax ||
         (rows && (!k || !v || !at)) ||
         static_cast<int64_t>(rows) * (width / kSawGroupDim) > kMaxGridX) {
@@ -900,7 +916,7 @@ void store_kv_rows(const float* k, const float* v, const RowCaches& kc, const Ro
                                k + size_t(base) * size_t(width), v + size_t(base) * size_t(width),
                                static_cast<uint8_t*>(kc.codes[base]), kc.scales[base],
                                static_cast<uint8_t*>(vc.codes[base]), vc.scales[base],
-                               width, at + 2 * base);
+                               width, at + 2 * base, ring_mask);
         } else {
             const int r1 = base + (chunk > 1 ? 1 : 0);
             const int r2 = base + (chunk > 2 ? 2 : 0);
@@ -912,22 +928,23 @@ void store_kv_rows(const float* k, const float* v, const RowCaches& kc, const Ro
                                static_cast<uint8_t*>(kc.codes[r1]), kc.scales[r1], static_cast<uint8_t*>(vc.codes[r1]), vc.scales[r1],
                                static_cast<uint8_t*>(kc.codes[r2]), kc.scales[r2], static_cast<uint8_t*>(vc.codes[r2]), vc.scales[r2],
                                static_cast<uint8_t*>(kc.codes[r3]), kc.scales[r3], static_cast<uint8_t*>(vc.codes[r3]), vc.scales[r3],
-                               width, at + 2 * base);
+                               width, at + 2 * base, ring_mask);
         }
         check_launch();
     }
     return;
 #else
     hipLaunchKernelGGL(encode_kv_rows_host, dim3(width / kSawGroupDim, rows, 2), dim3(kSawGroupDim),
-                       0, reinterpret_cast<hipStream_t>(stream), k, v, kc, vc, width, at);
+                       0, reinterpret_cast<hipStream_t>(stream), k, v, kc, vc, width, at, ring_mask);
     check_launch();
 #endif
 }
 
 void store_kv_rows_device(const float* k, const float* v, const RowCaches* kc, const RowCaches* vc,
-                          int width, int rows, const long long* at, void* stream) {
+                          int width, int rows, const long long* at, void* stream,
+                          int64_t ring_mask) {
     hipLaunchKernelGGL(encode_kv_rows, dim3(width / kSawGroupDim, rows, 2), dim3(kSawGroupDim),
-                       0, reinterpret_cast<hipStream_t>(stream), k, v, kc, vc, width, at);
+                       0, reinterpret_cast<hipStream_t>(stream), k, v, kc, vc, width, at, ring_mask);
     check_launch();
 }
 #endif
@@ -1132,7 +1149,9 @@ __device__ __forceinline__ void q4_prep_5in1_body(
     long long turn_pos,
     float eps,
     uint16_t* __restrict__ hot_k = nullptr,
-    uint16_t* __restrict__ hot_v = nullptr) {
+    uint16_t* __restrict__ hot_v = nullptr,
+    int idx_pool_fmt = 0,
+    int64_t ring_mask = 0) {
     constexpr int kKvEnd = N_HEAD + 2 * N_KV;
     const int blk = int(blockIdx.x);
     const int tid = int(threadIdx.x);
@@ -1254,8 +1273,9 @@ __device__ __forceinline__ void q4_prep_5in1_body(
                 const long long blk_start = target_pos - 63;
 #pragma unroll 1
                 for (int i = 0; i < 63; ++i) {
+                    const long long arch_row = ring_mask ? ((blk_start + i) & ring_mask) : (blk_start + i);
                     saw4_encode_hot_row_256(hot_plane, dst_codes_base, dst_scales_base,
-                                            /*kv_heads=*/N_KV, kvh, blk_start + i,
+                                            /*kv_heads=*/N_KV, kvh, arch_row,
                                             tid, sub, lane,
                                             sm.s_bad, sm.s_wpk, sm.s_wss, sm.s_werr,
                                             sm.cand_bits, sm.s_scale_bits, sm.s_q, sm.sv);
@@ -1270,8 +1290,9 @@ __device__ __forceinline__ void q4_prep_5in1_body(
                 const float y63 = (cur_bad != 0) ? 0.0f : __half2float(__ushort_as_half(hbits));
                 if (!isfinite(y63)) sm.s_bad[sub] = 1;
                 __syncthreads();
+                const long long kv_row = ring_mask ? (target_pos & ring_mask) : target_pos;
                 saw4_encode_y_256(y63, sm.s_bad[sub], dst_codes_base, dst_scales_base,
-                                  /*kv_heads=*/N_KV, kvh, target_pos, sub, lane,
+                                  /*kv_heads=*/N_KV, kvh, kv_row, sub, lane,
                                   sm.s_wpk, sm.s_wss, sm.s_werr,
                                   sm.cand_bits, sm.s_scale_bits, sm.s_q, sm.sv);
                 __syncthreads();
@@ -1279,8 +1300,9 @@ __device__ __forceinline__ void q4_prep_5in1_body(
             return;
         }
         } else {
+        const long long kv_row = ring_mask ? (target_pos & ring_mask) : target_pos;
         saw4_encode_y_256(y, sm.s_bad[sub], dst_codes_base, dst_scales_base,
-                          /*kv_heads=*/N_KV, kvh, target_pos, sub, lane,
+                          /*kv_heads=*/N_KV, kvh, kv_row, sub, lane,
                           sm.s_wpk, sm.s_wss, sm.s_werr, sm.cand_bits, sm.s_scale_bits, sm.s_q, sm.sv);
         return;
         }
@@ -1323,22 +1345,45 @@ __device__ __forceinline__ void q4_prep_5in1_body(
             }
             __syncthreads();
             const long long b = target_pos / idx_block;
-            float* dst_pool = idx_pool + size_t(b) * kIdxDim;
             const int half = n_rot >> 1;
-            if (tid < half) {
-                const long long turn_first = turn_pos - (idx_block - 1);
+            if (idx_pool_fmt == 0) {
+                float* dst_pool = idx_pool + size_t(b) * kIdxDim;
+                if (tid < half) {
+                    const long long turn_first = turn_pos - (idx_block - 1);
 #if defined(__MUSA_BUILD__)
-                const float theta = float(turn_first) * herd::musa_math::pow_pos_int_fast(theta_scale, tid);
+                    const float theta = float(turn_first) * herd::musa_math::pow_pos_int_fast(theta_scale, tid);
 #else
-                const float theta = float(turn_first) * powf(theta_scale, float(tid));
+                    const float theta = float(turn_first) * powf(theta_scale, float(tid));
 #endif
-                float s, c;
-                sincosf(theta, &s, &c);
-                const float x0 = sm.sv[0][tid], x1 = sm.sv[0][tid + half];
-                dst_pool[tid] = x0 * c - x1 * s;
-                dst_pool[tid + half] = x0 * s + x1 * c;
-            } else if (tid >= n_rot && tid < kIdxDim) {
-                dst_pool[tid] = sm.sv[0][tid];
+                    float s, c;
+                    sincosf(theta, &s, &c);
+                    const float x0 = sm.sv[0][tid], x1 = sm.sv[0][tid + half];
+                    dst_pool[tid] = x0 * c - x1 * s;
+                    dst_pool[tid + half] = x0 * s + x1 * c;
+                } else if (tid >= n_rot && tid < kIdxDim) {
+                    dst_pool[tid] = sm.sv[0][tid];
+                }
+            } else {
+                if (tid < half) {
+                    const long long turn_first = turn_pos - (idx_block - 1);
+#if defined(__MUSA_BUILD__)
+                    const float theta = float(turn_first) * herd::musa_math::pow_pos_int_fast(theta_scale, tid);
+#else
+                    const float theta = float(turn_first) * powf(theta_scale, float(tid));
+#endif
+                    float s, c;
+                    sincosf(theta, &s, &c);
+                    const float x0 = sm.sv[0][tid], x1 = sm.sv[0][tid + half];
+                    sm.sv[1][tid] = x0 * c - x1 * s;
+                    sm.sv[1][tid + half] = x0 * s + x1 * c;
+                } else if (tid >= n_rot && tid < kIdxDim) {
+                    sm.sv[1][tid] = sm.sv[0][tid];
+                }
+                __syncthreads();
+                const auto fmt = static_cast<herd::idx_pool_quant::IdxPoolFmt>(idx_pool_fmt);
+                uint8_t* dst_blk = reinterpret_cast<uint8_t*>(idx_pool) +
+                                   size_t(b) * herd::idx_pool_quant::block_bytes(fmt);
+                herd::idx_pool_quant::encode_block_128_smem(sm.sv[1], dst_blk, tid, fmt);
             }
         }
         if (tid < kIdxDim) {
@@ -1370,14 +1415,17 @@ q4_prep_5in1_musa_kernel(const float* __restrict__ qg,
                          float eps,
                          const long long* __restrict__ at,
                          uint16_t* __restrict__ hot_k,
-                         uint16_t* __restrict__ hot_v) {
+                         uint16_t* __restrict__ hot_v,
+                         int idx_pool_fmt = 0,
+                         int64_t ring_mask = 0) {
     __shared__ Q4Prep5in1Smem sm;
     const long long p = at ? at[0] : pos;
     const long long trn = at ? at[1] : turn0;
     q4_prep_5in1_body<USE_HOT, 0, N_HEAD, N_KV>(sm, qg, kraw, vraw, q_norm, k_norm, q_out,
                                                 k_codes, k_scales, v_codes, v_scales,
                                                 idx_kraw, idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
-                                                n_rot, theta_scale, p, p, trn, eps, hot_k, hot_v);
+                                                n_rot, theta_scale, p, p, trn, eps, hot_k, hot_v,
+                                                idx_pool_fmt, ring_mask);
 }
 
 // Wave J3 + Wave K + Wave M10-A1 + Wave CDM-10B: 1-launch multi-row contiguous window 5-in-1 QSA prep (rows in 2..8, 0 B LMEM!).
@@ -1406,7 +1454,9 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
                                 float eps,
                                 const long long* __restrict__ at,
                                 uint16_t* __restrict__ hot_k,
-                                uint16_t* __restrict__ hot_v) {
+                                uint16_t* __restrict__ hot_v,
+                                int idx_pool_fmt = 0,
+                                int64_t ring_mask = 0) {
     constexpr int kKvEnd = N_HEAD + 2 * N_KV;
     constexpr size_t kQgStride = size_t(N_HEAD) * 512u;
     constexpr size_t kKvStride = size_t(N_KV) * 256u;
@@ -1439,7 +1489,7 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
                     nullptr, k_norm, nullptr,
                     k_codes, k_scales, v_codes, v_scales,
                     nullptr, nullptr, nullptr, nullptr, nullptr, 0,
-                    n_rot, theta_scale, p, p, trn, eps, hot_k, hot_v);
+                    n_rot, theta_scale, p, p, trn, eps, hot_k, hot_v, 0, ring_mask);
                 if (t + 1 < rows) __syncthreads();
             }
         } else {
@@ -1451,7 +1501,7 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
                 nullptr, k_norm, nullptr,
                 k_codes, k_scales, v_codes, v_scales,
                 nullptr, nullptr, nullptr, nullptr, nullptr, 0,
-                n_rot, theta_scale, p, p, trn, eps, nullptr, nullptr);
+                n_rot, theta_scale, p, p, trn, eps, nullptr, nullptr, 0, ring_mask);
         }
         return;
     }
@@ -1468,7 +1518,7 @@ q4_prep_5in1_window_musa_kernel(const float* __restrict__ qg,
                 nullptr, nullptr, nullptr, nullptr,
                 idx_kraw ? (idx_kraw + size_t(t) * 128u) : nullptr, idx_kraw,
                 idx_k_norm, idx_raw_ring, idx_pool, idx_block,
-                n_rot, theta_scale, p, p0_idx, trn, eps, nullptr, nullptr);
+                n_rot, theta_scale, p, p0_idx, trn, eps, nullptr, nullptr, idx_pool_fmt, 0);
             if (t + 1 < rows) __syncthreads();
         }
     }
@@ -1494,7 +1544,9 @@ q4_prep_5in1_rows_device_musa_kernel(const float* __restrict__ qg,
                                      int n_rot,
                                      float theta_scale,
                                      float eps,
-                                     const long long* __restrict__ at) {
+                                     const long long* __restrict__ at,
+                                     int idx_pool_fmt = 0,
+                                     int64_t ring_mask = 0) {
     constexpr size_t kQgStride = size_t(N_HEAD) * 512u;
     constexpr size_t kKvStride = size_t(N_KV) * 256u;
     constexpr size_t kQOutStride = size_t(N_HEAD) * 256u;
@@ -1531,7 +1583,7 @@ q4_prep_5in1_rows_device_musa_kernel(const float* __restrict__ qg,
         idx_kraw ? (idx_kraw + size_t(r) * 128u) : nullptr,
         idx_cur,
         idx_k_norm, ring, pool, idx_block,
-        n_rot, theta_scale, p, p0_idx, trn, eps);
+        n_rot, theta_scale, p, p0_idx, trn, eps, nullptr, nullptr, idx_pool_fmt, ring_mask);
 }
 
 // Wave M9-C2 + Wave CDM-10B: Zero-LMEM host-pointer 5-in-1 QSA prep for non-graph q4rows (B=2/4/8 packed MTP / BGEN).
@@ -1557,7 +1609,9 @@ q4_prep_5in1_rows_host4_musa_kernel(const float* __restrict__ qg,
                                     int n_rot,
                                     float theta_scale,
                                     float eps,
-                                    const long long* __restrict__ at) {
+                                    const long long* __restrict__ at,
+                                    int idx_pool_fmt = 0,
+                                    int64_t ring_mask = 0) {
     constexpr size_t kQgStride = size_t(N_HEAD) * 512u;
     constexpr size_t kKvStride = size_t(N_KV) * 256u;
     constexpr size_t kQOutStride = size_t(N_HEAD) * 256u;
@@ -1601,7 +1655,7 @@ q4_prep_5in1_rows_host4_musa_kernel(const float* __restrict__ qg,
         idx_kraw ? (idx_kraw + size_t(r) * 128u) : nullptr,
         idx_cur,
         idx_k_norm, ring, pool, idx_block,
-        n_rot, theta_scale, p, p0_idx, trn, eps);
+        n_rot, theta_scale, p, p0_idx, trn, eps, nullptr, nullptr, idx_pool_fmt, ring_mask);
 }
 
 // Wave K (Black Magic 2) maintenance kernels (all strictly 0 B/thread LMEM).
@@ -1754,7 +1808,8 @@ void q4_prep_5in1_musa(const float* qg, const float* kraw, const float* vraw,
                        int n_rot, float theta_scale, int64_t pos, int64_t turn0,
                        float eps, const long long* at, void* stream,
                        uint16_t* hot_k, uint16_t* hot_v,
-                       int n_head, int n_kv) {
+                       int n_head, int n_kv,
+                       int idx_pool_fmt, int64_t ring_mask) {
     const bool is_half = q4_prep5in1_is_half_heads(n_head, n_kv, "q4_prep_5in1_musa");
     const bool has_idx = (idx_kraw && idx_raw_ring && idx_pool && idx_block > 0);
     const unsigned n_ctas = unsigned(n_head + 2 * n_kv) + (has_idx ? 1u : 0u);
@@ -1769,7 +1824,7 @@ void q4_prep_5in1_musa(const float* qg, const float* kraw, const float* vraw,
             static_cast<uint8_t*>(v_codes), v_scales,
             idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
             n_rot, theta_scale, static_cast<long long>(pos), static_cast<long long>(turn0),
-            eps, at, kHot ? hot_k : nullptr, kHot ? hot_v : nullptr);
+            eps, at, kHot ? hot_k : nullptr, kHot ? hot_v : nullptr, idx_pool_fmt, ring_mask);
     };
     const bool use_hot = (hot_k && hot_v);
     if (use_hot) {
@@ -1792,7 +1847,8 @@ void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* v
                               int n_rot, float theta_scale, int64_t pos, int64_t turn0,
                               int rows, float eps, const long long* at, void* stream,
                               uint16_t* hot_k, uint16_t* hot_v,
-                              int n_head, int n_kv) {
+                              int n_head, int n_kv,
+                              int idx_pool_fmt, int64_t ring_mask) {
     const bool is_half = q4_prep5in1_is_half_heads(n_head, n_kv, "q4_prep_5in1_window_musa");
     if (rows <= 0 || rows > 8) return;
     if (rows == 1) {
@@ -1800,7 +1856,7 @@ void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* v
                           k_codes, k_scales, v_codes, v_scales,
                           idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
                           n_rot, theta_scale, pos, turn0, eps, at, stream, hot_k, hot_v,
-                          n_head, n_kv);
+                          n_head, n_kv, idx_pool_fmt, ring_mask);
         return;
     }
     const bool has_idx = (idx_kraw && idx_raw_ring && idx_pool && idx_block > 0);
@@ -1816,7 +1872,7 @@ void q4_prep_5in1_window_musa(const float* qg, const float* kraw, const float* v
             static_cast<uint8_t*>(v_codes), v_scales,
             idx_kraw, idx_k_norm, idx_raw_ring, idx_pool, idx_block,
             n_rot, theta_scale, static_cast<long long>(pos), static_cast<long long>(turn0),
-            rows, eps, at, kHot ? hot_k : nullptr, kHot ? hot_v : nullptr);
+            rows, eps, at, kHot ? hot_k : nullptr, kHot ? hot_v : nullptr, idx_pool_fmt, ring_mask);
     };
     const bool use_hot = (hot_k && hot_v);
     if (use_hot) {
@@ -1837,7 +1893,8 @@ void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const flo
                                    const Q4IdxRowPtrs& idx_rows, int idx_block,
                                    int n_rot, float theta_scale, float eps,
                                    int rows, const long long* at, void* stream,
-                                   int n_head, int n_kv) {
+                                   int n_head, int n_kv,
+                                   int idx_pool_fmt, int64_t ring_mask) {
     const bool is_half = q4_prep5in1_is_half_heads(n_head, n_kv, "q4_prep_5in1_rows_device_musa");
     if (rows <= 0 || rows > 8) return;
     const bool has_idx = (idx_kraw && idx_block > 0);
@@ -1853,7 +1910,7 @@ void q4_prep_5in1_rows_device_musa(const float* qg, const float* kraw, const flo
             kc, vc, idx_kraw, idx_k_norm,
             rr(0), pl(0), rr(1), pl(1), rr(2), pl(2), rr(3), pl(3),
             rr(4), pl(4), rr(5), pl(5), rr(6), pl(6), rr(7), pl(7),
-            idx_block, n_rot, theta_scale, eps, at);
+            idx_block, n_rot, theta_scale, eps, at, idx_pool_fmt, ring_mask);
     };
     if (is_half) launch(std::true_type{});
     else launch(std::false_type{});
@@ -1868,7 +1925,8 @@ void q4_prep_5in1_rows_host_musa(const float* qg, const float* kraw, const float
                                  const Q4IdxRowPtrs& idx_rows, int idx_block,
                                  int n_rot, float theta_scale, float eps,
                                  int rows, const long long* at, void* stream,
-                                 int n_head, int n_kv) {
+                                 int n_head, int n_kv,
+                                 int idx_pool_fmt, int64_t ring_mask) {
     const bool is_half = q4_prep5in1_is_half_heads(n_head, n_kv, "q4_prep_5in1_rows_host_musa");
     if (rows <= 0 || rows > 8 || !qg || !kraw || !vraw || !q_norm || !k_norm || !q_out || !at) {
         std::fprintf(stderr, "SAW4: invalid q4_prep_5in1_rows_host_musa arguments\n");
@@ -1933,7 +1991,7 @@ void q4_prep_5in1_rows_host_musa(const float* qg, const float* kraw, const float
                 has_idx ? (idx_kraw + size_t(base) * 128u) : nullptr,
                 has_idx ? idx_k_norm : nullptr,
                 rr(0), pl(0), rr(1), pl(1), rr(2), pl(2), rr(3), pl(3),
-                has_idx ? idx_block : 0, n_rot, theta_scale, eps, at + 2 * base);
+                has_idx ? idx_block : 0, n_rot, theta_scale, eps, at + 2 * base, idx_pool_fmt, ring_mask);
         };
         if (is_half) launch(std::true_type{});
         else launch(std::false_type{});
@@ -2975,39 +3033,1431 @@ q4_qsa_topk_wide_musa_kernel(const float* __restrict__ score, int score_stride,
     }
 }
 
+
+// Quantized idx_pool MUSA QSA score kernels (Q4G32 / Q8G16), 0-shfl, 0-ballot, 0-atomic, <= 2,048 B SMEM.
+template <int Fmt>
+__global__ void __launch_bounds__(64, 4)
+q4_qsa_score_r2_64t_2bar_quant_musa_kernel(const float* __restrict__ idx_q,
+                                           const uint8_t* __restrict__ idx_pool,
+                                           float* __restrict__ score, int score_stride,
+                                           int max_blocks, int idx_block, long long pos,
+                                           int rows, const long long* __restrict__ at) {
+    alignas(16) __shared__ float s_red[2][2][4][32]; // 2,048 B
+    constexpr auto kFmt = static_cast<herd::idx_pool_quant::IdxPoolFmt>(Fmt);
+    constexpr size_t kBlkBytes = herd::idx_pool_quant::block_bytes(kFmt);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int b_cta0 = int(blockIdx.x) * 2;
+    const int b = b_cta0 + warp;
+    const bool in_bounds = (b < max_blocks);
+
+    const int t0 = int(blockIdx.y) * 2;
+    const int t1 = t0 + 1;
+    const bool has_t1 = (t1 < rows);
+    const long long p_base = at ? at[0] : pos;
+    const long long nv0 = (p_base + t0 + 1) / idx_block;
+    const long long nv1 = has_t1 ? ((p_base + t1 + 1) / idx_block) : 0;
+    const long long nv_max = (nv1 > nv0) ? nv1 : nv0;
+
+    if (b_cta0 >= nv_max) {
+        if (in_bounds) {
+            if (lane == 0) score[size_t(t0) * size_t(score_stride) + size_t(b)] = -INFINITY;
+            if (lane == 1 && has_t1) score[size_t(t1) * size_t(score_stride) + size_t(b)] = -INFINITY;
+        }
+        return;
+    }
+
+    const bool v0 = in_bounds && (b < nv0);
+    const bool v1 = in_bounds && has_t1 && (b < nv1);
+    const bool need = (v0 || v1);
+
+    const float4 k4 = need
+        ? herd::idx_pool_quant::decode_lane4(idx_pool + size_t(b) * kBlkBytes, lane, kFmt)
+        : float4{0.0f, 0.0f, 0.0f, 0.0f};
+    const float* qt0 = idx_q + size_t(t0) * 512u;
+    const float* qt1 = idx_q + size_t(t1) * 512u;
+
+    float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+    float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
+    if (v0) {
+        const float4 q00 = *reinterpret_cast<const float4*>(qt0 + 0u   + size_t(lane) * 4u);
+        const float4 q01 = *reinterpret_cast<const float4*>(qt0 + 128u + size_t(lane) * 4u);
+        const float4 q02 = *reinterpret_cast<const float4*>(qt0 + 256u + size_t(lane) * 4u);
+        const float4 q03 = *reinterpret_cast<const float4*>(qt0 + 384u + size_t(lane) * 4u);
+        d0_0 = k4.x * q00.x + k4.y * q00.y + k4.z * q00.z + k4.w * q00.w;
+        d0_1 = k4.x * q01.x + k4.y * q01.y + k4.z * q01.z + k4.w * q01.w;
+        d0_2 = k4.x * q02.x + k4.y * q02.y + k4.z * q02.z + k4.w * q02.w;
+        d0_3 = k4.x * q03.x + k4.y * q03.y + k4.z * q03.z + k4.w * q03.w;
+    }
+    if (v1) {
+        const float4 q10 = *reinterpret_cast<const float4*>(qt1 + 0u   + size_t(lane) * 4u);
+        const float4 q11 = *reinterpret_cast<const float4*>(qt1 + 128u + size_t(lane) * 4u);
+        const float4 q12 = *reinterpret_cast<const float4*>(qt1 + 256u + size_t(lane) * 4u);
+        const float4 q13 = *reinterpret_cast<const float4*>(qt1 + 384u + size_t(lane) * 4u);
+        d1_0 = k4.x * q10.x + k4.y * q10.y + k4.z * q10.z + k4.w * q10.w;
+        d1_1 = k4.x * q11.x + k4.y * q11.y + k4.z * q11.z + k4.w * q11.w;
+        d1_2 = k4.x * q12.x + k4.y * q12.y + k4.z * q12.z + k4.w * q12.w;
+        d1_3 = k4.x * q13.x + k4.y * q13.y + k4.z * q13.z + k4.w * q13.w;
+    }
+
+    s_red[0][warp][0][lane] = d0_0;
+    s_red[0][warp][1][lane] = d0_1;
+    s_red[0][warp][2][lane] = d0_2;
+    s_red[0][warp][3][lane] = d0_3;
+    s_red[1][warp][0][lane] = d1_0;
+    s_red[1][warp][1][lane] = d1_1;
+    s_red[1][warp][2][lane] = d1_2;
+    s_red[1][warp][3][lane] = d1_3;
+    __syncthreads();
+
+    if (lane < 4) {
+        const float r0 = herd::musa_reduce::reduce32_sum_aligned_f4(s_red[0][warp][lane]);
+        s_red[0][warp][0][lane] = (r0 > 0.0f ? r0 : 0.0f);
+    } else if (lane < 8) {
+        const int h = lane - 4;
+        const float r1 = herd::musa_reduce::reduce32_sum_aligned_f4(s_red[1][warp][h]);
+        s_red[1][warp][0][h] = (r1 > 0.0f ? r1 : 0.0f);
+    }
+    __syncthreads();
+
+    if (in_bounds) {
+        constexpr float inv_sqrt_d = 0.08838834764831845f;
+        if (lane == 0) {
+            const float tot0 = ((s_red[0][warp][0][0] + s_red[0][warp][0][1]) +
+                                s_red[0][warp][0][2]) + s_red[0][warp][0][3];
+            score[size_t(t0) * size_t(score_stride) + size_t(b)] = v0 ? (tot0 * inv_sqrt_d) : -INFINITY;
+        }
+        if (lane == 1 && has_t1) {
+            const float tot1 = ((s_red[1][warp][0][0] + s_red[1][warp][0][1]) +
+                                s_red[1][warp][0][2]) + s_red[1][warp][0][3];
+            score[size_t(t1) * size_t(score_stride) + size_t(b)] = v1 ? (tot1 * inv_sqrt_d) : -INFINITY;
+        }
+    }
+}
+
+template <int Fmt>
+__global__ void __launch_bounds__(256, 4)
+q4_qsa_score_r1_quant_musa_kernel(const float* __restrict__ idx_q, const uint8_t* __restrict__ idx_pool,
+                                  float* __restrict__ score, int score_stride, int max_blocks,
+                                  int idx_heads, int idx_dim, int idx_block, long long pos,
+                                  const long long* __restrict__ at) {
+    alignas(16) __shared__ float s_red[8][32]; // 1,024 B
+    constexpr auto kFmt = static_cast<herd::idx_pool_quant::IdxPoolFmt>(Fmt);
+    constexpr size_t kBlkBytes = herd::idx_pool_quant::block_bytes(kFmt);
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int b = int(blockIdx.x) * 8 + warp;
+    const int t = int(blockIdx.y);
+    const bool in_bounds = (b < max_blocks);
+
+    const long long p = (at ? at[0] : pos) + t;
+    const long long nv = (p + 1) / idx_block;
+    const bool valid = in_bounds && (b < nv);
+
+    const uint8_t* kb = valid ? (idx_pool + size_t(b) * kBlkBytes) : nullptr;
+    const float* qt = idx_q + size_t(t) * size_t(idx_heads) * size_t(idx_dim);
+    constexpr float inv_sqrt_d = 0.08838834764831845f;
+
+    const float4 k4 = valid
+        ? herd::idx_pool_quant::decode_lane4(kb, lane, kFmt)
+        : float4{0.0f, 0.0f, 0.0f, 0.0f};
+    float total = 0.0f;
+    for (int h = 0; h < idx_heads; ++h) {
+        float d = 0.0f;
+        if (valid) {
+            const float4 q4 = *reinterpret_cast<const float4*>(qt + size_t(h) * 128u + size_t(lane) * 4u);
+            d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+        }
+        s_red[warp][lane] = d;
+        __syncthreads();
+        if (lane == 0 && valid) {
+            const float r = herd::musa_reduce::reduce32_sum_aligned_f4(s_red[warp]);
+            total += (r > 0.0f ? r : 0.0f);
+        }
+        if (h + 1 < idx_heads) __syncthreads();
+    }
+    if (in_bounds && lane == 0) {
+        score[size_t(t) * size_t(score_stride) + size_t(b)] = valid ? (total * inv_sqrt_d) : -INFINITY;
+    }
+}
+
+template <int Fmt>
+__global__ void __launch_bounds__(256, 4)
+q4_qsa_prefill_tiled_score_quant_musa_kernel(const float* __restrict__ idx_q,
+                                             const uint8_t* __restrict__ idx_pool,
+                                             float* __restrict__ score, int score_stride,
+                                             int max_blocks, int idx_block, long long pos,
+                                             int rows) {
+    alignas(16) __shared__ float sQ[64][4]; // 1,024 B
+    alignas(16) __shared__ float sK[64][4]; // 1,024 B (total 2,048 B)
+    constexpr auto kFmt = static_cast<herd::idx_pool_quant::IdxPoolFmt>(Fmt);
+    constexpr size_t kBlkBytes = herd::idx_pool_quant::block_bytes(kFmt);
+    const int tid = int(threadIdx.x);
+    const int ty = tid >> 4;
+    const int tx = tid & 15;
+    const int q_base = int(blockIdx.y) * 16;
+    const int b_base = int(blockIdx.x) * 64;
+    const int last_t = (q_base + 15 < rows) ? (q_base + 15) : (rows - 1);
+    const long long nv_max = (last_t >= q_base) ? ((pos + last_t + 1) / idx_block) : 0;
+
+    const int t = q_base + ty;
+    const int b0 = b_base + tx;
+    const int b1 = b0 + 16;
+    const int b2 = b0 + 32;
+    const int b3 = b0 + 48;
+
+    if (b_base >= nv_max) {
+        if (t < rows) {
+            float* sc_row = score + size_t(t) * size_t(score_stride);
+            if (b0 < max_blocks) sc_row[b0] = -INFINITY;
+            if (b1 < max_blocks) sc_row[b1] = -INFINITY;
+            if (b2 < max_blocks) sc_row[b2] = -INFINITY;
+            if (b3 < max_blocks) sc_row[b3] = -INFINITY;
+        }
+        return;
+    }
+
+    float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
+    float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
+    float a20 = 0.0f, a21 = 0.0f, a22 = 0.0f, a23 = 0.0f;
+    float a30 = 0.0f, a31 = 0.0f, a32 = 0.0f, a33 = 0.0f;
+
+    const int load_r = tid >> 2;
+    const int load_k = tid & 3;
+    const int q_t = q_base + (load_r >> 2);
+    const int q_h = load_r & 3;
+    const bool q_in = (q_t < rows);
+    const int k_b = b_base + load_r;
+    const bool k_in = (k_b < max_blocks && k_b < nv_max);
+    const float* q_ptr = q_in ? (idx_q + (size_t(q_t) * 4u + size_t(q_h)) * 128u) : nullptr;
+    const uint8_t* k_blk = k_in ? (idx_pool + size_t(k_b) * kBlkBytes) : nullptr;
+    const int q_row_base = ty * 4;
+
+#pragma unroll 1
+    for (int k0 = 0; k0 < 128; k0 += 4) {
+        sQ[load_r][load_k] = q_in ? q_ptr[k0 + load_k] : 0.0f;
+        sK[load_r][load_k] = k_in ? herd::idx_pool_quant::decode_elem(k_blk, k0 + load_k, kFmt) : 0.0f;
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const float q0 = sQ[q_row_base + 0][kk];
+            const float q1 = sQ[q_row_base + 1][kk];
+            const float q2 = sQ[q_row_base + 2][kk];
+            const float q3 = sQ[q_row_base + 3][kk];
+            const float k0v = sK[tx +  0][kk];
+            const float k1v = sK[tx + 16][kk];
+            const float k2v = sK[tx + 32][kk];
+            const float k3v = sK[tx + 48][kk];
+            a00 = fmaf(q0, k0v, a00); a01 = fmaf(q0, k1v, a01); a02 = fmaf(q0, k2v, a02); a03 = fmaf(q0, k3v, a03);
+            a10 = fmaf(q1, k0v, a10); a11 = fmaf(q1, k1v, a11); a12 = fmaf(q1, k2v, a12); a13 = fmaf(q1, k3v, a13);
+            a20 = fmaf(q2, k0v, a20); a21 = fmaf(q2, k1v, a21); a22 = fmaf(q2, k2v, a22); a23 = fmaf(q2, k3v, a23);
+            a30 = fmaf(q3, k0v, a30); a31 = fmaf(q3, k1v, a31); a32 = fmaf(q3, k2v, a32); a33 = fmaf(q3, k3v, a33);
+        }
+        if (k0 + 4 < 128) __syncthreads();
+    }
+
+    if (t < rows) {
+        const long long nv = (pos + t + 1) / idx_block;
+        constexpr float inv_sqrt_d = 0.08838834764831845f;
+        float* sc_row = score + size_t(t) * size_t(score_stride);
+        auto emit = [&](int b, float x0, float x1, float x2, float x3) {
+            if (b < max_blocks) {
+                const float s0 = x0 > 0.0f ? x0 : 0.0f;
+                const float s1 = x1 > 0.0f ? x1 : 0.0f;
+                const float s2 = x2 > 0.0f ? x2 : 0.0f;
+                const float s3 = x3 > 0.0f ? x3 : 0.0f;
+                sc_row[b] = (b < nv) ? ((((s0 + s1) + s2) + s3) * inv_sqrt_d) : -INFINITY;
+            }
+        };
+        emit(b0, a00, a10, a20, a30);
+        emit(b1, a01, a11, a21, a31);
+        emit(b2, a02, a12, a22, a32);
+        emit(b3, a03, a13, a23, a33);
+    }
+}
+
+template <int Fmt>
+__global__ void __launch_bounds__(256, 4)
+q4_qsa_score_sibling_tree_quant_musa_kernel(const float* __restrict__ idx_q,
+                                            const uint8_t* __restrict__ idx_pool,
+                                            float* __restrict__ score, int score_stride,
+                                            int max_blocks, int idx_heads, int idx_dim,
+                                            int idx_block, long long base_pos,
+                                            const long long* __restrict__ at) {
+    alignas(16) __shared__ float s_red[8][32]; // 1,024 B
+    constexpr auto kFmt = static_cast<herd::idx_pool_quant::IdxPoolFmt>(Fmt);
+    constexpr size_t kBlkBytes = herd::idx_pool_quant::block_bytes(kFmt);
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int b = int(blockIdx.x) * 8 + warp;
+    const int t = int(blockIdx.y);
+    const bool in_bounds = (b < max_blocks);
+
+    const long long p_root = at ? at[0] : base_pos;
+    const long long nv = (p_root >= 0) ? ((p_root + 1) / idx_block) : 0;
+    const bool valid = in_bounds && (b < nv);
+
+    const uint8_t* kb = valid ? (idx_pool + size_t(b) * kBlkBytes) : nullptr;
+    const float* qt = idx_q + size_t(t) * size_t(idx_heads) * size_t(idx_dim);
+    constexpr float inv_sqrt_d = 0.08838834764831845f;
+
+    const float4 k4 = valid
+        ? herd::idx_pool_quant::decode_lane4(kb, lane, kFmt)
+        : float4{0.0f, 0.0f, 0.0f, 0.0f};
+    float total = 0.0f;
+    for (int h = 0; h < idx_heads; ++h) {
+        float d = 0.0f;
+        if (valid) {
+            const float4 q4 = *reinterpret_cast<const float4*>(qt + size_t(h) * 128u + size_t(lane) * 4u);
+            d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+        }
+        s_red[warp][lane] = d;
+        __syncthreads();
+        if (lane == 0 && valid) {
+            const float r = herd::musa_reduce::reduce32_sum_aligned_f4(s_red[warp]);
+            total += (r > 0.0f ? r : 0.0f);
+        }
+        if (h + 1 < idx_heads) __syncthreads();
+    }
+    if (in_bounds && lane == 0) {
+        score[size_t(t) * size_t(score_stride) + size_t(b)] = valid ? (total * inv_sqrt_d) : -INFINITY;
+    }
+}
+
+
+// ============================================================================
+// RC-1 + RC-7: Persistent Grid-Stride 4-Thread-Per-Block QSA Score Kernels (MUSA mp_21)
+// - 128 threads = 1 exact MTT S80 hardware warp (warpSize=128), 32 blocks/CTA/iter (4 threads/block)
+// - Each thread owns 1 complete 32-element group (1 uint4 = 16 B aligned Q4G32 load, 2 uint4 Q8G16, 8 float4 FP32)
+// - Zero local arrays + #pragma unroll 1 on word loop -> low VGPR (~48-64), strictly PRIV=0, high occupancy
+// - Factored Q4 dot: fmaf(dot_nibble, s, mn * q_sum) reuses nibble->float 8x across 2 rows x 4 heads
+// - Grid capped <= 256 CTAs; reads device at_d once for exact n_blocks (0.00 ms room(n) overscan)
+// - 0-shfl, 0-ballot, 0-atomic, 0 LMEM, static SMEM = 2,048 B (<= 3,072 B 4-Cluster cliff)
+// ============================================================================
+__device__ __forceinline__ void q4_qsa_dot4_h4(
+    const float* __restrict__ qt, size_t off,
+    float f0, float f1, float f2, float f3,
+    float& a0, float& a1, float& a2, float& a3) {
+    const float4 q0 = *reinterpret_cast<const float4*>(qt + 0u   + off);
+    a0 = fmaf(q0.x, f0, fmaf(q0.y, f1, fmaf(q0.z, f2, fmaf(q0.w, f3, a0))));
+    const float4 q1 = *reinterpret_cast<const float4*>(qt + 128u + off);
+    a1 = fmaf(q1.x, f0, fmaf(q1.y, f1, fmaf(q1.z, f2, fmaf(q1.w, f3, a1))));
+    const float4 q2 = *reinterpret_cast<const float4*>(qt + 256u + off);
+    a2 = fmaf(q2.x, f0, fmaf(q2.y, f1, fmaf(q2.z, f2, fmaf(q2.w, f3, a2))));
+    const float4 q3 = *reinterpret_cast<const float4*>(qt + 384u + off);
+    a3 = fmaf(q3.x, f0, fmaf(q3.y, f1, fmaf(q3.z, f2, fmaf(q3.w, f3, a3))));
+}
+
+template <int Fmt, bool TwoRow>
+__device__ __forceinline__ void q4_qsa_score_g4_block_dot(
+    const uint8_t* __restrict__ blk, int grp,
+    const float* __restrict__ qt0, const float* __restrict__ qt1,
+    float qs0_0, float qs0_1, float qs0_2, float qs0_3,
+    float qs1_0, float qs1_1, float qs1_2, float qs1_3,
+    bool v0, bool v1,
+    float& d0_0, float& d0_1, float& d0_2, float& d0_3,
+    float& d1_0, float& d1_1, float& d1_2, float& d1_3) {
+    const int base_d = grp * 32;
+    if constexpr (Fmt == 1) {
+        // Q4G32 (80 B = 5 x uint4): 1 aligned uint4 load = 32 packed 4-bit nibbles for group grp
+        const uint4 pk = *reinterpret_cast<const uint4*>(blk + size_t(grp) * 16u);
+        const float s = herd::idx_pool_quant::f16_to_float(reinterpret_cast<const uint16_t*>(blk + 64)[grp]);
+        const float mn = herd::idx_pool_quant::f16_to_float(reinterpret_cast<const uint16_t*>(blk + 72)[grp]);
+        float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+        float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
+#pragma unroll 1
+        for (int wi = 0; wi < 4; ++wi) {
+            const uint32_t w = (wi == 0) ? pk.x : ((wi == 1) ? pk.y : ((wi == 2) ? pk.z : pk.w));
+            const size_t off0 = size_t(base_d + wi * 8);
+            {
+                const float f0 = float(w & 0xFu);
+                const float f1 = float((w >> 4) & 0xFu);
+                const float f2 = float((w >> 8) & 0xFu);
+                const float f3 = float((w >> 12) & 0xFu);
+                if (v0) q4_qsa_dot4_h4(qt0, off0, f0, f1, f2, f3, a0_0, a0_1, a0_2, a0_3);
+                if constexpr (TwoRow) {
+                    if (v1) q4_qsa_dot4_h4(qt1, off0, f0, f1, f2, f3, a1_0, a1_1, a1_2, a1_3);
+                }
+            }
+            {
+                const float f4 = float((w >> 16) & 0xFu);
+                const float f5 = float((w >> 20) & 0xFu);
+                const float f6 = float((w >> 24) & 0xFu);
+                const float f7 = float(w >> 28);
+                if (v0) q4_qsa_dot4_h4(qt0, off0 + 4u, f4, f5, f6, f7, a0_0, a0_1, a0_2, a0_3);
+                if constexpr (TwoRow) {
+                    if (v1) q4_qsa_dot4_h4(qt1, off0 + 4u, f4, f5, f6, f7, a1_0, a1_1, a1_2, a1_3);
+                }
+            }
+        }
+        d0_0 = v0 ? fmaf(a0_0, s, mn * qs0_0) : 0.0f;
+        d0_1 = v0 ? fmaf(a0_1, s, mn * qs0_1) : 0.0f;
+        d0_2 = v0 ? fmaf(a0_2, s, mn * qs0_2) : 0.0f;
+        d0_3 = v0 ? fmaf(a0_3, s, mn * qs0_3) : 0.0f;
+        if constexpr (TwoRow) {
+            d1_0 = v1 ? fmaf(a1_0, s, mn * qs1_0) : 0.0f;
+            d1_1 = v1 ? fmaf(a1_1, s, mn * qs1_1) : 0.0f;
+            d1_2 = v1 ? fmaf(a1_2, s, mn * qs1_2) : 0.0f;
+            d1_3 = v1 ? fmaf(a1_3, s, mn * qs1_3) : 0.0f;
+        }
+    } else if constexpr (Fmt == 2) {
+        // Q8G16 (144 B = 9 x uint4): 2 Q8 groups of 16 int8s = 2 aligned uint4 loads
+        d0_0 = d0_1 = d0_2 = d0_3 = 0.0f;
+        if constexpr (TwoRow) d1_0 = d1_1 = d1_2 = d1_3 = 0.0f;
+#pragma unroll 1
+        for (int sub = 0; sub < 2; ++sub) {
+            const int g8 = grp * 2 + sub;
+            const uint4 pk = *reinterpret_cast<const uint4*>(blk + size_t(g8) * 16u);
+            const float s = herd::idx_pool_quant::f16_to_float(reinterpret_cast<const uint16_t*>(blk + 128)[g8]);
+            float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+            float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
+#pragma unroll 1
+            for (int wi = 0; wi < 4; ++wi) {
+                const uint32_t w = (wi == 0) ? pk.x : ((wi == 1) ? pk.y : ((wi == 2) ? pk.z : pk.w));
+                const float f0 = float(static_cast<int8_t>(w & 0xFFu));
+                const float f1 = float(static_cast<int8_t>((w >> 8) & 0xFFu));
+                const float f2 = float(static_cast<int8_t>((w >> 16) & 0xFFu));
+                const float f3 = float(static_cast<int8_t>(w >> 24));
+                const size_t off = size_t(g8 * 16 + wi * 4);
+                if (v0) q4_qsa_dot4_h4(qt0, off, f0, f1, f2, f3, a0_0, a0_1, a0_2, a0_3);
+                if constexpr (TwoRow) {
+                    if (v1) q4_qsa_dot4_h4(qt1, off, f0, f1, f2, f3, a1_0, a1_1, a1_2, a1_3);
+                }
+            }
+            if (v0) {
+                d0_0 = fmaf(a0_0, s, d0_0); d0_1 = fmaf(a0_1, s, d0_1);
+                d0_2 = fmaf(a0_2, s, d0_2); d0_3 = fmaf(a0_3, s, d0_3);
+            }
+            if constexpr (TwoRow) {
+                if (v1) {
+                    d1_0 = fmaf(a1_0, s, d1_0); d1_1 = fmaf(a1_1, s, d1_1);
+                    d1_2 = fmaf(a1_2, s, d1_2); d1_3 = fmaf(a1_3, s, d1_3);
+                }
+            }
+        }
+    } else {
+        // FP32 (512 B): 8 aligned float4 loads
+        float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+        float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
+        const float4* k4p = reinterpret_cast<const float4*>(blk) + grp * 8;
+#pragma unroll 1
+        for (int vi = 0; vi < 8; ++vi) {
+            const float4 k4 = k4p[vi];
+            const size_t off = size_t(base_d + vi * 4);
+            if (v0) q4_qsa_dot4_h4(qt0, off, k4.x, k4.y, k4.z, k4.w, a0_0, a0_1, a0_2, a0_3);
+            if constexpr (TwoRow) {
+                if (v1) q4_qsa_dot4_h4(qt1, off, k4.x, k4.y, k4.z, k4.w, a1_0, a1_1, a1_2, a1_3);
+            }
+        }
+        d0_0 = a0_0; d0_1 = a0_1; d0_2 = a0_2; d0_3 = a0_3;
+        if constexpr (TwoRow) { d1_0 = a1_0; d1_1 = a1_1; d1_2 = a1_2; d1_3 = a1_3; }
+    }
+}
+
+__device__ __forceinline__ float q4_qsa_group_qsum(const float* __restrict__ qt_h, int grp) {
+    const float4* p = reinterpret_cast<const float4*>(qt_h + size_t(grp) * 32u);
+    float s = 0.0f;
+#pragma unroll 1
+    for (int i = 0; i < 8; ++i) {
+        const float4 v = p[i];
+        s += (v.x + v.y) + (v.z + v.w);
+    }
+    return s;
+}
+
+template <int Fmt, bool TwoRow>
+__global__ void __launch_bounds__(128, 8)
+q4_qsa_score_persist256_musa_kernel(const float* __restrict__ idx_q,
+                                    const uint8_t* __restrict__ idx_pool,
+                                    float* __restrict__ score, int score_stride,
+                                    int max_blocks, int idx_block, long long pos,
+                                    int rows, const long long* __restrict__ at) {
+    // 32 blocks x 4 heads x 4 groups = 2,048 B SMEM (<= 3,072 B 4-Cluster cliff!)
+    alignas(16) __shared__ float s_red[32][4][4];
+    constexpr auto kFmt = static_cast<herd::idx_pool_quant::IdxPoolFmt>(Fmt);
+    constexpr size_t kBlkBytes = herd::idx_pool_quant::block_bytes(kFmt);
+    constexpr float inv_sqrt_d = 0.08838834764831845f;
+
+    const int tid = int(threadIdx.x);
+    const int blk_l = tid >> 2; // 0..31 (32 blocks/CTA/iter)
+    const int grp = tid & 3;    // 0..3  (4 groups of 32 dims)
+
+    const int t0 = TwoRow ? (int(blockIdx.y) * 2) : int(blockIdx.y);
+    const int t1 = t0 + 1;
+    const bool has_t1 = TwoRow && (t1 < rows);
+    const long long p_base = at ? at[0] : pos;
+    long long nv0 = (p_base + t0 + 1) / idx_block;
+    if (nv0 < 0) nv0 = 0;
+    if (nv0 > max_blocks) nv0 = max_blocks;
+    long long nv1 = has_t1 ? ((p_base + t1 + 1) / idx_block) : 0;
+    if (nv1 < 0) nv1 = 0;
+    if (nv1 > max_blocks) nv1 = max_blocks;
+    const int n_blocks = int((nv1 > nv0) ? nv1 : nv0);
+
+    const int cta_start = int(blockIdx.x) * 32;
+    if (cta_start >= n_blocks) return;
+
+    const float* qt0 = idx_q + size_t(t0) * 512u;
+    const float* qt1 = has_t1 ? (idx_q + size_t(t1) * 512u) : nullptr;
+
+    float qs0_0 = 0.0f, qs0_1 = 0.0f, qs0_2 = 0.0f, qs0_3 = 0.0f;
+    float qs1_0 = 0.0f, qs1_1 = 0.0f, qs1_2 = 0.0f, qs1_3 = 0.0f;
+    if constexpr (Fmt == 1) {
+        qs0_0 = q4_qsa_group_qsum(qt0 + 0u,   grp);
+        qs0_1 = q4_qsa_group_qsum(qt0 + 128u, grp);
+        qs0_2 = q4_qsa_group_qsum(qt0 + 256u, grp);
+        qs0_3 = q4_qsa_group_qsum(qt0 + 384u, grp);
+        if constexpr (TwoRow) {
+            if (has_t1) {
+                qs1_0 = q4_qsa_group_qsum(qt1 + 0u,   grp);
+                qs1_1 = q4_qsa_group_qsum(qt1 + 128u, grp);
+                qs1_2 = q4_qsa_group_qsum(qt1 + 256u, grp);
+                qs1_3 = q4_qsa_group_qsum(qt1 + 384u, grp);
+            }
+        }
+    }
+
+    const int stride_b = int(gridDim.x) * 32;
+#pragma unroll 1
+    for (int b_cta = cta_start; b_cta < n_blocks; b_cta += stride_b) {
+        const int b = b_cta + blk_l;
+        const bool v0 = (b < int(nv0));
+        const bool v1 = has_t1 && (b < int(nv1));
+        float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+        float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
+        if (v0 || v1) {
+            q4_qsa_score_g4_block_dot<Fmt, TwoRow>(
+                idx_pool + size_t(b) * kBlkBytes, grp, qt0, qt1,
+                qs0_0, qs0_1, qs0_2, qs0_3, qs1_0, qs1_1, qs1_2, qs1_3,
+                v0, v1,
+                d0_0, d0_1, d0_2, d0_3, d1_0, d1_1, d1_2, d1_3);
+        }
+
+        s_red[blk_l][0][grp] = d0_0;
+        s_red[blk_l][1][grp] = d0_1;
+        s_red[blk_l][2][grp] = d0_2;
+        s_red[blk_l][3][grp] = d0_3;
+        __syncthreads();
+        if (grp == 0 && b < n_blocks) {
+            float tot = 0.0f;
+            if (v0) {
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float r = (s_red[blk_l][h][0] + s_red[blk_l][h][1]) +
+                                    (s_red[blk_l][h][2] + s_red[blk_l][h][3]);
+                    tot += (r > 0.0f ? r : 0.0f);
+                }
+            }
+            score[size_t(t0) * size_t(score_stride) + size_t(b)] = v0 ? (tot * inv_sqrt_d) : -INFINITY;
+        }
+        if constexpr (TwoRow) {
+            __syncthreads();
+            s_red[blk_l][0][grp] = d1_0;
+            s_red[blk_l][1][grp] = d1_1;
+            s_red[blk_l][2][grp] = d1_2;
+            s_red[blk_l][3][grp] = d1_3;
+            __syncthreads();
+            if (grp == 0 && has_t1 && b < n_blocks) {
+                float tot = 0.0f;
+                if (v1) {
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        const float r = (s_red[blk_l][h][0] + s_red[blk_l][h][1]) +
+                                        (s_red[blk_l][h][2] + s_red[blk_l][h][3]);
+                        tot += (r > 0.0f ? r : 0.0f);
+                    }
+                }
+                score[size_t(t1) * size_t(score_stride) + size_t(b)] = v1 ? (tot * inv_sqrt_d) : -INFINITY;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int Fmt>
+__global__ void __launch_bounds__(256, 4)
+q4_qsa_score_persist256_gen_musa_kernel(const float* __restrict__ idx_q,
+                                        const uint8_t* __restrict__ idx_pool,
+                                        float* __restrict__ score, int score_stride,
+                                        int max_blocks, int idx_heads, int idx_dim,
+                                        int idx_block, long long pos,
+                                        const long long* __restrict__ at) {
+    alignas(16) __shared__ float s_red[8][32]; // 1,024 B (<= 3,072 B cliff)
+    constexpr auto kFmt = static_cast<herd::idx_pool_quant::IdxPoolFmt>(Fmt);
+    constexpr size_t kBlkBytes = herd::idx_pool_quant::block_bytes(kFmt);
+
+    const int sw = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int t = int(blockIdx.y);
+    const long long p = (at ? at[0] : pos) + t;
+    long long nv = (p + 1) / idx_block;
+    if (nv < 0) nv = 0;
+    if (nv > max_blocks) nv = max_blocks;
+    const int n_blocks = int(nv);
+
+    const int cta_start = int(blockIdx.x) * 8;
+    if (cta_start >= n_blocks) return;
+
+    const float* qt = idx_q + size_t(t) * size_t(idx_heads) * size_t(idx_dim);
+#if defined(__MUSA_ARCH__)
+    const float inv_sqrt_d = (idx_dim == 128) ? 0.08838834764831845f : __musa_rsqrt_rn_f(float(idx_dim));
+#else
+    const float inv_sqrt_d = (idx_dim == 128) ? 0.08838834764831845f : rsqrtf(float(idx_dim));
+#endif
+
+    const int stride_b = int(gridDim.x) * 8;
+#pragma unroll 1
+    for (int b_cta = cta_start; b_cta < n_blocks; b_cta += stride_b) {
+        const int b = b_cta + sw;
+        const bool valid = (b < n_blocks);
+        float total = 0.0f;
+        if (idx_dim == 128) {
+            const float4 k4 = valid
+                ? ((Fmt == 0)
+                       ? *reinterpret_cast<const float4*>(idx_pool + size_t(b) * 512u + size_t(lane) * 16u)
+                       : herd::idx_pool_quant::decode_lane4(idx_pool + size_t(b) * kBlkBytes, lane, kFmt))
+                : float4{0.0f, 0.0f, 0.0f, 0.0f};
+            for (int h = 0; h < idx_heads; ++h) {
+                float d = 0.0f;
+                if (valid) {
+                    const float4 q4 = *reinterpret_cast<const float4*>(qt + size_t(h) * 128u + size_t(lane) * 4u);
+                    d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+                }
+                s_red[sw][lane] = d;
+                __syncthreads();
+                if (lane == 0 && valid) {
+                    const float r = herd::musa_reduce::reduce32_sum_aligned_f4(s_red[sw]);
+                    total += (r > 0.0f ? r : 0.0f);
+                }
+                __syncthreads();
+            }
+        } else {
+            const float* kb = valid ? (reinterpret_cast<const float*>(idx_pool) + size_t(b) * size_t(idx_dim)) : nullptr;
+            for (int h = 0; h < idx_heads; ++h) {
+                float d = 0.0f;
+                if (valid) {
+                    const float* qh = qt + size_t(h) * size_t(idx_dim);
+                    for (int i = lane; i < idx_dim; i += 32) d = fmaf(kb[i], qh[i], d);
+                }
+                s_red[sw][lane] = d;
+                __syncthreads();
+                if (lane == 0 && valid) {
+                    const float r = herd::musa_reduce::reduce32_sum_aligned_f4(s_red[sw]);
+                    total += (r > 0.0f ? r : 0.0f);
+                }
+                __syncthreads();
+            }
+        }
+        if (valid && lane == 0) {
+            score[size_t(t) * size_t(score_stride) + size_t(b)] = total * inv_sqrt_d;
+        }
+    }
+}
+
+template <int Fmt>
+__global__ void __launch_bounds__(128, 8)
+q4_qsa_score_seqs_musa_kernel(Q4QsaScoreSeqs seqs, int idx_heads, int idx_dim, int idx_block) {
+    alignas(16) __shared__ float s_red[32][4][4]; // 2,048 B (<= 3,072 B 4-Cluster cliff!)
+    constexpr auto kFmt = static_cast<herd::idx_pool_quant::IdxPoolFmt>(Fmt);
+    constexpr size_t kBlkBytes = herd::idx_pool_quant::block_bytes(kFmt);
+    constexpr float inv_sqrt_d = 0.08838834764831845f;
+
+    const int slot = int(blockIdx.y);
+    if (slot >= seqs.n) return;
+    const auto& sr = seqs.row[slot];
+    if (sr.rows <= 0 || sr.max_blocks <= 0) return;
+
+    const int tid = int(threadIdx.x);
+    const int blk_l = tid >> 2;
+    const int grp = tid & 3;
+    const uint8_t* pool_u8 = reinterpret_cast<const uint8_t*>(sr.idx_pool);
+    const long long p_base = sr.at ? sr.at[0] : sr.pos;
+
+    if (idx_dim == 128 && idx_heads == 4) {
+        const int cta_start = int(blockIdx.x) * 32;
+        const int stride_b = int(gridDim.x) * 32;
+#pragma unroll 1
+        for (int t0 = 0; t0 < sr.rows; t0 += 2) {
+            const int t1 = t0 + 1;
+            const bool has_t1 = (t1 < sr.rows);
+            long long nv0 = (p_base + t0 + 1) / idx_block;
+            if (nv0 < 0) nv0 = 0;
+            if (nv0 > sr.max_blocks) nv0 = sr.max_blocks;
+            long long nv1 = has_t1 ? ((p_base + t1 + 1) / idx_block) : 0;
+            if (nv1 < 0) nv1 = 0;
+            if (nv1 > sr.max_blocks) nv1 = sr.max_blocks;
+            const int n_blocks = int((nv1 > nv0) ? nv1 : nv0);
+            if (cta_start >= n_blocks) continue;
+
+            const float* qt0 = sr.idx_q + size_t(t0) * 512u;
+            const float* qt1 = has_t1 ? (sr.idx_q + size_t(t1) * 512u) : nullptr;
+            float qs0_0 = 0.0f, qs0_1 = 0.0f, qs0_2 = 0.0f, qs0_3 = 0.0f;
+            float qs1_0 = 0.0f, qs1_1 = 0.0f, qs1_2 = 0.0f, qs1_3 = 0.0f;
+            if constexpr (Fmt == 1) {
+                qs0_0 = q4_qsa_group_qsum(qt0 + 0u,   grp);
+                qs0_1 = q4_qsa_group_qsum(qt0 + 128u, grp);
+                qs0_2 = q4_qsa_group_qsum(qt0 + 256u, grp);
+                qs0_3 = q4_qsa_group_qsum(qt0 + 384u, grp);
+                if (has_t1) {
+                    qs1_0 = q4_qsa_group_qsum(qt1 + 0u,   grp);
+                    qs1_1 = q4_qsa_group_qsum(qt1 + 128u, grp);
+                    qs1_2 = q4_qsa_group_qsum(qt1 + 256u, grp);
+                    qs1_3 = q4_qsa_group_qsum(qt1 + 384u, grp);
+                }
+            }
+
+#pragma unroll 1
+            for (int b_cta = cta_start; b_cta < n_blocks; b_cta += stride_b) {
+                const int b = b_cta + blk_l;
+                const bool v0 = (b < int(nv0));
+                const bool v1 = has_t1 && (b < int(nv1));
+                float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+                float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
+                if (v0 || v1) {
+                    q4_qsa_score_g4_block_dot<Fmt, true>(
+                        pool_u8 + size_t(b) * kBlkBytes, grp, qt0, qt1,
+                        qs0_0, qs0_1, qs0_2, qs0_3, qs1_0, qs1_1, qs1_2, qs1_3,
+                        v0, v1,
+                        d0_0, d0_1, d0_2, d0_3, d1_0, d1_1, d1_2, d1_3);
+                }
+
+                s_red[blk_l][0][grp] = d0_0;
+                s_red[blk_l][1][grp] = d0_1;
+                s_red[blk_l][2][grp] = d0_2;
+                s_red[blk_l][3][grp] = d0_3;
+                __syncthreads();
+                if (grp == 0 && b < n_blocks) {
+                    float tot = 0.0f;
+                    if (v0) {
+#pragma unroll
+                        for (int h = 0; h < 4; ++h) {
+                            const float r = (s_red[blk_l][h][0] + s_red[blk_l][h][1]) +
+                                            (s_red[blk_l][h][2] + s_red[blk_l][h][3]);
+                            tot += (r > 0.0f ? r : 0.0f);
+                        }
+                    }
+                    sr.score[size_t(t0) * size_t(sr.score_stride) + size_t(b)] = v0 ? (tot * inv_sqrt_d) : -INFINITY;
+                }
+                __syncthreads();
+                if (has_t1) {
+                    s_red[blk_l][0][grp] = d1_0;
+                    s_red[blk_l][1][grp] = d1_1;
+                    s_red[blk_l][2][grp] = d1_2;
+                    s_red[blk_l][3][grp] = d1_3;
+                    __syncthreads();
+                    if (grp == 0 && b < n_blocks) {
+                        float tot = 0.0f;
+                        if (v1) {
+#pragma unroll
+                            for (int h = 0; h < 4; ++h) {
+                                const float r = (s_red[blk_l][h][0] + s_red[blk_l][h][1]) +
+                                                (s_red[blk_l][h][2] + s_red[blk_l][h][3]);
+                                tot += (r > 0.0f ? r : 0.0f);
+                            }
+                        }
+                        sr.score[size_t(t1) * size_t(sr.score_stride) + size_t(b)] = v1 ? (tot * inv_sqrt_d) : -INFINITY;
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+        return;
+    }
+
+    // General idx_heads / idx_dim fallback (4 sub-warps of 32 lanes = 4 blocks/iter)
+    const int sw = tid >> 5;
+    const int lane = tid & 31;
+    float* s_flat = &s_red[0][0][0];
+    const int cta_start = int(blockIdx.x) * 4;
+    const int stride_b = int(gridDim.x) * 4;
+#if defined(__MUSA_ARCH__)
+    const float inv_gen = (idx_dim == 128) ? inv_sqrt_d : __musa_rsqrt_rn_f(float(idx_dim));
+#else
+    const float inv_gen = (idx_dim == 128) ? inv_sqrt_d : rsqrtf(float(idx_dim));
+#endif
+    for (int t = 0; t < sr.rows; ++t) {
+        long long nv = (p_base + t + 1) / idx_block;
+        if (nv < 0) nv = 0;
+        if (nv > sr.max_blocks) nv = sr.max_blocks;
+        const int n_blocks = int(nv);
+        if (cta_start >= n_blocks) continue;
+        const float* qt = sr.idx_q + size_t(t) * size_t(idx_heads) * size_t(idx_dim);
+        for (int b_cta = cta_start; b_cta < n_blocks; b_cta += stride_b) {
+            const int b = b_cta + sw;
+            const bool valid = (b < n_blocks);
+            float total = 0.0f;
+            for (int h = 0; h < idx_heads; ++h) {
+                float d = 0.0f;
+                if (valid) {
+                    if (idx_dim == 128) {
+                        const float4 k4 = (Fmt == 0)
+                            ? *reinterpret_cast<const float4*>(pool_u8 + size_t(b) * 512u + size_t(lane) * 16u)
+                            : herd::idx_pool_quant::decode_lane4(pool_u8 + size_t(b) * kBlkBytes, lane, kFmt);
+                        const float4 q4 = *reinterpret_cast<const float4*>(qt + size_t(h) * 128u + size_t(lane) * 4u);
+                        d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+                    } else {
+                        const float* kb = reinterpret_cast<const float*>(pool_u8) + size_t(b) * size_t(idx_dim);
+                        const float* qh = qt + size_t(h) * size_t(idx_dim);
+                        for (int i = lane; i < idx_dim; i += 32) d = fmaf(kb[i], qh[i], d);
+                    }
+                }
+                s_flat[sw * 32 + lane] = d;
+                __syncthreads();
+                if (lane == 0 && valid) {
+                    const float r = herd::musa_reduce::reduce32_sum_aligned_f4(s_flat + sw * 32);
+                    total += (r > 0.0f ? r : 0.0f);
+                }
+                __syncthreads();
+            }
+            if (valid && lane == 0) {
+                sr.score[size_t(t) * size_t(sr.score_stride) + size_t(b)] = total * inv_gen;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// RC-2: Multi-CTA Zero-Atomic Parallel 7-Bit Radix Top-K (MUSA mp_21)
+// - kQsaTopkParts = 64 CTAs/row, blockDim = 128 (1 full S80 warp)
+// - Bank-conflict-free zero-atomic SMEM histogram: uint8_t s_hist[128][128] (16,384 B)
+//   + uint32_t s_acc[128] (512 B) = 16,896 B (<= 28,672 B)
+// - float4 loads, device-side state[row].done early-exit (100% MUSA-Graph safe)
+// - Exact 0-ULP match to q4_qsa_topk_wide_musa_kernel on all edge cases
+// ============================================================================
+constexpr int kQsaTopkParts = 64;
+constexpr int kQsaTopkBins = 128;
+constexpr int kQsaTopkMaxRows = 32;
+constexpr int kQsaTopkMaxDevs = 16;
+
+struct alignas(32) QsaTopkRowState {
+    uint32_t prefix;
+    int32_t above;
+    int32_t done;     // 0=radix active, 1=radix done (run scatter), 2=trivial done (skip scatter)
+    int32_t exact_ge;
+    int32_t nv;
+    int32_t n_tail;
+    int32_t n_kv;
+    int32_t _pad;
+};
+
+struct QsaTopkFlatRow {
+    const float* score;
+    int32_t* sel_ids;
+    int32_t* sel_count;
+    const long long* at;
+    int64_t pos;
+    int row_in_seq;
+    int score_stride;
+    int sel_cap;
+};
+
+struct QsaTopkFlatBatch {
+    int n_rows;
+    QsaTopkFlatRow row[kQsaTopkMaxRows];
+};
+
+struct QsaTopkWs {
+    void* base = nullptr;
+    uint32_t* hist = nullptr;
+    uint32_t* part_gt = nullptr;
+    uint32_t* part_eq = nullptr;
+    QsaTopkRowState* state = nullptr;
+    bool ready = false;
+};
+
+static QsaTopkWs g_qsa_topk_ws[kQsaTopkMaxDevs];
+
+static QsaTopkWs* qsa_topk_get_or_alloc_ws(int dev, bool allow_alloc) noexcept {
+    if (dev < 0 || dev >= kQsaTopkMaxDevs) return nullptr;
+    auto& ws = g_qsa_topk_ws[dev];
+    if (ws.ready) return &ws;
+    if (!allow_alloc) return nullptr;
+    int prev_dev = -1;
+    (void)hipGetDevice(&prev_dev);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (prev_dev != dev && hipSetDevice(dev) != hipSuccess) return nullptr;
+#else
+    if (prev_dev != dev && cudaSetDevice(dev) != cudaSuccess) return nullptr;
+#endif
+    const size_t hist_bytes = size_t(kQsaTopkMaxRows) * size_t(kQsaTopkParts) * size_t(kQsaTopkBins) * sizeof(uint32_t);
+    const size_t part_bytes = size_t(kQsaTopkMaxRows) * size_t(kQsaTopkParts) * sizeof(uint32_t);
+    const size_t state_bytes = size_t(kQsaTopkMaxRows) * sizeof(QsaTopkRowState);
+    const size_t total_bytes = hist_bytes + 2u * part_bytes + state_bytes + 256u;
+    void* ptr = nullptr;
+    if (hipMalloc(&ptr, total_bytes) == hipSuccess && ptr != nullptr) {
+        uint8_t* p = static_cast<uint8_t*>(ptr);
+        ws.base = ptr;
+        ws.hist = reinterpret_cast<uint32_t*>(p);
+        p += hist_bytes;
+        ws.part_gt = reinterpret_cast<uint32_t*>(p);
+        p += part_bytes;
+        ws.part_eq = reinterpret_cast<uint32_t*>(p);
+        p += part_bytes;
+        ws.state = reinterpret_cast<QsaTopkRowState*>(p);
+        ws.ready = true;
+    }
+#if defined(__HIP_PLATFORM_AMD__)
+    if (prev_dev >= 0 && prev_dev != dev) (void)hipSetDevice(prev_dev);
+#else
+    if (prev_dev >= 0 && prev_dev != dev) (void)cudaSetDevice(prev_dev);
+#endif
+    return ws.ready ? &ws : nullptr;
+}
+
+template <int Pass, int Shift, int Nbins>
+__global__ void __launch_bounds__(128, 2)
+q4_qsa_topk_radix_count_musa_kernel(QsaTopkFlatBatch batch, int top_blocks, int idx_block,
+                                    uint32_t* __restrict__ hist_all,
+                                    const QsaTopkRowState* __restrict__ states) {
+    alignas(16) __shared__ uint8_t s_hist[128][128]; // 16,384 B
+    alignas(16) __shared__ uint32_t s_acc[128];      //    512 B (total = 16,896 B <= 28,672 B)
+
+    const int part = int(blockIdx.x);
+    const int qi = int(blockIdx.y);
+    if (qi >= batch.n_rows) return;
+
+    int nv = 0;
+    uint32_t prefix = 0u;
+    if constexpr (Pass == 0) {
+        const auto& fr = batch.row[qi];
+        const long long p = (fr.at ? fr.at[0] : fr.pos) + fr.row_in_seq;
+        const int n_kv = int(p + 1);
+        nv = n_kv / idx_block;
+        if (nv < 0) nv = 0;
+        if (nv > fr.score_stride) nv = fr.score_stride;
+        if (top_blocks <= 0 || nv <= top_blocks) return;
+    } else {
+        const QsaTopkRowState st = states[qi];
+        if (st.done != 0) return;
+        nv = st.nv;
+        prefix = st.prefix;
+    }
+
+    const int tid = int(threadIdx.x);
+    {
+        uint32_t* h32 = reinterpret_cast<uint32_t*>(s_hist);
+        constexpr int kZeroWords = Nbins * 32;
+#pragma unroll 8
+        for (int i = tid; i < kZeroWords; i += 128) h32[i] = 0u;
+    }
+    s_acc[tid] = 0u;
+    __syncthreads();
+
+    const auto& fr = batch.row[qi];
+    const float* sc = fr.score;
+    const int chunk = (nv + kQsaTopkParts - 1) / kQsaTopkParts;
+    const int begin = part * chunk;
+    const int end = (begin + chunk < nv) ? (begin + chunk) : nv;
+
+    constexpr uint32_t bin_mask = uint32_t(Nbins - 1);
+    constexpr int kHiShift = (Pass == 0) ? 0 : (Shift + (Pass == 4 ? 4 : 7));
+    constexpr uint32_t hi_mask = (Pass == 0) ? 0u : (0xFFFFFFFFu << kHiShift);
+
+    auto flush_smem = [&]() {
+        __syncthreads();
+        if (tid < Nbins) {
+            const uint32_t* row_u32 = reinterpret_cast<const uint32_t*>(s_hist[tid]);
+            uint32_t sum = s_acc[tid];
+#pragma unroll 8
+            for (int w = 0; w < 32; ++w) {
+                const uint32_t v = row_u32[w];
+                sum += (v & 0xFFu) + ((v >> 8) & 0xFFu) + ((v >> 16) & 0xFFu) + (v >> 24);
+            }
+            s_acc[tid] = sum;
+            uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(s_hist[tid]);
+#pragma unroll 8
+            for (int w = 0; w < 32; ++w) dst_u32[w] = 0u;
+        }
+        __syncthreads();
+    };
+
+    auto tally = [&](float val) {
+        const uint32_t k = q4_qsa_order_key_musa(val);
+        if constexpr (Pass == 0) {
+            const uint32_t bin = (k >> Shift) & bin_mask;
+            s_hist[bin][tid] = uint8_t(s_hist[bin][tid] + 1u);
+        } else {
+            if ((k & hi_mask) == prefix) {
+                const uint32_t bin = (k >> Shift) & bin_mask;
+                s_hist[bin][tid] = uint8_t(s_hist[bin][tid] + 1u);
+            }
+        }
+    };
+
+    if (begin < end) {
+        // Align to 16-byte float4 boundary when sc is 16-byte aligned.
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(sc) & 15u) == 0u);
+        int b4_start = aligned16 ? ((begin + 3) & ~3) : end;
+        if (b4_start > end) b4_start = end;
+        const int b4_end = aligned16 ? (end & ~3) : b4_start;
+
+        int local_cnt = 0;
+        // Scalar head [begin, b4_start) — uniform loop with flush_smem so unaligned sc never overflows uint8_t s_hist
+#pragma unroll 1
+        for (int b_base = begin; b_base < b4_start; b_base += 128) {
+            const int b = b_base + tid;
+            if (b < b4_start) tally(sc[b]);
+            local_cnt += 1;
+            if (local_cnt >= 252) {
+                flush_smem();
+                local_cnt = 0;
+            }
+        }
+
+        // Vectorized float4 interior [b4_start, b4_end)
+        const int n_vec4 = (b4_end > b4_start) ? ((b4_end - b4_start) >> 2) : 0;
+        const float4* sc4 = reinterpret_cast<const float4*>(sc + b4_start);
+#pragma unroll 1
+        for (int v_base = 0; v_base < n_vec4; v_base += 128) {
+            const int vi = v_base + tid;
+            if (vi < n_vec4) {
+                const float4 fv = sc4[vi];
+                tally(fv.x);
+                tally(fv.y);
+                tally(fv.z);
+                tally(fv.w);
+            }
+            local_cnt += 4;
+            if (local_cnt >= 252) {
+                flush_smem();
+                local_cnt = 0;
+            }
+        }
+
+        // Scalar tail [b4_end, end) (<= 3 elements)
+        for (int b = b4_end + tid; b < end; b += 128) {
+            tally(sc[b]);
+        }
+    }
+
+    __syncthreads();
+    if (tid < Nbins) {
+        const uint32_t* row_u32 = reinterpret_cast<const uint32_t*>(s_hist[tid]);
+        uint32_t sum = s_acc[tid];
+#pragma unroll 8
+        for (int w = 0; w < 32; ++w) {
+            const uint32_t v = row_u32[w];
+            sum += (v & 0xFFu) + ((v >> 8) & 0xFFu) + ((v >> 16) & 0xFFu) + (v >> 24);
+        }
+        hist_all[(size_t(qi) * size_t(kQsaTopkParts) + size_t(part)) * size_t(kQsaTopkBins) + size_t(tid)] = sum;
+    }
+}
+
+template <int Pass, int Shift, int Nbins>
+__global__ void __launch_bounds__(128, 4)
+q4_qsa_topk_radix_prefix_musa_kernel(QsaTopkFlatBatch batch, int top_blocks, int idx_block,
+                                     const uint32_t* __restrict__ hist_all,
+                                     QsaTopkRowState* __restrict__ states) {
+    alignas(16) __shared__ uint32_t s_bin[128]; // 512 B
+
+    const int qi = int(blockIdx.x);
+    if (qi >= batch.n_rows) return;
+    const int tid = int(threadIdx.x);
+    const auto& fr = batch.row[qi];
+
+    if constexpr (Pass == 0) {
+        const long long p = (fr.at ? fr.at[0] : fr.pos) + fr.row_in_seq;
+        const int n_kv = int(p + 1);
+        int nv = n_kv / idx_block;
+        if (nv < 0) nv = 0;
+        if (nv > fr.score_stride) nv = fr.score_stride;
+        const int n_tail = (n_kv > nv * idx_block) ? (n_kv - nv * idx_block) : 0;
+        if (top_blocks <= 0) {
+            const int emit_tail = (n_tail < fr.sel_cap) ? n_tail : fr.sel_cap;
+            for (int idx = tid; idx < emit_tail; idx += 128) {
+                fr.sel_ids[idx] = nv * idx_block + idx;
+            }
+            if (tid == 0) {
+                fr.sel_count[0] = emit_tail;
+                states[qi] = QsaTopkRowState{0u, 0, 2, 0, nv, n_tail, n_kv, 0};
+            }
+            return;
+        }
+        if (nv <= top_blocks) {
+            const int emit_kv = (n_kv < fr.sel_cap) ? n_kv : fr.sel_cap;
+            for (int j = tid; j < emit_kv; j += 128) {
+                fr.sel_ids[j] = j;
+            }
+            if (tid == 0) {
+                fr.sel_count[0] = emit_kv;
+                states[qi] = QsaTopkRowState{0u, 0, 2, 0, nv, n_tail, n_kv, 0};
+            }
+            return;
+        }
+        if (tid == 0) {
+            states[qi] = QsaTopkRowState{0u, 0, 0, 0, nv, n_tail, n_kv, 0};
+        }
+        __syncthreads();
+    } else {
+        if (states[qi].done != 0) return;
+    }
+
+    if (tid < Nbins) {
+        uint32_t sum = 0u;
+        const size_t row_base = size_t(qi) * size_t(kQsaTopkParts) * size_t(kQsaTopkBins) + size_t(tid);
+#pragma unroll 4
+        for (int part = 0; part < kQsaTopkParts; ++part) {
+            sum += hist_all[row_base + size_t(part) * size_t(kQsaTopkBins)];
+        }
+        s_bin[tid] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        QsaTopkRowState st = states[qi];
+        int cum = st.above;
+        int d = Nbins - 1;
+        for (; d > 0; --d) {
+            if (cum + int(s_bin[d]) >= top_blocks) break;
+            cum += int(s_bin[d]);
+        }
+        const uint32_t next_prefix = st.prefix | (uint32_t(d) << Shift);
+        if (cum + int(s_bin[d]) == top_blocks) {
+            st.prefix = next_prefix;
+            st.above = top_blocks;
+            st.exact_ge = 1;
+            st.done = 1;
+        } else {
+            st.prefix = next_prefix;
+            st.above = cum;
+            st.exact_ge = 0;
+            st.done = (Shift == 0) ? 1 : 0;
+        }
+        states[qi] = st;
+    }
+}
+
+__global__ void __launch_bounds__(128, 4)
+q4_qsa_topk_radix_scatter_count_musa_kernel(QsaTopkFlatBatch batch,
+                                            const QsaTopkRowState* __restrict__ states,
+                                            uint32_t* __restrict__ part_gt,
+                                            uint32_t* __restrict__ part_eq) {
+    alignas(16) __shared__ uint32_t s_gt[128]; // 512 B
+    alignas(16) __shared__ uint32_t s_eq[128]; // 512 B (total = 1,024 B)
+
+    const int part = int(blockIdx.x);
+    const int qi = int(blockIdx.y);
+    if (qi >= batch.n_rows) return;
+    const QsaTopkRowState st = states[qi];
+    if (st.done == 2) return;
+
+    const int tid = int(threadIdx.x);
+    const int nv = st.nv;
+    const uint32_t thr = st.prefix;
+    const bool exact_ge = (st.exact_ge != 0);
+
+    const float* sc = batch.row[qi].score;
+    const int chunk = (nv + kQsaTopkParts - 1) / kQsaTopkParts;
+    const int begin = part * chunk;
+    const int end = (begin + chunk < nv) ? (begin + chunk) : nv;
+
+    uint32_t gt = 0u, eq = 0u;
+    auto check_val = [&](float val) {
+        const uint32_t k = q4_qsa_order_key_musa(val);
+        if (exact_ge) {
+            if (k >= thr) ++gt;
+        } else {
+            if (k > thr) ++gt;
+            else if (k == thr) ++eq;
+        }
+    };
+
+    if (begin < end) {
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(sc) & 15u) == 0u);
+        int b4_start = aligned16 ? ((begin + 3) & ~3) : end;
+        if (b4_start > end) b4_start = end;
+        const int b4_end = aligned16 ? (end & ~3) : b4_start;
+        for (int b = begin + tid; b < b4_start; b += 128) check_val(sc[b]);
+        const int n_vec4 = (b4_end > b4_start) ? ((b4_end - b4_start) >> 2) : 0;
+        const float4* sc4 = reinterpret_cast<const float4*>(sc + b4_start);
+        for (int vi = tid; vi < n_vec4; vi += 128) {
+            const float4 fv = sc4[vi];
+            check_val(fv.x);
+            check_val(fv.y);
+            check_val(fv.z);
+            check_val(fv.w);
+        }
+        for (int b = b4_end + tid; b < end; b += 128) check_val(sc[b]);
+    }
+
+    s_gt[tid] = gt;
+    s_eq[tid] = eq;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t tot_gt = 0u, tot_eq = 0u;
+#pragma unroll 8
+        for (int i = 0; i < 128; ++i) {
+            tot_gt += s_gt[i];
+            tot_eq += s_eq[i];
+        }
+        const size_t idx = size_t(qi) * size_t(kQsaTopkParts) + size_t(part);
+        part_gt[idx] = tot_gt;
+        part_eq[idx] = tot_eq;
+    }
+}
+
+__global__ void __launch_bounds__(128, 4)
+q4_qsa_topk_radix_scatter_emit_musa_kernel(QsaTopkFlatBatch batch, int top_blocks, int idx_block,
+                                           const QsaTopkRowState* __restrict__ states,
+                                           const uint32_t* __restrict__ part_gt,
+                                           const uint32_t* __restrict__ part_eq) {
+    alignas(16) __shared__ uint32_t s_flags[128]; // 512 B
+    alignas(16) __shared__ uint32_t s_wsum[8];    //  32 B
+    alignas(16) __shared__ int32_t s_meta[4];     //  16 B (total = 560 B)
+
+    const int part = int(blockIdx.x);
+    const int qi = int(blockIdx.y);
+    if (qi >= batch.n_rows) return;
+    const QsaTopkRowState st = states[qi];
+    if (st.done == 2) return;
+
+    const int tid = int(threadIdx.x);
+    const auto& fr = batch.row[qi];
+    int32_t* out = fr.sel_ids;
+    const int sel_cap = fr.sel_cap;
+    const int nv = st.nv;
+    const int n_tail = st.n_tail;
+    const uint32_t thr = st.prefix;
+    const bool exact_ge = (st.exact_ge != 0);
+    const int total_rem_eq = exact_ge ? 0 : (top_blocks - st.above);
+
+    if (tid == 0) {
+        const size_t row_off = size_t(qi) * size_t(kQsaTopkParts);
+        int base_gt = 0, base_eq = 0;
+        for (int p = 0; p < part; ++p) {
+            base_gt += int(part_gt[row_off + size_t(p)]);
+            base_eq += int(part_eq[row_off + size_t(p)]);
+        }
+        const int my_gt = int(part_gt[row_off + size_t(part)]);
+        const int my_eq = int(part_eq[row_off + size_t(part)]);
+        const int eq_before = (base_eq < total_rem_eq) ? base_eq : total_rem_eq;
+        const int rem_eq = total_rem_eq - eq_before;
+        const int my_take_eq = (my_eq < rem_eq) ? my_eq : rem_eq;
+        s_meta[0] = base_gt + eq_before; // out_blk_start
+        s_meta[1] = rem_eq;
+        s_meta[2] = my_gt + my_take_eq;
+    }
+    __syncthreads();
+
+    int out_blk_start = s_meta[0];
+    int rem_eq = s_meta[1];
+    const int my_total_take = s_meta[2];
+
+    if (my_total_take > 0) {
+        const float* sc = fr.score;
+        const int chunk = (nv + kQsaTopkParts - 1) / kQsaTopkParts;
+        const int begin = part * chunk;
+        const int end = (begin + chunk < nv) ? (begin + chunk) : nv;
+        const int sw = tid >> 5;
+        const int lane = tid & 31;
+
+#pragma unroll 1
+        for (int c_base = begin; c_base < end; c_base += 128) {
+            const int b = c_base + tid;
+            uint32_t g = 0u, e = 0u;
+            if (b < end) {
+                const uint32_t k = q4_qsa_order_key_musa(sc[b]);
+                const bool is_gt = exact_ge ? (k >= thr) : (k > thr);
+                const bool is_eq = (!exact_ge) && (k == thr);
+                g = is_gt ? 1u : 0u;
+                e = (is_eq && rem_eq > 0) ? 1u : 0u;
+            }
+            s_flags[tid] = (g << 16) | e;
+            __syncthreads();
+
+            if (lane == 0) {
+                uint32_t acc = 0u;
+                const int base_i = sw << 5;
+#pragma unroll 1
+                for (int i = 0; i < 32; ++i) {
+                    const uint32_t v = s_flags[base_i + i];
+                    s_flags[base_i + i] = acc;
+                    acc += v;
+                }
+                s_wsum[sw] = acc;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t acc = 0u;
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const uint32_t v = s_wsum[w];
+                    s_wsum[w] = acc;
+                    acc += v;
+                }
+                s_wsum[4] = acc;
+            }
+            __syncthreads();
+
+            const uint32_t pref = s_flags[tid] + s_wsum[sw];
+            const int gt_off = int(pref >> 16);
+            const int eq_off = int(pref & 0xFFFFu);
+            const bool take = (g != 0u) || (e != 0u && eq_off < rem_eq);
+            if (take) {
+                const int take_off = gt_off + ((eq_off < rem_eq) ? eq_off : rem_eq);
+                const int blk_slot = out_blk_start + take_off;
+                const int cell_base = b * idx_block;
+                const int out_base = blk_slot * idx_block;
+                for (int c = 0; c < idx_block; ++c) {
+                    if (out_base + c < sel_cap) out[out_base + c] = cell_base + c;
+                }
+            }
+            const uint32_t tile_tot = s_wsum[4];
+            const int tile_gt = int(tile_tot >> 16);
+            const int tile_eq = int(tile_tot & 0xFFFFu);
+            const int eq_used = (tile_eq < rem_eq) ? tile_eq : rem_eq;
+            out_blk_start += tile_gt + eq_used;
+            rem_eq -= eq_used;
+            __syncthreads();
+        }
+    }
+
+    if (part == kQsaTopkParts - 1) {
+        const int base_sel = top_blocks * idx_block;
+        for (int c = tid; c < n_tail; c += 128) {
+            if (base_sel + c < sel_cap) {
+                out[base_sel + c] = nv * idx_block + c;
+            }
+        }
+        if (tid == 0) {
+            const int tot = base_sel + n_tail;
+            fr.sel_count[0] = (tot < sel_cap) ? tot : sel_cap;
+        }
+    }
+}
+
+static bool q4_qsa_topk_radix_launch_musa(const QsaTopkFlatBatch& batch,
+                                          dim3 g_cnt, int top_blocks, int idx_block,
+                                          hipStream_t st) {
+    if (batch.n_rows <= 0) return true;
+    int dev = 0;
+    (void)hipGetDevice(&dev);
+#if defined(__HIP_PLATFORM_AMD__)
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    const bool capturing = (hipStreamIsCapturing(st, &cap) == hipSuccess && cap != hipStreamCaptureStatusNone);
+#else
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+#endif
+    QsaTopkWs* ws = qsa_topk_get_or_alloc_ws(dev, /*allow_alloc=*/!capturing);
+    if (!ws) return false;
+
+    const dim3 g_pfx(unsigned(batch.n_rows));
+    const dim3 b128(128u);
+
+    hipLaunchKernelGGL((q4_qsa_topk_radix_count_musa_kernel<0, 25, 128>),  g_cnt, b128, 0, st, batch, top_blocks, idx_block, ws->hist, ws->state);
+    hipLaunchKernelGGL((q4_qsa_topk_radix_prefix_musa_kernel<0, 25, 128>), g_pfx, b128, 0, st, batch, top_blocks, idx_block, ws->hist, ws->state);
+
+    hipLaunchKernelGGL((q4_qsa_topk_radix_count_musa_kernel<1, 18, 128>),  g_cnt, b128, 0, st, batch, top_blocks, idx_block, ws->hist, ws->state);
+    hipLaunchKernelGGL((q4_qsa_topk_radix_prefix_musa_kernel<1, 18, 128>), g_pfx, b128, 0, st, batch, top_blocks, idx_block, ws->hist, ws->state);
+
+    hipLaunchKernelGGL((q4_qsa_topk_radix_count_musa_kernel<2, 11, 128>),  g_cnt, b128, 0, st, batch, top_blocks, idx_block, ws->hist, ws->state);
+    hipLaunchKernelGGL((q4_qsa_topk_radix_prefix_musa_kernel<2, 11, 128>), g_pfx, b128, 0, st, batch, top_blocks, idx_block, ws->hist, ws->state);
+
+    hipLaunchKernelGGL((q4_qsa_topk_radix_count_musa_kernel<3,  4, 128>),  g_cnt, b128, 0, st, batch, top_blocks, idx_block, ws->hist, ws->state);
+    hipLaunchKernelGGL((q4_qsa_topk_radix_prefix_musa_kernel<3,  4, 128>), g_pfx, b128, 0, st, batch, top_blocks, idx_block, ws->hist, ws->state);
+
+    hipLaunchKernelGGL((q4_qsa_topk_radix_count_musa_kernel<4,  0,  16>),  g_cnt, b128, 0, st, batch, top_blocks, idx_block, ws->hist, ws->state);
+    hipLaunchKernelGGL((q4_qsa_topk_radix_prefix_musa_kernel<4,  0,  16>), g_pfx, b128, 0, st, batch, top_blocks, idx_block, ws->hist, ws->state);
+
+    hipLaunchKernelGGL(q4_qsa_topk_radix_scatter_count_musa_kernel, g_cnt, b128, 0, st, batch, ws->state, ws->part_gt, ws->part_eq);
+    hipLaunchKernelGGL(q4_qsa_topk_radix_scatter_emit_musa_kernel,  g_cnt, b128, 0, st, batch, top_blocks, idx_block, ws->state, ws->part_gt, ws->part_eq);
+    return true;
+}
+
+void prewarm_qsa_topk_ws(int dev) noexcept {
+    (void)qsa_topk_get_or_alloc_ws(dev, /*allow_alloc=*/true);
+}
+
 void q4_qsa_score_musa(const float* idx_q, const float* idx_pool,
                        float* score, int score_stride, int max_blocks,
                        int idx_heads, int idx_dim, int idx_block,
-                       int64_t pos, int rows, const long long* at, void* stream) {
+                       int64_t pos, int rows, const long long* at, void* stream,
+                       int idx_pool_fmt) {
     if (rows <= 0 || max_blocks <= 0) return;
     if (!idx_q || !idx_pool || !score || score_stride < max_blocks ||
         idx_heads <= 0 || idx_dim <= 0 || idx_block <= 0) {
         std::fprintf(stderr, "SAW4: invalid q4_qsa_score_musa arguments\n");
         std::abort();
     }
-    const unsigned gx = unsigned((max_blocks + 7) / 8);
-    if (!at && rows >= 4 && idx_dim == 128 && idx_heads == 4) {
-        const unsigned gx_t = unsigned((max_blocks + 63) / 64);
-        const unsigned gy_t = unsigned((rows + 15) / 16);
-        hipLaunchKernelGGL(q4_qsa_prefill_tiled_score_musa_kernel,
-                           dim3(gx_t, gy_t), dim3(256), 0,
-                           reinterpret_cast<hipStream_t>(stream),
-                           idx_q, idx_pool, score, score_stride, max_blocks,
-                           idx_block, static_cast<long long>(pos), rows);
-    } else if (rows >= 2 && idx_dim == 128 && idx_heads == 4) {
-        const unsigned gy = unsigned((rows + 1) / 2);
-        const unsigned gx2 = unsigned((max_blocks + 1) / 2);
-        hipLaunchKernelGGL(q4_qsa_score_r2_64t_2bar_musa_kernel,
-                           dim3(gx2, gy), dim3(64), 0,
-                           reinterpret_cast<hipStream_t>(stream),
-                           idx_q, idx_pool, score, score_stride, max_blocks,
-                           idx_block, static_cast<long long>(pos), rows, at);
+    const auto st = reinterpret_cast<hipStream_t>(stream);
+    const auto* pool_u8 = reinterpret_cast<const uint8_t*>(idx_pool);
+    const unsigned gx_needed_g4 = unsigned((max_blocks + 31) / 32);
+    const unsigned gx_g4 = (gx_needed_g4 < 256u) ? gx_needed_g4 : 256u;
+    const unsigned gx_needed = unsigned((max_blocks + 7) / 8);
+    const unsigned gx = (gx_needed < 256u) ? gx_needed : 256u;
+
+    auto launch_fmt = [&](auto tag_fmt) {
+        constexpr int kF = decltype(tag_fmt)::value;
+        if (!at && rows >= 4 && idx_dim == 128 && idx_heads == 4) {
+            const unsigned gx_t = unsigned((max_blocks + 63) / 64);
+            const unsigned gy_t = unsigned((rows + 15) / 16);
+            if constexpr (kF == 0) {
+                hipLaunchKernelGGL(q4_qsa_prefill_tiled_score_musa_kernel,
+                                   dim3(gx_t, gy_t), dim3(256), 0, st,
+                                   idx_q, idx_pool, score, score_stride, max_blocks,
+                                   idx_block, static_cast<long long>(pos), rows);
+            } else {
+                hipLaunchKernelGGL((q4_qsa_prefill_tiled_score_quant_musa_kernel<kF>),
+                                   dim3(gx_t, gy_t), dim3(256), 0, st,
+                                   idx_q, pool_u8, score, score_stride, max_blocks,
+                                   idx_block, static_cast<long long>(pos), rows);
+            }
+        } else if (rows >= 2 && idx_dim == 128 && idx_heads == 4) {
+            const unsigned gy = unsigned((rows + 1) / 2);
+            hipLaunchKernelGGL((q4_qsa_score_persist256_musa_kernel<kF, true>),
+                               dim3(gx_g4, gy), dim3(128), 0, st,
+                               idx_q, pool_u8, score, score_stride, max_blocks,
+                               idx_block, static_cast<long long>(pos), rows, at);
+        } else if (idx_dim == 128 && idx_heads == 4) {
+            hipLaunchKernelGGL((q4_qsa_score_persist256_musa_kernel<kF, false>),
+                               dim3(gx_g4, unsigned(rows)), dim3(128), 0, st,
+                               idx_q, pool_u8, score, score_stride, max_blocks,
+                               idx_block, static_cast<long long>(pos), rows, at);
+        } else {
+            hipLaunchKernelGGL((q4_qsa_score_persist256_gen_musa_kernel<kF>),
+                               dim3(gx, unsigned(rows)), dim3(256), 0, st,
+                               idx_q, pool_u8, score, score_stride, max_blocks,
+                               idx_heads, idx_dim, idx_block, static_cast<long long>(pos), at);
+        }
+    };
+
+    if (idx_pool_fmt == 1 && idx_dim == 128) launch_fmt(std::integral_constant<int, 1>{});
+    else if (idx_pool_fmt == 2 && idx_dim == 128) launch_fmt(std::integral_constant<int, 2>{});
+    else launch_fmt(std::integral_constant<int, 0>{});
+    check_launch();
+}
+
+void q4_qsa_score_seqs_musa(const Q4QsaScoreSeqs& seqs,
+                            int idx_heads, int idx_dim, int idx_block,
+                            int idx_pool_fmt, void* stream) {
+    if (seqs.n <= 0) return;
+    if (seqs.n > Q4QsaScoreSeqs::kMax || idx_heads <= 0 || idx_dim <= 0 || idx_block <= 0) {
+        std::fprintf(stderr, "SAW4: invalid q4_qsa_score_seqs_musa arguments\n");
+        std::abort();
+    }
+    unsigned max_needed = 1u;
+    const int b_per_cta = (idx_dim == 128 && idx_heads == 4) ? 32 : 4;
+    for (int s = 0; s < seqs.n; ++s) {
+        const unsigned need = unsigned((seqs.row[s].max_blocks + b_per_cta - 1) / b_per_cta);
+        if (need > max_needed) max_needed = need;
+    }
+    const unsigned gx = (max_needed < 128u) ? max_needed : 128u;
+    const auto st = reinterpret_cast<hipStream_t>(stream);
+    if (idx_pool_fmt == 1 && idx_dim == 128) {
+        hipLaunchKernelGGL((q4_qsa_score_seqs_musa_kernel<1>),
+                           dim3(gx, unsigned(seqs.n)), dim3(128), 0, st,
+                           seqs, idx_heads, idx_dim, idx_block);
+    } else if (idx_pool_fmt == 2 && idx_dim == 128) {
+        hipLaunchKernelGGL((q4_qsa_score_seqs_musa_kernel<2>),
+                           dim3(gx, unsigned(seqs.n)), dim3(128), 0, st,
+                           seqs, idx_heads, idx_dim, idx_block);
     } else {
-        hipLaunchKernelGGL(q4_qsa_score_r1_musa_kernel,
-                           dim3(gx, unsigned(rows)), dim3(256), 0,
-                           reinterpret_cast<hipStream_t>(stream),
-                           idx_q, idx_pool, score, score_stride, max_blocks,
-                           idx_heads, idx_dim, idx_block, static_cast<long long>(pos), at);
+        hipLaunchKernelGGL((q4_qsa_score_seqs_musa_kernel<0>),
+                           dim3(gx, unsigned(seqs.n)), dim3(128), 0, st,
+                           seqs, idx_heads, idx_dim, idx_block);
     }
     check_launch();
 }
@@ -3021,19 +4471,84 @@ void q4_qsa_topk_musa(const float* score, int score_stride,
         std::fprintf(stderr, "SAW4: invalid q4_qsa_topk_musa arguments\n");
         std::abort();
     }
-    if (score_stride > 1024) {
+    const auto st = reinterpret_cast<hipStream_t>(stream);
+    if (score_stride > 1024 && rows <= kQsaTopkMaxRows) {
+        // Decode / speculative verify (rows <= 16): multi-CTA parallel radix top-k saturates all 32 S80 MPs.
+        QsaTopkFlatBatch batch{};
+        batch.n_rows = rows;
+        for (int i = 0; i < rows; ++i) {
+            batch.row[i] = QsaTopkFlatRow{
+                score + size_t(i) * size_t(score_stride),
+                sel_ids + size_t(i) * size_t(sel_cap),
+                sel_count + i,
+                at,
+                pos,
+                i,
+                score_stride,
+                sel_cap,
+            };
+        }
+        const unsigned parts_u = unsigned(kQsaTopkParts);
+        const unsigned chunk_u = unsigned(rows);
+        if (!q4_qsa_topk_radix_launch_musa(batch, dim3(parts_u, chunk_u), top_blocks, idx_block, st)) {
+            hipLaunchKernelGGL(q4_qsa_topk_wide_musa_kernel,
+                               dim3(unsigned(rows)), dim3(256), 0, st,
+                               score, score_stride, sel_ids, sel_cap, sel_count,
+                               top_blocks, idx_block, static_cast<long long>(pos), at);
+        }
+    } else if (score_stride > 1024) {
+        // Prefill (rows > 16, e.g. 128..512): 1 CTA/row already fills all 32 MPs in one single launch (2,336 B SMEM).
         hipLaunchKernelGGL(q4_qsa_topk_wide_musa_kernel,
-                           dim3(unsigned(rows)), dim3(256), 0,
-                           reinterpret_cast<hipStream_t>(stream),
+                           dim3(unsigned(rows)), dim3(256), 0, st,
                            score, score_stride, sel_ids, sel_cap, sel_count,
                            top_blocks, idx_block, static_cast<long long>(pos), at);
     } else {
         hipLaunchKernelGGL(q4_qsa_topk_musa_kernel,
-                           dim3(unsigned(rows)), dim3(256), 0,
-                           reinterpret_cast<hipStream_t>(stream),
+                           dim3(unsigned(rows)), dim3(256), 0, st,
                            score, score_stride, sel_ids, sel_cap, sel_count,
                            top_blocks, idx_block, static_cast<long long>(pos), at);
     }
+    check_launch();
+}
+
+void q4_qsa_topk_seqs_musa(const Q4QsaTopkSeqs& seqs,
+                           int top_blocks, int idx_block, void* stream) {
+    if (seqs.n <= 0) return;
+    if (seqs.n > Q4QsaTopkSeqs::kMax || idx_block <= 0) {
+        std::fprintf(stderr, "SAW4: invalid q4_qsa_topk_seqs_musa arguments\n");
+        std::abort();
+    }
+    const auto st = reinterpret_cast<hipStream_t>(stream);
+    QsaTopkFlatBatch batch{};
+    auto flush_batch = [&]() {
+        if (batch.n_rows <= 0) return;
+        if (!q4_qsa_topk_radix_launch_musa(batch, dim3(unsigned(kQsaTopkParts), unsigned(batch.n_rows)), top_blocks, idx_block, st)) {
+            for (int i = 0; i < batch.n_rows; ++i) {
+                const auto& fr = batch.row[i];
+                q4_qsa_topk_musa(fr.score, fr.score_stride, fr.sel_ids, fr.sel_cap, fr.sel_count,
+                                 top_blocks, idx_block, fr.pos + fr.row_in_seq, 1,
+                                 fr.at ? (fr.at + 2 * fr.row_in_seq) : nullptr, stream);
+            }
+        }
+        batch.n_rows = 0;
+    };
+    for (int s = 0; s < seqs.n; ++s) {
+        const auto& sr = seqs.row[s];
+        for (int r = 0; r < sr.rows; ++r) {
+            if (batch.n_rows == kQsaTopkMaxRows) flush_batch();
+            batch.row[batch.n_rows++] = QsaTopkFlatRow{
+                sr.score + size_t(r) * size_t(sr.score_stride),
+                sr.sel_ids + size_t(r) * size_t(sr.sel_cap),
+                sr.sel_count + r,
+                sr.at,
+                sr.pos,
+                r,
+                sr.score_stride,
+                sr.sel_cap,
+            };
+        }
+    }
+    flush_batch();
     check_launch();
 }
 
@@ -3430,7 +4945,8 @@ q4_qsa_topk_sibling_tree_musa_kernel(const float* __restrict__ score, int score_
 void q4_qsa_score_sibling_tree_musa(const float* idx_q, const float* idx_pool,
                                     float* score, int score_stride, int max_blocks,
                                     int idx_heads, int idx_dim, int idx_block,
-                                    int64_t base_pos, int rows, const long long* at, void* stream) {
+                                    int64_t base_pos, int rows, const long long* at, void* stream,
+                                    int idx_pool_fmt) {
     if ((rows != 3 && rows != 4) || max_blocks <= 0 || !idx_q || !idx_pool || !score ||
         score_stride < max_blocks || idx_heads <= 0 || idx_dim <= 0 || idx_block <= 0 ||
         (!at && base_pos < 0)) {
@@ -3438,6 +4954,24 @@ void q4_qsa_score_sibling_tree_musa(const float* idx_q, const float* idx_pool,
         std::abort();
     }
     const unsigned gx = unsigned((max_blocks + 7) / 8);
+    if (idx_pool_fmt != 0 && idx_dim == 128) {
+        const auto* pool_u8 = reinterpret_cast<const uint8_t*>(idx_pool);
+        if (idx_pool_fmt == 1) {
+            hipLaunchKernelGGL((q4_qsa_score_sibling_tree_quant_musa_kernel<1>),
+                               dim3(gx, unsigned(rows)), dim3(256), 0,
+                               reinterpret_cast<hipStream_t>(stream),
+                               idx_q, pool_u8, score, score_stride, max_blocks,
+                               idx_heads, idx_dim, idx_block, static_cast<long long>(base_pos), at);
+        } else {
+            hipLaunchKernelGGL((q4_qsa_score_sibling_tree_quant_musa_kernel<2>),
+                               dim3(gx, unsigned(rows)), dim3(256), 0,
+                               reinterpret_cast<hipStream_t>(stream),
+                               idx_q, pool_u8, score, score_stride, max_blocks,
+                               idx_heads, idx_dim, idx_block, static_cast<long long>(base_pos), at);
+        }
+        check_launch();
+        return;
+    }
     hipLaunchKernelGGL(q4_qsa_score_sibling_tree_musa_kernel,
                        dim3(gx, unsigned(rows)), dim3(256), 0,
                        reinterpret_cast<hipStream_t>(stream),
@@ -4421,4 +5955,337 @@ void gather_value(const void* codes, const uint16_t* scales, float* output, int 
     gather_impl(codes, scales, output, width, first, rows, stream, inverse_wht);
 }
 
+
+namespace {
+
+constexpr int kQ4IdxRawRing = 32;
+
+__device__ __forceinline__ void pool_and_rope_block_quant(
+    const float* __restrict__ raw_cur, const float* __restrict__ raw_ring,
+    const float* __restrict__ w_k_norm, uint8_t* __restrict__ dst_blk,
+    int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
+    long long p_end, long long p0, long long turn_first, const int32_t* block_axis3,
+    float eps, int idx_pool_fmt, float* s_vec, float* s_rot, float* s_part) {
+    const int d = int(threadIdx.x);
+    float sum = 0.0f;
+    for (int k = 0; k < idx_block; ++k) {
+        const long long pk = p_end - (idx_block - 1 - k);
+        const float* src = (pk >= p0)
+            ? (raw_cur + size_t(pk - p0) * size_t(idx_dim))
+            : (raw_ring + size_t(pk & (kQ4IdxRawRing - 1)) * size_t(idx_dim));
+        sum += src[d];
+    }
+    const float m = sum * (1.0f / float(idx_block));
+    s_vec[d] = m * m;
+    __syncthreads();
+    if ((d & 31) == 0) {
+        float acc = 0.0f;
+        const int base = d;
+        for (int i = 0; i < 32; ++i) acc += s_vec[base + i];
+        s_part[d >> 5] = acc;
+    }
+    __syncthreads();
+    const int n_warps = idx_dim >> 5;
+    float total_ss = 0.0f;
+    for (int w = 0; w < n_warps; ++w) total_ss += s_part[w];
+    const float inv = rsqrtf(total_ss / float(idx_dim) + eps);
+    s_vec[d] = m * inv * w_k_norm[d];
+    __syncthreads();
+
+    const int half = n_rot >> 1;
+    if (idx_pool_fmt == 0 || idx_dim != 128) {
+        float* dst_pool = reinterpret_cast<float*>(dst_blk);
+        if (d < half) {
+            const float rp = block_axis3 ? float(block_axis3[(d % sections) % 3]) : float(turn_first);
+            const float theta = rp * powf(theta_scale, float(d));
+            float s, c;
+            sincosf(theta, &s, &c);
+            const float x0 = s_vec[d], x1 = s_vec[d + half];
+            dst_pool[d] = x0 * c - x1 * s;
+            dst_pool[d + half] = x0 * s + x1 * c;
+        } else if (d >= n_rot) {
+            dst_pool[d] = s_vec[d];
+        }
+        return;
+    }
+    if (d < half) {
+        const float rp = block_axis3 ? float(block_axis3[(d % sections) % 3]) : float(turn_first);
+        const float theta = rp * powf(theta_scale, float(d));
+        float s, c;
+        sincosf(theta, &s, &c);
+        const float x0 = s_vec[d], x1 = s_vec[d + half];
+        s_rot[d] = x0 * c - x1 * s;
+        s_rot[d + half] = x0 * s + x1 * c;
+    } else if (d >= n_rot && d < 128) {
+        s_rot[d] = s_vec[d];
+    }
+    __syncthreads();
+    const auto fmt = static_cast<herd::idx_pool_quant::IdxPoolFmt>(idx_pool_fmt);
+    herd::idx_pool_quant::encode_block_128_smem(s_rot, dst_blk, d, fmt);
+}
+
+__global__ void q4_idx_store_pool_small_quant_kernel(
+    const float* __restrict__ idx_kraw, const float* __restrict__ w_k_norm,
+    float* __restrict__ idx_raw_ring, uint8_t* __restrict__ idx_pool,
+    int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
+    long long pos, long long turn0, float eps, int idx_pool_fmt,
+    const long long* __restrict__ at, const int32_t* __restrict__ block_axes) {
+    __shared__ float s_vec[256];
+    __shared__ float s_rot[128];
+    __shared__ float s_part[8];
+    const int t = int(blockIdx.x);
+    const int d = int(threadIdx.x);
+    const long long p0 = at ? at[0] : pos;
+    const long long t0 = at ? at[1] : turn0;
+    const long long p = p0 + t;
+
+    if (p % idx_block == idx_block - 1) {
+        const long long b = p / idx_block;
+        const long long turn_first = t0 + t - (idx_block - 1);
+        const int32_t* ax = block_axes ? (block_axes + size_t(t) * 3u) : nullptr;
+        const size_t stride = (idx_pool_fmt != 0 && idx_dim == 128)
+            ? herd::idx_pool_quant::block_bytes(idx_pool_fmt)
+            : (size_t(idx_dim) * sizeof(float));
+        pool_and_rope_block_quant(idx_kraw, idx_raw_ring, w_k_norm, idx_pool + size_t(b) * stride,
+                                  idx_dim, idx_block, n_rot, theta_scale, sections,
+                                  p, p0, turn_first, ax, eps, idx_pool_fmt, s_vec, s_rot, s_part);
+    }
+    idx_raw_ring[size_t(p & (kQ4IdxRawRing - 1)) * size_t(idx_dim) + size_t(d)] =
+        idx_kraw[size_t(t) * size_t(idx_dim) + size_t(d)];
+}
+
+__global__ void q4_idx_pool_only_quant_kernel(
+    const float* __restrict__ idx_kraw, const float* __restrict__ w_k_norm,
+    const float* __restrict__ idx_raw_ring, uint8_t* __restrict__ idx_pool,
+    int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
+    long long pos, long long turn0, float eps, int idx_pool_fmt,
+    const long long* __restrict__ at, const int32_t* __restrict__ block_axes) {
+    __shared__ float s_vec[256];
+    __shared__ float s_rot[128];
+    __shared__ float s_part[8];
+    const int t = int(blockIdx.x);
+    const long long p0 = at ? at[0] : pos;
+    const long long t0 = at ? at[1] : turn0;
+    const long long p = p0 + t;
+    if (p % idx_block != idx_block - 1) return;
+    const long long b = p / idx_block;
+    const long long turn_first = t0 + t - (idx_block - 1);
+    const int32_t* ax = block_axes ? (block_axes + size_t(t) * 3u) : nullptr;
+    const size_t stride = (idx_pool_fmt != 0 && idx_dim == 128)
+        ? herd::idx_pool_quant::block_bytes(idx_pool_fmt)
+        : (size_t(idx_dim) * sizeof(float));
+    pool_and_rope_block_quant(idx_kraw, idx_raw_ring, w_k_norm, idx_pool + size_t(b) * stride,
+                              idx_dim, idx_block, n_rot, theta_scale, sections,
+                              p, p0, turn_first, ax, eps, idx_pool_fmt, s_vec, s_rot, s_part);
+}
+
+__global__ void q4_idx_save_tail_quant_kernel(
+    const float* __restrict__ idx_kraw, float* __restrict__ idx_raw_ring,
+    int idx_dim, int idx_block, long long pos, int rows,
+    const long long* __restrict__ at) {
+    const int d = int(threadIdx.x);
+    const long long p0 = at ? at[0] : pos;
+    const int keep = rows < (idx_block - 1) ? rows : (idx_block - 1);
+    const int first = rows - keep;
+    for (int t = first; t < rows; ++t) {
+        const long long p = p0 + t;
+        idx_raw_ring[size_t(p & (kQ4IdxRawRing - 1)) * size_t(idx_dim) + size_t(d)] =
+            idx_kraw[size_t(t) * size_t(idx_dim) + size_t(d)];
+    }
+}
+
+__global__ void q4_idx_store_pool_seqs4_quant_kernel(
+    const float* __restrict__ idx_kraw, const float* __restrict__ w_k_norm,
+    float* rr0, uint8_t* pl0, float* rr1, uint8_t* pl1,
+    float* rr2, uint8_t* pl2, float* rr3, uint8_t* pl3,
+    const long long* __restrict__ at, int idx_dim, int idx_block, int n_rot,
+    float theta_scale, int sections, float eps, int idx_pool_fmt) {
+    __shared__ float s_vec[256];
+    __shared__ float s_rot[128];
+    __shared__ float s_part[8];
+    const int r = int(blockIdx.x);
+    const int d = int(threadIdx.x);
+    auto pick_rr = [&](int idx) -> float* {
+        switch (idx) { case 0: return rr0; case 1: return rr1; case 2: return rr2; default: return rr3; }
+    };
+    auto pick_pl = [&](int idx) -> uint8_t* {
+        switch (idx) { case 0: return pl0; case 1: return pl1; case 2: return pl2; default: return pl3; }
+    };
+    const long long p = at[2 * r];
+    const long long trn = at[2 * r + 1];
+    float* ring = pick_rr(r);
+    uint8_t* pool = pick_pl(r);
+    if (!ring || !pool) return;
+    int r0 = r;
+    while (r0 > 0 && pick_rr(r0 - 1) == ring) --r0;
+    const long long p0 = at[2 * r0];
+    const float* raw_cur = idx_kraw + size_t(r0) * size_t(idx_dim);
+    if (p % idx_block == idx_block - 1) {
+        const long long b = p / idx_block;
+        const long long turn_first = trn - (idx_block - 1);
+        const size_t stride = (idx_pool_fmt != 0 && idx_dim == 128)
+            ? herd::idx_pool_quant::block_bytes(idx_pool_fmt)
+            : (size_t(idx_dim) * sizeof(float));
+        pool_and_rope_block_quant(raw_cur, ring, w_k_norm, pool + size_t(b) * stride,
+                                  idx_dim, idx_block, n_rot, theta_scale, sections,
+                                  p, p0, turn_first, nullptr, eps, idx_pool_fmt, s_vec, s_rot, s_part);
+    }
+    ring[size_t(p & (kQ4IdxRawRing - 1)) * size_t(idx_dim) + size_t(d)] =
+        idx_kraw[size_t(r) * size_t(idx_dim) + size_t(d)];
+}
+
+#if !defined(__MUSA_BUILD__)
+template <int Fmt>
+__global__ void __launch_bounds__(256)
+q4_qsa_score_quant_kernel(const float* __restrict__ idx_q, const uint8_t* __restrict__ idx_pool,
+                          float* __restrict__ score, int score_stride, int max_blocks,
+                          int idx_heads, int idx_dim, int idx_block, long long pos,
+                          const long long* __restrict__ at) {
+    alignas(16) __shared__ float s_red[8][32];
+    constexpr auto kFmt = static_cast<herd::idx_pool_quant::IdxPoolFmt>(Fmt);
+    constexpr size_t kBlkBytes = herd::idx_pool_quant::block_bytes(kFmt);
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int b = int(blockIdx.x) * 8 + warp;
+    const int t = int(blockIdx.y);
+    const bool in_bounds = (b < max_blocks);
+
+    const long long p = (at ? at[0] : pos) + t;
+    const long long nv = (p + 1) / idx_block;
+    const bool valid = in_bounds && (b < nv);
+
+    const uint8_t* kb = valid ? (idx_pool + size_t(b) * kBlkBytes) : nullptr;
+    const float* qt = idx_q + size_t(t) * size_t(idx_heads) * size_t(idx_dim);
+    const float inv_sqrt_d = rsqrtf(float(idx_dim));
+
+    const float4 k4 = valid
+        ? herd::idx_pool_quant::decode_lane4(kb, lane, kFmt)
+        : float4{0.0f, 0.0f, 0.0f, 0.0f};
+    float total = 0.0f;
+    for (int h = 0; h < idx_heads; ++h) {
+        float d = 0.0f;
+        if (valid) {
+            const float4 q4 = *reinterpret_cast<const float4*>(qt + size_t(h) * 128u + size_t(lane) * 4u);
+            d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+        }
+        s_red[warp][lane] = d;
+        __syncthreads();
+        if (lane == 0 && valid) {
+            float r = 0.0f;
+            for (int i = 0; i < 32; ++i) r += s_red[warp][i];
+            total += (r > 0.0f ? r : 0.0f);
+        }
+        if (h + 1 < idx_heads) __syncthreads();
+    }
+    if (in_bounds && lane == 0) {
+        score[size_t(t) * size_t(score_stride) + size_t(b)] = valid ? (total * inv_sqrt_d) : -INFINITY;
+    }
+}
+#endif
+
+}  // namespace
+
+void q4_idx_store_pool_quant(const float* idx_kraw, const float* w_k_norm,
+                             float* idx_raw_ring, void* idx_pool,
+                             int idx_dim, int idx_block, int n_rot,
+                             float theta_scale, int sections,
+                             int64_t pos, int64_t turn0, int rows, float eps,
+                             int idx_pool_fmt, void* stream,
+                             const long long* at, const int32_t* block_axes) {
+    if (rows <= 0) return;
+    if (idx_dim <= 0 || idx_dim > 256 || (idx_dim % 32) != 0) {
+        std::fprintf(stderr, "SAW4: invalid q4_idx_store_pool_quant idx_dim=%d\n", idx_dim);
+        std::abort();
+    }
+    auto* pool_u8 = static_cast<uint8_t*>(idx_pool);
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    if (rows <= kQ4IdxRawRing - idx_block) {
+        hipLaunchKernelGGL(q4_idx_store_pool_small_quant_kernel, dim3(unsigned(rows)), dim3(unsigned(idx_dim)), 0, st,
+                           idx_kraw, w_k_norm, idx_raw_ring, pool_u8,
+                           idx_dim, idx_block, n_rot, theta_scale, sections,
+                           static_cast<long long>(pos), static_cast<long long>(turn0),
+                           eps, idx_pool_fmt, at, block_axes);
+    } else {
+        hipLaunchKernelGGL(q4_idx_pool_only_quant_kernel, dim3(unsigned(rows)), dim3(unsigned(idx_dim)), 0, st,
+                           idx_kraw, w_k_norm, idx_raw_ring, pool_u8,
+                           idx_dim, idx_block, n_rot, theta_scale, sections,
+                           static_cast<long long>(pos), static_cast<long long>(turn0),
+                           eps, idx_pool_fmt, at, block_axes);
+        hipLaunchKernelGGL(q4_idx_save_tail_quant_kernel, dim3(1), dim3(unsigned(idx_dim)), 0, st,
+                           idx_kraw, idx_raw_ring, idx_dim, idx_block,
+                           static_cast<long long>(pos), rows, at);
+    }
+    check_launch();
+}
+
+void q4_idx_store_pool_seqs_quant(const float* idx_kraw, const float* w_k_norm,
+                                  const Q4IdxSeqsPtrs& seqs, const long long* at,
+                                  int idx_dim, int idx_block, int n_rot,
+                                  float theta_scale, int sections, int rows,
+                                  float eps, int idx_pool_fmt, void* stream) {
+    if (rows <= 0) return;
+    if (rows > Q4IdxSeqsPtrs::kMax || idx_dim <= 0 || idx_dim > 256 || (idx_dim % 32) != 0) {
+        std::fprintf(stderr, "SAW4: invalid q4_idx_store_pool_seqs_quant arguments\n");
+        std::abort();
+    }
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    for (int base = 0; base < rows; ) {
+        int chunk = (rows - base) >= 4 ? 4 : (rows - base);
+        if (base + chunk < rows && seqs.raw_ring[base + chunk] &&
+            seqs.raw_ring[base + chunk] == seqs.raw_ring[base + chunk - 1]) {
+            chunk = 3;
+        }
+        auto rr = [&](int off) -> float* { return off < chunk ? seqs.raw_ring[base + off] : nullptr; };
+        auto pl = [&](int off) -> uint8_t* { return off < chunk ? static_cast<uint8_t*>(seqs.pool[base + off]) : nullptr; };
+        hipLaunchKernelGGL(q4_idx_store_pool_seqs4_quant_kernel, dim3(unsigned(chunk)), dim3(unsigned(idx_dim)), 0, st,
+                           idx_kraw + size_t(base) * size_t(idx_dim), w_k_norm,
+                           rr(0), pl(0), rr(1), pl(1), rr(2), pl(2), rr(3), pl(3),
+                           at + 2 * base, idx_dim, idx_block, n_rot, theta_scale, sections,
+                           eps, idx_pool_fmt);
+        check_launch();
+        base += chunk;
+    }
+}
+
+void q4_qsa_score_quant(const float* idx_q, const void* idx_pool,
+                        float* score, int score_stride, int max_blocks,
+                        int idx_heads, int idx_dim, int idx_block,
+                        int64_t pos, int rows, int idx_pool_fmt,
+                        void* stream, const long long* at) {
+    if (rows <= 0 || max_blocks <= 0) return;
+#if defined(__MUSA_BUILD__)
+    q4_qsa_score_musa(idx_q, static_cast<const float*>(idx_pool), score, score_stride, max_blocks,
+                      idx_heads, idx_dim, idx_block, pos, rows, at, stream, idx_pool_fmt);
+#else
+    if (!idx_q || !idx_pool || !score || score_stride < max_blocks ||
+        idx_heads <= 0 || idx_dim != 128 || idx_block <= 0) {
+        std::fprintf(stderr, "SAW4: invalid q4_qsa_score_quant arguments\n");
+        std::abort();
+    }
+    const unsigned gx = unsigned((max_blocks + 7) / 8);
+    const auto* pool_u8 = static_cast<const uint8_t*>(idx_pool);
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    if (idx_pool_fmt == 1) {
+        hipLaunchKernelGGL((q4_qsa_score_quant_kernel<1>), dim3(gx, unsigned(rows)), dim3(256), 0, st,
+                           idx_q, pool_u8, score, score_stride, max_blocks,
+                           idx_heads, idx_dim, idx_block, static_cast<long long>(pos), at);
+    } else if (idx_pool_fmt == 2) {
+        hipLaunchKernelGGL((q4_qsa_score_quant_kernel<2>), dim3(gx, unsigned(rows)), dim3(256), 0, st,
+                           idx_q, pool_u8, score, score_stride, max_blocks,
+                           idx_heads, idx_dim, idx_block, static_cast<long long>(pos), at);
+    } else {
+        hipLaunchKernelGGL((q4_qsa_score_quant_kernel<0>), dim3(gx, unsigned(rows)), dim3(256), 0, st,
+                           idx_q, pool_u8, score, score_stride, max_blocks,
+                           idx_heads, idx_dim, idx_block, static_cast<long long>(pos), at);
+    }
+    check_launch();
+#endif
+}
+
 }  // namespace herd::saw4
+
+#if defined(__MUSA_BUILD__)
+extern "C" __attribute__((visibility("default"))) void herd_musa_prewarm_qsa_topk_ws(int dev) noexcept {
+    herd::saw4::prewarm_qsa_topk_ws(dev);
+}
+#endif

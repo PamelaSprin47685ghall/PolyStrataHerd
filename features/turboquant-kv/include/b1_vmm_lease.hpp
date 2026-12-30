@@ -20,8 +20,9 @@
 namespace herd::turbo_kv::b1_vmm {
 
 struct B1VmmLease {
-    bool lent_0_to_1 = false;
+    int lent_to = -1;
     int64_t prefix_pos = 0;
+    bool is_lent() const noexcept { return lent_to >= 1; }
 };
 using LeaseState = B1VmmLease;
 
@@ -70,13 +71,13 @@ inline B1VmmLease get_lease(const strata::poly::Engine* e) {
     return it == tbl.end() ? B1VmmLease{} : it->second;
 }
 
-inline void set_lease(const strata::poly::Engine* e, bool lent_0_to_1, int64_t prefix_pos) {
+inline void set_lease(const strata::poly::Engine* e, int lent_to, int64_t prefix_pos) {
     SpinGuard g(lease_lock());
     auto& tbl = lease_table();
-    if (!lent_0_to_1) {
+    if (lent_to < 1) {
         tbl.erase(e);
     } else {
-        tbl[e] = B1VmmLease{true, prefix_pos};
+        tbl[e] = B1VmmLease{lent_to, prefix_pos};
     }
 }
 
@@ -97,15 +98,21 @@ inline void set_vmm_plane_hooks(VmmSwapPlanesFn sw, VmmUnmapSeqPlanesFn un) noex
 
 inline bool eligible(const strata::poly::Engine* cur) noexcept {
     if (!enabled_by_env() || !cur) return false;
-    if (!dynamic_cast<const strata::poly::Qwen4*>(cur) &&
-        !dynamic_cast<const strata::poly::Qwen35*>(cur)) return false;
-    if (cur->opt_.batch != 1 || !cur->vmm_ || !cur->opt_.kv_grow || cur->pool_on_) return false;
-    if (cur->seqs_.size() != 2 || cur->bound_ < 0 || cur->bound_ > 1) return false;
-    const int other = 1 - cur->bound_;
+    const bool is_q4 = dynamic_cast<const strata::poly::Qwen4*>(cur) != nullptr;
+    const bool is_q35 = !is_q4 && dynamic_cast<const strata::poly::Qwen35*>(cur) != nullptr;
+    if (!is_q4 && !is_q35) return false;
+    if (cur->opt_.batch < 1 || !cur->vmm_ || !cur->opt_.kv_grow || cur->pool_on_) return false;
+    if (cur->opt_.batch > 1 && !is_q4) return false;
+    const size_t expected_seqs = size_t(cur->opt_.batch) + 1;
+    if (cur->seqs_.size() != expected_seqs || cur->bound_ < 0 || cur->bound_ >= int(expected_seqs)) return false;
     const auto& bound_kv = cur->kv_;
-    const auto& other_kv = cur->seqs_[size_t(other)].kv;
-    if (bound_kv.empty() || bound_kv.size() != other_kv.size()) return false;
-    if (cur->bufs_.size() != cur->seqs_[size_t(other)].bufs.size()) return false;
+    if (bound_kv.empty()) return false;
+    for (int s = 0; s < int(expected_seqs); ++s) {
+        if (s == cur->bound_) continue;
+        const auto& skv = cur->seqs_[size_t(s)].kv;
+        if (skv.size() != bound_kv.size()) return false;
+        if (cur->seqs_[size_t(s)].bufs.size() != cur->bufs_.size()) return false;
+    }
     size_t per_nonzero = 0;
     for (const auto& b : cur->bufs_) {
         if (b.per != 0) ++per_nonzero;
@@ -129,6 +136,15 @@ struct DeviceGuard {
     DeviceGuard& operator=(const DeviceGuard&) = delete;
 };
 
+struct HoldGuard {
+    strata::poly::Engine* cur;
+    int home;
+    explicit HoldGuard(strata::poly::Engine* e) noexcept : cur(e), home(e->bound_) {}
+    ~HoldGuard() { cur->hold(home); }
+    HoldGuard(const HoldGuard&) = delete;
+    HoldGuard& operator=(const HoldGuard&) = delete;
+};
+
 // Critical: Engine::drop_recordings() skips graphs with rec_made_[g] == rec_call_.
 // Always bump ++cur->rec_call_ BEFORE drop_recordings() so every captured graph across
 // active and parked sequences is destroyed before VMM virtual addresses swap or unmap.
@@ -137,6 +153,23 @@ inline void invalidate_graphs(strata::poly::Engine* cur) {
     cur->drop_recordings();
     cur->trim_step_graphs(0, true);
     cur->clear_arch_graphs();
+}
+
+inline bool seq_has_mapped_kv(const strata::poly::Engine* cur, int seq) noexcept {
+    if (!cur || seq < 0 || seq >= cur->sequences()) return false;
+    if (seq == cur->bound_) {
+        if (cur->kv_rows_ > 0) return true;
+        for (const auto& k : cur->kv_) {
+            if (k.mapped > 0) return true;
+        }
+        return false;
+    }
+    const auto& s = cur->seqs_[size_t(seq)];
+    if (s.kv_rows > 0) return true;
+    for (const auto& k : s.kv) {
+        if (k.mapped > 0) return true;
+    }
+    return false;
 }
 
 inline void unmap_seq_kv(strata::poly::Engine* cur, int seq) {
@@ -166,7 +199,7 @@ inline void unmap_seq_kv(strata::poly::Engine* cur, int seq) {
 inline void swap_kv_slabs(strata::poly::Engine* cur, int a, int b, bool unmap_target_first) {
     if (!cur || a == b || a < 0 || b < 0 || a >= cur->sequences() || b >= cur->sequences()) return;
     DeviceGuard dev(cur->device_);
-    const int home = cur->bound_;
+    HoldGuard hold_guard(cur);
     cur->hold(a);
     if (cur->st_) {
         strata::poly::ck(cudaStreamSynchronize(strata::poly::cs(cur->st_)), "b1_vmm_swap sync");
@@ -193,90 +226,158 @@ inline void swap_kv_slabs(strata::poly::Engine* cur, int a, int b, bool unmap_ta
     cur->again_ = 0;
     cur->alloc_caches();
     cur->again_ = SIZE_MAX;
-    cur->hold(home);
+}
+
+inline void copy_kv_prefix_from_seq(strata::poly::Engine* cur, int src, int dst, int64_t rows) {
+    if (!cur || src == dst || rows <= 0) return;
+    if (src < 0 || src >= cur->sequences() || dst < 0 || dst >= cur->sequences()) return;
+    DeviceGuard dev(cur->device_);
+    HoldGuard hold_guard(cur);
+    cur->hold(src);
+    if (cur->kv_rows_ < rows) {
+        throw std::logic_error(
+            "b1_vmm_lease: copy_kv_prefix_from_seq src has fewer mapped rows than requested");
+    }
+    const std::vector<strata::poly::Engine::Buf> src_bufs = cur->bufs_;
+    cur->hold(dst);
+    cur->cover(rows);
+    if (cur->kv_rows_ < rows) {
+        throw std::runtime_error(
+            "b1_vmm_lease: copy_kv_prefix_from_seq dst cover mapped fewer rows than requested");
+    }
+    const size_t n_buf = std::min(cur->bufs_.size(), src_bufs.size());
+    for (size_t i = 0; i < n_buf; ++i) {
+        const auto& b = src_bufs[i];
+        if (b.per == 0) continue;
+        const size_t bytes = size_t((rows + b.per - 1) / b.per) * b.bytes;
+        if (bytes > 0) {
+            strata::poly::ck(
+                cudaMemcpyAsync(cur->bufs_[i].p, b.p, bytes,
+                                cudaMemcpyDeviceToDevice, strata::poly::cs(cur->st_)),
+                "b1_vmm_lease copy_kv_prefix");
+        }
+    }
+    if (cur->st_) {
+        strata::poly::ck(cudaStreamSynchronize(strata::poly::cs(cur->st_)),
+                         "b1_vmm_lease copy_kv_prefix sync");
+    }
 }
 
 template <class PreSwapFn, class OnRankCopiedFn>
 inline bool try_copy_seq_move(strata::poly::Engine* base, int from, int to,
                               PreSwapFn&& pre_swap, OnRankCopiedFn&& on_rank_copied) {
     if (!base || from == to) return false;
-    const bool forward_01 = (from == 0 && to == 1);
-    const bool reverse_10 = (from == 1 && to == 0);
-    if (!forward_01 && !reverse_10) return false;
+    const bool forward = (from == 0 && to >= 1 && to < base->sequences());
+    const bool reverse_b1 = (base->opt_.batch == 1 && from == 1 && to == 0);
+    if (base->opt_.batch > 1 && from >= 1) {
+        // Multi-slot copy from a live slot must not steal `from`. Clear seq 0's lease
+        // if the destination overwrites seq 0 or overwrites the currently-lent slot `to`.
+        for (strata::poly::Engine* cur = base; cur != nullptr; cur = cur->next_.get()) {
+            if (!eligible(cur)) continue;
+            if (to == 0 || get_lease(cur).lent_to == to) {
+                set_lease(cur, -1, 0);
+            }
+        }
+        return false;
+    }
+    if (!forward && !reverse_b1) return false;
 
     for (strata::poly::Engine* cur = base; cur != nullptr; cur = cur->next_.get()) {
         if (!eligible(cur) || cur->win_ > 0) return false;
-        if (reverse_10 && !get_lease(cur).lent_0_to_1) return false;
+        if (reverse_b1 && get_lease(cur).lent_to != 1) return false;
     }
 
     for (strata::poly::Engine* cur = base; cur != nullptr; cur = cur->next_.get()) {
         DeviceGuard dev(cur->device_);
         const LeaseState st = get_lease(cur);
-        const int home = cur->bound_;
-        cur->hold(from);
-        const int64_t pos = cur->pos_;
+        int new_lent_to = st.lent_to;
+        int64_t new_prefix_pos = st.prefix_pos;
+        int64_t pos = 0;
+        {
+            HoldGuard hold_guard(cur);
+            cur->hold(from);
+            pos = cur->pos_;
 
-        if (forward_01) {
-            if (!st.lent_0_to_1) {
-                pre_swap(cur, from, pos);
-                swap_kv_slabs(cur, 0, 1, /*unmap_target_first=*/true);
+            if (forward) {
+                if (!st.is_lent()) {
+                    pre_swap(cur, from, pos);
+                    swap_kv_slabs(cur, 0, to, /*unmap_target_first=*/true);
+                    new_lent_to = to;
+                    new_prefix_pos = pos;
+                } else if (st.lent_to == to) {
+                    if (pos > st.prefix_pos) {
+                        throw std::logic_error(
+                            "b1_vmm_lease: copy_seq(0,to) pos exceeds lent prefix_pos");
+                    }
+                    // Identical/shorter repeat prompt on the same slot: `to` already holds valid causal KV [0, pos).
+                    if (cur->st_) {
+                        strata::poly::ck(cudaStreamSynchronize(strata::poly::cs(cur->st_)),
+                                         "b1_vmm_repeat sync");
+                    }
+                    invalidate_graphs(cur);
+                    new_lent_to = to;
+                    new_prefix_pos = st.prefix_pos;
+                } else {
+                    // batch > 1: seq 0's KV was lent to another live slot `st.lent_to` (!= to).
+                    // Preserve `st.lent_to` (its [0, prefix_pos) cold KV was already flushed prior to the
+                    // original 0->lent_to swap; do NOT flush lent_to's newer hot-tail over [0, pos)),
+                    // unmap any stale pages on `to`, and copy [0, pos) directly from `st.lent_to` -> `to`.
+                    if (pos > st.prefix_pos) {
+                        throw std::logic_error(
+                            "b1_vmm_lease: copy_seq(0,to) pos exceeds lent prefix_pos");
+                    }
+                    if (seq_has_mapped_kv(cur, to)) {
+                        unmap_seq_kv(cur, to);
+                    }
+                    copy_kv_prefix_from_seq(cur, st.lent_to, to, pos);
+                    invalidate_graphs(cur);
+                    new_lent_to = st.lent_to;
+                    new_prefix_pos = st.prefix_pos;
+                }
             } else {
-                if (pos > st.prefix_pos) {
-                    cur->hold(home);
-                    throw std::logic_error(
-                        "b1_vmm_lease: copy_seq(0,1) pos exceeds lent prefix_pos");
-                }
-                // Identical/shorter repeat prompt: seq 1 already holds valid causal KV [0, pos).
-                if (cur->st_) {
-                    strata::poly::ck(cudaStreamSynchronize(strata::poly::cs(cur->st_)),
-                                     "b1_vmm_repeat sync");
-                }
-                invalidate_graphs(cur);
+                pre_swap(cur, from, pos);
+                swap_kv_slabs(cur, 1, 0, /*unmap_target_first=*/true);
+                new_lent_to = -1;
+                new_prefix_pos = 0;
             }
-        } else {
-            pre_swap(cur, from, pos);
-            swap_kv_slabs(cur, 1, 0, /*unmap_target_first=*/true);
-        }
 
-        // cur->bound_ is still `from`; copy only per==0 buffers (idx_raw_ring) + recurrent state_.
-        const std::vector<strata::poly::Engine::Buf> src_bufs = cur->bufs_;
-        const float* src_state = cur->state_;
-        const auto src_images = cur->images_;
-        cur->hold(to);
-        for (size_t i = 0; i < cur->bufs_.size(); ++i) {
-            const auto& b = src_bufs[i];
-            if (b.per == 0 && b.bytes > 0) {
+            // cur->bound_ is still `from`; copy only per==0 buffers (idx_raw_ring) + recurrent state_.
+            const std::vector<strata::poly::Engine::Buf> src_bufs = cur->bufs_;
+            const float* src_state = cur->state_;
+            const auto src_images = cur->images_;
+            cur->hold(to);
+            for (size_t i = 0; i < cur->bufs_.size(); ++i) {
+                const auto& b = src_bufs[i];
+                if (b.per == 0 && b.bytes > 0) {
+                    strata::poly::ck(
+                        cudaMemcpyAsync(cur->bufs_[i].p, b.p, b.bytes,
+                                        cudaMemcpyDeviceToDevice, strata::poly::cs(cur->st_)),
+                        "b1_vmm_lease copy_seq per=0");
+                }
+            }
+            if (cur->state_n_ > 0 && cur->state_ && src_state) {
                 strata::poly::ck(
-                    cudaMemcpyAsync(cur->bufs_[i].p, b.p, b.bytes,
+                    cudaMemcpyAsync(cur->state_, src_state, cur->state_n_ * sizeof(float),
                                     cudaMemcpyDeviceToDevice, strata::poly::cs(cur->st_)),
-                    "b1_vmm_lease copy_seq per=0");
+                    "b1_vmm_lease copy_seq state");
             }
+            if (cur->st_) {
+                strata::poly::ck(cudaStreamSynchronize(strata::poly::cs(cur->st_)),
+                                 "b1_vmm_lease copy_seq sync");
+            }
+            cur->pos_ = pos;
+            cur->images_ = src_images;
+            ++cur->images_set_;
+            cur->ahead_pos_ = -1;
+            cur->on_copy_seq(from, to);
         }
-        if (cur->state_n_ > 0 && cur->state_ && src_state) {
-            strata::poly::ck(
-                cudaMemcpyAsync(cur->state_, src_state, cur->state_n_ * sizeof(float),
-                                cudaMemcpyDeviceToDevice, strata::poly::cs(cur->st_)),
-                "b1_vmm_lease copy_seq state");
-        }
-        if (cur->st_) {
-            strata::poly::ck(cudaStreamSynchronize(strata::poly::cs(cur->st_)),
-                             "b1_vmm_lease copy_seq sync");
-        }
-        cur->pos_ = pos;
-        cur->images_ = src_images;
-        ++cur->images_set_;
-        cur->ahead_pos_ = -1;
-        cur->on_copy_seq(from, to);
-        cur->hold(home);
 
-        if (forward_01) set_lease(cur, true, pos);
-        else set_lease(cur, false, 0);
+        set_lease(cur, new_lent_to, new_prefix_pos);
 
         if (trace_enabled()) {
             std::fprintf(stderr,
-                         "[herd] b1_vmm_lease: dev=%d copy_seq(%d->%d) pos=%lld lent=%d\n",
-                         cur->device_, from, to, static_cast<long long>(pos),
-                         forward_01 ? 1 : 0);
+                         "[herd] b1_vmm_lease: dev=%d copy_seq(%d->%d) pos=%lld lent_to=%d\n",
+                         cur->device_, from, to, static_cast<long long>(pos), new_lent_to);
         }
         on_rank_copied(cur);
     }
@@ -287,17 +388,37 @@ template <class OnSwapFn>
 inline bool reclaim_on_cover(strata::poly::Engine* cur, OnSwapFn&& on_swapped) {
     if (!eligible(cur) || cur->bound_ != 0) return false;
     const LeaseState st = get_lease(cur);
-    if (!st.lent_0_to_1) return false;
-    if (cur->pos_ <= st.prefix_pos) {
-        swap_kv_slabs(cur, 1, 0, /*unmap_target_first=*/true);
-    } else {
-        unmap_seq_kv(cur, 1);
+    if (!st.is_lent()) return false;
+    if (cur->opt_.batch == 1) {
+        if (cur->pos_ <= st.prefix_pos) {
+            swap_kv_slabs(cur, 1, 0, /*unmap_target_first=*/true);
+        } else {
+            unmap_seq_kv(cur, 1);
+        }
+        set_lease(cur, -1, 0);
+        if (trace_enabled()) {
+            std::fprintf(stderr,
+                         "[herd] b1_vmm_lease: dev=%d cover reclaim pos=%lld prefix=%lld\n",
+                         cur->device_, static_cast<long long>(cur->pos_),
+                         static_cast<long long>(st.prefix_pos));
+        }
+        on_swapped(cur);
+        return true;
     }
-    set_lease(cur, false, 0);
+    // batch > 1: never steal or unmap live slot `st.lent_to`.
+    if (cur->pos_ > st.prefix_pos) {
+        throw std::logic_error(
+            "b1_vmm_lease: reclaim_on_cover seq 0 pos exceeds lent prefix_pos");
+    }
+    set_lease(cur, -1, 0);
+    if (cur->pos_ <= 0) {
+        return false;
+    }
+    copy_kv_prefix_from_seq(cur, st.lent_to, 0, cur->pos_);
     if (trace_enabled()) {
         std::fprintf(stderr,
-                     "[herd] b1_vmm_lease: dev=%d cover reclaim pos=%lld prefix=%lld\n",
-                     cur->device_, static_cast<long long>(cur->pos_),
+                     "[herd] b1_vmm_lease: dev=%d cover materialize seq0<-seq%d pos=%lld prefix=%lld\n",
+                     cur->device_, st.lent_to, static_cast<long long>(cur->pos_),
                      static_cast<long long>(st.prefix_pos));
     }
     on_swapped(cur);
@@ -309,20 +430,33 @@ inline void reclaim_on_load_state(strata::poly::Engine* base, int64_t pos, OnSwa
     for (strata::poly::Engine* cur = base; cur != nullptr; cur = cur->next_.get()) {
         if (!eligible(cur) || cur->bound_ != 0) continue;
         const LeaseState st = get_lease(cur);
-        if (!st.lent_0_to_1) continue;
-        if (pos <= st.prefix_pos) {
-            swap_kv_slabs(cur, 1, 0, /*unmap_target_first=*/true);
+        if (!st.is_lent()) continue;
+        if (cur->opt_.batch == 1) {
+            if (pos <= st.prefix_pos) {
+                swap_kv_slabs(cur, 1, 0, /*unmap_target_first=*/true);
+            } else {
+                unmap_seq_kv(cur, 1);
+            }
+            set_lease(cur, -1, 0);
+            if (trace_enabled()) {
+                std::fprintf(stderr,
+                             "[herd] b1_vmm_lease: dev=%d load_state reclaim pos=%lld prefix=%lld\n",
+                             cur->device_, static_cast<long long>(pos),
+                             static_cast<long long>(st.prefix_pos));
+            }
+            on_swapped(cur);
         } else {
-            unmap_seq_kv(cur, 1);
+            set_lease(cur, -1, 0);
+            if (pos <= 0 || pos > st.prefix_pos) continue;
+            copy_kv_prefix_from_seq(cur, st.lent_to, 0, pos);
+            if (trace_enabled()) {
+                std::fprintf(stderr,
+                             "[herd] b1_vmm_lease: dev=%d load_state materialize seq0<-seq%d pos=%lld prefix=%lld\n",
+                             cur->device_, st.lent_to, static_cast<long long>(pos),
+                             static_cast<long long>(st.prefix_pos));
+            }
+            on_swapped(cur);
         }
-        set_lease(cur, false, 0);
-        if (trace_enabled()) {
-            std::fprintf(stderr,
-                         "[herd] b1_vmm_lease: dev=%d load_state reclaim pos=%lld prefix=%lld\n",
-                         cur->device_, static_cast<long long>(pos),
-                         static_cast<long long>(st.prefix_pos));
-        }
-        on_swapped(cur);
     }
 }
 
@@ -331,19 +465,37 @@ inline void release_on_reset(strata::poly::Engine* base, OnSwapFn&& on_swapped) 
     for (strata::poly::Engine* cur = base; cur != nullptr; cur = cur->next_.get()) {
         if (!eligible(cur)) continue;
         const LeaseState st = get_lease(cur);
-        if (!st.lent_0_to_1) continue;
-        // Reclaim seq 1's already-mapped VMM slabs onto seq 0 (which holds 0 mapped slabs while lent)
-        // instead of unmapping them: avoids ROCm's ~10-21s per-buffer address-free + amdgpu 100ms
-        // free-wait cycle on disjoint turns while keeping peak mapped VRAM at 1.0x and letting
-        // upstream Session::generate() -> engine.trim_kv(n) trim excess slabs when experts need VRAM.
-        swap_kv_slabs(cur, 1, 0, /*unmap_target_first=*/true);
-        set_lease(cur, false, 0);
-        if (trace_enabled()) {
-            std::fprintf(stderr,
-                         "[herd] b1_vmm_lease: dev=%d reset release bound=%d\n",
-                         cur->device_, cur->bound_);
+        if (cur->opt_.batch == 1) {
+            if (!st.is_lent()) continue;
+            // Reclaim seq 1's already-mapped VMM slabs onto seq 0 (which holds 0 mapped slabs while lent)
+            // instead of unmapping them: avoids ROCm's ~10-21s per-buffer address-free + amdgpu 100ms
+            // free-wait cycle on disjoint turns while keeping peak mapped VRAM at 1.0x and letting
+            // upstream Session::generate() -> engine.trim_kv(n) trim excess slabs when experts need VRAM.
+            swap_kv_slabs(cur, 1, 0, /*unmap_target_first=*/true);
+            set_lease(cur, -1, 0);
+            if (trace_enabled()) {
+                std::fprintf(stderr,
+                             "[herd] b1_vmm_lease: dev=%d reset release bound=%d\n",
+                             cur->device_, cur->bound_);
+            }
+            on_swapped(cur);
+        } else {
+            if (cur->bound_ == 0) {
+                if (st.is_lent()) set_lease(cur, -1, 0);
+            } else {
+                if (st.lent_to == cur->bound_) set_lease(cur, -1, 0);
+                if (seq_has_mapped_kv(cur, cur->bound_)) {
+                    unmap_seq_kv(cur, cur->bound_);
+                    if (trace_enabled()) {
+                        std::fprintf(stderr,
+                                     "[herd] b1_vmm_lease: dev=%d reset unmap seq=%d\n",
+                                     cur->device_, cur->bound_);
+                    }
+                    // No VMM slabs were swapped (vmm_unmap preserves m.base); do NOT call
+                    // on_swapped(cur), which on MUSA assumes a 1->0 swap when bound_ == 1.
+                }
+            }
         }
-        on_swapped(cur);
     }
 }
 
@@ -351,8 +503,8 @@ inline int save_source_seq(const strata::poly::Engine* cur, int64_t first, int64
     if (!cur) return 0;
     if (!eligible(cur) || cur->bound_ != 0) return cur->bound_;
     const LeaseState st = get_lease(cur);
-    if (!st.lent_0_to_1) return cur->bound_;
-    if (first + n <= st.prefix_pos) return 1;
+    if (!st.is_lent()) return cur->bound_;
+    if (first + n <= st.prefix_pos) return st.lent_to;
     throw std::runtime_error(
         "b1_vmm_lease: save_card_rows requested rows beyond lent prefix_pos");
 }

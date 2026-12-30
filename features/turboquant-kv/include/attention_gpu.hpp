@@ -112,6 +112,9 @@ struct Turbo3SeqsRow {
     float* score_tail = nullptr;
     int tail_heads = 0;
     int room_change = 1;
+    // Optional sliding window and power-of-two ring wrap for SAW4 decode.
+    int window = 0;
+    int ring = 0;
 };
 
 struct Turbo3Seqs {
@@ -201,7 +204,9 @@ void attend_split_k_decode(const float* query, const int8_t* k_codes,
                            KvCodec codec = KvCodec::kTurbo3V,
                            bool exact_saw = false,
                            const uint16_t* hot_k = nullptr,
-                           const uint16_t* hot_v = nullptr);
+                           const uint16_t* hot_v = nullptr,
+                           int window = 0,
+                           int ring = 0);
 
 // Sparse split-K over per-query device-selected key IDs. Q is already in
 // the key codec's basis. IDs are [tokens, capacity], with a count per row;
@@ -212,5 +217,35 @@ void attend_selected_turbo3(const float* query, const int8_t* k_codes, const uin
                             float* output, int heads, int kv_heads, int tokens, float scale,
                             float* score, size_t score_floats, void* stream,
                             int split_room_hint = -1);
+
+#if defined(__MUSA_BUILD__)
+// Batched multi-sequence sparse SAW4 attention on MUSA (up to 8 slots, fused qg_gate + ph128_out).
+struct Saw4SelectedSeqsRow {
+    const float* q = nullptr;
+    float* out = nullptr;
+    const int8_t* k_codes = nullptr;
+    const uint16_t* k_scales = nullptr;
+    const uint8_t* v_blocks = nullptr;
+    const uint16_t* v_scales = nullptr;
+    const int32_t* ids = nullptr;
+    const int32_t* counts = nullptr;
+    float* score = nullptr;
+    const float* qg_gate = nullptr;
+    int capacity = 0;
+    int tokens = 0;
+    int score_stride = 0;
+    int row_base = 0;
+};
+struct Saw4SelectedSeqs {
+    static constexpr int kMax = 8;
+    int n = 0;
+    Saw4SelectedSeqsRow row[kMax];
+};
+
+void attend_saw4_selected_seqs_musa(const Saw4SelectedSeqs& seqs, int heads, int kv_heads,
+                                    float scale, void* stream,
+                                    void* ph128_out = nullptr, int ph128_total_rows = 0,
+                                    bool* out_ph128_done = nullptr);
+#endif
 
 }  // namespace herd::turbo3

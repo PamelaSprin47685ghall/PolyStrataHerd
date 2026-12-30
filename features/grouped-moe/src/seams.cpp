@@ -879,6 +879,7 @@ extern "C" __attribute__((weak)) bool herd_q4_drw2_prep_pair(void* engine_ptr, i
 extern "C" __attribute__((weak)) void herd_q4_drw2_attend_row1(void* engine_ptr, int il, int64_t pos_next);
 extern "C" __attribute__((weak)) bool herd_q4_drw2b_prep_all(void* engine_ptr, int il, int hit_n, int sub_m, bool* out_any_sparse) noexcept;
 extern "C" __attribute__((weak)) void herd_q4_drw2b_attend_sub(void* engine_ptr, int il, int sub_m, bool any_sparse);
+extern "C" __attribute__((weak)) bool herd_q4_drw2b_saw4_ring_ready(void* engine_ptr, int il) noexcept;
 extern "C" __attribute__((weak)) bool herd_q4_fp16_sibling_tree_enabled() noexcept;
 extern "C" __attribute__((weak)) bool herd_q4_fp16_sibling_tree_supported(const void* engine_ptr, int rows) noexcept;
 extern "C" __attribute__((weak)) bool herd_q4_fp16_sibling_tree_arm(void* engine_ptr, int rows, int64_t base_pos) noexcept;
@@ -895,6 +896,17 @@ decltype(&gemv_f32) original_musa_gemv_f32;
 decltype(&gemv_pair) original_musa_gemv_pair;
 extern "C" void herd_musa_pre_engine_destroy(void* engine_ptr) noexcept;
 #endif
+
+extern "C" __attribute__((weak)) int herd_q4_idx_pool_fmt(const void* engine_ptr) noexcept;
+extern "C" __attribute__((weak)) void herd_q4_idx_store_pool_quant(
+    const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, void* idx_pool,
+    int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
+    int64_t pos, int64_t turn0, int rows, float eps, int idx_pool_fmt, void* stream,
+    const long long* at, const int32_t* block_axes) noexcept;
+extern "C" __attribute__((weak)) void herd_q4_idx_store_pool_seqs_quant(
+    const float* idx_kraw, const float* w_k_norm, float* const* raw_rings, void* const* pools,
+    const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
+    int sections, int rows, float eps, int idx_pool_fmt, void* stream) noexcept;
 
 #if defined(STRATA_USE_HIP)
 extern "C" bool herd_q4_attn_store_rows(strata::poly::Qwen4*, strata::poly::Qwen4::Block*, int, bool) __attribute__((weak));
@@ -1373,9 +1385,13 @@ void moe_rows(Engine* e, Layer& layer, int index, int rows) {
                 ? tp3_pp_prof_begin(tp3_eng_rt->rank, kTp3ProfRouter, e->st_) : -1;
 #endif
             e->router_scores(layer, rows);
+#if defined(STRATA_USE_HIP)
             tp3_kl_probe_router_in(e, index, rows);
+#endif
             const bool routed_ok = e->route_card(index, rows, e->d_ids_, e->d_wts_);
+#if defined(STRATA_USE_HIP)
             if (routed_ok) tp3_kl_probe_router_out(e, index, rows);
+#endif
 #if defined(STRATA_USE_HIP)
             if (pf_rt_idx >= 0) tp3_pp_prof_end(tp3_eng_rt->rank, kTp3ProfRouter, pf_rt_idx, e->st_);
 #endif
@@ -7700,7 +7716,7 @@ size_t sym_pp_graph_min_free_bytes() noexcept {
             const long mib = std::atol(v);
             if (mib >= 0 && mib <= 8192) return size_t(mib) << 20;
         }
-        return size_t(768) << 20; // Keep >= 768 MiB headroom for prefill workspace & dynamic buffers
+        return size_t(320) << 20; // Keep >= 320 MiB headroom (prevents 2M decode graph thrashing on S80 GPU1)
     }();
     return min_bytes;
 }
@@ -7795,14 +7811,20 @@ void sym_pp_exec_graph(Engine* e, const std::vector<int>& wkey, bool allow_graph
     // preserves prefill_workspace headroom across B=2/4/8 sweeps).
     const size_t min_free = sym_pp_graph_min_free_bytes();
     if (min_free > 0) {
+        const size_t critical_free = std::min(min_free, size_t(256) << 20);
+        constexpr size_t min_keep = 2; // Preserve Tik-Tok Group 0 + Group 1 graphs while f_now >= critical_free
         size_t f_now = 0, t_now = 0;
-        while (active && cudaMemGetInfo(&f_now, &t_now) == cudaSuccess && f_now < min_free) evict();
+        bool mem_ok = (cudaMemGetInfo(&f_now, &t_now) == cudaSuccess);
+        while (active > 0 && mem_ok && f_now < min_free) {
+            if (active <= min_keep && f_now >= critical_free) break;
+            evict();
+            mem_ok = (cudaMemGetInfo(&f_now, &t_now) == cudaSuccess);
+        }
         (void)cudaGetLastError();
-        if (cudaMemGetInfo(&f_now, &t_now) == cudaSuccess && f_now < (size_t(256) << 20)) {
+        if (mem_ok && f_now < critical_free) {
             work();
             return;
         }
-        (void)cudaGetLastError();
     }
 
     cudaStream_t st = static_cast<cudaStream_t>(e->st_);
@@ -10876,7 +10898,7 @@ void musa_sym_pp_eval(Engine* e0, const int32_t* tokens, int n, bool want_logits
     cudaGetDevice(&prev_dev);
 
 #if defined(__MUSA_BUILD__)
-    const bool use_split_lmhead = eff_picks && gm::sym_split_lmhead_enabled_by_env() &&
+    const bool use_split_lmhead = eff_picks && e1->opt_.batch <= 1 && gm::sym_split_lmhead_enabled_by_env() &&
                                   !e1->opt_.dump &&
                                   (dynamic_cast<Qwen4*>(e1) != nullptr) && out_u4 != nullptr && out_u4->is_u3 &&
                                   gm::sym_lmhead_split_ensure(*out_u4);
@@ -12680,16 +12702,25 @@ bool sym_pp_draft_rows_batch(Qwen4* e, const int* seqs, const int32_t* toks_at_1
         e->gr_read(B.hc_attn, e->r_, e->xn_, e->xq_, e->gr_inj_attn_, m);
         e->rows_of_ = rows;
         e->n_rows_of_ = m;
-        if (B.idx_block > 0 && !e->basinkv_on()) {
+        if (B.idx_block > 0 && B.idx_pool != nullptr && !e->basinkv_on()) {
             e->lin(B.idx_k_proj, e->xn_, e->idx_kraw_, m);
-            strata::poly::Q4IdxSeqs iseq;
+            strata::poly::Q4IdxSeqs iseq{};
             for (int k = 0; k < m; ++k) {
                 iseq.raw_ring[k] = static_cast<float*>(e->seq_buf(seqs[k], B.idx_raw_ring));
                 iseq.pool[k] = static_cast<float*>(e->seq_buf(seqs[k], B.idx_pool));
             }
-            strata::poly::q4_idx_store_pool_seqs(e->idx_kraw_, static_cast<const float*>(B.idx_k_norm.p),
-                                                 iseq, e->at_, e->idx_dim_, B.idx_block, e->n_rot_,
-                                                 e->theta_scale_, e->sections_, m, e->rms_eps_, e->st_);
+            const int idx_fmt = herd_q4_idx_pool_fmt ? herd_q4_idx_pool_fmt(e) : 0;
+            if (idx_fmt != 0 && herd_q4_idx_store_pool_seqs_quant) {
+                void* pools[strata::poly::Q4IdxSeqs::kMax]{};
+                for (int k = 0; k < m; ++k) pools[k] = iseq.pool[k];
+                herd_q4_idx_store_pool_seqs_quant(e->idx_kraw_, static_cast<const float*>(B.idx_k_norm.p),
+                                                  iseq.raw_ring, pools, e->at_, e->idx_dim_, B.idx_block, e->n_rot_,
+                                                  e->theta_scale_, e->sections_, m, e->rms_eps_, idx_fmt, e->st_);
+            } else {
+                strata::poly::q4_idx_store_pool_seqs(e->idx_kraw_, static_cast<const float*>(B.idx_k_norm.p),
+                                                     iseq, e->at_, e->idx_dim_, B.idx_block, e->n_rot_,
+                                                     e->theta_scale_, e->sections_, m, e->rms_eps_, e->st_);
+            }
         }
         // A direct single-row store uses its host position, not the staged at_.
         e->attn_store(B, pos1_arr[0], m);
@@ -12710,6 +12741,12 @@ bool sym_pp_draft_rows_batch(Qwen4* e, const int* seqs, const int32_t* toks_at_1
 // run draft forward + 131K U3 LM-head argmax. Eliminates duplicate 8.4 MB d_proj + 2.6 MB hc_attn +
 // 4 MB QSA KV/idx_k weight reads, inter-graph drain, and ~10 serial launches/beat (0-ULP, 0 extra VRAM).
 // Wave X21-C: Extended to hit_n in [1..8], sub_m in [2..8], tot_m in [3..16] for single-pass B=16 DRW2B_R16.
+bool sym_pp_drw2b_kv_ready(Qwen4* e) noexcept {
+    static const bool fp16_kv_env_on = ::herd::env_flag_01("HERD_MUSA_QSA_FP16_KV", false);
+    return fp16_kv_env_on ||
+           (e && herd_q4_drw2b_saw4_ring_ready && herd_q4_drw2b_saw4_ring_ready(e, e->n_layer_));
+}
+
 bool sym_pp_draft_rows_and_batch_fused_argmax(Qwen4* e,
                                               const int* hit_seqs, const int32_t* hit_toks,
                                               const int64_t* hit_pos, int hit_n,
@@ -12719,8 +12756,7 @@ bool sym_pp_draft_rows_and_batch_fused_argmax(Qwen4* e,
                                               int drbt_slot = 0,
                                               bool allow_graph = true) {
     static const bool mtp_draft_on = ::herd::env_flag_01("HERD_MUSA_MTP_DRAFT", true);
-    static const bool fp16_kv_env_on = ::herd::env_flag_01("HERD_MUSA_QSA_FP16_KV", false);
-    if (!mtp_draft_on || !fp16_kv_env_on ||
+    if (!mtp_draft_on || !sym_pp_drw2b_kv_ready(e) ||
         !herd_q4_drw2b_prep_all || !herd_q4_drw2b_attend_sub ||
         !e || !hit_seqs || !hit_toks || !hit_pos || !sub_seqs || !sub_toks || !d_dst || !h_dst ||
         hit_n < 1 || hit_n > 8 || sub_m < 2 || sub_m > 8) {
@@ -13463,7 +13499,7 @@ int32_t musa_sym_pp_draft(Engine* e, int32_t token, int i, float* prob) {
         auto* q4_1 = dynamic_cast<Qwen4*>(e1);
         if (q4_1 && !e1->next_ && e1->draft_ && !e1->block_guess_ &&
             token >= 0 && token < e1->n_vocab_ && i >= 0 && e1->pos_ + i < e1->opt_.max_context &&
-            prob && e1->d_picks_ && e1->h_picks_ &&
+            prob && e1->d_picks_ && e1->h_picks_ && e1->opt_.batch <= 1 &&
             gm::sym_split_lmhead_enabled_by_env() && gm::sym_pp_is_ready() &&
             !compact_draft_vocab_env_configured()) {
             const auto* out_u4 = gm::imma_lookup_u4_dense(e1->output_.p);
@@ -14177,7 +14213,7 @@ void musa_sym_pp_window(Engine* e0, const int32_t* tokens, int t) {
     }
 
 #if defined(__MUSA_BUILD__)
-    const bool use_split_lmhead = eff_picks && t >= 1 && t <= 4 &&
+    const bool use_split_lmhead = eff_picks && e1->opt_.batch <= 1 && t >= 1 && t <= 4 &&
                                   gm::sym_split_lmhead_enabled_by_env() && !e1->opt_.dump &&
                                                                     (dynamic_cast<Qwen4*>(e1) != nullptr) && out_u4 != nullptr && out_u4->is_u3 &&
                                   gm::sym_lmhead_split_ensure(*out_u4);
@@ -14337,11 +14373,42 @@ void musa_engine_load(Engine* e, const Options& o) {
         }
     }
 #if defined(__MUSA_BUILD__)
-    if (pinned && e && e->split_ && dynamic_cast<Qwen4*>(e) &&
+    if (e && e->split_ && dynamic_cast<Qwen4*>(e) &&
         imma_repack_active() && !gm::sym_tp2_enabled_by_env()) {
-        gm::MusaWeightUpload upload(e, pinned);
-        original_engine_load(e, o);
-        upload.finish(e->device_);
+        // Wave S80-2M: Split-PP (e->split_) disables lend/widens in upstream engine.cpp,
+        // causing default stage_mib==0 to dmalloc 2048 MiB capped to 1 full layer (~502/562 MiB/GPU)
+        // of unused expert staging buffer even though U3 packs 100% of routed experts into VRAM.
+        // Mirror Wave X42-B on <= 18 GiB MUSA cards when HERD_MUSA_U3_EXPERTS is active.
+        Options so = o;
+        if (so.stage_mib == 0) {
+            const char* u3_env = ::herd::env_str("HERD_MUSA_U3_EXPERTS");
+            const bool u3_req = u3_env &&
+                ((u3_env[0] == '1' && u3_env[1] == '\0') ||
+                 std::strcmp(u3_env, "main") == 0 || std::strcmp(u3_env, "MAIN") == 0 ||
+                 std::strcmp(u3_env, "auto") == 0 || std::strcmp(u3_env, "AUTO") == 0);
+            if (u3_req) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                    total_b > 0 && total_b <= (size_t(18) << 30)) {
+                    so.stage_mib = 1;
+                    int cur_dev = e->device_;
+                    if (cur_dev < 0) (void)cudaGetDevice(&cur_dev);
+                    std::fprintf(stderr,
+                                 "[herd-musa] split-PP U3 compact stage on dev=%d (total=%zu MiB): "
+                                 "stage_mib=0->1\n",
+                                 cur_dev, total_b >> 20);
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
+        if (pinned) {
+            gm::MusaWeightUpload upload(e, pinned);
+            original_engine_load(e, so);
+            upload.finish(e->device_);
+            return;
+        }
+        original_engine_load(e, so);
         return;
     }
 #endif
@@ -14736,18 +14803,39 @@ void rocm_sym_tp2_keep(Engine* e0, int n) {
                     for (int k = 0; k < m_add; ++k) {
                         krows[k] = {seq, pos0 + first0 + k, nullptr};
                     }
-                    if (B.idx_block > 0 && !q4->basinkv_on()) {
+                    if (B.idx_block > 0 && B.idx_pool != nullptr && !q4->basinkv_on()) {
                         q4->lin(B.idx_k_proj, q4->xn_, q4->idx_kraw_, m_add);
+                        auto* seq_raw_ring = static_cast<float*>(q4->seq_buf(seq, B.idx_raw_ring));
+                        auto* seq_pool = q4->seq_buf(seq, B.idx_pool);
+                        const int idx_fmt = herd_q4_idx_pool_fmt ? herd_q4_idx_pool_fmt(q4) : 0;
                         if (m_add <= 2) {
                             strata::poly::Q4IdxSeqs iseq{};
+                            void* pools[strata::poly::Q4IdxSeqs::kMax]{};
                             for (int k = 0; k < m_add; ++k) {
-                                iseq.raw_ring[k] = static_cast<float*>(q4->seq_buf(seq, B.idx_raw_ring));
-                                iseq.pool[k] = static_cast<float*>(q4->seq_buf(seq, B.idx_pool));
+                                iseq.raw_ring[k] = seq_raw_ring;
+                                iseq.pool[k] = static_cast<float*>(seq_pool);
+                                pools[k] = seq_pool;
                             }
-                            strata::poly::q4_idx_store_pool_seqs(
+                            if (idx_fmt != 0 && herd_q4_idx_store_pool_seqs_quant) {
+                                herd_q4_idx_store_pool_seqs_quant(
+                                    q4->idx_kraw_, static_cast<const float*>(B.idx_k_norm.p),
+                                    iseq.raw_ring, pools, q4->at_, q4->idx_dim_, B.idx_block,
+                                    q4->n_rot_, q4->theta_scale_, q4->sections_, m_add, q4->rms_eps_, idx_fmt, st);
+                            } else {
+                                strata::poly::q4_idx_store_pool_seqs(
+                                    q4->idx_kraw_, static_cast<const float*>(B.idx_k_norm.p),
+                                    iseq, q4->at_, q4->idx_dim_, B.idx_block,
+                                    q4->n_rot_, q4->theta_scale_, q4->sections_, m_add, q4->rms_eps_, st);
+                            }
+                        } else if (idx_fmt != 0 && herd_q4_idx_store_pool_quant) {
+                            int64_t first_turn = pos0 + first0;
+                            const auto* axes = q4->turns(pos0 + first0, m_add, &first_turn);
+                            herd_q4_idx_store_pool_quant(
                                 q4->idx_kraw_, static_cast<const float*>(B.idx_k_norm.p),
-                                iseq, q4->at_, q4->idx_dim_, B.idx_block,
-                                q4->n_rot_, q4->theta_scale_, q4->sections_, m_add, q4->rms_eps_, st);
+                                seq_raw_ring, seq_pool,
+                                q4->idx_dim_, B.idx_block, q4->n_rot_, q4->theta_scale_, q4->sections_,
+                                pos0 + first0, first_turn, m_add, q4->rms_eps_, idx_fmt, st, nullptr,
+                                axes ? q4->blk_axes_ : nullptr);
                         } else {
                             q4->idx_store_pool(B, pos0 + first0, m_add);
                         }
@@ -16234,7 +16322,7 @@ bool musa_sym_pp_bgen_mtp_packed_tiktok(strata::poly::Engine& e0, void* session,
             }
         }
         const bool defer_drwb =
-            pending_drwb && defer_hn_copy &&
+            pending_drwb && defer_hn_copy && sym_pp_drw2b_kv_ready(q4_1) &&
             herd_q4_drw2b_prep_all && herd_q4_drw2b_attend_sub &&
             hit_n >= 1 && hit_n <= 8 && m >= 2 && m <= 8 &&
             (m <= 4 ? (hit_n <= 4 && (hit_n + m <= 8)) : true);
@@ -18485,17 +18573,27 @@ bool sym_tp2_bgen_step_pair(strata::poly::Engine& e0, void* session,
                 for (int h = 0; h < k_hit; ++h) {
                     hit_rows[h] = {hit_seqs[h], hit_pos[h], nullptr};
                 }
-                if (B.idx_block > 0 && !q4->basinkv_on()) {
+                if (B.idx_block > 0 && B.idx_pool != nullptr && !q4->basinkv_on()) {
                     q4->lin(B.idx_k_proj, q4->xn_, q4->idx_kraw_, k_hit);
                     strata::poly::Q4IdxSeqs iseq{};
+                    void* pools[strata::poly::Q4IdxSeqs::kMax]{};
                     for (int h = 0; h < k_hit; ++h) {
                         iseq.raw_ring[h] = static_cast<float*>(q4->seq_buf(hit_seqs[h], B.idx_raw_ring));
                         iseq.pool[h] = static_cast<float*>(q4->seq_buf(hit_seqs[h], B.idx_pool));
+                        pools[h] = iseq.pool[h];
                     }
-                    strata::poly::q4_idx_store_pool_seqs(
-                        q4->idx_kraw_, static_cast<const float*>(B.idx_k_norm.p),
-                        iseq, q4->at_, q4->idx_dim_, B.idx_block,
-                        q4->n_rot_, q4->theta_scale_, q4->sections_, k_hit, q4->rms_eps_, st);
+                    const int idx_fmt = herd_q4_idx_pool_fmt ? herd_q4_idx_pool_fmt(q4) : 0;
+                    if (idx_fmt != 0 && herd_q4_idx_store_pool_seqs_quant) {
+                        herd_q4_idx_store_pool_seqs_quant(
+                            q4->idx_kraw_, static_cast<const float*>(B.idx_k_norm.p),
+                            iseq.raw_ring, pools, q4->at_, q4->idx_dim_, B.idx_block,
+                            q4->n_rot_, q4->theta_scale_, q4->sections_, k_hit, q4->rms_eps_, idx_fmt, st);
+                    } else {
+                        strata::poly::q4_idx_store_pool_seqs(
+                            q4->idx_kraw_, static_cast<const float*>(B.idx_k_norm.p),
+                            iseq, q4->at_, q4->idx_dim_, B.idx_block,
+                            q4->n_rot_, q4->theta_scale_, q4->sections_, k_hit, q4->rms_eps_, st);
+                    }
                 }
 
                 struct RowsGuard {
@@ -20671,6 +20769,122 @@ extern "C" __attribute__((visibility("default"))) bool herd_imma_qsa_mixed_prep_
     (void)pos; (void)turn0; (void)rows; (void)eps;
     (void)at; (void)hot_k; (void)hot_v; (void)stream;
     return false;
+}
+
+// RC-5: Format-aware companion to herd_imma_qsa_mixed_prep_rN (preserves locked 39-param C ABI above).
+// Delegates to herd_imma_qsa_mixed_prep_rN when idx_fmt == 0; supports quantized idx_pool (1=Q4G32, 2=Q8G16)
+// via imma_qsa_mixed_prep_rN + herd::idx_pool_quant::encode_block_128_smem on SMEM sm.saw.sv[1].
+extern "C" __attribute__((visibility("default"))) bool herd_imma_qsa_mixed_prep_rN_fmt(
+    const void* wq_p, float wq_scale, int wq_n_in, int wq_n_out,
+    const void* wk_p, float wk_scale, int wk_n_in, int wk_n_out,
+    const void* wv_p, float wv_scale, int wv_n_in, int wv_n_out,
+    const void* widx_p, float widx_scale, int widx_n_in, int widx_n_out,
+    const float* x, float* qg_out, float* q_out,
+    const float* q_norm, const float* k_norm,
+    void* k_codes, uint16_t* k_scales, void* v_codes, uint16_t* v_scales,
+    const float* idx_k_norm, float* idx_raw_ring, float* idx_pool,
+    int idx_block, int n_rot, float theta_scale,
+    long long pos, long long turn0, int rows, float eps,
+    const long long* at, uint16_t* hot_k, uint16_t* hot_v,
+    void* stream, int idx_fmt) noexcept {
+    if (idx_fmt == 0) {
+        return herd_imma_qsa_mixed_prep_rN(
+            wq_p, wq_scale, wq_n_in, wq_n_out,
+            wk_p, wk_scale, wk_n_in, wk_n_out,
+            wv_p, wv_scale, wv_n_in, wv_n_out,
+            widx_p, widx_scale, widx_n_in, widx_n_out,
+            x, qg_out, q_out, q_norm, k_norm,
+            k_codes, k_scales, v_codes, v_scales,
+            idx_k_norm, idx_raw_ring, idx_pool,
+            idx_block, n_rot, theta_scale,
+            pos, turn0, rows, eps,
+            at, hot_k, hot_v, stream);
+    }
+    if (idx_fmt != 1 && idx_fmt != 2) return false;
+#if defined(HERD_IMMA_REPACK_ENGINE)
+    if (!imma_repack_active()) return false;
+    if (!wq_p || !wk_p || !wv_p || !x || !qg_out || !q_out ||
+        !k_codes || !k_scales || !v_codes || !v_scales || !stream) {
+        return false;
+    }
+    if ((rows < 1 || rows > 3) || wq_n_in != 2048 || wk_n_in != 2048 || wv_n_in != 2048) return false;
+    if (wq_n_out != 8192 || wk_n_out != 512 || wv_n_out != 512) return false;
+    const bool has_idx = (idx_block > 0 && widx_p != nullptr);
+    if (idx_block > 0) {
+        if (!has_idx || widx_n_in != 2048 || widx_n_out != 128 || idx_block > 31) return false;
+        if (!idx_k_norm || !idx_raw_ring || !idx_pool) return false;
+    }
+    auto resolve_mat = [](const void* p, float scale, int n_in, int n_out, gm::ImmaGrMatDesc& out) -> bool {
+        if (!p) return false;
+        if (const gm::ImmaU4DenseMeta* u4 = gm::imma_lookup_u4_dense(p)) {
+            if (u4->is_u3 || u4->smooth_off != 0 || u4->n_in != n_in || u4->n_out != n_out) return false;
+            out = {u4->base, u4->scales_off, u4->wsums_off, u4->n_in, u4->n_out,
+                   (u4->n_out_padded > 0) ? u4->n_out_padded : u4->n_out, true, scale, false};
+            return true;
+        }
+        if (const gm::ImmaU8Meta* u8 = gm::imma_lookup_u8(p)) {
+            if (u8->n_in != n_in || u8->n_out != n_out) return false;
+            out = {u8->base, u8->scales_off, u8->wsums_off, u8->n_in, u8->n_out,
+                   (u8->n_out_padded > 0) ? u8->n_out_padded : u8->n_out, false, scale, false};
+            return true;
+        }
+        return false;
+    };
+    gm::ImmaQsaMixedPrepDesc desc{};
+    if (!resolve_mat(wq_p, wq_scale, wq_n_in, wq_n_out, desc.wq)) return false;
+    if (!resolve_mat(wk_p, wk_scale, wk_n_in, wk_n_out, desc.wk)) return false;
+    if (!resolve_mat(wv_p, wv_scale, wv_n_in, wv_n_out, desc.wv)) return false;
+    if (has_idx && !resolve_mat(widx_p, widx_scale, widx_n_in, widx_n_out, desc.widx)) return false;
+    desc.has_idx = has_idx;
+    desc.x = x;
+    desc.qg_out = qg_out;
+    desc.q_out = q_out;
+    desc.q_norm = q_norm;
+    desc.k_norm = k_norm;
+    desc.k_codes = static_cast<uint8_t*>(k_codes);
+    desc.k_scales = k_scales;
+    desc.v_codes = static_cast<uint8_t*>(v_codes);
+    desc.v_scales = v_scales;
+    desc.idx_k_norm = idx_k_norm;
+    desc.idx_raw_ring = idx_raw_ring;
+    desc.idx_pool = idx_pool;
+    desc.idx_block = idx_block;
+    desc.n_rot = n_rot;
+    desc.theta_scale = theta_scale;
+    desc.pos = pos;
+    desc.turn0 = turn0;
+    desc.rows = rows;
+    desc.eps = eps;
+    desc.at = at;
+    desc.hot_k = hot_k;
+    desc.hot_v = hot_v;
+    desc.idx_pool_fmt = idx_fmt;
+    if (rows == 3) {
+        desc.rows = 2;
+        if (!gm::imma_qsa_mixed_prep_rN(desc, stream)) return false;
+        desc.rows = 1;
+        desc.x = x + size_t(2) * 2048;
+        desc.qg_out = qg_out + 16384;
+        desc.q_out = q_out + 8192;
+        desc.pos = pos + 2;
+        desc.turn0 = turn0 + 2;
+        desc.at = at ? at + 4 : nullptr;
+        return gm::imma_qsa_mixed_prep_rN(desc, stream);
+    }
+    return gm::imma_qsa_mixed_prep_rN(desc, stream);
+#else
+    (void)wq_p; (void)wq_scale; (void)wq_n_in; (void)wq_n_out;
+    (void)wk_p; (void)wk_scale; (void)wk_n_in; (void)wk_n_out;
+    (void)wv_p; (void)wv_scale; (void)wv_n_in; (void)wv_n_out;
+    (void)widx_p; (void)widx_scale; (void)widx_n_in; (void)widx_n_out;
+    (void)x; (void)qg_out; (void)q_out; (void)q_norm; (void)k_norm;
+    (void)k_codes; (void)k_scales; (void)v_codes; (void)v_scales;
+    (void)idx_k_norm; (void)idx_raw_ring; (void)idx_pool;
+    (void)idx_block; (void)n_rot; (void)theta_scale;
+    (void)pos; (void)turn0; (void)rows; (void)eps;
+    (void)at; (void)hot_k; (void)hot_v; (void)stream;
+    return false;
+#endif
 }
 
 // Wave M10-Q3: Zero-coupling Poka-Yoke C ABI for leapquant-v3 Split-V GDN + wo scalar inv_rms fusion.

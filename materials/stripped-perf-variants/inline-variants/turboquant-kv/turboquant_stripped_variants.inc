@@ -2120,3 +2120,1890 @@ extern "C" __attribute__((visibility("default"))) bool herd_q4_fp16_sibling_tree
 // Dead Config struct fields removed after folding HERD_BFLA_RD_COMP=0 and cascade child HERD_BFLA_RD_TAU in bfla_prefill.hip.
     bool rd_comp = false;   // HERD_BFLA_RD_COMP (default OFF)
     float rd_tau = 0.96f;   // HERD_BFLA_RD_TAU in (0.5, 1.0), default 0.96
+
+// === HERD_HACHI_AGGRESSIVE (STRIP_LOSER_OFF, features/turboquant-kv/src/hachi_attention.hip:4119-4125) ===
+// Stripped after MTT S80 GPU 0 16K benchmark: eb_keep=0.10 dropped cosine 0.74486 -> 0.59663 (-0.148)
+// for only 5.0 us (0.8%) decode gain vs r32/r32/eb20 (623.2 vs 628.2 us). Rank-32 fast-path kernels
+// (hachi_decode_skinny_factor_r32 / hachi_decode_batched_factor_r32) stay default-ON branchlessly via HERD_HACHI_RANK=32.
+    // B2 aggressive preset (fail-closed, default OFF): rk=32, rv=32, eb_keep=0.10;
+    // explicit HERD_HACHI_RANK* / HERD_HACHI_EB_KEEP overrides below still win.
+    if (herd::parse_strict_01_getenv("hachi", "HERD_HACHI_AGGRESSIVE", false)) {
+        cfg.scb_rank_k = 32;
+        cfg.scb_rank_v = 32;
+        cfg.eb_keep_ratio = 0.10f;
+    }
+
+// === HERD_HACHI_PREFILL_SEGMENT, HERD_HACHI_PREFILL_TAIL (STRIP_LOSER_OFF / CASCADE_STRIP_OFF, features/turboquant-kv/src/hachi_attention.hip:4164-4174,5908-6307) ===
+// Stripped after MTT S80 GPU 0 16K benchmark: seg2x8k decode 34.88-35.91 ms vs 0.62-0.91 ms monolithic (39.7x-56.0x slower),
+// seal 42-90 ms vs 33-68 ms (1.28x-1.32x slower), eval_sealed_prefill_partials(nq=512) 1974.68 ms/chunk/layer (~25x slower prefill),
+// and bypassed on all 11 Qwen4-35B-A3B QSA layers (idx_block=4).
+    cfg.prefill_segment_tokens = herd::parse_strict_int_getenv(
+        "hachi", "HERD_HACHI_PREFILL_SEGMENT", cfg.prefill_segment_tokens, 0, 1 << 20);
+    if (cfg.prefill_segment_tokens != 0 && cfg.prefill_segment_tokens < 1024) {
+        std::fprintf(stderr,
+                     "[hachi] FATAL: invalid HERD_HACHI_PREFILL_SEGMENT=%d (expected 0 or in [1024, 1048576])\n",
+                     cfg.prefill_segment_tokens);
+        std::fflush(stderr);
+        std::abort();
+    }
+    cfg.prefill_tail_tokens = herd::parse_strict_int_getenv(
+        "hachi", "HERD_HACHI_PREFILL_TAIL", cfg.prefill_tail_tokens, 64, 65536);
+
+
+
+namespace {
+
+// Self-contained evaluation of one sealed LayerState segment into unnormalized
+// (out_o, out_max, out_sum) in the rotated V basis. NEVER dereferences raw KV planes.
+// MUSA mp_21 safe: uses hc_block_sum256 (0 bare __shfl under __MUSA_BUILD__), priv=0, SMEM < 3 KiB.
+__global__ void hachi_eval_segment_partial_kernel(
+    const float* __restrict__ query,
+    float* __restrict__ out_o, float* __restrict__ out_max, float* __restrict__ out_sum,
+    int heads, int kv_heads, int64_t pos, int tokens, bool whole, float scale,
+    const long long* __restrict__ at, int room, int codec_id,
+    int64_t seg_start, int64_t seg_seal_end, bool use_full_seg, bool accumulate,
+    int sink, int mid_len, int scb_rank_k, int scb_rank_v, int scb_head, int eb_head, int eb_kept,
+    const float* __restrict__ d_vk, const float* __restrict__ d_vv,
+    const int8_t* __restrict__ d_ak_q, const uint16_t* __restrict__ d_ak_scale,
+    const int8_t* __restrict__ d_av_q, const uint16_t* __restrict__ d_av_scale,
+    const float* __restrict__ d_mu_k, const float* __restrict__ d_mu_v,
+    int n_rot, const uint8_t* rope_codes, const uint16_t* rope_scales,
+    const int32_t* __restrict__ d_eb_rows,
+    const uint8_t* __restrict__ d_eb_k_codes, const uint16_t* __restrict__ d_eb_k_scales,
+    const uint8_t* __restrict__ d_eb_v_blocks, const uint16_t* __restrict__ d_eb_v_scales,
+    const uint8_t* __restrict__ d_exact_k_codes, const uint16_t* __restrict__ d_exact_k_scales,
+    const uint8_t* __restrict__ d_exact_v_blocks, const uint16_t* __restrict__ d_exact_v_scales) {
+    const int head = blockIdx.x;
+    const int tok = blockIdx.y;
+    const int64_t qr = int64_t(tok) * heads + head;
+    const int d = threadIdx.x;
+    const int hpb = heads / kv_heads;
+    const int kh = head / hpb;
+
+    int64_t vis = seg_seal_end;
+    if (!use_full_seg) {
+        const int64_t p = at ? int64_t(at[0]) : pos;
+        const int64_t delta = whole ? int64_t(tokens) : int64_t(tok + 1);
+        const int64_t vis_global = hc_visible(p, delta, room);
+        const int64_t rel = vis_global - seg_start;
+        vis = rel <= 0 ? 0 : (rel < seg_seal_end ? rel : seg_seal_end);
+    }
+
+    const float qd = query[qr * kHeadDim + d];
+    __shared__ float warp_buf[9];
+    float m = -INFINITY;
+    float l = 0.0f;
+    float ud = 0.0f;
+
+    auto step_exact_buf = [&](const int8_t* kc, const uint16_t* ks,
+                              const unsigned char* vb, const uint16_t* vs, int64_t row) {
+        const float kd = hc_unpack_k(kc, ks, row, kv_heads, kh, d, codec_id);
+        const float dot = hc_block_sum256(qd * kd, d, warp_buf);
+        const float s = dot * scale;
+        const float m_new = fmaxf(m, s);
+        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+        const float w = expf(s - m_new);
+        const float vd = hc_unpack_v(vb, vs, row, kv_heads, kh, d, codec_id);
+        l = isfinite(s) ? l * alpha + w : NAN;
+        ud = ud * alpha + w * vd;
+        m = m_new;
+    };
+
+    const bool has_exact_buf = (d_exact_k_codes != nullptr && d_exact_v_blocks != nullptr);
+    const int8_t* ex_kc = reinterpret_cast<const int8_t*>(d_exact_k_codes);
+
+    const int64_t sink_end = vis < int64_t(sink) ? vis : int64_t(sink);
+    const int64_t mid_beg = int64_t(sink);
+    const int64_t mid_full_end = int64_t(sink) + int64_t(mid_len);
+    const int64_t mid_end = vis < mid_full_end ? vis : mid_full_end;
+
+    // 1. Exact sink [0, min(sink, vis))
+    if (has_exact_buf) {
+        for (int64_t row = 0; row < sink_end; ++row)
+            step_exact_buf(ex_kc, d_exact_k_scales, d_exact_v_blocks, d_exact_v_scales, row);
+    }
+
+    // 2. Sealed middle [sink, min(sink + mid_len, vis))
+    if (mid_end > mid_beg) {
+        const int mid_vis = int(mid_end - mid_beg);
+        const bool scb = kh == scb_head && scb_rank_v > 0;
+        if (scb) {
+            __shared__ float q_pre[kHeadDim], u_low[kMaxRank];
+            const bool saw = codec_id == int(herd::turbo3::KvCodec::kSaw4K4V);
+            const int cache_dims = saw ? n_rot & ~127 : 0;
+            q_pre[d] = qd;
+            __syncthreads();
+            if (n_rot && cache_dims != kHeadDim && hc_wht_k(codec_id))
+                hc_wht_double128(q_pre, d, true);
+            float proj = 0.0f;
+            if (d < scb_rank_k) for (int k = n_rot; k < kHeadDim; ++k)
+                proj = fmaf(q_pre[k], d_vk[(k - n_rot) * scb_rank_k + d], proj);
+            const float qmu = hc_block_sum256(d >= n_rot ? q_pre[d] * d_mu_k[d - n_rot] : 0.0f,
+                                              d, warp_buf);
+            const float qr_val = d < cache_dims ? qd : q_pre[d];
+            float u_low_d = 0.0f;
+            bool bad_score = false;
+            float m_scb = -INFINITY, l_scb = 0.0f;
+            for (int i = 0; i < mid_vis; ++i) {
+                const float ak = d < scb_rank_k
+                    ? float(d_ak_q[factor_code_offset(i, scb_rank_k, d)]) *
+                          __half2float(__ushort_as_half(d_ak_scale[i])) : 0.0f;
+                float prod = proj * ak;
+                if (d < n_rot) prod = fmaf(qr_val, hc_unpack_rope(rope_codes, rope_scales, i, n_rot, d), prod);
+                const float dot = hc_block_sum256(prod, d, warp_buf);
+                const float s = (dot + qmu) * scale;
+                bad_score |= !isfinite(s);
+                const float m_new = fmaxf(m_scb, s);
+                const float alpha = (m_scb == -INFINITY) ? 0.0f : expf(m_scb - m_new);
+                const float w = expf(s - m_new);
+                l_scb = l_scb * alpha + w;
+                if (d < scb_rank_v) {
+                    const float av = float(d_av_q[factor_code_offset(i, scb_rank_v, d)]) *
+                                     __half2float(__ushort_as_half(d_av_scale[i]));
+                    u_low_d = u_low_d * alpha + w * av;
+                }
+                m_scb = m_new;
+            }
+            if (d < scb_rank_v) u_low[d] = u_low_d;
+            __syncthreads();
+            if (bad_score) l = NAN;
+            if (l_scb > 0.0f) {
+                float u_scb_d = 0.0f;
+                const float* vv_row = d_vv + size_t(d) * size_t(scb_rank_v);
+                for (int c = 0; c < scb_rank_v; ++c) u_scb_d += u_low[c] * vv_row[c];
+                if (d_mu_v) u_scb_d += l_scb * d_mu_v[d];
+                const float m_new = fmaxf(m, m_scb);
+                const float a_exact = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+                const float a_scb = expf(m_scb - m_new);
+                ud = ud * a_exact + u_scb_d * a_scb;
+                l = l * a_exact + l_scb * a_scb;
+                m = m_new;
+            }
+        } else if (!scb && kh == eb_head && eb_kept > 0 && d_eb_rows && d_eb_k_codes && d_eb_v_blocks) {
+            const int8_t* eb_kc = reinterpret_cast<const int8_t*>(d_eb_k_codes);
+            const int kept = hc_eb_visible(d_eb_rows, eb_kept, vis);
+            for (int j = 0; j < kept; ++j) {
+                const float kd = hc_unpack_k(eb_kc, d_eb_k_scales, int64_t(j), 1, 0, d, codec_id);
+                const float dot = hc_block_sum256(qd * kd, d, warp_buf);
+                const float s = dot * scale;
+                const float m_new = fmaxf(m, s);
+                const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+                const float w = expf(s - m_new);
+                const float vd = hc_unpack_v(d_eb_v_blocks, d_eb_v_scales, int64_t(j), 1, 0, d, codec_id);
+                l = isfinite(s) ? l * alpha + w : NAN;
+                ud = ud * alpha + w * vd;
+                m = m_new;
+            }
+        }
+    }
+
+    // 3. Exact sealed recent [sink + mid_len, vis)
+    if (has_exact_buf && vis > mid_full_end) {
+        const int64_t recent_rows = vis - mid_full_end;
+        for (int64_t r = 0; r < recent_rows; ++r)
+            step_exact_buf(ex_kc, d_exact_k_scales, d_exact_v_blocks, d_exact_v_scales,
+                           int64_t(sink) + r);
+    }
+
+    float* dst_o = out_o + qr * kHeadDim;
+    if (!accumulate) {
+        dst_o[d] = ud;
+        if (d == 0) { out_max[qr] = m; out_sum[qr] = l; }
+    } else {
+        const float prev_l = out_sum[qr];
+        const float prev_m = out_max[qr];
+        const float prev_o = dst_o[d];
+        __syncthreads();
+        if (l <= 0.0f) return;
+        if (prev_l <= 0.0f) {
+            dst_o[d] = ud;
+            if (d == 0) { out_max[qr] = m; out_sum[qr] = l; }
+        } else {
+            const float m_new = fmaxf(prev_m, m);
+            const float a = expf(prev_m - m_new);
+            const float b = expf(m - m_new);
+            dst_o[d] = prev_o * a + ud * b;
+            if (d == 0) {
+                out_max[qr] = m_new;
+                out_sum[qr] = prev_l * a + l * b;
+            }
+        }
+    }
+}
+
+// Evaluates live unpunched tail [total_seal_end, vis_global) and online-softmax-merges
+// with accumulated sealed partials (in_o, in_max, in_sum), finishing via inverse WHT.
+__global__ void hachi_eval_live_tail_and_finish_kernel(
+    const float* __restrict__ query,
+    const int8_t* __restrict__ k_codes, const uint16_t* __restrict__ k_scales,
+    const unsigned char* __restrict__ v_blocks, const uint16_t* __restrict__ v_scales,
+    const float* __restrict__ in_o, const float* __restrict__ in_max, const float* __restrict__ in_sum,
+    float* __restrict__ output,
+    int heads, int kv_heads, int64_t pos, int tokens, bool whole, float scale,
+    const long long* __restrict__ at, int room, int codec_id, int64_t total_seal_end) {
+    const int head = blockIdx.x;
+    const int tok = blockIdx.y;
+    const int64_t qr = int64_t(tok) * heads + head;
+    const int d = threadIdx.x;
+    const int hpb = heads / kv_heads;
+    const int kh = head / hpb;
+
+    const int64_t p = at ? int64_t(at[0]) : pos;
+    const int64_t delta = whole ? int64_t(tokens) : int64_t(tok + 1);
+    const int64_t vis = hc_visible(p, delta, room);
+
+    float m = in_max[qr];
+    float l = in_sum[qr];
+    float ud = in_o[qr * kHeadDim + d];
+    if (l <= 0.0f) { m = -INFINITY; l = 0.0f; ud = 0.0f; }
+
+    if (vis > total_seal_end && k_codes && v_blocks) {
+        const float qd = query[qr * kHeadDim + d];
+        __shared__ float warp_buf[9];
+        for (int64_t row = total_seal_end; row < vis; ++row) {
+            const float kd = hc_unpack_k(k_codes, k_scales, row, kv_heads, kh, d, codec_id);
+            const float dot = hc_block_sum256(qd * kd, d, warp_buf);
+            const float s = dot * scale;
+            const float m_new = fmaxf(m, s);
+            const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+            const float w = expf(s - m_new);
+            const float vd = hc_unpack_v(v_blocks, v_scales, row, kv_heads, kh, d, codec_id);
+            l = isfinite(s) ? l * alpha + w : NAN;
+            ud = ud * alpha + w * vd;
+            m = m_new;
+        }
+    }
+    hc_finish_decode(ud, l, output + qr * kHeadDim, d);
+}
+
+}  // namespace
+
+bool seal_segment(SegmentedLayerBank& bank,
+                  const int8_t* k_codes, const uint16_t* k_scales,
+                  const unsigned char* v_blocks, const uint16_t* v_scales,
+                  int dim, int kv_heads, int64_t seg_start, int64_t seg_end,
+                  herd::turbo3::KvCodec codec, const Config& cfg, void* stream,
+                  const float* obs_q_rot, int obs_q_count,
+                  int heads, float scale,
+                  const RoPEParams& rope_params,
+                  int obs_pos_start, SealDecline* declined,
+                  size_t graph_tail_rows) {
+    if (seg_start < 0 || seg_end <= seg_start || seg_start != bank.total_seal_end) return false;
+    if (!k_codes || !v_blocks) return false;
+    if (dim != kHeadDim || (kv_heads != 1 && kv_heads != 2)) return false;
+
+    int k_code_b = 0, k_scale_u16 = 0, v_block_b = 0, v_scale_u16 = 0;
+    eb_strides_for_codec(codec, k_code_b, k_scale_u16, v_block_b, v_scale_u16);
+    const int8_t* k_off = k_codes + size_t(seg_start) * size_t(k_code_b * kv_heads);
+    const uint16_t* ks_off = k_scales ? k_scales + size_t(seg_start) * size_t(k_scale_u16 * kv_heads) : nullptr;
+    const unsigned char* v_off = v_blocks + size_t(seg_start) * size_t(v_block_b * kv_heads);
+    const uint16_t* vs_off = v_scales ? v_scales + size_t(seg_start) * size_t(v_scale_u16 * kv_heads) : nullptr;
+
+    const int64_t seg_len = seg_end - seg_start;
+    Config seg_cfg = cfg;
+    if (seg_start > 0) seg_cfg.sink = 0;
+
+    int local_obs_start = -1;
+    if (obs_q_rot && obs_q_count > 0 && obs_pos_start >= 0) {
+        const int64_t shifted = int64_t(obs_pos_start) - seg_start;
+        local_obs_start = shifted <= 0 ? 0 : int(std::min<int64_t>(shifted, seg_len));
+    }
+
+    LayerState st;
+    if (!seal_layer(st, k_off, ks_off, v_off, vs_off, dim, kv_heads, seg_len,
+                    codec, seg_cfg, stream, obs_q_rot, obs_q_count, heads, scale,
+                    rope_params, local_obs_start, declined, graph_tail_rows)) {
+        return false;
+    }
+    st.seg_start = seg_start;
+    bank.segments.push_back(std::move(st));
+    bank.total_seal_end = seg_end;
+    return true;
+}
+
+bool eval_sealed_prefill_partials(const SegmentedLayerBank& bank,
+                                  const float* d_q, int tokens,
+                                  int heads, int kv_heads, int dim,
+                                  float scale,
+                                  float* d_out_o, float* d_out_max, float* d_out_sum,
+                                  void* stream) {
+    if (bank.empty() || !d_q || !d_out_o || !d_out_max || !d_out_sum) return false;
+    if (tokens <= 0 || tokens > 65535 || dim != kHeadDim || (kv_heads != 1 && kv_heads != 2) ||
+        heads <= 0 || (heads % kv_heads) != 0 || !std::isfinite(scale) || scale <= 0.0f) {
+        return false;
+    }
+    const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    for (size_t idx = 0; idx < bank.segments.size(); ++idx) {
+        const auto& st = bank.segments[idx];
+        if (!st.sealed) return false;
+        hachi_eval_segment_partial_kernel<<<dim3(heads, tokens), dim3(256), 0, s>>>(
+            d_q, d_out_o, d_out_max, d_out_sum,
+            heads, kv_heads, st.seal_end, tokens, true, scale,
+            nullptr, int(st.seal_end), int(st.codec),
+            st.seg_start, st.seal_end, true, idx > 0,
+            st.sink, st.mid_len, st.scb_rank_k, st.scb_rank_v, st.scb_head, st.eb_head, st.eb_kept,
+            st.d_vk, st.d_vv, st.d_ak_q, st.d_ak_scale, st.d_av_q, st.d_av_scale,
+            st.d_mu_k, st.d_mu_v, st.rope_n_rot, st.d_rope_codes, st.d_rope_scales,
+            st.d_eb_rows, st.d_eb_k_codes, st.d_eb_k_scales, st.d_eb_v_blocks, st.d_eb_v_scales,
+            st.d_exact_k_codes, st.d_exact_k_scales, st.d_exact_v_blocks, st.d_exact_v_scales);
+    }
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        std::fprintf(stderr, "herd::hachi::eval_sealed_prefill_partials: launch failed: %s\n",
+                     hipGetErrorString(err));
+        return false;
+    }
+    return true;
+}
+
+bool decode_segmented(const SegmentedLayerBank& bank, const float* query,
+                      const int8_t* k_codes, const uint16_t* k_scales,
+                      const unsigned char* v_blocks, const uint16_t* v_scales,
+                      float* output, int dim, int heads, int kv_heads,
+                      int64_t pos, int tokens, bool whole, float scale,
+                      const long long* at, int max_keys,
+                      herd::turbo3::KvCodec codec, void* stream,
+                      const RoPEParams& rope_params) {
+    if (bank.empty()) return false;
+    if (bank.segments.size() == 1 && bank.segments[0].seg_start == 0) {
+        return decode_layer(bank.segments[0], query, k_codes, k_scales, v_blocks, v_scales,
+                            output, dim, heads, kv_heads, pos, tokens, whole, scale,
+                            at, max_keys, codec, stream, rope_params);
+    }
+    if (!query || !output || dim != kHeadDim || (kv_heads != 1 && kv_heads != 2) ||
+        heads <= 0 || (heads % kv_heads) != 0 || tokens <= 0 || tokens > 65535 ||
+        !std::isfinite(scale) || scale <= 0.0f) {
+        return false;
+    }
+    if (k_codes && v_blocks) {
+        if (codec == herd::turbo3::KvCodec::kSaw4K4V && (!k_scales || !v_scales)) return false;
+        if (codec == herd::turbo3::KvCodec::kTurbo3V && !k_scales) return false;
+    }
+    if (max_keys <= 0 && (at || pos > int64_t(std::numeric_limits<int>::max()) - tokens ||
+                          pos <= -int64_t(tokens))) return false;
+    const int room = max_keys > 0 ? max_keys : int(pos + tokens);
+    if (room <= 0) return false;
+
+    // Validate all segments up front before launching any kernel.
+    for (const auto& st : bank.segments) {
+        if (!st.sealed || st.codec != codec) return false;
+        if (rope_params.active() &&
+            (rope_params.n_rot != st.rope_n_rot ||
+             std::fabs(rope_params.theta_scale - st.rope_theta_scale) > 1e-12f)) {
+            std::fprintf(stderr,
+                         "herd::hachi::decode_segmented: rope_params mismatch with sealed geometry\n");
+            return false;
+        }
+    }
+
+    const hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    const size_t n_rows = size_t(tokens) * size_t(heads);
+    const size_t o_floats = n_rows * kHeadDim;
+    const size_t total_floats = o_floats + 2 * n_rows;
+
+    float* buf = nullptr;
+    bool owns_buf = false;
+    const auto& ws = bank.segments[0].decode_workspace;
+    if (ws && ws->stream == s && ws->data &&
+        ws->capacity * sizeof(DecodePartial) >= total_floats * sizeof(float)) {
+        buf = static_cast<float*>(ws->data);
+    } else {
+        if (hipMalloc(&buf, total_floats * sizeof(float)) != hipSuccess) return false;
+        owns_buf = true;
+    }
+    float* tmp_o = buf;
+    float* tmp_max = buf + o_floats;
+    float* tmp_sum = tmp_max + n_rows;
+
+    bool ok = true;
+    for (size_t idx = 0; idx < bank.segments.size(); ++idx) {
+        const auto& st = bank.segments[idx];
+        hachi_eval_segment_partial_kernel<<<dim3(heads, tokens), dim3(256), 0, s>>>(
+            query, tmp_o, tmp_max, tmp_sum,
+            heads, kv_heads, pos, tokens, whole, scale,
+            at, room, int(codec),
+            st.seg_start, st.seal_end, false, idx > 0,
+            st.sink, st.mid_len, st.scb_rank_k, st.scb_rank_v, st.scb_head, st.eb_head, st.eb_kept,
+            st.d_vk, st.d_vv, st.d_ak_q, st.d_ak_scale, st.d_av_q, st.d_av_scale,
+            st.d_mu_k, st.d_mu_v, st.rope_n_rot, st.d_rope_codes, st.d_rope_scales,
+            st.d_eb_rows, st.d_eb_k_codes, st.d_eb_k_scales, st.d_eb_v_blocks, st.d_eb_v_scales,
+            st.d_exact_k_codes, st.d_exact_k_scales, st.d_exact_v_blocks, st.d_exact_v_scales);
+    }
+    if (ok) {
+        hachi_eval_live_tail_and_finish_kernel<<<dim3(heads, tokens), dim3(256), 0, s>>>(
+            query, k_codes, k_scales, v_blocks, v_scales,
+            tmp_o, tmp_max, tmp_sum, output,
+            heads, kv_heads, pos, tokens, whole, scale,
+            at, room, int(codec), bank.total_seal_end);
+        const hipError_t err = hipGetLastError();
+        if (err != hipSuccess) {
+            std::fprintf(stderr, "herd::hachi::decode_segmented: launch failed: %s\n",
+                         hipGetErrorString(err));
+            ok = false;
+        }
+    }
+    if (owns_buf) {
+        (void)hipStreamSynchronize(s);
+        (void)hipFree(buf);
+    }
+    return ok;
+}
+
+
+// === HERD_HACHI_PREFILL_SEGMENT, HERD_HACHI_PREFILL_TAIL (STRIP_LOSER_OFF / CASCADE_STRIP_OFF, features/turboquant-kv/include/hachi_gpu.hpp) ===
+#if 0
+diff --git a/features/turboquant-kv/include/hachi_gpu.hpp b/features/turboquant-kv/include/hachi_gpu.hpp
+index 4af4a66..d0bafd1 100644
+--- a/features/turboquant-kv/include/hachi_gpu.hpp
++++ b/features/turboquant-kv/include/hachi_gpu.hpp
+@@ -9,0 +10 @@
++#include <vector>
+@@ -64,0 +66,3 @@ struct Config {
++    // B2 mid-prefill segmented sealing (default OFF: 0 disables segmented prefill seal).
++    int prefill_segment_tokens = 0;
++    int prefill_tail_tokens = 512;
+@@ -133,0 +138 @@ struct LayerState {
++    int64_t seg_start = 0;
+@@ -423,0 +429,57 @@ void wht_inverse_256(float* x, int rows, void* stream);
++// Multi-segment Hachi bank for B2 incremental mid-prefill sealing + VMM hole-punching.
++// Segment s covers global KV rows [segments[s].seg_start, segments[s].seg_start + segments[s].seal_end).
++struct SegmentedLayerBank {
++    std::vector<LayerState> segments;
++    int64_t total_seal_end = 0;
++
++    bool empty() const noexcept { return segments.empty(); }
++    int num_segments() const noexcept { return int(segments.size()); }
++    size_t allocated_bytes() const {
++        size_t total = 0;
++        for (const auto& s : segments) total += s.allocated_bytes();
++        return total;
++    }
++    void reset() { release(); }
++    void release() {
++        for (auto& s : segments) s.release();
++        segments.clear();
++        total_seal_end = 0;
++    }
++};
++
++// Seals global KV rows [seg_start, seg_end) into a new LayerState appended to `bank`.
++// `seg_start` must equal `bank.total_seal_end`. Raw KV pointers are offset by `seg_start`
++// internally so prior VMM-punched segments [0, seg_start) are never dereferenced.
++bool seal_segment(SegmentedLayerBank& bank,
++                  const int8_t* k_codes, const uint16_t* k_scales,
++                  const unsigned char* v_blocks, const uint16_t* v_scales,
++                  int dim, int kv_heads, int64_t seg_start, int64_t seg_end,
++                  herd::turbo3::KvCodec codec, const Config& cfg, void* stream,
++                  const float* obs_q_rot = nullptr, int obs_q_count = 0,
++                  int heads = 16, float scale = 0.0625f,
++                  const RoPEParams& rope_params = RoPEParams{},
++                  int obs_pos_start = -1, SealDecline* declined = nullptr,
++                  size_t graph_tail_rows = 4096);
++
++// Decodes `tokens` queries against all sealed segments in `bank` plus live tail
++// [bank.total_seal_end, vis). Delegates to decode_layer when bank has a single segment.
++bool decode_segmented(const SegmentedLayerBank& bank, const float* query,
++                      const int8_t* k_codes, const uint16_t* k_scales,
++                      const unsigned char* v_blocks, const uint16_t* v_scales,
++                      float* output, int dim, int heads, int kv_heads,
++                      int64_t pos, int tokens, bool whole, float scale,
++                      const long long* at, int max_keys,
++                      herd::turbo3::KvCodec codec, void* stream,
++                      const RoPEParams& rope_params = RoPEParams{});
++
++// Evaluates `tokens` prefill queries (in cache K domain, e.g. WHT-rotated for SAW4)
++// against ALL sealed segments [0, bank.total_seal_end) in `bank` without touching raw KV.
++// Outputs unnormalized weighted V in the rotated V basis (`d_out_o` [tokens, heads, 256]),
++// per-query-head max logit (`d_out_max` [tokens, heads]), and exp sum (`d_out_sum` [tokens, heads]).
++bool eval_sealed_prefill_partials(const SegmentedLayerBank& bank,
++                                  const float* d_q, int tokens,
++                                  int heads, int kv_heads, int dim,
++                                  float scale,
++                                  float* d_out_o, float* d_out_max, float* d_out_sum,
++                                  void* stream);
++
+
+#endif
+
+// === HERD_HACHI_PREFILL_SEGMENT (STRIP_LOSER_OFF, features/turboquant-kv/include/attention_gpu.hpp & src/attention_overhaul.hip) ===
+#if 0
+diff --git a/features/turboquant-kv/include/attention_gpu.hpp b/features/turboquant-kv/include/attention_gpu.hpp
+index d2cc438..7bce371 100644
+--- a/features/turboquant-kv/include/attention_gpu.hpp
++++ b/features/turboquant-kv/include/attention_gpu.hpp
+@@ -161,0 +162,22 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
++// Prefill over live unpunched keys [key_start, pos + rows) merged via online softmax
++// with prior unnormalized (prior_o, prior_max, prior_sum) from sealed HACHI segments.
++// prior_o is [rows, heads, dim] in the rotated V basis; prior_max and prior_sum are [rows, heads].
++// Raw KV rows below key_start are never dereferenced (VMM hole-punch safe).
++void attend_prefill_turbo3_merged(const float* query, const int8_t* k_codes,
++                                  const uint16_t* k_scales, const uint8_t* v_blocks,
++                                  float* output, int dim, int heads, int kv_heads,
++                                  int64_t pos, int rows, bool whole, float scale,
++                                  int window, int ring, bool use_blas, void* blas,
++                                  float* score, size_t score_floats, void* work,
++                                  size_t work_halves, void* stream, bool k_turbo4 = false,
++                                  const uint16_t* v_scales = nullptr,
++                                  KvCodec codec = KvCodec::kTurbo3V,
++                                  const KeySpan* spans = nullptr, int num_spans = 0,
++                                  const bfla::DevicePlan* device_plan = nullptr,
++                                  PrefillHalfGemm half_gemm = nullptr,
++                                  const bfla::GroupPlan* group_plan = nullptr,
++                                  int64_t key_start = 0,
++                                  const float* prior_o = nullptr,
++                                  const float* prior_max = nullptr,
++                                  const float* prior_sum = nullptr);
++
+
+diff --git a/features/turboquant-kv/src/attention_overhaul.hip b/features/turboquant-kv/src/attention_overhaul.hip
+index 92484e0..190ed6f 100644
+--- a/features/turboquant-kv/src/attention_overhaul.hip
++++ b/features/turboquant-kv/src/attention_overhaul.hip
+@@ -461,0 +462,55 @@ __global__ void ov_finish(const float* og, const float* sum, float* out, int dim
++// Online-softmax merge of live-tail unnormalized (og, top, sum) with prior sealed-segment
++// unnormalized (prior_o, prior_max, prior_sum) in the rotated V basis, followed by
++// inverse 128-pt Rademacher WHT and final normalization. MUSA mp_21 safe (0 shfl, priv=0).
++__global__ void ov_merge_prior_and_finish(
++    const float* __restrict__ og, const float* __restrict__ top, const float* __restrict__ sum,
++    const float* __restrict__ prior_o, const float* __restrict__ prior_max,
++    const float* __restrict__ prior_sum, bool has_tail,
++    float* __restrict__ out, int dim, int heads, int per, int cols, int first) {
++    __shared__ float lane_buf[2][128];
++    const int tid = threadIdx.x;
++    const int grp = tid >> 7, lane = tid & 127;
++    const int d = grp * 128 + lane;
++    if (d >= dim) return;
++    const int idx = blockIdx.x;
++    const int g = idx / cols, rem = idx - g * cols;
++    const int t = rem / per, h = rem - t * per;
++    const int head = g * per + h;
++    const size_t qr = size_t(first + t) * heads + head;
++
++    const float l_t = has_tail ? sum[idx] : 0.0f;
++    const float m_t = has_tail ? top[idx] : -INFINITY;
++    const float o_t = has_tail ? og[size_t(idx) * dim + d] : 0.0f;
++
++    const float l_p = prior_sum ? prior_sum[qr] : 0.0f;
++    const float m_p = prior_max ? prior_max[qr] : -INFINITY;
++    const float o_p = prior_o ? prior_o[qr * dim + d] : 0.0f;
++
++    float merged_o = 0.0f;
++    float merged_l = 0.0f;
++    if (l_t > 0.0f && l_p > 0.0f) {
++        const float m_new = fmaxf(m_t, m_p);
++        const float a = expf(m_t - m_new);
++        const float b = expf(m_p - m_new);
++        merged_o = o_t * a + o_p * b;
++        merged_l = l_t * a + l_p * b;
++    } else if (l_t > 0.0f) {
++        merged_o = o_t;
++        merged_l = l_t;
++    } else if (l_p > 0.0f) {
++        merged_o = o_p;
++        merged_l = l_p;
++    }
++
++    lane_buf[grp][lane] = merged_l > 0.0f ? ov_signed(merged_o, ov_sign2, lane) : 0.0f;
++    __syncthreads();
++    for (int step = 1; step < 128; step <<= 1) {
++        const float a = lane_buf[grp][lane], b = lane_buf[grp][lane ^ step];
++        __syncthreads();
++        lane_buf[grp][lane] = (lane & step) ? b - a : a + b;
++        __syncthreads();
++    }
++    const float v = merged_l > 0.0f ? ov_signed(lane_buf[grp][lane] * kUnit, ov_sign1, lane) / merged_l : 0.0f;
++    out[qr * dim + d] = v;
++}
++
+@@ -6333,10 +6388,12 @@ int saw_record_floats(int room) { return saw_splits(room, kSkinnySplits) * kReco
+-void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
+-                           const uint16_t* k_scales, const uint8_t* v_blocks,
+-                           float* output, int dim, int heads, int kv_heads,
+-                           int64_t pos, int rows, bool whole, float scale,
+-                           int window, int ring, bool use_blas, void* blas,
+-                           float* score, size_t score_floats, void* work,
+-                           size_t work_halves, void* stream, bool k_turbo4,
+-                           const uint16_t* v_scales, KvCodec codec,
+-                           const KeySpan* spans, int num_spans, const bfla::DevicePlan* device_plan,
+-                           PrefillHalfGemm half_gemm, const bfla::GroupPlan* group_plan) {
++void attend_prefill_turbo3_merged(const float* query, const int8_t* k_codes,
++                                  const uint16_t* k_scales, const uint8_t* v_blocks,
++                                  float* output, int dim, int heads, int kv_heads,
++                                  int64_t pos, int rows, bool whole, float scale,
++                                  int window, int ring, bool use_blas, void* blas,
++                                  float* score, size_t score_floats, void* work,
++                                  size_t work_halves, void* stream, bool k_turbo4,
++                                  const uint16_t* v_scales, KvCodec codec,
++                                  const KeySpan* spans, int num_spans, const bfla::DevicePlan* device_plan,
++                                  PrefillHalfGemm half_gemm, const bfla::GroupPlan* group_plan,
++                                  int64_t key_start, const float* prior_o,
++                                  const float* prior_max, const float* prior_sum) {
+@@ -6349,2 +6406,8 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
+-    if (!query || !k_codes || (need_k_scales && !k_scales) || !v_blocks ||
+-        (need_v_scales && !v_scales) || !output || !score ||
++    const bool has_prior = prior_o != nullptr;
++    if ((prior_max != nullptr) != has_prior || (prior_sum != nullptr) != has_prior || key_start < 0) {
++        std::fprintf(stderr, "herd::turbo3::attend_prefill_turbo3_merged: invalid prior or key_start\n");
++        std::abort();
++    }
++    const bool need_live_kv = !(has_prior && key_start >= pos + rows);
++    if (!query || (need_live_kv && (!k_codes || (need_k_scales && !k_scales) || !v_blocks ||
++        (need_v_scales && !v_scales) || !score)) || !output ||
+@@ -6371,0 +6435,8 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
++    if (!need_live_kv) {
++        const int cols = rows * (heads / kv_heads);
++        ov_merge_prior_and_finish<<<dim3(unsigned(cols) * unsigned(kv_heads)), dim3(256), 0, s>>>(
++            nullptr, nullptr, nullptr, prior_o, prior_max, prior_sum, false,
++            output, dim, heads, heads / kv_heads, cols, 0);
++        ov_check("attend_prefill_turbo3");
++        return;
++    }
+@@ -6401,2 +6472,4 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
+-            const int lo = window > 0 && p0 >= window ? int(p0 - window + 1) : 0;
+-            const int n = group_plan ? group_plan->keys : int((whole ? last + 1 : p0 + c) - lo);
++            const int64_t win_lo = window > 0 && p0 >= window ? (p0 - window + 1) : 0;
++            const int lo = int(std::max(win_lo, key_start));
++            const int64_t end_excl = whole ? last + 1 : p0 + c;
++            const int n = group_plan ? group_plan->keys : (end_excl > lo ? int(end_excl - lo) : 0);
+@@ -6405,6 +6478,8 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
+-            if (is_saw4 || is_turbo4)
+-                ov_saw_half_columns<false, true><<<wave_blocks, 256, 0, s>>>(
+-                    query, q16, nullptr, nullptr, heads, per, cols, first);
+-            else
+-                ov_saw_half_columns<false, false><<<wave_blocks, 256, 0, s>>>(
+-                    query, q16, nullptr, nullptr, heads, per, cols, first);
++            if (n > 0) {
++                if (is_saw4 || is_turbo4)
++                    ov_saw_half_columns<false, true><<<wave_blocks, 256, 0, s>>>(
++                        query, q16, nullptr, nullptr, heads, per, cols, first);
++                else
++                    ov_saw_half_columns<false, false><<<wave_blocks, 256, 0, s>>>(
++                        query, q16, nullptr, nullptr, heads, per, cols, first);
++            }
+@@ -6482,2 +6557,8 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
+-            ov_saw_half_columns<true><<<wave_blocks, 256, 0, s>>>(
+-                og, nullptr, output, sum, heads, per, cols, first);
++            if (has_prior || n <= 0) {
++                ov_merge_prior_and_finish<<<dim3(unsigned(cols) * unsigned(kv_heads)), dim3(256), 0, s>>>(
++                    og, top, sum, prior_o, prior_max, prior_sum, n > 0,
++                    output, dim, heads, per, cols, first);
++            } else {
++                ov_saw_half_columns<true><<<wave_blocks, 256, 0, s>>>(
++                    og, nullptr, output, sum, heads, per, cols, first);
++            }
+@@ -6507,2 +6588,4 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
+-        const long long lo0 = window > 0 && p0 >= window ? p0 - window + 1 : 0;
+-        const int n_keys = int((whole ? last : p0 + c - 1) - lo0) + 1;
++        const long long win_lo0 = window > 0 && p0 >= window ? p0 - window + 1 : 0;
++        const long long lo0 = std::max<long long>(win_lo0, key_start);
++        const long long end_excl = (whole ? last : p0 + c - 1) + 1;
++        const int n_keys = end_excl > lo0 ? int(end_excl - lo0) : 0;
+@@ -6516,9 +6599,11 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
+-        ov_group_f32<<<dim3((dim + 255) / 256, unsigned(cols_rows)), dim3(256), 0, s>>>(
+-            query + size_t(first) * heads * dim, qg32, dim, heads, kv_heads, c);
+-        // Each rotated codec applies its own exported analysis operator, so the frame
+-        // the query lands in is the same one its store wrote, by construction rather
+-        // than by assuming the two implementations stay bit-identical.
+-        if (is_saw4) {
+-            herd::saw4::rotate_query_h128(qg32, dim, int(cols_rows), stream);
+-        } else if (is_turbo4) {
+-            herd::turbo4::rotate_query(qg32, dim, int(cols_rows), stream);
++        if (n_keys > 0) {
++            ov_group_f32<<<dim3((dim + 255) / 256, unsigned(cols_rows)), dim3(256), 0, s>>>(
++                query + size_t(first) * heads * dim, qg32, dim, heads, kv_heads, c);
++            // Each rotated codec applies its own exported analysis operator, so the frame
++            // the query lands in is the same one its store wrote, by construction rather
++            // than by assuming the two implementations stay bit-identical.
++            if (is_saw4) {
++                herd::saw4::rotate_query_h128(qg32, dim, int(cols_rows), stream);
++            } else if (is_turbo4) {
++                herd::turbo4::rotate_query(qg32, dim, int(cols_rows), stream);
++            }
+@@ -6720,2 +6805,8 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
+-        ov_finish<<<dim3(unsigned(cols) * unsigned(kv_heads)), dim3(256), 0, s>>>(
+-            og, sum, output, dim, heads, per, int(cols), first);
++        if (has_prior || n_keys <= 0) {
++            ov_merge_prior_and_finish<<<dim3(unsigned(cols) * unsigned(kv_heads)), dim3(256), 0, s>>>(
++                og, top, sum, prior_o, prior_max, prior_sum, n_keys > 0,
++                output, dim, heads, per, int(cols), first);
++        } else {
++            ov_finish<<<dim3(unsigned(cols) * unsigned(kv_heads)), dim3(256), 0, s>>>(
++                og, sum, output, dim, heads, per, int(cols), first);
++        }
+@@ -6725,0 +6817,17 @@ void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
++void attend_prefill_turbo3(const float* query, const int8_t* k_codes,
++                           const uint16_t* k_scales, const uint8_t* v_blocks,
++                           float* output, int dim, int heads, int kv_heads,
++                           int64_t pos, int rows, bool whole, float scale,
++                           int window, int ring, bool use_blas, void* blas,
++                           float* score, size_t score_floats, void* work,
++                           size_t work_halves, void* stream, bool k_turbo4,
++                           const uint16_t* v_scales, KvCodec codec,
++                           const KeySpan* spans, int num_spans, const bfla::DevicePlan* device_plan,
++                           PrefillHalfGemm half_gemm, const bfla::GroupPlan* group_plan) {
++    attend_prefill_turbo3_merged(query, k_codes, k_scales, v_blocks, output, dim, heads, kv_heads,
++                                 pos, rows, whole, scale, window, ring, use_blas, blas,
++                                 score, score_floats, work, work_halves, stream, k_turbo4,
++                                 v_scales, codec, spans, num_spans, device_plan, half_gemm,
++                                 group_plan, 0, nullptr, nullptr, nullptr);
++}
++
+
+#endif
+
+// === HERD_QWEN4_VMM_PROD, HERD_HACHI_PREFILL_SEGMENT, HERD_QSA_COMPRESS_IDX, HERD_QSA_COMPRESS_KV (STRIP_LOSER_OFF, features/turboquant-kv/src/seams_cuda.cpp) ===
+// Stripped after live 2x MTT S80 PP=2 Qwen4-35B-A3B (20K w=8/w=1 and 32K w=1) benchmarks:
+// - HERD_QWEN4_VMM_PROD=1: -0.8% to -2.0% prefill overhead, -5.4% w=8 decode, 0 MiB VRAM saved without punching.
+// - HERD_QSA_COMPRESS_IDX (scb/q8/q4/hybrid): -10.5% to -21.1% prefill, -7.7% to -22.4% w=1 decode (bypasses tiled MUSA scorer).
+// - HERD_QSA_COMPRESS_KV (scb_q8/scb_q4): 4.25x-4.94x slower prefill (host SVD), 3.06x-5.07x slower decode (breaks MUSA graphs), +12..+14 MiB peak VRAM.
+// Winning default: uncompressed baseline QSA + SAW4k4v + native MUSA tiled scorer + 5-in-1 prep + MUSA graphs.
+#if 0
+diff --git a/features/turboquant-kv/src/seams_cuda.cpp b/features/turboquant-kv/src/seams_cuda.cpp
+index d7b9c4b..e3c9f26 100644
+--- a/features/turboquant-kv/src/seams_cuda.cpp
++++ b/features/turboquant-kv/src/seams_cuda.cpp
+@@ -35,0 +36 @@
++#include <qsa_compress_gpu.hpp>
+@@ -84,0 +86,6 @@ const ExtensionV2* providers[2]{};
++bool q4_vmm_prod = false;
++herd::qsa_compress::Config q4_qsa_cfg{};
++bool q4_qsa_compress_active() noexcept {
++    return q4_qsa_cfg.idx_mode != herd::qsa_compress::IdxMode::off ||
++           q4_qsa_cfg.kv_mode != herd::qsa_compress::KvMode::off;
++}
+@@ -120,0 +128,5 @@ struct Slot {
++    qh::SegmentedLayerBank qwen_seg_bank;
++    herd::qsa_compress::IdxBank qsa_idx_bank;
++    herd::qsa_compress::KvBank qsa_kv_bank;
++    int64_t kv_punched_end = 0;
++    int64_t idx_punched_blocks = 0;
+@@ -127,0 +140,5 @@ void record_obs(Slot& slot, const void* keys, KvLayout l, const float* q, int he
++        slot.qwen_seg_bank.reset();
++        slot.qsa_idx_bank.reset();
++        slot.qsa_kv_bank.reset();
++        slot.kv_punched_end = 0;
++        slot.idx_punched_blocks = 0;
+@@ -147,0 +165,16 @@ struct ColdPlane {
++    bool no_shadow=false;
++    int per=1;
++    size_t punched_rows=0;
++    size_t punch_prod(size_t end,void* stream) {
++        if (end <= sealed_at) return 0;
++        const auto freed=plane.punch_hole(0,end,stream,true);
++        sealed_at=end;
++        const size_t row=plane.row_bytes();
++        const size_t chunk=plane.chunk_bytes();
++        if (row > 0 && chunk > 0) {
++            const size_t whole_chunks=(end*row)/chunk;
++            const size_t pr=(whole_chunks*chunk)/row;
++            if (pr > punched_rows) punched_rows=pr;
++        }
++        return freed;
++    }
+@@ -202 +235 @@ struct State {
+-    Buffer spans, work, query;
++    Buffer spans, work, query, b2_prior_o, b2_prior_max, b2_prior_sum, b2_q_rot, b2_qsa_at;
+@@ -574,0 +608,16 @@ Status rollback(void*,const VisitV2& v,Range rows) {
++    if (slot.qwen_seg_bank.total_seal_end > 0 && int64_t(rows.first) < slot.qwen_seg_bank.total_seal_end) {
++        slot.qwen_seg_bank.reset();
++        slot.kv_punched_end = 0;
++        ++s.graph_epoch;
++    }
++    if (slot.qsa_idx_bank.sealed_blocks > 0 &&
++        int64_t(rows.first) < int64_t(slot.qsa_idx_bank.sealed_blocks) * std::max(1, slot.qsa_idx_bank.idx_block)) {
++        slot.qsa_idx_bank.reset();
++        slot.idx_punched_blocks = 0;
++        ++s.graph_epoch;
++    }
++    if (slot.qsa_kv_bank.sealed_tokens > 0 && int64_t(rows.first) < slot.qsa_kv_bank.sealed_tokens) {
++        slot.qsa_kv_bank.reset();
++        slot.kv_punched_end = 0;
++        ++s.graph_epoch;
++    }
+@@ -675,0 +725,8 @@ void preflight() {
++    q4_vmm_prod = herd::parse_strict_01_getenv("turboquant-kv", "HERD_QWEN4_VMM_PROD", false);
++    q4_qsa_cfg = herd::qsa_compress::parse_config_from_env();
++    if (q4_vmm_prod && layout == KvLayout::native)
++        fail("HERD_QWEN4_VMM_PROD=1 requires compressed HERD_TQ_KV");
++    if (q4_vmm_prod && q4_vmm)
++        fail("HERD_QWEN4_VMM_PROD=1 is incompatible with diagnostic HERD_QWEN4_HACHI_VMM=1");
++    if (q4_qsa_compress_active() && layout != KvLayout::saw4k4v)
++        fail("HERD_QSA_COMPRESS_IDX/KV requires HERD_TQ_KV=saw4k4v");
+@@ -1317 +1374,2 @@ void q4alloc(Qwen4* e) {
+-    if (!e->axes_ && !q4_vmm && e->vmm_ && !e->opt_.kv_grow) {
++    if (q4_vmm_prod) e->opt_.kv_grow = true;
++    if (!e->axes_ && !q4_vmm && !q4_vmm_prod && e->vmm_ && !e->opt_.kv_grow) {
+@@ -1350,0 +1409,19 @@ void q4alloc(Qwen4* e) {
++    if (q4_vmm_prod) {
++        if (!e->vmm_ || !herd::vmm::query_vmm_support(e->device_, &grain))
++            fail("HERD_QWEN4_VMM_PROD=1 requires device VMM support");
++        grain = std::max(grain, size_t(65536));
++    }
++    const auto alloc_prod = [&](size_t width, int per) -> void* {
++        if (e->again_ != SIZE_MAX) return e->bufs_.at(e->again_++).p;
++        bh::ColdPlane owner;
++        const size_t max_rows = (size_t(e->opt_.max_context) + size_t(per) - 1) / size_t(per);
++        if (!owner.plane.reserve(max_rows, width, e->device_, e->st_))
++            fail("reserve Qwen4 prod VMM KV plane");
++        owner.dense_limit = e->opt_.max_context;
++        owner.no_shadow = true;
++        owner.per = per;
++        auto* base = owner.plane.data();
++        bh::states()[e].planes.emplace(base, std::move(owner));
++        e->bufs_.push_back({base, width, per});
++        return base;
++    };
+@@ -1352,0 +1430 @@ void q4alloc(Qwen4* e) {
++        if (q4_vmm_prod) return alloc_prod(width, 1);
+@@ -1378 +1456,4 @@ void q4alloc(Qwen4* e) {
+-            b.idx_pool = static_cast<float*>(e->kv_alloc(idx_bytes, b.idx_block));
++            b.idx_pool = static_cast<float*>(
++                (q4_vmm_prod && q4_qsa_cfg.idx_mode != herd::qsa_compress::IdxMode::off)
++                    ? alloc_prod(idx_bytes, b.idx_block)
++                    : e->kv_alloc(idx_bytes, b.idx_block));
+@@ -1706,0 +1788,220 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
++    // Option B2: Segmented mid-prefill HACHI sealing + VMM hole-punching + online-softmax live-tail merge.
++    const bool b2_hachi_eligible = (b.idx_block == 0 || e->qsa_dense_limit(b.idx_block) >= e->opt_.max_context);
++    if (providers[1] && !sparse && b2_hachi_eligible && saw() && bh::images(*e, seq).empty() &&
++        bh::q4_hachi_cfg().prefill_segment_tokens > 0) {
++        auto seg_cfg = bh::q4_hachi_cfg();
++        if (seg_cfg.min_seal_keys > seg_cfg.prefill_segment_tokens)
++            seg_cfg.min_seal_keys = seg_cfg.prefill_segment_tokens;
++        const auto info = visit(e, Model::qwen4, seq, il, 0, il);
++        auto& st = bh::states()[e];
++        auto& slot = st.slots[bh::slot_key(info)];
++        if (slot.qwen_keys != c.k) {
++            slot.qwen_keys = c.k;
++            slot.qwen_index.reset();
++            slot.qwen_bank.reset();
++            slot.qwen_seg_bank.reset();
++            slot.qsa_idx_bank.reset();
++            slot.qsa_kv_bank.reset();
++            slot.kv_punched_end = 0;
++            slot.idx_punched_blocks = 0;
++            slot.obs_count = 0;
++            slot.obs_start = slot.obs_end = -1;
++        }
++        if (slot.qwen_seg_bank.total_seal_end > 0 && pos < slot.qwen_seg_bank.total_seal_end) {
++            slot.qwen_seg_bank.reset();
++            slot.kv_punched_end = 0;
++            ++st.graph_epoch;
++            if (e->opt_.graphs) {
++                e->drop_recordings();
++                e->trim_step_graphs(0, true);
++            }
++        }
++        const auto rope = (e->n_rot_ > 0 && e->n_rot_ <= dim && (e->n_rot_ % 2 == 0) &&
++                           e->theta_scale_ > 0.0f && e->theta_scale_ < 1.0f)
++            ? bh::qh::RoPEParams{e->n_rot_, e->theta_scale_} : bh::qh::RoPEParams{};
++        if (!q_rotated && !at && n >= kStageRows && e->score_floats_ >=
++            herd::turbo3::prefill_reserve_floats(heads, dim) + size_t(4) * heads) {
++            if (!e->recording_)
++                bh::record_obs(slot, c.k, layout, q, heads, dim, pos, n, e->st_);
++            if (slot.qwen_seg_bank.total_seal_end > 0) {
++                const size_t q_cells = size_t(n) * hq;
++                auto* q_rot = static_cast<float*>(st.b2_q_rot.get(q_cells * sizeof(float)));
++                ck(cudaMemcpyAsync(q_rot, q, q_cells * sizeof(float), cudaMemcpyDeviceToDevice, cs(e->st_)),
++                   "B2 prefill query copy");
++                herd::saw4::rotate_query_h128(q_rot, int(hq), n, e->st_);
++                auto* prior_o = static_cast<float*>(st.b2_prior_o.get(q_cells * sizeof(float)));
++                auto* prior_max = static_cast<float*>(st.b2_prior_max.get(size_t(n) * size_t(heads) * sizeof(float)));
++                auto* prior_sum = static_cast<float*>(st.b2_prior_sum.get(size_t(n) * size_t(heads) * sizeof(float)));
++                if (!bh::qh::eval_sealed_prefill_partials(
++                        slot.qwen_seg_bank, q_rot, n, heads, kv, dim, e->attn_scale_,
++                        prior_o, prior_max, prior_sum, e->st_))
++                    fail("Qwen4 B2 eval_sealed_prefill_partials failed");
++                herd::turbo3::attend_prefill_turbo3_merged(
++                    q, c.k, c.ks, v, out, dim, heads, kv, pos, n,
++                    false, e->attn_scale_, 0, 0, false, e->blas_, e->score_, e->score_floats_,
++                    nullptr, 0, e->st_, false, c.vs, codec, nullptr, 0, nullptr, bh::prefill_half_gemm,
++                    nullptr, slot.qwen_seg_bank.total_seal_end, prior_o, prior_max, prior_sum);
++            } else {
++                herd::turbo3::attend_prefill_turbo3(
++                    q, c.k, c.ks, v, out, dim, heads, kv, pos, n,
++                    false, e->attn_scale_, 0, 0, false, e->blas_, e->score_, e->score_floats_,
++                    nullptr, 0, e->st_, false, c.vs, codec, nullptr, 0, nullptr, bh::prefill_half_gemm);
++            }
++            if (!e->recording_) {
++                const int64_t total_kv = pos + n;
++                while (total_kv - slot.qwen_seg_bank.total_seal_end >=
++                       int64_t(seg_cfg.prefill_segment_tokens) + int64_t(seg_cfg.prefill_tail_tokens)) {
++                    const int64_t seg_start = slot.qwen_seg_bank.total_seal_end;
++                    const int64_t seg_end = seg_start + int64_t(seg_cfg.prefill_segment_tokens);
++                    const bool use_obs = slot.obs_count > 0 && slot.obs_end <= total_kv;
++                    const float* obs_q = use_obs ? static_cast<const float*>(slot.obs_q.data) : nullptr;
++                    const int obs_n = use_obs ? slot.obs_count : 0;
++                    const int obs_start = use_obs ? int(slot.obs_start) : -1;
++                    if (!bh::qh::seal_segment(
++                            slot.qwen_seg_bank, c.k, c.ks, v, c.vs, dim, kv, seg_start, seg_end,
++                            codec, seg_cfg, e->st_, obs_q, obs_n, heads, e->attn_scale_, rope,
++                            obs_start, nullptr, e->opt_.graphs ? 4096 : 0))
++                        break;
++                    slot.kv_punched_end = std::max(slot.kv_punched_end, seg_end);
++                    if (q4_vmm_prod) {
++                        ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 B2 segment seal before VMM punch");
++                        size_t freed = 0;
++                        const void* const addrs[]{c.k, c.ks, c.v, c.vs};
++                        for (const auto* ptr : addrs) {
++                            if (auto pit = st.planes.find(ptr); pit != st.planes.end())
++                                freed += pit->second.punch_prod(size_t(seg_end), e->st_);
++                        }
++                        if (freed) {
++                            herd::vmm::settle_mappings(e->device_);
++                            std::fprintf(stderr,
++                                         "[herd] Qwen4 VMM cold KV released %zu bytes (segmented layer %d, seg_end %lld, bank %zu bytes)\n",
++                                         freed, il, static_cast<long long>(seg_end), slot.qwen_seg_bank.allocated_bytes());
++                        }
++                    }
++                    ++st.graph_epoch;
++                    if (e->opt_.graphs) {
++                        e->drop_recordings();
++                        e->trim_step_graphs(0, true);
++                    }
++                }
++            }
++            q4trace("b2-prefill", il, n, false, batch);
++            return;
++        }
++        if (slot.qwen_seg_bank.total_seal_end > 0) {
++            const float* q_rot = q;
++            if (!q_rotated) {
++                const size_t q_cells = size_t(n) * hq;
++                auto* tmp = static_cast<float*>(st.b2_q_rot.get(q_cells * sizeof(float)));
++                ck(cudaMemcpyAsync(tmp, q, q_cells * sizeof(float), cudaMemcpyDeviceToDevice, cs(e->st_)),
++                   "B2 decode query copy");
++                herd::saw4::rotate_query_h128(tmp, int(hq), n, e->st_);
++                q_rot = tmp;
++            }
++            if (!bh::qh::decode_segmented(
++                    slot.qwen_seg_bank, q_rot, c.k, c.ks, v, c.vs, out,
++                    dim, heads, kv, pos, n, false, e->attn_scale_, at, at ? room : int(pos + n),
++                    codec, e->st_, rope))
++                fail("Qwen4 B2 decode_segmented failed");
++            q4trace("b2-decode", il, n, false, batch);
++            return;
++        }
++    }
++    // QSA row-preserving (no-drop) SCB/quantization incremental sealing for idx_pool & KV.
++    bh::Slot* qsa_slot = nullptr;
++    if (b.idx_block > 0 && saw() && q4_qsa_compress_active() && bh::images(*e, seq).empty()) {
++        const auto info = visit(e, Model::qwen4, seq, il, 0, il);
++        auto& st = bh::states()[e];
++        auto& slot = st.slots[bh::slot_key(info)];
++        qsa_slot = &slot;
++        if (slot.qwen_keys != c.k) {
++            slot.qwen_keys = c.k;
++            slot.qwen_index.reset();
++            slot.qwen_bank.reset();
++            slot.qwen_seg_bank.reset();
++            slot.qsa_idx_bank.reset();
++            slot.qsa_kv_bank.reset();
++            slot.kv_punched_end = 0;
++            slot.idx_punched_blocks = 0;
++            slot.obs_count = 0;
++            slot.obs_start = slot.obs_end = -1;
++        }
++        if (slot.qsa_idx_bank.sealed_blocks > 0 && int(pos / b.idx_block) < slot.qsa_idx_bank.sealed_blocks) {
++            slot.qsa_idx_bank.reset();
++            slot.idx_punched_blocks = 0;
++            ++st.graph_epoch;
++        }
++        if (slot.qsa_kv_bank.sealed_tokens > 0 && pos < slot.qsa_kv_bank.sealed_tokens) {
++            slot.qsa_kv_bank.reset();
++            slot.kv_punched_end = 0;
++            ++st.graph_epoch;
++        }
++        if (!e->recording_ && !at) {
++            const int64_t total_kv = pos + n;
++            if (q4_qsa_cfg.idx_mode != herd::qsa_compress::IdxMode::off && idx_pool) {
++                const int avail_blocks = int(total_kv / b.idx_block);
++                const int seg_blocks = std::max(1, q4_qsa_cfg.segment_tokens / b.idx_block);
++                const int tail_blocks = std::max(1, q4_qsa_cfg.keep_tail_tokens / b.idx_block);
++                while (avail_blocks - slot.qsa_idx_bank.sealed_blocks >= seg_blocks + tail_blocks) {
++                    const int b_start = slot.qsa_idx_bank.sealed_blocks;
++                    const int b_end = b_start + seg_blocks;
++                    if (!herd::qsa_compress::seal_idx_segment(
++                            slot.qsa_idx_bank, q4_qsa_cfg, idx_pool, b_start, b_end,
++                            e->idx_dim_, b.idx_block, e->device_, e->st_))
++                        break;
++                    slot.idx_punched_blocks = b_end;
++                    if (q4_vmm_prod) {
++                        ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 QSA idx seal before VMM punch");
++                        if (auto pit = st.planes.find(idx_pool); pit != st.planes.end()) {
++                            const size_t freed = pit->second.punch_prod(size_t(b_end), e->st_);
++                            if (freed) {
++                                herd::vmm::settle_mappings(e->device_);
++                                std::fprintf(stderr,
++                                             "[herd] Qwen4 VMM QSA idx_pool released %zu bytes (layer %d, blocks %d, bank %zu bytes)\n",
++                                             freed, il, b_end, slot.qsa_idx_bank.allocated_bytes());
++                            }
++                        }
++                    }
++                    ++st.graph_epoch;
++                    if (e->opt_.graphs) {
++                        e->drop_recordings();
++                        e->trim_step_graphs(0, true);
++                    }
++                }
++            }
++            if (q4_qsa_cfg.kv_mode != herd::qsa_compress::KvMode::off && sparse &&
++                total_kv > e->qsa_dense_limit(b.idx_block)) {
++                while (total_kv - slot.qsa_kv_bank.sealed_tokens >=
++                       int64_t(q4_qsa_cfg.segment_tokens) + int64_t(q4_qsa_cfg.keep_tail_tokens)) {
++                    const int t_start = slot.qsa_kv_bank.sealed_tokens;
++                    const int t_end = t_start + q4_qsa_cfg.segment_tokens;
++                    if (!herd::qsa_compress::seal_kv_segment(
++                            slot.qsa_kv_bank, q4_qsa_cfg,
++                            reinterpret_cast<const uint8_t*>(c.k), c.ks, v, c.vs,
++                            t_start, t_end, kv, dim, e->n_rot_, e->device_, e->st_))
++                        break;
++                    slot.kv_punched_end = std::max<int64_t>(slot.kv_punched_end, t_end);
++                    if (q4_vmm_prod) {
++                        ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 QSA KV seal before VMM punch");
++                        size_t freed = 0;
++                        const void* const addrs[]{c.k, c.ks, c.v, c.vs};
++                        for (const auto* ptr : addrs) {
++                            if (auto pit = st.planes.find(ptr); pit != st.planes.end())
++                                freed += pit->second.punch_prod(size_t(t_end), e->st_);
++                        }
++                        if (freed) {
++                            herd::vmm::settle_mappings(e->device_);
++                            std::fprintf(stderr,
++                                         "[herd] Qwen4 VMM cold KV released %zu bytes (QSA layer %d, tokens %d, bank %zu bytes)\n",
++                                         freed, il, t_end, slot.qsa_kv_bank.allocated_bytes());
++                        }
++                    }
++                    ++st.graph_epoch;
++                    if (e->opt_.graphs) {
++                        e->drop_recordings();
++                        e->trim_step_graphs(0, true);
++                    }
++                }
++            }
++        }
++    }
+@@ -1730 +2031,13 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
+-        if (!q_rotated) {
++        const bool use_qsa_idx = qsa_slot && qsa_slot->qsa_idx_bank.sealed_blocks > 0;
++        const bool use_qsa_kv = qsa_slot && qsa_slot->qsa_kv_bank.sealed_tokens > 0;
++        const float* q_unrot = q;
++        if (use_qsa_kv) {
++            if (q_rotated) {
++                auto& st = bh::states()[e];
++                auto* tmp = static_cast<float*>(st.b2_q_rot.get(size_t(n) * hq * sizeof(float)));
++                ck(cudaMemcpyAsync(tmp, q, size_t(n) * hq * sizeof(float), cudaMemcpyDeviceToDevice, cs(e->st_)),
++                   "QSA KV unrot query copy");
++                bh::qh::wht_inverse_256(tmp, n * heads, e->st_);
++                q_unrot = tmp;
++            }
++        } else if (!q_rotated) {
+@@ -1764,0 +2078,38 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
++            if (use_qsa_idx) {
++                int64_t score_pos = pos + off;
++                const int* d_at_i32 = nullptr;
++                if (ai && !e->recording_) {
++                    if (m == 1) {
++                        long long p0 = 0;
++                        ck(cudaMemcpyAsync(&p0, ai, sizeof(p0), cudaMemcpyDeviceToHost, cs(e->st_)), "QSA idx pos readback");
++                        ck(cudaStreamSynchronize(cs(e->st_)), "QSA idx pos readback sync");
++                        score_pos = int64_t(p0);
++                    } else {
++                        std::vector<long long> h_at64(static_cast<size_t>(2 * m));
++                        std::vector<int> h_at32(static_cast<size_t>(m));
++                        ck(cudaMemcpyAsync(h_at64.data(), ai, size_t(2 * m) * sizeof(long long), cudaMemcpyDeviceToHost, cs(e->st_)), "QSA idx pos readback");
++                        ck(cudaStreamSynchronize(cs(e->st_)), "QSA idx pos readback sync");
++                        for (int qi = 0; qi < m; ++qi) h_at32[size_t(qi)] = int(h_at64[size_t(2 * qi)]);
++                        auto& st_at = bh::states()[e];
++                        auto* dev_at = static_cast<int*>(st_at.b2_qsa_at.get(size_t(m) * sizeof(int)));
++                        ck(cudaMemcpyAsync(dev_at, h_at32.data(), size_t(m) * sizeof(int), cudaMemcpyHostToDevice, cs(e->st_)), "QSA idx pos upload");
++                        ck(cudaStreamSynchronize(cs(e->st_)), "QSA idx pos upload sync");
++                        d_at_i32 = dev_at;
++                    }
++                }
++                if (!herd::qsa_compress::score_idx_bank(
++                        qsa_slot->qsa_idx_bank, e->idx_q_ + (row + off) * iq, idx_pool,
++                        e->score_, m, e->idx_heads_, e->idx_dim_, b.idx_block, max_blocks,
++                        score_pos, d_at_i32, e->st_))
++                    fail("Qwen4 QSA score_idx_bank failed");
++#if defined(__MUSA_BUILD__)
++                if (qsa_fast_topk_on) {
++                    herd::saw4::q4_qsa_topk_musa(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
++                                                 e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, ai, e->st_);
++                } else
++#endif
++                {
++                    q4_qsa_topk(e->score_, max_blocks, e->qsa_sel_ids_, e->qsa_sel_cap_, e->qsa_sel_count_,
++                                e->qsa_top_blocks(b.idx_block), b.idx_block, pos + off, m, e->st_, ai);
++                }
++            } else
+@@ -1778,0 +2130,26 @@ void q4apply(Qwen4* e, const Qwen4::Block& b, Cache c, int seq, int il, int row,
++            if (use_qsa_kv) {
++                const uint16_t* hk_sel = nullptr;
++                const uint16_t* hv_sel = nullptr;
++                int64_t hot_cold_end = INT64_MAX;
++#if defined(__MUSA_BUILD__)
++                if (sel_hot && sh_k && sh_v) {
++                    hk_sel = sh_k;
++                    hv_sel = sh_v;
++                    int64_t end_p = pos + off + m;
++                    if (ai && !e->recording_) {
++                        long long p_last = 0;
++                        ck(cudaMemcpyAsync(&p_last, ai + 2 * (m - 1), sizeof(p_last), cudaMemcpyDeviceToHost, cs(e->st_)), "QSA hot pos");
++                        ck(cudaStreamSynchronize(cs(e->st_)), "QSA hot pos sync");
++                        end_p = int64_t(p_last) + 1;
++                    }
++                    hot_cold_end = end_p & ~int64_t(63);
++                }
++#endif
++                if (!herd::qsa_compress::attend_selected_kv_bank(
++                        qsa_slot->qsa_kv_bank, q_unrot + off * hq,
++                        reinterpret_cast<const uint8_t*>(c.k), c.ks, v, c.vs,
++                        hk_sel, hv_sel, e->qsa_sel_ids_, e->qsa_sel_count_, e->qsa_sel_cap_,
++                        out + off * hq, m, heads, kv, dim, e->attn_scale_, hot_cold_end, e->st_))
++                    fail("Qwen4 QSA attend_selected_kv_bank failed");
++                continue;
++            }
+@@ -1917,0 +2295,3 @@ void seal_qwen4_slots_cuda(Qwen4* e, const int* seqs, const int64_t* ends, int n
++            if (slot.qwen_seg_bank.total_seal_end > 0 || slot.qsa_kv_bank.sealed_tokens > 0 ||
++                cfg.prefill_segment_tokens > 0)
++                continue;
+@@ -2368,0 +2749 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
++    const bh::qh::SegmentedLayerBank* seg_seals[RowCaches::kMax]{};
+@@ -2380,0 +2762 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
++            const bh::qh::SegmentedLayerBank* seg_bank = nullptr;
+@@ -2383,3 +2765,6 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
+-                if (auto sit = state_ptr->slots.find(bh::slot_key(info)); sit != state_ptr->slots.end() &&
+-                    sit->second.qwen_bank.sealed)
+-                    bank = &sit->second.qwen_bank;
++                if (auto sit = state_ptr->slots.find(bh::slot_key(info)); sit != state_ptr->slots.end()) {
++                    if (sit->second.qwen_seg_bank.total_seal_end > 0)
++                        seg_bank = &sit->second.qwen_seg_bank;
++                    else if (sit->second.qwen_bank.sealed)
++                        bank = &sit->second.qwen_bank;
++                }
+@@ -2387 +2772,3 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
+-            if (bank) {
++            if (seg_bank) {
++                seg_seals[i] = seg_bank;
++            } else if (bank) {
+@@ -2544,0 +2932,14 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
++        struct SegDecodeItem {
++            const bh::qh::SegmentedLayerBank* bank = nullptr;
++            const float* q = nullptr;
++            float* out = nullptr;
++            const int8_t* k_codes = nullptr;
++            const uint16_t* k_scales = nullptr;
++            const uint8_t* v_blocks = nullptr;
++            const uint16_t* v_scales = nullptr;
++            const long long* at = nullptr;
++            int room = 0;
++            int tokens = 0;
++            KvCodec codec = KvCodec::kSaw4K4V;
++        } seg_items[RowCaches::kMax]{};
++        int seg_count = 0;
+@@ -2553,0 +2955,15 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
++            if (seg_seals[i]) {
++                auto& it = seg_items[seg_count++];
++                it.bank = seg_seals[i];
++                it.q = e->q_ + size_t(i) * hq;
++                it.out = e->att_ + size_t(i) * hq;
++                it.k_codes = static_cast<const int8_t*>(skc.codes[i]);
++                it.k_scales = skc.scales[i];
++                it.v_blocks = static_cast<const uint8_t*>(svc.codes[i]);
++                it.v_scales = svc.scales[i];
++                it.at = at + 2 * i;
++                it.room = sized;
++                it.tokens = m;
++                it.codec = bh::codec(layout);
++                continue;
++            }
+@@ -2611,0 +3028,14 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
++        if (seg_count) {
++            const auto rope = (e->n_rot_ > 0 && e->n_rot_ <= dim && (e->n_rot_ % 2 == 0) &&
++                               e->theta_scale_ > 0.0f && e->theta_scale_ < 1.0f)
++                ? bh::qh::RoPEParams{e->n_rot_, e->theta_scale_} : bh::qh::RoPEParams{};
++            for (int k = 0; k < seg_count; ++k) {
++                const auto& it = seg_items[k];
++                if (!bh::qh::decode_segmented(*it.bank, it.q, it.k_codes, it.k_scales,
++                        it.v_blocks, it.v_scales, it.out, dim, e->n_head_, e->n_kv_,
++                        0, it.tokens, false, scale, it.at, it.room, it.codec, e->st_, rope))
++                    fail("Hachi failed to decode segmented batch seal");
++            }
++            if (herd::seam_trace_enabled())
++                bh::trace("HachiWare", visit(e, Model::qwen4, e->rows_of_[0].seq, il, 0, il));
++        }
+@@ -2686 +3116,3 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
+-            if (hcfg.enabled && pos + n - 1 >= hcfg.min_seal_keys) {
++            const int eff_min = (hcfg.prefill_segment_tokens > 0)
++                ? std::min(hcfg.min_seal_keys, hcfg.prefill_segment_tokens) : hcfg.min_seal_keys;
++            if (hcfg.enabled && pos + n - 1 >= eff_min) {
+@@ -2692 +3124,2 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
+-                        sit != it->second.slots.end() && sit->second.qwen_bank.sealed) {
++                        sit != it->second.slots.end() &&
++                        (sit->second.qwen_bank.sealed || sit->second.qwen_seg_bank.total_seal_end > 0)) {
+@@ -2795 +3228,3 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
+-            if (hcfg.enabled && pos + n - 1 >= hcfg.min_seal_keys) {
++            const int eff_min = (hcfg.prefill_segment_tokens > 0)
++                ? std::min(hcfg.min_seal_keys, hcfg.prefill_segment_tokens) : hcfg.min_seal_keys;
++            if (hcfg.enabled && pos + n - 1 >= eff_min) {
+@@ -2801 +3236,2 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
+-                        sit != it->second.slots.end() && sit->second.qwen_bank.sealed) {
++                        sit != it->second.slots.end() &&
++                        (sit->second.qwen_bank.sealed || sit->second.qwen_seg_bank.total_seal_end > 0)) {
+@@ -2954,0 +3391,96 @@ void q4attn(Qwen4* e, Qwen4::Block& b, int il, int64_t pos, int n) {
++
++static bool q4_rewind_and_remap_slot_banks(Qwen4* q4, bh::State& st, int slot_id, int64_t new_pos,
++                                           bool reconstruct_prefix, int only_layer = -1) {
++    if (!q4) return false;
++    int prev_dev = 0;
++    ck(cudaGetDevice(&prev_dev), "q4 rewind device");
++    struct RestoreDev { int dev; ~RestoreDev() { (void)cudaSetDevice(dev); } } restore_dev{prev_dev};
++    if (prev_dev != q4->device_) ck(cudaSetDevice(q4->device_), "q4 rewind set device");
++
++    auto remap_plane = [&](const void* ptr) {
++        if (!ptr) return;
++        auto pit = st.planes.find(ptr);
++        if (pit == st.planes.end()) return;
++        if (pit->second.punched_rows > 0) {
++            const size_t need = std::min<size_t>(pit->second.plane.max_rows(), pit->second.punched_rows);
++            if (need > 0 && !pit->second.plane.is_range_mapped(0, need))
++                (void)pit->second.plane.ensure_mapped(0, need, q4->st_);
++        }
++        pit->second.punched_rows = 0;
++        pit->second.sealed_at = 0;
++    };
++
++    bool any_cleared = false;
++    bool any_reconstructed = false;
++    const int il_begin = (only_layer >= 0) ? only_layer : 0;
++    const int il_end = (only_layer >= 0) ? (only_layer + 1) : int(q4->blocks_.size());
++    for (int il = il_begin; il < il_end; ++il) {
++        const auto& b = q4->blocks_[size_t(il)];
++        if (!q4->runs(il) || b.gdn) continue;
++        const auto info = visit(q4, Model::qwen4, slot_id, il, 0, il);
++        auto sit = st.slots.find(bh::slot_key(info));
++        if (sit == st.slots.end()) continue;
++        auto& slot = sit->second;
++        const auto c = q4cache(q4, b, slot_id);
++        const auto remap_kv = [&]() {
++            remap_plane(c.k);
++            remap_plane(c.ks);
++            remap_plane(c.v);
++            remap_plane(c.vs);
++        };
++        if (slot.qwen_seg_bank.total_seal_end > 0 && slot.qwen_seg_bank.total_seal_end > new_pos) {
++            remap_kv();
++            slot.qwen_seg_bank.reset();
++            slot.kv_punched_end = 0;
++            any_cleared = true;
++        }
++        if (slot.qsa_idx_bank.sealed_blocks > 0) {
++            const int ib = std::max(1, b.idx_block > 0 ? b.idx_block : slot.qsa_idx_bank.idx_block);
++            if (int64_t(slot.qsa_idx_bank.sealed_blocks) * ib > new_pos) {
++                float* pool = b.idx_pool
++                    ? static_cast<float*>((slot_id == q4->bound_) ? static_cast<void*>(b.idx_pool)
++                                                                  : q4->seq_buf(slot_id, b.idx_pool))
++                    : nullptr;
++                remap_plane(pool);
++                if (reconstruct_prefix && new_pos > 0 && pool) {
++                    const int rec_blocks = std::min<int>(slot.qsa_idx_bank.sealed_blocks, int((new_pos + ib - 1) / ib));
++                    if (rec_blocks > 0) {
++                        (void)herd::qsa_compress::reconstruct_idx_range(
++                            slot.qsa_idx_bank, 0, rec_blocks, pool, q4->st_);
++                        any_reconstructed = true;
++                    }
++                }
++                slot.qsa_idx_bank.reset();
++                slot.idx_punched_blocks = 0;
++                any_cleared = true;
++            }
++        }
++        if (slot.qsa_kv_bank.sealed_tokens > 0 && slot.qsa_kv_bank.sealed_tokens > new_pos) {
++            remap_kv();
++            if (reconstruct_prefix && new_pos > 0) {
++                const int rec_toks = std::min<int>(slot.qsa_kv_bank.sealed_tokens, int(new_pos));
++                if (rec_toks > 0) {
++                    (void)herd::qsa_compress::reconstruct_kv_range(
++                        slot.qsa_kv_bank, 0, rec_toks,
++                        reinterpret_cast<uint8_t*>(c.k), c.ks,
++                        reinterpret_cast<uint8_t*>(c.v), c.vs, q4->st_);
++                    any_reconstructed = true;
++                }
++            }
++            slot.qsa_kv_bank.reset();
++            slot.kv_punched_end = 0;
++            any_cleared = true;
++        }
++    }
++    if (any_reconstructed)
++        ck(cudaStreamSynchronize(cs(q4->st_)), "q4 rewind reconstruct sync");
++    if (any_cleared) {
++        ++st.graph_epoch;
++        if (q4->opt_.graphs) {
++            q4->drop_recordings();
++            q4->trim_step_graphs(0, true);
++        }
++    }
++    return any_cleared;
++}
++
+@@ -2960 +3492 @@ int q4_head_key(const Qwen4* ce, int il, int n) {
+-    if (!providers[1] || !q4compressed(e) || b.gdn) return orig;
++    if ((!providers[1] && !q4_qsa_compress_active()) || !q4compressed(e) || b.gdn) return orig;
+@@ -2963,0 +3496,9 @@ int q4_head_key(const Qwen4* ce, int il, int n) {
++        if (e->opt_.graphs && it != table.end()) {
++            for (const auto& [_, sl] : it->second.slots) {
++                if (sl.qwen_seg_bank.total_seal_end > 0 || sl.qsa_idx_bank.sealed_blocks > 0 ||
++                    sl.qsa_kv_bank.sealed_tokens > 0) {
++                    e->rec_off_ = std::max(e->rec_off_, 1);
++                    break;
++                }
++            }
++        }
+@@ -2981 +3522,5 @@ int q4_head_key(const Qwen4* ce, int il, int n) {
+-            sealed = bank.sealed;
++            q4_rewind_and_remap_slot_banks(e, it->second, e->bound(), pos, /*reconstruct_prefix=*/pos > 0, il);
++            if ((sit->second.qsa_idx_bank.sealed_blocks > 0 || sit->second.qsa_kv_bank.sealed_tokens > 0 ||
++                 sit->second.qwen_seg_bank.total_seal_end > 0) && e->opt_.graphs)
++                e->rec_off_ = std::max(e->rec_off_, 1);
++            sealed = bank.sealed || sit->second.qwen_seg_bank.total_seal_end > 0;
+@@ -3028,0 +3574,4 @@ void q4save(Qwen4* e, int64_t first, int64_t n, uint8_t* dst) {
++    int prev_save_dev = 0;
++    ck(cudaGetDevice(&prev_save_dev), "Qwen4 save device");
++    struct RestoreSaveDev { int dev; ~RestoreSaveDev() { (void)cudaSetDevice(dev); } } restore_save_dev{prev_save_dev};
++    if (prev_save_dev != e->device_) ck(cudaSetDevice(e->device_), "Qwen4 save set device");
+@@ -3054,0 +3604,26 @@ void q4save(Qwen4* e, int64_t first, int64_t n, uint8_t* dst) {
++    auto find_slot_for_ptr = [&](const void* live_ptr, int& out_plane_kind) -> const bh::Slot* {
++        out_plane_kind = -1;
++        if (state == bh::states().end()) return nullptr;
++        for (int il = 0; il < int(e->blocks_.size()); ++il) {
++            const auto& b = e->blocks_[size_t(il)];
++            if (!e->runs(il) || b.gdn) continue;
++            const auto c = q4cache(e, b, src_seq);
++            const void* idx_p = b.idx_block > 0
++                ? ((src_seq == e->bound_) ? static_cast<const void*>(b.idx_pool)
++                                          : e->seq_buf(src_seq, b.idx_pool))
++                : nullptr;
++            int kind = -1;
++            if (live_ptr == c.k) kind = 0;
++            else if (live_ptr == c.ks) kind = 1;
++            else if (live_ptr == c.v) kind = 2;
++            else if (live_ptr == c.vs) kind = 3;
++            else if (idx_p && live_ptr == idx_p) kind = 4;
++            if (kind >= 0) {
++                out_plane_kind = kind;
++                const auto info = visit(e, Model::qwen4, src_seq, il, 0, il);
++                auto sit = state->second.slots.find(bh::slot_key(info));
++                return sit != state->second.slots.end() ? &sit->second : nullptr;
++            }
++        }
++        return nullptr;
++    };
+@@ -3057,0 +3633,3 @@ void q4save(Qwen4* e, int64_t first, int64_t n, uint8_t* dst) {
++        const bh::ColdPlane* cold = nullptr;
++        if (state != bh::states().end())
++            if (auto i = state->second.planes.find(live_ptr); i != state->second.planes.end()) cold = &i->second;
+@@ -3059,5 +3637,34 @@ void q4save(Qwen4* e, int64_t first, int64_t n, uint8_t* dst) {
+-            const bh::ColdPlane* cold=nullptr;
+-            if (state!=bh::states().end())
+-                if (auto i=state->second.planes.find(live_ptr);i!=state->second.planes.end()) cold=&i->second;
+-            if (cold) cold->download(first,n,dst);
+-            else ck(cudaMemcpy(dst,src+first*width,n*width,cudaMemcpyDeviceToHost),"Qwen4 save KV plane");
++            if (cold && cold->no_shadow && cold->punched_rows > 0 && first < int64_t(cold->punched_rows)) {
++                int kind = -1;
++                const bh::Slot* sl = find_slot_for_ptr(live_ptr, kind);
++                const int64_t rec_end = std::min<int64_t>(first + n, int64_t(cold->punched_rows));
++                const int64_t rec_n = rec_end - first;
++                if (sl && sl->qsa_kv_bank.sealed_tokens >= rec_end && kind >= 0 && kind <= 3) {
++                    const auto p = q4_planes(e);
++                    uint8_t *tk = nullptr, *tv = nullptr;
++                    uint16_t *tks = nullptr, *tvs = nullptr;
++                    ck(cudaMalloc(&tk, size_t(rec_n) * p.key_codes), "QSA save recon k");
++                    ck(cudaMalloc(&tks, size_t(rec_n) * p.key_scales), "QSA save recon ks");
++                    ck(cudaMalloc(&tv, size_t(rec_n) * p.value_codes), "QSA save recon v");
++                    ck(cudaMalloc(&tvs, size_t(rec_n) * p.value_scales), "QSA save recon vs");
++                    const bool ok = herd::qsa_compress::reconstruct_kv_range(
++                        sl->qsa_kv_bank, int(first), int(rec_end), tk, tks, tv, tvs, e->st_);
++                    ck(cudaStreamSynchronize(cs(e->st_)), "QSA save recon kv sync");
++                    const void* tmp_p = kind == 0 ? static_cast<const void*>(tk)
++                                      : kind == 1 ? static_cast<const void*>(tks)
++                                      : kind == 2 ? static_cast<const void*>(tv)
++                                                  : static_cast<const void*>(tvs);
++                    if (ok) ck(cudaMemcpy(dst, tmp_p, size_t(rec_n) * width, cudaMemcpyDeviceToHost), "QSA save recon kv D2H");
++                    else std::memset(dst, 0, size_t(rec_n) * width);
++                    cudaFree(tk); cudaFree(tks); cudaFree(tv); cudaFree(tvs);
++                } else {
++                    std::memset(dst, 0, size_t(rec_n) * width);
++                }
++                if (rec_n < n)
++                    ck(cudaMemcpy(dst + size_t(rec_n) * width, src + size_t(rec_end) * width,
++                                  size_t(n - rec_n) * width, cudaMemcpyDeviceToHost), "Qwen4 save live KV tail");
++            } else if (cold) {
++                cold->download(first, n, dst);
++            } else {
++                ck(cudaMemcpy(dst, src + first * width, n * width, cudaMemcpyDeviceToHost), "Qwen4 save KV plane");
++            }
+@@ -3067,3 +3674,25 @@ void q4save(Qwen4* e, int64_t first, int64_t n, uint8_t* dst) {
+-            if (hi > lo)
+-                ck(cudaMemcpy2D(dst + (lo * per + per - 1 - first) * width, per * width,
+-                    src + lo * width, width, width, hi - lo, cudaMemcpyDeviceToHost), "Qwen4 save QSA pool");
++            if (hi > lo) {
++                if (cold && cold->no_shadow && cold->punched_rows > 0 && lo < int64_t(cold->punched_rows)) {
++                    int kind = -1;
++                    const bh::Slot* sl = find_slot_for_ptr(live_ptr, kind);
++                    const int64_t rec_hi = std::min<int64_t>(hi, int64_t(cold->punched_rows));
++                    const int64_t rec_b = rec_hi - lo;
++                    if (sl && sl->qsa_idx_bank.sealed_blocks >= rec_hi) {
++                        float* tidx = nullptr;
++                        ck(cudaMalloc(&tidx, size_t(rec_b) * width), "QSA save recon idx");
++                        const bool ok = herd::qsa_compress::reconstruct_idx_range(
++                            sl->qsa_idx_bank, int(lo), int(rec_hi), tidx, e->st_);
++                        ck(cudaStreamSynchronize(cs(e->st_)), "QSA save recon idx sync");
++                        if (ok)
++                            ck(cudaMemcpy2D(dst + (lo * per + per - 1 - first) * width, per * width,
++                                tidx, width, width, size_t(rec_b), cudaMemcpyDeviceToHost), "QSA save recon idx D2H");
++                        cudaFree(tidx);
++                    }
++                    if (hi > rec_hi)
++                        ck(cudaMemcpy2D(dst + (rec_hi * per + per - 1 - first) * width, per * width,
++                            src + rec_hi * width, width, width, size_t(hi - rec_hi), cudaMemcpyDeviceToHost), "Qwen4 save QSA pool tail");
++                } else {
++                    ck(cudaMemcpy2D(dst + (lo * per + per - 1 - first) * width, per * width,
++                        src + lo * width, width, width, hi - lo, cudaMemcpyDeviceToHost), "Qwen4 save QSA pool");
++                }
++            }
+@@ -3086 +3715,14 @@ void q4load(Qwen4* e, const uint8_t* src, int64_t from, int64_t count, int64_t f
+-    if (auto i = bh::states().find(e); i != bh::states().end()) i->second.restore(e->st_);
++    if (auto i = bh::states().find(e); i != bh::states().end()) {
++        i->second.restore(e->st_);
++        if (q4_vmm_prod || q4_qsa_compress_active()) {
++            q4_rewind_and_remap_slot_banks(e, i->second, e->bound(), first, /*reconstruct_prefix=*/first > 0);
++            for (const auto& buf : e->bufs_) {
++                if (auto pit = i->second.planes.find(buf.p); pit != i->second.planes.end()) {
++                    const size_t per = size_t(std::max(1, pit->second.per));
++                    const size_t first_row = size_t(first) / per;
++                    if (first_row < pit->second.punched_rows) pit->second.punched_rows = first_row;
++                    if (first_row < pit->second.sealed_at) pit->second.sealed_at = first_row;
++                }
++            }
++        }
++    }
+@@ -3726,0 +4369,22 @@ void cover(Engine* e,int64_t end) {
++    if (q4_vmm_prod && dynamic_cast<Qwen4*>(e)) {
++        const auto target = std::max(end, e->kv_rows_for(end));
++        std::vector<herd::vmm::VmmKvPlane::Range> missing;
++        size_t bytes = 0;
++        for (const auto& buf : e->bufs_) {
++            auto pit = state.planes.find(buf.p);
++            if (pit == state.planes.end()) continue;
++            auto& p = pit->second;
++            const size_t per = size_t(std::max(1, p.per));
++            const size_t end_rows = (size_t(end) + per - 1) / per;
++            const size_t target_rows = (size_t(target) + per - 1) / per;
++            const size_t first = p.punched_rows;
++            if (end_rows <= first || p.plane.is_range_mapped(first, end_rows)) continue;
++            const auto to = std::min<size_t>(std::max<size_t>(target_rows, end_rows), p.plane.max_rows());
++            bytes += p.plane.missing_bytes(first, to);
++            missing.push_back({&p.plane, first, to});
++        }
++        if (!missing.empty() && (!e->ensure_vram_for_kv(bytes, true) ||
++            !herd::vmm::VmmKvPlane::ensure_ranges(missing.data(), missing.size(), e->st_)))
++            throw KvFull("not enough VRAM to map required Qwen4 prod VMM KV; existing rows are preserved");
++        return;
++    }
+@@ -3797,0 +4462,9 @@ void keep(Engine* e,int n) {
++    if (n < offered && (q4_vmm_prod || q4_qsa_compress_active())) {
++        const int64_t kept_end = first + n;
++        for (Engine* cur = e; cur != nullptr; cur = cur->next_.get()) {
++            if (auto* q4 = dynamic_cast<Qwen4*>(cur)) {
++                if (auto i = bh::states().find(cur); i != bh::states().end())
++                    q4_rewind_and_remap_slot_banks(q4, i->second, cur->bound(), kept_end, /*reconstruct_prefix=*/kept_end > 0);
++            }
++        }
++    }
+@@ -3847,0 +4521,21 @@ void reset(Engine* e) {
++    if (is_top && (q4_vmm_prod || q4_qsa_compress_active())) {
++        for (Engine* cur = e; cur != nullptr; cur = cur->next_.get()) {
++            if (auto i = bh::states().find(cur); i != bh::states().end()) {
++                const unsigned bound_slot = unsigned(cur->bound());
++                for (const auto& buf : cur->bufs_) {
++                    if (auto pit = i->second.planes.find(buf.p); pit != i->second.planes.end()) {
++                        pit->second.sealed_at = 0;
++                        pit->second.punched_rows = 0;
++                    }
++                }
++                for (auto& [key, slot] : i->second.slots) {
++                    if (key.first != bound_slot) continue;
++                    slot.qwen_seg_bank.reset();
++                    slot.qsa_idx_bank.reset();
++                    slot.qsa_kv_bank.reset();
++                    slot.kv_punched_end = 0;
++                    slot.idx_punched_blocks = 0;
++                }
++            }
++        }
++    }
+@@ -3871 +4565 @@ void reset(Engine* e) {
+-                     (q4_vmm && dynamic_cast<Qwen4*>(e) != nullptr) ||
++                     ((q4_vmm || q4_vmm_prod) && dynamic_cast<Qwen4*>(e) != nullptr) ||
+@@ -3880 +4574,4 @@ void reset(Engine* e) {
+-                    if (slot.qwen_bank.sealed || slot.banked) {
++                    if (slot.qwen_bank.sealed || slot.banked ||
++                        slot.qwen_seg_bank.total_seal_end > 0 ||
++                        slot.qsa_idx_bank.sealed_blocks > 0 ||
++                        slot.qsa_kv_bank.sealed_tokens > 0) {
+@@ -3946,0 +4644,31 @@ void load_state(Engine* e, const uint8_t* src, int64_t pos) {
++    if (pos < old_pos && (q4_vmm_prod || q4_qsa_compress_active())) {
++        for (Engine* cur = e; cur != nullptr; cur = cur->next_.get()) {
++            if (auto i = bh::states().find(cur); i != bh::states().end()) {
++                const unsigned bound_slot = unsigned(cur->bound());
++                for (const auto& buf : cur->bufs_) {
++                    if (auto pit = i->second.planes.find(buf.p); pit != i->second.planes.end()) {
++                        const size_t per = size_t(std::max(1, pit->second.per));
++                        const size_t p_row = size_t(std::max<int64_t>(0, pos)) / per;
++                        if (p_row < pit->second.punched_rows) pit->second.punched_rows = p_row;
++                        if (p_row < pit->second.sealed_at) pit->second.sealed_at = p_row;
++                    }
++                }
++                for (auto& [key, slot] : i->second.slots) {
++                    if (key.first != bound_slot) continue;
++                    if (slot.qwen_seg_bank.total_seal_end > pos) {
++                        slot.qwen_seg_bank.reset();
++                        slot.kv_punched_end = 0;
++                    }
++                    if (slot.qsa_idx_bank.sealed_blocks > 0 &&
++                        int64_t(slot.qsa_idx_bank.sealed_blocks) * std::max(1, slot.qsa_idx_bank.idx_block) > pos) {
++                        slot.qsa_idx_bank.reset();
++                        slot.idx_punched_blocks = 0;
++                    }
++                    if (slot.qsa_kv_bank.sealed_tokens > pos) {
++                        slot.qsa_kv_bank.reset();
++                        slot.kv_punched_end = 0;
++                    }
++                }
++            }
++        }
++    }
+@@ -4054,0 +4783,50 @@ void copy_seq(Engine* e, int from, int to) {
++    if (!moved && is_top && from != to && q4_vmm_prod) {
++        for (Engine* cur = e; cur != nullptr; cur = cur->next_.get()) {
++            auto st_it = bh::states().find(cur);
++            if (st_it == bh::states().end()) continue;
++            int prev_copy_dev = 0;
++            ck(cudaGetDevice(&prev_copy_dev), "copy_seq prod device");
++            struct RestoreCopyDev { int dev; ~RestoreCopyDev() { (void)cudaSetDevice(dev); } } restore_copy_dev{prev_copy_dev};
++            if (prev_copy_dev != cur->device_) ck(cudaSetDevice(cur->device_), "copy_seq prod set device");
++            const int64_t src_pos = (from == cur->bound_) ? cur->pos_ : cur->seqs_[size_t(from)].pos;
++            const auto remap_if_punched = [&](int slot_id) {
++                const auto& bufs = (slot_id == cur->bound_) ? cur->bufs_ : cur->seqs_[size_t(slot_id)].bufs;
++                for (const auto& buf : bufs) {
++                    auto pit = st_it->second.planes.find(buf.p);
++                    if (pit == st_it->second.planes.end() || pit->second.punched_rows == 0) continue;
++                    const size_t per = size_t(std::max(1, pit->second.per));
++                    const size_t need = std::min<size_t>(
++                        pit->second.plane.max_rows(),
++                        std::max<size_t>(pit->second.punched_rows, (size_t(std::max<int64_t>(0, src_pos)) + per - 1) / per));
++                    if (need > 0 && !pit->second.plane.is_range_mapped(0, need))
++                        (void)pit->second.plane.ensure_mapped(0, need, cur->st_);
++                    pit->second.sealed_at = 0;
++                    pit->second.punched_rows = 0;
++                }
++            };
++            remap_if_punched(to);
++            remap_if_punched(from);
++            if (auto* q4 = dynamic_cast<Qwen4*>(cur); q4 && q4_qsa_compress_active()) {
++                for (int il = 0; il < int(q4->blocks_.size()); ++il) {
++                    const auto& b = q4->blocks_[size_t(il)];
++                    if (!q4->runs(il) || b.gdn) continue;
++                    const auto info = visit(cur, Model::qwen4, from, il, 0, il);
++                    auto sit = st_it->second.slots.find(bh::slot_key(info));
++                    if (sit == st_it->second.slots.end()) continue;
++                    if (sit->second.qsa_idx_bank.sealed_blocks > 0 && b.idx_pool) {
++                        auto* pool = static_cast<float*>(cur->seq_buf(from, b.idx_pool));
++                        (void)herd::qsa_compress::reconstruct_idx_range(
++                            sit->second.qsa_idx_bank, 0, sit->second.qsa_idx_bank.sealed_blocks, pool, cur->st_);
++                    }
++                    if (sit->second.qsa_kv_bank.sealed_tokens > 0) {
++                        const auto c = q4cache(q4, b, from);
++                        (void)herd::qsa_compress::reconstruct_kv_range(
++                            sit->second.qsa_kv_bank, 0, sit->second.qsa_kv_bank.sealed_tokens,
++                            reinterpret_cast<uint8_t*>(c.k), c.ks,
++                            reinterpret_cast<uint8_t*>(c.v), c.vs, cur->st_);
++                    }
++                }
++                ck(cudaStreamSynchronize(cs(cur->st_)), "copy_seq QSA reconstruct sync");
++            }
++        }
++    }
+@@ -4068,0 +4847,19 @@ void copy_seq(Engine* e, int from, int to) {
++        if (q4_vmm_prod || q4_qsa_compress_active()) {
++            if (auto st_it = bh::states().find(cur); st_it != bh::states().end()) {
++                const auto& dst_bufs = (to == cur->bound_) ? cur->bufs_ : cur->seqs_[size_t(to)].bufs;
++                for (const auto& buf : dst_bufs) {
++                    if (auto pit = st_it->second.planes.find(buf.p); pit != st_it->second.planes.end()) {
++                        pit->second.sealed_at = 0;
++                        pit->second.punched_rows = 0;
++                    }
++                }
++                for (auto& [key, slot] : st_it->second.slots) {
++                    if (key.first != unsigned(to)) continue;
++                    slot.qwen_seg_bank.reset();
++                    slot.qsa_idx_bank.reset();
++                    slot.qsa_kv_bank.reset();
++                    slot.kv_punched_end = 0;
++                    slot.idx_punched_blocks = 0;
++                }
++            }
++        }
+@@ -4712 +5509 @@ bool plan_batch_graph(strata::poly::Engine& base, const strata::poly::Engine::Ro
+-    if (!cfg.enabled) return false;
++    if (!cfg.enabled || cfg.prefill_segment_tokens > 0 || q4_qsa_compress_active()) return false;
+
+#endif
+
+// === HERD_QWEN4_VMM_PROD, HERD_HACHI_PREFILL_SEGMENT, HERD_QSA_COMPRESS_IDX, HERD_QSA_COMPRESS_KV (STRIP_LOSER_OFF, features/turboquant-kv/tests/cuda/qwen4_state_test.cpp & .py) ===
+#if 0
+diff --git a/features/turboquant-kv/tests/cuda/qwen4_state_test.cpp b/features/turboquant-kv/tests/cuda/qwen4_state_test.cpp
+index 911974b..38c2430 100644
+--- a/features/turboquant-kv/tests/cuda/qwen4_state_test.cpp
++++ b/features/turboquant-kv/tests/cuda/qwen4_state_test.cpp
+@@ -713,0 +714,36 @@ void exercise_hachi_saw4(Qwen4& e, std::string_view spec, bool graph) {
++    if (spec == "b2_segmented_b0") {
++        // Option B2 segmented mid-prefill seal + VMM hole-punching (batch=0 single slot).
++        e.bind(0);
++        eval_chunked(e, make_seq_tokens(12288, 1), 256, false);
++        for (int32_t t : {3, 5, 2, 6}) {
++            e.eval(&t, 1, true);
++            print(read(e.logits()));
++        }
++        return;
++    }
++    if (spec == "b2_segmented_b2") {
++        // Option B2 segmented mid-prefill seal + VMM hole-punching (batch=2 multi-slot).
++        const int slots[]{1, 2};
++        e.bind(1);
++        eval_chunked(e, make_seq_tokens(12288, 1), 256, false);
++        e.bind(2);
++        eval_chunked(e, make_seq_tokens(12288, 4), 256, false);
++        e.bind(0);
++        for (int s = 0; s < 4; ++s) {
++            const int32_t f[2]{(s + 1) % 8, (s * 3 + 2) % 8};
++            e.step(slots, f, 2);
++            print(read(e.logits_of(0)));
++            print(read(e.logits_of(1)));
++        }
++        return;
++    }
++    if (spec == "qsa_compress_e2e") {
++        // QSA row-preserving compression E2E: crosses dense_limit=2051 and 16384-tok 2 MiB VMM idx_pool + KV pages.
++        e.bind(0);
++        eval_chunked(e, make_seq_tokens(17408, 2), 256, false);
++        for (int32_t t : {1, 6, 3, 5, 2}) {
++            e.eval(&t, 1, true);
++            print(read(e.logits()));
++        }
++        return;
++    }
+
+diff --git a/features/turboquant-kv/tests/cuda/qwen4_state_test.py b/features/turboquant-kv/tests/cuda/qwen4_state_test.py
+index ffb2416..640a553 100755
+--- a/features/turboquant-kv/tests/cuda/qwen4_state_test.py
++++ b/features/turboquant-kv/tests/cuda/qwen4_state_test.py
+@@ -9 +9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+-from cuda_model_paths import LAYOUTS, qwen4_model
++from cuda_model_paths import LAYOUTS, qwen4_model, write_model
+@@ -112 +112 @@ def regression_matrix(exe, model, has_yarn):
+-def run_hachi_saw4(exe, model, spec, batch, graphs, max_ctx, modules, layout="saw4k4v", **switches):
++def run_hachi_saw4(exe, model, spec, batch, graphs, max_ctx, modules, layout="saw4k4v", timeout=10, **switches):
+@@ -117 +117 @@ def run_hachi_saw4(exe, model, spec, batch, graphs, max_ctx, modules, layout="sa
+-        env=env, text=True, capture_output=True, timeout=10)
++        env=env, text=True, capture_output=True, timeout=timeout)
+@@ -342,0 +343,178 @@ def main(exe):
++def _rows_cosine(a, b):
++    ab = sum(x * y for ra, rb in zip(a, b) for x, y in zip(ra, rb))
++    aa = sum(x * x for ra in a for x in ra)
++    bb = sum(y * y for rb in b for y in rb)
++    if aa == 0.0 and bb == 0.0:
++        return 1.0
++    if aa == 0.0 or bb == 0.0:
++        return 0.0
++    return ab / ((aa ** 0.5) * (bb ** 0.5))
++
++
++def _assert_all_finite(rows, label):
++    import math
++    assert rows, (label, "empty logits")
++    for r in rows:
++        assert all(math.isfinite(x) for x in r), (label, "non-finite logit", r)
++
++
++def _qwen4_qsa128_model(path, ratio=4, top_k=2048):
++    """Synthetic mixed-state Qwen4 GGUF matching production QSA compression geometry (idx_dim=128, rope_dim=64)."""
++    import math
++    import struct
++    dim, rank, head, idx_dim = 256, 16, 256, 128
++    heads, kv, layers = 4, 2, 3
++    weights = []
++
++    def fill(name, shape, value=0.):
++        weights.append((name, shape, 0, struct.pack("<f", value) * math.prod(shape)))
++
++    def project(name, rows, cols, salt, gain=1.):
++        payload = bytearray(rows * cols * 4)
++        for r in range(rows):
++            c = (r + salt) % cols
++            struct.pack_into("<f", payload, (r * cols + c) * 4, gain)
++            struct.pack_into("<f", payload, (r * cols + (c + 3) % cols) * 4, -.31 * gain)
++        weights.append((name, (cols, rows), 0, payload))
++
++    weights.append(("token_embd.weight", (dim, 8), 0,
++                    struct.pack(f"<{dim * 8}f", *(math.sin(i * .123) + .4 * math.cos(i * .617)
++                                                  for i in range(dim * 8)))))
++    fill("per_layer_token_embd.weight", (dim, 8), .025)
++    fill("output_hc_norm.weight", (dim,), 1.)
++    fill("output_hc_down.weight", (dim, rank))
++    fill("output_hc_up.weight", (rank, dim))
++    for layer in range(layers):
++        prefix = f"blk.{layer}."
++        for branch in ("hc_attn", "hc_ffn"):
++            fill(prefix + branch + "_norm.weight", (dim,), 1.)
++            fill(prefix + branch + "_down.weight", (dim, rank))
++            fill(prefix + branch + "_up.weight", (rank, dim))
++            fill(prefix + branch + "_inject.weight", (dim, 1))
++        if layer == 1:
++            for name, rows, salt, gain in (("attn_qkv", 384, 5, .25), ("attn_gate", 128, 9, .3),
++                                           ("ssm_beta", 1, 3, .04), ("ssm_alpha", 1, 23, .04)):
++                project(prefix + name + ".weight", rows, dim, salt, gain)
++            project(prefix + "ssm_out.weight", dim, 128, 2, .08)
++            fill(prefix + "ssm_conv1d.weight", (4, 384), .25)
++            fill(prefix + "ssm_dt.bias", (1,), -.2)
++            fill(prefix + "ssm_a", (1,), -.9)
++            fill(prefix + "ssm_norm.weight", (128,), 1.)
++            project(prefix + "ple_key.weight", dim, dim, 5, .6)
++            project(prefix + "ple_value.weight", dim, dim, 13, .2)
++            for name in ("key", "query", "conv"):
++                fill(prefix + f"ple_norm_{name}.weight", (dim,), 1.)
++            fill(prefix + "ple_conv1d.weight", (2, dim), .08)
++        else:
++            project(prefix + "attn_q.weight", heads * 2 * head, dim, 3 + layer)
++            project(prefix + "attn_k.weight", kv * head, dim, 13 + layer)
++            project(prefix + "attn_v.weight", kv * head, dim, 5 + layer, .4)
++            project(prefix + "attn_output.weight", dim, heads * head, 23 + layer, .45)
++            for name in ("attn_q_norm", "attn_k_norm"):
++                fill(prefix + name + ".weight", (head,), 1.)
++            if layer == layers - 1 and ratio:
++                for name in ("q", "k"):
++                    project(prefix + f"indexer.{name}_proj.weight", idx_dim, dim, 5)
++                    fill(prefix + f"indexer.{name}_norm.weight", (idx_dim,), 1.)
++        fill(prefix + "ffn_gate_inp.weight", (dim, 1))
++        fill(prefix + "ffn_gate_inp_shexp.weight", (dim,))
++        for name, cols, rows in (("gate", dim, 32), ("up", dim, 32), ("down", 32, dim)):
++            weights.append((prefix + f"ffn_{name}_exps.weight", (cols, rows, 1), 8, bytes(cols * rows // 32 * 34)))
++            fill(prefix + f"ffn_{name}_shexp.weight", (cols, rows))
++    ple = {"ple.layers": [1], "ple.ngram_size": 2, "ple.heads_per_ngram": 1, "ple.conv_kernel": 2,
++           "embedding_length_per_layer_input": dim, "ple.eos_token_id": 0,
++           "ple.layer_multipliers": [31, 7], "ple.head_offsets": [0], "ple.head_vocab_sizes": [8]}
++    write_model(path, "qwen4exp", dim, layers, {
++        "hyper_connection.count": 1, "hyper_connection.low_rank": rank,
++        "attention.head_count": heads, "attention.head_count_kv": kv,
++        "attention.key_length": head, "attention.value_length": head,
++        "ssm.state_size": 128, "ssm.group_count": 1, "ssm.time_step_rank": 1,
++        "ssm.inner_size": 128, "ssm.conv_kernel": 4,
++        "context_length": 96, "rope.dimension_count": 64, "rope.dimension_sections": [11, 11, 10],
++        "attention.recurrent_layers": [0, 1, 0],
++        "attention.compress_ratios": [0] * (layers - 1) + [ratio],
++        "attention.indexer.head_count": 1, "attention.indexer.key_length": idx_dim, "attention.indexer.top_k": top_k,
++        **ple,
++    }, weights)
++
++
++def b2_segmented(exe):
++    with tempfile.TemporaryDirectory(dir=".") as d:
++        model = Path(d) / "b2-segmented.gguf"
++        qwen4_model(model, 4, mixed_state=True, top_k=20000)
++        # kv=2 * 128 B/tok = 256 B/tok -> 8192 tokens crosses one 2 MiB VMM page per plane (4 MiB K+V > bank).
++        b2_env = dict(
++            HERD_HACHI="1",
++            HERD_HACHI_AGGRESSIVE="1",
++            HERD_HACHI_PREFILL_SEGMENT="8192",
++            HERD_HACHI_PREFILL_TAIL="512",
++            HERD_QWEN4_VMM_PROD="1",
++        )
++        base_env = dict(HERD_HACHI="0", HERD_QWEN4_VMM_PROD="0")
++        for spec, batch, expect_rows in (("b2_segmented_b0", 0, 4), ("b2_segmented_b2", 2, 8)):
++            base_res = run_hachi_saw4(exe, model, spec, batch, False, 16384, "turboquant-kv",
++                                      timeout=60, **base_env)
++            cand_res = run_hachi_saw4(exe, model, spec, batch, False, 16384, "turboquant-kv",
++                                      timeout=60, **b2_env)
++            base_rows = parse_rows(base_res.stdout, "logits ")
++            cand_rows = parse_rows(cand_res.stdout, "logits ")
++            _assert_all_finite(base_rows, (spec, "baseline"))
++            _assert_all_finite(cand_rows, (spec, "b2_segmented"))
++            assert len(base_rows) == len(cand_rows) == expect_rows, (
++                spec, len(base_rows), len(cand_rows), expect_rows)
++            cos = _rows_cosine(base_rows, cand_rows)
++            err = rel_l2(base_rows, cand_rows)
++            released = [l for l in cand_res.stderr.splitlines()
++                        if "Qwen4 VMM cold KV released" in l and "segmented" in l]
++            assert released, (spec, "expected segmented VMM cold KV release trace", cand_res.stderr)
++            for line in released:
++                fields = line.split()
++                assert int(fields[6]) > 0, (spec, line)
++            assert cos >= 0.95 and err <= 0.35, (spec, cos, err)
++            print(f"Qwen4 B2 segmented ({spec}): cos={cos:.5f} rel_l2={err:.5f} releases={len(released)}")
++    print("Qwen4 B2 segmented PASS")
++
++
++def qsa_compress(exe):
++    with tempfile.TemporaryDirectory(dir=".") as d:
++        model = Path(d) / "qsa-compress.gguf"
++        _qwen4_qsa128_model(model, ratio=4, top_k=2048)
++        base_res = run_hachi_saw4(exe, model, "qsa_compress_e2e", 0, False, 18432, "turboquant-kv",
++                                  timeout=60, HERD_HACHI="0", HERD_QWEN4_VMM_PROD="0")
++        base_rows = parse_rows(base_res.stdout, "logits ")
++        _assert_all_finite(base_rows, ("qsa_compress_e2e", "baseline"))
++        assert len(base_rows) == 5, len(base_rows)
++
++        variants = (
++            ("idx_only", dict(HERD_QSA_COMPRESS_IDX="4", HERD_QSA_COMPRESS_SEGMENT="8192",
++                              HERD_QWEN4_VMM_PROD="1"), True, False),
++            ("kv_only", dict(HERD_QSA_COMPRESS_KV="1", HERD_QSA_COMPRESS_SEGMENT="8192",
++                             HERD_QWEN4_VMM_PROD="1"), False, True),
++            ("dual_idx_kv", dict(HERD_QSA_COMPRESS_IDX="4", HERD_QSA_COMPRESS_KV="1",
++                                 HERD_QSA_COMPRESS_SEGMENT="8192", HERD_QWEN4_VMM_PROD="1"), True, True),
++        )
++        for name, sw, expect_idx_vmm_punch, expect_kv_vmm_punch in variants:
++            res = run_hachi_saw4(exe, model, "qsa_compress_e2e", 0, False, 18432, "turboquant-kv",
++                                 timeout=60, **sw)
++            rows = parse_rows(res.stdout, "logits ")
++            _assert_all_finite(rows, ("qsa_compress_e2e", name))
++            assert len(rows) == 5, (name, len(rows))
++            cos = _rows_cosine(base_rows, rows)
++            err = rel_l2(base_rows, rows)
++            kv_rel = [l for l in res.stderr.splitlines()
++                      if "Qwen4 VMM cold KV released" in l and "QSA" in l]
++            idx_rel = [l for l in res.stderr.splitlines()
++                       if "Qwen4 VMM QSA idx_pool released" in l]
++            if expect_idx_vmm_punch:
++                assert idx_rel, (name, "expected QSA VMM idx_pool release trace", res.stderr)
++                for line in idx_rel:
++                    assert int(line.split()[6]) > 0, (name, line)
++            if expect_kv_vmm_punch:
++                assert kv_rel, (name, "expected QSA VMM cold KV release trace", res.stderr)
++                for line in kv_rel:
++                    assert int(line.split()[6]) > 0, (name, line)
++            assert cos >= 0.95 and err <= 0.35, (name, cos, err)
++            print(f"Qwen4 QSA compress ({name}): cos={cos:.5f} rel_l2={err:.5f} kv_rel={len(kv_rel)} idx_rel={len(idx_rel)}")
++    print("Qwen4 QSA compress PASS")
++
++
+@@ -344 +522 @@ if __name__ == "__main__":
+-    if len(sys.argv)>2 and sys.argv[2]=="--cold-vmm":
++    if len(sys.argv) > 2 and sys.argv[2] == "--cold-vmm":
+@@ -345,0 +524,4 @@ if __name__ == "__main__":
++    elif len(sys.argv) > 2 and sys.argv[2] == "--b2-segmented":
++        b2_segmented(sys.argv[1])
++    elif len(sys.argv) > 2 and sys.argv[2] == "--qsa-compress":
++        qsa_compress(sys.argv[1])
+
+#endif
