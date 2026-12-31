@@ -23,7 +23,7 @@ consolidation of `PolyStrataHerd`.
 | Retained runtime / functional / diagnostic switches | 113 |
 | Retired whole source/header files archived (`whole-files/`) | 12 |
 | Verbatim inline variant bundles archived (`inline-variants/`) | 6 |
-| Switch-coupled unwired tests archived (`retired-tests/`) | 347 |
+| Switch-coupled unwired tests archived (`retired-tests/`) | 502 |
 | Archive coverage of collapsed env vars | `446/446` |
 
 ### Adjudication Action Breakdown
@@ -55,7 +55,7 @@ materials/stripped-perf-variants/
 │   ├── grouped-moe/
 │   ├── leapquant-v3/
 │   └── turboquant-kv/
-└── retired-tests/            # 347 switch-coupled unwired historical wave tests
+└── retired-tests/            # 502 switch-coupled unwired historical wave tests
 ```
 
 ## Archived Whole Files (`whole-files/`)
@@ -97,7 +97,7 @@ under `// === <VAR_NAME> (<ACTION>, <ORIGINAL_PATH>:<LINE>) ===` markers.
 | `grouped-moe` | 258 |
 | `leapquant-v3` | 37 |
 | `turboquant-kv` | 50 |
-| **Total** | **347** |
+| **Total** | **502** |
 
 ## Critical Hardware-Hazard & Regression Warnings
 
@@ -154,3 +154,7 @@ cross-file accessors `seam_trace_enabled()`, `debug_trace_enabled()`, `dspark_tr
 ### `KEEP_DIAG_TRACE` (33)
 
 `HERD_ALLOW_IMMA_WITH_DUMP`, `HERD_BATCH_COPY_GRAPH_TRACE`, `HERD_BATCH_COPY_TRACE`, `HERD_DEBUG`, `HERD_DSPARK_TRACE`, `HERD_MUSA_AUDIT_LMEM`, `HERD_MUSA_B2_TOP2_DIAG`, `HERD_MUSA_B2_TOP2_POS`, `HERD_MUSA_BGEN_PROF`, `HERD_MUSA_BGEN_TRACE`, `HERD_MUSA_LAYER_DUMP_POS`, `HERD_MUSA_MTP_TOPK_DIAG`, `HERD_MUSA_PACKED_HOST_PROF`, `HERD_MUSA_PROFILE_DRW2B`, `HERD_MUSA_PROFILE_GDN`, `HERD_MUSA_PROFILE_GDN_STEP`, `HERD_MUSA_PROFILE_GR`, `HERD_MUSA_PROFILE_GR_GRAPH`, `HERD_MUSA_PROFILE_QSA`, `HERD_MUSA_PROFILE_STAGE`, `HERD_MUSA_WIN_TRACE`, `HERD_RESIDENT_TRIM_TRACE`, `HERD_ROCM_TP3_DEBUG_AR_FP32`, `HERD_ROCM_TP3_GRAPH_LOG`, `HERD_ROCM_TP3_KL_CAUSAL_PROBE`, `HERD_ROCM_TP3_LOG_LAYER_HASH`, `HERD_ROCM_TP3_PP_WALL`, `HERD_ROCM_TP3_VERIFY_PROF`, `HERD_SEAM_TRACE`, `HERD_TP3_DUMP_LOGITS_PATH`, `HERD_TP3_PP_PROF`, `HERD_TURBOQUANT_DIAG_Q8`, `HERD_TURBOQUANT_DIAG_V`
+
+## Pass 2 Wave 1 Archive Update
+
+Archived 0 additional unwired historical `musa_wave_*`/`rocm_wave_*` tests (breakdown: {}) while retaining CMake-wired tests, `tools/`-referenced tests (`musa_wave_cdm15d_u3_vgpr_red_test.py`), `5ec0cff` regression tests, and the 3 active `imma_gr_u4_asym` tests. Total `retired-tests/` entries: **502** (also cleaned 39 orphan `.pyc` files).

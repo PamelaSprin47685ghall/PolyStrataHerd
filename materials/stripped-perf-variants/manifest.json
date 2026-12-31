@@ -20,7 +20,7 @@
     },
     "whole_files_archived": 12,
     "inline_bundles_archived": 6,
-    "retired_tests_archived": 347,
+    "retired_tests_archived": 502,
     "archive_coverage": "446/446"
   },
   "whole_files": [
@@ -3463,6 +3463,1246 @@
       "sha256": "e63dbc473cf691a661a0e33709a099edd98ba17211831669f7b8e458e49f186a",
       "bytes": 105213,
       "lines": 2478
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_b2_top2_diag_branch_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_b2_top2_diag_branch_test.py",
+      "feature": "grouped-moe",
+      "sha256": "44726ab1338460e12fd339f5be2bada8af548924e61c1b8e5f9dd9a57295e202",
+      "bytes": 12207,
+      "lines": 308
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_b2_top2_diag_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_b2_top2_diag_test.py",
+      "feature": "grouped-moe",
+      "sha256": "d21a1a716010b1ea3351d490c0ad4872931b5bad3ad84654ef8463f77e21380b",
+      "bytes": 15592,
+      "lines": 390
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_cdm15c_gdn_192cta_eh1pass_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_cdm15c_gdn_192cta_eh1pass_test.py",
+      "feature": "grouped-moe",
+      "sha256": "dfd349e7fc25b2441ac1aa4c284dde12514b0feda1cf7f1a64b4090ce10cc0b2",
+      "bytes": 117696,
+      "lines": 2636
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_cdm9b_host_drbt_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_cdm9b_host_drbt_test.py",
+      "feature": "grouped-moe",
+      "sha256": "6410befdd5bf3c9925f4e4c8b999ccf331f8c1efc0b247943357f2b2250155b0",
+      "bytes": 54349,
+      "lines": 1309
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_cdm9f_u4_vgpr48_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_cdm9f_u4_vgpr48_test.py",
+      "feature": "grouped-moe",
+      "sha256": "a8e4bf17e99de1f493b5cc40874b5a08b0e2a524fbc5a8c77a0a5b5e56ee7ac2",
+      "bytes": 74277,
+      "lines": 1593
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_closeout_adversarial_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_closeout_adversarial_test.py",
+      "feature": "grouped-moe",
+      "sha256": "b11ec9afa62388dad7d0d929779bce4b96a016494ff5b530532c8b204c0f15dc",
+      "bytes": 29240,
+      "lines": 645
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_d1_quantrow_r2_byval_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_d1_quantrow_r2_byval_test.py",
+      "feature": "grouped-moe",
+      "sha256": "384e3505ce353a2d4d04e6f06d4d470c03fd66ced19dfa6e80060053cf779051",
+      "bytes": 14973,
+      "lines": 388
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_draft_rows_device_guard_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_draft_rows_device_guard_test.py",
+      "feature": "grouped-moe",
+      "sha256": "e264e07cd407dce10ca364f2978bf360b9b1c3700aae9b9ac20b73e80eecf4b3",
+      "bytes": 7644,
+      "lines": 187
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_ehconcat_crash_falsify_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_ehconcat_crash_falsify_test.py",
+      "feature": "grouped-moe",
+      "sha256": "4c9d5eeac1d2cc7cb5e894088cd48431b905269d22558f04fc10e762072c47a0",
+      "bytes": 22400,
+      "lines": 462
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_f_roofline_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_f_roofline_test.py",
+      "feature": "grouped-moe",
+      "sha256": "03d58f0dc77b17e8756754bb52255ff2d6bcd2d652cc7b844a8a4ba0395ba3b0",
+      "bytes": 14758,
+      "lines": 322
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_g_mega_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_g_mega_test.py",
+      "feature": "grouped-moe",
+      "sha256": "ca8f963b3d640fda557ed3e9f383d659c18ebd10e78b04b59213dcfb2ef5fa06",
+      "bytes": 17192,
+      "lines": 375
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_h_l2_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_h_l2_test.py",
+      "feature": "grouped-moe",
+      "sha256": "eb118196124bda0d883dfd2816cca0f6a60eaa4e6745102c1ee5625b71ea0086",
+      "bytes": 13704,
+      "lines": 303
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_l1a_hc_router_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_l1a_hc_router_test.py",
+      "feature": "grouped-moe",
+      "sha256": "f4f2241b1b432541448922c0a7fad5173c189260694f4726f89f3c0b54619177",
+      "bytes": 102941,
+      "lines": 2108
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_l1b_moe_u3_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_l1b_moe_u3_test.py",
+      "feature": "grouped-moe",
+      "sha256": "2efc553e133737f97e965da7b7309e3797e093fb4e75a7f49bb6e0c8dc82daa6",
+      "bytes": 74884,
+      "lines": 1685
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_l2a_nukes_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_l2a_nukes_test.py",
+      "feature": "grouped-moe",
+      "sha256": "c721667949c11040270886d8439880b0954b504bd4b3feec2e0b2fa3aff0caf0",
+      "bytes": 58668,
+      "lines": 1210
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10a3_192cta_gr64_router3k_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10a3_192cta_gr64_router3k_test.py",
+      "feature": "grouped-moe",
+      "sha256": "1f2a41f14ee42d36af4f8cf061efdd010daf675947e72db78fe34c245528e244",
+      "bytes": 127425,
+      "lines": 2576
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10a4_u3r4_wo4_3kb_drw2_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10a4_u3r4_wo4_3kb_drw2_test.py",
+      "feature": "grouped-moe",
+      "sha256": "c36d175badecd866f92b8759f5537cdabaa0cd47c9db50497af115c0ec37c828",
+      "bytes": 127075,
+      "lines": 2679
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10b1_u3_main_only_split_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10b1_u3_main_only_split_test.py",
+      "feature": "grouped-moe",
+      "sha256": "728fd3ef8ab50fd09ef4e5ef5a1a796db454f668ce9a413bfa8f212b10bd485b",
+      "bytes": 98917,
+      "lines": 2181
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10b2_registry_composite_key_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10b2_registry_composite_key_test.py",
+      "feature": "grouped-moe",
+      "sha256": "0e282fa42d94db4089dfd76f9178468d85690f16ddd2b7b7d942ce74739e0e26",
+      "bytes": 95888,
+      "lines": 2308
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10b2b_u3_dedup_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10b2b_u3_dedup_test.py",
+      "feature": "grouped-moe",
+      "sha256": "ccdcad22c52110da6da6eb21c9b2c8380af8195b5983e5ef07a73f503fab8cad",
+      "bytes": 82062,
+      "lines": 1642
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10c_packed_p0_wlen_fix_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10c_packed_p0_wlen_fix_test.py",
+      "feature": "grouped-moe",
+      "sha256": "60bb4e7e6e835a28b3848861463cffafb4b0c9caf7b929c4323442f064e3d544",
+      "bytes": 87137,
+      "lines": 1800
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10g_lmhead_r8_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10g_lmhead_r8_test.py",
+      "feature": "grouped-moe",
+      "sha256": "804e2d94983e5691d962b28d175d3624ca4e9b6a8de4c0be22b5e281946e3fee",
+      "bytes": 101601,
+      "lines": 2091
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10h_gr_up_r8_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10h_gr_up_r8_test.py",
+      "feature": "grouped-moe",
+      "sha256": "3be696159ed4d02f53f6f2d5347b9f2072caf92423d1280b6db11322f5ed5c53",
+      "bytes": 94950,
+      "lines": 2086
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10i_defer_head_need_own_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10i_defer_head_need_own_test.py",
+      "feature": "grouped-moe",
+      "sha256": "d9b45975d15cd3c1016cc81c9b61f3c70181c723bc47867b758f1153d2e346cf",
+      "bytes": 91317,
+      "lines": 1918
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10m3_u3_down_noalias_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10m3_u3_down_noalias_test.py",
+      "feature": "grouped-moe",
+      "sha256": "fcfa589356ff8e994b80fe7e099060e368d04e26eb0ad83537bd981767f4537c",
+      "bytes": 91577,
+      "lines": 2051
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10r1a_r3a_moe_lpt_and_evdr_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10r1a_r3a_moe_lpt_and_evdr_test.py",
+      "feature": "grouped-moe",
+      "sha256": "17b2133da07aeac802c62620c2e510b469c9e828b3a991638ad5e61428a1743a",
+      "bytes": 122603,
+      "lines": 2800
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m10t1_vgpr64_gr_qsa_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m10t1_vgpr64_gr_qsa_test.py",
+      "feature": "grouped-moe",
+      "sha256": "cfae72df4201ace055bf69441cd22af028c2a0f4c1136aec5706d47112436063",
+      "bytes": 102101,
+      "lines": 2315
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m1_o09_gu_pingpong_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m1_o09_gu_pingpong_test.py",
+      "feature": "grouped-moe",
+      "sha256": "9df17d439e1e9ae85dfa27a497380bf49ff3cbb243e77c1357c732a0e8b1748a",
+      "bytes": 58158,
+      "lines": 1329
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m2_o09b_gu_reg48_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m2_o09b_gu_reg48_test.py",
+      "feature": "grouped-moe",
+      "sha256": "02769765ce088e1287bfa71aed3f9f43eedab22b718071592a94441ef41e1489",
+      "bytes": 75088,
+      "lines": 1765
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m2_o20_router64_and_o10b_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m2_o20_router64_and_o10b_test.py",
+      "feature": "grouped-moe",
+      "sha256": "b53958cd16c0575cee98a66cc9b769648eb8f33c028b7c72dc917573cdcc004d",
+      "bytes": 104649,
+      "lines": 2170
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m3_smem_3kb_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m3_smem_3kb_test.py",
+      "feature": "grouped-moe",
+      "sha256": "8651263c2ccc2f818c53bfd86ff542b9c623e03c5d4a5a1c1e66221ce5edcbae",
+      "bytes": 131150,
+      "lines": 2966
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m5a1_b2_zero_bubbles_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m5a1_b2_zero_bubbles_test.py",
+      "feature": "grouped-moe",
+      "sha256": "1c495382ba4eca0822efb09c56c0f4c17117f2d67b9bf68cae9add1fe13371c5",
+      "bytes": 103782,
+      "lines": 2057
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m5a2_r2_smem3k_cliff_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m5a2_r2_smem3k_cliff_test.py",
+      "feature": "grouped-moe",
+      "sha256": "12fb7abd0779f97711864de22961077e67cb6fbec64bda9774ed12f80ae6803b",
+      "bytes": 127194,
+      "lines": 2613
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m5a3_router3k_and_qsa_split_step_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m5a3_router3k_and_qsa_split_step_test.py",
+      "feature": "grouped-moe",
+      "sha256": "560faf9e8dc6290c50f38ad7b00eb39486a22b9f505d6bac278183999c153321",
+      "bytes": 100145,
+      "lines": 2150
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m7a_vgpr48_and_gr_r4_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m7a_vgpr48_and_gr_r4_test.py",
+      "feature": "grouped-moe",
+      "sha256": "a3d858ccc94d79503ad9560afb72441f167f11637acccc08a522a4815cbb6be9",
+      "bytes": 140801,
+      "lines": 2722
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m8a1_u4_experts_vgpr64_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m8a1_u4_experts_vgpr64_test.py",
+      "feature": "grouped-moe",
+      "sha256": "3bbe35c7a3837ab7c4ec2d1d41d45d0f5cf8a5f867a5be7e0701057977b38a83",
+      "bytes": 120635,
+      "lines": 2541
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_m8a2_repack_vgpr64_and_m6c_weak_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_m8a2_repack_vgpr64_and_m6c_weak_test.py",
+      "feature": "grouped-moe",
+      "sha256": "af6d763d6c6b258a60aa793b9dbb3afae0300a2c8a9e0f4994497bf95604fb41",
+      "bytes": 135800,
+      "lines": 3008
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_n11_gr_up_and_fw512_exact_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_n11_gr_up_and_fw512_exact_test.py",
+      "feature": "grouped-moe",
+      "sha256": "54ddb9b0dfdf8a3263284199e2a11be39b25379f3207d3b2400c6991639ba179",
+      "bytes": 25716,
+      "lines": 531
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_n27_packed_room_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_n27_packed_room_test.py",
+      "feature": "grouped-moe",
+      "sha256": "cc9da601ab2fc3f1b9e793a717b73ae729ad5917e23d038892ac398a850130d6",
+      "bytes": 5683,
+      "lines": 142
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_n28_compact_u8_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_n28_compact_u8_test.py",
+      "feature": "grouped-moe",
+      "sha256": "7356805b7f120602560fceb5b5856cd0b3cb98ae74d603bd6051faa9a79521b4",
+      "bytes": 6975,
+      "lines": 164
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_n4a_drbt_zero_copy2_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_n4a_drbt_zero_copy2_test.py",
+      "feature": "grouped-moe",
+      "sha256": "73006300ec38ba5038e9ed2cf6ad6face7b8e07867fec950184b390149a505df",
+      "bytes": 46035,
+      "lines": 971
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_n7_u3_moe_2cluster_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_n7_u3_moe_2cluster_test.py",
+      "feature": "grouped-moe",
+      "sha256": "6ff71a39cc71d692d3ac828cfc72dc22614d1851a780eaab74cd22ed054f495f",
+      "bytes": 8928,
+      "lines": 241
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_n8_r8_epilogue_and_g0df_slot_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_n8_r8_epilogue_and_g0df_slot_test.py",
+      "feature": "grouped-moe",
+      "sha256": "46bd2b39d9ad84c6cde7b2b4648261fe961a6b70c92fb30b395794228b5e6719",
+      "bytes": 20265,
+      "lines": 533
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_n9_u3_gu_proj_split_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_n9_u3_gu_proj_split_test.py",
+      "feature": "grouped-moe",
+      "sha256": "a2a40bbc53c8a5ea4d02b3a7a31df902e03569938f9eb1ae70370b6a7fdc90a0",
+      "bytes": 23822,
+      "lines": 567
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_n9b_down_single_tile_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_n9b_down_single_tile_test.py",
+      "feature": "grouped-moe",
+      "sha256": "a382352212b58ea46243c7b32c3ab4051d9a150186ce0ed07a9a4e955f5f9dde",
+      "bytes": 20358,
+      "lines": 480
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_o20_streamrot_harness_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_o20_streamrot_harness_test.py",
+      "feature": "grouped-moe",
+      "sha256": "24e9b0a3e0aaa3ef24a561960fa7f4e29cffcbc07711e5d38cb1a56aa81f171f",
+      "bytes": 13623,
+      "lines": 325
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_o5_zerosync_down_combine_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_o5_zerosync_down_combine_test.py",
+      "feature": "grouped-moe",
+      "sha256": "e16fbdb3879536e20055cb279caa8ee25714dd1c12a743ef000cdcb538ea2c00",
+      "bytes": 9004,
+      "lines": 194
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_sym_cleanup_idempotent_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_sym_cleanup_idempotent_test.py",
+      "feature": "grouped-moe",
+      "sha256": "d93dbde5542730bf1eb052c808f63c37f911a4f6023dd95ae58d652676a8583e",
+      "bytes": 9140,
+      "lines": 237
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x18a_moe_r16_and_lmhead16_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x18a_moe_r16_and_lmhead16_test.py",
+      "feature": "grouped-moe",
+      "sha256": "6f7b534baee4a888563d541a0cec38bdb14e160e4315776c349480747fa9a402",
+      "bytes": 41460,
+      "lines": 1016
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x18b_b16_true_r16_packed_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x18b_b16_true_r16_packed_test.py",
+      "feature": "grouped-moe",
+      "sha256": "2fc7612659499db0266f5209c5b4a86292d0f5697bbe943406e14ce27f509164",
+      "bytes": 38514,
+      "lines": 881
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x20a_drw2b_2bank_and_dparity8_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x20a_drw2b_2bank_and_dparity8_test.py",
+      "feature": "grouped-moe",
+      "sha256": "eab0d2d550fdbf428a2b4c84007c7fbb9896d84791431caeb0151217d44211a2",
+      "bytes": 28930,
+      "lines": 673
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x20b_gdn_ple_seqs8_dparity_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x20b_gdn_ple_seqs8_dparity_test.py",
+      "feature": "grouped-moe",
+      "sha256": "c86de00ba2ccc2417276977affc95b6ec47acb6ccd4a7144eafb50eb31f7e840",
+      "bytes": 65109,
+      "lines": 1468
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x20c_gdn_seqs4_4cluster_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x20c_gdn_seqs4_4cluster_test.py",
+      "feature": "grouped-moe",
+      "sha256": "30097716892238e4bd8ce094b4f5f5b39965a7309bc2ab3ab689f0d9bcb5e722",
+      "bytes": 47961,
+      "lines": 1136
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x21b_u3_dedup_vgpr64_r16_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x21b_u3_dedup_vgpr64_r16_test.py",
+      "feature": "grouped-moe",
+      "sha256": "670e34fe2056009f94f812d3ecb1968049a48f17531dd3d4e477380c3abc9350",
+      "bytes": 46240,
+      "lines": 1086
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x28a_fastquant_6144_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x28a_fastquant_6144_test.py",
+      "feature": "grouped-moe",
+      "sha256": "b8c4c7dd33c425e47c8ce36aadf806865ae00ce29501f72b77816a4b7da3b4d0",
+      "bytes": 52887,
+      "lines": 1203
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x2_lmhead_zerosync_0shfl_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x2_lmhead_zerosync_0shfl_test.py",
+      "feature": "grouped-moe",
+      "sha256": "f32548f8ae3433d4bb74ef8aaabf29b3ee540f955a8aaf66e6828080d6284afa",
+      "bytes": 118876,
+      "lines": 2284
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x2_moe_gr_zero_shfl_sfu_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x2_moe_gr_zero_shfl_sfu_test.py",
+      "feature": "grouped-moe",
+      "sha256": "c225ecdedcd8101bc87e68363ac7eecb970c46610afbacfdf7d90dc901bf3ebf",
+      "bytes": 79813,
+      "lines": 1948
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x2_qsa_prep_zero_ballot_shfl_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x2_qsa_prep_zero_ballot_shfl_test.py",
+      "feature": "grouped-moe",
+      "sha256": "6cab8eb011e60e06d1c0f1c2593beafe22ec932f08557ab7c30f700d0de74c5f",
+      "bytes": 76016,
+      "lines": 1810
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x30d_gdn_conv_vgpr64_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x30d_gdn_conv_vgpr64_test.py",
+      "feature": "grouped-moe",
+      "sha256": "e4c8a493e1a360e958d094a8fc22e34ba363b944b850b16b0195d1833dc80094",
+      "bytes": 43959,
+      "lines": 1020
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x31d_gdn_conv_blocksum_vgpr64_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x31d_gdn_conv_blocksum_vgpr64_test.py",
+      "feature": "grouped-moe",
+      "sha256": "13c05829d403a5417888d4224f65d20e8fb7221b41da85401ee4e745060c6c70",
+      "bytes": 45822,
+      "lines": 1159
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x32a_u3_4cluster_ldg_safe_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x32a_u3_4cluster_ldg_safe_test.py",
+      "feature": "grouped-moe",
+      "sha256": "808d9a458aa7c0a02845ed0f408b96226bc8215a14e77be218855e9e9af2e27c",
+      "bytes": 56319,
+      "lines": 1220
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x33a_profile_drw2b_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x33a_profile_drw2b_test.py",
+      "feature": "grouped-moe",
+      "sha256": "5f497379768bc28a469326b2c4a62a9753c615c8a9b43b15f6f88201aad1b487",
+      "bytes": 74550,
+      "lines": 1613
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x38_1_subr4_gu_v48_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x38_1_subr4_gu_v48_test.py",
+      "feature": "grouped-moe",
+      "sha256": "f88b4109c4ca9f2080282e3405195ce6898d59c12b78d3500657a6129889d1fb",
+      "bytes": 41308,
+      "lines": 929
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x38_4_u4_gdn_scale_pokayoke_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x38_4_u4_gdn_scale_pokayoke_test.py",
+      "feature": "grouped-moe",
+      "sha256": "c34e7b8920eb0ca74ade8b46a3729627c15a3dbb819a02b2a468e80750334620",
+      "bytes": 41532,
+      "lines": 768
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x3_dev_embed_drw3_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x3_dev_embed_drw3_test.py",
+      "feature": "grouped-moe",
+      "sha256": "589c19b0f5d4c706f4e9c824e8725f563f6f16f7337be9eefc46b5e88535f01d",
+      "bytes": 152058,
+      "lines": 3239
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x41_gdn_slc_0spill_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x41_gdn_slc_0spill_test.py",
+      "feature": "grouped-moe",
+      "sha256": "d624273e5b49740d992eef9eb0bb935515bfe909cf9d958fffe0549df9f530d4",
+      "bytes": 83386,
+      "lines": 1831
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x41_u3_auto_and_b2_wlen3_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x41_u3_auto_and_b2_wlen3_test.py",
+      "feature": "grouped-moe",
+      "sha256": "cad83ac3df128777088ded462d47d1edd3d8302891793857aedf3983cfec73ad",
+      "bytes": 99968,
+      "lines": 2280
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x43_imma_output_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x43_imma_output_default_test.py",
+      "feature": "grouped-moe",
+      "sha256": "7eb1ee551762387dfd42a841c4614ec79e8c8627ad3af87e6899aeaf2f06c82d",
+      "bytes": 10308,
+      "lines": 244
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x43_imma_u4_dense_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x43_imma_u4_dense_default_test.py",
+      "feature": "grouped-moe",
+      "sha256": "84318e87dd2cf8a8d4155359b17b0be8adb9e98e7286c59bbce009857d820b5c",
+      "bytes": 10711,
+      "lines": 252
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x43_profile_gr_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x43_profile_gr_default_test.py",
+      "feature": "grouped-moe",
+      "sha256": "b2c70fae3fa6a3fd86d06dff4d05eb0c67cde73de247327a1daca5e5d53075b3",
+      "bytes": 19349,
+      "lines": 455
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x44_diag_xn_checksum_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x44_diag_xn_checksum_test.py",
+      "feature": "grouped-moe",
+      "sha256": "976b2ee12ea42bac432a794b4b8c78889ee28035a05dbe76d016a3be30a09a94",
+      "bytes": 10260,
+      "lines": 279
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x44_down_r2_prequant_h_race_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x44_down_r2_prequant_h_race_test.py",
+      "feature": "grouped-moe",
+      "sha256": "79b9936027884951bd17dc863b3e40e43151e65e0d177f1fb36956f5ef639cde",
+      "bytes": 5455,
+      "lines": 128
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x44_rows3_input_offset_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x44_rows3_input_offset_test.py",
+      "feature": "grouped-moe",
+      "sha256": "ae618677b49aac6adffc26b4ce9d2b35cc267ef6b9f540d8a80d2656919d35f4",
+      "bytes": 7882,
+      "lines": 186
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x4_dp2_reserve_mib_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x4_dp2_reserve_mib_test.py",
+      "feature": "grouped-moe",
+      "sha256": "df9ebe1da638223f49c0914e84245b2be990453cc6418b0d351e5dd85b3ed1f7",
+      "bytes": 44676,
+      "lines": 1040
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x56_gdn_rows34_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x56_gdn_rows34_test.py",
+      "feature": "grouped-moe",
+      "sha256": "3651ea256ad56fa543eabf2d48f38d69c20bdb596ef1c47e1402d1fc476c5ddd",
+      "bytes": 16754,
+      "lines": 367
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x56_o12_asym_r2_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x56_o12_asym_r2_test.py",
+      "feature": "grouped-moe",
+      "sha256": "6713a9a2a50e9cd28108eaa6f9e718feb15aaa7cfa42877817d0699d6b619846",
+      "bytes": 25489,
+      "lines": 615
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x56_o23_attn_overhaul_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x56_o23_attn_overhaul_test.py",
+      "feature": "grouped-moe",
+      "sha256": "07b4eca7003892de979821498ff86c8ac3831e8a71f112e762d5274b40038b8a",
+      "bytes": 22361,
+      "lines": 594
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x56_o23_experts_rows34_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x56_o23_experts_rows34_test.py",
+      "feature": "grouped-moe",
+      "sha256": "abe324a403c5453ea664de7ee8c00430d0b5c57a00acea99b2feecf634320723",
+      "bytes": 26460,
+      "lines": 677
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x56_o23_repack_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x56_o23_repack_test.py",
+      "feature": "grouped-moe",
+      "sha256": "34072e7ecad76ac5405b5ad1b774300e7421f29d145e0f7e9c98c2f23d04d03d",
+      "bytes": 23493,
+      "lines": 633
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x56_wlen4_gpu0_draft_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x56_wlen4_gpu0_draft_test.py",
+      "feature": "grouped-moe",
+      "sha256": "273b8aa41746de904d6cd10deee853ce39d076316144bed1d964c8c3e3264588",
+      "bytes": 9640,
+      "lines": 220
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x58_pingpong_multisnap_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x58_pingpong_multisnap_test.py",
+      "feature": "grouped-moe",
+      "sha256": "578a871d8ea7e4ef151eb01ff6e3009b6b6139e455129460c4480fa445769ea4",
+      "bytes": 6700,
+      "lines": 161
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x63_drw2s2_k4_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x63_drw2s2_k4_test.py",
+      "feature": "grouped-moe",
+      "sha256": "98b81de9792d47b1ed39a5b10baf5aea079db83025a6717957ea2b8c978b51a9",
+      "bytes": 4821,
+      "lines": 101
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x65_compact_draft_lmhead_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x65_compact_draft_lmhead_test.py",
+      "feature": "grouped-moe",
+      "sha256": "031a83de07474f21f6436b2e441710450454d16df93b0d87b96ce565bdf4039b",
+      "bytes": 11372,
+      "lines": 260
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x65_true_imma_kl_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x65_true_imma_kl_test.py",
+      "feature": "grouped-moe",
+      "sha256": "2733c6172af7e977df57b6e37dd9cc207e616970a08f1a3ac77e760167d59d25",
+      "bytes": 4856,
+      "lines": 119
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x68_conf_mtp_gate_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x68_conf_mtp_gate_test.py",
+      "feature": "grouped-moe",
+      "sha256": "1a1e61bf00fd5a0bb08052f7ab9763c8c11394900c6c1d2d45a0a9de9b64b0d9",
+      "bytes": 5610,
+      "lines": 124
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x7a_route_top8_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x7a_route_top8_test.py",
+      "feature": "grouped-moe",
+      "sha256": "fc7438e7ca8b0d5e71200c32ea6fe07d3718baee88d81c8e3fdbf61ee59c3c82",
+      "bytes": 80059,
+      "lines": 2018
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x8b1_lmhead_r4_moe_h512_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x8b1_lmhead_r4_moe_h512_test.py",
+      "feature": "grouped-moe",
+      "sha256": "ca42fc67171f53ce6203505cf1b5a9c4e93d2d7c2677f6b7788828c3f9aca0e8",
+      "bytes": 117021,
+      "lines": 2608
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave_x9a_vgpr48_and_gr_prep_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave_x9a_vgpr48_and_gr_prep_test.py",
+      "feature": "grouped-moe",
+      "sha256": "9c18c404082a157586eec1816d1e1146a1741fcea9de5959c12e27f082cf5847",
+      "bytes": 140487,
+      "lines": 3057
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r10a_moe_r16_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r10a_moe_r16_test.py",
+      "feature": "grouped-moe",
+      "sha256": "d54724079f99aeb66a78d4ee5181cdfb14b07132bb042790612f1f5d85a24fce",
+      "bytes": 67910,
+      "lines": 1561
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r10c_mixed_repack_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r10c_mixed_repack_test.py",
+      "feature": "grouped-moe",
+      "sha256": "a26d4847d308f036cee80b372a32768ce87048612c84c42dca61630fb15ecde6",
+      "bytes": 75776,
+      "lines": 1626
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r13b_moe_r16_branchless_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r13b_moe_r16_branchless_test.py",
+      "feature": "grouped-moe",
+      "sha256": "b79232c92774ac17a3bb1f3421d4d09390f98c9a60b7696d7d5728216c8467c1",
+      "bytes": 75212,
+      "lines": 1713
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r14c_gr_down_r8_2pass_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r14c_gr_down_r8_2pass_test.py",
+      "feature": "grouped-moe",
+      "sha256": "ecf6a4f98a123a4fde1f0b9a730c4885cbd2f8a3b78c5281f872cb1c7a9e9e38",
+      "bytes": 84569,
+      "lines": 1752
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r15b_moe_r16_early_exit_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r15b_moe_r16_early_exit_test.py",
+      "feature": "grouped-moe",
+      "sha256": "e0b1640a1aad4b76eb27d30d22c5353e04398dfb1ee4f7dacc8fa89a10e0ff72",
+      "bytes": 94008,
+      "lines": 2081
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r17cf_mixed_and_router_lds16k_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r17cf_mixed_and_router_lds16k_test.py",
+      "feature": "grouped-moe",
+      "sha256": "7a595157761d426c6321db131d62c310f23d35adc713dae04ec02c5e03e87273",
+      "bytes": 145435,
+      "lines": 3213
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r17eg_lmhead_and_wo_vgpr_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r17eg_lmhead_and_wo_vgpr_test.py",
+      "feature": "grouped-moe",
+      "sha256": "ef5fbb3ec0041d74674368b3824690a8b98f0e8110f57268fe94a6761cf5b08e",
+      "bytes": 87508,
+      "lines": 2114
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r19_b2a_gr_and_mixed_r24_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r19_b2a_gr_and_mixed_r24_test.py",
+      "feature": "grouped-moe",
+      "sha256": "5f91f052a1d9323a90c2ff5f6e6c12a6d24c144b53e75160193be4afc8065009",
+      "bytes": 122351,
+      "lines": 2442
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r20_wo_r16_and_i8_amax_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r20_wo_r16_and_i8_amax_test.py",
+      "feature": "grouped-moe",
+      "sha256": "c22bc6c3158d3eda2db260fa52397c69dc0d4a9a0d72ff5cc656ca74ac5c5e17",
+      "bytes": 127466,
+      "lines": 2732
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r21b_tp3_geometry_kernels_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r21b_tp3_geometry_kernels_test.py",
+      "feature": "grouped-moe",
+      "sha256": "e27d3a23d7b2116027ac7ce0a22b7e4a62349a00390a10ca023d4a91cb801ad6",
+      "bytes": 145386,
+      "lines": 3214
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r2a_imma_hip_compat_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r2a_imma_hip_compat_test.py",
+      "feature": "grouped-moe",
+      "sha256": "7a114ba0095b0a969b1fc8ffc1b63a47b9baac79b0a0ce306f71c6533802ae75",
+      "bytes": 72891,
+      "lines": 1592
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r3b_fill_cache_guard_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r3b_fill_cache_guard_test.py",
+      "feature": "grouped-moe",
+      "sha256": "e785f0c76e7eef832c06ec00d2f435d4ef5946b93b563f316b11208d9661f764",
+      "bytes": 49783,
+      "lines": 1155
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r3c_rdna2_mtp_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r3c_rdna2_mtp_test.py",
+      "feature": "grouped-moe",
+      "sha256": "4ca00be733ca60455c610a0c496f2c0b6a3bb876538480e1c18cc0175b8653f5",
+      "bytes": 84236,
+      "lines": 1942
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r4_gdn_o07_and_inline_parity_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r4_gdn_o07_and_inline_parity_test.py",
+      "feature": "grouped-moe",
+      "sha256": "345ea489bb2b6da79279d01f7b46472542adc5870d06ab9da8da873d313f3a3e",
+      "bytes": 76122,
+      "lines": 1661
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r7_dense_r8r16_and_router_r16_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r7_dense_r8r16_and_router_r16_test.py",
+      "feature": "grouped-moe",
+      "sha256": "a148b3e0a55f9707b4bf40e752600d49cd78f09f75f58dfd063ac6cc8272365a",
+      "bytes": 89991,
+      "lines": 1877
+    },
+    {
+      "original_path": "features/grouped-moe/tests/rocm_wave_r9b_gr_r16_and_lmhead_moe_isa_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/rocm_wave_r9b_gr_r16_and_lmhead_moe_isa_test.py",
+      "feature": "grouped-moe",
+      "sha256": "d6a5215c55765d76363ad3d98a92bc3e8b2eb7b5d79f1325eb537a6a429d0328",
+      "bytes": 93093,
+      "lines": 2074
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_cdm9a_gdn_zero_priv_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_cdm9a_gdn_zero_priv_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "f9727d91382ce6f78719a640c8212805b4822aea13820e0473a36bf06ddd9cb3",
+      "bytes": 42323,
+      "lines": 907
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_gdn_chain_priv_contract_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_gdn_chain_priv_contract_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "b48906c1deb72a35bbf8c69434762b4c0f166becb3138acc8e7cd322985e1ab6",
+      "bytes": 9222,
+      "lines": 201
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_l5_gdn_64cta_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_l5_gdn_64cta_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "fa892e6af930c0eb29e0b2d5be9e496c126ceac378212c680a7b7cf3668d90b3",
+      "bytes": 66886,
+      "lines": 1638
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_m8b2_gdn_seqs_vgpr_cliff_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_m8b2_gdn_seqs_vgpr_cliff_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "929fd71afea286d8ba40c56e59b85412b2d2a3b3c1237333a93260778d347b1c",
+      "bytes": 117949,
+      "lines": 2658
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_n1b_gdn_seqs4_exact_sqrt_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_n1b_gdn_seqs4_exact_sqrt_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "28b11c7ef27f57edbfab0a702adfdcfe1a62a322f0f8f2e3b766e2930d3b67b6",
+      "bytes": 24429,
+      "lines": 555
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_n6_gdn_seqs4_exact_sum_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_n6_gdn_seqs4_exact_sum_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "c515c85dc1c5a2c56ecab552382c52318b0e74017eaaaf18e661dcfe439090ae",
+      "bytes": 12715,
+      "lines": 366
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_x12a_gdn_head32_addrspace_vgpr_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_x12a_gdn_head32_addrspace_vgpr_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "4044a22d85e1460538fa5870227cd128c8e33992d2d8d451ec8af3e4d083e7c8",
+      "bytes": 94344,
+      "lines": 2106
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_x1_gdn_sfu_r34_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_x1_gdn_sfu_r34_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "86e426a03889b3f7e201c281be101ef48a9780f3823748d3a2aee65e18d48dd4",
+      "bytes": 30895,
+      "lines": 575
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_x2_gdn_zero_shfl_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_x2_gdn_zero_shfl_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "fb75fc577fe134631eaf6e2222df9236b3ece3dec85004f931e87b32bf7e8c44",
+      "bytes": 107534,
+      "lines": 2552
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_x3_gdn_splitv_0shfl_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_x3_gdn_splitv_0shfl_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "f5365786b89ff9d7e575a1f41d0639bda088f8fc942d62aca5edeefe04f9bf05",
+      "bytes": 148491,
+      "lines": 3401
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_x43_leap_enable_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_x43_leap_enable_default_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "9149ca82e068439723c56b7fec527b0c21405db3e5ef77ec92d096bb5d0e285d",
+      "bytes": 13470,
+      "lines": 267
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_x43_profile_gdn_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_x43_profile_gdn_default_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "f869cbc8d680b8409f062cbe38a723b4a0a122295f4f6bd8caf0a8a999f747bd",
+      "bytes": 15076,
+      "lines": 286
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_x43_profile_gdn_step_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_x43_profile_gdn_step_default_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "1cfc81a9ca48308741b2e7e93451378b07968a6b99f854022af4efc9f2eb4c92",
+      "bytes": 14491,
+      "lines": 275
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_x5_p0_gdn_vgpr_lmem_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_x5_p0_gdn_vgpr_lmem_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "a0ee42875c52c6d10c013fa65f2e7c166e36d5ab1aac520bb17bf2e0ea1bec82",
+      "bytes": 97183,
+      "lines": 1978
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_x61_gdn_per8_zero_barrier_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_x61_gdn_per8_zero_barrier_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "ce28bf102ec18c05349cf0a8378188d5826095e8a8f170352c171a9c139fd038",
+      "bytes": 4014,
+      "lines": 104
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/musa_wave_x8b2_gdn_seqs4_ph128_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/musa_wave_x8b2_gdn_seqs4_ph128_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "3aa914fe07094e0358c5a854ccd89adfbb185ce32a1bf51866663215f7ed5e8b",
+      "bytes": 89980,
+      "lines": 1995
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/rocm_wave_r0_hip_contract_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/rocm_wave_r0_hip_contract_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "871cac65e6c657e0ef901e6f401c0a9aa8999a687420cb650ac6fa77ee78ea95",
+      "bytes": 56978,
+      "lines": 1391
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/rocm_wave_r14b_gdn_vgpr64_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/rocm_wave_r14b_gdn_vgpr64_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "64e330a9a1475f21c4ca40eb75a022cd218e66907187551b6c352affd1f66a66",
+      "bytes": 98345,
+      "lines": 2145
+    },
+    {
+      "original_path": "features/leapquant-v3/tests/rocm_wave_r18b1_gdn_qsa_ph128_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/leapquant-v3/rocm_wave_r18b1_gdn_qsa_ph128_test.py",
+      "feature": "leapquant-v3",
+      "sha256": "e1d6cb1e8a314da6974ec353116f769fd844dd153a3f470b4d2585fca79a7657",
+      "bytes": 87149,
+      "lines": 1853
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_cdm10b_qsa_half_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_cdm10b_qsa_half_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "b52544189ead5c72751f386355e542a77e5a2a25fcbfcdd6c3afa3fd28a62a34",
+      "bytes": 108476,
+      "lines": 2166
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_cdm9f_qsa128_vgpr64_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_cdm9f_qsa128_vgpr64_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "418cea3bd7b1db68da348a27a808af3628996a0528d6dbdc2251540b4172589c",
+      "bytes": 69818,
+      "lines": 1546
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_m10a1_prep5in1_window_smem3k_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_m10a1_prep5in1_window_smem3k_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "9b4c364f8a34df9f5241e68295074eb76ef435a89fb3c145f1941b68ab0e742c",
+      "bytes": 97702,
+      "lines": 2216
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_m10m2_hottail_blk40_and_saw4_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_m10m2_hottail_blk40_and_saw4_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "f58fe5e20d1e6400cd15f91f1d32ec81fdbfdcc5d6c030db5b5e82c0ddfb224f",
+      "bytes": 111651,
+      "lines": 2316
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_m10q2_saw4_16splits_vec_lds_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_m10q2_saw4_16splits_vec_lds_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "e23806169db21603e6e8454e3ae729e5d3a67cdb7f45bfc48ae90f75a9fcf768",
+      "bytes": 126803,
+      "lines": 2863
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_m10r4_hottail_tco_and_eval_prep_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_m10r4_hottail_tco_and_eval_prep_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "e80ebc87fcb82942332f478ce47b380db744cda31c76e87c4ca57818a1e1cc93",
+      "bytes": 101703,
+      "lines": 2355
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_m8b1_qsa_smem3k_cliff_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_m8b1_qsa_smem3k_cliff_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "8a1c90b89d57601a9d7a72f1ea1e861dcfc5d1de363b45d0521c2fdb88f9bab6",
+      "bytes": 129324,
+      "lines": 3087
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_m9c_q4rows_skip_idxq_and_5in1_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_m9c_q4rows_skip_idxq_and_5in1_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "a606c51f438de64311f286c9cd0454c82fae0be1353140b0ab8fb1f85ecedc7f",
+      "bytes": 98276,
+      "lines": 1880
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_n12c_qsa_split_and_hot_liveness_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_n12c_qsa_split_and_hot_liveness_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "fe5e8603223c0206eba4a39b95944150be03a9314f2a8c95673124641f24037f",
+      "bytes": 39475,
+      "lines": 831
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_o3_qsa_vgpr64_exact_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_o3_qsa_vgpr64_exact_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "236b40a7f9790558a4bbbee191f5c748e796a60d01986590365b4af49173346a",
+      "bytes": 3136,
+      "lines": 65
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x1_sfu_fastmath_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x1_sfu_fastmath_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "10df9a11562e09b67dc75588256d3910bcc3ae62a549944be2b5ee2c9c2489bc",
+      "bytes": 39626,
+      "lines": 889
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x2_qsa_zero_shfl_ballot_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x2_qsa_zero_shfl_ballot_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "48418343b86da6d003d0027c223c32197b64d7673cb78146a677cd53e1abdd8f",
+      "bytes": 69207,
+      "lines": 1694
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x31b_profile_qsa_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x31b_profile_qsa_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "c04b27f395263711f7ebe3a6cd69742da3aed9461a86f19f62d96803197634c5",
+      "bytes": 36543,
+      "lines": 848
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x43_bfla_env_int_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x43_bfla_env_int_default_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "232fd44c3eca78f9727f73007107bc784aba3a998e8a03a04b9540fb306e1788",
+      "bytes": 31300,
+      "lines": 621
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x43_hachi_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x43_hachi_default_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "f84091e6de0b8aa5ec70d18002eee7e3c11d9b61ff8b32b177026412e3fedf72",
+      "bytes": 21885,
+      "lines": 431
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x43_hachi_min_keys_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x43_hachi_min_keys_default_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "b47fcd87b3e3c417986aafe25f6b7a637f48b4e82d51638cd1e9ee74789e3cc8",
+      "bytes": 27614,
+      "lines": 535
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x43_profile_qsa_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x43_profile_qsa_default_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "8e1f490ecbaf97e0c87d0c6a30015a26b9e5df68715feb39957bbc3d1f82eb1f",
+      "bytes": 19161,
+      "lines": 360
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x43_qsa_attend_rows3_red_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x43_qsa_attend_rows3_red_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "268fa3a500c2fc46bcb211b0a5dd151e9237a95162cc9d74c3c374874096939a",
+      "bytes": 21115,
+      "lines": 445
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x43_sage_qwen4_hachi_vmm_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x43_sage_qwen4_hachi_vmm_default_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "b424659ae708d88447b4ae34ba2c28d618af1881e64466273cd7875fe97e5b32",
+      "bytes": 24640,
+      "lines": 495
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x43_seam_trace_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x43_seam_trace_default_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "33880e6191730893b339e0f74fde37151d11c4c02411235ee97b1a82495f822a",
+      "bytes": 15778,
+      "lines": 346
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x43_tq_diag_q8_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x43_tq_diag_q8_default_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "c5db0bae7d72850f9a56aa42f20e0c04b9f7d389d749e9232d65228cd3fa4b4b",
+      "bytes": 16853,
+      "lines": 349
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x43_tq_kv_layout_default_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x43_tq_kv_layout_default_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "618d4b2e9d930094e5c8820440bffb0828b761932aba1fd96d171da2112c4ea4",
+      "bytes": 16617,
+      "lines": 362
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x44_qsa_sargs_unpark_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x44_qsa_sargs_unpark_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "720823babc2b6f39f25518774d98e16895169c62789ce8993eb3fe551fa4a4e6",
+      "bytes": 7694,
+      "lines": 201
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x57_bfla_hachi_0shfl_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x57_bfla_hachi_0shfl_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "20580aa8c01f98ed5f291487b108fa09ae9971c839bdebf7e6f356dbc3583964",
+      "bytes": 21990,
+      "lines": 618
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x59_saw4_bfla_opt_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x59_saw4_bfla_opt_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "3e5c35207cfc28f97620687103526d375c170e2ca8cd200ae1f5bfe52e7434d4",
+      "bytes": 9863,
+      "lines": 256
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x5b_qsa_fp16_kernels_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x5b_qsa_fp16_kernels_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "b5f836a20ed595d6da85c654c7688eb09131f95820b65b398545afab3b88a385",
+      "bytes": 121289,
+      "lines": 2712
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x5b_qsa_fp16_seams_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x5b_qsa_fp16_seams_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "a42284d432926c3128948f98110817bfae0cb9899245b1df97974f957aa66ccd",
+      "bytes": 79063,
+      "lines": 1655
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x60_hachi_priv0_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x60_hachi_priv0_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "756c1cee371a2b09ebd15456d780c9aa51bffe26db7f5371d007ebf6acacd707",
+      "bytes": 5201,
+      "lines": 117
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x7b_qsa_fp16_prep_seqs_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x7b_qsa_fp16_prep_seqs_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "828942c908b9dcf1e789525311e5ef78998725c661f27cbad40dc24280bc0f0f",
+      "bytes": 114492,
+      "lines": 2531
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x8a_qsa_topk_swar_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x8a_qsa_topk_swar_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "30c8bc71550de75d68fa271653c7d222a1b71e60674cf2c4de0dcfda3416de76",
+      "bytes": 71806,
+      "lines": 1723
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_wave_x9b_drw2b_qsa_prep_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_wave_x9b_drw2b_qsa_prep_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "c3fd2820d36dd8d9cfdbf0f917b6b8a8ab3cbfb2f8941b5d2e37350ef9670bfa",
+      "bytes": 138120,
+      "lines": 2997
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/rocm_wave_r12b_qsa_fp16_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/rocm_wave_r12b_qsa_fp16_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "12aca3ab3f22830443488d3b7925e003336dfb11c48c3af7d0a362189022b3a9",
+      "bytes": 134616,
+      "lines": 2900
     }
   ],
   "collapsed_switches": [
