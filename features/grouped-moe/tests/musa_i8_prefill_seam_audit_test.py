@@ -158,7 +158,8 @@ def test_prefill_hip_musa_smem_caps_and_kquants() -> None:
 
 def test_grouped_hip_nofence_quant_contract() -> None:
     grouped_path = ROOT / "features/grouped-moe/src/grouped.hip"
-    raw = grouped_path.read_text(encoding="utf-8")
+    from seams_loader import expand_local_includes
+    raw = expand_local_includes(grouped_path)
     require("device::quantize(" in extract_function_body(raw, "q4_gr_up_q6k_nofence_kernel("),
             "q4_gr_up_q6k_nofence_kernel must reuse epilogue.cuh device::quantize for exact ds.y=sum(x)")
     require("device::quantize(" in extract_function_body(raw, "q4_gr_up_q8_nofence_kernel("),

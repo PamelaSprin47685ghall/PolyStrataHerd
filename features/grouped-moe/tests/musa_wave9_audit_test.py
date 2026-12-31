@@ -108,7 +108,8 @@ def test_prefill_single_dense_and_compact_chunks() -> None:
 
 
 def test_leap_wy_state_musa_no_shfl() -> None:
-    raw = (ROOT / "features/leapquant-v3/src/gdn_leap.hip").read_text(encoding="utf-8")
+    from seams_loader import expand_local_includes
+    raw = expand_local_includes(ROOT / "features/leapquant-v3/src/gdn_leap.hip")
     musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     hip = preprocess_conditional(raw, {"__HIPCC__", "__HIP_PLATFORM_AMD__", "STRATA_USE_HIP"})
 
@@ -125,7 +126,8 @@ def test_leap_wy_state_musa_no_shfl() -> None:
 
 
 def test_gr_down_smem_and_lin_mixed_seam() -> None:
-    grp = (ROOT / "features/grouped-moe/src/grouped.hip").read_text(encoding="utf-8")
+    from seams_loader import expand_local_includes
+    grp = expand_local_includes(ROOT / "features/grouped-moe/src/grouped.hip")
     grp_musa = preprocess_conditional(grp, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     down_k = re.sub(r"//.*", "", extract_function_body(grp_musa, "q4_gr_down_q8_nofence_kernel("))
     require("s_xq" in down_k and "s_xd" in down_k,

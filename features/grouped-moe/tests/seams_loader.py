@@ -5,7 +5,7 @@ import re
 _SRC = pathlib.Path(__file__).resolve().parent.parent / "src"
 _INC_RE = re.compile(
     r'(?m)^#include "(?!saw4_prefill_gemm\.cuh")'
-    r'((?:seams|imma|gdn_leap|attention_overhaul|saw4|hachi|seams_cuda|grouped_hip|musa_sym_tp3|musa_sym_pp|qsa_fp16_musa)_[a-z0-9_]+\.(?:cuh|inl))"[ \t]*\r?\n?'
+    r'((?:seams|imma|gdn_leap|attention_overhaul|saw4|hachi|seams_cuda|grouped_hip|musa_sym_tp3|musa_sym_pp|qsa_fp16_musa|imma_gr_u4_asym|musa_sym_tp2)_[a-z0-9_]+\.(?:cuh|inl))"[ \t]*\r?\n?'
 )
 
 

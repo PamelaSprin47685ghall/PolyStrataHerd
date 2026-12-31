@@ -86,7 +86,8 @@ def extract_function_body(text: str, sig_prefix: str) -> str:
 
 
 def test_grouped_hip_musa_fused_routed_and_gr_down() -> None:
-    grouped_raw = (ROOT / "features/grouped-moe/src/grouped.hip").read_text(encoding="utf-8")
+    from seams_loader import expand_local_includes
+    grouped_raw = expand_local_includes(ROOT / "features/grouped-moe/src/grouped.hip")
     hpp_raw = (ROOT / "features/grouped-moe/src/grouped.hpp").read_text(encoding="utf-8")
 
     # 1. MUSA grouped.hip exposes fused routed gate/up and has zero RDNA2 "+v" inline asm

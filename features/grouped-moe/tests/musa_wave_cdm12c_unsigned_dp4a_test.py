@@ -2274,7 +2274,7 @@ class WaveCDM12CUnsignedDp4aTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.asym_hpp = SRC_ASYM_HPP.read_text(encoding="utf-8")
-        cls.asym_hip = SRC_ASYM_HIP.read_text(encoding="utf-8")
+        cls.asym_hip = expand_local_includes(SRC_ASYM_HIP)
         from seams_loader import load_grouped_moe_seams_sources
         cls.seams_cpp = load_grouped_moe_seams_sources(SRC_SEAMS)
         cls.experts_hip = expand_local_includes(SRC_EXPERTS_HIP)

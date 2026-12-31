@@ -11,7 +11,8 @@ GDN_HIP = ROOT / "features/leapquant-v3/src/gdn_leap.hip"
 
 
 def test_gdn_leap_static_contract():
-    src = GDN_HIP.read_text(encoding="utf-8")
+    import sys as _s; _s.path.insert(0, str(ROOT / "features/grouped-moe/tests")); from seams_loader import expand_local_includes
+    src = expand_local_includes(GDN_HIP)
 
     # 1. MUSA kWyValues=16, kWyThreads=512; non-MUSA preserved as kWyValues=32, kWyThreads=256
     m_cfg = re.search(
