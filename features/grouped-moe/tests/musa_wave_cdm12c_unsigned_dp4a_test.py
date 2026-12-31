@@ -55,6 +55,7 @@ Ordered Contract (C1..C12, grouped into R1..R4):
 """
 
 from __future__ import annotations
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes
 
 import pathlib
 import re
@@ -2251,7 +2252,7 @@ class WaveCDM12CUnsignedDp4aTest(unittest.TestCase):
         cls.asym_hip = SRC_ASYM_HIP.read_text(encoding="utf-8")
         from seams_loader import load_grouped_moe_seams_sources
         cls.seams_cpp = load_grouped_moe_seams_sources(SRC_SEAMS)
-        cls.experts_hip = SRC_EXPERTS_HIP.read_text(encoding="utf-8")
+        cls.experts_hip = expand_local_includes(SRC_EXPERTS_HIP)
 
     def test_r1_unsigned_dp4a_only_and_mp21_kernel_redlines(self) -> None:
         """[C1, C2] Zero signed __dp4a, zero wsum DP4A, mp_21 redlines & <=2500 B SMEM."""

@@ -25,6 +25,7 @@ Usage:
 """
 
 from __future__ import annotations
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes
 
 import argparse
 import ast
@@ -2270,7 +2271,7 @@ class WaveCDM15DU3VgprRedTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.hip_src = IMMA_U4_EXPERTS_HIP.read_text(encoding="utf-8")
+        cls.hip_src = expand_local_includes(IMMA_U4_EXPERTS_HIP)
         from seams_loader import load_grouped_moe_seams_sources
         cls.seams_src = load_grouped_moe_seams_sources(SEAMS_CPP)
 

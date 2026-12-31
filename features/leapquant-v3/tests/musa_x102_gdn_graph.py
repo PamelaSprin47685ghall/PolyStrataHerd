@@ -1,3 +1,4 @@
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes
 #!/usr/bin/env python3
 """Extract the production X101/X102 kernel pairs, including the original head32.
 
@@ -27,7 +28,7 @@ from musa_wave_n9b_down_single_tile_test import definition
 
 def main():
     gdn = GDN.read_text()
-    pack = (GROUPED / 'src/imma_repack.hip').read_text()
+    pack = expand_local_includes(GROUPED / 'src/imma_repack.hip')
     print('namespace herd::leapquant {')
     print(between(gdn, 'struct alignas(4) LeapQ8Block', 'static_assert(sizeof(LeapQ8Block)'))
     for name in ('dev_sigmoid', 'dev_output_gate', 'musa_fold_sum128_lane', 'leap_snap_hit', 'leap_snap_off',

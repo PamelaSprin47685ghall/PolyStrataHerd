@@ -21,6 +21,7 @@ Verifies:
 """
 
 from __future__ import annotations
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes
 
 import hashlib
 import json
@@ -296,7 +297,7 @@ class CutoverContractTest(unittest.TestCase):
         self.assertIn("fast_r32", hachi_src, "Branchless fast_r32 dispatch must remain active in hachi_attention.hip")
 
     def test_r1_grouped_moe_mp21_skip_guard(self) -> None:
-        src = read_text(IMMA_REPACK_HIP)
+        src = expand_local_includes(IMMA_REPACK_HIP)
         m = re.search(r"fast_quant_compact_u8_0shfl_kernel\s*\(([^)]*)\)\s*\{", src, re.S)
         self.assertIsNotNone(m, "Missing fast_quant_compact_u8_0shfl_kernel in imma_repack.hip")
         self.assertIn("d_ids_skip", m.group(1), "fast_quant_compact_u8_0shfl_kernel must accept d_ids_skip")

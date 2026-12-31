@@ -2,6 +2,7 @@
 """Adversarial math & hardware-contract tests for Wave B: MTT S80 UINT8 IMMA offline repack."""
 
 from __future__ import annotations
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes
 
 import math
 from pathlib import Path
@@ -287,7 +288,7 @@ def test_imma_repack_files_present_and_valid() -> None:
     hip_path = ROOT / "features/grouped-moe/src/imma_repack.hip"
     require(hpp_path.exists(), f"missing {hpp_path}")
     require(hip_path.exists(), f"missing {hip_path}")
-    check_imma_repack_sources(hpp_path.read_text(encoding="utf-8"), hip_path.read_text(encoding="utf-8"))
+    check_imma_repack_sources(hpp_path.read_text(encoding="utf-8"), expand_local_includes(hip_path))
     print("PASS: imma_repack.hpp & imma_repack.hip MUSA IMMA contract & CUDA/HIP isolation")
 
 

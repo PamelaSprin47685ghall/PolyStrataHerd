@@ -11,6 +11,7 @@ Runs all checks and prints a full PASS/FAIL matrix with file:line citations befo
 """
 
 from __future__ import annotations
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,7 +45,7 @@ class AuditRunner:
 
     def load(self, path: Path) -> str:
         if path not in self._cache:
-            self._cache[path] = path.read_text(encoding="utf-8")
+            self._cache[path] = expand_local_includes(path)
         return self._cache[path]
 
     def record(self, item: str, name: str, passed: bool, detail: str) -> None:

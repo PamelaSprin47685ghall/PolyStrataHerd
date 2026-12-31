@@ -1,3 +1,4 @@
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes
 #!/usr/bin/env python3
 """Extract the production kernels; build and run only on an admitted MUSA host.
 
@@ -18,7 +19,7 @@ from musa_wave_n9b_down_single_tile_test import definition
 
 
 def main():
-    source = (Path(__file__).resolve().parents[1] / 'src' / 'imma_repack.hip').read_text()
+    source = expand_local_includes(Path(__file__).resolve().parents[1] / 'src' / 'imma_repack.hip')
     names = (
         'imma_block_max_256_shfl', 'imma_block_sum_u_256_shfl',
         'pack4_u8_from_f4', 'load_q81_f4', 'imma_apply_smooth_f4',

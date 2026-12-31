@@ -2,6 +2,7 @@
 """Adversarial math, bijection, & isolation tests for Wave C: MTT S80 U4 Contig64 IMMA Experts."""
 
 from __future__ import annotations
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes
 
 import math
 from pathlib import Path
@@ -292,7 +293,7 @@ if __name__ == "__main__":
     from seams_loader import load_grouped_moe_seams_sources
     seams = ROOT / "features/grouped-moe/src/seams.cpp"
     if hpp.exists() and hip.exists():
-        check_u4_expert_sources(hpp.read_text(encoding="utf-8"), hip.read_text(encoding="utf-8"))
+        check_u4_expert_sources(hpp.read_text(encoding="utf-8"), expand_local_includes(hip))
         check_seams_u4_experts(load_grouped_moe_seams_sources(seams))
         print("PASS: imma_u4_experts.{hpp,hip} & seams.cpp MUSA contract + CUDA/HIP isolation")
         print("ALL WAVE C U4 EXPERT IMMA TESTS PASSED")
