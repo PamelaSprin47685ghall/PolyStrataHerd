@@ -1,5 +1,6 @@
 #include <herd/module.hpp>
 #include <herd/patch.hpp>
+#include <herd/env.hpp>
 #include "herd_kv/p1_admission.hpp"
 #include "shadow.hpp"
 #include "attention_shadow.hpp"
@@ -111,7 +112,7 @@ enum Hook { open_id, alloc_id, store_id, attend_id, block_id, rows_id, window_id
 std::atomic_uint64_t opens{}, allocs{}, store_one{}, store_many{}, attn_one{}, attn_many{};
 
 bool only_module() {
-    const char* value = std::getenv("HERD_MODULES");
+    const char* value = herd::env_raw("HERD_MODULES");
     return value && std::strcmp(value, module) == 0;
 }
 
@@ -706,7 +707,7 @@ void resident_finish(Engine& engine) noexcept {
 
 extern "C" int __wrap_main(int argc,char** argv) {
     quality_driver = herd_p1_logits_driver != nullptr;
-    const char* owner_flag = std::getenv("HERD_KV_P1_OWNER");
+    const char* owner_flag = herd::env_raw("HERD_KV_P1_OWNER");
     if (owner_flag && std::strcmp(owner_flag,"0") != 0 && std::strcmp(owner_flag,"1") != 0) {
         std::fprintf(stderr,"[kv-p1] HERD_KV_P1_OWNER must be 0 or 1\n");
         return 2;
@@ -716,50 +717,50 @@ extern "C" int __wrap_main(int argc,char** argv) {
         std::fprintf(stderr,"[kv-p1] owner/quality requires dedicated logits driver and sole trace module\n");
         return 2;
     }
-    const char* rotation = std::getenv("HERD_KV_P1_ROTATE_V");
+    const char* rotation = herd::env_raw("HERD_KV_P1_ROTATE_V");
     if (rotation && (!use_owner ||
         (std::strcmp(rotation,"0") != 0 && std::strcmp(rotation,"1") != 0))) {
         std::fprintf(stderr,"[kv-p1] HERD_KV_P1_ROTATE_V must be 0 or 1 with the SAW owner active\n");
         return 2;
     }
-    const char* q8_value = std::getenv("HERD_KV_P1_Q8_V");
+    const char* q8_value = herd::env_raw("HERD_KV_P1_Q8_V");
     if (q8_value && (!use_owner || rotation || std::strcmp(q8_value,"1") != 0)) {
         std::fprintf(stderr,"[kv-p1] HERD_KV_P1_Q8_V=1 requires the SAW owner without V rotation\n");
         return 2;
     }
-    const char* fine_key = std::getenv("HERD_KV_P1_FINE_K");
+    const char* fine_key = herd::env_raw("HERD_KV_P1_FINE_K");
     if (fine_key && (!q8_value || std::strcmp(fine_key,"g64") != 0)) {
         std::fprintf(stderr,"[kv-p1] HERD_KV_P1_FINE_K=g64 requires Q8 V ablation\n");
         return 2;
     }
-    const char* q8_keys = std::getenv("HERD_KV_P1_Q8_K");
+    const char* q8_keys = herd::env_raw("HERD_KV_P1_Q8_K");
     if (q8_keys && (!q8_value || fine_key || std::strcmp(q8_keys,"1") != 0)) {
         std::fprintf(stderr,"[kv-p1] HERD_KV_P1_Q8_K=1 requires Q8 V and no fine key layout\n");
         return 2;
     }
-    const char* tensor_flag = std::getenv("HERD_KV_P1_Q8_TENSOR");
+    const char* tensor_flag = herd::env_raw("HERD_KV_P1_Q8_TENSOR");
     if (tensor_flag && (!q8_keys || std::strcmp(tensor_flag,"1") != 0)) {
         std::fprintf(stderr,"[kv-p1] HERD_KV_P1_Q8_TENSOR=1 requires the exact Q8 K/V owner\n");
         return 2;
     }
-    const char* native_fine = std::getenv("HERD_KV_P1_NATIVE_FINE");
+    const char* native_fine = herd::env_raw("HERD_KV_P1_NATIVE_FINE");
     if (native_fine && (!fine_key || std::strcmp(native_fine,"1") != 0)) {
         std::fprintf(stderr,"[kv-p1] native fine K requires the G64 K / Q8 V profile\n");
         return 2;
     }
-    const char* dense_k_flag = std::getenv("HERD_KV_P1_DENSE_K_TENSOR");
+    const char* dense_k_flag = herd::env_raw("HERD_KV_P1_DENSE_K_TENSOR");
     if (dense_k_flag && (!q8_keys || tensor_flag || native_fine ||
                         std::strcmp(dense_k_flag,"1") != 0)) {
         std::fprintf(stderr,"[kv-p1] HERD_KV_P1_DENSE_K_TENSOR=1 requires exact Q8 K/V without another route\n");
         return 2;
     }
-    const char* shadow_flag = std::getenv("HERD_KV_P1_SHADOW");
+    const char* shadow_flag = herd::env_raw("HERD_KV_P1_SHADOW");
     if (shadow_flag && std::strcmp(shadow_flag,"0") != 0 && std::strcmp(shadow_flag,"1") != 0) {
         std::fprintf(stderr,"[kv-p1] HERD_KV_P1_SHADOW must be 0 or 1\n");
         return 2;
     }
     shadow_enabled = shadow_flag && std::strcmp(shadow_flag,"1") == 0;
-    const char* attention_flag = std::getenv("HERD_KV_P1_ATTENTION");
+    const char* attention_flag = herd::env_raw("HERD_KV_P1_ATTENTION");
     if (attention_flag && std::strcmp(attention_flag,"0") != 0 && std::strcmp(attention_flag,"1") != 0) {
         std::fprintf(stderr,"[kv-p1] HERD_KV_P1_ATTENTION must be 0 or 1\n");
         return 2;
