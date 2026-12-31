@@ -610,3 +610,22 @@
 - `git -C third_party/upstream status --porcelain`：空（只读上游零改动）。
 - 未跟踪文件 `HISTORY.md` 保持原样未提交。
 - **未在本机验证的残留项**：远端硬件与 ELF 审计（`tools/elf_note_audit.py`、`.181` MUSA `X101+X103`、`.71`/`.50` ROCm）在本环境中不可达/未验证。
+
+## 9. Pass 4 缓存清零、非 `src/` 环境变量收敛与 `>=2.9kL` 续拆完成台账（Waves P4-1–P4-3 · 2026-12-31）
+
+> 完整保留上文 §1–§8 全部硬件红线、Watchdog 铁律、生产参数、历史证伪表与 Pass 2/3 台账；下文为 strictly-appended Pass 4 完成记录。
+
+| 波次 | 提交 | 变更与实测结果 |
+| :--- | :--- | :--- |
+| P4-1 | `136ddd1` | 清理 `features/*/tests/`（`15` 个）与 `features/`+`tools/` 其余目录（`23` 个）共 `38` 个 `.pyc` 及空 `__pycache__`（`REMAINING_PYC=0`）；将 `features/kv-runtime/p1-trace/trace.cpp` 全部 `11` 处 `std::getenv` 迁至 `herd::env_raw()`；核实其余 `8` 处 / `7` 个文件（`idx_pool_quant.hpp`、`marlin_upload.inc`、`native_saw_nearfour_compare.hip`、`bfla-v2/private/` 4 文件）为独立编译或上游注入目标，不含 `herd_core`/`features/core/include`，按最小风险保留自包含 |
+| P4-2 | `b1af529` | 续拆 `10` 个 `>=2.9kL` 大文件为 `28` 个 `#if_delta=0/#if_min=0` 同 TU `.cuh`/`.inl`（`gdn_leap.hip` `5,307->199`, `seams.cpp` `4,448->1,650`, `saw4_musa_kernels.cuh` `4,048->1,337`, `seams_cuda.cpp` `3,652->346`, `imma_repack_host_wrappers_part2.cuh` `3,595->359`, `seams_musa_sym_pp_part3.inl` `3,591->283`, `imma_gr_u4_asym.hip` `3,575->239`, `imma_u4_dense_decode.cuh` `3,333->910`, `attention_overhaul.hip` `3,325->206`, `musa_sym_tp2.hip` `2,975->692`），全部 `10/10` 通过 UTF-8 字节级回环校验；更新 `seams_loader.py` 扩展 `imma_gr_u4_asym`/`musa_sym_tp2` 前缀并适配 `5` 个静态测试，全部 `12/12 PASS`；`seams_musa_bgen_tp3.inl`（`4,990L`）因无安全顶层函数切点故意保持完整未拆 |
+| P4-3 | 见 `git log` | 追加本台账并完成终验门禁提交推送 |
+
+### Pass 4 终验门禁与残留说明
+
+- `features/` 与 `tools/` 下 `.pyc` 残留：`0`。
+- `features/*/src/` 裸 `getenv(`：`0`；全 `features/`（不含 `env.hpp` 与 `tests/`）剩余 `8` 处 / `7` 个独立/注入文件，已如上核实保留。
+- `PYTHONDONTWRITEBYTECODE=1 python3 tools/verify_modules.py`：`21/21 checks passed`。
+- `ctest --test-dir build/cpu-reference --output-on-failure`：`91/91 passed`。
+- `git -C third_party/upstream status --porcelain`：空；未跟踪文件 `HISTORY.md` 保持原样未提交。
+- **未在本机验证的残留项**：远端主机（`.181`、`.71`/`.50`）、`tools/elf_note_audit.py` 及 CUDA/ROCm 编译产物/GPU 回归仍待对应环境可达时执行。
