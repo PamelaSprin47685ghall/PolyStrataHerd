@@ -585,3 +585,28 @@
 - `ctest --test-dir build/cpu-reference -R herd --output-on-failure`：`91/91 passed`（`100%`, `5.01s`；顶层 `build/` 无 `CTestTestfile.cmake`，实际配置在 `build/{cpu-reference,cuda-sm75-qwen4,cuda-sm86,rocm-gfx1030}/`）。
 - 裸 `std::getenv`（含 `.inl`/`.cuh`）：`0`；孤儿 `.pyc`：`0`（保留 `14` 个活跃 `.pyc`）；`retired-tests`：`502/502`（`manifest.json` 列表/汇总/磁盘一致，`README.md` 已无旧 `347` 计数）。
 - **未在本机验证的残留项**：远端硬件与 ELF 审计（`tools/elf_note_audit.py`、`.181` MUSA `X101+X103`、`.71`/`.50` ROCm）。
+
+---
+
+## 8. Pass 3 深度收紧、死测试清零与二次拆解完成台账（Waves P3-1–P3-6 · 2026-12-31）
+
+> 完整保留上文 §1–§7 全部硬件红线、Watchdog 铁律、生产参数、历史证伪表与 Pass 2 台账；下文为 strictly-appended Pass 3 完成记录。
+
+| 波次 | 提交 | 变更与实测结果 |
+| :--- | :--- | :--- |
+| P3-1 | 只读审计 | 全量检查 `4` 个本地 CTest 构建树：`build/cpu-reference` `91/91 passed`（`4.79s–4.86s`）；`build/cuda-sm75-qwen4` `10/195 passed` / `185 failed`（未编译目标）；`build/cuda-sm86` `274` 项（60s 超时）；`build/rocm-gfx1030` `21/264 passed` / `243 failed`（未编译/缺硬件） |
+| P3-2 | `4b3d89a`, `9f4eda8` | `<herd/env.hpp>` 补齐 `herd::env_is_set()` 与 `herd::env_raw()`；收拢 `batch-copy-draft` / `core` / `dspark-q4km` / `inkling-q8-kv` / `qwen4-sm75-routed` / `resident-trim` / `stable-checkpoint` 剩余 `10` 处裸 `std::getenv`；`9f4eda8` 修复 `env_raw()` 空字符串语义；`features/*/src/` 裸 `getenv(` 归 `0` |
+| P3-3 | 只读审计 | 核实 `bfla-v2/private/`、`kv-runtime/p1-trace/`、`imma_gr_u4_asym.{hpp,hip}`（`3,575L`）、`musa_sym_tp2.{hpp,hip}`（`2,975L`）均存在活跃 CMake / 跨模块 / 生产调用依赖，全部保留未归档 |
+| P3-4 | `afa2d5d`, `076f049` | 归档 `3` 个过时红测试（`qsa_prefill_wide_0ulp_test.py`、`musa_saw4_wave7_audit_test.py`、`musa_wave12_14_audit_test.py`，`git mv` 随 `9f4eda8` 入库），`manifest.json`/`README.md`/磁盘对齐 `505/505`（`dups=0, missing=0, sha_bad=0`）；修复 `8` 个保留测试并全数 `PASS`；`076f049` 修正 README 精确字节计数、`cdm12c` 分支选择与 `u4_expert_test` 缩进 |
+| P3-5 | `97a66a2` | 拆解 `11` 个次级大文件为 `56` 个 `#if_delta=0/#if_min=0` 同 TU `.cuh`/`.inl`（`imma_u4_moe_kernels.cuh` `16,011->7`, `imma_repack_router_gr.cuh` `11,426->7`, `imma_repack_gdn_mixed.cuh` `9,218->7`, `imma_repack_host_wrappers.cuh` `8,875->5`, `seams_musa_sym_pp.inl` `7,118->5`, `imma_u4_host_wrappers.cuh` `6,803->5`, `imma_u4_lmhead_u3.cuh` `6,729->7`, `musa_sym_tp3.hip` `5,408->1,427`, `grouped.hip` `4,693->1,488`, `musa_sym_pp.hip` `3,859->1,491`, `qsa_fp16_musa.hip` `3,390->633`）；更新 `features/grouped-moe/tests/seams_loader.py` 递归展开，全部 `11/11` 与 `HEAD` UTF-8 字节级回环一致 |
+| P3-6 | 见 `git log` | 追加本台账并完成终验门禁提交推送 |
+
+### Pass 3 终验门禁与未验证残留项
+
+- `features/*/src/` 裸 `getenv(` / `std::getenv(`（含 `.inl`/`.cuh`）：`0`。
+- `materials/stripped-perf-variants/manifest.json` 归档：`505/505`（`batch-copy-draft: 2`, `grouped-moe: 363`, `leapquant-v3: 56`, `turboquant-kv: 84`；`dups=0, missing=0, sha_bad=0`；其中 `.py` 文件 `500` 个，其余为非 `.py` 归档文件）。
+- `PYTHONDONTWRITEBYTECODE=1 python3 tools/verify_modules.py`：`21/21 checks passed`。
+- `ctest --test-dir build/cpu-reference --output-on-failure`：`91/91 passed`（`4.74s`）。
+- `git -C third_party/upstream status --porcelain`：空（只读上游零改动）。
+- 未跟踪文件 `HISTORY.md` 保持原样未提交。
+- **未在本机验证的残留项**：远端硬件与 ELF 审计（`tools/elf_note_audit.py`、`.181` MUSA `X101+X103`、`.71`/`.50` ROCm）在本环境中不可达/未验证。
