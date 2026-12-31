@@ -634,7 +634,7 @@ int install_with_spec(const char * spec) {
 } // namespace
 
 int install_all() {
-    const char * env = std::getenv("HERD_MODULES");
+    const char * env = herd::env_str("HERD_MODULES");
     if (env && env[0] != '\0') {
         return install_with_spec(env);
     }
@@ -681,7 +681,7 @@ void * resolve(const char * symbol) {
 // ---------------------------------------------------------------------------
 #if !defined(HERD_NO_AUTOLOAD)
 __attribute__((constructor(102))) static void herd_autoload() {
-    if (std::getenv("HERD_NO_AUTOLOAD") != nullptr) {
+    if (herd::env_is_set("HERD_NO_AUTOLOAD")) {
         return;
     }
     herd::install_all();

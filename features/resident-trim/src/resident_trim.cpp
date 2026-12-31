@@ -30,6 +30,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <herd/env.hpp>
 
 namespace {
 
@@ -153,7 +154,7 @@ void resident_trim(void* self) {
         Scope scope(mode == herd::resident_trim::TrimMode::kKeep);
         reinterpret_cast<void (*)(void*)>(g_trim)(self);
     }
-    const char* trace = std::getenv("HERD_RESIDENT_TRIM_TRACE");
+    const char* trace = herd::env_str("HERD_RESIDENT_TRIM_TRACE");
     const bool report = trace && std::strcmp(trace, "1") == 0;
     if (mode != herd::resident_trim::TrimMode::kPartial) {
         if (report) std::fprintf(stderr, "[herd-resident-trim] %s resident=%d/%d\n",

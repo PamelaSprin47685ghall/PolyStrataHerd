@@ -231,7 +231,7 @@ void geometry(Inkling2* e) {
     if ((e->head_dim_ != 64 && e->head_dim_ != 128) || e->n_rel_ < 1 || e->n_rel_ > 32 ||
         e->n_kv_ < 1 || e->n_head_ % e->n_kv_ || e->n_head_ / e->n_kv_ > 4)
         throw std::runtime_error("inkling-q8-kv: unsupported CUDA rows geometry");
-    if (const char* v = std::getenv("STRATA_KV_INT8"); v && std::atoi(v) != 0)
+    if (const char* v = herd::env_str("STRATA_KV_INT8"); v && std::atoi(v) != 0)
         throw std::runtime_error("inkling-q8-kv: STRATA_KV_INT8 is not supported with multi-sequence Q8");
     const uint64_t mask = visit_mask(e);
     if (mask && (e->slots_.size() > 64 ||
@@ -279,7 +279,7 @@ int register_seams() {
             }
         }
     }
-    if (const char* mask = std::getenv("HERD_INKLING_FP16_VISITS")) {
+    if (const char* mask = herd::env_str("HERD_INKLING_FP16_VISITS")) {
         const auto* end = mask + std::strlen(mask);
         const auto parsed = std::from_chars(mask, end, override_mask, 16);
         if (parsed.ec != std::errc{} || parsed.ptr != end) {

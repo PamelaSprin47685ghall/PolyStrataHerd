@@ -15,7 +15,7 @@ namespace herd::stable_checkpoint {
 int register_seams() {
     // Escape hatch: keep the adapter compiled but hand every allocation to the
     // ordinary allocator, exactly as when the module is not selected.
-    if (const char* v = std::getenv("HERD_STABLE_CHECKPOINT")) {
+    if (const char* v = herd::env_str("HERD_STABLE_CHECKPOINT")) {
         if (std::atoi(v) == 0) {
             std::fprintf(stderr,
                          "[herd] stable-checkpoint: off by HERD_STABLE_CHECKPOINT=0 (ordinary allocator)\n");

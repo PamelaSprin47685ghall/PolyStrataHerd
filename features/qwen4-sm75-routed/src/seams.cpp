@@ -80,8 +80,8 @@ void grouped(const NativeExpertLayout& layout, const unsigned long long* ptrs, c
     // Mode 8 stages per-expert activations in shared memory and fuses GU,
     // SwiGLU, and Q8_1. It does not implement the PCIe group stride; leave all
     // strided calls, unsupported layouts, and explicit upstream overrides alone.
-    static const bool explicit_mode = std::getenv("STRATA_EXP_MODE") != nullptr ||
-                                      std::getenv("STRATA_SM75_EXP") != nullptr;
+    static const bool explicit_mode = herd::env_is_set("STRATA_EXP_MODE") ||
+                                      herd::env_is_set("STRATA_SM75_EXP");
     const bool pack_types = (layout.gu_type == 18 && layout.d_type == 21) ||
                             (layout.gu_type == 22 && layout.d_type == 18);
     const bool previous = fuse;

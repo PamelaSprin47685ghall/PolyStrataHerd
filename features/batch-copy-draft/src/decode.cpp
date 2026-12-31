@@ -21,6 +21,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <herd/env.hpp>
 
 // Optional sibling features remain independently selectable. These entry points
 // report whether their corresponding seams are live, not just linked.
@@ -398,7 +399,7 @@ void cohort_step(Engine& e, const int* seqs, const int32_t* tokens,
     if (graphs) {
         if (!e.step_cap_) e.step_cap_ = 32;
         static const bool trace_graph = [] {
-            const char* v = std::getenv("HERD_BATCH_COPY_GRAPH_TRACE");
+            const char* v = herd::env_str("HERD_BATCH_COPY_GRAPH_TRACE");
             return v && std::strcmp(v, "1") == 0;
         }();
         if (trace_graph) {

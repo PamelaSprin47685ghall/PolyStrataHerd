@@ -204,7 +204,7 @@ void add(const char* label, const char* symbol, Fn replacement, Fn& original) {
 }
 
 int herd_dspark_register_partial() {
-    const char* mode = std::getenv("HERD_DSPARK_PARTIAL");
+    const char* mode = herd::env_str("HERD_DSPARK_PARTIAL");
     if (!mode || std::strcmp(mode, "0") == 0) return 1;
     if (std::strcmp(mode, "1") != 0) {
         std::fprintf(stderr, "[herd] dspark-q4km: HERD_DSPARK_PARTIAL requires 0 or 1\n");
