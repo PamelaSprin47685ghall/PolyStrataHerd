@@ -227,7 +227,8 @@ int main() {
 
 class PendingCombine(unittest.TestCase):
     def test_residual_seen_by_gr(self):
-        seams = Path(os.environ.get('HERD_TEST_SEAMS', SRC / 'seams.cpp')).read_text()
+        from seams_loader import load_grouped_moe_seams_sources
+        seams = load_grouped_moe_seams_sources(os.environ.get('HERD_TEST_SEAMS', SRC / 'seams.cpp'))
         hip = Path(os.environ.get('HERD_TEST_TP3_HIP', SRC / 'musa_sym_tp3.hip')).read_text()
         source = '\n'.join([
             PREAMBLE,

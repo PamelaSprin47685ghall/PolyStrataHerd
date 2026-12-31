@@ -165,7 +165,8 @@ const char* s = {UPLOAD_AS_SYM}; // Pad::compiler
 
 
 def test_grouped_moe_seams_wave_b() -> None:
-    raw = (ROOT / "features/grouped-moe/src/seams.cpp").read_text(encoding="utf-8")
+    from seams_loader import load_grouped_moe_seams_sources
+    raw = load_grouped_moe_seams_sources(ROOT / "features/grouped-moe/src/seams.cpp")
     check_seams_imma_contracts(raw)
     print("PASS: grouped-moe seams.cpp Wave B upload_as zero-duplicate IMMA audit + CUDA/HIP isolation")
 

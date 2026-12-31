@@ -20,6 +20,7 @@ Runs deterministically in <15s via:
   PYTHONDONTWRITEBYTECODE=1 python3 features/turboquant-kv/tests/musa_s80_2m_idx_quant_and_blk40_ring_test.py
 """
 from __future__ import annotations
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import load_grouped_moe_seams_sources
 
 import math
 import os
@@ -40,6 +41,12 @@ ATTN_OVERHAUL_HIP = REPO_ROOT / "features" / "turboquant-kv" / "src" / "attentio
 SEAMS_CUDA_CPP = REPO_ROOT / "features" / "turboquant-kv" / "src" / "seams_cuda.cpp"
 IMMA_REPACK_HIP = REPO_ROOT / "features" / "grouped-moe" / "src" / "imma_repack.hip"
 GROUPED_MOE_SEAMS_CPP = REPO_ROOT / "features" / "grouped-moe" / "src" / "seams.cpp"
+import sys as _sys
+_GM_TESTS = str(REPO_ROOT / "features" / "grouped-moe" / "tests")
+if _GM_TESTS not in _sys.path:
+    _sys.path.insert(0, _GM_TESTS)
+from seams_loader import load_grouped_moe_seams_sources
+
 
 TARGET_FILES = [
     IDX_QUANT_HPP,
@@ -376,7 +383,7 @@ class TestStaticMusaAndContracts(unittest.TestCase):
         )
 
     def test_grouped_moe_seams_cpp_contracts(self) -> None:
-        raw = GROUPED_MOE_SEAMS_CPP.read_text(encoding="utf-8")
+        raw = load_grouped_moe_seams_sources(GROUPED_MOE_SEAMS_CPP)
         clean = strip_cpp_comments(raw)
         lines = clean.splitlines()
 
@@ -1704,7 +1711,7 @@ class TestBlk40RingAndVmmLease(unittest.TestCase):
 
 
     def test_split_pp_u3_compact_stage_reclaims_unused_staging_buffer(self) -> None:
-        gm_raw = GROUPED_MOE_SEAMS_CPP.read_text(encoding="utf-8")
+        gm_raw = load_grouped_moe_seams_sources(GROUPED_MOE_SEAMS_CPP)
         gm_clean = strip_cpp_comments(gm_raw)
         idx = gm_clean.find("split-PP U3 compact stage")
         self.assertGreater(idx, 0, "Expected split-PP U3 compact stage slimming in grouped-moe/src/seams.cpp")

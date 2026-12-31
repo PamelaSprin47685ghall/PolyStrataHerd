@@ -91,7 +91,8 @@ def test_weight_kquant_musa_contract():
 def test_mixed_typed_and_seams_contract():
     hpp = GROUPED_HPP.read_text(encoding="utf-8")
     hip = GROUPED_HIP.read_text(encoding="utf-8")
-    seams = SEAMS_CPP.read_text(encoding="utf-8")
+    from seams_loader import load_grouped_moe_seams_sources
+    seams = load_grouped_moe_seams_sources(SEAMS_CPP)
 
     # 1. MixedSpec & mixed_typed declared in grouped.hpp and implemented with type-specialized kernels in grouped.hip
     assert "struct MixedSpec" in hpp, "grouped.hpp missing struct MixedSpec"

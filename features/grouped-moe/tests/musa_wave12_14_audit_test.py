@@ -155,7 +155,8 @@ def test_musa_zero_shfl_and_smem_x_contracts() -> None:
             require(sym not in text, f"{label} build must not compile MUSA-only {sym}")
 
     # Verify seams.cpp registers Wave 13+14 MUSA hooks ONLY under __MUSA_BUILD__.
-    seams_raw = (ROOT / "features/grouped-moe/src/seams.cpp").read_text(encoding="utf-8")
+    from seams_loader import load_grouped_moe_seams_sources
+    seams_raw = load_grouped_moe_seams_sources(ROOT / "features/grouped-moe/src/seams.cpp")
     seams_musa = preprocess_conditional(seams_raw, {"__CUDACC__", "__MUSA_BUILD__"})
     seams_cuda = preprocess_conditional(seams_raw, {"__CUDACC__"})
     for sym in (

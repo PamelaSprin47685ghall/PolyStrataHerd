@@ -133,7 +133,8 @@ def test_gr_down_smem_and_lin_mixed_seam() -> None:
     require("__threadfence" not in down_k,
             "q4_gr_down_q8_nofence_kernel must stay strictly fence-free")
 
-    seams = (ROOT / "features/grouped-moe/src/seams.cpp").read_text(encoding="utf-8")
+    from seams_loader import load_grouped_moe_seams_sources
+    seams = load_grouped_moe_seams_sources(ROOT / "features/grouped-moe/src/seams.cpp")
     seams_musa = preprocess_conditional(seams, {"__CUDACC__", "__MUSA_BUILD__"})
     seams_cuda = preprocess_conditional(seams, {"__CUDACC__"})
     seams_hip = preprocess_conditional(seams, {"__HIPCC__", "STRATA_USE_HIP"})

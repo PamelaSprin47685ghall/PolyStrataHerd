@@ -33,6 +33,7 @@ Run via:
   PYTHONDONTWRITEBYTECODE=1 python3 features/turboquant-kv/tests/musa_s80_longctx_decode_speed_test.py
 """
 from __future__ import annotations
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import load_grouped_moe_seams_sources
 
 import re
 import shutil
@@ -50,6 +51,12 @@ SAW4_HIP = REPO_ROOT / "features" / "turboquant-kv" / "src" / "saw4.hip"
 ATTN_OVERHAUL_HIP = REPO_ROOT / "features" / "turboquant-kv" / "src" / "attention_overhaul.hip"
 SEAMS_CUDA_CPP = REPO_ROOT / "features" / "turboquant-kv" / "src" / "seams_cuda.cpp"
 GROUPED_MOE_SEAMS_CPP = REPO_ROOT / "features" / "grouped-moe" / "src" / "seams.cpp"
+import sys as _sys
+_GM_TESTS = str(REPO_ROOT / "features" / "grouped-moe" / "tests")
+if _GM_TESTS not in _sys.path:
+    _sys.path.insert(0, _GM_TESTS)
+from seams_loader import load_grouped_moe_seams_sources
+
 IMMA_REPACK_HIP = REPO_ROOT / "features" / "grouped-moe" / "src" / "imma_repack.hip"
 
 TARGET_FILES = [
@@ -400,7 +407,7 @@ class TestStaticRc1ThroughRc6AndMusaSafety(unittest.TestCase):
         )
 
     def test_rc4_graph_vram_min_free_and_tiktok_pair_retention(self) -> None:
-        gm_raw = GROUPED_MOE_SEAMS_CPP.read_text(encoding="utf-8")
+        gm_raw = load_grouped_moe_seams_sources(GROUPED_MOE_SEAMS_CPP)
 
         min_free_fns = extract_function_bodies(gm_raw, r"sym_pp_graph_min_free_bytes")
         self.assertEqual(len(min_free_fns), 1, "Missing sym_pp_graph_min_free_bytes in grouped-moe/src/seams.cpp")
@@ -435,7 +442,7 @@ class TestStaticRc1ThroughRc6AndMusaSafety(unittest.TestCase):
     def test_rc5_and_rc6_drw2b_saw4_ring_and_39param_abi_preserved(self) -> None:
         seams_cuda_raw = SEAMS_CUDA_CPP.read_text(encoding="utf-8")
         seams_cuda_clean = strip_cpp_comments(seams_cuda_raw)
-        gm_raw = GROUPED_MOE_SEAMS_CPP.read_text(encoding="utf-8")
+        gm_raw = load_grouped_moe_seams_sources(GROUPED_MOE_SEAMS_CPP)
         gm_clean = strip_cpp_comments(gm_raw)
 
         # RC-6: herd_q4_drw2b_saw4_ring_ready exported in turboquant-kv/src/seams_cuda.cpp & weak in grouped-moe/src/seams.cpp

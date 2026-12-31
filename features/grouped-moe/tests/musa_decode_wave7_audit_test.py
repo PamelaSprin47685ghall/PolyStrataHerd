@@ -122,7 +122,8 @@ def test_grouped_hip_musa_fused_routed_and_gr_down() -> None:
 
 
 def test_seams_musa_decode_and_cuda_isolation() -> None:
-    raw = (ROOT / "features/grouped-moe/src/seams.cpp").read_text(encoding="utf-8")
+    from seams_loader import load_grouped_moe_seams_sources
+    raw = load_grouped_moe_seams_sources(ROOT / "features/grouped-moe/src/seams.cpp")
 
     # 1. MUSA seams.cpp
     musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__"})

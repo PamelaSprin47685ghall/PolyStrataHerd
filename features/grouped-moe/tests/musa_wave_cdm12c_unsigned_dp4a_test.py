@@ -2249,7 +2249,8 @@ class WaveCDM12CUnsignedDp4aTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.asym_hpp = SRC_ASYM_HPP.read_text(encoding="utf-8")
         cls.asym_hip = SRC_ASYM_HIP.read_text(encoding="utf-8")
-        cls.seams_cpp = SRC_SEAMS.read_text(encoding="utf-8")
+        from seams_loader import load_grouped_moe_seams_sources
+        cls.seams_cpp = load_grouped_moe_seams_sources(SRC_SEAMS)
         cls.experts_hip = SRC_EXPERTS_HIP.read_text(encoding="utf-8")
 
     def test_r1_unsigned_dp4a_only_and_mp21_kernel_redlines(self) -> None:

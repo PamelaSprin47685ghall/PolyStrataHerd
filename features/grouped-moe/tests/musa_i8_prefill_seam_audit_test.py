@@ -79,8 +79,9 @@ def extract_function_body(text: str, sig_prefix: str) -> str:
 
 
 def test_seams_musa_vs_cuda_vs_hip() -> None:
+    from seams_loader import load_grouped_moe_seams_sources
     seams_path = ROOT / "features/grouped-moe/src/seams.cpp"
-    raw = seams_path.read_text(encoding="utf-8")
+    raw = load_grouped_moe_seams_sources(seams_path)
     gr_sym = '"_ZN6strata4poly5Qwen49gr_finishERKNS1_9GrWeightsEbPfPvS5_i"'
 
     # 1. MUSA build: gemm_iq_i8_takes gates strictly on {8,12,13,14,17,18,21,22}, fail-closed i8_prefill,

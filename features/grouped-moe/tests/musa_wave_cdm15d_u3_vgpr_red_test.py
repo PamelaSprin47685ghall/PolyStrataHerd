@@ -2271,7 +2271,8 @@ class WaveCDM15DU3VgprRedTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.hip_src = IMMA_U4_EXPERTS_HIP.read_text(encoding="utf-8")
-        cls.seams_src = SEAMS_CPP.read_text(encoding="utf-8")
+        from seams_loader import load_grouped_moe_seams_sources
+        cls.seams_src = load_grouped_moe_seams_sources(SEAMS_CPP)
 
     # ------------------------------------------------------------------
     # R1: Live audit — Shared SPLIT_PROJ + R=1 peak + zero new helpers

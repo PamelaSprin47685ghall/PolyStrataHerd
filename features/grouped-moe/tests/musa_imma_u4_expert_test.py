@@ -289,10 +289,11 @@ if __name__ == "__main__":
     test_u4_contig64_nibble_bijection_and_unpack()
     hpp = ROOT / "features/grouped-moe/src/imma_u4_experts.hpp"
     hip = ROOT / "features/grouped-moe/src/imma_u4_experts.hip"
+    from seams_loader import load_grouped_moe_seams_sources
     seams = ROOT / "features/grouped-moe/src/seams.cpp"
     if hpp.exists() and hip.exists():
         check_u4_expert_sources(hpp.read_text(encoding="utf-8"), hip.read_text(encoding="utf-8"))
-        check_seams_u4_experts(seams.read_text(encoding="utf-8"))
+        check_seams_u4_experts(load_grouped_moe_seams_sources(seams))
         print("PASS: imma_u4_experts.{hpp,hip} & seams.cpp MUSA contract + CUDA/HIP isolation")
         print("ALL WAVE C U4 EXPERT IMMA TESTS PASSED")
     else:
