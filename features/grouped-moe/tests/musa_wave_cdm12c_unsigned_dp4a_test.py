@@ -225,41 +225,41 @@ class FunctionDef:
 
 
 def _select_musa_branch(src: str) -> str:
-    """Drop HIP-only #if branches (taking #else when present) so MUSA kernel/SMEM parsing sees live code."""
+    """Drop HIP-only #if branches (and #else of negated HIP guards) so MUSA kernel/SMEM parsing sees live code."""
     out: List[str] = []
-    # stack entries: (is_hip_cond, in_else, parent_emit)
-    stack: List[Tuple[bool, bool, bool]] = []
+    # stack entries: (drop_if_branch, drop_else_branch, in_else, parent_emit)
+    stack: List[Tuple[bool, bool, bool, bool]] = []
     for line in src.splitlines(keepends=True):
         st = line.strip()
         if st.startswith("#if"):
-            parent_emit = all((not h if not e else h) for h, e, _ in stack) if stack else True
-            is_hip = (
-                ("STRATA_USE_HIP" in st or "__HIP_PLATFORM_AMD__" in st or "__AMDGCN__" in st)
-                and "__MUSA" not in st
-                and "!defined(STRATA_USE_HIP)" not in st
-                and "!defined(__HIP_PLATFORM_AMD__)" not in st
+            parent_emit = all((not d_else if in_e else not d_if) for d_if, d_else, in_e, _ in stack) if stack else True
+            mentions_hip = "STRATA_USE_HIP" in st or "__HIP_PLATFORM_AMD__" in st or "__AMDGCN__" in st
+            is_neg_hip = bool(
+                re.search(r"!\s*\(\s*defined\s*\(\s*(?:STRATA_USE_HIP|__HIP_PLATFORM_AMD__|__AMDGCN__)\s*\)", st)
+                or "!defined(STRATA_USE_HIP)" in st
+                or "!defined(__HIP_PLATFORM_AMD__)" in st
             )
+            is_hip = mentions_hip and "__MUSA" not in st and not is_neg_hip
+            is_musa_only_via_neg_hip = mentions_hip and "__MUSA" not in st and is_neg_hip
             if is_hip:
-                stack.append((True, False, parent_emit))
+                stack.append((True, False, False, parent_emit))
+            elif is_musa_only_via_neg_hip:
+                stack.append((False, True, False, parent_emit))
             else:
-                stack.append((False, False, parent_emit))
+                stack.append((False, False, False, parent_emit))
                 if parent_emit:
                     out.append(line)
         elif st.startswith("#else") and stack:
-            is_hip, _, parent_emit = stack[-1]
-            stack[-1] = (is_hip, True, parent_emit)
-            if not is_hip and parent_emit:
+            drop_if, drop_else, _, parent_emit = stack[-1]
+            stack[-1] = (drop_if, drop_else, True, parent_emit)
+            if not drop_if and not drop_else and parent_emit:
                 out.append(line)
         elif st.startswith("#endif") and stack:
-            is_hip, _, parent_emit = stack.pop()
-            if not is_hip and parent_emit:
+            drop_if, drop_else, _, parent_emit = stack.pop()
+            if not drop_if and not drop_else and parent_emit:
                 out.append(line)
         else:
-            emit = True
-            for is_hip, in_else, _ in stack:
-                if is_hip and not in_else:
-                    emit = False
-                    break
+            emit = all((not d_else if in_e else not d_if) for d_if, d_else, in_e, _ in stack) if stack else True
             if emit:
                 out.append(line)
     return "".join(out)
@@ -1131,18 +1131,7 @@ def audit_r3_v3_structural_invariants(hip_src: str) -> List[str]:
             if re.search(r"<<\s*8\b", db) or len(re.findall(r"<<\s*7\b", db)) < 2:
                 errs.append("R3_TAIL_RECOVERY_FORMULA[dense_rN]: tail must use exact << 7 recovery")
 
-    # 5. C10: Fused2 kernels consistency
-    for kn in (
-    ):
-        if kn in kernels:
-            kb = kernels[kn].body
-            if "finish_up" in kn:
-                _check_kcenter_expr(kb, kn, errs)
-                if "w_up_bias" not in kb:
-                    errs.append(f"R3_U4_BIAS_SUB_MISSING[{kn}]: missing w_up_bias subtraction")
-            else:
-                if "0x80808080" not in kb:
-                    errs.append(f"R3_ZERO_OFFSET_MISSING[{kn}]: missing 0x80808080u zero offset")
+    # 5. C10: Fused2 projection helpers consistency
     for proj_fn in ("imma_gr_down_u4_asym_project_r2", "imma_gr_down_u4_asym_project_r1"):
         pdef = extract_function_body(clean, proj_fn)
         if not pdef:

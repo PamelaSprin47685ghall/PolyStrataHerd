@@ -282,7 +282,7 @@ def check_seams_u4_experts(seams_text: str) -> None:
         other_code = re.sub(r"//.*", "", other)
         require(fill_sym not in other_code, f"{label} build leaked Engine::fill_expert_cache seam!")
         if label == "CUDA":
-                    require("imma_lookup_u4_experts" not in other_code and "imma_lookup_u4_dense" not in other_code,
+            require("imma_lookup_u4_experts" not in other_code and "imma_lookup_u4_dense" not in other_code,
                     f"{label} build leaked MUSA U4 IMMA lookups!")
 
 
