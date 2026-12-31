@@ -94,9 +94,9 @@ under `// === <VAR_NAME> (<ACTION>, <ORIGINAL_PATH>:<LINE>) ===` markers.
 | Feature | Archived Tests |
 | --- | ---: |
 | `batch-copy-draft` | 2 |
-| `grouped-moe` | 258 |
-| `leapquant-v3` | 37 |
-| `turboquant-kv` | 50 |
+| `grouped-moe` | 362 |
+| `leapquant-v3` | 56 |
+| `turboquant-kv` | 82 |
 | **Total** | **502** |
 
 ## Critical Hardware-Hazard & Regression Warnings
@@ -157,4 +157,4 @@ cross-file accessors `seam_trace_enabled()`, `debug_trace_enabled()`, `dspark_tr
 
 ## Pass 2 Wave 1 Archive Update
 
-Archived 0 additional unwired historical `musa_wave_*`/`rocm_wave_*` tests (breakdown: {}) while retaining CMake-wired tests, `tools/`-referenced tests (`musa_wave_cdm15d_u3_vgpr_red_test.py`), `5ec0cff` regression tests, and the 3 active `imma_gr_u4_asym` tests. Total `retired-tests/` entries: **502** (also cleaned 39 orphan `.pyc` files).
+Archived 155 additional unwired historical `musa_wave_*`/`rocm_wave_*` tests (breakdown: `grouped-moe`: 104, `turboquant-kv`: 32, `leapquant-v3`: 19) while retaining CMake-wired tests, `tools/`-referenced tests (`musa_wave_cdm15d_u3_vgpr_red_test.py`), `5ec0cff` regression tests (`musa_wave_b2_qsa_contract_test.py`), and the 3 active `imma_gr_u4_asym` tests. Total `retired-tests/` entries: **502** (also cleaned 114 orphan `.pyc` files).
