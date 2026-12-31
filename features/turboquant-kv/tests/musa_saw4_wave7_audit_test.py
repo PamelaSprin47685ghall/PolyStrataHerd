@@ -2,6 +2,7 @@
 """Wave 7 adversarial static & algorithmic audit for MUSA SAW4 regQ decode & fused KV store."""
 
 from __future__ import annotations
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes
 
 import math
 from pathlib import Path
@@ -90,7 +91,7 @@ def extract_function_body(text: str, sig_prefix: str) -> str:
 
 def test_attention_overhaul_musa_regq_and_merge() -> None:
     path = ROOT / "features/turboquant-kv/src/attention_overhaul.hip"
-    raw = path.read_text(encoding="utf-8")
+    raw = expand_local_includes(path)
 
     # 1. MUSA build: ov_saw_regq_scan defined and wired into all 3 skinny entrypoints
     musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__"})
@@ -137,8 +138,8 @@ def test_attention_overhaul_musa_regq_and_merge() -> None:
 
 def test_saw4_fused_kv_store_musa() -> None:
     hdr = (ROOT / "features/turboquant-kv/include/saw4_gpu.hpp").read_text(encoding="utf-8")
-    hip_src = (ROOT / "features/turboquant-kv/src/saw4.hip").read_text(encoding="utf-8")
-    seams = (ROOT / "features/turboquant-kv/src/seams_cuda.cpp").read_text(encoding="utf-8")
+    hip_src = expand_local_includes(ROOT / "features/turboquant-kv/src/saw4.hip")
+    seams = expand_local_includes(ROOT / "features/turboquant-kv/src/seams_cuda.cpp")
 
     musa_hdr = preprocess_conditional(hdr, {"__CUDACC__", "__MUSA_BUILD__"})
     require("store_kv_rows_device(" in musa_hdr, "saw4_gpu.hpp must expose store_kv_rows_device on MUSA")

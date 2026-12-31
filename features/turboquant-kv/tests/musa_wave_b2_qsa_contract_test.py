@@ -285,7 +285,7 @@ def scan_musa_forbidden_ops(src: str) -> List[str]:
 
 class CutoverContractTest(unittest.TestCase):
     def test_r1_fast_r32_kernels_musa_hygiene(self) -> None:
-        hachi_src = read_text(HACHI_HIP)
+        hachi_src = expand_local_includes(HACHI_HIP)
         kernels = dict(extract_global_kernels(hachi_src))
         for kname in ("hachi_decode_skinny_factor_r32", "hachi_decode_batched_factor_r32"):
             self.assertIn(kname, kernels, f"Missing surviving winner kernel {kname}")
@@ -317,7 +317,7 @@ class CutoverContractTest(unittest.TestCase):
             for root, _, files in os.walk(d):
                 for fn in files:
                     path = os.path.join(root, fn)
-                    txt = read_text(path)
+                    txt = expand_local_includes(path)
                     for var in COLLAPSED_12_SWITCHES:
                         self.assertNotIn(var, txt, f"Collapsed switch {var} still referenced in production file {path}")
 

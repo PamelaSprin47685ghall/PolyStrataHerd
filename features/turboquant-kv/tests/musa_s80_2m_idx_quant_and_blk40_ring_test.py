@@ -213,7 +213,7 @@ class TestStaticMusaAndContracts(unittest.TestCase):
         )
 
     def test_fresh_env_names_and_idx_block_4_preserved(self) -> None:
-        seams = SEAMS_CUDA_CPP.read_text(encoding="utf-8")
+        seams = expand_local_includes(SEAMS_CUDA_CPP)
         hpp_txt = IDX_QUANT_HPP.read_text(encoding="utf-8") if IDX_QUANT_HPP.exists() else ""
         combined = seams + "\n" + hpp_txt
 
@@ -272,7 +272,7 @@ class TestStaticMusaAndContracts(unittest.TestCase):
             )
 
     def test_saw4_and_attention_overhaul_quant_and_ring_kernels_musa_safe(self) -> None:
-        saw4_txt = SAW4_HIP.read_text(encoding="utf-8")
+        saw4_txt = expand_local_includes(SAW4_HIP)
         quant_kernels = extract_function_bodies(
             saw4_txt,
             r"\w*(?:idx_pool|idx_quant|q4g32|q8g16|quant)\w*",
@@ -301,7 +301,7 @@ class TestStaticMusaAndContracts(unittest.TestCase):
                 f"saw4.hip kernel {fname} static SMEM {smem} B exceeds 3072 B mp_21 cap",
             )
 
-        ov_txt = ATTN_OVERHAUL_HIP.read_text(encoding="utf-8")
+        ov_txt = expand_local_includes(ATTN_OVERHAUL_HIP)
         ring_kernels = extract_function_bodies(ov_txt, r"\w*ring\w*")
         self.assertGreater(
             len(ring_kernels),
@@ -322,7 +322,7 @@ class TestStaticMusaAndContracts(unittest.TestCase):
             )
 
     def test_seams_cuda_cpp_contracts(self) -> None:
-        raw = SEAMS_CUDA_CPP.read_text(encoding="utf-8")
+        raw = expand_local_includes(SEAMS_CUDA_CPP)
         clean = strip_cpp_comments(raw)
 
         # 1. Splits idx_raw_bytes from idx_pool_bytes
@@ -1480,7 +1480,7 @@ class TestBlk40RingAndVmmLease(unittest.TestCase):
 
 
     def test_blk40_ring_bypasses_bfla_hachi_and_clamps_batch_graph(self) -> None:
-        raw = SEAMS_CUDA_CPP.read_text(encoding="utf-8")
+        raw = expand_local_includes(SEAMS_CUDA_CPP)
         clean = strip_cpp_comments(raw)
 
         # 1. qwen_attention must guard blk.40 via q4_blk40_ring_rows(...) > 0, never dead a.visit.window > 0
@@ -1528,7 +1528,7 @@ class TestBlk40RingAndVmmLease(unittest.TestCase):
         self.assertIn("batched_saw", alloc_fns[0][1], "q4alloc must include batched_saw in score_floats_")
 
     def test_attend_prefill_half_gemm_supports_ring_and_wrap_chunking(self) -> None:
-        ov_raw = ATTN_OVERHAUL_HIP.read_text(encoding="utf-8")
+        ov_raw = expand_local_includes(ATTN_OVERHAUL_HIP)
         ov_clean = strip_cpp_comments(ov_raw)
         pf_idx = ov_clean.find("void attend_prefill_turbo3(")
         self.assertGreater(pf_idx, 0, "Expected void attend_prefill_turbo3() in attention_overhaul.hip")
@@ -1677,7 +1677,7 @@ class TestBlk40RingAndVmmLease(unittest.TestCase):
 
 
     def test_blk40_zeros_idx_block_and_hooks_idx_store_pool(self) -> None:
-        raw = SEAMS_CUDA_CPP.read_text(encoding="utf-8")
+        raw = expand_local_includes(SEAMS_CUDA_CPP)
         clean = strip_cpp_comments(raw)
 
         # 1. q4alloc blk40_ring branch must zero b.idx_block so upstream Qwen4::block_rows skips idx_store_pool

@@ -219,7 +219,7 @@ def estimate_static_smem_bytes(body: str) -> int:
 class TestStaticRc1ThroughRc6AndMusaSafety(unittest.TestCase):
     def test_rc1_score_persistent_bounded_grid_full_warp_and_batched_api(self) -> None:
         saw4_hpp = strip_cpp_comments(SAW4_GPU_HPP.read_text(encoding="utf-8"))
-        saw4_hip = SAW4_HIP.read_text(encoding="utf-8")
+        saw4_hip = expand_local_includes(SAW4_HIP)
         saw4_hip_clean = strip_cpp_comments(saw4_hip)
 
         # 1a. q4_qsa_score_musa must not launch dim3(64) half-warp CTAs or unbounded (max_blocks+1)/2 grid
@@ -305,7 +305,7 @@ class TestStaticRc1ThroughRc6AndMusaSafety(unittest.TestCase):
 
     def test_rc2_topk_multi_cta_wide_dispatch_batched_api_and_graph_safe_workspace(self) -> None:
         saw4_hpp = strip_cpp_comments(SAW4_GPU_HPP.read_text(encoding="utf-8"))
-        saw4_hip = SAW4_HIP.read_text(encoding="utf-8")
+        saw4_hip = expand_local_includes(SAW4_HIP)
 
         topk_fns = extract_function_bodies(saw4_hip, r"q4_qsa_topk_musa")
         self.assertGreaterEqual(len(topk_fns), 1, "Missing q4_qsa_topk_musa in saw4.hip")
@@ -356,10 +356,10 @@ class TestStaticRc1ThroughRc6AndMusaSafety(unittest.TestCase):
         )
 
     def test_rc3_b4_sparse_batching_and_plan_batch_graph_support(self) -> None:
-        seams_raw = SEAMS_CUDA_CPP.read_text(encoding="utf-8")
+        seams_raw = expand_local_includes(SEAMS_CUDA_CPP)
         seams_clean = strip_cpp_comments(seams_raw)
-        saw4_hip_clean = strip_cpp_comments(SAW4_HIP.read_text(encoding="utf-8"))
-        attn_ov_clean = strip_cpp_comments(ATTN_OVERHAUL_HIP.read_text(encoding="utf-8"))
+        saw4_hip_clean = strip_cpp_comments(expand_local_includes(SAW4_HIP))
+        attn_ov_clean = strip_cpp_comments(expand_local_includes(ATTN_OVERHAUL_HIP))
 
         q4rows_fns = extract_function_bodies(seams_raw, r"q4rows")
         self.assertGreaterEqual(len(q4rows_fns), 1, "Missing q4rows() in seams_cuda.cpp")
@@ -440,7 +440,7 @@ class TestStaticRc1ThroughRc6AndMusaSafety(unittest.TestCase):
         )
 
     def test_rc5_and_rc6_drw2b_saw4_ring_and_39param_abi_preserved(self) -> None:
-        seams_cuda_raw = SEAMS_CUDA_CPP.read_text(encoding="utf-8")
+        seams_cuda_raw = expand_local_includes(SEAMS_CUDA_CPP)
         seams_cuda_clean = strip_cpp_comments(seams_cuda_raw)
         gm_raw = load_grouped_moe_seams_sources(GROUPED_MOE_SEAMS_CPP)
         gm_clean = strip_cpp_comments(gm_raw)
@@ -532,7 +532,7 @@ class TestStaticRc1ThroughRc6AndMusaSafety(unittest.TestCase):
 
         # 2. All QSA score/topk/attend MUSA kernels in saw4.hip and attention_overhaul.hip obey mp_21 safety
         for src_path in (SAW4_HIP, ATTN_OVERHAUL_HIP):
-            raw = src_path.read_text(encoding="utf-8")
+            raw = expand_local_includes(src_path)
             kernels = extract_function_bodies(
                 raw,
                 r"\w*(?:q4_qsa_score|q4_qsa_topk|attend_saw4_selected|ov_saw_selected)\w*",

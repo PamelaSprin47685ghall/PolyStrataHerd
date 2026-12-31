@@ -42,6 +42,7 @@ Ordered Requirements (N = 4):
 """
 
 from __future__ import annotations
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes
 
 import hashlib
 import pathlib
@@ -1171,7 +1172,7 @@ class QsaPrefillWide0UlpTest(unittest.TestCase):
         self.assertIn("QSA_WIDE_ORACLE_OK", run.stdout)
 
     def test_r3_musa_wide_kernels_static_and_smem_contracts(self) -> None:
-        raw = SRC_SAW4.read_text(encoding="utf-8")
+        raw = expand_local_includes(SRC_SAW4)
         musa_view = preprocess_view(
             raw, {"__MUSA_BUILD__": 1, "__MUSA_ARCH__": 210, "__MUSACC__": 1, "__HIP_PLATFORM_AMD__": 0}
         )
@@ -1239,7 +1240,7 @@ class QsaPrefillWide0UlpTest(unittest.TestCase):
             )
         )
         src_rocm = preprocess_view(
-            SRC_SAW4.read_text(encoding="utf-8"),
+            expand_local_includes(SRC_SAW4),
             {"__HIP_PLATFORM_AMD__": 1, "__MUSA_BUILD__": 0},
         )
         q4_hip = strip_cpp_comments(SRC_Q4_HIP.read_text(encoding="utf-8"))
