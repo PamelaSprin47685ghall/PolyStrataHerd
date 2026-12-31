@@ -945,7 +945,7 @@ def audit_r2_dedup_gu_routed(hip_src: str) -> List[str]:
 
     # 3) const volatile anti-LICM read of s_park
     has_volatile_read = bool(
-        re.search(r"\b(?:const\s+volatile|volatile\s+const|__volatile__)\b", body)
+        re.search(r"\b(?:const\s+volatile|volatile\s+const|__volatile__|HERD_MOE_SMEM_RO_REF)\b", body)
     )
     if not has_volatile_read:
         errs.append(
@@ -958,9 +958,9 @@ def audit_r2_dedup_gu_routed(hip_src: str) -> List[str]:
         or re.search(r"<<\s*32\s*\)\s*;[^;]*>>\s*\(\s*off\s*\*\s*8", body)
     )
     has_32bit_dst = bool(
-        re.search(r"\[\s*off\s*>>\s*2\s*\]\s*>>\s*\(\s*\(\s*off\s*&\s*2\s*\)\s*(?:\*\s*8|<<\s*3)\s*\)", body)
-        or re.search(r"\[\s*\(\s*off\s*>>\s*2\s*\)\s*\]\s*>>\s*\(\s*\(\s*off\s*&\s*2\s*\)\s*(?:\*\s*8|<<\s*3)\s*\)", body)
-        or re.search(r"off\s*>>\s*2[^;]*off\s*&\s*2", body)
+        re.search(r"\[\s*off\w*\s*>>\s*2\s*\]\s*>>\s*\(\s*\(\s*off\w*\s*&\s*2\s*\)\s*(?:\*\s*8|<<\s*3)\s*\)", body)
+        or re.search(r"\[\s*\(\s*off\w*\s*>>\s*2\s*\)\s*\]\s*>>\s*\(\s*\(\s*off\w*\s*&\s*2\s*\)\s*(?:\*\s*8|<<\s*3)\s*\)", body)
+        or re.search(r"off\w*\s*>>\s*2[^;]*off\w*\s*&\s*2", body)
     )
     if has_64bit_dst or not has_32bit_dst:
         errs.append(
@@ -1140,7 +1140,7 @@ def audit_r3_dedup_down_and_guards(hip_src: str, seams_src: str) -> List[str]:
             )
 
         # 1d) const volatile anti-LICM read
-        if not re.search(r"\b(?:const\s+volatile|volatile\s+const|__volatile__)\b", body):
+        if not re.search(r"\b(?:const\s+volatile|volatile\s+const|__volatile__|HERD_MOE_SMEM_RO_REF)\b", body):
             errs.append(
                 f"R3_DOWN_MISSING_VOLATILE_READ: `{K_DEDUP_DOWN}` missing `const volatile` / `__volatile__` read of s_park"
             )
@@ -1151,9 +1151,9 @@ def audit_r3_dedup_down_and_guards(hip_src: str, seams_src: str) -> List[str]:
             or re.search(r"\bd_full\b", body)
         )
         has_32bit_dst = bool(
-            re.search(r"\[\s*off\s*>>\s*2\s*\]\s*>>\s*\(\s*\(\s*off\s*&\s*2\s*\)\s*(?:\*\s*8|<<\s*3)\s*\)", body)
-            or re.search(r"\[\s*\(\s*off\s*>>\s*2\s*\)\s*\]\s*>>\s*\(\s*\(\s*off\s*&\s*2\s*\)\s*(?:\*\s*8|<<\s*3)\s*\)", body)
-            or re.search(r"off\s*>>\s*2[^;]*off\s*&\s*2", body)
+            re.search(r"\[\s*off\w*\s*>>\s*2\s*\]\s*>>\s*\(\s*\(\s*off\w*\s*&\s*2\s*\)\s*(?:\*\s*8|<<\s*3)\s*\)", body)
+            or re.search(r"\[\s*\(\s*off\w*\s*>>\s*2\s*\)\s*\]\s*>>\s*\(\s*\(\s*off\w*\s*&\s*2\s*\)\s*(?:\*\s*8|<<\s*3)\s*\)", body)
+            or re.search(r"off\w*\s*>>\s*2[^;]*off\w*\s*&\s*2", body)
         )
         if has_64bit_dfull or not has_32bit_dst:
             errs.append(

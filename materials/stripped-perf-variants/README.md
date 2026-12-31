@@ -23,7 +23,7 @@ consolidation of `PolyStrataHerd`.
 | Retained runtime / functional / diagnostic switches | 113 |
 | Retired whole source/header files archived (`whole-files/`) | 12 |
 | Verbatim inline variant bundles archived (`inline-variants/`) | 6 |
-| Switch-coupled unwired tests archived (`retired-tests/`) | 502 |
+| Switch-coupled unwired tests archived (`retired-tests/`) | 505 |
 | Archive coverage of collapsed env vars | `446/446` |
 
 ### Adjudication Action Breakdown
@@ -55,7 +55,7 @@ materials/stripped-perf-variants/
 │   ├── grouped-moe/
 │   ├── leapquant-v3/
 │   └── turboquant-kv/
-└── retired-tests/            # 502 switch-coupled unwired historical wave tests
+└── retired-tests/            # 505 switch-coupled unwired historical wave tests
 ```
 
 ## Archived Whole Files (`whole-files/`)
@@ -69,7 +69,7 @@ materials/stripped-perf-variants/
 | `features/grouped-moe/src/musa_tp2.hip` | `materials/stripped-perf-variants/whole-files/grouped-moe/musa_tp2.hip` | 73,723 | 1,644 | `86b7deb5244b7a6e` | Retired legacy Wave E MUSA TP2 path; superseded by symmetric PP=2 Tik-Tok (musa_sym_pp.hip). |
 | `features/grouped-moe/src/musa_tp2.hpp` | `materials/stripped-perf-variants/whole-files/grouped-moe/musa_tp2.hpp` | 8,483 | 158 | `9c54608acbf7a93f` | Header for retired legacy Wave E MUSA TP2 path. |
 | `features/leapquant-v3/src/gdn_head32_8t.cuh` | `materials/stripped-perf-variants/whole-files/leapquant-v3/gdn_head32_8t.cuh` | 6,022 | 148 | `93b6951c45d57157` | Retired 8-thread GDN head32 kernel prototype (regressed vs 32T/64T/staged production paths). |
-| `features/turboquant-kv/src/qsa_compress.hip` | `materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip` | 106,362 | 2,834 | `9d2708abe0d2612a` | Retired row-preserving QSA idx_pool (scb/q8/q4/hybrid) and KV (scb_q8/scb_q4) compression kernels (empirically regressed on 2x MTT S80 PP=2 Qwen4-35B-A3B vs native MUSA tiled QSA scorer + SAW4k4v + MUSA graphs). |
+| `features/turboquant-kv/src/qsa_compress.hip` | `materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress.hip` | 106,363 | 2,834 | `9d2708abe0d2612a` | Retired row-preserving QSA idx_pool (scb/q8/q4/hybrid) and KV (scb_q8/scb_q4) compression kernels (empirically regressed on 2x MTT S80 PP=2 Qwen4-35B-A3B vs native MUSA tiled QSA scorer + SAW4k4v + MUSA graphs). |
 | `features/turboquant-kv/include/qsa_compress_gpu.hpp` | `materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_compress_gpu.hpp` | 4,597 | 211 | `5411e2c45703549a` | Retired row-preserving QSA idx_pool/KV compression header (empirically regressed on 2x MTT S80 PP=2 Qwen4-35B-A3B: idx -10.5%..-21.1% prefill / -7.7%..-22.4% decode; kv 4.25x-5.07x slower and +12..+14 MiB peak VRAM). |
 | `features/turboquant-kv/include/qsa_sibling_tree.hpp` | `materials/stripped-perf-variants/whole-files/turboquant-kv/qsa_sibling_tree.hpp` | 3,210 | 90 | `2035ff943ce42936` | Retired Campaign 3 QSA sibling-tree speculation attention header (default OFF). |
 | `features/turboquant-kv/include/saw_k6v2_plane.hpp` | `materials/stripped-perf-variants/whole-files/turboquant-kv/saw_k6v2_plane.hpp` | 8,016 | 190 | `a6bbdb398b20f56c` | Retired experimental SAW K6V2 KV plane variant (superseded by SAW4 K4V4). |
@@ -85,7 +85,7 @@ under `// === <VAR_NAME> (<ACTION>, <ORIGINAL_PATH>:<LINE>) ===` markers.
 | `materials/stripped-perf-variants/inline-variants/aux/aux_stripped_variants.inc` | `aux` | 5 | 5 | 108 | 4,574 | `07f4479e3c17198b` |
 | `materials/stripped-perf-variants/inline-variants/grouped-moe/imma_repack_stripped_variants.inc` | `grouped-moe` | 121 | 104 | 2,748 | 151,793 | `6d959000eadd7427` |
 | `materials/stripped-perf-variants/inline-variants/grouped-moe/imma_u4_and_asym_stripped_variants.inc` | `grouped-moe` | 129 | 116 | 3,466 | 172,716 | `53b9ce1d25c628ae` |
-| `materials/stripped-perf-variants/inline-variants/grouped-moe/seams_and_sym_stripped_variants.inc` | `grouped-moe` | 199 | 143 | 11,460 | 570,182 | `538b8e1deae36b83` |
+| `materials/stripped-perf-variants/inline-variants/grouped-moe/seams_and_sym_stripped_variants.inc` | `grouped-moe` | 199 | 143 | 11,460 | 570,184 | `538b8e1deae36b83` |
 | `materials/stripped-perf-variants/inline-variants/leapquant-v3/leapquant_stripped_variants.inc` | `leapquant-v3` | 60 | 35 | 4,523 | 214,353 | `b4dd7c2cdfbc17df` |
 | `materials/stripped-perf-variants/inline-variants/turboquant-kv/turboquant_stripped_variants.inc` | `turboquant-kv` | 52 | 40 | 4,009 | 208,584 | `cac0b02d0e360c5a` |
 
@@ -94,10 +94,10 @@ under `// === <VAR_NAME> (<ACTION>, <ORIGINAL_PATH>:<LINE>) ===` markers.
 | Feature | Archived Tests |
 | --- | ---: |
 | `batch-copy-draft` | 2 |
-| `grouped-moe` | 362 |
+| `grouped-moe` | 363 |
 | `leapquant-v3` | 56 |
 | `turboquant-kv` | 82 |
-| **Total** | **502** |
+| **Total** | **505** |
 
 ## Critical Hardware-Hazard & Regression Warnings
 
@@ -157,4 +157,4 @@ cross-file accessors `seam_trace_enabled()`, `debug_trace_enabled()`, `dspark_tr
 
 ## Pass 2 Wave 1 Archive Update
 
-Archived 155 additional unwired historical `musa_wave_*`/`rocm_wave_*` tests (breakdown: `grouped-moe`: 104, `turboquant-kv`: 32, `leapquant-v3`: 19) while retaining CMake-wired tests, `tools/`-referenced tests (`musa_wave_cdm15d_u3_vgpr_red_test.py`), `5ec0cff` regression tests (`musa_wave_b2_qsa_contract_test.py`), and the 3 active `imma_gr_u4_asym` tests. Total `retired-tests/` entries: **502** (also cleaned 114 orphan `.pyc` files).
+Archived 155 additional unwired historical `musa_wave_*`/`rocm_wave_*` tests (breakdown: `grouped-moe`: 104, `turboquant-kv`: 32, `leapquant-v3`: 19) while retaining CMake-wired tests, `tools/`-referenced tests (`musa_wave_cdm15d_u3_vgpr_red_test.py`), `5ec0cff` regression tests (`musa_wave_b2_qsa_contract_test.py`), and the 3 active `imma_gr_u4_asym` tests. Total `retired-tests/` entries: **505** (also cleaned 114 orphan `.pyc` files).

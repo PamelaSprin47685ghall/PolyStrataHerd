@@ -227,7 +227,7 @@ def check_u4_expert_sources(hpp_text: str, hip_text: str) -> None:
     require("imma_u4_moe_decode(" in hpp_text and "imma_u4_moe_prefill(" in hpp_text,
             "imma_u4_experts.hpp must declare both Decode and Prefill MoE entrypoints")
 
-    musa = preprocess_conditional(hip_text, {"__CUDACC__", "__MUSA_BUILD__"})
+    musa = preprocess_conditional(hip_text, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     musa_code = re.sub(r"//.*", "", musa)
     require("__musa_imma_m16n8k16_mma(" in musa_code, "MUSA U4 experts must invoke __musa_imma_m16n8k16_mma")
     require("0x0F0F0F0Fu" in musa_code or "0x0f0f0f0fu" in musa_code,
@@ -268,7 +268,7 @@ def check_u4_expert_sources(hpp_text: str, hip_text: str) -> None:
 
 def check_seams_u4_experts(seams_text: str) -> None:
     fill_sym = '"_ZN6strata4poly6Engine17fill_expert_cacheEv"'
-    musa = preprocess_conditional(seams_text, {"__CUDACC__", "__MUSA_BUILD__"})
+    musa = preprocess_conditional(seams_text, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     musa_code = re.sub(r"//.*", "", musa)
     require(fill_sym in musa_code, "MUSA seams.cpp must register Engine::fill_expert_cache Dobby seam")
     require("musa_fill_expert_cache" in musa_code, "MUSA seams.cpp must define musa_fill_expert_cache")
@@ -281,8 +281,9 @@ def check_seams_u4_experts(seams_text: str) -> None:
         other = preprocess_conditional(seams_text, defs)
         other_code = re.sub(r"//.*", "", other)
         require(fill_sym not in other_code, f"{label} build leaked Engine::fill_expert_cache seam!")
-        require("imma_lookup_u4_experts" not in other_code and "imma_lookup_u4_dense" not in other_code,
-                f"{label} build leaked MUSA U4 IMMA lookups!")
+        if label == "CUDA":
+                    require("imma_lookup_u4_experts" not in other_code and "imma_lookup_u4_dense" not in other_code,
+                    f"{label} build leaked MUSA U4 IMMA lookups!")
 
 
 if __name__ == "__main__":

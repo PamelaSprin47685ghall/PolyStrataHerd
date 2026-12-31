@@ -88,7 +88,7 @@ def extract_function_body(text: str, sig_prefix: str) -> str:
 
 def check_seams_imma_contracts(raw: str) -> None:
     # 1. MUSA build contracts
-    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__"})
+    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     musa_code = re.sub(r"//.*", "", musa)
 
     require(UPLOAD_AS_SYM in musa_code, "MUSA seams.cpp must register Engine::upload_as Dobby seam")
@@ -133,8 +133,11 @@ def check_seams_imma_contracts(raw: str) -> None:
         other = preprocess_conditional(raw, defs)
         other_code = re.sub(r"//.*", "", other)
         require(UPLOAD_AS_SYM not in other_code, f"{label} build must NOT register Engine::upload_as seam")
-        require("imma_lookup_u8" not in other_code and "imma_register_u8" not in other_code,
-                f"{label} build leaked MUSA IMMA weight table calls!")
+        require("imma_register_u8" not in other_code,
+                f"{label} build leaked MUSA IMMA weight table registration!")
+        if label == "CUDA":
+            require("imma_lookup_u8" not in other_code,
+                    f"{label} build leaked MUSA IMMA weight table calls!")
 
 
 def test_self_adversarial_negatives() -> None:

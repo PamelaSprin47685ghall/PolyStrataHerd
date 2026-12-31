@@ -86,7 +86,7 @@ def test_seams_musa_vs_cuda_vs_hip() -> None:
 
     # 1. MUSA build: gemm_iq_i8_takes gates strictly on {8,12,13,14,17,18,21,22}, fail-closed i8_prefill,
     #    and registers zero-fence grouped-moe.qwen4-gr-finish.
-    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__"})
+    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     require('"_ZN6strata7kernels16gemm_iq_i8_takesEii"' in musa,
             "MUSA seams.cpp missing _ZN6strata7kernels16gemm_iq_i8_takesEii seam")
     require("grouped-moe.musa-i8-takes" in musa and "Pad::compiler, true" in musa,
@@ -140,13 +140,13 @@ def test_seams_musa_vs_cuda_vs_hip() -> None:
 def test_prefill_hip_musa_smem_caps_and_kquants() -> None:
     prefill_path = ROOT / "features/grouped-moe/src/prefill.hip"
     raw = prefill_path.read_text(encoding="utf-8")
-    for label, defs in (("MUSA", {"__CUDACC__", "__MUSA_BUILD__"}), ("HIP", {"__HIPCC__", "STRATA_USE_HIP"})):
+    for label, defs in (("MUSA", {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"}), ("HIP", {"__HIPCC__", "STRATA_USE_HIP"})):
         code = preprocess_conditional(raw, defs)
         for t in ("12", "13", "14"):
             require(f"struct Weight<{t}>" in code, f"{label} prefill.hip missing Weight<{t}>")
             require(f"LAUNCH({t}, 32)" in code and f"LAUNCH({t}, 64)" in code,
                     f"{label} prefill.hip missing LAUNCH({t}, 32/64)")
-    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__"})
+    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     dispatch = extract_function_body(musa, "bool prefill_i8(")
     require("LAUNCH(17, 32)" in dispatch and "LAUNCH(17, 64)" not in dispatch,
             "MUSA prefill.hip must cap Type 17 at Rows=32 for 28 KiB mp_21 SMEM")

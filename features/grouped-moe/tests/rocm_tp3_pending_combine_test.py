@@ -192,7 +192,7 @@ int main() {
         owner = {sc.rank,{sc.shared}};
         for (int mode_id : {0,1,2,3}) {
         take_collective = mode_id != 0;
-        distinct_snapshots = mode_id == 1;
+        distinct_snapshots = (mode_id == 0 || mode_id == 1);
         e.rows_of_[2].snap = e.snapshots + (mode_id == 2 ? 0 : 1);
         e.rows_of_[1].snap = mode_id == 3 ? e.snapshots : nullptr;
         for (Mode variant : {U8, Compact, AsymDeclined, AsymRejected, AsymAccepted}) {
@@ -232,6 +232,7 @@ class PendingCombine(unittest.TestCase):
         hip = Path(os.environ.get('HERD_TEST_TP3_HIP', SRC / 'musa_sym_tp3.hip')).read_text()
         source = '\n'.join([
             PREAMBLE,
+            '#include <herd/env.hpp>',
             '#include "rocm_tp3_gr_u8.hpp"',
             definition(seams, 'struct PendingMoeCombine {'),
             definition(seams, 'struct MoeCombineAlreadyDone {'),
@@ -244,7 +245,7 @@ class PendingCombine(unittest.TestCase):
         ])
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'pending'
-            subprocess.run(['c++', '-std=c++17', '-fno-strict-aliasing', '-I', SRC, '-x', 'c++', '-', '-o', exe],
+            subprocess.run(['c++', '-std=c++17', '-fno-strict-aliasing', '-I', SRC, '-I', SRC.parent.parent / 'core' / 'include', '-x', 'c++', '-', '-o', exe],
                            input=source, text=True, check=True)
             env = {k: v for k, v in os.environ.items() if not k.startswith('HERD_')}
             subprocess.run([exe], env=env, check=True)

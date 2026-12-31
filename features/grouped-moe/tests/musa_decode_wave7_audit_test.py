@@ -90,7 +90,7 @@ def test_grouped_hip_musa_fused_routed_and_gr_down() -> None:
     hpp_raw = (ROOT / "features/grouped-moe/src/grouped.hpp").read_text(encoding="utf-8")
 
     # 1. MUSA grouped.hip exposes fused routed gate/up and has zero RDNA2 "+v" inline asm
-    musa = preprocess_conditional(grouped_raw, {"__CUDACC__", "__MUSA_BUILD__"})
+    musa = preprocess_conditional(grouped_raw, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     for sym in (
         "bool routed_gate_up_supported(",
         "bool mixed_gate_up_supported(",
@@ -126,7 +126,7 @@ def test_seams_musa_decode_and_cuda_isolation() -> None:
     raw = load_grouped_moe_seams_sources(ROOT / "features/grouped-moe/src/seams.cpp")
 
     # 1. MUSA seams.cpp
-    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__"})
+    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     moe_card = re.sub(r"//.*", "", extract_function_body(musa, "bool moe_card("))
     require("native_scalar = false" in moe_card,
             "MUSA moe_card must set native_scalar = false so rows==1 enters 128-lane kernels")

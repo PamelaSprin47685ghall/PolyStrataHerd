@@ -20,7 +20,7 @@
     },
     "whole_files_archived": 12,
     "inline_bundles_archived": 6,
-    "retired_tests_archived": 502,
+    "retired_tests_archived": 505,
     "archive_coverage": "446/446"
   },
   "whole_files": [
@@ -4703,6 +4703,30 @@
       "sha256": "12aca3ab3f22830443488d3b7925e003336dfb11c48c3af7d0a362189022b3a9",
       "bytes": 134616,
       "lines": 2900
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/qsa_prefill_wide_0ulp_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/qsa_prefill_wide_0ulp_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "7763ad8525e4b21e2de78e4f70c298bcfcf2aa8d0712e430c2a983803c4a8624",
+      "bytes": 52854,
+      "lines": 1266
+    },
+    {
+      "original_path": "features/turboquant-kv/tests/musa_saw4_wave7_audit_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/turboquant-kv/musa_saw4_wave7_audit_test.py",
+      "feature": "turboquant-kv",
+      "sha256": "48b4759ca8bb9f91c4e4b810b2fc53e7e0d090b7ee2c08fd3032b51967ec245d",
+      "bytes": 13933,
+      "lines": 290
+    },
+    {
+      "original_path": "features/grouped-moe/tests/musa_wave12_14_audit_test.py",
+      "archive_path": "materials/stripped-perf-variants/retired-tests/grouped-moe/musa_wave12_14_audit_test.py",
+      "feature": "grouped-moe",
+      "sha256": "a0ceb803e9cd9193f8258747e3b21fbeaff5d6dfb202515954694f91d1a4294d",
+      "bytes": 15281,
+      "lines": 289
     }
   ],
   "collapsed_switches": [

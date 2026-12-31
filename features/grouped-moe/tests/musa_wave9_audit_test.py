@@ -85,7 +85,7 @@ def extract_function_body(text: str, sig_prefix: str) -> str:
 
 def test_prefill_single_dense_and_compact_chunks() -> None:
     raw = (ROOT / "features/grouped-moe/src/prefill.hip").read_text(encoding="utf-8")
-    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__"})
+    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     hip = preprocess_conditional(raw, {"__HIPCC__", "__HIP_PLATFORM_AMD__", "STRATA_USE_HIP"})
 
     dispatch = re.sub(r"//.*", "", extract_function_body(musa, "bool prefill_i8("))
@@ -109,7 +109,7 @@ def test_prefill_single_dense_and_compact_chunks() -> None:
 
 def test_leap_wy_state_musa_no_shfl() -> None:
     raw = (ROOT / "features/leapquant-v3/src/gdn_leap.hip").read_text(encoding="utf-8")
-    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__"})
+    musa = preprocess_conditional(raw, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     hip = preprocess_conditional(raw, {"__HIPCC__", "__HIP_PLATFORM_AMD__", "STRATA_USE_HIP"})
 
     wy_musa = re.sub(r"//.*", "", extract_function_body(musa, "leap_wy_state("))
@@ -126,7 +126,7 @@ def test_leap_wy_state_musa_no_shfl() -> None:
 
 def test_gr_down_smem_and_lin_mixed_seam() -> None:
     grp = (ROOT / "features/grouped-moe/src/grouped.hip").read_text(encoding="utf-8")
-    grp_musa = preprocess_conditional(grp, {"__CUDACC__", "__MUSA_BUILD__"})
+    grp_musa = preprocess_conditional(grp, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     down_k = re.sub(r"//.*", "", extract_function_body(grp_musa, "q4_gr_down_q8_nofence_kernel("))
     require("s_xq" in down_k and "s_xd" in down_k,
             "q4_gr_down_q8_nofence_kernel must cache xn_xq in SMEM for MAX_T <= 2 to eliminate 32x DRAM re-reads")
@@ -135,7 +135,7 @@ def test_gr_down_smem_and_lin_mixed_seam() -> None:
 
     from seams_loader import load_grouped_moe_seams_sources
     seams = load_grouped_moe_seams_sources(ROOT / "features/grouped-moe/src/seams.cpp")
-    seams_musa = preprocess_conditional(seams, {"__CUDACC__", "__MUSA_BUILD__"})
+    seams_musa = preprocess_conditional(seams, {"__CUDACC__", "__MUSA_BUILD__", "HERD_IMMA_REPACK_ENGINE"})
     seams_cuda = preprocess_conditional(seams, {"__CUDACC__"})
     seams_hip = preprocess_conditional(seams, {"__HIPCC__", "STRATA_USE_HIP"})
     sym = '"_ZN6strata4poly5Qwen49lin_mixedEPKPKNS0_3DevEPKPfii"'
