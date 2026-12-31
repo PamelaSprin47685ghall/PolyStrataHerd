@@ -33,7 +33,7 @@ Run via:
   PYTHONDONTWRITEBYTECODE=1 python3 features/turboquant-kv/tests/musa_s80_longctx_decode_speed_test.py
 """
 from __future__ import annotations
-import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import load_grouped_moe_seams_sources
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes, load_grouped_moe_seams_sources
 
 import re
 import shutil
@@ -521,7 +521,7 @@ class TestStaticRc1ThroughRc6AndMusaSafety(unittest.TestCase):
         for path in TARGET_FILES:
             if not path.exists():
                 continue
-            txt = path.read_text(encoding="utf-8", errors="replace")
+            txt = expand_local_includes(path)
             for sw in RETIRED_ENV_SWITCHES:
                 if sw in txt:
                     retired_hits.append(f"{path.relative_to(REPO_ROOT)}: {sw}")

@@ -20,7 +20,7 @@ Runs deterministically in <15s via:
   PYTHONDONTWRITEBYTECODE=1 python3 features/turboquant-kv/tests/musa_s80_2m_idx_quant_and_blk40_ring_test.py
 """
 from __future__ import annotations
-import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import load_grouped_moe_seams_sources
+import sys as _s; _s.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]/"grouped-moe"/"tests")); from seams_loader import expand_local_includes, load_grouped_moe_seams_sources
 
 import math
 import os
@@ -202,7 +202,7 @@ class TestStaticMusaAndContracts(unittest.TestCase):
         for path in TARGET_FILES:
             if not path.exists():
                 continue
-            txt = path.read_text(encoding="utf-8", errors="replace")
+            txt = expand_local_includes(path)
             for env_name in RETIRED_ENV_SWITCHES:
                 if env_name in txt:
                     violations.append(f"{path.relative_to(REPO_ROOT)}: {env_name}")
