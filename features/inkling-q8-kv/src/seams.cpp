@@ -279,7 +279,7 @@ int register_seams() {
             }
         }
     }
-    if (const char* mask = herd::env_str("HERD_INKLING_FP16_VISITS")) {
+    if (const char* mask = herd::env_raw("HERD_INKLING_FP16_VISITS")) {
         const auto* end = mask + std::strlen(mask);
         const auto parsed = std::from_chars(mask, end, override_mask, 16);
         if (parsed.ec != std::errc{} || parsed.ptr != end) {

@@ -120,8 +120,12 @@ inline float env_float(const char * name, float default_val, float min_val,
     return parsed;
 }
 
+inline const char * env_raw(const char * name) noexcept {
+    return name ? std::getenv(name) : nullptr;
+}
+
 inline bool env_is_set(const char * name) noexcept {
-    return name && std::getenv(name) != nullptr;
+    return env_raw(name) != nullptr;
 }
 
 inline const char * env_str(const char * name,
