@@ -157,10 +157,58 @@ inline bool rocm_sym_pp_enabled_env() noexcept {
 }
 
 
-inline bool parse_strict_toggle_env(const char* tag,const char* name,const char* v,bool def=false) noexcept { if(!v||!*v)return def; if(!std::strcmp(v,"0")||!std::strcmp(v,"off")||!std::strcmp(v,"none"))return false; if(!std::strcmp(v,"1")||!std::strcmp(v,"on"))return true; std::fprintf(stderr,"[%s] FATAL: invalid %s='%s' (expected none|off|0|on|1)\n",tag?tag:"herd",name?name:"(null)",v); std::fflush(stderr); std::abort(); }
+inline bool parse_strict_toggle_env(const char * tag, const char * name,
+                                    const char * value,
+                                    bool default_on = false) noexcept {
+    if (!value || value[0] == '\0') { return default_on; }
+    if (std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0 ||
+        std::strcmp(value, "none") == 0) { return false; }
+    if (std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0) { return true; }
+    std::fprintf(stderr, "[%s] FATAL: invalid %s='%s' (expected none|off|0|on|1)\n",
+                 tag ? tag : "herd", name ? name : "(null)", value);
+    std::fflush(stderr);
+    std::abort();
+}
 
-inline bool parse_strict_toggle_getenv(const char* tag,const char* name,bool def=false) noexcept { return parse_strict_toggle_env(tag,name,std::getenv(name),def); }
-inline float parse_strict_float_exclusive_min_env(const char* tag,const char* name,const char* v,float def,float lo,float hi) noexcept { if(!v||!*v)return def; errno=0; char* e=nullptr; const float x=std::strtof(v,&e); if(errno==ERANGE||!e||e==v||*e!='\0'||!std::isfinite(x)||!(x>lo)||x>hi){ std::fprintf(stderr,"[%s] FATAL: invalid %s='%s' (expected float in (%.4g, %.4g])\n",tag?tag:"herd",name?name:"(null)",v,lo,hi); std::fflush(stderr); std::abort(); } return x; }
-inline float parse_strict_float_exclusive_min_getenv(const char* tag,const char* name,float def,float lo,float hi) noexcept { return parse_strict_float_exclusive_min_env(tag,name,std::getenv(name),def,lo,hi); }
-inline int env_positive_int_clamped(const char* name,int def,int lo,int hi) noexcept { if(!name)return def; const char* v=std::getenv(name); if(!v||!*v)return def; errno=0; char* e=nullptr; const long x=std::strtol(v,&e,10); if(errno==ERANGE||e==v||*e!='\0'||x<=0)return def; if(x<lo)return lo; if(x>hi)return hi; return (int)x; }
+inline bool parse_strict_toggle_getenv(const char * tag, const char * name,
+                                       bool default_on = false) noexcept {
+    return parse_strict_toggle_env(tag, name, name ? std::getenv(name) : nullptr, default_on);
+}
+
+inline float parse_strict_float_exclusive_min_env(const char * tag, const char * name,
+                                                  const char * value, float default_val,
+                                                  float min_exclusive, float max_inclusive) noexcept {
+    if (!value || value[0] == '\0') { return default_val; }
+    errno = 0;
+    char * end = nullptr;
+    const float parsed = std::strtof(value, &end);
+    if (errno == ERANGE || !end || end == value || *end != '\0' ||
+        !std::isfinite(parsed) || !(parsed > min_exclusive) || parsed > max_inclusive) {
+        std::fprintf(stderr, "[%s] FATAL: invalid %s='%s' (expected float in (%.4g, %.4g])\n",
+                     tag ? tag : "herd", name ? name : "(null)", value, min_exclusive, max_inclusive);
+        std::fflush(stderr);
+        std::abort();
+    }
+    return parsed;
+}
+
+inline float parse_strict_float_exclusive_min_getenv(const char * tag, const char * name,
+                                                     float default_val, float min_exclusive,
+                                                     float max_inclusive) noexcept {
+    return parse_strict_float_exclusive_min_env(tag, name, name ? std::getenv(name) : nullptr,
+                                                default_val, min_exclusive, max_inclusive);
+}
+
+inline int env_positive_int_clamped(const char * name, int default_val, int min_val, int max_val) noexcept {
+    if (!name) return default_val;
+    const char * v = std::getenv(name);
+    if (!v || v[0] == '\0') return default_val;
+    errno = 0;
+    char * end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno == ERANGE || end == v || *end != '\0' || parsed <= 0) return default_val;
+    if (parsed < static_cast<long>(min_val)) return min_val;
+    if (parsed > static_cast<long>(max_val)) return max_val;
+    return static_cast<int>(parsed);
+}
 } // namespace herd

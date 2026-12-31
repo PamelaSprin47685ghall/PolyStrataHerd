@@ -12,7 +12,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <herd/env.hpp>
 
 namespace herd::bfla {
 namespace {
@@ -38,7 +37,13 @@ void check(hipError_t e) {
     std::fprintf(stderr, "BFLA: invalid %s\n", name);
     std::abort();
 }
+int env_int(const char* name, int current, int min_value) {
     return herd::parse_strict_int_getenv("BFLA", name, current, min_value, std::numeric_limits<int>::max());
+}
+bool valid_config(const Config& c) {
+    return std::isfinite(c.ratio) && c.ratio > 0 && c.ratio <= 1 && c.min_keys >= 0 &&
+        c.sink_blocks >= 0 && c.recent_blocks >= 0 && c.protected_tail >= 0;
+}
 // Reallocate the prototype plane and carry the completed prototypes forward.
 void grow_means(LayerIndex& idx, int blocks, hipStream_t stream) {
     if (blocks <= idx.cap_blocks || idx.kv_heads <= 0) return;
@@ -711,8 +716,17 @@ Config parse_config_from_env() {
     c.min_keys = env_int("HERD_BFLA_MIN_KEYS", c.min_keys, 256);
     c.sink_blocks = env_int("HERD_BFLA_SINK", c.sink_blocks, 0);
     c.recent_blocks = env_int("HERD_BFLA_RECENT", c.recent_blocks, 0);
-    c.enabled = herd::parse_strict_toggle_getenv("BFLA", "HERD_BFLA", false);
-    c.ratio = herd::parse_strict_float_exclusive_min_getenv("BFLA", "HERD_BFLA_RATIO", c.ratio, 0.0f, 1.0f);
+    c.protected_tail = env_int("HERD_BFLA_TAIL", c.protected_tail, 0);
+    c.dense_pct = env_int("HERD_BFLA_DENSE_PCT", c.dense_pct, 50);
+    if (c.dense_pct > 95) bad_env("HERD_BFLA_DENSE_PCT");
+    return c;
+}
+LayerIndex::~LayerIndex() {
+    if (d_sub_means) (void)hipFree(d_sub_means);
+    if (d_active_sum) (void)hipFree(d_active_sum);
+    if (d_query_tail) (void)hipFree(d_query_tail);
+}
+LayerIndex::LayerIndex(LayerIndex&& o) noexcept { *this = std::move(o); }
 LayerIndex& LayerIndex::operator=(LayerIndex&& o) noexcept {
     if (this != &o) {
         if (d_sub_means) (void)hipFree(d_sub_means);
