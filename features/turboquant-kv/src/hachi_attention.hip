@@ -33,6 +33,7 @@ constexpr auto hipEventDisableTiming = cudaEventDisableTiming;
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include <herd/env.hpp>
 
 namespace herd::hachi {
 
@@ -3987,29 +3988,11 @@ int decode_split_count(int64_t visible, int heads, int tokens, size_t partial_ca
 
 // Strict integer/float env parsers for fail-closed preflight.
 int parse_int_env(const char* name, int def_val, int min_val, int max_val) {
-    const char* raw = std::getenv(name);
-    if (!raw || raw[0] == '\0') return def_val;
-    char* end = nullptr;
-    const long v = std::strtol(raw, &end, 10);
-    if (!end || *end != '\0' || v < min_val || v > max_val) {
-        std::fprintf(stderr, "HachiWare: invalid %s='%s' (expected integer in [%d, %d])\n",
-                     name, raw, min_val, max_val);
-        std::abort();
-    }
-    return int(v);
+    return herd::parse_strict_int_getenv("HachiWare", name, def_val, min_val, max_val);
 }
 
 float parse_float_env(const char* name, float def_val, float min_exclusive, float max_inclusive) {
-    const char* raw = std::getenv(name);
-    if (!raw || raw[0] == '\0') return def_val;
-    char* end = nullptr;
-    const float v = std::strtof(raw, &end);
-    if (!end || *end != '\0' || !std::isfinite(v) || !(v > min_exclusive) || v > max_inclusive) {
-        std::fprintf(stderr, "HachiWare: invalid %s='%s' (expected float in (%.4g, %.4g])\n",
-                     name, raw, min_exclusive, max_inclusive);
-        std::abort();
-    }
-    return v;
+    return herd::parse_strict_float_exclusive_min_getenv("HachiWare", name, def_val, min_exclusive, max_inclusive);
 }
 
 int eb_retention_floor(int rows) { return std::max(16, int((3LL * rows + 9) / 10)); }
@@ -4101,22 +4084,11 @@ int route_two_heads(const float* scb, const float* eb) {
 
 Config parse_config_from_env() {
     Config cfg;
-    const char* raw = std::getenv("HERD_HACHI");
-    if (!raw || raw[0] == '\0' ||
-        std::strcmp(raw, "0") == 0 ||
-        std::strcmp(raw, "off") == 0 ||
-        std::strcmp(raw, "none") == 0) {
-        cfg.enabled = false;
-    } else if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0) {
-        cfg.enabled = true;
-    } else {
-        std::fprintf(stderr, "HachiWare: invalid HERD_HACHI='%s' (expected none|off|0|1|on)\n", raw);
-        std::abort();
-    }
+    cfg.enabled = herd::parse_strict_toggle_getenv("HachiWare", "HERD_HACHI", false);
 
     cfg.min_seal_keys = parse_int_env("HERD_HACHI_MIN_KEYS", cfg.min_seal_keys, 128, 1 << 24);
     // Backward-compatible single rank first (only when explicitly set), then independent K/V overrides.
-    if (const char* legacy_rank = std::getenv("HERD_HACHI_RANK"); legacy_rank && legacy_rank[0] != '\0') {
+    if (herd::env_str("HERD_HACHI_RANK") != nullptr) {
         const int r = parse_int_env("HERD_HACHI_RANK", cfg.scb_rank_k, 1, kMaxRank);
         cfg.scb_rank_k = r;
         cfg.scb_rank_v = r;
@@ -4132,25 +4104,10 @@ Config parse_config_from_env() {
     // (design §7.1–7.2). Explicit 0/1 wins; otherwise enable it only without head
     // overrides. Programmatic callers must opt in.
     {
-        const char* raw = std::getenv("HERD_HACHI_AUTO_ROUTE");
-        if (raw && raw[0] != '\0') {
-            if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "off") == 0 ||
-                std::strcmp(raw, "none") == 0 || std::strcmp(raw, "") == 0) {
-                cfg.auto_route = false;
-            } else if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0) {
-                cfg.auto_route = true;
-            } else {
-                std::fprintf(stderr,
-                             "HachiWare: invalid HERD_HACHI_AUTO_ROUTE='%s' (expected 0/off/none or 1/on)\n",
-                             raw);
-                std::abort();
-            }
+        if (const char* raw = herd::env_str("HERD_HACHI_AUTO_ROUTE")) {
+            cfg.auto_route = herd::parse_strict_toggle_env("HachiWare", "HERD_HACHI_AUTO_ROUTE", raw, false);
         } else {
-            const char* scb_env = std::getenv("HERD_HACHI_SCB_HEAD");
-            const char* eb_env = std::getenv("HERD_HACHI_EB_HEAD");
-            const bool scb_set = scb_env && scb_env[0] != '\0';
-            const bool eb_set = eb_env && eb_env[0] != '\0';
-            cfg.auto_route = !(scb_set || eb_set);
+            cfg.auto_route = !(herd::env_str("HERD_HACHI_SCB_HEAD") || herd::env_str("HERD_HACHI_EB_HEAD"));
         }
     }
     return cfg;

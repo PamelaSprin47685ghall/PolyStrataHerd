@@ -156,4 +156,11 @@ inline bool rocm_sym_pp_enabled_env() noexcept {
     return env_flag_01("HERD_ROCM_SYM_PP", false);
 }
 
+
+inline bool parse_strict_toggle_env(const char* tag,const char* name,const char* v,bool def=false) noexcept { if(!v||!*v)return def; if(!std::strcmp(v,"0")||!std::strcmp(v,"off")||!std::strcmp(v,"none"))return false; if(!std::strcmp(v,"1")||!std::strcmp(v,"on"))return true; std::fprintf(stderr,"[%s] FATAL: invalid %s='%s' (expected none|off|0|on|1)\n",tag?tag:"herd",name?name:"(null)",v); std::fflush(stderr); std::abort(); }
+
+inline bool parse_strict_toggle_getenv(const char* tag,const char* name,bool def=false) noexcept { return parse_strict_toggle_env(tag,name,std::getenv(name),def); }
+inline float parse_strict_float_exclusive_min_env(const char* tag,const char* name,const char* v,float def,float lo,float hi) noexcept { if(!v||!*v)return def; errno=0; char* e=nullptr; const float x=std::strtof(v,&e); if(errno==ERANGE||!e||e==v||*e!='\0'||!std::isfinite(x)||!(x>lo)||x>hi){ std::fprintf(stderr,"[%s] FATAL: invalid %s='%s' (expected float in (%.4g, %.4g])\n",tag?tag:"herd",name?name:"(null)",v,lo,hi); std::fflush(stderr); std::abort(); } return x; }
+inline float parse_strict_float_exclusive_min_getenv(const char* tag,const char* name,float def,float lo,float hi) noexcept { return parse_strict_float_exclusive_min_env(tag,name,std::getenv(name),def,lo,hi); }
+inline int env_positive_int_clamped(const char* name,int def,int lo,int hi) noexcept { if(!name)return def; const char* v=std::getenv(name); if(!v||!*v)return def; errno=0; char* e=nullptr; const long x=std::strtol(v,&e,10); if(errno==ERANGE||e==v||*e!='\0'||x<=0)return def; if(x<lo)return lo; if(x>hi)return hi; return (int)x; }
 } // namespace herd

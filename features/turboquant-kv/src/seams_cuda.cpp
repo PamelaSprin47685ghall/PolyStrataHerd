@@ -661,12 +661,12 @@ void preflight() {
         std::abort();
     }
     (void)herd::turbo_kv::b1_vmm::enabled_by_env();
-    if (const char* value=std::getenv("HERD_SAGE_HACHI_VMM"); value && *value && std::strcmp(value,"0")) {
+    if (const char* value=herd::env_str("HERD_SAGE_HACHI_VMM"); value && *value && std::strcmp(value,"0")) {
         if (std::strcmp(value,"1") || !herd_cuda_turboquant_diagnostic || layout==KvLayout::native)
             fail("HERD_SAGE_HACHI_VMM=1 requires a diagnostic executable and compressed HERD_TQ_KV");
         q35_vmm=true;
     }
-    if (const char* value=std::getenv("HERD_QWEN4_HACHI_VMM"); value && *value && std::strcmp(value,"0")) {
+    if (const char* value=herd::env_str("HERD_QWEN4_HACHI_VMM"); value && *value && std::strcmp(value,"0")) {
         if (std::strcmp(value,"1") || !herd_cuda_turboquant_diagnostic || layout==KvLayout::native)
             fail("HERD_QWEN4_HACHI_VMM=1 requires a diagnostic executable and compressed HERD_TQ_KV");
         q4_vmm=true;
@@ -675,7 +675,7 @@ void preflight() {
     bh::add(registry);
     registry.seal();
     for (unsigned i = 0; i < std::size(providers); ++i) {
-        const char* value = std::getenv(extension_names[i]);
+        const char* value = herd::env_str(extension_names[i]);
         if (!value || !*value || !std::strcmp(value, "0")) continue;
         if (!std::strcmp(value, "1")) providers[i] = registry.find(extension_names[i]);
         if (!providers[i] || layout == KvLayout::native) {
@@ -1353,7 +1353,7 @@ int q4_block_index(const Qwen4* e, const Qwen4::Block& b) noexcept {
 int q4_blk40_ring_rows(const Qwen4* e, int il) noexcept {
     if (!e || !saw() || q4_fp16_kv_active(e)) return 0;
     if (il < e->n_layer_ || il >= int(e->blocks_.size()) || e->blocks_[size_t(il)].gdn) return 0;
-    const char* v = std::getenv("HERD_BLK40_RING");
+    const char* v = herd::env_str("HERD_BLK40_RING");
     if (v && v[0] != '\0') {
         if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0)
             return 0;
@@ -2201,7 +2201,7 @@ void q4rows(Qwen4* e, Qwen4::Block& b, int il, int n) {
             }
         }
         void init(cudaStream_t stream, int rows) {
-            const char* env = std::getenv("HERD_MUSA_PROFILE_QSA");
+            const char* env = herd::env_str("HERD_MUSA_PROFILE_QSA");
             if (!env || !(env[0] == '1' && env[1] == '\0') || rows < 2) return;
             static int prof_qsa_cnt = 0;
             if (prof_qsa_cnt >= 25) return;

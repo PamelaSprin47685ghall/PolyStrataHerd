@@ -1129,7 +1129,7 @@ bool diag_q8() {
 #if defined(HERD_TURBOQUANT_TEST_DIAGNOSTICS)
     // Cache the selection: cache layout must not change during an engine's lifetime.
     static const bool enabled = [] {
-        const char* value = std::getenv("HERD_TURBOQUANT_DIAG_Q8");
+        const char* value = herd::env_str("HERD_TURBOQUANT_DIAG_Q8");
         return value && std::strcmp(value, "1") == 0;
     }();
     return enabled;
@@ -1249,7 +1249,7 @@ void alloc_caches_kv(Qwen35* e) {
 // immediately after its store. Graph capture cannot accommodate host copies.
 void diagnose_values(Qwen35* e, Block& b, int64_t pos, int n,
                      const float* input, const void* cache, int64_t physical, const long long* at, bool q8) {
-    const char* enabled = std::getenv("HERD_TURBOQUANT_DIAG_V");
+    const char* enabled = herd::env_str("HERD_TURBOQUANT_DIAG_V");
     if (!enabled || std::strcmp(enabled, "1") != 0 || n <= 0) return;
     if (e->recording_) {
         throw std::runtime_error("HERD_TURBOQUANT_DIAG_V=1 requires graphs disabled");

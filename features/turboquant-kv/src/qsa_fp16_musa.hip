@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
+#include <herd/env.hpp>
 
 namespace herd::qsa_fp16 {
 namespace {
@@ -79,16 +80,7 @@ inline bool fp16_heads_is_half(int n_head, int n_kv, const char* op) {
 #endif
 
 static inline int fp16_split_step_env() {
-    static const int step = []() -> int {
-        const char* v = std::getenv("HERD_MUSA_QSA_SPLIT_STEP");
-        if (!v || !*v) return 0;
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        if (end == v || *end != '\0' || parsed <= 0) return 0;
-        if (parsed < 16) return 16;
-        if (parsed > 4096) return 4096;
-        return int(parsed);
-    }();
+    static const int step = herd::env_positive_int_clamped("HERD_MUSA_QSA_SPLIT_STEP", 0, 16, 4096);
     return step;
 }
 

@@ -401,15 +401,7 @@ bool imma_repack_active() noexcept {
 }
 
 bool allow_imma_with_dump() noexcept {
-    static const bool on = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_ALLOW_IMMA_WITH_DUMP");
-        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return false;
-        if (v[0] == '1' && v[1] == '\0') return true;
-        std::fprintf(stderr,
-                     "[herd] grouped-moe: invalid HERD_ALLOW_IMMA_WITH_DUMP='%s' (expected unset, empty, 0, or 1)\n",
-                     v);
-        std::abort();
-    }();
+    static const bool on = herd::parse_strict_01_getenv("herd", "HERD_ALLOW_IMMA_WITH_DUMP", false);
     return on;
 }
 

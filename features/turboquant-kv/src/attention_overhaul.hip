@@ -53,6 +53,7 @@ constexpr int KUNROLL = 2;
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <herd/env.hpp>
 
 #if defined(__MUSA_BUILD__) && defined(__CUDACC__) && !defined(__HIPCC__)
 #ifndef hipStreamIsCapturing
@@ -7130,16 +7131,7 @@ static inline constexpr bool ov_musa_qsa_qr_smem_enabled() noexcept { return fal
 // unlocking 16/24/32 fine-grained splits on short contexts without KV amplification);
 // when unset/invalid/non-positive, returns 0 sentinel to engage CF-04 32-MP adaptive splitting below.
 static inline int ov_musa_qsa_split_step() {
-    static const int step = []() -> int {
-        const char* v = std::getenv("HERD_MUSA_QSA_SPLIT_STEP");
-        if (!v || !*v) return 0;
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        if (end == v || *end != '\0' || parsed <= 0) return 0;
-        if (parsed < 16) return 16;
-        if (parsed > 4096) return 4096;
-        return int(parsed);
-    }();
+    static const int step = herd::env_positive_int_clamped("HERD_MUSA_QSA_SPLIT_STEP", 0, 16, 4096);
     return step;
 }
 
@@ -7158,16 +7150,7 @@ static inline int ov_musa_qsa_calc_splits(int bound, int tokens, int kv_heads,
 static inline constexpr int ov_musa_qsa_direct_qgroups() noexcept { return 1; }
 
 static inline int ov_musa_qsa_direct_max_keys() {
-    static const int max_k = []() -> int {
-        const char* v = std::getenv("HERD_MUSA_QSA_DIRECT_MAX_KEYS");
-        if (!v || !*v) return 2048;
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        if (end == v || *end != '\0' || parsed <= 0) return 2048;
-        if (parsed < 64) return 64;
-        if (parsed > 4096) return 4096;
-        return int(parsed);
-    }();
+    static const int max_k = herd::env_positive_int_clamped("HERD_MUSA_QSA_DIRECT_MAX_KEYS", 2048, 64, 4096);
     return max_k;
 }
 

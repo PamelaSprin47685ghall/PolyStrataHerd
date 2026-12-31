@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <exception>
 #include <utility>
+#include <herd/env.hpp>
 
 namespace herd::hachi_ink {
 namespace {
@@ -362,7 +363,7 @@ struct Bank::Impl {
         }
         const auto launch=cudaGetLastError();
         if (cudaStreamSynchronize(stream)!=cudaSuccess || !copied || launch!=cudaSuccess) return Result::cuda_failure;
-        if (const char* tr = std::getenv("HERD_SEAM_TRACE"); tr && *tr && !(tr[0] == '0' && tr[1] == '\0'))
+        if (herd::seam_trace_enabled())
             std::fprintf(stderr,"[herd-hachi] Inkling seal rows=%d heads=%d rank=%d exact=%d/%zu mapped=%zu\n",
                          n,heads,p.rank,exact_rows,count,next.mapped_bytes());
         const Packed built{m,b,values,x,borrow_exact_keys ? a.k : nullptr,reinterpret_cast<const __half*>(c),o,n,p.rank,a.layout};

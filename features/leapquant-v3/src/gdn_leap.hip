@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
+#include <herd/env.hpp>
 
 #if !defined(__CUDACC__)
 // HIP build compatibility spellings for host-side profiling helpers shared with MUSA/CUDA build.
@@ -142,16 +143,8 @@ inline unsigned grid_div(int n, int block) noexcept {
 }
 
 bool parse_int_env(const char* name, int lo, int hi, int& out) {
-    const char* raw = std::getenv(name);
-    if (!raw || raw[0] == '\0') return false;
-    char* end = nullptr;
-    const long v = std::strtol(raw, &end, 10);
-    if (!end || *end != '\0' || v < lo || v > hi) {
-        std::fprintf(stderr, "leapquant: invalid %s='%s' (expected integer in [%d, %d])\n",
-                     name, raw, lo, hi);
-        std::abort();
-    }
-    out = static_cast<int>(v);
+    if (!herd::env_str(name)) return false;
+    out = herd::parse_strict_int_getenv("leapquant", name, out, lo, hi);
     return true;
 }
 
@@ -7656,16 +7649,7 @@ bool g_fp32_scratch_pinned_by_graph = false;
 
 Config parse_config_from_env() {
     Config cfg{};
-    const char* raw = std::getenv("HERD_LEAP");
-    if (!raw || raw[0] == '\0' || std::strcmp(raw, "0") == 0 ||
-        std::strcmp(raw, "off") == 0 || std::strcmp(raw, "none") == 0) {
-        cfg.enabled = false;
-    } else if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0) {
-        cfg.enabled = true;
-    } else {
-        std::fprintf(stderr, "leapquant: invalid HERD_LEAP='%s' (expected none|off|0|on|1)\n", raw);
-        std::abort();
-    }
+    cfg.enabled = herd::parse_strict_toggle_getenv("leapquant", "HERD_LEAP", false);
     parse_int_env("HERD_LEAP_WINDOW", 1, kMaxWindow, cfg.window);
     parse_int_env("HERD_LEAP_RANK", 0, kMaxRank, cfg.rank);
     return cfg;
@@ -9351,10 +9335,7 @@ void leap_q4_gdn_raw_fp16_step_seqs_fused(
     const bool use_seqs8 = (!use_seqs4 && seqs.n <= 8);
     const SeqBatch4 seqs4 = use_seqs4 ? pack_seq_batch4(seqs) : SeqBatch4{};
     const SeqBatch8 seqs8 = use_seqs8 ? pack_seq_batch8(seqs) : SeqBatch8{};
-    static const bool prof_step = []() noexcept -> bool {
-        const char* v = std::getenv("HERD_MUSA_PROFILE_GDN_STEP");
-        return v && v[0] == '1';
-    }();
+    static const bool prof_step = herd::env_flag_01("HERD_MUSA_PROFILE_GDN_STEP", false);
     static int prof_step_cnt = 0;
     bool do_pstep = false;
     cudaEvent_t pev0 = nullptr, pev1 = nullptr, pev2 = nullptr;
